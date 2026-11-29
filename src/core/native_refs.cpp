@@ -3,6 +3,7 @@
 #include "native_xref_visited.hpp"
 #include "native_xref_indirect.hpp"
 #include "dfa/mapped_file.hpp"
+#include "dfa/sha256.hpp"
 extern "C" {
 #include "Zydis.h"
 }
@@ -430,31 +431,60 @@ void collect(const Image &image, EncodedIndex &index) {
     const auto remaining = static_cast<std::uint32_t>(index.stats.edges - flushed);
     if (remaining || !flushed) index.flush(buckets, remaining, true);
 }
+
+std::filesystem::path region_path(const std::filesystem::path &file, std::uint32_t region) {
+    // The global filename is already an ASCII digest of the input identity
+    // and cache version. Region files share its directory and eviction quota.
+    const auto key = file.stem().string() + ":xref-region-v1:" + std::to_string(region);
+    return file.parent_path() / (sha256_bytes({reinterpret_cast<const std::uint8_t *>(key.data()), key.size()}) + ".qix");
+}
 } // namespace
 
 NativeAnswer ReferenceIndex::find(const Image &image, const std::filesystem::path &file, std::uint32_t target,
                                   std::uint32_t limit, std::uint32_t skip) {
-    if (built_) return built_->find(target, limit, skip);
-    if (!file.empty()) {
-        if (!stored_) stored_.emplace(file);
-        if (stored_->valid()) {
-            if (auto answer = xref::EncodedIndex::from_disk(stored_->bytes(), target, limit, skip))
-                return std::move(*answer);
+    const auto id = target >> xref::bucket_shift;
+    if (!built_) {
+        if (!file.empty()) {
+            if (!stored_) stored_.emplace(file);
+            if (stored_->valid()) {
+                if (auto answer = xref::EncodedIndex::from_disk(stored_->bytes(), target, limit, skip))
+                    return std::move(*answer);
+            }
+            if (mapped_region_ != id) {
+                stored_region_.emplace(region_path(file, id));
+                mapped_region_ = id;
+                region_bytes_ = stored_region_->valid() ? xref::EncodedIndex::checked_region(stored_region_->bytes(), id)
+                                                        : std::span<const std::uint8_t>{};
+            }
+            if (!region_bytes_.empty()) {
+                if (auto answer = xref::EncodedIndex::from_disk(region_bytes_, target, limit, skip, true))
+                    return std::move(*answer);
+            }
+            region_bytes_ = {};
+            stored_.reset();
+            stored_region_.reset();
+            mapped_region_ = UINT32_MAX;
         }
-        stored_.reset();
-    }
-    xref::EncodedIndex index;
-    collect(image, index);
-    if (index.stats.stop != xref::Complete) return index.find(target, limit, skip);
-    if (!file.empty() && index.save(file)) {
-        stored_.emplace(file);
-        if (stored_->valid()) {
-            if (auto answer = xref::EncodedIndex::from_disk(stored_->bytes(), target, limit, skip))
-                return std::move(*answer);
+        xref::EncodedIndex index;
+        collect(image, index);
+        if (index.stats.stop != xref::Complete) return index.find(target, limit, skip);
+        if (!file.empty()) {
+            regional_ = index.exceeds_disk_limit();
+            if (!regional_ && index.save(file)) {
+                stored_.emplace(file);
+                if (stored_->valid()) {
+                    if (auto answer = xref::EncodedIndex::from_disk(stored_->bytes(), target, limit, skip))
+                        return std::move(*answer);
+                }
+                stored_.reset();
+            }
         }
-        stored_.reset();
+        built_.emplace(std::move(index));
     }
-    built_.emplace(std::move(index));
+    if (regional_) {
+        if (!directory_saved_) directory_saved_ = built_->save_directory(file);
+        if (!published_.contains(id) && built_->cache_region(region_path(file, id), id, file)) published_.insert(id);
+    }
     return built_->find(target, limit, skip);
 }
 } // namespace dfa::native

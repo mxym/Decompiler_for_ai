@@ -32,9 +32,16 @@ public:
     // fails, the completed run is kept so the caller can report exact coverage.
     bool flush(std::vector<Bucket> &buckets, std::uint32_t count, bool final);
     NativeAnswer find(std::uint32_t target, std::uint32_t limit, std::uint32_t skip) const;
+    bool exceeds_disk_limit() const;
     bool save(const std::filesystem::path &path) const;
+    bool save_directory(const std::filesystem::path &path) const;
+    // False indicates a retryable publication failure. Empty regions and
+    // regions exceeding the hard file budget require no publication.
+    bool cache_region(const std::filesystem::path &path, std::uint32_t region,
+                      const std::filesystem::path &directory) const;
+    static std::span<const std::uint8_t> checked_region(std::span<const std::uint8_t> file, std::uint32_t region);
     static std::optional<NativeAnswer> from_disk(std::span<const std::uint8_t> data, std::uint32_t target,
-                                                  std::uint32_t limit, std::uint32_t skip);
+                                                  std::uint32_t limit, std::uint32_t skip, bool regional = false);
 
 private:
     struct Part {

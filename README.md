@@ -53,6 +53,6 @@ python tests/test_native_xref_oversize.py build/dfa
 
 ## 覆盖范围
 
-xref 从入口、异常表、导出、TLS 回调和 Guard CF 表开始遍历。文件内容足以确定的间接目标会进入索引，未解析转移和不完整的元数据会标在 `scope`。JSON 的 `limited` 表示还有下一页。大索引按段压缩，持久化配额为 256 MiB，超出时仍可在当前会话继续查询。
+xref 从入口、异常表、导出、TLS 回调和 Guard CF 表开始遍历。文件内容足以确定的间接目标会进入索引，未解析转移和不完整的元数据会标在 `scope`。JSON 的 `limited` 表示还有下一页。大索引按段压缩。完整索引超过 256 MiB 缓存配额时，会保存全局范围目录，并按查询保存能放入配额的地址区域。
 
 原生查询、字符串搜索和 ZIP 组件源自 auto-refirst，在这个仓库独立构建。项目以 Apache-2.0 发布，内置 Zydis、Zycore-C 和 miniz 保留各自许可证。[CLI 手册](docs/CLI.md) · [第三方组件](THIRD_PARTY_NOTICES.md) · [来源说明](NOTICE)

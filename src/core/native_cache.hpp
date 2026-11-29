@@ -16,7 +16,8 @@ std::filesystem::path cache_path(const std::filesystem::path &input, std::size_t
                                  CacheStamp stamp = CacheStamp::Basic);
 inline constexpr std::size_t xref_file_limit = 256u << 20;
 bool save_cache_stream(const std::filesystem::path &path, std::size_t file_limit,
-                       const std::function<bool(std::ostream &)> &write);
+                       const std::function<bool(std::ostream &)> &write,
+                       const std::filesystem::path &keep = {});
 void save_cache(const std::filesystem::path &file, std::span<const std::uint8_t> data,
                 std::size_t file_limit = 32u << 20);
 } // namespace dfa::native

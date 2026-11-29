@@ -126,19 +126,85 @@ def above_disk_quota(exe, root):
     sample = root / "scattered.exe"
     n = 96_000_000
     write_scattered(sample, n)
+    def address(i):
+        return 0x60001000 + 7 * scattered_ordinal(i)
+    hot = address(3)
+    copies = [(4 << 20) + 8, (8 << 20) + 8]
+    with sample.open("r+b") as stream:
+        for i in copies:
+            stream.seek(512 + i * 7 + 3)
+            stream.write(struct.pack("<i", hot - (0x1000 + 7 * i + 7)))
     indices = [n - 1, 1, n // 2, n - 1]
-    commands = [f"xref {0x60001000 + 7 * scattered_ordinal(i):x} 1" for i in indices]
+    commands = [f"xref {address(i):x} 1" for i in indices]
     cache = root / "quota-cache"
     if os.name == "nt":
         missing = str(root / "missing-temp")
         failed, = session(exe, sample, cache, commands[:1], TMP=missing, TEMP=missing)
         assert "temporary reference I/O failed" in failed["scope"] and not list(cache.rglob("*.qix")), failed
-    rows = session(exe, sample, cache, commands)
+    rows = session(exe, sample, cache, commands + [f"xref {hot:x} 3"])
+    assert rows.pop()["lines"] == [{"rva": 0x1000 + 7 * i, "text": "address"} for i in [3, *copies]]
     for i, row in zip(indices, rows, strict=True):
         counts(row, n + 1, n)
         assert row["lines"] == [{"rva": 0x1000 + i * 7, "text": "address"}] and not row["limited"], row
-    assert not list(cache.rglob("*.qix"))
-    print(f"PASS {n} scattered refs in one session above the persistence quota", flush=True)
+    files = list(cache.rglob("*.qix"))
+    directory, = [p for p in files if p.read_bytes()[:8] == b"DFAXDIR1"]
+    assert sum(p.stat().st_size for p in files) < 2 << 20
+    target_region = address(1) >> 16
+    nearby = next(i for i in range(4, 1 << 20) if address(i) >> 16 == target_region)
+    stamp = {p: p.stat().st_mtime_ns for p in files}
+    no_scratch = dict(TMP=str(root / "missing-temp"), TEMP=str(root / "missing-temp")) if os.name == "nt" else {}
+    same, hole, empty, page = session(exe, sample, cache, [f"xref {address(nearby):x} 1",
+        f"xref {address(nearby) + 1:x} 1", "xref 4000 1", f"xref {hot:x} 1 1"], **no_scratch)
+    assert same["lines"] == [{"rva": 0x1000 + 7 * nearby, "text": "address"}]
+    assert not hole["lines"] and not empty["lines"]
+    assert page["lines"] == [{"rva": 0x1000 + 7 * copies[0], "text": "address"}] and page["limited"]
+    assert all(row["scope"] == rows[0]["scope"] for row in (same, hole, empty, page))
+    assert stamp == {p: p.stat().st_mtime_ns for p in cache.rglob("*.qix")}
+    # Verify a cached absence cannot hide references after a directory bit
+    # is damaged. A corrupted region must likewise be rebuilt on a new process.
+    saved_ids = {address(j) >> 16 for j in [*indices, 3]}
+    uncached = next(i for i in range(4, 1 << 20) if address(i) >> 16 not in saved_ids)
+    bad = bytearray(directory.read_bytes())
+    missing_id = address(uncached) >> 16
+    bad[64 + missing_id // 8] &= ~(1 << (missing_id % 8))
+    directory.write_bytes(bad)
+    restored, = session(exe, sample, cache, [f"xref {address(uncached):x} 1"])
+    assert restored["lines"] == [{"rva": 0x1000 + 7 * uncached, "text": "address"}]
+    region, = [p for p in files if p != directory and struct.unpack_from("<I", p.read_bytes(), 64)[0] == target_region]
+    data = bytearray(region.read_bytes())
+    data[-65] ^= 1
+    region.write_bytes(data)
+    restored, = session(exe, sample, cache, [f"xref {address(nearby):x} 1"])
+    assert restored == same and region.read_bytes() != data
+    # A busy publisher can release its lock while this session still holds
+    # the full index. The next request can then save its directory and region.
+    busy_cache = root / "busy-cache"
+    lock = busy_cache / "dfa-xrefs-v1" / "writing"
+    lock.mkdir(parents=True)
+    with subprocess.Popen([exe, sample, "--session"], env=dict(os.environ, DFA_CACHE=str(busy_cache)),
+                          stdin=subprocess.PIPE, stdout=subprocess.PIPE) as proc:
+        query = f"xref {address(nearby):x} 1\n".encode()
+        for attempt in range(2):
+            proc.stdin.write(query)
+            proc.stdin.flush()
+            assert json.loads(proc.stdout.readline()) == same
+            if attempt == 0:
+                assert not list(busy_cache.rglob("*.qix"))
+                lock.rmdir()
+        published = list(busy_cache.rglob("*.qix"))
+        assert len(published) == 2
+        active_dir, = [p for p in published if p.read_bytes()[:8] == b"DFAXDIR1"]
+        os.utime(active_dir, (1_000_000_000, 1_000_000_000))
+        filler = active_dir.with_name("e" * 64 + ".qix")
+        with filler.open("wb") as stream:
+            stream.truncate((256 << 20) - sum(p.stat().st_size for p in published))
+        proc.stdin.write(f"xref {address(uncached):x} 1\n".encode())
+        proc.stdin.flush()
+        assert json.loads(proc.stdout.readline())["lines"] == [{"rva": 0x1000 + 7 * uncached, "text": "address"}]
+        proc.stdin.close()
+        assert proc.wait(timeout=30) == 0
+    assert active_dir.exists() and sum(p.stat().st_size for p in busy_cache.rglob("*.qix")) <= 256 << 20
+    print(f"PASS {n} refs above quota, persisted regional and empty queries across processes", flush=True)
 
 
 def metadata_tables(exe, root):

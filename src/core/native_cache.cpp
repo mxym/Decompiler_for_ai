@@ -116,7 +116,7 @@ std::filesystem::path cache_path(const std::filesystem::path &path, std::size_t 
 }
 
 bool save_cache_stream(const std::filesystem::path &path, std::size_t file_limit,
-                       const std::function<bool(std::ostream &)> &write) {
+                       const std::function<bool(std::ostream &)> &write, const std::filesystem::path &keep) {
     constexpr std::uintmax_t total = 256u << 20;
     if (path.empty())
         return false;
@@ -139,10 +139,45 @@ bool save_cache_stream(const std::filesystem::path &path, std::size_t file_limit
     struct CachedFile {
         std::filesystem::path path;
         std::uintmax_t bytes;
+#ifdef _WIN32
+        std::uint64_t written;
+#else
         std::filesystem::file_time_type written;
+#endif
     };
     std::vector<CachedFile> existing;
     std::uintmax_t used = 0;
+#ifdef _WIN32
+    // Win32 returns size, attributes and write time in the directory listing.
+    // Querying those separately reopens every prior region on every insertion.
+    const auto own_name = path.filename().native();
+    WIN32_FIND_DATAW entry{};
+    const auto pattern = root / L"*.qix";
+    auto handle = FindFirstFileExW(pattern.c_str(), FindExInfoBasic, &entry,
+                                   FindExSearchNameMatch, nullptr, FIND_FIRST_EX_LARGE_FETCH);
+    if (handle == INVALID_HANDLE_VALUE && (GetLastError() == ERROR_INVALID_PARAMETER || GetLastError() == ERROR_NOT_SUPPORTED))
+        handle = FindFirstFileW(pattern.c_str(), &entry);
+    if (handle == INVALID_HANDLE_VALUE) {
+        if (GetLastError() != ERROR_FILE_NOT_FOUND) return false;
+    } else {
+        struct CloseSearch {
+            HANDLE handle;
+            ~CloseSearch() { FindClose(handle); }
+        } close_search{handle};
+        do {
+            const std::wstring_view name(entry.cFileName);
+            if ((entry.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) ||
+                name.size() != 68 || !name.ends_with(L".qix") || name == own_name ||
+                name.substr(0, 64).find_first_not_of(L"0123456789abcdef") != name.npos) continue;
+            const auto bytes = (std::uint64_t(entry.nFileSizeHigh) << 32) | entry.nFileSizeLow;
+            if (bytes > UINTMAX_MAX - used) return false;
+            const auto &ft = entry.ftLastWriteTime;
+            existing.push_back({root / name, bytes, (std::uint64_t(ft.dwHighDateTime) << 32) | ft.dwLowDateTime});
+            used += bytes;
+        } while (FindNextFileW(handle, &entry));
+        if (GetLastError() != ERROR_NO_MORE_FILES) return false;
+    }
+#else
     for (std::filesystem::directory_iterator it(root, ec), end; it != end && !ec; it.increment(ec)) {
         if (it->path() == path || it->path().extension() != ".qix")
             continue;
@@ -162,6 +197,7 @@ bool save_cache_stream(const std::filesystem::path &path, std::size_t file_limit
     }
     if (ec)
         return false;
+#endif
     auto temporary = path;
     temporary += ".tmp";
     {
@@ -188,6 +224,7 @@ bool save_cache_stream(const std::filesystem::path &path, std::size_t file_limit
         for (const auto &old : existing) {
             if (used <= total && files < 4096)
                 break;
+            if (old.path == keep) continue;
             if (std::filesystem::remove(old.path, ec)) {
                 used -= old.bytes;
                 --files;

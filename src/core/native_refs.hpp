@@ -4,6 +4,7 @@
 #include "native_xref_index.hpp"
 #include "dfa/mapped_file.hpp"
 #include "dfa/native_query.hpp"
+#include <unordered_set>
 
 namespace dfa::native {
 class ReferenceIndex {
@@ -13,6 +14,12 @@ class ReferenceIndex {
 
   private:
     std::optional<MappedFile> stored_;
+    std::optional<MappedFile> stored_region_;
+    std::span<const std::uint8_t> region_bytes_;
+    std::uint32_t mapped_region_ = UINT32_MAX;
     std::optional<xref::EncodedIndex> built_;
+    bool regional_ = false;
+    bool directory_saved_ = false;
+    std::unordered_set<std::uint32_t> published_;
 };
 } // namespace dfa::native

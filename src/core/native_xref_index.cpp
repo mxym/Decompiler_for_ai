@@ -1,5 +1,6 @@
 #include "native_xref_index.hpp"
 #include "native_cache.hpp"
+#include "dfa/sha256.hpp"
 #include <algorithm>
 #include <array>
 #include <bit>
@@ -361,6 +362,10 @@ Bytes encode(std::vector<Bucket> &buckets, const Stats &s, std::uint32_t count, 
 
 constexpr std::string_view set_magic = "ARXSET01";
 constexpr std::size_t set_header_size = index_header_size + 4;
+constexpr std::string_view directory_magic = "DFAXDIR1", region_magic = "DFAXREG1";
+constexpr std::size_t bitmap_size = (UINT64_C(1) << (32 - bucket_shift)) / 8;
+constexpr std::size_t directory_size = set_header_size + bitmap_size + 64;
+constexpr std::size_t region_header_size = set_header_size + 4;
 struct BadIndex {};
 
 unsigned unpack_offsets(std::uint32_t format, std::uint32_t first, std::uint32_t last,
@@ -782,14 +787,17 @@ NativeAnswer EncodedIndex::find(std::uint32_t target, std::uint32_t limit, std::
     return lookup(stats, views, target, limit, skip);
 }
 
+bool EncodedIndex::exceeds_disk_limit() const {
+    const bool single = parts_.size() == 1;
+    std::uint64_t size = single ? 0 : set_header_size + parts_.size() * sizeof(std::uint32_t);
+    for (const auto &part : parts_) size += part.bytes().size();
+    return size > xref_file_limit;
+}
+
 bool EncodedIndex::save(const std::filesystem::path &path) const {
+    if (exceeds_disk_limit()) return false;
     const bool single = parts_.size() == 1;
     const auto directory = single ? 0 : set_header_size + parts_.size() * sizeof(std::uint32_t);
-    std::size_t size = directory;
-    for (const auto &part : parts_) {
-        if (size > xref_file_limit || part.bytes().size() > xref_file_limit - size) return false;
-        size += part.bytes().size();
-    }
     return save_cache_stream(path, xref_file_limit, [&](std::ostream &out) {
         if (!single) {
             Bytes head(directory);
@@ -809,29 +817,149 @@ bool EncodedIndex::save(const std::filesystem::path &path) const {
     });
 }
 
+bool EncodedIndex::save_directory(const std::filesystem::path &path) const {
+    Bytes data(set_header_size + bitmap_size);
+    write_header(data.data(), directory_magic, stats, static_cast<std::uint32_t>(stats.edges), 0);
+    put32(data.data() + index_header_size, static_cast<std::uint32_t>(stats.edges >> 32));
+    for (const auto &part : parts_) {
+        const auto view = part.bytes();
+        const auto groups = read32(view.data() + 32);
+        for (std::uint32_t i = 0; i < groups; ++i) {
+            const auto id = read32(view.data() + index_header_size + slot * i) >> bucket_shift;
+            data[set_header_size + id / 8] |= static_cast<std::uint8_t>(1u << (id % 8));
+        }
+    }
+    // An absent bit answers a query without any original instructions or
+    // postings. Verify the directory as a whole before trusting that answer.
+    const auto digest = sha256_bytes(data);
+    data.insert(data.end(), digest.begin(), digest.end());
+    return save_cache_stream(path, data.size(), [&](std::ostream &out) {
+        out.write(reinterpret_cast<const char *>(data.data()), static_cast<std::streamsize>(data.size()));
+        return bool(out);
+    });
+}
+
+bool EncodedIndex::cache_region(const std::filesystem::path &path, std::uint32_t region,
+                                const std::filesystem::path &directory) const {
+    struct Slice { View rows, payload; std::uint32_t offset; };
+    std::vector<Slice> slices;
+    std::size_t size = region_header_size + 64;
+    for (const auto &part : parts_) {
+        const auto data = part.bytes();
+        const auto groups = read32(data.data() + 32);
+        const auto rows = data.subspan(index_header_size, groups * slot);
+        const auto payload = data.subspan(index_header_size + rows.size());
+        auto lower = [&](std::uint32_t id) {
+            std::uint32_t lo = 0, hi = groups;
+            while (lo < hi) {
+                const auto mid = lo + (hi - lo) / 2;
+                if ((read32(rows.data() + mid * slot) >> bucket_shift) < id) lo = mid + 1;
+                else hi = mid;
+            }
+            return lo;
+        };
+        const auto first = lower(region), end = lower(region + 1);
+        if (first == end) continue;
+        const auto offset = read32(rows.data() + first * slot + 8);
+        const auto stop = end == groups ? payload.size() : read32(rows.data() + end * slot + 8);
+        Slice slice{rows.subspan(first * slot, (end - first) * slot), payload.subspan(offset, stop - offset), offset};
+        size += 4 + index_header_size + slice.rows.size() + slice.payload.size();
+        if (size > xref_file_limit - directory_size) return true;
+        slices.push_back(slice);
+    }
+    if (slices.empty()) return true; // The global directory already answers this region.
+    return save_cache_stream(path, xref_file_limit, [&](std::ostream &out) {
+        Sha256Hasher hasher;
+        auto write = [&](View data) {
+            hasher.update(data);
+            out.write(reinterpret_cast<const char *>(data.data()), static_cast<std::streamsize>(data.size()));
+        };
+        Bytes head(region_header_size + 4 * slices.size());
+        write_header(head.data(), region_magic, stats, static_cast<std::uint32_t>(stats.edges),
+                     static_cast<std::uint32_t>(slices.size()));
+        put32(head.data() + index_header_size, static_cast<std::uint32_t>(stats.edges >> 32));
+        put32(head.data() + set_header_size, region);
+        for (std::size_t i = 0; i < slices.size(); ++i) {
+            const auto &s = slices[i];
+            put32(head.data() + region_header_size + 4 * i,
+                  static_cast<std::uint32_t>(index_header_size + s.rows.size() + s.payload.size()));
+        }
+        write(head);
+        for (const auto &s : slices) {
+            head.resize(index_header_size + s.rows.size());
+            // Coverage counters belong to the outer header. These inner
+            // views carry just the directory and compressed data for one run.
+            write_header(head.data(), magic, {}, 0, static_cast<std::uint32_t>(s.rows.size() / slot));
+            std::memcpy(head.data() + index_header_size, s.rows.data(), s.rows.size());
+            for (std::size_t i = 0; i < s.rows.size(); i += slot)
+                put32(head.data() + index_header_size + i + 8, read32(s.rows.data() + i + 8) - s.offset);
+            write(head);
+            write(s.payload);
+            if (!out) return false;
+        }
+        const auto digest = hasher.finish();
+        out.write(digest.data(), static_cast<std::streamsize>(digest.size()));
+        return bool(out);
+    }, directory);
+}
+
+View EncodedIndex::checked_region(View file, std::uint32_t id) {
+    if (file.size() < region_header_size + 64 || file.size() > xref_file_limit ||
+        std::memcmp(file.data(), region_magic.data(), region_magic.size()) ||
+        read32(file.data() + set_header_size) != id) return {};
+    const auto body = file.first(file.size() - 64);
+    const auto digest = sha256_bytes(body);
+    return std::memcmp(file.data() + body.size(), digest.data(), digest.size()) ? View{} : body;
+}
+
 std::optional<NativeAnswer> EncodedIndex::from_disk(View data, std::uint32_t target,
-                                                     std::uint32_t limit, std::uint32_t skip) {
+                                                     std::uint32_t limit, std::uint32_t skip, bool region) {
     if (data.size() < index_header_size || data.size() > xref_file_limit) return {};
+    const bool region_header = std::memcmp(data.data(), region_magic.data(), region_magic.size()) == 0;
+    if (region != region_header) return {};
     try {
         auto stats = read_stats(data.data());
         if (run_signature(data.data())) {
             if (stats.edges > run_edges) return {};
             return lookup(stats, {&data, 1}, target, limit, skip);
         }
-        if (std::memcmp(data.data(), set_magic.data(), set_magic.size()) || data.size() < set_header_size) return {};
+        if (data.size() < set_header_size) return {};
         stats.edges |= std::uint64_t(read32(data.data() + index_header_size)) << 32;
+        if (!std::memcmp(data.data(), directory_magic.data(), directory_magic.size())) {
+            if (data.size() != directory_size || stats.stop != Complete) return {};
+            const auto id = target >> bucket_shift;
+            if (data[set_header_size + id / 8] & (1u << (id % 8))) return {};
+            const auto digest = sha256_bytes(data.first(set_header_size + bitmap_size));
+            if (std::memcmp(data.data() + set_header_size + bitmap_size, digest.data(), digest.size())) return {};
+            NativeAnswer answer;
+            describe(answer, stats);
+            return answer;
+        }
+        if (!region && std::memcmp(data.data(), set_magic.data(), set_magic.size())) return {};
+        const auto header = region ? region_header_size : set_header_size;
+        if (data.size() < header || (region && (stats.stop != Complete ||
+            read32(data.data() + set_header_size) != target >> bucket_shift))) return {};
         const auto n = read32(data.data() + 32);
-        if (n < 2 || !stats.edges || (stats.edges - 1) / run_edges + 1 != n ||
-            n > (data.size() - set_header_size) / (index_header_size + 4)) return {};
-        const auto *sizes = data.data() + set_header_size;
-        auto tail = data.subspan(set_header_size + std::size_t(n) * 4);
+        if (!n || !stats.edges || n > (data.size() - header) / (index_header_size + 4)) return {};
+        const auto full_runs = (stats.edges - 1) / run_edges + 1;
+        if (region ? n > full_runs : n < 2 || full_runs != n) return {};
+        const auto *sizes = data.data() + header;
+        auto tail = data.subspan(header + std::size_t(n) * 4);
         std::vector<View> parts;
         parts.reserve(n);
         auto remaining = stats.edges;
         for (std::uint32_t i = 0; i < n; ++i) {
             const auto len = read32(sizes + std::size_t(i) * 4);
             const auto count = std::min<std::uint64_t>(run_edges, remaining);
-            if (len < index_header_size || len > tail.size() || read32(tail.data() + 20) != count) return {};
+            if (len < index_header_size || len > tail.size() || !run_signature(tail.data()) ||
+                read32(tail.data() + 20) != (region ? 0 : count)) return {};
+            if (region) {
+                const auto groups = read32(tail.data() + 32), id = target >> bucket_shift;
+                if (!groups || groups > (len - index_header_size) / slot ||
+                    (read32(tail.data() + index_header_size) >> bucket_shift) != id ||
+                    (read32(tail.data() + index_header_size + (groups - 1) * slot + 4) >> bucket_shift) != id)
+                    return {};
+            }
             parts.push_back(tail.first(len));
             tail = tail.subspan(len);
             remaining -= count;

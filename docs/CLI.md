@@ -51,6 +51,8 @@ dfa archive.zip --extract --recursive --artifact-root=case-output --json
 
 ## 缓存与退出码
 
-用 `DFA_CACHE` 可指定独立缓存目录。Windows 默认在 `%LOCALAPPDATA%/dfa/cache`，其他系统默认使用临时目录下以 `dfa-` 开头的专用子目录。xref/查询缓存总配额为 256 MiB，ZIP 成员有独立配额。运行中超出持久配额的 xref 仍可在当前会话查询。
+用 `DFA_CACHE` 可指定独立缓存目录。Windows 默认在 `%LOCALAPPDATA%/dfa/cache`，其他系统默认使用临时目录下以 `dfa-` 开头的专用子目录。xref/查询缓存总配额为 256 MiB，ZIP 成员有独立配额。
+
+完整 xref 超过配额时，会话仍可查询全部引用。磁盘保留一份全局范围目录，并按查询保存目标 RVA 所在的 64 KiB 区域。新进程可直接查询已保存区域内的任意地址和分页，也能直接判定整片空区域。有引用且尚未保存、已被淘汰或单独就超出配额的区域，首次查询会重新遍历。
 
 退出码 0 表示成功，1 表示字符串搜索无命中，2 表示参数错误，3 表示输入或分析错误，4 表示标准输出写入失败。`--json-errors` 将错误信息写入标准错误。`--` 后的参数按文件路径处理。
