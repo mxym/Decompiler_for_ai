@@ -1,6 +1,6 @@
 """Exercise cross-process xref reuse above the former 128 MiB disk limit.
 
-This opt-in stress test writes a 308 MiB PE and never executes its contents.
+This opt-in stress test writes a 641 MiB PE and never executes its contents.
 Run with the release CLI path. Timings include the stdin/stdout round trip.
 """
 import argparse
@@ -56,11 +56,15 @@ def scattered_ordinal(i):
     return (i & ~mask) | (low ^ (low >> 10))
 
 
-def write_scattered(path, count):
+def write_scattered(path, count, *, mixed_widths=False):
     block = bytearray(bytes.fromhex("48 8d 05 00 00 00 00") * (1 << 20))
     for i in range(1 << 20):
         displacement = 0x5ffffff9 + (scattered_ordinal(i) - i) * 7
         struct.pack_into("<i", block, i * 7 + 3, displacement)
+    if mixed_widths:
+        # NOP + six-byte LEA EAX has the same end and displacement field as
+        # the seven-byte LEA RAX. Its source is one byte further into the slot.
+        block[63 * 7::64 * 7] = b"\x90" * (len(block) // (64 * 7))
     write_blocks(path, count, block)
 
 
@@ -68,7 +72,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("binary", type=Path)
     args = parser.parse_args()
-    count = 46_000_000
+    count = 96_000_000
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)
         sample = root / "oversize.exe"
@@ -96,11 +100,21 @@ def main():
                 if proc.poll() is None:
                     proc.kill()
             index, = cache.rglob("*.qix")
-            assert (128 << 20) < index.stat().st_size < count * 3.5
+            assert (128 << 20) < index.stat().st_size <= (256 << 20)
+            with index.open("rb") as stream:
+                assert stream.read(8) == b"ARXSET01"
             stamp = index.stat().st_mtime_ns
-            again = subprocess.run([args.binary.resolve(), sample, "--xref=60001000", "--native-limit=1", "--json"],
-                                   env=dict(os.environ, DFA_CACHE=str(cache)), capture_output=True, check=True)
-            assert json.loads(again.stdout)["lines"] == [{"rva": 0x1000, "text": "address"}]
+            # A different process can query a previously unseen region even
+            # when temporary reference storage is unavailable.
+            ordinal = count * 3 // 4 + 17
+            target = 0x60001000 + 7 * scattered_ordinal(ordinal)
+            env = dict(os.environ, DFA_CACHE=str(cache))
+            if os.name == "nt":
+                env.update(TMP=str(root / "missing-temp"), TEMP=str(root / "missing-temp"))
+            again = subprocess.run([args.binary.resolve(), sample, f"--xref={target:x}", "--native-limit=1", "--json"],
+                                   env=env, capture_output=True, check=True)
+            result = json.loads(again.stdout)
+            assert result["lines"] == [{"rva": 0x1000 + 7 * ordinal, "text": "address"}] and result["scope"] == row["scope"]
             assert index.stat().st_mtime_ns == stamp
         print(json.dumps({"references": count, "first_ms": round(elapsed[0], 3),
                           "reuse_median_ms": round(statistics.median(elapsed[1:]), 3),

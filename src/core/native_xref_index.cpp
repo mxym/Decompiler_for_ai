@@ -5,6 +5,7 @@
 #include <array>
 #include <bit>
 #include <cstring>
+#include <numeric>
 #include <utility>
 
 namespace dfa::native::xref {
@@ -43,10 +44,9 @@ void describe(NativeAnswer &result, const Stats &s) {
 
 // Each block can be read on its own. Within a bucket the target delta is at
 // most 65535, leaving room to encode its kind in the low bits of a varint.
-constexpr std::string_view magic = "ARXREF06", previous_magic = "ARXREF05";
+constexpr std::string_view magic = "ARXREF07";
 bool run_signature(const std::uint8_t *p) {
-    return !std::memcmp(p, magic.data(), magic.size()) ||
-           !std::memcmp(p, previous_magic.data(), previous_magic.size());
+    return !std::memcmp(p, magic.data(), 7) && (p[7] == '5' || p[7] == '6' || p[7] == '7');
 }
 constexpr std::size_t index_header_size = 60, slot = 16, group = 256;
 using Bytes = std::vector<std::uint8_t>;
@@ -202,10 +202,35 @@ bool strided(std::span<const std::uint64_t> records) {
 }
 
 constexpr std::uint32_t offset_flag = UINT32_C(1) << 28;
+constexpr std::uint32_t packed_offset_flag = UINT32_C(1) << 27;
 constexpr std::uint32_t linear_targets = UINT32_C(1) << 21;
 
 unsigned varint_bytes(std::uint32_t value) {
     return (std::bit_width(value | 1u) + 6) / 7;
+}
+
+// A source interval may have a common instruction stride even when sorting
+// by target has permuted all its sources. Prove the proposed stride as each
+// quotient is written. A late outlier leaves the byte-aligned codec available.
+bool write_packed_offsets(std::span<const std::uint64_t> records, std::uint32_t low,
+                          std::uint32_t scale, unsigned bits, std::uint8_t *out) {
+    std::uint64_t word = 0;
+    unsigned used = 0;
+    for (const auto record : records) {
+        const auto offset = static_cast<std::uint32_t>(record >> 3) - low;
+        const auto value = scale == 1 ? offset : offset / scale;
+        if (value * scale != offset) return false;
+        word |= std::uint64_t(value) << used;
+        used += bits;
+        if (used >= 32) {
+            put32(out, static_cast<std::uint32_t>(word));
+            out += 4;
+            word >>= 32;
+            used -= 32;
+        }
+    }
+    if (used) put32(out, static_cast<std::uint32_t>(word));
+    return true;
 }
 
 // Sorting by a distant data address can permute an entire region of source
@@ -240,17 +265,37 @@ std::size_t pack_offsets(std::span<const std::uint64_t> records, std::uint32_t b
     const auto width = (std::bit_width((high - low) | 1u) + 7) / 8;
     // Each store is four bytes. Narrow fields overlap the next field, with
     // one full final word so every read fits even at the end of a mapped run.
-    const auto source_bytes = (n - 1) * width + 4;
-    const auto size = 4 + source_bytes + (linear ? 0 : gaps);
-    if (size >= legacy_min) return 0;
-    put32(out, low);
-    auto *source_out = out + 4;
-    for (const auto record : records) {
-        put32(source_out, static_cast<std::uint32_t>(record >> 3) - low);
-        source_out += width;
+    const auto byte_frame = 8 + (n - 1) * width;
+    const auto gap_size = linear ? 0 : gaps;
+    std::uint32_t scale = high - low;
+    for (std::size_t i = 0; i < 8 && scale > 1; ++i)
+        scale = std::gcd(scale, static_cast<std::uint32_t>(records[i] >> 3) - low);
+    scale = std::max(scale, 1u);
+    std::size_t frame = byte_frame;
+    auto frame_format = offset_flag | ((width - 1) << 19);
+    for (;;) {
+        const auto bits = std::bit_width(((high - low) / scale) | 1u);
+        const auto packed_frame = 8 + 4 * ((n * bits + 31) / 32);
+        if (packed_frame >= byte_frame || packed_frame + gap_size >= legacy_min) break;
+        if (write_packed_offsets(records, low, scale, bits, out + 8)) {
+            put32(out + 4, scale);
+            frame_format = packed_offset_flag | ((bits - 1) << 9);
+            frame = packed_frame;
+            break;
+        }
+        scale = 1; // Recalculate the size without a stride after an outlier.
     }
+    if (frame == byte_frame) {
+        if (frame + gap_size >= legacy_min) return 0;
+        auto *source_out = out + 4;
+        for (const auto record : records) {
+            put32(source_out, static_cast<std::uint32_t>(record >> 3) - low);
+            source_out += width;
+        }
+    }
+    put32(out, low);
     if (!linear) {
-        auto *gap_out = out + 4 + source_bytes;
+        auto *gap_out = out + frame;
         prev = first;
         for (const auto record : records.subspan(1)) {
             const auto target = static_cast<std::uint32_t>(record >> 35);
@@ -258,9 +303,8 @@ std::size_t pack_offsets(std::span<const std::uint64_t> records, std::uint32_t b
             prev = target;
         }
     }
-    format = offset_flag | (linear ? linear_targets : 0) | ((width - 1) << 19) |
-             (kind << 16) | static_cast<std::uint32_t>(n);
-    return size;
+    format = frame_format | (linear ? linear_targets : 0) | (kind << 16) | static_cast<std::uint32_t>(n);
+    return frame + gap_size;
 }
 
 void write_header(std::uint8_t *out, std::string_view signature, const Stats &s, std::uint32_t refs,
@@ -370,14 +414,21 @@ struct BadIndex {};
 
 unsigned unpack_offsets(std::uint32_t format, std::uint32_t first, std::uint32_t last,
                         std::span<const std::uint8_t> data, std::array<std::uint64_t, group> &keys) {
-    const auto count = format & 0xffff, kind = (format >> 16) & 7;
-    const auto width = 1 + ((format >> 19) & 3);
+    const bool packed = (format & packed_offset_flag) != 0;
+    const auto allowed = packed ? (packed_offset_flag | linear_targets | 0x73fffu) : (offset_flag | 0x3fffffu);
+    const auto count = format & (packed ? 0x1ffu : 0xffffu), kind = (format >> 16) & 7;
+    const auto width = packed ? 1 + ((format >> 9) & 31) : 8 * (1 + ((format >> 19) & 3));
     const bool linear = (format & linear_targets) != 0;
-    if ((format & ~(offset_flag | 0x3fffffu)) || count < 16 || count > group || kind >= labels.size() ||
+    if ((format & ~allowed) || count < 16 || count > group || kind >= labels.size() ||
         last - first < count - 1 || (linear && (last - first) % (count - 1))) throw BadIndex{};
-    std::size_t pos = 8 + (count - 1) * width;
+    std::size_t pos = 8 + (packed ? 4 * ((count * width + 31) / 32) : (count - 1) * (width / 8));
     if (pos > data.size()) throw BadIndex{};
-    const auto low = read32(data.data()), mask = UINT32_MAX >> (8 * (4 - width));
+    const auto low = read32(data.data()), mask = UINT32_MAX >> (32 - width);
+    const auto scale = packed ? read32(data.data() + 4) : 1;
+    if (!scale) throw BadIndex{};
+    const auto *in = data.data() + (packed ? 8 : 4);
+    std::uint64_t word = 0;
+    unsigned used = 0;
     auto target = first;
     const auto step = (last - first) / (count - 1);
     for (unsigned i = 0; i < count; ++i) {
@@ -386,11 +437,25 @@ unsigned unpack_offsets(std::uint32_t format, std::uint32_t first, std::uint32_t
             if (!linear && (!take(data, pos, delta) || !delta || delta > last - target)) throw BadIndex{};
             target += delta;
         }
-        const auto offset = read32(data.data() + 4 + i * width) & mask;
+        std::uint32_t value;
+        if (packed) {
+            if (used < width) {
+                word |= std::uint64_t(read32(in)) << used;
+                in += 4;
+                used += 32;
+            }
+            value = static_cast<std::uint32_t>(word) & mask;
+            word >>= width;
+            used -= width;
+        } else {
+            value = read32(in) & mask;
+            in += width / 8;
+        }
+        const auto offset = std::uint64_t(value) * scale;
         if (offset > UINT32_MAX - low) throw BadIndex{};
-        keys[i] = (std::uint64_t(target & bucket_mask) << 35) | (std::uint64_t(low + offset) << 3) | kind;
+        keys[i] = (std::uint64_t(target & bucket_mask) << 35) | ((low + offset) << 3) | kind;
     }
-    if (target != last || pos != data.size()) throw BadIndex{};
+    if (target != last || pos != data.size() || word) throw BadIndex{};
     return count;
 }
 
@@ -470,7 +535,7 @@ struct Block {
             if (target != last) throw BadIndex{};
             return;
         }
-        if (format & offset_flag) {
+        if (format & (offset_flag | packed_offset_flag)) {
             count = unpack_offsets(format, first, last, block, keys);
             return;
         }

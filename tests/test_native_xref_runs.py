@@ -125,9 +125,11 @@ def interleaved_data(exe, root):
 def above_disk_quota(exe, root):
     sample = root / "scattered.exe"
     n = 96_000_000
-    write_scattered(sample, n)
+    write_scattered(sample, n, mixed_widths=True)
     def address(i):
         return 0x60001000 + 7 * scattered_ordinal(i)
+    def source(i):
+        return 0x1000 + 7 * i + (i % 64 == 63)
     hot = address(3)
     copies = [(4 << 20) + 8, (8 << 20) + 8]
     with sample.open("r+b") as stream:
@@ -142,10 +144,10 @@ def above_disk_quota(exe, root):
         failed, = session(exe, sample, cache, commands[:1], TMP=missing, TEMP=missing)
         assert "temporary reference I/O failed" in failed["scope"] and not list(cache.rglob("*.qix")), failed
     rows = session(exe, sample, cache, commands + [f"xref {hot:x} 3"])
-    assert rows.pop()["lines"] == [{"rva": 0x1000 + 7 * i, "text": "address"} for i in [3, *copies]]
+    assert rows.pop()["lines"] == [{"rva": source(i), "text": "address"} for i in [3, *copies]]
     for i, row in zip(indices, rows, strict=True):
-        counts(row, n + 1, n)
-        assert row["lines"] == [{"rva": 0x1000 + i * 7, "text": "address"}] and not row["limited"], row
+        counts(row, n + n // 64 + 1, n)
+        assert row["lines"] == [{"rva": source(i), "text": "address"}] and not row["limited"], row
     files = list(cache.rglob("*.qix"))
     directory, = [p for p in files if p.read_bytes()[:8] == b"DFAXDIR1"]
     assert sum(p.stat().st_size for p in files) < 2 << 20
@@ -155,9 +157,9 @@ def above_disk_quota(exe, root):
     no_scratch = dict(TMP=str(root / "missing-temp"), TEMP=str(root / "missing-temp")) if os.name == "nt" else {}
     same, hole, empty, page = session(exe, sample, cache, [f"xref {address(nearby):x} 1",
         f"xref {address(nearby) + 1:x} 1", "xref 4000 1", f"xref {hot:x} 1 1"], **no_scratch)
-    assert same["lines"] == [{"rva": 0x1000 + 7 * nearby, "text": "address"}]
+    assert same["lines"] == [{"rva": source(nearby), "text": "address"}]
     assert not hole["lines"] and not empty["lines"]
-    assert page["lines"] == [{"rva": 0x1000 + 7 * copies[0], "text": "address"}] and page["limited"]
+    assert page["lines"] == [{"rva": source(copies[0]), "text": "address"}] and page["limited"]
     assert all(row["scope"] == rows[0]["scope"] for row in (same, hole, empty, page))
     assert stamp == {p: p.stat().st_mtime_ns for p in cache.rglob("*.qix")}
     # Verify a cached absence cannot hide references after a directory bit
@@ -169,7 +171,7 @@ def above_disk_quota(exe, root):
     bad[64 + missing_id // 8] &= ~(1 << (missing_id % 8))
     directory.write_bytes(bad)
     restored, = session(exe, sample, cache, [f"xref {address(uncached):x} 1"])
-    assert restored["lines"] == [{"rva": 0x1000 + 7 * uncached, "text": "address"}]
+    assert restored["lines"] == [{"rva": source(uncached), "text": "address"}]
     region, = [p for p in files if p != directory and struct.unpack_from("<I", p.read_bytes(), 64)[0] == target_region]
     data = bytearray(region.read_bytes())
     data[-65] ^= 1
@@ -200,7 +202,7 @@ def above_disk_quota(exe, root):
             stream.truncate((256 << 20) - sum(p.stat().st_size for p in published))
         proc.stdin.write(f"xref {address(uncached):x} 1\n".encode())
         proc.stdin.flush()
-        assert json.loads(proc.stdout.readline())["lines"] == [{"rva": 0x1000 + 7 * uncached, "text": "address"}]
+        assert json.loads(proc.stdout.readline())["lines"] == [{"rva": source(uncached), "text": "address"}]
         proc.stdin.close()
         assert proc.wait(timeout=30) == 0
     assert active_dir.exists() and sum(p.stat().st_size for p in busy_cache.rglob("*.qix")) <= 256 << 20

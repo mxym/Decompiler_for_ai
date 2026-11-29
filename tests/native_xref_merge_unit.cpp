@@ -33,6 +33,34 @@ bool check_xref_offsets() {
             }
         }
     }
+    // Non-byte widths cross different word boundaries. A late non-divisible
+    // source invalidates the sampled stride even though the minimum and
+    // maximum still lie on it.
+    for (unsigned bits : {3u, 7u, 9u, 13u, 17u, 20u, 23u, 27u, 31u}) {
+        const auto maximum = (std::uint32_t{1} << bits) - 1;
+        const auto scale = bits > 29 ? 1u : 7u;
+        const auto low = UINT32_MAX - maximum * scale;
+        for (bool outlier : {false, true}) {
+            std::mt19937 random(bits);
+            std::vector<Bucket> buckets(1);
+            EncodedIndex index;
+            std::array<std::uint32_t, 253> sources;
+            for (unsigned i = 0; i < sources.size(); ++i) {
+                auto value = static_cast<std::uint32_t>(random()) & maximum;
+                if (i < 2) value = i ? maximum : 0;
+                sources[i] = low + value * scale;
+                if (outlier && i == 241) sources[i] = low + 1;
+                buckets[0].push_back((std::uint64_t(4 * i) << 35) | (std::uint64_t(sources[i]) << 3) | 4);
+            }
+            index.stats.edges = sources.size();
+            if (!index.flush(buckets, static_cast<std::uint32_t>(sources.size()), true)) return false;
+            for (unsigned i = 0; i < sources.size(); ++i) {
+                const auto answer = index.find(4 * i, 1, 0);
+                if (answer.limited || answer.lines.size() != 1 || answer.lines[0].rva != sources[i] ||
+                    answer.lines[0].text != "memory") return false;
+            }
+        }
+    }
     return true;
 }
 

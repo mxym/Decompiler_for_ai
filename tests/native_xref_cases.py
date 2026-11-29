@@ -219,14 +219,34 @@ def check_xref_cases(exe, tmp, image):
     original = index.read_bytes()
     assert struct.unpack_from("<I", original, 32) == (2,)
     first_row, second_row, payload_start = 60, 76, 92
-    assert struct.unpack_from("<I", original, first_row + 12)[0] & (1 << 28)
+    fmt, = struct.unpack_from("<I", original, first_row + 12)
+    assert fmt & (1 << 27) and struct.unpack_from("<I", original, payload_start + 4) == (7,)
     next_block, = struct.unpack_from("<I", original, second_row + 8)
-    for field, value in ((second_row + 8, next_block - 1), (payload_start, 0xffffffff)):
+    for field, value in ((second_row + 8, next_block - 1), (payload_start, 0xffffffff),
+                         (payload_start + 4, 0), (payload_start + 4, 0xffffffff), (first_row + 12, fmt | (1 << 15))):
         damaged = bytearray(original)
         struct.pack_into("<I", damaged, field, value)
         index.write_bytes(damaged)
         row = json.loads(subprocess.check_output([exe, root / "offsets.exe", f"--xref={targets[0]:x}", "--json"], env=env))
         assert row["lines"] == [expected[targets[0]]] and index.read_bytes() == original
+
+    # Build a version 6 byte-aligned frame from the known PE addresses.
+    # Each source occupies two bytes, with two final padding bytes.
+    legacy = bytearray(original[:payload_start])
+    legacy[:8] = b"ARXREF06"
+    for i, chunk in enumerate((targets[:256], targets[256:])):
+        offsets = [expected[t]["rva"] for t in chunk]
+        low = min(offsets)
+        fmt = (1 << 28) | (1 << 19) | (3 << 16) | len(chunk)
+        struct.pack_into("<II", legacy, first_row + i * 16 + 8, len(legacy) - payload_start, fmt)
+        legacy.extend(struct.pack("<I", low))
+        legacy.extend(b"".join((s - low).to_bytes(2, "little") for s in offsets))
+        legacy.extend(bytes(2))
+        legacy.extend(b - a for a, b in zip(chunk, chunk[1:]))
+    index.write_bytes(legacy)
+    result = subprocess.check_output([exe, root / "offsets.exe", "--xref=-"],
+                                     input="".join(f"{target:x}\n" for target in targets).encode(), env=env)
+    assert list(map(json.loads, result.splitlines())) == rows and index.read_bytes() == legacy
 
     # Export ordinals, TLS and Guard CF supply roots without fabricating calls.
     data = fresh()
