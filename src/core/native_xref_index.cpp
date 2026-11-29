@@ -2,7 +2,6 @@
 #include "native_cache.hpp"
 #include <algorithm>
 #include <array>
-#include <bit>
 #include <cstring>
 #include <utility>
 
@@ -448,10 +447,9 @@ public:
         if ((key & ~source_mask) != wanted_) throw BadIndex{};
         return key & source_mask;
     }
-    std::uint32_t below(std::uint64_t key) {
-        if (key <= first_key) return 0;
-        if (key > last_key) return count;
-        std::uint32_t lo = 0, hi = count;
+    std::uint32_t below(std::uint64_t key, std::uint32_t lo, std::uint32_t hi) {
+        if (key <= first_key) return lo;
+        if (key > last_key) return hi;
         while (lo < hi) {
             const auto mid = lo + (hi - lo) / 2;
             if (at(mid) < key) lo = mid + 1;
@@ -507,6 +505,57 @@ void merge_pair(Hits &a, Hits &b, std::uint32_t skip, std::uint32_t take_count, 
     }
 }
 
+struct RankRange { std::uint32_t lo, hi, cut; };
+
+std::vector<RankRange> seek_page(std::span<Hits *> spans, std::uint64_t skip) {
+    std::uint64_t total = 0;
+    for (const auto *s : spans) total += s->count;
+    std::vector<RankRange> ranks;
+    ranks.reserve(spans.size());
+    auto remaining = skip;
+    for (const auto *s : spans) {
+        const auto others = total - s->count;
+        const auto lo = skip > others ? static_cast<std::uint32_t>(skip - others) : 0u;
+        const auto hi = static_cast<std::uint32_t>(std::min<std::uint64_t>(skip, s->count));
+        ranks.push_back({lo, hi, lo});
+        remaining -= lo;
+    }
+    while (remaining) {
+        std::size_t pivot_run = 0, active = 0;
+        std::uint32_t widest = 0;
+        for (std::size_t i = 0; i < ranks.size(); ++i) {
+            const auto width = ranks[i].hi - ranks[i].lo;
+            if (width) ++active;
+            if (width > widest) { widest = width; pivot_run = i; }
+        }
+        if (active <= 1) {
+            if (remaining > widest) throw BadIndex{};
+            ranks[pivot_run].lo += static_cast<std::uint32_t>(remaining);
+            break;
+        }
+        // Partition on an actual reference. The widest remaining interval
+        // halves at each pass. Break equal source/kind keys by run, then by
+        // ordinal, so even repeated identical keys make progress.
+        const auto mid = ranks[pivot_run].lo + widest / 2;
+        const auto pivot = spans[pivot_run]->at(mid);
+        std::uint64_t before = 0;
+        for (std::size_t i = 0; i < ranks.size(); ++i) {
+            auto &r = ranks[i];
+            r.cut = i == pivot_run ? mid : spans[i]->below(pivot + (i < pivot_run), r.lo, r.hi);
+            before += r.cut - r.lo;
+        }
+        if (before > remaining) {
+            for (auto &r : ranks) r.hi = r.cut;
+        } else {
+            for (auto &r : ranks) r.lo = r.cut;
+            if (before == remaining) break;
+            ++ranks[pivot_run].lo;
+            remaining -= before + 1;
+        }
+    }
+    return ranks;
+}
+
 void merge_hits(std::span<Hits *> spans, std::uint64_t skip, std::uint32_t take_count, NativeAnswer &out) {
     if (!take_count) return;
     if (spans.size() == 1) {
@@ -519,31 +568,16 @@ void merge_hits(std::span<Hits *> spans, std::uint64_t skip, std::uint32_t take_
     }
     struct Head { std::uint64_t key; Hits *hits; std::uint32_t ordinal; };
     const auto later = [](const Head &a, const Head &b) { return a.key > b.key; };
-    std::uint64_t pivot = 0;
-    // Independently traversed paths can interleave in source order. Seek by
-    // total rank across runs before merging a deep page of a popular target.
-    std::uint32_t largest = 0;
-    for (const auto *s : spans) largest = std::max(largest, s->count);
-    // Walking a few consecutive blocks is cheaper than probing blocks across
-    // every run. Scale the crossover with the depth of a run's group directory.
-    const auto scan_limit = group * (1 + std::bit_width(static_cast<std::size_t>(largest) / group));
-    if (skip >= scan_limit) {
-        auto lo = spans.front()->first_key, hi = lo;
-        for (const auto *s : spans) hi = std::max(hi, s->last_key);
-        while (lo < hi) {
-            const auto mid = lo + (hi - lo) / 2;
-            std::uint64_t below = 0;
-            for (auto *s : spans) below += s->below(mid + 1);
-            if (below <= skip) lo = mid + 1;
-            else hi = mid;
-        }
-        pivot = lo;
+    std::vector<RankRange> ranks;
+    if (skip >= group) {
+        ranks = seek_page(spans, skip);
+        skip = 0;
     }
     std::vector<Head> heap;
     heap.reserve(spans.size());
-    for (auto *s : spans) {
-        const auto pos = s->below(pivot);
-        skip -= pos;
+    for (std::size_t i = 0; i < spans.size(); ++i) {
+        auto *s = spans[i];
+        const auto pos = ranks.empty() ? 0u : ranks[i].lo;
         if (pos < s->count) heap.push_back({s->at(pos), s, pos});
     }
     std::make_heap(heap.begin(), heap.end(), later);

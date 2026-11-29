@@ -1,0 +1,53 @@
+#include "native_xref_index.hpp"
+#include <algorithm>
+#include <array>
+#include <random>
+
+bool check_xref_pages() {
+    using namespace dfa::native::xref;
+    constexpr std::array labels{"call", "jump", "branch"};
+    std::mt19937 random(41);
+    for (unsigned runs : {2u, 3u, 7u, 19u}) {
+        EncodedIndex index;
+        std::vector<Bucket> buckets(1);
+        std::array<Bucket, 3> expected;
+        for (unsigned run = 0; run < runs; ++run) {
+            const std::uint32_t count = run % 5 == 0 ? 17 : 991 + random() % 2000;
+            for (std::uint32_t i = 0; i < count; ++i) {
+                const unsigned target = random() % expected.size();
+                // Include identical keys across runs, interleaved high RVAs,
+                // and disjoint source ranges with several kinds per address.
+                std::uint32_t source = 17;
+                unsigned kind = 0;
+                if (target) {
+                    source = target == 1 ? UINT32_MAX - random() % 4096 : run * 4096 + random() % 1024;
+                    kind = random() % labels.size();
+                }
+                const auto key = (std::uint64_t(source) << 3) | kind;
+                expected[target].push_back(key);
+                buckets[0].push_back((std::uint64_t(0x800 + target) << 35) | key);
+            }
+            index.stats.edges += count;
+            if (!index.flush(buckets, count, run + 1 == runs)) return false;
+        }
+        for (unsigned target = 0; target < expected.size(); ++target) {
+            auto &keys = expected[target];
+            std::sort(keys.begin(), keys.end());
+            const auto size = static_cast<std::uint32_t>(keys.size());
+            std::vector<std::uint32_t> skips{0, 1, 254, 255, 256, 257, size / 2, size - 1, size, UINT32_MAX};
+            for (unsigned i = 0; i < 64; ++i) skips.push_back(random() % size);
+            for (auto skip : skips) {
+                const auto limit = 1u + random() % 35;
+                const auto answer = index.find(0x800 + target, limit, skip);
+                const auto count = std::min<std::uint32_t>(limit, size - std::min(skip, size));
+                if (answer.lines.size() != count || answer.limited != (std::uint64_t(skip) + count < size))
+                    return false;
+                for (std::uint32_t i = 0; i < count; ++i) {
+                    const auto key = keys[skip + i];
+                    if (answer.lines[i].rva != (key >> 3) || answer.lines[i].text != labels[key & 7]) return false;
+                }
+            }
+        }
+    }
+    return true;
+}

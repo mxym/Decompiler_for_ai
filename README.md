@@ -39,6 +39,16 @@ ctest --test-dir build -C Release --output-on-failure
 
 Windows 的可执行文件名为 `dfa.exe`，Linux 为 `dfa`。常规回归可选用 Python 3.10 或更新版本运行。将此项目用于其他 CMake 工程时，可链接 `dfa::core` 并包含 `dfa/native_query.hpp`。
 
+大文件测试使用临时生成的 PE 样本。把命令末尾的路径换成本机构建的可执行文件。
+
+```sh
+python tests/test_native_xref_large_code.py build/dfa
+python tests/test_native_xref_runs.py build/dfa
+python tests/test_native_xref_oversize.py build/dfa
+```
+
+要测自己的 PE，可运行 `python tools/bench_native_xref.py build/dfa program.exe --rounds 5`，分别查看首次建索引和新进程复用索引的时间。
+
 ## 覆盖范围
 
 xref 从入口、异常表、导出、TLS 回调和 Guard CF 表开始遍历。文件内容足以确定的间接目标会进入索引，未解析转移和不完整的元数据会标在 `scope`。JSON 的 `limited` 表示还有下一页。大索引按段压缩，持久化配额为 256 MiB，超出时仍可在当前会话继续查询。
