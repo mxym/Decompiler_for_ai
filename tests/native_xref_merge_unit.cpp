@@ -2,6 +2,7 @@
 #include "native_cache.hpp"
 #include "native_image.hpp"
 #include "native_xref_step.hpp"
+#include "native_xref_sources.hpp"
 #include "dfa/mapped_file.hpp"
 #include <algorithm>
 #include <array>
@@ -9,6 +10,104 @@
 #include <cstring>
 #include <fstream>
 #include <random>
+
+bool check_xref_source_sets() {
+    using namespace dfa::native::xref;
+    constexpr std::uint32_t base = 0x1000, region = 0x20000;
+    for (unsigned n : {32u, 193u, 256u}) {
+        std::vector<std::uint8_t> code(256 * 32 + 32, 0x90);
+        Bucket expected;
+        for (unsigned i = 0; i < n; ++i) {
+            const auto offset = n == 32 ? 0 : 32 * ((73 * i) % 256) + (i % 59 == 0);
+            const auto ip = base + offset;
+            const auto target = region + 49 + (n == 32 ? 0 : n == 193 ? i / 3 : 7 * i);
+            auto *p = code.data() + offset;
+            auto kind = Address;
+            unsigned len = 7;
+            if (n != 32 && i % 4 == 0) {
+                *p = 0xe8;
+                len = 5;
+                kind = Call;
+            } else {
+                p[0] = 0x48;
+                p[1] = n != 32 && i % 2 ? 0x8b : 0x8d;
+                p[2] = 5;
+                if (p[1] == 0x8b) kind = Memory;
+            }
+            const auto disp = target - ip - len;
+            std::memcpy(p + len - 4, &disp, 4);
+            expected.push_back((std::uint64_t(target & bucket_mask) << 35) | (std::uint64_t(ip) << 3) | kind);
+        }
+        std::sort(expected.begin(), expected.end());
+        dfa::native::Image image(code);
+        image.pe.image_size = 0x30000;
+        const auto size = static_cast<std::uint32_t>(code.size());
+        image.pe.sections.push_back({".text", base, size, 0, size, 0x20000000});
+        std::array<std::uint8_t, 2048> buffer{};
+        std::uint32_t format = 0;
+        const auto bytes = pack_source_set(expected, buffer, format);
+        if (!bytes) return false;
+        auto frame = std::span(buffer).first(bytes);
+        const auto first = region + static_cast<std::uint32_t>(expected.front() >> 35);
+        const auto last = region + static_cast<std::uint32_t>(expected.back() >> 35);
+        std::array<std::uint64_t, 256> actual{};
+        auto read = [&] { return unpack_source_set(image, first, last, format, frame, actual); };
+        if (read() != n || !std::equal(expected.begin(), expected.end(), actual.begin())) return false;
+        if (unpack_source_set(image, first, last, format, frame.first(bytes - 1), actual) ||
+            unpack_source_set(image, first, last, format | (1u << 30), frame, actual)) return false;
+        frame[8] ^= 1;
+        if (read()) return false;
+        frame[8] ^= 1;
+        if (n == 256) {
+            // A shared frame keeps its own source base and its own checksum.
+            // Move both code and targets to exercise a hit in the second row.
+            constexpr unsigned delta = 0x4000;
+            std::vector<std::uint8_t> both(delta + code.size(), 0x90);
+            std::copy(code.begin(), code.end(), both.begin());
+            std::copy(code.begin(), code.end(), both.begin() + delta);
+            dfa::native::Image full(both);
+            full.pe.image_size = image.pe.image_size;
+            const auto length = static_cast<std::uint32_t>(both.size());
+            full.pe.sections.push_back({".text", base, length, 0, length, 0x20000000});
+            auto shifted = expected;
+            for (auto &key : shifted) key += (std::uint64_t(delta) << 35) + (delta << 3);
+            std::array<std::uint8_t, 2048> other{};
+            std::uint32_t second = 0;
+            if (pack_source_set(shifted, other, second) != bytes || format != second) return false;
+            constexpr unsigned directory = 60 + 2 * 16, shared = 1u << 24;
+            std::vector<std::uint8_t> disk(directory + bytes + 12);
+            auto put = [&](std::size_t off, std::uint32_t value) { std::memcpy(disk.data() + off, &value, 4); };
+            std::memcpy(disk.data(), "ARXREF09", 8);
+            put(20, 2*n); put(32, 2);
+            put(60, first); put(64, last); put(72, format);
+            put(76, first+delta); put(80, last+delta); put(84, static_cast<std::uint32_t>(bytes)); put(88, format | shared);
+            std::memcpy(disk.data() + directory, frame.data(), bytes);
+            const auto alias = directory + bytes;
+            put(alias, 1);
+            std::memcpy(disk.data() + alias + 4, other.data(), 4);
+            std::memcpy(disk.data() + alias + 8, other.data() + 8, 4);
+            auto hit = [&] { return EncodedIndex::from_disk(disk, first + delta, 1, 0, false, &full); };
+            auto answer = hit();
+            if (!answer || answer->limited || answer->lines.size() != 1 || answer->lines[0].text != "call" ||
+                answer->lines[0].rva != static_cast<std::uint32_t>(shifted.front() >> 3)) return false;
+            put(alias, 2);
+            if (hit()) return false;
+            put(alias, 0);
+            if (hit()) return false;
+            put(alias, 1);
+            put(72, format | shared);
+            if (hit()) return false;
+            put(72, format);
+            disk[alias+8] ^= 1;
+            if (hit()) return false;
+        }
+        const auto ip = static_cast<std::uint32_t>(expected.front() >> 3);
+        auto &opcode = code[ip - base + (code[ip - base] == 0x48)];
+        opcode = opcode == 0xe8 ? 0xe9 : opcode == 0x8d ? 0x8b : 0x8d;
+        if (read()) return false; // Same source and target, different kind.
+    }
+    return true;
+}
 
 bool check_xref_cache_batch() {
     using namespace dfa::native;

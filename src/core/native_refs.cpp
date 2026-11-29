@@ -178,7 +178,8 @@ DecodedStep decode_step(const Image &image, const ZydisDecoder &decoder, std::sp
 }
 
 template<bool one_region>
-std::uint32_t trace(const Image &image, EncodedIndex &index, std::vector<Bucket> &buckets, std::uint32_t region) {
+std::uint32_t trace(const Image &image, EncodedIndex &index, std::vector<Bucket> &buckets,
+                    std::vector<std::uint8_t> &literal, std::uint32_t region) {
     const auto ranges = (std::uint64_t(image.pe.image_size) + bucket_mask) >> bucket_shift;
     auto &stats = index.stats;
     std::uint64_t selected = 0;
@@ -233,14 +234,18 @@ std::uint32_t trace(const Image &image, EncodedIndex &index, std::vector<Bucket>
             break;
         }
     }
-    auto add = [&](std::uint32_t target, std::uint32_t ip, xref::Kind kind) {
+    auto add = [&](std::uint32_t target, std::uint32_t ip, xref::Kind kind, bool replayable = false) {
         const auto id = target >> bucket_shift;
         if constexpr (one_region) {
             if (id != region) { ++stats.edges; return; }
         }
         if (recorded == next_flush) {
             next_flush += run_edges;
-            if (!index.flush(buckets, run_edges, false, region)) throw EdgeStorageError{};
+            if (!index.flush(buckets, run_edges, false, region, literal)) throw EdgeStorageError{};
+            std::fill(literal.begin(), literal.end(), 0);
+        }
+        if constexpr (!one_region) {
+            if (!replayable) literal[id] = 1;
         }
         const auto record = (std::uint64_t(target & bucket_mask) << 35) | (std::uint64_t(ip) << 3) | kind;
         auto &bucket = buckets[one_region ? 0 : id];
@@ -268,11 +273,11 @@ std::uint32_t trace(const Image &image, EncodedIndex &index, std::vector<Bucket>
         enqueue(*dest);
         return true;
     };
-    auto relative = [&](std::uint32_t ip, unsigned length, std::int64_t disp, xref::Kind kind) {
+    auto relative = [&](std::uint32_t ip, unsigned length, std::int64_t disp, xref::Kind kind, bool replayable = false) {
         const auto target = std::int64_t(ip) + length + disp;
         if (target >= 0 && target < image.pe.image_size) {
             const auto dest = static_cast<std::uint32_t>(target);
-            add(dest, ip, kind);
+            add(dest, ip, kind, replayable);
             if (kind == Call || kind == Jump || kind == Conditional)
                 enqueue(dest);
         } else if (kind == Call || kind == Jump || kind == Conditional) {
@@ -287,7 +292,8 @@ std::uint32_t trace(const Image &image, EncodedIndex &index, std::vector<Bucket>
             if (ip >= image.pe.image_size || seen(ip))
                 continue;
             const auto delta = ip - text_rva;
-            auto bytes = ip >= text_rva && delta < text.size() ? text.subspan(delta) : image.at(ip, true);
+            const bool primary = ip >= text_rva && delta < text.size();
+            auto bytes = primary ? text.subspan(delta) : image.at(ip, true);
             if (bytes.empty()) {
                 stats.issues |= UnmappedFlow;
                 continue;
@@ -372,7 +378,7 @@ std::uint32_t trace(const Image &image, EncodedIndex &index, std::vector<Bucket>
                     if (step.length) {
                         ++stats.instructions;
                         if (step.kind != Linear && step.kind != Return)
-                            relative(ip, step.length, step.displacement, step.kind);
+                            relative(ip, step.length, step.displacement, step.kind, primary);
                         if (step.kind == Jump || step.kind == Return)
                             break;
                         ip += step.length;
@@ -446,10 +452,13 @@ template<bool one_region = false>
 void collect(const Image &image, EncodedIndex &index, std::uint32_t region = 0) {
     const auto ranges = (std::uint64_t(image.pe.image_size) + bucket_mask) >> bucket_shift;
     std::vector<Bucket> buckets(one_region ? 1 : ranges);
+    // Only direct records from the shared decoder and the same image mapping
+    // may be reconstructed from their instruction bytes on a later lookup.
+    std::vector<std::uint8_t> literal(one_region ? 0 : ranges);
     // Release visited pages, the worklist and pointer state before allocating
     // the final encoded run. Small inputs only need to encode at this point.
-    const auto remaining = trace<one_region>(image, index, buckets, region);
-    if (remaining || !index.stats.edges) index.flush(buckets, remaining, true, region);
+    const auto remaining = trace<one_region>(image, index, buckets, literal, region);
+    if (remaining || !index.stats.edges) index.flush(buckets, remaining, true, region, literal);
 }
 
 std::filesystem::path region_path(const std::filesystem::path &file, std::uint32_t region) {
@@ -659,7 +668,7 @@ NativeAnswer ReferenceIndex::find(const Image &image, const std::filesystem::pat
             if (!directory_.empty()) {
                 if (auto answer = xref::EncodedIndex::empty_region(directory_, id)) return std::move(*answer);
             } else if (stored_->valid()) {
-                if (auto answer = xref::EncodedIndex::from_disk(stored_->bytes(), target, limit, skip))
+                if (auto answer = xref::EncodedIndex::from_disk(stored_->bytes(), target, limit, skip, false, &image))
                     return std::move(*answer);
             }
             if (mapped_region_ != id) {
@@ -670,7 +679,7 @@ NativeAnswer ReferenceIndex::find(const Image &image, const std::filesystem::pat
                                                         : std::span<const std::uint8_t>{};
             }
             if (!region_bytes_.empty()) {
-                if (auto answer = xref::EncodedIndex::from_disk(region_bytes_, target, limit, skip, true)) {
+                if (auto answer = xref::EncodedIndex::from_disk(region_bytes_, target, limit, skip, true, &image)) {
                     published_.insert(id);
                     return std::move(*answer);
                 }
@@ -704,7 +713,9 @@ NativeAnswer ReferenceIndex::find(const Image &image, const std::filesystem::pat
             stored_.reset();
             mapped_region_ = UINT32_MAX;
         }
-        xref::EncodedIndex index;
+        // A verified quota directory already selected regional persistence.
+        // A full fallback in this session can answer and publish from RAM.
+        xref::EncodedIndex index{file.empty() || directory_saved_ ? nullptr : &image};
         collect(image, index);
         if (index.stats.stop != xref::Complete) return index.find(target, limit, skip);
         if (!file.empty()) {
@@ -713,7 +724,7 @@ NativeAnswer ReferenceIndex::find(const Image &image, const std::filesystem::pat
             if (!regional_ && index.save(file)) {
                 stored_.emplace(file);
                 if (stored_->valid()) {
-                    if (auto answer = xref::EncodedIndex::from_disk(stored_->bytes(), target, limit, skip))
+                    if (auto answer = xref::EncodedIndex::from_disk(stored_->bytes(), target, limit, skip, false, &image))
                         return std::move(*answer);
                 }
                 stored_.reset();

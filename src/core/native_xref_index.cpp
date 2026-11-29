@@ -1,5 +1,6 @@
 #include "native_xref_index.hpp"
 #include "native_cache.hpp"
+#include "native_xref_sources.hpp"
 #include "native_xref_step.hpp"
 #include "dfa/sha256.hpp"
 #include <algorithm>
@@ -47,9 +48,10 @@ void describe(NativeAnswer &result, const Stats &s) {
 // most 65535, leaving room to encode its kind in the low bits of a varint.
 constexpr std::string_view magic = "ARXREF08";
 bool run_signature(const std::uint8_t *p) {
-    return !std::memcmp(p, magic.data(), 7) && p[7] >= '5' && p[7] <= '8';
+    return !std::memcmp(p, magic.data(), 7) && p[7] >= '5' && p[7] <= '9';
 }
 constexpr std::size_t index_header_size = 60, slot = 16, group = 256;
+constexpr std::uint32_t shared_source_flag = 1u << 24;
 using Bytes = std::vector<std::uint8_t>;
 void put32(std::uint8_t *out, std::uint32_t n) {
     for (unsigned i = 0; i < 4; ++i)
@@ -361,8 +363,14 @@ void write_header(std::uint8_t *out, std::string_view signature, const Stats &s,
     for (std::size_t i = 0; i < fields.size(); ++i) put32(out + 8 + i * 4, fields[i]);
 }
 
+void add_plan(std::uint32_t id, const Bucket &records, Bytes &rows, Bytes &pool, std::size_t earlier = 0);
+struct RunPlans {
+    std::span<const std::uint8_t> literal;
+    Bytes &rows, &pool;
+    std::size_t earlier;
+};
 Bytes encode(std::vector<Bucket> &buckets, const Stats &s, std::uint32_t count, std::size_t previous_bytes,
-             std::uint32_t first_bucket = 0) {
+             std::uint32_t first_bucket = 0, RunPlans *plans = nullptr) {
     std::size_t groups = 0;
     for (const auto &bucket : buckets) groups += (bucket.size() + group - 1) / group;
     const auto directory = index_header_size + groups * slot;
@@ -388,6 +396,7 @@ Bytes encode(std::vector<Bucket> &buckets, const Stats &s, std::uint32_t count, 
         const bool regular_bucket = strided(bucket);
         if (!regular_bucket) sort_bucket(bucket, scratch);
         const auto base = static_cast<std::uint32_t>((first_bucket + id) << bucket_shift);
+        bool uses_image = false;
         auto target_of = [base](std::uint64_t v) { return base | static_cast<std::uint32_t>(v >> 35); };
         for (std::size_t i = 0; i < bucket.size(); i += group) {
             const auto end = std::min(i + group, bucket.size());
@@ -415,6 +424,12 @@ Bytes encode(std::vector<Bucket> &buckets, const Stats &s, std::uint32_t count, 
                 write += 4 + records.size() - 1 + records.size() / 2;
                 format = bias_flag | (static_cast<std::uint32_t>(records.front() & 7) << 16) |
                          static_cast<std::uint32_t>(records.size());
+                target = target_of(records.back());
+            } else if (const auto bytes = plans && !plans->literal[id] ?
+                       pack_source_set(records, std::span(encoded).first(2 * records.size()), format) : 0; bytes) {
+                out[7] = '9';
+                uses_image = true;
+                write += bytes;
                 target = target_of(records.back());
             } else if (const auto bytes = pack_offsets(records, base, write, format); bytes) {
                 write += bytes;
@@ -445,6 +460,7 @@ Bytes encode(std::vector<Bucket> &buckets, const Stats &s, std::uint32_t count, 
             put32(out.data() + row + 12, format ? format : static_cast<std::uint32_t>(n));
             row += slot;
         }
+        if (uses_image) add_plan(base >> bucket_shift, bucket, plans->rows, plans->pool, plans->earlier);
         Bucket().swap(bucket);
     }
     return out;
@@ -547,7 +563,7 @@ struct Block {
         if (value > at(count - 1)) return count;
         return static_cast<unsigned>(1 + (value - 1 - base) / stride);
     }
-    void read(const std::uint8_t *row, std::span<const std::uint8_t> payload) {
+    void read(const std::uint8_t *row, std::span<const std::uint8_t> payload, const Image *image, std::uint32_t ordinal = 0) {
         const auto first = read32(row), last = read32(row + 4), off = read32(row + 8), format = read32(row + 12);
         if (off > payload.size() || last < first || (first >> bucket_shift) != (last >> bucket_shift))
             throw BadIndex{};
@@ -556,6 +572,26 @@ struct Block {
             return (std::uint64_t(target & bucket_mask) << 35) | (std::uint64_t(source) << 3) | kind;
         };
         regular = (format & stride_flag) != 0;
+        if (format & source_set_flag) {
+            if (!image) throw BadIndex{};
+            if (format & shared_source_flag) {
+                if (block.size() != 12) throw BadIndex{};
+                const auto back = read32(block.data());
+                if (!back || back > ordinal) throw BadIndex{};
+                const auto *original = row - std::size_t(back) * slot;
+                const auto start = read32(original + 8), end = read32(original + slot + 8);
+                if (read32(original + 12) != (format ^ shared_source_flag) || start > end || end > off ||
+                    end - start < 12 || end - start > group * 8) throw BadIndex{};
+                std::array<std::uint8_t, group * 8> frame;
+                std::memcpy(frame.data(), payload.data() + start, end - start);
+                std::memcpy(frame.data(), block.data() + 4, 4);
+                std::memcpy(frame.data() + 8, block.data() + 8, 4);
+                count = unpack_source_set(*image, first, last, format ^ shared_source_flag,
+                                          std::span(frame).first(end - start), keys);
+            } else count = unpack_source_set(*image, first, last, format, block, keys);
+            if (!count) throw BadIndex{};
+            return;
+        }
         if (regular || (format & nibble_flag)) {
             count = format & 0xffff;
             const auto kind = (format & ~(regular ? stride_flag : nibble_flag)) >> 16;
@@ -636,8 +672,9 @@ public:
     std::uint64_t first_key = 0, last_key = 0;
     std::uint32_t count = 0;
 
-    void open(std::span<const std::uint8_t> data, std::uint32_t wanted) {
+    void open(std::span<const std::uint8_t> data, std::uint32_t wanted, const Image *image) {
         if (data.size() < index_header_size || !run_signature(data.data())) throw BadIndex{};
+        image_ = data[7] == '9' ? image : nullptr;
         const auto groups = read32(data.data() + 32);
         if (groups > (data.size() - index_header_size) / slot) throw BadIndex{};
         groups_ = groups;
@@ -698,6 +735,7 @@ public:
 
 private:
     const std::uint8_t *rows_ = nullptr;
+    const Image *image_ = nullptr;
     std::span<const std::uint8_t> payload_;
     std::uint64_t wanted_ = 0;
     std::uint32_t groups_ = 0, first_row_ = 0, cached_ = UINT32_MAX, begin_ = 0;
@@ -708,7 +746,7 @@ private:
             if (i >= groups_) throw BadIndex{};
             const auto end = i + 1 < groups_ ? read32(row(i + 1) + 8) : payload_.size();
             if (end > payload_.size()) throw BadIndex{};
-            block_.read(row(i), payload_.first(end));
+            block_.read(row(i), payload_.first(end), image_, i);
             cached_ = i;
         }
     }
@@ -841,12 +879,12 @@ void merge_hits(std::span<Hits *> spans, std::uint64_t skip, std::uint32_t take_
 using View = std::span<const std::uint8_t>;
 
 NativeAnswer lookup(const Stats &stats, std::span<const View> parts, std::uint32_t wanted, std::uint32_t limit,
-                    std::uint32_t skip) {
+                    std::uint32_t skip, const Image *image) {
     NativeAnswer answer;
     describe(answer, stats);
     if (parts.size() == 1) {
         Hits hits;
-        hits.open(parts.front(), wanted);
+        hits.open(parts.front(), wanted, image);
         if (skip < hits.count) {
             const auto take_count = std::min(limit, hits.count - skip);
             for (std::uint32_t i = 0; i < take_count; ++i) emit(answer, hits.at(skip + i));
@@ -859,7 +897,7 @@ NativeAnswer lookup(const Stats &stats, std::span<const View> parts, std::uint32
     std::uint64_t total = 0;
     for (const auto part : parts) {
         auto &hits = matches.emplace_back();
-        hits.open(part, wanted);
+        hits.open(part, wanted, image);
         if (hits.count) total += hits.count;
         else matches.pop_back();
     }
@@ -890,13 +928,83 @@ NativeAnswer lookup(const Stats &stats, std::span<const View> parts, std::uint32
 }
 } // namespace
 
-bool EncodedIndex::flush(std::vector<Bucket> &buckets, std::uint32_t count, bool final, std::uint32_t first_bucket) {
-    auto bytes = encode(buckets, stats, count, parts_.empty() ? 0 : parts_.back().bytes().size(), first_bucket);
+void EncodedIndex::Part::find_shared(View run) {
+    if (run[7] != '9') return;
+    const auto groups = read32(run.data() + 32);
+    const auto rows = run.subspan(index_header_size, std::size_t(groups) * slot);
+    const auto data = run.subspan(index_header_size + rows.size());
+    auto field = [&](unsigned i, unsigned offset) { return read32(rows.data() + i * slot + offset); };
+    auto frame = [&](unsigned i) {
+        const auto begin = field(i, 8);
+        const auto end = i + 1 == groups ? data.size() : field(i + 1, 8);
+        return data.subspan(begin, end - begin);
+    };
+    std::vector<std::uint32_t> table(std::bit_ceil(2u * groups));
+    const auto shift = 32 - std::countr_zero(static_cast<unsigned>(table.size()));
+    for (unsigned i = 0; i < groups; ++i) {
+        const auto format = field(i, 12);
+        if (!(format & source_set_flag)) continue;
+        const auto f = frame(i);
+        // A collision can only miss a sharing opportunity. Compare every
+        // layout byte before replacing it with a reference to the earlier row.
+        const auto h = read32(f.data() + 12) ^ std::rotl(read32(f.data() + f.size() / 2), 11) ^
+                       std::rotl(read32(f.data() + f.size() - 4), 19) ^ format;
+        auto &entry = table[(h * 0x9e3779b1u) >> shift];
+        if (entry && field(entry - 1, 12) == format) {
+            const auto prior = frame(entry - 1);
+            if (prior.size() == f.size() && read32(prior.data() + 4) == read32(f.data() + 4) &&
+                !std::memcmp(prior.data() + 12, f.data() + 12, f.size() - 12)) {
+                shared.emplace_back(i, i - (entry - 1));
+                savings += f.size() - 12;
+                continue;
+            }
+        }
+        entry = i + 1;
+    }
+}
+
+std::vector<std::uint8_t> EncodedIndex::Part::compact() const {
+    const auto run = bytes();
+    const auto groups = read32(run.data() + 32);
+    const auto header = index_header_size + std::size_t(groups) * slot;
+    Bytes out(disk_size());
+    std::memcpy(out.data(), run.data(), header);
+    auto next = shared.begin();
+    std::size_t written = header;
+    for (unsigned i = 0; i < groups; ++i) {
+        const auto row = index_header_size + i * slot;
+        const auto begin = header + read32(run.data() + row + 8);
+        const auto end = i + 1 == groups ? run.size() : header + read32(run.data() + row + slot + 8);
+        put32(out.data() + row + 8, static_cast<std::uint32_t>(written - header));
+        if (next != shared.end() && next->first == i) {
+            put32(out.data() + row + 12, read32(run.data() + row + 12) | shared_source_flag);
+            put32(out.data() + written, next->second);
+            std::memcpy(out.data() + written + 4, run.data() + begin, 4);
+            std::memcpy(out.data() + written + 8, run.data() + begin + 8, 4);
+            written += 12;
+            ++next;
+        } else {
+            std::memcpy(out.data() + written, run.data() + begin, end - begin);
+            written += end - begin;
+        }
+    }
+    return out;
+}
+
+bool EncodedIndex::flush(std::vector<Bucket> &buckets, std::uint32_t count, bool final, std::uint32_t first_bucket,
+                         std::span<const std::uint8_t> literal) {
+    const auto previous = parts_.empty() ? 0 : parts_.back().bytes().size();
+    const bool use_image = source_ && literal.size() == buckets.size() && (count == run_edges || !parts_.empty());
     auto &part = parts_.emplace_back();
+    RunPlans plans{literal, part.plan_rows, part.plan_pool, plan_bytes_};
+    auto bytes = encode(buckets, stats, count, previous, first_bucket, use_image ? &plans : nullptr);
+    plan_bytes_ += part.plan_rows.size() + part.plan_pool.size();
+    part.find_shared(bytes);
+    resident_ += part.shared.capacity() * sizeof(part.shared[0]);
     // Keep common inputs entirely in memory until atomic publication. Beyond
     // the budget, only the current raw run and one encoding buffer are needed.
     constexpr std::size_t resident_limit = 128u << 20;
-    const auto room = resident_limit - std::min(resident_limit, resident_);
+    const auto room = resident_limit - std::min(resident_limit, resident_ + plan_bytes_);
     const bool spill = !final && bytes.size() > room;
     if (spill && part.mapping.store(bytes)) return true;
     const auto spare = bytes.capacity() - bytes.size();
@@ -911,18 +1019,18 @@ bool EncodedIndex::flush(std::vector<Bucket> &buckets, std::uint32_t count, bool
 NativeAnswer EncodedIndex::find(std::uint32_t target, std::uint32_t limit, std::uint32_t skip) const {
     if (parts_.size() == 1) {
         const auto view = parts_.front().bytes();
-        return lookup(stats, {&view, 1}, target, limit, skip);
+        return lookup(stats, {&view, 1}, target, limit, skip, source_);
     }
     std::vector<View> views;
     views.reserve(parts_.size());
     for (const auto &part : parts_) views.push_back(part.bytes());
-    return lookup(stats, views, target, limit, skip);
+    return lookup(stats, views, target, limit, skip, source_);
 }
 
 bool EncodedIndex::exceeds_disk_limit() const {
     const bool single = parts_.size() == 1;
     std::uint64_t size = single ? 0 : set_header_size + parts_.size() * sizeof(std::uint32_t);
-    for (const auto &part : parts_) size += part.bytes().size();
+    for (const auto &part : parts_) size += part.disk_size();
     return size > xref_file_limit;
 }
 
@@ -937,11 +1045,13 @@ bool EncodedIndex::save(const std::filesystem::path &path) const {
                          static_cast<std::uint32_t>(parts_.size()));
             put32(head.data() + index_header_size, static_cast<std::uint32_t>(stats.edges >> 32));
             for (std::size_t i = 0; i < parts_.size(); ++i)
-                put32(head.data() + set_header_size + i * 4, static_cast<std::uint32_t>(parts_[i].bytes().size()));
+                put32(head.data() + set_header_size + i * 4, static_cast<std::uint32_t>(parts_[i].disk_size()));
             out.write(reinterpret_cast<const char *>(head.data()), static_cast<std::streamsize>(head.size()));
         }
         for (const auto &part : parts_) {
-            const auto view = part.bytes();
+            Bytes compact;
+            if (!part.shared.empty()) compact = part.compact();
+            const auto view = compact.empty() ? part.bytes() : View(compact);
             out.write(reinterpret_cast<const char *>(view.data()), static_cast<std::streamsize>(view.size()));
             if (!out) return false;
         }
@@ -957,15 +1067,29 @@ std::string record_digest(const Bucket &records) {
 }
 
 struct DirectoryCursor {
-    View rows, payload;
+    View rows, payload, plans, plan_pool;
+    bool copy_plan(std::uint32_t id, Bytes &output, Bytes &pool) {
+        while (!plans.empty() && read32(plans.data()) < id) plans = plans.subspan(plan_row);
+        if (plans.empty() || read32(plans.data()) != id) return false;
+        const auto *plan = plans.data();
+        const auto size = std::size_t(read32(plan + 12) + read32(plan + 16)) * 8;
+        if (directory_size + output.size() + plan_row + pool.size() + size > directory_limit) return false;
+        const auto off = read32(plan + 8);
+        const auto dest = output.size();
+        output.insert(output.end(), plan, plan + plan_row);
+        put32(output.data() + dest + 8, static_cast<std::uint32_t>(pool.size()));
+        const auto bytes = plan_pool.subspan(off, size);
+        pool.insert(pool.end(), bytes.begin(), bytes.end());
+        return true;
+    }
     std::uint32_t region() const { return rows.empty() ? region_count : read32(rows.data()) >> bucket_shift; }
-    void consume(std::uint32_t id, Bucket &records, Block &block, bool &fits, bool &ordered) {
+    void consume(std::uint32_t id, Bucket &records, Block &block, bool &fits, bool &ordered, const Image *image) {
         while (region() == id) {
             const auto *row = rows.data();
             rows = rows.subspan(slot);
             if (!fits) continue;
             const auto end = rows.empty() ? payload.size() : read32(rows.data() + 8);
-            block.read(row, payload.first(end));
+            block.read(row, payload.first(end), image);
             if (records.size() + block.count > plan_record_limit) {
                 fits = false;
                 continue;
@@ -983,8 +1107,9 @@ struct DirectoryCursor {
 // Each span starts and ends at a known source instruction. Store resolved
 // indirect edges verbatim because their target can depend on earlier paths.
 // The digest covers the precise target/source/kind sequence, including duplicates.
-void add_plan(std::uint32_t id, const Bucket &records, Bytes &rows, Bytes &pool) {
-    if (records.empty()) return;
+void add_plan(std::uint32_t id, const Bucket &records, Bytes &rows, Bytes &pool, std::size_t earlier) {
+    if (records.empty() || records.size() > plan_record_limit ||
+        directory_size + earlier + rows.size() + plan_row + pool.size() > directory_limit) return;
     struct Range { std::uint32_t first = UINT32_MAX, last = 0; };
     std::array<Range, 1u << (32 - source_tile_shift)> tiles{};
     std::vector<std::uint32_t> touched;
@@ -1010,7 +1135,7 @@ void add_plan(std::uint32_t id, const Bucket &records, Bytes &rows, Bytes &pool)
         literals = records;
     }
     const auto extra = 8 * (touched.size() + literals.size());
-    if (directory_size + rows.size() + plan_row + pool.size() + extra > directory_limit) return;
+    if (directory_size + earlier + rows.size() + plan_row + pool.size() + extra > directory_limit) return;
     std::uint64_t bytes = 0;
     for (auto tile : touched) bytes += std::uint64_t(tiles[tile].last) - tiles[tile].first + 1;
     if (bytes > scan_byte_limit) return;
@@ -1046,7 +1171,8 @@ bool EncodedIndex::save_directory(const std::filesystem::path &path) const {
             const auto view = part.bytes();
             const auto size = std::size_t(read32(view.data() + 32)) * slot;
             auto &cursor = cursors.emplace_back(DirectoryCursor{view.subspan(index_header_size, size),
-                                                                 view.subspan(index_header_size + size)});
+                                                                 view.subspan(index_header_size + size),
+                                                                 part.plan_rows, part.plan_pool});
             next = std::min(next, cursor.region());
         }
         Bucket records;
@@ -1057,8 +1183,19 @@ bool EncodedIndex::save_directory(const std::filesystem::path &path) const {
             head[set_header_size + id / 8] |= static_cast<std::uint8_t>(1u << (id % 8));
             records.clear();
             bool fits = directory_size + rows.size() + plan_row + pool.size() < directory_limit, ordered = true;
+            if (fits) {
+                auto only = cursors.end();
+                for (auto it = cursors.begin(); it != cursors.end(); ++it) {
+                    if (it->region() != id) continue;
+                    if (only != cursors.end()) { only = cursors.end(); break; }
+                    only = it;
+                }
+                // The precomputed proof covers the entire region only when
+                // no other run contributes records to the same target range.
+                if (only != cursors.end() && only->copy_plan(id, rows, pool)) fits = false;
+            }
             for (auto &cursor : cursors) {
-                cursor.consume(id, records, block, fits, ordered);
+                cursor.consume(id, records, block, fits, ordered, source_);
                 next = std::min(next, cursor.region());
             }
             if (fits) {
@@ -1082,7 +1219,7 @@ bool EncodedIndex::save_directory(const std::filesystem::path &path) const {
 
 bool EncodedIndex::cache_region(const std::filesystem::path &path, std::uint32_t region,
                                 const std::filesystem::path &directory, CacheWrite *deferred) const {
-    struct Slice { View rows, payload; std::uint32_t offset; };
+    struct Slice { View rows, payload; std::uint32_t offset; std::uint8_t version; };
     std::vector<Slice> slices;
     std::size_t size = region_header_size + 64;
     for (const auto &part : parts_) {
@@ -1103,7 +1240,7 @@ bool EncodedIndex::cache_region(const std::filesystem::path &path, std::uint32_t
         if (first == end) continue;
         const auto offset = read32(rows.data() + first * slot + 8);
         const auto stop = end == groups ? payload.size() : read32(rows.data() + end * slot + 8);
-        Slice slice{rows.subspan(first * slot, (end - first) * slot), payload.subspan(offset, stop - offset), offset};
+        Slice slice{rows.subspan(first * slot, (end - first) * slot), payload.subspan(offset, stop - offset), offset, data[7]};
         size += 4 + index_header_size + slice.rows.size() + slice.payload.size();
         if (size > xref_file_limit - directory_size) return true;
         slices.push_back(slice);
@@ -1136,6 +1273,7 @@ bool EncodedIndex::cache_region(const std::filesystem::path &path, std::uint32_t
             // Coverage counters belong to the outer header. These inner
             // views carry just the directory and compressed data for one run.
             write_header(head.data(), magic, {}, 0, static_cast<std::uint32_t>(s.rows.size() / slot));
+            head[7] = s.version;
             std::memcpy(head.data() + index_header_size, s.rows.data(), s.rows.size());
             for (std::size_t i = 0; i < s.rows.size(); i += slot)
                 put32(head.data() + index_header_size + i + 8, read32(s.rows.data() + i + 8) - s.offset);
@@ -1256,7 +1394,7 @@ std::optional<EncodedIndex> EncodedIndex::recover_region(View directory, const I
 }
 
 std::optional<NativeAnswer> EncodedIndex::from_disk(View data, std::uint32_t target,
-                                                     std::uint32_t limit, std::uint32_t skip, bool region) {
+                                                     std::uint32_t limit, std::uint32_t skip, bool region, const Image *image) {
     if (data.size() < index_header_size || data.size() > xref_file_limit) return {};
     const bool region_header = std::memcmp(data.data(), region_magic.data(), region_magic.size()) == 0;
     if (region != region_header) return {};
@@ -1264,7 +1402,7 @@ std::optional<NativeAnswer> EncodedIndex::from_disk(View data, std::uint32_t tar
         auto stats = read_stats(data.data());
         if (run_signature(data.data())) {
             if (stats.edges > run_edges) return {};
-            return lookup(stats, {&data, 1}, target, limit, skip);
+            return lookup(stats, {&data, 1}, target, limit, skip, image);
         }
         if (data.size() < set_header_size) return {};
         stats.edges |= std::uint64_t(read32(data.data() + index_header_size)) << 32;
@@ -1298,7 +1436,7 @@ std::optional<NativeAnswer> EncodedIndex::from_disk(View data, std::uint32_t tar
             remaining -= count;
         }
         if (!tail.empty()) return {};
-        return lookup(stats, parts, target, limit, skip);
+        return lookup(stats, parts, target, limit, skip, image);
     } catch (const BadIndex &) {
         return {};
     }

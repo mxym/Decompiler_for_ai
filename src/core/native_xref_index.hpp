@@ -3,6 +3,7 @@
 #include "native_xref_scratch.hpp"
 #include "dfa/native_query.hpp"
 #include <span>
+#include <utility>
 
 namespace dfa::native { struct Image; struct CacheWrite; }
 namespace dfa::native::xref {
@@ -28,10 +29,12 @@ struct EdgeStorageError {};
 
 class EncodedIndex {
 public:
+    explicit EncodedIndex(const Image *source = nullptr) : source_(source) {}
     Stats stats;
     // Each non-final flush contains run_edges references. If scratch storage
     // fails, the completed run is kept so the caller can report exact coverage.
-    bool flush(std::vector<Bucket> &buckets, std::uint32_t count, bool final, std::uint32_t first_bucket = 0);
+    bool flush(std::vector<Bucket> &buckets, std::uint32_t count, bool final, std::uint32_t first_bucket = 0,
+               std::span<const std::uint8_t> literal = {});
     NativeAnswer find(std::uint32_t target, std::uint32_t limit, std::uint32_t skip) const;
     bool exceeds_disk_limit() const;
     // A recovered single run can be retained for a pending cache write.
@@ -53,18 +56,28 @@ public:
                                                        const Image &image, std::uint32_t region, std::uint64_t &work);
     static std::span<const std::uint8_t> checked_region(std::span<const std::uint8_t> file, std::uint32_t region);
     static std::optional<NativeAnswer> from_disk(std::span<const std::uint8_t> data, std::uint32_t target,
-                                                  std::uint32_t limit, std::uint32_t skip, bool regional = false);
+                                                  std::uint32_t limit, std::uint32_t skip, bool regional = false,
+                                                  const Image *source = nullptr);
 
 private:
     struct Part {
         std::vector<std::uint8_t> memory;
+        std::vector<std::uint8_t> plan_rows, plan_pool;
+        // Canonical runs remain independently sliceable for regional caches.
+        // Only the full disk representation shares equal source-offset frames.
+        std::vector<std::pair<std::uint32_t, std::uint32_t>> shared;
+        std::size_t savings = 0;
         ScratchMapping mapping;
         std::span<const std::uint8_t> bytes() const {
             return memory.empty() ? mapping.bytes() : std::span<const std::uint8_t>(memory);
         }
+        void find_shared(std::span<const std::uint8_t> run);
+        std::vector<std::uint8_t> compact() const;
+        std::size_t disk_size() const { return bytes().size() - savings; }
     };
     std::vector<Part> parts_;
-    std::size_t resident_ = 0;
+    const Image *source_;
+    std::size_t resident_ = 0, plan_bytes_ = 0;
 };
 
 // Number of decode steps, or zero if the span could not be walked exactly.

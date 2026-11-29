@@ -166,10 +166,10 @@ def interleaved_data(exe, root):
 
 def above_disk_quota(exe, root):
     sample = root / "scattered.exe"
-    n = 112_000_000
-    write_scattered(sample, n, mixed_widths=True)
+    n = 160_000_000
+    write_scattered(sample, n, mixed_widths=True, banks=4)
     def address(i):
-        return 0x60001000 + 7 * scattered_ordinal(i)
+        return 0x60001000 + 7 * scattered_ordinal(i, 4)
     def source(i):
         return 0x1000 + 7 * i + (i % 64 == 63)
     hot = address(3)
@@ -192,7 +192,8 @@ def above_disk_quota(exe, root):
         assert row["lines"] == [{"rva": source(i), "text": "address"}] and not row["limited"], row
     files = list(cache.rglob("*.qix"))
     directory, = [p for p in files if p.read_bytes()[:8] == b"DFAXDIR2"]
-    assert sum(p.stat().st_size for p in files) < 2 << 20
+    assert directory.stat().st_size <= 16 << 20
+    assert sum(p.stat().st_size for p in files if p != directory) < 1 << 20
     target_region = address(1) >> 16
     nearby = next(i for i in range(4, 1 << 20) if address(i) >> 16 == target_region)
     stamp = {p: p.stat().st_mtime_ns for p in files}

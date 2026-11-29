@@ -1,4 +1,4 @@
-"""Exercise cross-process xref reuse above the former 128 MiB disk limit.
+"""Exercise cross-process xref reuse with large, scattered reference sets.
 
 This opt-in stress test writes a 641 MiB PE and never executes its contents.
 Run with the release CLI path. Timings include the stdin/stdout round trip.
@@ -47,19 +47,20 @@ def write_blocks(path, count, block):
         out.write(bytes((-size) % 512))
 
 
-def scattered_ordinal(i):
+def scattered_ordinal(i, banks=1):
     # Each odd multiplication and xor-shift is invertible within this bank.
     mask = (1 << 20) - 1
-    low = i & mask
+    phase = (i >> 20) % banks
+    low = (i & mask) ^ ((phase * 0x67d8b) & mask)
     low = ((low ^ (low >> 10)) * 0x6c8e9cf5) & mask
     low = ((low ^ (low >> 9)) * 0x5bd1e995) & mask
     return (i & ~mask) | (low ^ (low >> 10))
 
 
-def write_scattered(path, count, *, mixed_widths=False):
-    block = bytearray(bytes.fromhex("48 8d 05 00 00 00 00") * (1 << 20))
-    for i in range(1 << 20):
-        displacement = 0x5ffffff9 + (scattered_ordinal(i) - i) * 7
+def write_scattered(path, count, *, mixed_widths=False, banks=1):
+    block = bytearray(bytes.fromhex("48 8d 05 00 00 00 00") * ((1 << 20) * banks))
+    for i in range((1 << 20) * banks):
+        displacement = 0x5ffffff9 + (scattered_ordinal(i, banks) - i) * 7
         struct.pack_into("<i", block, i * 7 + 3, displacement)
     if mixed_widths:
         # NOP + six-byte LEA EAX has the same end and displacement field as
@@ -72,12 +73,14 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("binary", type=Path)
     parser.add_argument("--mixed-widths", action="store_true", help="vary instruction alignment within each source bank")
+    parser.add_argument("--vary-banks", action="store_true", help="give each bank in a full index run a distinct permutation")
     args = parser.parse_args()
     count = 96_000_000
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)
         sample = root / "oversize.exe"
-        write_scattered(sample, count, mixed_widths=args.mixed_widths)
+        banks = 4 if args.vary_banks else 1
+        write_scattered(sample, count, mixed_widths=args.mixed_widths, banks=banks)
         cache = root / "cache"
         with subprocess.Popen(
             [args.binary.resolve(), sample, "--xref=-", "--native-limit=1"],
@@ -89,7 +92,7 @@ def main():
                 for ordinal in (0, 1, 63, count // 2, count - 1, 0):
                     source = 0x1000 + ordinal * 7 + (args.mixed_widths and ordinal % 64 == 63)
                     start = perf_counter()
-                    proc.stdin.write(f"{0x60001000 + 7 * scattered_ordinal(ordinal):x}\n".encode("ascii"))
+                    proc.stdin.write(f"{0x60001000 + 7 * scattered_ordinal(ordinal, banks):x}\n".encode("ascii"))
                     proc.stdin.flush()
                     row = json.loads(proc.stdout.readline())
                     elapsed.append((perf_counter() - start) * 1000)
@@ -101,14 +104,14 @@ def main():
                 if proc.poll() is None:
                     proc.kill()
             index, = cache.rglob("*.qix")
-            assert (128 << 20) < index.stat().st_size <= (256 << 20)
+            assert index.stat().st_size <= (256 << 20)
             with index.open("rb") as stream:
                 assert stream.read(8) == b"ARXSET01"
             stamp = index.stat().st_mtime_ns
             # A different process can query a previously unseen region even
             # when temporary reference storage is unavailable.
             ordinal = count * 3 // 4 + 63
-            target = 0x60001000 + 7 * scattered_ordinal(ordinal)
+            target = 0x60001000 + 7 * scattered_ordinal(ordinal, banks)
             env = dict(os.environ, DFA_CACHE=str(cache))
             if os.name == "nt":
                 env.update(TMP=str(root / "missing-temp"), TEMP=str(root / "missing-temp"))
