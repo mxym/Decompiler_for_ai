@@ -2,6 +2,7 @@
 import json
 import os
 from pathlib import Path
+import random
 import struct
 import subprocess
 import sys
@@ -67,12 +68,11 @@ def beyond_instructions(exe, root):
     print(f"PASS {n + 2} instruction starts", flush=True)
 
 
-def popular(exe, root):
-    # Traverse eight address bands in an order that interleaves their source ranges.
+def popular(exe, root, order=(0, 4, 1, 5, 2, 6, 3, 7)):
+    # Traverse address bands in an order that interleaves their source ranges.
     # All LEAs/MOVs reference one target. Each band boundary has an unrelated jump.
     sample = root / "popular.exe"
     per_bank = 1 << 20
-    order = [0, 4, 1, 5, 2, 6, 3, 7]
     n = len(order) * per_bank
     base, target = 0x1000, 0x800
     stride = per_bank * 7 + 5
@@ -92,6 +92,8 @@ def popular(exe, root):
                 out.write(b"\xc3" + bytes(4))
         out.write(bytes((-size) % 512))
     skips = [0, 254, 256, 4095, 4096, per_bank - 1, per_bank + 21, 4 * per_bank - 5, n - 3, n - 1, n, 0xffffffff]
+    skips += [bank * per_bank + offset for bank in range(1, len(order)) for offset in (-2, 0, 2)]
+    skips += random.Random(21).sample(range(n), 64)
     commands = [f"xref {target:x} 6 {skip}" for skip in skips]
     cache = root / "popular-cache"
     first = session(exe, sample, cache, commands)
@@ -255,3 +257,4 @@ if __name__ == "__main__":
         directory = Path(folder)
         for case in (beyond_edges, beyond_instructions, popular, interleaved_data, above_disk_quota, metadata_tables, register_retries, repeated_calls):
             case(binary, directory)
+        popular(binary, directory, (0, 6, 1, 7, 2, 8, 3, 9, 4, 10, 5, 11))

@@ -479,10 +479,42 @@ void emit(NativeAnswer &out, std::uint64_t key) {
     out.lines.push_back({static_cast<std::uint32_t>(key >> 3), labels[key & 7]});
 }
 
+void merge_pair(Hits &a, Hits &b, std::uint32_t skip, std::uint32_t take_count, NativeAnswer &out) {
+    // Partition the skipped prefix by ordinal. Both halves are already in
+    // source/kind order, so one binary search locates both starting positions.
+    auto lo = skip > b.count ? skip - b.count : 0u;
+    auto hi = std::min(a.count, skip);
+    while (lo < hi) {
+        const auto mid = lo + (hi - lo) / 2;
+        if (a.at(mid) < b.at(skip - mid - 1)) lo = mid + 1;
+        else hi = mid;
+    }
+    auto left = lo, right = skip - lo;
+    auto head = [](Hits &hits, std::uint32_t pos) {
+        return pos < hits.count ? hits.at(pos) : UINT64_MAX;
+    };
+    auto x = head(a, left), y = head(b, right);
+    while (take_count) {
+        if (x <= y) {
+            emit(out, x);
+            if (!--take_count) break;
+            x = head(a, ++left);
+        } else {
+            emit(out, y);
+            if (!--take_count) break;
+            y = head(b, ++right);
+        }
+    }
+}
+
 void merge_hits(std::span<Hits *> spans, std::uint64_t skip, std::uint32_t take_count, NativeAnswer &out) {
     if (!take_count) return;
     if (spans.size() == 1) {
         for (std::uint32_t i = 0; i < take_count; ++i) emit(out, spans[0]->at(static_cast<std::uint32_t>(skip) + i));
+        return;
+    }
+    if (spans.size() == 2) {
+        merge_pair(*spans[0], *spans[1], static_cast<std::uint32_t>(skip), take_count, out);
         return;
     }
     struct Head { std::uint64_t key; Hits *hits; std::uint32_t ordinal; };
