@@ -339,6 +339,36 @@ def above_disk_quota(exe, root):
     files = list(disk.glob("*.qix"))
     assert len(files) == 4096 and active_dir.exists() and sum(p.stat().st_size for p in files) <= 256 << 20
     print(f"PASS 2048 distributed queries with a full cache in {elapsed:.3f} seconds", flush=True)
+    # A resident full index can answer faster than a filesystem can publish.
+    # Request more distinct regions than can survive, then reopen the last ones.
+    burst_cache = root / "burst-cache"
+    regions = {}
+    for j in range(n):
+        i = (137291 + j * 30787619) % n
+        if i not in copies and i != 3:
+            regions.setdefault(address(i) >> 16, i)
+        if len(regions) == 8192:
+            break
+    assert len(regions) == 8192
+    burst = list(regions.values())
+    tail = burst[-32:]
+    commands = [f"xref {address(i):x} 1" for i in burst + tail]
+    replies = session(exe, sample, burst_cache, commands)
+    for i, reply in zip(burst + tail, replies, strict=True):
+        assert reply["lines"] == [{"rva": source(i), "text": "address"}] and not reply["limited"]
+        assert reply["scope"] == same["scope"]
+    folder = burst_cache / active_dir.parent.name
+    cached = list(folder.glob("*.qix"))
+    assert (folder / active_dir.name).is_file() and len(cached) == 4096
+    assert sum(path.stat().st_size for path in cached) <= 256 << 20
+    stamps = {}
+    for i in tail:
+        key = f"{active_dir.stem}:xref-region-v1:{address(i) >> 16}".encode()
+        path = folder / (hashlib.sha256(key).hexdigest() + ".qix")
+        stamps[path] = path.stat().st_mtime_ns
+    assert session(exe, sample, burst_cache, commands[-len(tail):], **no_scratch) == replies[-len(tail):]
+    assert all(path.stat().st_mtime_ns == stamp for path, stamp in stamps.items())
+    print("PASS 8192 distinct regions, bounded publication and reusable recent answers", flush=True)
     print(f"PASS {n} refs above quota, persisted regional and empty queries across processes", flush=True)
 
 

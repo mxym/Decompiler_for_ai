@@ -12,6 +12,7 @@
 #include <condition_variable>
 #include <cstring>
 #include <future>
+#include <list>
 #include <memory>
 #include <mutex>
 #include <thread>
@@ -508,24 +509,36 @@ public:
         std::unique_lock lock(mutex_);
         const auto known = scheduled_.find(id);
         if (known != scheduled_.end()) {
-            if (!known->second || !revisit || region_on_disk(directory_, id)) return;
+            if (known->second.queued != queue_.end()) {
+                if (revisit) queue_.splice(queue_.end(), queue_, known->second.queued);
+                return;
+            }
+            if (!known->second.saved || !revisit || region_on_disk(directory_, id)) return;
             scheduled_.erase(known);
         }
         space_.wait(lock, [&] { return bytes <= memory_limit - retained_; });
-        const auto it = scheduled_.emplace(id, false).first;
+        const auto job = queue_.insert(queue_.end(), {id, index, bytes});
         try {
-            queue_.push_back({id, index, bytes});
+            scheduled_.emplace(id, Request{job, false});
         } catch (...) {
-            scheduled_.erase(it);
+            queue_.erase(job);
             throw;
         }
         retained_ += bytes;
+        // The protected directory occupies one file. Older pending regions
+        // would be evicted by this same queue before it could finish writing.
+        if (queue_.size() >= xref_cache_file_count) {
+            const auto &oldest = queue_.front();
+            retained_ -= oldest.bytes;
+            scheduled_.erase(oldest.id);
+            queue_.pop_front();
+        }
         ready_.notify_one();
     }
     void forget_saved(std::uint32_t id) {
         std::lock_guard lock(mutex_);
         const auto it = scheduled_.find(id);
-        if (it != scheduled_.end() && it->second) scheduled_.erase(it);
+        if (it != scheduled_.end() && it->second.saved) scheduled_.erase(it);
     }
 private:
     static constexpr std::size_t batch_size = 64;
@@ -535,11 +548,16 @@ private:
         std::size_t bytes;
         bool saved = false;
     };
+    using Jobs = std::list<Job>;
+    struct Request {
+        Jobs::iterator queued;
+        bool saved;
+    };
     const std::filesystem::path directory_;
     std::mutex mutex_;
     std::condition_variable ready_, space_;
-    std::unordered_map<std::uint32_t, bool> scheduled_; // False while queued, true after publication.
-    std::vector<Job> queue_;
+    Jobs queue_;
+    std::unordered_map<std::uint32_t, Request> scheduled_;
     std::size_t retained_ = 0;
     bool closing_ = false;
     std::thread worker_;
@@ -556,31 +574,35 @@ private:
         for (std::size_t i = 0; i < jobs.size(); ++i) jobs[i].saved = files[i].saved;
     }
     void run() {
-        std::vector<Job> pending;
+        std::array<Job, batch_size> batch;
         for (;;) {
+            std::size_t count;
             {
                 std::unique_lock lock(mutex_);
                 ready_.wait(lock, [&] { return closing_ || !queue_.empty(); });
                 if (queue_.empty()) return;
-                queue_.swap(pending);
-            }
-            for (std::size_t i = 0; i < pending.size(); i += batch_size) {
-                const auto jobs = std::span(pending).subspan(i, std::min(batch_size, pending.size() - i));
-                try {
-                    publish(jobs);
-                } catch (const std::exception &) {
-                    // Unpublished requests can be retried by a later lookup.
+                count = std::min(batch_size, queue_.size());
+                for (std::size_t i = 0; i < count; ++i) {
+                    auto &job = queue_.front();
+                    scheduled_.at(job.id).queued = queue_.end();
+                    batch[i] = std::move(job);
+                    queue_.pop_front();
                 }
-                for (auto &job : jobs) job.index.reset();
-                std::lock_guard lock(mutex_);
-                for (const auto &job : jobs) {
-                    retained_ -= job.bytes;
-                    if (job.saved) scheduled_.at(job.id) = true;
-                    else scheduled_.erase(job.id);
-                }
-                space_.notify_one();
             }
-            pending.clear();
+            const auto jobs = std::span(batch).first(count);
+            try {
+                publish(jobs);
+            } catch (const std::exception &) {
+                // Unpublished requests can be retried by a later lookup.
+            }
+            for (auto &job : jobs) job.index.reset();
+            std::lock_guard lock(mutex_);
+            for (const auto &job : jobs) {
+                retained_ -= job.bytes;
+                if (job.saved) scheduled_.at(job.id).saved = true;
+                else scheduled_.erase(job.id);
+            }
+            space_.notify_one();
         }
     }
 };

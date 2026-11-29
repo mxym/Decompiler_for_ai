@@ -15,6 +15,7 @@ enum class CacheStamp { Basic, Precise, FileIdentity };
 std::filesystem::path cache_path(const std::filesystem::path &input, std::size_t size, std::string_view purpose,
                                  CacheStamp stamp = CacheStamp::Basic);
 inline constexpr std::size_t xref_file_limit = 256u << 20;
+inline constexpr std::size_t xref_cache_file_count = 4096;
 bool save_cache_stream(const std::filesystem::path &path, std::size_t file_limit,
                        const std::function<bool(std::ostream &)> &write,
                        const std::filesystem::path &keep = {});

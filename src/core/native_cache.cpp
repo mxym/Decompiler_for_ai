@@ -192,11 +192,11 @@ private:
 // space. A fitting upper bound is sufficient while the writer owns the lock.
 bool has_room(const std::filesystem::path &root, const std::filesystem::path &own, std::size_t additions,
               std::uintmax_t bytes) {
-    if (bytes > xref_file_limit || additions > 4096) return false;
+    if (bytes > xref_file_limit || additions > xref_cache_file_count) return false;
     auto files = additions;
     auto room = xref_file_limit - bytes;
     auto count = [&](std::uintmax_t size) {
-        if (++files > 4096 || size > room) return false;
+        if (++files > xref_cache_file_count || size > room) return false;
         room -= size;
         return true;
     };
@@ -336,7 +336,7 @@ bool write_with_evictions(std::span<CacheWrite> files, const std::filesystem::pa
         std::uintmax_t written = 0;
         bool exhausted = false;
         file.saved = write_locked(file.path, file.limit, file.write, [&](std::uintmax_t size) {
-            while (used - old.value_or(0) > xref_file_limit - size || count - old.has_value() >= 4096) {
+            while (used - old.value_or(0) > xref_file_limit - size || count - old.has_value() >= xref_cache_file_count) {
                 if (next == candidates.size()) {
                     exhausted = true;
                     return false;
@@ -384,7 +384,7 @@ bool save_cache_stream(const std::filesystem::path &path, std::size_t file_limit
     return write_locked(path, file_limit, write, [&](std::uintmax_t bytes) {
         if (bytes > UINTMAX_MAX - used) return false;
         used += bytes;
-        if (used <= total && existing.size() < 4096) return true;
+        if (used <= total && existing.size() < xref_cache_file_count) return true;
         auto files = existing.size();
         auto evict = [&](const CachedFile &old) {
             const auto candidate = root / old.filename();
@@ -401,14 +401,14 @@ bool save_cache_stream(const std::filesystem::path &path, std::size_t file_limit
             std::iter_swap(oldest, existing.end() - 1);
             existing.pop_back();
         }
-        if (used > total || files >= 4096) {
+        if (used > total || files >= xref_cache_file_count) {
             std::sort(existing.begin(), existing.end(), older);
             for (const auto &old : existing) {
                 evict(old);
-                if (used <= total && files < 4096) break;
+                if (used <= total && files < xref_cache_file_count) break;
             }
         }
-        return used <= total && files < 4096;
+        return used <= total && files < xref_cache_file_count;
     });
 }
 
