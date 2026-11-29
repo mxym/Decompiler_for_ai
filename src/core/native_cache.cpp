@@ -5,6 +5,8 @@
 #include <array>
 #include <cstdlib>
 #include <fstream>
+#include <map>
+#include <optional>
 #include <vector>
 
 #ifdef _WIN32
@@ -166,152 +168,274 @@ bool visit_cache_files(const std::filesystem::path &root, std::wstring_view own,
 } // namespace
 #endif
 
-bool save_cache_stream(const std::filesystem::path &path, std::size_t file_limit,
-                       const std::function<bool(std::ostream &)> &write, const std::filesystem::path &keep) {
-    constexpr std::uintmax_t total = 256u << 20;
-    if (path.empty())
-        return false;
-    std::error_code ec;
-    const auto root = path.parent_path();
-    std::filesystem::create_directories(root, ec);
-    if (ec)
-        return false;
-    // A short directory lock serializes admission. Readers never acquire it.
-    const auto lock = root / "writing";
-    if (!std::filesystem::create_directory(lock, ec))
-        return false;
-    struct Unlock {
-        std::filesystem::path path;
-        ~Unlock() {
-            std::error_code ignored;
-            std::filesystem::remove(path, ignored);
-        }
-    } unlock{lock};
-    struct CachedFile {
-        std::uintmax_t bytes;
-#ifdef _WIN32
-        std::array<wchar_t, 68> name;
-        std::uint64_t written;
-#else
-        std::filesystem::path path;
-        std::filesystem::file_time_type written;
-#endif
-    };
-    std::vector<CachedFile> existing;
-    std::uintmax_t used = 0;
-#ifdef _WIN32
-    const auto own_name = path.filename().native();
-    // A conservative upper bound needs no allocations or digest-name checks.
-    // If it is tight, collect only the exact entries eligible for eviction.
-    const auto available = total - std::min<std::uintmax_t>(file_limit, total);
-    auto room = available;
-    unsigned files = 0;
-    const bool fits = file_limit <= total && visit_cache_files(root, own_name,
-        [&](std::wstring_view, std::uint64_t size, std::uint64_t) {
-            if (++files >= 4096 || size > room) return false;
-            room -= size;
-            return true;
-        }, [&] { files = 0; room = available; });
-    if (!fits) {
-        const auto complete = visit_cache_files(root, own_name,
-            [&](std::wstring_view name, std::uint64_t size, std::uint64_t written) {
-                for (auto ch : name.substr(0, 64))
-                    if (!(ch >= L'0' && ch <= L'9') && !(ch >= L'a' && ch <= L'f')) return true;
-                if (size > UINTMAX_MAX - used) return false;
-                used += size;
-                auto &entry = existing.emplace_back();
-                entry.bytes = size;
-                std::copy(name.begin(), name.end(), entry.name.begin());
-                entry.written = written;
-                return true;
-            }, [&] { existing.clear(); used = 0; });
-        if (!complete) return false;
+namespace {
+class CacheLock {
+public:
+    explicit CacheLock(const std::filesystem::path &root) : path_(root / "writing") {
+        std::error_code ec;
+        std::filesystem::create_directories(root, ec);
+        held = !ec && std::filesystem::create_directory(path_, ec);
     }
+    ~CacheLock() {
+        if (held) {
+            std::error_code ignored;
+            std::filesystem::remove(path_, ignored);
+        }
+    }
+    CacheLock(const CacheLock &) = delete;
+    bool held = false;
+private:
+    std::filesystem::path path_;
+};
+
+// Treat all additions as new files and similarly named foreign files as used
+// space. A fitting upper bound is sufficient while the writer owns the lock.
+bool has_room(const std::filesystem::path &root, const std::filesystem::path &own, std::size_t additions,
+              std::uintmax_t bytes) {
+    if (bytes > xref_file_limit || additions > 4096) return false;
+    auto files = additions;
+    auto room = xref_file_limit - bytes;
+    auto count = [&](std::uintmax_t size) {
+        if (++files > 4096 || size > room) return false;
+        room -= size;
+        return true;
+    };
+#ifdef _WIN32
+    return visit_cache_files(root, own.filename().native(),
+        [&](std::wstring_view, std::uint64_t size, std::uint64_t) { return count(size); },
+        [&] { files = additions; room = xref_file_limit - bytes; });
 #else
+    std::error_code ec;
     for (std::filesystem::directory_iterator it(root, ec), end; it != end && !ec; it.increment(ec)) {
-        if (it->path() == path || it->path().extension() != ".qix")
+        if (it->path() == own || it->path().extension() != ".qix") continue;
+        if (!std::filesystem::is_regular_file(it->symlink_status(ec))) {
+            if (ec) return false;
+            continue;
+        }
+        const auto size = it->file_size(ec);
+        if (ec || !count(size)) return false;
+    }
+    return !ec;
+#endif
+}
+
+template<class Admit>
+bool write_locked(const std::filesystem::path &path, std::size_t limit,
+                  const std::function<bool(std::ostream &)> &write, Admit admit) {
+    auto temporary = path;
+    temporary += ".tmp";
+    struct Pending {
+        const std::filesystem::path &path;
+        bool cleanup = false;
+        ~Pending() {
+            if (cleanup) {
+                std::error_code ec;
+                std::filesystem::remove(path, ec);
+            }
+        }
+    } pending{temporary};
+    std::ofstream file(temporary, std::ios::binary | std::ios::trunc);
+    if (!file) return false;
+    pending.cleanup = true;
+    const bool ok = write(file);
+    const auto size = file.tellp();
+    file.close();
+    if (ok && file && size >= 0 && static_cast<std::uintmax_t>(size) <= std::min(limit, xref_file_limit) &&
+        admit(static_cast<std::uintmax_t>(size))) {
+#ifdef _WIN32
+        pending.cleanup = !MoveFileExW(temporary.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING);
+#else
+        std::error_code ec;
+        std::filesystem::rename(temporary, path, ec);
+        pending.cleanup = bool(ec);
+#endif
+        return !pending.cleanup;
+    }
+    return false;
+}
+
+struct CachedFile {
+    std::uintmax_t bytes;
+#ifdef _WIN32
+    std::array<wchar_t, 68> name;
+    std::uint64_t written;
+    std::wstring_view filename() const { return {name.data(), name.size()}; }
+#else
+    std::string name;
+    std::filesystem::file_time_type written;
+    std::string_view filename() const { return name; }
+#endif
+};
+
+bool inventory(const std::filesystem::path &root, const std::filesystem::path &own,
+               std::vector<CachedFile> &files, std::uintmax_t &used) {
+#ifdef _WIN32
+    return visit_cache_files(root, own.filename().native(),
+        [&](std::wstring_view name, std::uint64_t size, std::uint64_t written) {
+            for (auto ch : name.substr(0, 64))
+                if (!(ch >= L'0' && ch <= L'9') && !(ch >= L'a' && ch <= L'f')) return true;
+            if (size > UINTMAX_MAX - used) return false;
+            used += size;
+            auto &entry = files.emplace_back();
+            entry.bytes = size;
+            std::copy(name.begin(), name.end(), entry.name.begin());
+            entry.written = written;
+            return true;
+        }, [&] { files.clear(); used = 0; });
+#else
+    std::error_code ec;
+    for (std::filesystem::directory_iterator it(root, ec), end; it != end && !ec; it.increment(ec)) {
+        if (it->path() == own || it->path().extension() != ".qix")
             continue;
         const auto key = path_utf8(it->path().stem());
         if (key.size() != 64 || key.find_first_not_of("0123456789abcdef") != key.npos)
             continue;
-        if (!std::filesystem::is_regular_file(it->symlink_status(ec)) || ec)
-            continue;
+        const auto status = it->symlink_status(ec);
+        if (ec) return false;
+        if (!std::filesystem::is_regular_file(status)) continue;
         const auto bytes = it->file_size(ec);
         if (ec || bytes > UINTMAX_MAX - used)
             return false;
         const auto written = it->last_write_time(ec);
         if (ec)
             return false;
-        existing.push_back({bytes, it->path(), written});
+        files.push_back({bytes, it->path().filename().native(), written});
         used += bytes;
     }
-    if (ec)
-        return false;
+    return !ec;
 #endif
-    auto temporary = path;
-    temporary += ".tmp";
-    {
-        std::ofstream file(temporary, std::ios::binary | std::ios::trunc);
-        if (!file)
-            return false;
-        const bool ok = write(file);
-        const auto size = file.tellp();
-        file.close();
-        if (!ok || !file || size < 0 || static_cast<std::uintmax_t>(size) > file_limit ||
-            static_cast<std::uintmax_t>(size) > total) {
-            std::filesystem::remove(temporary, ec);
-            return false;
+}
+
+bool older(const CachedFile &a, const CachedFile &b) { return a.written < b.written; }
+
+// The directory lock covers this whole batch. Credit each replaced file only
+// after a successful rename, and charge every actual eviction immediately.
+bool write_with_evictions(std::span<CacheWrite> files, const std::filesystem::path &root,
+                          const std::filesystem::path &keep) {
+    std::map<std::filesystem::path::string_type, std::optional<std::uintmax_t>, std::less<>> destinations;
+    for (const auto &file : files)
+        if (file.write) destinations.try_emplace(file.path.filename().native());
+    std::vector<CachedFile> candidates;
+    std::uintmax_t used = 0;
+    if (!inventory(root, {}, candidates, used)) return false;
+    auto count = candidates.size();
+    const auto protected_name = keep.filename().native();
+    std::erase_if(candidates, [&](const CachedFile &old) {
+        const auto it = destinations.find(old.filename());
+        if (it != destinations.end()) {
+            it->second = old.bytes;
+            return true;
         }
-        if (static_cast<std::uintmax_t>(size) > UINTMAX_MAX-used) {
-            std::filesystem::remove(temporary,ec);
-            return false;
+        return old.filename() == protected_name;
+    });
+    std::size_t next = 0;
+    bool sorted = false;
+    for (auto &file : files) {
+        if (!file.write) continue;
+        auto &old = destinations.at(file.path.filename().native());
+        std::uintmax_t written = 0;
+        bool exhausted = false;
+        file.saved = write_locked(file.path, file.limit, file.write, [&](std::uintmax_t size) {
+            while (used - old.value_or(0) > xref_file_limit - size || count - old.has_value() >= 4096) {
+                if (next == candidates.size()) {
+                    exhausted = true;
+                    return false;
+                }
+                if (!sorted) {
+                    std::sort(candidates.begin(), candidates.end(), older);
+                    sorted = true;
+                }
+                const auto &victim = candidates[next++];
+                std::error_code ec;
+                if (std::filesystem::remove(root / victim.filename(), ec)) {
+                    used -= victim.bytes;
+                    --count;
+                }
+            }
+            written = size;
+            return true;
+        });
+        if (exhausted) return false; // Individual retries may also evict earlier batch destinations.
+        if (file.saved) {
+            used = used - old.value_or(0) + written;
+            if (!old) ++count;
+            old = written;
         }
-        used += static_cast<std::uintmax_t>(size);
     }
-    if (used > total || existing.size() >= 4096) {
+    return true;
+}
+} // namespace
+
+bool save_cache_stream(const std::filesystem::path &path, std::size_t file_limit,
+                       const std::function<bool(std::ostream &)> &write, const std::filesystem::path &keep) {
+    constexpr auto total = xref_file_limit;
+    if (path.empty()) return false;
+    const auto root = path.parent_path();
+    CacheLock lock(root);
+    if (!lock.held) return false;
+    std::error_code ec;
+    std::vector<CachedFile> existing;
+    std::uintmax_t used = 0;
+#ifdef _WIN32
+    if (has_room(root, path, 1, file_limit))
+        return write_locked(path, file_limit, write, [](std::uintmax_t) { return true; });
+#endif
+    if (!inventory(root, path, existing, used)) return false;
+    return write_locked(path, file_limit, write, [&](std::uintmax_t bytes) {
+        if (bytes > UINTMAX_MAX - used) return false;
+        used += bytes;
+        if (used <= total && existing.size() < 4096) return true;
         auto files = existing.size();
         auto evict = [&](const CachedFile &old) {
-#ifdef _WIN32
-            const auto candidate = root / std::wstring_view(old.name.data(), old.name.size());
-#else
-            const auto &candidate = old.path;
-#endif
+            const auto candidate = root / old.filename();
             if (candidate != keep && std::filesystem::remove(candidate, ec)) {
                 used -= old.bytes;
                 --files;
             }
             ec.clear(); // A mapped or externally locked file may still be in use.
         };
-        const auto earlier = [](const auto &a, const auto &b) { return a.written < b.written; };
         // A full cache commonly needs to replace just its oldest entry.
-        const auto oldest = std::min_element(existing.begin(), existing.end(), earlier);
+        const auto oldest = std::min_element(existing.begin(), existing.end(), older);
         if (oldest != existing.end()) {
             evict(*oldest);
             std::iter_swap(oldest, existing.end() - 1);
             existing.pop_back();
         }
         if (used > total || files >= 4096) {
-            std::sort(existing.begin(), existing.end(), earlier);
+            std::sort(existing.begin(), existing.end(), older);
             for (const auto &old : existing) {
                 evict(old);
                 if (used <= total && files < 4096) break;
             }
         }
-        if (used > total || files >= 4096) {
-            std::filesystem::remove(temporary, ec);
-            return false;
-        }
+        return used <= total && files < 4096;
+    });
+}
+
+void save_cache_batch(std::span<CacheWrite> files, const std::filesystem::path &keep) {
+    if (files.empty()) return;
+    const auto root = keep.parent_path();
+    std::uintmax_t bytes = 0;
+    std::size_t additions = 0;
+    for (const auto &file : files) {
+        if (!file.write) continue;
+        if (file.path.empty() || file.path.parent_path() != root || file.limit > xref_file_limit) return;
+        bytes = std::min<std::uintmax_t>(xref_file_limit + 1, bytes + file.limit);
+        ++additions;
     }
-#ifdef _WIN32
-    if (MoveFileExW(temporary.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING))
-        return true;
-#else
-    std::filesystem::rename(temporary, path, ec);
-    if (!ec)
-        return true;
-#endif
-    std::filesystem::remove(temporary, ec);
-    return false;
+    if (additions > 1 && bytes <= xref_file_limit) {
+        CacheLock lock(root);
+        if (!lock.held) return;
+        if (has_room(root, {}, additions, bytes)) {
+            for (auto &file : files)
+                if (file.write) file.saved = write_locked(file.path, file.limit, file.write, [](std::uintmax_t) { return true; });
+            return;
+        }
+        if (write_with_evictions(files, root, keep)) return;
+    }
+    // Replacements and evictions need exact accounting of the current files.
+    for (auto &file : files)
+        if (file.write && !file.saved) file.saved = save_cache_stream(file.path, file.limit, file.write, keep);
 }
 void save_cache(const std::filesystem::path &path, std::span<const std::uint8_t> data, std::size_t file_limit) {
     if (data.size() <= file_limit)

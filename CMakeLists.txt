@@ -52,8 +52,9 @@ add_library(dfa_core STATIC
     src/core/zip_name.cpp
 )
 add_library(dfa::core ALIAS dfa_core)
+find_package(Threads REQUIRED)
 target_include_directories(dfa_core PUBLIC include PRIVATE src/core)
-target_link_libraries(dfa_core PRIVATE dfa_vendors)
+target_link_libraries(dfa_core PRIVATE dfa_vendors Threads::Threads)
 target_compile_features(dfa_core PUBLIC cxx_std_20)
 if(MSVC AND CMAKE_CXX_COMPILER_ARCHITECTURE_ID STREQUAL "x64")
     set_source_files_properties(src/core/search_avx2.cpp PROPERTIES COMPILE_OPTIONS /arch:AVX2)

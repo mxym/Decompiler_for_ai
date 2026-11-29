@@ -181,12 +181,12 @@ def main():
         assert idx.stat().st_size < 128
         assert query("--xref=dec:4128") == calls
         # This tiny index uses the original varint rows.
-        for signature in (b"ARXREF05", b"ARXREF06"):
+        for signature in (b"ARXREF05", b"ARXREF06", b"ARXREF07"):
             idx.write_bytes(signature + idx.read_bytes()[8:])
             stamp = idx.stat().st_mtime_ns
             assert query("--xref=1020") == calls and idx.stat().st_mtime_ns == stamp
         idx.write_bytes(b"ARXREF03" + bytes(120))  # Older encoding at the current cache path.
-        assert query("--xref=1020") == calls and idx.read_bytes().startswith(b"ARXREF07")
+        assert query("--xref=1020") == calls and idx.read_bytes().startswith(b"ARXREF08")
         assert query("--xref=1030")["lines"] == []
         answers = batch("--asm", b"entry\r\ninvalid\n"+b"1"*500+b"\nentry\x00bad\n\n1020", "--native-limit=1")
         assert answers[0] == query("--asm=entry", "--native-limit=1")

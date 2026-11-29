@@ -230,6 +230,12 @@ def check_xref_cases(exe, tmp, image):
         row = json.loads(subprocess.check_output([exe, root / "offsets.exe", f"--xref={targets[0]:x}", "--json"], env=env))
         assert row["lines"] == [expected[targets[0]]] and index.read_bytes() == original
 
+    # A version 7 packed frame with no exceptions stays readable in place.
+    packed_v7 = b"ARXREF07" + original[8:]
+    index.write_bytes(packed_v7)
+    inputs = "".join(f"{target:x}\n" for target in targets).encode()
+    result = subprocess.check_output([exe, root / "offsets.exe", "--xref=-"], input=inputs, env=env)
+    assert list(map(json.loads, result.splitlines())) == rows and index.read_bytes() == packed_v7
     # Build a version 6 byte-aligned frame from the known PE addresses.
     # Each source occupies two bytes, with two final padding bytes.
     legacy = bytearray(original[:payload_start])
@@ -244,9 +250,37 @@ def check_xref_cases(exe, tmp, image):
         legacy.extend(bytes(2))
         legacy.extend(b - a for a, b in zip(chunk, chunk[1:]))
     index.write_bytes(legacy)
-    result = subprocess.check_output([exe, root / "offsets.exe", "--xref=-"],
-                                     input="".join(f"{target:x}\n" for target in targets).encode(), env=env)
+    result = subprocess.check_output([exe, root / "offsets.exe", "--xref=-"], input=inputs, env=env)
     assert list(map(json.loads, result.splitlines())) == rows and index.read_bytes() == legacy
+
+    # Keep the grid for mostly seven-byte slots even when the first source and
+    # a few subsequent sources begin one byte later. Exercise variable target
+    # gaps, two block lengths, and recovery from a malformed exception table.
+    mixed = bytearray(data)
+    shifted = {0, 63, 127, 191, 255, 281}
+    for i in shifted:
+        mixed[0x200 + 7 * i] = 0x90
+        target = targets[i * 73 % len(targets)]
+        expected[target] = line(0x1001 + 7 * i, "address")
+    old = set(cache_dir.rglob("*.qix"))
+    rows = query(mixed, "mixed-offsets", *(f"{target:x}" for target in targets))
+    assert [row["lines"] for row in rows] == [[expected[t]] for t in targets]
+    index, = set(cache_dir.rglob("*.qix")) - old
+    original = index.read_bytes()
+    fmt, = struct.unpack_from("<I", original, first_row + 12)
+    assert fmt & (1 << 26) and fmt & (1 << 27)
+    width = 1 + ((fmt >> 9) & 31)
+    table = payload_start + 8 + 4 * ((256 * width + 31) // 32)
+    common, exceptions = original[table:table + 2]
+    assert common < 7 and 2 <= exceptions < 8
+    for position, byte in ((table, 7), (table + 1, 0), (table + 1, 255),
+                           (table + 3, 7), (table + 3, common), (table + 4, original[table + 2])):
+        damaged = bytearray(original)
+        damaged[position] = byte
+        index.write_bytes(damaged)
+        row = json.loads(subprocess.check_output([exe, root / "mixed-offsets.exe", f"--xref={targets[0]:x}",
+                                                  "--json"], env=env))
+        assert row["lines"] == [expected[targets[0]]] and index.read_bytes() == original
 
     # Export ordinals, TLS and Guard CF supply roots without fabricating calls.
     data = fresh()

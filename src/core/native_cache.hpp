@@ -18,6 +18,13 @@ inline constexpr std::size_t xref_file_limit = 256u << 20;
 bool save_cache_stream(const std::filesystem::path &path, std::size_t file_limit,
                        const std::function<bool(std::ostream &)> &write,
                        const std::filesystem::path &keep = {});
+struct CacheWrite {
+    std::filesystem::path path;
+    std::size_t limit = 0;
+    std::function<bool(std::ostream &)> write;
+    bool saved = false;
+};
+void save_cache_batch(std::span<CacheWrite> files, const std::filesystem::path &keep);
 void save_cache(const std::filesystem::path &file, std::span<const std::uint8_t> data,
                 std::size_t file_limit = 32u << 20);
 } // namespace dfa::native

@@ -45,9 +45,9 @@ void describe(NativeAnswer &result, const Stats &s) {
 
 // Each block can be read on its own. Within a bucket the target delta is at
 // most 65535, leaving room to encode its kind in the low bits of a varint.
-constexpr std::string_view magic = "ARXREF07";
+constexpr std::string_view magic = "ARXREF08";
 bool run_signature(const std::uint8_t *p) {
-    return !std::memcmp(p, magic.data(), 7) && (p[7] == '5' || p[7] == '6' || p[7] == '7');
+    return !std::memcmp(p, magic.data(), 7) && p[7] >= '5' && p[7] <= '8';
 }
 constexpr std::size_t index_header_size = 60, slot = 16, group = 256;
 using Bytes = std::vector<std::uint8_t>;
@@ -204,6 +204,7 @@ bool strided(std::span<const std::uint64_t> records) {
 
 constexpr std::uint32_t offset_flag = UINT32_C(1) << 28;
 constexpr std::uint32_t packed_offset_flag = UINT32_C(1) << 27;
+constexpr std::uint32_t patched_offset_flag = UINT32_C(1) << 26;
 constexpr std::uint32_t linear_targets = UINT32_C(1) << 21;
 
 unsigned varint_bytes(std::uint32_t value) {
@@ -213,14 +214,15 @@ unsigned varint_bytes(std::uint32_t value) {
 // A source interval may have a common instruction stride even when sorting
 // by target has permuted all its sources. Prove the proposed stride as each
 // quotient is written. A late outlier leaves the byte-aligned codec available.
-bool write_packed_offsets(std::span<const std::uint64_t> records, std::uint32_t low,
-                          std::uint32_t scale, unsigned bits, std::uint8_t *out) {
+template<class AcceptRemainder>
+bool write_packed_offsets(std::span<const std::uint64_t> records, std::uint32_t low, std::uint32_t scale,
+                          unsigned bits, std::uint8_t *out, AcceptRemainder accept) {
     std::uint64_t word = 0;
     unsigned used = 0;
-    for (const auto record : records) {
-        const auto offset = static_cast<std::uint32_t>(record >> 3) - low;
+    for (unsigned i = 0; i < records.size(); ++i) {
+        const auto offset = static_cast<std::uint32_t>(records[i] >> 3) - low;
         const auto value = scale == 1 ? offset : offset / scale;
-        if (value * scale != offset) return false;
+        if (!accept(i, offset - value * scale)) return false;
         word |= std::uint64_t(value) << used;
         used += bits;
         if (used >= 32) {
@@ -232,6 +234,42 @@ bool write_packed_offsets(std::span<const std::uint64_t> records, std::uint32_t 
     }
     if (used) put32(out, static_cast<std::uint32_t>(word));
     return true;
+}
+
+// Mixed instruction widths can leave a few source RVAs off the common grid.
+// Store the exact remainder for those positions if it beats the plain frame.
+std::size_t pack_patched_offsets(std::span<const std::uint64_t> records, std::uint32_t low, std::uint32_t high,
+                                 std::size_t limit, std::uint8_t *out, std::uint32_t &format) {
+    for (unsigned start : {0u, 8u}) {
+        const auto anchor = static_cast<std::uint32_t>(records[start] >> 3);
+        std::uint32_t scale = 0;
+        for (unsigned i = start + 1; i < start + 8 && scale != 1; ++i) {
+            const auto source = static_cast<std::uint32_t>(records[i] >> 3);
+            scale = std::gcd(scale, std::max(source, anchor) - std::min(source, anchor));
+        }
+        if (scale < 2 || scale > 256) continue;
+        const auto bits = std::bit_width(((high - low) / scale) | 1u);
+        const auto frame = 8 + 4 * ((records.size() * bits + 31) / 32);
+        if (frame + 2 >= limit) continue;
+        const auto common = (anchor - low) % scale;
+        auto pos = frame + 2;
+        const bool fits = write_packed_offsets(records, low, scale, bits, out + 8, [&](unsigned i, unsigned remainder) {
+            if (remainder == common) return true;
+            if (pos + 2 >= limit) return false;
+            out[pos++] = static_cast<std::uint8_t>(i);
+            out[pos++] = static_cast<std::uint8_t>(remainder);
+            return true;
+        });
+        if (!fits) continue;
+        put32(out + 4, scale);
+        format = packed_offset_flag | ((bits - 1) << 9);
+        if (pos == frame + 2) return frame;
+        format |= patched_offset_flag;
+        out[frame] = static_cast<std::uint8_t>(common);
+        out[frame + 1] = static_cast<std::uint8_t>((pos - frame - 2) / 2);
+        return pos;
+    }
+    return 0;
 }
 
 // Sorting by a distant data address can permute an entire region of source
@@ -277,8 +315,15 @@ std::size_t pack_offsets(std::span<const std::uint64_t> records, std::uint32_t b
     for (;;) {
         const auto bits = std::bit_width(((high - low) / scale) | 1u);
         const auto packed_frame = 8 + 4 * ((n * bits + 31) / 32);
+        if (scale == 1 && legacy_min > gap_size) {
+            const auto limit = std::min({byte_frame, packed_frame, legacy_min - gap_size});
+            if (auto bytes = pack_patched_offsets(records, low, high, limit, out, frame_format)) {
+                frame = bytes;
+                break;
+            }
+        }
         if (packed_frame >= byte_frame || packed_frame + gap_size >= legacy_min) break;
-        if (write_packed_offsets(records, low, scale, bits, out + 8)) {
+        if (write_packed_offsets(records, low, scale, bits, out + 8, [](unsigned, unsigned remainder) { return !remainder; })) {
             put32(out + 4, scale);
             frame_format = packed_offset_flag | ((bits - 1) << 9);
             frame = packed_frame;
@@ -421,7 +466,7 @@ struct BadIndex {};
 unsigned unpack_offsets(std::uint32_t format, std::uint32_t first, std::uint32_t last,
                         std::span<const std::uint8_t> data, std::array<std::uint64_t, group> &keys) {
     const bool packed = (format & packed_offset_flag) != 0;
-    const auto allowed = packed ? (packed_offset_flag | linear_targets | 0x73fffu) : (offset_flag | 0x3fffffu);
+    const auto allowed = packed ? (packed_offset_flag | patched_offset_flag | linear_targets | 0x73fffu) : (offset_flag | 0x3fffffu);
     const auto count = format & (packed ? 0x1ffu : 0xffffu), kind = (format >> 16) & 7;
     const auto width = packed ? 1 + ((format >> 9) & 31) : 8 * (1 + ((format >> 19) & 3));
     const bool linear = (format & linear_targets) != 0;
@@ -432,6 +477,16 @@ unsigned unpack_offsets(std::uint32_t format, std::uint32_t first, std::uint32_t
     const auto low = read32(data.data()), mask = UINT32_MAX >> (32 - width);
     const auto scale = packed ? read32(data.data() + 4) : 1;
     if (!scale) throw BadIndex{};
+    unsigned common = 0;
+    std::span<const std::uint8_t> patches;
+    if (format & patched_offset_flag) {
+        if (scale < 2 || scale > 256 || data.size() - pos < 2) throw BadIndex{};
+        common = data[pos++];
+        const auto n = data[pos++];
+        if (common >= scale || !n || n >= count || n * 2u > data.size() - pos) throw BadIndex{};
+        patches = data.subspan(pos, n * 2u);
+        pos += patches.size();
+    }
     const auto *in = data.data() + (packed ? 8 : 4);
     std::uint64_t word = 0;
     unsigned used = 0;
@@ -457,11 +512,17 @@ unsigned unpack_offsets(std::uint32_t format, std::uint32_t first, std::uint32_t
             value = read32(in) & mask;
             in += width / 8;
         }
-        const auto offset = std::uint64_t(value) * scale;
+        auto remainder = common;
+        if (!patches.empty() && patches[0] == i) {
+            remainder = patches[1];
+            if (remainder >= scale || remainder == common) throw BadIndex{};
+            patches = patches.subspan(2);
+        }
+        const auto offset = std::uint64_t(value) * scale + remainder;
         if (offset > UINT32_MAX - low) throw BadIndex{};
         keys[i] = (std::uint64_t(target & bucket_mask) << 35) | ((low + offset) << 3) | kind;
     }
-    if (target != last || pos != data.size() || word) throw BadIndex{};
+    if (target != last || pos != data.size() || word || !patches.empty()) throw BadIndex{};
     return count;
 }
 
@@ -1020,7 +1081,7 @@ bool EncodedIndex::save_directory(const std::filesystem::path &path) const {
 }
 
 bool EncodedIndex::cache_region(const std::filesystem::path &path, std::uint32_t region,
-                                const std::filesystem::path &directory) const {
+                                const std::filesystem::path &directory, CacheWrite *deferred) const {
     struct Slice { View rows, payload; std::uint32_t offset; };
     std::vector<Slice> slices;
     std::size_t size = region_header_size + 64;
@@ -1053,7 +1114,7 @@ bool EncodedIndex::cache_region(const std::filesystem::path &path, std::uint32_t
         const auto protected_size = std::filesystem::file_size(directory, ec);
         if (!ec && protected_size > xref_file_limit - size) return true;
     }
-    return save_cache_stream(path, size, [&](std::ostream &out) {
+    auto write = [this, region, slices = std::move(slices)](std::ostream &out) {
         Sha256Hasher hasher;
         auto write = [&](View data) {
             hasher.update(data);
@@ -1085,7 +1146,12 @@ bool EncodedIndex::cache_region(const std::filesystem::path &path, std::uint32_t
         const auto digest = hasher.finish();
         out.write(digest.data(), static_cast<std::streamsize>(digest.size()));
         return bool(out);
-    }, directory);
+    };
+    if (deferred) {
+        *deferred = {path, size, std::move(write)};
+        return true;
+    }
+    return save_cache_stream(path, size, write, directory);
 }
 
 View EncodedIndex::checked_region(View file, std::uint32_t id) {

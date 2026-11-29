@@ -4,7 +4,7 @@
 #include "dfa/native_query.hpp"
 #include <span>
 
-namespace dfa::native { struct Image; }
+namespace dfa::native { struct Image; struct CacheWrite; }
 namespace dfa::native::xref {
 enum Stop : std::uint32_t { Complete, BitmapIO = 4, EdgeIO };
 enum Issue : std::uint32_t {
@@ -34,12 +34,17 @@ public:
     bool flush(std::vector<Bucket> &buckets, std::uint32_t count, bool final, std::uint32_t first_bucket = 0);
     NativeAnswer find(std::uint32_t target, std::uint32_t limit, std::uint32_t skip) const;
     bool exceeds_disk_limit() const;
+    // A recovered single run can be retained for a pending cache write.
+    std::size_t single_run_capacity() const {
+        return parts_.size() == 1 && !parts_[0].memory.empty() ? parts_[0].memory.capacity() : SIZE_MAX;
+    }
     bool save(const std::filesystem::path &path) const;
     bool save_directory(const std::filesystem::path &path) const;
     // False indicates a retryable publication failure. Empty regions and
-    // regions exceeding the hard file budget require no publication.
+    // regions exceeding the hard file budget require no publication. A
+    // deferred write borrows the immutable runs until the batch finishes.
     bool cache_region(const std::filesystem::path &path, std::uint32_t region,
-                      const std::filesystem::path &directory) const;
+                      const std::filesystem::path &directory, CacheWrite *deferred = nullptr) const;
     static std::span<const std::uint8_t> checked_directory(std::span<const std::uint8_t> file);
     // The following directory queries share one verified view per mapping.
     static std::optional<NativeAnswer> empty_region(std::span<const std::uint8_t> directory, std::uint32_t region);

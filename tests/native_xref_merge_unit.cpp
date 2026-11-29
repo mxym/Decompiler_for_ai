@@ -1,4 +1,5 @@
 #include "native_xref_index.hpp"
+#include "native_cache.hpp"
 #include "native_image.hpp"
 #include "native_xref_step.hpp"
 #include "dfa/mapped_file.hpp"
@@ -6,7 +7,44 @@
 #include <array>
 #include <chrono>
 #include <cstring>
+#include <fstream>
 #include <random>
+
+bool check_xref_cache_batch() {
+    using namespace dfa::native;
+    namespace fs = std::filesystem;
+    const auto root = fs::temp_directory_path() /
+        ("dfa-xref-batch-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+    if (!fs::create_directory(root)) return false;
+    struct Cleanup {
+        fs::path root;
+        ~Cleanup() { std::error_code ec; fs::remove_all(root, ec); }
+    } cleanup{root};
+    auto path = [&](char c) { return root / (std::string(64, c) + ".qix"); };
+    const auto keep = path('a'), replace = path('b'), broken = path('c'), victim = path('d');
+    const auto filler = path('e'), inserted = path('f'), foreign = path('z');
+    for (auto [p, n] : {std::pair{keep, 1}, {replace, 5}, {broken, 4}, {victim, 32}, {filler, 0}, {foreign, 99}})
+        std::ofstream(p, std::ios::binary) << std::string(n, 'a');
+    fs::resize_file(filler, xref_file_limit - 42);
+    const auto before = fs::file_time_type::clock::now() - std::chrono::hours(2);
+    fs::last_write_time(keep, before);
+    fs::last_write_time(victim, before + std::chrono::minutes(1));
+    std::array<CacheWrite, 3> files{{
+        {replace, 6, [](std::ostream &out) { return bool(out << "123456"); }},
+        {broken, 20, [](std::ostream &out) { out << "partial"; return false; }},
+        {inserted, 31, [](std::ostream &out) { return bool(out << std::string(31, 'x')); }}
+    }};
+    fs::create_directory(root / "writing");
+    save_cache_batch(files, keep);
+    if (std::any_of(files.begin(), files.end(), [](const auto &f) { return f.saved; }) || fs::exists(inserted)) return false;
+    fs::remove(root / "writing");
+    save_cache_batch(files, keep);
+    auto partial = broken;
+    partial += ".tmp";
+    return files[0].saved && !files[1].saved && files[2].saved && !fs::exists(victim) && !fs::exists(partial) &&
+           fs::file_size(keep) == 1 && fs::file_size(replace) == 6 && fs::file_size(broken) == 4 &&
+           fs::file_size(inserted) == 31 && fs::file_size(filler) == xref_file_limit - 42 && fs::file_size(foreign) == 99;
+}
 
 bool check_xref_recovery() {
     using namespace dfa::native::xref;

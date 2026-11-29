@@ -1,4 +1,5 @@
 #include "native_refs.hpp"
+#include "native_cache.hpp"
 #include "native_xref_step.hpp"
 #include "native_xref_visited.hpp"
 #include "native_xref_indirect.hpp"
@@ -9,8 +10,12 @@ extern "C" {
 }
 #include <array>
 #include <bit>
+#include <condition_variable>
 #include <cstring>
 #include <memory>
+#include <mutex>
+#include <thread>
+#include <unordered_map>
 #include <utility>
 
 namespace dfa::native {
@@ -453,7 +458,134 @@ std::filesystem::path region_path(const std::filesystem::path &file, std::uint32
     const auto key = file.stem().string() + ":xref-region-v1:" + std::to_string(region);
     return file.parent_path() / (sha256_bytes({reinterpret_cast<const std::uint8_t *>(key.data()), key.size()}) + ".qix");
 }
+
+bool region_on_disk(const std::filesystem::path &file, std::uint32_t id) {
+    std::error_code ec;
+    return std::filesystem::is_regular_file(region_path(file, id), ec);
+}
 } // namespace
+
+// Readers use the verified runs immediately. The writer shares immutable
+// runs and bounds the memory it can retain after a query changes region.
+class RegionPublisher {
+public:
+    static constexpr std::size_t memory_limit = 4u << 20;
+    explicit RegionPublisher(std::filesystem::path directory)
+        : directory_(std::move(directory)), worker_([this] { run(); }) {}
+    ~RegionPublisher() {
+        {
+            std::lock_guard lock(mutex_);
+            closing_ = true;
+        }
+        ready_.notify_one();
+        worker_.join();
+    }
+    void submit(std::uint32_t id, const std::shared_ptr<const xref::EncodedIndex> &index, std::size_t bytes,
+                bool revisit) {
+        std::unique_lock lock(mutex_);
+        const auto known = scheduled_.find(id);
+        if (known != scheduled_.end()) {
+            if (!known->second || !revisit || region_on_disk(directory_, id)) return;
+            scheduled_.erase(known);
+        }
+        space_.wait(lock, [&] { return bytes <= memory_limit - retained_; });
+        const auto it = scheduled_.emplace(id, false).first;
+        try {
+            queue_.push_back({id, index, bytes});
+        } catch (...) {
+            scheduled_.erase(it);
+            throw;
+        }
+        retained_ += bytes;
+        ready_.notify_one();
+    }
+    void forget_saved(std::uint32_t id) {
+        std::lock_guard lock(mutex_);
+        const auto it = scheduled_.find(id);
+        if (it != scheduled_.end() && it->second) scheduled_.erase(it);
+    }
+private:
+    static constexpr std::size_t batch_size = 64;
+    struct Job {
+        std::uint32_t id;
+        std::shared_ptr<const xref::EncodedIndex> index;
+        std::size_t bytes;
+        bool saved = false;
+    };
+    const std::filesystem::path directory_;
+    std::mutex mutex_;
+    std::condition_variable ready_, space_;
+    std::unordered_map<std::uint32_t, bool> scheduled_; // False while queued, true after publication.
+    std::vector<Job> queue_;
+    std::size_t retained_ = 0;
+    bool closing_ = false;
+    std::thread worker_;
+
+    void publish(std::span<Job> jobs) {
+        std::array<CacheWrite, batch_size> files;
+        for (std::size_t i = 0; i < jobs.size(); ++i) {
+            auto &job = jobs[i];
+            auto &file = files[i];
+            const auto ok = job.index->cache_region(region_path(directory_, job.id), job.id, directory_, &file);
+            file.saved = ok && !file.write;
+        }
+        save_cache_batch(std::span(files).first(jobs.size()), directory_);
+        for (std::size_t i = 0; i < jobs.size(); ++i) jobs[i].saved = files[i].saved;
+    }
+    void run() {
+        std::vector<Job> pending;
+        for (;;) {
+            {
+                std::unique_lock lock(mutex_);
+                ready_.wait(lock, [&] { return closing_ || !queue_.empty(); });
+                if (queue_.empty()) return;
+                queue_.swap(pending);
+            }
+            for (std::size_t i = 0; i < pending.size(); i += batch_size) {
+                const auto jobs = std::span(pending).subspan(i, std::min(batch_size, pending.size() - i));
+                try {
+                    publish(jobs);
+                } catch (const std::exception &) {
+                    // Unpublished requests can be retried by a later lookup.
+                }
+                for (auto &job : jobs) job.index.reset();
+                std::lock_guard lock(mutex_);
+                for (const auto &job : jobs) {
+                    retained_ -= job.bytes;
+                    if (job.saved) scheduled_.at(job.id) = true;
+                    else scheduled_.erase(job.id);
+                }
+                space_.notify_one();
+            }
+            pending.clear();
+        }
+    }
+};
+
+ReferenceIndex::ReferenceIndex() = default;
+ReferenceIndex::~ReferenceIndex() = default;
+
+void ReferenceIndex::publish(const std::filesystem::path &file, std::uint32_t id,
+                             const std::shared_ptr<const xref::EncodedIndex> &index) {
+    const bool revisit = std::exchange(last_publish_, id) != id;
+    if (published_.contains(id)) {
+        if (!revisit || region_on_disk(file, id)) return;
+        published_.erase(id);
+    }
+    const auto bytes = index == built_ ? 0 : index->single_run_capacity();
+    if (bytes <= RegionPublisher::memory_limit &&
+        (publisher_ || ((directory_saved_ || !directory_.empty()) && published_.size() >= 8))) {
+        if (!publisher_) {
+            try { publisher_ = std::make_unique<RegionPublisher>(file); }
+            catch (const std::system_error &) {} // The calling thread can publish when a worker is unavailable.
+        }
+        if (publisher_) {
+            publisher_->submit(id, index, bytes, revisit);
+            return;
+        }
+    }
+    if (index->cache_region(region_path(file, id), id, file)) published_.insert(id);
+}
 
 // Recover only direct operand references in these source bytes. Reachability
 // and register-resolved transfers come from the original global traversal.
@@ -532,20 +664,26 @@ NativeAnswer ReferenceIndex::find(const Image &image, const std::filesystem::pat
             }
             if (mapped_region_ != id) {
                 recovered_.reset();
-                recovered_saved_ = false;
                 stored_region_.emplace(region_path(file, id));
                 mapped_region_ = id;
                 region_bytes_ = stored_region_->valid() ? xref::EncodedIndex::checked_region(stored_region_->bytes(), id)
                                                         : std::span<const std::uint8_t>{};
             }
             if (!region_bytes_.empty()) {
-                if (auto answer = xref::EncodedIndex::from_disk(region_bytes_, target, limit, skip, true))
+                if (auto answer = xref::EncodedIndex::from_disk(region_bytes_, target, limit, skip, true)) {
+                    published_.insert(id);
                     return std::move(*answer);
+                }
             }
-            region_bytes_ = {};
-            stored_region_.reset();
+            if (stored_region_) {
+                published_.erase(id);
+                if (publisher_) publisher_->forget_saved(id);
+                region_bytes_ = {};
+                stored_region_.reset();
+            }
             if (!recovered_ && xref::EncodedIndex::within_replay_budget(directory_, replay_work_)) {
-                recovered_ = xref::EncodedIndex::recover_region(directory_, image, id, replay_work_);
+                if (auto recovered = xref::EncodedIndex::recover_region(directory_, image, id, replay_work_))
+                    recovered_ = std::make_shared<xref::EncodedIndex>(std::move(*recovered));
                 if (!recovered_ && !walked_region_) {
                     // An unverified span still needs the normal reachable-code
                     // walk. Store only this region's edges during that walk.
@@ -554,11 +692,11 @@ NativeAnswer ReferenceIndex::find(const Image &image, const std::filesystem::pat
                     xref::EncodedIndex exact;
                     collect<true>(image, exact, id);
                     if (exact.stats.stop != xref::Complete) return exact.find(target, limit, skip);
-                    recovered_.emplace(std::move(exact));
+                    recovered_ = std::make_shared<xref::EncodedIndex>(std::move(exact));
                 }
             }
             if (recovered_) {
-                if (!recovered_saved_) recovered_saved_ = recovered_->cache_region(region_path(file, id), id, file);
+                publish(file, id, recovered_);
                 return recovered_->find(target, limit, skip);
             }
             directory_saved_ = !directory_.empty();
@@ -571,6 +709,7 @@ NativeAnswer ReferenceIndex::find(const Image &image, const std::filesystem::pat
         if (index.stats.stop != xref::Complete) return index.find(target, limit, skip);
         if (!file.empty()) {
             regional_ = index.exceeds_disk_limit();
+            if (!regional_) publisher_.reset();
             if (!regional_ && index.save(file)) {
                 stored_.emplace(file);
                 if (stored_->valid()) {
@@ -580,11 +719,11 @@ NativeAnswer ReferenceIndex::find(const Image &image, const std::filesystem::pat
                 stored_.reset();
             }
         }
-        built_.emplace(std::move(index));
+        built_ = std::make_shared<xref::EncodedIndex>(std::move(index));
     }
     if (regional_) {
         if (!directory_saved_) directory_saved_ = built_->save_directory(file);
-        if (!published_.contains(id) && built_->cache_region(region_path(file, id), id, file)) published_.insert(id);
+        publish(file, id, built_);
     }
     return built_->find(target, limit, skip);
 }

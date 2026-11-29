@@ -71,12 +71,13 @@ def write_scattered(path, count, *, mixed_widths=False):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("binary", type=Path)
+    parser.add_argument("--mixed-widths", action="store_true", help="vary instruction alignment within each source bank")
     args = parser.parse_args()
     count = 96_000_000
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)
         sample = root / "oversize.exe"
-        write_scattered(sample, count)
+        write_scattered(sample, count, mixed_widths=args.mixed_widths)
         cache = root / "cache"
         with subprocess.Popen(
             [args.binary.resolve(), sample, "--xref=-", "--native-limit=1"],
@@ -85,8 +86,8 @@ def main():
         ) as proc:
             elapsed = []
             try:
-                for ordinal in (0, 1, count // 2, count - 1, 0):
-                    source = 0x1000 + ordinal * 7
+                for ordinal in (0, 1, 63, count // 2, count - 1, 0):
+                    source = 0x1000 + ordinal * 7 + (args.mixed_widths and ordinal % 64 == 63)
                     start = perf_counter()
                     proc.stdin.write(f"{0x60001000 + 7 * scattered_ordinal(ordinal):x}\n".encode("ascii"))
                     proc.stdin.flush()
@@ -106,7 +107,7 @@ def main():
             stamp = index.stat().st_mtime_ns
             # A different process can query a previously unseen region even
             # when temporary reference storage is unavailable.
-            ordinal = count * 3 // 4 + 17
+            ordinal = count * 3 // 4 + 63
             target = 0x60001000 + 7 * scattered_ordinal(ordinal)
             env = dict(os.environ, DFA_CACHE=str(cache))
             if os.name == "nt":
@@ -114,7 +115,8 @@ def main():
             again = subprocess.run([args.binary.resolve(), sample, f"--xref={target:x}", "--native-limit=1", "--json"],
                                    env=env, capture_output=True, check=True)
             result = json.loads(again.stdout)
-            assert result["lines"] == [{"rva": 0x1000 + 7 * ordinal, "text": "address"}] and result["scope"] == row["scope"]
+            source = 0x1000 + 7 * ordinal + (args.mixed_widths and ordinal % 64 == 63)
+            assert result["lines"] == [{"rva": source, "text": "address"}] and result["scope"] == row["scope"]
             assert index.stat().st_mtime_ns == stamp
         print(json.dumps({"references": count, "first_ms": round(elapsed[0], 3),
                           "reuse_median_ms": round(statistics.median(elapsed[1:]), 3),

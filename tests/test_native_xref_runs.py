@@ -8,6 +8,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+from time import perf_counter
 
 from test_native_query import image
 from test_native_xref_large_code import header
@@ -165,7 +166,7 @@ def interleaved_data(exe, root):
 
 def above_disk_quota(exe, root):
     sample = root / "scattered.exe"
-    n = 96_000_000
+    n = 112_000_000
     write_scattered(sample, n, mixed_widths=True)
     def address(i):
         return 0x60001000 + 7 * scattered_ordinal(i)
@@ -282,9 +283,41 @@ def above_disk_quota(exe, root):
         proc.stdin.write(f"xref {address(uncached):x} 1\n".encode())
         proc.stdin.flush()
         assert json.loads(proc.stdout.readline())["lines"] == [{"rva": source(uncached), "text": "address"}]
+        # The full in-memory index can publish a burst while answers stream.
+        # A normal EOF must drain all requested regions, including duplicates.
+        requested = [(j * 180001) % n for j in range(1, 131)]
+        requested += [requested[17], requested[-5], nearby]
+        proc.stdin.write("".join(f"xref {address(i):x} 1\n" for i in requested).encode())
         proc.stdin.close()
+        for i in requested:
+            reply = json.loads(proc.stdout.readline())
+            assert reply["scope"] == same["scope"] and reply["lines"] == [{"rva": source(i), "text": "address"}]
         assert proc.wait(timeout=30) == 0
+    stored = set()
+    for path in busy_cache.rglob("*.qix"):
+        with path.open("rb") as stream:
+            head = stream.read(68)
+        if head[:8] == b"DFAXREG1":
+            stored.add(struct.unpack_from("<I", head, 64)[0])
+    assert {address(i) >> 16 for i in requested} <= stored
     assert active_dir.exists() and sum(p.stat().st_size for p in busy_cache.rglob("*.qix")) <= 256 << 20
+    # Exercise eviction under the file-count ceiling for a full burst from a
+    # reopened session. Include the time needed to publish the last result.
+    disk = active_dir.parent
+    for i in range(4096 - len(list(disk.glob("*.qix")))):
+        path = disk / f"{i:064x}.qix"
+        path.touch(exist_ok=False)
+        os.utime(path, (900_000_000 + i, 900_000_000 + i))
+    batch = [(110110 + 180001 * j) % n for j in range(1, 2049)]
+    started = perf_counter()
+    replies = session(exe, sample, busy_cache, [f"xref {address(i):x} 1" for i in batch])
+    elapsed = perf_counter() - started
+    for i, reply in zip(batch, replies, strict=True):
+        assert reply["scope"] == same["scope"] and not reply["limited"]
+        assert reply["lines"] == [{"rva": source(i), "text": "address"}]
+    files = list(disk.glob("*.qix"))
+    assert len(files) == 4096 and active_dir.exists() and sum(p.stat().st_size for p in files) <= 256 << 20
+    print(f"PASS 2048 distributed queries with a full cache in {elapsed:.3f} seconds", flush=True)
     print(f"PASS {n} refs above quota, persisted regional and empty queries across processes", flush=True)
 
 
