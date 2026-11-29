@@ -4,6 +4,7 @@ import json
 import os
 from pathlib import Path
 import random
+import re
 import struct
 import subprocess
 import sys
@@ -185,6 +186,13 @@ def above_disk_quota(exe, root):
         missing = str(root / "missing-temp")
         failed, = session(exe, sample, cache, commands[:1], TMP=missing, TEMP=missing)
         assert "temporary reference I/O failed" in failed["scope"] and not list(cache.rglob("*.qix")), failed
+        kept = int(re.search(r"(\d+) refs;", failed["scope"]).group(1))
+        assert 0 < kept < n and kept % (4 << 20) == 0
+        counts(failed, kept + kept // 64 + 1, kept)
+        last_kept, first_lost = session(exe, sample, cache, [f"xref {address(kept-1):x} 1",
+                                        f"xref {address(kept):x} 1"], TMP=missing, TEMP=missing)
+        assert last_kept["lines"] == [{"rva": source(kept-1), "text": "address"}] and not first_lost["lines"]
+        assert last_kept["scope"] == first_lost["scope"] == failed["scope"] and not list(cache.rglob("*.qix"))
     rows = session(exe, sample, cache, commands + [f"xref {hot:x} 3"])
     assert rows.pop()["lines"] == [{"rva": source(i), "text": "address"} for i in [3, *copies]]
     for i, row in zip(indices, rows, strict=True):

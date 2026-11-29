@@ -11,6 +11,7 @@
 #include <bit>
 #include <condition_variable>
 #include <cstring>
+#include <future>
 #include <memory>
 #include <mutex>
 #include <thread>
@@ -136,6 +137,56 @@ void compact_pending(std::vector<std::uint32_t> &pending) {
     pending.erase(pending.begin(), pending.begin() + write);
 }
 
+// At most one complete run is being packed alongside the reachable-code
+// walk. On a spill failure its saved counters describe exactly the retained
+// references, even if the traversal has already started the following run.
+class RunEncoder {
+public:
+    RunEncoder(EncodedIndex &index, std::uint32_t region) : index_(index), region_(region) {}
+
+    bool submit(std::vector<Bucket> &buckets, std::vector<std::uint8_t> &literal) {
+        if (!finish()) return false;
+        checkpoint_ = index_.stats;
+        if (spare_.empty()) {
+            if (std::thread::hardware_concurrency() == 1) parallel_ = false;
+            if (parallel_) {
+                spare_.resize(buckets.size());
+                flags_.resize(literal.size());
+            }
+        }
+        if (!parallel_) {
+            failed_ = !index_.flush(buckets, run_edges, false, region_, literal);
+            return !failed_;
+        }
+        spare_.swap(buckets);
+        flags_.swap(literal);
+        auto encode = [this] { return index_.flush(spare_, run_edges, false, region_, flags_, &checkpoint_); };
+        try {
+            pending_ = std::async(std::launch::async, encode);
+        } catch (const std::system_error &) {
+            parallel_ = false;
+            failed_ = !encode();
+        }
+        return !failed_;
+    }
+    bool finish() {
+        if (pending_.valid()) failed_ = !pending_.get();
+        if (failed_) {
+            index_.stats = checkpoint_;
+            index_.stats.stop = EdgeIO;
+        }
+        return !failed_;
+    }
+private:
+    EncodedIndex &index_;
+    std::uint32_t region_;
+    bool failed_ = false, parallel_ = true;
+    Stats checkpoint_;
+    std::vector<Bucket> spare_;
+    std::vector<std::uint8_t> flags_;
+    std::future<bool> pending_;
+};
+
 template<bool one_region>
 std::uint32_t trace(const Image &image, EncodedIndex &index, std::vector<Bucket> &buckets,
                     std::vector<std::uint8_t> &literal, std::uint32_t region) {
@@ -144,6 +195,7 @@ std::uint32_t trace(const Image &image, EncodedIndex &index, std::vector<Bucket>
     std::uint64_t selected = 0;
     auto &recorded = one_region ? selected : stats.edges;
     std::uint64_t next_flush = run_edges;
+    RunEncoder encoder(index, region);
     ZydisDecoder decoder;
     ZydisDecoderInit(&decoder, ZYDIS_MACHINE_MODE_LONG_64, ZYDIS_STACK_WIDTH_64);
     using Page = xref::InstructionStarts::Page;
@@ -200,7 +252,9 @@ std::uint32_t trace(const Image &image, EncodedIndex &index, std::vector<Bucket>
         }
         if (recorded == next_flush) {
             next_flush += run_edges;
-            if (!index.flush(buckets, run_edges, false, region, literal)) throw EdgeStorageError{};
+            if constexpr (one_region) {
+                if (!index.flush(buckets, run_edges, false, region, literal)) throw EdgeStorageError{};
+            } else if (!encoder.submit(buckets, literal)) throw EdgeStorageError{};
             std::fill(literal.begin(), literal.end(), 0);
         }
         if constexpr (!one_region) {
@@ -404,6 +458,7 @@ std::uint32_t trace(const Image &image, EncodedIndex &index, std::vector<Bucket>
     } catch (const EdgeStorageError &) {
         stats.stop = EdgeIO;
     }
+    if (!encoder.finish()) return 0;
     return static_cast<std::uint32_t>(recorded - (next_flush - run_edges));
 }
 

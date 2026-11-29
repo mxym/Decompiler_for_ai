@@ -993,17 +993,17 @@ std::vector<std::uint8_t> EncodedIndex::Part::compact() const {
 }
 
 bool EncodedIndex::flush(std::vector<Bucket> &buckets, std::uint32_t count, bool final, std::uint32_t first_bucket,
-                         std::span<const std::uint8_t> literal) {
+                         std::span<const std::uint8_t> literal, const Stats *snapshot) {
     const auto previous = parts_.empty() ? 0 : parts_.back().bytes().size();
     const bool use_image = source_ && literal.size() == buckets.size() && (count == run_edges || !parts_.empty());
     auto &part = parts_.emplace_back();
     RunPlans plans{literal, part.plan_rows, part.plan_pool, plan_bytes_};
-    auto bytes = encode(buckets, stats, count, previous, first_bucket, use_image ? &plans : nullptr);
+    auto bytes = encode(buckets, snapshot ? *snapshot : stats, count, previous, first_bucket, use_image ? &plans : nullptr);
     plan_bytes_ += part.plan_rows.size() + part.plan_pool.size();
     part.find_shared(bytes);
     resident_ += part.shared.capacity() * sizeof(part.shared[0]);
-    // Keep common inputs entirely in memory until atomic publication. Beyond
-    // the budget, only the current raw run and one encoding buffer are needed.
+    // Keep common inputs in memory until publication. Spill completed runs
+    // once their encoded data and reconstruction plans fill the resident budget.
     constexpr std::size_t resident_limit = 128u << 20;
     const auto room = resident_limit - std::min(resident_limit, resident_ + plan_bytes_);
     const bool spill = !final && bytes.size() > room;

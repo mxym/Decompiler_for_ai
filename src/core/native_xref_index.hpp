@@ -34,8 +34,9 @@ public:
     Stats stats;
     // Each non-final flush contains run_edges references. If scratch storage
     // fails, the completed run is kept so the caller can report exact coverage.
+    // A concurrent producer supplies its coverage snapshot for this run.
     bool flush(std::vector<Bucket> &buckets, std::uint32_t count, bool final, std::uint32_t first_bucket = 0,
-               std::span<const std::uint8_t> literal = {});
+               std::span<const std::uint8_t> literal = {}, const Stats *snapshot = nullptr);
     NativeAnswer find(std::uint32_t target, std::uint32_t limit, std::uint32_t skip) const;
     bool exceeds_disk_limit() const;
     // A recovered single run can be retained for a pending cache write.
