@@ -1,13 +1,12 @@
 #include "native_refs.hpp"
 #include "native_cache.hpp"
+#include "native_xref_decode.hpp"
 #include "native_xref_step.hpp"
+#include "native_xref_replay.hpp"
 #include "native_xref_visited.hpp"
 #include "native_xref_indirect.hpp"
 #include "dfa/mapped_file.hpp"
 #include "dfa/sha256.hpp"
-extern "C" {
-#include "Zydis.h"
-}
 #include <array>
 #include <bit>
 #include <condition_variable>
@@ -135,46 +134,6 @@ void compact_pending(std::vector<std::uint32_t> &pending) {
         }
     }
     pending.erase(pending.begin(), pending.begin() + write);
-}
-
-struct DecodedStep {
-    unsigned length = 0;
-    Kind unresolved = Linear;
-    bool terminal = false;
-};
-
-template<class Relative, class Add>
-DecodedStep decode_step(const Image &image, const ZydisDecoder &decoder, std::span<const std::uint8_t> bytes,
-                        std::uint32_t ip, Relative &relative, Add &add) {
-    ZydisDecoderContext context;
-    ZydisDecodedInstruction ins;
-    if (!ZYAN_SUCCESS(ZydisDecoderDecodeInstruction(&decoder, &context, bytes.data(), bytes.size(), &ins))) return {};
-    const auto category = ins.meta.category;
-    const bool call = category == ZYDIS_CATEGORY_CALL, jump = category == ZYDIS_CATEGORY_UNCOND_BR;
-    const bool cond = category == ZYDIS_CATEGORY_COND_BR;
-    if ((call || jump || cond) && ins.raw.imm[0].is_relative) {
-        relative(ip, ins.length, ins.raw.imm[0].value.s, call ? Call : jump ? Jump : Conditional);
-    } else if ((ins.attributes & ZYDIS_ATTRIB_IS_RELATIVE) && ins.operand_count_visible &&
-               ins.mnemonic != ZYDIS_MNEMONIC_NOP) {
-        ZydisDecodedOperand ops[ZYDIS_MAX_OPERAND_COUNT];
-        if (ZYAN_SUCCESS(ZydisDecoderDecodeOperands(&decoder, &context, &ins, ops, ins.operand_count_visible))) {
-            for (unsigned i = 0; i < ins.operand_count_visible; ++i) {
-                const auto &op = ops[i];
-                if (op.type != ZYDIS_OPERAND_TYPE_MEMORY ||
-                    (op.mem.base != ZYDIS_REGISTER_RIP && op.mem.base != ZYDIS_REGISTER_EIP) ||
-                    op.mem.segment == ZYDIS_REGISTER_FS || op.mem.segment == ZYDIS_REGISTER_GS) continue;
-                ZyanU64 va;
-                if (!ZYAN_SUCCESS(ZydisCalcAbsoluteAddress(&ins, &op, image.pe.image_base + ip, &va))) continue;
-                if (const auto target = image.from_va(va))
-                    add(*target, ip, ins.mnemonic == ZYDIS_MNEMONIC_LEA ? Address : Memory);
-            }
-        }
-    }
-    const auto unresolved = ins.raw.imm[0].is_relative ? Linear : call ? IndirectCall : jump ? IndirectJump : Linear;
-    const bool terminal = jump || category == ZYDIS_CATEGORY_RET || category == ZYDIS_CATEGORY_SYSRET ||
-                          ins.mnemonic == ZYDIS_MNEMONIC_UD2 || ins.mnemonic == ZYDIS_MNEMONIC_INT3 ||
-                          ins.mnemonic == ZYDIS_MNEMONIC_HLT;
-    return {ins.length, unresolved, terminal};
 }
 
 template<bool one_region>
@@ -596,66 +555,6 @@ void ReferenceIndex::publish(const std::filesystem::path &file, std::uint32_t id
     if (index->cache_region(region_path(file, id), id, file)) published_.insert(id);
 }
 
-// Recover only direct operand references in these source bytes. Reachability
-// and register-resolved transfers come from the original global traversal.
-// A source interval can contain data or unreachable code. The caller checks
-// the entire sorted record set against that traversal before using it.
-unsigned xref::scan_source_span(const Image &image, std::uint32_t first, std::uint32_t last, std::uint32_t region,
-                                std::uint32_t count, Bucket &records) {
-    ZydisDecoder decoder;
-    ZydisDecoderInit(&decoder, ZYDIS_MACHINE_MODE_LONG_64, ZYDIS_STACK_WIDTH_64);
-    auto add = [&](std::uint32_t target, std::uint32_t ip, Kind kind) {
-        if ((target >> bucket_shift) == region)
-            records.push_back((std::uint64_t(target & bucket_mask) << 35) | (std::uint64_t(ip) << 3) | kind);
-    };
-    auto relative = [&](std::uint32_t ip, unsigned size, std::int64_t disp, Kind kind) {
-        const auto dest = std::int64_t(ip) + size + disp;
-        if (dest >= 0 && dest < image.pe.image_size) add(static_cast<std::uint32_t>(dest), ip, kind);
-    };
-    auto bytes = image.at(first, true);
-    auto ip = first;
-    unsigned steps = 0;
-    while (!bytes.empty()) {
-        ++steps;
-        // Independent RIP-relative operands in regular runs can be read four
-        // at a time. Check every opcode and ModR/M before assuming a length.
-        if (bytes.size() >= 28 && last - ip >= 21) {
-            const auto *p = bytes.data();
-            constexpr auto mask = UINT32_C(0x00c7fff0);
-            const auto form = read32(p) & mask;
-            if ((form == 0x058d40 || form == 0x058b40 || form == 0x058940) &&
-                !(((read32(p + 7) ^ form) | (read32(p + 14) ^ form) | (read32(p + 21) ^ form)) & mask)) {
-                const auto kind = form == 0x058d40 ? Address : Memory;
-                for (unsigned off = 0; off < 28; off += 7)
-                    relative(ip + off, 7, detail::signed32(p + off + 3), kind);
-                if (records.size() > count) return 0;
-                if (last - ip < 28) return last - ip == 21 ? steps : 0;
-                ip += 28;
-                bytes = bytes.subspan(28);
-                if (bytes.empty()) bytes = image.at(ip, true);
-                continue;
-            }
-        }
-        const auto step = bytes.size() >= 15 ? common_step(bytes.first<15>()) : Step{};
-        unsigned length = step.length;
-        if (length) {
-            if (step.kind != Linear && step.kind != Return) relative(ip, length, step.displacement, step.kind);
-        } else if (const auto transfer = near_transfer(bytes); transfer.length) {
-            length = transfer.length;
-            if (transfer.reg < 0) relative(ip, length, detail::signed32(bytes.data() + length - 4), Memory);
-        } else {
-            length = decode_step(image, decoder, bytes, ip, relative, add).length;
-        }
-        if (!length || records.size() > count) return 0;
-        if (ip == last) return steps;
-        if (length > last - ip) return 0;
-        ip += length;
-        bytes = bytes.subspan(length);
-        if (bytes.empty()) bytes = image.at(ip, true);
-    }
-    return 0;
-}
-
 NativeAnswer ReferenceIndex::find(const Image &image, const std::filesystem::path &file, std::uint32_t target,
                                   std::uint32_t limit, std::uint32_t skip) {
     const auto id = target >> xref::bucket_shift;
@@ -690,10 +589,15 @@ NativeAnswer ReferenceIndex::find(const Image &image, const std::filesystem::pat
                 region_bytes_ = {};
                 stored_region_.reset();
             }
-            if (!recovered_ && xref::EncodedIndex::within_replay_budget(directory_, replay_work_)) {
-                if (auto recovered = xref::EncodedIndex::recover_region(directory_, image, id, replay_work_))
+            const bool no_scratch = replay_ && replay_->storage_limited();
+            if (!recovered_ && (no_scratch || xref::EncodedIndex::within_replay_budget(directory_, replay_work_))) {
+                if (replay_work_ && !replay_) {
+                    replay_ = std::make_unique<xref::SourceReplay>();
+                    xref::EncodedIndex::prepare_replay(directory_, *replay_);
+                }
+                if (auto recovered = xref::EncodedIndex::recover_region(directory_, image, id, replay_work_, replay_.get()))
                     recovered_ = std::make_shared<xref::EncodedIndex>(std::move(*recovered));
-                if (!recovered_ && !walked_region_) {
+                if (!recovered_ && (!walked_region_ || (replay_ && replay_->storage_limited()))) {
                     // An unverified span still needs the normal reachable-code
                     // walk. Store only this region's edges during that walk.
                     // Repeated broad misses in a session share a full index.
@@ -710,6 +614,7 @@ NativeAnswer ReferenceIndex::find(const Image &image, const std::filesystem::pat
             }
             directory_saved_ = !directory_.empty();
             directory_ = {};
+            replay_.reset();
             stored_.reset();
             mapped_region_ = UINT32_MAX;
         }

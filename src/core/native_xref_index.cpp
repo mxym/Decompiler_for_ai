@@ -1,6 +1,7 @@
 #include "native_xref_index.hpp"
 #include "native_cache.hpp"
 #include "native_xref_sources.hpp"
+#include "native_xref_replay.hpp"
 #include "native_xref_step.hpp"
 #include "dfa/sha256.hpp"
 #include <algorithm>
@@ -474,7 +475,7 @@ constexpr std::size_t bitmap_size = (UINT64_C(1) << (32 - bucket_shift)) / 8;
 constexpr std::size_t directory_size = set_header_size + bitmap_size + 64;
 constexpr std::size_t plan_table = set_header_size + bitmap_size, plan_row = 20 + 64;
 constexpr std::size_t directory_limit = xref_file_limit / 16;
-constexpr std::uint32_t source_tile_shift = 20, plan_record_limit = run_edges / 8;
+constexpr std::uint32_t plan_record_limit = run_edges / 8;
 constexpr std::uint64_t scan_byte_limit = 64u << 20;
 constexpr std::size_t region_header_size = set_header_size + 4;
 struct BadIndex {};
@@ -1340,8 +1341,25 @@ bool EncodedIndex::within_replay_budget(View directory, std::uint64_t work) {
     return work < stats.edges || work - stats.edges < stats.instructions;
 }
 
+void EncodedIndex::prepare_replay(View directory, SourceReplay &replay) {
+    if (directory.size() < plan_table || std::memcmp(directory.data(), directory_magic.data(), 8)) return;
+    const auto n = read32(directory.data() + 32);
+    if (n > region_count || n > (directory.size() - plan_table) / plan_row) return;
+    const auto pool = directory.subspan(plan_table + n * plan_row);
+    std::size_t previous = 0;
+    for (unsigned i = 0; i < n; ++i) {
+        const auto *row = directory.data() + plan_table + i * plan_row;
+        const auto offset = read32(row + 8), spans = read32(row + 12), literals = read32(row + 16);
+        const auto bytes = (std::uint64_t(spans) + literals) * 8;
+        if (offset < previous || offset > pool.size() || bytes > pool.size() - offset) return;
+        const auto *p = pool.data() + offset;
+        for (unsigned j = 0; j < spans; ++j, p += 8) replay.include(read32(p), read32(p + 4));
+        previous = offset + static_cast<std::size_t>(bytes);
+    }
+}
+
 std::optional<EncodedIndex> EncodedIndex::recover_region(View directory, const Image &image, std::uint32_t id,
-                                                         std::uint64_t &work) {
+                                                         std::uint64_t &work, SourceReplay *replay) {
     if (directory.size() < plan_table || id >= region_count || std::memcmp(directory.data(), directory_magic.data(), 8) ||
         read32(directory.data() + 16) != Complete) return {};
     const auto n = read32(directory.data() + 32);
@@ -1365,18 +1383,32 @@ std::optional<EncodedIndex> EncodedIndex::recover_region(View directory, const I
     const auto *p = pool.data() + offset;
     std::uint64_t bytes = 0;
     std::uint32_t previous = 0;
+    bool used_index = false;
     for (std::uint32_t i = 0; i < spans; ++i, p += 8) {
         const auto first = read32(p), last = read32(p + 4), tile = first >> source_tile_shift;
         if (last < first || (last >> source_tile_shift) != tile || (i && tile <= previous)) return {};
         const auto length = std::uint64_t(last) - first + 1;
         bytes += length;
         if (bytes > scan_byte_limit) return {};
+        previous = tile;
+        if (replay) {
+            const auto before = records.size();
+            if (replay->collect(image, first, last, id, count - literals, records, work)) {
+                used_index = true;
+                continue;
+            }
+            records.resize(before);
+        }
         const auto steps = scan_source_span(image, first, last, id, count - literals, records);
         work += steps ? steps : length;
         if (!steps) return {};
-        previous = tile;
     }
-    if (records.size() != count - literals) return {};
+    // Independently valid instruction starts may overlap. A wider sweep
+    // can follow another alignment. Retry the original spans on a mismatch.
+    auto retry = [&]() -> std::optional<EncodedIndex> {
+        return used_index ? recover_region(directory, image, id, work, nullptr) : std::nullopt;
+    };
+    if (records.size() != count - literals) return retry();
     work += count;
     for (std::uint32_t i = 0; i < literals; ++i, p += 8) {
         const auto key = read32(p) | (std::uint64_t(read32(p + 4)) << 32);
@@ -1386,7 +1418,7 @@ std::optional<EncodedIndex> EncodedIndex::recover_region(View directory, const I
     Bucket scratch;
     sort_bucket(records, scratch);
     const auto digest = record_digest(records);
-    if (std::memcmp(row + 20, digest.data(), digest.size())) return {};
+    if (std::memcmp(row + 20, digest.data(), digest.size())) return retry();
     EncodedIndex index;
     index.stats = directory_stats(directory);
     index.parts_.emplace_back().memory = encode(buckets, {}, count, 0, id);

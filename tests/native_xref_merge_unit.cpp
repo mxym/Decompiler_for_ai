@@ -1,4 +1,5 @@
 #include "native_xref_index.hpp"
+#include "native_xref_replay.hpp"
 #include "native_cache.hpp"
 #include "native_image.hpp"
 #include "native_xref_step.hpp"
@@ -145,6 +146,63 @@ bool check_xref_cache_batch() {
            fs::file_size(inserted) == 31 && fs::file_size(filler) == xref_file_limit - 42 && fs::file_size(foreign) == 99;
 }
 
+namespace {
+bool check_replay_ranges(const std::filesystem::path &path) {
+    using namespace dfa::native::xref;
+    constexpr unsigned base = 0xffed, n = 22000;
+    std::vector<std::uint8_t> code(n * 7 + 16, 0x90);
+    std::vector<Bucket> buckets(5);
+    unsigned last_other = 0;
+    for (unsigned i = 0; i < n; ++i) {
+        const auto ip = base + 7 * i;
+        const bool other = i == 1 || i % 31 == 30;
+        const auto target = (other ? 0x40000 : 0x30000) + (i * 73) % 23;
+        auto *p = code.data() + 7 * i;
+        p[0] = i % 64 == 63 ? 0x90 : 0x48;
+        p[1] = 0x8d;
+        p[2] = 5;
+        const auto disp = target - ip - 7;
+        std::memcpy(p + 3, &disp, 4);
+        // The first reference in the second region was reached after its REX
+        // prefix. The broader sweep decodes the same operand one byte earlier.
+        const auto source = ip + (i == 1 || p[0] == 0x90);
+        if (other) last_other = source;
+        buckets[target >> 16].push_back((std::uint64_t(target & 0xffff) << 35) | (std::uint64_t(source) << 3) | Address);
+    }
+    dfa::native::Image image(code);
+    image.pe.image_size = 0x50000;
+    const auto size = static_cast<unsigned>(code.size());
+    image.pe.sections.push_back({".text", base, size, 0, size, 0x20000000});
+    EncodedIndex original;
+    original.stats.edges = n;
+    if (!original.flush(buckets, n, true) || !original.save_directory(path)) return false;
+    struct Remove { std::filesystem::path p; ~Remove() { std::error_code ec; std::filesystem::remove(p, ec); } } remove{path};
+    dfa::MappedFile mapped(path);
+    const auto directory = EncodedIndex::checked_directory(mapped.bytes());
+    auto replay = std::make_unique<SourceReplay>();
+    EncodedIndex::prepare_replay(directory, *replay);
+    std::uint64_t work = 0;
+    Bucket candidates;
+    if (replay->collect(image, base, base, 3, n, candidates, work) ||
+        replay->collect(image, last_other, last_other, 4, n, candidates, work) || work) return false;
+    if (!EncodedIndex::recover_region(directory, image, 3, work, replay.get())) return false;
+    if (!replay->collect(image, base + 8, last_other, 4, n, candidates, work) ||
+        candidates.size() != n / 31) return false;
+    for (unsigned region : {3u, 4u}) {
+        const auto recovered = EncodedIndex::recover_region(directory, image, region, work, replay.get());
+        if (!recovered) return false;
+        for (unsigned offset : {0u, 4u, 22u, 23u}) {
+            const auto target = (region << 16) | offset;
+            const auto a = original.find(target, 8, 11), b = recovered->find(target, 8, 11);
+            if (a.limited != b.limited || a.scope != b.scope || a.lines.size() != b.lines.size()) return false;
+            for (unsigned i = 0; i < a.lines.size(); ++i)
+                if (a.lines[i].rva != b.lines[i].rva || a.lines[i].text != b.lines[i].text) return false;
+        }
+    }
+    return true;
+}
+}
+
 bool check_xref_recovery() {
     using namespace dfa::native::xref;
     constexpr std::uint32_t target = 0x30080, base = 0x1000;
@@ -209,6 +267,19 @@ bool check_xref_recovery() {
     if (actual.lines.size() != exact.lines.size() || actual.scope != exact.scope || actual.limited) return false;
     for (std::size_t i = 0; i < exact.lines.size(); ++i)
         if (actual.lines[i].rva != exact.lines[i].rva || actual.lines[i].text != exact.lines[i].text) return false;
+    for (std::size_t budget : {std::size_t{0}, std::size_t{128u << 20}}) {
+        auto replay = std::make_unique<SourceReplay>(budget);
+        EncodedIndex::prepare_replay(directory, *replay);
+        Bucket direct;
+        if (replay->collect(image, first, slot, 3, 100, direct, work) ||
+            !replay->collect(image, first, slot, 3, 100, direct, work) || direct.size() + 1 != exact.lines.size()) return false;
+        const auto verified = EncodedIndex::recover_region(directory, image, 3, work, replay.get());
+        if (!verified) return false;
+        const auto page = verified->find(target, 100, 0);
+        if (page.scope != exact.scope || page.lines.size() != exact.lines.size()) return false;
+        for (std::size_t i = 0; i < page.lines.size(); ++i)
+            if (page.lines[i].rva != exact.lines[i].rva || page.lines[i].text != exact.lines[i].text) return false;
+    }
     // Equal counts with a different source, or a different operand kind, must
     // never pass verification. Keep the supplied directory identical each time.
     code[decoy - base + 5] -= 1;
@@ -217,7 +288,7 @@ bool check_xref_recovery() {
     code[decoy - base + 5] += 1;
     code[replace - base + 5] -= 1;
     code[first - base + 1] = 0x8b;
-    return !EncodedIndex::recover_region(directory, image, 3, work);
+    return !EncodedIndex::recover_region(directory, image, 3, work) && check_replay_ranges(folder / "overlap.qix");
 }
 
 bool check_xref_offsets() {

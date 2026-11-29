@@ -23,6 +23,7 @@ class ReferenceIndex {
     std::span<const std::uint8_t> region_bytes_;
     std::uint32_t mapped_region_ = UINT32_MAX;
     std::shared_ptr<const xref::EncodedIndex> recovered_;
+    std::unique_ptr<xref::SourceReplay> replay_;
     std::uint64_t replay_work_ = 0;
     bool walked_region_ = false;
     std::shared_ptr<const xref::EncodedIndex> built_;

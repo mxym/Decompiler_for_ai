@@ -198,6 +198,18 @@ def above_disk_quota(exe, root):
     nearby = next(i for i in range(4, 1 << 20) if address(i) >> 16 == target_region)
     stamp = {p: p.stat().st_mtime_ns for p in files}
     no_scratch = dict(TMP=str(root / "missing-temp"), TEMP=str(root / "missing-temp")) if os.name == "nt" else {}
+    if no_scratch:
+        # A validated directory still covers all regions when an optional
+        # shared source index cannot spill. Check beyond the old full rebuild.
+        replay_cache = root / "replay-without-temp"
+        copied = replay_cache / directory.relative_to(cache)
+        copied.parent.mkdir(parents=True)
+        copied.write_bytes(directory.read_bytes())
+        probes = [(137291 + i * 30787619) % n for i in range(1536)]
+        answers = session(exe, sample, replay_cache, [f"xref {address(i):x} 1" for i in probes], **no_scratch)
+        for i, answer in zip(probes, answers, strict=True):
+            assert answer["scope"] == rows[0]["scope"] and not answer["limited"]
+            assert answer["lines"] == [{"rva": source(i), "text": "address"}]
     same, hole, empty, page = session(exe, sample, cache, [f"xref {address(nearby):x} 1",
         f"xref {address(nearby) + 1:x} 1", "xref 4000 1", f"xref {hot:x} 1 1"], **no_scratch)
     assert same["lines"] == [{"rva": source(nearby), "text": "address"}]

@@ -40,6 +40,7 @@ add_library(dfa_core STATIC
     src/core/native_query.cpp
     src/core/native_refs.cpp
     src/core/native_xref_index.cpp
+    src/core/native_xref_replay.cpp
     src/core/native_xref_sources.cpp
     src/core/native_xref_scratch.cpp
     src/core/native_xref_visited.cpp

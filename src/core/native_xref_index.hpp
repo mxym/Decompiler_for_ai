@@ -26,6 +26,7 @@ constexpr unsigned bucket_shift = 16;
 constexpr std::uint32_t bucket_mask = (1u << bucket_shift) - 1;
 inline constexpr std::uint32_t run_edges = 4u << 20;
 struct EdgeStorageError {};
+class SourceReplay;
 
 class EncodedIndex {
 public:
@@ -52,8 +53,10 @@ public:
     // The following directory queries share one verified view per mapping.
     static std::optional<NativeAnswer> empty_region(std::span<const std::uint8_t> directory, std::uint32_t region);
     static bool within_replay_budget(std::span<const std::uint8_t> directory, std::uint64_t work);
+    static void prepare_replay(std::span<const std::uint8_t> directory, SourceReplay &replay);
     static std::optional<EncodedIndex> recover_region(std::span<const std::uint8_t> directory,
-                                                       const Image &image, std::uint32_t region, std::uint64_t &work);
+                                                       const Image &image, std::uint32_t region, std::uint64_t &work,
+                                                       SourceReplay *replay = nullptr);
     static std::span<const std::uint8_t> checked_region(std::span<const std::uint8_t> file, std::uint32_t region);
     static std::optional<NativeAnswer> from_disk(std::span<const std::uint8_t> data, std::uint32_t target,
                                                   std::uint32_t limit, std::uint32_t skip, bool regional = false,
