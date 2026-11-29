@@ -75,10 +75,12 @@ bool check(const ZydisDecoder &decoder, const std::array<std::uint8_t, 15> &byte
 
 bool check_visited_pages();
 bool check_xref_pages();
+bool check_xref_offsets();
 
 int main() {
     if (!check_visited_pages()) { std::fputs("visited page mismatch\n", stderr); return 1; }
     if (!check_xref_pages()) { std::fputs("xref page mismatch\n", stderr); return 1; }
+    if (!check_xref_offsets()) { std::fputs("xref source offset mismatch\n", stderr); return 1; }
     ZydisDecoder decoder;
     ZydisDecoderInit(&decoder, ZYDIS_MACHINE_MODE_LONG_64, ZYDIS_STACK_WIDTH_64);
     std::array<std::uint8_t, 15> bytes{};

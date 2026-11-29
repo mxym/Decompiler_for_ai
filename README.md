@@ -49,6 +49,8 @@ python tests/test_native_xref_oversize.py build/dfa
 
 要测自己的 PE，可运行 `python tools/bench_native_xref.py build/dfa program.exe --rounds 5`，分别查看首次建索引和新进程复用索引的时间。
 
+项目按一次实际分析或查询的潜在收益评估优化。时间收益最多为毫秒或微秒时，该项时间优化视为完成。单项空间收益最多为 50 MB（50,000,000 字节）时，该项空间优化视为完成。
+
 ## 覆盖范围
 
 xref 从入口、异常表、导出、TLS 回调和 Guard CF 表开始遍历。文件内容足以确定的间接目标会进入索引，未解析转移和不完整的元数据会标在 `scope`。JSON 的 `limited` 表示还有下一页。大索引按段压缩，持久化配额为 256 MiB，超出时仍可在当前会话继续查询。

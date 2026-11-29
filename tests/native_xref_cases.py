@@ -197,6 +197,37 @@ def check_xref_cases(exe, tmp, image):
         assert page["lines"] == expected[0x8000][skip:skip + 3]
         assert page["limited"] == (skip + 3 < 700)
 
+    # The first frame crosses into a second group in the same target bucket.
+    # Its variable gap stream must stay inside that frame's payload.
+    data = fresh()[:0x200]
+    struct.pack_into("<H", data, 0x86, 1)
+    struct.pack_into("<I", data, 0x98 + 56, 0x70000000)
+    targets = [0x60001000 + 7 * i + (i % 2) for i in range(289)]
+    expected = {}
+    for i in range(len(targets)):
+        target = targets[i * 73 % len(targets)]
+        source = 0x1000 + i * 7
+        expected[target] = line(source, "address")
+        data.extend(relative(bytes.fromhex("48 8d 05"), source, target))
+    data.append(0xc3)
+    size = len(data) - 0x200
+    struct.pack_into("<III", data, section + 8, size, 0x1000, size)
+    old = set(cache_dir.rglob("*.qix"))
+    rows = query(data, "offsets", *(f"{target:x}" for target in targets))
+    assert all(row["lines"] == [expected[target]] for row, target in zip(rows, targets))
+    index, = set(cache_dir.rglob("*.qix")) - old
+    original = index.read_bytes()
+    assert struct.unpack_from("<I", original, 32) == (2,)
+    first_row, second_row, payload_start = 60, 76, 92
+    assert struct.unpack_from("<I", original, first_row + 12)[0] & (1 << 28)
+    next_block, = struct.unpack_from("<I", original, second_row + 8)
+    for field, value in ((second_row + 8, next_block - 1), (payload_start, 0xffffffff)):
+        damaged = bytearray(original)
+        struct.pack_into("<I", damaged, field, value)
+        index.write_bytes(damaged)
+        row = json.loads(subprocess.check_output([exe, root / "offsets.exe", f"--xref={targets[0]:x}", "--json"], env=env))
+        assert row["lines"] == [expected[targets[0]]] and index.read_bytes() == original
+
     # Export ordinals, TLS and Guard CF supply roots without fabricating calls.
     data = fresh()
     struct.pack_into("<I", data, 0x98 + 16, 0)

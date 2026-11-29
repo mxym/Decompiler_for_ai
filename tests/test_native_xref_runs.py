@@ -124,7 +124,7 @@ def interleaved_data(exe, root):
 
 def above_disk_quota(exe, root):
     sample = root / "scattered.exe"
-    n = 46_000_000
+    n = 96_000_000
     write_scattered(sample, n)
     indices = [n - 1, 1, n // 2, n - 1]
     commands = [f"xref {0x60001000 + 7 * scattered_ordinal(i):x} 1" for i in indices]

@@ -1,6 +1,6 @@
 """Exercise cross-process xref reuse above the former 128 MiB disk limit.
 
-This opt-in stress test writes a 154 MiB PE and never executes its contents.
+This opt-in stress test writes a 308 MiB PE and never executes its contents.
 Run with the release CLI path. Timings include the stdin/stdout round trip.
 """
 import argparse
@@ -32,7 +32,10 @@ def write_blocks(path, count, block):
     size = count * 7 + 1
     header = image()[:0x200]
     struct.pack_into("<H", header, 0x86, 1)
-    struct.pack_into("<I", header, 0x98 + 56, 0x78000000)
+    bank = 1 << 20
+    # The last partial bank can reference targets anywhere in that bank.
+    last_bank_end = 0x60001000 + 7 * ((count + bank - 1) // bank * bank)
+    struct.pack_into("<I", header, 0x98 + 56, max(0x78000000, (last_bank_end + 4095) & ~4095))
     struct.pack_into("<III", header, section + 8, size, rva, (size + 511) & ~511)
     entries = len(block) // 7
     with path.open("wb") as out:
@@ -65,7 +68,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("binary", type=Path)
     args = parser.parse_args()
-    count = 23_000_000
+    count = 46_000_000
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)
         sample = root / "oversize.exe"
@@ -93,7 +96,7 @@ def main():
                 if proc.poll() is None:
                     proc.kill()
             index, = cache.rglob("*.qix")
-            assert index.stat().st_size > 128 << 20
+            assert (128 << 20) < index.stat().st_size < count * 3.5
             stamp = index.stat().st_mtime_ns
             again = subprocess.run([args.binary.resolve(), sample, "--xref=60001000", "--native-limit=1", "--json"],
                                    env=dict(os.environ, DFA_CACHE=str(cache)), capture_output=True, check=True)

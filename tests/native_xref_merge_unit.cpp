@@ -3,6 +3,39 @@
 #include <array>
 #include <random>
 
+bool check_xref_offsets() {
+    using namespace dfa::native::xref;
+    for (unsigned shift : {0u, 8u, 16u, 19u}) {
+        for (bool linear : {false, true}) {
+            std::vector<Bucket> buckets(1);
+            EncodedIndex index;
+            std::vector<std::uint32_t> targets, sources;
+            std::uint32_t target = 0x100;
+            for (unsigned i = 0; i < 300; ++i) {
+                // The variable gaps include one three-byte gap in a full
+                // group and two-byte gaps in the final short group.
+                auto gap = linear ? 5u : 3u;
+                if (!linear && i % 11 == 1) gap = 149;
+                if (!linear && i == 71) gap = 17000;
+                target += gap;
+                const auto source = 0x70000000u + (((i * 139) & 255u) << shift);
+                buckets[0].push_back((std::uint64_t(target) << 35) | (std::uint64_t(source) << 3) | 3);
+                targets.push_back(target);
+                sources.push_back(source);
+            }
+            index.stats.edges = targets.size();
+            if (!index.flush(buckets, static_cast<std::uint32_t>(targets.size()), true)) return false;
+            for (std::size_t i = 0; i < targets.size(); ++i) {
+                const auto answer = index.find(targets[i], 2, 0);
+                if (answer.limited || answer.lines.size() != 1 || answer.lines[0].rva != sources[i] ||
+                    answer.lines[0].text != "address" || !index.find(targets[i] - 1, 1, 0).lines.empty())
+                    return false;
+            }
+        }
+    }
+    return true;
+}
+
 bool check_xref_pages() {
     using namespace dfa::native::xref;
     constexpr std::array labels{"call", "jump", "branch"};
