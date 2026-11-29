@@ -14,9 +14,13 @@ class ReferenceIndex {
 
   private:
     std::optional<MappedFile> stored_;
+    std::span<const std::uint8_t> directory_;
     std::optional<MappedFile> stored_region_;
     std::span<const std::uint8_t> region_bytes_;
     std::uint32_t mapped_region_ = UINT32_MAX;
+    std::optional<xref::EncodedIndex> recovered_;
+    std::uint64_t replay_work_ = 0;
+    bool recovered_saved_ = false, walked_region_ = false;
     std::optional<xref::EncodedIndex> built_;
     bool regional_ = false;
     bool directory_saved_ = false;

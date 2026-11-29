@@ -1,7 +1,87 @@
 #include "native_xref_index.hpp"
+#include "native_image.hpp"
+#include "native_xref_step.hpp"
+#include "dfa/mapped_file.hpp"
 #include <algorithm>
 #include <array>
+#include <chrono>
+#include <cstring>
 #include <random>
+
+bool check_xref_recovery() {
+    using namespace dfa::native::xref;
+    constexpr std::uint32_t target = 0x30080, base = 0x1000;
+    std::vector<std::uint8_t> code;
+    std::vector<Bucket> buckets(4);
+    auto reference = [&](std::uint32_t source, Kind kind) {
+        buckets[3].push_back((std::uint64_t(target & bucket_mask) << 35) | (std::uint64_t(source) << 3) | kind);
+    };
+    auto operand = [&](std::initializer_list<std::uint8_t> op, std::uint32_t dest) {
+        const auto ip = base + static_cast<std::uint32_t>(code.size());
+        code.insert(code.end(), op);
+        const auto end = code.size() + 4;
+        const auto disp = dest - (base + static_cast<std::uint32_t>(end));
+        code.resize(end);
+        std::memcpy(code.data() + end - 4, &disp, 4);
+        return ip;
+    };
+    const auto first = operand({0x48, 0x8d, 5}, target);
+    reference(first, Address);
+    const auto decoy = operand({0x48, 0x8d, 5}, target + 0x10000);
+    const auto replace = operand({0x48, 0x8d, 5}, target);
+    reference(replace, Address);
+    for (unsigned i = 0; i < 12; ++i) reference(operand({0x66, 0x8b, 5}, target), Memory);
+    for (std::uint8_t op : {0x8d, 0x8b, 0x89}) {
+        for (unsigned i = 0; i < 9; ++i) {
+            const auto rex = static_cast<std::uint8_t>(0x40 | i);
+            const auto modrm = static_cast<std::uint8_t>(5 | ((i % 8) << 3));
+            reference(operand({rex, op, modrm}, target), op == 0x8d ? Address : Memory);
+        }
+    }
+    const auto slot = operand({0xff, 0x15}, target);
+    reference(slot, Memory);
+    reference(slot, IndirectCall);
+    code.push_back(0xc3);
+
+    dfa::native::Image image(code);
+    image.pe.image_size = 0x50000;
+    const auto size = static_cast<std::uint32_t>(code.size());
+    image.pe.sections.push_back({".text", base, size, 0, size, 0x20000000});
+    EncodedIndex original;
+    original.stats.edges = buckets[3].size();
+    if (!original.flush(buckets, static_cast<std::uint32_t>(original.stats.edges), true)) return false;
+    const auto folder = std::filesystem::temp_directory_path() /
+        ("dfa-xref-recovery-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+    if (!std::filesystem::create_directory(folder)) return false;
+    const auto path = folder / "directory.qix";
+    struct Cleanup {
+        std::filesystem::path file;
+        ~Cleanup() {
+            std::error_code ec;
+            std::filesystem::remove(file, ec);
+            std::filesystem::remove(file.parent_path(), ec);
+        }
+    } cleanup{path};
+    if (!original.save_directory(path)) return false;
+    dfa::MappedFile mapped(path);
+    const auto directory = EncodedIndex::checked_directory(mapped.bytes());
+    std::uint64_t work = 0;
+    const auto recovered = EncodedIndex::recover_region(directory, image, 3, work);
+    if (!recovered || !work) return false;
+    const auto exact = original.find(target, 100, 0), actual = recovered->find(target, 100, 0);
+    if (actual.lines.size() != exact.lines.size() || actual.scope != exact.scope || actual.limited) return false;
+    for (std::size_t i = 0; i < exact.lines.size(); ++i)
+        if (actual.lines[i].rva != exact.lines[i].rva || actual.lines[i].text != exact.lines[i].text) return false;
+    // Equal counts with a different source, or a different operand kind, must
+    // never pass verification. Keep the supplied directory identical each time.
+    code[decoy - base + 5] -= 1;
+    code[replace - base + 5] += 1;
+    if (EncodedIndex::recover_region(directory, image, 3, work)) return false;
+    code[decoy - base + 5] += 1;
+    code[replace - base + 5] -= 1;
+    code[first - base + 1] = 0x8b;
+    return !EncodedIndex::recover_region(directory, image, 3, work);
+}
 
 bool check_xref_offsets() {
     using namespace dfa::native::xref;

@@ -1,5 +1,6 @@
 #include "native_xref_index.hpp"
 #include "native_cache.hpp"
+#include "native_xref_step.hpp"
 #include "dfa/sha256.hpp"
 #include <algorithm>
 #include <array>
@@ -315,7 +316,8 @@ void write_header(std::uint8_t *out, std::string_view signature, const Stats &s,
     for (std::size_t i = 0; i < fields.size(); ++i) put32(out + 8 + i * 4, fields[i]);
 }
 
-Bytes encode(std::vector<Bucket> &buckets, const Stats &s, std::uint32_t count, std::size_t previous_bytes) {
+Bytes encode(std::vector<Bucket> &buckets, const Stats &s, std::uint32_t count, std::size_t previous_bytes,
+             std::uint32_t first_bucket = 0) {
     std::size_t groups = 0;
     for (const auto &bucket : buckets) groups += (bucket.size() + group - 1) / group;
     const auto directory = index_header_size + groups * slot;
@@ -340,7 +342,7 @@ Bytes encode(std::vector<Bucket> &buckets, const Stats &s, std::uint32_t count, 
         // One proof covers sorting and every full or partial group in that range.
         const bool regular_bucket = strided(bucket);
         if (!regular_bucket) sort_bucket(bucket, scratch);
-        const auto base = static_cast<std::uint32_t>(id << bucket_shift);
+        const auto base = static_cast<std::uint32_t>((first_bucket + id) << bucket_shift);
         auto target_of = [base](std::uint64_t v) { return base | static_cast<std::uint32_t>(v >> 35); };
         for (std::size_t i = 0; i < bucket.size(); i += group) {
             const auto end = std::min(i + group, bucket.size());
@@ -406,9 +408,13 @@ Bytes encode(std::vector<Bucket> &buckets, const Stats &s, std::uint32_t count, 
 
 constexpr std::string_view set_magic = "ARXSET01";
 constexpr std::size_t set_header_size = index_header_size + 4;
-constexpr std::string_view directory_magic = "DFAXDIR1", region_magic = "DFAXREG1";
+constexpr std::string_view directory_magic = "DFAXDIR2", old_directory_magic = "DFAXDIR1", region_magic = "DFAXREG1";
 constexpr std::size_t bitmap_size = (UINT64_C(1) << (32 - bucket_shift)) / 8;
 constexpr std::size_t directory_size = set_header_size + bitmap_size + 64;
+constexpr std::size_t plan_table = set_header_size + bitmap_size, plan_row = 20 + 64;
+constexpr std::size_t directory_limit = xref_file_limit / 16;
+constexpr std::uint32_t source_tile_shift = 20, plan_record_limit = run_edges / 8;
+constexpr std::uint64_t scan_byte_limit = 64u << 20;
 constexpr std::size_t region_header_size = set_header_size + 4;
 struct BadIndex {};
 
@@ -823,8 +829,8 @@ NativeAnswer lookup(const Stats &stats, std::span<const View> parts, std::uint32
 }
 } // namespace
 
-bool EncodedIndex::flush(std::vector<Bucket> &buckets, std::uint32_t count, bool final) {
-    auto bytes = encode(buckets, stats, count, parts_.empty() ? 0 : parts_.back().bytes().size());
+bool EncodedIndex::flush(std::vector<Bucket> &buckets, std::uint32_t count, bool final, std::uint32_t first_bucket) {
+    auto bytes = encode(buckets, stats, count, parts_.empty() ? 0 : parts_.back().bytes().size(), first_bucket);
     auto &part = parts_.emplace_back();
     // Keep common inputs entirely in memory until atomic publication. Beyond
     // the budget, only the current raw run and one encoding buffer are needed.
@@ -882,24 +888,133 @@ bool EncodedIndex::save(const std::filesystem::path &path) const {
     });
 }
 
-bool EncodedIndex::save_directory(const std::filesystem::path &path) const {
-    Bytes data(set_header_size + bitmap_size);
-    write_header(data.data(), directory_magic, stats, static_cast<std::uint32_t>(stats.edges), 0);
-    put32(data.data() + index_header_size, static_cast<std::uint32_t>(stats.edges >> 32));
-    for (const auto &part : parts_) {
-        const auto view = part.bytes();
-        const auto groups = read32(view.data() + 32);
-        for (std::uint32_t i = 0; i < groups; ++i) {
-            const auto id = read32(view.data() + index_header_size + slot * i) >> bucket_shift;
-            data[set_header_size + id / 8] |= static_cast<std::uint8_t>(1u << (id % 8));
+namespace {
+constexpr std::uint32_t region_count = 1u << (32 - bucket_shift);
+
+std::string record_digest(const Bucket &records) {
+    return sha256_bytes({reinterpret_cast<const std::uint8_t *>(records.data()), records.size() * sizeof(records[0])});
+}
+
+struct DirectoryCursor {
+    View rows, payload;
+    std::uint32_t region() const { return rows.empty() ? region_count : read32(rows.data()) >> bucket_shift; }
+    void consume(std::uint32_t id, Bucket &records, Block &block, bool &fits, bool &ordered) {
+        while (region() == id) {
+            const auto *row = rows.data();
+            rows = rows.subspan(slot);
+            if (!fits) continue;
+            const auto end = rows.empty() ? payload.size() : read32(rows.data() + 8);
+            block.read(row, payload.first(end));
+            if (records.size() + block.count > plan_record_limit) {
+                fits = false;
+                continue;
+            }
+            if (!records.empty() && records.back() > block.at(0)) ordered = false;
+            if (block.regular) {
+                for (unsigned i = 0; i < block.count; ++i) records.push_back(block.at(i));
+            } else {
+                records.insert(records.end(), block.keys.begin(), block.keys.begin() + block.count);
+            }
         }
     }
-    // An absent bit answers a query without any original instructions or
-    // postings. Verify the directory as a whole before trusting that answer.
-    const auto digest = sha256_bytes(data);
-    data.insert(data.end(), digest.begin(), digest.end());
-    return save_cache_stream(path, data.size(), [&](std::ostream &out) {
-        out.write(reinterpret_cast<const char *>(data.data()), static_cast<std::streamsize>(data.size()));
+};
+
+// Each span starts and ends at a known source instruction. Store resolved
+// indirect edges verbatim because their target can depend on earlier paths.
+// The digest covers the precise target/source/kind sequence, including duplicates.
+void add_plan(std::uint32_t id, const Bucket &records, Bytes &rows, Bytes &pool) {
+    if (records.empty()) return;
+    struct Range { std::uint32_t first = UINT32_MAX, last = 0; };
+    std::array<Range, 1u << (32 - source_tile_shift)> tiles{};
+    std::vector<std::uint32_t> touched;
+    Bucket literals;
+    for (const auto key : records) {
+        if (records.size() <= 8 || (key & 7) >= IndirectCall) {
+            literals.push_back(key);
+            continue;
+        }
+        const auto source = static_cast<std::uint32_t>(key >> 3), tile = source >> source_tile_shift;
+        auto &r = tiles[tile];
+        if (r.first > r.last) {
+            touched.push_back(tile);
+            r = {source, source};
+        } else {
+            r.first = std::min(r.first, source);
+            r.last = std::max(r.last, source);
+        }
+    }
+    // A one-edge span costs the same eight bytes as the edge itself.
+    if (!touched.empty() && touched.size() + literals.size() == records.size()) {
+        touched.clear();
+        literals = records;
+    }
+    const auto extra = 8 * (touched.size() + literals.size());
+    if (directory_size + rows.size() + plan_row + pool.size() + extra > directory_limit) return;
+    std::uint64_t bytes = 0;
+    for (auto tile : touched) bytes += std::uint64_t(tiles[tile].last) - tiles[tile].first + 1;
+    if (bytes > scan_byte_limit) return;
+    const auto offset = pool.size();
+    pool.resize(offset + extra);
+    auto *dst = pool.data() + offset;
+    std::sort(touched.begin(), touched.end());
+    for (auto tile : touched) {
+        put32(dst, tiles[tile].first);
+        put32(dst + 4, tiles[tile].last);
+        dst += 8;
+    }
+    if (!literals.empty()) std::memcpy(dst, literals.data(), literals.size() * sizeof(literals[0]));
+    const auto pos = rows.size();
+    rows.resize(pos + plan_row);
+    auto *row = rows.data() + pos;
+    put32(row, id);
+    put32(row + 4, static_cast<std::uint32_t>(records.size()));
+    put32(row + 8, static_cast<std::uint32_t>(offset));
+    put32(row + 12, static_cast<std::uint32_t>(touched.size()));
+    put32(row + 16, static_cast<std::uint32_t>(literals.size()));
+    const auto digest = record_digest(records);
+    std::memcpy(row + 20, digest.data(), digest.size());
+}
+} // namespace
+
+bool EncodedIndex::save_directory(const std::filesystem::path &path) const {
+    return save_cache_stream(path, directory_limit, [&](std::ostream &out) {
+        Bytes head(plan_table), rows, pool;
+        std::vector<DirectoryCursor> cursors;
+        std::uint32_t next = region_count;
+        for (const auto &part : parts_) {
+            const auto view = part.bytes();
+            const auto size = std::size_t(read32(view.data() + 32)) * slot;
+            auto &cursor = cursors.emplace_back(DirectoryCursor{view.subspan(index_header_size, size),
+                                                                 view.subspan(index_header_size + size)});
+            next = std::min(next, cursor.region());
+        }
+        Bucket records;
+        Block block;
+        while (next < region_count) {
+            const auto id = next;
+            next = region_count;
+            head[set_header_size + id / 8] |= static_cast<std::uint8_t>(1u << (id % 8));
+            records.clear();
+            bool fits = directory_size + rows.size() + plan_row + pool.size() < directory_limit, ordered = true;
+            for (auto &cursor : cursors) {
+                cursor.consume(id, records, block, fits, ordered);
+                next = std::min(next, cursor.region());
+            }
+            if (fits) {
+                if (!ordered) std::sort(records.begin(), records.end());
+                add_plan(id, records, rows, pool);
+            }
+        }
+        write_header(head.data(), directory_magic, stats, static_cast<std::uint32_t>(stats.edges),
+                     static_cast<std::uint32_t>(rows.size() / plan_row));
+        put32(head.data() + index_header_size, static_cast<std::uint32_t>(stats.edges >> 32));
+        Sha256Hasher hasher;
+        for (View part : {View(head), View(rows), View(pool)}) {
+            hasher.update(part);
+            if (!part.empty()) out.write(reinterpret_cast<const char *>(part.data()), static_cast<std::streamsize>(part.size()));
+        }
+        const auto digest = hasher.finish();
+        out.write(digest.data(), static_cast<std::streamsize>(digest.size()));
         return bool(out);
     });
 }
@@ -933,6 +1048,11 @@ bool EncodedIndex::cache_region(const std::filesystem::path &path, std::uint32_t
         slices.push_back(slice);
     }
     if (slices.empty()) return true; // The global directory already answers this region.
+    if (size > xref_file_limit - directory_limit) {
+        std::error_code ec;
+        const auto protected_size = std::filesystem::file_size(directory, ec);
+        if (!ec && protected_size > xref_file_limit - size) return true;
+    }
     return save_cache_stream(path, xref_file_limit, [&](std::ostream &out) {
         Sha256Hasher hasher;
         auto write = [&](View data) {
@@ -977,6 +1097,98 @@ View EncodedIndex::checked_region(View file, std::uint32_t id) {
     return std::memcmp(file.data() + body.size(), digest.data(), digest.size()) ? View{} : body;
 }
 
+View EncodedIndex::checked_directory(View file) {
+    if (file.size() < directory_size || file.size() > directory_limit || read32(file.data() + 16) != Complete)
+        return {};
+    const auto n = read32(file.data() + 32);
+    if (!std::memcmp(file.data(), old_directory_magic.data(), 8)) {
+        if (file.size() != directory_size || n) return {};
+    } else if (std::memcmp(file.data(), directory_magic.data(), 8) || n > region_count ||
+               n > (file.size() - directory_size) / plan_row || (file.size() - directory_size - n * plan_row) % 8) {
+        return {};
+    }
+    const auto body = file.first(file.size() - 64);
+    const auto digest = sha256_bytes(body);
+    return std::memcmp(file.data() + body.size(), digest.data(), digest.size()) ? View{} : body;
+}
+
+namespace {
+Stats directory_stats(View data) {
+    auto stats = read_stats(data.data());
+    stats.edges |= std::uint64_t(read32(data.data() + index_header_size)) << 32;
+    return stats;
+}
+} // namespace
+
+std::optional<NativeAnswer> EncodedIndex::empty_region(View directory, std::uint32_t id) {
+    if (directory.size() < plan_table || id >= region_count || read32(directory.data() + 16) != Complete ||
+        (directory[set_header_size + id / 8] & (1u << (id % 8)))) return {};
+    NativeAnswer answer;
+    describe(answer, directory_stats(directory));
+    return answer;
+}
+
+bool EncodedIndex::within_replay_budget(View directory, std::uint64_t work) {
+    if (directory.size() < plan_table) return false;
+    const auto stats = directory_stats(directory);
+    // A full traversal must decode every reachable instruction and record
+    // every edge. Use those measured counts to bound cumulative session work.
+    return work < stats.edges || work - stats.edges < stats.instructions;
+}
+
+std::optional<EncodedIndex> EncodedIndex::recover_region(View directory, const Image &image, std::uint32_t id,
+                                                         std::uint64_t &work) {
+    if (directory.size() < plan_table || id >= region_count || std::memcmp(directory.data(), directory_magic.data(), 8) ||
+        read32(directory.data() + 16) != Complete) return {};
+    const auto n = read32(directory.data() + 32);
+    if (n > region_count || n > (directory.size() - plan_table) / plan_row) return {};
+    const auto row_at = [&](std::uint32_t i) { return directory.data() + plan_table + i * plan_row; };
+    std::uint32_t lo = 0, hi = n;
+    while (lo < hi) {
+        const auto mid = lo + (hi - lo) / 2;
+        if (read32(row_at(mid)) < id) lo = mid + 1;
+        else hi = mid;
+    }
+    if (lo == n || read32(row_at(lo)) != id) return {};
+    const auto *row = row_at(lo);
+    const auto count = read32(row + 4), offset = read32(row + 8), spans = read32(row + 12), literals = read32(row + 16);
+    const auto pool = directory.subspan(plan_table + n * plan_row);
+    if (!count || count > plan_record_limit || literals > count || spans > (1u << (32 - source_tile_shift)) ||
+        offset % 8 || offset > pool.size() || (std::uint64_t(spans) + literals) * 8 > pool.size() - offset) return {};
+    std::vector<Bucket> buckets(1);
+    auto &records = buckets.front();
+    records.reserve(count);
+    const auto *p = pool.data() + offset;
+    std::uint64_t bytes = 0;
+    std::uint32_t previous = 0;
+    for (std::uint32_t i = 0; i < spans; ++i, p += 8) {
+        const auto first = read32(p), last = read32(p + 4), tile = first >> source_tile_shift;
+        if (last < first || (last >> source_tile_shift) != tile || (i && tile <= previous)) return {};
+        const auto length = std::uint64_t(last) - first + 1;
+        bytes += length;
+        if (bytes > scan_byte_limit) return {};
+        const auto steps = scan_source_span(image, first, last, id, count - literals, records);
+        work += steps ? steps : length;
+        if (!steps) return {};
+        previous = tile;
+    }
+    if (records.size() != count - literals) return {};
+    work += count;
+    for (std::uint32_t i = 0; i < literals; ++i, p += 8) {
+        const auto key = read32(p) | (std::uint64_t(read32(p + 4)) << 32);
+        if (key >> (35 + bucket_shift) || (key & 7) >= labels.size() || (spans && (key & 7) < IndirectCall)) return {};
+        records.push_back(key);
+    }
+    Bucket scratch;
+    sort_bucket(records, scratch);
+    const auto digest = record_digest(records);
+    if (std::memcmp(row + 20, digest.data(), digest.size())) return {};
+    EncodedIndex index;
+    index.stats = directory_stats(directory);
+    index.parts_.emplace_back().memory = encode(buckets, {}, count, 0, id);
+    return index;
+}
+
 std::optional<NativeAnswer> EncodedIndex::from_disk(View data, std::uint32_t target,
                                                      std::uint32_t limit, std::uint32_t skip, bool region) {
     if (data.size() < index_header_size || data.size() > xref_file_limit) return {};
@@ -990,16 +1202,6 @@ std::optional<NativeAnswer> EncodedIndex::from_disk(View data, std::uint32_t tar
         }
         if (data.size() < set_header_size) return {};
         stats.edges |= std::uint64_t(read32(data.data() + index_header_size)) << 32;
-        if (!std::memcmp(data.data(), directory_magic.data(), directory_magic.size())) {
-            if (data.size() != directory_size || stats.stop != Complete) return {};
-            const auto id = target >> bucket_shift;
-            if (data[set_header_size + id / 8] & (1u << (id % 8))) return {};
-            const auto digest = sha256_bytes(data.first(set_header_size + bitmap_size));
-            if (std::memcmp(data.data() + set_header_size + bitmap_size, digest.data(), digest.size())) return {};
-            NativeAnswer answer;
-            describe(answer, stats);
-            return answer;
-        }
         if (!region && std::memcmp(data.data(), set_magic.data(), set_magic.size())) return {};
         const auto header = region ? region_header_size : set_header_size;
         if (data.size() < header || (region && (stats.stop != Complete ||

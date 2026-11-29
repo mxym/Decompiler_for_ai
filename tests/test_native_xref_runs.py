@@ -1,4 +1,5 @@
 """Opt-in PE64 xref stress gates for count limits, interleaved runs and disk admission."""
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -103,6 +104,24 @@ def popular(exe, root, order=(0, 4, 1, 5, 2, 6, 3, 7)):
         counts(row, n + len(order), n + len(order) - 1)
         assert row["lines"] == wanted and row["limited"] == (skip + 6 < n), (skip, row, wanted)
     assert session(exe, sample, cache, commands) == first
+    if len(order) == 8:
+        # The targeted fallback spans two full runs plus unrelated branches.
+        # Read a bitmap-only catalog and then reopen its persisted result.
+        index, = cache.rglob("*.qix")
+        with index.open("rb") as stream:
+            legacy = bytearray(stream.read(64))
+        assert legacy[:8] == b"ARXSET01"
+        legacy[:8] = b"DFAXDIR1"
+        struct.pack_into("<I", legacy, 32, 0)
+        legacy.extend(bytes(8192))
+        legacy[64] = 1
+        for bank in order[1:]:
+            region = (base + bank * stride) >> 16
+            legacy[64 + region // 8] |= 1 << (region % 8)
+        legacy.extend(hashlib.sha256(legacy).hexdigest().encode())
+        index.write_bytes(legacy)
+        assert session(exe, sample, cache, commands) == first
+        assert session(exe, sample, cache, commands) == first and index.read_bytes() == legacy
     print(f"PASS interleaved deep pagination through {n} references to one target", flush=True)
 
 
@@ -149,7 +168,7 @@ def above_disk_quota(exe, root):
         counts(row, n + n // 64 + 1, n)
         assert row["lines"] == [{"rva": source(i), "text": "address"}] and not row["limited"], row
     files = list(cache.rglob("*.qix"))
-    directory, = [p for p in files if p.read_bytes()[:8] == b"DFAXDIR1"]
+    directory, = [p for p in files if p.read_bytes()[:8] == b"DFAXDIR2"]
     assert sum(p.stat().st_size for p in files) < 2 << 20
     target_region = address(1) >> 16
     nearby = next(i for i in range(4, 1 << 20) if address(i) >> 16 == target_region)
@@ -162,6 +181,44 @@ def above_disk_quota(exe, root):
     assert page["lines"] == [{"rva": source(copies[0]), "text": "address"}] and page["limited"]
     assert all(row["scope"] == rows[0]["scope"] for row in (same, hole, empty, page))
     assert stamp == {p: p.stat().st_mtime_ns for p in cache.rglob("*.qix")}
+    # A fresh process can recover an untouched occupied region without a full
+    # index or scratch. Include an unaligned six-byte instruction and a hole.
+    fresh = (27 << 20) + 63
+    original = directory.read_bytes()
+    recovered, gap = session(exe, sample, cache, [f"xref {address(fresh):x} 1", f"xref {address(fresh)+1:x} 1"], **no_scratch)
+    assert recovered["lines"] == [{"rva": source(fresh), "text": "address"}] and not gap["lines"]
+    assert recovered["scope"] == gap["scope"] == same["scope"] and directory.read_bytes() == original
+    # Rebuild a region whose three references to one address came from
+    # different runs. Pagination must see the combined source order.
+    hot_region = hot >> 16
+    hot_file, = [p for p in files if p != directory and struct.unpack_from("<I", p.read_bytes(), 64)[0] == hot_region]
+    hot_file.unlink()
+    assert session(exe, sample, cache, [f"xref {hot:x} 1 1"], **no_scratch) == [page]
+    assert hot_file.exists()
+    # Even with an intact outer checksum, a bad regional proof cannot
+    # authorize recovered postings. The reachable-code walk is authoritative.
+    other = (52 << 20) + 41
+    bad = bytearray(original)
+    plans, = struct.unpack_from("<I", bad, 32)
+    pos = next(8256 + 84 * j for j in range(plans)
+               if struct.unpack_from("<I", bad, 8256 + 84 * j)[0] == address(other) >> 16)
+    bad[pos + 20] ^= 1
+    bad[-64:] = hashlib.sha256(bad[:-64]).hexdigest().encode()
+    directory.write_bytes(bad)
+    fallback, = session(exe, sample, cache, [f"xref {address(other):x} 1"], **no_scratch)
+    assert fallback["lines"] == [{"rva": source(other), "text": "address"}] and fallback["scope"] == same["scope"]
+    # Existing bitmap-only directories support both absence and a fresh
+    # occupied region without rewriting the global directory.
+    legacy = bytearray(original[:8256])
+    legacy[:8] = b"DFAXDIR1"
+    struct.pack_into("<I", legacy, 32, 0)
+    legacy.extend(hashlib.sha256(legacy).hexdigest().encode())
+    directory.write_bytes(legacy)
+    legacy_i = (75 << 20) + 63
+    empty_legacy, hit_legacy = session(exe, sample, cache, ["xref 4000 1", f"xref {address(legacy_i):x} 1"], **no_scratch)
+    assert empty_legacy == empty and hit_legacy["scope"] == same["scope"] and directory.read_bytes() == legacy
+    assert hit_legacy["lines"] == [{"rva": source(legacy_i), "text": "address"}]
+    directory.write_bytes(original)
     # Verify a cached absence cannot hide references after a directory bit
     # is damaged. A corrupted region must likewise be rebuilt on a new process.
     saved_ids = {address(j) >> 16 for j in [*indices, 3]}
@@ -195,7 +252,7 @@ def above_disk_quota(exe, root):
                 lock.rmdir()
         published = list(busy_cache.rglob("*.qix"))
         assert len(published) == 2
-        active_dir, = [p for p in published if p.read_bytes()[:8] == b"DFAXDIR1"]
+        active_dir, = [p for p in published if p.read_bytes()[:8] == b"DFAXDIR2"]
         os.utime(active_dir, (1_000_000_000, 1_000_000_000))
         filler = active_dir.with_name("e" * 64 + ".qix")
         with filler.open("wb") as stream:

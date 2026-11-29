@@ -4,6 +4,7 @@
 #include "dfa/native_query.hpp"
 #include <span>
 
+namespace dfa::native { struct Image; }
 namespace dfa::native::xref {
 enum Stop : std::uint32_t { Complete, BitmapIO = 4, EdgeIO };
 enum Issue : std::uint32_t {
@@ -30,7 +31,7 @@ public:
     Stats stats;
     // Each non-final flush contains run_edges references. If scratch storage
     // fails, the completed run is kept so the caller can report exact coverage.
-    bool flush(std::vector<Bucket> &buckets, std::uint32_t count, bool final);
+    bool flush(std::vector<Bucket> &buckets, std::uint32_t count, bool final, std::uint32_t first_bucket = 0);
     NativeAnswer find(std::uint32_t target, std::uint32_t limit, std::uint32_t skip) const;
     bool exceeds_disk_limit() const;
     bool save(const std::filesystem::path &path) const;
@@ -39,6 +40,12 @@ public:
     // regions exceeding the hard file budget require no publication.
     bool cache_region(const std::filesystem::path &path, std::uint32_t region,
                       const std::filesystem::path &directory) const;
+    static std::span<const std::uint8_t> checked_directory(std::span<const std::uint8_t> file);
+    // The following directory queries share one verified view per mapping.
+    static std::optional<NativeAnswer> empty_region(std::span<const std::uint8_t> directory, std::uint32_t region);
+    static bool within_replay_budget(std::span<const std::uint8_t> directory, std::uint64_t work);
+    static std::optional<EncodedIndex> recover_region(std::span<const std::uint8_t> directory,
+                                                       const Image &image, std::uint32_t region, std::uint64_t &work);
     static std::span<const std::uint8_t> checked_region(std::span<const std::uint8_t> file, std::uint32_t region);
     static std::optional<NativeAnswer> from_disk(std::span<const std::uint8_t> data, std::uint32_t target,
                                                   std::uint32_t limit, std::uint32_t skip, bool regional = false);
@@ -54,4 +61,8 @@ private:
     std::vector<Part> parts_;
     std::size_t resident_ = 0;
 };
+
+// Number of decode steps, or zero if the span could not be walked exactly.
+unsigned scan_source_span(const Image &image, std::uint32_t first, std::uint32_t last, std::uint32_t region,
+                          std::uint32_t count, Bucket &records);
 } // namespace dfa::native::xref
