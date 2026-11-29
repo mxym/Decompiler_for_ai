@@ -21,6 +21,28 @@ def session(exe, sample, cache, commands, **env):
     return [json.loads(line) for line in rows.splitlines()]
 
 
+def disk_file_count(exe, root):
+    cache = root / "count-cache"
+    folder = cache / "dfa-xrefs-v1"
+    folder.mkdir(parents=True)
+    for i in range(4095):
+        (folder / f"{i:064x}.qix").touch()
+    oldest = folder / ("0" * 64 + ".qix")
+    os.utime(oldest, (1_000_000_000, 1_000_000_000))
+    # The fast size/count scan may conservatively include this name. The
+    # exact eviction scan must leave it out of both usage and deletion.
+    foreign = folder / ("g" * 64 + ".qix")
+    foreign.write_bytes(b"user file")
+    for name in ("first", "second"):
+        sample = root / (name + "-count.exe")
+        sample.write_bytes(image())
+        row, = session(exe, sample, cache, ["xref 1020 1"])
+        assert row["lines"] == [{"rva": 0x1000, "text": "call"}]
+        assert len(list(folder.glob("*.qix"))) == 4097 and foreign.read_bytes() == b"user file"
+        assert oldest.exists() == (name == "first")
+    print("PASS exact cache file-count limit and unrelated filenames", flush=True)
+
+
 def counts(row, instructions, refs):
     assert f"{instructions} instructions; {refs} refs;" in row["scope"] and "limit on" not in row["scope"], row
 
@@ -380,6 +402,6 @@ if __name__ == "__main__":
     binary = Path(sys.argv[1]).resolve()
     with tempfile.TemporaryDirectory() as folder:
         directory = Path(folder)
-        for case in (beyond_edges, beyond_instructions, popular, interleaved_data, above_disk_quota, metadata_tables, register_retries, repeated_calls):
+        for case in (beyond_edges, beyond_instructions, popular, interleaved_data, above_disk_quota, metadata_tables, register_retries, repeated_calls, disk_file_count):
             case(binary, directory)
         popular(binary, directory, (0, 6, 1, 7, 2, 8, 3, 9, 4, 10, 5, 11))

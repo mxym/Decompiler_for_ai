@@ -1053,7 +1053,7 @@ bool EncodedIndex::cache_region(const std::filesystem::path &path, std::uint32_t
         const auto protected_size = std::filesystem::file_size(directory, ec);
         if (!ec && protected_size > xref_file_limit - size) return true;
     }
-    return save_cache_stream(path, xref_file_limit, [&](std::ostream &out) {
+    return save_cache_stream(path, size, [&](std::ostream &out) {
         Sha256Hasher hasher;
         auto write = [&](View data) {
             hasher.update(data);
