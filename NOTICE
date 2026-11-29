@@ -1,0 +1,6 @@
+Decompiler for AI (dfa)
+
+Derived portions of the native query, search and ZIP code are from auto-refirst.
+Copyright 2026 auto-refirst contributors. Licensed under Apache-2.0.
+Changes for dfa include its standalone CLI, PE layout reader, build system and namespace.
+Third-party attributions are listed in THIRD_PARTY_NOTICES.md and LICENSES/.

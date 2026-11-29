@@ -1,0 +1,189 @@
+#pragma once
+#ifdef _WIN32
+#include <algorithm>
+#include <array>
+#include <cstdint>
+#include <cstring>
+#include <filesystem>
+#include <malloc.h>
+#include <span>
+#include <windows.h>
+#include <winioctl.h>
+#include <optional>
+#include <utility>
+#include <vector>
+
+namespace dfa::search_detail {
+class DiskReadQueue {
+    struct Slot {
+        OVERLAPPED operation{};
+        bool pending = false;
+    };
+    std::array<Slot, 3> slots_{};
+    std::uint8_t *memory_ = nullptr;
+    std::size_t stride_ = 0, prefix_ = 0;
+
+  public:
+    explicit DiskReadQueue(const std::filesystem::path &path)
+        : file(CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+                           OPEN_EXISTING, FILE_FLAG_NO_BUFFERING | FILE_FLAG_OVERLAPPED, nullptr)) {}
+    DiskReadQueue(const DiskReadQueue &) = delete;
+    DiskReadQueue &operator=(const DiskReadQueue &) = delete;
+    ~DiskReadQueue() {
+        for (auto &s : slots_) {
+            if (s.pending) {
+                CancelIoEx(file, &s.operation);
+                DWORD ignored;
+                GetOverlappedResult(file, &s.operation, &ignored, TRUE);
+            }
+            if (s.operation.hEvent)
+                CloseHandle(s.operation.hEvent);
+        }
+        _aligned_free(memory_);
+        if (file != INVALID_HANDLE_VALUE)
+            CloseHandle(file);
+    }
+    bool allocate(std::size_t prefix, std::size_t step) {
+        prefix_ = prefix;
+        stride_ = prefix + step;
+        memory_ = static_cast<std::uint8_t *>(_aligned_malloc(slots_.size() * stride_, step));
+        if (!memory_)
+            return false;
+        for (auto &s : slots_) {
+            s.operation.hEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+            if (!s.operation.hEvent)
+                return false;
+        }
+        return true;
+    }
+    auto data(std::size_t sequence) const { return memory_ + (sequence % slots_.size()) * stride_ + prefix_; }
+    bool submit(std::size_t sequence, std::size_t step) {
+        auto &s = slots_[sequence % slots_.size()];
+        const auto event = s.operation.hEvent;
+        s.operation = {};
+        s.operation.hEvent = event;
+        const auto offset = std::uint64_t(sequence) * step;
+        s.operation.Offset = static_cast<DWORD>(offset);
+        s.operation.OffsetHigh = static_cast<DWORD>(offset >> 32);
+        s.pending = ReadFile(file, data(sequence), static_cast<DWORD>(step), nullptr, &s.operation) ||
+                    GetLastError() == ERROR_IO_PENDING;
+        return s.pending;
+    }
+    bool receive(std::size_t sequence, std::size_t bytes) {
+        auto &s = slots_[sequence % slots_.size()];
+        DWORD received = 0;
+        const auto ok = GetOverlappedResult(file, &s.operation, &received, TRUE);
+        s.pending = false;
+        return ok && received == bytes;
+    }
+    HANDLE file;
+};
+
+// Candidate starts are rounded to the same block boundaries as the dense
+// scanner. A pattern beginning in a hole may still overlap the next extent.
+using DiskRanges = std::vector<std::pair<std::size_t, std::size_t>>;
+inline std::optional<DiskRanges> sparse_ranges(HANDLE file, std::size_t length, std::size_t pattern,
+                                               std::size_t block) {
+    DiskRanges ranges;
+    std::array<FILE_ALLOCATED_RANGE_BUFFER, 128> output;
+    FILE_ALLOCATED_RANGE_BUFFER query{};
+    std::size_t examined = 0;
+    while (static_cast<std::uint64_t>(query.FileOffset.QuadPart) < length) {
+        const auto cursor = static_cast<std::size_t>(query.FileOffset.QuadPart);
+        query.Length.QuadPart = static_cast<LONGLONG>(length - cursor);
+        DWORD returned = 0;
+        const auto ok = DeviceIoControl(file, FSCTL_QUERY_ALLOCATED_RANGES, &query, sizeof(query), output.data(),
+                                        sizeof(output), &returned, nullptr);
+        if ((!ok && GetLastError() != ERROR_MORE_DATA) || returned % sizeof(output[0]))
+            return {};
+        examined += returned / sizeof(output[0]);
+        if (examined > 16384)
+            return {}; // Bound directory work on highly fragmented files.
+        auto next = cursor;
+        for (std::size_t i = 0; i < returned / sizeof(output[0]); ++i) {
+            const auto &entry = output[i];
+            if (entry.FileOffset.QuadPart < 0 || entry.Length.QuadPart <= 0)
+                return {};
+            const auto offset = static_cast<std::uint64_t>(entry.FileOffset.QuadPart);
+            if (offset >= length)
+                continue;
+            const auto start = static_cast<std::size_t>(offset);
+            const auto count = std::min<std::uint64_t>(entry.Length.QuadPart, length - start);
+            const auto end = start + static_cast<std::size_t>(count);
+            if (end <= cursor) // The filesystem may round the input offset down.
+                continue;
+            if (end < next || (next != cursor && start < next))
+                return {};
+            next = end;
+            const auto lo = (start - std::min(start, pattern - 1)) / block * block;
+            const auto hi = end + std::min((block - end % block) % block, length - end);
+            if (!ranges.empty() && lo <= ranges.back().second)
+                ranges.back().second = std::max(ranges.back().second, hi);
+            else
+                ranges.emplace_back(lo, hi);
+        }
+        if (ok)
+            return ranges;
+        if (next == cursor)
+            return {};
+        query.FileOffset.QuadPart = static_cast<LONGLONG>(next);
+    }
+    return ranges;
+}
+
+inline bool exceeds_physical_memory(std::size_t length) {
+    MEMORYSTATUSEX ram{};
+    ram.dwLength = sizeof(ram);
+    return GlobalMemoryStatusEx(&ram) && length >= ram.ullTotalPhys;
+}
+
+// Each interval ends on the ordinary search block boundary. On a rejected or
+// short read the caller can resume there with a buffered handle.
+template <std::size_t search_block, class Window>
+bool scan_large_disk_file(const std::filesystem::path &path, std::size_t length, std::size_t ahead, std::size_t context,
+                          std::size_t &resume, Window window) {
+    constexpr std::size_t step = 1024 * 1024;
+    if (length < step || ahead > step || context > step)
+        return false;
+    std::error_code ec;
+    const auto absolute = std::filesystem::absolute(path, ec);
+    if (ec || GetDriveTypeW(absolute.root_path().c_str()) != DRIVE_FIXED)
+        return false;
+    DiskReadQueue io(path);
+    BY_HANDLE_FILE_INFORMATION info{};
+    if (io.file == INVALID_HANDLE_VALUE || GetFileType(io.file) != FILE_TYPE_DISK ||
+        !GetFileInformationByHandle(io.file, &info) ||
+        (info.dwFileAttributes & (FILE_ATTRIBUTE_COMPRESSED | FILE_ATTRIBUTE_SPARSE_FILE | FILE_ATTRIBUTE_ENCRYPTED |
+                                  FILE_ATTRIBUTE_OFFLINE | FILE_ATTRIBUTE_REPARSE_POINT)) ||
+        ((std::uint64_t(info.nFileSizeHigh) << 32) | info.nFileSizeLow) != length)
+        return false;
+    // Buffer addresses, offsets and transfer lengths share the same 1 MiB
+    // alignment, including the read containing a partial final sector.
+    const auto prefix = ((search_block + ahead + context + step - 1) / step) * step;
+    static_assert(search_block && step % search_block == 0);
+    const auto chunks = 1 + (length - 1) / step;
+    if (!io.allocate(prefix, step) || !io.submit(0, step) || (chunks > 1 && !io.submit(1, step)))
+        return false;
+    std::size_t kept = 0;
+    for (std::size_t i = 0; i < chunks; ++i) {
+        const auto offset = i * step, count = std::min(step, length - offset);
+        if (!io.receive(i, count))
+            return false;
+        if (chunks - i > 2 && !io.submit(i + 2, step))
+            return false;
+        const auto current = io.data(i);
+        const auto loaded = offset + count, base = offset - kept;
+        const auto end = loaded == length ? length : (loaded - std::min(loaded, ahead)) / search_block * search_block;
+        if (window(std::span<const std::uint8_t>(current - kept, count + kept), base, resume - base, end - base))
+            return true;
+        resume = end;
+        if (loaded == length)
+            break;
+        kept = loaded - (end - std::min(end, context));
+        // Only this prefix is touched while the disjoint payload is in flight.
+        std::memcpy(io.data(i + 1) - kept, current + count - kept, kept);
+    }
+    return true;
+}
+} // namespace dfa::search_detail
+#endif

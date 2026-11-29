@@ -1,0 +1,108 @@
+"""Exercise cross-process xref reuse above the former 128 MiB disk limit.
+
+This opt-in stress test writes a 154 MiB PE and never executes its contents.
+Run with the release CLI path. Timings include the stdin/stdout round trip.
+"""
+import argparse
+import json
+import os
+from pathlib import Path
+import statistics
+import struct
+import subprocess
+import tempfile
+from time import perf_counter
+
+from test_native_query import image
+
+
+def write_fixture(path, count, irregular=False, *, odd_offset=1):
+    # LEA RAX, [RIP + disp32] with distinct distant targets.
+    op = bytes.fromhex("48 8d 05") + struct.pack("<i", 0x5ffffff9)
+    # A small offset keeps sources in order. An offset over several instructions
+    # interleaves two source streams when the index sorts by target.
+    odd = bytes.fromhex("48 8d 05") + struct.pack("<i", 0x5ffffff9 + odd_offset) if irregular else op
+    block = (op + odd) * 32768
+    write_blocks(path, count, block)
+
+
+def write_blocks(path, count, block):
+    section = 0x98 + 240
+    rva = 0x1000
+    size = count * 7 + 1
+    header = image()[:0x200]
+    struct.pack_into("<H", header, 0x86, 1)
+    struct.pack_into("<I", header, 0x98 + 56, 0x78000000)
+    struct.pack_into("<III", header, section + 8, size, rva, (size + 511) & ~511)
+    entries = len(block) // 7
+    with path.open("wb") as out:
+        out.write(header)
+        for _ in range(count // entries):
+            out.write(block)
+        out.write(memoryview(block)[:(count % entries) * 7])
+        out.write(b"\xc3")
+        out.write(bytes((-size) % 512))
+
+
+def scattered_ordinal(i):
+    # Each odd multiplication and xor-shift is invertible within this bank.
+    mask = (1 << 20) - 1
+    low = i & mask
+    low = ((low ^ (low >> 10)) * 0x6c8e9cf5) & mask
+    low = ((low ^ (low >> 9)) * 0x5bd1e995) & mask
+    return (i & ~mask) | (low ^ (low >> 10))
+
+
+def write_scattered(path, count):
+    block = bytearray(bytes.fromhex("48 8d 05 00 00 00 00") * (1 << 20))
+    for i in range(1 << 20):
+        displacement = 0x5ffffff9 + (scattered_ordinal(i) - i) * 7
+        struct.pack_into("<i", block, i * 7 + 3, displacement)
+    write_blocks(path, count, block)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("binary", type=Path)
+    args = parser.parse_args()
+    count = 23_000_000
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        sample = root / "oversize.exe"
+        write_scattered(sample, count)
+        cache = root / "cache"
+        with subprocess.Popen(
+            [args.binary.resolve(), sample, "--xref=-", "--native-limit=1"],
+            env=dict(os.environ, DFA_CACHE=str(cache)),
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+        ) as proc:
+            elapsed = []
+            try:
+                for ordinal in (0, 1, count // 2, count - 1, 0):
+                    source = 0x1000 + ordinal * 7
+                    start = perf_counter()
+                    proc.stdin.write(f"{0x60001000 + 7 * scattered_ordinal(ordinal):x}\n".encode("ascii"))
+                    proc.stdin.flush()
+                    row = json.loads(proc.stdout.readline())
+                    elapsed.append((perf_counter() - start) * 1000)
+                    assert row["lines"] == [{"rva": source, "text": "address"}], row
+                    assert f"{count} refs;" in row["scope"] and not row["limited"], row
+                proc.stdin.close()
+                assert proc.wait(timeout=30) == 0
+            finally:
+                if proc.poll() is None:
+                    proc.kill()
+            index, = cache.rglob("*.qix")
+            assert index.stat().st_size > 128 << 20
+            stamp = index.stat().st_mtime_ns
+            again = subprocess.run([args.binary.resolve(), sample, "--xref=60001000", "--native-limit=1", "--json"],
+                                   env=dict(os.environ, DFA_CACHE=str(cache)), capture_output=True, check=True)
+            assert json.loads(again.stdout)["lines"] == [{"rva": 0x1000, "text": "address"}]
+            assert index.stat().st_mtime_ns == stamp
+        print(json.dumps({"references": count, "first_ms": round(elapsed[0], 3),
+                          "reuse_median_ms": round(statistics.median(elapsed[1:]), 3),
+                          "disk_index_bytes": index.stat().st_size}))
+
+
+if __name__ == "__main__":
+    main()

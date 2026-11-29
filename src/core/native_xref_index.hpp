@@ -1,0 +1,50 @@
+#pragma once
+
+#include "native_xref_scratch.hpp"
+#include "dfa/native_query.hpp"
+#include <span>
+
+namespace dfa::native::xref {
+enum Stop : std::uint32_t { Complete, BitmapIO = 4, EdgeIO };
+enum Issue : std::uint32_t {
+    BadEntry = 1, BadPdata = 2, BadExports = 4, BadTls = 8, BadGuard = 16, UnmappedFlow = 32
+};
+struct Stats {
+    std::uint32_t instructions = 0, stops = 0;
+    std::uint64_t edges = 0;
+    std::uint32_t rows = 0, table_rows = 0;
+    Stop stop = Complete;
+    std::uint32_t unresolved_calls = 0, unresolved_jumps = 0, issues = 0;
+    std::uint32_t exports = 0, tls = 0, guard = 0;
+};
+
+// A packed record sorts by target low 16 bits, source RVA, then kind.
+using Bucket = std::vector<std::uint64_t>;
+constexpr unsigned bucket_shift = 16;
+constexpr std::uint32_t bucket_mask = (1u << bucket_shift) - 1;
+inline constexpr std::uint32_t run_edges = 4u << 20;
+struct EdgeStorageError {};
+
+class EncodedIndex {
+public:
+    Stats stats;
+    // Each non-final flush contains run_edges references. If scratch storage
+    // fails, the completed run is kept so the caller can report exact coverage.
+    bool flush(std::vector<Bucket> &buckets, std::uint32_t count, bool final);
+    NativeAnswer find(std::uint32_t target, std::uint32_t limit, std::uint32_t skip) const;
+    bool save(const std::filesystem::path &path) const;
+    static std::optional<NativeAnswer> from_disk(std::span<const std::uint8_t> data, std::uint32_t target,
+                                                  std::uint32_t limit, std::uint32_t skip);
+
+private:
+    struct Part {
+        std::vector<std::uint8_t> memory;
+        ScratchMapping mapping;
+        std::span<const std::uint8_t> bytes() const {
+            return memory.empty() ? mapping.bytes() : std::span<const std::uint8_t>(memory);
+        }
+    };
+    std::vector<Part> parts_;
+    std::size_t resident_ = 0;
+};
+} // namespace dfa::native::xref

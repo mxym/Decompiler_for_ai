@@ -1,0 +1,54 @@
+#pragma once
+
+#include <cstdint>
+#include <filesystem>
+#include <functional>
+#include <optional>
+#include <string>
+#include <string_view>
+#include <vector>
+
+namespace dfa {
+enum class NativeMode { None, Assembly, References, Branch, Origin, Explain, Decompile, FunctionAssembly, Ghidra, Session };
+
+struct NativeLine {
+    std::uint32_t rva;
+    std::string text;
+};
+
+struct NativeAnswer {
+    std::vector<NativeLine> lines;
+    std::string scope;
+    std::string error;
+    bool limited = false;
+    std::optional<std::uint32_t> next_rva;
+    bool partial_xref = false;
+};
+
+// Call the lookup sequentially inside the visitor. All addresses refer to the
+// same open file (or materialized ZIP member).
+struct NativeRequest {
+    NativeMode mode;
+    std::string_view location;
+    std::uint32_t limit, skip;
+    std::string_view from;
+};
+using SessionLookup = std::function<NativeAnswer(const NativeRequest &)>;
+using SessionVisitor = std::function<NativeAnswer(const SessionLookup &)>;
+NativeAnswer visit_native_session(const std::filesystem::path &path, std::optional<std::uint32_t> member,
+                                  NativeMode mode, const SessionVisitor &visitor,
+                                  std::uint64_t inflate_limit = UINT64_C(512) << 20);
+using NativeLookup = std::function<NativeAnswer(std::string_view)>;
+using NativeVisitor = std::function<NativeAnswer(const NativeLookup &)>;
+NativeAnswer visit_native_queries(const std::filesystem::path &path, std::optional<std::uint32_t> member,
+                                  NativeMode mode, std::uint32_t limit, const std::string &from, std::uint32_t skip,
+                                  const NativeVisitor &visitor);
+
+NativeAnswer query_native_file(const std::filesystem::path &path, NativeMode mode, const std::string &location,
+                               std::uint32_t limit, const std::string &from = {}, std::uint32_t skip = 0);
+namespace native {
+NativeAnswer query_zip_member(const std::filesystem::path &archive, std::uint32_t member, NativeMode mode,
+                              const std::string &location, std::uint32_t limit, const std::string &from,
+                              std::uint32_t skip);
+}
+} // namespace dfa

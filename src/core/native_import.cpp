@@ -1,0 +1,91 @@
+#include "native_decode.hpp"
+#include "native_image.hpp"
+#include <cstring>
+
+namespace dfa::native {
+namespace {
+template<class T> T integer(const std::uint8_t *p) {
+    T value;
+    std::memcpy(&value,p,sizeof(value));
+    return value;
+}
+
+std::string_view identifier(std::span<const std::uint8_t> bytes) {
+    const auto bounded = bytes.first(std::min<std::size_t>(bytes.size(), 257));
+    for (std::size_t i=0; i<bounded.size(); ++i) {
+        const auto c=bounded[i];
+        if (!c) return {reinterpret_cast<const char *>(bytes.data()),i};
+        if (!((c>='a' && c<='z') || (c>='A' && c<='Z') || (c>='0' && c<='9') ||
+              c=='.' || c=='_' || c=='-' || c=='@' || c=='?' || c=='$')) break;
+    }
+    return {};
+}
+
+// Require a terminated descriptor table and terminated, file-backed thunk
+// arrays. Ambiguous overlapping slots retain their original memory operand.
+std::vector<Image::ImportRange> import_ranges(const Image &image) {
+    const auto dir=image.import_directory;
+    auto descriptors=image.at(dir.rva);
+    descriptors=descriptors.first(std::min<std::size_t>(dir.size,descriptors.size()));
+    std::vector<Image::ImportRange> ranges;
+    std::size_t budget=262144;
+    while (descriptors.size()>=20 && ranges.size()<4096) {
+        const auto *row=descriptors.data();
+        if (std::all_of(row,row+20,[](auto v){return v==0;})) {
+            std::sort(ranges.begin(),ranges.end(),[](auto a,auto b){return a.first<b.first;});
+            for (std::size_t i=1;i<ranges.size();++i)
+                if (std::uint64_t(ranges[i-1].first)+8ull*ranges[i-1].count>ranges[i].first) return {};
+            return ranges;
+        }
+        const auto name=integer<std::uint32_t>(row+12), iat=integer<std::uint32_t>(row+16);
+        auto lookup=integer<std::uint32_t>(row);
+        if (!lookup) lookup=iat;
+        if (!iat || !name || identifier(image.at(name)).empty()) return {};
+        const auto thunks=image.at(lookup), slots=image.at(iat);
+        const auto limit=std::min({budget, thunks.size()/8, slots.size()/8});
+        std::uint32_t n=0;
+        while (n<limit && integer<std::uint64_t>(thunks.data()+8*n)) ++n;
+        if (n==limit) return {};
+        ranges.push_back({iat,lookup,name,n});
+        budget-=n+1;
+        descriptors=descriptors.subspan(20);
+    }
+    return {};
+}
+} // namespace
+
+std::string Image::import_slot_name(std::uint32_t slot) const {
+    if (!import_directory.present) return {};
+    if (!imports) imports.emplace(import_ranges(*this));
+    const auto end=std::upper_bound(imports->begin(),imports->end(),slot,
+                                    [](auto value,const auto &r){return value<r.first;});
+    if (end==imports->begin()) return {};
+    const auto &range=*std::prev(end);
+    const auto delta=slot-range.first;
+    if (delta%8 || delta/8>=range.count) return {};
+    const auto item=integer<std::uint64_t>(at(range.lookup+delta).data());
+    const auto module=identifier(at(range.name));
+    if (item & (UINT64_C(1)<<63)) {
+        if (item & UINT64_C(0x7fffffffffff0000)) return {};
+        return std::string(module)+"!#"+std::to_string(item & 0xffff);
+    }
+    if (!item || item>UINT32_MAX) return {};
+    const auto record=at(static_cast<std::uint32_t>(item));
+    if (record.size()<3) return {};
+    const auto name=identifier(record.subspan(2));
+    if (name.empty()) return {};
+    return std::string(module)+"!"+std::string(name);
+}
+
+std::string import_target(const Image &image, std::uint32_t ip, const ZydisDecodedInstruction &ins,
+                          const ZydisDecodedOperand &operand) {
+    if ((ins.mnemonic!=ZYDIS_MNEMONIC_CALL && ins.mnemonic!=ZYDIS_MNEMONIC_JMP) ||
+        operand.type!=ZYDIS_OPERAND_TYPE_MEMORY || operand.size!=64 || operand.mem.base!=ZYDIS_REGISTER_RIP ||
+        operand.mem.segment==ZYDIS_REGISTER_FS || operand.mem.segment==ZYDIS_REGISTER_GS ||
+        operand.mem.index!=ZYDIS_REGISTER_NONE) return {};
+    ZyanU64 va;
+    if (!ZYAN_SUCCESS(ZydisCalcAbsoluteAddress(&ins,&operand,image.pe.image_base+ip,&va))) return {};
+    const auto slot=image.from_va(va);
+    return slot ? image.import_slot_name(*slot) : std::string{};
+}
+} // namespace dfa::native

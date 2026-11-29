@@ -1,0 +1,46 @@
+# Decompiler for AI
+
+`dfa` 是面向交互式逆向分析的静态命令行工具。打开 x86-64 PE 后，默认只解释入口函数。短函数和难以简化的指令可以直接读汇编，能还原算术、条件或循环时可以读内置伪 C。
+
+```sh
+dfa program.exe
+dfa program.exe --xref=0x2040 --native-limit=4 --json
+dfa program.exe --session-compact
+```
+
+在会话里每行输入一次查询。同一文件的映射、xref 索引和最近函数的解码结果可以复用。
+
+```text
+explain entry 4
+asm entry 3
+xref 2040 4
+xref 2040 4 4
+```
+
+| 想了解什么 | 命令 |
+| --- | --- |
+| 函数做什么，尽量少看文本 | `--explain=RVA` |
+| 指令、寄存器或确切的操作数 | `--asm=RVA` 或 `--function-asm=RVA` |
+| 函数的条件、循环和返回值 | `--decompile=RVA` |
+| 哪里引用了某个地址或数据槽 | `--xref=RVA` |
+| UTF-8、UTF-16LE 字符串及其文件偏移 | `--search=TEXT --search-index --json` |
+| ZIP 内某个程序 | `--zip-list --json`，随后用 `--zip-member=N --explain=entry` |
+| 展开普通 ZIP 并静态分析子文件 | `--extract --recursive --json` |
+
+## 构建
+
+使用 CMake 3.20 或更新版本和支持 C++20 的编译器。解码器和压缩库源码随仓库提供，默认反编译、xref 和 ZIP 查询都可离线构建和使用。
+
+```sh
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+cmake --build build --config Release --parallel
+ctest --test-dir build -C Release --output-on-failure
+```
+
+Windows 的可执行文件名为 `dfa.exe`，Linux 为 `dfa`。常规回归可选用 Python 3.10 或更新版本运行。将此项目用于其他 CMake 工程时，可链接 `dfa::core` 并包含 `dfa/native_query.hpp`。
+
+## 覆盖范围
+
+xref 从入口、异常表、导出、TLS 回调和 Guard CF 表开始遍历。文件内容足以确定的间接目标会进入索引，未解析转移和不完整的元数据会标在 `scope`。JSON 的 `limited` 表示还有下一页。大索引按段压缩，持久化配额为 256 MiB，超出时仍可在当前会话继续查询。
+
+原生查询、字符串搜索和 ZIP 组件源自 auto-refirst，在这个仓库独立构建。项目以 Apache-2.0 发布，内置 Zydis、Zycore-C 和 miniz 保留各自许可证。[CLI 手册](docs/CLI.md) · [第三方组件](THIRD_PARTY_NOTICES.md) · [来源说明](NOTICE)

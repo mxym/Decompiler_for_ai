@@ -1,0 +1,282 @@
+#pragma once
+#include "native_cache.hpp"
+#include "search_pattern.hpp"
+#include "dfa/mapped_file.hpp"
+#include "miniz.h"
+#include <algorithm>
+#include <array>
+#include <cstring>
+#include <optional>
+
+namespace dfa::search_detail {
+// Two necessary conditions: a folded byte must occur and each successive
+// high-nibble pair must occur. Exact matching still decides every reported hit.
+struct BlockMask {
+    std::array<std::uint64_t,8> bits{};
+    // Four-byte fingerprints can rule out a long literal even when every
+    // byte of that literal occurs separately. Unknown grams admit all words.
+    std::array<std::uint64_t,4> grams{};
+    bool operator==(const BlockMask &) const = default;
+    void mark(unsigned part, unsigned key) { bits[part + key/64] |= UINT64_C(1) << (key%64); }
+    bool includes(const BlockMask &word) const {
+        for (std::size_t i=0; i<bits.size(); ++i)
+            if (word.bits[i] & ~bits[i]) return false;
+        for (std::size_t i=0; i<grams.size(); ++i)
+            if (word.grams[i] & ~grams[i]) return false;
+        return true;
+    }
+};
+static_assert(sizeof(BlockMask)==96);
+inline unsigned folded(unsigned b) { return b>='A' && b<='Z' ? b+32 : b; }
+inline const BlockMask &full_block_mask() {
+    static const BlockMask all = [] {
+        BlockMask mask;
+        for (unsigned i=0;i<256;++i) { mask.mark(0,folded(i)); mask.mark(4,i); }
+        return mask;
+    }();
+    return all;
+}
+inline BlockMask block_mask(std::span<const std::uint8_t> data) {
+    const auto &all=full_block_mask();
+    BlockMask mask;
+    if (data.empty()) return mask;
+    unsigned previous = folded(data.front());
+    mask.mark(0,previous);
+    std::size_t pos=1;
+    while (pos<data.size()) {
+        const auto end=pos+std::min<std::size_t>(4096,data.size()-pos);
+        while(pos<end) {
+            const auto raw=data[pos++];
+            const auto b=folded(raw);
+            mask.mark(0,b);
+            mask.mark(4,(previous & 0xf0) | (b>>4));
+            previous=b;
+            if(end-pos>=64 && data[pos]==raw && data[pos+1]==raw) {
+                const auto repeated=UINT64_C(0x0101010101010101)*raw;
+                while(end-pos>=64) {
+                    std::uint64_t diff=0;
+                    for(unsigned j=0;j<8;++j) {
+                        std::uint64_t value;
+                        std::memcpy(&value,data.data()+pos+8*j,8);
+                        diff |= value ^ repeated;
+                    }
+                    if(diff) break;
+                    mask.mark(4,(b & 0xf0) | (b>>4));
+                    pos+=64;
+                }
+            }
+        }
+        if(mask.bits==all.bits) break;
+#if defined(DFA_SEARCH_TARGET_AVX2)
+        if(data.size()-pos>=4096 && has_search_avx2()) {
+            pos=avx2_known_blocks(data.data(),pos,data.size(),mask.bits);
+            previous=folded(data[pos-1]);
+        }
+#endif
+    }
+    return mask;
+}
+
+inline void mark_grams(BlockMask &mask, std::span<const std::uint8_t> data) {
+    std::uint32_t gram=0;
+    for (std::size_t i=0; i<data.size(); ++i) {
+        gram=(gram<<8) | folded(data[i]);
+        if (i>=3) {
+            const auto slot=((gram ^ (gram>>16))*UINT32_C(0x9e3779b1)) >> 24;
+            mask.grams[slot/64] |= UINT64_C(1) << (slot%64);
+        }
+    }
+}
+
+inline BlockMask word_mask(std::span<const std::uint8_t> data) {
+    auto mask=block_mask(data);
+    mark_grams(mask,data);
+    return mask;
+}
+
+inline BlockMask file_block_mask(std::span<const std::uint8_t> data, std::size_t used) {
+    // Inspect a small prefix for a repeating record, then prove periodicity
+    // with one contiguous comparison. Include the transition to the next
+    // block, whose contents may have a completely different alphabet.
+    if (used>=512) {
+        const auto probe=std::min<std::size_t>(4096,used/2);
+        std::size_t offset=1;
+        // Bound header searches even for padded rows with a frequent first
+        // byte and a different identifier in every row.
+        unsigned proofs=0;
+        for (unsigned candidates=0; offset<=probe && candidates<128 && proofs<2; ++candidates) {
+            const auto *candidate=static_cast<const std::uint8_t *>(
+                std::memchr(data.data()+offset,data[0],probe-offset+1));
+            if (!candidate) break;
+            const auto period=static_cast<std::size_t>(candidate-data.data());
+            offset=period+1;
+            const auto length=used-period;
+            // Neighboring rows can share their header. Sample distant fields
+            // before spending a whole-block comparison on a potential period.
+            if (std::memcmp(candidate,data.data(),32) ||
+                std::memcmp(candidate+length/2,data.data()+length/2,32) ||
+                std::memcmp(candidate+length-32,data.data()+length-32,32))
+                continue;
+            ++proofs;
+            if (!std::memcmp(candidate+32,data.data()+32,length-32)) {
+                auto mask=word_mask(data.first(period+3));
+                const auto edge=word_mask(data.subspan(used-3));
+                for (std::size_t j=0;j<mask.bits.size();++j) mask.bits[j]|=edge.bits[j];
+                for (std::size_t j=0;j<mask.grams.size();++j) mask.grams[j]|=edge.grams[j];
+                return mask;
+            }
+        }
+    }
+    auto mask=block_mask(data);
+    mask.grams.fill(UINT64_MAX);
+    return mask;
+}
+
+struct MaskRun {
+    BlockMask mask;
+    std::uint32_t end; // Exclusive block ordinal.
+};
+
+class BlockIndex {
+  public:
+    static constexpr std::size_t prefix = 64, min_block = 256u << 10;
+    std::size_t step = min_block, count;
+    std::vector<MaskRun> runs;
+
+    BlockIndex(const std::filesystem::path &file, std::size_t length, std::string_view purpose)
+        : size_(length), key_(native::cache_path(file,length,purpose,native::CacheStamp::FileIdentity)) {
+        while ((length - 1) / step >= (16u << 20) / legacy_size)
+            step *= 2;
+        count = 1 + (length - 1) / step;
+    }
+
+    bool cacheable() const { return !key_.empty(); }
+
+    void append(const BlockMask &mask, std::uint32_t end) {
+        if (!runs.empty() && runs.back().mask == mask)
+            runs.back().end = end;
+        else
+            runs.push_back({mask, end});
+    }
+
+    bool load() {
+        if (key_.empty()) return false;
+        MappedFile saved(key_);
+        const auto bytes = saved.bytes();
+        if (!saved.valid() || bytes.size() < 12) return false;
+        const auto check = read32(bytes.data() + 8);
+        if (!std::memcmp(bytes.data(), "ARSBLK01", 8)) {
+            const auto raw = bytes.subspan(12);
+            if (raw.size() != count * legacy_size || checksum(raw) != check) return false;
+            for (std::size_t i = 0; i < count; ++i) {
+                BlockMask mask;
+                std::memcpy(mask.bits.data(), raw.data() + i * legacy_size, legacy_size);
+                mask.grams.fill(UINT64_MAX);
+                append(mask, static_cast<std::uint32_t>(i + 1));
+            }
+            return true;
+        }
+        if (bytes.size() < 16 || std::memcmp(bytes.data(), "ARS4R", 5)) return false;
+        const bool packed = !std::memcmp(bytes.data()+5, "Z01", 3);
+        if (!packed && std::memcmp(bytes.data()+5, "L01", 3)) return false;
+        const auto rows = read32(bytes.data()+12);
+        if (!rows || rows > count) return false;
+        const auto length = std::size_t(rows) * row_size;
+        auto payload = bytes.subspan(16);
+        std::vector<std::uint8_t> unpacked;
+        if (packed) {
+            if (payload.empty() || payload.size() >= length) return false;
+            unpacked.resize(length);
+            mz_ulong out = static_cast<mz_ulong>(length), in = static_cast<mz_ulong>(payload.size());
+            if (mz_uncompress2(unpacked.data(), &out, payload.data(), &in) != MZ_OK ||
+                out != length || in != payload.size()) return false;
+            payload = unpacked;
+        }
+        if (payload.size() != length || checksum(payload) != check) return false;
+        std::vector<MaskRun> valid(rows);
+        std::uint32_t prior = 0;
+        for (auto &run : valid) {
+            run.end = read32(payload.data());
+            if (run.end <= prior || run.end > count) return false;
+            prior = run.end;
+            std::memcpy(&run.mask, payload.data()+4, sizeof(run.mask));
+            payload = payload.subspan(row_size);
+        }
+        if (prior != count) return false;
+        runs.swap(valid);
+        return true;
+    }
+
+    void save() const {
+        if (key_.empty() || runs.empty() || runs.back().end != count) return;
+        std::size_t selective = 0, begin = 0;
+        for (const auto &run : runs) {
+            const auto end = run.end == count ? size_ : std::size_t(run.end)*step;
+            if (run.mask.bits != full_block_mask().bits ||
+                std::any_of(run.mask.grams.begin(),run.mask.grams.end(),[](auto n){return n!=UINT64_MAX;}))
+                selective += end-begin;
+            begin = end;
+        }
+        if (selective < size_/16) return;
+
+        const auto raw_size=count*legacy_size;
+        std::vector<std::uint8_t> data(runs.size()*row_size);
+        auto *out=data.data();
+        for (const auto &run : runs) {
+            std::memcpy(out, &run.end, 4);
+            std::memcpy(out+4, &run.mask, sizeof(run.mask));
+            out += row_size;
+        }
+        auto check=checksum(data);
+        const char *tag="ARS4RL01";
+        // A large uniform file often needs just one or two runs. Those masks
+        // also compress well. The output buffer enforces the minimum saving.
+        {
+            std::vector<std::uint8_t> packed(std::min(raw_size-4, data.size()-data.size()/8));
+            mz_ulong used=static_cast<mz_ulong>(packed.size());
+            if (mz_compress2(packed.data(),&used,data.data(),static_cast<mz_ulong>(data.size()),1)==MZ_OK) {
+                packed.resize(used);
+                packed.swap(data);
+                tag="ARS4RZ01";
+            }
+        }
+        const bool grouped=data.size()+4<=raw_size;
+        if (!grouped) {
+            // Keep the original disk budget even for uncompressible indexes.
+            data.resize(raw_size);
+            out=data.data();
+            std::uint32_t begin_block=0;
+            for (const auto &run : runs) {
+                for (;begin_block<run.end;++begin_block,out+=legacy_size)
+                    std::memcpy(out,run.mask.bits.data(),legacy_size);
+            }
+            check=checksum(data);
+            tag="ARSBLK01";
+        }
+        native::save_cache_stream(key_, 16 + (16u<<20), [&](std::ostream &file) {
+            file.write(tag, 8);
+            file.write(reinterpret_cast<const char *>(&check), 4);
+            if (grouped) {
+                const auto n = static_cast<std::uint32_t>(runs.size());
+                file.write(reinterpret_cast<const char *>(&n), 4);
+            }
+            file.write(reinterpret_cast<const char *>(data.data()), static_cast<std::streamsize>(data.size()));
+            return bool(file);
+        });
+    }
+
+  private:
+    static constexpr std::size_t legacy_size = sizeof(BlockMask::bits);
+    static constexpr std::size_t row_size = 4 + sizeof(BlockMask);
+    std::size_t size_;
+    std::filesystem::path key_;
+    static std::uint32_t read32(const std::uint8_t *p) {
+        std::uint32_t value;
+        std::memcpy(&value, p, 4);
+        return value;
+    }
+    static std::uint32_t checksum(std::span<const std::uint8_t> bytes) {
+        return static_cast<std::uint32_t>(mz_crc32(0, bytes.data(), bytes.size()));
+    }
+};
+} // namespace dfa::search_detail

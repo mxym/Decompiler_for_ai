@@ -1,0 +1,185 @@
+#pragma once
+
+#include <array>
+#include <cstdint>
+#include <cstring>
+#include <span>
+
+namespace dfa::native::xref {
+// The first seven values are part of the on-disk index format.
+enum Kind : std::uint8_t { Call, Jump, Conditional, Address, Memory, IndirectCall, IndirectJump, Linear, Return };
+struct Step {
+    unsigned length = 0;
+    Kind kind = Linear;
+    std::int32_t displacement = 0;
+};
+
+struct Transfer {
+    unsigned length = 0;
+    int reg = -1; // -1 is [RIP + disp32].
+    bool call = false;
+};
+
+inline Transfer near_transfer(std::span<const std::uint8_t> bytes) {
+    if (bytes.empty()) return {};
+    const unsigned rex = (bytes[0] & 0xf0) == 0x40;
+    if (bytes.size() < rex + 2 || bytes[rex] != 0xff) return {};
+    const auto mr = bytes[rex + 1];
+    const bool call = (mr & 0x38) == 0x10;
+    if (!call && (mr & 0x38) != 0x20) return {};
+    if (mr >= 0xc0) return {rex + 2, (mr & 7) | (rex ? (bytes[0] & 1) << 3 : 0), call};
+    if ((mr & 0xc7) == 5 && bytes.size() >= rex + 6) return {rex + 6, -1, call};
+    return {};
+}
+
+// Effects on general-purpose registers for short, straight-line argument setup.
+// A 32-bit destination kills the entire 64-bit value even for MOV reg,reg.
+struct RegisterStep {
+    unsigned length = 0;
+    int destination = -1, copy_from = -1;
+};
+constexpr unsigned register_window = 7, max_register_step = 6;
+
+inline RegisterStep register_step(std::span<const std::uint8_t> bytes) {
+    if (bytes.empty()) return {};
+    if (bytes[0] == 0x90) return {1};
+    const bool prefix = (bytes[0] & 0xf0) == 0x40;
+    if (bytes.size() <= unsigned(prefix)) return {};
+    const auto rex = prefix ? bytes[0] : 0;
+    const auto opcode = bytes[unsigned(prefix)];
+    if ((opcode & 0xf8) == 0xb8 && !(rex & 8)) {
+        const unsigned len = 5 + unsigned(prefix);
+        if (bytes.size() >= len) return {len, (opcode & 7) | ((rex & 1) << 3)};
+        return {};
+    }
+    const unsigned len = 2 + unsigned(prefix);
+    if (bytes.size() < len) return {};
+    const auto modrm = bytes[len - 1];
+    if (modrm < 0xc0) return {};
+    if (opcode == 0x39 || opcode == 0x3b || opcode == 0x85) return {len}; // CMP, TEST
+    const bool move = opcode == 0x89 || opcode == 0x8b;
+    if (!move && !(opcode < 0x38 && ((opcode & 7) == 1 || (opcode & 7) == 3))) return {};
+    const int r = ((modrm >> 3) & 7) | ((rex & 4) << 1);
+    const int m = (modrm & 7) | ((rex & 1) << 3);
+    const bool to_r = (opcode & 2) != 0;
+    return {len, to_r ? r : m, move && (rex & 8) ? (to_r ? m : r) : -1};
+}
+
+namespace detail {
+enum class Form : std::uint8_t {
+    Other, One, Return, RegImmediate, ModRM, ModRM8, ModRM32, Move8, Move32, Lea,
+    Call32, Jump32, Jump8, Condition8, Escape, Immediate8, Immediate32, Unary8, Unary32, Nop
+};
+
+constexpr auto forms = [] {
+    std::array<Form, 256> table{};
+    for (unsigned op = 0; op < 0x40; op += 8)
+        for (unsigned direction = 0; direction < 4; ++direction)
+            table[op + direction] = Form::ModRM; // ADD, OR, ADC, SBB, AND, SUB, XOR, CMP
+    for (unsigned op = 0x50; op <= 0x5f; ++op)
+        table[op] = Form::One; // register push/pop
+    for (unsigned op = 0x70; op <= 0x7f; ++op)
+        table[op] = Form::Condition8;
+    for (unsigned op = 0x84; op <= 0x8b; ++op)
+        table[op] = Form::ModRM; // TEST, XCHG, MOV
+    for (unsigned op = 0xb8; op <= 0xbf; ++op)
+        table[op] = Form::RegImmediate;
+    for (unsigned op = 0; op < 0x40; op += 8) {
+        table[op + 4] = Form::Immediate8;
+        table[op + 5] = Form::Immediate32;
+    }
+    table[0xa8] = Form::Immediate8;
+    table[0xa9] = Form::Immediate32;
+    table[0xc0] = table[0xc1] = Form::ModRM8;
+    table[0xd0] = table[0xd1] = table[0xd2] = table[0xd3] = Form::ModRM;
+    table[0x63] = Form::ModRM;
+    table[0xf6] = Form::Unary8;
+    table[0xf7] = Form::Unary32;
+    table[0x80] = table[0x83] = Form::ModRM8;
+    table[0x81] = Form::ModRM32;
+    table[0xc6] = Form::Move8;
+    table[0xc7] = Form::Move32;
+    table[0x8d] = Form::Lea;
+    table[0x90] = Form::One;
+    table[0xc3] = Form::Return;
+    table[0xe8] = Form::Call32;
+    table[0xe9] = Form::Jump32;
+    table[0xeb] = Form::Jump8;
+    table[0x0f] = Form::Escape;
+    return table;
+}();
+
+constexpr auto escaped_forms = [] {
+    std::array<Form, 256> table{};
+    for (unsigned op = 0x40; op <= 0x4f; ++op) table[op] = Form::ModRM; // CMOVcc
+    for (unsigned op = 0x90; op <= 0x9f; ++op) table[op] = Form::ModRM; // SETcc
+    table[0x1f] = Form::Nop;
+    table[0xaf] = table[0xb6] = table[0xb7] = table[0xbe] = table[0xbf] = Form::ModRM;
+    return table;
+}();
+
+inline std::int32_t signed32(const std::uint8_t *p) {
+    std::int32_t value;
+    std::memcpy(&value, p, sizeof(value));
+    return value;
+}
+} // namespace detail
+
+// Only the length and single IP-relative effect are needed to index these
+// encodings. Legacy prefixes, uncommon forms and short buffers go to Zydis.
+inline Step common_step(std::span<const std::uint8_t, 15> bytes) {
+    using detail::Form;
+    const auto *p = bytes.data();
+    const unsigned rex = (p[0] & 0xf0) == 0x40 ? 1u : 0u;
+    auto form = detail::forms[p[rex]];
+    unsigned head = rex + 1;
+    unsigned immediate = 0;
+    switch (form) {
+    case Form::One: return {head};
+    case Form::Return: return {head, Return};
+    case Form::Immediate8: return {head + 1};
+    case Form::Immediate32: return {head + 4};
+    case Form::RegImmediate: return {head + ((rex && (p[0] & 8)) ? 8u : 4u)};
+    case Form::Call32:
+    case Form::Jump32: return {head + 4, form == Form::Call32 ? Call : Jump, detail::signed32(p + head)};
+    case Form::Jump8:
+    case Form::Condition8:
+        return {head + 1, form == Form::Jump8 ? Jump : Conditional, static_cast<std::int8_t>(p[head])};
+    case Form::Escape:
+        if ((p[head] & 0xf0) == 0x80)
+            return {head + 5, Conditional, detail::signed32(p + head + 1)};
+        form = detail::escaped_forms[p[head++]];
+        if (form == Form::Other || (form == Form::Nop && (p[head] & 0x38))) return {};
+        break;
+    case Form::Unary8:
+    case Form::Unary32:
+        if ((p[head] & 0x38) == 8) return {};
+        if (!(p[head] & 0x38)) immediate = form == Form::Unary8 ? 1u : 4u;
+        break;
+    case Form::Move8:
+    case Form::Move32:
+        if (p[head] & 0x38) // Other opcode extensions include XBEGIN and XABORT.
+            return {};
+        [[fallthrough]];
+    case Form::ModRM8:
+    case Form::ModRM32:
+        immediate = (form == Form::Move8 || form == Form::ModRM8) ? 1u : 4u;
+        break;
+    case Form::ModRM:
+    case Form::Lea: break;
+    default: return {};
+    }
+    const unsigned mod = p[head] >> 6, rm = p[head] & 7;
+    const auto base = head + 1 + immediate;
+    if (mod == 3)
+        return form == Form::Lea ? Step{} : Step{base};
+    if (mod == 0 && rm == 5) {
+        if (form == Form::Nop) return {base + 4};
+        return {base + 4, form == Form::Lea ? Address : Memory, detail::signed32(p + head + 1)};
+    }
+    const unsigned sib = rm == 4 ? 1u : 0u;
+    const bool no_base = sib && (p[head + 1] & 7) == 5;
+    const unsigned disp = mod == 1 ? 1u : (mod == 2 || no_base ? 4u : 0u);
+    return {base + sib + disp};
+}
+} // namespace dfa::native::xref

@@ -1,0 +1,232 @@
+"""Known PE64 xref inputs. Only the query tool runs, never the fixture."""
+import json
+import os
+from pathlib import Path
+import struct
+import subprocess
+import zipfile
+
+
+def check_xref_cases(exe, tmp, image):
+    root = Path(tmp) / "xref-cases"
+    root.mkdir()
+    env = dict(os.environ, DFA_CACHE=str(root / "cache"))
+    base = 0x140000000
+
+    def fresh():
+        data = image()
+        data[0x200:0x400] = b"\xcc" * 512
+        data[0x400:] = bytes(512)
+        struct.pack_into("<I", data, 0x98 + 240 + 40 + 8, 512)
+        return data
+
+    def directories(data, i, rva, size):
+        struct.pack_into("<II", data, 0x98 + 112 + 8 * i, rva, size)
+
+    def code(data, rva, op):
+        start = 0x200 + rva - 0x1000
+        data[start:start + len(op)] = op
+
+    def relative(op, ip, target):
+        return op + struct.pack("<i", target - ip - len(op) - 4)
+
+    def query(data, name, *locations):
+        path = root / (name + ".exe")
+        path.write_bytes(data)
+        args = [exe, path, "--xref=-"]
+        inputs = ("\n".join(locations) + "\n").encode()
+        def rows():
+            out = subprocess.check_output(args, input=inputs, env=env, timeout=20)
+            return list(map(json.loads, out.splitlines()))
+        cold = rows()
+        assert len(cold) == len(locations) and rows() == cold, (name, cold)
+        return cold
+
+    def line(ip, kind):
+        return {"rva": ip, "text": kind}
+
+    # A leaf reached solely through a register calls a second leaf. Neither
+    # has a .pdata row. Later mutations must not invent an edge to that leaf.
+    for name, prefix, tail, kind, known in [
+        ("lea", b"\x48\x8d\x05", bytes.fromhex("ff d0"), "indirect-call", True),
+        ("copy", b"\x4c\x8d\x15", bytes.fromhex("4d 89 d3 90 49 ff e3"), "indirect-jump", True),
+        ("load", b"\x48\x8b\x05", bytes.fromhex("ff d0"), "indirect-call", True),
+        ("prepare-arg", b"\x48\x8d\x05", bytes.fromhex("31 d2 ff d0"), "indirect-call", True),
+        ("immediate-arg", b"\x48\x8d\x05", bytes.fromhex("41 b8 05 00 00 00 ff d0"), "indirect-call", True),
+        ("cmp-test", b"\x48\x8d\x05", bytes.fromhex("39 d0 85 c0 ff d0"), "indirect-call", True),
+        ("xor-pointer", b"\x48\x8d\x05", bytes.fromhex("31 c0 ff d0"), "indirect-call", False),
+        ("narrow-copy", b"\x48\x8d\x05", bytes.fromhex("89 c0 ff d0"), "indirect-call", False),
+        ("wrong-reg", b"\x48\x8d\x05", bytes.fromhex("ff d1"), "indirect-call", False),
+        ("partial-write", b"\x48\x8d\x05", bytes.fromhex("b0 01 ff d0"), "indirect-call", False),
+        ("call-clobber", b"\x48\x8d\x05", bytes.fromhex("e8 64 00 00 00 ff d0"), "indirect-call", False),
+        ("cutoff", b"\x48\x8d\x05", b"\x90" * 7 + bytes.fromhex("ff d0"), "indirect-call", False),
+    ]:
+        data = fresh()
+        pointed = 0x2020 if name == "load" else 0x1030
+        struct.pack_into("<Q", data, 0x420, base + 0x1030)
+        code(data, 0x1000, relative(prefix, 0x1000, pointed) + tail + b"\xc3")
+        code(data, 0x1030, relative(b"\xe8", 0x1030, 0x1020) + b"\xc3")
+        code(data, 0x1020, b"\xc3")
+        calls, leaf = query(data, name, "1020", "1030")
+        assert calls["lines"] == ([line(0x1030, "call")] if known else []), (name, calls)
+        transfers = [x for x in leaf["lines"] if x["text"].startswith("indirect-")]
+        size = 3 if name == "copy" else 2
+        assert transfers == ([line(0x1007 + len(tail) - size, kind)] if known else []), (name, leaf)
+        assert calls["coverage"] == "partial" and calls["limited"] is False
+        if not known:
+            assert "unresolved calls=1" in calls["scope"], (name, calls)
+
+    for name, writable, iat, delay, valid in [
+        ("readonly", False, False, False, True), ("writable", True, False, False, False),
+        ("iat", False, True, False, False), ("delay", False, False, True, False),
+        ("external", False, False, False, False), ("data-target", False, False, False, False),
+    ]:
+        data = fresh()
+        if writable:
+            struct.pack_into("<I", data, 0x98 + 240 + 40 + 36, 0xc0000040)
+        if iat:
+            directories(data, 12, 0x2020, 8)
+        if delay:
+            directories(data, 13, 0x2040, 64)
+            struct.pack_into("<8I", data, 0x440, 1, 0x20d0, 0, 0x2020, 0x20a0, 0, 0, 0)
+            struct.pack_into("<Q", data, 0x4a0, 0x20b0)
+        pointer = 0x7fff12345678 if name == "external" else base + (0x2100 if name == "data-target" else 0x1030)
+        struct.pack_into("<Q", data, 0x420, pointer)
+        code(data, 0x1000, relative(b"\xff\x25", 0x1000, 0x2020))
+        code(data, 0x1030, relative(b"\x48\x8d\x05", 0x1030, 0x2000) + b"\xc3")
+        slot, dest, nested = query(data, name, "2020", "1030", "2000")
+        assert slot["lines"] == [line(0x1000, "memory")]
+        assert dest["lines"] == ([line(0x1000, "indirect-jump")] if valid else []), (name, dest)
+        assert nested["lines"] == ([line(0x1030, "address")] if valid else []), (name, nested)
+        if not valid:
+            assert "unresolved jumps=1" in dest["scope"]
+
+    # Alignment padding with a syntactic RIP operand never accesses its target.
+    for name, prefix in (("fast", b""), ("prefixed", b"\x66")):
+        data = fresh()
+        code(data, 0x1000, relative(prefix + bytes.fromhex("0f 1f 05"), 0x1000, 0x2020) + b"\xc3")
+        row, = query(data, "padding-" + name, "2020")
+        assert row["lines"] == [], row
+
+    # A VA literal is useful only when consumed as a full-width code pointer.
+    data = fresh()
+    code(data, 0x1000, bytes.fromhex("49 ba") + struct.pack("<Q", base + 0x1030) +
+         bytes.fromhex("4d 8b da 41 ff d3 c3"))
+    code(data, 0x1030, b"\xc3")
+    row, = query(data, "literal", "1030")
+    assert row["lines"] == [line(0x100d, "indirect-call")], row
+    # The same bytes inside an immediate never become an instruction start.
+    code(data, 0x1000, bytes.fromhex("48 b8 90 48 8d 05 23 00 00 00 ff d0 c3"))
+    row, = query(data, "interior", "1030")
+    assert row["lines"] == [] and "unresolved calls=1" in row["scope"]
+
+    # Scan the transfer before its fall-through producer. Exercise a 64-bit
+    # bitmap-word boundary, a register copy at the join and both seed orders.
+    for first in (0x103e, 0x1037):
+        data = fresh()
+        struct.pack_into("<I", data, 0x98 + 16, first)
+        directories(data, 3, 0x2000, 24)
+        struct.pack_into("<6I", data, 0x400, 0x1037, 0x1044, 0, 0x103e, 0x1044, 0)
+        code(data, 0x1037, relative(b"\x48\x8d\x05", 0x1037, 0x1080) + bytes.fromhex("49 89 c3 41 ff d3 c3"))
+        code(data, 0x1080, b"\xc3")
+        row, = query(data, f"join-{first}", "1080")
+        assert row["lines"] == [line(0x1037, "address"), line(0x1041, "indirect-call")], row
+        assert row["coverage"] == "reachable_only" and "unresolved" not in row["scope"]
+
+    # The unresolved call in the first walk can be more than 18 bytes past
+    # the join. The later .pdata walk provides a real pointer on this path.
+    data = fresh()
+    struct.pack_into("<I", data, 0x98 + 16, 0x103c)
+    directories(data, 3, 0x2000, 12)
+    struct.pack_into("<3I", data, 0x400, 0x1035, 0x1063, 0)
+    setup = bytes.fromhex("41 b8 01 00 00 00") * 6
+    code(data, 0x1035, relative(b"\x48\x8d\x05", 0x1035, 0x1080) + setup + bytes.fromhex("ff d0 c3"))
+    code(data, 0x1080, b"\xc3")
+    row, = query(data, "long-join", "1080")
+    assert row["lines"] == [line(0x1035, "address"), line(0x1060, "indirect-call")], row
+
+    # Fixed-stride blocks reconstructed from disk must distinguish hits from
+    # addresses between two targets and fall back for an outlier in the middle.
+    data = fresh()
+    section = 0x98 + 240
+    struct.pack_into("<H", data, 0x86, 1)
+    struct.pack_into("<I", data, 0x98 + 56, 0x10000)
+    data = data[:0x200]
+    count = 530
+    struct.pack_into("<III", data, section + 8, count * 7 + 1, 0x1000, count * 7 + 1)
+    sources = {}
+    for i in range(count):
+        ip = 0x1000 + i * 7
+        dest = 0x8000 + i * 10 + (i == 381)
+        sources[dest] = line(ip, "address")
+        data.extend(relative(bytes.fromhex("48 8d 05"), ip, dest))
+    data.append(0xc3)
+    requests = [0x8000 + i * 10 + offset for i in (0, 10, 255, 256, 381, 511, 512, 529)
+                for offset in (0, 1, 5)]
+    rows = query(data, "strides", *[f"{r:x}" for r in requests])
+    for addr, row in zip(requests, rows):
+        assert row["lines"] == ([sources[addr]] if addr in sources else []), (addr, row)
+        assert row["limited"] is False
+
+    # Several source strides for one target across independent encoded groups.
+    # The last group contains repeated targets and jumps over unmapped hits.
+    data = fresh()[:0x200]
+    struct.pack_into("<H", data, 0x86, 1)
+    struct.pack_into("<I", data, 0x98 + 56, 0x10000)
+    expected = {}
+    for i in range(775):
+        ip = 0x1000 + len(data) - 0x200
+        dest = 0x8000 if i < 700 else 0x8002 + 2 * ((i - 700) // 3)
+        expected.setdefault(dest, []).append(line(ip, "address"))
+        data.extend(relative(bytes.fromhex("48 8d 05"), ip, dest))
+        if i % 2: data.append(0x90)
+    data.append(0xc3)
+    size = len(data) - 0x200
+    struct.pack_into("<III", data, section + 8, size, 0x1000, size)
+    cache_dir = root / "cache"
+    old = set(cache_dir.rglob("*.qix"))
+    all_rows = query(data, "nearby", "8000", "8001", "8002", "8032")
+    assert all_rows[0]["limited"] and not all_rows[1]["lines"]
+    assert all_rows[2]["lines"] == expected[0x8002]
+    assert all_rows[3]["lines"] == expected[0x8032]
+    index, = set(cache_dir.rglob("*.qix")) - old
+    assert index.stat().st_size < 1100, index.stat().st_size
+    for skip in (0, 255, 256, 511, 512, 699, 700, 701):
+        page = json.loads(subprocess.check_output([exe, root / "nearby.exe", "--xref=8000",
+                         "--native-limit=3", f"--native-skip={skip}", "--json"], env=env))
+        assert page["lines"] == expected[0x8000][skip:skip + 3]
+        assert page["limited"] == (skip + 3 < 700)
+
+    # Export ordinals, TLS and Guard CF supply roots without fabricating calls.
+    data = fresh()
+    struct.pack_into("<I", data, 0x98 + 16, 0)
+    directories(data, 0, 0x2000, 0x40)
+    struct.pack_into("<I", data, 0x414, 5)
+    struct.pack_into("<I", data, 0x41c, 0x2040)
+    struct.pack_into("<5I", data, 0x440, 0x1010, 0, 0x2030, 0x2110, 0x1010)
+    directories(data, 9, 0x2060, 40)
+    struct.pack_into("<Q", data, 0x478, base + 0x2090)
+    struct.pack_into("<Q", data, 0x490, base + 0x1020)
+    directories(data, 10, 0x20b0, 148)
+    struct.pack_into("<I", data, 0x4b0, 148)
+    struct.pack_into("<QQI", data, 0x530, base + 0x2160, 2, 0x10000400)
+    struct.pack_into("<IBIB", data, 0x560, 0x1030, 0, 0x1040, 1)
+    for ip in (0x1010, 0x1020, 0x1030, 0x1040):
+        code(data, ip, relative(b"\x48\x8d\x05", ip, 0x2190) + b"\xc3")
+    row, empty = query(data, "roots", "2190", "1030")
+    assert row["lines"] == [line(ip, "address") for ip in (0x1010, 0x1020, 0x1030)], row
+    assert "TLS callbacks=1" in row["scope"] and "CFG targets=1" in row["scope"]
+    assert empty["lines"] == [] and empty["coverage"] == "partial" and not empty["limited"]
+    archive = root / "members.zip"
+    with zipfile.ZipFile(archive, "w", zipfile.ZIP_DEFLATED) as out:
+        out.writestr("sample.dll", data)
+    zipped = json.loads(subprocess.check_output([exe, archive, "--zip-member=0", "--xref=2190", "--json"], env=env))
+    assert zipped["lines"] == row["lines"] and zipped["coverage"] == row["coverage"]
+    # Partial metadata in each table must preserve other valid discoveries.
+    struct.pack_into("<I", data, 0x414, 0xffffffff)
+    struct.pack_into("<Q", data, 0x478, base + 0x21fc)
+    struct.pack_into("<Q", data, 0x538, 1 << 48)
+    directories(data, 3, 0x21fc, 13)
+    bad, = query(data, "truncated", "2190")
+    assert bad["coverage"] == "partial"
+    assert all(t in bad["scope"] for t in ("truncated .pdata", "incomplete exports", "incomplete TLS", "incomplete CFG")), bad

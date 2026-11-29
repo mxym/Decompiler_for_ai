@@ -1,0 +1,682 @@
+#include "dfa/search.hpp"
+#include "search_pattern.hpp"
+#include "search_blocks.hpp"
+#include "native_member.hpp"
+#include "dfa/mapped_file.hpp"
+#include "dfa/path_utf8.hpp"
+#include <algorithm>
+#include <array>
+#include <cctype>
+#include <cstdio>
+#include <cstring>
+#include <iostream>
+#include <fstream>
+#include <limits>
+#include <optional>
+#include <unordered_map>
+#include <unordered_set>
+#include <span>
+#include <string_view>
+#include <vector>
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#include "search_disk_win.hpp"
+#endif
+namespace dfa { namespace {
+std::string lower(std::string s){for(auto&c:s)c=char(std::tolower(static_cast<unsigned char>(c)));return s;}
+int priority(const std::filesystem::path&p){
+    auto e=lower(path_utf8(p.extension()));
+    static const std::array<const char*,23> hi={".dat",".bin",".data",".pak",".pck",".rpa",".rpyc",".pyc",".pyz",".luac",".lua",".json",".txt",".xml",".yaml",".yml",".ini",".cfg",".db",".sqlite",".assets",".res",".resource"};
+    static const std::array<const char*,14> mid={".js",".ts",".html",".css",".wasm",".dll",".so",".dylib",".class",".dex",".jar",".zip",".wxapkg",".asset"};
+    if(std::find(hi.begin(),hi.end(),e)!=hi.end())return 0;
+    if(std::find(mid.begin(),mid.end(),e)!=mid.end())return 1;
+    if(e==".exe"||e==".elf"||e.empty())return 3;
+    return 2;
+}
+std::string json_escape(std::string_view s){std::string o;for(unsigned char c:s){switch(c){case '\\':o+="\\\\";break;case '"':o+="\\\"";break;case '\n':o+="\\n";break;case '\r':o+="\\r";break;case '\t':o+="\\t";break;default:if(c<0x20){char b[7];std::snprintf(b,sizeof(b),"\\u%04x",c);o+=b;}else o+=char(c);}}return o;}
+// Render valid Unicode at the same byte offsets used by the matcher.
+std::string search_context(std::span<const std::uint8_t> data, std::size_t at, std::size_t length,
+                           std::size_t radius, std::string_view encoding, std::string *multilingual=nullptr) {
+    const auto prefix=std::min(radius,at);
+    const bool wide=encoding=="utf16le";
+    auto pos=at-(wide ? prefix-prefix%2 : prefix);
+    auto end=at+length+std::min(radius,data.size()-at-length);
+    if (encoding=="ascii") {
+        // Existing byte-oriented consumers use the fixed-width ASCII preview.
+        std::string text;
+        text.reserve(end-pos);
+        bool high=false;
+        for (const auto c : data.subspan(pos,end-pos)) {
+            high|=c>=128;
+            text.push_back(c>=32 && c<=126 ? static_cast<char>(c) : '.');
+        }
+        if (high && multilingual)
+            *multilingual=search_context(data,at,length,radius,"utf8-preview");
+        return text;
+    }
+    // An adjacent NUL terminates the surrounding string. Preserve the whole
+    // match (even when its encoding contains zero bytes) and its byte offset.
+    if (wide) {
+        for (auto i=at; i-pos>=2; i-=2) {
+            if (!(data[i-2] | data[i-1])) { pos=i; break; }
+        }
+        for (auto i=at+length; end-i>=2; i+=2) {
+            if (!(data[i] | data[i+1])) { end=i; break; }
+        }
+    } else {
+        for (auto i=at; i>pos; --i) {
+            if (!data[i-1]) { pos=i; break; }
+        }
+        const auto tail=at+length;
+        if (const auto *zero=static_cast<const std::uint8_t *>(std::memchr(data.data()+tail,0,end-tail)))
+            end=static_cast<std::size_t>(zero-data.data());
+    }
+    std::string text;
+    text.reserve(end-pos);
+    auto append = [&](std::uint32_t cp) {
+        if (cp<32 || (cp>=0x7f && cp<0xa0) || (cp>=0x2028 && cp<=0x202e) || (cp>=0x2066 && cp<=0x2069))
+            text.push_back('.');
+        else if (cp<0x80) text.push_back(static_cast<char>(cp));
+        else {
+            const unsigned n=cp<0x800 ? 2 : cp<0x10000 ? 3 : 4;
+            text.push_back(static_cast<char>((0xffu<<(8-n)) | (cp>>(6*(n-1)))));
+            for (unsigned i=n-1;i>0;--i)
+                text.push_back(static_cast<char>(0x80|((cp>>(6*(i-1)))&63)));
+        }
+    };
+    const bool strict=encoding=="utf8-preview";
+    bool non_ascii=false;
+    if (strict && pos && at-pos==radius)
+        while (pos<at && (data[pos]&0xc0)==0x80) ++pos;
+    while (pos<end) {
+        if (wide) {
+            if (end-pos<2) break;
+            auto unit = [&](std::size_t p) { return unsigned(data[p]) | (unsigned(data[p+1])<<8); };
+            unsigned cp=unit(pos);
+            pos+=2;
+            if (cp>=0xd800 && cp<0xe000) {
+                const auto low = end-pos>=2 ? unit(pos) : 0u;
+                if (cp<0xdc00 && low>=0xdc00 && low<0xe000) {
+                    cp=0x10000+((cp-0xd800)<<10)+(low-0xdc00);
+                    pos+=2;
+                } else cp='.';
+            }
+            append(cp);
+        } else {
+            const auto lead=data[pos++];
+            if (lead<128) {
+                if (strict && ((lead<32 && lead!=9 && lead!=10 && lead!=13) || lead==127)) return {};
+                append(lead); continue;
+            }
+            const unsigned n=lead<0xc2 || lead>0xf4 ? 0 : lead<0xe0 ? 2 : lead<0xf0 ? 3 : 4;
+            if (!n || end-pos<n-1) {
+                if (strict) {
+                    if (n && end<data.size() && end-at-length==radius) break;
+                    return {};
+                }
+                text.push_back('.'); continue;
+            }
+            unsigned cp=lead & (0x7f>>n), i=0;
+            while (i<n-1 && (data[pos+i]&0xc0)==0x80) {
+                cp=(cp<<6)|(data[pos+i]&63);
+                ++i;
+            }
+            if (i!=n-1 || (n==3 && cp<0x800) || (n==4 && cp<0x10000) ||
+                (cp>=0xd800 && cp<0xe000) || cp>0x10ffff) {
+                if (strict) return {};
+                text.push_back('.'); continue;
+            }
+            non_ascii=true;
+            pos+=i;
+            append(cp);
+        }
+    }
+    if (strict && !non_ascii) return {};
+    return text;
+}
+struct Candidate {
+    std::filesystem::path path;
+    int rank;
+    std::uintmax_t size;
+    bool size_known;
+    std::string order_key;
+};
+void record_unreadable(SearchStats &stats, const std::filesystem::path &path) {
+    if (!stats.unreadable++) stats.first_unreadable = path;
+}
+bool link_or_reparse(const std::filesystem::path &p) {
+    std::error_code ec;
+    auto st = std::filesystem::symlink_status(p, ec);
+    if (!ec && st.type() == std::filesystem::file_type::symlink) return true;
+#ifdef _WIN32
+    auto a = GetFileAttributesW(p.c_str());
+    if (a != INVALID_FILE_ATTRIBUTES && (a & FILE_ATTRIBUTE_REPARSE_POINT)) return true;
+#endif
+    return false;
+}
+void add_candidate(std::vector<Candidate> &files, const std::filesystem::path &p) {
+    std::error_code ec;
+    auto sz = std::filesystem::file_size(p, ec);
+    files.push_back({p, priority(p), ec ? 0 : sz, !ec, path_utf8(p)});
+}
+void collect_candidates(const std::filesystem::path &root, const SearchOptions &options, std::vector<Candidate> &files,
+                        SearchStats &stats) {
+    const auto cache_root = native::cache_root();
+    auto cache_directory = [&](const std::filesystem::path &path) {
+        if (cache_root.empty()) return false;
+        const auto name = lower(path_utf8(path.filename()));
+        if (name != "dfa-xrefs-v1" && name != "dfa-members-v1") return false;
+        std::error_code ec;
+        return std::filesystem::equivalent(path, cache_root / name, ec);
+    };
+    using Directory = std::pair<std::filesystem::path, std::uint32_t>;
+    std::vector<Directory> pending{{root, 0}};
+    while (!pending.empty()) {
+        auto [dir, depth] = std::move(pending.back());
+        pending.pop_back();
+        auto descend = [&](const std::filesystem::path &path) {
+            if (options.recursive && depth < options.max_depth && !cache_directory(path))
+                pending.emplace_back(path, depth + 1);
+        };
+#ifdef _WIN32
+        WIN32_FIND_DATAW entry{};
+        struct FindHandle {
+            HANDLE value;
+            ~FindHandle() {
+                if (value != INVALID_HANDLE_VALUE) FindClose(value);
+            }
+        } handle{FindFirstFileExW((dir / L"*").c_str(), FindExInfoBasic, &entry, FindExSearchNameMatch, nullptr, 0)};
+        if (handle.value == INVALID_HANDLE_VALUE) {
+            if (GetLastError() != ERROR_FILE_NOT_FOUND) record_unreadable(stats, dir);
+            continue;
+        }
+        do {
+            const std::wstring_view name(entry.cFileName);
+            if (name == L"." || name == L".." || (entry.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT)) continue;
+            const auto path = dir / entry.cFileName;
+            if (entry.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)
+                descend(path);
+            else if (!(entry.dwFileAttributes & FILE_ATTRIBUTE_DEVICE)) {
+                const auto length = (std::uint64_t(entry.nFileSizeHigh) << 32) | entry.nFileSizeLow;
+                files.push_back({path, priority(path), length, true, path_utf8(path)});
+            }
+        } while (FindNextFileW(handle.value, &entry));
+        if (GetLastError() != ERROR_NO_MORE_FILES) record_unreadable(stats, dir);
+#else
+        std::error_code ec;
+        for (std::filesystem::directory_iterator it(dir, ec), end; it != end && !ec; it.increment(ec)) {
+            std::error_code status_error;
+            const auto status = it->symlink_status(status_error);
+            if (status_error)
+                record_unreadable(stats, it->path());
+            else if (std::filesystem::is_directory(status))
+                descend(it->path());
+            else if (std::filesystem::is_regular_file(status))
+                add_candidate(files, it->path());
+        }
+        if (ec) record_unreadable(stats, dir);
+#endif
+    }
+}
+
+struct Term {
+    search_detail::Pattern pattern;
+    std::string_view text, encoding;
+};
+
+class SearchPlan {
+  public:
+    std::vector<Term> terms;
+    std::size_t max_size = 0, prefix = 0;
+    bool matches_zeroes = false;
+    std::vector<std::uint8_t> shift;
+    std::unordered_map<unsigned, std::vector<std::size_t>> buckets;
+#if defined(DFA_SEARCH_TARGET_AVX2)
+    std::optional<search_detail::GramFilter> filter;
+#endif
+    bool ignore_case;
+    explicit SearchPlan(const SearchOptions &o) : ignore_case(o.ignore_case) {
+        std::unordered_set<std::string_view> seen;
+        auto add = [&](std::string_view word) {
+            if (word.empty() || !seen.insert(word).second)
+                return;
+            const bool ascii = std::all_of(word.begin(), word.end(), [](unsigned char c) { return c < 128; });
+            for (bool wide : {false, true}) {
+                search_detail::Pattern pattern(word, ignore_case, wide);
+                if (!pattern.size())
+                    continue;
+                matches_zeroes |= std::all_of(pattern.keys().begin(), pattern.keys().end(), [](auto c) { return c == 0; });
+                max_size = std::max(max_size, pattern.size());
+                terms.push_back({std::move(pattern), word, wide ? "utf16le" : ascii ? "ascii" : "utf8"});
+            }
+        };
+        add(o.needle);
+        for (const auto &text : o.extra_needles)
+            add(text);
+        if (terms.size() < 16)
+            return;
+        prefix = 16;
+        for (const auto &t : terms)
+            prefix = std::min(prefix, t.pattern.size());
+        if (prefix < 2)
+            return;
+        shift.assign(65536, static_cast<std::uint8_t>(prefix - 1));
+        // Wu-Manber two-byte shifts. A zero shift selects terms sharing this
+        // prefix suffix; only those need a full, encoding-aware comparison.
+        for (std::size_t id = 0; id < terms.size(); ++id) {
+            auto bytes = terms[id].pattern.keys();
+            for (std::size_t j = 1; j < prefix; ++j) {
+                const auto gram = (unsigned(bytes[j - 1]) << 8) | bytes[j];
+                shift[gram] = std::min(shift[gram], static_cast<std::uint8_t>(prefix - 1 - j));
+                if (j == prefix - 1)
+                    buckets[gram].push_back(id);
+            }
+        }
+#if defined(DFA_SEARCH_TARGET_AVX2)
+        if (search_detail::has_search_avx2() && buckets.size() <= 32) {
+            filter.emplace();
+            unsigned index = 0;
+            for (const auto &entry : buckets) {
+                const auto bit = static_cast<std::uint8_t>(1u << (index++ % 8));
+                auto mark = [&](unsigned byte, auto &low, auto &high) {
+                    low[byte & 15] |= bit;
+                    high[byte >> 4] |= bit;
+                    if (ignore_case && byte >= 'a' && byte <= 'z')
+                        high[(byte - 32) >> 4] |= bit;
+                };
+                mark(entry.first >> 8, filter->a_low, filter->a_high);
+                mark(entry.first & 255, filter->b_low, filter->b_high);
+            }
+        }
+#endif
+    }
+    unsigned key(std::uint8_t c) const { return ignore_case && c >= 'A' && c <= 'Z' ? c + 32u : c; }
+};
+
+struct FileSearch {
+    const std::filesystem::path &path;
+    const SearchOptions &options;
+    const SearchPlan &plan;
+    SearchStats &stats;
+    std::vector<std::size_t> next;
+    const std::filesystem::path &display_path;
+    const native::StoredMember *stored;
+    std::uint32_t member_crc;
+    std::string_view member_name;
+    std::string hit_prefix;
+    FileSearch(const std::filesystem::path &source, const std::filesystem::path &display, const SearchOptions &opt,
+               const SearchPlan &patterns, SearchStats &result, const native::StoredMember *view = nullptr,std::uint32_t crc=0,
+               std::string_view zip_name={})
+        : path(source), options(opt), plan(patterns), stats(result), next(patterns.terms.size()),
+          display_path(display), stored(view), member_crc(crc), member_name(zip_name) {}
+
+    // Merge the per-pattern matches in file order, including when a limit
+    // stops the search before a second pass over the block.
+    using Match = std::pair<std::size_t,std::size_t>;
+    std::vector<Match> pending{};
+
+    void hit(std::size_t k, std::span<const std::uint8_t> bytes, std::size_t base, std::size_t pos) {
+        const auto &term = plan.terms[k];
+        const auto label = [&](const char *en, const char *zh) { return options.chinese_labels ? zh : en; };
+        if (hit_prefix.empty()) {
+            const auto name=path_utf8(display_path);
+            if (options.json_lines) {
+                hit_prefix="{\"file\":\""+json_escape(name)+"\"";
+                if (options.zip_member)
+                    hit_prefix+=",\"zip_member\":"+std::to_string(*options.zip_member)+",\"zip_member_name\":\""+json_escape(member_name)+"\"";
+                hit_prefix+=",\"offset\":";
+            } else {
+                hit_prefix=label("[HIT] ","[命中] ")+name;
+                if (options.zip_member)
+                    hit_prefix+=label("  member=","  成员=")+std::to_string(*options.zip_member)+
+                                label("  name=\"","  名称=\"")+json_escape(member_name)+"\"";
+                hit_prefix+=label("  off=0x","  偏移=0x");
+            }
+        }
+        std::string multilingual;
+        const auto ctx=search_context(bytes,pos,term.pattern.size(),options.context,term.encoding,&multilingual);
+        if (options.json_lines) {
+            std::cout<<hit_prefix<<(base+pos)<<",\"encoding\":\""<<term.encoding<<"\",\"needle\":\""
+                     <<json_escape(term.text)<<"\",\"context\":\""<<json_escape(ctx)<<'"';
+            if (!multilingual.empty()) std::cout<<",\"text_context\":\""<<json_escape(multilingual)<<'"';
+            std::cout<<"}\n";
+        } else {
+            std::cout<<hit_prefix<<std::hex<<(base+pos)<<std::dec<<"  "<<term.encoding;
+            if (!options.extra_needles.empty()) std::cout<<label("  needle=\"","  搜索词=\"")<<json_escape(term.text)<<'"';
+            std::cout<<"  "<<(multilingual.empty()?ctx:multilingual)<<'\n';
+        }
+        ++stats.matches;
+        if (stats.matches == 1)
+            std::cout.flush();
+        stats.limit_reached = options.max_matches && stats.matches >= options.max_matches;
+        next[k] = base + pos + term.pattern.size();
+    }
+
+    static constexpr std::size_t block_size = 256 * 1024;
+
+    void window(std::span<const std::uint8_t> bytes, std::size_t base, std::size_t begin, std::size_t end) {
+        while (begin < end) {
+            const auto stop = begin + std::min(block_size, end - begin);
+            if (!plan.shift.empty()) {
+                if (bytes.size() - begin < plan.prefix)
+                    break;
+                const auto last = std::min(stop, bytes.size() - plan.prefix + 1);
+                const auto *tails = bytes.data() + plan.prefix - 2;
+                auto gram_at = [&](std::size_t pos) { return (plan.key(tails[pos]) << 8) | plan.key(tails[pos + 1]); };
+                auto verify = [&](std::size_t pos, unsigned gram) {
+                    for (auto k : plan.buckets.at(gram)) {
+                        const auto &pattern = plan.terms[k].pattern;
+                        if (base + pos >= next[k] && pattern.size() <= bytes.size() - pos &&
+                            pattern.matches(bytes.data() + pos)) {
+                            hit(k, bytes, base, pos);
+                            if (stats.limit_reached)
+                                return true;
+                        }
+                    }
+                    return false;
+                };
+                auto pos = begin;
+#if defined(DFA_SEARCH_TARGET_AVX2)
+                if (plan.filter) {
+                    while (auto mask = search_detail::avx2_gram_candidates(tails, pos, last, *plan.filter)) {
+                        if (std::popcount(mask) >= 8)
+                            break; // Dense candidates favor the scalar shift table for this block.
+                        while (mask) {
+                            const auto candidate = pos + std::countr_zero(mask);
+                            const auto gram = gram_at(candidate);
+                            if (!plan.shift[gram] && verify(candidate, gram))
+                                return;
+                            mask &= mask - 1;
+                        }
+                        pos += 32;
+                    }
+                }
+#endif
+                while (pos < last) {
+                    const auto gram = gram_at(pos);
+                    if (const auto jump = plan.shift[gram]) {
+                        pos += jump;
+                    } else {
+                        if (verify(pos, gram))
+                            return;
+                        ++pos;
+                    }
+                }
+            } else {
+                pending.clear();
+                auto find_next = [&](std::size_t k,std::size_t from) {
+                    const auto pos=plan.terms[k].pattern.find(bytes,from,stop);
+                    if (pos!=std::string::npos) pending.emplace_back(pos,k);
+                };
+                for (std::size_t k=0;k<plan.terms.size();++k)
+                    find_next(k,std::max(base+begin,next[k])-base);
+                const auto later=std::greater<Match>{};
+                std::make_heap(pending.begin(),pending.end(),later);
+                while (!pending.empty()) {
+                    std::pop_heap(pending.begin(),pending.end(),later);
+                    const auto [pos,k]=pending.back();
+                    pending.pop_back();
+                    hit(k,bytes,base,pos);
+                    if (stats.limit_reached) return;
+                    const auto previous=pending.size();
+                    find_next(k,pos+plan.terms[k].pattern.size());
+                    if (pending.size()!=previous) std::push_heap(pending.begin(),pending.end(),later);
+                }
+            }
+            begin = stop;
+        }
+    }
+
+    bool indexed(std::size_t length) {
+#ifdef _WIN32
+        const auto attrs=GetFileAttributesW(path.c_str());
+        if (attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_SPARSE_FILE))
+            return false; // Allocated extents already give a cheaper, exact filter.
+#endif
+        auto purpose = std::string("search-blocks-v1");
+        if (options.zip_member) purpose += ":zip:" + std::to_string(*options.zip_member) + ":" + std::to_string(member_crc);
+        search_detail::BlockIndex index(display_path, length, purpose);
+        if (!index.cacheable()) return false;
+        const bool loaded = index.load();
+        if (!loaded && !options.build_index) return false;
+        std::vector<search_detail::BlockMask> words;
+        for (const auto &term : plan.terms) {
+            const auto keys = term.pattern.keys();
+            words.push_back(search_detail::word_mask(keys.first(std::min(keys.size(), index.prefix))));
+        }
+        auto possible = [&](const auto &mask) {
+            return std::any_of(words.begin(), words.end(), [&](const auto &word) { return mask.includes(word); });
+        };
+        if (!loaded) {
+            search_detail::BlockMask combined;
+            const auto ahead = std::max(index.prefix - 1, plan.max_size - 1 + options.context);
+            const bool ok = read_windows(length, ahead, [&](auto bytes, std::size_t base, std::size_t first, std::size_t last) {
+                while (first < last) {
+                    const auto end = first + std::min(block_size, last-first);
+                    const auto overlap = std::min(index.prefix-1, bytes.size()-end);
+                    const auto mask = search_detail::file_block_mask(bytes.subspan(first, end-first+overlap), end-first);
+                    if (possible(mask)) window(bytes, base, first, end);
+                    if (stats.limit_reached) break;
+                    for (std::size_t j=0; j<combined.bits.size(); ++j)
+                        combined.bits[j] |= mask.bits[j];
+                    for (std::size_t j=0; j<combined.grams.size(); ++j)
+                        combined.grams[j] |= mask.grams[j];
+                    if ((base+end)%index.step == 0 || base+end == length) {
+                        index.append(combined, static_cast<std::uint32_t>(1+(base+end-1)/index.step));
+                        combined = {};
+                    }
+                    first = end;
+                }
+            });
+            if (ok && !stats.limit_reached) index.save();
+            return ok;
+        }
+        ByteRanges ranges;
+        std::size_t first = 0, selected = 0;
+        for (const auto &run : index.runs) {
+            const auto end = run.end == index.count ? length : std::size_t(run.end)*index.step;
+            if (possible(run.mask)) {
+                if (!ranges.empty() && ranges.back().second == first) ranges.back().second = end;
+                else ranges.emplace_back(first, end);
+                selected += end-first;
+            }
+            first = end;
+        }
+        if (selected > length - length/4) return false;
+        if (ranges.empty()) return true;
+        if (selected >= (8u<<20) && (stored || selected/ranges.size() >= (1u<<20)))
+            return read_windows(length, plan.max_size-1+options.context,
+                                [&](auto bytes, auto base, auto begin, auto end){ window(bytes, base, begin, end); }, &ranges);
+        if (stored) {
+            for (const auto &[lo,hi] : ranges) {
+                window(stored->bytes,0,lo,hi);
+                if (stats.limit_reached) break;
+            }
+            return true;
+        }
+        MappedFile source(path);
+        if (!source.valid() || source.size()!=length) return false;
+        for (const auto &[lo, hi] : ranges) {
+            window(source.bytes(), 0, lo, hi);
+            if (stats.limit_reached) break;
+        }
+        return true;
+    }
+
+    using ByteRanges = std::vector<std::pair<std::size_t,std::size_t>>;
+
+    bool run(std::optional<std::size_t> length) {
+        if (length && *length >= (8u<<20)) {
+            if (!indexed(*length) && !stream(*length)) return false;
+        } else if (stored) {
+            window(stored->bytes,0,0,stored->bytes.size());
+        } else {
+            MappedFile source(path);
+            if (!source.valid() || (length && *length!=source.size())) return false;
+            length=source.size();
+            window(source.bytes(),0,0,*length);
+        }
+        ++stats.files;
+        stats.bytes+=*length;
+        return true;
+    }
+
+    bool stream(std::size_t length) {
+        return read_windows(length, plan.max_size-1+options.context,
+                            [&](auto bytes, auto base, auto begin, auto end){ window(bytes, base, begin, end); });
+    }
+
+    // Keep just the suffix needed to verify a cross-window match and print
+    // both sides of its context. No overlap is read from disk twice.
+    template<class Visit>
+    bool read_windows(std::size_t length, std::size_t ahead, Visit visit, const ByteRanges *ranges = nullptr) {
+        auto buffered=[&](auto seek,auto read,std::size_t resume,const ByteRanges *selected_ranges) {
+            constexpr std::size_t step = 1024 * 1024;
+            std::vector<std::uint8_t> buffer(step + ahead + options.context);
+            auto scan_range = [&](std::size_t begin, std::size_t last) {
+                auto base = begin - std::min(begin, options.context);
+                if (begin && !seek(base))
+                    return false;
+                std::size_t kept = 0;
+                while (begin < last) {
+                    const auto end = begin + std::min(step, last - begin);
+                    const auto wanted = end - base + std::min(ahead, length - end);
+                    const auto missing = wanted - kept;
+                    if (missing && !read(buffer.data() + kept, missing))
+                        return false;
+                    visit(std::span<const std::uint8_t>(buffer.data(), wanted), base, begin - base, end - base);
+                    if (stats.limit_reached || end == last)
+                        break;
+                    const auto next_base = end - std::min(end, options.context);
+                    kept = wanted - (next_base - base);
+                    std::memmove(buffer.data(), buffer.data() + (next_base - base), kept);
+                    base = next_base;
+                    begin = end;
+                }
+                return true;
+            };
+            if (selected_ranges) {
+                for (const auto &[lo, hi] : *selected_ranges) {
+                    if (!scan_range(lo, hi)) return false;
+                    if (stats.limit_reached) break;
+                }
+                return true;
+            }
+            return scan_range(resume,length);
+        };
+        if (stored) {
+            std::size_t cursor=0;
+            auto seek=[&](std::size_t pos){cursor=pos;return true;};
+            auto read=[&](std::uint8_t *dest,std::size_t count){
+                if (!stored->read(cursor,{dest,count})) return false;
+                cursor+=count;
+                return true;
+            };
+            return buffered(seek,read,0,ranges);
+        }
+        std::size_t resume = 0;
+
+#ifdef _WIN32
+        if (!ranges && search_detail::exceeds_physical_memory(length) &&
+            search_detail::scan_large_disk_file<block_size>(path, length, ahead, options.context, resume,
+                                                            [&](auto bytes, auto origin, auto first, auto last) {
+                                                                visit(bytes, origin, first, last);
+                                                                return stats.limit_reached;
+                                                            }))
+            return true;
+        struct Reader {
+            HANDLE file;
+            ~Reader() {
+                if (file != INVALID_HANDLE_VALUE)
+                    CloseHandle(file);
+            }
+        } input{CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+                            OPEN_EXISTING, FILE_FLAG_SEQUENTIAL_SCAN, nullptr)};
+        BY_HANDLE_FILE_INFORMATION info{};
+        if (input.file == INVALID_HANDLE_VALUE || GetFileType(input.file) != FILE_TYPE_DISK ||
+            !GetFileInformationByHandle(input.file, &info) ||
+            ((std::uint64_t(info.nFileSizeHigh) << 32) | info.nFileSizeLow) != length)
+            return false;
+        auto seek = [&](std::size_t position) {
+            LARGE_INTEGER offset;
+            offset.QuadPart = static_cast<LONGLONG>(position);
+            return SetFilePointerEx(input.file, offset, nullptr, FILE_BEGIN) != FALSE;
+        };
+        auto read = [&](std::uint8_t *dest, std::size_t count) {
+            DWORD received = 0;
+            return count <= MAXDWORD &&
+                   ReadFile(input.file, dest, static_cast<DWORD>(count), &received, nullptr) && received == count;
+        };
+#else
+        std::ifstream input(path, std::ios::binary | std::ios::ate);
+        if (!input || input.tellg() != static_cast<std::streamoff>(length))
+            return false;
+        input.seekg(0);
+        auto seek = [&](std::size_t position) {
+            return static_cast<bool>(input.seekg(static_cast<std::streamoff>(position)));
+        };
+        auto read = [&](std::uint8_t *dest, std::size_t count) {
+            return static_cast<bool>(
+                input.read(reinterpret_cast<char *>(dest), static_cast<std::streamsize>(count)));
+        };
+#endif
+#ifdef _WIN32
+        if (!plan.matches_zeroes && (info.dwFileAttributes & FILE_ATTRIBUTE_SPARSE_FILE)) {
+            std::error_code ec;
+            const auto absolute = std::filesystem::absolute(path, ec);
+            if (!ec && GetDriveTypeW(absolute.root_path().c_str()) == DRIVE_FIXED) {
+                if (auto extents = search_detail::sparse_ranges(input.file, length, plan.max_size, block_size)) {
+                    if (!resume) return buffered(seek,read,0,&*extents);
+                    ByteRanges selected;
+                    for (const auto &[first,last] : *extents)
+                        if (last>resume) selected.emplace_back(std::max(first,resume),last);
+                    return buffered(seek,read,resume,&selected);
+                }
+            }
+        }
+#endif
+        return buffered(seek,read,resume,ranges);
+    }
+};
+}
+SearchStats search_tree_streaming(const std::filesystem::path&root,const SearchOptions&o){
+    SearchStats st;if(o.needle.empty())return st;std::vector<Candidate>files;std::error_code ec;
+    if(link_or_reparse(root))return st;
+    if (o.zip_member) {
+        const SearchPlan plan(o);
+        st.error=native::with_zip_member(root,*o.zip_member,o.zip_member_bytes,true,
+            [&](const auto &source,const native::StoredMember *view,std::uint32_t crc,std::string_view name) {
+                NativeAnswer result;
+                const auto length=view ? view->bytes.size() : std::filesystem::file_size(source,ec);
+                FileSearch scan(source,root,o,plan,st,view,crc,name);
+                if (ec || length>std::numeric_limits<std::size_t>::max() || !scan.run(static_cast<std::size_t>(length)))
+                    result.error="could not read the selected ZIP member";
+                return result;
+            }).error;
+        return st;
+    }
+    if(std::filesystem::is_regular_file(root,ec))add_candidate(files,root);
+    else if(std::filesystem::is_directory(root,ec)) collect_candidates(root,o,files,st);
+    std::sort(files.begin(),files.end(),[](const Candidate &a,const Candidate &b) {
+        if (a.rank!=b.rank) return a.rank<b.rank;
+        if (a.size_known!=b.size_known) return a.size_known;
+        if (a.size!=b.size) return a.size<b.size;
+        return a.order_key<b.order_key;
+    });
+    const SearchPlan plan(o);
+    for(const auto&f:files){
+        FileSearch scan(f.path, f.path, o, plan, st);
+        if ((f.size_known && f.size>std::numeric_limits<std::size_t>::max()) ||
+            !scan.run(f.size_known ? std::optional{static_cast<std::size_t>(f.size)} : std::nullopt))
+            record_unreadable(st,f.path);
+        if (st.limit_reached) break;
+    }
+    return st;
+}
+}

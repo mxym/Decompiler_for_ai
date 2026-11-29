@@ -1,0 +1,87 @@
+#include "search_disk_win.hpp"
+#include <fstream>
+#include <iostream>
+#include <stdexcept>
+#include <vector>
+
+namespace {
+constexpr std::size_t block = 256 * 1024, fixture_chunk = 1024 * 1024;
+
+void require(bool value, const char *why) {
+    if (!value)
+        throw std::runtime_error(why);
+}
+
+void check(const std::filesystem::path &path, const std::vector<std::uint8_t> &data, std::size_t ahead,
+           std::size_t context, bool early, bool locked) {
+    std::size_t checked = 0, resume = 0;
+    auto window = [&](std::span<const std::uint8_t> bytes, std::size_t base, std::size_t first, std::size_t last) {
+        require(base + first == checked && base + last <= data.size() && first <= last,
+                "discontinuous search interval");
+        require(base <= checked - std::min(checked, context), "missing left context");
+        require(bytes.size() - last >= std::min(ahead, data.size() - (base + last)), "missing lookahead");
+        require(base + bytes.size() <= data.size() && std::equal(bytes.begin(), bytes.end(), data.data() + base),
+                "read-ahead buffer contents differ from source");
+        checked = base + last;
+        return early && checked > 0;
+    };
+    const auto ok = dfa::search_detail::scan_large_disk_file<block>(path, data.size(), ahead, context, resume, window);
+    if (locked) {
+        require(!ok && resume == checked && resume > 0 && resume <= 5 * fixture_chunk,
+                "invalid restart position after I/O failure");
+    } else {
+        require(ok && (early ? checked > 0 && checked < data.size() : checked == data.size()), "incomplete traversal");
+    }
+}
+} // namespace
+
+int main(int argc, char **argv) {
+    try {
+        require(argc == 2, "expected test directory");
+        const auto path = std::filesystem::path(argv[1]) / "queue.bin";
+        std::filesystem::create_directories(path.parent_path());
+        std::vector<std::uint8_t> data(7 * fixture_chunk + 29);
+        std::uint32_t rng = 21;
+        for (auto &v : data) {
+            rng = rng * 1664525 + 1013904223;
+            v = static_cast<std::uint8_t>(rng >> 24);
+        }
+        {
+            std::ofstream out(path, std::ios::binary);
+            out.write(reinterpret_cast<const char *>(data.data()), static_cast<std::streamsize>(data.size()));
+            out.close();
+            require(bool(out), "could not write fixture");
+        }
+        const auto attributes = GetFileAttributesW(path.c_str());
+        require(attributes != INVALID_FILE_ATTRIBUTES, "could not inspect fixture");
+        const auto volume = std::filesystem::absolute(path).root_path();
+        if (GetDriveTypeW(volume.c_str()) != DRIVE_FIXED ||
+            (attributes & (FILE_ATTRIBUTE_COMPRESSED | FILE_ATTRIBUTE_ENCRYPTED | FILE_ATTRIBUTE_SPARSE_FILE |
+                           FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_OFFLINE))) {
+            std::cout << "SKIP: fixture requires a local fixed volume with ordinary files\n";
+            return 0;
+        }
+        check(path, data, 51, 48, false, false);
+        check(path, data, fixture_chunk, fixture_chunk, false, false);
+        check(path, data, 23, 12, true, false);
+
+        const auto handle =
+            CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+                        OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+        require(handle != INVALID_HANDLE_VALUE, "could not open fixture for locking");
+        OVERLAPPED range{};
+        range.Offset = 5 * fixture_chunk;
+        require(LockFileEx(handle, LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY, 0, fixture_chunk, 0, &range) != FALSE,
+                "lock failed");
+        check(path, data, 51, 48, false, true);
+        CloseHandle(handle);
+        data.resize(3 * fixture_chunk);
+        std::filesystem::resize_file(path, data.size());
+        check(path, data, 0, 0, false, false);
+        std::cout << "PASS\n";
+        return 0;
+    } catch (const std::exception &e) {
+        std::cerr << e.what() << '\n';
+        return 1;
+    }
+}

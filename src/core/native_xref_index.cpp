@@ -1,0 +1,675 @@
+#include "native_xref_index.hpp"
+#include "native_cache.hpp"
+#include <algorithm>
+#include <array>
+#include <bit>
+#include <cstring>
+#include <utility>
+
+namespace dfa::native::xref {
+namespace {
+constexpr std::array labels{"call", "jump", "branch", "address", "memory", "indirect-call", "indirect-jump"};
+std::uint32_t read32(const std::uint8_t *p) {
+    std::uint32_t value;
+    std::memcpy(&value, p, sizeof(value));
+    return value;
+}
+
+void describe(NativeAnswer &result, const Stats &s) {
+    result.partial_xref = s.stop != Complete || s.issues || s.stops || !s.table_rows || s.rows < s.table_rows ||
+                          s.unresolved_calls || s.unresolved_jumps;
+    result.scope = "reachable code only; " + std::to_string(s.instructions) + " instructions; " +
+                   std::to_string(s.edges) + " refs; .pdata rows " + std::to_string(s.rows) + "/" +
+                   std::to_string(s.table_rows);
+    if (s.exports) result.scope += "; exports=" + std::to_string(s.exports);
+    if (s.tls) result.scope += "; TLS callbacks=" + std::to_string(s.tls);
+    if (s.guard) result.scope += "; CFG targets=" + std::to_string(s.guard);
+    if (!s.table_rows) result.scope += "; no .pdata roots";
+    if (s.unresolved_calls) result.scope += "; unresolved calls=" + std::to_string(s.unresolved_calls);
+    if (s.unresolved_jumps) result.scope += "; unresolved jumps=" + std::to_string(s.unresolved_jumps);
+    if (s.stops) result.scope += "; decode stops=" + std::to_string(s.stops);
+    if (s.stop == BitmapIO) result.scope += "; partial: temporary bitmap I/O failed";
+    if (s.stop == EdgeIO) result.scope += "; partial: temporary reference I/O failed";
+    if (s.rows < s.table_rows && s.stop == Complete)
+        result.scope += "; partial: truncated .pdata";
+    if (s.issues & BadEntry) result.scope += "; invalid entry";
+    if (s.issues & BadPdata) result.scope += "; invalid .pdata";
+    if (s.issues & BadExports) result.scope += "; incomplete exports";
+    if (s.issues & BadTls) result.scope += "; incomplete TLS";
+    if (s.issues & BadGuard) result.scope += "; incomplete CFG";
+    if (s.issues & UnmappedFlow) result.scope += "; unmapped control flow";
+}
+
+// Each block can be read on its own. Within a bucket the target delta is at
+// most 65535, leaving room to encode its kind in the low bits of a varint.
+constexpr std::string_view magic = "ARXREF05";
+constexpr std::size_t index_header_size = 60, slot = 16, group = 256;
+using Bytes = std::vector<std::uint8_t>;
+void put32(std::uint8_t *out, std::uint32_t n) {
+    for (unsigned i = 0; i < 4; ++i)
+        out[i] = static_cast<std::uint8_t>(n >> (8 * i));
+}
+void varint(std::uint8_t *&out, std::uint32_t n) {
+    while (n >= 128) {
+        *out++ = static_cast<std::uint8_t>(n | 128);
+        n >>= 7;
+    }
+    *out++ = static_cast<std::uint8_t>(n);
+}
+bool take(std::span<const std::uint8_t> data, std::size_t &pos, std::uint32_t &value) {
+    value = 0;
+    for (unsigned shift = 0; shift <= 28 && pos < data.size(); shift += 7) {
+        const auto byte = data[pos++];
+        if (shift == 28 && byte > 15)
+            return false;
+        value |= std::uint32_t(byte & 127) << shift;
+        if (byte < 128)
+            return true;
+    }
+    return false;
+}
+constexpr std::uint64_t source_mask = (UINT64_C(1) << 35) - 1;
+template<std::size_t Digits>
+void radix(Bucket &bucket, Bucket &scratch, std::array<std::array<std::uint32_t, 256>, Digits> &counts,
+           unsigned first_bit) {
+    scratch.resize(bucket.size());
+    auto *src = bucket.data(), *dst = scratch.data();
+    for (unsigned digit = 0; digit < Digits; ++digit) {
+        auto &bins = counts[digit];
+        const auto shift = first_bit + digit * 8;
+        if (bins[(src[0] >> shift) & 255] == bucket.size()) continue;
+        std::uint32_t prefix = 0;
+        for (auto &n : bins) {
+            const auto count = n;
+            n = prefix;
+            prefix += count;
+        }
+        for (std::size_t i = 0; i < bucket.size(); ++i) {
+            const auto v = src[i];
+            dst[bins[(v >> shift) & 255]++] = v;
+        }
+        std::swap(src, dst);
+    }
+    if (src != bucket.data()) std::copy_n(src, bucket.size(), bucket.data());
+}
+
+void sort_bucket(Bucket &bucket, Bucket &scratch) {
+    if (bucket.size() < 768) {
+        std::sort(bucket.begin(), bucket.end());
+        return;
+    }
+    if (std::is_sorted(bucket.begin(), bucket.end())) return;
+    if (std::is_sorted(bucket.begin(), bucket.end(), [](auto a, auto b) {
+            return (a & source_mask) < (b & source_mask);
+        })) {
+        // A stable sort by the two target bytes preserves the already sorted
+        // source and kind, even when target addresses are fully scattered.
+        std::array<std::array<std::uint32_t, 256>, 2> counts{};
+        for (const auto v : bucket) {
+            ++counts[0][(v >> 35) & 255];
+            ++counts[1][(v >> 43) & 255];
+        }
+        radix(bucket, scratch, counts, 35);
+        return;
+    }
+    constexpr std::size_t max_radix_records = (16u << 20) / sizeof(std::uint64_t);
+    if (bucket.size() > max_radix_records) {
+        std::sort(bucket.begin(), bucket.end());
+        return;
+    }
+    std::array<std::array<std::uint32_t, 256>, 7> counts{};
+    for (const auto v : bucket)
+        for (unsigned digit = 0; digit < counts.size(); ++digit)
+            ++counts[digit][(v >> (digit * 8)) & 255];
+    radix(bucket, scratch, counts, 0);
+}
+// Generated stubs often have equally spaced source and target addresses.
+// Verify the entire block before storing the first source and its stride.
+constexpr std::uint32_t stride_flag = UINT32_C(1) << 31;
+constexpr std::uint32_t nibble_flag = UINT32_C(1) << 30;
+
+// Nearby instructions often reference nearby data with varying spacing.
+// One byte per pair of distances beats even two single-byte varints.
+bool pack_nibbles(std::span<const std::uint64_t> records, std::uint8_t *out) {
+    if (records.size() < 16) return false;
+    const auto first = records.front();
+    const auto kind = first & 7;
+    auto source = static_cast<std::uint32_t>(first >> 3);
+    auto target = first >> 35;
+    const auto last_source = static_cast<std::uint32_t>(records.back() >> 3);
+    const auto maximum = 15 * (records.size() - 1);
+    if ((records.back() >> 35) - target > maximum || last_source < source ||
+        last_source - source > maximum || (records.back() & 7) != kind) return false;
+    put32(out, source);
+    out += 4;
+    for (const auto record : records.subspan(1)) {
+        const auto next_target = record >> 35;
+        const auto next_source = static_cast<std::uint32_t>(record >> 3);
+        const auto dt = next_target - target;
+        const auto ds = next_source - source;
+        if (dt > 15 || ds > 15 || next_source < source || (record & 7) != kind) return false;
+        *out++ = static_cast<std::uint8_t>((dt << 4) | ds);
+        source = next_source;
+        target = next_target;
+    }
+    return true;
+}
+// Relative references to distant data can have interleaved sources while
+// their source-minus-target displacements stay close to one another.
+constexpr std::uint32_t bias_flag = UINT32_C(1) << 29;
+bool pack_bias(std::span<const std::uint64_t> records, std::uint8_t *out) {
+    if (records.size() < 16) return false;
+    const auto first = records.front(), last = records.back();
+    const auto kind = first & 7;
+    auto target = static_cast<std::uint32_t>(first >> 35);
+    if ((last >> 35) - target > 15 * (records.size() - 1) || (last & 7) != kind) return false;
+    const auto source = static_cast<std::uint32_t>(first >> 3);
+    const auto bias = source - target;
+    put32(out, source);
+    auto *distances = out + 4;
+    auto *targets = distances + records.size() - 1;
+    for (std::size_t i = 1; i < records.size(); ++i) {
+        const auto v = records[i];
+        const auto next = static_cast<std::uint32_t>(v >> 35);
+        const auto delta = next - target;
+        const auto distance = static_cast<std::uint32_t>(v >> 3) - next - bias;
+        // An unsigned range check implements [-128, 127] modulo 2^32.
+        if (delta > 15 || distance + 128 > 255 || (v & 7) != kind) return false;
+        distances[i - 1] = static_cast<std::uint8_t>(distance);
+        if (i & 1) targets[(i - 1) / 2] = static_cast<std::uint8_t>(delta);
+        else targets[(i - 1) / 2] |= static_cast<std::uint8_t>(delta << 4);
+        target = next;
+    }
+    return true;
+}
+bool strided(std::span<const std::uint64_t> records) {
+    if (records.size() < 16) return false;
+    const auto first = records.front(), delta = records[1] - first;
+    if (records[1] <= first || (delta & 7)) return false;
+    const auto source = static_cast<std::uint32_t>(first >> 3);
+    const auto source_step = static_cast<std::uint32_t>(records[1] >> 3) - source;
+    const auto steps = records.size() - 1;
+    if (std::uint64_t(source_step) * steps + source > UINT32_MAX ||
+        records.back() - first != delta * steps) return false;
+    for (std::size_t i = 2; i < steps; ++i)
+        if (records[i] != first + delta * i) return false;
+    return true;
+}
+
+void write_header(std::uint8_t *out, std::string_view signature, const Stats &s, std::uint32_t refs,
+                  std::uint32_t groups) {
+    std::memcpy(out, signature.data(), signature.size());
+    const std::array<std::uint32_t, 13> fields{s.instructions, s.stops, s.stop, refs, s.rows, s.table_rows, groups,
+        s.unresolved_calls, s.unresolved_jumps, s.issues, s.exports, s.tls, s.guard};
+    for (std::size_t i = 0; i < fields.size(); ++i) put32(out + 8 + i * 4, fields[i]);
+}
+
+Bytes encode(std::vector<Bucket> &buckets, const Stats &s, std::uint32_t count, std::size_t previous_bytes) {
+    std::size_t groups = 0;
+    for (const auto &bucket : buckets) groups += (bucket.size() + group - 1) / group;
+    const auto directory = index_header_size + groups * slot;
+    Bytes out;
+    if (previous_bytes) {
+        // Adjacent parts often have similar density. A little spare room
+        // avoids relocating a multi-megabyte buffer for a handful of bytes.
+        const auto estimate = std::uint64_t(previous_bytes) * count / run_edges;
+        out.reserve(std::max(directory, static_cast<std::size_t>(estimate + estimate / 64)));
+    } else out.reserve(directory + std::size_t(count) * 4);
+    out.resize(directory);
+    write_header(out.data(), magic, s, count, static_cast<std::uint32_t>(groups));
+    std::size_t written = 0;
+    Bucket scratch;
+    // Three bytes for the tagged 16-bit target delta, five for the source.
+    std::array<std::uint8_t, group * 8> encoded;
+    std::size_t row = index_header_size;
+    for (std::size_t id = 0; id < buckets.size(); ++id) {
+        auto &bucket = buckets[id];
+        if (bucket.empty()) continue;
+        // A whole target range may already be a single arithmetic progression.
+        // One proof covers sorting and every full or partial group in that range.
+        const bool regular_bucket = strided(bucket);
+        if (!regular_bucket) sort_bucket(bucket, scratch);
+        const auto base = static_cast<std::uint32_t>(id << bucket_shift);
+        auto target_of = [base](std::uint64_t v) { return base | static_cast<std::uint32_t>(v >> 35); };
+        for (std::size_t i = 0; i < bucket.size(); i += group) {
+            const auto end = std::min(i + group, bucket.size());
+            const auto start = written;
+            auto target = target_of(bucket[i]);
+            put32(out.data() + row, target);
+            std::uint32_t source = 0;
+            auto *write = encoded.data();
+            std::uint32_t format = 0;
+            const auto records = std::span<const std::uint64_t>(bucket).subspan(i, end - i);
+            if (records.size() >= 16 && (regular_bucket || strided(records))) {
+                const auto first_source = static_cast<std::uint32_t>(bucket[i] >> 3);
+                put32(write, first_source);
+                put32(write + 4, static_cast<std::uint32_t>(bucket[i + 1] >> 3) - first_source);
+                write += 8;
+                format = stride_flag | (static_cast<std::uint32_t>(bucket[i] & 7) << 16) |
+                         static_cast<std::uint32_t>(end - i);
+                target = target_of(bucket[end - 1]);
+            } else if (pack_nibbles(records, write)) {
+                write += 4 + records.size() - 1;
+                format = nibble_flag | (static_cast<std::uint32_t>(bucket[i] & 7) << 16) |
+                         static_cast<std::uint32_t>(records.size());
+                target = target_of(records.back());
+            } else if (pack_bias(records, write)) {
+                write += 4 + records.size() - 1 + records.size() / 2;
+                format = bias_flag | (static_cast<std::uint32_t>(records.front() & 7) << 16) |
+                         static_cast<std::uint32_t>(records.size());
+                target = target_of(records.back());
+            } else {
+                for (std::size_t j = i; j < end; ++j) {
+                    const auto record = bucket[j];
+                    const auto next = target_of(record);
+                    const auto from = static_cast<std::uint32_t>(record >> 3);
+                    const auto dt = next - target;
+                    varint(write, (dt << 3) | static_cast<std::uint32_t>(record & 7));
+                    if (j == i || dt) {
+                        // Zigzag the signed distance within the 32-bit RVA space.
+                        const auto delta = from - next;
+                        varint(write, (delta << 1) ^ (0u - (delta >> 31)));
+                    } else {
+                        varint(write, from - source);
+                    }
+                    target = next;
+                    source = from;
+                }
+            }
+            const auto n = static_cast<std::size_t>(write - encoded.data());
+            out.insert(out.end(), encoded.data(), write);
+            written += n;
+            put32(out.data() + row + 4, target);
+            put32(out.data() + row + 8, static_cast<std::uint32_t>(start));
+            put32(out.data() + row + 12, format ? format : static_cast<std::uint32_t>(n));
+            row += slot;
+        }
+        Bucket().swap(bucket);
+    }
+    return out;
+}
+
+
+constexpr std::string_view set_magic = "ARXSET01";
+constexpr std::size_t set_header_size = index_header_size + 4;
+struct BadIndex {};
+
+Stats read_stats(const std::uint8_t *p) {
+    const auto stop = read32(p + 16);
+    if (stop != Complete && stop != BitmapIO && stop != EdgeIO) throw BadIndex{};
+    return {read32(p + 8), read32(p + 12), read32(p + 20), read32(p + 24), read32(p + 28),
+            static_cast<Stop>(stop), read32(p + 36), read32(p + 40), read32(p + 44),
+            read32(p + 48), read32(p + 52), read32(p + 56)};
+}
+
+struct Block {
+    std::array<std::uint64_t, group> keys{};
+    std::uint64_t base = 0, stride = 0;
+    unsigned count = 0;
+    bool regular = false;
+
+    std::uint64_t at(unsigned i) const { return regular ? base + i * stride : keys[i]; }
+    unsigned lower(std::uint64_t value) const {
+        if (!regular) return static_cast<unsigned>(std::lower_bound(keys.begin(), keys.begin() + count, value) - keys.begin());
+        if (value <= base) return 0;
+        if (value > at(count - 1)) return count;
+        return static_cast<unsigned>(1 + (value - 1 - base) / stride);
+    }
+    void read(const std::uint8_t *row, std::span<const std::uint8_t> payload) {
+        const auto first = read32(row), last = read32(row + 4), off = read32(row + 8), format = read32(row + 12);
+        if (off > payload.size() || last < first || (first >> bucket_shift) != (last >> bucket_shift))
+            throw BadIndex{};
+        const auto block = payload.subspan(off);
+        const auto tag = [](std::uint32_t target, std::uint32_t source, unsigned kind) {
+            return (std::uint64_t(target & bucket_mask) << 35) | (std::uint64_t(source) << 3) | kind;
+        };
+        regular = (format & stride_flag) != 0;
+        if (regular || (format & nibble_flag)) {
+            count = format & 0xffff;
+            const auto kind = (format & ~(regular ? stride_flag : nibble_flag)) >> 16;
+            if (count < 16 || count > group || kind >= labels.size()) throw BadIndex{};
+            if (regular) {
+                if (block.size() < 8 || (last - first) % (count - 1)) throw BadIndex{};
+                const auto source = read32(block.data()), step = read32(block.data() + 4);
+                if (std::uint64_t(step) * (count - 1) + source > UINT32_MAX) throw BadIndex{};
+                base = tag(first, source, kind);
+                stride = (std::uint64_t((last - first) / (count - 1)) << 35) | (std::uint64_t(step) << 3);
+                return;
+            }
+            if (block.size() < count + 3) throw BadIndex{};
+            auto source = read32(block.data()), target = first;
+            keys[0] = tag(target, source, kind);
+            for (unsigned i = 1; i < count; ++i) {
+                const unsigned delta = block[3 + i], dt = delta >> 4, ds = delta & 15;
+                if (dt > last - target || ds > UINT32_MAX - source) throw BadIndex{};
+                target += dt;
+                source += ds;
+                keys[i] = tag(target, source, kind);
+            }
+            if (target != last) throw BadIndex{};
+            return;
+        }
+        if (format & bias_flag) {
+            count = format & 0xffff;
+            const auto kind = (format & ~bias_flag) >> 16;
+            if (count < 16 || count > group || kind >= labels.size() || block.size() < 3 + count + count / 2)
+                throw BadIndex{};
+            auto target = first;
+            const auto source = read32(block.data()), bias = source - target;
+            keys[0] = tag(target, source, kind);
+            const auto *distances = block.data() + 4, *targets = distances + count - 1;
+            for (unsigned i = 1; i < count; ++i) {
+                const unsigned packed = targets[(i - 1) / 2];
+                const auto dt = (i & 1) ? (packed & 15) : (packed >> 4);
+                if (dt > last - target) throw BadIndex{};
+                target += dt;
+                const auto distance = std::int32_t(distances[i - 1] ^ 128) - 128;
+                keys[i] = tag(target, target + bias + static_cast<std::uint32_t>(distance), kind);
+                if (keys[i] < keys[i - 1]) throw BadIndex{};
+            }
+            if (target != last) throw BadIndex{};
+            return;
+        }
+        if (!format || format > group * 8 || format > block.size()) throw BadIndex{};
+        const auto bytes = block.first(format);
+        std::uint32_t target = first, source = 0;
+        count = 0;
+        for (std::size_t pos = 0; pos < bytes.size();) {
+            std::uint32_t token, ds;
+            if (count == group || !take(bytes, pos, token) || !take(bytes, pos, ds)) throw BadIndex{};
+            const auto dt = token >> 3, kind = token & 7;
+            if (kind >= labels.size() || dt > last - target || (!count && dt)) throw BadIndex{};
+            target += dt;
+            if (!count || dt) source = target + ((ds >> 1) ^ (0u - (ds & 1)));
+            else {
+                if (ds > UINT32_MAX - source) throw BadIndex{};
+                source += ds;
+            }
+            const auto key = tag(target, source, kind);
+            if (count && key < keys[count - 1]) throw BadIndex{};
+            keys[count++] = key;
+        }
+        if (target != last) throw BadIndex{};
+    }
+};
+
+// Within a run all interior groups for a single target have exactly 256 rows.
+// Only the two boundary groups need decoding to count matches or jump to a rank.
+class Hits {
+public:
+    std::uint64_t first_key = 0, last_key = 0;
+    std::uint32_t count = 0;
+
+    void open(std::span<const std::uint8_t> data, std::uint32_t wanted) {
+        if (data.size() < index_header_size || std::memcmp(data.data(), magic.data(), magic.size())) throw BadIndex{};
+        const auto groups = read32(data.data() + 32);
+        if (groups > (data.size() - index_header_size) / slot) throw BadIndex{};
+        rows_ = data.data() + index_header_size;
+        payload_ = data.subspan(index_header_size + groups * slot);
+        if (!groups || wanted < read32(rows_) || wanted > read32(row(groups - 1) + 4)) return;
+        std::uint32_t lo = 0, hi = groups;
+        while (lo < hi) {
+            const auto mid = lo + (hi - lo) / 2;
+            if (read32(row(mid) + 4) < wanted) lo = mid + 1;
+            else hi = mid;
+        }
+        if (lo == groups || read32(row(lo)) > wanted) return;
+        first_row_ = lo;
+        auto end_row = lo;
+        if (lo + 1 < groups && read32(row(lo + 1)) <= wanted) {
+            hi = groups - 1;
+            while (lo < hi) {
+                const auto mid = lo + (hi - lo + 1) / 2;
+                if (read32(row(mid)) <= wanted) lo = mid;
+                else hi = mid - 1;
+            }
+            end_row = lo;
+        }
+        wanted_ = std::uint64_t(wanted & bucket_mask) << 35;
+        load(first_row_);
+        begin_ = block_.lower(wanted_);
+        if (begin_ == block_.count || (block_.at(begin_) & ~source_mask) != wanted_) return;
+        first_key = block_.at(begin_) & source_mask;
+        if (first_row_ != end_row && block_.count != group) throw BadIndex{};
+        load(end_row);
+        const auto end = block_.lower(wanted_ + source_mask + 1);
+        if (!end || (block_.at(end - 1) & ~source_mask) != wanted_) throw BadIndex{};
+        last_key = block_.at(end - 1) & source_mask;
+        const auto extent = std::uint64_t(end_row - first_row_) * group + end - begin_;
+        if (extent > run_edges || last_key < first_key) throw BadIndex{};
+        count = static_cast<std::uint32_t>(extent);
+    }
+    std::uint64_t at(std::uint32_t i) {
+        const auto ordinal = begin_ + i;
+        load(first_row_ + ordinal / group);
+        const auto offset = static_cast<unsigned>(ordinal % group);
+        if (offset >= block_.count) throw BadIndex{};
+        const auto key = block_.at(offset);
+        if ((key & ~source_mask) != wanted_) throw BadIndex{};
+        return key & source_mask;
+    }
+    std::uint32_t below(std::uint64_t key) {
+        if (key <= first_key) return 0;
+        if (key > last_key) return count;
+        std::uint32_t lo = 0, hi = count;
+        while (lo < hi) {
+            const auto mid = lo + (hi - lo) / 2;
+            if (at(mid) < key) lo = mid + 1;
+            else hi = mid;
+        }
+        return lo;
+    }
+
+private:
+    const std::uint8_t *rows_ = nullptr;
+    std::span<const std::uint8_t> payload_;
+    std::uint64_t wanted_ = 0;
+    std::uint32_t first_row_ = 0, cached_ = UINT32_MAX, begin_ = 0;
+    Block block_;
+    const std::uint8_t *row(std::size_t i) const { return rows_ + i * slot; }
+    void load(std::uint32_t i) {
+        if (i != cached_) {
+            block_.read(row(i), payload_);
+            cached_ = i;
+        }
+    }
+};
+
+void emit(NativeAnswer &out, std::uint64_t key) {
+    out.lines.push_back({static_cast<std::uint32_t>(key >> 3), labels[key & 7]});
+}
+
+void merge_hits(std::span<Hits *> spans, std::uint64_t skip, std::uint32_t take_count, NativeAnswer &out) {
+    if (!take_count) return;
+    if (spans.size() == 1) {
+        for (std::uint32_t i = 0; i < take_count; ++i) emit(out, spans[0]->at(static_cast<std::uint32_t>(skip) + i));
+        return;
+    }
+    struct Head { std::uint64_t key; Hits *hits; std::uint32_t ordinal; };
+    const auto later = [](const Head &a, const Head &b) { return a.key > b.key; };
+    std::uint64_t pivot = 0;
+    // Independently traversed paths can interleave in source order. Seek by
+    // total rank across runs before merging a deep page of a popular target.
+    std::uint32_t largest = 0;
+    for (const auto *s : spans) largest = std::max(largest, s->count);
+    // Walking a few consecutive blocks is cheaper than probing blocks across
+    // every run. Scale the crossover with the depth of a run's group directory.
+    const auto scan_limit = group * (1 + std::bit_width(static_cast<std::size_t>(largest) / group));
+    if (skip >= scan_limit) {
+        auto lo = spans.front()->first_key, hi = lo;
+        for (const auto *s : spans) hi = std::max(hi, s->last_key);
+        while (lo < hi) {
+            const auto mid = lo + (hi - lo) / 2;
+            std::uint64_t below = 0;
+            for (auto *s : spans) below += s->below(mid + 1);
+            if (below <= skip) lo = mid + 1;
+            else hi = mid;
+        }
+        pivot = lo;
+    }
+    std::vector<Head> heap;
+    heap.reserve(spans.size());
+    for (auto *s : spans) {
+        const auto pos = s->below(pivot);
+        skip -= pos;
+        if (pos < s->count) heap.push_back({s->at(pos), s, pos});
+    }
+    std::make_heap(heap.begin(), heap.end(), later);
+    while (take_count) {
+        if (heap.empty()) throw BadIndex{};
+        std::pop_heap(heap.begin(), heap.end(), later);
+        auto &head = heap.back();
+        if (skip) --skip;
+        else {
+            emit(out, head.key);
+            if (!--take_count) break;
+        }
+        if (++head.ordinal == head.hits->count) heap.pop_back();
+        else {
+            head.key = head.hits->at(head.ordinal);
+            std::push_heap(heap.begin(), heap.end(), later);
+        }
+    }
+}
+using View = std::span<const std::uint8_t>;
+
+NativeAnswer lookup(const Stats &stats, std::span<const View> parts, std::uint32_t wanted, std::uint32_t limit,
+                    std::uint32_t skip) {
+    NativeAnswer answer;
+    describe(answer, stats);
+    if (parts.size() == 1) {
+        Hits hits;
+        hits.open(parts.front(), wanted);
+        if (skip < hits.count) {
+            const auto take_count = std::min(limit, hits.count - skip);
+            for (std::uint32_t i = 0; i < take_count; ++i) emit(answer, hits.at(skip + i));
+            answer.limited = take_count < hits.count - skip;
+        }
+        return answer;
+    }
+
+    std::vector<Hits> matches;
+    std::uint64_t total = 0;
+    for (const auto part : parts) {
+        auto &hits = matches.emplace_back();
+        hits.open(part, wanted);
+        if (hits.count) total += hits.count;
+        else matches.pop_back();
+    }
+    if (skip >= total) return answer;
+    answer.limited = total - skip > limit;
+    if (!limit) return answer;
+    std::vector<Hits *> order;
+    order.reserve(matches.size());
+    for (auto &s : matches) order.push_back(&s);
+    std::sort(order.begin(), order.end(), [](const Hits *a, const Hits *b) { return a->first_key < b->first_key; });
+    for (std::size_t i = 0; i < order.size() && answer.lines.size() < limit;) {
+        auto end = i + 1;
+        auto high = order[i]->last_key;
+        std::uint64_t count = order[i]->count;
+        while (end < order.size() && order[end]->first_key <= high) {
+            high = std::max(high, order[end]->last_key);
+            count += order[end++]->count;
+        }
+        if (skip >= count) skip -= static_cast<std::uint32_t>(count);
+        else {
+            const auto take_count = std::min<std::uint64_t>(count - skip, limit - answer.lines.size());
+            merge_hits(std::span(order).subspan(i, end - i), skip, static_cast<std::uint32_t>(take_count), answer);
+            skip = 0;
+        }
+        i = end;
+    }
+    return answer;
+}
+} // namespace
+
+bool EncodedIndex::flush(std::vector<Bucket> &buckets, std::uint32_t count, bool final) {
+    auto bytes = encode(buckets, stats, count, parts_.empty() ? 0 : parts_.back().bytes().size());
+    auto &part = parts_.emplace_back();
+    // Keep common inputs entirely in memory until atomic publication. Beyond
+    // the budget, only the current raw run and one encoding buffer are needed.
+    constexpr std::size_t resident_limit = 128u << 20;
+    const auto room = resident_limit - std::min(resident_limit, resident_);
+    const bool spill = !final && bytes.size() > room;
+    if (spill && part.mapping.store(bytes)) return true;
+    const auto spare = bytes.capacity() - bytes.size();
+    const bool over_budget = !final && bytes.capacity() > room;
+    const bool oversized = spare > (64u << 10) && (spare > bytes.size() || (!final && spare > bytes.size() / 8));
+    if (spare && (oversized || over_budget)) bytes.shrink_to_fit();
+    resident_ += bytes.capacity();
+    part.memory = std::move(bytes);
+    return !spill;
+}
+
+NativeAnswer EncodedIndex::find(std::uint32_t target, std::uint32_t limit, std::uint32_t skip) const {
+    if (parts_.size() == 1) {
+        const auto view = parts_.front().bytes();
+        return lookup(stats, {&view, 1}, target, limit, skip);
+    }
+    std::vector<View> views;
+    views.reserve(parts_.size());
+    for (const auto &part : parts_) views.push_back(part.bytes());
+    return lookup(stats, views, target, limit, skip);
+}
+
+bool EncodedIndex::save(const std::filesystem::path &path) const {
+    const bool single = parts_.size() == 1;
+    const auto directory = single ? 0 : set_header_size + parts_.size() * sizeof(std::uint32_t);
+    std::size_t size = directory;
+    for (const auto &part : parts_) {
+        if (size > xref_file_limit || part.bytes().size() > xref_file_limit - size) return false;
+        size += part.bytes().size();
+    }
+    return save_cache_stream(path, xref_file_limit, [&](std::ostream &out) {
+        if (!single) {
+            Bytes head(directory);
+            write_header(head.data(), set_magic, stats, static_cast<std::uint32_t>(stats.edges),
+                         static_cast<std::uint32_t>(parts_.size()));
+            put32(head.data() + index_header_size, static_cast<std::uint32_t>(stats.edges >> 32));
+            for (std::size_t i = 0; i < parts_.size(); ++i)
+                put32(head.data() + set_header_size + i * 4, static_cast<std::uint32_t>(parts_[i].bytes().size()));
+            out.write(reinterpret_cast<const char *>(head.data()), static_cast<std::streamsize>(head.size()));
+        }
+        for (const auto &part : parts_) {
+            const auto view = part.bytes();
+            out.write(reinterpret_cast<const char *>(view.data()), static_cast<std::streamsize>(view.size()));
+            if (!out) return false;
+        }
+        return true;
+    });
+}
+
+std::optional<NativeAnswer> EncodedIndex::from_disk(View data, std::uint32_t target,
+                                                     std::uint32_t limit, std::uint32_t skip) {
+    if (data.size() < index_header_size || data.size() > xref_file_limit) return {};
+    try {
+        auto stats = read_stats(data.data());
+        if (!std::memcmp(data.data(), magic.data(), magic.size())) {
+            if (stats.edges > run_edges) return {};
+            return lookup(stats, {&data, 1}, target, limit, skip);
+        }
+        if (std::memcmp(data.data(), set_magic.data(), set_magic.size()) || data.size() < set_header_size) return {};
+        stats.edges |= std::uint64_t(read32(data.data() + index_header_size)) << 32;
+        const auto n = read32(data.data() + 32);
+        if (n < 2 || !stats.edges || (stats.edges - 1) / run_edges + 1 != n ||
+            n > (data.size() - set_header_size) / (index_header_size + 4)) return {};
+        const auto *sizes = data.data() + set_header_size;
+        auto tail = data.subspan(set_header_size + std::size_t(n) * 4);
+        std::vector<View> parts;
+        parts.reserve(n);
+        auto remaining = stats.edges;
+        for (std::uint32_t i = 0; i < n; ++i) {
+            const auto len = read32(sizes + std::size_t(i) * 4);
+            const auto count = std::min<std::uint64_t>(run_edges, remaining);
+            if (len < index_header_size || len > tail.size() || read32(tail.data() + 20) != count) return {};
+            parts.push_back(tail.first(len));
+            tail = tail.subspan(len);
+            remaining -= count;
+        }
+        if (!tail.empty()) return {};
+        return lookup(stats, parts, target, limit, skip);
+    } catch (const BadIndex &) {
+        return {};
+    }
+}
+} // namespace dfa::native::xref

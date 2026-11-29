@@ -1,0 +1,105 @@
+cmake_minimum_required(VERSION 3.20)
+project(Decompiler_for_AI VERSION 0.1.0 LANGUAGES C CXX)
+if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR AND NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
+    set(CMAKE_BUILD_TYPE Release CACHE STRING "Build type" FORCE)
+endif()
+set(CMAKE_CXX_STANDARD 20)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_CXX_EXTENSIONS OFF)
+if(MSVC)
+    if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR AND NOT DEFINED CMAKE_MSVC_RUNTIME_LIBRARY)
+        set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+    endif()
+    add_compile_options(/utf-8)
+endif()
+if(WIN32)
+    add_compile_definitions(NOMINMAX WIN32_LEAN_AND_MEAN)
+endif()
+
+add_library(dfa_vendors STATIC
+    third_party/zydis/Zydis.c
+    third_party/miniz/miniz.c
+    third_party/miniz/miniz_tdef.c
+    third_party/miniz/miniz_tinfl.c
+    third_party/miniz/miniz_zip.c
+    src/core/zip_crc.cpp)
+set_source_files_properties(third_party/miniz/miniz.c PROPERTIES COMPILE_DEFINITIONS USE_EXTERNAL_MZCRC)
+target_compile_definitions(dfa_vendors PUBLIC ZYDIS_STATIC_BUILD=1 ZYAN_STATIC_BUILD=1)
+target_include_directories(dfa_vendors SYSTEM PUBLIC third_party/zydis third_party/miniz)
+
+add_library(dfa_core STATIC
+    src/core/container_ingress.cpp
+    src/core/mapped_file.cpp
+    src/core/native_cache.cpp
+    src/core/native_decompile.cpp
+    src/core/native_function.cpp
+    src/core/native_import.cpp
+    src/core/native_leaf.cpp
+    src/core/native_local.cpp
+    src/core/native_member.cpp
+    src/core/native_query.cpp
+    src/core/native_refs.cpp
+    src/core/native_xref_index.cpp
+    src/core/native_xref_scratch.cpp
+    src/core/native_xref_visited.cpp
+    src/core/pe_layout.cpp
+    src/core/preflight.cpp
+    src/core/v8_code_cache.cpp
+    src/core/search.cpp
+    src/core/search_avx2.cpp
+    src/core/sha256.cpp
+    src/core/zip_directory.cpp
+    src/core/zip_name.cpp
+)
+add_library(dfa::core ALIAS dfa_core)
+target_include_directories(dfa_core PUBLIC include PRIVATE src/core)
+target_link_libraries(dfa_core PRIVATE dfa_vendors)
+target_compile_features(dfa_core PUBLIC cxx_std_20)
+if(MSVC AND CMAKE_CXX_COMPILER_ARCHITECTURE_ID STREQUAL "x64")
+    set_source_files_properties(src/core/search_avx2.cpp PROPERTIES COMPILE_OPTIONS /arch:AVX2)
+endif()
+
+add_executable(dfa src/main.cpp src/archive_cli.cpp src/header_cli.cpp)
+target_link_libraries(dfa PRIVATE dfa_core)
+target_compile_definitions(dfa PRIVATE DFA_VERSION="${PROJECT_VERSION}")
+if(WIN32)
+    target_link_libraries(dfa PRIVATE shell32)
+endif()
+if(MINGW)
+    target_link_options(dfa PRIVATE -static)
+endif()
+
+if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
+    include(CTest)
+endif()
+if(BUILD_TESTING AND CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
+    add_executable(dfa_xref_unit tests/native_xref_step_unit.cpp tests/native_xref_visited_unit.cpp)
+    target_include_directories(dfa_xref_unit PRIVATE src/core)
+    target_link_libraries(dfa_xref_unit PRIVATE dfa_core dfa_vendors)
+    if(MINGW)
+        target_link_options(dfa_xref_unit PRIVATE -static)
+    endif()
+    add_test(NAME xref_unit COMMAND dfa_xref_unit)
+    if(WIN32)
+        add_executable(dfa_search_disk_unit tests/search_disk_unit.cpp)
+        target_include_directories(dfa_search_disk_unit PRIVATE src/core)
+        if(MINGW)
+            target_link_options(dfa_search_disk_unit PRIVATE -static)
+        endif()
+        add_test(NAME search_disk_unit COMMAND dfa_search_disk_unit test-search-io)
+    endif()
+    find_package(Python3 3.10 QUIET COMPONENTS Interpreter)
+    if(Python3_Interpreter_FOUND)
+        foreach(suite native_query search_ranges zip_list standalone)
+            add_test(NAME ${suite} COMMAND "${Python3_EXECUTABLE}" -B -X utf8
+                     "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_${suite}.py" $<TARGET_FILE:dfa>)
+        endforeach()
+    endif()
+endif()
+if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
+    include(GNUInstallDirs)
+    install(TARGETS dfa RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
+    install(FILES README.md LICENSE NOTICE THIRD_PARTY_NOTICES.md DESTINATION ${CMAKE_INSTALL_DATADIR}/dfa)
+    install(FILES docs/CLI.md DESTINATION ${CMAKE_INSTALL_DATADIR}/dfa/docs)
+    install(DIRECTORY LICENSES DESTINATION ${CMAKE_INSTALL_DATADIR}/dfa)
+endif()

@@ -1,0 +1,436 @@
+"""Static queries over known PE64 bytes. The test never executes the fixture."""
+import ast
+import json
+import operator
+import os
+from pathlib import Path
+import random
+import struct
+import subprocess
+import sys
+import tempfile
+import zipfile
+
+from native_xref_cases import check_xref_cases
+
+
+def image():
+    data = bytearray(0x600)
+    data[:2] = b"MZ"
+    struct.pack_into("<I", data, 0x3c, 0x80)
+    data[0x80:0x84] = b"PE\0\0"
+    struct.pack_into("<HH", data, 0x84, 0x8664, 2)
+    struct.pack_into("<HH", data, 0x94, 240, 0x22)
+    opt = 0x98
+    struct.pack_into("<H", data, opt, 0x20b)
+    struct.pack_into("<I", data, opt+16, 0x1000)
+    struct.pack_into("<Q", data, opt+24, 0x140000000)
+    struct.pack_into("<II", data, opt+32, 0x1000, 0x200)
+    struct.pack_into("<II", data, opt+56, 0x3000, 0x200)
+    struct.pack_into("<H", data, opt+68, 3)
+    struct.pack_into("<I", data, opt+108, 16)
+    for i, (name, rva, raw, flags) in enumerate(((b".text", 0x1000, 0x200, 0x60000020),
+                                                  (b".rdata", 0x2000, 0x400, 0x40000040))):
+        sh = opt+240+40*i
+        data[sh:sh+len(name)] = name
+        struct.pack_into("<IIII", data, sh+8, 0x100, rva, 0x200, raw)
+        struct.pack_into("<I", data, sh+36, flags)
+    # call 1020; lea rdx,[rip+... -> 2000]; ret
+    data[0x200:0x20d] = bytes.fromhex("e8 1b000000 48 8d 15 f40f0000 c3")
+    data[0x220:0x224] = bytes.fromhex("8d 41 07 c3")  # return a1 + 7
+    data[0x230:0x235] = bytes.fromhex("e9 ebffffff")  # unreferenced jmp to 1020
+    # mov eax,3; mov edx,eax; test edx,edx; js +1; ret; ret
+    data[0x240:0x24d] = bytes.fromhex("b8 03000000 89c2 85d2 7801 c3 c3")
+    data[0x400:0x406] = b"hello\0"
+    return data
+
+
+def eval_u32(node, arg):
+    """Evaluate only the integer expression grammar emitted for our arithmetic fixtures."""
+    if isinstance(node, ast.Name) and node.id == "arg1":
+        return arg
+    if isinstance(node, ast.Constant) and type(node.value) is int:
+        return node.value
+    if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "u32":
+        assert len(node.args) == 1 and not node.keywords
+        return eval_u32(node.args[0], arg) & 0xffffffff
+    if isinstance(node, ast.BinOp):
+        ops = {ast.Add: operator.add, ast.Sub: operator.sub, ast.BitXor: operator.xor, ast.Mult: operator.mul}
+        return ops[type(node.op)](eval_u32(node.left, arg), eval_u32(node.right, arg))
+    raise AssertionError(ast.dump(node))
+
+
+
+def check_inline_assembly_scope(exe, directory):
+    path = Path(directory) / "rotate.exe"
+    data = image()
+    # Return the rotated first argument. Saving and restoring four registers
+    # in the second copy makes the automatic view choose compact pseudo-C.
+    body = bytes.fromhex("89 c8 d1 c0 c3")
+    data[0x233:0x233+len(body)] = body
+    framed = bytes.fromhex("53 55 56 57") + body[:-1] + bytes.fromhex("5f 5e 5d 5b c3")
+    data[0x200:0x200+len(framed)] = framed
+    path.write_bytes(data)
+
+    for mode, address, asm_row in (("decompile", "1033", 1), ("explain", "entry", 2)):
+        request = f"--{mode}={address}"
+        def query(*flags):
+            return json.loads(subprocess.check_output([exe, path, request, "--json", *flags], timeout=30))
+
+        full = query()
+        first = query("--native-limit=1")
+        inline = query("--native-limit=1", f"--native-skip={asm_row}")
+        scope = full["scope"]
+        assert scope.startswith("pseudo-C") and "inline assembly" in scope, full
+        assert first["scope"] == inline["scope"] == scope
+        assert "asm {" not in first["lines"][0]["text"] and "asm { rol" in inline["lines"][0]["text"]
+        commands = f"{mode} {address} 1\n{mode} {address} 1 {asm_row}\n{mode} {address}\n".encode()
+        for session in ("--session", "--session-compact"):
+            output = subprocess.check_output([exe, path, session], input=commands, timeout=30)
+            answers = list(map(json.loads, output.splitlines()))
+            if session == "--session-compact":
+                for answer in answers[1:]:
+                    assert answer.pop("scope_ref") == "prev"
+                    answer["scope"] = answers[0]["scope"]
+            assert answers == [first, inline, full]
+
+
+def main():
+    exe = Path(sys.argv[1]).resolve()
+    with tempfile.TemporaryDirectory() as tmp:
+        path = Path(tmp) / "native sample.exe"
+        path.write_bytes(image())
+        cache = Path(tmp) / "索引"
+        os.environ["DFA_CACHE"] = str(cache)
+        check_xref_cases(exe, tmp, image)
+        check_inline_assembly_scope(exe, tmp)
+
+        def query(*args):
+            proc = subprocess.run([exe, path, *args, "--json"], capture_output=True, timeout=30)
+            assert proc.returncode == 0, proc.stderr
+            return json.loads(proc.stdout)
+
+        def batch(mode, requests, *args):
+            proc = subprocess.run([exe, path, mode+"=-", *args], input=requests, capture_output=True, timeout=30)
+            assert proc.returncode == 0, proc.stderr
+            return [json.loads(line) for line in proc.stdout.splitlines()]
+
+        primary=path
+        path=Path(tmp)/"slot.exe"
+        data=image()
+        struct.pack_into("<II",data,0x98+120,0x2000,60)
+        data[0x400:0x440]=bytes(64)
+        struct.pack_into("<IIIII",data,0x400,0x2060,0,0,0x2080,0x2040)
+        struct.pack_into("<Q",data,0x440,0x2090)
+        struct.pack_into("<Q",data,0x460,0x2090)
+        data[0x480:0x488]=b"Demo.dll"
+        data[0x492:0x499]=b"GetTime"
+        data[0x200:0x207]=bytes.fromhex("ff 15 3a100000 c3")
+        path.write_bytes(data)
+        for view in ("--asm=entry","--decompile=entry","--function-asm=entry","--explain=entry"):
+            assert any("Demo.dll!GetTime" in x["text"] for x in query(view)["lines"])
+        struct.pack_into("<Q",data,0x460,(1<<63)|17)
+        path.write_bytes(data)
+        assert "Demo.dll!#17" in query("--asm=entry")["lines"][0]["text"]
+        data[0x414:0x428]=data[0x400:0x414]  # Two descriptors claim the same IAT slot.
+        path.write_bytes(data)
+        assert "Demo.dll" not in query("--asm=entry")["lines"][0]["text"]
+        data=image()
+        struct.pack_into("<Q",data,0x98+24,0x10000)
+        struct.pack_into("<I",data,0x98+56,0x20000)
+        path.write_bytes(data)
+        target=query("--asm=entry")["lines"][0]["text"].split()[-1]
+        assert target.startswith("va:") and query("--asm="+target)==query("--asm=sub_1020")
+        assert query("--asm=fn_1020")==query("--asm=image+0x1020")
+        struct.pack_into("<I",data,0x98+16,0)
+        path.write_bytes(data)
+        assert "entry_rva" not in query("--header")
+        proc=subprocess.run([exe,path,"--asm=entry"],capture_output=True)
+        assert proc.returncode and b"no entry point" in proc.stderr
+        path=primary
+        header = query("--header")
+        assert header["format"]=="PE" and header["entry_rva"]==0x1000
+        full = subprocess.run([exe,path,"--header-first","--json"],capture_output=True,check=True)
+        first, report = full.stdout.split(b"\n",1)
+        assert json.loads(first)==header and json.loads(report)==query()
+        session = subprocess.run([exe,path,"--session"],check=True,capture_output=True,
+            input=b"asm entry 1\nasm 0x1005 1\nexplain 1020\nwrong entry\nfunction-asm 1020 1 1\ndecompile 1020 2 1\n")
+        rows = [json.loads(line) for line in session.stdout.splitlines()]
+        assert rows[0].pop("next_address")=="0x1005"
+        assert rows[0]==query("--asm=entry","--native-limit=1")
+        rows[1].pop("next_address",None)
+        assert rows[1]==query("--asm=1005","--native-limit=1") and "error" in rows[3]
+        assert rows[2]==query("--explain=1020")
+        assert rows[4]==query("--function-asm=1020","--native-limit=1","--native-skip=1")
+        assert rows[5]==query("--decompile=1020","--native-limit=2","--native-skip=1")
+        assert query("--asm=+0x1020")==query("--asm=0x140001020")==query("--asm=1020")
+        compact = subprocess.run([exe,path,"--session-compact"],check=True,capture_output=True,
+                                 input=b"xref 1030\nxref 1030\n")
+        scopes=[json.loads(line) for line in compact.stdout.splitlines()]
+        assert scopes[0]["scope"] and scopes[1]["scope_ref"]=="prev" and "scope" not in scopes[1]
+        result = query("--asm=entry")
+        assert [r["rva"] for r in result["lines"]] == [0x1000, 0x1005, 0x100c], result
+        assert result["lines"][0]["text"].startswith("call")
+        assert query("--asm=off:200") == result == query("--asm=va:140001000")
+        assert query("--asm=entry", "--native-limit=1")["next_rva"] == 0x1005
+        calls = query("--xref=1020")
+        assert calls["lines"] == [{"rva": 0x1000, "text": "call"}], calls
+        assert query("--xref=off:400")["lines"] == [{"rva": 0x1005, "text": "address"}]
+        assert query("--xref=1020") == calls  # cached decode
+        idx, = cache.glob("dfa-xrefs-v1/*.qix")
+        assert idx.stat().st_size < 128
+        assert query("--xref=dec:4128") == calls
+        idx.write_bytes(b"ARXREF03" + bytes(120))  # Older encoding at the current cache path.
+        assert query("--xref=1020") == calls and idx.read_bytes().startswith(b"ARXREF05")
+        assert query("--xref=1030")["lines"] == []
+        answers = batch("--asm", b"entry\r\ninvalid\n"+b"1"*500+b"\nentry\x00bad\n\n1020", "--native-limit=1")
+        assert answers[0] == query("--asm=entry", "--native-limit=1")
+        assert all("error" in row for row in answers[1:5]), answers
+        assert answers[5] == query("--asm=1020", "--native-limit=1")
+        assert batch("--asm", b"") == []
+        assert batch("--xref", b"1020\noff:400\n") == [calls, query("--xref=off:400")]
+        assert batch("--origin", b"1047,edx\n","--from=1040") == [query("--origin=1047,edx","--from=1040")]
+        assert batch("--decompile", b"1020\n1020","--native-limit=1","--native-skip=1") == [
+            query("--decompile=1020","--native-limit=1","--native-skip=1")]*2
+        branch = query("--branch=1049", "--from=1040")
+        assert [x["rva"] for x in branch["lines"]] == [0x1049, 0x1047], branch
+        assert "SF = 1" in branch["lines"][0]["text"]
+        # Only carry the source across instructions that preserve this jump's flags.
+        branch_input = path.with_name("flag-provenance.exe")
+        for intervening, jump, expected in [("b800000000", "74", True), ("8d4101", "75", True),
+                                            ("ffc0", "72", True), ("ffc0", "76", False),
+                                            ("31c0", "74", False), ("0f05", "74", False),
+                                            ("e800000000", "75", False)]:
+            prefix = bytes.fromhex("39d1" + intervening)
+            instructions = prefix + bytes.fromhex(jump + "00c3")
+            data = image()
+            data[0x200:0x200+len(instructions)] = instructions
+            branch_input.write_bytes(data)
+            location = 0x1000 + len(prefix)
+            raw = subprocess.check_output([exe, branch_input, f"--branch={location:x}", "--from=1000", "--json"])
+            lines = json.loads(raw)["lines"]
+            assert [line["rva"] for line in lines] == ([location, 0x1000] if expected else [location]), lines
+        origin = query("--origin=1047,edx", "--from=1040")
+        assert [x["rva"] for x in origin["lines"]] == [0x1045,0x1040], origin
+        jump = query("--explain=1030")
+        assert len(jump["lines"]) == 1 and jump["lines"][0]["text"].startswith("jmp"), jump
+        pseudo = query("--decompile=1020")
+        assert "return" in pseudo["lines"][0]["text"] and "+ 7" in pseudo["lines"][0]["text"], pseudo
+        assert "arg1" in pseudo["lines"][0]["text"], pseudo
+        first = query("--decompile=1020", "--native-limit=1")
+        assert first["next_skip"] == 1
+        second = query("--decompile=1020", "--native-skip=1")
+        assert first["lines"][0]["text"] + "\n" + second["lines"][0]["text"] == pseudo["lines"][0]["text"]
+        assert query("--decompile=1020", "--native-skip=4096")["lines"] == []
+        if "--with-backend" in sys.argv:
+            other = query("--ghidra=1020")
+            assert "arg1" in other["lines"][0]["text"] and "+ 7" in other["lines"][0]["text"], other
+            assert query("--ghidra=1020") == other
+        for arg in ("--asm=off:400", "--asm=garbage", "--asm=off:ffff"):
+            assert subprocess.run([exe, path, arg], capture_output=True).returncode != 0
+        def function(name, machine_code):
+            nonlocal path
+            data = image()
+            body = bytes.fromhex(machine_code)
+            data[0x200:0x200+len(body)] = body
+            path = Path(tmp) / (name+".exe")
+            path.write_bytes(data)
+            answer = query("--decompile=entry")
+            return "\n".join(line["text"] for line in answer["lines"])
+
+        # Known Win64 leaf functions. All fixtures are parsed as data.
+        signed = function("signed", "39 d1 7d 03 89 c8 c3 89 d0 c3")
+        assert "i32(u32(arg1)) >= i32(u32(arg2)) ? u32(arg2) : u32(arg1)" in signed, signed
+        cmov = function("cmov", "89 c8 39 d1 0f 4f c2 c3")
+        assert "i32(u32(arg1)) > i32(u32(arg2)) ? u32(arg2) : u32(arg1)" in cmov, cmov
+        setcc = function("set", "31 c0 39 d1 0f 92 c0 c3")
+        assert "return (u32(arg1) < u32(arg2));" in setcc, setcc
+        load = function("load", "8b 01 83 c0 07 c3")
+        assert "return u32(mem32[arg1] + 7);" in load, load
+        dropped = function("preserve-read", "8b 01 31 c0 c3")
+        assert "mem32[rcx]" in dropped and "return 0" not in dropped, dropped
+        doubled = function("single-read", "8b 01 01 c0 c3")
+        assert doubled.count("mem32[") == 1 and "eax += eax" in doubled, doubled
+        store = function("store", "89 11 c3")
+        assert "mem32[rcx] = edx;" in store, store
+        tls = function("seg", "65 48 8b 04 25 60 00 00 00 c3")
+        assert "gs.base" in tls, tls
+        loop = function("loop", "01 c8 ff ca 75 fa c3")
+        assert "do {" in loop and "} while (!ZF);" in loop and "dec edx" in loop, loop
+        simd = function("simd", "66 0f ef c0 c3")
+        assert "asm { pxor xmm0, xmm0 }" in simd, simd
+        assert query("--explain=entry")["scope"].startswith("assembly")
+        joined = query("--function-asm=entry")
+        assert len(joined["lines"]) == 1 and "\nret" in joined["lines"][0]["text"]
+        part=query("--function-asm=entry","--native-limit=1")
+        rest=query("--function-asm=entry","--native-skip=1")
+        assert part["next_skip"]==1 and rest["lines"]==[{"rva":0x1004,"text":"ret"}]
+        flag = function("live-carry", "01 d0 11 c8 c3")
+        assert "asm { add eax, edx }" in flag and "asm { adc eax, ecx }" in flag, flag
+        indirect = function("indirect", "ff e0")
+        assert "jump_to(rax)" in indirect and "partial:" in query("--explain=entry")["scope"]
+        intr = function("interrupt", "cd 2e b8 07 00 00 00 c3")
+        assert "eax = 7;" in intr and "interrupt transfer" in query("--function-asm=entry")["scope"]
+        overlap = function("overlap", "75 01 b8 00 00 00 00 c3")
+        assert "overlapping instruction streams" in query("--decompile=entry")["scope"], overlap
+        # Compare the lifted expression to the input program's known arithmetic
+        # on boundary values. Neither the target nor arbitrary text is executed.
+        rng = random.Random(301)
+        for n in range(12):
+            operations = [(rng.choice(("add","sub","xor","imul")), rng.randrange(1, 100)) for _ in range(4)]
+            body = bytearray.fromhex("89 c8")
+            enc = {"add":"83 c0","sub":"83 e8","xor":"83 f0","imul":"6b c0"}
+            for m, k in operations:
+                body.extend(bytes.fromhex(enc[m])+bytes([k]))
+            returned = function(f"math-{n}",(body+b"\xc3").hex()).split("return ",1)[1].split(";",1)[0]
+            expr = ast.parse(returned,mode="eval").body
+            for arg in (0,7,0x7fffffff,0x80000000,0xffffffff,0x12345678abcdef01):
+                expected = arg
+                for m, k in operations:
+                    expected = {"add":operator.add,"sub":operator.sub,"xor":operator.xor,"imul":operator.mul}[m](expected,k) & 0xffffffff
+                assert eval_u32(expr,arg) == expected, (operations,returned,arg)
+        large = image() + bytearray(8192)
+        struct.pack_into("<H",large,0x86,1)
+        for field in (8,16):
+            struct.pack_into("<I",large,0x98+240+field,8192)
+        struct.pack_into("<I",large,0x98+56,0x4000)
+        large[0x200:0x200+5001] = b"\x90"*5000+b"\xc3"
+        path=Path(tmp)/"function-budget.exe"
+        path.write_bytes(large)
+        bounded=query("--function-asm=entry","--native-limit=3")
+        assert "4096-instruction budget" in bounded["scope"] and bounded["next_skip"]==3
+        # Seek forwards and backwards, then evict a function from the two-entry session cache.
+        pages = [("entry", n) for n in (0, 63, 64, 4095, 4096, 97, 128, 65)]
+        pages.extend([("1400", 192), ("1800", 256), ("entry", 448), ("1800", 64)])
+        requests = "".join(f"function-asm {addr} 3 {skip}\n" for addr, skip in pages).encode()
+        session = subprocess.run([exe, path, "--session"], input=requests, capture_output=True, check=True, timeout=30)
+        answers = [json.loads(line) for line in session.stdout.splitlines()]
+        assert len(answers) == len(pages)
+        for (addr, skip), answer in zip(pages, answers):
+            assert answer == query(f"--function-asm={addr}", "--native-limit=3", f"--native-skip={skip}")
+        # Exercise independent index blocks and resume exactly at a block boundary.
+        many = bytearray(image()) + bytearray(0x1400)
+        struct.pack_into("<H", many, 0x86, 1)
+        section = 0x98 + 240
+        for field in (8, 16):
+            struct.pack_into("<I", many, section + field, 0x1600)
+        for n in range(700):
+            pos = 0x200 + 5*n
+            many[pos] = 0xe8
+            struct.pack_into("<i", many, pos+1, 0x2200-(0x1000+5*n+5))
+        many[0x200+5*700] = many[0x1400] = 0xc3
+        path = Path(tmp) / "many.exe"
+        path.write_bytes(many)
+        first = query("--xref=2200", "--native-limit=256")
+        assert len(first["lines"]) == 256 and first["next_skip"] == 256
+        page = query("--xref=2200", "--native-skip=256", "--native-limit=444")
+        assert [r["rva"] for r in page["lines"]] == [0x1000+5*i for i in range(256,700)]
+        assert not page["limited"]
+        # Mixed first and last groups: the fast skip must count only this target.
+        for n in [*range(11), *range(690, 700)]:
+            dest = 0x21f0 if n < 11 else 0x2210
+            struct.pack_into("<i", many, 0x201 + 5*n, dest - (0x1005 + 5*n))
+        many[0x13f0] = many[0x1410] = 0xc3
+        path = Path(tmp) / "mixed-groups.exe"
+        path.write_bytes(many)
+        for skip in (0, 245, 246, 255, 256, 501, 502, 512, 677, 678, 679, 700, 0xffffffff):
+            page = query("--xref=2200", f"--native-skip={skip}", "--native-limit=2")
+            assert page["lines"] == [{"rva": 0x1000 + 5*n, "text": "call"}
+                                     for n in range(11 + skip, min(13 + skip, 690))]
+            assert page["limited"] == (skip + 2 < 679)
+        # The exception table supplies a second root almost 4 GiB away.
+        # EIP-relative addressing wraps to the same global as the low-RVA LEA.
+        spread = image() + bytearray(0x200)
+        struct.pack_into("<H", spread, 0x86, 3)
+        struct.pack_into("<Q", spread, 0x98+24, 0)
+        struct.pack_into("<I", spread, 0x98+56, 0xffff1000)
+        struct.pack_into("<II", spread, 0x98+136, 0x2020, 12)
+        third = section+80
+        spread[third:third+5] = b".cold"
+        struct.pack_into("<IIII", spread, third+8, 0x100, 0xffff0000, 0x200, 0x600)
+        struct.pack_into("<I", spread, third+36, 0x60000020)
+        struct.pack_into("<III", spread, 0x420, 0xffff0000, 0xffff0008, 0)
+        spread[0x600:0x608] = bytes.fromhex("67 8b 05 f91f0100 c3")
+        path = Path(tmp) / "spread.exe"
+        path.write_bytes(spread)
+        refs = query("--xref=2000")
+        assert refs["lines"] == [{"rva": 0x1005, "text": "address"}, {"rva": 0xffff0000, "text": "memory"}], refs
+        assert ".pdata rows 1/1" in refs["scope"] and "partial" not in refs["scope"]
+        assert query("--xref=2000") == refs
+        struct.pack_into("<I", spread, 0x98+140, 0x180)
+        path = Path(tmp) / "truncated-pdata.exe"
+        path.write_bytes(spread)
+        truncated = query("--xref=2000")
+        assert "partial: truncated .pdata" in truncated["scope"]
+        assert query("--xref=2000") == truncated
+        # A full directory must still admit a fresh large-image index.
+        old = idx.parent / ("f"*64 + ".qix")
+        with old.open("wb") as fp:
+            fp.truncate(256 << 20)
+        os.utime(old, (1_000_000_000, 1_000_000_000))
+        unrelated = idx.parent / "user.qix"
+        unrelated.write_bytes(b"user file")
+        path = Path(tmp) / "quota.exe"
+        path.write_bytes(image())
+        assert query("--xref=1020") == calls
+        assert not old.exists() and unrelated.read_bytes() == b"user file"
+        assert query("--xref=1020") == calls
+        # Evict a freshly built disk index after the first reply. The open
+        # session must keep servicing queries without rebuilding it.
+        path = Path(tmp) / "live-index.exe"
+        path.write_bytes(image())
+        before_files = set(idx.parent.glob("*.qix"))
+        with subprocess.Popen([exe, path, "--xref=-"], stdin=subprocess.PIPE, stdout=subprocess.PIPE) as proc:
+            try:
+                proc.stdin.write(b"1020\n")
+                proc.stdin.flush()
+                assert json.loads(proc.stdout.readline()) == calls
+                built, = set(idx.parent.glob("*.qix")) - before_files
+                built.unlink()
+                out, _ = proc.communicate(b"1020\n", timeout=10)
+                assert proc.returncode == 0 and json.loads(out) == calls and not built.exists()
+            finally:
+                if proc.poll() is None: proc.kill()
+        archive = Path(tmp) / "sample.zip"
+        with zipfile.ZipFile(archive, "w", compression=zipfile.ZIP_DEFLATED) as z:
+            z.writestr("readme.txt", "hello")
+            z.writestr("nested/sample.exe", image())
+        path = archive
+        inside = query("--zip-member=1", "--asm=entry")
+        assert inside["lines"] == result["lines"] and "member 1" in inside["scope"]
+        assert batch("--asm", b"entry\n1020", "--zip-member=1") == [inside, query("--zip-member=1","--asm=1020")]
+        assert batch("--xref", b"1020\n1020", "--zip-member=1") == [query("--zip-member=1","--xref=1020")]*2
+        member, = cache.glob("dfa-members-v1/*.bin")
+        saved = member.stat().st_mtime_ns
+        assert query("--zip-member=1", "--asm=entry") == inside
+        assert saved == member.stat().st_mtime_ns
+        stored = Path(tmp)/"stored member.zip"
+        with zipfile.ZipFile(stored,"w",zipfile.ZIP_STORED) as z:
+            z.writestr("sample.exe",image())
+        path=stored
+        before=set(member.parent.glob("*.bin"))
+        direct=query("--zip-member=0","--zip-member-bytes=1","--asm=entry")
+        assert direct["lines"]==result["lines"] and set(member.parent.glob("*.bin"))==before
+        assert query("--zip-member=0","--asm=entry")==direct
+        path=archive
+        refused=subprocess.run([exe,path,"--zip-member=1","--zip-member-bytes=1","--asm=entry"],capture_output=True)
+        assert refused.returncode!=0 and b"budget" in refused.stderr
+        assert query("--zip-member=1","--zip-member-bytes=4096","--asm=entry")==inside
+        # Both ZIP methods must reject a bad CRC before publishing a member.
+        for method in (zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED):
+            path = Path(tmp) / f"wrong-crc-{method}.zip"
+            with zipfile.ZipFile(path, "w", compression=method) as z:
+                z.writestr("sample.exe", image() + bytes(65537))
+            raw = bytearray(path.read_bytes())
+            central = raw.index(b"PK\x01\x02")
+            raw[central + 16] ^= 1
+            path.write_bytes(raw)
+            previous = set(member.parent.glob("*.bin"))
+            bad = subprocess.run([exe, path, "--zip-member=0", "--asm=entry"], capture_output=True)
+            assert bad.returncode != 0 and b"CRC" in bad.stderr
+            assert set(member.parent.glob("*.bin")) == previous
+    print("[PASS] native PE64 static queries")
+
+
+if __name__ == "__main__":
+    main()

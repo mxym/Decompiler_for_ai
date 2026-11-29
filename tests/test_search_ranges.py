@@ -1,0 +1,327 @@
+"""Exercise batch filters and sparse-file boundaries through the public CLI."""
+import ctypes
+import json
+import struct
+import zlib
+import zipfile
+import os
+from pathlib import Path
+import random
+import shutil
+import subprocess
+import sys
+import tempfile
+
+
+def sparse(file):
+    if os.name != "nt":
+        return False
+    import msvcrt
+    returned = ctypes.c_ulong()
+    return bool(ctypes.windll.kernel32.DeviceIoControl(
+        ctypes.c_void_p(msvcrt.get_osfhandle(file.fileno())), 0x900c4,  # FSCTL_SET_SPARSE
+        None, 0, None, 0, ctypes.byref(returned), None))
+
+
+def query(binary, path, words, *flags):
+    proc = subprocess.run([binary, path, *("--search=" + w for w in words), *flags, "--json"],
+                          check=True, capture_output=True, timeout=60)
+    return [json.loads(line) for line in proc.stdout.splitlines()]
+
+
+def check_periodic_index(binary, tmp, cache):
+    path = tmp / "catalog.dat"
+    record = b"".join(
+        b"landscape/" + region + b"/stone_" + digits + b".dds, version=1 readonly\n"
+        for region in (b"desert", b"forest", b"valley", b"coast")
+        for digits in (b"0123456789", b"9876543210", b"8642097531")
+    )
+    size = (8 << 20) + 515
+    block = 256 << 10
+    data = bytearray((record * (size // len(record) + 1))[:size])
+    boundary = 5 * block
+    original_prefix = data[boundary-3:boundary].decode("ascii")
+    words = ["stone_999999.dds", original_prefix + "目录尾部"]
+    # The first edit leaves the header, midpoint and tail probes intact. The
+    # second starts in a periodic block and ends in its neighbor.
+    hits = [(block + 19203, words[0].encode("utf-16le")), (boundary - 3, words[1].encode())]
+    for pos, value in hits:
+        data[pos:pos+len(value)] = value
+    path.write_bytes(data)
+    expected = query(binary, path, words)
+    assert [(r["offset"], r["encoding"]) for r in expected] == [(hits[0][0], "utf16le"), (hits[1][0], "utf8")]
+    initial = set(cache.rglob("*.qix"))
+    assert query(binary, path, words, "--search-index") == expected
+    saved, = set(cache.rglob("*.qix")) - initial
+    assert saved.stat().st_size < 512
+    assert query(binary, path, words) == expected
+
+
+def check_localized_quick_queries(binary, tmp):
+    from header_fixtures import minimal_elf, minimal_pe
+
+    zh = "--report-lang=zh"
+    path = tmp / "文件.bin"
+    def output(*args):
+        return subprocess.check_output([binary, path, *args], timeout=20).decode("utf-8").splitlines()
+
+    macho = struct.pack("<IiiIIIII", 0xfeedfacf, 0x01000007, 3, 2, 1, 24, 0, 0)
+    macho += struct.pack("<IIQQ", 0x80000028, 24, 56, 0) + b"\0"
+    for payload, english, chinese in (
+            (b"data", "unknown  4 bytes", "未知格式  4 字节"),
+            (b"\0asm", "WebAssembly  4 bytes (candidate)", "WebAssembly  4 字节（候选）"),
+            (minimal_pe(), "PE  1024 bytes  x86  entry_rva 0x1000", "PE  1024 字节  x86  入口相对虚拟地址 0x1000"),
+            (minimal_elf(), "ELF  512 bytes  x86-64  entry_va 0x400080", "ELF  512 字节  x86-64  入口虚拟地址 0x400080"),
+            (macho, "Mach-O  57 bytes  x86_64  entry_file_offset 0x38", "Mach-O  57 字节  x86_64  入口文件偏移 0x38")):
+        path.write_bytes(payload)
+        assert output("--header") == [english]
+        assert output("--header", zh) == [chinese]
+        assert output("--header", "--json") == output("--header", "--json", zh)
+
+    with zipfile.ZipFile(path, "w") as archive:
+        archive.writestr("目录/词.txt", "ticket 已完成")
+    args = ["--search=ticket", "--search=other", "--zip-member=0"]
+    assert output(*args, zh) == [
+        f'[命中] {path}  成员=0  名称="目录/词.txt"  偏移=0x0  ascii  搜索词="ticket"  ticket 已完成',
+        "搜索完成：文件数=1 字节数=16 命中数=1",
+    ]
+    assert output(*args, "--search-limit=1", zh)[-1] == "已达到搜索上限：文件数=1 输入文件字节数=16 命中数=1"
+    assert output(*args)[0] == f'[HIT] {path}  member=0  name="目录/词.txt"  off=0x0  ascii  needle="ticket"  ticket 已完成'
+    assert output(*args, "--json", zh) == output(*args, "--json")
+
+
+def check_member_search(binary, tmp):
+    archive = tmp / "资源.zip"
+    words = ["配置", "end-tag"]
+    payload = bytearray(8 * 1024 * 1024 + 256)
+    offset = (1 << 20) - 1
+    payload[offset:offset+4] = words[0].encode("utf-16le")
+    payload[-7:] = b"end-tag"
+    with zipfile.ZipFile(archive, "w") as writer:
+        for method in (zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED):
+            writer.writestr(str(method), payload, method)
+        writer.writestr("unrelated", b"other-tag")
+        writer.writestr("empty", b"", zipfile.ZIP_DEFLATED)
+        writer.writestr("empty-stored", b"")
+    for member in (0, 1):
+        flag = f"--zip-member={member}"
+        for extra in ([], ["--search-index"], []):
+            rows = query(binary, archive, words, flag, *extra)
+            assert [(r["offset"], r["encoding"]) for r in rows] == [(offset,"utf16le"),(len(payload)-7,"ascii")]
+            assert all(Path(r["file"]) == archive and r["zip_member"] == member for r in rows)
+        assert query(binary, archive, words, flag, "--search-limit=1") == rows[:1]
+    for member in (0, 1, 3, 4):
+        proc = subprocess.run([binary, archive, f"--zip-member={member}", "--search=other-tag", "--json"],
+                              capture_output=True)
+        assert proc.returncode == 1 and not proc.stdout and not proc.stderr, proc
+    for args in (["--zip-member=1","--zip-member-bytes=4"], ["--zip-member=99"]):
+        proc = subprocess.run([binary, archive, *args, "--search=end-tag", "--json", "--json-errors"],
+                              capture_output=True)
+        assert proc.returncode == 3 and not proc.stdout and json.loads(proc.stderr)["error"]["stage"] == "search"
+    assert query(binary, archive, ["other-tag"], "--zip-member=2")[0]["offset"] == 0
+    # Reproducible archives can preserve both length and timestamp across rebuilds.
+    rebuilt = tmp / "rebuilt.zip"
+    for method in (zipfile.ZIP_DEFLATED, zipfile.ZIP_STORED):
+        stamp = None
+        for tag in ("CAT", "DOG"):
+            with zipfile.ZipFile(rebuilt, "w") as writer:
+                writer.writestr("records", tag.encode()+bytes(8<<20),method,compresslevel=0)
+            if stamp:
+                assert rebuilt.stat().st_size == stamp.st_size
+                os.utime(rebuilt, ns=(stamp.st_atime_ns,stamp.st_mtime_ns))
+            stamp = rebuilt.stat()
+            assert query(binary,rebuilt,[tag],"--zip-member=0","--search-index")[0]["offset"] == 0
+        old = subprocess.run([binary,rebuilt,"--search=CAT","--zip-member=0","--json"],capture_output=True)
+        assert old.returncode == 1 and not old.stdout and not old.stderr
+
+
+def check_partial_directory(binary, tmp):
+    if os.name != "nt":
+        return
+    from ctypes import wintypes
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel.CreateFileW.argtypes = (wintypes.LPCWSTR,wintypes.DWORD,wintypes.DWORD,wintypes.LPVOID,
+                                   wintypes.DWORD,wintypes.DWORD,wintypes.HANDLE)
+    kernel.CreateFileW.restype = wintypes.HANDLE
+    kernel.CloseHandle.argtypes = (wintypes.HANDLE,)
+    directory = tmp / "busy-project"
+    directory.mkdir()
+    locked = directory / "busy.txt"
+    locked.write_bytes(b"HiddenTag")
+    (directory / "readme.txt").write_bytes(b"VisibleTag")
+    handle = kernel.CreateFileW(str(locked),0x80000000,0,None,3,0,None)
+    assert handle not in (None,wintypes.HANDLE(-1).value)
+    try:
+        for word, expected in (("HiddenTag",1),("VisibleTag",0)):
+            proc = subprocess.run([binary,directory,"--search="+word,"--json","--json-errors"],capture_output=True)
+            assert proc.returncode == expected and bool(proc.stdout) == (expected == 0)
+            assert json.loads(proc.stderr) == {"warning":"partial_search","unreadable":1,"first_path":str(locked)}
+            localized = subprocess.run([binary, directory, "--search="+word, "--report-lang=zh"], capture_output=True,
+                                       encoding="utf-8", timeout=20)
+            assert localized.returncode == expected
+            assert localized.stderr.splitlines() == [f"搜索未完成：无法读取的路径数=1  首个路径={locked}"]
+            assert localized.stdout.splitlines()[-1] == f"搜索部分完成：文件数=1 字节数=10 命中数={1-expected}"
+            machine = subprocess.run([binary, directory, "--search="+word, "--json", "--json-errors", "--report-lang=zh"],
+                                     capture_output=True, timeout=20)
+            assert (machine.returncode, machine.stdout, machine.stderr) == (proc.returncode, proc.stdout, proc.stderr)
+    finally:
+        kernel.CloseHandle(handle)
+
+
+def main():
+    binary = Path(sys.argv[1]).resolve()
+    with tempfile.TemporaryDirectory() as tmp:
+        dense, holes = [Path(tmp) / name for name in ("dense.bin", "sparse.bin")]
+        cache = Path(tmp) / "filters"
+        os.environ["DFA_CACHE"] = str(cache)
+        words = ["ĀB", "测Anchor", *(f"Control{i:02d}Test" for i in range(12))]
+        length = 16 * (1 << 20) + 93
+        writes = [(65536, b"\x01B\0"), (2**20 - 3, b"control02test"),
+                  (5*2**20-7, "测aNCHOR".encode("utf-16le")),
+                  (6*2**20+8, "Control09Test".encode("utf-16le")),
+                  (length-13, b"Control11Test")]
+        expected = [(65535, "utf16le"), (2**20-3, "ascii"), (5*2**20-7, "utf16le"),
+                    (6*2**20+8, "utf16le"), (length-13, "ascii")]
+        for path in (dense, holes):
+            with path.open("wb") as out:
+                if path == holes:
+                    sparse(out)
+                else:
+                    for _ in range(16):
+                        out.write(bytes(1 << 20))
+                out.truncate(length)
+                for offset, data in writes:
+                    out.seek(offset)
+                    out.write(data)
+        for limit in (0, 1, 3):
+            flags = ["--search-ignore-case"]
+            if limit:
+                flags.append(f"--search-limit={limit}")
+            outputs = []
+            for path in (dense, holes):
+                rows = query(binary, path, words, *flags)
+                assert [(r["offset"], r["encoding"]) for r in rows] == expected[:limit or None], rows
+                for r in rows:
+                    del r["file"]
+                outputs.append(rows)
+            assert outputs[0] == outputs[1]  # includes context from either side of a hole
+        expected_rows = query(binary,dense,words,"--search-ignore-case")
+        assert query(binary,dense,words,"--search-ignore-case","--search-index") == expected_rows
+        saved, = cache.rglob("*.qix")
+        assert saved.stat().st_size < 8192
+        assert query(binary,dense,words,"--search-ignore-case") == expected_rows
+        # An existing v1 mask admits all candidates; asking to build again
+        # must consume it directly and leave the file intact.
+        blocks=(dense.stat().st_size+(256<<10)-1)//(256<<10)
+        payload=b"\xff"*(64*blocks)
+        legacy=b"ARSBLK01"+struct.pack("<I",zlib.crc32(payload))+payload
+        saved.write_bytes(legacy)
+        assert query(binary,dense,words,"--search-index","--search-ignore-case")==expected_rows
+        assert saved.read_bytes()==legacy
+        # Include matches spanning a block, an odd UTF-16 start, and a
+        # pattern whose verified suffix is longer than the indexed prefix.
+        needle = "abcd"*31
+        with dense.open("r+b") as out:
+            out.seek(3*(256<<10)-1)
+            out.write(needle.encode("utf-16le"))
+        raw = query(binary,dense,[needle])
+        assert raw[0]["offset"] == 3*(256<<10)-1
+        assert query(binary,dense,[needle],"--search-index")==raw
+        assert query(binary,dense,[needle])==raw
+        for f in cache.rglob("*.qix"):
+            content=bytearray(f.read_bytes()); content[-1]^=255; f.write_bytes(content)
+        assert query(binary,dense,[needle])==raw
+        # Changing matcher (or adding words that never occur) must preserve
+        # the first match, including an earlier UTF-16LE hit at an odd offset.
+        lookup=Path(tmp)/"ordered.bin"
+        lookup.write_bytes(b"x"+ "配置文件".encode("utf-16le") + bytes(80) + "晚点".encode())
+        for names in (["晚点","配置文件"],["晚点","配置文件",*(f"absent{i}" for i in range(7))]):
+            rows=query(binary,lookup,names,"--search-limit=1")
+            assert len(rows)==1 and rows[0]["offset"]==1 and "配置文件" in rows[0]["context"]
+        assert "晚点" in query(binary,lookup,["晚点"])[0]["context"]
+        lookup.write_bytes(b"banana")
+        text=subprocess.check_output([binary,lookup,"--search=ban","--search=banana"]).decode("utf8")
+        assert 'needle="ban"' in text and 'needle="banana"' in text
+        for args in (["--json", "--header", lookup], ["--json", lookup, "--header"], [lookup, "--json", "--header"]):
+            header = subprocess.run([binary, *args], capture_output=True)
+            assert header.returncode == 0 and json.loads(header.stdout)["bytes"] == lookup.stat().st_size, header
+        for name in ("--version", "--json-errors", "--"):
+            (lookup.parent / name).write_bytes(b"literal-path")
+            literal = subprocess.run([binary, "--json", "--search=literal-path", "--", name],
+                                     cwd=lookup.parent, capture_output=True)
+            assert literal.returncode == 0 and json.loads(literal.stdout)["offset"] == 0, literal
+        for actions in (["--extract"], ["--recursive"]):
+            mixed = subprocess.run([binary, lookup, "--search=txt", *actions, "--json-errors"], capture_output=True)
+            assert mixed.returncode == 2 and not mixed.stdout
+            assert "--search cannot be combined" in json.loads(mixed.stderr)["error"]["message"]
+        missing=subprocess.run([binary,lookup,"--search-ignore-case","--json-errors"],capture_output=True)
+        assert missing.returncode==2 and not missing.stdout and "--search" in json.loads(missing.stderr)["error"]["message"]
+        assert [r["offset"] for r in query(binary,lookup,["ana"])]==[1]
+        lookup.write_text("订单编号 Ticket123 已完成",encoding="utf-8")
+        row,=query(binary,lookup,["Ticket123"])
+        assert row["context"]=="............ Ticket123 ........."
+        assert row["text_context"]=="订单编号 Ticket123 已完成" and row["offset"]==13
+        # A directory search can contain its configured cache. Explicit file
+        # queries may still inspect those bytes, including the format magic.
+        index_file=next(cache.rglob("*.qix"))
+        magic=index_file.read_bytes()[:8].decode("ascii")
+        assert query(binary,index_file,[magic])[0]["offset"]==0
+        gone=subprocess.run([binary,Path(tmp),"--search="+magic,"--json"],capture_output=True)
+        assert gone.returncode==1 and not gone.stdout
+        current=Path(tmp)/"current.txt"
+        replacement=Path(tmp)/"updated.txt"
+        for path,marker in ((current,b"OldLabel"),(replacement,b"NewLabel")):
+            path.write_bytes(marker+b"."*((8<<20)-len(marker)))
+            os.utime(path, (1700000000,1700000000))
+        assert query(binary,current,["OldLabel"],"--search-index")[0]["offset"]==0
+        shutil.copy2(replacement,current)
+        for flags in ([],["--search-index"],[]):
+            assert query(binary,current,["NewLabel"],*flags)[0]["offset"]==0
+        if os.name=="nt":
+            # CopyFile2 also copies ChangeTime. Install two saved versions with
+            # identical basic timestamps against one destination file identity.
+            kernel=ctypes.WinDLL("kernel32",use_last_error=True)
+            from ctypes import wintypes
+            kernel.CreateFileW.argtypes=[wintypes.LPCWSTR,wintypes.DWORD,wintypes.DWORD,wintypes.LPVOID,wintypes.DWORD,wintypes.DWORD,wintypes.HANDLE]
+            kernel.CreateFileW.restype=wintypes.HANDLE
+            kernel.SetFileInformationByHandle.argtypes=[wintypes.HANDLE,ctypes.c_int,wintypes.LPVOID,wintypes.DWORD]
+            kernel.CloseHandle.argtypes=[wintypes.HANDLE]
+            for path,marker in ((replacement,b"SameTime"),(current,b"NewLabel")):
+                with path.open("r+b") as dest: dest.write(marker)
+                handle=kernel.CreateFileW(str(path),256,7,None,3,0,None)
+                assert handle!=wintypes.HANDLE(-1).value
+                times=(ctypes.c_longlong*5)(0,0,133444736000000000,133444736000000000,0)
+                try: assert kernel.SetFileInformationByHandle(handle,0,times,ctypes.sizeof(times))
+                finally: kernel.CloseHandle(handle)
+            assert query(binary,current,["NewLabel"],"--search-index")[0]["offset"]==0
+            shutil.copy2(replacement,current)
+            assert query(binary,current,["SameTime"])[0]["offset"]==0
+        for budget in (536870912,536870911):
+            bad=subprocess.run([binary,current,"--header","--json-errors",f"--zip-member-bytes={budget}"],capture_output=True)
+            assert bad.returncode==2 and "--zip-member" in json.loads(bad.stderr)["error"]["message"]
+        check_member_search(binary, Path(tmp))
+        check_periodic_index(binary, Path(tmp), cache)
+        check_localized_quick_queries(binary, Path(tmp))
+        check_partial_directory(binary, Path(tmp))
+        # Vary distinct byte pairs, tails, and encodings. Single-word searches
+        # provide independent expected matches for the batched iterator.
+        rng = random.Random(2309)
+        payload = bytearray(rng.randbytes(65536))
+        terms = ["QZ", "Qt", "qb", "qA", "r3", "Bx", "DU", "xB", "ǅk", "ÑJ", "测B", "😃k"]
+        for i, w in enumerate(terms):
+            for j, enc in enumerate(("utf-8", "utf-16le")):
+                v = w.encode(enc)
+                start = 31 + 1231*i + j*151
+                payload[start:start+len(v)] = v
+        dense.write_bytes(payload)
+        for flags in ([], ["--search-ignore-case"]):
+            batch = query(binary, dense, terms, *flags)
+            individual = [r for w in terms for r in query(binary, dense, [w], *flags)]
+            def hits(rows):
+                return sorted((r["offset"], r["needle"], r["encoding"], r["context"]) for r in rows)
+            assert hits(batch) == hits(individual)
+    print("[PASS] batch search filters, sparse boundaries, encoding, context and limits")
+
+
+if __name__ == "__main__":
+    main()
