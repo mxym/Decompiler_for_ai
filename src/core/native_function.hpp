@@ -7,7 +7,6 @@ extern "C" {
 }
 #include <map>
 #include <memory_resource>
-#include <set>
 
 namespace dfa::native {
 struct FunctionOp {
@@ -18,29 +17,42 @@ struct FunctionOp {
     ZydisDecodedOperand ops[ZYDIS_MAX_OPERAND_COUNT_VISIBLE];
     std::optional<std::uint32_t> direct;
     ZyanU32 live_flags_after = 0;
+    FunctionOp *destination = nullptr;
+    std::uint16_t incoming = 0, flags_index = 0;
+    std::uint8_t comparisons = 0;
+    bool folded : 1 = false;
+    bool hide_label : 1 = false;
+    bool loop_head : 1 = false;
+    bool loop_latch : 1 = false;
+    bool guard : 1 = false;
+    bool guard_end : 1 = false;
+    bool inline_guard : 1 = false;
 };
 
 struct FunctionCode {
     explicit FunctionCode(std::pmr::memory_resource *storage) : ops(storage) {}
     std::pmr::map<std::uint32_t, FunctionOp> ops;
-    std::set<std::uint32_t> labels;
     std::string partial;
     std::optional<std::uint32_t> bound, resume_rva;
     bool inferred = false;
     bool fragment = false;
+    bool has_targets = false, back_edge = false;
 };
 
 std::string hex_rva(std::uint64_t value);
 std::string format_flow_instruction(const Image &image, std::uint32_t rva, unsigned length,
                                     std::optional<std::uint32_t> direct);
+bool comparison_supported(ZydisMnemonic operation, ZydisMnemonic branch);
 std::optional<std::string> comparison_condition(ZydisMnemonic operation, ZydisMnemonic branch, unsigned bits,
                                                 std::string left, std::string right);
 std::optional<std::string> leaf_return(const FunctionCode &code, std::uint32_t entry);
 // Rows refer to decoded instructions owned by this function's arena.
-enum class BodyRowKind { Text, Statement, Assembly, ShortAssembly, Update };
+enum class BodyRowKind : std::uint8_t { Text, Statement, Assembly, ShortAssembly, Update, PointerLoad, Copy, Stack, Condition };
 struct BodyRow {
     std::uint32_t rva;
     BodyRowKind kind;
+    std::uint8_t count = 1;
+    bool compact = false, indented = false;
     const FunctionOp *op;
     std::string text;
 };

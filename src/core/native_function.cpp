@@ -80,12 +80,10 @@ void discover(const Image &image, std::uint32_t start, std::optional<std::uint32
                 const auto target = std::int64_t(after) + op.ins.raw.imm[0].value.s;
                 if (target >= 0 && target < image.pe.image_size) {
                     op.direct = static_cast<std::uint32_t>(target);
-                    if (cat == ZYDIS_CATEGORY_CALL && target >= start && std::uint64_t(target) < bound)
-                        code.labels.insert(*op.direct);
-                    if (branch && target >= start && std::uint64_t(target) < bound &&
-                        !(code.inferred && !code.fragment && ip == start && cat == ZYDIS_CATEGORY_UNCOND_BR)) {
-                        code.labels.insert(*op.direct);
-                        pending.push_back(*op.direct);
+                    if (target >= start && std::uint64_t(target) < bound) {
+                        code.has_targets = true;
+                        if (branch && !(code.inferred && !code.fragment && ip == start && cat == ZYDIS_CATEGORY_UNCOND_BR))
+                            pending.push_back(*op.direct);
                     }
                 }
             } else if (cat == ZYDIS_CATEGORY_UNCOND_BR) {
@@ -100,6 +98,24 @@ void discover(const Image &image, std::uint32_t start, std::optional<std::uint32
                 break;
             }
             ip = static_cast<std::uint32_t>(after);
+        }
+    }
+}
+
+// Resolve each direct transfer once, including calls into decoded code.
+// The map's node addresses stay stable for the lifetime of the function.
+void link_targets(FunctionCode &code) {
+    if (!code.has_targets)
+        return;
+    for (auto &[ip, op] : code.ops) {
+        if (!op.direct)
+            continue;
+        const auto target = code.ops.find(*op.direct);
+        if (target != code.ops.end()) {
+            op.destination = &target->second;
+            ++op.destination->incoming;
+            if (op.ins.meta.category != ZYDIS_CATEGORY_CALL && *op.direct <= ip)
+                code.back_edge = true;
         }
     }
 }
@@ -125,7 +141,7 @@ std::string assembly_text(const ZydisFormatter &fmt, const Image &image, std::ui
 }
 
 std::string location(const Image &image, std::uint32_t ip, const FunctionOp &op, const ZydisDecodedOperand &v,
-                     bool include_segment) {
+                     bool include_segment, std::string_view base_value = {}) {
     const auto &mem = v.mem;
     std::string expr;
     if (mem.base == ZYDIS_REGISTER_RIP || mem.base == ZYDIS_REGISTER_EIP) {
@@ -135,7 +151,9 @@ std::string location(const Image &image, std::uint32_t ip, const FunctionOp &op,
         const auto rva = image.from_va(va);
         expr = rva ? "image+0x" + hex_rva(*rva) : "0x" + hex_rva(va);
     } else {
-        if (mem.base != ZYDIS_REGISTER_NONE)
+        if (!base_value.empty())
+            expr = base_value;
+        else if (mem.base != ZYDIS_REGISTER_NONE)
             expr = reg(mem.base);
         if (mem.index != ZYDIS_REGISTER_NONE) {
             if (!expr.empty())
@@ -162,7 +180,8 @@ std::string location(const Image &image, std::uint32_t ip, const FunctionOp &op,
     return expr;
 }
 
-std::string value(const Image &image, std::uint32_t ip, const FunctionOp &op, const ZydisDecodedOperand &v) {
+std::string value(const Image &image, std::uint32_t ip, const FunctionOp &op, const ZydisDecodedOperand &v,
+                  unsigned implied_width = 0, std::string_view base_value = {}) {
     if (v.type == ZYDIS_OPERAND_TYPE_REGISTER)
         return reg(v.reg.value);
     if (v.type == ZYDIS_OPERAND_TYPE_IMMEDIATE) {
@@ -171,9 +190,12 @@ std::string value(const Image &image, std::uint32_t ip, const FunctionOp &op, co
         return integer(v.imm.value.u);
     }
     if (v.type == ZYDIS_OPERAND_TYPE_MEMORY) {
-        const auto addr = location(image, ip, op, v, true);
-        if (!addr.empty())
+        const auto addr = location(image, ip, op, v, true, base_value);
+        if (!addr.empty()) {
+            if (v.size == implied_width)
+                return "[" + addr + "]";
             return "mem" + std::to_string(v.size) + "[" + addr + "]";
+        }
     }
     return {};
 }
@@ -262,10 +284,41 @@ FlagAccess flag_access(const ZydisDecodedInstruction &ins) {
     return result;
 }
 
+ZyanU32 successor_flags(const FunctionOp &op, ZyanU32 fall, ZyanU32 target) {
+    const auto &ins = op.ins;
+    if (ins.meta.category == ZYDIS_CATEGORY_COND_BR)
+        return fall | target;
+    if (ins.meta.category == ZYDIS_CATEGORY_UNCOND_BR)
+        return target;
+    if (terminal(op))
+        return ins.mnemonic == ZYDIS_MNEMONIC_RET && ins.meta.branch_type != ZYDIS_BRANCH_TYPE_FAR ? 0 : arithmetic_flags;
+    return fall;
+}
+
+ZyanU32 flags_before(const FunctionOp &op) {
+    const auto access = flag_access(op.ins);
+    return access.read | (op.live_flags_after & ~access.overwritten);
+}
+
 // Propagate the six live bits backwards over decoded control flow. The sorted
 // array gives each instruction at most one fall-through predecessor. Direct
 // jumps into it share one linked list. An unknown exit can observe every bit.
 void analyze_flags(FunctionCode &code) {
+    if (!code.back_edge) {
+        // Reverse address order is a topological order when all internal
+        // branches go forward. No graph allocation or worklist is needed.
+        std::uint32_t next_ip = 0;
+        ZyanU32 next_flags = arithmetic_flags;
+        for (auto i = code.ops.rbegin(); i != code.ops.rend(); ++i) {
+            auto &[ip, op] = *i;
+            const auto target = op.destination && op.ins.meta.category != ZYDIS_CATEGORY_CALL
+                ? flags_before(*op.destination) : arithmetic_flags;
+            op.live_flags_after = successor_flags(op, ip + op.ins.length == next_ip ? next_flags : arithmetic_flags, target);
+            next_flags = flags_before(op);
+            next_ip = ip;
+        }
+        return;
+    }
     struct Node {
         std::uint32_t ip;
         FunctionOp &op;
@@ -276,8 +329,10 @@ void analyze_flags(FunctionCode &code) {
     };
     std::vector<Node> nodes;
     nodes.reserve(code.ops.size());
-    for (auto &[ip, op] : code.ops)
+    for (auto &[ip, op] : code.ops) {
+        op.flags_index = static_cast<std::uint16_t>(nodes.size());
         nodes.push_back({ip, op, flag_access(op.ins)});
+    }
 
     std::vector<int> pending;
     pending.reserve(nodes.size());
@@ -285,26 +340,15 @@ void analyze_flags(FunctionCode &code) {
         auto &n = nodes[i];
         const auto &ins = n.op.ins;
         const auto cat = ins.meta.category;
-        ZyanU32 exit = 0;
-        if (cat == ZYDIS_CATEGORY_COND_BR || cat == ZYDIS_CATEGORY_UNCOND_BR) {
-            const auto direct = n.op.direct;
-            auto target = direct ? std::lower_bound(nodes.begin(), nodes.end(), *direct,
-                [](const Node &node, std::uint32_t ip) { return node.ip < ip; }) : nodes.end();
-            if (target != nodes.end() && target->ip == *direct) {
-                n.next_jump = target->first_jump;
-                target->first_jump = i;
-            } else {
-                exit = arithmetic_flags;
-            }
+        ZyanU32 target_flags = arithmetic_flags;
+        if ((cat == ZYDIS_CATEGORY_COND_BR || cat == ZYDIS_CATEGORY_UNCOND_BR) && n.op.destination) {
+            auto &target = nodes[n.op.destination->flags_index];
+            n.next_jump = target.first_jump;
+            target.first_jump = i;
+            target_flags = 0;
         }
-        if (!terminal(n.op)) {
-            n.falls_through = i + 1 < static_cast<int>(nodes.size()) && nodes[i + 1].ip == n.ip + ins.length;
-            if (!n.falls_through)
-                exit = arithmetic_flags;
-        } else if (cat != ZYDIS_CATEGORY_UNCOND_BR &&
-                   (ins.mnemonic != ZYDIS_MNEMONIC_RET || ins.meta.branch_type == ZYDIS_BRANCH_TYPE_FAR)) {
-            exit = arithmetic_flags;
-        }
+        n.falls_through = !terminal(n.op) && i + 1 < static_cast<int>(nodes.size()) && nodes[i + 1].ip == n.ip + ins.length;
+        const auto exit = successor_flags(n.op, n.falls_through ? 0 : arithmetic_flags, target_flags);
         n.op.live_flags_after = exit;
         n.live_in = n.access.read | (exit & ~n.access.overwritten);
         if (n.live_in) {
@@ -336,8 +380,8 @@ void analyze_flags(FunctionCode &code) {
             propagate(pred, n.live_in);
     }
 }
-std::string transfer(const FunctionCode &code, std::uint32_t target) {
-    return code.ops.contains(target) ? "goto L" + hex_rva(target) + ";" : "jump_to(image+0x" + hex_rva(target) + ");";
+std::string transfer(const FunctionOp &op) {
+    return op.destination ? "goto L" + hex_rva(*op.direct) + ";" : "jump_to(image+0x" + hex_rva(*op.direct) + ");";
 }
 
 constexpr auto special_prefix = ZYDIS_ATTRIB_HAS_LOCK | ZYDIS_ATTRIB_HAS_BND | ZYDIS_ATTRIB_HAS_NOTRACK |
@@ -397,18 +441,22 @@ bool can_lift(const FunctionOp &op) {
     }
 }
 
-std::string statement(const Image &image, const FunctionCode &code, std::uint32_t ip, const FunctionOp &op) {
+std::string statement(const Image &image, std::uint32_t ip, const FunctionOp &op, bool compact = false) {
     const auto &ins = op.ins;
     const auto m = ins.mnemonic;
     if (m == ZYDIS_MNEMONIC_RET)
         return "ret();";
     if (ins.meta.category == ZYDIS_CATEGORY_COND_BR)
-        return std::string("if (") + flags_test(m) + ") " + transfer(code, *op.direct);
+        return std::string("if (") + flags_test(m) + ") " + transfer(op);
     if (m == ZYDIS_MNEMONIC_JMP && op.direct)
-        return transfer(code, *op.direct);
+        return transfer(op);
     if (m == ZYDIS_MNEMONIC_CALL && op.direct)
         return "call(sub_" + hex_rva(*op.direct) + ");";
-    auto a = value(image, ip, op, op.ops[0]);
+    // Only a plain, same-width copy can infer a memory operand's width from
+    // the register on the opposite side. Immediates and conversions stay typed.
+    const bool copy = compact && m == ZYDIS_MNEMONIC_MOV;
+    const auto lhs_width = copy && op.ops[1].type == ZYDIS_OPERAND_TYPE_REGISTER ? op.ops[1].size : 0;
+    auto a = value(image, ip, op, op.ops[0], lhs_width);
     if (m == ZYDIS_MNEMONIC_PUSH || m == ZYDIS_MNEMONIC_POP)
         return std::string(m == ZYDIS_MNEMONIC_PUSH ? "push(" : "pop(") + a + ");";
     if (m == ZYDIS_MNEMONIC_CALL || m == ZYDIS_MNEMONIC_JMP) {
@@ -418,7 +466,8 @@ std::string statement(const Image &image, const FunctionCode &code, std::uint32_
     }
     if (m == ZYDIS_MNEMONIC_LEA)
         return a + " = " + location(image, ip, op, op.ops[1], false) + ";";
-    auto b = value(image, ip, op, op.ops[1]);
+    const auto rhs_width = copy && op.ops[0].type == ZYDIS_OPERAND_TYPE_REGISTER ? op.ops[0].size : 0;
+    auto b = value(image, ip, op, op.ops[1], rhs_width);
     const bool same_reg = op.ops[0].type == ZYDIS_OPERAND_TYPE_REGISTER &&
                           op.ops[1].type == ZYDIS_OPERAND_TYPE_REGISTER && op.ops[0].reg.value == op.ops[1].reg.value;
     if (m == ZYDIS_MNEMONIC_MOV) {
@@ -439,12 +488,7 @@ std::string statement(const Image &image, const FunctionCode &code, std::uint32_
 
 // A contiguous single-entry loop with one conditional back edge can be
 // written as do/while. Other control flow keeps its explicit jump targets.
-struct Shapes {
-    std::set<std::uint32_t> heads, latches, hidden_labels;
-    std::map<std::uint32_t, std::string> predicates;
-    std::map<std::uint32_t, NativeLine> guards;
-    std::set<std::uint32_t> folded;
-};
+using OpIterator = decltype(FunctionCode::ops)::iterator;
 
 ZydisMnemonic opposite(ZydisMnemonic m) {
     switch (m) {
@@ -464,63 +508,90 @@ ZydisMnemonic opposite(ZydisMnemonic m) {
     }
 }
 
-Shapes shapes(const Image &image, const FunctionCode &code) {
-    Shapes out;
-    std::map<std::uint32_t, unsigned> incoming;
-    for (const auto &[ip, op] : code.ops)
-        if (op.direct && (op.ins.meta.category == ZYDIS_CATEGORY_COND_BR || op.ins.meta.category == ZYDIS_CATEGORY_UNCOND_BR ||
-                          (op.ins.meta.category == ZYDIS_CATEGORY_CALL && code.ops.contains(*op.direct))))
-            ++incoming[*op.direct];
+std::string predicate(const Image &image, decltype(FunctionCode::ops)::const_iterator cmp, ZydisMnemonic branch) {
+    const auto &[ip, op] = *cmp;
+    auto left = value(image, ip, op, op.ops[0]);
+    auto right = value(image, ip, op, op.ops[1]);
+    if (op.ops[1].type == ZYDIS_OPERAND_TYPE_IMMEDIATE && op.ops[1].imm.is_signed && op.ops[1].imm.value.s < 0)
+        right = "u" + std::to_string(op.ops[0].size) + "(" + right + ")";
+    return comparison_condition(op.ins.mnemonic, branch, op.ops[0].size, std::move(left), std::move(right)).value();
+}
+
+// Return the number of instructions skipped by this forward branch only if
+// its body is contiguous and has no other entry or control transfer.
+unsigned guarded_span(const FunctionCode &code, OpIterator branch) {
+    const auto &op = branch->second;
+    auto expected = branch->first + op.ins.length;
+    const auto end = *op.direct;
+    if (!code.partial.empty() || end <= expected || !op.destination)
+        return 0;
+    unsigned count = 0;
+    for (auto it = std::next(branch); it != code.ops.end() && it->first == expected && expected < end; ++it) {
+        if (it->second.incoming || terminal(it->second) || it->second.ins.meta.category == ZYDIS_CATEGORY_COND_BR)
+            return 0;
+        expected += it->second.ins.length;
+        ++count;
+    }
+    return expected == end ? count : 0;
+}
+
+// The first taken edge must bypass the second comparison completely. Keeping
+// the conditions in execution order preserves short-circuit memory reads.
+void join_previous(const FunctionCode &code, OpIterator cmp, OpIterator branch) {
+    auto &op = branch->second;
+    if (cmp == code.ops.begin() || cmp->second.incoming || !op.destination || *op.direct <= branch->first)
+        return;
+    const auto prior = std::prev(cmp);
+    auto &previous = prior->second;
+    if (prior->first + previous.ins.length != cmp->first || previous.destination != op.destination ||
+        !previous.comparisons || previous.comparisons >= 4 || previous.guard)
+        return;
+    op.comparisons += previous.comparisons;
+    previous.folded = true;
+    --op.destination->incoming;
+}
+
+void shape_branches(FunctionCode &code) {
+    if (!code.has_targets)
+        return;
     for (auto it = code.ops.begin(); it != code.ops.end(); ++it) {
-        const auto &[ip, op] = *it;
+        auto &[ip, op] = *it;
         const auto following = std::next(it);
         // The next displayed instruction already is this jump's destination.
         // Keep landing labels that another known transfer can use.
         if (op.ins.mnemonic == ZYDIS_MNEMONIC_JMP && op.direct && following != code.ops.end() &&
             following->first == *op.direct && !(op.ins.attributes & special_prefix) &&
             op.ins.meta.branch_type != ZYDIS_BRANCH_TYPE_FAR) {
-            out.folded.insert(ip);
-            if (incoming[*op.direct] == 1)
-                out.hidden_labels.insert(*op.direct);
+            op.folded = true;
+            if (following->second.incoming == 1)
+                following->second.hide_label = true;
             continue;
         }
         if (op.ins.meta.category != ZYDIS_CATEGORY_COND_BR || !op.direct || !flags_test(op.ins.mnemonic) ||
             (op.ins.attributes & special_prefix))
             continue;
-        if (it != code.ops.begin() && !code.labels.contains(ip)) {
-            const auto &[prev, cmp] = *std::prev(it);
+        if (it != code.ops.begin() && !op.incoming) {
+            auto &[prev, cmp] = *std::prev(it);
             const auto m = cmp.ins.mnemonic;
             if (prev + cmp.ins.length == ip && (m == ZYDIS_MNEMONIC_CMP || m == ZYDIS_MNEMONIC_TEST) &&
                 cmp.ins.cpu_flags && !(cmp.ins.attributes & special_prefix) && integer_operand(cmp.ops[0]) &&
                 integer_operand(cmp.ops[1])) {
                 const auto &f = *cmp.ins.cpu_flags;
-                if (!(op.live_flags_after & written_flags(f))) {
-                    auto lhs = value(image, prev, cmp, cmp.ops[0]);
-                    auto rhs = value(image, prev, cmp, cmp.ops[1]);
-                    if (cmp.ops[1].type == ZYDIS_OPERAND_TYPE_IMMEDIATE && cmp.ops[1].imm.is_signed &&
-                        cmp.ops[1].imm.value.s < 0)
-                        rhs = "u" + std::to_string(cmp.ops[0].size) + "(" + rhs + ")";
-                    // A forward branch over exactly one single-entry statement.
-                    // Keep the original transfer if either successor still reads the flags.
-                    const auto body = std::next(it);
-                    if (code.partial.empty() && body != code.ops.end() && body->first == ip + op.ins.length &&
-                        body->first + body->second.ins.length == *op.direct && code.ops.contains(*op.direct) &&
-                        !incoming.contains(body->first) && !terminal(body->second) &&
-                        body->second.ins.meta.category != ZYDIS_CATEGORY_COND_BR &&
-                        can_lift(body->second)) {
-                        if (auto pred = comparison_condition(m, opposite(op.ins.mnemonic), cmp.ops[0].size, lhs, rhs)) {
-                            out.guards.emplace(ip, NativeLine{prev, "if (" + *pred + ") " +
-                                statement(image, code, body->first, body->second)});
-                            out.folded.insert(prev);
-                            out.folded.insert(body->first);
-                            if (incoming[*op.direct] == 1)
-                                out.hidden_labels.insert(*op.direct);
-                            continue;
+                if (!(op.live_flags_after & written_flags(f)) && comparison_supported(m, op.ins.mnemonic) &&
+                    comparison_supported(m, opposite(op.ins.mnemonic))) {
+                    cmp.folded = true;
+                    op.comparisons = 1;
+                    join_previous(code, std::prev(it), it);
+                    if (const auto count = guarded_span(code, it)) {
+                        op.guard = true;
+                        if (count == 1 && can_lift(following->second)) {
+                            op.inline_guard = true;
+                            following->second.folded = true;
+                        } else {
+                            op.destination->guard_end = true;
                         }
-                    }
-                    if (auto pred = comparison_condition(m, op.ins.mnemonic, cmp.ops[0].size, lhs, rhs)) {
-                        out.folded.insert(prev);
-                        out.predicates.emplace(ip, std::move(*pred));
+                        if (op.destination->incoming == 1)
+                            op.destination->hide_label = true;
                     }
                 }
             }
@@ -533,19 +604,18 @@ Shapes shapes(const Image &image, const FunctionCode &code) {
             continue;
         auto expected = target;
         for (; body != it && body->first == expected; ++body) {
-            if ((body->first != target && code.labels.contains(body->first)) || terminal(body->second) ||
+            if ((body->first != target && body->second.incoming) || terminal(body->second) ||
                 body->second.ins.meta.category == ZYDIS_CATEGORY_COND_BR)
                 break;
             expected += body->second.ins.length;
         }
-        if (body == it && expected == ip && !code.labels.contains(ip)) {
-            out.heads.insert(target);
-            out.latches.insert(ip);
-            if (incoming[target] == 1)
-                out.hidden_labels.insert(target);
+        if (body == it && expected == ip && !op.incoming) {
+            op.destination->loop_head = true;
+            op.loop_latch = true;
+            if (op.destination->incoming == 1)
+                op.destination->hide_label = true;
         }
     }
-    return out;
 }
 
 std::size_t estimate(std::string_view text) {
@@ -580,16 +650,51 @@ std::size_t estimate(std::string_view text) {
     }
     return cost;
 }
-std::string instruction_text(const ZydisFormatter &fmt, const Image &image, std::uint32_t ip, const FunctionOp &op) {
+// Keep native assembly views in their original Intel format. In explanations
+// small counts and displacements fit in decimal and long addresses need no padding.
+const ZydisFormatter &explain_formatter(const ZydisDecodedInstruction &ins) {
+    struct Formats {
+        std::array<ZydisFormatter, 4> table;
+        Formats() {
+            for (unsigned i = 0; i < table.size(); ++i) {
+                auto &fmt = table[i];
+                ZydisFormatterInit(&fmt, ZYDIS_FORMATTER_STYLE_INTEL);
+                ZydisFormatterSetProperty(&fmt, ZYDIS_FORMATTER_PROP_ADDR_PADDING_ABSOLUTE, ZYDIS_PADDING_DISABLED);
+                ZydisFormatterSetProperty(&fmt, ZYDIS_FORMATTER_PROP_DISP_PADDING, ZYDIS_PADDING_DISABLED);
+                ZydisFormatterSetProperty(&fmt, ZYDIS_FORMATTER_PROP_IMM_PADDING, ZYDIS_PADDING_DISABLED);
+                ZydisFormatterSetProperty(&fmt, ZYDIS_FORMATTER_PROP_HEX_UPPERCASE, ZYAN_FALSE);
+                if (i & 1) {
+                    ZydisFormatterSetProperty(&fmt, ZYDIS_FORMATTER_PROP_IMM_BASE, ZYDIS_NUMERIC_BASE_DEC);
+                    ZydisFormatterSetProperty(&fmt, ZYDIS_FORMATTER_PROP_IMM_SIGNEDNESS, ZYDIS_SIGNEDNESS_AUTO);
+                }
+                if (i & 2)
+                    ZydisFormatterSetProperty(&fmt, ZYDIS_FORMATTER_PROP_DISP_BASE, ZYDIS_NUMERIC_BASE_DEC);
+            }
+        }
+    };
+    static const Formats formats;
+    const auto small = [&](const auto &imm) {
+        if (!imm.size || imm.value.u < 1000)
+            return true;
+        const auto m = ins.mnemonic;
+        return imm.is_signed && imm.value.s >= -999 && imm.value.s < 0 &&
+               (m == ZYDIS_MNEMONIC_ADD || m == ZYDIS_MNEMONIC_SUB || m == ZYDIS_MNEMONIC_CMP || m == ZYDIS_MNEMONIC_IMUL);
+    };
+    const auto d = ins.raw.disp.value;
+    return formats.table[unsigned(small(ins.raw.imm[0]) && small(ins.raw.imm[1])) + 2 * unsigned(d >= -999 && d <= 999)];
+}
+
+std::string instruction_text(const ZydisFormatter &fmt, const Image &image, std::uint32_t ip, const FunctionOp &op,
+                             bool compact = false) {
     constexpr auto hints = ZYDIS_ATTRIB_HAS_BND | ZYDIS_ATTRIB_HAS_NOTRACK |
                            ZYDIS_ATTRIB_HAS_BRANCH_TAKEN | ZYDIS_ATTRIB_HAS_BRANCH_NOT_TAKEN;
     if (op.direct && op.ins.operand_count_visible == 1 && op.ins.raw.imm[0].is_relative && !(op.ins.attributes & hints))
         return std::string(ZydisMnemonicGetString(op.ins.mnemonic)) + " +0x" + hex_rva(*op.direct);
-    return assembly_text(fmt, image, ip, op);
+    return assembly_text(compact ? explain_formatter(op.ins) : fmt, image, ip, op);
 }
 
 NativeAnswer assembly_page(const ZydisFormatter &fmt, const Image &image, const FunctionCode &code, std::string scope,
-                           std::size_t limit, std::size_t skip, bool operands, RecentFunction *recent) {
+                           std::size_t limit, std::size_t skip, bool operands, RecentFunction *recent, bool compact = false) {
     NativeAnswer answer;
     answer.scope = "assembly" + scope;
     const auto first = std::min(skip, code.ops.size());
@@ -617,7 +722,7 @@ NativeAnswer assembly_page(const ZydisFormatter &fmt, const Image &image, const 
         const auto &[ip, op] = *it;
         std::string text;
         if (operands) {
-            text = instruction_text(fmt, image, ip, op);
+            text = instruction_text(fmt, image, ip, op, compact);
         } else {
             FunctionOp visible;
             visible.direct = op.direct;
@@ -625,7 +730,7 @@ NativeAnswer assembly_page(const ZydisFormatter &fmt, const Image &image, const 
             text = intel_decoder().read(bytes, visible.ins, visible.ops) ? instruction_text(fmt, image, ip, visible)
                                                                          : "(unformatted instruction)";
         }
-        if (block || ip != after || code.labels.contains(ip))
+        if (block || ip != after || op.incoming)
             answer.lines.push_back({ip, std::move(text)});
         else {
             answer.lines.back().text += '\n';
@@ -653,23 +758,125 @@ bool consumes_move(const BodyRow &row, std::uint32_t ip, const FunctionOp &op) {
             ZydisRegisterGetLargestEnclosing(ZYDIS_MACHINE_MODE_LONG_64, op.ops[0].reg.value));
 }
 
-FunctionBody plan_body(const Image &image, FunctionCode &code) {
+ZydisRegister full_register(ZydisRegister reg) {
+    return ZydisRegisterGetLargestEnclosing(ZYDIS_MACHINE_MODE_LONG_64, reg);
+}
+
+bool uses_address(const ZydisDecodedOperand &operand, ZydisRegister reg) {
+    return operand.type == ZYDIS_OPERAND_TYPE_MEMORY &&
+           (full_register(operand.mem.base) == reg || full_register(operand.mem.index) == reg);
+}
+
+// A temporary is disposable only after a full overwrite, on this path,
+// before a read. Limit the lookahead; an unproved case keeps both statements.
+bool overwritten_before_read(OpIterator it, OpIterator end, std::uint32_t ip, ZydisRegister reg) {
+    for (unsigned n = 0; n < 16 && it != end && it->first == ip; ++n, ++it) {
+        const auto &op = it->second;
+        const auto m = op.ins.mnemonic;
+        if (op.ins.attributes & special_prefix)
+            return false;
+        ip += op.ins.length;
+        if (m == ZYDIS_MNEMONIC_NOP)
+            continue;
+        if (m == ZYDIS_MNEMONIC_XOR || m == ZYDIS_MNEMONIC_SUB)
+            return op.ops[0].type == ZYDIS_OPERAND_TYPE_REGISTER && op.ops[1].type == ZYDIS_OPERAND_TYPE_REGISTER &&
+                   op.ops[0].reg.value == op.ops[1].reg.value && op.ops[0].size >= 32 &&
+                   full_register(op.ops[0].reg.value) == reg;
+        if (m != ZYDIS_MNEMONIC_MOV && m != ZYDIS_MNEMONIC_MOVZX && m != ZYDIS_MNEMONIC_MOVSX &&
+            m != ZYDIS_MNEMONIC_MOVSXD && m != ZYDIS_MNEMONIC_LEA)
+            return false;
+        const auto &dst = op.ops[0], &src = op.ops[1];
+        if (!integer_operand(dst) || !integer_operand(src) || uses_address(src, reg) || uses_address(dst, reg) ||
+            (src.type == ZYDIS_OPERAND_TYPE_REGISTER && full_register(src.reg.value) == reg))
+            return false;
+        if (dst.type == ZYDIS_OPERAND_TYPE_REGISTER && full_register(dst.reg.value) == reg)
+            return dst.size >= 32;
+    }
+    return false;
+}
+
+std::optional<BodyRowKind> folded_copy(const BodyRow &previous, OpIterator it, OpIterator end) {
+    if (previous.kind != BodyRowKind::Statement)
+        return {};
+    const auto &first = *previous.op;
+    const auto &[ip, op] = *it;
+    if (previous.rva + first.ins.length != ip || op.ins.mnemonic != ZYDIS_MNEMONIC_MOV ||
+        first.ins.mnemonic != ZYDIS_MNEMONIC_MOV || first.ops[0].type != ZYDIS_OPERAND_TYPE_REGISTER)
+        return {};
+    const auto tmp = first.ops[0].reg.value;
+    const auto full = full_register(tmp);
+    // Writes to SP can affect how a fault unwinds before the consumer completes.
+    if (full == ZYDIS_REGISTER_RSP)
+        return {};
+    const auto &dst = op.ops[0], &src = op.ops[1];
+    if (first.ops[0].size == 64 && first.ops[1].type != ZYDIS_OPERAND_TYPE_IMMEDIATE &&
+        dst.type == ZYDIS_OPERAND_TYPE_REGISTER && dst.size >= 32 && full_register(dst.reg.value) == full &&
+        src.type == ZYDIS_OPERAND_TYPE_MEMORY && op.ins.address_width == 64 && src.mem.base == tmp &&
+        full_register(src.mem.index) != full)
+        return BodyRowKind::PointerLoad;
+
+    if (src.type != ZYDIS_OPERAND_TYPE_REGISTER || src.reg.value != tmp || uses_address(dst, full) ||
+        (dst.type == ZYDIS_OPERAND_TYPE_REGISTER && full_register(dst.reg.value) == full))
+        return {};
+    if (overwritten_before_read(std::next(it), end, ip + op.ins.length, full))
+        return BodyRowKind::Copy;
+    return {};
+}
+
+// Compress only contiguous numbered registers, in their original stack order.
+std::string stack_text(const FunctionCode &code, const BodyRow &row, bool compact) {
+    auto it = code.ops.find(row.rva);
+    std::string text = row.op->ins.mnemonic == ZYDIS_MNEMONIC_PUSH ? "push(" : "pop(";
+    for (unsigned i = 0; i < row.count;) {
+        if (i)
+            text += ", ";
+        const auto first = it->second.ops[0].reg.value;
+        text += reg(first);
+        ++i;
+        ++it;
+        if (!compact || i + 1 >= row.count || first < ZYDIS_REGISTER_R8 || first > ZYDIS_REGISTER_R15)
+            continue;
+        const int step = it->second.ops[0].reg.value - first;
+        if (step != 1 && step != -1)
+            continue;
+        auto last = first;
+        auto probe = it;
+        unsigned consumed = 0;
+        while (i + consumed < row.count) {
+            const auto r = probe->second.ops[0].reg.value;
+            if (r < ZYDIS_REGISTER_R8 || r > ZYDIS_REGISTER_R15 || r - last != step)
+                break;
+            last = r;
+            ++probe;
+            ++consumed;
+        }
+        if (consumed >= 2) {
+            text += ".." + reg(last);
+            it = probe;
+            i += consumed;
+        }
+    }
+    return text + ");";
+}
+
+FunctionBody plan_body(FunctionCode &code) {
     analyze_flags(code);
-    const auto layout = shapes(image, code);
+    shape_branches(code);
     FunctionBody body;
     body.rows.reserve(code.ops.size());
-    bool new_block = true, meaningful = false;
+    bool new_block = true, meaningful = false, in_guard = false;
     ZydisMnemonic stack_run = ZYDIS_MNEMONIC_INVALID;
-    auto literal = [&](std::uint32_t ip, std::string text) {
-        body.rows.push_back({ip, BodyRowKind::Text, nullptr, std::move(text)});
+    auto append = [&](std::uint32_t ip, BodyRowKind kind, const FunctionOp *op, std::string text = {}) {
+        body.rows.push_back({.rva = ip, .kind = kind, .indented = in_guard, .op = op, .text = std::move(text)});
     };
+    auto literal = [&](std::uint32_t ip, std::string text) { append(ip, BodyRowKind::Text, nullptr, std::move(text)); };
     for (auto it = code.ops.begin(); it != code.ops.end(); ++it) {
         const auto &[ip, op] = *it;
         auto next = std::next(it);
         auto after = ip + op.ins.length;
         unsigned nops = 1;
         if (op.ins.mnemonic == ZYDIS_MNEMONIC_NOP && !(op.ins.attributes & special_prefix)) {
-            while (next != code.ops.end() && next->first == after && !code.labels.contains(after) &&
+            while (next != code.ops.end() && next->first == after && !next->second.incoming &&
                    next->second.ins.mnemonic == ZYDIS_MNEMONIC_NOP && !(next->second.ins.attributes & special_prefix)) {
                 ++nops;
                 after += next->second.ins.length;
@@ -677,7 +884,7 @@ FunctionBody plan_body(const Image &image, FunctionCode &code) {
             }
         }
         const bool gap = next == code.ops.end() || next->first != after;
-        const bool label = code.labels.contains(ip);
+        const bool label = op.incoming != 0;
         const bool head = new_block || label;
         new_block = gap || terminal(op) || op.ins.meta.category == ZYDIS_CATEGORY_COND_BR;
         if (head) {
@@ -685,44 +892,47 @@ FunctionBody plan_body(const Image &image, FunctionCode &code) {
             body.assembly_anchor_cost += 4 + hex_digits / 3;
             stack_run = ZYDIS_MNEMONIC_INVALID;
         }
-        if (label && !layout.hidden_labels.contains(ip))
+        if (op.guard_end) {
+            in_guard = false;
+            literal(ip, "}");
+        }
+        if (label && !op.hide_label)
             literal(ip, "L" + hex_rva(ip) + ":");
-        if (layout.heads.contains(ip))
+        if (op.loop_head)
             literal(ip, "do {");
-        if (layout.folded.contains(ip)) {
+        if (op.folded) {
             stack_run = ZYDIS_MNEMONIC_INVALID;
             continue;
         }
         if (nops > 1) {
             literal(ip, "/* " + std::to_string(nops) + " NOPs, " + std::to_string(after - ip) + " bytes */");
             meaningful = true;
-        } else if (const auto guard = layout.guards.find(ip); guard != layout.guards.end()) {
-            literal(guard->second.rva, guard->second.text);
-            meaningful = true;
-        } else if (layout.latches.contains(ip) || layout.predicates.contains(ip)) {
-            const auto p = layout.predicates.find(ip);
-            const auto pred = p == layout.predicates.end() ? flags_test(op.ins.mnemonic) : p->second;
-            const auto evidence = p == layout.predicates.end() ? ip : std::prev(it)->first;
-            literal(evidence, layout.latches.contains(ip) ? "} while (" + pred + ");"
-                                                          : "if (" + pred + ") " + transfer(code, *op.direct));
+        } else if (op.comparisons || op.loop_latch) {
+            // Each comparison is immediately followed by its branch. The
+            // first one is the evidence address for the whole condition.
+            const auto first = op.comparisons ? std::prev(it, 2 * op.comparisons - 1) : it;
+            append(first->first, BodyRowKind::Condition, &op);
+            in_guard = op.guard && !op.inline_guard;
             meaningful = true;
         } else if (can_lift(op)) {
             const auto m = op.ins.mnemonic;
             meaningful |= m != ZYDIS_MNEMONIC_RET;
             if (m == ZYDIS_MNEMONIC_PUSH || m == ZYDIS_MNEMONIC_POP) {
-                if (m == stack_run && !head && body.rows.back().text.size() < 100) {
-                    auto &line = body.rows.back().text;
-                    line.resize(line.size() - 2);
-                    line += ", " + reg(op.ops[0].reg.value) + ");";
-                } else {
-                    literal(ip, statement(image, code, ip, op));
-                }
+                if (m == stack_run && !head && body.rows.back().count < 16)
+                    ++body.rows.back().count;
+                else
+                    append(ip, BodyRowKind::Stack, &op);
                 stack_run = gap ? ZYDIS_MNEMONIC_INVALID : m;
                 if (!gap)
                     continue;
             } else if (!head && !body.rows.empty() && consumes_move(body.rows.back(), ip, op)) {
                 auto &row = body.rows.back();
                 row.kind = BodyRowKind::Update;
+                row.op = &op;
+            } else if (const auto kind = !head && !body.rows.empty() && m == ZYDIS_MNEMONIC_MOV ?
+                                         folded_copy(body.rows.back(), it, code.ops.end()) : std::nullopt) {
+                auto &row = body.rows.back();
+                row.kind = *kind;
                 row.op = &op;
             } else {
                 const bool compare = m == ZYDIS_MNEMONIC_CMP || m == ZYDIS_MNEMONIC_TEST;
@@ -738,12 +948,12 @@ FunctionBody plan_body(const Image &image, FunctionCode &code) {
                     const bool short_asm = compare || op.ins.meta.category == ZYDIS_CATEGORY_COND_BR ||
                                            (m == ZYDIS_MNEMONIC_CALL && op.direct);
                     body.has_short_assembly |= short_asm;
-                    body.rows.push_back({ip, short_asm ? BodyRowKind::ShortAssembly : BodyRowKind::Statement, &op, {}});
+                    append(ip, short_asm ? BodyRowKind::ShortAssembly : BodyRowKind::Statement, &op);
                 }
             }
         } else {
             body.inline_assembly = true;
-            body.rows.push_back({ip, BodyRowKind::Assembly, &op, {}});
+            append(ip, BodyRowKind::Assembly, &op);
         }
         stack_run = ZYDIS_MNEMONIC_INVALID;
         if (!terminal(op) && gap)
@@ -754,17 +964,58 @@ FunctionBody plan_body(const Image &image, FunctionCode &code) {
     return body;
 }
 
-const std::string &render_row(const Image &image, const FunctionCode &code, BodyRow &row) {
-    if (row.text.empty()) {
-        if (row.kind == BodyRowKind::Update) {
+// Build branch text only for the sampled or requested rows. All operands use
+// their own instruction address, including RIP-relative loads inside a guard.
+std::string render_condition(const Image &image, const FunctionCode &code, const BodyRow &row, bool compact) {
+    const auto &op = *row.op;
+    if (!op.comparisons)
+        return std::string("} while (") + flags_test(op.ins.mnemonic) + ");";
+    auto it = code.ops.find(row.rva);
+    std::string result = op.loop_latch ? "} while (" : "if (";
+    for (unsigned i = 0; i < op.comparisons; ++i) {
+        const auto cmp = it++;
+        const auto branch = (it++)->second.ins.mnemonic;
+        if (i)
+            result += op.guard ? " && " : " || ";
+        result += predicate(image, cmp, op.guard ? opposite(branch) : branch);
+    }
+    if (op.loop_latch)
+        return result + ");";
+    result += ") ";
+    if (op.inline_guard)
+        return result + statement(image, it->first, it->second, compact);
+    return result + (op.guard ? "{" : transfer(op));
+}
+
+const std::string &render_row(const Image &image, const FunctionCode &code, BodyRow &row, bool compact) {
+    if (row.kind != BodyRowKind::Text && (row.text.empty() || row.compact != compact)) {
+        row.compact = compact;
+        if (row.kind == BodyRowKind::Condition) {
+            row.text = render_condition(image, code, row, compact);
+        } else if (row.kind == BodyRowKind::Stack) {
+            row.text = stack_text(code, row, compact);
+        } else if (row.kind == BodyRowKind::Copy || row.kind == BodyRowKind::PointerLoad) {
+            const auto &first = code.ops.find(row.rva)->second;
+            const auto &op = *row.op;
+            const auto ip = row.rva + first.ins.length;
+            const bool pointer = row.kind == BodyRowKind::PointerLoad;
+            const auto &dst = op.ops[0], &src = first.ops[1];
+            const auto implied = compact && !pointer && dst.type == ZYDIS_OPERAND_TYPE_REGISTER ? dst.size : 0;
+            auto rhs = value(image, row.rva, first, src, implied);
+            if (pointer)
+                rhs = value(image, ip, op, op.ops[1], compact ? dst.size : 0, rhs);
+            const auto lhs_width = compact && !pointer && src.type == ZYDIS_OPERAND_TYPE_REGISTER ? src.size : 0;
+            row.text = value(image, ip, op, dst, lhs_width) + " = " + rhs + ";";
+        } else if (row.kind == BodyRowKind::Update) {
             const auto &move = code.ops.find(row.rva)->second;
             const auto &op = *row.op;
-            row.text = reg(op.ops[0].reg.value) + " = " + value(image, row.rva, move, move.ops[1]) + " " +
+            row.text = reg(op.ops[0].reg.value) + " = " +
+                value(image, row.rva, move, move.ops[1], compact ? op.ops[0].size : 0) + " " +
                 compound_operator(op.ins.mnemonic) + " " + value(image, row.rva + move.ins.length, op, op.ops[1]) + ";";
-        } else if (row.kind == BodyRowKind::Assembly || row.kind == BodyRowKind::ShortAssembly) {
-            row.text = instruction_text(intel_decoder().formatter, image, row.rva, *row.op);
+        } else if (row.kind == BodyRowKind::Assembly || (compact && row.kind == BodyRowKind::ShortAssembly)) {
+            row.text = instruction_text(intel_decoder().formatter, image, row.rva, *row.op, compact);
         } else {
-            row.text = statement(image, code, row.rva, *row.op);
+            row.text = statement(image, row.rva, *row.op, compact);
         }
     }
     return row.text;
@@ -790,13 +1041,13 @@ std::size_t sampled_cost(Iterator it, std::size_t size, Cost cost) {
 bool prefer_assembly(const Image &image, const FunctionCode &code, FunctionBody &body) {
     if (!body.prefer_assembly.has_value()) {
         auto pseudo = sampled_cost(body.rows.begin(), body.rows.size(), [&](BodyRow &row) {
-            const auto &text = render_row(image, code, row);
+            const auto &text = render_row(image, code, row, true);
             return estimate(text) + !text.ends_with(';');
         });
         if (body.inline_assembly || body.has_short_assembly)
             pseudo += estimate("; inline assembly");
         const auto assembly = body.assembly_anchor_cost + sampled_cost(code.ops.begin(), code.ops.size(), [&](const auto &op) {
-            return 1 + estimate(instruction_text(intel_decoder().formatter, image, op.first, op.second));
+            return 1 + estimate(instruction_text(intel_decoder().formatter, image, op.first, op.second, true));
         });
         body.prefer_assembly = pseudo >= assembly;
     }
@@ -819,11 +1070,9 @@ NativeAnswer body_page(const Image &image, const FunctionCode &code, FunctionBod
         auto &row = body.rows[i];
         if (i != first)
             line.text += '\n';
-        if (mode == NativeMode::Decompile && row.kind == BodyRowKind::ShortAssembly) {
-            line.text += statement(image, code, row.rva, *row.op);
-            continue;
-        }
-        const auto &text = render_row(image, code, row);
+        if (row.indented)
+            line.text += "  ";
+        const auto &text = render_row(image, code, row, mode == NativeMode::Explain);
         if (mode == NativeMode::Decompile && row.kind == BodyRowKind::Assembly)
             line.text.append("asm { ").append(text).append(" }");
         else
@@ -867,6 +1116,7 @@ NativeAnswer explain_function(const Image &image, std::uint32_t start, std::opti
     if (fresh) {
         code.fragment = fragment;
         discover(image, start, end, recent || mode != NativeMode::FunctionAssembly, code);
+        link_targets(code);
     }
     if (code.ops.empty()) {
         error.error = "could not decode function entry";
@@ -883,7 +1133,7 @@ NativeAnswer explain_function(const Image &image, std::uint32_t start, std::opti
     if (mode == NativeMode::FunctionAssembly)
         return assembly_page(fmt, image, code, std::move(scope), limit, skip, recent != nullptr, recent);
     if (mode == NativeMode::Explain && code.ops.size() <= 2 && terminal(code.ops.rbegin()->second))
-        return assembly_page(fmt, image, code, std::move(scope), limit, skip, true, recent);
+        return assembly_page(fmt, image, code, std::move(scope), limit, skip, true, recent, true);
 
     std::optional<std::string> local_leaf;
     auto &leaf = recent ? recent->leaf : local_leaf;
@@ -903,8 +1153,8 @@ NativeAnswer explain_function(const Image &image, std::uint32_t start, std::opti
                 bool head = true;
                 std::uint32_t after = 0;
                 for (const auto &[ip, op] : code.ops) {
-                    assembly += 1 + estimate(instruction_text(fmt, image, ip, op));
-                    if (head || ip != after || code.labels.contains(ip))
+                    assembly += 1 + estimate(instruction_text(fmt, image, ip, op, true));
+                    if (head || ip != after || op.incoming)
                         assembly += 4 + hex_rva(ip).size() / 3;
                     if (assembly > cost)
                         break;
@@ -912,7 +1162,7 @@ NativeAnswer explain_function(const Image &image, std::uint32_t start, std::opti
                     after = ip + op.ins.length;
                 }
                 if (cost >= assembly)
-                    return assembly_page(fmt, image, code, std::move(scope), limit, skip, true, recent);
+                    return assembly_page(fmt, image, code, std::move(scope), limit, skip, true, recent, true);
             }
         }
         NativeAnswer answer;
@@ -937,9 +1187,9 @@ NativeAnswer explain_function(const Image &image, std::uint32_t start, std::opti
     std::optional<FunctionBody> local_body;
     auto &body = recent ? recent->body : local_body;
     if (!body)
-        body.emplace(plan_body(image, code));
+        body.emplace(plan_body(code));
     auto answer = mode == NativeMode::Explain && prefer_assembly(image, code, *body)
-        ? assembly_page(fmt, image, code, std::move(scope), limit, skip, true, recent)
+        ? assembly_page(fmt, image, code, std::move(scope), limit, skip, true, recent, true)
         : body_page(image, code, *body, std::move(scope), mode, limit, skip);
     if (mode == NativeMode::Explain)
         answer.resume_rva = code.resume_rva;

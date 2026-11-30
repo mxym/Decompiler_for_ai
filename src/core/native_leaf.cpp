@@ -69,52 +69,45 @@ std::optional<Value> operand(const State &s, const ZydisDecodedOperand &op, unsi
     }
     return {};
 }
+struct Relation {
+    const char *op;
+    bool signed_operands = false;
+};
+Relation relation(bool test, ZydisMnemonic branch) {
+    switch (branch) {
+    case ZYDIS_MNEMONIC_JZ:   return {" == "};
+    case ZYDIS_MNEMONIC_JNZ:  return {" != "};
+    case ZYDIS_MNEMONIC_JB:   return {" < "};
+    case ZYDIS_MNEMONIC_JNB:  return {" >= "};
+    case ZYDIS_MNEMONIC_JBE:  return {" <= "};
+    case ZYDIS_MNEMONIC_JNBE: return {" > "};
+    case ZYDIS_MNEMONIC_JL:   return {" < ", true};
+    case ZYDIS_MNEMONIC_JNL:  return {" >= ", true};
+    case ZYDIS_MNEMONIC_JLE:  return {" <= ", true};
+    case ZYDIS_MNEMONIC_JNLE: return {" > ", true};
+    case ZYDIS_MNEMONIC_JS:   return {test ? " < " : nullptr, true};
+    case ZYDIS_MNEMONIC_JNS:  return {test ? " >= " : nullptr, true};
+    default: return {nullptr};
+    }
+}
 std::optional<std::string> condition(const Comparison &c, ZydisMnemonic branch) {
+    const auto rel = relation(c.test, branch);
+    if (!rel.op)
+        return {};
     auto left = c.left.text, right = c.right.text;
     if (c.test) {
         if (left != right)
             left = "(" + left + " & " + right + ")";
-        if (branch == ZYDIS_MNEMONIC_JS || branch == ZYDIS_MNEMONIC_JNS)
-            return cast(c.left.width, left, true) + (branch == ZYDIS_MNEMONIC_JS ? " < 0" : " >= 0");
+        // TEST clears CF and OF. Unsigned comparisons against zero implement
+        // JB/JAE/JBE/JA even when the tested operands differ.
         right = "0";
     }
-    const char *op;
-    switch (branch) {
-    case ZYDIS_MNEMONIC_JZ:
-        op = " == ";
-        break;
-    case ZYDIS_MNEMONIC_JNZ:
-        op = " != ";
-        break;
-    case ZYDIS_MNEMONIC_JB:
-        op = " < ";
-        break;
-    case ZYDIS_MNEMONIC_JNB:
-        op = " >= ";
-        break;
-    case ZYDIS_MNEMONIC_JBE:
-        op = " <= ";
-        break;
-    case ZYDIS_MNEMONIC_JNBE:
-        op = " > ";
-        break;
-    case ZYDIS_MNEMONIC_JL:
-    case ZYDIS_MNEMONIC_JNL:
-    case ZYDIS_MNEMONIC_JLE:
-    case ZYDIS_MNEMONIC_JNLE:
+    if (rel.signed_operands) {
         left = cast(c.left.width, left, true);
-        right = cast(c.left.width, right, true);
-        op = branch == ZYDIS_MNEMONIC_JL    ? " < "
-             : branch == ZYDIS_MNEMONIC_JNL ? " >= "
-             : branch == ZYDIS_MNEMONIC_JLE ? " <= "
-                                            : " > ";
-        break;
-    default:
-        return {};
+        if (branch != ZYDIS_MNEMONIC_JS && branch != ZYDIS_MNEMONIC_JNS)
+            right = cast(c.left.width, right, true);
     }
-    // TEST clears CF and OF. Unsigned comparisons against zero implement
-    // JB/JAE/JBE/JA even when the tested operands differ.
-    return left + op + right;
+    return left + rel.op + right;
 }
 
 ZydisMnemonic branch_for_select(ZydisMnemonic m) {
@@ -364,6 +357,10 @@ std::optional<std::string> evaluate(const FunctionCode &code, std::uint32_t ip, 
     return {};
 }
 } // namespace
+
+bool comparison_supported(ZydisMnemonic operation, ZydisMnemonic branch) {
+    return relation(operation == ZYDIS_MNEMONIC_TEST, branch).op != nullptr;
+}
 
 std::optional<std::string> comparison_condition(ZydisMnemonic operation, ZydisMnemonic branch, unsigned bits,
                                                 std::string left, std::string right) {

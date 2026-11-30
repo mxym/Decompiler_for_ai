@@ -104,7 +104,7 @@ def check_inline_assembly_scope(exe, directory):
         scope = full["scope"]
         assert scope.startswith("pseudo-C") and "inline assembly" in scope, full
         assert first["scope"] == inline["scope"] == scope
-        expected = "asm { rol eax, 0x01 }" if mode == "decompile" else "rol eax, 0x01"
+        expected = "asm { rol eax, 0x01 }" if mode == "decompile" else "rol eax, 1"
         evidence = 0x1035 if mode == "decompile" else 0x1006
         assert inline["lines"] == [{"rva": evidence, "text": expected}], inline
         assert "rol" not in first["lines"][0]["text"]

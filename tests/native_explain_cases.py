@@ -90,7 +90,7 @@ def check_explain_cases(exe, directory, program):
     b = query(huge_addr, "--from=" + a["resume_from"])
     assert int(b["resume_from"], 16) == huge_addr + 8193 and "4096 NOPs" in content(b)
     c = query(huge_addr, "--from=" + b["resume_from"])
-    assert "fragment" in c["scope"] and "resume_from" not in c and "mem32[rcx] = edx;" in content(c)
+    assert "fragment" in c["scope"] and "resume_from" not in c and "[rcx] = edx;" in content(c)
     leaf = addr["leaf"]
     fragment = query(leaf, f"--from={leaf + 2:x}")
     assert "fragment" in fragment["scope"] and "arg1" not in content(fragment)
@@ -112,7 +112,7 @@ def check_explain_cases(exe, directory, program):
     fork_page = query(start)
     assert f"{target:x}" in content(fork_page) and "resume_from" in fork_page
     tail = content(query(start, f"--from=0x{target:x}"))
-    assert "mem32[rcx] = edx;" in tail or "mov [rcx], edx" in tail, tail
+    assert "[rcx] = edx;" in tail or "mov [rcx], edx" in tail, tail
 
     # A gap in .pdata can leave the entry inferred even when the continuation
     # itself has a runtime entry. Every advertised resume point is usable.
@@ -124,7 +124,7 @@ def check_explain_cases(exe, directory, program):
     assert "inferred extent" in inferred["scope"] and int(inferred["resume_from"], 16) == start + 4096
     continued = query(start, "--from=" + inferred["resume_from"])
     assert "fragment" in continued["scope"] and "resume_from" not in continued
-    assert "mem32[rcx] = edx;" in content(continued) or "mov [rcx], edx" in content(continued)
+    assert "[rcx] = edx;" in content(continued) or "mov [rcx], edx" in content(continued)
 
     # A higher-priority executable mapping starts inside this function.
     # Decoding directly from the entry's span would silently read the NOPs.
@@ -140,3 +140,87 @@ def check_explain_cases(exe, directory, program):
     path.write_bytes(image)
     overlap, = session([f"decompile {start:x}"])
     assert "eax = 42;" in content(overlap) and "NOPs" not in content(overlap), overlap
+
+    # Each body saves/restores registers so the automatic view includes pseudo-C.
+    cases = {
+        "pointer": "48 8b 01 48 8b 40 10 48 89 02",
+        "pointer32": "48 8b 01 8b 40 10 89 02",
+        "address32": "48 8b 01 67 48 8b 40 10",
+        "stack_pointer": "48 8b 21 48 8b 64 24 10",
+        "index_alias": "48 8b 01 48 8b 44 00 08 48 89 02",
+        "segments": "65 48 8b 01 64 48 8b 40 10 48 89 02",
+        "copy": "8b 01 89 02 b8 2a 00 00 00",
+        "still_read": "8b 01 89 02 01 c3 b8 2a 00 00 00",
+        "partial_write": "8b 01 89 02 b0 2a",
+        "call": "8b 01 89 02 ff d3 b8 2a 00 00 00",
+        "address_read": "8b 01 89 02 8b 00 31 c0",
+        "store_address": "48 8b 01 48 89 00 31 c0",
+        "store_entry": "75 02 8b 01 89 02 31 c0",
+        "byte_alias": "8a 21 88 22 8a d0 31 c0",
+        "width": "c6 01 01 c7 02 02 00 00 00 0f b6 01",
+        "stack": "41 57 41 56 41 55 41 54 56 57 5f 5e 41 5c 41 5d 41 5e 41 5f",
+        "and": "85 c9 74 07 83 3a 00 74 02 89 01",
+        "three": "85 c9 74 0b 85 d2 74 07 83 3a 00 74 02 89 01",
+        "block": "85 c9 74 05 89 01 89 51 04",
+        "guard_rip": "85 c9 74 06 89 05 10 00 00 00",
+        "long_chain": "85 c9 74 16 85 d2 74 12 85 c0 74 0e 85 db 74 0a 85 f6 74 06 85 ff 74 02 89 01",
+        "cmp_sign": "39 d1 78 02 89 01",
+        "parity": "85 c9 7b 02 89 01",
+        "guard_asm": "85 c9 74 02 d1 c1",
+        "or": "85 c9 74 05 85 d2 74 01 c3 89 01",
+        "cmp_entry": "75 04 85 c9 74 07 83 3a 00 74 02 89 01",
+        "block_entry": "75 06 85 c9 74 05 89 01 89 51 04",
+        "flags": "85 c9 74 07 83 3a 00 74 02 89 01 11 c0",
+        "numbers": "48 83 c0 f8 11 c8 c1 c0 05 81 e1 00 00 f0 ff 11 c8",
+    }
+    image, starts = program([bytes.fromhex("53 55 56 57 " + b + " 5f 5e 5d 5b c3") for b in cases.values()])
+    path.write_bytes(image)
+    addr = dict(zip(cases, starts))
+    result = iter(session([f"{mode} {ip:x} 128" for ip in starts
+                           for mode in ("explain", "decompile", "function-asm", "explain")]))
+    auto, full, asm = {}, {}, {}
+    for name in cases:
+        first, explicit, raw, repeated = (next(result) for _ in range(4))
+        assert first == repeated and first["scope"].startswith("pseudo-C"), (name, first)
+        auto[name], full[name], asm[name] = map(content, (first, explicit, raw))
+
+    assert "rax = [mem64[rcx]+16];\n[rdx] = rax;" in auto["pointer"]
+    assert "rax = mem64[mem64[rcx]+16];\nmem64[rdx] = rax;" in full["pointer"]
+    assert "eax = [mem64[rcx]+16];" in auto["pointer32"]
+    assert "rax = [rcx];\nrax = [u32(eax+16)];" in auto["address32"]
+    assert "rsp = [rcx];\nrsp = [rsp+16];" in auto["stack_pointer"]
+    assert "rax = [rcx];\nrax = [rax+rax+8];" in auto["index_alias"]
+    assert "rax = [fs.base+(mem64[gs.base+(rcx)]+16)];" in auto["segments"]
+    assert "mem32[rdx] = mem32[rcx];\neax = 42;" in auto["copy"]
+    for name in ("still_read", "partial_write", "call", "address_read"):
+        assert "eax = [rcx];\n[rdx] = eax;" in auto[name], (name, auto[name])
+    assert "rax = [rcx];\n[rax] = rax;" in auto["store_address"]
+    assert f"eax = [rcx];\nL{addr['store_entry'] + 8:x}:\n[rdx] = eax;" in auto["store_entry"]
+    assert "ah = [rcx];\n[rdx] = ah;" in auto["byte_alias"]
+    assert "mem8[rcx] = 1;\nmem32[rdx] = 2;\neax = u8(mem8[rcx]);" in auto["width"]
+    assert "r15..r12, rsi, rdi);" in auto["stack"] and "r12..r15, rdi, rsi" in auto["stack"]
+    assert "r15, r14, r13, r12" in full["stack"] and "r12, r13, r14, r15" in full["stack"]
+    assert "if (ecx != 0 && mem32[rdx] != 0) mem32[rcx] = eax;" in full["and"]
+    assert "if (ecx != 0 && edx != 0 && mem32[rdx] != 0) [rcx] = eax;" in auto["three"]
+    assert "if (ecx != 0) {\n  [rcx] = eax;\n  [rcx+4] = edx;\n}" in auto["block"]
+    assert f"if (ecx != 0) [image+0x{addr['guard_rip'] + 30:x}] = eax;" in auto["guard_rip"]
+    target = addr["long_chain"] + 30
+    assert f"ebx == 0) goto L{target:x};\nif (esi != 0 && edi != 0) [rcx] = eax;\nL{target:x}:" in auto["long_chain"]
+    assert "flags = cmp32(ecx, edx);\nif (SF) goto L" in full["cmp_sign"]
+    assert "flags = test32(ecx, ecx);\nif (!PF) goto L" in full["parity"]
+    assert "if (ecx != 0) {\n  rol ecx, 1\n}" in auto["guard_asm"]
+    target = addr["or"] + 13
+    assert f"if (ecx == 0 || edx == 0) goto L{target:x};\nret();\nL{target:x}:" in auto["or"]
+    assert " && " not in auto["cmp_entry"] and f"L{addr['cmp_entry'] + 10:x}:" in auto["cmp_entry"]
+    assert "goto L" in auto["block_entry"] and " {" not in auto["block_entry"]
+    assert auto["flags"].count("jz ") == 2 and "adc eax, eax" in auto["flags"]
+    assert "add rax, -8" in auto["numbers"] and "and ecx, 0xfff00000" in auto["numbers"]
+    assert "rol eax, 5" in auto["numbers"] and "rol eax, 0x05" in asm["numbers"]
+
+    # A merged condition starts at its first comparison. The close brace
+    # points to the join instruction, even when it begins a new page.
+    first, brace, raw = session([f"explain {addr['and']:x} 1 1", f"explain {addr['block']:x} 1 4",
+                                 f"asm {addr['and'] + 4:x} 4"])
+    assert first["lines"][0]["rva"] == raw["lines"][0]["rva"] == addr["and"] + 4
+    assert "test ecx, ecx" in content(raw)
+    assert brace["lines"] == [{"rva": addr["block"] + 13, "text": "}"}]
