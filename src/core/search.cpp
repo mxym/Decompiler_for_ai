@@ -441,20 +441,13 @@ struct FileSearch {
         if (attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_SPARSE_FILE))
             return false; // Allocated extents already give a cheaper, exact filter.
 #endif
-        auto purpose = std::string("search-blocks-v1");
-        if (options.zip_member) purpose += ":zip:" + std::to_string(*options.zip_member) + ":" + std::to_string(member_crc);
-        search_detail::BlockIndex index(display_path, length, purpose);
+        search_detail::BlockIndex index(display_path, length, options.zip_member, member_crc);
         if (!index.cacheable()) return false;
         const bool loaded = index.load();
         if (!loaded && !options.build_index) return false;
         std::vector<search_detail::BlockMask> words;
-        for (const auto &term : plan.terms) {
-            const auto keys = term.pattern.keys();
-            words.push_back(search_detail::word_mask(keys.first(std::min(keys.size(), index.prefix))));
-        }
-        auto possible = [&](const auto &mask) {
-            return std::any_of(words.begin(), words.end(), [&](const auto &word) { return mask.includes(word); });
-        };
+        for (const auto &term : plan.terms)
+            words.push_back(index.query_mask(term.pattern));
         if (!loaded) {
             search_detail::BlockMask combined;
             const auto ahead = std::max(index.prefix - 1, plan.max_size - 1 + options.context);
@@ -463,7 +456,7 @@ struct FileSearch {
                     const auto end = first + std::min(block_size, last-first);
                     const auto overlap = std::min(index.prefix-1, bytes.size()-end);
                     const auto mask = search_detail::file_block_mask(bytes.subspan(first, end-first+overlap), end-first);
-                    if (possible(mask)) window(bytes, base, first, end);
+                    if (mask.includes_any(words)) window(bytes, base, first, end);
                     if (stats.limit_reached) break;
                     for (std::size_t j=0; j<combined.bits.size(); ++j)
                         combined.bits[j] |= mask.bits[j];
@@ -479,18 +472,9 @@ struct FileSearch {
             if (ok && !stats.limit_reached) index.save();
             return ok;
         }
-        ByteRanges ranges;
-        std::size_t first = 0, selected = 0;
-        for (const auto &run : index.runs) {
-            const auto end = run.end == index.count ? length : std::size_t(run.end)*index.step;
-            if (possible(run.mask)) {
-                if (!ranges.empty() && ranges.back().second == first) ranges.back().second = end;
-                else ranges.emplace_back(first, end);
-                selected += end-first;
-            }
-            first = end;
-        }
-        if (selected > length - length/4) return false;
+        const auto selection = index.select(words, 0, length);
+        if (!selection) return false;
+        const auto &[ranges, selected] = *selection;
         if (ranges.empty()) return true;
         if (selected >= (8u<<20) && (stored || selected/ranges.size() >= (1u<<20)))
             return read_windows(length, plan.max_size-1+options.context,
@@ -561,7 +545,7 @@ struct FileSearch {
                     hit(h.encoding == "utf16le" ? 1 : 0, data, 0, static_cast<std::size_t>(h.offset));
                 resume = page.limited;
             } while (resume && !stats.limit_reached);
-        } else if (length && *length >= (8u << 20)) {
+        } else if (length && *length >= search_detail::BlockIndex::min_file) {
             if (!indexed(*length) && !stream(*length)) return false;
         } else if (stored) {
             window(stored->bytes,0,0,stored->bytes.size());

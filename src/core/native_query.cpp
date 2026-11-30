@@ -4,6 +4,7 @@
 #include "native_decompile.hpp"
 #include "native_function.hpp"
 #include "native_flow.hpp"
+#include "search_blocks.hpp"
 #include "session_search.hpp"
 #include "native_local.hpp"
 #include "native_member.hpp"
@@ -208,6 +209,7 @@ NativeAnswer visit_native_session(const std::filesystem::path &path, std::option
             return err;
         }
         native::ReferenceIndex index;
+        std::optional<search_detail::BlockIndex> search_index;
         std::optional<SessionSearch> strings;
         std::pair<std::size_t,std::size_t> selected_bytes{};
         std::optional<native::FlowSession> flow;
@@ -241,8 +243,13 @@ NativeAnswer visit_native_session(const std::filesystem::path &path, std::option
                     }
                     if (!strings || *range != selected_bytes) {
                         selected_bytes = *range;
+                        if (!search_index && range->second >= search_detail::BlockIndex::min_file) {
+                            search_index.emplace(path, bytes.size(), member, crc);
+                            search_index->load();
+                        }
+                        const auto *blocks = search_index && search_index->loaded() ? &*search_index : nullptr;
                         strings.emplace(bytes.subspan(range->first, range->second), gpu, search_ignore_case,
-                                        range->first, mapping);
+                                        range->first, mapping, blocks);
                     }
                 }
                 if (!strings) {

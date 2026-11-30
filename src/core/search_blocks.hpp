@@ -7,6 +7,7 @@
 #include <array>
 #include <cstring>
 #include <optional>
+#include <string>
 
 namespace dfa::search_detail {
 // Two necessary conditions: a folded byte must occur and each successive
@@ -24,6 +25,9 @@ struct BlockMask {
         for (std::size_t i=0; i<grams.size(); ++i)
             if (word.grams[i] & ~grams[i]) return false;
         return true;
+    }
+    bool includes_any(std::span<const BlockMask> words) const {
+        return std::any_of(words.begin(), words.end(), [&](const auto &word) { return includes(word); });
     }
 };
 static_assert(sizeof(BlockMask)==96);
@@ -137,20 +141,59 @@ struct MaskRun {
     std::uint32_t end; // Exclusive block ordinal.
 };
 
+struct BlockSelection {
+    MappedFile::Ranges ranges; // Candidate starts relative to the selected view.
+    std::size_t bytes = 0;
+};
+
 class BlockIndex {
   public:
     static constexpr std::size_t prefix = 64, min_block = 256u << 10;
+    static constexpr std::size_t min_file = 8u << 20;
     std::size_t step = min_block, count;
-    std::vector<MaskRun> runs;
 
-    BlockIndex(const std::filesystem::path &file, std::size_t length, std::string_view purpose)
-        : size_(length), key_(native::cache_path(file,length,purpose,native::CacheStamp::FileIdentity)) {
+    BlockIndex(const std::filesystem::path &file, std::size_t length, std::optional<std::uint32_t> member,
+               std::uint32_t crc) : size_(length) {
+        auto purpose = std::string("search-blocks-v1");
+        if (member) purpose += ":zip:" + std::to_string(*member) + ":" + std::to_string(crc);
+        key_ = native::cache_path(file, length, purpose, native::CacheStamp::FileIdentity);
         while ((length - 1) / step >= (16u << 20) / legacy_size)
             step *= 2;
         count = 1 + (length - 1) / step;
     }
 
     bool cacheable() const { return !key_.empty(); }
+    bool loaded() const { return !runs.empty(); }
+
+    static BlockMask query_mask(const Pattern &pattern) {
+        const auto keys = pattern.keys();
+        return word_mask(keys.first(std::min(keys.size(), prefix)));
+    }
+
+    // The saved mask includes the following prefix - 1 bytes. It filters
+    // candidate starts, so an exact match may extend beyond a selected run.
+    std::optional<BlockSelection> select(std::span<const BlockMask> words, std::size_t begin, std::size_t end) const {
+        if (runs.empty() || end > size_ || begin > end)
+            return {};
+        auto run = std::upper_bound(runs.begin(), runs.end(), begin / step,
+                                    [](std::size_t block, const MaskRun &r) { return block < r.end; });
+        BlockSelection selection;
+        const auto length = end - begin;
+        for (auto first = begin; first < end; ++run) {
+            const auto last = std::min(end, run->end == count ? size_ : std::size_t(run->end) * step);
+            if (run->mask.includes_any(words)) {
+                selection.bytes += last - first;
+                if (selection.bytes > length - length / 4)
+                    return {};
+                if (!selection.ranges.empty() && selection.ranges.back().second == first - begin)
+                    selection.ranges.back().second = last - begin;
+                else
+                    selection.ranges.emplace_back(first - begin, last - begin);
+            }
+            first = last;
+        }
+        return selection;
+    }
 
     void append(const BlockMask &mask, std::uint32_t end) {
         if (!runs.empty() && runs.back().mask == mask)
@@ -270,6 +313,7 @@ class BlockIndex {
     static constexpr std::size_t row_size = 4 + sizeof(BlockMask);
     std::size_t size_;
     std::filesystem::path key_;
+    std::vector<MaskRun> runs;
     static std::uint32_t read32(const std::uint8_t *p) {
         std::uint32_t value;
         std::memcpy(&value, p, 4);

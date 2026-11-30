@@ -7,11 +7,13 @@
 #include <optional>
 
 namespace dfa {
+namespace search_detail { class BlockIndex; }
+
 class SessionSearch {
 public:
     SessionSearch(std::span<const std::uint8_t> bytes, GpuMode gpu, bool fold, std::size_t offset = 0,
-                  const MappedFile *file = nullptr)
-        : data(bytes), mode(gpu), ignore_case(fold), file_offset(offset) {
+                  const MappedFile *file = nullptr, const search_detail::BlockIndex *index = nullptr)
+        : data(bytes), mode(gpu), ignore_case(fold), file_offset(offset), block_index(index) {
         if (file && bytes.size() >= (8u << 20))
             allocated = file->allocated_ranges();
     }
@@ -25,17 +27,18 @@ private:
     bool ignore_case, active = false, failed = false, words_dirty = true;
     std::array<std::optional<Pattern>, 2> patterns;
     std::array<std::size_t, 2> next{};
-    std::size_t cursor = 0, previous_scan = 0;
+    std::size_t cursor = 0, skipped_bytes = 0, previous_scan = 0;
     std::size_t file_offset, dense_end = 0, found_base = 0, found_end = 0, found_pos = 0;
     std::string_view narrow_encoding;
     std::vector<std::uint16_t> words;
     std::vector<gpu::Buffer> resident;
     gpu::Buffer scratch, terms, offsets;
     std::vector<std::uint32_t> found;
+    const search_detail::BlockIndex *block_index;
     std::optional<MappedFile::Ranges> allocated;
     MappedFile::Ranges candidates;
     std::size_t range_index = 0;
-    bool sparse = false;
+    bool filtered = false;
     bool emit(NativeAnswer &out, unsigned term, std::size_t at, unsigned limit);
     bool scan_cpu(NativeAnswer &out, std::size_t end, unsigned limit);
     bool consume_hits(NativeAnswer &out, unsigned limit);

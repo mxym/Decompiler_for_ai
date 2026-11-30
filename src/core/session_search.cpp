@@ -1,4 +1,5 @@
 #include "session_search.hpp"
+#include "search_blocks.hpp"
 #include <stdexcept>
 
 namespace dfa {
@@ -46,7 +47,7 @@ bool SessionSearch::scan_cpu(NativeAnswer &out, std::size_t end, unsigned limit)
 }
 std::optional<bool> SessionSearch::scan_gpu(gpu::Device &d, NativeAnswer &out, std::size_t base, std::size_t end,
                                             unsigned limit) {
-    const bool short_extent = sparse && end - cursor < tile_size / 4;
+    const bool short_extent = filtered && end - cursor < tile_size / 4;
     if (short_extent)
         base = cursor;
     const auto id = base / tile_size;
@@ -119,15 +120,18 @@ NativeAnswer SessionSearch::query(std::string_view word, std::uint32_t limit, bo
             out.error = "expected search text";
             return out;
         }
-        previous_scan = std::max(previous_scan, cursor);
+        // Crossing an excluded range does not warm its bytes for a later query.
+        previous_scan = std::max(previous_scan, cursor - skipped_bytes);
+        skipped_bytes = 0;
         narrow_encoding =
             std::all_of(word.begin(), word.end(), [](unsigned char c) { return c < 128; }) ? "ascii" : "utf8";
         patterns[0].emplace(word, ignore_case, false);
         patterns[1].emplace(word, ignore_case, true);
-        sparse = allocated.has_value() && word.find_first_not_of('\0') != std::string_view::npos;
+        filtered = false;
         range_index = 0;
         candidates.clear();
-        if (sparse) {
+        if (allocated && word.find_first_not_of('\0') != std::string_view::npos) {
+            filtered = true;
             const auto before = std::max(patterns[0]->size(), patterns[1]->size()) - 1;
             for (const auto &[a, b] : *allocated) {
                 const auto lo = std::max(file_offset, a - std::min(a, before));
@@ -138,6 +142,17 @@ NativeAnswer SessionSearch::query(std::string_view word, std::uint32_t limit, bo
                     candidates.back().second = std::max(candidates.back().second, hi - file_offset);
                 else
                     candidates.emplace_back(lo - file_offset, hi - file_offset);
+            }
+        } else if (block_index) {
+            std::array<search_detail::BlockMask, 2> masks;
+            std::size_t count = 0;
+            for (const auto &pattern : patterns)
+                if (pattern->size())
+                    masks[count++] = block_index->query_mask(*pattern);
+            if (auto selected = block_index->select(std::span(masks).first(count), file_offset,
+                                                    file_offset + data.size())) {
+                candidates = std::move(selected->ranges);
+                filtered = true;
             }
         }
         words.clear();
@@ -165,14 +180,17 @@ NativeAnswer SessionSearch::query(std::string_view word, std::uint32_t limit, bo
             continue;
         }
         auto range_end = data.size();
-        if (sparse) {
+        if (filtered) {
             while (range_index < candidates.size() && candidates[range_index].second <= cursor)
                 ++range_index;
             if (range_index == candidates.size()) {
+                skipped_bytes += data.size() - cursor;
                 cursor = data.size();
                 break;
             }
-            cursor = std::max(cursor, candidates[range_index].first);
+            const auto start = std::max(cursor, candidates[range_index].first);
+            skipped_bytes += start - cursor;
+            cursor = start;
             range_end = candidates[range_index].second;
         }
         const auto base = cursor / tile_size * tile_size;

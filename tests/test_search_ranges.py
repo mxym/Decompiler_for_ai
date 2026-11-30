@@ -29,6 +29,12 @@ def query(binary, path, words, *flags):
     return [json.loads(line) for line in proc.stdout.splitlines()]
 
 
+def session_hits(binary, path, words, *flags):
+    commands = "".join(f"search {word}\n" for word in words)
+    output = subprocess.check_output([binary, path, "--session", *flags], input=commands.encode(), timeout=20)
+    return [json.loads(line)["hits"] for line in output.splitlines()]
+
+
 def check_periodic_index(binary, tmp, cache):
     path = tmp / "catalog.dat"
     record = b"".join(
@@ -110,6 +116,9 @@ def check_member_search(binary, tmp):
             assert [(r["offset"], r["encoding"]) for r in rows] == [(offset,"utf16le"),(len(payload)-7,"ascii")]
             assert all(Path(r["file"]) == archive and r["zip_member"] == member for r in rows)
         assert query(binary, archive, words, flag, "--search-limit=1") == rows[:1]
+        assert session_hits(binary, archive, words, flag) == [
+            [{"offset": offset, "encoding": "utf16le"}], [{"offset": len(payload) - 7, "encoding": "ascii"}],
+        ]
     for member in (0, 1, 3, 4):
         proc = subprocess.run([binary, archive, f"--zip-member={member}", "--search=other-tag", "--json"],
                               capture_output=True)
@@ -217,6 +226,9 @@ def main():
         legacy=b"ARSBLK01"+struct.pack("<I",zlib.crc32(payload))+payload
         saved.write_bytes(legacy)
         assert query(binary,dense,words,"--search-index","--search-ignore-case")==expected_rows
+        assert session_hits(binary, dense, ["Control02Test"], "--search-ignore-case") == [
+            [{"offset": (1 << 20) - 3, "encoding": "ascii"}]
+        ]
         assert saved.read_bytes()==legacy
         # Include matches spanning a block, an odd UTF-16 start, and a
         # pattern whose verified suffix is longer than the indexed prefix.
@@ -231,6 +243,7 @@ def main():
         for f in cache.rglob("*.qix"):
             content=bytearray(f.read_bytes()); content[-1]^=255; f.write_bytes(content)
         assert query(binary,dense,[needle])==raw
+        assert session_hits(binary, dense, [needle]) == [[{"offset": 3 * (256 << 10) - 1, "encoding": "utf16le"}]]
         # Changing matcher (or adding words that never occur) must preserve
         # the first match, including an earlier UTF-16LE hit at an odd offset.
         lookup=Path(tmp)/"ordered.bin"

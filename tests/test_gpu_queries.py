@@ -35,11 +35,13 @@ def program(bodies):
 
 
 def check(exe, mode, tmp):
+    env = dict(os.environ, DFA_GPU_TRACE="1", DFA_CACHE=str(tmp / "cache"))
+
     def run(path, commands, *flags, gpu=mode):
         proc = subprocess.run(
             [exe, path, "--session", "--gpu=" + gpu, *flags],
             input=commands.encode(),
-            env=dict(os.environ, DFA_GPU_TRACE="1"),
+            env=env,
             capture_output=True,
             timeout=90,
         )
@@ -63,6 +65,39 @@ def check(exe, mode, tmp):
     assert rows[2]["hits"] == [] and "error" in rows[3]
     if mode == "on":
         assert re.search(r"search=[1-9]", trace), trace
+
+    # The saved filter selects candidate starts. Matches can cross the block
+    # edge, but must fit in the requested view. Compare every pagination flag.
+    indexed = tmp / "catalog.bin"
+    block = 256 << 10
+    entries = bytearray(b"." * (80 * block + 31))
+    word = "aB目录Mark"
+    utf8, wide = word.encode(), word.encode("utf-16le")
+    first, second = 32 * block - 2, 69 * block + 3
+    entries[first:first + len(utf8)] = utf8
+    entries[second:second + len(wide)] = wide
+    long_word = "long-index-prefix-" + "0123456789" * 29
+    third = 44 * block - 81
+    entries[third:third + len(long_word)] = long_word.encode()
+    indexed.write_bytes(entries)
+    end = second + len(wide)
+    cmds = (f"search {word.lower()}\nsearch-next\nsearch-next\n"
+            f"search-in {first + 1:x}..{end:x} {word.lower()}\n"
+            f"search-in {first + 1:x}..{end - 1:x} {word.lower()}\n"
+            f"search {long_word}\nsearch no-such-literal\n")
+    flags = ("--native-limit=1", "--search-ignore-case")
+    golden, _ = run(indexed, cmds, *flags, gpu="off")
+    assert [r["hits"] for r in golden] == [
+        [{"offset": first, "encoding": "utf8"}], [{"offset": second, "encoding": "utf16le"}], [],
+        [{"offset": second, "encoding": "utf16le"}], [], [{"offset": third, "encoding": "ascii"}], [],
+    ]
+    subprocess.run([exe, indexed, "--search=" + word, "--search-index", "--json"],
+                   capture_output=True, check=True, env=env, timeout=60)
+    actual, trace = run(indexed, cmds, *flags)
+    assert actual == golden
+    if mode == "on" and list((tmp / "cache").rglob("*.qix")):
+        upload = re.search(r"\bupload=(\d+)", trace)
+        assert upload and 0 < int(upload[1]) < len(entries) // 2, trace
 
     sparse = tmp / "sparse.bin"
     sparse.touch()
