@@ -6,7 +6,7 @@
 | --- | --- |
 | `--header` | 格式、文件字节数，以及文件头能确定的架构和入口。PE 给出 RVA，ELF 给出虚拟地址，Mach-O 的 LC_MAIN 给出文件偏移 |
 | `--header-first` | 先输出文件头，再输出查询结果 |
-| `--explain=RVA` | 自动选取汇编或内置伪 C，也是直接打开 PE64 时的默认入口视图 |
+| `--explain=RVA` | 自动选择函数正文的表示。直接打开 PE64 时默认解释入口。加 `--from=指令地址` 可查看函数内的局部正文 |
 | `--asm=RVA` | 指令及操作数 |
 | `--function-asm=RVA` | 函数可静态探索的汇编 |
 | `--decompile=RVA` | 内置伪 C，保留未建模指令的汇编 |
@@ -16,6 +16,10 @@
 | `--function-asm=A,B,C` | 按输入顺序返回各函数的汇编页。每个地址独立使用行数、分页和覆盖说明 |
 
 地址默认按十六进制解释。可用 `entry`、`va:HEX`、`off:HEX`，xref 还接受 `dec:十进制RVA`。默认最多 12 行，`--native-limit=N` 可取 1 至 4096。函数视图及 xref 可以用 `--native-skip=N` 翻页。JSON 会给出下一页的 `next_skip` 或下一条指令的 `next_rva`。
+
+函数正文按页生成。伪 C 页的 `rva` 指向本页第一行对应的指令。一行可以覆盖多条指令，例如一个条件写入。正文中的 `L1234` 和 `L1234:` 都可直接用作查询地址。自动视图会直接列出仍需按汇编理解的指令，`scope` 中的 `inline assembly` 适用于整个已分析范围。
+
+每次函数查询最多探索 4096 条可达指令。`next_skip` 用于翻阅当前已分析的正文。触及探索上限时，`explain` 还会返回 `resume_from`，可以把它原样传给同一函数的 `--from`，从该地址继续查看局部代码。若截断时还有其他分支待查，它们的目标地址也可用作起点。局部视图从指定指令开始，保留该地址之前的跳转目标，并用寄存器名表示进入片段时的值。缺少函数元数据时，`--from` 可在所选起点之后的可执行映射范围内定位，`inferred extent` 表示函数边界由引擎推断。
 
 ```sh
 dfa sample.exe --asm=entry --native-limit=4
@@ -31,6 +35,7 @@ xref 只沿受支持的静态入口遍历。缺少异常表、遇到解码中断
 
 ```text
 explain entry 4
+explain entry 12 0 0x1040
 function-asm 1020 3
 xref 2000 4 128
 search invalid configuration

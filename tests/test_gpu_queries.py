@@ -11,27 +11,7 @@ import subprocess
 import sys
 import tempfile
 
-from test_native_query import image
-
-
-def program(bodies):
-    """An x64 PE with exact runtime-function extents and independently known entry RVAs."""
-    offsets, text, table = [], bytearray(), bytearray()
-    for body in bodies:
-        start = 0x1000 + len(text)
-        offsets.append(start)
-        table += struct.pack("<III", start, start + len(body), 0)
-        text += body
-        text += b"\xcc" * (-len(text) % 16)
-    raw = (len(text) + 511) // 512 * 512
-    pdata = (0x1000 + len(text) + 4095) // 4096 * 4096
-    head = image()[:512]
-    sh = 0x98 + 240
-    struct.pack_into("<IIII", head, sh + 8, len(text), 0x1000, raw, 512)
-    struct.pack_into("<IIII", head, sh + 48, len(table), pdata, len(table), 512 + raw)
-    struct.pack_into("<II", head, 0x98 + 136, pdata, len(table))
-    struct.pack_into("<I", head, 0x98 + 56, pdata + (len(table) + 4095) // 4096 * 4096)
-    return head + text + bytes(raw - len(text)) + table, offsets
+from test_native_query import image, program
 
 
 def check(exe, mode, tmp):

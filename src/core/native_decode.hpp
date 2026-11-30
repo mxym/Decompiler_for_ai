@@ -8,6 +8,9 @@ extern "C" {
 
 namespace dfa::native {
 struct Image;
+inline bool undefined_opcode(ZydisMnemonic mnemonic) {
+    return mnemonic == ZYDIS_MNEMONIC_UD0 || mnemonic == ZYDIS_MNEMONIC_UD1 || mnemonic == ZYDIS_MNEMONIC_UD2;
+}
 std::string import_target(const Image &image, std::uint32_t ip, const ZydisDecodedInstruction &ins,
                           const ZydisDecodedOperand &operand);
 struct IntelDecoder {

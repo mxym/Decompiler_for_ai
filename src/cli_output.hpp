@@ -112,6 +112,8 @@ inline void write_native_json(const dfa::NativeAnswer &answer, dfa::NativeMode m
                                 mode == dfa::NativeMode::FunctionAssembly || mode == dfa::NativeMode::Ghidra ||
                                 mode == dfa::NativeMode::References || mode == dfa::NativeMode::Guards))
         std::cout << ",\"next_skip\":" << std::uint64_t(skip) + limit;
+    if (answer.resume_rva)
+        std::cout << ",\"resume_from\":\"0x" << std::hex << *answer.resume_rva << std::dec << '"';
     if (prior_scope && !answer.scope.empty() && answer.scope == *prior_scope)
         std::cout << ",\"scope_ref\":\"prev\"" << end;
     else {
@@ -170,7 +172,7 @@ inline bool parse_session_row(std::string_view row, dfa::NativeRequest &request)
     if (n >= 4 && !number(fields[3],request.skip)) return false;
     if (request.skip && (request.mode == M::Assembly || request.mode == M::Origin || request.mode == M::Branch)) return false;
     if (n == 5) {
-        if (request.mode != M::Branch && request.mode != M::Origin && request.mode != M::Guards) return false;
+        if (request.mode != M::Explain && request.mode != M::Branch && request.mode != M::Origin && request.mode != M::Guards) return false;
         request.from = fields[4];
     }
     return true;

@@ -285,7 +285,9 @@ std::optional<std::string> evaluate(const FunctionCode &code, std::uint32_t ip, 
         const auto &ins = op.ins;
         const auto m = ins.mnemonic;
         const auto next = ip + ins.length;
-        if (ins.attributes & (ZYDIS_ATTRIB_HAS_LOCK | ZYDIS_ATTRIB_HAS_BND | ZYDIS_ATTRIB_HAS_NOTRACK))
+        if ((ins.attributes & (ZYDIS_ATTRIB_HAS_LOCK | ZYDIS_ATTRIB_HAS_BND | ZYDIS_ATTRIB_HAS_NOTRACK |
+                               ZYDIS_ATTRIB_HAS_BRANCH_TAKEN | ZYDIS_ATTRIB_HAS_BRANCH_NOT_TAKEN)) ||
+            ins.meta.branch_type == ZYDIS_BRANCH_TYPE_FAR)
             return {};
         if (m == ZYDIS_MNEMONIC_RET && !ins.operand_count_visible) {
             auto result = s.regs[0].text;

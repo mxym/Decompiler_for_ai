@@ -11,6 +11,7 @@ import sys
 import tempfile
 import zipfile
 
+from native_explain_cases import check_explain_cases
 from native_xref_cases import check_xref_cases
 
 
@@ -43,6 +44,26 @@ def image():
     data[0x240:0x24d] = bytes.fromhex("b8 03000000 89c2 85d2 7801 c3 c3")
     data[0x400:0x406] = b"hello\0"
     return data
+
+
+def program(bodies):
+    """An x64 PE with exact runtime-function extents and independently known entry RVAs."""
+    offsets, text, table = [], bytearray(), bytearray()
+    for body in bodies:
+        start = 0x1000 + len(text)
+        offsets.append(start)
+        table += struct.pack("<III", start, start + len(body), 0)
+        text += body
+        text += b"\xcc" * (-len(text) % 16)
+    raw = (len(text) + 511) // 512 * 512
+    pdata = (0x1000 + len(text) + 4095) // 4096 * 4096
+    head = image()[:512]
+    sh = 0x98 + 240
+    struct.pack_into("<IIII", head, sh + 8, len(text), 0x1000, raw, 512)
+    struct.pack_into("<IIII", head, sh + 48, len(table), pdata, len(table), 512 + raw)
+    struct.pack_into("<II", head, 0x98 + 136, pdata, len(table))
+    struct.pack_into("<I", head, 0x98 + 56, pdata + (len(table) + 4095) // 4096 * 4096)
+    return head + text + bytes(raw - len(text)) + table, offsets
 
 
 def eval_u32(node, arg):
@@ -83,7 +104,10 @@ def check_inline_assembly_scope(exe, directory):
         scope = full["scope"]
         assert scope.startswith("pseudo-C") and "inline assembly" in scope, full
         assert first["scope"] == inline["scope"] == scope
-        assert "asm {" not in first["lines"][0]["text"] and "asm { rol" in inline["lines"][0]["text"]
+        expected = "asm { rol eax, 0x01 }" if mode == "decompile" else "rol eax, 0x01"
+        evidence = 0x1035 if mode == "decompile" else 0x1006
+        assert inline["lines"] == [{"rva": evidence, "text": expected}], inline
+        assert "rol" not in first["lines"][0]["text"]
         commands = f"{mode} {address} 1\n{mode} {address} 1 {asm_row}\n{mode} {address}\n".encode()
         for session in ("--session", "--session-compact"):
             output = subprocess.check_output([exe, path, session], input=commands, timeout=30)
@@ -104,6 +128,7 @@ def main():
         os.environ["DFA_CACHE"] = str(cache)
         check_xref_cases(exe, tmp, image)
         check_inline_assembly_scope(exe, tmp)
+        check_explain_cases(exe, Path(tmp), program)
 
         def query(*args):
             proc = subprocess.run([exe, path, *args, "--json"], capture_output=True, timeout=30)

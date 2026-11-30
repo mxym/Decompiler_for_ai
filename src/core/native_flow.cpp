@@ -78,7 +78,7 @@ Op decode(const Image &image, std::uint32_t ip, std::span<const std::uint8_t> by
         if (ins.raw.imm[0].is_relative)
             target_of(op, ins.raw.imm[0].value.s, image);
     } else if (cat == ZYDIS_CATEGORY_RET || cat == ZYDIS_CATEGORY_SYSRET || ins.mnemonic == ZYDIS_MNEMONIC_INT3 ||
-               ins.mnemonic == ZYDIS_MNEMONIC_UD2 || ins.mnemonic == ZYDIS_MNEMONIC_HLT)
+               undefined_opcode(ins.mnemonic) || ins.mnemonic == ZYDIS_MNEMONIC_HLT)
         op.flow = Flow::Stop;
     return op;
 }

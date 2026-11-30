@@ -55,8 +55,14 @@ struct Image {
             return pe.entry_rva;
         // Pseudo-C displays image-relative symbols that can be pasted back
         // into a query even when the preferred PE base is unusually low.
-        const bool symbol = value.starts_with("sub_") || value.starts_with("fn_") || value.starts_with("image+");
-        if (symbol) value.remove_prefix(value.starts_with("sub_") ? 4 : value.starts_with("fn_") ? 3 : 6);
+        const bool label = value.starts_with('L');
+        const bool symbol = label || value.starts_with("sub_") || value.starts_with("fn_") || value.starts_with("image+");
+        if (label) {
+            value.remove_prefix(1);
+            if (value.ends_with(':')) value.remove_suffix(1);
+        } else if (symbol) {
+            value.remove_prefix(value.starts_with("sub_") ? 4 : value.starts_with("fn_") ? 3 : 6);
+        }
         const bool offset = !symbol && value.starts_with("off:");
         const bool va = !symbol && value.starts_with("va:");
         const bool explicit_rva = !symbol && (value.starts_with("rva:") || value.starts_with("+0x") || value.starts_with("+0X"));

@@ -29,6 +29,7 @@ struct NativeAnswer {
     std::vector<Hit> hits;
     std::string requested_address;
     std::vector<NativeAnswer> functions;
+    std::optional<std::uint32_t> resume_rva;
 };
 
 // Call the lookup sequentially inside the visitor. All addresses refer to the

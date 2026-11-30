@@ -115,7 +115,7 @@ NativeAnswer assembly(const native::Image &image, std::uint32_t start, std::uint
         answer.lines.push_back({pos, std::move(line)});
         const auto category = instruction.meta.category;
         if (category == ZYDIS_CATEGORY_RET || category == ZYDIS_CATEGORY_UNCOND_BR ||
-            category == ZYDIS_CATEGORY_COND_BR || instruction.mnemonic == ZYDIS_MNEMONIC_UD2 ||
+            category == ZYDIS_CATEGORY_COND_BR || native::undefined_opcode(instruction.mnemonic) ||
             instruction.mnemonic == ZYDIS_MNEMONIC_INT3)
             return answer;
         if (instruction.length > UINT32_MAX - pos)
@@ -184,11 +184,21 @@ NativeAnswer query_image(const native::Image &image, const std::filesystem::path
     if (mode == NativeMode::Explain || mode == NativeMode::Decompile || mode == NativeMode::FunctionAssembly ||
         mode == NativeMode::Ghidra) {
         const auto extent = function_range(image, *rva);
-        const auto start = extent ? extent->first : *rva;
+        const auto entry = extent ? extent->first : *rva;
+        auto start = entry;
+        if (mode == NativeMode::Explain && !from.empty()) {
+            const auto at = image.resolve(from);
+            const auto end = extent ? std::uint64_t(extent->second) : std::uint64_t(entry) + image.at(entry, true).size();
+            if (!at || *at < entry || *at >= end || image.at(*at, true).empty()) {
+                answer.error = "--from must point to executable bytes within the selected function range";
+                return answer;
+            }
+            start = *at;
+        }
         if (mode == NativeMode::Ghidra)
             return native::decompile(image, path, start, limit, skip);
         return native::explain_function(image, start, extent ? std::optional{extent->second} : std::nullopt, mode,
-                                        limit, skip, recent);
+                                        limit, skip, recent, start != entry);
     }
     answer.error = "unknown native query";
     return answer;
@@ -337,7 +347,8 @@ NativeAnswer visit_native_session(const std::filesystem::path &path, std::option
                 request.mode == NativeMode::FunctionAssembly || request.mode == NativeMode::Decompile)) {
                 if (const auto at = image.resolve(request.location)) {
                     const auto extent = function_range(image,*at);
-                    const auto start = extent ? extent->first : *at;
+                    const auto start = request.mode == NativeMode::Explain && !request.from.empty()
+                        ? image.resolve(request.from).value_or(*at) : (extent ? extent->first : *at);
                     if (!recent[active] || recent[active]->entry != start)
                         active ^= 1;
                     if (!recent[active])

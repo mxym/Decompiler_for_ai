@@ -28,6 +28,7 @@ void help() {
         "dfa " DFA_VERSION " | static decompiler for AI\n"
         "dfa FILE [--explain=ADDR | --asm=ADDR | --function-asm=ADDR | --decompile=ADDR]\n"
         "dfa FILE --xref=TARGET [--native-limit=N] [--native-skip=N] [--json]\n"
+        "dfa FILE --explain=FUNCTION --from=RVA      Explain the reachable body from this instruction\n"
         "dfa FILE --branch=ADDR | --origin=ADDR,REG [--from=ADDR]\n"
         "dfa FILE --guards=ADDR [--from=ENTRY]   Branch edges leading to an instruction\n"
         "dfa FILE --function-asm=ADDR,ADDR,...   Decode requested functions together\n"
@@ -124,8 +125,8 @@ Options parse(const std::vector<std::string> &args) {
     if (o.extract && (o.mode != Mode::None || o.search.zip_member || o.header))
         throw std::invalid_argument("--extract cannot be combined with a point query");
     if (!o.extract && (o.extraction.recursive || extraction_option)) throw std::invalid_argument("archive options require --extract");
-    if (!o.from.empty() && o.mode != Mode::Branch && o.mode != Mode::Origin && o.mode != Mode::Guards)
-        throw std::invalid_argument("--from requires --branch, --origin or --guards");
+    if (!o.from.empty() && o.mode != Mode::Explain && o.mode != Mode::Branch && o.mode != Mode::Origin && o.mode != Mode::Guards)
+        throw std::invalid_argument("--from requires --explain, --branch, --origin or --guards");
     if (o.skip && (o.mode == Mode::Assembly || o.mode == Mode::Branch || o.mode == Mode::Origin))
         throw std::invalid_argument("--native-skip requires a paged reference or function query");
     o.search.json_lines = o.json;
@@ -206,6 +207,7 @@ int run(Options o, bool json_errors) {
         }
         for (const auto &line : answer.lines) std::cout << "+0x" << std::hex << line.rva << std::dec << "  " << line.text << '\n';
         if (!answer.scope.empty()) std::cout << answer.scope << '\n';
+        if (answer.resume_rva) std::cout << "explain fragment --from=0x" << std::hex << *answer.resume_rva << std::dec << '\n';
         if (answer.next_rva) std::cout << "continue --asm=0x" << std::hex << *answer.next_rva << std::dec << '\n';
         else if (answer.limited) std::cout << "continue --native-skip=" << std::uint64_t(o.skip) + o.limit << '\n';
     }
