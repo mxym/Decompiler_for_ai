@@ -1,0 +1,246 @@
+"""Exercise session search, batched disassembly and reverse CFG queries through the CLI."""
+
+import json
+import os
+from pathlib import Path
+import random
+import re
+import shutil
+import struct
+import subprocess
+import sys
+import tempfile
+
+from test_native_query import image
+
+
+def program(bodies):
+    """An x64 PE with exact runtime-function extents and independently known entry RVAs."""
+    offsets, text, table = [], bytearray(), bytearray()
+    for body in bodies:
+        start = 0x1000 + len(text)
+        offsets.append(start)
+        table += struct.pack("<III", start, start + len(body), 0)
+        text += body
+        text += b"\xcc" * (-len(text) % 16)
+    raw = (len(text) + 511) // 512 * 512
+    pdata = (0x1000 + len(text) + 4095) // 4096 * 4096
+    head = image()[:512]
+    sh = 0x98 + 240
+    struct.pack_into("<IIII", head, sh + 8, len(text), 0x1000, raw, 512)
+    struct.pack_into("<IIII", head, sh + 48, len(table), pdata, len(table), 512 + raw)
+    struct.pack_into("<II", head, 0x98 + 136, pdata, len(table))
+    struct.pack_into("<I", head, 0x98 + 56, pdata + (len(table) + 4095) // 4096 * 4096)
+    return head + text + bytes(raw - len(text)) + table, offsets
+
+
+def check(exe, mode, tmp):
+    def run(path, commands, *flags, gpu=mode):
+        proc = subprocess.run(
+            [exe, path, "--session", "--gpu=" + gpu, *flags],
+            input=commands.encode(),
+            env=dict(os.environ, DFA_GPU_TRACE="1"),
+            capture_output=True,
+            timeout=90,
+        )
+        if proc.returncode:
+            if gpu == "on" and b"no OpenCL 1.2 GPU driver available" in proc.stderr:
+                raise SystemExit(77)
+            raise AssertionError(proc.stderr)
+        return [
+            json.loads(row) for row in proc.stdout.splitlines()
+        ], proc.stderr.decode(errors="replace")
+
+    tiny = tmp / "mixed.exe"
+    tiny.write_bytes(image())
+    cmds = "search-in .rdata hello\nsearch-in 400..405 hello\nsearch-in 400..404 hello\nsearch-in bad hello\n"
+    rows, trace = run(tiny, cmds)
+    assert (
+        rows[0]
+        == rows[1]
+        == {"hits": [{"offset": 1024, "encoding": "ascii"}], "limited": False}
+    )
+    assert rows[2]["hits"] == [] and "error" in rows[3]
+    if mode == "on":
+        assert re.search(r"search=[1-9]", trace), trace
+
+    sparse = tmp / "sparse.bin"
+    sparse.touch()
+    sparse_ok = os.name != "nt"
+    if os.name == "nt" and shutil.which("fsutil"):
+        sparse_ok = (
+            subprocess.run(
+                ["fsutil", "sparse", "setflag", sparse], capture_output=True
+            ).returncode
+            == 0
+        )
+    if sparse_ok and sys.maxsize > 2**32:
+        near = (40 << 30) + 79
+        with sparse.open("r+b") as stream:
+            stream.seek(near)
+            stream.write(b"end-marker")
+        sparse_rows, _ = run(
+            sparse,
+            f"search end-marker\nsearch-in {near - 10:x}..{near + 10:x} end-marker\n",
+        )
+        assert (
+            sparse_rows[0]
+            == sparse_rows[1]
+            == {"hits": [{"offset": near, "encoding": "ascii"}], "limited": False}
+        )
+
+    raw = tmp / "search data"
+    boundary = 16 << 20
+    text = "词 Ab😀"
+    utf8, wide = text.encode(), text.encode("utf-16le")
+    data = bytearray(boundary + 4096)
+    data[boundary - 3 : boundary - 3 + len(wide)] = wide
+    data[boundary + 101 : boundary + 101 + len(utf8)] = utf8
+    data[123:126] = b"AA\0"
+    data[312 : 312 + 8000] = b"a" * 8000
+    raw.write_bytes(data)
+    # Three words, two encodings, case folding, overlapping candidates and a
+    # hit spanning both the host I/O window and the 16 MiB resident-tile edge.
+    flags = [
+        "--search=" + text.lower(),
+        "--search=AA",
+        "--search=aaa",
+        "--search-ignore-case",
+        "--json",
+    ]
+    for extra in ([], ["--search-limit=9"], ["--search=a", "--search-limit=15"]):
+
+        def search_output(selected):
+            return subprocess.check_output(
+                [exe, raw, *flags, *extra, "--gpu=" + selected], timeout=60
+            )
+
+        assert search_output(mode) == search_output("off")
+    commands = f"search {text.lower()}\nsearch-next\nsearch aaa\nsearch-next\nsearch-in 7c..7e a\nsearch-next\n"
+    rows, _ = run(raw, commands, "--native-limit=1", "--search-ignore-case")
+    assert [r["hits"][0] for r in rows[:2]] == [
+        {"offset": boundary - 3, "encoding": "utf16le"},
+        {"offset": boundary + 101, "encoding": "utf8"},
+    ]
+    assert [r["hits"][0]["offset"] for r in rows[2:4]] == [312, 315]
+    assert [r["hits"][0] for r in rows[4:]] == [
+        {"offset": 124, "encoding": "ascii"},
+        {"offset": 124, "encoding": "utf16le"},
+    ]
+    # Ignore-case folds ASCII characters only, including when a non-ASCII UTF-16
+    # code unit contains an ASCII-looking low byte. Long words use the exact CPU path.
+    control = "Ł" * 150
+    raw.write_bytes(("š" * 150 + control).encode("utf-16le"))
+    rows, _ = run(raw, "search " + control + "\n", "--search-ignore-case")
+    assert rows[0]["hits"] == [{"offset": 300, "encoding": "utf16le"}]
+    raw.write_bytes(b"a" * 20000)
+    dense, _ = run(raw, "search a\nsearch-next\n", "--native-limit=4096")
+    assert [hit["offset"] for page in dense for hit in page["hits"]] == list(
+        range(8192)
+    )
+    legacy = subprocess.run(
+        [exe, raw, "--search=a", "--search-limit=30", "--json", "--gpu=" + mode],
+        capture_output=True,
+        check=True,
+    )
+    assert [json.loads(row)["offset"] for row in legacy.stdout.splitlines()] == list(
+        range(30)
+    )
+
+    code = tmp / "functions.exe"
+    rand = random.Random(1003)
+    body = bytes.fromhex
+    bodies = [
+        body("85 c0 74 03 31 c0 c3 b8 01000000 c3"),
+        body("31 c9 ff c1 75 fc c3"),
+        body("eb ff c3"),
+        body("ff e0"),
+        body("48 8b"),
+        body("0f 0b"),
+        body("f3 0f 1e fa c3"),
+        body("eb 00 c3"),
+        body("90 0f"),
+        b"\x90" * 4200 + b"\xc3",
+        body("e8 1f000000 90 c3"),
+    ]
+    # Both surviving edges reach the join. Neither decision distinguishes that target.
+    bodies.append(body("85 c0 74 03 90 eb 01 90 c3"))
+    ops = [
+        body(x)
+        for x in (
+            "90",
+            "0f 1f 00",
+            "48 89 e5",
+            "48 8b 44 24 08",
+            "48 83 c0 03",
+            "45 31 c1",
+            "48 8d 0d 01000000",
+            "66 90",
+            "f3 0f 10 c1",
+            "48 c7 c0 0a000000",
+        )
+    ]
+    bodies.extend(
+        b"".join(rand.choices(ops, k=rand.randrange(1, 180))) + b"\xc3"
+        for _ in range(80)
+    )
+    pe, starts = program(bodies)
+    code.write_bytes(pe)
+    addrs = [f"{a:x}" for a in starts]
+    for limit, skip in [(5, 0), (2, 3), (65, 5), (1, 4095), (1, 4096)]:
+        cmd = f"function-asm {','.join(addrs)} {limit} {skip}\n"
+        result, trace = run(code, cmd)
+        golden, _ = run(
+            code,
+            "".join(f"function-asm {a} {limit} {skip}\n" for a in addrs),
+            gpu="off",
+        )
+        assert [f["answer"] for f in result[0]["functions"]] == golden, (
+            limit,
+            skip,
+            trace,
+        )
+        if mode == "on":
+            key = "functions" if limit <= 64 else "decode"
+            assert re.search(rf"{key}=[1-9]", trace), trace
+    data = f"guards {starts[0] + 7:x}\nguards {starts[0] + 4:x}\nguards {starts[0] + 8:x}\nguards {starts[11] + 8:x}\n"
+    answers, trace = run(code, data)
+    assert (
+        answers[0]["lines"][0]["rva"] == starts[0] + 2
+        and "taken:" in answers[0]["lines"][0]["text"]
+    )
+    assert "test eax, eax" in answers[0]["lines"][0]["text"]
+    assert "fall-through:" in answers[1]["lines"][0]["text"]
+    assert "boundary" in answers[2]["scope"] and not answers[3]["lines"]
+    if mode == "on":
+        assert re.search(r"reverse=[1-9]", trace), trace
+
+    # Cross the ordinary function view's 4096 instruction cap. All direct taken
+    # edges jump to the last return. The first return is reached by fall-through.
+    count = 6500
+    tail = count * 8 + 1
+    wide_cfg = (
+        b"".join(
+            b"\x85\xc0\x0f\x84" + struct.pack("<i", tail - (i + 1) * 8)
+            for i in range(count)
+        )
+        + b"\xc3\xc3"
+    )
+    pe, starts = program([wide_cfg])
+    code.write_bytes(pe)
+    a, b = starts[0] + tail, starts[0] + tail - 1
+    query = f"guards {a:x} 1\nguards {b:x} 2\nguards {b:x} 2 2\nguards {a:x} 1\n"
+    answers, trace = run(code, query)
+    assert answers == run(code, query, gpu="off")[0]
+    assert len(answers[0]["lines"]) == 1 and answers[0] == answers[3]
+    assert (
+        answers[1]["next_skip"] == 2
+        and answers[1]["lines"][-1]["rva"] > answers[2]["lines"][0]["rva"]
+    )
+    if mode == "on":
+        assert re.search(r"guards=[1-9]", trace), trace
+
+
+if __name__ == "__main__":
+    with tempfile.TemporaryDirectory() as d:
+        check(Path(sys.argv[1]).resolve(), sys.argv[2], Path(d))

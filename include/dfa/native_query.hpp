@@ -1,4 +1,5 @@
 #pragma once
+#include "dfa/gpu.hpp"
 
 #include <cstdint>
 #include <filesystem>
@@ -9,7 +10,8 @@
 #include <vector>
 
 namespace dfa {
-enum class NativeMode { None, Assembly, References, Branch, Origin, Explain, Decompile, FunctionAssembly, Ghidra, Session };
+enum class NativeMode { None, Assembly, References, Branch, Origin, Explain, Decompile, FunctionAssembly, Ghidra,
+                        Session, Search, SearchNext, Guards };
 
 struct NativeLine {
     std::uint32_t rva;
@@ -23,6 +25,10 @@ struct NativeAnswer {
     bool limited = false;
     std::optional<std::uint32_t> next_rva;
     bool partial_xref = false;
+    struct Hit { std::uint64_t offset; std::string_view encoding; };
+    std::vector<Hit> hits;
+    std::string requested_address;
+    std::vector<NativeAnswer> functions;
 };
 
 // Call the lookup sequentially inside the visitor. All addresses refer to the
@@ -37,7 +43,8 @@ using SessionLookup = std::function<NativeAnswer(const NativeRequest &)>;
 using SessionVisitor = std::function<NativeAnswer(const SessionLookup &)>;
 NativeAnswer visit_native_session(const std::filesystem::path &path, std::optional<std::uint32_t> member,
                                   NativeMode mode, const SessionVisitor &visitor,
-                                  std::uint64_t inflate_limit = UINT64_C(512) << 20);
+                                  std::uint64_t inflate_limit = UINT64_C(512) << 20,
+                                  GpuMode gpu = GpuMode::Auto, bool search_ignore_case = false);
 using NativeLookup = std::function<NativeAnswer(std::string_view)>;
 using NativeVisitor = std::function<NativeAnswer(const NativeLookup &)>;
 NativeAnswer visit_native_queries(const std::filesystem::path &path, std::optional<std::uint32_t> member,

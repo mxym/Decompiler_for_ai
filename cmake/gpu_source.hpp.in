@@ -1,0 +1,4 @@
+#pragma once
+namespace dfa::gpu {
+inline constexpr char source[] = R"dfa_cl(@DFA_CL_SOURCE@)dfa_cl";
+}

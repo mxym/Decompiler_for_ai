@@ -14,6 +14,7 @@
 #endif
 #include <windows.h>
 #include "dfa/path_utf8.hpp"
+#include "search_disk_win.hpp"
 #else
 #include <fcntl.h>
 #include <sys/mman.h>
@@ -91,6 +92,33 @@ MappedFile::MappedFile(const std::filesystem::path& path) {
 #endif
 }
 MappedFile::~MappedFile(){reset();}
+std::optional<MappedFile::Ranges> MappedFile::allocated_ranges() const {
+#ifdef _WIN32
+    BY_HANDLE_FILE_INFORMATION info{};
+    if (GetFileInformationByHandle(file_, &info) && (info.dwFileAttributes & FILE_ATTRIBUTE_SPARSE_FILE))
+        return search_detail::sparse_ranges(file_, size_, 1, 1);
+#elif defined(SEEK_DATA) && defined(SEEK_HOLE)
+    struct stat st{};
+    if (fstat(fd_, &st) || static_cast<std::uintmax_t>(st.st_blocks) * 512 >= size_)
+        return {};
+    Ranges result;
+    for (off_t cursor = 0; static_cast<std::uintmax_t>(cursor) < size_;) {
+        const auto lo = lseek(fd_, cursor, SEEK_DATA);
+        if (lo < 0) {
+            if (errno == ENXIO)
+                break;
+            return {};
+        }
+        const auto hi = lseek(fd_, lo, SEEK_HOLE);
+        if (lo < cursor || hi <= lo || static_cast<std::uintmax_t>(hi) > size_ || result.size() >= 16384)
+            return {};
+        result.emplace_back(lo, hi);
+        cursor = hi;
+    }
+    return result;
+#endif
+    return {};
+}
 bool MappedFile::read_at(std::size_t offset, std::span<std::uint8_t> out) const {
     if (!valid() || offset > size_ || out.size() > size_ - offset) return false;
     while (!out.empty()) {

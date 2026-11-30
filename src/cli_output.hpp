@@ -62,9 +62,35 @@ inline void write_zip_list(const dfa::ZipDirectoryPage &page, bool json, bool ch
 }
 
 inline void write_native_json(const dfa::NativeAnswer &answer, dfa::NativeMode mode, std::uint32_t limit,
-                       std::uint32_t skip, bool mixed=false, std::string *prior_scope=nullptr) {
+                       std::uint32_t skip, bool mixed=false, std::string *prior_scope=nullptr, bool newline=true) {
+    const char *end = newline ? "}\n" : "}";
     if (!answer.error.empty()) {
-        std::cout << "{\"error\":\"" << cli_json_escape(answer.error) << "\"}\n";
+        std::cout << "{\"error\":\"" << cli_json_escape(answer.error) << '"' << end;
+        return;
+    }
+    if (!answer.functions.empty()) {
+        std::cout << "{\"functions\":[";
+        bool comma = false;
+        for (const auto &item : answer.functions) {
+            if (comma)
+                std::cout << ',';
+            comma = true;
+            std::cout << "{\"address\":\"" << cli_json_escape(item.requested_address) << "\",\"answer\":";
+            write_native_json(item, mode, limit, skip, false, nullptr, false);
+            std::cout << '}';
+        }
+        std::cout << ']' << end;
+        return;
+    }
+    if (mode == dfa::NativeMode::Search || mode == dfa::NativeMode::SearchNext) {
+        std::cout << "{\"hits\":[";
+        for (std::size_t i = 0; i < answer.hits.size(); ++i) {
+            if (i)
+                std::cout << ',';
+            std::cout << "{\"offset\":" << answer.hits[i].offset << ",\"encoding\":\"" << answer.hits[i].encoding
+                      << "\"}";
+        }
+        std::cout << "],\"limited\":" << (answer.limited ? "true" : "false") << end;
         return;
     }
     std::cout << "{\"lines\":[";
@@ -84,18 +110,38 @@ inline void write_native_json(const dfa::NativeAnswer &answer, dfa::NativeMode m
     }
     else if (answer.limited && (mode == dfa::NativeMode::Decompile || mode == dfa::NativeMode::Explain ||
                                 mode == dfa::NativeMode::FunctionAssembly || mode == dfa::NativeMode::Ghidra ||
-                                mode == dfa::NativeMode::References))
+                                mode == dfa::NativeMode::References || mode == dfa::NativeMode::Guards))
         std::cout << ",\"next_skip\":" << std::uint64_t(skip) + limit;
     if (prior_scope && !answer.scope.empty() && answer.scope == *prior_scope)
-        std::cout << ",\"scope_ref\":\"prev\"}\n";
+        std::cout << ",\"scope_ref\":\"prev\"" << end;
     else {
-        std::cout << ",\"scope\":\"" << cli_json_escape(answer.scope) << "\"}\n";
+        std::cout << ",\"scope\":\"" << cli_json_escape(answer.scope) << '"' << end;
         if (prior_scope) *prior_scope=answer.scope;
     }
 }
 
 inline bool parse_session_row(std::string_view row, dfa::NativeRequest &request) {
     using M = dfa::NativeMode;
+    if (row == "search-next") {
+        request.mode = M::SearchNext;
+        request.location = {};
+        return true;
+    }
+    if (row.starts_with("search-in ") || row.starts_with("search-in\t")) {
+        row.remove_prefix(10);
+        const auto split = row.find_first_of(" \t");
+        if (split == row.npos || !split)
+            return false;
+        request.mode = M::Search;
+        request.from = row.substr(0, split);
+        request.location = row.substr(split + 1);
+        return true;
+    }
+    if (row.starts_with("search ") || row.starts_with("search\t")) {
+        request.mode = M::Search;
+        request.location = row.substr(7);
+        return true;
+    }
     std::array<std::string_view,5> fields;
     unsigned n = 0;
     while (true) {
@@ -111,7 +157,7 @@ inline bool parse_session_row(std::string_view row, dfa::NativeRequest &request)
     if (n < 2) return false;
     static constexpr std::pair<std::string_view,M> modes[] = {
         {"asm",M::Assembly},{"function-asm",M::FunctionAssembly},{"xref",M::References},{"decompile",M::Decompile},
-        {"explain",M::Explain},{"origin",M::Origin},{"branch",M::Branch}};
+        {"explain",M::Explain},{"origin",M::Origin},{"branch",M::Branch},{"guards",M::Guards}};
     auto it = std::find_if(std::begin(modes),std::end(modes),[&](auto item){return item.first == fields[0];});
     if (it == std::end(modes)) return false;
     request.mode = it->second;
@@ -124,7 +170,7 @@ inline bool parse_session_row(std::string_view row, dfa::NativeRequest &request)
     if (n >= 4 && !number(fields[3],request.skip)) return false;
     if (request.skip && (request.mode == M::Assembly || request.mode == M::Origin || request.mode == M::Branch)) return false;
     if (n == 5) {
-        if (request.mode != M::Branch && request.mode != M::Origin) return false;
+        if (request.mode != M::Branch && request.mode != M::Origin && request.mode != M::Guards) return false;
         request.from = fields[4];
     }
     return true;
@@ -133,8 +179,8 @@ inline bool parse_session_row(std::string_view row, dfa::NativeRequest &request)
 inline dfa::NativeAnswer read_native_addresses(const dfa::SessionLookup &lookup, dfa::NativeMode mode, std::uint32_t limit,
                                          std::uint32_t skip, std::string_view from, bool compact) {
     std::string prior_scope;
-    // A valid address and optional register fit comfortably in one request.
-    char row[128];
+    // A full address list or a literal search term still has a bounded input size.
+    char row[65537];
     while (std::cout) {
         dfa::NativeAnswer result;
         dfa::NativeRequest request{mode, {}, limit, skip, from};

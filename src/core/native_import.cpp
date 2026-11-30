@@ -56,7 +56,7 @@ std::vector<Image::ImportRange> import_ranges(const Image &image) {
 
 std::string Image::import_slot_name(std::uint32_t slot) const {
     if (!import_directory.present) return {};
-    if (!imports) imports.emplace(import_ranges(*this));
+    std::call_once(import_once, [&] { imports.emplace(import_ranges(*this)); });
     const auto end=std::upper_bound(imports->begin(),imports->end(),slot,
                                     [](auto value,const auto &r){return value<r.first;});
     if (end==imports->begin()) return {};

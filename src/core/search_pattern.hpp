@@ -76,7 +76,12 @@ class Pattern {
     }
 
     std::size_t size() const { return bytes_.size(); }
+    SearchAnchors anchors() const { return {anchor_, bytes_[0], bytes_[anchor_]}; }
     std::span<const std::uint8_t> keys() const { return bytes_; }
+    void append_gpu_word(std::vector<std::uint16_t> &out) const {
+        for (std::size_t i = 0; i < size(); ++i)
+            out.push_back(exact_[i] | (std::uint16_t(foldable_[i]) << 8));
+    }
     bool matches(const std::uint8_t *at) const {
         if (!ignore_case_)
             return std::memcmp(at, bytes_.data(), size()) == 0;

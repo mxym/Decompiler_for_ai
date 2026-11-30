@@ -1,0 +1,27 @@
+#pragma once
+#include "dfa/native_query.hpp"
+#include "native_image.hpp"
+#include <memory>
+
+namespace dfa::native {
+struct FlowRange {
+    std::uint32_t start;
+    std::optional<std::uint32_t> end;
+    bool operator==(const FlowRange &) const = default;
+};
+struct BatchFunction {
+    std::string address;
+    std::optional<FlowRange> range;
+};
+class FlowSession {
+public:
+    FlowSession(const Image &image, GpuMode mode);
+    ~FlowSession();
+    NativeAnswer assembly_batch(const std::vector<BatchFunction> &functions, unsigned limit, unsigned skip);
+    NativeAnswer guards(FlowRange range, std::uint32_t target, unsigned limit, unsigned skip);
+
+private:
+    struct State;
+    std::unique_ptr<State> state;
+};
+} // namespace dfa::native

@@ -15,6 +15,9 @@ explain entry 4
 asm entry 3
 xref 2040 4
 xref 2040 4 4
+search-in .rdata invalid configuration
+function-asm 1020,1840,2090 4
+guards 186a 3
 ```
 
 | 想了解什么 | 命令 |
@@ -24,12 +27,16 @@ xref 2040 4 4
 | 函数的条件、循环和返回值 | `--decompile=RVA` |
 | 哪里引用了某个地址或数据槽 | `--xref=RVA` |
 | UTF-8、UTF-16LE 字符串及其文件偏移 | `--search=TEXT --search-index --json` |
+| 连续换词，或只搜指定段 | 会话内用 `search TEXT` 或 `search-in .rdata TEXT`，用 `search-next` 继续 |
+| 哪些分支能走到一个指令地址 | `--guards=RVA`，返回分支方向及可核对的比较指令 |
 | ZIP 内某个程序 | `--zip-list --json`，随后用 `--zip-member=N --explain=entry` |
 | 展开普通 ZIP 并静态分析子文件 | `--extract --recursive --json` |
 
 ## 构建
 
 使用 CMake 3.20 或更新版本和支持 C++20 的编译器。解码器和压缩库源码随仓库提供，默认反编译、xref 和 ZIP 查询都可离线构建和使用。
+
+Windows 和 Linux 可按需使用已安装的 OpenCL 1.2 GPU 驱动。搜索、批量 x86-64 函数解码和大型控制流图使用仓库内的 GPU 内核。默认 `--gpu=auto` 会为短查询保留 CPU 路径。
 
 ```sh
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release

@@ -26,6 +26,9 @@ inline bool has_search_avx2() {
 // the 32 possible starts at pos. The caller verifies the original bytes.
 unsigned avx2_candidates(const std::uint8_t *data, std::size_t &pos, std::size_t end, std::size_t anchor,
                          std::uint8_t first, std::uint8_t second, bool ignore_case);
+struct SearchAnchors { std::size_t offset; std::uint8_t first, second; };
+unsigned avx2_pair_candidates(const std::uint8_t *data,std::size_t &pos,std::size_t end,
+                              SearchAnchors a,SearchAnchors b,bool fold);
 struct GramFilter {
     std::array<std::uint8_t, 16> a_low{}, a_high{}, b_low{}, b_high{};
 };

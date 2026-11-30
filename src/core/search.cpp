@@ -1,5 +1,7 @@
 #include "dfa/search.hpp"
 #include "search_pattern.hpp"
+#include "session_search.hpp"
+#include "search_gpu_batch.hpp"
 #include "search_blocks.hpp"
 #include "native_member.hpp"
 #include "dfa/mapped_file.hpp"
@@ -511,8 +513,55 @@ struct FileSearch {
 
     using ByteRanges = std::vector<std::pair<std::size_t,std::size_t>>;
 
+    bool gpu_multi(std::size_t length, gpu::Device &device) {
+        std::vector<const search_detail::Pattern *> patterns;
+        for (const auto &t : plan.terms)
+            patterns.push_back(&t.pattern);
+        search_detail::GpuPatterns matcher(device, patterns, options.ignore_case);
+        std::vector<search_detail::GpuPatterns::Hit> hits;
+        return read_windows(length, plan.max_size - 1 + options.context,
+                            [&](auto bytes, auto base, auto first, auto last) {
+                                if (!matcher.scan(bytes, first, last, hits)) {
+                                    window(bytes, base, first, last);
+                                    return;
+                                }
+                                for (const auto &[pos, k] : hits) {
+                                    if (base + pos < next[k])
+                                        continue;
+                                    hit(k, bytes, base, pos);
+                                    if (stats.limit_reached)
+                                        break;
+                                }
+                            });
+    }
+
     bool run(std::optional<std::size_t> length) {
-        if (length && *length >= (8u<<20)) {
+        if (options.gpu == GpuMode::On && length && !options.extra_needles.empty() && !options.build_index &&
+            plan.max_size <= (64u << 10)) {
+            if (!gpu_multi(*length, *gpu::Device::get(options.gpu)))
+                return false;
+        } else if (options.gpu == GpuMode::On && options.extra_needles.empty() && !options.build_index) {
+            std::optional<MappedFile> mapping;
+            if (!stored) {
+                mapping.emplace(path);
+                if (!mapping->valid() || (length && mapping->size() != *length))
+                    return false;
+            }
+            const auto data = stored ? stored->bytes : mapping->bytes();
+            length = data.size();
+            SessionSearch session(data, options.gpu, options.ignore_case, 0, mapping ? &*mapping : nullptr);
+            bool resume = false;
+            do {
+                const auto quota =
+                    options.max_matches
+                        ? static_cast<unsigned>(std::min<std::uint64_t>(4096, options.max_matches - stats.matches))
+                        : 4096u;
+                auto page = session.query(options.needle, stats.matches ? quota : 1u, resume);
+                for (const auto &h : page.hits)
+                    hit(h.encoding == "utf16le" ? 1 : 0, data, 0, static_cast<std::size_t>(h.offset));
+                resume = page.limited;
+            } while (resume && !stats.limit_reached);
+        } else if (length && *length >= (8u << 20)) {
             if (!indexed(*length) && !stream(*length)) return false;
         } else if (stored) {
             window(stored->bytes,0,0,stored->bytes.size());

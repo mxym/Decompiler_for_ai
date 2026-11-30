@@ -3,6 +3,8 @@
 #include "native_decode.hpp"
 #include "native_decompile.hpp"
 #include "native_function.hpp"
+#include "native_flow.hpp"
+#include "session_search.hpp"
 #include "native_local.hpp"
 #include "native_member.hpp"
 #include "native_refs.hpp"
@@ -17,6 +19,34 @@ extern "C" {
 
 namespace dfa {
 namespace {
+std::optional<std::pair<std::size_t, std::size_t>> search_range(const native::Image &image, std::string_view where) {
+    if (where.empty())
+        return std::pair{std::size_t(0), image.bytes.size()};
+    const auto split = where.find("..");
+    if (split != where.npos) {
+        auto parse = [](std::string_view s, std::size_t &n) {
+            if (s.starts_with("0x"))
+                s.remove_prefix(2);
+            const auto r = std::from_chars(s.data(), s.data() + s.size(), n, 16);
+            return r.ec == std::errc{} && r.ptr == s.data() + s.size();
+        };
+        std::size_t lo, hi;
+        if (parse(where.substr(0, split), lo) && parse(where.substr(split + 2), hi) && lo <= hi &&
+            hi <= image.bytes.size())
+            return std::pair{lo, hi - lo};
+    } else if (image.pe.valid) {
+        std::optional<std::pair<std::size_t,std::size_t>> selected;
+        for (const auto &s : image.pe.sections)
+            if (s.name == where && s.raw_offset <= image.bytes.size()) {
+                if (selected) return {};
+                const auto length = std::min(s.raw_size, s.vsize ? s.vsize : s.raw_size);
+                selected = std::pair{std::size_t(s.raw_offset),
+                                 std::min<std::size_t>(length, image.bytes.size() - s.raw_offset)};
+            }
+        return selected;
+    }
+    return {};
+}
 std::optional<std::pair<std::uint32_t, std::uint32_t>> function_range(const native::Image &img, std::uint32_t rva) {
     // PE64 runtime function entries are sorted by begin RVA.
     const auto &ex = img.pe.exception;
@@ -165,23 +195,130 @@ NativeAnswer query_image(const native::Image &image, const std::filesystem::path
 } // namespace
 
 NativeAnswer visit_native_session(const std::filesystem::path &path, std::optional<std::uint32_t> member,
-                                  NativeMode mode, const SessionVisitor &visitor, std::uint64_t inflate_limit) {
+                                  NativeMode mode, const SessionVisitor &visitor, std::uint64_t inflate_limit,
+                                  GpuMode gpu, bool search_ignore_case) {
     auto visit_bytes = [&](std::span<const std::uint8_t> bytes, const std::filesystem::path &selected,std::uint32_t crc,
-                           std::string_view member_name) {
+                           std::string_view member_name,const MappedFile *mapping) {
         NativeAnswer err;
         const native::Image image(bytes);
-        if (!image.pe.valid || !image.pe.pe64 || image.pe.machine != 0x8664 ||
-            image.pe.image_base > UINT64_MAX - image.pe.image_size) {
+        const bool supported = image.pe.valid && image.pe.pe64 && image.pe.machine == 0x8664 &&
+                               image.pe.image_base <= UINT64_MAX - image.pe.image_size;
+        if (!supported && mode != NativeMode::Session && mode != NativeMode::Search && mode != NativeMode::SearchNext) {
             err.error = "native query requires an x86-64 PE image";
             return err;
         }
         native::ReferenceIndex index;
+        std::optional<SessionSearch> strings;
+        std::pair<std::size_t,std::size_t> selected_bytes{};
+        std::optional<native::FlowSession> flow;
         // Two hot functions cover caller/callee navigation. Each entry is
         // independently capped by the 4096-instruction discovery budget.
         std::array<std::optional<native::RecentFunction>,2> recent;
         std::size_t active = 0;
         std::optional<std::filesystem::path> cache;
+        std::string member_scope;
+        if (member) {
+            member_scope = "RVA within ZIP member " + std::to_string(*member);
+            if (std::none_of(member_name.begin(), member_name.end(),
+                             [](unsigned char c) { return c < 32 || c == 127; }))
+                member_scope += " (" + std::string(member_name) + ")";
+        }
+        auto annotate = [&](NativeAnswer &result) {
+            if (!member_scope.empty() && result.error.empty()) {
+                if (!result.scope.empty())
+                    result.scope += "; ";
+                result.scope += member_scope;
+            }
+        };
         return visitor([&](const NativeRequest &request) {
+            if (request.mode == NativeMode::Search || request.mode == NativeMode::SearchNext) {
+                if (request.mode == NativeMode::Search) {
+                    const auto range = search_range(image, request.from);
+                    if (!range) {
+                        NativeAnswer err;
+                        err.error = "expected an unambiguous PE section or valid hex file range START..END";
+                        return err;
+                    }
+                    if (!strings || *range != selected_bytes) {
+                        selected_bytes = *range;
+                        strings.emplace(bytes.subspan(range->first, range->second), gpu, search_ignore_case,
+                                        range->first, mapping);
+                    }
+                }
+                if (!strings) {
+                    NativeAnswer err;
+                    err.error = "search-next requires a previous search";
+                    return err;
+                }
+                return strings->query(request.location, request.limit, request.mode == NativeMode::SearchNext);
+            }
+            if (!supported) {
+                NativeAnswer result;
+                result.error = "native query requires an x86-64 PE image";
+                return result;
+            }
+            auto resolve_range = [&](std::string_view text) -> std::optional<native::FlowRange> {
+                const auto at = image.resolve(text);
+                if (!at || image.at(*at, true).empty())
+                    return {};
+                if (const auto r = function_range(image, *at))
+                    return native::FlowRange{r->first, r->second};
+                return native::FlowRange{*at, {}};
+            };
+            if (request.mode == NativeMode::FunctionAssembly && request.location.find(',') != std::string_view::npos) {
+                if (!flow)
+                    flow.emplace(image, gpu);
+                auto list = request.location;
+                std::vector<native::BatchFunction> functions;
+                while (true) {
+                    const auto comma = list.find(',');
+                    const auto address = list.substr(0, comma);
+                    functions.push_back({std::string(address), resolve_range(address)});
+                    if (comma == list.npos)
+                        break;
+                    if (functions.size() == 4096) {
+                        NativeAnswer error;
+                        error.error = "function batch exceeds 4096 addresses";
+                        return error;
+                    }
+                    list.remove_prefix(comma + 1);
+                }
+                auto result = flow->assembly_batch(functions, request.limit, request.skip);
+                if (member)
+                    for (auto &item : result.functions)
+                        annotate(item);
+                return result;
+            }
+            if (request.mode == NativeMode::Guards) {
+                const auto target = image.resolve(request.location);
+                auto range = resolve_range(request.from.empty() ? request.location : request.from);
+                if (!target || !range || image.at(*target, true).empty()) {
+                    NativeAnswer error;
+                    error.error = "invalid guards target or function start";
+                    return error;
+                }
+                if (!request.from.empty()) {
+                    range->start = *image.resolve(request.from);
+                    if (*target < range->start || (range->end && *target >= *range->end)) {
+                        NativeAnswer error;
+                        error.error = "target outside the requested function range";
+                        return error;
+                    }
+                } else if (!range->end && image.pe.entry_rva <= *target && *target - image.pe.entry_rva < 65536 &&
+                           !image.at(image.pe.entry_rva, true).empty()) {
+                    range->start = image.pe.entry_rva;
+                } else if (!range->end) {
+                    NativeAnswer unknown;
+                    unknown.scope = "function entry unavailable; specify --from=ENTRY to locate incoming conditions";
+                    annotate(unknown);
+                    return unknown;
+                }
+                if (!flow)
+                    flow.emplace(image, gpu);
+                auto result = flow->guards(*range, *target, request.limit, request.skip);
+                annotate(result);
+                return result;
+            }
             if (request.mode == NativeMode::References && !cache) {
                 const auto purpose = member ? "refs-v6:zip:" + std::to_string(*member) + ":" + std::to_string(crc) : std::string("refs-v6");
                 std::error_code ec;
@@ -196,32 +333,24 @@ NativeAnswer visit_native_session(const std::filesystem::path &path, std::option
                     const auto start = extent ? extent->first : *at;
                     if (!recent[active] || recent[active]->entry != start)
                         active ^= 1;
-                    if (!recent[active]) recent[active].emplace();
+                    if (!recent[active])
+                        recent[active].emplace();
                     function = &*recent[active];
                 }
             }
             const std::filesystem::path empty;
             auto result = query_image(image, selected, request.mode, request.location, request.limit, request.from,
                                       request.skip, index, cache ? *cache : empty, function);
-            if (member && result.error.empty()) {
-                if (!result.scope.empty())
-                    result.scope += "; ";
-                result.scope += "RVA within ZIP member " + std::to_string(*member);
-                if (std::none_of(member_name.begin(), member_name.end(), [](unsigned char c) { return c < 32 || c == 127; })) {
-                    result.scope += " (";
-                    result.scope += member_name;
-                    result.scope += ")";
-                }
-            }
+            annotate(result);
             return result;
         });
     };
     auto visit_file = [&](const std::filesystem::path &selected,const native::StoredMember *member_view,
                           std::uint32_t crc,std::string_view member_name) {
-        if (member_view) return visit_bytes(member_view->bytes,selected,crc,member_name);
+        if (member_view) return visit_bytes(member_view->bytes,selected,crc,member_name,nullptr);
         MappedFile file(selected);
         if (file.valid())
-            return visit_bytes(file.bytes(), selected,crc,member_name);
+            return visit_bytes(file.bytes(), selected,crc,member_name,&file);
         NativeAnswer err;
         err.error = file.error();
         return err;

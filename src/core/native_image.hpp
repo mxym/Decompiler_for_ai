@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <charconv>
 #include <limits>
+#include <mutex>
 #include <optional>
 #include <string_view>
 
@@ -19,6 +20,7 @@ struct Image {
         std::uint32_t first, lookup, name, count;
     };
     mutable std::optional<std::vector<ImportRange>> imports;
+    mutable std::once_flag import_once;
     std::string import_slot_name(std::uint32_t slot) const;
 
     explicit Image(std::span<const std::uint8_t> data) : bytes(data), pe(read_pe_layout(data, &import_directory, &xref_dirs)) {}

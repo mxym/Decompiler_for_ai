@@ -489,6 +489,22 @@ NativeAnswer assembly_page(const ZydisFormatter &fmt, const Image &image, const 
 }
 } // namespace
 
+std::string format_flow_instruction(const Image &image, std::uint32_t rva, unsigned length,
+                                    std::optional<std::uint32_t> direct) {
+    FunctionOp op{};
+    op.direct = direct;
+    const auto &decoder = intel_decoder();
+    const auto bytes = image.at(rva, true);
+    if (bytes.size() < length || !decoder.read(bytes.first(length), op.ins, op.ops) || op.ins.length != length)
+        return "(unformatted instruction)";
+    if (!op.direct && (op.ins.meta.category==ZYDIS_CATEGORY_CALL || op.ins.meta.category==ZYDIS_CATEGORY_COND_BR ||
+        op.ins.meta.category==ZYDIS_CATEGORY_UNCOND_BR) && op.ins.raw.imm[0].is_relative) {
+        const auto target=std::int64_t(rva)+length+op.ins.raw.imm[0].value.s;
+        if (target>=0 && target<image.pe.image_size) op.direct=static_cast<std::uint32_t>(target);
+    }
+    return instruction_text(decoder.formatter, image, rva, op);
+}
+
 NativeAnswer explain_function(const Image &image, std::uint32_t start, std::optional<std::uint32_t> end,
                               NativeMode mode, std::uint32_t limit, std::uint32_t skip, RecentFunction *recent) {
     NativeAnswer error;

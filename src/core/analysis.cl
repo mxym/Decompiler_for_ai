@@ -1,0 +1,323 @@
+// The host pads each search tile by 15 bytes for vector loads. Only starts
+// inside the owned interval can emit a hit; the halo supplies matches across tiles.
+inline int matches(__global const uchar *p, __global const ushort *word, uint len) {
+    for (uint i = 0; i < len; ++i) {
+        uint v = p[i], expected = word[i];
+        if ((expected & 256) && v >= 'A' && v <= 'Z')
+            v += 32;
+        if (v != (expected & 255))
+            return 0;
+    }
+    return 1;
+}
+__kernel void search_tile(__global const uchar *data, uint first, uint end, uint available,
+                          __global const ushort *words, uint n0, uint n1, __global uint *hits, uint capacity) {
+    uint at = first + (uint)get_global_id(0) * 16;
+    if (at >= end)
+        return;
+    uchar16 v = vload16(0, data + at);
+    ushort a = words[0], b = words[n1 ? n0 : 0];
+    uchar a0 = (uchar)a, b0 = (uchar)b;
+    uchar a1 = (a & 256) && a0 >= 'a' && a0 <= 'z' ? a0 - 32 : a0;
+    uchar b1 = (b & 256) && b0 >= 'a' && b0 <= 'z' ? b0 - 32 : b0;
+    if (!any((v == a0) | (v == a1) | (v == b0) | (v == b1)))
+        return;
+    for (uint lane = 0; lane < min(16u, end - at); ++lane) {
+        uchar c = v[lane];
+        uint pos = at + lane;
+        if ((c == a0 || c == a1) && n0 <= available - pos && matches(data + pos, words, n0)) {
+            if (atomic_add(hits, 0u) > capacity)
+                return;
+            uint id = atomic_inc(hits);
+            if (id < capacity)
+                hits[1 + id] = pos * 2;
+        }
+        if (n1 && (c == b0 || c == b1) && n1 <= available - pos && matches(data + pos, words + n0, n1)) {
+            if (atomic_add(hits, 0u) > capacity)
+                return;
+            uint id = atomic_inc(hits);
+            if (id < capacity)
+                hits[1 + id] = pos * 2 + 1;
+        }
+    }
+}
+
+inline uint folded_key(uchar c, uint fold) { return fold && c >= 'A' && c <= 'Z' ? c + 32u : c; }
+// Each candidate start probes one common prefix bucket for every requested
+// encoding, then checks only the terms in that bucket against their exact bytes.
+__kernel void search_many(__global const uchar *data, uint first, uint available, uint two, uint fold,
+                          __global const uint *buckets, __global const uint *ids, __global const uint2 *terms,
+                          __global const ushort *words, __global uint *out, uint capacity) {
+    uint pos = first + (uint)get_global_id(0);
+    if (two && available - pos < 2)
+        return;
+    uint key = folded_key(data[pos], fold);
+    if (two)
+        key = key * 256 + folded_key(data[pos + 1], fold);
+    for (uint i = buckets[key]; i < buckets[key + 1]; ++i) {
+        uint id = ids[i];
+        uint2 term = terms[id];
+        if (term.y <= available - pos && matches(data + pos, words + term.x, term.y)) {
+            if (atomic_add(out, 0u) > capacity)
+                return;
+            uint j = atomic_inc(out);
+            if (j < capacity) {
+                out[1 + 2 * j] = pos;
+                out[2 + 2 * j] = id;
+            }
+        }
+    }
+}
+
+// Opcode tables come from the same CPU fast decoder. Zero means defer to Zydis.
+// The host follows only reachable starts and checks the true remaining extent.
+enum Form {
+    Other,
+    One,
+    Ret,
+    RegImmediate,
+    ModRM,
+    ModRM8,
+    ModRM32,
+    Move8,
+    Move32,
+    Lea,
+    Call32,
+    Jump32,
+    Jump8,
+    Condition8,
+    Escape,
+    Immediate8,
+    Immediate32,
+    Unary8,
+    Unary32,
+    Nop
+};
+inline uchar descriptor(__global const uchar *p, __global const uchar *forms) {
+    uint rex = (p[0] & 240) == 64;
+    uint h = rex + 1, imm = 0, kind = 0, len = 0;
+    uint f = forms[p[rex]];
+    if (f == Escape) {
+        uchar op = p[h++];
+        if ((op & 240) == 128)
+            return (5 << 4) | (h + 4);
+        f = forms[256 + op];
+        if (f == Nop && (p[h] & 56))
+            f = Other;
+    }
+    switch (f) {
+    case One:
+        len = h;
+        break;
+    case Ret:
+        len = h;
+        kind = 1;
+        break;
+    case RegImmediate:
+        len = h + ((rex && (p[0] & 8)) ? 8 : 4);
+        break;
+    case Immediate8:
+        len = h + 1;
+        break;
+    case Immediate32:
+        len = h + 4;
+        break;
+    case Call32:
+        len = h + 4;
+        kind = 6;
+        break;
+    case Jump32:
+        len = h + 4;
+        kind = 3;
+        break;
+    case Jump8:
+        len = h + 1;
+        kind = 2;
+        break;
+    case Condition8:
+        len = h + 1;
+        kind = 4;
+        break;
+    case Move8:
+    case Move32:
+    case ModRM8:
+    case ModRM32:
+    case Unary8:
+    case Unary32:
+    case ModRM:
+    case Lea:
+    case Nop: {
+        uint mr = p[h], mod = mr >> 6, rm = mr & 7, ext = mr & 56;
+        if ((f == Lea && mod == 3) || ((f == Move8 || f == Move32) && ext) ||
+            ((f == Unary8 || f == Unary32) && ext == 8))
+            break;
+        if (f == Move8 || f == ModRM8 || (f == Unary8 && !ext))
+            imm = 1;
+        if (f == Move32 || f == ModRM32 || (f == Unary32 && !ext))
+            imm = 4;
+        uint sib = mod != 3 && rm == 4;
+        uint disp = mod == 1 ? 1 : (mod == 2 || (mod == 0 && (rm == 5 || (sib && (p[h + 1] & 7) == 5))) ? 4 : 0);
+        len = h + 1 + sib + disp + imm;
+        break;
+    }
+    }
+    return (uchar)((kind << 4) | len);
+}
+__kernel void decode_lengths(__global const uchar *data, __global const uchar *forms, __global uchar *out, uint count) {
+    uint at = (uint)get_global_id(0);
+    if (at < count)
+        out[at] = descriptor(data + at, forms);
+}
+// One independent traversal per requested entry. The scratch region belongs
+// exclusively to this work item. Labels may be set before a target is visited.
+typedef struct {
+    uint offset, size, extent, inferred;
+} FunctionRange;
+__kernel void decode_pages(__global const uchar *data, __global const uchar *forms,
+                           __global const FunctionRange *ranges, __global uchar *scratch, __global uint *stack,
+                           __global uint *pages, uint limit, uint skip) {
+    uint id = (uint)get_global_id(0);
+    FunctionRange r = ranges[id];
+    __global uint *page = pages + id * (limit + 1);
+    page[0] = 0; // CPU handles unsupported instructions and any partial extent.
+    if (!r.size)
+        return;
+    __global uchar *marks = scratch + r.offset;
+    __global uint *pending = stack + r.offset;
+    __global const uchar *base = data + r.offset;
+    uint at = 0, sp = 0, seen = 0, high = 0;
+    for (;;) {
+        if (at >= r.size || (marks[at] & 16))
+            return;
+        if (!(marks[at] & 15)) {
+            uchar step = descriptor(base + at, forms);
+            uint n = step & 15, kind = step >> 4;
+            if (!n || n > r.size - at || seen == 4096)
+                return;
+            for (uint j = 1; j < n; ++j) {
+                if (marks[at + j])
+                    return;
+                marks[at + j] = 16;
+            }
+            marks[at] |= n;
+            ++seen;
+            uint after = at + n;
+            high = max(high, after);
+            if (kind >= 2 && kind <= 5) {
+                int disp;
+                if (kind == 2 || kind == 4)
+                    disp = as_char(base[after - 1]);
+                else {
+                    uint j = after - 4;
+                    disp = as_int((uint)base[j] | ((uint)base[j + 1] << 8) | ((uint)base[j + 2] << 16) |
+                                  ((uint)base[j + 3] << 24));
+                }
+                long target = (long)after + disp;
+                if (target >= 0 && target < r.extent && !(r.inferred && at == 0 && kind <= 3)) {
+                    if (target >= r.size || (marks[target] & 16))
+                        return;
+                    marks[target] |= 32;
+                    pending[sp++] = (uint)target;
+                }
+            }
+            if (kind != 1 && kind != 2 && kind != 3) {
+                if (kind == 4 || kind == 5)
+                    marks[at] |= 64;
+                at = after;
+                continue;
+            }
+            marks[at] |= 64;
+        }
+        if (!sp)
+            break;
+        at = pending[--sp];
+    }
+    uint row = 0, written = 0, block = 1, after = 0;
+    for (at = 0; at < high && written < limit;) {
+        uchar mark = marks[at];
+        uint n = mark & 15;
+        if (!n) {
+            ++at;
+            continue;
+        }
+        if (row++ >= skip)
+            page[1 + written++] = (at << 8) | n | ((block || after != at || (mark & 32)) ? 128u : 0u);
+        block = mark & 64;
+        after = at + n;
+        at = after;
+    }
+    page[0] = seen + 1;
+}
+
+__kernel void seed_distances(__global uint *distance, __global const uint2 *seen) {
+    uint2 entry = seen[get_global_id(0)];
+    distance[entry.x] = entry.y;
+}
+
+// High fan-in at a single destination uses cooperative lanes. A broad wave
+// usually has one or two predecessors per block and assigns one lane per block.
+__kernel void reverse_frontier(__global const uint *offsets, __global const uint *parents, __global uint *distance,
+                               __global const uint *front, __global uint *next, __global uint *count, uint level,
+                               uint shift) {
+    uint lane = (uint)get_global_id(0), v = front[lane >> shift], lanes = 1u << shift;
+    for (uint i = offsets[v] + (lane & (lanes - 1)); i < offsets[v + 1]; i += lanes) {
+        uint p = parents[i];
+        if (atomic_cmpxchg(distance + p, 0xffffffffu, level) == 0xffffffffu)
+            next[atomic_inc(count)] = p;
+    }
+}
+
+// Advance a shrinking frontier through several levels in one work group.
+// A growing wave is handed back in 'next' for parallel dispatch.
+__kernel void reverse_tail(__global const uint *offsets, __global const uint *parents, __global uint *distance,
+                           __global const uint *front, __global uint *next, __global uint *state, uint size,
+                           uint level) {
+    uint lane = get_local_id(0);
+    __local uint current[128], produced;
+    if (lane < size)
+        current[lane] = front[lane];
+    barrier(CLK_LOCAL_MEM_FENCE);
+    for (uint step = 0; step < 64; ++step) {
+        if (!lane)
+            produced = 0;
+        barrier(CLK_LOCAL_MEM_FENCE);
+        ++level;
+        if (lane < size) {
+            uint v = current[lane];
+            for (uint i = offsets[v]; i < offsets[v + 1]; ++i) {
+                uint p = parents[i];
+                if (atomic_cmpxchg(distance + p, 0xffffffffu, level) == 0xffffffffu)
+                    next[atomic_inc(&produced)] = p;
+            }
+        }
+        barrier(CLK_LOCAL_MEM_FENCE | CLK_GLOBAL_MEM_FENCE);
+        size = produced;
+        if (!size || size >= 128 || step == 63)
+            break;
+        if (lane < size)
+            current[lane] = next[lane];
+        barrier(CLK_LOCAL_MEM_FENCE | CLK_GLOBAL_MEM_FENCE);
+    }
+    if (!lane) {
+        state[0] = size;
+        state[1] = level;
+    }
+}
+
+// Return only distinguishing conditional edges when the frontier finishes on
+// the device. Dense output is cheaper to reconstruct from the distance array.
+__kernel void guard_candidates(__global const uint4 *branches, __global const uint *distance, uint target,
+                               __global uint *found, uint capacity) {
+    uint4 b = branches[get_global_id(0)];
+    if (b.x == target)
+        return;
+    uint td = b.y == 0xffffffffu ? 0xffffffffu : distance[b.y];
+    uint fd = b.z == 0xffffffffu ? 0xffffffffu : distance[b.z];
+    if ((td == 0xffffffffu) == (fd == 0xffffffffu))
+        return;
+    uint i = atomic_inc(found);
+    if (i < capacity) {
+        found[1 + 2 * i] = min(td, fd);
+        found[2 + 2 * i] = 2 * b.x + (td != 0xffffffffu);
+    }
+}

@@ -17,6 +17,7 @@ struct Options {
     std::uint32_t limit = 12, skip = 0;
     bool json = false, zh = false, compact = false, header = false, header_first = false, list = false;
     bool extract = false, budget_set = false;
+    GpuMode gpu = GpuMode::Auto;
     std::optional<std::uint32_t> zip_limit, zip_skip;
     SearchOptions search;
     ExtractOptions extraction;
@@ -28,14 +29,17 @@ void help() {
         "dfa FILE [--explain=ADDR | --asm=ADDR | --function-asm=ADDR | --decompile=ADDR]\n"
         "dfa FILE --xref=TARGET [--native-limit=N] [--native-skip=N] [--json]\n"
         "dfa FILE --branch=ADDR | --origin=ADDR,REG [--from=ADDR]\n"
+        "dfa FILE --guards=ADDR [--from=ENTRY]   Branch edges leading to an instruction\n"
+        "dfa FILE --function-asm=ADDR,ADDR,...   Decode requested functions together\n"
         "dfa FILE --session[-compact]       Read MODE ADDRESS [LIMIT [SKIP [FROM]]] per line\n"
+        "                                  Also accepts search TEXT and search-next\n"
         "dfa FILE|DIR --search=TEXT [--search=TEXT] [--search-index] [--search-limit=N]\n"
         "dfa ZIP --zip-list [--zip-skip=N] [--zip-limit=N]\n"
         "dfa ZIP --zip-member=N --explain=entry [--zip-member-bytes=N]\n"
         "dfa ZIP --extract [--recursive] [--artifact-root=DIR] [--artifact-bytes=N]\n"
         "        [--artifact-depth=N] [--artifact-nodes=N]\n"
         "Other options: --header, --header-first, --json-errors, --search-ignore-case,\n"
-        "               --report-lang=en|zh, --version. Addresses: entry, RVA, va:HEX, off:HEX.\n"
+        "               --gpu=auto|off|on, --report-lang=en|zh, --version. Addresses: entry, RVA, va:HEX, off:HEX.\n"
         "The default PE64 view explains the entry point. Use --xref=- for batch lookups.\n";
 }
 template<class T> T number(std::string_view value, T lo, T hi, std::string_view name) {
@@ -80,6 +84,10 @@ Options parse(const std::vector<std::string> &args) {
         else if (key == "--xref") mode(Mode::References, value);
         else if (key == "--origin") mode(Mode::Origin, value);
         else if (key == "--branch") mode(Mode::Branch, value);
+        else if (key == "--guards") mode(Mode::Guards, value);
+        else if (arg == "--gpu=on") o.gpu = GpuMode::On;
+        else if (arg == "--gpu=off") o.gpu = GpuMode::Off;
+        else if (arg == "--gpu=auto") o.gpu = GpuMode::Auto;
         else if (key == "--from" && !value.empty()) o.from = value;
         else if (key == "--native-limit") o.limit = u32(1, 4096);
         else if (key == "--native-skip") o.skip = u32(0);
@@ -109,18 +117,19 @@ Options parse(const std::vector<std::string> &args) {
     if (o.budget_set && !o.search.zip_member) throw std::invalid_argument("--zip-member-bytes requires --zip-member");
     if (!o.search.needle.empty() && (o.mode != Mode::None || o.extract || o.extraction.recursive || o.list || o.header))
         throw std::invalid_argument("--search cannot be combined with another action");
-    if (o.search.needle.empty() && (o.search.build_index || o.search.ignore_case || o.search.max_matches))
+    if (o.search.needle.empty() && (o.search.build_index || (o.search.ignore_case && o.mode != Mode::Session) || o.search.max_matches))
         throw std::invalid_argument("search options require --search");
     if (o.list && (o.mode != Mode::None || o.extract || o.search.zip_member || o.header || o.header_first))
         throw std::invalid_argument("--zip-list cannot be combined with another action");
     if (o.extract && (o.mode != Mode::None || o.search.zip_member || o.header))
         throw std::invalid_argument("--extract cannot be combined with a point query");
     if (!o.extract && (o.extraction.recursive || extraction_option)) throw std::invalid_argument("archive options require --extract");
-    if (!o.from.empty() && o.mode != Mode::Branch && o.mode != Mode::Origin)
-        throw std::invalid_argument("--from requires --branch or --origin");
+    if (!o.from.empty() && o.mode != Mode::Branch && o.mode != Mode::Origin && o.mode != Mode::Guards)
+        throw std::invalid_argument("--from requires --branch, --origin or --guards");
     if (o.skip && (o.mode == Mode::Assembly || o.mode == Mode::Branch || o.mode == Mode::Origin))
         throw std::invalid_argument("--native-skip requires a paged reference or function query");
     o.search.json_lines = o.json;
+    o.search.gpu = o.gpu;
     o.search.chinese_labels = o.zh;
     return o;
 }
@@ -183,11 +192,18 @@ int run(Options o, bool json_errors) {
     const auto answer = visit_native_session(o.path, o.search.zip_member, o.mode, [&](const SessionLookup &lookup) {
         return stream ? read_native_addresses(lookup, o.mode, o.limit, o.skip, o.from, o.compact)
                       : lookup({o.mode, o.address, o.limit, o.skip, o.from});
-    }, o.search.zip_member_bytes);
+    }, o.search.zip_member_bytes, o.gpu, o.search.ignore_case);
     if (!answer.error.empty()) throw std::runtime_error(answer.error);
     if (stream) return 0;
     if (o.json) write_native_json(answer, o.mode, o.limit, o.skip);
     else {
+        for (const auto &item : answer.functions) {
+            std::cout << item.requested_address << '\n';
+            for (const auto &line : item.lines)
+                std::cout << "+0x" << std::hex << line.rva << std::dec << "  " << line.text << '\n';
+            std::cout << (item.error.empty() ? item.scope : item.error) << '\n';
+            if (item.limited) std::cout << "continue --native-skip=" << std::uint64_t(o.skip)+o.limit << '\n';
+        }
         for (const auto &line : answer.lines) std::cout << "+0x" << std::hex << line.rva << std::dec << "  " << line.text << '\n';
         if (!answer.scope.empty()) std::cout << answer.scope << '\n';
         if (answer.next_rva) std::cout << "continue --asm=0x" << std::hex << *answer.next_rva << std::dec << '\n';

@@ -27,7 +27,13 @@ set_source_files_properties(third_party/miniz/miniz.c PROPERTIES COMPILE_DEFINIT
 target_compile_definitions(dfa_vendors PUBLIC ZYDIS_STATIC_BUILD=1 ZYAN_STATIC_BUILD=1)
 target_include_directories(dfa_vendors SYSTEM PUBLIC third_party/zydis third_party/miniz)
 
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS src/core/analysis.cl)
+file(READ "${CMAKE_CURRENT_SOURCE_DIR}/src/core/analysis.cl" DFA_CL_SOURCE)
+configure_file(cmake/gpu_source.hpp.in generated/gpu_source.hpp @ONLY)
 add_library(dfa_core STATIC
+    src/core/gpu_device.cpp
+    src/core/session_search.cpp
+    src/core/native_flow.cpp
     src/core/container_ingress.cpp
     src/core/mapped_file.cpp
     src/core/native_cache.cpp
@@ -55,8 +61,8 @@ add_library(dfa_core STATIC
 )
 add_library(dfa::core ALIAS dfa_core)
 find_package(Threads REQUIRED)
-target_include_directories(dfa_core PUBLIC include PRIVATE src/core)
-target_link_libraries(dfa_core PRIVATE dfa_vendors Threads::Threads)
+target_include_directories(dfa_core PUBLIC include PRIVATE src/core third_party/opencl "${CMAKE_CURRENT_BINARY_DIR}/generated")
+target_link_libraries(dfa_core PRIVATE dfa_vendors Threads::Threads ${CMAKE_DL_LIBS})
 target_compile_features(dfa_core PUBLIC cxx_std_20)
 if(MSVC AND CMAKE_CXX_COMPILER_ARCHITECTURE_ID STREQUAL "x64")
     set_source_files_properties(src/core/search_avx2.cpp PROPERTIES COMPILE_OPTIONS /arch:AVX2)
@@ -84,6 +90,14 @@ if(BUILD_TESTING AND CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
         target_link_options(dfa_xref_unit PRIVATE -static)
     endif()
     add_test(NAME xref_unit COMMAND dfa_xref_unit)
+    add_executable(dfa_gpu_decode_unit tests/gpu_decode_unit.cpp)
+    target_include_directories(dfa_gpu_decode_unit PRIVATE src/core third_party/opencl)
+    target_link_libraries(dfa_gpu_decode_unit PRIVATE dfa_core dfa_vendors)
+    if(MINGW)
+        target_link_options(dfa_gpu_decode_unit PRIVATE -static)
+    endif()
+    add_test(NAME gpu_decode_unit COMMAND dfa_gpu_decode_unit)
+    set_tests_properties(gpu_decode_unit PROPERTIES SKIP_RETURN_CODE 77)
     if(WIN32)
         add_executable(dfa_search_disk_unit tests/search_disk_unit.cpp)
         target_include_directories(dfa_search_disk_unit PRIVATE src/core)
@@ -98,6 +112,11 @@ if(BUILD_TESTING AND CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
             add_test(NAME ${suite} COMMAND "${Python3_EXECUTABLE}" -B -X utf8
                      "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_${suite}.py" $<TARGET_FILE:dfa>)
         endforeach()
+        foreach(accelerator off on)
+            add_test(NAME analysis_gpu_${accelerator} COMMAND "${Python3_EXECUTABLE}" -B -X utf8
+                     "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_gpu_queries.py" $<TARGET_FILE:dfa> ${accelerator})
+        endforeach()
+        set_tests_properties(analysis_gpu_on PROPERTIES SKIP_RETURN_CODE 77)
     endif()
 endif()
 if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)

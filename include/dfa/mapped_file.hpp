@@ -5,6 +5,8 @@
 #include <filesystem>
 #include <span>
 #include <string>
+#include <utility>
+#include <vector>
 namespace dfa {
 class MappedFile {
 public:
@@ -24,6 +26,8 @@ public:
     // Read from the same open file without faulting an entire mapped range
     // into this process's working set.
     bool read_at(std::size_t offset,std::span<std::uint8_t> out) const;
+    using Ranges = std::vector<std::pair<std::size_t,std::size_t>>;
+    std::optional<Ranges> allocated_ranges() const;
 private:
     void reset() noexcept;
     const std::uint8_t* data_{nullptr};

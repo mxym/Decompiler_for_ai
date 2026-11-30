@@ -1,0 +1,215 @@
+#include "gpu_device.hpp"
+#include "gpu_source.hpp"
+#include <algorithm>
+#include <cstdio>
+#include <cstdlib>
+#include <chrono>
+#include <future>
+#include <memory>
+#include <stdexcept>
+#include <vector>
+#ifdef _WIN32
+#include <windows.h>
+#else
+#include <dlfcn.h>
+#endif
+
+namespace dfa::gpu {
+Device::Device() {
+    trace = std::getenv("DFA_GPU_TRACE") != nullptr;
+    error = "no OpenCL 1.2 GPU driver available";
+#ifdef _WIN32
+    library = LoadLibraryExW(L"OpenCL.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+    auto symbol = [&](const char *s) { return GetProcAddress(static_cast<HMODULE>(library), s); };
+#else
+    library = dlopen("libOpenCL.so.1", RTLD_NOW | RTLD_LOCAL);
+    auto symbol = [&](const char *s) { return dlsym(library, s); };
+#endif
+    if (!library)
+        return;
+#define DFA_LOAD(f)                                                                                                    \
+    if (!(f = reinterpret_cast<decltype(f)>(symbol("cl" #f))))                                                         \
+    return
+    DFA_LOAD(GetPlatformIDs);
+    DFA_LOAD(GetDeviceIDs);
+    DFA_LOAD(GetDeviceInfo);
+    DFA_LOAD(CreateContext);
+    DFA_LOAD(CreateCommandQueue);
+    DFA_LOAD(CreateProgramWithSource);
+    DFA_LOAD(BuildProgram);
+    DFA_LOAD(GetProgramBuildInfo);
+    DFA_LOAD(CreateKernel);
+    DFA_LOAD(CreateBuffer);
+    DFA_LOAD(SetKernelArg);
+    DFA_LOAD(EnqueueNDRangeKernel);
+    DFA_LOAD(EnqueueReadBuffer);
+    DFA_LOAD(EnqueueWriteBuffer);
+    DFA_LOAD(EnqueueFillBuffer);
+    DFA_LOAD(ReleaseMemObject);
+    DFA_LOAD(ReleaseKernel);
+    DFA_LOAD(ReleaseProgram);
+    DFA_LOAD(ReleaseCommandQueue);
+    DFA_LOAD(ReleaseContext);
+#undef DFA_LOAD
+    cl_uint n = 0;
+    if (GetPlatformIDs(0, nullptr, &n) || !n)
+        return;
+    std::vector<cl_platform_id> platforms(n);
+    if (GetPlatformIDs(n, platforms.data(), nullptr))
+        return;
+    struct Candidate {
+        cl_device_id id;
+        cl_bool unified;
+        cl_ulong memory, max_alloc;
+    };
+    std::vector<Candidate> candidates;
+    for (auto platform : platforms) {
+        if (GetDeviceIDs(platform, CL_DEVICE_TYPE_GPU, 0, nullptr, &n) || !n)
+            continue;
+        std::vector<cl_device_id> ids(n);
+        if (GetDeviceIDs(platform, CL_DEVICE_TYPE_GPU, n, ids.data(), nullptr))
+            continue;
+        for (auto id : ids) {
+            Candidate c{id, CL_TRUE, 0, 0};
+            cl_bool little = 0, compiler = 0;
+            if (GetDeviceInfo(id, CL_DEVICE_ENDIAN_LITTLE, sizeof(little), &little, nullptr) || !little ||
+                GetDeviceInfo(id, CL_DEVICE_COMPILER_AVAILABLE, sizeof(compiler), &compiler, nullptr) || !compiler ||
+                GetDeviceInfo(id, CL_DEVICE_GLOBAL_MEM_SIZE, sizeof(c.memory), &c.memory, nullptr) ||
+                GetDeviceInfo(id, CL_DEVICE_MAX_MEM_ALLOC_SIZE, sizeof(c.max_alloc), &c.max_alloc, nullptr))
+                continue;
+            GetDeviceInfo(id, CL_DEVICE_HOST_UNIFIED_MEMORY, sizeof(c.unified), &c.unified, nullptr);
+            candidates.push_back(c);
+        }
+    }
+    std::stable_sort(candidates.begin(), candidates.end(), [](auto a, auto b) {
+        return a.unified != b.unified ? a.unified < b.unified : a.memory > b.memory;
+    });
+    for (const auto &c : candidates) {
+        char label[256]{};
+        GetDeviceInfo(c.id, CL_DEVICE_NAME, sizeof(label) - 1, label, nullptr);
+        name = label;
+        cl_int rc = 0;
+        context = CreateContext(nullptr, 1, &c.id, nullptr, nullptr, &rc);
+        if (!context)
+            continue;
+        queue = CreateCommandQueue(context, c.id, 0, &rc);
+        const char *src = source;
+        if (queue)
+            program = CreateProgramWithSource(context, 1, &src, nullptr, &rc);
+        if (program && BuildProgram(program, 1, &c.id, "-cl-std=CL1.2", nullptr, nullptr) == CL_SUCCESS) {
+            constexpr const char *names[] = {"search_tile",      "decode_lengths", "reverse_frontier", "decode_pages",
+                                             "guard_candidates", "reverse_tail",   "seed_distances",   "search_many"};
+            static_assert(std::size(names)==count);
+            for (unsigned i = 0; i < count; ++i)
+                kernels[i] = CreateKernel(program, names[i], &rc);
+            if (std::all_of(kernels.begin(), kernels.end(), [](auto k) { return k != nullptr; })) {
+                resident_budget = std::min<std::uint64_t>(c.memory / 8, UINT64_C(2) << 30);
+                max_allocation = c.max_alloc;
+                error.clear();
+                return;
+            }
+        } else if (program) {
+            std::size_t length = 0;
+            GetProgramBuildInfo(program, c.id, CL_PROGRAM_BUILD_LOG, 0, nullptr, &length);
+            std::string log(length, '\0');
+            if (length && !GetProgramBuildInfo(program, c.id, CL_PROGRAM_BUILD_LOG, length, log.data(), nullptr))
+                error = name + ": " + log.c_str();
+        }
+        for (auto &k : kernels)
+            if (k)
+                ReleaseKernel(std::exchange(k, nullptr));
+        if (program)
+            ReleaseProgram(std::exchange(program, nullptr));
+        if (queue)
+            ReleaseCommandQueue(std::exchange(queue, nullptr));
+        ReleaseContext(std::exchange(context, nullptr));
+    }
+}
+Device::~Device() {
+    if (trace)
+        std::fprintf(stderr,
+                     "dfa GPU %s search=%llu decode=%llu reverse=%llu pages=%llu functions=%llu guards=%llu "
+                     "upload=%llu download=%llu\n",
+                     error.empty() ? name.c_str() : error.c_str(), static_cast<unsigned long long>(calls[0] + calls[7]),
+                     static_cast<unsigned long long>(calls[1]), static_cast<unsigned long long>(calls[2] + calls[5]),
+                     static_cast<unsigned long long>(calls[3]), static_cast<unsigned long long>(completed_pages),
+                     static_cast<unsigned long long>(calls[4]), static_cast<unsigned long long>(uploaded),
+                     static_cast<unsigned long long>(downloaded));
+    for (auto k : kernels)
+        if (k)
+            ReleaseKernel(k);
+    if (program)
+        ReleaseProgram(program);
+    if (queue)
+        ReleaseCommandQueue(queue);
+    if (context)
+        ReleaseContext(context);
+#ifdef _WIN32
+    if (library)
+        FreeLibrary(static_cast<HMODULE>(library));
+#else
+    if (library)
+        dlclose(library);
+#endif
+}
+Device *Device::get(GpuMode mode, bool allow_start) {
+    if (mode == GpuMode::Off)
+        return nullptr;
+    thread_local std::unique_ptr<Device> device;
+    thread_local std::future<std::unique_ptr<Device>> pending;
+    if (!device) {
+        if (pending.valid()) {
+            if (mode == GpuMode::Auto && pending.wait_for(std::chrono::seconds(0)) != std::future_status::ready)
+                return nullptr;
+            device = pending.get();
+        } else if (mode == GpuMode::On) {
+            device.reset(new Device);
+        } else {
+            if (allow_start) {
+                try {
+                    pending = std::async(std::launch::async, [] { return std::unique_ptr<Device>(new Device); });
+                } catch (const std::system_error &) {
+                    return nullptr;
+                }
+            }
+            return nullptr;
+        }
+    }
+    if (device->error.empty())
+        return device.get();
+    if (mode == GpuMode::On)
+        throw std::runtime_error(device->error);
+    return nullptr;
+}
+bool Device::reserve(Buffer &b, std::size_t bytes, cl_mem_flags flags) {
+    if (!bytes || bytes > max_allocation)
+        return false;
+    if (bytes && b.size >= bytes)
+        return true;
+    b.reset();
+    cl_int rc;
+    b.value = CreateBuffer(context, flags, bytes, nullptr, &rc);
+    if (!b.value)
+        return false;
+    b.size = bytes;
+    b.release = ReleaseMemObject;
+    return true;
+}
+bool Device::write(const Buffer &b, const void *p, std::size_t n) {
+    if (n > b.size || EnqueueWriteBuffer(queue, b.value, CL_TRUE, 0, n, p, 0, nullptr, nullptr))
+        return false;
+    uploaded += n;
+    return true;
+}
+bool Device::read(const Buffer &b, void *p, std::size_t n, std::size_t offset) {
+    if (offset > b.size || n > b.size - offset ||
+        EnqueueReadBuffer(queue, b.value, CL_TRUE, offset, n, p, 0, nullptr, nullptr))
+        return false;
+    downloaded += n;
+    return true;
+}
+bool Device::fill(const Buffer &b, cl_uint value, std::size_t n) {
+    return n <= b.size &&
+           EnqueueFillBuffer(queue, b.value, &value, sizeof(value), 0, n, 0, nullptr, nullptr) == CL_SUCCESS;
+}
+} // namespace dfa::gpu
