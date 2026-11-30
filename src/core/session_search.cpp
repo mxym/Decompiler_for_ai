@@ -47,7 +47,13 @@ SessionSearch::SessionSearch(std::span<const std::uint8_t> bytes, GpuMode gpu, b
         allocated = file->allocated_ranges();
 }
 
+std::size_t SessionSearch::page_end(std::size_t at) const {
+    return at + std::min(read_size - at % read_size, data.size() - at);
+}
+
 bool SessionSearch::emit(NativeAnswer &out, unsigned k, std::size_t at, unsigned limit) {
+    if (out.hits.empty())
+        delivery_end = page_end(at);
     next[k] = at + patterns[k]->size();
     out.hits.push_back({file_offset + at, k ? std::string_view("utf16le") : narrow_encoding});
     if (out.hits.size() < limit)
@@ -59,45 +65,19 @@ bool SessionSearch::emit(NativeAnswer &out, unsigned k, std::size_t at, unsigned
 template<class Match>
 bool SessionSearch::visit_hits(std::span<const std::uint8_t> bytes, std::size_t base, std::size_t first,
                                std::size_t end, Match match) const {
-    auto pos = first - base;
-    const auto stop = end - base;
-#if defined(DFA_SEARCH_TARGET_AVX2)
-    const auto longest = std::max(patterns[0]->size(), patterns[1]->size());
-    if (patterns[1]->size() && longest <= 256 && longest <= bytes.size() && search_detail::has_search_avx2()) {
-        const auto last = std::min(stop, bytes.size() - longest + 1);
-        const auto a = patterns[0]->anchors(), b = patterns[1]->anchors();
-        while (pos < last) {
-            auto lanes = search_detail::avx2_pair_candidates(bytes.data(), pos, last, a, b, ignore_case);
-            if (!lanes)
-                break;
-            while (lanes) {
-                const auto lane = pos + std::countr_zero(lanes);
-                for (unsigned k = 0; k < 2; ++k)
-                    if (base + lane >= next[k] && patterns[k]->matches(bytes.data() + lane) &&
-                        match(k, base + lane))
-                        return true;
-                lanes &= lanes - 1;
-            }
-            pos += 32;
-        }
-    }
-#endif
-    auto find = [&](unsigned k) { return patterns[k]->find(bytes, std::max(base + pos, next[k]) - base, stop); };
-    std::array<std::size_t, 2> positions{find(0), find(1)};
-    while (true) {
-        const unsigned k = positions[1] < positions[0];
-        const auto hit = positions[k];
-        if (hit == std::string_view::npos)
-            return false;
-        if (match(k, base + hit))
-            return true;
-        positions[k] = find(k);
-    }
+    return search_detail::visit_pair(bytes, base, first - base, end - base, {&*patterns[0], &*patterns[1]}, next,
+                                     ignore_case, [&](unsigned k, std::size_t pos) { return match(k, base + pos); });
 }
 
 bool SessionSearch::scan_bytes(NativeAnswer &out, std::span<const std::uint8_t> bytes, std::size_t base,
                                std::size_t end, unsigned limit) {
-    return visit_hits(bytes, base, cursor, end, [&](unsigned k, std::size_t at) { return emit(out, k, at, limit); });
+    while (cursor < end && cursor < delivery_end) {
+        const auto stop = std::min(end, page_end(cursor));
+        if (visit_hits(bytes, base, cursor, stop, [&](unsigned k, std::size_t at) { return emit(out, k, at, limit); }))
+            return true;
+        cursor = stop;
+    }
+    return false;
 }
 std::span<const std::uint8_t> SessionSearch::read_window(std::size_t at, std::size_t length) {
     if (at >= input_begin && at + length <= input_end)
@@ -122,7 +102,7 @@ bool SessionSearch::scan_cpu(NativeAnswer &out, std::size_t end, unsigned limit)
         cursor >= probe_size && (!filtered || end - cursor >= read_size)) {
         const auto begin = filtered ? std::max(probe_size, candidates[range_index].first) : probe_size;
         const auto stride = std::max(read_size, lookahead);
-        while (cursor < end) {
+        while (cursor < end && cursor < delivery_end) {
             const auto block = cursor / stride * stride;
             const auto base = std::max(begin, block);
             const auto stop = std::min(end, block + std::min(stride, data.size() - block));
@@ -132,31 +112,36 @@ bool SessionSearch::scan_cpu(NativeAnswer &out, std::size_t end, unsigned limit)
                 break;
             if (scan_bytes(out, bytes, base, stop, limit))
                 return true;
-            cursor = stop;
         }
-        if (cursor == end)
-            return false;
     }
     return scan_bytes(out, data, 0, end, limit);
 }
 
 #ifdef _WIN32
-bool SessionSearch::scan_disk(NativeAnswer &out, std::size_t end, unsigned limit) {
+bool SessionSearch::scan_disk(NativeAnswer &out, unsigned limit, gpu::Device *device) {
     auto resume_at = source_offset + cursor;
     auto visit = [&](std::span<const std::uint8_t> bytes, std::size_t origin, std::size_t first, std::size_t last) {
-        const auto trim = origin < source_offset ? source_offset - origin : 0;
         cursor = origin + first - source_offset;
         const auto stop = origin + last - source_offset;
-        if (scan_bytes(out, bytes.subspan(trim), origin + trim - source_offset, stop, limit)) {
-            // Nearby pages can reuse an ordinary read window after the queue closes.
-            dense_end = cursor + std::min(read_size, end - cursor);
+        const auto window = bytes.subspan(first);
+        if (device) {
+            if (auto page = scan_gpu(*device, out, cursor, stop, limit, window))
+                return *page || cursor >= delivery_end;
+            if (mode == GpuMode::On)
+                throw std::runtime_error("GPU string search failed");
+            failed = true;
+            resident.clear();
+            device = nullptr;
+        }
+        const auto base = cursor;
+        if (scan_bytes(out, window, base, stop, limit)) {
+            dense_end = stop;
             return true;
         }
-        cursor = stop;
-        return false;
+        return cursor >= delivery_end;
     };
-    if (source->read_disk_windows(resume_at, source_offset + end, lookahead, visit))
-        return true;
+    if (source->read_disk_windows(resume_at, source_offset + data.size(), lookahead, visit))
+        return out.limited;
     cursor = resume_at - source_offset;
     access = ReadMode::Buffered;
     return false;
@@ -201,13 +186,13 @@ std::size_t SessionSearch::first_parallel(std::size_t first, std::size_t end) co
     return best.load(std::memory_order_relaxed);
 }
 std::optional<bool> SessionSearch::scan_gpu(gpu::Device &d, NativeAnswer &out, std::size_t base, std::size_t end,
-                                            unsigned limit) {
-    const bool short_extent = filtered && end - cursor < tile_size / 4;
+                                            unsigned limit, std::span<const std::uint8_t> streamed) {
+    const bool short_extent = !streamed.empty() || (filtered && end - cursor < tile_size / 4);
     if (short_extent)
         base = cursor;
     const auto id = base / tile_size;
     const auto owned = short_extent ? end - base : std::min(tile_size, data.size() - base);
-    const auto overlap = std::max(lookahead, halo);
+    const auto overlap = short_extent ? lookahead : std::max(lookahead, halo);
     const auto available = owned + std::min(overlap, data.size() - base - owned);
     const auto slots = d.resident_budget / (tile_size + halo + 15);
     gpu::Buffer *tile = &scratch;
@@ -218,9 +203,9 @@ std::optional<bool> SessionSearch::scan_gpu(gpu::Device &d, NativeAnswer &out, s
         tile = &resident[id];
         upload = !tile->value;
     }
+    auto bytes = streamed.empty() ? data.subspan(base, available) : streamed.first(available);
     if (upload) {
-        auto bytes = data.subspan(base, available);
-        if (source && !filtered && !input.empty()) {
+        if (streamed.empty() && source && !filtered && (access == ReadMode::Buffered || access == ReadMode::Disk)) {
             const auto buffered = read_window(base, available);
             if (!buffered.empty())
                 bytes = buffered;
@@ -241,7 +226,8 @@ std::optional<bool> SessionSearch::scan_gpu(gpu::Device &d, NativeAnswer &out, s
     if (!d.reserve(offsets, (capacity + 1) * sizeof(cl_uint), CL_MEM_READ_WRITE) ||
         !d.fill(offsets, 0, sizeof(cl_uint)) ||
         !d.run(gpu::Task::Search, (last - first + 15) / 16, tile->value, first, last, static_cast<cl_uint>(available),
-               terms.value, n0, n1, offsets.value, static_cast<cl_uint>(capacity)))
+               terms.value, n0, n1, static_cast<cl_uint>(patterns[0]->anchor_offset()),
+               static_cast<cl_uint>(patterns[1]->anchor_offset()), offsets.value, static_cast<cl_uint>(capacity)))
         return {};
     // A sparse tile usually fits in this single readback, including the count.
     std::array<cl_uint, 9> head;
@@ -251,7 +237,7 @@ std::optional<bool> SessionSearch::scan_gpu(gpu::Device &d, NativeAnswer &out, s
     // Dense results are cheaper to regenerate in sorted order than to copy in full.
     if (total > capacity) {
         dense_end = end;
-        return scan_cpu(out, end, limit);
+        return scan_bytes(out, bytes, base, end, limit);
     }
     found.resize(total);
     const auto copied = std::min<std::size_t>(total, head.size() - 1);
@@ -267,13 +253,18 @@ std::optional<bool> SessionSearch::scan_gpu(gpu::Device &d, NativeAnswer &out, s
 }
 bool SessionSearch::consume_hits(NativeAnswer &out, unsigned limit) {
     while (found_pos < found.size()) {
-        const auto packed = found[found_pos++];
+        const auto packed = found[found_pos];
         const auto pos = found_base + (packed >> 1);
+        if (pos >= delivery_end)
+            break;
+        ++found_pos;
         const auto k = packed & 1;
         if (pos >= next[k] && emit(out, k, pos, limit))
             return true;
     }
-    found_end = 0;
+    cursor = std::min(found_end, delivery_end);
+    if (cursor == found_end)
+        found_end = 0;
     return false;
 }
 NativeAnswer SessionSearch::query(std::string_view word, std::uint32_t limit, bool resume) {
@@ -287,6 +278,57 @@ NativeAnswer SessionSearch::query(std::string_view word, std::uint32_t limit, bo
             out.error = "expected search text";
             return out;
         }
+        active = true;
+        saved_slot = saved_count;
+        replay_pos = 0;
+        if (word.size() <= (16u << 10)) {
+            const auto it = std::find_if(saved.begin(), saved.end(),
+                                         [&](const auto &entry) { return entry.word == word; });
+            saved_slot = static_cast<std::size_t>(it - saved.begin());
+            if (saved_slot == saved_count) {
+                saved_slot = replace_slot;
+                replace_slot = (replace_slot + 1) % saved_count;
+                auto &entry = saved[saved_slot];
+                entry.word = word;
+                entry.first = 0;
+                entry.complete = false;
+            }
+            if (!saved[saved_slot].complete)
+                saved[saved_slot].hits.clear();
+        }
+    }
+    auto *entry = saved_slot < saved_count ? &saved[saved_slot] : nullptr;
+    if (entry && entry->complete) {
+        const auto &hits = entry->hits;
+        const auto begin = replay_pos;
+        if (begin < hits.size()) {
+            const auto end = file_offset + page_end(static_cast<std::size_t>(hits[begin].offset - file_offset));
+            do {
+                ++replay_pos;
+            } while (replay_pos < hits.size() && replay_pos - begin < limit && hits[replay_pos].offset < end);
+            out.hits.assign(hits.begin() + begin, hits.begin() + replay_pos);
+            out.limited = replay_pos < hits.size();
+        }
+        return out;
+    }
+    out = scan(word, limit, resume, entry ? entry->first : 0);
+    if (entry && entry->hits.size() <= saved_hit_limit) {
+        if (entry->hits.empty() && !out.hits.empty())
+            entry->first = static_cast<std::size_t>(out.hits.front().offset - file_offset);
+        // One extra entry marks overflow. No additional hits are saved for a dense word.
+        const auto keep = std::min(out.hits.size(), saved_hit_limit + 1 - entry->hits.size());
+        entry->hits.insert(entry->hits.end(), out.hits.begin(), out.hits.begin() + keep);
+        if (!out.limited && entry->hits.size() <= saved_hit_limit) {
+            entry->complete = true;
+            replay_pos = entry->hits.size();
+        }
+    }
+    return out;
+}
+
+NativeAnswer SessionSearch::scan(std::string_view word, unsigned limit, bool resume, std::size_t start) {
+    NativeAnswer out;
+    if (!resume) {
         narrow_encoding =
             std::all_of(word.begin(), word.end(), [](unsigned char c) { return c < 128; }) ? "ascii" : "utf8";
         patterns[0].emplace(word, ignore_case, false);
@@ -324,30 +366,18 @@ NativeAnswer SessionSearch::query(std::string_view word, std::uint32_t limit, bo
             }
         }
         words.clear();
-        if (std::max(patterns[0]->size(), patterns[1]->size()) <= UINT32_MAX - tile_size - 15)
+        if (mode != GpuMode::Off && !failed &&
+            std::max(patterns[0]->size(), patterns[1]->size()) <= UINT32_MAX - tile_size - 15)
             for (const auto &p : patterns)
                 p->append_gpu_word(words);
         words_dirty = true;
         anchors_sampled = false;
         next = {};
-        cursor = longest ? 0 : data.size();
+        cursor = longest ? start : data.size();
         dense_end = found_end = 0;
-        active = true;
     }
+    delivery_end = data.size();
     while (cursor < data.size()) {
-        if (found_end) {
-            const auto end = found_end;
-            if (consume_hits(out, limit))
-                return out;
-            cursor = end;
-            continue;
-        }
-        if (cursor < dense_end) {
-            if (scan_cpu(out, dense_end, limit))
-                return out;
-            cursor = dense_end;
-            continue;
-        }
         auto range_end = data.size();
         if (filtered) {
             while (range_index < candidates.size() && candidates[range_index].second <= cursor)
@@ -356,32 +386,33 @@ NativeAnswer SessionSearch::query(std::string_view word, std::uint32_t limit, bo
                 cursor = data.size();
                 break;
             }
-            const auto start = std::max(cursor, candidates[range_index].first);
-            cursor = start;
+            cursor = std::max(cursor, candidates[range_index].first);
             range_end = candidates[range_index].second;
+        }
+        if (cursor >= delivery_end) {
+            out.limited = true;
+            return out;
+        }
+        range_end = std::min(range_end, delivery_end);
+        if (found_end) {
+            if (consume_hits(out, limit))
+                return out;
+            continue;
+        }
+        if (cursor < dense_end) {
+            if (scan_cpu(out, std::min(dense_end, range_end), limit))
+                return out;
+            continue;
         }
         const auto base = cursor / tile_size * tile_size;
         auto end = base + std::min(tile_size, data.size() - base);
         end = std::min(end, range_end);
-        if (auto *d = !words.empty() && !failed ? gpu::Device::get(mode) : nullptr) {
-            if (auto page = scan_gpu(*d, out, base, end, limit)) {
-                if (*page)
-                    return out;
-                cursor = end;
-                continue;
-            }
-            if (mode == GpuMode::On)
-                throw std::runtime_error("GPU string search failed");
-            failed = true;
-            resident.clear();
-        }
-        const bool probe = mode != GpuMode::On && cursor < probe_size;
-        if (probe)
-            end = std::min(end, probe_size);
+        auto *device = !words.empty() && !failed ? gpu::Device::get(mode) : nullptr;
+        const bool probe = !device && cursor < probe_size;
 #if defined(DFA_SEARCH_TARGET_AVX2)
-        if (!probe && !anchors_sampled && mode != GpuMode::On && end - cursor >= 4096) {
+        if (!device && !probe && !anchors_sampled && end - cursor >= 4096) {
             anchors_sampled = true;
-            if (!words.empty() && search_detail::has_search_avx2()) {
+            if (search_detail::has_search_avx2()) {
                 std::array<unsigned, 256> counts{};
                 for (const auto c : data.subspan(cursor, 4096))
                     ++counts[ignore_case ? search_detail::folded(c) : c];
@@ -390,14 +421,30 @@ NativeAnswer SessionSearch::query(std::string_view word, std::uint32_t limit, bo
             }
         }
 #endif
-        const bool bulk_cpu = !probe && !filtered && mode != GpuMode::On;
 #ifdef _WIN32
-        if (bulk_cpu && access == ReadMode::Disk && source && range_end - cursor >= read_size && lookahead <= read_size) {
-            if (scan_disk(out, range_end, limit))
+        if (!probe && !filtered && access == ReadMode::Disk && source && range_end - cursor >= read_size &&
+            lookahead <= read_size &&
+            (!device || lookahead > halo || base / tile_size >= device->resident_budget / (tile_size + halo + 15))) {
+            if (scan_disk(out, limit, device))
                 return out;
             continue;
         }
 #endif
+        if (device) {
+            if (auto page = scan_gpu(*device, out, base, end, limit)) {
+                if (*page)
+                    return out;
+            } else {
+                if (mode == GpuMode::On)
+                    throw std::runtime_error("GPU string search failed");
+                failed = true;
+                resident.clear();
+            }
+            continue;
+        }
+        if (probe)
+            end = std::min(end, probe_size);
+        const bool bulk_cpu = !probe && !filtered;
         if (bulk_cpu && access == ReadMode::Parallel && range_end - cursor >= (4u << 20)) {
             // Search candidate starts independently, then emit in file order. Stop
             // at a bounded distance so an early match can be returned immediately.
@@ -409,7 +456,6 @@ NativeAnswer SessionSearch::query(std::string_view word, std::uint32_t limit, bo
         }
         if (scan_cpu(out, end, limit))
             return out;
-        cursor = end;
     }
     return out;
 }

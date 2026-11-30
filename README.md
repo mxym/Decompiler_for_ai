@@ -27,7 +27,7 @@ guards 186a 3
 | 函数的条件、循环和返回值 | `--decompile=RVA` |
 | 哪里引用了某个地址或数据槽 | `--xref=RVA` |
 | UTF-8、UTF-16LE 字符串及其文件偏移 | `--search=TEXT --search-index --json` |
-| 连续换词，或只搜指定段 | 会话内用 `search TEXT` 或 `search-in .rdata TEXT`，用 `search-next` 继续 |
+| 连续换词，或只搜指定段 | 会话内用 `search TEXT` 或 `search-in .rdata TEXT`，先返回第一批命中。`limited` 为真时用 `search-next` 继续 |
 | 哪些分支能走到一个指令地址 | `--guards=RVA`，返回分支方向及可核对的比较指令 |
 | ZIP 内某个程序 | `--zip-list --json`，随后用 `--zip-member=N --explain=entry` |
 | 展开普通 ZIP 并静态分析子文件 | `--extract --recursive --json` |

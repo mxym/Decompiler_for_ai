@@ -33,7 +33,7 @@ void help() {
         "dfa FILE --guards=ADDR [--from=ENTRY]   Branch edges leading to an instruction\n"
         "dfa FILE --function-asm=ADDR,ADDR,...   Decode requested functions together\n"
         "dfa FILE --session[-compact]       Read MODE ADDRESS [LIMIT [SKIP [FROM]]] per line\n"
-        "                                  Also accepts search TEXT and search-next\n"
+        "                                  search TEXT | search-in SECTION|START..END TEXT | search-next\n"
         "dfa FILE|DIR --search=TEXT [--search=TEXT] [--search-index] [--search-limit=N]\n"
         "dfa ZIP --zip-list [--zip-skip=N] [--zip-limit=N]\n"
         "dfa ZIP --zip-member=N --explain=entry [--zip-member-bytes=N]\n"

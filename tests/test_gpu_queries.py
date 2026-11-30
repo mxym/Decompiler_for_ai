@@ -71,13 +71,30 @@ def check(exe, mode, tmp):
     indexed.write_bytes(entries)
     # Disjoint scan blocks can finish out of order. Check tied encodings,
     # pagination and a final narrow match that ends at the view boundary.
-    scoped = f"search-in {view:x}..{q_positions[-1] + 1:x} Q\nsearch-next\nsearch-next\n"
-    pages, _ = run(indexed, scoped, "--native-limit=3", gpu="off")
+    scoped = f"search-in {view:x}..{q_positions[-1] + 1:x} Q\n" + "search-next\n" * 3
+    pages, _ = run(indexed, scoped, gpu="off")
     assert [hit for page in pages for hit in page["hits"]] == [
         {"offset": at, "encoding": encoding}
         for at in q_positions for encoding in (("ascii",) if at == q_positions[-1] else ("ascii", "utf16le"))
     ]
-    assert [page["limited"] for page in pages] == [True, True, False]
+    assert [len(page["hits"]) for page in pages] == [2, 2, 2, 1]
+    assert [page["limited"] for page in pages] == [True, True, True, False]
+    assert run(indexed, scoped)[0] == pages
+    first_page, first_trace = run(indexed, "search Q\n")
+    assert first_page == pages[:1]
+    if mode == "on":
+        assert re.search(r"\bsearch=1\b", first_trace), first_trace
+    lower_q = f"search-in {view:x}..{q_positions[-1] + 1:x} q\n"
+    cycle = scoped + lower_q
+    one, once_trace = run(indexed, cycle)
+    twice, twice_trace = run(indexed, cycle * 2)
+    assert one == pages + [{"hits": [], "limited": False}] and twice == one * 2
+    if mode == "on":
+        counters = r"\b(?:search|upload)=(\d+)"
+        assert re.findall(counters, twice_trace) == re.findall(counters, once_trace)
+    first_q = scoped.splitlines()[0] + "\n"
+    partial, _ = run(indexed, first_q + lower_q + first_q + "search-next\n", "--native-limit=1")
+    assert partial[0] == partial[2] and partial[2]["hits"] + partial[3]["hits"] == pages[0]["hits"]
     end = second + len(wide)
     cmds = (f"search {word.lower()}\nsearch-next\nsearch-next\n"
             f"search-in {first + 1:x}..{end:x} {word.lower()}\n"
@@ -89,10 +106,14 @@ def check(exe, mode, tmp):
         [{"offset": first, "encoding": "utf8"}], [{"offset": second, "encoding": "utf16le"}], [],
         [{"offset": second, "encoding": "utf16le"}], [], [{"offset": third, "encoding": "ascii"}], [],
     ]
-    subprocess.run([exe, indexed, "--search=" + word, "--search-index", "--json"],
-                   capture_output=True, check=True, env=env, timeout=60)
+    built = subprocess.run([exe, indexed, "--search=" + word, "--search-index", "--json", "--gpu=" + mode],
+                           capture_output=True, check=True, env=env, timeout=60)
+    assert [json.loads(row)["offset"] for row in built.stdout.splitlines()] == [first, second]
+    if mode == "on":
+        assert re.search(rb"\bsearch=[1-9]", built.stderr), built.stderr
     actual, trace = run(indexed, cmds, *flags)
     assert actual == golden
+    assert run(indexed, scoped)[0] == pages
     if mode == "on" and list((tmp / "cache").rglob("*.qix")):
         upload = re.search(r"\bupload=(\d+)", trace)
         assert upload and 0 < int(upload[1]) < len(entries) // 2, trace
@@ -147,6 +168,14 @@ def check(exe, mode, tmp):
     data[123:126] = b"AA\0"
     data[312 : 312 + 8000] = b"a" * 8000
     raw.write_bytes(data)
+    # The first match straddles a logical page and a device tile. The second
+    # page can only contain the later hit. Rejecting a bad range keeps the cursor.
+    commands = f"search {text.lower()}\nsearch-in bad other\nsearch-next\nsearch-next\n"
+    pages, _ = run(raw, commands, "--search-ignore-case")
+    assert pages[0] == {"hits": [{"offset": boundary - 3, "encoding": "utf16le"}], "limited": True}
+    assert "error" in pages[1]
+    assert pages[2] == {"hits": [{"offset": boundary + 101, "encoding": "utf8"}], "limited": False}
+    assert pages[3] == {"hits": [], "limited": False}
     # Three words, two encodings, case folding, overlapping candidates and a
     # hit spanning both the host I/O window and the 16 MiB resident-tile edge.
     flags = [
@@ -181,11 +210,28 @@ def check(exe, mode, tmp):
     raw.write_bytes(("š" * 150 + control).encode("utf-16le"))
     rows, _ = run(raw, "search " + control + "\n", "--search-ignore-case")
     assert rows[0]["hits"] == [{"offset": 300, "encoding": "utf16le"}]
+
+    # Many starts pass the prefix and tail. A distinguishing interior byte
+    # still has to match, including when the long word crosses a page edge.
+    needle = "a" * 267 + "z" + "a" * 31
+    decoys = bytearray(b"A" * (3 << 20))
+    at = (1 << 20) - 19
+    decoys[at:at + len(needle)] = needle.upper().encode()
+    raw.write_bytes(decoys)
+    rows, _ = run(raw, "search " + needle + "\nsearch-next\n", "--search-ignore-case")
+    assert rows == [{"hits": [{"offset": at, "encoding": "ascii"}], "limited": True},
+                    {"hits": [], "limited": False}]
     raw.write_bytes(b"a" * 20000)
     dense, _ = run(raw, "search a\nsearch-next\n", "--native-limit=4096")
     assert [hit["offset"] for page in dense for hit in page["hits"]] == list(
         range(8192)
     )
+    raw.write_bytes(b"." * 17 + b"a" * 300)
+    dense_cycle = "search a\nsearch-next\nsearch q\n"
+    twice, _ = run(raw, dense_cycle * 2, "--native-limit=256")
+    assert twice[:3] == twice[3:]
+    assert [h["offset"] for page in twice[:2] for h in page["hits"]] == list(range(17, 317))
+    raw.write_bytes(b"a" * 20000)
     legacy = subprocess.run(
         [exe, raw, "--search=a", "--search-limit=30", "--json", "--gpu=" + mode],
         capture_output=True,

@@ -143,11 +143,10 @@ inline bool exceeds_physical_memory(std::size_t length) {
 
 // Each interval ends on the ordinary search block boundary. On a rejected or
 // short read the caller can resume there with a buffered handle.
-template <std::size_t search_block, class Window>
+template <std::size_t search_block, std::size_t step, class Window>
 bool scan_large_disk_file(const std::filesystem::path &path, std::size_t length, std::size_t ahead, std::size_t context,
                           std::size_t &resume, Window window, std::size_t finish = SIZE_MAX,
                           HANDLE original = INVALID_HANDLE_VALUE) {
-    constexpr std::size_t step = 1024 * 1024;
     finish = std::min(finish, length);
     if (resume >= finish)
         return resume == finish;
@@ -165,7 +164,7 @@ bool scan_large_disk_file(const std::filesystem::path &path, std::size_t length,
                                   FILE_ATTRIBUTE_OFFLINE | FILE_ATTRIBUTE_REPARSE_POINT)) ||
         ((std::uint64_t(info.nFileSizeHigh) << 32) | info.nFileSizeLow) != length)
         return false;
-    // Buffer addresses, offsets and transfer lengths share the same 1 MiB
+    // Buffer addresses, offsets and transfer lengths share the same chunk
     // alignment, including the read containing a partial final sector.
     const auto prefix = ((search_block + ahead + context + step - 1) / step) * step;
     static_assert(search_block && step % search_block == 0);

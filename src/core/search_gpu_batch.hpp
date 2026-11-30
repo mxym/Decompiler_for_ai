@@ -9,6 +9,7 @@ class GpuPatterns {
     gpu::Buffer buckets, ids, terms, words, input, output;
     cl_uint two, fold;
     cl_uint short_lengths[2]{};
+    cl_uint short_anchors[2]{};
     std::vector<cl_uint> packed_hits;
     static constexpr cl_uint capacity = 4096;
     template <class T> bool upload(gpu::Buffer &buffer, const std::vector<T> &v) {
@@ -28,6 +29,7 @@ public:
                 if (n > UINT32_MAX || encoded.size() > UINT32_MAX - n)
                     throw std::length_error("GPU pattern table exceeds 32 bits");
                 short_lengths[i] = static_cast<cl_uint>(n);
+                short_anchors[i] = static_cast<cl_uint>(patterns[i]->anchor_offset());
                 patterns[i]->append_gpu_word(encoded);
             }
             if (!upload(words, encoded) || !device.reserve(output, (capacity + 1) * sizeof(cl_uint), CL_MEM_READ_WRITE))
@@ -35,7 +37,7 @@ public:
             return;
         }
         std::vector<cl_uint> offsets((two ? 65536 : 256) + 1), sorted(patterns.size());
-        std::vector<std::array<cl_uint, 2>> metadata;
+        std::vector<std::array<cl_uint, 4>> metadata;
         auto key = [&](const Pattern &p) {
             auto k = p.keys();
             return two ? unsigned(k[0]) * 256 + k[1] : unsigned(k[0]);
@@ -43,7 +45,8 @@ public:
         for (auto *pattern : patterns) {
             if (pattern->size() > UINT32_MAX || encoded.size() > UINT32_MAX - pattern->size())
                 throw std::length_error("GPU pattern table exceeds 32 bits");
-            metadata.push_back({static_cast<cl_uint>(encoded.size()), static_cast<cl_uint>(pattern->size())});
+            metadata.push_back({static_cast<cl_uint>(encoded.size()), static_cast<cl_uint>(pattern->size()),
+                                static_cast<cl_uint>(pattern->anchor_offset()), 0});
             pattern->append_gpu_word(encoded);
             ++offsets[key(*pattern) + 1];
         }
@@ -71,7 +74,8 @@ public:
             throw std::runtime_error("could not upload GPU search window");
         const bool launched = packed ?
             device.run(gpu::Task::Search, (end + 15) / 16, input.value, 0u, static_cast<cl_uint>(end), size,
-                       words.value, short_lengths[0], short_lengths[1], output.value, capacity) :
+                       words.value, short_lengths[0], short_lengths[1], short_anchors[0], short_anchors[1],
+                       output.value, capacity) :
             device.run(gpu::Task::Many, end, input.value, 0u, size, two, fold, buckets.value, ids.value,
                        terms.value, words.value, output.value, capacity);
         // Fetch the count and the first hits together. Most matching windows

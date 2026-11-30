@@ -12,6 +12,7 @@ void require(bool value, const char *why) {
         throw std::runtime_error(why);
 }
 
+template <std::size_t step = fixture_chunk>
 void check(const std::filesystem::path &path, const std::vector<std::uint8_t> &data, std::size_t ahead,
            std::size_t context, bool early, bool locked, std::size_t start = 0, std::size_t finish = SIZE_MAX,
            HANDLE original = INVALID_HANDLE_VALUE) {
@@ -27,8 +28,8 @@ void check(const std::filesystem::path &path, const std::vector<std::uint8_t> &d
         checked = base + last;
         return early && checked > start;
     };
-    const auto ok = dfa::search_detail::scan_large_disk_file<block>(path, data.size(), ahead, context, resume, window,
-                                                                   finish, original);
+    const auto ok = dfa::search_detail::scan_large_disk_file<block, step>(path, data.size(), ahead, context, resume,
+                                                                         window, finish, original);
     if (locked) {
         require(!ok && resume == checked && resume > 0 && resume <= 5 * fixture_chunk,
                 "invalid restart position after I/O failure");
@@ -43,7 +44,7 @@ int main(int argc, char **argv) {
         require(argc == 2, "expected test directory");
         const auto path = std::filesystem::path(argv[1]) / "queue.bin";
         std::filesystem::create_directories(path.parent_path());
-        std::vector<std::uint8_t> data(7 * fixture_chunk + 29);
+        std::vector<std::uint8_t> data(13 * fixture_chunk + 29);
         std::uint32_t rng = 21;
         for (auto &v : data) {
             rng = rng * 1664525 + 1013904223;
@@ -67,6 +68,8 @@ int main(int argc, char **argv) {
         check(path, data, 51, 48, false, false);
         check(path, data, fixture_chunk, fixture_chunk, false, false);
         check(path, data, 23, 12, true, false);
+        check<4 * fixture_chunk>(path, data, 127, 19, false, false);
+        check<4 * fixture_chunk>(path, data, fixture_chunk, 0, true, false);
 
         const auto handle =
             CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
@@ -76,12 +79,15 @@ int main(int argc, char **argv) {
         check(path, data, fixture_chunk, fixture_chunk, false, false, 2 * fixture_chunk + 7, 5 * fixture_chunk - 1,
               handle);
         check(path, data, 22, 0, true, false, 2 * fixture_chunk + 33, 6 * fixture_chunk, handle);
+        check<4 * fixture_chunk>(path, data, 513, 0, false, false, 4 * fixture_chunk + 37,
+                                 12 * fixture_chunk + 11, handle);
         OVERLAPPED range{};
         range.Offset = 5 * fixture_chunk;
         require(LockFileEx(handle, LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY, 0, fixture_chunk, 0, &range) != FALSE,
                 "lock failed");
         check(path, data, 51, 48, false, true);
         check(path, data, 51, 0, false, true, 2 * fixture_chunk + 3, data.size(), handle);
+        check<4 * fixture_chunk>(path, data, 51, 0, false, true, 2 * fixture_chunk + 3, data.size(), handle);
         CloseHandle(handle);
         data.resize(3 * fixture_chunk);
         std::filesystem::resize_file(path, data.size());

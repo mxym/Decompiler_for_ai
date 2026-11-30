@@ -76,6 +76,7 @@ class Pattern {
     }
 
     std::size_t size() const { return bytes_.size(); }
+    std::size_t anchor_offset() const { return anchor_; }
     SearchAnchors anchors() const { return {anchor_, bytes_[0], bytes_[anchor_]}; }
     void choose_anchor(const std::array<unsigned, 256> &counts) {
         auto best = anchor_;
@@ -123,7 +124,7 @@ class Pattern {
     std::size_t find_scalar(const std::uint8_t *data, std::size_t pos, std::size_t end) const {
         while (pos < end) {
             const auto tail = key(data[pos + size() - 1]);
-            if (tail == bytes_.back() && matches(data + pos))
+            if (tail == bytes_.back() && key(data[pos + anchor_]) == bytes_[anchor_] && matches(data + pos))
                 return pos;
             pos += skip_[tail];
         }
@@ -149,4 +150,47 @@ class Pattern {
     std::size_t anchor_ = 0;
     bool ignore_case_;
 };
+
+// Scan both encodings in file order. Offsets passed to match are relative to
+// bytes; next contains the earliest eligible file offset for each pattern.
+template<class Match>
+bool visit_pair(std::span<const std::uint8_t> bytes, std::size_t base, std::size_t pos, std::size_t stop,
+                const std::array<const Pattern *, 2> &patterns, std::span<const std::size_t, 2> next,
+                bool ignore_case, Match match) {
+#if defined(DFA_SEARCH_TARGET_AVX2)
+    const auto longest = std::max(patterns[0]->size(), patterns[1]->size());
+    if (patterns[1]->size() && longest <= 256 && longest <= bytes.size() && has_search_avx2()) {
+        const auto last = std::min(stop, bytes.size() - longest + 1);
+        const auto a = patterns[0]->anchors(), b = patterns[1]->anchors();
+        while (pos < last) {
+            auto lanes = avx2_pair_candidates(bytes.data(), pos, last, a, b, ignore_case);
+            if (!lanes)
+                break;
+            while (lanes) {
+                const auto lane = pos + std::countr_zero(lanes);
+                for (unsigned k = 0; k < 2; ++k)
+                    if (base + lane >= next[k] && patterns[k]->matches(bytes.data() + lane) &&
+                        match(k, lane))
+                        return true;
+                lanes &= lanes - 1;
+            }
+            pos += 32;
+        }
+    }
+#else
+    (void)ignore_case;
+#endif
+    std::array<std::size_t, 2> positions;
+    for (unsigned k = 0; k < 2; ++k)
+        positions[k] = patterns[k]->find(bytes, std::max(base + pos, next[k]) - base, stop);
+    while (true) {
+        const unsigned k = positions[1] < positions[0];
+        const auto hit = positions[k];
+        if (hit == std::string_view::npos)
+            return false;
+        if (match(k, hit))
+            return true;
+        positions[k] = patterns[k]->find(bytes, hit + patterns[k]->size(), stop);
+    }
+}
 } // namespace dfa::search_detail

@@ -25,7 +25,7 @@ private:
     bool ignore_case, active = false, failed = false, words_dirty = true;
     std::array<std::optional<Pattern>, 2> patterns;
     std::array<std::size_t, 2> next{};
-    std::size_t cursor = 0, lookahead = 0;
+    std::size_t cursor = 0, lookahead = 0, delivery_end = 0;
     std::size_t file_offset, dense_end = 0, found_base = 0, found_end = 0, found_pos = 0;
     std::string_view narrow_encoding;
     std::vector<std::uint16_t> words;
@@ -43,6 +43,19 @@ private:
     MappedFile::Ranges candidates;
     std::size_t range_index = 0;
     bool filtered = false;
+    // Completed sparse queries fit in memory. Partially read or dense queries
+    // can still skip the already verified prefix on another search for the word.
+    struct SavedQuery {
+        std::string word;
+        std::vector<NativeAnswer::Hit> hits;
+        std::size_t first = 0;
+        bool complete = false;
+    };
+    static constexpr std::size_t saved_count = 64, saved_hit_limit = 256;
+    std::array<SavedQuery, saved_count> saved;
+    std::size_t saved_slot = saved_count, replace_slot = 0, replay_pos = 0;
+    NativeAnswer scan(std::string_view word, unsigned limit, bool resume, std::size_t start);
+    std::size_t page_end(std::size_t at) const;
     bool emit(NativeAnswer &out, unsigned term, std::size_t at, unsigned limit);
     bool scan_cpu(NativeAnswer &out, std::size_t end, unsigned limit);
     bool scan_bytes(NativeAnswer &out, std::span<const std::uint8_t> bytes, std::size_t base, std::size_t end,
@@ -54,10 +67,10 @@ private:
     std::size_t first_parallel(std::size_t first, std::size_t end) const;
     static ReadMode read_mode(std::size_t length);
 #ifdef _WIN32
-    bool scan_disk(NativeAnswer &out, std::size_t end, unsigned limit);
+    bool scan_disk(NativeAnswer &out, unsigned limit, gpu::Device *device);
 #endif
     bool consume_hits(NativeAnswer &out, unsigned limit);
     std::optional<bool> scan_gpu(gpu::Device &device, NativeAnswer &out, std::size_t base, std::size_t end,
-                                 unsigned limit);
+                                 unsigned limit, std::span<const std::uint8_t> streamed = {});
 };
 } // namespace dfa

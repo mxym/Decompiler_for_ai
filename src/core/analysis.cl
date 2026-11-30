@@ -1,38 +1,53 @@
 // The host pads each search tile by 15 bytes for vector loads. Only starts
 // inside the owned interval can emit a hit; the halo supplies matches across tiles.
+inline int word_byte_matches(uchar v, ushort expected) {
+    return v == (uchar)expected || ((expected & 256) && v >= 'A' && v <= 'Z' && v + 32 == (uchar)expected);
+}
 inline int matches(__global const uchar *p, __global const ushort *word, uint len) {
     for (uint i = 0; i < len; ++i) {
-        uint v = p[i], expected = word[i];
-        if ((expected & 256) && v >= 'A' && v <= 'Z')
-            v += 32;
-        if (v != (expected & 255))
+        if (!word_byte_matches(p[i], word[i]))
             return 0;
     }
     return 1;
 }
+inline char16 byte_lanes(uchar16 v, ushort expected) {
+    uchar c = (uchar)expected;
+    uchar upper = (expected & 256) && c >= 'a' && c <= 'z' ? c - 32 : c;
+    return (v == c) | (v == upper);
+}
+inline char16 anchor_lanes(__global const uchar *p, uint available, __global const ushort *word,
+                           uint anchor, char16 candidates) {
+    if (!anchor || !any(candidates))
+        return candidates;
+    if (anchor >= available)
+        return (char16)0;
+    return candidates & byte_lanes(vload16(0, p + anchor), word[anchor]);
+}
 __kernel void search_tile(__global const uchar *data, uint first, uint end, uint available,
-                          __global const ushort *words, uint n0, uint n1, __global uint *hits, uint capacity) {
+                          __global const ushort *words, uint n0, uint n1, uint anchor0, uint anchor1,
+                          __global uint *hits, uint capacity) {
     uint at = first + (uint)get_global_id(0) * 16;
     if (at >= end)
         return;
     uchar16 v = vload16(0, data + at);
-    ushort a = words[0], b = words[n1 ? n0 : 0];
-    uchar a0 = (uchar)a, b0 = (uchar)b;
-    uchar a1 = (a & 256) && a0 >= 'a' && a0 <= 'z' ? a0 - 32 : a0;
-    uchar b1 = (b & 256) && b0 >= 'a' && b0 <= 'z' ? b0 - 32 : b0;
-    if (!any((v == a0) | (v == a1) | (v == b0) | (v == b1)))
+    char16 a = byte_lanes(v, words[0]), b = n1 ? byte_lanes(v, words[n0]) : (char16)0;
+    if (!any(a | b))
+        return;
+    a = anchor_lanes(data + at, available - at, words, anchor0, a);
+    if (n1)
+        b = anchor_lanes(data + at, available - at, words + n0, anchor1, b);
+    if (!any(a | b))
         return;
     for (uint lane = 0; lane < min(16u, end - at); ++lane) {
-        uchar c = v[lane];
         uint pos = at + lane;
-        if ((c == a0 || c == a1) && n0 <= available - pos && matches(data + pos, words, n0)) {
+        if (a[lane] && n0 <= available - pos && matches(data + pos, words, n0)) {
             if (atomic_add(hits, 0u) > capacity)
                 return;
             uint id = atomic_inc(hits);
             if (id < capacity)
                 hits[1 + id] = pos * 2;
         }
-        if (n1 && (c == b0 || c == b1) && n1 <= available - pos && matches(data + pos, words + n0, n1)) {
+        if (b[lane] && n1 <= available - pos && matches(data + pos, words + n0, n1)) {
             if (atomic_add(hits, 0u) > capacity)
                 return;
             uint id = atomic_inc(hits);
@@ -46,7 +61,7 @@ inline uint folded_key(uchar c, uint fold) { return fold && c >= 'A' && c <= 'Z'
 // Each candidate start probes one common prefix bucket for every requested
 // encoding, then checks only the terms in that bucket against their exact bytes.
 __kernel void search_many(__global const uchar *data, uint first, uint available, uint two, uint fold,
-                          __global const uint *buckets, __global const uint *ids, __global const uint2 *terms,
+                          __global const uint *buckets, __global const uint *ids, __global const uint4 *terms,
                           __global const ushort *words, __global uint *out, uint capacity) {
     uint pos = first + (uint)get_global_id(0);
     if (two && available - pos < 2)
@@ -56,8 +71,9 @@ __kernel void search_many(__global const uchar *data, uint first, uint available
         key = key * 256 + folded_key(data[pos + 1], fold);
     for (uint i = buckets[key]; i < buckets[key + 1]; ++i) {
         uint id = ids[i];
-        uint2 term = terms[id];
-        if (term.y <= available - pos && matches(data + pos, words + term.x, term.y)) {
+        uint4 term = terms[id];
+        if (term.y <= available - pos && word_byte_matches(data[pos + term.z], words[term.x + term.z]) &&
+            matches(data + pos, words + term.x, term.y)) {
             if (atomic_add(out, 0u) > capacity)
                 return;
             uint j = atomic_inc(out);

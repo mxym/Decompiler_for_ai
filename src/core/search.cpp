@@ -371,7 +371,15 @@ struct FileSearch {
     void cpu_window(std::span<const std::uint8_t> bytes, std::size_t base, std::size_t begin, std::size_t end) {
         while (begin < end) {
             const auto stop = begin + std::min(block_size, end - begin);
-            if (!plan.shift.empty()) {
+            if (plan.terms.size() == 2) {
+                if (search_detail::visit_pair(bytes, base, begin, stop, {&plan.terms[0].pattern, &plan.terms[1].pattern},
+                                              std::span(next).first<2>(), plan.ignore_case,
+                                              [&](unsigned k, std::size_t pos) {
+                                                  hit(k, bytes, base, pos);
+                                                  return stats.limit_reached;
+                                              }))
+                    return;
+            } else if (!plan.shift.empty()) {
                 if (bytes.size() - begin < plan.prefix)
                     break;
                 const auto last = std::min(stop, bytes.size() - plan.prefix + 1);
@@ -469,12 +477,16 @@ struct FileSearch {
             search_detail::BlockMask combined;
             const auto ahead = std::max(index.prefix - 1, plan.max_size - 1 + options.context);
             const bool ok = read_windows(length, ahead, [&](auto bytes, std::size_t base, std::size_t first, std::size_t last) {
+                auto match_begin = first;
                 while (first < last) {
                     const auto end = first + std::min(block_size, last-first);
                     const auto overlap = std::min(index.prefix-1, bytes.size()-end);
                     const auto mask = search_detail::file_block_mask(bytes.subspan(first, end-first+overlap), end-first);
-                    if (mask.includes_any(words)) window(bytes, base, first, end);
-                    if (stats.limit_reached) break;
+                    if (!mask.includes_any(words)) {
+                        if (match_begin < first) window(bytes, base, match_begin, first);
+                        if (stats.limit_reached) return;
+                        match_begin = end;
+                    }
                     for (std::size_t j=0; j<combined.bits.size(); ++j)
                         combined.bits[j] |= mask.bits[j];
                     for (std::size_t j=0; j<combined.grams.size(); ++j)
@@ -485,6 +497,7 @@ struct FileSearch {
                     }
                     first = end;
                 }
+                if (match_begin < last) window(bytes, base, match_begin, last);
             });
             if (ok && !stats.limit_reached) index.save();
             return ok;
@@ -516,7 +529,7 @@ struct FileSearch {
     static constexpr std::size_t gpu_window_size = 4u << 20;
 
     void window(std::span<const std::uint8_t> bytes, std::size_t base, std::size_t begin, std::size_t end) {
-        if (begin == end || options.build_index || options.gpu == GpuMode::Off || plan.gpu_failed) {
+        if (begin == end || options.gpu == GpuMode::Off || plan.gpu_failed) {
             cpu_window(bytes, base, begin, end);
             return;
         }
@@ -643,11 +656,11 @@ struct FileSearch {
 
 #ifdef _WIN32
         if (!ranges && search_detail::exceeds_physical_memory(length) &&
-            search_detail::scan_large_disk_file<block_size>(path, length, ahead, options.context, resume,
-                                                            [&](auto bytes, auto origin, auto first, auto last) {
-                                                                visit(bytes, origin, first, last);
-                                                                return stats.limit_reached;
-                                                            }))
+            search_detail::scan_large_disk_file<block_size, gpu_window_size>(
+                path, length, ahead, options.context, resume, [&](auto bytes, auto origin, auto first, auto last) {
+                    visit(bytes, origin, first, last);
+                    return stats.limit_reached;
+                }))
             return true;
         struct Reader {
             HANDLE file;
