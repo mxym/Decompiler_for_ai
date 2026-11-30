@@ -25,7 +25,7 @@ private:
     bool ignore_case, active = false, failed = false, words_dirty = true;
     std::array<std::optional<Pattern>, 2> patterns;
     std::array<std::size_t, 2> next{};
-    std::size_t cursor = 0, skipped_bytes = 0, previous_scan = 0, lookahead = 0;
+    std::size_t cursor = 0, lookahead = 0;
     std::size_t file_offset, dense_end = 0, found_base = 0, found_end = 0, found_pos = 0;
     std::string_view narrow_encoding;
     std::vector<std::uint16_t> words;

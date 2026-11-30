@@ -44,6 +44,13 @@ struct Image {
         return {};
     }
 
+    bool contiguous_code(std::uint32_t start, std::size_t length) const {
+        const auto end = std::uint64_t(start) + length;
+        return std::none_of(pe.sections.begin(), pe.sections.end(), [&](const auto &section) {
+            return (section.characteristics & 0x20000000u) && section.rva > start && section.rva < end;
+        });
+    }
+
     std::optional<std::uint32_t> from_va(std::uint64_t va) const {
         if (va < pe.image_base || va - pe.image_base >= pe.image_size)
             return {};

@@ -203,7 +203,7 @@ __kernel void decode_pages(__global const uchar *data, __global const uchar *for
             ++seen;
             uint after = at + n;
             high = max(high, after);
-            if (kind >= 2 && kind <= 5) {
+            if (kind >= 2) {
                 int disp;
                 if (kind == 2 || kind == 4)
                     disp = as_char(base[after - 1]);
@@ -213,11 +213,12 @@ __kernel void decode_pages(__global const uchar *data, __global const uchar *for
                                   ((uint)base[j + 3] << 24));
                 }
                 long target = (long)after + disp;
-                if (target >= 0 && target < r.extent && !(r.inferred && at == 0 && kind <= 3)) {
+                if (target >= 0 && target < r.extent && (kind == 6 || !r.inferred || at || kind > 3 || !target)) {
                     if (target >= r.size || (marks[target] & 16))
                         return;
                     marks[target] |= 32;
-                    pending[sp++] = (uint)target;
+                    if (kind != 6 && !(r.inferred && at == 0 && kind <= 3))
+                        pending[sp++] = (uint)target;
                 }
             }
             if (kind != 1 && kind != 2 && kind != 3) {
@@ -247,11 +248,6 @@ __kernel void decode_pages(__global const uchar *data, __global const uchar *for
         at = after;
     }
     page[0] = seen + 1;
-}
-
-__kernel void seed_distances(__global uint *distance, __global const uint2 *seen) {
-    uint2 entry = seen[get_global_id(0)];
-    distance[entry.x] = entry.y;
 }
 
 // High fan-in at a single destination uses cooperative lanes. A broad wave
@@ -304,8 +300,7 @@ __kernel void reverse_tail(__global const uint *offsets, __global const uint *pa
     }
 }
 
-// Return only distinguishing conditional edges when the frontier finishes on
-// the device. Dense output is cheaper to reconstruct from the distance array.
+// Return only conditional edges that distinguish the two successor paths.
 __kernel void guard_candidates(__global const uint4 *branches, __global const uint *distance, uint target,
                                __global uint *found, uint capacity) {
     uint4 b = branches[get_global_id(0)];

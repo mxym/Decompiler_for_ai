@@ -45,6 +45,10 @@ def check(exe, mode, tmp):
     assert rows[2]["hits"] == [] and "error" in rows[3]
     if mode == "on":
         assert re.search(r"search=[1-9]", trace), trace
+        first, first_trace = run(tiny, "search-in .rdata hello\n", gpu="auto")
+        assert first == rows[:1] and re.search(r"search=[1-9]", first_trace), first_trace
+    else:
+        assert "dfa GPU" not in trace, trace
 
     # The saved filter selects candidate starts. Matches can cross the block
     # edge, but must fit in the requested view. Compare every pagination flag.
@@ -172,7 +176,7 @@ def check(exe, mode, tmp):
         {"offset": 124, "encoding": "utf16le"},
     ]
     # Ignore-case folds ASCII characters only, including when a non-ASCII UTF-16
-    # code unit contains an ASCII-looking low byte. Long words use the exact CPU path.
+    # code unit contains an ASCII-looking low byte. Long words also cross the usual tile halo.
     control = "Ł" * 150
     raw.write_bytes(("š" * 150 + control).encode("utf-16le"))
     rows, _ = run(raw, "search " + control + "\n", "--search-ignore-case")
@@ -190,6 +194,19 @@ def check(exe, mode, tmp):
     assert [json.loads(row)["offset"] for row in legacy.stdout.splitlines()] == list(
         range(30)
     )
+
+    # Exercise both sides of the inline readback, including tie ordering
+    # between terms and data returned by a second read from the same tile.
+    counts = (7, 8, 9, 23)
+    for count in counts:
+        raw.write_bytes(b"word|WORD|" * count)
+        command = "search word\n"
+        result, _ = run(raw, command)
+        assert result == run(raw, command, gpu="off")[0]
+        flags = ("--search=word", "--search=WORD", "--search=absent", "--json")
+        output = subprocess.check_output([exe, raw, *flags, "--gpu=" + mode])
+        reference = subprocess.check_output([exe, raw, *flags, "--gpu=off"])
+        assert output == reference and len(output.splitlines()) == 2 * count
 
     code = tmp / "functions.exe"
     rand = random.Random(1003)
@@ -247,6 +264,13 @@ def check(exe, mode, tmp):
         if mode == "on":
             key = "functions" if limit <= 64 else "decode"
             assert re.search(rf"{key}=[1-9]", trace), trace
+            kernel = "pages" if limit <= 64 else "decode"
+            dispatches = re.search(rf"\b{kernel}=(\d+)", trace)
+            assert dispatches and int(dispatches[1]) >= 2, trace
+    if mode == "on":
+        cmd = f"function-asm {starts[0]:x},{starts[1]:x} 3\n"
+        answers, first_trace = run(code, cmd, gpu="auto")
+        assert answers == run(code, cmd, gpu="off")[0] and re.search(r"pages=[1-9]", first_trace), first_trace
     data = f"guards {starts[0] + 7:x}\nguards {starts[0] + 4:x}\nguards {starts[0] + 8:x}\nguards {starts[11] + 8:x}\n"
     answers, trace = run(code, data)
     assert (
@@ -258,6 +282,24 @@ def check(exe, mode, tmp):
     assert "boundary" in answers[2]["scope"] and not answers[3]["lines"]
     if mode == "on":
         assert re.search(r"reverse=[1-9]", trace), trace
+
+    # Cross the host/device pipeline's staging boundary. A mix of ordinary
+    # and extended encodings gives each CPU formatting job distinct evidence.
+    parts = []
+    for i in range(74):
+        prefix = bytes.fromhex("f3 0f 1e fa") if i % 3 == 0 else b""
+        prefix += b"\xb8" + struct.pack("<I", i) + b"\xc3"
+        parts.append(prefix.ljust(61440, b"\x90"))
+    pe, entries = program(parts)
+    code.write_bytes(pe)
+    commands = [f"{ip:x}" for ip in reversed(entries)]
+    request = f"function-asm {','.join(commands)} 8\n"
+    rows, batch_trace = run(code, request, gpu="auto" if mode == "on" else mode)
+    single, _ = run(code, "".join(f"function-asm {ip} 8\n" for ip in commands), gpu="off")
+    assert [item["answer"] for item in rows[0]["functions"]] == single
+    if mode == "on":
+        launches = re.search(r"\bdecode=(\d+)", batch_trace)
+        assert launches and int(launches[1]) >= 2, batch_trace
 
     # Cross the ordinary function view's 4096 instruction cap. All direct taken
     # edges jump to the last return. The first return is reached by fall-through.

@@ -206,17 +206,17 @@ std::optional<bool> SessionSearch::scan_gpu(gpu::Device &d, NativeAnswer &out, s
     if (short_extent)
         base = cursor;
     const auto id = base / tile_size;
-    const auto available = std::min(data.size() - base, (short_extent ? end - base : tile_size) + halo);
+    const auto owned = short_extent ? end - base : std::min(tile_size, data.size() - base);
+    const auto overlap = std::max(lookahead, halo);
+    const auto available = owned + std::min(overlap, data.size() - base - owned);
     const auto slots = d.resident_budget / (tile_size + halo + 15);
     gpu::Buffer *tile = &scratch;
     bool upload = true;
-    if (!short_extent && id < slots) {
+    if (!short_extent && overlap == halo && id < slots) {
         if (resident.size() <= id)
             resident.resize(id + 1);
         tile = &resident[id];
         upload = !tile->value;
-    } else if (mode != GpuMode::On) {
-        return scan_cpu(out, end, limit);
     }
     if (upload) {
         auto bytes = data.subspan(base, available);
@@ -243,16 +243,21 @@ std::optional<bool> SessionSearch::scan_gpu(gpu::Device &d, NativeAnswer &out, s
         !d.run(gpu::Task::Search, (last - first + 15) / 16, tile->value, first, last, static_cast<cl_uint>(available),
                terms.value, n0, n1, offsets.value, static_cast<cl_uint>(capacity)))
         return {};
-    cl_uint total;
-    if (!d.read(offsets, &total, sizeof(total)))
+    // A sparse tile usually fits in this single readback, including the count.
+    std::array<cl_uint, 9> head;
+    if (!d.read(offsets, head.data(), sizeof(head)))
         return {};
+    const auto total = head[0];
     // Dense results are cheaper to regenerate in sorted order than to copy in full.
     if (total > capacity) {
         dense_end = end;
         return scan_cpu(out, end, limit);
     }
     found.resize(total);
-    if (total && !d.read(offsets, found.data(), total * sizeof(cl_uint), sizeof(cl_uint)))
+    const auto copied = std::min<std::size_t>(total, head.size() - 1);
+    std::copy_n(head.data() + 1, copied, found.begin());
+    if (total > copied && !d.read(offsets, found.data() + copied, (total - copied) * sizeof(cl_uint),
+                                  (copied + 1) * sizeof(cl_uint)))
         return {};
     std::sort(found.begin(), found.end());
     found_base = base;
@@ -282,8 +287,6 @@ NativeAnswer SessionSearch::query(std::string_view word, std::uint32_t limit, bo
             out.error = "expected search text";
             return out;
         }
-        // Crossing an excluded range does not warm its bytes for a later query.
-        previous_scan = std::max(previous_scan, cursor - skipped_bytes);
         narrow_encoding =
             std::all_of(word.begin(), word.end(), [](unsigned char c) { return c < 128; }) ? "ascii" : "utf8";
         patterns[0].emplace(word, ignore_case, false);
@@ -321,14 +324,13 @@ NativeAnswer SessionSearch::query(std::string_view word, std::uint32_t limit, bo
             }
         }
         words.clear();
-        if (std::max(patterns[0]->size(), patterns[1]->size()) <= halo + 1)
+        if (std::max(patterns[0]->size(), patterns[1]->size()) <= UINT32_MAX - tile_size - 15)
             for (const auto &p : patterns)
                 p->append_gpu_word(words);
         words_dirty = true;
         anchors_sampled = false;
         next = {};
         cursor = longest ? 0 : data.size();
-        skipped_bytes = cursor;
         dense_end = found_end = 0;
         active = true;
     }
@@ -351,18 +353,28 @@ NativeAnswer SessionSearch::query(std::string_view word, std::uint32_t limit, bo
             while (range_index < candidates.size() && candidates[range_index].second <= cursor)
                 ++range_index;
             if (range_index == candidates.size()) {
-                skipped_bytes += data.size() - cursor;
                 cursor = data.size();
                 break;
             }
             const auto start = std::max(cursor, candidates[range_index].first);
-            skipped_bytes += start - cursor;
             cursor = start;
             range_end = candidates[range_index].second;
         }
         const auto base = cursor / tile_size * tile_size;
         auto end = base + std::min(tile_size, data.size() - base);
         end = std::min(end, range_end);
+        if (auto *d = !words.empty() && !failed ? gpu::Device::get(mode) : nullptr) {
+            if (auto page = scan_gpu(*d, out, base, end, limit)) {
+                if (*page)
+                    return out;
+                cursor = end;
+                continue;
+            }
+            if (mode == GpuMode::On)
+                throw std::runtime_error("GPU string search failed");
+            failed = true;
+            resident.clear();
+        }
         const bool probe = mode != GpuMode::On && cursor < probe_size;
         if (probe)
             end = std::min(end, probe_size);
@@ -378,22 +390,6 @@ NativeAnswer SessionSearch::query(std::string_view word, std::uint32_t limit, bo
             }
         }
 #endif
-        const bool eligible =
-            !words.empty() && !failed &&
-            (mode == GpuMode::On || (!probe && previous_scan >= tile_size && end - cursor >= (1u << 20)));
-        auto *d = eligible ? gpu::Device::get(mode) : nullptr;
-        if (d && (mode == GpuMode::On || base / tile_size < d->resident_budget / (tile_size + halo + 15))) {
-            if (auto page = scan_gpu(*d, out, base, end, limit)) {
-                if (*page)
-                    return out;
-                cursor = end;
-                continue;
-            }
-            if (mode == GpuMode::On)
-                throw std::runtime_error("GPU string search failed");
-            failed = true;
-            resident.clear();
-        }
         const bool bulk_cpu = !probe && !filtered && mode != GpuMode::On;
 #ifdef _WIN32
         if (bulk_cpu && access == ReadMode::Disk && source && range_end - cursor >= read_size && lookahead <= read_size) {
@@ -404,7 +400,7 @@ NativeAnswer SessionSearch::query(std::string_view word, std::uint32_t limit, bo
 #endif
         if (bulk_cpu && access == ReadMode::Parallel && range_end - cursor >= (4u << 20)) {
             // Search candidate starts independently, then emit in file order. Stop
-            // at a bounded distance to give a warming accelerator another turn.
+            // at a bounded distance so an early match can be returned immediately.
             const auto stop = cursor + std::min<std::size_t>(128u << 20, range_end - cursor);
             cursor = first_parallel(cursor, stop);
             if (cursor < stop)

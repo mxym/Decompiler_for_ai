@@ -1,9 +1,12 @@
 #pragma once
+#include <algorithm>
 #include <string>
 #include <cstdint>
 #include <span>
+#include <memory>
+#include <new>
 extern "C" {
-#include "Zydis.h"
+#include "dfa_visible.h"
 }
 
 namespace dfa::native {
@@ -21,11 +24,17 @@ struct IntelDecoder {
         ZydisFormatterInit(&formatter, ZYDIS_FORMATTER_STYLE_INTEL);
     }
     bool read(std::span<const std::uint8_t> bytes, ZydisDecodedInstruction &ins, ZydisDecodedOperand *visible) const {
-        ZydisDecoderContext context;
-        return ZYAN_SUCCESS(ZydisDecoderDecodeInstruction(&decoder, visible ? &context : nullptr, bytes.data(),
-                                                           bytes.size(), &ins)) &&
-               (!visible || !ins.operand_count_visible ||
-                ZYAN_SUCCESS(ZydisDecoderDecodeOperands(&decoder, &context, &ins, visible, ins.operand_count_visible)));
+        if (!visible)
+            return ZYAN_SUCCESS(ZydisDecoderDecodeInstruction(&decoder, nullptr, bytes.data(), bytes.size(), &ins));
+        struct Cache : ZydisVisibleCache {
+            Cache() {
+                std::fill_n(tags, ZYDIS_VISIBLE_SLOTS, 0u);
+                std::fill_n(short_valid, ZYDIS_VISIBLE_EXTENDED_SETS, 0u);
+                std::fill_n(extended_state, ZYDIS_VISIBLE_EXTENDED_SETS, 0u);
+            }
+        };
+        static thread_local const std::unique_ptr<Cache> cache(new (std::nothrow) Cache);
+        return ZYAN_SUCCESS(ZydisDecoderDecodeVisible(&decoder, cache.get(), bytes.data(), bytes.size(), &ins, visible));
     }
 };
 inline const IntelDecoder &intel_decoder() {

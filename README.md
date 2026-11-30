@@ -36,7 +36,7 @@ guards 186a 3
 
 使用 CMake 3.20 或更新版本和支持 C++20 的编译器。解码器和压缩库源码随仓库提供，默认反编译、xref 和 ZIP 查询都可离线构建和使用。
 
-Windows 和 Linux 可按需使用已安装的 OpenCL 1.2 GPU 驱动。搜索、批量 x86-64 函数解码和大型控制流图使用仓库内的 GPU 内核。默认 `--gpu=auto` 会为短查询保留 CPU 路径。
+Windows 和 Linux 上，默认 `--gpu=auto` 从首批字符串匹配、批量函数解码或控制流遍历开始使用可用的 OpenCL 1.2 GPU。CPU 处理复杂指令并整理输出。没有可用驱动时使用 CPU。
 
 ```sh
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
@@ -54,7 +54,7 @@ python tests/test_native_xref_runs.py build/dfa
 python tests/test_native_xref_oversize.py build/dfa
 ```
 
-要测自己的 PE，可运行 `python tools/bench_native_xref.py build/dfa program.exe --rounds 5`，分别查看首次建索引和新进程复用索引的时间。
+要测自己的 PE，可运行 `python tools/bench_native_xref.py build/dfa program.exe --rounds 5`，分别查看首次建索引和新进程复用索引的时间。`python tools/bench_native_context.py build/dfa program.exe` 使用 `o200k_base` 统计 `explain` 默认 12 行首屏以及已探索正文所有页的 JSON token，包含地址和覆盖说明。
 
 ## 覆盖范围
 

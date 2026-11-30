@@ -51,13 +51,15 @@ enum class BodyRowKind : std::uint8_t { Text, Statement, Assembly, ShortAssembly
 struct BodyRow {
     std::uint32_t rva;
     BodyRowKind kind;
-    std::uint8_t count = 1;
+    std::uint8_t count = 1, compact_count = 1;
     bool compact = false, indented = false;
     const FunctionOp *op;
     std::string text;
 };
 struct FunctionBody {
     std::vector<BodyRow> rows;
+    // Populated only when a compact row represents multiple explicit rows.
+    std::vector<std::size_t> compact_rows;
     std::size_t assembly_anchor_cost = 0;
     bool inline_assembly = false;
     bool has_short_assembly = false;

@@ -90,7 +90,7 @@ def check_explain_cases(exe, directory, program):
     b = query(huge_addr, "--from=" + a["resume_from"])
     assert int(b["resume_from"], 16) == huge_addr + 8193 and "4096 NOPs" in content(b)
     c = query(huge_addr, "--from=" + b["resume_from"])
-    assert "fragment" in c["scope"] and "resume_from" not in c and "[rcx] = edx;" in content(c)
+    assert "fragment" in c["scope"] and "resume_from" not in c and "[rcx]=edx" in content(c)
     leaf = addr["leaf"]
     fragment = query(leaf, f"--from={leaf + 2:x}")
     assert "fragment" in fragment["scope"] and "arg1" not in content(fragment)
@@ -112,7 +112,7 @@ def check_explain_cases(exe, directory, program):
     fork_page = query(start)
     assert f"{target:x}" in content(fork_page) and "resume_from" in fork_page
     tail = content(query(start, f"--from=0x{target:x}"))
-    assert "[rcx] = edx;" in tail or "mov [rcx], edx" in tail, tail
+    assert "[rcx]=edx" in tail or "mov [rcx], edx" in tail, tail
 
     # A gap in .pdata can leave the entry inferred even when the continuation
     # itself has a runtime entry. Every advertised resume point is usable.
@@ -124,7 +124,7 @@ def check_explain_cases(exe, directory, program):
     assert "inferred extent" in inferred["scope"] and int(inferred["resume_from"], 16) == start + 4096
     continued = query(start, "--from=" + inferred["resume_from"])
     assert "fragment" in continued["scope"] and "resume_from" not in continued
-    assert "[rcx] = edx;" in content(continued) or "mov [rcx], edx" in content(continued)
+    assert "[rcx]=edx" in content(continued) or "mov [rcx], edx" in content(continued)
 
     # A higher-priority executable mapping starts inside this function.
     # Decoding directly from the entry's span would silently read the NOPs.
@@ -138,7 +138,8 @@ def check_explain_cases(exe, directory, program):
     struct.pack_into("<I", image, header + 36, 0x60000020)
     image += overlay
     path.write_bytes(image)
-    overlap, = session([f"decompile {start:x}"])
+    overlap, single, batch = session([f"decompile {start:x}", f"function-asm {start:x}", f"function-asm {start:x},{start:x}"])
+    assert [item["answer"] for item in batch["functions"]] == [single, single]
     assert "eax = 42;" in content(overlap) and "NOPs" not in content(overlap), overlap
 
     # Each body saves/restores registers so the automatic view includes pseudo-C.
@@ -150,6 +151,12 @@ def check_explain_cases(exe, directory, program):
         "index_alias": "48 8b 01 48 8b 44 00 08 48 89 02",
         "segments": "65 48 8b 01 64 48 8b 40 10 48 89 02",
         "copy": "8b 01 89 02 b8 2a 00 00 00",
+        "consumed": "44 8b 01 44 01 c2 45 31 c0",
+        "consumed_live": "44 8b 01 44 01 c2 44 89 01 45 31 c0",
+        "consumed_flags": "44 8b 01 44 01 c2 11 d0 45 31 c0",
+        "vectors": "0f 29 74 24 20 0f 29 7c 24 30 44 0f 29 44 24 40",
+        "vector_gap": "0f 29 74 24 20 0f 29 7c 24 40",
+        "vector_entry": "75 05 0f 29 74 24 20 0f 29 7c 24 30",
         "still_read": "8b 01 89 02 01 c3 b8 2a 00 00 00",
         "partial_write": "8b 01 89 02 b0 2a",
         "call": "8b 01 89 02 ff d3 b8 2a 00 00 00",
@@ -158,6 +165,9 @@ def check_explain_cases(exe, directory, program):
         "store_entry": "75 02 8b 01 89 02 31 c0",
         "byte_alias": "8a 21 88 22 8a d0 31 c0",
         "width": "c6 01 01 c7 02 02 00 00 00 0f b6 01",
+        "update_width": "01 01 03 12 83 01 07",
+        "mask": "85 01 74 02 89 11",
+        "zero_mask": "85 01 75 02 89 11",
         "stack": "41 57 41 56 41 55 41 54 56 57 5f 5e 41 5c 41 5d 41 5e 41 5f",
         "and": "85 c9 74 07 83 3a 00 74 02 89 01",
         "three": "85 c9 74 0b 85 d2 74 07 83 3a 00 74 02 89 01",
@@ -184,33 +194,49 @@ def check_explain_cases(exe, directory, program):
         assert first == repeated and first["scope"].startswith("pseudo-C"), (name, first)
         auto[name], full[name], asm[name] = map(content, (first, explicit, raw))
 
-    assert "rax = [mem64[rcx]+16];\n[rdx] = rax;" in auto["pointer"]
+    assert "rax=[[rcx]+16]\n[rdx]=rax" in auto["pointer"]
     assert "rax = mem64[mem64[rcx]+16];\nmem64[rdx] = rax;" in full["pointer"]
-    assert "eax = [mem64[rcx]+16];" in auto["pointer32"]
-    assert "rax = [rcx];\nrax = [u32(eax+16)];" in auto["address32"]
-    assert "rsp = [rcx];\nrsp = [rsp+16];" in auto["stack_pointer"]
-    assert "rax = [rcx];\nrax = [rax+rax+8];" in auto["index_alias"]
-    assert "rax = [fs.base+(mem64[gs.base+(rcx)]+16)];" in auto["segments"]
-    assert "mem32[rdx] = mem32[rcx];\neax = 42;" in auto["copy"]
+    assert "eax=[[rcx]+16]" in auto["pointer32"]
+    assert "rax=[rcx]\nrax=[u32(eax+16)]" in auto["address32"]
+    assert "rsp=[rcx]\nrsp=[rsp+16]" in auto["stack_pointer"]
+    assert "rax=[rcx]\nrax=[rax+rax+8]" in auto["index_alias"]
+    assert "rax=[fs.base+([gs.base+(rcx)]+16)]" in auto["segments"]
+    assert "mem32[rdx]=[rcx]\neax=42" in auto["copy"]
+    assert "edx+=[rcx]\nr8d=0" in auto["consumed"] and "r8d=[rcx]" not in auto["consumed"]
+    assert "r8d = mem32[rcx];\nedx += r8d;" in full["consumed"]
+    assert "r8d=[rcx]\nedx+=r8d" in auto["consumed_live"] and "[rcx]=r8d" in auto["consumed_live"]
+    assert "add edx, r8d" in auto["consumed_flags"] and "adc eax, edx" in auto["consumed_flags"]
+    assert "movaps [rsp+32]..[rsp+64],xmm6..xmm8" in auto["vectors"]
+    assert full["vectors"].count("asm { movaps ") == 3
+    assert "xmm6..xmm7" not in auto["vector_gap"] and "xmm6..xmm7" not in auto["vector_entry"]
+    for mode, name in (("explain", "vectors"), ("decompile", "vectors"), ("explain", "consumed")):
+        ip = addr[name]
+        first, second = session([f"{mode} {ip:x} 1 1", f"{mode} {ip:x} 1 2"])
+        expected = auto[name] if mode == "explain" else full[name]
+        assert [content(first), content(second)] == expected.splitlines()[1:3]
+        assert first["lines"][0]["rva"] == ip + 4 and first["next_skip"] == 2
     for name in ("still_read", "partial_write", "call", "address_read"):
-        assert "eax = [rcx];\n[rdx] = eax;" in auto[name], (name, auto[name])
-    assert "rax = [rcx];\n[rax] = rax;" in auto["store_address"]
-    assert f"eax = [rcx];\nL{addr['store_entry'] + 8:x}:\n[rdx] = eax;" in auto["store_entry"]
-    assert "ah = [rcx];\n[rdx] = ah;" in auto["byte_alias"]
-    assert "mem8[rcx] = 1;\nmem32[rdx] = 2;\neax = u8(mem8[rcx]);" in auto["width"]
-    assert "r15..r12, rsi, rdi);" in auto["stack"] and "r12..r15, rdi, rsi" in auto["stack"]
+        assert "eax=[rcx]\n[rdx]=eax" in auto[name], (name, auto[name])
+    assert "rax=[rcx]\n[rax]=rax" in auto["store_address"]
+    assert f"eax=[rcx]\nL{addr['store_entry'] + 8:x}:\n[rdx]=eax" in auto["store_entry"]
+    assert "ah=[rcx]\n[rdx]=ah" in auto["byte_alias"]
+    assert "mem8[rcx]=1\nmem32[rdx]=2\neax=u8([rcx])" in auto["width"]
+    assert "[rcx]+=eax\nedx+=[rdx]\nmem32[rcx]+=7" in auto["update_width"]
+    assert "if ([rcx] & eax) [rcx]=edx" in auto["mask"]
+    assert "if (!([rcx] & eax)) [rcx]=edx" in auto["zero_mask"]
+    assert "r15..r12,rsi,rdi" in auto["stack"] and "r12..r15,rdi,rsi" in auto["stack"]
     assert "r15, r14, r13, r12" in full["stack"] and "r12, r13, r14, r15" in full["stack"]
     assert "if (ecx != 0 && mem32[rdx] != 0) mem32[rcx] = eax;" in full["and"]
-    assert "if (ecx != 0 && edx != 0 && mem32[rdx] != 0) [rcx] = eax;" in auto["three"]
-    assert "if (ecx != 0) {\n  [rcx] = eax;\n  [rcx+4] = edx;\n}" in auto["block"]
-    assert f"if (ecx != 0) [image+0x{addr['guard_rip'] + 30:x}] = eax;" in auto["guard_rip"]
+    assert "if (ecx && edx && mem32[rdx]) [rcx]=eax" in auto["three"]
+    assert "if (ecx) {\n  [rcx]=eax\n  [rcx+4]=edx\n}" in auto["block"]
+    assert f"if (ecx) [image+0x{addr['guard_rip'] + 30:x}]=eax" in auto["guard_rip"]
     target = addr["long_chain"] + 30
-    assert f"ebx == 0) goto L{target:x};\nif (esi != 0 && edi != 0) [rcx] = eax;\nL{target:x}:" in auto["long_chain"]
+    assert f"!ebx) goto L{target:x}\nif (esi && edi) [rcx]=eax\nL{target:x}:" in auto["long_chain"]
     assert "flags = cmp32(ecx, edx);\nif (SF) goto L" in full["cmp_sign"]
     assert "flags = test32(ecx, ecx);\nif (!PF) goto L" in full["parity"]
-    assert "if (ecx != 0) {\n  rol ecx, 1\n}" in auto["guard_asm"]
+    assert "if (ecx) {\n  rol ecx, 1\n}" in auto["guard_asm"]
     target = addr["or"] + 13
-    assert f"if (ecx == 0 || edx == 0) goto L{target:x};\nret();\nL{target:x}:" in auto["or"]
+    assert f"if (!ecx || !edx) goto L{target:x}\nret\nL{target:x}:" in auto["or"]
     assert " && " not in auto["cmp_entry"] and f"L{addr['cmp_entry'] + 10:x}:" in auto["cmp_entry"]
     assert "goto L" in auto["block_entry"] and " {" not in auto["block_entry"]
     assert auto["flags"].count("jz ") == 2 and "adc eax, eax" in auto["flags"]

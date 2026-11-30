@@ -9,7 +9,7 @@
 #include <utility>
 
 namespace dfa::gpu {
-enum class Task : unsigned { Search, Decode, Reverse, Pages, Guards, Tail, Seeds, Many, Count };
+enum class Task : unsigned { Search, Decode, Reverse, Pages, Guards, Tail, Many, Count };
 
 class Buffer {
 public:
@@ -43,11 +43,11 @@ private:
 // Each calling thread owns its queue and kernels. Session buffers never cross queues.
 class Device {
 public:
-    // Auto polls a background initialization without stalling a point query.
-    static Device *get(GpuMode mode, bool allow_start = true);
+    // Initialize on the first eligible request. Auto falls back if the driver is unavailable.
+    static Device *get(GpuMode mode);
     ~Device();
     bool reserve(Buffer &buffer, std::size_t bytes, cl_mem_flags flags);
-    bool write(const Buffer &buffer, const void *data, std::size_t bytes);
+    bool write(const Buffer &buffer, const void *data, std::size_t bytes, std::size_t offset = 0);
     bool read(const Buffer &buffer, void *data, std::size_t bytes, std::size_t offset = 0);
     bool fill(const Buffer &buffer, cl_uint value, std::size_t bytes);
     template <class... Args> bool run(Task task, std::size_t workers, const Args &...args) {

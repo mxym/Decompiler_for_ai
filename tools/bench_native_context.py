@@ -1,7 +1,7 @@
-"""Compare complete, user-visible native function views with the o200k_base tokenizer.
+"""Measure native function views and the JSON an AI receives with o200k_base.
 
 Only this benchmark imports tiktoken. The product and the static query tests
-run offline without it. Sampling draws equally from three .pdata size ranges.
+run offline without it. Sampling includes large functions and partial views.
 """
 import argparse
 import json
@@ -31,27 +31,38 @@ def functions(path, per_range):
                 break
         else:
             raise ValueError("no file-backed exception table")
-        buckets = [set(), set(), set()]
+        buckets = [set() for _ in range(5)]
         for pos in range(start, start+size-11, 12):
             a, b = struct.unpack_from("<II", data, pos)
-            if 8 <= b-a <= 1024:
-                buckets[0 if b-a <= 64 else 1 if b-a <= 256 else 2].add(a)
+            size_bytes = b - a
+            if size_bytes >= 8:
+                group = sum(size_bytes > bound for bound in (64, 256, 1024, 16383))
+                buckets[group].add(a)
     rand = random.Random(159)
     return [a for bucket in buckets for a in rand.sample(sorted(bucket), min(len(bucket), per_range))]
 
 
-def view(exe, path, ip, mode):
+def page(exe, path, ip, mode, limit, skip):
+    cmd = [exe, path, f"--{mode}={ip:x}", f"--native-limit={limit}", f"--native-skip={skip}", "--json"]
+    raw = subprocess.run(cmd, capture_output=True, check=True).stdout.decode("utf8").rstrip("\r\n")
+    return raw, json.loads(raw)
+
+
+def view(exe, path, ip, mode, encoding):
     start = perf_counter()
     skip = 0
-    text = []
+    text, replies = [], []
     while True:
-        cmd = [exe, path, f"--{mode}={ip:x}", "--native-limit=4096", f"--native-skip={skip}", "--json"]
-        result = json.loads(subprocess.run(cmd, capture_output=True, check=True).stdout)
+        raw, result = page(exe, path, ip, mode, 4096, skip)
+        if mode == "explain":
+            replies.append(raw)
         text.extend(f"+0x{r['rva']:x}  {r['text']}" for r in result["lines"])
         if not result["limited"]:
             break
         skip = result["next_skip"]
-    return "\n".join([*text, result["scope"]])+"\n", result["scope"], (perf_counter()-start)*1000
+    elapsed = (perf_counter() - start) * 1000
+    tokens = sum(len(encoding.encode_ordinary(reply)) for reply in replies)
+    return "\n".join([*text, result["scope"]])+"\n", result["scope"], elapsed, tokens
 
 
 def main():
@@ -70,9 +81,12 @@ def main():
     for ip in functions(args.input, args.per_range):
         row = {"rva": ip}
         for mode in modes:
-            text, scope, elapsed = view(args.executable.resolve(), args.input.resolve(), ip, mode)
+            text, scope, elapsed, explored = view(args.executable.resolve(), args.input.resolve(), ip, mode, encoding)
             row[mode] = len(encoding.encode_ordinary(text))
             if mode == "explain":
+                first, _ = page(args.executable.resolve(), args.input.resolve(), ip, mode, 12, 0)
+                row["first_page_tokens"] = len(encoding.encode_ordinary(first))
+                row["explored_tokens"] = explored
                 row["representation"] = scope.split(";")[0]
                 row["partial"] = "partial:" in scope
                 row["latency_ms"] = round(elapsed, 2)
@@ -80,11 +94,11 @@ def main():
     if not rows:
         raise ValueError("no eligible functions")
     complete = [row for row in rows if not row["partial"]]
-    if not complete:
-        raise ValueError("no complete function views")
     total = {m:sum(row[m] for row in complete) for m in modes}
     summary = dict(input=args.input.name, tokenizer=encoding.name, functions=len(rows), complete=len(complete),
-                   tokens=total, reduction_pct=round(100*(1-total["explain"]/total["function-asm"]),2),
+                   first_page_tokens=sum(r["first_page_tokens"] for r in rows),
+                   explored_tokens=sum(r["explored_tokens"] for r in rows),
+                   tokens=total, reduction_pct=round(100*(1-total["explain"]/total["function-asm"]),2) if complete else None,
                    selected_assembly=sum(r["representation"]=="assembly" for r in complete),
                    longer_than_assembly=sum(r["explain"]>r["function-asm"] for r in complete),
                    median_cli_ms=round(median(r["latency_ms"] for r in rows),2))

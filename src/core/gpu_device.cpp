@@ -3,9 +3,6 @@
 #include <algorithm>
 #include <cstdio>
 #include <cstdlib>
-#include <chrono>
-#include <future>
-#include <memory>
 #include <stdexcept>
 #include <vector>
 #ifdef _WIN32
@@ -98,7 +95,7 @@ Device::Device() {
             program = CreateProgramWithSource(context, 1, &src, nullptr, &rc);
         if (program && BuildProgram(program, 1, &c.id, "-cl-std=CL1.2", nullptr, nullptr) == CL_SUCCESS) {
             constexpr const char *names[] = {"search_tile",      "decode_lengths", "reverse_frontier", "decode_pages",
-                                             "guard_candidates", "reverse_tail",   "seed_distances",   "search_many"};
+                                             "guard_candidates", "reverse_tail",   "search_many"};
             static_assert(std::size(names)==count);
             for (unsigned i = 0; i < count; ++i)
                 kernels[i] = CreateKernel(program, names[i], &rc);
@@ -130,7 +127,7 @@ Device::~Device() {
         std::fprintf(stderr,
                      "dfa GPU %s search=%llu decode=%llu reverse=%llu pages=%llu functions=%llu guards=%llu "
                      "upload=%llu download=%llu\n",
-                     error.empty() ? name.c_str() : error.c_str(), static_cast<unsigned long long>(calls[0] + calls[7]),
+                     error.empty() ? name.c_str() : error.c_str(), static_cast<unsigned long long>(calls[0] + calls[6]),
                      static_cast<unsigned long long>(calls[1]), static_cast<unsigned long long>(calls[2] + calls[5]),
                      static_cast<unsigned long long>(calls[3]), static_cast<unsigned long long>(completed_pages),
                      static_cast<unsigned long long>(calls[4]), static_cast<unsigned long long>(uploaded),
@@ -152,33 +149,14 @@ Device::~Device() {
         dlclose(library);
 #endif
 }
-Device *Device::get(GpuMode mode, bool allow_start) {
+Device *Device::get(GpuMode mode) {
     if (mode == GpuMode::Off)
         return nullptr;
-    thread_local std::unique_ptr<Device> device;
-    thread_local std::future<std::unique_ptr<Device>> pending;
-    if (!device) {
-        if (pending.valid()) {
-            if (mode == GpuMode::Auto && pending.wait_for(std::chrono::seconds(0)) != std::future_status::ready)
-                return nullptr;
-            device = pending.get();
-        } else if (mode == GpuMode::On) {
-            device.reset(new Device);
-        } else {
-            if (allow_start) {
-                try {
-                    pending = std::async(std::launch::async, [] { return std::unique_ptr<Device>(new Device); });
-                } catch (const std::system_error &) {
-                    return nullptr;
-                }
-            }
-            return nullptr;
-        }
-    }
-    if (device->error.empty())
-        return device.get();
+    thread_local Device device;
+    if (device.error.empty())
+        return &device;
     if (mode == GpuMode::On)
-        throw std::runtime_error(device->error);
+        throw std::runtime_error(device.error);
     return nullptr;
 }
 bool Device::reserve(Buffer &b, std::size_t bytes, cl_mem_flags flags) {
@@ -195,8 +173,8 @@ bool Device::reserve(Buffer &b, std::size_t bytes, cl_mem_flags flags) {
     b.release = ReleaseMemObject;
     return true;
 }
-bool Device::write(const Buffer &b, const void *p, std::size_t n) {
-    if (n > b.size || EnqueueWriteBuffer(queue, b.value, CL_TRUE, 0, n, p, 0, nullptr, nullptr))
+bool Device::write(const Buffer &b, const void *p, std::size_t n, std::size_t offset) {
+    if (offset > b.size || n > b.size - offset || EnqueueWriteBuffer(queue, b.value, CL_TRUE, offset, n, p, 0, nullptr, nullptr))
         return false;
     uploaded += n;
     return true;

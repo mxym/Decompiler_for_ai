@@ -219,6 +219,9 @@ def main():
         saved, = cache.rglob("*.qix")
         assert saved.stat().st_size < 8192
         assert query(binary,dense,words,"--search-ignore-case") == expected_rows
+        # A sparse scan may skip holes. A subsequent word must still find the other allocated extent.
+        assert query(binary, holes, ["Control11Test"], "--search-index")[0]["offset"] == length - 13
+        assert query(binary, holes, ["测Anchor"], "--search-ignore-case")[0]["offset"] == 5 * 2**20 - 7
         # An existing v1 mask admits all candidates; asking to build again
         # must consume it directly and leave the file intact.
         blocks=(dense.stat().st_size+(256<<10)-1)//(256<<10)

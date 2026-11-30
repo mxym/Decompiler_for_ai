@@ -1,6 +1,5 @@
 #include "dfa/search.hpp"
 #include "search_pattern.hpp"
-#include "session_search.hpp"
 #include "search_gpu_batch.hpp"
 #include "search_blocks.hpp"
 #include "native_member.hpp"
@@ -235,6 +234,10 @@ struct Term {
 class SearchPlan {
   public:
     std::vector<Term> terms;
+    // Directory searches share one uploaded pattern table across their files.
+    std::optional<search_detail::GpuPatterns> gpu_patterns;
+    std::vector<search_detail::GpuPatterns::Hit> gpu_hits;
+    bool gpu_failed = false;
     std::size_t max_size = 0, prefix = 0;
     bool matches_zeroes = false;
     std::vector<std::uint8_t> shift;
@@ -304,7 +307,7 @@ class SearchPlan {
 struct FileSearch {
     const std::filesystem::path &path;
     const SearchOptions &options;
-    const SearchPlan &plan;
+    SearchPlan &plan;
     SearchStats &stats;
     std::vector<std::size_t> next;
     const std::filesystem::path &display_path;
@@ -313,7 +316,7 @@ struct FileSearch {
     std::string_view member_name;
     std::string hit_prefix;
     FileSearch(const std::filesystem::path &source, const std::filesystem::path &display, const SearchOptions &opt,
-               const SearchPlan &patterns, SearchStats &result, const native::StoredMember *view = nullptr,std::uint32_t crc=0,
+               SearchPlan &patterns, SearchStats &result, const native::StoredMember *view = nullptr,std::uint32_t crc=0,
                std::string_view zip_name={})
         : path(source), options(opt), plan(patterns), stats(result), next(patterns.terms.size()),
           display_path(display), stored(view), member_crc(crc), member_name(zip_name) {}
@@ -322,6 +325,9 @@ struct FileSearch {
     // stops the search before a second pass over the block.
     using Match = std::pair<std::size_t,std::size_t>;
     std::vector<Match> pending{};
+#ifndef _WIN32
+    std::optional<MappedFile::Ranges> sparse_extents;
+#endif
 
     void hit(std::size_t k, std::span<const std::uint8_t> bytes, std::size_t base, std::size_t pos) {
         const auto &term = plan.terms[k];
@@ -362,7 +368,7 @@ struct FileSearch {
 
     static constexpr std::size_t block_size = 256 * 1024;
 
-    void window(std::span<const std::uint8_t> bytes, std::size_t base, std::size_t begin, std::size_t end) {
+    void cpu_window(std::span<const std::uint8_t> bytes, std::size_t base, std::size_t begin, std::size_t end) {
         while (begin < end) {
             const auto stop = begin + std::min(block_size, end - begin);
             if (!plan.shift.empty()) {
@@ -449,6 +455,17 @@ struct FileSearch {
         for (const auto &term : plan.terms)
             words.push_back(index.query_mask(term.pattern));
         if (!loaded) {
+#ifndef _WIN32
+            // A sparse scan visits only allocated ranges. Those per-query ranges
+            // cannot be saved as a complete, aligned block index for other words.
+            if (!stored && !plan.matches_zeroes) {
+                MappedFile mapping(path);
+                if (mapping.valid() && mapping.size() == length)
+                    sparse_extents = mapping.allocated_ranges();
+                if (sparse_extents)
+                    return false;
+            }
+#endif
             search_detail::BlockMask combined;
             const auto ahead = std::max(index.prefix - 1, plan.max_size - 1 + options.context);
             const bool ok = read_windows(length, ahead, [&](auto bytes, std::size_t base, std::size_t first, std::size_t last) {
@@ -496,56 +513,61 @@ struct FileSearch {
     }
 
     using ByteRanges = std::vector<std::pair<std::size_t,std::size_t>>;
+    static constexpr std::size_t gpu_window_size = 4u << 20;
 
-    bool gpu_multi(std::size_t length, gpu::Device &device) {
-        std::vector<const search_detail::Pattern *> patterns;
-        for (const auto &t : plan.terms)
-            patterns.push_back(&t.pattern);
-        search_detail::GpuPatterns matcher(device, patterns, options.ignore_case);
-        std::vector<search_detail::GpuPatterns::Hit> hits;
-        return read_windows(length, plan.max_size - 1 + options.context,
-                            [&](auto bytes, auto base, auto first, auto last) {
-                                if (!matcher.scan(bytes, first, last, hits)) {
-                                    window(bytes, base, first, last);
-                                    return;
-                                }
-                                for (const auto &[pos, k] : hits) {
-                                    if (base + pos < next[k])
-                                        continue;
-                                    hit(k, bytes, base, pos);
-                                    if (stats.limit_reached)
-                                        break;
-                                }
-                            });
+    void window(std::span<const std::uint8_t> bytes, std::size_t base, std::size_t begin, std::size_t end) {
+        if (begin == end || options.build_index || options.gpu == GpuMode::Off || plan.gpu_failed) {
+            cpu_window(bytes, base, begin, end);
+            return;
+        }
+        // The index has already removed impossible start positions. Upload
+        // only each surviving window plus the suffix needed to verify matches.
+        try {
+            if (!plan.gpu_patterns) {
+                if (auto *d = gpu::Device::get(options.gpu)) {
+                    std::vector<const search_detail::Pattern *> terms;
+                    for (const auto &term : plan.terms)
+                        terms.push_back(&term.pattern);
+                    plan.gpu_patterns.emplace(*d, terms, options.ignore_case);
+                } else {
+                    plan.gpu_failed = true;
+                }
+            }
+            while (plan.gpu_patterns && begin < end) {
+                const auto length = std::min(gpu_window_size, end - begin);
+                const auto stop = begin + length;
+                const auto extra = std::min(plan.max_size - 1, bytes.size() - stop);
+                if (!plan.gpu_patterns->scan(bytes.subspan(begin, length + extra), length, plan.gpu_hits)) {
+                    cpu_window(bytes, base, begin, stop);
+                } else {
+                    for (auto [offset, k] : plan.gpu_hits) {
+                        const auto pos = begin + offset;
+                        if (base + pos >= next[k])
+                            hit(k, bytes, base, pos);
+                        if (stats.limit_reached)
+                            break;
+                    }
+                }
+                if (stats.limit_reached)
+                    return;
+                begin = stop;
+            }
+        } catch (const std::runtime_error &) {
+            if (options.gpu == GpuMode::On)
+                throw;
+            plan.gpu_failed = true;
+            plan.gpu_patterns.reset();
+        } catch (const std::length_error &) {
+            // A pattern table larger than the kernel's address width stays on the CPU.
+            plan.gpu_failed = true;
+            plan.gpu_patterns.reset();
+        }
+        if (begin < end)
+            cpu_window(bytes, base, begin, end);
     }
 
     bool run(std::optional<std::size_t> length) {
-        if (options.gpu == GpuMode::On && length && !options.extra_needles.empty() && !options.build_index &&
-            plan.max_size <= (64u << 10)) {
-            if (!gpu_multi(*length, *gpu::Device::get(options.gpu)))
-                return false;
-        } else if (options.gpu == GpuMode::On && options.extra_needles.empty() && !options.build_index) {
-            std::optional<MappedFile> mapping;
-            if (!stored) {
-                mapping.emplace(path);
-                if (!mapping->valid() || (length && mapping->size() != *length))
-                    return false;
-            }
-            const auto data = stored ? stored->bytes : mapping->bytes();
-            length = data.size();
-            SessionSearch session(data, options.gpu, options.ignore_case, 0, mapping ? &*mapping : nullptr);
-            bool resume = false;
-            do {
-                const auto quota =
-                    options.max_matches
-                        ? static_cast<unsigned>(std::min<std::uint64_t>(4096, options.max_matches - stats.matches))
-                        : 4096u;
-                auto page = session.query(options.needle, stats.matches ? quota : 1u, resume);
-                for (const auto &h : page.hits)
-                    hit(h.encoding == "utf16le" ? 1 : 0, data, 0, static_cast<std::size_t>(h.offset));
-                resume = page.limited;
-            } while (resume && !stats.limit_reached);
-        } else if (length && *length >= search_detail::BlockIndex::min_file) {
+        if (length && *length >= search_detail::BlockIndex::min_file) {
             if (!indexed(*length) && !stream(*length)) return false;
         } else if (stored) {
             window(stored->bytes,0,0,stored->bytes.size());
@@ -570,16 +592,20 @@ struct FileSearch {
     template<class Visit>
     bool read_windows(std::size_t length, std::size_t ahead, Visit visit, const ByteRanges *ranges = nullptr) {
         auto buffered=[&](auto seek,auto read,std::size_t resume,const ByteRanges *selected_ranges) {
-            constexpr std::size_t step = 1024 * 1024;
-            std::vector<std::uint8_t> buffer(step + ahead + options.context);
+            std::vector<std::uint8_t> buffer;
             auto scan_range = [&](std::size_t begin, std::size_t last) {
                 auto base = begin - std::min(begin, options.context);
                 if (begin && !seek(base))
                     return false;
                 std::size_t kept = 0;
                 while (begin < last) {
+                    // Once the first window has selected a device, feed full GPU tiles.
+                    // Reuse the same input buffer and its cross-window suffix.
+                    const auto step = plan.gpu_patterns ? gpu_window_size : (std::size_t(1) << 20);
                     const auto end = begin + std::min(step, last - begin);
                     const auto wanted = end - base + std::min(ahead, length - end);
+                    if (buffer.size() < wanted)
+                        buffer.resize(wanted);
                     const auto missing = wanted - kept;
                     if (missing && !read(buffer.data() + kept, missing))
                         return false;
@@ -674,6 +700,26 @@ struct FileSearch {
             }
         }
 #endif
+#ifndef _WIN32
+        if (!ranges && !plan.matches_zeroes) {
+            if (!sparse_extents && !options.build_index) {
+                MappedFile mapping(path);
+                if (mapping.valid() && mapping.size() == length)
+                    sparse_extents = mapping.allocated_ranges();
+            }
+            if (sparse_extents) {
+                ByteRanges starts;
+                for (const auto &[lo, hi] : *sparse_extents) {
+                    const auto first = lo - std::min(lo, plan.max_size - 1);
+                    if (!starts.empty() && first <= starts.back().second)
+                        starts.back().second = hi;
+                    else
+                        starts.emplace_back(first, hi);
+                }
+                return buffered(seek, read, 0, &starts);
+            }
+        }
+#endif
         return buffered(seek,read,resume,ranges);
     }
 };
@@ -682,7 +728,7 @@ SearchStats search_tree_streaming(const std::filesystem::path&root,const SearchO
     SearchStats st;if(o.needle.empty())return st;std::vector<Candidate>files;std::error_code ec;
     if(link_or_reparse(root))return st;
     if (o.zip_member) {
-        const SearchPlan plan(o);
+        SearchPlan plan(o);
         st.error=native::with_zip_member(root,*o.zip_member,o.zip_member_bytes,true,
             [&](const auto &source,const native::StoredMember *view,std::uint32_t crc,std::string_view name) {
                 NativeAnswer result;
@@ -702,7 +748,7 @@ SearchStats search_tree_streaming(const std::filesystem::path&root,const SearchO
         if (a.size!=b.size) return a.size<b.size;
         return a.order_key<b.order_key;
     });
-    const SearchPlan plan(o);
+    SearchPlan plan(o);
     for(const auto&f:files){
         FileSearch scan(f.path, f.path, o, plan, st);
         if ((f.size_known && f.size>std::numeric_limits<std::size_t>::max()) ||
