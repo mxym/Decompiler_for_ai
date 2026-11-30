@@ -77,6 +77,15 @@ class Pattern {
 
     std::size_t size() const { return bytes_.size(); }
     SearchAnchors anchors() const { return {anchor_, bytes_[0], bytes_[anchor_]}; }
+    void choose_anchor(const std::array<unsigned, 256> &counts) {
+        auto best = anchor_;
+        for (std::size_t i = 1; i < size(); ++i)
+            if (counts[bytes_[i]] < counts[bytes_[best]])
+                best = i;
+        // Keep the existing anchor on nearly uniform data.
+        if (size() && counts[bytes_[best]] * 4 < counts[bytes_[anchor_]])
+            anchor_ = best;
+    }
     std::span<const std::uint8_t> keys() const { return bytes_; }
     void append_gpu_word(std::vector<std::uint16_t> &out) const {
         for (std::size_t i = 0; i < size(); ++i)

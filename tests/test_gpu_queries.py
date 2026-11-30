@@ -79,7 +79,21 @@ def check(exe, mode, tmp):
     long_word = "long-index-prefix-" + "0123456789" * 29
     third = 44 * block - 81
     entries[third:third + len(long_word)] = long_word.encode()
+    view = 129
+    q_positions = [view + (128 << 10) + distance for distance in
+                   ((512 << 10) - 1, (1 << 20) - 1, (9 << 20) + 9, (18 << 20) + 77)]
+    for at in q_positions:
+        entries[at:at + 2] = b"Q\0"
     indexed.write_bytes(entries)
+    # Disjoint scan blocks can finish out of order. Check tied encodings,
+    # pagination and a final narrow match that ends at the view boundary.
+    scoped = f"search-in {view:x}..{q_positions[-1] + 1:x} Q\nsearch-next\nsearch-next\n"
+    pages, _ = run(indexed, scoped, "--native-limit=3", gpu="off")
+    assert [hit for page in pages for hit in page["hits"]] == [
+        {"offset": at, "encoding": encoding}
+        for at in q_positions for encoding in (("ascii",) if at == q_positions[-1] else ("ascii", "utf16le"))
+    ]
+    assert [page["limited"] for page in pages] == [True, True, False]
     end = second + len(wide)
     cmds = (f"search {word.lower()}\nsearch-next\nsearch-next\n"
             f"search-in {first + 1:x}..{end:x} {word.lower()}\n"
@@ -111,7 +125,17 @@ def check(exe, mode, tmp):
         )
     if sparse_ok and sys.maxsize > 2**32:
         near = (40 << 30) + 79
+        start = 113
+        extent = 5 << 30
+        a = start + extent + (1 << 20) - 2
+        b = start + extent + (2 << 20) + 17
+        word = "Win字Tag"
         with sparse.open("r+b") as stream:
+            stream.seek(extent)
+            stream.write(b"." * (3 << 20))
+            for at, encoding in ((a, "utf-8"), (b, "utf-16le")):
+                stream.seek(at)
+                stream.write(word.encode(encoding))
             stream.seek(near)
             stream.write(b"end-marker")
         sparse_rows, _ = run(
@@ -123,6 +147,11 @@ def check(exe, mode, tmp):
             == sparse_rows[1]
             == {"hits": [{"offset": near, "encoding": "ascii"}], "limited": False}
         )
+        pages, _ = run(sparse, f"search-in {start:x}..{near:x} {word}\nsearch-next\nsearch-next\n",
+                       "--native-limit=1", gpu="off")
+        assert [page["hits"] for page in pages] == [
+            [{"offset": a, "encoding": "utf8"}], [{"offset": b, "encoding": "utf16le"}], [],
+        ]
 
     raw = tmp / "search data"
     boundary = 16 << 20

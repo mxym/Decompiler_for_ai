@@ -3,6 +3,9 @@
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
+#ifdef _WIN32
+#include <functional>
+#endif
 #include <span>
 #include <string>
 #include <utility>
@@ -26,6 +29,13 @@ public:
     // Read from the same open file without faulting an entire mapped range
     // into this process's working set.
     bool read_at(std::size_t offset,std::span<std::uint8_t> out) const;
+#ifdef _WIN32
+    // Visit ordered windows from the same open file. A true visitor result stops
+    // early. On an I/O failure, offset identifies the first unfinished interval.
+    using WindowVisitor = std::function<bool(std::span<const std::uint8_t>, std::size_t base, std::size_t first,
+                                             std::size_t last)>;
+    bool read_disk_windows(std::size_t &offset, std::size_t end, std::size_t lookahead, const WindowVisitor &visit) const;
+#endif
     using Ranges = std::vector<std::pair<std::size_t,std::size_t>>;
     std::optional<Ranges> allocated_ranges() const;
 private:

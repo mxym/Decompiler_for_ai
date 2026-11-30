@@ -354,7 +354,7 @@ NativeAnswer visit_native_session(const std::filesystem::path &path, std::option
     };
     auto visit_file = [&](const std::filesystem::path &selected,const native::StoredMember *member_view,
                           std::uint32_t crc,std::string_view member_name) {
-        if (member_view) return visit_bytes(member_view->bytes,selected,crc,member_name,nullptr);
+        if (member_view) return visit_bytes(member_view->bytes,selected,crc,member_name,&member_view->archive);
         MappedFile file(selected);
         if (file.valid())
             return visit_bytes(file.bytes(), selected,crc,member_name,&file);

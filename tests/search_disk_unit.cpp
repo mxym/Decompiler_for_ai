@@ -13,24 +13,27 @@ void require(bool value, const char *why) {
 }
 
 void check(const std::filesystem::path &path, const std::vector<std::uint8_t> &data, std::size_t ahead,
-           std::size_t context, bool early, bool locked) {
-    std::size_t checked = 0, resume = 0;
+           std::size_t context, bool early, bool locked, std::size_t start = 0, std::size_t finish = SIZE_MAX,
+           HANDLE original = INVALID_HANDLE_VALUE) {
+    finish = std::min(finish, data.size());
+    std::size_t checked = start, resume = start;
     auto window = [&](std::span<const std::uint8_t> bytes, std::size_t base, std::size_t first, std::size_t last) {
-        require(base + first == checked && base + last <= data.size() && first <= last,
+        require(base + first == checked && base + last <= finish && first <= last,
                 "discontinuous search interval");
         require(base <= checked - std::min(checked, context), "missing left context");
-        require(bytes.size() - last >= std::min(ahead, data.size() - (base + last)), "missing lookahead");
-        require(base + bytes.size() <= data.size() && std::equal(bytes.begin(), bytes.end(), data.data() + base),
+        require(bytes.size() - last >= std::min(ahead, finish - (base + last)), "missing lookahead");
+        require(base + bytes.size() <= finish && std::equal(bytes.begin(), bytes.end(), data.data() + base),
                 "read-ahead buffer contents differ from source");
         checked = base + last;
-        return early && checked > 0;
+        return early && checked > start;
     };
-    const auto ok = dfa::search_detail::scan_large_disk_file<block>(path, data.size(), ahead, context, resume, window);
+    const auto ok = dfa::search_detail::scan_large_disk_file<block>(path, data.size(), ahead, context, resume, window,
+                                                                   finish, original);
     if (locked) {
         require(!ok && resume == checked && resume > 0 && resume <= 5 * fixture_chunk,
                 "invalid restart position after I/O failure");
     } else {
-        require(ok && (early ? checked > 0 && checked < data.size() : checked == data.size()), "incomplete traversal");
+        require(ok && (early ? checked > start && checked < finish : checked == finish), "incomplete traversal");
     }
 }
 } // namespace
@@ -69,11 +72,16 @@ int main(int argc, char **argv) {
             CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
                         OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
         require(handle != INVALID_HANDLE_VALUE, "could not open fixture for locking");
+        check(path, data, 255, 0, false, false, 2 * fixture_chunk - 3, 5 * fixture_chunk + 17, handle);
+        check(path, data, fixture_chunk, fixture_chunk, false, false, 2 * fixture_chunk + 7, 5 * fixture_chunk - 1,
+              handle);
+        check(path, data, 22, 0, true, false, 2 * fixture_chunk + 33, 6 * fixture_chunk, handle);
         OVERLAPPED range{};
         range.Offset = 5 * fixture_chunk;
         require(LockFileEx(handle, LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY, 0, fixture_chunk, 0, &range) != FALSE,
                 "lock failed");
         check(path, data, 51, 48, false, true);
+        check(path, data, 51, 0, false, true, 2 * fixture_chunk + 3, data.size(), handle);
         CloseHandle(handle);
         data.resize(3 * fixture_chunk);
         std::filesystem::resize_file(path, data.size());

@@ -24,9 +24,13 @@ class DiskReadQueue {
     std::size_t stride_ = 0, prefix_ = 0;
 
   public:
-    explicit DiskReadQueue(const std::filesystem::path &path)
-        : file(CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
-                           OPEN_EXISTING, FILE_FLAG_NO_BUFFERING | FILE_FLAG_OVERLAPPED, nullptr)) {}
+    DiskReadQueue(const std::filesystem::path &path, HANDLE original) {
+        constexpr DWORD share = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
+        constexpr DWORD flags = FILE_FLAG_NO_BUFFERING | FILE_FLAG_OVERLAPPED;
+        file = original == INVALID_HANDLE_VALUE
+                   ? CreateFileW(path.c_str(), GENERIC_READ, share, nullptr, OPEN_EXISTING, flags, nullptr)
+                   : ReOpenFile(original, GENERIC_READ, share, flags);
+    }
     DiskReadQueue(const DiskReadQueue &) = delete;
     DiskReadQueue &operator=(const DiskReadQueue &) = delete;
     ~DiskReadQueue() {
@@ -141,15 +145,19 @@ inline bool exceeds_physical_memory(std::size_t length) {
 // short read the caller can resume there with a buffered handle.
 template <std::size_t search_block, class Window>
 bool scan_large_disk_file(const std::filesystem::path &path, std::size_t length, std::size_t ahead, std::size_t context,
-                          std::size_t &resume, Window window) {
+                          std::size_t &resume, Window window, std::size_t finish = SIZE_MAX,
+                          HANDLE original = INVALID_HANDLE_VALUE) {
     constexpr std::size_t step = 1024 * 1024;
+    finish = std::min(finish, length);
+    if (resume >= finish)
+        return resume == finish;
     if (length < step || ahead > step || context > step)
         return false;
     std::error_code ec;
     const auto absolute = std::filesystem::absolute(path, ec);
     if (ec || GetDriveTypeW(absolute.root_path().c_str()) != DRIVE_FIXED)
         return false;
-    DiskReadQueue io(path);
+    DiskReadQueue io(path, original);
     BY_HANDLE_FILE_INFORMATION info{};
     if (io.file == INVALID_HANDLE_VALUE || GetFileType(io.file) != FILE_TYPE_DISK ||
         !GetFileInformationByHandle(io.file, &info) ||
@@ -161,25 +169,28 @@ bool scan_large_disk_file(const std::filesystem::path &path, std::size_t length,
     // alignment, including the read containing a partial final sector.
     const auto prefix = ((search_block + ahead + context + step - 1) / step) * step;
     static_assert(search_block && step % search_block == 0);
-    const auto chunks = 1 + (length - 1) / step;
-    if (!io.allocate(prefix, step) || !io.submit(0, step) || (chunks > 1 && !io.submit(1, step)))
+    const auto first = (resume - std::min(resume, context)) / step;
+    const auto chunks = 1 + (finish - 1) / step;
+    if (!io.allocate(prefix, step) || !io.submit(first, step) || (chunks - first > 1 && !io.submit(first + 1, step)))
         return false;
     std::size_t kept = 0;
-    for (std::size_t i = 0; i < chunks; ++i) {
-        const auto offset = i * step, count = std::min(step, length - offset);
-        if (!io.receive(i, count))
+    for (std::size_t i = first; i < chunks; ++i) {
+        const auto offset = i * step, count = std::min(step, finish - offset);
+        if (!io.receive(i, std::min(step, length - offset)))
             return false;
         if (chunks - i > 2 && !io.submit(i + 2, step))
             return false;
         const auto current = io.data(i);
         const auto loaded = offset + count, base = offset - kept;
-        const auto end = loaded == length ? length : (loaded - std::min(loaded, ahead)) / search_block * search_block;
-        if (window(std::span<const std::uint8_t>(current - kept, count + kept), base, resume - base, end - base))
-            return true;
-        resume = end;
-        if (loaded == length)
+        const auto end = loaded == finish ? finish : (loaded - std::min(loaded, ahead)) / search_block * search_block;
+        if (end > resume) {
+            if (window(std::span<const std::uint8_t>(current - kept, count + kept), base, resume - base, end - base))
+                return true;
+            resume = end;
+        }
+        if (loaded == finish)
             break;
-        kept = loaded - (end - std::min(end, context));
+        kept = loaded - std::min(loaded, resume - std::min(resume, context));
         // Only this prefix is touched while the disjoint payload is in flight.
         std::memcpy(io.data(i + 1) - kept, current + count - kept, kept);
     }
