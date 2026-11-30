@@ -1,0 +1,201 @@
+"""Public command round trips, using original file bytes and known code destinations."""
+import json
+import os
+from pathlib import Path
+import struct
+import subprocess
+import sys
+import tempfile
+import zipfile
+
+from test_native_query import image, program
+
+
+def check(exe, root):
+    path = root / "views.exe"
+    env = dict(os.environ, DFA_CACHE=str(root / "cache"))
+
+    def run(*args, commands=None, source=None):
+        return subprocess.run([exe, source or path, *args], input=commands, capture_output=True,
+                              text=True, encoding="utf-8", env=env, timeout=40)
+
+    def query(*args, source=None):
+        result = run(*args, "--json", source=source)
+        assert result.returncode == 0, result.stderr
+        return json.loads(result.stdout)
+
+    def session(commands, *flags):
+        result = run("--session", *flags, commands=commands)
+        assert result.returncode == 0, result.stderr
+        return [json.loads(line) for line in result.stdout.splitlines()]
+
+    data = image()
+    data[0x200:0x20c] = bytes.fromhex("ff e0 c3 eb 02 90 cc b8 34 12 00 00")
+    data[0x20c:0x20e] = bytes.fromhex("c3 0f")
+    path.write_bytes(data)
+    expected = [0x1000,0x1002,0x1003,0x1005,0x1006,0x1007,0x100c,0x100d]
+    whole = query("--linear-asm=1000..100e", "--native-limit=all")
+    assert [line["rva"] for line in whole["lines"]] == expected
+    assert whole["lines"][-1]["text"].startswith("db ")
+    assert query("--asm=1000")["lines"] == whole["lines"][:1]
+    structured = query("--explain=1000")
+    assert "unresolved indirect jump" in structured["scope"]
+    assert "linear-asm" not in str(structured) and "fallback" not in structured
+    cursor, joined = "1000..100e", []
+    while cursor:
+        page, = session(f"linear-asm {cursor} 2\n")
+        joined += page["lines"]
+        cursor = page.get("next_address")
+    assert joined == whole["lines"]
+    # Deliberately end in the middle of MOV. No byte outside the selection may complete it.
+    assert query("--linear-asm=1007..1008")["lines"] == [{"rva":0x1007,"text":"db 0xb8"}]
+    assert run("--linear-asm=1000..2001").returncode
+    assert query("--linear-asm=off:2ff..off:300")["lines"] == [{"rva":0x10ff,"text":"db 0x00"}]
+    assert query("--bytes=10ff..off:300")["bytes"]=="00"
+    assert query("--bytes=1007..100c")["bytes"] == "b8 34 12 00 00"
+    assert query("--bytes=off:dec:519..off:20c")["bytes"] == "b8 34 12 00 00"
+    archive = root/"sample.zip"
+    with zipfile.ZipFile(archive, "w", zipfile.ZIP_DEFLATED) as z:
+        z.writestr("module.exe", data)
+    assert query("--zip-member=0","--linear-asm=1000..100e","--native-limit=all",source=archive)["lines"] == joined
+    raw = root/"raw.bin"
+    raw.write_bytes(bytes(range(47)))
+    view = "off:0x1..off:0x2f"
+    chunks = []
+    while view:
+        page = query("--bytes="+view,"--native-limit=7",source=raw)
+        chunks += bytes.fromhex(page["bytes"])
+        view = page.get("next_address")
+    assert bytes(chunks) == raw.read_bytes()[1:]
+    assert run("--bytes=off:30",source=raw).returncode
+
+    many = b"\x90"*4101+b"\xc3"
+    blob, _ = program([many])
+    # Make the original .pdata a second executable section with a single RET.
+    blob = bytearray(blob)
+    second = 0x98+240+40
+    second_rva, _, second_raw = struct.unpack_from("<III",blob,second+12)
+    struct.pack_into("<I",blob,second+36,0x60000020)
+    struct.pack_into("<I",blob,second+8,1)
+    blob[second_raw]=0xc3
+    path.write_bytes(blob)
+    full=query("--linear-asm=all","--native-limit=all")
+    assert [r["rva"] for r in full["lines"]] == list(range(0x1000,0x1000+4112))+[second_rva]
+    cursor="all"
+    for n in (0, 4096):
+        page=query("--linear-asm="+cursor,"--native-limit=4096")
+        assert page["lines"]==full["lines"][n:n+4096]
+        cursor=page.get("next_address")
+    assert cursor is None
+    assert "ret" in run("--linear-asm=all","--native-limit=all").stdout
+
+    path.write_bytes(image())
+    hit, = session("search ello\n")
+    at = hit["hits"][0]["at"]
+    refs, = session(f"xref {at}\n")
+    ref, = refs["lines"]
+    assert ref["at"]=="0x1005" and "string start" in ref["text"]
+    assert query("--xref=off:401")["lines"]==[]
+    assert session(f"asm {ref['at']} 1\n")[0]["lines"][0]["text"].startswith("lea")
+    assert query("--bytes="+at,"--native-limit=4")["bytes"]=="65 6c 6c 6f"
+    assert session(f"xref {at}\nasm {ref['rva']} 1\n")[1]["error"].startswith("ambiguous address")
+    assert query("--asm=dec:"+str(ref["rva"]),"--native-limit=1")["lines"][0]["rva"]==ref["rva"]
+    compact=run("--session-compact",commands="search ello\nxref @1\nasm @1 1\nasm @2\nbytes @1 2\n")
+    a,b,c,d,e=map(json.loads,compact.stdout.splitlines())
+    assert "at" not in a["hits"][0] and "at" not in b["lines"][0]
+    assert b["lines"][0]["rva"]==c["lines"][0]["rva"]==ref["rva"]
+    assert "error" in d and e["bytes"]=="48 8d"
+    old_paste=session(f"xref {at}\nasm 0x1020 1\nbytes off:0 2\nasm {ref['rva']} 1\n")
+    assert old_paste[-1]["error"].startswith("ambiguous address")
+
+    # Standard GCC-style bounded switch, with a table of signed offsets relative to .rdata.
+    data = image()
+    code = bytes.fromhex("83 f9 01 77 1b 4c 8d 05 f4 0f 00 00 89 c9 49 63 04 88 4c 01 c0 ff e0")
+    data[0x200:0x200+len(code)] = code
+    data[0x220:0x224] = bytes.fromhex("c3 c3 cc c3")
+    struct.pack_into("<ii",data,0x400,0x1021-0x2000,0x1023-0x2000)
+    path.write_bytes(data)
+    result=query("--explain=entry","--native-limit=64")
+    assert "switch (" in str(result) and "1:+0x1023" in str(result) and "unresolved" not in result["scope"]
+    batch=query("--function-asm=entry,entry","--gpu=off")["functions"]
+    assert all(any(row["rva"]==0x1021 for row in f["answer"]["lines"]) for f in batch)
+    for mutation in ("mutable", "outside", "wrong-selector"):
+        damaged = bytearray(data)
+        if mutation == "mutable": struct.pack_into("<I",damaged,0x98+240+40+36,0xc0000040)
+        if mutation == "outside": struct.pack_into("<i",damaged,0x404,0x400000)
+        if mutation == "wrong-selector": damaged[0x20d]=0xd1
+        path.write_bytes(damaged)
+        answer=query("--explain=entry","--native-limit=64")
+        assert "unresolved indirect jump" in answer["scope"] and "switch (" not in str(answer)
+        assert query("--bytes=off:400..off:408")["bytes"] == damaged[0x400:0x408].hex(" ")
+
+    # An additional entry jumps past the bound check. The guarded table cannot
+    # describe every execution reaching this dispatcher.
+    extra = bytearray(data)
+    extra[0x200:0x250]=b"\xcc"*0x50
+    extra[0x200:0x204]=bytes.fromhex("75 08 eb 01")
+    extra[0x205:0x205+len(code)]=code
+    struct.pack_into("<i",extra,0x20d,0x2000-0x1011)
+    extra[0x225:0x229]=bytes.fromhex("c3 c3 cc c3")
+    struct.pack_into("<ii",extra,0x400,0x1026-0x2000,0x1028-0x2000)
+    path.write_bytes(extra)
+    assert "switch (" not in str(query("--explain=entry","--native-limit=64"))
+
+    body=bytes.fromhex("85 c9 74 05 ba 07 00 00 00 89 d0 c3")
+    joined,_=program([body])
+    path.write_bytes(joined)
+    origin=query("--origin=1009,edx","--gpu=off")
+    assert not origin["lines"] and "join" in origin["scope"],origin
+
+    data=image()
+    base=0x140000000
+    data[0x200:0x20c]=bytes.fromhex("48 8d 0d 39 10 00 00 48 8b 04 c1 c3")
+    data[0x410:0x416]=b"world\0"
+    struct.pack_into("<QQ",data,0x440,base+0x2000,base+0x2010)
+    struct.pack_into("<II",data,0x98+112+5*8,0x20c0,12)
+    struct.pack_into("<IIHH",data,0x4c0,0x2000,12,0xa040,0xa048)
+    path.write_bytes(data)
+    first=query("--xref=str:0x411","--native-limit=1")
+    second=query("--xref=str:0x411","--native-limit=1","--native-skip=1")
+    assert first["next_skip"]==1 and first["lines"][0]["rva"]==0x2048
+    assert second["lines"][0]["rva"]==0x1007 and "if index=1" in second["lines"][0]["text"]
+    assert not second["limited"] and not query("--xref=str:0x411","--native-skip=2")["lines"]
+    struct.pack_into("<H",data,0x4ca,0)
+    path.write_bytes(data)
+    assert not query("--xref=str:0x411")["lines"]
+
+    data=image()
+    wide="菜单入口\0".encode("utf-16le")
+    data[0x421:0x421+len(wide)]=wide
+    data[0x200:0x208]=bytes.fromhex("48 8d 05 1a 10 00 00 c3")
+    path.write_bytes(data)
+    found,refs=session("search 入口\nxref @1\n")
+    assert found["hits"][0]["at"]=="wstr:0x425"
+    assert refs["lines"][0]["rva"]==0x1000 and "string start +0x2021" in refs["lines"][0]["text"]
+    assert not query("--xref=off:425")["lines"]
+
+    # The same-sized rebuild moves the LEA during a single timestamp second.
+    # The ordinary xref cache must distinguish the native filesystem stamps.
+    path=root/"rebuilt.exe"
+    stamp=1_700_000_000_000_000_000
+    path.write_bytes(image())
+    os.utime(path,ns=(stamp,stamp+100_000_000))
+    assert query("--xref=2000")["lines"]==[{"rva":0x1005,"text":"address"}]
+    path.write_bytes(data)
+    os.utime(path,ns=(stamp,stamp+200_000_000))
+    assert query("--xref=2021")["lines"]==[{"rva":0x1000,"text":"address"}]
+
+    data[0x200:0x208]=bytes.fromhex("48 8d 05 f9 0f 00 00 c3")
+    path.write_bytes(data)
+    assert query("--explain=entry")["lines"]==[{"rva":0x1000,"text":'return "hello"'}]
+    for mutable in (False,True):
+        variant=bytearray(data)
+        if mutable: struct.pack_into("<I",variant,0x98+240+40+36,0xc0000040)
+        else: variant[0x201]=0x8b
+        path.write_bytes(variant)
+        assert "hello" not in str(query("--explain=entry"))
+
+
+if __name__=="__main__":
+    with tempfile.TemporaryDirectory() as directory:
+        check(Path(sys.argv[1]).resolve(),Path(directory))

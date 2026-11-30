@@ -57,7 +57,39 @@ struct Image {
         return static_cast<std::uint32_t>(va - pe.image_base);
     }
 
+    static std::optional<std::uint64_t> number(std::string_view value) {
+        const bool decimal = value.starts_with("dec:");
+        if (decimal) value.remove_prefix(4);
+        else if (value.starts_with("0x") || value.starts_with("0X")) value.remove_prefix(2);
+        if (value.empty()) return {};
+        std::uint64_t n;
+        const auto end = value.data() + value.size();
+        const auto r = std::from_chars(value.data(), end, n, decimal ? 10 : 16);
+        if (r.ec != std::errc{} || r.ptr != end) return {};
+        return n;
+    }
+    std::optional<std::uint32_t> export_rva(std::string_view name) const;
+    std::optional<std::uint32_t> from_offset(std::uint64_t offset) const {
+        if (offset >= bytes.size()) return {};
+        std::optional<std::uint32_t> found;
+        for (const auto &section : pe.sections) {
+            const auto length=section.vsize ? std::min(section.vsize,section.raw_size) : section.raw_size;
+            if (offset < section.raw_offset || offset-section.raw_offset >= length) continue;
+            const auto rva=section.rva+(offset-section.raw_offset);
+            if (found || rva>=pe.image_size) return {};
+            const auto mapped=at(static_cast<std::uint32_t>(rva));
+            if (mapped.empty() || mapped.data()!=bytes.data()+offset) return {};
+            found=static_cast<std::uint32_t>(rva);
+        }
+        return found;
+    }
+    const PeSection *readonly_section(std::uint32_t rva, std::size_t size, bool allow_code = false) const;
+    std::optional<std::uint32_t> string_start(std::uint32_t hit, bool wide) const;
+    std::string literal(std::uint32_t rva) const;
+
     std::optional<std::uint32_t> resolve(std::string_view value) const {
+        const auto original = value;
+        if (value.starts_with("export:")) return export_rva(value.substr(7));
         if (value == "entry")
             return pe.entry_rva;
         // Pseudo-C displays image-relative symbols that can be pasted back
@@ -78,29 +110,18 @@ struct Image {
             value.remove_prefix(1);
         else if (offset || va || explicit_rva)
             value.remove_prefix(value.find(':') + 1);
-        if (value.starts_with("0x") || value.starts_with("0X"))
-            value.remove_prefix(2);
-        std::uint64_t n = 0;
-        const auto result = std::from_chars(value.data(), value.data() + value.size(), n, 16);
-        if (result.ec != std::errc{} || result.ptr != value.data() + value.size())
-            return {};
+        const bool decimal = value.starts_with("dec:");
+        const auto parsed = number(value);
+        if (!parsed) return original.find(':') == original.npos ? export_rva(original) : std::nullopt;
+        const auto n = *parsed;
         if (va)
             return from_va(n);
         if (!offset) {
             if (n < pe.image_size)
                 return static_cast<std::uint32_t>(n);
-            return explicit_rva || symbol ? std::nullopt : from_va(n);
+            return explicit_rva || symbol || decimal ? std::nullopt : from_va(n);
         }
-        if (n >= bytes.size())
-            return {};
-        for (const auto &section : pe.sections) {
-            if (n < section.raw_offset || n - section.raw_offset >= section.raw_size)
-                continue;
-            const auto rva = section.rva + (n - section.raw_offset);
-            if (rva < pe.image_size && !at(static_cast<std::uint32_t>(rva)).empty())
-                return static_cast<std::uint32_t>(rva);
-        }
-        return {};
+        return from_offset(n);
     }
 };
 } // namespace dfa::native

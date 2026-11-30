@@ -17,10 +17,17 @@ from test_search_ranges import sparse
 from test_native_xref_oversize import scattered_ordinal, write_fixture, write_scattered
 
 
+def xref_page(raw):
+    page = json.loads(raw)
+    for line in page["lines"]:
+        assert line.pop("at") == hex(line["rva"])
+    return page
+
+
 def session(exe, sample, cache, commands, **env):
     rows = subprocess.check_output([exe, sample, "--session"], input="".join(c + "\n" for c in commands).encode(),
                                    env=dict(os.environ, DFA_CACHE=str(cache), **env), timeout=180)
-    return [json.loads(line) for line in rows.splitlines()]
+    return [xref_page(line) for line in rows.splitlines()]
 
 
 def disk_file_count(exe, root):
@@ -290,7 +297,7 @@ def above_disk_quota(exe, root):
         for attempt in range(2):
             proc.stdin.write(query)
             proc.stdin.flush()
-            assert json.loads(proc.stdout.readline()) == same
+            assert xref_page(proc.stdout.readline()) == same
             if attempt == 0:
                 assert not list(busy_cache.rglob("*.qix"))
                 lock.rmdir()
@@ -303,7 +310,7 @@ def above_disk_quota(exe, root):
             stream.truncate((256 << 20) - sum(p.stat().st_size for p in published))
         proc.stdin.write(f"xref {address(uncached):x} 1\n".encode())
         proc.stdin.flush()
-        assert json.loads(proc.stdout.readline())["lines"] == [{"rva": source(uncached), "text": "address"}]
+        assert xref_page(proc.stdout.readline())["lines"] == [{"rva": source(uncached), "text": "address"}]
         # The full in-memory index can publish a burst while answers stream.
         # A normal EOF must drain all requested regions, including duplicates.
         requested = [(j * 180001) % n for j in range(1, 131)]
@@ -311,7 +318,7 @@ def above_disk_quota(exe, root):
         proc.stdin.write("".join(f"xref {address(i):x} 1\n" for i in requested).encode())
         proc.stdin.close()
         for i in requested:
-            reply = json.loads(proc.stdout.readline())
+            reply = xref_page(proc.stdout.readline())
             assert reply["scope"] == same["scope"] and reply["lines"] == [{"rva": source(i), "text": "address"}]
         assert proc.wait(timeout=30) == 0
     stored = set()

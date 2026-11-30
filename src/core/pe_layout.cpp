@@ -59,7 +59,7 @@ PeInfo read_pe_layout(std::span<const std::uint8_t> data, PeDirectoryInfo *impor
     };
     pe.exception = dir(3);
     if (imports) *imports = dir(1);
-    if (xref) *xref = {dir(0), dir(9), dir(10), dir(12), dir(13)};
+    if (xref) *xref = {dir(0), dir(9), dir(10), dir(12), dir(13), dir(5)};
     pe.valid = true;
     return pe;
 }

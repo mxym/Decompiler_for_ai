@@ -40,7 +40,7 @@ def check(exe, mode, tmp):
     assert (
         rows[0]
         == rows[1]
-        == {"hits": [{"offset": 1024, "encoding": "ascii"}], "limited": False}
+        == {"hits": [{"offset": 1024, "encoding": "ascii", "at": "str:0x400"}], "limited": False}
     )
     assert rows[2]["hits"] == [] and "error" in rows[3]
     if mode == "on":

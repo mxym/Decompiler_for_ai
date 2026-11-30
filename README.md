@@ -16,6 +16,8 @@ asm entry 3
 xref 2040 4
 xref 2040 4 4
 search-in .rdata invalid configuration
+xref @1
+asm @1
 function-asm 1020,1840,2090 4
 guards 186a 3
 ```
@@ -24,6 +26,7 @@ guards 186a 3
 | --- | --- |
 | 函数做什么，尽量少看文本 | `--explain=RVA` |
 | 指令、寄存器或确切的操作数 | `--asm=RVA` 或 `--function-asm=RVA` |
+| 顺序看完整汇编，或核对原始字节 | `--linear-asm=起点..终点`、`--bytes=地址`。整个代码段可用 `--linear-asm=.text --native-limit=all` 导出 |
 | 函数的条件、循环和返回值 | `--decompile=RVA` |
 | 哪里引用了某个地址或数据槽 | `--xref=RVA` |
 | UTF-8、UTF-16LE 字符串及其文件偏移 | `--search=TEXT --search-index --json` |

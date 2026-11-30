@@ -1,6 +1,7 @@
 #pragma once
 
 #include "native_image.hpp"
+#include "native_switch.hpp"
 #include "dfa/native_query.hpp"
 extern "C" {
 #include "Zydis.h"
@@ -32,6 +33,7 @@ struct FunctionOp {
 struct FunctionCode {
     explicit FunctionCode(std::pmr::memory_resource *storage) : ops(storage) {}
     std::pmr::map<std::uint32_t, FunctionOp> ops;
+    std::map<std::uint32_t, SwitchTable> switches;
     std::string partial;
     std::optional<std::uint32_t> bound, resume_rva;
     bool inferred = false;

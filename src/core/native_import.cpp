@@ -54,6 +54,38 @@ std::vector<Image::ImportRange> import_ranges(const Image &image) {
 }
 } // namespace
 
+std::optional<std::uint32_t> Image::export_rva(std::string_view name) const {
+    const auto dir = xref_dirs.exports;
+    if (!dir.present || dir.size < 40 || name.empty()) return {};
+    const auto header = at(dir.rva);
+    if (header.size() < 40) return {};
+    const auto word = [&](unsigned field){ return integer<std::uint32_t>(header.data() + field); };
+    const auto count = word(24), functions = word(20);
+    const auto names = at(word(32)), ordinals = at(word(36)), addresses = at(word(28));
+    if (count > names.size()/4 || count > ordinals.size()/2 || functions > addresses.size()/4) return {};
+    // The PE name table is lexically sorted. Touch only the search path,
+    // even when opening a single export of a very large DLL.
+    const auto name_at = [&](std::uint32_t i) {
+        const auto bytes = at(integer<std::uint32_t>(names.data() + 4ull*i));
+        if (bytes.empty()) return std::string_view{};
+        const auto bound = std::min<std::size_t>(bytes.size(), 4096);
+        const auto end = static_cast<const std::uint8_t *>(std::memchr(bytes.data(), 0, bound));
+        return end ? std::string_view(reinterpret_cast<const char *>(bytes.data()), end - bytes.data()) : std::string_view{};
+    };
+    std::uint32_t lo = 0, hi = count;
+    while (lo < hi) {
+        const auto mid = lo + (hi-lo)/2;
+        if (name_at(mid) < name) lo = mid+1;
+        else hi = mid;
+    }
+    if (lo == count || name_at(lo) != name || (lo+1 < count && name_at(lo+1) == name)) return {};
+    const auto index = integer<std::uint16_t>(ordinals.data()+2ull*lo);
+    if (index >= functions) return {};
+    const auto rva = integer<std::uint32_t>(addresses.data()+4ull*index);
+    if (!rva || (rva >= dir.rva && rva-dir.rva < dir.size) || at(rva).empty()) return {};
+    return rva;
+}
+
 std::string Image::import_slot_name(std::uint32_t slot) const {
     if (!import_directory.present) return {};
     std::call_once(import_once, [&] { imports.emplace(import_ranges(*this)); });

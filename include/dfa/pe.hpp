@@ -13,7 +13,7 @@ struct PeDirectoryInfo {
     bool present = false;
     std::uint32_t rva = 0, size = 0;
 };
-struct PeXrefDirectories { PeDirectoryInfo exports, tls, load_config, iat, delay_imports; };
+struct PeXrefDirectories { PeDirectoryInfo exports, tls, load_config, iat, delay_imports, relocations; };
 struct PeInfo {
     bool valid = false, pe64 = false;
     std::uint16_t machine = 0;

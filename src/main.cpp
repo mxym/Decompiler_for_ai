@@ -16,7 +16,7 @@ struct Options {
     std::string address, from;
     std::uint32_t limit = 12, skip = 0;
     bool json = false, zh = false, compact = false, header = false, header_first = false, list = false;
-    bool extract = false, budget_set = false;
+    bool extract = false, budget_set = false, all_rows = false;
     GpuMode gpu = GpuMode::Auto;
     std::optional<std::uint32_t> zip_limit, zip_skip;
     SearchOptions search;
@@ -32,6 +32,8 @@ void help() {
         "dfa FILE --branch=ADDR | --origin=ADDR,REG [--from=ADDR]\n"
         "dfa FILE --guards=ADDR [--from=ENTRY]   Branch edges leading to an instruction\n"
         "dfa FILE --function-asm=ADDR,ADDR,...   Decode requested functions together\n"
+        "dfa FILE --linear-asm=ADDR|START..END|SECTION|all [--native-limit=all]\n"
+        "dfa FILE --bytes=ADDR|START..END        Read original bytes (off:HEX works on any file)\n"
         "dfa FILE --session[-compact]       Read MODE ADDRESS [LIMIT [SKIP [FROM]]] per line\n"
         "                                  search TEXT | search-in SECTION|START..END TEXT | search-next\n"
         "dfa FILE|DIR --search=TEXT [--search=TEXT] [--search-index] [--search-limit=N]\n"
@@ -78,6 +80,8 @@ Options parse(const std::vector<std::string> &args) {
         else if (arg == "--report-lang=zh" || arg == "--report-lang=en") o.zh = value == "zh";
         else if (arg == "--session" || arg == "--session-compact") { mode(Mode::Session, "-"); o.compact = arg == "--session-compact"; }
         else if (key == "--asm") mode(Mode::Assembly, value);
+        else if (key == "--linear-asm") mode(Mode::LinearAssembly, value);
+        else if (key == "--bytes") mode(Mode::Bytes, value);
         else if (key == "--explain") mode(Mode::Explain, value);
         else if (key == "--function-asm") mode(Mode::FunctionAssembly, value);
         else if (key == "--decompile") mode(Mode::Decompile, value);
@@ -90,6 +94,7 @@ Options parse(const std::vector<std::string> &args) {
         else if (arg == "--gpu=off") o.gpu = GpuMode::Off;
         else if (arg == "--gpu=auto") o.gpu = GpuMode::Auto;
         else if (key == "--from" && !value.empty()) o.from = value;
+        else if (key == "--native-limit" && value == "all") { o.all_rows = true; o.limit = 4096; }
         else if (key == "--native-limit") o.limit = u32(1, 4096);
         else if (key == "--native-skip") o.skip = u32(0);
         else if (arg == "--zip-list") o.list = true;
@@ -127,7 +132,10 @@ Options parse(const std::vector<std::string> &args) {
     if (!o.extract && (o.extraction.recursive || extraction_option)) throw std::invalid_argument("archive options require --extract");
     if (!o.from.empty() && o.mode != Mode::Explain && o.mode != Mode::Branch && o.mode != Mode::Origin && o.mode != Mode::Guards)
         throw std::invalid_argument("--from requires --explain, --branch, --origin or --guards");
-    if (o.skip && (o.mode == Mode::Assembly || o.mode == Mode::Branch || o.mode == Mode::Origin))
+    if (o.all_rows && (o.mode != Mode::LinearAssembly || o.address == "-"))
+        throw std::invalid_argument("--native-limit=all requires one --linear-asm selection");
+    if (o.skip && (o.mode == Mode::Assembly || o.mode == Mode::LinearAssembly || o.mode == Mode::Bytes ||
+                   o.mode == Mode::Branch || o.mode == Mode::Origin))
         throw std::invalid_argument("--native-skip requires a paged reference or function query");
     o.search.json_lines = o.json;
     o.search.gpu = o.gpu;
@@ -191,11 +199,39 @@ int run(Options o, bool json_errors) {
     if (o.mode == Mode::None) { o.mode = Mode::Explain; o.address = "entry"; }
     const bool stream = o.address == "-";
     const auto answer = visit_native_session(o.path, o.search.zip_member, o.mode, [&](const SessionLookup &lookup) {
+        if (o.all_rows) {
+            std::string cursor = o.address, scope;
+            bool first = true;
+            for (;;) {
+                const auto page = lookup({o.mode, cursor, o.limit, 0, {}});
+                if (!page.error.empty()) return page;
+                if (first) {
+                    scope = page.scope;
+                    if (o.json) std::cout << "{\"lines\":[";
+                }
+                for (const auto &line : page.lines) {
+                    if (o.json) {
+                        if (!first) std::cout << ',';
+                        write_native_line(line);
+                    } else std::cout << "+0x" << std::hex << line.rva << std::dec << "  " << line.text << '\n';
+                    first = false;
+                }
+                if (!page.limited) {
+                    if (o.json) std::cout << "],\"limited\":false,\"scope\":\"" << cli_json_escape(scope) << "\"}\n";
+                    else if (!scope.empty()) std::cout << scope << '\n';
+                    std::cout.flush();
+                }
+                if (!std::cout) throw std::runtime_error("could not write full assembly output");
+                if (!page.limited)
+                    return NativeAnswer{};
+                cursor = page.next_address;
+            }
+        }
         return stream ? read_native_addresses(lookup, o.mode, o.limit, o.skip, o.from, o.compact)
                       : lookup({o.mode, o.address, o.limit, o.skip, o.from});
     }, o.search.zip_member_bytes, o.gpu, o.search.ignore_case);
     if (!answer.error.empty()) throw std::runtime_error(answer.error);
-    if (stream) return 0;
+    if (stream || o.all_rows) return 0;
     if (o.json) write_native_json(answer, o.mode, o.limit, o.skip);
     else {
         for (const auto &item : answer.functions) {
@@ -205,10 +241,12 @@ int run(Options o, bool json_errors) {
             std::cout << (item.error.empty() ? item.scope : item.error) << '\n';
             if (item.limited) std::cout << "continue --native-skip=" << std::uint64_t(o.skip)+o.limit << '\n';
         }
+        if (!answer.byte_dump.empty()) std::cout << answer.byte_dump << '\n';
         for (const auto &line : answer.lines) std::cout << "+0x" << std::hex << line.rva << std::dec << "  " << line.text << '\n';
         if (!answer.scope.empty()) std::cout << answer.scope << '\n';
         if (answer.resume_rva) std::cout << "explain fragment --from=0x" << std::hex << *answer.resume_rva << std::dec << '\n';
-        if (answer.next_rva) std::cout << "continue --asm=0x" << std::hex << *answer.next_rva << std::dec << '\n';
+        if (!answer.next_address.empty()) std::cout << "next " << answer.next_address << '\n';
+        else if (answer.next_rva) std::cout << "continue --asm=0x" << std::hex << *answer.next_rva << std::dec << '\n';
         else if (answer.limited) std::cout << "continue --native-skip=" << std::uint64_t(o.skip) + o.limit << '\n';
     }
     return 0;

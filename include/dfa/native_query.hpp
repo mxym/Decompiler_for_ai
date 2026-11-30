@@ -11,7 +11,7 @@
 
 namespace dfa {
 enum class NativeMode { None, Assembly, References, Branch, Origin, Explain, Decompile, FunctionAssembly, Ghidra,
-                        Session, Search, SearchNext, Guards };
+                        Session, Search, SearchNext, Guards, LinearAssembly, Bytes };
 
 struct NativeLine {
     std::uint32_t rva;
@@ -25,11 +25,14 @@ struct NativeAnswer {
     bool limited = false;
     std::optional<std::uint32_t> next_rva;
     bool partial_xref = false;
-    struct Hit { std::uint64_t offset; std::string_view encoding; };
+    struct Hit { std::uint64_t offset; std::string_view encoding; bool mapped = false; };
     std::vector<Hit> hits;
+    bool native_hits = false;
     std::string requested_address;
     std::vector<NativeAnswer> functions;
     std::optional<std::uint32_t> resume_rva;
+    std::string next_address;
+    std::string byte_dump;
 };
 
 // Call the lookup sequentially inside the visitor. All addresses refer to the

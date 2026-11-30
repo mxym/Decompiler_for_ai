@@ -15,8 +15,17 @@ class ReferenceIndex {
     ~ReferenceIndex();
     NativeAnswer find(const Image &image, const std::filesystem::path &cache, std::uint32_t target, std::uint32_t limit,
                       std::uint32_t skip);
+    NativeAnswer string_uses(const Image &image, const std::filesystem::path &cache, std::uint32_t hit, bool wide,
+                             std::uint32_t limit, std::uint32_t skip);
 
   private:
+    struct RelocatedPointers {
+        std::vector<std::pair<std::uint32_t, std::uint32_t>> by_target;
+        std::vector<std::uint32_t> slots;
+        bool partial = false;
+        explicit RelocatedPointers(const Image &image);
+    };
+    std::optional<RelocatedPointers> pointers_;
     std::optional<MappedFile> stored_;
     std::span<const std::uint8_t> directory_;
     std::optional<MappedFile> stored_region_;

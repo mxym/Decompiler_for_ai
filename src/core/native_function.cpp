@@ -21,7 +21,7 @@ bool terminal(const FunctionOp &op) {
 }
 
 void discover(const Image &image, std::uint32_t start, std::optional<std::uint32_t> end, bool operands,
-              FunctionCode &code) {
+              FunctionCode &code, bool recover_switches = true) {
     code.bound = end;
     code.inferred = !end.has_value();
     const auto region = image.at(start, true);
@@ -85,7 +85,17 @@ void discover(const Image &image, std::uint32_t start, std::optional<std::uint32
                     }
                 }
             } else if (cat == ZYDIS_CATEGORY_UNCOND_BR) {
-                issue("unresolved indirect jump");
+                SwitchSequence seq{};
+                auto prev = inserted;
+                auto i = seq.size()-1;
+                seq[i] = ip;
+                while (i && prev != code.ops.begin()) seq[--i] = (--prev)->first;
+                auto table = i || !recover_switches ? std::nullopt : read_switch(image,seq,start,static_cast<std::uint32_t>(bound));
+                if (table) {
+                    code.has_targets = true;
+                    pending.insert(pending.end(),table->targets.begin(),table->targets.end());
+                    code.switches.emplace(ip,std::move(*table));
+                } else issue("unresolved indirect jump");
             }
             if (cat == ZYDIS_CATEGORY_INTERRUPT)
                 issue("interrupt transfer");
@@ -105,6 +115,13 @@ void discover(const Image &image, std::uint32_t start, std::optional<std::uint32
 void link_targets(FunctionCode &code) {
     if (!code.has_targets)
         return;
+    for (const auto &item : code.switches) {
+        const auto &table = item.second;
+        for (auto target : table.targets) {
+            const auto it=code.ops.find(target);
+            if (it!=code.ops.end()) ++it->second.incoming;
+        }
+    }
     for (auto &[ip, op] : code.ops) {
         if (!op.direct)
             continue;
@@ -1011,7 +1028,17 @@ FunctionBody plan_body(FunctionCode &code) {
             stack_run = ZYDIS_MNEMONIC_INVALID;
             continue;
         }
-        if (nops > 1) {
+        if (const auto table = (op.ins.mnemonic == ZYDIS_MNEMONIC_JMP && !op.direct) ?
+                code.switches.find(ip) : code.switches.end(); table != code.switches.end()) {
+            const auto &s = table->second;
+            std::string text="switch ("+s.selector+" at +0x"+hex_rva(s.compare)+") { ";
+            for (std::size_t i=0; i<s.targets.size(); ++i) {
+                if (i && i%8 == 0) { literal(ip,std::move(text)); text.clear(); }
+                text+=std::to_string(i)+":+0x"+hex_rva(s.targets[i])+", ";
+            }
+            literal(ip,text+"default:+0x"+hex_rva(s.otherwise)+" }");
+            meaningful=true;
+        } else if (nops > 1) {
             literal(ip, "/* " + std::to_string(nops) + " NOPs, " + std::to_string(after - ip) + " bytes */");
             meaningful = true;
         } else if (op.comparisons || op.loop_latch) {
@@ -1068,6 +1095,7 @@ FunctionBody plan_body(FunctionCode &code) {
     }
     if (!meaningful)
         body.prefer_assembly = true;
+    if (!code.switches.empty()) body.prefer_assembly = false;
     index_compact_rows(code, body);
     return body;
 }
@@ -1244,6 +1272,17 @@ NativeAnswer explain_function(const Image &image, std::uint32_t start, std::opti
     if (fresh) {
         code.fragment = fragment;
         discover(image, start, end, recent || mode != NativeMode::FunctionAssembly, code);
+        if (!code.switches.empty() && (code.partial.find("overlapping") != std::string::npos ||
+                std::any_of(code.ops.begin(),code.ops.end(),[&](const auto &item) {
+                    return item.second.direct && enters_after_switch_guard(code.switches,*item.second.direct);
+                }))) {
+            code.ops.clear();
+            code.switches.clear();
+            code.partial.clear();
+            code.resume_rva.reset();
+            code.has_targets = false;
+            discover(image, start, end, recent || mode != NativeMode::FunctionAssembly, code, false);
+        }
         link_targets(code);
     }
     if (code.ops.empty()) {
@@ -1260,19 +1299,31 @@ NativeAnswer explain_function(const Image &image, std::uint32_t start, std::opti
         scope += "; partial: " + code.partial;
     if (mode == NativeMode::FunctionAssembly)
         return assembly_page(fmt, image, code, std::move(scope), limit, skip, recent != nullptr, recent);
-    if (mode == NativeMode::Explain && code.ops.size() <= 2 && terminal(code.ops.rbegin()->second))
+    std::string literal;
+    if (!fragment && code.ops.size() == 2 && code.partial.empty()) {
+        const auto &op = code.ops.begin()->second;
+        const auto &[last, ret] = *code.ops.rbegin();
+        if (start + op.ins.length == last && ret.ins.mnemonic == ZYDIS_MNEMONIC_RET &&
+            op.ins.mnemonic == ZYDIS_MNEMONIC_LEA && op.ops[0].type == ZYDIS_OPERAND_TYPE_REGISTER &&
+            op.ops[0].reg.value == ZYDIS_REGISTER_RAX && op.ops[1].type == ZYDIS_OPERAND_TYPE_MEMORY &&
+            op.ops[1].mem.base == ZYDIS_REGISTER_RIP) {
+            const auto address = std::int64_t(last) + op.ops[1].mem.disp.value;
+            if (address >= 0 && address < image.pe.image_size) literal = image.literal(static_cast<std::uint32_t>(address));
+        }
+    }
+    if (literal.empty() && mode == NativeMode::Explain && code.ops.size() <= 2 && terminal(code.ops.rbegin()->second))
         return assembly_page(fmt, image, code, std::move(scope), limit, skip, true, recent, true);
 
     std::optional<std::string> local_leaf;
     auto &leaf = recent ? recent->leaf : local_leaf;
     if (!fragment && (!recent || !recent->checked_leaf)) {
-        leaf = leaf_return(code, start);
+        leaf = literal.empty() ? leaf_return(code, start) : std::optional{literal};
         if (recent)
             recent->checked_leaf = true;
     }
     if (leaf) {
         const std::string expression = "return " + *leaf + (mode == NativeMode::Explain ? "" : ";");
-        if (mode == NativeMode::Explain) {
+        if (mode == NativeMode::Explain && literal.empty()) {
             const auto cost = estimate(expression);
             if (cost >= 2 * code.ops.size() + 4) {
                 // Leaf evaluation is bounded at 64 instructions. Resolve close

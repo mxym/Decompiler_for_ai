@@ -15,6 +15,7 @@ template<class T> inline T load_word(const std::uint8_t *p) {
 // Loader-written slots can initially contain addresses inside this same image.
 class FilePointers {
     const Image &image;
+    bool executable_target;
     struct Range { std::uint32_t begin; std::uint64_t end; };
     std::vector<Range> loader_slots;
     bool checked_imports = false, valid_imports = false;
@@ -70,7 +71,7 @@ class FilePointers {
         const auto bytes = image.at(slot);
         if (bytes.size() < 8) return {};
         const auto target = image.from_va(load_word<std::uint64_t>(bytes.data()));
-        if (!target || !*target || image.at(*target, true).empty()) return {};
+        if (!target || !*target || image.at(*target, executable_target).empty()) return {};
         if (!checked_imports) {
             valid_imports = collect_loader_slots();
             checked_imports = true;
@@ -83,7 +84,7 @@ class FilePointers {
     }
 
 public:
-    explicit FilePointers(const Image &input) : image(input) {}
+    explicit FilePointers(const Image &input, bool code_only = true) : image(input), executable_target(code_only) {}
     std::optional<std::uint32_t> get(std::uint32_t slot) {
         if (slot != last_slot) {
             last_slot = slot;

@@ -63,6 +63,11 @@ std::filesystem::path cache_path(const std::filesystem::path &path, std::size_t 
         return {};
     std::string stamp;
 #ifdef _WIN32
+#ifdef __MINGW32__
+    // MinGW's last_write_time can discard subsecond NTFS writes. The
+    // existing Win32 timestamp path preserves them without reading the file.
+    if (mode == CacheStamp::Basic) mode = CacheStamp::Precise;
+#endif
     // Some standard libraries round last_write_time to whole seconds.
     // New cache namespaces keep the full filesystem timestamp.
     if (mode==CacheStamp::FileIdentity) {

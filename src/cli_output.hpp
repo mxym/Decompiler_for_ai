@@ -61,6 +61,12 @@ inline void write_zip_list(const dfa::ZipDirectoryPage &page, bool json, bool ch
         std::cout << (chinese ? "下一页  " : "Next page  ") << "--zip-list --zip-skip=" << *page.next_skip << '\n';
 }
 
+inline void write_native_line(const dfa::NativeLine &line, bool address = false) {
+    std::cout << "{\"rva\":" << line.rva;
+    if (address) std::cout << ",\"at\":\"0x" << std::hex << line.rva << std::dec << '"';
+    std::cout << ",\"text\":\"" << cli_json_escape(line.text) << "\"}";
+}
+
 inline void write_native_json(const dfa::NativeAnswer &answer, dfa::NativeMode mode, std::uint32_t limit,
                        std::uint32_t skip, bool mixed=false, std::string *prior_scope=nullptr, bool newline=true) {
     const char *end = newline ? "}\n" : "}";
@@ -82,13 +88,23 @@ inline void write_native_json(const dfa::NativeAnswer &answer, dfa::NativeMode m
         std::cout << ']' << end;
         return;
     }
+    if (mode == dfa::NativeMode::Bytes) {
+        std::cout << "{\"bytes\":\"" << answer.byte_dump << '"';
+        if (!answer.next_address.empty()) std::cout << ",\"next_address\":\"" << answer.next_address << '"';
+        std::cout << end;
+        return;
+    }
     if (mode == dfa::NativeMode::Search || mode == dfa::NativeMode::SearchNext) {
         std::cout << "{\"hits\":[";
         for (std::size_t i = 0; i < answer.hits.size(); ++i) {
             if (i)
                 std::cout << ',';
-            std::cout << "{\"offset\":" << answer.hits[i].offset << ",\"encoding\":\"" << answer.hits[i].encoding
-                      << "\"}";
+            const auto &hit = answer.hits[i];
+            std::cout << "{\"offset\":" << hit.offset << ",\"encoding\":\"" << hit.encoding << '"';
+            if (answer.native_hits && !prior_scope)
+                std::cout << ",\"at\":\"" << (!hit.mapped ? "off:0x" : hit.encoding == "utf16le" ? "wstr:0x" : "str:0x")
+                          << std::hex << hit.offset << std::dec << '"';
+            std::cout << '}';
         }
         std::cout << "],\"limited\":" << (answer.limited ? "true" : "false") << end;
         return;
@@ -98,12 +114,14 @@ inline void write_native_json(const dfa::NativeAnswer &answer, dfa::NativeMode m
         const auto &line = answer.lines[i];
         if (i)
             std::cout << ',';
-        std::cout << "{\"rva\":" << line.rva << ",\"text\":\"" << cli_json_escape(line.text) << "\"}";
+        write_native_line(line, mixed && !prior_scope && (mode == dfa::NativeMode::References || mode == dfa::NativeMode::Guards));
     }
     std::cout << "],\"limited\":" << (answer.limited ? "true" : "false");
     if (mode == dfa::NativeMode::References)
         std::cout << ",\"coverage\":\"" << (answer.partial_xref ? "partial" : "reachable_only") << "\"";
-    if (answer.next_rva) {
+    if (!answer.next_address.empty())
+        std::cout << ",\"next_address\":\"" << answer.next_address << '"';
+    else if (answer.next_rva) {
         std::cout << ",\"next_rva\":" << *answer.next_rva;
         if (mixed)
             std::cout << ",\"next_address\":\"0x" << std::hex << *answer.next_rva << std::dec << "\"";
@@ -158,7 +176,8 @@ inline bool parse_session_row(std::string_view row, dfa::NativeRequest &request)
     }
     if (n < 2) return false;
     static constexpr std::pair<std::string_view,M> modes[] = {
-        {"asm",M::Assembly},{"function-asm",M::FunctionAssembly},{"xref",M::References},{"decompile",M::Decompile},
+        {"asm",M::Assembly},{"linear-asm",M::LinearAssembly},{"bytes",M::Bytes},
+        {"function-asm",M::FunctionAssembly},{"xref",M::References},{"decompile",M::Decompile},
         {"explain",M::Explain},{"origin",M::Origin},{"branch",M::Branch},{"guards",M::Guards}};
     auto it = std::find_if(std::begin(modes),std::end(modes),[&](auto item){return item.first == fields[0];});
     if (it == std::end(modes)) return false;
@@ -170,7 +189,8 @@ inline bool parse_session_row(std::string_view row, dfa::NativeRequest &request)
     };
     if (n >= 3 && (!number(fields[2],request.limit) || !request.limit || request.limit > 4096)) return false;
     if (n >= 4 && !number(fields[3],request.skip)) return false;
-    if (request.skip && (request.mode == M::Assembly || request.mode == M::Origin || request.mode == M::Branch)) return false;
+    if (request.skip && (request.mode == M::Assembly || request.mode == M::LinearAssembly || request.mode == M::Bytes ||
+                         request.mode == M::Origin || request.mode == M::Branch)) return false;
     if (n == 5) {
         if (request.mode != M::Explain && request.mode != M::Branch && request.mode != M::Origin && request.mode != M::Guards) return false;
         request.from = fields[4];
@@ -178,9 +198,81 @@ inline bool parse_session_row(std::string_view row, dfa::NativeRequest &request)
     return true;
 }
 
+struct SessionAddresses {
+    struct Address { std::uint64_t n; std::string_view prefix; };
+    std::vector<Address> rows;
+    bool offsets = false;
+    struct Page { std::vector<std::uint64_t> numbers; bool offsets = false; };
+    std::array<Page,8> recent;
+    std::size_t next_page = 0;
+
+    void remember(const dfa::NativeAnswer &answer, dfa::NativeMode mode) {
+        rows.clear();
+        offsets = mode == dfa::NativeMode::Search || mode == dfa::NativeMode::SearchNext;
+        for (const auto &hit : answer.hits)
+            rows.push_back({hit.offset, !hit.mapped ? "off:" : hit.encoding == "utf16le" ? "wstr:" : "str:"});
+        for (const auto &line : answer.lines) rows.push_back({line.rva, {}});
+        if (!rows.empty() && (offsets || mode == dfa::NativeMode::References || mode == dfa::NativeMode::Guards)) {
+            auto &page=recent[next_page++ % recent.size()];
+            page.numbers.clear();
+            page.offsets=offsets;
+            for (const auto &row : rows) page.numbers.push_back(row.n);
+            if (!std::is_sorted(page.numbers.begin(),page.numbers.end()))
+                std::sort(page.numbers.begin(),page.numbers.end());
+        }
+    }
+
+    std::string expand(std::string_view input, dfa::NativeMode mode, std::string &storage, std::string_view &out) const {
+        // A row reference occupies an entire address token, including the
+        // endpoints of a range or elements of a comma-separated function list.
+        while (!input.empty()) {
+            const auto comma=input.find(','), range=input.find("..");
+            const auto end=std::min(comma,range);
+            const auto token=input.substr(0,end);
+            if (token.starts_with('@') && token.size()>1 && token[1]>='0' && token[1]<='9') {
+                unsigned i;
+                const auto r=std::from_chars(token.data()+1,token.data()+token.size(),i);
+                if (r.ec!=std::errc{} || r.ptr!=token.data()+token.size() || !i || i>rows.size())
+                    return "row reference outside the previous result";
+                const auto &address=rows[i-1];
+                storage+=offsets && mode!=dfa::NativeMode::References ? "off:" : address.prefix;
+                storage+="0x";
+                char hex[16];
+                storage.append(hex,std::to_chars(hex,hex+sizeof(hex),address.n,16).ptr);
+            } else storage+=token;
+            if (end==input.npos) break;
+            const auto length=end==comma ? 1u : 2u;
+            storage+=input.substr(end,length);
+            input.remove_prefix(end+length);
+        }
+        out=storage;
+        return {};
+    }
+    std::string ambiguity(std::string_view input) const {
+        auto token=input.substr(0,input.find_first_of(",."));
+        const bool offset=token.starts_with("off:");
+        if (offset) token.remove_prefix(4);
+        if (token.size()<2 || token.front()<'1' || token.front()>'9') return {};
+        std::uint64_t decimal;
+        const auto r=std::from_chars(token.data(),token.data()+token.size(),decimal,10);
+        if (r.ec!=std::errc{} || r.ptr!=token.data()+token.size()) return {};
+        bool file=offsets;
+        if ((offset && !offsets) || std::none_of(rows.begin(),rows.end(),[&](const Address &a){return a.n==decimal;})) {
+            const auto page=std::find_if(recent.begin(), recent.end(), [&](const Page &p) {
+                return (!offset || p.offsets) && std::binary_search(p.numbers.begin(),p.numbers.end(),decimal);
+            });
+            if (page==recent.end()) return {};
+            file=page->offsets;
+        }
+        return "ambiguous address: previous JSON "+std::string(file ? "off:dec:" : "dec:")+std::string(token)+
+               " or hexadecimal "+(offset ? "off:0x" : "0x")+std::string(token);
+    }
+};
+
 inline dfa::NativeAnswer read_native_addresses(const dfa::SessionLookup &lookup, dfa::NativeMode mode, std::uint32_t limit,
                                          std::uint32_t skip, std::string_view from, bool compact) {
     std::string prior_scope;
+    SessionAddresses previous;
     // A full address list or a literal search term still has a bounded input size.
     char row[65537];
     while (std::cout) {
@@ -193,8 +285,18 @@ inline dfa::NativeAnswer read_native_addresses(const dfa::SessionLookup &lookup,
             request.location = std::string_view(row, size);
             if (mode == dfa::NativeMode::Session && !parse_session_row(request.location, request))
                 result.error = "expected MODE ADDRESS [LIMIT [SKIP [FROM]]]";
-            else
-                result = lookup(request);
+            else {
+                std::string location, origin;
+                if (mode == dfa::NativeMode::Session &&
+                    request.mode != dfa::NativeMode::Search && request.mode != dfa::NativeMode::SearchNext) {
+                    if (request.location.find('@')!=request.location.npos)
+                        result.error=previous.expand(request.location,request.mode,location,request.location);
+                    else result.error=previous.ambiguity(request.location);
+                    if (result.error.empty() && request.from.starts_with('@'))
+                        result.error=previous.expand(request.from,dfa::NativeMode::Assembly,origin,request.from);
+                }
+                if (result.error.empty()) result = lookup(request);
+            }
         } else if (std::cin.bad()) {
             result.error = "could not read native query input";
             return result;
@@ -206,6 +308,7 @@ inline dfa::NativeAnswer read_native_addresses(const dfa::SessionLookup &lookup,
             result.error = "address line too long";
         }
         write_native_json(result, request.mode, request.limit, request.skip, mode==dfa::NativeMode::Session, compact ? &prior_scope : nullptr);
+        if (mode == dfa::NativeMode::Session && result.error.empty()) previous.remember(result,request.mode);
         std::cout.flush();
     }
     return {};

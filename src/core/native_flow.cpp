@@ -192,6 +192,7 @@ public:
 struct Code {
     std::vector<Op> ops;
     std::vector<std::uint32_t> labels;
+    std::map<std::uint32_t, SwitchTable> switches;
     std::string partial;
 };
 std::span<const std::uint8_t> extent(const Image &image, FlowRange r, unsigned inferred_limit) {
@@ -200,7 +201,7 @@ std::span<const std::uint8_t> extent(const Image &image, FlowRange r, unsigned i
     return bytes.first(std::min<std::size_t>(bytes.size(), count));
 }
 Code discover(const Image &image, FlowRange r, std::span<const std::uint8_t> bytes, std::span<const std::uint8_t> hints,
-              std::size_t budget, bool contiguous) {
+              std::size_t budget, bool contiguous, bool recover_switches = true) {
     Code code;
     if (bytes.empty())
         return code;
@@ -249,8 +250,22 @@ Code discover(const Image &image, FlowRange r, std::span<const std::uint8_t> byt
                 code.labels.push_back(op.target);
                 if (op.flow != Flow::Call && (r.end || at || op.flow != Flow::Jump))
                     todo.push_back(op.target - r.start);
-            } else if (op.flow == Flow::IndirectJump)
-                issue("unresolved indirect jump");
+            } else if (op.flow == Flow::IndirectJump) {
+                SwitchSequence seq;
+                std::optional<SwitchTable> table;
+                if (recover_switches && code.ops.size() >= seq.size()) {
+                    const auto first = code.ops.size()-seq.size();
+                    for (std::size_t i=0; i<seq.size(); ++i) seq[i] = code.ops[first+i].ip;
+                    table=read_switch(image,seq,r.start,r.start+static_cast<std::uint32_t>(bytes.size()));
+                }
+                if (table) {
+                    for (auto target : table->targets) {
+                        code.labels.push_back(target);
+                        todo.push_back(target-r.start);
+                    }
+                    code.switches.emplace(op.ip,std::move(*table));
+                } else issue("unresolved indirect jump");
+            }
             if (op.interrupt)
                 issue("interrupt transfer");
             if (op.stops())
@@ -262,6 +277,11 @@ Code discover(const Image &image, FlowRange r, std::span<const std::uint8_t> byt
     }
     if (!ordered)
         std::sort(code.ops.begin(), code.ops.end(), [](auto a, auto b) { return a.ip < b.ip; });
+    if (!code.switches.empty() && (code.partial.find("overlapping") != std::string::npos ||
+            std::any_of(code.ops.begin(),code.ops.end(),[&](const Op &op) {
+                return op.target!=missing && enters_after_switch_guard(code.switches,op.target);
+            })))
+        return discover(image,r,bytes,hints,budget,contiguous,false);
     std::sort(code.labels.begin(), code.labels.end());
     code.labels.erase(std::unique(code.labels.begin(), code.labels.end()), code.labels.end());
     return code;
@@ -361,10 +381,22 @@ struct Graph {
             if (op.flow == Flow::Conditional)
                 branches.push_back({owner[b.last], b.taken, b.fall, 0});
         }
+        std::vector<std::pair<unsigned,unsigned>> switch_edges;
+        for (const auto &[ip,table] : code.switches) {
+            const auto source=block_at(ip);
+            for (auto address : table.targets) {
+                const auto target=block_at(address);
+                if (target!=missing) switch_edges.emplace_back(source,target);
+            }
+        }
+        std::sort(switch_edges.begin(),switch_edges.end());
+        switch_edges.erase(std::unique(switch_edges.begin(),switch_edges.end()),switch_edges.end());
+        for (const auto &edge : switch_edges) ++offsets[edge.second+1];
         for (std::size_t i = 1; i < offsets.size(); ++i)
             offsets[i] += offsets[i - 1];
         parents.resize(offsets.back());
         auto cursors = offsets;
+        for (const auto &[source,target] : switch_edges) parents[cursors[target]++]=source;
         for (unsigned i = 0; i < blocks.size(); ++i) {
             const auto &b = blocks[i];
             if (b.taken != missing)
@@ -491,6 +523,7 @@ struct FlowSession::State {
     std::optional<FlowRange> range;
     std::optional<Graph> graph;
     State(const Image &i, GpuMode m) : image(i), mode(m) {}
+    Graph &graph_for(FlowRange selected);
     void hints(gpu::Device &device, std::vector<std::uint8_t> &bytes, std::vector<std::uint8_t> &out) {
         if (!bytes.empty() && !predecoder.run(device, bytes, out) && mode == GpuMode::On)
             throw std::runtime_error("GPU instruction decoding failed");
@@ -614,9 +647,9 @@ NativeAnswer FlowSession::assembly_batch(const std::vector<BatchFunction> &funct
         previous.get();
     return out;
 }
-NativeAnswer FlowSession::guards(FlowRange range, std::uint32_t target, unsigned limit, unsigned skip) {
-    auto &s = *state;
-    NativeAnswer out;
+Graph &FlowSession::State::graph_for(FlowRange selected) {
+    auto &s = *this;
+    const auto range = selected;
     if (!s.graph || s.range != range) {
         auto bytes = extent(s.image, range, 16u << 20);
         std::vector<std::uint8_t> input;
@@ -631,7 +664,49 @@ NativeAnswer FlowSession::guards(FlowRange range, std::uint32_t target, unsigned
         s.graph.emplace(discover(s.image, range, bytes, hints, 1u << 20, contiguous));
         s.range = range;
     }
-    auto &g = *s.graph;
+    return *s.graph;
+}
+
+NativeAnswer FlowSession::local(FlowRange range, std::uint32_t target, NativeMode mode,
+                                std::string_view reg, unsigned limit, bool function_entry) {
+    auto &g=state->graph_for(range);
+    auto block=g.block_at(target);
+    if (block==missing) {
+        NativeAnswer out;
+        out.scope="target not reached at an instruction boundary";
+        return out;
+    }
+    const auto &ops=g.code.ops;
+    const auto &b=g.blocks[block];
+    auto pos=static_cast<unsigned>(std::lower_bound(ops.begin()+b.first,ops.begin()+b.last+1,target,
+        [](const Op &op,std::uint32_t ip){return op.ip<ip;})-ops.begin());
+    std::array<std::uint32_t,128> history;
+    auto begin=history.size();
+    bool reached=false, join=false;
+    // A join or a back edge ends the proof. Exclude the use itself.
+    while (true) {
+        const auto first=g.blocks[block].first;
+        while (pos>first && begin) history[--begin]=ops[--pos].ip;
+        if (!begin || pos!=first) break;
+        if (ops[first].ip==range.start && g.offsets[block]==g.offsets[block+1]) { reached=true; break; }
+        join=g.offsets[block+1]-g.offsets[block]>1;
+        if (mode==NativeMode::Branch || !g.code.partial.empty() || g.offsets[block+1]-g.offsets[block]!=1) break;
+        const auto parent=g.parents[g.offsets[block]];
+        if (g.blocks[parent].last>=first) break;
+        block=parent;
+        pos=g.blocks[parent].last+1;
+    }
+    auto result=local_query(state->image,mode,range.start,target,reg,limit,
+                            std::span(history).subspan(begin),function_entry && reached);
+    if (join && result.scope.find("unresolved")!=std::string::npos) result.scope+=" at control-flow join";
+    if (!g.code.partial.empty()) result.scope+="; partial: "+g.code.partial;
+    return result;
+}
+
+NativeAnswer FlowSession::guards(FlowRange range, std::uint32_t target, unsigned limit, unsigned skip) {
+    auto &s = *state;
+    NativeAnswer out;
+    auto &g = s.graph_for(range);
     const auto dest = g.block_at(target);
     out.scope = "known intrafunction paths to +0x" + hex_rva(target);
     if (!range.end)

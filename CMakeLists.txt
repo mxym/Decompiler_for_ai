@@ -38,6 +38,7 @@ add_library(dfa_core STATIC
     src/core/mapped_file.cpp
     src/core/native_cache.cpp
     src/core/native_decompile.cpp
+    src/core/native_data.cpp
     src/core/native_function.cpp
     src/core/native_import.cpp
     src/core/native_leaf.cpp
@@ -45,6 +46,8 @@ add_library(dfa_core STATIC
     src/core/native_member.cpp
     src/core/native_query.cpp
     src/core/native_refs.cpp
+    src/core/native_string_refs.cpp
+    src/core/native_switch.cpp
     src/core/native_xref_index.cpp
     src/core/native_xref_replay.cpp
     src/core/native_xref_sources.cpp
@@ -114,7 +117,7 @@ if(BUILD_TESTING AND CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
     endif()
     find_package(Python3 3.10 QUIET COMPONENTS Interpreter)
     if(Python3_Interpreter_FOUND)
-        foreach(suite native_query search_ranges zip_list standalone)
+        foreach(suite native_query evidence_views search_ranges zip_list standalone)
             add_test(NAME ${suite} COMMAND "${Python3_EXECUTABLE}" -B -X utf8
                      "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_${suite}.py" $<TARGET_FILE:dfa>)
         endforeach()

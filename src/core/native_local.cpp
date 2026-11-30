@@ -82,7 +82,8 @@ std::string_view predicate(ZydisMnemonic m) {
 } // namespace
 
 NativeAnswer local_query(const Image &image, NativeMode mode, std::uint32_t begin, std::uint32_t use,
-                         std::string_view reg, std::uint32_t limit) {
+                         std::string_view reg, std::uint32_t limit,
+                         std::optional<std::span<const std::uint32_t>> path, bool reaches_entry) {
     NativeAnswer out;
     static const Decoder decoder;
     Instruction current;
@@ -104,6 +105,12 @@ NativeAnswer local_query(const Image &image, NativeMode mode, std::uint32_t begi
     std::array<std::uint32_t, 128> history;
     unsigned seen = 0;
     auto ip = begin;
+    if (path) {
+        const auto tail=path->last(std::min(path->size(),history.size()));
+        std::copy(tail.begin(),tail.end(),history.begin());
+        seen=static_cast<unsigned>(tail.size());
+        ip=use;
+    }
     while (ip < use && use - begin <= 65536) {
         auto bytes = image.at(ip, true);
         const auto step = bytes.size() >= 15 ? xref::common_step(bytes.first<15>()) : xref::Step{};
@@ -172,13 +179,27 @@ NativeAnswer local_query(const Image &image, NativeMode mode, std::uint32_t begi
         }
         return out;
     }
-    out.scope = "local fall-through definitions only";
+    out.scope = path ? "known predecessor path" : "local fall-through definitions only";
     for (unsigned nback = 0; nback < std::min<std::size_t>(seen, history.size()); ++nback) {
         const auto previous = history[(seen - 1 - nback) % history.size()];
         Instruction item;
         if (!decoder.read(image, previous, item))
             break;
         const auto parent = ZydisRegisterGetLargestEnclosing(ZYDIS_MACHINE_MODE_LONG_64, wanted);
+        if (item.ins.meta.category == ZYDIS_CATEGORY_CALL) {
+            if (parent == ZYDIS_REGISTER_RBX || parent == ZYDIS_REGISTER_RBP || parent == ZYDIS_REGISTER_RDI ||
+                parent == ZYDIS_REGISTER_RSI || (parent >= ZYDIS_REGISTER_R12 && parent <= ZYDIS_REGISTER_R15)) continue;
+            if (parent == ZYDIS_REGISTER_RAX) {
+                if (out.lines.size() == limit) out.limited=true;
+                else out.lines.push_back({previous,decoder.format(item,image.pe.image_base+previous)+" (Win64 return register)"});
+            } else out.scope += "; volatile register across call, earlier source unresolved";
+            return out;
+        }
+        if (item.ins.meta.category == ZYDIS_CATEGORY_SYSCALL || item.ins.meta.category == ZYDIS_CATEGORY_SYSRET ||
+            item.ins.meta.category == ZYDIS_CATEGORY_INTERRUPT || item.ins.meta.category == ZYDIS_CATEGORY_SYSTEM) {
+            out.scope += "; opaque transfer, earlier source unresolved";
+            return out;
+        }
         for (unsigned n = 0; n < item.ins.operand_count; ++n) {
             const auto &op = item.op[n];
             if (op.type != ZYDIS_OPERAND_TYPE_REGISTER || !(op.actions & ZYDIS_OPERAND_ACTION_MASK_WRITE) ||
@@ -202,6 +223,18 @@ NativeAnswer local_query(const Image &image, NativeMode mode, std::uint32_t begi
                 wanted = item.op[1].reg.value;
                 break;
             }
+            return out;
+        }
+    }
+    if (reaches_entry) {
+        const auto root=ZydisRegisterGetLargestEnclosing(ZYDIS_MACHINE_MODE_LONG_64,wanted);
+        constexpr std::array args{ZYDIS_REGISTER_RCX, ZYDIS_REGISTER_RDX, ZYDIS_REGISTER_R8, ZYDIS_REGISTER_R9};
+        const auto it=std::find(args.begin(),args.end(),root);
+        if (it!=args.end()) {
+            const auto text="entry "+std::string(ZydisRegisterGetString(wanted))+" (Win64 arg"+
+                            std::to_string(it-args.begin()+1)+")";
+            if (out.lines.empty()) out.lines.push_back({begin,text});
+            else out.lines.back().text += " ; "+text;
             return out;
         }
     }
