@@ -627,6 +627,77 @@ def check(exe, root):
             assert (note in answer["scope"])==(flags!=0 and handler==0x1010),answer
         assert note not in batch["functions"][-1]["answer"]["scope"]
 
+    # Two stripped GNU functions share a personality. A typed call-site table
+    # corroborates the other function's cleanup-only table, in either row order.
+    for typed_first in (False,True):
+        sample=image()
+        struct.pack_into("<II",sample,0x98+136,0x2020,24)
+        starts=[0x1000,0x1020]
+        typed,cleanup=starts if typed_first else starts[::-1]
+        for i,start in enumerate(starts):
+            text=0x200+start-0x1000
+            sample[text:text+6]=bytes.fromhex("e8 00 00 00 00 c3")
+            struct.pack_into("<i",sample,text+1,0x1060-start-5)
+            sample[text+16:text+24]=bytes.fromhex("48 89 c1 e9 00 00 00 00")
+            struct.pack_into("<i",sample,text+20,0x1040-start-24)
+            unwind=0x2060+32*i
+            struct.pack_into("<III",sample,0x420+i*12,start,start+0x20,unwind)
+            off=0x400+unwind-0x2000
+            struct.pack_into("<II",sample,off,9,0x1070)
+            record=bytes.fromhex("ff 9b 0c 01 04 00 05 10 01 01 00 00 00 00 00") if start==typed else bytes.fromhex("ff ff 01 04 00 05 10 00")
+            sample[off+8:off+8+len(record)]=record
+        sample[0x240:0x246]=bytes.fromhex("b8 2a 00 00 00 c3")
+        sample[0x260]=sample[0x270]=sample[0x271]=0xc3
+        path.write_bytes(sample)
+        items,body,other,refs=session(f"handlers {typed:x}\nexplain @1\nhandlers {cleanup:x}\nxref 1040\n")
+        assert "personality unverified" in items["scope"] and items["lines"][0]["rva"]==typed+16
+        assert "catch (...)" in items["lines"][0]["text"] and "jumps +0x1040" in items["lines"][0]["text"]
+        assert body["lines"][0]["rva"]==typed+16 and "fragment" in body["scope"]
+        assert "cleanup" in other["lines"][0]["text"] and other["lines"][0]["rva"]==cleanup+16
+        assert [l["rva"] for l in refs["lines"]]==[0x1013,0x1033],refs
+        # Identical nearby records belonging to another personality prove nothing.
+        clean_raw=0x460+32*starts.index(cleanup)
+        struct.pack_into("<I",sample,clean_raw+4,0x1071)
+        path.write_bytes(sample)
+        assert not query(f"--handlers={cleanup:x}")["lines"]
+        type_raw=0x460+32*starts.index(typed)
+        sample[type_raw+8+8]=0x7f  # action offset outside the typed table
+        path.write_bytes(sample)
+        assert not query(f"--handlers={typed:x}")["lines"]
+
+    # FH4 compressed records distinguish objects that use the same destructor.
+    sample=image()
+    struct.pack_into("<II",sample,0x98+136,0x2020,12)
+    struct.pack_into("<III",sample,0x420,0x1000,0x1020,0x2060)
+    struct.pack_into("<III",sample,0x460,9,0x1070,0x20b0)
+    for pos in (0x240,0x250,0x270): sample[pos]=0xc3
+    struct.pack_into("<BIII",sample,0x4b0,0x18,0x20e8,0x20c0,0x20d0)
+    struct.pack_into("<4BI",sample,0x4c0,2,0,0,2,0x20d8)
+    sample[0x4d0:0x4d5]=bytes([4,0,2,10,0])
+    struct.pack_into("<BBIB",sample,0x4d8,2,0x10,0x1040,12)
+    struct.pack_into("<BBIBBIB",sample,0x4e8,4,10,0x1050,0x30,12,0x1050,0x60)
+    path.write_bytes(sample)
+    first,second,look=session("handlers entry 2\nnext\nasm @1 1\n")
+    assert [l["rva"] for l in first["lines"]]==[0x1040,0x1050] and first["next_skip"]==2,first
+    assert "continues +0x1006" in first["lines"][0]["text"] and "frame+0x18" in first["lines"][1]["text"]
+    assert second["lines"][0]["text"]=="cleanup object pointer at frame+0x30" and look["lines"][0]["rva"]==0x1050
+    sample[0x4de]=0x7e  # continuation outside its corroborating private owner
+    path.write_bytes(sample)
+    assert "unresolved" in query("--handlers=entry")["scope"]
+
+    # FH3 uses a fixed-width try/handler table and can have a direct cleanup.
+    struct.pack_into("<I",sample,0x468,0x2080)
+    struct.pack_into("<7I",sample,0x480,0x19930522,1,0x20f0,1,0x20a4,0,0)
+    struct.pack_into("<5I",sample,0x4a4,0,0,1,1,0x20c4)
+    struct.pack_into("<5I",sample,0x4c4,0,0,0,0x1040,0)
+    struct.pack_into("<II",sample,0x4f0,0xffffffff,0x1050)
+    path.write_bytes(sample)
+    handlers=query("--handlers=entry")
+    assert handlers["scope"]=="MSVC FH3" and [l["rva"] for l in handlers["lines"]]==[0x1040,0x1050]
+    struct.pack_into("<I",sample,0x4c4+12,0x2020)
+    path.write_bytes(sample)
+    assert not query("--handlers=entry")["lines"]
+
     # An implicit index bound covers every case without a default edge. A
     # partial-register AND leaves the rest of the address index unconstrained.
     data=image()

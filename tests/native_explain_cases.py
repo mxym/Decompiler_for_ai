@@ -28,8 +28,7 @@ def check_explain_cases(exe, directory, program):
         "leaf": "89 c8 83 c0 01 c3",
     }
     bodies = [bytes.fromhex(text) for text in samples.values()]
-    # Reach a modeled interrupt before the first budget, and exceed the
-    # budget twice. Each reported resume point must advance to actual bytes.
+    # Reach a modeled interrupt and span three rich-decoding windows.
     huge = bytes.fromhex("cd 2e") + b"\x90" * 8200 + bytes.fromhex("89 11 c3")
     image, starts = program([*bodies, huge])
     path = directory / "explain bodies.exe"
@@ -83,18 +82,20 @@ def check_explain_cases(exe, directory, program):
     labels = session([f"asm {where:x} 1", f"asm L{where:x}: 1", f"asm L{where:x} 1"])
     assert labels[0] == labels[1] == labels[2]
     a = query(huge_addr, "--native-limit=1")
-    assert "interrupt transfer" in a["scope"] and "4096-instruction budget" in a["scope"]
-    assert a["next_skip"] == 1 and int(a["resume_from"], 16) == huge_addr + 4097
+    assert "interrupt transfer" in a["scope"] and "budget" not in a["scope"]
+    assert a["next_skip"] == 1 and "resume_from" not in a
     page = query(huge_addr, "--native-limit=1", "--native-skip=1")
-    assert "4095 NOPs" in content(page) and page["resume_from"] == a["resume_from"]
-    b = query(huge_addr, "--from=" + a["resume_from"])
+    assert "4095 NOPs" in content(page) and page["next_skip"] == 2
+    assert "[rcx]=edx" in content(query(huge_addr))
+    resume = f"0x{huge_addr+4097:x}"
+    b = query(huge_addr, "--from=" + resume)
     assert int(b["resume_from"], 16) == huge_addr + 8193 and "4096 NOPs" in content(b)
     c = query(huge_addr, "--from=" + b["resume_from"])
     assert "fragment" in c["scope"] and "resume_from" not in c and "[rcx]=edx" in content(c)
     leaf = addr["leaf"]
     fragment = query(leaf, f"--from={leaf + 2:x}")
     assert "fragment" in fragment["scope"] and "arg1" not in content(fragment)
-    commands = [f"explain {huge_addr:x} 1", f"explain {huge_addr:x} 12 0 {a['resume_from']}",
+    commands = [f"explain {huge_addr:x} 1", f"explain {huge_addr:x} 12 0 {resume}",
                 f"decompile {leaf:x}", f"explain {leaf:x} 12 0 {leaf + 2:x}", f"explain {leaf:x}",
                 f"explain {huge_addr:x} 12 0 {b['resume_from']}", f"explain {huge_addr:x} 1"]
     assert session(commands) == [a, b, forced[-1], fragment, query(leaf), c, a]
@@ -102,17 +103,38 @@ def check_explain_cases(exe, directory, program):
         failure, = session([f"explain {leaf:x} 1 0 {bad:x}"])
         assert "error" in failure, failure
 
-    # The second arm is still addressable when the instruction budget cuts
-    # the first one short. The resume point describes one discovery path.
+    # An arm beyond the rich window appears in ordinary pagination.
     arm = b"\x90" * 4200 + b"\xc3"
     fork = bytes.fromhex("0f 84") + struct.pack("<i", len(arm)) + arm + bytes.fromhex("89 11 c3")
     image, (start,) = program([fork])
     path.write_bytes(image)
     target = start + 6 + len(arm)
     fork_page = query(start)
-    assert f"{target:x}" in content(fork_page) and "resume_from" in fork_page
+    assert f"L{target:x}:" in content(fork_page) and "[rcx]=edx" in content(fork_page)
+    assert "resume_from" not in fork_page and not fork_page["limited"]
     tail = content(query(start, f"--from=0x{target:x}"))
     assert "[rcx]=edx" in tail or "mov [rcx], edx" in tail, tail
+
+    # Both arms join the same unique store. A page boundary falls inside
+    # each long NOP run. Changing page size must preserve every logical row.
+    arm = b"\x90" * 4400 + bytes.fromhex("c7 01 11 00 00 00")
+    other = b"\x90" * 4200 + bytes.fromhex("c7 01 22 00 00 00")
+    body = (b"\x0f\x84" + struct.pack("<i",len(arm)+5) + arm + b"\xe9" +
+            struct.pack("<i",len(other)) + other + bytes.fromhex("c7 01 33 00 00 00 c3"))
+    image, (start,) = program([body])
+    path.write_bytes(image)
+    for mode in ("explain","decompile"):
+        full, = session([f"{mode} {start:x} 128"])
+        lines = content(full).splitlines()
+        assert not full["limited"] and all(sum("="+v in s.replace(" ","") for s in lines)==1 for v in ("17","34","51")), lines
+        pages = session([f"{mode} {start:x} 2"] + ["next"]*((len(lines)-1)//2))
+        assert [s for page in pages for s in content(page).splitlines()]==lines
+        frag, = session([f"{mode} {start:x} 6 0 {start+6:x}"])
+        assert "fragment" in frag["scope"] and "resume_from" in frag
+    for query_mode in ("explain","decompile","branch","origin","guards"):
+        where = f"{start:x},rcx" if query_mode=="origin" else f"{start:x}"
+        bad, = session([f"{query_mode} {where} 1 0 {start+1:x}"])
+        assert "inside a decoded instruction" in bad.get("error",""),bad
 
     # A gap in .pdata can leave the entry inferred even when the continuation
     # itself has a runtime entry. Every advertised resume point is usable.
@@ -125,6 +147,16 @@ def check_explain_cases(exe, directory, program):
     continued = query(start, "--from=" + inferred["resume_from"])
     assert "fragment" in continued["scope"] and "resume_from" not in continued
     assert "[rcx]=edx" in content(continued) or "mov [rcx], edx" in content(continued)
+
+    # At the full-graph limit, keep a usable instruction address in the JSON.
+    budget = 1 << 20
+    image, (start,) = program([bytes.fromhex("89 11")*budget + bytes.fromhex("48 89 d0 c3")])
+    path.write_bytes(image)
+    for mode in ("explain","decompile"):
+        tail = start + budget*2
+        first,last = session([f"{mode} {start:x} 1", f"{mode} {start:x} 3 0 {tail:x}"])
+        assert "1048576" in first["scope"] and int(first["resume_from"],16)==tail and first["limited"]
+        assert last["lines"][0]["rva"]==tail and "fragment" in last["scope"] and "resume_from" not in last
 
     # A higher-priority executable mapping starts inside this function.
     # Decoding directly from the entry's span would silently read the NOPs.

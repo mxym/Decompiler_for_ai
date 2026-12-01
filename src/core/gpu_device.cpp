@@ -149,12 +149,13 @@ Device::~Device() {
         dlclose(library);
 #endif
 }
-Device *Device::get(GpuMode mode) {
+Device *Device::get(GpuMode mode,bool initialize_auto) {
+    thread_local Device *ready=nullptr;
     if (mode == GpuMode::Off)
         return nullptr;
+    if (mode==GpuMode::Auto && !initialize_auto) return ready;
     thread_local Device device;
-    if (device.error.empty())
-        return &device;
+    if (device.error.empty()) return ready=&device;
     if (mode == GpuMode::On)
         throw std::runtime_error(device.error);
     return nullptr;

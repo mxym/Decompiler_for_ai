@@ -25,8 +25,10 @@ struct Image {
     mutable std::once_flag import_once;
     std::string import_slot_name(std::uint32_t slot) const;
     std::optional<std::uint32_t> import_slot(std::string_view qualified) const;
-    struct RuntimePiece { std::uint32_t entry, entry_end, begin, end, handler = 0; };
+    struct RuntimePiece { std::uint32_t entry, entry_end, begin, end, handler = 0, handler_data = 0; };
     std::optional<RuntimePiece> runtime_piece(std::uint32_t rva) const;
+    std::optional<RuntimePiece> gnu_unwind_record(std::uint32_t begin,std::uint32_t end,std::uint32_t unwind) const;
+    std::vector<RuntimePiece> nearby_typed_records(const RuntimePiece &owner) const;
     std::optional<std::pair<std::uint32_t,std::uint32_t>> function_range(std::uint32_t rva) const {
         if (auto p=runtime_piece(rva)) return std::pair{p->begin,p->end};
         return {};

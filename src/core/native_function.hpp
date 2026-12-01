@@ -2,6 +2,7 @@
 
 #include "native_image.hpp"
 #include "native_switch.hpp"
+#include "native_flow.hpp"
 #include "dfa/native_query.hpp"
 extern "C" {
 #include "Zydis.h"
@@ -93,5 +94,17 @@ struct RecentFunction {
 };
 NativeAnswer explain_function(const Image &image, std::uint32_t start, std::optional<std::uint32_t> end,
                               NativeMode mode, std::uint32_t limit, std::uint32_t skip, RecentFunction *recent = nullptr,
-                              bool fragment = false);
+                              bool fragment = false, bool *large = nullptr);
+
+// A lightweight graph owns the complete instruction order. Only one window
+// retains full operands; row offsets survive eviction and support random seeks.
+struct LargeBodyPages {
+    RecentFunction window;
+    std::size_t selected = SIZE_MAX;
+    std::vector<std::array<std::size_t,2>> offsets{{0,0}};
+    NativeAnswer page(const Image &image, std::span<const FlowInstruction> ops,
+                      const std::map<std::uint32_t,SwitchTable> &switches, std::span<const std::uint32_t> labels,
+                      std::span<const std::uint32_t> incoming, const std::string &partial,
+                      NativeMode mode, std::uint32_t limit, std::uint32_t skip);
+};
 } // namespace dfa::native

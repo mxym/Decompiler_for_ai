@@ -114,7 +114,7 @@ inline void write_native_json(const dfa::NativeAnswer &answer, dfa::NativeMode m
         const auto &line = answer.lines[i];
         if (i)
             std::cout << ',';
-        write_native_line(line, mixed && !prior_scope && (mode == dfa::NativeMode::References || mode == dfa::NativeMode::Guards));
+        write_native_line(line, mixed && !prior_scope && (mode == dfa::NativeMode::References || mode == dfa::NativeMode::Guards || mode==dfa::NativeMode::Handlers));
     }
     std::cout << "],\"limited\":" << (answer.limited ? "true" : "false");
     if (mode == dfa::NativeMode::References)
@@ -129,7 +129,7 @@ inline void write_native_json(const dfa::NativeAnswer &answer, dfa::NativeMode m
     else if (answer.limited && (mode == dfa::NativeMode::Decompile || mode == dfa::NativeMode::Explain ||
                                 mode == dfa::NativeMode::FunctionAssembly || mode == dfa::NativeMode::Ghidra ||
                                 mode == dfa::NativeMode::References || mode == dfa::NativeMode::Guards ||
-                                mode == dfa::NativeMode::Branch || mode == dfa::NativeMode::Origin))
+                                mode == dfa::NativeMode::Branch || mode == dfa::NativeMode::Origin || mode==dfa::NativeMode::Handlers))
         std::cout << ",\"next_skip\":" << std::uint64_t(skip) + limit;
     if (answer.resume_rva)
         std::cout << ",\"resume_from\":\"0x" << std::hex << *answer.resume_rva << std::dec << '"';
@@ -179,7 +179,7 @@ inline bool parse_session_row(std::string_view row, dfa::NativeRequest &request)
     static constexpr std::pair<std::string_view,M> modes[] = {
         {"asm",M::Assembly},{"linear-asm",M::LinearAssembly},{"bytes",M::Bytes},
         {"function-asm",M::FunctionAssembly},{"xref",M::References},{"decompile",M::Decompile},
-        {"explain",M::Explain},{"origin",M::Origin},{"branch",M::Branch},{"guards",M::Guards}};
+        {"explain",M::Explain},{"origin",M::Origin},{"branch",M::Branch},{"guards",M::Guards},{"handlers",M::Handlers}};
     auto it = std::find_if(std::begin(modes),std::end(modes),[&](auto item){return item.first == fields[0];});
     if (it == std::end(modes)) return false;
     request.mode = it->second;
@@ -192,7 +192,7 @@ inline bool parse_session_row(std::string_view row, dfa::NativeRequest &request)
     if (n >= 4 && !number(fields[3],request.skip)) return false;
     if (request.skip && (request.mode == M::Assembly || request.mode == M::LinearAssembly || request.mode == M::Bytes)) return false;
     if (n == 5) {
-        if (request.mode != M::Explain && request.mode != M::Branch && request.mode != M::Origin && request.mode != M::Guards) return false;
+        if (request.mode != M::Explain && request.mode != M::Decompile && request.mode != M::Branch && request.mode != M::Origin && request.mode != M::Guards) return false;
         request.from = fields[4];
     }
     return true;
@@ -214,7 +214,7 @@ struct SessionAddresses {
         for (const auto &line : answer.lines) rows.push_back({line.rva, {}});
         for (const auto &function : answer.functions)
             for (const auto &line : function.lines) rows.push_back({line.rva, {}});
-        if (!rows.empty() && (offsets || mode == dfa::NativeMode::References || mode == dfa::NativeMode::Guards)) {
+        if (!rows.empty() && (offsets || mode == dfa::NativeMode::References || mode == dfa::NativeMode::Guards || mode==dfa::NativeMode::Handlers)) {
             auto &page=recent[next_page++ % recent.size()];
             page.numbers.clear();
             page.offsets=offsets;

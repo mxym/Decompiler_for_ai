@@ -4,6 +4,14 @@
 #include <memory>
 
 namespace dfa::native {
+enum class Flow : std::uint8_t { Next, Stop, Jump, Conditional, Call, IndirectJump };
+struct FlowInstruction {
+    std::uint32_t ip, target = UINT32_MAX;
+    std::uint8_t length = 0;
+    Flow flow = Flow::Next;
+    bool interrupt = false, no_return = false;
+    bool stops() const { return no_return || flow==Flow::Stop || flow==Flow::Jump || flow==Flow::IndirectJump; }
+};
 struct FlowRange {
     std::uint32_t start;
     std::optional<std::uint32_t> end;
@@ -22,6 +30,9 @@ public:
     FlowSession(const Image &image, GpuMode mode);
     ~FlowSession();
     NativeAnswer assembly(FlowRange range, unsigned limit, unsigned skip);
+    bool has_large_body(FlowRange range) const;
+    bool inside_instruction(FlowRange range,std::uint32_t address);
+    NativeAnswer body(FlowRange range, NativeMode mode, unsigned limit, unsigned skip);
     NativeAnswer assembly_batch(const std::vector<BatchFunction> &functions, unsigned limit, unsigned skip);
     NativeAnswer guards(FlowRange range, std::uint32_t target, unsigned limit, unsigned skip);
     NativeAnswer local(FlowRange range, std::uint32_t target, NativeMode mode, std::string_view reg, unsigned limit,

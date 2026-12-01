@@ -1,4 +1,5 @@
 #include "native_refs.hpp"
+#include "native_exception.hpp"
 #include "native_cache.hpp"
 #include "native_xref_decode.hpp"
 #include "native_xref_step.hpp"
@@ -19,6 +20,7 @@
 #include <mutex>
 #include <thread>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 
 namespace dfa::native {
@@ -47,12 +49,31 @@ void metadata_roots(const Image &image, Stats &s, Seed seed) {
     const auto rows = image.at(pdata.rva);
     s.table_rows = pdata.size / 12;
     const auto count = std::min(std::size_t(s.table_rows), rows.size() / 12);
+    std::unordered_set<std::uint32_t> gnu_handlers;
+    std::vector<Image::RuntimePiece> pending_cleanups;
     if (pdata.size % 12 || (pdata.rva && !pdata.size)) s.issues |= BadPdata;
     for (; s.rows < count; ++s.rows) {
         const auto *row = rows.data() + 12 * s.rows;
         const auto start = read32(row), end = read32(row + 4);
-        if (!start || start >= end || end > image.pe.image_size || !seed(start)) s.issues |= BadPdata;
+        if (!start || start >= end || end > image.pe.image_size || !seed(start)) {
+            s.issues |= BadPdata;
+        } else if (auto fn=image.gnu_unwind_record(start,end,read32(row+8))) {
+            // GCC can put a landing pad inside its parent .pdata entry. It is
+            // a metadata root, never an ordinary call or direct branch edge.
+            const bool known=gnu_handlers.contains(fn->handler);
+            const auto paths=exception_paths(image,*fn,known);
+            if (paths.gnu_roots) {
+                gnu_handlers.insert(fn->handler);
+                for (const auto &p:paths.paths) seed(p.entry);
+            } else if (!known && image.at(fn->handler_data)[1]==0xff) pending_cleanups.push_back(*fn);
+        }
     }
+    // A static personality can acquire a typed witness later in the table.
+    for (const auto &fn:pending_cleanups)
+        if (gnu_handlers.contains(fn.handler)) {
+            const auto paths=exception_paths(image,fn,true);
+            if (paths.gnu_roots) for (const auto &p:paths.paths) seed(p.entry);
+        }
 
     const auto &ex = image.xref_dirs.exports;
     if (ex.rva || ex.size) {

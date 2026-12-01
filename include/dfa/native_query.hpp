@@ -11,7 +11,7 @@
 
 namespace dfa {
 enum class NativeMode { None, Assembly, References, Branch, Origin, Explain, Decompile, FunctionAssembly, Ghidra,
-                        Session, Search, SearchNext, Guards, LinearAssembly, Bytes };
+                        Session, Search, SearchNext, Guards, LinearAssembly, Bytes, Handlers };
 
 struct NativeLine {
     std::uint32_t rva;

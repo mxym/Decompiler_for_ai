@@ -34,6 +34,7 @@ add_library(dfa_core STATIC
     src/core/gpu_device.cpp
     src/core/session_search.cpp
     src/core/native_flow.cpp
+    src/core/native_exception.cpp
     src/core/container_ingress.cpp
     src/core/mapped_file.cpp
     src/core/native_cache.cpp

@@ -1081,7 +1081,7 @@ void index_compact_rows(const FunctionCode &code, FunctionBody &body) {
     }
 }
 
-FunctionBody plan_body(FunctionCode &code) {
+FunctionBody plan_body(FunctionCode &code,std::optional<std::uint32_t> continuation = {}) {
     analyze_flags(code);
     shape_branches(code);
     FunctionBody body;
@@ -1195,7 +1195,7 @@ FunctionBody plan_body(FunctionCode &code) {
             append(ip, BodyRowKind::Assembly, &op);
         }
         stack_run = ZYDIS_MNEMONIC_INVALID;
-        if (!terminal(op) && gap)
+        if (!terminal(op) && gap && !(next==code.ops.end() && continuation==after))
             literal(it->first, "/* falls through to +0x" + hex_rva(after) + " */");
     }
     if (!meaningful)
@@ -1368,6 +1368,75 @@ NativeAnswer body_page(const Image &image, const FunctionCode &code, FunctionBod
 }
 } // namespace
 
+NativeAnswer LargeBodyPages::page(const Image &image, std::span<const FlowInstruction> ops,
+                                  const std::map<std::uint32_t,SwitchTable> &switches,
+                                  std::span<const std::uint32_t> labels,std::span<const std::uint32_t> incoming,
+                                  const std::string &partial,NativeMode mode,std::uint32_t limit,std::uint32_t skip) {
+    constexpr std::size_t width=4096;
+    const auto windows=(ops.size()+width-1)/width;
+    const unsigned column=mode==NativeMode::Explain ? 0 : 1;
+    const auto where=std::upper_bound(offsets.begin(),offsets.end(),skip,
+        [&](auto requested,const auto &prefix){return requested<prefix[column];});
+    auto n=static_cast<std::size_t>(where-offsets.begin()-1);
+    NativeAnswer answer;
+    answer.scope="pseudo-C";
+    if (!partial.empty()) answer.scope+="; partial: "+partial;
+    bool inline_asm=false;
+    for (; n<windows; ++n) {
+        if (selected!=n) {
+            const auto part=ops.subspan(n*width,std::min(width,ops.size()-n*width));
+            window.reset(part.front().ip);
+            selected=SIZE_MAX;
+            auto &code=*window.code;
+            code.partial=partial;
+            code.has_targets=true;
+            for (const auto &item : part) {
+                auto it=code.ops.try_emplace(code.ops.end(),item.ip);
+                auto &op=it->second;
+                if (!intel_decoder().read(image.at(item.ip,true),op.ins,op.ops) || op.ins.length!=item.length) {
+                    answer.error="inconsistent instruction boundary at +0x"+hex_rva(item.ip);
+                    return answer;
+                }
+                if (item.target!=UINT32_MAX) op.direct=item.target;
+                op.no_return=item.no_return;
+            }
+            const auto end=part.back().ip;
+            for (auto it=switches.lower_bound(part.front().ip);it!=switches.end() && it->first<=end;++it)
+                code.switches.insert(*it);
+            link_targets(code);
+            // A branch in another window can enter the middle of a local
+            // expression. Preserve its landing label and prohibit folding it.
+            if (!incoming.empty())
+                for (auto it=std::lower_bound(labels.begin(),labels.end(),part.front().ip);it!=labels.end() && *it<=end;++it)
+                    if (auto op=code.ops.find(*it);op!=code.ops.end())
+                        op->second.incoming=std::max(op->second.incoming,incoming[it-labels.begin()]);
+            const auto next=(n+1)*width;
+            window.body.emplace(plan_body(code,next<ops.size() ? std::optional{ops[next].ip} : std::nullopt));
+            selected=n;
+            if (n+1==offsets.size()) {
+                const auto &body=*window.body;
+                offsets.push_back({offsets[n][0]+(body.compact_rows.empty() ? body.rows.size() : body.compact_rows.size()),
+                                   offsets[n][1]+body.rows.size()});
+            }
+        }
+        const auto begin=offsets[n][column],end=offsets[n+1][column];
+        if (skip>=end) continue;
+        const auto local=skip>begin ? skip-begin : 0;
+        const auto count=std::min<std::size_t>(limit,end-begin-local);
+        auto &body=*window.body;
+        auto slice=body_page(image,*window.code,body,{},mode,count,local);
+        inline_asm|=body.inline_assembly || (mode==NativeMode::Explain && body.has_short_assembly);
+        for (auto &line:slice.lines) answer.lines.push_back(std::move(line));
+        limit-=static_cast<std::uint32_t>(count);
+        if (!limit) {
+            answer.limited=begin+local+count<end || n+1<windows;
+            break;
+        }
+    }
+    if (inline_asm) answer.scope+="; inline assembly";
+    return answer;
+}
+
 std::string float_branch_condition(const Image &image, std::uint32_t ip, ZydisMnemonic branch) {
     FunctionOp op;
     if (!float_branch(branch) || !intel_decoder().read(image.at(ip,true),op.ins,op.ops) ||
@@ -1392,7 +1461,8 @@ std::string format_flow_instruction(const Image &image, std::uint32_t rva, unsig
 }
 
 NativeAnswer explain_function(const Image &image, std::uint32_t start, std::optional<std::uint32_t> end,
-                              NativeMode mode, std::uint32_t limit, std::uint32_t skip, RecentFunction *recent, bool fragment) {
+                              NativeMode mode, std::uint32_t limit, std::uint32_t skip, RecentFunction *recent, bool fragment,
+                              bool *large) {
     NativeAnswer error;
     if (image.at(start, true).empty()) {
         error.error = "address has no executable file bytes";
@@ -1428,6 +1498,10 @@ NativeAnswer explain_function(const Image &image, std::uint32_t start, std::opti
             }
         }
         link_targets(code);
+    }
+    if (large && code.resume_rva && code.ops.size()==4096) {
+        *large=true;
+        return {};
     }
     if (code.ops.empty()) {
         error.error = "could not decode function entry";
@@ -1526,8 +1600,7 @@ NativeAnswer explain_function(const Image &image, std::uint32_t start, std::opti
     auto answer = mode == NativeMode::Explain && prefer_assembly(image, code, *body)
         ? assembly_page(fmt, image, code, std::move(scope), limit, skip, true, recent, true)
         : body_page(image, code, *body, std::move(scope), mode, limit, skip);
-    if (mode == NativeMode::Explain)
-        answer.resume_rva = code.resume_rva;
+    answer.resume_rva = code.resume_rva;
     return answer;
 }
 } // namespace dfa::native

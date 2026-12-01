@@ -44,7 +44,7 @@ private:
 class Device {
 public:
     // Initialize on the first eligible request. Auto falls back if the driver is unavailable.
-    static Device *get(GpuMode mode);
+    static Device *get(GpuMode mode,bool initialize_auto=true);
     ~Device();
     bool reserve(Buffer &buffer, std::size_t bytes, cl_mem_flags flags);
     bool write(const Buffer &buffer, const void *data, std::size_t bytes, std::size_t offset = 0);

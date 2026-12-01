@@ -31,6 +31,7 @@ void help() {
         "dfa FILE --explain=FUNCTION --from=RVA      Explain the reachable body from this instruction\n"
         "dfa FILE --branch=ADDR | --origin=ADDR,REG [--from=ADDR]\n"
         "dfa FILE --guards=ADDR [--from=ENTRY]   Branch edges leading to an instruction\n"
+        "dfa FILE --handlers=FUNCTION            Exception landing pads, catch and cleanup targets\n"
         "dfa FILE --function-asm=ADDR,ADDR,...   Decode requested functions together\n"
         "dfa FILE --linear-asm=ADDR|START..END|SECTION|all [--native-limit=all]\n"
         "dfa FILE --bytes=ADDR|START..END        Read original bytes (off:HEX works on any file)\n"
@@ -90,6 +91,7 @@ Options parse(const std::vector<std::string> &args) {
         else if (key == "--origin") mode(Mode::Origin, value);
         else if (key == "--branch") mode(Mode::Branch, value);
         else if (key == "--guards") mode(Mode::Guards, value);
+        else if (key == "--handlers") mode(Mode::Handlers, value);
         else if (arg == "--gpu=on") o.gpu = GpuMode::On;
         else if (arg == "--gpu=off") o.gpu = GpuMode::Off;
         else if (arg == "--gpu=auto") o.gpu = GpuMode::Auto;
@@ -130,8 +132,8 @@ Options parse(const std::vector<std::string> &args) {
     if (o.extract && (o.mode != Mode::None || o.search.zip_member || o.header))
         throw std::invalid_argument("--extract cannot be combined with a point query");
     if (!o.extract && (o.extraction.recursive || extraction_option)) throw std::invalid_argument("archive options require --extract");
-    if (!o.from.empty() && o.mode != Mode::Explain && o.mode != Mode::Branch && o.mode != Mode::Origin && o.mode != Mode::Guards)
-        throw std::invalid_argument("--from requires --explain, --branch, --origin or --guards");
+    if (!o.from.empty() && o.mode != Mode::Explain && o.mode != Mode::Decompile && o.mode != Mode::Branch && o.mode != Mode::Origin && o.mode != Mode::Guards)
+        throw std::invalid_argument("--from requires --explain, --decompile, --branch, --origin or --guards");
     if (o.all_rows && (o.mode != Mode::LinearAssembly || o.address == "-"))
         throw std::invalid_argument("--native-limit=all requires one --linear-asm selection");
     if (o.skip && (o.mode == Mode::Assembly || o.mode == Mode::LinearAssembly || o.mode == Mode::Bytes))
@@ -243,7 +245,7 @@ int run(Options o, bool json_errors) {
         if (!answer.byte_dump.empty()) std::cout << answer.byte_dump << '\n';
         for (const auto &line : answer.lines) std::cout << "+0x" << std::hex << line.rva << std::dec << "  " << line.text << '\n';
         if (!answer.scope.empty()) std::cout << answer.scope << '\n';
-        if (answer.resume_rva) std::cout << "explain fragment --from=0x" << std::hex << *answer.resume_rva << std::dec << '\n';
+        if (answer.resume_rva) std::cout << "fragment --from=0x" << std::hex << *answer.resume_rva << std::dec << '\n';
         if (!answer.next_address.empty()) std::cout << "next " << answer.next_address << '\n';
         else if (answer.next_rva) std::cout << "continue --asm=0x" << std::hex << *answer.next_rva << std::dec << '\n';
         else if (answer.limited) std::cout << "continue --native-skip=" << std::uint64_t(o.skip) + o.limit << '\n';

@@ -87,6 +87,7 @@ struct UnwindInfo {
     bool valid = false;
     std::optional<RuntimeRow> parent;
     std::uint32_t handler = 0;
+    std::uint32_t data = 0;
 };
 UnwindInfo unwind_info(const Image &image, const RuntimeRow &row) {
     if (!row.unwind || (row.unwind & 3)) return {};
@@ -96,12 +97,43 @@ UnwindInfo unwind_info(const Image &image, const RuntimeRow &row) {
     const unsigned tail = 4 + 2 * ((unsigned(bytes[2]) + 1) & ~1u);
     if (flags <= 3) {
         if (bytes.size() < tail + (flags ? 4 : 0)) return {};
-        return {true, {}, flags ? integer<std::uint32_t>(bytes.data()+tail) : 0};
+        return {true, {}, flags ? integer<std::uint32_t>(bytes.data()+tail) : 0,flags ? row.unwind+tail+4 : 0};
     }
     if (flags != 4 || bytes.size() < tail + sizeof(RuntimeRow)) return {};
     return {true, integer<RuntimeRow>(bytes.data() + tail)};
 }
 } // namespace
+
+std::optional<Image::RuntimePiece> Image::gnu_unwind_record(std::uint32_t begin,std::uint32_t end,std::uint32_t unwind) const {
+    if (!begin || begin>=end || end>pe.image_size) return {};
+    const auto info=unwind_info(*this,{begin,end,unwind});
+    if (!info.handler || !info.data) return {};
+    const auto header=at(info.data);
+    if (header.size()<4 || header[0]!=0xff || at(begin,true).empty()) return {};
+    return RuntimePiece{begin,end,begin,end,info.handler,info.data};
+}
+
+std::vector<Image::RuntimePiece> Image::nearby_typed_records(const RuntimePiece &owner) const {
+    const auto table=runtime_table(*this);
+    const auto pos=next_runtime(table,owner.entry);
+    std::vector<RuntimePiece> candidates;
+    if (!pos) return candidates;
+    const auto index=pos-1;
+    // Bound cold local lookups by 6 KiB of .pdata even on a multi-GiB PE.
+    auto consider=[&](std::size_t i) {
+        const auto row=integer<RuntimeRow>(table.data()+12*i);
+        if (row.begin==owner.entry) return;
+        auto peer=gnu_unwind_record(row.begin,row.end,row.unwind);
+        if (peer && peer->handler==owner.handler && at(peer->handler_data)[1]!=0xff)
+            candidates.push_back(*peer);
+    };
+    for (std::size_t d=1;d<=256 && candidates.size()<8;++d) {
+        if (index>=d) consider(index-d);
+        if (index+d<table.size()/12) consider(index+d);
+        if (index<d && index+d>=table.size()/12) break;
+    }
+    return candidates;
+}
 
 std::optional<Image::RuntimePiece> Image::runtime_piece(std::uint32_t rva) const {
     const auto table=runtime_table(*this);
@@ -117,14 +149,14 @@ std::optional<Image::RuntimePiece> Image::runtime_piece(std::uint32_t rva) const
     // Validate the full triple, disjoint extents and a terminating owner chain.
     const auto count = table.size() / 12;
     if (!selected.unwind) return single;
-    auto root_of = [&](std::size_t index, std::uint32_t *handler = nullptr) -> std::optional<std::size_t> {
+    auto root_of = [&](std::size_t index, UnwindInfo *owner = nullptr) -> std::optional<std::size_t> {
         std::array<std::size_t,32> ancestors;
         auto row = row_at(index);
         for (unsigned n=0; n<ancestors.size(); ++n) {
             const auto info = unwind_info(*this,row);
             if (!info.valid) return {};
             if (!info.parent) {
-                if (handler) *handler=info.handler;
+                if (owner) *owner=info;
                 return index;
             }
             const auto &parent = *info.parent;
@@ -139,8 +171,8 @@ std::optional<Image::RuntimePiece> Image::runtime_piece(std::uint32_t rva) const
         }
         return {};
     };
-    std::uint32_t handler = 0;
-    const auto root = root_of(lo-1,&handler);
+    UnwindInfo owner;
+    const auto root = root_of(lo-1,&owner);
     if (!root) return single;
     const auto first = *root;
     const auto primary = row_at(first);
@@ -154,8 +186,8 @@ std::optional<Image::RuntimePiece> Image::runtime_piece(std::uint32_t rva) const
         end = child.end;
     }
     // Never absorb an intervening unrelated function or raw section gap.
-    if (rva >= primary.begin && rva < end) return RuntimePiece{primary.begin, end, primary.begin, end, handler};
-    return RuntimePiece{primary.begin, end, selected.begin, selected.end, handler};
+    if (rva >= primary.begin && rva < end) return RuntimePiece{primary.begin,end,primary.begin,end,owner.handler,owner.data};
+    return RuntimePiece{primary.begin,end,selected.begin,selected.end,owner.handler,owner.data};
 }
 
 const std::vector<std::uint32_t> &Image::executable_exports() const {
