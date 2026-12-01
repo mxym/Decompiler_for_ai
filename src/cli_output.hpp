@@ -136,7 +136,7 @@ inline void write_native_json(const dfa::NativeAnswer &answer, dfa::NativeMode m
     else if (answer.limited && (mode == dfa::NativeMode::Decompile || mode == dfa::NativeMode::Explain ||
                                 mode == dfa::NativeMode::FunctionAssembly || mode == dfa::NativeMode::Ghidra ||
                                 site_rows(mode) || mode == dfa::NativeMode::Branch || mode == dfa::NativeMode::Origin))
-        std::cout << ",\"next_skip\":" << std::uint64_t(skip) + limit - answer.outline_rows;
+        std::cout << ",\"next_skip\":" << std::uint64_t(skip) + answer.rows_consumed(limit);
     if (answer.resume_rva)
         std::cout << ",\"resume_from\":\"0x" << std::hex << *answer.resume_rva << std::dec << '"';
     if (prior_scope && !answer.scope.empty() && answer.scope == *prior_scope)
@@ -335,7 +335,7 @@ struct SessionPage {
             const auto end = std::to_chars(buf, buf + sizeof(buf), *result.next_rva, 16).ptr;
             return SessionPage{q.mode, "0x" + std::string(buf, end), {}, q.limit, 0};
         }
-        const auto count=q.limit-result.outline_rows;
+        const auto count=result.rows_consumed(q.limit);
         if (q.skip > UINT32_MAX - count) return {};
         return SessionPage{q.mode,std::string(q.location),std::string(q.from),q.limit,q.skip+count,q.selected_reader};
     }

@@ -435,10 +435,11 @@ def check(exe, root):
     overview,following=session("explain entry\nnext\n","--gpu=off")
     n=overview["outline_rows"]
     assert 3<=n<12 and overview["lines"][0]["text"].startswith("switch "),overview
-    assert overview["next_skip"]==12-n and "outline_rows" not in following,following
-    first=query("--explain=entry",f"--native-limit={12-n}","--gpu=off")
+    consumed=overview["next_skip"]
+    assert 0<consumed<=12-n and "outline_rows" not in following,following
+    first=query("--explain=entry",f"--native-limit={consumed}","--gpu=off")
     assert first["lines"]==overview["lines"][n:]
-    assert following==query("--explain=entry",f"--native-skip={12-n}","--gpu=off")
+    assert following==query("--explain=entry",f"--native-skip={consumed}","--gpu=off")
     for i in (0,37,count//2,count-1):
         dest=0x1000+cases+18*i
         _,part=session(f"explain entry\nexplain @1[{i}]\n","--gpu=off")
@@ -456,6 +457,35 @@ def check(exe, root):
     shared=query("--explain=entry","--gpu=off")
     names=next(x["text"] for x in shared["lines"][:shared["outline_rows"]] if x["rva"]==0x1080)
     assert all(word in names for word in ("case 0","case 190","case 380","default")),names
+    # A tiny dispatch has enough code for three real outcomes. None of the
+    # first, middle and final selectors names the exceptional outcome.
+    table_offset=0x100
+    small=bytearray(table_offset+4*count)
+    small[:len(prefix)]=prefix
+    struct.pack_into("<i",small,24,table_offset-28)
+    small[0x80]=0xc3
+    for n,offset in enumerate((0x84,0x88,0x8c)):
+        small[offset:offset+3]=bytes((0xb0,n,0xc3))
+    for i in range(count):
+        offset=0x8c if i==37 else 0x84+4*(i%2)
+        struct.pack_into("<i",small,table_offset+4*i,offset-table_offset)
+    path.write_bytes(program([small])[0])
+    overview,rare=session("explain entry\nexplain @1[37]\n")
+    n=overview["outline_rows"]
+    assert "(3 targets)" in overview["lines"][0]["text"] and 0x108c in {x["rva"] for x in overview["lines"][1:n]}
+    assert rare["lines"][0]["rva"]==0x108c
+    assert query("--xref=108c")["lines"]==[{"rva":0x1000+len(prefix)-2,"text":"indirect-jump"}]
+    _,after_outline=session("explain entry\nnext\n")
+    assert after_outline==query("--explain=entry",f"--native-skip={overview['next_skip']}")
+    assert "0:+0x1084" not in str(overview["lines"]) and "0:+0x1084" in str(after_outline["lines"])
+    full=query("--decompile=entry","--native-limit=4096")["lines"]
+    page=query("--decompile=entry","--native-skip=7","--native-limit=12")
+    def logical_rows(lines):
+        return [text for line in lines for text in line["text"].splitlines()]
+    assert logical_rows(page["lines"])==logical_rows(full)[7:19] and "outline_rows" not in page
+    for i in range(count): struct.pack_into("<i",small,table_offset+4*i,0x80-table_offset)
+    path.write_bytes(program([small])[0])
+    assert "outline_rows" not in query("--explain=entry")
     # Recompute the index from a different register. Its bound is unknown.
     switch[20]=0xca
     path.write_bytes(program([switch])[0])

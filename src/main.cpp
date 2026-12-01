@@ -252,7 +252,7 @@ int run(Options o, bool json_errors) {
         if (answer.resume_rva) std::cout << "fragment --from=0x" << std::hex << *answer.resume_rva << std::dec << '\n';
         if (!answer.next_address.empty()) std::cout << "next " << answer.next_address << '\n';
         else if (answer.next_rva) std::cout << "continue --asm=0x" << std::hex << *answer.next_rva << std::dec << '\n';
-        else if (answer.limited) std::cout << "continue --native-skip=" << std::uint64_t(o.skip) + o.limit - answer.outline_rows << '\n';
+        else if (answer.limited) std::cout << "continue --native-skip=" << std::uint64_t(o.skip) + answer.rows_consumed(o.limit) << '\n';
     }
     return 0;
 }

@@ -553,7 +553,8 @@ NativeAnswer query_image(const native::Image &image, const std::filesystem::path
             }
         }
         bool large=false;
-        auto result=native::explain_function(image,start,end,mode,limit,skip,recent ? &*slot : nullptr,start!=entry,whole ? &large : nullptr);
+        auto result=native::explain_function(image,start,end,mode,limit,skip,recent ? &*slot : nullptr,start!=entry,
+                                              whole ? &large : nullptr,request.overview && from.empty() && !case_index);
         if (large) {
             if (recent) {
                 // A full-function listing replaces this 4096-instruction probe.

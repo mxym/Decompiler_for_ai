@@ -52,7 +52,7 @@ void discover(const Image &image, std::uint32_t start, std::optional<std::uint32
         });
         if (!table) return false;
         code.has_targets=true;
-        pending.insert(pending.end(),table->targets.begin(),table->targets.end());
+        table->each_transfer([&](auto target,unsigned){pending.push_back(target);});
         code.switches.emplace(jump->first,std::move(*table));
         return true;
     };
@@ -164,10 +164,10 @@ void link_targets(FunctionCode &code) {
         return;
     for (const auto &item : code.switches) {
         const auto &table = item.second;
-        for (auto target : table.targets) {
+        table.each_transfer([&](auto target,auto count) {
             const auto it=code.ops.find(target);
-            if (it!=code.ops.end()) ++it->second.incoming;
-        }
+            if (it!=code.ops.end()) it->second.incoming+=count;
+        });
     }
     for (const auto &[source,targets]:code.jumps)
         for (auto target:targets) {
@@ -1230,19 +1230,11 @@ FunctionBody plan_body(FunctionCode &code,std::optional<std::uint32_t> continuat
         if (const auto table = (op.ins.mnemonic == ZYDIS_MNEMONIC_JMP && !op.direct) ?
                 code.switches.find(ip) : code.switches.end(); table != code.switches.end()) {
             const auto &s = table->second;
-            std::string text=std::string(s.possible() ? "possible targets (" : "switch (")+
-                             s.selector+" at +0x"+hex_rva(s.compare)+") { ";
-            for (std::size_t i=0, groups=0; i<s.targets.size(); ++groups) {
-                const auto first=i++;
-                while (i<s.targets.size() && s.targets[i]==s.targets[first]) ++i;
-                if (groups && groups%8==0) { literal(ip,std::move(text)); text.clear(); }
-                text+=std::to_string(first);
-                if (i>first+1) text+=".."+std::to_string(i-1);
-                text+=":+0x"+hex_rva(s.targets[first])+", ";
+            append(ip,BodyRowKind::SwitchPage,nullptr);
+            for (auto first:s.case_pages) {
+                append(ip,BodyRowKind::SwitchPage,nullptr);
+                body.rows.back().first_case=first;
             }
-            if (s.otherwise) text+="default:+0x"+hex_rva(*s.otherwise);
-            else text.resize(text.size()-2); // Last target ended in ", ".
-            literal(ip,text+" }");
             meaningful=true;
         } else if (nops > 1) {
             literal(ip, "/* " + std::to_string(nops) + " NOPs, " + std::to_string(after - ip) + " bytes */");
@@ -1383,6 +1375,26 @@ std::string render_select(const Image &image,const FunctionCode &code,const Body
 }
 
 const std::string &render_row(const Image &image, const FunctionCode &code, BodyRow &row, bool compact) {
+    if (row.kind==BodyRowKind::SwitchPage) {
+        if (!row.text.empty()) return row.text;
+        const auto &table=code.switches.at(row.rva);
+        std::size_t i=row.first_case;
+        if (!i) row.text=std::string(table.possible() ? "possible targets (" : "switch (")+
+                          table.selector+" at +0x"+hex_rva(table.compare)+") { ";
+        for (unsigned group=0;i<table.targets.size() && group<8;++group) {
+            const auto first=i++;
+            while (i<table.targets.size() && table.targets[i]==table.targets[first]) ++i;
+            row.text+=std::to_string(first);
+            if (i>first+1) row.text+=".."+std::to_string(i-1);
+            row.text+=":+0x"+hex_rva(table.targets[first])+", ";
+        }
+        if (i==table.targets.size()) {
+            if (table.otherwise) row.text+="default:+0x"+hex_rva(*table.otherwise);
+            else row.text.resize(row.text.size()-2);
+            row.text+=" }";
+        }
+        return row.text;
+    }
     if (row.kind != BodyRowKind::Text && (row.text.empty() || row.compact != compact)) {
         row.compact = compact;
         if (compact && row.compact_count > 1) {
@@ -1484,7 +1496,7 @@ bool prefer_assembly(const Image &image, const FunctionCode &code, FunctionBody 
 }
 
 NativeAnswer body_page(const Image &image, const FunctionCode &code, FunctionBody &body, std::string scope,
-                       NativeMode mode, std::size_t limit, std::size_t skip) {
+                       NativeMode mode, std::size_t limit, std::size_t skip,bool overview=false) {
     NativeAnswer answer;
     answer.scope = "pseudo-C" + scope;
     if (body.inline_assembly || (mode == NativeMode::Explain && body.has_short_assembly))
@@ -1493,7 +1505,17 @@ NativeAnswer body_page(const Image &image, const FunctionCode &code, FunctionBod
     const auto size = grouped ? body.compact_rows.size() : body.rows.size();
     const auto row_at = [&](std::size_t i) -> BodyRow & { return body.rows[grouped ? body.compact_rows[i] : i]; };
     const auto first = std::min(skip, size);
-    const auto end = first + std::min(limit, size - first);
+    auto end = first + std::min(limit, size - first);
+    if (overview) {
+        for (auto i=first;i<end;++i) {
+            const auto &row=row_at(i);
+            if (row.kind==BodyRowKind::SwitchPage && code.switches.at(row.rva).case_pages.size()>=default_native_limit) {
+                answer.preview_body_rows=static_cast<std::uint32_t>(i-first);
+                end=i;
+                break;
+            }
+        }
+    }
     answer.limited = end < size;
     if (first == end)
         return answer;
@@ -1517,7 +1539,7 @@ NativeAnswer body_page(const Image &image, const FunctionCode &code, FunctionBod
 NativeAnswer LargeBodyPages::page(const Image &image, FlowRange range, Offsets &offsets, std::span<const FlowInstruction> ops,
                                   const std::map<std::uint32_t,SwitchTable> &switches,const TransferNotes &transfers,
                                   std::span<const std::uint32_t> labels,std::span<const std::uint32_t> incoming,
-                                  const std::string &partial,NativeMode mode,std::uint32_t limit,std::uint32_t skip) {
+                                  const std::string &partial,NativeMode mode,std::uint32_t limit,std::uint32_t skip,bool overview) {
     constexpr std::size_t width=4096;
     constexpr std::size_t window_limit=8;
     if (offsets.empty()) offsets.push_back({0,0});
@@ -1528,6 +1550,7 @@ NativeAnswer LargeBodyPages::page(const Image &image, FlowRange range, Offsets &
     auto n=static_cast<std::size_t>(where-offsets.begin()-1);
     NativeAnswer answer;
     answer.scope="pseudo-C";
+    const auto requested=limit;
     if (!partial.empty()) answer.scope+="; partial: "+partial;
     bool inline_asm=false;
     for (; n<windows; ++n) {
@@ -1583,9 +1606,14 @@ NativeAnswer LargeBodyPages::page(const Image &image, FlowRange range, Offsets &
         recent.splice(recent.begin(),recent,cached);
         const auto local=skip>begin ? skip-begin : 0;
         const auto count=std::min<std::size_t>(limit,end-begin-local);
-        auto slice=body_page(image,*window.code,body,{},mode,count,local);
+        auto slice=body_page(image,*window.code,body,{},mode,count,local,overview);
         inline_asm|=body.inline_assembly || (mode==NativeMode::Explain && body.has_short_assembly);
         for (auto &line:slice.lines) answer.lines.push_back(std::move(line));
+        if (slice.preview_body_rows) {
+            answer.preview_body_rows=requested-limit+*slice.preview_body_rows;
+            answer.limited=true;
+            break;
+        }
         limit-=static_cast<std::uint32_t>(count);
         if (!limit) {
             answer.limited=begin+local+count<end || n+1<windows;
@@ -1621,7 +1649,7 @@ std::string format_flow_instruction(const Image &image, std::uint32_t rva, unsig
 
 NativeAnswer explain_function(const Image &image, std::uint32_t start, std::optional<std::uint32_t> end,
                               NativeMode mode, std::uint32_t limit, std::uint32_t skip, RecentFunction *recent, bool fragment,
-                              bool *large) {
+                              bool *large,bool overview) {
     NativeAnswer error;
     if (image.at(start, true).empty()) {
         error.error = "address has no executable file bytes";
@@ -1652,7 +1680,7 @@ NativeAnswer explain_function(const Image &image, std::uint32_t start, std::opti
             for (const auto &[ip,op] : code.ops)
                 if (op.direct) note_switch_entry(code.switches,*op.direct);
             for (const auto &[ip,table] : code.switches)
-                for (auto target : table.targets) note_switch_entry(code.switches,target);
+                table.each_transfer([&](auto target,unsigned){note_switch_entry(code.switches,target);});
             for (const auto &[ip,targets]:code.jumps)
                 for (auto target:targets) note_switch_entry(code.switches,target);
             switch_coverage(code.switches,code.partial);
@@ -1768,9 +1796,17 @@ NativeAnswer explain_function(const Image &image, std::uint32_t start, std::opti
     auto &body = recent ? recent->body : local_body;
     if (!body)
         body.emplace(plan_body(code));
+    std::vector<NativeLine> outline;
+    if (overview && mode==NativeMode::Explain && !fragment && !skip && limit>=default_native_limit && !code.switches.empty())
+        outline=switch_outline(code.switches,true,[&](auto ip){return code.ops.contains(ip);});
+    const auto count=static_cast<unsigned>(outline.size());
     auto answer = mode == NativeMode::Explain && prefer_assembly(image, code, *body)
-        ? assembly_page(fmt, image, code, std::move(scope), limit, skip, true, recent, true)
-        : body_page(image, code, *body, std::move(scope), mode, limit, skip);
+        ? assembly_page(fmt, image, code, std::move(scope), limit-count, skip, true, recent, true)
+        : body_page(image, code, *body, std::move(scope), mode, limit-count, skip,count!=0);
+    if (count) {
+        answer.lines.insert(answer.lines.begin(),std::make_move_iterator(outline.begin()),std::make_move_iterator(outline.end()));
+        answer.outline_rows=count;
+    }
     answer.resume_rva = code.resume_rva;
     return answer;
 }

@@ -269,10 +269,10 @@ Code discover(const Image &image, FlowRange r, std::span<const std::uint8_t> byt
             return 0u;
         });
         if (!table) return false;
-        for (auto target : table->targets) {
+        table->each_transfer([&](auto target,unsigned) {
             code.labels.push_back(target);
             todo.push_back(target);
-        }
+        });
         code.switches.emplace(jump,std::move(*table));
         return true;
     };
@@ -367,6 +367,13 @@ Code discover(const Image &image, FlowRange r, std::span<const std::uint8_t> byt
         }
     }
     code.labels.erase(std::unique(code.labels.begin(), code.labels.end()), code.labels.end());
+    if (!code.incoming.empty()) {
+        for (const auto &[ip,table]:code.switches)
+            for (const auto &dest:table.aliases) {
+                const auto label=std::lower_bound(code.labels.begin(),code.labels.end(),dest.ip);
+                code.incoming[label-code.labels.begin()]+=dest.count-1;
+            }
+    }
     return code;
 }
 std::optional<std::uint32_t> direct(const Op &op) {
@@ -597,10 +604,10 @@ struct Graph {
         }
         for (const auto &[ip,table] : code.switches) {
             const auto source=block_at(ip);
-            for (auto address : table.targets) {
+            table.each_transfer([&](auto address,unsigned) {
                 const auto target=block_at(address);
                 if (target!=missing) switch_edges.emplace_back(source,target);
-            }
+            });
         }
         std::sort(switch_edges.begin(),switch_edges.end());
         switch_edges.erase(std::unique(switch_edges.begin(),switch_edges.end()),switch_edges.end());
@@ -848,7 +855,8 @@ std::size_t listing_bytes(const Code &code) {
         size+=sizeof(JumpEdges::value_type)+4*sizeof(void *)+targets.capacity()*sizeof(std::uint32_t);
     for (const auto &[ip,table]:code.switches)
         size+=sizeof(decltype(code.switches)::value_type)+4*sizeof(void *)+table.selector.capacity()+
-              table.targets.capacity()*sizeof(std::uint32_t);
+              (table.targets.capacity()+table.case_pages.capacity())*sizeof(std::uint32_t)+
+              table.aliases.capacity()*sizeof(SwitchTable::Destination);
     return size;
 }
 
@@ -1473,10 +1481,10 @@ bool reached(const Code &code,std::uint32_t ip) {
     return it!=code.ops.end() && it->ip==ip;
 }
 
-const SwitchTable *switch_by_address(const Code &code,std::uint32_t at) {
-    if (const auto direct=code.switches.find(at);direct!=code.switches.end()) return &direct->second;
+const SwitchTable *switch_by_address(const std::map<std::uint32_t,SwitchTable> &tables,std::uint32_t at) {
+    if (const auto direct=tables.find(at);direct!=tables.end()) return &direct->second;
     const SwitchTable *found=nullptr;
-    for (auto it=code.switches.lower_bound(at);it!=code.switches.end() && it->first-at<=switch_entry_window;++it) {
+    for (auto it=tables.lower_bound(at);it!=tables.end() && it->first-at<=switch_entry_window;++it) {
         if (it->second.proof_start!=at) continue;
         if (found) return nullptr;
         found=&it->second;
@@ -1484,22 +1492,15 @@ const SwitchTable *switch_by_address(const Code &code,std::uint32_t at) {
     return found;
 }
 
-// Select a few real destinations from the discovered listing. Ranking edges
-// never establishes a loop or a branch condition; the source instruction is
-// retained so that either fact can be checked independently.
-std::vector<NativeLine> function_outline(const Image &image,const Code &code) {
+}
+
+std::vector<NativeLine> switch_outline(const std::map<std::uint32_t,SwitchTable> &tables,bool wide_only,
+                                       const std::function<bool(std::uint32_t)> &reached) {
     std::vector<NativeLine> rows;
-    if (code.ops.size()<=4096 || (code.labels.size()<2 && code.switches.empty())) return rows;
-    constexpr unsigned max_rows=8;
-    auto append=[&](std::uint32_t ip,std::string text) {
-        if (rows.size()<max_rows && reached(code,ip) &&
-            std::none_of(rows.begin(),rows.end(),[&](const auto &line){return line.rva==ip;}))
-            rows.push_back({ip,std::move(text)});
-    };
-    using Table=decltype(code.switches)::value_type;
+    using Table=std::map<std::uint32_t,SwitchTable>::value_type;
     std::array<const Table *,2> largest{};
-    for (const auto &item:code.switches) {
-        if (item.second.targets.size()<4) continue;
+    for (const auto &item:tables) {
+        if (item.second.targets.size()<4 || (wide_only && item.second.case_pages.size()<default_native_limit)) continue;
         if (!largest[0] || item.second.targets.size()>largest[0]->second.targets.size()) {
             largest[1]=largest[0]; largest[0]=&item;
         } else if (!largest[1] || item.second.targets.size()>largest[1]->second.targets.size()) largest[1]=&item;
@@ -1510,21 +1511,47 @@ std::vector<NativeLine> function_outline(const Image &image,const Code &code) {
         const auto last=table.targets.size()-1;
         const auto label=table.possible() ? "possible table " : "switch ";
         // The header has its own row even when another dispatch lands here.
-        const auto start=switch_by_address(code,table.proof_start)==&table ? table.proof_start : jump;
+        const auto start=switch_by_address(tables,table.proof_start)==&table ? table.proof_start : jump;
         rows.push_back({start,label+table.selector+"[0.."+std::to_string(last)+"] at +0x"+hex_rva(jump)});
+        if (table.targets.size()>=32 && table.distinct_targets<=table.targets.size()/4)
+            rows.back().text+=" ("+std::to_string(table.distinct_targets)+" targets)";
         if (item!=largest[0]) continue;
         const auto first_arm=rows.size();
         auto arm=[&](std::uint32_t ip,std::string name) {
-            if (!reached(code,ip)) return;
+            if (!reached(ip)) return;
             const auto same=std::find_if(rows.begin()+first_arm,rows.end(),[&](const auto &line){return line.rva==ip;});
             if (same!=rows.end()) same->text+=" / "+name;
             else rows.push_back({ip,std::move(name)});
         };
-        for (auto i:std::array<std::size_t,3>{0,last/2,last})
+        auto show_case=[&](std::size_t i) {
             arm(table.targets[i],std::string(table.possible() ? "table[" : "case ")+std::to_string(i)+
                    (table.possible() ? "]" : ""));
+        };
+        for (auto i:std::array<std::size_t,3>{0,last/2,last}) show_case(i);
+        for (const auto &dest:table.aliases) {
+            if (rows.size()-first_arm>=3) break;
+            if (std::none_of(rows.begin()+first_arm,rows.end(),[&](const auto &row){return row.rva==dest.ip;}))
+                show_case(dest.last_case);
+        }
         if (table.otherwise) arm(*table.otherwise,"default at guard +0x"+hex_rva(table.compare));
     }
+    return rows;
+}
+
+namespace {
+// Select a few real destinations from the discovered listing. Ranking edges
+// never establishes a loop or a branch condition; the source instruction is
+// retained so that either fact can be checked independently.
+std::vector<NativeLine> function_outline(const Image &image,const Code &code) {
+    if (code.ops.size()<=4096 || (code.labels.size()<2 && code.switches.empty())) return {};
+    auto rows=switch_outline(code.switches,false,[&](auto ip){return reached(code,ip);});
+    constexpr unsigned max_rows=8;
+    auto append=[&](std::uint32_t ip,std::string text) {
+        if (rows.size()<max_rows && reached(code,ip) &&
+            std::none_of(rows.begin(),rows.end(),[&](const auto &line){return line.rva==ip;}))
+            rows.push_back({ip,std::move(text)});
+    };
+    const bool has_switch=!rows.empty();
     struct Edge { const Op *op=nullptr; std::uint32_t distance=0; };
     std::array<const Op *,3> entry{};
     std::array<Edge,3> forward{};
@@ -1564,7 +1591,7 @@ std::vector<NativeLine> function_outline(const Image &image,const Code &code) {
         text+=ZydisMnemonicGetString(ins.mnemonic);
         append(op->target,text+")");
     };
-    if (!largest[0]) for (auto op:entry) add_edge(op);
+    if (!has_switch) for (auto op:entry) add_edge(op);
     if (backward.distance>=long_edge) add_edge(backward.op);
     for (const auto &edge:forward) if (edge.distance>=long_edge) add_edge(edge.op);
     return rows;
@@ -1573,7 +1600,7 @@ std::vector<NativeLine> function_outline(const Image &image,const Code &code) {
 
 std::optional<FlowSession::CaseTarget> FlowSession::case_target(FlowRange range,std::uint32_t at,std::uint32_t index) {
     const auto &code=state->function_for(range).code;
-    const auto *table=switch_by_address(code,at);
+    const auto *table=switch_by_address(code.switches,at);
     if (!table || index>=table->targets.size()) return {};
     const auto target=table->targets[index];
     return reached(code,target) ? std::optional{CaseTarget{target,table->possible()}} : std::nullopt;
@@ -1586,7 +1613,7 @@ NativeAnswer FlowSession::body(FlowRange range, NativeMode mode, unsigned limit,
     if (show && !fn.outline) fn.outline=function_outline(state->image,code);
     const unsigned count=show ? static_cast<unsigned>(fn.outline->size()) : 0;
     auto result=state->body_pages.page(state->image,range,fn.offsets,code.ops,code.switches,code.transfers,
-                                       code.labels,code.incoming,code.partial,mode,limit-count,skip);
+                                       code.labels,code.incoming,code.partial,mode,limit-count,skip,count!=0);
     if (count && result.error.empty()) {
         result.lines.insert(result.lines.begin(),fn.outline->begin(),fn.outline->end());
         result.outline_rows=count;

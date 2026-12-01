@@ -22,7 +22,7 @@ bool function_transfer_notes(const Image &image,FunctionRegions &regions,std::sp
             edges.push_back((std::uint64_t(op.target)<<32)|op.ip);
     }
     for (const auto &[ip,table]:switches)
-        for (auto target:table.targets) edges.push_back((std::uint64_t(target)<<32)|ip);
+        table.each_transfer([&](auto target,unsigned){edges.push_back((std::uint64_t(target)<<32)|ip);});
     for (const auto &[ip,targets]:jumps)
         for (auto target:targets) edges.push_back((std::uint64_t(target)<<32)|ip);
     std::sort(entries.begin(),entries.end());

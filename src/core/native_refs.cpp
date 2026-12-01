@@ -400,14 +400,12 @@ std::uint32_t trace(const Image &image, EncodedIndex &index, std::vector<Bucket>
         const auto fn=image.function_range(jump);
         const auto start=fn ? fn->first : 0u;
         const auto end=fn ? fn->second : image.pe.image_size;
-        auto table=switch_at(image,jump,start,end,[&](auto ip){return previous_start(ip,path_start);});
+        auto table=switch_at(image,jump,start,end,[&](auto ip){return previous_start(ip,path_start);},
+                             SwitchView::Destinations);
         if (!table) return false;
         switch_proofs.push_back({table->proof_start,jump,table->partial_paths});
         table_sites.insert(jump);
-        auto &targets=table->targets;
-        std::sort(targets.begin(),targets.end());
-        targets.erase(std::unique(targets.begin(),targets.end()),targets.end());
-        for (const auto dest : targets) {
+        for (const auto dest : table->targets) {
             if (retry && extra_edges.contains((std::uint64_t(jump)<<32)|dest)) continue;
             add(dest,jump,IndirectJump);
             flow.branch(jump,dest);

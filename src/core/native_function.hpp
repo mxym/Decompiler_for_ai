@@ -70,12 +70,13 @@ struct FloatResult { unsigned bits=0; bool file_constants=false; };
 std::optional<std::string> float_leaf(const Image &image, const FunctionCode &code, std::uint32_t entry,
                                       FloatResult &result);
 // Rows refer to decoded instructions owned by this function's arena.
-enum class BodyRowKind : std::uint8_t { Text, Statement, Assembly, ShortAssembly, Update, PointerLoad, Copy, Stack, Condition, Select };
+enum class BodyRowKind : std::uint8_t { Text, Statement, Assembly, ShortAssembly, Update, PointerLoad, Copy, Stack, Condition, Select, SwitchPage };
 struct BodyRow {
     std::uint32_t rva;
     BodyRowKind kind;
     std::uint8_t count = 1, compact_count = 1;
     bool compact = false, indented = false;
+    std::uint32_t first_case = 0;
     const FunctionOp *op;
     std::string text;
 };
@@ -113,9 +114,11 @@ struct RecentFunction {
         leaf.reset();
     }
 };
+std::vector<NativeLine> switch_outline(const std::map<std::uint32_t,SwitchTable> &tables,bool wide_only,
+                                       const std::function<bool(std::uint32_t)> &reached);
 NativeAnswer explain_function(const Image &image, std::uint32_t start, std::optional<std::uint32_t> end,
                               NativeMode mode, std::uint32_t limit, std::uint32_t skip, RecentFunction *recent = nullptr,
-                              bool fragment = false, bool *large = nullptr);
+                              bool fragment = false, bool *large = nullptr,bool overview=false);
 
 // Each function keeps its row offsets. All large functions in the session
 // share the heavier decoded windows, including their reusable operand pools.
@@ -131,6 +134,6 @@ struct LargeBodyPages {
                       const std::map<std::uint32_t,SwitchTable> &switches, const TransferNotes &transfers,
                       std::span<const std::uint32_t> labels,
                       std::span<const std::uint32_t> incoming, const std::string &partial,
-                      NativeMode mode, std::uint32_t limit, std::uint32_t skip);
+                      NativeMode mode, std::uint32_t limit, std::uint32_t skip,bool overview=false);
 };
 } // namespace dfa::native

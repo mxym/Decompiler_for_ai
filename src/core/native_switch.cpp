@@ -124,7 +124,32 @@ std::optional<Instruction> entry_base(const Image &image, std::uint32_t start, s
     return definition;
 }
 
-std::optional<SwitchTable> resolve(const Image &image, Window w, std::uint32_t start, std::uint32_t end) {
+// A worklist pops from the back. Keeping the last case that names each
+// destination preserves the old traversal order, even under a work budget.
+void group_aliases(SwitchTable &table,std::span<const std::uint32_t> starts) {
+    const auto count=static_cast<std::uint32_t>(table.targets.size());
+    if (count<32 || starts.size()>count/4) return;
+    if (starts.size()==1) {
+        table.aliases.push_back({starts[0],count,count-1});
+        return;
+    }
+    table.aliases.reserve(starts.size());
+    for (auto ip:starts) table.aliases.push_back({ip,0,0});
+    std::array<std::uint32_t,64> recent{};
+    for (std::uint32_t i=0;i<count;++i) {
+        const auto ip=table.targets[i];
+        auto &slot=recent[(ip^(ip>>7))%recent.size()];
+        if (starts[slot]!=ip)
+            slot=static_cast<std::uint32_t>(std::lower_bound(starts.begin(),starts.end(),ip)-starts.begin());
+        auto &dest=table.aliases[slot];
+        ++dest.count;
+        dest.last_case=i;
+    }
+    std::sort(table.aliases.begin(),table.aliases.end(),[](const auto &a,const auto &b){return a.last_case<b.last_case;});
+}
+
+std::optional<SwitchTable> resolve(const Image &image, Window w, std::uint32_t start, std::uint32_t end,
+                                   SwitchView view) {
     const int jump=static_cast<int>(w.size())-1;
     const auto result=w[jump].a.reg.value;
     const int add=writer(w,jump,result);
@@ -234,42 +259,55 @@ std::optional<SwitchTable> resolve(const Image &image, Window w, std::uint32_t s
         !image.readonly_section(static_cast<std::uint32_t>(table),4u*count,true)) return {};
     const auto bytes=image.at(static_cast<std::uint32_t>(table));
     SwitchTable out{selector_ip,otherwise,first,std::move(selector),{}};
-    out.targets.reserve(count);
-    std::vector<std::pair<std::uint32_t,std::uint32_t>> starts;
-    starts.reserve(count);
+    if (view==SwitchView::Cases) out.targets.reserve(count);
+    std::vector<std::uint32_t> starts;
+    starts.reserve(std::min(count,256u));
+    std::array<std::uint32_t,64> recent;
+    recent.fill(UINT32_MAX);
+    unsigned groups=0;
     FunctionRegions regions{image,{start,end},true};
     for (unsigned i=0;i<count;++i) {
         std::uint32_t word;
         std::memcpy(&word,bytes.data()+4*i,4);
         const auto dest=origin+(relative ? std::int64_t(static_cast<std::int32_t>(word)) : std::int64_t(word));
         if (dest<0 || dest>=image.pe.image_size || (dest>=table && dest<table_end) || (dest>=first && dest<after)) return {};
-        const auto span=regions.locate(static_cast<std::uint32_t>(dest));
-        if (!span.second) return {};
-        ZydisDecodedInstruction ins;
-        const auto code=image.at(static_cast<std::uint32_t>(dest),true);
-        if (!intel_decoder().read(code.first(std::min<std::size_t>(code.size(),span.second-dest)),ins,nullptr) ||
-            (dest<table && dest+ins.length>table)) return {};
-        out.targets.push_back(static_cast<std::uint32_t>(dest));
-        starts.emplace_back(static_cast<std::uint32_t>(dest),static_cast<std::uint32_t>(dest)+ins.length);
+        const auto ip=static_cast<std::uint32_t>(dest);
+        if (view==SwitchView::Cases) {
+            if (!i || out.targets.back()!=ip) {
+                if (groups && !(groups%8)) out.case_pages.push_back(i);
+                ++groups;
+            }
+            out.targets.push_back(ip);
+        }
+        auto &known=recent[(ip^(ip>>7))%recent.size()];
+        if (known!=ip) { known=ip; starts.push_back(ip); }
     }
-    std::sort(starts.begin(),starts.end());
-    for (std::size_t i=1;i<starts.size();++i)
-        if (starts[i].first!=starts[i-1].first && starts[i].first<starts[i-1].second) return {};
+    if (!std::is_sorted(starts.begin(),starts.end())) std::sort(starts.begin(),starts.end());
+    starts.erase(std::unique(starts.begin(),starts.end()),starts.end());
+    out.distinct_targets=static_cast<unsigned>(starts.size());
+    std::uint64_t last_end=0;
+    for (auto ip:starts) {
+        const auto span=regions.locate(ip);
+        if (!span.second || ip<last_end) return {};
+        ZydisDecodedInstruction ins;
+        const auto code=image.at(ip,true);
+        if (!intel_decoder().read(code.first(std::min<std::size_t>(code.size(),span.second-ip)),ins,nullptr)) return {};
+        last_end=std::uint64_t(ip)+ins.length;
+        if (ip<table && last_end>static_cast<std::uint64_t>(table)) return {};
+    }
     if (computed) {
-        std::vector<std::uint32_t> destinations;
-        destinations.reserve(starts.size());
-        for (const auto &entry:starts)
-            if (destinations.empty() || destinations.back()!=entry.first) destinations.push_back(entry.first);
-        const auto closed=bounds(destinations);
+        const auto closed=bounds(starts);
         if (!closed || closed->base!=computed->base || closed->maximum!=computed->maximum) return {};
         out.partial_paths=closed->partial;
     }
+    if (view==SwitchView::Destinations) out.targets=std::move(starts);
+    else group_aliases(out,starts);
     return out;
 }
 } // namespace
 
 std::optional<SwitchTable> read_switch(const Image &image, std::span<const std::uint32_t> ips,
-                                       std::uint32_t start, std::uint32_t end) {
+                                       std::uint32_t start, std::uint32_t end, SwitchView view) {
     std::array<Instruction,std::tuple_size_v<SwitchSequence>> decoded;
     if (ips.size()<5 || ips.size()>decoded.size()) return {};
     unsigned first=static_cast<unsigned>(ips.size());
@@ -289,6 +327,6 @@ std::optional<SwitchTable> read_switch(const Image &image, std::span<const std::
         decoded[i]={ip,ins.mnemonic,ins.length,ins.address_width,ops[0],ops[1]};
         first=i;
     }
-    return resolve(image,std::span(decoded).subspan(first,ips.size()-first),start,end);
+    return resolve(image,std::span(decoded).subspan(first,ips.size()-first),start,end,view);
 }
 } // namespace dfa::native

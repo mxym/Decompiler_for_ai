@@ -38,6 +38,12 @@ struct NativeAnswer {
     std::string byte_dump;
     unsigned outline_rows = 0;
     std::vector<std::uint64_t> reader_entries;
+    // A branch overview can stop before a long switch listing. Its next
+    // page starts at the first unshown body row, even if the preview is empty.
+    std::optional<std::uint32_t> preview_body_rows;
+    std::uint32_t rows_consumed(std::uint32_t limit) const {
+        return preview_body_rows.value_or(limit-outline_rows);
+    }
 };
 
 // Call the lookup sequentially inside the visitor. All addresses refer to the
