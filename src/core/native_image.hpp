@@ -23,6 +23,11 @@ struct Image {
     mutable std::once_flag import_once;
     std::string import_slot_name(std::uint32_t slot) const;
     std::optional<std::pair<std::uint32_t,std::uint32_t>> function_range(std::uint32_t rva) const;
+    std::size_t inferred_length(std::uint32_t start, std::size_t limit) const;
+    std::optional<std::uint32_t> preceding_export(std::uint32_t target) const;
+    const std::vector<std::uint32_t> &executable_exports() const;
+    mutable std::once_flag export_entries_once;
+    mutable std::vector<std::uint32_t> export_entries;
     mutable std::once_flag exits_once;
     mutable std::vector<std::uint32_t> exit_slots;
     const std::vector<std::uint32_t> &nonreturning_imports() const;

@@ -163,6 +163,66 @@ def check(exe, root):
     path.write_bytes(earlier)
     assert query("--xref=1004")["lines"]==[{"rva":0x1035,"text":"indirect-jump"}]
 
+    # A compiler can hoist a table address across a call. Argument registers
+    # and partial overwrites of a callee-saved register invalidate that proof.
+    for flavor in ("preserved","overwritten","volatile"):
+        dispatch=bytearray(b"\xcc"*0x90)
+        dispatch[:7]=bytes.fromhex("4c 8d 25 79 00 00 00")
+        dispatch[7:16]=bytes.fromhex("e8 84 00 00 00 90 90 90 90")
+        dispatch[16:32]=bytes.fromhex("89 c1 83 f9 02 77 29 49 63 14 8c 4c 01 e2 ff e2")
+        dispatch[0x35]=dispatch[0x38]=dispatch[0x40]=0xc3
+        struct.pack_into("<iii",dispatch,0x80,0x35-0x80,0x35-0x80,0x38-0x80)
+        if flavor=="overwritten": dispatch[12:15]=bytes.fromhex("45 31 e4")
+        if flavor=="volatile": dispatch[2],dispatch[26],dispatch[29]=0x05,0x88,0xc2
+        path.write_bytes(program([dispatch,b"\xc3"])[0])
+        summary,refs=session("explain entry 128\nxref 1038\n","--gpu=off")
+        if flavor=="preserved":
+            assert "0..1:+0x1035" in str(summary) and "2:+0x1038" in str(summary)
+            assert refs["lines"]==[{"at":"0x101e","rva":0x101e,"text":"indirect-jump"}]
+        else:
+            assert "unresolved indirect jump" in summary["scope"] and not refs["lines"]
+
+    # A forward tail call from an inferred leaf must not absorb its neighbor.
+    first=bytes.fromhex("85 c9 74 05 e9 07 00 00 00 31 c0 c3")
+    blob,(_,neighbor)=program([first,bytes.fromhex("b8 4d 00 00 00 c3")])
+    rva,size=struct.unpack_from("<II",blob,0x98+136)
+    struct.pack_into("<II",blob,0x98+136,rva+12,size-12)
+    path.write_bytes(blob)
+    one=query("--function-asm=entry")
+    assert "jmp +0x1010" in str(one) and all(row["rva"]<neighbor for row in one["lines"])
+    assert all(x["answer"]==one for x in query("--function-asm=entry,entry")["functions"])
+
+    # An exported .bss counter has an RVA but no file offset. Both address
+    # spellings find the reader, while the raw byte view reports the distinction.
+    bss=image()
+    struct.pack_into("<H",bss,0x86,3)
+    struct.pack_into("<I",bss,0x98+56,0x4000)
+    sh=0x98+240+80
+    bss[sh:sh+4]=b".bss"
+    struct.pack_into("<II",bss,sh+8,4,0x3000)
+    struct.pack_into("<I",bss,sh+36,0xc0000080)
+    struct.pack_into("<II",bss,0x98+112,0x2020,0x40)
+    struct.pack_into("<IIIIII",bss,0x430,1,1,1,0x2060,0x2064,0x2068)
+    struct.pack_into("<IIH",bss,0x460,0x3000,0x2070,0)
+    bss[0x470:0x476]=b"count\0"
+    bss[0x200:0x207]=bytes.fromhex("8b 05 fa 1f 00 00 c3")
+    path.write_bytes(bss)
+    named=query("--xref=export:count")
+    assert named==query("--xref=3000") and named["lines"]==[{"rva":0x1000,"text":"memory"}]
+    assert run("--bytes=export:count").returncode
+
+    # No DLL entry and no unwind row. A conditional in an exported leaf can
+    # still be reached from its export; a nearby unrelated instruction cannot.
+    struct.pack_into("<I",bss,0x98+16,0)
+    struct.pack_into("<I",bss,0x460,0x1020)
+    bss[0x220:0x22a]=bytes.fromhex("89 c8 85 c9 74 03 83 c0 09 c3")
+    path.write_bytes(bss)
+    condition,origin,guards,unreachable=session("branch 1024\norigin 1024,eax\nguards 1026\norigin 1030,eax\n")
+    assert [l["rva"] for l in condition["lines"]]==[0x1024,0x1022]
+    assert [l["rva"] for l in origin["lines"]]==[0x1020] and "arg1" in origin["lines"][0]["text"]
+    assert [l["rva"] for l in guards["lines"]]==[0x1024]
+    assert not unreachable["lines"] and "not reached" in unreachable["scope"]
+
     # A repeated zero-extension is the same checked value. Hundreds of cases
     # and a spill between ADD and JMP must survive both assembly pages.
     count, cases, table, helper = 381, 0x100, 0x14000, 0x12000
@@ -228,6 +288,21 @@ def check(exe, root):
         else: variant[0x220:0x225]=bytes.fromhex("74 09 90 90 90")
         path.write_bytes(variant)
         assert "ret" in str(query("--function-asm=entry")["lines"])
+
+    branching=bytearray(data)
+    branching[0x205:0x20a]=bytes.fromhex("e8 66 00 00 00")
+    branching[0x220:0x230]=bytes.fromhex("85 c9 74 05 e8 17 00 00 00 e8 32 00 00 00 eb f4")
+    branching[0x260]=branching[0x270]=0xc3
+    struct.pack_into("<II",branching,0x98+136,0x20a0,24)
+    struct.pack_into("<IIIIII",branching,0x4a0,0x1000,0x100b,0,0x1020,0x1030,0)
+    for arm in (b"",b"\xc3",bytes.fromhex("ff e0")):
+        sample=bytearray(branching)
+        sample[0x229:0x229+len(arm)]=arm
+        path.write_bytes(sample)
+        body=query("--function-asm=entry")
+        callers=query("--xref=1070")
+        assert ("ret" in str(body["lines"]))==bool(arm)
+        assert ([r["rva"] for r in callers["lines"]]==[0x1005])==bool(arm)
 
     body=bytes.fromhex("85 c9 74 05 ba 07 00 00 00 89 d0 c3")
     joined,_=program([body])

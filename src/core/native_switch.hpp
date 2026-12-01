@@ -11,8 +11,9 @@ struct SwitchTable {
     bool alternate_entry = false;
 };
 using SwitchSequence = std::array<std::uint32_t,32>;
+constexpr std::uint32_t switch_entry_window = 1024;
 inline void note_switch_entry(std::map<std::uint32_t,SwitchTable> &tables, std::uint32_t target) {
-    for (auto it=tables.lower_bound(target); it!=tables.end() && it->first-target<=15*std::tuple_size_v<SwitchSequence>; ++it)
+    for (auto it=tables.lower_bound(target); it!=tables.end() && it->first-target<=switch_entry_window; ++it)
         if (target>it->second.proof_start) it->second.alternate_entry=true;
 }
 std::optional<SwitchTable> read_switch(const Image &image, std::span<const std::uint32_t> sequence,

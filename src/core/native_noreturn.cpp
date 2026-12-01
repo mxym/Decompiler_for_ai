@@ -1,13 +1,76 @@
 #include "native_noreturn.hpp"
 #include "native_decode.hpp"
 #include "native_xref_step.hpp"
+#include <bitset>
 #include <cstring>
 
 namespace dfa::native {
+namespace {
+constexpr unsigned wrapper_extent=512;
+}
+bool NoReturnCalls::candidate_tail(std::uint32_t entry,std::span<const std::uint8_t> code) const {
+    for (auto n=code.size();n;--n) {
+        const auto after=std::int64_t(entry)+static_cast<std::int64_t>(n);
+        auto closes=[&](std::int32_t disp,bool jump) {
+            const auto dest=after+disp;
+            return dest>=0 && dest<image.pe.image_size && ((jump && dest>=entry && std::size_t(dest-entry)<code.size()) ||
+                thunk(static_cast<std::uint32_t>(dest)));
+        };
+        if (n>=2 && code[n-2]==0xeb && closes(static_cast<std::int8_t>(code[n-1]),true)) return true;
+        if (n>=5 && (code[n-5]==0xe8 || code[n-5]==0xe9) &&
+            closes(xref::detail::signed32(code.data()+n-4),code[n-5]==0xe9)) return true;
+        if (n>=6 && code[n-6]==0xff && (code[n-5]==0x15 || code[n-5]==0x25)) {
+            const auto slot=after+xref::detail::signed32(code.data()+n-4);
+            if (slot>=0 && slot<image.pe.image_size &&
+                std::binary_search(slots->begin(),slots->end(),static_cast<std::uint32_t>(slot))) return true;
+        }
+        if (code[n-1]!=0x90 && code[n-1]!=0xcc) break;
+    }
+    return false;
+}
+
+NoReturnCalls::NoReturnCalls(const Image &input,bool whole_image) : image(input) {
+    if (!whole_image) return;
+    slots=&image.nonreturning_imports();
+    if (slots->empty()) return;
+    pages.resize((std::uint64_t(image.pe.image_size)+65535)/65536);
+    // The global walk sees hundreds of thousands of ordinary functions. Mark
+    // potential branch proofs in one pass over unwind rows in address order.
+    auto rows=image.at(image.pe.exception.rva);
+    rows=rows.first(std::min<std::size_t>(image.pe.exception.size,rows.size()));
+    std::span<const std::uint8_t> code;
+    std::uint32_t base=0;
+    for (;rows.size()>=12;rows=rows.subspan(12)) {
+        std::uint32_t start,end;
+        std::memcpy(&start,rows.data(),4);
+        std::memcpy(&end,rows.data()+4,4);
+        if ((start&15) || end<=start || end>image.pe.image_size || end-start>wrapper_extent) continue;
+        if (start<base || end-base>code.size()) {
+            base=start;
+            code=image.at(start,true);
+            for (const auto &s : image.pe.sections)
+                if ((s.characteristics&0x20000000u) && s.rva>start && s.rva-start<code.size())
+                    code=code.first(s.rva-start);
+        }
+        if (end-base>code.size() || !candidate_tail(start,code.subspan(start-base,end-start))) continue;
+        auto &page=pages[start>>16];
+        if (!page) page=std::make_unique<Page>();
+        page->possible_branching.set((start&65535)>>4);
+    }
+}
+
 bool NoReturnCalls::through_slot(std::uint32_t ip, bool jump) const {
+    const auto bytes=image.at(ip,true);
+    const auto transfer=xref::near_transfer(bytes);
+    if (transfer.length) {
+        if (transfer.reg>=0 || transfer.call==jump) return false;
+        const auto slot=std::int64_t(ip)+transfer.length+xref::detail::signed32(bytes.data()+transfer.length-4);
+        return slot>=0 && slot<image.pe.image_size &&
+            std::binary_search(slots->begin(),slots->end(),static_cast<std::uint32_t>(slot));
+    }
     ZydisDecodedInstruction ins;
     ZydisDecodedOperand ops[ZYDIS_MAX_OPERAND_COUNT_VISIBLE];
-    if (!intel_decoder().read(image.at(ip,true),ins,ops) ||
+    if (!intel_decoder().read(bytes,ins,ops) ||
         ins.mnemonic!=(jump ? ZYDIS_MNEMONIC_JMP : ZYDIS_MNEMONIC_CALL)) return false;
     const auto &v=ops[0];
     if (v.type!=ZYDIS_OPERAND_TYPE_MEMORY || v.size!=64 || v.mem.base!=ZYDIS_REGISTER_RIP ||
@@ -25,13 +88,80 @@ bool NoReturnCalls::thunk(std::uint32_t target) const {
             return through_slot(target,true);
         if (bytes.size()>=4 && std::memcmp(bytes.data(),"\xf3\x0f\x1e\xfa",4)==0) { target+=4; continue; }
         if (bytes[0]!=0xeb && bytes[0]!=0xe9) return false;
-        ZydisDecodedInstruction ins;
-        if (!intel_decoder().read(bytes,ins,nullptr) || !ins.raw.imm[0].is_relative) return false;
-        const auto next=std::int64_t(target)+ins.length+ins.raw.imm[0].value.s;
+        const unsigned length=bytes[0]==0xeb ? 2 : 5;
+        if (bytes.size()<length) return false;
+        const auto disp=length==2 ? static_cast<std::int8_t>(bytes[1]) : xref::detail::signed32(bytes.data()+1);
+        const auto next=std::int64_t(target)+length+disp;
         if (next<0 || next>=image.pe.image_size) return false;
         target=static_cast<std::uint32_t>(next);
     }
     return false;
+}
+
+// A branching wrapper may converge on an exit or a closed loop. Follow both
+// successors. Ordinary calls may return. Any reachable RET, unknown tail,
+// overlap, undecodable instruction or fall-through out of the range defeats
+// the proof. The cheap tail check only selects candidates for this extra walk.
+bool NoReturnCalls::closed_wrapper(std::uint32_t entry) const {
+    if (!pages.empty() && !(entry&15)) {
+        const auto &page=pages[entry>>16];
+        if (!page || !page->possible_branching[(entry&65535)>>4]) return false;
+    }
+    const auto range=image.function_range(entry);
+    if (!range || range->first!=entry || range->second-entry>wrapper_extent) return false;
+    const auto size=range->second-entry;
+    const auto code=image.at(entry,true);
+    if (code.size()<size || !image.contiguous_code(entry,size) || !candidate_tail(entry,code.first(size))) return false;
+    std::bitset<wrapper_extent> starts, occupied;
+    std::array<unsigned,96> pending;
+    unsigned top=1, fuel=96;
+    pending[0]=0;
+    while (top) {
+        auto off=pending[--top];
+        for (;;) {
+            if (off>=size) return false;
+            if (starts[off]) break;
+            if (!fuel || occupied[off]) return false;
+            --fuel;
+            ZydisDecodedInstruction ins;
+            if (!intel_decoder().read(code.subspan(off,size-off),ins,nullptr)) return false;
+            starts.set(off);
+            for (unsigned i=0;i<ins.length;++i) {
+                if (occupied[off+i]) return false;
+                occupied.set(off+i);
+            }
+            const auto cat=ins.meta.category;
+            if (cat==ZYDIS_CATEGORY_RET || cat==ZYDIS_CATEGORY_SYSRET || cat==ZYDIS_CATEGORY_INTERRUPT ||
+                cat==ZYDIS_CATEGORY_SYSTEM || cat==ZYDIS_CATEGORY_SYSCALL || cat==ZYDIS_CATEGORY_UINTR ||
+                cat==ZYDIS_CATEGORY_VTX || ins.mnemonic==ZYDIS_MNEMONIC_HLT || undefined_opcode(ins.mnemonic))
+                return false;
+            const auto after=off+ins.length;
+            if (cat==ZYDIS_CATEGORY_CALL || cat==ZYDIS_CATEGORY_UNCOND_BR || cat==ZYDIS_CATEGORY_COND_BR) {
+                const bool jump=cat==ZYDIS_CATEGORY_UNCOND_BR;
+                if (ins.meta.branch_type==ZYDIS_BRANCH_TYPE_FAR) return false;
+                if (ins.raw.imm[0].is_relative) {
+                    const auto dest=std::int64_t(entry)+after+ins.raw.imm[0].value.s;
+                    if (dest<0 || dest>=image.pe.image_size) return false;
+                    const auto target=static_cast<std::uint32_t>(dest);
+                    if (cat!=ZYDIS_CATEGORY_CALL && target>=entry && target<range->second) {
+                        if (jump) { off=target-entry; continue; }
+                        if (top==pending.size()) return false;
+                        pending[top++]=target-entry;
+                    } else {
+                        const bool exits=thunk(target);
+                        if (exits && cat!=ZYDIS_CATEGORY_COND_BR) break;
+                        if (!exits && cat!=ZYDIS_CATEGORY_CALL) return false;
+                    }
+                } else {
+                    if (cat==ZYDIS_CATEGORY_COND_BR) return false;
+                    if (through_slot(entry+off,jump)) break;
+                    if (jump) return false;
+                }
+            }
+            off=after;
+        }
+    }
+    return true;
 }
 
 bool NoReturnCalls::wrapper(std::uint32_t entry, unsigned depth) const {
@@ -55,7 +185,8 @@ bool NoReturnCalls::wrapper(std::uint32_t entry, unsigned depth) const {
             const auto step=xref::common_step(bytes.first<15>());
             length=step.length;
             if (length) {
-                if (step.kind==xref::Return || step.kind==xref::Conditional) return false;
+                if (step.kind==xref::Return) return false;
+                if (step.kind==xref::Conditional) return closed_wrapper(entry);
                 jump=step.kind==xref::Jump;
                 call=step.kind==xref::Call;
                 relative=call || jump;
@@ -66,7 +197,8 @@ bool NoReturnCalls::wrapper(std::uint32_t entry, unsigned depth) const {
             ZydisDecodedInstruction ins;
             if (!intel_decoder().read(bytes,ins,nullptr)) return false;
             const auto cat=ins.meta.category;
-            if (cat==ZYDIS_CATEGORY_COND_BR || cat==ZYDIS_CATEGORY_RET || cat==ZYDIS_CATEGORY_SYSRET ||
+            if (cat==ZYDIS_CATEGORY_COND_BR) return closed_wrapper(entry);
+            if (cat==ZYDIS_CATEGORY_RET || cat==ZYDIS_CATEGORY_SYSRET ||
                 cat==ZYDIS_CATEGORY_INTERRUPT || cat==ZYDIS_CATEGORY_SYSTEM || cat==ZYDIS_CATEGORY_SYSCALL ||
                 undefined_opcode(ins.mnemonic)) return false;
             length=ins.length;
@@ -107,8 +239,19 @@ bool NoReturnCalls::stops(std::uint32_t ip, std::optional<std::uint32_t> direct)
     if (!slots) slots=&image.nonreturning_imports();
     if (slots->empty()) return false;
     if (!direct) return through_slot(ip,false);
+    if (!pages.empty() && (*direct & 15)==0 && *direct<image.pe.image_size) {
+        auto &page=pages[*direct>>16];
+        if (!page) page=std::make_unique<Page>();
+        auto &byte=page->results[(*direct & 65535)>>6];
+        const auto shift=(*direct>>3)&6;
+        const auto state=(byte>>shift)&3;
+        if (state) return state==2;
+        const bool result=thunk(*direct) || wrapper(*direct,3);
+        byte|=static_cast<std::uint8_t>((1+unsigned(result))<<shift);
+        return result;
+    }
     const auto key=(*direct ^ (*direct >> 12))*2654435761u;
-    auto &saved=global.empty() ? recent[key>>24] : global[key>>16];
+    auto &saved=recent[key>>24];
     if (saved.target!=*direct) saved={*direct,thunk(*direct) || wrapper(*direct,3)};
     return saved.stops;
 }

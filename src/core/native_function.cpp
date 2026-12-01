@@ -26,8 +26,9 @@ void discover(const Image &image, std::uint32_t start, std::optional<std::uint32
     code.bound = end;
     code.inferred = !end.has_value();
     const auto region = image.at(start, true);
-    const auto bound = std::min<std::uint64_t>(std::uint64_t(start) + region.size(),
-                                               end ? std::uint64_t(*end) : std::uint64_t(start) + 65536);
+    const auto length = end ? std::min<std::size_t>(*end-start,region.size()) :
+                              image.inferred_length(start,std::min<std::size_t>(region.size(),65536));
+    const auto bound = std::uint64_t(start)+length;
     // An overlapping executable section can change which bytes Image::at
     // selects. Ordinary functions stay in one contiguous file-backed span.
     const bool contiguous = image.contiguous_code(start, static_cast<std::size_t>(bound - start));
@@ -113,7 +114,10 @@ void discover(const Image &image, std::uint32_t start, std::optional<std::uint32
             if (terminal(op))
                 break;
             if (after >= bound) {
-                issue("extent ends at fall-through");
+                if (code.inferred && length<region.size() && length<65536) {
+                    issue("fall-through reaches another function entry");
+                    code.resume_rva=static_cast<std::uint32_t>(after);
+                } else issue("extent ends at fall-through");
                 break;
             }
             ip = static_cast<std::uint32_t>(after);
@@ -1046,9 +1050,13 @@ FunctionBody plan_body(FunctionCode &code) {
             const auto &s = table->second;
             std::string text=std::string(s.alternate_entry ? "possible targets (" : "switch (")+
                              s.selector+" at +0x"+hex_rva(s.compare)+") { ";
-            for (std::size_t i=0; i<s.targets.size(); ++i) {
-                if (i && i%8 == 0) { literal(ip,std::move(text)); text.clear(); }
-                text+=std::to_string(i)+":+0x"+hex_rva(s.targets[i])+", ";
+            for (std::size_t i=0, groups=0; i<s.targets.size(); ++groups) {
+                const auto first=i++;
+                while (i<s.targets.size() && s.targets[i]==s.targets[first]) ++i;
+                if (groups && groups%8==0) { literal(ip,std::move(text)); text.clear(); }
+                text+=std::to_string(first);
+                if (i>first+1) text+=".."+std::to_string(i-1);
+                text+=":+0x"+hex_rva(s.targets[first])+", ";
             }
             literal(ip,text+"default:+0x"+hex_rva(s.otherwise)+" }");
             meaningful=true;

@@ -198,7 +198,8 @@ struct Code {
 };
 std::span<const std::uint8_t> extent(const Image &image, FlowRange r, unsigned inferred_limit) {
     auto bytes = image.at(r.start, true);
-    const auto count = r.end ? *r.end - r.start : inferred_limit;
+    const auto count = r.end ? *r.end - r.start :
+        image.inferred_length(r.start,std::min<std::size_t>(inferred_limit,bytes.size()));
     return bytes.first(std::min<std::size_t>(bytes.size(), count));
 }
 Code discover(const Image &image, FlowRange r, std::span<const std::uint8_t> bytes, std::span<const std::uint8_t> hints,

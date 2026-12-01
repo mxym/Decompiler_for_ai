@@ -1,5 +1,6 @@
 #include "native_switch.hpp"
 #include "native_decode.hpp"
+#include "native_noreturn.hpp"
 #include <cstring>
 
 namespace dfa::native {
@@ -18,7 +19,7 @@ bool high_byte(ZydisRegister r) { return r >= ZYDIS_REGISTER_AH && r <= ZYDIS_RE
 std::uint64_t low(unsigned width) { return width >= 64 ? UINT64_MAX : (UINT64_C(1) << width)-1; }
 bool modeled(ZydisMnemonic m) {
     return m==ZYDIS_MNEMONIC_MOV || m==ZYDIS_MNEMONIC_MOVZX || m==ZYDIS_MNEMONIC_MOVSXD ||
-           m==ZYDIS_MNEMONIC_AND || m==ZYDIS_MNEMONIC_ADD || m==ZYDIS_MNEMONIC_LEA ||
+           m==ZYDIS_MNEMONIC_AND || m==ZYDIS_MNEMONIC_ADD || m==ZYDIS_MNEMONIC_SUB || m==ZYDIS_MNEMONIC_LEA ||
            m==ZYDIS_MNEMONIC_NOP || m==ZYDIS_MNEMONIC_CMP || m==ZYDIS_MNEMONIC_JNBE;
 }
 using Window = std::span<const Instruction>;
@@ -59,6 +60,51 @@ Bits value_before(Window w, int before, ZydisRegister r, std::uint64_t mask, std
     }
 }
 
+bool table_address(const Instruction &v) {
+    return v.m==ZYDIS_MNEMONIC_LEA && reg(v.a,64) && v.b.type==ZYDIS_OPERAND_TYPE_MEMORY &&
+        v.address_width==64 && v.b.mem.base==ZYDIS_REGISTER_RIP && v.b.mem.index==ZYDIS_REGISTER_NONE;
+}
+bool nonvolatile(ZydisRegister r) {
+    return r==ZYDIS_REGISTER_RBX || r==ZYDIS_REGISTER_RBP || r==ZYDIS_REGISTER_RSI || r==ZYDIS_REGISTER_RDI ||
+           (r>=ZYDIS_REGISTER_R12 && r<=ZYDIS_REGISTER_R15);
+}
+// GCC can hoist the table address into a callee-saved register before the
+// dispatch loop. Establish one entry path; alternate entrances stay partial.
+std::optional<Instruction> entry_base(const Image &image, std::uint32_t start, std::uint32_t load,
+                                      ZydisRegister base) {
+    const auto fn=image.function_range(load);
+    if (!fn || fn->first!=start) return {};
+    std::optional<Instruction> definition;
+    NoReturnCalls exits(image);
+    for (auto ip=start; ip<load;) {
+        const auto bytes=image.at(ip,true);
+        ZydisDecodedInstruction ins;
+        ZydisDecodedOperand ops[ZYDIS_MAX_OPERAND_COUNT];
+        if (!ZYAN_SUCCESS(ZydisDecoderDecodeFull(&intel_decoder().decoder,bytes.data(),
+                std::min<std::size_t>(bytes.size(),load-ip),&ins,ops))) return {};
+        const auto after=ip+ins.length;
+        const auto cat=ins.meta.category;
+        if (cat==ZYDIS_CATEGORY_CALL) {
+            const auto dest=std::int64_t(after)+ins.raw.imm[0].value.s;
+            const auto target=ins.raw.imm[0].is_relative && dest>=0 && dest<image.pe.image_size ?
+                std::optional{static_cast<std::uint32_t>(dest)} : std::nullopt;
+            if (exits.stops(ip,target)) return {};
+            if (!nonvolatile(base)) definition.reset();
+        } else if (cat==ZYDIS_CATEGORY_UNCOND_BR || cat==ZYDIS_CATEGORY_RET || cat==ZYDIS_CATEGORY_SYSRET ||
+                   cat==ZYDIS_CATEGORY_INTERRUPT || cat==ZYDIS_CATEGORY_SYSTEM || cat==ZYDIS_CATEGORY_SYSCALL ||
+                   ins.mnemonic==ZYDIS_MNEMONIC_HLT || undefined_opcode(ins.mnemonic)) return {};
+        for (unsigned i=0;i<ins.operand_count;++i)
+            if (ops[i].type==ZYDIS_OPERAND_TYPE_REGISTER && parent(ops[i].reg.value)==base &&
+                (ops[i].actions & ZYDIS_OPERAND_ACTION_MASK_WRITE)) definition.reset();
+        if (ins.mnemonic==ZYDIS_MNEMONIC_LEA && reg(ops[0],64) && ops[0].reg.value==base) {
+            const Instruction v{ip,ins.mnemonic,ins.length,ins.address_width,ops[0],ops[1]};
+            if (table_address(v)) definition=v;
+        }
+        ip=after;
+    }
+    return definition;
+}
+
 std::optional<SwitchTable> resolve(const Image &image, Window w, std::uint32_t start, std::uint32_t end) {
     const int jump=static_cast<int>(w.size())-1;
     const auto result=w[jump].a.reg.value;
@@ -67,16 +113,14 @@ std::optional<SwitchTable> resolve(const Image &image, Window w, std::uint32_t s
     const auto base=w[add].b.reg.value;
     if (base==result) return {};
     const int load=writer(w,add,result), setup=writer(w,add,base);
-    if (load<0 || setup<0 || setup>=load) return {};
-    const auto &v=w[load], &lea=w[setup];
+    if (load<0 || setup>=load) return {};
+    const auto &v=w[load];
     const auto &mem=v.b;
     const bool relative=v.m==ZYDIS_MNEMONIC_MOVSXD;
     if ((!relative && v.m!=ZYDIS_MNEMONIC_MOV) || !reg(v.a,relative ? 64 : 32) ||
         mem.type!=ZYDIS_OPERAND_TYPE_MEMORY || mem.size!=32 || v.address_width!=64 ||
         mem.mem.base!=base || mem.mem.index==ZYDIS_REGISTER_NONE || mem.mem.scale!=4 ||
-        mem.mem.segment==ZYDIS_REGISTER_FS || mem.mem.segment==ZYDIS_REGISTER_GS ||
-        lea.m!=ZYDIS_MNEMONIC_LEA || !reg(lea.a,64) || lea.b.type!=ZYDIS_OPERAND_TYPE_MEMORY ||
-        lea.b.mem.base!=ZYDIS_REGISTER_RIP || lea.b.mem.index!=ZYDIS_REGISTER_NONE) return {};
+        mem.mem.segment==ZYDIS_REGISTER_FS || mem.mem.segment==ZYDIS_REGISTER_GS) return {};
     int guard=jump-1;
     while (guard>=0 && w[guard].m!=ZYDIS_MNEMONIC_JNBE) --guard;
     if (guard<1 || guard>=load) return {};
@@ -84,9 +128,18 @@ std::optional<SwitchTable> resolve(const Image &image, Window w, std::uint32_t s
     if (cmp.m!=ZYDIS_MNEMONIC_CMP || !reg(cmp.a) || high_byte(cmp.a.reg.value) ||
         cmp.b.type!=ZYDIS_OPERAND_TYPE_IMMEDIATE || cmp.b.imm.value.u>=65536 ||
         branch.a.type!=ZYDIS_OPERAND_TYPE_IMMEDIATE || !branch.a.imm.is_relative) return {};
-    std::uint32_t first=std::min(lea.ip,cmp.ip);
+    std::uint32_t first=cmp.ip;
     const auto tested=value_before(w,guard-1,cmp.a.reg.value,low(cmp.a.size),first);
     if (value_before(w,load,mem.mem.index,UINT64_MAX,first)!=tested) return {};
+    std::optional<Instruction> hoisted;
+    if (setup<0) {
+        if (w[jump].ip-start>switch_entry_window) return {};
+        hoisted=entry_base(image,start,v.ip,base);
+        if (!hoisted) return {};
+    }
+    const auto &lea=hoisted ? *hoisted : w[setup];
+    if (!table_address(lea)) return {};
+    first=std::min(first,lea.ip);
     const auto otherwise=std::int64_t(branch.ip)+branch.length+branch.a.imm.value.s;
     const auto origin=std::int64_t(lea.ip)+lea.length+lea.b.mem.disp.value;
     const auto table=origin+mem.mem.disp.value;

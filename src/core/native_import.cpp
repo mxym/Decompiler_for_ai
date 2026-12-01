@@ -52,23 +52,79 @@ std::vector<Image::ImportRange> import_ranges(const Image &image) {
     }
     return {};
 }
-} // namespace
-
-std::optional<std::pair<std::uint32_t, std::uint32_t>> Image::function_range(std::uint32_t rva) const {
-    const auto &dir = pe.exception;
-    const auto table = at(dir.rva);
-    std::size_t lo = 0, hi = std::min<std::size_t>(dir.size,table.size()) / 12;
+std::span<const std::uint8_t> runtime_table(const Image &image) {
+    const auto table=image.at(image.pe.exception.rva);
+    return table.first(std::min<std::size_t>(image.pe.exception.size,table.size()));
+}
+std::size_t next_runtime(std::span<const std::uint8_t> table,std::uint32_t rva) {
+    std::size_t lo=0, hi=table.size()/12;
     while (lo < hi) {
         const auto mid = lo + (hi-lo)/2;
         if (integer<std::uint32_t>(table.data()+mid*12) <= rva) lo=mid+1;
         else hi=mid;
     }
+    return lo;
+}
+} // namespace
+
+std::optional<std::pair<std::uint32_t, std::uint32_t>> Image::function_range(std::uint32_t rva) const {
+    const auto table=runtime_table(*this);
+    const auto lo=next_runtime(table,rva);
     if (!lo) return {};
     const auto row=table.data()+(lo-1)*12;
     const auto begin=integer<std::uint32_t>(row), end=integer<std::uint32_t>(row+4);
     if (begin<=rva && rva<end && end<=pe.image_size && !at(begin,true).empty())
         return std::pair{begin,end};
     return {};
+}
+
+const std::vector<std::uint32_t> &Image::executable_exports() const {
+    // Leaf functions need no unwind row. Their exported entries still bound
+    // an inferred body, including aliases and ordinal-only functions.
+    std::call_once(export_entries_once,[&] {
+        const auto dir=xref_dirs.exports;
+        const auto header=at(dir.rva);
+        if (!dir.present || dir.size<40 || header.size()<40) return;
+        const auto count=integer<std::uint32_t>(header.data()+20);
+        const auto addresses=at(integer<std::uint32_t>(header.data()+28));
+        if (count>addresses.size()/4) return;
+        for (std::uint32_t i=0;i<count;++i) {
+            const auto rva=integer<std::uint32_t>(addresses.data()+4ull*i);
+            if (rva && !(rva>=dir.rva && rva-dir.rva<dir.size) && !at(rva,true).empty())
+                export_entries.push_back(rva);
+        }
+        std::sort(export_entries.begin(),export_entries.end());
+        export_entries.erase(std::unique(export_entries.begin(),export_entries.end()),export_entries.end());
+    });
+    return export_entries;
+}
+
+std::size_t Image::inferred_length(std::uint32_t start,std::size_t limit) const {
+    auto shorten=[&](std::uint32_t boundary) {
+        if (boundary>start) limit=std::min<std::size_t>(limit,boundary-start);
+    };
+    shorten(pe.entry_rva);
+    const auto table=runtime_table(*this);
+    const auto next=next_runtime(table,start);
+    if (next<table.size()/12) {
+        const auto *row=table.data()+next*12;
+        const auto begin=integer<std::uint32_t>(row), end=integer<std::uint32_t>(row+4);
+        if (begin<end && end<=pe.image_size && !at(begin,true).empty()) shorten(begin);
+    }
+    const auto &exports=executable_exports();
+    const auto it=std::upper_bound(exports.begin(),exports.end(),start);
+    if (it!=exports.end()) shorten(*it);
+    return limit;
+}
+
+std::optional<std::uint32_t> Image::preceding_export(std::uint32_t target) const {
+    const auto &exports=executable_exports();
+    const auto it=std::upper_bound(exports.begin(),exports.end(),target);
+    if (it==exports.begin()) return {};
+    const auto start=*std::prev(it), delta=target-start;
+    if (delta>=65536 || delta>=at(start,true).size() || !contiguous_code(start,delta+1) ||
+        inferred_length(start,delta+1)<=delta) return {};
+    return start;
 }
 
 std::optional<std::uint32_t> Image::export_rva(std::string_view name) const {
@@ -99,8 +155,14 @@ std::optional<std::uint32_t> Image::export_rva(std::string_view name) const {
     const auto index = integer<std::uint16_t>(ordinals.data()+2ull*lo);
     if (index >= functions) return {};
     const auto rva = integer<std::uint32_t>(addresses.data()+4ull*index);
-    if (!rva || (rva >= dir.rva && rva-dir.rva < dir.size) || at(rva).empty()) return {};
-    return rva;
+    if (!rva || rva>=pe.image_size || (rva>=dir.rva && rva-dir.rva<dir.size)) return {};
+    if (!at(rva).empty()) return rva;
+    // Exported zero-initialized storage has an address and incoming references
+    // even when the loader supplies every byte at runtime.
+    for (const auto &s : pe.sections) {
+        if (rva>=s.rva && rva-s.rva>=s.raw_size && rva-s.rva<s.vsize) return rva;
+    }
+    return {};
 }
 
 std::string Image::import_slot_name(std::uint32_t slot) const {

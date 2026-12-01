@@ -6,17 +6,32 @@ namespace dfa::native {
 namespace {
 // Fold volatile integer values. A single ordinary load may move into the return
 // expression only when it remains unconditional and is evaluated exactly once.
+enum Precedence : unsigned { BitOr=1, BitXor, BitAnd, Shift, Sum, Product, Atom };
 struct Value {
     std::string text;
     unsigned width = 64;
+    // Dropping a truncation is valid only inside another operation that
+    // discards at least the same high bits. Widening and right shifts use text.
+    std::string low_expression;
+    unsigned low_width = 0;
+    Precedence precedence = Atom;
 };
 
 std::string cast(unsigned bits, const std::string &v, bool sign = false) {
     return (sign ? "i" : "u") + std::to_string(bits) + "(" + v + ")";
 }
+std::string low_term(const Value &v,unsigned bits,unsigned precedence) {
+    if (bits>v.low_width) return v.text;
+    return v.precedence<precedence ? "("+v.low_expression+")" : v.low_expression;
+}
+Value modular(unsigned bits,std::string expr,Precedence precedence) {
+    return {cast(bits,expr),bits,std::move(expr),bits,precedence};
+}
 Value narrow(Value v, unsigned bits) {
-    if (v.width > bits)
-        v.text = cast(bits, v.text);
+    if (v.width > bits) {
+        const auto precedence=bits<=v.low_width ? v.precedence : Atom;
+        return modular(bits,low_term(v,bits,0),precedence);
+    }
     v.width = bits;
     return v;
 }
@@ -155,12 +170,13 @@ ZydisMnemonic branch_for_select(ZydisMnemonic m) {
 
 std::optional<Value> address(const State &s, const FunctionOp &op, bool load = false) {
     const auto &mem = op.ops[1].mem;
+    const auto width = load ? unsigned(op.ins.address_width) : std::min<unsigned>(op.ins.address_width, op.ops[0].size);
     std::string expr;
     if (mem.base != ZYDIS_REGISTER_NONE) {
         const auto base = read_reg(s, mem.base);
         if (!base)
             return {};
-        expr = base->text;
+        expr = load && mem.index==ZYDIS_REGISTER_NONE && !mem.disp.value ? base->text : low_term(*base,width,Sum);
     }
     if (mem.index != ZYDIS_REGISTER_NONE) {
         const auto idx = read_reg(s, mem.index);
@@ -168,7 +184,7 @@ std::optional<Value> address(const State &s, const FunctionOp &op, bool load = f
             return {};
         if (!expr.empty())
             expr += " + ";
-        expr += idx->text;
+        expr += low_term(*idx,width,mem.scale>1 ? Product : Sum);
         if (mem.scale > 1)
             expr += " * " + std::to_string(mem.scale);
     }
@@ -179,10 +195,9 @@ std::optional<Value> address(const State &s, const FunctionOp &op, bool load = f
     } else if (expr.empty()) {
         expr = std::to_string(d);
     }
-    const auto width = load ? unsigned(op.ins.address_width) : std::min<unsigned>(op.ins.address_width, op.ops[0].size);
     if (load && mem.index == ZYDIS_REGISTER_NONE && !d && width == 64)
         return Value{expr, width};
-    return Value{cast(width, expr), width};
+    return modular(width,std::move(expr),Sum);
 }
 
 std::optional<Value> compute(const FunctionOp &op, State &s) {
@@ -232,37 +247,43 @@ std::optional<Value> compute(const FunctionOp &op, State &s) {
     if (!b)
         return {};
     const char *symbol;
+    Precedence precedence;
     switch (m) {
     case ZYDIS_MNEMONIC_ADD:
-        symbol = " + ";
+        symbol = " + "; precedence=Sum;
         break;
     case ZYDIS_MNEMONIC_SUB:
-        symbol = " - ";
+        symbol = " - "; precedence=Sum;
         break;
     case ZYDIS_MNEMONIC_IMUL:
-        symbol = " * ";
+        symbol = " * "; precedence=Product;
         break;
     case ZYDIS_MNEMONIC_AND:
-        symbol = " & ";
+        symbol = " & "; precedence=BitAnd;
         break;
     case ZYDIS_MNEMONIC_OR:
-        symbol = " | ";
+        symbol = " | "; precedence=BitOr;
         break;
     case ZYDIS_MNEMONIC_XOR:
-        symbol = " ^ ";
+        symbol = " ^ "; precedence=BitXor;
         break;
     case ZYDIS_MNEMONIC_SHL:
     case ZYDIS_MNEMONIC_SHR:
     case ZYDIS_MNEMONIC_SAR: {
         const auto source = m == ZYDIS_MNEMONIC_SAR ? cast(width, a->text, true) : a->text;
-        const auto expr = source + (m == ZYDIS_MNEMONIC_SHL ? " << " : " >> ") + "(" + b->text + " & " +
-                          std::to_string(width == 64 ? 63 : 31) + ")";
-        return Value{cast(width, expr), width};
+        const auto &count=op.ops[1];
+        const unsigned mask=width==64 ? 63 : 31;
+        const auto amount=count.type==ZYDIS_OPERAND_TYPE_IMMEDIATE ? std::to_string(count.imm.value.u & mask) :
+            "("+b->text+" & "+std::to_string(mask)+")";
+        auto expr=source+(m==ZYDIS_MNEMONIC_SHL ? " << " : " >> ")+amount;
+        if (m==ZYDIS_MNEMONIC_SHR) return Value{"("+expr+")",width};
+        return modular(width,std::move(expr),Shift);
     }
     default:
         return {};
     }
-    return Value{cast(width, a->text + symbol + b->text), width};
+    return modular(width,low_term(*a,width,precedence)+symbol+
+        low_term(*b,width,precedence+unsigned(m==ZYDIS_MNEMONIC_SUB)),precedence);
 }
 
 std::optional<std::string> evaluate(const FunctionCode &code, std::uint32_t ip, State s, unsigned &fuel,

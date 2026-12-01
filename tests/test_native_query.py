@@ -76,7 +76,8 @@ def eval_u32(node, arg):
         assert len(node.args) == 1 and not node.keywords
         return eval_u32(node.args[0], arg) & 0xffffffff
     if isinstance(node, ast.BinOp):
-        ops = {ast.Add: operator.add, ast.Sub: operator.sub, ast.BitXor: operator.xor, ast.Mult: operator.mul}
+        ops = {ast.Add: operator.add, ast.Sub: operator.sub, ast.BitXor: operator.xor, ast.Mult: operator.mul,
+               ast.BitAnd: operator.and_, ast.RShift: operator.rshift, ast.LShift: operator.lshift}
         return ops[type(node.op)](eval_u32(node.left, arg), eval_u32(node.right, arg))
     raise AssertionError(ast.dump(node))
 
@@ -277,6 +278,17 @@ def main():
         assert "return (u32(arg1) < u32(arg2));" in setcc, setcc
         load = function("load", "8b 01 83 c0 07 c3")
         assert "return u32(mem32[arg1] + 7);" in load, load
+        # Unsigned shifts use the written register width, even if an earlier
+        # LEA widened the input. Constants use x86's masked shift count.
+        shifts = function("length-bound", "89 c8 89 ca c1 e8 2c c1 ea 0e 8d 44 01 0d c1 e9 19 01 d0 01 c8 c3")
+        expr = ast.parse(shifts.split("return ",1)[1].split(";",1)[0],mode="eval").body
+        for arg in (0,1,0xffffffff,0x80000000,0x12345678abcdef01):
+            n = arg & 0xffffffff
+            assert eval_u32(expr,arg)==(n+(n>>12)+(n>>14)+(n>>25)+13)&0xffffffff
+        widened = function("widen-before-shift", "89 c8 83 c0 01 48 c1 e8 01 c3")
+        expr = ast.parse(widened.split("return ",1)[1].split(";",1)[0],mode="eval").body
+        for arg in (0xffffffff,0x80000000,0x12345678abcdef01):
+            assert eval_u32(expr,arg)==((arg+1)&0xffffffff)>>1
         dropped = function("preserve-read", "8b 01 31 c0 c3")
         assert "mem32[rcx]" in dropped and "return 0" not in dropped, dropped
         doubled = function("single-read", "8b 01 01 c0 c3")
