@@ -81,6 +81,7 @@ class ParallelSearch {
     }
 
 public:
+    static constexpr std::size_t window_size = 128u << 20;
     ParallelSearch() {
         threads.reserve(search_workers() - 1);
         for (unsigned i = 1; i < search_workers(); ++i) {

@@ -239,6 +239,7 @@ class SearchPlan {
     std::optional<search_detail::ParallelSearch> workers;
     std::vector<search_detail::GpuPatterns::Hit> gpu_hits;
     bool gpu_failed = false;
+    std::size_t cpu_starts = 0;
     std::size_t max_size = 0, prefix = 0;
     bool matches_zeroes = false;
     std::vector<std::uint8_t> shift;
@@ -527,6 +528,7 @@ struct FileSearch {
     }
 
     using ByteRanges = std::vector<std::pair<std::size_t,std::size_t>>;
+    static constexpr std::size_t cpu_window_size = 1u << 20;
     static constexpr std::size_t gpu_window_size = 4u << 20;
 
     void window(std::span<const std::uint8_t> bytes, std::size_t base, std::size_t begin, std::size_t end) {
@@ -538,13 +540,21 @@ struct FileSearch {
         // only each surviving window plus the suffix needed to verify matches.
         try {
             if (!plan.gpu_patterns) {
-                if (auto *d = gpu::Device::get(options.gpu)) {
+                // A capped single-term lookup often finishes with a handful
+                // of CPU hits. Larger batches can open OpenCL while the host
+                // consumes its input. A ready queue is available to either.
+                const auto wave = search_detail::ParallelSearch::window_size;
+                const bool full_search = plan.terms.size() > 2 || options.build_index || !options.max_matches;
+                const bool bulk = plan.cpu_starts >= (full_search ? cpu_window_size : wave);
+                if (auto *d = gpu::Device::poll(options.gpu, bulk)) {
                     std::vector<const search_detail::Pattern *> terms;
                     for (const auto &term : plan.terms)
                         terms.push_back(&term.pattern);
                     plan.gpu_patterns.emplace(*d, terms, options.ignore_case);
                 } else {
-                    plan.gpu_failed = true;
+                    plan.cpu_starts += std::min(end - begin, wave - plan.cpu_starts);
+                    cpu_window(bytes, base, begin, end);
+                    return;
                 }
             }
             while (plan.gpu_patterns && begin < end) {
@@ -628,7 +638,7 @@ struct FileSearch {
                 while (begin < last) {
                     // Once the first window has selected a device, feed full GPU tiles.
                     // Reuse the same input buffer and its cross-window suffix.
-                    const auto step = plan.gpu_patterns ? gpu_window_size : (std::size_t(1) << 20);
+                    const auto step = plan.gpu_patterns ? gpu_window_size : cpu_window_size;
                     const auto end = begin + std::min(step, last - begin);
                     const auto wanted = end - base + std::min(ahead, length - end);
                     if (buffer.size() < wanted)

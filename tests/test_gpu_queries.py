@@ -46,7 +46,7 @@ def check(exe, mode, tmp):
     if mode == "on":
         assert re.search(r"search=[1-9]", trace), trace
         first, first_trace = run(tiny, "search-in .rdata hello\n", gpu="auto")
-        assert first == rows[:1] and re.search(r"search=[1-9]", first_trace), first_trace
+        assert first == rows[:1] and "dfa GPU" not in first_trace, first_trace
     else:
         assert "dfa GPU" not in trace, trace
 
@@ -427,12 +427,14 @@ def check(exe, mode, tmp):
     code.write_bytes(pe)
     commands = [f"{ip:x}" for ip in reversed(entries)]
     request = f"function-asm {','.join(commands)} 8\n"
-    rows, batch_trace = run(code, request, gpu="auto" if mode == "on" else mode)
+    rows, batch_trace = run(code, request + "search-in 0..2 MZ\n", gpu="auto" if mode == "on" else mode)
     single, _ = run(code, "".join(f"function-asm {ip} 8\n" for ip in commands), gpu="off")
     assert [item["answer"] for item in rows[0]["functions"]] == single
+    assert [(hit["offset"], hit["encoding"]) for hit in rows[1]["hits"]] == [(0, "ascii")]
     if mode == "on":
         launches = re.search(r"\bdecode=(\d+)", batch_trace)
         assert launches and int(launches[1]) >= 2, batch_trace
+        assert re.search(r"\bsearch=[1-9]", batch_trace), batch_trace
 
     # Many addresses can resolve to just two functions. Preserve every spelling
     # and its position in the reply while staging the two extents only once.

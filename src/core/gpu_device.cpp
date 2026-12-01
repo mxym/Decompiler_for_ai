@@ -1,8 +1,11 @@
 #include "gpu_device.hpp"
 #include "gpu_source.hpp"
 #include <algorithm>
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
+#include <future>
+#include <memory>
 #include <stdexcept>
 #include <vector>
 #ifdef _WIN32
@@ -12,7 +15,7 @@
 #endif
 
 namespace dfa::gpu {
-Device::Device() {
+Device::Device(const std::atomic_bool *closing) {
     trace = std::getenv("DFA_GPU_TRACE") != nullptr;
     error = "no OpenCL 1.2 GPU driver available";
 #ifdef _WIN32
@@ -24,6 +27,11 @@ Device::Device() {
 #endif
     if (!library)
         return;
+    auto cancelled = [&] {
+        if (!closing || !closing->load(std::memory_order_relaxed)) return false;
+        error = "initialization cancelled";
+        return true;
+    };
 #define DFA_LOAD(f)                                                                                                    \
     if (!(f = reinterpret_cast<decltype(f)>(symbol("cl" #f))))                                                         \
     return
@@ -49,7 +57,7 @@ Device::Device() {
     DFA_LOAD(ReleaseContext);
 #undef DFA_LOAD
     cl_uint n = 0;
-    if (GetPlatformIDs(0, nullptr, &n) || !n)
+    if (cancelled() || GetPlatformIDs(0, nullptr, &n) || !n || cancelled())
         return;
     std::vector<cl_platform_id> platforms(n);
     if (GetPlatformIDs(n, platforms.data(), nullptr))
@@ -82,6 +90,7 @@ Device::Device() {
         return a.unified != b.unified ? a.unified < b.unified : a.memory > b.memory;
     });
     for (const auto &c : candidates) {
+        if (cancelled()) return;
         char label[256]{};
         GetDeviceInfo(c.id, CL_DEVICE_NAME, sizeof(label) - 1, label, nullptr);
         name = label;
@@ -89,6 +98,7 @@ Device::Device() {
         context = CreateContext(nullptr, 1, &c.id, nullptr, nullptr, &rc);
         if (!context)
             continue;
+        if (cancelled()) return;
         queue = CreateCommandQueue(context, c.id, 0, &rc);
         const char *src = source;
         if (queue)
@@ -149,16 +159,51 @@ Device::~Device() {
         dlclose(library);
 #endif
 }
-Device *Device::get(GpuMode mode,bool initialize_auto) {
-    thread_local Device *ready=nullptr;
-    if (mode == GpuMode::Off)
-        return nullptr;
-    if (mode==GpuMode::Auto && !initialize_auto) return ready;
-    thread_local Device device;
-    if (device.error.empty()) return ready=&device;
+namespace {
+struct LocalDevice {
+    // The future joins before this flag is destroyed. Abandon the remaining
+    // driver stages when the calling thread has finished its last request.
+    std::atomic_bool closing{false};
+    std::unique_ptr<Device> device;
+    std::future<std::unique_ptr<Device>> opening;
+    bool launch_failed = false;
+    ~LocalDevice() { closing.store(true, std::memory_order_relaxed); }
+};
+LocalDevice &local_device() {
+    thread_local LocalDevice state;
+    return state;
+}
+}
+Device *Device::get(GpuMode mode, bool initialize_auto) {
+    if (mode == GpuMode::Off) return nullptr;
+    auto &state = local_device();
+    if (state.opening.valid()) {
+        if (mode == GpuMode::Auto && !initialize_auto &&
+            state.opening.wait_for(std::chrono::seconds(0)) != std::future_status::ready) return nullptr;
+        state.device = state.opening.get();
+    }
+    if (!state.device) {
+        if (mode == GpuMode::Auto && !initialize_auto) return nullptr;
+        state.device.reset(new Device);
+    }
+    if (state.device->error.empty()) return state.device.get();
     if (mode == GpuMode::On)
-        throw std::runtime_error(device.error);
+        throw std::runtime_error(state.device->error);
     return nullptr;
+}
+Device *Device::poll(GpuMode mode, bool start_auto) {
+    if (mode != GpuMode::Auto) return get(mode);
+    auto &state = local_device();
+    if (start_auto && !state.device && !state.opening.valid() && !state.launch_failed) {
+        try {
+            state.opening = std::async(std::launch::async, [stop = &state.closing] {
+                return std::unique_ptr<Device>(new Device(stop));
+            });
+        } catch (const std::system_error &) {
+            state.launch_failed = true;
+        }
+    }
+    return get(mode, false);
 }
 bool Device::reserve(Buffer &b, std::size_t bytes, cl_mem_flags flags) {
     if (!bytes || bytes > max_allocation)

@@ -1,4 +1,5 @@
 #pragma once
+#include <atomic>
 #include "dfa/gpu.hpp"
 #define CL_TARGET_OPENCL_VERSION 120
 #include <CL/cl.h>
@@ -45,6 +46,9 @@ class Device {
 public:
     // Initialize on the first eligible request. Auto falls back if the driver is unavailable.
     static Device *get(GpuMode mode,bool initialize_auto=true);
+    // The caller can process the current work on its CPU while the driver
+    // opens. Forced GPU mode still waits and propagates driver errors.
+    static Device *poll(GpuMode mode,bool start_auto);
     ~Device();
     bool reserve(Buffer &buffer, std::size_t bytes, cl_mem_flags flags);
     bool write(const Buffer &buffer, const void *data, std::size_t bytes, std::size_t offset = 0);
@@ -65,7 +69,7 @@ public:
     std::uint64_t completed_pages = 0;
 
 private:
-    Device();
+    explicit Device(const std::atomic_bool *closing = nullptr);
     void *library = nullptr;
     cl_context context = nullptr;
     cl_command_queue queue = nullptr;

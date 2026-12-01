@@ -238,7 +238,7 @@ class BlockIndex {
     // trailing prefix can exclude future matches. Holes stay eligible.
     void observe(std::span<const std::uint8_t> bytes,std::size_t origin,std::size_t first,std::size_t end,
                  ParallelSearch *workers=nullptr) {
-        if (loaded() || !cacheable() || first>=end || end>bytes.size() ||
+        if (loaded() || first>=end || end>bytes.size() ||
             origin>size_ || bytes.size()>size_-origin) return;
         const auto visible=origin+bytes.size(), finish=origin+end;
         auto pos=origin+first;
