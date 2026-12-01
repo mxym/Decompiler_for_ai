@@ -25,6 +25,14 @@ def check_explain_cases(exe, directory, program):
         "pad_target": "75 01 90 90 90 c3",
         "invalid_opcode": "89 02 0f b9 c0 31 c0 c3",
         "far_return": "89 c8 83 c0 01 cb",
+        "min_store": "39 d1 0f 47 ca 41 89 08 c3",
+        "min_side_entry": "75 02 39 d1 0f 47 ca 41 89 08 c3",
+        "select_flags": "39 d1 0f 47 ca 11 d0 41 89 08 c3",
+        "select_memory": "39 d1 0f 47 08 41 89 08 c3",
+        "set_mask": "f7 c1 04 00 00 00 0f 95 02 c3",
+        "set_flags": "39 d1 0f 92 c1 11 c0 41 89 08 c3",
+        "unary": "8b 01 f7 d8 41 ff 00 89 02 c3",
+        "single_pad": "89 02 0f 1f 44 00 00 89 01 c3",
         "leaf": "89 c8 83 c0 01 c3",
     }
     bodies = [bytes.fromhex(text) for text in samples.values()]
@@ -72,6 +80,13 @@ def check_explain_cases(exe, directory, program):
         assert "ud1" in content(item["answer"]) and "xor" not in content(item["answer"])
     assert "return u32" not in text["far_return"] and "asm { ret" in text["far_return"]
     assert "arg1" in text["leaf"]
+    assert "ecx = min(u32(ecx), u32(edx));" in text["min_store"],text["min_store"]
+    for name in ("min_side_entry","select_flags","select_memory"):
+        assert "min(" not in text[name] and "cmovnbe " in text[name],(name,text[name])
+    assert "mem8[rdx] = ((ecx & 4) != 0);" in text["set_mask"],text["set_mask"]
+    assert "setb cl" in text["set_flags"] and "adc eax, eax" in text["set_flags"],text["set_flags"]
+    assert "eax = -eax;" in text["unary"] and "mem32[r8]++;" in text["unary"],text["unary"]
+    assert "nop" not in text["single_pad"] and "mem32[rcx]" in text["single_pad"],text["single_pad"]
 
     first, middle, last = (query(addr["update"], "--native-limit=2", f"--native-skip={n}") for n in (0, 2, 4))
     assert [first["next_skip"], middle["next_skip"], last["limited"]] == [2, 4, False]

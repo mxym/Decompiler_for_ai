@@ -10,6 +10,7 @@
 #include <vector>
 
 namespace dfa {
+inline constexpr std::uint32_t default_native_limit=12;
 enum class NativeMode { None, Assembly, References, Branch, Origin, Explain, Decompile, FunctionAssembly, Ghidra,
                         Session, Search, SearchNext, Guards, LinearAssembly, Bytes, Handlers, Calls };
 

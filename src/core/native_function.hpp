@@ -60,6 +60,9 @@ std::string hex_rva(std::uint64_t value);
 std::string format_flow_instruction(const Image &image, std::uint32_t rva, unsigned length,
                                     std::optional<std::uint32_t> direct);
 bool comparison_supported(ZydisMnemonic operation, ZydisMnemonic branch);
+ZydisMnemonic branch_for_select(ZydisMnemonic mnemonic);
+std::optional<std::string> register_extremum(ZydisMnemonic branch,unsigned bits,std::string left,std::string right,
+                                             const std::string &yes,const std::string &no);
 std::optional<std::string> comparison_condition(ZydisMnemonic operation, ZydisMnemonic branch, unsigned bits,
                                                 std::string left, std::string right);
 std::optional<std::string> leaf_return(const FunctionCode &code, std::uint32_t entry);
@@ -67,7 +70,7 @@ struct FloatResult { unsigned bits=0; bool file_constants=false; };
 std::optional<std::string> float_leaf(const Image &image, const FunctionCode &code, std::uint32_t entry,
                                       FloatResult &result);
 // Rows refer to decoded instructions owned by this function's arena.
-enum class BodyRowKind : std::uint8_t { Text, Statement, Assembly, ShortAssembly, Update, PointerLoad, Copy, Stack, Condition };
+enum class BodyRowKind : std::uint8_t { Text, Statement, Assembly, ShortAssembly, Update, PointerLoad, Copy, Stack, Condition, Select };
 struct BodyRow {
     std::uint32_t rva;
     BodyRowKind kind;

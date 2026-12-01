@@ -146,6 +146,8 @@ def check_float_returns(path,query,session):
             data[at:at+len(name)+1]=name+b"\0"
             at+=len(name)+1
         path.write_bytes(data)
-        direct,alias,origin=session("explain 1000\nexplain alias\norigin 1008,xmm0.f32\n")
-        assert direct==alias and ("XMM0.f32 low lane" in direct["scope"])!=vector,direct
+        direct,alias,translated,origin=session("explain 1000\nexplain alias\ndecompile alias\norigin 1008,xmm0.f32\n")
+        assert direct==alias,direct
+        assert ("XMM0.f32 low lane" in translated["scope"])!=vector,translated
+        if vector: assert "Win64 arguments" not in direct["scope"],direct
         assert ("Win64 arg" in str(origin))!=vector,origin

@@ -290,6 +290,10 @@ def main():
         assert " == " in equal and "min(" not in equal and "max(" not in equal
         fallback=function("sum-or-default","8d 04 11 85 c0 ba 17 00 00 00 0f 44 c2 c3")
         assert "return (u32(arg1 + arg2) ?: 23);" in fallback,fallback
+        wrapping=function("add-or-default","89 c8 83 c0 01 0f 44 c2 c3")
+        assert "return (u32(arg1 + 1) ?: u32(arg2));" in wrapping,wrapping
+        carry=function("add-carry","89 c8 83 c0 01 0f 42 c2 c3")
+        assert "return " not in carry and "cmovb " in carry,carry
         masked=function("test-mask","8d 04 11 85 c8 ba 17 00 00 00 0f 44 c2 c3")
         assert " ? " in masked and " ?: " not in masked,masked
         partial_test=function("low-test","48 8d 04 11 85 c0 ba 17 00 00 00 48 0f 44 c2 c3")
@@ -298,6 +302,16 @@ def main():
         assert "return (u32(arg1) < u32(arg2));" in setcc, setcc
         load = function("load", "8b 01 83 c0 07 c3")
         assert "return u32(mem32[arg1] + 7);" in load, load
+        quantity=function("quantity","0f b7 41 06 83 c0 05 c3")
+        assert "return mem16[arg1 + 6] + 5;" in quantity,quantity
+        clamped=function("clamped-record","0f b7 41 06 83 c0 0b 39 d0 0f 47 c2 c3")
+        assert "return min(mem16[arg1 + 6] + 11, u32(arg2));" in clamped,clamped
+        bucket=function("bucket","0f b7 41 06 83 e0 07 8d 44 40 05 c3")
+        assert "return (mem16[arg1 + 6] & 7) * 3 + 5;" in bucket,bucket
+        lazy=function("unconditional-load","0f b7 41 06 85 d2 41 0f 44 c0 c3")
+        assert "return " not in lazy and lazy.count("[rcx+6]")==1,lazy
+        address32=function("address-size","67 0f b7 41 06 83 c0 05 c3")
+        assert "mem16[u32(" in address32,address32
         # Unsigned shifts use the written register width, even if an earlier
         # LEA widened the input. Constants use x86's masked shift count.
         shifts = function("length-bound", "89 c8 89 ca c1 e8 2c c1 ea 0e 8d 44 01 0d c1 e9 19 01 d0 01 c8 c3")

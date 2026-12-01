@@ -14,7 +14,7 @@ struct Options {
     std::filesystem::path path;
     Mode mode = Mode::None;
     std::string address, from;
-    std::uint32_t limit = 12, skip = 0;
+    std::uint32_t limit = default_native_limit, skip = 0;
     bool json = false, zh = false, compact = false, header = false, header_first = false, list = false;
     bool extract = false, budget_set = false, all_rows = false;
     GpuMode gpu = GpuMode::Auto;
