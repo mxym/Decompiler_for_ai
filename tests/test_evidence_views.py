@@ -802,6 +802,30 @@ def check(exe, root):
             else: assert not slot_page["lines"],slot_page
             assert not query("--xref=off:450")["lines"]
 
+    # A biased unsigned range selects slots beyond the speculative backward
+    # search window. Four real fixups bracket both accepted endpoints.
+    data=image()
+    data.extend(bytes(0xe00-len(data)))
+    sh=0x98+240+40
+    struct.pack_into("<I",data,sh+8,0xa00)
+    struct.pack_into("<I",data,sh+16,0xa00)
+    code=bytearray.fromhex("8d 41 9c 83 f8 29 76 01 c3 89 c9 48 8d 05")
+    code+=struct.pack("<i",-(0x1000+len(code)+4))
+    read=0x1000+len(code)
+    code+=bytes.fromhex("48 8b 84 c8 00 20 00 00 c3")
+    data[0x200:0x200+len(code)]=code
+    data[0x410:0x416]=b"world\0"
+    indices=(99,100,141,142)
+    for i in indices: struct.pack_into("<Q",data,0x400+8*i,base+0x2010)
+    struct.pack_into("<II",data,0x98+136,0x20a0,12)
+    struct.pack_into("<III",data,0x4a0,0x1000,0x1000+len(code),0)
+    struct.pack_into("<II",data,0x98+112+5*8,0x20c0,16)
+    struct.pack_into("<II4H",data,0x4c0,0x2000,16,*(0xa000+8*i for i in indices))
+    path.write_bytes(data)
+    hits=query("--xref=str:0x410")["lines"]
+    assert [x["rva"] for x in hits]==[0x2318,0x2320,read,0x2468,read,0x2470],hits
+    assert [x["text"].split("=")[-1] for x in hits if x["rva"]==read]==["100","141"]
+
     # References to a table include ordinary memory reads before the readers
     # we want. Cross both a result page and an internal xref page.
     other=bytes.fromhex("48 8b 15 00 00 00 00 c3")
