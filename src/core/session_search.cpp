@@ -280,6 +280,21 @@ bool SessionSearch::consume_hits(NativeAnswer &out, unsigned limit) {
         found_end = 0;
     return false;
 }
+bool SessionSearch::SavedQuery::project(std::size_t begin,std::size_t end,std::vector<NativeAnswer::Hit> &result) const {
+    if (end-offset>verified) return false;
+    const auto width=[&](const auto &hit){return hit.encoding=="utf16le" ? wide_size : word.size();};
+    auto it=hits.begin();
+    for (;it!=hits.end() && it->offset<begin;++it) {
+        // Starting inside a greedy match can expose previously skipped,
+        // overlapping matches of that encoding, even far beyond this boundary.
+        if (begin-it->offset<width(*it)) return false;
+    }
+    result.clear();
+    for (;it!=hits.end() && it->offset<end;++it)
+        if (width(*it)<=end-it->offset) result.push_back(*it);
+    return true;
+}
+
 NativeAnswer SessionSearch::query(std::string_view word, std::uint32_t limit, bool resume) {
     NativeAnswer out;
     if (resume && !active) {
@@ -294,16 +309,24 @@ NativeAnswer SessionSearch::query(std::string_view word, std::uint32_t limit, bo
         active = true;
         saved_slot = saved_count;
         replay_pos = 0;
+        projected = false;
         if (word.size() <= (16u << 10)) {
-            const auto it = std::find_if(saved.begin(), saved.end(), [&](const auto &entry) {
-                if (entry.word != word) return false;
-                if (entry.offset == file_offset && entry.length == data.size()) return true;
-                // A complete miss is valid for every enclosed range. Positive matches
-                // can overlap the new boundary and must keep their original scope.
-                return entry.complete && entry.hits.empty() && entry.offset <= file_offset &&
-                       file_offset + data.size() <= entry.offset + entry.length;
-            });
-            saved_slot = static_cast<std::size_t>(it - saved.begin());
+            const auto end=file_offset+data.size();
+            std::size_t start=0;
+            for (std::size_t i=0;i<saved.size();++i) {
+                const auto &entry=saved[i];
+                if (entry.word!=word || entry.offset>file_offset || end-entry.offset>entry.length) continue;
+                if (entry.offset==file_offset && entry.length==data.size()) {
+                    saved_slot=i;
+                    if (entry.complete) break;
+                } else if (entry.project(file_offset,end,subset)) {
+                    saved_slot=i;
+                    projected=true;
+                    break;
+                }
+                const auto first=entry.offset+entry.first;
+                if (first>file_offset) start=std::max(start,std::min(first,end)-file_offset);
+            }
             if (saved_slot == saved_count) {
                 const auto oldest=std::min_element(saved.begin(),saved.end(),
                     [](const auto &a,const auto &b){return a.last_used<b.last_used;});
@@ -316,13 +339,17 @@ NativeAnswer SessionSearch::query(std::string_view word, std::uint32_t limit, bo
                 entry.complete = false;
             }
             saved[saved_slot].last_used=++use_order;
-            if (!saved[saved_slot].complete)
-                saved[saved_slot].hits.clear();
+            if (!projected && !saved[saved_slot].complete) {
+                auto &entry=saved[saved_slot];
+                entry.first=std::max(entry.first,start);
+                entry.hits.clear();
+                entry.verified=0;
+            }
         }
     }
     auto *entry = saved_slot < saved_count ? &saved[saved_slot] : nullptr;
-    if (entry && entry->complete) {
-        const auto &hits = entry->hits;
+    if (entry && (projected || entry->complete)) {
+        const auto &hits = projected ? subset : entry->hits;
         const auto begin = replay_pos;
         if (begin < hits.size()) {
             const auto end = file_offset + page_end(static_cast<std::size_t>(hits[begin].offset - file_offset));
@@ -336,11 +363,16 @@ NativeAnswer SessionSearch::query(std::string_view word, std::uint32_t limit, bo
     }
     out = scan(word, limit, resume, entry ? entry->first : 0);
     if (entry && entry->hits.size() <= saved_hit_limit) {
+        if (!resume) entry->wide_size=patterns[1]->size();
         if (entry->hits.empty() && !out.hits.empty())
             entry->first = static_cast<std::size_t>(out.hits.front().offset - file_offset);
         // One extra entry marks overflow. No additional hits are saved for a dense word.
         const auto keep = std::min(out.hits.size(), saved_hit_limit + 1 - entry->hits.size());
         entry->hits.insert(entry->hits.end(), out.hits.begin(), out.hits.begin() + keep);
+        // cursor itself may still have a second, undelivered encoding. After
+        // overflow the extra hit bounds the prefix with a complete match list.
+        entry->verified=entry->hits.size()>saved_hit_limit ?
+            static_cast<std::size_t>(entry->hits[saved_hit_limit].offset-file_offset) : (out.limited ? cursor : data.size());
         if (!out.limited && entry->hits.size() <= saved_hit_limit) {
             entry->complete = true;
             replay_pos = entry->hits.size();

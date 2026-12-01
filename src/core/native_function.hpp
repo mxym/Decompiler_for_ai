@@ -8,6 +8,7 @@ extern "C" {
 #include "Zydis.h"
 }
 #include <map>
+#include <list>
 #include <memory_resource>
 
 namespace dfa::native {
@@ -106,17 +107,17 @@ NativeAnswer explain_function(const Image &image, std::uint32_t start, std::opti
                               NativeMode mode, std::uint32_t limit, std::uint32_t skip, RecentFunction *recent = nullptr,
                               bool fragment = false, bool *large = nullptr);
 
-// Row offsets survive eviction. Two operand windows let the reader jump
-// between a condition and a distant body without decoding either window again.
+// Each function keeps its row offsets. All large functions in the session
+// share the heavier decoded windows, including their reusable operand pools.
 struct LargeBodyPages {
+    using Offsets = std::vector<std::array<std::size_t,2>>;
     struct Window {
         RecentFunction function;
+        FlowRange range{};
         std::size_t index = SIZE_MAX;
     };
-    std::array<Window,2> recent;
-    unsigned active = 0;
-    std::vector<std::array<std::size_t,2>> offsets{{0,0}};
-    NativeAnswer page(const Image &image, std::span<const FlowInstruction> ops,
+    std::list<Window> recent;
+    NativeAnswer page(const Image &image, FlowRange range, Offsets &offsets, std::span<const FlowInstruction> ops,
                       const std::map<std::uint32_t,SwitchTable> &switches, const TransferNotes &transfers,
                       std::span<const std::uint32_t> labels,
                       std::span<const std::uint32_t> incoming, const std::string &partial,

@@ -50,6 +50,22 @@ def check(exe, mode, tmp):
     else:
         assert "dfa GPU" not in trace, trace
 
+    # Narrow and wide hits at the same position have different exclusive
+    # ends. A partially consumed outer search already proves its first MiB.
+    slices = tmp / "nested.bin"
+    data = bytearray(b"."*((2<<20)+32))
+    data[63:65]=data[(2<<20)+1:(2<<20)+3]=b"X\0"
+    slices.write_bytes(data)
+    outer, before = run(slices,"search X\n","--native-limit=5")
+    rows, after = run(slices,"search X\nsearch-in 3f..40 X\nsearch-in 41..100000 X\n"
+                             "search-in 10..41 X\nsearch-next\n","--native-limit=5")
+    assert rows[0]==outer[0] and rows[0]["limited"]
+    hits=[{"offset":63,"encoding":k} for k in ("ascii","utf16le")]
+    assert rows[1:]==[{"hits":hits[:1],"limited":False},{"hits":[],"limited":False},
+                      {"hits":hits,"limited":False},{"hits":[],"limited":False}]
+    if mode=="on":
+        assert re.search(r"\bsearch=(\d+)",before)[1]==re.search(r"\bsearch=(\d+)",after)[1]
+
     # Reopening a common search must keep it live while one-off scopes fill the cache.
     missing = "search absent-from-entire-file\n"
     ranges = [f"search-in {i:x}..{i + 1:x} local-{i}\n" for i in range(70)]

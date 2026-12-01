@@ -90,6 +90,20 @@ def check(exe, root):
     assert cursor is None
     assert "ret" in run("--linear-asm=all","--native-limit=all").stdout
 
+    # Read distinct pages after the shared operand windows have turned over.
+    # Each function has different immediates and independently numbered body rows.
+    bodies=[(b"\xc7\x01"+struct.pack("<I",i+1)+bytes.fromhex("ff c1 85 d2 75 02 31 c0"))*1700+b"\xc3"
+            for i in range(10)]
+    binary,starts=program(bodies)
+    path.write_bytes(binary)
+    groups=[[f"explain {s:x} 5 4150",f"decompile {s:x} 7 4201",f"function-asm {s:x} 3 4150",
+             f"guards {s+14:x} 1"] for s in starts]
+    requests=[cmd for group in groups for cmd in group]
+    reference=dict(zip(requests,session("\n".join(requests)+"\n","--gpu=off"),strict=True))
+    assert all(row["lines"] for cmd,row in reference.items() if not cmd.startswith("guards"))
+    interleaved=[groups[i][j] for j in (0,3,1,2,0) for i in (9,3,8,1,7,0,4,6,5,2)]
+    assert session("\n".join(interleaved)+"\n","--gpu=off")==[reference[cmd] for cmd in interleaved]
+
     path.write_bytes(image())
     hit, = session("search ello\n")
     at = hit["hits"][0]["at"]

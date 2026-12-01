@@ -54,13 +54,16 @@ private:
         std::string word;
         std::vector<NativeAnswer::Hit> hits;
         std::size_t offset = 0, length = 0;
-        std::size_t first = 0;
+        std::size_t first = 0, verified = 0, wide_size = 0;
         std::uint64_t last_used = 0;
         bool complete = false;
+        bool project(std::size_t begin,std::size_t end,std::vector<NativeAnswer::Hit> &result) const;
     };
     static constexpr std::size_t saved_count = 64, saved_hit_limit = 256;
     std::array<SavedQuery, saved_count> saved;
     std::size_t saved_slot = saved_count, replay_pos = 0;
+    std::vector<NativeAnswer::Hit> subset;
+    bool projected = false;
     std::uint64_t use_order = 0;
     NativeAnswer scan(std::string_view word, unsigned limit, bool resume, std::size_t start);
     std::size_t page_end(std::size_t at) const;

@@ -1404,11 +1404,13 @@ NativeAnswer body_page(const Image &image, const FunctionCode &code, FunctionBod
 }
 } // namespace
 
-NativeAnswer LargeBodyPages::page(const Image &image, std::span<const FlowInstruction> ops,
+NativeAnswer LargeBodyPages::page(const Image &image, FlowRange range, Offsets &offsets, std::span<const FlowInstruction> ops,
                                   const std::map<std::uint32_t,SwitchTable> &switches,const TransferNotes &transfers,
                                   std::span<const std::uint32_t> labels,std::span<const std::uint32_t> incoming,
                                   const std::string &partial,NativeMode mode,std::uint32_t limit,std::uint32_t skip) {
     constexpr std::size_t width=4096;
+    constexpr std::size_t window_limit=8;
+    if (offsets.empty()) offsets.push_back({0,0});
     const auto windows=(ops.size()+width-1)/width;
     const unsigned column=mode==NativeMode::Explain ? 0 : 1;
     const auto where=std::upper_bound(offsets.begin(),offsets.end(),skip,
@@ -1419,12 +1421,18 @@ NativeAnswer LargeBodyPages::page(const Image &image, std::span<const FlowInstru
     if (!partial.empty()) answer.scope+="; partial: "+partial;
     bool inline_asm=false;
     for (; n<windows; ++n) {
-        if (recent[active].index != n) active ^= 1;
-        auto &[window, selected] = recent[active];
-        if (selected!=n) {
+        auto cached=std::find_if(recent.begin(),recent.end(),[&](const Window &w){return w.range==range && w.index==n;});
+        if (cached==recent.end()) {
+            // Windows crossed solely to count rows reuse a single tail slot.
+            cached=std::find_if(recent.begin(),recent.end(),[](const Window &w){return w.index==SIZE_MAX;});
+            if (cached==recent.end()) {
+                if (recent.size()<window_limit) recent.emplace_back();
+                cached=std::prev(recent.end());
+            }
+            cached->index=SIZE_MAX;
+            auto &window=cached->function;
             const auto part=ops.subspan(n*width,std::min(width,ops.size()-n*width));
             window.reset(part.front().ip);
-            selected=SIZE_MAX;
             auto &code=*window.code;
             code.partial=partial;
             code.has_targets=true;
@@ -1452,18 +1460,19 @@ NativeAnswer LargeBodyPages::page(const Image &image, std::span<const FlowInstru
                         op->second.incoming=std::max(op->second.incoming,incoming[it-labels.begin()]);
             const auto next=(n+1)*width;
             window.body.emplace(plan_body(code,next<ops.size() ? std::optional{ops[next].ip} : std::nullopt));
-            selected=n;
-            if (n+1==offsets.size()) {
-                const auto &body=*window.body;
-                offsets.push_back({offsets[n][0]+(body.compact_rows.empty() ? body.rows.size() : body.compact_rows.size()),
-                                   offsets[n][1]+body.rows.size()});
-            }
         }
+        auto &window=cached->function;
+        auto &body=*window.body;
+        if (n+1==offsets.size())
+            offsets.push_back({offsets[n][0]+(body.compact_rows.empty() ? body.rows.size() : body.compact_rows.size()),
+                               offsets[n][1]+body.rows.size()});
         const auto begin=offsets[n][column],end=offsets[n+1][column];
         if (skip>=end) continue;
+        cached->range=range;
+        cached->index=n;
+        recent.splice(recent.begin(),recent,cached);
         const auto local=skip>begin ? skip-begin : 0;
         const auto count=std::min<std::size_t>(limit,end-begin-local);
-        auto &body=*window.body;
         auto slice=body_page(image,*window.code,body,{},mode,count,local);
         inline_asm|=body.inline_assembly || (mode==NativeMode::Explain && body.has_short_assembly);
         for (auto &line:slice.lines) answer.lines.push_back(std::move(line));

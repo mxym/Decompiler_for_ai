@@ -44,9 +44,12 @@ Op decode(const Image &image, std::uint32_t ip, std::span<const std::uint8_t> by
         }
         return op;
     }
-    if (descriptor < 0 && bytes.size() >= 15) {
-        const auto step = xref::common_step(bytes.first<15>());
-        if (step.length) {
+    if (bytes.size() >= 15) {
+        const auto window = bytes.first<15>();
+        auto step = descriptor < 0 ? xref::common_step(window) : xref::Step{};
+        if (!step.length) step = xref::extra_step(window);
+        // The full decoder distinguishes interrupts from undefined opcodes.
+        if (step.length && step.kind != xref::Trap) {
             op.length = static_cast<std::uint8_t>(step.length);
             if (step.kind == xref::Return)
                 op.flow = Flow::Stop;
@@ -439,9 +442,7 @@ struct GuardResult {
     std::vector<Choice> choices;
 };
 struct Graph {
-    FlowRange range;
-    Code code;
-    std::unique_ptr<LargeBodyPages> body_pages;
+    const Code &code;
     std::vector<Block> blocks;
     std::vector<unsigned> owner, offsets, parents, distances;
     std::vector<std::array<cl_uint, 4>> branches;
@@ -449,7 +450,7 @@ struct Graph {
     std::array<GuardResult, 4> recent;
     unsigned next_result = 0;
     bool uploaded = false;
-    Graph(FlowRange r, Code c) : range(r), code(std::move(c)), owner(code.ops.size()) {
+    explicit Graph(const Code &c) : code(c), owner(c.ops.size()) {
         auto label = code.labels.begin();
         for (unsigned i = 0; i < code.ops.size(); ++i) {
             const auto &op = code.ops[i];
@@ -621,6 +622,33 @@ struct Graph {
         return result;
     }
 };
+
+struct FunctionView {
+    FlowRange range;
+    Code code;
+    std::size_t bytes;
+    bool revisited;
+    LargeBodyPages::Offsets offsets;
+    std::unique_ptr<Graph> graph;
+
+    Graph &control_flow() {
+        if (!graph) graph=std::make_unique<Graph>(code);
+        return *graph;
+    }
+};
+
+std::size_t listing_bytes(const Code &code) {
+    auto size=sizeof(FunctionView)+code.ops.capacity()*sizeof(Op)+code.partial.capacity()+
+              (code.labels.capacity()+code.incoming.capacity())*sizeof(std::uint32_t);
+    for (const auto &[ip,text]:code.transfers)
+        size+=sizeof(TransferNotes::value_type)+4*sizeof(void *)+text.capacity();
+    for (const auto &[ip,targets]:code.jumps)
+        size+=sizeof(JumpEdges::value_type)+4*sizeof(void *)+targets.capacity()*sizeof(std::uint32_t);
+    for (const auto &[ip,table]:code.switches)
+        size+=sizeof(decltype(code.switches)::value_type)+4*sizeof(void *)+table.selector.capacity()+
+              table.targets.capacity()*sizeof(std::uint32_t);
+    return size;
+}
 
 // Follow only flags still needed at the branch. At a join the same block
 // can be reached with different live flags, or through a loop on a later lap.
@@ -845,9 +873,13 @@ struct FlowSession::State {
     GpuMode mode;
     Predecoder predecoder;
     BatchListings listings;
-    std::unique_ptr<Graph> graph, previous_graph;
+    std::list<FunctionView> functions;
+    std::array<std::optional<FlowRange>,64> evicted{};
+    std::size_t next_evicted=0;
+    std::size_t retained_instructions=0, retained_bytes=0;
+    LargeBodyPages body_pages;
     State(const Image &i, GpuMode m) : image(i), mode(m) {}
-    Graph &graph_for(FlowRange selected,bool initialize_auto=true);
+    FunctionView &function_for(FlowRange selected,bool initialize_auto=true);
     void hints(gpu::Device &device, std::vector<std::uint8_t> &bytes, std::vector<std::uint8_t> &out) {
         if (!bytes.empty() && !predecoder.run(device, bytes, out) && mode == GpuMode::On)
             throw std::runtime_error("GPU instruction decoding failed");
@@ -1006,13 +1038,13 @@ NativeAnswer FlowSession::assembly_batch(const std::vector<BatchFunction> &funct
     }
     return out;
 }
-Graph &FlowSession::State::graph_for(FlowRange range, bool initialize_auto) {
-    if (graph && graph->range == range) return *graph;
-    if (previous_graph && previous_graph->range == range) {
-        graph.swap(previous_graph);
-        return *graph;
+FunctionView &FlowSession::State::function_for(FlowRange range, bool initialize_auto) {
+    const auto hit=std::find_if(functions.begin(),functions.end(),[&](const FunctionView &fn){return fn.range==range;});
+    if (hit!=functions.end()) {
+        if (hit!=functions.begin()) hit->revisited=true;
+        functions.splice(functions.begin(),functions,hit);
+        return *hit;
     }
-    previous_graph.reset();
     const auto bytes = extent(image, range, 16u << 20);
     const bool contiguous = image.contiguous_code(range.start, bytes.size());
     auto *device = !bytes.empty() && contiguous ? gpu::Device::get(mode, initialize_auto) : nullptr;
@@ -1024,41 +1056,60 @@ Graph &FlowSession::State::graph_for(FlowRange range, bool initialize_auto) {
     }
     constexpr std::size_t instruction_budget = 1u << 20;
     auto code = discover(image, range, bytes, descriptors, instruction_budget, contiguous);
-    // Keep the caller when inspecting its callee. The two graphs share the
-    // large-function instruction budget, with room for a small companion.
-    if (graph && graph->code.ops.size() + code.ops.size() <= instruction_budget + 4096)
-        previous_graph = std::move(graph);
-    else
-        graph.reset();
-    graph = std::make_unique<Graph>(range, std::move(code));
-    return *graph;
+    // A dense switch can have many more destinations than instructions.
+    // Bound retained listings by both measures, always admitting the active function.
+    const auto cost=listing_bytes(code);
+    const bool returning=std::find(evicted.begin(),evicted.end(),range)!=evicted.end();
+    auto one_time=std::count_if(functions.begin(),functions.end(),[](const FunctionView &fn){return !fn.revisited;});
+    // Sequential browsing needs only a few speculative listings. Remember
+    // their identities so a larger rotating set is admitted on its next visit.
+    while (!functions.empty() && ((!returning && one_time>=4) || functions.size()>=evicted.size() ||
+           retained_instructions+code.ops.size()>instruction_budget+4096 || retained_bytes+cost>(64u<<20))) {
+        auto victim=std::prev(functions.end());
+        if (one_time) {
+            while (victim->revisited) --victim;
+            --one_time;
+        }
+        retained_instructions-=victim->code.ops.size();
+        retained_bytes-=victim->bytes;
+        evicted[next_evicted]=victim->range;
+        next_evicted=(next_evicted+1)%evicted.size();
+        for (auto &window:body_pages.recent)
+            if (window.range==victim->range) window.index=SIZE_MAX;
+        functions.erase(victim);
+    }
+    auto &fn=functions.emplace_front(range,std::move(code),cost,returning);
+    retained_instructions+=fn.code.ops.size();
+    retained_bytes+=cost;
+    return fn;
 }
 
 NativeAnswer FlowSession::assembly(FlowRange range, unsigned limit, unsigned skip) {
-    return assembly_page(state->image,state->graph_for(range,false).code,range,limit,skip);
+    return assembly_page(state->image,state->function_for(range,false).code,range,limit,skip);
 }
 
 bool FlowSession::has_large_body(FlowRange range) const {
-    for (const auto *graph : {state->graph.get(), state->previous_graph.get()})
-        if (graph && graph->range == range) return graph->code.ops.size() > 4096;
+    for (const auto &fn : state->functions)
+        if (fn.range==range) return fn.code.ops.size()>4096;
     return false;
 }
 bool FlowSession::inside_instruction(FlowRange range,std::uint32_t address) {
-    const auto &ops=state->graph_for(range,false).code.ops;
+    const auto &ops=state->function_for(range,false).code.ops;
     const auto it=std::upper_bound(ops.begin(),ops.end(),address,[](auto ip,const auto &op){return ip<op.ip;});
     return it!=ops.begin() && address>it[-1].ip && address-it[-1].ip<it[-1].length;
 }
 NativeAnswer FlowSession::body(FlowRange range, NativeMode mode, unsigned limit, unsigned skip) {
-    auto &g=state->graph_for(range,false);
-    if (!g.body_pages) g.body_pages=std::make_unique<LargeBodyPages>();
-    auto result=g.body_pages->page(state->image,g.code.ops,g.code.switches,g.code.transfers,g.code.labels,g.code.incoming,g.code.partial,mode,limit,skip);
-    result.resume_rva=g.code.resume;
+    auto &fn=state->function_for(range,false);
+    const auto &code=fn.code;
+    auto result=state->body_pages.page(state->image,range,fn.offsets,code.ops,code.switches,code.transfers,
+                                       code.labels,code.incoming,code.partial,mode,limit,skip);
+    result.resume_rva=code.resume;
     return result;
 }
 
 NativeAnswer FlowSession::local(FlowRange range, std::uint32_t target, NativeMode mode,
                                 std::string_view reg, unsigned limit, bool function_entry) {
-    auto &g=state->graph_for(range);
+    auto &g=state->function_for(range).control_flow();
     auto block=g.block_at(target);
     if (block==missing) {
         NativeAnswer out;
@@ -1115,7 +1166,7 @@ NativeAnswer FlowSession::local(FlowRange range, std::uint32_t target, NativeMod
 NativeAnswer FlowSession::guards(FlowRange range, std::uint32_t target, unsigned limit, unsigned skip) {
     auto &s = *state;
     NativeAnswer out;
-    auto &g = s.graph_for(range);
+    auto &g = s.function_for(range).control_flow();
     const auto dest = g.block_at(target);
     out.scope = "known intrafunction paths to +0x" + hex_rva(target);
     if (!range.end)

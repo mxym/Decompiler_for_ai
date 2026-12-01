@@ -15,6 +15,7 @@
 #include <algorithm>
 #include <charconv>
 #include <cstring>
+#include <list>
 extern "C" {
 #include "Zydis.h"
 }
@@ -308,7 +309,7 @@ NativeAnswer reference_query(const native::Image &image, native::ReferenceIndex 
 
 NativeAnswer query_image(const native::Image &image, const std::filesystem::path &path, NativeMode mode,
                          std::string_view location, std::uint32_t limit, std::string_view from, std::uint32_t skip,
-                         native::RecentFunction *recent,
+                         std::list<native::RecentFunction> *recent,
                          std::optional<native::FlowSession> &flow, GpuMode gpu,
                          std::uint32_t &handler,native::ExceptionCache &exceptions) {
     NativeAnswer answer;
@@ -437,12 +438,30 @@ NativeAnswer query_image(const native::Image &image, const std::filesystem::path
         const bool whole=extent && start==entry && from.empty();
         if (whole && mode!=NativeMode::FunctionAssembly && flow && flow->has_large_body(range))
             return flow->body(range,mode,limit,skip);
+        std::list<native::RecentFunction>::iterator slot;
+        if (recent) {
+            slot=std::find_if(recent->begin(),recent->end(),[&](const auto &fn){
+                return fn.code && fn.entry==start && fn.code->bound==end && fn.code->fragment==(start!=entry);
+            });
+            if (slot==recent->end()) {
+                if (recent->empty() || (recent->size()<8 && recent->back().code)) recent->emplace_back();
+                slot=std::prev(recent->end());
+            }
+        }
         bool large=false;
-        auto result=native::explain_function(image,start,end,mode,limit,skip,recent,start!=entry,whole ? &large : nullptr);
+        auto result=native::explain_function(image,start,end,mode,limit,skip,recent ? &*slot : nullptr,start!=entry,whole ? &large : nullptr);
         if (large) {
+            if (recent) {
+                // A full-function listing replaces this 4096-instruction probe.
+                slot->body.reset();
+                slot->assembly_checkpoints.clear();
+                slot->code.reset();
+                recent->splice(recent->end(),*recent,slot);
+            }
             if (!flow) flow.emplace(image,gpu);
             return mode==NativeMode::FunctionAssembly ? flow->assembly(range,limit,skip) : flow->body(range,mode,limit,skip);
         }
+        if (recent) recent->splice(recent->begin(),*recent,slot);
         return result;
     }
     answer.error = "unknown native query";
@@ -470,10 +489,7 @@ NativeAnswer visit_native_session(const std::filesystem::path &path, std::option
         std::optional<SessionSearch> strings;
         std::pair<std::size_t,std::size_t> selected_bytes{};
         std::optional<native::FlowSession> flow;
-        // Two hot functions cover caller/callee navigation. Each entry is
-        // independently capped by the 4096-instruction discovery budget.
-        std::array<std::optional<native::RecentFunction>,2> recent;
-        std::size_t active = 0;
+        std::list<native::RecentFunction> recent;
         std::optional<std::filesystem::path> cache;
         std::mutex reference_mutex;
         // Stored members are views of the archive. An inflated member has its
@@ -622,24 +638,10 @@ NativeAnswer visit_native_session(const std::filesystem::path &path, std::option
                 annotate(result);
                 return result;
             }
-            native::RecentFunction *function = nullptr;
-            if (mode == NativeMode::Session && (request.mode == NativeMode::Explain ||
-                request.mode == NativeMode::FunctionAssembly || request.mode == NativeMode::Decompile)) {
-                if (const auto at = image.resolve(request.location)) {
-                    const auto extent = image.function_home(*at);
-                    const auto start = request.mode != NativeMode::FunctionAssembly && !request.from.empty()
-                        ? image.resolve(request.from).value_or(*at) : (extent ? extent->first : *at);
-                    if (!recent[active] || recent[active]->entry != start)
-                        active ^= 1;
-                    if (!recent[active])
-                        recent[active].emplace();
-                    function = &*recent[active];
-                }
-            }
             const bool evidence=request.mode==NativeMode::Branch || request.mode==NativeMode::Origin;
             std::uint32_t handler=0;
             auto result = query_image(image, selected, request.mode, request.location, evidence ? UINT32_MAX : request.limit,
-                                      request.from,request.skip,function,flow,gpu,handler,exceptions);
+                                      request.from,request.skip,mode==NativeMode::Session ? &recent : nullptr,flow,gpu,handler,exceptions);
             if (evidence) {
                 const auto total=result.lines.size();
                 const auto first=std::min<std::size_t>(request.skip,total);
