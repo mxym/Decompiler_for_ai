@@ -17,6 +17,18 @@ class NoReturnCalls {
         std::bitset<4096> possible_branching;
     };
     std::vector<std::unique_ptr<Page>> pages;
+    // Some optimized PE images call hundreds of thousands of unaligned entries.
+    // Allocate two result bits per byte only in touched 4 KiB RVA pages.
+    using TargetPage = std::array<std::uint8_t, 1024>;
+    std::vector<std::unique_ptr<TargetPage>> unaligned_pages;
+    unsigned unaligned_count = 0;
+    std::uint32_t text_rva = 0;
+    std::span<const std::uint8_t> text;
+    std::span<const std::uint8_t> code_at(std::uint32_t rva) const {
+        const auto offset = rva - text_rva;
+        return rva >= text_rva && offset < text.size() ? text.subspan(offset) : image.at(rva, true);
+    }
+    bool cached(std::uint8_t &states, unsigned shift, std::uint32_t target) const;
     bool through_slot(std::uint32_t ip, bool jump) const;
     bool thunk(std::uint32_t target) const;
     bool candidate_tail(std::uint32_t entry,std::span<const std::uint8_t> code) const;

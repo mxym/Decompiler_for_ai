@@ -9,10 +9,14 @@ namespace dfa::native::xref {
 // The first seven values are part of the on-disk index format.
 enum Kind : std::uint8_t { Call, Jump, Conditional, Address, Memory, IndirectCall, IndirectJump, Linear, Return, Trap };
 struct Step {
-    unsigned length = 0;
+    std::uint8_t length = 0;
     Kind kind = Linear;
     std::int32_t displacement = 0;
+    static constexpr Step make(unsigned length, Kind kind = Linear, std::int32_t displacement = 0) {
+        return {static_cast<std::uint8_t>(length), kind, displacement};
+    }
 };
+static_assert(sizeof(Step) == 8);
 
 struct Transfer {
     unsigned length = 0;
@@ -128,17 +132,17 @@ inline Step modrm_step(const std::uint8_t *p, unsigned head, unsigned immediate,
     const unsigned mod = p[head] >> 6, rm = p[head] & 7;
     const auto base = head + 1 + immediate;
     if (mod == 3)
-        return form == Form::Lea ? Step{} : Step{base};
+        return form == Form::Lea ? Step{} : Step::make(base);
     if (mod == 0 && rm == 5) {
-        if (form == Form::Nop) return {base + 4};
-        return {base + 4, form == Form::Lea ? Address : Memory, signed32(p + head + 1)};
+        if (form == Form::Nop) return Step::make(base + 4);
+        return Step::make(base + 4, form == Form::Lea ? Address : Memory, signed32(p + head + 1));
     }
     const unsigned sib = rm == 4 ? 1u : 0u;
     const bool no_base = sib && (p[head + 1] & 7) == 5;
     // A displacement-only SIB can address the image directly.
     if (mod==0 && no_base && (p[head+1]&0x38)==0x20 && !(rex&2) && form!=Form::Nop) return {};
     const unsigned disp = mod == 1 ? 1u : (mod == 2 || no_base ? 4u : 0u);
-    return {base + sib + disp};
+    return Step::make(base + sib + disp);
 }
 } // namespace detail
 
@@ -152,19 +156,19 @@ inline Step common_step(std::span<const std::uint8_t, 15> bytes) {
     unsigned head = rex + 1;
     unsigned immediate = 0;
     switch (form) {
-    case Form::One: return {head};
-    case Form::Return: return {head, Return};
-    case Form::Immediate8: return {head + 1};
-    case Form::Immediate32: return {head + 4};
-    case Form::RegImmediate: return {head + ((rex && (p[0] & 8)) ? 8u : 4u)};
+    case Form::One: return Step::make(head);
+    case Form::Return: return Step::make(head, Return);
+    case Form::Immediate8: return Step::make(head + 1);
+    case Form::Immediate32: return Step::make(head + 4);
+    case Form::RegImmediate: return Step::make(head + ((rex && (p[0] & 8)) ? 8u : 4u));
     case Form::Call32:
-    case Form::Jump32: return {head + 4, form == Form::Call32 ? Call : Jump, detail::signed32(p + head)};
+    case Form::Jump32: return Step::make(head + 4, form == Form::Call32 ? Call : Jump, detail::signed32(p + head));
     case Form::Jump8:
     case Form::Condition8:
-        return {head + 1, form == Form::Jump8 ? Jump : Conditional, static_cast<std::int8_t>(p[head])};
+        return Step::make(head + 1, form == Form::Jump8 ? Jump : Conditional, static_cast<std::int8_t>(p[head]));
     case Form::Escape:
         if ((p[head] & 0xf0) == 0x80)
-            return {head + 5, Conditional, detail::signed32(p + head + 1)};
+            return Step::make(head + 5, Conditional, detail::signed32(p + head + 1));
         form = detail::escaped_forms[p[head++]];
         if (form == Form::Other || (form == Form::Nop && (p[head] & 0x38))) return {};
         break;
@@ -200,7 +204,7 @@ inline Step extra_step(std::span<const std::uint8_t, 15> bytes) {
     if (op==0x0f) {
         const auto second=p[head++];
         switch (second) {
-        case 0x0b: return prefix ? Step{} : Step{head,Trap}; // UD2
+        case 0x0b: return prefix ? Step{} : Step::make(head,Trap); // UD2
         case 0x10: case 0x11: // MOVUPS/UPD/SS/SD
         case 0x58: case 0x59: case 0x5c: case 0x5d: case 0x5e: case 0x5f: // scalar/packed arithmetic
             break;
@@ -219,9 +223,9 @@ inline Step extra_step(std::span<const std::uint8_t, 15> bytes) {
     } else {
         if (prefix && prefix!=0x66) return {};
         const unsigned wide=prefix && !(rex&8) ? 2u : 4u;
-        if ((op&0xf8)==0xb0) return {head+1}; // MOV r8, imm8
+        if ((op&0xf8)==0xb0) return Step::make(head+1); // MOV r8, imm8
         switch (op) {
-        case 0xcc: return prefix ? Step{} : Step{head,Trap};
+        case 0xcc: return prefix ? Step{} : Step::make(head,Trap);
         case 0x69: immediate=wide; break; // IMUL
         case 0x6b: immediate=1; break;
         case 0xfe: case 0xff:

@@ -19,7 +19,7 @@ std::uint64_t direct_reference(const std::uint8_t *p, std::uint32_t ip, std::uin
     const auto op = p[rex];
     Step step;
     if ((op == 0x8d || op == 0x8b || op == 0x89) && (p[rex + 1] & 0xc7) == 5)
-        step = {rex + 6, op == 0x8d ? Address : Memory, detail::signed32(p + rex + 2)};
+        step = Step::make(rex + 6, op == 0x8d ? Address : Memory, detail::signed32(p + rex + 2));
     else
         step = common_step(std::span<const std::uint8_t, 15>(p, 15));
     if (step.kind > Memory) return UINT64_MAX;

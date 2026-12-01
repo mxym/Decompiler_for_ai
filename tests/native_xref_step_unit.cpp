@@ -1,4 +1,5 @@
 #include "native_xref_step.hpp"
+#include "native_xref_linear.hpp"
 extern "C" {
 #include "Zydis.h"
 }
@@ -11,6 +12,13 @@ using enum dfa::native::xref::Kind;
 // Check the exact values consumed by the indexer, including signed backwards
 // displacements, across ModR/M, SIB, opcode extension and REX combinations.
 bool check(const ZydisDecoder &decoder, const std::array<std::uint8_t, 15> &bytes) {
+    const dfa::native::xref::TraceOpcode opcode(bytes.data());
+    const auto canonical = dfa::native::xref::common_step(bytes);
+    if (const auto length = opcode.linear_length(); length && (canonical.length != length || canonical.kind != Linear))
+        return false;
+    if (const auto effect = opcode.transfer(); effect.length &&
+        (canonical.length != effect.length || canonical.kind != effect.kind || canonical.displacement != effect.displacement))
+        return false;
     const auto transfer = dfa::native::xref::near_transfer(bytes);
     if (transfer.length) {
         ZydisDecodedInstruction ins;

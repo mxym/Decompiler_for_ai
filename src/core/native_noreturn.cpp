@@ -64,6 +64,15 @@ NoReturnCalls::NoReturnCalls(const Image &input,bool whole_image) : image(input)
     slots=&image.nonreturning_imports();
     if (slots->empty()) return;
     pages.resize((std::uint64_t(image.pe.image_size)+65535)/65536);
+    for (const auto &section : image.pe.sections) {
+        if (!(section.characteristics & 0x20000000u)) continue;
+        const auto mapped = image.at(section.rva, true);
+        if (image.contiguous_code(section.rva, mapped.size())) {
+            text_rva = section.rva;
+            text = mapped;
+        }
+        break;
+    }
     // The global walk sees hundreds of thousands of ordinary functions. Mark
     // potential branch proofs in one pass over unwind rows in address order.
     auto rows=image.at(image.pe.exception.rva);
@@ -90,7 +99,7 @@ NoReturnCalls::NoReturnCalls(const Image &input,bool whole_image) : image(input)
 }
 
 bool NoReturnCalls::through_slot(std::uint32_t ip, bool jump) const {
-    const auto bytes=image.at(ip,true);
+    const auto bytes=code_at(ip);
     const auto transfer=xref::near_transfer(bytes);
     if (transfer.length) {
         if (transfer.reg>=0 || transfer.call==jump) return false;
@@ -112,7 +121,7 @@ bool NoReturnCalls::through_slot(std::uint32_t ip, bool jump) const {
 
 bool NoReturnCalls::thunk(std::uint32_t target) const {
     for (unsigned i=0;i<5;++i) {
-        const auto bytes=image.at(target,true);
+        const auto bytes=code_at(target);
         if (bytes.empty()) return false;
         if (bytes[0]==0xff || (bytes.size()>=2 && (bytes[0]&0xf0)==0x40 && bytes[1]==0xff))
             return through_slot(target,true);
@@ -140,7 +149,7 @@ bool NoReturnCalls::closed_wrapper(std::uint32_t entry) const {
     const auto range=image.function_range(entry);
     if (!range || range->first!=entry || range->second-entry>wrapper_extent) return false;
     const auto size=range->second-entry;
-    const auto code=image.at(entry,true);
+    const auto code=code_at(entry);
     if (code.size()<size || !image.contiguous_code(entry,size) || !candidate_tail(entry,code.first(size))) return false;
     std::bitset<wrapper_extent> starts, occupied;
     std::array<unsigned,96> pending;
@@ -189,9 +198,9 @@ bool NoReturnCalls::closed_wrapper(std::uint32_t entry) const {
 }
 
 bool NoReturnCalls::wrapper(std::uint32_t entry, unsigned depth) const {
-    auto bytes=image.at(entry,true);
+    auto bytes=code_at(entry);
     bytes=bytes.first(std::min<std::size_t>(bytes.size(),512));
-    if (!image.contiguous_code(entry,bytes.size())) return false;
+    if (!(entry>=text_rva && entry-text_rva<text.size()) && !image.contiguous_code(entry,bytes.size())) return false;
     // Ordinary returning functions usually end the probe in their first
     // basic block. Consult .pdata only when there is a possible exit to prove.
     bool checked=false;
@@ -234,20 +243,32 @@ bool NoReturnCalls::wrapper(std::uint32_t entry, unsigned depth) const {
     return false;
 }
 
+bool NoReturnCalls::cached(std::uint8_t &states, unsigned shift, std::uint32_t target) const {
+    const auto prior = (states >> shift) & 3u;
+    if (prior) return prior == 2;
+    const bool result = thunk(target) || wrapper(target, 3);
+    states |= static_cast<std::uint8_t>((1 + unsigned(result)) << shift);
+    return result;
+}
+
 bool NoReturnCalls::stops(std::uint32_t ip, std::optional<std::uint32_t> direct) {
     if (!slots) slots=&image.nonreturning_imports();
     if (slots->empty()) return false;
     if (!direct) return through_slot(ip,false);
-    if (!pages.empty() && (*direct & 15)==0 && *direct<image.pe.image_size) {
-        auto &page=pages[*direct>>16];
-        if (!page) page=std::make_unique<Page>();
-        auto &byte=page->results[(*direct & 65535)>>6];
-        const auto shift=(*direct>>3)&6;
-        const auto state=(byte>>shift)&3;
-        if (state) return state==2;
-        const bool result=thunk(*direct) || wrapper(*direct,3);
-        byte|=static_cast<std::uint8_t>((1+unsigned(result))<<shift);
-        return result;
+    if (!pages.empty() && *direct < image.pe.image_size) {
+        if ((*direct & 15) == 0) {
+            auto &page = pages[*direct >> 16];
+            if (!page) page = std::make_unique<Page>();
+            return cached(page->results[(*direct & 65535) >> 6], (*direct >> 3) & 6, *direct);
+        }
+        if (unaligned_pages.empty())
+            unaligned_pages.resize((std::uint64_t(image.pe.image_size) + 4095) / 4096);
+        auto &page = unaligned_pages[*direct >> 12];
+        if (!page && unaligned_count < (32u << 10)) {
+            page = std::make_unique<TargetPage>();
+            ++unaligned_count;
+        }
+        if (page) return cached((*page)[(*direct & 4095) >> 2], (*direct & 3) * 2, *direct);
     }
     const auto key=(*direct ^ (*direct >> 12))*2654435761u;
     auto &saved=recent[key>>24];

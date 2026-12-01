@@ -2,6 +2,7 @@
 #include "native_exception.hpp"
 #include "native_cache.hpp"
 #include "native_xref_decode.hpp"
+#include "native_xref_linear.hpp"
 #include "native_xref_step.hpp"
 #include "native_xref_replay.hpp"
 #include "native_xref_visited.hpp"
@@ -299,7 +300,8 @@ std::uint32_t trace(const Image &image, EncodedIndex &index, std::vector<Bucket>
     // A branch target or .pdata seed often points to an instruction already
     // reached by fall-through. Avoid translating its RVA a second time.
     auto seen = [&](std::uint32_t ip) {
-        return (visited.word(ip) & (UINT64_C(1) << (ip % 64))) != 0;
+        const auto word = (ip >> bucket_shift) == page_id ? (*page)[(ip & bucket_mask) / 64] : visited.word(ip);
+        return (word & (UINT64_C(1) << (ip % 64))) != 0;
     };
     // The first executable section has priority even for overlapping sections.
     std::uint32_t text_rva = 0;
@@ -341,7 +343,9 @@ std::uint32_t trace(const Image &image, EncodedIndex &index, std::vector<Bucket>
     auto enqueue = [&](std::uint32_t dest) {
         entries.mark(dest);
         if (!pending.empty() && pending.back() == dest) return;
-        if (visited.resident_word(dest).value_or(0) & (UINT64_C(1) << (dest % 64))) return;
+        const auto word = (dest >> bucket_shift) == page_id ? (*page)[(dest & bucket_mask) / 64]
+                                                            : visited.resident_word(dest).value_or(0);
+        if (word & (UINT64_C(1) << (dest % 64))) return;
         if (pending.size() == compact_at) {
             compact_pending(pending);
             compact_at = pending.size() + std::max<std::size_t>(65536, pending.size());
@@ -365,9 +369,11 @@ std::uint32_t trace(const Image &image, EncodedIndex &index, std::vector<Bucket>
                 if (kind==Call) flow.root(dest); else flow.branch(ip,dest);
                 enqueue(dest);
             }
+            return dest;
         } else if (kind == Call || kind == Jump || kind == Conditional) {
             stats.issues |= UnmappedFlow;
         }
+        return UINT32_MAX;
     };
     auto previous_start = [&](std::uint32_t end, std::uint32_t path_start) -> unsigned {
         if (end <= path_start) return 0;
@@ -459,22 +465,43 @@ std::uint32_t trace(const Image &image, EncodedIndex &index, std::vector<Bucket>
                 }
                 word |= bit;
                 if (bytes.size() >= 15) {
+                    const xref::TraceOpcode opcode(bytes.data());
+                    // A run of ordinary instructions has no edges or transfer
+                    // state to publish. Mark its individual starts together,
+                    // stopping at the first known join or bitmap word boundary.
+                    if (const auto first = opcode.linear_length()) {
+                        const auto within = ip % 64;
+                        const auto limit = std::min<std::size_t>(64 - within, bytes.size() - 14);
+                        auto marks = bit;
+                        unsigned length = first, instructions = 1;
+                        while (length < limit) {
+                            const auto next_bit = UINT64_C(1) << (within + length);
+                            if (word & next_bit) break;
+                            const auto next = xref::TraceOpcode(bytes.data() + length).linear_length();
+                            if (!next) break;
+                            marks |= next_bit;
+                            length += next;
+                            ++instructions;
+                        }
+                        word |= marks;
+                        stats.instructions += instructions;
+                        ip += length;
+                        bytes = bytes.subspan(length);
+                        continue;
+                    }
                     const auto window = bytes.first<15>();
-                    auto step = xref::common_step(window);
+                    auto step = opcode.transfer();
+                    if (!step.length) step = xref::common_step(window);
                     const bool replayable = step.length != 0;
                     if (!replayable) step = xref::extra_step(window);
                     if (step.length) {
                         ++stats.instructions;
                         if (step.kind == Return || step.kind == Trap)
                             break;
-                        if (step.kind != Linear)
-                            relative(ip, step.length, step.displacement, step.kind, primary && replayable);
-                        if (step.kind == Jump)
-                            break;
-                        if (step.kind==Call && check_exits) {
-                            const auto dest=std::int64_t(ip)+step.length+step.displacement;
-                            if (dest>=0 && dest<image.pe.image_size && exit_calls.stops(ip,static_cast<std::uint32_t>(dest)))
-                                break;
+                        if (step.kind != Linear) {
+                            const auto dest = relative(ip, step.length, step.displacement, step.kind, primary && replayable);
+                            if (step.kind == Jump || (step.kind == Call && check_exits && dest != UINT32_MAX &&
+                                                      exit_calls.stops(ip, dest))) break;
                         }
                         ip += step.length;
                         bytes = bytes.subspan(step.length);
@@ -513,9 +540,8 @@ std::uint32_t trace(const Image &image, EncodedIndex &index, std::vector<Bucket>
                 ++stats.instructions;
                 std::optional<std::uint32_t> callee;
                 auto transfer = [&](std::uint32_t source,unsigned length,std::int64_t disp,xref::Kind kind) {
-                    relative(source,length,disp,kind);
-                    const auto target=std::int64_t(source)+length+disp;
-                    if (kind==Call && target>=0 && target<image.pe.image_size) callee=static_cast<std::uint32_t>(target);
+                    const auto target = relative(source, length, disp, kind);
+                    if (kind == Call && target != UINT32_MAX) callee = target;
                 };
                 const auto decoded = decode_step(image, decoder, bytes, ip, transfer, add);
                 if (!decoded.length) {
