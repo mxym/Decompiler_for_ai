@@ -4,6 +4,11 @@
 bool check_visited_pages() {
     using dfa::native::xref::InstructionStarts;
     constexpr unsigned pages = 64, budget = 8;
+    InstructionStarts fitting(budget,budget);
+    if (fitting.resident_bytes()!=0) return false;
+    for (unsigned id=0;id<budget;++id) fitting.mark((id<<16)+63);
+    if (fitting.resident_bytes()!=budget*sizeof(InstructionStarts::Page) || fitting.spilled_pages()) return false;
+    for (unsigned id=0;id<budget;++id) if (fitting.word(id<<16)!=(UINT64_C(1)<<63)) return false;
     InstructionStarts visited(pages, budget);
     std::vector<InstructionStarts::Page> expected(pages);
     auto equal = [&] {
@@ -28,7 +33,13 @@ bool check_visited_pages() {
         if (id % 3) page[2] ^= id;
         expected[id] = page;
     }
-    if (!equal()) return false;
+    bool disk_only=false;
+    for (unsigned id=0;id<pages;++id) {
+        const auto cached=visited.resident_word((id<<16)+128);
+        if (!cached) disk_only=true;
+        else if (*cached!=expected[id][2]) return false;
+    }
+    if (!disk_only || !equal()) return false;
     for (unsigned i = 0; i < 2500; ++i) {
         const unsigned id = random() % pages, w = random() % 1024;
         const auto mask = UINT64_C(1) << (random() % 64);

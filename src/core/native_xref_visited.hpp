@@ -4,6 +4,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <memory>
+#include <optional>
 #include <unordered_map>
 #include <vector>
 
@@ -28,13 +29,20 @@ public:
     }
     std::uint32_t spilled_pages() const { return disk_pages_; }
 
-    std::uint64_t word(std::uint32_t ip) {
+    // Speculative lookups can skip a disk-only page. A definite query uses word().
+    std::optional<std::uint64_t> resident_word(std::uint32_t ip) const {
         const auto &slot = slots_[ip >> 16];
         const auto at = (ip & 65535) / 64;
         if (slot.page) return (*slot.page)[at];
         if (slot.count != no_offsets) return sparse_word(slot, ip & 65535);
         if (slot.disk == none) return 0;
-        return from_disk(slot.disk)[at];
+        if (slot.disk == read_id_) return (*read_buffer_)[at];
+        return {};
+    }
+
+    std::uint64_t word(std::uint32_t ip) {
+        if (const auto bits = resident_word(ip)) return *bits;
+        return from_disk(slots_[ip >> 16].disk)[(ip & 65535) / 64];
     }
 
 private:

@@ -40,6 +40,9 @@ bool TransferFlow::spill() {
     return true;
 }
 bool TransferFlow::predecessors(std::uint32_t ip,const std::function<void(std::uint32_t)> &visit) {
+    // Every recorded branch destination is marked when it is enqueued. Most
+    // intermediate instructions in a backward trace have only fall-through.
+    if (!(entries.resident_word(ip).value_or(UINT64_MAX)&(UINT64_C(1)<<(ip%64)))) return true;
     auto &page=pages[ip>>16];
     if (!page.sorted) {
         std::sort(page.edges.begin(),page.edges.end());

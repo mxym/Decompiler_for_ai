@@ -8,7 +8,8 @@
 namespace dfa::native::xref {
 InstructionStarts::InstructionStarts(std::size_t ranges, std::size_t page_budget)
     : slots_(ranges), budget_(std::max<std::size_t>(3, page_budget)),
-      warm_(std::min<std::size_t>(1024, budget_ / 2)) {}
+      // With room for every RVA range, touched pages can remain directly writable.
+      warm_(ranges <= budget_ ? ranges : std::min<std::size_t>(1024, budget_ / 2)) {}
 
 bool InstructionStarts::room(std::size_t bytes) const {
     // Leave a read buffer available even when all resident frames are in use.

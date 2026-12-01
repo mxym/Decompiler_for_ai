@@ -7,6 +7,36 @@
 namespace dfa::native {
 namespace {
 constexpr unsigned wrapper_extent=512;
+
+struct ControlStep {
+    unsigned length=0;
+    xref::Kind kind=xref::Linear;
+    bool relative=false;
+    std::int64_t displacement=0;
+};
+
+ControlStep control_step(std::span<const std::uint8_t> bytes,bool closed) {
+    if (bytes.size()>=15) {
+        const auto window=bytes.first<15>();
+        auto step=xref::common_step(window);
+        if (!step.length) step=xref::extra_step(window);
+        if (step.length) {
+            if (step.kind==xref::Return || step.kind==xref::Trap) return {};
+            const bool relative=step.kind==xref::Call || step.kind==xref::Jump || step.kind==xref::Conditional;
+            return {step.length,step.kind,relative,step.displacement};
+        }
+    }
+    ZydisDecodedInstruction ins;
+    if (!intel_decoder().read(bytes,ins,nullptr)) return {};
+    const auto cat=ins.meta.category;
+    if (cat==ZYDIS_CATEGORY_RET || cat==ZYDIS_CATEGORY_SYSRET || cat==ZYDIS_CATEGORY_INTERRUPT ||
+        cat==ZYDIS_CATEGORY_SYSTEM || cat==ZYDIS_CATEGORY_SYSCALL || undefined_opcode(ins.mnemonic)) return {};
+    if (closed && (cat==ZYDIS_CATEGORY_UINTR || cat==ZYDIS_CATEGORY_VTX || ins.mnemonic==ZYDIS_MNEMONIC_HLT ||
+                   ins.meta.branch_type==ZYDIS_BRANCH_TYPE_FAR)) return {};
+    const auto kind=cat==ZYDIS_CATEGORY_CALL ? xref::Call : cat==ZYDIS_CATEGORY_UNCOND_BR ? xref::Jump :
+                    cat==ZYDIS_CATEGORY_COND_BR ? xref::Conditional : xref::Linear;
+    return {ins.length,kind,ins.raw.imm[0].is_relative!=0,ins.raw.imm[0].value.s};
+}
 }
 bool NoReturnCalls::candidate_tail(std::uint32_t entry,std::span<const std::uint8_t> code) const {
     for (auto n=code.size();n;--n) {
@@ -123,37 +153,31 @@ bool NoReturnCalls::closed_wrapper(std::uint32_t entry) const {
             if (starts[off]) break;
             if (!fuel || occupied[off]) return false;
             --fuel;
-            ZydisDecodedInstruction ins;
-            if (!intel_decoder().read(code.subspan(off,size-off),ins,nullptr)) return false;
+            const auto step=control_step(code.subspan(off),true);
+            if (!step.length || step.length>size-off) return false;
             starts.set(off);
-            for (unsigned i=0;i<ins.length;++i) {
+            for (unsigned i=0;i<step.length;++i) {
                 if (occupied[off+i]) return false;
                 occupied.set(off+i);
             }
-            const auto cat=ins.meta.category;
-            if (cat==ZYDIS_CATEGORY_RET || cat==ZYDIS_CATEGORY_SYSRET || cat==ZYDIS_CATEGORY_INTERRUPT ||
-                cat==ZYDIS_CATEGORY_SYSTEM || cat==ZYDIS_CATEGORY_SYSCALL || cat==ZYDIS_CATEGORY_UINTR ||
-                cat==ZYDIS_CATEGORY_VTX || ins.mnemonic==ZYDIS_MNEMONIC_HLT || undefined_opcode(ins.mnemonic))
-                return false;
-            const auto after=off+ins.length;
-            if (cat==ZYDIS_CATEGORY_CALL || cat==ZYDIS_CATEGORY_UNCOND_BR || cat==ZYDIS_CATEGORY_COND_BR) {
-                const bool jump=cat==ZYDIS_CATEGORY_UNCOND_BR;
-                if (ins.meta.branch_type==ZYDIS_BRANCH_TYPE_FAR) return false;
-                if (ins.raw.imm[0].is_relative) {
-                    const auto dest=std::int64_t(entry)+after+ins.raw.imm[0].value.s;
+            const auto after=off+step.length;
+            const bool call=step.kind==xref::Call, jump=step.kind==xref::Jump, cond=step.kind==xref::Conditional;
+            if (call || jump || cond) {
+                if (step.relative) {
+                    const auto dest=std::int64_t(entry)+after+step.displacement;
                     if (dest<0 || dest>=image.pe.image_size) return false;
                     const auto target=static_cast<std::uint32_t>(dest);
-                    if (cat!=ZYDIS_CATEGORY_CALL && target>=entry && target<range->second) {
+                    if (!call && target>=entry && target<range->second) {
                         if (jump) { off=target-entry; continue; }
                         if (top==pending.size()) return false;
                         pending[top++]=target-entry;
                     } else {
                         const bool exits=thunk(target);
-                        if (exits && cat!=ZYDIS_CATEGORY_COND_BR) break;
-                        if (!exits && cat!=ZYDIS_CATEGORY_CALL) return false;
+                        if (exits && !cond) break;
+                        if (!exits && !call) return false;
                     }
                 } else {
-                    if (cat==ZYDIS_CATEGORY_COND_BR) return false;
+                    if (cond) return false;
                     if (through_slot(entry+off,jump)) break;
                     if (jump) return false;
                 }
@@ -178,42 +202,17 @@ bool NoReturnCalls::wrapper(std::uint32_t entry, unsigned depth) const {
     };
     auto ip=entry;
     for (unsigned i=0; i<96 && !bytes.empty(); ++i) {
-        unsigned length=0;
-        bool jump=false,call=false,relative=false;
-        std::int64_t displacement=0;
-        if (bytes.size()>=15) {
-            const auto step=xref::common_step(bytes.first<15>());
-            length=step.length;
-            if (length) {
-                if (step.kind==xref::Return) return false;
-                if (step.kind==xref::Conditional) return closed_wrapper(entry);
-                jump=step.kind==xref::Jump;
-                call=step.kind==xref::Call;
-                relative=call || jump;
-                displacement=step.displacement;
-            }
-        }
-        if (!length) {
-            ZydisDecodedInstruction ins;
-            if (!intel_decoder().read(bytes,ins,nullptr)) return false;
-            const auto cat=ins.meta.category;
-            if (cat==ZYDIS_CATEGORY_COND_BR) return closed_wrapper(entry);
-            if (cat==ZYDIS_CATEGORY_RET || cat==ZYDIS_CATEGORY_SYSRET ||
-                cat==ZYDIS_CATEGORY_INTERRUPT || cat==ZYDIS_CATEGORY_SYSTEM || cat==ZYDIS_CATEGORY_SYSCALL ||
-                undefined_opcode(ins.mnemonic)) return false;
-            length=ins.length;
-            jump=cat==ZYDIS_CATEGORY_UNCOND_BR;
-            call=cat==ZYDIS_CATEGORY_CALL;
-            relative=ins.raw.imm[0].is_relative;
-            displacement=ins.raw.imm[0].value.s;
-        }
-        const auto after=ip+length;
-        bytes=bytes.subspan(length);
+        const auto step=control_step(bytes,false);
+        if (!step.length) return false;
+        if (step.kind==xref::Conditional) return closed_wrapper(entry);
+        const bool jump=step.kind==xref::Jump, call=step.kind==xref::Call;
+        const auto after=ip+step.length;
+        bytes=bytes.subspan(step.length);
         if (call || jump) {
-            if (!relative) {
+            if (!step.relative) {
                 if (through_slot(ip,jump)) return fits(after);
             } else {
-                const auto dest=std::int64_t(after)+displacement;
+                const auto dest=std::int64_t(after)+step.displacement;
                 if (dest>=0 && dest<image.pe.image_size) {
                     const auto target=static_cast<std::uint32_t>(dest);
                     if (thunk(target)) return fits(after);

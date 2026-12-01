@@ -48,7 +48,7 @@ private:
 // instruction-start bitmap; function/call entries also admit an unknown input.
 class TransferFlow {
 public:
-    explicit TransferFlow(std::size_t ranges) : roots(ranges), pages(ranges) {}
+    TransferFlow(std::size_t ranges,InstructionStarts &entries) : roots(ranges), entries(entries), pages(ranges) {}
     void root(std::uint32_t ip) {
         if (version==1) roots.mark(ip);
         else if (!(roots.word(ip)&(UINT64_C(1)<<(ip%64)))) { roots.mark(ip); touch(ip); }
@@ -66,6 +66,7 @@ public:
                             const std::function<unsigned(std::uint32_t)> &previous);
 private:
     InstructionStarts roots;
+    InstructionStarts &entries;
     struct Page { std::vector<std::uint64_t> edges; std::uint32_t version=1; bool sorted=true; };
     std::vector<Page> pages;
     struct Run { ScratchMapping mapping; std::vector<std::uint32_t> offsets; };

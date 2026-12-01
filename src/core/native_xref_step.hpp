@@ -7,7 +7,7 @@
 
 namespace dfa::native::xref {
 // The first seven values are part of the on-disk index format.
-enum Kind : std::uint8_t { Call, Jump, Conditional, Address, Memory, IndirectCall, IndirectJump, Linear, Return };
+enum Kind : std::uint8_t { Call, Jump, Conditional, Address, Memory, IndirectCall, IndirectJump, Linear, Return, Trap };
 struct Step {
     unsigned length = 0;
     Kind kind = Linear;
@@ -123,6 +123,23 @@ inline std::int32_t signed32(const std::uint8_t *p) {
     std::memcpy(&value, p, sizeof(value));
     return value;
 }
+
+inline Step modrm_step(const std::uint8_t *p, unsigned head, unsigned immediate, unsigned rex, Form form) {
+    const unsigned mod = p[head] >> 6, rm = p[head] & 7;
+    const auto base = head + 1 + immediate;
+    if (mod == 3)
+        return form == Form::Lea ? Step{} : Step{base};
+    if (mod == 0 && rm == 5) {
+        if (form == Form::Nop) return {base + 4};
+        return {base + 4, form == Form::Lea ? Address : Memory, signed32(p + head + 1)};
+    }
+    const unsigned sib = rm == 4 ? 1u : 0u;
+    const bool no_base = sib && (p[head + 1] & 7) == 5;
+    // A displacement-only SIB can address the image directly.
+    if (mod==0 && no_base && (p[head+1]&0x38)==0x20 && !(rex&2) && form!=Form::Nop) return {};
+    const unsigned disp = mod == 1 ? 1u : (mod == 2 || no_base ? 4u : 0u);
+    return {base + sib + disp};
+}
 } // namespace detail
 
 // Only the length and single IP-relative effect are needed to index these
@@ -169,20 +186,57 @@ inline Step common_step(std::span<const std::uint8_t, 15> bytes) {
     case Form::Lea: break;
     default: return {};
     }
-    const unsigned mod = p[head] >> 6, rm = p[head] & 7;
-    const auto base = head + 1 + immediate;
-    if (mod == 3)
-        return form == Form::Lea ? Step{} : Step{base};
-    if (mod == 0 && rm == 5) {
-        if (form == Form::Nop) return {base + 4};
-        return {base + 4, form == Form::Lea ? Address : Memory, detail::signed32(p + head + 1)};
+    return detail::modrm_step(p, head, immediate, rex ? p[0] : 0, form);
+}
+
+// These encodings occur frequently in compiler output. Their references stay
+// literal in v15 indexes, whose source replay reader uses common_step alone.
+inline Step extra_step(std::span<const std::uint8_t, 15> bytes) {
+    const auto *p=bytes.data();
+    unsigned head=0, prefix=0, rex=0, immediate=0;
+    if (p[head]==0x66 || p[head]==0xf2 || p[head]==0xf3) prefix=p[head++];
+    if ((p[head]&0xf0)==0x40) rex=p[head++];
+    const auto op=p[head++];
+    if (op==0x0f) {
+        const auto second=p[head++];
+        switch (second) {
+        case 0x0b: return prefix ? Step{} : Step{head,Trap}; // UD2
+        case 0x10: case 0x11: // MOVUPS/UPD/SS/SD
+        case 0x58: case 0x59: case 0x5c: case 0x5d: case 0x5e: case 0x5f: // scalar/packed arithmetic
+            break;
+        case 0x28: case 0x29: case 0x2e: case 0x2f: // aligned moves and comparisons
+        case 0x54: case 0x55: case 0x56: case 0x57: // packed logical operations
+            if (prefix && prefix!=0x66) return {};
+            break;
+        case 0x6f: case 0x7f: // MOVDQA/DQU
+            if (prefix!=0x66 && prefix!=0xf3) return {};
+            break;
+        case 0xef: case 0xfe: // PXOR, PADDD
+            if (prefix!=0x66) return {};
+            break;
+        default: return {};
+        }
+    } else {
+        if (prefix && prefix!=0x66) return {};
+        const unsigned wide=prefix && !(rex&8) ? 2u : 4u;
+        if ((op&0xf8)==0xb0) return {head+1}; // MOV r8, imm8
+        switch (op) {
+        case 0xcc: return prefix ? Step{} : Step{head,Trap};
+        case 0x69: immediate=wide; break; // IMUL
+        case 0x6b: immediate=1; break;
+        case 0xfe: case 0xff:
+            if ((p[head]&0x38)>8) return {}; // INC/DEC
+            break;
+        case 0x89: case 0x8b: case 0x85: case 0x39: case 0x3b:
+            if (!prefix) return {};
+            break;
+        case 0x83: case 0xc7:
+            if (!prefix || (op==0xc7 && (p[head]&0x38))) return {};
+            immediate=op==0x83 ? 1u : wide;
+            break;
+        default: return {};
+        }
     }
-    const unsigned sib = rm == 4 ? 1u : 0u;
-    const bool no_base = sib && (p[head + 1] & 7) == 5;
-    // A displacement-only SIB can address the image directly. Let the full
-    // decoder apply address-size, segment and extension-bit semantics.
-    if (mod==0 && no_base && (p[head+1]&0x38)==0x20 && !(rex && (p[0]&2)) && form!=Form::Nop) return {};
-    const unsigned disp = mod == 1 ? 1u : (mod == 2 || no_base ? 4u : 0u);
-    return {base + sib + disp};
+    return detail::modrm_step(p,head,immediate,rex,detail::Form::ModRM);
 }
 } // namespace dfa::native::xref

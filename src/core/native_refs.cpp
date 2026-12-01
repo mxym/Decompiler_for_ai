@@ -277,7 +277,7 @@ std::uint32_t trace(const Image &image, EncodedIndex &index, std::vector<Bucket>
     using Page = xref::InstructionStarts::Page;
     xref::InstructionStarts visited(ranges);
     xref::InstructionStarts entries(ranges);
-    xref::TransferFlow flow(ranges);
+    xref::TransferFlow flow(ranges,entries);
     struct Site {
         std::uint32_t ip,primary,producer;
         xref::PointerSource source;
@@ -341,6 +341,7 @@ std::uint32_t trace(const Image &image, EncodedIndex &index, std::vector<Bucket>
     auto enqueue = [&](std::uint32_t dest) {
         entries.mark(dest);
         if (!pending.empty() && pending.back() == dest) return;
+        if (visited.resident_word(dest).value_or(0) & (UINT64_C(1) << (dest % 64))) return;
         if (pending.size() == compact_at) {
             compact_pending(pending);
             compact_at = pending.size() + std::max<std::size_t>(65536, pending.size());
@@ -458,12 +459,17 @@ std::uint32_t trace(const Image &image, EncodedIndex &index, std::vector<Bucket>
                 }
                 word |= bit;
                 if (bytes.size() >= 15) {
-                    const auto step = xref::common_step(bytes.first<15>());
+                    const auto window = bytes.first<15>();
+                    auto step = xref::common_step(window);
+                    const bool replayable = step.length != 0;
+                    if (!replayable) step = xref::extra_step(window);
                     if (step.length) {
                         ++stats.instructions;
-                        if (step.kind != Linear && step.kind != Return)
-                            relative(ip, step.length, step.displacement, step.kind, primary);
-                        if (step.kind == Jump || step.kind == Return)
+                        if (step.kind == Return || step.kind == Trap)
+                            break;
+                        if (step.kind != Linear)
+                            relative(ip, step.length, step.displacement, step.kind, primary && replayable);
+                        if (step.kind == Jump)
                             break;
                         if (step.kind==Call && check_exits) {
                             const auto dest=std::int64_t(ip)+step.length+step.displacement;

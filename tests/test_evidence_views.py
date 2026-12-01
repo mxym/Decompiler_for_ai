@@ -355,14 +355,17 @@ def check(exe, root):
     branching[0x260]=branching[0x270]=0xc3
     struct.pack_into("<II",branching,0x98+136,0x20a0,24)
     struct.pack_into("<IIIIII",branching,0x4a0,0x1000,0x100b,0,0x1020,0x1030,0)
-    for arm in (b"",b"\xc3",bytes.fromhex("ff e0")):
+    # A SIMD instruction may precede either the known exit or a real return.
+    for arm,falls_through in ((b"",False),(bytes.fromhex("f3 0f 10 45 08"),False),
+                              (bytes.fromhex("66 0f 6f c0 c3"),True),(b"\xc3",True),
+                              (bytes.fromhex("ff e0"),True),(bytes.fromhex("0f 0b"),True)):
         sample=bytearray(branching)
         sample[0x229:0x229+len(arm)]=arm
         path.write_bytes(sample)
         body=query("--function-asm=entry")
         callers=query("--xref=1070")
-        assert ("ret" in str(body["lines"]))==bool(arm)
-        assert ([r["rva"] for r in callers["lines"]]==[0x1005])==bool(arm)
+        assert ("ret" in str(body["lines"]))==falls_through
+        assert ([r["rva"] for r in callers["lines"]]==[0x1005])==falls_through
 
     body=bytes.fromhex("85 c9 74 05 ba 07 00 00 00 89 d0 c3")
     joined,_=program([body])
