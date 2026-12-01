@@ -38,13 +38,20 @@ SessionSearch::ReadMode SessionSearch::read_mode(std::size_t length) {
     return ReadMode::Buffered;
 }
 
-SessionSearch::SessionSearch(std::span<const std::uint8_t> bytes, GpuMode gpu, bool fold, std::size_t offset,
-                             const MappedFile *file, const search_detail::BlockIndex *index)
-    : data(bytes), mode(gpu), ignore_case(fold), file_offset(offset), source(file),
-      source_offset(file && !bytes.empty() ? static_cast<std::size_t>(bytes.data() - file->bytes().data()) : 0),
-      access(read_mode(bytes.size())), block_index(index) {
-    if (file && bytes.size() >= (8u << 20))
+void SessionSearch::select_range(std::span<const std::uint8_t> bytes, std::size_t offset,
+                                 const MappedFile *file, const search_detail::BlockIndex *index) {
+    data = bytes;
+    file_offset = offset;
+    source = file;
+    source_offset = file && !bytes.empty() ? static_cast<std::size_t>(bytes.data() - file->bytes().data()) : 0;
+    access = read_mode(bytes.size());
+    block_index = index;
+    input_begin = input_end = 0;
+    active = false;
+    if (file && !allocation_checked && bytes.size() >= (8u << 20)) {
         allocated = file->allocated_ranges();
+        allocation_checked = true;
+    }
 }
 
 std::size_t SessionSearch::page_end(std::size_t at) const {
@@ -196,12 +203,14 @@ std::optional<bool> SessionSearch::scan_gpu(gpu::Device &d, NativeAnswer &out, s
     const auto available = owned + std::min(overlap, data.size() - base - owned);
     const auto slots = d.resident_budget / (tile_size + halo + 15);
     gpu::Buffer *tile = &scratch;
+    ResidentTile *cached = nullptr;
     bool upload = true;
     if (!short_extent && overlap == halo && id < slots) {
         if (resident.size() <= id)
             resident.resize(id + 1);
-        tile = &resident[id];
-        upload = !tile->value;
+        cached = &resident[id];
+        tile = &cached->buffer;
+        upload = !tile->value || cached->offset != file_offset + base || cached->length < available;
     }
     auto bytes = streamed.empty() ? data.subspan(base, available) : streamed.first(available);
     if (upload) {
@@ -213,6 +222,10 @@ std::optional<bool> SessionSearch::scan_gpu(gpu::Device &d, NativeAnswer &out, s
         if (!d.reserve(*tile, available + 15, CL_MEM_READ_ONLY) || !d.write(*tile, bytes.data(), available)) {
             tile->reset();
             return {};
+        }
+        if (cached) {
+            cached->offset = file_offset + base;
+            cached->length = available;
         }
     }
     if (words_dirty) {
@@ -282,17 +295,27 @@ NativeAnswer SessionSearch::query(std::string_view word, std::uint32_t limit, bo
         saved_slot = saved_count;
         replay_pos = 0;
         if (word.size() <= (16u << 10)) {
-            const auto it = std::find_if(saved.begin(), saved.end(),
-                                         [&](const auto &entry) { return entry.word == word; });
+            const auto it = std::find_if(saved.begin(), saved.end(), [&](const auto &entry) {
+                if (entry.word != word) return false;
+                if (entry.offset == file_offset && entry.length == data.size()) return true;
+                // A complete miss is valid for every enclosed range. Positive matches
+                // can overlap the new boundary and must keep their original scope.
+                return entry.complete && entry.hits.empty() && entry.offset <= file_offset &&
+                       file_offset + data.size() <= entry.offset + entry.length;
+            });
             saved_slot = static_cast<std::size_t>(it - saved.begin());
             if (saved_slot == saved_count) {
-                saved_slot = replace_slot;
-                replace_slot = (replace_slot + 1) % saved_count;
+                const auto oldest=std::min_element(saved.begin(),saved.end(),
+                    [](const auto &a,const auto &b){return a.last_used<b.last_used;});
+                saved_slot=static_cast<std::size_t>(oldest-saved.begin());
                 auto &entry = saved[saved_slot];
                 entry.word = word;
+                entry.offset = file_offset;
+                entry.length = data.size();
                 entry.first = 0;
                 entry.complete = false;
             }
+            saved[saved_slot].last_used=++use_order;
             if (!saved[saved_slot].complete)
                 saved[saved_slot].hits.clear();
         }

@@ -50,6 +50,20 @@ def check(exe, mode, tmp):
     else:
         assert "dfa GPU" not in trace, trace
 
+    # Reopening a common search must keep it live while one-off scopes fill the cache.
+    missing = "search absent-from-entire-file\n"
+    ranges = [f"search-in {i:x}..{i + 1:x} local-{i}\n" for i in range(70)]
+    cold, cold_trace = run(tiny, missing + "".join(ranges))
+    interleaved = "".join(cmd + (missing if i % 5 == 4 else "") for i, cmd in enumerate(ranges))
+    hot, hot_trace = run(tiny, missing + interleaved)
+    miss = {"hits": [], "limited": False}
+    assert cold == [miss] * 71 and hot == [miss] * 85
+    if mode == "on":
+        launches = r"\bsearch=(\d+)"
+        baseline = re.search(launches, cold_trace)
+        replay = re.search(launches, hot_trace)
+        assert baseline and replay and int(baseline[1]) > 0 and replay[1] == baseline[1], (cold_trace, hot_trace)
+
     # The saved filter selects candidate starts. Matches can cross the block
     # edge, but must fit in the requested view. Compare every pagination flag.
     indexed = tmp / "catalog.bin"
@@ -204,6 +218,15 @@ def check(exe, mode, tmp):
         {"offset": 124, "encoding": "ascii"},
         {"offset": 124, "encoding": "utf16le"},
     ]
+    # A bad scope change must leave the current result and its cursor intact.
+    # Overlapping positive queries use each range's own nonoverlapping starts.
+    calls = ("search aaa\nsearch-in 0..100 \nsearch-next\n"
+             "search-in 139..13c aaa\nsearch-in 138..13b aaa\nsearch aaa\n"
+             "search never-in-this-file\nsearch-in 0..100 never-in-this-file\nsearch-next\n")
+    rows, _ = run(raw, calls, "--native-limit=1", "--search-ignore-case")
+    assert "error" in rows[1] and rows[2]["hits"][0]["offset"]==315, rows
+    assert [rows[i]["hits"][0]["offset"] for i in (0,3,4,5)]==[312,313,312,312], rows
+    assert all(page["hits"]==[] and not page["limited"] for page in rows[6:]), rows
     # Ignore-case folds ASCII characters only, including when a non-ASCII UTF-16
     # code unit contains an ASCII-looking low byte. Long words also cross the usual tile halo.
     control = "Ł" * 150

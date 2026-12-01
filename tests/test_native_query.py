@@ -230,9 +230,9 @@ def main():
         # Only carry the source across instructions that preserve this jump's flags.
         branch_input = path.with_name("flag-provenance.exe")
         for intervening, jump, writer in [("b800000000", "74", 0x1000), ("8d4101", "75", 0x1000),
-                                          ("ffc0", "72", 0x1000), ("ffc0", "76", None),
+                                          ("ffc0", "72", 0x1000), ("ffc0", "76", (0x1000, 0x1002)),
                                           ("31c0", "74", 0x1002), ("48c1e907","75",0x1002),
-                                          ("48c1e940","75",None), ("48d3e9","75",None),
+                                          ("48c1e940","75",0x1000), ("48d3e9","75",None),
                                           ("0f05", "74", None), ("e800000000", "75", None)]:
             prefix = bytes.fromhex("39d1" + intervening)
             instructions = prefix + bytes.fromhex(jump + "00c3")
@@ -242,7 +242,10 @@ def main():
             location = 0x1000 + len(prefix)
             raw = subprocess.check_output([exe, branch_input, f"--branch={location:x}", "--from=1000", "--json"])
             lines = json.loads(raw)["lines"]
-            assert [line["rva"] for line in lines] == ([location, writer] if writer else [location]), lines
+            sources = writer if isinstance(writer, tuple) else (writer,) if writer else ()
+            assert [line["rva"] for line in lines] == [location, *sources], lines
+            if isinstance(writer, tuple):
+                assert lines[1]["text"].startswith("CF: cmp") and lines[2]["text"].startswith("ZF: inc"), lines
         origin = query("--origin=1047,edx", "--from=1040")
         assert [x["rva"] for x in origin["lines"]] == [0x1045,0x1040], origin
         jump = query("--explain=1030")

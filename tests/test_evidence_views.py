@@ -425,6 +425,39 @@ def check(exe, root):
         path.write_bytes(program([body])[0])
         return query(f"--origin={0x1000+len(body)-1:x},{reg}")
 
+    for code in ("89 d0 83 c0 07", "89 d0 c1 e0 03", "89 d0 f7 d8", "89 d0 0f c8", "6b c2 03"):
+        assert "entry edx (Win64 arg2)" in str(at_return(code, "eax")), code
+    for code in ("89 d0 83 e0 00", "89 d0 83 c8 ff", "6b c2 00"):
+        assert "Win64 arg" not in str(at_return(code, "eax")), code
+    shifted = at_return("89 d0 d3 e0", "eax")
+    assert "value: mov eax, edx" in str(shifted) and "count: entry cl (Win64 arg1)" in str(shifted), shifted
+    carry = at_return("89 d0 83 f9 04 83 d0 07", "eax")
+    assert "carry from +0x1002 cmp ecx" in str(carry) and "entry edx (Win64 arg2)" in str(carry), carry
+    mask = at_return("83 f9 04 19 c0", "eax")
+    assert len(mask["lines"])==1 and "carry from +0x1000" in str(mask), mask
+
+    for reg, taken, kept in (("eax", "edx", "ecx"), ("al", "dl", "cl"), ("ah", "dh", "ch")):
+        source = at_return("89 c8 45 85 c0 0f 45 c2", reg)
+        evidence = [row["text"] for row in source["lines"]]
+        assert f"if true: entry {taken} (Win64 arg2)" in evidence, evidence
+        assert f"if false: mov eax, ecx ; entry {kept} (Win64 arg1)" in evidence, evidence
+    for code, slot in (("0f b6 44 24 29", "arg5 slot+1"), ("0f b7 44 24 2e", "arg5 slot+6"),
+                       ("8b 44 24 34", "arg6 slot+4")):
+        assert slot in str(at_return(code, "eax")), code
+    assert "arg5 slot" not in str(at_return("8b 44 24 2e", "eax"))
+    partial = at_return("c6 44 24 29 09 0f b7 44 24 29", "eax")
+    assert "at Win64 arg5 slot+1" in str(partial) and "stack value unresolved" in partial["scope"], partial
+
+    # A single conditional branch can use distinct comparisons on two paths.
+    for code, site, writers in (("83 f9 07 76 03 83 fa 05 72 03 31 c0 c3 89 d0 c3", 0x1008, (0x1000,0x1005)),
+                                ("85 c9 74 05 83 fa 05 eb 04 41 83 f8 07 72 03 31 c0 c3 89 d0 c3",
+                                 0x100d, (0x1004,0x1009))):
+        path.write_bytes(program([bytes.fromhex(code)])[0])
+        branch, page, more, guards = session(f"branch {site:x}\nbranch {site:x} 2\nnext\nguards {site+5:x}\n")
+        assert [row["rva"] for row in branch["lines"]] == [site, *writers], branch
+        assert page["lines"]+more["lines"]==branch["lines"]
+        assert all(f"+0x{writer:x} cmp" in guards["lines"][0]["text"] for writer in writers), guards
+
     copied=at_return("89 d0 89 c1","rcx")
     assert "entry edx (Win64 arg2)" in str(copied) and len(copied["lines"])==2,copied
     pointer=at_return("48 89 4c 24 08 48 83 ec 18 48 8b 44 24 20 48 89 04 24 48 8b 04 24 8b 40 04 48 83 c4 18","eax")

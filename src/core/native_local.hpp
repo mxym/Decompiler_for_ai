@@ -1,8 +1,22 @@
 #pragma once
 #include "native_image.hpp"
+#include "native_decode.hpp"
 #include "dfa/native_query.hpp"
 
 namespace dfa::native {
+// Each writer records only the flags it established for the queried branch.
+// Distinct incoming paths can supply different writers for the same flag.
+struct BranchFlags {
+    struct Writer { NativeLine line; ZyanU32 mask; bool fp; };
+    ZydisMnemonic consumer;
+    ZyanU32 required;
+    std::vector<Writer> writers;
+    bool unresolved=false;
+    explicit BranchFlags(const ZydisDecodedInstruction &ins)
+        : consumer(ins.mnemonic),required(ins.cpu_flags ? ins.cpu_flags->tested : 0) {}
+    ZyanU32 scan(const Image &image,std::uint32_t ip,ZyanU32 pending);
+    NativeLine describe(const Image &image,const Writer &writer) const;
+};
 struct OriginScan {
     std::string_view pending;
     bool pending_base = false;

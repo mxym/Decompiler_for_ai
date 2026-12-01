@@ -566,6 +566,56 @@ struct Graph {
     }
 };
 
+// Follow only flags still needed at the branch. At a join the same block
+// can be reached with different live flags, or through a loop on a later lap.
+NativeAnswer branch_writers(const Graph &g,const Image &image,unsigned block,unsigned use,
+                            std::uint32_t entry,unsigned limit) {
+    const auto ip=g.code.ops[use].ip;
+    auto out=local_query(image,NativeMode::Branch,ip,ip,{},limit);
+    ZydisDecodedInstruction ins;
+    if (!out.error.empty() || !intel_decoder().read(image.at(ip,true),ins,nullptr)) return out;
+    BranchFlags flags(ins);
+    if (!flags.required) return out;
+    struct Visit { unsigned block; ZyanU32 flags; };
+    std::vector<Visit> work,seen;
+    unsigned left=512;
+    bool bounded=false;
+    auto walk=[&](unsigned id,unsigned end,ZyanU32 pending) {
+        const auto first=g.blocks[id].first;
+        while (pending && end>first && left) {
+            --left;
+            pending=flags.scan(image,g.code.ops[--end].ip,pending);
+        }
+        if (!pending) return;
+        if (end>first) { bounded=true; return; }
+        const auto incoming=g.predecessors(id);
+        if (incoming.empty() || g.code.ops[first].ip==entry) flags.unresolved=true;
+        for (const auto pred:incoming) {
+            auto it=std::find_if(seen.begin(),seen.end(),[&](const auto &v){return v.block==pred;});
+            if (it!=seen.end()) {
+                const auto added=pending & ~it->flags;
+                if (added) { it->flags|=added; work.push_back({pred,added}); }
+            } else {
+                if (seen.size()==64) { bounded=true; continue; }
+                seen.push_back({pred,pending});
+                work.push_back({pred,pending});
+            }
+        }
+    };
+    walk(block,use,flags.required);
+    for (std::size_t i=0;i<work.size();++i)
+        walk(work[i].block,g.blocks[work[i].block].last+1,work[i].flags);
+    if (flags.writers.size()>1)
+        std::sort(flags.writers.begin(),flags.writers.end(),[](const auto &a,const auto &b){return a.line.rva<b.line.rva;});
+    for (const auto &writer:flags.writers) {
+        if (out.lines.size()==limit) { out.limited=true; break; }
+        out.lines.push_back(flags.describe(image,writer));
+    }
+    out.scope=flags.writers.size()==1 ? "flag producer on a known predecessor path" : "flag sources on known predecessor paths";
+    if (flags.unresolved || bounded) out.scope+=bounded ? "; partial: flag search budget" : "; additional flag sources unresolved";
+    return out;
+}
+
 // A simple induction proof needs a single entry path and a single complete
 // path back to the header. A side entrance, nested loop or exhausted budget
 // falls through to ordinary reaching definitions.
@@ -921,6 +971,11 @@ NativeAnswer FlowSession::local(FlowRange range, std::uint32_t target, NativeMod
     const auto &b=g.blocks[block];
     auto pos=static_cast<unsigned>(std::lower_bound(ops.begin()+b.first,ops.begin()+b.last+1,target,
         [](const Op &op,std::uint32_t ip){return op.ip<ip;})-ops.begin());
+    if (mode==NativeMode::Branch) {
+        auto result=branch_writers(g,state->image,block,pos,range.start,limit);
+        if (!g.code.partial.empty()) result.scope+="; partial: "+g.code.partial;
+        return result;
+    }
     std::array<std::uint32_t,128> history;
     auto begin=history.size();
     bool reached=false, join=false;
@@ -988,12 +1043,12 @@ NativeAnswer FlowSession::guards(FlowRange range, std::uint32_t target, unsigned
         const auto &op = g.code.ops[b.last];
         auto text = std::string(c.direct_entry ? "direct " : "") + (c.taken ? "taken: " : "fall-through: ") +
                     format_flow_instruction(s.image, op.ip, op.length, direct(op));
-        auto evidence = local_query(s.image, NativeMode::Branch,
-                                    g.code.ops[std::max(b.first, b.last > 128 ? b.last - 128 : 0u)].ip, op.ip, {}, 2);
-        if (evidence.lines.size()<2 && g.code.partial.empty() && g.predecessors(c.block).size()==1)
-            evidence=local(range,op.ip,NativeMode::Branch,{},2,false);
-        if (evidence.lines.size() > 1)
-            text += " ; +0x" + hex_rva(evidence.lines[1].rva) + " " + evidence.lines[1].text;
+        const auto evidence=branch_writers(g,s.image,c.block,b.last,range.start,3);
+        for (std::size_t j=1;j<evidence.lines.size();++j)
+            text+=" ; +0x"+hex_rva(evidence.lines[j].rva)+" "+evidence.lines[j].text;
+        if (evidence.limited) text+=" ; more flag sources";
+        if (evidence.lines.size()>1 && (evidence.scope.find("unresolved")!=evidence.scope.npos ||
+                                       evidence.scope.find("budget")!=evidence.scope.npos)) text+=" ; other flag sources unknown";
         out.lines.push_back({op.ip, std::move(text)});
     }
     return out;

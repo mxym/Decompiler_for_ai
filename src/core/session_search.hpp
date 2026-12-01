@@ -11,9 +11,10 @@ namespace search_detail { class BlockIndex; }
 
 class SessionSearch {
 public:
-    // bytes is a view of file when supplied. offset is relative to the selected artifact.
-    SessionSearch(std::span<const std::uint8_t> bytes, GpuMode gpu, bool fold, std::size_t offset = 0,
-                  const MappedFile *file = nullptr, const search_detail::BlockIndex *index = nullptr);
+    SessionSearch(GpuMode gpu, bool fold) : mode(gpu), ignore_case(fold) {}
+    // Ranges belong to the same artifact. Keep its verified queries and GPU tiles across selections.
+    void select_range(std::span<const std::uint8_t> bytes, std::size_t offset,
+                      const MappedFile *file, const search_detail::BlockIndex *index);
     NativeAnswer query(std::string_view word, std::uint32_t limit, bool resume);
 
 private:
@@ -26,19 +27,23 @@ private:
     std::array<std::optional<Pattern>, 2> patterns;
     std::array<std::size_t, 2> next{};
     std::size_t cursor = 0, lookahead = 0, delivery_end = 0;
-    std::size_t file_offset, dense_end = 0, found_base = 0, found_end = 0, found_pos = 0;
+    std::size_t file_offset = 0, dense_end = 0, found_base = 0, found_end = 0, found_pos = 0;
     std::string_view narrow_encoding;
     std::vector<std::uint16_t> words;
-    std::vector<gpu::Buffer> resident;
+    struct ResidentTile {
+        gpu::Buffer buffer;
+        std::size_t offset = 0, length = 0;
+    };
+    std::vector<ResidentTile> resident;
     gpu::Buffer scratch, terms, offsets;
     std::vector<std::uint32_t> found;
-    const MappedFile *source;
-    std::size_t source_offset, input_begin = 0, input_end = 0;
+    const MappedFile *source = nullptr;
+    std::size_t source_offset = 0, input_begin = 0, input_end = 0;
     std::vector<std::uint8_t> input;
     enum class ReadMode { Local, Parallel, Buffered, Disk };
-    ReadMode access;
-    bool anchors_sampled = false;
-    const search_detail::BlockIndex *block_index;
+    ReadMode access = ReadMode::Local;
+    bool anchors_sampled = false, allocation_checked = false;
+    const search_detail::BlockIndex *block_index = nullptr;
     std::optional<MappedFile::Ranges> allocated;
     MappedFile::Ranges candidates;
     std::size_t range_index = 0;
@@ -48,12 +53,15 @@ private:
     struct SavedQuery {
         std::string word;
         std::vector<NativeAnswer::Hit> hits;
+        std::size_t offset = 0, length = 0;
         std::size_t first = 0;
+        std::uint64_t last_used = 0;
         bool complete = false;
     };
     static constexpr std::size_t saved_count = 64, saved_hit_limit = 256;
     std::array<SavedQuery, saved_count> saved;
-    std::size_t saved_slot = saved_count, replace_slot = 0, replay_pos = 0;
+    std::size_t saved_slot = saved_count, replay_pos = 0;
+    std::uint64_t use_order = 0;
     NativeAnswer scan(std::string_view word, unsigned limit, bool resume, std::size_t start);
     std::size_t page_end(std::size_t at) const;
     bool emit(NativeAnswer &out, unsigned term, std::size_t at, unsigned limit);

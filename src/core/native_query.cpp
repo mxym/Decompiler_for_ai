@@ -359,7 +359,7 @@ NativeAnswer query_image(const native::Image &image, const std::filesystem::path
         const bool entry = (containing && containing->first == start) || named==start;
         const auto region = from.empty() ? containing : image.function_range(start);
         const auto range = native::FlowRange{start,region ? std::optional{region->second} : std::nullopt};
-        if (!from.empty() || named || (containing && (mode==NativeMode::Origin || *rva>=containing->second))) {
+        if (!from.empty() || named || containing || (mode==NativeMode::Branch && start!=*rva)) {
             if (!flow) flow.emplace(image,gpu);
             auto result=flow->local(range,*rva,mode,reg,limit,entry);
             if (mode==NativeMode::Branch && result.lines.empty() && result.error.empty()) {
@@ -508,6 +508,7 @@ NativeAnswer visit_native_session(const std::filesystem::path &path, std::option
                         err.error = "expected an unambiguous PE section or valid hex file range START..END";
                         return err;
                     }
+                    if (request.location.empty()) return selection_error("expected search text");
                     if (!strings || *range != selected_bytes) {
                         selected_bytes = *range;
                         if (!search_index && range->second >= search_detail::BlockIndex::min_file) {
@@ -515,8 +516,8 @@ NativeAnswer visit_native_session(const std::filesystem::path &path, std::option
                             search_index->load();
                         }
                         const auto *blocks = search_index && search_index->loaded() ? &*search_index : nullptr;
-                        strings.emplace(bytes.subspan(range->first, range->second), gpu, search_ignore_case,
-                                        range->first, mapping, blocks);
+                        if (!strings) strings.emplace(gpu,search_ignore_case);
+                        strings->select_range(bytes.subspan(range->first,range->second),range->first,mapping,blocks);
                     }
                 }
                 if (!strings) {
