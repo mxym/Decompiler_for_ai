@@ -19,7 +19,8 @@ struct FunctionOp {
     std::optional<std::uint32_t> direct;
     ZyanU32 live_flags_after = 0;
     FunctionOp *destination = nullptr;
-    std::uint16_t incoming = 0, flags_index = 0;
+    std::uint32_t incoming = 0;
+    std::uint16_t flags_index = 0;
     std::uint8_t comparisons = 0;
     bool folded : 1 = false;
     bool hide_label : 1 = false;
@@ -28,6 +29,7 @@ struct FunctionOp {
     bool guard : 1 = false;
     bool guard_end : 1 = false;
     bool inline_guard : 1 = false;
+    bool no_return : 1 = false;
 };
 
 struct FunctionCode {
@@ -39,6 +41,7 @@ struct FunctionCode {
     bool inferred = false;
     bool fragment = false;
     bool has_targets = false, back_edge = false;
+    bool overlap = false;
 };
 
 std::string hex_rva(std::uint64_t value);

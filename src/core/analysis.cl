@@ -208,6 +208,7 @@ __kernel void decode_pages(__global const uchar *data, __global const uchar *for
         if (!(marks[at] & 15)) {
             uchar step = descriptor(base + at, forms);
             uint n = step & 15, kind = step >> 4;
+            if (kind == 6 && (r.inferred & 2)) return;
             if (!n || n > r.size - at || seen == 4096)
                 return;
             for (uint j = 1; j < n; ++j) {
@@ -229,11 +230,11 @@ __kernel void decode_pages(__global const uchar *data, __global const uchar *for
                                   ((uint)base[j + 3] << 24));
                 }
                 long target = (long)after + disp;
-                if (target >= 0 && target < r.extent && (kind == 6 || !r.inferred || at || kind > 3 || !target)) {
+                if (target >= 0 && target < r.extent && (kind == 6 || !(r.inferred & 1) || at || kind > 3 || !target)) {
                     if (target >= r.size || (marks[target] & 16))
                         return;
                     marks[target] |= 32;
-                    if (kind != 6 && !(r.inferred && at == 0 && kind <= 3))
+                    if (kind != 6 && !((r.inferred & 1) && at == 0 && kind <= 3))
                         pending[sp++] = (uint)target;
                 }
             }
@@ -316,7 +317,7 @@ __kernel void reverse_tail(__global const uint *offsets, __global const uint *pa
     }
 }
 
-// Return only conditional edges that distinguish the two successor paths.
+// Direct entries also explain this visit when another path can arrive later.
 __kernel void guard_candidates(__global const uint4 *branches, __global const uint *distance, uint target,
                                __global uint *found, uint capacity) {
     uint4 b = branches[get_global_id(0)];
@@ -324,11 +325,12 @@ __kernel void guard_candidates(__global const uint4 *branches, __global const ui
         return;
     uint td = b.y == 0xffffffffu ? 0xffffffffu : distance[b.y];
     uint fd = b.z == 0xffffffffu ? 0xffffffffu : distance[b.z];
-    if ((td == 0xffffffffu) == (fd == 0xffffffffu))
+    uint direct = td != fd && min(td, fd) == 0 && max(td, fd) != 0xffffffffu;
+    if (!direct && (td == 0xffffffffu) == (fd == 0xffffffffu))
         return;
     uint i = atomic_inc(found);
     if (i < capacity) {
         found[1 + 2 * i] = min(td, fd);
-        found[2 + 2 * i] = 2 * b.x + (td != 0xffffffffu);
+        found[2 + 2 * i] = 4 * b.x + 2 * direct + (direct ? td == 0 : td != 0xffffffffu);
     }
 }

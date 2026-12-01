@@ -3,62 +3,110 @@
 #include <cstring>
 
 namespace dfa::native {
-std::optional<SwitchTable> read_switch(const Image &image, const SwitchSequence &ip,
-                                       std::uint32_t start, std::uint32_t end) {
-    struct Instruction {
-        ZydisDecodedInstruction ins;
-        ZydisDecodedOperand op[ZYDIS_MAX_OPERAND_COUNT_VISIBLE];
-    };
-    std::array<Instruction,7> d;
-    for (unsigned i=0; i<d.size(); ++i) {
-        auto &v=d[i];
-        if (ip[i]<start || ip[i]>=end || !intel_decoder().read(image.at(ip[i],true),v.ins,v.op) ||
-            v.ins.length>end-ip[i] || (i+1<d.size() && ip[i]+v.ins.length!=ip[i+1])) return {};
+namespace {
+struct Instruction {
+    std::uint32_t ip;
+    ZydisMnemonic m;
+    unsigned length, address_width;
+    ZydisDecodedOperand a, b;
+};
+bool reg(const ZydisDecodedOperand &op, unsigned width = 0) {
+    return op.type == ZYDIS_OPERAND_TYPE_REGISTER && (!width || op.size == width);
+}
+ZydisRegister parent(ZydisRegister r) { return ZydisRegisterGetLargestEnclosing(ZYDIS_MACHINE_MODE_LONG_64,r); }
+bool high_byte(ZydisRegister r) { return r >= ZYDIS_REGISTER_AH && r <= ZYDIS_REGISTER_BH; }
+std::uint64_t low(unsigned width) { return width >= 64 ? UINT64_MAX : (UINT64_C(1) << width)-1; }
+bool modeled(ZydisMnemonic m) {
+    return m==ZYDIS_MNEMONIC_MOV || m==ZYDIS_MNEMONIC_MOVZX || m==ZYDIS_MNEMONIC_MOVSXD ||
+           m==ZYDIS_MNEMONIC_AND || m==ZYDIS_MNEMONIC_ADD || m==ZYDIS_MNEMONIC_LEA ||
+           m==ZYDIS_MNEMONIC_NOP || m==ZYDIS_MNEMONIC_CMP || m==ZYDIS_MNEMONIC_JNBE;
+}
+using Window = std::span<const Instruction>;
+int writer(Window w, int before, ZydisRegister r) {
+    for (int i=before-1;i>=0;--i) {
+        const auto &v=w[i];
+        if (v.m!=ZYDIS_MNEMONIC_CMP && v.m!=ZYDIS_MNEMONIC_NOP && reg(v.a) && parent(v.a.reg.value)==r)
+            return i;
     }
-    auto isreg=[](const auto &v,unsigned bits){return v.type==ZYDIS_OPERAND_TYPE_REGISTER && v.size==bits;};
-    auto parent=[](ZydisRegister r){return ZydisRegisterGetLargestEnclosing(ZYDIS_MACHINE_MODE_LONG_64,r);};
-    const auto &cmp=d[0], &guard=d[1], &load=d[4], &add=d[5], &jump=d[6];
-    if (cmp.ins.mnemonic!=ZYDIS_MNEMONIC_CMP || !isreg(cmp.op[0],32) ||
-        cmp.op[1].type!=ZYDIS_OPERAND_TYPE_IMMEDIATE || cmp.op[1].imm.value.u>255 ||
-        guard.ins.mnemonic!=ZYDIS_MNEMONIC_JNBE || !guard.ins.raw.imm[0].is_relative) return {};
-    const auto otherwise=std::int64_t(ip[2])+guard.ins.raw.imm[0].value.s;
-    if (otherwise<0 || otherwise>=image.pe.image_size ||
-        (otherwise>ip[0] && otherwise<=ip.back()) || image.at(static_cast<std::uint32_t>(otherwise),true).empty()) return {};
-    const unsigned setup=d[2].ins.mnemonic==ZYDIS_MNEMONIC_LEA ? 2 : 3;
-    const auto &lea=d[setup], &copy=d[5-setup];
-    if (lea.ins.mnemonic!=ZYDIS_MNEMONIC_LEA || !isreg(lea.op[0],64) ||
-        lea.op[1].type!=ZYDIS_OPERAND_TYPE_MEMORY || lea.op[1].mem.base!=ZYDIS_REGISTER_RIP ||
-        copy.ins.mnemonic!=ZYDIS_MNEMONIC_MOV || !isreg(copy.op[0],32) || !isreg(copy.op[1],32) ||
-        copy.op[1].reg.value!=cmp.op[0].reg.value) return {};
-    const auto base=lea.op[0].reg.value, index=parent(copy.op[0].reg.value);
-    if (base==index || (setup==2 && base==parent(cmp.op[0].reg.value))) return {};
-    const auto &mem=load.op[1];
-    const bool relative=load.ins.mnemonic==ZYDIS_MNEMONIC_MOVSXD;
-    if ((!relative && load.ins.mnemonic!=ZYDIS_MNEMONIC_MOV) || !isreg(load.op[0],relative ? 64 : 32) ||
-        mem.type!=ZYDIS_OPERAND_TYPE_MEMORY || mem.size!=32 || mem.mem.base!=base || mem.mem.index!=index ||
-        mem.mem.scale!=4 || mem.mem.segment==ZYDIS_REGISTER_FS || mem.mem.segment==ZYDIS_REGISTER_GS) return {};
-    const auto result=parent(load.op[0].reg.value);
-    if (base==result || add.ins.mnemonic!=ZYDIS_MNEMONIC_ADD || !isreg(add.op[0],64) || !isreg(add.op[1],64) ||
-        add.op[0].reg.value!=result || add.op[1].reg.value!=base || jump.ins.mnemonic!=ZYDIS_MNEMONIC_JMP ||
-        !isreg(jump.op[0],64) || jump.op[0].reg.value!=result) return {};
-    const auto origin=std::int64_t(ip[setup])+lea.ins.length+lea.op[1].mem.disp.value;
+    return -1;
+}
+struct Bits {
+    int definition;
+    ZydisRegister source;
+    std::uint64_t mask;
+    bool operator==(const Bits &) const = default;
+};
+// Prove equality of the checked bits and the entire 64-bit table index.
+// 32-bit writes clear upper bits. An 8/16-bit AND preserves the other bits.
+Bits value_before(Window w, int before, ZydisRegister r, std::uint64_t mask, std::uint32_t &first) {
+    for (;;) {
+        r=parent(r);
+        const int at=writer(w,before,r);
+        if (at<0) return {at,r,mask};
+        const auto &v=w[at];
+        first=std::min(first,v.ip);
+        if (high_byte(v.a.reg.value)) return {at,r,mask};
+        const auto written=low(v.a.size);
+        if (v.a.size==32) mask &= UINT32_MAX;
+        if (v.m==ZYDIS_MNEMONIC_AND && v.b.type==ZYDIS_OPERAND_TYPE_IMMEDIATE) {
+            mask &= ~written | (v.b.imm.value.u & written);
+        } else if ((v.m==ZYDIS_MNEMONIC_MOV || v.m==ZYDIS_MNEMONIC_MOVZX) && !(mask & ~written)) {
+            mask &= low(v.b.size);
+            if (!reg(v.b) || high_byte(v.b.reg.value)) return {at,r,mask};
+            r=v.b.reg.value;
+        } else return {at,r,mask};
+        before=at;
+    }
+}
+
+std::optional<SwitchTable> resolve(const Image &image, Window w, std::uint32_t start, std::uint32_t end) {
+    const int jump=static_cast<int>(w.size())-1;
+    const auto result=w[jump].a.reg.value;
+    const int add=writer(w,jump,result);
+    if (add<0 || w[add].m!=ZYDIS_MNEMONIC_ADD || !reg(w[add].a,64) || !reg(w[add].b,64)) return {};
+    const auto base=w[add].b.reg.value;
+    if (base==result) return {};
+    const int load=writer(w,add,result), setup=writer(w,add,base);
+    if (load<0 || setup<0 || setup>=load) return {};
+    const auto &v=w[load], &lea=w[setup];
+    const auto &mem=v.b;
+    const bool relative=v.m==ZYDIS_MNEMONIC_MOVSXD;
+    if ((!relative && v.m!=ZYDIS_MNEMONIC_MOV) || !reg(v.a,relative ? 64 : 32) ||
+        mem.type!=ZYDIS_OPERAND_TYPE_MEMORY || mem.size!=32 || v.address_width!=64 ||
+        mem.mem.base!=base || mem.mem.index==ZYDIS_REGISTER_NONE || mem.mem.scale!=4 ||
+        mem.mem.segment==ZYDIS_REGISTER_FS || mem.mem.segment==ZYDIS_REGISTER_GS ||
+        lea.m!=ZYDIS_MNEMONIC_LEA || !reg(lea.a,64) || lea.b.type!=ZYDIS_OPERAND_TYPE_MEMORY ||
+        lea.b.mem.base!=ZYDIS_REGISTER_RIP || lea.b.mem.index!=ZYDIS_REGISTER_NONE) return {};
+    int guard=jump-1;
+    while (guard>=0 && w[guard].m!=ZYDIS_MNEMONIC_JNBE) --guard;
+    if (guard<1 || guard>=load) return {};
+    const auto &cmp=w[guard-1], &branch=w[guard];
+    if (cmp.m!=ZYDIS_MNEMONIC_CMP || !reg(cmp.a) || high_byte(cmp.a.reg.value) ||
+        cmp.b.type!=ZYDIS_OPERAND_TYPE_IMMEDIATE || cmp.b.imm.value.u>=65536 ||
+        branch.a.type!=ZYDIS_OPERAND_TYPE_IMMEDIATE || !branch.a.imm.is_relative) return {};
+    std::uint32_t first=std::min(lea.ip,cmp.ip);
+    const auto tested=value_before(w,guard-1,cmp.a.reg.value,low(cmp.a.size),first);
+    if (value_before(w,load,mem.mem.index,UINT64_MAX,first)!=tested) return {};
+    const auto otherwise=std::int64_t(branch.ip)+branch.length+branch.a.imm.value.s;
+    const auto origin=std::int64_t(lea.ip)+lea.length+lea.b.mem.disp.value;
     const auto table=origin+mem.mem.disp.value;
-    const auto count=static_cast<unsigned>(cmp.op[1].imm.value.u)+1;
-    if (origin<0 || origin>=image.pe.image_size || table<0 || table>=image.pe.image_size ||
-        (table<ip.back()+jump.ins.length && table+4*count>ip.front()) ||
-        (otherwise>=table && otherwise<table+4*count) ||
+    const auto count=static_cast<unsigned>(cmp.b.imm.value.u)+1;
+    const auto after=std::int64_t(w[jump].ip)+w[jump].length, table_end=table+4*count;
+    if (otherwise<0 || otherwise>=image.pe.image_size || (otherwise>first && otherwise<after) ||
+        image.at(static_cast<std::uint32_t>(otherwise),true).empty() ||
+        origin<0 || origin>=image.pe.image_size || table<0 || table_end>image.pe.image_size ||
+        (table<after && table_end>first) || (otherwise>=table && otherwise<table_end) ||
         !image.readonly_section(static_cast<std::uint32_t>(table),4u*count,true)) return {};
     const auto bytes=image.at(static_cast<std::uint32_t>(table));
-    SwitchTable out{ip[0], static_cast<std::uint32_t>(otherwise), ZydisRegisterGetString(cmp.op[0].reg.value), {}};
+    SwitchTable out{cmp.ip,static_cast<std::uint32_t>(otherwise),first,ZydisRegisterGetString(cmp.a.reg.value),{}};
     out.targets.reserve(count);
     std::vector<std::pair<std::uint32_t,std::uint32_t>> starts;
     starts.reserve(count);
-    for (unsigned i=0; i<count; ++i) {
+    for (unsigned i=0;i<count;++i) {
         std::uint32_t word;
         std::memcpy(&word,bytes.data()+4*i,4);
         const auto dest=origin+(relative ? std::int64_t(static_cast<std::int32_t>(word)) : std::int64_t(word));
-        if (dest<start || dest>=end || (dest>=table && dest<table+4*count) ||
-            (dest>=ip.front() && dest<ip.back()+jump.ins.length)) return {};
+        if (dest<start || dest>=end || (dest>=table && dest<table_end) || (dest>=first && dest<after)) return {};
         ZydisDecodedInstruction ins;
         const auto code=image.at(static_cast<std::uint32_t>(dest),true);
         if (!intel_decoder().read(code.first(std::min<std::size_t>(code.size(),end-dest)),ins,nullptr) ||
@@ -67,8 +115,34 @@ std::optional<SwitchTable> read_switch(const Image &image, const SwitchSequence 
         starts.emplace_back(static_cast<std::uint32_t>(dest),static_cast<std::uint32_t>(dest)+ins.length);
     }
     std::sort(starts.begin(),starts.end());
-    for (std::size_t i=1; i<starts.size(); ++i)
+    for (std::size_t i=1;i<starts.size();++i)
         if (starts[i].first!=starts[i-1].first && starts[i].first<starts[i-1].second) return {};
     return out;
 }
+} // namespace
+
+std::optional<SwitchTable> read_switch(const Image &image, std::span<const std::uint32_t> ips,
+                                       std::uint32_t start, std::uint32_t end) {
+    std::array<Instruction,std::tuple_size_v<SwitchSequence>> decoded;
+    if (ips.size()<5 || ips.size()>decoded.size()) return {};
+    unsigned first=static_cast<unsigned>(ips.size());
+    bool guard=false;
+    while (first) {
+        const auto i=first-1, ip=ips[i];
+        ZydisDecodedInstruction ins;
+        ZydisDecodedOperand ops[ZYDIS_MAX_OPERAND_COUNT_VISIBLE]{};
+        if (ip<start || ip>=end || !intel_decoder().read(image.at(ip,true),ins,ops) || ins.length>end-ip) break;
+        if (i+1==ips.size()) {
+            if (ins.mnemonic!=ZYDIS_MNEMONIC_JMP || !reg(ops[0],64)) return {};
+        } else if (ip+ins.length!=ips[i+1] || !modeled(ins.mnemonic)) break;
+        if (ins.mnemonic==ZYDIS_MNEMONIC_JNBE) {
+            if (guard) break;
+            guard=true;
+        }
+        decoded[i]={ip,ins.mnemonic,ins.length,ins.address_width,ops[0],ops[1]};
+        first=i;
+    }
+    if (!guard) return {};
+    return resolve(image,std::span(decoded).subspan(first,ips.size()-first),start,end);
 }
+} // namespace dfa::native

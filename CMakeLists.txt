@@ -44,6 +44,7 @@ add_library(dfa_core STATIC
     src/core/native_leaf.cpp
     src/core/native_local.cpp
     src/core/native_member.cpp
+    src/core/native_noreturn.cpp
     src/core/native_query.cpp
     src/core/native_refs.cpp
     src/core/native_string_refs.cpp

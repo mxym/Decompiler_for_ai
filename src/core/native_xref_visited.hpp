@@ -18,6 +18,11 @@ public:
     using Page = std::array<std::uint64_t, 1024>;
     explicit InstructionStarts(std::size_t ranges, std::size_t page_budget = 16384);
     Page &writable(std::uint32_t id);
+    void mark(std::uint32_t ip) {
+        const auto id=ip>>16;
+        auto *page=slots_[id].writable ? slots_[id].page : &writable(id);
+        (*page)[(ip&65535)/64] |= UINT64_C(1)<<(ip%64);
+    }
     std::size_t resident_bytes() const {
         return (frames_.size() + patterns_.size() + bool(read_buffer_)) * sizeof(Page) + sparse_bytes_;
     }

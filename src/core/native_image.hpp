@@ -22,6 +22,10 @@ struct Image {
     mutable std::optional<std::vector<ImportRange>> imports;
     mutable std::once_flag import_once;
     std::string import_slot_name(std::uint32_t slot) const;
+    std::optional<std::pair<std::uint32_t,std::uint32_t>> function_range(std::uint32_t rva) const;
+    mutable std::once_flag exits_once;
+    mutable std::vector<std::uint32_t> exit_slots;
+    const std::vector<std::uint32_t> &nonreturning_imports() const;
 
     explicit Image(std::span<const std::uint8_t> data) : bytes(data), pe(read_pe_layout(data, &import_directory, &xref_dirs)) {}
 

@@ -5,6 +5,8 @@
 #include "native_xref_replay.hpp"
 #include "native_xref_visited.hpp"
 #include "native_xref_indirect.hpp"
+#include "native_switch.hpp"
+#include "native_noreturn.hpp"
 #include "dfa/mapped_file.hpp"
 #include "dfa/sha256.hpp"
 #include <array>
@@ -201,6 +203,11 @@ std::uint32_t trace(const Image &image, EncodedIndex &index, std::vector<Bucket>
     ZydisDecoderInit(&decoder, ZYDIS_MACHINE_MODE_LONG_64, ZYDIS_STACK_WIDTH_64);
     using Page = xref::InstructionStarts::Page;
     xref::InstructionStarts visited(ranges);
+    xref::InstructionStarts entries(ranges);
+    std::vector<std::pair<std::uint32_t,std::uint32_t>> switch_proofs;
+    std::vector<std::uint32_t> deferred_switches;
+    NoReturnCalls exit_calls(image,true);
+    const bool check_exits=!image.nonreturning_imports().empty();
     // A second predecessor may later fall through an already visited register
     // transfer. Only unresolved register sites need one extra bit for this retry.
     std::optional<InstructionStarts> missed;
@@ -273,6 +280,7 @@ std::uint32_t trace(const Image &image, EncodedIndex &index, std::vector<Bucket>
     };
     xref::FilePointers slots(image);
     auto enqueue = [&](std::uint32_t dest) {
+        entries.mark(dest);
         if (!pending.empty() && pending.back() == dest) return;
         if (pending.size() == compact_at) {
             compact_pending(pending);
@@ -298,6 +306,42 @@ std::uint32_t trace(const Image &image, EncodedIndex &index, std::vector<Bucket>
             stats.issues |= UnmappedFlow;
         }
     };
+    auto previous_start = [&](std::uint32_t end, std::uint32_t path_start) -> unsigned {
+        if (end <= path_start) return 0;
+        const auto last = end - 1;
+        auto word = visited.word(last);
+        word &= UINT64_MAX >> (63 - last % 64);
+        unsigned distance;
+        if (word) {
+            const unsigned bit = 63 - std::countl_zero(word);
+            distance = 1 + last % 64 - bit;
+        }
+        else {
+            const auto boundary = last & ~std::uint32_t{63};
+            if (boundary <= path_start || end - boundary >= 15) return 0;
+            const auto prior = boundary - 1;
+            word = visited.word(prior);
+            if (!word) return 0;
+            distance = end - boundary + 1 + std::countl_zero(word);
+        }
+        return distance <= 15 && distance <= end - path_start ? distance : 0;
+    };
+    auto follow_switch = [&](std::uint32_t jump, std::uint32_t path_start) {
+        const auto fn=image.function_range(jump);
+        const auto start=fn ? fn->first : 0u;
+        const auto end=fn ? fn->second : image.pe.image_size;
+        auto table=switch_at(image,jump,start,end,[&](auto ip){return previous_start(ip,path_start);});
+        if (!table) return false;
+        switch_proofs.emplace_back(table->proof_start,jump);
+        auto &targets=table->targets;
+        std::sort(targets.begin(),targets.end());
+        targets.erase(std::unique(targets.begin(),targets.end()),targets.end());
+        for (const auto dest : targets) {
+            add(dest,jump,IndirectJump);
+            enqueue(dest);
+        }
+        return true;
+    };
     auto walk = [&](std::uint32_t seed) {
         pending.push_back(seed);
         while (!pending.empty()) {
@@ -313,26 +357,7 @@ std::uint32_t trace(const Image &image, EncodedIndex &index, std::vector<Bucket>
                 continue;
             }
             const auto path_start = ip;
-            auto previous = [&](std::uint32_t end) -> unsigned {
-                if (end <= path_start) return 0;
-                const auto last = end - 1;
-                auto word = visited.word(last);
-                word &= UINT64_MAX >> (63 - last % 64);
-                unsigned distance;
-                if (word) {
-                    const unsigned bit = 63 - std::countl_zero(word);
-                    distance = 1 + last % 64 - bit;
-                }
-                else {
-                    const auto boundary = last & ~std::uint32_t{63};
-                    if (boundary <= path_start || end - boundary >= 15) return 0;
-                    const auto prior = boundary - 1;
-                    word = visited.word(prior);
-                    if (!word) return 0;
-                    distance = end - boundary + 1 + std::countl_zero(word);
-                }
-                return distance <= 15 && distance <= end - path_start ? distance : 0;
-            };
+            auto previous = [&](std::uint32_t end) { return previous_start(end,path_start); };
             while (!bytes.empty()) {
                 if (page_id != ip >> bucket_shift) {
                     page_id = ip >> bucket_shift;
@@ -395,6 +420,11 @@ std::uint32_t trace(const Image &image, EncodedIndex &index, std::vector<Bucket>
                             relative(ip, step.length, step.displacement, step.kind, primary);
                         if (step.kind == Jump || step.kind == Return)
                             break;
+                        if (step.kind==Call && check_exits) {
+                            const auto dest=std::int64_t(ip)+step.length+step.displacement;
+                            if (dest>=0 && dest<image.pe.image_size && exit_calls.stops(ip,static_cast<std::uint32_t>(dest)))
+                                break;
+                        }
                         ip += step.length;
                         bytes = bytes.subspan(step.length);
                         continue;
@@ -416,25 +446,39 @@ std::uint32_t trace(const Image &image, EncodedIndex &index, std::vector<Bucket>
                     } else {
                         dest = xref::register_target(tr.reg, ip, bytes.data(), image, slots, previous);
                     }
-                    if (!follow(dest, ip, tr.call)) {
+                    if (!follow(dest, ip, tr.call) && (tr.call || tr.reg<0 || !follow_switch(ip,path_start))) {
                         ++(tr.call ? stats.unresolved_calls : stats.unresolved_jumps);
-                        if (tr.reg >= 0) missed_word(ip) |= UINT64_C(1) << (ip % 64);
+                        if (tr.reg >= 0) {
+                            missed_word(ip) |= UINT64_C(1) << (ip % 64);
+                            if (!tr.call) deferred_switches.push_back(ip);
+                        }
                     }
-                    if (!tr.call) break;
+                    if (!tr.call || (check_exits && exit_calls.stops(ip,dest))) break;
                     ip += tr.length;
                     bytes = bytes.subspan(tr.length);
                     continue;
                 }
                 ++stats.instructions;
-                const auto decoded = decode_step(image, decoder, bytes, ip, relative, add);
+                std::optional<std::uint32_t> callee;
+                auto transfer = [&](std::uint32_t source,unsigned length,std::int64_t disp,xref::Kind kind) {
+                    relative(source,length,disp,kind);
+                    const auto target=std::int64_t(source)+length+disp;
+                    if (kind==Call && target>=0 && target<image.pe.image_size) callee=static_cast<std::uint32_t>(target);
+                };
+                const auto decoded = decode_step(image, decoder, bytes, ip, transfer, add);
                 if (!decoded.length) {
                     --stats.instructions;
                     ++stats.stops;
                     break;
                 }
                 if (decoded.unresolved == IndirectCall) ++stats.unresolved_calls;
-                if (decoded.unresolved == IndirectJump) ++stats.unresolved_jumps;
+                if (decoded.unresolved == IndirectJump && !follow_switch(ip,path_start)) {
+                    ++stats.unresolved_jumps;
+                    missed_word(ip) |= UINT64_C(1) << (ip%64);
+                    deferred_switches.push_back(ip);
+                }
                 if (decoded.terminal || decoded.length > UINT32_MAX - ip) break;
+                if (check_exits && (callee || decoded.unresolved==IndirectCall) && exit_calls.stops(ip,callee)) break;
                 ip += decoded.length;
                 bytes = bytes.subspan(decoded.length);
             }
@@ -446,6 +490,7 @@ std::uint32_t trace(const Image &image, EncodedIndex &index, std::vector<Bucket>
     };
     auto seed = [&](std::uint32_t addr) {
         if (!addr || addr >= image.pe.image_size) return false;
+        entries.mark(addr);
         if (seen(addr)) return true;
         if (!(addr >= text_rva && addr - text_rva < text.size()) && image.at(addr, true).empty()) return false;
         walk(addr);
@@ -454,6 +499,32 @@ std::uint32_t trace(const Image &image, EncodedIndex &index, std::vector<Bucket>
     try {
         if (image.pe.entry_rva && !seed(image.pe.entry_rva)) stats.issues |= BadEntry;
         metadata_roots(image, stats, seed);
+        // A path may first visit the JMP after its guard, then meet the same
+        // decoded suffix from the checked side. Combine only contiguous,
+        // re-decoded instructions. New cases can reveal further guarded paths.
+        bool progress;
+        do {
+            progress=false;
+            for (std::size_t i=0;i<deferred_switches.size();++i) {
+                const auto ip=deferred_switches[i];
+                const auto mask=UINT64_C(1)<<(ip%64);
+                if (!(missed->word(ip)&mask) || !follow_switch(ip,0)) continue;
+                missed_word(ip)&=~mask;
+                --stats.unresolved_jumps;
+                progress=true;
+                if (!pending.empty()) walk(pending.back());
+            }
+        } while (progress);
+        // Entries discovered later can bypass a table's proof. Its guarded
+        // edges remain valid possible references, but do not exhaust the jump.
+        for (const auto &[first,jump] : switch_proofs) {
+            for (std::uint64_t pos=std::uint64_t(first)+1;pos<=jump;) {
+                const auto hi=static_cast<unsigned>(std::min<std::uint64_t>(63,jump-(pos&~UINT64_C(63))));
+                const auto mask=(UINT64_MAX<<(pos%64)) & (UINT64_MAX>>(63-hi));
+                if (entries.word(static_cast<std::uint32_t>(pos)) & mask) { ++stats.unresolved_jumps; break; }
+                pos=(pos&~UINT64_C(63))+64;
+            }
+        }
     } catch (const xref::BitmapStorageError &) {
         stats.stop = BitmapIO;
     } catch (const EdgeStorageError &) {

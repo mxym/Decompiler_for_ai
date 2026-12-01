@@ -1,5 +1,6 @@
 #include "native_function.hpp"
 #include "native_decode.hpp"
+#include "native_noreturn.hpp"
 #include <algorithm>
 #include <array>
 #include <bit>
@@ -16,7 +17,7 @@ std::string hex_rva(std::uint64_t value) {
 namespace {
 bool terminal(const FunctionOp &op) {
     const auto cat = op.ins.meta.category;
-    return cat == ZYDIS_CATEGORY_RET || cat == ZYDIS_CATEGORY_UNCOND_BR || cat == ZYDIS_CATEGORY_SYSRET ||
+    return op.no_return || cat == ZYDIS_CATEGORY_RET || cat == ZYDIS_CATEGORY_UNCOND_BR || cat == ZYDIS_CATEGORY_SYSRET ||
            op.ins.mnemonic == ZYDIS_MNEMONIC_INT3 || undefined_opcode(op.ins.mnemonic) || op.ins.mnemonic == ZYDIS_MNEMONIC_HLT;
 }
 
@@ -31,10 +32,24 @@ void discover(const Image &image, std::uint32_t start, std::optional<std::uint32
     // selects. Ordinary functions stay in one contiguous file-backed span.
     const bool contiguous = image.contiguous_code(start, static_cast<std::size_t>(bound - start));
     const auto &decoder = intel_decoder();
+    NoReturnCalls exit_calls(image);
     std::vector<std::uint32_t> pending{start};
     auto issue = [&](const char *reason) {
         if (code.partial.empty())
             code.partial = reason;
+    };
+    using Iterator=decltype(code.ops)::iterator;
+    std::vector<Iterator> deferred;
+    auto resolve_switch = [&](Iterator jump) {
+        auto prev=jump;
+        auto table=switch_at(image,jump->first,start,static_cast<std::uint32_t>(bound),[&](auto ip) {
+            return prev==code.ops.begin() ? 0u : ip-(--prev)->first;
+        });
+        if (!table) return false;
+        code.has_targets=true;
+        pending.insert(pending.end(),table->targets.begin(),table->targets.end());
+        code.switches.emplace(jump->first,std::move(*table));
+        return true;
     };
     while (!pending.empty()) {
         auto ip = pending.back();
@@ -46,6 +61,7 @@ void discover(const Image &image, std::uint32_t start, std::optional<std::uint32
             if (next != code.ops.begin()) {
                 const auto &prev = *std::prev(next);
                 if (std::uint64_t(prev.first) + prev.second.ins.length > ip) {
+                    code.overlap = true;
                     issue("overlapping instruction streams");
                     break;
                 }
@@ -68,6 +84,7 @@ void discover(const Image &image, std::uint32_t start, std::optional<std::uint32
             }
             const auto after = std::uint64_t(ip) + op.ins.length;
             if (next != code.ops.end() && next->first < after) {
+                code.overlap = true;
                 code.ops.erase(inserted);
                 issue("overlapping instruction streams");
                 break;
@@ -85,20 +102,14 @@ void discover(const Image &image, std::uint32_t start, std::optional<std::uint32
                     }
                 }
             } else if (cat == ZYDIS_CATEGORY_UNCOND_BR) {
-                SwitchSequence seq{};
-                auto prev = inserted;
-                auto i = seq.size()-1;
-                seq[i] = ip;
-                while (i && prev != code.ops.begin()) seq[--i] = (--prev)->first;
-                auto table = i || !recover_switches ? std::nullopt : read_switch(image,seq,start,static_cast<std::uint32_t>(bound));
-                if (table) {
-                    code.has_targets = true;
-                    pending.insert(pending.end(),table->targets.begin(),table->targets.end());
-                    code.switches.emplace(ip,std::move(*table));
+                if (recover_switches && op.ins.raw.modrm.mod==3) {
+                    if (!resolve_switch(inserted)) deferred.push_back(inserted);
                 } else issue("unresolved indirect jump");
             }
             if (cat == ZYDIS_CATEGORY_INTERRUPT)
                 issue("interrupt transfer");
+            if (cat==ZYDIS_CATEGORY_CALL)
+                op.no_return=exit_calls.stops(ip,op.direct);
             if (terminal(op))
                 break;
             if (after >= bound) {
@@ -107,7 +118,9 @@ void discover(const Image &image, std::uint32_t start, std::optional<std::uint32
             }
             ip = static_cast<std::uint32_t>(after);
         }
+        if (pending.empty() && !deferred.empty()) std::erase_if(deferred,resolve_switch);
     }
+    if (!deferred.empty()) issue("unresolved indirect jump");
 }
 
 // Resolve each direct transfer once, including calls into decoded code.
@@ -1031,7 +1044,8 @@ FunctionBody plan_body(FunctionCode &code) {
         if (const auto table = (op.ins.mnemonic == ZYDIS_MNEMONIC_JMP && !op.direct) ?
                 code.switches.find(ip) : code.switches.end(); table != code.switches.end()) {
             const auto &s = table->second;
-            std::string text="switch ("+s.selector+" at +0x"+hex_rva(s.compare)+") { ";
+            std::string text=std::string(s.alternate_entry ? "possible targets (" : "switch (")+
+                             s.selector+" at +0x"+hex_rva(s.compare)+") { ";
             for (std::size_t i=0; i<s.targets.size(); ++i) {
                 if (i && i%8 == 0) { literal(ip,std::move(text)); text.clear(); }
                 text+=std::to_string(i)+":+0x"+hex_rva(s.targets[i])+", ";
@@ -1272,16 +1286,23 @@ NativeAnswer explain_function(const Image &image, std::uint32_t start, std::opti
     if (fresh) {
         code.fragment = fragment;
         discover(image, start, end, recent || mode != NativeMode::FunctionAssembly, code);
-        if (!code.switches.empty() && (code.partial.find("overlapping") != std::string::npos ||
-                std::any_of(code.ops.begin(),code.ops.end(),[&](const auto &item) {
-                    return item.second.direct && enters_after_switch_guard(code.switches,*item.second.direct);
-                }))) {
+        if (!code.switches.empty() && code.overlap) {
             code.ops.clear();
             code.switches.clear();
             code.partial.clear();
             code.resume_rva.reset();
             code.has_targets = false;
             discover(image, start, end, recent || mode != NativeMode::FunctionAssembly, code, false);
+        }
+        if (!code.switches.empty()) {
+            for (const auto &[ip,op] : code.ops)
+                if (op.direct) note_switch_entry(code.switches,*op.direct);
+            for (const auto &[ip,table] : code.switches)
+                for (auto target : table.targets) note_switch_entry(code.switches,target);
+            if (std::any_of(code.switches.begin(),code.switches.end(),[](const auto &s){return s.second.alternate_entry;})) {
+                if (!code.partial.empty()) code.partial+=", ";
+                code.partial+="unresolved indirect jump on alternate entry";
+            }
         }
         link_targets(code);
     }

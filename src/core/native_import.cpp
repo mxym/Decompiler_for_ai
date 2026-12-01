@@ -54,6 +54,23 @@ std::vector<Image::ImportRange> import_ranges(const Image &image) {
 }
 } // namespace
 
+std::optional<std::pair<std::uint32_t, std::uint32_t>> Image::function_range(std::uint32_t rva) const {
+    const auto &dir = pe.exception;
+    const auto table = at(dir.rva);
+    std::size_t lo = 0, hi = std::min<std::size_t>(dir.size,table.size()) / 12;
+    while (lo < hi) {
+        const auto mid = lo + (hi-lo)/2;
+        if (integer<std::uint32_t>(table.data()+mid*12) <= rva) lo=mid+1;
+        else hi=mid;
+    }
+    if (!lo) return {};
+    const auto row=table.data()+(lo-1)*12;
+    const auto begin=integer<std::uint32_t>(row), end=integer<std::uint32_t>(row+4);
+    if (begin<=rva && rva<end && end<=pe.image_size && !at(begin,true).empty())
+        return std::pair{begin,end};
+    return {};
+}
+
 std::optional<std::uint32_t> Image::export_rva(std::string_view name) const {
     const auto dir = xref_dirs.exports;
     if (!dir.present || dir.size < 40 || name.empty()) return {};
@@ -107,6 +124,35 @@ std::string Image::import_slot_name(std::uint32_t slot) const {
     const auto name=identifier(record.subspan(2));
     if (name.empty()) return {};
     return std::string(module)+"!"+std::string(name);
+}
+
+const std::vector<std::uint32_t> &Image::nonreturning_imports() const {
+    if (!import_directory.present) return exit_slots;
+    std::call_once(exits_once,[&] {
+        std::call_once(import_once,[&] { imports.emplace(import_ranges(*this)); });
+        for (const auto &range : *imports) {
+            std::string dll(identifier(at(range.name)));
+            for (char &c : dll) if (c>='A' && c<='Z') c=static_cast<char>(c+'a'-'A');
+            const bool crt=dll=="msvcrt.dll" || dll=="ucrtbase.dll" || dll=="ucrtbased.dll" ||
+                (dll.starts_with("api-ms-win-crt-runtime-l1-") && dll.ends_with(".dll"));
+            const bool win=dll=="kernel32.dll" || dll=="kernelbase.dll";
+            const bool rtl=dll=="ntdll.dll";
+            if (!crt && !win && !rtl) continue;
+            const auto lookup=at(range.lookup);
+            for (std::uint32_t i=0;i<range.count;++i) {
+                const auto item=integer<std::uint64_t>(lookup.data()+8ull*i);
+                if (!item || item>UINT32_MAX) continue;
+                const auto record=at(static_cast<std::uint32_t>(item));
+                if (record.size()<3) continue;
+                const auto name=identifier(record.subspan(2));
+                if ((crt && (name=="exit" || name=="_exit" || name=="_Exit" || name=="abort" || name=="quick_exit")) ||
+                    (win && (name=="ExitProcess" || name=="ExitThread")) ||
+                    (rtl && (name=="RtlExitUserProcess" || name=="RtlExitUserThread")))
+                    exit_slots.push_back(range.first+8*i);
+            }
+        }
+    });
+    return exit_slots;
 }
 
 std::string import_target(const Image &image, std::uint32_t ip, const ZydisDecodedInstruction &ins,

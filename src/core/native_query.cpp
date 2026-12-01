@@ -48,32 +48,6 @@ std::optional<std::pair<std::size_t, std::size_t>> search_range(const native::Im
     }
     return {};
 }
-std::optional<std::pair<std::uint32_t, std::uint32_t>> function_range(const native::Image &img, std::uint32_t rva) {
-    // PE64 runtime function entries are sorted by begin RVA.
-    const auto &ex = img.pe.exception;
-    auto table = img.at(ex.rva);
-    auto u32 = [&](std::size_t at) {
-        std::uint32_t value;
-        std::memcpy(&value, table.data() + at, sizeof(value));
-        return value;
-    };
-    std::size_t lo = 0, hi = std::min<std::size_t>(ex.size, table.size()) / 12;
-    while (lo < hi) {
-        auto mid = lo + (hi - lo) / 2;
-        if (u32(mid * 12) <= rva)
-            lo = mid + 1;
-        else
-            hi = mid;
-    }
-    if (lo) {
-        const auto row = (lo - 1) * 12;
-        const auto begin = u32(row), end = u32(row + 4);
-        if (begin <= rva && rva < end && end <= img.pe.image_size && !img.at(begin, true).empty())
-            return std::pair{begin, end};
-    }
-    return {};
-}
-
 constexpr char hex_digits[] = "0123456789abcdef";
 std::string byte_directive(std::uint8_t byte) {
     std::string line = "db 0x00";
@@ -207,7 +181,7 @@ NativeAnswer linear_assembly(const native::Image &image, std::string_view select
             if (!boundary)
                 return selection_error("range must fit one file-backed section; END is exclusive");
             end = *boundary;
-        } else if (const auto fn = function_range(image, *start)) {
+        } else if (const auto fn = image.function_range(*start)) {
             answer.scope += fn->second <= end ? "; to runtime-function end" : "; extent continues beyond file-backed bytes";
             end = std::min(end, fn->second);
         } else answer.scope += "; to section end";
@@ -303,7 +277,7 @@ NativeAnswer query_image(const native::Image &image, const std::filesystem::path
         return answer;
     }
     if (mode == NativeMode::Branch || mode == NativeMode::Origin) {
-        const auto containing = function_range(image, *rva);
+        const auto containing = image.function_range(*rva);
         auto start = containing ? containing->first : *rva;
         if (!from.empty()) {
             const auto at = image.resolve(from);
@@ -353,8 +327,15 @@ NativeAnswer query_image(const native::Image &image, const std::filesystem::path
     }
     if (mode == NativeMode::Explain || mode == NativeMode::Decompile || mode == NativeMode::FunctionAssembly ||
         mode == NativeMode::Ghidra) {
-        const auto extent = function_range(image, *rva);
+        const auto extent = image.function_range(*rva);
         const auto entry = extent ? extent->first : *rva;
+        if (mode==NativeMode::FunctionAssembly && extent) {
+            const native::FlowRange range{entry,extent->second};
+            if (range.large_assembly()) {
+                if (!flow) flow.emplace(image,gpu);
+                return flow->assembly(range,limit,skip);
+            }
+        }
         auto start = entry;
         if (mode == NativeMode::Explain && !from.empty()) {
             const auto at = image.resolve(from);
@@ -454,7 +435,7 @@ NativeAnswer visit_native_session(const std::filesystem::path &path, std::option
                 const auto at = image.resolve(text);
                 if (!at || image.at(*at, true).empty())
                     return {};
-                if (const auto r = function_range(image, *at))
+                if (const auto r = image.function_range(*at))
                     return native::FlowRange{r->first, r->second};
                 return native::FlowRange{*at, {}};
             };
@@ -513,7 +494,7 @@ NativeAnswer visit_native_session(const std::filesystem::path &path, std::option
                 return result;
             }
             if (request.mode == NativeMode::References && !cache) {
-                const auto purpose = member ? "refs-v6:zip:" + std::to_string(*member) + ":" + std::to_string(crc) : std::string("refs-v6");
+                const auto purpose = member ? "refs-v7-flow:zip:" + std::to_string(*member) + ":" + std::to_string(crc) : std::string("refs-v7-flow");
                 std::error_code ec;
                 const auto size = member ? std::filesystem::file_size(path, ec) : bytes.size();
                 cache = ec ? std::filesystem::path{} : native::cache_path(path, size, purpose);
@@ -522,7 +503,7 @@ NativeAnswer visit_native_session(const std::filesystem::path &path, std::option
             if (mode == NativeMode::Session && (request.mode == NativeMode::Explain ||
                 request.mode == NativeMode::FunctionAssembly || request.mode == NativeMode::Decompile)) {
                 if (const auto at = image.resolve(request.location)) {
-                    const auto extent = function_range(image,*at);
+                    const auto extent = image.function_range(*at);
                     const auto start = request.mode == NativeMode::Explain && !request.from.empty()
                         ? image.resolve(request.from).value_or(*at) : (extent ? extent->first : *at);
                     if (!recent[active] || recent[active]->entry != start)

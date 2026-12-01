@@ -117,6 +117,7 @@ def check(exe, root):
     path.write_bytes(data)
     result=query("--explain=entry","--native-limit=64")
     assert "switch (" in str(result) and "1:+0x1023" in str(result) and "unresolved" not in result["scope"]
+    assert query("--xref=1023")["lines"]==[{"rva":0x1015,"text":"indirect-jump"}]
     batch=query("--function-asm=entry,entry","--gpu=off")["functions"]
     assert all(any(row["rva"]==0x1021 for row in f["answer"]["lines"]) for f in batch)
     for mutation in ("mutable", "outside", "wrong-selector"):
@@ -140,6 +141,93 @@ def check(exe, root):
     struct.pack_into("<ii",extra,0x400,0x1026-0x2000,0x1028-0x2000)
     path.write_bytes(extra)
     assert "switch (" not in str(query("--explain=entry","--native-limit=64"))
+    ambiguous=query("--xref=1026")
+    assert ambiguous["lines"]==[{"rva":0x101a,"text":"indirect-jump"}]
+    assert "unresolved jumps=1" in ambiguous["scope"]
+    # Change which arm reaches the shared suffix first. The guard becomes
+    # visible only after that suffix was decoded from the unchecked arm.
+    extra[0x200:0x204]=bytes.fromhex("75 03 eb 06")
+    path.write_bytes(extra)
+    assert query("--xref=1026")["lines"]==ambiguous["lines"]
+    assert "possible targets (" in str(query("--explain=entry","--native-limit=64"))
+    recovered=query("--function-asm=entry,entry","--gpu=off")["functions"]
+    assert all(any(row["rva"]==0x1026 for row in f["answer"]["lines"]) for f in recovered)
+
+    earlier=bytearray(data)
+    earlier[0x200:0x250]=b"\xcc"*0x50
+    earlier[0x200:0x203]=bytes.fromhex("74 1e c3")
+    earlier[0x204]=earlier[0x206]=earlier[0x240]=0xc3
+    earlier[0x220:0x220+len(code)]=code
+    struct.pack_into("<i",earlier,0x228,0x2000-0x102c)
+    struct.pack_into("<ii",earlier,0x400,0x1004-0x2000,0x1006-0x2000)
+    path.write_bytes(earlier)
+    assert query("--xref=1004")["lines"]==[{"rva":0x1035,"text":"indirect-jump"}]
+
+    # A repeated zero-extension is the same checked value. Hundreds of cases
+    # and a spill between ADD and JMP must survive both assembly pages.
+    count, cases, table, helper = 381, 0x100, 0x14000, 0x12000
+    switch = bytearray(b"\xcc"*(table+4*count))
+    prefix = bytearray.fromhex("0f b7 c8 81 f9 7c 01 00 00 0f 87 00 00 00 00 "
+                               "49 89 d4 0f b7 c8 48 8d 15 00 00 00 00 "
+                               "48 63 0c 8a 48 01 d1 4c 89 64 24 40 ff e1")
+    struct.pack_into("<i",prefix,11,0x80-15)
+    struct.pack_into("<i",prefix,24,table-28)
+    switch[:len(prefix)]=prefix
+    switch[0x80]=switch[helper]=0xc3
+    for i in range(count):
+        case=cases+18*i
+        switch[case:case+18]=b"\x90"*12+b"\xe8"+struct.pack("<i",helper-(case+17))+b"\xc3"
+        struct.pack_into("<i",switch,table+4*i,case-table)
+    blob,_=program([switch])
+    path.write_bytes(blob)
+    a,b,refs=session("function-asm entry 4096\nfunction-asm entry 4096 4096\nxref 13000 4096\n","--gpu=off")
+    heads={row["rva"] for page in (a,b) for row in page["lines"]}
+    assert a["limited"] and not b["limited"] and "partial" not in a["scope"]
+    assert all(0x1000+cases+18*i in heads for i in range(count))
+    assert {r["rva"] for r in refs["lines"] if r["text"]=="call"}=={0x1000+cases+18*i+12 for i in range(count)}
+    # Recompute the index from a different register. Its bound is unknown.
+    switch[20]=0xca
+    path.write_bytes(program([switch])[0])
+    assert not query("--xref=13000")["lines"]
+    # A prior partial reason must not conceal the large assembly coverage cap.
+    path.write_bytes(program([b"\xcd\x80"+b"\x90"*(1<<20)+b"\xc3"])[0])
+    capped=query("--function-asm=entry","--native-limit=1","--gpu=off")
+    assert "interrupt transfer" in capped["scope"] and "instruction budget" in capped["scope"]
+
+    # The other successor can enter the same diagnostic on a later test/visit.
+    loop,_=program([bytes.fromhex("85 c0 74 06 85 c9 75 02 eb f6 31 c0 c3")])
+    path.write_bytes(loop)
+    guards=query("--guards=100a","--gpu=off")["lines"]
+    assert [g["rva"] for g in guards]==[0x1002,0x1006]
+    assert all(g["text"].startswith("direct taken:") and "test " in g["text"] for g in guards)
+
+    # A trusted CRT import terminates through a local wrapper and a PE thunk.
+    data=image()
+    data[0x200:0x20b]=bytes.fromhex("e8 1b 00 00 00 b8 07 00 00 00 c3")
+    data[0x220:0x22c]=bytes.fromhex("b9 02 00 00 00 e8 16 00 00 00 90 c3")
+    data[0x240:0x246]=b"\xff\x25"+struct.pack("<i",0x2080-0x1046)
+    struct.pack_into("<II",data,0x98+120,0x2020,40)
+    struct.pack_into("<IIIII",data,0x420,0x2070,0,0,0x2050,0x2080)
+    data[0x450:0x45d]=b"ucrtbase.dll\0"
+    struct.pack_into("<Q",data,0x470,0x2090)
+    struct.pack_into("<Q",data,0x480,0x2090)
+    data[0x492:0x497]=b"exit\0"
+    path.write_bytes(data)
+    single=query("--function-asm=entry")
+    assert single["lines"]==[{"rva":0x1000,"text":"call +0x1020"}],single
+    assert all(x["answer"]==single for x in query("--function-asm=entry,entry")["functions"])
+    assert len(query("--linear-asm=1000..100b")["lines"])==3
+    dead=bytearray(data)
+    dead[0x205:0x20a]=bytes.fromhex("e8 56 00 00 00")
+    dead[0x260]=0xc3
+    path.write_bytes(dead)
+    assert not query("--xref=1060")["lines"]
+    for change in ("foreign import","returning branch"):
+        variant=bytearray(data)
+        if change=="foreign import": variant[0x450]=ord("x")
+        else: variant[0x220:0x225]=bytes.fromhex("74 09 90 90 90")
+        path.write_bytes(variant)
+        assert "ret" in str(query("--function-asm=entry")["lines"])
 
     body=bytes.fromhex("85 c9 74 05 ba 07 00 00 00 89 d0 c3")
     joined,_=program([body])

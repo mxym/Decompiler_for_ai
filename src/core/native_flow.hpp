@@ -8,6 +8,7 @@ struct FlowRange {
     std::uint32_t start;
     std::optional<std::uint32_t> end;
     bool operator==(const FlowRange &) const = default;
+    bool large_assembly() const { return end && *end-start > 4096u*15u; }
 };
 struct BatchFunction {
     std::string address;
@@ -17,6 +18,7 @@ class FlowSession {
 public:
     FlowSession(const Image &image, GpuMode mode);
     ~FlowSession();
+    NativeAnswer assembly(FlowRange range, unsigned limit, unsigned skip);
     NativeAnswer assembly_batch(const std::vector<BatchFunction> &functions, unsigned limit, unsigned skip);
     NativeAnswer guards(FlowRange range, std::uint32_t target, unsigned limit, unsigned skip);
     NativeAnswer local(FlowRange range, std::uint32_t target, NativeMode mode, std::string_view reg, unsigned limit,
