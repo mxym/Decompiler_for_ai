@@ -11,7 +11,28 @@ struct SwitchTable {
     std::string selector;
     std::vector<std::uint32_t> targets;
     bool alternate_entry = false;
+    bool partial_paths = false;
+    bool possible() const { return alternate_entry || partial_paths; }
 };
+inline void switch_coverage(const std::map<std::uint32_t,SwitchTable> &tables,std::string &partial) {
+    bool unknown=false;
+    for (const auto &[ip,table]:tables) {
+        if (table.alternate_entry) {
+            if (!partial.empty()) partial+=", ";
+            partial+="unresolved indirect jump on alternate entry";
+            return;
+        }
+        unknown|=table.partial_paths;
+    }
+    if (unknown) {
+        if (!partial.empty()) partial+=", ";
+        partial+="table bounds proven on known paths only";
+    }
+}
+
+struct SwitchBound { std::uint32_t base, maximum; bool partial; };
+std::optional<SwitchBound> switch_bound(const Image &image,std::uint32_t start,std::uint32_t end,
+    std::uint32_t load,std::uint32_t jump,unsigned index,unsigned base,std::span<const std::uint32_t> targets);
 using SwitchSequence = std::array<std::uint32_t,32>;
 constexpr std::uint32_t switch_entry_window = 1024;
 inline void note_switch_entry(std::map<std::uint32_t,SwitchTable> &tables, std::uint32_t target) {

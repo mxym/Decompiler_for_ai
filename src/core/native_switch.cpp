@@ -18,9 +18,9 @@ ZydisRegister parent(ZydisRegister r) { return ZydisRegisterGetLargestEnclosing(
 bool high_byte(ZydisRegister r) { return r >= ZYDIS_REGISTER_AH && r <= ZYDIS_REGISTER_BH; }
 std::uint64_t low(unsigned width) { return width >= 64 ? UINT64_MAX : (UINT64_C(1) << width)-1; }
 bool modeled(ZydisMnemonic m) {
-    return m==ZYDIS_MNEMONIC_MOV || m==ZYDIS_MNEMONIC_MOVZX || m==ZYDIS_MNEMONIC_MOVSXD ||
+    return m==ZYDIS_MNEMONIC_MOV || m==ZYDIS_MNEMONIC_MOVZX || m==ZYDIS_MNEMONIC_MOVSXD || m==ZYDIS_MNEMONIC_MOVSX ||
            m==ZYDIS_MNEMONIC_AND || m==ZYDIS_MNEMONIC_ADD || m==ZYDIS_MNEMONIC_SUB || m==ZYDIS_MNEMONIC_LEA ||
-           m==ZYDIS_MNEMONIC_NOP || m==ZYDIS_MNEMONIC_CMP || m==ZYDIS_MNEMONIC_JNBE;
+           m==ZYDIS_MNEMONIC_SHR || m==ZYDIS_MNEMONIC_NOP || m==ZYDIS_MNEMONIC_CMP || m==ZYDIS_MNEMONIC_JNBE;
 }
 using Window = std::span<const Instruction>;
 int writer(Window w, int before, ZydisRegister r) {
@@ -51,7 +51,9 @@ Bits value_before(Window w, int before, ZydisRegister r, std::uint64_t mask, std
         if (v.a.size==32) mask &= UINT32_MAX;
         if (v.m==ZYDIS_MNEMONIC_AND && v.b.type==ZYDIS_OPERAND_TYPE_IMMEDIATE) {
             mask &= ~written | (v.b.imm.value.u & written);
-        } else if ((v.m==ZYDIS_MNEMONIC_MOV || v.m==ZYDIS_MNEMONIC_MOVZX) && !(mask & ~written)) {
+        } else if ((v.m==ZYDIS_MNEMONIC_MOV || v.m==ZYDIS_MNEMONIC_MOVZX ||
+                   ((v.m==ZYDIS_MNEMONIC_MOVSX || v.m==ZYDIS_MNEMONIC_MOVSXD) && !(mask & ~low(v.b.size)))) &&
+                   !(mask & ~written)) {
             mask &= low(v.b.size);
             if (!reg(v.b) || high_byte(v.b.reg.value)) return {at,r,mask};
             r=v.b.reg.value;
@@ -145,7 +147,19 @@ std::optional<SwitchTable> resolve(const Image &image, Window w, std::uint32_t s
     std::string selector;
     unsigned count;
     std::optional<std::uint32_t> otherwise;
-    if (guard>=0) {
+    std::optional<SwitchBound> computed;
+    const auto shifted=index.definition>=0 && w[index.definition].m==ZYDIS_MNEMONIC_SHR &&
+        w[index.definition].b.type==ZYDIS_OPERAND_TYPE_IMMEDIATE && w[index.definition].b.imm.value.u &&
+        base==mem.mem.base && writer(w,load,base)==writer(w,add,base);
+    auto bounds=[&](std::span<const std::uint32_t> targets) {
+        return switch_bound(image,start,end,v.ip,w[jump].ip,ZydisRegisterGetId(mem.mem.index),
+                            ZydisRegisterGetId(base),targets);
+    };
+    if (shifted) computed=bounds({});
+    if (computed) {
+        count=computed->maximum+1;
+        selector=ZydisRegisterGetString(mem.mem.index);
+    } else if (guard>=0) {
         if (guard<1 || guard>=load) return {};
         const auto &cmp=w[guard-1], &branch=w[guard];
         if (cmp.m!=ZYDIS_MNEMONIC_CMP || cmp.b.type!=ZYDIS_OPERAND_TYPE_IMMEDIATE || cmp.b.imm.value.u>=65536 ||
@@ -154,7 +168,21 @@ std::optional<SwitchTable> resolve(const Image &image, Window w, std::uint32_t s
         selector_ip=cmp.ip;
         first=std::min(first,cmp.ip);
         if (reg(cmp.a)) {
-            if (high_byte(cmp.a.reg.value) || value_before(w,guard-1,cmp.a.reg.value,low(cmp.a.size),first)!=index) return {};
+            if (high_byte(cmp.a.reg.value)) return {};
+            const auto checked=value_before(w,guard-1,cmp.a.reg.value,low(cmp.a.size),first);
+            if (checked!=index) {
+                if (index.definition<0) return {};
+                const auto &ext=w[index.definition];
+                if ((ext.m!=ZYDIS_MNEMONIC_MOVSXD && ext.m!=ZYDIS_MNEMONIC_MOVSX) || !reg(ext.b) ||
+                    high_byte(ext.b.reg.value) || ext.b.size>=64 || cmp.a.size<ext.b.size ||
+                    (index.mask & low(ext.b.size))!=low(ext.b.size) ||
+                    cmp.b.imm.value.u>=(UINT64_C(1)<<(ext.b.size-1))) return {};
+                // The accepted unsigned operand is below its sign bit. Its
+                // sign extension and zero extension therefore agree, even
+                // when a compiler copies or extends it before the comparison.
+                const auto source=value_before(w,index.definition,ext.b.reg.value,low(ext.b.size),first);
+                if (source!=value_before(w,guard-1,cmp.a.reg.value,low(ext.b.size),first)) return {};
+            }
             selector=ZydisRegisterGetString(cmp.a.reg.value);
         } else {
             selector=checked_stack_index(w,guard-1,index,first);
@@ -194,7 +222,7 @@ std::optional<SwitchTable> resolve(const Image &image, Window w, std::uint32_t s
         return std::int64_t(lea.ip)+lea.length+lea.b.mem.disp.value;
     };
     const int table_def=writer(w,load,mem.mem.base), origin_def=writer(w,add,base);
-    const auto table_base=base_at(mem.mem.base,load,table_def);
+    const auto table_base=computed ? std::optional<std::int64_t>{computed->base} : base_at(mem.mem.base,load,table_def);
     if (!table_base) return {};
     const auto anchor=mem.mem.base==base && table_def==origin_def ? table_base : base_at(base,add,origin_def);
     if (!anchor) return {};
@@ -227,6 +255,15 @@ std::optional<SwitchTable> resolve(const Image &image, Window w, std::uint32_t s
     std::sort(starts.begin(),starts.end());
     for (std::size_t i=1;i<starts.size();++i)
         if (starts[i].first!=starts[i-1].first && starts[i].first<starts[i-1].second) return {};
+    if (computed) {
+        std::vector<std::uint32_t> destinations;
+        destinations.reserve(starts.size());
+        for (const auto &entry:starts)
+            if (destinations.empty() || destinations.back()!=entry.first) destinations.push_back(entry.first);
+        const auto closed=bounds(destinations);
+        if (!closed || closed->base!=computed->base || closed->maximum!=computed->maximum) return {};
+        out.partial_paths=closed->partial;
+    }
     return out;
 }
 } // namespace

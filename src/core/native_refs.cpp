@@ -288,7 +288,8 @@ std::uint32_t trace(const Image &image, EncodedIndex &index, std::vector<Bucket>
     std::vector<Site> sites;
     std::unordered_set<std::uint64_t> extra_edges;
     std::unordered_set<std::uint32_t> table_sites;
-    std::vector<std::pair<std::uint32_t,std::uint32_t>> switch_proofs;
+    struct SwitchProof { std::uint32_t begin,jump; bool partial; };
+    std::vector<SwitchProof> switch_proofs;
     struct DeferredSwitch { std::uint32_t ip; std::size_t site; std::uint32_t version=0; };
     std::vector<DeferredSwitch> deferred_switches;
     NoReturnCalls exit_calls(image,true);
@@ -401,7 +402,7 @@ std::uint32_t trace(const Image &image, EncodedIndex &index, std::vector<Bucket>
         const auto end=fn ? fn->second : image.pe.image_size;
         auto table=switch_at(image,jump,start,end,[&](auto ip){return previous_start(ip,path_start);});
         if (!table) return false;
-        switch_proofs.emplace_back(table->proof_start,jump);
+        switch_proofs.push_back({table->proof_start,jump,table->partial_paths});
         table_sites.insert(jump);
         auto &targets=table->targets;
         std::sort(targets.begin(),targets.end());
@@ -636,8 +637,8 @@ std::uint32_t trace(const Image &image, EncodedIndex &index, std::vector<Bucket>
         }
         if (!relocated_immediates(image,seen,add)) stats.issues |= BadRelocations;
         if (!flow.available()) stats.stop=PredecessorIO;
-        for (const auto &[first,jump]:switch_proofs)
-            if (entered(first,jump)) ++stats.unresolved_jumps;
+        for (const auto &[first,jump,partial]:switch_proofs)
+            if (partial || entered(first,jump)) ++stats.unresolved_jumps;
     } catch (const xref::BitmapStorageError &) {
         stats.stop = BitmapIO;
     } catch (const EdgeStorageError &) {

@@ -5,6 +5,7 @@
 #include <filesystem>
 #include <functional>
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -17,6 +18,7 @@ enum class NativeMode { None, Assembly, References, Branch, Origin, Explain, Dec
 struct NativeLine {
     std::uint32_t rva;
     std::string text;
+    std::uint32_t reader_entry = UINT32_MAX;
 };
 
 struct NativeAnswer {
@@ -35,6 +37,7 @@ struct NativeAnswer {
     std::string next_address;
     std::string byte_dump;
     unsigned outline_rows = 0;
+    std::vector<std::uint64_t> reader_entries;
 };
 
 // Call the lookup sequentially inside the visitor. All addresses refer to the
@@ -46,6 +49,8 @@ struct NativeRequest {
     std::string_view from;
     bool describe_memory = false;
     bool overview = true;
+    std::span<const std::uint64_t> reader_entries{};
+    std::uint64_t selected_reader = 0;
 };
 // Reference lookups may run alongside a foreground query within the visitor's
 // lifetime. Other queries share interactive state and must be serialized.

@@ -228,21 +228,27 @@ inline std::string parse_session_row(std::string_view row, dfa::NativeRequest &r
 }
 
 struct SessionAddresses {
-    struct Address { std::uint64_t n; std::string_view prefix; };
+    struct Address { std::uint64_t n; std::string_view prefix; std::uint32_t entry=UINT32_MAX; };
     std::vector<Address> rows;
+    std::vector<std::uint64_t> reader_entries;
     unsigned outline_rows = 0;
     bool offsets = false;
     struct Page { std::vector<std::uint64_t> numbers; bool offsets = false; };
     std::array<Page,8> recent;
     std::size_t next_page = 0;
 
-    void remember(const dfa::NativeAnswer &answer, dfa::NativeMode mode) {
+    void remember(dfa::NativeAnswer &answer, dfa::NativeMode mode,std::uint64_t selected) {
         rows.clear();
+        if (!answer.reader_entries.empty()) reader_entries=std::move(answer.reader_entries);
         outline_rows=answer.outline_rows;
         offsets = mode == dfa::NativeMode::Search || mode == dfa::NativeMode::SearchNext;
         for (const auto &hit : answer.hits)
             rows.push_back({hit.offset, !hit.mapped ? "off:" : hit.encoding == "utf16le" ? "wstr:" : "str:"});
-        for (const auto &line : answer.lines) rows.push_back({line.rva, {}});
+        for (const auto &line : answer.lines) {
+            const auto entry=line.reader_entry==UINT32_MAX && selected && (selected>>32)==line.rva ?
+                static_cast<std::uint32_t>(selected) : line.reader_entry;
+            rows.push_back({line.rva, {},entry});
+        }
         for (const auto &function : answer.functions)
             for (const auto &line : function.lines) rows.push_back({line.rva, {}});
         if (!rows.empty() && (offsets || site_rows(mode))) {
@@ -256,7 +262,7 @@ struct SessionAddresses {
     }
 
     std::string expand(std::string_view input, dfa::NativeMode mode, std::string &storage, std::string_view &out,
-                       bool *outline_fragment=nullptr) const {
+                       bool *outline_fragment=nullptr,std::uint64_t *selected_reader=nullptr) const {
         // A row reference occupies an entire address token, including the
         // endpoints of a range or elements of a comma-separated function list.
         while (!input.empty()) {
@@ -273,6 +279,8 @@ struct SessionAddresses {
                 if (outline_fragment && body && end==input.npos && storage.empty() && number==token && i<=outline_rows)
                     *outline_fragment=true;
                 const auto &address=rows[i-1];
+                if (selected_reader && storage.empty() && address.entry!=UINT32_MAX)
+                    *selected_reader=(address.n<<32)|address.entry;
                 storage+=offsets && mode!=dfa::NativeMode::References ? "off:" : address.prefix;
                 storage+="0x";
                 char hex[16];
@@ -312,6 +320,7 @@ struct SessionPage {
     dfa::NativeMode mode;
     std::string address, from;
     std::uint32_t limit, skip;
+    std::uint64_t selected_reader=0;
 
     static std::optional<SessionPage> after(const dfa::NativeRequest &q, const dfa::NativeAnswer &result) {
         using M = dfa::NativeMode;
@@ -328,7 +337,7 @@ struct SessionPage {
         }
         const auto count=q.limit-result.outline_rows;
         if (q.skip > UINT32_MAX - count) return {};
-        return SessionPage{q.mode, std::string(q.location), std::string(q.from), q.limit, q.skip + count};
+        return SessionPage{q.mode,std::string(q.location),std::string(q.from),q.limit,q.skip+count,q.selected_reader};
     }
 };
 
@@ -367,7 +376,7 @@ inline dfa::NativeAnswer read_native_addresses(const dfa::SessionLookup &lookup,
                         collect=true;
                     }
                 } else if (command == "next") {
-                    if (page) request = {page->mode, page->address, page->limit, page->skip, page->from, compact,false};
+                    if (page) request = {page->mode,page->address,page->limit,page->skip,page->from,compact,false,{},page->selected_reader};
                     else result.error = "no next page";
                 } else {
                     if (command == "search-next") request.location=command;
@@ -376,7 +385,7 @@ inline dfa::NativeAnswer read_native_addresses(const dfa::SessionLookup &lookup,
                         request.mode != dfa::NativeMode::SearchNext) {
                         if (request.location.find('@')!=request.location.npos) {
                             bool fragment=false;
-                            result.error=previous.expand(request.location,request.mode,location,request.location,&fragment);
+                            result.error=previous.expand(request.location,request.mode,location,request.location,&fragment,&request.selected_reader);
                             if (fragment && request.from.empty()) request.from=request.location;
                         } else result.error=previous.ambiguity(request.location);
                         if (result.error.empty() && request.from.starts_with('@'))
@@ -403,7 +412,10 @@ inline dfa::NativeAnswer read_native_addresses(const dfa::SessionLookup &lookup,
                 if (collect) {
                     try { result=pending.get(); }
                     catch (const std::exception &e) { result.error=e.what(); }
-                } else result=lookup(request);
+                } else {
+                    request.reader_entries=previous.reader_entries;
+                    result=lookup(request);
+                }
                 if (mode == dfa::NativeMode::Session && result.error.empty())
                     page = SessionPage::after(request, result);
             }
@@ -418,7 +430,7 @@ inline dfa::NativeAnswer read_native_addresses(const dfa::SessionLookup &lookup,
             result.error = "address line too long";
         }
         write_native_json(result, request.mode, request.limit, request.skip, mode==dfa::NativeMode::Session, compact ? &prior_scope : nullptr);
-        if (mode == dfa::NativeMode::Session && result.error.empty()) previous.remember(result,request.mode);
+        if (mode == dfa::NativeMode::Session && result.error.empty()) previous.remember(result,request.mode,request.selected_reader);
         std::cout.flush();
     }
     return {};

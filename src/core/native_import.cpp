@@ -457,4 +457,19 @@ std::string import_target(const Image &image, std::uint32_t ip, const ZydisDecod
     const auto slot=image.from_va(va);
     return slot ? image.import_slot_name(*slot) : std::string{};
 }
+
+std::string import_thunk_name(const Image &image,std::uint32_t ip) {
+    if (!image.has_imports()) return {};
+    auto bytes=image.at(ip,true);
+    if (bytes.size()>=4 && !std::memcmp(bytes.data(),"\xf3\x0f\x1e\xfa",4)) {
+        ip+=4;
+        bytes=image.at(ip,true);
+    }
+    if (bytes.empty() || (bytes[0]!=0xff && bytes[0]!=0xf2 && bytes[0]!=0x3e && (bytes[0]&0xf0)!=0x40)) return {};
+    ZydisDecodedInstruction ins;
+    ZydisDecodedOperand ops[ZYDIS_MAX_OPERAND_COUNT_VISIBLE];
+    if (!intel_decoder().read(bytes,ins,ops) || ins.mnemonic!=ZYDIS_MNEMONIC_JMP ||
+        ins.meta.branch_type!=ZYDIS_BRANCH_TYPE_NEAR || ins.operand_count_visible!=1) return {};
+    return import_target(image,ip,ins,ops[0]);
+}
 } // namespace dfa::native

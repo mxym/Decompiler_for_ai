@@ -81,6 +81,7 @@ inline bool result_sets_zero_sign(const ZydisDecodedInstruction &ins, const Zydi
 }
 std::string import_target(const Image &image, std::uint32_t ip, const ZydisDecodedInstruction &ins,
                           const ZydisDecodedOperand &operand);
+std::string import_thunk_name(const Image &image,std::uint32_t ip);
 struct IntelDecoder {
     ZydisDecoder decoder;
     ZydisFormatter formatter;

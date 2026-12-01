@@ -21,7 +21,34 @@ class ReferenceIndex {
                              std::uint32_t limit, std::uint32_t skip);
     void slot_uses(const Image &image,const std::filesystem::path &cache,std::uint32_t slot,
                    std::uint32_t limit,std::uint32_t skip,NativeAnswer &answer);
-    std::optional<std::uint32_t> reader_entry(std::uint32_t site) const {
+    void publish_readers(std::vector<std::uint64_t> &entries) {
+        if (entries.empty()) return;
+        std::sort(entries.begin(),entries.end());
+        entries.erase(std::unique(entries.begin(),entries.end()),entries.end());
+        std::lock_guard guard(reader_page_mutex_);
+        if (reader_pages_[(next_reader_page_+reader_pages_.size()-1)%reader_pages_.size()]!=entries)
+            reader_pages_[next_reader_page_++%reader_pages_.size()]=entries;
+    }
+    std::optional<std::uint32_t> reader_entry(std::uint32_t site,std::span<const std::uint64_t> displayed={},
+                                              std::uint64_t selected=0) const {
+        if (selected && (selected>>32)==site) return static_cast<std::uint32_t>(selected);
+        const auto lookup=[&](std::span<const std::uint64_t> page) {
+            const auto it=std::lower_bound(page.begin(),page.end(),std::uint64_t(site)<<32);
+            if (it==page.end() || (*it>>32)!=site) return std::uint64_t{};
+            return it+1!=page.end() && (it[1]>>32)==site ? UINT64_MAX : *it;
+        };
+        auto row=lookup(displayed);
+        if (!row) {
+            std::lock_guard guard(reader_page_mutex_);
+            for (const auto &page:reader_pages_) {
+                const auto match=lookup(page);
+                if (!match) continue;
+                if (row && row!=match) return {};
+                row=match;
+            }
+        }
+        if (row==UINT64_MAX) return {};
+        if (row) return static_cast<std::uint32_t>(row);
         const auto word=reader_entries_[site%reader_entries_.size()].load(std::memory_order_relaxed);
         if (word && (word>>32)==site) return static_cast<std::uint32_t>(word);
         return {};
@@ -31,6 +58,10 @@ class ReferenceIndex {
     // Foreground function queries can use a proven entry while a background
     // xref is running. Each entry and its exact instruction address travel together.
     std::array<std::atomic<std::uint64_t>,128> reader_entries_{};
+    mutable std::mutex reader_page_mutex_;
+    std::array<std::vector<std::uint64_t>,8> reader_pages_;
+    std::size_t next_reader_page_=0;
+    std::uint32_t remaining_skip(const Image &image,const std::filesystem::path &cache,std::uint32_t target,std::uint32_t skip);
     struct RelocatedPointers;
     struct DeletePointers { void operator()(RelocatedPointers *) const; };
     std::unique_ptr<RelocatedPointers, DeletePointers> pointers_;

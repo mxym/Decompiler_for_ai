@@ -150,6 +150,14 @@ def check(exe, root):
     assert query("--xref=1023")["lines"]==[{"rva":0x1015,"text":"indirect-jump"}]
     batch=query("--function-asm=entry,entry","--gpu=off")["functions"]
     assert all(any(row["rva"]==0x1021 for row in f["answer"]["lines"]) for f in batch)
+    # A nonnegative checked register survives sign extension. Extending a
+    # different input does not carry that bound to the table subscript.
+    for src,valid in ((0xc9,True),(0xca,False)):
+        extended=bytearray(data)
+        new=code[:12]+bytes([0x48,0x63,src])+code[14:]
+        extended[0x200:0x200+len(new)]=new
+        path.write_bytes(extended)
+        assert bool(query("--xref=1023")["lines"])==valid
     for mutation in ("mutable", "outside", "wrong-selector"):
         damaged = bytearray(data)
         if mutation == "mutable": struct.pack_into("<I",damaged,0x98+240+40+36,0xc0000040)
@@ -452,6 +460,30 @@ def check(exe, root):
     switch[20]=0xca
     path.write_bytes(program([switch])[0])
     assert not query("--xref=13000")["lines"]
+    # A compiler rounds a guarded byte count up to whole records before
+    # indexing an RVA table. The ninth executable entry is an intentional
+    # decoy at 224 bytes and a real destination at 225 bytes.
+    for maximum,narrow,expected in ((224,False,8),(225,False,9),(225,True,0)):
+        body=bytearray.fromhex("4c 8d 15")+struct.pack("<i",-0x1007)
+        body+=bytes.fromhex("41 81 f8" if narrow else "49 81 f8")+struct.pack("<I",maximum)
+        body+=bytes.fromhex("77 00 4d 8d 48 1f 49 83 e1 e0 4d 8b d9 49 c1 eb 05 "
+                            "47 8b 9c 9a 00 11 00 00 4d 03 da")
+        jump=0x1000+len(body)
+        body+=bytes.fromhex("41 ff e3")
+        body[15]=len(body)-16
+        body+=b"\xc3"
+        arms=[]
+        for i in range(9):
+            arms.append(0x1000+len(body))
+            body+=b"\xb8"+struct.pack("<I",i)+b"\xc3"
+        body+=bytes(0x100-len(body))+struct.pack("<9I",*arms)
+        path.write_bytes(program([body])[0])
+        asm=query("--function-asm=entry","--native-limit=100")
+        sites={line["rva"] for line in asm["lines"]}
+        assert [a for a in arms if a in sites]==arms[:expected],asm
+        for i in (7,8):
+            refs=query(f"--xref={arms[i]:x}")
+            assert any(row["rva"]==jump for row in refs["lines"])==(i<expected),(maximum,i,refs)
     # A prior partial reason must not conceal the large assembly coverage cap.
     path.write_bytes(program([b"\xcd\x80"+b"\x90"*(1<<20)+b"\xc3"])[0])
     capped=query("--function-asm=entry","--native-limit=1","--gpu=off")
@@ -500,6 +532,8 @@ def check(exe, root):
     single=query("--function-asm=entry")
     assert single["lines"]==[{"rva":0x1000,"text":"call +0x1020"}],single
     assert all(x["answer"]==single for x in query("--function-asm=entry,entry")["functions"])
+    assert query("--calls=1020")["lines"]==[{"rva":0x1025,"text":"+0x1040 -> ucrtbase.dll!exit"}]
+    assert query("--calls=entry")["lines"]==[{"rva":0x1000,"text":"+0x1020"}]
     assert len(query("--linear-asm=1000..100b")["lines"])==3
     # Qualified ordinary and delay imports, including C++ runtime and ordinal
     # names. One unprintable module must not hide another valid descriptor.
@@ -872,6 +906,34 @@ def check(exe, root):
     path.write_bytes(data)
     refs,home=session(f"xref {rdata+72:x}\nguards @1 4\n")
     assert [x["rva"] for x in refs["lines"]]==[start+13] and home["lines"],(refs,home)
+
+    # Two function entries share a read instruction but guard disjoint rows
+    # of the same table. A selected result retains that particular entry.
+    data=image()
+    data[0x200:0x20b]=bytes.fromhex("e8 1b 00 00 00 e8 36 00 00 00 c3")
+    data[0x220:0x229]=bytes.fromhex("48 83 f9 02 77 02 eb 38 c3")
+    data[0x240:0x24f]=bytes.fromhex("48 83 f9 07 72 08 48 83 f9 0b 77 02 eb 12 c3")
+    reader=bytes.fromhex("48 8d 05")+struct.pack("<i",-0x1067)+bytes.fromhex("48 8b 84 c8 40 20 00 00 c3")
+    data[0x260:0x260+len(reader)]=reader
+    data[0x410:0x416]=b"world\0"
+    for off in (0x448,0x480): struct.pack_into("<Q",data,off,base+0x2010)
+    struct.pack_into("<II",data,0x98+112+5*8,0x20c0,12)
+    struct.pack_into("<IIHH",data,0x4c0,0x2000,12,0xa048,0xa080)
+    path.write_bytes(data)
+    pending,_,shared,low,_,_,high=session("xref str:0x410 4 &\nbytes entry 1\nwait\n"
+        "guards @2\nxref str:0x410 4\nasm @4 1\nguards @1\n")
+    assert pending=={"pending":"xref"} and [r["rva"] for r in shared["lines"]]==[0x2048,0x1067,0x2080,0x1067],shared
+    assert {r["rva"] for r in low["lines"]}=={0x1024} and {r["rva"] for r in high["lines"]}=={0x1044,0x104a},(low,high)
+    # A direct use and a table can reach the same literal. Crossing the group
+    # boundary must retain the first as well as the last indirect row.
+    data[0x20a:0x219]=b"\x48\x8d\x15"+struct.pack("<i",0x2010-0x1011)+b"\x48\x8d\x05"+struct.pack("<i",0x2048-0x1018)+b"\xc3"
+    path.write_bytes(data)
+    pages=session("xref str:0x410 1\n"+"next\n"*4)
+    assert [page["lines"][0]["rva"] for page in pages]==[0x100a,0x2048,0x1067,0x2080,0x1067],pages
+    assert [page["next_skip"] for page in pages[:-1]]==[1,2,3,4] and not pages[-1]["limited"]
+    assert [r["rva"] for r in query("--xref=2048")["lines"]]==[0x1011,0x1067]
+    assert [r["rva"] for r in query("--xref=2048","--native-skip=1")["lines"]]==[0x1067]
+    assert [r["rva"] for r in query("--xref=off:448")["lines"]]==[0x1011]
 
     # References to a table include ordinary memory reads before the readers
     # we want. Cross both a result page and an internal xref page.

@@ -355,10 +355,7 @@ Code discover(const Image &image, FlowRange r, std::span<const std::uint8_t> byt
         return discover(image,r,bytes,hints,budget,contiguous,false,listing_only);
     if (!code.switches.empty()) {
         for (const auto dest : code.labels) note_switch_entry(code.switches,dest);
-        if (std::any_of(code.switches.begin(),code.switches.end(),[](const auto &s){return s.second.alternate_entry;})) {
-            if (!code.partial.empty()) code.partial+=", ";
-            code.partial+="unresolved indirect jump on alternate entry";
-        }
+        switch_coverage(code.switches,code.partial);
     }
     if (listing_only) return code;
     std::sort(code.labels.begin(), code.labels.end());
@@ -1460,6 +1457,7 @@ NativeAnswer FlowSession::calls(FlowRange range,unsigned limit,unsigned skip) {
         if (op.target!=missing) {
             text=state->image.export_label(op.target);
             if (text.empty()) text="+0x"+hex_rva(op.target);
+            if (const auto name=import_thunk_name(state->image,op.target);!name.empty()) text+=" -> "+name;
             if (group.sites>1) text+=" x"+std::to_string(group.sites);
         } else {
             text=format_flow_instruction(state->image,op.ip,op.length,{});
@@ -1510,7 +1508,7 @@ std::vector<NativeLine> function_outline(const Image &image,const Code &code) {
         if (!item) break;
         const auto &[jump,table]=*item;
         const auto last=table.targets.size()-1;
-        const auto label=table.alternate_entry ? "possible table " : "switch ";
+        const auto label=table.possible() ? "possible table " : "switch ";
         // The header has its own row even when another dispatch lands here.
         const auto start=switch_by_address(code,table.proof_start)==&table ? table.proof_start : jump;
         rows.push_back({start,label+table.selector+"[0.."+std::to_string(last)+"] at +0x"+hex_rva(jump)});
@@ -1523,8 +1521,8 @@ std::vector<NativeLine> function_outline(const Image &image,const Code &code) {
             else rows.push_back({ip,std::move(name)});
         };
         for (auto i:std::array<std::size_t,3>{0,last/2,last})
-            arm(table.targets[i],std::string(table.alternate_entry ? "table[" : "case ")+std::to_string(i)+
-                   (table.alternate_entry ? "]" : ""));
+            arm(table.targets[i],std::string(table.possible() ? "table[" : "case ")+std::to_string(i)+
+                   (table.possible() ? "]" : ""));
         if (table.otherwise) arm(*table.otherwise,"default at guard +0x"+hex_rva(table.compare));
     }
     struct Edge { const Op *op=nullptr; std::uint32_t distance=0; };
@@ -1578,7 +1576,7 @@ std::optional<FlowSession::CaseTarget> FlowSession::case_target(FlowRange range,
     const auto *table=switch_by_address(code,at);
     if (!table || index>=table->targets.size()) return {};
     const auto target=table->targets[index];
-    return reached(code,target) ? std::optional{CaseTarget{target,table->alternate_entry}} : std::nullopt;
+    return reached(code,target) ? std::optional{CaseTarget{target,table->possible()}} : std::nullopt;
 }
 
 NativeAnswer FlowSession::body(FlowRange range, NativeMode mode, unsigned limit, unsigned skip,bool overview) {

@@ -1230,7 +1230,7 @@ FunctionBody plan_body(FunctionCode &code,std::optional<std::uint32_t> continuat
         if (const auto table = (op.ins.mnemonic == ZYDIS_MNEMONIC_JMP && !op.direct) ?
                 code.switches.find(ip) : code.switches.end(); table != code.switches.end()) {
             const auto &s = table->second;
-            std::string text=std::string(s.alternate_entry ? "possible targets (" : "switch (")+
+            std::string text=std::string(s.possible() ? "possible targets (" : "switch (")+
                              s.selector+" at +0x"+hex_rva(s.compare)+") { ";
             for (std::size_t i=0, groups=0; i<s.targets.size(); ++groups) {
                 const auto first=i++;
@@ -1655,10 +1655,7 @@ NativeAnswer explain_function(const Image &image, std::uint32_t start, std::opti
                 for (auto target : table.targets) note_switch_entry(code.switches,target);
             for (const auto &[ip,targets]:code.jumps)
                 for (auto target:targets) note_switch_entry(code.switches,target);
-            if (std::any_of(code.switches.begin(),code.switches.end(),[](const auto &s){return s.second.alternate_entry;})) {
-                if (!code.partial.empty()) code.partial+=", ";
-                code.partial+="unresolved indirect jump on alternate entry";
-            }
+            switch_coverage(code.switches,code.partial);
         }
         link_targets(code);
     }

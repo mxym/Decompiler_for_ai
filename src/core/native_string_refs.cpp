@@ -514,28 +514,29 @@ std::uint32_t displaced_end(const Image &image,const DisplacedRead &read,std::ui
 }
 }
 
+std::uint32_t ReferenceIndex::remaining_skip(const Image &image,const std::filesystem::path &cache,
+                                            std::uint32_t target,std::uint32_t skip) {
+    if (!skip || !find(image,cache,target,1,skip-1).lines.empty()) return 0;
+    if (find(image,cache,target,1,0).lines.empty()) return skip;
+    std::uint32_t lo=1,hi=skip-1;
+    while (lo<hi) {
+        const auto mid=lo+(hi-lo)/2;
+        if (find(image,cache,target,1,mid).lines.empty()) hi=mid;
+        else lo=mid+1;
+    }
+    return skip-lo;
+}
+
 NativeAnswer ReferenceIndex::string_uses(const Image &image, const std::filesystem::path &cache,
                                         std::uint32_t hit, bool wide, std::uint32_t limit, std::uint32_t skip) {
     NativeAnswer answer;
     const auto owner = image.string_start(hit,wide);
-    bool code_found = false;
     auto group = [&](std::uint32_t target, std::string suffix) {
         if (answer.lines.size() > limit) return;
         // Most interactive queries are the first page. Count a preceding
         // group only when a page begins past its last result.
-        if (skip && find(image,cache,target,1,skip-1).lines.empty()) {
-            std::uint32_t lo = 0, hi = skip-1;
-            while (lo < hi) {
-                const auto mid = lo+(hi-lo)/2;
-                if (find(image,cache,target,1,mid).lines.empty()) hi=mid;
-                else lo=mid+1;
-            }
-            code_found |= lo != 0;
-            skip -= lo;
-            return;
-        }
+        if (const auto rest=remaining_skip(image,cache,target,skip)) { skip=rest; return; }
         auto page = find(image,cache,target,limit+1-static_cast<unsigned>(answer.lines.size()),skip);
-        code_found |= skip || !page.lines.empty();
         skip = 0;
         answer.partial_xref |= page.partial_xref;
         if (answer.scope.empty()) answer.scope = std::move(page.scope);
@@ -551,7 +552,8 @@ NativeAnswer ReferenceIndex::string_uses(const Image &image, const std::filesyst
         answer.scope = std::move(first.scope);
         answer.partial_xref |= first.partial_xref;
     }
-    if (!code_found && (owner || image.readonly_section(hit,wide ? 2 : 1))) {
+    if (answer.lines.size()<=limit && image.xref_dirs.relocations.present &&
+        (owner || image.readonly_section(hit,wide ? 2 : 1))) {
         string_table_uses(image,cache,hit,owner.value_or(hit),limit,skip,answer);
         return answer;
     }
@@ -565,19 +567,26 @@ void ReferenceIndex::string_table_uses(const Image &image,const std::filesystem:
                                        bool single_slot) {
     if (!pointers_) pointers_.reset(new RelocatedPointers(image));
     auto &p=*pointers_;
-    answer.scope+=single_slot ? "; read-only DIR64 slot; bounded indexed-load search" :
-                               "; read-only DIR64 slots; bounded indexed-load search";
     if (p.partial) { answer.partial_xref=true; answer.scope+="; partial relocations"; }
     using Position=RelocatedPointers::Position;
     Position start;
-    const auto next_row=std::uint64_t(skip)+limit;
+    const auto next_row=std::uint64_t(skip)+limit-answer.lines.size();
     if (p.next && p.next->hit==hit && p.next->owner==owner && p.next->single_slot==single_slot && skip>=p.next->row) {
         start=p.next->position;
         skip-=static_cast<std::uint32_t>(p.next->row);
     }
-    auto emit=[&](Position position,std::uint32_t rva,auto text) {
+    bool described=false;
+    auto emit=[&](Position position,std::uint32_t rva,auto text,std::uint32_t entry=UINT32_MAX) {
+        if (!skip && !described) {
+            answer.scope+=single_slot ? "; read-only DIR64 slot; bounded indexed-load search" :
+                                        "; read-only DIR64 slots; bounded indexed-load search";
+            described=true;
+        }
         if (skip) --skip;
-        else if (answer.lines.size()<limit) answer.lines.push_back({rva,text()});
+        else if (answer.lines.size()<limit) {
+            answer.lines.push_back({rva,text(),entry});
+            if (entry!=UINT32_MAX) answer.reader_entries.push_back((std::uint64_t(rva)<<32)|entry);
+        }
         else {
             answer.limited=true;
             p.next=RelocatedPointers::Continuation{hit,owner,next_row,position,single_slot};
@@ -717,10 +726,11 @@ void ReferenceIndex::string_table_uses(const Image &image,const std::filesystem:
             auto text=[&] {return "table +0x"+hex_rva(base)+" reads slot +0x"+hex_rva(slot)+
                                   " if index="+std::to_string(read.index);};
             Position pos{group,slot,n,row,false,0,relative};
+            const auto entry=anchor && anchor->entry ? anchor->start : UINT32_MAX;
             if (!(resumed && n==start.distance && row==start.reference && relative==start.image_relative && start.access) &&
-                !emit(pos,read.site,text)) return false;
+                !emit(pos,read.site,text,entry)) return false;
             pos.access=1;
-            return !read.second || emit(pos,*read.second,text);
+            return !read.second || emit(pos,*read.second,text,entry);
         };
         bool dense=true;
         for (unsigned n=0;n<distance_limit && n<=slot/8 && !(resumed && start.image_relative);++n) {
@@ -810,8 +820,10 @@ void ReferenceIndex::slot_uses(const Image &image,const std::filesystem::path &c
     if (!image.xref_dirs.relocations.present || !image.readonly_section(slot,8)) return;
     const auto bytes=image.at(slot);
     if (bytes.size()<8 || !image.from_va(xref::load_word<std::uint64_t>(bytes.data()))) return;
-    if (skip && !find(image,cache,slot,1,0).lines.empty()) return;
     if (!pointers_) pointers_.reset(new RelocatedPointers(image));
-    if (pointers_->valid_slot(slot)) string_table_uses(image,cache,slot,slot,limit,skip,answer,true);
+    if (pointers_->valid_slot(slot)) {
+        const auto rest=answer.lines.empty() ? remaining_skip(image,cache,slot,skip) : 0;
+        string_table_uses(image,cache,slot,slot,limit,rest,answer,true);
+    }
 }
 } // namespace dfa::native

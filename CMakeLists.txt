@@ -51,6 +51,7 @@ add_library(dfa_core STATIC
     src/core/native_refs.cpp
     src/core/native_string_refs.cpp
     src/core/native_switch.cpp
+    src/core/native_switch_bounds.cpp
     src/core/native_xmm.cpp
     src/core/native_xref_index.cpp
     src/core/native_xref_flow.cpp

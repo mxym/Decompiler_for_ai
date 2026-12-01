@@ -32,7 +32,7 @@ guards 186a 3
 | 指令、寄存器或确切的操作数 | `--asm=RVA` 或 `--function-asm=RVA` |
 | 顺序看完整汇编，或核对原始字节 | `--linear-asm=起点..终点`、`--bytes=地址`。整个代码段可用 `--linear-asm=.text --native-limit=all` 导出 |
 | 函数的条件、循环和返回值 | `--decompile=RVA` |
-| 这个函数调用了谁 | `--calls=RVA`。相同的直接目标只列一次，附第一个调用点和出现次数 |
+| 这个函数调用了谁 | `--calls=RVA`。相同的直接目标只列一次，导入跳板显示目标名。尾跳可用 `--function-asm=RVA` 查看 |
 | 哪里引用了某个地址或数据槽 | `--xref=RVA` |
 | UTF-8、UTF-16LE 字符串及其文件偏移 | `--search=TEXT --search-index --json` |
 | 连续换词，或只搜指定段 | 会话内用 `search TEXT` 或 `search-in .rdata TEXT`，先返回第一批命中。`limited` 为真时用 `search-next` 继续 |
