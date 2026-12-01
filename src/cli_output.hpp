@@ -146,61 +146,83 @@ inline void write_native_json(const dfa::NativeAnswer &answer, dfa::NativeMode m
     }
 }
 
-inline bool parse_session_row(std::string_view row, dfa::NativeRequest &request) {
+inline bool accepts_from(dfa::NativeMode mode) {
+    using M = dfa::NativeMode;
+    return mode == M::Explain || mode == M::Decompile || mode == M::Branch || mode == M::Origin || mode == M::Guards;
+}
+
+inline bool pages_by_address(dfa::NativeMode mode) {
+    using M = dfa::NativeMode;
+    return mode == M::Assembly || mode == M::LinearAssembly || mode == M::Bytes;
+}
+
+inline std::string parse_session_row(std::string_view row, dfa::NativeRequest &request) {
     using M = dfa::NativeMode;
     if (row == "search-next") {
         request.mode = M::SearchNext;
         request.location = {};
-        return true;
+        return {};
     }
     if (row.starts_with("search-in ") || row.starts_with("search-in\t")) {
         row.remove_prefix(10);
+        const auto region = row.find_first_not_of(" \t");
+        if (region != row.npos) row.remove_prefix(region);
         const auto split = row.find_first_of(" \t");
-        if (split == row.npos || !split)
-            return false;
+        if (split == row.npos || !split || split + 1 == row.size())
+            return "expected search-in REGION TEXT";
         request.mode = M::Search;
         request.from = row.substr(0, split);
         request.location = row.substr(split + 1);
-        return true;
+        return {};
     }
     if (row.starts_with("search ") || row.starts_with("search\t")) {
         request.mode = M::Search;
         request.location = row.substr(7);
-        return true;
+        return {};
     }
     std::array<std::string_view,5> fields;
     unsigned n = 0;
     while (true) {
         const auto first = row.find_first_not_of(" \t");
         if (first == row.npos) break;
-        if (n == fields.size()) return false;
+        if (n == fields.size()) return "too many session query fields";
         row.remove_prefix(first);
         const auto end = row.find_first_of(" \t");
         fields[n++] = row.substr(0, end);
         if (end == row.npos) break;
         row.remove_prefix(end);
     }
-    if (n < 2) return false;
+    if (!n) return "expected a session command";
     static constexpr std::pair<std::string_view,M> modes[] = {
         {"asm",M::Assembly},{"linear-asm",M::LinearAssembly},{"bytes",M::Bytes},
         {"function-asm",M::FunctionAssembly},{"xref",M::References},{"calls",M::Calls},{"decompile",M::Decompile},
         {"explain",M::Explain},{"origin",M::Origin},{"branch",M::Branch},{"guards",M::Guards},{"handlers",M::Handlers}};
     auto it = std::find_if(std::begin(modes),std::end(modes),[&](auto item){return item.first == fields[0];});
-    if (it == std::end(modes)) return false;
+    if (it == std::end(modes)) {
+        if (fields[0] == "search") return "expected search text";
+        if (fields[0] == "search-in") return "expected search-in REGION TEXT";
+        if (fields[0] == "wait" || fields[0] == "next" || fields[0] == "search-next")
+            return std::string(fields[0]) + " takes no arguments";
+        return "unknown session command: " + std::string(fields[0].substr(0, 48));
+    }
+    if (n < 2) return "expected an address after " + std::string(fields[0]);
     request.mode = it->second;
     request.location = fields[1];
     auto number = [](std::string_view text, std::uint32_t &v) {
         auto r = std::from_chars(text.data(), text.data()+text.size(), v);
         return r.ec == std::errc{} && r.ptr == text.data()+text.size();
     };
-    if (n >= 3 && (!number(fields[2],request.limit) || !request.limit || request.limit > 4096)) return false;
-    if (n >= 4 && !number(fields[3],request.skip)) return false;
-    if (request.skip && (request.mode == M::Assembly || request.mode == M::LinearAssembly || request.mode == M::Bytes)) return false;
+    if (n >= 3 && (!number(fields[2],request.limit) || !request.limit || request.limit > 4096))
+        return "LIMIT must be a decimal integer from 1 to 4096";
+    if (n >= 4 && !number(fields[3],request.skip))
+        return "SKIP must be a decimal integer from 0 to 4294967295";
+    if (request.skip && pages_by_address(request.mode))
+        return "use next or the next address for asm, linear-asm and bytes";
     if (n == 5) {
-        if (request.mode != M::Explain && request.mode != M::Decompile && request.mode != M::Branch && request.mode != M::Origin && request.mode != M::Guards) return false;
+        if (!accepts_from(request.mode)) return "FROM requires explain, decompile, branch, origin or guards";
         request.from = fields[4];
     }
-    return true;
+    return {};
 }
 
 struct SessionAddresses {
@@ -319,6 +341,8 @@ inline dfa::NativeAnswer read_native_addresses(const dfa::SessionLookup &lookup,
             std::string location, origin;
             bool submit=false, collect=false;
             if (mode == dfa::NativeMode::Session) {
+                const auto first=request.location.find_first_not_of(" \t");
+                request.location.remove_prefix(std::min(first,request.location.size()));
                 auto command=request.location;
                 const auto last=command.find_last_not_of(" \t");
                 if (last!=command.npos) command=command.substr(0,last+1);
@@ -331,17 +355,20 @@ inline dfa::NativeAnswer read_native_addresses(const dfa::SessionLookup &lookup,
                         request={background->mode,background->address,background->limit,background->skip,{},compact};
                         collect=true;
                     }
-                } else if (request.location == "next") {
+                } else if (command == "next") {
                     if (page) request = {page->mode, page->address, page->limit, page->skip, page->from, compact};
                     else result.error = "no next page";
-                } else if (!parse_session_row(request.location, request)) {
-                    result.error = "expected MODE ADDRESS [LIMIT [SKIP [FROM]]] or next";
-                } else if (request.mode != dfa::NativeMode::Search && request.mode != dfa::NativeMode::SearchNext) {
-                    if (request.location.find('@')!=request.location.npos)
-                        result.error=previous.expand(request.location,request.mode,location,request.location);
-                    else result.error=previous.ambiguity(request.location);
-                    if (result.error.empty() && request.from.starts_with('@'))
-                        result.error=previous.expand(request.from,dfa::NativeMode::Assembly,origin,request.from);
+                } else {
+                    if (command == "search-next") request.location=command;
+                    result.error=parse_session_row(request.location, request);
+                    if (result.error.empty() && request.mode != dfa::NativeMode::Search &&
+                        request.mode != dfa::NativeMode::SearchNext) {
+                        if (request.location.find('@')!=request.location.npos)
+                            result.error=previous.expand(request.location,request.mode,location,request.location);
+                        else result.error=previous.ambiguity(request.location);
+                        if (result.error.empty() && request.from.starts_with('@'))
+                            result.error=previous.expand(request.from,dfa::NativeMode::Assembly,origin,request.from);
+                    }
                 }
             }
             if (submit && result.error.empty()) {

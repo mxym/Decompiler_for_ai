@@ -36,7 +36,8 @@ void help() {
         "dfa FILE --function-asm=ADDR,ADDR,...   Decode requested functions together\n"
         "dfa FILE --linear-asm=ADDR|START..END|SECTION|all [--native-limit=all]\n"
         "dfa FILE --bytes=ADDR|START..END        Read original bytes (off:HEX works on any file)\n"
-        "dfa FILE --session[-compact]       Read MODE ADDRESS [LIMIT [SKIP [FROM]]] per line\n"
+        "dfa FILE --session[-compact]       Read MODE ADDRESS [LIMIT [SKIP]] per line (LIMIT 1..4096)\n"
+        "                                  explain, decompile, branch, origin, guards accept FROM after SKIP\n"
         "                                  next (continue the last page) | search TEXT | search-in REGION TEXT | search-next\n"
         "                                  xref TARGET [LIMIT [SKIP]] & (background) | wait (read its result)\n"
         "dfa FILE|DIR --search=TEXT [--search=TEXT] [--search-index] [--search-limit=N]\n"
@@ -135,11 +136,11 @@ Options parse(const std::vector<std::string> &args) {
     if (o.extract && (o.mode != Mode::None || o.search.zip_member || o.header))
         throw std::invalid_argument("--extract cannot be combined with a point query");
     if (!o.extract && (o.extraction.recursive || extraction_option)) throw std::invalid_argument("archive options require --extract");
-    if (!o.from.empty() && o.mode != Mode::Explain && o.mode != Mode::Decompile && o.mode != Mode::Branch && o.mode != Mode::Origin && o.mode != Mode::Guards)
+    if (!o.from.empty() && !accepts_from(o.mode))
         throw std::invalid_argument("--from requires --explain, --decompile, --branch, --origin or --guards");
     if (o.all_rows && (o.mode != Mode::LinearAssembly || o.address == "-"))
         throw std::invalid_argument("--native-limit=all requires one --linear-asm selection");
-    if (o.skip && (o.mode == Mode::Assembly || o.mode == Mode::LinearAssembly || o.mode == Mode::Bytes))
+    if (o.skip && pages_by_address(o.mode))
         throw std::invalid_argument("use the next address for assembly and byte queries");
     o.search.json_lines = o.json;
     o.search.gpu = o.gpu;

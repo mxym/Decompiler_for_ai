@@ -123,6 +123,12 @@ def check(exe, root):
     assert "error" in d and e["bytes"]=="48 8d"
     # Keep the resolved cursor across bad input; @N always addresses the new page.
     first,bad,second,done,raw=session("function-asm entry 2\nasm @99 1\nnext\nnext\nasm @1 1\n")
+    invalid, count, skipped, address, unknown, resumed = session(
+        "function-asm entry 2 0 +0x1000\nasm entry 4097\nbytes entry 1 2\ncalls\n"
+        "nonexistent entry\n  asm entry 1\n")
+    assert "FROM requires" in invalid["error"] and "1 to 4096" in count["error"]
+    assert "next address" in skipped["error"] and "address after calls" in address["error"]
+    assert "unknown session command" in unknown["error"] and resumed["lines"][0]["rva"] == 0x1000
     assert [l["rva"] for l in first["lines"]]==[0x1000,0x1005] and "error" in bad
     assert second["lines"]==[{"rva":0x100c,"text":"ret"}] and "error" in done and raw["lines"]==second["lines"]
     batch,lookup=session("function-asm entry,1020 2\nasm @3 1\n")
