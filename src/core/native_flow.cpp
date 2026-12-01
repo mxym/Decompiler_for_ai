@@ -543,7 +543,9 @@ struct Graph {
             result.choices.push_back({r[0], r[1] >> 2, bool(r[1] & 1), bool(r[1] & 2)});
         return true;
     }
-    bool gpu_bfs(gpu::Device &d, unsigned target, GuardResult &result) {
+    static constexpr unsigned frontier_width = 128;
+    bool gpu_bfs(gpu::Device &d, unsigned target, GuardResult &result, std::span<const unsigned> seeds = {},
+                 cl_uint level = 0) {
         const auto bytes = blocks.size() * sizeof(cl_uint);
         if (!uploaded) {
             if (!d.reserve(gpu_offsets, offsets.size() * 4, CL_MEM_READ_ONLY) ||
@@ -555,18 +557,31 @@ struct Graph {
                 return false;
             uploaded = true;
         }
-        cl_uint level = 0, size = 1;
-        if (!d.fill(depth, missing, bytes) || !d.write(depth, &level, 4, target * sizeof(cl_uint)) ||
-            !d.write(front, &target, 4))
+        cl_uint size = seeds.empty() ? 1 : static_cast<cl_uint>(seeds.size());
+        if (!seeds.empty()) {
+            if (!d.write(depth, distances.data(), bytes) || !d.write(front, seeds.data(), seeds.size_bytes()))
+                return false;
+        } else if (!d.fill(depth, missing, bytes) || !d.write(depth, &level, 4, target * sizeof(cl_uint)) ||
+                   !d.write(front, &target, 4))
             return false;
         while (size) {
-            if (level && size < 128) {
+            if (level && size < frontier_width) {
                 // One workgroup can advance up to 64 narrow levels per dispatch.
                 cl_uint state[2];
-                if (!d.run(gpu::Task::Tail, 128, gpu_offsets.value, gpu_parents.value, depth.value, front.value,
+                if (!d.run(gpu::Task::Tail, frontier_width, gpu_offsets.value, gpu_parents.value, depth.value, front.value,
                            next.value, count.value, size, level) || !d.read(count, state, sizeof(state)))
                     return false;
                 size = state[0];
+                // A complete group of narrow levels still has too little
+                // independent work. Resume at the exact frontier on the host.
+                if (size && size < frontier_width && state[1] - level == 64) {
+                    std::vector<unsigned> tail(size);
+                    distances.resize(blocks.size());
+                    if (!d.read(depth, distances.data(), bytes) || !d.read(next, tail.data(), size * sizeof(unsigned)))
+                        return false;
+                    cpu_bfs(tail);
+                    return d.write(depth, distances.data(), bytes) && device_result(d, target, result);
+                }
                 level = state[1];
             } else {
                 const cl_uint shift = size >= 256 ? 0u : 5u;
@@ -600,6 +615,53 @@ struct Graph {
         distances[target] = 0;
         std::vector<unsigned> queue{target};
         cpu_bfs(queue);
+    }
+    // Keep serial predecessor chains on the host. Once an entire breadth
+    // level can fill a workgroup, transfer its exact distances and frontier.
+    // Forced mode also runs the branch selection on a wholly serial graph.
+    gpu::Device *find_choices(unsigned target, GpuMode mode, GuardResult &result) {
+        auto *device = gpu::Device::get(mode, false);
+        if (mode == GpuMode::On && blocks.size() <= frontier_width) {
+            if (!gpu_bfs(*device, target, result))
+                throw std::runtime_error("GPU control-flow traversal failed");
+            return device;
+        }
+        distances.assign(blocks.size(), missing);
+        distances[target] = 0;
+        std::vector<unsigned> queue{target};
+        for (std::size_t first = 0; first < queue.size();) {
+            const auto end = queue.size();
+            if (mode != GpuMode::Off && end - first >= frontier_width) {
+                if (!device) device = gpu::Device::poll(mode, true);
+                if (device) {
+                    const auto wave = std::span(queue).subspan(first);
+                    if (gpu_bfs(*device, target, result, wave, distances[queue[first]])) return device;
+                    if (mode == GpuMode::On) throw std::runtime_error("GPU control-flow traversal failed");
+                    cpu_distances(target);
+                    device = nullptr;
+                    mode = GpuMode::Off;
+                    break;
+                }
+            }
+            while (first < end) expand(queue[first++], queue);
+        }
+        if (mode == GpuMode::On || (mode == GpuMode::Auto && branches.size() >= frontier_width)) {
+            if (!device) device = gpu::Device::get(mode, false);
+            const auto bytes = distances.size() * sizeof(unsigned);
+            if (device && device->reserve(depth, bytes, CL_MEM_READ_WRITE) &&
+                device->write(depth, distances.data(), bytes) && device_result(*device, target, result)) return nullptr;
+            if (mode == GpuMode::On) throw std::runtime_error("GPU control-flow selection failed");
+        }
+        for (const auto &b : branches) {
+            if (b[0] == target) continue;
+            const auto td = b[1] == missing ? missing : distances[b[1]];
+            const auto fd = b[2] == missing ? missing : distances[b[2]];
+            if ((td == missing) != (fd == missing))
+                result.choices.push_back({std::min(td, fd), b[0], td != missing, false});
+            else if (td != fd && (td == 0 || fd == 0))
+                result.choices.push_back({0, b[0], td == 0, true});
+        }
+        return nullptr;
     }
     void repeat_choices(unsigned target, GuardResult &result, gpu::Device *device, GpuMode mode) {
         auto successors = [&](unsigned id, const auto &visit) {
@@ -644,23 +706,7 @@ struct Graph {
         result.sorted = 0;
         result.choices.clear();
         if (!branches.empty() && offsets[target] != offsets[target + 1]) {
-            auto *device = gpu::Device::get(mode);
-            if (!device || !gpu_bfs(*device, target, result)) {
-                if (device && mode == GpuMode::On)
-                    throw std::runtime_error("GPU control-flow traversal failed");
-                device = nullptr;
-                cpu_distances(target);
-                for (const auto &b : branches) {
-                    if (b[0] == target)
-                        continue;
-                    const auto td = b[1] == missing ? missing : distances[b[1]];
-                    const auto fd = b[2] == missing ? missing : distances[b[2]];
-                    if ((td == missing) != (fd == missing))
-                        result.choices.push_back({std::min(td, fd), b[0], td != missing, false});
-                    else if (td!=fd && (td==0 || fd==0))
-                        result.choices.push_back({0, b[0], td==0, true});
-                }
-            }
+            auto *device = find_choices(target, mode, result);
             if (may_repeat) repeat_choices(target, result, device, mode);
         }
         result.target = target;
@@ -998,7 +1044,7 @@ struct FlowSession::State {
     std::size_t retained_instructions=0, retained_bytes=0;
     LargeBodyPages body_pages;
     State(const Image &i, GpuMode m) : image(i), mode(m) {}
-    FunctionView &function_for(FlowRange selected,bool initialize_auto=true);
+    FunctionView &function_for(FlowRange selected);
     void hints(gpu::Device &device, std::vector<std::uint8_t> &bytes, std::vector<std::uint8_t> &out) {
         if (!bytes.empty() && !predecoder.run(device, bytes, out) && mode == GpuMode::On)
             throw std::runtime_error("GPU instruction decoding failed");
@@ -1157,7 +1203,7 @@ NativeAnswer FlowSession::assembly_batch(const std::vector<BatchFunction> &funct
     }
     return out;
 }
-FunctionView &FlowSession::State::function_for(FlowRange range, bool initialize_auto) {
+FunctionView &FlowSession::State::function_for(FlowRange range) {
     const auto hit=std::find_if(functions.begin(),functions.end(),[&](const FunctionView &fn){return fn.range==range;});
     if (hit!=functions.end()) {
         if (hit!=functions.begin()) hit->revisited=true;
@@ -1166,7 +1212,7 @@ FunctionView &FlowSession::State::function_for(FlowRange range, bool initialize_
     }
     const auto bytes = extent(image, range, 16u << 20);
     const bool contiguous = image.contiguous_code(range.start, bytes.size());
-    auto *device = !bytes.empty() && contiguous ? gpu::Device::get(mode, initialize_auto) : nullptr;
+    auto *device = !bytes.empty() && contiguous ? gpu::Device::get(mode, false) : nullptr;
     std::vector<std::uint8_t> descriptors;
     if (device) {
         const auto part = bytes.first(std::min<std::size_t>(bytes.size(), 4u << 20));
@@ -1204,7 +1250,7 @@ FunctionView &FlowSession::State::function_for(FlowRange range, bool initialize_
 }
 
 NativeAnswer FlowSession::assembly(FlowRange range, unsigned limit, unsigned skip) {
-    return assembly_page(state->image,state->function_for(range,false).code,range,limit,skip);
+    return assembly_page(state->image,state->function_for(range).code,range,limit,skip);
 }
 
 bool FlowSession::has_large_body(FlowRange range) const {
@@ -1213,7 +1259,7 @@ bool FlowSession::has_large_body(FlowRange range) const {
     return false;
 }
 InstructionPosition FlowSession::position(FlowRange range,std::uint32_t address) {
-    const auto &code=state->function_for(range,false).code;
+    const auto &code=state->function_for(range).code;
     const auto &ops=code.ops;
     const auto absent=code.partial.empty() ? InstructionPosition::Unreached : InstructionPosition::Unknown;
     const auto it=std::upper_bound(ops.begin(),ops.end(),address,[](auto ip,const auto &op){return ip<op.ip;});
@@ -1254,7 +1300,7 @@ InstructionPosition FlowSession::position(FlowRange range,std::uint32_t address)
 }
 
 NativeAnswer FlowSession::calls(FlowRange range,unsigned limit,unsigned skip) {
-    auto &fn=state->function_for(range,false);
+    auto &fn=state->function_for(range);
     const auto &ops=fn.code.ops;
     NativeAnswer out;
     if (ops.empty()) {
@@ -1307,7 +1353,7 @@ NativeAnswer FlowSession::calls(FlowRange range,unsigned limit,unsigned skip) {
     return out;
 }
 NativeAnswer FlowSession::body(FlowRange range, NativeMode mode, unsigned limit, unsigned skip) {
-    auto &fn=state->function_for(range,false);
+    auto &fn=state->function_for(range);
     const auto &code=fn.code;
     auto result=state->body_pages.page(state->image,range,fn.offsets,code.ops,code.switches,code.transfers,
                                        code.labels,code.incoming,code.partial,mode,limit,skip);

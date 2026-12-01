@@ -464,9 +464,13 @@ def check(exe, mode, tmp):
         )
         + b"\xc3\xc3"
     )
-    pe, starts = program([wide_cfg, bodies[0]])
+    # From the shared return the reverse traversal grows to 6500 blocks,
+    # then narrows through the optional additions at the entry.
+    prologue = bytes.fromhex("85 c9 74 02 ff c0") * 192
+    pe, starts = program([prologue + wide_cfg, bodies[0]])
     code.write_bytes(pe)
-    a, b = starts[0] + tail, starts[0] + tail - 1
+    a = starts[0] + len(prologue) + tail
+    b = a - 1
     query = f"guards {a:x} 1\nguards {b:x} 2\nguards {b:x} 2 2\nguards {a:x} 1\n"
     answers, trace = run(code, query)
     assert answers == run(code, query, gpu="off")[0]
@@ -477,6 +481,7 @@ def check(exe, mode, tmp):
     )
     if mode == "on":
         assert re.search(r"guards=[1-9]", trace), trace
+        assert 0 < int(re.search(r"\breverse=(\d+)", trace)[1]) < 12, trace
 
     # Looking up another function's condition must keep the original graph and its results.
     pair = f"guards {a:x} 1\nguards {starts[1]+7:x} 2\n"
