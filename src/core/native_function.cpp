@@ -114,8 +114,10 @@ void discover(const Image &image, std::uint32_t start, std::optional<std::uint32
                     if (!resolve_switch(inserted)) deferred.push_back(inserted);
                 } else if (!recover_switches) issue("unresolved indirect jump");
             }
-            if (cat == ZYDIS_CATEGORY_INTERRUPT)
-                issue("interrupt transfer");
+            if (cat == ZYDIS_CATEGORY_INTERRUPT) {
+                op.no_return=windows_fastfail(op.ins,image.pe.subsystem);
+                if (!op.no_return) issue("interrupt transfer");
+            }
             if (cat==ZYDIS_CATEGORY_CALL)
                 op.no_return=exit_calls.stops(ip,op.direct);
             if (terminal(op))
@@ -507,6 +509,7 @@ bool can_lift(const FunctionOp &op) {
         return false;
     if (m == ZYDIS_MNEMONIC_RET)
         return !ins.operand_count_visible;
+    if (m==ZYDIS_MNEMONIC_INT && op.no_return) return true;
     if (ins.meta.category == ZYDIS_CATEGORY_COND_BR)
         return op.direct && flags_test(m);
     if (m == ZYDIS_MNEMONIC_JMP || m == ZYDIS_MNEMONIC_CALL)
@@ -545,6 +548,7 @@ std::string statement(const Image &image, std::uint32_t ip, const FunctionOp &op
     const auto m = ins.mnemonic;
     const char *assign = compact ? "=" : " = ";
     const char *end = compact ? "" : ";";
+    if (m==ZYDIS_MNEMONIC_INT && op.no_return) return std::string("__fastfail(ecx)")+end;
     if (const auto ext = accumulator_extension(m); ext.source != ZYDIS_REGISTER_NONE) {
         const auto bits = ZydisRegisterGetWidth(ZYDIS_MACHINE_MODE_LONG_64, ext.source);
         auto expression = "i" + std::to_string(bits) + "(" + reg(ext.source) + ")";

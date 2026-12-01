@@ -29,6 +29,7 @@ class NoReturnCalls {
         return rva >= text_rva && offset < text.size() ? text.subspan(offset) : image.at(rva, true);
     }
     bool cached(std::uint8_t &states, unsigned shift, std::uint32_t target) const;
+    bool prove(std::uint32_t target) const;
     bool through_slot(std::uint32_t ip, bool jump) const;
     bool thunk(std::uint32_t target) const;
     bool candidate_tail(std::uint32_t entry,std::span<const std::uint8_t> code) const;

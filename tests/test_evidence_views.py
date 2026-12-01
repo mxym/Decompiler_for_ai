@@ -71,6 +71,36 @@ def check(exe, root):
     assert bytes(chunks) == raw.read_bytes()[1:]
     assert run("--bytes=off:30",source=raw).returncode
 
+    # Windows fast-fail has no normal successor. A separate branch reaches
+    # the live CALL. Both call instructions remain visible in a linear view.
+    fail=bytearray.fromhex("85 c9 74 0d b9 05 00 00 00 cd 29 e8 00 00 00 00 c3 e8 00 00 00 00 c3")
+    for off in (11,17): struct.pack_into("<i",fail,off+1,32-(off+5))
+    for subsystem,known in ((2,True),(3,True),(10,False),(0,False)):
+        data,starts=program([fail,b"\xc3"])
+        assert starts==[0x1000,0x1020]
+        struct.pack_into("<H",data,0x98+68,subsystem)
+        path.write_bytes(data)
+        asm,calls,refs,body,raw_view=session("function-asm entry\ncalls entry\nxref 1020\ndecompile entry\nlinear-asm 1009..1017\n")
+        live=[0x1011] if known else [0x100b,0x1011]
+        assert [r["rva"] for r in asm["lines"] if r["text"].startswith("call ")]==live
+        assert [r["rva"] for r in refs["lines"] if r["text"]=="call"]==live
+        assert (calls["lines"][0]["rva"]==live[0]) and ("interrupt transfer" in asm["scope"])!=known
+        assert ("__fastfail(ecx)" in str(body["lines"]))==known
+        assert {0x100b,0x1011}<={r["rva"] for r in raw_view["lines"]}
+    # A byte pair embedded in a constant or a returning branch is insufficient
+    # to conclude that the caller stops. Prove each reached instruction.
+    caller=bytes.fromhex("e8 0b000000 e8 16000000 c3")
+    for helper,returns in (("b9 05000000 cd29",False),
+                           ("85 c9 74 02 cd29 cd29",False),
+                           ("85 c9 74 02 cd29 c3",True),("b8 cd290000 c3",True)):
+        blob,entries=program([caller,bytes.fromhex(helper),b"\xc3"])
+        assert entries==[0x1000,0x1010,0x1020]
+        path.write_bytes(blob)
+        one,batch,refs=session("function-asm entry\nfunction-asm entry,1010,1020\nxref 1020\n")
+        assert (0x1005 in {row["rva"] for row in one["lines"]})==returns
+        assert batch["functions"][0]["answer"]["lines"]==one["lines"]
+        assert (0x1005 in {row["rva"] for row in refs["lines"]})==returns
+
     many = b"\x90"*4101+b"\xc3"
     blob, _ = program([many])
     # Make the original .pdata a second executable section with a single RET.

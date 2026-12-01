@@ -16,7 +16,7 @@ struct PeDirectoryInfo {
 struct PeXrefDirectories { PeDirectoryInfo exports, tls, load_config, iat, delay_imports, relocations; };
 struct PeInfo {
     bool valid = false, pe64 = false;
-    std::uint16_t machine = 0;
+    std::uint16_t machine = 0, subsystem = 0;
     std::uint32_t entry_rva = 0, image_size = 0, headers_size = 0;
     std::uint64_t image_base = 0, overlay_offset = 0, overlay_size = 0;
     std::vector<PeSection> sections;

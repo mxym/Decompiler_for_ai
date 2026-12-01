@@ -104,9 +104,8 @@ void assembly_span(const native::Image &image, std::span<const std::uint8_t> byt
         }
         answer.lines.push_back({pos, std::move(line)});
         const auto category = instruction.meta.category;
-        if (!linear && (category == ZYDIS_CATEGORY_RET || category == ZYDIS_CATEGORY_UNCOND_BR ||
-            category == ZYDIS_CATEGORY_COND_BR || native::undefined_opcode(instruction.mnemonic) ||
-            instruction.mnemonic == ZYDIS_MNEMONIC_INT3))
+        if (!linear && (category == ZYDIS_CATEGORY_UNCOND_BR || category == ZYDIS_CATEGORY_COND_BR ||
+            native::terminal_instruction(instruction,image.pe.subsystem)))
             return;
         if (instruction.length > UINT32_MAX - pos)
             return;
@@ -753,7 +752,7 @@ NativeAnswer visit_native_session(const std::filesystem::path &path, std::option
             if (request.mode == NativeMode::References) {
                 std::lock_guard lock(reference_mutex);
                 if (!cache) {
-                    std::string purpose="refs-v19-bounded-dispatch";
+                    std::string purpose="refs-v20-fastfail";
                     if (member) purpose+=":zip:"+std::to_string(*member)+":"+std::to_string(crc);
                     std::error_code ec;
                     const auto size=cache_source ? cache_source->size() : member ? std::filesystem::file_size(path,ec) : bytes.size();

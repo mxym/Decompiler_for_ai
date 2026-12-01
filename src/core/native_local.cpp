@@ -1065,7 +1065,7 @@ NativeAnswer local_query(const Image &image, NativeMode mode, std::uint32_t begi
         auto bytes = image.at(ip, true);
         const auto step = bytes.size() >= 15 ? xref::common_step(bytes.first<15>()) : xref::Step{};
         auto length = step.length;
-        bool stop = step.kind == xref::Return || step.kind == xref::Jump;
+        bool stop = step.kind == xref::Return || step.kind == xref::Jump || step.kind==xref::Trap;
         bool boundary = step.kind == xref::Call || step.kind == xref::Conditional;
         if (!length) {
             ZydisDecodedInstruction ins;
@@ -1074,8 +1074,7 @@ NativeAnswer local_query(const Image &image, NativeMode mode, std::uint32_t begi
                 break;
             length = ins.length;
             const auto category = ins.meta.category;
-            stop = category == ZYDIS_CATEGORY_RET || category == ZYDIS_CATEGORY_UNCOND_BR ||
-                   ins.mnemonic == ZYDIS_MNEMONIC_UD2 || ins.mnemonic == ZYDIS_MNEMONIC_INT3;
+            stop = category == ZYDIS_CATEGORY_UNCOND_BR || terminal_instruction(ins,image.pe.subsystem);
             boundary = category == ZYDIS_CATEGORY_CALL || category == ZYDIS_CATEGORY_COND_BR;
         }
         if (stop || length > use - ip)

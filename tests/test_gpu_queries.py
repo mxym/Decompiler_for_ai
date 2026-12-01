@@ -50,6 +50,23 @@ def check(exe, mode, tmp):
     else:
         assert "dfa GPU" not in trace, trace
 
+    # GPU traversal can keep ordinary direct calls. Only a proven nonreturning
+    # callee removes the caller's fall-through, including in import-free PEs.
+    n=64
+    body=bytes.fromhex("e8 00000000 b8 09000000 c3")
+    blob,starts=program([body]*n+[b"\xc3",bytes.fromhex("b9 03000000 cd29")])
+    for i,ip in enumerate(starts[:n]):
+        struct.pack_into("<i",blob,0x200+ip-0x1000+1,starts[n+(i%2)]-(ip+5))
+    dispatch=tmp/"fail-calls.exe"
+    dispatch.write_bytes(blob)
+    batch,trace=run(dispatch,"function-asm "+",".join(hex(ip) for ip in starts[:n])+" 8\n")
+    for i,item in enumerate(batch[0]["functions"]):
+        ip=starts[i]
+        assert [r["rva"] for r in item["answer"]["lines"]]==([ip] if i%2 else [ip,ip+5,ip+10])
+    if mode=="on":
+        done=re.search(r"\bfunctions=(\d+)",trace)
+        assert done and 0<int(done[1])<=n//2,trace
+
     # Narrow and wide hits at the same position have different exclusive
     # ends. A partially consumed outer search already proves its first MiB.
     slices = tmp / "nested.bin"

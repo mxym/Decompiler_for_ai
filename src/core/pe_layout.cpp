@@ -30,6 +30,7 @@ PeInfo read_pe_layout(std::span<const std::uint8_t> data, PeDirectoryInfo *impor
     const unsigned dir_offset = pe.pe64 ? 112 : 96;
     if ((!pe.pe64 && magic != 0x10b) || optional_size < dir_offset) { pe.error = "invalid optional header"; return pe; }
     pe.entry_rva = word<std::uint32_t>(h + 16);
+    pe.subsystem = word<std::uint16_t>(h + 68);
     pe.image_base = pe.pe64 ? word<std::uint64_t>(h + 24) : word<std::uint32_t>(h + 28);
     pe.image_size = word<std::uint32_t>(h + 56);
     pe.headers_size = word<std::uint32_t>(h + 60);

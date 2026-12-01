@@ -69,7 +69,8 @@ Op decode(const Image &image, std::uint32_t ip, std::span<const std::uint8_t> by
         return op;
     op.length = ins.length;
     const auto cat = ins.meta.category;
-    op.interrupt = cat == ZYDIS_CATEGORY_INTERRUPT;
+    op.no_return=windows_fastfail(ins,image.pe.subsystem);
+    op.interrupt = cat == ZYDIS_CATEGORY_INTERRUPT && !op.no_return;
     if (cat == ZYDIS_CATEGORY_UNCOND_BR || cat == ZYDIS_CATEGORY_COND_BR || cat == ZYDIS_CATEGORY_CALL) {
         op.flow = cat == ZYDIS_CATEGORY_CALL      ? Flow::Call
                   : cat == ZYDIS_CATEGORY_COND_BR ? Flow::Conditional
@@ -77,8 +78,7 @@ Op decode(const Image &image, std::uint32_t ip, std::span<const std::uint8_t> by
                                                   : Flow::IndirectJump;
         if (ins.raw.imm[0].is_relative)
             target_of(op, ins.raw.imm[0].value.s, image);
-    } else if (cat == ZYDIS_CATEGORY_RET || cat == ZYDIS_CATEGORY_SYSRET || ins.mnemonic == ZYDIS_MNEMONIC_INT3 ||
-               undefined_opcode(ins.mnemonic) || ins.mnemonic == ZYDIS_MNEMONIC_HLT)
+    } else if (terminal_instruction(ins,image.pe.subsystem))
         op.flow = Flow::Stop;
     return op;
 }
@@ -111,8 +111,9 @@ public:
     using Range = std::array<cl_uint, 4>;
     // The device already marks every reachable instruction. Keep its lengths in
     // file order so later pages can seek directly without another traversal.
+    template<class VerifyCalls>
     bool page_batch(gpu::Device &d, std::vector<std::uint8_t> &input, std::span<const Range> functions,
-                    std::vector<cl_uint> &counts, std::vector<std::uint8_t> &lengths) {
+                    std::vector<cl_uint> &counts, std::vector<std::uint8_t> &lengths,VerifyCalls verify) {
         const auto n = input.size(), aligned = (n + 3) & ~std::size_t(3);
         counts.resize(functions.size());
         if (!upload(d, input) || !d.reserve(ranges, functions.size_bytes(), CL_MEM_READ_ONLY) ||
@@ -125,12 +126,21 @@ public:
             counts.clear();
             return false;
         }
-        const auto complete = std::count_if(counts.begin(), counts.end(), [](auto count) { return count != 0; });
+        auto complete = std::count_if(counts.begin(), counts.end(), [](auto count) { return count != 0; });
         if (complete) {
             lengths.resize(n);
             if (!d.read(marks, lengths.data(), n)) {
                 counts.clear();
                 return false;
+            }
+            constexpr cl_uint check_calls=1u<<31;
+            for (std::size_t i=0;i<counts.size();++i) {
+                if (!(counts[i]&check_calls)) continue;
+                counts[i]&=~check_calls;
+                if (!verify(i,std::span(lengths).subspan(functions[i][0],functions[i][1]))) {
+                    counts[i]=0;
+                    --complete;
+                }
             }
             d.completed_pages += complete;
         }
@@ -1245,10 +1255,26 @@ NativeAnswer FlowSession::assembly_batch(const std::vector<BatchFunction> &funct
                     input.insert(input.end(), part.begin(), part.end());
                     ranges[i - first] = {static_cast<cl_uint>(slice.offset), static_cast<cl_uint>(part.size()),
                                          static_cast<cl_uint>(slice.bytes.size()),
-                                         unsigned(!r->end) | (s.image.nonreturning_imports().empty() ? 0u : 2u)};
+                                         unsigned(!r->end) | (windows_user_subsystem(s.image.pe.subsystem) ||
+                                             !s.image.nonreturning_imports().empty() ? 2u : 0u)};
                 }
             if (compact_page) {
-                if (!s.predecoder.page_batch(*device, input, ranges, counts, lengths) && s.mode == GpuMode::On)
+                NoReturnCalls exits(s.image);
+                auto verify=[&](std::size_t i,std::span<const std::uint8_t> marks) {
+                    const auto start=functions[first+i].range->start;
+                    for (std::size_t at=0;at<marks.size();) {
+                        const auto length=marks[at]&15u;
+                        if (marks[at]&64u) {
+                            if (length<5 || length>marks.size()-at) return false;
+                            const auto ip=start+static_cast<std::uint32_t>(at);
+                            const auto dest=std::int64_t(ip)+length+xref::detail::signed32(slices[i].bytes.data()+at+length-4);
+                            if (dest>=0 && dest<s.image.pe.image_size && exits.stops(ip,static_cast<std::uint32_t>(dest))) return false;
+                        }
+                        at+=length ? length : 1;
+                    }
+                    return true;
+                };
+                if (!s.predecoder.page_batch(*device, input, ranges, counts, lengths,verify) && s.mode == GpuMode::On)
                     throw std::runtime_error("GPU function traversal failed");
             } else
                 s.hints(*device, input, hints);

@@ -124,9 +124,7 @@ bool TransferPaths::incoming(const Image &image,std::uint32_t &ip,bool &taken,Zy
     if (auto len=previous(ip)) {
         source=ip-len;
         if (intel_decoder().read(image.at(source,true),ins,ops) && ins.length==len &&
-            ins.meta.category!=ZYDIS_CATEGORY_UNCOND_BR && ins.meta.category!=ZYDIS_CATEGORY_RET &&
-            ins.meta.category!=ZYDIS_CATEGORY_SYSRET && !undefined_opcode(ins.mnemonic) &&
-            ins.mnemonic!=ZYDIS_MNEMONIC_INT3 && ins.mnemonic!=ZYDIS_MNEMONIC_HLT) ++count;
+            ins.meta.category!=ZYDIS_CATEGORY_UNCOND_BR && !terminal_instruction(ins,image.pe.subsystem)) ++count;
     }
     if (!predecessors(ip,[&](auto addr){if (!count++) {source=addr; taken=true;}})) out.complete=false;
     if (count>1) {
@@ -383,8 +381,8 @@ TransferTargets TransferPaths::resolve(const Image &image,FilePointers &slots,st
             }
             const auto m=ins.mnemonic;
             const auto cat=ins.meta.category;
-            if (fallthrough && (ip+ins.length!=at || cat==ZYDIS_CATEGORY_UNCOND_BR || cat==ZYDIS_CATEGORY_RET ||
-                cat==ZYDIS_CATEGORY_SYSRET || undefined_opcode(m) || m==ZYDIS_MNEMONIC_INT3 || m==ZYDIS_MNEMONIC_HLT)) return;
+            if (fallthrough && (ip+ins.length!=at || cat==ZYDIS_CATEGORY_UNCOND_BR ||
+                terminal_instruction(ins,image.pe.subsystem))) return;
             found=true;
             auto flags=required;
             if (flag_branch(ins)) {

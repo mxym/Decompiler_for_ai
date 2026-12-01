@@ -15,7 +15,7 @@ struct ControlStep {
     std::int64_t displacement=0;
 };
 
-ControlStep control_step(std::span<const std::uint8_t> bytes,bool closed) {
+ControlStep control_step(std::span<const std::uint8_t> bytes,bool closed,std::uint16_t subsystem) {
     if (bytes.size()>=15) {
         const auto window=bytes.first<15>();
         auto step=xref::common_step(window);
@@ -28,6 +28,7 @@ ControlStep control_step(std::span<const std::uint8_t> bytes,bool closed) {
     }
     ZydisDecodedInstruction ins;
     if (!intel_decoder().read(bytes,ins,nullptr)) return {};
+    if (windows_fastfail(ins,subsystem)) return {ins.length,xref::Trap};
     const auto cat=ins.meta.category;
     if (cat==ZYDIS_CATEGORY_RET || cat==ZYDIS_CATEGORY_SYSRET || cat==ZYDIS_CATEGORY_INTERRUPT ||
         cat==ZYDIS_CATEGORY_SYSTEM || cat==ZYDIS_CATEGORY_SYSCALL || undefined_opcode(ins.mnemonic)) return {};
@@ -40,6 +41,7 @@ ControlStep control_step(std::span<const std::uint8_t> bytes,bool closed) {
 }
 bool NoReturnCalls::candidate_tail(std::uint32_t entry,std::span<const std::uint8_t> code) const {
     for (auto n=code.size();n;--n) {
+        if (n>=2 && code[n-2]==0xcd && code[n-1]==0x29 && windows_user_subsystem(image.pe.subsystem)) return true;
         const auto after=std::int64_t(entry)+static_cast<std::int64_t>(n);
         auto closes=[&](std::int32_t disp,bool jump) {
             const auto dest=after+disp;
@@ -62,7 +64,7 @@ bool NoReturnCalls::candidate_tail(std::uint32_t entry,std::span<const std::uint
 NoReturnCalls::NoReturnCalls(const Image &input,bool whole_image) : image(input) {
     if (!whole_image) return;
     slots=&image.nonreturning_imports();
-    if (slots->empty()) return;
+    if (slots->empty() && !windows_user_subsystem(image.pe.subsystem)) return;
     pages.resize((std::uint64_t(image.pe.image_size)+65535)/65536);
     for (const auto &section : image.pe.sections) {
         if (!(section.characteristics & 0x20000000u)) continue;
@@ -73,6 +75,7 @@ NoReturnCalls::NoReturnCalls(const Image &input,bool whole_image) : image(input)
         }
         break;
     }
+    if (slots->empty()) return;
     // The global walk sees hundreds of thousands of ordinary functions. Mark
     // potential branch proofs in one pass over unwind rows in address order.
     auto rows=image.at(image.pe.exception.rva);
@@ -142,7 +145,7 @@ bool NoReturnCalls::thunk(std::uint32_t target) const {
 // overlap, undecodable instruction or fall-through out of the range defeats
 // the proof. The cheap tail check only selects candidates for this extra walk.
 bool NoReturnCalls::closed_wrapper(std::uint32_t entry) const {
-    if (!pages.empty() && !(entry&15)) {
+    if (!slots->empty() && !pages.empty() && !(entry&15)) {
         const auto &page=pages[entry>>16];
         if (!page || !page->possible_branching[(entry&65535)>>4]) return false;
     }
@@ -162,7 +165,7 @@ bool NoReturnCalls::closed_wrapper(std::uint32_t entry) const {
             if (starts[off]) break;
             if (!fuel || occupied[off]) return false;
             --fuel;
-            const auto step=control_step(code.subspan(off),true);
+            const auto step=control_step(code.subspan(off),true,image.pe.subsystem);
             if (!step.length || step.length>size-off) return false;
             starts.set(off);
             for (unsigned i=0;i<step.length;++i) {
@@ -170,6 +173,7 @@ bool NoReturnCalls::closed_wrapper(std::uint32_t entry) const {
                 occupied.set(off+i);
             }
             const auto after=off+step.length;
+            if (step.kind==xref::Trap) break;
             const bool call=step.kind==xref::Call, jump=step.kind==xref::Jump, cond=step.kind==xref::Conditional;
             if (call || jump || cond) {
                 if (step.relative) {
@@ -211,8 +215,9 @@ bool NoReturnCalls::wrapper(std::uint32_t entry, unsigned depth) const {
     };
     auto ip=entry;
     for (unsigned i=0; i<96 && !bytes.empty(); ++i) {
-        const auto step=control_step(bytes,false);
+        const auto step=control_step(bytes,false,image.pe.subsystem);
         if (!step.length) return false;
+        if (step.kind==xref::Trap) return fits(ip+step.length);
         if (step.kind==xref::Conditional) return closed_wrapper(entry);
         const bool jump=step.kind==xref::Jump, call=step.kind==xref::Call;
         const auto after=ip+step.length;
@@ -243,17 +248,25 @@ bool NoReturnCalls::wrapper(std::uint32_t entry, unsigned depth) const {
     return false;
 }
 
+bool NoReturnCalls::prove(std::uint32_t target) const {
+    if (slots->empty()) {
+        const auto bytes=code_at(target);
+        if (!has_fastfail_bytes(bytes.first(std::min<std::size_t>(bytes.size(),wrapper_extent)))) return false;
+    }
+    return thunk(target) || wrapper(target,3);
+}
+
 bool NoReturnCalls::cached(std::uint8_t &states, unsigned shift, std::uint32_t target) const {
     const auto prior = (states >> shift) & 3u;
     if (prior) return prior == 2;
-    const bool result = thunk(target) || wrapper(target, 3);
+    const bool result = prove(target);
     states |= static_cast<std::uint8_t>((1 + unsigned(result)) << shift);
     return result;
 }
 
 bool NoReturnCalls::stops(std::uint32_t ip, std::optional<std::uint32_t> direct) {
     if (!slots) slots=&image.nonreturning_imports();
-    if (slots->empty()) return false;
+    if (slots->empty() && (!direct || !windows_user_subsystem(image.pe.subsystem))) return false;
     if (!direct) return through_slot(ip,false);
     if (!pages.empty() && *direct < image.pe.image_size) {
         if ((*direct & 15) == 0) {
@@ -272,7 +285,7 @@ bool NoReturnCalls::stops(std::uint32_t ip, std::optional<std::uint32_t> direct)
     }
     const auto key=(*direct ^ (*direct >> 12))*2654435761u;
     auto &saved=recent[key>>24];
-    if (saved.target!=*direct) saved={*direct,thunk(*direct) || wrapper(*direct,3)};
+    if (saved.target!=*direct) saved={*direct,prove(*direct)};
     return saved.stops;
 }
 } // namespace dfa::native

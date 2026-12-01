@@ -75,9 +75,7 @@ DecodedStep decode_step(const Image &image, const ZydisDecoder &decoder, std::sp
         }
     }
     const auto unresolved = ins.raw.imm[0].is_relative ? Linear : call ? IndirectCall : jump ? IndirectJump : Linear;
-    const bool terminal = jump || category == ZYDIS_CATEGORY_RET || category == ZYDIS_CATEGORY_SYSRET ||
-                          undefined_opcode(ins.mnemonic) || ins.mnemonic == ZYDIS_MNEMONIC_INT3 ||
-                          ins.mnemonic == ZYDIS_MNEMONIC_HLT;
+    const bool terminal = jump || terminal_instruction(ins,image.pe.subsystem);
     return {ins.length, unresolved, terminal,slot,reg,frame,displacement,indexed};
 }
 } // namespace dfa::native::xref

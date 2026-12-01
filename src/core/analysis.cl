@@ -213,14 +213,13 @@ __kernel void decode_pages(__global const uchar *data, __global const uchar *for
     __global uchar *marks = scratch + r.offset;
     __global uint *pending = stack + r.offset;
     __global const uchar *base = data + r.offset;
-    uint at = 0, sp = 0, seen = 0;
+    uint at = 0, sp = 0, seen = 0, check_calls = 0;
     for (;;) {
         if (at >= r.size || (marks[at] & 16))
             return;
         if (!(marks[at] & 15)) {
             uchar step = descriptor(base + at, forms);
             uint n = step & 15, kind = step >> 4;
-            if (kind == 6 && (r.inferred & 2)) return;
             if (!n || n > r.size - at || seen == 4096)
                 return;
             for (uint j = 1; j < n; ++j) {
@@ -229,6 +228,10 @@ __kernel void decode_pages(__global const uchar *data, __global const uchar *for
                 marks[at + j] = 16;
             }
             marks[at] |= n;
+            if (kind == 6 && (r.inferred & 2)) {
+                marks[at] |= 64;
+                check_calls = 1u << 31;
+            }
             ++seen;
             uint after = at + n;
             if (kind >= 2) {
@@ -262,7 +265,7 @@ __kernel void decode_pages(__global const uchar *data, __global const uchar *for
             break;
         at = pending[--sp];
     }
-    counts[id] = seen;
+    counts[id] = seen | check_calls;
 }
 
 // High fan-in at a single destination uses cooperative lanes. A broad wave

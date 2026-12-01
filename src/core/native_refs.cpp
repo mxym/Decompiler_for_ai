@@ -293,7 +293,7 @@ std::uint32_t trace(const Image &image, EncodedIndex &index, std::vector<Bucket>
     struct DeferredSwitch { std::uint32_t ip; std::size_t site; std::uint32_t version=0; };
     std::vector<DeferredSwitch> deferred_switches;
     NoReturnCalls exit_calls(image,true);
-    const bool check_exits=!image.nonreturning_imports().empty();
+    const bool check_exits=windows_user_subsystem(image.pe.subsystem) || !image.nonreturning_imports().empty();
     std::vector<std::uint32_t> pending;
     std::size_t compact_at = 65536;
     Page *page = nullptr;

@@ -56,6 +56,27 @@ std::string float_branch_condition(const Image &image, std::uint32_t ip, ZydisMn
 inline bool undefined_opcode(ZydisMnemonic mnemonic) {
     return mnemonic == ZYDIS_MNEMONIC_UD0 || mnemonic == ZYDIS_MNEMONIC_UD1 || mnemonic == ZYDIS_MNEMONIC_UD2;
 }
+inline bool windows_user_subsystem(std::uint16_t subsystem) { return subsystem==2 || subsystem==3; }
+inline bool windows_fastfail(const ZydisDecodedInstruction &ins,std::uint16_t subsystem) {
+    // The x64 Windows GUI and console ABIs reserve INT 29h for __fastfail.
+    // Firmware and other PE environments can assign a different handler.
+    return ins.mnemonic==ZYDIS_MNEMONIC_INT && ins.raw.imm[0].size==8 && ins.raw.imm[0].value.u==0x29 &&
+           windows_user_subsystem(subsystem);
+}
+inline bool has_fastfail_bytes(std::span<const std::uint8_t> bytes) {
+    // A byte pair can select a candidate, never prove the instruction boundary.
+    for (auto it=bytes.begin();it!=bytes.end();) {
+        it=std::find(it,bytes.end(),std::uint8_t{0xcd});
+        if (it==bytes.end()) return false;
+        if (++it!=bytes.end() && *it==0x29) return true;
+    }
+    return false;
+}
+inline bool terminal_instruction(const ZydisDecodedInstruction &ins,std::uint16_t subsystem) {
+    return ins.meta.category==ZYDIS_CATEGORY_RET || ins.meta.category==ZYDIS_CATEGORY_SYSRET ||
+           ins.mnemonic==ZYDIS_MNEMONIC_INT3 || ins.mnemonic==ZYDIS_MNEMONIC_HLT ||
+           undefined_opcode(ins.mnemonic) || windows_fastfail(ins,subsystem);
+}
 inline bool win64_nonvolatile_gpr(ZydisRegister r) {
     return r==ZYDIS_REGISTER_RBX || r==ZYDIS_REGISTER_RBP || r==ZYDIS_REGISTER_RSI || r==ZYDIS_REGISTER_RDI ||
            (r>=ZYDIS_REGISTER_R12 && r<=ZYDIS_REGISTER_R15);

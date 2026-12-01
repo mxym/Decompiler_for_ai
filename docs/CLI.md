@@ -21,6 +21,8 @@
 
 会话中输入 `calls entry` 可直接查看被调用方。把行中的导出名或 `+0x…` 传给 `explain` 可打开目标，`asm @1` 可核对首行的调用指令。Windows CFG 分派槽显示 `CFG dispatch via rax`，实际被调用方取决于调用时 RAX 的值。
 
+Windows x64 图形和控制台 PE 中，`int 0x29` 表示 `__fastfail(ecx)`。函数视图和 xref 在该路径停止。若另一条分支到达后面的指令，那些指令仍会收录。用 `linear-asm` 可以按文件中的顺序查看终止点之后的字节。[Microsoft 对 __fastfail 的说明](https://learn.microsoft.com/zh-cn/cpp/intrinsics/fastfail?view=msvc-170)
+
 伪 C 用 `高:低` 拼接两个寄存器。`sdivrem` 和 `udivrem` 按指令位宽同时产生商和余数，除零或商溢出会触发处理器异常。`smulwide` 和 `umulwide` 给出双倍位宽的积，`umulhi` 只取高半。前缀 `s` 表示有符号，`u` 表示无符号。
 
 位运算中的 `rotl32(x, n)` 表示 32 位循环左移，`rotr` 表示循环右移。`fshl64(high, low, n)` 将拼接的两个 64 位值左移并取高半，`fshr64` 则右移并取低半。计数按结果位宽取模。
