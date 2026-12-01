@@ -99,7 +99,7 @@ public:
 // An overlapping decoding can hide a producer, but cannot invent a path.
 template<class Previous>
 std::optional<std::uint32_t> register_target(unsigned reg, std::uint32_t ip, const std::uint8_t *end,
-                                            const Image &image, FilePointers &slots, Previous previous) {
+                                            const Image &image, FilePointers &slots, Previous previous,std::uint32_t &producer) {
     for (unsigned n = 0; n < register_window; ++n) {
         const unsigned len = previous(ip);
         if (!len) break;
@@ -117,6 +117,7 @@ std::optional<std::uint32_t> register_target(unsigned reg, std::uint32_t ip, con
         if (len < 3 || (p[0] & 0xf8) != 0x48) break;
         const auto op = p[1], modrm = p[2];
         const unsigned r = ((modrm >> 3) & 7) | ((p[0] & 4) << 1);
+        producer=ip;
         if (len == 10 && (op & 0xf8) == 0xb8 && reg == ((op & 7u) | ((p[0] & 1u) << 3)))
             return image.from_va(load_word<std::uint64_t>(p + 2));
         if (len == 7 && (modrm & 0xc7) == 5 && reg == r && (op == 0x8d || op == 0x8b)) {

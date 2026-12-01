@@ -65,21 +65,24 @@ void ScratchMapping::reset() {
 }
 bool ScratchMapping::store(std::span<const std::uint8_t> data) {
     std::unique_ptr<std::FILE, decltype(&std::fclose)> file(open_scratch_file(), &std::fclose);
-    if (!file || data.empty() || std::fwrite(data.data(), 1, data.size(), file.get()) != data.size() ||
-        std::fflush(file.get())) return false;
+    return file && !data.empty() && std::fwrite(data.data(),1,data.size(),file.get())==data.size() &&
+           map_written(file.get(),data.size());
+}
+bool ScratchMapping::map_written(std::FILE *file,std::size_t size) {
+    if (!size || std::fflush(file)) return false;
 #ifdef _WIN32
-    auto handle = reinterpret_cast<HANDLE>(_get_osfhandle(_fileno(file.get())));
+    auto handle = reinterpret_cast<HANDLE>(_get_osfhandle(_fileno(file)));
     HANDLE mapping = CreateFileMappingW(handle, nullptr, PAGE_READONLY, 0, 0, nullptr);
     if (!mapping) return false;
     const auto *view = static_cast<const std::uint8_t *>(MapViewOfFile(mapping, FILE_MAP_READ, 0, 0, 0));
     CloseHandle(mapping);
     if (!view) return false;
 #else
-    auto *view = static_cast<std::uint8_t *>(mmap(nullptr, data.size(), PROT_READ, MAP_PRIVATE, fileno(file.get()), 0));
+    auto *view = static_cast<std::uint8_t *>(mmap(nullptr,size,PROT_READ,MAP_PRIVATE,fileno(file),0));
     if (view == MAP_FAILED) return false;
 #endif
     reset();
-    data_ = {view, data.size()};
+    data_ = {view,size};
     return true;
 }
 } // namespace dfa::native::xref

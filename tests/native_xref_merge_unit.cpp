@@ -134,10 +134,13 @@ bool check_xref_cache_batch() {
         {broken, 20, [](std::ostream &out) { out << "partial"; return false; }},
         {inserted, 31, [](std::ostream &out) { return bool(out << std::string(31, 'x')); }}
     }};
-    fs::create_directory(root / "writing");
-    save_cache_batch(files, keep);
-    if (std::any_of(files.begin(), files.end(), [](const auto &f) { return f.saved; }) || fs::exists(inserted)) return false;
-    fs::remove(root / "writing");
+    {
+        CacheLock lock(root);
+        if (!lock.held) return false;
+        save_cache_batch(files, keep);
+        if (std::any_of(files.begin(), files.end(), [](const auto &f) { return f.saved; }) || fs::exists(inserted)) return false;
+    }
+    fs::create_directory(root / "writing"); // orphan left by an older release
     save_cache_batch(files, keep);
     auto partial = broken;
     partial += ".tmp";

@@ -12,6 +12,20 @@ namespace dfa::native {
 std::filesystem::path environment_path(const wchar_t *name);
 #endif
 std::filesystem::path cache_root();
+class CacheLock {
+public:
+    explicit CacheLock(const std::filesystem::path &root);
+    ~CacheLock();
+    CacheLock(const CacheLock &) = delete;
+    CacheLock &operator=(const CacheLock &) = delete;
+    bool held = false;
+private:
+#ifdef _WIN32
+    void *handle_ = nullptr;
+#else
+    int fd_ = -1;
+#endif
+};
 enum class CacheStamp { Basic, Precise, FileIdentity };
 std::filesystem::path cache_path(const std::filesystem::path &input, std::size_t size, std::string_view purpose,
                                  CacheStamp stamp = CacheStamp::Basic, const MappedFile *source = nullptr);

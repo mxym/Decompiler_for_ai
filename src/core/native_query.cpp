@@ -10,6 +10,7 @@
 #include "native_local.hpp"
 #include "native_member.hpp"
 #include "native_refs.hpp"
+#include "native_xref_decode.hpp"
 #include "dfa/mapped_file.hpp"
 #include <algorithm>
 #include <charconv>
@@ -256,11 +257,7 @@ std::string memory_access(const native::Image &image,std::uint32_t ip,std::uint3
     for (unsigned i=0;i<ins.operand_count_visible;++i) {
         const auto &v=ops[i];
         if (v.type!=ZYDIS_OPERAND_TYPE_MEMORY || v.mem.type!=ZYDIS_MEMOP_TYPE_MEM ||
-            (v.mem.base!=ZYDIS_REGISTER_RIP && v.mem.base!=ZYDIS_REGISTER_EIP) ||
-            v.mem.segment==ZYDIS_REGISTER_FS || v.mem.segment==ZYDIS_REGISTER_GS) continue;
-        ZyanU64 address;
-        if (!ZYAN_SUCCESS(ZydisCalcAbsoluteAddress(&ins,&v,image.pe.image_base+ip,&address)) ||
-            image.from_va(address)!=target) continue;
+            native::xref::static_address(image,ip,ins,v)!=target) continue;
         // A register bit index is signed and can select a different word on
         // either side of the encoded address. Only the base is a direct xref.
         if ((ins.mnemonic==ZYDIS_MNEMONIC_BT || ins.mnemonic==ZYDIS_MNEMONIC_BTS ||
@@ -279,10 +276,40 @@ std::string memory_access(const native::Image &image,std::uint32_t ip,std::uint3
     return {};
 }
 
+NativeAnswer reference_query(const native::Image &image, native::ReferenceIndex &index,
+                             const std::filesystem::path &cache, const NativeRequest &request) {
+    const auto address=request.location;
+    if (address=="entry" && !image.pe.entry_rva) return selection_error("image header declares no entry point");
+    const bool wide=address.starts_with("wstr:");
+    const bool string_hit=wide || address.starts_with("str:");
+    const auto rva=string_hit ? image.resolve("off:"+std::string(address.substr(wide ? 5 : 4))) : image.resolve(address);
+    if (!rva) return selection_error("invalid xref address (entry, hex RVA, dec:DECIMAL_RVA, va:HEX or off:HEX)");
+    const auto limit=request.limit, skip=request.skip;
+    const bool describe_memory=request.describe_memory;
+    if (string_hit) return index.string_uses(image,cache,*rva,wide,limit,skip);
+    auto result = index.find(image, cache, *rva, limit, skip);
+    if (std::any_of(result.lines.begin(),result.lines.end(),[](const auto &l){ return l.text == "memory"; }) &&
+        (describe_memory || !image.import_slot_name(*rva).empty())) {
+        ZydisDecodedInstruction ins;
+        ZydisDecodedOperand operands[ZYDIS_MAX_OPERAND_COUNT_VISIBLE];
+        for (auto &line : result.lines) {
+            if (line.text != "memory" || !native::intel_decoder().read(image.at(line.rva,true),ins,operands) ||
+                !ins.operand_count_visible) continue;
+            auto name = native::import_target(image,line.rva,ins,operands[0]);
+            if (!name.empty()) line.text = (ins.mnemonic == ZYDIS_MNEMONIC_CALL ? "call " : "jmp ") + name;
+            else if (describe_memory) {
+                auto action=memory_access(image,line.rva,*rva,ins,operands);
+                if (!action.empty()) line.text=std::move(action);
+            }
+        }
+    }
+    return result;
+}
+
 NativeAnswer query_image(const native::Image &image, const std::filesystem::path &path, NativeMode mode,
                          std::string_view location, std::uint32_t limit, std::string_view from, std::uint32_t skip,
-                         native::ReferenceIndex &index, const std::filesystem::path &cache, native::RecentFunction *recent,
-                         std::optional<native::FlowSession> &flow, GpuMode gpu,bool describe_memory,
+                         native::RecentFunction *recent,
+                         std::optional<native::FlowSession> &flow, GpuMode gpu,
                          std::uint32_t &handler,native::ExceptionCache &exceptions) {
     NativeAnswer answer;
     if (mode == NativeMode::LinearAssembly) return linear_assembly(image, location, limit);
@@ -300,15 +327,8 @@ NativeAnswer query_image(const native::Image &image, const std::filesystem::path
         answer.error = "image header declares no entry point";
         return answer;
     }
-    const bool wide = address.starts_with("wstr:");
-    const bool string_hit = mode == NativeMode::References && (wide || address.starts_with("str:"));
-    const auto rva = string_hit ? image.resolve("off:" + std::string(address.substr(wide ? 5 : 4))) : image.resolve(address);
-    if (!rva) {
-        answer.error = mode == NativeMode::References
-            ? "invalid xref address (entry, hex RVA, dec:DECIMAL_RVA, va:HEX or off:HEX)"
-            : "invalid or unmapped address (entry, hex RVA, va:HEX or off:HEX)";
-        return answer;
-    }
+    const auto rva=image.resolve(address);
+    if (!rva) return selection_error("invalid or unmapped address (entry, hex RVA, va:HEX or off:HEX)");
     if (mode==NativeMode::Handlers) {
         if (image.at(*rva,true).empty()) return selection_error("address has no executable file bytes");
         if (auto fn=image.runtime_piece(*rva)) return exceptions.get(image,*fn).page(limit,skip);
@@ -364,26 +384,6 @@ NativeAnswer query_image(const native::Image &image, const std::filesystem::path
             return local;
         }
         return proved;
-    }
-    if (mode == NativeMode::References) {
-        if (string_hit) return index.string_uses(image,cache,*rva,wide,limit,skip);
-        auto result = index.find(image, cache, *rva, limit, skip);
-        if (std::any_of(result.lines.begin(),result.lines.end(),[](const auto &l){ return l.text == "memory"; }) &&
-            (describe_memory || !image.import_slot_name(*rva).empty())) {
-            ZydisDecodedInstruction ins;
-            ZydisDecodedOperand operands[ZYDIS_MAX_OPERAND_COUNT_VISIBLE];
-            for (auto &line : result.lines) {
-                if (line.text != "memory" || !native::intel_decoder().read(image.at(line.rva,true),ins,operands) ||
-                    !ins.operand_count_visible) continue;
-                auto name = native::import_target(image,line.rva,ins,operands[0]);
-                if (!name.empty()) line.text = (ins.mnemonic == ZYDIS_MNEMONIC_CALL ? "call " : "jmp ") + name;
-                else if (describe_memory) {
-                    auto action=memory_access(image,line.rva,*rva,ins,operands);
-                    if (!action.empty()) line.text=std::move(action);
-                }
-            }
-        }
-        return result;
     }
     if (mode == NativeMode::Assembly) {
         const auto bytes = image.at(*rva, true);
@@ -475,6 +475,7 @@ NativeAnswer visit_native_session(const std::filesystem::path &path, std::option
         std::array<std::optional<native::RecentFunction>,2> recent;
         std::size_t active = 0;
         std::optional<std::filesystem::path> cache;
+        std::mutex reference_mutex;
         // Stored members are views of the archive. An inflated member has its
         // own materialized file and a CRC-qualified archive cache key.
         const auto *cache_source = selected == path ? mapping : nullptr;
@@ -608,11 +609,17 @@ NativeAnswer visit_native_session(const std::filesystem::path &path, std::option
                 annotate(result,handler);
                 return result;
             }
-            if (request.mode == NativeMode::References && !cache) {
-                const auto purpose = member ? "refs-v11-landing:zip:" + std::to_string(*member) + ":" + std::to_string(crc) : std::string("refs-v11-landing");
-                std::error_code ec;
-                const auto size = cache_source ? cache_source->size() : member ? std::filesystem::file_size(path, ec) : bytes.size();
-                cache = ec ? std::filesystem::path{} : native::cache_path(path, size, purpose, native::CacheStamp::FileIdentity, cache_source);
+            if (request.mode == NativeMode::References) {
+                std::lock_guard lock(reference_mutex);
+                if (!cache) {
+                    const auto purpose=member ? "refs-v13-dispatch:zip:"+std::to_string(*member)+":"+std::to_string(crc) : std::string("refs-v13-dispatch");
+                    std::error_code ec;
+                    const auto size=cache_source ? cache_source->size() : member ? std::filesystem::file_size(path,ec) : bytes.size();
+                    cache=ec ? std::filesystem::path{} : native::cache_path(path,size,purpose,native::CacheStamp::FileIdentity,cache_source);
+                }
+                auto result=reference_query(image,index,*cache,request);
+                annotate(result);
+                return result;
             }
             native::RecentFunction *function = nullptr;
             if (mode == NativeMode::Session && (request.mode == NativeMode::Explain ||
@@ -628,11 +635,10 @@ NativeAnswer visit_native_session(const std::filesystem::path &path, std::option
                     function = &*recent[active];
                 }
             }
-            const std::filesystem::path empty;
             const bool evidence=request.mode==NativeMode::Branch || request.mode==NativeMode::Origin;
             std::uint32_t handler=0;
             auto result = query_image(image, selected, request.mode, request.location, evidence ? UINT32_MAX : request.limit,
-                                      request.from,request.skip,index,cache ? *cache : empty,function,flow,gpu,request.describe_memory,handler,exceptions);
+                                      request.from,request.skip,function,flow,gpu,handler,exceptions);
             if (evidence) {
                 const auto total=result.lines.size();
                 const auto first=std::min<std::size_t>(request.skip,total);

@@ -11,6 +11,7 @@ extern "C" {
 
 namespace dfa::native {
 struct Image;
+bool direct_call_preserves(const Image &image,std::uint32_t ip,const ZydisDecodedInstruction &call,ZydisRegister reg);
 inline bool frame_slot(const ZydisDecodedOperand &op,unsigned address_width) {
     return address_width==64 && op.type==ZYDIS_OPERAND_TYPE_MEMORY && op.mem.type==ZYDIS_MEMOP_TYPE_MEM &&
            (op.mem.base==ZYDIS_REGISTER_RSP || op.mem.base==ZYDIS_REGISTER_RBP) &&

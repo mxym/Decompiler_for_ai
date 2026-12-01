@@ -134,7 +134,7 @@ bool call_to_next(const ZydisDecodedInstruction &ins) {
            ins.operand_width==64 && ins.raw.imm[0].is_relative && ins.raw.imm[0].value.s==0;
 }
 enum class CallEffect { Preserved, Convention, Unproved };
-CallEffect call_effect(const Decoder &,const Image &,std::uint32_t,const Instruction &,ZydisRegister);
+CallEffect call_effect(const Decoder &,const Image &,std::uint32_t,const ZydisDecodedInstruction &,ZydisRegister);
 
 struct StackHistory {
     struct Write {
@@ -161,7 +161,7 @@ struct StackHistory {
                     frame.sp-=8;
                     w={frame.sp,8,-1};
                 } else if (allow_abi && op.ins.meta.branch_type==ZYDIS_BRANCH_TYPE_NEAR && frame.entry_coordinates &&
-                           call_effect(decoder,image,path[i],op,ZYDIS_REGISTER_RBP)!=CallEffect::Unproved) {
+                           call_effect(decoder,image,path[i],op.ins,ZYDIS_REGISTER_RBP)!=CallEffect::Unproved) {
                     // A returning Win64 call preserves the frame coordinates.
                     // The callee may still have written any incoming stack value.
                     frame.assumes_call_frame=true;
@@ -305,13 +305,13 @@ bool restores_input(const Decoder &decoder,const Image &image,std::span<const st
     return src.type==ZYDIS_OPERAND_TYPE_REGISTER && src.reg.value==root;
 }
 
-CallEffect call_effect(const Decoder &decoder,const Image &image,std::uint32_t ip,const Instruction &call,
+CallEffect call_effect(const Decoder &decoder,const Image &image,std::uint32_t ip,const ZydisDecodedInstruction &call,
                        ZydisRegister root) {
     const bool saved=win64_nonvolatile_gpr(root);
     const auto fallback=saved ? CallEffect::Convention : CallEffect::Unproved;
-    if (opaque(call.ins) || root==ZYDIS_REGISTER_RSP) return CallEffect::Unproved;
-    if (!call.ins.raw.imm[0].is_relative) return fallback;
-    const auto target=std::int64_t(ip)+call.ins.length+call.ins.raw.imm[0].value.s;
+    if (opaque(call) || root==ZYDIS_REGISTER_RSP) return CallEffect::Unproved;
+    if (!call.raw.imm[0].is_relative) return fallback;
+    const auto target=std::int64_t(ip)+call.length+call.raw.imm[0].value.s;
     if (target<0 || target>=image.pe.image_size) return fallback;
     const auto start=static_cast<std::uint32_t>(target);
     const auto fn=image.function_range(start);
@@ -430,6 +430,10 @@ void select_sources(NativeAnswer &out,const Decoder &decoder,const Image &image,
     }
 }
 } // namespace
+bool direct_call_preserves(const Image &image,std::uint32_t ip,const ZydisDecodedInstruction &call,ZydisRegister reg) {
+    static const Decoder decoder;
+    return call_effect(decoder,image,ip,call,reg)==CallEffect::Preserved;
+}
 
 LoopEffect loop_register_effect(const Image &image,std::span<const std::uint32_t> path,std::string_view reg) {
     static const Decoder decoder;
@@ -441,7 +445,7 @@ LoopEffect loop_register_effect(const Image &image,std::span<const std::uint32_t
         Instruction op;
         if (!decoder.read(image,ip,op) || opaque(op.ins)) return {};
         if (op.ins.meta.category==ZYDIS_CATEGORY_CALL) {
-            if (!call_to_next(op.ins) && call_effect(decoder,image,ip,op,root)!=CallEffect::Preserved) return {};
+            if (!call_to_next(op.ins) && call_effect(decoder,image,ip,op.ins,root)!=CallEffect::Preserved) return {};
             continue;
         }
         for (unsigned i=0;i<op.ins.operand_count;++i) {
@@ -583,7 +587,7 @@ NativeAnswer local_query(const Image &image, NativeMode mode, std::uint32_t begi
                 else evidence(previous,decoder.format(item,image.pe.image_base+previous)+" (push return address)");
                 return out;
             }
-            const auto effect=call_effect(decoder,image,previous,item,parent);
+            const auto effect=call_effect(decoder,image,previous,item.ins,parent);
             if (effect==CallEffect::Convention) {
                 if (origin) origin->assumes_callee_save=true;
                 note_callee_save(out);

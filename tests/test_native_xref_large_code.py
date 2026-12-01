@@ -94,9 +94,38 @@ def check(exe, sample, make, cache):
     print(f"PASS {sample.name}: {instructions} instructions, {edges} refs, {idx.stat().st_size} index bytes", flush=True)
 
 
+def indirect_after_spill(exe, root):
+    base, n = 0x1000, 1 << 20
+    join = base + 15 + 2*n + 7
+    first, second = join + 3, join + 4
+    size = second - base + 1
+    sample = root / "indirect-spill.exe"
+    body = bytes.fromhex("48 8d 05") + struct.pack("<i", first - (base+7))
+    body += bytes.fromhex("85 c9 0f 84") + struct.pack("<i", join - (base+15))
+    body += b"\x75\x00"*n + bytes.fromhex("48 8d 05") + struct.pack("<i", second - join)
+    sample.write_bytes(header(base,size,base) + body + bytes.fromhex("ff d0 c3 c3 c3") + bytes((-size)%512))
+    cache = root / "indirect-cache"
+    def rows(**extra):
+        proc = subprocess.check_output([exe, sample, "--xref=-"], input=f"{first:x}\n{second:x}\n".encode(),
+                                       env=dict(os.environ, DFA_CACHE=str(cache), **extra), timeout=90)
+        return [json.loads(row) for row in proc.splitlines()]
+    if os.name == "nt":
+        missing = str(root / "absent-predecessor-dir")
+        partial = rows(TMP=missing,TEMP=missing)
+        for row, ip in zip(partial,(base,join-7)):
+            assert {"rva":ip,"text":"address"} in row["lines"] and "predecessor I/O failed" in row["scope"], row
+        assert not list(cache.rglob("*.qix"))
+    actual = rows()
+    for row, ip in zip(actual,(base,join-7)):
+        assert row["lines"] == [{"rva":ip,"text":"address"},{"rva":join,"text":"indirect-call"}], row
+    assert actual == rows() and list(cache.rglob("*.qix"))
+    print("PASS spilled predecessors, known edges and cache recovery", flush=True)
+
+
 if __name__ == "__main__":
     binary = Path(sys.argv[1]).resolve()
     with tempfile.TemporaryDirectory() as folder:
         root = Path(folder)
         for make in (linear, fragmented, spill):
             check(binary, root / (make.__name__ + ".exe"), make, root / (make.__name__ + "-cache"))
+        indirect_after_spill(binary,root)

@@ -7,9 +7,9 @@
 
 namespace dfa::native { struct Image; struct CacheWrite; }
 namespace dfa::native::xref {
-enum Stop : std::uint32_t { Complete, BitmapIO = 4, EdgeIO };
+enum Stop : std::uint32_t { Complete, BitmapIO = 4, EdgeIO, PredecessorIO };
 enum Issue : std::uint32_t {
-    BadEntry = 1, BadPdata = 2, BadExports = 4, BadTls = 8, BadGuard = 16, UnmappedFlow = 32
+    BadEntry = 1, BadPdata = 2, BadExports = 4, BadTls = 8, BadGuard = 16, UnmappedFlow = 32, BadRelocations = 64
 };
 struct Stats {
     std::uint32_t instructions = 0, stops = 0;

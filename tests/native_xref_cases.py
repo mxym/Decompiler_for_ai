@@ -59,7 +59,7 @@ def check_xref_cases(exe, tmp, image):
         ("wrong-reg", b"\x48\x8d\x05", bytes.fromhex("ff d1"), "indirect-call", False),
         ("partial-write", b"\x48\x8d\x05", bytes.fromhex("b0 01 ff d0"), "indirect-call", False),
         ("call-clobber", b"\x48\x8d\x05", bytes.fromhex("e8 64 00 00 00 ff d0"), "indirect-call", False),
-        ("cutoff", b"\x48\x8d\x05", b"\x90" * 7 + bytes.fromhex("ff d0"), "indirect-call", False),
+        ("seven-nops", b"\x48\x8d\x05", b"\x90" * 7 + bytes.fromhex("ff d0"), "indirect-call", True),
     ]:
         data = fresh()
         pointed = 0x2020 if name == "load" else 0x1030
@@ -131,7 +131,7 @@ def check_xref_cases(exe, tmp, image):
         code(data, 0x1080, b"\xc3")
         row, = query(data, f"join-{first}", "1080")
         assert row["lines"] == [line(0x1037, "address"), line(0x1041, "indirect-call")], row
-        assert row["coverage"] == "reachable_only" and "unresolved" not in row["scope"]
+        assert row["coverage"] == "partial" and "unresolved calls=1" in row["scope"], row
 
     # The unresolved call in the first walk can be more than 18 bytes past
     # the join. The later .pdata walk provides a real pointer on this path.
@@ -144,6 +144,125 @@ def check_xref_cases(exe, tmp, image):
     code(data, 0x1080, b"\xc3")
     row, = query(data, "long-join", "1080")
     assert row["lines"] == [line(0x1035, "address"), line(0x1060, "indirect-call")], row
+
+    # Indirect dispatch through a register or stack slot, with two reaching
+    # definitions. Keep every proven target and flag an unknown incoming arm.
+    for stack in (False, True):
+        for unknown in (False, True):
+            data = fresh()
+            body = bytearray()
+            def append(raw):
+                body.extend(bytes.fromhex(raw))
+            def lea(target):
+                body.extend(relative(b"\x48\x8d\x05", 0x1000 + len(body), target))
+            append("85 c9 74 00")
+            lea(0x1080)
+            if stack: append("48 89 44 24 20")
+            append("eb 00")
+            skip = len(body) - 1
+            body[3] = len(body) - 4
+            if unknown: append("48 89 d0")
+            else: lea(0x10a0)
+            if stack: append("48 89 44 24 20")
+            body[skip] = len(body) - skip - 1
+            site = 0x1000 + len(body)
+            append("ff 54 24 20 c3" if stack else "ff d0 c3")
+            code(data, 0x1000, body)
+            for target in (0x1080, 0x10a0): code(data, target, b"\xc3")
+            a, b = query(data, f"dispatch-{stack}-{unknown}", "1080", "10a0")
+            edge = line(site, "indirect-call")
+            assert edge in a["lines"] and (edge in b["lines"]) != unknown, (a, b)
+            assert ("unresolved calls=1" in a["scope"]) == unknown, a
+
+    # Shared flags can exclude one CMOV arm. An intervening TEST makes
+    # the two decisions independent. Two complementary CMOVs overwrite RAX.
+    for label, ops, expected in (
+        ("fallthrough-nz", "74 06 48 0f 44 c2", [True, False]),
+        ("fallthrough-z", "75 06 48 0f 44 c2", [False, True]),
+        ("new-flags", "74 09 45 85 c0 48 0f 44 c2", [True, True]),
+        ("opposites", "48 0f 44 c2 48 0f 45 c2", [False, True]),
+    ):
+        data = fresh()
+        prefix = relative(b"\x48\x8d\x05", 0x1000, 0x1080) + relative(b"\x48\x8d\x15", 0x1007, 0x10a0)
+        prefix += bytes.fromhex("85 c9 " + ops)
+        code(data, 0x1000, prefix + bytes.fromhex("ff d0 c3"))
+        for target in (0x1080, 0x10a0): code(data, target, b"\xc3")
+        answers = query(data, label, "1080", "10a0")
+        assert [line(0x1000 + len(prefix), "indirect-call") in a["lines"] for a in answers] == expected, answers
+
+    # A callee may preserve the selected pointer or overwrite it even when
+    # the register would normally be callee-saved. Inspect the actual body.
+    for preserved in (True, False):
+        data = fresh()
+        code(data, 0x1000, relative(bytes.fromhex("4c 8d 25"), 0x1000, 0x1080) +
+             relative(b"\xe8", 0x1007, 0x10a0) + bytes.fromhex("41 ff d4 c3"))
+        code(data, 0x1080, b"\xc3")
+        code(data, 0x10a0, bytes.fromhex("31 c0 c3" if preserved else "45 31 e4 c3"))
+        row, = query(data, f"callee-preserve-{preserved}", "1080")
+        assert (line(0x100c, "indirect-call") in row["lines"]) == preserved, row
+
+    # The zero arm defines RDX but a subsequent CMOVNZ can use only the
+    # nonzero arm's definition until another instruction replaces the flags.
+    for independent in (True, False):
+        data = fresh()
+        body = relative(bytes.fromhex("48 8d 05"), 0x1000, 0x1080) + bytes.fromhex("85 c9 74 09")
+        body += relative(bytes.fromhex("48 8d 15"), 0x100b, 0x10c0) + bytes.fromhex("eb 07")
+        body += relative(bytes.fromhex("48 8d 15"), 0x1014, 0x10a0)
+        if independent: body += bytes.fromhex("45 85 c0")
+        body += bytes.fromhex("48 0f 45 c2")
+        code(data, 0x1000, body + bytes.fromhex("ff d0 c3"))
+        for target in (0x1080, 0x10a0, 0x10c0): code(data, target, b"\xc3")
+        answers = query(data, f"joined-flags-{independent}", "1080", "10a0", "10c0")
+        edge = line(0x1000 + len(body), "indirect-call")
+        assert [edge in a["lines"] for a in answers] == [True, independent, True], answers
+
+    # GCC loads the selected callback before its tail jump. MSVC can jump
+    # directly through a slot on the taken edge of the unsigned check.
+    for variant in ("gcc","msvc","call","wide-index","signed","wrong-compare","writable","bad-slot","extra-entry"):
+        data = fresh()
+        struct.pack_into("<QQ",data,0x420,base+0x1080,0 if variant=="bad-slot" else base+0x10a0)
+        if variant=="writable":
+            struct.pack_into("<I",data,0x98+240+40+36,0xc0000040)
+        if variant in ("msvc","call"):
+            body = bytes.fromhex("83 f9 02 72 01 c3 89 c8")
+            body += relative(bytes.fromhex("4c 8d 05"),0x1008,0x2020) + bytes.fromhex("89 d1")
+            site = 0x1000+len(body)
+            body += bytes.fromhex("41 ff 14 c0 c3" if variant=="call" else "41 ff 24 c0")
+        else:
+            body = bytes.fromhex("83 fa 01" if variant=="wrong-compare" else "83 f9 01")
+            body += bytes.fromhex("7f 11" if variant=="signed" else "77 11")
+            body += bytes.fromhex("90 90" if variant=="wide-index" else "89 c9")
+            body += relative(bytes.fromhex("48 8d 05"),0x1007,0x2020) + bytes.fromhex("48 8b 04 c8 89 d1")
+            site = 0x1000+len(body)
+            body += bytes.fromhex("ff e0 c3")
+        code(data,0x1000,body)
+        if variant=="extra-entry":
+            directories(data,3,0x2060,12)
+            struct.pack_into("<III",data,0x460,0x1005,0x1016,0)
+        for target in (0x1080,0x10a0): code(data,target,b"\xc3")
+        a,b = query(data,"pointer-table-"+variant,"1080","10a0")
+        valid = variant in ("gcc","msvc","call","bad-slot","extra-entry")
+        edge = line(site,"indirect-call" if variant=="call" else "indirect-jump")
+        assert (edge in a["lines"])==valid and (edge in b["lines"])==(valid and variant!="bad-slot"), (variant,a,b)
+        assert ("unresolved" in a["scope"])==(variant not in ("gcc","msvc","call")), (variant,a)
+
+    # Code fixups distinguish absolute address literals from ordinary numeric
+    # constants. A moffs load/store is a memory use even with a DIR64 fixup.
+    data = fresh()
+    value = struct.pack("<Q", base + 0x2040)
+    code(data, 0x1000, b"\x48\xb8"+value+b"\x48\xa1"+value+b"\x48\xa3"+value+b"\x48\xba"+value+b"\xc3")
+    directories(data, 5, 0x2080, 16)
+    struct.pack_into("<II4H", data, 0x480, 0x1000, 16, 0xa002, 0xa00c, 0xa016, 0)
+    absolute, = query(data, "absolute-fields", "2040")
+    assert absolute["lines"] == [line(0x1000,"address"), line(0x100a,"memory"), line(0x1014,"memory")], absolute
+
+    # Acknowledging a background query preserves the foreground answer.
+    commands = "asm entry 1\nxref 2040 1 &\nxref 2040 &\nasm @1 1\nwait\nnext\nwait\n"
+    pages = subprocess.check_output([exe, root / "absolute-fields.exe", "--session"], env=env,
+                                    input=commands.encode(), timeout=20).splitlines()
+    asm, ack, busy, same, first, second, empty = map(json.loads, pages)
+    assert ack == {"pending":"xref"} and "error" in busy and "error" in empty
+    assert asm == same and first["lines"][0]["rva"] == 0x1000 and second["lines"][0]["rva"] == 0x100a
 
     # Fixed-stride blocks reconstructed from disk must distinguish hits from
     # addresses between two targets and fall back for an outlier in the middle.

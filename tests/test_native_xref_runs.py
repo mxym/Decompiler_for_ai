@@ -289,8 +289,15 @@ def above_disk_quota(exe, root):
     # A busy publisher can release its lock while this session still holds
     # the full index. The next request can then save its directory and region.
     busy_cache = root / "busy-cache"
-    lock = busy_cache / "dfa-xrefs-v1" / "writing"
-    lock.mkdir(parents=True)
+    root_lock = busy_cache / "dfa-xrefs-v1"
+    root_lock.mkdir(parents=True)
+    lock = (root_lock / "writer.lock").open("w+b")
+    if os.name == "nt":
+        import msvcrt
+        msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
+    else:
+        import fcntl
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
     with subprocess.Popen([exe, sample, "--session"], env=dict(os.environ, DFA_CACHE=str(busy_cache)),
                           stdin=subprocess.PIPE, stdout=subprocess.PIPE) as proc:
         query = f"xref {address(nearby):x} 1\n".encode()
@@ -300,7 +307,7 @@ def above_disk_quota(exe, root):
             assert xref_page(proc.stdout.readline()) == same
             if attempt == 0:
                 assert not list(busy_cache.rglob("*.qix"))
-                lock.rmdir()
+                lock.close()
         published = list(busy_cache.rglob("*.qix"))
         assert len(published) == 2
         active_dir, = [p for p in published if p.read_bytes()[:8] == b"DFAXDIR2"]
@@ -455,7 +462,8 @@ def register_retries(exe, root):
         out.write(struct.pack("<III", last - 7, last + 3, 0))
     row, = session(exe, sample, root / "register-cache", [f"xref {target:x} 4"])
     assert row["lines"] == [{"rva": last - 7, "text": "address"}, {"rva": last, "text": "indirect-call"}], row
-    assert f"unresolved calls={n-1}" in row["scope"], row
+    # The final call also admits its original unknown value at a second entry.
+    assert f"unresolved calls={n}" in row["scope"], row
     print(f"PASS predecessor recovery across {n} code pages", flush=True)
 
 

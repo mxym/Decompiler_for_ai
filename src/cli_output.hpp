@@ -5,6 +5,7 @@
 #include <array>
 #include <charconv>
 #include <cstdio>
+#include <future>
 #include <iomanip>
 #include <iostream>
 #include <limits>
@@ -299,6 +300,8 @@ inline dfa::NativeAnswer read_native_addresses(const dfa::SessionLookup &lookup,
     std::string prior_scope;
     SessionAddresses previous;
     std::optional<SessionPage> page;
+    std::optional<SessionPage> background;
+    std::future<dfa::NativeAnswer> pending;
     // A full address list or a literal search term still has a bounded input size.
     char row[65537];
     while (std::cout) {
@@ -310,8 +313,21 @@ inline dfa::NativeAnswer read_native_addresses(const dfa::SessionLookup &lookup,
                 --size;
             request.location = std::string_view(row, size);
             std::string location, origin;
+            bool submit=false, collect=false;
             if (mode == dfa::NativeMode::Session) {
-                if (request.location == "next") {
+                auto command=request.location;
+                const auto last=command.find_last_not_of(" \t");
+                if (last!=command.npos) command=command.substr(0,last+1);
+                submit=(command.starts_with("xref ") || command.starts_with("xref\t")) &&
+                    command.size()>1 && command.back()=='&' && (command[last-1]==' ' || command[last-1]=='\t');
+                if (submit) request.location=command.substr(0,last);
+                if (command=="wait") {
+                    if (!pending.valid()) result.error="no pending xref";
+                    else {
+                        request={background->mode,background->address,background->limit,background->skip,{},compact};
+                        collect=true;
+                    }
+                } else if (request.location == "next") {
                     if (page) request = {page->mode, page->address, page->limit, page->skip, page->from, compact};
                     else result.error = "no next page";
                 } else if (!parse_session_row(request.location, request)) {
@@ -324,8 +340,26 @@ inline dfa::NativeAnswer read_native_addresses(const dfa::SessionLookup &lookup,
                         result.error=previous.expand(request.from,dfa::NativeMode::Assembly,origin,request.from);
                 }
             }
+            if (submit && result.error.empty()) {
+                if (pending.valid()) result.error="an xref is already pending";
+                else {
+                    background=SessionPage{request.mode,std::string(request.location),{},request.limit,request.skip};
+                    try {
+                        pending=std::async(std::launch::async,[&lookup,job=*background,compact] {
+                            return lookup({job.mode,job.address,job.limit,job.skip,{},compact});
+                        });
+                        std::cout<<"{\"pending\":\"xref\"}\n"<<std::flush;
+                        continue;
+                    } catch (const std::system_error &e) {
+                        result.error=e.what();
+                    }
+                }
+            }
             if (result.error.empty()) {
-                result = lookup(request);
+                if (collect) {
+                    try { result=pending.get(); }
+                    catch (const std::exception &e) { result.error=e.what(); }
+                } else result=lookup(request);
                 if (mode == dfa::NativeMode::Session && result.error.empty())
                     page = SessionPage::after(request, result);
             }

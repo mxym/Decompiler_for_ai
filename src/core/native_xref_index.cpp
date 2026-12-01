@@ -35,6 +35,7 @@ void describe(NativeAnswer &result, const Stats &s) {
     if (s.stops) result.scope += "; decode stops=" + std::to_string(s.stops);
     if (s.stop == BitmapIO) result.scope += "; partial: temporary bitmap I/O failed";
     if (s.stop == EdgeIO) result.scope += "; partial: temporary reference I/O failed";
+    if (s.stop == PredecessorIO) result.scope += "; indirect targets partial: temporary predecessor I/O failed";
     if (s.rows < s.table_rows && s.stop == Complete)
         result.scope += "; partial: truncated .pdata";
     if (s.issues & BadEntry) result.scope += "; invalid entry";
@@ -43,6 +44,7 @@ void describe(NativeAnswer &result, const Stats &s) {
     if (s.issues & BadTls) result.scope += "; incomplete TLS";
     if (s.issues & BadGuard) result.scope += "; incomplete CFG";
     if (s.issues & UnmappedFlow) result.scope += "; unmapped control flow";
+    if (s.issues & BadRelocations) result.scope += "; incomplete code relocations";
 }
 
 // Each block can be read on its own. Within a bucket the target delta is at
@@ -545,7 +547,7 @@ unsigned unpack_offsets(std::uint32_t format, std::uint32_t first, std::uint32_t
 
 Stats read_stats(const std::uint8_t *p) {
     const auto stop = read32(p + 16);
-    if (stop != Complete && stop != BitmapIO && stop != EdgeIO) throw BadIndex{};
+    if (stop != Complete && stop != BitmapIO && stop != EdgeIO && stop != PredecessorIO) throw BadIndex{};
     return {read32(p + 8), read32(p + 12), read32(p + 20), read32(p + 24), read32(p + 28),
             static_cast<Stop>(stop), read32(p + 36), read32(p + 40), read32(p + 44),
             read32(p + 48), read32(p + 52), read32(p + 56)};

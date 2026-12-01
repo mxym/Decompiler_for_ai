@@ -15,7 +15,10 @@
 #include <winioctl.h>
 #include <cstddef>
 #else
+#include <fcntl.h>
+#include <sys/file.h>
 #include <sys/stat.h>
+#include <unistd.h>
 #ifdef __linux__
 #include <time.h>
 #endif
@@ -206,26 +209,40 @@ bool visit_cache_files(const std::filesystem::path &root, std::wstring_view own,
 } // namespace
 #endif
 
-namespace {
-class CacheLock {
-public:
-    explicit CacheLock(const std::filesystem::path &root) : path_(root / "writing") {
-        std::error_code ec;
-        std::filesystem::create_directories(root, ec);
-        held = !ec && std::filesystem::create_directory(path_, ec);
+// The kernel releases ownership on process exit. Keep the lock file in place
+// so concurrent openers always arbitrate on the same file.
+CacheLock::CacheLock(const std::filesystem::path &root) {
+    std::error_code ec;
+    std::filesystem::create_directories(root,ec);
+    if (ec) return;
+    const auto path=root/"writer.lock";
+#ifdef _WIN32
+    auto file=CreateFileW(path.c_str(),GENERIC_READ|GENERIC_WRITE,FILE_SHARE_READ|FILE_SHARE_WRITE,
+                          nullptr,OPEN_ALWAYS,FILE_ATTRIBUTE_NORMAL,nullptr);
+    if (file==INVALID_HANDLE_VALUE) return;
+    OVERLAPPED range{};
+    held=LockFileEx(file,LOCKFILE_EXCLUSIVE_LOCK|LOCKFILE_FAIL_IMMEDIATELY,0,1,0,&range)!=0;
+    if (held) handle_=file;
+    else CloseHandle(file);
+#else
+    fd_=open(path.c_str(),O_RDWR|O_CREAT|O_CLOEXEC,0600);
+    held=fd_>=0 && flock(fd_,LOCK_EX|LOCK_NB)==0;
+    if (!held && fd_>=0) { close(fd_); fd_=-1; }
+#endif
+}
+CacheLock::~CacheLock() {
+#ifdef _WIN32
+    if (handle_) {
+        OVERLAPPED range{};
+        UnlockFileEx(handle_,0,1,0,&range);
+        CloseHandle(handle_);
     }
-    ~CacheLock() {
-        if (held) {
-            std::error_code ignored;
-            std::filesystem::remove(path_, ignored);
-        }
-    }
-    CacheLock(const CacheLock &) = delete;
-    bool held = false;
-private:
-    std::filesystem::path path_;
-};
+#else
+    if (fd_>=0) close(fd_);
+#endif
+}
 
+namespace {
 // Treat all additions as new files and similarly named foreign files as used
 // space. A fitting upper bound is sufficient while the writer owns the lock.
 bool has_room(const std::filesystem::path &root, const std::filesystem::path &own, std::size_t additions,

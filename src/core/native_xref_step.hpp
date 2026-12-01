@@ -179,6 +179,9 @@ inline Step common_step(std::span<const std::uint8_t, 15> bytes) {
     }
     const unsigned sib = rm == 4 ? 1u : 0u;
     const bool no_base = sib && (p[head + 1] & 7) == 5;
+    // A displacement-only SIB can address the image directly. Let the full
+    // decoder apply address-size, segment and extension-bit semantics.
+    if (mod==0 && no_base && (p[head+1]&0x38)==0x20 && !(rex && (p[0]&2)) && form!=Form::Nop) return {};
     const unsigned disp = mod == 1 ? 1u : (mod == 2 || no_base ? 4u : 0u);
     return {base + sib + disp};
 }

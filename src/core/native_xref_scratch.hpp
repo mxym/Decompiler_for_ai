@@ -17,6 +17,7 @@ public:
     ScratchMapping(ScratchMapping &&other) noexcept;
     ScratchMapping &operator=(ScratchMapping &&other) noexcept;
     bool store(std::span<const std::uint8_t> data);
+    bool map_written(std::FILE *file,std::size_t size);
     std::span<const std::uint8_t> bytes() const { return data_; }
 
 private:

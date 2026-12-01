@@ -44,6 +44,8 @@ struct NativeRequest {
     std::string_view from;
     bool describe_memory = false;
 };
+// Reference lookups may run alongside a foreground query within the visitor's
+// lifetime. Other queries share interactive state and must be serialized.
 using SessionLookup = std::function<NativeAnswer(const NativeRequest &)>;
 using SessionVisitor = std::function<NativeAnswer(const SessionLookup &)>;
 NativeAnswer visit_native_session(const std::filesystem::path &path, std::optional<std::uint32_t> member,

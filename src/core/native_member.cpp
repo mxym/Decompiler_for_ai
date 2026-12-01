@@ -299,11 +299,10 @@ NativeAnswer with_zip_member(const std::filesystem::path &archive, std::uint32_t
     }
     // Publish only CRC-checked output. At capacity, this query uses the
     // temporary member and releases it on return.
-    const auto lock = root / "publishing";
-    if (persistent && std::filesystem::create_directory(lock, ec)) {
-        if (admit(root, info.m_uncomp_size) && !std::filesystem::exists(file, ec))
+    if (persistent) {
+        CacheLock lock(root);
+        if (lock.held && admit(root, info.m_uncomp_size) && !std::filesystem::exists(file, ec))
             std::filesystem::rename(temp, file, ec);
-        std::filesystem::remove(lock, ec);
     }
     return visit(complete() ? file : temp, {}, info.m_crc32, name);
 }
