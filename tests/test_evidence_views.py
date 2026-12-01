@@ -1,5 +1,6 @@
 """Public command round trips, using original file bytes and known code destinations."""
 import json
+import mmap
 import os
 from pathlib import Path
 import struct
@@ -105,6 +106,14 @@ def check(exe, root):
     assert "at" not in a["hits"][0] and "at" not in b["lines"][0]
     assert b["lines"][0]["rva"]==c["lines"][0]["rva"]==ref["rva"]
     assert "error" in d and e["bytes"]=="48 8d"
+    # Keep the resolved cursor across bad input; @N always addresses the new page.
+    first,bad,second,done,raw=session("function-asm entry 2\nasm @99 1\nnext\nnext\nasm @1 1\n")
+    assert [l["rva"] for l in first["lines"]]==[0x1000,0x1005] and "error" in bad
+    assert second["lines"]==[{"rva":0x100c,"text":"ret"}] and "error" in done and raw["lines"]==second["lines"]
+    batch,lookup=session("function-asm entry,1020 2\nasm @3 1\n")
+    assert lookup["lines"][0]["rva"]==batch["functions"][1]["answer"]["lines"][0]["rva"]
+    page,continued=session("bytes off:0x200..off:0x206 3\nnext\n")
+    assert page["bytes"]+" "+continued["bytes"]==query("--bytes=off:200..off:206")["bytes"]
     old_paste=session(f"xref {at}\nasm 0x1020 1\nbytes off:0 2\nasm {ref['rva']} 1\n")
     assert old_paste[-1]["error"].startswith("ambiguous address")
 
@@ -301,6 +310,33 @@ def check(exe, root):
     assert single["lines"]==[{"rva":0x1000,"text":"call +0x1020"}],single
     assert all(x["answer"]==single for x in query("--function-asm=entry,entry")["functions"])
     assert len(query("--linear-asm=1000..100b")["lines"])==3
+    # Qualified ordinary and delay imports, including C++ runtime and ordinal
+    # names. One unprintable module must not hide another valid descriptor.
+    for delayed,opaque in ((False,False),(True,False),(False,True)):
+        imports=image()
+        struct.pack_into("<I",imports,0x98+240+40+8,0x200)
+        struct.pack_into("<II",imports,0x98+120,0x2020,40 if delayed else 60)
+        struct.pack_into("<5I",imports,0x420,0x2080,0,0,0x2120,0x20c0)
+        if delayed:
+            struct.pack_into("<II",imports,0x98+112+13*8,0x21a0,64)
+            struct.pack_into("<8I",imports,0x5a0,1,0x2140,0,0x20e0,0x2098,0,0,0)
+        else:
+            struct.pack_into("<5I",imports,0x434,0x2098,0,0,0x2140,0x20e0)
+        for off in (0x480,0x4c0): struct.pack_into("<QQ",imports,off,0x2160,(1<<63)|73)
+        for off in (0x498,0x4e0): struct.pack_into("<Q",imports,off,0x2180)
+        dll=b"odd name.dll\0" if opaque else b"libstdc++-6.dll\0"
+        for off,token in ((0x520,dll),(0x540,b"KERNEL32.dll\0"),(0x562,b"__gxx_personality_seh0\0"),(0x582,b"GetLastError\0")):
+            imports[off:off+len(token)]=token
+        for i,slot in enumerate((0x20c0,0x20c8,0x20e0)):
+            struct.pack_into("<BBi",imports,0x200+6*i,0xff,0x15,slot-0x1000-6*i-6)
+        imports[0x212]=0xc3
+        path.write_bytes(imports)
+        result=session("xref iat[kernel32.DLL!GetLastError]\n")
+        assert [row["rva"] for row in result[0]["lines"]]==[0x100c],result
+        if not opaque:
+            named,ordinal=session("xref libstdc++-6.dll!__gxx_personality_seh0\nxref iat[libstdc++-6.dll!#73]\n")
+            assert named["lines"][0]["rva"]==0x1000 and ordinal["lines"][0]["rva"]==0x1006
+    path.write_bytes(data)
     dead=bytearray(data)
     dead[0x205:0x20a]=bytes.fromhex("e8 56 00 00 00")
     dead[0x260]=0xc3
@@ -473,6 +509,37 @@ def check(exe, root):
     path.write_bytes(data)
     assert not query("--xref=str:0x411")["lines"]
 
+    # A guarded table of 24-byte records has its pointer at field offset 8.
+    # Keep evidence only for an in-range record loaded from the checked bytes.
+    for reload_slot,stored,maximum in ((16,False,3),(24,False,3),(16,True,3),(16,False,1)):
+        data=image()
+        data[0x410:0x416]=b"world\0"
+        struct.pack_into("<II",data,0x98+136,0x20a0,12)
+        struct.pack_into("<III",data,0x4a0,0x1000,0x1040,0)
+        struct.pack_into("<II",data,0x98+112+5*8,0x20c0,16)
+        fixups=[]
+        for n in range(4):
+            field=0x48+n*24
+            fixups.append(0xa000+field)
+            struct.pack_into("<Q",data,0x400+field,base+(0x2010 if n==2 else 0x2000))
+        struct.pack_into("<II4H",data,0x4c0,0x2000,16,*fixups)
+        code=bytearray.fromhex("55 48 89 e5 89 4d 10 83 7d 10")
+        code+=bytes([maximum,0x77,0])
+        branch_end=len(code)
+        if stored: code+=bytes.fromhex("c6 45 10 02")
+        code+=bytes([0x8b,0x45,reload_slot])+bytes.fromhex("48 6b c0 18 48 8d 0d")
+        code+=struct.pack("<i",0x2040-(0x1000+len(code)+4))
+        read=0x1000+len(code)
+        code+=bytes.fromhex("48 8b 44 01 08 5d c3")
+        code[branch_end-1]=len(code)-branch_end
+        code+=bytes.fromhex("31 c0 5d c3")
+        data[0x200:0x200+len(code)]=code
+        path.write_bytes(data)
+        refs=query("--xref=str:0x411")["lines"]
+        assert refs[0]["rva"]==0x2078
+        assert [r["rva"] for r in refs if "if index=2" in r["text"]]==(
+            [read] if reload_slot==16 and not stored and maximum>=2 else []),refs
+
     data=image()
     wide="菜单入口\0".encode("utf-16le")
     data[0x421:0x421+len(wide)]=wide
@@ -494,15 +561,144 @@ def check(exe, root):
     os.utime(path,ns=(stamp,stamp+200_000_000))
     assert query("--xref=2021")["lines"]==[{"rva":0x1000,"text":"address"}]
 
+    # Multiple stores to one already-dirty Linux page may share every field
+    # in fstat even when separate invocations observe different instructions.
+    if sys.platform.startswith("linux"):
+        path.write_bytes(data)
+        with path.open("r+b") as file, mmap.mmap(file.fileno(),0) as mapped:
+            for target in (0x2021,0x2040,0x2021):
+                struct.pack_into("<i",mapped,0x203,target-0x1007)
+                selected,other=session(f"xref {target:x}\nxref {0x2040 if target==0x2021 else 0x2021:x}\n")
+                assert [(row["rva"],row["text"]) for row in selected["lines"]]==[(0x1000,"address")]
+                assert not other["lines"],other
+
     data[0x200:0x208]=bytes.fromhex("48 8d 05 f9 0f 00 00 c3")
     path.write_bytes(data)
-    assert query("--explain=entry")["lines"]==[{"rva":0x1000,"text":'return "hello"'}]
+    assert query("--explain=entry")["lines"]==[{"rva":0x1000,"text":'return image+0x2000 /* bytes "hello" */'}]
     for mutable in (False,True):
         variant=bytearray(data)
         if mutable: struct.pack_into("<I",variant,0x98+240+40+36,0xc0000040)
         else: variant[0x201]=0x8b
         path.write_bytes(variant)
         assert "hello" not in str(query("--explain=entry"))
+
+    # Root -> cold block -> root through a physically later chained row. The
+    # ordinary function in the gap, and malformed chain variants, stay separate.
+    data=image()
+    rows=[(0x1000,0x1006,0x2060),(0x1010,0x1012,0x2060),
+          (0x1030,0x1037,0x2068),(0x1040,0x1041,0x2080)]
+    struct.pack_into("<II",data,0x98+136,0x2020,12*len(rows))
+    for i,row in enumerate(rows): struct.pack_into("<III",data,0x420+12*i,*row)
+    data[0x460:0x464]=bytes([1,0,0,0])
+    for off,parent in [(0x468,rows[3]),(0x480,rows[0])]:
+        data[off:off+4]=bytes([0x21,0,1,0])
+        struct.pack_into("<III",data,off+8,*parent)
+    data[0x200:0x206]=bytes.fromhex("85 c9 74 2c 90 c3")
+    data[0x210:0x212]=bytes.fromhex("cc c3")
+    data[0x230:0x237]=bytes.fromhex("b8 19 00 00 00 eb ce")
+    data[0x240]=0xc3
+    for mutation in ("valid","cycle","wrong unwind","invalid flags","truncated"):
+        sample=bytearray(data)
+        if mutation=="cycle": struct.pack_into("<III",sample,0x488,*rows[2])
+        if mutation=="wrong unwind": struct.pack_into("<I",sample,0x478,0x2060)
+        if mutation=="invalid flags": sample[0x468]=0x29
+        if mutation=="truncated": sample[0x46a]=255
+        path.write_bytes(sample)
+        single,group=session("function-asm entry 32\nfunction-asm entry,entry 32\n")
+        ips=[line["rva"] for line in single["lines"]]
+        assert 0x1010 not in ips and (0x1030 in ips)==(mutation=="valid"),(mutation,single)
+        assert all(item["answer"]==single for item in group["functions"])
+        if mutation=="valid":
+            assert query("--function-asm=1030","--native-limit=32")==single
+            assert query("--guards=1005","--from=1030")["lines"]==[]
+            assert "error" not in query("--explain=entry","--from=1030")
+        assert run("--explain=entry","--from=1010").returncode
+
+    for flags,handler in ((1,0x1010),(2,0x1010),(3,0x1010),(0,0x1010),(1,0x2000)):
+        sample=bytearray(data)
+        sample[0x460]=1+(flags<<3)
+        struct.pack_into("<I",sample,0x464,handler)
+        struct.pack_into("<I",sample,0x420+12+8,0x20b0)
+        sample[0x4b0]=1
+        path.write_bytes(sample)
+        body,fragment,local,batch=session("decompile entry\nexplain 1030 12 0 1030\nguards 1005\nfunction-asm entry,1030,1010 16\n")
+        note="exception paths not traversed (handler +0x1010)"
+        for answer in (body,fragment,local,*[row["answer"] for row in batch["functions"][:2]]):
+            assert (note in answer["scope"])==(flags!=0 and handler==0x1010),answer
+        assert note not in batch["functions"][-1]["answer"]["scope"]
+
+    # An implicit index bound covers every case without a default edge. A
+    # partial-register AND leaves the rest of the address index unconstrained.
+    data=image()
+    struct.pack_into("<II",data,0x98+136,0x2060,12)
+    struct.pack_into("<III",data,0x460,0x1000,0x1024,0)
+    for first in ("83 e1 03","80 e1 03"):
+        op=bytes.fromhex(first+" 4c 8d 05 f6 0f 00 00 49 63 04 88 4c 01 c0 ff e0")
+        data[0x200:0x200+len(op)]=op
+        data[0x220:0x224]=b"\xc3"*4
+        struct.pack_into("<4i",data,0x400,*(0x1020+i-0x2000 for i in range(4)))
+        path.write_bytes(data)
+        body,refs=session("explain entry 48\nxref 1023\n")
+        if first.startswith("83"):
+            assert "3:+0x1023" in str(body) and "default:" not in str(body),body
+            assert any(row["rva"]==0x1011 for row in refs["lines"]),refs
+        else:
+            assert "unresolved indirect jump" in body["scope"] and not refs["lines"],(body,refs)
+
+    # The compiler can consume the table address in RAX, then load an
+    # independent offset origin in RDX. These two addresses actually differ.
+    for clobber in (False,True):
+        code=bytearray.fromhex("83 e1 03 48 8d 05 f6 0f 00 00 48 63 04 88 48 8d 15 2b 00 00 00")
+        if clobber: code+=bytes.fromhex("48 89 da")
+        code+=bytes.fromhex("48 89 d1 48 01 c8 ff e0")
+        data[0x200:0x200+len(code)]=code
+        struct.pack_into("<4i",data,0x400,*(0x1020+i-0x1040 for i in range(4)))
+        path.write_bytes(data)
+        body,refs=session("explain entry 48\nxref 1023\n")
+        assert ("3:+0x1023" in str(body))!=clobber and bool(refs["lines"])!=clobber,(body,refs)
+
+    # A spilled switch selector must be reloaded from the checked bytes.
+    data=image()
+    op=bytes.fromhex("83 7c 24 24 01 77 19 4c 8d 05 f2 0f 00 00 8b 4c 24 24 49 63 04 88 4c 01 c0 ff e0")
+    data[0x200:0x200+len(op)]=op
+    data[0x220:0x224]=bytes.fromhex("c3 c3 cc c3")
+    struct.pack_into("<ii",data,0x400,0x1021-0x2000,0x1023-0x2000)
+    for displacement in (0x24,0x20):
+        data[0x211]=displacement
+        path.write_bytes(data)
+        body,refs=session("explain entry 64\nxref 1023\n","--gpu=off")
+        assert ("switch (mem32[rsp+36] at +0x1000)" in str(body))==(displacement==0x24),body
+        assert bool(refs["lines"])==(displacement==0x24),refs
+
+    # The same bytes can denote an integer table or text. A far/adjusting RET
+    # is not a simple getter. Arbitrary text cannot close a preview comment.
+    for marker,ret,preview in [(b"RIFFWAVE",b"\xc3",True),(b"xx*/yy",b"\xc3",False),
+                               (b"RIFFWAVE",b"\xcb",False),(b"RIFFWAVE",b"\xc2\x08\x00",False)]:
+        data=image()
+        getter=bytes.fromhex("48 8d 05 f9 0f 00 00")+ret
+        data[0x200:0x200+len(getter)]=getter
+        data[0x400:0x401+len(marker)]=marker+b"\0"
+        path.write_bytes(data)
+        for mode in ("explain","decompile"):
+            text=str(query("--"+mode+"=entry")["lines"])
+            assert ("/* bytes" in text)==preview and ('return image+0x2000' in text)==(ret==b"\xc3")
+
+    data,addr=program([bytes.fromhex("0f b6 01 01 d0 89 c0 48 c1 e0 11 c3"),
+                       bytes.fromhex("b8 0a 00 00 00 48 89 ca c3"),
+                       bytes.fromhex("66 0f 2e c0 7a 01 c3 c3")])
+    path.write_bytes(data)
+    wide,pair,pred,guards=session(f"decompile {addr[0]:x}\ndecompile {addr[1]:x}\nbranch {addr[2]+4:x}\nguards {addr[2]+7:x}\n")
+    assert "u64(u32(" in str(wide) and ")) << 17" in str(wide),wide
+    assert "rdx = rcx" in str(pair) and "return 10" not in str(pair),pair
+    assert all("isnan(xmm0.f64)" in str(q) and "ucomisd" in str(q) for q in (pred,guards))
+    data,addr=program([bytes.fromhex("66 0f 2e c1 7a 03 75 01 c3 c3")])
+    path.write_bytes(data)
+    later=query("--branch="+format(addr[0]+6,"x"))
+    assert "islessgreater" in str(later) and any(row["rva"]==addr[0] for row in later["lines"]),later
+    data,addr=program([bytes.fromhex("48 89 ca b8 0a 00 00 00 c3")])
+    path.write_bytes(data)
+    reordered=query("--decompile=entry")
+    assert "rdx = rcx" in str(reordered) and "return 10" not in str(reordered),reordered
 
 
 if __name__=="__main__":

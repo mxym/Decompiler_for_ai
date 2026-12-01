@@ -11,6 +11,25 @@ extern "C" {
 
 namespace dfa::native {
 struct Image;
+inline bool frame_slot(const ZydisDecodedOperand &op,unsigned address_width) {
+    return address_width==64 && op.type==ZYDIS_OPERAND_TYPE_MEMORY && op.mem.type==ZYDIS_MEMOP_TYPE_MEM &&
+           (op.mem.base==ZYDIS_REGISTER_RSP || op.mem.base==ZYDIS_REGISTER_RBP) &&
+           op.mem.index==ZYDIS_REGISTER_NONE && op.mem.segment==ZYDIS_REGISTER_SS;
+}
+inline bool same_frame_slot(const ZydisDecodedOperand &checked,const ZydisDecodedOperand &read,unsigned address_width) {
+    return frame_slot(read,address_width) && read.size==checked.size && read.mem.base==checked.mem.base &&
+           read.mem.disp.value==checked.mem.disp.value;
+}
+inline unsigned scalar_compare_width(ZydisMnemonic m) {
+    switch (m) {
+    case ZYDIS_MNEMONIC_COMISD: case ZYDIS_MNEMONIC_UCOMISD:
+    case ZYDIS_MNEMONIC_VCOMISD: case ZYDIS_MNEMONIC_VUCOMISD: return 64;
+    case ZYDIS_MNEMONIC_COMISS: case ZYDIS_MNEMONIC_UCOMISS:
+    case ZYDIS_MNEMONIC_VCOMISS: case ZYDIS_MNEMONIC_VUCOMISS: return 32;
+    default: return 0;
+    }
+}
+std::string float_branch_condition(const Image &image, std::uint32_t ip, ZydisMnemonic branch);
 inline bool undefined_opcode(ZydisMnemonic mnemonic) {
     return mnemonic == ZYDIS_MNEMONIC_UD0 || mnemonic == ZYDIS_MNEMONIC_UD1 || mnemonic == ZYDIS_MNEMONIC_UD2;
 }

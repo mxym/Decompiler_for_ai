@@ -35,7 +35,7 @@ void help() {
         "dfa FILE --linear-asm=ADDR|START..END|SECTION|all [--native-limit=all]\n"
         "dfa FILE --bytes=ADDR|START..END        Read original bytes (off:HEX works on any file)\n"
         "dfa FILE --session[-compact]       Read MODE ADDRESS [LIMIT [SKIP [FROM]]] per line\n"
-        "                                  search TEXT | search-in SECTION|START..END TEXT | search-next\n"
+        "                                  next (continue the last page) | search TEXT | search-in REGION TEXT | search-next\n"
         "dfa FILE|DIR --search=TEXT [--search=TEXT] [--search-index] [--search-limit=N]\n"
         "dfa ZIP --zip-list [--zip-skip=N] [--zip-limit=N]\n"
         "dfa ZIP --zip-member=N --explain=entry [--zip-member-bytes=N]\n"

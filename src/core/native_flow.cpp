@@ -209,8 +209,11 @@ Code discover(const Image &image, FlowRange r, std::span<const std::uint8_t> byt
         return code;
     code.ops.reserve(std::min({bytes.size() / 3 + 1, budget, std::size_t(32768)}));
     Occupied visited(bytes.size());
+    Occupied remote(UINT32_MAX);
+    FunctionRegions regions{image,{r.start,r.start+static_cast<std::uint32_t>(bytes.size())},r.end.has_value()};
     NoReturnCalls exit_calls(image);
-    std::vector<std::uint32_t> todo{0};
+    std::vector<std::uint32_t> todo{r.start};
+    code.labels.push_back(r.start);
     auto issue = [&](const char *s) {
         if (code.partial.empty())
             code.partial = s;
@@ -218,25 +221,30 @@ Code discover(const Image &image, FlowRange r, std::span<const std::uint8_t> byt
     bool ordered = true, overlap = false;
     std::vector<std::uint32_t> deferred;
     auto resolve_switch = [&](std::uint32_t jump) {
-        auto table=switch_at(image,jump,r.start,r.start+static_cast<std::uint32_t>(bytes.size()),[&](auto ip) {
-            const auto off=ip-r.start;
-            for (unsigned n=1;n<=std::min(off,15u);++n)
-                if (visited.status(off-n)==1) return n;
+        const auto span=regions.locate(jump);
+        const bool local=span==regions.initial;
+        auto table=switch_at(image,jump,span.first,span.second,[&](auto ip) {
+            for (unsigned n=1;n<=std::min(ip-span.first,15u);++n)
+                if ((local ? visited.status(ip-r.start-n) : remote.status(ip-n))==1) return n;
             return 0u;
         });
         if (!table) return false;
         for (auto target : table->targets) {
             code.labels.push_back(target);
-            todo.push_back(target-r.start);
+            todo.push_back(target);
         }
         code.switches.emplace(jump,std::move(*table));
         return true;
     };
     while (!todo.empty()) {
-        auto at = todo.back();
+        auto ip = todo.back();
         todo.pop_back();
-        while (at < bytes.size()) {
-            const auto occupied = visited.status(at);
+        const auto span = regions.locate(ip);
+        const bool local = span == regions.initial;
+        auto &marks = local ? visited : remote;
+        while (ip >= span.first && ip < span.second) {
+            const auto at = local ? ip - r.start : ip;
+            const auto occupied = marks.status(at);
             if (occupied) {
                 if (occupied == 2) {
                     overlap = true;
@@ -250,18 +258,14 @@ Code discover(const Image &image, FlowRange r, std::span<const std::uint8_t> byt
                 todo.clear();
                 break;
             }
-            auto window = bytes.subspan(at);
-            if (!contiguous) {
-                const auto mapped = image.at(r.start + at, true);
-                window = mapped.first(std::min(mapped.size(), window.size()));
-            }
-            auto op = decode(image, r.start + at, window,
-                                   at < hints.size() && hints.size() - at >= 15 ? int(hints[at]) : -1);
+            auto window = local && contiguous ? bytes.subspan(at) : image.at(ip, true);
+            window = window.first(std::min<std::size_t>(window.size(), span.second - ip));
+            auto op = decode(image, ip, window, local && at < hints.size() && hints.size() - at >= 15 ? int(hints[at]) : -1);
             if (!op.length) {
                 issue("invalid or truncated instruction");
                 break;
             }
-            if (!visited.insert(at, op.length)) {
+            if (!marks.insert(at, op.length)) {
                 overlap = true;
                 issue("overlapping instruction streams");
                 break;
@@ -271,10 +275,11 @@ Code discover(const Image &image, FlowRange r, std::span<const std::uint8_t> byt
             if (!code.ops.empty() && code.ops.back().ip > op.ip)
                 ordered = false;
             code.ops.push_back(op);
-            if (op.target != missing && op.target >= r.start && op.target - r.start < bytes.size()) {
+            if (op.target != missing && ((op.target >= span.first && op.target < span.second) ||
+                (op.flow != Flow::Call && regions.locate(op.target).second))) {
                 code.labels.push_back(op.target);
                 if (op.flow != Flow::Call && (r.end || at || op.flow != Flow::Jump))
-                    todo.push_back(op.target - r.start);
+                    todo.push_back(op.target);
             } else if (op.flow == Flow::IndirectJump) {
                 if (recover_switches) {
                     if (!resolve_switch(op.ip)) deferred.push_back(op.ip);
@@ -284,9 +289,11 @@ Code discover(const Image &image, FlowRange r, std::span<const std::uint8_t> byt
                 issue("interrupt transfer");
             if (op.stops())
                 break;
-            at += op.length;
-            if (at == bytes.size())
-                issue("extent ends at fall-through");
+            ip += op.length;
+            if (ip == span.second) {
+                if (regions.locate(ip).second) todo.push_back(ip);
+                else issue("extent ends at fall-through");
+            }
         }
         if (todo.empty() && code.ops.size()<budget && !deferred.empty()) std::erase_if(deferred,resolve_switch);
     }
@@ -323,17 +330,10 @@ NativeAnswer assembly_page(const Image &image, const Code &code, FlowRange r, un
     const auto first = std::min<std::size_t>(skip, code.ops.size());
     const auto last = first + std::min<std::size_t>(limit, code.ops.size() - first);
     out.limited = last < code.ops.size();
+    out.lines.reserve(last - first);
     for (auto i = first; i < last; ++i) {
         const auto &op = code.ops[i];
-        auto text = format_flow_instruction(image, op.ip, op.length, direct(op));
-        if (i == first || code.ops[i - 1].stops() || code.ops[i - 1].flow == Flow::Conditional ||
-            code.ops[i - 1].ip + code.ops[i - 1].length != op.ip ||
-            std::binary_search(code.labels.begin(), code.labels.end(), op.ip))
-            out.lines.push_back({op.ip, std::move(text)});
-        else {
-            out.lines.back().text += '\n';
-            out.lines.back().text += text;
-        }
+        out.lines.push_back({op.ip, format_flow_instruction(image, op.ip, op.length, direct(op))});
     }
     return out;
 }
@@ -342,15 +342,10 @@ NativeAnswer device_page(const Image &image, FlowRange range, const cl_uint *pag
     const auto count = page[0] - 1, remaining = count - std::min(skip, count);
     out.limited = remaining > limit;
     out.scope = range.end ? "assembly" : "assembly; inferred extent";
+    out.lines.reserve(std::min(limit, remaining));
     for (unsigned i = 0; i < std::min(limit, remaining); ++i) {
         const auto packed = page[1 + i], ip = range.start + (packed >> 8);
-        auto line = format_flow_instruction(image, ip, packed & 15, {});
-        if (!i || (packed & 128))
-            out.lines.push_back({ip, std::move(line)});
-        else {
-            out.lines.back().text += '\n';
-            out.lines.back().text += line;
-        }
+        out.lines.push_back({ip, format_flow_instruction(image, ip, packed & 15, {})});
     }
     return out;
 }
@@ -556,7 +551,7 @@ bool single_path(const Graph &g,unsigned from,unsigned to,bool function_entry,st
             std::reverse(ips.begin(),ips.end());
             return true;
         }
-        if (!from || pred.size()!=1) return false;
+        if (pred.size()!=1) return false;
         from=pred.front();
     }
 }
@@ -564,14 +559,15 @@ bool single_path(const Graph &g,unsigned from,unsigned to,bool function_entry,st
 std::optional<NativeAnswer> loop_origin(const Graph &g,const Image &image,unsigned header,std::uint32_t entry,
                                        std::string_view reg,bool known_entry) {
     const auto pred=g.predecessors(header);
-    if (pred.size()+(header==0)!=2) return {};
+    const auto entry_block=g.block_at(entry);
+    if (entry_block==missing || pred.size()+(header==entry_block)!=2) return {};
     std::vector<std::uint32_t> cycle,initial;
     const auto use=g.code.ops[g.blocks[header].first].ip;
     for (auto latch : pred) {
         if (!single_path(g,latch,header,false,cycle)) continue;
-        if (header) {
+        if (header!=entry_block) {
             const auto pre=pred[latch==pred.front() ? 1 : 0];
-            if (!single_path(g,pre,0,true,initial)) continue;
+            if (!single_path(g,pre,entry_block,true,initial)) continue;
         }
         auto effect=loop_register_effect(image,cycle,reg);
         if (!effect.proved) return {};
@@ -599,12 +595,13 @@ std::optional<NativeAnswer> joined_stack(const Graph &g,const Image &image,unsig
                                         std::uint32_t use,std::string_view reg,std::span<const std::uint32_t> tail,
                                         bool known_entry,unsigned limit) {
     const auto pred=g.predecessors(join);
-    if (!join || pred.size()<2 || pred.size()>4) return {};
+    const auto entry_block=g.block_at(entry);
+    if (entry_block==missing || join==entry_block || pred.size()<2 || pred.size()>4) return {};
     std::vector<std::vector<NativeLine>> paths;
     bool unresolved=false,assumed=false;
     std::vector<std::uint32_t> code;
     for (auto id : pred) {
-        if (!single_path(g,id,0,true,code) || code.size()+tail.size()>128) return {};
+        if (!single_path(g,id,entry_block,true,code) || code.size()+tail.size()>128) return {};
         code.insert(code.end(),tail.begin(),tail.end());
         OriginScan scan;
         auto source=local_query(image,NativeMode::Origin,entry,use,reg,UINT32_MAX,code,known_entry,&scan);
@@ -659,7 +656,8 @@ NativeAnswer join_origin(const Graph &g,const Image &image,unsigned header,std::
         if (root.lines.empty()) unknown=true;
         else out.lines.push_back(std::move(root.lines.front()));
     };
-    if (!header) add_entry();
+    const auto entry_block=g.block_at(entry);
+    if (header==entry_block) add_entry();
     // Work only on predecessors relevant to this register. Shared ancestors
     // and paths around a back edge are visited once, regardless of graph size.
     constexpr unsigned max_blocks=64,max_ops=512;
@@ -689,8 +687,8 @@ NativeAnswer join_origin(const Graph &g,const Image &image,unsigned header,std::
         assumed|=scan.assumes_callee_save;
         if (scan.pending.empty()) continue;
         if (size<b.last-b.first+1) { bounded=true; continue; }
-        if (!id) add_entry();
-        if (id && g.predecessors(id).empty()) unknown=true;
+        if (id==entry_block) add_entry();
+        else if (g.predecessors(id).empty()) unknown=true;
         enqueue(id);
     }
     std::sort(out.lines.begin(),out.lines.end(),[](const auto &a,const auto &b){
@@ -781,7 +779,7 @@ NativeAnswer FlowSession::assembly_batch(const std::vector<BatchFunction> &funct
         auto format = [&, first, last, total, pages = std::move(pages), hints = std::move(hints),
                        slices = std::move(slices)] {
             auto analyze = [&](std::size_t i) {
-                const auto &[addr, r] = functions[i];
+                const auto &r = functions[i].range;
                 NativeAnswer answer;
                 if (!r)
                     answer.error = "invalid or unmapped function address";
@@ -792,10 +790,10 @@ NativeAnswer FlowSession::assembly_batch(const std::vector<BatchFunction> &funct
                     const auto local_hints = hints.empty() ? std::span<const std::uint8_t>{} :
                         std::span(hints).subspan(slice.offset, slice.staged);
                     auto code = discover(s.image, *r, slice.bytes, local_hints,
-                                         r->large_assembly() ? 1u<<20 : 4096, slice.contiguous);
+                                         r->end ? 1u<<20 : 4096, slice.contiguous);
                     answer = assembly_page(s.image, code, *r, limit, skip);
                 }
-                answer.requested_address = addr;
+                answer.requested_address = functions[i].address;
                 out.functions[i] = std::move(answer);
             };
             const auto workers = std::min(
@@ -888,7 +886,7 @@ NativeAnswer FlowSession::local(FlowRange range, std::uint32_t target, NativeMod
         const auto pred=g.predecessors(block);
         if (ops[first].ip==range.start) { reached=pred.empty(); join=!reached; break; }
         join=pred.size()>1;
-        if (mode==NativeMode::Branch || !g.code.partial.empty() || pred.size()!=1) break;
+        if (!g.code.partial.empty() || pred.size()!=1) break;
         block=pred.front();
         pos=g.blocks[block].last+1;
     }
@@ -945,6 +943,8 @@ NativeAnswer FlowSession::guards(FlowRange range, std::uint32_t target, unsigned
                     format_flow_instruction(s.image, op.ip, op.length, direct(op));
         auto evidence = local_query(s.image, NativeMode::Branch,
                                     g.code.ops[std::max(b.first, b.last > 128 ? b.last - 128 : 0u)].ip, op.ip, {}, 2);
+        if (evidence.lines.size()<2 && g.code.partial.empty() && g.predecessors(c.block).size()==1)
+            evidence=local(range,op.ip,NativeMode::Branch,{},2,false);
         if (evidence.lines.size() > 1)
             text += " ; +0x" + hex_rva(evidence.lines[1].rva) + " " + evidence.lines[1].text;
         out.lines.push_back({op.ip, std::move(text)});

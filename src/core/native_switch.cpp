@@ -64,6 +64,27 @@ bool table_address(const Instruction &v) {
     return v.m==ZYDIS_MNEMONIC_LEA && reg(v.a,64) && v.b.type==ZYDIS_OPERAND_TYPE_MEMORY &&
         v.address_width==64 && v.b.mem.base==ZYDIS_REGISTER_RIP && v.b.mem.index==ZYDIS_REGISTER_NONE;
 }
+
+std::string checked_stack_index(Window w, int compare, const Bits &index, std::uint32_t &first) {
+    const auto &cmp=w[compare];
+    const auto &slot=cmp.a;
+    if (!frame_slot(slot,cmp.address_width) || index.definition<0 || index.mask!=low(slot.size)) return {};
+    const auto &read=w[index.definition];
+    if ((read.m!=ZYDIS_MNEMONIC_MOV && read.m!=ZYDIS_MNEMONIC_MOVZX) ||
+        !same_frame_slot(slot,read.b,read.address_width)) return {};
+    // Either order of CMP and reload is safe only while the slot, its address,
+    // and its value at the dispatch remain identical. Unknown aliases count.
+    for (auto i=std::min(compare,index.definition); i<int(w.size()); ++i) {
+        const auto &v=w[i].a;
+        if ((v.actions & ZYDIS_OPERAND_ACTION_MASK_WRITE) &&
+            (v.type==ZYDIS_OPERAND_TYPE_MEMORY || (reg(v) && parent(v.reg.value)==slot.mem.base))) return {};
+    }
+    first=std::min(first,read.ip);
+    auto text="mem"+std::to_string(slot.size)+"["+ZydisRegisterGetString(slot.mem.base);
+    if (slot.mem.disp.value>0) text+="+";
+    if (slot.mem.disp.value) text+=std::to_string(slot.mem.disp.value);
+    return text+"]";
+}
 // GCC can hoist the table address into a callee-saved register before the
 // dispatch loop. Establish one entry path; alternate entrances stay partial.
 std::optional<Instruction> entry_base(const Image &image, std::uint32_t start, std::uint32_t load,
@@ -108,57 +129,97 @@ std::optional<SwitchTable> resolve(const Image &image, Window w, std::uint32_t s
     if (add<0 || w[add].m!=ZYDIS_MNEMONIC_ADD || !reg(w[add].a,64) || !reg(w[add].b,64)) return {};
     const auto base=w[add].b.reg.value;
     if (base==result) return {};
-    const int load=writer(w,add,result), setup=writer(w,add,base);
-    if (load<0 || setup>=load) return {};
+    const int load=writer(w,add,result);
+    if (load<0) return {};
     const auto &v=w[load];
     const auto &mem=v.b;
     const bool relative=v.m==ZYDIS_MNEMONIC_MOVSXD;
     if ((!relative && v.m!=ZYDIS_MNEMONIC_MOV) || !reg(v.a,relative ? 64 : 32) ||
         mem.type!=ZYDIS_OPERAND_TYPE_MEMORY || mem.size!=32 || v.address_width!=64 ||
-        mem.mem.base!=base || mem.mem.index==ZYDIS_REGISTER_NONE || mem.mem.scale!=4 ||
+        ZydisRegisterGetClass(mem.mem.base)!=ZYDIS_REGCLASS_GPR64 || mem.mem.index==ZYDIS_REGISTER_NONE || mem.mem.scale!=4 ||
         mem.mem.segment==ZYDIS_REGISTER_FS || mem.mem.segment==ZYDIS_REGISTER_GS) return {};
     int guard=jump-1;
     while (guard>=0 && w[guard].m!=ZYDIS_MNEMONIC_JNBE) --guard;
-    if (guard<1 || guard>=load) return {};
-    const auto &cmp=w[guard-1], &branch=w[guard];
-    if (cmp.m!=ZYDIS_MNEMONIC_CMP || !reg(cmp.a) || high_byte(cmp.a.reg.value) ||
-        cmp.b.type!=ZYDIS_OPERAND_TYPE_IMMEDIATE || cmp.b.imm.value.u>=65536 ||
-        branch.a.type!=ZYDIS_OPERAND_TYPE_IMMEDIATE || !branch.a.imm.is_relative) return {};
-    std::uint32_t first=cmp.ip;
-    const auto tested=value_before(w,guard-1,cmp.a.reg.value,low(cmp.a.size),first);
-    if (value_before(w,load,mem.mem.index,UINT64_MAX,first)!=tested) return {};
-    std::optional<Instruction> hoisted;
-    if (setup<0) {
-        if (w[jump].ip-start>switch_entry_window) return {};
-        hoisted=entry_base(image,start,v.ip,base);
-        if (!hoisted) return {};
+    std::uint32_t first=v.ip, selector_ip=v.ip;
+    const auto index=value_before(w,load,mem.mem.index,UINT64_MAX,first);
+    std::string selector;
+    unsigned count;
+    std::optional<std::uint32_t> otherwise;
+    if (guard>=0) {
+        if (guard<1 || guard>=load) return {};
+        const auto &cmp=w[guard-1], &branch=w[guard];
+        if (cmp.m!=ZYDIS_MNEMONIC_CMP || cmp.b.type!=ZYDIS_OPERAND_TYPE_IMMEDIATE || cmp.b.imm.value.u>=65536 ||
+            branch.a.type!=ZYDIS_OPERAND_TYPE_IMMEDIATE || !branch.a.imm.is_relative) return {};
+        count=static_cast<unsigned>(cmp.b.imm.value.u)+1;
+        selector_ip=cmp.ip;
+        first=std::min(first,cmp.ip);
+        if (reg(cmp.a)) {
+            if (high_byte(cmp.a.reg.value) || value_before(w,guard-1,cmp.a.reg.value,low(cmp.a.size),first)!=index) return {};
+            selector=ZydisRegisterGetString(cmp.a.reg.value);
+        } else {
+            selector=checked_stack_index(w,guard-1,index,first);
+            if (selector.empty()) return {};
+        }
+        const auto dest=std::int64_t(branch.ip)+branch.length+branch.a.imm.value.s;
+        if (dest<0 || dest>=image.pe.image_size || image.at(static_cast<std::uint32_t>(dest),true).empty()) return {};
+        otherwise=static_cast<std::uint32_t>(dest);
+    } else {
+        // A zero-extended byte, or a contiguous low-bit mask, bounds the
+        // complete address index without a conditional default edge.
+        if (!index.mask || index.mask>255 || (index.mask & (index.mask+1)) || !image.function_range(w[jump].ip)) return {};
+        count=static_cast<unsigned>(index.mask)+1;
+        selector=ZydisRegisterGetString(mem.mem.index);
     }
-    const auto &lea=hoisted ? *hoisted : w[setup];
-    if (!table_address(lea)) return {};
-    first=std::min(first,lea.ip);
-    const auto otherwise=std::int64_t(branch.ip)+branch.length+branch.a.imm.value.s;
-    const auto origin=std::int64_t(lea.ip)+lea.length+lea.b.mem.disp.value;
-    const auto table=origin+mem.mem.disp.value;
-    const auto count=static_cast<unsigned>(cmp.b.imm.value.u)+1;
+    // The table load and the final ADD may use different RIP-derived
+    // addresses. Prove each register at the instruction that consumes it.
+    auto base_at=[&](ZydisRegister r,int before,int definition) -> std::optional<std::int64_t> {
+        // A full-width copy carries the producer's value as of the copy,
+        // even when the source register is repurposed before the consumer.
+        while (definition>=0 && w[definition].m==ZYDIS_MNEMONIC_MOV &&
+               reg(w[definition].a,64) && reg(w[definition].b,64)) {
+            first=std::min(first,w[definition].ip);
+            r=w[definition].b.reg.value;
+            before=definition;
+            definition=writer(w,before,r);
+        }
+        std::optional<Instruction> hoisted;
+        if (definition<0) {
+            if (w[jump].ip-start>switch_entry_window) return {};
+            hoisted=entry_base(image,start,w[before].ip,r);
+            if (!hoisted) return {};
+        }
+        const auto &lea=hoisted ? *hoisted : w[definition];
+        if (!table_address(lea)) return {};
+        first=std::min(first,lea.ip);
+        return std::int64_t(lea.ip)+lea.length+lea.b.mem.disp.value;
+    };
+    const int table_def=writer(w,load,mem.mem.base), origin_def=writer(w,add,base);
+    const auto table_base=base_at(mem.mem.base,load,table_def);
+    if (!table_base) return {};
+    const auto anchor=mem.mem.base==base && table_def==origin_def ? table_base : base_at(base,add,origin_def);
+    if (!anchor) return {};
+    const auto origin=*anchor,table=*table_base+mem.mem.disp.value;
     const auto after=std::int64_t(w[jump].ip)+w[jump].length, table_end=table+4*count;
-    if (otherwise<0 || otherwise>=image.pe.image_size || (otherwise>first && otherwise<after) ||
-        image.at(static_cast<std::uint32_t>(otherwise),true).empty() ||
-        origin<0 || origin>=image.pe.image_size || table<0 || table_end>image.pe.image_size ||
-        (table<after && table_end>first) || (otherwise>=table && otherwise<table_end) ||
+    if (origin<0 || origin>=image.pe.image_size || table<0 || table_end>image.pe.image_size ||
+        (table<after && table_end>first) || (otherwise && ((*otherwise>first && *otherwise<after) ||
+         (*otherwise>=table && *otherwise<table_end))) ||
         !image.readonly_section(static_cast<std::uint32_t>(table),4u*count,true)) return {};
     const auto bytes=image.at(static_cast<std::uint32_t>(table));
-    SwitchTable out{cmp.ip,static_cast<std::uint32_t>(otherwise),first,ZydisRegisterGetString(cmp.a.reg.value),{}};
+    SwitchTable out{selector_ip,otherwise,first,std::move(selector),{}};
     out.targets.reserve(count);
     std::vector<std::pair<std::uint32_t,std::uint32_t>> starts;
     starts.reserve(count);
+    FunctionRegions regions{image,{start,end},true};
     for (unsigned i=0;i<count;++i) {
         std::uint32_t word;
         std::memcpy(&word,bytes.data()+4*i,4);
         const auto dest=origin+(relative ? std::int64_t(static_cast<std::int32_t>(word)) : std::int64_t(word));
-        if (dest<start || dest>=end || (dest>=table && dest<table_end) || (dest>=first && dest<after)) return {};
+        if (dest<0 || dest>=image.pe.image_size || (dest>=table && dest<table_end) || (dest>=first && dest<after)) return {};
+        const auto span=regions.locate(static_cast<std::uint32_t>(dest));
+        if (!span.second) return {};
         ZydisDecodedInstruction ins;
         const auto code=image.at(static_cast<std::uint32_t>(dest),true);
-        if (!intel_decoder().read(code.first(std::min<std::size_t>(code.size(),end-dest)),ins,nullptr) ||
+        if (!intel_decoder().read(code.first(std::min<std::size_t>(code.size(),span.second-dest)),ins,nullptr) ||
             (dest<table && dest+ins.length>table)) return {};
         out.targets.push_back(static_cast<std::uint32_t>(dest));
         starts.emplace_back(static_cast<std::uint32_t>(dest),static_cast<std::uint32_t>(dest)+ins.length);
@@ -191,7 +252,6 @@ std::optional<SwitchTable> read_switch(const Image &image, std::span<const std::
         decoded[i]={ip,ins.mnemonic,ins.length,ins.address_width,ops[0],ops[1]};
         first=i;
     }
-    if (!guard) return {};
     return resolve(image,std::span(decoded).subspan(first,ips.size()-first),start,end);
 }
 } // namespace dfa::native

@@ -455,7 +455,7 @@ struct FileSearch {
         if (attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_SPARSE_FILE))
             return false; // Allocated extents already give a cheaper, exact filter.
 #endif
-        search_detail::BlockIndex index(display_path, length, options.zip_member, member_crc);
+        search_detail::BlockIndex index(display_path, length, options.zip_member, member_crc, stored ? &stored->archive : nullptr);
         if (!index.cacheable()) return false;
         const bool loaded = index.load();
         if (!loaded && !options.build_index) return false;

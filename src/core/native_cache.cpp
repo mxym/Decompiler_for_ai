@@ -1,4 +1,5 @@
 #include "native_cache.hpp"
+#include "dfa/mapped_file.hpp"
 #include "dfa/path_utf8.hpp"
 #include "dfa/sha256.hpp"
 #include <algorithm>
@@ -15,6 +16,9 @@
 #include <cstddef>
 #else
 #include <sys/stat.h>
+#ifdef __linux__
+#include <time.h>
+#endif
 #endif
 
 namespace dfa::native {
@@ -53,7 +57,8 @@ std::filesystem::path cache_root() {
         return {};
     return root;
 }
-std::filesystem::path cache_path(const std::filesystem::path &path, std::size_t size, std::string_view purpose, CacheStamp mode) {
+std::filesystem::path cache_path(const std::filesystem::path &path, std::size_t size, std::string_view purpose,
+                                 CacheStamp mode, const MappedFile *source) {
     std::error_code ec;
     auto root=cache_root();
     if (root.empty()) return {};
@@ -71,7 +76,7 @@ std::filesystem::path cache_path(const std::filesystem::path &path, std::size_t 
     // Some standard libraries round last_write_time to whole seconds.
     // New cache namespaces keep the full filesystem timestamp.
     if (mode==CacheStamp::FileIdentity) {
-        const auto handle=CreateFileW(path.c_str(),FILE_READ_ATTRIBUTES,FILE_SHARE_READ|FILE_SHARE_WRITE|FILE_SHARE_DELETE,
+        const auto handle=source ? source->native_handle() : CreateFileW(path.c_str(),FILE_READ_ATTRIBUTES,FILE_SHARE_READ|FILE_SHARE_WRITE|FILE_SHARE_DELETE,
                                       nullptr,OPEN_EXISTING,0,nullptr);
         if (handle==INVALID_HANDLE_VALUE) return {};
         FILE_BASIC_INFO times{};
@@ -89,7 +94,7 @@ std::filesystem::path cache_path(const std::filesystem::path &path, std::size_t 
                              journal.record.Usn>0;
         const bool ok=versioned && GetFileInformationByHandleEx(handle,FileBasicInfo,&times,sizeof(times)) &&
                       GetFileInformationByHandle(handle,&info);
-        CloseHandle(handle);
+        if (!source) CloseHandle(handle);
         if (!ok || !times.ChangeTime.QuadPart) return {};
         const auto id=(std::uint64_t(info.nFileIndexHigh)<<32)|info.nFileIndexLow;
         stamp=std::to_string(times.LastWriteTime.QuadPart)+":"+std::to_string(times.ChangeTime.QuadPart)+":"+
@@ -103,7 +108,10 @@ std::filesystem::path cache_path(const std::filesystem::path &path, std::size_t 
 #else
     if (mode==CacheStamp::FileIdentity) {
         struct stat info{};
-        if (::stat(path.c_str(),&info)!=0) return {};
+        const auto stat_input=[&](struct stat &s) {
+            return (source ? ::fstat(source->native_handle(),&s) : ::stat(path.c_str(),&s))==0;
+        };
+        if (!stat_input(info)) return {};
 #ifdef __APPLE__
         const auto changed=info.st_ctimespec, modified=info.st_mtimespec;
 #else
@@ -111,6 +119,31 @@ std::filesystem::path cache_path(const std::filesystem::path &path, std::size_t 
 #endif
         stamp=std::to_string(modified.tv_sec)+":"+std::to_string(modified.tv_nsec)+":"+std::to_string(changed.tv_sec)+":"+std::to_string(changed.tv_nsec)+":"+
                std::to_string(info.st_dev)+":"+std::to_string(info.st_ino);
+        if (source && source->size()<=(64u<<10)) {
+            // Rewrites of a small binary can finish within one filesystem
+            // clock tick and keep every field above, including its inode.
+            stamp+=":"+sha256_bytes(source->bytes());
+        }
+#ifdef __linux__
+        else {
+            // For a large mapping, avoid a content scan. If it was just
+            // written, start using its identity only after the inode clock
+            // can distinguish a subsequent write. An older file never waits.
+            timespec now{},tick{};
+            if (clock_gettime(CLOCK_REALTIME_COARSE,&now) || clock_getres(CLOCK_REALTIME_COARSE,&tick)) return {};
+            if (changed.tv_sec==now.tv_sec && (!changed.tv_nsec || changed.tv_nsec>=now.tv_nsec)) {
+                if (!changed.tv_nsec || tick.tv_sec || tick.tv_nsec<=0 || tick.tv_nsec>20000000) return {};
+                if (nanosleep(&tick,nullptr) || clock_gettime(CLOCK_REALTIME_COARSE,&now) ||
+                    (changed.tv_sec==now.tv_sec && changed.tv_nsec>=now.tv_nsec)) return {};
+                struct stat verify{};
+                if (!stat_input(verify) || verify.st_dev!=info.st_dev || verify.st_ino!=info.st_ino ||
+                    verify.st_size!=info.st_size || verify.st_ctim.tv_sec!=changed.tv_sec ||
+                    verify.st_ctim.tv_nsec!=changed.tv_nsec || verify.st_mtim.tv_sec!=modified.tv_sec ||
+                    verify.st_mtim.tv_nsec!=modified.tv_nsec) return {};
+            }
+            stamp+=":inode-v2";
+        }
+#endif
     }
 #endif
     if (stamp.empty()) {

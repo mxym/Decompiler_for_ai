@@ -18,11 +18,27 @@ struct Image {
     // Built on the first RIP-relative indirect call/jump in the session.
     struct ImportRange {
         std::uint32_t first, lookup, name, count;
+        bool delayed;
     };
+    bool has_imports() const { return import_directory.present || xref_dirs.delay_imports.present; }
     mutable std::optional<std::vector<ImportRange>> imports;
     mutable std::once_flag import_once;
     std::string import_slot_name(std::uint32_t slot) const;
-    std::optional<std::pair<std::uint32_t,std::uint32_t>> function_range(std::uint32_t rva) const;
+    std::optional<std::uint32_t> import_slot(std::string_view qualified) const;
+    struct RuntimePiece { std::uint32_t entry, entry_end, begin, end, handler = 0; };
+    std::optional<RuntimePiece> runtime_piece(std::uint32_t rva) const;
+    std::optional<std::pair<std::uint32_t,std::uint32_t>> function_range(std::uint32_t rva) const {
+        if (auto p=runtime_piece(rva)) return std::pair{p->begin,p->end};
+        return {};
+    }
+    std::optional<std::pair<std::uint32_t,std::uint32_t>> function_home(std::uint32_t rva,
+                                                                       std::uint32_t *handler=nullptr) const {
+        if (auto p=runtime_piece(rva)) {
+            if (handler && p->handler && !at(p->handler,true).empty()) *handler=p->handler;
+            return std::pair{p->entry,p->entry_end};
+        }
+        return {};
+    }
     std::size_t inferred_length(std::uint32_t start, std::size_t limit) const;
     std::optional<std::uint32_t> preceding_export(std::uint32_t target) const;
     const std::vector<std::uint32_t> &executable_exports() const;
@@ -102,6 +118,9 @@ struct Image {
     std::optional<std::uint32_t> resolve(std::string_view value) const {
         const auto original = value;
         if (value.starts_with("export:")) return export_rva(value.substr(7));
+        if (value.starts_with("iat[") && value.ends_with(']'))
+            return import_slot(value.substr(4, value.size() - 5));
+        if (value.find('!') != value.npos) return import_slot(value);
         if (value == "entry")
             return pe.entry_rva;
         // Pseudo-C displays image-relative symbols that can be pasted back
@@ -134,6 +153,33 @@ struct Image {
             return explicit_rva || symbol || decimal ? std::nullopt : from_va(n);
         }
         return from_offset(n);
+    }
+};
+
+// Only probe a remote unwind row when an actual edge leaves the current span.
+// Reaching a cold piece does not authorize decoding any bytes in the gap.
+struct FunctionRegions {
+    using Span = std::pair<std::uint32_t,std::uint32_t>;
+    const Image &image;
+    Span initial;
+    bool bounded;
+    bool fragment = false;
+    std::optional<std::uint32_t> owner;
+    std::vector<Span> pieces;
+
+    Span locate(std::uint32_t ip) {
+        if (ip >= initial.first && ip < initial.second) return initial;
+        if (!bounded || (fragment && ip < initial.first)) return {};
+        for (const auto &span : pieces)
+            if (ip >= span.first && ip < span.second) return span;
+        if (!owner) {
+            const auto p = image.runtime_piece(initial.first);
+            owner = p ? p->entry : UINT32_MAX;
+        }
+        const auto p = image.runtime_piece(ip);
+        if (!p || p->entry != *owner || (p->begin <= initial.first && initial.first < p->end)) return {};
+        pieces.emplace_back(p->begin, p->end);
+        return pieces.back();
     }
 };
 } // namespace dfa::native

@@ -23,6 +23,11 @@ public:
     std::span<const std::uint8_t> bytes() const noexcept { return {data_, size_}; }
     std::size_t size() const noexcept { return size_; }
     const std::string& error() const noexcept { return error_; }
+#ifdef _WIN32
+    void *native_handle() const noexcept { return file_; }
+#else
+    int native_handle() const noexcept { return fd_; }
+#endif
     // Metadata belongs to the opened handle; hashing uses the same mapped bytes
     // as the caller's parser. This is not an immutable copy under concurrent writes.
     FileSnapshot snapshot() const;

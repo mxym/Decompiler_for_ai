@@ -230,6 +230,10 @@ __kernel void decode_pages(__global const uchar *data, __global const uchar *for
                                   ((uint)base[j + 3] << 24));
                 }
                 long target = (long)after + disp;
+                // A transfer outside a bounded piece may reach a cold piece
+                // owned by the same unwind chain. The host checks that metadata.
+                if (!(r.inferred & 1) && kind != 6 && (target < 0 || target >= r.extent))
+                    return;
                 if (target >= 0 && target < r.extent && (kind == 6 || !(r.inferred & 1) || at || kind > 3 || !target)) {
                     if (target >= r.size || (marks[target] & 16))
                         return;
@@ -239,18 +243,15 @@ __kernel void decode_pages(__global const uchar *data, __global const uchar *for
                 }
             }
             if (kind != 1 && kind != 2 && kind != 3) {
-                if (kind == 4 || kind == 5)
-                    marks[at] |= 64;
                 at = after;
                 continue;
             }
-            marks[at] |= 64;
         }
         if (!sp)
             break;
         at = pending[--sp];
     }
-    uint row = 0, written = 0, block = 1, after = 0;
+    uint row = 0, written = 0;
     for (at = 0; at < high && written < limit;) {
         uchar mark = marks[at];
         uint n = mark & 15;
@@ -259,10 +260,8 @@ __kernel void decode_pages(__global const uchar *data, __global const uchar *for
             continue;
         }
         if (row++ >= skip)
-            page[1 + written++] = (at << 8) | n | ((block || after != at || (mark & 32)) ? 128u : 0u);
-        block = mark & 64;
-        after = at + n;
-        at = after;
+            page[1 + written++] = (at << 8) | n;
+        at += n;
     }
     page[0] = seen + 1;
 }

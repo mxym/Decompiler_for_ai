@@ -118,6 +118,7 @@ struct Frame {
     static constexpr auto unknown=INT64_MIN;
     std::int64_t sp=0, bp=unknown;
     bool entry_coordinates=true;
+    bool assumes_call_frame=false;
     std::int64_t value(ZydisRegister r) const {
         return r==ZYDIS_REGISTER_RSP ? sp : r==ZYDIS_REGISTER_RBP ? bp : unknown;
     }
@@ -132,6 +133,8 @@ bool call_to_next(const ZydisDecodedInstruction &ins) {
     return ins.meta.category==ZYDIS_CATEGORY_CALL && ins.meta.branch_type==ZYDIS_BRANCH_TYPE_NEAR &&
            ins.operand_width==64 && ins.raw.imm[0].is_relative && ins.raw.imm[0].value.s==0;
 }
+enum class CallEffect { Preserved, Convention, Unproved };
+CallEffect call_effect(const Decoder &,const Image &,std::uint32_t,const Instruction &,ZydisRegister);
 
 struct StackHistory {
     struct Write {
@@ -143,7 +146,7 @@ struct StackHistory {
     std::array<Write,128> writes;
     // Decode frame changes and memory writes once, only if a load needs
     // stack provenance. All coordinates use RSP at the start of this path.
-    StackHistory(const Decoder &decoder,const Image &image,std::span<const std::uint32_t> path) {
+    StackHistory(const Decoder &decoder,const Image &image,std::span<const std::uint32_t> path,bool allow_abi=false) {
         Frame frame;
         for (std::size_t i=0;i<path.size();++i) {
             before[i]=frame;
@@ -157,6 +160,12 @@ struct StackHistory {
                 if (call_to_next(op.ins) && frame.sp!=Frame::unknown) {
                     frame.sp-=8;
                     w={frame.sp,8,-1};
+                } else if (allow_abi && op.ins.meta.branch_type==ZYDIS_BRANCH_TYPE_NEAR && frame.entry_coordinates &&
+                           call_effect(decoder,image,path[i],op,ZYDIS_REGISTER_RBP)!=CallEffect::Unproved) {
+                    // A returning Win64 call preserves the frame coordinates.
+                    // The callee may still have written any incoming stack value.
+                    frame.assumes_call_frame=true;
+                    w.bytes=-1;
                 } else {
                     // An unknown return may pop arguments or change the frame.
                     // Start a fresh RSP coordinate system for subsequent spills.
@@ -252,13 +261,21 @@ std::optional<NativeLine> flag_producer(const Decoder &decoder,const Image &imag
             if (changed & required) {
                 const bool result_flags=!(required & ~(ZYDIS_CPUFLAG_ZF|ZYDIS_CPUFLAG_SF)) &&
                                         result_sets_zero_sign(ins,item.op);
-                if ((ins.mnemonic==ZYDIS_MNEMONIC_TEST || ins.mnemonic==ZYDIS_MNEMONIC_CMP || result_flags) &&
-                    (changed & required)==required && !(flags.undefined & required))
-                    return NativeLine{ip,decoder.format(item,image.pe.image_base+ip)};
+                const bool fp = scalar_compare_width(ins.mnemonic) != 0;
+                if ((fp || ins.mnemonic==ZYDIS_MNEMONIC_TEST || ins.mnemonic==ZYDIS_MNEMONIC_CMP || result_flags) &&
+                    (changed & required)==required && !(flags.undefined & required)) {
+                    auto text = decoder.format(item,image.pe.image_base+ip);
+                    if (fp) {
+                        const auto cond = float_branch_condition(image,ip,consumer.mnemonic);
+                        if (!cond.empty()) text += " ; taken when " + cond;
+                    }
+                    return NativeLine{ip,std::move(text)};
+                }
                 break;
             }
         }
         const auto category=ins.meta.category;
+        if (category==ZYDIS_CATEGORY_COND_BR && !opaque(ins)) continue;
         if (ins.mnemonic!=ZYDIS_MNEMONIC_LEA && category!=ZYDIS_CATEGORY_DATAXFER &&
             category!=ZYDIS_CATEGORY_CMOV && category!=ZYDIS_CATEGORY_SETCC &&
             category!=ZYDIS_CATEGORY_BINARY && category!=ZYDIS_CATEGORY_LOGICAL &&
@@ -268,7 +285,6 @@ std::optional<NativeLine> flag_producer(const Decoder &decoder,const Image &imag
     }
     return {};
 }
-enum class CallEffect { Preserved, Convention, Unproved };
 
 bool restores_input(const Decoder &decoder,const Image &image,std::span<const std::uint32_t> path,
                     unsigned first_write,unsigned last_write,ZydisRegister root) {
@@ -525,7 +541,7 @@ NativeAnswer local_query(const Image &image, NativeMode mode, std::uint32_t begi
             if (auto flags=flag_producer(decoder,image,current.ins,history,seen)) {
                 if (limit>1) out.lines.push_back(std::move(*flags));
                 else out.limited=true;
-                out.scope="flag producer on the local fall-through path";
+                out.scope=path ? "flag producer on a known predecessor path" : "flag producer on the local fall-through path";
             }
         }
         return out;
@@ -537,6 +553,14 @@ NativeAnswer local_query(const Image &image, NativeMode mode, std::uint32_t begi
         reaches_entry=false;
     }
     std::optional<StackHistory> stack;
+    auto slot_at=[&](unsigned pos,const Instruction &op,const ZydisDecodedOperand &src) {
+        if (!stack) stack.emplace(decoder,image,std::span(history).first(pos+1),true);
+        const auto &frame=stack->before[pos];
+        const auto slot=frame.address(op,src);
+        if (slot!=Frame::unknown && frame.assumes_call_frame && out.scope.find("assumes Win64 call frame")==out.scope.npos)
+            out.scope+="; assumes Win64 call frame";
+        return slot;
+    };
     bool next_is_base=false;
     auto evidence=[&](std::uint32_t address,std::string text) {
         if (next_is_base) { text.insert(0,"base: "); next_is_base=false; }
@@ -624,6 +648,27 @@ NativeAnswer local_query(const Image &image, NativeMode mode, std::uint32_t begi
             }
             if (origin && origin->first_write_only) return out;
             const auto m=item.ins.mnemonic;
+            if (!n && item.ins.operand_count_visible==2 && item.op[1].type==ZYDIS_OPERAND_TYPE_MEMORY &&
+                (wanted==op.reg.value || (width==64 && op.size==32)) &&
+                (m==ZYDIS_MNEMONIC_ADD || m==ZYDIS_MNEMONIC_SUB || m==ZYDIS_MNEMONIC_IMUL ||
+                 m==ZYDIS_MNEMONIC_AND || m==ZYDIS_MNEMONIC_OR || m==ZYDIS_MNEMONIC_XOR)) {
+                const auto &src=item.op[1];
+                if (src.mem.base==ZYDIS_REGISTER_RSP || src.mem.base==ZYDIS_REGISTER_RBP) {
+                    const auto slot=slot_at(pos,item,src);
+                    if (slot!=Frame::unknown && reaches_entry && stack->before[pos].entry_coordinates) {
+                        const auto arg=StackHistory::argument_slot(slot,src.size);
+                        if (arg) {
+                            const auto def=stack->find(pos,slot,src.size,true);
+                            out.lines.back().text+=(def.argument ? " ; Win64 arg" : " ; at Win64 arg")+std::to_string(arg)+" slot";
+                            if (!def.argument && out.scope.find("stack value unresolved")==out.scope.npos) out.scope+="; stack value unresolved";
+                        }
+                    }
+                }
+                // The memory operand is in the instruction. Continue along the
+                // previous destination, including a chain of arithmetic updates.
+                wanted=op.reg.value;
+                break;
+            }
             if (!n && item.ins.operand_count_visible==2 && item.op[1].type==ZYDIS_OPERAND_TYPE_REGISTER &&
                 (wanted==op.reg.value || (width==64 && op.size==32)) &&
                 (m==ZYDIS_MNEMONIC_ADD || m==ZYDIS_MNEMONIC_SUB || m==ZYDIS_MNEMONIC_IMUL ||
@@ -672,8 +717,7 @@ NativeAnswer local_query(const Image &image, NativeMode mode, std::uint32_t begi
                 return out;
             }
             if (src.mem.base==ZYDIS_REGISTER_RSP || src.mem.base==ZYDIS_REGISTER_RBP) {
-                if (!stack) stack.emplace(decoder,image,std::span(history).first(pos+1));
-                const auto slot=stack->before[pos].address(item,src);
+                const auto slot=slot_at(pos,item,src);
                 if (slot!=Frame::unknown) {
                     if (address) {
                         if (reaches_entry && stack->before[pos].entry_coordinates)

@@ -6,6 +6,7 @@
 #include <span>
 #include <string_view>
 
+namespace dfa { class MappedFile; }
 namespace dfa::native {
 #ifdef _WIN32
 std::filesystem::path environment_path(const wchar_t *name);
@@ -13,7 +14,7 @@ std::filesystem::path environment_path(const wchar_t *name);
 std::filesystem::path cache_root();
 enum class CacheStamp { Basic, Precise, FileIdentity };
 std::filesystem::path cache_path(const std::filesystem::path &input, std::size_t size, std::string_view purpose,
-                                 CacheStamp stamp = CacheStamp::Basic);
+                                 CacheStamp stamp = CacheStamp::Basic, const MappedFile *source = nullptr);
 inline constexpr std::size_t xref_file_limit = 256u << 20;
 inline constexpr std::size_t xref_cache_file_count = 4096;
 bool save_cache_stream(const std::filesystem::path &path, std::size_t file_limit,

@@ -29,6 +29,7 @@ void discover(const Image &image, std::uint32_t start, std::optional<std::uint32
     const auto length = end ? std::min<std::size_t>(*end-start,region.size()) :
                               image.inferred_length(start,std::min<std::size_t>(region.size(),65536));
     const auto bound = std::uint64_t(start)+length;
+    FunctionRegions regions{image,{start,static_cast<std::uint32_t>(bound)},end.has_value(),code.fragment};
     // An overlapping executable section can change which bytes Image::at
     // selects. Ordinary functions stay in one contiguous file-backed span.
     const bool contiguous = image.contiguous_code(start, static_cast<std::size_t>(bound - start));
@@ -43,7 +44,8 @@ void discover(const Image &image, std::uint32_t start, std::optional<std::uint32
     std::vector<Iterator> deferred;
     auto resolve_switch = [&](Iterator jump) {
         auto prev=jump;
-        auto table=switch_at(image,jump->first,start,static_cast<std::uint32_t>(bound),[&](auto ip) {
+        const auto span=regions.locate(jump->first);
+        auto table=switch_at(image,jump->first,span.first,span.second,[&](auto ip) {
             return prev==code.ops.begin() ? 0u : ip-(--prev)->first;
         });
         if (!table) return false;
@@ -56,7 +58,8 @@ void discover(const Image &image, std::uint32_t start, std::optional<std::uint32
         auto ip = pending.back();
         pending.pop_back();
         auto next = code.ops.lower_bound(ip);
-        while (ip >= start && ip < bound) {
+        const auto span = regions.locate(ip);
+        while (ip >= span.first && ip < span.second) {
             if (next != code.ops.end() && next->first == ip)
                 break;
             if (next != code.ops.begin()) {
@@ -76,8 +79,8 @@ void discover(const Image &image, std::uint32_t start, std::optional<std::uint32
             }
             const auto inserted = code.ops.try_emplace(next, ip);
             auto &op = inserted->second;
-            const auto bytes = contiguous ? region.subspan(ip - start) : image.at(ip, true);
-            if (!decoder.read(bytes.first(std::min<std::size_t>(bytes.size(), bound - ip)), op.ins,
+            const auto bytes = contiguous && span == regions.initial ? region.subspan(ip - start) : image.at(ip, true);
+            if (!decoder.read(bytes.first(std::min<std::size_t>(bytes.size(), span.second - ip)), op.ins,
                               operands ? op.ops : nullptr)) {
                 code.ops.erase(inserted);
                 issue("invalid or truncated instruction");
@@ -96,7 +99,7 @@ void discover(const Image &image, std::uint32_t start, std::optional<std::uint32
                 const auto target = std::int64_t(after) + op.ins.raw.imm[0].value.s;
                 if (target >= 0 && target < image.pe.image_size) {
                     op.direct = static_cast<std::uint32_t>(target);
-                    if (target >= start && std::uint64_t(target) < bound) {
+                    if ((target >= span.first && target < span.second) || (branch && regions.locate(*op.direct).second)) {
                         code.has_targets = true;
                         if (branch && !(code.inferred && !code.fragment && ip == start && cat == ZYDIS_CATEGORY_UNCOND_BR))
                             pending.push_back(*op.direct);
@@ -113,7 +116,11 @@ void discover(const Image &image, std::uint32_t start, std::optional<std::uint32
                 op.no_return=exit_calls.stops(ip,op.direct);
             if (terminal(op))
                 break;
-            if (after >= bound) {
+            if (after == span.second) {
+                if (after < image.pe.image_size && regions.locate(static_cast<std::uint32_t>(after)).second) {
+                    pending.push_back(static_cast<std::uint32_t>(after));
+                    break;
+                }
                 if (code.inferred && length<region.size() && length<65536) {
                     issue("fall-through reaches another function entry");
                     code.resume_rva=static_cast<std::uint32_t>(after);
@@ -299,6 +306,8 @@ FlagAccess flag_access(const ZydisDecodedInstruction &ins) {
     if (!ins.cpu_flags)
         return {};
     const auto &f = *ins.cpu_flags;
+    if (scalar_compare_width(ins.mnemonic))
+        return {f.tested & arithmetic_flags, (f.modified | f.set_0 | f.set_1) & arithmetic_flags};
     FlagAccess result{f.tested & arithmetic_flags, 0};
     // Only unconditional, architecturally defined writes prove that an older
     // value is dead. A shift by CL, for example, can preserve every flag.
@@ -443,6 +452,23 @@ const char *compound_operator(ZydisMnemonic mnemonic) {
     }
 }
 
+const char *scalar_update(ZydisMnemonic m) {
+    switch (m) {
+    case ZYDIS_MNEMONIC_ADDSD: case ZYDIS_MNEMONIC_ADDSS: return "+";
+    case ZYDIS_MNEMONIC_SUBSD: case ZYDIS_MNEMONIC_SUBSS: return "-";
+    case ZYDIS_MNEMONIC_MULSD: case ZYDIS_MNEMONIC_MULSS: return "*";
+    case ZYDIS_MNEMONIC_DIVSD: case ZYDIS_MNEMONIC_DIVSS: return "/";
+    default: return nullptr;
+    }
+}
+
+std::string scalar_value(const Image &image, std::uint32_t ip, const FunctionOp &op,
+                         const ZydisDecodedOperand &v, unsigned bits) {
+    const auto type = "f" + std::to_string(bits);
+    if (v.type == ZYDIS_OPERAND_TYPE_REGISTER) return reg(v.reg.value) + "." + type;
+    return type + "[" + location(image, ip, op, v, true) + "]";
+}
+
 // Classify without formatting operands. This also establishes the function-wide
 // inline-assembly scope when the caller requests just one page.
 bool can_lift(const FunctionOp &op) {
@@ -459,6 +485,9 @@ bool can_lift(const FunctionOp &op) {
                              integer_operand(op.ops[0]));
     if (m == ZYDIS_MNEMONIC_PUSH || m == ZYDIS_MNEMONIC_POP)
         return ins.operand_width == 64 && op.ops[0].type == ZYDIS_OPERAND_TYPE_REGISTER && integer_operand(op.ops[0]);
+    if (scalar_update(m)) return true;
+    if ((m == ZYDIS_MNEMONIC_MOVAPD || m == ZYDIS_MNEMONIC_MOVAPS) &&
+        op.ops[0].type == ZYDIS_OPERAND_TYPE_REGISTER && op.ops[1].type == ZYDIS_OPERAND_TYPE_REGISTER) return true;
     if (ins.operand_count_visible != 2 || !integer_operand(op.ops[0]) || !integer_operand(op.ops[1]))
         return false;
     switch (m) {
@@ -480,6 +509,13 @@ std::string statement(const Image &image, std::uint32_t ip, const FunctionOp &op
     const auto m = ins.mnemonic;
     const char *assign = compact ? "=" : " = ";
     const char *end = compact ? "" : ";";
+    if (const auto symbol = scalar_update(m)) {
+        const unsigned bits = op.ops[1].element_size;
+        return scalar_value(image,ip,op,op.ops[0],bits) + (compact ? "" : " ") + symbol +
+               (compact ? "=" : "= ") + scalar_value(image,ip,op,op.ops[1],bits) + end;
+    }
+    if (m == ZYDIS_MNEMONIC_MOVAPD || m == ZYDIS_MNEMONIC_MOVAPS)
+        return reg(op.ops[0].reg.value) + assign + reg(op.ops[1].reg.value) + end;
     if (m == ZYDIS_MNEMONIC_RET)
         return compact ? "ret" : "ret();";
     if (ins.meta.category == ZYDIS_CATEGORY_COND_BR)
@@ -540,6 +576,8 @@ ZydisMnemonic opposite(ZydisMnemonic m) {
     switch (m) {
     case ZYDIS_MNEMONIC_JZ:   return ZYDIS_MNEMONIC_JNZ;
     case ZYDIS_MNEMONIC_JNZ:  return ZYDIS_MNEMONIC_JZ;
+    case ZYDIS_MNEMONIC_JP:   return ZYDIS_MNEMONIC_JNP;
+    case ZYDIS_MNEMONIC_JNP:  return ZYDIS_MNEMONIC_JP;
     case ZYDIS_MNEMONIC_JS:   return ZYDIS_MNEMONIC_JNS;
     case ZYDIS_MNEMONIC_JNS:  return ZYDIS_MNEMONIC_JS;
     case ZYDIS_MNEMONIC_JB:   return ZYDIS_MNEMONIC_JNB;
@@ -554,8 +592,36 @@ ZydisMnemonic opposite(ZydisMnemonic m) {
     }
 }
 
+bool float_branch(ZydisMnemonic branch) {
+    switch (branch) {
+    case ZYDIS_MNEMONIC_JB: case ZYDIS_MNEMONIC_JNB: case ZYDIS_MNEMONIC_JBE: case ZYDIS_MNEMONIC_JNBE:
+    case ZYDIS_MNEMONIC_JP: case ZYDIS_MNEMONIC_JNP: case ZYDIS_MNEMONIC_JZ: case ZYDIS_MNEMONIC_JNZ: return true;
+    default: return false;
+    }
+}
+
+std::string float_condition(const Image &image, std::uint32_t ip, const FunctionOp &op, ZydisMnemonic branch) {
+    const auto bits = scalar_compare_width(op.ins.mnemonic);
+    const auto a = scalar_value(image,ip,op,op.ops[0],bits), b = scalar_value(image,ip,op,op.ops[1],bits);
+    // Unordered sets ZF, PF and CF. Each memory operand is evaluated once.
+    switch (branch) {
+    case ZYDIS_MNEMONIC_JB: return "!(" + a + " >= " + b + ")";
+    case ZYDIS_MNEMONIC_JNB: return a + " >= " + b;
+    case ZYDIS_MNEMONIC_JBE: return "!(" + a + " > " + b + ")";
+    case ZYDIS_MNEMONIC_JNBE: return a + " > " + b;
+    case ZYDIS_MNEMONIC_JP:
+    case ZYDIS_MNEMONIC_JNP:
+        return std::string(branch == ZYDIS_MNEMONIC_JNP ? "!" : "") +
+            (a == b ? "isnan(" + a + ")" : "isunordered(" + a + ", " + b + ")");
+    case ZYDIS_MNEMONIC_JZ: return "!islessgreater(" + a + ", " + b + ")";
+    case ZYDIS_MNEMONIC_JNZ: return "islessgreater(" + a + ", " + b + ")";
+    default: return {};
+    }
+}
+
 std::string predicate(const Image &image, decltype(FunctionCode::ops)::const_iterator cmp, ZydisMnemonic branch, bool compact) {
     const auto &[ip, op] = *cmp;
+    if (scalar_compare_width(op.ins.mnemonic)) return float_condition(image, ip, op, branch);
     const auto &lhs = op.ops[0], &rhs = op.ops[1];
     auto left = value(image, ip, op, lhs, compact && rhs.type == ZYDIS_OPERAND_TYPE_REGISTER ? rhs.size : 0);
     auto right = value(image, ip, op, rhs, compact && lhs.type == ZYDIS_OPERAND_TYPE_REGISTER ? lhs.size : 0);
@@ -631,12 +697,13 @@ void shape_branches(FunctionCode &code) {
         if (it != code.ops.begin() && !op.incoming) {
             auto &[prev, cmp] = *std::prev(it);
             const auto m = cmp.ins.mnemonic;
-            if (prev + cmp.ins.length == ip && (m == ZYDIS_MNEMONIC_CMP || m == ZYDIS_MNEMONIC_TEST) &&
-                cmp.ins.cpu_flags && !(cmp.ins.attributes & special_prefix) && integer_operand(cmp.ops[0]) &&
-                integer_operand(cmp.ops[1])) {
+            const bool fp = scalar_compare_width(m) && float_branch(op.ins.mnemonic) && !cmp.ins.avx.has_sae;
+            const bool integer_cmp = (m == ZYDIS_MNEMONIC_CMP || m == ZYDIS_MNEMONIC_TEST) &&
+                integer_operand(cmp.ops[0]) && integer_operand(cmp.ops[1]) &&
+                comparison_supported(m, op.ins.mnemonic) && comparison_supported(m, opposite(op.ins.mnemonic));
+            if (prev + cmp.ins.length == ip && (fp || integer_cmp) && cmp.ins.cpu_flags && !(cmp.ins.attributes & special_prefix)) {
                 const auto &f = *cmp.ins.cpu_flags;
-                if (!(op.live_flags_after & written_flags(f)) && comparison_supported(m, op.ins.mnemonic) &&
-                    comparison_supported(m, opposite(op.ins.mnemonic))) {
+                if (!(op.live_flags_after & written_flags(f))) {
                     cmp.folded = true;
                     op.comparisons = 1;
                     join_previous(code, std::prev(it), it);
@@ -765,6 +832,8 @@ NativeAnswer assembly_page(const ZydisFormatter &fmt, const Image &image, const 
     answer.limited = count < code.ops.size() - first;
     if (!count)
         return answer;
+    if (!compact)
+        answer.lines.reserve(count);
     auto it = code.ops.begin();
     // Session pages can seek in either direction. Remember one iterator per
     // 64 instructions so reading every page walks the map only once to index it.
@@ -793,7 +862,7 @@ NativeAnswer assembly_page(const ZydisFormatter &fmt, const Image &image, const 
             text = intel_decoder().read(bytes, visible.ins, visible.ops) ? instruction_text(fmt, image, ip, visible)
                                                                          : "(unformatted instruction)";
         }
-        if (block || ip != after || op.incoming)
+        if (!compact || block || ip != after || op.incoming)
             answer.lines.push_back({ip, std::move(text)});
         else {
             answer.lines.back().text += '\n';
@@ -1070,7 +1139,9 @@ FunctionBody plan_body(FunctionCode &code) {
                 if (i>first+1) text+=".."+std::to_string(i-1);
                 text+=":+0x"+hex_rva(s.targets[first])+", ";
             }
-            literal(ip,text+"default:+0x"+hex_rva(s.otherwise)+" }");
+            if (s.otherwise) text+="default:+0x"+hex_rva(*s.otherwise);
+            else text.resize(text.size()-2); // Last target ended in ", ".
+            literal(ip,text+" }");
             meaningful=true;
         } else if (nops > 1) {
             literal(ip, "/* " + std::to_string(nops) + " NOPs, " + std::to_string(after - ip) + " bytes */");
@@ -1297,6 +1368,13 @@ NativeAnswer body_page(const Image &image, const FunctionCode &code, FunctionBod
 }
 } // namespace
 
+std::string float_branch_condition(const Image &image, std::uint32_t ip, ZydisMnemonic branch) {
+    FunctionOp op;
+    if (!float_branch(branch) || !intel_decoder().read(image.at(ip,true),op.ins,op.ops) ||
+        !scalar_compare_width(op.ins.mnemonic)) return {};
+    return float_condition(image,ip,op,branch);
+}
+
 std::string format_flow_instruction(const Image &image, std::uint32_t rva, unsigned length,
                                     std::optional<std::uint32_t> direct) {
     FunctionOp op{};
@@ -1365,31 +1443,39 @@ NativeAnswer explain_function(const Image &image, std::uint32_t start, std::opti
         scope += "; partial: " + code.partial;
     if (mode == NativeMode::FunctionAssembly)
         return assembly_page(fmt, image, code, std::move(scope), limit, skip, recent != nullptr, recent);
-    std::string literal;
+    std::string pointer_return;
     if (!fragment && code.ops.size() == 2 && code.partial.empty()) {
         const auto &op = code.ops.begin()->second;
         const auto &[last, ret] = *code.ops.rbegin();
         if (start + op.ins.length == last && ret.ins.mnemonic == ZYDIS_MNEMONIC_RET &&
+            ret.ins.meta.branch_type == ZYDIS_BRANCH_TYPE_NEAR && !ret.ins.operand_count_visible &&
+            !((op.ins.attributes | ret.ins.attributes) & special_prefix) &&
             op.ins.mnemonic == ZYDIS_MNEMONIC_LEA && op.ops[0].type == ZYDIS_OPERAND_TYPE_REGISTER &&
             op.ops[0].reg.value == ZYDIS_REGISTER_RAX && op.ops[1].type == ZYDIS_OPERAND_TYPE_MEMORY &&
             op.ops[1].mem.base == ZYDIS_REGISTER_RIP) {
             const auto address = std::int64_t(last) + op.ops[1].mem.disp.value;
-            if (address >= 0 && address < image.pe.image_size) literal = image.literal(static_cast<std::uint32_t>(address));
+            if (address >= 0 && address < image.pe.image_size) {
+                const auto rva = static_cast<std::uint32_t>(address);
+                pointer_return = "image+0x" + hex_rva(rva);
+                const auto preview = image.literal(rva);
+                // A printable byte prefix does not establish the pointed-to type.
+                if (!preview.empty()) pointer_return += " /* bytes " + preview + " */";
+            }
         }
     }
-    if (literal.empty() && mode == NativeMode::Explain && code.ops.size() <= 2 && terminal(code.ops.rbegin()->second))
+    if (pointer_return.empty() && mode == NativeMode::Explain && code.ops.size() <= 2 && terminal(code.ops.rbegin()->second))
         return assembly_page(fmt, image, code, std::move(scope), limit, skip, true, recent, true);
 
     std::optional<std::string> local_leaf;
     auto &leaf = recent ? recent->leaf : local_leaf;
     if (!fragment && (!recent || !recent->checked_leaf)) {
-        leaf = literal.empty() ? leaf_return(code, start) : std::optional{literal};
+        leaf = pointer_return.empty() ? leaf_return(code, start) : std::optional{pointer_return};
         if (recent)
             recent->checked_leaf = true;
     }
     if (leaf) {
         const std::string expression = "return " + *leaf + (mode == NativeMode::Explain ? "" : ";");
-        if (mode == NativeMode::Explain && literal.empty()) {
+        if (mode == NativeMode::Explain && pointer_return.empty()) {
             const auto cost = estimate(expression);
             if (cost >= 2 * code.ops.size() + 4) {
                 // Leaf evaluation is bounded at 64 instructions. Resolve close
@@ -1412,6 +1498,10 @@ NativeAnswer explain_function(const Image &image, std::uint32_t start, std::opti
         }
         NativeAnswer answer;
         answer.scope = "pseudo-C" + scope;
+        if (pointer_return.empty()) {
+            answer.scope += "; RAX result";
+            if (leaf->find("arg") != leaf->npos) answer.scope += ", assumes Win64 arguments";
+        }
         if (mode == NativeMode::Explain) {
             if (!skip && limit)
                 answer.lines.push_back({start, expression});

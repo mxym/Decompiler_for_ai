@@ -38,7 +38,7 @@ void describe(NativeAnswer &result, const Stats &s) {
     if (s.rows < s.table_rows && s.stop == Complete)
         result.scope += "; partial: truncated .pdata";
     if (s.issues & BadEntry) result.scope += "; invalid entry";
-    if (s.issues & BadPdata) result.scope += "; invalid .pdata";
+    if (s.issues & BadPdata) result.scope += "; invalid .pdata (rows counted as examined)";
     if (s.issues & BadExports) result.scope += "; incomplete exports";
     if (s.issues & BadTls) result.scope += "; incomplete TLS";
     if (s.issues & BadGuard) result.scope += "; incomplete CFG";

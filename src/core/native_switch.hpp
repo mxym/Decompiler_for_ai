@@ -5,7 +5,9 @@
 
 namespace dfa::native {
 struct SwitchTable {
-    std::uint32_t compare, otherwise, proof_start;
+    std::uint32_t compare;
+    std::optional<std::uint32_t> otherwise;
+    std::uint32_t proof_start;
     std::string selector;
     std::vector<std::uint32_t> targets;
     bool alternate_entry = false;

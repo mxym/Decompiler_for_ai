@@ -72,9 +72,9 @@ def eval_u32(node, arg):
         return arg
     if isinstance(node, ast.Constant) and type(node.value) is int:
         return node.value
-    if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "u32":
+    if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id in ("u32","u64"):
         assert len(node.args) == 1 and not node.keywords
-        return eval_u32(node.args[0], arg) & 0xffffffff
+        return eval_u32(node.args[0], arg) & ((1 << int(node.func.id[1:])) - 1)
     if isinstance(node, ast.BinOp):
         ops = {ast.Add: operator.add, ast.Sub: operator.sub, ast.BitXor: operator.xor, ast.Mult: operator.mul,
                ast.BitAnd: operator.and_, ast.RShift: operator.rshift, ast.LShift: operator.lshift}
@@ -319,7 +319,8 @@ def main():
         assert "asm { pxor xmm0, xmm0 }" in simd, simd
         assert query("--explain=entry")["scope"].startswith("assembly")
         joined = query("--function-asm=entry")
-        assert len(joined["lines"]) == 1 and "\nret" in joined["lines"][0]["text"]
+        assert [row["rva"] for row in joined["lines"]] == [0x1000, 0x1004]
+        assert joined["lines"][1]["text"] == "ret"
         part=query("--function-asm=entry","--native-limit=1")
         rest=query("--function-asm=entry","--native-skip=1")
         assert part["next_skip"]==1 and rest["lines"]==[{"rva":0x1004,"text":"ret"}]

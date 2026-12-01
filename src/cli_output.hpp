@@ -212,6 +212,8 @@ struct SessionAddresses {
         for (const auto &hit : answer.hits)
             rows.push_back({hit.offset, !hit.mapped ? "off:" : hit.encoding == "utf16le" ? "wstr:" : "str:"});
         for (const auto &line : answer.lines) rows.push_back({line.rva, {}});
+        for (const auto &function : answer.functions)
+            for (const auto &line : function.lines) rows.push_back({line.rva, {}});
         if (!rows.empty() && (offsets || mode == dfa::NativeMode::References || mode == dfa::NativeMode::Guards)) {
             auto &page=recent[next_page++ % recent.size()];
             page.numbers.clear();
@@ -269,10 +271,34 @@ struct SessionAddresses {
     }
 };
 
+struct SessionPage {
+    dfa::NativeMode mode;
+    std::string address, from;
+    std::uint32_t limit, skip;
+
+    static std::optional<SessionPage> after(const dfa::NativeRequest &q, const dfa::NativeAnswer &result) {
+        using M = dfa::NativeMode;
+        if (!result.limited && std::none_of(result.functions.begin(), result.functions.end(),
+                                             [](const auto &fn) { return fn.limited; })) return {};
+        if (q.mode == M::Search || q.mode == M::SearchNext)
+            return SessionPage{M::SearchNext, {}, {}, q.limit, 0};
+        if (!result.next_address.empty())
+            return SessionPage{q.mode, result.next_address, {}, q.limit, 0};
+        if (result.next_rva) {
+            char buf[8];
+            const auto end = std::to_chars(buf, buf + sizeof(buf), *result.next_rva, 16).ptr;
+            return SessionPage{q.mode, "0x" + std::string(buf, end), {}, q.limit, 0};
+        }
+        if (q.skip > UINT32_MAX - q.limit) return {};
+        return SessionPage{q.mode, std::string(q.location), std::string(q.from), q.limit, q.skip + q.limit};
+    }
+};
+
 inline dfa::NativeAnswer read_native_addresses(const dfa::SessionLookup &lookup, dfa::NativeMode mode, std::uint32_t limit,
                                          std::uint32_t skip, std::string_view from, bool compact) {
     std::string prior_scope;
     SessionAddresses previous;
+    std::optional<SessionPage> page;
     // A full address list or a literal search term still has a bounded input size.
     char row[65537];
     while (std::cout) {
@@ -283,19 +309,25 @@ inline dfa::NativeAnswer read_native_addresses(const dfa::SessionLookup &lookup,
             if (size && row[size - 1] == '\r')
                 --size;
             request.location = std::string_view(row, size);
-            if (mode == dfa::NativeMode::Session && !parse_session_row(request.location, request))
-                result.error = "expected MODE ADDRESS [LIMIT [SKIP [FROM]]]";
-            else {
-                std::string location, origin;
-                if (mode == dfa::NativeMode::Session &&
-                    request.mode != dfa::NativeMode::Search && request.mode != dfa::NativeMode::SearchNext) {
+            std::string location, origin;
+            if (mode == dfa::NativeMode::Session) {
+                if (request.location == "next") {
+                    if (page) request = {page->mode, page->address, page->limit, page->skip, page->from, compact};
+                    else result.error = "no next page";
+                } else if (!parse_session_row(request.location, request)) {
+                    result.error = "expected MODE ADDRESS [LIMIT [SKIP [FROM]]] or next";
+                } else if (request.mode != dfa::NativeMode::Search && request.mode != dfa::NativeMode::SearchNext) {
                     if (request.location.find('@')!=request.location.npos)
                         result.error=previous.expand(request.location,request.mode,location,request.location);
                     else result.error=previous.ambiguity(request.location);
                     if (result.error.empty() && request.from.starts_with('@'))
                         result.error=previous.expand(request.from,dfa::NativeMode::Assembly,origin,request.from);
                 }
-                if (result.error.empty()) result = lookup(request);
+            }
+            if (result.error.empty()) {
+                result = lookup(request);
+                if (mode == dfa::NativeMode::Session && result.error.empty())
+                    page = SessionPage::after(request, result);
             }
         } else if (std::cin.bad()) {
             result.error = "could not read native query input";

@@ -8,11 +8,14 @@ struct FlowRange {
     std::uint32_t start;
     std::optional<std::uint32_t> end;
     bool operator==(const FlowRange &) const = default;
-    bool large_assembly() const { return end && *end-start > 4096u*15u; }
+    // A byte is the minimum x86 instruction size. Even a relatively short
+    // runtime function can contain more than 4096 reachable instructions.
+    bool large_assembly() const { return end && *end-start > 4096; }
 };
 struct BatchFunction {
     std::string address;
     std::optional<FlowRange> range;
+    std::uint32_t handler = 0;
 };
 class FlowSession {
 public:

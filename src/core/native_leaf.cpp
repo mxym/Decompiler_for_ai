@@ -32,6 +32,9 @@ Value narrow(Value v, unsigned bits) {
         const auto precedence=bits<=v.low_width ? v.precedence : Atom;
         return modular(bits,low_term(v,bits,0),precedence);
     }
+    // In C the enclosing cast happens after a shift, addition or product.
+    // Preserve a zero-extended input before a wider machine operation.
+    if (bits == 64 && v.width < bits) return {cast(bits,v.text),bits};
     v.width = bits;
     return v;
 }
@@ -76,6 +79,14 @@ std::optional<Value> read_reg(const State &s, ZydisRegister reg) {
 std::optional<Value> operand(const State &s, const ZydisDecodedOperand &op, unsigned bits) {
     if (op.type == ZYDIS_OPERAND_TYPE_REGISTER)
         return read_reg(s, op.reg.value);
+    // This evaluator rejects calls, stores and instructions that modify RSP.
+    // The Win64 home area is not an input argument and a subslot is not a slot.
+    if (op.type == ZYDIS_OPERAND_TYPE_MEMORY && op.mem.type == ZYDIS_MEMOP_TYPE_MEM &&
+        op.mem.base == ZYDIS_REGISTER_RSP && op.mem.index == ZYDIS_REGISTER_NONE &&
+        op.mem.segment == ZYDIS_REGISTER_SS && op.mem.disp.value >= 40 && !(op.mem.disp.value % 8) &&
+        op.size && op.size <= 64) {
+        return narrow({"arg" + std::to_string(op.mem.disp.value / 8),64}, op.size);
+    }
     if (op.type == ZYDIS_OPERAND_TYPE_IMMEDIATE) {
         auto n = op.imm.value.u;
         if (bits < 64)
@@ -246,7 +257,7 @@ std::optional<Value> compute(const FunctionOp &op, State &s) {
     if (m == ZYDIS_MNEMONIC_MOV || m == ZYDIS_MNEMONIC_MOVZX || m == ZYDIS_MNEMONIC_MOVSX ||
         m == ZYDIS_MNEMONIC_MOVSXD) {
         auto v = operand(s, op.ops[1], width);
-        if (op.ops[1].type == ZYDIS_OPERAND_TYPE_MEMORY) {
+        if (!v && op.ops[1].type == ZYDIS_OPERAND_TYPE_MEMORY) {
             const auto &mem = op.ops[1].mem;
             if (!s.memory_read.empty() || mem.segment == ZYDIS_REGISTER_FS || mem.segment == ZYDIS_REGISTER_GS)
                 return {};
@@ -427,6 +438,33 @@ std::optional<std::string> comparison_condition(ZydisMnemonic operation, ZydisMn
 std::optional<std::string> leaf_return(const FunctionCode &code, std::uint32_t entry) {
     if (!code.partial.empty() || code.ops.size() > 64)
         return {};
+    // Some native ABIs return a pair in RAX and RDX. Retain independent
+    // writes to RDX even when the compiler computes RAX afterwards.
+    const auto is_rdx=[](ZydisRegister r) {
+        return ZydisRegisterGetLargestEnclosing(ZYDIS_MACHINE_MODE_LONG_64,r)==ZYDIS_REGISTER_RDX;
+    };
+    for (auto it=code.ops.begin(); it!=code.ops.end(); ++it) {
+        if (it->second.ins.mnemonic!=ZYDIS_MNEMONIC_RET || it==code.ops.begin()) continue;
+        auto prior=it;
+        while (prior!=code.ops.begin()) {
+            const auto next=prior--;
+            const auto &op=prior->second;
+            if (prior->first+op.ins.length!=next->first) break;
+            const auto category=op.ins.meta.category;
+            if (category==ZYDIS_CATEGORY_RET || category==ZYDIS_CATEGORY_CALL ||
+                category==ZYDIS_CATEGORY_COND_BR || category==ZYDIS_CATEGORY_UNCOND_BR) break;
+            bool read=false;
+            for (unsigned i=0;i<op.ins.operand_count_visible;++i) {
+                const auto &v=op.ops[i];
+                if (v.type==ZYDIS_OPERAND_TYPE_REGISTER && is_rdx(v.reg.value)) {
+                    if (v.actions & ZYDIS_OPERAND_ACTION_MASK_WRITE) return {};
+                    read |= (v.actions & ZYDIS_OPERAND_ACTION_MASK_READ)!=0;
+                } else if (v.type==ZYDIS_OPERAND_TYPE_MEMORY)
+                    read |= is_rdx(v.mem.base) || is_rdx(v.mem.index);
+            }
+            if (read || op.incoming) break;
+        }
+    }
     unsigned fuel = 128;
     return evaluate(code, entry, {}, fuel, 0);
 }

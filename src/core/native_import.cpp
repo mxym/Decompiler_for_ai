@@ -1,5 +1,6 @@
 #include "native_decode.hpp"
 #include "native_image.hpp"
+#include <array>
 #include <cstring>
 
 namespace dfa::native {
@@ -16,41 +17,51 @@ std::string_view identifier(std::span<const std::uint8_t> bytes) {
         const auto c=bounded[i];
         if (!c) return {reinterpret_cast<const char *>(bytes.data()),i};
         if (!((c>='a' && c<='z') || (c>='A' && c<='Z') || (c>='0' && c<='9') ||
-              c=='.' || c=='_' || c=='-' || c=='@' || c=='?' || c=='$')) break;
+              c=='.' || c=='_' || c=='-' || c=='+' || c=='@' || c=='?' || c=='$')) break;
     }
     return {};
 }
 
 // Require a terminated descriptor table and terminated, file-backed thunk
 // arrays. Ambiguous overlapping slots retain their original memory operand.
-std::vector<Image::ImportRange> import_ranges(const Image &image) {
-    const auto dir=image.import_directory;
+std::vector<Image::ImportRange> read_import_ranges(const Image &image, PeDirectoryInfo dir, bool delayed) {
+    if (!dir.present) return {};
+    const unsigned stride = delayed ? 32 : 20;
     auto descriptors=image.at(dir.rva);
     descriptors=descriptors.first(std::min<std::size_t>(dir.size,descriptors.size()));
     std::vector<Image::ImportRange> ranges;
     std::size_t budget=262144;
-    while (descriptors.size()>=20 && ranges.size()<4096) {
+    while (descriptors.size()>=stride && ranges.size()<4096) {
         const auto *row=descriptors.data();
-        if (std::all_of(row,row+20,[](auto v){return v==0;})) {
-            std::sort(ranges.begin(),ranges.end(),[](auto a,auto b){return a.first<b.first;});
-            for (std::size_t i=1;i<ranges.size();++i)
-                if (std::uint64_t(ranges[i-1].first)+8ull*ranges[i-1].count>ranges[i].first) return {};
-            return ranges;
-        }
-        const auto name=integer<std::uint32_t>(row+12), iat=integer<std::uint32_t>(row+16);
-        auto lookup=integer<std::uint32_t>(row);
-        if (!lookup) lookup=iat;
-        if (!iat || !name || identifier(image.at(name)).empty()) return {};
+        if (std::all_of(row,row+stride,[](auto v){return v==0;})) return ranges;
+        if (delayed && integer<std::uint32_t>(row)!=1) return {};
+        const auto name=integer<std::uint32_t>(row+(delayed ? 4 : 12));
+        const auto iat=integer<std::uint32_t>(row+(delayed ? 12 : 16));
+        auto lookup=integer<std::uint32_t>(row+(delayed ? 16 : 0));
+        if (!lookup && !delayed) lookup=iat;
+        if (!lookup) return {};
+        // Keep all structurally valid slots in the overlap check, including
+        // modules whose names cannot be represented as a query token.
+        if (!iat || !name || image.at(name).empty()) return {};
         const auto thunks=image.at(lookup), slots=image.at(iat);
         const auto limit=std::min({budget, thunks.size()/8, slots.size()/8});
         std::uint32_t n=0;
         while (n<limit && integer<std::uint64_t>(thunks.data()+8*n)) ++n;
         if (n==limit) return {};
-        ranges.push_back({iat,lookup,name,n});
+        ranges.push_back({iat,lookup,name,n,delayed});
         budget-=n+1;
-        descriptors=descriptors.subspan(20);
+        descriptors=descriptors.subspan(stride);
     }
     return {};
+}
+std::vector<Image::ImportRange> import_ranges(const Image &image) {
+    auto ranges = read_import_ranges(image,image.import_directory,false);
+    auto delay = read_import_ranges(image,image.xref_dirs.delay_imports,true);
+    ranges.insert(ranges.end(),delay.begin(),delay.end());
+    std::sort(ranges.begin(),ranges.end(),[](auto a,auto b){return a.first<b.first;});
+    for (std::size_t i=1;i<ranges.size();++i)
+        if (std::uint64_t(ranges[i-1].first)+8ull*ranges[i-1].count>ranges[i].first) return {};
+    return ranges;
 }
 std::span<const std::uint8_t> runtime_table(const Image &image) {
     const auto table=image.at(image.pe.exception.rva);
@@ -65,17 +76,86 @@ std::size_t next_runtime(std::span<const std::uint8_t> table,std::uint32_t rva) 
     }
     return lo;
 }
+
+struct RuntimeRow {
+    std::uint32_t begin, end, unwind;
+    bool operator==(const RuntimeRow &) const = default;
+};
+static_assert(sizeof(RuntimeRow) == 12);
+
+struct UnwindInfo {
+    bool valid = false;
+    std::optional<RuntimeRow> parent;
+    std::uint32_t handler = 0;
+};
+UnwindInfo unwind_info(const Image &image, const RuntimeRow &row) {
+    if (!row.unwind || (row.unwind & 3)) return {};
+    const auto bytes = image.at(row.unwind);
+    if (bytes.size() < 4 || (bytes[0] & 7) != 1) return {};
+    const auto flags = bytes[0] >> 3;
+    const unsigned tail = 4 + 2 * ((unsigned(bytes[2]) + 1) & ~1u);
+    if (flags <= 3) {
+        if (bytes.size() < tail + (flags ? 4 : 0)) return {};
+        return {true, {}, flags ? integer<std::uint32_t>(bytes.data()+tail) : 0};
+    }
+    if (flags != 4 || bytes.size() < tail + sizeof(RuntimeRow)) return {};
+    return {true, integer<RuntimeRow>(bytes.data() + tail)};
+}
 } // namespace
 
-std::optional<std::pair<std::uint32_t, std::uint32_t>> Image::function_range(std::uint32_t rva) const {
+std::optional<Image::RuntimePiece> Image::runtime_piece(std::uint32_t rva) const {
     const auto table=runtime_table(*this);
     const auto lo=next_runtime(table,rva);
     if (!lo) return {};
-    const auto row=table.data()+(lo-1)*12;
-    const auto begin=integer<std::uint32_t>(row), end=integer<std::uint32_t>(row+4);
-    if (begin<=rva && rva<end && end<=pe.image_size && !at(begin,true).empty())
-        return std::pair{begin,end};
-    return {};
+    auto row_at = [&](std::size_t i) { return integer<RuntimeRow>(table.data() + i * 12); };
+    const auto selected = row_at(lo - 1);
+    if (selected.begin > rva || rva >= selected.end || selected.end > pe.image_size ||
+        at(selected.begin, true).empty()) return {};
+    const RuntimePiece single{selected.begin, selected.end, selected.begin, selected.end};
+    // Resolve chained UNWIND_INFO without building a global unwind index.
+    // The copied row may lie on either side of the child in RVA order.
+    // Validate the full triple, disjoint extents and a terminating owner chain.
+    const auto count = table.size() / 12;
+    if (!selected.unwind) return single;
+    auto root_of = [&](std::size_t index, std::uint32_t *handler = nullptr) -> std::optional<std::size_t> {
+        std::array<std::size_t,32> ancestors;
+        auto row = row_at(index);
+        for (unsigned n=0; n<ancestors.size(); ++n) {
+            const auto info = unwind_info(*this,row);
+            if (!info.valid) return {};
+            if (!info.parent) {
+                if (handler) *handler=info.handler;
+                return index;
+            }
+            const auto &parent = *info.parent;
+            if (parent.begin>=parent.end || parent.end>pe.image_size ||
+                (parent.begin<row.end && row.begin<parent.end) || at(parent.begin,true).empty()) return {};
+            ancestors[n]=index;
+            const auto pos=next_runtime(table,parent.begin);
+            if (!pos || row_at(pos-1)!=parent || (pos>1 && row_at(pos-2).begin==parent.begin)) return {};
+            index=pos-1;
+            if (std::find(ancestors.begin(),ancestors.begin()+n+1,index)!=ancestors.begin()+n+1) return {};
+            row=parent;
+        }
+        return {};
+    };
+    std::uint32_t handler = 0;
+    const auto root = root_of(lo-1,&handler);
+    if (!root) return single;
+    const auto first = *root;
+    const auto primary = row_at(first);
+    auto end = primary.end;
+    const auto mapped = at(primary.begin, true).size();
+    for (auto i = first + 1; i < count; ++i) {
+        const auto child = row_at(i);
+        if (child.begin != end || child.end <= end || child.end - primary.begin > mapped) break;
+        const auto parent = unwind_info(*this, child).parent;
+        if (!parent || (*parent != primary && root_of(i)!=root)) break;
+        end = child.end;
+    }
+    // Never absorb an intervening unrelated function or raw section gap.
+    if (rva >= primary.begin && rva < end) return RuntimePiece{primary.begin, end, primary.begin, end, handler};
+    return RuntimePiece{primary.begin, end, selected.begin, selected.end, handler};
 }
 
 const std::vector<std::uint32_t> &Image::executable_exports() const {
@@ -191,15 +271,29 @@ std::string Image::export_label(std::uint32_t target) const {
     if (it==names_by_rva.end() || it->first!=target ||
         (it+1!=names_by_rva.end() && (it+1)->first==target) || at(target,true).empty()) return {};
     auto name=identifier(at(it->second));
-    if (name.empty() || name.size()>96 || name.find_first_of("@?$")!=name.npos || export_rva(name)!=target) return {};
+    if (name.empty() || name.size()>96 || export_rva(name)!=target) return {};
     // Names such as "face", "entry" or "sub_1000" also parse as addresses.
-    const bool reserved=name=="entry" || name=="-" || name=="L" || number(name) || name.starts_with("sub_") || name.starts_with("fn_") ||
+    const bool reserved=name=="entry" || name=="-" || name=="L" || name.starts_with('@') || number(name) || name.starts_with("sub_") || name.starts_with("fn_") ||
                         (name.starts_with('L') && number(name.substr(1)));
     return (reserved ? "export:" : "")+std::string(name);
 }
 
+namespace {
+std::string_view import_symbol(const Image &image, std::uint64_t thunk, std::array<char, 8> &ordinal) {
+    if (thunk & (UINT64_C(1) << 63)) {
+        if (thunk & UINT64_C(0x7fffffffffff0000)) return {};
+        ordinal[0] = '#';
+        const auto end = std::to_chars(ordinal.data() + 1, ordinal.data() + ordinal.size(), thunk & 0xffff).ptr;
+        return {ordinal.data(), static_cast<std::size_t>(end - ordinal.data())};
+    }
+    if (!thunk || thunk > UINT32_MAX) return {};
+    const auto record = image.at(static_cast<std::uint32_t>(thunk));
+    return record.size() < 3 ? std::string_view{} : identifier(record.subspan(2));
+}
+}
+
 std::string Image::import_slot_name(std::uint32_t slot) const {
-    if (!import_directory.present) return {};
+    if (!has_imports()) return {};
     std::call_once(import_once, [&] { imports.emplace(import_ranges(*this)); });
     const auto end=std::upper_bound(imports->begin(),imports->end(),slot,
                                     [](auto value,const auto &r){return value<r.first;});
@@ -209,16 +303,33 @@ std::string Image::import_slot_name(std::uint32_t slot) const {
     if (delta%8 || delta/8>=range.count) return {};
     const auto item=integer<std::uint64_t>(at(range.lookup+delta).data());
     const auto module=identifier(at(range.name));
-    if (item & (UINT64_C(1)<<63)) {
-        if (item & UINT64_C(0x7fffffffffff0000)) return {};
-        return std::string(module)+"!#"+std::to_string(item & 0xffff);
-    }
-    if (!item || item>UINT32_MAX) return {};
-    const auto record=at(static_cast<std::uint32_t>(item));
-    if (record.size()<3) return {};
-    const auto name=identifier(record.subspan(2));
+    if (module.empty()) return {};
+    std::array<char, 8> ordinal;
+    const auto name=import_symbol(*this, item, ordinal);
     if (name.empty()) return {};
     return std::string(module)+"!"+std::string(name);
+}
+
+std::optional<std::uint32_t> Image::import_slot(std::string_view qualified) const {
+    const auto bang = qualified.find('!');
+    if (!has_imports() || !bang || bang == qualified.npos || bang + 1 == qualified.size()) return {};
+    const auto module = qualified.substr(0, bang), name = qualified.substr(bang + 1);
+    std::call_once(import_once, [&] { imports.emplace(import_ranges(*this)); });
+    std::optional<std::uint32_t> found;
+    std::array<char, 8> ordinal;
+    const auto fold=[](char c) { return (c>='A' && c<='Z') ? char(c+'a'-'A') : c; };
+    for (const auto &range : *imports) {
+        const auto dll=identifier(at(range.name));
+        if (dll.size()!=module.size() || !std::equal(dll.begin(),dll.end(),module.begin(),
+            [&](char a,char b){return fold(a)==fold(b);})) continue;
+        const auto lookup = at(range.lookup);
+        for (std::uint32_t i = 0; i < range.count; ++i) {
+            if (import_symbol(*this, integer<std::uint64_t>(lookup.data() + 8ull * i), ordinal) != name) continue;
+            if (found) return {};
+            found = range.first + 8 * i;
+        }
+    }
+    return found;
 }
 
 const std::vector<std::uint32_t> &Image::nonreturning_imports() const {
@@ -226,6 +337,7 @@ const std::vector<std::uint32_t> &Image::nonreturning_imports() const {
     std::call_once(exits_once,[&] {
         std::call_once(import_once,[&] { imports.emplace(import_ranges(*this)); });
         for (const auto &range : *imports) {
+            if (range.delayed) continue;
             std::string dll(identifier(at(range.name)));
             for (char &c : dll) if (c>='A' && c<='Z') c=static_cast<char>(c+'a'-'A');
             const bool crt=dll=="msvcrt.dll" || dll=="ucrtbase.dll" || dll=="ucrtbased.dll" ||

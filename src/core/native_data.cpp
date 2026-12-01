@@ -64,7 +64,7 @@ std::string Image::literal(std::uint32_t rva) const {
     while (n < bound && printable(bytes[n])) ++n;
     if (n < 2 || n == bound || bytes[n] || !readonly_section(rva, n+1)) return {};
     const std::string_view text(reinterpret_cast<const char *>(bytes.data()), n);
-    if (!zip_detail::valid_utf8(text)) return {};
+    if (!zip_detail::valid_utf8(text) || text.find("*/") != text.npos) return {};
     std::string result = "\"";
     for (const char c : text) {
         switch (c) {
