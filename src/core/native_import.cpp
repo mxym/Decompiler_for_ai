@@ -190,6 +190,23 @@ std::optional<Image::RuntimePiece> Image::runtime_piece(std::uint32_t rva) const
     return RuntimePiece{primary.begin,end,selected.begin,selected.end,owner.handler,owner.data};
 }
 
+const Image::GuardSlots &Image::guard_slots() const {
+    if (xref_dirs.load_config.present) std::call_once(guard_once,[&] {
+        const auto &dir=xref_dirs.load_config;
+        const auto bytes=at(dir.rva);
+        if (dir.size<4 || bytes.size()<4) return;
+        const auto length=std::min<std::size_t>({dir.size,bytes.size(),integer<std::uint32_t>(bytes.data())});
+        const auto slot=[&](unsigned offset) -> std::uint32_t {
+            if (length<offset+8) return 0;
+            const auto va=integer<std::uint64_t>(bytes.data()+offset);
+            return va ? from_va(va).value_or(0) : 0;
+        };
+        guards.check=slot(112);
+        guards.dispatch=slot(120);
+    });
+    return guards;
+}
+
 const std::vector<std::uint32_t> &Image::executable_exports() const {
     // Leaf functions need no unwind row. Their exported entries still bound
     // an inferred body, including aliases and ordinal-only functions.
@@ -234,7 +251,7 @@ std::optional<std::uint32_t> Image::preceding_export(std::uint32_t target) const
     const auto it=std::upper_bound(exports.begin(),exports.end(),target);
     if (it==exports.begin()) return {};
     const auto start=*std::prev(it), delta=target-start;
-    if (delta>=65536 || delta>=at(start,true).size() || !contiguous_code(start,delta+1) ||
+    if (delta>=65536 || delta>=at(start,true).size() || (delta && runtime_piece(start)) || !contiguous_code(start,delta+1) ||
         inferred_length(start,delta+1)<=delta) return {};
     return start;
 }

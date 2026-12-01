@@ -20,6 +20,7 @@ struct FlowRange {
     // runtime function can contain more than 4096 reachable instructions.
     bool large_assembly() const { return end && *end-start > 4096; }
 };
+enum class InstructionPosition { Unknown, Unreached, Start, Interior, Fallthrough };
 struct BatchFunction {
     std::string address;
     std::optional<FlowRange> range;
@@ -31,7 +32,8 @@ public:
     ~FlowSession();
     NativeAnswer assembly(FlowRange range, unsigned limit, unsigned skip);
     bool has_large_body(FlowRange range) const;
-    bool inside_instruction(FlowRange range,std::uint32_t address);
+    InstructionPosition position(FlowRange range,std::uint32_t address);
+    NativeAnswer calls(FlowRange range,unsigned limit,unsigned skip);
     NativeAnswer body(FlowRange range, NativeMode mode, unsigned limit, unsigned skip);
     NativeAnswer assembly_batch(const std::vector<BatchFunction> &functions, unsigned limit, unsigned skip);
     NativeAnswer guards(FlowRange range, std::uint32_t target, unsigned limit, unsigned skip);

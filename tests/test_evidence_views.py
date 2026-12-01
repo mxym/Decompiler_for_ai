@@ -215,6 +215,74 @@ def check(exe, root):
     assert "jmp +0x1010" in str(one) and all(row["rva"]<neighbor for row in one["lines"])
     assert all(x["answer"]==one for x in query("--function-asm=entry,entry")["functions"])
 
+    # A Win64 leaf without unwind data still has provable instruction boundaries.
+    leaf=bytes.fromhex("89 c8 89 05 18 00 00 00 c3")
+    blob,(_,neighbor)=program([leaf,b"\xc3"])
+    pdata,size=struct.unpack_from("<II",blob,0x98+136)
+    struct.pack_into("<II",blob,0x98+136,pdata+12,size-12)
+    path.write_bytes(blob)
+    for mode in ("explain","decompile","function-asm","calls"):
+        assert query("--"+mode+"=1002")==query("--"+mode+"=entry")
+        assert "inside a decoded instruction" in run("--"+mode+"=1003").stderr
+    for mode in ("explain","decompile","branch","origin","guards"):
+        address="1008,eax" if mode=="origin" else "1008"
+        middle,=session(f"{mode} {address} 8 0 1003\n")
+        assert "inside a decoded instruction" in middle.get("error",""),middle
+    good,neighboring=session(f"explain entry 8 0 1002\nexplain entry 8 0 {neighbor:x}\n")
+    assert "fragment" in good["scope"] and "selected function range" in neighboring["error"]
+    padding,=session("explain entry 8 0 100a\n")
+    assert "not reached" in padding["error"]
+    batch=query("--function-asm=entry,1002,1003")["functions"]
+    assert batch[0]["answer"]==batch[1]["answer"] and "error" in batch[2]["answer"]
+    assert query("--asm=1003","--native-limit=1")["lines"][0]["rva"]==0x1003
+    # The user can still enter a possible block when an indirect jump hides
+    # a path. Absence from a partial traversal is insufficient to reject it.
+    blob[0x200:0x202]=bytes.fromhex("ff e0")
+    path.write_bytes(blob)
+    assert "fragment" in query("--explain=entry","--from=1002")["scope"]
+
+    # Local calls group identical direct targets by site count and never
+    # merge independent indirect calls or follow unreachable bytes after RET.
+    grouped=image()
+    body=bytes.fromhex("e8 1b000000 e8 16000000 ff d0 ff d0 c3 e8 1c000000")
+    grouped[0x200:0x200+len(body)]=body
+    path.write_bytes(grouped)
+    rows=query("--calls=entry")["lines"]
+    assert rows==[{"rva":0x1000,"text":"+0x1020 x2"},{"rva":0x100a,"text":"call rax"},
+                  {"rva":0x100c,"text":"call rax"}],rows
+    assert query("--calls=1030")["lines"]==[]
+    page1,page2,raw,callee=session("calls entry 2\nnext\nasm @1 1\nexplain +0x1020\n")
+    assert page1["next_skip"]==2 and not page2["limited"] and raw["lines"][0]["rva"]==0x100c
+    assert callee["lines"]==query("--explain=1020")["lines"]
+    assert query("--calls=entry","--native-skip=2")["lines"]==rows[2:]
+    assert query("--calls=entry","--native-skip=4294967295")["lines"]==[]
+    with zipfile.ZipFile(archive,"w",zipfile.ZIP_DEFLATED) as z:
+        z.writestr("calls.exe",grouped)
+    assert query("--zip-member=0","--calls=entry",source=archive)["lines"]==rows
+
+    # The loader may replace both CFG slots even in a read-only PE section.
+    # An unrelated pointer beside them retains its independently known target.
+    guarded=image()
+    struct.pack_into("<II",guarded,0x98+112+8*10,0x2000,148)
+    struct.pack_into("<I",guarded,0x400,148)
+    base=0x140000000
+    struct.pack_into("<QQ",guarded,0x400+112,base+0x20a0,base+0x20b0)
+    for off in (0x4a0,0x4b0,0x4c0):
+        struct.pack_into("<Q",guarded,off,base+(0x1040 if off==0x4c0 else 0x1020))
+    for i,slot in enumerate((0x20a0,0x20b0,0x20c0)):
+        off=0x200+6*i
+        guarded[off:off+6]=b"\xff\x15"+struct.pack("<i",slot-(0x1006+6*i))
+    guarded[0x212:0x21c]=bytes.fromhex("48 8b 05 97 10 00 00 ff d0 c3")
+    path.write_bytes(guarded)
+    calls,asm,body,placeholder,ordinary,slot=session(
+        "calls entry\nfunction-asm entry\nexplain entry\nxref 1020\nxref 1040\nxref 20b0\n")
+    for view in (calls,asm,body):
+        text="\n".join(row["text"] for row in view["lines"])
+        assert "CFG check" in text and "CFG dispatch via rax" in text and "-> +0x1020" not in text,text
+        assert "-> +0x1040" in text,text
+    assert not placeholder["lines"] and any(row["rva"]==0x100c for row in ordinary["lines"])
+    assert {row["rva"] for row in slot["lines"]}=={0x1006,0x1012}
+
     # An exported .bss counter has an RVA but no file offset. Both address
     # spellings find the reader, while the raw byte view reports the distinction.
     bss=image()

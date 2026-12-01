@@ -28,6 +28,7 @@ void help() {
         "dfa " DFA_VERSION " | static decompiler for AI\n"
         "dfa FILE [--explain=ADDR | --asm=ADDR | --function-asm=ADDR | --decompile=ADDR]\n"
         "dfa FILE --xref=TARGET [--native-limit=N] [--native-skip=N] [--json]\n"
+        "dfa FILE --calls=FUNCTION               Reachable calls made by one function\n"
         "dfa FILE --explain=FUNCTION --from=RVA      Explain the reachable body from this instruction\n"
         "dfa FILE --branch=ADDR | --origin=ADDR,REG [--from=ADDR]\n"
         "dfa FILE --guards=ADDR [--from=ENTRY]   Branch edges leading to an instruction\n"
@@ -85,6 +86,7 @@ Options parse(const std::vector<std::string> &args) {
         else if (key == "--linear-asm") mode(Mode::LinearAssembly, value);
         else if (key == "--bytes") mode(Mode::Bytes, value);
         else if (key == "--explain") mode(Mode::Explain, value);
+        else if (key == "--calls") mode(Mode::Calls, value);
         else if (key == "--function-asm") mode(Mode::FunctionAssembly, value);
         else if (key == "--decompile") mode(Mode::Decompile, value);
         else if (key == "--ghidra") mode(Mode::Ghidra, value);

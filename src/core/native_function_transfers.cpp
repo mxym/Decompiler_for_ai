@@ -67,7 +67,12 @@ bool function_transfer_notes(const Image &image,FunctionRegions &regions,std::sp
                 source={ZydisRegisterGetId(v.mem.base),true,false,v.mem.disp.value};
             else if (xref::indexed_pointer(ins,v)) source.table=true;
             else if (auto slot=xref::static_address(image,op.ip,ins,v)) {
-                if (auto target=slots.get(*slot)) result.values.push_back(*target);
+                const auto &guards=image.guard_slots();
+                if (*slot && *slot==guards.dispatch && *slot!=guards.check)
+                    notes[op.ip]=" ; CFG dispatch via rax";
+                else if (*slot && *slot==guards.check && *slot!=guards.dispatch)
+                    notes[op.ip]=" ; CFG check";
+                else if (auto target=slots.get(*slot)) result.values.push_back(*target);
             }
             if (source.table || source.reg>=0) result=paths.resolve(image,slots,op.ip,source);
         }

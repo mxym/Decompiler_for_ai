@@ -307,6 +307,58 @@ NativeAnswer reference_query(const native::Image &image, native::ReferenceIndex 
     return result;
 }
 
+struct FunctionLocations {
+    const native::Image &image;
+    std::optional<native::FlowSession> &session;
+    GpuMode gpu;
+
+    native::InstructionPosition position(native::FlowRange range,std::uint32_t at) const {
+        if (!session) session.emplace(image,gpu);
+        return session->position(range,at);
+    }
+    std::optional<std::uint32_t> candidate(std::uint32_t at) const {
+        if (auto named=image.preceding_export(at)) return named;
+        const auto start=image.pe.entry_rva;
+        if (!start || at<start || at-start>=65536) return {};
+        const auto size=std::size_t(at-start)+1;
+        if (size>image.at(start,true).size() || (at!=start && image.runtime_piece(start)) || !image.contiguous_code(start,size) ||
+            image.inferred_length(start,size)<size) return {};
+        return start;
+    }
+    std::optional<native::FlowRange> select(std::uint32_t at,const std::optional<native::Image::RuntimePiece> &owner) const {
+        if (owner) return native::FlowRange{owner->entry,owner->entry_end};
+        if (const auto start=candidate(at); start && *start!=at) {
+            const native::FlowRange inferred{*start,{}};
+            const auto boundary=position(inferred,at);
+            if (boundary==native::InstructionPosition::Start) return inferred;
+            if (boundary==native::InstructionPosition::Interior) return {};
+        }
+        return native::FlowRange{at,{}};
+    }
+    const char *fragment_error(native::FlowRange range,std::uint32_t at,
+                               const std::optional<native::Image::RuntimePiece> &piece) const {
+        constexpr auto outside="--from must point to executable bytes within the selected function range";
+        if (range.end && (!piece || piece->entry!=range.start)) return outside;
+        if (at==range.start) return nullptr;
+        std::size_t delta=0, span=0;
+        if (!range.end) {
+            if (at<range.start) return outside;
+            delta=at-range.start;
+            if (delta>=image.at(range.start,true).size() || !image.contiguous_code(range.start,delta+1)) return outside;
+            span=image.inferred_length(range.start,delta+1);
+            if (delta>span) return outside;
+        }
+        const auto boundary=position(range,at);
+        if (boundary==native::InstructionPosition::Interior) return "--from points inside a decoded instruction";
+        // A leaf can fall directly into an unwind-covered continuation. An
+        // adjacent entry after a return has no such edge.
+        if (!range.end && delta==span && boundary!=native::InstructionPosition::Fallthrough) return outside;
+        if (!range.end && boundary==native::InstructionPosition::Unreached)
+            return "--from not reached from the selected function entry";
+        return nullptr;
+    }
+};
+
 NativeAnswer query_image(const native::Image &image, const std::filesystem::path &path, NativeMode mode,
                          std::string_view location, std::uint32_t limit, std::string_view from, std::uint32_t skip,
                          std::list<native::RecentFunction> *recent,
@@ -330,6 +382,7 @@ NativeAnswer query_image(const native::Image &image, const std::filesystem::path
     }
     const auto rva=image.resolve(address);
     if (!rva) return selection_error("invalid or unmapped address (entry, hex RVA, va:HEX or off:HEX)");
+    FunctionLocations locations{image,flow,gpu};
     if (mode==NativeMode::Handlers) {
         if (image.at(*rva,true).empty()) return selection_error("address has no executable file bytes");
         if (auto fn=image.runtime_piece(*rva)) return exceptions.get(image,*fn).page(limit,skip);
@@ -343,15 +396,14 @@ NativeAnswer query_image(const native::Image &image, const std::filesystem::path
         if (!from.empty()) {
             const auto at = image.resolve(from);
             const auto source = at ? image.function_home(*at) : std::nullopt;
-            if (!at || image.at(*at, true).empty() || (*at > *rva && (!source || source != containing))) {
-                answer.error = "invalid --from code address";
-                return answer;
-            }
-            if (source && *at!=source->first) {
-                if (!flow) flow.emplace(image,gpu);
-                if (flow->inside_instruction({source->first,source->second},*at))
+            if (!at || image.at(*at,true).empty()) return selection_error("invalid --from code address");
+            const auto anchor=source ? std::optional{source->first} : locations.candidate(*at);
+            if (anchor && *at!=*anchor) {
+                const native::FlowRange range{*anchor,source ? std::optional{source->second} : std::nullopt};
+                if (locations.position(range,*at)==native::InstructionPosition::Interior)
                     return selection_error("--from points inside a decoded instruction");
             }
+            if (*at>*rva && (!source || source!=containing)) return selection_error("invalid --from code address");
             start = *at;
         } else if (!containing && !named && image.pe.entry_rva && image.pe.entry_rva < *rva &&
                    *rva - image.pe.entry_rva < 65536) {
@@ -393,21 +445,19 @@ NativeAnswer query_image(const native::Image &image, const std::filesystem::path
         return answer;
     }
     if (mode == NativeMode::Explain || mode == NativeMode::Decompile || mode == NativeMode::FunctionAssembly ||
-        mode == NativeMode::Ghidra) {
+        mode == NativeMode::Calls || mode == NativeMode::Ghidra) {
         const auto owner=image.runtime_piece(*rva);
-        const auto extent=owner ? std::optional{std::pair{owner->entry,owner->entry_end}} : std::nullopt;
+        const auto selected=locations.select(*rva,owner);
+        if (!selected) return selection_error("address inside a decoded instruction");
         if (owner && mode!=NativeMode::Ghidra && owner->handler && !image.at(owner->handler,true).empty())
             handler=owner->handler;
-        const auto entry = extent ? extent->first : *rva;
-        if (mode==NativeMode::FunctionAssembly && extent) {
-            const native::FlowRange range{entry,extent->second};
-            if (range.large_assembly()) {
-                if (!flow) flow.emplace(image,gpu);
-                return flow->assembly(range,limit,skip);
-            }
+        if (mode==NativeMode::Calls || (mode==NativeMode::FunctionAssembly && selected->large_assembly())) {
+            if (!flow) flow.emplace(image,gpu);
+            return mode==NativeMode::Calls ? flow->calls(*selected,limit,skip) : flow->assembly(*selected,limit,skip);
         }
+        const auto entry=selected->start;
         auto start = entry;
-        auto end = extent ? std::optional{extent->second} : std::nullopt;
+        auto end=selected->end;
         const bool body=mode==NativeMode::Explain || mode==NativeMode::Decompile;
         if (body && handler) {
             const auto &paths=exceptions.get(image,*owner).paths;
@@ -416,26 +466,19 @@ NativeAnswer query_image(const native::Image &image, const std::filesystem::path
                 end=owner->end;
             }
         }
-        if ((mode == NativeMode::Explain || mode == NativeMode::Decompile) && !from.empty()) {
+        if (body && !from.empty()) {
             const auto at = image.resolve(from);
-            const auto piece = at && extent ? image.runtime_piece(*at) : std::nullopt;
-            if (!at || image.at(*at, true).empty() ||
-                (extent ? !piece || piece->entry != entry : *at < entry || *at-entry >= image.at(entry,true).size())) {
-                answer.error = "--from must point to executable bytes within the selected function range";
-                return answer;
-            }
+            if (!at || image.at(*at,true).empty())
+                return selection_error("--from must point to executable bytes within the selected function range");
+            const auto piece=image.runtime_piece(*at);
+            if (const auto error=locations.fragment_error(*selected,*at,piece)) return selection_error(error);
             start = *at;
             if (piece) end = piece->end;
-            if (extent && start!=entry) {
-                if (!flow) flow.emplace(image,gpu);
-                if (flow->inside_instruction({entry,extent->second},start))
-                    return selection_error("--from points inside a decoded instruction");
-            }
         }
         if (mode == NativeMode::Ghidra)
             return native::decompile(image, path, start, limit, skip);
         const native::FlowRange range{start,end};
-        const bool whole=extent && start==entry && from.empty();
+        const bool whole=selected->end && start==entry && from.empty();
         if (whole && mode!=NativeMode::FunctionAssembly && flow && flow->has_large_body(range))
             return flow->body(range,mode,limit,skip);
         std::list<native::RecentFunction>::iterator slot;
@@ -557,8 +600,13 @@ NativeAnswer visit_native_session(const std::filesystem::path &path, std::option
                 const auto at = image.resolve(text);
                 if (!at || image.at(*at, true).empty())
                     return {};
-                if (const auto r = image.function_home(*at,&handler))
-                    return native::FlowRange{r->first, r->second};
+                const auto owner=image.runtime_piece(*at);
+                if (owner) {
+                    if (owner->handler && !image.at(owner->handler,true).empty()) handler=owner->handler;
+                    return native::FlowRange{owner->entry,owner->entry_end};
+                }
+                if (request.mode==NativeMode::FunctionAssembly)
+                    return FunctionLocations{image,flow,gpu}.select(*at,owner);
                 return native::FlowRange{*at, {}};
             };
             if (request.mode == NativeMode::FunctionAssembly && request.location.find(',') != std::string_view::npos) {
@@ -597,16 +645,16 @@ NativeAnswer visit_native_session(const std::filesystem::path &path, std::option
                 }
                 if (!request.from.empty()) {
                     const auto at = *image.resolve(request.from);
+                    FunctionLocations locations{image,flow,gpu};
+                    const auto anchor=range->end ? std::optional{range->start} : locations.candidate(at);
+                    if (anchor && at!=*anchor &&
+                        locations.position({*anchor,range->end},at)==native::InstructionPosition::Interior)
+                        return selection_error("--from points inside a decoded instruction");
                     const auto dest = range->end ? image.function_home(*target) : std::nullopt;
                     if (range->end ? !dest || dest->first != range->start : *target < at) {
                         NativeAnswer error;
                         error.error = "target outside the requested function range";
                         return error;
-                    }
-                    if (range->end && at!=range->start) {
-                        if (!flow) flow.emplace(image,gpu);
-                        if (flow->inside_instruction(*range,at))
-                            return selection_error("--from points inside a decoded instruction");
                     }
                     range->start = at;
                     if (const auto piece=image.function_range(at)) range->end=piece->second;
@@ -630,7 +678,9 @@ NativeAnswer visit_native_session(const std::filesystem::path &path, std::option
             if (request.mode == NativeMode::References) {
                 std::lock_guard lock(reference_mutex);
                 if (!cache) {
-                    const auto purpose=member ? "refs-v15-flags:zip:"+std::to_string(*member)+":"+std::to_string(crc) : std::string("refs-v15-flags");
+                    const auto &guards=image.guard_slots();
+                    std::string purpose=guards.check || guards.dispatch ? "refs-v16-cfg-slots" : "refs-v15-flags";
+                    if (member) purpose+=":zip:"+std::to_string(*member)+":"+std::to_string(crc);
                     std::error_code ec;
                     const auto size=cache_source ? cache_source->size() : member ? std::filesystem::file_size(path,ec) : bytes.size();
                     cache=ec ? std::filesystem::path{} : native::cache_path(path,size,purpose,native::CacheStamp::FileIdentity,cache_source);

@@ -15,6 +15,20 @@ struct Image {
     PeXrefDirectories xref_dirs;
     PeInfo pe;
 
+    struct GuardSlots {
+        std::uint32_t check=0,dispatch=0;
+        bool overlaps(std::uint32_t slot) const {
+            const auto intersects=[slot](std::uint32_t address) {
+                return address && std::uint64_t(slot)<std::uint64_t(address)+8 &&
+                       std::uint64_t(address)<std::uint64_t(slot)+8;
+            };
+            return intersects(check) || intersects(dispatch);
+        }
+    };
+    const GuardSlots &guard_slots() const;
+    mutable std::once_flag guard_once;
+    mutable GuardSlots guards;
+
     // Built on the first RIP-relative indirect call/jump in the session.
     struct ImportRange {
         std::uint32_t first, lookup, name, count;

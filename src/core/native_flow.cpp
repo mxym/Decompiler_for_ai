@@ -630,6 +630,8 @@ struct FunctionView {
     bool revisited;
     LargeBodyPages::Offsets offsets;
     std::unique_ptr<Graph> graph;
+    struct CallGroup { std::uint32_t index, sites; };
+    std::optional<std::vector<CallGroup>> calls;
 
     Graph &control_flow() {
         if (!graph) graph=std::make_unique<Graph>(code);
@@ -1093,10 +1095,72 @@ bool FlowSession::has_large_body(FlowRange range) const {
         if (fn.range==range) return fn.code.ops.size()>4096;
     return false;
 }
-bool FlowSession::inside_instruction(FlowRange range,std::uint32_t address) {
-    const auto &ops=state->function_for(range,false).code.ops;
+InstructionPosition FlowSession::position(FlowRange range,std::uint32_t address) {
+    const auto &code=state->function_for(range,false).code;
+    const auto &ops=code.ops;
+    const auto absent=code.partial.empty() ? InstructionPosition::Unreached : InstructionPosition::Unknown;
     const auto it=std::upper_bound(ops.begin(),ops.end(),address,[](auto ip,const auto &op){return ip<op.ip;});
-    return it!=ops.begin() && address>it[-1].ip && address-it[-1].ip<it[-1].length;
+    if (it==ops.begin()) return absent;
+    const auto &op=it[-1];
+    const auto delta=address-op.ip;
+    if (!delta) return InstructionPosition::Start;
+    if (delta<op.length) return InstructionPosition::Interior;
+    if (delta==op.length && !op.stops()) return InstructionPosition::Fallthrough;
+    return absent;
+}
+
+NativeAnswer FlowSession::calls(FlowRange range,unsigned limit,unsigned skip) {
+    auto &fn=state->function_for(range,false);
+    const auto &ops=fn.code.ops;
+    NativeAnswer out;
+    if (ops.empty()) {
+        out.error="could not decode function entry";
+        return out;
+    }
+    if (!fn.calls) {
+        std::vector<FunctionView::CallGroup> groups;
+        std::unordered_map<std::uint32_t,std::size_t> direct_groups;
+        for (std::uint32_t i=0;i<ops.size();++i) {
+            const auto &op=ops[i];
+            if (op.flow!=Flow::Call) continue;
+            if (op.target!=missing) {
+                const auto [it,inserted]=direct_groups.try_emplace(op.target,groups.size());
+                if (!inserted) {
+                    ++groups[it->second].sites;
+                    continue;
+                }
+            }
+            // Two indirect sites with the same operand can call different functions.
+            groups.push_back({i,1});
+        }
+        const auto cost=groups.capacity()*sizeof(FunctionView::CallGroup);
+        fn.calls.emplace(std::move(groups));
+        fn.bytes+=cost;
+        state->retained_bytes+=cost;
+    }
+    const auto &groups=*fn.calls;
+    const auto first=std::min<std::size_t>(skip,groups.size());
+    const auto last=first+std::min<std::size_t>(limit,groups.size()-first);
+    out.limited=last<groups.size();
+    out.scope="reachable calls";
+    if (!range.end) out.scope+="; inferred extent";
+    if (!fn.code.partial.empty()) out.scope+="; partial: "+fn.code.partial;
+    out.lines.reserve(last-first);
+    for (auto i=first;i<last;++i) {
+        const auto &group=groups[i];
+        const auto &op=ops[group.index];
+        std::string text;
+        if (op.target!=missing) {
+            text=state->image.export_label(op.target);
+            if (text.empty()) text="+0x"+hex_rva(op.target);
+            if (group.sites>1) text+=" x"+std::to_string(group.sites);
+        } else {
+            text=format_flow_instruction(state->image,op.ip,op.length,{});
+            append_transfer(fn.code.transfers,op.ip,text);
+        }
+        out.lines.push_back({op.ip,std::move(text)});
+    }
+    return out;
 }
 NativeAnswer FlowSession::body(FlowRange range, NativeMode mode, unsigned limit, unsigned skip) {
     auto &fn=state->function_for(range,false);
@@ -1113,7 +1177,7 @@ NativeAnswer FlowSession::local(FlowRange range, std::uint32_t target, NativeMod
     auto block=g.block_at(target);
     if (block==missing) {
         NativeAnswer out;
-        if (inside_instruction(range,target)) { out.error="address inside a decoded instruction"; return out; }
+        if (position(range,target)==InstructionPosition::Interior) { out.error="address inside a decoded instruction"; return out; }
         out.scope="target not reached at an instruction boundary";
         return out;
     }

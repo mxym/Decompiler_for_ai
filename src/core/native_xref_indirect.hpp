@@ -72,6 +72,7 @@ class FilePointers {
         if (bytes.size() < 8) return {};
         const auto target = image.from_va(load_word<std::uint64_t>(bytes.data()));
         if (!target || !*target || image.at(*target, executable_target).empty()) return {};
+        if (image.guard_slots().overlaps(slot)) return {};
         if (!checked_imports) {
             valid_imports = collect_loader_slots();
             checked_imports = true;
