@@ -62,7 +62,9 @@ struct Image {
     mutable std::vector<std::uint32_t> export_entries;
     mutable std::once_flag export_names_once;
     mutable std::vector<std::pair<std::uint32_t,std::uint32_t>> names_by_rva;
+    std::span<const std::pair<std::uint32_t,std::uint32_t>> export_aliases(std::uint32_t rva) const;
     std::string export_label(std::uint32_t rva) const;
+    bool vectorcall_entry(std::uint32_t rva) const;
     mutable std::once_flag exits_once;
     mutable std::vector<std::uint32_t> exit_slots;
     const std::vector<std::uint32_t> &nonreturning_imports() const;
@@ -130,6 +132,7 @@ struct Image {
     const PeSection *readonly_section(std::uint32_t rva, std::size_t size, bool allow_code = false) const;
     std::optional<std::uint32_t> string_start(std::uint32_t hit, bool wide) const;
     std::string literal(std::uint32_t rva) const;
+    std::optional<std::string> float_literal(std::uint32_t rva, unsigned bits, bool substitute=false) const;
 
     std::optional<std::uint32_t> resolve(std::string_view value) const {
         const auto original = value;

@@ -1,4 +1,6 @@
 #include "native_function.hpp"
+#include "native_xmm.hpp"
+#include "native_xref_decode.hpp"
 #include <array>
 #include <charconv>
 
@@ -217,8 +219,8 @@ ZydisMnemonic branch_for_select(ZydisMnemonic m) {
     }
 }
 
-std::optional<Value> address(const State &s, const FunctionOp &op, bool load = false) {
-    const auto &mem = op.ops[1].mem;
+std::optional<Value> address(const State &s, const FunctionOp &op, bool load = false, unsigned operand_index = 1) {
+    const auto &mem = op.ops[operand_index].mem;
     const auto width = load ? unsigned(op.ins.address_width) : std::min<unsigned>(op.ins.address_width, op.ops[0].size);
     std::string expr;
     if (mem.base != ZYDIS_REGISTER_NONE) {
@@ -424,6 +426,254 @@ std::optional<std::string> evaluate(const FunctionCode &code, std::uint32_t ip, 
     }
     return {};
 }
+// Value of the low scalar lane. An untouched argument or an all-zero register
+// can acquire a width on first use. "effects" identifies reads and FP operations
+// which must appear exactly once in the expression.
+struct Scalar {
+    std::string text;
+    unsigned bits=0, input=0;
+    Precedence precedence=Atom;
+    std::uint64_t effects=0, definitions=0;
+    // When a conversion encloses this subtree, its operators must retain the
+    // original precision, including intermediate roundings before the cast.
+    std::string typed;
+};
+struct ScalarRegister { Scalar low; bool second_dword_zero=false; };
+
+struct FloatMath {
+    enum Operation { Unsupported, Move, Add, Sub, Mul, Div, Convert, FromInt, WidenPair, Fused } op=Unsupported;
+    unsigned bits=0, source_bits=0, order=0;
+    std::string_view name;
+};
+FloatMath float_math(ZydisMnemonic mnemonic, ZydisInstructionCategory category) {
+    switch (mnemonic) {
+#define FLOAT_PAIR(stem, op) case ZYDIS_MNEMONIC_##stem##SS: case ZYDIS_MNEMONIC_V##stem##SS: return {FloatMath::op,32,32}; \
+    case ZYDIS_MNEMONIC_##stem##SD: case ZYDIS_MNEMONIC_V##stem##SD: return {FloatMath::op,64,64};
+    FLOAT_PAIR(MOV,Move) FLOAT_PAIR(ADD,Add) FLOAT_PAIR(SUB,Sub) FLOAT_PAIR(MUL,Mul) FLOAT_PAIR(DIV,Div)
+    FLOAT_PAIR(CVTSI2,FromInt)
+#undef FLOAT_PAIR
+    case ZYDIS_MNEMONIC_CVTSD2SS: case ZYDIS_MNEMONIC_VCVTSD2SS: return {FloatMath::Convert,32,64};
+    case ZYDIS_MNEMONIC_CVTSS2SD: case ZYDIS_MNEMONIC_VCVTSS2SD: return {FloatMath::Convert,64,32};
+    case ZYDIS_MNEMONIC_CVTPS2PD: case ZYDIS_MNEMONIC_VCVTPS2PD: return {FloatMath::WidenPair,64,32};
+    default: break;
+    }
+    if (category!=ZYDIS_CATEGORY_VFMA) return {};
+    std::string_view name=ZydisMnemonicGetString(mnemonic);
+    const unsigned bits=name.ends_with("ss") ? 32 : name.ends_with("sd") ? 64 : 0;
+    if (!bits || name.size()<8) return {};
+    name.remove_suffix(2);
+    const unsigned order=name.ends_with("132") ? 132 : name.ends_with("213") ? 213 : name.ends_with("231") ? 231 : 0;
+    if (!order) return {};
+    name.remove_suffix(3);
+    if (name=="vfmadd") return {FloatMath::Fused,bits,bits,order,"fma"};
+    if (name=="vfmsub") return {FloatMath::Fused,bits,bits,order,"fmsub"};
+    if (name=="vfnmadd") return {FloatMath::Fused,bits,bits,order,"fnmadd"};
+    if (name=="vfnmsub") return {FloatMath::Fused,bits,bits,order,"fnmsub"};
+    return {};
+}
+
+int scalar_register(const ZydisDecodedOperand &v) {
+    if (v.type!=ZYDIS_OPERAND_TYPE_REGISTER || v.reg.value<ZYDIS_REGISTER_XMM0 || v.reg.value>ZYDIS_REGISTER_XMM5)
+        return -1;
+    return v.reg.value-ZYDIS_REGISTER_XMM0;
+}
+bool same_register(const ZydisDecodedOperand &a,const ZydisDecodedOperand &b) {
+    return a.type==ZYDIS_OPERAND_TYPE_REGISTER && b.type==ZYDIS_OPERAND_TYPE_REGISTER && a.reg.value==b.reg.value;
+}
+std::string float_type(unsigned bits) { return bits==32 ? "f32" : "f64"; }
+const std::string &float_text(const Scalar &v,bool typed) { return typed && !v.typed.empty() ? v.typed : v.text; }
+std::string float_term(const Scalar &v, unsigned precedence,bool typed) {
+    const auto &text=float_text(v,typed);
+    return v.precedence<precedence ? "("+text+")" : text;
+}
+
+struct FloatState {
+    State integers;
+    std::array<std::uint64_t,7> definitions{};
+    std::array<unsigned,7> integer_inputs{0,1,2,4,8,0,0};
+    std::array<ScalarRegister,6> regs;
+    std::array<unsigned,4> argument_bits{};
+    std::uint64_t required=0;
+    unsigned used_integers=0;
+    bool dynamic_read=false, file_constants=false;
+
+    FloatState() {
+        for (unsigned i=0;i<4;++i) regs[i].low={"arg"+std::to_string(i+1),0,i+1};
+    }
+
+    bool move_integer(const FunctionOp &op,std::uint64_t bit) {
+        if (op.ins.operand_count_visible!=2 || op.ops[0].type!=ZYDIS_OPERAND_TYPE_REGISTER ||
+            (op.ops[0].size!=32 && op.ops[0].size!=64)) return false;
+        const auto dst=slot(op.ops[0].reg.value);
+        if (!dst) return false;
+        const auto &source=op.ops[1];
+        const auto src=source.type==ZYDIS_OPERAND_TYPE_REGISTER ? slot(source.reg.value) : std::nullopt;
+        const auto m=op.ins.mnemonic;
+        const bool zero=(m==ZYDIS_MNEMONIC_XOR || m==ZYDIS_MNEMONIC_SUB) && same_register(op.ops[0],source);
+        if (!zero && (m!=ZYDIS_MNEMONIC_MOV && m!=ZYDIS_MNEMONIC_MOVZX && m!=ZYDIS_MNEMONIC_MOVSX &&
+                      m!=ZYDIS_MNEMONIC_MOVSXD)) return false;
+        if (!src && source.type!=ZYDIS_OPERAND_TYPE_IMMEDIATE) return false;
+        auto value=compute(op,integers);
+        if (!value || value->text.size()>100) return false;
+        definitions[*dst]=bit | (src && !zero ? definitions[*src] : 0);
+        integer_inputs[*dst]=src && !zero ? integer_inputs[*src] : 0;
+        integers.regs[*dst]=std::move(*value);
+        required|=bit;
+        return true;
+    }
+
+    bool integer_input(unsigned id,Scalar &v) {
+        const auto inputs=integer_inputs[id];
+        for (unsigned i=0;i<4;++i) if ((inputs&(1u<<i)) && argument_bits[i]) return false;
+        used_integers|=inputs;
+        v.definitions|=definitions[id];
+        return true;
+    }
+
+    std::optional<Scalar> read(const Image &image,std::uint32_t ip,const FunctionOp &op,unsigned index,
+                               unsigned bits,std::uint64_t bit) {
+        const auto &v=op.ops[index];
+        if (const auto id=scalar_register(v); id>=0) {
+            auto value=regs[id].low;
+            if (value.text.empty() || (value.bits && value.bits!=bits)) return {};
+            if (value.input) {
+                const unsigned i=value.input-1;
+                if ((used_integers&(1u<<i)) || (argument_bits[i] && argument_bits[i]!=bits)) return {};
+                argument_bits[i]=bits;
+                value.typed=float_type(bits)+"("+value.text+")";
+            }
+            if (!value.bits && !value.input) value.text=bits==32 ? "0.0f" : "0.0";
+            value.bits=bits;
+            return value;
+        }
+        if (v.type!=ZYDIS_OPERAND_TYPE_MEMORY || v.size!=bits || v.mem.type!=ZYDIS_MEMOP_TYPE_MEM ||
+            op.ins.address_width!=64 || v.mem.segment==ZYDIS_REGISTER_FS || v.mem.segment==ZYDIS_REGISTER_GS) return {};
+        required|=bit;
+        Scalar value{"",bits,0,Atom,bit};
+        if (v.mem.base==ZYDIS_REGISTER_RSP && v.mem.index==ZYDIS_REGISTER_NONE && v.mem.segment==ZYDIS_REGISTER_SS &&
+            v.mem.disp.value>=40 && !(v.mem.disp.value%8)) {
+            value.text="arg"+std::to_string(v.mem.disp.value/8);
+            value.typed=float_type(bits)+"("+value.text+")";
+            return value;
+        }
+        if (auto target=xref::static_address(image,ip,op.ins,v)) {
+            if (auto literal=image.float_literal(*target,bits,true)) {
+                if (literal->find_first_of(".eE")==std::string::npos) *literal+=".0";
+                if (bits==32) *literal+="f";
+                value.text=std::move(*literal);
+                file_constants=true;
+                return value;
+            }
+            value.text=float_type(bits)+"[image+0x"+hex_rva(*target)+"]";
+        } else {
+            for (const auto reg:{v.mem.base,v.mem.index}) {
+                if (reg==ZYDIS_REGISTER_NONE) continue;
+                const auto id=slot(reg);
+                if (!id || !integer_input(*id,value)) return {};
+            }
+            const auto addr=address(integers,op,true,index);
+            if (!addr) return {};
+            value.text=float_type(bits)+"["+low_term(*addr,64,0)+"]";
+        }
+        if (dynamic_read) return {};
+        dynamic_read=true;
+        return value;
+    }
+
+    std::optional<Scalar> signed_integer(const ZydisDecodedOperand &v,unsigned bits) {
+        if (v.type!=ZYDIS_OPERAND_TYPE_REGISTER || (v.size!=32 && v.size!=64)) return {};
+        const auto id=slot(v.reg.value);
+        if (!id || integers.regs[*id].text.empty()) return {};
+        const auto &original=integers.regs[*id];
+        Scalar result{"",bits};
+        if (!integer_input(*id,result)) return {};
+        // A prior 32-bit register write zero-extended the input to CVTSI2Sx r64.
+        const auto n=original.width<v.size ? original.text : cast(v.size,low_term(original,v.size,0),true);
+        result.text=float_type(bits)+"("+n+")";
+        return result;
+    }
+
+    bool step(const Image &image,std::uint32_t ip,const FunctionOp &op,std::uint64_t bit) {
+        const auto &ins=op.ins;
+        const auto count=ins.operand_count_visible;
+        if (count<2 || count>3) return false;
+        const auto dst=scalar_register(op.ops[0]);
+        if (dst<0) return move_integer(op,bit);
+        const unsigned last=count-1, first=count==3 ? 1 : 0;
+        const auto high=scalar_register(op.ops[first]);
+        bool second_zero=high>=0 && regs[high].second_dword_zero;
+        if (xmm_full_copy(ins)) {
+            const int src=scalar_register(op.ops[last]);
+            if (count!=2 || src<0) return false;
+            regs[dst]=regs[src];
+            return true;
+        }
+        if (same_register(op.ops[first],op.ops[last]) && xmm_write(ins,op.ops,15).zero==15) {
+            regs[dst]={{"0"},true};
+            return true;
+        }
+        const auto math=float_math(ins.mnemonic,ins.meta.category);
+        if (math.op==FloatMath::Unsupported) return false;
+        if (math.op==FloatMath::WidenPair) {
+            const auto src=scalar_register(op.ops[last]);
+            if (src<0 || !regs[src].second_dword_zero) return false;
+        }
+        auto result=math.op==FloatMath::FromInt ? signed_integer(op.ops[last],math.bits) :
+            read(image,ip,op,last,math.source_bits,bit);
+        if (!result) return false;
+        if (math.op==FloatMath::Move) {
+            if (count==2 && op.ops[last].type==ZYDIS_OPERAND_TYPE_MEMORY) second_zero=true;
+        } else {
+            if (math.op==FloatMath::Convert || math.op==FloatMath::WidenPair) {
+                result->text=float_type(math.bits)+"("+float_text(*result,true)+")";
+                result->typed.clear();
+                result->precedence=Atom;
+            } else if (math.op!=FloatMath::FromInt) {
+                auto lhs=read(image,ip,op,first,math.bits,bit);
+                if (!lhs || (lhs->effects&result->effects)) return false;
+                if (math.op==FloatMath::Fused) {
+                    if (count!=3) return false;
+                    auto acc=read(image,ip,op,0,math.bits,bit);
+                    if (!acc || (acc->effects&(lhs->effects|result->effects))) return false;
+                    const Scalar *a=&*acc,*b=&*result,*c=&*lhs;
+                    if (math.order==213) { a=&*lhs; b=&*acc; c=&*result; }
+                    if (math.order==231) { a=&*lhs; b=&*result; c=&*acc; }
+                    const auto fused=[&](bool typed) {
+                        return std::string(math.name)+(math.bits==32 ? "f(" : "(")+float_text(*a,typed)+", "+
+                            float_text(*b,typed)+", "+float_text(*c,typed)+")";
+                    };
+                    auto typed=fused(true);
+                    result->text=fused(false);
+                    result->typed=std::move(typed);
+                    result->effects|=acc->effects;
+                    result->definitions|=acc->definitions;
+                    result->precedence=Atom;
+                    second_zero=regs[dst].second_dword_zero;
+                } else {
+                    const auto precedence=math.op==FloatMath::Add || math.op==FloatMath::Sub ? Sum : Product;
+                    const char *symbol=math.op==FloatMath::Add ? " + " : math.op==FloatMath::Sub ? " - " :
+                                       math.op==FloatMath::Mul ? " * " : " / ";
+                    const auto binary=[&](bool typed) {
+                        return float_term(*lhs,precedence,typed)+symbol+float_term(*result,precedence+1,typed);
+                    };
+                    auto typed=binary(true);
+                    result->text=binary(false);
+                    result->typed=std::move(typed);
+                    result->precedence=precedence;
+                }
+                result->effects|=lhs->effects;
+                result->definitions|=lhs->definitions;
+            }
+            result->input=0;
+            result->bits=math.bits;
+            result->effects|=bit;
+            required|=bit;
+        }
+        if (result->text.size()>320 || result->typed.size()>600) return false;
+        regs[dst]={std::move(*result),math.bits==32 && second_zero};
+        return true;
+    }
+};
 } // namespace
 
 bool comparison_supported(ZydisMnemonic operation, ZydisMnemonic branch) {
@@ -467,5 +717,35 @@ std::optional<std::string> leaf_return(const FunctionCode &code, std::uint32_t e
     }
     unsigned fuel = 128;
     return evaluate(code, entry, {}, fuel, 0);
+}
+
+std::optional<std::string> float_leaf(const Image &image,const FunctionCode &code,std::uint32_t entry,FloatResult &result) {
+    if (!code.partial.empty() || code.ops.size()<2 || code.ops.size()>64 || code.has_targets ||
+        code.ops.rbegin()->second.ins.mnemonic!=ZYDIS_MNEMONIC_RET) return {};
+    // General integer leaves that did not fold do not need a second evaluator.
+    if (std::none_of(code.ops.begin(),code.ops.end(),[](const auto &row){
+        const auto &op=row.second;
+        return op.ins.operand_count_visible && scalar_register(op.ops[0])==0;
+    })) return {};
+    FloatState state;
+    std::uint64_t bit=1;
+    for (const auto &[ip,op]:code.ops) {
+        const auto &ins=op.ins;
+        if (ip!=entry || (ins.encoding!=ZYDIS_INSTRUCTION_ENCODING_LEGACY && ins.encoding!=ZYDIS_INSTRUCTION_ENCODING_VEX) ||
+            (ins.attributes&(ZYDIS_ATTRIB_HAS_LOCK|ZYDIS_ATTRIB_HAS_BND|ZYDIS_ATTRIB_HAS_NOTRACK|
+                             ZYDIS_ATTRIB_HAS_BRANCH_TAKEN|ZYDIS_ATTRIB_HAS_BRANCH_NOT_TAKEN))) return {};
+        if (ins.mnemonic==ZYDIS_MNEMONIC_RET) {
+            const auto &value=state.regs[0].low;
+            if (ip!=code.ops.rbegin()->first || ins.operand_count_visible || ins.meta.branch_type!=ZYDIS_BRANCH_TYPE_NEAR ||
+                !value.bits || (value.effects|value.definitions)!=state.required) return {};
+            result={value.bits,state.file_constants};
+            return value.text;
+        }
+        if (ins.mnemonic!=ZYDIS_MNEMONIC_NOP && ins.mnemonic!=ZYDIS_MNEMONIC_ENDBR64 && !state.step(image,ip,op,bit))
+            return {};
+        entry+=ins.length;
+        bit<<=1;
+    }
+    return {};
 }
 } // namespace dfa::native

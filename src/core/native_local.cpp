@@ -8,9 +8,6 @@ extern "C" {
 }
 #include <array>
 #include <bit>
-#include <charconv>
-#include <cmath>
-#include <cstring>
 
 
 namespace dfa::native {
@@ -284,7 +281,9 @@ struct StackHistory {
     static std::int64_t argument_slot(std::int64_t start,unsigned bits) {
         return start>=40 && bits && bits<=64 && (start%8)*8+bits<=64 ? start/8 : 0;
     }
-    static std::string argument_text(std::int64_t arg,std::int64_t address,bool value_known) {
+    static std::string argument_text(const Image &image,std::uint32_t entry,std::int64_t arg,std::int64_t address,bool value_known) {
+        if (image.vectorcall_entry(entry))
+            return std::string(value_known ? " ; entry " : " ; at entry ")+"[rsp+0x"+hex_rva(address)+"]";
         auto text=std::string(value_known ? " ; Win64 arg" : " ; at Win64 arg")+std::to_string(arg)+" slot";
         if (address%8) text+="+"+std::to_string(address%8);
         return text;
@@ -583,7 +582,7 @@ class XmmTrace {
             spills.push_back({static_cast<unsigned>(def.index),(slice>>begin)<<(delta/4),reg});
             return true;
         }
-        if (def.argument) {text+=StackHistory::argument_text(def.argument,at,true); return true;}
+        if (def.argument) {text+=StackHistory::argument_text(image,entry,def.argument,at,true); return true;}
         if (!reaches_entry && def.reached_start) scan.needs_stack_path=true;
         return false;
     }
@@ -603,23 +602,12 @@ class XmmTrace {
         if (const auto rva=xref::static_address(image,path[pos],op.ins,v)) {
             const auto at=std::uint64_t(*rva)+first*4;
             text+=" ; image+0x"+hex_rva(*rva);
-            if (at>UINT32_MAX || !image.readonly_section(static_cast<std::uint32_t>(at),bytes)) return;
-            const auto data=image.at(static_cast<std::uint32_t>(at));
-            if (data.size()<bytes) return;
-            char buffer[64];
-            std::to_chars_result converted{buffer,std::errc::invalid_argument};
             const bool single=v.element_type==ZYDIS_ELEMENT_TYPE_FLOAT32 || op.ins.mnemonic==ZYDIS_MNEMONIC_MOVSS ||
                               op.ins.mnemonic==ZYDIS_MNEMONIC_VMOVSS;
             const bool dbl=v.element_type==ZYDIS_ELEMENT_TYPE_FLOAT64 || op.ins.mnemonic==ZYDIS_MNEMONIC_MOVSD ||
                            op.ins.mnemonic==ZYDIS_MNEMONIC_VMOVSD;
-            if (single && bytes==4) {
-                float value; std::memcpy(&value,data.data(),4);
-                if (std::isfinite(value)) converted=std::to_chars(buffer,buffer+sizeof(buffer),value);
-            } else if (dbl && bytes==8 && !(first%2)) {
-                double value; std::memcpy(&value,data.data(),8);
-                if (std::isfinite(value)) converted=std::to_chars(buffer,buffer+sizeof(buffer),value);
-            }
-            if (converted.ec==std::errc{}) {text+=" = "; text.append(buffer,converted.ptr);}
+            if (at<=UINT32_MAX && ((single && bytes==4) || (dbl && bytes==8 && !(first%2))))
+                if (auto value=image.float_literal(static_cast<std::uint32_t>(at),bytes*8)) text+=" = "+*value;
             return;
         }
         if (frame_slot(v,op.ins.address_width)) {
@@ -637,7 +625,7 @@ class XmmTrace {
                 }
                 if (reaches_entry && frame.entry_coordinates)
                     if (auto arg=StackHistory::argument_slot(coordinate+first*4,bytes*8))
-                        text+=StackHistory::argument_text(arg,coordinate+first*4,false);
+                        text+=StackHistory::argument_text(image,entry,arg,coordinate+first*4,false);
             } else if (!reaches_entry) scan.needs_stack_path=true;
             unknown("stack value unresolved");
         } else if (v.mem.segment!=ZYDIS_REGISTER_FS && v.mem.segment!=ZYDIS_REGISTER_GS) {
@@ -747,7 +735,7 @@ public:
             if (!reaches_entry) {scan.xmm_pending.push_back({id,live[id]});continue;}
             if (!incoming.empty()) incoming+=", ";
             incoming+=xmm_part({id,live[id]});
-            if (id<4 && (live[id]&1)) {
+            if (id<4 && (live[id]&1) && !image.vectorcall_entry(entry)) {
                 incoming+=live[id]&~3u ? " (low scalar: Win64 arg" : " (Win64 arg";
                 incoming+=std::to_string(id+1)+")";
             }
@@ -1094,7 +1082,7 @@ NativeAnswer local_query(const Image &image, NativeMode mode, std::uint32_t begi
                         const auto arg=StackHistory::argument_slot(slot,src.size);
                         if (arg) {
                             const auto def=stack->find(pos,slot,src.size,true);
-                            out.lines.back().text+=StackHistory::argument_text(arg,slot,def.argument!=0);
+                            out.lines.back().text+=StackHistory::argument_text(image,begin,arg,slot,def.argument!=0);
                             if (!def.argument && out.scope.find("stack value unresolved")==out.scope.npos) out.scope+="; stack value unresolved";
                         }
                     }
@@ -1180,12 +1168,12 @@ NativeAnswer local_query(const Image &image, NativeMode mode, std::uint32_t begi
                         break;
                     }
                     if (def.argument) {
-                        out.lines.back().text+=StackHistory::argument_text(def.argument,start,true);
+                        out.lines.back().text+=StackHistory::argument_text(image,begin,def.argument,start,true);
                         return out;
                     }
                     if (reaches_entry && stack->before[pos].entry_coordinates) {
                         if (const auto arg=StackHistory::argument_slot(start,bits))
-                            out.lines.back().text+=StackHistory::argument_text(arg,start,false);
+                            out.lines.back().text+=StackHistory::argument_text(image,begin,arg,start,false);
                     }
                     if (origin) {origin->uncertain=true; origin->needs_stack_path=def.reached_start && !reaches_entry;}
                     out.scope+="; stack value unresolved";
@@ -1211,8 +1199,8 @@ NativeAnswer local_query(const Image &image, NativeMode mode, std::uint32_t begi
         constexpr std::array args{ZYDIS_REGISTER_RCX, ZYDIS_REGISTER_RDX, ZYDIS_REGISTER_R8, ZYDIS_REGISTER_R9};
         const auto it=std::find(args.begin(),args.end(),root);
         if (it!=args.end()) {
-            const auto text="entry "+std::string(ZydisRegisterGetString(wanted))+" (Win64 arg"+
-                            std::to_string(it-args.begin()+1)+")";
+            auto text="entry "+std::string(ZydisRegisterGetString(wanted));
+            if (!image.vectorcall_entry(begin)) text+=" (Win64 arg"+std::to_string(it-args.begin()+1)+")";
             if (out.lines.empty()) out.lines.push_back({begin,text});
             else out.lines.back().text += (next_is_base ? " ; base: " : " ; ")+text;
             return out;

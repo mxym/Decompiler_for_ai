@@ -80,3 +80,72 @@ def check_xmm(path, query, session):
     assert "3072 consecutive, first +0x1003" in str(answer) and "10 consecutive" in str(answer),answer
     assert "subsd" in str(answer) and "xorps" in str(answer) and "unresolved" not in answer["scope"],answer
     assert len(answer["lines"])==5 and sites(answer)[0]==end-4,answer
+
+
+def check_float_returns(path,query,session):
+    positive=[
+        ("f2 0f 59 c1 f2 0f 58 c2","arg1 * arg2 + arg3"),
+        ("c4 e2 e9 99 c1","fma(arg1, arg2, arg3)"),
+        ("c4 e2 f1 a9 c2","fma(arg2, arg1, arg3)"),
+        ("c4 e2 f1 b9 c2","fma(arg2, arg3, arg1)"),
+        ("c4 e2 e9 9b c1","fmsub(arg1, arg2, arg3)"),
+        ("c4 e2 71 b9 c2","fmaf(arg2, arg3, arg1)"),
+        ("c5 f3 5e ca c5 fb 5e c1","arg1 / (arg2 / arg3)"),
+        ("f3 0f 58 c1 f3 0f 5a c0","f64(f32(arg1) + f32(arg2))"),
+        ("89 c9 c4 e1 fb 2a c1","f64(u32(arg1))"),
+        ("c5 fb 10 01 c5 fb 58 c1","f64[arg1] + arg2"),
+    ]
+    keep_body=[
+        "f2 0f 10 01 f2 0f 58 c0",  # Same loaded value used twice
+        "f2 0f 10 01 f2 0f 58 02",  # Two independent pointer reads
+        "f2 0f 11 09 f2 0f 58 c1",  # Observable store
+        "f2 0f 58 c1 b8 01 00 00 00",  # Independent RAX result
+        "62 f1 f7 09 58 c2",  # Merge-masked operation
+        "f2 0f 5e d9 f2 0f 10 c2",  # Discarded FP operation can still raise
+        "0f 5a c1",  # Both input lanes can raise conversion exceptions
+    ]
+    bodies=[bytes.fromhex(code)+b"\xc3" for code in [p[0] for p in positive]+keep_body]
+    data,entries=program(bodies)
+    path.write_bytes(data)
+    views=session("".join(f"decompile {ip:x}\n" for ip in entries))
+    for view,(_,expression) in zip(views,positive):
+        assert "XMM0.f" in view["scope"] and "return "+expression+";" in str(view["lines"]),view
+    for view in views[len(positive):]:
+        assert "XMM0.f" not in view["scope"],view
+
+    # A finite constant may still be a loader-written slot. An origin query
+    # can inspect its file bytes, but the return expression must preserve the load.
+    data=image()
+    code=bytes.fromhex("f2 0f 58 05 f8 0f 00 00 c3")
+    data[0x200:0x200+len(code)]=code
+    struct.pack_into("<d",data,0x400,-0.0)
+    for kind in ("fixed","iat","reloc"):
+        case=data.copy()
+        if kind=="iat":
+            struct.pack_into("<II",case,0x98+112+12*8,0x2000,8)
+        if kind=="reloc":
+            struct.pack_into("<II",case,0x98+112+5*8,0x20b0,12)
+            struct.pack_into("<IIHH",case,0x4b0,0x2000,12,0xa004,0)
+        path.write_bytes(case)
+        answer=query("--decompile=1000")
+        expected="-0.0" if kind=="fixed" else "f64[image+0x2000]"
+        assert "return arg1 + "+expected+";" in str(answer["lines"]),answer
+
+    # A vector aggregate can occupy several input registers. All export
+    # spellings of that RVA must agree, including its plain alternate name.
+    for decorated,vector in [(b"quote@@40",True),(b"?quote@@YQMUBand@@M@Z",True),
+                             (b"?quote@Band@@QEBQMUBand@@M@Z",True),(b"?quote@@YAMMMM@Z",False)]:
+        data=image()
+        data[0x200:0x209]=bytes.fromhex("f3 0f 58 c1 f3 0f 59 c2 c3")
+        struct.pack_into("<II",data,0x98+112,0x2020,0x40)
+        struct.pack_into("<IIIIII",data,0x430,1,1,2,0x2080,0x2088,0x2090)
+        struct.pack_into("<I",data,0x480,0x1000)
+        at=0x4a0
+        for i,name in enumerate(sorted((b"alias",decorated))):
+            struct.pack_into("<I",data,0x488+4*i,0x2000+at-0x400)
+            data[at:at+len(name)+1]=name+b"\0"
+            at+=len(name)+1
+        path.write_bytes(data)
+        direct,alias,origin=session("explain 1000\nexplain alias\norigin 1008,xmm0.f32\n")
+        assert direct==alias and ("XMM0.f32 low lane" in direct["scope"])!=vector,direct
+        assert ("Win64 arg" in str(origin))!=vector,origin

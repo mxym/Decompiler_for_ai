@@ -294,7 +294,7 @@ std::optional<std::uint32_t> Image::export_rva(std::string_view name) const {
     return {};
 }
 
-std::string Image::export_label(std::uint32_t target) const {
+std::span<const std::pair<std::uint32_t,std::uint32_t>> Image::export_aliases(std::uint32_t target) const {
     const auto dir=xref_dirs.exports;
     if (!dir.present || dir.size<40) return {};
     // Only address and name RVAs are indexed. Read the spelling on a hit;
@@ -317,14 +317,49 @@ std::string Image::export_label(std::uint32_t target) const {
         std::sort(names_by_rva.begin(),names_by_rva.end());
     });
     const auto it=std::lower_bound(names_by_rva.begin(),names_by_rva.end(),std::pair{target,0u});
-    if (it==names_by_rva.end() || it->first!=target ||
-        (it+1!=names_by_rva.end() && (it+1)->first==target) || at(target,true).empty()) return {};
-    auto name=identifier(at(it->second));
+    auto end=it;
+    while (end!=names_by_rva.end() && end->first==target) ++end;
+    return std::span(it,end);
+}
+
+std::string Image::export_label(std::uint32_t target) const {
+    const auto aliases=export_aliases(target);
+    if (aliases.size()!=1 || at(target,true).empty()) return {};
+    auto name=identifier(at(aliases.front().second));
     if (name.empty() || name.size()>96 || export_rva(name)!=target) return {};
     // Names such as "face", "entry" or "sub_1000" also parse as addresses.
     const bool reserved=name=="entry" || name=="-" || name=="L" || name.starts_with('@') || number(name) || name.starts_with("sub_") || name.starts_with("fn_") ||
                         (name.starts_with('L') && number(name.substr(1)));
     return (reserved ? "export:" : "")+std::string(name);
+}
+
+bool Image::vectorcall_entry(std::uint32_t target) const {
+    for (const auto &[rva,name_rva]:export_aliases(target)) {
+        const auto name=identifier(at(name_rva));
+        if (name.empty()) continue;
+        const auto suffix=name.rfind("@@");
+        bool vectorcall=suffix!=name.npos && suffix+2<name.size() &&
+            name.find_first_not_of("0123456789",suffix+2)==name.npos;
+        // MSVC C++ free/static functions encode the convention after the
+        // function class. An instance method first encodes its this qualifiers.
+        if (!vectorcall && name.front()=='?') {
+            for (auto pos=name.find("@@"); pos!=name.npos; pos=name.find("@@",pos+2)) {
+                auto kind=name.substr(pos+2);
+                if (kind.size()<3) continue;
+                const auto cls=kind.front();
+                kind.remove_prefix(1);
+                if (cls=='Y' || cls=='C' || cls=='K' || cls=='S') vectorcall=kind.front()=='Q';
+                else if (std::string_view("AEIMQU").find(cls)!=kind.npos) {
+                    const auto qual=kind.find_first_not_of("EFI"); // pointer qualifiers on this
+                    if (qual!=kind.npos && qual+1<kind.size() && kind[qual]>='A' && kind[qual]<='D')
+                        vectorcall=kind[qual+1]=='Q';
+                }
+                if (vectorcall) break;
+            }
+        }
+        if (vectorcall) return true;
+    }
+    return false;
 }
 
 namespace {

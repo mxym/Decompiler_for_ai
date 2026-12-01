@@ -63,6 +63,9 @@ bool comparison_supported(ZydisMnemonic operation, ZydisMnemonic branch);
 std::optional<std::string> comparison_condition(ZydisMnemonic operation, ZydisMnemonic branch, unsigned bits,
                                                 std::string left, std::string right);
 std::optional<std::string> leaf_return(const FunctionCode &code, std::uint32_t entry);
+struct FloatResult { unsigned bits=0; bool file_constants=false; };
+std::optional<std::string> float_leaf(const Image &image, const FunctionCode &code, std::uint32_t entry,
+                                      FloatResult &result);
 // Rows refer to decoded instructions owned by this function's arena.
 enum class BodyRowKind : std::uint8_t { Text, Statement, Assembly, ShortAssembly, Update, PointerLoad, Copy, Stack, Condition };
 struct BodyRow {
@@ -90,6 +93,7 @@ struct RecentFunction {
     std::vector<decltype(FunctionCode::ops)::const_iterator> assembly_checkpoints;
     std::uint32_t entry = 0;
     std::optional<std::string> leaf;
+    FloatResult float_result;
     bool checked_leaf = false;
     std::optional<FunctionBody> body;
     void reset(std::uint32_t start) {
@@ -100,6 +104,7 @@ struct RecentFunction {
         code.emplace(&pool);
         entry = start;
         checked_leaf = false;
+        float_result = {};
         leaf.reset();
     }
 };

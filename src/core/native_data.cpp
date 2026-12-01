@@ -1,5 +1,6 @@
 #include "native_image.hpp"
 #include "dfa/zip_name.hpp"
+#include <cmath>
 #include <cstring>
 
 namespace dfa::native {
@@ -21,6 +22,69 @@ const PeSection *Image::readonly_section(std::uint32_t rva, std::size_t size, bo
 
 namespace {
 bool printable(unsigned c) { return c == '\t' || c == '\n' || c == '\r' || (c >= 32 && c != 127); }
+
+template<class T> std::optional<std::string> finite_literal(const std::uint8_t *data) {
+    T value;
+    std::memcpy(&value, data, sizeof(value));
+    if (!std::isfinite(value)) return {};
+    char buffer[64];
+    const auto [end, error] = std::to_chars(buffer, buffer + sizeof(buffer), value);
+    if (error != std::errc{}) return {};
+    return std::string(buffer, end);
+}
+
+template<class T> T value_at(const std::uint8_t *data) {
+    T value;
+    std::memcpy(&value,data,sizeof(value));
+    return value;
+}
+
+bool fixed_scalar(const Image &image,std::uint32_t rva,unsigned size) {
+    const auto overlaps=[&](std::uint64_t at,std::uint64_t width) {
+        return at<std::uint64_t(rva)+size && rva<at+width;
+    };
+    const auto &dirs=image.xref_dirs;
+    if ((image.import_directory.present && !dirs.iat.present) || dirs.delay_imports.present ||
+        (dirs.iat.present && overlaps(dirs.iat.rva,dirs.iat.size)) || image.guard_slots().overlaps(rva))
+        return false;
+    if (dirs.tls.present) {
+        const auto tls=image.at(dirs.tls.rva);
+        if (dirs.tls.size<24 || tls.size()<24) return false;
+        if (auto index=image.from_va(value_at<std::uint64_t>(tls.data()+16)); index && overlaps(*index,4)) return false;
+    }
+    const auto &dir=dirs.relocations;
+    if (!dir.present) return true;
+    // A local query can check a small relocation table. Keep the memory
+    // operand when substituting a constant would require a large index.
+    if (dir.size>(64u<<10)) return false;
+    auto blocks=image.at(dir.rva);
+    if (blocks.size()<dir.size) return false;
+    blocks=blocks.first(dir.size);
+    while (!blocks.empty()) {
+        if (blocks.size()<8) return false;
+        const auto page=value_at<std::uint32_t>(blocks.data());
+        const auto length=value_at<std::uint32_t>(blocks.data()+4);
+        if ((page&4095) || length<8 || (length&3) || length>blocks.size()) return false;
+        if (overlaps(page,4096+7)) {
+            for (unsigned i=8;i<length;i+=2) {
+                const auto entry=value_at<std::uint16_t>(blocks.data()+i);
+                const auto type=entry>>12;
+                if (type && overlaps(std::uint64_t(page)+(entry&4095),8)) return false;
+                if (type==4) i+=2; // HIGHADJ consumes one additional word.
+            }
+        }
+        blocks=blocks.subspan(length);
+    }
+    return true;
+}
+}
+
+std::optional<std::string> Image::float_literal(std::uint32_t rva, unsigned bits,bool substitute) const {
+    if (bits != 32 && bits != 64) return {};
+    const auto *section = readonly_section(rva, bits / 8);
+    if (!section || (substitute && !fixed_scalar(*this,rva,bits/8))) return {};
+    const auto *data = bytes.data() + section->raw_offset + (rva - section->rva);
+    return bits == 32 ? finite_literal<float>(data) : finite_literal<double>(data);
 }
 
 std::optional<std::uint32_t> Image::string_start(std::uint32_t hit, bool wide) const {

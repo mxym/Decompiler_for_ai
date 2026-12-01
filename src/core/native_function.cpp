@@ -1594,9 +1594,16 @@ NativeAnswer explain_function(const Image &image, std::uint32_t start, std::opti
         return assembly_page(fmt, image, code, std::move(scope), limit, skip, true, recent, true);
 
     std::optional<std::string> local_leaf;
+    FloatResult local_float;
+    auto &float_result = recent ? recent->float_result : local_float;
     auto &leaf = recent ? recent->leaf : local_leaf;
     if (!fragment && (!recent || !recent->checked_leaf)) {
         leaf = pointer_return.empty() ? leaf_return(code, start) : std::optional{pointer_return};
+        if (!leaf) leaf = float_leaf(image, code, start, float_result);
+        if (leaf && (float_result.bits || leaf->find("arg")!=leaf->npos) && image.vectorcall_entry(start)) {
+            leaf.reset();
+            float_result={};
+        }
         if (recent)
             recent->checked_leaf = true;
     }
@@ -1626,8 +1633,9 @@ NativeAnswer explain_function(const Image &image, std::uint32_t start, std::opti
         NativeAnswer answer;
         answer.scope = "pseudo-C" + scope;
         if (pointer_return.empty()) {
-            answer.scope += "; RAX result";
+            answer.scope += float_result.bits ? "; XMM0.f" + std::to_string(float_result.bits) + " low lane" : "; RAX result";
             if (leaf->find("arg") != leaf->npos) answer.scope += ", assumes Win64 arguments";
+            if (float_result.file_constants) answer.scope += ", file constants";
         }
         if (mode == NativeMode::Explain) {
             if (!skip && limit)
