@@ -345,6 +345,43 @@ def check(exe, root):
     path.write_bytes(linked)
     assert "call +0x1020" in str(query("--explain=1000")["lines"])
 
+    # The upper dividend can be independent of the lower one. Identical
+    # instructions also produce distinct quotient and remainder registers.
+    math, starts = program([bytes.fromhex(x) for x in (
+        "48 89 c8 4c 89 c2 49 f7 f1 c3", "89 c8 99 f7 7c 24 28 c3",
+        "89 c8 48 f7 22 c3", "88 c8 66 98 f6 fa c3", "88 c8 88 d4 41 f6 f0 c3")])
+    path.write_bytes(math)
+    for reg, role in (("rax", "quotient"), ("rdx", "remainder")):
+        quotient = query(f"--origin={starts[0]+9:x},{reg}")
+        text = "\n".join(row["text"] for row in quotient["lines"])
+        assert role in text and all(f"Win64 arg{n}" in text for n in (1, 3, 4))
+    stack, pointer, high, pair, partial = session(
+        f"origin {starts[1]+7:x},eax\norigin {starts[2]+5:x},rdx\n"
+        f"origin {starts[3]+6:x},ah\norigin {starts[3]+6:x},ax\norigin {starts[3]+6:x},rax\n")
+    assert all(s in str(stack["lines"]) for s in ("arg5 slot", "cdq", "arg1"))
+    assert all(s in str(pointer["lines"]) for s in ("high product", "rhs base", "arg2"))
+    assert "remainder" in high["lines"][0]["text"] and "cbw" in str(high["lines"])
+    assert "AL=quotient" in pair["lines"][0]["text"] and "unresolved" in partial["scope"]
+    split = query(f"--origin={starts[4]+7:x},ah")
+    assert all(word in str(split["lines"]) for word in ("remainder", "low byte", "high byte", "arg1", "arg2", "arg3"))
+    assert "unresolved" not in split["scope"]
+    for index, fragments in enumerate((
+        ("(rax, rdx) = udivrem(rdx:rax, r9)",),
+        ("edx = i32(eax) >> 31", "(eax, edx) = sdivrem(edx:eax, mem32[rsp+40])"),
+        ("rdx:rax = umulwide(rax, mem64[rdx])",),
+        ("ax = i8(al)", "(al, ah) = sdivrem(ax, dl)"),
+    )):
+        body = query(f"--decompile={starts[index]:x}")
+        assert all(word in str(body["lines"]) for word in fragments), body
+    path.write_bytes(program([bytes.fromhex("c4 e2 fb f6 c1 c3")])[0])
+    mulx, source = session("decompile entry\norigin 1005,rax\n")
+    assert "rax = umulhi(rdx, rcx)" in str(mulx["lines"]) and "(high product)" in source["lines"][0]["text"]
+    path.write_bytes(program([bytes.fromhex("48 f7 e2 70 03 74 01 c3 c3")])[0])
+    overflow, zero = session("branch 1003\nbranch 1005\n")
+    assert overflow["lines"][1]["rva"] == 0x1000 and "unsigned product overflows" in overflow["lines"][1]["text"]
+    assert "unresolved" in zero["scope"] and all(row["rva"] != 0x1000 for row in zero["lines"])
+    assert "asm { mul rdx }" in str(query("--decompile=entry")["lines"])
+
     # A repeated zero-extension is the same checked value. Hundreds of cases
     # and a spill between ADD and JMP must survive both assembly pages.
     count, cases, table, helper = 381, 0x100, 0x14000, 0x12000

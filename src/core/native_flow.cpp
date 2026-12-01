@@ -845,12 +845,11 @@ std::optional<NativeAnswer> loop_origin(const Graph &g,const Image &image,unsign
     return {};
 }
 
-// A compiler can spill both arms of a conditional into the same slot.
-// Replay only short, complete predecessor paths, so each load is matched
-// using the frame offsets and intervening writes on that particular path.
-std::optional<NativeAnswer> joined_stack(const Graph &g,const Image &image,unsigned join,std::uint32_t entry,
+// Replay short, complete predecessor paths. Keep each register operand and
+// stack slot paired with the writes on its own incoming edge.
+std::optional<NativeAnswer> joined_paths(const Graph &g,const Image &image,unsigned join,std::uint32_t entry,
                                         std::uint32_t use,std::string_view reg,std::span<const std::uint32_t> tail,
-                                        bool known_entry,unsigned limit) {
+                                        bool known_entry,unsigned limit,bool stack) {
     const auto pred=g.predecessors(join);
     const auto entry_block=g.block_at(entry);
     if (entry_block==missing || join==entry_block || pred.size()<2 || pred.size()>4) return {};
@@ -884,7 +883,8 @@ std::optional<NativeAnswer> joined_stack(const Graph &g,const Image &image,unsig
     for (const auto &rows : paths) shortest=std::min(shortest,rows.size());
     while (suffix<shortest-prefix && common(suffix,true)) ++suffix;
     NativeAnswer out;
-    out.scope=vector_part.empty() ? "stack definitions at control-flow join" : vector_part+"; definitions at control-flow join";
+    out.scope=vector_part.empty() ? (stack ? "stack definitions at control-flow join" : "operand definitions at control-flow join")
+                                  : vector_part+"; definitions at control-flow join";
     if (unresolved) out.scope+="; additional sources unresolved";
     if (assumed) note_callee_save(out);
     auto append=[&](NativeLine row) {
@@ -1439,9 +1439,9 @@ NativeAnswer FlowSession::local(FlowRange range, std::uint32_t target, NativeMod
     OriginScan source;
     auto result=local_query(state->image,mode,range.start,target,reg,limit,
                             std::span(history).subspan(begin),function_entry && reached,&source);
-    if (join && (source.needs_stack_path || !source.xmm_pending.empty()) && g.code.partial.empty()) {
-        if (auto paths=joined_stack(g,state->image,block,range.start,target,reg,std::span(history).subspan(begin),
-                                    function_entry,limit)) {
+    if (join && (source.needs_stack_path || source.needs_operand_paths || !source.xmm_pending.empty()) && g.code.partial.empty()) {
+        if (auto paths=joined_paths(g,state->image,block,range.start,target,reg,std::span(history).subspan(begin),
+                                    function_entry,limit,source.needs_stack_path)) {
             result=std::move(*paths);
             source.pending={};
             source.xmm_pending.clear();

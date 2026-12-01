@@ -453,6 +453,8 @@ bool trace_input(NativeAnswer &out,const Image &image,std::uint32_t entry,std::u
                  std::string_view label,ZydisRegister r,OriginScan arm,OriginScan *parent_scan) {
     const auto name=ZydisRegisterGetString(r);
     auto value=local_query(image,NativeMode::Origin,entry,ip,name,limit,prior,reaches_entry,&arm);
+    if (parent_scan && !reaches_entry && (!arm.pending.empty() || arm.needs_stack_path || arm.needs_operand_paths))
+        parent_scan->needs_operand_paths = true;
     if (arm.assumes_callee_save) {
         if (parent_scan) parent_scan->assumes_callee_save=true;
         note_callee_save(out);
@@ -483,6 +485,109 @@ void operand_sources(NativeAnswer &out,const Image &image,std::uint32_t entry,st
         out.scope+="; additional operand sources unresolved";
     }
 }
+
+// DIV and one-operand MUL name just one input in assembly. Keep the two
+// halves of a dividend distinct even when a compiler normally sign-extends it.
+void implicit_math_sources(NativeAnswer &out, const Decoder &decoder, const Image &image, const Instruction &ins,
+                           unsigned output, ZydisRegister wanted, std::uint32_t entry,
+                           std::span<const std::uint32_t> path, bool reaches_entry, unsigned limit, OriginScan *scan) {
+    const auto m = ins.ins.mnemonic;
+    const bool division = m == ZYDIS_MNEMONIC_IDIV || m == ZYDIS_MNEMONIC_DIV;
+    const bool mulx = m == ZYDIS_MNEMONIC_MULX;
+    const auto &src = ins.op[mulx ? 2 : 0];
+    const auto bits = src.size;
+    const bool byte_pair = bits == 8 && wanted == ZYDIS_REGISTER_AX;
+    const bool high = mulx ? output == 0 || ins.op[0].reg.value == ins.op[1].reg.value :
+                      bits == 8 ? wanted == ZYDIS_REGISTER_AH : parent(wanted) == ZYDIS_REGISTER_RDX;
+    const char *role;
+    if (byte_pair) role = division ? "AH=remainder, AL=quotient" : "product";
+    else if (division) role = high ? "remainder" : "quotient";
+    else role = high ? "high product" : "low product";
+    const auto writer = out.lines.size() - 1;
+    out.lines[writer].text += std::string(" (") + role + ")";
+    if (scan && !scan->expand_operands) { scan->uncertain = true; return; }
+
+    const auto pos = static_cast<unsigned>(path.size() - 1);
+    bool incomplete = false;
+    auto trace = [&](ZydisRegister r, std::string label, unsigned use) {
+        OriginScan arm;
+        arm.expand_operands = false;
+        arm.expand_select = !scan || scan->expand_select;
+        incomplete |= trace_input(out, image, entry, path[use], path.first(use), reaches_entry, limit,
+                                  label + ": ", r, arm, scan);
+    };
+    // The explicit operand can reuse an implicit register. Trace its value
+    // once and retain both roles. A memory operand can contribute two GPRs.
+    std::array<std::pair<ZydisRegister, std::string>, 4> inputs{};
+    unsigned count = 0;
+    auto add = [&](ZydisRegister r, std::string_view label) {
+        if (r < ZYDIS_REGISTER_AL || r > ZYDIS_REGISTER_R15) return;
+        for (auto &[reg, name] : std::span(inputs).first(count)) if (reg == r) {
+            name.append("/").append(label);
+            return;
+        }
+        inputs[count++] = {r, std::string(label)};
+    };
+    if (division && bits == 8) add(ZYDIS_REGISTER_AX, "dividend");
+    else {
+        const auto low = register_part(mulx ? ZYDIS_REGISTER_RDX : ZYDIS_REGISTER_RAX, bits);
+        add(low, division ? "dividend low" : "lhs");
+        if (division) {
+            const auto extend = bits == 64 ? ZYDIS_MNEMONIC_CQO : bits == 32 ? ZYDIS_MNEMONIC_CDQ : ZYDIS_MNEMONIC_CWD;
+            Instruction previous;
+            if (pos && decoder.read(image, path[pos - 1], previous) && previous.ins.mnemonic == extend)
+                append_input(out, {path[pos - 1], "dividend high: " + std::string(ZydisMnemonicGetString(extend)) +
+                    " (sign of " + ZydisRegisterGetString(low) + ")"}, limit);
+            else add(register_part(ZYDIS_REGISTER_RDX, bits), "dividend high");
+        }
+    }
+    const std::string operand = division ? "divisor" : "rhs";
+    if (src.type == ZYDIS_OPERAND_TYPE_REGISTER) add(src.reg.value, operand);
+    else if (src.type == ZYDIS_OPERAND_TYPE_MEMORY) {
+        bool stack_value = false;
+        if (src.mem.base == ZYDIS_REGISTER_RSP || src.mem.base == ZYDIS_REGISTER_RBP) {
+            const StackHistory stack(decoder, image, path, true);
+            const auto &frame = stack.before[pos];
+            const auto slot = frame.address(ins, src);
+            if (slot != Frame::unknown) {
+                stack_value = true;
+                if (frame.assumes_call_frame && out.scope.find("assumes Win64 call frame") == out.scope.npos)
+                    out.scope += "; assumes Win64 call frame";
+                const auto def = stack.find(pos, slot, bits, reaches_entry && frame.entry_coordinates);
+                if (def.argument)
+                    out.lines[writer].text += StackHistory::argument_text(image, entry, def.argument, slot, true);
+                else if (def.index >= 0) {
+                    const auto &write = stack.writes[def.index];
+                    Instruction store;
+                    if (decoder.read(image, path[def.index], store)) {
+                        append_input(out, {path[def.index], operand + " store: " +
+                            decoder.format(store, image.pe.image_base + path[def.index])}, limit);
+                        const auto &value = store.op[write.source];
+                        if (value.type == ZYDIS_OPERAND_TYPE_REGISTER) {
+                            const auto r = register_part(value.reg.value, bits, static_cast<unsigned>(slot - write.address));
+                            if (r != ZYDIS_REGISTER_NONE) trace(r, operand, def.index);
+                            else incomplete = true;
+                        }
+                    } else incomplete = true;
+                } else {
+                    incomplete = true;
+                    if (scan) scan->needs_stack_path |= def.reached_start && !reaches_entry;
+                }
+            }
+        }
+        if (!stack_value) {
+            add(src.mem.base, operand + " base");
+            add(src.mem.index, operand + " index");
+            incomplete |= src.mem.segment == ZYDIS_REGISTER_FS || src.mem.segment == ZYDIS_REGISTER_GS;
+        }
+    }
+    for (const auto &[reg, label] : std::span(inputs).first(count)) trace(reg, label, pos);
+    if (incomplete) {
+        if (scan) scan->uncertain = true;
+        out.scope += "; additional operand sources unresolved";
+    }
+}
+
 void select_sources(NativeAnswer &out,const Decoder &decoder,const Image &image,const Instruction &item,
                     std::uint32_t entry,std::uint32_t ip,std::span<const std::uint32_t> prior,
                     bool reaches_entry,unsigned limit,OriginScan *origin,ZydisRegister wanted) {
@@ -768,7 +873,7 @@ ZyanU32 BranchFlags::scan(const Image &image,std::uint32_t ip,ZyanU32 pending) {
     const bool fp=scalar_compare_width(ins.mnemonic)!=0;
     bool defined=fp || binary_update(ins.mnemonic) || result_sets_zero_sign(ins,op.op);
     switch (ins.mnemonic) {
-    case ZYDIS_MNEMONIC_CMP: case ZYDIS_MNEMONIC_TEST: case ZYDIS_MNEMONIC_NEG:
+    case ZYDIS_MNEMONIC_CMP: case ZYDIS_MNEMONIC_TEST: case ZYDIS_MNEMONIC_NEG: case ZYDIS_MNEMONIC_MUL:
     case ZYDIS_MNEMONIC_ADC: case ZYDIS_MNEMONIC_SBB: case ZYDIS_MNEMONIC_INC: case ZYDIS_MNEMONIC_DEC:
     case ZYDIS_MNEMONIC_STC: case ZYDIS_MNEMONIC_CLC: case ZYDIS_MNEMONIC_CMC: case ZYDIS_MNEMONIC_SAHF:
     case ZYDIS_MNEMONIC_BT: case ZYDIS_MNEMONIC_BTC: case ZYDIS_MNEMONIC_BTR: case ZYDIS_MNEMONIC_BTS:
@@ -783,7 +888,7 @@ ZyanU32 BranchFlags::scan(const Image &image,std::uint32_t ip,ZyanU32 pending) {
     if (established!=changed) unresolved=true;
     if (established) {
         auto it=std::find_if(writers.begin(),writers.end(),[&](const auto &w){return w.line.rva==ip;});
-        if (it==writers.end()) writers.push_back({{ip,decoder.format(op,image.pe.image_base+ip)},established,fp});
+        if (it==writers.end()) writers.push_back({{ip,decoder.format(op,image.pe.image_base+ip)},established,ins.mnemonic});
         else it->mask|=established;
     }
     return pending & ~changed;
@@ -800,9 +905,16 @@ NativeLine BranchFlags::describe(const Image &image,const Writer &writer) const 
             names+=name;
         }
         if (!names.empty()) line.text=names+": "+line.text;
-    } else if (writer.fp && writers.size()==1 && !unresolved) {
-        const auto cond=float_branch_condition(image,line.rva,consumer);
-        if (!cond.empty()) line.text+=" ; taken when "+cond;
+    } else if (writers.size()==1 && !unresolved) {
+        if (scalar_compare_width(writer.mnemonic)) {
+            const auto cond=float_branch_condition(image,line.rva,consumer);
+            if (!cond.empty()) line.text+=" ; taken when "+cond;
+        } else if (writer.mnemonic==ZYDIS_MNEMONIC_MUL || writer.mnemonic==ZYDIS_MNEMONIC_IMUL) {
+            const bool overflow=consumer==ZYDIS_MNEMONIC_JO || consumer==ZYDIS_MNEMONIC_JB;
+            if (overflow || consumer==ZYDIS_MNEMONIC_JNO || consumer==ZYDIS_MNEMONIC_JNB)
+                line.text += std::string(" ; taken if ") + (writer.mnemonic==ZYDIS_MNEMONIC_MUL ? "unsigned" : "signed") +
+                             (overflow ? " product overflows" : " product fits");
+        }
     }
     return line;
 }
@@ -1024,6 +1136,27 @@ NativeAnswer local_query(const Image &image, NativeMode mode, std::uint32_t begi
                 out.limited = true;
                 return out;
             }
+            // AX, CX, DX and BX may be assembled from two independent byte
+            // writes. Trace each slice through the same predecessor path.
+            if (width == 16 && op.size == 8 && (op.actions & ZYDIS_OPERAND_ACTION_WRITE) &&
+                (!origin || !origin->first_write_only)) {
+                const auto high = register_part(wanted, 8, 1);
+                if (high != ZYDIS_REGISTER_NONE) {
+                    const auto prior = std::span(history).first(pos + 1);
+                    OriginScan arm;
+                    arm.expand_operands = !origin || origin->expand_operands;
+                    arm.expand_select = !origin || origin->expand_select;
+                    const bool low_pending = trace_input(out, image, begin, use, prior, reaches_entry, limit,
+                                                         "low byte: ", register_part(wanted, 8), arm, origin);
+                    const bool high_pending = trace_input(out, image, begin, use, prior, reaches_entry, limit,
+                                                          "high byte: ", high, arm, origin);
+                    if (low_pending || high_pending) {
+                        if (origin) origin->uncertain = true;
+                        out.scope += "; additional byte sources unresolved";
+                    }
+                    return out;
+                }
+            }
             auto text = decoder.format(item, image.pe.image_base + previous);
             if (op.actions & ZYDIS_OPERAND_ACTION_CONDWRITE)
                 text += " (conditional write)";
@@ -1045,6 +1178,15 @@ NativeAnswer local_query(const Image &image, NativeMode mode, std::uint32_t begi
             }
             if (origin && origin->first_write_only) return out;
             const auto m=item.ins.mnemonic;
+            if (const auto ext = accumulator_extension(m); ext.source != ZYDIS_REGISTER_NONE) {
+                wanted = ext.source;
+                break;
+            }
+            if (implicit_integer_math(item.ins)) {
+                implicit_math_sources(out, decoder, image, item, n, wanted, begin, std::span(history).first(pos + 1),
+                                      reaches_entry, limit, origin);
+                return out;
+            }
             const bool full_result=!n && (wanted==op.reg.value || (width==64 && op.size==32));
             const bool carry=full_result && (m==ZYDIS_MNEMONIC_ADC || m==ZYDIS_MNEMONIC_SBB);
             if (carry) {

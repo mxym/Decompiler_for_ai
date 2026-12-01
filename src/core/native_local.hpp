@@ -8,7 +8,7 @@ namespace dfa::native {
 // Each writer records only the flags it established for the queried branch.
 // Distinct incoming paths can supply different writers for the same flag.
 struct BranchFlags {
-    struct Writer { NativeLine line; ZyanU32 mask; bool fp; };
+    struct Writer { NativeLine line; ZyanU32 mask; ZydisMnemonic mnemonic; };
     ZydisMnemonic consumer;
     ZyanU32 required;
     std::vector<Writer> writers;
@@ -27,6 +27,7 @@ struct OriginScan {
     bool expand_select = true;
     bool expand_operands = true;
     bool needs_stack_path = false;
+    bool needs_operand_paths = false;
     bool assumes_callee_save = false;
     bool uncertain = false;
 };

@@ -514,6 +514,9 @@ bool can_lift(const FunctionOp &op) {
                              integer_operand(op.ops[0]));
     if (m == ZYDIS_MNEMONIC_PUSH || m == ZYDIS_MNEMONIC_POP)
         return ins.operand_width == 64 && op.ops[0].type == ZYDIS_OPERAND_TYPE_REGISTER && integer_operand(op.ops[0]);
+    if (accumulator_extension(m).source != ZYDIS_REGISTER_NONE) return true;
+    if (implicit_integer_math(ins))
+        return !ins.cpu_flags || !(op.live_flags_after & written_flags(*ins.cpu_flags));
     if (m==ZYDIS_MNEMONIC_INC || m==ZYDIS_MNEMONIC_DEC || m==ZYDIS_MNEMONIC_NEG || m==ZYDIS_MNEMONIC_NOT)
         return integer_operand(op.ops[0]) && (op.ops[0].type==ZYDIS_OPERAND_TYPE_REGISTER ||
                m==ZYDIS_MNEMONIC_INC || m==ZYDIS_MNEMONIC_DEC) &&
@@ -542,6 +545,34 @@ std::string statement(const Image &image, std::uint32_t ip, const FunctionOp &op
     const auto m = ins.mnemonic;
     const char *assign = compact ? "=" : " = ";
     const char *end = compact ? "" : ";";
+    if (const auto ext = accumulator_extension(m); ext.source != ZYDIS_REGISTER_NONE) {
+        const auto bits = ZydisRegisterGetWidth(ZYDIS_MACHINE_MODE_LONG_64, ext.source);
+        auto expression = "i" + std::to_string(bits) + "(" + reg(ext.source) + ")";
+        if (ext.high) expression += (compact ? ">>" : " >> ") + std::to_string(bits - 1);
+        return reg(ext.destination) + assign + expression + end;
+    }
+    if (implicit_integer_math(ins)) {
+        const bool mulx = m == ZYDIS_MNEMONIC_MULX;
+        const auto &src = op.ops[mulx ? 2 : 0];
+        const auto bits = src.size;
+        const char *low = bits == 64 ? "rax" : bits == 32 ? "eax" : bits == 16 ? "ax" : "al";
+        const char *high = bits == 64 ? "rdx" : bits == 32 ? "edx" : bits == 16 ? "dx" : "ah";
+        const char *comma = compact ? "," : ", ";
+        const auto rhs = value(image, ip, op, src, compact ? bits : 0);
+        const auto halves = std::string(high) + ":" + low;
+        if (m == ZYDIS_MNEMONIC_DIV || m == ZYDIS_MNEMONIC_IDIV) {
+            const auto dividend = bits == 8 ? "ax" : halves;
+            return "(" + std::string(low) + comma + high + ")" + assign +
+                   (m == ZYDIS_MNEMONIC_DIV ? "udivrem(" : "sdivrem(") + dividend + comma + rhs + ")" + end;
+        }
+        // Inputs are read before either output changes, including aliased MULX
+        // operands. With identical destinations only the high half survives.
+        const bool high_only = mulx && op.ops[0].reg.value == op.ops[1].reg.value;
+        const auto result = mulx ? reg(op.ops[0].reg.value) : bits == 8 ? "ax" : halves;
+        const auto pair = mulx && !high_only ? result + ":" + reg(op.ops[1].reg.value) : result;
+        const char *fn = high_only ? "umulhi(" : m == ZYDIS_MNEMONIC_IMUL ? "smulwide(" : "umulwide(";
+        return pair + assign + fn + (mulx ? high : low) + comma + rhs + ")" + end;
+    }
     if (const auto symbol = scalar_update(m)) {
         const unsigned bits = op.ops[1].element_size;
         return scalar_value(image,ip,op,op.ops[0],bits) + (compact ? "" : " ") + symbol +

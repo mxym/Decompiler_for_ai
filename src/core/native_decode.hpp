@@ -12,6 +12,28 @@ extern "C" {
 namespace dfa::native {
 struct Image;
 bool direct_call_preserves(const Image &image,std::uint32_t ip,const ZydisDecodedInstruction &call,ZydisRegister reg);
+struct AccumulatorExtension {
+    ZydisRegister source = ZYDIS_REGISTER_NONE, destination = ZYDIS_REGISTER_NONE;
+    bool high = false;
+};
+inline AccumulatorExtension accumulator_extension(ZydisMnemonic m) {
+    switch (m) {
+    case ZYDIS_MNEMONIC_CBW:  return {ZYDIS_REGISTER_AL, ZYDIS_REGISTER_AX};
+    case ZYDIS_MNEMONIC_CWDE: return {ZYDIS_REGISTER_AX, ZYDIS_REGISTER_EAX};
+    case ZYDIS_MNEMONIC_CDQE: return {ZYDIS_REGISTER_EAX, ZYDIS_REGISTER_RAX};
+    case ZYDIS_MNEMONIC_CWD:  return {ZYDIS_REGISTER_AX, ZYDIS_REGISTER_DX, true};
+    case ZYDIS_MNEMONIC_CDQ:  return {ZYDIS_REGISTER_EAX, ZYDIS_REGISTER_EDX, true};
+    case ZYDIS_MNEMONIC_CQO:  return {ZYDIS_REGISTER_RAX, ZYDIS_REGISTER_RDX, true};
+    default: return {};
+    }
+}
+inline bool implicit_integer_math(const ZydisDecodedInstruction &ins) {
+    switch (ins.mnemonic) {
+    case ZYDIS_MNEMONIC_IDIV: case ZYDIS_MNEMONIC_DIV: case ZYDIS_MNEMONIC_MUL: case ZYDIS_MNEMONIC_MULX: return true;
+    case ZYDIS_MNEMONIC_IMUL: return ins.operand_count_visible == 1;
+    default: return false;
+    }
+}
 inline bool frame_slot(const ZydisDecodedOperand &op,unsigned address_width) {
     return address_width==64 && op.type==ZYDIS_OPERAND_TYPE_MEMORY && op.mem.type==ZYDIS_MEMOP_TYPE_MEM &&
            (op.mem.base==ZYDIS_REGISTER_RSP || op.mem.base==ZYDIS_REGISTER_RBP) &&
