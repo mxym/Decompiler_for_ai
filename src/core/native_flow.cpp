@@ -765,6 +765,7 @@ std::optional<NativeAnswer> joined_stack(const Graph &g,const Image &image,unsig
     if (entry_block==missing || join==entry_block || pred.size()<2 || pred.size()>4) return {};
     std::vector<std::vector<NativeLine>> paths;
     bool unresolved=false,assumed=false;
+    std::string vector_part;
     std::vector<std::uint32_t> code;
     for (auto id : pred) {
         if (!single_path(g,id,entry_block,true,code) || code.size()+tail.size()>128) return {};
@@ -772,7 +773,8 @@ std::optional<NativeAnswer> joined_stack(const Graph &g,const Image &image,unsig
         OriginScan scan;
         auto source=local_query(image,NativeMode::Origin,entry,use,reg,UINT32_MAX,code,known_entry,&scan);
         if (!source.error.empty()) return {};
-        unresolved|=scan.uncertain || !scan.pending.empty();
+        unresolved|=scan.uncertain || !scan.pending.empty() || !scan.xmm_pending.empty();
+        if (reg.starts_with("xmm")) vector_part=source.scope.substr(0,source.scope.find(';'));
         assumed|=scan.assumes_callee_save;
         paths.push_back(std::move(source.lines));
     }
@@ -791,7 +793,7 @@ std::optional<NativeAnswer> joined_stack(const Graph &g,const Image &image,unsig
     for (const auto &rows : paths) shortest=std::min(shortest,rows.size());
     while (suffix<shortest-prefix && common(suffix,true)) ++suffix;
     NativeAnswer out;
-    out.scope="stack definitions at control-flow join";
+    out.scope=vector_part.empty() ? "stack definitions at control-flow join" : vector_part+"; definitions at control-flow join";
     if (unresolved) out.scope+="; additional sources unresolved";
     if (assumed) note_callee_save(out);
     auto append=[&](NativeLine row) {
@@ -808,6 +810,76 @@ std::optional<NativeAnswer> joined_stack(const Graph &g,const Image &image,unsig
     }
     for (auto n=first.size()-suffix;n<first.size();++n) append(first[n]);
     return out;
+}
+
+// Trace each still-live vector lane over its incoming edges. Revisiting the
+// same block and lanes adds no evidence, including around loop back edges.
+void xmm_predecessors(const Graph &g,const Image &image,unsigned header,std::uint32_t entry,
+                      std::span<const XmmPart> live,bool known_entry,NativeAnswer &out) {
+    struct Work { unsigned block; XmmPart part; };
+    std::vector<Work> todo;
+    std::unordered_map<unsigned,unsigned> visited;
+    const auto entry_block=g.block_at(entry);
+    const auto use=g.code.ops[g.blocks[header].first].ip;
+    constexpr unsigned max_states=128,max_ops=1024;
+    unsigned remaining=max_ops;
+    bool bounded=false,unresolved=false,assumed=false;
+    std::vector<NativeLine> found;
+    auto scan=[&](XmmPart part,std::span<const std::uint32_t> path,bool at_entry) {
+        OriginScan source;
+        source.xmm_lanes=part.lanes;
+        const auto reg=static_cast<ZydisRegister>(ZYDIS_REGISTER_XMM0+part.id);
+        auto rows=local_query(image,NativeMode::Origin,entry,use,ZydisRegisterGetString(reg),UINT32_MAX,path,
+                              at_entry && known_entry,&source);
+        unresolved|=source.uncertain || !rows.error.empty();
+        assumed|=source.assumes_callee_save;
+        for (auto &row:rows.lines) found.push_back(std::move(row));
+        return source.xmm_pending;
+    };
+    auto enqueue=[&](unsigned block,XmmPart part) {
+        if (block==entry_block) {
+            if (known_entry) scan(part,{},true);
+            else unresolved=true;
+        }
+        const auto pred=g.predecessors(block);
+        if (pred.empty() && block!=entry_block) unresolved=true;
+        for (auto id:pred) {
+            const auto key=id*32+part.id;
+            const auto it=visited.find(key);
+            const auto next=part.lanes&~(it==visited.end() ? 0u : it->second);
+            if (!next) continue;
+            if (todo.size()>=max_states) {bounded=true;break;}
+            visited[key]|=next;
+            todo.push_back({id,{part.id,next}});
+        }
+    };
+    for (const auto part:live) enqueue(header,part);
+    for (std::size_t i=0;i<todo.size();++i) {
+        const auto [block,part]=todo[i];
+        const auto &b=g.blocks[block];
+        std::array<std::uint32_t,128> path;
+        const auto length=b.last-b.first+1;
+        const auto size=std::min<unsigned>({length,remaining,static_cast<unsigned>(path.size())});
+        if (!size) {bounded=true; break;}
+        for (unsigned j=0;j<size;++j) path[j]=g.code.ops[b.last+1-size+j].ip;
+        remaining-=size;
+        const auto next=scan(part,std::span(path).first(size),false);
+        if (size<length && !next.empty()) {bounded=true;continue;}
+        for (auto input:next) enqueue(block,input);
+    }
+    std::sort(found.begin(),found.end(),[](auto &a,auto &b){return a.rva!=b.rva ? a.rva<b.rva : a.text<b.text;});
+    found.erase(std::unique(found.begin(),found.end(),[](auto &a,auto &b){return a.rva==b.rva && a.text==b.text;}),found.end());
+    // A back edge can reach the writer already shown on the current path.
+    std::erase_if(found,[&](const auto &row) {
+        return std::any_of(out.lines.begin(),out.lines.end(),[&](const auto &old){return old.rva==row.rva && old.text==row.text;});
+    });
+    out.lines.insert(out.lines.end(),std::make_move_iterator(found.begin()),std::make_move_iterator(found.end()));
+    const auto marker=out.scope.find("; earlier vector sources unresolved");
+    if (marker!=out.scope.npos) out.scope.erase(marker,std::string_view("; earlier vector sources unresolved").size());
+    out.scope+="; reaching definitions at control-flow join";
+    if (bounded) out.scope+="; partial: predecessor search budget";
+    if (unresolved) out.scope+="; additional sources unresolved";
+    if (assumed) note_callee_save(out);
 }
 
 NativeAnswer join_origin(const Graph &g,const Image &image,unsigned header,std::uint32_t entry,
@@ -1171,6 +1243,33 @@ NativeAnswer FlowSession::body(FlowRange range, NativeMode mode, unsigned limit,
     return result;
 }
 
+namespace {
+// Numeric accumulators can repeat thousands of times in unrolled code. All
+// iterations read the same registers and update the same lanes. Keep the last
+// IP for backward tracing and report the exact original extent in the answer.
+unsigned first_xmm_repeat(const Image &image,std::span<const Op> ops,unsigned first,unsigned last) {
+    if (last-first<2) return last;
+    const auto &end=ops[last];
+    const unsigned length=end.length;
+    if (!length || ops[last-1].length!=length || ops[last-2].length!=length ||
+        end.ip-ops[last-2].ip!=2*length || end.ip-ops[last-1].ip!=length) return last;
+    const auto start=ops[first].ip;
+    const auto bytes=image.at(start,true);
+    const auto extent=std::size_t(end.ip-start)+length;
+    if (extent>bytes.size()) return last;
+    const auto *pattern=bytes.data()+(end.ip-start);
+    if (std::memcmp(pattern-length,pattern,length) || std::memcmp(pattern-2*length,pattern,length)) return last;
+    ZydisDecodedInstruction ins;
+    ZydisDecodedOperand operands[ZYDIS_MAX_OPERAND_COUNT_VISIBLE];
+    if (!intel_decoder().read(bytes.subspan(end.ip-start,length),ins,operands) || !xmm_accumulates(ins,operands) ||
+        !image.contiguous_code(start,extent)) return last;
+    unsigned pos=last-2;
+    while (pos>first && ops[pos-1].length==length && ops[pos].ip-ops[pos-1].ip==length &&
+           !std::memcmp(bytes.data()+(ops[pos-1].ip-start),pattern,length)) --pos;
+    return pos;
+}
+}
+
 NativeAnswer FlowSession::local(FlowRange range, std::uint32_t target, NativeMode mode,
                                 std::string_view reg, unsigned limit, bool function_entry) {
     auto &g=state->function_for(range).control_flow();
@@ -1179,6 +1278,7 @@ NativeAnswer FlowSession::local(FlowRange range, std::uint32_t target, NativeMod
         NativeAnswer out;
         if (position(range,target)==InstructionPosition::Interior) { out.error="address inside a decoded instruction"; return out; }
         out.scope="target not reached at an instruction boundary";
+        if (!g.code.partial.empty()) out.scope+="; partial: "+g.code.partial;
         return out;
     }
     const auto &ops=g.code.ops;
@@ -1191,13 +1291,25 @@ NativeAnswer FlowSession::local(FlowRange range, std::uint32_t target, NativeMod
         return result;
     }
     std::array<std::uint32_t,128> history;
+    struct Repeat { std::uint32_t last,first; unsigned count; };
+    std::vector<Repeat> repeats;
+    const bool vector=reg.starts_with("xmm");
     auto begin=history.size();
     bool reached=false, join=false;
     // Try the local definition first. Only a register still live at a join
     // needs predecessor analysis. Exclude the use itself.
     while (true) {
         const auto first=g.blocks[block].first;
-        while (pos>first && begin) history[--begin]=ops[--pos].ip;
+        while (pos>first && begin) {
+            history[--begin]=ops[--pos].ip;
+            if (vector) {
+                const auto start=first_xmm_repeat(state->image,ops,first,pos);
+                if (start!=pos) {
+                    repeats.push_back({ops[pos].ip,ops[start].ip,pos-start+1});
+                    pos=start;
+                }
+            }
+        }
         if (!begin || pos!=first) break;
         const auto pred=g.predecessors(block);
         if (ops[first].ip==range.start) { reached=pred.empty(); join=!reached; break; }
@@ -1209,9 +1321,18 @@ NativeAnswer FlowSession::local(FlowRange range, std::uint32_t target, NativeMod
     OriginScan source;
     auto result=local_query(state->image,mode,range.start,target,reg,limit,
                             std::span(history).subspan(begin),function_entry && reached,&source);
-    if (join && source.needs_stack_path && g.code.partial.empty()) {
+    if (join && (source.needs_stack_path || !source.xmm_pending.empty()) && g.code.partial.empty()) {
         if (auto paths=joined_stack(g,state->image,block,range.start,target,reg,std::span(history).subspan(begin),
-                                    function_entry,limit)) return std::move(*paths);
+                                    function_entry,limit)) {
+            result=std::move(*paths);
+            source.pending={};
+            source.xmm_pending.clear();
+        }
+    }
+    if (!source.xmm_pending.empty()) {
+        if (join && g.code.partial.empty())
+            xmm_predecessors(g,state->image,block,range.start,source.xmm_pending,function_entry,result);
+        else if (!begin) result.scope+=repeats.empty() ? "; partial: 128-instruction history" : "; partial: local history budget";
     }
     if (join && !source.pending.empty() && g.code.partial.empty()) {
         auto extra=join_origin(g,state->image,block,range.start,source.pending,function_entry);
@@ -1222,6 +1343,10 @@ NativeAnswer FlowSession::local(FlowRange range, std::uint32_t target, NativeMod
             if (source.pending_base) row.text.insert(0,"base: ");
             result.lines.push_back(std::move(row));
         }
+    }
+    for (const auto &run:repeats) {
+        for (auto &row:result.lines) if (row.rva==run.last)
+            row.text+=" ("+std::to_string(run.count)+" consecutive, first +0x"+hex_rva(run.first)+")";
     }
     if (!g.code.partial.empty()) result.scope+="; partial: "+g.code.partial;
     return result;

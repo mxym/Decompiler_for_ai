@@ -1,6 +1,7 @@
 #pragma once
 #include "native_image.hpp"
 #include "native_decode.hpp"
+#include "native_xmm.hpp"
 #include "dfa/native_query.hpp"
 
 namespace dfa::native {
@@ -19,6 +20,8 @@ struct BranchFlags {
 };
 struct OriginScan {
     std::string_view pending;
+    std::vector<XmmPart> xmm_pending;
+    unsigned xmm_lanes=0;
     bool pending_base = false;
     bool first_write_only = false;
     bool expand_select = true;

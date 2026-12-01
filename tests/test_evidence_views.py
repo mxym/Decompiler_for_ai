@@ -10,6 +10,7 @@ import tempfile
 import zipfile
 
 from test_native_query import image, program
+from native_xmm_cases import check_xmm
 
 
 def check(exe, root):
@@ -509,6 +510,8 @@ def check(exe, root):
         body=bytes.fromhex(code+" c3")
         path.write_bytes(program([body])[0])
         return query(f"--origin={0x1000+len(body)-1:x},{reg}")
+
+    check_xmm(path,query,session)
 
     for code in ("89 d0 83 c0 07", "89 d0 c1 e0 03", "89 d0 f7 d8", "89 d0 0f c8", "6b c2 03"):
         assert "entry edx (Win64 arg2)" in str(at_return(code, "eax")), code
