@@ -771,6 +771,25 @@ def check(exe, root):
     assert not pages[5]["limited"] and [row["rva"] for row in pages[6]["lines"]]==expected[4:6]
     assert not pages[7]["lines"],pages[7]
 
+    # A late fixup remains visible after a long directory. Duplicate and
+    # unaligned slots keep address order even if the block's entries do not.
+    data=image()
+    data[0x200]=0xc3
+    data[0x410:0x416]=b"world\0"
+    for offset in (0x40,0x53,0x80):
+        struct.pack_into("<Q",data,0x400+offset,base+0x2010)
+    directory=(struct.pack("<II",0x2000,1032)+bytes(1024))*4096
+    directory+=struct.pack("<II4H",0x2000,16,0xa080,0xa053,0xa040,0xa053)
+    data+=directory
+    struct.pack_into("<II",data,0x98+112+5*8,0x2200,len(directory))
+    header=0x98+240+40
+    for field in (8,16): struct.pack_into("<I",data,header+field,len(data)-0x400)
+    struct.pack_into("<I",data,0x98+56,0x2000+((len(data)-0x400+4095)&~4095))
+    path.write_bytes(data)
+    pages=session("xref str:0x411 1\nnext\nnext\n")
+    assert [p["lines"][0]["rva"] for p in pages]==[0x2040,0x2053,0x2080],pages
+    assert not pages[-1]["limited"] and all("partial relocations" not in p["scope"] for p in pages)
+
     # Every slot is relocated, but this lookup reads only even slots. The
     # guarded 16-byte stride rules out the otherwise plausible dense lookup.
     data=image()

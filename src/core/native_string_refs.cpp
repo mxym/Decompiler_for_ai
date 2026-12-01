@@ -2,37 +2,185 @@
 #include "native_decode.hpp"
 #include "native_function.hpp"
 #include "native_xref_indirect.hpp"
+#include <bit>
 
 namespace dfa::native {
-ReferenceIndex::RelocatedPointers::RelocatedPointers(const Image &image) {
+struct ReferenceIndex::RelocatedPointers {
+    static constexpr std::uint32_t missing = UINT32_MAX;
+    using Bitmap = std::array<std::uint64_t, 64>;
+    struct Page {
+        std::uint32_t rva, unaligned = missing;
+        std::uint32_t low = missing, high = 0;
+        std::uint64_t regions = 0;
+        std::array<std::uint64_t, 8> aligned{};
+    };
+    // A PE RVA has at most 2^20 pages. Even a very large relocation table
+    // needs only one bit per aligned slot, independent of duplicate fixups.
+    const Image &image;
+    xref::FilePointers verified;
+    std::vector<std::uint32_t> by_page;
+    std::vector<Page> pages;
+    std::vector<Bitmap> unaligned;
+    struct CheckedPage {
+        std::uint32_t rva = missing;
+        Bitmap checked{}, valid{};
+    };
+    std::array<CheckedPage, 2> checked;
+    struct Target {
+        std::uint32_t rva = missing, loaded = missing;
+        std::vector<std::uint32_t> pages, slots;
+    };
+    std::array<Target, 2> targets;
+    struct BasePage {
+        static constexpr unsigned capacity=64;
+        std::uint32_t base=missing, skip=0;
+        std::array<std::uint32_t,capacity> sites;
+        unsigned count=0;
+        bool more=false,partial=false;
+    };
+    std::vector<BasePage> bases;
+    struct Position {
+        unsigned group=0;
+        std::uint32_t slot=0;
+        unsigned distance=0;
+        std::uint32_t reference=0;
+        bool pointer=true;
+    };
+    struct Continuation {
+        std::uint32_t hit,owner;
+        std::uint64_t row;
+        Position position;
+    };
+    std::optional<Continuation> next;
+    bool partial = false;
+    explicit RelocatedPointers(const Image &input);
+    bool valid_slot(std::uint32_t slot);
+    Target &select(std::uint32_t rva, unsigned group);
+    const std::vector<std::uint32_t> &slots(Target &target, std::uint32_t page);
+
+    static std::uint64_t region_bit(std::uint32_t target) {
+        return UINT64_C(1) << ((target >> 16) & 63);
+    }
+    std::uint64_t raw(std::span<const std::uint8_t> bytes, std::uint32_t base, unsigned offset) const {
+        if (offset + 8 <= bytes.size()) return xref::load_word<std::uint64_t>(bytes.data() + offset);
+        bytes = image.at(base + offset);
+        return bytes.size() < 8 ? 0 : xref::load_word<std::uint64_t>(bytes.data());
+    }
+    // Compare raw values first. Only matching slots incur loader/section
+    // validation. Unaligned relocations can coexist with ordinary pointers.
+    bool matches(const Page &page, std::uint32_t target, std::vector<std::uint32_t> *found) {
+        const auto bytes = image.at(page.rva);
+        const auto address = image.pe.image_base + target;
+        auto test = [&](unsigned offset) {
+            const auto slot = page.rva + offset;
+            if (raw(bytes, page.rva, offset) != address || !valid_slot(slot)) return false;
+            if (!found) return true;
+            found->push_back(slot);
+            return false;
+        };
+        for (unsigned i = 0; i < page.aligned.size(); ++i)
+            for (auto bits = page.aligned[i]; bits; bits &= bits - 1)
+                if (test(8 * (64 * i + std::countr_zero(bits)))) return true;
+        if (page.unaligned != missing) {
+            const auto &extra = unaligned[page.unaligned];
+            for (unsigned i = 0; i < extra.size(); ++i)
+                for (auto bits = extra[i]; bits; bits &= bits - 1)
+                    if (test(64 * i + std::countr_zero(bits))) return true;
+            if (found) std::sort(found->begin(), found->end());
+        }
+        return false;
+    }
+};
+
+void ReferenceIndex::DeletePointers::operator()(RelocatedPointers *p) const { delete p; }
+
+ReferenceIndex::RelocatedPointers::RelocatedPointers(const Image &input) : image(input), verified(input, false) {
     const auto dir = image.xref_dirs.relocations;
     if (!dir.present) return;
     auto bytes = image.at(dir.rva);
     partial = bytes.size() < dir.size;
     bytes = bytes.first(std::min<std::size_t>(dir.size, bytes.size()));
-    xref::FilePointers pointers(image, false);
-    std::size_t budget = 2u << 20;
+    by_page.resize((std::uint64_t(image.pe.image_size) + 4095) / 4096, missing);
     while (bytes.size() >= 8) {
-        const auto page = xref::load_word<std::uint32_t>(bytes.data());
+        const auto base = xref::load_word<std::uint32_t>(bytes.data());
         const auto size = xref::load_word<std::uint32_t>(bytes.data()+4);
-        if ((page & 4095) || size < 8 || size % 4 || size > bytes.size() || size/2 > budget) break;
-        budget -= size/2;
+        if ((base & 4095) || size < 8 || size % 4 || size > bytes.size()) break;
+        const auto block = bytes.first(size);
+        bytes = bytes.subspan(size);
+        if (base >= image.pe.image_size) continue;
+        const auto contents = image.at(base);
+        auto &index = by_page[base >> 12];
+        Page *page = index == missing ? nullptr : &pages[index];
         for (std::size_t i = 8; i < size; i += 2) {
-            const auto fixup = xref::load_word<std::uint16_t>(bytes.data()+i);
+            const auto fixup = xref::load_word<std::uint16_t>(block.data()+i);
             if (fixup >> 12 != 10) continue;
-            const auto slot = page + (fixup & 4095u);
-            if (const auto target = pointers.get(slot)) {
-                by_target.emplace_back(*target, slot);
-                slots.push_back(slot);
+            const auto offset = fixup & 4095u;
+            const auto target = image.from_va(raw(contents, base, offset));
+            if (!target || !*target) continue;
+            if (!page) {
+                index = static_cast<std::uint32_t>(pages.size());
+                page = &pages.emplace_back(Page{base});
+            }
+            page->low = std::min(page->low, *target);
+            page->high = std::max(page->high, *target);
+            page->regions |= region_bit(*target);
+            if ((offset & 7) == 0)
+                page->aligned[offset / 512] |= UINT64_C(1) << ((offset / 8) % 64);
+            else {
+                if (page->unaligned == missing) {
+                    page->unaligned = static_cast<std::uint32_t>(unaligned.size());
+                    unaligned.emplace_back(Bitmap{});
+                }
+                unaligned[page->unaligned][offset / 64] |= UINT64_C(1) << (offset % 64);
             }
         }
-        bytes = bytes.subspan(size);
     }
     partial |= !bytes.empty();
-    std::sort(by_target.begin(), by_target.end());
-    by_target.erase(std::unique(by_target.begin(),by_target.end()),by_target.end());
-    std::sort(slots.begin(),slots.end());
-    slots.erase(std::unique(slots.begin(),slots.end()),slots.end());
+}
+
+bool ReferenceIndex::RelocatedPointers::valid_slot(std::uint32_t slot) {
+    const auto id = slot >> 12;
+    if (id >= by_page.size() || by_page[id] == missing) return false;
+    const auto &page = pages[by_page[id]];
+    const unsigned offset = slot & 4095;
+    const auto mask = UINT64_C(1) << (offset % 64);
+    if ((offset & 7) == 0) {
+        if (!(page.aligned[offset / 512] & (UINT64_C(1) << ((offset / 8) % 64)))) return false;
+    } else if (page.unaligned == missing || !(unaligned[page.unaligned][offset / 64] & mask)) return false;
+    auto &cache = checked[id % checked.size()];
+    if (cache.rva != page.rva) {
+        cache.checked.fill(0);
+        cache.valid.fill(0);
+        cache.rva = page.rva;
+    }
+    if (!(cache.checked[offset / 64] & mask)) {
+        if (verified.get(slot)) cache.valid[offset / 64] |= mask;
+        cache.checked[offset / 64] |= mask;
+    }
+    return (cache.valid[offset / 64] & mask) != 0;
+}
+
+auto ReferenceIndex::RelocatedPointers::select(std::uint32_t rva, unsigned group) -> Target & {
+    auto &target = targets[group];
+    if (target.rva == rva) return target;
+    target.rva = rva;
+    target.loaded = missing;
+    target.pages.clear();
+    const auto bit = region_bit(rva);
+    for (const auto &page : pages)
+        if (rva >= page.low && rva <= page.high && (page.regions & bit) && matches(page, rva, nullptr))
+            target.pages.push_back(page.rva);
+    if (!std::is_sorted(target.pages.begin(), target.pages.end())) std::sort(target.pages.begin(), target.pages.end());
+    return target;
+}
+
+const std::vector<std::uint32_t> &ReferenceIndex::RelocatedPointers::slots(Target &target, std::uint32_t page) {
+    if (target.loaded != page) {
+        target.slots.clear();
+        matches(pages[by_page[page >> 12]], target.rva, &target.slots);
+        target.loaded = page;
+    }
+    return target.slots;
 }
 
 namespace {
@@ -210,7 +358,7 @@ NativeAnswer ReferenceIndex::string_uses(const Image &image, const std::filesyst
 
 void ReferenceIndex::string_table_uses(const Image &image,const std::filesystem::path &cache,std::uint32_t hit,
                                        std::uint32_t owner,std::uint32_t limit,std::uint32_t skip,NativeAnswer &answer) {
-    if (!pointers_) pointers_.emplace(image);
+    if (!pointers_) pointers_.reset(new RelocatedPointers(image));
     auto &p=*pointers_;
     answer.scope+="; read-only DIR64 slots; bounded indexed-load search";
     if (p.partial) { answer.partial_xref=true; answer.scope+="; partial relocations"; }
@@ -250,44 +398,48 @@ void ReferenceIndex::string_table_uses(const Image &image,const std::filesystem:
         answer.partial_xref|=page.partial;
         return page;
     };
+    auto visit = [&](unsigned group, std::uint32_t target, std::uint32_t slot) {
+        const bool resumed=group==start.group && slot==start.slot && !start.pointer;
+        if (!resumed && !emit({group,slot},slot,[&]{return "pointer to string +0x"+hex_rva(target);})) return false;
+        bool dense=true;
+        for (unsigned n=0;n<distance_limit && n<=slot/8;++n) {
+            const auto base=slot-n*8;
+            dense = dense && p.valid_slot(base);
+            if (!dense && !image.readonly_section(base,slot-base+8)) break;
+            if (resumed && n<start.distance) continue;
+            auto row=resumed && n==start.distance ? start.reference : 0u;
+            for (;;) {
+                constexpr auto count=RelocatedPointers::BasePage::capacity;
+                const auto first=row-row%count;
+                const auto &page=references(base,first);
+                for (unsigned i=row-first;i<page.count;++i) {
+                    const auto site=page.sites[i];
+                    if (site==UINT32_MAX) continue;
+                    bool outside=false;
+                    auto read=record_load(image,site,base,slot,outside);
+                    if (!read && dense && !outside) {
+                        if (const auto load=indexed_load(image,site,base)) read=std::pair{*load,n};
+                    }
+                    if (read && !emit({group,slot,n,first+i,false},read->first,[&] {
+                            return "table +0x"+hex_rva(base)+" reads slot +0x"+hex_rva(slot)+
+                                   " if index="+std::to_string(read->second);
+                        })) return false;
+                }
+                if (!page.more || first>UINT32_MAX-count) break;
+                row=first+count;
+            }
+        }
+        return true;
+    };
     for (unsigned group=start.group;group<(hit==owner ? 1u : 2u);++group) {
         const auto target=group ? owner : hit;
-        auto it=std::lower_bound(p.by_target.begin(),p.by_target.end(),std::pair{target,0u});
-        std::size_t ordinal=group==start.group ? start.slot : 0;
-        for (it+=ordinal;it!=p.by_target.end() && it->first==target;++it,++ordinal) {
-            const auto slot=it->second;
-            const bool resumed=group==start.group && ordinal==start.slot && !start.pointer;
-            if (!resumed && !emit({group,ordinal},slot,[&]{return "pointer to string +0x"+hex_rva(target);})) return;
-            bool dense=true;
-            auto candidate=std::upper_bound(p.slots.begin(),p.slots.end(),slot);
-            for (unsigned n=0;n<distance_limit && n<=slot/8;++n) {
-                const auto base=slot-n*8;
-                while (candidate!=p.slots.begin() && candidate[-1]>base) --candidate;
-                if (candidate==p.slots.begin() || candidate[-1]!=base) dense=false;
-                if (!dense && !image.readonly_section(base,slot-base+8)) break;
-                if (resumed && n<start.distance) continue;
-                auto row=resumed && n==start.distance ? start.reference : 0u;
-                for (;;) {
-                    constexpr auto count=RelocatedPointers::BasePage::capacity;
-                    const auto first=row-row%count;
-                    const auto &page=references(base,first);
-                    for (unsigned i=row-first;i<page.count;++i) {
-                        const auto site=page.sites[i];
-                        if (site==UINT32_MAX) continue;
-                        bool outside=false;
-                        auto read=record_load(image,site,base,slot,outside);
-                        if (!read && dense && !outside) {
-                            if (const auto load=indexed_load(image,site,base)) read=std::pair{*load,n};
-                        }
-                        if (read && !emit({group,ordinal,n,first+i,false},read->first,[&] {
-                                return "table +0x"+hex_rva(base)+" reads slot +0x"+hex_rva(slot)+
-                                       " if index="+std::to_string(read->second);
-                            })) return;
-                    }
-                    if (!page.more || first>UINT32_MAX-count) break;
-                    row=first+count;
-                }
-            }
+        const auto first=group==start.group ? start.slot : 0u;
+        auto &matches=p.select(target,group);
+        auto page=std::lower_bound(matches.pages.begin(),matches.pages.end(),first & ~4095u);
+        for (;page!=matches.pages.end();++page) {
+            const auto &slots=p.slots(matches,*page);
+            for (auto it=std::lower_bound(slots.begin(),slots.end(),first);it!=slots.end();++it)
+                if (!visit(group,target,*it)) return;
         }
     }
 }

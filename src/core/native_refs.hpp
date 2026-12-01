@@ -20,34 +20,9 @@ class ReferenceIndex {
                              std::uint32_t limit, std::uint32_t skip);
 
   private:
-    struct RelocatedPointers {
-        std::vector<std::pair<std::uint32_t, std::uint32_t>> by_target;
-        std::vector<std::uint32_t> slots;
-        struct BasePage {
-            static constexpr unsigned capacity=64;
-            std::uint32_t base=UINT32_MAX, skip=0;
-            std::array<std::uint32_t,capacity> sites;
-            unsigned count=0;
-            bool more=false,partial=false;
-        };
-        std::vector<BasePage> bases;
-        struct Position {
-            unsigned group=0;
-            std::size_t slot=0;
-            unsigned distance=0;
-            std::uint32_t reference=0;
-            bool pointer=true;
-        };
-        struct Continuation {
-            std::uint32_t hit,owner;
-            std::uint64_t row;
-            Position position;
-        };
-        std::optional<Continuation> next;
-        bool partial = false;
-        explicit RelocatedPointers(const Image &image);
-    };
-    std::optional<RelocatedPointers> pointers_;
+    struct RelocatedPointers;
+    struct DeletePointers { void operator()(RelocatedPointers *) const; };
+    std::unique_ptr<RelocatedPointers, DeletePointers> pointers_;
     void string_table_uses(const Image &image,const std::filesystem::path &cache,std::uint32_t hit,std::uint32_t owner,
                            std::uint32_t limit,std::uint32_t skip,NativeAnswer &answer);
     std::optional<MappedFile> stored_;
