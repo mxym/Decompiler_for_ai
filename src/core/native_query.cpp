@@ -678,8 +678,7 @@ NativeAnswer visit_native_session(const std::filesystem::path &path, std::option
             if (request.mode == NativeMode::References) {
                 std::lock_guard lock(reference_mutex);
                 if (!cache) {
-                    const auto &guards=image.guard_slots();
-                    std::string purpose=guards.check || guards.dispatch ? "refs-v16-cfg-slots" : "refs-v15-flags";
+                    std::string purpose="refs-v17-leaf-values";
                     if (member) purpose+=":zip:"+std::to_string(*member)+":"+std::to_string(crc);
                     std::error_code ec;
                     const auto size=cache_source ? cache_source->size() : member ? std::filesystem::file_size(path,ec) : bytes.size();

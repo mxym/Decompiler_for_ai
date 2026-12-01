@@ -793,10 +793,17 @@ void ReferenceIndex::publish(const std::filesystem::path &file, std::uint32_t id
 NativeAnswer ReferenceIndex::find(const Image &image, const std::filesystem::path &file, std::uint32_t target,
                                   std::uint32_t limit, std::uint32_t skip) {
     const auto id = target >> xref::bucket_shift;
+    std::optional<XrefBuildLock> build_lock;
     if (!built_) {
         if (!file.empty()) {
             if (!stored_) {
                 stored_.emplace(file);
+                if (!stored_->valid()) {
+                    build_lock.emplace(file);
+                    // A peer can publish between our first open and lock
+                    // acquisition, even when the exclusive lock is uncontended.
+                    stored_.emplace(file);
+                }
                 if (stored_->valid()) directory_ = xref::EncodedIndex::checked_directory(stored_->bytes());
             }
             if (!directory_.empty()) {

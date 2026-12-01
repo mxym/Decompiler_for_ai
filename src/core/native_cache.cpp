@@ -4,6 +4,8 @@
 #include "dfa/sha256.hpp"
 #include <algorithm>
 #include <array>
+#include <cerrno>
+#include <charconv>
 #include <cstdlib>
 #include <fstream>
 #include <map>
@@ -208,6 +210,62 @@ bool visit_cache_files(const std::filesystem::path &root, std::wstring_view own,
 }
 } // namespace
 #endif
+
+XrefBuildLock::XrefBuildLock(const std::filesystem::path &index) {
+    std::error_code ec;
+    const auto root=index.parent_path();
+    std::filesystem::create_directories(root,ec);
+    if (ec) return;
+#ifdef _WIN32
+    // One sparse range of one byte per index, without extending the lock file.
+    const auto key=index.stem().string();
+    if (key.size()!=64 || std::from_chars(key.data(),key.data()+15,offset_,16).ec!=std::errc{}) return;
+    const auto file=CreateFileW((root/"builders.lock").c_str(),GENERIC_READ|GENERIC_WRITE,FILE_SHARE_READ|FILE_SHARE_WRITE,
+                                nullptr,OPEN_ALWAYS,FILE_ATTRIBUTE_NORMAL,nullptr);
+    if (file==INVALID_HANDLE_VALUE) return;
+    OVERLAPPED range{};
+    range.Offset=static_cast<DWORD>(offset_);
+    range.OffsetHigh=static_cast<DWORD>(offset_>>32);
+    if (LockFileEx(file,LOCKFILE_EXCLUSIVE_LOCK|LOCKFILE_FAIL_IMMEDIATELY,0,1,0,&range)) {
+        handle_=file;
+        return;
+    }
+    if (GetLastError()==ERROR_LOCK_VIOLATION && LockFileEx(file,0,0,1,0,&range))
+        UnlockFileEx(file,0,1,0,&range);
+    CloseHandle(file);
+#else
+    path_=index;
+    path_.replace_extension(".build");
+    const int fd=open(path_.c_str(),O_RDWR|O_CREAT|O_CLOEXEC,0600);
+    if (fd<0) return;
+    if (flock(fd,LOCK_EX|LOCK_NB)==0) {
+        fd_=fd;
+        return;
+    }
+    if (errno==EWOULDBLOCK) {
+        while (flock(fd,LOCK_SH)<0 && errno==EINTR) {}
+    }
+    close(fd);
+#endif
+}
+XrefBuildLock::~XrefBuildLock() {
+#ifdef _WIN32
+    if (!handle_) return;
+    OVERLAPPED range{};
+    range.Offset=static_cast<DWORD>(offset_);
+    range.OffsetHigh=static_cast<DWORD>(offset_>>32);
+    UnlockFileEx(handle_,0,1,0,&range);
+    CloseHandle(handle_);
+#else
+    if (fd_<0) return;
+    // A reader that opened the old inode before unlink can still acquire it.
+    // Only its current owner may remove the name for the next generation.
+    struct stat held{},named{};
+    if (fstat(fd_,&held)==0 && lstat(path_.c_str(),&named)==0 &&
+        held.st_dev==named.st_dev && held.st_ino==named.st_ino) unlink(path_.c_str());
+    close(fd_);
+#endif
+}
 
 // The kernel releases ownership on process exit. Keep the lock file in place
 // so concurrent openers always arbitrate on the same file.

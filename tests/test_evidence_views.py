@@ -543,6 +543,20 @@ def check(exe, root):
         assert page["lines"]+more["lines"]==branch["lines"]
         assert all(f"+0x{writer:x} cmp" in guards["lines"][0]["text"] for writer in writers), guards
 
+    # The bit test sets CF and retains ZF. An undefined parity flag cannot
+    # justify a branch, even when an earlier comparison set it.
+    for jump in ("76","7a"):
+        path.write_bytes(program([bytes.fromhex("83 f9 03 0f a3 d1 "+jump+" 01 c3 c3")])[0])
+        branch=query("--branch=1006")
+        evidence={row["rva"]:row["text"] for row in branch["lines"][1:]}
+        if jump=="76":
+            assert "CF: bt" in evidence[0x1003] and "ZF: cmp" in evidence[0x1000],branch
+        else:
+            assert not evidence and "unresolved" in branch["scope"],branch
+    path.write_bytes(program([bytes.fromhex("f0 0f b1 11 75 01 c3 c3")])[0])
+    branch,guards=session("branch 1004\nguards 1007\n")
+    assert branch["lines"][1]["rva"]==0x1000 and "cmpxchg" in str(guards["lines"]), (branch,guards)
+
     copied=at_return("89 d0 89 c1","rcx")
     assert "entry edx (Win64 arg2)" in str(copied) and len(copied["lines"])==2,copied
     pointer=at_return("48 89 4c 24 08 48 83 ec 18 48 8b 44 24 20 48 89 04 24 48 8b 04 24 8b 40 04 48 83 c4 18","eax")
@@ -574,6 +588,43 @@ def check(exe, root):
     path.write_bytes(program([bytes.fromhex("4c 89 c0 e8 08 00 00 00 c3"),b"\xc3"])[0])
     preserved=query("--origin=1008,rax")
     assert "Win64 arg3" in str(preserved) and "return register" not in str(preserved),preserved
+    # Follow RAX across scalar floating-point arithmetic, including a store
+    # to known writable image data. Keep an unknown pointer write unresolved.
+    caller=bytes.fromhex("4c 89 c0 e8 08 00 00 00 c3")
+    for callee,writable,expected in (
+        ("f2 0f 59 c1 c3",False,"Win64 arg3"),
+        ("f2 0f 58 c0 f2 0f 11 05 e4 0f 00 00 c3",True,"Win64 arg3"),
+        ("f2 0f 11 01 c3",False,"callee result unresolved"),
+        ("b8 05 00 00 00 c3",False,"Win64 return register")):
+        data,_=program([caller,bytes.fromhex(callee)])
+        if writable:
+            struct.pack_into("<I",data,0x98+240+40+36,0xc0000040)
+        path.write_bytes(data)
+        result=query("--origin=1008,rax")
+        assert expected in str(result),result
+        assert ("callee result unresolved" in result["scope"])==(expected=="callee result unresolved"),result
+
+    # Returning a bool defines AL. AH still belongs to the earlier integer,
+    # while AX and RAX span both sources. Two distinct byte writes define AX.
+    caller=bytes.fromhex("b8 12 34 00 00 e8 06 00 00 00 c3")
+    for callee,registers in (
+        ("66 0f 2f c1 0f 97 c0 c3",(("al",0x1005,True),("ah",0x1000,True),
+                                       ("ax",0x1005,False),("rax",0x1005,False))),
+        ("b4 06 b0 08 c3",(("ax",0x1005,True),("eax",0x1005,False))),
+        ("48 d3 e0 c3",(("rax",0x1005,False),)),
+        ("c0 c0 08 66 c1 c8 10 c0 d0 09 48 c1 e0 40 c3",(("rax",0x1000,True),)),
+        ("c1 e0 00 c3",(("eax",0x1000,True),("rax",0x1005,False)))):
+        path.write_bytes(program([caller,bytes.fromhex(callee)])[0])
+        answers=session("".join(f"origin 100a,{reg}\n" for reg,_,_ in registers))
+        for answer,(_,site,known) in zip(answers,registers,strict=True):
+            assert answer["lines"][0]["rva"]==site and ("unresolved" not in answer["scope"])==known,answer
+    assert [row["rva"] for row in at_return("89 c8 c0 c0 08 66 c1 c8 10","eax")["lines"]]==[0x1000]
+
+    caller=bytes.fromhex("48 8d 05 19 00 00 00 e8 04 00 00 00 ff d0 c3")
+    data,entries=program([caller,bytes.fromhex("f2 0f 59 c1 c3"),b"\xc3"])
+    path.write_bytes(data)
+    assert any(row["rva"]==0x100c and "indirect-call" in row["text"]
+               for row in query(f"--xref={entries[2]:x}")["lines"])
     # A direct leaf can contradict the callee-save convention. Only treat
     # an observed POP as a restoration if its matching save held the input.
     caller=bytes.fromhex("48 89 cb e8 08 00 00 00 48 89 d8 c3")
@@ -626,6 +677,48 @@ def check(exe, root):
     struct.pack_into("<H",data,0x4ca,0)
     path.write_bytes(data)
     assert not query("--xref=str:0x411")["lines"]
+
+    # References to a table include ordinary memory reads before the readers
+    # we want. Cross both a result page and an internal xref page.
+    other=bytes.fromhex("48 8b 15 00 00 00 00 c3")
+    reader=bytes.fromhex("48 8d 15 00 00 00 00 48 8b 04 ca c3")
+    data,entries=program([other]*21+[reader]*74)
+    sh=0x98+240+40
+    _,section,_,raw=struct.unpack_from("<IIII",data,sh+8)
+    data.extend(bytes(-len(data)%8))
+    string_offset=len(data)
+    string=section+string_offset-raw
+    slot=string+8
+    data+=b"caption\0"+struct.pack("<Q",base+string)+struct.pack("<IIHH",slot&~4095,12,0xa000+(slot&4095),0)
+    struct.pack_into("<II",data,0x98+112+5*8,slot+8,12)
+    struct.pack_into("<I",data,sh+8,len(data)-raw)
+    struct.pack_into("<I",data,sh+16,len(data)-raw)
+    for addr in entries:
+        struct.pack_into("<i",data,0x200+addr-0x1000+3,slot-(addr+7))
+    path.write_bytes(data)
+    target=f"str:0x{string_offset:x}"
+    pages=session(f"xref {target} 13\n"+"next\n"*5+f"xref {target} 2 4\nxref {target} 2 4294967295\n")
+    expected=[slot]+[addr+7 for addr in entries[21:]]
+    assert [row["rva"] for page in pages[:6] for row in page["lines"]]==expected,pages
+    assert not pages[5]["limited"] and [row["rva"] for row in pages[6]["lines"]]==expected[4:6]
+    assert not pages[7]["lines"],pages[7]
+
+    # Every slot is relocated, but this lookup reads only even slots. The
+    # guarded 16-byte stride rules out the otherwise plausible dense lookup.
+    data=image()
+    data[0x410:0x416]=b"world\0"
+    struct.pack_into("<II",data,0x98+136,0x20a0,12)
+    struct.pack_into("<III",data,0x4a0,0x1000,0x1016,0)
+    struct.pack_into("<II",data,0x98+112+5*8,0x20c0,16)
+    struct.pack_into("<II4H",data,0x4c0,0x2000,16,0xa040,0xa048,0xa050,0xa058)
+    code=bytes.fromhex("48 83 f9 03 77 0f 48 d1 e1 48 8d 15 30 10 00 00 48 8b 04 ca c3 c3")
+    data[0x200:0x200+len(code)]=code
+    for record in (1,2):
+        struct.pack_into("<4Q",data,0x440,*(base+(0x2010 if i==record else 0x2000) for i in range(4)))
+        path.write_bytes(data)
+        rows=query("--xref=str:0x411")["lines"]
+        assert [row["rva"] for row in rows]==([0x2048] if record==1 else [0x2050,0x1010]),rows
+        if record==2: assert "if index=1" in rows[1]["text"],rows
 
     # A guarded table of 24-byte records has its pointer at field offset 8.
     # Keep evidence only for an in-range record loaded from the checked bytes.

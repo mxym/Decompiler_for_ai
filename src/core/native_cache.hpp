@@ -26,6 +26,23 @@ private:
     int fd_ = -1;
 #endif
 };
+// Cold readers of the same index share the first builder. A waiting reader
+// releases its shared lock before opening the published index.
+class XrefBuildLock {
+public:
+    explicit XrefBuildLock(const std::filesystem::path &index);
+    ~XrefBuildLock();
+    XrefBuildLock(const XrefBuildLock &)=delete;
+    XrefBuildLock &operator=(const XrefBuildLock &)=delete;
+private:
+#ifdef _WIN32
+    void *handle_=nullptr;
+    std::uint64_t offset_=0;
+#else
+    int fd_=-1;
+    std::filesystem::path path_;
+#endif
+};
 enum class CacheStamp { Basic, Precise, FileIdentity };
 std::filesystem::path cache_path(const std::filesystem::path &input, std::size_t size, std::string_view purpose,
                                  CacheStamp stamp = CacheStamp::Basic, const MappedFile *source = nullptr);

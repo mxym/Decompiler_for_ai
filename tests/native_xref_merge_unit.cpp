@@ -10,6 +10,7 @@
 #include <chrono>
 #include <cstring>
 #include <fstream>
+#include <future>
 #include <random>
 
 bool check_xref_source_sets() {
@@ -123,6 +124,22 @@ bool check_xref_cache_batch() {
     auto path = [&](char c) { return root / (std::string(64, c) + ".qix"); };
     const auto keep = path('a'), replace = path('b'), broken = path('c'), victim = path('d');
     const auto filler = path('e'), inserted = path('f'), foreign = path('z');
+    std::promise<void> other_key;
+    auto independent = other_key.get_future();
+    std::future<void> waiter;
+    bool waits_for_owner;
+    {
+        XrefBuildLock owner(keep);
+        waiter = std::async(std::launch::async, [&] {
+            { XrefBuildLock unrelated(replace); }
+            other_key.set_value();
+            XrefBuildLock same(keep);
+        });
+        waits_for_owner = independent.wait_for(std::chrono::seconds(5)) == std::future_status::ready &&
+                          waiter.wait_for(std::chrono::milliseconds(40)) == std::future_status::timeout;
+    }
+    waiter.get();
+    if (!waits_for_owner) return false;
     for (auto [p, n] : {std::pair{keep, 1}, {replace, 5}, {broken, 4}, {victim, 32}, {filler, 0}, {foreign, 99}})
         std::ofstream(p, std::ios::binary) << std::string(n, 'a');
     fs::resize_file(filler, xref_file_limit - 42);

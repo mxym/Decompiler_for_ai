@@ -101,18 +101,18 @@ std::optional<std::pair<std::uint32_t,unsigned>> record_load(const Image &image,
             const auto &mem=v[1].mem;
             if (v[1].size!=64 || ins.address_width!=64 || mem.segment==ZYDIS_REGISTER_FS || mem.segment==ZYDIS_REGISTER_GS ||
                 ZydisRegisterGetClass(mem.base)!=ZYDIS_REGCLASS_GPR64 || ZydisRegisterGetClass(mem.index)!=ZYDIS_REGCLASS_GPR64 || mem.disp.value<0 ||
-                slot-base<static_cast<std::uint64_t>(mem.disp.value) || next>exit) return {};
+                next>exit) return {};
             const auto mem_base=id(mem.base), mem_index=id(mem.index);
             if (mem_base!=table_reg && !(mem_index==table_reg && mem.scale==1)) return {};
             const auto &idx=regs[mem_base==table_reg ? mem_index : mem_base];
             const auto stride=idx.scale*mem.scale;
-            const auto delta=slot-base-static_cast<std::uint32_t>(mem.disp.value);
-            if (!idx.wide || !stride || delta%stride) return {};
-            if (delta/stride>idx.maximum) {
+            if (!idx.wide || !stride) return {};
+            const auto delta=std::int64_t(slot-base)-mem.disp.value;
+            if (delta<0 || delta%stride || std::uint64_t(delta)/stride>idx.maximum) {
                 outside_bound=true;
                 return {};
             }
-            return std::pair{ip,delta/stride};
+            return std::pair{ip,static_cast<unsigned>(delta/stride)};
         } else if ((ins.operand_count_visible==2 || (m==ZYDIS_MNEMONIC_IMUL && ins.operand_count_visible==3)) &&
                    gpr(v[0]) && (v[0].actions & ZYDIS_OPERAND_ACTION_WRITE)) {
             const auto dst=id(v[0].reg.value);
@@ -200,49 +200,95 @@ NativeAnswer ReferenceIndex::string_uses(const Image &image, const std::filesyst
         answer.partial_xref |= first.partial_xref;
     }
     if (!code_found && owner) {
-        if (!pointers_) pointers_.emplace(image);
-        const auto &p = *pointers_;
-        const auto emit = [&](std::uint32_t rva, std::string text) {
-            if (skip) --skip;
-            else answer.lines.push_back({rva,std::move(text)});
-        };
-        const auto slots_for = [&](std::uint32_t target) {
-            auto it = std::lower_bound(p.by_target.begin(),p.by_target.end(),std::pair{target,0u});
-            for (; it != p.by_target.end() && it->first==target && answer.lines.size()<=limit; ++it) {
-                const auto slot = it->second;
-                emit(slot,"pointer to string +0x"+hex_rva(target));
-                bool dense=true;
-                auto candidate=std::upper_bound(p.slots.begin(),p.slots.end(),slot);
-                for (unsigned n=0; n<128 && n<=slot/8 && answer.lines.size()<=limit; ++n) {
-                    const auto base=slot-n*8;
-                    while (candidate!=p.slots.begin() && candidate[-1]>base) --candidate;
-                    if (candidate==p.slots.begin() || candidate[-1]!=base) dense=false;
-                    // A record array may start with scalar fields before its first
-                    // relocated pointer. Probe the same read-only region only.
-                    if (!dense && !image.readonly_section(base,slot-base+8)) break;
-                    auto refs=find(image,cache,base,16,0);
-                    for (const auto &ref:refs.lines) {
-                        if (ref.text != "address") continue;
-                        bool outside_bound=false;
-                        auto read=record_load(image,ref.rva,base,slot,outside_bound);
-                        if (!read && dense && !outside_bound) {
-                            if (const auto load=indexed_load(image,ref.rva,base)) read=std::pair{*load,n};
-                        }
-                        if (!read) continue;
-                        emit(read->first,"table +0x"+hex_rva(base)+" reads slot +0x"+hex_rva(slot)+
-                             " if index="+std::to_string(read->second));
-                        if (answer.lines.size()>limit) break;
-                    }
-                }
-            }
-        };
-        slots_for(hit);
-        if (*owner != hit) slots_for(*owner);
-        answer.scope += "; read-only DIR64 slots; bounded indexed-load search";
-        if (p.partial) { answer.partial_xref = true; answer.scope += "; partial relocations"; }
+        string_table_uses(image,cache,hit,*owner,limit,skip,answer);
+        return answer;
     }
     answer.limited = answer.lines.size()>limit;
     if (answer.limited) answer.lines.resize(limit);
     return answer;
+}
+
+void ReferenceIndex::string_table_uses(const Image &image,const std::filesystem::path &cache,std::uint32_t hit,
+                                       std::uint32_t owner,std::uint32_t limit,std::uint32_t skip,NativeAnswer &answer) {
+    if (!pointers_) pointers_.emplace(image);
+    auto &p=*pointers_;
+    answer.scope+="; read-only DIR64 slots; bounded indexed-load search";
+    if (p.partial) { answer.partial_xref=true; answer.scope+="; partial relocations"; }
+    using Position=RelocatedPointers::Position;
+    Position start;
+    const auto next_row=std::uint64_t(skip)+limit;
+    if (p.next && p.next->hit==hit && p.next->owner==owner && skip>=p.next->row) {
+        start=p.next->position;
+        skip-=static_cast<std::uint32_t>(p.next->row);
+    }
+    auto emit=[&](Position position,std::uint32_t rva,auto text) {
+        if (skip) --skip;
+        else if (answer.lines.size()<limit) answer.lines.push_back({rva,text()});
+        else {
+            answer.limited=true;
+            p.next=RelocatedPointers::Continuation{hit,owner,next_row,position};
+            return false;
+        }
+        return true;
+    };
+    // Neighbouring slots share up to 127 candidate bases. Only keep one
+    // page per base; exceptionally popular tables can be resumed at any row.
+    constexpr unsigned distance_limit=128;
+    auto references=[&](std::uint32_t base,std::uint32_t first) -> const RelocatedPointers::BasePage & {
+        if (p.bases.empty()) p.bases.resize(distance_limit);
+        auto &page=p.bases[(base/8)%distance_limit];
+        if (page.base!=base || page.skip!=first) {
+            const auto refs=find(image,cache,base,static_cast<unsigned>(page.sites.size()),first);
+            page.base=base;
+            page.skip=first;
+            page.count=static_cast<unsigned>(refs.lines.size());
+            page.more=refs.limited;
+            page.partial=refs.partial_xref;
+            for (unsigned i=0;i<page.count;++i)
+                page.sites[i]=refs.lines[i].text=="address" ? refs.lines[i].rva : UINT32_MAX;
+        }
+        answer.partial_xref|=page.partial;
+        return page;
+    };
+    for (unsigned group=start.group;group<(hit==owner ? 1u : 2u);++group) {
+        const auto target=group ? owner : hit;
+        auto it=std::lower_bound(p.by_target.begin(),p.by_target.end(),std::pair{target,0u});
+        std::size_t ordinal=group==start.group ? start.slot : 0;
+        for (it+=ordinal;it!=p.by_target.end() && it->first==target;++it,++ordinal) {
+            const auto slot=it->second;
+            const bool resumed=group==start.group && ordinal==start.slot && !start.pointer;
+            if (!resumed && !emit({group,ordinal},slot,[&]{return "pointer to string +0x"+hex_rva(target);})) return;
+            bool dense=true;
+            auto candidate=std::upper_bound(p.slots.begin(),p.slots.end(),slot);
+            for (unsigned n=0;n<distance_limit && n<=slot/8;++n) {
+                const auto base=slot-n*8;
+                while (candidate!=p.slots.begin() && candidate[-1]>base) --candidate;
+                if (candidate==p.slots.begin() || candidate[-1]!=base) dense=false;
+                if (!dense && !image.readonly_section(base,slot-base+8)) break;
+                if (resumed && n<start.distance) continue;
+                auto row=resumed && n==start.distance ? start.reference : 0u;
+                for (;;) {
+                    constexpr auto count=RelocatedPointers::BasePage::capacity;
+                    const auto first=row-row%count;
+                    const auto &page=references(base,first);
+                    for (unsigned i=row-first;i<page.count;++i) {
+                        const auto site=page.sites[i];
+                        if (site==UINT32_MAX) continue;
+                        bool outside=false;
+                        auto read=record_load(image,site,base,slot,outside);
+                        if (!read && dense && !outside) {
+                            if (const auto load=indexed_load(image,site,base)) read=std::pair{*load,n};
+                        }
+                        if (read && !emit({group,ordinal,n,first+i,false},read->first,[&] {
+                                return "table +0x"+hex_rva(base)+" reads slot +0x"+hex_rva(slot)+
+                                       " if index="+std::to_string(read->second);
+                            })) return;
+                    }
+                    if (!page.more || first>UINT32_MAX-count) break;
+                    row=first+count;
+                }
+            }
+        }
+    }
 }
 } // namespace dfa::native

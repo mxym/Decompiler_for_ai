@@ -1,6 +1,7 @@
 #include "native_local.hpp"
 #include "native_decode.hpp"
 #include "native_function.hpp"
+#include "native_xref_decode.hpp"
 #include "native_xref_step.hpp"
 extern "C" {
 #include "Zydis.h"
@@ -89,6 +90,17 @@ bool writes(const ZydisDecodedOperand &op,ZydisRegister root) {
     return op.type==ZYDIS_OPERAND_TYPE_REGISTER && parent(op.reg.value)==root &&
            (op.actions & ZYDIS_OPERAND_ACTION_MASK_WRITE);
 }
+// One bit per byte of RAX. A write to EAX also zeroes the upper four bytes.
+unsigned accumulator_bytes(ZydisRegister r) {
+    switch (r) {
+    case ZYDIS_REGISTER_AL: return 1;
+    case ZYDIS_REGISTER_AH: return 2;
+    case ZYDIS_REGISTER_AX: return 3;
+    case ZYDIS_REGISTER_EAX: return 15;
+    case ZYDIS_REGISTER_RAX: return 255;
+    default: return 0;
+    }
+}
 bool binary_update(ZydisMnemonic m) {
     switch (m) {
     case ZYDIS_MNEMONIC_ADD: case ZYDIS_MNEMONIC_SUB: case ZYDIS_MNEMONIC_IMUL:
@@ -99,6 +111,23 @@ bool binary_update(ZydisMnemonic m) {
 bool shift_or_rotate(ZydisMnemonic m) {
     return m==ZYDIS_MNEMONIC_SHL || m==ZYDIS_MNEMONIC_SHR || m==ZYDIS_MNEMONIC_SAR ||
            m==ZYDIS_MNEMONIC_ROL || m==ZYDIS_MNEMONIC_ROR;
+}
+enum class ShiftWrite { Written, Possible, Unchanged };
+// The destination bits of the legacy in-place shifts depend on the effective
+// count. A 32-bit destination also zeroes the upper half on a zero count.
+ShiftWrite shift_write(const Instruction &op) {
+    const auto m=op.ins.mnemonic;
+    const bool carry=m==ZYDIS_MNEMONIC_RCL || m==ZYDIS_MNEMONIC_RCR;
+    const bool double_shift=m==ZYDIS_MNEMONIC_SHLD || m==ZYDIS_MNEMONIC_SHRD;
+    if (!shift_or_rotate(m) && !carry && !double_shift) return ShiftWrite::Written;
+    const auto &count=op.op[op.ins.operand_count_visible-1];
+    if (count.type!=ZYDIS_OPERAND_TYPE_IMMEDIATE) return ShiftWrite::Possible;
+    const auto width=op.op[0].size;
+    auto effective=count.imm.value.u & (width==64 ? 63 : 31);
+    if (carry) effective%=width+1;
+    if (m==ZYDIS_MNEMONIC_ROL || m==ZYDIS_MNEMONIC_ROR) effective%=width;
+    if (!effective) return ShiftWrite::Unchanged;
+    return double_shift && effective>width ? ShiftWrite::Possible : ShiftWrite::Written;
 }
 bool opaque(const ZydisDecodedInstruction &ins) {
     switch (ins.meta.category) {
@@ -145,8 +174,9 @@ bool call_to_next(const ZydisDecodedInstruction &ins) {
     return ins.meta.category==ZYDIS_CATEGORY_CALL && ins.meta.branch_type==ZYDIS_BRANCH_TYPE_NEAR &&
            ins.operand_width==64 && ins.raw.imm[0].is_relative && ins.raw.imm[0].value.s==0;
 }
-enum class CallEffect { Preserved, Convention, Unproved };
-CallEffect call_effect(const Decoder &,const Image &,std::uint32_t,const ZydisDecodedInstruction &,ZydisRegister);
+enum class CallEffect { Preserved, Convention, DefinedReturn, Unproved };
+CallEffect call_effect(const Decoder &,const Image &,std::uint32_t,const ZydisDecodedInstruction &,ZydisRegister,
+                       unsigned result_bytes=0);
 
 struct StackHistory {
     struct Write {
@@ -293,8 +323,33 @@ bool restores_input(const Decoder &decoder,const Image &image,std::span<const st
     return src.type==ZYDIS_OPERAND_TYPE_REGISTER && src.reg.value==root;
 }
 
+// A fixed write wholly inside writable image data cannot alias the caller's
+// stack, the return address or the instructions on the inspected path.
+bool fixed_data_write(const Image &image,std::uint32_t ip,const Instruction &op,const ZydisDecodedOperand &v) {
+    // A register-selected bit can address another word outside the operand.
+    switch (op.ins.mnemonic) {
+    case ZYDIS_MNEMONIC_BTC: case ZYDIS_MNEMONIC_BTR: case ZYDIS_MNEMONIC_BTS:
+        if (op.op[1].type==ZYDIS_OPERAND_TYPE_REGISTER) return false;
+        break;
+    default: break;
+    }
+    const auto at=xref::static_address(image,ip,op.ins,v);
+    if (!at || !v.size || v.mem.type!=ZYDIS_MEMOP_TYPE_MEM) return false;
+    const auto end=std::uint64_t(*at)+(v.size+7)/8;
+    if (end>image.pe.image_size) return false;
+    bool found=false;
+    for (const auto &section:image.pe.sections) {
+        const auto stop=std::uint64_t(section.rva)+(section.vsize ? section.vsize : section.raw_size);
+        if (*at>=stop || end<=section.rva) continue;
+        if (found || *at<section.rva || end>stop || (section.characteristics&0xa0000000u)!=0x80000000u)
+            return false;
+        found=true;
+    }
+    return found;
+}
+
 CallEffect call_effect(const Decoder &decoder,const Image &image,std::uint32_t ip,const ZydisDecodedInstruction &call,
-                       ZydisRegister root) {
+                       ZydisRegister root,unsigned result_bytes) {
     const bool saved=win64_nonvolatile_gpr(root);
     const auto fallback=saved ? CallEffect::Convention : CallEffect::Unproved;
     if (opaque(call) || root==ZYDIS_REGISTER_RSP) return CallEffect::Unproved;
@@ -311,19 +366,24 @@ CallEffect call_effect(const Decoder &decoder,const Image &image,std::uint32_t i
     // across a private leaf. Prove its returning path and every register write.
     std::array<std::uint32_t,48> path;
     unsigned first_write=48,last_write=0;
+    unsigned defined_bytes=0;
     for (unsigned off=0, n=0;off<bound && n<path.size();++n) {
         Instruction op;
         path[n]=start+off;
         if (!decoder.read(image,path[n],op) || op.ins.length>bound-off || opaque(op.ins)) return fallback;
         if (op.ins.mnemonic==ZYDIS_MNEMONIC_RET) {
             if (op.ins.meta.branch_type!=ZYDIS_BRANCH_TYPE_NEAR || op.ins.operand_count_visible) return CallEffect::Unproved;
-            return first_write==48 || restores_input(decoder,image,std::span(path).first(n),first_write,last_write,root)
-                ? CallEffect::Preserved : CallEffect::Unproved;
+            if (first_write==48 || (saved && restores_input(decoder,image,std::span(path).first(n),first_write,last_write,root)))
+                return CallEffect::Preserved;
+            return result_bytes && (defined_bytes&result_bytes)==result_bytes ? CallEffect::DefinedReturn : CallEffect::Unproved;
         }
         switch (op.ins.meta.category) {
         case ZYDIS_CATEGORY_DATAXFER: case ZYDIS_CATEGORY_BINARY: case ZYDIS_CATEGORY_LOGICAL:
         case ZYDIS_CATEGORY_SHIFT: case ZYDIS_CATEGORY_ROTATE: case ZYDIS_CATEGORY_CMOV:
         case ZYDIS_CATEGORY_SETCC: case ZYDIS_CATEGORY_NOP: case ZYDIS_CATEGORY_WIDENOP: break;
+        case ZYDIS_CATEGORY_SSE: case ZYDIS_CATEGORY_AVX: case ZYDIS_CATEGORY_AVX2:
+        case ZYDIS_CATEGORY_LOGICAL_FP: case ZYDIS_CATEGORY_CONVERT:
+        case ZYDIS_CATEGORY_VFMA: case ZYDIS_CATEGORY_FMA4: break;
         case ZYDIS_CATEGORY_PUSH: case ZYDIS_CATEGORY_POP:
             if (!saved) return fallback;
             break;
@@ -333,12 +393,22 @@ CallEffect call_effect(const Decoder &decoder,const Image &image,std::uint32_t i
         for (unsigned i=0;i<op.ins.operand_count;++i) {
             const auto &v=op.op[i];
             if (writes(v,root)) {
-                if (!saved) return CallEffect::Unproved;
+                if (!saved && !result_bytes) return CallEffect::Unproved;
+                if (result_bytes) {
+                    const unsigned zeroed=v.reg.value==ZYDIS_REGISTER_EAX ? 0xf0 : 0;
+                    auto bytes=accumulator_bytes(v.reg.value);
+                    const auto effect=shift_write(op);
+                    if (effect==ShiftWrite::Unchanged) bytes=0;
+                    if (!((bytes|zeroed)&result_bytes)) continue;
+                    if (v.actions&ZYDIS_OPERAND_ACTION_WRITE)
+                        defined_bytes|=zeroed|(effect==ShiftWrite::Written ? bytes : 0);
+                }
                 first_write=std::min(first_write,n);
                 last_write=n;
             }
             if (!saved && (writes(v,ZYDIS_REGISTER_RSP) ||
-                (v.type==ZYDIS_OPERAND_TYPE_MEMORY && (v.actions&ZYDIS_OPERAND_ACTION_MASK_WRITE)))) return fallback;
+                (v.type==ZYDIS_OPERAND_TYPE_MEMORY && (v.actions&ZYDIS_OPERAND_ACTION_MASK_WRITE) &&
+                 !fixed_data_write(image,path[n],op,v)))) return fallback;
         }
         off+=op.ins.length;
     }
@@ -450,6 +520,8 @@ ZyanU32 BranchFlags::scan(const Image &image,std::uint32_t ip,ZyanU32 pending) {
     case ZYDIS_MNEMONIC_CMP: case ZYDIS_MNEMONIC_TEST: case ZYDIS_MNEMONIC_NEG:
     case ZYDIS_MNEMONIC_ADC: case ZYDIS_MNEMONIC_SBB: case ZYDIS_MNEMONIC_INC: case ZYDIS_MNEMONIC_DEC:
     case ZYDIS_MNEMONIC_STC: case ZYDIS_MNEMONIC_CLC: case ZYDIS_MNEMONIC_CMC: case ZYDIS_MNEMONIC_SAHF:
+    case ZYDIS_MNEMONIC_BT: case ZYDIS_MNEMONIC_BTC: case ZYDIS_MNEMONIC_BTR: case ZYDIS_MNEMONIC_BTS:
+    case ZYDIS_MNEMONIC_CMPXCHG: case ZYDIS_MNEMONIC_CMPXCHG8B: case ZYDIS_MNEMONIC_CMPXCHG16B:
         defined=true; break;
     default: break;
     }
@@ -641,13 +713,17 @@ NativeAnswer local_query(const Image &image, NativeMode mode, std::uint32_t begi
                 else evidence(previous,decoder.format(item,image.pe.image_base+previous)+" (push return address)");
                 return out;
             }
-            const auto effect=call_effect(decoder,image,previous,item.ins,parent);
+            const auto effect=call_effect(decoder,image,previous,item.ins,parent,accumulator_bytes(wanted));
             if (effect==CallEffect::Convention) {
                 if (origin) origin->assumes_callee_save=true;
                 note_callee_save(out);
             }
-            if (effect!=CallEffect::Unproved) continue;
+            if (effect==CallEffect::Preserved || effect==CallEffect::Convention) continue;
             if (parent == ZYDIS_REGISTER_RAX) {
+                if (effect!=CallEffect::DefinedReturn) {
+                    if (origin) origin->uncertain=true;
+                    out.scope+="; callee result unresolved";
+                }
                 if (out.lines.size() == limit) out.limited=true;
                 else {
                     std::string label;
@@ -680,6 +756,8 @@ NativeAnswer local_query(const Image &image, NativeMode mode, std::uint32_t begi
                 continue;
             const auto width = ZydisRegisterGetWidth(ZYDIS_MACHINE_MODE_LONG_64, wanted);
             if (width == 8 && op.size == 8 && op.reg.value != wanted)
+                continue;
+            if (n==0 && (op.size!=32 || width<=32) && shift_write(item)==ShiftWrite::Unchanged)
                 continue;
             if (out.lines.size() == limit) {
                 out.limited = true;
