@@ -377,6 +377,27 @@ def check(exe, root):
     assert [g["rva"] for g in guards]==[0x1002,0x1006]
     assert all(g["text"].startswith("direct taken:") and "test " in g["text"] for g in guards)
 
+    # Filtering one record can postpone a call until a later record. The sign
+    # branch has another quantity test between it and the requested operation.
+    record = bytearray.fromhex("85 c9 74 11 85 d2 79 09 83 f8 02 72 04 ff 43 10 90 ff c9 75 ef c3")
+    path.write_bytes(program([record])[0])
+    rows = {line["rva"]: line["text"] for line in query("--guards=100d", "--gpu=off")["lines"]}
+    assert rows[0x1006].startswith("before retest fall-through:") and "test edx, edx" in rows[0x1006], rows
+    assert rows[0x100b].startswith("direct fall-through:"), rows
+    record[0x13:0x15] = b"\x90\x90"
+    path.write_bytes(program([record])[0])
+    rows = {line["rva"]: line["text"] for line in query("--guards=100d", "--gpu=off")["lines"]}
+    assert rows[0x1006].startswith("fall-through:") and "retest" not in str(rows), rows
+
+    # Registerless memory updates and signed integer-to-float conversions
+    # can use identical mnemonics and addressing with different field widths.
+    widths = bytes.fromhex("fe 01 66 ff 01 ff 01 48 ff 01 f2 0f 2a 01 f2 48 0f 2a 01 "
+                           "f3 0f 2a 01 c4 e1 fb 2a 01 d9 01 dd 01 c3")
+    path.write_bytes(program([widths])[0])
+    listing = query("--function-asm=entry", "--native-limit=32")["lines"][:-1]
+    expected = ["byte", "word", "dword", "qword", "dword", "qword", "dword", "qword", "dword", "qword"]
+    assert len(listing) == len(expected) and all(width + " ptr [" in row["text"] for width, row in zip(expected, listing)), listing
+
     # A trusted CRT import terminates through a local wrapper and a PE thunk.
     data=image()
     data[0x200:0x20b]=bytes.fromhex("e8 1b 00 00 00 b8 07 00 00 00 c3")

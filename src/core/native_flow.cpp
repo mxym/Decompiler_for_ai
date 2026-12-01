@@ -1,6 +1,7 @@
 #include "native_flow.hpp"
 #include "gpu_device.hpp"
 #include "native_decode.hpp"
+#include "native_dominance.hpp"
 #include "native_function.hpp"
 #include "native_local.hpp"
 #include "native_noreturn.hpp"
@@ -434,7 +435,7 @@ struct Block {
 };
 struct Choice {
     unsigned distance, block;
-    bool taken, direct_entry;
+    bool taken, direct_entry, before_retest = false;
 };
 struct GuardResult {
     unsigned target = missing;
@@ -446,10 +447,11 @@ struct Graph {
     std::vector<Block> blocks;
     std::vector<unsigned> owner, offsets, parents, distances;
     std::vector<std::array<cl_uint, 4>> branches;
+    std::vector<std::pair<unsigned,unsigned>> switch_edges;
     gpu::Buffer gpu_offsets, gpu_parents, depth, front, next, count, gpu_branches, gpu_choices;
     std::array<GuardResult, 4> recent;
     unsigned next_result = 0;
-    bool uploaded = false;
+    bool uploaded = false, may_repeat = false;
     explicit Graph(const Code &c) : code(c), owner(c.ops.size()) {
         auto label = code.labels.begin();
         for (unsigned i = 0; i < code.ops.size(); ++i) {
@@ -469,14 +471,15 @@ struct Graph {
                 b.taken = block_at(op.target);
             if (!op.stops() && b.last + 1 < code.ops.size() && op.ip + op.length == code.ops[b.last + 1].ip)
                 b.fall = owner[b.last + 1];
-            if (b.taken != missing)
+            if (b.taken != missing) {
                 ++offsets[b.taken + 1];
+                may_repeat |= b.taken <= owner[b.last];
+            }
             if (b.fall != missing && b.fall != b.taken)
                 ++offsets[b.fall + 1];
             if (op.flow == Flow::Conditional)
                 branches.push_back({owner[b.last], b.taken, b.fall, 0});
         }
-        std::vector<std::pair<unsigned,unsigned>> switch_edges;
         for (const auto &[ip,targets]:code.jumps) {
             const auto source=block_at(ip);
             for (auto address:targets) {
@@ -493,7 +496,10 @@ struct Graph {
         }
         std::sort(switch_edges.begin(),switch_edges.end());
         switch_edges.erase(std::unique(switch_edges.begin(),switch_edges.end()),switch_edges.end());
-        for (const auto &edge : switch_edges) ++offsets[edge.second+1];
+        for (const auto &[source, target] : switch_edges) {
+            ++offsets[target + 1];
+            may_repeat |= target <= source;
+        }
         for (std::size_t i = 1; i < offsets.size(); ++i)
             offsets[i] += offsets[i - 1];
         parents.resize(offsets.back());
@@ -589,6 +595,46 @@ struct Graph {
         for (std::size_t i = 0; i < queue.size(); ++i)
             expand(queue[i], queue);
     }
+    void cpu_distances(unsigned target) {
+        distances.assign(blocks.size(), missing);
+        distances[target] = 0;
+        std::vector<unsigned> queue{target};
+        cpu_bfs(queue);
+    }
+    void repeat_choices(unsigned target, GuardResult &result, gpu::Device *device, GpuMode mode) {
+        auto successors = [&](unsigned id, const auto &visit) {
+            const auto &block = blocks[id];
+            if (block.taken != missing) visit(block.taken);
+            if (block.fall != missing && block.fall != block.taken) visit(block.fall);
+            if (code.ops[block.last].flow != Flow::IndirectJump || switch_edges.empty()) return;
+            auto it = std::lower_bound(switch_edges.begin(), switch_edges.end(), std::pair{id, 0u});
+            for (; it != switch_edges.end() && it->first == id; ++it) visit(it->second);
+        };
+        const ReverseDominators dom(target, offsets, parents, successors);
+        const auto first = result.choices.size();
+        for (const auto &b : branches) {
+            const auto branch = b[0], taken = b[1], fall = b[2];
+            if (branch == target || taken == missing || fall == missing || taken == fall ||
+                taken == target || fall == target || !dom.reachable(taken) || !dom.reachable(fall)) continue;
+            const bool repeat_taken = dom.dominates(branch, taken);
+            const bool repeat_fall = dom.dominates(branch, fall);
+            if (repeat_taken == repeat_fall) continue;
+            result.choices.push_back({0, branch, repeat_fall, false, true});
+        }
+        if (first == result.choices.size()) return;
+        if (device) {
+            distances.resize(blocks.size());
+            if (!device->read(depth, distances.data(), distances.size() * sizeof(cl_uint))) {
+                if (mode == GpuMode::On) throw std::runtime_error("GPU control-flow distances unavailable");
+                cpu_distances(target);
+            }
+        }
+        for (auto i = first; i < result.choices.size(); ++i) {
+            auto &choice = result.choices[i];
+            const auto &b = blocks[choice.block];
+            choice.distance = distances[choice.taken ? b.taken : b.fall];
+        }
+    }
     GuardResult &reverse(unsigned target, GpuMode mode) {
         for (auto &saved : recent)
             if (saved.target == target)
@@ -602,10 +648,8 @@ struct Graph {
             if (!device || !gpu_bfs(*device, target, result)) {
                 if (device && mode == GpuMode::On)
                     throw std::runtime_error("GPU control-flow traversal failed");
-                distances.assign(blocks.size(), missing);
-                distances[target] = 0;
-                std::vector<unsigned> queue{target};
-                cpu_bfs(queue);
+                device = nullptr;
+                cpu_distances(target);
                 for (const auto &b : branches) {
                     if (b[0] == target)
                         continue;
@@ -617,6 +661,7 @@ struct Graph {
                         result.choices.push_back({0, b[0], td==0, true});
                 }
             }
+            if (may_repeat) repeat_choices(target, result, device, mode);
         }
         result.target = target;
         return result;
@@ -1380,7 +1425,8 @@ NativeAnswer FlowSession::guards(FlowRange range, std::uint32_t target, unsigned
         const auto &c = choices[i];
         const auto &b = g.blocks[c.block];
         const auto &op = g.code.ops[b.last];
-        auto text = std::string(c.direct_entry ? "direct " : "") + (c.taken ? "taken: " : "fall-through: ") +
+        auto text = std::string(c.direct_entry ? "direct " : c.before_retest ? "before retest " : "") +
+                    (c.taken ? "taken: " : "fall-through: ") +
                     format_flow_instruction(s.image, op.ip, op.length, direct(op));
         const auto evidence=branch_writers(g,s.image,c.block,b.last,range.start,3);
         for (std::size_t j=1;j<evidence.lines.size();++j)

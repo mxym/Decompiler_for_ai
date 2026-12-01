@@ -33568,6 +33568,29 @@ ZyanU32 ZydisFormatterHelperGetExplicitSize(const ZydisFormatter* formatter,
     case 0:
         if (context->instruction->operand_count_visible < 2)
         {
+            /* A unary memory operand has no register from which to infer its
+             * width. The same integer and x87 mnemonics encode different sizes. */
+            switch (context->instruction->mnemonic)
+            {
+            case ZYDIS_MNEMONIC_INC: case ZYDIS_MNEMONIC_DEC:
+            case ZYDIS_MNEMONIC_NEG: case ZYDIS_MNEMONIC_NOT:
+            case ZYDIS_MNEMONIC_MUL: case ZYDIS_MNEMONIC_IMUL:
+            case ZYDIS_MNEMONIC_DIV: case ZYDIS_MNEMONIC_IDIV:
+            case ZYDIS_MNEMONIC_PUSH: case ZYDIS_MNEMONIC_POP:
+            case ZYDIS_MNEMONIC_FLD: case ZYDIS_MNEMONIC_FST: case ZYDIS_MNEMONIC_FSTP:
+            case ZYDIS_MNEMONIC_FILD: case ZYDIS_MNEMONIC_FIST: case ZYDIS_MNEMONIC_FISTP:
+            case ZYDIS_MNEMONIC_FISTTP: case ZYDIS_MNEMONIC_FADD: case ZYDIS_MNEMONIC_FMUL:
+            case ZYDIS_MNEMONIC_FSUB: case ZYDIS_MNEMONIC_FSUBR:
+            case ZYDIS_MNEMONIC_FDIV: case ZYDIS_MNEMONIC_FDIVR:
+            case ZYDIS_MNEMONIC_FCOM: case ZYDIS_MNEMONIC_FCOMP:
+            case ZYDIS_MNEMONIC_FIADD: case ZYDIS_MNEMONIC_FIMUL:
+            case ZYDIS_MNEMONIC_FISUB: case ZYDIS_MNEMONIC_FISUBR:
+            case ZYDIS_MNEMONIC_FIDIV: case ZYDIS_MNEMONIC_FIDIVR:
+            case ZYDIS_MNEMONIC_FICOM: case ZYDIS_MNEMONIC_FICOMP:
+                return operand->size;
+            default:
+                break;
+            }
             return 0;
         }
         if ((context->operands[1].type == ZYDIS_OPERAND_TYPE_UNUSED) ||
@@ -33588,6 +33611,17 @@ ZyanU32 ZydisFormatterHelperGetExplicitSize(const ZydisFormatter* formatter,
         break;
     case 1:
     case 2:
+        /* The scalar XMM destination does not identify whether the integer
+         * input comes from a dword or qword. Both have the same mnemonic. */
+        switch (context->instruction->mnemonic)
+        {
+        case ZYDIS_MNEMONIC_CVTSI2SD: case ZYDIS_MNEMONIC_CVTSI2SS:
+        case ZYDIS_MNEMONIC_VCVTSI2SD: case ZYDIS_MNEMONIC_VCVTSI2SS: case ZYDIS_MNEMONIC_VCVTSI2SH:
+        case ZYDIS_MNEMONIC_VCVTUSI2SD: case ZYDIS_MNEMONIC_VCVTUSI2SS: case ZYDIS_MNEMONIC_VCVTUSI2SH:
+            return operand->size;
+        default:
+            break;
+        }
         if (context->operands[operand->id - 1].size !=
             context->operands[operand->id].size)
         {
