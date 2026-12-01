@@ -390,7 +390,7 @@ def check(exe, mode, tmp):
     if mode == "on":
         cmd = f"function-asm {starts[0]:x},{starts[1]:x} 3\n"
         answers, first_trace = run(code, cmd, gpu="auto")
-        assert answers == run(code, cmd, gpu="off")[0] and re.search(r"pages=[1-9]", first_trace), first_trace
+        assert answers == run(code, cmd, gpu="off")[0] and "dfa GPU" not in first_trace, first_trace
 
     # Cached instruction order must work with new page sizes, inferred or
     # partial listings, duplicate ranges, and alternate addresses in one function.
@@ -427,7 +427,7 @@ def check(exe, mode, tmp):
     code.write_bytes(pe)
     commands = [f"{ip:x}" for ip in reversed(entries)]
     request = f"function-asm {','.join(commands)} 8\n"
-    rows, batch_trace = run(code, request + "search-in 0..2 MZ\n", gpu="auto" if mode == "on" else mode)
+    rows, batch_trace = run(code, request + "search-in 0..2 MZ\n")
     single, _ = run(code, "".join(f"function-asm {ip} 8\n" for ip in commands), gpu="off")
     assert [item["answer"] for item in rows[0]["functions"]] == single
     assert [(hit["offset"], hit["encoding"]) for hit in rows[1]["hits"]] == [(0, "ascii")]
@@ -452,6 +452,25 @@ def check(exe, mode, tmp):
     if mode == "on":
         assert re.findall(r"\b(?:decode|upload)=(\d+)", repeated_trace) == re.findall(
             r"\b(?:decode|upload)=(\d+)", unique_trace), repeated_trace
+
+    # Every diamond reaches both arms. A forward jump around padding breaks
+    # the address run, and the following pages cross a packed-length checkpoint.
+    diamond = bytes.fromhex("85 d2 74 05 41 8b 08 eb 03 41 8b 09 41 89 0a")
+    prefix = diamond * 333 + b"\xeb\x09" + b"\xcc" * 9
+    pe, starts = program([prefix + diamond * 271 + b"\xc3", b"\xc3"])
+    code.write_bytes(pe)
+    first = starts[0]
+    addresses = ([(first + 15 * n + k) for n in range(333) for k in (0, 2, 4, 7, 9, 12)]
+                 + [first + 333 * 15]
+                 + [(first + len(prefix) + 15 * n + k) for n in range(271) for k in (0, 2, 4, 7, 9, 12)]
+                 + [first + len(prefix) + 271 * 15])
+    skips = (0, 127, 129, 1996, 1999, 2000, 2303, len(addresses)-2, len(addresses))
+    cmd = "".join(f"function-asm {first:x},{starts[1]:x} 5 {skip}\n" for skip in skips)
+    pages,_ = run(code,cmd)
+    for skip,page in zip(skips,pages):
+        body = page["functions"][0]["answer"]
+        assert [row["rva"] for row in body["lines"]] == addresses[skip:skip+5]
+        assert body["limited"] == (skip+5<len(addresses))
 
     # Cross the ordinary function view's 4096 instruction cap. All direct taken
     # edges jump to the last return. The first return is reached by fall-through.

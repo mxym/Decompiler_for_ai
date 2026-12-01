@@ -9,6 +9,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <bit>
 #include <cstring>
 #include <future>
 #include <list>
@@ -194,6 +195,27 @@ public:
         word.starts |= UINT64_C(1) << shift;
         return true;
     }
+    // Rank already-verified instruction starts to restore address order in
+    // two linear passes. Chained pieces or sparse extents use the ordinary
+    // ordering path, since a local bitmap does not cover all their rows.
+    bool order(std::vector<Op> &ops, std::uint32_t base) const {
+        if (dense.empty() || ops.size() < 1024 || dense.size() > ops.size()) return false;
+        std::vector<std::uint32_t> rank(dense.size());
+        std::uint32_t count = 0;
+        for (std::size_t i=0; i<dense.size(); ++i) {
+            rank[i]=count;
+            count+=std::popcount(dense[i].starts);
+        }
+        if (count!=ops.size()) return false;
+        std::vector<Op> sorted(count);
+        for (const auto &op : ops) {
+            const auto at=op.ip-base, word=at/64;
+            const auto before=(UINT64_C(1) << (at%64))-1;
+            sorted[rank[word]+std::popcount(dense[word].starts & before)]=op;
+        }
+        ops=std::move(sorted);
+        return true;
+    }
 };
 
 struct AssemblyListing {
@@ -214,7 +236,7 @@ std::span<const std::uint8_t> extent(const Image &image, FlowRange r, unsigned i
     return bytes.first(std::min<std::size_t>(bytes.size(), count));
 }
 Code discover(const Image &image, FlowRange r, std::span<const std::uint8_t> bytes, std::span<const std::uint8_t> hints,
-              std::size_t budget, bool contiguous, bool recover_switches = true) {
+              std::size_t budget, bool contiguous, bool recover_switches = true, bool listing_only = false) {
     Code code;
     if (bytes.empty())
         return code;
@@ -230,6 +252,11 @@ Code discover(const Image &image, FlowRange r, std::span<const std::uint8_t> byt
             code.partial = s;
     };
     bool ordered = true, overlap = false;
+    auto order = [&] {
+        if (!ordered && !visited.order(code.ops, r.start))
+            std::sort(code.ops.begin(),code.ops.end(),[](const auto &a,const auto &b){return a.ip<b.ip;});
+        ordered=true;
+    };
     bool indirect=false;
     std::size_t proof_work=0;
     std::vector<std::uint32_t> deferred;
@@ -312,10 +339,7 @@ Code discover(const Image &image, FlowRange r, std::span<const std::uint8_t> byt
         }
         if (todo.empty() && code.ops.size()<budget && !deferred.empty()) std::erase_if(deferred,resolve_switch);
         if (todo.empty() && indirect && recover_switches && !overlap && !code.resume) {
-            if (!ordered) {
-                std::sort(code.ops.begin(),code.ops.end(),[](auto a,auto b){return a.ip<b.ip;});
-                ordered=true;
-            }
+            order();
             if (proof_work>=std::max<std::size_t>(32768,2*budget)) {
                 issue("indirect control-flow work limit");
                 break;
@@ -326,10 +350,9 @@ Code discover(const Image &image, FlowRange r, std::span<const std::uint8_t> byt
             if (todo.empty() && !complete) issue("unresolved indirect jump");
         }
     }
-    if (!ordered)
-        std::sort(code.ops.begin(), code.ops.end(), [](auto a, auto b) { return a.ip < b.ip; });
+    order();
     if ((!code.switches.empty() || !code.jumps.empty()) && overlap)
-        return discover(image,r,bytes,hints,budget,contiguous,false);
+        return discover(image,r,bytes,hints,budget,contiguous,false,listing_only);
     if (!code.switches.empty()) {
         for (const auto dest : code.labels) note_switch_entry(code.switches,dest);
         if (std::any_of(code.switches.begin(),code.switches.end(),[](const auto &s){return s.second.alternate_entry;})) {
@@ -337,6 +360,7 @@ Code discover(const Image &image, FlowRange r, std::span<const std::uint8_t> byt
             code.partial+="unresolved indirect jump on alternate entry";
         }
     }
+    if (listing_only) return code;
     std::sort(code.labels.begin(), code.labels.end());
     if (code.ops.size()>4096) {
         for (auto it=code.labels.begin(); it!=code.labels.end();) {
@@ -351,28 +375,37 @@ Code discover(const Image &image, FlowRange r, std::span<const std::uint8_t> byt
 std::optional<std::uint32_t> direct(const Op &op) {
     return op.target == missing ? std::nullopt : std::optional{op.target};
 }
-NativeAnswer assembly_page(const Image &image, const AssemblyListing &code, FlowRange r, unsigned limit, unsigned skip) {
+template<class Visit>
+NativeAnswer assembly_page(const Image &image, FlowRange r, unsigned limit, unsigned skip, std::size_t count,
+                           const std::string &partial, const TransferNotes &transfers, Visit visit) {
     NativeAnswer out;
-    if (code.ops.empty()) {
+    if (!count) {
         out.error = "could not decode function entry";
         return out;
     }
     out.scope = "assembly";
     if (!r.end)
         out.scope += "; inferred extent";
-    if (!code.partial.empty())
-        out.scope += "; partial: " + code.partial;
-    const auto first = std::min<std::size_t>(skip, code.ops.size());
-    const auto last = first + std::min<std::size_t>(limit, code.ops.size() - first);
-    out.limited = last < code.ops.size();
+    if (!partial.empty())
+        out.scope += "; partial: " + partial;
+    const auto first = std::min<std::size_t>(skip, count);
+    const auto last = first + std::min<std::size_t>(limit, count - first);
+    out.limited = last < count;
     out.lines.reserve(last - first);
-    for (auto i = first; i < last; ++i) {
-        const auto &op = code.ops[i];
-        auto text=format_flow_instruction(image, op.ip, op.length, direct(op));
-        append_transfer(code.transfers,op.ip,text);
-        out.lines.push_back({op.ip,std::move(text)});
-    }
+    if (first < last) visit(first, last, [&](std::uint32_t ip, unsigned length, std::optional<std::uint32_t> target) {
+        auto text=format_flow_instruction(image,ip,length,target);
+        append_transfer(transfers,ip,text);
+        out.lines.push_back({ip,std::move(text)});
+    });
     return out;
+}
+NativeAnswer assembly_page(const Image &image, const AssemblyListing &code, FlowRange r, unsigned limit, unsigned skip) {
+    return assembly_page(image,r,limit,skip,code.ops.size(),code.partial,code.transfers,[&](auto first, auto last, auto emit) {
+        for (auto i=first; i<last; ++i) {
+            const auto &op=code.ops[i];
+            emit(op.ip,op.length,direct(op));
+        }
+    });
 }
 AssemblyListing device_listing(FlowRange range, std::span<const std::uint8_t> marks, unsigned count) {
     AssemblyListing listing;
@@ -389,10 +422,89 @@ std::uint64_t range_key(FlowRange r) {
     return (std::uint64_t(r.start) << 32) | r.end.value_or(0);
 }
 
+// A cached assembly page needs exact boundaries and exceptional transfer
+// notes. The visible instruction already supplies its own direct target.
+// Runs start again at every discontinuity, including chained unwind pieces.
+struct CachedAssembly {
+    static constexpr unsigned run_length = 128;
+    static constexpr std::uint32_t uniform = UINT32_C(1) << 31;
+    struct Run { std::uint32_t row, ip, lengths; };
+    std::uint32_t count;
+    std::vector<Run> runs;
+    std::vector<std::uint8_t> lengths;
+    TransferNotes transfers;
+    std::string partial;
+
+    explicit CachedAssembly(AssemblyListing &&listing)
+        : count(static_cast<std::uint32_t>(listing.ops.size())),
+          transfers(std::move(listing.transfers)), partial(std::move(listing.partial)) {
+        std::array<std::uint8_t, run_length/2> packed;
+        std::array<std::uint32_t, 4> recent{missing,missing,missing,missing};
+        unsigned hand = 0;
+        runs.reserve((count + run_length - 1) / run_length);
+        for (std::uint32_t first=0; first<count;) {
+            const auto &head=listing.ops[first];
+            bool same=true;
+            unsigned n=0;
+            auto ip=head.ip;
+            do {
+                const auto len=listing.ops[first+n].length;
+                same &= len==head.length;
+                if (n & 1) packed[n/2] |= static_cast<std::uint8_t>(len << 4);
+                else packed[n/2] = len;
+                ip+=len;
+                ++n;
+            } while (n<run_length && first+n<count && listing.ops[first+n].ip==ip);
+            std::uint32_t descriptor=uniform | head.length;
+            if (!same) {
+                descriptor=missing;
+                if (n==run_length) {
+                    for (const auto prior : recent)
+                        if (prior!=missing && std::memcmp(lengths.data()+prior,packed.data(),packed.size())==0) {
+                            descriptor=prior;
+                            break;
+                        }
+                }
+                if (descriptor==missing) {
+                    descriptor=static_cast<std::uint32_t>(lengths.size());
+                    lengths.insert(lengths.end(),packed.begin(),packed.begin()+(n+1)/2);
+                    if (n==run_length) recent[hand++ % recent.size()]=descriptor;
+                }
+            }
+            runs.push_back({first,head.ip,descriptor});
+            first+=n;
+        }
+    }
+    unsigned length(const Run &run, std::size_t offset) const {
+        if (run.lengths & uniform) return run.lengths & 15;
+        const auto pair=lengths[run.lengths+offset/2];
+        return (pair >> ((offset & 1)*4)) & 15;
+    }
+    NativeAnswer page(const Image &image,FlowRange range,unsigned limit,unsigned skip) const {
+        return assembly_page(image,range,limit,skip,count,partial,transfers,[&](auto first, auto last, auto emit) {
+            auto next=std::upper_bound(runs.begin(),runs.end(),first,[](auto row,const Run &run){return row<run.row;});
+            auto run=std::prev(next);
+            auto ip=run->ip;
+            const auto prefix=first-run->row;
+            if (run->lengths & uniform) ip+=static_cast<std::uint32_t>(prefix)*(run->lengths & 15);
+            else for (std::size_t j=0;j<prefix;++j) ip+=length(*run,j);
+            for (auto row=first; row<last; ++row) {
+                if (next!=runs.end() && next->row==row) {
+                    run=next++;
+                    ip=run->ip;
+                }
+                const auto size=length(*run,row-run->row);
+                emit(ip,size,std::nullopt);
+                ip+=size;
+            }
+        });
+    }
+};
+
 // A batch holds immutable listings while its CPU workers format pages. Other
 // workers may evict those ranges from the session without invalidating a page.
 class BatchListings {
-    using Listing = std::shared_ptr<const AssemblyListing>;
+    using Listing = std::shared_ptr<const CachedAssembly>;
     struct Entry { std::uint64_t key; std::size_t bytes; Listing listing; };
     std::list<Entry> recent;
     std::unordered_map<std::uint64_t, std::list<Entry>::iterator> by_range;
@@ -408,11 +520,10 @@ public:
         return it->second->listing;
     }
     void remember(FlowRange range, AssemblyListing listing) {
-        // A padded runtime extent can reserve thousands of slots for a short stub.
-        if (listing.ops.capacity() > 2 * listing.ops.size() + 64) listing.ops.shrink_to_fit();
-        auto bytes = sizeof(Entry) + sizeof(AssemblyListing) + listing.ops.capacity() * sizeof(Op) +
-                     listing.partial.capacity();
-        for (const auto &[ip, text] : listing.transfers)
+        auto saved = std::make_shared<CachedAssembly>(std::move(listing));
+        auto bytes = sizeof(Entry) + sizeof(CachedAssembly) + saved->runs.capacity()*sizeof(CachedAssembly::Run) +
+                     saved->lengths.capacity() + saved->partial.capacity();
+        for (const auto &[ip, text] : saved->transfers)
             bytes += sizeof(TransferNotes::value_type) + 4 * sizeof(void *) + text.capacity();
         if (bytes > budget) return;
         const auto id = range_key(range);
@@ -424,7 +535,7 @@ public:
             by_range.erase(last.key);
             recent.pop_back();
         }
-        recent.push_front({id, bytes, std::make_shared<AssemblyListing>(std::move(listing))});
+        recent.push_front({id, bytes, std::move(saved)});
         by_range.emplace(id, recent.begin());
         used += bytes;
     }
@@ -1057,7 +1168,7 @@ NativeAnswer FlowSession::assembly_batch(const std::vector<BatchFunction> &funct
     auto &s = *state;
     NativeAnswer out;
     out.functions.resize(functions.size());
-    std::vector<std::shared_ptr<const AssemblyListing>> cached(functions.size());
+    std::vector<std::shared_ptr<const CachedAssembly>> cached(functions.size());
     // Different call sites and labels can name the same runtime function.
     // Decode and format it once, then return a row for each original address.
     std::unordered_map<std::uint64_t, std::size_t> unique;
@@ -1093,7 +1204,7 @@ NativeAnswer FlowSession::assembly_batch(const std::vector<BatchFunction> &funct
                 continue;
             }
             if (cached[last]) {
-                const auto rows = cached[last]->ops.size();
+                const auto rows = cached[last]->count;
                 cached_rows += std::min<std::size_t>(limit, rows - std::min<std::size_t>(skip, rows));
                 slices.push_back({});
                 continue;
@@ -1102,7 +1213,7 @@ NativeAnswer FlowSession::assembly_batch(const std::vector<BatchFunction> &funct
             const bool contiguous = r && s.image.contiguous_code(r->start, bytes.size());
             const auto n = contiguous ? std::min<std::size_t>(bytes.size(), r->end ? 4096u * 15u : 2048u) : 0;
             if (n && !device_checked) {
-                accelerator = gpu::Device::get(s.mode);
+                accelerator = gpu::Device::get(s.mode, false);
                 device_checked = true;
             }
             slices.push_back({total, n, bytes, contiguous});
@@ -1112,6 +1223,11 @@ NativeAnswer FlowSession::assembly_batch(const std::vector<BatchFunction> &funct
         std::vector<std::uint8_t> hints, lengths;
         std::vector<cl_uint> counts;
         const bool compact_page = limit <= 64 && staged_functions && total / staged_functions <= 2048;
+        // A short host batch can finish before a driver context even opens.
+        // Start opening it alongside the CPU if work spills into another
+        // staging buffer. Later batches can use the ready device immediately.
+        if (staged_functions && !accelerator && s.mode == GpuMode::Auto)
+            accelerator = gpu::Device::poll(s.mode, last < functions.size());
         auto *device = total ? accelerator : nullptr;
         if (device) {
             input.reserve(total + 15);
@@ -1142,7 +1258,7 @@ NativeAnswer FlowSession::assembly_batch(const std::vector<BatchFunction> &funct
                 if (!r)
                     answer.error = "invalid or unmapped function address";
                 else if (cached[i])
-                    answer = assembly_page(s.image, *cached[i], *r, limit, skip);
+                    answer = cached[i]->page(s.image, *r, limit, skip);
                 else {
                     const auto &slice = slices[i - first];
                     AssemblyListing listing;
@@ -1151,7 +1267,7 @@ NativeAnswer FlowSession::assembly_batch(const std::vector<BatchFunction> &funct
                     } else {
                         const auto local_hints = hints.empty() ? std::span<const std::uint8_t>{} :
                             std::span(hints).subspan(slice.offset, slice.staged);
-                        listing = discover(s.image, *r, slice.bytes, local_hints, r->end ? 1u<<20 : 4096, slice.contiguous);
+                        listing = discover(s.image, *r, slice.bytes, local_hints, r->end ? 1u<<20 : 4096, slice.contiguous, true, true);
                     }
                     answer = assembly_page(s.image, listing, *r, limit, skip);
                     s.listings.remember(*r, std::move(listing));
