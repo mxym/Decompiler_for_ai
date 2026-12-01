@@ -31,25 +31,36 @@ struct ReferenceIndex::RelocatedPointers {
         std::vector<std::uint32_t> pages, slots;
     };
     std::array<Target, 2> targets;
+    struct Anchor { std::uint32_t start; bool entry; };
     struct BasePage {
         static constexpr unsigned capacity=64;
         std::uint32_t base=missing, skip=0;
         std::array<std::uint32_t,capacity> sites;
+        std::array<std::optional<Anchor>,capacity> anchors;
         unsigned count=0;
         bool more=false,partial=false;
     };
     std::vector<BasePage> bases;
+    struct ImageTable {
+        std::uint32_t base,site;
+        std::optional<Anchor> anchor;
+    };
+    std::vector<ImageTable> image_tables;
+    bool image_tables_ready=false;
     struct Position {
         unsigned group=0;
         std::uint32_t slot=0;
         unsigned distance=0;
         std::uint32_t reference=0;
         bool pointer=true;
+        unsigned access=0;
+        bool image_relative=false;
     };
     struct Continuation {
         std::uint32_t hit,owner;
         std::uint64_t row;
         Position position;
+        bool single_slot;
     };
     std::optional<Continuation> next;
     bool partial = false;
@@ -184,17 +195,50 @@ const std::vector<std::uint32_t> &ReferenceIndex::RelocatedPointers::slots(Targe
 }
 
 namespace {
+struct TableRead {
+    std::uint32_t site;
+    unsigned index;
+    std::optional<std::uint32_t> second;
+};
+
+bool guarded_lea(const Image &image,std::uint32_t lea) {
+    if (lea<6) return false;
+    const auto bytes=image.at(lea-6,true);
+    if (bytes.size()<6) return false;
+    return bytes[4]==0x73 || bytes[4]==0x77 ||
+           (bytes[0]==0x0f && (bytes[1]==0x83 || bytes[1]==0x87));
+}
+
+// The non-null arm of a pointer test can read the same element again.
+// Both the conditional edge and the complete effective address must agree.
+std::optional<std::uint32_t> nonnull_read(const Image &image, std::uint32_t at, std::uint64_t end,
+                                          const ZydisDecodedOperand &tested) {
+    const auto &decoder=intel_decoder();
+    ZydisDecodedInstruction ins;
+    ZydisDecodedOperand v[ZYDIS_MAX_OPERAND_COUNT_VISIBLE];
+    if (at>=end || !decoder.read(image.at(at,true),ins,v)) return {};
+    if (ins.mnemonic==ZYDIS_MNEMONIC_JZ && ins.raw.imm[0].is_relative && ins.raw.imm[0].value.s>0) {
+        if (ins.length>end-at) return {};
+        at+=ins.length;
+        end=std::min(end,static_cast<std::uint64_t>(at)+ins.raw.imm[0].value.u);
+        if (at>=end || !decoder.read(image.at(at,true),ins,v) || ins.mnemonic!=ZYDIS_MNEMONIC_MOV) return {};
+    } else if (ins.mnemonic!=ZYDIS_MNEMONIC_CMOVNZ) return {};
+    const auto &read=v[1];
+    if (ins.length>end-at || ins.address_width!=64 || ins.operand_count_visible!=2 ||
+        read.type!=ZYDIS_OPERAND_TYPE_MEMORY || read.size!=64 || read.mem.segment!=tested.mem.segment ||
+        read.mem.base!=tested.mem.base || read.mem.index!=tested.mem.index || read.mem.scale!=tested.mem.scale ||
+        read.mem.disp.value!=tested.mem.disp.value) return {};
+    return at;
+}
+
 // Follow a bounded straight-line table access. The upper bound comes from
 // an unsigned check whose taken edge skips the load. The index can be copied
 // or scaled between the check and the actual pointer read.
-std::optional<std::pair<std::uint32_t,unsigned>> record_load(const Image &image,std::uint32_t lea,
-                                                            std::uint32_t base,std::uint32_t slot,bool &outside_bound) {
-    const auto range=image.function_range(lea);
-    const auto start=range ? std::optional{range->first} : image.preceding_export(lea);
-    if (!start || lea<*start || lea-*start>96) return {};
-    const auto limit=range ? range->second : std::uint64_t(*start)+image.inferred_length(*start,128);
+std::optional<TableRead> record_load(const Image &image,std::uint32_t lea,std::uint32_t base,std::uint32_t slot,
+                                     std::uint32_t start,std::uint64_t limit,bool &bounded) {
     struct Index { unsigned scale=0; std::uint64_t maximum=0; bool wide=false; };
     std::array<Index,16> regs{};
+    std::array<bool,16> zero_high{};
     auto id=[](ZydisRegister r) { return ZydisRegisterGetId(r); };
     auto gpr=[](const auto &v) { return v.type==ZYDIS_OPERAND_TYPE_REGISTER &&
         (ZydisRegisterGetClass(v.reg.value)==ZYDIS_REGCLASS_GPR32 || ZydisRegisterGetClass(v.reg.value)==ZYDIS_REGCLASS_GPR64); };
@@ -203,18 +247,27 @@ std::optional<std::pair<std::uint32_t,unsigned>> record_load(const Image &image,
     ZydisDecodedOperand stack{};
     unsigned checked_width=0;
     std::uint32_t compare_end=0;
-    std::uint64_t max_index=0,exit=0;
-    for (std::uint32_t ip=*start; ip<limit && ip-*start<128;) {
+    std::uint64_t max_index=0,exit=0,first_join=limit;
+    for (std::uint32_t ip=start; ip<limit && ip-start<128;) {
         ZydisDecodedInstruction ins;
         ZydisDecodedOperand v[ZYDIS_MAX_OPERAND_COUNT_VISIBLE];
         if (!decoder.read(image.at(ip,true),ins,v) || ins.length>limit-ip) return {};
         const auto next=ip+ins.length;
         const auto m=ins.mnemonic;
-        // No data facts are live before CMP. Permit a normal straight-line
-        // prologue, including a compiler spilling its argument to the frame.
-        if (!compare_end && ip<lea && (m==ZYDIS_MNEMONIC_PUSH || m==ZYDIS_MNEMONIC_MOV ||
-            m==ZYDIS_MNEMONIC_SUB || m==ZYDIS_MNEMONIC_XOR || m==ZYDIS_MNEMONIC_LEA ||
-            m==ZYDIS_MNEMONIC_NOP || m==ZYDIS_MNEMONIC_ENDBR64)) {
+        const bool below=m==ZYDIS_MNEMONIC_JB || m==ZYDIS_MNEMONIC_JBE;
+        const bool above=m==ZYDIS_MNEMONIC_JNB || m==ZYDIS_MNEMONIC_JNBE;
+        if (!exit && ip<lea && m!=ZYDIS_MNEMONIC_CMP && !(compare_end==ip && (above || below))) {
+            compare_end=0;
+            if (ins.meta.category==ZYDIS_CATEGORY_COND_BR && ins.raw.imm[0].is_relative) {
+                const auto dest=std::int64_t(next)+ins.raw.imm[0].value.s;
+                if (dest<=lea) return {};
+                first_join=std::min(first_join,static_cast<std::uint64_t>(dest));
+            } else if (m==ZYDIS_MNEMONIC_MOV || m==ZYDIS_MNEMONIC_MOVZX || m==ZYDIS_MNEMONIC_MOVSX ||
+                       m==ZYDIS_MNEMONIC_LEA || m==ZYDIS_MNEMONIC_SUB || m==ZYDIS_MNEMONIC_ADD ||
+                       m==ZYDIS_MNEMONIC_AND || m==ZYDIS_MNEMONIC_XOR || m==ZYDIS_MNEMONIC_OR) {
+                if (gpr(v[0])) zero_high[id(v[0].reg.value)]=v[0].size==32;
+            } else if (m==ZYDIS_MNEMONIC_PUSH) zero_high[id(ZYDIS_REGISTER_RSP)]=false;
+            else if (m!=ZYDIS_MNEMONIC_NOP && m!=ZYDIS_MNEMONIC_ENDBR64 && m!=ZYDIS_MNEMONIC_TEST) return {};
             ip=next;
             continue;
         }
@@ -225,6 +278,7 @@ std::optional<std::pair<std::uint32_t,unsigned>> record_load(const Image &image,
                 std::int64_t(next)+v[1].mem.disp.value!=base || !exit) return {};
             table_reg=id(v[0].reg.value);
             regs[table_reg]={};
+            bounded=true;
         } else if (m==ZYDIS_MNEMONIC_CMP && v[1].type==ZYDIS_OPERAND_TYPE_IMMEDIATE && !exit &&
                    (gpr(v[0]) || ((v[0].size==32 || v[0].size==64) && frame_slot(v[0],ins.address_width)))) {
             checked=gpr(v[0]) ? id(v[0].reg.value) : -1;
@@ -232,35 +286,38 @@ std::optional<std::pair<std::uint32_t,unsigned>> record_load(const Image &image,
             max_index=v[1].imm.value.u;
             checked_width=v[0].size;
             compare_end=next;
-        } else if (!exit && compare_end==ip && checked_width && (m==ZYDIS_MNEMONIC_JNB || m==ZYDIS_MNEMONIC_JNBE) && ins.raw.imm[0].is_relative) {
+        } else if (!exit && compare_end==ip && checked_width && (above || below) && ins.raw.imm[0].is_relative) {
             const auto dest=std::int64_t(next)+ins.raw.imm[0].value.s;
-            if (dest<=lea || max_index>UINT32_MAX || (m==ZYDIS_MNEMONIC_JNB && !max_index)) return {};
-            exit=static_cast<std::uint64_t>(dest);
-            max_index-=m==ZYDIS_MNEMONIC_JNB;
-            if (checked>=0) regs[checked]={1,max_index,checked_width==64};
-            // A 32-bit comparison establishes only the low half of the register.
-            // Its value must be zero-extended before a 64-bit address can use it.
+            const bool exclusive=m==ZYDIS_MNEMONIC_JNB || m==ZYDIS_MNEMONIC_JB;
+            if (max_index>UINT32_MAX || (exclusive && !max_index)) return {};
+            if (above ? dest<=lea : (dest<next || dest>lea)) return {};
+            exit=above ? static_cast<std::uint64_t>(dest) : limit;
+            max_index-=exclusive;
+            if (checked>=0) regs[checked]={1,max_index,checked_width==64 || zero_high[checked]};
+            if (below) {ip=static_cast<std::uint32_t>(dest);continue;}
         } else if (exit && stack.type==ZYDIS_OPERAND_TYPE_MEMORY && m==ZYDIS_MNEMONIC_MOV && gpr(v[0]) &&
                    same_frame_slot(stack,v[1],ins.address_width)) {
             const auto dst=id(v[0].reg.value);
             if (dst==table_reg) return {};
             regs[dst]={1,max_index,true};
-        } else if (table_reg>=0 && m==ZYDIS_MNEMONIC_MOV && gpr(v[0]) && v[1].type==ZYDIS_OPERAND_TYPE_MEMORY) {
-            const auto &mem=v[1].mem;
-            if (v[1].size!=64 || ins.address_width!=64 || mem.segment==ZYDIS_REGISTER_FS || mem.segment==ZYDIS_REGISTER_GS ||
+        } else if (table_reg>=0 && ((m==ZYDIS_MNEMONIC_MOV && gpr(v[0]) && v[1].type==ZYDIS_OPERAND_TYPE_MEMORY) ||
+                   (m==ZYDIS_MNEMONIC_CMP && v[0].type==ZYDIS_OPERAND_TYPE_MEMORY && v[1].type==ZYDIS_OPERAND_TYPE_IMMEDIATE))) {
+            const bool compare=m==ZYDIS_MNEMONIC_CMP;
+            const auto &read=v[compare ? 0 : 1];
+            const auto &mem=read.mem;
+            const auto end=std::min(first_join,exit);
+            if (read.size!=64 || ins.address_width!=64 || mem.segment==ZYDIS_REGISTER_FS || mem.segment==ZYDIS_REGISTER_GS ||
                 ZydisRegisterGetClass(mem.base)!=ZYDIS_REGCLASS_GPR64 || ZydisRegisterGetClass(mem.index)!=ZYDIS_REGCLASS_GPR64 || mem.disp.value<0 ||
-                next>exit) return {};
+                next>end) return {};
             const auto mem_base=id(mem.base), mem_index=id(mem.index);
             if (mem_base!=table_reg && !(mem_index==table_reg && mem.scale==1)) return {};
             const auto &idx=regs[mem_base==table_reg ? mem_index : mem_base];
             const auto stride=idx.scale*mem.scale;
             if (!idx.wide || !stride) return {};
             const auto delta=std::int64_t(slot-base)-mem.disp.value;
-            if (delta<0 || delta%stride || std::uint64_t(delta)/stride>idx.maximum) {
-                outside_bound=true;
-                return {};
-            }
-            return std::pair{ip,static_cast<unsigned>(delta/stride)};
+            if (delta<0 || delta%stride || std::uint64_t(delta)/stride>idx.maximum) return {};
+            return TableRead{ip,static_cast<unsigned>(delta/stride),
+                             compare && !v[1].imm.value.u ? nonnull_read(image,next,end,read) : std::nullopt};
         } else if ((ins.operand_count_visible==2 || (m==ZYDIS_MNEMONIC_IMUL && ins.operand_count_visible==3)) &&
                    gpr(v[0]) && (v[0].actions & ZYDIS_OPERAND_ACTION_WRITE)) {
             const auto dst=id(v[0].reg.value);
@@ -301,12 +358,33 @@ std::optional<std::uint32_t> indexed_load(const Image &image, std::uint32_t ip, 
         std::int64_t(ip)+ins.length+op[1].mem.disp.value != base) return {};
     const auto reg = op[0].reg.value;
     const auto size = ins.length;
-    if (!decoder.read(bytes.subspan(size),ins,op) || ins.mnemonic != ZYDIS_MNEMONIC_MOV ||
+    if (!decoder.read(bytes.subspan(size),ins,op) || ins.mnemonic != ZYDIS_MNEMONIC_MOV || ins.address_width!=64 ||
         op[1].type != ZYDIS_OPERAND_TYPE_MEMORY || op[1].size != 64 || op[1].mem.base != reg ||
         op[1].mem.index == ZYDIS_REGISTER_NONE || op[1].mem.index == reg || op[1].mem.scale != 8 ||
         op[1].mem.disp.value || op[1].mem.segment == ZYDIS_REGISTER_FS || op[1].mem.segment == ZYDIS_REGISTER_GS)
         return {};
     return ip + size;
+}
+
+// Some compilers materialize the image base and encode the table RVA in the
+// displacement of the following read. The code index already records each
+// such LEA as a reference to RVA zero.
+std::optional<std::uint32_t> displaced_table(const Image &image,std::uint32_t site) {
+    const auto bytes=image.at(site,true);
+    const auto &decoder=intel_decoder();
+    ZydisDecodedInstruction ins;
+    ZydisDecodedOperand v[ZYDIS_MAX_OPERAND_COUNT_VISIBLE];
+    if (!decoder.read(bytes,ins,v) || ins.mnemonic!=ZYDIS_MNEMONIC_LEA || v[0].size!=64 ||
+        v[1].mem.base!=ZYDIS_REGISTER_RIP || std::int64_t(site)+ins.length+v[1].mem.disp.value!=0) return {};
+    const auto reg=v[0].reg.value;
+    if (!decoder.read(bytes.subspan(ins.length),ins,v) || ins.address_width!=64 ||
+        (ins.mnemonic!=ZYDIS_MNEMONIC_MOV && ins.mnemonic!=ZYDIS_MNEMONIC_CMP)) return {};
+    const auto &op=v[ins.mnemonic==ZYDIS_MNEMONIC_CMP ? 0 : 1];
+    if (op.type!=ZYDIS_OPERAND_TYPE_MEMORY || op.size!=64 || op.mem.base!=reg || op.mem.index==reg ||
+        ZydisRegisterGetClass(op.mem.index)!=ZYDIS_REGCLASS_GPR64 || op.mem.segment==ZYDIS_REGISTER_FS ||
+        op.mem.segment==ZYDIS_REGISTER_GS || op.mem.disp.value<=0 || op.mem.disp.value>=image.pe.image_size) return {};
+    const auto base=static_cast<std::uint32_t>(op.mem.disp.value);
+    return image.readonly_section(base,8) ? std::optional{base} : std::nullopt;
 }
 }
 
@@ -347,8 +425,8 @@ NativeAnswer ReferenceIndex::string_uses(const Image &image, const std::filesyst
         answer.scope = std::move(first.scope);
         answer.partial_xref |= first.partial_xref;
     }
-    if (!code_found && owner) {
-        string_table_uses(image,cache,hit,*owner,limit,skip,answer);
+    if (!code_found && (owner || image.readonly_section(hit,wide ? 2 : 1))) {
+        string_table_uses(image,cache,hit,owner.value_or(hit),limit,skip,answer);
         return answer;
     }
     answer.limited = answer.lines.size()>limit;
@@ -357,15 +435,17 @@ NativeAnswer ReferenceIndex::string_uses(const Image &image, const std::filesyst
 }
 
 void ReferenceIndex::string_table_uses(const Image &image,const std::filesystem::path &cache,std::uint32_t hit,
-                                       std::uint32_t owner,std::uint32_t limit,std::uint32_t skip,NativeAnswer &answer) {
+                                       std::uint32_t owner,std::uint32_t limit,std::uint32_t skip,NativeAnswer &answer,
+                                       bool single_slot) {
     if (!pointers_) pointers_.reset(new RelocatedPointers(image));
     auto &p=*pointers_;
-    answer.scope+="; read-only DIR64 slots; bounded indexed-load search";
+    answer.scope+=single_slot ? "; read-only DIR64 slot; bounded indexed-load search" :
+                               "; read-only DIR64 slots; bounded indexed-load search";
     if (p.partial) { answer.partial_xref=true; answer.scope+="; partial relocations"; }
     using Position=RelocatedPointers::Position;
     Position start;
     const auto next_row=std::uint64_t(skip)+limit;
-    if (p.next && p.next->hit==hit && p.next->owner==owner && skip>=p.next->row) {
+    if (p.next && p.next->hit==hit && p.next->owner==owner && p.next->single_slot==single_slot && skip>=p.next->row) {
         start=p.next->position;
         skip-=static_cast<std::uint32_t>(p.next->row);
     }
@@ -374,7 +454,7 @@ void ReferenceIndex::string_table_uses(const Image &image,const std::filesystem:
         else if (answer.lines.size()<limit) answer.lines.push_back({rva,text()});
         else {
             answer.limited=true;
-            p.next=RelocatedPointers::Continuation{hit,owner,next_row,position};
+            p.next=RelocatedPointers::Continuation{hit,owner,next_row,position,single_slot};
             return false;
         }
         return true;
@@ -382,7 +462,24 @@ void ReferenceIndex::string_table_uses(const Image &image,const std::filesystem:
     // Neighbouring slots share up to 127 candidate bases. Only keep one
     // page per base; exceptionally popular tables can be resumed at any row.
     constexpr unsigned distance_limit=128;
-    auto references=[&](std::uint32_t base,std::uint32_t first) -> const RelocatedPointers::BasePage & {
+    auto image_tables=[&] {
+        if (p.image_tables_ready) return;
+        constexpr unsigned batch=512;
+        for (std::uint32_t first=0;;first+=batch) {
+            const auto refs=find(image,cache,0,batch,first);
+            for (const auto &line:refs.lines) {
+                if (line.text!="address") continue;
+                if (const auto base=displaced_table(image,line.rva))
+                    p.image_tables.push_back({*base,line.rva,{}});
+            }
+            if (!refs.limited || first>UINT32_MAX-batch) break;
+        }
+        std::sort(p.image_tables.begin(),p.image_tables.end(),[](const auto &a,const auto &b) {
+            return a.base!=b.base ? a.base<b.base : a.site<b.site;
+        });
+        p.image_tables_ready=true;
+    };
+    auto references=[&](std::uint32_t base,std::uint32_t first) -> RelocatedPointers::BasePage & {
         if (p.bases.empty()) p.bases.resize(distance_limit);
         auto &page=p.bases[(base/8)%distance_limit];
         if (page.base!=base || page.skip!=first) {
@@ -392,45 +489,114 @@ void ReferenceIndex::string_table_uses(const Image &image,const std::filesystem:
             page.count=static_cast<unsigned>(refs.lines.size());
             page.more=refs.limited;
             page.partial=refs.partial_xref;
+            page.anchors.fill(std::nullopt);
             for (unsigned i=0;i<page.count;++i)
                 page.sites[i]=refs.lines[i].text=="address" ? refs.lines[i].rva : UINT32_MAX;
         }
         answer.partial_xref|=page.partial;
         return page;
     };
+    auto checked_read=[&](std::uint32_t site,std::uint32_t base,std::uint32_t slot,
+                          std::optional<RelocatedPointers::Anchor> &anchor,bool &bounded) -> std::optional<TableRead> {
+        using Anchor=RelocatedPointers::Anchor;
+        if (anchor && anchor->start==RelocatedPointers::missing) return {};
+        const auto piece=image.runtime_piece(site);
+        auto try_from=[&](std::uint32_t begin) -> std::optional<TableRead> {
+            if (begin>site || site-begin>96) return {};
+            const auto end=piece && begin>=piece->begin ? std::uint64_t(piece->end) :
+                std::uint64_t(begin)+image.inferred_length(begin,128);
+            return record_load(image,site,base,slot,begin,end,bounded);
+        };
+        if (anchor) return try_from(anchor->start);
+        auto begin=piece ? std::optional{piece->begin} : image.preceding_export(site);
+        if (!begin && image.pe.entry_rva && image.pe.entry_rva<=site) begin=image.pe.entry_rva;
+        if (begin) {
+            auto read=try_from(*begin);
+            if (bounded) { anchor=Anchor{*begin,!piece}; return read; }
+        }
+        // A leaf can have neither unwind data nor an export. A real incoming
+        // branch or call certifies its instruction boundary. Limit this lookup
+        // to a nearby unsigned guard; never decode backwards from arbitrary bytes.
+        if (!piece && (!base || guarded_lea(image,site))) {
+            for (unsigned offset=1;offset<=std::min(site,96u);++offset) {
+                const auto candidate=site-offset;
+                const auto refs=find(image,cache,candidate,8,0);
+                if (std::none_of(refs.lines.begin(),refs.lines.end(),[](const auto &line) {
+                    return line.text=="call" || line.text=="jump" || line.text=="branch" ||
+                           line.text=="indirect-call" || line.text=="indirect-jump";
+                })) continue;
+                auto read=try_from(candidate);
+                if (bounded) {
+                    const bool entry=std::any_of(refs.lines.begin(),refs.lines.end(),[](const auto &line) {
+                        return line.text=="call" || line.text=="indirect-call";
+                    });
+                    anchor=Anchor{candidate,entry};
+                    return read;
+                }
+            }
+        }
+        anchor=Anchor{RelocatedPointers::missing,false};
+        return {};
+    };
     auto visit = [&](unsigned group, std::uint32_t target, std::uint32_t slot) {
         const bool resumed=group==start.group && slot==start.slot && !start.pointer;
-        if (!resumed && !emit({group,slot},slot,[&]{return "pointer to string +0x"+hex_rva(target);})) return false;
+        if (!single_slot && !resumed && !emit({group,slot},slot,[&]{return "pointer to string +0x"+hex_rva(target);})) return false;
+        image_tables();
         bool dense=true;
         for (unsigned n=0;n<distance_limit && n<=slot/8;++n) {
             const auto base=slot-n*8;
             dense = dense && p.valid_slot(base);
             if (!dense && !image.readonly_section(base,slot-base+8)) break;
             if (resumed && n<start.distance) continue;
-            auto row=resumed && n==start.distance ? start.reference : 0u;
-            for (;;) {
+            const bool same=resumed && n==start.distance;
+            auto emit_read=[&](const TableRead &read,std::uint32_t row,bool relative,
+                               const std::optional<RelocatedPointers::Anchor> &anchor) {
+                if (anchor && anchor->entry) {
+                    auto remember=[&](std::uint32_t site) {
+                        const auto word=(std::uint64_t(site)<<32)|anchor->start;
+                        reader_entries_[site%reader_entries_.size()].store(word,std::memory_order_relaxed);
+                    };
+                    remember(read.site);
+                    if (read.second) remember(*read.second);
+                }
+                auto text=[&] {return "table +0x"+hex_rva(base)+" reads slot +0x"+hex_rva(slot)+
+                                      " if index="+std::to_string(read.index);};
+                Position pos{group,slot,n,row,false,0,relative};
+                if (!(same && row==start.reference && relative==start.image_relative && start.access) &&
+                    !emit(pos,read.site,text)) return false;
+                pos.access=1;
+                return !read.second || emit(pos,*read.second,text);
+            };
+            auto row=same ? start.reference : 0u;
+            while (!(same && start.image_relative)) {
                 constexpr auto count=RelocatedPointers::BasePage::capacity;
                 const auto first=row-row%count;
-                const auto &page=references(base,first);
+                auto &page=references(base,first);
                 for (unsigned i=row-first;i<page.count;++i) {
                     const auto site=page.sites[i];
                     if (site==UINT32_MAX) continue;
-                    bool outside=false;
-                    auto read=record_load(image,site,base,slot,outside);
-                    if (!read && dense && !outside) {
-                        if (const auto load=indexed_load(image,site,base)) read=std::pair{*load,n};
+                    bool bounded=false;
+                    auto read=checked_read(site,base,slot,page.anchors[i],bounded);
+                    if (!read && dense && !bounded && !guarded_lea(image,site)) {
+                        if (const auto load=indexed_load(image,site,base)) read=TableRead{*load,n,{}};
                     }
-                    if (read && !emit({group,slot,n,first+i,false},read->first,[&] {
-                            return "table +0x"+hex_rva(base)+" reads slot +0x"+hex_rva(slot)+
-                                   " if index="+std::to_string(read->second);
-                        })) return false;
+                    if (read && !emit_read(*read,first+i,false,page.anchors[i])) return false;
                 }
                 if (!page.more || first>UINT32_MAX-count) break;
                 row=first+count;
             }
+            auto it=std::lower_bound(p.image_tables.begin(),p.image_tables.end(),base,
+                                     [](const auto &item,auto key){return item.base<key;});
+            for (std::uint32_t i=0;it!=p.image_tables.end() && it->base==base;++it,++i) {
+                if (same && start.image_relative && i<start.reference) continue;
+                bool bounded=false;
+                if (auto read=checked_read(it->site,0,slot,it->anchor,bounded);
+                    read && !emit_read(*read,i,true,it->anchor)) return false;
+            }
         }
         return true;
     };
+    if (single_slot) { visit(0,0,hit); return; }
     for (unsigned group=start.group;group<(hit==owner ? 1u : 2u);++group) {
         const auto target=group ? owner : hit;
         const auto first=group==start.group ? start.slot : 0u;
@@ -442,5 +608,15 @@ void ReferenceIndex::string_table_uses(const Image &image,const std::filesystem:
                 if (!visit(group,target,*it)) return;
         }
     }
+}
+
+void ReferenceIndex::slot_uses(const Image &image,const std::filesystem::path &cache,std::uint32_t slot,
+                               std::uint32_t limit,std::uint32_t skip,NativeAnswer &answer) {
+    if (!image.xref_dirs.relocations.present || !image.readonly_section(slot,8)) return;
+    const auto bytes=image.at(slot);
+    if (bytes.size()<8 || !image.from_va(xref::load_word<std::uint64_t>(bytes.data()))) return;
+    if (skip && !find(image,cache,slot,1,0).lines.empty()) return;
+    if (!pointers_) pointers_.reset(new RelocatedPointers(image));
+    if (pointers_->valid_slot(slot)) string_table_uses(image,cache,slot,slot,limit,skip,answer,true);
 }
 } // namespace dfa::native

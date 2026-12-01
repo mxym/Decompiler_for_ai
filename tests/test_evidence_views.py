@@ -766,6 +766,42 @@ def check(exe, root):
     path.write_bytes(data)
     assert not query("--xref=str:0x411")["lines"]
 
+    # One populated slot in a sparse table. Constant image displacements and
+    # direct table bases occur in real leaf functions without unwind entries.
+    for relative in (False,True):
+        for maximum in (2,1):
+            data=image()
+            data[0x200:0x206]=bytes.fromhex("e8 1b 00 00 00 c3")
+            data[0x40f:0x416]=b"\x07world\0"
+            struct.pack_into("<Q",data,0x450,base+0x2010)
+            struct.pack_into("<II",data,0x98+112+5*8,0x20c0,12)
+            struct.pack_into("<IIHH",data,0x4c0,0x2000,12,0xa050,0)
+            code=bytearray.fromhex("0f b6 c1 83 f8")+bytes([maximum])
+            if relative: code+=bytes.fromhex("76 01 c3")
+            else: code+=bytes.fromhex("77 00")
+            guard_end=len(code)
+            code+=bytes.fromhex("48 8d 0d")+struct.pack("<i",(0 if relative else 0x2040)-(0x1020+len(code)+7))
+            first_read=0x1020+len(code)
+            suffix=struct.pack("<I",0x2040) if relative else b""
+            code+=bytes([0x48,0x83,0xbc if relative else 0x3c,0xc1])+suffix+b"\x00"
+            code+=bytes([0x74,4+len(suffix)])
+            second_read=0x1020+len(code)
+            code+=bytes([0x48,0x8b,0x84 if relative else 0x04,0xc1])+suffix
+            if not relative: code[guard_end-1]=len(code)-guard_end
+            code+=b"\xc3"
+            data[0x220:0x220+len(code)]=code
+            path.write_bytes(data)
+            _,refs,slot_page=session("search world\nxref @1 1\nxref @1 1\n")
+            assert refs["lines"][0]["rva"]==0x2050,refs
+            if maximum==2:
+                assert [x["rva"] for x in slot_page["lines"]]==[first_read],slot_page
+                next_page=query("--xref=2050","--native-limit=1","--native-skip=1")
+                assert next_page["lines"][0]["rva"]==second_read and not next_page["limited"],next_page
+                roots=session("xref 2050 2\nguards @2 4\n")
+                assert "entry unavailable" not in roots[1]["scope"] and roots[1]["lines"],roots
+            else: assert not slot_page["lines"],slot_page
+            assert not query("--xref=off:450")["lines"]
+
     # References to a table include ordinary memory reads before the readers
     # we want. Cross both a result page and an internal xref page.
     other=bytes.fromhex("48 8b 15 00 00 00 00 c3")

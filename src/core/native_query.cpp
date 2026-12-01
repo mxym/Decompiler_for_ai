@@ -289,6 +289,8 @@ NativeAnswer reference_query(const native::Image &image, native::ReferenceIndex 
     const bool describe_memory=request.describe_memory;
     if (string_hit) return index.string_uses(image,cache,*rva,wide,limit,skip);
     auto result = index.find(image, cache, *rva, limit, skip);
+    if (result.lines.empty() && result.error.empty() && !address.starts_with("off:"))
+        index.slot_uses(image,cache,*rva,limit,skip,result);
     if (std::any_of(result.lines.begin(),result.lines.end(),[](const auto &l){ return l.text == "memory"; }) &&
         (describe_memory || !image.import_slot_name(*rva).empty())) {
         ZydisDecodedInstruction ins;
@@ -312,6 +314,7 @@ struct FunctionLocations {
     std::optional<native::FlowSession> &session;
     GpuMode gpu;
     const std::list<native::RecentFunction> *recent = nullptr;
+    const native::ReferenceIndex *index = nullptr;
 
     native::InstructionPosition position(native::FlowRange range,std::uint32_t at) const {
         using Position=native::InstructionPosition;
@@ -338,6 +341,9 @@ struct FunctionLocations {
         answer.scope+="partial: starting instruction boundary unverified";
     }
     std::optional<std::uint32_t> candidate(std::uint32_t at) const {
+        if (index) {
+            if (const auto root=index->reader_entry(at)) return root;
+        }
         if (auto named=image.preceding_export(at)) return named;
         const auto start=image.pe.entry_rva;
         if (!start || at<start || at-start>=65536) return {};
@@ -385,7 +391,7 @@ NativeAnswer query_image(const native::Image &image, const std::filesystem::path
                          std::string_view location, std::uint32_t limit, std::string_view from, std::uint32_t skip,
                          std::list<native::RecentFunction> *recent,
                          std::optional<native::FlowSession> &flow, GpuMode gpu,
-                         std::uint32_t &handler,native::ExceptionCache &exceptions) {
+                         std::uint32_t &handler,native::ExceptionCache &exceptions,const native::ReferenceIndex &index) {
     NativeAnswer answer;
     if (mode == NativeMode::LinearAssembly) return linear_assembly(image, location, limit);
     std::string_view address = location, reg;
@@ -404,7 +410,7 @@ NativeAnswer query_image(const native::Image &image, const std::filesystem::path
     }
     const auto rva=image.resolve(address);
     if (!rva) return selection_error("invalid or unmapped address (entry, hex RVA, va:HEX or off:HEX)");
-    FunctionLocations locations{image,flow,gpu,recent};
+    FunctionLocations locations{image,flow,gpu,recent,&index};
     if (mode==NativeMode::Handlers) {
         if (image.at(*rva,true).empty()) return selection_error("address has no executable file bytes");
         if (auto fn=image.runtime_piece(*rva)) return exceptions.get(image,*fn).page(limit,skip);
@@ -413,7 +419,8 @@ NativeAnswer query_image(const native::Image &image, const std::filesystem::path
     }
     if (mode == NativeMode::Branch || mode == NativeMode::Origin) {
         const auto containing = image.function_home(*rva,&handler);
-        const auto named=containing ? std::nullopt : image.preceding_export(*rva);
+        const auto reader=containing ? std::nullopt : index.reader_entry(*rva);
+        const auto named=containing || reader ? reader : image.preceding_export(*rva);
         auto start = containing ? containing->first : named.value_or(*rva);
         bool verified=true;
         if (!from.empty()) {
@@ -448,7 +455,7 @@ NativeAnswer query_image(const native::Image &image, const std::filesystem::path
             }
             if (named && from.empty() && result.error.empty()) {
                 if (!result.scope.empty()) result.scope+="; ";
-                result.scope+="inferred entry from export +0x"+native::hex_rva(*named);
+                result.scope+=(reader ? "reader entry +0x" : "inferred entry from export +0x")+native::hex_rva(*named);
             }
             locations.qualify(result,verified);
             return result;
@@ -639,7 +646,7 @@ NativeAnswer visit_native_session(const std::filesystem::path &path, std::option
                     return native::FlowRange{owner->entry,owner->entry_end};
                 }
                 if (request.mode==NativeMode::FunctionAssembly)
-                    return FunctionLocations{image,flow,gpu}.select(*at,owner);
+                    return FunctionLocations{image,flow,gpu,&recent,&index}.select(*at,owner);
                 return native::FlowRange{*at, {}};
             };
             if (request.mode == NativeMode::FunctionAssembly && request.location.find(',') != std::string_view::npos) {
@@ -679,7 +686,7 @@ NativeAnswer visit_native_session(const std::filesystem::path &path, std::option
                 }
                 if (!request.from.empty()) {
                     const auto at = *image.resolve(request.from);
-                    FunctionLocations locations{image,flow,gpu,&recent};
+                    FunctionLocations locations{image,flow,gpu,&recent,&index};
                     const auto anchor=range->end ? std::optional{range->start} : locations.candidate(at);
                     verified=anchor==at;
                     if (anchor && at!=*anchor) {
@@ -697,7 +704,8 @@ NativeAnswer visit_native_session(const std::filesystem::path &path, std::option
                     range->start = at;
                     if (const auto piece=image.function_range(at)) range->end=piece->second;
                 } else if (!range->end) {
-                    if (const auto named=image.preceding_export(*target)) range->start=*named;
+                    if (const auto reader=index.reader_entry(*target)) range->start=*reader;
+                    else if (const auto named=image.preceding_export(*target)) range->start=*named;
                     else if (image.pe.entry_rva && image.pe.entry_rva<=*target && *target-image.pe.entry_rva<65536 &&
                              !image.at(image.pe.entry_rva,true).empty()) range->start=image.pe.entry_rva;
                     else {
@@ -730,7 +738,7 @@ NativeAnswer visit_native_session(const std::filesystem::path &path, std::option
             const bool evidence=request.mode==NativeMode::Branch || request.mode==NativeMode::Origin;
             std::uint32_t handler=0;
             auto result = query_image(image, selected, request.mode, request.location, evidence ? UINT32_MAX : request.limit,
-                                      request.from,request.skip,mode==NativeMode::Session ? &recent : nullptr,flow,gpu,handler,exceptions);
+                                      request.from,request.skip,mode==NativeMode::Session ? &recent : nullptr,flow,gpu,handler,exceptions,index);
             if (evidence) {
                 const auto total=result.lines.size();
                 const auto first=std::min<std::size_t>(request.skip,total);
