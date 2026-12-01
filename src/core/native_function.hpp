@@ -92,6 +92,7 @@ struct RecentFunction {
     std::optional<FunctionCode> code;
     std::vector<decltype(FunctionCode::ops)::const_iterator> assembly_checkpoints;
     std::uint32_t entry = 0;
+    std::optional<FlowRange> verified_owner;
     std::optional<std::string> leaf;
     FloatResult float_result;
     bool checked_leaf = false;
@@ -103,6 +104,7 @@ struct RecentFunction {
         // Reuse these fixed-size nodes on the next function in this session slot.
         code.emplace(&pool);
         entry = start;
+        verified_owner.reset();
         checked_leaf = false;
         float_result = {};
         leaf.reset();

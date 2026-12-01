@@ -1217,12 +1217,39 @@ InstructionPosition FlowSession::position(FlowRange range,std::uint32_t address)
     const auto &ops=code.ops;
     const auto absent=code.partial.empty() ? InstructionPosition::Unreached : InstructionPosition::Unknown;
     const auto it=std::upper_bound(ops.begin(),ops.end(),address,[](auto ip,const auto &op){return ip<op.ip;});
-    if (it==ops.begin()) return absent;
-    const auto &op=it[-1];
-    const auto delta=address-op.ip;
-    if (!delta) return InstructionPosition::Start;
-    if (delta<op.length) return InstructionPosition::Interior;
-    if (delta==op.length && !op.stops()) return InstructionPosition::Fallthrough;
+    if (it!=ops.begin()) {
+        const auto &op=it[-1];
+        const auto delta=address-op.ip;
+        if (!delta) return InstructionPosition::Start;
+        if (delta<op.length) return InstructionPosition::Interior;
+        if (delta==op.length && !op.stops()) return InstructionPosition::Fallthrough;
+    }
+    // The saved continuation is a reachable edge. A near-tail lookup can
+    // establish alignment from it without expanding the whole function.
+    if (!code.resume || address<*code.resume || address-*code.resume>65536 ||
+        (it!=ops.begin() && it[-1].ip>=*code.resume)) return absent;
+    auto ip=*code.resume;
+    const auto &image=state->image;
+    const auto bytes=extent(image,range,16u<<20);
+    FunctionRegions regions{image,{range.start,range.start+static_cast<std::uint32_t>(bytes.size())},range.end.has_value()};
+    const auto span=regions.locate(ip);
+    if (address>=span.second) return absent;
+    auto tail=image.at(ip,true);
+    tail=tail.first(std::min<std::size_t>(tail.size(),span.second-ip));
+    const auto required=std::min(tail.size(),std::size_t(address-ip)+15);
+    if (!image.contiguous_code(ip,required)) return absent;
+    const auto next_known=it==ops.end() ? UINT32_MAX : it->ip;
+    NoReturnCalls exit_calls(image);
+    while (ip<=address && !tail.empty()) {
+        if (ip==address) return InstructionPosition::Start;
+        const auto op=decode(image,ip,tail,-1);
+        if (!op.length || next_known-ip<op.length) break;
+        if (address-ip<op.length) return InstructionPosition::Interior;
+        if (op.stops() || op.interrupt || (op.flow==Flow::Call &&
+            exit_calls.stops(ip,op.target==missing ? std::nullopt : std::optional{op.target}))) break;
+        tail=tail.subspan(op.length);
+        ip+=op.length;
+    }
     return absent;
 }
 

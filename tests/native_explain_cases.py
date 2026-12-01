@@ -150,13 +150,26 @@ def check_explain_cases(exe, directory, program):
 
     # At the full-graph limit, keep a usable instruction address in the JSON.
     budget = 1 << 20
-    image, (start,) = program([bytes.fromhex("89 11")*budget + bytes.fromhex("48 89 d0 c3")])
+    # A REX prefix changes which pointer the store uses. Reading its second
+    # byte as an opcode also decodes cleanly, with a different destination.
+    tail_code=bytes.fromhex("41 89 00")*10 + b"\xc3"
+    image, (start,) = program([bytes.fromhex("89 11")*budget + tail_code + bytes.fromhex("41 89 01 90 c3")])
     path.write_bytes(image)
     for mode in ("explain","decompile"):
         tail = start + budget*2
         first,last = session([f"{mode} {start:x} 1", f"{mode} {start:x} 3 0 {tail:x}"])
         assert "1048576" in first["scope"] and int(first["resume_from"],16)==tail and first["limited"]
         assert last["lines"][0]["rva"]==tail and "fragment" in last["scope"] and "resume_from" not in last
+        where=tail+15
+        bad,valid,again=session([f"{mode} {start:x} 2 0 {where+1:x}",f"{mode} {start:x} 2 0 {where:x}",
+                                 f"{mode} {start:x} 2 0 {where+1:x}"])
+        assert all("inside a decoded instruction" in x.get("error","") for x in (bad,again)),(bad,again)
+        assert "r8" in content(valid) and "unverified" not in valid["scope"],valid
+        # No path continues across RET. Neither decoding order nor repeating
+        # a guess makes either of these conflicting interpretations verified.
+        gap=tail+len(tail_code)
+        guesses=session([f"{mode} {start:x} 2 0 {x:x}" for x in (gap+1,gap,gap+1)])
+        assert all("starting instruction boundary unverified" in x.get("scope","") for x in guesses),guesses
 
     # A higher-priority executable mapping starts inside this function.
     # Decoding directly from the entry's span would silently read the NOPs.
