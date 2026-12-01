@@ -295,6 +295,24 @@ def check(exe, mode, tmp):
     rows, _ = run(raw, "search " + needle + "\nsearch-next\n", "--search-ignore-case")
     assert rows == [{"hits": [{"offset": at, "encoding": "ascii"}], "limited": True},
                     {"hits": [], "limited": False}]
+    # Many terms have the same prefix and differ only after both encodings'
+    # prefix windows. One-byte queries share a start with a longer match and
+    # can still match the very last byte.
+    words=[f"archive record identifier {i:04d} complete" for i in range(24)]
+    selected=words[17]
+    mixed=bytearray(b"." * ((1<<20)+1024))
+    narrow=selected.upper().encode()
+    wide=selected.upper().encode("utf-16le")
+    mixed[40:40+len(narrow)]=narrow
+    at=(1<<20)-13
+    mixed[at:at+len(wide)]=wide
+    mixed[-1]=ord("~")
+    raw.write_bytes(mixed)
+    flags=["--search="+w for w in [*words,"A","~"]]
+    proc=subprocess.check_output([exe,raw,*flags,"--search-ignore-case","--json","--gpu="+mode],timeout=60)
+    rows=[(r["offset"],r["needle"],r["encoding"]) for r in map(json.loads,proc.splitlines())]
+    assert [r for r in rows if r[1]!="A"]==[(40,selected,"ascii"),(at,selected,"utf16le"),(len(mixed)-1,"~","ascii")],rows
+    assert [r[1:] for r in rows if r[0]==at]==[(selected,"utf16le"),("A","ascii"),("A","utf16le")],rows
     raw.write_bytes(b"a" * 20000)
     dense, _ = run(raw, "search a\nsearch-next\n", "--native-limit=4096")
     assert [hit["offset"] for page in dense for hit in page["hits"]] == list(

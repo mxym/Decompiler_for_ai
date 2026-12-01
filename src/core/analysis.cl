@@ -58,18 +58,9 @@ __kernel void search_tile(__global const uchar *data, uint first, uint end, uint
 }
 
 inline uint folded_key(uchar c, uint fold) { return fold && c >= 'A' && c <= 'Z' ? c + 32u : c; }
-// Each candidate start probes one common prefix bucket for every requested
-// encoding, then checks only the terms in that bucket against their exact bytes.
-__kernel void search_many(__global const uchar *data, uint first, uint available, uint two, uint fold,
-                          __global const uint *buckets, __global const uint *ids, __global const uint4 *terms,
-                          __global const ushort *words, __global uint *out, uint capacity) {
-    uint pos = first + (uint)get_global_id(0);
-    if (two && available - pos < 2)
-        return;
-    uint key = folded_key(data[pos], fold);
-    if (two)
-        key = key * 256 + folded_key(data[pos + 1], fold);
-    for (uint i = buckets[key]; i < buckets[key + 1]; ++i) {
+inline void match_range(__global const uchar *data,uint pos,uint available,uint2 range,__global const uint *ids,
+                        __global const uint4 *terms,__global const ushort *words,__global uint *out,uint capacity) {
+    for (uint i=range.x;i<range.y;++i) {
         uint id = ids[i];
         uint4 term = terms[id];
         if (term.y <= available - pos && word_byte_matches(data[pos + term.z], words[term.x + term.z]) &&
@@ -83,6 +74,28 @@ __kernel void search_many(__global const uchar *data, uint first, uint available
             }
         }
     }
+}
+
+__kernel void search_many(__global const uchar *data,uint available,uint prefix,uint flags,
+                          __global const uint *buckets,__global const uint4 *groups,__global const uint2 *ranges,
+                          __global const uint *ids,__global const uint4 *terms,__global const ushort *words,
+                          __global uint *out,uint capacity) {
+    const uint pos=(uint)get_global_id(0), left=available-pos, fold=flags&1;
+    if (flags&2)
+        match_range(data,pos,available,ranges[folded_key(data[pos],fold)],ids,terms,words,out,capacity);
+    if (left<prefix) return;
+    const uint key=folded_key(data[pos+prefix-2],fold)*256+folded_key(data[pos+prefix-1],fold);
+    const uint bucket=buckets[key];
+    if (!bucket) return;
+    const uint4 g=groups[bucket];
+    uint2 r=g.xy;
+    if (g.z!=0xffffffffu) {
+        if (max(g.z,g.w)>=left) return;
+        const uint a=folded_key(data[pos+g.z],fold);
+        const uint hash=g.z==g.w ? a : (31*a+folded_key(data[pos+g.w],fold))&255;
+        r=ranges[g.x+hash];
+    }
+    match_range(data,pos,available,r,ids,terms,words,out,capacity);
 }
 
 // Opcode tables come from the same CPU fast decoder. Zero means defer to Zydis.

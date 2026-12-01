@@ -1,13 +1,13 @@
 #pragma once
 #include "gpu_device.hpp"
-#include "search_pattern.hpp"
+#include "search_many.hpp"
 #include <stdexcept>
 
 namespace dfa::search_detail {
 class GpuPatterns {
     gpu::Device &device;
-    gpu::Buffer buckets, ids, terms, words, input, output;
-    cl_uint two, fold;
+    gpu::Buffer buckets, groups, ranges, ids, terms, words, input, output;
+    cl_uint prefix=0, flags=0;
     cl_uint short_lengths[2]{};
     cl_uint short_anchors[2]{};
     std::vector<cl_uint> packed_hits;
@@ -19,9 +19,8 @@ class GpuPatterns {
 
 public:
     using Hit = std::array<cl_uint, 2>;
-    GpuPatterns(gpu::Device &d, const std::vector<const Pattern *> &patterns, bool ignore_case)
-        : device(d), two(std::all_of(patterns.begin(), patterns.end(), [](auto p) { return p->size() >= 2; })),
-          fold(ignore_case) {
+    GpuPatterns(gpu::Device &d, const std::vector<const Pattern *> &patterns, bool ignore_case,const ManyPatterns *many)
+        : device(d), flags(ignore_case) {
         std::vector<cl_ushort> encoded;
         if (patterns.size() <= 2) {
             for (std::size_t i = 0; i < patterns.size(); ++i) {
@@ -36,26 +35,18 @@ public:
                 throw std::runtime_error("could not upload GPU search patterns");
             return;
         }
-        std::vector<cl_uint> offsets((two ? 65536 : 256) + 1), sorted(patterns.size());
+        prefix=many->prefix;
+        if (many->singles) flags|=2;
         std::vector<std::array<cl_uint, 4>> metadata;
-        auto key = [&](const Pattern &p) {
-            auto k = p.keys();
-            return two ? unsigned(k[0]) * 256 + k[1] : unsigned(k[0]);
-        };
         for (auto *pattern : patterns) {
             if (pattern->size() > UINT32_MAX || encoded.size() > UINT32_MAX - pattern->size())
                 throw std::length_error("GPU pattern table exceeds 32 bits");
             metadata.push_back({static_cast<cl_uint>(encoded.size()), static_cast<cl_uint>(pattern->size()),
                                 static_cast<cl_uint>(pattern->anchor_offset()), 0});
             pattern->append_gpu_word(encoded);
-            ++offsets[key(*pattern) + 1];
         }
-        for (std::size_t i = 1; i < offsets.size(); ++i)
-            offsets[i] += offsets[i - 1];
-        auto cursor = offsets;
-        for (cl_uint i = 0; i < patterns.size(); ++i)
-            sorted[cursor[key(*patterns[i])]++] = i;
-        if (!upload(buckets, offsets) || !upload(ids, sorted) || !upload(terms, metadata) || !upload(words, encoded) ||
+        if (!upload(buckets,many->primary) || !upload(groups,many->groups) || !upload(ranges,many->ranges) ||
+            !upload(ids,many->ids) || !upload(terms,metadata) || !upload(words,encoded) ||
             !device.reserve(output, (2 * capacity + 1) * sizeof(cl_uint), CL_MEM_READ_WRITE))
             throw std::runtime_error("could not upload GPU search patterns");
     }
@@ -76,8 +67,8 @@ public:
             device.run(gpu::Task::Search, (end + 15) / 16, input.value, 0u, static_cast<cl_uint>(end), size,
                        words.value, short_lengths[0], short_lengths[1], short_anchors[0], short_anchors[1],
                        output.value, capacity) :
-            device.run(gpu::Task::Many, end, input.value, 0u, size, two, fold, buckets.value, ids.value,
-                       terms.value, words.value, output.value, capacity);
+            device.run(gpu::Task::Many,end,input.value,size,prefix,flags,buckets.value,groups.value,ranges.value,
+                       ids.value,terms.value,words.value,output.value,capacity);
         // Fetch the count and the first hits together. Most matching windows
         // need just one device-to-host synchronization.
         constexpr std::size_t first_hits = 8;

@@ -14,7 +14,6 @@
 #include <fstream>
 #include <limits>
 #include <optional>
-#include <unordered_map>
 #include <unordered_set>
 #include <span>
 #include <string_view>
@@ -243,11 +242,17 @@ class SearchPlan {
     std::size_t max_size = 0, prefix = 0;
     bool matches_zeroes = false;
     std::vector<std::uint8_t> shift;
-    std::unordered_map<unsigned, std::vector<std::size_t>> buckets;
+    std::optional<search_detail::ManyPatterns> many;
 #if defined(DFA_SEARCH_TARGET_AVX2)
     std::optional<search_detail::GramFilter> filter;
 #endif
     bool ignore_case;
+    std::vector<const search_detail::Pattern *> patterns() const {
+        std::vector<const search_detail::Pattern *> result;
+        result.reserve(terms.size());
+        for (const auto &term:terms) result.push_back(&term.pattern);
+        return result;
+    }
     explicit SearchPlan(const SearchOptions &o) : ignore_case(o.ignore_case) {
         std::unordered_set<std::string_view> seen;
         auto add = [&](std::string_view word) {
@@ -268,37 +273,45 @@ class SearchPlan {
             add(text);
         if (terms.size() < 16)
             return;
-        prefix = 16;
-        for (const auto &t : terms)
-            prefix = std::min(prefix, t.pattern.size());
-        if (prefix < 2)
-            return;
+        many.emplace(patterns());
+        prefix=many->prefix;
         shift.assign(65536, static_cast<std::uint8_t>(prefix - 1));
         // Wu-Manber two-byte shifts. A zero shift selects terms sharing this
         // prefix suffix; only those need a full, encoding-aware comparison.
-        for (std::size_t id = 0; id < terms.size(); ++id) {
-            auto bytes = terms[id].pattern.keys();
+        for (const auto &term:terms) {
+            auto bytes = term.pattern.keys();
+            if (bytes.size()==1) {
+                std::fill_n(shift.begin()+unsigned(bytes[0])*256,256,0);
+                continue;
+            }
             for (std::size_t j = 1; j < prefix; ++j) {
                 const auto gram = (unsigned(bytes[j - 1]) << 8) | bytes[j];
                 shift[gram] = std::min(shift[gram], static_cast<std::uint8_t>(prefix - 1 - j));
-                if (j == prefix - 1)
-                    buckets[gram].push_back(id);
             }
         }
 #if defined(DFA_SEARCH_TARGET_AVX2)
-        if (search_detail::has_search_avx2() && buckets.size() <= 32) {
+        if (search_detail::has_search_avx2() && many->groups.size() <= 33) {
             filter.emplace();
             unsigned index = 0;
-            for (const auto &entry : buckets) {
-                const auto bit = static_cast<std::uint8_t>(1u << (index++ % 8));
-                auto mark = [&](unsigned byte, auto &low, auto &high) {
-                    low[byte & 15] |= bit;
-                    high[byte >> 4] |= bit;
-                    if (ignore_case && byte >= 'a' && byte <= 'z')
-                        high[(byte - 32) >> 4] |= bit;
-                };
-                mark(entry.first >> 8, filter->a_low, filter->a_high);
-                mark(entry.first & 255, filter->b_low, filter->b_high);
+            auto mark = [&](unsigned byte, auto &low, auto &high,unsigned bit) {
+                low[byte & 15] |= bit;
+                high[byte >> 4] |= bit;
+                if (ignore_case && byte >= 'a' && byte <= 'z')
+                    high[(byte - 32) >> 4] |= bit;
+            };
+            for (unsigned gram=0;gram<many->primary.size();++gram) {
+                if (!many->primary[gram]) continue;
+                const auto bit=1u<<(index++ % (many->singles ? 7 : 8));
+                mark(gram>>8,filter->a_low,filter->a_high,bit);
+                mark(gram&255,filter->b_low,filter->b_high,bit);
+            }
+            if (many->singles) {
+                for (unsigned byte=0;byte<256;++byte) {
+                    const auto range=many->ranges[byte];
+                    if (range.begin!=range.end) mark(byte,filter->a_low,filter->a_high,128);
+                }
+                for (auto &x:filter->b_low) x|=128;
+                for (auto &x:filter->b_high) x|=128;
             }
         }
 #endif
@@ -382,13 +395,19 @@ struct FileSearch {
                                               }))
                     return;
             } else if (!plan.shift.empty()) {
-                if (bytes.size() - begin < plan.prefix)
-                    break;
-                const auto last = std::min(stop, bytes.size() - plan.prefix + 1);
-                const auto *tails = bytes.data() + plan.prefix - 2;
+                const auto &many=*plan.many;
+                const auto last=std::min(stop,bytes.size()>=plan.prefix ? bytes.size()-plan.prefix+1 : 0);
+                const auto *tails=bytes.data()+std::min(bytes.size(),plan.prefix-2);
                 auto gram_at = [&](std::size_t pos) { return (plan.key(tails[pos]) << 8) | plan.key(tails[pos + 1]); };
                 auto verify = [&](std::size_t pos, unsigned gram) {
-                    for (auto k : plan.buckets.at(gram)) {
+                    auto longs=many.list(many.candidates(gram,bytes.data()+pos,bytes.size()-pos,
+                                                        [&](auto c){return plan.key(c);}));
+                    auto shorts=many.singles ? many.list(many.ranges[gram>>8]) : decltype(longs){};
+                    // Preserve input keyword order when several lengths match at the same start.
+                    while (!longs.empty() || !shorts.empty()) {
+                        auto &take=shorts.empty() || (!longs.empty() && longs.front()<shorts.front()) ? longs : shorts;
+                        const auto k=take.front();
+                        take=take.subspan(1);
                         const auto &pattern = plan.terms[k].pattern;
                         if (base + pos >= next[k] && pattern.size() <= bytes.size() - pos &&
                             pattern.matches(bytes.data() + pos)) {
@@ -401,7 +420,7 @@ struct FileSearch {
                 };
                 auto pos = begin;
 #if defined(DFA_SEARCH_TARGET_AVX2)
-                if (plan.filter) {
+                if (plan.filter && pos<last) {
                     while (auto mask = search_detail::avx2_gram_candidates(tails, pos, last, *plan.filter)) {
                         if (std::popcount(mask) >= 8)
                             break; // Dense candidates favor the scalar shift table for this block.
@@ -426,6 +445,8 @@ struct FileSearch {
                         ++pos;
                     }
                 }
+                if (many.singles && stop==bytes.size() && begin<stop && last<stop &&
+                    verify(stop-1,plan.key(bytes.back())<<8)) return;
             } else {
                 pending.clear();
                 auto find_next = [&](std::size_t k,std::size_t from) {
@@ -547,10 +568,9 @@ struct FileSearch {
                 const bool full_search = plan.terms.size() > 2 || options.build_index || !options.max_matches;
                 const bool bulk = plan.cpu_starts >= (full_search ? cpu_window_size : wave);
                 if (auto *d = gpu::Device::poll(options.gpu, bulk)) {
-                    std::vector<const search_detail::Pattern *> terms;
-                    for (const auto &term : plan.terms)
-                        terms.push_back(&term.pattern);
-                    plan.gpu_patterns.emplace(*d, terms, options.ignore_case);
+                    auto terms=plan.patterns();
+                    if (terms.size()>2 && !plan.many) plan.many.emplace(terms);
+                    plan.gpu_patterns.emplace(*d,terms,options.ignore_case,plan.many ? &*plan.many : nullptr);
                 } else {
                     plan.cpu_starts += std::min(end - begin, wave - plan.cpu_starts);
                     cpu_window(bytes, base, begin, end);
