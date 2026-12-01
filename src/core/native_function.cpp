@@ -484,6 +484,13 @@ std::string statement(const Image &image, std::uint32_t ip, const FunctionOp &op
         return compact ? "ret" : "ret();";
     if (ins.meta.category == ZYDIS_CATEGORY_COND_BR)
         return std::string("if (") + flags_test(m) + ") " + transfer(op, compact);
+    if ((m==ZYDIS_MNEMONIC_CALL || (m==ZYDIS_MNEMONIC_JMP && !op.destination)) && op.direct) {
+        const auto name=image.export_label(*op.direct);
+        if (!name.empty()) {
+            if (compact) return std::string(m==ZYDIS_MNEMONIC_CALL ? "call " : "jmp ")+name;
+            return std::string(m==ZYDIS_MNEMONIC_CALL ? "call(" : "jump_to(")+name+");";
+        }
+    }
     if (m == ZYDIS_MNEMONIC_JMP && op.direct)
         return transfer(op, compact);
     if (m == ZYDIS_MNEMONIC_CALL && op.direct)
@@ -739,8 +746,13 @@ std::string instruction_text(const ZydisFormatter &fmt, const Image &image, std:
                              bool compact = false) {
     constexpr auto hints = ZYDIS_ATTRIB_HAS_BND | ZYDIS_ATTRIB_HAS_NOTRACK |
                            ZYDIS_ATTRIB_HAS_BRANCH_TAKEN | ZYDIS_ATTRIB_HAS_BRANCH_NOT_TAKEN;
-    if (op.direct && op.ins.operand_count_visible == 1 && op.ins.raw.imm[0].is_relative && !(op.ins.attributes & hints))
+    if (op.direct && op.ins.operand_count_visible == 1 && op.ins.raw.imm[0].is_relative && !(op.ins.attributes & hints)) {
+        if (compact && (op.ins.mnemonic==ZYDIS_MNEMONIC_CALL || (op.ins.mnemonic==ZYDIS_MNEMONIC_JMP && !op.destination))) {
+            const auto name=image.export_label(*op.direct);
+            if (!name.empty()) return std::string(ZydisMnemonicGetString(op.ins.mnemonic))+" "+name;
+        }
         return std::string(ZydisMnemonicGetString(op.ins.mnemonic)) + " +0x" + hex_rva(*op.direct);
+    }
     return assembly_text(compact ? explain_formatter(op.ins) : fmt, image, ip, op);
 }
 

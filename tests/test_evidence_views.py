@@ -227,6 +227,26 @@ def check(exe, root):
         raw_branch,=session("branch 1030"+explicit+"\n")
         assert [l["rva"] for l in raw_branch["lines"]]==[0x1030] and "not reached" in raw_branch["scope"]
 
+    # Named calls can be followed in the same session. Ambiguous aliases
+    # and forwarders keep their numeric destinations.
+    linked=bytearray(bss)
+    linked[0x200:0x206]=bytes.fromhex("e8 1b 00 00 00 c3")
+    for spelling,label in ((b"count","count"),(b"face","export:face")):
+        linked[0x470:0x476]=spelling.ljust(6,b"\0")
+        path.write_bytes(linked)
+        view,raw,target,source=session(f"explain 0x1000\nfunction-asm 0x1000\nasm {label} 1\norigin 0x1005,eax 8 0 0x1000\n")
+        assert "call "+label in str(view["lines"]) and "call +0x1020" in str(raw["lines"])
+        assert target["lines"][0]["rva"]==0x1020 and "call "+label+" (Win64 return register)" in str(source)
+    aliases=bytearray(linked)
+    struct.pack_into("<IIIIII",aliases,0x430,1,1,2,0x2060,0x2080,0x2090)
+    struct.pack_into("<II",aliases,0x480,0x2070,0x2078)
+    aliases[0x478:0x47e]=b"other\0"
+    path.write_bytes(aliases)
+    assert "call +0x1020" in str(query("--explain=1000")["lines"])
+    struct.pack_into("<I",linked,0x460,0x2030)
+    path.write_bytes(linked)
+    assert "call +0x1020" in str(query("--explain=1000")["lines"])
+
     # A repeated zero-extension is the same checked value. Hundreds of cases
     # and a spill between ADD and JMP must survive both assembly pages.
     count, cases, table, helper = 381, 0x100, 0x14000, 0x12000
@@ -363,6 +383,57 @@ def check(exe, root):
     assert "if true: entry r8d (Win64 arg3)" in str(origin) and "unresolved" in origin["scope"]
     path.write_bytes(program([bytes.fromhex("85 c9 66 0f 44 d0 c3")])[0])
     assert "unresolved" in query("--origin=1006,edx")["scope"]
+
+    def at_return(code,reg="rax"):
+        body=bytes.fromhex(code+" c3")
+        path.write_bytes(program([body])[0])
+        return query(f"--origin={0x1000+len(body)-1:x},{reg}")
+
+    copied=at_return("89 d0 89 c1","rcx")
+    assert "entry edx (Win64 arg2)" in str(copied) and len(copied["lines"])==2,copied
+    pointer=at_return("48 89 4c 24 08 48 83 ec 18 48 8b 44 24 20 48 89 04 24 48 8b 04 24 8b 40 04 48 83 c4 18","eax")
+    assert "base: mov rax" in str(pointer) and str(pointer).count("stack store:")==2 and "Win64 arg1" in str(pointer),pointer
+    fp=at_return("55 48 89 e5 48 89 4d 10 8b 45 10 5d","eax")
+    assert "stack store: mov" in str(fp) and "entry ecx (Win64 arg1)" in str(fp),fp
+    args=at_return("48 8b 4c 24 30 48 8b 44 24 28 48 8d 04 41")
+    assert "base: mov rcx" in str(args) and "arg6 slot" in str(args) and "index: mov rax" in str(args) and "arg5 slot" in str(args),args
+    indexed=at_return("b8 0c 00 00 00 41 b8 08 00 00 00 85 d2 41 0f 44 c0 8b 04 01","eax")
+    assert "base: entry rcx (Win64 arg1)" in str(indexed) and "if true:" in str(indexed) and "if false:" in str(indexed),indexed
+    assert "zero-extended bits" in str(at_return("66 89 54 24 08 0f b6 44 24 08","ah"))
+    for obstruction in ("c6 44 24 09 00","89 02","ff d0","0f ab 4c 24 10","48 83 e4 f0"):
+        blocked=at_return("48 89 4c 24 08 "+obstruction+" 48 8b 44 24 08")
+        assert "Win64 arg" not in str(blocked) and "stack store:" not in str(blocked),blocked
+    untouched=at_return("48 8b 44 24 08")
+    assert "arg1" not in str(untouched) and "unresolved" in untouched["scope"],untouched
+    segment=at_return("65 48 8b 41 08")
+    assert "Win64 arg" not in str(segment),segment
+    diamond="85 d2 74 09 8b 41 0c 89 44 24 08 eb 07 8b 41 08 89 44 24 08 8b 44 24 08"
+    joined=at_return(diamond,"eax")
+    assert "stack definitions at control-flow join" in joined["scope"] and str(joined).count("stack store:")==2,joined
+    assert "[rcx+0x0C]" in str(joined) and "[rcx+0x08]" in str(joined) and "Win64 arg1" in str(joined),joined
+    partial=at_return(diamond.replace("89 44 24 08 eb","88 44 24 08 eb"),"eax")
+    assert "additional sources unresolved" in partial["scope"] and str(partial).count("stack store:")==1,partial
+    # CALL +0 pushes a real return address and falls through with RSP reduced.
+    path.write_bytes(program([bytes.fromhex("55 48 83 ec 30 48 89 e5 e8 00 00 00 00 48 89 55 20 48 89 4c 24 20 48 8b 45 20 48 83 c4 38 5d c3")])[0])
+    capture=query("--origin=101a,rax")
+    assert [l["rva"] for l in capture["lines"]]==[0x1016,0x100d] and "Win64 arg2" in str(capture),capture
+    path.write_bytes(program([bytes.fromhex("4c 89 c0 e8 08 00 00 00 c3"),b"\xc3"])[0])
+    preserved=query("--origin=1008,rax")
+    assert "Win64 arg3" in str(preserved) and "return register" not in str(preserved),preserved
+    # A direct leaf can contradict the callee-save convention. Only treat
+    # an observed POP as a restoration if its matching save held the input.
+    caller=bytes.fromhex("48 89 cb e8 08 00 00 00 48 89 d8 c3")
+    for callee,holds in (("5b 53 c3",False),("53 31 db 5b c3",True),
+                         ("53 31 db c6 04 24 00 5b c3",False),("48 89 5c 24 08 31 db 48 8b 5c 24 08 c3",True)):
+        path.write_bytes(program([caller,bytes.fromhex(callee)])[0])
+        check=query("--origin=100b,rax")
+        assert ("Win64 arg1" in str(check))==holds and ("preservation unproved" in check["scope"])!=holds,check
+    indirect=at_return("48 89 cb ff d0 48 89 d8")
+    assert "Win64 arg1" in str(indirect) and "assumes Win64 callee-save" in indirect["scope"],indirect
+    frame_join=at_return("55 48 89 e5 85 c9 74 06 48 89 55 10 eb 04 4c 89 45 10 48 8b 45 10 5d")
+    assert "stack definitions at control-flow join" in frame_join["scope"] and "Win64 arg2" in str(frame_join) and "Win64 arg3" in str(frame_join),frame_join
+    args=at_return("48 8b 44 24 28 48 8d 14 00 48 8b 44 24 30 48 01 d0")
+    assert "lhs:" in str(args) and "rhs:" in str(args) and "arg6 slot" in str(args) and "arg5 slot" in str(args),args
 
     # Only the delivered xref rows need operand decoding. The original JSON
     # category remains available to existing index consumers.

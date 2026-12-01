@@ -165,6 +165,39 @@ std::optional<std::uint32_t> Image::export_rva(std::string_view name) const {
     return {};
 }
 
+std::string Image::export_label(std::uint32_t target) const {
+    const auto dir=xref_dirs.exports;
+    if (!dir.present || dir.size<40) return {};
+    // Only address and name RVAs are indexed. Read the spelling on a hit;
+    // other calls in a stripped binary do not touch the export strings.
+    std::call_once(export_names_once,[&] {
+        const auto header=at(dir.rva);
+        if (header.size()<40) return;
+        const auto field=[&](unsigned n){return integer<std::uint32_t>(header.data()+n);};
+        const auto count=field(24),functions=field(20);
+        const auto names=at(field(32)),ordinals=at(field(36)),addresses=at(field(28));
+        if (count>131072 || count>names.size()/4 || count>ordinals.size()/2 || functions>addresses.size()/4) return;
+        names_by_rva.reserve(count);
+        for (unsigned i=0;i<count;++i) {
+            const auto ordinal=integer<std::uint16_t>(ordinals.data()+2ull*i);
+            if (ordinal>=functions) continue;
+            const auto rva=integer<std::uint32_t>(addresses.data()+4ull*ordinal);
+            if (rva && rva<pe.image_size && !(rva>=dir.rva && rva-dir.rva<dir.size))
+                names_by_rva.emplace_back(rva,integer<std::uint32_t>(names.data()+4ull*i));
+        }
+        std::sort(names_by_rva.begin(),names_by_rva.end());
+    });
+    const auto it=std::lower_bound(names_by_rva.begin(),names_by_rva.end(),std::pair{target,0u});
+    if (it==names_by_rva.end() || it->first!=target ||
+        (it+1!=names_by_rva.end() && (it+1)->first==target) || at(target,true).empty()) return {};
+    auto name=identifier(at(it->second));
+    if (name.empty() || name.size()>96 || name.find_first_of("@?$")!=name.npos || export_rva(name)!=target) return {};
+    // Names such as "face", "entry" or "sub_1000" also parse as addresses.
+    const bool reserved=name=="entry" || name=="-" || name=="L" || number(name) || name.starts_with("sub_") || name.starts_with("fn_") ||
+                        (name.starts_with('L') && number(name.substr(1)));
+    return (reserved ? "export:" : "")+std::string(name);
+}
+
 std::string Image::import_slot_name(std::uint32_t slot) const {
     if (!import_directory.present) return {};
     std::call_once(import_once, [&] { imports.emplace(import_ranges(*this)); });

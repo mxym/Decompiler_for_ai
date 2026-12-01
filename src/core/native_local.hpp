@@ -5,10 +5,18 @@
 namespace dfa::native {
 struct OriginScan {
     std::string_view pending;
+    bool pending_base = false;
     bool first_write_only = false;
     bool expand_select = true;
+    bool expand_operands = true;
+    bool needs_stack_path = false;
+    bool assumes_callee_save = false;
     bool uncertain = false;
 };
+inline void note_callee_save(NativeAnswer &out) {
+    constexpr std::string_view note="; assumes Win64 callee-save";
+    if (out.scope.find(note)==out.scope.npos) out.scope+=note;
+}
 
 struct LoopEffect {
     bool proved = false;

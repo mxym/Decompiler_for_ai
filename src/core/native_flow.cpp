@@ -581,6 +581,7 @@ std::optional<NativeAnswer> loop_origin(const Graph &g,const Image &image,unsign
         if (!effect.update && out.lines.empty()) return {};
         out.scope=std::string(effect.update ? "loop-carried " : "loop invariant ")+std::string(reg)+" at +0x"+hex_rva(use);
         if (initial_unknown) out.scope+="; initial source unresolved";
+        if (source.assumes_callee_save) note_callee_save(out);
         if (effect.update) {
             if (!out.lines.empty()) out.lines.front().text.insert(0,"initial: ");
             effect.update->text.insert(0,"each iteration: ");
@@ -591,12 +592,67 @@ std::optional<NativeAnswer> loop_origin(const Graph &g,const Image &image,unsign
     return {};
 }
 
+// A compiler can spill both arms of a conditional into the same slot.
+// Replay only short, complete predecessor paths, so each load is matched
+// using the frame offsets and intervening writes on that particular path.
+std::optional<NativeAnswer> joined_stack(const Graph &g,const Image &image,unsigned join,std::uint32_t entry,
+                                        std::uint32_t use,std::string_view reg,std::span<const std::uint32_t> tail,
+                                        bool known_entry,unsigned limit) {
+    const auto pred=g.predecessors(join);
+    if (!join || pred.size()<2 || pred.size()>4) return {};
+    std::vector<std::vector<NativeLine>> paths;
+    bool unresolved=false,assumed=false;
+    std::vector<std::uint32_t> code;
+    for (auto id : pred) {
+        if (!single_path(g,id,0,true,code) || code.size()+tail.size()>128) return {};
+        code.insert(code.end(),tail.begin(),tail.end());
+        OriginScan scan;
+        auto source=local_query(image,NativeMode::Origin,entry,use,reg,UINT32_MAX,code,known_entry,&scan);
+        if (!source.error.empty()) return {};
+        unresolved|=scan.uncertain || !scan.pending.empty();
+        assumed|=scan.assumes_callee_save;
+        paths.push_back(std::move(source.lines));
+    }
+    const auto &first=paths.front();
+    auto common=[&](std::size_t pos,bool reverse) {
+        const auto &row=first[reverse ? first.size()-1-pos : pos];
+        return std::all_of(paths.begin()+1,paths.end(),[&](const auto &rows){
+            if (pos>=rows.size()) return false;
+            const auto &other=rows[reverse ? rows.size()-1-pos : pos];
+            return row.rva==other.rva && row.text==other.text;
+        });
+    };
+    std::size_t prefix=0,suffix=0;
+    while (prefix<first.size() && common(prefix,false)) ++prefix;
+    auto shortest=first.size();
+    for (const auto &rows : paths) shortest=std::min(shortest,rows.size());
+    while (suffix<shortest-prefix && common(suffix,true)) ++suffix;
+    NativeAnswer out;
+    out.scope="stack definitions at control-flow join";
+    if (unresolved) out.scope+="; additional sources unresolved";
+    if (assumed) note_callee_save(out);
+    auto append=[&](NativeLine row) {
+        if (out.lines.size()<limit) out.lines.push_back(std::move(row));
+        else out.limited=true;
+    };
+    for (std::size_t n=0;n<prefix;++n) append(first[n]);
+    for (std::size_t i=0;i<paths.size();++i) {
+        const auto via="via +0x"+hex_rva(g.code.ops[g.blocks[pred[i]].first].ip)+": ";
+        for (auto n=prefix;n<paths[i].size()-suffix;++n) {
+            paths[i][n].text.insert(0,via);
+            append(std::move(paths[i][n]));
+        }
+    }
+    for (auto n=first.size()-suffix;n<first.size();++n) append(first[n]);
+    return out;
+}
+
 NativeAnswer join_origin(const Graph &g,const Image &image,unsigned header,std::uint32_t entry,
                          std::string_view reg,bool known_entry) {
     if (auto loop=loop_origin(g,image,header,entry,reg,known_entry)) return std::move(*loop);
     const auto use=g.code.ops[g.blocks[header].first].ip;
     NativeAnswer out;
-    bool unknown=false, bounded=false;
+    bool unknown=false, bounded=false, assumed=false;
     auto add_entry=[&] {
         if (!known_entry) { unknown=true; return; }
         auto root=local_query(image,NativeMode::Origin,entry,use,reg,1,std::span<const std::uint32_t>{},true);
@@ -630,6 +686,7 @@ NativeAnswer join_origin(const Graph &g,const Image &image,unsigned header,std::
         auto source=local_query(image,NativeMode::Origin,entry,use,reg,1,std::span(path).first(size),false,&scan);
         if (!source.lines.empty()) out.lines.push_back(std::move(source.lines.front()));
         unknown|=scan.uncertain || !source.error.empty();
+        assumed|=scan.assumes_callee_save;
         if (scan.pending.empty()) continue;
         if (size<b.last-b.first+1) { bounded=true; continue; }
         if (!id) add_entry();
@@ -645,6 +702,7 @@ NativeAnswer join_origin(const Graph &g,const Image &image,unsigned header,std::
     out.scope="reaching definitions at control-flow join";
     if (bounded) out.scope+="; partial: predecessor search budget";
     else if (unknown || out.lines.empty()) out.scope+="; additional sources unresolved";
+    if (assumed) note_callee_save(out);
     return out;
 }
 } // namespace
@@ -837,11 +895,17 @@ NativeAnswer FlowSession::local(FlowRange range, std::uint32_t target, NativeMod
     OriginScan source;
     auto result=local_query(state->image,mode,range.start,target,reg,limit,
                             std::span(history).subspan(begin),function_entry && reached,&source);
+    if (join && source.needs_stack_path && g.code.partial.empty()) {
+        if (auto paths=joined_stack(g,state->image,block,range.start,target,reg,std::span(history).subspan(begin),
+                                    function_entry,limit)) return std::move(*paths);
+    }
     if (join && !source.pending.empty() && g.code.partial.empty()) {
         auto extra=join_origin(g,state->image,block,range.start,source.pending,function_entry);
         result.scope=std::move(extra.scope);
+        if (source.assumes_callee_save) note_callee_save(result);
         for (auto &row : extra.lines) {
             if (result.lines.size()>=limit) { result.limited=true; break; }
+            if (source.pending_base) row.text.insert(0,"base: ");
             result.lines.push_back(std::move(row));
         }
     }

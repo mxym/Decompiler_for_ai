@@ -28,6 +28,9 @@ struct Image {
     const std::vector<std::uint32_t> &executable_exports() const;
     mutable std::once_flag export_entries_once;
     mutable std::vector<std::uint32_t> export_entries;
+    mutable std::once_flag export_names_once;
+    mutable std::vector<std::pair<std::uint32_t,std::uint32_t>> names_by_rva;
+    std::string export_label(std::uint32_t rva) const;
     mutable std::once_flag exits_once;
     mutable std::vector<std::uint32_t> exit_slots;
     const std::vector<std::uint32_t> &nonreturning_imports() const;
