@@ -612,7 +612,7 @@ NativeAnswer visit_native_session(const std::filesystem::path &path, std::option
             if (request.mode == NativeMode::References) {
                 std::lock_guard lock(reference_mutex);
                 if (!cache) {
-                    const auto purpose=member ? "refs-v13-dispatch:zip:"+std::to_string(*member)+":"+std::to_string(crc) : std::string("refs-v13-dispatch");
+                    const auto purpose=member ? "refs-v15-flags:zip:"+std::to_string(*member)+":"+std::to_string(crc) : std::string("refs-v15-flags");
                     std::error_code ec;
                     const auto size=cache_source ? cache_source->size() : member ? std::filesystem::file_size(path,ec) : bytes.size();
                     cache=ec ? std::filesystem::path{} : native::cache_path(path,size,purpose,native::CacheStamp::FileIdentity,cache_source);

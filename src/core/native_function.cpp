@@ -42,6 +42,8 @@ void discover(const Image &image, std::uint32_t start, std::optional<std::uint32
     };
     using Iterator=decltype(code.ops)::iterator;
     std::vector<Iterator> deferred;
+    bool indirect=false;
+    std::size_t proof_work=0;
     auto resolve_switch = [&](Iterator jump) {
         auto prev=jump;
         const auto span=regions.locate(jump->first);
@@ -94,6 +96,8 @@ void discover(const Image &image, std::uint32_t start, std::optional<std::uint32
                 break;
             }
             const auto cat = op.ins.meta.category;
+            if ((cat==ZYDIS_CATEGORY_CALL || cat==ZYDIS_CATEGORY_UNCOND_BR) && !op.ins.raw.imm[0].is_relative)
+                indirect=true;
             const bool branch = cat == ZYDIS_CATEGORY_UNCOND_BR || cat == ZYDIS_CATEGORY_COND_BR;
             if ((branch || cat == ZYDIS_CATEGORY_CALL) && op.ins.raw.imm[0].is_relative) {
                 const auto target = std::int64_t(after) + op.ins.raw.imm[0].value.s;
@@ -108,7 +112,7 @@ void discover(const Image &image, std::uint32_t start, std::optional<std::uint32
             } else if (cat == ZYDIS_CATEGORY_UNCOND_BR) {
                 if (recover_switches && op.ins.raw.modrm.mod==3) {
                     if (!resolve_switch(inserted)) deferred.push_back(inserted);
-                } else issue("unresolved indirect jump");
+                } else if (!recover_switches) issue("unresolved indirect jump");
             }
             if (cat == ZYDIS_CATEGORY_INTERRUPT)
                 issue("interrupt transfer");
@@ -130,8 +134,27 @@ void discover(const Image &image, std::uint32_t start, std::optional<std::uint32
             ip = static_cast<std::uint32_t>(after);
         }
         if (pending.empty() && !deferred.empty()) std::erase_if(deferred,resolve_switch);
+        if (!pending.empty() || !indirect || !recover_switches || code.overlap) continue;
+        if (proof_work>=32768) {
+            issue("indirect control-flow work limit");
+            break;
+        }
+        proof_work+=code.ops.size();
+        std::vector<FlowInstruction> flow;
+        flow.reserve(code.ops.size());
+        for (const auto &[ip,op]:code.ops) {
+            const auto category=op.ins.meta.category;
+            auto kind=Flow::Next;
+            if (category==ZYDIS_CATEGORY_CALL) kind=Flow::Call;
+            else if (category==ZYDIS_CATEGORY_COND_BR) kind=Flow::Conditional;
+            else if (category==ZYDIS_CATEGORY_UNCOND_BR) kind=op.ins.raw.imm[0].is_relative ? Flow::Jump : Flow::IndirectJump;
+            else if (terminal(op)) kind=Flow::Stop;
+            flow.push_back({ip,op.direct.value_or(UINT32_MAX),op.ins.length,kind,false,op.no_return});
+        }
+        const bool complete=function_transfer_notes(image,regions,flow,code.switches,code.jumps,code.transfers,pending);
+        if (!pending.empty()) code.has_targets=true;
+        else if (!complete) issue("unresolved indirect jump");
     }
-    if (!deferred.empty()) issue("unresolved indirect jump");
 }
 
 // Resolve each direct transfer once, including calls into decoded code.
@@ -146,6 +169,12 @@ void link_targets(FunctionCode &code) {
             if (it!=code.ops.end()) ++it->second.incoming;
         }
     }
+    for (const auto &[source,targets]:code.jumps)
+        for (auto target:targets) {
+            auto it=code.ops.find(target);
+            if (it!=code.ops.end()) ++it->second.incoming;
+            if (target<=source) code.back_edge=true;
+        }
     for (auto &[ip, op] : code.ops) {
         if (!op.direct)
             continue;
@@ -862,6 +891,7 @@ NativeAnswer assembly_page(const ZydisFormatter &fmt, const Image &image, const 
             text = intel_decoder().read(bytes, visible.ins, visible.ops) ? instruction_text(fmt, image, ip, visible)
                                                                          : "(unformatted instruction)";
         }
+        append_transfer(code.transfers,ip,text);
         if (!compact || block || ip != after || op.incoming)
             answer.lines.push_back({ip, std::move(text)});
         else {
@@ -1248,8 +1278,11 @@ std::string render_condition(const Image &image, const FunctionCode &code, const
     if (op.loop_latch)
         return result + (compact ? ")" : ");");
     result += ") ";
-    if (op.inline_guard)
-        return result + statement(image, it->first, it->second, compact);
+    if (op.inline_guard) {
+        result += statement(image,it->first,it->second,compact);
+        append_transfer(code.transfers,it->first,result);
+        return result;
+    }
     return result + (op.guard ? "{" : transfer(op, compact));
 }
 
@@ -1300,6 +1333,7 @@ const std::string &render_row(const Image &image, const FunctionCode &code, Body
         } else {
             row.text = statement(image, row.rva, *row.op, compact);
         }
+        append_transfer(code.transfers,row.rva,row.text);
     }
     return row.text;
 }
@@ -1330,7 +1364,9 @@ bool prefer_assembly(const Image &image, const FunctionCode &code, FunctionBody 
         if (body.inline_assembly || body.has_short_assembly)
             pseudo += estimate("; inline assembly");
         const auto assembly = body.assembly_anchor_cost + sampled_cost(code.ops.begin(), code.ops.size(), [&](const auto &op) {
-            return 1 + estimate(instruction_text(intel_decoder().formatter, image, op.first, op.second, true));
+            auto text=instruction_text(intel_decoder().formatter,image,op.first,op.second,true);
+            append_transfer(code.transfers,op.first,text);
+            return 1 + estimate(text);
         });
         body.prefer_assembly = pseudo >= assembly;
     }
@@ -1369,7 +1405,7 @@ NativeAnswer body_page(const Image &image, const FunctionCode &code, FunctionBod
 } // namespace
 
 NativeAnswer LargeBodyPages::page(const Image &image, std::span<const FlowInstruction> ops,
-                                  const std::map<std::uint32_t,SwitchTable> &switches,
+                                  const std::map<std::uint32_t,SwitchTable> &switches,const TransferNotes &transfers,
                                   std::span<const std::uint32_t> labels,std::span<const std::uint32_t> incoming,
                                   const std::string &partial,NativeMode mode,std::uint32_t limit,std::uint32_t skip) {
     constexpr std::size_t width=4096;
@@ -1403,6 +1439,8 @@ NativeAnswer LargeBodyPages::page(const Image &image, std::span<const FlowInstru
             const auto end=part.back().ip;
             for (auto it=switches.lower_bound(part.front().ip);it!=switches.end() && it->first<=end;++it)
                 code.switches.insert(*it);
+            for (auto it=transfers.lower_bound(part.front().ip);it!=transfers.end() && it->first<=end;++it)
+                code.transfers.insert(*it);
             link_targets(code);
             // A branch in another window can enter the middle of a local
             // expression. Preserve its landing label and prohibit folding it.
@@ -1479,9 +1517,11 @@ NativeAnswer explain_function(const Image &image, std::uint32_t start, std::opti
     if (fresh) {
         code.fragment = fragment;
         discover(image, start, end, recent || mode != NativeMode::FunctionAssembly, code);
-        if (!code.switches.empty() && code.overlap) {
+        if ((!code.switches.empty() || !code.jumps.empty()) && code.overlap) {
             code.ops.clear();
             code.switches.clear();
+            code.transfers.clear();
+            code.jumps.clear();
             code.partial.clear();
             code.resume_rva.reset();
             code.has_targets = false;
@@ -1492,6 +1532,8 @@ NativeAnswer explain_function(const Image &image, std::uint32_t start, std::opti
                 if (op.direct) note_switch_entry(code.switches,*op.direct);
             for (const auto &[ip,table] : code.switches)
                 for (auto target : table.targets) note_switch_entry(code.switches,target);
+            for (const auto &[ip,targets]:code.jumps)
+                for (auto target:targets) note_switch_entry(code.switches,target);
             if (std::any_of(code.switches.begin(),code.switches.end(),[](const auto &s){return s.second.alternate_entry;})) {
                 if (!code.partial.empty()) code.partial+=", ";
                 code.partial+="unresolved indirect jump on alternate entry";

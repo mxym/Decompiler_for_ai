@@ -7,6 +7,90 @@ import subprocess
 import zipfile
 
 
+def check_transfer_flags(exe, tmp, program):
+    """All sixteen CMOV conditions against concrete integer flags."""
+    path = Path(tmp) / "flag-dispatch.exe"
+    bodies = [b"\xc3", b"\xc3"]
+    ip = 0x1020
+    expected = [set(), set()]
+    for lhs, rhs, operation in ((0,0,"sub"), (0,1,"sub"), (0x80000000,1,"sub"),
+                                (0x7fffffff,0xffffffff,"sub"), (0xffffffff,1,"add"),
+                                (0x7fffffff,1,"add"), (0x85,0x81,"test")):
+        mask = (1 << 32)-1
+        sign = lambda value: (value & mask) - ((1 << 32) if value & (1 << 31) else 0)
+        raw = lhs-rhs if operation=="sub" else lhs+rhs if operation=="add" else lhs&rhs
+        val = raw & mask
+        carry = raw<0 or raw>mask
+        math_result = sign(lhs)-sign(rhs) if operation=="sub" else sign(lhs)+sign(rhs)
+        overflow = operation!="test" and not (-(1<<31) <= math_result < (1<<31))
+        zero, negative, parity = val==0, sign(val)<0, (val & 255).bit_count()%2==0
+        conditions=[overflow,carry,zero,carry or zero,negative,parity,negative!=overflow,zero or (negative!=overflow)]
+        for cc in range(16):
+            body = bytes.fromhex("48 8d 05")+struct.pack("<i",0x1000-ip-7)
+            body += bytes.fromhex("48 8d 15")+struct.pack("<i",0x1010-ip-14)
+            body += b"\xb9"+struct.pack("<I",lhs)+bytes.fromhex("41 b8")+struct.pack("<I",rhs)
+            body += bytes.fromhex({"sub":"44 39 c1","add":"44 01 c1","test":"44 85 c1"}[operation])
+            body += bytes((0x48,0x0f,0x40+cc,0xc2))
+            expected[int(bool(conditions[cc//2]) != bool(cc&1))].add(ip+len(body))
+            body += bytes.fromhex("ff d0 c3")
+            bodies.append(body)
+            ip += (len(body)+15) & ~15
+    # With incoming flags unconstrained, a Jcc may imply a different
+    # condition or its complement. Check every guard/CMOV pairing.
+    def takes(cc, flags):
+        cf,pf,zf,sf,of=(bool(flags & (1<<i)) for i in range(5))
+        return (of,cf,zf,cf or zf,sf,pf,sf!=of,zf or (sf!=of))[cc//2] != bool(cc&1)
+    for guard_first in (True, False):
+        for guard in range(16):
+            for select in range(16):
+                body = bytes.fromhex("48 8d 05") + struct.pack("<i", 0x1000-ip-7)
+                body += bytes.fromhex("48 8d 15") + struct.pack("<i", 0x1010-ip-14)
+                cmov = bytes((0x48, 0x0f, 0x40+select, 0xc2))
+                branch = bytes((0x70+guard, 6 if guard_first else 2))
+                body += branch+cmov if guard_first else cmov+branch
+                for choice in {takes(select,k) for k in range(32) if not takes(guard,k)}:
+                    expected[int(choice)].add(ip+len(body))
+                body += bytes.fromhex("ff d0 c3")
+                bodies.append(body)
+                ip += (len(body)+15) & ~15
+    blob,_=program(bodies)
+    path.write_bytes(blob)
+    for _ in range(2):
+        rows=subprocess.check_output([exe,path,"--xref=-","--native-limit=4096"],input=b"1000\n1010\n",
+                                     env=dict(os.environ,DFA_CACHE=str(Path(tmp)/"flag-cache")),timeout=30)
+        for row,truth in zip(map(json.loads,rows.splitlines()),expected,strict=True):
+            found={v["rva"] for v in row["lines"] if v["text"]=="indirect-call"}
+            assert truth==found and row["coverage"]=="reachable_only",(truth-found,found-truth,row["scope"])
+
+    # An internal computed jump must bring the selected block into each
+    # function view. A CALL through the very same pointer remains a call.
+    for wide in (False,True):
+        padding=b"\x90"*(4097 if wide else 0)
+        for jump in (False,True):
+            first=0x1000+len(padding)
+            body=padding+bytes.fromhex("48 8d 05")+struct.pack("<i",9)
+            body+=bytes.fromhex("ff e0" if jump else "ff d0")+b"\xc3"+b"\xcc"*6
+            dest=first+16
+            body+=bytes.fromhex("b8 2a 00 00 00 c3")
+            blob,_=program([body])
+            path=Path(tmp)/f"local-target-{wide}-{jump}.exe"
+            path.write_bytes(blob)
+            queries=["function-asm entry 32 "+str(len(padding)), "explain entry 32", "decompile entry 32",
+                     "function-asm entry,entry 32 "+str(len(padding)), f"xref {dest:x} 16"]
+            # A large function uses independent 4096-op windows. Its leading
+            # NOP run is compressed by the body renderer.
+            rows=subprocess.check_output([exe,path,"--session-compact","--gpu=off"],
+                 input=("\n".join(queries)+"\n").encode(),env=dict(os.environ,DFA_CACHE=str(Path(tmp)/"local-cache")))
+            asm,explain,decompile,batch,refs=map(json.loads,rows.splitlines())
+            copies = [item["answer"] for item in batch["functions"]]
+            for page in (asm, explain, decompile, *copies):
+                assert any(f"-> +0x{dest:x}" in line["text"] for line in page["lines"]), (wide, jump, page)
+                assert "unresolved indirect jump" not in page.get("scope",""), page
+            for page in (asm, *copies):
+                assert (dest in [line["rva"] for line in page["lines"]])==jump, page
+            assert {"rva":first+7,"text":"indirect-jump" if jump else "indirect-call"} in refs["lines"], refs
+
+
 def check_xref_cases(exe, tmp, image):
     root = Path(tmp) / "xref-cases"
     root.mkdir()
@@ -181,6 +265,11 @@ def check_xref_cases(exe, tmp, image):
         ("fallthrough-z", "75 06 48 0f 44 c2", [False, True]),
         ("new-flags", "74 09 45 85 c0 48 0f 44 c2", [True, True]),
         ("opposites", "48 0f 44 c2 48 0f 45 c2", [False, True]),
+        # CMP supplies independent incoming values. INC preserves CF, while
+        # the later TEST R8D/R8D overwrites all flags consumed by CMOVB.
+        ("inc-before-choice", "83 f9 05 76 09 41 ff c0 48 0f 42 c2", [True, False]),
+        ("inc-after-choice", "83 f9 05 48 0f 42 c2 41 ff c0 76 02", [True, False]),
+        ("test-after-choice", "83 f9 05 48 0f 42 c2 45 85 c0 76 02", [True, True]),
     ):
         data = fresh()
         prefix = relative(b"\x48\x8d\x05", 0x1000, 0x1080) + relative(b"\x48\x8d\x15", 0x1007, 0x10a0)
@@ -245,6 +334,32 @@ def check_xref_cases(exe, tmp, image):
         edge = line(site,"indirect-call" if variant=="call" else "indirect-jump")
         assert (edge in a["lines"])==valid and (edge in b["lines"])==(valid and variant!="bad-slot"), (variant,a,b)
         assert ("unresolved" in a["scope"])==(variant not in ("gcc","msvc","call")), (variant,a)
+        if variant in ("gcc", "msvc", "call", "bad-slot", "writable"):
+            path = root / f"pointer-table-{variant}.exe"
+            commands = b"explain entry 32\ndecompile entry 32\nfunction-asm entry 32\n"
+            raw = subprocess.check_output([exe, path, "--session-compact"], env=env, input=commands)
+            for page in map(json.loads, raw.splitlines()):
+                text = "\n".join(item["text"] for item in page["lines"])
+                if variant == "writable":
+                    assert " -> " not in text, page
+                else:
+                    suffix = "?" if variant == "bad-slot" else "+0x10a0"
+                    assert f" -> +0x1080, {suffix}" in text, (variant, page)
+
+    # A constant index into a bounded table selects exactly one callback.
+    # Index two takes the return path before reaching the tail jump.
+    for index in (0, 1, 2):
+        data = fresh()
+        struct.pack_into("<QQ", data, 0x420, base+0x1080, base+0x10a0)
+        body = b"\xb9" + struct.pack("<I", index) + bytes.fromhex("83 f9 02 73 0c 89 c9")
+        body += relative(bytes.fromhex("48 8d 05"), 0x100c, 0x2020)
+        body += bytes.fromhex("ff 24 c8 c3")
+        code(data, 0x1000, body)
+        for target in (0x1080, 0x10a0):
+            code(data, target, b"\xc3")
+        answers = query(data, f"constant-table-{index}", "1080", "10a0")
+        edge = line(0x1013, "indirect-jump")
+        assert [edge in answer["lines"] for answer in answers] == [index==0, index==1], answers
 
     # Code fixups distinguish absolute address literals from ordinary numeric
     # constants. A moffs load/store is a memory use even with a DIR64 fixup.

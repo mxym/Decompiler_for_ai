@@ -11,6 +11,14 @@ extern "C" {
 #include <memory_resource>
 
 namespace dfa::native {
+using TransferNotes=std::map<std::uint32_t,std::string>;
+using JumpEdges=std::map<std::uint32_t,std::vector<std::uint32_t>>;
+inline void append_transfer(const TransferNotes &notes,std::uint32_t ip,std::string &text) {
+    if (const auto it=notes.find(ip); it!=notes.end()) text+=it->second;
+}
+bool function_transfer_notes(const Image &image,FunctionRegions &regions,std::span<const FlowInstruction> ops,
+                             const std::map<std::uint32_t,SwitchTable> &switches,JumpEdges &jumps,
+                             TransferNotes &notes,std::vector<std::uint32_t> &destinations);
 struct FunctionOp {
     // Zydis initializes the instruction and every decoded visible operand.
     // Avoid zeroing all unused operand slots on each map insertion.
@@ -37,6 +45,8 @@ struct FunctionCode {
     explicit FunctionCode(std::pmr::memory_resource *storage) : ops(storage) {}
     std::pmr::map<std::uint32_t, FunctionOp> ops;
     std::map<std::uint32_t, SwitchTable> switches;
+    TransferNotes transfers;
+    JumpEdges jumps;
     std::string partial;
     std::optional<std::uint32_t> bound, resume_rva;
     bool inferred = false;
@@ -103,7 +113,8 @@ struct LargeBodyPages {
     std::size_t selected = SIZE_MAX;
     std::vector<std::array<std::size_t,2>> offsets{{0,0}};
     NativeAnswer page(const Image &image, std::span<const FlowInstruction> ops,
-                      const std::map<std::uint32_t,SwitchTable> &switches, std::span<const std::uint32_t> labels,
+                      const std::map<std::uint32_t,SwitchTable> &switches, const TransferNotes &transfers,
+                      std::span<const std::uint32_t> labels,
                       std::span<const std::uint32_t> incoming, const std::string &partial,
                       NativeMode mode, std::uint32_t limit, std::uint32_t skip);
 };

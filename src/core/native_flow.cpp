@@ -187,6 +187,8 @@ struct Code {
     std::vector<Op> ops;
     std::vector<std::uint32_t> labels, incoming;
     std::map<std::uint32_t, SwitchTable> switches;
+    TransferNotes transfers;
+    JumpEdges jumps;
     std::string partial;
     std::optional<std::uint32_t> resume;
 };
@@ -213,6 +215,8 @@ Code discover(const Image &image, FlowRange r, std::span<const std::uint8_t> byt
             code.partial = s;
     };
     bool ordered = true, overlap = false;
+    bool indirect=false;
+    std::size_t proof_work=0;
     std::vector<std::uint32_t> deferred;
     auto resolve_switch = [&](std::uint32_t jump) {
         const auto span=regions.locate(jump);
@@ -270,6 +274,7 @@ Code discover(const Image &image, FlowRange r, std::span<const std::uint8_t> byt
             if (!code.ops.empty() && code.ops.back().ip > op.ip)
                 ordered = false;
             code.ops.push_back(op);
+            if (op.flow==Flow::IndirectJump || (op.flow==Flow::Call && op.target==missing)) indirect=true;
             if (op.target != missing && ((op.target >= span.first && op.target < span.second) ||
                 (op.flow != Flow::Call && regions.locate(op.target).second))) {
                 code.labels.push_back(op.target);
@@ -291,11 +296,24 @@ Code discover(const Image &image, FlowRange r, std::span<const std::uint8_t> byt
             }
         }
         if (todo.empty() && code.ops.size()<budget && !deferred.empty()) std::erase_if(deferred,resolve_switch);
+        if (todo.empty() && indirect && recover_switches && !overlap && !code.resume) {
+            if (!ordered) {
+                std::sort(code.ops.begin(),code.ops.end(),[](auto a,auto b){return a.ip<b.ip;});
+                ordered=true;
+            }
+            if (proof_work>=std::max<std::size_t>(32768,2*budget)) {
+                issue("indirect control-flow work limit");
+                break;
+            }
+            proof_work+=code.ops.size();
+            const bool complete=function_transfer_notes(image,regions,code.ops,code.switches,code.jumps,code.transfers,todo);
+            code.labels.insert(code.labels.end(),todo.begin(),todo.end());
+            if (todo.empty() && !complete) issue("unresolved indirect jump");
+        }
     }
-    if (!deferred.empty()) issue("unresolved indirect jump");
     if (!ordered)
         std::sort(code.ops.begin(), code.ops.end(), [](auto a, auto b) { return a.ip < b.ip; });
-    if (!code.switches.empty() && overlap)
+    if ((!code.switches.empty() || !code.jumps.empty()) && overlap)
         return discover(image,r,bytes,hints,budget,contiguous,false);
     if (!code.switches.empty()) {
         for (const auto dest : code.labels) note_switch_entry(code.switches,dest);
@@ -335,7 +353,9 @@ NativeAnswer assembly_page(const Image &image, const Code &code, FlowRange r, un
     out.lines.reserve(last - first);
     for (auto i = first; i < last; ++i) {
         const auto &op = code.ops[i];
-        out.lines.push_back({op.ip, format_flow_instruction(image, op.ip, op.length, direct(op))});
+        auto text=format_flow_instruction(image, op.ip, op.length, direct(op));
+        append_transfer(code.transfers,op.ip,text);
+        out.lines.push_back({op.ip,std::move(text)});
     }
     return out;
 }
@@ -400,6 +420,13 @@ struct Graph {
                 branches.push_back({owner[b.last], b.taken, b.fall, 0});
         }
         std::vector<std::pair<unsigned,unsigned>> switch_edges;
+        for (const auto &[ip,targets]:code.jumps) {
+            const auto source=block_at(ip);
+            for (auto address:targets) {
+                const auto target=block_at(address);
+                if (target!=missing) switch_edges.emplace_back(source,target);
+            }
+        }
         for (const auto &[ip,table] : code.switches) {
             const auto source=block_at(ip);
             for (auto address : table.targets) {
@@ -875,7 +902,7 @@ bool FlowSession::inside_instruction(FlowRange range,std::uint32_t address) {
 NativeAnswer FlowSession::body(FlowRange range, NativeMode mode, unsigned limit, unsigned skip) {
     auto &g=state->graph_for(range,false);
     if (!g.body_pages) g.body_pages=std::make_unique<LargeBodyPages>();
-    auto result=g.body_pages->page(state->image,g.code.ops,g.code.switches,g.code.labels,g.code.incoming,g.code.partial,mode,limit,skip);
+    auto result=g.body_pages->page(state->image,g.code.ops,g.code.switches,g.code.transfers,g.code.labels,g.code.incoming,g.code.partial,mode,limit,skip);
     result.resume_rva=g.code.resume;
     return result;
 }

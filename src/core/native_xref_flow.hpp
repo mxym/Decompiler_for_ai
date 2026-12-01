@@ -23,6 +23,27 @@ struct TransferTargets {
     }
 };
 
+// The whole-image index and a local function graph supply the same three
+// facts to the transfer proof without allocating each other's indexes.
+struct TransferPaths {
+    using Previous=std::function<unsigned(std::uint32_t)>;
+    using Visit=std::function<void(std::uint32_t)>;
+    Previous previous;
+    std::function<bool(std::uint32_t)> root;
+    std::function<bool(std::uint32_t,const Visit &)> predecessors;
+    TransferTargets resolve(const Image &image,FilePointers &slots,std::uint32_t site,PointerSource input) const;
+private:
+    bool incoming(const Image &image,std::uint32_t &ip,bool &taken,ZydisDecodedInstruction &ins,
+                  ZydisDecodedOperand *ops,TransferTargets &out,bool one_path=false) const;
+    bool pointer_table(const Image &image,FilePointers &slots,std::uint32_t ip,const ZydisDecodedOperand &memory,
+                       TransferTargets &out) const;
+    std::uint32_t flag_states(const Image &image,std::uint32_t ip,std::uint32_t predicate,TransferTargets &out) const;
+    std::uint32_t written_flags(const Image &image,std::uint32_t ip,const ZydisDecodedInstruction &ins,
+                                const ZydisDecodedOperand *operands,ZyanU32 live,TransferTargets &out) const;
+    std::optional<std::uint64_t> constant(const Image &image,std::uint32_t ip,const ZydisDecodedOperand &operand,
+                                          TransferTargets &out) const;
+};
+
 // Only explicit branches need reverse records. Fall-through is read from the
 // instruction-start bitmap; function/call entries also admit an unknown input.
 class TransferFlow {
@@ -53,12 +74,5 @@ private:
     bool storage_failed=false;
     bool spill();
     bool predecessors(std::uint32_t ip,const std::function<void(std::uint32_t)> &visit);
-    using Previous = std::function<unsigned(std::uint32_t)>;
-    bool incoming(const Image &image,std::uint32_t &ip,bool &taken,ZydisDecodedInstruction &ins,
-                  ZydisDecodedOperand *ops,const Previous &previous,TransferTargets &out,bool one_path=false);
-    bool pointer_table(const Image &image,FilePointers &slots,std::uint32_t ip,const ZydisDecodedOperand &memory,
-                       const Previous &previous,TransferTargets &out);
-    std::optional<bool> condition(const Image &image,std::uint32_t ip,std::uint8_t cc,
-        const std::function<unsigned(std::uint32_t)> &previous,TransferTargets &out);
 };
 } // namespace dfa::native::xref

@@ -12,7 +12,7 @@ import tempfile
 import zipfile
 
 from native_explain_cases import check_explain_cases
-from native_xref_cases import check_xref_cases
+from native_xref_cases import check_xref_cases, check_transfer_flags
 
 
 def image():
@@ -128,6 +128,7 @@ def main():
         cache = Path(tmp) / "索引"
         os.environ["DFA_CACHE"] = str(cache)
         check_xref_cases(exe, tmp, image)
+        check_transfer_flags(exe, tmp, program)
         check_inline_assembly_scope(exe, tmp)
         check_explain_cases(exe, Path(tmp), program)
 

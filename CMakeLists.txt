@@ -41,6 +41,7 @@ add_library(dfa_core STATIC
     src/core/native_decompile.cpp
     src/core/native_data.cpp
     src/core/native_function.cpp
+    src/core/native_function_transfers.cpp
     src/core/native_import.cpp
     src/core/native_leaf.cpp
     src/core/native_local.cpp
