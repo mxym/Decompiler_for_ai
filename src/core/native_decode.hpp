@@ -14,6 +14,29 @@ struct Image;
 inline bool undefined_opcode(ZydisMnemonic mnemonic) {
     return mnemonic == ZYDIS_MNEMONIC_UD0 || mnemonic == ZYDIS_MNEMONIC_UD1 || mnemonic == ZYDIS_MNEMONIC_UD2;
 }
+inline bool win64_nonvolatile_gpr(ZydisRegister r) {
+    return r==ZYDIS_REGISTER_RBX || r==ZYDIS_REGISTER_RBP || r==ZYDIS_REGISTER_RSI || r==ZYDIS_REGISTER_RDI ||
+           (r>=ZYDIS_REGISTER_R12 && r<=ZYDIS_REGISTER_R15);
+}
+
+// ZF and SF describe the scalar destination for these operations. A shift
+// with a zero effective count preserves the old flags.
+inline bool result_sets_zero_sign(const ZydisDecodedInstruction &ins, const ZydisDecodedOperand *ops) {
+    if (!ins.operand_count_visible || ops[0].type!=ZYDIS_OPERAND_TYPE_REGISTER) return false;
+    switch (ins.mnemonic) {
+    case ZYDIS_MNEMONIC_INC: case ZYDIS_MNEMONIC_DEC: case ZYDIS_MNEMONIC_NEG:
+    case ZYDIS_MNEMONIC_ADD: case ZYDIS_MNEMONIC_SUB: case ZYDIS_MNEMONIC_ADC: case ZYDIS_MNEMONIC_SBB:
+    case ZYDIS_MNEMONIC_AND: case ZYDIS_MNEMONIC_OR: case ZYDIS_MNEMONIC_XOR:
+        return true;
+    case ZYDIS_MNEMONIC_SHL: case ZYDIS_MNEMONIC_SHR: case ZYDIS_MNEMONIC_SAR:
+        if (ins.operand_count_visible==2 && ops[1].type==ZYDIS_OPERAND_TYPE_IMMEDIATE) {
+            const auto count=ops[1].imm.value.u & (ops[0].size==64 ? 63u : 31u);
+            return count && count<ops[0].size;
+        }
+        return false;
+    default: return false;
+    }
+}
 std::string import_target(const Image &image, std::uint32_t ip, const ZydisDecodedInstruction &ins,
                           const ZydisDecodedOperand &operand);
 struct IntelDecoder {

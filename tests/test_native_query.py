@@ -228,10 +228,11 @@ def main():
         assert "SF = 1" in branch["lines"][0]["text"]
         # Only carry the source across instructions that preserve this jump's flags.
         branch_input = path.with_name("flag-provenance.exe")
-        for intervening, jump, expected in [("b800000000", "74", True), ("8d4101", "75", True),
-                                            ("ffc0", "72", True), ("ffc0", "76", False),
-                                            ("31c0", "74", False), ("0f05", "74", False),
-                                            ("e800000000", "75", False)]:
+        for intervening, jump, writer in [("b800000000", "74", 0x1000), ("8d4101", "75", 0x1000),
+                                          ("ffc0", "72", 0x1000), ("ffc0", "76", None),
+                                          ("31c0", "74", 0x1002), ("48c1e907","75",0x1002),
+                                          ("48c1e940","75",None), ("48d3e9","75",None),
+                                          ("0f05", "74", None), ("e800000000", "75", None)]:
             prefix = bytes.fromhex("39d1" + intervening)
             instructions = prefix + bytes.fromhex(jump + "00c3")
             data = image()
@@ -240,7 +241,7 @@ def main():
             location = 0x1000 + len(prefix)
             raw = subprocess.check_output([exe, branch_input, f"--branch={location:x}", "--from=1000", "--json"])
             lines = json.loads(raw)["lines"]
-            assert [line["rva"] for line in lines] == ([location, 0x1000] if expected else [location]), lines
+            assert [line["rva"] for line in lines] == ([location, writer] if writer else [location]), lines
         origin = query("--origin=1047,edx", "--from=1040")
         assert [x["rva"] for x in origin["lines"]] == [0x1045,0x1040], origin
         jump = query("--explain=1030")
@@ -271,9 +272,24 @@ def main():
 
         # Known Win64 leaf functions. All fixtures are parsed as data.
         signed = function("signed", "39 d1 7d 03 89 c8 c3 89 d0 c3")
-        assert "i32(u32(arg1)) >= i32(u32(arg2)) ? u32(arg2) : u32(arg1)" in signed, signed
+        assert "return u32(min(i32(arg1), i32(arg2)));" in signed, signed
         cmov = function("cmov", "89 c8 39 d1 0f 4f c2 c3")
-        assert "i32(u32(arg1)) > i32(u32(arg2)) ? u32(arg2) : u32(arg1)" in cmov, cmov
+        assert "return u32(min(i32(arg1), i32(arg2)));" in cmov, cmov
+        maximum=function("maximum","89 c8 39 d1 0f 46 c2 c3")
+        assert "return max(u32(arg1), u32(arg2));" in maximum,maximum
+        assert "return max(u32(arg1), u32(arg2))" in str(query("--explain=entry")["lines"])
+        wide=function("wide-min","48 89 c8 48 39 d1 48 0f 47 c2 c3")
+        assert "return min(u64(arg1), u64(arg2));" in wide,wide
+        replaced=function("replaced","89 c8 39 d1 ba 01 00 00 00 0f 47 c2 c3")
+        assert " ? 1 : u32(arg1)" in replaced and "min(" not in replaced
+        equal=function("equality","89 c8 39 d1 0f 44 c2 c3")
+        assert " == " in equal and "min(" not in equal and "max(" not in equal
+        fallback=function("sum-or-default","8d 04 11 85 c0 ba 17 00 00 00 0f 44 c2 c3")
+        assert "return (u32(arg1 + arg2) ?: 23);" in fallback,fallback
+        masked=function("test-mask","8d 04 11 85 c8 ba 17 00 00 00 0f 44 c2 c3")
+        assert " ? " in masked and " ?: " not in masked,masked
+        partial_test=function("low-test","48 8d 04 11 85 c0 ba 17 00 00 00 48 0f 44 c2 c3")
+        assert " ? " in partial_test and " ?: " not in partial_test,partial_test
         setcc = function("set", "31 c0 39 d1 0f 92 c0 c3")
         assert "return (u32(arg1) < u32(arg2));" in setcc, setcc
         load = function("load", "8b 01 83 c0 07 c3")
@@ -298,7 +314,7 @@ def main():
         tls = function("seg", "65 48 8b 04 25 60 00 00 00 c3")
         assert "gs.base" in tls, tls
         loop = function("loop", "01 c8 ff ca 75 fa c3")
-        assert "do {" in loop and "} while (!ZF);" in loop and "dec edx" in loop, loop
+        assert "do {" in loop and "} while (edx != 0);" in loop and "dec edx" in loop, loop
         simd = function("simd", "66 0f ef c0 c3")
         assert "asm { pxor xmm0, xmm0 }" in simd, simd
         assert query("--explain=entry")["scope"].startswith("assembly")

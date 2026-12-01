@@ -247,10 +247,41 @@ NativeAnswer raw_bytes(const native::Image &image, std::string_view selection, s
     }
     return answer;
 }
+std::string memory_access(const native::Image &image,std::uint32_t ip,std::uint32_t target,
+                          const ZydisDecodedInstruction &ins,const ZydisDecodedOperand *ops) {
+    if (ins.meta.category==ZYDIS_CATEGORY_PREFETCH || ins.meta.category==ZYDIS_CATEGORY_PREFETCHWT1 ||
+        ins.mnemonic==ZYDIS_MNEMONIC_CLFLUSH || ins.mnemonic==ZYDIS_MNEMONIC_CLFLUSHOPT ||
+        ins.mnemonic==ZYDIS_MNEMONIC_CLWB) return {};
+    for (unsigned i=0;i<ins.operand_count_visible;++i) {
+        const auto &v=ops[i];
+        if (v.type!=ZYDIS_OPERAND_TYPE_MEMORY || v.mem.type!=ZYDIS_MEMOP_TYPE_MEM ||
+            (v.mem.base!=ZYDIS_REGISTER_RIP && v.mem.base!=ZYDIS_REGISTER_EIP) ||
+            v.mem.segment==ZYDIS_REGISTER_FS || v.mem.segment==ZYDIS_REGISTER_GS) continue;
+        ZyanU64 address;
+        if (!ZYAN_SUCCESS(ZydisCalcAbsoluteAddress(&ins,&v,image.pe.image_base+ip,&address)) ||
+            image.from_va(address)!=target) continue;
+        // A register bit index is signed and can select a different word on
+        // either side of the encoded address. Only the base is a direct xref.
+        if ((ins.mnemonic==ZYDIS_MNEMONIC_BT || ins.mnemonic==ZYDIS_MNEMONIC_BTS ||
+             ins.mnemonic==ZYDIS_MNEMONIC_BTR || ins.mnemonic==ZYDIS_MNEMONIC_BTC) &&
+            i==0 && ins.operand_count_visible==2 && ops[1].type==ZYDIS_OPERAND_TYPE_REGISTER)
+            return "bit-string base (index "+std::string(ZydisRegisterGetString(ops[1].reg.value))+")";
+        std::string action;
+        if (v.actions & ZYDIS_OPERAND_ACTION_READ) action="read";
+        else if (v.actions & ZYDIS_OPERAND_ACTION_CONDREAD) action="conditional-read";
+        if (v.actions & ZYDIS_OPERAND_ACTION_MASK_WRITE) {
+            if (!action.empty()) action+='/';
+            action+=v.actions & ZYDIS_OPERAND_ACTION_WRITE ? "write" : "conditional-write";
+        }
+        return action;
+    }
+    return {};
+}
+
 NativeAnswer query_image(const native::Image &image, const std::filesystem::path &path, NativeMode mode,
                          std::string_view location, std::uint32_t limit, std::string_view from, std::uint32_t skip,
                          native::ReferenceIndex &index, const std::filesystem::path &cache, native::RecentFunction *recent,
-                         std::optional<native::FlowSession> &flow, GpuMode gpu) {
+                         std::optional<native::FlowSession> &flow, GpuMode gpu,bool describe_memory) {
     NativeAnswer answer;
     if (mode == NativeMode::LinearAssembly) return linear_assembly(image, location, limit);
     std::string_view address = location, reg;
@@ -323,7 +354,7 @@ NativeAnswer query_image(const native::Image &image, const std::filesystem::path
         if (string_hit) return index.string_uses(image,cache,*rva,wide,limit,skip);
         auto result = index.find(image, cache, *rva, limit, skip);
         if (std::any_of(result.lines.begin(),result.lines.end(),[](const auto &l){ return l.text == "memory"; }) &&
-            !image.import_slot_name(*rva).empty()) {
+            (describe_memory || !image.import_slot_name(*rva).empty())) {
             ZydisDecodedInstruction ins;
             ZydisDecodedOperand operands[ZYDIS_MAX_OPERAND_COUNT_VISIBLE];
             for (auto &line : result.lines) {
@@ -331,6 +362,10 @@ NativeAnswer query_image(const native::Image &image, const std::filesystem::path
                     !ins.operand_count_visible) continue;
                 auto name = native::import_target(image,line.rva,ins,operands[0]);
                 if (!name.empty()) line.text = (ins.mnemonic == ZYDIS_MNEMONIC_CALL ? "call " : "jmp ") + name;
+                else if (describe_memory) {
+                    auto action=memory_access(image,line.rva,*rva,ins,operands);
+                    if (!action.empty()) line.text=std::move(action);
+                }
             }
         }
         return result;
@@ -532,8 +567,17 @@ NativeAnswer visit_native_session(const std::filesystem::path &path, std::option
                 }
             }
             const std::filesystem::path empty;
-            auto result = query_image(image, selected, request.mode, request.location, request.limit, request.from,
-                                      request.skip, index, cache ? *cache : empty, function, flow, gpu);
+            const bool evidence=request.mode==NativeMode::Branch || request.mode==NativeMode::Origin;
+            auto result = query_image(image, selected, request.mode, request.location, evidence ? UINT32_MAX : request.limit,
+                                      request.from,request.skip,index,cache ? *cache : empty,function,flow,gpu,request.describe_memory);
+            if (evidence) {
+                const auto total=result.lines.size();
+                const auto first=std::min<std::size_t>(request.skip,total);
+                const auto last=first+std::min<std::size_t>(request.limit,total-first);
+                result.limited=last<total;
+                result.lines.resize(last);
+                result.lines.erase(result.lines.begin(),result.lines.begin()+first);
+            }
             annotate(result);
             return result;
         });

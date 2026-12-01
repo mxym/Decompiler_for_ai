@@ -125,6 +125,44 @@ std::optional<std::string> condition(const Comparison &c, ZydisMnemonic branch) 
     return left + rel.op + right;
 }
 
+std::string select_value(const Comparison &cmp,ZydisMnemonic branch,const std::string &predicate,
+                         const std::string &yes,const std::string &no) {
+    if (yes==no) return yes;
+    if (branch==ZYDIS_MNEMONIC_JZ || branch==ZYDIS_MNEMONIC_JNZ) {
+        const Value *tested=nullptr;
+        if (cmp.test && cmp.left.text==cmp.right.text) tested=&cmp.left;
+        else if (!cmp.test && cmp.right.text=="0") tested=&cmp.left;
+        else if (!cmp.test && cmp.left.text=="0") tested=&cmp.right;
+        const auto &nonzero=branch==ZYDIS_MNEMONIC_JNZ ? yes : no;
+        // The GNU conditional evaluates a compound value once and keeps the
+        // fallback lazy. A narrower flag test cannot stand for the full value.
+        if (tested && tested->precedence!=Atom && tested->text==nonzero)
+            return "("+nonzero+" ?: "+(branch==ZYDIS_MNEMONIC_JNZ ? no : yes)+")";
+    }
+    // Match the compared values, not the register names. A MOV between CMP
+    // and CMOV may have replaced either register without disturbing flags.
+    const bool forward=yes==cmp.left.text && no==cmp.right.text;
+    const bool reverse=yes==cmp.right.text && no==cmp.left.text;
+    if (!cmp.test && (forward || reverse) && cmp.left.width==cmp.right.width &&
+        (cmp.left.width==32 || cmp.left.width==64)) {
+        const bool less=branch==ZYDIS_MNEMONIC_JB || branch==ZYDIS_MNEMONIC_JBE ||
+                        branch==ZYDIS_MNEMONIC_JL || branch==ZYDIS_MNEMONIC_JLE;
+        const bool greater=branch==ZYDIS_MNEMONIC_JNB || branch==ZYDIS_MNEMONIC_JNBE ||
+                           branch==ZYDIS_MNEMONIC_JNL || branch==ZYDIS_MNEMONIC_JNLE;
+        if (less || greater) {
+            const auto signed_order=relation(false,branch).signed_operands;
+            const auto bits=cmp.left.width;
+            auto argument=[&](const Value &v) {
+                return signed_order || bits==64 ? cast(bits,low_term(v,bits,0),signed_order) : v.text;
+            };
+            auto expr=std::string(less==forward ? "min(" : "max(")+argument(cmp.left)+", "+argument(cmp.right)+")";
+            // A signed comparison still selects the original register bits.
+            return signed_order ? cast(bits,expr) : expr;
+        }
+    }
+    return "("+predicate+" ? "+yes+" : "+no+")";
+}
+
 ZydisMnemonic branch_for_select(ZydisMnemonic m) {
     switch (m) {
     case ZYDIS_MNEMONIC_CMOVB:
@@ -331,9 +369,7 @@ std::optional<std::string> evaluate(const FunctionCode &code, std::uint32_t ip, 
             auto no = evaluate(code, next, s, fuel, depth + 1);
             if (!yes || !no || yes->size() + no->size() + pred->size() > 500)
                 return {};
-            if (*yes == *no)
-                return yes;
-            return "(" + *pred + " ? " + *yes + " : " + *no + ")";
+            return select_value(*s.cmp,m,*pred,*yes,*no);
         }
         if (m == ZYDIS_MNEMONIC_CMP || m == ZYDIS_MNEMONIC_TEST) {
             auto a = operand(s, op.ops[0], op.ops[0].size), b = operand(s, op.ops[1], op.ops[0].size);
@@ -353,7 +389,7 @@ std::optional<std::string> evaluate(const FunctionCode &code, std::uint32_t ip, 
                 auto rhs = operand(s, op.ops[1], op.ops[0].size);
                 if (!old || !rhs || op.ops[0].size < 32)
                     return {};
-                s.regs[*id] = {"(" + *pred + " ? " + rhs->text + " : " + old->text + ")", op.ops[0].size};
+                s.regs[*id] = {select_value(*s.cmp,cc,*pred,rhs->text,old->text),op.ops[0].size};
             } else {
                 if (s.regs[*id].text != "0")
                     return {};

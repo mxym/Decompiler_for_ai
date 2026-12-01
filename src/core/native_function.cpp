@@ -1126,8 +1126,33 @@ FunctionBody plan_body(FunctionCode &code) {
 // their own instruction address, including RIP-relative loads inside a guard.
 std::string render_condition(const Image &image, const FunctionCode &code, const BodyRow &row, bool compact) {
     const auto &op = *row.op;
-    if (!op.comparisons)
-        return std::string("} while (") + flags_test(op.ins.mnemonic) + (compact ? ")" : ");");
+    if (!op.comparisons) {
+        std::string condition=flags_test(op.ins.mnemonic);
+        const auto branch=code.ops.find(row.rva);
+        if (branch!=code.ops.begin() && !op.incoming) {
+            const auto prior=std::prev(branch);
+            const auto &[ip,writer]=*prior;
+            const auto m=writer.ins.mnemonic, j=op.ins.mnemonic;
+            if (ip+writer.ins.length==row.rva && !(writer.ins.attributes & special_prefix)) {
+                // When other code still observes the flags, retain CMP itself.
+                // Only repeat pure register expressions in the loop condition.
+                if ((m==ZYDIS_MNEMONIC_CMP || m==ZYDIS_MNEMONIC_TEST) &&
+                    writer.ops[0].type==ZYDIS_OPERAND_TYPE_REGISTER &&
+                    (writer.ops[1].type==ZYDIS_OPERAND_TYPE_REGISTER || writer.ops[1].type==ZYDIS_OPERAND_TYPE_IMMEDIATE) &&
+                    comparison_supported(m,j))
+                    condition=predicate(image,prior,j,compact);
+                else if (result_sets_zero_sign(writer.ins,writer.ops)) {
+                    const auto name=reg(writer.ops[0].reg.value);
+                    if (j==ZYDIS_MNEMONIC_JZ || j==ZYDIS_MNEMONIC_JNZ)
+                        condition=name+(j==ZYDIS_MNEMONIC_JZ ? " == 0" : " != 0");
+                    else if (j==ZYDIS_MNEMONIC_JS || j==ZYDIS_MNEMONIC_JNS)
+                        condition="i"+std::to_string(writer.ops[0].size)+"("+name+")"+
+                                  (j==ZYDIS_MNEMONIC_JS ? " < 0" : " >= 0");
+                }
+            }
+        }
+        return "} while ("+condition+(compact ? ")" : ");");
+    }
     auto it = code.ops.find(row.rva);
     std::string result = op.loop_latch ? "} while (" : "if (";
     for (unsigned i = 0; i < op.comparisons; ++i) {

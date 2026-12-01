@@ -312,7 +312,78 @@ def check(exe, root):
     joined,_=program([body])
     path.write_bytes(joined)
     origin=query("--origin=1009,edx","--gpu=off")
-    assert not origin["lines"] and "join" in origin["scope"],origin
+    assert "join" in origin["scope"] and [r["rva"] for r in origin["lines"]]==[0x1000,0x1004],origin
+    assert "arg2" in origin["lines"][0]["text"] and "0x07" in origin["lines"][1]["text"]
+    for cmd,where in (("origin","1009,edx"),("branch","1002")):
+        full,first,second,past=session(f"{cmd} {where}\n{cmd} {where} 1\n{cmd} {where} 1 1\n{cmd} {where} 1 2\n")
+        assert full["lines"]==first["lines"]+second["lines"] and first["next_skip"]==1 and not second["limited"]
+        assert not past["lines"]
+        assert query(f"--{cmd}={where}","--native-limit=1","--native-skip=1")["lines"]==second["lines"]
+
+    # A local read-only leaf preserves this otherwise volatile pointer. The
+    # two real edges contribute the first value and the value on a later lap.
+    scan=bytes.fromhex("85 d2 74 0d e8 17 00 00 00 48 83 c1 10 ff ca 75 f3 c3")
+    for callee,proves_step in (("8b 41 08 c3",True),("b5 00 c3",False),
+                               ("48 89 0c 24 c3",False),("ff e1",False)):
+        path.write_bytes(program([scan,bytes.fromhex(callee)])[0])
+        origin=query("--origin=1004,rcx")
+        assert ("each iteration: rcx += 16" in str(origin))==proves_step,origin
+        if proves_step:
+            assert [l["rva"] for l in origin["lines"]]==[0x1000,0x1009] and "arg1" in str(origin)
+        assert query("--origin=1004,rcx","--gpu=off")==origin
+
+    # One loop edge is the invocation itself. A second way to reach the
+    # latch can skip the update, so the constant step no longer holds.
+    path.write_bytes(program([bytes.fromhex("48 83 e9 08 75 fa c3")])[0])
+    assert "each iteration: rcx -= 8" in str(query("--origin=1000,rcx"))
+    path.write_bytes(program([bytes.fromhex("85 d2 74 04 48 83 c1 08 85 c0 75 f4 c3")])[0])
+    assert "each iteration:" not in str(query("--origin=1000,rcx"))
+
+    # All paths cross the same earlier write; deduplicate the evidence.
+    path.write_bytes(program([bytes.fromhex("ba 05 00 00 00 85 c9 74 01 90 89 d0 c3")])[0])
+    assert [l["rva"] for l in query("--origin=100a,edx")["lines"]]==[0x1000]
+
+    # Conditional moves select between the new source and the old destination.
+    path.write_bytes(program([bytes.fromhex("ba 0b 00 00 00 b8 16 00 00 00 85 c9 0f 44 d0 89 d0 c3")])[0])
+    origin=query("--origin=100f,edx")
+    assert [l["rva"] for l in origin["lines"]]==[0x100c,0x100a,0x1005,0x1000],origin
+    assert origin["lines"][2]["text"].startswith("if true: mov eax, 0x16")
+    assert origin["lines"][3]["text"].startswith("if false: mov edx, 0x0B")
+    pages=session("origin 100f,edx 2\norigin 100f,edx 2 2\n")
+    assert pages[0]["next_skip"]==2 and pages[0]["lines"]+pages[1]["lines"]==origin["lines"]
+    path.write_bytes(program([bytes.fromhex("0f 44 d0 c3")])[0])
+    origin=query("--origin=1003,edx")
+    assert "if true: eax (source unresolved)" in str(origin) and "if false: entry edx (Win64 arg2)" in str(origin)
+    assert "unresolved" in origin["scope"] and "flags:" not in str(origin["lines"])
+    path.write_bytes(program([bytes.fromhex("85 c9 0f 44 12 c3")])[0])
+    origin=query("--origin=1005,edx")
+    assert "if true:" in str(origin) and "[rdx]" in str(origin) and "if false: entry edx (Win64 arg2)" in str(origin)
+    path.write_bytes(program([bytes.fromhex("85 c9 0f 44 d0 41 0f 45 d0 c3")])[0])
+    origin=query("--origin=1009,edx")
+    assert "if true: entry r8d (Win64 arg3)" in str(origin) and "unresolved" in origin["scope"]
+    path.write_bytes(program([bytes.fromhex("85 c9 66 0f 44 d0 c3")])[0])
+    assert "unresolved" in query("--origin=1006,edx")["scope"]
+
+    # Only the delivered xref rows need operand decoding. The original JSON
+    # category remains available to existing index consumers.
+    data=image()
+    cursor=0x1000
+    for prefix,trailing in (("8b 05",""),("89 0d",""),("83 05","01"),("f0 0f b1 15",""),("48 8d 05",""),
+                            ("0f a3 0d",""),("0f ab 0d",""),("0f b3 0d",""),("0f bb 0d",""),("0f ba 2d","20")):
+        head,tail=bytes.fromhex(prefix),bytes.fromhex(trailing)
+        length=len(head)+4+len(tail)
+        at=0x200+cursor-0x1000
+        data[at:at+length]=head+struct.pack("<i",0x2000-cursor-length)+tail
+        cursor+=length
+    data[0x200+cursor-0x1000]=0xc3
+    path.write_bytes(data)
+    plain=query("--xref=2000")
+    detailed=json.loads(run("--session-compact",commands="xref 2000 16\n").stdout)
+    assert [r["text"] for r in plain["lines"]]==["memory"]*4+["address"]+["memory"]*5
+    assert [r["text"] for r in detailed["lines"]]==(
+        ["read","write","read/write","read/conditional-write","address"]+["bit-string base (index ecx)"]*4+["read/write"])
+    assert [r["rva"] for r in plain["lines"]]==[r["rva"] for r in detailed["lines"]]
+    assert "read/conditional-write" in run("--xref=2000").stdout
 
     data=image()
     base=0x140000000

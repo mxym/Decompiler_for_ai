@@ -64,10 +64,6 @@ bool table_address(const Instruction &v) {
     return v.m==ZYDIS_MNEMONIC_LEA && reg(v.a,64) && v.b.type==ZYDIS_OPERAND_TYPE_MEMORY &&
         v.address_width==64 && v.b.mem.base==ZYDIS_REGISTER_RIP && v.b.mem.index==ZYDIS_REGISTER_NONE;
 }
-bool nonvolatile(ZydisRegister r) {
-    return r==ZYDIS_REGISTER_RBX || r==ZYDIS_REGISTER_RBP || r==ZYDIS_REGISTER_RSI || r==ZYDIS_REGISTER_RDI ||
-           (r>=ZYDIS_REGISTER_R12 && r<=ZYDIS_REGISTER_R15);
-}
 // GCC can hoist the table address into a callee-saved register before the
 // dispatch loop. Establish one entry path; alternate entrances stay partial.
 std::optional<Instruction> entry_base(const Image &image, std::uint32_t start, std::uint32_t load,
@@ -89,7 +85,7 @@ std::optional<Instruction> entry_base(const Image &image, std::uint32_t start, s
             const auto target=ins.raw.imm[0].is_relative && dest>=0 && dest<image.pe.image_size ?
                 std::optional{static_cast<std::uint32_t>(dest)} : std::nullopt;
             if (exits.stops(ip,target)) return {};
-            if (!nonvolatile(base)) definition.reset();
+            if (!win64_nonvolatile_gpr(base)) definition.reset();
         } else if (cat==ZYDIS_CATEGORY_UNCOND_BR || cat==ZYDIS_CATEGORY_RET || cat==ZYDIS_CATEGORY_SYSRET ||
                    cat==ZYDIS_CATEGORY_INTERRUPT || cat==ZYDIS_CATEGORY_SYSTEM || cat==ZYDIS_CATEGORY_SYSCALL ||
                    ins.mnemonic==ZYDIS_MNEMONIC_HLT || undefined_opcode(ins.mnemonic)) return {};

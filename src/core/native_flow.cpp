@@ -430,6 +430,9 @@ struct Graph {
                                    [](const Op &op, unsigned at) { return op.ip < at; });
         return it == code.ops.end() || it->ip != ip ? missing : owner[it - code.ops.begin()];
     }
+    std::span<const unsigned> predecessors(unsigned block) const {
+        return std::span(parents).subspan(offsets[block],offsets[block+1]-offsets[block]);
+    }
     bool device_result(gpu::Device &d, unsigned target, GuardResult &result) {
         // Each conditional edge can produce at most one row.
         const auto capacity = static_cast<cl_uint>(branches.size());
@@ -537,6 +540,113 @@ struct Graph {
         return result;
     }
 };
+
+// A simple induction proof needs a single entry path and a single complete
+// path back to the header. A side entrance, nested loop or exhausted budget
+// falls through to ordinary reaching definitions.
+bool single_path(const Graph &g,unsigned from,unsigned to,bool function_entry,std::vector<std::uint32_t> &ips) {
+    ips.clear();
+    for (;;) {
+        const auto &b=g.blocks[from];
+        if (b.last-b.first+1>128-ips.size()) return false;
+        for (auto i=b.last+1;i>b.first;--i) ips.push_back(g.code.ops[i-1].ip);
+        const auto pred=g.predecessors(from);
+        if (from==to) {
+            if (function_entry && !pred.empty()) return false;
+            std::reverse(ips.begin(),ips.end());
+            return true;
+        }
+        if (!from || pred.size()!=1) return false;
+        from=pred.front();
+    }
+}
+
+std::optional<NativeAnswer> loop_origin(const Graph &g,const Image &image,unsigned header,std::uint32_t entry,
+                                       std::string_view reg,bool known_entry) {
+    const auto pred=g.predecessors(header);
+    if (pred.size()+(header==0)!=2) return {};
+    std::vector<std::uint32_t> cycle,initial;
+    const auto use=g.code.ops[g.blocks[header].first].ip;
+    for (auto latch : pred) {
+        if (!single_path(g,latch,header,false,cycle)) continue;
+        if (header) {
+            const auto pre=pred[latch==pred.front() ? 1 : 0];
+            if (!single_path(g,pre,0,true,initial)) continue;
+        }
+        auto effect=loop_register_effect(image,cycle,reg);
+        if (!effect.proved) return {};
+        OriginScan source;
+        auto out=local_query(image,NativeMode::Origin,entry,use,reg,UINT32_MAX,initial,known_entry,&source);
+        const bool initial_unknown=source.uncertain || !source.pending.empty();
+        if (!effect.update && out.lines.empty()) return {};
+        out.scope=std::string(effect.update ? "loop-carried " : "loop invariant ")+std::string(reg)+" at +0x"+hex_rva(use);
+        if (initial_unknown) out.scope+="; initial source unresolved";
+        if (effect.update) {
+            if (!out.lines.empty()) out.lines.front().text.insert(0,"initial: ");
+            effect.update->text.insert(0,"each iteration: ");
+            out.lines.push_back(std::move(*effect.update));
+        }
+        return out;
+    }
+    return {};
+}
+
+NativeAnswer join_origin(const Graph &g,const Image &image,unsigned header,std::uint32_t entry,
+                         std::string_view reg,bool known_entry) {
+    if (auto loop=loop_origin(g,image,header,entry,reg,known_entry)) return std::move(*loop);
+    const auto use=g.code.ops[g.blocks[header].first].ip;
+    NativeAnswer out;
+    bool unknown=false, bounded=false;
+    auto add_entry=[&] {
+        if (!known_entry) { unknown=true; return; }
+        auto root=local_query(image,NativeMode::Origin,entry,use,reg,1,std::span<const std::uint32_t>{},true);
+        if (root.lines.empty()) unknown=true;
+        else out.lines.push_back(std::move(root.lines.front()));
+    };
+    if (!header) add_entry();
+    // Work only on predecessors relevant to this register. Shared ancestors
+    // and paths around a back edge are visited once, regardless of graph size.
+    constexpr unsigned max_blocks=64,max_ops=512;
+    std::vector<unsigned> todo;
+    auto enqueue=[&](unsigned block) {
+        for (auto parent : g.predecessors(block)) {
+            if (std::find(todo.begin(),todo.end(),parent)!=todo.end()) continue;
+            if (todo.size()==max_blocks) { bounded=true; break; }
+            todo.push_back(parent);
+        }
+    };
+    enqueue(header);
+    unsigned remaining=max_ops;
+    for (std::size_t i=0;i<todo.size();++i) {
+        const auto id=todo[i];
+        const auto &b=g.blocks[id];
+        std::array<std::uint32_t,128> path;
+        const auto size=std::min<unsigned>({b.last-b.first+1,remaining,static_cast<unsigned>(path.size())});
+        if (!size) { bounded=true; break; }
+        for (unsigned j=0;j<size;++j) path[j]=g.code.ops[b.last+1-size+j].ip;
+        remaining-=size;
+        OriginScan scan;
+        scan.first_write_only=true;
+        auto source=local_query(image,NativeMode::Origin,entry,use,reg,1,std::span(path).first(size),false,&scan);
+        if (!source.lines.empty()) out.lines.push_back(std::move(source.lines.front()));
+        unknown|=scan.uncertain || !source.error.empty();
+        if (scan.pending.empty()) continue;
+        if (size<b.last-b.first+1) { bounded=true; continue; }
+        if (!id) add_entry();
+        if (id && g.predecessors(id).empty()) unknown=true;
+        enqueue(id);
+    }
+    std::sort(out.lines.begin(),out.lines.end(),[](const auto &a,const auto &b){
+        return a.rva!=b.rva ? a.rva<b.rva : a.text<b.text;
+    });
+    out.lines.erase(std::unique(out.lines.begin(),out.lines.end(),[](const auto &a,const auto &b){
+        return a.rva==b.rva && a.text==b.text;
+    }),out.lines.end());
+    out.scope="reaching definitions at control-flow join";
+    if (bounded) out.scope+="; partial: predecessor search budget";
+    else if (unknown || out.lines.empty()) out.scope+="; additional sources unresolved";
+    return out;
+}
 } // namespace
 struct FlowSession::State {
     const Image &image;
@@ -711,22 +821,30 @@ NativeAnswer FlowSession::local(FlowRange range, std::uint32_t target, NativeMod
     std::array<std::uint32_t,128> history;
     auto begin=history.size();
     bool reached=false, join=false;
-    // A join or a back edge ends the proof. Exclude the use itself.
+    // Try the local definition first. Only a register still live at a join
+    // needs predecessor analysis. Exclude the use itself.
     while (true) {
         const auto first=g.blocks[block].first;
         while (pos>first && begin) history[--begin]=ops[--pos].ip;
         if (!begin || pos!=first) break;
-        if (ops[first].ip==range.start && g.offsets[block]==g.offsets[block+1]) { reached=true; break; }
-        join=g.offsets[block+1]-g.offsets[block]>1;
-        if (mode==NativeMode::Branch || !g.code.partial.empty() || g.offsets[block+1]-g.offsets[block]!=1) break;
-        const auto parent=g.parents[g.offsets[block]];
-        if (g.blocks[parent].last>=first) break;
-        block=parent;
-        pos=g.blocks[parent].last+1;
+        const auto pred=g.predecessors(block);
+        if (ops[first].ip==range.start) { reached=pred.empty(); join=!reached; break; }
+        join=pred.size()>1;
+        if (mode==NativeMode::Branch || !g.code.partial.empty() || pred.size()!=1) break;
+        block=pred.front();
+        pos=g.blocks[block].last+1;
     }
+    OriginScan source;
     auto result=local_query(state->image,mode,range.start,target,reg,limit,
-                            std::span(history).subspan(begin),function_entry && reached);
-    if (join && result.scope.find("unresolved")!=std::string::npos) result.scope+=" at control-flow join";
+                            std::span(history).subspan(begin),function_entry && reached,&source);
+    if (join && !source.pending.empty() && g.code.partial.empty()) {
+        auto extra=join_origin(g,state->image,block,range.start,source.pending,function_entry);
+        result.scope=std::move(extra.scope);
+        for (auto &row : extra.lines) {
+            if (result.lines.size()>=limit) { result.limited=true; break; }
+            result.lines.push_back(std::move(row));
+        }
+    }
     if (!g.code.partial.empty()) result.scope+="; partial: "+g.code.partial;
     return result;
 }

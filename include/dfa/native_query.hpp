@@ -42,6 +42,7 @@ struct NativeRequest {
     std::string_view location;
     std::uint32_t limit, skip;
     std::string_view from;
+    bool describe_memory = false;
 };
 using SessionLookup = std::function<NativeAnswer(const NativeRequest &)>;
 using SessionVisitor = std::function<NativeAnswer(const SessionLookup &)>;

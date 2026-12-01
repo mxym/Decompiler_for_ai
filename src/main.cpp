@@ -134,9 +134,8 @@ Options parse(const std::vector<std::string> &args) {
         throw std::invalid_argument("--from requires --explain, --branch, --origin or --guards");
     if (o.all_rows && (o.mode != Mode::LinearAssembly || o.address == "-"))
         throw std::invalid_argument("--native-limit=all requires one --linear-asm selection");
-    if (o.skip && (o.mode == Mode::Assembly || o.mode == Mode::LinearAssembly || o.mode == Mode::Bytes ||
-                   o.mode == Mode::Branch || o.mode == Mode::Origin))
-        throw std::invalid_argument("--native-skip requires a paged reference or function query");
+    if (o.skip && (o.mode == Mode::Assembly || o.mode == Mode::LinearAssembly || o.mode == Mode::Bytes))
+        throw std::invalid_argument("use the next address for assembly and byte queries");
     o.search.json_lines = o.json;
     o.search.gpu = o.gpu;
     o.search.chinese_labels = o.zh;
@@ -228,7 +227,7 @@ int run(Options o, bool json_errors) {
             }
         }
         return stream ? read_native_addresses(lookup, o.mode, o.limit, o.skip, o.from, o.compact)
-                      : lookup({o.mode, o.address, o.limit, o.skip, o.from});
+                      : lookup({o.mode, o.address, o.limit, o.skip, o.from,!o.json});
     }, o.search.zip_member_bytes, o.gpu, o.search.ignore_case);
     if (!answer.error.empty()) throw std::runtime_error(answer.error);
     if (stream || o.all_rows) return 0;

@@ -128,7 +128,8 @@ inline void write_native_json(const dfa::NativeAnswer &answer, dfa::NativeMode m
     }
     else if (answer.limited && (mode == dfa::NativeMode::Decompile || mode == dfa::NativeMode::Explain ||
                                 mode == dfa::NativeMode::FunctionAssembly || mode == dfa::NativeMode::Ghidra ||
-                                mode == dfa::NativeMode::References || mode == dfa::NativeMode::Guards))
+                                mode == dfa::NativeMode::References || mode == dfa::NativeMode::Guards ||
+                                mode == dfa::NativeMode::Branch || mode == dfa::NativeMode::Origin))
         std::cout << ",\"next_skip\":" << std::uint64_t(skip) + limit;
     if (answer.resume_rva)
         std::cout << ",\"resume_from\":\"0x" << std::hex << *answer.resume_rva << std::dec << '"';
@@ -189,8 +190,7 @@ inline bool parse_session_row(std::string_view row, dfa::NativeRequest &request)
     };
     if (n >= 3 && (!number(fields[2],request.limit) || !request.limit || request.limit > 4096)) return false;
     if (n >= 4 && !number(fields[3],request.skip)) return false;
-    if (request.skip && (request.mode == M::Assembly || request.mode == M::LinearAssembly || request.mode == M::Bytes ||
-                         request.mode == M::Origin || request.mode == M::Branch)) return false;
+    if (request.skip && (request.mode == M::Assembly || request.mode == M::LinearAssembly || request.mode == M::Bytes)) return false;
     if (n == 5) {
         if (request.mode != M::Explain && request.mode != M::Branch && request.mode != M::Origin && request.mode != M::Guards) return false;
         request.from = fields[4];
@@ -277,7 +277,7 @@ inline dfa::NativeAnswer read_native_addresses(const dfa::SessionLookup &lookup,
     char row[65537];
     while (std::cout) {
         dfa::NativeAnswer result;
-        dfa::NativeRequest request{mode, {}, limit, skip, from};
+        dfa::NativeRequest request{mode, {}, limit, skip, from,compact};
         if (std::cin.getline(row, sizeof(row))) {
             auto size = static_cast<std::size_t>(std::cin.gcount()) - (std::cin.eof() ? 0 : 1);
             if (size && row[size - 1] == '\r')
