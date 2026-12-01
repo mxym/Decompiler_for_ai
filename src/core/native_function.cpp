@@ -1419,6 +1419,8 @@ NativeAnswer LargeBodyPages::page(const Image &image, std::span<const FlowInstru
     if (!partial.empty()) answer.scope+="; partial: "+partial;
     bool inline_asm=false;
     for (; n<windows; ++n) {
+        if (recent[active].index != n) active ^= 1;
+        auto &[window, selected] = recent[active];
         if (selected!=n) {
             const auto part=ops.subspan(n*width,std::min(width,ops.size()-n*width));
             window.reset(part.front().ip);

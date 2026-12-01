@@ -106,11 +106,15 @@ NativeAnswer explain_function(const Image &image, std::uint32_t start, std::opti
                               NativeMode mode, std::uint32_t limit, std::uint32_t skip, RecentFunction *recent = nullptr,
                               bool fragment = false, bool *large = nullptr);
 
-// A lightweight graph owns the complete instruction order. Only one window
-// retains full operands; row offsets survive eviction and support random seeks.
+// Row offsets survive eviction. Two operand windows let the reader jump
+// between a condition and a distant body without decoding either window again.
 struct LargeBodyPages {
-    RecentFunction window;
-    std::size_t selected = SIZE_MAX;
+    struct Window {
+        RecentFunction function;
+        std::size_t index = SIZE_MAX;
+    };
+    std::array<Window,2> recent;
+    unsigned active = 0;
     std::vector<std::array<std::size_t,2>> offsets{{0,0}};
     NativeAnswer page(const Image &image, std::span<const FlowInstruction> ops,
                       const std::map<std::uint32_t,SwitchTable> &switches, const TransferNotes &transfers,

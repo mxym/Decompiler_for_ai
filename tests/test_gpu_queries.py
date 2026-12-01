@@ -340,6 +340,19 @@ def check(exe, mode, tmp):
         cmd = f"function-asm {starts[0]:x},{starts[1]:x} 3\n"
         answers, first_trace = run(code, cmd, gpu="auto")
         assert answers == run(code, cmd, gpu="off")[0] and re.search(r"pages=[1-9]", first_trace), first_trace
+
+    # Cached instruction order must work with new page sizes, inferred or
+    # partial listings, duplicate ranges, and alternate addresses in one function.
+    first_batch = f"function-asm {','.join(addrs)} 5\n"
+    selected = ",".join((addrs[9], addrs[6], "unmapped", f"{starts[0]+2:x}", addrs[9], addrs[-1]))
+    requests = [first_batch, f"function-asm {selected} 3 4\n",
+                f"function-asm {selected} 65 4100\n", f"function-asm {selected} 1\n"]
+    session, reused_trace = run(code, "".join(requests))
+    assert session == [run(code, request, gpu="off")[0][0] for request in requests]
+    if mode == "on":
+        _, first_trace = run(code, first_batch)
+        counters = r"\b(?:decode|pages|functions|upload)=(\d+)"
+        assert re.findall(counters, first_trace) == re.findall(counters, reused_trace), reused_trace
     data = f"guards {starts[0] + 7:x}\nguards {starts[0] + 4:x}\nguards {starts[0] + 8:x}\nguards {starts[11] + 8:x}\n"
     answers, trace = run(code, data)
     assert (
@@ -370,6 +383,23 @@ def check(exe, mode, tmp):
         launches = re.search(r"\bdecode=(\d+)", batch_trace)
         assert launches and int(launches[1]) >= 2, batch_trace
 
+    # Many addresses can resolve to just two functions. Preserve every spelling
+    # and its position in the reply while staging the two extents only once.
+    roots = [f"{entries[i]:x}" for i in (0, 1)]
+    aliases = [f"{entries[i % 2] + i % 16:x}" for i in range(96)]
+    def batch_command(addresses):
+        return f"function-asm {','.join(addresses)} 8\n"
+
+    unique, unique_trace = run(code, batch_command(roots))
+    repeated, repeated_trace = run(code, batch_command(aliases))
+    expected = unique[0]["functions"]
+    for i, entry in enumerate(repeated[0]["functions"]):
+        assert entry == {**expected[i % 2], "address": aliases[i]}, entry
+    assert len(repeated[0]["functions"]) == len(aliases)
+    if mode == "on":
+        assert re.findall(r"\b(?:decode|upload)=(\d+)", repeated_trace) == re.findall(
+            r"\b(?:decode|upload)=(\d+)", unique_trace), repeated_trace
+
     # Cross the ordinary function view's 4096 instruction cap. All direct taken
     # edges jump to the last return. The first return is reached by fall-through.
     count = 6500
@@ -381,7 +411,7 @@ def check(exe, mode, tmp):
         )
         + b"\xc3\xc3"
     )
-    pe, starts = program([wide_cfg])
+    pe, starts = program([wide_cfg, bodies[0]])
     code.write_bytes(pe)
     a, b = starts[0] + tail, starts[0] + tail - 1
     query = f"guards {a:x} 1\nguards {b:x} 2\nguards {b:x} 2 2\nguards {a:x} 1\n"
@@ -394,6 +424,15 @@ def check(exe, mode, tmp):
     )
     if mode == "on":
         assert re.search(r"guards=[1-9]", trace), trace
+
+    # Looking up another function's condition must keep the original graph and its results.
+    pair = f"guards {a:x} 1\nguards {starts[1]+7:x} 2\n"
+    once, once_trace = run(code, pair)
+    twice, twice_trace = run(code, pair * 2)
+    assert twice == once * 2 and all(page["lines"] for page in once)
+    if mode == "on":
+        counters = r"\b(?:decode|reverse|guards|upload)=(\d+)"
+        assert re.findall(counters, once_trace) == re.findall(counters, twice_trace), twice_trace
 
 
 if __name__ == "__main__":

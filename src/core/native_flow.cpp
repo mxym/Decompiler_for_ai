@@ -10,6 +10,8 @@
 #include <atomic>
 #include <cstring>
 #include <future>
+#include <list>
+#include <mutex>
 #include <stdexcept>
 #include <unordered_map>
 
@@ -102,24 +104,31 @@ class Predecoder {
 
 public:
     using Range = std::array<cl_uint, 4>;
-    bool page_batch(gpu::Device &d, std::vector<std::uint8_t> &input, std::span<const Range> functions, unsigned limit,
-                    unsigned skip, std::vector<cl_uint> &output) {
+    // The device already marks every reachable instruction. Keep its lengths in
+    // file order so later pages can seek directly without another traversal.
+    bool page_batch(gpu::Device &d, std::vector<std::uint8_t> &input, std::span<const Range> functions,
+                    std::vector<cl_uint> &counts, std::vector<std::uint8_t> &lengths) {
         const auto n = input.size(), aligned = (n + 3) & ~std::size_t(3);
-        output.resize(functions.size() * (limit + 1));
+        counts.resize(functions.size());
         if (!upload(d, input) || !d.reserve(ranges, functions.size_bytes(), CL_MEM_READ_ONLY) ||
             !d.write(ranges, functions.data(), functions.size_bytes()) ||
             !d.reserve(marks, aligned, CL_MEM_READ_WRITE) || !d.fill(marks, 0, aligned) ||
             !d.reserve(stack, n * sizeof(cl_uint), CL_MEM_READ_WRITE) ||
-            !d.reserve(pages, output.size() * sizeof(cl_uint), CL_MEM_WRITE_ONLY) ||
+            !d.reserve(pages, counts.size() * sizeof(cl_uint), CL_MEM_WRITE_ONLY) ||
             !d.run(gpu::Task::Pages, functions.size(), bytes.value, forms.value, ranges.value, marks.value, stack.value,
-                   pages.value, static_cast<cl_uint>(limit), static_cast<cl_uint>(skip)) ||
-            !d.read(pages, output.data(), output.size() * sizeof(cl_uint))) {
-            output.clear();
+                   pages.value) || !d.read(pages, counts.data(), counts.size() * sizeof(cl_uint))) {
+            counts.clear();
             return false;
         }
-        for (std::size_t i = 0; i < output.size(); i += limit + 1)
-            if (output[i])
-                ++d.completed_pages;
+        const auto complete = std::count_if(counts.begin(), counts.end(), [](auto count) { return count != 0; });
+        if (complete) {
+            lengths.resize(n);
+            if (!d.read(marks, lengths.data(), n)) {
+                counts.clear();
+                return false;
+            }
+            d.completed_pages += complete;
+        }
         return true;
     }
     bool run(gpu::Device &d, std::vector<std::uint8_t> &input, std::vector<std::uint8_t> &result) {
@@ -183,13 +192,15 @@ public:
     }
 };
 
-struct Code {
+struct AssemblyListing {
     std::vector<Op> ops;
+    TransferNotes transfers;
+    std::string partial;
+};
+struct Code : AssemblyListing {
     std::vector<std::uint32_t> labels, incoming;
     std::map<std::uint32_t, SwitchTable> switches;
-    TransferNotes transfers;
     JumpEdges jumps;
-    std::string partial;
     std::optional<std::uint32_t> resume;
 };
 std::span<const std::uint8_t> extent(const Image &image, FlowRange r, unsigned inferred_limit) {
@@ -336,7 +347,7 @@ Code discover(const Image &image, FlowRange r, std::span<const std::uint8_t> byt
 std::optional<std::uint32_t> direct(const Op &op) {
     return op.target == missing ? std::nullopt : std::optional{op.target};
 }
-NativeAnswer assembly_page(const Image &image, const Code &code, FlowRange r, unsigned limit, unsigned skip) {
+NativeAnswer assembly_page(const Image &image, const AssemblyListing &code, FlowRange r, unsigned limit, unsigned skip) {
     NativeAnswer out;
     if (code.ops.empty()) {
         out.error = "could not decode function entry";
@@ -359,18 +370,62 @@ NativeAnswer assembly_page(const Image &image, const Code &code, FlowRange r, un
     }
     return out;
 }
-NativeAnswer device_page(const Image &image, FlowRange range, const cl_uint *page, unsigned limit, unsigned skip) {
-    NativeAnswer out;
-    const auto count = page[0] - 1, remaining = count - std::min(skip, count);
-    out.limited = remaining > limit;
-    out.scope = range.end ? "assembly" : "assembly; inferred extent";
-    out.lines.reserve(std::min(limit, remaining));
-    for (unsigned i = 0; i < std::min(limit, remaining); ++i) {
-        const auto packed = page[1 + i], ip = range.start + (packed >> 8);
-        out.lines.push_back({ip, format_flow_instruction(image, ip, packed & 15, {})});
+AssemblyListing device_listing(FlowRange range, std::span<const std::uint8_t> marks, unsigned count) {
+    AssemblyListing listing;
+    listing.ops.reserve(count);
+    for (std::size_t at = 0; at < marks.size() && listing.ops.size() < count;) {
+        const auto length = static_cast<std::uint8_t>(marks[at] & 15);
+        if (length) listing.ops.push_back({range.start + static_cast<std::uint32_t>(at), missing, length});
+        at += length ? length : 1;
     }
-    return out;
+    return listing;
 }
+
+std::uint64_t range_key(FlowRange r) {
+    return (std::uint64_t(r.start) << 32) | r.end.value_or(0);
+}
+
+// A batch holds immutable listings while its CPU workers format pages. Other
+// workers may evict those ranges from the session without invalidating a page.
+class BatchListings {
+    using Listing = std::shared_ptr<const AssemblyListing>;
+    struct Entry { std::uint64_t key; std::size_t bytes; Listing listing; };
+    std::list<Entry> recent;
+    std::unordered_map<std::uint64_t, std::list<Entry>::iterator> by_range;
+    std::mutex mutex;
+    std::size_t used = 0;
+    static constexpr std::size_t budget = 64u << 20;
+public:
+    Listing find(FlowRange range) {
+        std::lock_guard lock(mutex);
+        const auto it = by_range.find(range_key(range));
+        if (it == by_range.end()) return {};
+        recent.splice(recent.begin(), recent, it->second);
+        return it->second->listing;
+    }
+    void remember(FlowRange range, AssemblyListing listing) {
+        // A padded runtime extent can reserve thousands of slots for a short stub.
+        if (listing.ops.capacity() > 2 * listing.ops.size() + 64) listing.ops.shrink_to_fit();
+        auto bytes = sizeof(Entry) + sizeof(AssemblyListing) + listing.ops.capacity() * sizeof(Op) +
+                     listing.partial.capacity();
+        for (const auto &[ip, text] : listing.transfers)
+            bytes += sizeof(TransferNotes::value_type) + 4 * sizeof(void *) + text.capacity();
+        if (bytes > budget) return;
+        const auto id = range_key(range);
+        std::lock_guard lock(mutex);
+        if (by_range.contains(id)) return;
+        while (recent.size() >= 4096 || used + bytes > budget) {
+            const auto &last = recent.back();
+            used -= last.bytes;
+            by_range.erase(last.key);
+            recent.pop_back();
+        }
+        recent.push_front({id, bytes, std::make_shared<AssemblyListing>(std::move(listing))});
+        by_range.emplace(id, recent.begin());
+        used += bytes;
+    }
+};
+
 struct Block {
     unsigned first, last, taken = missing, fall = missing;
 };
@@ -384,6 +439,7 @@ struct GuardResult {
     std::vector<Choice> choices;
 };
 struct Graph {
+    FlowRange range;
     Code code;
     std::unique_ptr<LargeBodyPages> body_pages;
     std::vector<Block> blocks;
@@ -393,7 +449,7 @@ struct Graph {
     std::array<GuardResult, 4> recent;
     unsigned next_result = 0;
     bool uploaded = false;
-    explicit Graph(Code c) : code(std::move(c)), owner(code.ops.size()) {
+    Graph(FlowRange r, Code c) : range(r), code(std::move(c)), owner(code.ops.size()) {
         auto label = code.labels.begin();
         for (unsigned i = 0; i < code.ops.size(); ++i) {
             const auto &op = code.ops[i];
@@ -788,8 +844,8 @@ struct FlowSession::State {
     const Image &image;
     GpuMode mode;
     Predecoder predecoder;
-    std::optional<FlowRange> range;
-    std::optional<Graph> graph;
+    BatchListings listings;
+    std::unique_ptr<Graph> graph, previous_graph;
     State(const Image &i, GpuMode m) : image(i), mode(m) {}
     Graph &graph_for(FlowRange selected,bool initialize_auto=true);
     void hints(gpu::Device &device, std::vector<std::uint8_t> &bytes, std::vector<std::uint8_t> &out) {
@@ -804,6 +860,19 @@ NativeAnswer FlowSession::assembly_batch(const std::vector<BatchFunction> &funct
     auto &s = *state;
     NativeAnswer out;
     out.functions.resize(functions.size());
+    std::vector<std::shared_ptr<const AssemblyListing>> cached(functions.size());
+    // Different call sites and labels can name the same runtime function.
+    // Decode and format it once, then return a row for each original address.
+    std::unordered_map<std::uint64_t, std::size_t> unique;
+    std::vector<std::size_t> source(functions.size());
+    for (std::size_t i = 0; i < functions.size(); ++i) {
+        source[i] = i;
+        if (const auto &range = functions[i].range) {
+            const auto [it, first] = unique.emplace(range_key(*range), i);
+            source[i] = it->second;
+            if (first) cached[i] = s.listings.find(*range);
+        }
+    }
     std::future<void> previous;
     gpu::Device *accelerator = nullptr;
     bool device_checked = false;
@@ -818,10 +887,20 @@ NativeAnswer FlowSession::assembly_batch(const std::vector<BatchFunction> &funct
             bool contiguous;
         };
         std::vector<Slice> slices;
-        std::size_t total = 0, last = first;
+        std::size_t total = 0, last = first, staged_functions = 0, cached_rows = 0;
         for (; last < functions.size() && total < (4u << 20) &&
                (!accelerator || last - first < entries_per_slice); ++last) {
             const auto &r = functions[last].range;
+            if (source[last] != last) {
+                slices.push_back({});
+                continue;
+            }
+            if (cached[last]) {
+                const auto rows = cached[last]->ops.size();
+                cached_rows += std::min<std::size_t>(limit, rows - std::min<std::size_t>(skip, rows));
+                slices.push_back({});
+                continue;
+            }
             const auto bytes = r ? extent(s.image, *r, 65536) : std::span<const std::uint8_t>{};
             const bool contiguous = r && s.image.contiguous_code(r->start, bytes.size());
             const auto n = contiguous ? std::min<std::size_t>(bytes.size(), r->end ? 4096u * 15u : 2048u) : 0;
@@ -830,17 +909,18 @@ NativeAnswer FlowSession::assembly_batch(const std::vector<BatchFunction> &funct
                 device_checked = true;
             }
             slices.push_back({total, n, bytes, contiguous});
+            if (n) ++staged_functions;
             total += n;
         }
-        std::vector<std::uint8_t> hints;
-        std::vector<cl_uint> pages;
-        const bool compact_page = limit <= 64 && total / (last - first) <= 2048;
+        std::vector<std::uint8_t> hints, lengths;
+        std::vector<cl_uint> counts;
+        const bool compact_page = limit <= 64 && staged_functions && total / staged_functions <= 2048;
         auto *device = total ? accelerator : nullptr;
         if (device) {
             input.reserve(total + 15);
             std::vector<Predecoder::Range> ranges(last - first);
             for (auto i = first; i < last; ++i)
-                if (const auto &r = functions[i].range) {
+                if (const auto &r = functions[i].range; r && slices[i - first].staged) {
                     const auto &slice = slices[i - first];
                     const auto part = slice.bytes.first(slice.staged);
                     input.insert(input.end(), part.begin(), part.end());
@@ -849,36 +929,41 @@ NativeAnswer FlowSession::assembly_batch(const std::vector<BatchFunction> &funct
                                          unsigned(!r->end) | (s.image.nonreturning_imports().empty() ? 0u : 2u)};
                 }
             if (compact_page) {
-                if (!s.predecoder.page_batch(*device, input, ranges, limit, skip, pages) && s.mode == GpuMode::On)
+                if (!s.predecoder.page_batch(*device, input, ranges, counts, lengths) && s.mode == GpuMode::On)
                     throw std::runtime_error("GPU function traversal failed");
             } else
                 s.hints(*device, input, hints);
         }
         // Host data belongs to this formatting job. The next GPU dispatch
         // may reuse device scratch immediately while CPU workers format these pages.
-        auto format = [&, first, last, total, pages = std::move(pages), hints = std::move(hints),
-                       slices = std::move(slices)] {
+        auto format = [&, first, last, total, cached_rows, counts = std::move(counts), lengths = std::move(lengths),
+                       hints = std::move(hints), slices = std::move(slices)] {
             auto analyze = [&](std::size_t i) {
+                if (source[i] != i) return;
                 const auto &r = functions[i].range;
                 NativeAnswer answer;
                 if (!r)
                     answer.error = "invalid or unmapped function address";
-                else if (!pages.empty() && pages[(i - first) * (limit + 1)]) {
-                    answer = device_page(s.image, *r, &pages[(i - first) * (limit + 1)], limit, skip);
-                } else {
+                else if (cached[i])
+                    answer = assembly_page(s.image, *cached[i], *r, limit, skip);
+                else {
                     const auto &slice = slices[i - first];
-                    const auto local_hints = hints.empty() ? std::span<const std::uint8_t>{} :
-                        std::span(hints).subspan(slice.offset, slice.staged);
-                    auto code = discover(s.image, *r, slice.bytes, local_hints,
-                                         r->end ? 1u<<20 : 4096, slice.contiguous);
-                    answer = assembly_page(s.image, code, *r, limit, skip);
+                    AssemblyListing listing;
+                    if (!counts.empty() && counts[i - first]) {
+                        listing = device_listing(*r, std::span(lengths).subspan(slice.offset, slice.staged), counts[i - first]);
+                    } else {
+                        const auto local_hints = hints.empty() ? std::span<const std::uint8_t>{} :
+                            std::span(hints).subspan(slice.offset, slice.staged);
+                        listing = discover(s.image, *r, slice.bytes, local_hints, r->end ? 1u<<20 : 4096, slice.contiguous);
+                    }
+                    answer = assembly_page(s.image, listing, *r, limit, skip);
+                    s.listings.remember(*r, std::move(listing));
                 }
-                answer.requested_address = functions[i].address;
                 out.functions[i] = std::move(answer);
             };
             const auto workers = std::min(
                 {8u, std::max(1u, std::thread::hardware_concurrency()), static_cast<unsigned>((last - first + 15) / 16)});
-            if (workers == 1 || total < (64u << 10)) {
+            if (workers == 1 || (total < (64u << 10) && cached_rows < 512)) {
                 for (auto i = first; i < last; ++i)
                     analyze(i);
             } else {
@@ -915,26 +1000,38 @@ NativeAnswer FlowSession::assembly_batch(const std::vector<BatchFunction> &funct
     }
     if (previous.valid())
         previous.get();
+    for (std::size_t i = 0; i < functions.size(); ++i) {
+        if (source[i] != i) out.functions[i] = out.functions[source[i]];
+        out.functions[i].requested_address = functions[i].address;
+    }
     return out;
 }
-Graph &FlowSession::State::graph_for(FlowRange selected,bool initialize_auto) {
-    auto &s = *this;
-    const auto range = selected;
-    if (!s.graph || s.range != range) {
-        auto bytes = extent(s.image, range, 16u << 20);
-        std::vector<std::uint8_t> input;
-        std::vector<std::uint8_t> hints;
-        const bool contiguous = s.image.contiguous_code(range.start, bytes.size());
-        auto *device = !bytes.empty() && contiguous ? gpu::Device::get(s.mode,initialize_auto) : nullptr;
-        if (device) {
-            const auto part = bytes.first(std::min<std::size_t>(bytes.size(), 4u << 20));
-            input.assign(part.begin(), part.end());
-            s.hints(*device, input, hints);
-        }
-        s.graph.emplace(discover(s.image, range, bytes, hints, 1u << 20, contiguous));
-        s.range = range;
+Graph &FlowSession::State::graph_for(FlowRange range, bool initialize_auto) {
+    if (graph && graph->range == range) return *graph;
+    if (previous_graph && previous_graph->range == range) {
+        graph.swap(previous_graph);
+        return *graph;
     }
-    return *s.graph;
+    previous_graph.reset();
+    const auto bytes = extent(image, range, 16u << 20);
+    const bool contiguous = image.contiguous_code(range.start, bytes.size());
+    auto *device = !bytes.empty() && contiguous ? gpu::Device::get(mode, initialize_auto) : nullptr;
+    std::vector<std::uint8_t> descriptors;
+    if (device) {
+        const auto part = bytes.first(std::min<std::size_t>(bytes.size(), 4u << 20));
+        std::vector<std::uint8_t> input(part.begin(), part.end());
+        hints(*device, input, descriptors);
+    }
+    constexpr std::size_t instruction_budget = 1u << 20;
+    auto code = discover(image, range, bytes, descriptors, instruction_budget, contiguous);
+    // Keep the caller when inspecting its callee. The two graphs share the
+    // large-function instruction budget, with room for a small companion.
+    if (graph && graph->code.ops.size() + code.ops.size() <= instruction_budget + 4096)
+        previous_graph = std::move(graph);
+    else
+        graph.reset();
+    graph = std::make_unique<Graph>(range, std::move(code));
+    return *graph;
 }
 
 NativeAnswer FlowSession::assembly(FlowRange range, unsigned limit, unsigned skip) {
@@ -942,7 +1039,9 @@ NativeAnswer FlowSession::assembly(FlowRange range, unsigned limit, unsigned ski
 }
 
 bool FlowSession::has_large_body(FlowRange range) const {
-    return state->range==range && state->graph && state->graph->code.ops.size()>4096;
+    for (const auto *graph : {state->graph.get(), state->previous_graph.get()})
+        if (graph && graph->range == range) return graph->code.ops.size() > 4096;
+    return false;
 }
 bool FlowSession::inside_instruction(FlowRange range,std::uint32_t address) {
     const auto &ops=state->graph_for(range,false).code.ops;

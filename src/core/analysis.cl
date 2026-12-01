@@ -191,17 +191,16 @@ typedef struct {
 } FunctionRange;
 __kernel void decode_pages(__global const uchar *data, __global const uchar *forms,
                            __global const FunctionRange *ranges, __global uchar *scratch, __global uint *stack,
-                           __global uint *pages, uint limit, uint skip) {
+                           __global uint *counts) {
     uint id = (uint)get_global_id(0);
     FunctionRange r = ranges[id];
-    __global uint *page = pages + id * (limit + 1);
-    page[0] = 0; // CPU handles unsupported instructions and any partial extent.
+    counts[id] = 0; // CPU handles unsupported instructions and any partial extent.
     if (!r.size)
         return;
     __global uchar *marks = scratch + r.offset;
     __global uint *pending = stack + r.offset;
     __global const uchar *base = data + r.offset;
-    uint at = 0, sp = 0, seen = 0, high = 0;
+    uint at = 0, sp = 0, seen = 0;
     for (;;) {
         if (at >= r.size || (marks[at] & 16))
             return;
@@ -219,7 +218,6 @@ __kernel void decode_pages(__global const uchar *data, __global const uchar *for
             marks[at] |= n;
             ++seen;
             uint after = at + n;
-            high = max(high, after);
             if (kind >= 2) {
                 int disp;
                 if (kind == 2 || kind == 4)
@@ -251,19 +249,7 @@ __kernel void decode_pages(__global const uchar *data, __global const uchar *for
             break;
         at = pending[--sp];
     }
-    uint row = 0, written = 0;
-    for (at = 0; at < high && written < limit;) {
-        uchar mark = marks[at];
-        uint n = mark & 15;
-        if (!n) {
-            ++at;
-            continue;
-        }
-        if (row++ >= skip)
-            page[1 + written++] = (at << 8) | n;
-        at += n;
-    }
-    page[0] = seen + 1;
+    counts[id] = seen;
 }
 
 // High fan-in at a single destination uses cooperative lanes. A broad wave
