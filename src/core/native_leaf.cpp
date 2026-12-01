@@ -3,6 +3,7 @@
 #include "native_xmm.hpp"
 #include "native_xref_decode.hpp"
 #include <array>
+#include <bit>
 #include <charconv>
 
 namespace dfa::native {
@@ -29,6 +30,8 @@ struct Value {
     Precedence precedence = Atom;
     std::uint64_t maximum = width_mask(width);
     bool exact = false;
+    // Partial writes can establish a low slice of an otherwise unknown GPR.
+    unsigned available = 64;
 };
 
 std::string cast(unsigned bits, const std::string &v, bool sign = false) {
@@ -103,9 +106,29 @@ struct State {
 };
 std::optional<Value> read_reg(const State &s, ZydisRegister reg) {
     const auto id = slot(reg);
-    if (!id || high_byte(reg) || s.regs[*id].text.empty())
+    const auto bits = ZydisRegisterGetWidth(ZYDIS_MACHINE_MODE_LONG_64, reg);
+    if (!id || high_byte(reg) || s.regs[*id].text.empty() || bits > s.regs[*id].available)
         return {};
-    return narrow(s.regs[*id], ZydisRegisterGetWidth(ZYDIS_MACHINE_MODE_LONG_64, reg));
+    auto value = narrow(s.regs[*id], bits);
+    value.available = 64;
+    return value;
+}
+void write_reg(Value &old, Value value, unsigned bits) {
+    if (bits < 32) {
+        if (old.text.empty() || old.available <= bits) value.available = bits;
+        else if (old.maximum <= width_mask(bits)) value.available = old.available;
+        else {
+            // Preserve the untouched bits for a later wider read. When only
+            // the low byte/word is used it can use its own expression directly.
+            const auto keep = width_mask(old.width) & ~width_mask(bits);
+            const auto maximum = (old.maximum & keep) | value.maximum;
+            auto text = "(" + old.text + " & 0x" + hex_rva(keep) + " | " + value.text + ")";
+            const auto precedence = bits <= value.low_width ? value.precedence : Atom;
+            value = {std::move(text), old.width, low_term(value, bits, 0), bits,
+                     precedence, maximum, false, old.available};
+        }
+    }
+    old = std::move(value);
 }
 std::optional<Value> operand(const State &s, const ZydisDecodedOperand &op, unsigned bits) {
     if (op.type == ZYDIS_OPERAND_TYPE_REGISTER)
@@ -368,6 +391,31 @@ std::optional<Value> compute(const FunctionOp &op, State &s) {
     const auto b = operand(s, op.ops[op.ins.operand_count_visible - 1], width);
     if (!b)
         return {};
+    const bool rotate = m == ZYDIS_MNEMONIC_ROL || m == ZYDIS_MNEMONIC_ROR;
+    const bool funnel = m == ZYDIS_MNEMONIC_SHLD || m == ZYDIS_MNEMONIC_SHRD;
+    if (rotate || funnel) {
+        const auto &count = op.ops[op.ins.operand_count_visible - 1];
+        const bool fixed = count.type == ZYDIS_OPERAND_TYPE_IMMEDIATE;
+        unsigned masked = fixed ? static_cast<unsigned>(count.imm.value.u) & (width == 64 ? 63u : 31u) : 0;
+        if (rotate) masked %= width;
+        if (fixed && !masked) return a;
+        // On a word-sized SHLD/SHRD the masked count can exceed the width.
+        // Only a known 0..16 has defined value semantics in that case.
+        if (funnel && width == 16 && (fixed ? masked > width : b->maximum >= width)) return {};
+        const auto amount = fixed ? std::to_string(masked) : low_term(*b, std::countr_zero(unsigned(width)), 0);
+        const char *name = m == ZYDIS_MNEMONIC_ROL ? "rotl" : m == ZYDIS_MNEMONIC_ROR ? "rotr" :
+                           m == ZYDIS_MNEMONIC_SHLD ? "fshl" : "fshr";
+        const auto lhs = low_term(*a, width, 0);
+        std::string args = lhs;
+        if (funnel) {
+            const auto shifted_in = operand(s, op.ops[1], width);
+            if (!shifted_in) return {};
+            if (fixed && masked == width) return shifted_in;
+            const auto rhs = low_term(*shifted_in, width, 0);
+            args = m == ZYDIS_MNEMONIC_SHLD ? lhs + ", " + rhs : rhs + ", " + lhs;
+        }
+        return Value{std::string(name) + std::to_string(width) + "(" + args + ", " + amount + ")", width};
+    }
     const char *symbol;
     Precedence precedence;
     switch (m) {
@@ -392,7 +440,10 @@ std::optional<Value> compute(const FunctionOp &op, State &s) {
     case ZYDIS_MNEMONIC_SHL:
     case ZYDIS_MNEMONIC_SHR:
     case ZYDIS_MNEMONIC_SAR: {
-        const auto source = m == ZYDIS_MNEMONIC_SAR ? cast(width, a->text, true) : a->text;
+        // A byte or word would otherwise promote to signed int before a
+        // left shift, which can overflow before the result is truncated.
+        const auto source = m == ZYDIS_MNEMONIC_SAR ? cast(width, a->text, true) :
+                            m == ZYDIS_MNEMONIC_SHL && width < 32 ? cast(32, a->text) : a->text;
         const auto &count=op.ops[1];
         const unsigned mask=width==64 ? 63 : 31;
         const auto amount=count.type==ZYDIS_OPERAND_TYPE_IMMEDIATE ? std::to_string(count.imm.value.u & mask) :
@@ -430,7 +481,7 @@ std::optional<std::string> evaluate(const FunctionCode &code, std::uint32_t ip, 
             return {};
         if (m == ZYDIS_MNEMONIC_RET && !ins.operand_count_visible) {
             auto result = expression(s.regs[0]);
-            if (result.empty())
+            if (result.empty() || s.regs[0].available != 64)
                 return {};
             if (!s.memory_read.empty()) {
                 const auto pos = result.find("@read@");
@@ -480,15 +531,15 @@ std::optional<std::string> evaluate(const FunctionCode &code, std::uint32_t ip, 
                 if (!selected) return {};
                 s.regs[*id] = {std::move(*selected),op.ops[0].size,{},0,Atom,std::max(old->maximum,rhs->maximum)};
             } else {
-                if (s.regs[*id].text != "0")
+                if (s.regs[*id].text != "0" || s.regs[*id].available != 64)
                     return {};
                 s.regs[*id] = {"(" + *pred + ")",8,{},0,Atom,1};
             }
             if (s.regs[*id].text.size() > 240)
                 return {};
         } else if (m != ZYDIS_MNEMONIC_NOP && m != ZYDIS_MNEMONIC_ENDBR64) {
-            if (!ins.operand_count_visible || op.ops[0].type != ZYDIS_OPERAND_TYPE_REGISTER ||
-                (op.ops[0].size != 32 && op.ops[0].size != 64))
+            if (!ins.operand_count_visible || op.ops[0].type != ZYDIS_OPERAND_TYPE_REGISTER || high_byte(op.ops[0].reg.value) ||
+                (op.ops[0].size != 8 && op.ops[0].size != 16 && op.ops[0].size != 32 && op.ops[0].size != 64))
                 return {};
             auto reg = slot(op.ops[0].reg.value);
             if (!reg)
@@ -499,7 +550,8 @@ std::optional<std::string> evaluate(const FunctionCode &code, std::uint32_t ip, 
             // Capture the flag-producing value before another MOV or CMOV
             // replaces its register. Overflow and carry need their own proof.
             if (result_sets_zero_sign(ins,op.ops)) s.cmp=Comparison{*v,{},true,true};
-            s.regs[*reg] = std::move(*v);
+            write_reg(s.regs[*reg], std::move(*v), op.ops[0].size);
+            if (s.regs[*reg].text.size() > 240) return {};
         }
         ip = next;
     }

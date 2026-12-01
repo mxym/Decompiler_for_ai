@@ -33,6 +33,12 @@ def check_explain_cases(exe, directory, program):
         "set_flags": "39 d1 0f 92 c1 11 c0 41 89 08 c3",
         "unary": "8b 01 f7 d8 41 ff 00 89 02 c3",
         "single_pad": "89 02 0f 1f 44 00 00 89 01 c3",
+        "rotate32": "89 c8 89 d1 d3 c0 c3",
+        "funnel64": "48 89 c8 44 89 c1 48 0f ad d0 c3",
+        "funnel16_mask": "66 89 c8 44 89 c1 83 e1 0f 66 0f ad d0 0f b7 c0 c3",
+        "byte_only": "88 c8 c3",
+        "byte_widened": "88 c8 0f b6 c0 c3",
+        "byte_merge": "89 c8 88 d0 c3",
         "leaf": "89 c8 83 c0 01 c3",
     }
     bodies = [bytes.fromhex(text) for text in samples.values()]
@@ -80,6 +86,12 @@ def check_explain_cases(exe, directory, program):
         assert "ud1" in content(item["answer"]) and "xor" not in content(item["answer"])
     assert "return u32" not in text["far_return"] and "asm { ret" in text["far_return"]
     assert "arg1" in text["leaf"]
+    assert "return rotl32(arg1, arg2)" in text["rotate32"],text["rotate32"]
+    assert "return fshr64(arg2, arg1, arg3)" in text["funnel64"],text["funnel64"]
+    assert "return fshr16(" in text["funnel16_mask"] and "arg3" in text["funnel16_mask"],text["funnel16_mask"]
+    assert "return " not in text["byte_only"] and "al = cl" in text["byte_only"],text["byte_only"]
+    assert "return u8(arg1)" in text["byte_widened"],text["byte_widened"]
+    assert all(part in text["byte_merge"] for part in ("return ", "arg1", "0xffffff00", "u8(arg2)")),text["byte_merge"]
     assert "ecx = min(u32(ecx), u32(edx));" in text["min_store"],text["min_store"]
     for name in ("min_side_entry","select_flags","select_memory"):
         assert "min(" not in text[name] and "cmovnbe " in text[name],(name,text[name])

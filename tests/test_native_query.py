@@ -86,9 +86,9 @@ def eval_u32(node, arg):
 def check_inline_assembly_scope(exe, directory):
     path = Path(directory) / "rotate.exe"
     data = image()
-    # Return the rotated first argument. Saving and restoring four registers
+    # Rotate through the incoming carry. Saving and restoring four registers
     # in the second copy makes the automatic view choose compact pseudo-C.
-    body = bytes.fromhex("89 c8 d1 c0 c3")
+    body = bytes.fromhex("89 c8 d1 d0 c3")
     data[0x233:0x233+len(body)] = body
     framed = bytes.fromhex("53 55 56 57") + body[:-1] + bytes.fromhex("5f 5e 5d 5b c3")
     data[0x200:0x200+len(framed)] = framed
@@ -105,10 +105,10 @@ def check_inline_assembly_scope(exe, directory):
         scope = full["scope"]
         assert scope.startswith("pseudo-C") and "inline assembly" in scope, full
         assert first["scope"] == inline["scope"] == scope
-        expected = "asm { rol eax, 0x01 }" if mode == "decompile" else "rol eax, 1"
+        expected = "asm { rcl eax, 0x01 }" if mode == "decompile" else "rcl eax, 1"
         evidence = 0x1035 if mode == "decompile" else 0x1006
         assert inline["lines"] == [{"rva": evidence, "text": expected}], inline
-        assert "rol" not in first["lines"][0]["text"]
+        assert "rcl" not in first["lines"][0]["text"]
         commands = f"{mode} {address} 1\n{mode} {address} 1 {asm_row}\n{mode} {address}\n".encode()
         for session in ("--session", "--session-compact"):
             output = subprocess.check_output([exe, path, session], input=commands, timeout=30)
