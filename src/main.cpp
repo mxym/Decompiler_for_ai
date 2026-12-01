@@ -128,7 +128,7 @@ Options parse(const std::vector<std::string> &args) {
     if (o.budget_set && !o.search.zip_member) throw std::invalid_argument("--zip-member-bytes requires --zip-member");
     if (!o.search.needle.empty() && (o.mode != Mode::None || o.extract || o.extraction.recursive || o.list || o.header))
         throw std::invalid_argument("--search cannot be combined with another action");
-    if (o.search.needle.empty() && (o.search.build_index || (o.search.ignore_case && o.mode != Mode::Session) || o.search.max_matches))
+    if (o.search.needle.empty() && (((o.search.build_index || o.search.ignore_case) && o.mode != Mode::Session) || o.search.max_matches))
         throw std::invalid_argument("search options require --search");
     if (o.list && (o.mode != Mode::None || o.extract || o.search.zip_member || o.header || o.header_first))
         throw std::invalid_argument("--zip-list cannot be combined with another action");

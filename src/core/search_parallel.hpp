@@ -4,6 +4,7 @@
 #include <condition_variable>
 #include <mutex>
 #include <thread>
+#include <type_traits>
 
 namespace dfa::search_detail {
 inline unsigned search_workers() {
@@ -42,7 +43,8 @@ class ParallelSearch {
 
     std::mutex mutex;
     std::condition_variable ready, finished;
-    Job *job = nullptr;
+    struct WorkItem { void *context=nullptr; void (*run)(void *)=nullptr; };
+    WorkItem job;
     std::size_t generation = 0;
     unsigned pending = 0;
     bool stopping = false;
@@ -55,12 +57,27 @@ class ParallelSearch {
             ready.wait(lock, [&] { return stopping || seen != generation; });
             if (stopping) return;
             seen = generation;
-            auto *current = job;
+            const auto current = job;
             lock.unlock();
-            current->scan();
+            current.run(current.context);
             lock.lock();
             if (!--pending) finished.notify_one();
         }
+    }
+
+    template<class Task> void start(Task &current) {
+        {
+            std::lock_guard lock(mutex);
+            job={&current,[](void *ptr){static_cast<Task *>(ptr)->scan();}};
+            pending=static_cast<unsigned>(threads.size());
+            ++generation;
+        }
+        ready.notify_all();
+    }
+    void wait() {
+        std::unique_lock lock(mutex);
+        finished.wait(lock,[&]{return !pending;});
+        job={};
     }
 
 public:
@@ -90,18 +107,7 @@ public:
                       Work foreground) {
         if (begin == end) { foreground(); return end; }
         Job current{bytes, base, begin, end, patterns, {next[0], next[1]}, fold};
-        {
-            std::lock_guard lock(mutex);
-            job = &current;
-            pending = static_cast<unsigned>(threads.size());
-            ++generation;
-        }
-        ready.notify_all();
-        auto wait = [&] {
-            std::unique_lock lock(mutex);
-            finished.wait(lock, [&] { return !pending; });
-            job = nullptr;
-        };
+        start(current);
         try {
             if (foreground()) current.best.store(begin, std::memory_order_relaxed);
             else current.scan();
@@ -112,6 +118,21 @@ public:
         }
         wait();
         return current.best.load(std::memory_order_relaxed);
+    }
+    template<class Visit> void each_index(std::size_t count,const Visit &visit) {
+        static_assert(std::is_nothrow_invocable_v<const Visit &,std::size_t>);
+        struct Indices {
+            std::size_t count;
+            const Visit &visit;
+            std::atomic_size_t next{0};
+            void scan() {
+                for (auto i=next.fetch_add(1,std::memory_order_relaxed);i<count;
+                     i=next.fetch_add(1,std::memory_order_relaxed)) visit(i);
+            }
+        } current{count,visit};
+        start(current);
+        current.scan();
+        wait();
     }
 };
 } // namespace dfa::search_detail

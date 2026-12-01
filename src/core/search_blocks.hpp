@@ -1,11 +1,14 @@
 #pragma once
 #include "native_cache.hpp"
 #include "search_pattern.hpp"
+#include "search_parallel.hpp"
 #include "dfa/mapped_file.hpp"
 #include "miniz.h"
 #include <algorithm>
 #include <array>
+#include <bitset>
 #include <cstring>
+#include <memory>
 #include <optional>
 #include <string>
 
@@ -73,8 +76,8 @@ inline BlockMask block_mask(std::span<const std::uint8_t> data) {
         if(mask.bits==all.bits) break;
 #if defined(DFA_SEARCH_TARGET_AVX2)
         if(data.size()-pos>=4096 && has_search_avx2()) {
-            pos=avx2_known_blocks(data.data(),pos,data.size(),mask.bits);
-            previous=folded(data[pos-1]);
+            avx2_complete_mask(data.data(),pos,data.size(),mask.bits,all.bits);
+            break;
         }
 #endif
     }
@@ -164,6 +167,7 @@ class BlockIndex {
 
     bool cacheable() const { return !key_.empty(); }
     bool loaded() const { return !runs.empty(); }
+    bool has_blocks() const { return loaded() || captured_count!=0; }
 
     static BlockMask query_mask(const Pattern &pattern) {
         const auto keys = pattern.keys();
@@ -173,24 +177,51 @@ class BlockIndex {
     // The saved mask includes the following prefix - 1 bytes. It filters
     // candidate starts, so an exact match may extend beyond a selected run.
     std::optional<BlockSelection> select(std::span<const BlockMask> words, std::size_t begin, std::size_t end) const {
-        if (runs.empty() || end > size_ || begin > end)
+        if (!has_blocks() || end > size_ || begin > end)
             return {};
-        auto run = std::upper_bound(runs.begin(), runs.end(), begin / step,
-                                    [](std::size_t block, const MaskRun &r) { return block < r.end; });
         BlockSelection selection;
         const auto length = end - begin;
-        for (auto first = begin; first < end; ++run) {
-            const auto last = std::min(end, run->end == count ? size_ : std::size_t(run->end) * step);
-            if (run->mask.includes_any(words)) {
+        auto visit=[&](std::size_t first,std::size_t last,const BlockMask *mask) {
+            if (!mask || mask->includes_any(words)) {
                 selection.bytes += last - first;
-                if (selection.bytes > length - length / 4)
-                    return {};
                 if (!selection.ranges.empty() && selection.ranges.back().second == first - begin)
                     selection.ranges.back().second = last - begin;
                 else
                     selection.ranges.emplace_back(first - begin, last - begin);
             }
-            first = last;
+        };
+        if (loaded()) {
+            auto run=std::upper_bound(runs.begin(),runs.end(),begin/step,
+                                      [](std::size_t block,const MaskRun &r){return block<r.end;});
+            for (auto first=begin;first<end;++run) {
+                const auto last=std::min(end,block_end(run->end-1));
+                visit(first,last,&run->mask);
+                first=last;
+            }
+        } else for (auto first=begin;first<end;) {
+            const auto id=first/step;
+            const auto &page=captured[id/page_blocks];
+            const auto last_block=page ? id : std::min(count,(id/page_blocks+1)*page_blocks)-1;
+            const auto last=std::min(end,block_end(last_block));
+            visit(first,last,page && page->known[id%page_blocks] ? &page->masks[id%page_blocks] : nullptr);
+            first=last;
+        }
+        if (length && selection.bytes==length) return {};
+        if (selection.bytes>length-length/4 && !selection.ranges.empty()) {
+            // A dense selection can still have a long rejected prefix, a late
+            // suffix, or a resource gap. Read across short interior gaps in
+            // the same disk window while retaining the large exclusions.
+            std::size_t keep=1;
+            for (std::size_t i=1;i<selection.ranges.size();++i) {
+                const auto [lo,hi]=selection.ranges[i];
+                auto &last=selection.ranges[keep-1];
+                if (lo-last.second<(4u<<20)) {
+                    selection.bytes+=lo-last.second;
+                    last.second=hi;
+                } else selection.ranges[keep++]={lo,hi};
+            }
+            selection.ranges.resize(keep);
+            if (selection.bytes==length) return {};
         }
         return selection;
     }
@@ -202,7 +233,67 @@ class BlockIndex {
             runs.push_back({mask, end});
     }
 
+    // The supplied window belongs to the selected artifact and is already
+    // available to the search. Only complete file-aligned blocks and their
+    // trailing prefix can exclude future matches. Holes stay eligible.
+    void observe(std::span<const std::uint8_t> bytes,std::size_t origin,std::size_t first,std::size_t end,
+                 ParallelSearch *workers=nullptr) {
+        if (loaded() || !cacheable() || first>=end || end>bytes.size() ||
+            origin>size_ || bytes.size()>size_-origin) return;
+        const auto visible=origin+bytes.size(), finish=origin+end;
+        auto pos=origin+first;
+        if (workers) {
+            const auto after=visible==size_ ? finish : std::min(finish,visible-std::min(visible,prefix-1));
+            const auto last=after==size_ ? count : after/step;
+            const auto head=pos/step+(pos%step!=0);
+            if (last>head+1) {
+                std::vector<std::size_t> ids;
+                for (auto id=head;id<last;++id) if (!known(id)) ids.push_back(id);
+                if (!ids.empty()) {
+                    std::vector<BlockMask> masks(ids.size());
+                    workers->each_index(ids.size(),[&](std::size_t i) noexcept {
+                        const auto begin=ids[i]*step, stop=block_end(ids[i]), used=stop-begin;
+                        masks[i]=file_block_mask(bytes.subspan(begin-origin,used+std::min(prefix-1,size_-stop)),used);
+                    });
+                    for (std::size_t i=0;i<ids.size();++i) remember(ids[i],masks[i]);
+                }
+            }
+        }
+        const auto begin=pos/step*step;
+        if (pending_end!=SIZE_MAX && pending_end/step==pos/step && pos<=pending_end)
+            pos=pending_end;
+        else if (begin>=origin && pos-begin<=min_block)
+            pos=begin;
+        while (pos<finish) {
+            const auto id=pos/step, stop=block_end(id);
+            if (known(id)) { pos=stop; continue; }
+            if (pos%step==0) { pending_mask={}; pending_end=pos; }
+            else if (pending_end!=pos) { pos=stop; continue; }
+            auto next=pos+std::min({min_block,finish-pos,stop-pos});
+            if (visible!=size_ && visible-next<prefix-1) {
+                if (visible-pos<=prefix-1) break;
+                next=visible-(prefix-1);
+            }
+            const auto ahead=std::min(prefix-1,size_-next);
+            const auto mask=file_block_mask(bytes.subspan(pos-origin,next-pos+ahead),next-pos);
+            for (std::size_t i=0;i<mask.bits.size();++i) pending_mask.bits[i]|=mask.bits[i];
+            for (std::size_t i=0;i<mask.grams.size();++i) pending_mask.grams[i]|=mask.grams[i];
+            pos=next;
+            pending_end=pos;
+            if (pos!=stop) continue;
+            remember(id,pending_mask);
+            pending_end=SIZE_MAX;
+        }
+        if (captured_count==count) {
+            for (std::size_t id=0;id<count;++id)
+                append(captured[id/page_blocks]->masks[id%page_blocks],static_cast<std::uint32_t>(id+1));
+            clear_capture();
+            save();
+        }
+    }
+
     bool load() {
+        if (loaded()) return true;
         if (key_.empty()) return false;
         MappedFile saved(key_);
         const auto bytes = saved.bytes();
@@ -217,6 +308,7 @@ class BlockIndex {
                 mask.grams.fill(UINT64_MAX);
                 append(mask, static_cast<std::uint32_t>(i + 1));
             }
+            clear_capture();
             return true;
         }
         if (bytes.size() < 16 || std::memcmp(bytes.data(), "ARS4R", 5)) return false;
@@ -247,6 +339,7 @@ class BlockIndex {
         }
         if (prior != count) return false;
         runs.swap(valid);
+        clear_capture();
         return true;
     }
 
@@ -314,6 +407,27 @@ class BlockIndex {
     std::size_t size_;
     std::filesystem::path key_;
     std::vector<MaskRun> runs;
+    static constexpr std::size_t page_blocks=256;
+    struct CapturePage {
+        std::bitset<page_blocks> known;
+        std::array<BlockMask,page_blocks> masks;
+    };
+    std::vector<std::unique_ptr<CapturePage>> captured;
+    std::size_t captured_count=0, pending_end=SIZE_MAX;
+    BlockMask pending_mask;
+    std::size_t block_end(std::size_t id) const { return id+1==count ? size_ : (id+1)*step; }
+    bool known(std::size_t id) const {
+        return !captured.empty() && captured[id/page_blocks] && captured[id/page_blocks]->known[id%page_blocks];
+    }
+    void remember(std::size_t id,const BlockMask &mask) {
+        if (captured.empty()) captured.resize(1+(count-1)/page_blocks);
+        auto &page=captured[id/page_blocks];
+        if (!page) page=std::make_unique<CapturePage>();
+        page->known.set(id%page_blocks);
+        page->masks[id%page_blocks]=mask;
+        ++captured_count;
+    }
+    void clear_capture() { captured.clear(); captured_count=0; pending_end=SIZE_MAX; }
     static std::uint32_t read32(const std::uint8_t *p) {
         std::uint32_t value;
         std::memcpy(&value, p, 4);

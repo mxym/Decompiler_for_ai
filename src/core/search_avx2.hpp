@@ -32,7 +32,7 @@ unsigned avx2_pair_candidates(const std::uint8_t *data,std::size_t &pos,std::siz
 struct GramFilter {
     std::array<std::uint8_t, 16> a_low{}, a_high{}, b_low{}, b_high{};
 };
-std::size_t avx2_known_blocks(const std::uint8_t *data, std::size_t pos, std::size_t size,
-                              const std::array<std::uint64_t,8> &known);
+void avx2_complete_mask(const std::uint8_t *data,std::size_t pos,std::size_t size,
+                        std::array<std::uint64_t,8> &known,const std::array<std::uint64_t,8> &full);
 unsigned avx2_gram_candidates(const std::uint8_t *tails, std::size_t &pos, std::size_t end, const GramFilter &filter);
 } // namespace dfa::search_detail

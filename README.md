@@ -42,7 +42,7 @@ guards 186a 3
 
 使用 CMake 3.20 或更新版本和支持 C++20 的编译器。解码器和压缩库源码随仓库提供，默认反编译、xref 和 ZIP 查询都可离线构建和使用。
 
-Windows 和 Linux 上，默认 `--gpu=auto` 从首批字符串匹配、批量函数解码或控制流遍历开始使用可用的 OpenCL 1.2 GPU。CPU 处理复杂指令并整理输出。没有可用驱动时使用 CPU。
+Windows 和 Linux 默认使用可用的 OpenCL 1.2 GPU 做字符串匹配、批量函数解码和控制流遍历。会话搜索大文件时先从 CPU 读取首个候选区间，已有的块索引可以直接排除无关数据。CPU 同时处理复杂指令并整理结果。没有可用驱动时使用 CPU。
 
 ```sh
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release

@@ -1,4 +1,5 @@
 #include "search_avx2.hpp"
+#include <bit>
 
 #if (defined(_MSC_VER) && defined(_M_X64) && !defined(_M_ARM64EC)) ||                                                  \
     (defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__)))
@@ -159,31 +160,49 @@ DFA_BLOCK_AVX2 static inline __m256i missing_bits(__m256i key, __m256i lo, __m25
     return _mm256_andnot_si256(_mm256_blendv_epi8(allowed_low,allowed_high,key),wanted);
 }
 
-// After a scalar prefix learns the block's alphabet and transitions, confirm
-// 32 more of each with parallel table lookups. Stop at the first unknown lane
-// group so the scalar builder can add the missing bits.
-DFA_BLOCK_AVX2 std::size_t avx2_known_blocks(const std::uint8_t *data,std::size_t pos,std::size_t size,
-                                              const std::array<std::uint64_t,8> &known) {
+// Learn only the unseen lanes. A periodic record with a changing identifier
+// does not need another scalar walk and a new 512-key table at each identifier.
+DFA_BLOCK_AVX2 void avx2_complete_mask(const std::uint8_t *data,std::size_t pos,std::size_t size,
+                                        std::array<std::uint64_t,8> &known,const std::array<std::uint64_t,8> &full) {
     alignas(16) std::uint8_t tables[4][16]{};
-    for(unsigned k=0;k<2;++k) {
-        for(unsigned n=0;n<256;++n)
-            if(known[k*4+n/64] & (UINT64_C(1)<<(n%64)))
-                tables[2*k+n/128][n%16] |= static_cast<std::uint8_t>(1u<<((n/16)%8));
+    auto add_table=[&](unsigned k,unsigned n) {
+        tables[2*k+n/128][n%16]|=static_cast<std::uint8_t>(1u<<((n/16)%8));
+    };
+    for (unsigned word=0;word<known.size();++word) {
+        for (auto value=known[word];value;value&=value-1)
+            add_table(word/4,(word%4)*64+std::countr_zero(value));
     }
-    const __m256i a=_mm256_broadcastsi128_si256(_mm_load_si128(reinterpret_cast<const __m128i *>(tables[0])));
-    const __m256i b=_mm256_broadcastsi128_si256(_mm_load_si128(reinterpret_cast<const __m128i *>(tables[1])));
-    const __m256i c=_mm256_broadcastsi128_si256(_mm_load_si128(reinterpret_cast<const __m128i *>(tables[2])));
-    const __m256i d=_mm256_broadcastsi128_si256(_mm_load_si128(reinterpret_cast<const __m128i *>(tables[3])));
+    const auto folded_byte=[](unsigned n){return n>='A' && n<='Z' ? n+32 : n;};
+    auto mark=[&](std::size_t at) {
+        const auto value=folded_byte(data[at]);
+        const auto pair=(folded_byte(data[at-1])&0xf0)|(value>>4);
+        known[value/64]|=UINT64_C(1)<<(value%64);
+        known[4+pair/64]|=UINT64_C(1)<<(pair%64);
+        add_table(0,value);
+        add_table(1,pair);
+    };
     const auto bits=_mm256_broadcastsi128_si256(_mm_setr_epi8(1,2,4,8,16,32,64,-128,1,2,4,8,16,32,64,-128));
-    for (;size-pos>=32;pos+=32) {
-        const auto x=fold_vector(_mm256_loadu_si256(reinterpret_cast<const __m256i *>(data+pos)));
-        const auto prev=fold_vector(_mm256_loadu_si256(reinterpret_cast<const __m256i *>(data+pos-1)));
-        const auto pair=_mm256_or_si256(_mm256_and_si256(prev,_mm256_set1_epi8(-16)),
-                                        _mm256_and_si256(_mm256_srli_epi16(x,4),_mm256_set1_epi8(15)));
-        const auto missing=_mm256_or_si256(missing_bits(x,a,b,bits),missing_bits(pair,c,d,bits));
-        if(!_mm256_testz_si256(missing,missing)) break;
+    while (size-pos>=32) {
+        const auto a=_mm256_broadcastsi128_si256(_mm_load_si128(reinterpret_cast<const __m128i *>(tables[0])));
+        const auto b=_mm256_broadcastsi128_si256(_mm_load_si128(reinterpret_cast<const __m128i *>(tables[1])));
+        const auto c=_mm256_broadcastsi128_si256(_mm_load_si128(reinterpret_cast<const __m128i *>(tables[2])));
+        const auto d=_mm256_broadcastsi128_si256(_mm_load_si128(reinterpret_cast<const __m128i *>(tables[3])));
+        while (size-pos>=32) {
+            const auto x=fold_vector(_mm256_loadu_si256(reinterpret_cast<const __m256i *>(data+pos)));
+            const auto prev=fold_vector(_mm256_loadu_si256(reinterpret_cast<const __m256i *>(data+pos-1)));
+            const auto pair=_mm256_or_si256(_mm256_and_si256(prev,_mm256_set1_epi8(-16)),
+                                            _mm256_and_si256(_mm256_srli_epi16(x,4),_mm256_set1_epi8(15)));
+            const auto missing=_mm256_or_si256(missing_bits(x,a,b,bits),missing_bits(pair,c,d,bits));
+            const auto start=pos;
+            pos+=32;
+            if (_mm256_testz_si256(missing,missing)) continue;
+            auto lanes=~static_cast<unsigned>(_mm256_movemask_epi8(_mm256_cmpeq_epi8(missing,_mm256_setzero_si256())));
+            while (lanes) { mark(start+std::countr_zero(lanes)); lanes&=lanes-1; }
+            if (known==full) return;
+            break;
+        }
     }
-    return pos;
+    for (;pos<size;++pos) mark(pos);
 }
 #undef DFA_BLOCK_AVX2
 } // namespace dfa::search_detail

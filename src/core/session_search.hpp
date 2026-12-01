@@ -18,7 +18,7 @@ public:
     static ReadMode read_mode(std::size_t length);
     // Ranges belong to the same artifact. Keep its verified queries and GPU tiles across selections.
     void select_range(std::span<const std::uint8_t> bytes, std::size_t offset,
-                      const MappedFile *file, const search_detail::BlockIndex *index, ReadMode access);
+                      const MappedFile *file, search_detail::BlockIndex *index, ReadMode access);
     NativeAnswer query(std::string_view word, std::uint32_t limit, bool resume);
 
 private:
@@ -65,11 +65,13 @@ private:
     std::vector<std::uint8_t> input;
     ReadMode access = ReadMode::Local;
     bool anchors_sampled = false, allocation_checked = false, saw_buffered_sweep = false;
-    const search_detail::BlockIndex *block_index = nullptr;
+    search_detail::BlockIndex *block_index = nullptr;
+    std::size_t probe_end = 0;
     std::optional<MappedFile::Ranges> allocated;
     MappedFile::Ranges candidates;
     std::size_t range_index = 0;
-    bool filtered = false;
+    bool filtered = false, learning = false;
+    void observe(std::span<const std::uint8_t> bytes,std::size_t base,std::size_t first,std::size_t end,bool parallel=false);
     // Completed sparse queries fit in memory. Partially read or dense queries
     // can still skip the already verified prefix on another search for the word.
     struct SavedQuery {
@@ -101,7 +103,7 @@ private:
     search_detail::ParallelSearch &pool();
     void sample_anchors(std::span<const std::uint8_t> bytes);
 #ifdef _WIN32
-    bool scan_disk(NativeAnswer &out, unsigned limit, gpu::Device *device);
+    bool scan_disk(NativeAnswer &out, unsigned limit, gpu::Device *device, std::size_t end);
 #endif
     bool consume_hits(NativeAnswer &out, unsigned limit);
     std::optional<bool> scan_tile(gpu::Device &device, NativeAnswer &out, std::size_t base, std::size_t end,

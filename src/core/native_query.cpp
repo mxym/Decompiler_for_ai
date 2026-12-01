@@ -572,11 +572,10 @@ NativeAnswer visit_native_session(const std::filesystem::path &path, std::option
                         selected_bytes = *range;
                         if (!search_index && range->second >= search_detail::BlockIndex::min_file) {
                             search_index.emplace(path, bytes.size(), member, crc, cache_source);
-                            search_index->load();
                         }
-                        const auto *blocks = search_index && search_index->loaded() ? &*search_index : nullptr;
                         if (!strings) strings.emplace(gpu,search_ignore_case);
-                        strings->select_range(bytes.subspan(range->first,range->second),range->first,mapping,blocks,
+                        strings->select_range(bytes.subspan(range->first,range->second),range->first,mapping,
+                                              search_index ? &*search_index : nullptr,
                                               SessionSearch::read_mode(range->second));
                     }
                 }

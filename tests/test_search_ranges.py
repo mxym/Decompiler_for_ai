@@ -96,6 +96,40 @@ def check_localized_quick_queries(binary, tmp):
     assert output(*args, "--json", zh) == output(*args, "--json")
 
 
+def check_session_filter(binary,tmp,cache):
+    path=tmp/"session-blocks.dat"
+    step=256<<10
+    data=bytearray(b"a"* (48*step+93))
+    needles=[("early",30,"ascii"),("coral-5891",19*step+8241,"ascii"),
+             ("边界台账",39*step-3,"utf16le"),("omitted-tail",len(data)-15,"ascii")]
+    for word,at,encoding in needles:
+        raw=word.encode("utf-16le" if encoding=="utf16le" else "ascii")
+        data[at:at+len(raw)]=raw
+    # Changing fields frustrate a period proof and introduce previously unseen
+    # bytes at different vector lanes beyond the first four KiB of each block.
+    rng=random.Random(4815)
+    for i in range(48):
+        at=i*step+5217+i%32
+        data[at:at+32]=rng.randbytes(32)
+    path.write_bytes(data)
+    before=set(cache.rglob("*.qix"))
+    def run(commands):
+        output=subprocess.check_output([binary,path,"--session","--gpu=off","--search-index","--native-limit=1"],
+                                       input=commands.encode(),timeout=20)
+        return [json.loads(s) for s in output.splitlines()]
+    early,inside=run("search early\nsearch-in 81..880083 missing-order-number\n")
+    assert early["hits"]==[{"offset":30,"encoding":"ascii"}] and not inside["hits"]
+    assert set(cache.rglob("*.qix"))==before
+    # A new word may skip a proven middle range, but must still verify the
+    # prefix, the incomplete edge blocks and the unseen end of the file.
+    pages=run("search-in 81..880083 missing-order-number\nsearch omitted-tail\nsearch 海外单据\n")
+    assert pages[1]["hits"]==[{"offset":len(data)-15,"encoding":"ascii"}] and not pages[2]["hits"]
+    saved,=set(cache.rglob("*.qix"))-before
+    assert saved.stat().st_size<8192
+    for word,at,encoding in needles:
+        assert session_hits(binary,path,[word],"--gpu=off")==[[{"offset":at,"encoding":encoding}]]
+
+
 def check_member_search(binary, tmp):
     archive = tmp / "资源.zip"
     words = ["配置", "end-tag"]
@@ -319,6 +353,7 @@ def main():
         check_periodic_index(binary, Path(tmp), cache)
         check_localized_quick_queries(binary, Path(tmp))
         check_partial_directory(binary, Path(tmp))
+        check_session_filter(binary,Path(tmp),cache)
         # Vary distinct byte pairs, tails, and encodings. Single-word searches
         # provide independent expected matches for the batched iterator.
         rng = random.Random(2309)
