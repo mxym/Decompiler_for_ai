@@ -16,7 +16,7 @@ struct Options {
     std::string address, from;
     std::uint32_t limit = default_native_limit, skip = 0;
     bool json = false, zh = false, compact = false, header = false, header_first = false, list = false;
-    bool extract = false, budget_set = false, all_rows = false;
+    bool extract = false, budget_set = false, all_rows = false, overview = true;
     GpuMode gpu = GpuMode::Auto;
     std::optional<std::uint32_t> zip_limit, zip_skip;
     SearchOptions search;
@@ -101,8 +101,8 @@ Options parse(const std::vector<std::string> &args) {
         else if (arg == "--gpu=auto") o.gpu = GpuMode::Auto;
         else if (key == "--from" && !value.empty()) o.from = value;
         else if (key == "--native-limit" && value == "all") { o.all_rows = true; o.limit = 4096; }
-        else if (key == "--native-limit") o.limit = u32(1, 4096);
-        else if (key == "--native-skip") o.skip = u32(0);
+        else if (key == "--native-limit") { o.limit = u32(1, 4096); o.overview = false; }
+        else if (key == "--native-skip") { o.skip = u32(0); o.overview = false; }
         else if (arg == "--zip-list") o.list = true;
         else if (key == "--zip-skip") o.zip_skip = u32(0);
         else if (key == "--zip-limit") o.zip_limit = u32(1, kZipListMaxRows);
@@ -232,8 +232,8 @@ int run(Options o, bool json_errors) {
                 cursor = page.next_address;
             }
         }
-        return stream ? read_native_addresses(lookup, o.mode, o.limit, o.skip, o.from, o.compact)
-                      : lookup({o.mode, o.address, o.limit, o.skip, o.from,!o.json});
+        return stream ? read_native_addresses(lookup, o.mode, o.limit, o.skip, o.from, o.compact,o.overview)
+                      : lookup({o.mode, o.address, o.limit, o.skip, o.from,!o.json,o.overview});
     }, o.search.zip_member_bytes, o.gpu, o.search.ignore_case);
     if (!answer.error.empty()) throw std::runtime_error(answer.error);
     if (stream || o.all_rows) return 0;
@@ -252,7 +252,7 @@ int run(Options o, bool json_errors) {
         if (answer.resume_rva) std::cout << "fragment --from=0x" << std::hex << *answer.resume_rva << std::dec << '\n';
         if (!answer.next_address.empty()) std::cout << "next " << answer.next_address << '\n';
         else if (answer.next_rva) std::cout << "continue --asm=0x" << std::hex << *answer.next_rva << std::dec << '\n';
-        else if (answer.limited) std::cout << "continue --native-skip=" << std::uint64_t(o.skip) + o.limit << '\n';
+        else if (answer.limited) std::cout << "continue --native-skip=" << std::uint64_t(o.skip) + o.limit - answer.outline_rows << '\n';
     }
     return 0;
 }

@@ -34,7 +34,9 @@ public:
     bool has_large_body(FlowRange range) const;
     InstructionPosition position(FlowRange range,std::uint32_t address);
     NativeAnswer calls(FlowRange range,unsigned limit,unsigned skip);
-    NativeAnswer body(FlowRange range, NativeMode mode, unsigned limit, unsigned skip);
+    NativeAnswer body(FlowRange range, NativeMode mode, unsigned limit, unsigned skip, bool overview);
+    struct CaseTarget { std::uint32_t ip; bool alternate_entry; };
+    std::optional<CaseTarget> case_target(FlowRange range,std::uint32_t at,std::uint32_t index);
     NativeAnswer assembly_batch(const std::vector<BatchFunction> &functions, unsigned limit, unsigned skip);
     NativeAnswer guards(FlowRange range, std::uint32_t target, unsigned limit, unsigned skip);
     NativeAnswer local(FlowRange range, std::uint32_t target, NativeMode mode, std::string_view reg, unsigned limit,

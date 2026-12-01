@@ -389,7 +389,7 @@ struct FunctionLocations {
 
 NativeAnswer query_image(const native::Image &image, const std::filesystem::path &path, NativeMode mode,
                          std::string_view location, std::uint32_t limit, std::string_view from, std::uint32_t skip,
-                         std::list<native::RecentFunction> *recent,
+                         bool overview,std::list<native::RecentFunction> *recent,
                          std::optional<native::FlowSession> &flow, GpuMode gpu,
                          std::uint32_t &handler,native::ExceptionCache &exceptions,const native::ReferenceIndex &index) {
     NativeAnswer answer;
@@ -408,7 +408,22 @@ NativeAnswer query_image(const native::Image &image, const std::filesystem::path
         answer.error = "image header declares no entry point";
         return answer;
     }
-    const auto rva=image.resolve(address);
+    auto rva=image.resolve(address);
+    std::optional<std::uint32_t> case_index;
+    const bool body=mode==NativeMode::Explain || mode==NativeMode::Decompile;
+    if (!rva && body && address.ends_with(']')) {
+        const auto open=address.rfind('[');
+        if (open==address.npos || open+1>=address.size()-1)
+            return selection_error("expected SWITCH[decimal case index]");
+        const auto number=address.substr(open+1,address.size()-open-2);
+        std::uint32_t value=0;
+        const auto end=number.data()+number.size();
+        const auto parsed=std::from_chars(number.data(),end,value);
+        if (parsed.ec!=std::errc{} || parsed.ptr!=end) return selection_error("expected SWITCH[decimal case index]");
+        if (!from.empty()) return selection_error("case selection already specifies a fragment");
+        case_index=value;
+        rva=image.resolve(address.substr(0,open));
+    }
     if (!rva) return selection_error("invalid or unmapped address (entry, hex RVA, va:HEX or off:HEX)");
     FunctionLocations locations{image,flow,gpu,recent,&index};
     if (mode==NativeMode::Handlers) {
@@ -493,16 +508,23 @@ NativeAnswer query_image(const native::Image &image, const std::filesystem::path
         auto start = entry;
         auto end=selected->end;
         bool verified=true;
-        const bool body=mode==NativeMode::Explain || mode==NativeMode::Decompile;
-        if (body && handler) {
+        bool alternate_case=false;
+        if (body && handler && !case_index) {
             const auto &paths=exceptions.get(image,*owner).paths;
             if (from.empty() && std::any_of(paths.begin(),paths.end(),[&](const auto &p){return p.entry==*rva;})) {
                 start=*rva;
                 end=owner->end;
             }
         }
-        if (body && !from.empty()) {
-            const auto at = image.resolve(from);
+        if (body && (case_index || !from.empty())) {
+            std::optional<std::uint32_t> at;
+            if (case_index) {
+                if (!flow) flow.emplace(image,gpu);
+                const auto dest=flow->case_target(*selected,*rva,*case_index);
+                if (!dest) return selection_error("case index outside a recovered switch table");
+                at=dest->ip;
+                alternate_case=dest->alternate_entry;
+            } else at=image.resolve(from);
             if (!at || image.at(*at,true).empty())
                 return selection_error("--from must point to executable bytes within the selected function range");
             const auto piece=image.runtime_piece(*at);
@@ -513,9 +535,9 @@ NativeAnswer query_image(const native::Image &image, const std::filesystem::path
         if (mode == NativeMode::Ghidra)
             return native::decompile(image, path, start, limit, skip);
         const native::FlowRange range{start,end};
-        const bool whole=selected->end && start==entry && from.empty();
+        const bool whole=selected->end && start==entry && from.empty() && !case_index;
         if (whole && mode!=NativeMode::FunctionAssembly && flow && flow->has_large_body(range))
-            return flow->body(range,mode,limit,skip);
+            return flow->body(range,mode,limit,skip,overview);
         std::list<native::RecentFunction>::iterator slot;
         if (recent) {
             slot=std::find_if(recent->begin(),recent->end(),[&](const auto &fn){
@@ -537,9 +559,10 @@ NativeAnswer query_image(const native::Image &image, const std::filesystem::path
                 recent->splice(recent->end(),*recent,slot);
             }
             if (!flow) flow.emplace(image,gpu);
-            return mode==NativeMode::FunctionAssembly ? flow->assembly(range,limit,skip) : flow->body(range,mode,limit,skip);
+            return mode==NativeMode::FunctionAssembly ? flow->assembly(range,limit,skip) : flow->body(range,mode,limit,skip,overview);
         }
         locations.qualify(result,verified);
+        if (alternate_case && result.error.empty()) result.scope+="; table target on guarded path, alternate entry unresolved";
         if (recent) {
             // A caller may select an unverified starting byte. Only fragments
             // rooted at an established boundary can certify later requests.
@@ -738,7 +761,8 @@ NativeAnswer visit_native_session(const std::filesystem::path &path, std::option
             const bool evidence=request.mode==NativeMode::Branch || request.mode==NativeMode::Origin;
             std::uint32_t handler=0;
             auto result = query_image(image, selected, request.mode, request.location, evidence ? UINT32_MAX : request.limit,
-                                      request.from,request.skip,mode==NativeMode::Session ? &recent : nullptr,flow,gpu,handler,exceptions,index);
+                                      request.from,request.skip,request.overview,mode==NativeMode::Session ? &recent : nullptr,
+                                      flow,gpu,handler,exceptions,index);
             if (evidence) {
                 const auto total=result.lines.size();
                 const auto first=std::min<std::size_t>(request.skip,total);

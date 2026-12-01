@@ -123,6 +123,7 @@ inline void write_native_json(const dfa::NativeAnswer &answer, dfa::NativeMode m
         write_native_line(line,mixed && !prior_scope && site_rows(mode));
     }
     std::cout << "],\"limited\":" << (answer.limited ? "true" : "false");
+    if (answer.outline_rows) std::cout << ",\"outline_rows\":" << answer.outline_rows;
     if (mode == dfa::NativeMode::References)
         std::cout << ",\"coverage\":\"" << (answer.partial_xref ? "partial" : "reachable_only") << "\"";
     if (!answer.next_address.empty())
@@ -135,7 +136,7 @@ inline void write_native_json(const dfa::NativeAnswer &answer, dfa::NativeMode m
     else if (answer.limited && (mode == dfa::NativeMode::Decompile || mode == dfa::NativeMode::Explain ||
                                 mode == dfa::NativeMode::FunctionAssembly || mode == dfa::NativeMode::Ghidra ||
                                 site_rows(mode) || mode == dfa::NativeMode::Branch || mode == dfa::NativeMode::Origin))
-        std::cout << ",\"next_skip\":" << std::uint64_t(skip) + limit;
+        std::cout << ",\"next_skip\":" << std::uint64_t(skip) + limit - answer.outline_rows;
     if (answer.resume_rva)
         std::cout << ",\"resume_from\":\"0x" << std::hex << *answer.resume_rva << std::dec << '"';
     if (prior_scope && !answer.scope.empty() && answer.scope == *prior_scope)
@@ -208,6 +209,7 @@ inline std::string parse_session_row(std::string_view row, dfa::NativeRequest &r
     if (n < 2) return "expected an address after " + std::string(fields[0]);
     request.mode = it->second;
     request.location = fields[1];
+    if (n>=3) request.overview=false;
     auto number = [](std::string_view text, std::uint32_t &v) {
         auto r = std::from_chars(text.data(), text.data()+text.size(), v);
         return r.ec == std::errc{} && r.ptr == text.data()+text.size();
@@ -228,6 +230,7 @@ inline std::string parse_session_row(std::string_view row, dfa::NativeRequest &r
 struct SessionAddresses {
     struct Address { std::uint64_t n; std::string_view prefix; };
     std::vector<Address> rows;
+    unsigned outline_rows = 0;
     bool offsets = false;
     struct Page { std::vector<std::uint64_t> numbers; bool offsets = false; };
     std::array<Page,8> recent;
@@ -235,6 +238,7 @@ struct SessionAddresses {
 
     void remember(const dfa::NativeAnswer &answer, dfa::NativeMode mode) {
         rows.clear();
+        outline_rows=answer.outline_rows;
         offsets = mode == dfa::NativeMode::Search || mode == dfa::NativeMode::SearchNext;
         for (const auto &hit : answer.hits)
             rows.push_back({hit.offset, !hit.mapped ? "off:" : hit.encoding == "utf16le" ? "wstr:" : "str:"});
@@ -251,7 +255,8 @@ struct SessionAddresses {
         }
     }
 
-    std::string expand(std::string_view input, dfa::NativeMode mode, std::string &storage, std::string_view &out) const {
+    std::string expand(std::string_view input, dfa::NativeMode mode, std::string &storage, std::string_view &out,
+                       bool *outline_fragment=nullptr) const {
         // A row reference occupies an entire address token, including the
         // endpoints of a range or elements of a comma-separated function list.
         while (!input.empty()) {
@@ -260,14 +265,19 @@ struct SessionAddresses {
             const auto token=input.substr(0,end);
             if (token.starts_with('@') && token.size()>1 && token[1]>='0' && token[1]<='9') {
                 unsigned i;
-                const auto r=std::from_chars(token.data()+1,token.data()+token.size(),i);
-                if (r.ec!=std::errc{} || r.ptr!=token.data()+token.size() || !i || i>rows.size())
+                const bool body=mode==dfa::NativeMode::Explain || mode==dfa::NativeMode::Decompile;
+                const auto number=token.substr(0,body ? token.find('[') : token.npos);
+                const auto r=std::from_chars(number.data()+1,number.data()+number.size(),i);
+                if (r.ec!=std::errc{} || r.ptr!=number.data()+number.size() || !i || i>rows.size())
                     return "row reference outside the previous result";
+                if (outline_fragment && body && end==input.npos && storage.empty() && number==token && i<=outline_rows)
+                    *outline_fragment=true;
                 const auto &address=rows[i-1];
                 storage+=offsets && mode!=dfa::NativeMode::References ? "off:" : address.prefix;
                 storage+="0x";
                 char hex[16];
                 storage.append(hex,std::to_chars(hex,hex+sizeof(hex),address.n,16).ptr);
+                storage+=token.substr(number.size());
             } else storage+=token;
             if (end==input.npos) break;
             const auto length=end==comma ? 1u : 2u;
@@ -316,13 +326,14 @@ struct SessionPage {
             const auto end = std::to_chars(buf, buf + sizeof(buf), *result.next_rva, 16).ptr;
             return SessionPage{q.mode, "0x" + std::string(buf, end), {}, q.limit, 0};
         }
-        if (q.skip > UINT32_MAX - q.limit) return {};
-        return SessionPage{q.mode, std::string(q.location), std::string(q.from), q.limit, q.skip + q.limit};
+        const auto count=q.limit-result.outline_rows;
+        if (q.skip > UINT32_MAX - count) return {};
+        return SessionPage{q.mode, std::string(q.location), std::string(q.from), q.limit, q.skip + count};
     }
 };
 
 inline dfa::NativeAnswer read_native_addresses(const dfa::SessionLookup &lookup, dfa::NativeMode mode, std::uint32_t limit,
-                                         std::uint32_t skip, std::string_view from, bool compact) {
+                                         std::uint32_t skip, std::string_view from, bool compact,bool overview) {
     std::string prior_scope;
     SessionAddresses previous;
     std::optional<SessionPage> page;
@@ -332,7 +343,7 @@ inline dfa::NativeAnswer read_native_addresses(const dfa::SessionLookup &lookup,
     char row[65537];
     while (std::cout) {
         dfa::NativeAnswer result;
-        dfa::NativeRequest request{mode, {}, limit, skip, from,compact};
+        dfa::NativeRequest request{mode, {}, limit, skip, from,compact,overview};
         if (std::cin.getline(row, sizeof(row))) {
             auto size = static_cast<std::size_t>(std::cin.gcount()) - (std::cin.eof() ? 0 : 1);
             if (size && row[size - 1] == '\r')
@@ -356,16 +367,18 @@ inline dfa::NativeAnswer read_native_addresses(const dfa::SessionLookup &lookup,
                         collect=true;
                     }
                 } else if (command == "next") {
-                    if (page) request = {page->mode, page->address, page->limit, page->skip, page->from, compact};
+                    if (page) request = {page->mode, page->address, page->limit, page->skip, page->from, compact,false};
                     else result.error = "no next page";
                 } else {
                     if (command == "search-next") request.location=command;
                     result.error=parse_session_row(request.location, request);
                     if (result.error.empty() && request.mode != dfa::NativeMode::Search &&
                         request.mode != dfa::NativeMode::SearchNext) {
-                        if (request.location.find('@')!=request.location.npos)
-                            result.error=previous.expand(request.location,request.mode,location,request.location);
-                        else result.error=previous.ambiguity(request.location);
+                        if (request.location.find('@')!=request.location.npos) {
+                            bool fragment=false;
+                            result.error=previous.expand(request.location,request.mode,location,request.location,&fragment);
+                            if (fragment && request.from.empty()) request.from=request.location;
+                        } else result.error=previous.ambiguity(request.location);
                         if (result.error.empty() && request.from.starts_with('@'))
                             result.error=previous.expand(request.from,dfa::NativeMode::Assembly,origin,request.from);
                     }

@@ -34,6 +34,7 @@ struct NativeAnswer {
     std::optional<std::uint32_t> resume_rva;
     std::string next_address;
     std::string byte_dump;
+    unsigned outline_rows = 0;
 };
 
 // Call the lookup sequentially inside the visitor. All addresses refer to the
@@ -44,6 +45,7 @@ struct NativeRequest {
     std::uint32_t limit, skip;
     std::string_view from;
     bool describe_memory = false;
+    bool overview = true;
 };
 // Reference lookups may run alongside a foreground query within the visitor's
 // lifetime. Other queries share interactive state and must be serialized.

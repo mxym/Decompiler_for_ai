@@ -424,6 +424,30 @@ def check(exe, root):
     assert a["limited"] and not b["limited"] and "partial" not in a["scope"]
     assert all(0x1000+cases+18*i in heads for i in range(count))
     assert {r["rva"] for r in refs["lines"] if r["text"]=="call"}=={0x1000+cases+18*i+12 for i in range(count)}
+    overview,following=session("explain entry\nnext\n","--gpu=off")
+    n=overview["outline_rows"]
+    assert 3<=n<12 and overview["lines"][0]["text"].startswith("switch "),overview
+    assert overview["next_skip"]==12-n and "outline_rows" not in following,following
+    first=query("--explain=entry",f"--native-limit={12-n}","--gpu=off")
+    assert first["lines"]==overview["lines"][n:]
+    assert following==query("--explain=entry",f"--native-skip={12-n}","--gpu=off")
+    for i in (0,37,count//2,count-1):
+        dest=0x1000+cases+18*i
+        _,part=session(f"explain entry\nexplain @1[{i}]\n","--gpu=off")
+        explicit=query("--explain=entry",f"--from={dest:x}","--gpu=off")
+        assert part==explicit and part["lines"][0]["rva"]==dest,(i,part)
+        assert query(f"--explain={0x1000+len(prefix)-2:x}[{i}]","--gpu=off")==part
+    _,via_row=session("explain entry\ndecompile @2\n","--gpu=off")
+    assert via_row==query("--decompile=entry",f"--from={overview['lines'][1]['rva']:x}","--gpu=off")
+    for selection in (f"@1[{count}]","@1[-1]","@1[1x]","@1[]"):
+        _,bad=session(f"explain entry\nexplain {selection}\n","--gpu=off")
+        assert "error" in bad,bad
+    alias=bytearray(switch)
+    for i in (0,count//2,count-1): struct.pack_into("<i",alias,table+4*i,0x80-table)
+    path.write_bytes(program([alias])[0])
+    shared=query("--explain=entry","--gpu=off")
+    names=next(x["text"] for x in shared["lines"][:shared["outline_rows"]] if x["rva"]==0x1080)
+    assert all(word in names for word in ("case 0","case 190","case 380","default")),names
     # Recompute the index from a different register. Its bound is unknown.
     switch[20]=0xca
     path.write_bytes(program([switch])[0])

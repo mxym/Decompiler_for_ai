@@ -2,6 +2,8 @@
 
 `dfa` 是面向交互式逆向分析的静态命令行工具。打开 x86-64 PE 后，默认只解释入口函数。短函数和难以简化的指令可以直接读汇编，能还原算术、条件或循环时可以读内置伪 C。
 
+可下载 Windows x64 或 Linux x86-64 预编译包。解压后在该目录用 PowerShell 的 `.\dfa.exe` 或 Linux 的 `./dfa` 运行。下例的 `dfa` 表示已将该目录加入 PATH。[下载发行包](https://github.com/mxym/Decompiler_for_ai/releases/latest)
+
 ```sh
 dfa program.exe
 dfa program.exe --xref=0x2040 --native-limit=4 --json
@@ -66,6 +68,6 @@ python tests/test_native_xref_oversize.py build/dfa
 
 xref 从入口、异常表、导出、TLS 回调和 Guard CF 表开始遍历，也能收录 MinGW 异常落地块里的引用。文件内容足以确定的间接目标会进入索引，未解析转移和不完整的元数据会标在 `scope`。JSON 的 `limited` 表示还有下一页。大索引按段压缩。完整索引超过 256 MiB 缓存配额时，会保存全局范围目录，并按查询保存能放入配额的地址区域。
 
-有 PE 运行时边界的大函数可以直接用 `explain` 或 `decompile` 连续翻页。会话中用 `next` 读后面的分支，用 `handlers 函数` 查看 C++ 异常入口，再用 `asm @1` 核对那里的指令。
+有 PE 运行时边界的大函数可以用 `explain` 或 `decompile` 连续翻页。大型多分支函数的默认 `explain` 首页还会列出主要入口。若第 1 个导航项是跳转表，输入 `explain @1[37]` 即可打开第 37 号分支。用 `next` 可续读正文，用 `handlers 函数` 可查看 C++ 异常入口。
 
 原生查询、字符串搜索和 ZIP 组件源自 auto-refirst，在这个仓库独立构建。项目以 Apache-2.0 发布，内置 Zydis、Zycore-C 和 miniz 保留各自许可证。[CLI 手册](docs/CLI.md) · [第三方组件](THIRD_PARTY_NOTICES.md) · [来源说明](NOTICE)

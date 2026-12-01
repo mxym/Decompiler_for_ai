@@ -834,6 +834,7 @@ struct FunctionView {
     std::unique_ptr<Graph> graph;
     struct CallGroup { std::uint32_t index, sites; };
     std::optional<std::vector<CallGroup>> calls;
+    std::optional<std::vector<NativeLine>> outline;
 
     Graph &control_flow() {
         if (!graph) graph=std::make_unique<Graph>(code);
@@ -1468,11 +1469,130 @@ NativeAnswer FlowSession::calls(FlowRange range,unsigned limit,unsigned skip) {
     }
     return out;
 }
-NativeAnswer FlowSession::body(FlowRange range, NativeMode mode, unsigned limit, unsigned skip) {
+namespace {
+bool reached(const Code &code,std::uint32_t ip) {
+    const auto it=std::lower_bound(code.ops.begin(),code.ops.end(),ip,[](const Op &op,auto at){return op.ip<at;});
+    return it!=code.ops.end() && it->ip==ip;
+}
+
+const SwitchTable *switch_by_address(const Code &code,std::uint32_t at) {
+    if (const auto direct=code.switches.find(at);direct!=code.switches.end()) return &direct->second;
+    const SwitchTable *found=nullptr;
+    for (auto it=code.switches.lower_bound(at);it!=code.switches.end() && it->first-at<=switch_entry_window;++it) {
+        if (it->second.proof_start!=at) continue;
+        if (found) return nullptr;
+        found=&it->second;
+    }
+    return found;
+}
+
+// Select a few real destinations from the discovered listing. Ranking edges
+// never establishes a loop or a branch condition; the source instruction is
+// retained so that either fact can be checked independently.
+std::vector<NativeLine> function_outline(const Image &image,const Code &code) {
+    std::vector<NativeLine> rows;
+    if (code.ops.size()<=4096 || (code.labels.size()<2 && code.switches.empty())) return rows;
+    constexpr unsigned max_rows=8;
+    auto append=[&](std::uint32_t ip,std::string text) {
+        if (rows.size()<max_rows && reached(code,ip) &&
+            std::none_of(rows.begin(),rows.end(),[&](const auto &line){return line.rva==ip;}))
+            rows.push_back({ip,std::move(text)});
+    };
+    using Table=decltype(code.switches)::value_type;
+    std::array<const Table *,2> largest{};
+    for (const auto &item:code.switches) {
+        if (item.second.targets.size()<4) continue;
+        if (!largest[0] || item.second.targets.size()>largest[0]->second.targets.size()) {
+            largest[1]=largest[0]; largest[0]=&item;
+        } else if (!largest[1] || item.second.targets.size()>largest[1]->second.targets.size()) largest[1]=&item;
+    }
+    for (auto item:largest) {
+        if (!item) break;
+        const auto &[jump,table]=*item;
+        const auto last=table.targets.size()-1;
+        const auto label=table.alternate_entry ? "possible table " : "switch ";
+        // The header has its own row even when another dispatch lands here.
+        const auto start=switch_by_address(code,table.proof_start)==&table ? table.proof_start : jump;
+        rows.push_back({start,label+table.selector+"[0.."+std::to_string(last)+"] at +0x"+hex_rva(jump)});
+        if (item!=largest[0]) continue;
+        const auto first_arm=rows.size();
+        auto arm=[&](std::uint32_t ip,std::string name) {
+            if (!reached(code,ip)) return;
+            const auto same=std::find_if(rows.begin()+first_arm,rows.end(),[&](const auto &line){return line.rva==ip;});
+            if (same!=rows.end()) same->text+=" / "+name;
+            else rows.push_back({ip,std::move(name)});
+        };
+        for (auto i:std::array<std::size_t,3>{0,last/2,last})
+            arm(table.targets[i],std::string(table.alternate_entry ? "table[" : "case ")+std::to_string(i)+
+                   (table.alternate_entry ? "]" : ""));
+        if (table.otherwise) arm(*table.otherwise,"default at guard +0x"+hex_rva(table.compare));
+    }
+    struct Edge { const Op *op=nullptr; std::uint32_t distance=0; };
+    std::array<const Op *,3> entry{};
+    std::array<Edge,3> forward{};
+    Edge backward;
+    unsigned heads=0;
+    for (std::size_t i=0;i<code.ops.size();++i) {
+        const auto &op=code.ops[i];
+        if (op.target==missing || op.target==op.ip+op.length) continue;
+        const bool conditional=op.flow==Flow::Conditional;
+        if (!conditional && op.flow!=Flow::Jump) continue;
+        if (op.target<=op.ip) {
+            const auto distance=op.ip-op.target;
+            if (distance>backward.distance) backward={&op,distance};
+        } else if (conditional) {
+            if (i<48 && heads<entry.size()) entry[heads++]=&op;
+            const auto distance=op.target-op.ip;
+            auto &candidate=forward[i*forward.size()/code.ops.size()];
+            if (distance>candidate.distance) candidate={&op,distance};
+        }
+    }
+    constexpr auto long_edge=256u;
+    if (rows.empty() && backward.distance<long_edge &&
+        std::none_of(forward.begin(),forward.end(),[&](const Edge &edge){return edge.distance>=long_edge;})) return rows;
+    auto add_edge=[&](const Op *op) {
+        if (!op || rows.size()==max_rows) return;
+        ZydisDecodedInstruction ins;
+        if (!intel_decoder().read(image.at(op->ip,true),ins,nullptr)) return;
+        std::string text=op->target<=op->ip ? "back edge from +0x" : "taken from +0x";
+        text+=hex_rva(op->ip)+" (";
+        if (op->flow==Flow::Conditional && op!=code.ops.data() && op[-1].ip+op[-1].length==op->ip &&
+            !std::binary_search(code.labels.begin(),code.labels.end(),op->ip)) {
+            ZydisDecodedInstruction prev;
+            if (intel_decoder().read(image.at(op[-1].ip,true),prev,nullptr) &&
+                (prev.mnemonic==ZYDIS_MNEMONIC_CMP || prev.mnemonic==ZYDIS_MNEMONIC_TEST))
+                text+=format_flow_instruction(image,op[-1].ip,op[-1].length,{})+" / ";
+        }
+        text+=ZydisMnemonicGetString(ins.mnemonic);
+        append(op->target,text+")");
+    };
+    if (!largest[0]) for (auto op:entry) add_edge(op);
+    if (backward.distance>=long_edge) add_edge(backward.op);
+    for (const auto &edge:forward) if (edge.distance>=long_edge) add_edge(edge.op);
+    return rows;
+}
+}
+
+std::optional<FlowSession::CaseTarget> FlowSession::case_target(FlowRange range,std::uint32_t at,std::uint32_t index) {
+    const auto &code=state->function_for(range).code;
+    const auto *table=switch_by_address(code,at);
+    if (!table || index>=table->targets.size()) return {};
+    const auto target=table->targets[index];
+    return reached(code,target) ? std::optional{CaseTarget{target,table->alternate_entry}} : std::nullopt;
+}
+
+NativeAnswer FlowSession::body(FlowRange range, NativeMode mode, unsigned limit, unsigned skip,bool overview) {
     auto &fn=state->function_for(range);
     const auto &code=fn.code;
+    const bool show=overview && mode==NativeMode::Explain && !skip && limit>=default_native_limit;
+    if (show && !fn.outline) fn.outline=function_outline(state->image,code);
+    const unsigned count=show ? static_cast<unsigned>(fn.outline->size()) : 0;
     auto result=state->body_pages.page(state->image,range,fn.offsets,code.ops,code.switches,code.transfers,
-                                       code.labels,code.incoming,code.partial,mode,limit,skip);
+                                       code.labels,code.incoming,code.partial,mode,limit-count,skip);
+    if (count && result.error.empty()) {
+        result.lines.insert(result.lines.begin(),fn.outline->begin(),fn.outline->end());
+        result.outline_rows=count;
+    }
     result.resume_rva=code.resume;
     return result;
 }

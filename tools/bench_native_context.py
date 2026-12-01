@@ -42,8 +42,10 @@ def functions(path, per_range):
     return [a for bucket in buckets for a in rand.sample(sorted(bucket), min(len(bucket), per_range))]
 
 
-def page(exe, path, ip, mode, limit, skip):
-    cmd = [exe, path, f"--{mode}={ip:x}", f"--native-limit={limit}", f"--native-skip={skip}", "--json"]
+def page(exe, path, ip, mode, limit=None, skip=0):
+    cmd = [exe, path, f"--{mode}={ip:x}", "--json"]
+    if limit is not None:
+        cmd.extend([f"--native-limit={limit}", f"--native-skip={skip}"])
     raw = subprocess.run(cmd, capture_output=True, check=True).stdout.decode("utf8").rstrip("\r\n")
     return raw, json.loads(raw)
 
@@ -84,7 +86,7 @@ def main():
             text, scope, elapsed, explored = view(args.executable.resolve(), args.input.resolve(), ip, mode, encoding)
             row[mode] = len(encoding.encode_ordinary(text))
             if mode == "explain":
-                first, _ = page(args.executable.resolve(), args.input.resolve(), ip, mode, 12, 0)
+                first, _ = page(args.executable.resolve(), args.input.resolve(), ip, mode)
                 row["first_page_tokens"] = len(encoding.encode_ordinary(first))
                 row["explored_tokens"] = explored
                 row["representation"] = scope.split(";")[0]
