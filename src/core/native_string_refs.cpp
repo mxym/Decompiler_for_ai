@@ -494,24 +494,21 @@ std::optional<TableRead> checked_subscript(const Image &image,std::uint32_t star
     return {};
 }
 
-// A runtime-function extent provides a single start for the bounded reader.
-// Record the furthest slot accepted by either proof. Neighbouring input
+// Record the furthest slot accepted from this entry. Neighbouring input
 // indices take the same path until an unsigned comparison changes or wraps.
-std::uint32_t displaced_end(const Image &image,const DisplacedRead &read) {
-    const auto piece=image.runtime_piece(read.lea);
-    if (!piece) return UINT32_MAX;
-    if (piece->begin>read.lea || read.lea-piece->begin>96) return 0;
+std::uint32_t displaced_end(const Image &image,const DisplacedRead &read,std::uint32_t begin,std::uint64_t end) {
+    if (begin>read.lea || read.lea-begin>96) return 0;
     bool bounded=false;
     std::uint64_t last=0;
-    record_load(image,read.lea,0,read.base,piece->begin,piece->end,bounded,&last);
+    record_load(image,read.lea,0,read.base,begin,end,bounded,&last);
     const auto maximum=(image.pe.image_size-1-read.base)/read.scale;
     std::uint32_t index=0;
     for (unsigned part=0;part<128;++part) {
-        auto end=maximum;
-        if (checked_subscript(image,piece->begin,piece->end,read,read.base+index*read.scale,&end))
-            last=std::max<std::uint64_t>(last,read.base+end*read.scale);
-        if (end==maximum) return static_cast<std::uint32_t>(std::min<std::uint64_t>(UINT32_MAX,last));
-        index=end+1;
+        auto until=maximum;
+        if (checked_subscript(image,begin,end,read,read.base+index*read.scale,&until))
+            last=std::max<std::uint64_t>(last,read.base+until*read.scale);
+        if (until==maximum) return static_cast<std::uint32_t>(std::min<std::uint64_t>(UINT32_MAX,last));
+        index=until+1;
     }
     return UINT32_MAX;
 }
@@ -609,8 +606,11 @@ void ReferenceIndex::string_table_uses(const Image &image,const std::filesystem:
         if (!p.image_tables.empty()) {
             const auto leaves=std::bit_ceil(p.image_tables.size());
             p.table_ends.resize(2*leaves);
-            for (std::size_t i=0;i<p.image_tables.size();++i)
-                p.table_ends[leaves+i]=displaced_end(image,p.image_tables[i].read);
+            for (std::size_t i=0;i<p.image_tables.size();++i) {
+                const auto &read=p.image_tables[i].read;
+                const auto piece=image.runtime_piece(read.lea);
+                p.table_ends[leaves+i]=piece ? displaced_end(image,read,piece->begin,piece->end) : UINT32_MAX;
+            }
             for (auto i=leaves-1;i;i--) p.table_ends[i]=std::max(p.table_ends[2*i],p.table_ends[2*i+1]);
         }
         p.image_tables_ready=true;
@@ -632,10 +632,33 @@ void ReferenceIndex::string_table_uses(const Image &image,const std::filesystem:
         answer.partial_xref|=page.partial;
         return page;
     };
+    using Anchor=RelocatedPointers::Anchor;
+    auto leaf_start=[&](std::uint32_t site) {
+        auto named=image.preceding_export(site);
+        if (!named && image.pe.entry_rva && image.pe.entry_rva<=site) named=image.pe.entry_rva;
+        return named;
+    };
+    // Only a decoded transfer certifies a new starting boundary. There can
+    // be ordinary address references before the first call to a leaf.
+    auto incoming=[&](std::uint32_t site,auto accept) {
+        constexpr unsigned batch=64;
+        for (unsigned offset=1;offset<=std::min(site,96u);++offset) {
+            const auto candidate=site-offset;
+            bool branch=false,entry=false;
+            for (unsigned skip=0;;skip+=batch) {
+                const auto refs=find(image,cache,candidate,batch,skip);
+                for (const auto &line:refs.lines) {
+                    entry|=line.text=="call" || line.text=="indirect-call";
+                    branch|=line.text=="jump" || line.text=="branch" || line.text=="indirect-jump";
+                }
+                if (entry || !refs.limited || skip>UINT32_MAX-batch) break;
+            }
+            if ((entry || branch) && accept(Anchor{candidate,entry})) return;
+        }
+    };
     auto checked_read=[&](std::uint32_t site,std::uint32_t base,std::uint32_t slot,
                           std::optional<RelocatedPointers::Anchor> &anchor,bool &bounded,
                           RelocatedPointers::ImageTable *displaced=nullptr) -> std::optional<TableRead> {
-        using Anchor=RelocatedPointers::Anchor;
         if (anchor && anchor->start==RelocatedPointers::missing) return {};
         const auto piece=image.runtime_piece(site);
         auto try_from=[&](std::uint32_t begin) -> std::optional<TableRead> {
@@ -653,43 +676,24 @@ void ReferenceIndex::string_table_uses(const Image &image,const std::filesystem:
             auto read=try_from(anchor->start);
             if (read || !displaced) return read;
         }
-        auto begin=piece ? std::optional{piece->begin} : image.preceding_export(site);
-        if (!begin && image.pe.entry_rva && image.pe.entry_rva<=site) begin=image.pe.entry_rva;
-        if (begin) {
-            auto read=try_from(*begin);
-            if (read || (bounded && !displaced)) { anchor=Anchor{*begin,!piece}; return read; }
-        }
-        // A leaf can have neither unwind data nor an export. A real incoming
-        // branch or call certifies its instruction boundary. Limit this lookup
-        // to a nearby unsigned guard; never decode backwards from arbitrary bytes.
         if (displaced && displaced->incoming) {
             for (const auto &source:*displaced->incoming) {
                 if (auto read=try_from(source.start)) { anchor=source; return read; }
             }
             return {};
         }
+        if (const auto begin=piece ? std::optional{piece->begin} : leaf_start(site)) {
+            auto read=try_from(*begin);
+            if (read || (bounded && !displaced)) { anchor=Anchor{*begin,!piece}; return read; }
+        }
         if (!piece && (!base || guarded_lea(image,site))) {
-            if (displaced) displaced->incoming.emplace();
-            for (unsigned offset=1;offset<=std::min(site,96u);++offset) {
-                const auto candidate=site-offset;
-                const auto refs=find(image,cache,candidate,8,0);
-                if (std::none_of(refs.lines.begin(),refs.lines.end(),[](const auto &line) {
-                    return line.text=="call" || line.text=="jump" || line.text=="branch" ||
-                           line.text=="indirect-call" || line.text=="indirect-jump";
-                })) continue;
-                const bool entry=std::any_of(refs.lines.begin(),refs.lines.end(),[](const auto &line) {
-                    return line.text=="call" || line.text=="indirect-call";
-                });
-                if (displaced) displaced->incoming->push_back({candidate,entry});
-                else {
-                    auto read=try_from(candidate);
-                    if (bounded) { anchor=Anchor{candidate,entry}; return read; }
-                }
-            }
-            if (displaced) {
-                for (const auto &source:*displaced->incoming)
-                    if (auto read=try_from(source.start)) { anchor=source; return read; }
-            }
+            std::optional<TableRead> read;
+            incoming(site,[&](Anchor source) {
+                read=try_from(source.start);
+                if (bounded) anchor=source;
+                return bounded;
+            });
+            if (bounded) return read;
         }
         // A displaced table may have a separate guarded path for another
         // subscript. A failed query for this index cannot rule it out.
@@ -758,6 +762,29 @@ void ReferenceIndex::string_table_uses(const Image &image,const std::filesystem:
             if (length>1) return self(self,2*node,at,length/2) && self(self,2*node+1,at+length/2,length/2);
             auto &table=tables[at];
             if ((slot-table.read.base)%table.read.scale || !image.readonly_section(table.read.base,slot-table.read.base+8)) return true;
+            // A leaf without unwind metadata may have several viable entries.
+            // Discover them once, then tighten the range tree for later slots.
+            if (p.table_ends[node]==UINT32_MAX && !table.incoming && !image.runtime_piece(table.read.lea)) {
+                const auto site=table.read.lea;
+                auto &roots=table.incoming.emplace();
+                if (const auto start=leaf_start(site);start && *start<=site && site-*start<=96)
+                    roots.push_back({*start,true});
+                incoming(site,[&](Anchor source) {
+                    if (roots.empty() || source.start!=roots.front().start) roots.push_back(source);
+                    return false;
+                });
+                std::uint32_t end=0;
+                for (const auto &root:roots)
+                    end=std::max(end,displaced_end(image,table.read,root.start,
+                        std::uint64_t(root.start)+image.inferred_length(root.start,128)));
+                p.table_ends[node]=end;
+                for (auto parent=node/2;parent;parent/=2) {
+                    const auto last_slot=std::max(p.table_ends[2*parent],p.table_ends[2*parent+1]);
+                    if (p.table_ends[parent]==last_slot) break;
+                    p.table_ends[parent]=last_slot;
+                }
+                if (end<slot) return true;
+            }
             bool bounded=false;
             const auto read=checked_read(table.read.lea,0,slot,table.anchor,bounded,&table);
             return !read || emit_read(*read,table.read.base,distance_limit,static_cast<std::uint32_t>(at),true,table.anchor);

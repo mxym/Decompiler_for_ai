@@ -850,6 +850,29 @@ def check(exe, root):
     assert [x["rva"] for x in hits]==[0x2318,0x2320,read,0x2468,read,0x2470],hits
     assert [x["text"].split("=")[-1] for x in hits if x["rva"]==read]==["100","141"]
 
+    # A public address may be taken many times before its first actual call.
+    # The latter establishes a real reader entry even without unwind metadata.
+    leaf=bytes.fromhex("48 83 f9 02 77 10 48 8d 05 00 00 00 00 48 8b 84 c8 00 00 00 00 c3 c3")
+    data,(_,start)=program([bytes(7*72+6),leaf])
+    sh=0x98+240+40
+    _,rdata,_,raw=struct.unpack_from("<IIII",data,sh+8)
+    for i in range(72):
+        struct.pack_into("<3si",data,0x200+7*i,b"\x48\x8d\x05",start-(0x1000+7*i+7))
+    struct.pack_into("<BiB",data,0x200+7*72,0xe8,start-(0x1000+7*72+5),0xc3)
+    pos=0x200+start-0x1000
+    struct.pack_into("<i",data,pos+9,-(start+13))
+    struct.pack_into("<I",data,pos+17,rdata+64)
+    struct.pack_into("<II",data,0x98+136,0,0)
+    data[raw:]=bytes(128)
+    data[raw+32:raw+38]=b"world\0"
+    struct.pack_into("<Q",data,raw+72,base+rdata+32)
+    struct.pack_into("<IIHH",data,raw+96,rdata,12,0xa048,0)
+    struct.pack_into("<II",data,0x98+112+5*8,rdata+96,12)
+    for at in (8,16): struct.pack_into("<I",data,sh+at,len(data)-raw)
+    path.write_bytes(data)
+    refs,home=session(f"xref {rdata+72:x}\nguards @1 4\n")
+    assert [x["rva"] for x in refs["lines"]]==[start+13] and home["lines"],(refs,home)
+
     # References to a table include ordinary memory reads before the readers
     # we want. Cross both a result page and an internal xref page.
     other=bytes.fromhex("48 8b 15 00 00 00 00 c3")
