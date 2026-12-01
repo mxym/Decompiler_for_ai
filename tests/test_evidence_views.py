@@ -382,6 +382,26 @@ def check(exe, root):
     assert "unresolved" in zero["scope"] and all(row["rva"] != 0x1000 for row in zero["lines"])
     assert "asm { mul rdx }" in str(query("--decompile=entry")["lines"])
 
+    # A full byte rotate preserves AL and ZF while replacing CF. Through
+    # carry, nine bits form a whole cycle and both old flags survive.
+    for operation, sources in (("c0 c0 08", {0x1002,0x1004}), ("c0 d0 09", {0x1002}),
+                               ("0f a4 d0 20", {0x1002}), ("48 0f ac d0 01", {0x1004})):
+        prefix=bytes.fromhex("89 c8 39 d1 "+operation)
+        path.write_bytes(program([prefix+bytes.fromhex("76 01 c3 c3")])[0])
+        branch=query(f"--branch={0x1000+len(prefix):x}")
+        assert {row["rva"] for row in branch["lines"][1:]}==sources and "unresolved" not in branch["scope"],branch
+    for operation, expects in (("f9 d0 d0", ("carry: stc","arg1")),
+                               ("48 0f ac d0 01", ("shifted in", "arg1", "arg2"))):
+        prefix=bytes.fromhex("48 89 c8 "+operation)
+        path.write_bytes(program([prefix+b"\xc3"])[0])
+        source=query(f"--origin={0x1000+len(prefix):x},"+("al" if operation.startswith("f9") else "rax"))
+        assert all(word in str(source["lines"]) for word in expects) and "unresolved" not in source["scope"],source
+    path.write_bytes(program([bytes.fromhex("66 0f a4 d0 11 72 01 c3 c3")])[0])
+    indef, flag=session("origin 1005,ax\nbranch 1005\n")
+    assert "undefined shift result" in indef["scope"] and "unresolved" in flag["scope"] and len(flag["lines"])==1
+    path.write_bytes(program([bytes.fromhex("48 89 c8 44 89 c1 0f a5 d0 c3")])[0])
+    assert "upper 32 bits zeroed" in str(query("--origin=1009,rax")["lines"])
+
     # A repeated zero-extension is the same checked value. Hundreds of cases
     # and a spill between ADD and JMP must survive both assembly pages.
     count, cases, table, helper = 381, 0x100, 0x14000, 0x12000

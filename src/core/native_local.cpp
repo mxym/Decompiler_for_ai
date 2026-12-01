@@ -113,22 +113,32 @@ bool shift_or_rotate(ZydisMnemonic m) {
     return m==ZYDIS_MNEMONIC_SHL || m==ZYDIS_MNEMONIC_SHR || m==ZYDIS_MNEMONIC_SAR ||
            m==ZYDIS_MNEMONIC_ROL || m==ZYDIS_MNEMONIC_ROR;
 }
+bool carry_rotate(ZydisMnemonic m) { return m == ZYDIS_MNEMONIC_RCL || m == ZYDIS_MNEMONIC_RCR; }
+bool funnel_shift(ZydisMnemonic m) { return m == ZYDIS_MNEMONIC_SHLD || m == ZYDIS_MNEMONIC_SHRD; }
+struct ShiftCount {
+    unsigned masked = 0, effective = 0;
+    bool immediate = false;
+};
+ShiftCount shift_count(const Instruction &op) {
+    const auto &count = op.op[op.ins.operand_count_visible - 1];
+    if (count.type != ZYDIS_OPERAND_TYPE_IMMEDIATE) return {};
+    const auto width = op.op[0].size;
+    const auto masked = static_cast<unsigned>(count.imm.value.u) & (width == 64 ? 63u : 31u);
+    unsigned effective = masked;
+    if (carry_rotate(op.ins.mnemonic)) effective %= width + 1;
+    else if (op.ins.mnemonic == ZYDIS_MNEMONIC_ROL || op.ins.mnemonic == ZYDIS_MNEMONIC_ROR) effective %= width;
+    return {masked, effective, true};
+}
 enum class ShiftWrite { Written, Possible, Unchanged };
 // The destination bits of the legacy in-place shifts depend on the effective
 // count. A 32-bit destination also zeroes the upper half on a zero count.
 ShiftWrite shift_write(const Instruction &op) {
     const auto m=op.ins.mnemonic;
-    const bool carry=m==ZYDIS_MNEMONIC_RCL || m==ZYDIS_MNEMONIC_RCR;
-    const bool double_shift=m==ZYDIS_MNEMONIC_SHLD || m==ZYDIS_MNEMONIC_SHRD;
-    if (!shift_or_rotate(m) && !carry && !double_shift) return ShiftWrite::Written;
-    const auto &count=op.op[op.ins.operand_count_visible-1];
-    if (count.type!=ZYDIS_OPERAND_TYPE_IMMEDIATE) return ShiftWrite::Possible;
-    const auto width=op.op[0].size;
-    auto effective=count.imm.value.u & (width==64 ? 63 : 31);
-    if (carry) effective%=width+1;
-    if (m==ZYDIS_MNEMONIC_ROL || m==ZYDIS_MNEMONIC_ROR) effective%=width;
-    if (!effective) return ShiftWrite::Unchanged;
-    return double_shift && effective>width ? ShiftWrite::Possible : ShiftWrite::Written;
+    if (!shift_or_rotate(m) && !carry_rotate(m) && !funnel_shift(m)) return ShiftWrite::Written;
+    const auto count=shift_count(op);
+    if (!count.immediate) return ShiftWrite::Possible;
+    if (!count.effective) return ShiftWrite::Unchanged;
+    return funnel_shift(m) && count.effective>op.op[0].size ? ShiftWrite::Possible : ShiftWrite::Written;
 }
 bool opaque(const ZydisDecodedInstruction &ins) {
     switch (ins.meta.category) {
@@ -486,6 +496,20 @@ void operand_sources(NativeAnswer &out,const Image &image,std::uint32_t entry,st
     }
 }
 
+struct RegisterInputs {
+    std::array<std::pair<ZydisRegister, std::string>, 4> items{};
+    unsigned count = 0;
+    auto used() { return std::span(items).first(count); }
+    void add(ZydisRegister r, std::string_view label) {
+        if (r < ZYDIS_REGISTER_AL || r > ZYDIS_REGISTER_R15) return;
+        for (auto &[reg, name] : used()) if (reg == r) {
+            name.append("/").append(label);
+            return;
+        }
+        items[count++] = {r, std::string(label)};
+    }
+};
+
 // DIV and one-operand MUL name just one input in assembly. Keep the two
 // halves of a dividend distinct even when a compiler normally sign-extends it.
 void implicit_math_sources(NativeAnswer &out, const Decoder &decoder, const Image &image, const Instruction &ins,
@@ -518,31 +542,22 @@ void implicit_math_sources(NativeAnswer &out, const Decoder &decoder, const Imag
     };
     // The explicit operand can reuse an implicit register. Trace its value
     // once and retain both roles. A memory operand can contribute two GPRs.
-    std::array<std::pair<ZydisRegister, std::string>, 4> inputs{};
-    unsigned count = 0;
-    auto add = [&](ZydisRegister r, std::string_view label) {
-        if (r < ZYDIS_REGISTER_AL || r > ZYDIS_REGISTER_R15) return;
-        for (auto &[reg, name] : std::span(inputs).first(count)) if (reg == r) {
-            name.append("/").append(label);
-            return;
-        }
-        inputs[count++] = {r, std::string(label)};
-    };
-    if (division && bits == 8) add(ZYDIS_REGISTER_AX, "dividend");
+    RegisterInputs inputs;
+    if (division && bits == 8) inputs.add(ZYDIS_REGISTER_AX, "dividend");
     else {
         const auto low = register_part(mulx ? ZYDIS_REGISTER_RDX : ZYDIS_REGISTER_RAX, bits);
-        add(low, division ? "dividend low" : "lhs");
+        inputs.add(low, division ? "dividend low" : "lhs");
         if (division) {
             const auto extend = bits == 64 ? ZYDIS_MNEMONIC_CQO : bits == 32 ? ZYDIS_MNEMONIC_CDQ : ZYDIS_MNEMONIC_CWD;
             Instruction previous;
             if (pos && decoder.read(image, path[pos - 1], previous) && previous.ins.mnemonic == extend)
                 append_input(out, {path[pos - 1], "dividend high: " + std::string(ZydisMnemonicGetString(extend)) +
                     " (sign of " + ZydisRegisterGetString(low) + ")"}, limit);
-            else add(register_part(ZYDIS_REGISTER_RDX, bits), "dividend high");
+            else inputs.add(register_part(ZYDIS_REGISTER_RDX, bits), "dividend high");
         }
     }
     const std::string operand = division ? "divisor" : "rhs";
-    if (src.type == ZYDIS_OPERAND_TYPE_REGISTER) add(src.reg.value, operand);
+    if (src.type == ZYDIS_OPERAND_TYPE_REGISTER) inputs.add(src.reg.value, operand);
     else if (src.type == ZYDIS_OPERAND_TYPE_MEMORY) {
         bool stack_value = false;
         if (src.mem.base == ZYDIS_REGISTER_RSP || src.mem.base == ZYDIS_REGISTER_RBP) {
@@ -576,15 +591,53 @@ void implicit_math_sources(NativeAnswer &out, const Decoder &decoder, const Imag
             }
         }
         if (!stack_value) {
-            add(src.mem.base, operand + " base");
-            add(src.mem.index, operand + " index");
+            inputs.add(src.mem.base, operand + " base");
+            inputs.add(src.mem.index, operand + " index");
             incomplete |= src.mem.segment == ZYDIS_REGISTER_FS || src.mem.segment == ZYDIS_REGISTER_GS;
         }
     }
-    for (const auto &[reg, label] : std::span(inputs).first(count)) trace(reg, label, pos);
+    for (const auto &[reg, label] : inputs.used()) trace(reg, label, pos);
     if (incomplete) {
         if (scan) scan->uncertain = true;
         out.scope += "; additional operand sources unresolved";
+    }
+}
+
+void shifted_inputs(NativeAnswer &out, const Image &image, const Instruction &op, std::uint32_t entry,
+                    std::uint32_t use, std::span<const std::uint32_t> prior, bool reaches_entry,
+                    unsigned limit, OriginScan *origin) {
+    const auto count = shift_count(op);
+    const bool funnel = funnel_shift(op.ins.mnemonic);
+    const auto width = op.op[0].size;
+    if (funnel && count.immediate && count.masked > width) {
+        out.scope += "; undefined shift result";
+        if (origin) origin->uncertain = true;
+        return;
+    }
+    if (origin && !origin->expand_operands) { origin->uncertain = true; return; }
+    RegisterInputs inputs;
+    if (!funnel || !count.immediate || count.masked != width) inputs.add(op.op[0].reg.value, "value");
+    if (funnel) inputs.add(op.op[1].reg.value, "shifted in");
+    if (!count.immediate) inputs.add(op.op[op.ins.operand_count_visible - 1].reg.value, "count");
+    bool unresolved = false;
+    if (carry_rotate(op.ins.mnemonic)) {
+        if (auto flags = flag_producer(image, op.ins, prior, static_cast<unsigned>(prior.size()))) {
+            flags->text.insert(0, "carry: ");
+            append_input(out, std::move(*flags), limit);
+        } else {
+            unresolved = true;
+            if (origin && !reaches_entry) origin->needs_operand_paths = true;
+        }
+    }
+    OriginScan arm;
+    arm.expand_operands = false;
+    arm.expand_select = !origin || origin->expand_select;
+    for (const auto &[reg, label] : inputs.used())
+        unresolved |= trace_input(out, image, entry, use, prior, reaches_entry, limit, label + ": ", reg, arm, origin);
+    if (funnel && !count.immediate && width == 16) out.scope += "; result undefined for masked counts above 16";
+    if (unresolved) {
+        if (origin) origin->uncertain = true;
+        out.scope += "; additional shift inputs unresolved";
     }
 }
 
@@ -864,10 +917,6 @@ ZyanU32 BranchFlags::scan(const Image &image,std::uint32_t ip,ZyanU32 pending) {
     const auto &flags=*ins.cpu_flags;
     const auto changed=pending & (flags.modified|flags.set_0|flags.set_1|flags.undefined);
     if (!changed) return pending;
-    const bool shift=shift_or_rotate(ins.mnemonic);
-    if (shift && ins.operand_count_visible==2 && op.op[1].type==ZYDIS_OPERAND_TYPE_IMMEDIATE &&
-        !(op.op[1].imm.value.u & (op.op[0].size==64 ? 63 : 31))) return pending;
-
     // Instructions with conditional or undefined flag writes do not establish
     // a producer. Other flags may still be traced through the instruction.
     const bool fp=scalar_compare_width(ins.mnemonic)!=0;
@@ -882,9 +931,25 @@ ZyanU32 BranchFlags::scan(const Image &image,std::uint32_t ip,ZyanU32 pending) {
     default: break;
     }
     auto established=defined ? changed & ~flags.undefined : 0u;
-    if (shift && ins.operand_count_visible==2 && op.op[1].type==ZYDIS_OPERAND_TYPE_IMMEDIATE &&
-        (op.op[1].imm.value.u & (op.op[0].size==64 ? 63 : 31))!=1)
-        established &= ~ZYDIS_CPUFLAG_OF;
+    const auto m = ins.mnemonic;
+    if (shift_or_rotate(m) || carry_rotate(m) || funnel_shift(m)) {
+        const auto count = shift_count(op);
+        const auto width = op.op[0].size;
+        established = 0;
+        if (count.immediate) {
+            // A full ROL/ROR on a byte or word leaves the value in place but
+            // still sets CF. A full rotation through carry preserves CF too.
+            if (!count.masked || (carry_rotate(m) && !count.effective)) return pending;
+            const bool rotate = m == ZYDIS_MNEMONIC_ROL || m == ZYDIS_MNEMONIC_ROR || carry_rotate(m);
+            if (!funnel_shift(m) || count.masked <= width) {
+                if (!rotate) established = ZYDIS_CPUFLAG_PF | ZYDIS_CPUFLAG_ZF | ZYDIS_CPUFLAG_SF;
+                if (rotate || funnel_shift(m) || m == ZYDIS_MNEMONIC_SAR || count.masked < width)
+                    established |= ZYDIS_CPUFLAG_CF;
+                if (count.masked == 1) established |= ZYDIS_CPUFLAG_OF;
+                established &= changed;
+            }
+        }
+    }
     if (established!=changed) unresolved=true;
     if (established) {
         auto it=std::find_if(writers.begin(),writers.end(),[&](const auto &w){return w.line.rva==ip;});
@@ -1130,8 +1195,9 @@ NativeAnswer local_query(const Image &image, NativeMode mode, std::uint32_t begi
             const auto width = ZydisRegisterGetWidth(ZYDIS_MACHINE_MODE_LONG_64, wanted);
             if (width == 8 && op.size == 8 && op.reg.value != wanted)
                 continue;
-            if (n==0 && (op.size!=32 || width<=32) && shift_write(item)==ShiftWrite::Unchanged)
-                continue;
+            const auto m=item.ins.mnemonic;
+            const auto effect=n==0 ? shift_write(item) : ShiftWrite::Written;
+            if (effect==ShiftWrite::Unchanged && (op.size!=32 || width<=32)) continue;
             if (out.lines.size() == limit) {
                 out.limited = true;
                 return out;
@@ -1158,6 +1224,22 @@ NativeAnswer local_query(const Image &image, NativeMode mode, std::uint32_t begi
                 }
             }
             auto text = decoder.format(item, image.pe.image_base + previous);
+            const bool multi_shift = n == 0 && (funnel_shift(m) || carry_rotate(m));
+            if (effect==ShiftWrite::Unchanged) {
+                evidence(previous, std::move(text) + " (upper 32 bits zeroed)");
+                wanted=op.reg.value;
+                break;
+            }
+            if (multi_shift && (width<=op.size || op.size==32)) {
+                if (!shift_count(item).immediate)
+                    text += op.size == 32 && width == 64 ? " (zero count preserves low 32 bits; upper 32 bits zeroed)" :
+                                                          " (zero count preserves value)";
+                evidence(previous, std::move(text));
+                if (!origin || !origin->first_write_only)
+                    shifted_inputs(out, image, item, begin, previous, std::span(history).first(pos),
+                                   reaches_entry, limit, origin);
+                return out;
+            }
             if (op.actions & ZYDIS_OPERAND_ACTION_CONDWRITE)
                 text += " (conditional write)";
             else if (op.size < width && op.size != 32)
@@ -1177,7 +1259,6 @@ NativeAnswer local_query(const Image &image, NativeMode mode, std::uint32_t begi
                 return out;
             }
             if (origin && origin->first_write_only) return out;
-            const auto m=item.ins.mnemonic;
             if (const auto ext = accumulator_extension(m); ext.source != ZYDIS_REGISTER_NONE) {
                 wanted = ext.source;
                 break;
