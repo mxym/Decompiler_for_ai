@@ -216,12 +216,16 @@ def check(exe, root):
     struct.pack_into("<I",bss,0x98+16,0)
     struct.pack_into("<I",bss,0x460,0x1020)
     bss[0x220:0x22a]=bytes.fromhex("89 c8 85 c9 74 03 83 c0 09 c3")
+    bss[0x230:0x232]=bytes.fromhex("75 fe")
     path.write_bytes(bss)
     condition,origin,guards,unreachable=session("branch 1024\norigin 1024,eax\nguards 1026\norigin 1030,eax\n")
     assert [l["rva"] for l in condition["lines"]]==[0x1024,0x1022]
     assert [l["rva"] for l in origin["lines"]]==[0x1020] and "arg1" in origin["lines"][0]["text"]
     assert [l["rva"] for l in guards["lines"]]==[0x1024]
     assert not unreachable["lines"] and "not reached" in unreachable["scope"]
+    for explicit in (""," 8 0 1020"):
+        raw_branch,=session("branch 1030"+explicit+"\n")
+        assert [l["rva"] for l in raw_branch["lines"]]==[0x1030] and "not reached" in raw_branch["scope"]
 
     # A repeated zero-extension is the same checked value. Hundreds of cases
     # and a spill between ADD and JMP must survive both assembly pages.

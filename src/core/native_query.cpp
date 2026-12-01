@@ -293,19 +293,17 @@ NativeAnswer query_image(const native::Image &image, const std::filesystem::path
         }
         const bool entry = (containing && containing->first == start) || named==start;
         const auto range = native::FlowRange{start,containing ? std::optional{containing->second} : std::nullopt};
-        if ((mode == NativeMode::Origin && (containing || !from.empty())) || (named && from.empty())) {
+        if (!from.empty() || named || (mode==NativeMode::Origin && containing)) {
             if (!flow) flow.emplace(image,gpu);
             auto result=flow->local(range,*rva,mode,reg,limit,entry);
-            if (named && from.empty()) {
-                if (mode==NativeMode::Branch && result.lines.empty() && result.error.empty()) {
-                    auto instruction=native::local_query(image,mode,*rva,*rva,reg,limit);
-                    instruction.scope=std::move(result.scope);
-                    result=std::move(instruction);
-                }
-                if (result.error.empty()) {
-                    if (!result.scope.empty()) result.scope+="; ";
-                    result.scope+="inferred entry from export +0x"+native::hex_rva(*named);
-                }
+            if (mode==NativeMode::Branch && result.lines.empty() && result.error.empty()) {
+                auto instruction=native::local_query(image,mode,*rva,*rva,reg,limit);
+                instruction.scope=std::move(result.scope);
+                result=std::move(instruction);
+            }
+            if (named && from.empty() && result.error.empty()) {
+                if (!result.scope.empty()) result.scope+="; ";
+                result.scope+="inferred entry from export +0x"+native::hex_rva(*named);
             }
             return result;
         }
@@ -315,7 +313,11 @@ NativeAnswer query_image(const native::Image &image, const std::filesystem::path
         if (!containing && from.empty() && start == *rva) return local;
         if (!flow) flow.emplace(image,gpu);
         auto proved = flow->local(range,*rva,mode,reg,limit,entry);
-        return proved.lines.empty() && !local.lines.empty() ? local : proved;
+        if (proved.lines.empty() && !local.lines.empty()) {
+            local.scope=std::move(proved.scope);
+            return local;
+        }
+        return proved;
     }
     if (mode == NativeMode::References) {
         if (string_hit) return index.string_uses(image,cache,*rva,wide,limit,skip);
