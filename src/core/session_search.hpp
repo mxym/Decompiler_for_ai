@@ -2,8 +2,10 @@
 #include "dfa/native_query.hpp"
 #include "dfa/mapped_file.hpp"
 #include "gpu_device.hpp"
-#include "search_pattern.hpp"
+#include "search_parallel.hpp"
 #include <array>
+#include <map>
+#include <memory>
 #include <optional>
 
 namespace dfa {
@@ -12,9 +14,11 @@ namespace search_detail { class BlockIndex; }
 class SessionSearch {
 public:
     SessionSearch(GpuMode gpu, bool fold) : mode(gpu), ignore_case(fold) {}
+    enum class ReadMode { Local, Parallel, Buffered, Disk };
+    static ReadMode read_mode(std::size_t length);
     // Ranges belong to the same artifact. Keep its verified queries and GPU tiles across selections.
     void select_range(std::span<const std::uint8_t> bytes, std::size_t offset,
-                      const MappedFile *file, const search_detail::BlockIndex *index);
+                      const MappedFile *file, const search_detail::BlockIndex *index, ReadMode access);
     NativeAnswer query(std::string_view word, std::uint32_t limit, bool resume);
 
 private:
@@ -30,19 +34,37 @@ private:
     std::size_t file_offset = 0, dense_end = 0, found_base = 0, found_end = 0, found_pos = 0;
     std::string_view narrow_encoding;
     std::vector<std::uint16_t> words;
-    struct ResidentTile {
-        gpu::Buffer buffer;
-        std::size_t offset = 0, length = 0;
+    std::map<std::size_t, gpu::Buffer> resident;
+    std::size_t resident_bytes = 0;
+    std::unique_ptr<search_detail::ParallelSearch> workers;
+    struct WindowProof {
+        WindowProof *same = nullptr;
+        std::uint64_t absent = 0;
     };
-    std::vector<ResidentTile> resident;
+    struct Sample {
+        std::uint64_t signature = 0;
+        std::size_t offset = 0;
+        WindowProof *proof = nullptr;
+        bool repeated = false;
+    };
+    std::map<std::size_t, WindowProof> windows;
+    std::array<Sample, 256> samples{};
+    struct Witness {
+        std::size_t offset = SIZE_MAX;
+        std::vector<std::uint8_t> bytes;
+    };
+    std::array<Witness, 2> witnesses;
+    unsigned current_witness = 0;
+    std::uint64_t query_id = 0;
+    WindowProof *identify_window(std::size_t base);
+    std::span<const std::uint8_t> witness(std::size_t offset);
     gpu::Buffer scratch, terms, offsets;
     std::vector<std::uint32_t> found;
     const MappedFile *source = nullptr;
     std::size_t source_offset = 0, input_begin = 0, input_end = 0;
     std::vector<std::uint8_t> input;
-    enum class ReadMode { Local, Parallel, Buffered, Disk };
     ReadMode access = ReadMode::Local;
-    bool anchors_sampled = false, allocation_checked = false;
+    bool anchors_sampled = false, allocation_checked = false, saw_buffered_sweep = false;
     const search_detail::BlockIndex *block_index = nullptr;
     std::optional<MappedFile::Ranges> allocated;
     MappedFile::Ranges candidates;
@@ -75,13 +97,16 @@ private:
     bool visit_hits(std::span<const std::uint8_t> bytes, std::size_t base, std::size_t first, std::size_t end,
                     Match match) const;
     std::span<const std::uint8_t> read_window(std::size_t at, std::size_t length);
-    std::size_t first_parallel(std::size_t first, std::size_t end) const;
-    static ReadMode read_mode(std::size_t length);
+    std::span<const std::uint8_t> window_bytes(std::size_t at, std::size_t length);
+    search_detail::ParallelSearch &pool();
+    void sample_anchors(std::span<const std::uint8_t> bytes);
 #ifdef _WIN32
     bool scan_disk(NativeAnswer &out, unsigned limit, gpu::Device *device);
 #endif
     bool consume_hits(NativeAnswer &out, unsigned limit);
+    std::optional<bool> scan_tile(gpu::Device &device, NativeAnswer &out, std::size_t base, std::size_t end,
+                                  unsigned limit, std::span<const std::uint8_t> streamed = {});
     std::optional<bool> scan_gpu(gpu::Device &device, NativeAnswer &out, std::size_t base, std::size_t end,
-                                 unsigned limit, std::span<const std::uint8_t> streamed = {});
+                                 unsigned limit, std::span<const std::uint8_t> bytes, bool cacheable);
 };
 } // namespace dfa

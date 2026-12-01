@@ -1,8 +1,6 @@
 #include "session_search.hpp"
 #include "search_blocks.hpp"
-#include <atomic>
 #include <stdexcept>
-#include <thread>
 #ifdef _WIN32
 #include <windows.h>
 #else
@@ -10,12 +8,6 @@
 #endif
 
 namespace dfa {
-namespace {
-unsigned worker_count() {
-    static const auto count = std::clamp(std::thread::hardware_concurrency(), 1u, 8u);
-    return count;
-}
-} // namespace
 
 SessionSearch::ReadMode SessionSearch::read_mode(std::size_t length) {
     if (length < tile_size)
@@ -24,7 +16,7 @@ SessionSearch::ReadMode SessionSearch::read_mode(std::size_t length) {
     MEMORYSTATUSEX memory{};
     memory.dwLength = sizeof(memory);
     if (GlobalMemoryStatusEx(&memory)) {
-        if (length <= memory.ullAvailPhys / 2 && worker_count() > 1)
+        if (length <= memory.ullAvailPhys / 2 && search_detail::search_workers() > 1)
             return ReadMode::Parallel;
         if (length >= memory.ullTotalPhys)
             return ReadMode::Disk;
@@ -32,19 +24,19 @@ SessionSearch::ReadMode SessionSearch::read_mode(std::size_t length) {
 #elif defined(_SC_AVPHYS_PAGES)
     const auto pages = sysconf(_SC_AVPHYS_PAGES), page_size = sysconf(_SC_PAGESIZE);
     if (pages > 0 && page_size > 0 && length / static_cast<std::size_t>(page_size) < std::size_t(pages) / 2 &&
-        worker_count() > 1)
+        search_detail::search_workers() > 1)
         return ReadMode::Parallel;
 #endif
     return ReadMode::Buffered;
 }
 
 void SessionSearch::select_range(std::span<const std::uint8_t> bytes, std::size_t offset,
-                                 const MappedFile *file, const search_detail::BlockIndex *index) {
+                                 const MappedFile *file, const search_detail::BlockIndex *index, ReadMode read) {
     data = bytes;
     file_offset = offset;
     source = file;
     source_offset = file && !bytes.empty() ? static_cast<std::size_t>(bytes.data() - file->bytes().data()) : 0;
-    access = read_mode(bytes.size());
+    access = read;
     block_index = index;
     input_begin = input_end = 0;
     active = false;
@@ -104,6 +96,60 @@ std::span<const std::uint8_t> SessionSearch::read_window(std::size_t at, std::si
     return std::span(input).first(length);
 }
 
+std::span<const std::uint8_t> SessionSearch::window_bytes(std::size_t at, std::size_t length) {
+    if (source && !filtered && (access == ReadMode::Buffered || access == ReadMode::Disk)) {
+        const auto bytes = read_window(at, length);
+        if (!bytes.empty()) return bytes;
+    }
+    return data.subspan(at, length);
+}
+
+std::span<const std::uint8_t> SessionSearch::witness(std::size_t offset) {
+    const auto at = offset - file_offset;
+    const auto size = tile_size + halo;
+    if (access == ReadMode::Buffered && source) {
+        // Comparing past mapped regions would fault them all into the process
+        // working set. Retain only the last two examples for buffered inputs.
+        if (witnesses[current_witness].offset != offset) current_witness ^= 1;
+        auto &slot = witnesses[current_witness];
+        if (slot.offset != offset) {
+            slot.bytes.resize(size);
+            slot.offset = source->read_at(source_offset + at, slot.bytes) ? offset : SIZE_MAX;
+        }
+        if (slot.offset == offset) return slot.bytes;
+    }
+    return data.subspan(at, size);
+}
+
+SessionSearch::WindowProof *SessionSearch::identify_window(std::size_t base) {
+    const auto offset = file_offset + base;
+    if (const auto it = windows.find(offset); it != windows.end()) return it->second.same;
+    // A bounded directory stores offsets and proofs, never copies of the data.
+    if (windows.size() >= 65536) return nullptr;
+    const auto bytes = window_bytes(base, tile_size + halo);
+    std::uint64_t signature = 0;
+    for (unsigned i = 0; i < 8; ++i) {
+        std::uint64_t value;
+        std::memcpy(&value, bytes.data() + i * ((bytes.size() - sizeof(value)) / 7), sizeof(value));
+        signature = (signature ^ value) * UINT64_C(0x9e3779b185ebca87);
+    }
+    auto &proof = windows[offset];
+    auto &sample = samples[(signature ^ (signature >> 32)) % samples.size()];
+    proof.same = &proof;
+    if (sample.proof && sample.signature == signature && sample.offset >= file_offset &&
+        sample.offset - file_offset <= data.size() - bytes.size()) {
+        if (!std::memcmp(witness(sample.offset).data(), bytes.data(), bytes.size())) {
+            sample.repeated = true;
+            proof.same = sample.proof;
+            return proof.same;
+        }
+        // An isolated changed window need not displace a recurring example.
+        if (sample.repeated) return &proof;
+    }
+    sample = {signature, offset, &proof};
+    return &proof;
+}
+
 bool SessionSearch::scan_cpu(NativeAnswer &out, std::size_t end, unsigned limit) {
     if (source && (access == ReadMode::Buffered || access == ReadMode::Disk) && mode != GpuMode::On &&
         cursor >= probe_size && (!filtered || end - cursor >= read_size)) {
@@ -129,18 +175,25 @@ bool SessionSearch::scan_disk(NativeAnswer &out, unsigned limit, gpu::Device *de
     auto resume_at = source_offset + cursor;
     auto visit = [&](std::span<const std::uint8_t> bytes, std::size_t origin, std::size_t first, std::size_t last) {
         cursor = origin + first - source_offset;
+        const auto base = cursor;
         const auto stop = origin + last - source_offset;
         const auto window = bytes.subspan(first);
         if (device) {
-            if (auto page = scan_gpu(*device, out, cursor, stop, limit, window))
-                return *page || cursor >= delivery_end;
-            if (mode == GpuMode::On)
-                throw std::runtime_error("GPU string search failed");
-            failed = true;
-            resident.clear();
-            device = nullptr;
+            if (auto page = scan_tile(*device, out, base, stop, limit, window)) {
+                if (*page || cursor >= delivery_end) return true;
+                if (cursor == stop) return false;
+                // The queue will recycle this window. Finish any remaining
+                // starts here before acknowledging the read.
+                found_end = 0;
+            } else {
+                if (mode == GpuMode::On)
+                    throw std::runtime_error("GPU string search failed");
+                failed = true;
+                resident.clear();
+                resident_bytes = 0;
+                device = nullptr;
+            }
         }
-        const auto base = cursor;
         if (scan_bytes(out, window, base, stop, limit)) {
             dense_end = stop;
             return true;
@@ -155,79 +208,114 @@ bool SessionSearch::scan_disk(NativeAnswer &out, unsigned limit, gpu::Device *de
 }
 #endif
 
-std::size_t SessionSearch::first_parallel(std::size_t first, std::size_t end) const {
-    constexpr std::size_t stride = 512u << 10;
-    const auto blocks = 1 + (end - first - 1) / stride;
-    std::atomic_size_t claim{0}, best{end};
-    auto scan = [&] {
-        for (;;) {
-            const auto id = claim.fetch_add(1, std::memory_order_relaxed);
-            if (id >= blocks)
-                return;
-            const auto lo = first + id * stride;
-            auto bound = best.load(std::memory_order_relaxed);
-            if (lo >= bound)
-                return;
-            const auto hi = std::min(bound, lo + std::min(stride, end - lo));
-            auto hit = std::string_view::npos;
-            visit_hits(data, 0, lo, hi, [&](unsigned, std::size_t at) {
-                hit = at;
-                return true;
-            });
-            while (hit < bound && !best.compare_exchange_weak(bound, hit, std::memory_order_relaxed)) {}
-        }
-    };
-    const auto workers = std::min<std::size_t>(worker_count(), blocks);
-    std::array<std::jthread, 7> threads;
-    for (std::size_t i = 1; i < workers; ++i) {
-        try {
-            threads[i - 1] = std::jthread(scan);
-        } catch (const std::system_error &) {
-            break;
-        }
-    }
-    scan();
-    for (auto &thread : threads)
-        if (thread.joinable())
-            thread.join();
-    return best.load(std::memory_order_relaxed);
+search_detail::ParallelSearch &SessionSearch::pool() {
+    if (!workers) workers = std::make_unique<search_detail::ParallelSearch>();
+    return *workers;
 }
+
+void SessionSearch::sample_anchors(std::span<const std::uint8_t> bytes) {
+#if defined(DFA_SEARCH_TARGET_AVX2)
+    if (!anchors_sampled && bytes.size() >= 4096 && search_detail::has_search_avx2()) {
+        anchors_sampled = true;
+        std::array<unsigned, 256> counts{};
+        for (const auto c : bytes.first(4096))
+            ++counts[ignore_case ? search_detail::folded(c) : c];
+        for (auto &p : patterns)
+            p->choose_anchor(counts);
+    }
+#else
+    (void)bytes;
+#endif
+}
+
+std::optional<bool> SessionSearch::scan_tile(gpu::Device &device, NativeAnswer &out, std::size_t base, std::size_t end,
+                                             unsigned limit, std::span<const std::uint8_t> streamed) {
+    const bool shared = !filtered && data.size() > tile_size;
+    const bool clipped = !streamed.empty() || (filtered && end - cursor < tile_size / 4);
+    if (clipped) base = cursor;
+    const auto owned = clipped ? end - base : std::min(tile_size, data.size() - base);
+    // With buffered I/O, retaining a greater fraction of a multi-GiB file
+    // also saves host reads when the user changes the word.
+    // The disk reader delivers four-MiB windows in 256-KiB search blocks.
+    auto prefix = streamed.empty() ? read_size : read_size / 4;
+    if (shared && !clipped && base && access == ReadMode::Buffered && data.size() > device.resident_budget) {
+        const auto tiles = 1 + (data.size() - 1) / tile_size;
+        const auto share = device.resident_budget / tiles;
+        if (share > halo + 15) prefix = std::clamp<std::size_t>((share - halo - 15) / read_size, 1, 4) * read_size;
+    }
+    const auto split = base + (shared ? std::min(prefix, owned) : owned);
+    const bool cacheable = !clipped && lookahead <= halo;
+    const auto ahead = cacheable ? halo : lookahead;
+    auto view = [&](std::size_t from, std::size_t last, std::size_t overlap, bool buffered) {
+        const auto length = last - from + std::min(overlap, data.size() - last);
+        if (!streamed.empty()) return streamed.subspan(from - base, length);
+        return buffered ? window_bytes(from, length) : data.subspan(from, length);
+    };
+
+    // A cached upload can be read from the file view only if a dense tile
+    // needs CPU replay. Its normal dispatch need not read the file again.
+    const auto gpu_end = std::min(split, end);
+    const auto upload_size = split - base + std::min(ahead, data.size() - split);
+    const auto it = resident.find(file_offset + base);
+    const bool uploaded = cacheable && it != resident.end() && it->second.size >= upload_size + 15;
+    auto gpu_scan = [&] {
+        return scan_gpu(device, out, base, gpu_end, limit, view(base, split, ahead, !uploaded), cacheable);
+    };
+    if (!shared || end <= split)
+        return gpu_scan();
+
+    // Workers own starts after the GPU prefix. Each side can inspect the
+    // following bytes, so a match spanning the split is owned exactly once.
+    const auto host = std::max(cursor, split);
+    // If an upload is due, read both intervals together so read_window cannot
+    // recycle the workers' input while dispatching the prefix.
+    const auto first = cursor < split && !uploaded ? base : host;
+    const auto bytes = view(first, end, lookahead, true);
+    sample_anchors(bytes);
+    std::optional<bool> result = false;
+    const auto hit = pool().first(bytes, first, host - first, end - first, {&*patterns[0], &*patterns[1]}, next,
+                                  ignore_case, [&] {
+        if (cursor < split) {
+            if (uploaded) result = gpu_scan();
+            else {
+                const auto gpu_bytes = bytes.first(std::min(bytes.size(), upload_size));
+                result = scan_gpu(device, out, base, gpu_end, limit, gpu_bytes, cacheable);
+            }
+        }
+        return !result || *result || cursor < host || cursor >= delivery_end;
+    });
+    if (!result || *result || cursor < host || cursor >= delivery_end) return result;
+    cursor = std::min(first + hit, delivery_end);
+    return scan_bytes(out, bytes, first, end, limit);
+}
+
 std::optional<bool> SessionSearch::scan_gpu(gpu::Device &d, NativeAnswer &out, std::size_t base, std::size_t end,
-                                            unsigned limit, std::span<const std::uint8_t> streamed) {
-    const bool short_extent = !streamed.empty() || (filtered && end - cursor < tile_size / 4);
-    if (short_extent)
-        base = cursor;
-    const auto id = base / tile_size;
-    const auto owned = short_extent ? end - base : std::min(tile_size, data.size() - base);
-    const auto overlap = short_extent ? lookahead : std::max(lookahead, halo);
-    const auto available = owned + std::min(overlap, data.size() - base - owned);
-    const auto slots = d.resident_budget / (tile_size + halo + 15);
+                                            unsigned limit, std::span<const std::uint8_t> bytes, bool cacheable) {
+    const auto available = bytes.size();
     gpu::Buffer *tile = &scratch;
-    ResidentTile *cached = nullptr;
-    bool upload = true;
-    if (!short_extent && overlap == halo && id < slots) {
-        if (resident.size() <= id)
-            resident.resize(id + 1);
-        cached = &resident[id];
-        tile = &cached->buffer;
-        upload = !tile->value || cached->offset != file_offset + base || cached->length < available;
-    }
-    auto bytes = streamed.empty() ? data.subspan(base, available) : streamed.first(available);
-    if (upload) {
-        if (streamed.empty() && source && !filtered && (access == ReadMode::Buffered || access == ReadMode::Disk)) {
-            const auto buffered = read_window(base, available);
-            if (!buffered.empty())
-                bytes = buffered;
-        }
-        if (!d.reserve(*tile, available + 15, CL_MEM_READ_ONLY) || !d.write(*tile, bytes.data(), available)) {
-            tile->reset();
-            return {};
-        }
-        if (cached) {
-            cached->offset = file_offset + base;
-            cached->length = available;
+    if (cacheable) {
+        const auto key = file_offset + base;
+        auto it = resident.find(key);
+        if (it != resident.end() && it->second.size >= available + 15) {
+            tile = &it->second;
+        } else {
+            const auto old_size = it == resident.end() ? 0 : it->second.size;
+            if (available + 15 <= d.resident_budget - (resident_bytes - old_size) &&
+                (old_size || resident.size() < d.resident_budget / read_size)) {
+                if (it == resident.end()) it = resident.try_emplace(key).first;
+                tile = &it->second;
+                resident_bytes -= old_size;
+                if (!d.reserve(*tile, available + 15, CL_MEM_READ_ONLY) || !d.write(*tile, bytes.data(), available)) {
+                    resident.erase(it);
+                    return {};
+                }
+                resident_bytes += tile->size;
+            }
         }
     }
+    if (tile == &scratch && (!d.reserve(scratch, available + 15, CL_MEM_READ_ONLY) ||
+                             !d.write(scratch, bytes.data(), available)))
+        return {};
     if (words_dirty) {
         const auto n = words.size() * sizeof(words.front());
         if (!d.reserve(terms, n, CL_MEM_READ_ONLY) || !d.write(terms, words.data(), n))
@@ -384,6 +472,7 @@ NativeAnswer SessionSearch::query(std::string_view word, std::uint32_t limit, bo
 NativeAnswer SessionSearch::scan(std::string_view word, unsigned limit, bool resume, std::size_t start) {
     NativeAnswer out;
     if (!resume) {
+        ++query_id;
         narrow_encoding =
             std::all_of(word.begin(), word.end(), [](unsigned char c) { return c < 128; }) ? "ascii" : "utf8";
         patterns[0].emplace(word, ignore_case, false);
@@ -431,6 +520,9 @@ NativeAnswer SessionSearch::scan(std::string_view word, unsigned limit, bool res
         cursor = longest ? start : data.size();
         dense_end = found_end = 0;
     }
+    // A first CPU-only lookup can stream straight to its answer. Start
+    // proving repeated windows when a later request revisits this artifact.
+    const bool reuse_buffered = saw_buffered_sweep;
     delivery_end = data.size();
     while (cursor < data.size()) {
         auto range_end = data.size();
@@ -464,29 +556,35 @@ NativeAnswer SessionSearch::scan(std::string_view word, unsigned limit, bool res
         end = std::min(end, range_end);
         auto *device = !words.empty() && !failed ? gpu::Device::get(mode) : nullptr;
         const bool probe = !device && cursor < probe_size;
-#if defined(DFA_SEARCH_TARGET_AVX2)
-        if (!device && !probe && !anchors_sampled && end - cursor >= 4096) {
-            anchors_sampled = true;
-            if (search_detail::has_search_avx2()) {
-                std::array<unsigned, 256> counts{};
-                for (const auto c : data.subspan(cursor, 4096))
-                    ++counts[ignore_case ? search_detail::folded(c) : c];
-                for (auto &p : patterns)
-                    p->choose_anchor(counts);
-            }
-        }
-#endif
+        if (!device && !probe && !anchors_sampled)
+            sample_anchors(data.subspan(cursor, end - cursor));
 #ifdef _WIN32
         if (!probe && !filtered && access == ReadMode::Disk && source && range_end - cursor >= read_size &&
-            lookahead <= read_size &&
-            (!device || lookahead > halo || base / tile_size >= device->resident_budget / (tile_size + halo + 15))) {
+            lookahead <= read_size && (!device || lookahead > halo || cursor >= read_size)) {
             if (scan_disk(out, limit, device))
                 return out;
             continue;
         }
 #endif
+        // Request only the first logical page from the mapped/buffered reader.
+        // A direct-I/O callback must consume every start in its delivered
+        // interval unless pagination stops it before the next disk read.
+        if (device && !filtered && !base && cursor < read_size && data.size() > tile_size)
+            end = std::min(end, read_size);
+        WindowProof *proof = nullptr;
+        const bool first_buffered = !device && access == ReadMode::Buffered && !reuse_buffered;
+        if (first_buffered && !filtered && base) saw_buffered_sweep = true;
+        if (!first_buffered && !filtered && access != ReadMode::Disk && base && cursor == base && end - base == tile_size &&
+            lookahead <= halo && data.size() - end >= halo && out.hits.empty() && next[0] <= base && next[1] <= base) {
+            proof = identify_window(base);
+            if (proof && proof->absent == query_id) {
+                cursor = end;
+                continue;
+            }
+        }
         if (device) {
-            if (auto page = scan_gpu(*device, out, base, end, limit)) {
+            if (auto page = scan_tile(*device, out, base, end, limit)) {
+                if (proof && cursor == end && out.hits.empty()) proof->absent = query_id;
                 if (*page)
                     return out;
             } else {
@@ -494,17 +592,28 @@ NativeAnswer SessionSearch::scan(std::string_view word, unsigned limit, bool res
                     throw std::runtime_error("GPU string search failed");
                 failed = true;
                 resident.clear();
+                resident_bytes = 0;
             }
             continue;
         }
         if (probe)
             end = std::min(end, probe_size);
         const bool bulk_cpu = !probe && !filtered;
+        if (bulk_cpu && (proof || (access == ReadMode::Buffered && reuse_buffered)) && end - cursor >= (4u << 20)) {
+            const auto bytes = window_bytes(cursor, end - cursor + std::min(lookahead, data.size() - end));
+            const auto first = cursor;
+            cursor += pool().first(bytes, first, 0, end - first, {&*patterns[0], &*patterns[1]}, next, ignore_case,
+                                   [] { return false; });
+            if (proof && cursor == end) proof->absent = query_id;
+            if (scan_bytes(out, bytes, first, end, limit)) return out;
+            continue;
+        }
         if (bulk_cpu && access == ReadMode::Parallel && range_end - cursor >= (4u << 20)) {
             // Search candidate starts independently, then emit in file order. Stop
             // at a bounded distance so an early match can be returned immediately.
             const auto stop = cursor + std::min<std::size_t>(128u << 20, range_end - cursor);
-            cursor = first_parallel(cursor, stop);
+            cursor = pool().first(data, 0, cursor, stop, {&*patterns[0], &*patterns[1]}, next, ignore_case,
+                                  [] { return false; });
             if (cursor < stop)
                 dense_end = cursor + std::min<std::size_t>(256u << 10, range_end - cursor);
             continue;

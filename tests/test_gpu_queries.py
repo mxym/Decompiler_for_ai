@@ -98,7 +98,42 @@ def check(exe, mode, tmp):
                    ((512 << 10) - 1, (1 << 20) - 1, (9 << 20) + 9, (18 << 20) + 77)]
     for at in q_positions:
         entries[at:at + 2] = b"Q\0"
+    seam = "prefix seam"
+    seam_hits = [((1 << 20) - 4, "ascii"), ((17 << 20) - 3, "utf16le"),
+                 ((17 << 20) + (512 << 10) - 7, "ascii"), (len(entries) - len(seam), "ascii")]
+    for at, encoding in seam_hits:
+        value = seam.encode("utf-16le" if encoding == "utf16le" else "ascii")
+        entries[at:at + len(value)] = value
     indexed.write_bytes(entries)
+    # Each interval owns starts, including hits straddling a device prefix
+    # or a worker claim. Changing the word can reuse the same device prefixes.
+    seam_commands = "search prefix seam\n" + "search-next\n" * 3 + "search unrelated-marker\n"
+    seam_pages, seam_trace = run(indexed, seam_commands)
+    assert [(hit["offset"], hit["encoding"]) for row in seam_pages for hit in row["hits"]] == seam_hits
+    assert [row["limited"] for row in seam_pages] == [True, True, True, False, False]
+    if mode == "on":
+        transferred = int(re.search(r"\bupload=(\d+)", seam_trace)[1])
+        assert 0 < transferred < len(entries) // 2, seam_trace
+
+    # Several windows have the same sampled bytes. A difference inside the
+    # window or in the next window's halo must survive negative-result reuse.
+    repeated = tmp / "repeated.bin"
+    tile = 16 << 20
+    with repeated.open("wb") as stream:
+        chunk = b"." * (1 << 20)
+        for _ in range(6 * 16):
+            stream.write(chunk)
+        stream.write(b"." * 300)
+        for i in range(1, 6):
+            stream.seek(i * tile - 3)
+            stream.write(b"bus")
+        stream.seek(3 * tile + 5181)
+        stream.write(b"bus-route")
+        stream.seek(5 * tile)
+        stream.write(b"-route")
+    rows, _ = run(repeated, "search first-miss\nsearch bus-route\nsearch-next\nsearch-next\n")
+    assert [row["hits"] for row in rows] == [[], [{"offset": 3 * tile + 5181, "encoding": "ascii"}],
+                                             [{"offset": 5 * tile - 3, "encoding": "ascii"}], []]
     # Disjoint scan blocks can finish out of order. Check tied encodings,
     # pagination and a final narrow match that ends at the view boundary.
     scoped = f"search-in {view:x}..{q_positions[-1] + 1:x} Q\n" + "search-next\n" * 3

@@ -1,5 +1,5 @@
 #include "dfa/search.hpp"
-#include "search_pattern.hpp"
+#include "search_parallel.hpp"
 #include "search_gpu_batch.hpp"
 #include "search_blocks.hpp"
 #include "native_member.hpp"
@@ -236,6 +236,7 @@ class SearchPlan {
     std::vector<Term> terms;
     // Directory searches share one uploaded pattern table across their files.
     std::optional<search_detail::GpuPatterns> gpu_patterns;
+    std::optional<search_detail::ParallelSearch> workers;
     std::vector<search_detail::GpuPatterns::Hit> gpu_hits;
     bool gpu_failed = false;
     std::size_t max_size = 0, prefix = 0;
@@ -549,17 +550,30 @@ struct FileSearch {
             while (plan.gpu_patterns && begin < end) {
                 const auto length = std::min(gpu_window_size, end - begin);
                 const auto stop = begin + length;
-                const auto extra = std::min(plan.max_size - 1, bytes.size() - stop);
-                if (!plan.gpu_patterns->scan(bytes.subspan(begin, length + extra), length, plan.gpu_hits)) {
-                    cpu_window(bytes, base, begin, stop);
-                } else {
-                    for (auto [offset, k] : plan.gpu_hits) {
-                        const auto pos = begin + offset;
-                        if (base + pos >= next[k])
-                            hit(k, bytes, base, pos);
-                        if (stats.limit_reached)
-                            break;
+                // Multiple words already share one upload. For a single word
+                // let the CPU check the remaining starts during the upload.
+                const auto split = plan.terms.size() == 2 ? begin + std::min(length, block_size) : stop;
+                auto prefix = [&] {
+                    const auto extra = std::min(plan.max_size - 1, bytes.size() - split);
+                    if (!plan.gpu_patterns->scan(bytes.subspan(begin, split - begin + extra), split - begin, plan.gpu_hits)) {
+                        cpu_window(bytes, base, begin, split);
+                    } else {
+                        for (auto [offset, k] : plan.gpu_hits) {
+                            const auto pos = begin + offset;
+                            if (base + pos >= next[k]) hit(k, bytes, base, pos);
+                            if (stats.limit_reached) break;
+                        }
                     }
+                    return stats.limit_reached;
+                };
+                if (split == stop) {
+                    prefix();
+                } else {
+                    if (!plan.workers) plan.workers.emplace();
+                    const auto first = plan.workers->first(bytes, base, split, stop,
+                        {&plan.terms[0].pattern, &plan.terms[1].pattern}, std::span(next).first<2>(),
+                        plan.ignore_case, prefix);
+                    if (!stats.limit_reached) cpu_window(bytes, base, first, stop);
                 }
                 if (stats.limit_reached)
                     return;

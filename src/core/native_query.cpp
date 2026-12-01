@@ -533,7 +533,8 @@ NativeAnswer visit_native_session(const std::filesystem::path &path, std::option
                         }
                         const auto *blocks = search_index && search_index->loaded() ? &*search_index : nullptr;
                         if (!strings) strings.emplace(gpu,search_ignore_case);
-                        strings->select_range(bytes.subspan(range->first,range->second),range->first,mapping,blocks);
+                        strings->select_range(bytes.subspan(range->first,range->second),range->first,mapping,blocks,
+                                              SessionSearch::read_mode(range->second));
                     }
                 }
                 if (!strings) {

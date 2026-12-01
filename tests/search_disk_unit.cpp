@@ -1,4 +1,5 @@
 #include "search_disk_win.hpp"
+#include "session_search.hpp"
 #include <fstream>
 #include <iostream>
 #include <stdexcept>
@@ -44,12 +45,19 @@ int main(int argc, char **argv) {
         require(argc == 2, "expected test directory");
         const auto path = std::filesystem::path(argv[1]) / "queue.bin";
         std::filesystem::create_directories(path.parent_path());
-        std::vector<std::uint8_t> data(13 * fixture_chunk + 29);
+        std::vector<std::uint8_t> data(19 * fixture_chunk + 29);
         std::uint32_t rng = 21;
         for (auto &v : data) {
             rng = rng * 1664525 + 1013904223;
             v = static_cast<std::uint8_t>(rng >> 24);
         }
+        const auto word = std::string(152, 'p') + " disk receipt";
+        const std::array positions{fixture_chunk + 534193, 4 * fixture_chunk - 9, 12 * fixture_chunk + 7};
+        for (const auto at : positions)
+            for (std::size_t i = 0; i < word.size(); ++i) {
+                data[at + 2*i] = static_cast<std::uint8_t>(word[i]);
+                data[at + 2*i + 1] = 0;
+            }
         {
             std::ofstream out(path, std::ios::binary);
             out.write(reinterpret_cast<const char *>(data.data()), static_cast<std::streamsize>(data.size()));
@@ -71,6 +79,26 @@ int main(int argc, char **argv) {
         check<4 * fixture_chunk>(path, data, 127, 19, false, false);
         check<4 * fixture_chunk>(path, data, fixture_chunk, 0, true, false);
 
+        // Exercise the same direct-I/O consumer used above physical RAM.
+        // The first GPU prefix ends before the first match in its disk buffer.
+        {
+            dfa::MappedFile source(path);
+            require(source.valid(), "could not map session fixture");
+            for (auto gpu : {dfa::GpuMode::Off, dfa::GpuMode::Auto}) {
+                dfa::SessionSearch search(gpu, false);
+                search.select_range(source.bytes(), 0, &source, nullptr, dfa::SessionSearch::ReadMode::Disk);
+                bool resume = false;
+                for (auto at : positions) {
+                    const auto page = search.query(word, 1, resume);
+                    require(page.error.empty() && page.limited && page.hits.size() == 1 &&
+                            page.hits.front().offset == at && page.hits.front().encoding == "utf16le",
+                            "lost or reordered a match in a delivered disk window");
+                    resume = true;
+                }
+                const auto end = search.query(word, 1, true);
+                require(end.error.empty() && !end.limited && end.hits.empty(), "disk session did not finish");
+            }
+        }
         const auto handle =
             CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
                         OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
