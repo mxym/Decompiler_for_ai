@@ -961,7 +961,7 @@ std::optional<NativeAnswer> loop_origin(const Graph &g,const Image &image,unsign
         if (!effect.update && out.lines.empty()) return {};
         out.scope=std::string(effect.update ? "loop-carried " : "loop invariant ")+std::string(reg)+" at +0x"+hex_rva(use);
         if (initial_unknown) out.scope+="; initial source unresolved";
-        if (source.assumes_callee_save) note_callee_save(out);
+        source.assumptions.note(out);
         if (effect.update) {
             if (!out.lines.empty()) out.lines.front().text.insert(0,"initial: ");
             effect.update->text.insert(0,"each iteration: ");
@@ -981,7 +981,8 @@ std::optional<NativeAnswer> joined_paths(const Graph &g,const Image &image,unsig
     const auto entry_block=g.block_at(entry);
     if (entry_block==missing || join==entry_block || pred.size()<2 || pred.size()>4) return {};
     std::vector<std::vector<NativeLine>> paths;
-    bool unresolved=false,assumed=false;
+    bool unresolved=false;
+    OriginAssumptions assumptions;
     std::string vector_part;
     std::vector<std::uint32_t> code;
     for (auto id : pred) {
@@ -992,7 +993,7 @@ std::optional<NativeAnswer> joined_paths(const Graph &g,const Image &image,unsig
         if (!source.error.empty()) return {};
         unresolved|=scan.uncertain || !scan.pending.empty() || !scan.xmm_pending.empty();
         if (reg.starts_with("xmm")) vector_part=source.scope.substr(0,source.scope.find(';'));
-        assumed|=scan.assumes_callee_save;
+        assumptions.merge(scan.assumptions);
         paths.push_back(std::move(source.lines));
     }
     const auto &first=paths.front();
@@ -1013,7 +1014,7 @@ std::optional<NativeAnswer> joined_paths(const Graph &g,const Image &image,unsig
     out.scope=vector_part.empty() ? (stack ? "stack definitions at control-flow join" : "operand definitions at control-flow join")
                                   : vector_part+"; definitions at control-flow join";
     if (unresolved) out.scope+="; additional sources unresolved";
-    if (assumed) note_callee_save(out);
+    assumptions.note(out);
     auto append=[&](NativeLine row) {
         if (out.lines.size()<limit) out.lines.push_back(std::move(row));
         else out.limited=true;
@@ -1041,7 +1042,8 @@ void xmm_predecessors(const Graph &g,const Image &image,unsigned header,std::uin
     const auto use=g.code.ops[g.blocks[header].first].ip;
     constexpr unsigned max_states=128,max_ops=1024;
     unsigned remaining=max_ops;
-    bool bounded=false,unresolved=false,assumed=false;
+    bool bounded=false,unresolved=false;
+    OriginAssumptions assumptions;
     std::vector<NativeLine> found;
     auto scan=[&](XmmPart part,std::span<const std::uint32_t> path,bool at_entry) {
         OriginScan source;
@@ -1050,7 +1052,7 @@ void xmm_predecessors(const Graph &g,const Image &image,unsigned header,std::uin
         auto rows=local_query(image,NativeMode::Origin,entry,use,ZydisRegisterGetString(reg),UINT32_MAX,path,
                               at_entry && known_entry,&source);
         unresolved|=source.uncertain || !rows.error.empty();
-        assumed|=source.assumes_callee_save;
+        assumptions.merge(source.assumptions);
         for (auto &row:rows.lines) found.push_back(std::move(row));
         return source.xmm_pending;
     };
@@ -1097,7 +1099,7 @@ void xmm_predecessors(const Graph &g,const Image &image,unsigned header,std::uin
     out.scope+="; reaching definitions at control-flow join";
     if (bounded) out.scope+="; partial: predecessor search budget";
     if (unresolved) out.scope+="; additional sources unresolved";
-    if (assumed) note_callee_save(out);
+    assumptions.note(out);
 }
 
 NativeAnswer join_origin(const Graph &g,const Image &image,unsigned header,std::uint32_t entry,
@@ -1105,7 +1107,8 @@ NativeAnswer join_origin(const Graph &g,const Image &image,unsigned header,std::
     if (auto loop=loop_origin(g,image,header,entry,reg,known_entry)) return std::move(*loop);
     const auto use=g.code.ops[g.blocks[header].first].ip;
     NativeAnswer out;
-    bool unknown=false, bounded=false, assumed=false;
+    bool unknown=false, bounded=false;
+    OriginAssumptions assumptions;
     auto add_entry=[&] {
         if (!known_entry) { unknown=true; return; }
         auto root=local_query(image,NativeMode::Origin,entry,use,reg,1,std::span<const std::uint32_t>{},true);
@@ -1140,7 +1143,7 @@ NativeAnswer join_origin(const Graph &g,const Image &image,unsigned header,std::
         auto source=local_query(image,NativeMode::Origin,entry,use,reg,1,std::span(path).first(size),false,&scan);
         if (!source.lines.empty()) out.lines.push_back(std::move(source.lines.front()));
         unknown|=scan.uncertain || !source.error.empty();
-        assumed|=scan.assumes_callee_save;
+        assumptions.merge(scan.assumptions);
         if (scan.pending.empty()) continue;
         if (size<b.last-b.first+1) { bounded=true; continue; }
         if (id==entry_block) add_entry();
@@ -1156,7 +1159,7 @@ NativeAnswer join_origin(const Graph &g,const Image &image,unsigned header,std::
     out.scope="reaching definitions at control-flow join";
     if (bounded) out.scope+="; partial: predecessor search budget";
     else if (unknown || out.lines.empty()) out.scope+="; additional sources unresolved";
-    if (assumed) note_callee_save(out);
+    assumptions.note(out);
     return out;
 }
 } // namespace
@@ -1742,7 +1745,7 @@ NativeAnswer FlowSession::local(FlowRange range, std::uint32_t target, NativeMod
     if (join && !source.pending.empty() && g.code.partial.empty()) {
         auto extra=join_origin(g,state->image,block,range.start,source.pending,function_entry);
         result.scope=std::move(extra.scope);
-        if (source.assumes_callee_save) note_callee_save(result);
+        source.assumptions.note(result);
         for (auto &row : extra.lines) {
             if (result.lines.size()>=limit) { result.limited=true; break; }
             if (source.pending_base) row.text.insert(0,"base: ");

@@ -13,6 +13,82 @@ from test_native_query import image, program
 from native_xmm_cases import check_float_returns, check_xmm
 
 
+def check_call_sources(path, query, session):
+    def install(before, helper, after=b"\xc3", unwind=b""):
+        call=0x1000+len(before)
+        data,starts=program([before+b"\xe8\0\0\0\0"+after,bytes.fromhex(helper)])
+        struct.pack_into("<i",data,0x201+len(before),starts[1]-(call+5))
+        if unwind:
+            section=0x98+240+40
+            size,rva,_,raw=struct.unpack_from("<IIII",data,section+8)
+            struct.pack_into("<I",data,raw+8,rva+size)
+            struct.pack_into("<I",data,section+8,size+len(unwind))
+            struct.pack_into("<I",data,section+16,size+len(unwind))
+            data.extend(unwind)
+        path.write_bytes(data)
+        return call,starts[1]
+
+    for helper,expected in (("48 89 d0 c3","entry rcx (Win64 arg1)"),
+                            ("48 8b 42 10 c3","base: mov rdx, rcx ; entry rcx (Win64 arg1)"),
+                            ("48 89 d0 31 d2 c3","entry rcx (Win64 arg1)"),
+                            ("b8 37 00 00 00 c3","0x37")):
+        call,leaf=install(bytes.fromhex("48 89 ca"),helper)
+        whole=query(f"--origin={call+5:x},rax")
+        pages=session(f"origin {call+5:x},rax 1\n"+"next\n"*(len(whole["lines"])-1))
+        assert [r["rva"] for r in whole["lines"][:2]]==[call,leaf] and expected in str(whole),whole
+        assert whole["lines"]==[row for page in pages for row in page["lines"]],pages
+
+    frame=bytes.fromhex("48 83 ec 38")
+    for disp,helper,known in (
+        (0x00,"48 89 11 c3",True),(0x30,"49 89 cb 49 89 13 c3",True),
+        (0x34,"48 89 11 c3",False),(0xf8,"48 89 11 c3",False),
+        (0x38,"48 89 11 c3",False),(0x20,"48 89 d1 48 89 01 c3",False),
+        (0x20,"48 89 11 41 b0 04 c3",False),(0x20,"48 89 11 48 89 02 c3",False)):
+        call,_=install(frame+bytes.fromhex(f"48 8d 4c 24 {disp:02x}"),helper)
+        answer=query(f"--origin={call+5:x},r8")
+        assert ("entry r8 (Win64 arg3)" in str(answer))==known,answer
+        assert ("unresolved" not in answer["scope"])==known,answer
+
+    for helper,part in (("48 8b 44 24 28 c3","rdx"),("0f b6 44 24 29 c3","dh")):
+        call,leaf=install(frame+bytes.fromhex("48 89 54 24 20"),helper)
+        answer=query(f"--origin={call+5:x},rax")
+        assert [r["rva"] for r in answer["lines"]]==[call,leaf,0x1004],answer
+        assert f"entry {part} (Win64 arg2)" in str(answer),answer
+    call,_=install(frame+bytes.fromhex("48 89 54 24 20 c6 44 24 21 07"),"48 8b 44 24 28 c3")
+    answer=query(f"--origin={call+5:x},rax")
+    assert "caller stack value unresolved" in answer["scope"] and "Win64 arg2" not in str(answer),answer
+    call,leaf=install(frame+bytes.fromhex("4c 89 44 24 20"),"48 89 c8 48 03 44 24 28 c3")
+    answer=query(f"--origin={call+5:x},rax")
+    assert "stack input: entry r8 (Win64 arg3)" in str(answer) and "value: entry rcx (Win64 arg1)" in str(answer),answer
+    assert {leaf+3,0x1004} <= {r["rva"] for r in answer["lines"]},answer
+    call,leaf=install(bytes.fromhex("ba 2a 00 00 00"),"48 89 c8 4c 39 c1 48 0f 42 c2 c3")
+    answer=query(f"--origin={call+5:x},rax")
+    assert "flags: cmp" in str(answer) and "if true: mov edx" in str(answer) and "if false: mov rax" in str(answer),answer
+    call,leaf=install(b"","48 39 d1 0f 92 c0 c3")
+    answer=query(f"--origin={call+5:x},al")
+    assert [r["rva"] for r in answer["lines"]]==[call,leaf+3,leaf] and "flags: cmp" in str(answer),answer
+
+    # The entry is beyond the instruction history. Only a matching fixed
+    # unwind allocation and an intact RSP can establish the caller's frame.
+    allocation=bytes.fromhex("01 04 01 00 04 62 00 00")
+    for record,body,displacement,known in (
+        (allocation,b"",0x20,True),(allocation,b"",0x34,False),
+        (allocation,bytes.fromhex("48 89 dc"),0x20,False),
+        (bytes.fromhex("01 04 01 00 04 72 00 00"),b"",0x20,False),
+        (bytes.fromhex("01 04 01 05 04 62 00 00"),b"",0x20,False),
+        (bytes.fromhex("01 04 05 00 04 62"),b"",0x20,False)):
+        call,_=install(frame+b"\x90"*156+body+bytes.fromhex(f"48 8d 4c 24 {displacement:02x}"),
+                       "48 89 11 48 89 c8 c3",unwind=record)
+        answer=query(f"--origin={call+5:x},rax")
+        assert ("callee: mov rax, rcx" in str(answer))==known,answer
+        assert ("assumes PE unwind frame" in answer["scope"])==known,answer
+    prologue=frame+bytes.fromhex("66 0f 7f 74 24 20")
+    call,_=install(prologue+b"\x90"*156+bytes.fromhex("48 8d 4c 24 10"),"48 89 11 48 89 c8 c3",
+                   unwind=bytes.fromhex("01 0a 03 00 0a 68 02 00 04 62 00 00"))
+    answer=query(f"--origin={call+5:x},rax")
+    assert "callee: mov rax, rcx" in str(answer) and "assumes PE unwind frame" in answer["scope"],answer
+
+
 def check(exe, root):
     path = root / "views.exe"
     env = dict(os.environ, DFA_CACHE=str(root / "cache"))
@@ -725,6 +801,7 @@ def check(exe, root):
         return query(f"--origin={0x1000+len(body)-1:x},{reg}")
 
     check_xmm(path,query,session)
+    check_call_sources(path,query,session)
     check_float_returns(path,query,session)
 
     for code in ("89 d0 83 c0 07", "89 d0 c1 e0 03", "89 d0 f7 d8", "89 d0 0f c8", "6b c2 03"):

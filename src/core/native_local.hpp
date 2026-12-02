@@ -18,7 +18,26 @@ struct BranchFlags {
     ZyanU32 scan(const Image &image,std::uint32_t ip,ZyanU32 pending);
     NativeLine describe(const Image &image,const Writer &writer) const;
 };
+struct OriginAssumptions {
+    bool callee_save=false, call_frame=false, unwind_frame=false;
+    void merge(const OriginAssumptions &other) {
+        callee_save|=other.callee_save; call_frame|=other.call_frame; unwind_frame|=other.unwind_frame;
+    }
+    void note(NativeAnswer &out) const {
+        auto append=[&](std::string_view tag) {if (out.scope.find(tag)==out.scope.npos) out.scope+=tag;};
+        if (callee_save) append("; assumes Win64 callee-save");
+        if (call_frame) append("; assumes Win64 call frame");
+        if (unwind_frame) append("; assumes PE unwind frame");
+    }
+};
 struct OriginScan {
+    struct StackInput {
+        std::int64_t offset;
+        unsigned bits;
+        bool operator==(const StackInput &) const = default;
+    };
+    std::optional<StackInput> entry_stack;
+    std::vector<StackInput> *stack_operands=nullptr;
     std::string_view pending;
     std::vector<XmmPart> xmm_pending;
     unsigned xmm_lanes=0;
@@ -26,15 +45,12 @@ struct OriginScan {
     bool first_write_only = false;
     bool expand_select = true;
     bool expand_operands = true;
+    bool join_call_inputs = true;
     bool needs_stack_path = false;
     bool needs_operand_paths = false;
-    bool assumes_callee_save = false;
+    OriginAssumptions assumptions;
     bool uncertain = false;
 };
-inline void note_callee_save(NativeAnswer &out) {
-    constexpr std::string_view note="; assumes Win64 callee-save";
-    if (out.scope.find(note)==out.scope.npos) out.scope+=note;
-}
 
 struct LoopEffect {
     bool proved = false;

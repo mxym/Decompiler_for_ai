@@ -64,10 +64,13 @@ def check_xmm(path, query, session):
     pages=session(f"origin {end:x},xmm0.f64 2\nnext\n")
     assert pages[0]["lines"]+pages[1]["lines"]==whole["lines"]
     caller=bytes.fromhex("0f 28 c1 e8 08 00 00 00 c3")
-    for callee,expected in (("b8 07 00 00 00 c3",[0x1000]),("66 0f 57 c0 c3",[0x1003])):
+    for callee,expected in (("b8 07 00 00 00 c3",[0x1000]),("66 0f 57 c0 c3",[0x1003,0x1010])):
         path.write_bytes(program([caller,bytes.fromhex(callee)])[0])
         result=source(0x1008,"xmm0.f64")
         assert sites(result)==expected and "unresolved" not in result["scope"],result
+    path.write_bytes(program([caller,bytes.fromhex("f2 0f 10 c2 0f 57 d2 c3")])[0])
+    result=source(0x1008,"xmm0.f64")
+    assert sites(result)==[0x1003,0x1010] and "entry xmm2.f64 (Win64 arg3)" in str(result),result
     end=install("0f 28 f1 ff d0")
     volatile,saved=session(f"origin {end:x},xmm0.f64\norigin {end:x},xmm6.f64\n")
     assert "callee result unresolved" in volatile["scope"] and "assumes Win64 callee-save" in saved["scope"]

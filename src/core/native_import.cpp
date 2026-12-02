@@ -1,5 +1,6 @@
 #include "native_decode.hpp"
 #include "native_image.hpp"
+#include "native_xmm.hpp"
 #include <array>
 #include <cstring>
 
@@ -103,6 +104,80 @@ UnwindInfo unwind_info(const Image &image, const RuntimeRow &row) {
     return {true, integer<RuntimeRow>(bytes.data() + tail)};
 }
 } // namespace
+
+// A bounded lookup for a fixed Win64 frame when the caller's entry lies
+// outside the local history. Corroborate its allocation against the actual
+// prologue. Saved registers above the allocation are excluded from the span.
+std::optional<Image::StackAllocation> Image::fixed_stack_allocation(std::uint32_t call) const {
+    const auto table=runtime_table(*this);
+    const auto next=next_runtime(table,call);
+    if (!next) return {};
+    auto row_at=[&](std::size_t i) {return integer<RuntimeRow>(table.data()+12*i);};
+    const auto row=row_at(next-1);
+    if (row.begin>call || call>=row.end || row.end>pe.image_size || !row.unwind || (row.unwind&3) ||
+        (next>=2 && row_at(next-2).end>row.begin) || (next<table.size()/12 && row_at(next).begin<row.end)) return {};
+    const auto info=at(row.unwind);
+    // Dynamic, chained and machine frames require a different coordinate system.
+    if (info.size()<4 || (info[0]&7)!=1 || (info[0]>>3)>3 || info[3] || !info[1] ||
+        call-row.begin<info[1] || !unwind_info(*this,row).valid) return {};
+    unsigned alloc_end=0,bytes=0,previous=info[1]+1;
+    for (unsigned i=0;i<info[2];) {
+        const auto *entry=info.data()+4+2*i++;
+        const unsigned end=entry[0], op=entry[1]&15, arg=entry[1]>>4;
+        if (!end || end>=previous) return {};
+        previous=end;
+        if (op==0) continue; // PUSH_NONVOL
+        if (op==4 || op==5 || op==8 || op==9) { // SAVE_NONVOL or SAVE_XMM128
+            i+=(op==5 || op==9) ? 2 : 1;
+            if (i>info[2]) return {};
+            continue;
+        }
+        if (alloc_end) return {};
+        if (op==2) bytes=8*(arg+1);
+        else if (op==1 && arg<=1 && i+1+arg<=info[2]) {
+            bytes=arg ? integer<std::uint32_t>(entry+2) : 8u*integer<std::uint16_t>(entry+2);
+            i+=1+arg;
+        } else return {};
+        if (!bytes || (bytes&7)) return {};
+        alloc_end=end;
+    }
+    const auto raw=at(row.begin,true);
+    if (!alloc_end || raw.size()<info[1] || !contiguous_code(row.begin,info[1])) return {};
+    const auto code=raw.first(info[1]);
+    bool matched=false,loaded_size=false,probed=false;
+    for (unsigned off=0;off<code.size();) {
+        ZydisDecodedInstruction ins;
+        ZydisDecodedOperand ops[ZYDIS_MAX_OPERAND_COUNT_VISIBLE];
+        if (!intel_decoder().read(code.subspan(off),ins,ops)) return {};
+        off+=ins.length;
+        const bool probe=loaded_size && ins.meta.category==ZYDIS_CATEGORY_CALL &&
+            ins.meta.branch_type==ZYDIS_BRANCH_TYPE_NEAR && ins.raw.imm[0].is_relative && ins.raw.imm[0].value.s!=0;
+        if (off==alloc_end) {
+            if (ins.mnemonic!=ZYDIS_MNEMONIC_SUB || ops[0].type!=ZYDIS_OPERAND_TYPE_REGISTER ||
+                ops[0].reg.value!=ZYDIS_REGISTER_RSP ||
+                !((ops[1].type==ZYDIS_OPERAND_TYPE_IMMEDIATE && ops[1].imm.value.u==bytes) ||
+                  (probed && ops[1].type==ZYDIS_OPERAND_TYPE_REGISTER && ops[1].reg.value==ZYDIS_REGISTER_RAX))) return {};
+            matched=true;
+        } else if (ins.mnemonic==ZYDIS_MNEMONIC_MOV) {
+            if (ops[0].type==ZYDIS_OPERAND_TYPE_REGISTER &&
+                ZydisRegisterGetLargestEnclosing(ZYDIS_MACHINE_MODE_LONG_64,ops[0].reg.value)==ZYDIS_REGISTER_RSP) return {};
+        } else if (ins.mnemonic==ZYDIS_MNEMONIC_PUSH) {
+            if (ins.operand_width!=64 || ops[0].type!=ZYDIS_OPERAND_TYPE_REGISTER || !win64_nonvolatile_gpr(ops[0].reg.value)) return {};
+        } else if (xmm_store_copy(ins,ops)) {
+            const auto &dst=ops[0];
+            if (!matched || dst.size!=128 || !frame_slot(dst,ins.address_width) || dst.mem.base!=ZYDIS_REGISTER_RSP ||
+                ops[1].reg.value<ZYDIS_REGISTER_XMM6 || ops[1].reg.value>ZYDIS_REGISTER_XMM15 ||
+                dst.mem.disp.value<0 || std::uint64_t(dst.mem.disp.value)+16>bytes) return {};
+        } else if (!probe && ins.mnemonic!=ZYDIS_MNEMONIC_ENDBR64 && ins.mnemonic!=ZYDIS_MNEMONIC_NOP) return {};
+        loaded_size=ins.mnemonic==ZYDIS_MNEMONIC_MOV && ops[0].type==ZYDIS_OPERAND_TYPE_REGISTER &&
+            (ops[0].reg.value==ZYDIS_REGISTER_EAX || ops[0].reg.value==ZYDIS_REGISTER_RAX) &&
+            ops[1].type==ZYDIS_OPERAND_TYPE_IMMEDIATE && ops[1].imm.value.u==bytes;
+        if (probed && off!=alloc_end) return {};
+        probed=probe;
+    }
+    if (!matched || probed) return {};
+    return StackAllocation{row.begin,row.begin+info[1],row.end,bytes};
+}
 
 std::optional<Image::RuntimePiece> Image::gnu_unwind_record(std::uint32_t begin,std::uint32_t end,std::uint32_t unwind) const {
     if (!begin || begin>=end || end>pe.image_size) return {};
