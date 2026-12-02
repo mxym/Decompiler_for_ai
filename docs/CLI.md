@@ -35,7 +35,7 @@ Windows x64 图形和控制台 PE 中，`int 0x29` 表示 `__fastfail(ecx)`。�
 
 查询只读指针槽的 RVA 时，直接引用之后会列出有证据的索引读取。比较槽里的指针和重新加载指针是两个独立读点。会话若已从一个已知入口追到读点，可以直接用 `guards @N` 看路径条件，或用 `explain @N` 打开所属函数。两个槽即使共用读指令，每一行也会保留该槽对应的入口。
 
-`origin` 中的 `at Win64 arg5 slot` 标明读取的是第五个参数所在的栈位置。其他写入可能改过其内容时，`scope` 会注明 `stack value unresolved`。跨调用追踪依赖 Win64 寄存器保存约定时，`scope` 会注明 `assumes Win64 callee-save`。能确认辅助函数保留 RAX 时，继续查调用前的来源。遇到无法判定的调用时，给出调用位置，并注明 `callee result unresolved`。
+`origin` 中的 `at Win64 arg5 slot` 表示读取第五个参数所在的栈位置。编译器用普通寄存器保存栈基址时，也能追到原来的写入。对按下标写入的数组，会结合下标范围、元素步长和读写宽度判断所查字段是否可能被覆盖。可能重叠时，`scope` 会注明 `stack value unresolved`。跨调用追踪依赖 Win64 寄存器保存约定时，`scope` 会注明 `assumes Win64 callee-save`。能确认辅助函数保留 RAX 时，继续查调用前的来源。遇到无法判定的调用时，给出调用位置，并注明 `callee result unresolved`。
 
 `origin` 会沿常见整数更新追到输入寄存器。`Win64 arg5 slot+1` 表示第五个参数栈槽内偏移一个字节的位置。`branch` 遇到多条路径上的不同比较时，分别给出它们的 RVA。如果同一条跳转所需的标志来自不同指令，会标出每条指令提供的标志，例如 `CF` 和 `ZF`。
 

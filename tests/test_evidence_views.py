@@ -363,6 +363,17 @@ def check(exe, root):
         raw_branch,=session("branch 1030"+explicit+"\n")
         assert [l["rva"] for l in raw_branch["lines"]]==[0x1030] and "not reached" in raw_branch["scope"]
 
+    # A stripped PE entry still branches around the second price. Numeric,
+    # paged and explicitly anchored queries must all see both definitions.
+    data,_=program([bytes.fromhex("b8 07 00 00 00 85 c9 74 05 b8 0b 00 00 00 c3")])
+    struct.pack_into("<II",data,0x98+112+3*8,0,0)
+    path.write_bytes(data)
+    prices,page,tail,anchored,interior=session("origin 100e,eax\norigin 100e,eax 1\nnext\n"
+                                               "origin 100e,eax 12 0 entry\norigin 100b,eax\n")
+    assert prices==anchored and [r["rva"] for r in prices["lines"]]==[0x1000,0x1009],prices
+    assert page["lines"]+tail["lines"]==prices["lines"] and page["limited"] and not tail["limited"]
+    assert "inside" in str(interior.get("error")),interior
+
     # Named calls can be followed in the same session. Ambiguous aliases
     # and forwarders keep their numeric destinations.
     linked=bytearray(bss)
@@ -845,6 +856,61 @@ def check(exe, root):
     assert "stack definitions at control-flow join" in frame_join["scope"] and "Win64 arg2" in str(frame_join) and "Win64 arg3" in str(frame_join),frame_join
     args=at_return("48 8b 44 24 28 48 8d 14 00 48 8b 44 24 30 48 01 d0")
     assert "lhs:" in str(args) and "rhs:" in str(args) and "arg6 slot" in str(args) and "arg5 slot" in str(args),args
+
+    # MSVC can retain entry RSP in a volatile GPR. An indexed store to
+    # slots 2..3 does not change slot 0; overlapping and unknown writes can.
+    setup="48 89 e0 48 83 ec 48 48 c7 40 d8 aa 11 00 00 "
+    store="48 89 54 cc 20 "
+    load="48 8b 48 d8"
+    for index,known in (("83 e1 01 83 c1 02 ",True),("83 e1 03 ",False),
+                        ("83 e1 01 ff c1 ",True),("83 e1 01 ff c9 ",False),
+                        ("83 e1 01 83 e9 01 ",False),("48 83 e1 fe ",False),
+                        ("48 83 e1 fe 48 83 c1 02 ",False),
+                        ("83 e1 01 83 c1 02 88 d1 ",False),("b9 02 00 00 00 ",True)):
+        value=at_return(setup+index+store+load,"rcx")
+        assert ("stack store:" in str(value))==known and ("stack value unresolved" in value["scope"])!=known,value
+        if known: assert value["lines"][-1]["rva"]==0x1007 and "0x11AA" in str(value),value
+    for changed in ("48 89 d0 ","89 c0 ","b0 01 ","48 0f 45 c2 "):
+        value=at_return(setup+changed+load,"rcx")
+        assert "0x11AA" not in str(value),value
+    copied=at_return(setup+"4c 8d 50 d0 49 8b 4a 08","rcx")
+    assert "0x11AA" in str(copied) and "stack store:" in str(copied),copied
+    # Each eight-byte record has two four-byte fields. A store to field
+    # zero cannot touch field one. A read across a field boundary can.
+    for update in ("89 54 cc 20","4c 8d 54 cc 20 41 89 12"):
+        for offset,holds in ((0x24,True),(0x2c,True),(0x23,False),(0x25,False)):
+            fields=f"48 83 ec 48 c7 44 24 {offset:02x} aa 11 00 00 83 e1 03 {update} 44 8b 4c 24 {offset:02x}"
+            result=at_return(fields,"r9d")
+            assert ("0x11AA" in str(result))==holds,result
+    # An indirect caller can reuse a register saved by a direct helper
+    # through its stack alias. A single overwritten byte invalidates it.
+    caller=bytes.fromhex("48 8d 1d 00 00 00 00 e8 00 00 00 00 ff d3 c3")
+    for overwrite in ("","c6 40 08 00"):
+        helper=bytes.fromhex("48 89 e0 48 89 58 08 31 db "+overwrite+" 48 8b 58 08 c3")
+        data,starts=program([caller,helper,b"\xc3"])
+        struct.pack_into("<i",data,0x203,starts[2]-0x1007)
+        struct.pack_into("<i",data,0x208,starts[1]-0x100c)
+        path.write_bytes(data)
+        refs=query(f"--xref={starts[2]:x}")
+        assert ({"rva":0x100c,"text":"indirect-call"} in refs["lines"])==(not overwrite),refs
+        assert refs==query(f"--xref={starts[2]:x}")
+    slots="48 83 ec 48 48 89 4c 24 20 "
+    for update,holds in (("ff 44 24 30 ",True),("ff 44 24 27 ",False),("48 0f c1 54 24 18 ",True)):
+        value=at_return(slots+update+"48 8b 44 24 20 48 83 c4 48")
+        assert ("Win64 arg1" in str(value))==holds,value
+    # Same fixed-size counter update, first inside writable image data,
+    # then outside the image. Only the first store is proved disjoint.
+    for dest,holds in ((0x2040,True),(0x9000,False)):
+        code=bytes.fromhex(slots+"ff 05")+struct.pack("<i",dest-0x100f)+bytes.fromhex("48 8b 44 24 20 48 83 c4 48 c3")
+        data,_=program([code])
+        section=0x98+240+40
+        struct.pack_into("<I",data,section+8,0x200)
+        struct.pack_into("<I",data,section+16,0x200)
+        struct.pack_into("<I",data,section+36,0xc0000040)
+        data.extend(bytes(512-12))
+        path.write_bytes(data)
+        value=query("--origin=1018,rax")
+        assert ("Win64 arg1" in str(value))==holds,value
 
     # Only the delivered xref rows need operand decoding. The original JSON
     # category remains available to existing index consumers.

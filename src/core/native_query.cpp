@@ -341,17 +341,20 @@ struct FunctionLocations {
         if (!answer.scope.empty()) answer.scope+="; ";
         answer.scope+="partial: starting instruction boundary unverified";
     }
-    std::optional<std::uint32_t> candidate(std::uint32_t at) const {
-        if (index) {
-            if (const auto root=index->reader_entry(at,reader_entries,selected_reader)) return root;
-        }
-        if (auto named=image.preceding_export(at)) return named;
+    std::optional<std::uint32_t> nearby_image_entry(std::uint32_t at) const {
         const auto start=image.pe.entry_rva;
         if (!start || at<start || at-start>=65536) return {};
         const auto size=std::size_t(at-start)+1;
         if (size>image.at(start,true).size() || (at!=start && image.runtime_piece(start)) || !image.contiguous_code(start,size) ||
             image.inferred_length(start,size)<size) return {};
         return start;
+    }
+    std::optional<std::uint32_t> candidate(std::uint32_t at) const {
+        if (index) {
+            if (const auto root=index->reader_entry(at,reader_entries,selected_reader)) return root;
+        }
+        if (auto named=image.preceding_export(at)) return named;
+        return nearby_image_entry(at);
     }
     std::optional<native::FlowRange> select(std::uint32_t at,const std::optional<native::Image::RuntimePiece> &owner) const {
         if (owner) return native::FlowRange{owner->entry,owner->entry_end};
@@ -439,7 +442,8 @@ NativeAnswer query_image(const native::Image &image, const std::filesystem::path
         const auto containing = image.function_home(*rva,&handler);
         const auto reader=containing ? std::nullopt : index.reader_entry(*rva,request.reader_entries,request.selected_reader);
         const auto named=containing || reader ? reader : image.preceding_export(*rva);
-        auto start = containing ? containing->first : named.value_or(*rva);
+        const auto root=containing ? std::optional{containing->first} : named ? named : locations.nearby_image_entry(*rva);
+        auto start=root.value_or(*rva);
         bool verified=true;
         if (!from.empty()) {
             const auto at = image.resolve(from);
@@ -456,14 +460,11 @@ NativeAnswer query_image(const native::Image &image, const std::filesystem::path
             }
             if (*at>*rva && (!source || source!=containing)) return selection_error("invalid --from code address");
             start = *at;
-        } else if (!containing && !named && image.pe.entry_rva && image.pe.entry_rva < *rva &&
-                   *rva - image.pe.entry_rva < 65536) {
-            start = image.pe.entry_rva;
         }
         const bool entry = (containing && containing->first == start) || named==start;
         const auto region = from.empty() ? containing : image.function_range(start);
         const auto range = native::FlowRange{start,region ? std::optional{region->second} : std::nullopt};
-        if (!from.empty() || named || containing || (mode==NativeMode::Branch && start!=*rva)) {
+        if (!from.empty() || root) {
             if (!flow) flow.emplace(image,gpu);
             auto result=flow->local(range,*rva,mode,reg,limit,entry);
             if (mode==NativeMode::Branch && result.lines.empty() && result.error.empty()) {
@@ -478,17 +479,7 @@ NativeAnswer query_image(const native::Image &image, const std::filesystem::path
             locations.qualify(result,verified);
             return result;
         }
-        auto local = native::local_query(image, mode, start, *rva, reg, limit);
-        if (!local.error.empty() || local.limited || (mode == NativeMode::Branch && local.lines.size() > 1) ||
-            (mode == NativeMode::Origin && local.scope.find("unresolved") == std::string::npos)) return local;
-        if (!containing && from.empty() && start == *rva) return local;
-        if (!flow) flow.emplace(image,gpu);
-        auto proved = flow->local(range,*rva,mode,reg,limit,entry);
-        if (proved.error.empty() && proved.lines.empty() && !local.lines.empty()) {
-            local.scope=std::move(proved.scope);
-            return local;
-        }
-        return proved;
+        return native::local_query(image,mode,*rva,*rva,reg,limit);
     }
     if (mode == NativeMode::Assembly) {
         const auto bytes = image.at(*rva, true);
@@ -752,7 +743,7 @@ NativeAnswer visit_native_session(const std::filesystem::path &path, std::option
             if (request.mode == NativeMode::References) {
                 std::lock_guard lock(reference_mutex);
                 if (!cache) {
-                    std::string purpose="refs-v20-fastfail";
+                    std::string purpose="refs-v21-stack";
                     if (member) purpose+=":zip:"+std::to_string(*member)+":"+std::to_string(crc);
                     std::error_code ec;
                     const auto size=cache_source ? cache_source->size() : member ? std::filesystem::file_size(path,ec) : bytes.size();
