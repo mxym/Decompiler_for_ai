@@ -36,8 +36,19 @@ struct OriginScan {
         unsigned bits;
         bool operator==(const StackInput &) const = default;
     };
+    struct OperandInput {
+        std::string role;
+        std::uint32_t evidence;
+        ZydisRegister reg;
+        StackInput slot{};
+        bool comparison=true;
+    };
+    struct PointerLoad {ZydisRegister base; std::int64_t displacement; unsigned bits; bool supplies_base;};
     std::optional<StackInput> entry_stack;
+    std::optional<PointerLoad> pointer_load;
     std::vector<StackInput> *stack_operands=nullptr;
+    std::vector<StackInput> *xmm_stack_inputs=nullptr;
+    std::vector<OperandInput> *operand_inputs=nullptr;
     std::string_view pending;
     std::vector<XmmPart> xmm_pending;
     unsigned xmm_lanes=0;
@@ -46,6 +57,7 @@ struct OriginScan {
     bool expand_select = true;
     bool expand_operands = true;
     bool join_call_inputs = true;
+    bool callee_entry=false, expand_comparison=true, partial_comparison=false;
     bool needs_stack_path = false;
     bool needs_operand_paths = false;
     OriginAssumptions assumptions;

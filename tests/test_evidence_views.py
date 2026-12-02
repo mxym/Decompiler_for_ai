@@ -89,6 +89,105 @@ def check_call_sources(path, query, session):
     assert "callee: mov rax, rcx" in str(answer) and "assumes PE unwind frame" in answer["scope"],answer
 
 
+def check_wrappers_and_comparisons(path, query, session):
+    def install(before, prefix, suffix, leaf, transfer="e8", cycle=False):
+        before,prefix,suffix,leaf=map(bytes.fromhex,(before,prefix,suffix,leaf))
+        branch=bytes.fromhex(transfer)+bytes(4)
+        data,rv=program([before+b"\xe8"+bytes(4)+b"\xc3",prefix+branch+suffix,leaf])
+        call=rv[0]+len(before)
+        inner=rv[1]+len(prefix)
+        for ip,dest in ((call,rv[1]),(inner,rv[1] if cycle else rv[2])):
+            struct.pack_into("<i",data,0x201+ip-0x1000,dest-ip-5)
+        path.write_bytes(data)
+        return call,inner,rv[2]
+
+    frame,restore="48 83 ec 28","48 83 c4 28 c3"
+    call,inner,leaf=install("48 89 ca",frame,"48 83 c0 0b "+restore,"48 89 d0 c3")
+    whole=query(f"--origin={call+5:x},rax")
+    assert [r["rva"] for r in whole["lines"]]==[call,inner+5,inner,leaf,0x1000] and "Win64 arg1" in str(whole),whole
+    pages=session(f"origin {call+5:x},rax 1\n"+"next\n"*(len(whole["lines"])-1))
+    assert whole["lines"]==[row for page in pages for row in page["lines"]],pages
+    call,inner,leaf=install("",frame,"0f b6 c0 "+restore,"88 c8 c3")
+    whole=query(f"--origin={call+5:x},rax")
+    assert leaf in {r["rva"] for r in whole["lines"]} and "entry cl (Win64 arg1)" in str(whole),whole
+    call,inner,leaf=install("",frame,restore,"88 c8 c3")
+    al,wide=session(f"origin {call+5:x},al\norigin {call+5:x},rax\n")
+    assert "entry cl" in str(al) and "callee result unresolved" in wide["scope"],(al,wide)
+    # Tail transfers share the wrapper's return address and argument slots.
+    call,tail,leaf=install("48 83 ec 38 4c 89 44 24 20","","","48 8b 44 24 28 c3","e9")
+    whole=query(f"--origin={call+5:x},rax")
+    assert [r["rva"] for r in whole["lines"]]==[call,tail,leaf,0x1004] and "Win64 arg3" in str(whole),whole
+    for prefix,suffix,leaf_code,branch,cycle in (
+            (frame,"c3","48 89 d0 c3","e8",False),
+            (frame,"48 89 54 24 28 "+restore,"48 89 d0 c3","e8",False),
+            (frame,restore,"c2 08 00","e8",False),
+            (frame,restore,"48 89 11 48 89 d0 c3","e8",False),
+            (frame,restore,"ff d2 c3","e8",False),
+            (frame,restore,"48 89 d0 c3","e8",True),
+            ("","","b8 07 00 00 00 c3","e9",True)):
+        call,_,_=install("",prefix,suffix,leaf_code,branch,cycle)
+        answer=query(f"--origin={call+5:x},rax")
+        assert "callee result unresolved" in answer["scope"] and len(answer["lines"])==1,answer
+
+    # The register is reassigned between CMP and the call that consumes its flags.
+    call,_,_=install("b9 17 00 00 00 39 d1 44 89 c1","","","0f 9c c0 c3","e9")
+    answer=query(f"--origin={call+5:x},al")
+    assert "lhs: mov ecx, 0x17" in str(answer) and "rhs: entry edx" in str(answer) and "Win64 arg3" not in str(answer),answer
+    call,_,_=install("4c 89 c1","","","66 39 51 04 0f 94 c0 c3","e9")
+    answer=query(f"--origin={call+5:x},al")
+    assert "lhs base: mov rcx, r8" in str(answer) and "rhs: entry dx" in str(answer),answer
+    call,_,_=install("89 d1","","","85 c9 0f 94 c0 c3","e9")
+    answer=query(f"--origin={call+5:x},al")
+    assert str(answer).count("entry edx")==1 and "value: mov ecx, edx" in str(answer),answer
+    # An outer ADD retains the unproved FS base of its boolean operand.
+    call,_,_=install("","","","64 48 39 11 0f 94 c0 44 00 c0 c3","e9")
+    answer=query(f"--origin={call+5:x},al")
+    assert "comparison inputs partial" in answer["scope"] and all(f"Win64 arg{i}" in str(answer) for i in (1,2,3)),answer
+    for patch,known in (("",True),("c6 44 24 21 03",False)):
+        call,_,_=install("48 83 ec 38 4c 89 44 24 20 "+patch,"","","48 39 54 24 28 0f 94 c0 c3","e9")
+        answer=query(f"--origin={call+5:x},al")
+        assert "rhs: entry rdx" in str(answer) and ("lhs: entry r8" in str(answer))==known,answer
+        assert ("comparison inputs partial" in answer["scope"])!=known,answer
+    # The wrapper spills a pointer to the home area supplied by its caller.
+    # Replaying a nested call must keep both physical return addresses protected.
+    bit_field="48 8b 01 8b 40 03 c1 e8 09 24 01 c3"
+    for outside,disp,known in (("48 83 ec 28",0x30,True),("48 83 ec 28",0x28,False),("",0x30,False)):
+        prefix=frame+f" 48 89 54 24 {disp:02x} 48 8d 4c 24 {disp:02x}"
+        call,inner,leaf=install(outside,prefix,restore,bit_field)
+        answer=query(f"--origin={call+5:x},al")
+        assert ("Win64 arg2" in str(answer))==known,answer
+        if known:
+            assert {inner,leaf,leaf+3,leaf+6} <= {r["rva"] for r in answer["lines"]} and "stack store:" in str(answer),answer
+        else: assert "callee result unresolved" in answer["scope"],answer
+    for before,leaf_code,expected,blocked in (
+        ("48 83 ec 38 48 89 54 24 20 48 8d 4c 24 20 4c 89 44 24 20","48 8b 01 c3","Win64 arg3","Win64 arg2"),
+        ("48 83 ec 38 48 89 54 24 20 48 8d 4c 24 20","4c 89 09 48 8b 01 c3","mov rax, [rcx]","Win64 arg2"),
+        ("48 89 54 24 f8 48 8d 4c 24 f8","48 8b 01 c3","mov rax, [rcx]","Win64 arg2")):
+        call,_,_=install(before,"","",leaf_code,"e9")
+        answer=query(f"--origin={call+5:x},rax")
+        assert expected in str(answer) and blocked not in str(answer),answer
+    call,inner,leaf=install("",frame+" 48 8d 51 04","f3 0f 10 00 "+restore,
+                            "f3 0f 10 01 0f 2f 02 48 0f 47 d1 48 89 d0 c3")
+    answer=query(f"--origin={call+5:x},xmm0.f32")
+    assert {inner,leaf+4,leaf+7,inner+5} <= {r["rva"] for r in answer["lines"]} and "Win64 arg1" in str(answer),answer
+
+    # Home slots carry the last explicit store. They have no implicit arg1..4.
+    home=frame+" 4c 89 44 24 08"
+    for prefix,reader,reg,known,missing in (
+            (home,"48 8b 44 24 10","rax","Win64 arg3","arg2"),
+            (home,"48 89 c8 48 03 44 24 10","rax","Win64 arg3","arg2"),
+            (home,"48 39 54 24 10 0f 94 c0","al","lhs: entry r8","comparison inputs partial"),
+            (frame+" f2 0f 11 54 24 08","f2 0f 10 44 24 10","xmm0.f64","xmm2.f64 (Win64 arg3)","arg2"),
+            (frame,"48 8b 44 24 38","rax","Win64 arg2","arg3"),
+            (frame,"f2 0f 10 44 24 38","xmm0.f64","Win64 arg2","arg3"),
+            (frame,"48 8b 44 24 10","rax","partial callee inputs","Win64 arg"),
+            (home+" c6 44 24 09 00","48 8b 44 24 10","rax","partial callee inputs","Win64 arg3"),
+            (home,"48 8b 04 24","rax","partial","Win64 arg3")):
+        call,_,_=install(frame+" 48 89 14 24",prefix,restore,reader+" c3")
+        answer=query(f"--origin={call+5:x},{reg}")
+        assert known in str(answer) and missing not in str(answer),answer
+
+
 def check(exe, root):
     path = root / "views.exe"
     env = dict(os.environ, DFA_CACHE=str(root / "cache"))
@@ -802,6 +901,7 @@ def check(exe, root):
 
     check_xmm(path,query,session)
     check_call_sources(path,query,session)
+    check_wrappers_and_comparisons(path,query,session)
     check_float_returns(path,query,session)
 
     for code in ("89 d0 83 c0 07", "89 d0 c1 e0 03", "89 d0 f7 d8", "89 d0 0f c8", "6b c2 03"):
