@@ -432,6 +432,9 @@ def check_explain_cases(exe, directory, program):
     assert "r8d = min(u32(ecx), u32(edx));" in text["min_landing"],text["min_landing"]
     assert "cmovbe" in text["min_interrupted"] and "min(" not in text["min_interrupted"],text["min_interrupted"]
     assert "r10 = max(i64(rdx), i64(r9));" in text["max_scheduled"],text["max_scheduled"]
+    select, evidence = session([f"decompile {addr['min_landing']:x} 1 1", "asm @1 3"])
+    assert "min(" in content(select) and select["lines"][0]["rva"]==addr["min_landing"]+6, select
+    assert [line["text"].split()[0] for line in evidence["lines"]]==["cmp","mov","cmovbe"], evidence
     for name in ("min_side_entry","select_flags","select_memory"):
         assert "min(" not in text[name] and "cmovnbe " in text[name],(name,text[name])
     assert "mem8[rdx] = ((ecx & 4) != 0);" in text["set_mask"],text["set_mask"]

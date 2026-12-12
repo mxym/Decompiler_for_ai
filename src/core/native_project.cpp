@@ -122,7 +122,7 @@ std::unique_ptr<Project> Project::automatic(const Image &image,U32 entry,DebugTy
     const auto op=use_pdb ? PdbTypes::member_operator(name) : DebugTypes::member_operator(name);
     auto owner=use_pdb && local_data ? PdbTypes::template_owner(name) : View{};
     if (info->template_receiver) {
-        if (!registers || use_pdb || !valid(name) || info->parameters.empty()) return {};
+        if (!(registers || win64) || use_pdb || !valid(name) || info->parameters.empty()) return {};
         const View type=info->parameters.front().type;
         if (!type.ends_with(">*")) return {};
         owner=type.substr(0,type.size()-1);
@@ -203,7 +203,7 @@ std::unique_ptr<Project> Project::automatic(const Image &image,U32 entry,DebugTy
         // Project operands and fields use physical GPR slots. Keep the
         // hidden pointer out of the declaration and out of typed calls.
         const auto slot=unsigned(info->result_after_this);
-        if (item.parameters.size()<=slot || item.parameters.size()>(registers ? 5u : use_pdb ? 3u : 16u)) return {};
+        if (item.parameters.size()<=slot || item.parameters.size()>(registers ? 5u : 16u)) return {};
         item.parameters.insert(item.parameters.begin()+slot,Variable{item.result.type+"*","sret",64});
         // Leave the layout bound with zero scalar result bits. Otherwise
         // a surviving copy of the buffer address could become "return sret".

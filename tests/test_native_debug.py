@@ -642,7 +642,7 @@ def hidden_result(issue=None, win=False):
     return named_function(data, raw, len(body))
 
 
-def template_method(issue=None):
+def template_method(issue=None, win=False):
     # A direct type or integer argument DIE corroborates the spelling.
     abbrev = bytearray()
 
@@ -679,15 +679,20 @@ def template_method(issue=None):
     pointer = len(info)
     info += b"\x05" + u32(record)
     raw = b"_ZN6LedgerI4ItemE5totalEj\0" if typed else b"_ZN6LedgerILj80EE5totalEj\0"
-    info += b"\x06total\0" + u32(integer) + struct.pack("<QI", 0x401020, 6) + raw
+    info += b"\x06total\0" + u32(integer) + struct.pack("<QI", 0x140001020 if win else 0x401020, 6) + raw
     info += u32(len(info)+4)
-    info += b"\x07this\0" + u32(pointer) + b"\x01\x01\x55"
-    info += b"\x07units\0" + u32(integer) + bytes([0, 1, 0x55 if issue == "slot" else 0x54])
+    first, second = (0x52, 0x51) if win else (0x55, 0x54)
+    info += b"\x07this\0" + u32(pointer) + bytes([1, 1, first])
+    info += b"\x07units\0" + u32(integer) + bytes([0, 1, first if issue == "slot" else second])
     info += b"\0\0"
     info[:4] = u32(len(info)-4)
+    if issue == "identity":
+        raw = raw.replace(b"80", b"81")
+    if win:
+        return exported_pe(info, abbrev, bytes.fromhex("8b 41 04 01 d0 c3"), raw)
     data = with_elf({".debug_info": info, ".debug_abbrev": abbrev})
     data[0x220:0x226] = bytes.fromhex("8b 47 04 01 f0 c3")
-    return named_function(data, raw.replace(b"80", b"81") if issue == "identity" else raw, 6)
+    return named_function(data, raw, 6)
 
 
 def mixed_record(issue=None, win=False):
@@ -1278,6 +1283,10 @@ def check(exe, root):
                  "no_input", "identity", "ambiguous"):
         assert "DWARF " not in query(pointer_result(kind))["scope"], kind
     # The literal class specialization belongs to this receiver only.
+    answer = query(template_method(win=True))
+    assert "Ledger<80>* this" in answer["scope"] and "this->due + units" in str(answer["lines"]), answer
+    for case in ("wrong_type", "value", "slot", "identity"):
+        assert "Ledger<" not in query(template_method(case, win=True))["scope"], case
     for case, arg in ((None, "80"), ("unsigned", "80U"), ("type", "Item")):
         sample = template_method(case)
         answer = query(sample)

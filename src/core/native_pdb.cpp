@@ -226,12 +226,10 @@ struct Procedure {
         if (std::any_of(homes.begin(),homes.end(),[](const auto &s){return s.empty();})) return {};
         return homes;
     }
-    // Optimized MSVC constructors sometimes describe this both in RCX
-    // and at its Win64 home address. Check the latter separately against
-    // the top-level S_FRAMEPROC, which may follow inlined scopes. Neither
-    // a home alone nor its memory contents are evidence of an input.
-    void verify_this_home(U32 offset) const {
-        bool found=false;
+    // The top-level S_FRAMEPROC may follow inlined scopes. Neither a
+    // home slot alone nor its contents establish an incoming argument.
+    U32 parameter_frame() const {
+        std::optional<U32> adjustment;
         unsigned budget=256;
         for (auto p=begin;p<end;) {
             check(budget--);
@@ -246,24 +244,29 @@ struct Procedure {
                 continue;
             }
             if (kind==0x1012) {
-                check(!found && n==32);
+                check(!adjustment && n==32);
                 const auto frame=stream.u32(p+4),saved=stream.u32(p+16),flags=stream.u32(p+26);
                 // A fixed RSP parameter base, no dynamic stack, non-local
                 // transfers, handwritten prologue, SEH or naked procedure.
                 check(!(flags&0xcf) && ((flags>>16)&3)==1 && !(frame%8) && !(saved%8) &&
-                      frame<=4096 && saved<=64 && offset==frame+saved+8);
-                found=true;
+                      frame<=4096 && saved<=64);
+                adjustment=frame+saved;
             }
             p+=n;
         }
-        check(found);
+        check(adjustment.has_value());
+        return *adjustment;
     }
-    // The type/name list above is necessary but not sufficient for mixed
-    // inputs. Require a unique S_DEFRANGE_REGISTER at this exact entry
-    // for every S_LOCAL parameter. Ranges need not be in address order.
-    void verify_registers(std::span<const U32> expected,bool allow_this_home) const {
-        unsigned confirmed=0,parameters_seen=0,slot=4,budget=256;
-        bool home=false;
+    // For mixed inputs require a unique S_DEFRANGE_REGISTER at entry.
+    // Beyond the first four slots an explicit entry RSP displacement
+    // and a frame-relative declaration must independently agree.
+    void verify_registers(std::span<const U32> expected,bool allow_this_home,unsigned result_slot) const {
+        // The expected register array is in source order. CxxReturnUdt
+        // occupies RCX or RDX without adding a named S_LOCAL parameter.
+        const auto first_stack=result_slot<4 ? 3u : 4u;
+        const bool stack=expected.size()>first_stack;
+        const auto frame=stack ? parameter_frame() : 0;
+        unsigned confirmed=0,framed=0,parameters_seen=0,slot=16,budget=256;
         for (auto p=begin;p<end;) {
             check(budget--);
             const auto n=stream.record_size(p,end);
@@ -271,17 +274,36 @@ struct Procedure {
             if (kind==0x113e && n>=12 && (stream.u16(p+8)&1)) {
                 check(stream.u16(p+8)==1 && parameters_seen<expected.size());
                 slot=parameters_seen++;
-            } else if (allow_this_home && !slot && kind==0x1144) {
-                check(!home && (confirmed&1) && n==8);
-                verify_this_home(stream.u32(p+4));
-                home=true;
-            } else if (slot<4 && kind>=0x113f && kind<=0x1145) {
-                check(kind==0x1141 && n>=16 && stream.u16(p+12)==section);
+            } else if (slot<expected.size() && kind>=0x113f && kind<=0x1145) {
+                const unsigned bit=1u<<slot;
+                const auto displacement=8*(slot+1+unsigned(slot>=result_slot));
+                if (kind==0x1144) { // S_DEFRANGE_FRAMEPOINTER_REL_FULL_SCOPE
+                    check(n==8 && !(framed&bit) && (stack || (allow_this_home && !slot && (confirmed&bit))));
+                    check(stream.u32(p+4)==(stack ? frame : parameter_frame())+displacement);
+                    framed|=bit;
+                    p+=n;
+                    continue;
+                }
+                if (kind==0x1145) { // S_DEFRANGE_REGISTER_REL, RSP with no flags
+                    check(slot>=first_stack && !(confirmed&bit) && n==20 && stream.u32(p+4)==335 &&
+                          stream.u32(p+8)==displacement && stream.u32(p+12)==section_offset &&
+                          stream.u16(p+16)==section && stream.u16(p+18) && stream.u16(p+18)<=size);
+                    confirmed|=bit;
+                    p+=n;
+                    continue;
+                }
+                check((kind==0x1141 || (stack && kind==0x1142)) && n>=16 && stream.u16(p+12)==section);
                 const auto offset=stream.u32(p+8),length=stream.u16(p+14);
                 check(offset>=section_offset && offset-section_offset<size &&
                       length && length<=size-(offset-section_offset));
                 if (offset==section_offset) {
-                    check(!(confirmed&(1u<<slot)) && stream.u16(p+4)==expected[slot] && !stream.u16(p+6));
+                    if (kind==0x1142) { // S_DEFRANGE_FRAMEPOINTER_REL
+                        check(slot>=first_stack && !(framed&bit) && stream.u32(p+4)==frame+displacement);
+                        framed|=bit;
+                    } else {
+                        check(slot<first_stack && !(confirmed&bit) && stream.u16(p+4)==expected[slot] && !stream.u16(p+6));
+                        confirmed|=bit;
+                    }
                     // A gap beginning at zero invalidates the entry proof.
                     check(n<=1024);
                     unsigned previous=0;
@@ -290,15 +312,15 @@ struct Procedure {
                         check(gap && gap>=previous && span && gap+span<=length);
                         previous=gap+span;
                     }
-                    confirmed|=1u<<slot;
                 }
             } else {
                 if (parameters_seen==expected.size() || kind==0x1103 || kind==0x114d || kind==0x115d) break;
-                slot=4;
+                slot=16;
             }
             p+=n;
         }
         check(confirmed==(1u<<expected.size())-1);
+        check((framed>>first_stack)==(confirmed>>first_stack));
     }
 };
 
@@ -1041,7 +1063,7 @@ struct Reader {
             // indirect. A plain free-function result instead needs
             // ordinary fields spanning more than one eightbyte.
             check(register_inputs && !proc.assembler && !op.inputs && specialization.empty() &&
-                  ids.size()>unsigned(instance) && ids.size()<=3 &&
+                  ids.size()>unsigned(instance) && ids.size()<=(udt_return ? 15u : 3u) &&
                   (udt_return || (!instance && !signature[cc+1])));
             const auto &layout=layouts.get(types,result.embedded);
             check(layout.complete_list && record_name(layout.name) && layout.name!="sret" &&
@@ -1068,8 +1090,9 @@ struct Reader {
             else check(result.name=="bool");
         }
         function.entry=entry;
-        std::array<U32,4> slots{};
+        std::array<U32,16> slots{};
         unsigned floating=0;
+        bool has_gpr=false;
         register_inputs=register_inputs && !proc.assembler &&
                         (!signature[cc+1] || function.constructor || function.hidden_result) &&
                         ids.size()+function.hidden_result<=slots.size();
@@ -1091,10 +1114,13 @@ struct Reader {
                 const auto slot=i+(function.hidden_result && i>=unsigned(instance));
                 if (type.floating()) {
                     ++floating;
-                    slots[i]=type.size==4 ? 162+4*slot : 194+slot;
+                    if (slot<4) slots[i]=type.size==4 ? 162+4*slot : 194+slot;
                 } else {
                     check(type.size<=8 && std::has_single_bit(type.size));
-                    slots[i]=gpr[std::countr_zero(type.size)][slot];
+                    if (slot<4) {
+                        has_gpr=true;
+                        slots[i]=gpr[std::countr_zero(type.size)][slot];
+                    }
                 }
             }
             function.parameters.push_back({type.name,names[i]});
@@ -1102,8 +1128,9 @@ struct Reader {
         }
         const bool verify_this=function.constructor || !specialization.empty() || function.result_after_this;
         if (floating || result.floating() || op.inputs || verify_this || function.hidden_result) {
-            check(register_inputs && floating<ids.size() && !image.vectorcall_entry(entry));
-            proc.verify_registers(std::span<const U32>(slots).first(ids.size()),verify_this);
+            check(register_inputs && has_gpr && !image.vectorcall_entry(entry));
+            proc.verify_registers(std::span<const U32>(slots).first(ids.size()),verify_this,
+                                  function.hidden_result ? unsigned(instance) : UINT32_MAX);
         }
         for (std::size_t i=0;i<pending.size() && !members_full();++i) fields(pending[i]);
         return std::move(function);

@@ -42,6 +42,14 @@ struct Path {
     std::string address() const {return reference ? "(&"+text+")" : text;}
     std::string select(const std::string &field) const {return text+(reference ? "." : "->")+field;}
 };
+bool pointer_name(View name,View fn) {
+    if (auto at=fn.rfind("::");at!=fn.npos) fn.remove_prefix(at+2);
+    if (name==fn || name.size()>32 || name=="image" || name=="entry" || register_name(name)) return false;
+    for (View prefix:{"arg","v"})
+        if (name.starts_with(prefix) && name.size()>prefix.size() &&
+            name.find_first_not_of("0123456789",prefix.size())==name.npos) return false;
+    return true;
+}
 struct Pointer {
     unsigned path=0;
     std::int64_t offset=0;
@@ -502,8 +510,11 @@ void Project::bind(const Image &image,U32 entry,FunctionCode &code,const FieldCa
         state[i].path=static_cast<unsigned>(paths.size());
         paths.push_back({"entry."+std::string(ZydisRegisterGetString(reg)),{},Missing,0,true});
     }
+    unsigned pointer_bases=0;
     for (unsigned i=0;i<inputs.size();++i) {
         const auto *arg=fn ? fn->input(i) : nullptr;
+        if (track_results && arg && arg->bits==64 && !arg->record().empty() &&
+            pointer_name(arg->name,fn->label)) pointer_bases|=1u<<(i+1);
         paths.push_back({arg ? arg->name : "arg"+std::to_string(i+1),arg ? arg->record() : View{},Missing,0,true,
                          arg && arg->reference(),arg ? arg->bits : 0u});
         if (via) {
@@ -831,6 +842,17 @@ void Project::bind(const Image &image,U32 entry,FunctionCode &code,const FieldCa
                     names.field=expr;
                     if (named->array_count) names.field+=named->subscript(within);
                 } else names.field=named->access(expr,v.size,within);
+                op.names=&names;
+            } else if (!named && track_results && ptr.path<=inputs.size() && (pointer_bases&(1u<<ptr.path)) &&
+                       !ptr.offset && !ptr.load && i<2 && v.size<=64 &&
+                       v.mem.index==ZYDIS_REGISTER_NONE && (m==ZYDIS_MNEMONIC_MOV ||
+                       m==ZYDIS_MNEMONIC_MOVZX || m==ZYDIS_MNEMONIC_MOVSX ||
+                       m==ZYDIS_MNEMONIC_MOVSXD || m==ZYDIS_MNEMONIC_CMP || m==ZYDIS_MNEMONIC_TEST)) {
+                // Only an unchanged input pointer can replace its register.
+                // Keep the access width and byte displacement in value().
+                auto &names=code.operand_names[ip];
+                names.inputs[i]=path.reference && !offset ? "&"+path.text : path.address();
+                names.address_base=true;
                 op.names=&names;
             }
             if (m==ZYDIS_MNEMONIC_MOV && i==1 && v.size==64 && path.depth<4 &&

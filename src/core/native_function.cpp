@@ -338,6 +338,10 @@ std::string value(const Image &image, std::uint32_t ip, const FunctionOp &op, co
             for (unsigned i=0;i<op.names->inputs.size();++i) {
                 const auto &name=op.names->inputs[i];
                 if (&v==&op.ops[i] && !name.empty()) {
+                    if (op.names->address_base) {
+                        base_value=name;
+                        break;
+                    }
                     if (v.size==implied_width) return name;
                     return "mem"+std::to_string(v.size)+"[&"+name+"]";
                 }
@@ -1750,7 +1754,7 @@ int range_operand(const BodyRow &row) {
     const int index = op.ops[0].type == ZYDIS_OPERAND_TYPE_MEMORY ? 0 : 1;
     const auto &mem = op.ops[index], &other = op.ops[1 - index];
     // A compact interval cannot describe separate named local variables.
-    if (op.names && !op.names->inputs[index].empty()) return -1;
+    if (op.names && !op.names->address_base && !op.names->inputs[index].empty()) return -1;
     if (mem.type!=ZYDIS_OPERAND_TYPE_MEMORY || mem.mem.type!=ZYDIS_MEMOP_TYPE_MEM ||
         mem.mem.base<ZYDIS_REGISTER_RAX || mem.mem.base>ZYDIS_REGISTER_R15 ||
         mem.mem.index!=ZYDIS_REGISTER_NONE || (mem.mem.segment!=ZYDIS_REGISTER_SS && mem.mem.segment!=ZYDIS_REGISTER_DS) ||
@@ -2226,6 +2230,12 @@ FunctionBody plan_body(const Image &image,FunctionCode &code,std::uint32_t entry
             row.kind=BodyRowKind::Select;
             row.op=&select;
             row.count=2;
+            // CMP; MOV; CMOV is one contiguous expression. Retain the
+            // comparison's address and any landing label on that first byte.
+            if (!cmp && select.compare_back==2) {
+                row.rva=std::prev(code.ops.find(row.rva))->first;
+                row.count=3;
+            }
         } else append(ip,BodyRowKind::Select,&select);
     };
     for (auto it = code.ops.begin(); it != code.ops.end(); ++it) {
@@ -2463,7 +2473,8 @@ std::string render_select(const Image &image,const FunctionCode &code,const Body
     if (select.ins.meta.category==ZYDIS_CATEGORY_SETCC)
         return assignment+"("+predicate(image,cmp,branch,false)+")"+end;
     const auto src=reg(select.ops[1].reg.value);
-    const auto other=row.count==1 ? dst : value(image,first->first,first->second,first->second.ops[1]);
+    const auto seed=row.count==3 ? std::next(first) : first;
+    const auto other=row.count==1 ? dst : value(image,seed->first,seed->second,seed->second.ops[1]);
     if (writer.ins.mnemonic==ZYDIS_MNEMONIC_CMP && writer.ops[0].type==ZYDIS_OPERAND_TYPE_REGISTER &&
         writer.ops[1].type==ZYDIS_OPERAND_TYPE_REGISTER) {
         auto bound=register_extremum(branch,writer.ops[0].size,reg(writer.ops[0].reg.value),

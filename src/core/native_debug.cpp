@@ -921,7 +921,7 @@ struct Builder {
                 if (name.empty() && !die.name.form) name=alias; // typedef of an anonymous record
                 // Keep record spellings disjoint from normalized scalar pointers.
                 if (!record_name(name)) {
-                    if (!register_inputs || !parameter || pointers!=1 || !die.has_template) return {};
+                    if (!(register_inputs || win64_inputs) || !parameter || pointers!=1 || !die.has_template) return {};
                     if (!result.template_receiver) {
                         require(result.parameters.empty() && records.empty());
                         verify_template(die,name);

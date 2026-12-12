@@ -144,6 +144,16 @@ def check(exe, root):
         assert "push" in result and "pop" in result, (bad, result)
     for issue in ("", "01 05 02 00 05 42 01 30", "01 05 02 00 05 52 01 70"):
         assert "push" in view(fixed+fields+finish, issue)[0]
+    # Check the entire vector, not just the first eight bytes. A one-byte
+    # write exactly at the end of the allocation also has a fixed address.
+    for transfer in ("0f 11 44 24 20 0f 10 4c 24 20", "85 d2 0f 95 44 24 2f"):
+        short, full, _ = view(fixed+transfer+" 89 01"+finish, frame)
+        assert "[rsp+" in short and "push" not in short and "pop" not in short, short
+        assert "push" in full and "pop" in full, full
+    for transfer in ("0f 11 44 24 28", "0f 10 44 24 2c", "85 d2 0f 95 44 24 30",
+                     "0f a3 54 24 20", "0f 11 44 8c 20"):
+        short, _, _ = view(fixed+transfer+" 89 01"+finish, frame)
+        assert "push" in short and "pop" in short, short
     assert "push" in view(fixed+fields+finish, frame, "1008 ; local copy\n")[0]
     # Both exits have the same frame, including the conditional load.
     guarded = fixed+"89 11 31 c0 85 d2 74 04 8b 44 24 20"+finish

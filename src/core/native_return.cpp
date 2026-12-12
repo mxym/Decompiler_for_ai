@@ -223,10 +223,15 @@ bool computed_result(const Image &image,const FunctionCode &code,const BodyRow &
     if (!code.bound || code.inferred) return false;
     if (row.kind==Kind::PointerLoad) return pointer_result(image,code,row,ret,width);
     if (row.kind==Kind::Select) {
-        if (row.count!=2 || row.op->ins.meta.category!=ZYDIS_CATEGORY_CMOV ||
+        if ((row.count!=2 && row.count!=3) || row.op->ins.meta.category!=ZYDIS_CATEGORY_CMOV ||
             !selectable(code,row,ret,width) || anchored(image,code,row.rva)) return false;
     } else if (!final_update(image,code,row,ret,width)) return false;
-    const auto &seed=code.ops.find(row.rva)->second;
+    auto first=code.ops.find(row.rva);
+    if (row.kind==Kind::Select && row.count==3) {
+        ++first;
+        if (anchored(image,code,first->first)) return false;
+    }
+    const auto &seed=first->second;
     return seed.ops[0].type==ZYDIS_OPERAND_TYPE_REGISTER && seed.ops[0].size==width &&
            seed.ops[0].reg.value==(width==32 ? ZYDIS_REGISTER_EAX : ZYDIS_REGISTER_RAX) &&
            written(seed,0)>=width;

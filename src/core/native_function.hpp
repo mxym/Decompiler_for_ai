@@ -35,10 +35,19 @@ inline void append_transfer(const TransferNotes &notes,std::uint32_t ip,std::str
 bool function_transfer_notes(const Image &image,FunctionRegions &regions,std::span<const FlowInstruction> ops,
                              const std::map<std::uint32_t,SwitchTable> &switches,JumpEdges &jumps,
                              TransferNotes &notes,std::vector<std::uint32_t> &destinations);
+inline bool register_name(std::string_view name) {
+    if (name.size()>5) return false;
+    for (int i=ZYDIS_REGISTER_AL;i<=ZYDIS_REGISTER_R15;++i)
+        if (name==ZydisRegisterGetString(ZydisRegister(i))) return true;
+    return name.starts_with("xmm") || name.starts_with("ymm") || name.starts_with("zmm");
+}
+
 struct OperandNames {
     std::string field;
     std::array<std::string,2> inputs;
     std::uint8_t floating_bits=0;
+    // The named memory input gives its address base, not a local value.
+    bool address_base=false;
 };
 struct FunctionOp {
     // Zydis initializes the instruction and every decoded visible operand.

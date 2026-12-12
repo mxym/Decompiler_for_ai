@@ -433,6 +433,47 @@ def check_member_addresses(exe, root):
         assert "&bill" not in text(a)+text(b), (setup, a, b)
 
 
+def check_pointer_bases(exe, root):
+    from test_native_pdb import image, pdb
+    from test_native_debug import metadata, with_elf
+
+    path = root/"receiver.dll"
+    symbols = path.with_suffix(".pdb")
+    symbols.write_bytes(pdb())
+
+    def pe(body):
+        data = image(symbols)
+        data[512:523] = bytes.fromhex(body).ljust(10, b"\x90")+b"\xc3"
+        path.write_bytes(data)
+        return run(exe, path, ["explain entry 1 1", "asm @1 2", "decompile entry", "fields entry"])
+
+    # This read spans two bit fields and the next member. Keep its full
+    # width, its original byte address and the following call's own load.
+    dispatch = "48 89 cb 48 8b 43 1c ff 50 08"
+    page, raw, full, fields = pe(dispatch)
+    assert text(page) == "rax=[bill+28]" and page["lines"][0]["rva"] == 0x1003
+    assert "rax = mem64[bill+28];\ncall(mem64[rax+8]);" in text(full), full
+    assert [r["rva"] for r in raw["lines"]] == [0x1003, 0x1007] and "[rbx+" in text(raw)
+    assert "bill+0x1c read64" in text(fields) and "->" not in text(fields)
+    # A newly loaded pointer, a partial write on one arm and a name
+    # that could denote a register must keep their physical operands.
+    assert "rcx = mem64[rax+28]" in text(pe("48 8b 41 1c 48 8b 48 1c ff d3")[2])
+    assert "eax = mem32[rcx];" in text(pe("85 d2 74 02 b1 01 8b 01 ff d3")[2])
+    assert text(pe("48 89 cb 8b 53 1c 89 53 1c")[0]) == "[bill+28]=edx=[bill+28]"
+    symbols.write_bytes(pdb().replace(b"bill\0", b"r10d\0"))
+    assert "rax = mem64[rbx+28];" in text(pe(dispatch)[2])
+
+    path = root/"order.so"
+    data = with_elf(metadata(0x401020, issue="range"))
+    for off in (0x440, 0x540):
+        struct.pack_into("<Q", data, off, 10)
+    # The copied pointer is read before the write to its own low half.
+    data[0x220:0x22a] = bytes.fromhex("48 89 f9 0f b7 49 02 ff d3 c3")
+    path.write_bytes(data)
+    view, = run(exe, path, ["decompile 1020"])
+    assert "call(rbx, ecx = u16(mem16[order+2]));" in text(view), view
+
+
 def check_untyped_wrapper(exe, root):
     from test_native_pdb import image, pdb
 
@@ -1114,6 +1155,7 @@ if __name__ == "__main__":
         check_bound_results(Path(sys.argv[1]).resolve(), Path(tmp))
         check_narrow_arguments(Path(sys.argv[1]).resolve(), Path(tmp))
         check_member_addresses(Path(sys.argv[1]).resolve(), Path(tmp))
+        check_pointer_bases(Path(sys.argv[1]).resolve(), Path(tmp))
         check_untyped_wrapper(Path(sys.argv[1]).resolve(), Path(tmp))
         check_jump_setup(Path(sys.argv[1]).resolve(), Path(tmp))
         check_guarded_signature(Path(sys.argv[1]).resolve(), Path(tmp))

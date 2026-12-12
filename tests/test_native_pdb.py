@@ -152,6 +152,8 @@ def types(pointer=0x1000c, customer=b"Customer", callback=0x2009, storage=b"code
             args = [0x40]
         if method.startswith("mixed_"):
             args = [0x40, 0x75]
+            if method.startswith("mixed_stack_"):
+                args += [0x75, 0x75, 0x41]
         if method.startswith("op_"):
             args = [0x2034]
         self_type = 0 if static else 0x2007 if method == "wrong_type" else 0x202e
@@ -174,6 +176,8 @@ def types(pointer=0x1000c, customer=b"Customer", callback=0x2009, storage=b"code
             args = [0x75]
             if method == "out_mixed":
                 args += [0x41]
+            if method.startswith("out_stack_"):
+                args += [0x41, 0x75, 0x40]
             if method == "out_static":
                 self_type = 0
             result_type = 0x2035
@@ -339,6 +343,15 @@ def symbols(method=None, compiler=b"", zero=False, stack=b""):
                         params += location(360 if instance and method != "out_slot" else 19)
                     if method == "out_mixed":
                         params += record(0x113e, pack("<IH", 0x41, 1) + b"rate\0") + location(197)
+                    if method.startswith("out_stack_"):
+                        case = method.removeprefix("out_stack_")
+                        params += record(0x113e, pack("<IH", 0x41, 1) + b"rate\0")
+                        params += location(196 if case == "register" else 197)
+                        for offset, typ, arg in ((40, 0x75, b"bonus"), (48, 0x40, b"tax")):
+                            params += record(0x113e, pack("<IH", typ, 1) + arg + b"\0")
+                            params += record(0x1144, pack("<I", offset-8*(case == "frame")))
+                            params += record(0x1145, pack("<HHIIHH", 335, 0, offset-8*(case == "entry"), i*16, 1, 1))
+                        params += record(0x1012, bytes(22)+pack("<I", 1<<16))
                 if method.startswith("spec_"):
                     owner = invoice_type("spec_size" if method == "spec_wrong" else method)
                     name = owner + (b"::Invoice" if method == "spec_ctor" else b"::total")
@@ -385,6 +398,30 @@ def symbols(method=None, compiler=b"", zero=False, stack=b""):
                     params = (record(0x113e, pack("<IH", 0x202e, 1) + b"this\0") + location(330) +
                               record(0x113e, pack("<IH", 0x40, 1) + b"factor\0") + regs +
                               record(0x113e, pack("<IH", 0x75, 1) + b"units\0") + location(scalar))
+                    if method.startswith("mixed_stack_"):
+                        case = method.removeprefix("mixed_stack_")
+                        params += record(0x113e, pack("<IH", 0x75, 1) + b"base\0")
+                        if case != "no_register":
+                            params += location(361)
+                        params += record(0x1144, pack("<I", 24 if case == "wrong_home" else 32))
+                        for offset, typ, arg in ((40, 0x75, b"tip"), (48, 0x41, b"rate")):
+                            params += record(0x113e, pack("<IH", typ, 1) + arg + b"\0")
+                            disp = 40 if case == "wrong_slot" else offset
+                            entry = record(0x1145, pack("<HHIIHH", 334 if case == "rbp" else 335,
+                                case == "flags", disp, i*16+(case == "late"), 1, 1))
+                            if case == "range":
+                                frame = record(0x1142, pack("<IIHH", offset, i*16, 1, 7))
+                            else:
+                                frame = record(0x1144, pack("<I", offset+8 if case == "wrong_frame" else offset))
+                            if case != "no_frame_slot":
+                                params += frame
+                            if case != "no_entry":
+                                params += entry * (2 if case == "conflict" else 1)
+                            if case == "register":
+                                params += location(330)
+                        if case != "missing":
+                            flags = 2 if case == "dynamic" else 1
+                            params += record(0x1012, bytes(22)+pack("<I", flags<<16))
         syms += proc(len(syms) + len(proc(0)) + len(params)) + params + record(6)
     return syms
 
@@ -682,6 +719,18 @@ def check(exe, root):
         local.write_bytes(pdb(method="instance", public=publics(symbol[:-1]+b"X")))
         assert "orders::Invoice::mix(" not in body(query("--explain=entry"))
 
+    # The hidden slot shifts both the last register and the first stack slot.
+    data = image(external.resolve())
+    data[0x340:0x347] = bytes.fromhex("44 89 02 48 89 d0 c3")
+    dll.write_bytes(data)
+    local.write_bytes(pdb(method="out_stack_ok"))
+    answer = query("--explain=1140")
+    assert "f64 rate@xmm3, u32 bonus, f32 tax@rsp+48" in answer["scope"], answer
+    assert "sret@rdx" in answer["scope"] and "return sret" not in body(answer), answer
+    for case in ("frame", "entry", "register"):
+        local.write_bytes(pdb(method="out_stack_"+case))
+        assert "sret" not in query("--fields=1140")["scope"], case
+
     # A free function reserves RCX. A nonstatic method keeps this in
     # RCX and reserves RDX. In both cases the next register corroborates
     # the exact slot, even for a C++ result only eight bytes wide.
@@ -782,6 +831,22 @@ def check(exe, root):
     for case in ("late", "gap", "wrong", "conflict", "missing", "packed"):
         local.write_bytes(pdb(method="mixed_"+case))
         assert "PDB " not in query("--fields=1140")["scope"], case
+
+    # Both the entry RSP location and frame-relative slot must agree.
+    data[0x340:0x347] = bytes.fromhex("8b 44 24 28 03 c0 c3")
+    dll.write_bytes(data)
+    for case in ("ok", "range"):
+        local.write_bytes(pdb(method="mixed_stack_"+case))
+        answer = query("--explain=1140")
+        assert "u32 tip, f64 rate@rsp+48" in answer["scope"] and "tip" in body(answer), answer
+    for case in ("late", "wrong_frame", "wrong_slot", "wrong_home", "flags", "rbp", "dynamic",
+                 "missing", "no_entry", "no_frame_slot", "no_register", "register", "conflict"):
+        local.write_bytes(pdb(method="mixed_stack_"+case))
+        assert "tip" not in query("--fields=1140")["scope"], case
+    data[0x340:0x347] = bytes.fromhex("f2 0f 10 44 24 30 c3")
+    dll.write_bytes(data)
+    local.write_bytes(pdb(method="mixed_stack_ok", result_type=0x41))
+    assert body(query("--explain=1140")) == "return rate"
 
     # A located float signature can bind this without allowing the
     # scalar result path to replace XMM0 with an integer or void result.

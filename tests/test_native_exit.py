@@ -68,7 +68,7 @@ def check(exe, root):
     path.write_bytes(bill(bytes.fromhex("48 83 ec 08 31 c0 48 85 ff 74 0f 8b 57 04 83 fa 01 74 04 "
                                        "85 f6 75 03 8b 47 08 48 83 c4 08 c3")))
     result = text(run(exe, path, ["explain 1000 60"])[0])
-    assert result.count("return ax") == 2 and "return u16(mem32[rdi+8])" in result, result
+    assert result.count("return ax") == 2 and "return u16(mem32[order+8])" in result, result
 
 
 if __name__ == "__main__":
