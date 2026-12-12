@@ -91,11 +91,13 @@ std::unique_ptr<Project> Project::automatic(const Image &image,U32 entry,DebugTy
     // Qualified names are permitted only for a matched local PDB.
     // Text project declarations keep their original identifier grammar.
     auto valid=identifier;
+    PdbTypes::Locals locals;
     const bool use_pdb=!info && !image.symbols && image.input_path;
     if (use_pdb) {
         if (!image.pdb) image.pdb=std::make_unique<PdbTypes>(image,*image.input_path);
         DebugTypes::ReturnHint other;
-        info=image.pdb->lookup(image,entry,hint ? &other : nullptr);
+        // A prototype used only to label a call needs no local records.
+        info=image.pdb->lookup(image,entry,hint ? &other : nullptr,hint ? &locals : nullptr);
         if (hint) {
             if (info || (hint->known() && other.known() && (hint->bits!=other.bits || hint->kind!=other.kind)))
                 *hint={};
@@ -114,6 +116,7 @@ std::unique_ptr<Project> Project::automatic(const Image &image,U32 entry,DebugTy
     auto result=std::make_unique<Project>();
     auto &item=result->items[entry];
     result->pdb_signature=use_pdb;
+    result->pdb_locals=std::move(locals);
     result->debug_linkage=std::move(info->linkage);
     item.label=info->result.name;
     item.result={info->result.type,item.label,width(info->result.type,false,valid)};

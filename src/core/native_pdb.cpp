@@ -183,6 +183,7 @@ struct Procedure {
     U32 type;
     std::string name;
     bool optimized,assembler;
+    U32 size;
 
     std::vector<std::string> parameters(const std::vector<U32> &types,bool member) const {
         std::vector<std::string> locals,homes(types.size());
@@ -335,7 +336,7 @@ struct Modules {
                     const auto name=string_at(record,39);
                     check(PdbTypes::valid_name(name));
                     return {symbols,p+n,finish,symbols.u32(p+28),std::string(name),
-                            (record[38]&0x80)!=0,assembler};
+                            (record[38]&0x80)!=0,assembler,symbols.u32(p+16)};
                 }
                 p=finish+4;
             } else p+=n;
@@ -826,6 +827,82 @@ struct Reader {
         return std::move(function);
     }
 };
+
+// A frame-relative range belongs only to the immediately preceding
+// S_LOCAL. Ignore nested scopes, compiler-generated symbols, gaps, and
+// all bases except the fixed RSP explicitly identified by S_FRAMEPROC.
+PdbTypes::Locals read_locals(const Types &types,const Procedure &proc,const Function &fn,
+                             unsigned section,U32 offset) {
+    PdbTypes::Locals result;
+    const auto &stream=proc.stream;
+    if (proc.assembler || proc.size>UINT32_MAX-fn.entry) return {};
+    const auto end=fn.entry+proc.size;
+    // Optimized MSVC often places S_FRAMEPROC last, after inline sites.
+    struct Candidate { std::string name; U32 id,disp,first,last; };
+    std::vector<Candidate> candidates;
+    auto add=[&](View name,U32 id,U32 disp,U32 first,U32 last) {
+        if (!identifier(name) ||
+            std::any_of(fn.parameters.begin(),fn.parameters.end(),[&](const auto &p){return p.name==name;})) return;
+        candidates.push_back({std::string(name),id,disp,first,last});
+    };
+    std::string local;
+    U32 type=0;
+    unsigned budget=2048;
+    for (auto p=proc.begin;p<proc.end;) {
+        if (!budget-- || candidates.size()>=128) return {};
+        const auto n=stream.record_size(p,proc.end);
+        const auto k=stream.u16(p+2);
+        if (k<0x113f || k>0x1145) local.clear();
+        if (k==0x1103 || k==0x114d || k==0x115d) { // S_BLOCK32 / S_INLINESITE
+            if (n<12) return {};
+            const std::size_t last=stream.u32(p+8);
+            if (last<p+n || last+4>proc.end || stream.u16(last+2)!=(k==0x1103 ? 6 : 0x114e)) return {};
+            p=last+stream.record_size(last,proc.end);
+            continue;
+        }
+        if (k==0x1012) { // S_FRAMEPROC
+            if (result.frame || n<30) return {};
+            const auto flags=stream.u32(p+26);
+            // Skip dynamic frames, nonlocal transfers, handwritten
+            // prologues and unwind handlers. Require local base RSP.
+            if ((flags&0xdf) || ((flags>>14)&3)!=1) return {};
+            result.frame=stream.u32(p+4);
+            result.saved=stream.u32(p+16);
+            if (!result.frame || result.frame%8 || result.frame>4096 || result.saved>64) return {};
+        } else if (k==0x1111 && !proc.optimized && n>=16 && stream.u16(p+12)==335) {
+            // Unoptimized Microsoft C/C++ uses S_REGREL32 directly.
+            const auto symbol=stream.copy(p,n);
+            add(string_at(symbol,14),dword(symbol,8),dword(symbol,4),fn.entry,end);
+        } else if (k==0x113e && n>=12 && !stream.u16(p+8)) {
+            const auto symbol=stream.copy(p,n);
+            local=string_at(symbol,10);
+            type=dword(symbol,4);
+        } else if (!local.empty() && k==0x1144 && n==8) { // FULL_SCOPE
+            add(local,type,stream.u32(p+4),fn.entry,end);
+        } else if (!local.empty() && k==0x1142 && n==16 && stream.u16(p+12)==section) {
+            const auto start=stream.u32(p+8);
+            const auto length=stream.u16(p+14);
+            if (length && start>=offset && start-offset<proc.size && length<=proc.size-(start-offset)) {
+                const auto begin=fn.entry+(start-offset);
+                add(local,type,stream.u32(p+4),begin,begin+length);
+            }
+        }
+        p+=n;
+    }
+    for (const auto &v:candidates) {
+        if (v.disp>=result.frame) continue;
+        // A repeated source name would collapse two distinct locations
+        // into one variable even when the lifetimes do not overlap.
+        if (std::any_of(candidates.begin(),candidates.end(),[&](const Candidate &other) {
+            return other.name==v.name && (other.disp!=v.disp || other.id!=v.id);
+        })) continue;
+        const auto t=resolve(types,v.id);
+        if (!t.size || t.size>8 || t.size>result.frame-v.disp || t.array_count ||
+            t.embedded || t.name.ends_with('&')) continue;
+        result.slots.push_back({v.name,v.first,v.last,v.disp,t.size*8});
+    }
+    return result;
+}
 } // namespace
 
 bool PdbTypes::valid_name(std::string_view name) {
@@ -914,8 +991,9 @@ std::string PdbTypes::alternatives(std::uint32_t list,unsigned bytes,unsigned wi
 }
 
 std::optional<DebugTypes::Function> PdbTypes::lookup(const Image &image,std::uint32_t entry,
-                                                    DebugTypes::ReturnHint *hint) {
+                                                    DebugTypes::ReturnHint *hint,Locals *locals) {
     if (hint) *hint={};
+    if (locals) *locals={};
     if (!state || image.at(entry,true).empty()) return {};
     try {
         for (unsigned i=0;i<image.pe.sections.size();++i) {
@@ -926,7 +1004,15 @@ std::optional<DebugTypes::Function> PdbTypes::lookup(const Image &image,std::uin
             std::lock_guard lock(state->mutex);
             Reader reader{state->types,state->layouts};
             try {
-                return reader.read(proc,entry);
+                auto fn=reader.read(proc,entry);
+                if (locals) {
+                    const auto range=image.function_range(entry);
+                    if (range && range->first==entry && range->second-entry==proc.size) {
+                        try { *locals=read_locals(state->types,proc,fn,i+1,entry-s.rva); }
+                        catch (const InvalidPdb &) {} // locals cannot invalidate a confirmed signature
+                    }
+                }
+                return fn;
             } catch (const InvalidPdb &) {
                 if (hint && reader.result_id && !image.vectorcall_entry(entry)) {
                     const auto raw=image.export_label(entry,256);

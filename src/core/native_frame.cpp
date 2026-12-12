@@ -514,12 +514,117 @@ bool plain_leaf(const Image &image,const FunctionCode &code,const FunctionBody &
     }
     return true;
 }
+
+bool register_name(std::string_view name) {
+    if (name.size()>5) return false;
+    for (int i=ZYDIS_REGISTER_AL;i<=ZYDIS_REGISTER_R15;++i)
+        if (name==ZydisRegisterGetString(Reg(i))) return true;
+    return name.starts_with("xmm") || name.starts_with("ymm") || name.starts_with("zmm");
+}
+
+// Every path through a fixed Win64 frame must run its one prologue.
+// The only transitions back to the caller's RSP are contiguous epilogues
+// ending in RET, with no edge into the middle of a restore sequence.
+void bind_pdb_locals(const Image &image,const PdbTypes::Locals &locals,FunctionCode &code) {
+    if (locals.slots.empty() || !code.jumps.empty() || !code.switches.empty()) return;
+    unsigned saved=0,allocation=0,remaining=0;
+    bool closing=false,returned=false,calls=false;
+    auto next=code.ops.begin()->first;
+    auto body=code.ops.end();
+    for (auto it=code.ops.begin();it!=code.ops.end();++it) {
+        const auto &[ip,op]=*it;
+        const auto &ins=op.ins;
+        const auto m=ins.mnemonic;
+        if ((!allocation || closing) && ip!=next) return;
+        next=ip+ins.length;
+        if (closing) {
+            if (op.incoming) return;
+            if (remaining) {
+                const auto reg=saved_register(op);
+                if (m!=ZYDIS_MNEMONIC_POP || reg==ZYDIS_REGISTER_NONE || reg==ZYDIS_REGISTER_RSP) return;
+                remaining-=8;
+            } else {
+                if (m!=ZYDIS_MNEMONIC_RET || ins.operand_width!=64 || ins.operand_count_visible ||
+                    ins.meta.branch_type!=ZYDIS_BRANCH_TYPE_NEAR) return;
+                closing=false;
+                returned=true;
+            }
+            continue;
+        }
+        const bool branch=ins.meta.category==ZYDIS_CATEGORY_COND_BR || ins.meta.category==ZYDIS_CATEGORY_UNCOND_BR;
+        if (!allocation) {
+            if (op.incoming || branch || ins.meta.category==ZYDIS_CATEGORY_CALL) return;
+            if (m==ZYDIS_MNEMONIC_PUSH) {
+                const auto reg=saved_register(op);
+                if (reg==ZYDIS_REGISTER_NONE || reg==ZYDIS_REGISTER_RSP) return;
+                saved+=8;
+                continue;
+            }
+            if (const auto n=adjust(op,ZYDIS_MNEMONIC_SUB)) {
+                if (n!=locals.frame || saved!=locals.saved) return;
+                allocation=n;
+                body=std::next(it);
+                continue;
+            }
+        } else if (const auto n=adjust(op,ZYDIS_MNEMONIC_ADD)) {
+            if (n!=allocation) return;
+            remaining=saved;
+            closing=true;
+            continue;
+        }
+        if (branch && (!op.direct || !op.destination)) return;
+        if (ins.meta.category==ZYDIS_CATEGORY_CALL) {
+            if (m!=ZYDIS_MNEMONIC_CALL || op.destination || ins.meta.branch_type!=ZYDIS_BRANCH_TYPE_NEAR ||
+                allocation<32 || (saved+allocation)%16!=8) return;
+            calls=true;
+        }
+        if (terminal_instruction(ins,image.pe.subsystem) || ins.meta.category==ZYDIS_CATEGORY_INTERRUPT ||
+            ins.meta.category==ZYDIS_CATEGORY_SYSCALL || implicit_touches(image,ip,op,mask(ZYDIS_REGISTER_RSP))) return;
+        for (unsigned i=0;i<ins.operand_count_visible;++i) {
+            const auto &v=op.ops[i];
+            if (v.type==ZYDIS_OPERAND_TYPE_REGISTER && (v.actions&ZYDIS_OPERAND_ACTION_MASK_WRITE) &&
+                full(v.reg.value)==ZYDIS_REGISTER_RSP) return;
+        }
+    }
+    if (!returned || closing) return;
+    for (auto it=body;it!=code.ops.end();++it) {
+        auto &[ip,op]=*it;
+        if (op.names && !op.names->field.empty()) continue;
+        switch (op.ins.mnemonic) {
+        case ZYDIS_MNEMONIC_MOV: case ZYDIS_MNEMONIC_MOVSX: case ZYDIS_MNEMONIC_MOVZX:
+        case ZYDIS_MNEMONIC_MOVSXD: case ZYDIS_MNEMONIC_CMP: case ZYDIS_MNEMONIC_TEST:
+        case ZYDIS_MNEMONIC_ADD: case ZYDIS_MNEMONIC_SUB: case ZYDIS_MNEMONIC_INC:
+        case ZYDIS_MNEMONIC_DEC: case ZYDIS_MNEMONIC_AND: case ZYDIS_MNEMONIC_OR:
+        case ZYDIS_MNEMONIC_XOR: break;
+        default: continue;
+        }
+        for (unsigned i=0;i<op.ins.operand_count_visible && i<2;++i) {
+            const auto &v=op.ops[i];
+            if (!frame_slot(v,op.ins.address_width) || v.mem.base!=ZYDIS_REGISTER_RSP ||
+                v.mem.disp.value<(calls ? 32 : 0) || v.mem.disp.value+v.size/8>allocation) continue;
+            const PdbTypes::Locals::Slot *match=nullptr;
+            for (const auto &slot:locals.slots) {
+                if (ip+op.ins.length<=slot.begin || ip>=slot.end ||
+                    v.mem.disp.value+v.size/8<=slot.offset || v.mem.disp.value>=slot.offset+slot.bits/8) continue;
+                if (match || ip<slot.begin || ip+op.ins.length>slot.end ||
+                    v.mem.disp.value!=slot.offset || v.size!=slot.bits) { match=nullptr; break; }
+                match=&slot;
+            }
+            if (!match || register_name(match->name)) continue;
+            auto &names=code.operand_names[ip];
+            names.inputs[i]=match->name;
+            op.names=&names;
+        }
+    }
+}
+
 } // namespace
 
 // Only integer and pointer declarations have a complete sequence of
 // eight-byte argument slots in both supported ABIs. Name intact reads
 // while the entry RSP is known, before grouping any copies or conditions.
 void bind_stack_inputs(const Image &image,const Project &types,FunctionCode &code) {
+    if (types.from_pdb()) bind_pdb_locals(image,types.stack_locals(),code);
     const bool sysv=image.sysv_abi();
     const unsigned regs=sysv ? 6 : 4;
     const auto start=code.ops.begin()->first;

@@ -114,6 +114,87 @@ def check(exe, root):
     assert "add_tax(9, 7);" in text(a) and "mov esi" in text(b) and "mov edi" in text(b), (a, b)
 
 
+def check_entry_copies(exe, root):
+    path = root/"forward.dll"
+    # An order pointer in RDX is saved before preparing a second call.
+    def bill(setup, prior="31 c0", src="48 89 d9"):
+        begin = bytes.fromhex("53 48 83 ec 20 "+setup+" "+src)
+        body = begin+b"\xe8"+struct.pack("<i", -0x20-len(begin)-5)+bytes.fromhex("48 83 c4 20 5b c3")
+        data, starts = program([bytes.fromhex("8b 01 c3"), bytes.fromhex(prior+" c3"), body])
+        assert starts == [0x1000, 0x1010, 0x1020]
+        path.write_bytes(data)
+        return run(exe, path, ["decompile 1020", "explain 1020", "function-asm 1020"])
+
+    saved = "48 89 d3 e8 e3ffffff"  # RBX=RDX, call 1010
+    full, brief, raw = bill(saved)
+    assert "call(sub_1000, rcx = entry.rdx);" in text(full), full
+    assert "call +0x1000 [rcx=entry.rdx]" in text(brief), brief
+    assert "assumes Win64 callee-save" in brief["scope"]
+    assert "mov rcx, rbx" in text(raw) and "entry." not in text(raw)
+    ip = text(full).splitlines().index("call(sub_1000, rcx = entry.rdx);")
+    page, evidence, again = run(exe, path, [f"decompile 1020 1 {ip}", "asm @1 2", "decompile 1020"])
+    assert text(page) == "call(sub_1000, rcx = entry.rdx);" and again == full
+    assert [line["rva"] for line in evidence["lines"]] == [0x102d, 0x1030]
+    assert "entry." not in text(bill(saved, prior="48 89 cb")[0])  # callee writes RBX
+    assert "entry." not in text(bill("48 89 d3 ff d0")[0])  # unknown call
+    assert "entry." not in text(bill("48 89 d3 b3 04")[0])  # BL changed
+    assert "entry." not in text(bill("89 d3")[0])          # only low 32 bits
+    assert "ecx = entry.edx" in text(bill("89 d3", src="89 d9")[0])
+    assert "entry." not in text(bill("48 89 ca 49 f7 e0", src="48 89 d1")[0])  # MUL writes RDX
+    assert "entry." not in text(bill("90", src="48 89 d1")[0])  # unchanged source
+    assert "rcx = entry.rdx" in text(bill("48 89 d3 85 c9 74 03 48 89 d3")[0])
+    assert "entry." not in text(bill("48 89 d3 85 c9 74 03 4c 89 c3")[0])
+    assert "entry." not in text(bill("48 89 d3 85 c9 74 05 4c 89 c3 eb f7")[0])  # loop back edge
+
+    path = root/"forward.so"
+    data = elf()
+    start = bytes.fromhex("53 48 89 f3 31 f6 89 df")
+    body = start+b"\xe8"+struct.pack("<i", 0x20-len(start)-5)+bytes.fromhex("5b c3")
+    data[0x200:0x200+len(body)] = body
+    for off in (0x428, 0x528):
+        struct.pack_into("<Q", data, off, len(body))
+    path.write_bytes(data)
+    view, = run(exe, path, ["decompile 1000"])
+    assert "edi = entry.esi" in text(view) and "callee-save" not in view["scope"], view
+
+
+def check_local_retry(exe, root):
+    # A local retry calls the setup again after replacing RBX. The local
+    # CALL follows the last setup snapshot and is not a loop back edge.
+    path = root/"retry.dll"
+    retry = bytes.fromhex("48 89 d3 48 89 d9 e8 e5ffffff 85 c0 75 08 4c 89 c3 e8 ecffffff c3")
+    data, starts = program([bytes.fromhex("8b 01 c3"), retry])
+    assert starts == [0x1000, 0x1010]
+    path.write_bytes(data)
+    view, = run(exe, path, ["decompile 1010"])
+    assert "entry." not in text(view) and "rcx = rbx" in text(view), view
+
+
+def check_call_bytes(exe, root):
+    path = root/"memo.dll"
+    def install(label, writable=False, move="48 8d 15"):
+        data = pe_image()
+        body = bytearray()
+        for _ in range(2):
+            body += bytes.fromhex(move)
+            body += struct.pack("<i", 0x1000-len(body)-4)
+            body += b"\xe8"+struct.pack("<i", 0x40-len(body)-5)
+        body += b"\xc3"
+        data[0x200:0x200+len(body)] = body
+        data[0x400:0x400+len(label)+1] = label+b"\0"
+        if writable:
+            struct.pack_into("<I", data, 0x98+240+40+36, 0xc0000040)
+        path.write_bytes(data)
+        return run(exe, path, ["decompile 1000 1 1", "decompile 1000", "function-asm 1000"])
+
+    second, full, raw = install(b"total %u")
+    assert text(full).count('/* "total %u" */') == 1 and text(full).count("image+0x2000") == 2, full
+    assert text(second) == text(full).splitlines()[1] and "total %u" not in text(raw), (second, raw)
+    for args in ((b"total %u", True), (b"total %u", False, "48 8b 15"),
+                 (b"cost */ today",), (b"long output label",), (b"@@@",)):
+        assert '/* "' not in text(install(*args)[1])
+
+
 def check_names(exe, root):
     path = root/"sale.so"
     data = elf()
@@ -258,6 +339,9 @@ def check_msvc_returns(exe, root):
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as tmp:
         check(Path(sys.argv[1]).resolve(), Path(tmp))
+        check_entry_copies(Path(sys.argv[1]).resolve(), Path(tmp))
+        check_local_retry(Path(sys.argv[1]).resolve(), Path(tmp))
+        check_call_bytes(Path(sys.argv[1]).resolve(), Path(tmp))
         check_names(Path(sys.argv[1]).resolve(), Path(tmp))
         check_msvc_returns(Path(sys.argv[1]).resolve(), Path(tmp))
     print("[PASS] native call setup and typed arguments")

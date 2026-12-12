@@ -12,8 +12,16 @@ public:
     PdbTypes(const Image &image,const std::filesystem::path &input);
     bool available() const {return state!=nullptr;}
     ~PdbTypes();
+    struct Locals {
+        struct Slot {
+            std::string name;
+            std::uint32_t begin,end,offset,bits;
+        };
+        std::uint32_t frame=0,saved=0;
+        std::vector<Slot> slots;
+    };
     std::optional<DebugTypes::Function> lookup(const Image &image,std::uint32_t entry,
-                                               DebugTypes::ReturnHint *hint=nullptr);
+                                               DebugTypes::ReturnHint *hint=nullptr,Locals *locals=nullptr);
     static bool valid_name(std::string_view name);
     static constexpr std::uint64_t union_tag=std::uint64_t{1}<<63;
     std::string alternatives(std::uint32_t list,unsigned bytes,unsigned within,unsigned bits) const;

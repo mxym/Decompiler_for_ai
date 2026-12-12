@@ -1,6 +1,7 @@
 #pragma once
 #include "dfa/native_query.hpp"
 #include "native_debug.hpp"
+#include "native_pdb.hpp"
 #include <map>
 #include <memory>
 
@@ -18,6 +19,7 @@ public:
                                                DebugTypes::ReturnHint *hint=nullptr);
     std::string_view description() const {return source;}
     bool from_pdb() const {return pdb_signature;}
+    const PdbTypes::Locals &stack_locals() const {return pdb_locals;}
     const std::optional<std::string> &linkage() const {return debug_linkage;}
     std::optional<std::uint32_t> resolve(std::string_view name) const;
     std::string_view label(std::uint32_t rva) const;
@@ -78,6 +80,7 @@ private:
     std::map<std::uint32_t,Item> items;
     std::vector<DebugTypes::Alias> aliases;
     std::string source;
+    PdbTypes::Locals pdb_locals;
     bool pdb_signature=false,commented=false;
     std::optional<std::string> debug_linkage;
     const Item *find(std::uint32_t rva) const;

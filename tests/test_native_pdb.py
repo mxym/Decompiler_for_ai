@@ -40,6 +40,7 @@ BODIES = [
     bytes.fromhex("8b 41 2c c3"),     # combines two elements
     bytes.fromhex("0f b6 41 2e c3"),  # half an element
     bytes.fromhex("0f b7 41 30 c3"),  # one past the array
+    bytes.fromhex("48 83 ec 28 89 14 24 8b 04 24 48 83 c4 28 c3"),  # local post
 ]
 
 
@@ -173,7 +174,7 @@ def types(pointer=0x1000c, customer=b"Customer", callback=0x2009, storage=b"code
     return hdr+records, hashes+pack("<IIII", 0x1000, 0, 0x2000, len(first))
 
 
-def symbols(method=None, compiler=b"", zero=False):
+def symbols(method=None, compiler=b"", zero=False, stack=b""):
     # The first S_GPROC32 straddles two nonadjacent pages.
     syms = pack("<I", 4) + record(0x1101, bytes(480)) + compiler
     functions = ((b"subtotal", 0x2009), (b"tier", 0x2009), (b"post", 0x200b), (b"narrow", 0x2009),
@@ -183,7 +184,7 @@ def symbols(method=None, compiler=b"", zero=False):
                  (b"partial", 0x2009), (b"ready", 0x2021), (b"raw_code", 0x201f),
                  (b"second", 0x2020), (b"crossing", 0x2020), (b"mix", 0x2028),
                  (b"last_rate", 0x2009), (b"first_rate", 0x2009), (b"unaligned", 0x2009),
-                 (b"two_rates", 0x2009), (b"byte", 0x2009), (b"past", 0x2009))
+                 (b"two_rates", 0x2009), (b"byte", 0x2009), (b"past", 0x2009), (b"local_post", 0x200b))
     assert len(functions) == len(BODIES)
     for i, (name, type_id) in enumerate(functions):
         if not name:
@@ -196,8 +197,10 @@ def symbols(method=None, compiler=b"", zero=False):
         params = record(0x113e, pack("<IH", 0x2007, 1) + b"bill\0")
         if i == 0 and zero:
             type_id, params = 0x202d, b""
-        if i == 2:
+        if i == 2 or name == b"local_post":
             params += record(0x113e, pack("<IH", 0x75, 1) + b"cents\0")
+        if name == b"local_post":
+            params += stack
         if i == 3:
             # Unoptimized compilers can describe home slots with S_REGREL32.
             params = record(0x1111, pack("<IIH", 8, 0x2007, 335) + b"bill\0")
@@ -254,8 +257,8 @@ def publics(name, error=None):
     return table, records
 
 
-def pdb(guid=GUID, age=AGE, dbi_age=AGE, public=None, **options):
-    syms = symbols(options.get("method"), options.pop("compiler", b""), options.get("zero_return") is not None)
+def pdb(guid=GUID, age=AGE, dbi_age=AGE, public=None, stack=b"", **options):
+    syms = symbols(options.get("method"), options.pop("compiler", b""), options.get("zero_return") is not None, stack)
     tpi, hashes = types(**options)
     info = pack("<III", 20000404, 1, age) + guid
     modules = bytearray(64) + b"ld\0\0" + bytearray(64) + b"a\0b\0"
@@ -495,6 +498,48 @@ def check(exe, root):
         assert "PDB return "+expected in query("--explain=1140")["scope"]
         local.write_bytes(pdb(method="plain", public=publics(b"other"), result_type=code))
         assert "PDB return" not in query("--explain=1140")["scope"]
+
+    # Optimized CodeView can place FRAMEPROC after the local's range.
+    dll.write_bytes(image(external))
+
+    def frame(size=40, saved=0, flags=0x4000):
+        return record(0x1012, pack("<IIIIIHI", size, 0, 0, saved, 0, 0, flags))
+
+    def var(name=b"amount", tid=0x75, flags=0):
+        return record(0x113e, pack("<IH", tid, flags) + name + b"\0")
+
+    def span(first=0x1b4, length=6, section=1, offset=0, gap=b""):
+        return record(0x1142, pack("<IIHH", offset, first, section, length) + gap)
+
+    def storage(*records):
+        local.write_bytes(pdb(stack=b"".join(records)))
+        result = query("--explain=11b0")
+        assert "PDB void local_post" in result["scope"], result
+        return body(result)
+
+    raw = query("--function-asm=11b0")
+    for records in ((var(), span(), frame()), (frame(), var(), record(0x1144, pack("<I", 0))),
+                    (frame(), record(0x1111, pack("<IIH", 0, 0x75, 335) + b"amount\0"))):
+        result = storage(*records)
+        assert "amount=cents" in result and "eax=amount" in result, result
+        assert "mem32[&amount]" in body(query("--decompile=11b0"))
+        assert query("--function-asm=11b0") == raw
+        row = query("--explain=11b0", "--native-limit=1", "--native-skip=1")
+        assert row["lines"] == [{"rva": 0x11b4, "text": "amount=cents"}], row
+    one = storage(var(), span(length=3), frame())
+    assert "amount=cents" in one and "eax=[rsp]" in one, one
+    reused = storage(var(), span(length=3), var(b"balance"), span(0x1b7, 3), frame())
+    assert "amount=cents" in reused and "eax=balance" in reused, reused
+    for records in ((var(), span(), frame(32)), (var(), span(), frame(saved=8)),
+                    (var(), span(), frame(flags=0x8000)), (var(), span(), frame(flags=0x4001)),
+                    (var(), span(0x1b5, 4), frame()), (var(), span(section=2), frame()),
+                    (var(), span(length=12), frame()), (var(), span(gap=pack("<HH", 0, 2)), frame()),
+                    (var(tid=0x77), span(), frame()), (var(flags=4), span(), frame()),
+                    (var(), span(), var(b"balance"), span(), frame()), (var(), span()),
+                    (var(b"eax"), span(), frame()), (var(b"bill"), span(), frame()),
+                    (var(), span(), var(), span(offset=8), frame())):
+        result = storage(*records)
+        assert result.count("[rsp]") == 2, result
 
 
 if __name__ == "__main__":

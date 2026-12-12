@@ -1,6 +1,8 @@
 #include "native_callsite.hpp"
 #include "native_decode.hpp"
+#include "native_stride.hpp"
 #include "native_use.hpp"
+#include "native_xref_decode.hpp"
 #include <algorithm>
 #include <array>
 
@@ -67,6 +69,150 @@ unsigned setup(const Image &image,std::span<const BodyRow> rows,const BodyRow &c
         if (op.incoming) break;
     }
     return count;
+}
+
+// Describe register values at function entry, without asserting that any
+// of them is a parameter. A 32-bit copy can prove only the low 32 bits.
+bool register_copy(const FunctionOp &op) {
+    return op.ins.mnemonic==ZYDIS_MNEMONIC_MOV && op.ins.operand_count_visible==2 &&
+           op.ops[0].type==ZYDIS_OPERAND_TYPE_REGISTER && op.ops[1].type==ZYDIS_OPERAND_TYPE_REGISTER &&
+           op.ops[0].size==op.ops[1].size && (op.ops[0].size==32 || op.ops[0].size==64) &&
+           bit(op.ops[0].reg.value) && bit(op.ops[1].reg.value) &&
+           full(op.ops[0].reg.value)!=ZYDIS_REGISTER_RSP && full(op.ops[1].reg.value)!=ZYDIS_REGISTER_RSP;
+}
+
+struct Copies {
+    static constexpr unsigned slot=7,narrow=8,saved=16;
+    std::array<std::uint8_t,16> regs{};
+
+    bool merge(const Copies &other) {
+        bool changed=false;
+        for (unsigned i=0;i<regs.size();++i) {
+            const auto a=regs[i],b=other.regs[i];
+            regs[i]=(a&slot)==(b&slot) ? a|b : 0;
+            changed|=a!=regs[i];
+        }
+        return changed;
+    }
+    unsigned candidates(bool sysv) const {
+        unsigned mask=0;
+        for (unsigned i=0;i<regs.size();++i)
+            if (regs[i] && nonvolatile_gpr(static_cast<Reg>(ZYDIS_REGISTER_RAX+i),sysv)) mask|=1u<<i;
+        return mask;
+    }
+    void cross_call(unsigned preserved) {
+        for (unsigned i=0;i<regs.size();++i)
+            regs[i]=regs[i] && (preserved&(1u<<i)) ? regs[i]|saved : 0;
+    }
+    void step(const Image &image,U32 ip,const FunctionOp &op) {
+        const auto &ins=op.ins;
+        if (register_copy(op)) {
+            auto source=regs[full(op.ops[1].reg.value)-ZYDIS_REGISTER_RAX];
+            if (source && op.ops[0].size==32) source|=narrow;
+            regs[full(op.ops[0].reg.value)-ZYDIS_REGISTER_RAX]=source;
+            return;
+        }
+        if (ins.meta.category==ZYDIS_CATEGORY_INTERRUPT || ins.meta.category==ZYDIS_CATEGORY_SYSCALL ||
+            ins.meta.category==ZYDIS_CATEGORY_SYSTEM || ins.mnemonic==ZYDIS_MNEMONIC_XBEGIN) {
+            regs={};
+            return;
+        }
+        // The function cache omits hidden operands. Account for MUL, CDQ,
+        // string instructions, and conditional or partial register writes.
+        const auto *args=op.ops;
+        ZydisDecodedOperand all[ZYDIS_MAX_OPERAND_COUNT];
+        if (ins.operand_count>ins.operand_count_visible) {
+            const auto src=image.at(ip,true);
+            ZydisDecodedInstruction decoded;
+            if (!ZYAN_SUCCESS(ZydisDecoderDecodeFull(&intel_decoder().decoder,src.data(),src.size(),&decoded,all)) ||
+                decoded.length!=ins.length || decoded.operand_count!=ins.operand_count) {
+                regs={};
+                return;
+            }
+            args=all;
+        }
+        for (unsigned i=0;i<ins.operand_count;++i) {
+            const auto &v=args[i];
+            if (v.type==ZYDIS_OPERAND_TYPE_REGISTER && (v.actions&ZYDIS_OPERAND_ACTION_MASK_WRITE) &&
+                bit(v.reg.value)) regs[full(v.reg.value)-ZYDIS_REGISTER_RAX]=0;
+        }
+    }
+};
+
+// Track copies only for already grouped, untyped register snapshots. A
+// changed join must be propagated again, including through loop back edges.
+// Do not publish provisional states if the small local budget is exhausted.
+void entry_copies(const Image &image,const FunctionCode &code,FunctionBody &body,U32 entry,U32 last) {
+    if (code.ops.empty() || code.ops.size()>384 || !code.partial.empty() ||
+        code.ops.begin()->first!=entry || !code.jumps.empty() || !code.switches.empty()) return;
+    // A local CALL can enter the setup again with other registers, even
+    // when it follows the last snapshot and there is no backward jump.
+    for (const auto &[ip,op]:code.ops)
+        if (op.ins.meta.category==ZYDIS_CATEGORY_CALL && op.direct &&
+            *op.direct>=entry && code.ops.contains(*op.direct)) return;
+    const auto args=slots(image);
+    Copies start;
+    for (unsigned i=0;i<args.size();++i) start.regs[args[i]-ZYDIS_REGISTER_RAX]=i+1;
+    struct Call { Copies before; unsigned preserved=0; };
+    using Iter=decltype(code.ops)::const_iterator;
+    std::vector<std::pair<Iter,Copies>> work{{code.ops.begin(),start}};
+    std::map<U32,Copies> joins;
+    std::map<U32,Call> calls;
+    unsigned probes=16,budget=768;
+    while (!work.empty()) {
+        auto [it,state]=work.back();
+        work.pop_back();
+        for (;;) {
+            if (!budget) return;
+            --budget;
+            const auto &[ip,op]=*it;
+            const auto &ins=op.ins;
+            if (op.incoming) {
+                auto [join,first]=joins.emplace(ip,state);
+                if (!first && !join->second.merge(state)) break;
+                state=join->second;
+            }
+            const auto kind=ins.meta.category;
+            if (kind==ZYDIS_CATEGORY_CALL) {
+                auto [call,first]=calls.try_emplace(ip,Call{state});
+                if (!first) call->second.before.merge(state);
+                if (op.no_return || (!code.back_edge && ip>=last)) break;
+                if (first) {
+                    const auto live=state.candidates(image.sysv_abi());
+                    call->second.preserved=preserved_call_registers(image,ip,op,live,probes);
+                }
+                state.cross_call(call->second.preserved);
+            } else {
+                if (op.no_return || terminal_instruction(ins,image.pe.subsystem)) break;
+                state.step(image,ip,op);
+                if (kind==ZYDIS_CATEGORY_COND_BR || kind==ZYDIS_CATEGORY_UNCOND_BR) {
+                    if (!op.direct) return;
+                    if (op.destination) {
+                        if (!op.destination->incoming) return;
+                        work.emplace_back(code.ops.find(*op.direct),state);
+                    }
+                    if (kind==ZYDIS_CATEGORY_UNCOND_BR) break;
+                }
+            }
+            if (++it==code.ops.end() || std::uint64_t(ip)+ins.length!=it->first) break;
+        }
+    }
+    for (auto &row:body.rows) {
+        if (row.kind!=BodyRowKind::CallSetup) continue;
+        auto setup=code.ops.find(row.rva);
+        const auto call=calls.find(std::next(setup,row.count)->first);
+        if (call==calls.end()) continue;
+        for (unsigned i=0;i<row.count;++i,++setup) {
+            const auto &op=setup->second;
+            if (!register_copy(op) || op.names || op.ops[0].reg.value==op.ops[1].reg.value) continue;
+            const auto copy=call->second.before.regs[full(op.ops[0].reg.value)-ZYDIS_REGISTER_RAX];
+            const auto index=copy&Copies::slot;
+            if (!index || ((copy&Copies::narrow) && op.ops[0].size==64) ||
+                args[index-1]==full(op.ops[1].reg.value)) continue;
+            row.entry_inputs|=index<<(3*i);
+            if (copy&Copies::saved) row.saved_input=true;
+        }
+    }
 }
 
 struct Signature {
@@ -225,6 +371,33 @@ struct KnownCalls {
         site.result_bits=static_cast<std::uint8_t>(sig.result_bits);
     }
 };
+
+// Short, terminated read-only bytes can explain an address load. Keep
+// its original address and avoid inferring the pointed-to type. Choose the
+// first occurrence once for the whole function, independently of paging.
+struct Previews {
+    std::array<U32,8> used{};
+    unsigned count=0,probes=16;
+    void select(const Image &image,std::span<const BodyRow> assigned,BodyRow &row) {
+        for (unsigned i=0;i<assigned.size() && count<used.size() && probes;++i) {
+            const auto &op=*assigned[i].op;
+            if (op.ins.mnemonic!=ZYDIS_MNEMONIC_LEA || op.ops[0].size!=64 ||
+                op.ins.address_width!=64 || op.ops[1].type!=ZYDIS_OPERAND_TYPE_MEMORY ||
+                op.ops[1].mem.base!=ZYDIS_REGISTER_RIP) continue;
+            --probes;
+            const auto addr=xref::static_address(image,assigned[i].rva,op.ins,op.ops[1]);
+            if (!addr || std::find(used.begin(),used.begin()+count,*addr)!=used.begin()+count) continue;
+            const auto literal=image.literal(*addr);
+            if (literal.empty() || literal.size()>18 ||
+                std::none_of(literal.begin(),literal.end(),[](unsigned char c) {
+                    return (c>='a' && c<='z') || (c>='A' && c<='Z') || (c>='0' && c<='9') || c>=128;
+                })) continue;
+            used[count++]=*addr;
+            row.preview_input=i+1;
+            break;
+        }
+    }
+};
 } // namespace
 
 void fold_call_sites(const Image &image,FunctionCode &code,FunctionBody &body,U32 entry) {
@@ -236,6 +409,9 @@ void fold_call_sites(const Image &image,FunctionCode &code,FunctionBody &body,U3
     const bool scalar=code.automatic_types && code.automatic_types->return_width(entry) &&
                        (image.sysv_abi() || !image.vectorcall_entry(entry));
     KnownCalls known{image,code,scalar,{}};
+    const bool untyped=!image.project && !code.automatic_types;
+    U32 last_copy=0;
+    Previews previews;
     auto &rows=body.rows;
     std::size_t out=0;
     body.has_short_assembly=false;
@@ -245,7 +421,14 @@ void fold_call_sites(const Image &image,FunctionCode &code,FunctionBody &body,U3
             row.op->ins.mnemonic==ZYDIS_MNEMONIC_CALL && out) {
             const auto prior=std::span(rows).first(out);
             if (const auto count=setup(image,prior,row,possible)) {
-                known.bind(prior.last(count),row);
+                const auto assigned=prior.last(count);
+                row.entry_inputs=0;
+                if (untyped) {
+                    previews.select(image,assigned,row);
+                    if (std::any_of(assigned.begin(),assigned.end(),[](const auto &r) {
+                        return register_copy(*r.op);
+                    })) last_copy=std::max(last_copy,row.rva);
+                } else known.bind(assigned,row);
                 out-=count;
                 row.rva=rows[out].rva;
                 row.kind=BodyRowKind::CallSetup;
@@ -257,6 +440,7 @@ void fold_call_sites(const Image &image,FunctionCode &code,FunctionBody &body,U3
         ++out;
     }
     rows.resize(out);
+    if (last_copy) entry_copies(image,code,body,entry,last_copy);
 }
 
 std::string render_call_site(const Image &image,const FunctionCode &code,const BodyRow &row,
@@ -268,10 +452,20 @@ std::string render_call_site(const Image &image,const FunctionCode &code,const B
     std::array<std::string,6> values;
     for (unsigned i=0;i<row.count;++i,++begin) {
         const auto &[at,op]=*begin;
+        if (const auto origin=(row.entry_inputs>>(3*i))&Copies::slot) {
+            auto source=slots(image)[origin-1];
+            if (op.ops[0].size==32) source=ZydisRegisterEncode(ZYDIS_REGCLASS_GPR32,ZydisRegisterGetId(source));
+            values[i]=std::string(ZydisRegisterGetString(op.ops[0].reg.value))+
+                      (compact ? "=entry." : " = entry.")+ZydisRegisterGetString(source);
+            continue;
+        }
         const bool omit=known!=code.known_calls.end() && (known->second.omit&bit(op.ops[0].reg.value));
         const bool brief=compact && !omit;
         auto input=statement(image,at,op,brief,false);
         if (!brief) input.pop_back();
+        if (row.preview_input==i+1)
+            if (const auto addr=xref::static_address(image,at,op.ins,op.ops[1]))
+                input+=" /* "+image.literal(*addr)+" */";
         auto index=i;
         if (known!=code.known_calls.end()) {
             const auto reg=full(op.ops[0].reg.value);

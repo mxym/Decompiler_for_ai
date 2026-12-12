@@ -274,6 +274,15 @@ std::string value(const Image &image, std::uint32_t ip, const FunctionOp &op, co
     }
     if (v.type == ZYDIS_OPERAND_TYPE_MEMORY) {
         if (op.names && !op.names->field.empty() && base_value.empty()) return op.names->field;
+        if (op.names && base_value.empty() && v.mem.base==ZYDIS_REGISTER_RSP) {
+            for (unsigned i=0;i<op.names->inputs.size();++i) {
+                const auto &name=op.names->inputs[i];
+                if (&v==&op.ops[i] && !name.empty()) {
+                    if (v.size==implied_width) return name;
+                    return "mem"+std::to_string(v.size)+"[&"+name+"]";
+                }
+            }
+        }
         const auto addr = location(image, ip, op, v, true, base_value);
         if (!addr.empty()) {
             if (v.size == implied_width)
@@ -1256,6 +1265,8 @@ int range_operand(const BodyRow &row) {
     const auto &op = *row.op;
     const int index = op.ops[0].type == ZYDIS_OPERAND_TYPE_MEMORY ? 0 : 1;
     const auto &mem = op.ops[index], &other = op.ops[1 - index];
+    // A compact interval cannot describe separate named local variables.
+    if (op.names && !op.names->inputs[index].empty()) return -1;
     if (mem.type!=ZYDIS_OPERAND_TYPE_MEMORY || mem.mem.type!=ZYDIS_MEMOP_TYPE_MEM ||
         mem.mem.base<ZYDIS_REGISTER_RAX || mem.mem.base>ZYDIS_REGISTER_R15 ||
         mem.mem.index!=ZYDIS_REGISTER_NONE || (mem.mem.segment!=ZYDIS_REGISTER_SS && mem.mem.segment!=ZYDIS_REGISTER_DS) ||
@@ -1880,8 +1891,13 @@ NativeAnswer body_page(const Image &image, const FunctionCode &code, FunctionBod
         return answer;
     const auto *notes=comments(image);
     auto &line = answer.lines.emplace_back(NativeLine{row_at(first).rva, {}});
+    bool saved_input=false;
     for (auto i = first; i < end; ++i) {
         auto &row = row_at(i);
+        if (row.saved_input && !saved_input) {
+            answer.scope+=image.sysv_abi() ? "; assumes SysV callee-save" : "; assumes Win64 callee-save";
+            saved_input=true;
+        }
         if (i != first)
             line.text += '\n';
         if (row.indented)

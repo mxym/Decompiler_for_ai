@@ -135,10 +135,16 @@ struct BodyRow {
     bool compact : 1 = false;
     bool repeated_call : 1 = false;
     bool compact_label : 1 = false;
+    bool saved_input : 1 = false;
+    std::uint8_t preview_input : 3 = 0;
     std::uint8_t indented = 0;
     RegionForm region = RegionForm::None;
     std::uint8_t result_bits = 0;
-    std::uint32_t first_case = 0;
+    union {
+        std::uint32_t first_case = 0;
+        // CallSetup only. One-based entry register per move (three bits).
+        std::uint32_t entry_inputs;
+    };
     const FunctionOp *op;
     std::string text;
 };
