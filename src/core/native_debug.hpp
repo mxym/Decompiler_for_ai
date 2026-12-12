@@ -1,6 +1,7 @@
 #pragma once
 #include <cstdint>
 #include <memory>
+#include <map>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -55,10 +56,33 @@ public:
         // cannot establish identity. Never fall back to the short name.
         std::optional<std::string> linkage;
     };
+    // Optional locations are requested only for the function being read.
+    // Register names reference static tables. Type keys are per function.
+    struct Locals {
+        struct Field {
+            std::string name;
+            std::uint32_t offset,bytes,count;
+        };
+        struct Slot {
+            std::string name;
+            std::uint32_t begin,end,offset,bytes;
+            std::vector<Field> fields;
+        };
+        struct Register {
+            std::string_view reg;
+            std::string name;
+            std::uint32_t begin,end,type;
+        };
+        std::uint32_t frame=0,saved=0;
+        std::vector<Slot> slots;
+        std::vector<Register> registers;
+        std::map<std::uint32_t,std::vector<Field>> pointees;
+    };
     explicit DebugTypes(const Image &image);
     bool available() const {return state!=nullptr;}
     ~DebugTypes();
-    std::optional<Function> lookup(const Image &image,std::uint32_t entry,ReturnHint *hint=nullptr);
+    std::optional<Function> lookup(const Image &image,std::uint32_t entry,ReturnHint *hint=nullptr,
+                                   Locals *locals=nullptr);
     std::string alternatives(std::uint64_t id,unsigned within,unsigned bits) const;
     struct Choices {
         std::string names;

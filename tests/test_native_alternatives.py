@@ -285,6 +285,33 @@ def check_detached(exe, root):
     assert "goto L1008" in annotated and annotated.count("// supplement") == 1, annotated
 
 
+def check_detached_exits(exe, root):
+    from test_native_callsite import run, text
+
+    # The detached alternative can exit directly, or write a second
+    # item and then resume the main path. Neither store may be duplicated.
+    rows = ("85 c9 74 06 89 01 89 51 04 c3 45 85 c0 74 fa 89 02 eb f3",
+            "85 c9 74 06 89 01 89 51 04 c3 45 85 c0 74 04 89 02 eb f3 89 0a c3",
+            "85 c9 74 06 89 01 89 51 04 c3 45 85 c0 74 04 89 02 eb f3 89 0a eb f8")
+    image, ips=program([bytes.fromhex(s) for s in rows])
+    path=root/"alternatives.dll"
+    path.write_bytes(image)
+    results=run(exe,path,[f"explain {ip:x} 32" for ip in ips] +
+                ["decompile 1000 32", "explain 1000 1"] + ["next"]*7 + ["explain 1000 32"])
+    first, child, shared, physical = map(text,results[:4])
+    assert "} else {\n if (!r8d) goto L1009\n [rdx]=eax\n}" in first, first
+    assert first.count("[rcx]=eax")==first.count("[rcx+4]=edx")==1, first
+    assert "goto L100a" in physical and "goto L1006" in physical, physical
+    assert "\n".join(map(text,results[4:-1])) == first == text(results[-1])
+    assert [r["lines"][0]["rva"]-0x1000 for r in results[4:-1]]==[0,4,10,10,15,17,6,9]
+    assert child.count("[rdx]=eax")==child.count("[rdx]=ecx")==1, child
+    # The existing local if can already express the inner branch. The
+    # alternative at +19 must remain reachable, with both paths intact.
+    assert f"if (r8d) {{\n [rdx]=eax\n goto L{ips[1]+6:x}\n}}\n[rdx]=ecx\nret" in child, child
+    assert f"if (!r8d) {{\n [rdx]=ecx\n}}\n[rdx]=eax\ngoto L{ips[2]+6:x}" in shared, shared
+    assert shared.count("[rdx]=eax")==shared.count("[rdx]=ecx")==1, shared
+
+
 def check_shared_closes(exe, root):
     # The first two guards have the same continuation. The third one
     # bypasses only the penultimate store.
@@ -327,6 +354,7 @@ if __name__ == "__main__":
         check_regions(Path(sys.argv[1]).resolve(), Path(folder))
         check_shared_closes(Path(sys.argv[1]).resolve(), Path(folder))
         check_detached(Path(sys.argv[1]).resolve(), Path(folder))
+        check_detached_exits(Path(sys.argv[1]).resolve(), Path(folder))
         check_status_reads(Path(sys.argv[1]).resolve(), Path(folder))
         check_float_pairs(Path(sys.argv[1]).resolve(), Path(folder))
         check_compact_label(Path(sys.argv[1]).resolve(), Path(folder))

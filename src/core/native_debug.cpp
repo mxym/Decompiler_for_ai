@@ -818,7 +818,8 @@ struct Builder {
         return !slot.invalid && slot.tag==Pointer && (!slot.size || slot.size==8) &&
                unit.get(slot.type).tag==Callable;
     }
-    bool members(const Record &record,const Die &die,U32 base,unsigned depth,const std::string &prefix) {
+    bool members(const Record &record,const Die &die,U32 base,unsigned depth,const std::string &prefix,
+                 std::vector<DebugTypes::Locals::Field> *fields=nullptr) {
         if (die.declaration || die.tag==Union) return false; // opaque pointer, no layout to apply
         for (unsigned i=0;i<depth;++i) require(enclosing[i]!=die.offset);
         enclosing[depth]=die.offset;
@@ -837,7 +838,7 @@ struct Builder {
                 const auto &parent=unit.get(child.type);
                 require((parent.tag==Class || parent.tag==Structure) && !parent.invalid &&
                         !parent.declaration && parent.size && parent.size<=die.size);
-                const bool used=members(record,parent,base,depth+1,prefix);
+                const bool used=members(record,parent,base,depth+1,prefix,fields);
                 inherited=result.members.size();
                 if (used || parent.size!=1) end_bit=8ull*parent.size;
                 return;
@@ -889,20 +890,23 @@ struct Builder {
             const auto path=prefix+std::string(name);
             if (value.embedded) {
                 if (depth+1<enclosing.size())
-                    members(record,unit.get(value.embedded),base+child.location,depth+1,path+".");
+                    members(record,unit.get(value.embedded),base+child.location,depth+1,path+".",fields);
                 return;
             }
             for (auto it=result.members.rbegin();it!=result.members.rend() && it->record==record.name;++it)
                 require(it->field.name!=path);
-            if (!value.spelling.empty())
+            if (!value.spelling.empty()) {
                 result.members.push_back({record.name,base+child.location,{value.spelling,path},record.bytes,
                                           value.array_count,value.union_id});
+                if (fields && !value.union_id)
+                    fields->push_back({path,base+child.location,value.bytes,value.array_count});
+            }
         });
         return end_bit!=0;
     }
+    static constexpr std::array<const char *,16> regs{
+        "rax","rdx","rcx","rbx","rsi","rdi","rbp","rsp","r8","r9","r10","r11","r12","r13","r14","r15"};
     void aliases(const Unit::Function &fn,bool sysv) {
-        static constexpr std::array<const char *,16> regs{
-            "rax","rdx","rcx","rbx","rsi","rdi","rbp","rsp","r8","r9","r10","r11","r12","r13","r14","r15"};
         const auto slots=argument_registers(sysv);
         const auto &function=unit.dies[fn.index];
         Locations reader{unit,fn};
@@ -966,6 +970,61 @@ struct Builder {
                 result.aliases.push_back({std::string(name),value.spelling,argument,begin,end,regs[match.reg]});
             }
         });
+    }
+    // Only direct children have the function's scope. A parameter or an
+    // unnamed variable in the same register blocks a local substitution.
+    DebugTypes::Locals local_pointers(const Unit::Function &fn,const DebugTypes::Function &prototype) const {
+        DebugTypes::Locals out;
+        if (fn.size>UINT32_MAX-prototype.entry) return out;
+        Locations reader{unit,fn};
+        U32 count=0;
+        unit.children(unit.dies[fn.index],[&](const Die &d) {
+            if ((d.tag!=Local && d.tag!=Parameter) || d.declaration || !d.storage_form) return;
+            require(++count<=128);
+            const auto live=reader.ranges(d);
+            if (live.empty()) return;
+            U32 type_id=0;
+            std::string label;
+            if (d.tag==Local && !d.invalid && !d.artificial) {
+                const auto &source=origin(d);
+                const auto name=unit.name(d.name.form ? d : source);
+                if (!source.artificial && identifier(name) &&
+                    std::none_of(prototype.parameters.begin(),prototype.parameters.end(),
+                                 [&](const auto &p){return p.name==name;})) {
+                    label=name;
+                    type_id=d.type ? d.type : source.type;
+                }
+            }
+            for (auto r:live) {
+                if (r.reg==6) continue; // never replace a frame pointer
+                require(out.registers.size()<512);
+                const auto first=prototype.entry+static_cast<U32>(r.begin-fn.start);
+                const auto last=prototype.entry+static_cast<U32>(r.end-fn.start);
+                out.registers.push_back({regs[r.reg],label,first,last,type_id});
+            }
+        });
+
+        // Each local gets an independent layout so a conflicting short
+        // name or an unsupported record cannot affect the prototype.
+        std::size_t remaining=2048;
+        for (const auto &range:out.registers) {
+            if (!range.type || !remaining || out.pointees.size()>=64) continue;
+            auto [it,fresh]=out.pointees.try_emplace(range.type);
+            if (!fresh) continue;
+            auto &fields=it->second;
+            try {
+                Builder probe{unit,{},{}};
+                const auto t=probe.type(range.type);
+                if (probe.records.size()!=1 || t.spelling!=probe.records[0].name+"*") continue;
+                const auto record=probe.records[0];
+                probe.members(record,unit.get(record.offset),0,0,{},&fields);
+                if (fields.size()>remaining) fields.clear();
+                remaining-=fields.size();
+            } catch (const Unavailable &) { fields.clear(); }
+        }
+        if (std::none_of(out.pointees.begin(),out.pointees.end(),[](const auto &r){return !r.second.empty();}))
+            return {};
+        return out;
     }
     DebugTypes::Function build(const Unit::Function &fn,U32 entry,bool sysv) {
         const auto &function=unit.dies[fn.index];
@@ -1399,8 +1458,10 @@ std::string DebugTypes::ReturnHint::description() const {
         default: return {};
     }
 }
-std::optional<DebugTypes::Function> DebugTypes::lookup(const Image &image,std::uint32_t entry,ReturnHint *hint) {
+std::optional<DebugTypes::Function> DebugTypes::lookup(const Image &image,std::uint32_t entry,ReturnHint *hint,
+                                                        Locals *locals) {
     if (hint) *hint={};
+    if (locals) *locals={};
     if (!state) return {};
     const auto code=image.at(entry,true);
     if (code.empty() || image.pe.image_base>UINT64_MAX-entry) return {};
@@ -1427,6 +1488,10 @@ std::optional<DebugTypes::Function> DebugTypes::lookup(const Image &image,std::u
         Builder builder{*selected,{},{}};
         try {
             auto result=builder.build(*function,entry,image.sysv_abi());
+            if (locals) {
+                try { *locals=builder.local_pointers(*function,result); }
+                catch (const Unavailable &) {} // optional variable locations
+            }
             // Store both the CU start and the relative DIE. A nested lookup
             // may have switched or evicted the owning unit before fields().
             const U64 base=selected->data.data()-state->sections.info.data();

@@ -237,7 +237,8 @@ U32 dynamic_count(Bytes hash,bool gnu,NativeSymbols *table) {
 // ELF64 version-need layout, with an explicit dependency on this provider.
 struct RuntimeVersions {
     enum Provider { Unknown, Libc, Libgcc, Libstdcpp, ProviderCount };
-    enum Version : std::uint8_t { Absent, Other, V225, V24, V224, Gcc30, Cxx13 };
+    enum Version : std::uint8_t { Absent, Other, V225, V24, V224, Gcc30, Cxx13, Std34 };
+    enum Binding { None, Exit, Unwind, BeginCatch };
     std::array<Version,512> version{};
     Bytes indices;
 
@@ -301,6 +302,7 @@ struct RuntimeVersions {
                     if (name=="GLIBC_2.24") version[id]=V224;
                 } else if (library==Libgcc && name=="GCC_3.0") version[id]=Gcc30;
                 else if (library==Libstdcpp && name=="CXXABI_1.3") version[id]=Cxx13;
+                else if (library==Libstdcpp && name=="GLIBCXX_3.4") version[id]=Std34;
                 supported|=version[id]!=Other;
             }
             records=records.subspan(bytes);
@@ -310,40 +312,50 @@ struct RuntimeVersions {
 
     // ELF uses this proof only at the end of an independently sized
     // function. A throwing call does not make its wrapper non-returning.
-    bool terminal(Bytes strings,Bytes symbols,U32 index) const {
-        if (!index || index>=symbols.size()/24) return false;
+    Binding binding(Bytes strings,Bytes symbols,U32 index) const {
+        if (!index || index>=symbols.size()/24) return None;
         const auto sym=symbols.subspan(24*index,24);
         // STB_GLOBAL / STT_FUNC, STV_DEFAULT, SHN_UNDEF. No local body,
         // weak reference, IFUNC, hidden version or alternate definition.
-        if (sym[4]!=0x12 || sym[5] || field<U16>(sym,6) || field<U64>(sym,8) || field<U64>(sym,16)) return false;
+        if (sym[4]!=0x12 || sym[5] || field<U16>(sym,6) || field<U64>(sym,8) || field<U64>(sym,16)) return None;
         const auto id=field<U16>(indices,2*index);
-        if (id>=version.size() || version[id]<=Other) return false;
+        if (id>=version.size() || version[id]<=Other) return None;
         const auto name=string_at(strings,field<U32>(sym,0));
-        if (version[id]==Gcc30) return name=="_Unwind_Resume";
-        if (version[id]==Cxx13) return name=="__cxa_throw" || name=="__cxa_rethrow";
-        if (version[id]==V24) return name=="__stack_chk_fail";
-        if (version[id]==V224) return name=="quick_exit";
-        return name=="abort" || name=="exit" || name=="_exit" ||
-               name=="__assert_fail" || name=="__assert_perror_fail";
+        switch (version[id]) {
+        case Gcc30: return name=="_Unwind_Resume" ? Unwind : None;
+        case Cxx13:
+            if (name=="__cxa_begin_catch") return BeginCatch;
+            return name=="__cxa_throw" || name=="__cxa_rethrow" ? Unwind : None;
+        case Std34: return name=="_ZSt9terminatev" ? Exit : None;
+        case V24: return name=="__stack_chk_fail" ? Exit : None;
+        case V224: return name=="quick_exit" ? Exit : None;
+        case V225:
+            return name=="abort" || name=="exit" || name=="_exit" ||
+                   name=="__assert_fail" || name=="__assert_perror_fail" ? Exit : None;
+        default: return None;
+        }
     }
 };
 
 void terminal_slots(const Image &image,Bytes tags,Bytes strings,Bytes symbols,Bytes data,Bytes jumps,
-                    std::vector<U32> &out) {
+                    NoReturnImports &out) {
     if (data.size()%24 || jumps.size()%24 || data.size()/24+jumps.size()/24>262144) return;
     RuntimeVersions versions;
     if (!versions.read(image,tags,strings,static_cast<U32>(symbols.size()/24))) return;
-    std::vector<U32> candidates;
+    using Candidate=std::pair<U32,RuntimeVersions::Binding>;
+    std::vector<Candidate> candidates;
     for (bool plt:{false,true}) for (auto rows=plt ? jumps : data;!rows.empty();rows=rows.subspan(24)) {
         const auto type=field<U32>(rows,8),index=field<U32>(rows,12);
-        if (type!=(plt ? 7u : 6u) || field<U64>(rows,16) || !versions.terminal(strings,symbols,index)) continue;
+        if (type!=(plt ? 7u : 6u) || field<U64>(rows,16)) continue;
+        const auto binding=versions.binding(strings,symbols,index);
+        if (binding==RuntimeVersions::None) continue;
         const auto slot=image.from_va(field<U64>(rows,0));
         if (!slot || (*slot&7) || image.at(*slot).size()<8) continue;
         const auto it=std::upper_bound(image.pe.sections.begin(),image.pe.sections.end(),*slot,
                                       [](U32 addr,const auto &s){return addr<s.rva;});
         if (it==image.pe.sections.begin() || (std::prev(it)->characteristics&0xe0000000u)!=0xc0000000u) continue;
         if (candidates.size()>=32) return;
-        candidates.push_back(*slot);
+        candidates.emplace_back(*slot,binding);
     }
     // A second relocation may change what the same slot denotes.
     if (candidates.empty()) return;
@@ -352,17 +364,27 @@ void terminal_slots(const Image &image,Bytes tags,Bytes strings,Bytes symbols,By
     for (auto rows:{data,jumps}) for (;!rows.empty();rows=rows.subspan(24)) {
         const auto slot=image.from_va(field<U64>(rows,0));
         if (!slot) continue;
-        const auto it=std::lower_bound(candidates.begin(),candidates.end(),*slot>7 ? *slot-7 : 0u);
-        if (it==candidates.end() || U64(*it)>=U64(*slot)+8) continue;
-        if (*it!=*slot) return;
+        const auto it=std::lower_bound(candidates.begin(),candidates.end(),*slot>7 ? *slot-7 : 0u,
+                                       [](const Candidate &c,U32 value) { return c.first<value; });
+        if (it==candidates.end() || U64(it->first)>=U64(*slot)+8) continue;
+        if (it->first!=*slot) return;
         ++hits[it-candidates.begin()];
     }
-    for (unsigned i=0;i<candidates.size();++i) if (hits[i]==1) out.push_back(candidates[i]);
+    unsigned catches=0;
+    for (unsigned i=0;i<candidates.size();++i) {
+        const auto [slot,kind]=candidates[i];
+        if (kind==RuntimeVersions::BeginCatch) ++catches;
+        if (hits[i]!=1) continue;
+        if (kind==RuntimeVersions::BeginCatch) out.begin_catch=slot;
+        else if (kind==RuntimeVersions::Unwind) out.unwinds.push_back(slot);
+        else out.exits.push_back(slot);
+    }
+    if (catches!=1) out.begin_catch.reset();
 }
 
 // With section headers removed, require a terminated, mapped PT_DYNAMIC
 // and a hash-backed symbol count. Never guess the table end from a gap.
-void dynamic_symbols(const Image &image,NativeSymbols &table,std::vector<U32> *exits=nullptr) {
+void dynamic_symbols(const Image &image,NativeSymbols &table,NoReturnImports *exits=nullptr) {
     const auto file=image.bytes;
     const auto ph=slice(file,field<U64>(file,32),U64(field<U16>(file,56))*56);
     const auto mapped=[&](U64 va) {
@@ -443,7 +465,7 @@ void read_symbols(const Image &image,NativeSymbols &table) {
 }
 } // namespace
 
-void elf_exit_slots(const Image &image,std::vector<U32> &out) {
+void elf_exit_slots(const Image &image,NoReturnImports &out) {
     dynamic_symbols(image,*image.symbols,&out);
 }
 

@@ -412,7 +412,7 @@ def array_record(*, legacy=False, count=4, offset=4, width=2, issue=None):
     return image
 
 
-def cast_record(kind, issue=None):
+def cast_record(kind, issue=None, local=False):
     # Detail *line = (Detail *)order. Only the load at +4..+8 is covered
     # by the intersection of the two variables' live register intervals.
     win = kind == "legacy"
@@ -420,9 +420,10 @@ def cast_record(kind, issue=None):
     va, reg = (0x140001020, 0x52) if win else (0x401020, 0x55)
     begin = 5 if issue == "late" else 4
     end = 7 if issue == "short" else 8
-    expression = bytes([0x54 if issue == "other_reg" else reg])
+    location_reg = 0x50 if local else reg
+    expression = bytes([0x54 if issue == "other_reg" else location_reg])
     if issue == "entry_value":
-        expression = bytes([0xa3, 1, reg, 0x9f])
+        expression = bytes([0xa3, 1, location_reg, 0x9f])
     if win:
         records = struct.pack("<QQH", begin, end, len(expression)) + expression + bytes(16)
         location = u32(0)
@@ -463,7 +464,8 @@ def cast_record(kind, issue=None):
     info += b"\x06" + u32(detail)
     info += b"\x07add_tax\0" + u32(scalar) + struct.pack("<QI", va, 9)
     info += b"\x08order\0" + u32(order_ptr) + bytes([1, 0x54 if issue == "abi" else reg])
-    info += b"\x09line\0" + u32(detail_ptr) + location
+    spelling = b"order" if issue == "collision" else b"line"
+    info += b"\x09" + spelling + b"\0" + u32(scalar if issue == "scalar" else detail_ptr) + location
     if issue == "ambiguous":
         info += b"\x09item\0" + u32(detail_ptr) + location
     info += b"\0\0"
@@ -472,7 +474,12 @@ def cast_record(kind, issue=None):
                 ".debug_loc" if win else ".debug_loclists": records}
     data = with_pe(sections) if win else with_elf(sections)
     start = 0x420 if win else 0x220
-    data[start:start+9] = bytes.fromhex("f3 0f 1e fa 0f b7") + bytes([0x41 if win else 0x47, 6, 0xc3])
+    if local:
+        # Load the local pointer into RAX independently of the parameter.
+        head = bytes([0x48, 0x8b, 0x01 if win else 0x07, 0x90])
+        data[start:start+9] = head + bytes.fromhex("66 ff 40 06 c3")
+    else:
+        data[start:start+9] = bytes.fromhex("f3 0f 1e fa 0f b7") + bytes([0x41 if win else 0x47, 6, 0xc3])
     return data
 
 
@@ -756,6 +763,17 @@ def check(exe, root):
             answer = query(cast_record(kind, issue))
             assert "DWARF u16 add_tax(Order* order)" in answer["scope"], (kind, issue, answer)
             assert "->tax" not in str(answer) and "Detail" not in str(answer), (kind, issue, answer)
+
+        local = cast_record(kind, local=True)
+        for mode in ("explain", "decompile"):
+            answer = query(local, f"--{mode}=1020")
+            assert "mem16[&line->tax]++" in str(answer["lines"]), answer
+        asm = query(local, "--function-asm=1020")
+        assert "line->" not in str(asm) and "rax" in str(asm), asm
+        for issue in ("short", "late", "entry_value", "truncated", "other_reg", "ambiguous", "collision", "scalar"):
+            answer = query(cast_record(kind, issue, local=True))
+            assert "DWARF u16 add_tax(Order* order)" in answer["scope"], (kind, issue, answer)
+            assert "->tax" not in str(answer), (kind, issue, answer)
     for case in (None, "abstract", "origin_only", "nonempty", "inherited", "vptr", "clang_vptr"):
         answer = query(method(case))
         assert "DWARF u32 compare(Invoice* this, Invoice& rhs)" in answer["scope"], answer

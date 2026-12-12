@@ -522,7 +522,7 @@ bool register_name(std::string_view name) {
 
 // A scalar occupies one complete slot. Nested members and fixed arrays
 // use offsets within that same slot, never a guessed enclosing type.
-using Locals=PdbTypes::Locals;
+using Locals=DebugTypes::Locals;
 std::string local_access(const std::string &base,const std::vector<Locals::Field> &fields,
                          U32 within,U32 bytes,bool indirect) {
     if (register_name(base)) return {};
@@ -555,7 +555,7 @@ bool local_operation(ZydisMnemonic m) {
 // The debugger location is evidence for this instruction only. Do not
 // propagate it to copies, guess the contents of a gap, or rename a
 // register itself. An existing argument or project field takes priority.
-void bind_pdb_registers(const Locals &locals,FunctionCode &code) {
+void bind_local_registers(const Locals &locals,FunctionCode &code) {
     for (const auto &v:locals.registers) {
         if (v.name.empty()) continue;
         const auto fields=locals.pointees.find(v.type);
@@ -692,10 +692,8 @@ void bind_pdb_locals(const Image &image,const PdbTypes::Locals &locals,FunctionC
 // eight-byte argument slots in both supported ABIs. Name intact reads
 // while the entry RSP is known, before grouping any copies or conditions.
 void bind_stack_inputs(const Image &image,const Project &types,FunctionCode &code) {
-    if (types.from_pdb()) {
-        bind_pdb_registers(types.stack_locals(),code);
-        bind_pdb_locals(image,types.stack_locals(),code);
-    }
+    bind_local_registers(types.local_variables(),code);
+    if (types.from_pdb()) bind_pdb_locals(image,types.local_variables(),code);
     const bool sysv=image.sysv_abi();
     const unsigned regs=sysv ? 6 : 4;
     const auto start=code.ops.begin()->first;

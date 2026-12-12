@@ -108,23 +108,102 @@ NoReturnCalls::Stop NoReturnCalls::classify(std::int64_t slot) const {
     return Stop::None;
 }
 
-NoReturnCalls::Stop NoReturnCalls::through_slot(std::uint32_t ip, bool jump) const {
+std::int64_t NoReturnCalls::transfer_slot(std::uint32_t ip, bool jump) const {
     const auto bytes=code_at(ip);
     const auto transfer=xref::near_transfer(bytes);
     if (transfer.length) {
-        if (transfer.reg>=0 || transfer.call==jump) return Stop::None;
-        const auto slot=std::int64_t(ip)+transfer.length+xref::detail::signed32(bytes.data()+transfer.length-4);
-        return classify(slot);
+        if (transfer.reg>=0 || transfer.call==jump) return -1;
+        return std::int64_t(ip)+transfer.length+xref::detail::signed32(bytes.data()+transfer.length-4);
     }
     ZydisDecodedInstruction ins;
     ZydisDecodedOperand ops[ZYDIS_MAX_OPERAND_COUNT_VISIBLE];
     if (!intel_decoder().read(bytes,ins,ops) ||
-        ins.mnemonic!=(jump ? ZYDIS_MNEMONIC_JMP : ZYDIS_MNEMONIC_CALL)) return Stop::None;
+        ins.mnemonic!=(jump ? ZYDIS_MNEMONIC_JMP : ZYDIS_MNEMONIC_CALL)) return -1;
     const auto &v=ops[0];
     if (v.type!=ZYDIS_OPERAND_TYPE_MEMORY || v.size!=64 || v.mem.base!=ZYDIS_REGISTER_RIP ||
-        v.mem.index!=ZYDIS_REGISTER_NONE || v.mem.segment==ZYDIS_REGISTER_FS || v.mem.segment==ZYDIS_REGISTER_GS) return Stop::None;
-    const auto slot=std::int64_t(ip)+ins.length+v.mem.disp.value;
-    return classify(slot);
+        v.mem.index!=ZYDIS_REGISTER_NONE || v.mem.segment==ZYDIS_REGISTER_FS || v.mem.segment==ZYDIS_REGISTER_GS) return -1;
+    return std::int64_t(ip)+ins.length+v.mem.disp.value;
+}
+
+NoReturnCalls::Stop NoReturnCalls::through_slot(std::uint32_t ip, bool jump) const {
+    return classify(transfer_slot(ip,jump));
+}
+
+// Accept the imported call itself or the first jump of a normal PLT
+// entry. Never follow another local jump or a register transfer.
+std::int64_t NoReturnCalls::elf_slot(std::uint32_t ip,std::optional<std::uint32_t> direct) const {
+    if (!direct) return transfer_slot(ip,false);
+    auto target=*direct;
+    auto bytes=code_at(target);
+    if (bytes.size()>=4 && !std::memcmp(bytes.data(),"\xf3\x0f\x1e\xfa",4)) {
+        target+=4;
+        bytes=code_at(target);
+    }
+    if (bytes.empty() || (bytes[0]!=0xff && bytes[0]!=0xf2)) return -1;
+    return transfer_slot(target,true);
+}
+
+// Both bodies have exact independent boundaries. A local helper must be
+// one straight-line block ending in a versioned, process-terminating
+// import. An exception transfer is insufficient: a local catch may return.
+bool NoReturnCalls::elf_wrapper(std::uint32_t entry) const {
+    if (slots->exits.empty()) return false;
+    const auto range=image.function_range(entry);
+    if (!range || range->first!=entry || range->second-entry>128 ||
+        (entry<elf_caller.second && elf_caller.first<range->second)) return false;
+    auto bytes=code_at(entry);
+    if (bytes.size()<range->second-entry) return false;
+    bytes=bytes.first(range->second-entry);
+    const auto gpr=[](const ZydisDecodedOperand &v) {
+        if (v.type!=ZYDIS_OPERAND_TYPE_REGISTER || v.size<32) return false;
+        const auto r=ZydisRegisterGetLargestEnclosing(ZYDIS_MACHINE_MODE_LONG_64,v.reg.value);
+        return r>=ZYDIS_REGISTER_RAX && r<=ZYDIS_REGISTER_R15 && r!=ZYDIS_REGISTER_RSP;
+    };
+    bool caught=false;
+    unsigned stack=0;
+    for (unsigned n=0;n<24 && !bytes.empty();++n) {
+        ZydisDecodedInstruction ins;
+        ZydisDecodedOperand ops[ZYDIS_MAX_OPERAND_COUNT_VISIBLE];
+        if (!intel_decoder().read(bytes,ins,ops)) return false;
+        const auto ip=range->second-static_cast<std::uint32_t>(bytes.size());
+        bytes=bytes.subspan(ins.length);
+        const auto m=ins.mnemonic;
+        if (m==ZYDIS_MNEMONIC_NOP || m==ZYDIS_MNEMONIC_ENDBR64) continue;
+        if (m==ZYDIS_MNEMONIC_CALL) {
+            if (ins.meta.branch_type!=ZYDIS_BRANCH_TYPE_NEAR || ins.operand_width!=64 || stack%16!=8) return false;
+            std::optional<std::uint32_t> target;
+            if (ins.raw.imm[0].is_relative) {
+                const auto address=std::int64_t(ip)+ins.length+ins.raw.imm[0].value.s;
+                if (address<0 || address>=image.pe.image_size) return false;
+                target=static_cast<std::uint32_t>(address);
+            }
+            const auto slot=elf_slot(ip,target);
+            if (bytes.empty()) return classify(slot)==Stop::Exit;
+            if (caught || !slots->begin_catch || *slots->begin_catch!=slot) return false;
+            caught=true;
+            continue;
+        }
+        if (m==ZYDIS_MNEMONIC_PUSH || m==ZYDIS_MNEMONIC_POP) {
+            if (ins.operand_count_visible!=1 || !gpr(ops[0]) || ops[0].size!=64) return false;
+            if (m==ZYDIS_MNEMONIC_PUSH) stack+=8;
+            else if (stack>=8) stack-=8;
+            else return false;
+            continue;
+        }
+        if (ins.operand_count_visible!=2) return false;
+        const auto &a=ops[0],&b=ops[1];
+        if (m==ZYDIS_MNEMONIC_SUB && a.type==ZYDIS_OPERAND_TYPE_REGISTER && a.reg.value==ZYDIS_REGISTER_RSP &&
+            b.type==ZYDIS_OPERAND_TYPE_IMMEDIATE && b.imm.value.u<=4096) {
+            stack+=static_cast<unsigned>(b.imm.value.u);
+            continue;
+        }
+        if (!gpr(a)) return false;
+        if (m==ZYDIS_MNEMONIC_LEA && b.type==ZYDIS_OPERAND_TYPE_MEMORY) continue;
+        if (m==ZYDIS_MNEMONIC_MOV && (gpr(b) || b.type==ZYDIS_OPERAND_TYPE_IMMEDIATE)) continue;
+        if (m==ZYDIS_MNEMONIC_XOR && gpr(b) && a.reg.value==b.reg.value) continue;
+        return false;
+    }
+    return false;
 }
 
 NoReturnCalls::Stop NoReturnCalls::thunk(std::uint32_t target) const {
@@ -280,24 +359,22 @@ bool NoReturnCalls::stops(std::uint32_t ip, std::optional<std::uint32_t> direct)
     if (slots->empty() && (!direct || !windows_user_subsystem(image.pe.subsystem))) return false;
     if (image.is_elf()) {
         // A versioned ELF binding is still dynamically resolved. Use it
-        // only at the exact end of a known function, never to remove a
-        // possible in-body continuation or to infer another wrapper.
-        if (direct) {
-            auto target=*direct;
-            auto bytes=code_at(target);
-            if (bytes.size()>=4 && !std::memcmp(bytes.data(),"\xf3\x0f\x1e\xfa",4)) {
-                target+=4;
-                bytes=code_at(target);
-            }
-            if (bytes.empty() || (bytes[0]!=0xff && bytes[0]!=0xf2) ||
-                through_slot(target,true)!=Stop::Exit) return false;
-        } else if (through_slot(ip,false)!=Stop::Exit) return false;
-        const auto fn=image.function_range(ip);
+        // only at the exact end of a known function. Never remove a
+        // possible in-body continuation. Cache the range for nearby calls.
+        if (ip<elf_caller.first || ip>=elf_caller.second) {
+            const auto fn=image.function_range(ip);
+            if (!fn) return false;
+            elf_caller=*fn;
+        }
+        if (elf_caller.second-ip>15) return false;
         ZydisDecodedInstruction ins;
-        return fn && intel_decoder().read(code_at(ip),ins,nullptr) && ins.mnemonic==ZYDIS_MNEMONIC_CALL &&
-               ins.meta.branch_type==ZYDIS_BRANCH_TYPE_NEAR && ins.operand_width==64 && fn->second-ip==ins.length &&
-               (!direct || (ins.raw.imm[0].is_relative &&
-                            std::int64_t(ip)+ins.length+ins.raw.imm[0].value.s==*direct));
+        if (!intel_decoder().read(code_at(ip),ins,nullptr) || ins.mnemonic!=ZYDIS_MNEMONIC_CALL ||
+            ins.meta.branch_type!=ZYDIS_BRANCH_TYPE_NEAR || ins.operand_width!=64 ||
+            elf_caller.second-ip!=ins.length || (direct && (!ins.raw.imm[0].is_relative ||
+                std::int64_t(ip)+ins.length+ins.raw.imm[0].value.s!=*direct))) return false;
+        const auto slot=elf_slot(ip,direct);
+        if (slot>=0) return classify(slot)!=Stop::None;
+        return direct && elf_wrapper(*direct);
     }
     if (!direct) return through_slot(ip,false)!=Stop::None;
     if (!pages.empty() && *direct < image.pe.image_size) {

@@ -10,6 +10,14 @@ import tempfile
 from test_native_elf import sectionless
 
 
+def version_hash(version):
+    h = 0
+    for ch in version.encode():
+        h = (h << 4) + ch
+        h = (h ^ ((h & 0xf0000000) >> 24)) & 0x0fffffff
+    return h
+
+
 def invoice(*, name="abort", version="GLIBC_2.2.5", soname="libc.so.6", info=0x12, visibility=0,
             flags=0, version_id=2, defined=False, extra=False, indirect=False, plain=False,
             duplicate=False, kind=None, binding=0, missing=False, trailer=b"", register=False):
@@ -48,17 +56,63 @@ def invoice(*, name="abort", version="GLIBC_2.2.5", soname="libc.so.6", info=0x1
         struct.pack_into("<QQ", data, 0x400+n*16, *pair)
     struct.pack_into("<3H", data, 0x690, 0, 1, version_id)
     struct.pack_into("<HHIII", data, 0x698, 1, 1, strings.index(soname.encode()), 16, 0)
-    h = 0
-    for ch in version.encode():
-        h = (h << 4) + ch
-        h = (h ^ ((h & 0xf0000000) >> 24)) & 0x0fffffff
-    struct.pack_into("<IHHII", data, 0x6a8, h, flags, 2, strings.index(version.encode()), 0)
+    struct.pack_into("<IHHII", data, 0x6a8, version_hash(version), flags, 2, strings.index(version.encode()), 0)
     if kind is None:
         kind = 6 if indirect else 7
     struct.pack_into("<QQQ", data, 0x6b8, dest, (2 << 32) | kind, 0)
     if duplicate:
         struct.pack_into("<QQQ", data, 0x6d0, dest, 8, 0x1020)
     return data
+
+
+def wrapper(prefix="50", suffix="", *, size=None, catch=False, **options):
+    # The invoice ends at its call to a separate local helper at 1030.
+    data = invoice(**options)
+    head = bytes.fromhex(prefix)
+    code = head + b"\xe8" + struct.pack("<i", 0x1050-0x1035-len(head)) + bytes.fromhex(suffix)
+    data[0x230:0x230+len(code)] = code
+    struct.pack_into("<i", data, 0x212, 0x1030-0x1016)
+    n = struct.unpack_from("<Q", data, 0x428)[0]
+    extra = b"helper\0" + (b"__cxa_begin_catch\0CXXABI_1.3\0" if catch else b"")
+    data[0x600+n:0x600+n+len(extra)] = extra
+    struct.pack_into("<Q", data, 0x428, n+len(extra))
+    struct.pack_into("<IBBHQQ", data, 0x548, n, 0x12, 0, 1, 0x1030, len(code) if size is None else size)
+    struct.pack_into("<8I", data, 0x670, 1, 5 if catch else 4, 1, 0, 2, 3, 4 if catch else 0, 0)
+    struct.pack_into("<Q", data, 0x468, 0x3180)
+    struct.pack_into("<5H", data, 0x580, 0, 1, 2, 1, 3)
+    if catch:
+        # A second versioned PLT entry for the setup call at 1031.
+        struct.pack_into("<IBBHQQ", data, 0x560, n+7, 0x12, 0, 0, 0, 0)
+        struct.pack_into("<Q", data, 0x498, 0x31a0)
+        struct.pack_into("<Q", data, 0x4a8, 48)
+        data[0x5a0:0x5b8] = data[0x6b8:0x6d0]
+        struct.pack_into("<QQQ", data, 0x5b8, 0x32f0, (4 << 32) | 7, 0)
+        struct.pack_into("<H", data, 0x69a, 2)
+        struct.pack_into("<I", data, 0x6b4, 16)
+        struct.pack_into("<IHHII", data, 0x6b8, version_hash("CXXABI_1.3"), 0, 3,
+                         n+extra.index(b"CXXABI_1.3"), 0)
+        data[0x260:0x266] = b"\xff\x25" + struct.pack("<i", 0x32f0-0x1066)
+    return data
+
+
+def check_wrappers(query):
+    terminate = dict(name="_ZSt9terminatev", soname="libstdc++.so.6", version="GLIBCXX_3.4")
+    setup = "50 e8 2a000000"
+    for data in (wrapper("50 58 bf 02000000 4883ec08", name="__assert_fail"),
+                 wrapper(setup, catch=True, **terminate), wrapper(**terminate)):
+        fields, body = query(data)
+        assert "partial:" not in fields["scope"] and "partial:" not in body["scope"], (fields, body)
+        assert fields["lines"] == [{"rva": 0x1008, "text": "arg1+0x18 read32"}]
+    weak = wrapper(setup, catch=True, **terminate)
+    weak[0x564] = 0x22
+    for data in (weak, wrapper(size=0), wrapper(size=5), wrapper(suffix="c3"), wrapper("50 7400"),
+                 wrapper("50 ffd0"), wrapper("58 50"), wrapper("50 48892424"), wrapper(setup, **terminate),
+                 wrapper(name="_Unwind_Resume", soname="libgcc_s.so.1", version="GCC_3.0"),
+                 wrapper(**dict(terminate, version="GLIBCXX_3.4.21"))):
+        fields, body = query(data)
+        assert "extent ends at fall-through" in body["scope"] and not fields["lines"], (fields, body)
+    _, body = query(wrapper(trailer=bytes.fromhex("b8 2a000000 c3")))
+    assert "42" in str(body) or "0x2a" in str(body), body
 
 
 def check(exe, root):
@@ -103,7 +157,8 @@ def check(exe, root):
     struct.pack_into("<QQ", data, 0x4c0, 1, data.index(b"libgcc_s.so.1")-0x600)
     fields, _ = query(data)
     assert "extent ends at fall-through" in fields["scope"], fields
-    # Do not infer a local wrapper, even for a single jump.
+    check_wrappers(query)
+    # A local jump on its own cannot certify a wrapper.
     data = invoice()
     data[0x240:0x242] = bytes.fromhex("eb 0e")
     struct.pack_into("<i", data, 0x212, 0x1040-0x1016)

@@ -13,6 +13,13 @@
 #include <string_view>
 
 namespace dfa::native {
+struct NoReturnImports {
+    std::vector<std::uint32_t> exits, unwinds;
+    // An optional setup operation in a C++ cleanup, never a stop itself.
+    std::optional<std::uint32_t> begin_catch;
+    bool empty() const { return exits.empty() && unwinds.empty(); }
+};
+
 struct Image {
     std::span<const std::uint8_t> bytes;
     PeDirectoryInfo import_directory;
@@ -94,10 +101,6 @@ struct Image {
     }
     bool vectorcall_entry(std::uint32_t rva) const;
     mutable std::once_flag exits_once;
-    struct NoReturnImports {
-        std::vector<std::uint32_t> exits, unwinds;
-        bool empty() const { return exits.empty() && unwinds.empty(); }
-    };
     mutable NoReturnImports exit_slots;
     const NoReturnImports &nonreturning_imports() const;
 

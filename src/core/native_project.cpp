@@ -86,12 +86,12 @@ std::unique_ptr<Project> Project::read(const std::filesystem::path &path,const I
 
 std::unique_ptr<Project> Project::automatic(const Image &image,U32 entry,DebugTypes::ReturnHint *hint) {
     if (!image.debug) image.debug=std::make_unique<DebugTypes>(image);
-    auto info=image.debug->lookup(image,entry,hint);
+    DebugTypes::Locals locals;
+    auto info=image.debug->lookup(image,entry,hint,hint ? &locals : nullptr);
     const char *origin="DWARF ";
     // Qualified names are permitted only for a matched local PDB.
     // Text project declarations keep their original identifier grammar.
     auto valid=identifier;
-    PdbTypes::Locals locals;
     const bool use_pdb=!info && !image.symbols && image.input_path;
     if (use_pdb) {
         if (!image.pdb) image.pdb=std::make_unique<PdbTypes>(image,*image.input_path);
@@ -116,7 +116,7 @@ std::unique_ptr<Project> Project::automatic(const Image &image,U32 entry,DebugTy
     auto result=std::make_unique<Project>();
     auto &item=result->items[entry];
     result->pdb_signature=use_pdb;
-    result->pdb_locals=std::move(locals);
+    result->debug_locals=std::move(locals);
     result->debug_linkage=std::move(info->linkage);
     item.label=info->result.name;
     item.result={info->result.type,item.label,width(info->result.type,false,valid)};

@@ -43,13 +43,14 @@ struct Layout {
         return op.no_return || op.ins.meta.category==ZYDIS_CATEGORY_UNCOND_BR ||
                terminal_instruction(op.ins,image.pe.subsystem);
     }
-    // Require one basic block in the original instruction stream, not
-    // merely in the compact view (which can hide stack restoration).
+    // The path can have side exits but no interior entry. Check every
+    // physical instruction, including restores hidden by the compact view.
     It last_op(It first) const {
         auto it=first;
         for (unsigned n=0;n<64;++n) {
             const auto &[ip,op]=*it;
-            if (op.ins.meta.category==ZYDIS_CATEGORY_COND_BR || named(ip)) break;
+            if (named(ip) || (op.ins.meta.category==ZYDIS_CATEGORY_COND_BR &&
+                              (!op.direct || !op.destination))) break;
             if (stops(op)) return it;
             ++it;
             if (it==code.ops.end() || it->first!=std::uint64_t(ip)+op.ins.length || it->second.incoming) break;
@@ -60,7 +61,7 @@ struct Layout {
         for (;a<b;++a) {
             const auto &r=row(a);
             if (r.kind==Kind::Text || r.indented!=indent || r.region!=RegionForm::None ||
-                r.kind==Kind::Condition || r.kind==Kind::LoadedCondition) return false;
+                (r.op && (r.op->loop_latch || (r.op->guard && !r.op->inline_guard)))) return false;
         }
         return true;
     }
@@ -71,8 +72,10 @@ struct Layout {
         std::uint64_t ip=std::uint64_t(it->first)+it->second.ins.length;
         for (unsigned n=0;ip<join && n<64;++n) {
             ++it;
-            if (it==code.ops.end() || it->first!=ip || it->second.incoming || named(it->first) ||
-                stops(it->second) || it->second.ins.meta.category==ZYDIS_CATEGORY_COND_BR) return false;
+            if (it==code.ops.end() || it->first!=ip || named(it->first) || stops(it->second)) return false;
+            const auto &op=it->second;
+            if (op.incoming!=unsigned(!n && head.op->pair==FunctionOp::Bypass) ||
+                (op.ins.meta.category==ZYDIS_CATEGORY_COND_BR && (!op.direct || !op.destination))) return false;
             ip+=it->second.ins.length;
         }
         return ip==join;
@@ -85,13 +88,14 @@ struct Arm {
 };
 std::optional<Arm> analyze(const Layout &view,std::size_t test) {
     const auto &head=view.row(test);
-    if ((head.kind!=Kind::Condition && head.kind!=Kind::LoadedCondition) ||
+    const bool flags=head.kind==Kind::ShortAssembly && head.op->ins.meta.category==ZYDIS_CATEGORY_COND_BR;
+    if ((!flags && head.kind!=Kind::Condition && head.kind!=Kind::LoadedCondition) ||
         head.region!=RegionForm::None || head.indented>=4 || head.result_bits) return {};
     const auto &op=*head.op;
-    if (op.guard || op.loop_latch || !op.direct || *op.direct<=head.rva || !op.destination ||
+    if (op.guard || op.loop_latch || !op.direct || *op.direct==head.rva || !op.destination ||
         op.destination->incoming!=op.branch_edges()) return {};
     const auto block=view.label(*op.direct);
-    if (block==view.size || block<=test+1 || view.row(block).indented) return {};
+    if (block==view.size || block==test+1 || view.row(block).indented) return {};
     const auto start=view.code.ops.find(*op.direct);
     if (start==view.code.ops.end() || start==view.code.ops.begin() ||
         !view.stops(std::prev(start)->second)) return {};
@@ -103,14 +107,15 @@ std::optional<Arm> analyze(const Layout &view,std::size_t test) {
     if (tail.folded || view.code.transfers.contains(ip)) return {};
     auto last=block;
     while (last+1<view.size && view.row(last+1).rva<=ip) ++last;
-    if (last==block || !view.plain(block+1,last+1,0)) return {};
+    if (last==block || (block<=test && test<=last) || !view.plain(block+1,last+1,0)) return {};
     const auto &final=view.row(last);
     if (tail.ins.mnemonic==ZYDIS_MNEMONIC_JMP) {
         if (final.op!=&tail || final.kind!=Kind::Statement || final.result_bits) return {};
-        if (tail.destination && tail.direct && *tail.direct>head.rva && *tail.direct<*op.direct &&
+        if (tail.destination && tail.direct && *tail.direct>head.rva &&
             last>block+1 && last-block<=18) {
             const auto join=view.label(*tail.direct);
-            if (join>test && join<block && join-test<=17 && view.row(join).indented==head.indented &&
+            if (join<view.size && join>test && (join<block || block<test) &&
+                join-test<=17 && view.row(join).indented==head.indented &&
                 view.plain(test+1,join,head.indented) && view.fallthrough(head,*tail.direct))
                 return Arm{test,block,last,join,true};
         }
@@ -130,18 +135,26 @@ void compact_alternatives(const Image &image,const FunctionCode &code,FunctionBo
         !code.jumps.empty() || !code.switches.empty() || (image.project && image.project->has_comments())) return;
     const Layout view{image,code,body,body.compact_rows.empty() ? body.rows.size() : body.compact_rows.size()};
     std::vector<Arm> arms;
+    // A nested test may have its own detached target. Never remove that
+    // target unless the corresponding test is also rewritten. Both the
+    // test/fall-through and moved rows belong to exactly one replacement.
+    std::vector<unsigned char> used;
     for (std::size_t i=0;i<view.size;++i) {
-        if (const auto arm=analyze(view,i)) arms.push_back(*arm);
+        if (!used.empty() && used[i]) continue;
+        const auto arm=analyze(view,i);
+        if (!arm) continue;
+        if (used.empty()) used.resize(view.size);
+        const auto &[test,block,last,join,rejoins]=*arm;
+        const auto busy=[&](std::size_t a,std::size_t b) {
+            return std::any_of(used.begin()+a,used.begin()+b,[](auto x){return x!=0;});
+        };
+        if (busy(block,last+1) || busy(test,join) || (rejoins && used[join])) continue;
+        std::fill(used.begin()+test,used.begin()+join,1);
+        std::fill(used.begin()+block,used.begin()+last+1,2);
+        if (rejoins && view.row(last).op->destination->incoming==1) used[join]=2;
+        arms.push_back(*arm);
     }
     if (arms.empty()) return;
-
-    // Each interval is a straight line with no interior labels or
-    // conditional transfers. Its sole predecessor is its own test.
-    std::vector<bool> omit(view.size);
-    for (const auto &a:arms) {
-        for (auto j=a.block;j<=a.last;++j) omit[j]=true;
-        if (a.rejoins && view.row(a.last).op->destination->incoming==1) omit[a.join]=true;
-    }
     auto &extra=body.alternatives;
     std::vector<std::size_t> order;
     order.reserve(view.size);
@@ -151,13 +164,14 @@ void compact_alternatives(const Image &image,const FunctionCode &code,FunctionBo
     };
     auto next=arms.begin();
     for (std::size_t i=0;i<view.size;++i) {
-        if (omit[i]) continue;
+        if (used[i]==2) continue;
         if (next==arms.end() || next->test!=i) {
             order.push_back(view.original(i));
             continue;
         }
         const auto &a=*next++;
         auto head=view.row(i);
+        if (head.kind==Kind::ShortAssembly) head.kind=Kind::Condition;
         const auto depth=head.indented;
         const bool two=a.join>i+1;
         head.region=two ? RegionForm::If : RegionForm::Taken;
