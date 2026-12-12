@@ -314,14 +314,14 @@ void share_results(const Image &image,const FunctionCode &code,FunctionBody &bod
         const auto found=targets.find(*row.op->direct);
         if (found==targets.end()) continue;
         const bool jump=row.kind==Kind::Statement && row.op->ins.mnemonic==ZYDIS_MNEMONIC_JMP;
-        if (!jump && ((row.kind!=Kind::Condition && row.kind!=Kind::LoadedCondition) || !row.op->comparisons)) continue;
+        if (!jump && (row.kind!=Kind::Condition && row.kind!=Kind::LoadedCondition)) continue;
         auto it=code.ops.find(row.rva);
         unsigned left=2u*row.op->comparisons+1;
         while (it!=code.ops.end() && left && !anchored(image,code,it->first)) {
             if (&it->second==row.op) {
                 auto &exit=found->second;
                 exit.branches.push_back(&row);
-                exit.seen+=jump ? 1u : row.op->comparisons;
+                exit.seen+=row.op->branch_edges();
                 break;
             }
             --left;

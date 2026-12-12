@@ -116,8 +116,84 @@ def check_regions(exe, root):
             assert rows[j] == pages[i] and rows[j+1]["rva"] == pages[i]["rva"] == sites[3]+offset, rows[j:j+2]
 
 
+def check_detached(exe, root):
+    code = "85 c9 74 04 89 42 08 c3 89 02 eb f8"
+    image, sites = program([bytes.fromhex(s) for s in (
+        code,
+        "85 c9 74 06 89 02 89 42 08 c3 89 42 04 eb f7",
+        "45 85 c0 74 08 "+code,
+        "85 c9 74 09 89 42 08 85 d2 74 02 89 02 89 02 eb f3",
+    )])
+    path = root/"prices.dll"
+    path.write_bytes(image)
+    commands = ["decompile 1000 30", "explain 1000 30", "decompile 1000 30", "explain 1000 30"]
+    commands += ["explain 1000 1"] + ["next"]*4
+    commands += ["explain 1000 1 1", "asm @1 1"]
+    commands += [f"explain {ip:x} 40" for ip in sites[1:]]
+
+    def query(args, project=None):
+        flags = ["--project="+str(project)] if project else []
+        raw = subprocess.check_output([exe, path, "--session-compact", *flags],
+                                      input=("\n".join(args)+"\n").encode(), timeout=30)
+        return [json.loads(line)["lines"][0] for line in raw.splitlines()]
+
+    rows = query(commands)
+    physical, logical = rows[:2]
+    assert rows[2:4] == rows[:2] and "goto L1008" in physical["text"], rows[:4]
+    assert logical["text"] == "if (!ecx) {\n [rdx]=eax\n}\n[rdx+8]=eax\nret", logical
+    assert "\n".join(row["text"] for row in rows[4:9]) == logical["text"]
+    assert [r["rva"] for r in rows[4:9]] == [0x1000,0x1008,0x100a,0x1004,0x1007]
+    assert rows[9] == rows[5] and rows[10] == {"rva":0x1008, "text":"mov [rdx], eax"}
+    both, tests, other = [r["text"] for r in rows[-3:]]
+    assert both == "if (ecx) {\n [rdx]=eax\n} else {\n [rdx+4]=eax\n}\n[rdx+8]=eax\nret", both
+    assert "if (!r8d || !ecx) {" in tests and "goto" not in tests, tests
+    assert f"L{sites[3]+13:x}:" in other, other
+    note = root/"prices.dfa"
+    note.write_text("1008 ; supplement\n")
+    annotated = query(["explain 1000 30"], note)[0]["text"]
+    assert "goto L1008" in annotated and annotated.count("// supplement") == 1, annotated
+
+
+def check_shared_closes(exe, root):
+    # The first two guards have the same continuation. The third one
+    # bypasses only the penultimate store.
+    common = "85 c9 74 14 89 02 85 d2 74 0e 89 42 04 45 85 c0 74 03 89 42 08 89 42 0c "
+    loop = "85 c9 74 06 89 02 ff c9 eb f6 c3"
+    codes = (common+"89 42 10 c3", common+"89 42 10 45 85 c9 75 f8 c3",
+             loop, "85 d2 74 04 "+loop,  # another edge to the first store
+             "83 e1 04 74 03 89 42 04 c3",  # zero flag from an update
+             "ff c9 78 03 89 42 04 c3",     # sign flag from a decrement
+             "01 d1 74 03 89 42 04 11 d0 c3",  # carries into ADC
+             "d3 e0 74 03 89 42 04 c3")        # variable shift can preserve ZF
+    image, sites = program([bytes.fromhex(code) for code in codes])
+    path = root/"ledger.dll"
+    path.write_bytes(image)
+    for mode in ("explain", "decompile"):
+        commands = [f"{mode} {ip:x} 60" for ip in sites]
+        commands += [f"{mode} {sites[0]:x} 1 {i}" for i in range(10)]
+        raw = subprocess.check_output([exe, path, "--session-compact"], timeout=30,
+                                      input=("\n".join(commands)+"\n").encode())
+        rows = [json.loads(x)["lines"][0] for x in raw.splitlines()]
+        nested, joined, top, side, masked, signed, carry, shift = [r["text"] for r in rows[:len(sites)]]
+        indent = " " if mode == "explain" else "  "
+        assert nested.count(") {") == 2 and "goto" not in nested, nested
+        assert "\n"+indent+"}\n}\n" in nested, nested
+        assert f"L{sites[1]+24:x}:" in joined and joined.count(") {") == 2, joined
+        assert top.startswith("while (") and "goto" not in top and "ecx--" in top, top
+        assert "while" not in side and f"L{sites[3]+8:x}:" in side, side
+        assert "if (ecx" in masked and "jz " not in masked, masked
+        assert "if (i32(ecx) >= 0)" in signed, signed
+        assert "add ecx, edx" in carry and "adc eax, edx" in carry, carry
+        assert "shl eax, cl" in shift and ("jz " if mode=="explain" else "if (ZF)") in shift, shift
+        pages = rows[len(sites):]
+        assert "\n".join(r["text"] for r in pages) == nested, pages
+        assert [r["rva"]-sites[0] for r in pages] == [0,4,6,10,13,21,24,24,24,27], pages
+
+
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as folder:
         check(Path(sys.argv[1]).resolve(), Path(folder))
         check_regions(Path(sys.argv[1]).resolve(), Path(folder))
+        check_shared_closes(Path(sys.argv[1]).resolve(), Path(folder))
+        check_detached(Path(sys.argv[1]).resolve(), Path(folder))
     print("[PASS] nested branches, loops, paging and alternate entries")

@@ -341,7 +341,8 @@ def main():
         tls = function("seg", "65 48 8b 04 25 60 00 00 00 c3")
         assert "gs.base" in tls, tls
         loop = function("loop", "01 c8 ff ca 75 fa c3")
-        assert "do {" in loop and "} while (edx != 0);" in loop and "dec edx" in loop, loop
+        assert "do {" in loop and "} while (edx != 0);" in loop and "edx--;" in loop, loop
+        assert query("--function-asm=entry")["lines"][1] == {"rva": 0x1002, "text": "dec edx"}
         simd = function("simd", "66 0f ef c0 c3")
         assert "asm { pxor xmm0, xmm0 }" in simd, simd
         assert query("--explain=entry")["scope"].startswith("assembly")

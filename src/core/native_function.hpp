@@ -38,7 +38,9 @@ struct FunctionOp {
     const OperandNames *names = nullptr;
     std::uint32_t incoming = 0;
     std::uint16_t flags_index = 0;
-    std::uint8_t comparisons = 0;
+    std::uint8_t comparisons : 7 = 0;
+    std::uint8_t tests_result : 1 = 0;
+    unsigned branch_edges() const { return comparisons ? comparisons : 1u; }
     bool folded : 1 = false;
     bool hide_label : 1 = false;
     bool loop_head : 1 = false;
@@ -120,7 +122,7 @@ std::optional<std::string> float_leaf(const Image &image, const FunctionCode &co
                                       FloatResult &result);
 // Rows refer to decoded instructions owned by this function's arena.
 enum class BodyRowKind : std::uint8_t { Text, Statement, CallSetup, ReturnValue, Assembly, ShortAssembly, Update, PointerLoad, Copy, Stack, Condition, LoadedCondition, Select, SwitchPage };
-enum class RegionForm : std::uint8_t { None, If, Latch };
+enum class RegionForm : std::uint8_t { None, If, Latch, While, Taken };
 struct BodyRow {
     std::uint32_t rva;
     BodyRowKind kind;
@@ -139,16 +141,24 @@ struct FunctionBody {
     std::vector<BodyRow> rows;
     // Indirection for compact groups and elided frame bookkeeping.
     std::vector<std::size_t> compact_rows;
+    // Rows moved into a conditional keep their physical RVA and a
+    // different indentation. The address-ordered view stays untouched.
+    std::vector<BodyRow> alternatives;
+    BodyRow &compact_at(std::size_t index) {
+        return index<rows.size() ? rows[index] : alternatives[index-rows.size()];
+    }
     std::size_t assembly_anchor_cost = 0;
     std::uint8_t candidate_bits = 0;
     bool inline_assembly = false;
     bool has_short_assembly = false;
+    bool alternatives_checked = false;
     std::optional<bool> prefer_assembly;
 };
 void compact_results(const Image &image,const FunctionCode &code,FunctionBody &body,
                      std::span<const std::uint32_t> hidden);
 void compact_frame(const Image &image,const FunctionCode &code,FunctionBody &body);
 void structure_regions(const Image &image,const FunctionCode &code,FunctionBody &body);
+void compact_alternatives(const Image &image,const FunctionCode &code,FunctionBody &body);
 void identify_results(const Image &image,const FunctionCode &code,FunctionBody &body,std::uint32_t entry);
 
 // One entry in the per-session cache, bounded by the discovery instruction budget.

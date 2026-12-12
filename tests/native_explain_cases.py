@@ -674,7 +674,8 @@ def check_explain_cases(exe, directory, program):
     assert "flags = test32(ecx, ecx);\nif (!PF) goto L" in full["parity"]
     assert "if (ecx) {\n rol ecx, 1\n}" in auto["guard_asm"]
     target = addr["or"] + 13
-    assert f"if (!ecx || !edx) goto L{target:x}\nret\nL{target:x}:" in auto["or"]
+    assert "if (!ecx || !edx) {\n [rcx]=eax\n pop rdi,rsi,rbp,rbx\n ret\n}\nret" in auto["or"]
+    assert f"if (ecx == 0 || edx == 0) goto L{target:x};\nret();\nL{target:x}:" in full["or"]
     assert " && " not in auto["cmp_entry"] and f"L{addr['cmp_entry'] + 10:x}:" in auto["cmp_entry"]
     assert "goto L" in auto["block_entry"] and " {" not in auto["block_entry"]
     assert auto["flags"].count("jz ") == 2 and "adc eax, eax" in auto["flags"]
