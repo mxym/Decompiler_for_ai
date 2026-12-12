@@ -136,7 +136,8 @@ struct Image {
         return found;
     }
     const PeSection *readonly_section(std::uint32_t rva, std::size_t size, bool allow_code = false) const;
-    std::optional<std::uint32_t> string_start(std::uint32_t hit, bool wide) const;
+    struct StringSpan { std::uint32_t first, end; bool wide; };
+    std::optional<StringSpan> string_span(std::uint32_t hit, bool wide) const;
     std::string literal(std::uint32_t rva) const;
     std::optional<std::string> float_literal(std::uint32_t rva, unsigned bits, bool substitute=false) const;
 

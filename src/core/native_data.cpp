@@ -87,7 +87,10 @@ std::optional<std::string> Image::float_literal(std::uint32_t rva, unsigned bits
     return bits == 32 ? finite_literal<float>(data) : finite_literal<double>(data);
 }
 
-std::optional<std::uint32_t> Image::string_start(std::uint32_t hit, bool wide) const {
+std::optional<Image::StringSpan> Image::string_span(std::uint32_t hit, bool wide) const {
+    // Embedded documents and message catalogs routinely exceed a page. Bound
+    // both walks even when a large section consists entirely of printable data.
+    constexpr std::size_t budget=1u<<20;
     const unsigned unit = wide ? 2 : 1;
     const auto *section = readonly_section(hit, unit);
     if (!section) return {};
@@ -98,26 +101,26 @@ std::optional<std::uint32_t> Image::string_start(std::uint32_t hit, bool wide) c
         return wide ? bytes[n] | (unsigned(bytes[n+1]) << 8) : bytes[n];
     };
     auto begin = pos;
-    while (begin >= unit && pos - begin < 4096 && printable(character(begin-unit))) begin -= unit;
-    if (pos-begin >= 4096 || (begin >= unit && character(begin-unit))) return {};
+    while (begin >= unit && pos - begin < budget && printable(character(begin-unit))) begin -= unit;
+    if (pos-begin >= budget || (begin >= unit && character(begin-unit))) return {};
     auto end = std::size_t(pos);
-    while (bytes.size()-end >= unit && end-begin < 4096 && printable(character(end))) end += unit;
-    if (end == pos || end-begin >= 4096 || bytes.size()-end < unit || character(end) != 0 ||
+    while (bytes.size()-end >= unit && end-begin < budget && printable(character(end))) end += unit;
+    if (end == pos || bytes.size()-end < unit || character(end) != 0 ||
         !readonly_section(section->rva+begin, end-begin+unit)) return {};
     if (!wide) {
         const std::string_view text(reinterpret_cast<const char *>(bytes.data()+begin), end-begin);
-        if (!zip_detail::valid_utf8(text) || (bytes[pos] & 0xc0) == 0x80) return {};
+        if (!zip_detail::valid_utf8(text)) return {};
     } else {
         for (std::size_t i = begin; i < end; i += 2) {
             const auto c = character(i);
             if (c < 0xd800 || c > 0xdfff) continue;
-            if (c >= 0xdc00 || i+2 >= end || i+2 == pos) return {};
+            if (c >= 0xdc00 || i+2 >= end) return {};
             const auto low = character(i+2);
             if (low < 0xdc00 || low > 0xdfff) return {};
             i += 2;
         }
     }
-    return section->rva+begin;
+    return StringSpan{section->rva+begin,section->rva+static_cast<std::uint32_t>(end),wide};
 }
 
 std::string Image::literal(std::uint32_t rva) const {

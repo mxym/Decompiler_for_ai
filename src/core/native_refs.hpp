@@ -65,6 +65,9 @@ class ReferenceIndex {
     struct RelocatedPointers;
     struct DeletePointers { void operator()(RelocatedPointers *) const; };
     std::unique_ptr<RelocatedPointers, DeletePointers> pointers_;
+    std::array<Image::StringSpan,8> strings_{};
+    std::size_t next_string_=0;
+    std::optional<std::uint32_t> string_start(const Image &image,std::uint32_t hit,bool wide);
     void string_table_uses(const Image &image,const std::filesystem::path &cache,std::uint32_t hit,std::uint32_t owner,
                            std::uint32_t limit,std::uint32_t skip,NativeAnswer &answer,bool single_slot=false);
     std::optional<MappedFile> stored_;

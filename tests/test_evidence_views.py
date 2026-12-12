@@ -1214,6 +1214,31 @@ def check(exe, root):
     path.write_bytes(data)
     assert not query("--xref=str:0x411")["lines"]
 
+    # Embedded catalogs can span many pages. Changing the queried code point
+    # should reuse the verified string, never accept a partial character.
+    for wide,codec,tag in ((False,"utf-8","str"),(True,"utf-16le","wstr")):
+        data=image()
+        prefix=("R"*4096+"𝄞").encode(codec)
+        literal=prefix+("approved_"+"X"*8192+"end\0").encode(codec)
+        data[0x400:]=literal
+        sh=0x98+240+40
+        struct.pack_into("<I",data,sh+8,len(literal))
+        struct.pack_into("<I",data,sh+16,len(literal))
+        struct.pack_into("<I",data,0x98+56,0x9000)
+        path.write_bytes(data)
+        pos=0x400+len(prefix)
+        later=pos+(8192 if wide else 4096)
+        opened,follow,invalid,again=session(
+            f"search approved_\nxref @1 3\nxref {tag}:0x{pos-2:x} 3\nxref {tag}:0x{later:x} 3\n")
+        assert opened["hits"][0]["offset"]==pos,opened
+        for page in (follow,again):
+            assert [r["rva"] for r in page["lines"]]==[0x1005] and "string start +0x2000" in str(page),page
+        assert not invalid["lines"] and "string start unverified" in invalid["scope"],invalid
+        data[-1]=ord("!")
+        path.write_bytes(data)
+        bad=query(f"--xref={tag}:0x{pos:x}")
+        assert not bad["lines"] and bad["coverage"]=="partial" and "exact hit only" in bad["scope"],bad
+
     # One populated slot in a sparse table. Constant image displacements and
     # direct table bases occur in real leaf functions without unwind entries.
     for relative in (False,True):

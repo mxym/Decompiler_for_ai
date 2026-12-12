@@ -571,11 +571,27 @@ std::uint32_t ReferenceIndex::remaining_skip(const Image &image,const std::files
     return skip-lo;
 }
 
+std::optional<std::uint32_t> ReferenceIndex::string_start(const Image &image,std::uint32_t hit,bool wide) {
+    // A cached span proves the text, not that this particular byte starts a
+    // code point. UTF-16 also needs the original code-unit alignment.
+    const auto bytes=image.at(hit);
+    if (wide ? (bytes.size()<2 || (bytes[1]&0xfc)==0xdc)
+             : (bytes.empty() || (bytes[0]&0xc0)==0x80)) return {};
+    for (const auto &s:strings_)
+        if (wide==s.wide && hit>=s.first && hit<s.end && (!wide || (hit-s.first)%2==0))
+            return s.first;
+    if (const auto span=image.string_span(hit,wide)) {
+        strings_[next_string_++%strings_.size()]=*span;
+        return span->first;
+    }
+    return {};
+}
+
 NativeAnswer ReferenceIndex::string_uses(const Image &image, const std::filesystem::path &cache,
                                         std::uint32_t hit, bool wide, std::uint32_t limit, std::uint32_t skip,
                                         xref::Detail detail) {
     NativeAnswer answer;
-    const auto owner = image.string_start(hit,wide);
+    const auto owner = string_start(image,hit,wide);
     auto group = [&](std::uint32_t target, std::string suffix) {
         if (answer.lines.size() > limit) return;
         // Most interactive queries are the first page. Count a preceding
@@ -596,6 +612,10 @@ NativeAnswer ReferenceIndex::string_uses(const Image &image, const std::filesyst
         auto first = find(image,cache,hit,1,0,detail);
         answer.scope = std::move(first.scope);
         answer.partial_xref |= first.partial_xref;
+    }
+    if (!owner) {
+        answer.partial_xref=true;
+        answer.scope+="; string start unverified, exact hit only";
     }
     if (answer.lines.size()<=limit && image.xref_dirs.relocations.present &&
         (owner || image.readonly_section(hit,wide ? 2 : 1))) {
