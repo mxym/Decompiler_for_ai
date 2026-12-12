@@ -88,7 +88,7 @@ struct Arm {
 };
 std::optional<Arm> analyze(const Layout &view,std::size_t test) {
     const auto &head=view.row(test);
-    if (!head.conditional() || head.region!=RegionForm::None || head.indented>=4 || head.result_bits) return {};
+    if (!head.conditional() || head.region!=RegionForm::None || head.indented>=4 || head.compact_exit()) return {};
     const auto &op=*head.op;
     if (op.guard || op.loop_latch || !op.direct || *op.direct==head.rva || !op.destination ||
         op.destination->incoming!=op.branch_edges()) return {};
@@ -108,7 +108,7 @@ std::optional<Arm> analyze(const Layout &view,std::size_t test) {
     if (last==block || (block<=test && test<=last) || !view.plain(block+1,last+1,0)) return {};
     const auto &final=view.row(last);
     if (tail.ins.mnemonic==ZYDIS_MNEMONIC_JMP) {
-        if (final.op!=&tail || final.kind!=Kind::Statement || final.result_bits) return {};
+        if (final.op!=&tail || final.kind!=Kind::Statement || final.compact_exit()) return {};
         if (tail.destination && tail.direct && *tail.direct>head.rva &&
             last>block+1 && last-block<=18) {
             const auto join=view.label(*tail.direct);

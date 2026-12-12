@@ -503,7 +503,8 @@ void copy_rows(const Image &image,const FunctionCode &code,const FunctionBody &b
 // A jump into a partly restored frame is not an ordinary early return.
 bool plain_leaf(const Image &image,const FunctionCode &code,const FunctionBody &body) {
     if (!code.has_targets || std::none_of(body.rows.begin(),body.rows.end(),[](const BodyRow &row) {
-        return row.kind==BodyRowKind::ReturnValue && row.op->ins.mnemonic==ZYDIS_MNEMONIC_RET && row.op->incoming;
+        return (row.kind==BodyRowKind::ReturnValue || row.kind==BodyRowKind::Statement) &&
+               row.op->ins.mnemonic==ZYDIS_MNEMONIC_RET && row.op->incoming;
     })) return false;
     for (const auto &[ip,op]:code.ops) {
         if (op.ins.mnemonic==ZYDIS_MNEMONIC_RET && op.ins.meta.branch_type==ZYDIS_BRANCH_TYPE_NEAR &&
@@ -584,19 +585,34 @@ void bind_local_registers(const Locals &locals,FunctionCode &code) {
     }
 }
 
-// Every path through a fixed Win64 frame must run its one prologue.
+// Every path through a fixed x64 frame must run its one prologue.
 // The only transitions back to the caller's RSP are contiguous epilogues
 // ending in RET, with no edge into the middle of a restore sequence.
-void bind_pdb_locals(const Image &image,const PdbTypes::Locals &locals,FunctionCode &code) {
+void bind_fixed_locals(const Image &image,const Locals &locals,FunctionCode &code,bool pdb) {
     if (locals.slots.empty() || !code.jumps.empty() || !code.switches.empty()) return;
+    const auto shadow=image.sysv_abi() ? 0u : 32u;
     unsigned saved=0,allocation=0,remaining=0;
     bool closing=false,returned=false,calls=false;
-    auto next=code.ops.begin()->first;
+    // A MinGW frame must also agree with the indexed PE unwind table,
+    // instruction by instruction. Reject other saves and dynamic frames.
+    const bool pe=!image.symbols && !locals.cfa.empty();
+    const auto entry=code.ops.begin()->first;
+    using Op=Image::FrameOp;
+    std::array<Op,9> proof; // eight nonvolatile GPRs and one allocation
+    auto next=entry;
     auto body=code.ops.end();
+    std::size_t row=0;
     for (auto it=code.ops.begin();it!=code.ops.end();++it) {
         const auto &[ip,op]=*it;
         const auto &ins=op.ins;
         const auto m=ins.mnemonic;
+        if (!locals.cfa.empty()) {
+            const auto &cfa=locals.cfa;
+            while (row+1<cfa.size() && cfa[row+1].ip<=ip) ++row;
+            const auto expected=8+(closing ? remaining : saved+allocation);
+            if (row+1>=cfa.size() || cfa[row].ip>ip || cfa[row].bytes!=expected ||
+                cfa[row+1].ip<ip+ins.length) return;
+        }
         if ((!allocation || closing) && ip!=next) return;
         next=ip+ins.length;
         if (closing) {
@@ -605,6 +621,7 @@ void bind_pdb_locals(const Image &image,const PdbTypes::Locals &locals,FunctionC
                 const auto reg=saved_register(op);
                 if (m!=ZYDIS_MNEMONIC_POP || reg==ZYDIS_REGISTER_NONE || reg==ZYDIS_REGISTER_RSP) return;
                 remaining-=8;
+                if (pe && proof[remaining/8].reg!=unsigned(reg-ZYDIS_REGISTER_RAX)) return;
             } else {
                 if (m!=ZYDIS_MNEMONIC_RET || ins.operand_width!=64 || ins.operand_count_visible ||
                     ins.meta.branch_type!=ZYDIS_BRANCH_TYPE_NEAR) return;
@@ -619,11 +636,23 @@ void bind_pdb_locals(const Image &image,const PdbTypes::Locals &locals,FunctionC
             if (m==ZYDIS_MNEMONIC_PUSH) {
                 const auto reg=saved_register(op);
                 if (reg==ZYDIS_REGISTER_NONE || reg==ZYDIS_REGISTER_RSP) return;
+                if (pe) {
+                    if (saved>=64 || !win64_nonvolatile_gpr(reg) || next-entry>255) return;
+                    const auto id=unsigned(reg-ZYDIS_REGISTER_RAX);
+                    for (unsigned i=0;i<saved/8;++i) if (proof[i].reg==id) return;
+                    proof[saved/8]={Op::Push,next-entry,id,0};
+                }
                 saved+=8;
                 continue;
             }
             if (const auto n=adjust(op,ZYDIS_MNEMONIC_SUB)) {
-                if (n!=locals.frame || saved!=locals.saved) return;
+                if (pdb && (n!=locals.frame || saved!=locals.saved)) return;
+                if (!locals.cfa.empty() && saved<locals.saved) return;
+                if (pe) {
+                    if ((saved+n)%16!=8 || next-entry>255) return;
+                    proof[saved/8]={Op::Allocate,next-entry,0,n};
+                    if (!image.matches_frame(entry,locals.cfa.back().ip,std::span(proof).first(saved/8+1))) return;
+                }
                 allocation=n;
                 body=std::next(it);
                 continue;
@@ -637,7 +666,7 @@ void bind_pdb_locals(const Image &image,const PdbTypes::Locals &locals,FunctionC
         if (branch && (!op.direct || !op.destination)) return;
         if (ins.meta.category==ZYDIS_CATEGORY_CALL) {
             if (m!=ZYDIS_MNEMONIC_CALL || op.destination || ins.meta.branch_type!=ZYDIS_BRANCH_TYPE_NEAR ||
-                allocation<32 || (saved+allocation)%16!=8) return;
+                allocation<shadow || (saved+allocation)%16!=8) return;
             calls=true;
         }
         if (terminal_instruction(ins,image.pe.subsystem) || ins.meta.category==ZYDIS_CATEGORY_INTERRUPT ||
@@ -665,19 +694,24 @@ void bind_pdb_locals(const Image &image,const PdbTypes::Locals &locals,FunctionC
             const auto offset=static_cast<U32>(v.mem.disp.value);
             const auto bytes=address ? 0u : v.size/8u;
             const auto end=offset+(address ? 1 : bytes);
-            const PdbTypes::Locals::Slot *match=nullptr;
+            const Locals::Slot *match=nullptr;
+            U32 within=0;
             for (const auto &slot:locals.slots) {
+                const auto base=locals.cfa.empty() ? std::int64_t(slot.offset) :
+                    std::int64_t(saved)+allocation+8-slot.offset;
                 if (ip+op.ins.length<=slot.begin || ip>=slot.end ||
-                    end<=slot.offset || offset>=slot.offset+slot.bytes) continue;
+                    end<=base || offset>=base+slot.bytes) continue;
                 if (match || ip<slot.begin || ip+op.ins.length>slot.end ||
-                    (calls && slot.offset<32) || offset<slot.offset || end>slot.offset+slot.bytes) {
+                    base<(calls ? shadow : 0) || base+slot.bytes>allocation ||
+                    offset<base || end>base+slot.bytes) {
                     match=nullptr;
                     break;
                 }
                 match=&slot;
+                within=offset-static_cast<U32>(base);
             }
-            if (!match) continue;
-            auto name=local_access(match->name,match->fields,offset-match->offset,bytes,false);
+            if (!match || match->name.empty()) continue;
+            auto name=local_access(match->name,match->fields,within,bytes,false);
             if (name.empty()) continue;
             auto &names=code.operand_names[ip];
             names.inputs[i]=std::move(name);
@@ -693,7 +727,7 @@ void bind_pdb_locals(const Image &image,const PdbTypes::Locals &locals,FunctionC
 // while the entry RSP is known, before grouping any copies or conditions.
 void bind_stack_inputs(const Image &image,const Project &types,FunctionCode &code) {
     bind_local_registers(types.local_variables(),code);
-    if (types.from_pdb()) bind_pdb_locals(image,types.local_variables(),code);
+    bind_fixed_locals(image,types.local_variables(),code,types.from_pdb());
     const bool sysv=image.sysv_abi();
     const unsigned regs=sysv ? 6 : 4;
     const auto start=code.ops.begin()->first;

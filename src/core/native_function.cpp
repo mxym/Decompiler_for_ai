@@ -206,14 +206,15 @@ std::string reg(ZydisRegister r) {
     const auto *name = ZydisRegisterGetString(r);
     return name ? name : "?";
 }
-std::string assembly_text(const ZydisFormatter &fmt, const Image &image, std::uint32_t ip, const FunctionOp &op) {
+std::string assembly_text(const ZydisFormatter &fmt, const Image &image, std::uint32_t ip, const FunctionOp &op,
+                          bool compact,bool repeated) {
     std::array<char, 320> buf{};
     if (ZYAN_SUCCESS(ZydisFormatterFormatInstruction(&fmt, &op.ins, op.ops, op.ins.operand_count_visible, buf.data(),
                                                      buf.size(), image.pe.image_base + ip, nullptr)))
     {
         std::string line(buf.data());
         if (op.ins.operand_count_visible) {
-            const auto name=import_target(image,ip,op.ins,op.ops[0]);
+            const auto name=import_target(image,ip,op.ins,op.ops[0],compact,repeated);
             if (!name.empty()) line.append(" ; ").append(name);
         }
         return line;
@@ -701,8 +702,8 @@ std::string statement(const Image &image, std::uint32_t ip, const FunctionOp &op
     if (m == ZYDIS_MNEMONIC_PUSH || m == ZYDIS_MNEMONIC_POP)
         return std::string(m == ZYDIS_MNEMONIC_PUSH ? "push" : "pop") + (compact ? " " : "(") + a + (compact ? "" : ");");
     if (m == ZYDIS_MNEMONIC_CALL || m == ZYDIS_MNEMONIC_JMP) {
-        if (auto name = import_target(image, ip, ins, op.ops[0]); !name.empty()) {
-            if (compact && repeated_call && !image.symbols) {
+        if (auto name = import_target(image, ip, ins, op.ops[0],compact,repeated_call); !name.empty()) {
+            if (compact && repeated_call && !image.symbols && !name.starts_with("+0x")) {
                 const auto sep=name.find('!');
                 if (sep!=name.npos && sep+1<name.size() && name[sep+1]!='#') {
                     if (auto slot=xref::static_address(image,ip,ins,op.ops[0])) {
@@ -1116,7 +1117,7 @@ std::string instruction_text(const ZydisFormatter &fmt, const Image &image, std:
             if (const auto name=import_thunk_name(image,*op.direct); !name.empty()) text+=" -> "+name;
         return text;
     }
-    return assembly_text(compact ? explain_formatter(op.ins) : fmt, image, ip, op);
+    return assembly_text(compact ? explain_formatter(op.ins) : fmt, image, ip, op,compact,repeated_call);
 }
 
 const Project *comments(const Image &image) {
@@ -1444,7 +1445,7 @@ void index_compact_rows(const Image &image,const FunctionCode &code,FunctionBody
     body.has_short_assembly=false;
     for (std::size_t i = 0; i < body.rows.size();) {
         auto &row=body.rows[i];
-        body.has_short_assembly|=row.kind==BodyRowKind::ShortAssembly && !row.op->names;
+        body.has_short_assembly|=row.short_assembly();
         calls.mark(image,code,row);
         if (i + 1 < body.rows.size() && disposable_source(code, row, body.rows[i + 1]))
             row.compact_count = 2;
@@ -1751,6 +1752,7 @@ std::string render_condition(const Image &image, const FunctionCode &code, const
         append_transfer(code.transfers,it->first,result);
         return result;
     }
+    if (compact && row.bare_exit) return result+"ret";
     if (compact && row.result_bits) return result+"return "+result_register(row.result_bits);
     if (row.region==RegionForm::BreakIf || row.region==RegionForm::BreakUnless) return result+"break";
     if (row.region==RegionForm::ContinueIf) return result+"continue";
@@ -1850,8 +1852,11 @@ const std::string &render_row(const Image &image, const FunctionCode &code, Body
                 row.text = std::string(ZydisMnemonicGetString(op.ins.mnemonic)) + " " +
                            (m == 0 ? memory + "," + regs : regs + "," + memory);
             }
-        } else if (row.kind == BodyRowKind::Condition || row.kind==BodyRowKind::LoadedCondition) {
+        } else if (row.kind == BodyRowKind::Condition || row.kind==BodyRowKind::LoadedCondition ||
+                   (compact && row.kind==BodyRowKind::ShortAssembly && row.compact_exit())) {
             row.text = render_condition(image, code, row, compact);
+        } else if (compact && row.bare_exit) {
+            row.text="ret";
         } else if (row.kind==BodyRowKind::Select) {
             row.text=render_select(image,code,row,compact);
         } else if (row.kind == BodyRowKind::Stack) {
@@ -2504,7 +2509,7 @@ NativeAnswer explain_function(const Image &image, std::uint32_t start, std::opti
                 body->has_short_assembly=false;
                 for (auto id:body->compact_rows) {
                     auto &row=body->compact_at(id);
-                    body->has_short_assembly|=row.kind==BodyRowKind::ShortAssembly && !row.op->names;
+                    body->has_short_assembly|=row.short_assembly();
                     calls.mark(image,code,row);
                 }
             }

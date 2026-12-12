@@ -5,6 +5,9 @@
 #include <memory>
 
 namespace dfa::native {
+// An empty result means the import has no known throw-only contract.
+std::string_view libstdcpp_throw_abi(std::string_view name);
+
 // Batch workers share only the immutable PE import slots. Whole-image walks
 // keep two result bits per aligned call target in touched 64 KiB pages.
 class NoReturnCalls {
@@ -41,6 +44,7 @@ class NoReturnCalls {
     Stop thunk(std::uint32_t target) const;
     bool candidate_tail(std::uint32_t entry,std::span<const std::uint8_t> code) const;
     bool closed_wrapper(std::uint32_t entry) const;
+    bool closed_member(std::uint32_t entry,bool nested,std::optional<std::uint32_t> &next,bool &exits) const;
     bool wrapper(std::uint32_t entry, unsigned depth) const;
 public:
     explicit NoReturnCalls(const Image &input, bool whole_image=false);

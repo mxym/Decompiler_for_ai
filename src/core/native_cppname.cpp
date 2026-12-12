@@ -27,8 +27,8 @@ struct MsFunction {
 // function symbol. A name component must be explicit. Back references,
 // local scopes, templates, conversion operators and adjustor thunks need
 // type context and retain the decorated name.
-std::optional<MsFunction> ms_function(View raw) {
-    if (raw.size()<8 || raw.size()>256 || !raw.starts_with('?') || raw.back()!='Z') return {};
+std::optional<MsFunction> ms_function(View raw,bool display=false) {
+    if (raw.size()<8 || raw.size()>(display ? 1024u : 256u) || !raw.starts_with('?') || raw.back()!='Z') return {};
     raw.remove_prefix(1);
     char special=0;
     if (raw.starts_with('?')) {
@@ -68,7 +68,7 @@ std::optional<MsFunction> ms_function(View raw) {
 }
 
 std::string microsoft_function(View raw) {
-    const auto fn=ms_function(raw);
+    const auto fn=ms_function(raw,true);
     if (!fn) return {};
     const auto &names=fn->names;
     auto count=fn->count;
@@ -188,16 +188,17 @@ struct MsTypes {
     }
 };
 
-// The input is the terminated suffix of a checked symbol. The abbreviated
-// name is for display only. No signature or overload is inferred from it.
-std::string cpp_function(const Image &image,const char *input) {
-    if (!image.symbols && *input=='?') return microsoft_function(input);
-    if (image.is_macho() && std::string_view(input).starts_with("__Z")) ++input;
-    const std::string_view raw(input);
+// The abbreviated name is for display only. No signature or overload
+// is inferred from it. A mapped string view need not be NUL-terminated.
+std::string cpp_function(const Image &image,View raw) {
+    if (!image.symbols && raw.starts_with('?')) return microsoft_function(raw);
+    if (image.is_macho() && raw.starts_with("__Z")) raw.remove_prefix(1);
     // Keep version tags, compiler clones, special names and thunks exact.
     if (raw.size()<4 || raw.size()>256 || !raw.starts_with("_Z") ||
         raw[2]=='G' || raw[2]=='T' || raw[2]=='Z' || raw.find_first_of(".@$")!=raw.npos) return {};
-    char out[192]{};
+    char input[257],out[192]{};
+    std::copy(raw.begin(),raw.end(),input);
+    input[raw.size()]='\0';
     if (!itanium::Demangle(input,out,sizeof(out))) return {};
     std::string_view name(out);
     if (!name.ends_with("()") || name.find('?')!=name.npos) return {};
@@ -224,42 +225,34 @@ DebugTypes::ReturnHint DebugTypes::ReturnHint::msvc_export(const Image &image,st
     return MsTypes{fn->signature}.read(*fn);
 }
 
-std::string Image::compact_callee(std::uint32_t target,bool repeated) const {
-    if (project) if (auto label=project->label(target);!label.empty()) return std::string(label);
+std::string compact_cpp_symbol(const Image &image,View raw,bool repeated) {
+    auto fn=cpp_function(image,raw);
     // A repeat retains its exact address. Only abbreviate an ordinary
     // function identifier, never a conversion operator or a special name.
-    auto shorten=[&](std::string fn) {
-        if (repeated) {
-            const auto pos=fn.rfind("::");
-            if (pos!=fn.npos && fn.find("operator ")==fn.npos) {
-                const auto leaf=View(fn).substr(pos+2);
-                auto owner=View(fn).substr(0,pos);
-                if (const auto sep=owner.rfind("::");sep!=owner.npos) owner.remove_prefix(sep+2);
-                if (explicit_name(leaf) && owner.substr(0,owner.find_first_of("[<"))!=leaf)
-                    fn.erase(0,pos+2);
-            }
+    if (repeated) {
+        const auto pos=fn.rfind("::");
+        if (pos!=fn.npos && fn.find("operator ")==fn.npos) {
+            const auto leaf=View(fn).substr(pos+2);
+            auto owner=View(fn).substr(0,pos);
+            if (const auto sep=owner.rfind("::");sep!=owner.npos) owner.remove_prefix(sep+2);
+            if (explicit_name(leaf) && owner.substr(0,owner.find_first_of("[<"))!=leaf)
+                fn.erase(0,pos+2);
         }
-        return fn;
-    };
+    }
+    return fn;
+}
+
+std::string Image::compact_callee(std::uint32_t target,bool repeated) const {
+    if (project) if (auto label=project->label(target);!label.empty()) return std::string(label);
     auto name=export_label(target,256);
     if (!name.empty()) {
-        if (auto fn=cpp_function(*this,name.c_str());!fn.empty())
-            return "+0x"+hex_rva(target)+" -> "+shorten(std::move(fn));
+        if (auto fn=compact_cpp_symbol(*this,name,repeated);!fn.empty())
+            return "+0x"+hex_rva(target)+" -> "+fn;
         if (name.size()<=96) return name;
     }
     auto where="+0x"+hex_rva(target);
-    name=import_thunk_name(*this,target);
+    name=import_thunk_name(*this,target,true,repeated);
     if (name.empty()) return where;
-    // Preserve the RVA even if two DLLs export the same spelling. Keep
-    // the full module on the first call and for ordinal-only imports.
-    const auto sep=name.find('!');
-    const auto begin=sep!=name.npos ? sep+1 : name.starts_with("got:") ? 4u : 0u;
-    if (auto fn=cpp_function(*this,name.c_str()+begin);!fn.empty()) {
-        name.resize(begin);
-        name+=shorten(std::move(fn));
-    }
-    if (repeated && sep!=name.npos && begin<name.size() && name[begin]!='#')
-        name.erase(0,begin);
     return where+" -> "+name;
 }
 } // namespace dfa::native

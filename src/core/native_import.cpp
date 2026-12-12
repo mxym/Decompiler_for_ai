@@ -2,6 +2,7 @@
 #include "native_elf.hpp"
 #include "native_image.hpp"
 #include "native_function.hpp"
+#include "native_noreturn.hpp"
 #include "native_xmm.hpp"
 #include <array>
 #include <cstring>
@@ -19,8 +20,8 @@ bool identifier_character(unsigned char c) {
            c=='.' || c=='_' || c=='-' || c=='+' || c=='@' || c=='?' || c=='$';
 }
 
-std::string_view identifier(std::span<const std::uint8_t> bytes) {
-    const auto bounded = bytes.first(std::min<std::size_t>(bytes.size(), 257));
+std::string_view identifier(std::span<const std::uint8_t> bytes,std::size_t limit=256) {
+    const auto bounded = bytes.first(std::min(bytes.size(),limit+1));
     for (std::size_t i=0; i<bounded.size(); ++i) {
         const auto c=bounded[i];
         if (!c) return {reinterpret_cast<const char *>(bytes.data()),i};
@@ -529,7 +530,8 @@ bool Image::vectorcall_entry(std::uint32_t target) const {
 }
 
 namespace {
-std::string_view import_symbol(const Image &image, std::uint64_t thunk, std::array<char, 8> &ordinal) {
+std::string_view import_symbol(const Image &image, std::uint64_t thunk, std::array<char, 8> &ordinal,
+                               bool compact=false) {
     if (thunk & (UINT64_C(1) << 63)) {
         if (thunk & UINT64_C(0x7fffffffffff0000)) return {};
         ordinal[0] = '#';
@@ -538,31 +540,57 @@ std::string_view import_symbol(const Image &image, std::uint64_t thunk, std::arr
     }
     if (!thunk || thunk > UINT32_MAX) return {};
     const auto record = image.at(static_cast<std::uint32_t>(thunk));
-    return record.size() < 3 ? std::string_view{} : identifier(record.subspan(2));
-}
+    if (record.size()<3) return {};
+    // A long MSVC signature can still have a short, explicit path. The
+    // larger input window is never copied verbatim into the output.
+    return identifier(record.subspan(2),compact && record[2]=='?' ? 1024 : 256);
 }
 
-std::string Image::import_slot_name(std::uint32_t slot) const {
-    if (symbols) {
-        const auto name=symbols->load(*this).slot_name(slot);
-        if (name.empty() || name.size()>96 || !std::all_of(name.begin(),name.end(),identifier_character)) return {};
-        return "got:"+std::string(name);
+enum class ImportView { Raw, Slot, Thunk };
+std::string slot_label(const Image &image,std::uint32_t slot,ImportView view,bool repeated) {
+    const bool compact=view!=ImportView::Raw;
+    std::string_view module,name;
+    std::array<char,8> ordinal;
+    if (image.symbols) {
+        name=image.symbols->load(image).slot_name(slot);
+        if (name.empty() || name.size()>(compact ? 256u : 96u) ||
+            !std::all_of(name.begin(),name.end(),identifier_character)) return {};
+    } else {
+        if (!image.has_imports()) return {};
+        std::call_once(image.import_once,[&] { image.imports.emplace(import_ranges(image)); });
+        const auto &ranges=*image.imports;
+        const auto end=std::upper_bound(ranges.begin(),ranges.end(),slot,
+                                        [](auto value,const auto &r){return value<r.first;});
+        if (end==ranges.begin()) return {};
+        const auto &range=*std::prev(end);
+        const auto delta=slot-range.first;
+        if (delta%8 || delta/8>=range.count) return {};
+        const auto item=integer<std::uint64_t>(image.at(range.lookup+delta).data());
+        module=identifier(image.at(range.name));
+        if (module.empty()) return {};
+        name=import_symbol(image,item,ordinal,compact);
+        if (name.empty()) return {};
     }
-    if (!has_imports()) return {};
-    std::call_once(import_once, [&] { imports.emplace(import_ranges(*this)); });
-    const auto end=std::upper_bound(imports->begin(),imports->end(),slot,
-                                    [](auto value,const auto &r){return value<r.first;});
-    if (end==imports->begin()) return {};
-    const auto &range=*std::prev(end);
-    const auto delta=slot-range.first;
-    if (delta%8 || delta/8>=range.count) return {};
-    const auto item=integer<std::uint64_t>(at(range.lookup+delta).data());
-    const auto module=identifier(at(range.name));
-    if (module.empty()) return {};
-    std::array<char, 8> ordinal;
-    const auto name=import_symbol(*this, item, ordinal);
-    if (name.empty()) return {};
+    if (compact && (name.starts_with('?') || name.starts_with("_Z") || name.starts_with("__Z"))) {
+        auto label=compact_cpp_symbol(image,name,repeated);
+        if (!label.empty() && label.size()<=96) {
+            std::string out=image.symbols ? "got:" : "";
+            // A direct thunk already carries its executable RVA. For
+            // indirect calls keep the slot to distinguish overloads.
+            if (view==ImportView::Slot) out+="+0x"+hex_rva(slot)+" -> ";
+            if (!module.empty() && !repeated) out.append(module).push_back('!');
+            return out+label;
+        }
+    }
+    if (name.size()>(image.symbols ? 96u : 256u)) return {};
+    if (image.symbols) return "got:"+std::string(name);
+    if (view==ImportView::Thunk && repeated && name.front()!='#') return std::string(name);
     return std::string(module)+"!"+std::string(name);
+}
+} // namespace
+
+std::string Image::import_slot_name(std::uint32_t slot) const {
+    return slot_label(*this,slot,ImportView::Raw,false);
 }
 
 std::optional<std::uint32_t> Image::import_slot(std::string_view qualified) const {
@@ -615,7 +643,8 @@ const NoReturnImports &Image::nonreturning_imports() const {
                     (win && (name=="ExitProcess" || name=="ExitThread")) ||
                     (rtl && (name=="RtlExitUserProcess" || name=="RtlExitUserThread")))
                     exit_slots.exits.push_back(range.first+8*i);
-                else if ((cxx && (name=="__cxa_throw" || name=="__cxa_rethrow")) ||
+                else if ((cxx && (name=="__cxa_throw" || name=="__cxa_rethrow" ||
+                                  !libstdcpp_throw_abi(name).empty())) ||
                          (gcc && name=="_Unwind_Resume") || (vc && name=="_CxxThrowException"))
                     exit_slots.unwinds.push_back(range.first+8*i);
             }
@@ -626,8 +655,8 @@ const NoReturnImports &Image::nonreturning_imports() const {
     return exit_slots;
 }
 
-std::string import_target(const Image &image, std::uint32_t ip, const ZydisDecodedInstruction &ins,
-                          const ZydisDecodedOperand &operand) {
+static std::string target_label(const Image &image,std::uint32_t ip,const ZydisDecodedInstruction &ins,
+                                const ZydisDecodedOperand &operand,ImportView view,bool repeated) {
     if ((ins.mnemonic!=ZYDIS_MNEMONIC_CALL && ins.mnemonic!=ZYDIS_MNEMONIC_JMP) ||
         operand.type!=ZYDIS_OPERAND_TYPE_MEMORY || operand.size!=64 || operand.mem.base!=ZYDIS_REGISTER_RIP ||
         operand.mem.segment==ZYDIS_REGISTER_FS || operand.mem.segment==ZYDIS_REGISTER_GS ||
@@ -635,10 +664,15 @@ std::string import_target(const Image &image, std::uint32_t ip, const ZydisDecod
     ZyanU64 va;
     if (!ZYAN_SUCCESS(ZydisCalcAbsoluteAddress(&ins,&operand,image.pe.image_base+ip,&va))) return {};
     const auto slot=image.from_va(va);
-    return slot ? image.import_slot_name(*slot) : std::string{};
+    return slot ? slot_label(image,*slot,view,repeated) : std::string{};
 }
 
-std::string import_thunk_name(const Image &image,std::uint32_t ip) {
+std::string import_target(const Image &image,std::uint32_t ip,const ZydisDecodedInstruction &ins,
+                          const ZydisDecodedOperand &operand,bool compact,bool repeated) {
+    return target_label(image,ip,ins,operand,compact ? ImportView::Slot : ImportView::Raw,repeated);
+}
+
+std::string import_thunk_name(const Image &image,std::uint32_t ip,bool compact,bool repeated) {
     if (!image.has_imports()) return {};
     auto bytes=image.at(ip,true);
     if (bytes.size()>=4 && !std::memcmp(bytes.data(),"\xf3\x0f\x1e\xfa",4)) {
@@ -650,6 +684,6 @@ std::string import_thunk_name(const Image &image,std::uint32_t ip) {
     ZydisDecodedOperand ops[ZYDIS_MAX_OPERAND_COUNT_VISIBLE];
     if (!intel_decoder().read(bytes,ins,ops) || ins.mnemonic!=ZYDIS_MNEMONIC_JMP ||
         ins.meta.branch_type!=ZYDIS_BRANCH_TYPE_NEAR || ins.operand_count_visible!=1) return {};
-    return import_target(image,ip,ins,ops[0]);
+    return target_label(image,ip,ins,ops[0],compact ? ImportView::Thunk : ImportView::Raw,repeated);
 }
 } // namespace dfa::native

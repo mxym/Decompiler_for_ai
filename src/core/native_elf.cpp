@@ -1,5 +1,6 @@
 #include "native_elf.hpp"
 #include "native_image.hpp"
+#include "native_noreturn.hpp"
 #include "native_unwind.hpp"
 #include <array>
 #include <bit>
@@ -332,9 +333,10 @@ U32 dynamic_count(Bytes hash,bool gnu,NativeSymbols *table) {
 // ELF64 version-need layout, with an explicit dependency on this provider.
 struct RuntimeVersions {
     enum Provider { Unknown, Libc, Libgcc, Libstdcpp, ProviderCount };
-    enum Version : std::uint8_t { Absent, Other, V225, V24, V224, Gcc30, Cxx13, Std34 };
+    enum Version : std::uint8_t { Absent, Other, V225, V24, V224, Gcc30, Cxx13, Std };
     enum Binding { None, Exit, Unwind, BeginCatch };
     std::array<Version,512> version{};
+    std::array<U32,512> std_names{};
     Bytes indices;
 
     static Provider provider(std::string_view name) {
@@ -397,7 +399,10 @@ struct RuntimeVersions {
                     if (name=="GLIBC_2.24") version[id]=V224;
                 } else if (library==Libgcc && name=="GCC_3.0") version[id]=Gcc30;
                 else if (library==Libstdcpp && name=="CXXABI_1.3") version[id]=Cxx13;
-                else if (library==Libstdcpp && name=="GLIBCXX_3.4") version[id]=Std34;
+                else if (library==Libstdcpp && name.starts_with("GLIBCXX_3.4")) {
+                    version[id]=Std;
+                    std_names[id]=field<U32>(row,8);
+                }
                 supported|=version[id]!=Other;
             }
             records=records.subspan(bytes);
@@ -421,7 +426,11 @@ struct RuntimeVersions {
         case Cxx13:
             if (name=="__cxa_begin_catch") return BeginCatch;
             return name=="__cxa_throw" || name=="__cxa_rethrow" ? Unwind : None;
-        case Std34: return name=="_ZSt9terminatev" ? Exit : None;
+        case Std: {
+            const auto abi=string_at(strings,std_names[id]);
+            if (name=="_ZSt9terminatev") return abi=="GLIBCXX_3.4" ? Exit : None;
+            return !abi.empty() && libstdcpp_throw_abi(name)==abi ? Unwind : None;
+        }
         case V24: return name=="__stack_chk_fail" ? Exit : None;
         case V224: return name=="quick_exit" ? Exit : None;
         case V225:

@@ -1,5 +1,6 @@
 #include "native_debug.hpp"
 #include "native_image.hpp"
+#include "native_unwind.hpp"
 #include <array>
 #include <cstring>
 #include <list>
@@ -41,7 +42,51 @@ bool identifier(std::string_view name) {
     });
 }
 
+// MinGW .debug_frame has no sorted lookup table. Build one bounded
+// per-image index on demand. A failed parse must not publish a prefix.
+struct PeFrames {
+    struct Range { U64 begin,end; U32 offset; };
+    Bytes data;
+    std::vector<Range> ranges;
+    bool attempted=false;
+
+    void index() {
+        attempted=true;
+        require(!data.empty() && data.size()<=128u*1024);
+        std::vector<Range> rows;
+        U32 cie=UINT32_MAX,records=0;
+        for (U32 at=0;at<data.size();) {
+            const auto size=field<U32>(data,at);
+            require(++records<=4096 && size>=20 && size<=4096);
+            const auto record=slice(data,at,size+4);
+            const auto id=field<U32>(record,4);
+            if (id==UINT32_MAX) {
+                // MinGW v1, no augmentation, factors 1/-8, return column
+                // 32 saved at CFA-8. The entry CFA is RSP+8.
+                constexpr std::uint8_t initial[]{1,0,1,0x78,32,0x0c,7,8,0xa0,1,0,0,0,0,0,0};
+                require(size==20 && std::equal(std::begin(initial),std::end(initial),record.begin()+8));
+                cie=at;
+            } else {
+                const auto begin=field<U64>(record,8),length=field<U64>(record,16);
+                require(id==cie && length && length<=UINT64_MAX-begin);
+                rows.push_back({begin,begin+length,at});
+            }
+            at+=size+4;
+        }
+        std::sort(rows.begin(),rows.end(),[](const auto &a,const auto &b){return a.begin<b.begin;});
+        for (std::size_t i=1;i<rows.size();++i) require(rows[i-1].end<=rows[i].begin);
+        ranges=std::move(rows);
+    }
+    Bytes instructions(U64 begin,U32 size) {
+        if (!attempted) index();
+        const auto it=std::lower_bound(ranges.begin(),ranges.end(),begin,[](const auto &r,U64 pc){return r.begin<pc;});
+        require(it!=ranges.end() && it->begin==begin && it->end-begin==size);
+        return data.subspan(it->offset+24,field<U32>(data,it->offset)-20);
+    }
+};
+
 struct Sections {
+    PeFrames frames;
     Bytes info,abbrev,strings,offsets,addresses,aranges,locations,legacy_locations,ranges,legacy_ranges;
     void add(std::string_view name,Bytes file,U64 offset,U64 length) {
         Bytes *dest=nullptr;
@@ -92,7 +137,12 @@ struct Sections {
             const auto end=s.name.data()+s.name.size();
             const auto r=std::from_chars(s.name.data()+1,end,index,10);
             if (r.ec!=std::errc{} || r.ptr!=end || index<4) continue;
-            add(text_at(names,index,32),file,s.raw_offset,s.vsize ? std::min(s.vsize,s.raw_size) : s.raw_size);
+            const auto name=text_at(names,index,32);
+            if (name==".debug_frame") {
+                if (!frames.data.empty() || !s.vsize || s.vsize>s.raw_size ||
+                    U64(s.raw_offset)+s.vsize>file.size()) frames.attempted=true;
+                else frames.data=file.subspan(s.raw_offset,s.vsize);
+            } else add(name,file,s.raw_offset,s.vsize ? std::min(s.vsize,s.raw_size) : s.raw_size);
         }
     }
 };
@@ -130,8 +180,9 @@ enum Tag : U16 { Array=1,Class=2,Enumeration=4,Parameter=5,Member=0x0d,Pointer=0
                  TemplateType=0x2f,TemplateValue=0x30,Local=0x34,Volatile=0x35,Restrict=0x37,
                  GnuTemplate=0x4106,GnuTemplatePack=0x4107 };
 enum Attr : U16 { Storage=2,Name=3,ByteSize=0x0b,BitOffset=0x0c,BitSize=0x0d,LowPC=0x11,HighPC=0x12,
-                  Language=0x13,LowerBound=0x22,BitStride=0x2e,UpperBound=0x2f,
+                  Language=0x13,LowerBound=0x22,StartScope=0x2c,BitStride=0x2e,UpperBound=0x2f,
                   Origin=0x31,Artificial=0x34,Convention=0x36,Count=0x37,Location=0x38,Declaration=0x3c,
+                  FrameBase=0x40,
                   Encoding=0x3e,Specification=0x47,Type=0x49,Virtuality=0x4c,ObjectPointer=0x64,DataBitOffset=0x6b,
                   Allocated=0x4e,Associated=0x4f,DataLocation=0x50,ByteStride=0x51,Rank=0x71,GnuVector=0x2107,
                   Ranges=0x55,Linkage=0x6e,StringsBase=0x72,AddressBase=0x73,RangesBase=0x74,
@@ -173,6 +224,17 @@ std::vector<Code> abbreviations(Bytes data,U32 offset,U32 &budget) {
     return result;
 }
 
+// Internal form for one bounded DW_OP_fbreg and no other operation.
+constexpr U16 FrameRelative=0xfe;
+std::optional<U32> frame_displacement(Bytes expression) {
+    if (expression.size()<2 || expression.size()>4 || expression[0]!=0x91) return {};
+    Cursor offset{expression.subspan(1)};
+    try {
+        const auto n=offset.leb(true);
+        if (offset.data.empty() && (n<4096 || n>=UINT64_MAX-8191)) return static_cast<U32>(n);
+    } catch (const Unavailable &) {} // malformed optional location
+    return {};
+}
 struct Value {
     U16 form;
     U64 value;
@@ -209,6 +271,8 @@ Value read_value(Cursor &cursor,Attribute attr,Bytes unit) {
     case Data16: cursor.take(16); break;
     case Exprloc: {
         const auto expression=cursor.take(cursor.leb());
+        if (attr.kind==Storage)
+            if (auto offset=frame_displacement(expression)) return {FrameRelative,*offset};
         return {form,expression.size()==1 ? expression[0] : absent};
     }
     case Block: cursor.take(cursor.leb()); break;
@@ -237,7 +301,8 @@ struct Die {
     U16 tag=0;
     std::uint8_t storage_form=0,encoding=0;
     bool invalid=false,declaration=false,absolute_bit=false;
-    bool artificial:1=false,abstract_ref:1=false,has_template:1=false;
+    bool artificial:1=false,abstract_ref:1=false,has_template:1=false,stack_base:1=false,cfa_base:1=false;
+    bool scoped:1=false;
     Value name{0,0};
 };
 
@@ -393,8 +458,18 @@ struct Unit {
                         } else die.storage_form=UINT8_MAX;
                     }
                     break;
+                case FrameBase:
+                    if (die.tag==Subprogram && v.form==Exprloc) {
+                        die.stack_base=n==0x57; // DW_OP_reg7
+                        die.cfa_base=n==0x9c; // DW_OP_call_frame_cfa
+                    }
+                    break;
+                case StartScope: die.scoped=true; break;
                 case Storage:
-                    if ((die.tag==Parameter || die.tag==Local) && n<=UINT32_MAX &&
+                    if ((die.tag==Local || die.tag==Parameter) && v.form==FrameRelative) {
+                        die.storage=static_cast<U32>(n);
+                        die.storage_form=FrameRelative;
+                    } else if ((die.tag==Parameter || die.tag==Local) && n<=UINT32_MAX &&
                         (v.form==Exprloc || v.form==SecOffset || (!legacy && v.form==Loclistx))) {
                         die.storage=static_cast<U32>(n);
                         die.storage_form=static_cast<std::uint8_t>(v.form);
@@ -551,13 +626,14 @@ struct ListCursor {
 // Only a single DW_OP_regN describes a current physical register here.
 // Other expressions, including DW_OP_entry_value and fragments, leave gaps.
 struct Live { U64 begin,end; U32 reg; };
+struct StackLocation { U64 begin,end; U32 displacement; };
 struct Locations {
     const Unit &unit;
     const Unit::Function &function;
     Lists lists{};
     U32 remaining=2048;
 
-    std::vector<Live> ranges(const Die &die) {
+    std::vector<Live> ranges(const Die &die,std::vector<StackLocation> *stack=nullptr) {
         std::vector<Live> result;
         const auto limit=function.start+function.size;
         auto add=[&](U64 begin,U64 end,U32 op) {
@@ -579,11 +655,85 @@ struct Locations {
             previous=end;
             const auto expression=list.cursor.take(unit.legacy ? list.cursor.read(2) : list.cursor.leb());
             if (expression.size()==1) add(begin,end,expression[0]);
+            else if (stack && begin<end) {
+                if (auto value=frame_displacement(expression)) stack->push_back({begin,end,*value});
+            }
         }
         remaining-=initial-budget;
         return result;
     }
 };
+
+// Read one indexed ELF frame only. Accept a zR CIE with signed PC-relative
+// FDEs, code/data factors 1/-8, RIP saved at CFA-8 and initial CFA=RSP+8.
+// A changed base register, an expression, or an unsupported rule cancels
+// the entire mapping. The body checks every decoded instruction below.
+Bytes elf_frame(const Image &image,U32 entry,U32 end) {
+    const auto index=indexed_elf_fde(image,entry);
+    require(index.has_value());
+    const auto [frame,offset]=*index;
+    const auto data=image.at(frame);
+    const auto span=frame_range(image,data,frame,offset);
+    require(span && span->first==entry && span->second==end);
+    const auto size=field<U32>(data,offset);
+    require(size>=13 && size<=4096);
+    const auto fde=slice(data,offset,4+size);
+    const auto back=field<U32>(fde,4);
+    const auto base=U64(offset)+4-back;
+    const auto length=field<U32>(data,base);
+    require(length>=18 && length<=32 && fde[16]==0);
+    const auto cie=slice(data,base+8,length-4);
+    constexpr std::uint8_t initial[]{1,'z','R',0,1,0x78,16,1,0x1b,0x0c,7,8,0x90,1};
+    require(std::equal(std::begin(initial),std::end(initial),cie.begin()) &&
+            std::all_of(cie.begin()+sizeof(initial),cie.end(),[](auto b){return b==0;}));
+
+    return fde.subspan(17);
+}
+
+void fixed_cfa(DebugTypes::Locals &out,Bytes program,U32 entry,U32 end,bool pe) {
+    std::vector<DebugTypes::Locals::Cfa> rows{{entry,8}};
+    Cursor rules{program};
+    std::array<U32,8> saved{};
+    U32 depth=0,ip=entry,cfa=8;
+    while (!rules.data.empty()) {
+        const auto op=rules.read(1);
+        if (!op) continue;
+        if ((op&0xc0)==0x40 || (op>=2 && op<=4)) {
+            const auto delta=op>=0x40 ? op&63 : rules.read(1u<<(op-2));
+            require(delta && delta<=end-ip);
+            ip+=static_cast<U32>(delta);
+        } else if ((op&0xc0)==0x80) {
+            // A GPR spill must be above the local allocation. Its
+            // farthest offset gives a lower bound on the pushed bytes.
+            const auto distance=rules.leb();
+            require((op&63)<16 && (op&63)!=7 && distance>=2 && distance<=1024);
+            out.saved=std::max(out.saved,static_cast<U32>(distance-1)*8);
+        } else if (pe && (op&0xc0)==0xc0) {
+            require((op&63)<16 && (op&63)!=7); // restore a GPR
+        } else if (op==0x0a) {
+            require(depth<saved.size());
+            saved[depth++]=cfa;
+        } else if (op==0x0b || op==0x0e) {
+            if (op==0x0b) {
+                require(depth);
+                cfa=saved[--depth];
+            } else {
+                const auto value=rules.leb();
+                require(value && value<=8192 && !(value%8));
+                cfa=static_cast<U32>(value);
+            }
+            require(ip>entry && ip<end);
+            if (rows.back().ip==ip) rows.back().bytes=cfa;
+            else {
+                require(rows.size()<512);
+                rows.push_back({ip,cfa});
+            }
+        } else throw Unavailable{};
+    }
+    require(!depth);
+    rows.push_back({end,0});
+    out.cfa=std::move(rows);
+}
 
 std::span<const U32> argument_registers(bool sysv) {
     static constexpr U32 elf[]={5,4,1,2,8,9},win[]={2,1,8,9};
@@ -1025,6 +1175,77 @@ struct Builder {
         if (std::none_of(out.pointees.begin(),out.pointees.end(),[](const auto &r){return !r.second.empty();}))
             return {};
         return out;
+    }
+    // Local storage needs an explicit frame base and single-operation
+    // locations. Never bridge a gap, even when the slot is reused.
+    void stack_slots(const Image &image,const Unit::Function &fn,const DebugTypes::Function &prototype,
+                     DebugTypes::Locals &out,PeFrames &frames) const {
+        const auto &function=unit.dies[fn.index];
+        const bool cfa=function.cfa_base && (image.is_elf() || (!image.symbols && !frames.data.empty()));
+        if ((!function.stack_base && !cfa) || fn.size>UINT32_MAX-prototype.entry) return;
+        std::size_t remaining=1024;
+        Locations reader{unit,fn};
+        if (function.after-fn.index>4096) return;
+        bool named=false;
+        auto collect=[&](const Die &d,bool direct) {
+            if ((d.tag!=Local && d.tag!=Parameter) || !d.storage_form || d.declaration) return;
+            std::vector<StackLocation> live;
+            if (d.storage_form==FrameRelative) live.push_back({fn.start,fn.start+fn.size,d.storage});
+            else reader.ranges(d,&live);
+            std::erase_if(live,[&](const StackLocation &r) {
+                if (!cfa) return r.displacement>=4096;
+                return !r.displacement || 0u-r.displacement>8192;
+            });
+            if (live.empty()) return;
+            const auto &source=origin(d);
+            Builder probe{unit,{},{}};
+            const auto value=probe.type(d.type ? d.type : source.type,1);
+            require(value.bytes && value.bytes<=4096);
+            std::string_view name;
+            if (direct && d.tag==Local && !d.artificial && !source.artificial && !d.scoped && !source.scoped &&
+                (cfa || d.storage_form==FrameRelative)) {
+                const auto n=unit.name(d.name.form ? d : source);
+                if (identifier(n) && std::none_of(prototype.parameters.begin(),prototype.parameters.end(),
+                        [&](const auto &p){return p.name==n;})) name=n;
+            }
+            std::vector<DebugTypes::Locals::Field> fields;
+            if (!name.empty()) {
+                named=true;
+                if (value.embedded) {
+                    const Record record{{},value.embedded,value.bytes,false};
+                    try { probe.members(record,unit.get(value.embedded),0,0,{},&fields); }
+                    catch (const Unavailable &) { fields.clear(); }
+                } else if (!value.union_id) {
+                    fields.push_back({{},0,value.bytes,value.array_count});
+                }
+            }
+            for (auto r:live) {
+                const auto displacement=cfa ? 0u-r.displacement : r.displacement;
+                require(out.slots.size()<128 && fields.size()<=remaining);
+                remaining-=fields.size();
+                const auto begin=prototype.entry+static_cast<U32>(r.begin-fn.start);
+                const auto end=prototype.entry+static_cast<U32>(r.end-fn.start);
+                out.slots.push_back({std::string(name),begin,end,displacement,value.bytes,fields});
+            }
+        };
+        unit.children(function,[&](const Die &d){collect(d,true);});
+        if (!named) {
+            out.slots.clear();
+            return;
+        }
+        // Inlined or nested scopes may reuse the same storage. Only keep
+        // their locations as blockers. Without a list, assume the whole
+        // function is live rather than guessing a lexical block's extent.
+        for (auto i=fn.index+1;i<function.after;i=unit.dies[i].after)
+            for (auto j=i+1;j<unit.dies[i].after;++j) collect(unit.dies[j],false);
+        if (cfa && !out.slots.empty()) {
+            const auto end=prototype.entry+static_cast<U32>(fn.size);
+            const auto extent=image.function_range(prototype.entry);
+            require(extent && extent->first==prototype.entry && extent->second==end);
+            const auto rules=image.is_elf() ? elf_frame(image,prototype.entry,end) :
+                frames.instructions(fn.start,fn.size);
+            fixed_cfa(out,rules,prototype.entry,end,!image.symbols);
+        }
     }
     DebugTypes::Function build(const Unit::Function &fn,U32 entry,bool sysv) {
         const auto &function=unit.dies[fn.index];
@@ -1491,6 +1712,8 @@ std::optional<DebugTypes::Function> DebugTypes::lookup(const Image &image,std::u
             if (locals) {
                 try { *locals=builder.local_pointers(*function,result); }
                 catch (const Unavailable &) {} // optional variable locations
+                try { builder.stack_slots(image,*function,result,*locals,state->sections.frames); }
+                catch (const Unavailable &) { locals->slots.clear(); }
             }
             // Store both the CU start and the relative DIE. A nested lookup
             // may have switched or evicted the owning unit before fields().

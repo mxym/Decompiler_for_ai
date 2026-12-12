@@ -5,6 +5,35 @@
 #include <cstring>
 
 namespace dfa::native {
+// Exported libstdc++ helpers declared noreturn in bits/functexcept.h and
+// bits/regex_error.h. Both MinGW and ELF use the complete Itanium name.
+// Match the overload exactly. No prefix is enough to stop a path.
+std::string_view libstdcpp_throw_abi(std::string_view name) {
+    if (!name.starts_with("_ZSt") || name.size()<19 || name.size()>64) return {};
+    if (name=="_ZSt16__throw_bad_castv") return "GLIBCXX_3.4";
+    if (name=="_ZSt17__throw_bad_allocv") return "GLIBCXX_3.4";
+    if (name=="_ZSt18__throw_bad_typeidv") return "GLIBCXX_3.4";
+    if (name=="_ZSt19__throw_ios_failurePKc") return "GLIBCXX_3.4";
+    if (name=="_ZSt19__throw_ios_failurePKci") return "GLIBCXX_3.4.26";
+    if (name=="_ZSt19__throw_logic_errorPKc") return "GLIBCXX_3.4";
+    if (name=="_ZSt19__throw_range_errorPKc") return "GLIBCXX_3.4";
+    if (name=="_ZSt19__throw_regex_errorNSt15regex_constants10error_typeE") return "GLIBCXX_3.4.15";
+    if (name=="_ZSt20__throw_domain_errorPKc") return "GLIBCXX_3.4";
+    if (name=="_ZSt20__throw_future_errori") return "GLIBCXX_3.4.14";
+    if (name=="_ZSt20__throw_length_errorPKc") return "GLIBCXX_3.4";
+    if (name=="_ZSt20__throw_out_of_rangePKc") return "GLIBCXX_3.4";
+    if (name=="_ZSt20__throw_system_errori") return "GLIBCXX_3.4.11";
+    if (name=="_ZSt21__throw_bad_exceptionv") return "GLIBCXX_3.4";
+    if (name=="_ZSt21__throw_runtime_errorPKc") return "GLIBCXX_3.4";
+    if (name=="_ZSt22__throw_overflow_errorPKc") return "GLIBCXX_3.4";
+    if (name=="_ZSt23__throw_underflow_errorPKc") return "GLIBCXX_3.4";
+    if (name=="_ZSt24__throw_invalid_argumentPKc") return "GLIBCXX_3.4";
+    if (name=="_ZSt24__throw_out_of_range_fmtPKcz") return "GLIBCXX_3.4.20";
+    if (name=="_ZSt25__throw_bad_function_callv") return "GLIBCXX_3.4.14";
+    if (name=="_ZSt28__throw_bad_array_new_lengthv") return "GLIBCXX_3.4.29";
+    return {};
+}
+
 namespace {
 constexpr unsigned wrapper_extent=512;
 
@@ -41,6 +70,9 @@ ControlStep control_step(std::span<const std::uint8_t> bytes,bool closed,std::ui
 }
 bool NoReturnCalls::candidate_tail(std::uint32_t entry,std::span<const std::uint8_t> code) const {
     for (auto n=code.size();n;--n) {
+        // A final direct CALL followed by alignment NOPs can lead into
+        // a group of helpers. This is only a filter for the full walk.
+        if (n>=5 && n<code.size() && code.size()-n<=8 && code[n-5]==0xe8 && code[n]==0x90) return true;
         if (n>=2 && code[n-2]==0xcd && code[n-1]==0x29 && windows_user_subsystem(image.pe.subsystem)) return true;
         const auto after=std::int64_t(entry)+static_cast<std::int64_t>(n);
         auto closes=[&](std::int32_t disp,bool jump) {
@@ -233,9 +265,27 @@ bool NoReturnCalls::closed_wrapper(std::uint32_t entry) const {
         const auto &page=pages[entry>>16];
         if (!page || !page->possible_branching[(entry&65535)>>4]) return false;
     }
-    const auto range=image.function_range(entry);
-    if (!range || range->first!=entry || range->second-entry>wrapper_extent) return false;
-    const auto size=range->second-entry;
+    // Each body can have at most one pending final call. A back edge
+    // closes the group only after *all* local successors in every member
+    // have been checked. At least one real terminal path must exist.
+    std::array<std::uint32_t,4> chain;
+    bool exits=false;
+    for (unsigned i=0;i<chain.size();++i) {
+        chain[i]=entry;
+        std::optional<std::uint32_t> next;
+        if (!closed_member(entry,i!=0,next,exits)) return false;
+        if (!next) return !i || exits;
+        for (unsigned j=0;j<=i;++j) if (chain[j]==*next) return exits;
+        entry=*next;
+    }
+    return false;
+}
+
+bool NoReturnCalls::closed_member(std::uint32_t entry,bool nested,
+                                  std::optional<std::uint32_t> &next,bool &exits) const {
+    const auto range=image.runtime_piece(entry);
+    if (!range || range->begin!=entry || range->end-entry>wrapper_extent) return false;
+    const auto size=range->end-entry;
     const auto code=code_at(entry);
     if (code.size()<size || !image.contiguous_code(entry,size) || !candidate_tail(entry,code.first(size))) return false;
     std::bitset<wrapper_extent> starts, occupied;
@@ -257,33 +307,46 @@ bool NoReturnCalls::closed_wrapper(std::uint32_t entry) const {
                 occupied.set(off+i);
             }
             const auto after=off+step.length;
-            if (step.kind==xref::Trap) break;
+            if (step.kind==xref::Trap) { exits=true; break; }
             const bool call=step.kind==xref::Call, jump=step.kind==xref::Jump, cond=step.kind==xref::Conditional;
             if (call || jump || cond) {
                 if (step.relative) {
                     const auto dest=std::int64_t(entry)+after+step.displacement;
                     if (dest<0 || dest>=image.pe.image_size) return false;
                     const auto target=static_cast<std::uint32_t>(dest);
-                    if (!call && target>=entry && target<range->second) {
+                    if (!call && target>=entry && target<range->end) {
                         if (jump) { off=target-entry; continue; }
                         if (top==pending.size()) return false;
                         pending[top++]=target-entry;
                     } else {
                         const auto stop=thunk(target);
                         if (stop==Stop::Unwind) return false;
-                        if (stop==Stop::Exit && !cond) break;
+                        if (stop==Stop::Exit && !cond) { exits=true; break; }
                         if (stop==Stop::None && !call) return false;
+                        if (call && step.length==5 && code[off]==0xe8 && size>after && size-after<=8 &&
+                            std::all_of(code.begin()+after,code.begin()+size,[](auto b){return b==0x90;})) {
+                            if (next || !target || (target>entry && target<range->end)) return false;
+                            next=target;
+                            break;
+                        }
                     }
                 } else {
                     if (cond) return false;
                     const auto stop=through_slot(entry+off,jump);
                     if (stop==Stop::Unwind) return false;
-                    if (stop==Stop::Exit) break;
+                    if (stop==Stop::Exit) { exits=true; break; }
                     if (jump) return false;
                 }
             }
             off=after;
         }
+    }
+    if (nested || next) {
+        // Never carry a proof across a possible local catch, a chained
+        // unwind row, an inferred boundary or inconsistent stack data.
+        if (range->handler_data || range->entry!=entry || range->entry_end!=range->end) return false;
+        const auto frame=image.fixed_stack_allocation(range->end-1);
+        if (!frame || frame->begin!=entry || frame->end!=range->end) return false;
     }
     return true;
 }

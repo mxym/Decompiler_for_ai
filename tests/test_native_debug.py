@@ -483,6 +483,82 @@ def cast_record(kind, issue=None, local=False):
     return data
 
 
+
+def stack_record(issue=None, cfi=False, intervals=None, win=False):
+    # A fixed allocation with a direct RSP frame base and DW_OP_fbreg.
+    abbrev = bytes([
+        1, 0x11, 1, 0, 0,
+        2, 0x24, 0, 0x0b, 11, 0x3e, 11, 0, 0,
+        3, 0x13, 1, 3, 8, 0x0b, 11, 0, 0,
+        4, 0x0d, 0, 3, 8, 0x49, 19, 0x38, 11, 0, 0,
+        5, 0x2e, 1, 3, 8, 0x49, 19, 0x11, 1, 0x12, 6, 0x40, 24, 0, 0,
+        6, 5, 0, 3, 8, 0x49, 19, 0, 0,
+        7, 0x34, 0, 3, 8, 0x49, 19, 2, 23 if intervals is not None else 24, 0, 0,
+        8, 5, 0, 3, 8, 0x49, 19, 2, 24, 0, 0,
+        9, 0x0b, 1, 0, 0, 0])
+    code = bytes.fromhex("48 83 ec 18 89 3c 24")
+    code += bytes.fromhex("0f b7 04 24" if issue == "narrow" else "8b 04 24")
+    code += bytes.fromhex("48 83 c4") + bytes([0x20 if issue == "unbalanced" else 0x18, 0xc3])
+    if win:
+        code = bytes.fromhex("53 48 83 ec 10 89 0c 24 8b 04 24 48 83 c4 10 5b c3")
+    va = 0x140001020 if win else 0x401020
+    info = bytearray(4) + struct.pack("<HBBI", 5, 1, 8, 0) + b"\x01"
+    scalar = len(info)
+    info += b"\x02\x04\x07"
+    line = len(info)
+    info += b"\x03Line\0\x08\x04fee\0" + u32(scalar) + b"\0\0"
+    info += b"\x05add_tax\0" + u32(scalar) + struct.pack("<QI", va, len(code))
+    info += bytes([1, 0x9c if cfi else {"rbp": 0x56, "cfa": 0x9c}.get(issue, 0x57)])
+    location = {"below": b"\x91\x7c", "past": b"\x91\x18", "short": b"\x91\x80",
+                "overlap": b"\x91\x14", "piece": b"\x91\0\x93\x04"}.get(issue, b"\x91\0")
+    if cfi:
+        location = b"\x91\x60"  # -32 from caller's stack pointer
+    if issue == "spill":
+        info += b"\x08cents\0" + u32(scalar) + bytes([len(location)]) + location
+    else:
+        info += b"\x06cents\0" + u32(scalar)
+    info += b"\x07draft\0" + u32(scalar if issue == "scalar" else line)
+    info += u32(12) if intervals is not None else bytes([len(location)]) + location
+    if issue == "nested":
+        info += b"\x09\x07temp\0" + u32(scalar) + bytes([len(location)]) + location + b"\0"
+    if issue == "ambiguous":
+        info += b"\x07other\0" + u32(line) + bytes([len(location)]) + location
+    info += b"\0\0"
+    info[:4] = u32(len(info)-4)
+    sections = {".debug_info": info, ".debug_abbrev": abbrev}
+    if intervals is not None:
+        rows = b"".join(struct.pack("<BQBB", 8, va+start, size, len(location)) + location
+                        for start, size in intervals) + b"\0"
+        sections[".debug_loclists"] = struct.pack("<IHBBI", len(rows)+8, 5, 8, 0, 0) + rows
+    if win:
+        # MinGW CIE, FDE and native unwind info agree on PUSH RBX / SUB rsp,16.
+        cie = bytes.fromhex("14 00 00 00 ff ff ff ff 01 00 01 78 20 0c 07 08 a0 01 00 00 00 00 00 00")
+        rules = bytes.fromhex("41 0e 10 83 02 44 0e 20 4a 0e 10 41 c3 0e 08 00")
+        fde = struct.pack("<IIQQ", 36, 0, va, len(code)) + rules
+        if issue != "missing":
+            sections[".debug_frame"] = cie + fde * (2 if issue == "duplicate" else 1)
+        data = with_pe(sections)
+        data[0x420:0x420+len(code)] = code
+        struct.pack_into("<II", data, 0x98+136, 0x2020, 12)
+        struct.pack_into("<III", data, 0x620, 0x1020, 0x1020+len(code), 0x2060)
+        data[0x660:0x668] = bytes.fromhex("01 05 02 00 05 12 01 30")
+        return data
+    data = with_elf(sections)
+    data[0x220:0x220+len(code)] = code
+    for size in (0x440, 0x540):
+        struct.pack_into("<Q", data, size, len(code))
+    if cfi:
+        # One indexed zR FDE. After SUB rsp,24 the CFA is rsp+32.
+        struct.pack_into("<H", data, 56, 4)
+        struct.pack_into("<QQ", data, 64+2*56+32, 0xa0, 0xa0)
+        struct.pack_into("<IIQQQQQQ", data, 64+3*56, 0x6474e550, 4, 0x320, 0x402020, 0x402020, 20, 20, 4)
+        struct.pack_into("<IiIii", data, 0x320, 0x3b031b01, 28, 1, -0x1000, 0x38)
+        data[0x340:0x358] = bytes.fromhex("14 00 00 00 00 00 00 00 01 7a 52 00 01 78 10 01 1b 0c 07 08 90 01 00 00")
+        rules = bytes([0x44, 0x0e, 32, 0x4a, 0x0e, 8])
+        struct.pack_into("<IIiiB6sx", data, 0x358, 20, 28, 0x1020-0x2060, len(code), 0, rules)
+    return data
+
+
 def method(issue=None):
     # A C++ declaration, a concrete function plus an optional GCC abstract
     # instance. The base at byte zero can supply inherited fields.
@@ -774,6 +850,54 @@ def check(exe, root):
             answer = query(cast_record(kind, issue, local=True))
             assert "DWARF u16 add_tax(Order* order)" in answer["scope"], (kind, issue, answer)
             assert "->tax" not in str(answer), (kind, issue, answer)
+
+    data = stack_record()
+    answer = query(data)
+    assert "draft.fee=cents" in str(answer["lines"]), answer
+    assert "mem32[&draft.fee]" in str(query(data, "--decompile=1020")["lines"])
+    assert "draft" not in str(query(data, "--function-asm=1020"))
+    assert "draft=cents" in str(query(stack_record("scalar"))["lines"])
+    narrow = query(stack_record("narrow"))
+    assert str(narrow["lines"]).count("draft.fee") == 1, narrow
+    for issue in ("rbp", "cfa", "below", "past", "short", "piece", "overlap", "ambiguous", "unbalanced"):
+        answer = query(stack_record(issue))
+        assert "DWARF u32 add_tax(u32 cents)" in answer["scope"], (issue, answer)
+        assert "draft" not in str(answer["lines"]) and "other" not in str(answer["lines"]), (issue, answer)
+
+    for cfi in (False, True):
+        for conflict in ("spill", "nested"):
+            answer = query(stack_record(conflict, cfi=cfi))
+            assert "DWARF" in answer["scope"] and "draft" not in str(answer["lines"]), answer
+    for intervals in (None, [(4, 6)], [(4, 3), (7, 3)]):
+        answer = query(stack_record(cfi=True, intervals=intervals))
+        assert str(answer["lines"]).count("draft.fee") == 2, (intervals, answer)
+    partial = query(stack_record(cfi=True, intervals=[(4, 3), (8, 2)]))
+    assert str(partial["lines"]).count("draft.fee") == 1, partial
+    for intervals in ([], [(5, 4)], [(4, 3), (6, 4)], [(4, 12)]):
+        assert "draft" not in str(query(stack_record(cfi=True, intervals=intervals))["lines"])
+    # Contradictory index, register, allocation and instruction boundaries.
+    for pos, byte in ((0x320, 2), (0x352, 6), (0x353, 16), (0x364, 14), (0x369, 0x43),
+                      (0x36a, 0x0d), (0x36b, 24), (0x36c, 0x49), (0x36e, 16), (0x36f, 0x0b)):
+        data = stack_record(cfi=True)
+        data[pos] = byte
+        answer = query(data)
+        assert "draft" not in str(answer["lines"]), (pos, answer)
+
+    data = stack_record(cfi=True, win=True)
+    answer = query(data)
+    assert "draft.fee=cents" in str(answer["lines"]), answer
+    assert "draft" not in str(query(data, "--function-asm=1020"))
+    for issue in ("missing", "duplicate", "spill", "nested"):
+        answer = query(stack_record(issue, cfi=True, win=True))
+        assert "DWARF" in answer["scope"] and "draft" not in str(answer["lines"]), answer
+    # Contradictory .pdata, .xdata, instruction, CIE and FDE evidence.
+    for pos, byte in ((0x624, 0x32), (0x660, 0x21), (0x664, 4), (0x665, 0x22),
+                      (0x667, 0x60), (0x42f, 0x5e), (0xc0e, 6), (0xc1c, 8),
+                      (0xc28, 16), (0xc34, 3), (0xc37, 24), (0xc3e, 16)):
+        data = stack_record(cfi=True, win=True)
+        data[pos] = byte
+        answer = query(data)
+        assert "DWARF" in answer["scope"] and "draft" not in str(answer["lines"]), (pos, answer)
     for case in (None, "abstract", "origin_only", "nonempty", "inherited", "vptr", "clang_vptr"):
         answer = query(method(case))
         assert "DWARF u32 compare(Invoice* this, Invoice& rhs)" in answer["scope"], answer

@@ -353,8 +353,10 @@ void share_results(const Image &image,const FunctionCode &code,FunctionBody &bod
     std::map<U32,Exit> targets;
     for (std::size_t i=1;i<size;++i) {
         const auto &ret=rows[at(i)],&label=rows[at(i-1)];
-        if (ret.kind!=Kind::ReturnValue || ret.op->ins.mnemonic!=ZYDIS_MNEMONIC_RET ||
-            !ret.result_bits || label.kind!=Kind::Text || label.text!="L"+hex_rva(label.rva)+":" ||
+        if ((ret.kind!=Kind::ReturnValue && ret.kind!=Kind::Statement) ||
+            ret.op->ins.mnemonic!=ZYDIS_MNEMONIC_RET || ret.op->ins.operand_width!=64 ||
+            ret.op->ins.meta.branch_type!=ZYDIS_BRANCH_TYPE_NEAR || ret.op->ins.operand_count_visible ||
+            label.kind!=Kind::Text || label.text!="L"+hex_rva(label.rva)+":" ||
             label.rva>ret.rva || label.indented!=ret.indented || anchored(image,code,ret.rva) ||
             anchored(image,code,label.rva)) continue;
         const auto start=code.ops.find(label.rva);
@@ -363,6 +365,9 @@ void share_results(const Image &image,const FunctionCode &code,FunctionBody &bod
         if (label.rva<ret.rva && (ret.op->incoming || !restores(code,hidden,label.rva,ret.rva,true))) continue;
         const auto &[ip,prev]=*std::prev(start);
         const bool contiguous=std::uint64_t(ip)+prev.ins.length==label.rva;
+        // Leave a loop exit to the rotated-loop pass. It may use break.
+        if (!ret.result_bits && contiguous && prev.ins.meta.category==ZYDIS_CATEGORY_COND_BR &&
+            prev.direct && *prev.direct<ip) continue;
         if (contiguous && restore_op(prev) && std::binary_search(hidden.begin(),hidden.end(),ip)) continue;
         const bool fall=contiguous && !prev.no_return &&
             prev.ins.meta.category!=ZYDIS_CATEGORY_UNCOND_BR && !terminal_instruction(prev.ins,image.pe.subsystem);
@@ -376,7 +381,7 @@ void share_results(const Image &image,const FunctionCode &code,FunctionBody &bod
         const auto found=targets.find(*row.op->direct);
         if (found==targets.end()) continue;
         const bool jump=row.kind==Kind::Statement && row.op->ins.mnemonic==ZYDIS_MNEMONIC_JMP;
-        if (!jump && (row.kind!=Kind::Condition && row.kind!=Kind::LoadedCondition)) continue;
+        if (!jump && !row.conditional()) continue;
         auto it=code.ops.find(row.rva);
         unsigned left=2u*row.op->comparisons+1;
         while (it!=code.ops.end() && left && !anchored(image,code,it->first)) {
@@ -394,10 +399,15 @@ void share_results(const Image &image,const FunctionCode &code,FunctionBody &bod
     for (const auto &[ip,exit]:targets) {
         if (exit.seen!=exit.expected) continue;
         const auto &ret=rows[at(exit.marker+1)];
-        for (auto branch:exit.branches) branch->result_bits=ret.result_bits;
+        for (auto branch:exit.branches) {
+            branch->result_bits=ret.result_bits;
+            // 'ret' describes only the machine transfer. Do not infer
+            // a void return type or consume a preceding assignment.
+            branch->bare_exit=!ret.result_bits;
+        }
         skip.push_back(at(exit.marker));
         bool keep=exit.fall;
-        if (keep && exit.marker) {
+        if (keep && exit.marker && ret.result_bits) {
             auto &prior=rows[at(exit.marker-1)];
             if (prior.compact_count==1 && is_result(prior,ret,ret.result_bits,false) &&
                 std::uint64_t(prior.rva)+prior.op->ins.length==ip && !anchored(image,code,prior.rva)) {
@@ -420,6 +430,7 @@ void compact_results(const Image &image,const FunctionCode &code,FunctionBody &b
                      std::span<const U32> hidden) {
     if (!body.candidate_bits) share_results(image,code,body,hidden);
     auto &index=body.compact_rows;
+    if (!index.empty()) body.has_short_assembly=false;
     std::size_t count=0;
     for (auto current:index) {
         const auto &ret=body.rows[current];
@@ -434,6 +445,7 @@ void compact_results(const Image &image,const FunctionCode &code,FunctionBody &b
                 continue;
             }
         }
+        body.has_short_assembly|=ret.short_assembly();
         index[count++]=current;
     }
     index.resize(count);

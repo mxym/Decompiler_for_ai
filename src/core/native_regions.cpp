@@ -258,7 +258,7 @@ void compact_loops(const Image &image,const FunctionCode &code,FunctionBody &bod
     auto row=[&](std::size_t i) -> const Row & {return body.compact_at(id(i));};
     auto named=[&](U32 ip) {return image.project && !image.project->label(ip).empty();};
     auto branch=[](const Row &r) {
-        return r.conditional() && !r.result_bits && r.region==RegionForm::None &&
+        return r.conditional() && !r.compact_exit() && r.region==RegionForm::None &&
                !r.op->guard && !r.op->loop_latch && r.op->destination;
     };
     std::vector<std::size_t> order;
@@ -266,7 +266,7 @@ void compact_loops(const Image &image,const FunctionCode &code,FunctionBody &bod
     for (std::size_t i=0;i+4<size;++i) {
         const auto &jump=row(i);
         if (jump.kind!=Kind::Statement || jump.op->ins.mnemonic!=ZYDIS_MNEMONIC_JMP ||
-            !jump.op->destination || !jump.op->direct || jump.result_bits ||
+            !jump.op->destination || !jump.op->direct || jump.compact_exit() ||
             *jump.op->direct<=jump.rva || jump.indented>=nesting_limit ||
             code.transfers.contains(jump.rva)) continue;
         const auto depth=jump.indented;
@@ -324,7 +324,7 @@ void compact_loops(const Image &image,const FunctionCode &code,FunctionBody &bod
         for (;tail<size && tail-check<=6;++tail) {
             const auto &r=row(tail);
             if (id(tail)>=body.rows.size() || r.indented!=depth || r.rva<row(tail-1).rva ||
-                r.kind==Kind::Text || r.conditional() || r.result_bits || !r.op || r.op->no_return ||
+                r.kind==Kind::Text || r.conditional() || r.compact_exit() || !r.op || r.op->no_return ||
                 r.op->ins.meta.category==ZYDIS_CATEGORY_COND_BR ||
                 r.op->ins.meta.category==ZYDIS_CATEGORY_UNCOND_BR ||
                 terminal_instruction(r.op->ins,image.pe.subsystem)) break;

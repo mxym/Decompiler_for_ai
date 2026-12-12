@@ -42,7 +42,10 @@ def check(exe, root):
         assert other["rva"] == entry + 12 and last["rva"] == entry + 18
     outside, joined, returned, both = [row["text"] for row in rows[-4:]]
     assert "{" not in outside and f"goto L{side+9:x}" in outside, outside
-    assert "else" not in joined and f"goto L{shared+23:x}" in joined and f"L{shared+23:x}:" in joined, joined
+    assert joined=="if (!r8d) ret\nif (ecx) {\n mem32[rdx]=1\n ret\n}\nmem32[rdx]=2\nret", joined
+    physical = subprocess.check_output([exe, path, "--session"], input=f"decompile {shared:x} 40\n".encode())
+    shared_text = "\n".join(row["text"] for row in json.loads(physical)["lines"])
+    assert f"goto L{shared+23:x}" in shared_text and f"L{shared+23:x}:" in shared_text, shared_text
     assert "\n ret\n}\nmem32[rdx]=2" in returned, returned
     assert "if (edx && ecx) {" in both and "} else {" in both, both
 
@@ -338,7 +341,8 @@ def check_detached_exits(exe, root):
     results=run(exe,path,[f"explain {ip:x} 32" for ip in ips] +
                 ["decompile 1000 32", "explain 1000 1"] + ["next"]*7 + ["explain 1000 32"])
     first, child, shared, physical = map(text,results[:4])
-    assert "} else {\n if (!r8d) goto L1009\n [rdx]=eax\n}" in first, first
+    assert "} else {\n if (!r8d) ret\n [rdx]=eax\n}" in first, first
+    assert first.endswith("[rcx+4]=edx\nret") and "return " not in first, first
     assert first.count("[rcx]=eax")==first.count("[rcx+4]=edx")==1, first
     assert "goto L100a" in physical and "goto L1006" in physical, physical
     assert "\n".join(map(text,results[4:-1])) == first == text(results[-1])
@@ -349,6 +353,15 @@ def check_detached_exits(exe, root):
     assert f"if (r8d) {{\n [rdx]=eax\n goto L{ips[1]+6:x}\n}}\n[rdx]=ecx\nret" in child, child
     assert f"if (!r8d) {{\n [rdx]=ecx\n}}\n[rdx]=eax\ngoto L{ips[2]+6:x}" in shared, shared
     assert shared.count("[rdx]=eax")==shared.count("[rdx]=ecx")==1, shared
+    for note in ("1009 ; end of item\n", "1009 done\n"):
+        page, = run(exe, path, ["explain 1000 40"], note)
+        assert "goto L1009" in text(page) and "if (!r8d) ret" not in text(page), page
+    # Do not hide stack adjustment performed by RET imm16.
+    adjusted = rows[0].replace("04 c3", "04 c2 08 00").replace("74 06", "74 08")
+    adjusted = adjusted.replace("74 fa", "74 f8").replace("eb f3", "eb f1")
+    path.write_bytes(program([bytes.fromhex(adjusted)])[0])
+    page, = run(exe, path, ["explain 1000 40"])
+    assert "if (!r8d) ret" not in text(page) and "ret " in text(page), page
 
 
 def check_shared_closes(exe, root):

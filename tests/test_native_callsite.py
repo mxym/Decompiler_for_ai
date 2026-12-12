@@ -9,7 +9,7 @@ import sys
 import tempfile
 
 from test_native_query import image as pe_image, program
-from test_native_elf import image as elf
+from test_native_elf import image as elf, linked
 
 
 def run(exe, path, commands, project=""):
@@ -276,6 +276,70 @@ def check_repeated_imports(exe, root):
     assert module+"!#9" in text(imported(module, ordinal=True)[0])
 
 
+def check_cpp_imports(exe, root):
+    path = root/"shop.dll"
+    def install(symbols, sequence):
+        data = pe_image()
+        data.extend(bytes(0x1400-len(data)))
+        section = 0x98+240+40
+        for at in (section+8, section+16):
+            struct.pack_into("<I", data, at, 0x1000)
+        struct.pack_into("<II", data, 0x98+120, 0x2020, 40)
+        struct.pack_into("<IIIII", data, 0x420, 0x2070, 0, 0, 0x2050, 0x20b0)
+        data[0x450:0x45a] = b"rates.dll\0"
+        pos = 0x500
+        for i, name in enumerate(symbols):
+            for table in (0x470, 0x4b0):
+                struct.pack_into("<Q", data, table+8*i, 0x2000+pos-0x400)
+            data[pos+2:pos+3+len(name)] = name.encode()+b"\0"
+            pos += len(name)+4
+        body = bytearray()
+        for i in sequence:
+            body += b"\xb9"+struct.pack("<I", i+1)
+            body += b"\xff\x15"+struct.pack("<i", 0x10b0+8*i-len(body)-6)
+        data[0x200:0x201+len(body)] = body+b"\xc3"
+        path.write_bytes(data)
+
+    names = ("?tax@Sale@cart@@QEBAHH@Z", "?tax@Sale@cart@@QEBAHN@Z", "ReportCost")
+    install(names, (0, 1, 2, 0, 1))
+    page, evidence, small, full, raw = run(exe, path, ["explain entry 1 3", "asm @1 2",
+                                                       "explain entry", "decompile entry", "function-asm entry"])
+    assert text(small).splitlines()[:5] == [
+        "call iat[+0x20b0 -> rates.dll!cart::Sale::tax] [ecx=1]",
+        "call iat[+0x20b8 -> rates.dll!cart::Sale::tax] [ecx=2]",
+        "call iat[rates.dll!ReportCost] [ecx=3]",
+        "call iat[+0x20b0 -> tax] [ecx=1]",
+        "call iat[+0x20b8 -> tax] [ecx=2]"], small
+    assert text(page) == text(small).splitlines()[3] and names[0] in text(evidence), (page, evidence)
+    assert all(text(r).count(x)==2 for r in (full, raw) for x in names[:2]), (full, raw)
+
+    # Long signatures can expose a short path. Never paste them verbatim,
+    # accept an incomplete symbol, or raise the ordinary name limit.
+    long_name = "?post@Bill@@QEAAXPEBU"+"Line"*80+"@@@Z"
+    install([long_name], [0])
+    small, full = run(exe, path, ["explain entry", "decompile entry"])
+    assert "iat[+0x20b0 -> rates.dll!Bill::post]" in text(small) and "LineLine" not in str(full)
+    for bad in (long_name[:-1], long_name.replace("Line", "Line!"), long_name.replace("Line", "Line"*4),
+                long_name.replace("Line", "L\0"), "Bill"*80):
+        install([bad], [0])
+        small, = run(exe, path, ["explain entry"])
+        assert "Bill::post" not in text(small) and "BillBill" not in text(small), small
+
+    path = root/"shop.so"
+    data = linked()
+    label = b"_ZN4Sale3taxE"+b"i"*96+b"\0"
+    data[0x660:0x660+len(label)] = label
+    struct.pack_into("<IBBHQQ", data, 0x530, 0x60, 0x12, 0, 0, 0, 0)
+    struct.pack_into("<Q", data, 0x700+5*64+32, 0x60+len(label))
+    data[0x230:0x23c] = bytes.fromhex("bf 07000000 ff 15")+struct.pack("<i", 0x30e0-0x103b)+b"\xc3"
+    struct.pack_into("<Q", data, 0x458, 12)
+    path.write_bytes(data)
+    plt, indirect, raw = run(exe, path, ["explain invoice", "explain refund", "function-asm refund"])
+    assert "call +0x1050 -> got:Sale::tax" in text(plt), plt
+    assert "call got[+0x30e0 -> Sale::tax] [edi=7]" in text(indirect), indirect
+    assert "Sale::tax" not in text(raw) and "iiiiiii" not in text(raw), raw
+
+
 def check_names(exe, root):
     path = root/"sale.so"
     data = elf()
@@ -428,6 +492,7 @@ if __name__ == "__main__":
         check_call_bytes(Path(sys.argv[1]).resolve(), Path(tmp))
         check_call_setup_extras(Path(sys.argv[1]).resolve(), Path(tmp))
         check_repeated_imports(Path(sys.argv[1]).resolve(), Path(tmp))
+        check_cpp_imports(Path(sys.argv[1]).resolve(), Path(tmp))
         check_names(Path(sys.argv[1]).resolve(), Path(tmp))
         check_msvc_returns(Path(sys.argv[1]).resolve(), Path(tmp))
     print("[PASS] native call setup and typed arguments")

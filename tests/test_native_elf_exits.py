@@ -127,6 +127,8 @@ def check(exe, root):
 
     resume = dict(name="_Unwind_Resume", soname="libgcc_s.so.1", version="GCC_3.0")
     throwing = dict(name="__cxa_throw", soname="libstdc++.so.6", version="CXXABI_1.3")
+    length = dict(throwing, name="_ZSt20__throw_length_errorPKc", version="GLIBCXX_3.4")
+    bounds = dict(throwing, name="_ZSt24__throw_out_of_range_fmtPKcz", version="GLIBCXX_3.4.20")
     positive = [{}, dict(plain=True), dict(name="exit"), dict(name="_exit"), dict(name="__assert_fail"),
                 dict(name="__stack_chk_fail", version="GLIBC_2.4"), dict(name="quick_exit", version="GLIBC_2.24"),
                 dict(indirect=True), resume, dict(resume, indirect=True), throwing, dict(throwing, name="__cxa_rethrow")]
@@ -138,6 +140,14 @@ def check(exe, root):
                 dict(resume, version="GCC_3.3"), dict(resume, name="_Unwind_Resume_or_Rethrow"),
                 dict(throwing, name="__cxa_begin_catch"), dict(throwing, version="CXXABI_1.3.9"),
                 dict(throwing, soname="libgcc_s.so.1"), dict(throwing, flags=2), dict(throwing, duplicate=True)]
+    positive += [length, bounds, dict(bounds, indirect=True),
+                 dict(length, name="_ZSt20__throw_system_errori", version="GLIBCXX_3.4.11"),
+                 dict(length, name="_ZSt25__throw_bad_function_callv", version="GLIBCXX_3.4.14"),
+                 dict(length, name="_ZSt19__throw_regex_errorNSt15regex_constants10error_typeE", version="GLIBCXX_3.4.15"),
+                 dict(length, name="_ZSt19__throw_ios_failurePKci", version="GLIBCXX_3.4.26"),
+                 dict(length, name="_ZSt28__throw_bad_array_new_lengthv", version="GLIBCXX_3.4.29")]
+    negative += [dict(bounds, version="GLIBCXX_3.4"), dict(length, soname="other.so"),
+                 dict(length, name="_ZSt20__throw_length_errorPKci"), dict(bounds, info=0x22)]
     for options in positive:
         fields, body = query(invoice(**options))
         assert "partial:" not in fields["scope"] and "partial:" not in body["scope"], (options, fields, body)
@@ -165,7 +175,7 @@ def check(exe, root):
     fields, _ = query(data)
     assert "extent ends at fall-through" in fields["scope"], fields
     # A real continuation always wins.
-    for options in ({}, dict(indirect=True), resume, dict(throwing, indirect=True)):
+    for options in ({}, dict(indirect=True), resume, dict(throwing, indirect=True), bounds):
         _, body = query(invoice(**options, trailer=bytes.fromhex("b8 2a000000 c3")))
         assert "42" in str(body) or "0x2a" in str(body), body
 

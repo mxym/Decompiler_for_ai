@@ -154,6 +154,7 @@ struct BodyRow {
     bool compact_label : 1 = false;
     bool saved_input : 1 = false;
     std::uint8_t preview_input : 3 = 0;
+    bool bare_exit : 1 = false;
     std::uint8_t indented = 0;
     RegionForm region = RegionForm::None;
     std::uint8_t result_bits = 0;
@@ -168,6 +169,8 @@ struct BodyRow {
         return kind==BodyRowKind::Condition || kind==BodyRowKind::LoadedCondition ||
                (kind==BodyRowKind::ShortAssembly && op->ins.meta.category==ZYDIS_CATEGORY_COND_BR);
     }
+    bool compact_exit() const { return bare_exit || result_bits; }
+    bool short_assembly() const { return kind==BodyRowKind::ShortAssembly && !compact_exit() && !op->names; }
     // ShortAssembly admits only direct Jcc with a known flag predicate.
     // Keep the compact opcode spelling until a structure needs its test.
     void structure(RegionForm form) {

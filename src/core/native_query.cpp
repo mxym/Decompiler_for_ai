@@ -868,7 +868,9 @@ NativeAnswer visit_native_session(const std::filesystem::path &path, std::option
             if (request.mode == NativeMode::References) {
                 std::lock_guard lock(reference_mutex);
                 if (!cache) {
-                    std::string purpose=image.symbols ? "refs-v1-native-symbols" : "refs-v23-record-bounds";
+                    // Unwind extents and known runtime exits change both
+                    // the roots and the set of reachable references.
+                    std::string purpose=image.symbols ? "refs-v2-native-runtime" : "refs-v24-runtime-exits";
                     if (member) purpose+=":zip:"+std::to_string(*member)+":"+std::to_string(crc);
                     std::error_code ec;
                     const auto size=cache_source ? cache_source->size() : member ? std::filesystem::file_size(path,ec) : bytes.size();

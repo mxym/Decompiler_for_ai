@@ -1047,6 +1047,11 @@ def check(exe, root):
     # calls the throwing helper. Keep exact module and symbol qualification.
     for dll, name, stops in (("libstdc++-6.dll","__cxa_throw",True),
                              ("LIBSTDC++-6.DLL","__cxa_rethrow",True),
+                             ("libstdc++-6.dll","_ZSt20__throw_length_errorPKc",True),
+                             ("libstdc++-6.dll","_ZSt24__throw_out_of_range_fmtPKcz",True),
+                             ("libstdc++-6.dll","_ZSt19__throw_ios_failurePKci",True),
+                             ("another.dll","_ZSt20__throw_length_errorPKc",False),
+                             ("libstdc++-6.dll","_ZSt20__throw_length_errorPKci",False),
                              ("libgcc_s_seh-1.dll","_Unwind_Resume",True),
                              ("vcruntime140.dll","_CxxThrowException",True),
                              ("libgcc_s_seh-1.dll","_Unwind_Resume_or_Rethrow",False),
@@ -1138,6 +1143,25 @@ def check(exe, root):
         callers=query("--xref=1070")
         assert ("ret" in str(body["lines"]))==falls_through
         assert ([r["rva"] for r in callers["lines"]]==[0x1005])==falls_through
+
+    # Two helpers can call each other on their final path. The other
+    # branch calls exit. All branches, ranges and frames must agree.
+    paired=bytearray(branching)
+    paired[0x220:0x233]=bytes.fromhex("48 83 ec 28 85 c9 74 05 e8 13 00 00 00 e8 2e 00 00 00 90")
+    paired[0x260:0x26a]=bytes.fromhex("48 83 ec 28 e8 b7 ff ff ff 90")
+    struct.pack_into("<II",paired,0x98+136,0x20a0,36)
+    struct.pack_into("<6I",paired,0x4ac,0x1020,0x1033,0x20d0,0x1060,0x106a,0x20e0)
+    paired[0x4d0:0x4d8]=paired[0x4e0:0x4e8]=bytes.fromhex("01 04 01 00 04 42 00 00")
+    for pos,edit in ((0,b""), (0x269,b"\xc3"), (0x267,b"\0"), (0x227,b"\x0a"),
+                     (0x4e0,b"\x09"), (0x4e5,b"\x32"), (0x4c0,b"\0"*4),
+                     (0x228,b"\x90"*5), (0x22e,b"\x32")):
+        sample=bytearray(paired)
+        sample[pos:pos+len(edit)]=edit
+        path.write_bytes(sample)
+        body=query("--function-asm=entry")
+        assert ("ret" in str(body["lines"]))==bool(edit), (pos,body)
+        callers=query("--xref=1070")
+        assert bool(callers["lines"])==bool(edit), (pos,callers)
 
     body=bytes.fromhex("85 c9 74 05 ba 07 00 00 00 89 d0 c3")
     joined,_=program([body])

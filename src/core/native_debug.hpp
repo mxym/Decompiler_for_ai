@@ -73,6 +73,10 @@ public:
             std::string name;
             std::uint32_t begin,end,type;
         };
+        // With CFA rows, slot offsets are distances below the caller's
+        // stack pointer. Otherwise they are displacements above RSP.
+        struct Cfa { std::uint32_t ip,bytes; };
+        std::vector<Cfa> cfa;
         std::uint32_t frame=0,saved=0;
         std::vector<Slot> slots;
         std::vector<Register> registers;
