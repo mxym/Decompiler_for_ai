@@ -382,6 +382,38 @@ def check(exe, root):
     old_paste=session(f"xref {at}\nasm 0x1020 1\nbytes off:0 2\nasm {ref['rva']} 1\n")
     assert old_paste[-1]["error"].startswith("ambiguous address")
 
+    # GCC can hoist a jump table LEA before a loop. The back edge skips the
+    # LEA but executes both the selector load and the unsigned guard again.
+    # Clobbering the base on just one case or skipping the guard must keep
+    # the alternate-entry qualification in all local views.
+    for writes,back,verified in (("41 ff c3",0xcf,True),("45 31 c0",0xcf,False),
+                                 ("41 ff c3",0xd7,False),("41 b0 10",0xcf,False)):
+        body=bytearray(b"\xcc"*0x58)
+        body[:0x18]=bytes.fromhex("4c 8d 05 49 00 00 00 0f b6 02 83 f8 01 77 21 49 63 04 80 4c 01 c0 ff e0")
+        body[0x18:0x1d]=bytes.fromhex("41 ff c2 eb 13")
+        body[0x20:0x25]=bytes.fromhex(writes+" eb 0b")
+        body[0x30:0x39]=bytes.fromhex("48 ff c2 48 39 ca 75")+bytes([back,0xc3])
+        struct.pack_into("<ii",body,0x50,0x18-0x50,0x20-0x50)
+        path.write_bytes(program([body])[0])
+        for mode in ("explain","decompile","function-asm","calls"):
+            view=query("--"+mode+"=entry","--native-limit=64")
+            assert ("alternate entry" not in view["scope"])==verified,(writes,back,mode,view)
+            if mode in ("explain","decompile"):
+                assert ("switch (" in str(view))==verified and "1:+0x1020" in str(view),view
+                for index in (0,1):
+                    def arm(address):
+                        return query(f"--{mode}={address:x}[{index}]","--native-limit=5")
+                    assert arm(0x100a)==arm(0x1016)==arm(0x1000)
+        # A size-optimized loop branches to its exit comparison before the
+        # selector load. The comparison sits outside the switch decode window.
+        if back==0xcf:
+            body[7:7]=bytes.fromhex("48 39 ca 74 31")
+            struct.pack_into("<i",body,3,0x1055-0x1007)
+            body[0x3c]=0xca
+            path.write_bytes(program([body])[0])
+            view=query("--explain=entry","--native-limit=64")
+            assert ("switch (" in str(view))==verified and "1:+0x1025" in str(view),view
+
     # Standard GCC-style bounded switch, with a table of signed offsets relative to .rdata.
     data = image()
     code = bytes.fromhex("83 f9 01 77 1b 4c 8d 05 f4 0f 00 00 89 c9 49 63 04 88 4c 01 c0 ff e0")

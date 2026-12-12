@@ -225,6 +225,7 @@ std::optional<SwitchTable> resolve(const Image &image, Window w, std::uint32_t s
     }
     // The table load and the final ADD may use different RIP-derived
     // addresses. Prove each register at the instruction that consumes it.
+    const auto selector_begin=first;
     auto base_at=[&](ZydisRegister r,int before,int definition) -> std::optional<std::int64_t> {
         // A full-width copy carries the producer's value as of the copy,
         // even when the source register is repurposed before the consumer.
@@ -259,6 +260,10 @@ std::optional<SwitchTable> resolve(const Image &image, Window w, std::uint32_t s
         !image.readonly_section(static_cast<std::uint32_t>(table),4u*count,true)) return {};
     const auto bytes=image.at(static_cast<std::uint32_t>(table));
     SwitchTable out{selector_ip,otherwise,first,std::move(selector),{}};
+    if (view==SwitchView::Cases && !computed && first<selector_begin && selector_begin<v.ip &&
+        mem.mem.base==base && table_def==origin_def)
+        out.loop=SwitchTable::Loop{selector_begin,v.ip,static_cast<std::uint32_t>(origin),
+            static_cast<unsigned>(ZydisRegisterGetId(mem.mem.index)),static_cast<unsigned>(ZydisRegisterGetId(base))};
     if (view==SwitchView::Cases) out.targets.reserve(count);
     std::vector<std::uint32_t> starts;
     starts.reserve(std::min(count,256u));
@@ -305,6 +310,35 @@ std::optional<SwitchTable> resolve(const Image &image, Window w, std::uint32_t s
     return out;
 }
 } // namespace
+
+void switch_coverage(const Image &image,std::map<std::uint32_t,SwitchTable> &tables,std::string &partial,
+                     std::uint32_t first,std::uint32_t last) {
+    bool unknown=false;
+    for (auto &[ip,table]:tables) {
+        // Only relax a complete local function. The global xref walk must
+        // still account for labels reached from outside this runtime extent.
+        if (table.alternate_entry && table.loop && partial.empty() && tables.size()==1) {
+            const auto fn=image.function_range(ip);
+            if (fn && first==fn->first && last<fn->second) {
+                const auto &loop=*table.loop;
+                const auto closed=switch_bound(image,first,fn->second,loop.load,ip,loop.index,loop.base,
+                                                table.targets,loop.header);
+                if (closed && !closed->partial && closed->base==loop.address && closed->maximum<table.targets.size())
+                    table.alternate_entry=false;
+            }
+        }
+        if (table.alternate_entry) {
+            if (!partial.empty()) partial+=", ";
+            partial+="unresolved indirect jump on alternate entry";
+            return;
+        }
+        unknown|=table.partial_paths;
+    }
+    if (unknown) {
+        if (!partial.empty()) partial+=", ";
+        partial+="table bounds proven on known paths only";
+    }
+}
 
 std::optional<SwitchTable> read_switch(const Image &image, std::span<const std::uint32_t> ips,
                                        std::uint32_t start, std::uint32_t end, SwitchView view) {

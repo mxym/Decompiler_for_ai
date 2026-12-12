@@ -266,6 +266,9 @@ def check_explain_cases(exe, directory, program):
         "byte_alias": "8a 21 88 22 8a d0 31 c0",
         "width": "c6 01 01 c7 02 02 00 00 00 0f b6 01",
         "update_width": "01 01 03 12 83 01 07",
+        "select_byte": "44 3a 01 0f 44 c2",
+        "select_word": "66 44 39 01 48 0f 44 c2",
+        "select_dword": "44 3b 01 0f 44 c2",
         "mask": "85 01 74 02 89 11",
         "zero_mask": "85 01 75 02 89 11",
         "stack": "41 57 41 56 41 55 41 54 56 57 5f 5e 41 5c 41 5d 41 5e 41 5f",
@@ -329,6 +332,9 @@ def check_explain_cases(exe, directory, program):
     assert "ah=[rcx]\n[rdx]=ah" in auto["byte_alias"]
     assert "mem8[rcx]=1\nmem32[rdx]=2\neax=u8([rcx])" in auto["width"]
     assert "[rcx]+=eax\nedx+=[rdx]\nmem32[rcx]+=7" in auto["update_width"]
+    assert "r8b == mem8[rcx]" in auto["select_byte"],auto["select_byte"]
+    assert "mem16[rcx] == r8w" in auto["select_word"],auto["select_word"]
+    assert "r8d == [rcx]" in auto["select_dword"],auto["select_dword"]
     assert "if ([rcx] & eax) [rcx]=edx" in auto["mask"]
     assert "if (!([rcx] & eax)) [rcx]=edx" in auto["zero_mask"]
     assert "r15..r12,rsi,rdi" in auto["stack"] and "r12..r15,rdi,rsi" in auto["stack"]

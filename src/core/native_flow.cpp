@@ -370,7 +370,7 @@ Code discover(const Image &image, FlowRange r, std::span<const std::uint8_t> byt
         return discover(image,r,bytes,hints,budget,contiguous,false,listing_only);
     if (!code.switches.empty()) {
         for (const auto dest : code.labels) note_switch_entry(code.switches,dest);
-        switch_coverage(code.switches,code.partial);
+        switch_coverage(image,code.switches,code.partial,code.ops.front().ip,code.ops.back().ip);
     }
     // A fall-through at the inferred boundary must not stop discovery of
     // other edges or replace a continuation inside the instruction budget.
@@ -1593,7 +1593,9 @@ const SwitchTable *switch_by_address(const std::map<std::uint32_t,SwitchTable> &
     if (const auto direct=tables.find(at);direct!=tables.end()) return &direct->second;
     const SwitchTable *found=nullptr;
     for (auto it=tables.lower_bound(at);it!=tables.end() && it->first-at<=switch_entry_window;++it) {
-        if (it->second.proof_start!=at) continue;
+        // The body prints the selector address. The outline can instead
+        // point at an earlier table setup. Accept either if it is unique.
+        if (it->second.proof_start!=at && it->second.compare!=at) continue;
         if (found) return nullptr;
         found=&it->second;
     }

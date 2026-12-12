@@ -136,7 +136,8 @@ bool refine(State &s,ZydisMnemonic branch,bool taken) {
 // reachable predecessor contributes to the upper bound and the exact image-
 // relative base. A second pass includes the recovered case destinations.
 std::optional<SwitchBound> switch_bound(const Image &image,std::uint32_t start,std::uint32_t end,
-    std::uint32_t load,std::uint32_t jump,unsigned index,unsigned base,std::span<const std::uint32_t> targets) {
+    std::uint32_t load,std::uint32_t jump,unsigned index,unsigned base,std::span<const std::uint32_t> targets,
+    std::optional<std::uint32_t> loop_header) {
     const auto owner=image.function_range(jump);
     if (!owner || owner->first!=start || owner->second!=end || end<=start || end-start>16384 ||
         index>=16 || base>=16 || load<start || load>=end) return {};
@@ -158,6 +159,7 @@ std::optional<SwitchBound> switch_bound(const Image &image,std::uint32_t start,s
     };
     enqueue(start,{});
     bool partial=false;
+    bool back_edge=false;
     unsigned steps=0;
     while (!work.empty()) {
         if (++steps>16384) return {};
@@ -183,6 +185,10 @@ std::optional<SwitchBound> switch_bound(const Image &image,std::uint32_t start,s
         if (cat==ZYDIS_CATEGORY_RET || cat==ZYDIS_CATEGORY_SYSRET || ins.mnemonic==ZYDIS_MNEMONIC_HLT ||
             undefined_opcode(ins.mnemonic)) continue;
         if (ip==jump) {
+            if (loop_header) {
+                if (targets.size()>16384-steps) return {};
+                steps+=static_cast<unsigned>(targets.size());
+            }
             for (auto target:targets) {
                 if (target<start || target>=end) { partial=true; continue; }
                 enqueue(target,s);
@@ -195,8 +201,11 @@ std::optional<SwitchBound> switch_bound(const Image &image,std::uint32_t start,s
             if (dest>=start && dest<end) {
                 auto taken=s;
                 update(taken,image,ip,ins,ops);
-                if (refine(taken,ins.mnemonic,true)) enqueue(static_cast<std::uint32_t>(dest),taken);
-            }
+                if (refine(taken,ins.mnemonic,true)) {
+                    if (loop_header && dest==*loop_header && ip>jump) back_edge=true;
+                    enqueue(static_cast<std::uint32_t>(dest),taken);
+                }
+            } else if (loop_header) partial=true;
             if (cat==ZYDIS_CATEGORY_UNCOND_BR || !refine(s,ins.mnemonic,false)) continue;
         }
         if (cat==ZYDIS_CATEGORY_CALL && ins.raw.imm[0].is_relative) {
@@ -207,6 +216,7 @@ std::optional<SwitchBound> switch_bound(const Image &image,std::uint32_t start,s
         update(s,image,ip,ins,ops);
         if (after<end) enqueue(after,s);
     }
+    if (loop_header && !back_edge) return {};
     const auto id=positions[load-start];
     if (id<0 || positions[jump-start]<0) return {};
     const auto &regs=points[id].state.regs;

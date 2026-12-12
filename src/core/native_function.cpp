@@ -698,12 +698,15 @@ std::string float_condition(const Image &image, std::uint32_t ip, const Function
     }
 }
 
-std::string predicate(const Image &image, decltype(FunctionCode::ops)::const_iterator cmp, ZydisMnemonic branch, bool compact) {
+std::string predicate(const Image &image, decltype(FunctionCode::ops)::const_iterator cmp, ZydisMnemonic branch,
+                      bool compact, unsigned result_width=0) {
     const auto &[ip, op] = *cmp;
     if (scalar_compare_width(op.ins.mnemonic)) return float_condition(image, ip, op, branch);
     const auto &lhs = op.ops[0], &rhs = op.ops[1];
-    auto left = value(image, ip, op, lhs, compact && rhs.type == ZYDIS_OPERAND_TYPE_REGISTER ? rhs.size : 0);
-    auto right = value(image, ip, op, rhs, compact && lhs.type == ZYDIS_OPERAND_TYPE_REGISTER ? lhs.size : 0);
+    // In a ternary the selected value can be wider than the memory read.
+    const bool imply_width=compact && (!result_width || result_width==lhs.size);
+    auto left = value(image, ip, op, lhs, imply_width && rhs.type == ZYDIS_OPERAND_TYPE_REGISTER ? rhs.size : 0);
+    auto right = value(image, ip, op, rhs, imply_width && lhs.type == ZYDIS_OPERAND_TYPE_REGISTER ? lhs.size : 0);
     if (compact && (branch == ZYDIS_MNEMONIC_JZ || branch == ZYDIS_MNEMONIC_JNZ)) {
         if (op.ins.mnemonic == ZYDIS_MNEMONIC_TEST) {
             if (left != right) {
@@ -1424,7 +1427,7 @@ std::string render_select(const Image &image,const FunctionCode &code,const Body
                                      reg(writer.ops[1].reg.value),src,dst);
         if (bound) return assignment+*bound+end;
     }
-    return assignment+"("+predicate(image,cmp,branch,compact)+" ? "+src+" : "+dst+")"+end;
+    return assignment+"("+predicate(image,cmp,branch,compact,select.ops[0].size)+" ? "+src+" : "+dst+")"+end;
 }
 
 const std::string &render_row(const Image &image, const FunctionCode &code, BodyRow &row, bool compact) {
@@ -1742,7 +1745,7 @@ NativeAnswer explain_function(const Image &image, std::uint32_t start, std::opti
                 table.each_transfer([&](auto target,unsigned){note_switch_entry(code.switches,target);});
             for (const auto &[ip,targets]:code.jumps)
                 for (auto target:targets) note_switch_entry(code.switches,target);
-            switch_coverage(code.switches,code.partial);
+            switch_coverage(image,code.switches,code.partial,code.ops.begin()->first,code.ops.rbegin()->first);
         }
         link_targets(code);
     }
