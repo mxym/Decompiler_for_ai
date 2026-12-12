@@ -265,15 +265,15 @@ std::size_t result_boundary(const Image &image,const FunctionCode &code,
 
 // A landing pad shared by several return paths has no single preceding
 // row. Walk each incoming JMP back to its value, including the physical
-// fall-through. A partial answer, cycle, conditional entry or another
-// write during cleanup defeats this optional inference.
+// fall-through. A guarded default needs an independent comparison on
+// the taken edge. A cycle or missing definition defeats the inference.
 struct ExitValues {
     const Image &image;
     const FunctionCode &code;
     std::array<Iter,16> joins;
     unsigned count=0,work=256;
     unsigned widths=8|32|64;
-    bool predicate=false,material=false;
+    bool predicate=false,material=false,guarded=false;
     static constexpr auto prefix=ZYDIS_ATTRIB_HAS_LOCK|ZYDIS_ATTRIB_HAS_BND|ZYDIS_ATTRIB_HAS_NOTRACK|
                                  ZYDIS_ATTRIB_HAS_REP|ZYDIS_ATTRIB_HAS_REPE|ZYDIS_ATTRIB_HAS_REPNE;
 
@@ -364,6 +364,31 @@ struct ExitValues {
         return false;
     }
 
+    // A default value can flow to the exit over a forward Jcc. The
+    // alternate arm is checked separately by trace. Only skip one
+    // contiguous comparison, with no other entrance and no dependence
+    // on the supposed result (including a base or index register).
+    bool trace_guard(Iter edge) {
+        const auto &[ip,branch]=*edge;
+        if (edge==code.ops.begin() || branch.incoming || !branch.ins.cpu_flags ||
+            !branch.ins.cpu_flags->tested || *branch.direct<=std::uint64_t(ip)+branch.ins.length ||
+            anchored(image,code,ip)) return false;
+        const auto cmp=std::prev(edge);
+        const auto &op=cmp->second;
+        if (cmp->first+op.ins.length!=ip || op.incoming || (op.ins.attributes&prefix) ||
+            (op.ins.mnemonic!=ZYDIS_MNEMONIC_CMP && op.ins.mnemonic!=ZYDIS_MNEMONIC_TEST)) return false;
+        const auto result=[](ZydisRegister r) {
+            return ZydisRegisterGetLargestEnclosing(ZYDIS_MACHINE_MODE_LONG_64,r)==ZYDIS_REGISTER_RAX;
+        };
+        for (unsigned i=0;i<op.ins.operand_count_visible;++i) {
+            const auto &v=op.ops[i];
+            if ((v.type==ZYDIS_OPERAND_TYPE_REGISTER && result(v.reg.value)) ||
+                (v.type==ZYDIS_OPERAND_TYPE_MEMORY && (result(v.mem.base) || result(v.mem.index)))) return false;
+        }
+        guarded=true;
+        return trace(cmp);
+    }
+
     unsigned collect(const FunctionBody &body,unsigned &found) {
         found=0;
         for (const auto &r:body.rows) if (r.op && r.op->ins.mnemonic==ZYDIS_MNEMONIC_RET) {
@@ -379,7 +404,8 @@ struct ExitValues {
             std::vector<Iter> edges;
             for (auto it=code.ops.begin();it!=code.ops.end();++it) {
                 const auto &op=it->second;
-                if (op.ins.mnemonic==ZYDIS_MNEMONIC_JMP && op.direct && op.destination &&
+                if ((op.ins.mnemonic==ZYDIS_MNEMONIC_JMP || op.ins.meta.category==ZYDIS_CATEGORY_COND_BR) &&
+                    op.direct && op.destination &&
                     !(op.ins.attributes&prefix) && op.ins.meta.branch_type!=ZYDIS_BRANCH_TYPE_FAR)
                     edges.push_back(it);
             }
@@ -387,7 +413,7 @@ struct ExitValues {
                 unsigned seen=0;
                 for (auto edge:edges) {
                     if (*edge->second.direct!=joins[j]->first) continue;
-                    if (!trace(edge)) return 0;
+                    if (!(edge->second.ins.mnemonic==ZYDIS_MNEMONIC_JMP ? trace(edge) : trace_guard(edge))) return 0;
                     ++seen;
                 }
                 if (seen!=joins[j]->second.incoming) return 0;
@@ -487,13 +513,14 @@ unsigned candidate(const Image &image,const FunctionCode &code,const FunctionBod
     if (!code.jumps.empty() || !code.switches.empty()) return 0;
     unsigned found=0;
     auto bits=local_candidate(image,code,body,found);
-    bool joined=false;
+    bool joined=false,guarded=false;
     if (!bits && code.bound && !code.inferred) {
         ExitValues values{image,code,{}};
         bits=values.collect(body,found);
         joined=values.count!=0;
+        guarded=values.guarded;
     }
-    if (!bits || !found || independent_result(code,joined)) return 0;
+    if (!bits || !found || independent_result(code,joined,guarded)) return 0;
     const auto first=code.ops.begin()->first;
     const auto &[last,tail]=*code.ops.rbegin();
     if (!image.contiguous_code(first,std::size_t(last-first)+tail.ins.length) ||
@@ -699,7 +726,7 @@ void share_results(const Image &image,const FunctionCode &code,FunctionBody &bod
 // decompile. Only a result previously proven by identify_results qualifies.
 void compact_results(const Image &image,const FunctionCode &code,FunctionBody &body,
                      std::span<const U32> hidden) {
-    if (!body.candidate_bits) share_results(image,code,body,hidden);
+    share_results(image,code,body,hidden);
     auto &index=body.compact_rows;
     if (!index.empty()) body.has_short_assembly=false;
     std::size_t count=0;

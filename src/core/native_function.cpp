@@ -1895,6 +1895,90 @@ bool compact_store_test(const Image &image,const FunctionCode &code,const BodyRo
 // A landing label and its first operation have the same evidence address.
 // Combine them after structuring and frame removal. Never attach a label
 // to a later instruction whose predecessors might be different.
+// Compact assignments to the same physical register. An if/else has
+// two lazy inputs. A default before an inline guard must be a pure copy,
+// and neither the comparison nor the selected input may observe it.
+std::optional<BodyRow> branch_select(const Image &image,const FunctionCode &code,FunctionBody &body,
+                                     std::size_t pos,std::size_t size,unsigned &consumed) {
+    using Kind=BodyRowKind;
+    const auto at=[&](std::size_t n)->const BodyRow& {
+        const auto i=pos+n;
+        return body.compact_at(body.compact_rows.empty() ? i : body.compact_rows[i]);
+    };
+    const auto &first=at(0);
+    const bool seed=first.kind==Kind::Statement;
+    if (seed && (first.compact_count!=1 || first.compact_exit() || first.op->incoming ||
+                 first.op->loop_head || first.op->ins.operand_count_visible!=2)) return {};
+    const auto &head=at(seed);
+    if (head.kind!=Kind::Condition || head.has_action() || head.compact_exit() || head.compact_label ||
+        head.indented!=first.indented || head.op->comparisons!=1 || head.op->pair!=FunctionOp::Single ||
+        head.op->inline_guard!=seed || head.op->loop_latch || !head.op->destination ||
+        !head.op->direct || head.op->destination->incoming!=1) return {};
+    if (seed ? (!head.op->guard || head.region!=RegionForm::None) :
+               (head.region!=RegionForm::If || size-pos<5)) return {};
+    const auto cmp=code.ops.find(head.rva);
+    if (cmp==code.ops.end() || cmp->second.incoming ||
+        (cmp->second.ins.mnemonic!=ZYDIS_MNEMONIC_CMP && cmp->second.ins.mnemonic!=ZYDIS_MNEMONIC_TEST)) return {};
+    const auto branch=std::next(cmp);
+    if (branch==code.ops.end() || &branch->second!=head.op || branch->second.incoming) return {};
+    const auto action=std::next(branch);
+    if (action==code.ops.end() || action->first!=branch->first+head.op->ins.length || action->second.incoming) return {};
+    const auto &yes=action->second;
+    const auto &other=seed ? first : at(3);
+    if (other.kind!=Kind::Statement || other.compact_count!=1 || other.compact_exit() || other.compact_label) return {};
+    const auto &no=*other.op;
+    if (seed) {
+        if (first.rva+no.ins.length!=head.rva || *head.op->direct!=action->first+yes.ins.length ||
+            no.ops[1].type==ZYDIS_OPERAND_TYPE_MEMORY) return {};
+    } else {
+        const auto &arm=at(1),&bridge=at(2),&close=at(4);
+        if (arm.kind!=Kind::Statement || arm.op!=&yes || arm.compact_count!=1 || arm.compact_exit() ||
+            arm.compact_label || arm.indented!=head.indented+1 || other.indented!=arm.indented ||
+            bridge.kind!=Kind::Text || bridge.text!="} else {" || close.kind!=Kind::Text ||
+            close.text!="}" || close.indented!=head.indented || other.rva!=*head.op->direct) return {};
+    }
+    const auto simple=[](const FunctionOp &op) {
+        if (op.ins.operand_count_visible!=2 || op.ops[0].type!=ZYDIS_OPERAND_TYPE_REGISTER ||
+            op.ops[0].size<32 || (op.ins.attributes&special_prefix)) return false;
+        const auto m=op.ins.mnemonic;
+        return m==ZYDIS_MNEMONIC_MOV || extending_move(m) || m==ZYDIS_MNEMONIC_LEA ||
+            ((m==ZYDIS_MNEMONIC_XOR || m==ZYDIS_MNEMONIC_SUB) &&
+             op.ops[1].type==ZYDIS_OPERAND_TYPE_REGISTER && op.ops[1].reg.value==op.ops[0].reg.value &&
+             !(op.live_flags_after&tracked_flags));
+    };
+    if (!simple(yes) || !simple(no) || yes.ops[0].reg.value!=no.ops[0].reg.value) return {};
+    const auto dst=yes.ops[0].reg.value;
+    const auto full=full_register(dst);
+    if (full==ZYDIS_REGISTER_RSP) return {};
+    if (seed) {
+        const auto reads=[&](const ZydisDecodedOperand &v) {
+            return uses_address(v,full) || (v.type==ZYDIS_OPERAND_TYPE_REGISTER && full_register(v.reg.value)==full);
+        };
+        if (reads(yes.ops[1]) || reads(cmp->second.ops[0]) || reads(cmp->second.ops[1])) return {};
+    }
+    consumed=seed ? 2u : 5u;
+    bool returns=false;
+    if (size-pos>consumed && full==ZYDIS_REGISTER_RAX) {
+        const auto &ret=at(consumed);
+        const auto join=seed ? *head.op->direct : at(4).rva;
+        returns=ret.rva==join && ret.indented==head.indented && ret.kind==Kind::ReturnValue &&
+                ret.op->ins.mnemonic==ZYDIS_MNEMONIC_RET && ret.result_bits==yes.ops[0].size &&
+                ret.op->incoming==1 && !ret.compact_label;
+        if (returns) ++consumed;
+    }
+    const auto expression=[&](std::uint32_t ip,const FunctionOp &op) {
+        if (op.ins.mnemonic==ZYDIS_MNEMONIC_XOR || op.ins.mnemonic==ZYDIS_MNEMONIC_SUB) return std::string("0");
+        return move_input(image,ip,op,true,!returns);
+    };
+    auto condition=predicate(image,cmp,opposite(head.op->ins.mnemonic),true,yes.ops[0].size);
+    auto text=(returns ? "return (" : reg(dst)+"=(")+condition+" ? "+expression(action->first,yes)+
+              " : "+expression(other.rva,no)+")";
+    if (text.size()>128) return {};
+    return BodyRow{.rva=first.rva,.kind=Kind::Text,
+                   .saved_input=bool(head.saved_input || other.saved_input || (!seed && at(1).saved_input)),
+                   .indented=first.indented,.op=nullptr,.text=std::move(text)};
+}
+
 void compact_labels(const Image &image,const FunctionCode &code,FunctionBody &body) {
     if (!code.has_targets || (image.project && image.project->has_comments())) return;
     auto &index=body.compact_rows;
@@ -1907,10 +1991,24 @@ void compact_labels(const Image &image,const FunctionCode &code,FunctionBody &bo
     };
     unsigned budget=512;
     bool stores=false;
+    const bool choices=!image.project && !code.overlap && !code.fragment && code.partial.empty() &&
+        code.jumps.empty() && code.switches.empty() && code.transfers.empty();
     std::size_t kept=0;
     for (std::size_t i=0;i<size;++i) {
         const auto id=id_at(i);
         auto &label=body.compact_at(id);
+        if (choices && !label.compact_label && i+1<size &&
+            (label.kind==BodyRowKind::Condition ||
+             (label.kind==BodyRowKind::Statement && body.compact_at(id_at(i+1)).kind==BodyRowKind::Condition))) {
+            unsigned used=0;
+            if (auto choice=branch_select(image,code,body,i,size,used)) {
+                ensure_index();
+                index[kept++]=body.rows.size()+body.alternatives.size();
+                body.alternatives.push_back(std::move(*choice));
+                i+=used-1;
+                continue;
+            }
+        }
         if (label.kind==BodyRowKind::Assembly && i+1<size &&
             compact_store_test(image,code,label,body.compact_at(id_at(i+1)),budget)) {
             auto row=body.compact_at(id_at(i+1));
@@ -2454,12 +2552,14 @@ const std::string &render_row(const Image &image, const FunctionCode &code, Func
 }
 
 // A register projection reads the machine state immediately after the
-// call. It says nothing about the callee's prototype or other results.
+// call. A known automatic signature also permits a direct value when
+// the caller reads exactly the declared width.
 // Accept only a plain copy or a test that evaluates the call exactly once.
 std::string projected_call(const Image &image,const FunctionCode &code,const BodyRow &call,const BodyRow &use) {
     using Kind=BodyRowKind;
     const auto &op=*call.op;
-    if ((call.kind!=Kind::Statement && call.kind!=Kind::ShortAssembly && call.kind!=Kind::CallSetup) ||
+    if ((call.kind!=Kind::Statement && call.kind!=Kind::ShortAssembly &&
+         call.kind!=Kind::CallSetup && call.kind!=Kind::ForwardCall) ||
         !op.direct || op.destination || op.no_return || op.ins.length!=5 || !op.ins.raw.imm[0].is_relative ||
         op.ins.meta.branch_type!=ZYDIS_BRANCH_TYPE_NEAR || call.region!=RegionForm::None || call.preview_input ||
         call.compact_label || call.count>3 || call.indented!=use.indented || use.compact_label ||
@@ -2495,10 +2595,34 @@ std::string projected_call(const Image &image,const FunctionCode &code,const Bod
             if (b.type!=ZYDIS_OPERAND_TYPE_REGISTER || b.reg.value!=a.reg.value) return {};
         } else if (read.ins.mnemonic!=ZYDIS_MNEMONIC_CMP || b.type!=ZYDIS_OPERAND_TYPE_IMMEDIATE) return {};
     }
+    const auto site=code.known_calls.find(std::prev(it)->first);
+    const bool bound=site!=code.known_calls.end() && site->second.count;
+    if (bound && (site->second.result_bits!=source.size ||
+        (call.kind!=Kind::CallSetup && call.kind!=Kind::ForwardCall))) return {};
     auto value=render_call_site(image,code,call,true,statement,update_expression,true);
-    if (!value.starts_with("call(") || !value.ends_with(')') ||
-        value.size()>56 || value.find_first_of("();{}",5)!=value.size()-1) return {};
-    value+="."+reg(source.reg.value);
+    const auto open=bound ? value.find('(') : 4;
+    if (open==value.npos || value.size()>56 || !value.ends_with(')') || (!bound && !value.starts_with("call(")) ||
+        value.find_first_of("();{}",open+1)!=value.size()-1) return {};
+    if (bound) {
+        // A declared result is usable as a value only at the exact read
+        // width. In particular testing EAX is not a test of a bool in AL.
+        if (value.find('=')!=value.npos || (!copy && read.ins.mnemonic==ZYDIS_MNEMONIC_CMP &&
+            b.imm.value.u && source.size!=32)) return {};
+        if (site->second.show_target) {
+            // Keep overload disambiguation beside the invocation, using
+            // the same address comment as the full decompile view.
+            const auto where="+0x"+hex_rva(*op.direct);
+            if (!value.starts_with(where+" -> ")) return {};
+            value.erase(0,where.size()+4);
+            value+=" /* "+where+" */";
+        }
+        if (!dead_from(image,code,use.rva+read.ins.length,source.reg.value)) {
+            // Preserve the full result if a later instruction can use it.
+            // An EAX assignment here would invent high-half zeroing.
+            if (!copy || source.size!=64) return {};
+            value="rax="+value;
+        }
+    } else value+="."+reg(source.reg.value);
     if (copy) return reg(a.reg.value)+"="+value;
     return render_condition(image,code,use,true,{source.reg.value,std::move(value)});
 }
@@ -2506,8 +2630,8 @@ std::string projected_call(const Image &image,const FunctionCode &code,const Bod
 // Work on the final compact order. Keep the original rows available for
 // decompile, and reuse the first setup address and repeated-target decision.
 void compact_call_uses(const Image &image,const FunctionCode &code,FunctionBody &body) {
-    if (image.project || code.automatic_types || !code.known_calls.empty() || !code.transfers.empty() ||
-        code.fragment || code.overlap || !code.partial.empty() || !code.jumps.empty() || !code.switches.empty())
+    if (image.project || !code.transfers.empty() || code.fragment || code.overlap ||
+        !code.partial.empty() || !code.jumps.empty() || !code.switches.empty())
         return;
     auto &index=body.compact_rows;
     const auto size=index.empty() ? body.rows.size() : index.size();

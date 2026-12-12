@@ -147,10 +147,15 @@ def types(pointer=0x1000c, customer=b"Customer", callback=0x2009, storage=b"code
             args = [0x2034]
         self_type = 0 if static else 0x2007 if method == "wrong_type" else 0x202e
         flags = {"stdcall": 7, "hidden_result": 0x100}.get(method, 0)
+        pointee = 0x202d
+        if method.startswith("ctor_"):
+            flags = {"ctor_virtual": 0x600, "ctor_hidden": 0x300, "ctor_plain": 0}.get(method, 0x200)
+            pointee = 0x202d if method == "ctor_const" else 0x202c
+            args = [0x75]
         items += [
             struct(b"orders::Invoice", 12, 0x2004, 88),
             record(0x1001, pack("<IH", 0x202c, 1)),  # const orders::Invoice
-            record(0x1002, pack("<II", 0x202d, 0x1000c)),
+            record(0x1002, pack("<II", pointee, 0x1000c)),
             record(0x1201, pack("<I", len(args)) + b"".join(pack("<I", t) for t in args)),
             record(0x1008, pack("<IHHI", result_type, 0, 2, 0x202f)) if method in ("free", "plain") else
             record(0x1009, pack("<IIIHHII", result_type, 0x202c, self_type, flags, len(args), 0x202f,
@@ -287,6 +292,20 @@ def symbols(method=None, compiler=b"", zero=False, stack=b""):
                 def location(reg, offset=0, gaps=b""):
                     return record(0x1141, pack("<HHIHH", reg, 0, i*16+offset, 1, 7-offset) + gaps)
 
+                if method.startswith("ctor_"):
+                    if method != "ctor_name":
+                        name = b"orders::Invoice::Invoice"
+                    reg = 360 if method == "ctor_slot" else 19
+                    receiver = b"" if method == "ctor_home_only" else location(330)
+                    frame = b""
+                    if method.startswith("ctor_home"):
+                        offset = 16 if method == "ctor_home_slot" else 8
+                        receiver += record(0x1144, pack("<I", offset)) * (2 if method == "ctor_home_twice" else 1)
+                        flags = 0x20000 if method == "ctor_home_rbp" else 0x10000
+                        if method != "ctor_home_missing":
+                            frame = record(0x1012, pack("<IIIIIHI", 0, 0, 0, 0, 0, 0, flags))
+                    params = (record(0x113e, pack("<IH", 0x202e, 1) + b"this\0") + receiver +
+                              record(0x113e, pack("<IH", 0x75, 1) + b"units\0") + location(reg) + frame)
                 if method.startswith("op_"):
                     owner = b"other" if method == "op_owner" else b"orders"
                     word = {"op_arity": b"!", "op_assign": b"=", "op_ptr": b"=",
@@ -609,6 +628,29 @@ def check(exe, root):
         dll.write_bytes(image(external, symbol))
         local.write_bytes(pdb(method="instance", public=publics(symbol[:-1]+b"X")))
         assert "orders::Invoice::mix(" not in body(query("--explain=entry"))
+
+    # A constructor has no declared return type. Win64 RAX observations
+    # must survive even though the LF_MFUNCTION has the void type index.
+    symbol = b"??0Invoice@orders@@QEAA@I@Z"
+    data = image(external, symbol)
+    data[0x340:0x347] = bytes.fromhex("89 51 08 48 89 c8 c3")
+    dll.write_bytes(data)
+    local.write_bytes(pdb(method="ctor_ok", result_type=3, public=publics(symbol)))
+    answer = query("--fields=1140")
+    assert "PDB constructor orders::Invoice::Invoice(orders::Invoice* this, u32 units)" in answer["scope"]
+    assert "this->quantity +0x8 write32" in body(answer)
+    assert "orders::Invoice::Invoice(" not in body(query("--explain=entry"))
+    for mode in ("--explain=1140", "--decompile=1140"):
+        view = query(mode)
+        assert "return " not in body(view) and "result?" not in view["scope"], view
+        assert "rax=this" in body(view).replace(" ", ""), view
+    local.write_bytes(pdb(method="ctor_home", result_type=3))
+    assert body(query("--fields=1140")) == body(answer)
+    for case in ("const", "name", "virtual", "hidden", "plain", "slot", "result",
+                 "home_only", "home_slot", "home_rbp", "home_missing", "home_twice"):
+        local.write_bytes(pdb(method="ctor_"+case, result_type=0x75 if case == "result" else 3))
+        answer = query("--fields=1140")
+        assert "constructor" not in answer["scope"] and "quantity" not in body(answer), (case, answer)
 
     # Only specific C++ member operators with corroborated physical
     # slots and exact result types may use the non-identifier spelling.

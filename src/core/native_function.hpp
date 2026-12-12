@@ -137,7 +137,7 @@ std::optional<std::string> register_extremum(ZydisMnemonic branch,unsigned bits,
 std::optional<std::string> comparison_condition(ZydisMnemonic operation, ZydisMnemonic branch, unsigned bits,
                                                 std::string left, std::string right,
                                                 std::optional<std::uint64_t> immediate={});
-bool independent_result(const FunctionCode &code,bool include_jumps=false);
+bool independent_result(const FunctionCode &code,bool include_jumps=false,bool include_conditions=false);
 std::optional<std::string> leaf_return(const FunctionCode &code, std::uint32_t entry, bool sysv,
                                        std::vector<NativeLine> &fields,const Image *image=nullptr,
                                        unsigned declared_width=0);

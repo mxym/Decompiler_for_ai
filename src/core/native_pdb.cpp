@@ -226,11 +226,44 @@ struct Procedure {
         if (std::any_of(homes.begin(),homes.end(),[](const auto &s){return s.empty();})) return {};
         return homes;
     }
+    // Optimized MSVC constructors sometimes describe this both in RCX
+    // and at its Win64 home address. Check the latter separately against
+    // the top-level S_FRAMEPROC, which may follow inlined scopes. Neither
+    // a home alone nor its memory contents are evidence of an input.
+    void verify_this_home(U32 offset) const {
+        bool found=false;
+        unsigned budget=256;
+        for (auto p=begin;p<end;) {
+            check(budget--);
+            const auto n=stream.record_size(p,end);
+            const auto kind=stream.u16(p+2);
+            if (kind==0x1103 || kind==0x114d || kind==0x115d) {
+                check(n>=16);
+                const auto finish=stream.u32(p+8);
+                check(finish>=p+n && finish<=end-4 && stream.record_size(finish,end)==4 &&
+                      stream.u16(finish+2)==(kind==0x1103 ? 6 : 0x114e));
+                p=finish+4;
+                continue;
+            }
+            if (kind==0x1012) {
+                check(!found && n==32);
+                const auto frame=stream.u32(p+4),saved=stream.u32(p+16),flags=stream.u32(p+26);
+                // A fixed RSP parameter base, no dynamic stack, non-local
+                // transfers, handwritten prologue, SEH or naked procedure.
+                check(!(flags&0xcf) && ((flags>>16)&3)==1 && !(frame%8) && !(saved%8) &&
+                      frame<=4096 && saved<=64 && offset==frame+saved+8);
+                found=true;
+            }
+            p+=n;
+        }
+        check(found);
+    }
     // The type/name list above is necessary but not sufficient for mixed
     // inputs. Require a unique S_DEFRANGE_REGISTER at this exact entry
     // for every S_LOCAL parameter. Ranges need not be in address order.
-    void verify_registers(std::span<const U32> expected) const {
+    void verify_registers(std::span<const U32> expected,bool constructor) const {
         unsigned confirmed=0,parameters_seen=0,slot=4,budget=256;
+        bool home=false;
         for (auto p=begin;p<end;) {
             check(budget--);
             const auto n=stream.record_size(p,end);
@@ -238,6 +271,10 @@ struct Procedure {
             if (kind==0x113e && n>=12 && (stream.u16(p+8)&1)) {
                 check(stream.u16(p+8)==1 && parameters_seen<expected.size());
                 slot=parameters_seen++;
+            } else if (constructor && !slot && kind==0x1144) {
+                check(!home && (confirmed&1) && n==8);
+                verify_this_home(stream.u32(p+4));
+                home=true;
             } else if (slot<4 && kind>=0x113f && kind<=0x1145) {
                 check(kind==0x1141 && n>=16 && stream.u16(p+12)==section);
                 const auto offset=stream.u32(p+8),length=stream.u16(p+14);
@@ -914,7 +951,7 @@ struct Reader {
             // LF_MFUNCTION omits this from its argument list. Require
             // the class, procedure name, pointer type and local symbol
             // to agree before assigning the first Win64 argument slot.
-            check(!signature[cc+1] && !dword(signature,24));
+            check(!dword(signature,24));
             const auto owner=dword(signature,8),self=dword(signature,12);
             const auto info=tag(types.record(owner));
             check(info.kind!=Union && PdbTypes::valid_name(info.name));
@@ -923,8 +960,20 @@ struct Reader {
             const auto method=name.substr(info.name.size()+2);
             const auto sep=info.name.rfind("::");
             const auto owner_name=View(info.name).substr(sep==View::npos ? 0 : sep+2);
-            check((identifier(method) || (self && DebugTypes::member_operator(method).inputs)) &&
-                  method!=owner_name);
+            if (method==owner_name) {
+                // LF_MFUNCTION constructor without virtual-base initialization
+                // or any other special calling convention. Only the body
+                // can consume this parameter list. In particular, do not
+                // advertise void to a caller or suppress a live RAX.
+                check(register_inputs && !proc.assembler && signature[cc+1]==2 &&
+                      dword(signature,4)==3 && self);
+                const auto pointer=types.record(self);
+                check(word(pointer,2)==Pointer && dword(pointer,4)==owner && dword(pointer,8)==0x1000c);
+                function.constructor=true;
+            } else {
+                check(!signature[cc+1] &&
+                      (identifier(method) || (self && DebugTypes::member_operator(method).inputs)));
+            }
             if (self) {
                 const auto object=resolve(types,self,Use::Parameter);
                 check(object.record==owner && object.name==info.name+"*");
@@ -956,7 +1005,8 @@ struct Reader {
         include(result,0);
         std::array<U32,4> slots{};
         unsigned floating=0;
-        register_inputs=register_inputs && !proc.assembler && !signature[cc+1] && ids.size()<=slots.size();
+        register_inputs=register_inputs && !proc.assembler && (!signature[cc+1] || function.constructor) &&
+                        ids.size()<=slots.size();
         for (unsigned i=0;i<ids.size();++i) {
             if (member) check((names[i]=="this")==(instance && !i));
             // Repeated __formal placeholders would fail the project's
@@ -980,9 +1030,9 @@ struct Reader {
             function.parameters.push_back({type.name,names[i]});
             include(type,0);
         }
-        if (floating || op.inputs) {
-            check(floating<ids.size() && !image.vectorcall_entry(entry));
-            proc.verify_registers(std::span<const U32>(slots).first(ids.size()));
+        if (floating || op.inputs || function.constructor) {
+            check(register_inputs && floating<ids.size() && !image.vectorcall_entry(entry));
+            proc.verify_registers(std::span<const U32>(slots).first(ids.size()),function.constructor);
         }
         for (std::size_t i=0;i<pending.size() && !members_full();++i) fields(pending[i]);
         return std::move(function);

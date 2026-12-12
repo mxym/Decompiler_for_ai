@@ -90,7 +90,7 @@ std::unique_ptr<Project> Project::automatic(const Image &image,U32 entry,DebugTy
     DebugTypes::Locals locals;
     auto *local_data=hint && read_locals ? &locals : nullptr;
     // Only the foreground body consumes verified mixed inputs and
-    // single-pointer record results. Never export these as call hints.
+    // record results. Never export these as call hints.
     const bool registers=local_data && image.is_elf() && image.sysv_abi();
     auto info=image.debug->lookup(image,entry,hint,local_data,registers);
     const char *origin="DWARF ";
@@ -119,9 +119,12 @@ std::unique_ptr<Project> Project::automatic(const Image &image,U32 entry,DebugTy
     if (!info || info->entry!=entry || info->parameters.size()>64) return {};
     const auto &name=info->result.name;
     const auto op=use_pdb ? PdbTypes::member_operator(name) : DebugTypes::member_operator(name);
-    if (!valid(name) && !(local_data && op.inputs && op.inputs==info->parameters.size())) return {};
+    if (!valid(name) && !(local_data && op.inputs && op.inputs+info->hidden_result==info->parameters.size())) return {};
     auto result_bits=width(info->result.type,op.self_reference,valid);
-    if (!info->result_member.empty()) {
+    if (info->hidden_result) {
+        if (!registers || use_pdb || result_bits || !identifier(info->result.type) ||
+            !info->result_member.empty() || !info->aliases.empty()) return {};
+    } else if (!info->result_member.empty()) {
         if (!registers || result_bits || info->result.type=="void" || !identifier(info->result.type) ||
             !identifier(info->result_member)) return {};
         result_bits=64;
@@ -133,7 +136,13 @@ std::unique_ptr<Project> Project::automatic(const Image &image,U32 entry,DebugTy
     result->debug_linkage=std::move(info->linkage);
     item.label=info->result.name;
     item.result={info->result.type,item.label,result_bits};
-    item.declaration=item.result.type+" "+item.label+"(";
+    if (info->constructor) {
+        if (!local_data || !use_pdb || item.result.type!="void" || info->parameters.empty() ||
+            info->parameters.front().name!="this") return {};
+        // Keep the signature bound with zero scalar result bits. A copy of
+        // this in RAX is physical evidence, not a source-level return.
+        item.declaration="constructor "+item.label+"(";
+    } else item.declaration=item.result.type+" "+item.label+"(";
     unsigned xmm=0;
     for (const auto &v:info->parameters) {
         const auto bits=width(v.type,true,valid);
@@ -157,6 +166,15 @@ std::unique_ptr<Project> Project::automatic(const Image &image,U32 entry,DebugTy
         if (!use_pdb) std::erase_if(item.parameters,[](const auto &p){return p.floating();});
     }
     result->source=origin+item.declaration;
+    if (info->hidden_result) {
+        // Project operands and fields use physical GPR slots. Keep the
+        // hidden pointer out of the declaration and out of typed calls.
+        if (item.parameters.empty() || item.parameters.size()>5) return {};
+        item.parameters.insert(item.parameters.begin(),Variable{item.result.type+"*","sret",64});
+        // Leave the layout bound with zero scalar result bits. Otherwise
+        // a surviving copy of the buffer address could become "return sret".
+        result->source+=", sret@rdi (result address)";
+    }
     if (!info->result_member.empty()) result->source+=", ."+info->result_member+" in RAX";
     for (const auto &field:info->members) {
         const auto &v=field.field;

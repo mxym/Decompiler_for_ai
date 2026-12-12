@@ -302,7 +302,7 @@ struct Die {
     std::uint8_t storage_form=0,encoding=0;
     bool invalid=false,declaration=false,absolute_bit=false;
     bool artificial:1=false,abstract_ref:1=false,has_template:1=false,stack_base:1=false,cfa_base:1=false;
-    bool scoped:1=false,virtual_method:1=false,indirect:1=false;
+    bool scoped:1=false,virtual_method:1=false,indirect:1=false,unknown_convention:1=false;
     Value name{0,0};
 };
 
@@ -510,7 +510,10 @@ struct Unit {
                     // Only DW_CC_pass_by_value is compatible with the
                     // simple return below. A pointer to this type is fine
                     // even when the record itself must pass indirectly.
-                    if ((die.tag==Class || die.tag==Structure) && (!v.constant() || n!=5)) die.indirect=true;
+                    if (die.tag==Class || die.tag==Structure) {
+                        if (!v.constant() || n!=5) die.indirect=true;
+                        if (!v.constant() || (n!=4 && n!=5)) die.unknown_convention=true;
+                    }
                     break;
                 case BitOffset: case DataBitOffset:
                     if (v.constant() && n<UINT32_MAX && die.bit_offset==UINT32_MAX) {
@@ -1012,7 +1015,19 @@ struct Builder {
         if (!ref && die.tag==Subprogram) return {"void",std::string(name)};
         if (register_inputs && die.tag==Subprogram) {
             const auto &record=unit.get(ref);
-            if (record.tag==Class || record.tag==Structure) return pointer_result(record,name);
+            if (record.tag==Class || record.tag==Structure) {
+                if (record.size<=16) return pointer_result(record,name);
+                const auto spelling=unit.name(record);
+                require(!record.invalid && !record.declaration && !record.unknown_convention && !record.has_template &&
+                        record.size<=(1u<<20) && !record.bit_size && record.bit_offset==UINT32_MAX &&
+                        record_name(spelling) && spelling!=name && name!="sret" && spelling!="sret");
+                // Verify the layout and the shifted register sequence
+                // below before exposing this as an indirect result.
+                require(records.empty());
+                records.push_back({std::string(spelling),record.offset,record.size,false});
+                result.hidden_result=true;
+                return {std::string(spelling),std::string(name)};
+            }
         }
         const auto value=type(ref,0,die.tag==Parameter || op.self_reference);
         require(value.bytes!=0);
@@ -1315,9 +1330,12 @@ struct Builder {
     // parameter described in its own expected register at entry.
     void verify_inputs(const Unit::Function &fn,unsigned xmm) const {
         const auto slots=argument_registers(true);
-        require(xmm<=8 && result.parameters.size()>xmm && result.parameters.size()-xmm<=slots.size());
+        // A hidden result needs at least one explicit integer/address
+        // argument in RSI, in addition to the known memory-class layout.
+        require(xmm<=8 && result.parameters.size()>xmm &&
+                result.parameters.size()-xmm+result.hidden_result<=slots.size());
         Locations locations{unit,fn};
-        unsigned i=0,integer=0,vector=0;
+        unsigned i=0,integer=result.hidden_result,vector=0;
         unit.children(unit.dies[fn.index],[&](const Die &d) {
             if (d.tag!=Parameter) return;
             require(i<result.parameters.size() && !d.declaration);
@@ -1354,7 +1372,7 @@ struct Builder {
                 require(result.parameters.size()<origins.size());
                 origins[result.parameters.size()]=child.origin;
                 auto arg=variable(child,&owner==&function);
-                const auto index=result.parameters.size()-xmm;
+                const auto index=result.parameters.size()-xmm+result.hidden_result;
                 if (arg.type=="f32" || arg.type=="f64") {
                     require(!arg.name.empty());
                     ++xmm;
@@ -1383,7 +1401,7 @@ struct Builder {
                         // This is an ABI slot, not a recovered source name.
                         require(!child.declaration && !arg.type.ends_with('&'));
                         arg.name="arg"+std::to_string(index+1);
-                        unnamed|=1u<<index;
+                        unnamed|=1u<<result.parameters.size();
                     }
                 }
                 for (const auto &previous:result.parameters) require(arg.name!=previous.name);
@@ -1415,17 +1433,21 @@ struct Builder {
             }
         }
         const auto op=DebugTypes::member_operator(result.result.name);
+        const bool postfix=result.hidden_result &&
+            (result.result.name=="operator++" || result.result.name=="operator--");
         if (op.inputs) {
-            require(method && result.parameters.size()==op.inputs);
-            if (op.self_reference) {
+            require(method && result.parameters.size()==op.inputs+postfix);
+            if (postfix) {
+                require(result.parameters[0].type==result.result.type+"*" && result.parameters[1].type=="i32");
+            } else if (op.self_reference) {
                 // Both uses were resolved against the same unique record
                 // DIE. Only the returned address is carried in RAX.
                 const auto &owner=result.parameters.front().type;
                 require(owner.ends_with('*') && result.result.type==owner.substr(0,owner.size()-1)+"&");
             } else require(result.result.type=="bool");
         }
-        if (xmm || !result.result_member.empty() || op.inputs) {
-            require(!unnamed && sysv && register_inputs);
+        if (xmm || !result.result_member.empty() || op.inputs || result.hidden_result) {
+            require((!unnamed || (postfix && unnamed==2)) && sysv && register_inputs);
             if (!result.result_member.empty()) {
                 require(!xmm);
                 const auto id=function.type ? function.type : source.type;
@@ -1434,7 +1456,7 @@ struct Builder {
             }
             verify_inputs(fn,xmm);
         }
-        if (unnamed) {
+        if (unnamed || result.hidden_result) {
             // Include nested lexical scopes and the corresponding abstract
             // instance. An unresolved name cannot disprove a collision.
             const auto check_names=[&](const Die &owner) {
@@ -1446,6 +1468,7 @@ struct Builder {
                     if (!local.name.form && !decl.name.form) continue;
                     const auto name=unit.name(local.name.form ? local : decl);
                     require(name.data());
+                    if (result.hidden_result) require(name!="sret");
                     for (unsigned j=0;j<result.parameters.size();++j)
                         if (unnamed&(1u<<j)) require(name!=result.parameters[j].name);
                 }
@@ -1466,8 +1489,20 @@ struct Builder {
             }
         };
         expand(0);
+        if (result.hidden_result) {
+            // The size of a record alone does not rule out a register
+            // vector. Require distinct ordinary fields separated by at
+            // least two eightbytes in the same fully checked layout.
+            bool first=false,later=false;
+            for (const auto &m:result.members) {
+                if (m.record!=result.result.type || m.union_id || m.array_count) continue;
+                first|=!m.offset;
+                later|=m.offset>=16;
+            }
+            require(first && later);
+        }
         const auto original=result.members.size();
-        if (!xmm && !members_full() && !result.parameters.empty()) {
+        if (!xmm && !result.hidden_result && !members_full() && !result.parameters.empty()) {
             try {
                 const auto first=records.size();
                 aliases(fn,sysv);
@@ -1815,7 +1850,10 @@ std::optional<DebugTypes::Function> DebugTypes::lookup(const Image &image,std::u
         builder.register_inputs=register_inputs && image.is_elf();
         try {
             auto result=builder.build(*function,entry,image.sysv_abi());
-            if (!result.result_member.empty() || member_operator(result.result.name).inputs)
+            if (result.hidden_result) {
+                const auto raw=image.export_label(entry,256);
+                require(!raw.empty() && raw==(result.linkage ? *result.linkage : result.result.name));
+            } else if (!result.result_member.empty() || member_operator(result.result.name).inputs)
                 require(result.linkage && !result.linkage->empty() && image.export_label(entry,256)==*result.linkage);
             if (locals) {
                 try { *locals=builder.local_pointers(*function,result); }

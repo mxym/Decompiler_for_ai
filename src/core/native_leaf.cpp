@@ -1557,7 +1557,7 @@ std::optional<std::string> evaluate_call_tail(const FunctionCode &code,const Cal
     return evaluate(code,frame.first,std::move(state),fuel,0,&fields);
 }
 
-bool independent_result(const FunctionCode &code,bool include_jumps) {
+bool independent_result(const FunctionCode &code,bool include_jumps,bool include_conditions) {
     // Some native ABIs return a pair in RAX and RDX. Retain independent
     // writes to RDX even when the compiler computes RAX afterwards.
     const auto is_rdx=[](ZydisRegister r) {
@@ -1565,7 +1565,8 @@ bool independent_result(const FunctionCode &code,bool include_jumps) {
     };
     for (auto it=code.ops.begin(); it!=code.ops.end(); ++it) {
         const auto terminal=it->second.ins.mnemonic;
-        if ((terminal!=ZYDIS_MNEMONIC_RET && !(include_jumps && terminal==ZYDIS_MNEMONIC_JMP)) ||
+        if ((terminal!=ZYDIS_MNEMONIC_RET && !(include_jumps && terminal==ZYDIS_MNEMONIC_JMP) &&
+             !(include_conditions && it->second.ins.meta.category==ZYDIS_CATEGORY_COND_BR)) ||
             it==code.ops.begin()) continue;
         auto prior=it;
         while (prior!=code.ops.begin()) {

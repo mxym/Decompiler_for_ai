@@ -475,6 +475,68 @@ def named_function(data, raw, length):
     return data
 
 
+def hidden_result(issue=None):
+    # The named result has distinct scalar fields in the first and
+    # third eightbytes. RDI addresses it. Source inputs start in RSI.
+    abbrev = bytearray()
+    postfix = issue in ("postfix", "bad_postfix")
+
+    def code(i, tag, children, *attrs):
+        abbrev.extend((i, tag, children, *attrs, 0, 0))
+
+    code(1, 0x11, 1)
+    code(2, 0x24, 0, 0x0b, 11, 0x3e, 11)
+    code(3, 0x13, 1, 3, 8, 0x0b, 11, 0x36, 11)
+    code(4, 0x0d, 0, 3, 8, 0x49, 19, 0x38, 11)
+    code(5, 0x0f, 0, 0x49, 19)
+    code(6, 0x2e, 1, 3, 8, 0x49, 19, 0x11, 1, 0x12, 6, 0x6e, 8, *([0x64, 19] if postfix else []))
+    code(7, 5, 0, 3, 8, 0x49, 19, 0x34, 12, 2, 24)
+    code(8, 5, 0, 0x49, 19, 2, 24)
+    code(9, 0x18, 0)
+    code(10, 0x34, 0, 3, 8, 0x49, 19)
+    abbrev.append(0)
+    info = bytearray(struct.pack("<IHBBIB", 0, 5, 1, 8, 0, 1))
+    integer = len(info)
+    info += b"\x02\x04\x05"
+    double = len(info)
+    info += b"\x02\x08\x04"
+    record = len(info)
+    info += b"\x03Totals\0" + bytes([16 if issue == "short" else 24, 6 if issue == "convention" else 5])
+    info += b"\x04amount\0" + u32(integer) + b"\0"
+    if issue != "padding":
+        info += b"\x04tax\0" + u32(integer) + bytes([2 if issue == "overlap" else 16])
+    info += b"\0"
+    pointer = len(info)
+    info += b"\x05" + u32(record)
+    name = b"operator++" if postfix else b"totals"
+    raw = b"_ZN6TotalsppEi\0" if postfix else b"_Z6totalsP6Totalsi\0"
+    if issue == "mixed":
+        raw = b"_Z6totalsdP6Totalsi\0"
+    body = bytes.fromhex("48 89 f8 8b 0e 89 0f 89 57 10 c3")
+    info += b"\x06" + name + b"\0" + u32(record) + struct.pack("<QI", 0x401020, len(body)) + raw
+    if postfix:
+        info += u32(len(info)+4)
+    if issue in ("mixed", "no_integer"):
+        info += b"\x07rate\0" + u32(double) + b"\0\x01\x61"
+    if issue != "no_integer":
+        arg = b"this" if postfix else b"sret" if issue == "conflict" else b"order"
+        info += b"\x07" + arg + b"\0" + u32(pointer) + bytes([postfix, 1, 0x55 if issue == "first" else 0x54])
+        if postfix:
+            info += b"\x08" + u32(pointer if issue == "bad_postfix" else integer)
+        else:
+            info += b"\x07units\0" + u32(integer) + b"\0"
+        info += b"\0" if issue == "missing" else bytes([1, 0x54 if issue == "second" else 0x51])
+    if issue == "variadic":
+        info += b"\x09"
+    if issue == "local":
+        info += b"\x0asret\0" + u32(pointer)
+    info += b"\0\0"
+    info[:4] = u32(len(info)-4)
+    data = with_elf({".debug_info": info, ".debug_abbrev": abbrev})
+    data[0x220:0x220+len(body)] = body
+    return named_function(data, b"_Z6otherxP6Totalsi\0" if issue == "identity" else raw, len(body))
+
+
 def mixed_record(issue=None):
     # (double, Order*, float, unsigned) occupies XMM0, RDI, XMM1, RSI.
     # The integer return intentionally reads only the two GPR inputs.
@@ -995,6 +1057,31 @@ def check(exe, root):
     for kind in ("indirect", "multiple", "offset", "padding", "virtual", "base", "sret",
                  "no_input", "identity", "ambiguous"):
         assert "DWARF " not in query(pointer_result(kind))["scope"], kind
+    # Hidden storage occupies RDI without becoming a source parameter.
+    for case in (None, "mixed", "postfix"):
+        sample = hidden_result(case)
+        answer = query(sample, "--fields=1020")
+        if case == "postfix":
+            name = "Totals operator++(Totals* this, i32 arg3)"
+        else:
+            fp = "f64 rate@xmm0, " if case == "mixed" else ""
+            name = f"Totals totals({fp}Totals* order, i32 units)"
+        assert "DWARF "+name+", sret@rdi (result address)" in answer["scope"], answer
+        for view in ("--explain=1020", "--decompile=1020"):
+            body = query(sample, view)
+            assert "return " not in str(body["lines"]) and "result?" not in body["scope"], body
+            assert "rax=sret" in str(body["lines"]).replace(" ", ""), body
+        receiver = "this" if case == "postfix" else "order"
+        assert receiver+"->amount" in str(answer["lines"]) and "sret->tax" in str(answer["lines"]), answer
+        assert "DWARF" not in str(query(sample, "--function-asm=1020"))
+    result = query(hidden_result(), "--decompile=1020")
+    assert "sret->amount = order->amount" in str(result["lines"]) and "sret->tax = units" in str(result["lines"])
+    caller = query(hidden_result(), "--explain=entry")
+    assert "sret" not in str(caller) and "totals(" not in str(caller["lines"]), caller
+    for case in ("first", "second", "short", "padding", "overlap", "identity", "convention", "missing",
+                 "no_integer", "conflict", "local", "variadic", "bad_postfix"):
+        answer = query(hidden_result(case), "--fields=1020")
+        assert "sret" not in str(answer) and "Totals" not in answer["scope"], (case, answer)
     # Register evidence is local to the current body. Call reconstruction
     # must not reduce a mixed signature to its integer arguments.
     located = linked_call("positions", "u32")

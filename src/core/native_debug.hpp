@@ -74,6 +74,12 @@ public:
         // Sole data-pointer member of a verified register-returned record.
         // The expression represents this payload, not a pointer to the record.
         std::string result_member;
+        // Constructor metadata describes parameters only. CodeView's
+        // void placeholder is not a claim about the observed RAX result.
+        bool constructor=false;
+        // SysV RDI names caller-provided storage, separate from the
+        // source parameter list. No register contains the whole object.
+        bool hidden_result=false;
     };
     // Optional locations are requested only for the function being read.
     // Register names reference static tables. Type keys are per function.

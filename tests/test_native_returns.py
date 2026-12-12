@@ -253,10 +253,49 @@ def check_common_exits(exe, root):
     assert "result?" not in kept["scope"] and text(kept).count("// share cleanup")==1, kept
 
 
+def check_guarded_results(exe, root):
+    path = root/"guarded.dll"
+    store = "89 11 "
+    rows = (
+        "31 c0 85 d2 74 03 8b 41 04",            # zero or one load
+        "b8 07000000 85 d2 74 03 8b 41 04",     # literal default
+        "85 d2 74 05 8b 41 04 eb 03 8b 41 08",  # two lazy loads
+        "31 c0 85 d2 74 04 48 8b 41 08",         # zero-extended default
+        "8b 41 08 85 d2 74 03 8b 41 04",        # unconditional read
+        "31 c0 85 c0 74 03 8b 41 04",            # reads the default
+        "31 c0 85 d2 74 03 8b 40 04",            # default as load base
+        "31 c0 85 d2 74 03 8a 41 04",            # partial overwrite
+        "85 d2 74 03 8b 41 04",                  # no prior value
+        "89 ca 31 c0 85 c9 74 03 8b 41 04",      # possible RDX:RAX
+        "31 c0 85 d2 74 03 89 41 04",            # store on one arm
+    )
+    data, sites = program([bytes.fromhex(store+s+" c3") for s in rows])
+    path.write_bytes(data)
+    answers = run(exe, path, [f"explain {ip:x} 32" for ip in sites])
+    for r, other in zip(answers, ("0", "7", "mem32[rcx+8]")):
+        assert "EAX result?" in r["scope"], r
+        assert "return (edx ? mem32[rcx+4] : "+other+")" in text(r), r
+    assert "RAX result?" in answers[3]["scope"] and "return rax" in text(answers[3]), answers[3]
+    for r in answers[4:9]+answers[10:]:
+        assert " ? " not in text(r), r
+    assert "edx=ecx" in text(answers[9]) and "return " not in text(answers[9]), answers[9]
+    for i in (5, 7, 8, 9, 10):
+        assert "result?" not in answers[i]["scope"], answers[i]
+    for ip, r in zip(sites[:3], answers):
+        a, b, full, raw, again = run(exe, path, [
+            f"explain {ip:x} 1", f"explain {ip:x} 1 1", f"decompile {ip:x}",
+            f"function-asm {ip:x}", f"explain {ip:x} 32"])
+        assert text(a)+"\n"+text(b) == text(r) and again == r, (a, b, r)
+        assert "return eax;" in text(full) and "ret" in text(raw), (full, raw)
+    kept, = run(exe, path, ["explain 1000"], "1004 ; compare units\n")
+    assert "compare units" in text(kept) and " ? " not in text(kept), kept
+
+
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as tmp:
         check(Path(sys.argv[1]).resolve(), Path(tmp))
         check_restored_results(Path(sys.argv[1]).resolve(), Path(tmp))
         check_common_exits(Path(sys.argv[1]).resolve(), Path(tmp))
+        check_guarded_results(Path(sys.argv[1]).resolve(), Path(tmp))
         check_vector_temporaries(Path(sys.argv[1]).resolve(), Path(tmp))
     print("[PASS] typed terminal results and preserved return addresses")

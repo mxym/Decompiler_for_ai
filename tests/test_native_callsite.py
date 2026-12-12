@@ -356,6 +356,41 @@ def check_guarded_signature(exe, root):
     assert "tier(" not in caller("8b 41 04 c3", "b9 ffffffff", 0x1010)
 
 
+def check_bound_results(exe, root):
+    from test_native_pdb import image, pdb
+
+    path = root/"rates.dll"
+    symbols = path.with_suffix(".pdb")
+    symbols.write_bytes(pdb())
+
+    def caller(target, tail, setup="48 89 d9"):
+        data = image(symbols)
+        head = bytes.fromhex(setup)
+        code = head+b"\xe8"+struct.pack("<i", target-0x11b0-len(head)-5)+bytes.fromhex(tail)
+        at = 512+0x1b0
+        data[at:at+len(code)] = code
+        path.write_bytes(data)
+        full, short = run(exe, path, ["decompile 11b0", "explain 11b0"])
+        return text(full), text(short)
+
+    # A definite overwrite makes the physical copy unnecessary. Keep
+    # a live RAX and never invent upper-half zeroing for a live EAX.
+    full, short = caller(0x1010, "89 c2 31 c0 90 90 c3")
+    assert "edx=tier(rbx)" in short and "tier(rbx);\nedx = eax;" in full, (short, full)
+    assert "tier(rbx)\nedx=eax" in caller(0x1010, "89 c2 48 89 c1 90 c3")[1]
+    assert "rdx=rax=code(rbx)" in caller(0x10e0, "48 89 c2 48 89 c1 c3")[1]
+    assert "rdx=code(rbx)" in caller(0x10e0, "48 89 c2 31 c0 90 c3")[1]
+    # A bool in AL cannot supply a test or copy of EAX. The AL test
+    # must keep the call separate if either branch can still read RAX.
+    tail = " 74 02 89 ca 31 c0 90 c3"
+    assert "if (ready(bill) /* +0x1100 */)" in caller(0x1100, "84 c0"+tail, "")[1]
+    assert "ready(bill)\nif (eax)" in caller(0x1100, "85 c0"+tail, "")[1]
+    assert "ready(rbx)\nedx=eax" in caller(0x1100, "89 c2 31 c0 90 90 c3")[1]
+    assert "ready(bill)\nif (al)" in caller(0x1100, "84 c0 74 02 89 ca 89 c2 90 c3", "")[1]
+    # Caller metadata alone cannot make the target typed.
+    assert "if (call(+0x1040).eax)" in caller(0x1040, "85 c0"+tail, "")[1]
+
+
 def check_narrow_arguments(exe, root):
     from test_native_pdb import image, pdb, record
 
@@ -816,6 +851,7 @@ if __name__ == "__main__":
         check_entry_copies(Path(sys.argv[1]).resolve(), Path(tmp))
         check_local_retry(Path(sys.argv[1]).resolve(), Path(tmp))
         check_call_bytes(Path(sys.argv[1]).resolve(), Path(tmp))
+        check_bound_results(Path(sys.argv[1]).resolve(), Path(tmp))
         check_narrow_arguments(Path(sys.argv[1]).resolve(), Path(tmp))
         check_guarded_signature(Path(sys.argv[1]).resolve(), Path(tmp))
         check_call_setup_extras(Path(sys.argv[1]).resolve(), Path(tmp))
