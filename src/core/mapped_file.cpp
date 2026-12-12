@@ -107,7 +107,7 @@ std::optional<MappedFile::Ranges> MappedFile::allocated_ranges(std::size_t begin
 #ifdef _WIN32
     BY_HANDLE_FILE_INFORMATION info{};
     if (GetFileInformationByHandle(file_, &info) && (info.dwFileAttributes & FILE_ATTRIBUTE_SPARSE_FILE))
-        return search_detail::sparse_ranges(file_, begin, end, 0);
+        return search_detail::sparse_ranges(file_, begin, end);
 #elif defined(SEEK_DATA) && defined(SEEK_HOLE)
     struct stat st{};
     if (fstat(fd_, &st) || static_cast<std::uintmax_t>(st.st_blocks) * 512 >= size_)

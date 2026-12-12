@@ -268,6 +268,23 @@ def main():
                                           input=commands.encode(),timeout=20)
         assert [[h["offset"] for h in json.loads(line)["hits"]] for line in replies.splitlines()] == [
             [length-13], [65535], [], [], [(1<<20)-3], [(5<<20)-7]],replies
+        # Sparse workers may find later hits before the one at the end of
+        # the first batch. Keep order and both encodings at the same offset.
+        fragment = Path(tmp) / "fragments.bin"
+        positions = [129, 257, 258, 511, 535]
+        with fragment.open("wb") as out:
+            sparse(out)
+            for i in range(536):
+                out.seek(i*(128<<10)+93)
+                out.write(b"q\0" if i in positions else b"x\0")
+        offsets = [i*(128<<10)+93 for i in positions for _ in range(2)]
+        for limit in (1,3,10):
+            found=query(binary,fragment,["q"],"--gpu=off",f"--search-limit={limit}")
+            assert [r["offset"] for r in found]==offsets[:limit],found
+        commands = "search q\n"+"search-next\n"*3
+        replies = subprocess.check_output([binary,fragment,"--session-compact","--gpu=off"],
+                                          input=commands.encode(),timeout=20)
+        assert [r["offset"] for line in replies.splitlines() for r in json.loads(line)["hits"]]==offsets,replies
         # An existing v1 mask admits all candidates; asking to build again
         # must consume it directly and leave the file intact.
         blocks=(dense.stat().st_size+(256<<10)-1)//(256<<10)

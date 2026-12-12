@@ -549,20 +549,7 @@ NativeAnswer SessionSearch::scan(std::string_view word, unsigned limit, bool res
             data.size()>=search_detail::BlockIndex::min_file;
         if (allocated && word.find_first_not_of('\0') != std::string_view::npos) {
             filtered = true;
-            const auto stop=source_offset+data.size();
-            auto it=std::partition_point(allocated->begin(),allocated->end(),
-                [&](const auto &range){return range.second<=source_offset;});
-            for (;it!=allocated->end() && it->first<stop;++it) {
-                const auto [a,b]=*it;
-                const auto lo = std::max(source_offset, a - std::min(a, lookahead));
-                const auto hi = std::min(stop, b);
-                if (lo >= hi)
-                    continue;
-                if (!candidates.empty() && lo - source_offset <= candidates.back().second)
-                    candidates.back().second = std::max(candidates.back().second, hi - source_offset);
-                else
-                    candidates.emplace_back(lo - source_offset, hi - source_offset);
-            }
+            search_detail::SparseView{*allocated,source_offset}.candidates(candidates,data.size(),lookahead);
         } else if (block_index && block_index->has_blocks()) {
             std::array<search_detail::BlockMask, 2> masks;
             std::size_t count = 0;
@@ -637,8 +624,15 @@ NativeAnswer SessionSearch::scan(std::string_view word, unsigned limit, bool res
 #endif
         auto *device = !words.empty() && !failed ? gpu::Device::poll(mode,initialize) : nullptr;
         const bool probe = !device && cursor < probe_end;
+        search_detail::SparseView sparse;
+        std::span<const std::uint8_t> fragment;
+        if (allocated && filtered && end-cursor<=(256u<<10)) {
+            if (probe) end=std::min(end,probe_end);
+            sparse={*allocated,source_offset};
+            fragment=sparse.read(data,cursor,end+std::min(lookahead,data.size()-end));
+        }
         if (!device && !probe && !anchors_sampled)
-            sample_anchors(data.subspan(cursor, end - cursor));
+            sample_anchors(fragment.empty() ? data.subspan(cursor, end-cursor) : fragment);
 #ifdef _WIN32
         if (!probe && access == ReadMode::Disk && source && range_end - cursor >= (filtered ? tile_size : read_size) &&
             lookahead <= read_size && (!device || lookahead > halo || cursor >= read_size)) {
@@ -664,8 +658,26 @@ NativeAnswer SessionSearch::scan(std::string_view word, unsigned limit, bool res
                 continue;
             }
         }
-        if (device) {
-            if (auto page = scan_tile(*device, out, base, end, limit)) {
+        // Avoid a page fault or GPU round trip per short allocated extent.
+        // Workers can only advance to the first unconsumed hit. The foreground
+        // still owns ordering, both encoding cursors and the reply boundary.
+        const auto tail = !fragment.empty() && !probe && out.hits.empty() && end==range_end
+            ? search_detail::ParallelSearch::following_extents(candidates,range_index)
+            : std::span<const MappedFile::Ranges::value_type>{};
+        if (device || !fragment.empty()) {
+            std::optional<bool> page;
+            auto foreground=[&] {
+                if (device) page=scan_tile(*device,out,base,end,limit,fragment);
+                else page=scan_bytes(out,fragment,cursor,end,limit);
+                return !page || *page || !out.hits.empty() || cursor<end;
+            };
+            if (tail.empty()) foreground();
+            else {
+                const auto first=pool().first(data,0,tail.front().first,tail.back().second,
+                    {&*patterns[0],&*patterns[1]},next,ignore_case,foreground,tail,sparse);
+                if (page && !*page && out.hits.empty() && cursor==end) cursor=first;
+            }
+            if (page) {
                 if (proof && cursor == end && out.hits.empty()) proof->absent = query_id;
                 if (*page)
                     return out;

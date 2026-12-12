@@ -84,11 +84,9 @@ class DiskReadQueue {
     HANDLE file;
 };
 
-// The buffered reader accepts exact offsets. Include possible starts in a
-// preceding hole without rounding every extent to a full search block.
+// Retain raw boundaries so the reader can synthesize surrounding zeroes.
 using DiskRanges = std::vector<std::pair<std::size_t, std::size_t>>;
-inline std::optional<DiskRanges> sparse_ranges(HANDLE file, std::size_t first, std::size_t length,
-                                               std::size_t lookbehind) {
+inline std::optional<DiskRanges> sparse_ranges(HANDLE file, std::size_t first, std::size_t length) {
     SearchExtents result(length - first);
     std::array<FILE_ALLOCATED_RANGE_BUFFER, 128> output;
     FILE_ALLOCATED_RANGE_BUFFER query{};
@@ -117,7 +115,7 @@ inline std::optional<DiskRanges> sparse_ranges(HANDLE file, std::size_t first, s
             if (end < next || (next != cursor && start < next))
                 return {};
             next = end;
-            result.append(std::max(first, start - std::min(start, lookbehind)), end);
+            result.append(std::max(first, start), end);
         }
         if (ok)
             return std::move(result.ranges);

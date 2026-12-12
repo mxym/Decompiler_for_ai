@@ -707,6 +707,41 @@ struct FileSearch {
                             [&](auto bytes, auto base, auto begin, auto end){ window(bytes, base, begin, end); });
     }
 
+    // Use the mapping for independent reads across many short ranges. A
+    // single-term search can prove a whole group empty, or resume exactly at
+    // its first match. Long ranges still use the ordinary streaming reader.
+    bool sparse_pairs(const ByteRanges &starts, search_detail::SparseView sparse, std::size_t length) {
+        if (plan.terms.size()!=2 || starts.size()<=search_detail::search_workers() ||
+            std::any_of(starts.begin(),starts.end(),[](auto r){return r.second-r.first>block_size;})) return false;
+        MappedFile source(path);
+        if (!source.valid() || source.size()!=length) return false;
+        const auto bytes=source.bytes();
+        if (!plan.workers) plan.workers.emplace();
+        for (std::size_t i=0;i<starts.size() && !stats.limit_reached;) {
+            const auto [lo,hi]=starts[i];
+            const auto first_byte=lo-std::min(lo,options.context);
+            const auto last_byte=hi+std::min(plan.max_size-1+options.context,length-hi);
+            auto foreground=[&] {
+                window(sparse.read(bytes,first_byte,last_byte),first_byte,lo-first_byte,hi-first_byte);
+                return stats.limit_reached;
+            };
+            const auto tail=search_detail::ParallelSearch::following_extents(starts,i);
+            if (tail.empty()) {
+                foreground();
+                ++i;
+                continue;
+            }
+            // The foreground fits a single block, so it cannot recursively
+            // dispatch work to this same pool.
+            const auto first=plan.workers->first(bytes,0,tail.front().first,tail.back().second,
+                {&plan.terms[0].pattern,&plan.terms[1].pattern}, std::span(next).first<2>(),plan.ignore_case,
+                foreground,tail,sparse);
+            ++i;
+            while (i<starts.size() && starts[i].second<=first) ++i;
+        }
+        return true;
+    }
+
     // Keep just the suffix needed to verify a cross-window match and print
     // both sides of its context. No overlap is read from disk twice.
     template<class Visit>
@@ -810,12 +845,17 @@ struct FileSearch {
             std::error_code ec;
             const auto absolute = std::filesystem::absolute(path, ec);
             if (!ec && GetDriveTypeW(absolute.root_path().c_str()) == DRIVE_FIXED) {
-                if (auto extents = search_detail::sparse_ranges(input.file, 0, length, plan.max_size - 1)) {
-                    if (!resume) return buffered(seek,read,0,&*extents);
-                    ByteRanges selected;
-                    for (const auto &[first,last] : *extents)
-                        if (last>resume) selected.emplace_back(std::max(first,resume),last);
-                    return buffered(seek,read,resume,&selected);
+                if (auto extents = search_detail::sparse_ranges(input.file, 0, length)) {
+                    const search_detail::SparseView sparse{*extents};
+                    ByteRanges starts;
+                    sparse.candidates(starts,length,plan.max_size-1);
+                    if (!resume && !ranges && sparse_pairs(starts,sparse,length)) return true;
+                    if (resume) {
+                        starts.erase(starts.begin(),std::partition_point(starts.begin(),starts.end(),
+                            [&](auto r){return r.second<=resume;}));
+                        if (!starts.empty()) starts.front().first=std::max(starts.front().first,resume);
+                    }
+                    return buffered(seek,read,resume,&starts);
                 }
             }
         }
@@ -828,14 +868,10 @@ struct FileSearch {
                     sparse_extents = mapping.allocated_ranges();
             }
             if (sparse_extents) {
+                const search_detail::SparseView sparse{*sparse_extents};
                 ByteRanges starts;
-                for (const auto &[lo, hi] : *sparse_extents) {
-                    const auto first = lo - std::min(lo, plan.max_size - 1);
-                    if (!starts.empty() && first <= starts.back().second)
-                        starts.back().second = hi;
-                    else
-                        starts.emplace_back(first, hi);
-                }
+                sparse.candidates(starts,length,plan.max_size-1);
+                if (sparse_pairs(starts,sparse,length)) return true;
                 return buffered(seek, read, 0, &starts);
             }
         }

@@ -1,10 +1,65 @@
 #pragma once
 #include <algorithm>
 #include <cstddef>
+#include <cstdint>
+#include <new>
+#include <span>
 #include <utility>
 #include <vector>
 
 namespace dfa::search_detail {
+using Extent = std::pair<std::size_t,std::size_t>;
+
+struct SparseView {
+    std::span<const Extent> allocated;
+    std::size_t origin = 0;
+
+    auto first_after(std::size_t pos) const {
+        return std::partition_point(allocated.begin(),allocated.end(),
+            [&](auto range){return range.second<=pos;});
+    }
+
+    // Translate the allocation directory into possible match starts. A
+    // UTF-16LE character can start with a zero byte just before an extent.
+    void candidates(std::vector<Extent> &out,std::size_t length,std::size_t ahead) const {
+        const auto end=origin+length;
+        for (auto it=first_after(origin);it!=allocated.end() && it->first<end;++it) {
+            const auto [a,b]=*it;
+            const auto lo=std::max(origin,a-std::min(a,ahead))-origin;
+            const auto hi=std::min(end,b)-origin;
+            if (!out.empty() && lo<=out.back().second)
+                out.back().second=std::max(hi,out.back().second);
+            else out.emplace_back(lo,hi);
+        }
+    }
+
+    // Faulting even one byte just outside every extent can make the OS report
+    // those holes as allocated on later queries. Supply known zeroes locally.
+    // A borrowed scratch view lasts until the next read on this thread.
+    std::span<const std::uint8_t> read(std::span<const std::uint8_t> data,
+                                       std::size_t start,std::size_t end) const {
+        const auto raw=data.subspan(start,end-start);
+        if (raw.size()>(512u<<10)) return raw;
+        auto it=first_after(origin+start);
+        if (it!=allocated.end() && it->first<=origin+start && it->second>=origin+end) return raw;
+        static thread_local std::vector<std::uint8_t> buffer;
+        if (buffer.size()<raw.size()) {
+            try { buffer.resize(raw.size()); }
+            catch (const std::bad_alloc &) { return raw; }
+        }
+        auto pos=start;
+        for (;it!=allocated.end() && it->first<origin+end;++it) {
+            const auto lo=std::max(origin+pos,it->first)-origin;
+            const auto hi=std::min(origin+end,it->second)-origin;
+            std::fill_n(buffer.data()+(pos-start),lo-pos,0);
+            std::copy_n(data.data()+lo,hi-lo,buffer.data()+(lo-start));
+            pos=hi;
+        }
+        std::fill_n(buffer.data()+(pos-start),end-pos,0);
+        return {buffer.data(),raw.size()};
+    }
+};
+
 // Sorted, disjoint candidates. If a highly fragmented file fills the directory,
 // read across small holes instead of discarding all known holes. The remaining
 // gaps are wider than span / (budget / 2), so the directory cannot fill twice.
