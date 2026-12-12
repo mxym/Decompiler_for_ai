@@ -45,8 +45,12 @@ void SessionSearch::select_range(std::span<const std::uint8_t> bytes, std::size_
     block_index = index;
     input_begin = input_end = 0;
     active = false;
-    if (file && !allocation_checked && bytes.size() >= (8u << 20)) {
-        allocated = file->allocated_ranges();
+    const auto end = source_offset + bytes.size();
+    if (file && ((!allocation_checked && bytes.size() >= (8u << 20)) ||
+                 (allocated && (source_offset < allocation_begin || end > allocation_end)))) {
+        allocated = file->allocated_ranges(source_offset, end);
+        allocation_begin = source_offset;
+        allocation_end = end;
         allocation_checked = true;
     }
 }
@@ -545,9 +549,13 @@ NativeAnswer SessionSearch::scan(std::string_view word, unsigned limit, bool res
             data.size()>=search_detail::BlockIndex::min_file;
         if (allocated && word.find_first_not_of('\0') != std::string_view::npos) {
             filtered = true;
-            for (const auto &[a, b] : *allocated) {
+            const auto stop=source_offset+data.size();
+            auto it=std::partition_point(allocated->begin(),allocated->end(),
+                [&](const auto &range){return range.second<=source_offset;});
+            for (;it!=allocated->end() && it->first<stop;++it) {
+                const auto [a,b]=*it;
                 const auto lo = std::max(source_offset, a - std::min(a, lookahead));
-                const auto hi = std::min(source_offset + data.size(), b);
+                const auto hi = std::min(stop, b);
                 if (lo >= hi)
                     continue;
                 if (!candidates.empty() && lo - source_offset <= candidates.back().second)

@@ -1,8 +1,18 @@
 #include "search_blocks.hpp"
+#include "search_extents.hpp"
 #include <cstdio>
 
 int main() {
     using namespace dfa::search_detail;
+    // Force directory compaction. Thousands of small holes on both sides
+    // must not invalidate or absorb the large gap between the two runs.
+    SearchExtents<32> extents(1u << 24);
+    for (auto base : {0u, 1u << 23})
+        for (unsigned j = 0; j < 20000; ++j)
+            extents.append(base + 4*j, base + 4*j + 2);
+    if (extents.ranges.size()!=2 || extents.ranges.front().second!=79998 ||
+        extents.ranges.back().first!=(1u << 23) || extents.ranges.back().second!=(1u << 23)+79998)
+        return 1;
     // Only standalone ASCII letters fold. The low and high bytes of
     // U+0141 and U+4161 happen to look like letters as well.
     const Pattern mixed("Ab\xc5\x81\xe4\x85\xa1[X]",true,true);

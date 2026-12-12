@@ -1,5 +1,6 @@
 #pragma once
 #ifdef _WIN32
+#include "search_extents.hpp"
 #include <algorithm>
 #include <array>
 #include <cstdint>
@@ -83,15 +84,15 @@ class DiskReadQueue {
     HANDLE file;
 };
 
-// Candidate starts are rounded to the same block boundaries as the dense
-// scanner. A pattern beginning in a hole may still overlap the next extent.
+// The buffered reader accepts exact offsets. Include possible starts in a
+// preceding hole without rounding every extent to a full search block.
 using DiskRanges = std::vector<std::pair<std::size_t, std::size_t>>;
-inline std::optional<DiskRanges> sparse_ranges(HANDLE file, std::size_t length, std::size_t pattern,
-                                               std::size_t block) {
-    DiskRanges ranges;
+inline std::optional<DiskRanges> sparse_ranges(HANDLE file, std::size_t first, std::size_t length,
+                                               std::size_t lookbehind) {
+    SearchExtents result(length - first);
     std::array<FILE_ALLOCATED_RANGE_BUFFER, 128> output;
     FILE_ALLOCATED_RANGE_BUFFER query{};
-    std::size_t examined = 0;
+    query.FileOffset.QuadPart = static_cast<LONGLONG>(first);
     while (static_cast<std::uint64_t>(query.FileOffset.QuadPart) < length) {
         const auto cursor = static_cast<std::size_t>(query.FileOffset.QuadPart);
         query.Length.QuadPart = static_cast<LONGLONG>(length - cursor);
@@ -100,9 +101,6 @@ inline std::optional<DiskRanges> sparse_ranges(HANDLE file, std::size_t length, 
                                         sizeof(output), &returned, nullptr);
         if ((!ok && GetLastError() != ERROR_MORE_DATA) || returned % sizeof(output[0]))
             return {};
-        examined += returned / sizeof(output[0]);
-        if (examined > 16384)
-            return {}; // Bound directory work on highly fragmented files.
         auto next = cursor;
         for (std::size_t i = 0; i < returned / sizeof(output[0]); ++i) {
             const auto &entry = output[i];
@@ -119,20 +117,15 @@ inline std::optional<DiskRanges> sparse_ranges(HANDLE file, std::size_t length, 
             if (end < next || (next != cursor && start < next))
                 return {};
             next = end;
-            const auto lo = (start - std::min(start, pattern - 1)) / block * block;
-            const auto hi = end + std::min((block - end % block) % block, length - end);
-            if (!ranges.empty() && lo <= ranges.back().second)
-                ranges.back().second = std::max(ranges.back().second, hi);
-            else
-                ranges.emplace_back(lo, hi);
+            result.append(std::max(first, start - std::min(start, lookbehind)), end);
         }
         if (ok)
-            return ranges;
+            return std::move(result.ranges);
         if (next == cursor)
             return {};
         query.FileOffset.QuadPart = static_cast<LONGLONG>(next);
     }
-    return ranges;
+    return std::move(result.ranges);
 }
 
 inline bool exceeds_physical_memory(std::size_t length) {

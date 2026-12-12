@@ -3,6 +3,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
+#include <optional>
 #ifdef _WIN32
 #include <functional>
 #endif
@@ -42,7 +43,8 @@ public:
     bool read_disk_windows(std::size_t &offset, std::size_t end, std::size_t lookahead, const WindowVisitor &visit) const;
 #endif
     using Ranges = std::vector<std::pair<std::size_t,std::size_t>>;
-    std::optional<Ranges> allocated_ranges() const;
+    // Conservative file offsets in [begin,end). Gaps are known zeroes.
+    std::optional<Ranges> allocated_ranges(std::size_t begin = 0, std::size_t end = std::size_t(-1)) const;
 private:
     void reset() noexcept;
     const std::uint8_t* data_{nullptr};

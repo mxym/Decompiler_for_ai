@@ -810,7 +810,7 @@ struct FileSearch {
             std::error_code ec;
             const auto absolute = std::filesystem::absolute(path, ec);
             if (!ec && GetDriveTypeW(absolute.root_path().c_str()) == DRIVE_FIXED) {
-                if (auto extents = search_detail::sparse_ranges(input.file, length, plan.max_size, block_size)) {
+                if (auto extents = search_detail::sparse_ranges(input.file, 0, length, plan.max_size - 1)) {
                     if (!resume) return buffered(seek,read,0,&*extents);
                     ByteRanges selected;
                     for (const auto &[first,last] : *extents)

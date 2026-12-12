@@ -256,6 +256,18 @@ def main():
         # A sparse scan may skip holes. A subsequent word must still find the other allocated extent.
         assert query(binary, holes, ["Control11Test"], "--search-index")[0]["offset"] == length - 13
         assert query(binary, holes, ["测Anchor"], "--search-ignore-case")[0]["offset"] == 5 * 2**20 - 7
+        # Expand and shrink the selected area, cutting through data and holes.
+        # Include an unaligned UTF-16LE hit starting in the preceding hole.
+        commands = (f"search-in 0x800005..0x{length:x} Control11Test\n"
+                    "search-in 0xffff..0x900005 ĀB\n"
+                    "search-in 0x10000..0x900005 ĀB\n"
+                    "search-in 0xffffd..0x100001 control02test\n"
+                    "search control02test\n"
+                    "search-in 0x4ffff9..0x900005 测aNCHOR\n")
+        replies = subprocess.check_output([binary,holes,"--session-compact","--gpu=off"],
+                                          input=commands.encode(),timeout=20)
+        assert [[h["offset"] for h in json.loads(line)["hits"]] for line in replies.splitlines()] == [
+            [length-13], [65535], [], [], [(1<<20)-3], [(5<<20)-7]],replies
         # An existing v1 mask admits all candidates; asking to build again
         # must consume it directly and leave the file intact.
         blocks=(dense.stat().st_size+(256<<10)-1)//(256<<10)

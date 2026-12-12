@@ -68,6 +68,7 @@ private:
     search_detail::BlockIndex *block_index = nullptr;
     std::size_t probe_end = 0;
     std::optional<MappedFile::Ranges> allocated;
+    std::size_t allocation_begin = 0, allocation_end = 0;
     MappedFile::Ranges candidates;
     std::size_t range_index = 0;
     bool filtered = false, learning = false;

@@ -1,5 +1,6 @@
 #include "dfa/mapped_file.hpp"
 #include "dfa/sha256.hpp"
+#include "search_extents.hpp"
 #include <chrono>
 #include <algorithm>
 #include <cerrno>
@@ -100,30 +101,33 @@ bool MappedFile::read_disk_windows(std::size_t &offset, std::size_t end, std::si
                                                                      visit, end, file_);
 }
 #endif
-std::optional<MappedFile::Ranges> MappedFile::allocated_ranges() const {
+std::optional<MappedFile::Ranges> MappedFile::allocated_ranges(std::size_t begin, std::size_t end) const {
+    end = std::min(end, size_);
+    if (begin >= end) return Ranges{};
 #ifdef _WIN32
     BY_HANDLE_FILE_INFORMATION info{};
     if (GetFileInformationByHandle(file_, &info) && (info.dwFileAttributes & FILE_ATTRIBUTE_SPARSE_FILE))
-        return search_detail::sparse_ranges(file_, size_, 1, 1);
+        return search_detail::sparse_ranges(file_, begin, end, 0);
 #elif defined(SEEK_DATA) && defined(SEEK_HOLE)
     struct stat st{};
     if (fstat(fd_, &st) || static_cast<std::uintmax_t>(st.st_blocks) * 512 >= size_)
         return {};
-    Ranges result;
-    for (off_t cursor = 0; static_cast<std::uintmax_t>(cursor) < size_;) {
+    search_detail::SearchExtents result(end - begin);
+    for (auto cursor = static_cast<off_t>(begin); static_cast<std::uintmax_t>(cursor) < end;) {
         const auto lo = lseek(fd_, cursor, SEEK_DATA);
         if (lo < 0) {
             if (errno == ENXIO)
                 break;
             return {};
         }
+        if (static_cast<std::uintmax_t>(lo) >= end) break;
         const auto hi = lseek(fd_, lo, SEEK_HOLE);
-        if (lo < cursor || hi <= lo || static_cast<std::uintmax_t>(hi) > size_ || result.size() >= 16384)
+        if (lo < cursor || hi <= lo || static_cast<std::uintmax_t>(hi) > size_)
             return {};
-        result.emplace_back(lo, hi);
+        result.append(static_cast<std::size_t>(lo), std::min(end, static_cast<std::size_t>(hi)));
         cursor = hi;
     }
-    return result;
+    return std::move(result.ranges);
 #endif
     return {};
 }
