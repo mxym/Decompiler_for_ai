@@ -111,7 +111,7 @@ void update(State &s,const Image &image,std::uint32_t ip,const ZydisDecodedInstr
     if (ins.meta.category==ZYDIS_CATEGORY_CALL) {
         s.compare={};
         for (unsigned i=0;i<s.regs.size();++i)
-            if (!win64_nonvolatile_gpr(ZydisRegisterEncode(ZYDIS_REGCLASS_GPR64,i))) s.regs[i]={};
+            if (!nonvolatile_gpr(ZydisRegisterEncode(ZYDIS_REGCLASS_GPR64,i),image.sysv_abi())) s.regs[i]={};
     }
     const auto dst=ins.operand_count_visible>=2 && (v[0].actions & ZYDIS_OPERAND_ACTION_WRITE) ? number(v[0]) : -1;
     const auto value=dst>=0 ? assigned(s,image,ip,ins,v) : Value{};

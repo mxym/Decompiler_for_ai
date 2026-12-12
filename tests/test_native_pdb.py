@@ -1,0 +1,307 @@
+"""Read compiler-independent MSF 7 fixtures through the public CLI."""
+import json
+import os
+from pathlib import Path
+from struct import pack, pack_into, unpack_from
+import subprocess
+import sys
+import tempfile
+
+from test_native_query import program
+
+
+GUID = bytes.fromhex("21 32 43 54 65 76 87 98 a9 ba cb dc ed fe 0f 10")
+AGE = 3
+BODIES = [
+    bytes.fromhex("8b 41 08 0f af 41 0c 2b 41 10 c3"),
+    bytes.fromhex("48 8b 01 0f b7 40 04 c3"),
+    bytes.fromhex("01 51 14 c7 41 18 03 00 00 00 c3"),
+    bytes.fromhex("0f b7 41 08 c3"),  # narrower access than the declared quantity
+    bytes.fromhex("8b 41 08 c3"),     # no corresponding procedure
+    bytes.fromhex("48 8b 11 8a 42 06 c3"),
+    bytes.fromhex("48 8b 11 66 8b 42 04 c3"),
+    bytes.fromhex("48 8b 11 8a 42 06 c3"),  # AL alone cannot supply AX
+    bytes.fromhex("48 8b 01 66 8b 40 04 c3"),  # declared low byte of a word
+    bytes.fromhex("0f b7 41 28 c3"),  # embedded header.totals.fee
+    bytes.fromhex("48 8b 41 30 0f b7 40 04 c3"),  # embedded header, pointer buyer
+    bytes.fromhex("8b 41 1c c3"),  # reads storage shared by two bit fields
+    bytes.fromhex("41 8b 40 08 41 2b 41 0c 03 44 24 28 c3"),  # R8, R9 and fifth argument
+    bytes.fromhex("48 8b 01 8b 40 08 c3"),  # Invoice** has an extra indirection
+    bytes.fromhex("48 8b 41 38 c3"),  # named union, complete storage
+    bytes.fromhex("8b 41 38 c3"),  # only the low half of the union
+    bytes.fromhex("8a 41 40 c3"),  # bool in AL
+    bytes.fromhex("48 8b 01 c3"),  # opaque union pointer
+    bytes.fromhex("48 8b 41 50 c3"),  # second half of a 16-byte slot
+    bytes.fromhex("48 8b 41 3c c3"),  # crosses separate members
+    bytes.fromhex("8b 41 08 03 42 0c c3"),  # Invoice& plus Invoice*
+]
+
+
+def image(path):
+    data, starts = program(BODIES)
+    assert starts == list(range(0x1000, 0x1000 + 16*len(BODIES), 16))
+    sh = 0x98 + 240 + 40
+    length, rva, _, raw = unpack_from("<IIII", data, sh + 8)
+    assert raw + length == len(data)
+    cv = b"RSDS" + GUID + pack("<I", AGE) + str(path).encode() + b"\0"
+    data += pack("<IIHHIIII", 0, 0, 0, 0, 2, len(cv), rva+length+28, raw+length+28) + cv
+    pack_into("<II", data, 0x98+112+6*8, rva+length, 28)
+    pack_into("<III", data, sh+8, len(data)-raw, rva, len(data)-raw)
+    return data
+
+
+def record(kind, payload=b""):
+    payload += bytes(-len(payload) % 4)
+    return pack("<HH", len(payload)+2, kind) + payload
+
+
+def types(pointer=0x1000c, customer=b"Customer", callback=0x2009, storage=b"code", union=b"Code",
+          reference=0x1002c, referent=0x2006):
+    def member(name, tid, offset):
+        data = pack("<HHIH", 0x150d, 3, tid, offset) + name + b"\0"
+        return data + bytes(range(0xf0 + (-len(data) % 4), 0xf0, -1))
+
+    def struct(name, count=0, fields=0, size=0):
+        data = pack("<HHIIIH", count, 0 if fields else 0x80, fields, 0, 0, size)
+        return record(0x1505, data + name + b"\0")
+
+    # The requested types are beyond the first 4096 records. Seek via
+    # the hash stream's second (type index, byte offset) checkpoint.
+    first = record(0x1201, bytes(4)) * 4096
+    fields = b"".join([member(b"buyer", 0x2003, 0), member(b"quantity", 0x75, 8),
+                       member(b"price", 0x75, 12), member(b"rebate", 0x75, 16),
+                       member(b"paid", 0x75, 20), member(b"state", 0x75, 24),
+                       member(b"verified", 0x200e, 28), member(b"active", 0x200f, 28),
+                       member(b"header", 0x2013, 32), member(storage, 0x201c, 56),
+                       member(b"ready", 0x30, 64), member(b"wide", 0x2025, 72)])
+    items = [
+        record(0x1203, member(b"tier", 0x21, 4) + member(b"month", 0x10, 6)),
+        struct(customer, 2, 0x2000, 8),
+        struct(b"Customer"), record(0x1002, pack("<II", 0x2002, pointer)),
+        record(0x1203, fields), struct(b"Invoice", 12, 0x2004, 88), struct(b"Invoice"),
+        record(0x1002, pack("<II", 0x2006, 0x1000c)),
+        record(0x1201, pack("<II", 1, 0x2007)),
+        record(0x1008, pack("<IHHI", 0x75, 0, 1, 0x2008)),
+        record(0x1201, pack("<III", 2, 0x2007, 0x75)),
+        record(0x1008, pack("<IHHI", 3, 0, 2, 0x200a)),
+        record(0x1008, pack("<IHHI", 0x10, 0, 1, 0x2008)),
+        record(0x1008, pack("<IHHI", 0x21, 0, 1, 0x2008)),
+        record(0x1205, pack("<IBB", 0x75, 1, 0)), record(0x1205, pack("<IBB", 0x75, 1, 1)),
+        record(0x1203, member(b"amount", 0x75, 0) + member(b"fee", 0x21, 4)),
+        struct(b"Totals", 2, 0x2010, 8),
+        record(0x1203, member(b"id", 0x75, 0) + member(b"totals", 0x2011, 4) +
+               member(b"buyer", 0x2003, 16)),
+        struct(b"Header", 3, 0x2012, 24),
+        record(0x1002, pack("<II", 0x2007, 0x1000c)),  # Invoice**
+        record(0x1002, pack("<II", callback, 0x1000c)),
+        record(0x1201, pack("<6I", 5, 0x2015, 0x2014, 0x2007, 0x2007, 0x75)),
+        record(0x1008, pack("<IHHI", 0x75, 0, 5, 0x2016)),
+        record(0x1201, pack("<II", 1, 0x2014)),
+        record(0x1008, pack("<IHHI", 0x75, 0, 1, 0x2018)),
+        record(0x1203, member(b"id", 0x77, 0) + member(b"ptr", 0x603, 0)),
+        record(0x1506, pack("<HHIH", 2, 0, 0x201a, 8) + union + b"\0"),
+        record(0x1506, pack("<HHIH", 0, 0x80, 0, 0) + b"Code\0"),
+        record(0x1002, pack("<II", 0x201c, 0x1000c)),
+        record(0x1201, pack("<II", 1, 0x201d)),
+        record(0x1008, pack("<IHHI", 0x77, 0, 1, 0x201e)),
+        record(0x1008, pack("<IHHI", 0x77, 0, 1, 0x2008)),
+        record(0x1008, pack("<IHHI", 0x30, 0, 1, 0x2008)),
+        record(0x1203, member(b"low", 0x77, 0) + member(b"high", 0x77, 8)),
+        struct(b"Parts", 2, 0x2022, 16),
+        record(0x1203, member(b"parts", 0x2023, 0) + member(b"value", 0x77, 0)),
+        record(0x1506, pack("<HHIH", 2, 0, 0x2024, 16) + b"Wide\0"),
+        record(0x1002, pack("<II", referent, reference)),
+        record(0x1201, pack("<III", 2, 0x2026, 0x2007)),
+        record(0x1008, pack("<IHHI", 0x75, 0, 2, 0x2027)),
+    ]
+    records = first + b"".join(items)
+    hashes = bytearray(4 * (4096 + len(items)))
+    # V1 buckets for full definitions in an MSVC-generated billing PDB.
+    pack_into("<I", hashes, 4*4097, 0x2e265)
+    pack_into("<I", hashes, 4*4101, 0x3c8b9)
+    pack_into("<I", hashes, 4*(4096+0x1b), 0xbfe0)
+    hdr = pack("<IIIIIHHIIIIIIII", 20040203, 56, 0x1000, 0x2000+len(items), len(records),
+               6, 0xffff, 4, 0x3ffff, 0, len(hashes), len(hashes), 16, 0, 0)
+    return hdr+records, hashes+pack("<IIII", 0x1000, 0, 0x2000, len(first))
+
+
+def symbols():
+    # The first S_GPROC32 straddles two nonadjacent pages.
+    syms = pack("<I", 4) + record(0x1101, bytes(480))
+    functions = ((b"subtotal", 0x2009), (b"tier", 0x2009), (b"post", 0x200b), (b"narrow", 0x2009),
+                 (b"", 0), (b"month", 0x200c), (b"level", 0x200d), (b"wrong", 0x200d), (b"low", 0x200c),
+                 (b"fee", 0x2009), (b"rank", 0x2009), (b"flags", 0x2009),
+                 (b"charge", 0x2017), (b"quantity", 0x2019), (b"code", 0x2020),
+                 (b"partial", 0x2009), (b"ready", 0x2021), (b"raw_code", 0x201f),
+                 (b"second", 0x2020), (b"crossing", 0x2020), (b"mix", 0x2028))
+    assert len(functions) == len(BODIES)
+    for i, (name, type_id) in enumerate(functions):
+        if not name:
+            continue
+
+        def proc(end):
+            payload = pack("<IIIIIIIIHB", 0, end, 0, len(BODIES[i]), 0, 0, type_id, i*16, 1, 0)
+            return record(0x1110, payload + name + b"\0")
+
+        params = record(0x113e, pack("<IH", 0x2007, 1) + b"bill\0")
+        if i == 2:
+            params += record(0x113e, pack("<IH", 0x75, 1) + b"cents\0")
+        if i == 3:
+            # Unoptimized compilers can describe home slots with S_REGREL32.
+            params = record(0x1111, pack("<IIH", 8, 0x2007, 335) + b"bill\0")
+        if name == b"charge":
+            names = ((0x2015, b"callback"), (0x2014, b"out"), (0x2007, b"first"),
+                     (0x2007, b"second"), (0x75, b"revision"))
+            params = b"".join(record(0x113e, pack("<IH", tid, 1) + arg + b"\0") for tid, arg in names)
+        if name == b"quantity":
+            params = record(0x113e, pack("<IH", 0x2014, 1) + b"out\0")
+        if name == b"raw_code":
+            params = record(0x113e, pack("<IH", 0x201d, 1) + b"slot\0")
+        if name == b"mix":
+            params = (record(0x113e, pack("<IH", 0x2026, 1) + b"sale\0") +
+                      record(0x113e, pack("<IH", 0x2007, 1) + b"item\0"))
+        syms += proc(len(syms) + len(proc(0)) + len(params)) + params + record(6)
+    return syms
+
+
+def pdb(guid=GUID, age=AGE, dbi_age=AGE, **options):
+    syms = symbols()
+    tpi, hashes = types(**options)
+    info = pack("<III", 20000404, 1, age) + guid
+    modules = bytearray(64) + b"ld\0\0" + bytearray(64) + b"a\0b\0"
+    pack_into("<HI", modules, 68+34, 5, len(syms))
+    contributions = pack("<I", 0xf12eba2d)
+    for i, body in enumerate(BODIES):
+        contributions += pack("<HHIIIHHII", 1, 0, i*16, len(body), 0x60000020, 1, 0, 0, 0)
+    dbi = bytearray(64)
+    pack_into("<III", dbi, 0, 0xffffffff, 19990903, dbi_age)
+    pack_into("<II", dbi, 24, len(modules), len(contributions))
+    pack_into("<H", dbi, 58, 0x8664)
+    streams = [b"", info, tpi, dbi+modules+contributions, b"", syms, hashes]
+    directory = pack("<I", len(streams)) + b"".join(pack("<I", len(s)) for s in streams)
+    pages = [bytearray(512) for _ in range(5)]
+    for data in streams:
+        for start in range(0, len(data), 512):
+            directory += pack("<I", len(pages))
+            pages.extend((data[start:start+512].ljust(512, b"\0"), bytes(512)))
+    assert len(directory) <= 512
+    pages[4][:len(directory)] = directory
+    pack_into("<I", pages[3], 0, 4)
+    pages[0][:32] = b"Microsoft C/C++ MSF 7.00\r\n\x1aDS\0\0\0"
+    pack_into("<IIIIII", pages[0], 32, 512, 1, len(pages), len(directory), 0, 3)
+    return b"".join(pages)
+
+def check(exe, root):
+    folder = root / "账单"
+    folder.mkdir()
+    dll = folder / "books.dll"
+    external = root / "records.pdb"
+    local = folder / "books.pdb"
+    other = folder / "records.pdb"
+    dll.write_bytes(image(external.resolve()))
+    external.write_bytes(pdb())
+    env = dict(os.environ, DFA_CACHE=str(root / "cache"))
+
+    def query(*args):
+        raw = subprocess.check_output([exe, dll, *args, "--json"], env=env, timeout=30)
+        return json.loads(raw)
+
+    def body(answer):
+        return "\n".join(row["text"] for row in answer["lines"])
+
+    # Even an existing, matching absolute RSDS path outside the input
+    # directory is ignored. A wrong GUID or either wrong age is ignored too.
+    default = query("--explain=entry")
+    raw = query("--function-asm=entry")
+    raw_byte = query("--function-asm=1050")
+    assert "return " not in body(query("--decompile=1050"))
+    assert "return " not in body(query("--decompile=1060"))
+    # A prior write to RAX can supply the other bits of a partial write.
+    assert "0xffffffffffff0000" in body(query("--decompile=1080"))
+    assert "PDB " not in default["scope"] and "arg1" in body(default)
+    if os.name != "nt":
+        local.symlink_to(external)
+        assert query("--explain=entry") == default
+        local.unlink()
+    for data in (pdb(guid=bytes(16)), pdb(age=4), pdb(dbi_age=4), pdb()[:-1024]):
+        local.write_bytes(data)
+        assert query("--explain=entry") == default
+
+    # Try the RSDS basename even if a stale same-stem PDB is present.
+    other.write_bytes(pdb())
+    subtotal = query("--explain=entry")
+    assert "PDB u32 subtotal(Invoice* bill)" in subtotal["scope"]
+    assert body(subtotal) == "return u32(bill->quantity * bill->price - bill->rebate)"
+    assert query("--function-asm=entry") == raw
+    assert "PDB " not in query("--explain=1040")["scope"]
+    assert "PDB " not in query("--explain=1000", "--from=1003")["scope"]
+
+    dll.write_bytes(image(r"X:\build\records.pdb"))
+    assert query("--explain=entry") == subtotal
+    local.write_bytes(other.read_bytes())
+    other.unlink()
+    cmd = b"explain 1010\nexplain 1020 1\nnext\nexplain 1030\nexplain 1000\n"
+    answers = subprocess.check_output([exe, dll, "--session"], input=cmd, env=env, timeout=30)
+    nested, first, second, narrow, again = map(json.loads, answers.splitlines())
+    assert again == subtotal
+    assert body(nested) == "return bill->buyer->tier"
+    assert "PDB void post(Invoice* bill, u32 cents)" in first["scope"]
+    assert body(first) == "bill->paid += cents" and body(second) == "bill->state = 3"
+    assert second["lines"][0]["rva"] == 0x1023
+    assert "PDB u32 narrow(Invoice* bill)" in narrow["scope"]
+    assert body(narrow) == "return mem16[bill + 8]"
+    byte = query("--explain=1050")
+    word = query("--explain=1060")
+    assert body(byte) == "return bill->buyer->month" and "AL result" in byte["scope"]
+    assert body(word) == "return bill->buyer->tier" and "AX result" in word["scope"]
+    assert "return " not in body(query("--decompile=1070"))
+    assert body(query("--explain=1080")) == "return u8(bill->buyer->tier)"
+    assert raw_byte == query("--function-asm=1050") and "mov al, [rdx+0x06]" in body(raw_byte)
+    assert body(query("--explain=1090")) == "return bill->header.totals.fee"
+    assert body(query("--explain=10a0")) == "return bill->header.buyer->tier"
+    assert body(query("--explain=10b0")) == "return mem32[bill + 28]"
+    charge = query("--explain=10c0")
+    assert "PDB u32 charge(fn* callback, Invoice** out, Invoice* first, Invoice* second, u32 revision)" in charge["scope"]
+    assert body(charge) == "return u32(first->quantity - second->price + revision)"
+    quantity = query("--explain=10d0")
+    assert "PDB u32 quantity(Invoice** out)" in quantity["scope"]
+    assert body(quantity) == "return mem32[mem64[out] + 8]"
+    assert body(query("--explain=10e0")) == "return bits64(bill->code)"
+    assert body(query("--explain=10f0")) == "return mem32[&bill->code]"
+    ready = query("--explain=1100")
+    assert "PDB bool ready(Invoice* bill)" in ready["scope"] and body(ready) == "return bill->ready"
+    opaque = query("--explain=1110")
+    assert "PDB u64 raw_code(Code* slot)" in opaque["scope"] and body(opaque) == "return mem64[slot]"
+    assert body(query("--explain=1120")) == "return mem64[&bill->wide + 8]"
+    assert body(query("--explain=1130")) == "return mem64[bill + 60]"
+    mixed = query("--explain=1140")
+    assert "PDB u32 mix(Invoice& sale, Invoice* item)" in mixed["scope"]
+    assert body(mixed) == "return u32(sale.quantity + item->price)"
+    # Rvalue references, non-64-bit references, pointer references and
+    # references to primitives or unions do not establish a record layout.
+    for data in (pdb(reference=0x1008c), pdb(reference=0x802c), pdb(referent=0x2007),
+                 pdb(referent=0x75), pdb(referent=0x201c)):
+        local.write_bytes(data)
+        assert "PDB " not in query("--explain=1140")["scope"]
+    for data in (pdb(storage=b""), pdb(union=b"Other")):
+        local.write_bytes(data)
+        assert body(query("--explain=10e0")) == "return mem64[bill + 56]"
+    local.write_bytes(pdb(callback=0x2008))  # a type list is not a procedure
+    assert "PDB " not in query("--explain=10c0")["scope"]
+    local.write_bytes(pdb())
+    project = folder / "books.dfa"
+    project.write_text("1000 u32 user_total(Invoice* chosen)\n", encoding="utf8")
+    custom = query("--explain=entry", "--project=" + str(project))
+    assert "chosen" in body(custom) and "PDB " not in custom["scope"]
+
+    # A matching name hash alone cannot identify a type. Nor does a
+    # non-pointer CodeView mode establish the same indirection.
+    for data in (pdb(customer=b"Different"), pdb(pointer=0x1002c)):
+        local.write_bytes(data)
+        assert "->tier" not in body(query("--explain=1010"))
+
+
+if __name__ == "__main__":
+    with tempfile.TemporaryDirectory() as tmp:
+        check(Path(sys.argv[1]).resolve(), Path(tmp))
+    print("[PASS] local MSF 7 PDB metadata")

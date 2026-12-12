@@ -1,0 +1,126 @@
+"""Persistent declarations must never change the code bytes or invent a field."""
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+
+from test_native_query import program
+from test_native_elf import image as elf
+from test_native_macho import image as macho
+
+
+def check(exe, root):
+    image = root / "books.exe"
+    project = root / "账单.dfa"
+    env = dict(os.environ, DFA_CACHE=str(root / "cache"))
+    bodies = [
+        "8b 41 08 0f af 41 0c 2b 41 10 c3",     # subtotal
+        "48 8b 01 0f b7 40 04 c3",               # nested tier
+        "01 51 14 c7 41 18 03 00 00 00 c3",      # two stores
+        "e8 cbffffff c3",                         # calls subtotal
+        "8b 41 04 c3",                            # offset mismatch
+        "0f b7 41 08 c3",                         # width mismatch
+        "48 8b 41 08 c3",                         # wider load
+        "e8 0b000000 8b 40 08 c3",                # pointer result from load_bill
+        "48 89 c8 c3",                            # load_bill
+        "48 89 d1 8b 41 08 c3",                   # unrelated second parameter
+        "48 85 d2 74 03 48 89 d1 8b 41 08 c3",   # disagreeing incoming pointers
+        "8d 41 07 c3",                            # integer argument (hex-looking label)
+    ]
+    raw, offsets = program([bytes.fromhex(b) for b in bodies])
+    assert offsets == list(range(0x1000, 0x10c0, 0x10))
+    image.write_bytes(raw)
+    source = """# Mapping reviewed by an analyst
+1000 u32 subtotal(Invoice* bill)
+1010 u32 read_tier(Invoice* bill)
+1020 void post(Invoice* bill, u32 cents)
+1030 caller ; 账单入口
+1040 u32 untyped(Invoice* bill)
+1050 u16 shorter(Invoice* bill)
+1060 u64 longer(Invoice* bill)
+1070 u32 total()
+1080 Invoice* load_bill(Invoice* bill)
+1090 u32 replaced(Invoice* bill, u64 other)
+10a0 u32 merged(Invoice* bill, u64 other)
+10b0 u32 fee(u32 n)
+Invoice+0 Customer* buyer
+Customer+4 u16 tier
+Invoice+0x8 u32 quantity
+Invoice+12 u32 price
+Invoice+16 u32 rebate
+Invoice+20 u32 paid
+Invoice+24 u32 state
+"""
+    project.write_text(source, encoding="utf-8-sig")
+    original = project.read_bytes()
+
+    def query(*args, error=False, use=True):
+        cmd = [exe, image, *args, "--json", "--json-errors"]
+        if use:
+            cmd.append("--project=" + str(project))
+        p = subprocess.run(cmd, env=env, capture_output=True, timeout=30)
+        if error:
+            assert p.returncode == 3 and not p.stdout, p
+            return json.loads(p.stderr)["error"]["message"]
+        assert not p.returncode, p
+        return json.loads(p.stdout)
+
+    def body(name):
+        return "\n".join(x["text"] for x in query("--explain=" + name)["lines"])
+
+    assert body("subtotal") == "return u32(bill->quantity * bill->price - bill->rebate)"
+    assert body("read_tier") == "return bill->buyer->tier"
+    assert body("post") == "bill->paid += cents\nbill->state = 3\nret"
+    assert "project u32 subtotal(Invoice* bill)" in query("--explain=1000")["scope"]
+    assert "账单入口" in str(query("--asm=caller")["lines"])
+    assert "subtotal" in str(query("--calls=caller")["lines"])
+    assert "subtotal" in str(query("--decompile=caller")["lines"])
+    assert "rax->quantity" in body("total"), body("total")
+    for name in ("shorter", "longer", "untyped", "replaced"):
+        assert "quantity" not in body(name), (name, body(name))
+    # The evaluator may retain both paths instead of joining them. Only
+    # the unchanged argument is an Invoice on the zero branch.
+    assert body("merged") == "return (other == 0 ? bill->quantity : mem32[other + 8])"
+    assert query("--bytes=subtotal") == query("--bytes=1000", use=False)
+    assert query("--xref=subtotal")["lines"] == [{"rva": 0x1030, "text": "call // 账单入口"}]
+    assert query("--xref=1000", use=False)["lines"] == [{"rva": 0x1030, "text": "call"}]
+    assert query("--function-asm=read_tier")["lines"] == query("--function-asm=1010", use=False)["lines"]
+    assert "n + 7" in body("name:fee")
+    assert "bill" not in str(query("--explain=1000", use=False))
+    assert query("--asm=fee", error=True)
+    assert query("--asm=subtotal", use=False, error=True)
+    cmd = [exe, image, "--session-compact", "--project=" + str(project)]
+    out = subprocess.check_output(cmd, env=env, timeout=30,
+                                  input=b"explain post 1\nnext\nnext\nexplain read_tier\nexplain read_tier\n")
+    pages = list(map(json.loads, out.splitlines()))
+    assert [p["lines"][0]["text"] for p in pages[:3]] == body("post").splitlines()
+    assert pages[3]["lines"] == pages[4]["lines"]
+    assert project.read_bytes() == original and image.read_bytes() == raw
+
+    for invalid in ("Invoice+9 u32 overlap", "Invoice+32 u16 price", "1000 other_name", "2000 u32 label()",
+                    "10b1 caller", "1001 u32 f(u32 n, u32 n)", "1001 u32 f(u32 a,)", "1001 x y",
+                    "9999 nowhere", "1001 ; ", "1001 u32 f(missing)", "Item+0x100000000 u64 n"):
+        project.write_text(source + invalid, encoding="utf-8")
+        error = query("--asm=entry", error=True)
+        assert "project line " + str(len(source.splitlines())+1) in error, (error, invalid)
+    project.write_bytes(b"1000 title\n1001 ; \xff")
+    assert "project line 2" in query("--asm=entry", error=True)
+    project.unlink()
+    assert "project" in query("--asm=entry", error=True)
+
+    for data, off in ((elf(), 0x220), (macho(), 0x320)):
+        data[off:off+4] = bytes.fromhex("8b 47 08 c3")
+        image.write_bytes(data)
+        project.write_text("add_tax u32 units(Invoice* bill)\nInvoice+8 u32 qty\n", encoding="utf-8")
+        assert body("units") == body("add_tax") == "return bill->qty"
+        assert "units" in str(query("--calls=invoice"))
+        project.write_text("add_tax invoice", encoding="utf-8")
+        assert "conflict" in query("--asm=entry", error=True)
+
+
+if __name__ == "__main__":
+    with tempfile.TemporaryDirectory() as tmp:
+        check(Path(sys.argv[1]).resolve(), Path(tmp))
+    print("[PASS] native project declarations, data flow, exact widths and pagination")

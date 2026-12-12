@@ -11,7 +11,7 @@ namespace dfa::cli {
 namespace {
 using Mode = NativeMode;
 struct Options {
-    std::filesystem::path path;
+    std::filesystem::path path, project;
     Mode mode = Mode::None;
     std::string address, from;
     std::uint32_t limit = default_native_limit, skip = 0;
@@ -29,6 +29,7 @@ void help() {
         "dfa FILE [--explain=ADDR | --asm=ADDR | --function-asm=ADDR | --decompile=ADDR]\n"
         "dfa FILE --xref=TARGET [--native-limit=N] [--native-skip=N] [--json]\n"
         "dfa FILE --calls=FUNCTION               Reachable calls made by one function\n"
+        "dfa FILE --fields=FUNCTION              Observed field offsets, widths and accesses\n"
         "dfa FILE --explain=FUNCTION --from=RVA      Explain the reachable body from this instruction\n"
         "dfa FILE --branch=ADDR | --origin=ADDR,REG [--from=ADDR]\n"
         "dfa FILE --guards=ADDR [--from=ENTRY]   Branch edges leading to an instruction\n"
@@ -45,9 +46,10 @@ void help() {
         "dfa ZIP --zip-member=N --explain=entry [--zip-member-bytes=N]\n"
         "dfa ZIP --extract [--recursive] [--artifact-root=DIR] [--artifact-bytes=N]\n"
         "        [--artifact-depth=N] [--artifact-nodes=N]\n"
+        "  --project=FILE  Read names, signatures, fields and notes from UTF-8 text\n"
         "Other options: --header, --header-first, --json-errors, --search-ignore-case,\n"
         "               --gpu=auto|off|on, --report-lang=en|zh, --version. Addresses: entry, RVA, va:HEX, off:HEX.\n"
-        "The default PE64 view explains the entry point. Use --xref=- for batch lookups.\n";
+        "The default x86-64 PE, ELF or Mach-O view explains the entry point. Use --xref=- for batch lookups.\n";
 }
 template<class T> T number(std::string_view value, T lo, T hi, std::string_view name) {
     T n{};
@@ -81,6 +83,7 @@ Options parse(const std::vector<std::string> &args) {
         else if (arg == "--json-errors") continue;
         else if (arg == "--header") o.header = true;
         else if (arg == "--header-first") o.header_first = true;
+        else if (key == "--project" && !value.empty() && o.project.empty()) o.project = path_from_utf8(value);
         else if (arg == "--report-lang=zh" || arg == "--report-lang=en") o.zh = value == "zh";
         else if (arg == "--session" || arg == "--session-compact") { mode(Mode::Session, "-"); o.compact = arg == "--session-compact"; }
         else if (key == "--asm") mode(Mode::Assembly, value);
@@ -88,6 +91,7 @@ Options parse(const std::vector<std::string> &args) {
         else if (key == "--bytes") mode(Mode::Bytes, value);
         else if (key == "--explain") mode(Mode::Explain, value);
         else if (key == "--calls") mode(Mode::Calls, value);
+        else if (key == "--fields") mode(Mode::Fields, value);
         else if (key == "--function-asm") mode(Mode::FunctionAssembly, value);
         else if (key == "--decompile") mode(Mode::Decompile, value);
         else if (key == "--ghidra") mode(Mode::Ghidra, value);
@@ -125,6 +129,8 @@ Options parse(const std::vector<std::string> &args) {
         else throw std::invalid_argument("unknown or incomplete option: " + std::string(arg));
     }
     if (o.path.empty()) throw std::invalid_argument("expected an input file or search directory");
+    if (!o.project.empty() && (o.header || o.extract || o.list || !o.search.needle.empty()))
+        throw std::invalid_argument("--project requires a native query or session");
     if ((o.zip_skip || o.zip_limit) && !o.list) throw std::invalid_argument("ZIP pagination requires --zip-list");
     if (o.budget_set && !o.search.zip_member) throw std::invalid_argument("--zip-member-bytes requires --zip-member");
     if (!o.search.needle.empty() && (o.mode != Mode::None || o.extract || o.extraction.recursive || o.list || o.header))
@@ -195,7 +201,8 @@ int run(Options o, bool json_errors) {
                 if (!error.empty()) throw std::runtime_error(error);
                 return 0;
             }
-            if (format != "PE64-x86-64") {
+            if (o.project.empty() && format != "PE64-x86-64" &&
+                !((format=="ELF" || format=="Mach-O") && has_native_entry(input.bytes()))) {
                 if (!o.header_first) print_header(input.bytes(), o.json, o.zh);
                 return 0;
             }
@@ -229,7 +236,7 @@ int run(Options o, bool json_errors) {
         }
         return stream ? read_native_addresses(lookup, o.mode, o.limit, o.skip, o.from, o.compact,o.overview)
                       : lookup({o.mode, o.address, o.limit, o.skip, o.from,!o.json,o.overview});
-    }, o.search.zip_member_bytes, o.gpu, o.search.ignore_case);
+    }, o.search.zip_member_bytes, o.gpu, o.search.ignore_case,o.project);
     if (!answer.error.empty()) throw std::runtime_error(answer.error);
     if (stream || o.all_rows) return 0;
     if (o.json) write_native_json(answer, o.mode, o.limit, o.skip);

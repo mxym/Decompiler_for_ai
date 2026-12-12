@@ -728,7 +728,7 @@ void ReferenceIndex::string_table_uses(const Image &image,const std::filesystem:
     using Anchor=RelocatedPointers::Anchor;
     auto leaf_start=[&](std::uint32_t site) {
         auto named=image.preceding_export(site);
-        if (!named && image.pe.entry_rva && image.pe.entry_rva<=site) named=image.pe.entry_rva;
+        if (!named && image.has_entry() && image.pe.entry_rva<=site) named=image.pe.entry_rva;
         return named;
     };
     // Only a decoded transfer certifies a new starting boundary. There can

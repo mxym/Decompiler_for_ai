@@ -1,0 +1,372 @@
+#include "native_elf.hpp"
+#include "native_image.hpp"
+#include "native_unwind.hpp"
+#include <array>
+#include <bit>
+#include <cstring>
+
+namespace dfa::native {
+namespace {
+using Bytes=std::span<const std::uint8_t>;
+using U16=std::uint16_t;
+using U32=std::uint32_t;
+using U64=std::uint64_t;
+constexpr U32 MaxSymbols=1u<<20;
+
+Bytes slice(Bytes file,U64 offset,U64 length) {
+    if (offset>file.size() || length>file.size()-offset) return {};
+    return file.subspan(static_cast<std::size_t>(offset),static_cast<std::size_t>(length));
+}
+
+// Fields below are read only from complete ELF64 records.
+template<class T> T field(Bytes record,unsigned offset) {
+    T value;
+    std::memcpy(&value,record.data()+offset,sizeof(value));
+    return value;
+}
+
+std::string_view string_at(Bytes table,U32 offset) {
+    if (offset>=table.size()) return {};
+    const auto *begin=reinterpret_cast<const char *>(table.data()+offset);
+    const auto *end=static_cast<const char *>(std::memchr(begin,0,std::min<std::size_t>(4096,table.size()-offset)));
+    return end ? std::string_view(begin,end) : std::string_view{};
+}
+
+// Section metadata is optional. Only PT_LOAD governs address translation,
+// including when the section table has been removed entirely.
+struct Sections {
+    Bytes file,rows;
+    bool limited=false;
+    explicit Sections(Bytes data) : file(data) {
+        const auto offset=field<U64>(file,40);
+        if (offset<64 || field<U16>(file,58)!=64) return;
+        auto count=U64(field<U16>(file,60));
+        if (!count) {
+            const auto first=slice(file,offset,64);
+            if (first.empty()) return;
+            count=field<U64>(first,32);
+        }
+        limited=count>262144;
+        if (!limited) rows=slice(file,offset,count*64);
+    }
+    Bytes row(U32 index) const { return slice(rows,U64(index)*64,64); }
+    Bytes strings(U32 index) const {
+        const auto header=row(index);
+        if (header.empty() || field<U32>(header,4)!=3) return {}; // SHT_STRTAB
+        return slice(file,field<U64>(header,24),field<U64>(header,32));
+    }
+};
+
+// Validate section storage against one load command before trusting a name
+// or an extent. Never map an SHT_NOBITS section back to arbitrary file bytes.
+std::optional<U32> allocated(const PeInfo &layout,Bytes section) {
+    if (section.empty() || !(field<U64>(section,8)&2)) return {};
+    const auto va=field<U64>(section,16),size=field<U64>(section,32);
+    if (!size || va<layout.image_base || va-layout.image_base>=layout.image_size) return {};
+    const auto rva=static_cast<U32>(va-layout.image_base);
+    const auto it=std::upper_bound(layout.sections.begin(),layout.sections.end(),rva,
+                                   [](U32 address,const auto &s){return address<s.rva;});
+    if (it==layout.sections.begin()) return {};
+    const auto &segment=*std::prev(it);
+    const auto delta=rva-segment.rva;
+    if (delta>=segment.vsize || size>segment.vsize-delta) return {};
+    if (field<U32>(section,4)==8) {
+        if (delta<segment.raw_size) return {};
+    } else if (delta>=segment.raw_size || size>segment.raw_size-delta ||
+               field<U64>(section,24)!=segment.raw_offset+delta) return {};
+    return rva;
+}
+
+void named_sections(Bytes file,const PeInfo &layout,NativeSymbols &table) {
+    const Sections sections(file);
+    if (sections.limited) table.mark_limited();
+    if (sections.rows.empty()) return;
+    const auto index=field<U16>(file,62);
+    const auto names=sections.strings(index==0xffff ? field<U32>(sections.row(0),40) : index);
+    if (names.empty()) return;
+    for (U32 i=1;i<sections.rows.size()/64;++i) {
+        const auto sh=sections.row(i);
+        if (field<U32>(sh,4)==8) continue;
+        const auto rva=allocated(layout,sh);
+        if (!rva) continue;
+        const auto name=string_at(names,field<U32>(sh,0));
+        if (!name.empty()) table.sections.push_back({name,*rva,static_cast<U32>(field<U64>(sh,32))});
+    }
+}
+
+// Record the loader's slot and symbol separately from local function names.
+// A PLT trampoline can bind to another image even when this one defines a
+// function of the same name, so never manufacture a direct call to its body.
+void read_slots(const Image &image,NativeSymbols &table,Bytes rows,Bytes symbols,Bytes strings,U32 &budget) {
+    if (strings.empty() || symbols.size()%24 || rows.size()%24) return;
+    if (rows.size()/24>budget) { table.mark_limited(); return; }
+    budget-=static_cast<U32>(rows.size()/24);
+    for (std::size_t pos=0;pos<rows.size();pos+=24) {
+        const auto row=rows.subspan(pos,24);
+        const auto type=field<U32>(row,8),index=field<U32>(row,12);
+        if ((type!=6 && type!=7) || field<U64>(row,16) || !index || index>=symbols.size()/24) continue;
+        const auto slot=image.from_va(field<U64>(row,0));
+        if (!slot || (*slot&7) || image.at(*slot).size()<8 || !image.at(*slot,true).empty()) continue;
+        const auto symbol=symbols.subspan(std::size_t(index)*24,24);
+        const auto kind=symbol[4]&15;
+        if (kind!=0 && kind!=2 && kind!=10) continue;
+        table.add_slot(*slot,string_at(strings,field<U32>(symbol,0)));
+    }
+}
+
+void relocation_slots(const Image &image,NativeSymbols &table,const Sections &sections) {
+    U32 budget=MaxSymbols;
+    for (U32 i=1;i<sections.rows.size()/64;++i) {
+        const auto sh=sections.row(i);
+        if (field<U32>(sh,4)!=4 || field<U64>(sh,56)!=24 || !allocated(image.pe,sh)) continue; // SHT_RELA
+        const auto symbols=sections.row(field<U32>(sh,40));
+        if (symbols.empty() || field<U32>(symbols,4)!=11 || field<U64>(symbols,56)!=24 ||
+            !allocated(image.pe,symbols)) continue;
+        const auto strings=sections.strings(field<U32>(symbols,40));
+        const auto names=slice(image.bytes,field<U64>(symbols,24),field<U64>(symbols,32));
+        const auto rows=slice(image.bytes,field<U64>(sh,24),field<U64>(sh,32));
+        read_slots(image,table,rows,names,strings,budget);
+    }
+}
+
+// A stripped executable can retain a PT_GNU_EH_FRAME search table. Accept
+// only the common x86-64 encodings. Check each indexed PC against the FDE
+// and its CIE before using the extent. No exception paths are inferred.
+void frame_ranges(const Image &image,NativeSymbols &table) {
+    const auto file=image.bytes;
+    const auto ph=slice(file,field<U64>(file,32),U64(field<U16>(file,56))*56);
+    Bytes header;
+    U32 base=0;
+    for (std::size_t pos=0;pos<ph.size();pos+=56) {
+        const auto row=ph.subspan(pos,56);
+        if (field<U32>(row,0)!=0x6474e550) continue;
+        if (!header.empty()) return;
+        header=slice(file,field<U64>(row,8),field<U64>(row,32));
+        const auto rva=image.from_va(field<U64>(row,16));
+        if (header.size()<12 || !rva) return;
+        base=*rva;
+        const auto mapped=image.at(base);
+        if (mapped.data()!=header.data() || mapped.size()<header.size()) return;
+    }
+    // version 1, PC-relative signed 32-bit EH pointer, unsigned count,
+    // then pairs of signed 32-bit offsets from the header's address.
+    if (header.empty() || field<U32>(header,0)!=0x3b031b01) return;
+    const auto count=field<U32>(header,8);
+    if (count>(header.size()-12)/8) return;
+    if (count>MaxSymbols) { table.mark_limited(); return; }
+    const auto frame=std::int64_t(base)+4+field<std::int32_t>(header,4);
+    if (frame<0 || frame>=image.pe.image_size) return;
+    const auto records=image.at(static_cast<U32>(frame));
+    // GNU linkers can emit one FDE for an entire bank of independently
+    // callable PLT stubs. Its first stub does not own the others.
+    std::vector<std::pair<U32,U32>> stubs;
+    for (const auto &s:table.sections)
+        if (s.name==".plt" || s.name.starts_with(".plt.") || s.name==".iplt")
+            stubs.emplace_back(s.rva,s.rva+s.size);
+    std::sort(stubs.begin(),stubs.end());
+    for (U32 i=0;i<count;++i) {
+        const auto row=header.subspan(12+8*i,8);
+        const auto start=std::int64_t(base)+field<std::int32_t>(row,0);
+        const auto fde=std::int64_t(base)+field<std::int32_t>(row,4);
+        if (start<0 || start>=image.pe.image_size || fde<frame || fde>=image.pe.image_size) continue;
+        const auto rva=static_cast<U32>(start);
+        const auto next=std::upper_bound(stubs.begin(),stubs.end(),std::pair{rva,UINT32_MAX});
+        if (next!=stubs.begin() && rva<std::prev(next)->second) continue;
+        add_indexed_frame(image,table,records,static_cast<U32>(frame),static_cast<U32>(fde-frame),rva);
+    }
+}
+
+void definitions(const Image &image,NativeSymbols &table,Bytes symbols,Bytes names,const Sections *sections) {
+    for (std::size_t pos=24;pos<symbols.size();pos+=24) {
+        const auto row=symbols.subspan(pos,24);
+        const auto type=row[4]&15;
+        const auto index=field<U16>(row,6);
+        if (!index || index>=0xff00 || (type!=0 && type!=1 && type!=2 && type!=10)) continue;
+        const auto rva=image.from_va(field<U64>(row,8));
+        if (!rva) continue;
+        const bool function=type==2 || type==10; // STT_FUNC or a GNU IFUNC resolver
+        U64 remaining=0;
+        if (sections) {
+            const auto section=sections->row(index);
+            const auto owner=allocated(image.pe,section);
+            if (!owner || *rva<*owner || (function && !(field<U64>(section,8)&4))) continue;
+            const auto delta=*rva-*owner;
+            const auto extent=field<U64>(section,32);
+            if (delta>=extent) continue;
+            remaining=extent-delta;
+        } else remaining=image.at(*rva).size();
+        if (!remaining) continue;
+        const auto name=string_at(names,field<U32>(row,0));
+        if (function) {
+            if (image.at(*rva,true).empty()) continue;
+            const auto size=field<U64>(row,16);
+            table.add_function(*rva,size<=remaining ? static_cast<U32>(size) : 0,name);
+        } else table.add_name(*rva,name);
+    }
+}
+
+// DT_HASH gives the exact chain count. GNU hash instead groups symbols by
+// bucket, so the final bucket's terminating chain bit determines the end.
+U32 dynamic_count(Bytes hash,bool gnu,NativeSymbols &table) {
+    if (hash.size()<(gnu ? 16u : 8u)) return 0;
+    const auto buckets=field<U32>(hash,0),first=field<U32>(hash,4);
+    if (!buckets) return 0;
+    if (buckets>MaxSymbols || first>MaxSymbols) { table.mark_limited(); return 0; }
+    if (!gnu) return U64(2+buckets+first)*4<=hash.size() ? first : 0;
+    const auto bloom=field<U32>(hash,8);
+    if (!std::has_single_bit(bloom)) return 0;
+    const auto list=slice(hash,16+U64(bloom)*8,4*buckets);
+    if (list.empty()) return 0;
+    U32 last=0;
+    for (U32 i=0;i<buckets;++i) {
+        const auto symbol=field<U32>(list,4*i);
+        if (symbol && symbol<first) return 0;
+        last=std::max(last,symbol);
+    }
+    if (!last) return first;
+    const auto chains=hash.subspan(static_cast<std::size_t>(16+U64(bloom)*8+4*buckets));
+    for (U32 i=last;i<MaxSymbols;++i) {
+        if (i-first>=chains.size()/4) return 0;
+        if (field<U32>(chains,4*(i-first))&1) return i+1;
+    }
+    table.mark_limited();
+    return 0;
+}
+
+// With section headers removed, require a terminated, mapped PT_DYNAMIC
+// and a hash-backed symbol count. Never guess the table end from a gap.
+void dynamic_symbols(const Image &image,NativeSymbols &table) {
+    const auto file=image.bytes;
+    const auto ph=slice(file,field<U64>(file,32),U64(field<U16>(file,56))*56);
+    const auto mapped=[&](U64 va) {
+        const auto rva=image.from_va(va);
+        return rva ? image.at(*rva) : Bytes{};
+    };
+    Bytes tags;
+    for (std::size_t pos=0;pos<ph.size();pos+=56) {
+        const auto row=ph.subspan(pos,56);
+        if (field<U32>(row,0)!=2) continue;
+        if (!tags.empty()) return;
+        tags=slice(file,field<U64>(row,8),field<U64>(row,32));
+        const auto segment=mapped(field<U64>(row,16));
+        if (tags.empty() || tags.size()%16 || tags.data()!=segment.data() || tags.size()>segment.size()) return;
+    }
+    if (tags.size()/16>4096) { table.mark_limited(); return; }
+    enum Tag { PltSize=2, Hash=4, Str=5, Sym=6, Rela=7, RelaSize=8, RelaEntry=9, StrSize=10, SymEntry=11,
+               PltType=20, JumpRel=23 };
+    std::array<U64,24> values{};
+    U64 gnu_hash=0;
+    for (;!tags.empty();tags=tags.subspan(16)) {
+        const auto tag=field<U64>(tags,0),value=field<U64>(tags,8);
+        if (!tag) break;
+        if (tag==0x6ffffef5) {
+            if (gnu_hash) return;
+            gnu_hash=value;
+        } else if (tag>=PltSize && tag<=JumpRel) {
+            if (values[tag]) return;
+            values[tag]=value;
+        }
+    }
+    if (tags.empty() || !values[Sym] || values[SymEntry]!=24 || !values[Str] || (!values[Hash] && !gnu_hash)) return;
+    const auto source=values[Hash] ? values[Hash] : gnu_hash;
+    auto hash=mapped(source);
+    if (values[Sym]>source && values[Sym]-source<hash.size())
+        hash=hash.first(static_cast<std::size_t>(values[Sym]-source));
+    const auto count=dynamic_count(hash,!values[Hash],table);
+    const auto names=slice(mapped(values[Str]),0,values[StrSize]);
+    const auto symbols=slice(mapped(values[Sym]),0,24*count);
+    if (names.empty() || symbols.empty() || names.front()!=0) return;
+    definitions(image,table,symbols,names,nullptr);
+    U32 budget=MaxSymbols;
+    if (values[Rela] && values[RelaEntry]==24)
+        read_slots(image,table,slice(mapped(values[Rela]),0,values[RelaSize]),symbols,names,budget);
+    if (values[JumpRel] && values[PltType]==Rela)
+        read_slots(image,table,slice(mapped(values[JumpRel]),0,values[PltSize]),symbols,names,budget);
+}
+
+void read_symbols(const Image &image,NativeSymbols &table) {
+    const Sections sections(image.bytes);
+    frame_ranges(image,table);
+    if (sections.rows.empty()) return dynamic_symbols(image,table);
+    relocation_slots(image,table,sections);
+    // Cap work across all tables. An oversized debug table must not force a
+    // large allocation or a full-file read just to inspect a single function.
+    std::size_t budget=MaxSymbols;
+    for (U32 i=1;i<sections.rows.size()/64;++i) {
+        const auto sh=sections.row(i);
+        const auto kind=field<U32>(sh,4);
+        if ((kind!=2 && kind!=11) || field<U64>(sh,56)!=24) continue; // SYMTAB, DYNSYM
+        const auto names=sections.strings(field<U32>(sh,40));
+        const auto symbols=slice(image.bytes,field<U64>(sh,24),field<U64>(sh,32));
+        if (names.empty() || symbols.empty() || symbols.size()%24) continue;
+        if (symbols.size()/24>budget) { table.mark_limited(); continue; }
+        budget-=symbols.size()/24;
+        definitions(image,table,symbols,names,&sections);
+    }
+}
+} // namespace
+
+std::unique_ptr<NativeSymbols> load_elf(Bytes file,PeInfo &layout) {
+    auto fail=[&](const char *message) -> std::unique_ptr<NativeSymbols> {
+        layout={};
+        layout.error=message;
+        return {};
+    };
+    if (file.size()<64 || !elf_magic(file) || file[4]!=2 || file[5]!=1 || file[6]!=1 ||
+        field<U16>(file,18)!=62 || field<U32>(file,20)!=1 || field<U16>(file,52)!=64 ||
+        (field<U16>(file,16)!=2 && field<U16>(file,16)!=3))
+        return fail("expected a little-endian x86-64 ELF executable or shared object");
+    const auto offset=field<U64>(file,32);
+    const auto count=field<U16>(file,56);
+    const auto headers=slice(file,offset,U64(count)*56);
+    if (offset<64 || headers.empty() || field<U16>(file,54)!=56 || count==0xffff)
+        return fail("invalid ELF program header table");
+
+    // The image uses 32-bit relative addresses even for high preferred VAs.
+    // File offsets retain all 64 bits and no segment is copied or zero-filled.
+    U64 base=UINT64_MAX,end=0;
+    for (U32 i=0;i<count;++i) {
+        const auto ph=headers.subspan(i*56,56);
+        if (field<U32>(ph,0)!=1) continue; // PT_LOAD
+        const auto raw=field<U64>(ph,8),va=field<U64>(ph,16),size=field<U64>(ph,32);
+        const auto capacity=field<U64>(ph,40),align=field<U64>(ph,48);
+        if (size>capacity || (size && slice(file,raw,size).empty()) || capacity>UINT64_MAX-va ||
+            (align>1 && (!std::has_single_bit(align) || ((va^raw)&(align-1)))))
+            return fail("invalid ELF load segment");
+        if (!capacity) continue;
+        base=std::min(base,va);
+        end=std::max(end,va+capacity);
+    }
+    if (base>=end || end-base>UINT32_MAX) return fail("ELF requires a nonempty image within 32-bit RVA space");
+    layout.image_base=base;
+    layout.image_size=static_cast<U32>(end-base);
+    layout.machine=62;
+    for (U32 i=0;i<count;++i) {
+        const auto ph=headers.subspan(i*56,56);
+        if (field<U32>(ph,0)!=1 || !field<U64>(ph,40)) continue;
+        const auto flags=field<U32>(ph,4);
+        auto &segment=layout.sections.emplace_back();
+        segment.name="LOAD"+std::to_string(i);
+        segment.rva=static_cast<U32>(field<U64>(ph,16)-base);
+        segment.raw_offset=field<U64>(ph,8);
+        segment.raw_size=static_cast<U32>(field<U64>(ph,32));
+        segment.vsize=static_cast<U32>(field<U64>(ph,40));
+        segment.characteristics=(flags&1 ? 0x20000000u : 0) | (flags&4 ? 0x40000000u : 0) |
+                                (flags&2 ? 0x80000000u : 0);
+    }
+    std::sort(layout.sections.begin(),layout.sections.end(),[](const auto &a,const auto &b){return a.rva<b.rva;});
+    for (std::size_t i=1;i<layout.sections.size();++i) {
+        const auto &prior=layout.sections[i-1];
+        if (prior.rva+prior.vsize>layout.sections[i].rva) return fail("overlapping ELF load segments");
+    }
+    auto symbols=std::make_unique<NativeSymbols>(NativeSymbols::Format::Elf,read_symbols);
+    if (const auto entry=field<U64>(file,24)) {
+        if (entry<base || entry>=end) return fail("ELF entry outside image");
+        layout.entry_rva=static_cast<U32>(entry-base);
+        symbols->has_entry=true;
+    }
+    named_sections(file,layout,*symbols);
+    layout.valid=true;
+    return symbols;
+}
+} // namespace dfa::native

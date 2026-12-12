@@ -40,6 +40,12 @@ std::uint32_t read32(const std::uint8_t *p) {
 // Metadata supplies starting addresses, never a caller-to-callee edge.
 template<class Seed>
 void metadata_roots(const Image &image, Stats &s, Seed seed) {
+    if (image.symbols) {
+        s.issues|=SymbolRootsOnly;
+        for (const auto rva:image.executable_exports())
+            if (seed(rva)) ++s.exports;
+        return;
+    }
     auto table = [&](const PeDirectoryInfo &dir) {
         auto data = image.at(dir.rva);
         return data.first(std::min<std::size_t>(dir.size, data.size()));
@@ -576,7 +582,7 @@ std::uint32_t trace(const Image &image, EncodedIndex &index, std::vector<Bucket>
         }
     };
     auto seed = [&](std::uint32_t addr) {
-        if (!addr || addr >= image.pe.image_size) return false;
+        if ((!addr && !image.symbols) || addr >= image.pe.image_size) return false;
         entries.mark(addr);
         flow.root(addr);
         if (seen(addr)) return true;
@@ -585,7 +591,7 @@ std::uint32_t trace(const Image &image, EncodedIndex &index, std::vector<Bucket>
         return true;
     };
     try {
-        if (image.pe.entry_rva && !seed(image.pe.entry_rva)) stats.issues |= BadEntry;
+        if (image.has_entry() && !seed(image.pe.entry_rva)) stats.issues |= BadEntry;
         metadata_roots(image, stats, seed);
         // A path may first visit the JMP after its guard, then meet the same
         // decoded suffix from the checked side. Combine only contiguous,

@@ -1,0 +1,61 @@
+#pragma once
+#include "dfa/native_query.hpp"
+#include "native_debug.hpp"
+#include <map>
+#include <memory>
+
+namespace dfa::native {
+struct Image;
+struct FunctionCode;
+
+// User declarations influence presentation only. The loader, function roots,
+// xref index, boundary checks and no-return decisions use the original image.
+class Project {
+public:
+    static std::unique_ptr<Project> read(const std::filesystem::path &path,const Image &image);
+    static std::unique_ptr<Project> automatic(const Image &image,std::uint32_t entry);
+    std::string_view description() const {return source;}
+    std::optional<std::uint32_t> resolve(std::string_view name) const;
+    std::string_view label(std::uint32_t rva) const;
+    std::string_view comment(std::uint32_t rva) const;
+    void annotate(NativeAnswer &answer,std::optional<std::uint32_t> subject) const;
+    void bind(const Image &image,std::uint32_t entry,FunctionCode &code) const;
+    void name_values(std::uint32_t entry,const FunctionCode &code,std::span<NativeLine> fields,std::string *leaf) const;
+    bool typed(std::uint32_t entry) const;
+    unsigned return_width(std::uint32_t entry) const {
+        const auto *item=find(entry);
+        return item ? item->result.bits : 0;
+    }
+private:
+    struct Variable {
+        std::string type, name;
+        unsigned bits=0;
+        bool reference() const {return type.ends_with('&');}
+        bool storage() const {return !type.ends_with('*') && type.starts_with("bits");}
+        std::string access(std::string text,unsigned read_bits,unsigned within) const {
+            if (!storage()) return text;
+            if (read_bits==bits && !within) return type+"("+text+")";
+            return "mem"+std::to_string(read_bits)+"[&"+text+
+                   (within ? " + "+std::to_string(within) : "")+"]";
+        }
+        std::string_view record() const {
+            return type.ends_with('*') || reference() ? std::string_view(type).substr(0,type.size()-1) : std::string_view{};
+        }
+    };
+    struct Item {
+        std::string label, declaration, comment;
+        Variable result;
+        std::vector<Variable> parameters;
+    };
+    using Fields=std::map<std::uint32_t,Variable>;
+    std::map<std::string,Fields,std::less<>> records;
+    std::map<std::string,std::uint32_t,std::less<>> record_sizes;
+    std::map<std::string,std::uint32_t,std::less<>> names;
+    std::map<std::uint32_t,Item> items;
+    std::vector<DebugTypes::Alias> aliases;
+    std::string source;
+    const Item *find(std::uint32_t rva) const;
+    const Variable *member(std::string_view record,std::uint32_t offset,unsigned bits,unsigned &within) const;
+    void parse(const Image &image,std::string_view line);
+};
+} // namespace dfa::native

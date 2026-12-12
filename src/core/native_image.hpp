@@ -1,6 +1,10 @@
 #pragma once
 
 #include "dfa/pe.hpp"
+#include "native_elf.hpp"
+#include "native_macho.hpp"
+#include "native_pdb.hpp"
+#include "native_project.hpp"
 #include <algorithm>
 #include <charconv>
 #include <limits>
@@ -14,6 +18,16 @@ struct Image {
     PeDirectoryInfo import_directory;
     PeXrefDirectories xref_dirs;
     PeInfo pe;
+    std::unique_ptr<NativeSymbols> symbols;
+    std::unique_ptr<const Project> project;
+    // Debug metadata is needed only for function presentation. The session
+    // owns the input path. ZIP members never look for a PDB next to the ZIP.
+    const std::filesystem::path *input_path=nullptr;
+    mutable std::unique_ptr<DebugTypes> debug;
+    mutable std::unique_ptr<PdbTypes> pdb;
+    bool is_elf() const { return symbols && symbols->format==NativeSymbols::Format::Elf; }
+    bool sysv_abi() const { return symbols!=nullptr; }
+    bool has_entry() const { return symbols ? symbols->has_entry : pe.entry_rva!=0; }
 
     struct GuardSlots {
         std::uint32_t check=0,dispatch=0;
@@ -34,7 +48,7 @@ struct Image {
         std::uint32_t first, lookup, name, count;
         bool delayed;
     };
-    bool has_imports() const { return import_directory.present || xref_dirs.delay_imports.present; }
+    bool has_imports() const { return symbols || import_directory.present || xref_dirs.delay_imports.present; }
     mutable std::optional<std::vector<ImportRange>> imports;
     mutable std::once_flag import_once;
     std::string import_slot_name(std::uint32_t slot) const;
@@ -66,6 +80,10 @@ struct Image {
     mutable std::vector<std::pair<std::uint32_t,std::uint32_t>> names_by_rva;
     std::span<const std::pair<std::uint32_t,std::uint32_t>> export_aliases(std::uint32_t rva) const;
     std::string export_label(std::uint32_t rva) const;
+    std::string display_name(std::uint32_t rva) const {
+        if (project) if (auto name=project->label(rva);!name.empty()) return std::string(name);
+        return export_label(rva);
+    }
     bool vectorcall_entry(std::uint32_t rva) const;
     mutable std::once_flag exits_once;
     struct NoReturnImports {
@@ -75,12 +93,25 @@ struct Image {
     mutable NoReturnImports exit_slots;
     const NoReturnImports &nonreturning_imports() const;
 
-    explicit Image(std::span<const std::uint8_t> data) : bytes(data), pe(read_pe_layout(data, &import_directory, &xref_dirs)) {}
+    explicit Image(std::span<const std::uint8_t> data) : bytes(data) {
+        if (elf_magic(data)) symbols=load_elf(data,pe);
+        else if (macho_magic(data)) symbols=load_macho(data,pe);
+        else pe=read_pe_layout(data,&import_directory,&xref_dirs);
+    }
 
     std::span<const std::uint8_t> at(std::uint32_t rva, bool executable = false) const {
         if (rva >= pe.image_size)
             return {};
-        for (const auto &section : pe.sections) {
+        // ELF and Mach-O loaders reject virtual overlaps and sort mappings.
+        // PE keeps its original first-matching section semantics.
+        std::span<const PeSection> mappings(pe.sections);
+        if (symbols && mappings.size()>8) {
+            const auto it=std::upper_bound(mappings.begin(),mappings.end(),rva,
+                                           [](auto value,const auto &s){return value<s.rva;});
+            if (it==mappings.begin()) return {};
+            mappings=mappings.subspan(static_cast<std::size_t>(it-mappings.begin()-1),1);
+        }
+        for (const auto &section : mappings) {
             if (rva < section.rva || (executable && !(section.characteristics & 0x20000000u)))
                 continue;
             const auto delta = rva - section.rva;
@@ -142,13 +173,20 @@ struct Image {
     std::optional<std::string> float_literal(std::uint32_t rva, unsigned bits, bool substitute=false) const;
 
     std::optional<std::uint32_t> resolve(std::string_view value) const {
+        if (project) if (auto address=project->resolve(value)) return address;
         const auto original = value;
+        if (symbols && value.starts_with("sym:")) return export_rva(value.substr(4));
+        if (symbols && value.starts_with("got:")) return symbols->load(*this).slot(value.substr(4));
+        if (symbols && value.starts_with("got[") && value.ends_with(']'))
+            return symbols->load(*this).slot(value.substr(4,value.size()-5));
         if (value.starts_with("export:")) return export_rva(value.substr(7));
         if (value.starts_with("iat[") && value.ends_with(']'))
             return import_slot(value.substr(4, value.size() - 5));
         if (value.find('!') != value.npos) return import_slot(value);
-        if (value == "entry")
+        if (value == "entry") {
+            if (symbols && !has_entry()) return {};
             return pe.entry_rva;
+        }
         // Pseudo-C displays image-relative symbols that can be pasted back
         // into a query even when the preferred PE base is unusually low.
         const bool label = value.starts_with('L');

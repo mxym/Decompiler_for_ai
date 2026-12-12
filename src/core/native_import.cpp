@@ -12,13 +12,17 @@ template<class T> T integer(const std::uint8_t *p) {
     return value;
 }
 
+bool identifier_character(unsigned char c) {
+    return (c>='a' && c<='z') || (c>='A' && c<='Z') || (c>='0' && c<='9') ||
+           c=='.' || c=='_' || c=='-' || c=='+' || c=='@' || c=='?' || c=='$';
+}
+
 std::string_view identifier(std::span<const std::uint8_t> bytes) {
     const auto bounded = bytes.first(std::min<std::size_t>(bytes.size(), 257));
     for (std::size_t i=0; i<bounded.size(); ++i) {
         const auto c=bounded[i];
         if (!c) return {reinterpret_cast<const char *>(bytes.data()),i};
-        if (!((c>='a' && c<='z') || (c>='A' && c<='Z') || (c>='0' && c<='9') ||
-              c=='.' || c=='_' || c=='-' || c=='+' || c=='@' || c=='?' || c=='$')) break;
+        if (!identifier_character(c)) break;
     }
     return {};
 }
@@ -211,6 +215,15 @@ std::vector<Image::RuntimePiece> Image::nearby_typed_records(const RuntimePiece 
 }
 
 std::optional<Image::RuntimePiece> Image::runtime_piece(std::uint32_t rva) const {
+    if (symbols) {
+        const auto range=symbols->load(*this).function(rva);
+        if (!range) return {};
+        const auto [begin,end]=*range;
+        // A sectionless GNU image may give a whole PLT bank a single
+        // FDE. Its first GOT trampoline does not own the following ones.
+        if (is_elf() && symbols->sections.empty() && !import_thunk_name(*this,begin).empty()) return {};
+        return RuntimePiece{begin,end,begin,end};
+    }
     const auto table=runtime_table(*this);
     const auto lo=next_runtime(table,rva);
     if (!lo) return {};
@@ -283,6 +296,7 @@ const Image::GuardSlots &Image::guard_slots() const {
 }
 
 const std::vector<std::uint32_t> &Image::executable_exports() const {
+    if (symbols) return symbols->load(*this).entries();
     // Leaf functions need no unwind row. Their exported entries still bound
     // an inferred body, including aliases and ordinal-only functions.
     std::call_once(export_entries_once,[&] {
@@ -332,6 +346,7 @@ std::optional<std::uint32_t> Image::preceding_export(std::uint32_t target) const
 }
 
 std::optional<std::uint32_t> Image::export_rva(std::string_view name) const {
+    if (symbols) return symbols->load(*this).resolve(name);
     const auto dir = xref_dirs.exports;
     if (!dir.present || dir.size < 40 || name.empty()) return {};
     const auto header = at(dir.rva);
@@ -398,14 +413,21 @@ std::span<const std::pair<std::uint32_t,std::uint32_t>> Image::export_aliases(st
 }
 
 std::string Image::export_label(std::uint32_t target) const {
-    const auto aliases=export_aliases(target);
-    if (aliases.size()!=1 || at(target,true).empty()) return {};
-    auto name=identifier(at(aliases.front().second));
+    std::string_view name;
+    if (symbols) {
+        if (at(target,true).empty()) return {};
+        name=symbols->load(*this).label(target);
+        if (name.size()>96 || !std::all_of(name.begin(),name.end(),identifier_character)) return {};
+    } else {
+        const auto aliases=export_aliases(target);
+        if (aliases.size()!=1 || at(target,true).empty()) return {};
+        name=identifier(at(aliases.front().second));
+    }
     if (name.empty() || name.size()>96 || export_rva(name)!=target) return {};
     // Names such as "face", "entry" or "sub_1000" also parse as addresses.
     const bool reserved=name=="entry" || name=="-" || name=="L" || name.starts_with('@') || number(name) || name.starts_with("sub_") || name.starts_with("fn_") ||
                         (name.starts_with('L') && number(name.substr(1)));
-    return (reserved ? "export:" : "")+std::string(name);
+    return (reserved ? (symbols ? "sym:" : "export:") : "")+std::string(name);
 }
 
 bool Image::vectorcall_entry(std::uint32_t target) const {
@@ -452,6 +474,11 @@ std::string_view import_symbol(const Image &image, std::uint64_t thunk, std::arr
 }
 
 std::string Image::import_slot_name(std::uint32_t slot) const {
+    if (symbols) {
+        const auto name=symbols->load(*this).slot_name(slot);
+        if (name.empty() || name.size()>96 || !std::all_of(name.begin(),name.end(),identifier_character)) return {};
+        return "got:"+std::string(name);
+    }
     if (!has_imports()) return {};
     std::call_once(import_once, [&] { imports.emplace(import_ranges(*this)); });
     const auto end=std::upper_bound(imports->begin(),imports->end(),slot,

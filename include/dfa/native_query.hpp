@@ -11,9 +11,10 @@
 #include <vector>
 
 namespace dfa {
+bool has_native_entry(std::span<const std::uint8_t> bytes);
 inline constexpr std::uint32_t default_native_limit=12;
 enum class NativeMode { None, Assembly, References, Branch, Origin, Explain, Decompile, FunctionAssembly, Ghidra,
-                        Session, Search, SearchNext, Guards, LinearAssembly, Bytes, Handlers, Calls };
+                        Session, Search, SearchNext, Guards, LinearAssembly, Bytes, Handlers, Calls, Fields };
 
 struct NativeLine {
     std::uint32_t rva;
@@ -70,7 +71,8 @@ using SessionVisitor = std::function<NativeAnswer(const SessionLookup &)>;
 NativeAnswer visit_native_session(const std::filesystem::path &path, std::optional<std::uint32_t> member,
                                   NativeMode mode, const SessionVisitor &visitor,
                                   std::uint64_t inflate_limit = UINT64_C(512) << 20,
-                                  GpuMode gpu = GpuMode::Auto, bool search_ignore_case = false);
+                                  GpuMode gpu = GpuMode::Auto, bool search_ignore_case = false,
+                                  const std::filesystem::path &project = {});
 using NativeLookup = std::function<NativeAnswer(std::string_view)>;
 using NativeVisitor = std::function<NativeAnswer(const NativeLookup &)>;
 NativeAnswer visit_native_queries(const std::filesystem::path &path, std::optional<std::uint32_t> member,

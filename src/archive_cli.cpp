@@ -18,6 +18,7 @@ std::string format_of(std::span<const std::uint8_t> data) {
     }
     if (has_strict_zip_eocd(data)) return "ZIP";
     if (data.size() >= 4 && !std::memcmp(data.data(), "\x7f" "ELF", 4)) return "ELF";
+    if (data.size() >= 4 && !std::memcmp(data.data(), "\xcf\xfa\xed\xfe", 4)) return "Mach-O";
     if (data.size() >= 8 && !std::memcmp(data.data(), "\0asm\1\0\0\0", 8)) return "Wasm";
     return "data";
 }
@@ -112,7 +113,8 @@ struct Walk {
             MappedFile child(file.output_path);
             if (!child.valid()) { report.issue(child.error()); continue; }
             const auto format = format_of(child.bytes());
-            if (format == "PE64-x86-64") {
+            if (format == "PE64-x86-64" ||
+                ((format=="ELF" || format=="Mach-O") && has_native_entry(child.bytes()))) {
                 auto entry = query_native_file(file.output_path, NativeMode::Explain, "entry", 3);
                 if (!entry.error.empty()) report.issue(entry.error);
                 report.children.push_back({label, format, std::move(entry)});

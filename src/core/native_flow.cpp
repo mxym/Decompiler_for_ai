@@ -914,6 +914,68 @@ std::size_t listing_bytes(const Code &code) {
     return size;
 }
 
+// Trace a comparison's base at the point of use. Keep the instruction
+// addresses so that each step in a pointer chain is independently visible.
+void comparison_sources(const Image &image,std::span<const Op> block,NativeLine &writer) {
+    if (block.size()>10) block=block.last(10);
+    while (!block.empty() && block.back().ip>writer.rva) block=block.first(block.size()-1);
+    if (block.size()<2 || block.back().ip!=writer.rva) return;
+    ZydisDecodedInstruction ins;
+    ZydisDecodedOperand args[ZYDIS_MAX_OPERAND_COUNT_VISIBLE];
+    if (!intel_decoder().read(image.at(writer.rva,true),ins,args) || ins.operand_count_visible!=2) return;
+    const auto root=[](ZydisRegister r){return ZydisRegisterGetLargestEnclosing(ZYDIS_MACHINE_MODE_LONG_64,r);};
+    if (args[0].type==ZYDIS_OPERAND_TYPE_MEMORY || args[1].type==ZYDIS_OPERAND_TYPE_MEMORY) {
+        const auto base=[](const ZydisDecodedOperand &arg) {
+            if (arg.type==ZYDIS_OPERAND_TYPE_REGISTER) return arg.reg.value;
+            if (arg.type!=ZYDIS_OPERAND_TYPE_MEMORY || arg.mem.index!=ZYDIS_REGISTER_NONE ||
+                arg.mem.segment==ZYDIS_REGISTER_FS || arg.mem.segment==ZYDIS_REGISTER_GS) return ZYDIS_REGISTER_NONE;
+            return arg.mem.base;
+        };
+        auto reg=base(args[0].type==ZYDIS_OPERAND_TYPE_MEMORY ? args[0] : args[1]);
+        unsigned steps=0;
+        for (auto it=block.rbegin()+1;it!=block.rend() && steps<2;++it) {
+            if (reg<ZYDIS_REGISTER_RAX || reg>ZYDIS_REGISTER_R15 || reg==ZYDIS_REGISTER_RSP ||
+                !intel_decoder().read(image.at(it->ip,true),ins,args) || ins.operand_count_visible!=2 ||
+                args[0].type!=ZYDIS_OPERAND_TYPE_REGISTER ||
+                (ins.mnemonic!=ZYDIS_MNEMONIC_MOV && ins.mnemonic!=ZYDIS_MNEMONIC_LEA)) break;
+            if (root(args[0].reg.value)!=reg) continue;
+            if (args[0].reg.value!=reg) break;
+            writer.text+=" ; +0x"+hex_rva(it->ip)+" "+format_flow_instruction(image,it->ip,it->length,{});
+            reg=base(args[1]);
+            ++steps;
+        }
+        return;
+    }
+    // A tested register can be a field load or a saved copy of RAX.
+    // Describe the register, without claiming that a call defined it.
+    if (args[0].type!=ZYDIS_OPERAND_TYPE_REGISTER) return;
+    auto reg=args[0].reg.value;
+    if (args[1].type!=ZYDIS_OPERAND_TYPE_IMMEDIATE &&
+        (args[1].type!=ZYDIS_OPERAND_TYPE_REGISTER || args[1].reg.value!=reg)) return;
+    const Op *copy=nullptr;
+    for (auto it=block.rbegin()+1;it!=block.rend();++it) {
+        if (it->flow==Flow::Call) {
+            if (it->target==missing || it->target==it->ip+it->length || root(reg)!=ZYDIS_REGISTER_RAX) return;
+            if (copy) writer.text+=" ; +0x"+hex_rva(copy->ip)+" "+format_flow_instruction(image,copy->ip,copy->length,{});
+            writer.text+=" ; "+std::string(ZydisRegisterGetString(reg))+" after +0x"+hex_rva(it->ip)+" call +0x"+hex_rva(it->target);
+            return;
+        }
+        if (!intel_decoder().read(image.at(it->ip,true),ins,args) || ins.operand_count_visible!=2 ||
+            args[0].type!=ZYDIS_OPERAND_TYPE_REGISTER ||
+            (ins.mnemonic!=ZYDIS_MNEMONIC_MOV && ins.mnemonic!=ZYDIS_MNEMONIC_MOVZX &&
+             ins.mnemonic!=ZYDIS_MNEMONIC_MOVSX && ins.mnemonic!=ZYDIS_MNEMONIC_MOVSXD && ins.mnemonic!=ZYDIS_MNEMONIC_XOR)) return;
+        if (root(args[0].reg.value)!=root(reg)) continue;
+        if (copy || args[0].reg.value!=reg || ins.mnemonic==ZYDIS_MNEMONIC_XOR) return;
+        if (args[1].type==ZYDIS_OPERAND_TYPE_MEMORY) {
+            writer.text+=" ; +0x"+hex_rva(it->ip)+" "+format_flow_instruction(image,it->ip,it->length,{});
+            return;
+        }
+        if (args[1].type!=ZYDIS_OPERAND_TYPE_REGISTER) return;
+        copy=&*it;
+        reg=args[1].reg.value;
+    }
+}
+
 // Follow only flags still needed at the branch. At a join the same block
 // can be reached with different live flags, or through a loop on a later lap.
 NativeAnswer branch_writers(const Graph &g,const Image &image,unsigned block,unsigned use,
@@ -958,6 +1020,11 @@ NativeAnswer branch_writers(const Graph &g,const Image &image,unsigned block,uns
     for (const auto &writer:flags.writers) {
         if (out.lines.size()==limit) { out.limited=true; break; }
         out.lines.push_back(flags.describe(image,writer));
+        if (flags.writers.size()==1 && !flags.unresolved && !bounded &&
+            (writer.mnemonic==ZYDIS_MNEMONIC_CMP || writer.mnemonic==ZYDIS_MNEMONIC_TEST)) {
+            const auto first=g.blocks[block].first;
+            comparison_sources(image,std::span(g.code.ops).subspan(first,use-first),out.lines.back());
+        }
     }
     out.scope=flags.writers.size()==1 ? "flag producer on a known predecessor path" : "flag sources on known predecessor paths";
     if (flags.unresolved || bounded) out.scope+=bounded ? "; partial: flag search budget" : "; additional flag sources unresolved";
@@ -1005,7 +1072,7 @@ std::optional<NativeAnswer> loop_origin(const Graph &g,const Image &image,unsign
         if (!effect.update && out.lines.empty()) return {};
         out.scope=std::string(effect.update ? "loop-carried " : "loop invariant ")+std::string(reg)+" at +0x"+hex_rva(use);
         if (initial_unknown) out.scope+="; initial source unresolved";
-        source.assumptions.note(out);
+        source.assumptions.note(out,image);
         if (effect.update) {
             if (!out.lines.empty()) out.lines.front().text.insert(0,"initial: ");
             effect.update->text.insert(0,"each iteration: ");
@@ -1058,7 +1125,7 @@ std::optional<NativeAnswer> joined_paths(const Graph &g,const Image &image,unsig
     out.scope=vector_part.empty() ? (stack ? "stack definitions at control-flow join" : "operand definitions at control-flow join")
                                   : vector_part+"; definitions at control-flow join";
     if (unresolved) out.scope+="; additional sources unresolved";
-    assumptions.note(out);
+    assumptions.note(out,image);
     auto append=[&](NativeLine row) {
         if (out.lines.size()<limit) out.lines.push_back(std::move(row));
         else out.limited=true;
@@ -1143,7 +1210,7 @@ void xmm_predecessors(const Graph &g,const Image &image,unsigned header,std::uin
     out.scope+="; reaching definitions at control-flow join";
     if (bounded) out.scope+="; partial: predecessor search budget";
     if (unresolved) out.scope+="; additional sources unresolved";
-    assumptions.note(out);
+    assumptions.note(out,image);
 }
 
 NativeAnswer join_origin(const Graph &g,const Image &image,unsigned header,std::uint32_t entry,
@@ -1203,7 +1270,7 @@ NativeAnswer join_origin(const Graph &g,const Image &image,unsigned header,std::
     out.scope="reaching definitions at control-flow join";
     if (bounded) out.scope+="; partial: predecessor search budget";
     else if (unknown || out.lines.empty()) out.scope+="; additional sources unresolved";
-    assumptions.note(out);
+    assumptions.note(out,image);
     return out;
 }
 } // namespace
@@ -1574,7 +1641,7 @@ NativeAnswer FlowSession::calls(FlowRange range,unsigned limit,unsigned skip) {
         const auto &op=ops[group.index];
         std::string text;
         if (op.target!=missing) {
-            text=state->image.export_label(op.target);
+            text=state->image.display_name(op.target);
             if (text.empty()) text="+0x"+hex_rva(op.target);
             if (const auto name=import_thunk_name(state->image,op.target);!name.empty()) text+=" -> "+name;
             if (group.sites>1) text+=" x"+std::to_string(group.sites);
@@ -1792,7 +1859,8 @@ NativeAnswer FlowSession::local(FlowRange range, std::uint32_t target, NativeMod
     const auto annotate=[&](NativeAnswer &result) {
         if (!g.code.partial.empty()) result.scope+="; partial: "+g.code.partial;
         if (!range.end && !g.code.overlapping)
-            for (auto &line:result.lines) line.reader_entry=range.start;
+            for (auto &line:result.lines)
+                if (line.reader_entry==UINT32_MAX && reached(g.code,line.rva)) line.reader_entry=range.start;
     };
     if (mode==NativeMode::Branch) {
         auto result=branch_writers(g,state->image,block,pos,range.start,limit);
@@ -1828,6 +1896,7 @@ NativeAnswer FlowSession::local(FlowRange range, std::uint32_t target, NativeMod
         pos=g.blocks[block].last+1;
     }
     OriginScan source;
+    source.expand_returns=true;
     auto result=local_query(state->image,mode,range.start,target,reg,limit,
                             std::span(history).subspan(begin),function_entry && reached,&source);
     if (join && (source.needs_stack_path || source.needs_operand_paths || !source.xmm_pending.empty()) && g.code.partial.empty()) {
@@ -1846,7 +1915,7 @@ NativeAnswer FlowSession::local(FlowRange range, std::uint32_t target, NativeMod
     if (join && !source.pending.empty() && g.code.partial.empty()) {
         auto extra=join_origin(g,state->image,block,range.start,source.pending,function_entry);
         result.scope=std::move(extra.scope);
-        source.assumptions.note(result);
+        source.assumptions.note(result,state->image);
         for (auto &row : extra.lines) {
             if (result.lines.size()>=limit) { result.limited=true; break; }
             if (source.pending_base) row.text.insert(0,"base: ");

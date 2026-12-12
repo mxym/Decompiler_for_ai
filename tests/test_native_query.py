@@ -314,7 +314,9 @@ def main():
         bucket=function("bucket","0f b7 41 06 83 e0 07 8d 44 40 05 c3")
         assert "return (mem16[arg1 + 6] & 7) * 3 + 5;" in bucket,bucket
         lazy=function("unconditional-load","0f b7 41 06 85 d2 41 0f 44 c0 c3")
-        assert "return " not in lazy and lazy.count("[rcx+6]")==1,lazy
+        assert lazy=="v1 = mem16[arg1 + 6];\nreturn (u32(arg2) == 0 ? u32(arg3) : v1);",lazy
+        raw=query("--function-asm=entry")["lines"]
+        assert raw[0]=={"rva":0x1000,"text":"movzx eax, word ptr [rcx+0x06]"} and raw[2]["text"]=="cmovz eax, r8d"
         address32=function("address-size","67 0f b7 41 06 83 c0 05 c3")
         assert "mem16[u32(" in address32,address32
         # Unsigned shifts use the written register width, even if an earlier
@@ -333,7 +335,9 @@ def main():
         doubled = function("single-read", "8b 01 01 c0 c3")
         assert doubled.count("mem32[") == 1 and "eax += eax" in doubled, doubled
         store = function("store", "89 11 c3")
-        assert "mem32[rcx] = edx;" in store, store
+        assert "mem32[arg1] = u32(arg2);" in store, store
+        assert query("--function-asm=entry")["lines"] == [
+            {"rva": 0x1000, "text": "mov [rcx], edx"}, {"rva": 0x1002, "text": "ret"}]
         tls = function("seg", "65 48 8b 04 25 60 00 00 00 c3")
         assert "gs.base" in tls, tls
         loop = function("loop", "01 c8 ff ca 75 fa c3")

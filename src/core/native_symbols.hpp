@@ -1,0 +1,50 @@
+#pragma once
+
+#include "dfa/pe.hpp"
+#include <atomic>
+#include <memory>
+#include <mutex>
+#include <optional>
+#include <string_view>
+#include <utility>
+
+namespace dfa::native {
+struct Image;
+
+// ELF and Mach-O names refer to the mapped input. Layout and named sections
+// are cheap to inspect. Read function and symbol tables only on first use.
+struct NativeSymbols {
+    enum class Format { Elf, MachO };
+    using Reader = void (*)(const Image &,NativeSymbols &);
+    struct Section { std::string_view name; std::uint32_t rva, size; };
+    Format format;
+    bool has_entry = false;
+    std::vector<Section> sections;
+
+    NativeSymbols(Format format,Reader reader) : format(format), reader(reader) {}
+    void add_function(std::uint32_t rva,std::uint32_t size,std::string_view name);
+    void add_name(std::uint32_t rva,std::string_view name);
+    void add_slot(std::uint32_t rva,std::string_view name);
+    void mark_limited() { truncated.store(true,std::memory_order_relaxed); }
+    bool limited() const { return truncated.load(std::memory_order_relaxed); }
+    const NativeSymbols &load(const Image &image);
+    const std::vector<std::uint32_t> &entries() const { return starts; }
+    std::optional<std::pair<std::uint32_t,std::uint32_t>> function(std::uint32_t rva) const;
+    std::optional<std::uint32_t> resolve(std::string_view name) const;
+    std::string_view label(std::uint32_t rva) const;
+    std::string_view slot_name(std::uint32_t rva) const;
+    std::optional<std::uint32_t> slot(std::string_view name) const;
+
+private:
+    Reader reader;
+    std::atomic_bool truncated=false;
+    std::once_flag once;
+    std::vector<std::pair<std::uint32_t,std::uint32_t>> ranges;
+    std::vector<std::uint32_t> starts;
+    std::vector<std::pair<std::string_view,std::uint32_t>> names;
+    std::vector<std::uint32_t> by_address;
+    std::vector<std::pair<std::uint32_t,std::string_view>> slots;
+    mutable std::once_flag slot_once;
+    mutable std::vector<std::uint32_t> slots_by_name;
+};
+} // namespace dfa::native

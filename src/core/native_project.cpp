@@ -1,0 +1,372 @@
+#include "native_project.hpp"
+#include "native_function.hpp"
+#include "dfa/zip_name.hpp"
+#include <fstream>
+#include <stdexcept>
+
+namespace dfa::native {
+namespace {
+using View=std::string_view;
+using U32=std::uint32_t;
+View trim(View s) {
+    const auto first=s.find_first_not_of(" \t\r");
+    return first==s.npos ? View{} : s.substr(first,s.find_last_not_of(" \t\r")-first+1);
+}
+bool alpha(char c) { return (c>='a' && c<='z') || (c>='A' && c<='Z') || c=='_'; }
+bool digit(char c) { return c>='0' && c<='9'; }
+bool word(char c) { return alpha(c) || digit(c); }
+bool identifier(View s) {
+    return !s.empty() && s.size()<=96 && alpha(s.front()) && std::all_of(s.begin()+1,s.end(),word);
+}
+bool member_path(View s) {
+    if (s.size()>256) return false;
+    for (;;) {
+        const auto end=s.find('.');
+        if (!identifier(s.substr(0,end))) return false;
+        if (end==s.npos) return true;
+        s.remove_prefix(end+1);
+    }
+}
+bool reserved(View name) {
+    return name=="entry" || name=="L" || Image::number(name) || name.starts_with("sub_") ||
+           name.starts_with("fn_") || (name.starts_with('L') && Image::number(name.substr(1)));
+}
+std::optional<U32> number(View s) {
+    U32 n=0;
+    const bool hex=s.starts_with("0x") || s.starts_with("0X");
+    if (hex) s.remove_prefix(2);
+    if (s.empty()) return {};
+    const auto end=s.data()+s.size();
+    auto r=std::from_chars(s.data(),end,n,hex ? 16 : 10);
+    if (r.ec!=std::errc{} || r.ptr!=end) return {};
+    return n;
+}
+unsigned width(View type,bool parameter=false) {
+    if (parameter && type.ends_with('&') && type!="void&" && identifier(type.substr(0,type.size()-1))) return 64;
+    if (type.ends_with('*')) {
+        unsigned depth=0;
+        do {
+            if (++depth>8) return 0;
+            type.remove_suffix(1);
+        } while (type.ends_with('*'));
+        return identifier(type) ? 64 : 0;
+    }
+    if (type=="u8" || type=="i8" || type=="bool") return 8;
+    if (type=="u16" || type=="i16") return 16;
+    if (type=="u32" || type=="i32") return 32;
+    if (type=="u64" || type=="i64") return 64;
+    return 0;
+}
+} // namespace
+
+std::unique_ptr<Project> Project::read(const std::filesystem::path &path,const Image &image) {
+    std::ifstream input(path,std::ios::binary);
+    if (!input) throw std::invalid_argument("could not open project file");
+    auto result=std::make_unique<Project>();
+    std::string line;
+    unsigned index=0;
+    while (std::getline(input,line)) {
+        ++index;
+        View s=line;
+        if (index==1 && s.starts_with("\xef\xbb\xbf")) s.remove_prefix(3);
+        if (s.ends_with('\r')) s.remove_suffix(1);
+        try {
+            if (!zip_detail::valid_utf8(s) || std::any_of(s.begin(),s.end(),[](unsigned char c) {
+                return (c<32 && c!='\t') || c==127;
+            })) throw std::invalid_argument("expected a UTF-8 text line");
+            s=trim(s);
+            if (!s.empty() && !s.starts_with('#')) result->parse(image,s);
+        } catch (const std::invalid_argument &error) {
+            throw std::invalid_argument("project line "+std::to_string(index)+": "+error.what());
+        }
+    }
+    if (input.bad()) throw std::invalid_argument("could not read project file");
+    return result;
+}
+
+std::unique_ptr<Project> Project::automatic(const Image &image,U32 entry) {
+    if (!image.debug) image.debug=std::make_unique<DebugTypes>(image);
+    auto info=image.debug->lookup(image,entry);
+    const char *origin="DWARF ";
+    if (!info && !image.symbols && image.input_path) {
+        if (!image.pdb) image.pdb=std::make_unique<PdbTypes>(image,*image.input_path);
+        info=image.pdb->lookup(image,entry);
+        origin="PDB ";
+    }
+    if (!info || info->entry!=entry || !identifier(info->result.name) ||
+        (!width(info->result.type) && info->result.type!="void") || info->parameters.size()>64) return {};
+    auto result=std::make_unique<Project>();
+    auto &item=result->items[entry];
+    item.label=info->result.name;
+    item.result={info->result.type,item.label,width(info->result.type)};
+    item.declaration=item.result.type+" "+item.label+"(";
+    for (const auto &v:info->parameters) {
+        if (!identifier(v.name) || !width(v.type,true) ||
+            std::any_of(item.parameters.begin(),item.parameters.end(),[&](const auto &p){return p.name==v.name;}))
+            return {};
+        if (!item.parameters.empty()) item.declaration+=", ";
+        item.declaration+=v.type+" "+v.name;
+        item.parameters.push_back({v.type,v.name,width(v.type,true)});
+    }
+    item.declaration+=")";
+    result->source=origin+item.declaration;
+    for (const auto &field:info->members) {
+        const auto &v=field.field;
+        // Debug metadata may describe the storage of a named union without
+        // telling us which alternative is active. Preserve the access size.
+        auto bits=width(v.type);
+        if (!bits && v.type.starts_with("bits")) {
+            bits=number(View(v.type).substr(4)).value_or(0);
+            if (bits%8 || bits>8u*1024*1024) return {};
+        }
+        if (!identifier(field.record) || !member_path(v.name) || !bits || field.offset>UINT32_MAX-bits/8) return {};
+        if (field.record_bytes) {
+            const auto [size,fresh]=result->record_sizes.try_emplace(field.record,field.record_bytes);
+            if ((!fresh && size->second!=field.record_bytes) || field.offset+bits/8>field.record_bytes) return {};
+        }
+        auto &fields=result->records[field.record];
+        auto after=fields.lower_bound(field.offset);
+        if ((after!=fields.end() && after->first<field.offset+bits/8) ||
+            (after!=fields.begin() && std::prev(after)->first+std::prev(after)->second.bits/8>field.offset))
+            return {};
+        fields.emplace_hint(after,field.offset,Variable{v.type,v.name,bits});
+    }
+    for (auto &alias:info->aliases) {
+        if (alias.begin>=alias.end || alias.argument>=item.parameters.size() ||
+            item.parameters[alias.argument].record().empty() || !identifier(alias.record) ||
+            !identifier(alias.reg) || !identifier(alias.local)) continue;
+        result->aliases.push_back(std::move(alias));
+    }
+    return result;
+}
+
+void Project::parse(const Image &image,View line) {
+    const auto split=line.find_first_of(" \t");
+    if (split==line.npos) throw std::invalid_argument("expected an address and a declaration or comment");
+    const auto key=line.substr(0,split);
+    line=trim(line.substr(split));
+    const auto delim=line.find(';');
+    const auto note=delim==line.npos ? View{} : trim(line.substr(delim+1));
+    line=trim(line.substr(0,delim));
+    auto variable=[](View s,bool result=false,bool parameter=false) {
+        const auto pos=s.find_last_of(" \t*&");
+        if (pos==s.npos) throw std::invalid_argument("expected TYPE NAME");
+        const auto type=trim(s.substr(0,pos+(s[pos]=='*' || s[pos]=='&'))),name=trim(s.substr(pos+1));
+        const auto bits=width(type,parameter);
+        if (!identifier(name) || (!bits && !(result && type=="void")))
+            throw std::invalid_argument("invalid type or identifier");
+        return Variable{std::string(type),std::string(name),bits};
+    };
+    const auto plus=key.find('+');
+    if (plus!=key.npos && plus && !key.starts_with("image+") && identifier(key.substr(0,plus))) {
+        auto field=variable(line);
+        const auto offset=number(key.substr(plus+1));
+        if (!offset || *offset>UINT32_MAX-field.bits/8) throw std::invalid_argument("invalid field offset");
+        auto &members=records[std::string(key.substr(0,plus))];
+        auto next=members.lower_bound(*offset);
+        if ((next!=members.end() && next->first<*offset+field.bits/8) ||
+            (next!=members.begin() && std::prev(next)->first+std::prev(next)->second.bits/8>*offset))
+            throw std::invalid_argument("overlapping fields");
+        if (std::any_of(members.begin(),members.end(),[&](const auto &v){return v.second.name==field.name;}))
+            throw std::invalid_argument("duplicate field name");
+        members.emplace_hint(next,*offset,std::move(field));
+        return;
+    }
+    const auto address=image.resolve(key);
+    if (!address || image.at(*address).empty()) throw std::invalid_argument("unknown or unmapped address");
+    auto &item=items[*address];
+    if (!note.empty()) {
+        if (!item.comment.empty()) throw std::invalid_argument("duplicate address comment");
+        item.comment=note;
+    }
+    if (line.empty()) {
+        if (note.empty()) throw std::invalid_argument("empty declaration");
+        return;
+    }
+    if (!item.label.empty()) throw std::invalid_argument("duplicate address name");
+    View name=line;
+    if (const auto open=line.find('(');open!=line.npos) {
+        if (!line.ends_with(')') || image.at(*address,true).empty())
+            throw std::invalid_argument("expected a function declaration at executable bytes");
+        item.result=variable(trim(line.substr(0,open)),true);
+        name=item.result.name;
+        auto args=trim(line.substr(open+1,line.size()-open-2));
+        if (args=="void") args={};
+        while (!args.empty()) {
+            const auto comma=args.find(',');
+            auto arg=variable(trim(args.substr(0,comma)),false,true);
+            if (std::any_of(item.parameters.begin(),item.parameters.end(),
+                             [&](const auto &a){return a.name==arg.name;}))
+                throw std::invalid_argument("duplicate parameter name");
+            if (item.parameters.size()>=64) throw std::invalid_argument("too many parameters");
+            item.parameters.push_back(std::move(arg));
+            if (comma==args.npos) break;
+            args=trim(args.substr(comma+1));
+            if (args.empty()) throw std::invalid_argument("missing parameter");
+        }
+    }
+    if (!identifier(name)) throw std::invalid_argument("invalid name");
+    if (auto existing=image.export_rva(name);existing && *existing!=*address)
+        throw std::invalid_argument("name conflicts with an image symbol");
+    if (!names.emplace(std::string(name),*address).second) throw std::invalid_argument("duplicate name");
+    item.label=reserved(name) ? "name:"+std::string(name) : std::string(name);
+    item.declaration=line;
+}
+
+const Project::Item *Project::find(U32 rva) const {
+    const auto it=items.find(rva);
+    return it==items.end() ? nullptr : &it->second;
+}
+bool Project::typed(U32 entry) const {
+    const auto *item=find(entry);
+    return item && !item->result.type.empty();
+}
+std::optional<U32> Project::resolve(View name) const {
+    if (name.starts_with("name:")) name.remove_prefix(5);
+    else if (name.empty() || !alpha(name.front()) || reserved(name)) return {};
+    if (auto it=names.find(name);it!=names.end()) return it->second;
+    return {};
+}
+View Project::label(U32 rva) const {
+    const auto *item=find(rva);
+    return item ? View(item->label) : View{};
+}
+View Project::comment(U32 rva) const {
+    const auto *item=find(rva);
+    return item ? View(item->comment) : View{};
+}
+const Project::Variable *Project::member(View record,U32 offset,unsigned bits,unsigned &within) const {
+    within=0;
+    if (record.empty() || record=="void" || (!source.empty() && record=="fn") || width(record)) return nullptr;
+    const auto ty=records.find(record);
+    if (ty==records.end()) return nullptr;
+    const auto end=ty->second.upper_bound(offset);
+    if (end==ty->second.begin()) return nullptr;
+    const auto field=std::prev(end);
+    if (offset!=field->first || bits!=field->second.bits) {
+        if (!field->second.storage() || bits%8 || bits>field->second.bits ||
+            offset-field->first>(field->second.bits-bits)/8) return nullptr;
+        within=offset-field->first;
+    }
+    return &field->second;
+}
+void Project::annotate(NativeAnswer &answer,std::optional<U32> subject) const {
+    if (answer.lines.empty()) return;
+    const auto *item=find(subject.value_or(answer.lines.front().rva));
+    if (!answer.scope.empty()) answer.scope+="; ";
+    answer.scope+="project";
+    if (item && !item->declaration.empty()) answer.scope+=" "+item->declaration;
+    for (auto &line:answer.lines) {
+        const auto note=comment(line.rva);
+        if (!note.empty()) line.text.insert(std::min(line.text.size(),line.text.find('\n'))," // "+std::string(note));
+    }
+}
+
+// Only the integer evaluator's own small expression grammar is eligible for
+// substitution. Never parse strings, instruction text, labels or user notes.
+// A member selection needs a known pointer, a constant byte offset and the
+// exact load/store width. Keep all unmatched operations and casts intact.
+void Project::name_values(U32 entry,const FunctionCode &code,std::span<NativeLine> fields,std::string *leaf) const {
+    const auto *fn=find(entry);
+    if (!fn || fn->parameters.empty()) return;
+    std::map<std::string,const Variable *,std::less<>> locals;
+    struct Atom { std::string text; const Variable *variable; unsigned argument=0; };
+    const auto parse=[&](auto &&self,View &s,unsigned depth)->std::optional<Atom> {
+        if (depth>8) return {};
+        auto token=s.substr(0,s.find_first_not_of("_abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"));
+        if (token.empty()) return {};
+        s.remove_prefix(token.size());
+        if (token.starts_with("arg")) {
+            const auto i=number(token.substr(3));
+            if (!i || !*i || *i>fn->parameters.size()) return {};
+            const auto &v=fn->parameters[*i-1];
+            return Atom{v.reference() ? "(&"+v.name+")" : v.name,&v,*i};
+        }
+        if (auto it=locals.find(token);it!=locals.end()) return Atom{std::string(token),it->second};
+        if (!token.starts_with("mem") || !s.starts_with('[')) return {};
+        const auto bits=number(token.substr(3));
+        if (!bits) return {};
+        s.remove_prefix(1);
+        auto base=self(self,s,depth+1);
+        if (!base) return {};
+        U32 offset=0;
+        if (s.starts_with(" + ")) {
+            s.remove_prefix(3);
+            const auto end=s.find(']');
+            const auto delta=number(s.substr(0,end));
+            if (!delta || end==s.npos) return {};
+            offset=*delta;
+            s.remove_prefix(end);
+        }
+        if (!s.starts_with(']')) return {};
+        s.remove_prefix(1);
+        unsigned within=0;
+        const auto *field=member(base->variable->record(),offset,*bits,within);
+        if (field && base->argument && base->variable->reference())
+            return Atom{field->access(base->variable->name+"."+field->name,*bits,within),field};
+        if (!field && base->argument && !code.field_casts.empty()) {
+            const auto cast=code.field_casts.find({base->argument,offset,*bits});
+            if (cast!=code.field_casts.end() && !cast->second.empty()) {
+                field=member(cast->second,offset,*bits,within);
+                base->text="(("+cast->second+"*)"+base->text+")";
+            }
+        }
+        if (!field) return {};
+        return Atom{field->access(std::move(base->text)+"->"+field->name,*bits,within),field};
+    };
+    auto rewrite=[&](std::string &expression) {
+        std::string out;
+        View rest=expression;
+        if (rest.starts_with("v0 = ")) {
+            // The callee can be called arg1 or mem32. Its spelling is not
+            // an operand in the synthesized expression.
+            auto open=rest.find('(');
+            if (open==rest.npos) return;
+            out=rest.substr(0,open+1);
+            rest.remove_prefix(open+1);
+        }
+        if (rest.starts_with('v')) {
+            const auto split=rest.find(" = ");
+            const auto key=rest.substr(0,split);
+            const auto idx=number(key.substr(1));
+            if (split!=rest.npos && idx && *idx) {
+                auto rhs=rest.substr(split+3);
+                auto value=parse(parse,rhs,0);
+                if (value && rhs.empty()) {
+                    locals.emplace(std::string(key),value->variable);
+                }
+            }
+        }
+        while (!rest.empty()) {
+            if (!alpha(rest.front())) {
+                out+=rest.front();
+                rest.remove_prefix(1);
+                continue;
+            }
+            auto tail=rest;
+            if (auto a=parse(parse,tail,0)) {
+                out+=a->text;
+                rest=tail;
+                continue;
+            }
+            auto n=std::size_t{1};
+            while (n<rest.size() && word(rest[n])) ++n;
+            // Only a cast of one exactly matching unsigned atom is redundant.
+            // Keep modular casts around arithmetic and explicit sign changes.
+            if (rest.front()=='u' && n<rest.size() && rest[n]=='(') {
+                auto inner=rest.substr(n+1);
+                if (auto a=parse(parse,inner,0);a && inner.starts_with(')') && a->variable->type==rest.substr(0,n)) {
+                    out+=a->text;
+                    rest=inner.substr(1);
+                    continue;
+                }
+            }
+            out+=rest.substr(0,n);
+            rest.remove_prefix(n);
+        }
+        expression=std::move(out);
+    };
+    for (auto &row:fields) rewrite(row.text);
+    if (leaf && fields.empty()) rewrite(*leaf);
+}
+} // namespace dfa::native

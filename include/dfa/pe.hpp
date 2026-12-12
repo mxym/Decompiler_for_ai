@@ -7,7 +7,9 @@
 namespace dfa {
 struct PeSection {
     std::string name;
-    std::uint32_t rva = 0, vsize = 0, raw_offset = 0, raw_size = 0, characteristics = 0;
+    std::uint32_t rva = 0, vsize = 0;
+    std::uint64_t raw_offset = 0;
+    std::uint32_t raw_size = 0, characteristics = 0;
 };
 struct PeDirectoryInfo {
     bool present = false;

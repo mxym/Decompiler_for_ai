@@ -1,0 +1,24 @@
+#pragma once
+#include "native_decode.hpp"
+#include <vector>
+
+namespace dfa::native {
+struct FunctionCode;
+
+struct ArrayWalk {
+    // In a rotated loop the latch falls through to the head, which can
+    // have a higher RVA. The two locations do not describe a byte range.
+    std::uint32_t head, latch;
+    ZydisRegister base;
+    std::uint32_t stride;
+    std::vector<std::uint32_t> accesses;
+    unsigned argument=0; // One-based integer/pointer input, if copied intact.
+    // With an index, base stays fixed and each access is at its original
+    // displacement + i * stride, including the instruction's address scale.
+    ZydisRegister index=ZYDIS_REGISTER_NONE;
+};
+std::vector<ArrayWalk> array_walks(const Image &image,const FunctionCode &code);
+// Bits relative to RAX for GPRs unchanged along every returning edge of
+// a single-entry loop. Unknown transfers discard the whole mask.
+unsigned invariant_registers(const FunctionCode &code,std::uint32_t head,unsigned back_edges);
+} // namespace dfa::native

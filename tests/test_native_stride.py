@@ -1,0 +1,163 @@
+"""Array evidence in x86-64 field queries. The fixtures are never executed."""
+import json
+import os
+from pathlib import Path
+import struct
+import subprocess
+import sys
+import tempfile
+
+from test_native_elf import image as elf
+from test_native_macho import image as macho
+from test_native_query import program
+
+
+def loop(prefix="", body="83 79 18 03", step="48 83 c1 20", test="ff ca", tail="c3"):
+    """Append one backwards JNZ to a pointer step and a bound check."""
+    block = bytes.fromhex(body + " " + step + " " + test)
+    return bytes.fromhex(prefix) + block + b"\x75" + struct.pack("b", -len(block)-2) + bytes.fromhex(tail)
+
+
+def check(exe, root):
+    path = root / "invoices.dll"
+    env = dict(os.environ, DFA_CACHE=str(root / "cache"))
+
+    def session(commands, *args):
+        out = subprocess.check_output([exe, path, "--session-compact", *args], env=env, timeout=30,
+                                      input=("\n".join(commands) + "\n").encode())
+        replies = list(map(json.loads, out.splitlines()))
+        assert len(replies) == len(commands), replies
+        return [[(r["rva"], r["text"]) for r in answer["lines"]] for answer in replies]
+
+    # A running total calls pending(), which in turn calls subtotal(). The
+    # loop's volatile R8 and R9 remain live only if both callees preserve them.
+    ledger = bytes.fromhex(
+        "48 83 ec 28 85 d2 74 40 89 d2 49 89 c8 45 31 d2 48 c1 e2 05 4c 8d 0c 11 "
+        "0f 1f 84 00 00 00 00 00 41 83 78 18 03 74 0b 4c 89 c1 e8 00000000 "
+        "41 01 c2 49 83 c0 20 4d 39 c8 75 e5 44 89 d0 48 83 c4 28 c3 0f 1f 44 00 00 "
+        "45 31 d2 44 89 d0 48 83 c4 28 c3")
+    pending = bytes.fromhex("48 83 ec 28 e8 00000000 8b 49 14 89 c2 29 c8 39 d1 "
+                            "ba 00000000 0f 43 c2 48 83 c4 28 c3")
+    for child, expected in (
+        ("8b 41 08 0f af 41 0c 2b 41 10 c3", [(0x1020, "arg1[i*32]+0x18 read32")]),
+        ("41 b0 01 c3", []),  # R8B
+        ("41 b1 01 c3", []),  # R9B
+    ):
+        data, (start, helper, leaf) = program([ledger, pending, bytes.fromhex(child)])
+        for ip, target in ((start + ledger.index(0xe8), helper), (helper + pending.index(0xe8), leaf)):
+            struct.pack_into("<i", data, 0x201 + ip - start, target - ip - 5)
+        path.write_bytes(data)
+        assert session(["fields entry"]) == [expected], child
+
+    # A pointer member, a read/modify/write and a store all refer to the same
+    # iteration. The nested read belongs to the customer.
+    data, _ = program([loop(body="48 8b 01 44 0f b7 40 04 44 01 41 14 c7 41 18 03000000")])
+    path.write_bytes(data)
+    first, second, whole = session(["fields entry 2", "next", "fields entry 20"])
+    assert first + second == whole == [
+        (0x1000, "arg1[i*32]+0x0 read64 ptr"), (0x1003, "*(arg1[i*32]+0x0)+0x4 read16"),
+        (0x1008, "arg1[i*32]+0x14 read/write32"), (0x100c, "arg1[i*32]+0x18 write32")], whole
+
+    # A list header can make the raw displacement larger than one stride.
+    # Keep the displacement even if the list itself came through a pointer.
+    prefix = "8b 11 48 c1 e2 03 48 8d 14 52 31 c0"
+    field = "f6 44 01 19 20"
+    step = "48 83 c0 18"
+    test = "48 39 c2"
+    # Matching records return immediately. A conditional edge continues
+    # through the update block, which the first iteration skips.
+    search = "48 39 d1 72 0b eb 10 48 83 c1 20 48 39 d1 73 07 83 79 18 03"
+    nested = ("8b 51 24 48 8b 49 68 48 c1 e2 04 31 c0 eb 09 48 83 c0 10 "
+              "48 39 c2 74 08 44 39 44 01 08 7e f0 c3 31 c0 c3")
+    # Load count and items from the same account. The final addition is
+    # independent of the pointer update and the end check.
+    account = "8b 51 04 48 8b 49 08 48 c1 e2 05 48 01 ca"
+    advance = "48 83 c1 20 41 01 c0"
+    positives = [
+        (loop(account, "8b 41 14", advance, "48 39 d1"), "*(arg1+0x8)[i*32]+0x14 read32"),
+        (bytes.fromhex(search+" 74 f1 c3 31 c0 c3"), "arg1[i*32]+0x18 read32"),
+        (bytes.fromhex(nested), "*(arg1+0x68)[i*16]+0x8 read32"),
+        (loop("48 8b 49 08 48 8b 49 08", "8b 41 14"), "*(*(arg1+0x8)+0x8)[i*32]+0x14 read32"),
+        (loop("4c 89 c1", "03 41 08", "48 8d 49 0c", "48 39 ca"), "arg3[i*12]+0x8 read32"),
+        (loop(prefix, field+" 75 0a", step, test, "c3 c3"), "arg1[i*24]+0x19 read8"),
+        (loop("4c 8b 41 28 41 8b 10 48 6b d2 48 31 c0", "49 39 4c 00 18", "48 83 c0 48", test),
+         "*(arg1+0x28)[i*72]+0x18 read64"),
+        (loop("31 c0", "44 0f b7 44 81 04", "48 ff c0", test), "arg1[i*4]+0x4 read16"),
+    ]
+    negatives = [
+        loop(account.replace("51 04", "51 0c"), "8b 41 14", advance, "48 39 d1"),  # overlapping inputs
+        loop(account, "8b 41 14 74 04", advance, "48 39 d1"),  # enters after the pointer update
+        loop(account, "8b 41 14", "48 83 c1 20 b1 00", "48 39 d1"),  # partial write before compare
+        bytes.fromhex(search+" 74 f5 c3 31 c0 c3"),       # returns to compare, skips the step
+        bytes.fromhex("8b 41 08 48 83 c1 20 03 41 08 c3"),  # no loop
+        loop("ba 06000000"),                              # fixed member count
+        loop("48 8b 11"),                                 # length from same record
+        loop("48 8d 49 10"),                              # biased base
+        loop(body="8b 01", step="48 83 c1 04"),            # ordinary scalar scan
+        loop(body="8b 41 1e"),                             # crosses a stride boundary
+        loop(body="83 79 18 03 74 04"),                    # bypasses pointer increment
+        loop(body="83 79 18 03 e2 00"),                    # LOOP implicitly changes RCX
+        loop(body="83 79 18 03 ff d0"),                    # unknown call
+        loop(prefix, field+" b1 00", step, test),          # partial base overwrite
+        loop(prefix, field+" b4 01", step, test),          # partial index overwrite
+        loop(prefix, field+" b6 00", step, test),          # partial limit overwrite
+        loop(prefix, field, "48 83 c0 10", test),          # end scale disagrees with step
+        loop(prefix+" b0 01", field, step, test),          # nonzero starting index
+        loop(prefix, field+" 75 0a", step, test, "c3 eb f4"),  # re-entry at the increment
+    ]
+    data, addresses = program([body for body, _ in positives] + negatives)
+    path.write_bytes(data)
+    rows = session([f"fields {ip:x}" for ip in addresses])
+    actual = [[text for _, text in result if "[i*" in text] for result in rows]
+    assert actual == [[text] for _, text in positives] + [[] for _ in negatives], actual
+
+    # A back edge can leave some inputs intact. A field read through a
+    # stable pointer is still useful without any element-size evidence.
+    stable = [
+        loop(body="8b 41 18 85 c0 74 f9", step=""),        # two edges to the same head
+        loop("48 8b 49 08", "8b 41 18", ""),             # stable nested pointer
+        loop(body="0f 10 41 10", step=""),               # MOVUPS reads 128 bits
+        loop(body="8b 41 18", step="99", test="41 ff c8"),  # CDQ leaves RCX alone
+        loop(body="8b 41 18", step="66 0f 7e c1"),       # MOVD into ECX
+        loop(body="8b 42 18", step="f7 f1", test="41 ff c8"),  # DIV changes RDX
+        loop(body="8b 41 18", step="b1 00"),             # CL changes on each iteration
+        loop(body="8b 42 18", step="99", test="ff c9"),  # CDQ implicitly changes RDX
+        loop(body="8b 41 18", step="ff d0"),             # unknown call
+        loop("85 c0 74 06 4c 89 c9", "8b 41 18", "31 c0"),  # middle entry has a different base
+    ]
+    data, starts = program(stable)
+    path.write_bytes(data)
+    rows = session([f"fields {ip:x}" for ip in starts])
+    assert rows[0] == [(starts[0], "arg1+0x18 read32")], rows
+    assert rows[1] == [(starts[1], "arg1+0x8 read64 ptr"),
+                       (starts[1]+4, "*(arg1+0x8)+0x18 read32")], rows
+    assert rows[2] == [(starts[2], "arg1+0x10 read128")], rows
+    assert rows[3] == [(starts[3], "arg1+0x18 read32")], rows
+    assert not any(rows[4:]), rows
+
+    # The same instruction visits quantity on one iteration and state on
+    # the next. A byte step alone cannot justify naming every read quantity.
+    project = root / "partial.dfa"
+    project.write_text("1000 u32 visit(Invoice* bill, u32 n)\nInvoice+8 u32 quantity\nInvoice+24 u32 state\n")
+    path.write_bytes(program([loop(body="8b 41 08", step="48 83 c1 10")])[0])
+    fields, body = session(["fields entry", "explain entry"], "--project="+str(project))
+    assert fields == [(0x1000, "bill[i*16]+0x8 read32")], fields
+    assert not any("->quantity" in text for _, text in body), body
+
+    # The initial jump skips the increment. The test falls through to a
+    # higher-address loop head. SysV passes the pointer in RDI.
+    rotated = bytes.fromhex("31 c0 eb 08 48 83 c7 20 ff ce 74 05 8b 47 18 eb f3 c3")
+    data = elf(0)
+    struct.pack_into("<Q", data, 24, 0)  # a library, no process entry
+    for symbol in (0x400, 0x500):
+        struct.pack_into("<Q", data, symbol + 24 + 16, len(rotated))
+    for data, offset, entry in ((data, 0x200, 0x1000), (macho(entry=False), 0x300, 0x300)):
+        data[offset:offset+len(rotated)] = rotated
+        path.write_bytes(data)
+        assert session([f"fields {entry:x}"]) == [[(entry+12, "arg1[i*32]+0x18 read32")]]
+
+
+if __name__ == "__main__":
+    with tempfile.TemporaryDirectory() as folder:
+        check(Path(sys.argv[1]).resolve(), Path(folder))
+    print("[PASS] pointer and indexed record walks, nested accesses and counterexamples")

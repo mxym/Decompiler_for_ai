@@ -1,0 +1,438 @@
+"""Static source-name recovery from small, generated DWARF 4 and 5 fixtures."""
+import json
+import os
+from pathlib import Path
+import struct
+import subprocess
+import sys
+import tempfile
+
+from test_native_elf import image as elf
+from test_native_query import image as pe
+
+
+def u32(n):
+    return struct.pack("<I", n)
+
+
+def metadata(va, indexed=False, issue=None, coverage=None):
+    # All abbreviation codes, forms and attributes below fit in one ULEB byte.
+    # DWARF 4 uses inline strings and addresses. DWARF 5 exercises Clang's
+    # indexed spellings plus GCC's implicit_const for the pointer size.
+    abbrev = bytearray()
+    strings, offsets = bytearray(), bytearray()
+    spelling = 0x25 if indexed else 8
+
+    def name(s):
+        data = s.encode("ascii") + b"\0"
+        if not indexed:
+            return data
+        index = len(offsets) // 4
+        offsets.extend(u32(len(strings)))
+        strings.extend(data)
+        return bytes([index])
+
+    def code(num, tag, children, *attrs):
+        abbrev.extend((num, tag, children, *attrs, 0, 0))
+
+    root = [0x72, 0x17, 0x73, 0x17] if indexed else []
+    attrs = bytearray()
+    ranges = {}
+    if coverage == "pc":
+        root += [0x11, 1, 0x12, 6]
+        attrs += struct.pack("<QI", va, 9)
+    elif coverage == "legacy":
+        root += [0x11, 1, 0x55, 23]
+        attrs += struct.pack("<QI", va, 0)
+        ranges[".debug_ranges"] = struct.pack("<QQQQ", 0, 9, 0, 0)
+    elif coverage == "index":
+        root += [0x74, 23, 0x55, 35]
+        attrs += u32(12) + b"\0"
+        # DW_RLE_startx_length referring to the first .debug_addr entry.
+        ranges[".debug_rnglists"] = struct.pack("<IHBBII", 16, 5, 8, 0, 1, 4) + bytes([3, 0, 9, 0])
+    elif coverage == "offset":
+        root += [0x55, 23]
+        attrs += u32(12)
+        ranges[".debug_rnglists"] = struct.pack("<IHBBIBQBB", 19, 5, 8, 0, 0, 7, va, 9, 0)
+    code(1, 0x11, 1, *root)
+    code(2, 0x24, 0, 0x0b, 11, 0x3e, 11)                  # base type
+    code(3, 0x13, 1, 3, spelling, 0x0b, 11, 0x36, 11)      # C++ pass-by-value record
+    code(4, 0x0d, 0, 3, spelling, 0x49, 19, 0x38, 11)      # member
+    code(5, 0x0f, 0, 0x49, 19, *([0x0b, 33, 8] if indexed else []))
+    code(6, 0x2e, 1, 3, spelling, 0x49, 19, 0x11, 27 if indexed else 1, 0x12, 6, 0x36, 11)
+    code(7, 5, 0, 3, spelling, 0x49, 19)                    # parameter
+    code(8, 0x0d, 0, 3, spelling, 0x49, 19, 0x0d, 11, 0x6b, 11)
+    code(9, 0x18, 0)                                         # variadic
+    code(10, 0x13, 0, 3, spelling, 0x3c, 25)                # forward declaration
+    code(11, 0x0f, 0)                                       # void pointer
+    code(12, 0x15, 0, 0x49, 19)                             # subroutine type
+    code(13, 0x17, 1, 3, spelling, 0x0b, 11)                # union
+    abbrev.append(0)
+
+    info = bytearray(4)
+    if indexed:
+        info += struct.pack("<HBBIBII", 5, 1, 8, 0, 1, 8, 8)
+    else:
+        info += struct.pack("<HIBB", 4, 0, 8, 1)
+    info += attrs
+    scalar = len(info)
+    widths = {"bool": 1, "width": 4, "union_pair": 8}
+    info += bytes([2, widths.get(issue, 2), 2 if issue == "bool" else 7])
+    field_type = scalar
+    if issue in ("union", "union_width", "union_pointer", "union_pair"):
+        field_type = len(info)
+        storage = {"union_pair": 16, "union_width": 4}.get(issue, 2)
+        info += b"\x0d" + name("Payload") + bytes([storage])
+        info += b"\x04" + name("value") + u32(scalar) + b"\0"
+        info += b"\x04" + name("amount") + u32(scalar) + b"\0\0"
+    unit = len(info)
+    info += b"\x03" + name("Unit") + bytes([24 if issue == "union_pair" else 12, 5])
+    # No whole-byte load should ever be rendered as an individual flag.
+    info += b"\x08" + name("flag") + u32(scalar) + bytes([1, 48 if issue == "bit" else 0])
+    info += b"\x04" + name("tax") + u32(field_type) + bytes([8 if issue == "union_pair" else 6])
+    if issue == "overlap":
+        info += b"\x04" + name("fee") + u32(scalar) + b"\x06"
+    info += b"\0"
+    unit_ptr = len(info)
+    info += b"\x05" + u32(field_type if issue == "union_pointer" else unit)
+    order = len(info)
+    if issue == "opaque":
+        info += b"\x0a" + name("Order")
+    else:
+        info += b"\x03" + name("Order") + b"\x18\x05"
+        info += b"\x04" + name("line") + u32(unit if issue == "inline" else unit_ptr) + b"\x08\0"
+    order_ptr = len(info)
+    info += b"\x05" + u32(order + (issue == "bad_ref"))
+    extra_params = issue in ("inline", "double", "too_deep", "callback")
+    if extra_params:
+        char = len(info)
+        info += bytes([2, 1, 6])
+        source = char if issue == "inline" else order_ptr
+        if issue == "callback":
+            source = len(info)
+            info += b"\x0c" + u32(scalar)
+        for _ in range(8 if issue == "too_deep" else 1):
+            ref, source = source, len(info)
+            info += b"\x05" + u32(ref)
+        state = len(info)
+        info += b"\x0b"
+    address = bytes([1 if issue == "addr_index" else 0]) if indexed else struct.pack("<Q", va)
+    function = b"\x06" + name("add_tax") + u32(scalar) + address + u32(10 if issue == "range" else 9)
+    function += bytes([3 if issue == "calling" else 1])
+    function += b"\x07" + name("order" if issue != "name" else "bad name") + u32(order_ptr)
+    if extra_params:
+        function += b"\x07" + name("source") + u32(source) + b"\x07" + name("state") + u32(state)
+    function += b"\x09\0" if issue == "variadic" else b"\0"
+    info += function * (2 if issue == "duplicate" else 1) + b"\0"
+    info[:4] = u32(len(info) if issue == "length" else len(info) - 4)
+    sections = {".debug_info": info, ".debug_abbrev": abbrev, **ranges}
+    if indexed:
+        sections.update({
+            ".debug_str": strings,
+            ".debug_str_offsets": struct.pack("<IHH", len(offsets)+4, 5, 0) + offsets,
+            ".debug_addr": struct.pack("<IHBBQ", 12, 5, 8, 0, va),
+        })
+    return sections
+
+
+def large_units(va, coverage, conflict=False):
+    sections = metadata(va, indexed=coverage in ("index", "offset"), coverage=coverage)
+    # No .debug_aranges. The first unit has a large constant and belongs to
+    # a different function. Only its header and root are needed for lookup.
+    abbrev = sections[".debug_abbrev"]
+    other = bytearray(4)
+    other += struct.pack("<HIBBQI", 4, len(abbrev), 8, 1, va if conflict else va+16, 6)
+    abbrev += bytes([1, 0x11, 1, 0x11, 1, 0x12, 6, 0, 0, 2, 0x34, 0, 0x1c, 4, 0, 0, 0])
+    other += b"\x02" + u32(4 << 20) + bytes(4 << 20) + b"\0"
+    other[:4] = u32(len(other)-4)
+    sections[".debug_info"] = other + sections[".debug_info"]
+    return sections
+
+
+def with_elf(sections):
+    data = elf()
+    data[0x220:0x229] = bytes.fromhex("48 8b 47 08 0f b7 40 06 c3")
+    for size in (0x440, 0x540):
+        struct.pack_into("<Q", data, size, 9)
+    # Keep the original section and symbol indices, including .strtab.
+    table = data[0x700:0x880]
+    strings = data[0x600:0x700]
+    for name, content in sections.items():
+        table += struct.pack("<IIQQQQIIQQ", len(strings), 1, 0, 0, len(data), len(content), 0, 0, 1, 0)
+        strings += name.encode() + b"\0"
+        data += content
+    struct.pack_into("<QQ", table, 5*64+24, len(data), len(strings))
+    data += strings
+    data += bytes(-len(data) % 8)
+    struct.pack_into("<Q", data, 40, len(data))
+    struct.pack_into("<H", data, 60, len(table)//64)
+    return data + table
+
+
+def with_pe(sections):
+    data = pe()
+    data[0x220:0x229] = bytes.fromhex("48 8b 41 08 0f b7 40 06 c3")
+    data[0x200:0x200] = bytes(512)  # room for debug section headers
+    struct.pack_into("<H", data, 0x86, 2+len(sections))
+    struct.pack_into("<II", data, 0x98+56, (3+len(sections))*4096, 0x400)
+    for i in range(2):
+        struct.pack_into("<I", data, 0x98+240+40*i+20, 0x400+512*i)
+    names = bytearray(4)
+    for i, (name, content) in enumerate(sections.items(), 2):
+        # MinGW PE stores /decimal references into the COFF string table.
+        header = 0x98 + 240 + 40*i
+        struct.pack_into("<8sIIII", data, header, f"/{len(names)}".encode(),
+                         len(content), (i+1)*4096, 512, len(data))
+        struct.pack_into("<I", data, header+36, 0x42000040)
+        names += name.encode() + b"\0"
+        data += content + bytes(512-len(content))
+    names[:4] = u32(len(names))
+    struct.pack_into("<I", data, 0x8c, len(data))
+    return data + names
+
+
+def cast_record(kind, issue=None):
+    # Detail *line = (Detail *)order. Only the load at +4..+8 is covered
+    # by the intersection of the two variables' live register intervals.
+    win = kind == "legacy"
+    indexed = kind == "index"
+    va, reg = (0x140001020, 0x52) if win else (0x401020, 0x55)
+    begin = 5 if issue == "late" else 4
+    end = 7 if issue == "short" else 8
+    expression = bytes([0x54 if issue == "other_reg" else reg])
+    if issue == "entry_value":
+        expression = bytes([0xa3, 1, reg, 0x9f])
+    if win:
+        records = struct.pack("<QQH", begin, end, len(expression)) + expression + bytes(16)
+        location = u32(0)
+    else:
+        body = (bytes([4, begin, end]) if indexed else struct.pack("<BQB", 8, va+begin, end-begin))
+        body += bytes([len(expression)]) + expression + b"\0"
+        size = 8 + 4*indexed + len(body)
+        records = struct.pack("<IHBBI", size, 5, 8, 0, indexed) + (u32(4) if indexed else b"") + body
+        location = b"\0" if indexed else u32(12)
+    if issue == "truncated":
+        records = records[:-1]
+
+    # Number 1 has DW_AT_low_pc and optionally DW_AT_loclists_base (ULEB 0x8c).
+    abbrev = bytearray([1, 0x11, 1, 0x11, 1])
+    if indexed:
+        abbrev += bytes([0x8c, 1, 23])
+    abbrev += bytes([0, 0,
+                     2, 0x24, 0, 0x0b, 11, 0x3e, 11, 0, 0,
+                     3, 0x13, 0, 3, 8, 0x3c, 25, 0, 0,
+                     4, 0x13, 1, 3, 8, 0x0b, 11, 0, 0,
+                     5, 0x0d, 0, 3, 8, 0x49, 19, 0x38, 11, 0, 0,
+                     6, 0x0f, 0, 0x49, 19, 0, 0,
+                     7, 0x2e, 1, 3, 8, 0x49, 19, 0x11, 1, 0x12, 6, 0, 0,
+                     8, 5, 0, 3, 8, 0x49, 19, 2, 24, 0, 0,
+                     9, 0x34, 0, 3, 8, 0x49, 19, 2, 34 if indexed else 23, 0, 0, 0])
+    info = bytearray(4)
+    info += struct.pack("<HIB", 4, 0, 8) if win else struct.pack("<HBBI", 5, 1, 8, 0)
+    info += b"\x01" + struct.pack("<Q", va) + (u32(12) if indexed else b"")
+    scalar = len(info)
+    info += b"\x02\x02\x07"
+    order = len(info)
+    info += b"\x03Order\0"
+    detail = len(info)
+    info += b"\x04Detail\0\x08\x05tax\0" + u32(scalar) + b"\x06\0"
+    order_ptr = len(info)
+    info += b"\x06" + u32(order)
+    detail_ptr = len(info)
+    info += b"\x06" + u32(detail)
+    info += b"\x07add_tax\0" + u32(scalar) + struct.pack("<QI", va, 9)
+    info += b"\x08order\0" + u32(order_ptr) + bytes([1, 0x54 if issue == "abi" else reg])
+    info += b"\x09line\0" + u32(detail_ptr) + location
+    if issue == "ambiguous":
+        info += b"\x09item\0" + u32(detail_ptr) + location
+    info += b"\0\0"
+    info[:4] = u32(len(info)-4)
+    sections = {".debug_info": info, ".debug_abbrev": abbrev,
+                ".debug_loc" if win else ".debug_loclists": records}
+    data = with_pe(sections) if win else with_elf(sections)
+    start = 0x420 if win else 0x220
+    data[start:start+9] = bytes.fromhex("f3 0f 1e fa 0f b7") + bytes([0x41 if win else 0x47, 6, 0xc3])
+    return data
+
+
+def method(issue=None):
+    # A C++ declaration, a concrete function plus an optional GCC abstract
+    # instance. The empty base at byte zero contributes no data members.
+    abbrev = bytearray()
+
+    def code(n, tag, children, *attrs):
+        abbrev.extend((n, tag, children, *attrs, 0, 0))
+
+    code(1, 0x11, 1)
+    code(2, 0x24, 0, 0x0b, 11, 0x3e, 11)
+    code(3, 2, 1, 3, 8, 0x0b, 11)                       # class
+    code(4, 0x1c, 0, 0x49, 19, 0x38, 11, 0x4c, 11)       # inheritance
+    code(5, 0x0d, 0, 3, 8, 0x49, 19, 0x38, 11)
+    code(6, 0x2e, 1, 3, 8, 0x49, 19, 0x3c, 25)           # declaration
+    code(7, 5, 0, 0x49, 19, 0x34, 12)
+    code(8, 0x0f, 0, 0x49, 19)
+    code(9, 0x42 if issue == "rvalue" else 0x10, 0, 0x49, 19)
+    code(10, 0x2e, 1, 0x31 if issue == "abstract" else 0x47, 19, 0x64, 19, 0x11, 1, 0x12, 6)
+    code(11, 5, 0, 3, 8, 0x49, 19, 0x34, 12, 2, 24)      # named argument and location
+    code(12, 0x2e, 1, 0x47, 19)                          # abstract instance
+    code(13, 5, 0, 3, 8, 0x49, 19, 0x34, 12)
+    code(14, 5, 0, 0x31, 19, 2, 24)
+    abbrev.append(0)
+    info = bytearray(struct.pack("<IHBBIB", 0, 5, 1, 8, 0, 1))
+    integer = len(info)
+    info += b"\x02\x04\x07"
+    marker = len(info)
+    info += b"\x03Marker\0\x01"
+    if issue == "nonempty":
+        info += b"\x05tag\0" + u32(integer) + b"\0"
+    info += b"\0"
+    bill = len(info)
+    info += b"\x03Invoice\0\x0c\x04" + u32(marker) + bytes([0, issue == "virtual"])
+    info += b"\x05subtotal\0" + u32(integer) + b"\x08"
+    source = len(info)
+    info += b"\x06compare\0" + u32(integer)
+    pointer = len(info)+14
+    info += b"\x07" + u32(pointer) + b"\x01\x07" + u32(pointer+5) + b"\0\0\0"
+    assert len(info) == pointer
+    info += b"\x08" + u32(bill) + b"\x09" + u32(bill)
+    if issue == "abstract":
+        declaration, source = source, len(info)
+        info += b"\x0c" + u32(declaration)
+        first = len(info)
+        info += b"\x0dthis\0" + u32(pointer) + b"\x01"
+        second = len(info)
+        info += b"\x0drhs\0" + u32(pointer+5) + b"\0\0"
+    info += b"\x0a" + u32(source)
+    info += u32(len(info)+16+(issue == "bad_object")) + struct.pack("<QI", 0x401020, 7)
+    if issue == "abstract":
+        info += b"\x0e" + u32(first) + b"\x01\x55\x0e" + u32(second) + b"\x01\x54"
+    else:
+        info += b"\x0bthis\0" + u32(pointer) + bytes([issue != "explicit", 1, 0x54 if issue == "abi" else 0x55])
+        info += b"\x0brhs\0" + u32(pointer+5) + bytes([0, 1, 0x55 if issue == "reference_abi" else 0x54])
+    info += b"\0\0"
+    info[:4] = u32(len(info)-4)
+    data = with_elf({".debug_info": info, ".debug_abbrev": abbrev})
+    data[0x220:0x227] = bytes.fromhex("8b 47 08 2b 46 08 c3")
+    for size in (0x440, 0x540):
+        struct.pack_into("<Q", data, size, 7)
+    return data
+
+
+def check(exe, root):
+    path = root / "order.bin"
+    env = dict(os.environ, DFA_CACHE=str(root / "cache"))
+
+    def query(data, option="--explain=1020", *extra):
+        path.write_bytes(data)
+        out = subprocess.check_output([exe, path, option, "--json", *extra], env=env, timeout=30)
+        return json.loads(out)
+
+    va = 0x401020
+    for make, sections in ((with_elf, metadata(va)), (with_elf, metadata(va, True)),
+                           (with_pe, metadata(0x140001020))):
+        data = make(sections)
+        for mode in ("explain", "decompile"):
+            answer = query(data, f"--{mode}=1020")
+            assert "DWARF u16 add_tax(Order* order)" in answer["scope"], answer
+            assert "return order->line->tax" in answer["lines"][0]["text"], answer
+        asm = query(data, "--function-asm=1020")
+        assert "DWARF" not in str(asm) and "order" not in str(asm), asm
+        assert [line["rva"] for line in asm["lines"]] == [0x1020, 0x1024, 0x1028]
+        assert path.read_bytes() == data
+
+    for issue in ("duplicate", "bad_ref", "name", "range", "length", "overlap", "bit", "variadic",
+                  "addr_index", "calling", "too_deep"):
+        ans = query(with_elf(metadata(va, True, issue)))
+        assert "DWARF" not in ans["scope"] and "->tax" not in str(ans), (issue, ans)
+    width = query(with_elf(metadata(va, issue="width")))
+    assert "->tax" not in str(width), width
+    boolean = with_elf(metadata(va, issue="bool"))
+    boolean[0x225] = 0xb6
+    answer = query(boolean)
+    assert "DWARF bool add_tax(Order* order)" in answer["scope"] and "order->line->tax" in str(answer), answer
+    slot = with_elf(metadata(va, issue="union"))
+    assert "return bits16(order->line->tax)" in str(query(slot))
+    assert "order->line->tax +0x6 read16 union" in str(query(slot, "--fields=1020"))
+    smaller = query(with_elf(metadata(va, issue="union_width")))
+    assert "mem16[&order->line->tax]" in str(smaller) and "bits32" not in str(smaller), smaller
+    pointer = with_elf(metadata(va, issue="union_pointer"))
+    pointer[0x227] = 0  # both union members would match the address and width
+    assert "return mem16[order->line]" in str(query(pointer))
+    pair = with_elf(metadata(va, issue="union_pair"))
+    pair[0x224:0x228] = bytes.fromhex("48 8b 40 10")
+    assert "mem64[&order->line->tax + 8]" in str(query(pair))
+    pair[0x227] = 20  # the eight-byte load would cross the end of the union
+    assert "->tax" not in str(query(pair))
+    opaque = query(with_elf(metadata(va, issue="opaque")))
+    assert "Order* order" in opaque["scope"] and "->" not in str(opaque["lines"]), opaque
+    embedded = with_elf(metadata(va, issue="inline"))
+    embedded[0x220:0x229] = bytes.fromhex("f3 0f 1e fa 0f b7 47 0e c3")
+    answer = query(embedded)
+    assert "DWARF u16 add_tax(Order* order, i8* source, void* state)" in answer["scope"], answer
+    assert "order->line.tax" in str(answer["lines"]), answer
+    for issue, spelling in (("double", "Order**"), ("callback", "fn*")):
+        answer = query(with_elf(metadata(va, issue=issue)))
+        assert f"Order* order, {spelling} source, void* state" in answer["scope"], answer
+    for kind in ("legacy", "index", "direct"):
+        answer = query(cast_record(kind))
+        assert "DWARF u16 add_tax(Order* order)" in answer["scope"], answer
+        assert "return ((Detail*)order)->tax" in answer["lines"][0]["text"], answer
+        fields = query(cast_record(kind), "--fields=1020")
+        assert fields["lines"] == [{"rva": 0x1024, "text": "((Detail*)order)->tax +0x6 read16"}], fields
+        for issue in ("short", "late", "entry_value", "truncated", "other_reg", "abi", "ambiguous"):
+            answer = query(cast_record(kind, issue))
+            assert "DWARF u16 add_tax(Order* order)" in answer["scope"], (kind, issue, answer)
+            assert "->tax" not in str(answer) and "Detail" not in str(answer), (kind, issue, answer)
+    for case in (None, "abstract"):
+        answer = query(method(case))
+        assert "DWARF u32 compare(Invoice* this, Invoice& rhs)" in answer["scope"], answer
+        assert "this->subtotal - rhs.subtotal" in str(answer["lines"]), answer
+    for issue in ("rvalue", "nonempty", "virtual", "bad_object", "explicit", "abi", "reference_abi"):
+        answer = query(method(issue))
+        assert "DWARF" not in str(answer) and "subtotal" not in str(answer), (issue, answer)
+    assert "DWARF" not in str(query(with_elf(metadata(va+1))))
+    assert "DWARF" not in str(query(with_elf({})))
+
+    # When Clang omits the index, every small compilation unit participates
+    # in the uniqueness and overlap checks, regardless of its file order.
+    for delta in (0, -4, 4, 16):
+        sections = metadata(va)
+        sections[".debug_info"] += metadata(va+delta)[".debug_info"]
+        answer = query(with_elf(sections))
+        assert ("DWARF" in answer["scope"]) == (delta == 16), answer
+
+    declarations = root / "billing.dfa"
+    declarations.write_text("1020 u16 rate(Invoice* bill)\nInvoice+8 Line* item\nLine+6 u16 fee\n")
+    answer = query(with_elf(metadata(va)), "--explain=1020", "--project="+str(declarations))
+    assert "bill->item->fee" in str(answer) and "DWARF" not in str(answer), answer
+
+    # A CU may follow megabytes of unrelated data. Use its address index
+    # when present and avoid an unbounded walk when the index is absent.
+    sections = metadata(va)
+    skip = 5 << 20
+    sections[".debug_info"] = bytes(skip) + sections[".debug_info"]
+    assert "DWARF" not in str(query(with_elf(sections)))
+    sections[".debug_aranges"] = struct.pack("<IHIBB4xQQQQ", 44, 2, skip, 8, 0, va, 9, 0, 0)
+    assert "order->line->tax" in str(query(with_elf(sections)))
+    sections[".debug_aranges"] += struct.pack("<IHIBB4xQQQQ", 44, 2, 0, 8, 0, va, 9, 0, 0)
+    assert "DWARF" not in str(query(with_elf(sections)))
+    for coverage in ("pc", "legacy", "index", "offset"):
+        answer = query(with_elf(large_units(va, coverage)))
+        assert "order->line->tax" in str(answer), (coverage, answer)
+    assert "DWARF" not in str(query(with_elf(large_units(va, "pc", conflict=True))))
+    # A mixed link can include .debug_aranges for only the GCC unit. A
+    # later Clang unit can provide its own independent range information.
+    mixed = large_units(va, "index")
+    mixed[".debug_aranges"] = struct.pack("<IHIBB4xQQQQ", 44, 2, 0, 8, 0, va+16, 6, 0, 0)
+    assert "order->line->tax" in str(query(with_elf(mixed)))
+    target = metadata(va, coverage="pc")
+    target[".debug_aranges"] = struct.pack("<IHIBB4xQQQQ", 44, 2, 0, 8, 0, va+16, 6, 0, 0)
+    assert "DWARF" not in str(query(with_elf(target)))
+    broken = large_units(va, "index")
+    broken[".debug_rnglists"] = broken[".debug_rnglists"][:-1]
+    assert "DWARF" not in str(query(with_elf(broken)))
+
+
+if __name__ == "__main__":
+    with tempfile.TemporaryDirectory() as tmp:
+        check(Path(sys.argv[1]).resolve(), Path(tmp))

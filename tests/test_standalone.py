@@ -9,6 +9,8 @@ import tempfile
 import zipfile
 
 from test_native_query import image
+from test_native_elf import image as elf_image
+from test_native_macho import image as macho_image
 
 
 def main():
@@ -52,6 +54,15 @@ def main():
         (out / "members" / "notes" / "readme.txt").write_bytes(b"local edit")
         assert run(archive, *args)["partial"]
         assert (out / "members" / "notes" / "readme.txt").read_bytes() == b"local edit"
+        others = root / "other.zip"
+        with zipfile.ZipFile(others, "w", zipfile.ZIP_DEFLATED) as stream:
+            stream.writestr("linux", elf_image())
+            stream.writestr("mac", macho_image())
+            stream.writestr("library", macho_image(entry=False))
+        platforms = run(others, "--extract", "--recursive")
+        assert not platforms["partial"], platforms
+        assert {(x["format"], x["entry"][0]["rva"]) for x in platforms["children"] if x.get("entry")} == {
+            ("ELF", 0x1000), ("Mach-O", 0x300)}, platforms
         unsafe = root / "unsafe.zip"
         with zipfile.ZipFile(unsafe, "w") as stream:
             stream.writestr("../escape.txt", "test")

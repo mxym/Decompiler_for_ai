@@ -1,6 +1,6 @@
 # Decompiler for AI
 
-`dfa` 是面向交互式逆向分析的静态命令行工具。打开 x86-64 PE 后，默认只解释入口函数。短函数和难以简化的指令可以直接读汇编，能还原算术、条件或循环时可以读内置伪 C。
+`dfa` 是给 AI 用的静态反编译器。支持 x86-64 PE、ELF 和单架构 Mach-O。打开有入口的程序，默认只解释入口函数。简单跳转直接读汇编，算术、条件和循环可读内置伪 C。
 
 可下载 Windows x64 或 Linux x86-64 预编译包。解压后在该目录用 PowerShell 的 `.\dfa.exe` 或 Linux 的 `./dfa` 运行。下例的 `dfa` 表示已将该目录加入 PATH。[下载发行包](https://github.com/mxym/Decompiler_for_ai/releases/latest)
 
@@ -34,6 +34,7 @@ guards 186a 3
 | 指令、寄存器或确切的操作数 | `--asm=RVA` 或 `--function-asm=RVA` |
 | 顺序看完整汇编，或核对原始字节 | `--linear-asm=起点..终点`、`--bytes=地址`。整个代码段可用 `--linear-asm=.text --native-limit=all` 导出 |
 | 函数的条件、循环和返回值 | `--decompile=RVA` |
+| 参数指向了哪些字段，读写多少位 | `--fields=RVA`。没有调试信息也能查偏移和嵌套指针，见[结构体访问](docs/CLI.md#结构体访问) |
 | 这个函数调用了谁 | `--calls=RVA`。相同的直接目标只列一次，导入跳板显示目标名。尾跳可用 `--function-asm=RVA` 查看 |
 | 哪里引用了某个地址或数据槽 | `--xref=RVA` |
 | UTF-8、UTF-16LE 字符串及其文件偏移 | `--search=TEXT --search-index --json` |
@@ -41,6 +42,7 @@ guards 186a 3
 | 哪些分支能走到一个指令地址 | `--guards=RVA`，返回分支方向及可核对的比较指令 |
 | ZIP 内某个程序 | `--zip-list --json`，随后用 `--zip-member=N --explain=entry` |
 | 展开普通 ZIP 并静态分析子文件 | `--extract --recursive --json` |
+| 复用已确认的函数签名、字段和注释 | `--project=notes.dfa --session-compact`。见[项目文件示例](docs/CLI.md#项目文件) |
 
 ## 构建
 

@@ -1,0 +1,287 @@
+"""Static x86-64 ELF queries. The generated billing routines are never run."""
+import json
+import os
+from pathlib import Path
+import struct
+import subprocess
+import sys
+import tempfile
+import zipfile
+
+from header_fixtures import minimal_elf
+from test_search_ranges import sparse
+
+
+def image(base=0x400000):
+    data = bytearray(0x900)
+    data[:16] = b"\x7fELF" + bytes([2, 1, 1]) + bytes(9)
+    struct.pack_into("<HHIQQQIHHHHHH", data, 16, 2 if base else 3, 62, 1, base + 0x1000,
+                     64, 0x700, 0, 64, 56, 3, 64, 6, 5)
+    for i, (flags, offset, rva, size) in enumerate(((4, 0, 0, 0x200), (5, 0x200, 0x1000, 0x80),
+                                                  (4, 0x300, 0x2000, 0x40))):
+        struct.pack_into("<IIQQQQQQ", data, 64 + 56*i, 1, flags, offset, base + rva, base + rva,
+                         size, size + 0x10, 0x100)
+    # Invoice calls add_tax and obtains the currency label. A separate
+    # function, refund, is reachable only through the static symbol table.
+    data[0x200:0x20d] = bytes.fromhex("e8 1b000000 48 8d 35 f40f0000 c3")
+    data[0x220:0x224] = bytes.fromhex("8d 47 07 c3")
+    data[0x230:0x236] = bytes.fromhex("e8 ebffffff c3")
+    data[0x240:0x24c] = bytes.fromhex("85 ff 7e 04 8d 47 ff c3 31 c0 c3 90")
+    data[0x300:0x304] = b"USD\0"
+    strings = (b"\0.text\0.rodata\0.symtab\0.dynsym\0.strtab\0invoice\0add_tax\0"
+               b"refund\0currency\0discount\0")
+    data[0x600:0x600+len(strings)] = strings
+    for i, (name, kind, flags, rva, offset, size, link, stride) in enumerate((
+            (b".text", 1, 6, base + 0x1000, 0x200, 0x4b, 0, 0),
+            (b".rodata", 1, 2, base + 0x2000, 0x300, 4, 0, 0),
+            (b".symtab", 2, 0, 0, 0x400, 6*24, 5, 24),
+            (b".dynsym", 11, 0, 0, 0x500, 3*24, 5, 24),
+            (b".strtab", 3, 0, 0, 0x600, len(strings), 0, 0)), 1):
+        struct.pack_into("<IIQQQQIIQQ", data, 0x700 + 64*i, strings.index(name), kind, flags, rva,
+                         offset, size, link, 1 if stride else 0, 1, stride)
+    for i, (name, rva, size) in enumerate(((b"invoice", 0x1000, 13), (b"add_tax", 0x1020, 4),
+                                          (b"refund", 0x1030, 6), (b"currency", 0x2000, 4),
+                                          (b"discount", 0x1040, 11)), 1):
+        data_object = rva == 0x2000
+        struct.pack_into("<IBBHQQ", data, 0x400 + 24*i, strings.index(name),
+                         0x11 if data_object else 0x12, 0, 2 if data_object else 1, base + rva, size)
+    data[0x500:0x548] = data[0x400:0x448]
+    return data
+
+
+def framed():
+    # No section table, no entry, only a GNU unwind index covering refund.
+    data = image(0)
+    struct.pack_into("<Q", data, 24, 0)
+    struct.pack_into("<Q", data, 40, 0)
+    struct.pack_into("<HHHH", data, 56, 4, 0, 0, 0)
+    struct.pack_into("<IIQQQQQQ", data, 64 + 3*56, 0x6474e550, 4, 0x300, 0x2000, 0x2000, 20, 20, 4)
+    struct.pack_into("<IiIii", data, 0x300, 0x3b031b01, 16, 1, 0x1030-0x2000, 40)
+    struct.pack_into("<II12s", data, 0x314, 16, 0, bytes.fromhex("01 7a 52 00 01 78 10 01 1b"))
+    struct.pack_into("<IIiiI", data, 0x328, 16, 24, 0x1030-0x2030, 6, 0)
+    return data
+
+
+def linked():
+    data = image(0)
+    struct.pack_into("<H", data, 56, 4)
+    struct.pack_into("<H", data, 60, 7)
+    struct.pack_into("<IIQQQQQQ", data, 64 + 3*56, 1, 6, 0x400, 0x3000, 0x3000, 0x300, 0x300, 0x100)
+    struct.pack_into("<QQ", data, 0x700 + 4*64 + 8, 2, 0x3100)
+    struct.pack_into("<QQ", data, 0x700 + 5*64 + 8, 2, 0x3200)
+    struct.pack_into("<IIQQQQIIQQ", data, 0x700 + 6*64, 0, 4, 2, 0x30a0, 0x4a0, 24, 4, 0, 8, 24)
+    struct.pack_into("<QQQ", data, 0x4a0, 0x30e0, (2 << 32) | 7, 0)
+    # One call through a PLT stub and one directly through the same GOT slot.
+    struct.pack_into("<i", data, 0x201, 0x1050-0x1005)
+    data[0x250:0x25b] = bytes.fromhex("f3 0f 1e fa f2 ff 25") + struct.pack("<i", 0x30e0-0x105b)
+    data[0x230:0x237] = b"\xff\x15" + struct.pack("<i", 0x30e0-0x1036) + b"\xc3"
+    struct.pack_into("<Q", data, 0x458, 7)
+    return data
+
+
+def sectionless(gnu):
+    data = linked()
+    struct.pack_into("<Q", data, 40, 0)
+    struct.pack_into("<HHHH", data, 56, 5, 0, 0, 0)
+    tags = ((5, 0x3200), (10, 0x70), (6, 0x3100), (11, 24), (0x6ffffef5 if gnu else 4, 0x3270),
+            (23, 0x30a0), (2, 24), (20, 7), (0, 0))
+    size = len(tags)*16
+    struct.pack_into("<IIQQQQQQ", data, 64+4*56, 2, 6, 0x550, 0x3150, 0x3150, size, size, 8)
+    for i, pair in enumerate(tags):
+        struct.pack_into("<QQ", data, 0x550+16*i, *pair)
+    if gnu:
+        struct.pack_into("<IIIIQIII", data, 0x670, 1, 1, 1, 6, 0xffffffffffffffff, 1, 0x1234, 0x5679)
+    else:
+        struct.pack_into("<6I", data, 0x670, 1, 3, 1, 0, 2, 0)
+    return data
+
+
+def check_origin(exe, root):
+    path = root / "order.elf"
+    data = image()
+
+    def origins(*addresses):
+        path.write_bytes(data)
+        commands = "".join(f"origin {address}\n" for address in addresses)
+        output = subprocess.check_output([exe, path, "--session"], input=commands.encode(),
+                                         env=dict(os.environ, DFA_CACHE=str(root / "cache")), timeout=30)
+        assert b"Win64" not in output
+        return [json.loads(row) for row in output.splitlines()]
+
+    # The process entry is not an ordinary call. Integer and vector register
+    # positions are independent and stack addresses have no fixed ordinal.
+    entry, tax, call = origins("entry,rdi", "1023,eax", "1035,eax")
+    assert "arg1" not in str(entry)
+    assert "entry rdi (SysV integer arg1)" in str(tax) and "SysV return register" in str(call)
+    regs = ("rdi", "rsi", "rdx", "rcx", "r8", "r9")
+    rows = origins(*(f"1040,{reg}" for reg in regs), "1040,xmm7.f64", "1040,xmm8.f64")
+    for index, row in enumerate(rows[:6], 1):
+        assert f"SysV integer arg{index}" in str(row), row
+    assert "SysV vector arg8" in str(rows[6]) and "arg9" not in str(rows[7])
+    data[0x240:0x246] = bytes.fromhex("48 8b 44 24 08 c3")
+    stack, = origins("1045,rax")
+    assert "entry [rsp+0x8]" in str(stack) and "arg" not in str(stack)
+
+    # An unknown call may replace RSI, RDI and even XMM6. RBX survives by
+    # convention only, and that assumption must be visible in the scope.
+    data[0x240:0x246] = bytes.fromhex("48 89 fb ff d0 c3")
+    rsi, rdi, xmm, rbx = origins("1045,rsi", "1045,rdi", "1045,xmm6.f64", "1045,rbx")
+    assert all("volatile register" in row["scope"] for row in (rsi, rdi))
+    assert "callee result unresolved" in xmm["scope"] and "callee-save" not in str(xmm)
+    assert "assumes SysV callee-save" in rbx["scope"] and "entry rdi" in str(rbx)
+
+
+def check(exe, root):
+    path = root / "invoice.elf"
+    env = dict(os.environ, DFA_CACHE=str(root / "cache"))
+
+    def query(*args, source=path, error=False):
+        result = subprocess.run([exe, source, *args, "--json", "--json-errors"], env=env,
+                                capture_output=True, timeout=30)
+        if error:
+            assert result.returncode == 3, result
+            return json.loads(result.stderr)["error"]["message"]
+        assert not result.returncode, result
+        return json.loads(result.stdout)
+
+    for base in (0x400000, 0, 0x7ff700000000):
+        path.write_bytes(image(base))
+        assert query("--header")["entry_va"] == base + 0x1000
+        entry = query("--asm=entry")
+        assert entry == query("--asm=invoice") == query("--asm=off:200")
+        assert [line["rva"] for line in entry["lines"]] == [0x1000, 0x1005, 0x100c], entry
+        assert "add_tax" in entry["lines"][0]["text"]
+        tax = query("--asm=add_tax")
+        assert tax == query(f"--asm=va:{base+0x1020:x}") == query("--asm=off:220") == query("--asm=rva:1020")
+        assert tax["lines"][-1] == {"rva": 0x1023, "text": "ret"}
+        assert query("--function-asm=1022")["lines"] == tax["lines"]
+        assert query("--linear-asm=sym:add_tax")["lines"] == tax["lines"]
+        assert query("--linear-asm=.text", "--native-limit=2")["next_address"] == "0x100c..0x104b"
+        assert query("--calls=invoice")["lines"] == [{"rva": 0x1000, "text": "add_tax"}]
+        assert "Win64" not in str(query("--explain=invoice"))
+        answer = query("--decompile=add_tax")
+        assert "arg1 + 7" in answer["lines"][0]["text"] and "SysV" in answer["scope"], answer
+        refs = query("--xref=add_tax")
+        assert [row["rva"] for row in refs["lines"]] == [0x1000, 0x1030], refs
+        assert refs["coverage"] == "partial" and ".pdata" not in refs["scope"], refs
+        assert query("--xref=add_tax", "--native-skip=1")["lines"] == refs["lines"][1:]
+        assert query("--xref=currency")["lines"] == [{"rva": 0x1005, "text": "address"}]
+        assert query("--bytes=currency", "--native-limit=4")["bytes"] == "55 53 44 00"
+        assert query("--guards=1044")["lines"][0]["rva"] == 0x1042
+        assert "test edi" in str(query("--branch=1042")["lines"])
+
+    commands = b"search-in .rodata USD\nxref @1\nfunction-asm @1 1\nnext\n"
+    output = subprocess.check_output([exe, path, "--session"], env=env, input=commands, timeout=30)
+    hits, refs, first, rest = map(json.loads, output.splitlines())
+    assert hits["hits"][0]["at"] == "str:0x300" and refs["lines"][0]["rva"] == 0x1005
+    assert first["lines"][0]["rva"] == 0x1000 and rest["lines"][0]["rva"] == 0x1005
+    assert "non-executable" in query("--asm=currency", error=True)
+    assert "unmapped" in query("--asm=off:280", error=True)
+    assert "no file-backed" in query("--asm=1080", error=True)
+    assert "PE" in query("--handlers=invoice", error=True)
+
+    archive = root / "invoices.zip"
+    for method in (zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED):
+        with zipfile.ZipFile(archive, "w", compression=method) as out:
+            out.writestr("invoice", image())
+        answer = query("--zip-member=0", "--calls=refund", source=archive)
+        assert "ZIP member 0" in answer["scope"] and answer["lines"][0]["text"] == "add_tax", answer
+
+    # Executable bytes remain accessible without any section table.
+    path.write_bytes(minimal_elf())
+    assert query("--asm=entry")["lines"] == [{"rva": 0x80, "text": "ret"}]
+    assert query() == query("--explain=entry")
+    # A nonzero entry VA may be the very first byte of the lowest PT_LOAD.
+    data = image()
+    struct.pack_into("<I", data, 64, 0)
+    path.write_bytes(data)
+    assert query("--asm=entry")["lines"][0]["rva"] == 0
+    assert [r["rva"] for r in query("--xref=add_tax")["lines"]] == [0, 0x30]
+
+    data = image(0)
+    struct.pack_into("<Q", data, 24, 0)
+    struct.pack_into("<I", data, 0x700 + 3*64 + 4, 0)  # retain only dynamic symbols
+    path.write_bytes(data)
+    assert "no entry" in query("--asm=entry", error=True)
+    assert query("--calls=invoice")["lines"][0]["text"] == "add_tax"
+    assert "unmapped" in query("--asm=refund", error=True)
+
+    data = framed()
+    path.write_bytes(data)
+    assert query("--xref=1020")["lines"] == [{"rva": 0x1030, "text": "call"}]
+    assert query("--function-asm=1032")["lines"][0]["rva"] == 0x1030
+    assert not query("--linear-asm=1030", "--native-limit=2")["limited"]
+    data[0x330] ^= 1  # FDE and index disagree about the same start address.
+    path.write_bytes(data)
+    assert not query("--xref=1020")["lines"]
+
+    data = linked()
+    path.write_bytes(data)
+    assert query("--calls=invoice")["lines"][0]["text"] == "+0x1050 -> got:add_tax"
+    assert "got:add_tax" in query("--asm=invoice")["lines"][0]["text"]
+    assert query("--xref=got:add_tax")["lines"] == [
+        {"rva": 0x1030, "text": "call got:add_tax"}, {"rva": 0x1054, "text": "jmp got:add_tax"}]
+    assert not query("--xref=add_tax")["lines"]  # the loader chooses the bound implementation
+    struct.pack_into("<I", data, 0x4ac, 10)
+    path.write_bytes(data)
+    assert query("--calls=invoice")["lines"][0]["text"] == "+0x1050"
+    assert "invalid" in query("--xref=got:add_tax", error=True)
+
+    for gnu in (False, True):
+        data = sectionless(gnu)
+        path.write_bytes(data)
+        assert query("--calls=invoice")["lines"][0]["text"] == "+0x1050 -> got:add_tax"
+        assert query("--asm=add_tax")["lines"][0]["rva"] == 0x1020
+        # The independent refund function had only a static symbol.
+        assert query("--xref=got:add_tax")["lines"] == [{"rva": 0x1054, "text": "jmp got:add_tax"}]
+        # Neither an unterminated GNU chain nor a missing SysV chain count
+        # provides an upper bound for indexing names in a mapped segment.
+        struct.pack_into("<I", data, 0x690 if gnu else 0x674, 0)
+        path.write_bytes(data)
+        assert "unmapped" in query("--asm=invoice", error=True)
+        assert query("--asm=entry")["lines"][0]["rva"] == 0x1000
+
+    data = image()
+    data[0x448:0x44c] = data[0x430:0x434]  # one spelling, two function addresses
+    path.write_bytes(data)
+    assert "unmapped" in query("--asm=add_tax", error=True)
+    assert query("--calls=invoice")["lines"][0]["text"] == "+0x1020"
+    # Skip an excessive optional section index, but retain mapped code.
+    data = image()
+    struct.pack_into("<H", data, 60, 0)
+    struct.pack_into("<Q", data, 0x700 + 32, (1 << 18) + 1)
+    path.write_bytes(data)
+    answer = query("--asm=entry", "--native-limit=1")
+    assert answer["lines"][0]["rva"] == 0x1000 and "metadata budget" in answer["scope"], answer
+    for offset, fmt, value in ((4, "B", 1), (5, "B", 2), (16, "H", 1), (18, "H", 183),
+                               (32, "Q", (1 << 64)-16), (64+56+8, "Q", 0x10000),
+                               (64+56+40, "Q", 1), (64+56+16, "Q", 0x400000),
+                               (64+56+16, "Q", 0x100401000)):
+        data = image()
+        struct.pack_into("<" + fmt, data, offset, value)
+        path.write_bytes(data)
+        assert "ELF" in query("--asm=entry", error=True)
+        assert query("--bytes=off:0..4")["bytes"] == "7f 45 4c 46"
+
+    # A tiny working set with a 64-bit physical offset and a small RVA.
+    if sys.maxsize > 2**32:
+        with path.open("wb") as out:
+            if os.name == "nt" and not sparse(out):
+                return
+            data = image()
+            distant = (1 << 32) + 0x200
+            struct.pack_into("<Q", data, 64 + 56 + 8, distant)
+            struct.pack_into("<Q", data, 0x700 + 64 + 24, distant)
+            out.write(data)
+            out.seek(distant)
+            out.write(data[0x200:0x280])
+        assert query("--asm=add_tax") == query("--asm=off:100000220")
+        assert query("--calls=entry")["lines"][0]["text"] == "add_tax"
+        assert "unmapped" in query("--asm=off:220", error=True)
+
+
+if __name__ == "__main__":
+    with tempfile.TemporaryDirectory() as tmp:
+        check(Path(sys.argv[1]).resolve(), Path(tmp))
+        check_origin(Path(sys.argv[1]).resolve(), Path(tmp))
+    print("[PASS] native ELF mapping, symbols, calls, xrefs, SysV and sparse offsets")

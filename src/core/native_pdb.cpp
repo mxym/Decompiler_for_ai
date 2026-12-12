@@ -1,0 +1,709 @@
+#include "native_pdb.hpp"
+#include "native_image.hpp"
+#include "dfa/mapped_file.hpp"
+#include "dfa/zip_name.hpp"
+#include <array>
+#include <bit>
+#include <cstring>
+#include <map>
+#include <mutex>
+
+namespace dfa::native {
+namespace {
+using U32=std::uint32_t;
+using Bytes=std::span<const std::uint8_t>;
+using Buffer=std::vector<std::uint8_t>;
+using View=std::string_view;
+using Path=std::filesystem::path;
+using Function=DebugTypes::Function;
+
+// A missing, unsupported or inconsistent debug record never prevents a
+// query on the image itself. All record offsets below include length/kind.
+struct InvalidPdb {};
+void check(bool ok) { if (!ok) throw InvalidPdb{}; }
+Bytes part(Bytes bytes,std::size_t pos,std::size_t size) {
+    check(pos<=bytes.size() && size<=bytes.size()-pos);
+    return bytes.subspan(pos,size);
+}
+unsigned word(Bytes b,std::size_t pos) {
+    auto s=part(b,pos,2);
+    return s[0] | (unsigned(s[1])<<8);
+}
+U32 dword(Bytes b,std::size_t pos) {
+    auto s=part(b,pos,4);
+    return s[0] | (U32(s[1])<<8) | (U32(s[2])<<16) | (U32(s[3])<<24);
+}
+View string_at(Bytes bytes,std::size_t pos) {
+    check(pos<bytes.size());
+    auto text=bytes.subspan(pos);
+    const auto end=std::find(text.begin(),text.end(),0);
+    check(end!=text.end());
+    return {reinterpret_cast<const char *>(text.data()),std::size_t(end-text.begin())};
+}
+bool identifier(View s) {
+    auto alpha=[](char c){return c=='_' || (c>='a' && c<='z') || (c>='A' && c<='Z');};
+    return !s.empty() && s.size()<=96 && alpha(s.front()) &&
+           std::all_of(s.begin()+1,s.end(),[&](char c){return alpha(c) || (c>='0' && c<='9');});
+}
+
+struct Identity {
+    Bytes guid;
+    U32 age;
+    View path;
+};
+std::optional<Identity> codeview(const Image &image) {
+    if (image.sysv_abi() || !image.pe.valid || !image.pe.pe64 || image.pe.machine!=0x8664) return {};
+    const auto file=image.bytes;
+    const auto pe=std::size_t(dword(file,0x3c)),opt=pe+24;
+    if (word(file,pe+20)<112+7*8 || dword(file,opt+108)<7) return {};
+    const auto pos=opt+112+6*8; // IMAGE_DIRECTORY_ENTRY_DEBUG
+    const U32 length=dword(file,pos+4);
+    if (!length || length%28 || length>28*1024) return {};
+    const auto dir=part(image.at(dword(file,pos)),0,length);
+    std::optional<Identity> result;
+    for (std::size_t i=0;i<length;i+=28) {
+        if (dword(dir,i+12)!=2) continue; // IMAGE_DEBUG_TYPE_CODEVIEW
+        const auto size=dword(dir,i+16),rva=dword(dir,i+20),offset=dword(dir,i+24);
+        if (size<25 || size>65536) continue;
+        auto cv=rva ? part(image.at(rva),0,size) : part(file,offset,size);
+        if (std::memcmp(cv.data(),"RSDS",4)) continue;
+        if (offset && cv.data()!=part(file,offset,size).data()) return {};
+        Identity id{part(cv,4,16),dword(cv,20),string_at(cv,24)};
+        if (result || !id.age || std::all_of(id.guid.begin(),id.guid.end(),[](auto x){return !x;})) return {};
+        result=id;
+    }
+    return result;
+}
+
+// Only the final component of the linker-supplied name is useful. Do not
+// follow paths from the debug record, alternate streams or sibling links.
+Path sibling(const Path &input,View path) {
+    auto name=path.substr(path.find_last_of("/\\")+1);
+    if (name.size()<=4 || name.size()>255 || name.find_first_of(":<>\"|?*")!=name.npos ||
+        !zip_detail::valid_utf8(name) || std::any_of(name.begin(),name.end(),[](unsigned char c){return c<32;}))
+        return {};
+    std::string upper(name);
+    for (auto &c:upper) if (c>='a' && c<='z') c=char(c-'a'+'A');
+    if (!upper.ends_with(".PDB")) return {};
+    auto stem=View(upper).substr(0,upper.find('.'));
+    while (!stem.empty() && stem.back()==' ') stem.remove_suffix(1);
+    if (stem=="CON" || stem=="PRN" || stem=="AUX" || stem=="NUL" ||
+        (stem.size()==4 && (stem.starts_with("COM") || stem.starts_with("LPT"))))
+        return {};
+    return input.parent_path()/Path(std::u8string(name.begin(),name.end()));
+}
+
+// MSF 7 streams are logical byte sequences backed by noncontiguous pages.
+// Directory and requested records are copied, never the entire PDB or TPI.
+struct Stream {
+    Bytes file,pages;
+    U32 block=0,size=0;
+    Bytes window(std::size_t pos) const {
+        check(pos<size);
+        const auto page=dword(pages,(pos/block)*4);
+        check(page<file.size()/block);
+        return part(file,std::size_t(page)*block+pos%block,std::min(block-pos%block,size-pos));
+    }
+    // Scalar metadata is naturally aligned and never crosses a page.
+    unsigned u16(std::size_t pos) const {return word(window(pos),0);}
+    U32 u32(std::size_t pos) const {return dword(window(pos),0);}
+    Buffer copy(std::size_t pos,std::size_t count) const {
+        check(pos<=size && count<=size-pos);
+        Buffer result(count);
+        for (std::size_t written=0;written<count;) {
+            const auto page=window(pos+written);
+            const auto n=std::min(page.size(),count-written);
+            std::memcpy(result.data()+written,page.data(),n);
+            written+=n;
+        }
+        return result;
+    }
+    std::size_t after_string(std::size_t pos,std::size_t end) const {
+        check(pos<end && end<=size);
+        const auto limit=std::min(end,pos+65536);
+        while (pos<limit) {
+            auto page=window(pos);
+            page=page.first(std::min(page.size(),limit-pos));
+            auto zero=std::find(page.begin(),page.end(),0);
+            if (zero!=page.end()) return pos+std::size_t(zero-page.begin())+1;
+            pos+=page.size();
+        }
+        throw InvalidPdb{};
+    }
+    unsigned record_size(std::size_t pos,std::size_t end) const {
+        const auto n=u16(pos)+2;
+        check(n>=4 && !(n%4) && pos+n<=end && end<=size);
+        return n;
+    }
+};
+
+struct Msf {
+    MappedFile mapped;
+    Buffer directory;
+    std::vector<Stream> streams;
+
+    Msf(const Path &path,const Identity &id):mapped(path) {
+        constexpr char magic[]="Microsoft C/C++ MSF 7.00\r\n\x1a" "DS\0\0\0";
+        const auto file=mapped.bytes();
+        check(mapped.valid() && file.size()>=56 && !std::memcmp(file.data(),magic,sizeof(magic)-1));
+        const U32 block=dword(file,32),blocks=dword(file,40),bytes=dword(file,44),map=dword(file,52);
+        check(block>=512 && block<=32768 && std::has_single_bit(block) &&
+              std::uint64_t(blocks)*block<=file.size() && map<blocks && bytes>=4 && bytes<=64*1024*1024);
+        auto page_bytes=[&](std::size_t size){return 4*(size/block+(size%block!=0));};
+        check(page_bytes(bytes)<=block);
+        const auto index=part(file,std::size_t(map)*block,page_bytes(bytes));
+        const auto data=file.first(std::size_t(blocks)*block);
+        directory=Stream{data,index,block,bytes}.copy(0,bytes);
+        const auto count=dword(directory,0);
+        check(count>=4 && count<=65536);
+        std::size_t cursor=4+4*count;
+        for (U32 i=0;i<count;++i) {
+            auto length=dword(directory,4+4*i);
+            if (length==UINT32_MAX) length=0;
+            auto pages=part(directory,cursor,page_bytes(length));
+            streams.push_back({data,pages,block,length});
+            cursor+=pages.size();
+        }
+        const auto info=stream(1);
+        check(info.u32(8)==id.age);
+        const auto guid=info.copy(12,16);
+        check(std::equal(guid.begin(),guid.end(),id.guid.begin()));
+    }
+    Stream stream(unsigned i) const {
+        check(i<streams.size());
+        return streams[i];
+    }
+};
+
+// DBI section contributions map a linker section/offset directly to the
+// owning module. Use procedure end offsets to skip unrelated local records.
+struct Procedure {
+    Stream stream;
+    std::size_t begin,end;
+    U32 type;
+    std::string name;
+    bool optimized;
+
+    std::vector<std::string> parameters(const std::vector<U32> &types) const {
+        std::vector<std::string> locals,homes(types.size());
+        if (types.empty()) return {};
+        std::size_t frame=0;
+        unsigned budget=8192;
+        for (auto p=begin;p<end && budget--;) {
+            const auto n=stream.record_size(p,end);
+            const auto kind=stream.u16(p+2);
+            // Do not use parameters from a nested block or inline site.
+            if (kind==0x1103 || kind==0x114d || kind==0x115d) break;
+            if (kind==0x113e && n>=12 && (stream.u16(p+8)&1)) { // S_LOCAL, IsParameter
+                if (locals.size()>=types.size() || stream.u32(p+4)!=types[locals.size()]) return {};
+                const auto rec=stream.copy(p,n);
+                const auto param=string_at(rec,10);
+                if (!identifier(param)) return {};
+                locals.emplace_back(param);
+            } else if (kind==0x1012 && n>=8) { // S_FRAMEPROC
+                frame=stream.u32(p+4);
+            } else if (!optimized && kind==0x1111 && n>=16 && stream.u16(p+12)==335) { // S_REGREL32, RSP
+                // Unoptimized MSVC uses the Win64 home/stack slots.
+                const auto offset=stream.u32(p+4);
+                if (offset>frame && (offset-frame)%8==0 && (offset-frame)/8<=types.size()) {
+                    const auto i=(offset-frame)/8-1;
+                    const auto rec=stream.copy(p,n);
+                    const auto param=string_at(rec,14);
+                    if (stream.u32(p+8)==types[i] && identifier(param)) {
+                        if (!homes[i].empty() && homes[i]!=param) return {};
+                        homes[i]=param;
+                    }
+                }
+            }
+            p+=n;
+        }
+        if (locals.size()==types.size()) return locals;
+        if (std::any_of(homes.begin(),homes.end(),[](const auto &s){return s.empty();})) return {};
+        return homes;
+    }
+};
+
+struct Modules {
+    Stream dbi;
+    std::size_t end,contributions,count,stride;
+    explicit Modules(const Msf &msf,U32 age):dbi(msf.stream(3)) {
+        check(dbi.size>=64 && dbi.u32(0)==UINT32_MAX && dbi.u32(8)==age && dbi.u16(58)==0x8664);
+        end=64+std::size_t(dbi.u32(24));
+        const auto size=dbi.u32(28);
+        check(size>=4 && end+size<=dbi.size);
+        const auto version=dbi.u32(end);
+        if (version==0xeffe0000u+19970605u) stride=28;
+        else if (version==0xeffe0000u+20140516u) stride=32;
+        else throw InvalidPdb{};
+        contributions=end+4;
+        check(!((size-4)%stride));
+        count=(size-4)/stride;
+        // OMAP changes the coordinate system. Never interpret such
+        // offsets as addresses in the current image without a mapping.
+        const auto dbgsize=dbi.u32(48);
+        check(dbgsize<=dbi.size-end-size);
+        if (dbgsize>=10) {
+            const auto at=dbi.size-dbgsize;
+            check(dbi.u16(at+6)==0xffff && dbi.u16(at+8)==0xffff);
+        }
+    }
+    unsigned owner(unsigned section,U32 offset) const {
+        std::size_t lo=0,hi=count;
+        while (lo<hi) {
+            const auto mid=lo+(hi-lo)/2,p=contributions+mid*stride;
+            const auto segment=dbi.u16(p);
+            if (segment<section || (segment==section && dbi.u32(p+4)<=offset)) lo=mid+1;
+            else hi=mid;
+        }
+        check(lo>0);
+        const auto pos=contributions+(lo-1)*stride;
+        auto covers=[&](std::size_t p) {
+            return dbi.u16(p)==section && dbi.u32(p+8)<=INT32_MAX && offset>=dbi.u32(p+4) &&
+                   offset-dbi.u32(p+4)<dbi.u32(p+8);
+        };
+        check(covers(pos) && (lo==1 || !covers(pos-stride)));
+        return dbi.u16(pos+16);
+    }
+    Procedure find(const Msf &msf,unsigned section,U32 offset) const {
+        unsigned index=owner(section,offset);
+        std::size_t module=64;
+        for (unsigned i=0;i<index;++i) {
+            module=dbi.after_string(module+64,end);
+            module=(dbi.after_string(module,end)+3)&~std::size_t{3};
+        }
+        check(module+64<=end);
+        auto symbols=msf.stream(dbi.u16(module+34));
+        const auto bytes=dbi.u32(module+36);
+        check(bytes>=4 && bytes<=symbols.size && symbols.u32(0)==4);
+        unsigned budget=131072;
+        for (std::size_t p=4;p<bytes && budget--;) {
+            const auto n=symbols.record_size(p,bytes);
+            const auto kind=symbols.u16(p+2);
+            if (kind==0x110f || kind==0x1110) { // S_LPROC32 / S_GPROC32
+                check(n>=40);
+                const std::size_t finish=symbols.u32(p+8);
+                check(finish>=p+n && finish+4<=bytes && symbols.u16(finish+2)==6); // S_END
+                if (symbols.u16(p+36)==section && symbols.u32(p+32)==offset && symbols.u32(p+16)) {
+                    const auto record=symbols.copy(p,n);
+                    const auto name=string_at(record,39);
+                    check(identifier(name));
+                    return {symbols,p+n,finish,symbols.u32(p+28),std::string(name),(record[38]&0x80)!=0};
+                }
+                p=finish+4;
+            } else p+=n;
+        }
+        throw InvalidPdb{};
+    }
+};
+
+enum Leaf : unsigned {
+    Modifier=0x1001,Pointer=0x1002,ProcedureType=0x1008,Arguments=0x1201,FieldList=0x1203,BitField=0x1205,
+    BaseClass=0x1400,Index=0x1404,VFuncTab=0x1409,Class=0x1504,Structure=0x1505,Union=0x1506,Alias=0x150a,
+    Member=0x150d,StaticMember=0x150e,Method=0x150f,NestedType=0x1510,OneMethod=0x1511,NestedTypeEx=0x1512
+};
+U32 numeric(Bytes bytes,std::size_t &p) {
+    const auto tag=word(bytes,p);
+    p+=2;
+    if (tag<0x8000) return tag;
+    if (tag==0x8000) {
+        auto n=part(bytes,p++,1)[0];
+        check(n<128);
+        return n;
+    }
+    if (tag==0x8001 || tag==0x8002) {
+        auto n=word(bytes,p);
+        p+=2;
+        check(tag==0x8002 || n<=INT16_MAX);
+        return n;
+    }
+    check(tag==0x8003 || tag==0x8004);
+    auto n=dword(bytes,p);
+    p+=4;
+    check(tag==0x8004 || n<=INT32_MAX);
+    return n;
+}
+// CodeView V1 name hash. A matching bucket is only a candidate.
+U32 name_hash(View name) {
+    Bytes bytes{reinterpret_cast<const std::uint8_t *>(name.data()),name.size()};
+    U32 value=0;
+    while (bytes.size()>=4) {
+        value^=dword(bytes,0);
+        bytes=bytes.subspan(4);
+    }
+    if (bytes.size()>=2) {
+        value^=word(bytes,0);
+        bytes=bytes.subspan(2);
+    }
+    if (!bytes.empty()) value^=bytes[0];
+    value|=0x20202020;
+    value^=value>>11;
+    return value^(value>>16);
+}
+
+struct Tag {
+    unsigned kind;
+    bool forward;
+    U32 list,size;
+    std::string name,unique;
+};
+Tag tag(Bytes record) {
+    const auto kind=word(record,2),options=word(record,6);
+    check(kind==Structure || kind==Class || kind==Union);
+    std::size_t pos=kind==Union ? 12 : 20;
+    const auto size=numeric(record,pos);
+    auto name=string_at(record,pos);
+    auto unique=(options&0x200) ? string_at(record,pos+name.size()+1) : View{};
+    return {kind,(options&0x80)!=0,dword(record,8),size,std::string(name),std::string(unique)};
+}
+
+// The TI-to-offset checkpoints in the TPI hash stream index variable
+// length type records. Seek to the closest checkpoint below a requested TI.
+struct Types {
+    Stream data,hash;
+    U32 first,last,buckets=0;
+    std::size_t header,end,offsets=0,count=0,values=0;
+    explicit Types(const Msf &msf):data(msf.stream(2)) {
+        check(data.size>=56);
+        header=data.u32(4);
+        first=data.u32(8);
+        last=data.u32(12);
+        end=header+data.u32(16);
+        check(header>=56 && end<=data.size && first==0x1000 && last>first && last-first<=(end-header)/4);
+        if (data.u16(20)==0xffff) return;
+        hash=msf.stream(data.u16(20));
+        if (const auto length=data.u32(44)) {
+            offsets=data.u32(40);
+            count=length/8;
+            check(length%8==0 && offsets+length<=hash.size);
+        }
+        if (data.u32(24)==4 && data.u32(36)==(last-first)*4) {
+            values=data.u32(32);
+            check(values+data.u32(36)<=hash.size);
+            buckets=data.u32(28);
+        }
+    }
+    std::size_t seek(U32 id) const {
+        check(id>=first && id<last);
+        std::size_t lo=0,hi=count;
+        while (lo<hi) {
+            const auto mid=lo+(hi-lo)/2;
+            if (hash.u32(offsets+mid*8)<=id) lo=mid+1;
+            else hi=mid;
+        }
+        auto p=header;
+        U32 current=first;
+        if (lo) {
+            const auto index=offsets+(lo-1)*8;
+            current=hash.u32(index);
+            p+=hash.u32(index+4);
+        }
+        check(current>=first && current<=id && id-current<4096 && p<end);
+        for (;current<id;++current) p+=data.record_size(p,end);
+        return p;
+    }
+    Buffer record(U32 id) const {
+        const auto p=seek(id);
+        return data.copy(p,data.record_size(p,end));
+    }
+    Tag definition(U32 id) const {
+        auto decl=tag(record(id));
+        if (!decl.forward) return decl;
+        // C/C++ forward declarations have a different TI. Inspect a
+        // bounded neighborhood of the compact hash array, verifying both
+        // the name and the decorated identity before accepting a layout.
+        const U32 radius=buckets ? 4096 : 64;
+        const auto begin=id-std::min(id-first,radius),stop=std::min(last,id+radius+1);
+        const auto bucket=buckets ? name_hash(decl.name)%buckets : 0;
+        std::optional<Tag> found;
+        unsigned budget=128;
+        Bytes hashes;
+        for (auto i=begin;i<stop;++i) {
+            if (buckets) {
+                if (hashes.empty()) hashes=hash.window(values+(i-first)*4);
+                const auto key=dword(hashes,0);
+                hashes=hashes.subspan(4);
+                if (key!=bucket) continue;
+            }
+            if (i==id) continue;
+            if (!budget--) return decl;
+            const auto pos=seek(i);
+            if (data.u16(pos+2)!=decl.kind) continue;
+            auto candidate=tag(data.copy(pos,data.record_size(pos,end)));
+            if (candidate.forward || candidate.name!=decl.name || candidate.unique!=decl.unique) continue;
+            if (found && (found->list!=candidate.list || found->size!=candidate.size)) return decl;
+            found=std::move(candidate);
+        }
+        if (found) return std::move(*found);
+        return decl;
+    }
+};
+struct Type {
+    std::string name;
+    unsigned size=0;
+    U32 record=0,embedded=0;
+    unsigned bit_count=0,bit_position=0;
+};
+Type primitive(U32 id) {
+    switch (id) {
+    case 0x03: return {"void"};
+    case 0x30: return {"bool",1};
+    case 0x10: case 0x68: return {"i8",1};
+    case 0x20: case 0x69: return {"u8",1};
+    case 0x11: case 0x72: return {"i16",2};
+    case 0x21: case 0x73: return {"u16",2};
+    case 0x12: case 0x74: return {"i32",4};
+    case 0x22: case 0x75: return {"u32",4};
+    case 0x13: case 0x76: return {"i64",8};
+    case 0x23: case 0x77: return {"u64",8};
+    default: return {};
+    }
+}
+// A pointer to a procedure names one ordinary integer-register slot.
+// Its pointee's parameters and calling convention do not describe this call.
+Type resolve(const Types &types,U32 id,bool parameter=false) {
+    unsigned pointers=0;
+    bool reference=false;
+    for (unsigned depth=0;depth<24;++depth) {
+        if (id<0x1000) {
+            if (reference) return {};
+            if ((id&0xf00)==0x600) { // simple 64-bit pointer type
+                if (++pointers>8) return {};
+                id&=255;
+            }
+            auto value=primitive(id);
+            if (pointers) {
+                if (id==0x70) value.name="char";
+                if (id==0x71) value.name="wchar_t";
+                if (!value.name.empty()) return {value.name+std::string(pointers,'*'),8};
+            }
+            return value;
+        }
+        auto rec=types.record(id);
+        const auto kind=word(rec,2);
+        if (kind==Modifier || kind==Alias) {
+            id=dword(rec,4); // qualifiers do not change layout
+        } else if (kind==Pointer) {
+            const auto attrs=dword(rec,8);
+            if (reference || ((attrs>>13)&63)!=8) return {};
+            // A direct lvalue reference to a class/struct is one Win64
+            // address argument. Do not apply it to fields or results.
+            if ((attrs&255)==0x2c && parameter && !pointers) reference=true;
+            else if ((attrs&255)!=0x0c || ++pointers>8) return {};
+            id=dword(rec,4);
+        } else if (pointers && kind==ProcedureType && rec.size()>=16) {
+            return {"fn"+std::string(pointers,'*'),8};
+        } else if (!pointers && kind==BitField && rec.size()>=10) {
+            return {{},0,0,0,rec[8],rec[9]};
+        } else if (kind==Class || kind==Structure || kind==Union) {
+            if (reference && kind==Union) return {};
+            if (!pointers && !reference) return {{},0,0,id};
+            const auto info=tag(rec);
+            static constexpr View reserved[]{"fn","char","wchar_t","void","bool","u8","i8","u16","i16",
+                                             "u32","i32","u64","i64","bits8","bits16","bits32","bits64"};
+            if (!identifier(info.name) ||
+                std::find(std::begin(reserved),std::end(reserved),info.name)!=std::end(reserved)) return {};
+            if (reference) return {info.name+"&",8,id};
+            return {info.name+std::string(pointers,'*'),8,pointers==1 ? id : 0u};
+        } else return {};
+    }
+    return {};
+}
+
+struct Layout {
+    struct Field { U32 offset; Type type; std::string name; };
+    std::string name;
+    U32 size;
+    std::vector<Field> fields;
+    Layout(const Types &types,U32 id) {
+        auto layout=types.definition(id);
+        name=layout.name;
+        size=layout.size;
+        unsigned budget=1024;
+        members(types,layout,0,{},0,{},budget);
+    }
+    void members(const Types &types,const Tag &layout,U32 base,const std::string &prefix,
+                 unsigned depth,std::array<U32,4> enclosing,unsigned &member_budget) {
+        if (layout.kind==Union || layout.forward || !layout.list || depth>=enclosing.size()) return;
+        check(std::find(enclosing.begin(),enclosing.end(),layout.list)==enclosing.end());
+        enclosing[depth]=layout.list;
+        std::uint64_t last_bit=0;
+        U32 list=layout.list;
+        for (unsigned page=0;page<8 && list && member_budget;++page) {
+            const auto rec=types.record(list);
+            check(word(rec,2)==FieldList);
+            list=0;
+            for (std::size_t p=4;p<rec.size() && member_budget;) {
+                --member_budget;
+                const auto kind=word(rec,p);
+                if (kind==Index) {
+                    list=dword(rec,p+4);
+                    break;
+                }
+                auto name_pos=p+8;
+                if (kind==Member) {
+                    const auto field_type=resolve(types,dword(rec,p+4));
+                    const auto offset=numeric(rec,name_pos);
+                    const auto field=string_at(rec,name_pos);
+                    auto bytes=field_type.size;
+                    std::optional<Tag> child;
+                    if (field_type.embedded) {
+                        child=types.definition(field_type.embedded);
+                        if (!child->forward) bytes=child->size;
+                    }
+                    // Bit fields reserve only their own bits. A surrounding
+                    // byte or word read cannot be named after one of them.
+                    const auto bit=std::uint64_t(offset)*8+field_type.bit_position;
+                    const auto length=field_type.bit_count ? field_type.bit_count : std::uint64_t(bytes)*8;
+                    check(bit>=last_bit && bit+length<=std::uint64_t(layout.size)*8);
+                    // An anonymous union can appear as overlapping direct
+                    // members, even when one of their types is unsupported.
+                    last_bit=bit+std::max<std::uint64_t>(length,1);
+                    if (bytes && identifier(field) && prefix.size()+field.size()<=256) {
+                        auto path=prefix+std::string(field);
+                        if (child && child->kind==Union) {
+                            // A full or partial access can identify this
+                            // storage slot but cannot select an active variant.
+                            if (child->list && bytes<=(1u<<20) &&
+                                word(types.record(child->list),2)==FieldList)
+                                fields.push_back({base+offset,{"bits"+std::to_string(bytes*8),bytes},std::move(path)});
+                        } else if (child)
+                            members(types,*child,base+offset,path+".",depth+1,enclosing,member_budget);
+                        else
+                            fields.push_back({base+offset,field_type,std::move(path)});
+                    }
+                } else if (kind==OneMethod) {
+                    const auto property=(word(rec,p+2)>>2)&7;
+                    if (property==4 || property==6) name_pos+=4;
+                } else if (kind==BaseClass || kind==VFuncTab) {
+                    if (kind==BaseClass) numeric(rec,name_pos);
+                    p=(name_pos+3)&~std::size_t{3};
+                    continue;
+                } else if (kind!=StaticMember && kind!=Method && kind!=NestedType && kind!=NestedTypeEx) {
+                    return; // unknown field-list entries have no explicit length
+                }
+                p=(name_pos+string_at(rec,name_pos).size()+4)&~std::size_t{3};
+            }
+        }
+    }
+};
+
+// Functions in the same session frequently use the same record. Keep
+// pointer targets separate to bound memory even for cyclic type graphs.
+struct Layouts {
+    std::map<U32,Layout> entries;
+    std::size_t fields=0;
+    const Layout &get(const Types &types,U32 id) {
+        if (auto i=entries.find(id);i!=entries.end()) return i->second;
+        auto layout=Layout(types,id);
+        if (entries.size()>=128 || fields+layout.fields.size()>4096) {
+            entries.clear();
+            fields=0;
+        }
+        fields+=layout.fields.size();
+        return entries.emplace(id,std::move(layout)).first->second;
+    }
+};
+
+struct Reader {
+    const Types &types;
+    Layouts &layouts;
+    Function function{};
+    // Limit expansion to the signature's records and their pointer fields.
+    // Resolving one function must not walk the entire application type graph.
+    struct Request {U32 id; unsigned depth;};
+    std::vector<Request> pending;
+    std::map<std::string,U32> records;
+    Reader(const Types &t,Layouts &l):types(t),layouts(l) {}
+    void include(const Type &type,unsigned depth) {
+        if (!type.record || depth>=3 || pending.size()>=24) return;
+        auto [it,inserted]=records.emplace(type.name.substr(0,type.name.size()-1),type.record);
+        if (inserted) pending.push_back({type.record,depth});
+        else check(it->second==type.record);
+    }
+    void fields(Request request) {
+        const auto &layout=layouts.get(types,request.id);
+        for (const auto &field:layout.fields) {
+            if (function.members.size()>=1024) break;
+            function.members.push_back({layout.name,field.offset,{field.type.name,field.name},layout.size});
+            include(field.type,request.depth+1);
+        }
+    }
+    Function read(const Procedure &proc,U32 entry) {
+        const auto signature=types.record(proc.type);
+        check(signature.size()>=16 && word(signature,2)==ProcedureType && signature[8]==0);
+        const auto count=word(signature,10);
+        const auto args=types.record(dword(signature,12));
+        check(count<=64 && word(args,2)==Arguments && dword(args,4)==count);
+        std::vector<U32> ids;
+        for (unsigned i=0;i<count;++i) ids.push_back(dword(args,8+4*i));
+        const auto names=proc.parameters(ids);
+        check(names.size()==count);
+        const auto result=resolve(types,dword(signature,4));
+        check(result.size || result.name=="void");
+        function.entry=entry;
+        function.result={result.name,proc.name};
+        include(result,0);
+        for (unsigned i=0;i<count;++i) {
+            auto type=resolve(types,ids[i],true);
+            check(type.size!=0);
+            function.parameters.push_back({type.name,names[i]});
+            include(type,0);
+        }
+        for (std::size_t i=0;i<pending.size() && function.members.size()<1024;++i) fields(pending[i]);
+        return std::move(function);
+    }
+};
+} // namespace
+
+struct PdbTypes::State {
+    Msf msf;
+    Modules modules;
+    Types types;
+    Layouts layouts;
+    std::mutex mutex;
+    State(const Path &path,const Identity &id):msf(path,id),modules(msf,id.age),types(msf) {}
+};
+
+PdbTypes::PdbTypes(const Image &image,const std::filesystem::path &input) {
+    try {
+        if (!input.has_filename()) return;
+        const auto &text=input.native();
+        auto slash=[](auto c){return c=='/' || c=='\\';};
+        if (text.size()>=2 && slash(text[0]) && slash(text[1])) return;
+        const auto id=codeview(image);
+        if (!id) return;
+        auto local=input;
+        local.replace_extension(".pdb");
+        auto try_file=[&](const Path &path) {
+            if (path.empty() || path==input) return;
+            std::error_code ec;
+            if (!std::filesystem::is_regular_file(std::filesystem::symlink_status(path,ec))) return;
+            try { state=std::make_unique<State>(path,*id); }
+            catch (const InvalidPdb &) {}
+        };
+        try_file(local);
+        if (!state) {
+            auto other=sibling(input,id->path);
+            if (other!=local) try_file(other);
+        }
+    } catch (const InvalidPdb &) {
+    } catch (const std::filesystem::filesystem_error &) {
+    }
+}
+PdbTypes::~PdbTypes()=default;
+
+std::optional<DebugTypes::Function> PdbTypes::lookup(const Image &image,std::uint32_t entry) {
+    if (!state || image.at(entry,true).empty()) return {};
+    try {
+        for (unsigned i=0;i<image.pe.sections.size();++i) {
+            const auto &s=image.pe.sections[i];
+            const auto extent=s.vsize ? std::min(s.vsize,s.raw_size) : s.raw_size;
+            if (!(s.characteristics&0x20000000) || entry<s.rva || entry-s.rva>=extent) continue;
+            const auto proc=state->modules.find(state->msf,i+1,entry-s.rva);
+            std::lock_guard lock(state->mutex);
+            return Reader{state->types,state->layouts}.read(proc,entry);
+        }
+    } catch (const InvalidPdb &) {}
+    return {};
+}
+} // namespace dfa::native

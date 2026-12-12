@@ -1,0 +1,171 @@
+"""Proven access paths, call results and table expressions from x86-64 code."""
+import json
+import os
+from pathlib import Path
+import struct
+import subprocess
+import sys
+import tempfile
+
+from test_native_query import program, image
+from test_native_elf import image as elf
+from test_native_macho import image as macho
+
+
+def check(exe, root):
+    path=root/"billing.dll"
+    env=dict(os.environ,DFA_CACHE=str(root/"cache"))
+
+    def query(*args):
+        p=subprocess.run([exe,path,*args,"--json","--json-errors"],capture_output=True,env=env,timeout=30)
+        assert p.returncode==0,p
+        return json.loads(p.stdout)
+
+    def body(at=0x1000):
+        return "\n".join(row["text"] for row in query(f"--explain={at:x}","--native-limit=80")["lines"])
+
+    def fields(at=0x1000,*args):
+        return [r["text"] for r in query(f"--fields={at:x}",*args)["lines"]]
+
+    def pe(*bodies):
+        data,addresses=program([bytes.fromhex(x) for x in bodies])
+        path.write_bytes(data)
+        return addresses
+
+    pe("48 8b 41 20 48 8b 51 18 48 89 10 48 85 d2 74 08 48 8b 49 20 48 89 4a 20 c3")
+    accesses=fields()
+    assert accesses==["arg1+0x20 read64 ptr","arg1+0x18 read64 ptr",
+                      "*(arg1+0x20)+0x0 write64","*(arg1+0x18)+0x20 write64"],accesses
+    pages=[query("--fields=entry","--native-limit=2",f"--native-skip={s}") for s in (0,2)]
+    assert pages[0]["next_skip"]==2 and not pages[1]["limited"]
+    assert pages[0]["lines"]+pages[1]["lines"]==query("--fields=entry")["lines"]
+    commands=b"explain entry\nfields entry 2\nnext\nasm @1 1\nfields entry 20\n"
+    replies=list(map(json.loads,subprocess.check_output([exe,path,"--session-compact"],input=commands,env=env).splitlines()))
+    assert [x["text"] for x in replies[4]["lines"]]==accesses,replies
+    assert replies[3]["lines"][0]["rva"]==0x1008,replies
+
+    pe("48 8b 01 0f b7 40 04 c3")
+    labels=root/"layout.dfa"
+    labels.write_text("1000 u32 tier(Invoice* bill)\nInvoice+0 Customer* buyer\nCustomer+4 u16 grade\n")
+    assert fields(0x1000,"--project="+str(labels))==["bill->buyer +0x0 read64 ptr",
+                                                    "bill->buyer->grade +0x4 read16"]
+    labels.write_text("1000 u32 tier(Invoice& bill)\nInvoice+0 Customer* buyer\nCustomer+4 u16 grade\n")
+    project="--project="+str(labels)
+    assert fields(0x1000,project)==["bill.buyer +0x0 read64 ptr","bill.buyer->grade +0x4 read16"]
+    assert "return bill.buyer->grade" in str(query("--explain=tier",project))
+    # Cold code follows the common return in file order, but executes
+    # before it. The join needs both paths even when the jump goes backwards.
+    pe("85 d2 75 04 8b 41 08 c3 8b 41 10 eb f7")
+    assert fields()==["arg1+0x8 read32","arg1+0x10 read32"]
+    pe("85 d2 75 04 8b 41 08 c3 48 89 d1 eb f7")
+    assert not fields()
+    pe("85 d2 75 04 8b 41 08 c3 89 51 08 eb f7")
+    assert fields()==["arg1+0x8 read/write32 write@+1008"]
+    pe("0f b6 41 01 c3")
+    labels.write_text("1000 bool open(Invoice& bill)\nInvoice+1 bool active\n")
+    assert fields(0x1000,project)==["bill.active +0x1 read8"]
+    assert "bill.active" in str(query("--explain=open",project))
+    labels.write_text("1000 void update(Invoice* bill, u32 cents)\nInvoice+8 u32 paid\nInvoice+12 u32 state\n")
+    pe("85 d2 74 03 89 51 08 83 c2 01 89 51 0c c3")
+    mixed=query("--explain=update",project)["lines"][0]["text"]
+    assert "if (cents) bill->paid=cents" in mixed and "bill->state=edx" in mixed, mixed
+    assert "cents+=" not in mixed and "bill->state=cents" not in mixed, mixed
+    pe("89 d0 89 41 08 48 8b 42 08 c3")
+    assert fields(0x1000,project)==["bill->paid +0x8 write32"]
+    pe("48 85 c9 74 04 89 51 08 c3 c3")
+    assert "bill" in str(query("--decompile=update",project)["lines"])
+    labels.write_text("1000 u32 tier(Invoice* bill)\nInvoice+0 Customer* buyer\nCustomer+4 u16 grade\n")
+    pe("48 89 c8 48 83 c0 10 8b 40 04 c3")
+    assert fields()==["arg1+0x14 read32"]
+    pe("8b 01 0f b7 51 02 89 41 08 c3")
+    assert fields()==["arg1+0x0 read32 overlap","arg1+0x2 read16 overlap","arg1+0x8 write32"]
+    pe("01 51 10 8b 41 10 c3")
+    assert fields()==["arg1+0x10 read/write32"]
+    pe("48 89 4c 24 08 48 8b 44 24 08 8b 40 04 c3")
+    assert fields()==["arg1+0x4 read32"]
+    pe("55 48 89 e5 48 89 7d f8 48 89 4d f0 48 8b 45 f0 8b 40 10 5d c3")
+    assert fields()==["arg1+0x10 read32"]
+    pe("48 8b 41 10 48 89 51 10 c3")
+    assert fields()==["arg1+0x10 read/write64 write@+1004"]
+    pe("8b 44 91 08 c3")
+    assert fields()==["arg1[rdx*4]+0x8 read32"]
+    for code in ("48 85 d2 74 03 48 89 d1 8b 41 08 c3", # two possible bases
+                 "0f 1f 41 08 c3",                        # NOP with a memory encoding
+                 "0f 18 49 08 0f ae 79 10 c3",            # PREFETCHT0 / CLFLUSH
+                 "0f a3 51 08 c3",                        # signed BT index can select another word
+                 "b1 00 8b 41 08 c3",                      # partial overwrite
+                 "99 8b 42 08 c3",                         # CDQ destroys RDX
+                 "67 8b 41 08 c3",                         # 32-bit address wrap
+                 "48 89 4c 24 08 89 54 24 0a 48 8b 44 24 08 8b 40 04 c3", # partial slot overwrite
+                 "48 89 4c 24 08 48 83 ec 20 48 8b 44 24 08 8b 40 04 c3", # changed frame
+                 "64 8b 41 08 c3",                         # segment override
+                 "48 8d 41 08 c3"):                        # address only
+        pe(code)
+        assert not fields(),(code,fields())
+
+    # Two exits, with the same balanced ABI frame. Forced output and raw
+    # assembly retain the original stack operations and the original RVAs.
+    prefix="53 48 83 ec 20 "
+    restore="48 83 c4 20 5b c3"
+    two=prefix+"85 d2 74 09 8b 41 08 "+restore+" 8b 41 10 "+restore
+    pe(two)
+    compact=body()
+    assert "rsp" not in compact and "push" not in compact and "pop" not in compact,compact
+    assert compact.count("ret")==2 and "[rcx+8]" in compact and "[rcx+16]" in compact,compact
+    for option in ("--decompile=entry","--function-asm=entry"):
+        full=str(query(option,"--native-limit=80")["lines"])
+        assert "push" in full and full.count("pop")==2 and "rsp" in full,full
+    for case in (two.replace("74 09","74 07"),           # edge skips the restore
+                 two[:-5]+"5f c3",                      # wrong saved register
+                 prefix+"8b 44 24 10 "+restore,         # explicit stack use
+                 prefix+"9c 58 8b 41 10 "+restore,      # implicit stack use and flags
+                 prefix+"11 c0 89 01 "+restore,         # flags from the allocation
+                 prefix+"8b 41 08 48 83 c4 28 5b c3"): # different stack size
+        pe(case)
+        text=body()
+        assert "rsp" in text, (case,text)
+
+    # The callee preserves RCX and computes a 32-bit result. The caller
+    # reads the original pointer only after the call has completed.
+    sub="8b 41 08 0f af 41 0c 2b 41 10 c3"
+    wrapper="48 83 ec 28 e8 e7ffffff 8b 49 14 89 c2 29 c8 39 d1 ba 00 00 00 00 0f 43 c2 48 83 c4 28 c3"
+    _,at=pe(sub,wrapper)
+    text=body(at)
+    assert "v0 = sub_1000(arg1)" in text and "v1 = mem32[arg1 + 20]" in text,text
+    assert "return (v1 >= v0 ? 0 : u32(v0 - v1))" in text,text
+    assert fields(at)==["arg1+0x14 read32"]
+    labels.write_text("1000 u32 total(Invoice* bill)\n1010 u32 net(Invoice* bill)\nInvoice+20 u32 paid\n")
+    typed=query("--explain=net","--project="+str(labels))["lines"][0]["text"]
+    assert "v0 = total(bill)" in typed and "v1 = bill->paid" in typed,typed
+    for callee,caller in (
+        ("8b 41 08 31 c9 c3",wrapper),                     # clobbered pointer
+        ("8b 41 08 89 41 14 c3",wrapper),                  # callee writes through pointer
+        (sub,wrapper.replace("c4 28","c4 20")),            # unbalanced RSP
+        (sub,wrapper.replace("8b 49 14","8b 4c 24 28")),   # local stack read
+        ("8b 42 08 c3",wrapper),                           # unobserved first input
+    ):
+        _,address=pe(callee,caller)
+        assert "v0 = " not in body(address),(callee,caller,body(address))
+
+    # A table base formed with a RIP-relative LEA, followed by a masked
+    # index derived from a field. No static substitution of the table data.
+    data=image()
+    code=bytes.fromhex("48 8d 15 f90f0000 0f b7 41 14 83 e0 3f 0f b6 04 02 c3")
+    data[0x200:0x200+len(code)]=code
+    path.write_bytes(data)
+    table=body()
+    assert "image+0x2000" in table and "mem16[arg1 + 20]" in table and "& 63" in table and "mem8[" in table,table
+    struct.pack_into("<i",data,0x203,0x7fffffff)
+    path.write_bytes(data)
+    assert "return mem8[" not in body()
+
+    for data,offset,rva in ((elf(),0x220,0x1020),(macho(),0x320,0x320)):
+        data[offset:offset+4]=bytes.fromhex("8b 47 08 c3")
+        path.write_bytes(data)
+        assert fields(rva)==["arg1+0x8 read32"]
+
+
+if __name__=="__main__":
+    with tempfile.TemporaryDirectory() as tmp:
+        check(Path(sys.argv[1]).resolve(),Path(tmp))
+    print("[PASS] field evidence, typed dereferences, call results and static tables")

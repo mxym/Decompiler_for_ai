@@ -18,6 +18,23 @@ def check_explain_cases(exe, directory, program):
         "shift_by_cl": "89 02 01 d0 d3 e2 11 c8 c3",
         "read_flags": "89 02 01 d0 9c 59 c3",
         "call_flags": "89 02 01 d0 ff d1 c3",
+        "call_clear": "89 02 01 d0 e8 01000000 c3 53 48 83 ec 20 48 83 c4 20 5b c3",
+        "call_read": "89 02 01 d0 e8 01000000 c3 11 c0 c3",
+        "call_preserve": "89 02 01 d0 e8 03000000 11 c8 c3 89 d0 c3",
+        "call_partial": "89 02 01 d0 e8 03000000 11 c8 c3 ff c0 c3",
+        "call_partial_clear": "89 02 01 d0 e8 03000000 11 c8 c3 f8 c3",
+        "call_unknown": "89 02 01 d0 e8 01000000 c3 ff e1",
+        "load_branch": "44 8b 41 08 45 85 c0 74 03 89 51 04 c3",
+        "load_mask": "44 8b 41 08 41 f7 c0 04000000 74 03 89 51 04 c3",
+        "load_sign": "44 0f be 41 08 45 85 c0 78 03 89 51 04 c3",
+        "load_after": "44 8b 41 08 45 85 c0 74 03 89 51 04 44 89 c0 c3",
+        "load_alias": "44 8b 41 08 45 85 c0 74 04 44 88 41 04 c3",
+        "load_address": "44 8b 41 08 45 85 c0 74 04 41 89 50 04 c3",
+        "load_high": "8b 41 08 85 c0 74 03 88 61 04 31 c0 c3",
+        "load_implicit": "8b 4a 08 85 c9 74 02 d3 e0 c3",
+        "load_call": "44 8b 41 08 45 85 c0 74 02 ff d2 c3",
+        "load_alt": "75 04 44 8b 41 08 45 85 c0 74 03 89 51 04 c3",
+        "load_result": "8b 41 08 85 c0 74 03 89 51 04 c3",
         "unknown_exit": "89 02 01 d0 ff e1",
         "unused_flags": "89 02 85 c9 83 39 01 c3",
         "zero_extend": "89 02 89 d2 c3",
@@ -86,6 +103,68 @@ def check_explain_cases(exe, directory, program):
         "wide_correction": "48 63 c1 c1 f9 1f 48 69 c0 67 66 66 66 48 c1 f8 22 48 29 c8 c3",
         "no_correction": "48 63 c1 48 69 c0 67 66 66 66 48 c1 f8 22 c3",
         "leaf": "89 c8 83 c0 01 c3",
+        "subtotal": "8b 41 08 0f af 41 0c 2b 41 10 c3",
+        "tier": "48 8b 01 0f b7 40 04 c3",
+        "surcharge": "0f bf 41 12 c3",
+        "payment": "01 51 14 c7 41 18 03 00 00 00 c3",
+        "store_tier": "48 8b 01 66 89 50 04 c3",
+        "store_weight": "f3 0f 11 49 28 c3",
+        "store_props": "89 51 04 44 88 41 14 4c 89 49 20 c3",
+        "shared_ptr": "48 8b 51 18 0f b7 42 04 0f b6 52 07 01 d0 c3",
+        "optional_ptr": "31 c0 48 8b 51 18 48 85 d2 74 02 8b 02 c3",
+        "two_reads": "8b 41 08 03 41 08 c3",
+        "read_order": "44 8b 41 0c 8b 41 04 44 29 c0 c3",
+        "unused_read": "8b 41 08 8b 41 0c c3",
+        "locked_add": "f0 01 51 14 c3",
+        "store_segment": "65 89 51 04 c3",
+        "store_address32": "67 89 51 04 c3",
+        "store_reused_pointer": "48 8b 01 48 89 40 04 c3",
+        "framed_get": "55 48 89 e5 48 8b 01 0f b7 40 04 5d c3",
+        "framed_store": "55 48 8b ec 01 51 14 5d c3",
+        "entry_store": "f3 0f 1e fa 89 51 04 c3",
+        "framed_stack": "55 48 89 e5 8b 44 24 28 5d c3",
+        "framed_base": "55 48 89 e5 8b 45 28 5d c3",
+        "unbalanced": "55 48 89 e5 8b 41 04 5e c3",
+        "skip_restore": "55 48 89 e5 8b 41 04 85 d2 74 01 5d c3",
+        "band": "55 48 89 e5 8b 49 0c b8 01000000 83 f9 0a 72 0b 83 f9 14 b8 03000000 83 d8 00 5d c3",
+        "carry_wrap": "83 f9 01 b8 ffffffff 83 d0 00 c3",
+        "carry_changed": "83 f9 01 b8 04000000 83 c2 01 83 d8 00 c3",
+        "remainder": "b8 00000000 29 d1 0f 43 c1 c3",
+        "balance": "ba 00000000 8b 01 2b 41 04 0f 42 c2 c3",
+        "subtract_sign": "89 c8 29 d0 41 0f 48 c0 c3",
+        "subtract_less": "89 c8 29 d0 41 0f 4c c0 c3",
+        "borrow_mask": "39 d1 19 c0 83 e0 ef 83 c0 19 c3",
+        "borrow_low": "83 f9 64 19 c0 24 77 05 96000000 c3",
+        "borrow_high": "83 f9 64 19 c0 34 ff c3",
+        "borrow_wide": "39 d1 48 19 c0 48 83 e0 ef 48 83 c0 19 c3",
+        "borrow_narrow": "39 d1 19 c0 48 c1 e8 20 c3",
+        "borrow_compare": "31 c0 39 ca 0f 92 c0 39 d1 83 d8 00 c3",
+        "borrow_neg": "f7 d9 19 c0 83 e0 05 c3",
+        "borrow_unknown": "19 c0 83 e0 05 c3",
+        "borrow_other": "39 d1 19 d0 83 e0 05 c3",
+        "borrow_partial": "39 d1 19 c0 20 d4 c3",
+        "cmov_reads": "8b 41 10 85 d2 0f 45 41 0c c3",
+        "branch_reads": "8b 01 85 c0 74 0d 8b 41 04 85 c0 74 06 8b 41 08 83 e0 01 c3",
+        "branch_unconditional": "31 c0 85 d2 74 0a 8b 41 04 45 85 c0 74 02 31 c0 c3",
+        "checked_three": "48 85 c9 74 12 48 83 79 10 00 74 0b 48 83 79 08 00 74 04 8b 41 18 c3 31 c0 c3",
+        "checked_true": "48 85 c9 74 09 f6 41 08 03 75 03 31 c0 c3 b8 01000000 c3",
+        "checked_false": "48 85 c9 74 0c 80 79 04 02 75 06 b8 01000000 c3 31 c0 c3",
+        "checked_gt_one": "48 85 c9 74 0c 80 79 04 02 75 06 b8 03000000 c3 31 c0 c3",
+        "checked_unlike": "48 85 c9 74 0f 80 79 04 02 75 03 8b 01 c3 b8 02000000 c3 31 c0 c3",
+        "checked_mixed": "48 85 c9 74 15 85 d2 74 0b 80 79 04 02 0f 94 c0 0f b6 c0 c3 b8 01000000 c3 31 c0 c3",
+        "checked_bitwise": "48 85 c9 74 12 31 c0 80 39 00 0f 95 c0 80 79 04 00 0f 95 c2 20 d0 c3 31 c0 c3",
+        "checked_early_read": "8b 41 08 85 d2 74 0a 83 f8 05 0f 94 c0 0f b6 c0 c3 31 c0 c3",
+        "checked_flags_sub": "89 d0 83 e8 01 78 09 3b 51 04 73 04 8b 41 08 c3 31 c0 c3",
+        "checked_flags": "48 85 c9 74 0b f6 41 04 08 76 05 0f b6 41 08 c3 31 c0 c3",
+        "signed_index": "89 d0 48 98 8b 04 81 c3",
+        "signed_cwde": "66 89 c8 98 c3",
+        "signed_cbw": "88 c8 66 98 0f b7 c0 c3",
+        "short_cdqe": "66 89 c8 48 98 c3",
+        "short_cwde": "88 c8 98 c3",
+        "cdqe_flags": "89 c8 85 d2 48 98 49 0f 45 c0 c3",
+        "paired_cdq": "89 c8 99 c3",
+        "cmov_mask": "89 c8 83 e0 08 0f 45 c2 c3",
+        "cmov_byte": "89 d0 84 c9 0f 44 c1 c3",
     }
     bodies = {name: bytes.fromhex(text) for name, text in samples.items()}
     # Reach a modeled interrupt and span three rich-decoding windows.
@@ -118,8 +197,19 @@ def check_explain_cases(exe, directory, program):
     assert "goto L" in text["guard_side_entry"] and "\nmem32[rcx] = edx;" in text["guard_side_entry"]
     assert "flags = test32" in text["guard_live_flags"] and "adc eax, eax" in text["guard_live_flags"]
     assert "eax += edx;" in text["forward_jump"] and "goto L" not in text["forward_jump"]
-    for name in ("back_edge", "shift_by_cl", "read_flags", "call_flags", "unknown_exit"):
+    for name in ("back_edge", "shift_by_cl", "read_flags", "call_flags", "unknown_exit",
+                 "call_read", "call_preserve", "call_partial", "call_unknown"):
         assert "asm { add eax, edx }" in text[name], (name, text[name])
+    for name in ("call_clear", "call_partial_clear"):
+        assert "eax += edx;" in text[name], (name, text[name])
+    for name in ("load_branch","load_mask"):
+        assert "r8d" not in text[name] and text[name].count("mem32[rcx+8]")==1, (name,text[name])
+        assert forced[name]["lines"][0]["rva"]==addr[name]
+    assert "i8(mem8[rcx+8])" in text["load_sign"],text["load_sign"]
+    for name in ("load_after","load_alias","load_address","load_call","load_alt"):
+        assert "r8d = mem32[rcx+8]" in text[name],(name,text[name])
+    for name in ("load_implicit","load_high","load_result"):
+        assert " = mem32[" in text[name],(name,text[name])
     assert "test32" not in text["unused_flags"] and "mem32[rcx]" in text["unused_flags"]
     assert "rdx = u32(edx);" in text["zero_extend"]
     assert "2 NOPs, 4 bytes" in text["padding"] and "2 NOPs, 2 bytes" in text["padding"]
@@ -134,6 +224,88 @@ def check_explain_cases(exe, directory, program):
         assert "ud1" in content(item["answer"]) and "xor" not in content(item["answer"])
     assert "return u32" not in text["far_return"] and "asm { ret" in text["far_return"]
     assert "arg1" in text["leaf"]
+    # Accessors keep the exact width, pointer depth, and number of reads.
+    assert content(query(addr["subtotal"])) == "return u32(mem32[arg1 + 8] * mem32[arg1 + 12] - mem32[arg1 + 16])"
+    assert content(query(addr["surcharge"])) == "return u32(i16(mem16[arg1 + 18]))"
+    for name in ("tier", "framed_get"):
+        assert content(query(addr[name])) == "return mem16[mem64[arg1] + 4]"
+    assert text["shared_ptr"] == "v1 = mem64[arg1 + 24];\nreturn mem16[v1 + 4] + mem8[v1 + 7];"
+    assert text["optional_ptr"] == "v1 = mem64[arg1 + 24];\nreturn (v1 == 0 ? 0 : mem32[v1]);"
+    assert text["two_reads"].count("mem32[arg1 + 8]") == 2
+    assert text["read_order"] == "v1 = mem32[arg1 + 12];\nreturn u32(mem32[arg1 + 4] - v1);"
+    assert text["unused_read"].count("mem32[rcx+") == 2
+    assert "mem16[mem64[arg1] + 4] = u16(arg2);" in text["store_tier"]
+    assert "f32[arg1 + 40] = arg2;" in text["store_weight"]
+    assert text["store_props"] == ("mem32[arg1 + 4] = u32(arg2);\nmem8[arg1 + 20] = u8(arg3);\n"
+                                   "mem64[arg1 + 32] = arg4;\nret();")
+    assert text["framed_store"] == "mem32[arg1 + 20] += u32(arg2);\nret();"
+    assert text["entry_store"] == "mem32[arg1 + 4] = u32(arg2);\nret();"
+    assert forced["entry_store"]["lines"][0]["rva"] == addr["entry_store"] + 4
+    entry_asm, = session([f"function-asm {addr['entry_store']:x}"])
+    assert entry_asm["lines"][0] == {"rva": addr["entry_store"], "text": "endbr64"}
+    for name in ("locked_add", "store_segment", "store_address32", "store_reused_pointer",
+                 "framed_stack", "framed_base", "unbalanced", "skip_restore"):
+        assert "arg" not in text[name], (name, text[name])
+    # A single load dominates both unsigned comparisons. SBB uses the
+    # carry from CMP, including at equality, and ADC wraps modulo 2**32.
+    assert text["band"] == "v1 = mem32[arg1 + 12];\nreturn (v1 < 10 ? 1 : (v1 < 20 ? 2 : 3));"
+    assert "return (u32(arg1) < 1 ? 0 : 0xffffffff);" in text["carry_wrap"]
+    assert "sbb eax" in text["carry_changed"] and "return " not in text["carry_changed"]
+    assert content(query(addr["remainder"])) == "return (u32(arg1) >= u32(arg2) ? u32(arg1 - arg2) : 0)"
+    assert text["balance"] == "v1 = mem32[arg1];\nv2 = mem32[arg1 + 4];\nreturn (v1 < v2 ? 0 : u32(v1 - v2));"
+    # 0x80000000 - 1 sets OF but clears SF. CMOVS and CMOVL differ.
+    assert "i32(arg1 - arg2) < 0 ? u32(arg3)" in text["subtract_sign"]
+    assert "i32(arg1) < i32(arg2) ? u32(arg3)" in text["subtract_less"]
+    assert content(query(addr["borrow_mask"])) == "return (u32(arg1) < u32(arg2) ? 8 : 25)"
+    # AND/XOR on AL keep the upper 24 bits of EAX. The negative mask
+    # in the first case is 0xffffff77, whose sum with 150 wraps to 13.
+    assert "return (u32(arg1) < 100 ? 13 : 150);" in text["borrow_low"]
+    assert "return (u32(arg1) < 100 ? 0xffffff00 : 255);" in text["borrow_high"]
+    assert "return u64(u32(arg1) < u32(arg2) ? 8 : 25);" in text["borrow_wide"]
+    assert "u64((u32(arg1) < u32(arg2) ? 0xffffffff : 0)) >> 32" in text["borrow_narrow"]
+    assert "return u32((u32(arg2) < u32(arg1)) - (u32(arg1) < u32(arg2)));" in text["borrow_compare"]
+    assert "return (0 < u32(arg1) ? 5 : 0);" in text["borrow_neg"]
+    for name in ("borrow_unknown", "borrow_other", "borrow_partial"):
+        assert "return " not in text[name] and "sbb" in text[name], (name, text[name])
+    assert "return ((arg1 & 8) != 0 ? u32(arg2) : 0);" in text["cmov_mask"]
+    assert "return (u8(arg1) == 0 ? u32(arg1) : u32(arg2));" in text["cmov_byte"]
+    # CMOV reads both fields before selecting. In contrast a branch can
+    # skip a field read entirely, but never one before its own predicate.
+    assert text["cmov_reads"] == ("v1 = mem32[arg1 + 16];\nv2 = mem32[arg1 + 12];\n"
+                                  "return (u32(arg2) != 0 ? v2 : v1);")
+    assert text["branch_reads"] == ("v1 = mem32[arg1];\nreturn (v1 != 0 && mem32[arg1 + 4] != 0 "
+                                    "? mem32[arg1 + 8] & 1 : 0);")
+    assert "return " not in text["branch_unconditional"] and text["branch_unconditional"].count("[rcx+4]") == 1
+    assert ("arg1 != 0 && mem64[arg1 + 16] != 0 && mem64[arg1 + 8] != 0 "
+            "? mem32[arg1 + 24] : 0") in text["checked_three"]
+    assert "return arg1 == 0 || (mem8[arg1 + 8] & 3) != 0;" in text["checked_true"]
+    assert "return arg1 != 0 && mem8[arg1 + 4] == 2;" in text["checked_false"]
+    assert "return arg1 != 0 && (u32(arg2) == 0 || mem8[arg1 + 4] == 2);" in text["checked_mixed"]
+    # Different exits and non-boolean payloads must retain their values.
+    assert "return (arg1 != 0 && mem8[arg1 + 4] == 2 ? 3 : 0);" in text["checked_gt_one"]
+    assert "return (arg1 == 0 ? 0 : (mem8[arg1 + 4] != 2 ? 2 : mem32[arg1]));" in text["checked_unlike"]
+    assert "&& ((mem8[arg1] != 0) & (mem8[arg1 + 4] != 0));" in text["checked_bitwise"]
+    assert text["checked_early_read"] == "v1 = mem32[arg1 + 8];\nreturn u32(arg2) != 0 && v1 == 5;"
+    assert "i32(arg2 - 1) >= 0 && u32(arg2) < mem32[arg1 + 4]" in text["checked_flags_sub"]
+    assert "arg1 != 0 && (mem8[arg1 + 4] & 8) != 0 ? mem8[arg1 + 8] : 0" in text["checked_flags"]
+    # The accumulator extension uses the source width, leaves flags
+    # unchanged and cannot invent unknown register bits.
+    assert "return mem32[arg1 + u64(i32(arg2)) * 4];" in text["signed_index"]
+    assert "return u32(i16(arg1));" in text["signed_cwde"]
+    assert "return u16(i8(arg1));" in text["signed_cbw"]
+    assert "return (u32(arg2) != 0 ? arg3 : u64(i32(arg1)));" in text["cdqe_flags"]
+    for name in ("short_cdqe", "short_cwde", "paired_cdq"):
+        assert "return " not in text[name]
+    raw_index, = session([f"function-asm {addr['signed_index']:x}"])
+    assert "cdqe" in content(raw_index) and "arg" not in content(raw_index)
+    payment = addr["payment"]
+    a, b, c, raw, again, fragment = session([f"explain {payment:x} 1", "next", "next", f"function-asm {payment:x}",
+                                             f"explain {payment:x}", f"explain {payment:x} 12 0 {payment+3:x}"])
+    assert [row["lines"][0]["rva"] for row in (a, b, c)] == [payment, payment+3, payment+10]
+    assert [a["next_skip"], b["next_skip"], c["limited"]] == [1, 2, False]
+    assert content(again) == "\n".join(map(content, (a, b, c))) == "mem32[arg1 + 20] += u32(arg2)\nmem32[arg1 + 24] = 3\nret"
+    assert "add [rcx+0x14], edx" in content(raw) and "arg" not in content(raw)
+    assert "fragment" in fragment["scope"] and "arg" not in content(fragment)
     assert "return (i32(arg1) < i32(arg2));" in text["signed_less"]
     assert "return (i32(arg1) > 499);" in text["signed_limit"]
     assert "return (i8(arg1) > -128);" in text["signed_byte"]

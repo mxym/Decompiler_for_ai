@@ -75,7 +75,7 @@ inline void write_zip_list(const dfa::ZipDirectoryPage &page, bool json, bool ch
 
 inline bool site_rows(dfa::NativeMode mode) {
     using M=dfa::NativeMode;
-    return mode==M::References || mode==M::Calls || mode==M::Guards || mode==M::Handlers;
+    return mode==M::References || mode==M::Calls || mode==M::Guards || mode==M::Handlers || mode==M::Fields;
 }
 
 // Keep every indirect call site and its exact slot. Repeat the import name
@@ -253,7 +253,7 @@ inline std::string parse_session_row(std::string_view row, dfa::NativeRequest &r
     if (!n) return "expected a session command";
     static constexpr std::pair<std::string_view,M> modes[] = {
         {"asm",M::Assembly},{"linear-asm",M::LinearAssembly},{"bytes",M::Bytes},
-        {"function-asm",M::FunctionAssembly},{"xref",M::References},{"calls",M::Calls},{"decompile",M::Decompile},
+        {"function-asm",M::FunctionAssembly},{"xref",M::References},{"calls",M::Calls},{"fields",M::Fields},{"decompile",M::Decompile},
         {"explain",M::Explain},{"origin",M::Origin},{"branch",M::Branch},{"guards",M::Guards},{"handlers",M::Handlers}};
     auto it = std::find_if(std::begin(modes),std::end(modes),[&](auto item){return item.first == fields[0];});
     if (it == std::end(modes)) {

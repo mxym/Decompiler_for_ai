@@ -23,13 +23,14 @@ struct OriginAssumptions {
     void merge(const OriginAssumptions &other) {
         callee_save|=other.callee_save; call_frame|=other.call_frame; unwind_frame|=other.unwind_frame;
     }
-    void note(NativeAnswer &out) const {
+    void note(NativeAnswer &out,const Image &image) const {
         auto append=[&](std::string_view tag) {if (out.scope.find(tag)==out.scope.npos) out.scope+=tag;};
-        if (callee_save) append("; assumes Win64 callee-save");
-        if (call_frame) append("; assumes Win64 call frame");
+        if (callee_save) append(image.sysv_abi() ? "; assumes SysV callee-save" : "; assumes Win64 callee-save");
+        if (call_frame) append(image.sysv_abi() ? "; assumes SysV call frame" : "; assumes Win64 call frame");
         if (unwind_frame) append("; assumes PE unwind frame");
     }
 };
+struct ReturnPaths;
 struct OriginScan {
     struct StackInput {
         std::int64_t offset;
@@ -57,6 +58,8 @@ struct OriginScan {
     bool expand_select = true;
     bool expand_operands = true;
     bool join_call_inputs = true;
+    bool expand_returns = false;
+    ReturnPaths *return_path = nullptr;
     bool callee_entry=false, expand_comparison=true, partial_comparison=false;
     bool needs_stack_path = false;
     bool needs_operand_paths = false;

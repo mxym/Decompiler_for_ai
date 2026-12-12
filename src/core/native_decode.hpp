@@ -11,6 +11,19 @@ extern "C" {
 
 namespace dfa::native {
 struct Image;
+// Some memory-shaped operands encode padding or a cache-line hint. They
+// cannot establish a data load, a store, or the size of a record member.
+inline bool address_hint(const ZydisDecodedInstruction &ins) {
+    return ins.mnemonic==ZYDIS_MNEMONIC_NOP || ins.meta.category==ZYDIS_CATEGORY_PREFETCH ||
+           ins.meta.category==ZYDIS_CATEGORY_PREFETCHWT1 || ins.mnemonic==ZYDIS_MNEMONIC_CLDEMOTE ||
+           ins.mnemonic==ZYDIS_MNEMONIC_CLFLUSH || ins.mnemonic==ZYDIS_MNEMONIC_CLFLUSHOPT ||
+           ins.mnemonic==ZYDIS_MNEMONIC_CLWB || ins.mnemonic==ZYDIS_MNEMONIC_INVLPG;
+}
+inline bool bit_string_index(const ZydisDecodedInstruction &ins,const ZydisDecodedOperand *ops) {
+    return (ins.mnemonic==ZYDIS_MNEMONIC_BT || ins.mnemonic==ZYDIS_MNEMONIC_BTS ||
+            ins.mnemonic==ZYDIS_MNEMONIC_BTR || ins.mnemonic==ZYDIS_MNEMONIC_BTC) &&
+           ins.operand_count_visible==2 && ops[1].type==ZYDIS_OPERAND_TYPE_REGISTER;
+}
 bool direct_call_preserves(const Image &image,std::uint32_t ip,const ZydisDecodedInstruction &call,ZydisRegister reg);
 struct AccumulatorExtension {
     ZydisRegister source = ZYDIS_REGISTER_NONE, destination = ZYDIS_REGISTER_NONE;
@@ -77,10 +90,11 @@ inline bool terminal_instruction(const ZydisDecodedInstruction &ins,std::uint16_
            ins.mnemonic==ZYDIS_MNEMONIC_INT3 || ins.mnemonic==ZYDIS_MNEMONIC_HLT ||
            undefined_opcode(ins.mnemonic) || windows_fastfail(ins,subsystem);
 }
-inline bool win64_nonvolatile_gpr(ZydisRegister r) {
-    return r==ZYDIS_REGISTER_RBX || r==ZYDIS_REGISTER_RBP || r==ZYDIS_REGISTER_RSI || r==ZYDIS_REGISTER_RDI ||
-           (r>=ZYDIS_REGISTER_R12 && r<=ZYDIS_REGISTER_R15);
+inline bool nonvolatile_gpr(ZydisRegister r,bool sysv) {
+    return r==ZYDIS_REGISTER_RBX || r==ZYDIS_REGISTER_RBP || (r>=ZYDIS_REGISTER_R12 && r<=ZYDIS_REGISTER_R15) ||
+           (!sysv && (r==ZYDIS_REGISTER_RSI || r==ZYDIS_REGISTER_RDI));
 }
+inline bool win64_nonvolatile_gpr(ZydisRegister r) { return nonvolatile_gpr(r,false); }
 
 // ZF and SF describe the scalar destination for these operations. A shift
 // with a zero effective count preserves the old flags.

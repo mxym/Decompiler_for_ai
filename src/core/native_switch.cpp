@@ -108,7 +108,7 @@ std::optional<Instruction> entry_base(const Image &image, std::uint32_t start, s
             const auto target=ins.raw.imm[0].is_relative && dest>=0 && dest<image.pe.image_size ?
                 std::optional{static_cast<std::uint32_t>(dest)} : std::nullopt;
             if (exits.stops(ip,target)) return {};
-            if (!win64_nonvolatile_gpr(base)) definition.reset();
+            if (!nonvolatile_gpr(base,image.sysv_abi())) definition.reset();
         } else if (cat==ZYDIS_CATEGORY_UNCOND_BR || cat==ZYDIS_CATEGORY_RET || cat==ZYDIS_CATEGORY_SYSRET ||
                    cat==ZYDIS_CATEGORY_INTERRUPT || cat==ZYDIS_CATEGORY_SYSTEM || cat==ZYDIS_CATEGORY_SYSCALL ||
                    ins.mnemonic==ZYDIS_MNEMONIC_HLT || undefined_opcode(ins.mnemonic)) return {};

@@ -68,6 +68,61 @@ def check_call_sources(path, query, session):
     answer=query(f"--origin={call+5:x},al")
     assert [r["rva"] for r in answer["lines"]]==[call,leaf+3,leaf] and "flags: cmp" in str(answer),answer
 
+    # The caller passes order->buyer. A short lookup returns buyer->points
+    # or zero, and leaves the order pointer in a volatile register.
+    points="31 c0 48 85 c9 74 03 8b 41 08 c3"
+    call,leaf=install(bytes.fromhex("48 83 ec 28 48 89 ca 48 8b 49 10"),points,
+                      bytes.fromhex("83 f8 0e b8 00 00 00 00 7e 03 8b 42 04 48 83 c4 28 c3"))
+    value,branch,guard,order=session(f"origin {call+5:x},eax\nbranch @2\nguards {call+15:x}\norigin {call+15:x},rdx\n")
+    assert [r["rva"] for r in value["lines"]]==[call,leaf+5,leaf+7,call-4,leaf],value
+    assert "conditional return candidates" in value["scope"] and "fall-through: mov eax, [rcx+0x08]" in str(value)
+    assert "taken: xor eax, eax" in str(value) and "[rcx+0x10] ; base: entry rcx (Win64 arg1)" in str(value)
+    assert [r["rva"] for r in branch["lines"]]==[leaf+5,leaf+2] and "Win64 arg1" in str(order)
+    assert f"eax after +0x{call:x} call +0x{leaf:x}" in str(guard),guard
+    pages=session(f"origin {call+5:x},eax 2\nnext\nnext\n")
+    assert [row for page in pages for row in page["lines"]]==value["lines"] and not pages[-1]["limited"]
+
+    # Two prices share the caller's pointer chain. Identical instructions
+    # at distinct addresses are separate hops. Each price links back to
+    # the same visible definition, even when the second is on another page.
+    chain=bytes.fromhex("48 8b 41 08 48 8b 40 08 48 8b 40 08 48 8b 48 08")
+    call,leaf=install(chain,"85 d2 74 04 8b 41 0c c3 8b 41 08 c3")
+    project=path.with_suffix(".dfa")
+    project.write_text("100c pricing ; rate table\n",encoding="utf-8")
+    whole,first,last,raw=session(f"origin {call+5:x},eax\norigin {call+5:x},eax 7\nnext\nasm @1 1\n",
+                                 "--project="+str(project))
+    assert [r["rva"] for r in whole["lines"]]==[call,leaf+2,leaf+4,0x100c,0x1008,0x1004,0x1000,leaf+8],whole
+    assert first["lines"]+last["lines"]==whole["lines"] and str(whole["lines"]).count("rate table")==1
+    assert all("base from +0x100c" in str(page["lines"]) for page in (first,last)) and raw["lines"][0]["rva"]==leaf+8
+    # A common parent alone is not enough to merge distinct sources.
+    call,_=install(bytes.fromhex("48 8b 41 08 48 8b 48 08 48 8b 50 10"),"45 85 c0 74 04 8b 41 08 c3 8b 42 0c c3")
+    value=query(f"--origin={call+5:x},eax")
+    assert "base from" not in str(value) and [r["rva"] for r in value["lines"]].count(0x1000)==2,value
+
+    # Four alternatives, two different fields and a fallback price copied
+    # through EDX. The comparison uses EDX after EAX has been cleared.
+    discount=("48 85 c9 74 1b 8b 41 04 85 c0 74 08 89 d0 83 79 08 31 7f 04 c3 "
+              "cc cc cc 8b 41 0c c3 cc cc cc cc 31 c0 c3")
+    call,leaf=install(bytes.fromhex("8b 51 08 48 8b 49 10"),discount,bytes.fromhex("89 c2 31 c0 83 fa 0a 7e 02 ff c0 c3"))
+    value,guard=session(f"origin {call+9:x},edx\nguards {call+14:x}\n")
+    assert {r["rva"] for r in value["lines"] if r["text"].startswith("return if ")}=={leaf+5,leaf+12,leaf+24,leaf+32}
+    assert {call-7,call-4}<={r["rva"] for r in value["lines"]} and "cmp dword ptr [rcx+0x08]" in str(value)
+    assert f"+0x{call+5:x} mov edx, eax ; eax after +0x{call:x} call +0x{leaf:x}" in str(guard),guard
+    call,_=install(b"",points,bytes.fromhex("b8 01 00 00 00 85 c0 74 01 90 c3"))
+    assert " after " not in str(query(f"--guards={call+14:x}"))
+    call,_=install(bytes.fromhex("48 89 ca"),"31 c0 85 c9 74 02 31 d2 c3")
+    assert "volatile register" in query(f"--origin={call+5:x},rdx")["scope"]
+    call,_=install(frame+bytes.fromhex("4c 89 44 24 20"),"85 c9 74 06 48 8b 44 24 28 c3 31 c0 c3")
+    assert "entry r8 (Win64 arg3)" in str(query(f"--origin={call+5:x},rax"))
+    # No conclusions from one known path when the other is undefined, has
+    # a store, loops, crosses an instruction, or exceeds the path budget.
+    for code in ("85 c9 74 02 89 d0 c3","85 c9 74 03 89 d0 c3 89 11 31 c0 c3",
+                 "31 c0 85 c9 74 fc c3","31 c0 85 c9 74 01 b8 31 c0 c3 00 c3",
+                 "31 c0 "+"85 c9 74 02 89 d0 "*3+"c3","84 c9 74 03 88 d0 c3 b0 07 c3"):
+        call,_=install(b"",code)
+        value=query(f"--origin={call+5:x},eax")
+        assert "callee result unresolved" in value["scope"] and len(value["lines"])==1,value
+
     # The entry is beyond the instruction history. Only a matching fixed
     # unwind allocation and an intact RSP can establish the caller's frame.
     allocation=bytes.fromhex("01 04 01 00 04 62 00 00")
@@ -87,6 +142,60 @@ def check_call_sources(path, query, session):
                    unwind=bytes.fromhex("01 0a 03 00 0a 68 02 00 04 62 00 00"))
     answer=query(f"--origin={call+5:x},rax")
     assert "callee: mov rax, rcx" in str(answer) and "assumes PE unwind frame" in answer["scope"],answer
+
+
+def check_billing_sources(path, query, session):
+    # The outer minimum selects a clamped subtotal. The clamping function
+    # uses its own stack and another conditional move.
+    def install(prefix, suffix, helper, restore="48 83 c4 28 c3"):
+        before = bytes.fromhex(prefix)
+        call = b"\xe8" + bytes(4)
+        data, rv = program([before + call + bytes.fromhex(suffix),
+                            bytes.fromhex("48 83 ec 28") + call + bytes.fromhex(restore), bytes.fromhex(helper)])
+        first = rv[0] + len(before)
+        for ip, target in ((first, rv[1]), (rv[1]+4, rv[2])):
+            struct.pack_into("<i", data, 0x201+ip-0x1000, target-ip-5)
+        path.write_bytes(data)
+        return first+5, rv[1], rv[2]
+
+    load = "8b 54 24 2c 48 8b 4c 24 20 39 d0 0f 47 c2 89 c2 c3"
+    clamp = "8b 49 14 89 c2 29 c8 39 d1 ba 00 00 00 00 0f 43 c2 48 83 c4 28 c3"
+    after, middle, inner = install("48 83 ec 38 48 89 4c 24 20 89 54 24 2c", load,
+                                   "8b 41 08 0f af 41 0c 2b 41 10 c3", clamp)
+    pointer, amount = session(f"origin {after+16:x},rcx\norigin {after+16:x},edx 40\n")
+    assert "stack store:" in str(pointer) and "entry rcx (Win64 arg1)" in str(pointer), pointer
+    assert {middle+23, inner, inner+3, inner+7} <= {r["rva"] for r in amount["lines"]}, amount
+    assert "entry edx (Win64 arg2)" in str(amount) and "unresolved" not in amount["scope"], amount
+    assert f"edx at compare: +0x{middle+12:x} mov edx, eax" in str(amount) and "if true: mov edx, 0x00" in str(amount)
+    # A partial definition before CMP cannot stand for the whole register.
+    body = bytes.fromhex("89 ca b2 05 39 d1 ba 00 00 00 00 0f 43 c2 c3")
+    data, _ = program([body])
+    path.write_bytes(data)
+    assert "edx at compare" not in str(query("--origin=100e,eax"))
+
+    for slot, helper, known in (("20", "48 83 ec 18 48 89 54 24 10 48 83 c4 18 c3", True),
+                                ("20", "48 89 54 24 58 c3", False), ("20", "48 89 11 c3", False),
+                                ("20", "48 83 ec 08 c3", False), ("c8", "c3", False)):
+        # The nested return address alone overwrites [rsp-0x38].
+        after, _, _ = install("48 83 ec 38 48 89 4c 24 "+slot, "48 8b 44 24 "+slot+" c3", helper)
+        result = query(f"--origin={after+5:x},rax")
+        assert ("Win64 arg1" in str(result)) == known, result
+
+    # The guard's base can be overwritten after CMP, or partially replaced
+    # before it. Only whole-register definitions before the use qualify.
+    for before, after, known in (("", "48 89 d0", True), ("b0 01", "", False), ("", "", True)):
+        body = bytes.fromhex("48 8b 01 48 8b 40 08 "+before+" 66 83 78 06 00 "+after+" 74 01 c3 c3")
+        data, _ = program([body])
+        path.write_bytes(data)
+        guard = query(f"--guards={0x1000+len(body)-2:x}")
+        assert ("+0x1003 mov rax, [rax+0x08]" in str(guard)) == known, guard
+        assert ("+0x1000 mov rax, [rcx]" in str(guard)) == known and "mov rax, rdx" not in str(guard)
+    for patch in ("", "b2 01", "31 d2"):
+        body = bytes.fromhex("0f b6 51 04 "+patch+" 85 d2 74 01 90 c3")
+        data, _ = program([body])
+        path.write_bytes(data)
+        guard = query(f"--guards={0x1000+len(body)-2:x}")
+        assert ("+0x1000 movzx edx," in str(guard)) == (not patch), guard
 
 
 def check_wrappers_and_comparisons(path, query, session):
@@ -1093,6 +1202,7 @@ def check(exe, root):
 
     check_xmm(path,query,session)
     check_call_sources(path,query,session)
+    check_billing_sources(path,query,session)
     check_wrappers_and_comparisons(path,query,session)
     check_float_returns(path,query,session)
 

@@ -38,17 +38,29 @@ add_library(dfa_core STATIC
     src/core/container_ingress.cpp
     src/core/mapped_file.cpp
     src/core/native_cache.cpp
+    src/core/native_call.cpp
+    src/core/native_frame.cpp
     src/core/native_decompile.cpp
+    src/core/native_debug.cpp
+    src/core/native_elf.cpp
+    src/core/native_symbols.cpp
+    src/core/native_unwind.cpp
     src/core/native_data.cpp
     src/core/native_function.cpp
     src/core/native_function_transfers.cpp
     src/core/native_import.cpp
+    src/core/native_layout.cpp
     src/core/native_leaf.cpp
     src/core/native_local.cpp
+    src/core/native_macho.cpp
     src/core/native_member.cpp
     src/core/native_noreturn.cpp
+    src/core/native_pdb.cpp
+    src/core/native_project.cpp
     src/core/native_query.cpp
     src/core/native_refs.cpp
+    src/core/native_stride.cpp
+    src/core/native_use.cpp
     src/core/native_string_refs.cpp
     src/core/native_switch.cpp
     src/core/native_switch_bounds.cpp
@@ -131,7 +143,7 @@ if(BUILD_TESTING AND CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
     endif()
     find_package(Python3 3.10 QUIET COMPONENTS Interpreter)
     if(Python3_Interpreter_FOUND)
-        foreach(suite native_query evidence_views search_ranges zip_list standalone)
+        foreach(suite native_query evidence_views search_ranges zip_list standalone native_elf native_macho native_project native_debug native_fields native_pdb native_stride)
             add_test(NAME ${suite} COMMAND "${Python3_EXECUTABLE}" -B -X utf8
                      "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_${suite}.py" $<TARGET_FILE:dfa>)
         endforeach()

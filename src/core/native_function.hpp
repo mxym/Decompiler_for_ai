@@ -8,8 +8,10 @@ extern "C" {
 #include "Zydis.h"
 }
 #include <map>
+#include <array>
 #include <list>
 #include <memory_resource>
+#include <tuple>
 
 namespace dfa::native {
 using TransferNotes=std::map<std::uint32_t,std::string>;
@@ -20,6 +22,10 @@ inline void append_transfer(const TransferNotes &notes,std::uint32_t ip,std::str
 bool function_transfer_notes(const Image &image,FunctionRegions &regions,std::span<const FlowInstruction> ops,
                              const std::map<std::uint32_t,SwitchTable> &switches,JumpEdges &jumps,
                              TransferNotes &notes,std::vector<std::uint32_t> &destinations);
+struct OperandNames {
+    std::string field;
+    std::array<std::string,2> inputs;
+};
 struct FunctionOp {
     // Zydis initializes the instruction and every decoded visible operand.
     // Avoid zeroing all unused operand slots on each map insertion.
@@ -29,6 +35,7 @@ struct FunctionOp {
     std::optional<std::uint32_t> direct;
     ZyanU32 live_flags_after = 0;
     FunctionOp *destination = nullptr;
+    const OperandNames *names = nullptr;
     std::uint32_t incoming = 0;
     std::uint16_t flags_index = 0;
     std::uint8_t comparisons = 0;
@@ -45,6 +52,13 @@ struct FunctionOp {
 struct FunctionCode {
     explicit FunctionCode(std::pmr::memory_resource *storage) : ops(storage) {}
     std::pmr::map<std::uint32_t, FunctionOp> ops;
+    std::map<std::uint32_t,OperandNames> operand_names;
+    // The expression evaluator loses individual load addresses. It may use
+    // a cast only if every access to this argument/offset/width agreed.
+    std::map<std::tuple<unsigned,std::uint32_t,unsigned>,std::string> field_casts;
+    std::unique_ptr<Project> automatic_types;
+    std::optional<std::vector<NativeLine>> observations;
+    bool types_checked = false;
     std::map<std::uint32_t, SwitchTable> switches;
     TransferNotes transfers;
     JumpEdges jumps;
@@ -65,12 +79,15 @@ std::optional<std::string> register_extremum(ZydisMnemonic branch,unsigned bits,
                                              const std::string &yes,const std::string &no);
 std::optional<std::string> comparison_condition(ZydisMnemonic operation, ZydisMnemonic branch, unsigned bits,
                                                 std::string left, std::string right);
-std::optional<std::string> leaf_return(const FunctionCode &code, std::uint32_t entry);
+std::optional<std::string> leaf_return(const FunctionCode &code, std::uint32_t entry, bool sysv,
+                                       std::vector<NativeLine> &fields,const Image *image=nullptr,
+                                       unsigned declared_width=0);
+std::vector<NativeLine> field_stores(const FunctionCode &code,std::uint32_t entry,bool sysv);
 struct FloatResult { unsigned bits=0; bool file_constants=false; };
 std::optional<std::string> float_leaf(const Image &image, const FunctionCode &code, std::uint32_t entry,
                                       FloatResult &result);
 // Rows refer to decoded instructions owned by this function's arena.
-enum class BodyRowKind : std::uint8_t { Text, Statement, Assembly, ShortAssembly, Update, PointerLoad, Copy, Stack, Condition, Select, SwitchPage };
+enum class BodyRowKind : std::uint8_t { Text, Statement, Assembly, ShortAssembly, Update, PointerLoad, Copy, Stack, Condition, LoadedCondition, Select, SwitchPage };
 struct BodyRow {
     std::uint32_t rva;
     BodyRowKind kind;
@@ -83,13 +100,14 @@ struct BodyRow {
 };
 struct FunctionBody {
     std::vector<BodyRow> rows;
-    // Populated only when a compact row represents multiple explicit rows.
+    // Indirection for compact groups and elided frame bookkeeping.
     std::vector<std::size_t> compact_rows;
     std::size_t assembly_anchor_cost = 0;
     bool inline_assembly = false;
     bool has_short_assembly = false;
     std::optional<bool> prefer_assembly;
 };
+void compact_frame(const Image &image,const FunctionCode &code,FunctionBody &body);
 
 // One entry in the per-session cache, bounded by the discovery instruction budget.
 struct RecentFunction {
@@ -99,7 +117,9 @@ struct RecentFunction {
     std::uint32_t entry = 0;
     std::optional<FlowRange> verified_owner;
     std::optional<std::string> leaf;
+    std::vector<NativeLine> fields;
     FloatResult float_result;
+    unsigned narrow_result=0;
     bool checked_leaf = false;
     std::optional<FunctionBody> body;
     void reset(std::uint32_t start) {
@@ -112,7 +132,9 @@ struct RecentFunction {
         verified_owner.reset();
         checked_leaf = false;
         float_result = {};
+        narrow_result=0;
         leaf.reset();
+        fields.clear();
     }
 };
 std::vector<NativeLine> switch_outline(const std::map<std::uint32_t,SwitchTable> &tables,bool wide_only,

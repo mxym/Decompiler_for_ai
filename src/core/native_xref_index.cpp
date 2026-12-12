@@ -27,14 +27,17 @@ void describe(NativeAnswer &result, const Stats &s, Detail detail) {
     result.scope = "reachable code only";
     if (detail==Detail::Full)
         result.scope += "; " + std::to_string(s.instructions) + " instructions; " + std::to_string(s.edges) + " refs";
-    if (detail==Detail::Full || s.rows<s.table_rows)
+    const bool symbols=s.issues & SymbolRootsOnly;
+    if (!symbols && (detail==Detail::Full || s.rows<s.table_rows))
         result.scope += "; .pdata rows " + std::to_string(s.rows) + "/" + std::to_string(s.table_rows);
     if (detail==Detail::Full) {
-        if (s.exports) result.scope += "; exports=" + std::to_string(s.exports);
+        if (s.exports) result.scope += (symbols ? "; function roots=" : "; exports=") + std::to_string(s.exports);
         if (s.tls) result.scope += "; TLS callbacks=" + std::to_string(s.tls);
         if (s.guard) result.scope += "; CFG targets=" + std::to_string(s.guard);
     }
-    if (!s.table_rows) result.scope += "; no .pdata roots";
+    if (symbols) {
+        if (!s.exports) result.scope += "; no function symbols";
+    } else if (!s.table_rows) result.scope += "; no .pdata roots";
     if (s.unresolved_calls) result.scope += "; unresolved calls=" + std::to_string(s.unresolved_calls);
     if (s.unresolved_jumps) result.scope += "; unresolved jumps=" + std::to_string(s.unresolved_jumps);
     if (s.stops) result.scope += "; decode stops=" + std::to_string(s.stops);
