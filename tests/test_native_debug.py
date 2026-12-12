@@ -793,7 +793,7 @@ def indexed_frame(data, length, rules):
     return data
 
 
-def mixed_record(issue=None, win=False):
+def mixed_record(issue=None, win=False, sysv_body=None):
     # (double, Order*, float, unsigned) occupies XMM0, RDI, XMM1, RSI.
     # The integer return intentionally reads only the two GPR inputs.
     abbrev = bytearray()
@@ -836,7 +836,7 @@ def mixed_record(issue=None, win=False):
     if sysv_stack:
         reference = len(info)
         info += b"\x0a" + u32(record)
-        body = bytes.fromhex("8b 44 24 08 89 47 04 c3")
+        body = bytes.fromhex(sysv_body or "8b 44 24 08 89 47 04 c3")
     stack_leaf = issue in ("stack_leaf", "stack_width")
     if win:
         body = bytes.fromhex("f2 0f 58 42 08 c3" if leaf else "8b 42 04 44 01 c8 c3")
@@ -1521,6 +1521,34 @@ def check(exe, root):
     for kind in ("piece", "duplicate", "lane", "rsp", "missing", "extent", "cfa"):
         answer = query(mixed_record("sysv_"+kind))
         assert "xmm2" not in answer["scope"] and "order->price" not in str(answer["lines"]), answer
+
+    # An integer leaf can retain the name of an intact SysV stack slot.
+    # Preserve repeated reads, width mismatches and the user's declaration.
+    def stack_leaf(body, issue="sysv_ok"):
+        return mixed_record(issue, sysv_body=body)
+
+    added = "8b 44 24 08 03 47 04 c3"
+    for body, expected in (
+        (added, "tip + order->price"),
+        ("f3 0f 1e fa "+added, "tip + order->price"),
+        ("8b 44 24 08 03 44 24 08 c3", "tip + tip"),
+        ("48 8b 44 24 10 8b 40 04 c3", "return invoice.price"),
+        ("8b 44 24 0c 03 47 04 c3", "mem32[rsp + 12]"),
+        ("8b 44 24 10 03 47 04 c3", "mem32[rsp + 16]"),
+        ("8b 44 24 18 03 47 04 c3", "mem32[rsp + 24]"),
+        ("0f b6 44 24 08 03 47 04 c3", "mem8[rsp + 8]"),
+    ):
+        answer = query(stack_leaf(body))
+        assert expected in str(answer["lines"]), answer
+    answer = query(stack_leaf(added, "sysv_missing"))
+    assert "mem32[rsp + 8]" in str(answer["lines"]) and "tip" not in str(answer["lines"]), answer
+    answer = query(stack_leaf("48 83 ec 08 8b 44 24 08 48 83 c4 08 c3"))
+    assert "tip" not in str(answer["lines"]), answer
+    user = root / "stack.dfa"
+    user.write_text("1020 u32 bill(Order* item, u32 a, u32 b, u32 c, u32 d, u32 e, u32 charge)\n"
+                    "Order+4 u32 amount\n")
+    answer = query(stack_leaf(added), "--explain=1020", "--project="+str(user))
+    assert "charge + item->amount" in str(answer["lines"]) and "DWARF" not in answer["scope"], answer
 
     # Win64's fifth argument at CFA+32 starts 40 bytes above entry RSP.
     for kind in ("int", "float", "loc", "leaf", "width"):

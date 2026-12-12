@@ -492,6 +492,17 @@ struct CallFlags {
             case ZYDIS_MNEMONIC_MOV: case ZYDIS_MNEMONIC_LEA: case ZYDIS_MNEMONIC_MOVSX:
             case ZYDIS_MNEMONIC_MOVSXD: case ZYDIS_MNEMONIC_MOVZX:
                 break;
+            // Look past flag-neutral data operations. Requiring explicit
+            // operands excludes the string instruction also named MOVSD.
+            case ZYDIS_MNEMONIC_NOT: case ZYDIS_MNEMONIC_MOVD: case ZYDIS_MNEMONIC_MOVQ:
+            case ZYDIS_MNEMONIC_MOVSS: case ZYDIS_MNEMONIC_MOVSD:
+            case ZYDIS_MNEMONIC_MOVAPS: case ZYDIS_MNEMONIC_MOVAPD: case ZYDIS_MNEMONIC_MOVDQA:
+            case ZYDIS_MNEMONIC_MOVUPS: case ZYDIS_MNEMONIC_MOVUPD: case ZYDIS_MNEMONIC_MOVDQU:
+            case ZYDIS_MNEMONIC_PXOR: case ZYDIS_MNEMONIC_XORPS: case ZYDIS_MNEMONIC_XORPD:
+            case ZYDIS_MNEMONIC_PSHUFD: case ZYDIS_MNEMONIC_UNPCKLPS: case ZYDIS_MNEMONIC_UNPCKLPD:
+                if (ins.operand_count_visible && !step.read &&
+                    (!ins.cpu_flags || !(written_flags(*ins.cpu_flags)&tracked_flags))) break;
+                [[fallthrough]];
             default:
                 return {result.read | (arithmetic_flags & ~result.overwritten),result.overwritten};
             }
@@ -650,25 +661,24 @@ std::string scalar_value(const Image &image, std::uint32_t ip, const FunctionOp 
     return type + "[" + location(image, ip, op, v, true) + "]";
 }
 
-// The string instruction MOVSD shares its mnemonic with the scalar SSE
-// transfer. Only the latter has an explicit 128-bit register and a single
-// scalar field. Memory loads also clear the remaining XMM lanes.
-bool scalar_field_move(const FunctionOp &op) {
-    const auto &ins=op.ins;
-    if (!op.names || !op.names->floating_bits || ins.operand_count_visible!=2 ||
-        ins.encoding!=ZYDIS_INSTRUCTION_ENCODING_LEGACY) return false;
-    const unsigned bits=ins.mnemonic==ZYDIS_MNEMONIC_MOVSS ? 32u : ins.mnemonic==ZYDIS_MNEMONIC_MOVSD ? 64u : 0u;
-    const auto i=op.ops[0].type==ZYDIS_OPERAND_TYPE_MEMORY ? 0 : 1;
-    return bits==op.names->floating_bits && op.ops[i].type==ZYDIS_OPERAND_TYPE_MEMORY &&
-           op.ops[i].size==bits && op.ops[1-i].type==ZYDIS_OPERAND_TYPE_REGISTER &&
-           op.ops[1-i].reg.value>=ZYDIS_REGISTER_XMM0 && op.ops[1-i].reg.value<=ZYDIS_REGISTER_XMM15;
-}
-
 // Only legacy XMM writes are confined to 128 bits. VEX and EVEX can
 // clear upper lanes, and the same mnemonics can also refer to MMX.
 bool xmm_operand(const ZydisDecodedOperand &arg) {
     return arg.type==ZYDIS_OPERAND_TYPE_REGISTER &&
            arg.reg.value>=ZYDIS_REGISTER_XMM0 && arg.reg.value<=ZYDIS_REGISTER_XMM15;
+}
+// MOVSD also names the implicit string transfer. Require the explicit
+// SSE form. Register copies preserve the rest of the destination XMM,
+// whereas memory loads clear it.
+bool scalar_transfer(const FunctionOp &op) {
+    const auto &ins=op.ins;
+    if (ins.encoding!=ZYDIS_INSTRUCTION_ENCODING_LEGACY || ins.operand_count_visible!=2) return false;
+    const auto &a=op.ops[0],&b=op.ops[1];
+    const bool dst=xmm_operand(a),src=xmm_operand(b);
+    if (dst && src) return true;
+    const auto &other=dst ? b : a;
+    return (dst || src) && other.type==ZYDIS_OPERAND_TYPE_MEMORY &&
+           other.size==(ins.mnemonic==ZYDIS_MNEMONIC_MOVSS ? 32 : 64);
 }
 bool vector_transfer(const FunctionOp &op) {
     const auto &ins=op.ins;
@@ -686,6 +696,8 @@ bool vector_transfer(const FunctionOp &op) {
         return dst && src && a.reg.value==b.reg.value;
     case ZYDIS_MNEMONIC_MOVQ:
         return (dst && src) || (other.size==64 && integer_operand(other));
+    case ZYDIS_MNEMONIC_MOVD:
+        return other.size==32 && integer_operand(other);
     case ZYDIS_MNEMONIC_MOVHPS: case ZYDIS_MNEMONIC_MOVHPD:
         return other.type==ZYDIS_OPERAND_TYPE_MEMORY && other.size==64;
     case ZYDIS_MNEMONIC_PUNPCKLQDQ:
@@ -703,10 +715,15 @@ std::string vector_statement(const Image &image,std::uint32_t ip,const FunctionO
     const char *end=compact ? "" : ";";
     if (m==ZYDIS_MNEMONIC_PXOR || m==ZYDIS_MNEMONIC_XORPS || m==ZYDIS_MNEMONIC_XORPD)
         return reg(a.reg.value)+eq+"0"+end;
-    if (m==ZYDIS_MNEMONIC_MOVQ) {
-        const auto low=xmm_operand(b) ? reg(b.reg.value)+".lo64" : value(image,ip,op,b);
-        if (xmm_operand(a)) return reg(a.reg.value)+eq+"{"+low+",0}"+end;
-        return value(image,ip,op,a,compact ? 64 : 0)+eq+low+end;
+    if (m==ZYDIS_MNEMONIC_MOVQ || m==ZYDIS_MNEMONIC_MOVD) {
+        const bool word=m==ZYDIS_MNEMONIC_MOVD;
+        const auto low=xmm_operand(b) ? reg(b.reg.value)+(word ? ".lo32" : ".lo64") : value(image,ip,op,b);
+        if (xmm_operand(a)) {
+            const char *rest=word ? (compact && !op.names ? "}" : ",0,0,0}") : ",0}";
+            return reg(a.reg.value)+eq+"{"+low+rest+end;
+        }
+        const unsigned width=word ? 32 : 64;
+        return value(image,ip,op,a,compact ? width : 0)+eq+low+end;
     }
     if (m==ZYDIS_MNEMONIC_PUNPCKLQDQ)
         return reg(a.reg.value)+".hi64"+eq+reg(b.reg.value)+".lo64"+end;
@@ -784,7 +801,7 @@ bool can_lift(const FunctionOp &op,bool tested_result=false) {
                op.ops[1].size==op.ops[0].size && op.ops[2].type==ZYDIS_OPERAND_TYPE_IMMEDIATE &&
                !(op.live_flags_after&tracked_flags);
     if (scalar_update(m)) return true;
-    if (m==ZYDIS_MNEMONIC_MOVSS || m==ZYDIS_MNEMONIC_MOVSD) return scalar_field_move(op);
+    if (m==ZYDIS_MNEMONIC_MOVSS || m==ZYDIS_MNEMONIC_MOVSD) return scalar_transfer(op);
     if ((m == ZYDIS_MNEMONIC_MOVAPD || m == ZYDIS_MNEMONIC_MOVAPS) &&
         op.ops[0].type == ZYDIS_OPERAND_TYPE_REGISTER && op.ops[1].type == ZYDIS_OPERAND_TYPE_REGISTER) return true;
     if (ins.operand_count_visible != 2 || !integer_operand(op.ops[0]) || !integer_operand(op.ops[1]))
@@ -932,11 +949,19 @@ std::string statement(const Image &image, std::uint32_t ip, const FunctionOp &op
     }
     if (integer_shift(m) || (m==ZYDIS_MNEMONIC_IMUL && ins.operand_count_visible==3))
         return scale_statement(image,ip,op,compact);
-    if ((m==ZYDIS_MNEMONIC_MOVSS || m==ZYDIS_MNEMONIC_MOVSD) && scalar_field_move(op)) {
-        const auto bits=op.names->floating_bits;
-        if (op.ops[0].type==ZYDIS_OPERAND_TYPE_MEMORY)
-            return op.names->field+assign+scalar_value(image,ip,op,op.ops[1],bits)+end;
-        return reg(op.ops[0].reg.value)+assign+"{"+op.names->field+(bits==32 ? ",0,0,0}" : ",0}")+end;
+    if ((m==ZYDIS_MNEMONIC_MOVSS || m==ZYDIS_MNEMONIC_MOVSD) && scalar_transfer(op)) {
+        const unsigned bits=m==ZYDIS_MNEMONIC_MOVSS ? 32 : 64;
+        const auto source=scalar_value(image,ip,op,op.ops[1],bits);
+        if (op.ops[1].type==ZYDIS_OPERAND_TYPE_MEMORY) {
+            // A single-element C initializer zeroes all remaining lanes.
+            // Spell them out if a field name conceals the source width.
+            const char *rest=compact && !op.names ? "}" : bits==32 ? ",0,0,0}" : ",0}";
+            return reg(op.ops[0].reg.value)+assign+"{"+source+rest+end;
+        }
+        // The source lane already states the store width.
+        if (compact && !op.names && op.ops[0].type==ZYDIS_OPERAND_TYPE_MEMORY)
+            return value(image,ip,op,op.ops[0],bits)+assign+source;
+        return scalar_value(image,ip,op,op.ops[0],bits)+assign+source+end;
     }
     if (const auto symbol = scalar_update(m)) {
         const unsigned bits = op.ops[1].element_size;

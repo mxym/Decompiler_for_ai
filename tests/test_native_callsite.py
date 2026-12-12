@@ -45,6 +45,21 @@ def check(exe, root):
         a, b = run(exe, path, ["decompile 1010 40", "explain 1010 40"], note)
         return text(a), text(b)
 
+    # A callee can overwrite the incoming flags after some ordinary data
+    # operations. TEST defines CF even when the caller uses ADC afterwards.
+    for prefix in ("41 f7 d1", "66 0f ef c0", "f2 0f 10 c1", "66 0f 6e c3 66 0f 70 c0 00"):
+        full, brief = pe("31 d2", end="11 d0", callee=prefix+" 85 c9 8d 04 11 c3", note="")
+        assert "call(sub_1000, edx = 0);" in full and "call +0x1000 [edx=0]" in brief, (full, brief)
+    # Keep the XOR for an observed or preserved flag. The implicit string
+    # instruction MOVSD stays outside the register/memory move subset.
+    for body, tail in (("66 0f ef c0 11 d0 c3", "31 d2"),   # ADC in callee
+                       ("41 f7 d1 75 02 31 c0 c3", "31 d2"),  # JNZ reads ZF
+                       ("66 0f ef c0 ff c0 c3", "11 d0"),   # INC preserves CF
+                       ("f2 0f 10 c1 85 c9 c3", "9f"),      # LAHF observes undefined AF
+                       ("a5 85 c9 c3", "31 d2")):
+        full, brief = pe("31 d2", end=tail, callee=body, note="")
+        assert "asm { xor edx, edx }" in full and "xor edx, edx" in brief, (full, brief)
+
     # The projection names the physical register read after a direct
     # call, even when its signature and other possible results are unknown.
     for test, reg in (("84 c0", "al"), ("66 85 c0", "ax"), ("85 c0", "eax"), ("48 85 c0", "rax")):

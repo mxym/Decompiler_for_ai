@@ -215,6 +215,8 @@ struct State {
     const FunctionOp *restore=nullptr;
     const CallFrame *call=nullptr;
     const Image *image=nullptr;
+    const Project *sysv_inputs=nullptr;
+    std::uint32_t entry=0;
     unsigned narrow_result=0;
     explicit State(bool sysv_abi) : sysv(sysv_abi) {
         static constexpr unsigned sysv_slots[]={7,8,2,1,3,4};
@@ -629,6 +631,20 @@ std::optional<Value> read_value(State &s,const FunctionOp &op,unsigned index,uns
     if (s.reads.size()>=8 || v.mem.type!=ZYDIS_MEMOP_TYPE_MEM ||
         (v.size!=8 && v.size!=16 && v.size!=32 && v.size!=64) ||
         v.mem.segment==ZYDIS_REGISTER_FS || v.mem.segment==ZYDIS_REGISTER_GS) return {};
+    // Here RSP is still the entry value. The typed physical sequence
+    // excludes XMM arguments. Its seventh integer/pointer starts at
+    // RSP+8. Keep the read marker, including for repeated slot loads.
+    const auto offset=v.mem.disp.value;
+    if (s.sysv_inputs && op.ins.address_width==64 && v.mem.base==ZYDIS_REGISTER_RSP &&
+        v.mem.segment==ZYDIS_REGISTER_SS && v.mem.index==ZYDIS_REGISTER_NONE &&
+        v.actions==ZYDIS_OPERAND_ACTION_READ && offset>=8 && offset<=64*8 && offset%8==0) {
+        const auto arg=6u+static_cast<unsigned>(offset/8);
+        if (s.sysv_inputs->parameter(s.entry,arg-1).bits==v.size) {
+            auto token=read_marker(s.reads.size());
+            s.reads.push_back({ip,"arg"+std::to_string(arg)});
+            return Value{std::move(token),v.size};
+        }
+    }
     auto addr=address(s,op,true,index,ip);
     if (!addr || addr->text.size()>200) return {};
     auto token=read_marker(s.reads.size());
@@ -1635,6 +1651,14 @@ std::optional<std::string> leaf_return(const FunctionCode &code, std::uint32_t e
     State state(sysv);
     state.restore=frame.restore;
     state.image=image;
+    // Limit stack parameter names to complete, unframed integer leaves.
+    // The evaluator rejects calls, stores and writes to RSP. Its use
+    // after a call or for an untyped leaf must keep raw stack addresses.
+    if (sysv && image && declared_width && !frame.restore && !code.fragment &&
+        !code.overlap && !code.has_targets && !code.ops.empty() && code.ops.begin()->first==entry) {
+        state.sysv_inputs=code.automatic_types ? code.automatic_types.get() : image->project.get();
+        state.entry=entry;
+    }
     if (declared_width<64) state.narrow_result=declared_width;
     return evaluate(code,frame.body,std::move(state),fuel,0,&fields);
 }

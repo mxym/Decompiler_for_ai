@@ -734,6 +734,10 @@ def check_explain_cases(exe, directory, program):
         "vector_alias": "66 48 0f 6e c1 66 0f 6c c0",
         "vector_other": "75 05 66 48 0f 6e c1 66 0f 6c c1",
         "vector_raw": "0f ef c0 66 0f 6c 0a c5 f9 ef c0",
+        "scalar32": "f3 0f 10 41 04 f3 0f 10 c8 f3 0f 11 4a 0c f3 0f 58 ca f3 0f 11 4a 10",
+        "scalar64": "f2 44 0f 10 41 08 f2 44 0f 11 c1 f2 0f 11 4a 10",
+        "scalar_int": "66 0f 6e c1 66 0f 7e 02 66 0f 6e 4a 04 66 0f 7e c8",
+        "scalar_raw": "0f 6e c1 a5 f3 a5 c5 fa 10 01 c5 fa 11 02",
         "fill": "48 89 11 48 89 51 08 48 89 51 10 48 89 51 18",
         "zero": "c7 41 08 00000000 c7 41 04 00000000 c7 01 00000000",
         "different": "89 11 89 51 04 44 89 41 08",
@@ -783,6 +787,20 @@ def check_explain_cases(exe, directory, program):
         auto[name], full[name], asm[name] = map(content, (first, explicit, raw))
 
     assert "rax=[[rcx]+16]\n[rdx]=rax" in auto["pointer"]
+    # Memory loads clear the remaining XMM lanes. Register moves and
+    # stores transfer just the selected low lane. MMX, strings and VEX
+    # retain their own instructions.
+    assert "xmm0={f32[rcx+4]}\nxmm1.f32=xmm0.f32\n[rdx+12]=xmm1.f32" in auto["scalar32"]
+    assert "xmm8={f64[rcx+8]}\nxmm1.f64=xmm8.f64\n[rdx+16]=xmm1.f64" in auto["scalar64"]
+    assert "xmm0 = {f32[rcx+4],0,0,0};" in full["scalar32"] and "xmm8 = {f64[rcx+8],0};" in full["scalar64"]
+    assert "f32[rdx+12] = xmm1.f32;" in full["scalar32"] and "f64[rdx+16] = xmm1.f64;" in full["scalar64"]
+    assert "xmm0={ecx}\n[rdx]=xmm0.lo32\nxmm1={mem32[rdx+4]}\neax=xmm1.lo32" in auto["scalar_int"]
+    assert "xmm0 = {ecx,0,0,0};" in full["scalar_int"] and "xmm1 = {mem32[rdx+4],0,0,0};" in full["scalar_int"]
+    for name, op in (("scalar32","movss"),("scalar64","movsd"),("scalar_int","movd")):
+        assert op in asm[name] and "asm {" not in full[name], (name,asm[name],full[name])
+    for op in ("movd mm0", "movsd", "vmovss"):
+        assert op in full["scalar_raw"], full["scalar_raw"]
+    assert "xmm0={" not in auto["scalar_raw"] and ".lo32" not in auto["scalar_raw"]
     assert "rax = mem64[mem64[rcx]+16];\nmem64[rdx] = rax;" in full["pointer"]
     assert "eax=[[rcx]+16]" in auto["pointer32"]
     assert "rax=[rcx]\nrax=[u32(eax+16)]" in auto["address32"]
