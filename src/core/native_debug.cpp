@@ -817,7 +817,7 @@ struct Builder {
                 const auto sign=die.encoding==5 || die.encoding==6;
                 // A floating member has a known extent without implying an
                 // integer ABI slot for a floating argument or result.
-                const auto fp=level && !pointers && !enumeration && die.encoding==4 &&
+                const auto fp=(level || pointers) && !enumeration && die.encoding==4 &&
                               (die.size==4 || die.size==8);
                 if (!boolean && !sign && !fp && die.encoding!=7 && die.encoding!=8) return {};
                 if (enumeration) {
@@ -854,7 +854,7 @@ struct Builder {
                 if (name.empty() && !die.name.form) name=alias; // typedef of an anonymous record
                 if (!identifier(name)) return {};
                 // Keep record spellings disjoint from normalized scalar pointers.
-                for (auto reserved:{"void","fn","bool","u8","i8","u16","i16","u32","i32","u64","i64",
+                for (auto reserved:{"void","fn","bool","u8","i8","u16","i16","u32","i32","u64","i64","f32","f64",
                                     "bits8","bits16","bits32","bits64"})
                     if (name==reserved) return {};
                 if (pointers>1) return pointer(name); // never bind a layout directly to T**
@@ -862,7 +862,13 @@ struct Builder {
                 if (existing==records.end()) {
                     if (level>1 || records.size()>=24) return {};
                     records.push_back({std::string(name),offset,die.size,level!=0});
-                } else require(existing->offset==offset);
+                } else if (existing->offset!=offset) {
+                    // Templated owners can declare distinct nested records
+                    // with the same short name. Never bind this pointer to
+                    // another DIE's layout. Its extent is still known.
+                    require(level && pointers);
+                    return {{},8};
+                }
                 return reference ? FieldType{std::string(name)+"&",8} : pointer(name);
             }
             default: return {};

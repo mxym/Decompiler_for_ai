@@ -2300,7 +2300,8 @@ NativeAnswer body_page(const Image &image, const FunctionCode &code, FunctionBod
     NativeAnswer answer;
     answer.scope = "pseudo-C" + scope;
     if (code.object_bases) answer.scope+=image.sysv_abi() ? "; SysV integer inputs" : "; Win64 inputs";
-    if (body.candidate_bits) answer.scope+=body.candidate_bits==32 ? "; EAX result?" : "; RAX result?";
+    if (body.candidate_bits) answer.scope+=body.candidate_bits==8 ? "; AL result?" :
+                                           body.candidate_bits==32 ? "; EAX result?" : "; RAX result?";
     if (body.inline_assembly || (mode == NativeMode::Explain && body.has_short_assembly))
         answer.scope += "; inline assembly";
     const bool grouped = mode == NativeMode::Explain && !body.compact_rows.empty();

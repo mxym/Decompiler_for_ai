@@ -585,6 +585,8 @@ Type resolve(const Types &types,U32 id,Use use=Use::Result) {
             if (pointers) {
                 if (id==0x70) value.name="char";
                 if (id==0x71) value.name="wchar_t";
+                if (id==0x40) value.name="f32";
+                if (id==0x41) value.name="f64";
                 if (!value.name.empty()) return {value.name+std::string(pointers,'*'),8};
             }
             return value;
@@ -633,7 +635,7 @@ Type resolve(const Types &types,U32 id,Use use=Use::Result) {
             if (!pointers && !reference) return {{},0,0,id};
             const auto info=tag(rec);
             static constexpr View reserved[]{"fn","char","wchar_t","void","bool","u8","i8","u16","i16",
-                                             "u32","i32","u64","i64","bits8","bits16","bits32","bits64"};
+                                             "u32","i32","u64","i64","f32","f64","bits8","bits16","bits32","bits64"};
             if (!PdbTypes::valid_name(info.name) ||
                 std::find(std::begin(reserved),std::end(reserved),info.name)!=std::end(reserved)) return {};
             if (reference) return {info.name+"&",8,id};

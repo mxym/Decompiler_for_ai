@@ -191,8 +191,42 @@ def check_restored_results(exe, root):
     assert "result?" not in marked["scope"] and text(marked).count("// restore")==1, marked
 
 
+def check_common_exits(exe, root):
+    path = root/"selection.dll"
+    store = "89 11 "
+    alternatives = "85 d2 74 05 8b 41 04 eb 03 "
+    rows = (
+        store+alternatives+"8b 41 08 c3",
+        "53 48 83 ec 20 "+store+alternatives+"8b 41 08 48 83 c4 20 5b c3",
+        store+"85 d2 74 06 48 8b 41 08 eb 02 31 c0 c3",
+        store+"85 d2 0f 95 c0 c3",
+        store+"85 d2 74 07 85 c9 0f 95 c0 eb 02 31 c0 c3",
+        store+alternatives+"8b 59 08 c3",           # no EAX on one arm
+        store+alternatives+"48 89 c8 c3",           # incompatible widths
+        store+"85 d2 74 08 48 89 ca 8b 41 04 eb 03 8b 41 08 c3",  # possible pair
+        store+"89 c8 85 d2 0f 95 c0 c3",            # precomputed high bits
+        store+"85 d2 74 07 85 c9 0f 95 c0 eb 02 b0 03 c3",
+        store+"85 d2 74 05 8b 41 04 eb 03 8b 41 08 58 c3",  # restored RAX
+        store+"85 d2 74 07 8b 41 04 eb 05 eb 03 8b 41 08 75 f9 c3",
+    )
+    data, sites = program([bytes.fromhex(s) for s in rows])
+    path.write_bytes(data)
+    answers = run(exe, path, [f"decompile {ip:x} 40" for ip in sites])
+    for answer, reg in zip(answers, ("eax", "eax", "rax")):
+        assert reg.upper()+" result?" in answer["scope"] and "return "+reg+";" in text(answer), answer
+    for answer in answers[3:5]:
+        assert "AL result?" in answer["scope"] and "return " in text(answer), answer
+    for answer in answers[5:]:
+        assert "result?" not in answer["scope"] and "return " not in text(answer), answer
+    skip, = run(exe, path, ["decompile 1000"], "1000 void store(u64 p, u32 count)\n")
+    assert "return " not in text(skip) and "result?" not in skip["scope"], skip
+    kept, = run(exe, path, ["decompile 1000"], "1009 ; share cleanup\n")
+    assert "result?" not in kept["scope"] and text(kept).count("// share cleanup")==1, kept
+
+
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as tmp:
         check(Path(sys.argv[1]).resolve(), Path(tmp))
         check_restored_results(Path(sys.argv[1]).resolve(), Path(tmp))
+        check_common_exits(Path(sys.argv[1]).resolve(), Path(tmp))
     print("[PASS] typed terminal results and preserved return addresses")

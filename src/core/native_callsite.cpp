@@ -364,46 +364,104 @@ struct Signature {
     bool linked_cpp=false,unnamed=false;
 };
 
-// Cross-check the declared integer slots against actual reads before the
-// first branch or call. A same-name clone may have specialized its ABI.
-// An unread slot in this prefix keeps the explicit snapshot instead.
-bool consumes(const Image &image,U32 target,unsigned need,unsigned possible) {
+// A same-name clone may have specialized its ABI. Match the declared
+// inputs against actual reads before their first writes in the callee.
+struct ArgumentReads {
+    unsigned seen=0,defined=0;
+    bool certain=true;
+
+    // Stop at a transfer. A positive result is the displacement of a
+    // forward Jcc from the start of the remaining bytes.
+    unsigned inspect(const Image &image,std::span<const std::uint8_t> &bytes,unsigned possible,
+                     unsigned limit,bool *more=nullptr) {
+        for (unsigned n=0;n<limit && !bytes.empty();++n) {
+            ZydisDecodedInstruction ins;
+            ZydisDecodedOperand ops[ZYDIS_MAX_OPERAND_COUNT];
+            if (!ZYAN_SUCCESS(ZydisDecoderDecodeFull(&intel_decoder().decoder,bytes.data(),bytes.size(),&ins,ops))) {
+                certain=false;
+                return 0;
+            }
+            bytes=bytes.subspan(ins.length);
+            const auto kind=ins.meta.category;
+            if (kind==ZYDIS_CATEGORY_COND_BR) {
+                if (visible_data(ins) && ins.operand_count_visible==1 &&
+                    ops[0].type==ZYDIS_OPERAND_TYPE_IMMEDIATE && ops[0].imm.is_relative &&
+                    ops[0].imm.value.s>0 && ops[0].imm.value.u<bytes.size())
+                    return static_cast<unsigned>(ops[0].imm.value.u);
+                if (!visible_data(ins)) certain=false;
+                return 0;
+            }
+            if (kind==ZYDIS_CATEGORY_RET) return 0;
+            if (kind==ZYDIS_CATEGORY_CALL || kind==ZYDIS_CATEGORY_UNCOND_BR) {
+                if (ins.operand_count_visible!=1 || (inputs(ops[0])&possible&~defined)) certain=false;
+                return 0;
+            }
+            if (kind==ZYDIS_CATEGORY_INTERRUPT || kind==ZYDIS_CATEGORY_SYSCALL ||
+                kind==ZYDIS_CATEGORY_SYSRET || terminal_instruction(ins,image.pe.subsystem)) {
+                certain=false;
+                return 0;
+            }
+            if (kind==ZYDIS_CATEGORY_SYSTEM || kind==ZYDIS_CATEGORY_SGX || kind==ZYDIS_CATEGORY_UINTR ||
+                kind==ZYDIS_CATEGORY_VTX) certain=false;
+            if (address_hint(ins)) continue;
+            const bool clear=ins.operand_count_visible==2 &&
+                (ins.mnemonic==ZYDIS_MNEMONIC_XOR || ins.mnemonic==ZYDIS_MNEMONIC_SUB) &&
+                ops[0].type==ZYDIS_OPERAND_TYPE_REGISTER && ops[1].type==ZYDIS_OPERAND_TYPE_REGISTER &&
+                ops[0].reg.value==ops[1].reg.value;
+            unsigned reads=0,writes=0;
+            for (unsigned i=0;i<ins.operand_count;++i) {
+                const auto &v=ops[i];
+                if (v.type==ZYDIS_OPERAND_TYPE_MEMORY) reads|=inputs(v);
+                else if (v.type==ZYDIS_OPERAND_TYPE_REGISTER) {
+                    const auto r=bit(v.reg.value);
+                    if (!clear && (v.actions&ZYDIS_OPERAND_ACTION_READ)) reads|=r;
+                    if (v.actions&ZYDIS_OPERAND_ACTION_MASK_WRITE) writes|=r;
+                    // A partial or conditional write cannot establish a
+                    // fresh full register across a second basic block.
+                    if ((r&possible&~defined) && ((v.actions&ZYDIS_OPERAND_ACTION_CONDREAD) ||
+                        (v.actions&ZYDIS_OPERAND_ACTION_CONDWRITE) ||
+                        ((v.actions&ZYDIS_OPERAND_ACTION_WRITE) && v.size<32))) certain=false;
+                }
+            }
+            seen|=reads&possible&~defined;
+            defined|=writes;
+        }
+        if (more) *more=!bytes.empty();
+        return 0;
+    }
+};
+
+bool consumes(const Image &image,U32 target,unsigned need,unsigned possible,bool automatic) {
     auto bytes=image.at(target,true);
-    if (auto range=image.function_range(target)) {
+    const auto range=image.function_range(target);
+    if (range) {
         if (range->first!=target || range->second<=target) return false;
         bytes=bytes.first(std::min<std::size_t>(bytes.size(),range->second-target));
     } else {
         bytes=bytes.first(std::min<std::size_t>(bytes.size(),image.inferred_length(target,240)));
     }
-    unsigned defined=0,seen=0;
-    for (unsigned n=0;n<16 && !bytes.empty();++n) {
-        ZydisDecodedInstruction ins;
-        ZydisDecodedOperand ops[ZYDIS_MAX_OPERAND_COUNT];
-        if (!ZYAN_SUCCESS(ZydisDecoderDecodeFull(&intel_decoder().decoder,bytes.data(),bytes.size(),&ins,ops)))
-            break;
-        if (ins.meta.category==ZYDIS_CATEGORY_CALL || ins.meta.category==ZYDIS_CATEGORY_RET ||
-            ins.meta.category==ZYDIS_CATEGORY_COND_BR || ins.meta.category==ZYDIS_CATEGORY_UNCOND_BR ||
-            ins.meta.category==ZYDIS_CATEGORY_INTERRUPT || ins.meta.category==ZYDIS_CATEGORY_SYSCALL ||
-            ins.meta.category==ZYDIS_CATEGORY_SYSRET || terminal_instruction(ins,image.pe.subsystem)) break;
-        bytes=bytes.subspan(ins.length);
-        if (address_hint(ins)) continue;
-        const bool clear=ins.operand_count_visible==2 &&
-            (ins.mnemonic==ZYDIS_MNEMONIC_XOR || ins.mnemonic==ZYDIS_MNEMONIC_SUB) &&
-            ops[0].type==ZYDIS_OPERAND_TYPE_REGISTER && ops[1].type==ZYDIS_OPERAND_TYPE_REGISTER &&
-            ops[0].reg.value==ops[1].reg.value;
-        unsigned reads=0,writes=0;
-        for (unsigned i=0;i<ins.operand_count;++i) {
-            const auto &v=ops[i];
-            if (v.type==ZYDIS_OPERAND_TYPE_MEMORY) reads|=inputs(v);
-            else if (v.type==ZYDIS_OPERAND_TYPE_REGISTER) {
-                if (!clear && (v.actions&ZYDIS_OPERAND_ACTION_READ)) reads|=bit(v.reg.value);
-                if (v.actions&ZYDIS_OPERAND_ACTION_MASK_WRITE) writes|=bit(v.reg.value);
-            }
-        }
-        seen|=reads&possible&~defined;
-        defined|=writes;
+    ArgumentReads prefix;
+    bool more=false;
+    auto skip=prefix.inspect(image,bytes,possible,16,&more);
+    if (prefix.seen==need) return true;
+    // Extend only a verified automatic declaration at a known entry.
+    // User declarations and inferred extents keep the straight-line check.
+    if (!automatic || !range || !prefix.certain || (prefix.seen&~need)) return false;
+    if (more) {
+        skip=prefix.inspect(image,bytes,possible,8);
+        if (!prefix.certain || (prefix.seen&~need)) return false;
+        if (prefix.seen==need) return true;
     }
-    return seen==need;
+    if (!skip) return false;
+    // A guard may precede the last input read. Inspect the two immediate
+    // successors separately. One arm must account for every slot by
+    // itself. A read of an extra slot on either arm rejects the match.
+    auto fall=bytes.first(skip),taken=bytes.subspan(skip);
+    auto other=prefix;
+    prefix.inspect(image,fall,possible,8);
+    other.inspect(image,taken,possible,8);
+    return prefix.certain && other.certain && !((prefix.seen|other.seen)&~need) &&
+           (prefix.seen==need || other.seen==need);
 }
 
 bool target_name(const Image &image,U32 target,const Project *info,const Project *automatic,Signature &result) {
@@ -462,7 +520,7 @@ Signature signature(const Image &image,U32 target,std::unique_ptr<Project> *resu
     unsigned required=0,possible=0;
     for (auto r:slots(image)) possible|=bit(r);
     for (auto r:slots(image).first(result.count)) required|=bit(r);
-    if (!required || !consumes(image,target,required,possible)) return {};
+    if (!required || !consumes(image,target,required,possible,automatic && !result_layout)) return {};
     result.result_bits=info->return_width(target);
     if (result_layout && result.result_bits==64) *result_layout=std::move(automatic);
     return result;
@@ -501,7 +559,13 @@ struct KnownCalls {
             const auto it=std::find(args.begin(),args.end(),full(op.ops[0].reg.value));
             if (it==args.end()) return;
             const auto width=sig.widths[it-args.begin()];
-            if (op.ops[0].size!=width && !(zero(op) && width==64)) return;
+            // MOV r32,imm32 clears the upper half. Accept a nonnegative
+            // constant only for an automatic target prototype. Keep a
+            // user-declared width mismatch visible in its snapshot.
+            const bool immediate=op.ins.mnemonic==ZYDIS_MNEMONIC_MOV && op.ops[0].size==32 &&
+                op.ops[1].type==ZYDIS_OPERAND_TYPE_IMMEDIATE && op.ops[1].imm.value.u<=INT32_MAX &&
+                (!image.project || !image.project->typed(target));
+            if (op.ops[0].size!=width && !(width==64 && (zero(op) || immediate))) return;
         }
         // A direct callee may preserve temporary registers even when the ABI
         // permits a clobber. Keep the assignment unless all continuations

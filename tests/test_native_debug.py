@@ -133,23 +133,38 @@ def metadata(va, indexed=False, issue=None, coverage=None, unnamed=None):
     info += b"\0"
     unit_ptr = len(info)
     info += b"\x05" + u32(field_type if issue == "union_pointer" else unit)
+    if issue in ("shadow", "arg_collision"):
+        other = len(info)
+        info += b"\x03" + name("Unit") + b"\x0c\x05"
+        info += b"\x04" + name("discount") + u32(scalar) + b"\x06\0"
+        other_ptr = len(info)
+        info += b"\x05" + u32(other)
     order = len(info)
     if issue == "opaque":
         info += b"\x0a" + name("Order")
     else:
         info += b"\x03" + name("Order") + b"\x18\x05"
         inline = issue in ("inline", "union_repeat")
-        info += b"\x04" + name("line") + u32(unit if inline else unit_ptr) + b"\x08\0"
+        info += b"\x04" + name("line") + u32(unit if inline else unit_ptr) + b"\x08"
+        if issue == "shadow":
+            info += b"\x04" + name("another") + u32(other_ptr) + b"\x10"
+        info += b"\0"
     order_ptr = len(info)
     info += bytes([19 if unnamed == "reference" else 5]) + u32(order + (issue == "bad_ref"))
-    extra_params = issue in ("inline", "double", "too_deep", "callback")
-    if extra_params:
+    fp = {"fp32": 4, "fp64": 8, "fp80": 10}.get(issue)
+    extra_params = issue in ("inline", "double", "too_deep", "callback", "arg_collision") or fp is not None
+    if issue == "arg_collision":
+        source, state = unit_ptr, other_ptr
+    elif extra_params:
         char = len(info)
         info += bytes([2, 1, 6])
         source = char if issue == "inline" else order_ptr
         if issue == "callback":
             source = len(info)
             info += b"\x0c" + u32(scalar)
+        if fp:
+            source = len(info)
+            info += bytes([2, fp, 4])
         for _ in range(8 if issue == "too_deep" else 1):
             ref, source = source, len(info)
             info += b"\x05" + u32(ref)
@@ -872,7 +887,16 @@ def check(exe, root):
     answer = query(embedded)
     assert "DWARF u16 add_tax(Order* order, i8* source, void* state)" in answer["scope"], answer
     assert "order->line.tax" in str(answer["lines"]), answer
-    for issue, spelling in (("double", "Order**"), ("callback", "fn*")):
+    # The two Unit pointers refer to different DIEs. Never reuse tax
+    # through the second pointer, even with identical offsets and widths.
+    shadow = with_elf(metadata(va, issue="shadow"))
+    assert "order->line->tax" in str(query(shadow)["lines"])
+    shadow[0x223] = 16
+    other = query(shadow)
+    assert "DWARF " in other["scope"] and "->tax" not in str(other)
+    for issue in ("arg_collision", "fp80"):
+        assert "DWARF " not in query(with_elf(metadata(va, issue=issue)))["scope"]
+    for issue, spelling in (("double", "Order**"), ("callback", "fn*"), ("fp32", "f32*"), ("fp64", "f64*")):
         answer = query(with_elf(metadata(va, issue=issue)))
         assert f"Order* order, {spelling} source, void* state" in answer["scope"], answer
     for kind, integer in (("enum_clang", "u16"), ("enum_signed", "i16"), ("enum_unsigned", "u16")):

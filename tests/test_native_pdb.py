@@ -490,6 +490,13 @@ def check(exe, root):
         assert body(query("--explain=10e0")) == "return mem64[bill + 56]"
     local.write_bytes(pdb(callback=0x2008))  # a type list is not a procedure
     assert "PDB " not in query("--explain=10c0")["scope"]
+    # LF_POINTER may also wrap a CodeView simple pointer. Floating
+    # pointees do not consume a floating argument slot.
+    for primitive, spelling in ((0x40, "f32*"), (0x41, "f64*"), (0x640, "f32**")):
+        local.write_bytes(pdb(callback=primitive))
+        assert f"charge({spelling} callback," in query("--fields=10c0")["scope"]
+    local.write_bytes(pdb(callback=0x42))
+    assert "PDB " not in query("--fields=10c0")["scope"]
     local.write_bytes(pdb())
     project = folder / "books.dfa"
     project.write_text("1000 u32 user_total(Invoice* chosen)\n", encoding="utf8")

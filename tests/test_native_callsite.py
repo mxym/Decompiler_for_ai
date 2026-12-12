@@ -238,6 +238,50 @@ def check_call_bytes(exe, root):
         assert '/* "' not in text(install(*args)[1])
 
 
+def check_guarded_signature(exe, root):
+    from test_native_pdb import image, pdb
+
+    path = root / "guarded.dll"
+    symbols = path.with_suffix(".pdb")
+    symbols.write_bytes(pdb())
+
+    def caller(target, setup="ba 07000000", entry=0x1020):
+        data = image(symbols)
+        code = bytes.fromhex(setup+" e8")+struct.pack("<i", entry-0x100a)+b"\xc3"
+        data[512:523] = code
+        at = 512+entry-0x1000
+        body = bytes.fromhex(target)
+        data[at:at+len(body)] = body
+        path.write_bytes(data)
+        return text(run(exe, path, ["decompile entry"])[0])
+
+    # post(Invoice*, u32) can test its pointer before using the amount.
+    # Either successor may be the one with all declared inputs.
+    for target in ("48 85 c9 74 03 89 51 08 c3", "48 85 c9 75 01 c3 89 51 08 c3"):
+        full = caller(target)
+        assert "post(bill, 7);" in full, full
+        index = next(i for i, line in enumerate(full.splitlines()) if "post(" in line)
+        first, raw = run(exe, path, [f"decompile entry 1 {index}", "asm @1 2"])
+        assert first["lines"][0]["rva"] == 0x1000
+        assert [v["rva"] for v in raw["lines"]] == [0x1000, 0x1005]
+
+    for target in ("85 c0 74 03 89 c8 c3 89 d0 c3",    # slots on separate arms
+                   "85 c9 74 04 31 d2 89 d0 c3",       # overwritten before use
+                   "85 c9 74 04 b2 01 89 d0 c3",       # partial write
+                   "85 c9 74 03 89 51 08 44 89 c0 c3", # unexpected R8D read
+                   "85 c9 74 03 89 51 08 41 ff e0",    # unexpected jump operand
+                   "85 c9 74 01 8b 42 08 c3",          # target inside a load
+                   "85 c9 74 07 89 51 08 c3",          # outside the function
+                   "85 c9 74 fa 89 51 08 c3"):         # back edge
+        full = caller(target)
+        assert "post(" not in full and "edx = 7" in full, (target, full)
+
+    # Under a matching automatic prototype, a positive ECX literal
+    # determines the whole RCX. Never sign-extend a high bit by accident.
+    assert "tier(16);" in caller("8b 41 04 c3", "b9 10000000", 0x1010)
+    assert "tier(" not in caller("8b 41 04 c3", "b9 ffffffff", 0x1010)
+
+
 def check_call_setup_extras(exe, root):
     # A stack store keeps its address and width. It might be a local.
     path = root/"totals.dll"
@@ -651,6 +695,7 @@ if __name__ == "__main__":
         check_entry_copies(Path(sys.argv[1]).resolve(), Path(tmp))
         check_local_retry(Path(sys.argv[1]).resolve(), Path(tmp))
         check_call_bytes(Path(sys.argv[1]).resolve(), Path(tmp))
+        check_guarded_signature(Path(sys.argv[1]).resolve(), Path(tmp))
         check_call_setup_extras(Path(sys.argv[1]).resolve(), Path(tmp))
         check_repeated_imports(Path(sys.argv[1]).resolve(), Path(tmp))
         check_cpp_imports(Path(sys.argv[1]).resolve(), Path(tmp))

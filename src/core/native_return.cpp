@@ -262,13 +262,148 @@ std::size_t result_boundary(const Image &image,const FunctionCode &code,
     return i;
 }
 
+// A landing pad shared by several return paths has no single preceding
+// row. Walk each incoming JMP back to its value, including the physical
+// fall-through. A partial answer, cycle, conditional entry or another
+// write during cleanup defeats this optional inference.
+struct ExitValues {
+    const Image &image;
+    const FunctionCode &code;
+    std::array<Iter,16> joins;
+    unsigned count=0,work=256;
+    unsigned widths=8|32|64;
+    bool predicate=false,material=false;
+    static constexpr auto prefix=ZYDIS_ATTRIB_HAS_LOCK|ZYDIS_ATTRIB_HAS_BND|ZYDIS_ATTRIB_HAS_NOTRACK|
+                                 ZYDIS_ATTRIB_HAS_REP|ZYDIS_ATTRIB_HAS_REPE|ZYDIS_ATTRIB_HAS_REPNE;
+
+    bool demand(Iter at) {
+        if (!at->second.incoming) return true;
+        if (count==joins.size() || std::find(joins.begin(),joins.begin()+count,at)!=joins.begin()+count)
+            return false;
+        joins[count++]=at;
+        return true;
+    }
+
+    // SETcc writes just AL. Never erase a separately computed high part
+    // of RAX. A zero-extended condition already uses the wider proof.
+    bool single_byte(Iter at) {
+        if (at==code.ops.begin() || at->second.incoming) return false;
+        const auto cmp=std::prev(at);
+        const auto m=cmp->second.ins.mnemonic;
+        if ((m!=ZYDIS_MNEMONIC_CMP && m!=ZYDIS_MNEMONIC_TEST) || anchored(image,code,cmp->first)) return false;
+        for (unsigned left=16;left;--left) {
+            if (at->second.incoming) return false;
+            if (at==code.ops.begin()) return true;
+            const auto pc=at->first;
+            const auto &[ip,op]=*--at;
+            if (ip+op.ins.length!=pc) return false;
+            if (op.ins.meta.category==ZYDIS_CATEGORY_CALL) return !op.destination && !op.no_return;
+            if (op.ins.meta.category==ZYDIS_CATEGORY_UNCOND_BR || op.no_return ||
+                terminal_instruction(op.ins,image.pe.subsystem)) return false;
+            ZydisDecodedOperand storage[ZYDIS_MAX_OPERAND_COUNT];
+            const auto args=data_operands(image,ip,op,storage);
+            if (!args.data()) return false;
+            for (const auto &v:args) if (v.type==ZYDIS_OPERAND_TYPE_REGISTER &&
+                (v.actions&ZYDIS_OPERAND_ACTION_MASK_WRITE) &&
+                ZydisRegisterGetLargestEnclosing(ZYDIS_MACHINE_MODE_LONG_64,v.reg.value)==ZYDIS_REGISTER_RAX)
+                return false;
+        }
+        return false;
+    }
+
+    bool take(Iter it) {
+        const auto &op=it->second;
+        if (!op.ins.operand_count_visible || op.ops[0].type!=ZYDIS_OPERAND_TYPE_REGISTER) return false;
+        const auto reg=op.ops[0].reg.value;
+        if (reg!=ZYDIS_REGISTER_AL && reg!=ZYDIS_REGISTER_EAX && reg!=ZYDIS_REGISTER_RAX) return false;
+        const auto m=op.ins.mnemonic;
+        if (op.ins.meta.category==ZYDIS_CATEGORY_SETCC && reg==ZYDIS_REGISTER_AL && single_byte(it)) {
+            widths&=8;
+            predicate=true;
+        } else if (op.ins.operand_count_visible==2 && (m==ZYDIS_MNEMONIC_XOR || m==ZYDIS_MNEMONIC_SUB) &&
+                   op.ops[1].type==ZYDIS_OPERAND_TYPE_REGISTER && op.ops[1].reg.value==reg) {
+            if (reg==ZYDIS_REGISTER_AL) widths&=8;
+        } else if (m==ZYDIS_MNEMONIC_MOV && op.ops[1].type==ZYDIS_OPERAND_TYPE_IMMEDIATE &&
+                   op.ops[1].imm.value.u<=1) {
+            if (reg==ZYDIS_REGISTER_AL) widths&=8;
+            else if (op.ops[1].imm.value.u) {
+                widths&=8u|op.ops[0].size;
+                material=true;
+            }
+        } else {
+            if (reg==ZYDIS_REGISTER_AL || (m!=ZYDIS_MNEMONIC_MOV && m!=ZYDIS_MNEMONIC_LEA &&
+                m!=ZYDIS_MNEMONIC_MOVZX && m!=ZYDIS_MNEMONIC_MOVSX && m!=ZYDIS_MNEMONIC_MOVSXD) ||
+                written(op,0)<op.ops[0].size) return false;
+            widths&=op.ops[0].size;
+            material=true;
+        }
+        return widths!=0;
+    }
+
+    bool trace(Iter at) {
+        for (unsigned depth=0;depth<12;++depth) {
+            if (!work || at==code.ops.end() || at==code.ops.begin() ||
+                anchored(image,code,at->first) || !demand(at)) return false;
+            --work;
+            const auto next=at--;
+            const auto &[ip,op]=*at;
+            const auto &ins=op.ins;
+            if (op.no_return || ins.meta.category==ZYDIS_CATEGORY_UNCOND_BR ||
+                terminal_instruction(ins,image.pe.subsystem)) return next->second.incoming!=0;
+            if (ip+ins.length!=next->first || (ins.attributes&prefix) || anchored(image,code,ip)) return false;
+            if (ins.mnemonic==ZYDIS_MNEMONIC_POP && ins.operand_width==64 &&
+                ins.operand_count_visible==1 && op.ops[0].type==ZYDIS_OPERAND_TYPE_REGISTER &&
+                nonvolatile_gpr(op.ops[0].reg.value,image.sysv_abi())) continue;
+            if (ins.mnemonic==ZYDIS_MNEMONIC_ADD && ins.operand_count_visible==2 &&
+                op.ops[0].type==ZYDIS_OPERAND_TYPE_REGISTER && op.ops[0].reg.value==ZYDIS_REGISTER_RSP &&
+                op.ops[1].type==ZYDIS_OPERAND_TYPE_IMMEDIATE && op.ops[1].imm.value.s>0 &&
+                !(op.ops[1].imm.value.u%8)) continue;
+            return take(at);
+        }
+        return false;
+    }
+
+    unsigned collect(const FunctionBody &body,unsigned &found) {
+        found=0;
+        for (const auto &r:body.rows) if (r.op && r.op->ins.mnemonic==ZYDIS_MNEMONIC_RET) {
+            if (r.kind!=Kind::Statement || r.op->ins.operand_width!=64 ||
+                r.op->ins.meta.branch_type!=ZYDIS_BRANCH_TYPE_NEAR || r.op->ins.operand_count_visible ||
+                !trace(code.ops.find(r.rva))) return 0;
+            ++found;
+        }
+        if (!count && !predicate) return 0;
+        // Index only ordinary jumps, and only if an exit actually
+        // has a join. Bound the traversal across all exits together.
+        if (count) {
+            std::vector<Iter> edges;
+            for (auto it=code.ops.begin();it!=code.ops.end();++it) {
+                const auto &op=it->second;
+                if (op.ins.mnemonic==ZYDIS_MNEMONIC_JMP && op.direct && op.destination &&
+                    !(op.ins.attributes&prefix) && op.ins.meta.branch_type!=ZYDIS_BRANCH_TYPE_FAR)
+                    edges.push_back(it);
+            }
+            for (unsigned j=0;j<count;++j) {
+                unsigned seen=0;
+                for (auto edge:edges) {
+                    if (*edge->second.direct!=joins[j]->first) continue;
+                    if (!trace(edge)) return 0;
+                    ++seen;
+                }
+                if (seen!=joins[j]->second.incoming) return 0;
+            }
+        }
+        if (predicate) return widths==8 ? 8 : 0;
+        if (!material) return 0;
+        return (widths&32) ? 32u : (widths&64);
+    }
+};
+
 // With no declaration we can still show the value in a specific register
 // at an exit. Require every normal exit to have its own explicit final
 // write of exactly the same width. No tail, alternate RET entry, conditional
 // write or hidden argument is used to infer a source-language signature.
-unsigned candidate(const Image &image,const FunctionCode &code,const FunctionBody &body) {
-    if (!code.jumps.empty() || !code.switches.empty()) return 0;
-    unsigned bits=0,found=0;
+unsigned local_candidate(const Image &image,const FunctionCode &code,const FunctionBody &body,unsigned &found) {
+    unsigned bits=0;
     bool value=false;
     for (std::size_t i=0;i<body.rows.size();++i) {
         const auto &ret=body.rows[i];
@@ -289,7 +424,20 @@ unsigned candidate(const Image &image,const FunctionCode &code,const FunctionBod
         bits=size;
         ++found;
     }
-    if (!value || !found || independent_result(code)) return 0;
+    return value ? bits : 0;
+}
+
+unsigned candidate(const Image &image,const FunctionCode &code,const FunctionBody &body) {
+    if (!code.jumps.empty() || !code.switches.empty()) return 0;
+    unsigned found=0;
+    auto bits=local_candidate(image,code,body,found);
+    bool joined=false;
+    if (!bits && code.bound && !code.inferred) {
+        ExitValues values{image,code,{}};
+        bits=values.collect(body,found);
+        joined=values.count!=0;
+    }
+    if (!bits || !found || independent_result(code,joined)) return 0;
     const auto first=code.ops.begin()->first;
     const auto &[last,tail]=*code.ops.rbegin();
     if (!image.contiguous_code(first,std::size_t(last-first)+tail.ins.length) ||
