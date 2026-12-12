@@ -466,6 +466,7 @@ def check_explain_cases(exe, directory, program):
     target = start + 6 + len(arm)
     fork_page = query(start)
     assert f"L{target:x}:" in content(fork_page) and "[rcx]=edx" in content(fork_page)
+    assert f"jz L{target:x}" in content(fork_page), fork_page
     assert "resume_from" not in fork_page and not fork_page["limited"]
     tail = content(query(start, f"--from=0x{target:x}"))
     assert "[rcx]=edx" in tail or "mov [rcx], edx" in tail, tail
@@ -482,6 +483,9 @@ def check_explain_cases(exe, directory, program):
         full, = session([f"{mode} {start:x} 128"])
         lines = content(full).splitlines()
         assert not full["limited"] and all(sum("="+v in s.replace(" ","") for s in lines)==1 for v in ("17","34","51")), lines
+        for landing in (start+6+len(arm)+5, start+6+len(arm)+5+len(other)):
+            assert any(f"goto L{landing:x}" in line or f"jz L{landing:x}" in line for line in lines), lines
+            assert any(f"L{landing:x}:" in line for line in lines), lines
         pages = session([f"{mode} {start:x} 2"] + ["next"]*((len(lines)-1)//2))
         assert [s for page in pages for s in content(page).splitlines()]==lines
         frag, = session([f"{mode} {start:x} 6 0 {start+6:x}"])
@@ -490,6 +494,47 @@ def check_explain_cases(exe, directory, program):
         where = f"{start:x},rcx" if query_mode=="origin" else f"{start:x}"
         bad, = session([f"{query_mode} {where} 1 0 {start+1:x}"])
         assert "inside a decoded instruction" in bad.get("error",""),bad
+
+    # An out-of-window successor can consume the same flags. Fold a TEST
+    # only if both continuations kill them, including on a backward edge.
+    for backwards in (False, True):
+        for preserved in (False, True):
+            use = bytes.fromhex("0f 94 c2 c3" if preserved else "31 d2 c3")
+            pad = b"\x90"*4300
+            if backwards:
+                code = b"\xeb" + bytes([len(use)]) + use + pad + bytes.fromhex("85 c9 0f 84")
+                code += struct.pack("<i", 2-len(code)-4) + b"\xc3"
+                delta = 2
+            else:
+                code = bytes.fromhex("85 c9 0f 84") + struct.pack("<i",len(pad)+3) + b"\x31\xd2" + pad + b"\xc3"
+                delta = len(code)
+                code += use
+            image, (start,) = program([code])
+            path.write_bytes(image)
+            answer, raw = session([f"explain {start:x} 32", f"function-asm {start:x} 5 {4303 if backwards else 0}"])
+            rendered = content(answer)
+            assert ("test ecx, ecx" in rendered)==preserved, answer
+            assert ("if (!ecx)" in rendered)==(not preserved), answer
+            assert f"L{start+delta:x}:" in rendered, answer
+            assert f"jz +0x{start+delta:x}" in content(raw), raw
+
+    # The first decoded window sees a value on one exit. The other path
+    # passes through its end and returns without ever defining EAX.
+    early = bytes.fromhex("89 11 85 d2 75 04 8b 41 08 c3")
+    later = bytes.fromhex("89 41 04 44 8b 42 10 44 89 41 0c 44 89 41 18 c3")
+    image, (start,) = program([early + b"\x90"*4091 + later])
+    path.write_bytes(image)
+    for mode in ("explain", "decompile"):
+        full, = session([f"{mode} {start:x} 32"])
+        body_text = content(full)
+        assert "return " not in body_text and "result?" not in full["scope"], full
+        assert "eax=" in body_text.replace(" ", "") and body_text.count("ret")==2, full
+        if mode=="explain":
+            assert "[rcx+12]=r8d=[rdx+16]" in body_text, full
+        else:
+            assert "r8d = mem32[rdx+16];\nmem32[rcx+12] = r8d;" in body_text, full
+        pages = session([f"{mode} {start:x} 1"] + ["next"]*(len(body_text.splitlines())-1))
+        assert "\n".join(map(content,pages))==body_text and not pages[-1]["limited"], pages
 
     # A gap in .pdata can leave the entry inferred even when the continuation
     # itself has a runtime entry. Every advertised resume point is usable.

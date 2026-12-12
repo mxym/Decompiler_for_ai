@@ -1543,10 +1543,10 @@ NativeAnswer FlowSession::assembly(FlowRange range, unsigned limit, unsigned ski
     return assembly_page(state->image,state->function_for(range).code,range,limit,skip);
 }
 
-bool FlowSession::has_large_body(FlowRange range) const {
+bool FlowSession::has_large_body(FlowRange range,bool prepare) {
     for (const auto &fn : state->functions)
         if (fn.range==range) return fn.code.ops.size()>4096;
-    return false;
+    return prepare && state->function_for(range).code.ops.size()>4096;
 }
 InstructionPosition FlowSession::position(FlowRange range,std::uint32_t address,std::uint32_t *interior_start) {
     const auto &code=state->function_for(range).code;

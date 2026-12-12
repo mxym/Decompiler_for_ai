@@ -265,6 +265,72 @@ def with_pe(sections):
     return data + names
 
 
+def packed_win64(issue=None):
+    # One exported MinGW-style C++ function with a complete two-lane result.
+    body = bytes.fromhex({
+        "packed": "f3 0f 7e 05 d80f0000 0f 58 c0 66 48 0f 7e c0 c3",
+        "narrow": "8b 05 da0f0000 c3",
+        "xmm": "f3 0f 7e 05 d80f0000 c3",
+        "unknown": "66 48 0f 7e c0 c3",
+        "store": "48 89 11 48 8b 05 d60f0000 c3",
+        "sret": "48 89 11 48 89 c8 c3",
+        "early": "74 07 48 8b 05 d70f0000 c3",
+        "far": "48 8b 05 d90f0000 cb",
+        "pointer": "48 8b 01 c3",
+        "shifted": "48 8b 01 c3",
+        "implicit": "48 8b 01 c3",
+    }.get(issue, "48 8b 05 d90f0000 c3"))
+    abbrev = bytes([
+        1, 0x11, 1, 0, 0,
+        2, 0x24, 0, 0x0b, 11, 0x3e, 11, 0, 0,
+        3, 0x13, 1, 3, 8, 0x0b, 11, 0x36, 11, 0, 0,
+        4, 0x0d, 0, 3, 8, 0x49, 19, 0x38, 11, 0, 0,
+        5, 0x2e, 1, 3, 8, 0x49, 19, 0x11, 1, 0x12, 6, 0x6e, 8, 0, 0,
+        6, 0x2e, 0, 3, 8, 0, 0,
+        7, 0x0f, 0, 0x49, 19, 0, 0,
+        8, 5, 0, 3, 8, 0x49, 19, 2, 24, 0, 0,
+        9, 0x16, 0, 3, 8, 0x49, 19, 0, 0, 0])
+    info = bytearray(4) + struct.pack("<HBBI", 5, 1, 8, 0) + b"\x01"
+    scalar = len(info)
+    info += bytes([2, 4, 7 if issue == "unsigned" else 4])
+    if issue == "unsigned":
+        alias = len(info)
+        info += b"\x09uint32_t\0" + u32(scalar)
+        scalar = alias
+    pair = len(info)
+    info += b"\x03Point\0\x08" + bytes([4 if issue == "indirect" else 5])
+    info += b"\x04x\0" + u32(scalar) + b"\0"
+    info += b"\x04y\0" + u32(scalar) + bytes([0 if issue == "overlap" else 4])
+    if issue == "destructor":
+        info += b"\x06~Point\0"
+    info += b"\0"
+    ptr = len(info)
+    info += b"\x07" + u32(pair)
+    pointer = issue in ("pointer", "shifted")
+    raw = b"_Z5clickP5Point\0" if pointer else b"_Z5clickv\0"
+    info += b"\x05click\0" + u32(pair) + struct.pack("<QI", 0x140001020, len(body)) + raw
+    if pointer:
+        info += b"\x08src\0" + u32(ptr) + bytes([1, 0x51 if issue == "shifted" else 0x52])
+    info += b"\0\0"
+    info[:4] = u32(len(info)-4)
+    return exported_pe(info, abbrev, body, raw if issue != "link" else b"_Z5wrongv\0", issue)
+
+
+def exported_pe(info, abbrev, body, raw, issue=None):
+    data = with_pe({".debug_info": info, ".debug_abbrev": abbrev})
+    data[0x420:0x420+len(body)] = body
+    struct.pack_into("<II", data, 0x98+112, 0x2020, 0x90)
+    struct.pack_into("<7I", data, 0x62c, 0x20a0, 1, 1, 1, 0x2050, 0x2054, 0x2058)
+    struct.pack_into("<IIH", data, 0x650, 0x1020, 0x2060, 0)
+    data[0x660:0x660+len(raw)] = raw
+    data[0x6a0:0x6a9] = b"view.dll\0"
+    if issue != "missing":
+        struct.pack_into("<II", data, 0x98+136, 0x20c0, 12)
+        struct.pack_into("<III", data, 0x6c0, 0x1020, 0x1020+len(body)+(issue=="extent"), 0x20e0)
+        data[0x6e0] = 1
+    return data
+
+
 def returned_record(body="8b 40 04 85 c0 74 02 ff c0", issue=None):
     # invoice(Order *bill) calls Line *add_tax(Order *order). The member
     # read from the result and the forwarded Order access have distinct PCs.
@@ -475,9 +541,10 @@ def named_function(data, raw, length):
     return data
 
 
-def hidden_result(issue=None):
-    # The named result has distinct scalar fields in the first and
-    # third eightbytes. RDI addresses it. Source inputs start in RSI.
+def hidden_result(issue=None, win=False):
+    # Source inputs start one slot after the hidden result address.
+    first, second, third = (0x52, 0x51, 0x58) if win else (0x55, 0x54, 0x51)
+    where = 8 if win and issue == "short" else 16
     abbrev = bytearray()
     postfix = issue in ("postfix", "bad_postfix")
 
@@ -494,6 +561,7 @@ def hidden_result(issue=None):
     code(8, 5, 0, 0x49, 19, 2, 24)
     code(9, 0x18, 0)
     code(10, 0x34, 0, 3, 8, 0x49, 19)
+    code(11, 0x16, 0, 3, 8, 0x49, 19, *([0x0b, 11] if issue == "alias_size" else []))
     abbrev.append(0)
     info = bytearray(struct.pack("<IHBBIB", 0, 5, 1, 8, 0, 1))
     integer = len(info)
@@ -504,37 +572,50 @@ def hidden_result(issue=None):
     info += b"\x03Totals\0" + bytes([16 if issue == "short" else 24, 6 if issue == "convention" else 5])
     info += b"\x04amount\0" + u32(integer) + b"\0"
     if issue != "padding":
-        info += b"\x04tax\0" + u32(integer) + bytes([2 if issue == "overlap" else 16])
+        info += b"\x04tax\0" + u32(integer) + bytes([2 if issue == "overlap" else where])
     info += b"\0"
     pointer = len(info)
     info += b"\x05" + u32(record)
     name = b"operator++" if postfix else b"totals"
+    if issue in ("alias", "alias_size"):
+        alias = len(info)
+        info += b"\x0bentry\0" + u32(record)
+        if issue == "alias_size":
+            info += b"\x04"
+        record = alias
     raw = b"_ZN6TotalsppEi\0" if postfix else b"_Z6totalsP6Totalsi\0"
     if issue == "mixed":
         raw = b"_Z6totalsdP6Totalsi\0"
     body = bytes.fromhex("48 89 f8 8b 0e 89 0f 89 57 10 c3")
-    info += b"\x06" + name + b"\0" + u32(record) + struct.pack("<QI", 0x401020, len(body)) + raw
+    if win:
+        body = bytes.fromhex("48 89 c8 44 8b 0a 44 89 09 44 89 41") + bytes([where, 0xc3])
+    va = 0x140001020 if win else 0x401020
+    info += b"\x06" + name + b"\0" + u32(record) + struct.pack("<QI", va, len(body)) + raw
     if postfix:
         info += u32(len(info)+4)
     if issue in ("mixed", "no_integer"):
         info += b"\x07rate\0" + u32(double) + b"\0\x01\x61"
     if issue != "no_integer":
         arg = b"this" if postfix else b"sret" if issue == "conflict" else b"order"
-        info += b"\x07" + arg + b"\0" + u32(pointer) + bytes([postfix, 1, 0x55 if issue == "first" else 0x54])
+        info += b"\x07" + arg + b"\0" + u32(pointer) + bytes([postfix, 1, first if issue == "first" else second])
         if postfix:
             info += b"\x08" + u32(pointer if issue == "bad_postfix" else integer)
         else:
             info += b"\x07units\0" + u32(integer) + b"\0"
-        info += b"\0" if issue == "missing" else bytes([1, 0x54 if issue == "second" else 0x51])
+        info += b"\0" if issue == "missing" else bytes([1, second if issue == "second" else third])
     if issue == "variadic":
         info += b"\x09"
     if issue == "local":
         info += b"\x0asret\0" + u32(pointer)
     info += b"\0\0"
     info[:4] = u32(len(info)-4)
+    if issue == "identity":
+        raw = b"_Z6otherxP6Totalsi\0"
+    if win:
+        return exported_pe(info, abbrev, body, raw)
     data = with_elf({".debug_info": info, ".debug_abbrev": abbrev})
     data[0x220:0x220+len(body)] = body
-    return named_function(data, b"_Z6otherxP6Totalsi\0" if issue == "identity" else raw, len(body))
+    return named_function(data, raw, len(body))
 
 
 def template_method(issue=None):
@@ -1032,6 +1113,16 @@ def check(exe, root):
         out = subprocess.check_output([exe, path, option, "--json", *extra], env=env, timeout=30)
         return json.loads(out)
 
+    for issue in (None, "pointer", "packed", "unsigned"):
+        answer = query(packed_win64(issue))
+        src = "Point* src" if issue == "pointer" else ""
+        kind = "u32" if issue == "unsigned" else "f32"
+        assert f"DWARF Point click({src}), RAX={kind}{{x,y}}" in answer["scope"], answer
+        assert "RAX result?" not in answer["scope"], answer
+    for issue in ("narrow", "xmm", "unknown", "store", "sret", "early", "shifted", "implicit",
+                  "indirect", "overlap", "destructor", "link", "missing", "extent", "far"):
+        answer = query(packed_win64(issue))
+        assert "Point" not in answer["scope"], (issue, answer)
     record = returned_record()
     for mode in ("explain", "decompile"):
         for issue, operand in ((None, "rax->fee"), ("local", "chosen->fee")):
@@ -1121,8 +1212,25 @@ def check(exe, root):
     for case in ("missing", "extra", "signed", "value", "wrong_type", "slot", "identity"):
         answer = query(template_method(case), "--fields=1020")
         assert "Ledger<" not in answer["scope"] and "due" not in str(answer["lines"]), (case, answer)
+    # MinGW puts sret before this. The RCX slot is not a source parameter.
+    for case in (None, "short", "postfix", "alias"):
+        sample = hidden_result(case, win=True)
+        receiver = "this" if case == "postfix" else "order"
+        label = "operator++(Totals* this, i32 arg3)" if case == "postfix" else "totals(Totals* order, i32 units)"
+        answer = query(sample, "--fields=1020")
+        assert f"DWARF Totals {label}, sret@rcx (result address)" in answer["scope"], answer
+        assert receiver+"->amount" in str(answer["lines"]) and "sret->tax" in str(answer["lines"]), answer
+        body = query(sample, "--decompile=1020")
+        assert "return " not in str(body["lines"]) and "result?" not in body["scope"], body
+        assert "rax=sret" in str(body["lines"]).replace(" ", ""), body
+    for case in ("first", "second", "missing", "padding", "overlap", "mixed", "conflict",
+                 "identity", "variadic", "bad_postfix", "alias_size"):
+        answer = query(hidden_result(case, win=True), "--fields=1020")
+        assert "sret" not in str(answer) and "Totals" not in answer["scope"], (case, answer)
+    caller = query(hidden_result(win=True), "--explain=entry")
+    assert "sret" not in str(caller), caller
     # Hidden storage occupies RDI without becoming a source parameter.
-    for case in (None, "mixed", "postfix"):
+    for case in (None, "mixed", "postfix", "alias"):
         sample = hidden_result(case)
         answer = query(sample, "--fields=1020")
         if case == "postfix":
@@ -1386,6 +1494,10 @@ def check(exe, root):
 
     declarations = root / "billing.dfa"
     declarations.write_text("1020 u16 rate(Invoice* bill)\nInvoice+8 Line* item\nLine+6 u16 fee\n")
+    override = query(packed_win64(), "--explain=1020", "--project="+str(declarations))
+    assert "Point" not in override["scope"] and "DWARF" not in override["scope"], override
+    override = query(hidden_result(win=True), "--explain=1020", "--project="+str(declarations))
+    assert "sret" not in str(override) and "DWARF" not in override["scope"], override
     override = query(linked_call("positions", "f32"), "--explain=1020", "--project="+str(declarations))
     assert "DWARF" not in str(override) and "f32" not in str(override), override
     answer = query(with_elf(metadata(va)), "--explain=1020", "--project="+str(declarations))

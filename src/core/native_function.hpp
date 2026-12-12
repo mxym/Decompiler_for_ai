@@ -46,6 +46,10 @@ struct FunctionOp {
     std::uint8_t comparisons : 3 = 0;
     std::uint8_t tests_result : 1 = 0;
     Pair pair : 2 = Single;
+    // A label in another rendering window has no local FunctionOp. It can
+    // be named, but a local analysis must not follow it or assume a tail call.
+    std::uint8_t remote_label : 1 = 0;
+    bool linked() const { return destination || remote_label; }
     unsigned branch_edges() const { return pair==Either ? 2u : comparisons ? comparisons : 1u; }
     bool folded : 1 = false;
     bool hide_label : 1 = false;
@@ -116,6 +120,7 @@ struct FunctionCode {
     std::optional<std::uint32_t> bound, resume_rva;
     bool inferred = false;
     bool fragment = false;
+    bool windowed = false;
     bool has_targets = false, back_edge = false;
     bool overlap = false;
     bool final_breakpoint = false;

@@ -590,7 +590,9 @@ unsigned candidate(const Image &image,const FunctionCode &code,const FunctionBod
 
 void identify_results(const Image &image,const FunctionCode &code,FunctionBody &body,std::uint32_t entry) {
     const auto *types=code.automatic_types ? code.automatic_types.get() : image.project.get();
-    if (code.fragment || code.overlap || !code.partial.empty() || code.ops.empty() ||
+    // A display window may contain the entry and one local RET, yet omit
+    // later exits or predecessors. It cannot prove the function result.
+    if (code.windowed || code.fragment || code.overlap || !code.partial.empty() || code.ops.empty() ||
         code.ops.begin()->first!=entry) return;
     const bool declared=types && types->typed(entry) &&
                         !(code.automatic_types && code.return_hint.floating_bits());

@@ -1,4 +1,5 @@
 #include "native_debug.hpp"
+#include "native_decode.hpp"
 #include "native_image.hpp"
 #include "native_unwind.hpp"
 #include <array>
@@ -776,7 +777,7 @@ struct Builder {
     // Additional scalar leaves must not displace later pointer fields
     // from a large record or stop traversal of the next record early.
     U32 floating_members=0;
-    bool register_inputs=false;
+    bool register_inputs=false,win64_records=false,packed_float=false;
     bool members_full() const { return result.members.size()>=256+floating_members; }
     static bool record_name(std::string_view name) {
         if (!identifier(name)) return false;
@@ -1052,18 +1053,72 @@ struct Builder {
         require(!result.result_member.empty());
         return {std::string(name),std::string(function)};
     }
+    // A nested iterator typedef can name the same concrete record as
+    // the receiver. Compare their actual DIE identities, never names alone.
+    const Die &unalias(U32 ref,U32 bytes=0) const {
+        auto *die=&unit.get(ref);
+        for (unsigned depth=0;depth<8 && (die->tag==Typedef || die->tag==Const);++depth) {
+            if (die->invalid || !die->type || die->declaration || die->bit_size ||
+                die->bit_offset!=UINT32_MAX || (die->size && die->size!=bytes)) break;
+            die=&unit.get(die->type);
+        }
+        return *die;
+    }
+    // A pair of like, contiguous 32-bit scalars. Reject inheritance,
+    // virtual functions, destructors and possible copy/move constructors.
+    // The layout alone cannot distinguish a direct return from sret.
+    DebugTypes::Variable pair_result(const Die &record,std::string_view function) {
+        const auto name=unit.name(record);
+        require(!record.invalid && !record.declaration && !record.indirect && !record.has_template &&
+                record.size==8 && !record.bit_size && record.bit_offset==UINT32_MAX &&
+                record_name(name) && name!=function);
+        std::string_view low,high,kind;
+        unit.children(record,[&](const Die &child) {
+            require(++examined<=4096 && !child.invalid);
+            const auto field=unit.name(child);
+            if (child.tag==Subprogram) {
+                require(!child.virtual_method && !field.empty() && field.front()!='~');
+                if (field==name) {
+                    unit.children(child,[&](const Die &arg) {
+                        require(++examined<=4096 && arg.tag==Parameter && !arg.invalid);
+                        const auto &type=unit.get(arg.type);
+                        require(!type.invalid && (arg.artificial ? type.tag==Pointer : type.tag==Base));
+                    });
+                }
+                return;
+            }
+            require(child.tag==Member && !child.artificial && !child.declaration && identifier(field) &&
+                    (child.location==0 || child.location==4) && (!child.size || child.size==4) &&
+                    !child.bit_size && child.bit_offset==UINT32_MAX);
+            auto &lane=child.location ? high : low;
+            require(lane.empty());
+            lane=field;
+            const auto &base=unalias(child.type,4);
+            require(base.tag==Base && !base.invalid && !base.declaration && !base.bit_size &&
+                    base.bit_offset==UINT32_MAX && base.size==4 &&
+                    (base.encoding==4 || base.encoding==5 || base.encoding==7));
+            const std::string_view value=base.encoding==4 ? "f32" : base.encoding==5 ? "i32" : "u32";
+            require(kind.empty() || kind==value);
+            kind=value;
+        });
+        require(!low.empty() && !high.empty() && low!=high);
+        packed_float=kind=="f32";
+        result.packed_result=std::string(kind)+"{"+std::string(low)+","+std::string(high)+"}";
+        return {std::string(name),std::string(function)};
+    }
     DebugTypes::Variable variable(const Die &die,bool allow_unnamed=false) {
         const auto &source=origin(die);
         const auto name=unit.name(die.name.form ? die : source);
-        const auto op=die.tag==Subprogram && register_inputs ?
+        const auto op=die.tag==Subprogram && (register_inputs || win64_records) ?
             DebugTypes::member_operator(name) : DebugTypes::MemberOperator{};
         require(identifier(name) || op.inputs || (allow_unnamed && !die.name.form && !source.name.form));
         const auto ref=die.type ? die.type : source.type;
         if (!ref && die.tag==Subprogram) return {"void",std::string(name)};
-        if (register_inputs && die.tag==Subprogram) {
-            const auto &record=unit.get(ref);
+        if ((register_inputs || win64_records) && die.tag==Subprogram) {
+            const auto &record=unalias(ref);
             if (record.tag==Class || record.tag==Structure) {
-                if (record.size<=16) return pointer_result(record,name);
+                if (win64_records && record.size<=8) return pair_result(record,name);
+                if (register_inputs && record.size<=16) return pointer_result(record,name);
                 const auto spelling=unit.name(record);
                 require(!record.invalid && !record.declaration && !record.unknown_convention && !record.has_template &&
                         record.size<=(1u<<20) && !record.bit_size && record.bit_offset==UINT32_MAX &&
@@ -1383,10 +1438,10 @@ struct Builder {
     // Source order and the two physical register sequences differ on
     // SysV. Accept only complete, non-variadic lists with each actual
     // parameter described in its own expected register at entry.
-    void verify_inputs(const Unit::Function &fn,unsigned xmm) const {
-        const auto slots=argument_registers(true);
+    void verify_inputs(const Unit::Function &fn,unsigned xmm,bool sysv) const {
+        const auto slots=argument_registers(sysv);
         // A hidden result needs at least one explicit integer/address
-        // argument in RSI, in addition to the known memory-class layout.
+        // argument in RSI or RDX, in addition to a checked record layout.
         require(xmm<=8 && result.parameters.size()>xmm &&
                 result.parameters.size()-xmm+result.hidden_result<=slots.size());
         Locations locations{unit,fn};
@@ -1507,15 +1562,26 @@ struct Builder {
                     result.result.name!=std::string_view(records.front().name).substr(0,records.front().name.find('<')));
         }
         const bool fp_result=result.result.type=="f32" || result.result.type=="f64";
-        if (xmm || fp_result || !result.result_member.empty() || op.inputs || result.hidden_result || result.template_receiver) {
-            require((!unnamed || (postfix && unnamed==2)) && sysv && register_inputs);
-            if (!result.result_member.empty()) {
-                require(!xmm);
-                const auto id=function.type ? function.type : source.type;
-                for (const auto &record:records)
-                    require(record.name!=result.result.type || record.offset==id);
+        if (!result.packed_result.empty()) {
+            require(win64_records && !sysv && !xmm && !unnamed && result.parameters.size()<=1);
+            if (!result.parameters.empty()) {
+                require(result.parameters.front().type.ends_with('*'));
+                verify_inputs(fn,0,false);
             }
-            verify_inputs(fn,xmm);
+        } else if (xmm || fp_result || !result.result_member.empty() || op.inputs ||
+                   result.hidden_result || result.template_receiver) {
+            // MinGW places the result buffer before this, unlike MSVC
+            // instance methods. Every source parameter must corroborate
+            // the shift. A mixed GPR/XMM sequence is only handled on SysV.
+            require(!unnamed || (postfix && unnamed==2));
+            require(sysv ? register_inputs : (win64_records && result.hidden_result && !xmm));
+            verify_inputs(fn,xmm,sysv);
+        }
+        if (!result.result_member.empty() || !result.packed_result.empty()) {
+            require(!xmm);
+            const auto id=unalias(function.type ? function.type : source.type).offset;
+            for (const auto &record:records)
+                require(record.name!=result.result.type || record.offset==id);
         }
         if (unnamed || result.hidden_result) {
             // Include nested lexical scopes and the corresponding abstract
@@ -1552,13 +1618,13 @@ struct Builder {
         expand(0);
         if (result.hidden_result) {
             // The size of a record alone does not rule out a register
-            // vector. Require distinct ordinary fields separated by at
-            // least two eightbytes in the same fully checked layout.
+            // vector. Require ordinary fields in the first eightbyte
+            // and beyond the ABI's direct result size.
             bool first=false,later=false;
             for (const auto &m:result.members) {
                 if (m.record!=result.result.type || m.union_id || m.array_count) continue;
                 first|=!m.offset;
-                later|=m.offset>=16;
+                later|=m.offset>=(sysv ? 16u : 8u);
             }
             require(first && later);
         }
@@ -1749,6 +1815,47 @@ const AddressRange *covering(std::span<const AddressRange> ranges,U64 va) {
     const auto it=std::upper_bound(ranges.begin(),ranges.end(),va,[](U64 pc,const auto &r){return pc<r.begin;});
     return it!=ranges.begin() && va<it[-1].end ? &it[-1] : nullptr;
 }
+// Evidence for a register return is local to the exact DWARF body. No
+// stores, calls, implicit inputs or alternate exits. In particular, never
+// accept a hidden destination pointer copied from RCX into RAX.
+bool packed_leaf(Bytes code,bool pointer,bool floating) {
+    if (code.size()>128) return false;
+    std::array<bool,ZYDIS_REGISTER_MAX_VALUE+1> defined{};
+    defined[ZYDIS_REGISTER_RIP]=true;
+    defined[ZYDIS_REGISTER_RCX]=pointer;
+    bool returned=false;
+    while (!code.empty()) {
+        if (code.size()==1) return code.front()==0xc3 && returned;
+        ZydisDecodedInstruction ins;
+        ZydisDecodedOperand op[ZYDIS_MAX_OPERAND_COUNT_VISIBLE];
+        if (!intel_decoder().read(code,ins,op)) return false;
+        code=code.subspan(ins.length);
+        if (ins.operand_count_visible!=2 || op[0].type!=ZYDIS_OPERAND_TYPE_REGISTER) return false;
+        const auto dest=op[0].reg.value;
+        const auto &src=op[1];
+        const bool read=src.type==ZYDIS_OPERAND_TYPE_MEMORY && src.size==64 && ins.address_width==64 &&
+                        src.mem.segment==ZYDIS_REGISTER_DS && src.mem.index==ZYDIS_REGISTER_NONE &&
+                        defined[src.mem.base];
+        const bool xmm=src.type==ZYDIS_OPERAND_TYPE_REGISTER &&
+                       src.reg.value>=ZYDIS_REGISTER_XMM0 && src.reg.value<=ZYDIS_REGISTER_XMM15 &&
+                       defined[src.reg.value];
+        switch (ins.mnemonic) {
+        case ZYDIS_MNEMONIC_MOV:
+            if (op[0].size!=64 || !read) return false;
+            break;
+        case ZYDIS_MNEMONIC_MOVQ:
+            if (!read && !xmm) return false;
+            break;
+        case ZYDIS_MNEMONIC_ADDPS: case ZYDIS_MNEMONIC_SUBPS: case ZYDIS_MNEMONIC_MULPS:
+            if (!floating || !defined[dest] || !xmm) return false;
+            break;
+        default: return false;
+        }
+        defined[dest]=true;
+        returned=dest==ZYDIS_REGISTER_RAX;
+    }
+    return false;
+}
 } // namespace
 
 struct DebugTypes::State {
@@ -1905,12 +2012,23 @@ std::optional<DebugTypes::Function> DebugTypes::lookup(const Image &image,std::u
             if (it!=functions.end()) limit=std::min(limit,it->start);
         }
         if (!selected || function->size>limit-va) return {};
-        if (const auto range=image.function_range(entry))
+        const auto range=image.function_range(entry);
+        if (range)
             require(range->first==entry && function->size<=range->second-entry);
         Builder builder{*selected,{},{}};
         builder.register_inputs=register_inputs && image.is_elf();
+        // Require the PE runtime extent and DWARF body to agree exactly.
+        builder.win64_records=hint && locals && !image.symbols && image.pe.pe64 && image.pe.machine==0x8664 &&
+                              range && function->size==range->second-entry;
         try {
             auto result=builder.build(*function,entry,image.sysv_abi());
+            if (builder.win64_records && result.hidden_result)
+                require(result.linkage && !result.linkage->empty() && !image.vectorcall_entry(entry));
+            if (!result.packed_result.empty()) {
+                require(result.linkage && !result.linkage->empty() && image.export_label(entry,256)==*result.linkage &&
+                        !image.vectorcall_entry(entry) && packed_leaf(code.first(function->size),
+                            !result.parameters.empty(),builder.packed_float));
+            }
             if (result.hidden_result || result.result.type=="f32" || result.result.type=="f64") {
                 const auto raw=image.export_label(entry,256);
                 require(!raw.empty() && raw==(result.linkage ? *result.linkage : result.result.name));

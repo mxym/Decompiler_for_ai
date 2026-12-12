@@ -92,7 +92,7 @@ unsigned setup(const Image &image,const FunctionCode &code,std::span<const BodyR
                PriorCopy &copy) {
     if (call.op->incoming || call.op->ins.operand_count_visible!=1 ||
         call.op->ins.meta.branch_type!=ZYDIS_BRANCH_TYPE_NEAR ||
-        (call.op->direct && (*call.op->direct==call.rva+call.op->ins.length || call.op->destination))) return 0;
+        (call.op->direct && (*call.op->direct==call.rva+call.op->ins.length || call.op->linked()))) return 0;
     const auto marked=[&](U32 at) {
         return image.project && (!image.project->comment(at).empty() || !image.project->label(at).empty());
     };
@@ -377,7 +377,7 @@ void entry_copies(const Image &image,FunctionCode &code,FunctionBody &body,U32 e
     for (auto &[ip,op]:code.ops) {
         const auto kind=op.ins.meta.category;
         const bool call=kind==ZYDIS_CATEGORY_CALL;
-        if (call && op.destination) return;
+        if (call && op.linked()) return;
         if (objects) {
             if (kind==ZYDIS_CATEGORY_SYSCALL || kind==ZYDIS_CATEGORY_SYSRET || kind==ZYDIS_CATEGORY_INTERRUPT ||
                 kind==ZYDIS_CATEGORY_SYSTEM || kind==ZYDIS_CATEGORY_SGX || kind==ZYDIS_CATEGORY_UINTR ||
@@ -471,7 +471,7 @@ void entry_copies(const Image &image,FunctionCode &code,FunctionBody &body,U32 e
         }
     }
     for (auto &row:body.rows) {
-        if (row.kind!=BodyRowKind::CallSetup) continue;
+        if (row.kind!=BodyRowKind::CallSetup || row.op->ins.mnemonic!=ZYDIS_MNEMONIC_CALL) continue;
         auto setup=code.ops.find(row.rva);
         const auto &call=points[row.op->flow_index];
         if (!call.reached) continue;
@@ -826,6 +826,21 @@ void forward_calls(const Image &image,FunctionCode &code,FunctionBody &body,U32 
     }
 }
 
+// A direct jump can reuse the physical assignment list, but does
+// not imply a call, a prototype, or a result. Reject interior labels
+// and chained pieces belonging to another function's primary range.
+bool external_jump(const Image &image,const FunctionCode &code,U32 entry,const BodyRow &row) {
+    const auto &op=*row.op;
+    if (op.ins.mnemonic!=ZYDIS_MNEMONIC_JMP || !op.direct || op.linked() || op.incoming ||
+        row.compact_exit() || code.inferred || !code.bound || !code.partial.empty() ||
+        !code.transfers.empty() || code.ops.begin()->first!=entry) return false;
+    const auto dst=*op.direct;
+    if (dst>=entry && dst<*code.bound) return false;
+    const auto source=image.runtime_piece(entry),target=image.runtime_piece(dst);
+    return source && source->begin==entry && source->entry==entry && source->end==*code.bound &&
+           target && target->begin==dst && target->entry==dst && (dst>=source->end || target->end<=entry);
+}
+
 // Short, terminated read-only bytes can explain an address load. Keep
 // its original address and avoid inferring the pointed-to type. Choose the
 // first occurrence once for the whole function, independently of paging.
@@ -908,13 +923,20 @@ void fold_call_sites(const Image &image,FunctionCode &code,FunctionBody &body,U3
             row.op->ins.mnemonic==ZYDIS_MNEMONIC_MOV && row.op->ops[0].size==64 &&
             register_copy(*row.op) && (bit(row.op->ops[1].reg.value)&possible)) objects=true;
         if (row.region==RegionForm::None && (row.kind==BodyRowKind::Statement || row.kind==BodyRowKind::ShortAssembly) &&
-            row.op->ins.mnemonic==ZYDIS_MNEMONIC_CALL && out) {
+            out && (row.op->ins.mnemonic==ZYDIS_MNEMONIC_CALL || external_jump(image,code,entry,row))) {
+            const bool jump=row.op->ins.mnemonic==ZYDIS_MNEMONIC_JMP;
             const auto prior=std::span(rows).first(out);
             unsigned leading=0;
             PriorCopy copy=PriorCopy::None;
-            if (const auto count=setup(image,code,prior,row,possible,untyped,leading,copy)) {
+            // A jump retains every assignment in order. Stack stores,
+            // SysV EAX, and pending reorderings stay outside the group.
+            if (const auto count=setup(image,code,prior,row,possible,untyped && !jump,leading,copy)) {
                 auto assigned=prior.last(count);
-                if (untyped) {
+                if (jump) {
+                    // A lone assignment in straight-line code is usually
+                    // cheaper on its own. In a guard it can remove braces.
+                    if (count==1 && !row.indented) assigned={};
+                } else if (untyped) {
                     previews.select(image,assigned,row);
                     // A pending input may extend the snapshot below.
                     // Extra stack or EAX writes must remain explicit.

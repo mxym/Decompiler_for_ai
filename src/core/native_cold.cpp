@@ -147,7 +147,8 @@ std::optional<Arm> analyze(const Layout &view,std::size_t test,std::size_t enclo
         return Arm{test,block,last,enclosing_join,true,flat};
     }
     if (tail.ins.mnemonic==ZYDIS_MNEMONIC_JMP) {
-        if (final.op!=&tail || final.kind!=Kind::Statement || final.compact_exit()) return {};
+        const bool setup=final.kind==Kind::CallSetup && !tail.linked();
+        if (final.op!=&tail || (!setup && final.kind!=Kind::Statement) || final.compact_exit()) return {};
         if (tail.destination && tail.direct && *tail.direct>head.rva &&
             last>block+1 && last-block<=18) {
             const auto join=view.label(*tail.direct);
@@ -156,8 +157,8 @@ std::optional<Arm> analyze(const Layout &view,std::size_t test,std::size_t enclo
                 view.scope(test+1,join,head.indented,limit,flat) && view.fallthrough(head,*tail.direct))
                 return Arm{test,block,last,join,true,flat};
         }
-        // Do not trade a single transfer for an empty conditional.
-        if (last==block+1) return {};
+        // A grouped jump still contains the assignments on this arm.
+        if (last==block+1 && !setup) return {};
     } else if (final.op!=&tail && !final.result_bits) return {};
     // Preserve the final transfer if the continuation is elsewhere.
     // Keep large cold paths outside the first page of the hot path.

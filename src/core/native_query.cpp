@@ -614,8 +614,15 @@ NativeAnswer query_image(const native::Image &image, const std::filesystem::path
             return native::decompile(image, path, start, limit, skip);
         const native::FlowRange range{start,end};
         const bool whole=selected->end && start==entry && from.empty() && !case_index;
-        if (whole && mode!=NativeMode::FunctionAssembly && mode!=NativeMode::Fields && flow && flow->has_large_body(range))
-            return flow->body(range,mode,limit,skip,request.overview);
+        if (whole && mode!=NativeMode::FunctionAssembly && mode!=NativeMode::Fields) {
+            // A full rich probe would throw away the first 4096 operand
+            // records on overflow. For likely multi-window bodies, build
+            // the reusable listing first. Only reachable instructions count.
+            const bool prepare=end && *end>start && *end-start>=5u*4096u;
+            if (prepare && !flow) flow.emplace(image,gpu);
+            if (flow && flow->has_large_body(range,prepare))
+                return flow->body(range,mode,limit,skip,request.overview);
+        }
         std::list<native::RecentFunction>::iterator slot;
         if (recent) {
             slot=std::find_if(recent->begin(),recent->end(),[&](const auto &fn){

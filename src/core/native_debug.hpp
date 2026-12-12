@@ -77,6 +77,9 @@ public:
         // Sole data-pointer member of a verified register-returned record.
         // The expression represents this payload, not a pointer to the record.
         std::string result_member;
+        // Low and high lanes of a fully observed, packed Win64 result.
+        // This spelling is for display only, never for a caller prototype.
+        std::string packed_result;
         // Constructor metadata describes parameters only. CodeView's
         // void placeholder is not a claim about the observed RAX result.
         bool constructor=false;

@@ -133,13 +133,18 @@ std::unique_ptr<Project> Project::automatic(const Image &image,U32 entry,DebugTy
     auto result_bits=width(info->result.type,op.self_reference,valid);
     const bool fp_result=info->result.type=="f32" || info->result.type=="f64";
     if (info->hidden_result) {
-        if (!(registers || (use_pdb && local_data)) || result_bits || !valid(info->result.type) ||
+        if (!(registers || (!image.symbols && local_data)) || (image.project && image.project->typed(entry)) ||
+            result_bits || !valid(info->result.type) ||
             !info->result_member.empty() || !info->aliases.empty()) return {};
         if (info->result_after_this && (!use_pdb || info->parameters.empty() ||
                                        info->parameters.front().name!="this")) return {};
     } else if (!info->result_member.empty()) {
         if (!registers || result_bits || info->result.type=="void" || !identifier(info->result.type) ||
             !identifier(info->result_member)) return {};
+        result_bits=64;
+    } else if (!info->packed_result.empty()) {
+        if (registers || use_pdb || !local_data || result_bits || !identifier(info->result.type) ||
+            (image.project && image.project->typed(entry))) return {};
         result_bits=64;
     } else if (fp_result) {
         if (!local_data || (image.project && image.project->typed(entry))) return {};
@@ -195,15 +200,16 @@ std::unique_ptr<Project> Project::automatic(const Image &image,U32 entry,DebugTy
         // Project operands and fields use physical GPR slots. Keep the
         // hidden pointer out of the declaration and out of typed calls.
         const auto slot=unsigned(info->result_after_this);
-        if (item.parameters.size()<=slot || item.parameters.size()>(use_pdb ? 3u : 5u)) return {};
+        if (item.parameters.size()<=slot || item.parameters.size()>(registers ? 5u : 3u)) return {};
         item.parameters.insert(item.parameters.begin()+slot,Variable{item.result.type+"*","sret",64});
         // Leave the layout bound with zero scalar result bits. Otherwise
         // a surviving copy of the buffer address could become "return sret".
         result->source+=", sret@";
-        result->source+=use_pdb ? (slot ? "rdx" : "rcx") : "rdi";
+        result->source+=registers ? "rdi" : (slot ? "rdx" : "rcx");
         result->source+=" (result address)";
     }
     if (!info->result_member.empty()) result->source+=", ."+info->result_member+" in RAX";
+    if (!info->packed_result.empty()) result->source+=", RAX="+info->packed_result;
     for (const auto &field:info->members) {
         const auto &v=field.field;
         // Debug metadata may describe the storage of a named union without

@@ -31,7 +31,7 @@ public:
     FlowSession(const Image &image, GpuMode mode);
     ~FlowSession();
     NativeAnswer assembly(FlowRange range, unsigned limit, unsigned skip);
-    bool has_large_body(FlowRange range) const;
+    bool has_large_body(FlowRange range,bool prepare=false);
     InstructionPosition position(FlowRange range,std::uint32_t address,std::uint32_t *interior_start=nullptr);
     NativeAnswer calls(FlowRange range,unsigned limit,unsigned skip);
     NativeAnswer body(FlowRange range, NativeMode mode, unsigned limit, unsigned skip, bool overview);

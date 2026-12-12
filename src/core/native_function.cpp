@@ -424,14 +424,16 @@ struct CallFlags {
     std::map<std::uint32_t,FlagAccess> cache;
     unsigned remaining=512;
 
-    FlagAccess inspect(std::uint32_t ip) {
+    FlagAccess inspect(std::uint32_t ip,std::span<const FlowInstruction> landing={}) {
         FlagAccess result{};
         for (unsigned n=0;n<16 && remaining;++n) {
             --remaining;
+            if (!landing.empty() && (n==landing.size() || landing[n].ip!=ip)) break;
             const auto bytes=image.at(ip,true);
             ZydisDecodedInstruction ins;
             if (bytes.empty() || !intel_decoder().read(bytes,ins,nullptr) ||
                 ip>UINT32_MAX-ins.length) break;
+            if (!landing.empty() && landing[n].length!=ins.length) break;
             if (ins.mnemonic==ZYDIS_MNEMONIC_RET && ins.meta.branch_type==ZYDIS_BRANCH_TYPE_NEAR)
                 return result;
             const auto step=flag_access(ins);
@@ -477,7 +479,7 @@ void analyze_flags(const Image &image,FunctionCode &code) {
         for (auto i = code.ops.rbegin(); i != code.ops.rend(); ++i) {
             auto &[ip, op] = *i;
             const auto target = op.destination && op.ins.meta.category != ZYDIS_CATEGORY_CALL
-                ? flags.before(*op.destination) : arithmetic_flags;
+                ? flags.before(*op.destination) : op.remote_label ? op.live_flags_after : arithmetic_flags;
             op.live_flags_after = successor_flags(op, ip + op.ins.length == next_ip ? next_flags : arithmetic_flags, target);
             next_flags = flags.before(op);
             next_ip = ip;
@@ -505,7 +507,7 @@ void analyze_flags(const Image &image,FunctionCode &code) {
         auto &n = nodes[i];
         const auto &ins = n.op.ins;
         const auto cat = ins.meta.category;
-        ZyanU32 target_flags = arithmetic_flags;
+        ZyanU32 target_flags = n.op.remote_label ? n.op.live_flags_after : arithmetic_flags;
         if ((cat == ZYDIS_CATEGORY_COND_BR || cat == ZYDIS_CATEGORY_UNCOND_BR) && n.op.destination) {
             auto &target = nodes[n.op.destination->flow_index];
             n.next_jump = target.first_jump;
@@ -546,7 +548,7 @@ void analyze_flags(const Image &image,FunctionCode &code) {
     }
 }
 std::string transfer(const FunctionOp &op, bool compact) {
-    if (op.destination)
+    if (op.linked())
         return "goto L" + hex_rva(*op.direct) + (compact ? "" : ";");
     return compact ? "jmp +0x" + hex_rva(*op.direct) : "jump_to(image+0x" + hex_rva(*op.direct) + ");";
 }
@@ -907,7 +909,7 @@ std::string statement(const Image &image, std::uint32_t ip, const FunctionOp &op
     }
     if (ins.meta.category == ZYDIS_CATEGORY_COND_BR)
         return std::string("if (") + flags_test(m) + ") " + transfer(op, compact);
-    if ((m==ZYDIS_MNEMONIC_CALL || (m==ZYDIS_MNEMONIC_JMP && !op.destination)) && op.direct) {
+    if ((m==ZYDIS_MNEMONIC_CALL || (m==ZYDIS_MNEMONIC_JMP && !op.linked())) && op.direct) {
         if (compact) return std::string(m==ZYDIS_MNEMONIC_CALL ? "call " : "jmp ")+
                             image.compact_callee(*op.direct,repeated_call);
         const auto name=image.display_name(*op.direct,256);
@@ -1263,14 +1265,14 @@ void shape_branches(const Image &image,FunctionCode &code) {
                 pair_float_branches(code,std::prev(it),it);
             } else if (prev + cmp.ins.length == ip && cmp.ins.cpu_flags && !(cmp.ins.attributes & special_prefix) &&
                 !(op.live_flags_after & written_flags(*cmp.ins.cpu_flags))) {
-                if (fp || integer_cmp || (!cmp.folded && op.destination && !code.overlap && !code.fragment &&
+                if (fp || integer_cmp || (!cmp.folded && op.linked() && !code.overlap && !code.fragment &&
                     code.local_branches_known() &&
                     memory_test(cmp,op.ins.mnemonic) && !code.transfers.contains(prev) &&
                     (!image.project || (image.project->label(ip).empty() && !image.project->has_comments())))) {
                     cmp.folded = true;
                     op.comparisons = 1;
                     join_previous(code, std::prev(it), it);
-                } else if (op.destination && code.local_branches_known() && !code.fragment &&
+                } else if (op.linked() && code.local_branches_known() && !code.fragment &&
                            (op.ins.mnemonic==ZYDIS_MNEMONIC_JZ || op.ins.mnemonic==ZYDIS_MNEMONIC_JNZ ||
                             op.ins.mnemonic==ZYDIS_MNEMONIC_JS || op.ins.mnemonic==ZYDIS_MNEMONIC_JNS) &&
                            result_sets_zero_sign(cmp.ins,cmp.ops)) {
@@ -1399,7 +1401,7 @@ std::string instruction_text(const ZydisFormatter &fmt, const Image &image, std:
     constexpr auto hints = ZYDIS_ATTRIB_HAS_BND | ZYDIS_ATTRIB_HAS_NOTRACK |
                            ZYDIS_ATTRIB_HAS_BRANCH_TAKEN | ZYDIS_ATTRIB_HAS_BRANCH_NOT_TAKEN;
     if (op.direct && op.ins.operand_count_visible == 1 && op.ins.raw.imm[0].is_relative && !(op.ins.attributes & hints)) {
-        if (compact && (op.ins.mnemonic==ZYDIS_MNEMONIC_CALL || (op.ins.mnemonic==ZYDIS_MNEMONIC_JMP && !op.destination))) {
+        if (compact && (op.ins.mnemonic==ZYDIS_MNEMONIC_CALL || (op.ins.mnemonic==ZYDIS_MNEMONIC_JMP && !op.linked()))) {
             return std::string(ZydisMnemonicGetString(op.ins.mnemonic))+" "+
                    image.compact_callee(*op.direct,repeated_call);
         }
@@ -1851,13 +1853,13 @@ bool flags_escape(const FunctionCode &code,decltype(FunctionCode::ops)::const_it
         const auto &ins=op.ins;
         if (ins.mnemonic==ZYDIS_MNEMONIC_RET) return ins.meta.branch_type==ZYDIS_BRANCH_TYPE_NEAR;
         if (ins.mnemonic==ZYDIS_MNEMONIC_JMP && ins.meta.branch_type==ZYDIS_BRANCH_TYPE_NEAR) {
-            if (!op.destination) return true;
+            if (!op.destination) return !op.remote_label;
             if (!op.direct) return false;
             it=code.ops.find(*op.direct);
             continue;
         }
         if (ins.meta.category==ZYDIS_CATEGORY_CALL) {
-            if (op.destination || ins.meta.branch_type!=ZYDIS_BRANCH_TYPE_NEAR) return false;
+            if (op.linked() || ins.meta.branch_type!=ZYDIS_BRANCH_TYPE_NEAR) return false;
             if (op.no_return) return true;
         } else {
             const auto flags=flag_access(ins);
@@ -2542,6 +2544,9 @@ const std::string &render_row(const Image &image, const FunctionCode &code, Func
                             update_expression(image,code,row,compact)+(compact ? "" : ";");
         } else if (row.kind==BodyRowKind::Vector) {
             row.text=vector_statement(image,row.rva,*row.op,compact);
+        } else if (compact && row.kind==BodyRowKind::ShortAssembly && row.op->linked() &&
+                   row.op->direct && row.op->ins.meta.category==ZYDIS_CATEGORY_COND_BR) {
+            row.text=std::string(ZydisMnemonicGetString(row.op->ins.mnemonic))+" L"+hex_rva(*row.op->direct);
         } else if (row.kind == BodyRowKind::Assembly ||
                    (compact && row.kind == BodyRowKind::ShortAssembly && !row.op->names)) {
             row.text = instruction_text(intel_decoder().formatter, image, row.rva, *row.op, compact,row.repeated_call);
@@ -2563,7 +2568,7 @@ std::string projected_call(const Image &image,const FunctionCode &code,const Bod
     const auto &op=*call.op;
     if ((call.kind!=Kind::Statement && call.kind!=Kind::ShortAssembly &&
          call.kind!=Kind::CallSetup && call.kind!=Kind::ForwardCall) ||
-        !op.direct || op.destination || op.no_return || op.ins.length!=5 || !op.ins.raw.imm[0].is_relative ||
+        !op.direct || op.linked() || op.no_return || op.ins.length!=5 || !op.ins.raw.imm[0].is_relative ||
         op.ins.meta.branch_type!=ZYDIS_BRANCH_TYPE_NEAR || call.region!=RegionForm::None || call.preview_input ||
         call.compact_label || call.count>3 || call.indented!=use.indented || use.compact_label ||
         use.compact_count!=1 || (use.kind!=Kind::Statement && use.kind!=Kind::Condition)) return {};
@@ -2860,7 +2865,13 @@ NativeAnswer LargeBodyPages::page(const Image &image, FlowRange range, Offsets &
             window.reset(part.front().ip);
             auto &code=*window.code;
             code.partial=partial;
+            code.windowed=windows>1;
             code.has_targets=true;
+            const auto end=part.back().ip;
+            // Inspect only a short, verified prefix of remote branch targets.
+            // A shared epilogue may discard every tested flag. Seed its live
+            // inputs before the ordinary local backward propagation.
+            CallFlags landings{image,{},static_cast<unsigned>(part.size())};
             for (const auto &item : part) {
                 auto it=code.ops.try_emplace(code.ops.end(),item.ip);
                 auto &op=it->second;
@@ -2868,10 +2879,28 @@ NativeAnswer LargeBodyPages::page(const Image &image, FlowRange range, Offsets &
                     answer.error="inconsistent instruction boundary at +0x"+hex_rva(item.ip);
                     return answer;
                 }
-                if (item.target!=UINT32_MAX) op.direct=item.target;
+                if (item.target!=UINT32_MAX) {
+                    op.direct=item.target;
+                    // Incomplete discovery can leave references to undecoded
+                    // bytes. Only promise a label at an actual landing site.
+                    if ((item.target<part.front().ip || item.target>end) &&
+                        item.target>=ops.front().ip && item.target<=ops.back().ip &&
+                        std::binary_search(labels.begin(),labels.end(),item.target)) {
+                        const auto at=std::lower_bound(ops.begin(),ops.end(),item.target,
+                            [](const auto &op,auto target){return op.ip<target;});
+                        if (at!=ops.end() && at->ip==item.target) {
+                            op.remote_label=true;
+                            op.live_flags_after=arithmetic_flags;
+                            if (item.flow!=Flow::Call && partial.empty()) {
+                                const auto [slot,fresh]=landings.cache.try_emplace(item.target);
+                                if (fresh) slot->second=landings.inspect(item.target,ops.subspan(at-ops.begin()));
+                                op.live_flags_after=slot->second.read;
+                            }
+                        }
+                    }
+                }
                 op.no_return=item.no_return;
             }
-            const auto end=part.back().ip;
             for (auto it=switches.lower_bound(part.front().ip);it!=switches.end() && it->first<=end;++it)
                 code.switches.insert(*it);
             for (auto it=transfers.lower_bound(part.front().ip);it!=transfers.end() && it->first<=end;++it)
@@ -2886,6 +2915,7 @@ NativeAnswer LargeBodyPages::page(const Image &image, FlowRange range, Offsets &
             const auto next=(n+1)*width;
             window.body.emplace(plan_body(image,code,range.start,next<ops.size() ? std::optional{ops[next].ip} : std::nullopt));
             compact_labels(image,code,*window.body);
+            if (!image.go_code(range.start)) compact_first_uses(image,code,*window.body);
         }
         auto &window=cached->function;
         auto &body=*window.body;

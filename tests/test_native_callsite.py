@@ -424,6 +424,48 @@ def check_untyped_wrapper(exe, root):
     assert "call(sub_1020," in text(caller(setup)[1])
 
 
+def check_jump_setup(exe, root):
+    path = root/"jump.dll"
+
+    def pe(prefix="", target=0x1000, note=""):
+        setup = bytes.fromhex(prefix+" ba 07000000 b9 09000000")
+        body = setup+b"\xe9"+struct.pack("<i", target-0x1010-len(setup)-5)
+        path.write_bytes(program([bytes.fromhex("8d 04 11 c3"), body])[0])
+        return run(exe, path, ["explain 1010", "decompile 1010"], note)
+
+    brief, full = pe()
+    assert text(brief) == "jmp +0x1000 [edx=7,ecx=9]", brief
+    assert text(full) == "jump_to(image+0x1000, edx = 7, ecx = 9);", full
+    page, raw, refs, calls = run(exe, path, ["decompile 1010 1", "asm @1 3", "xref 1000", "calls 1010"])
+    assert page["lines"][0]["rva"] == 0x1010
+    assert [v["rva"] for v in raw["lines"]] == [0x1010, 0x1015, 0x101a]
+    assert text(refs) == "jump" and refs["lines"][0]["rva"] == 0x101a and not calls["lines"]
+
+    # The outgoing stack slot stays separate. A detached branch still
+    # owns the grouped assignments, even if they fill the entire arm.
+    assert text(pe("c7 44 24 28 03000000")[1]) == "mem32[rsp+40] = 3;\n"+text(full)
+    guarded = text(pe("85 c0 75 01 c3")[0])
+    assert "if (eax)" in guarded and text(brief) in guarded and guarded.endswith("ret"), guarded
+    # Never hide an incoming branch, an interior destination or a note.
+    assert "jump_to(image+0x1000);" in text(pe("85 c0 75 05")[1])
+    assert "jump_to(image+0x1001);" in text(pe(target=0x1001)[1])
+    marked = text(pe(note="1015 ; discount\n")[1])
+    assert "ecx = 9; // discount" in marked and "jump_to(image+0x1000);" in marked, marked
+
+    path = root/"jump.so"
+    data = elf()
+    setup = bytes.fromhex("be 07000000 bf 09000000")
+    body = setup+b"\xe9"+struct.pack("<i", 0x20-len(setup)-5)
+    data[0x200:0x200+len(body)] = body
+    data[0x220:0x224] = bytes.fromhex("8d 04 37 c3")
+    for off in (0x428, 0x528):
+        struct.pack_into("<Q", data, off, len(body))
+    path.write_bytes(data)
+    brief, full = run(exe, path, ["explain 1000", "decompile 1000"])
+    assert text(brief) == "jmp add_tax [esi=7,edi=9]", brief
+    assert text(full) == "jump_to(add_tax, esi = 7, edi = 9);", full
+
+
 def check_guarded_signature(exe, root):
     from test_native_pdb import image, pdb
 
@@ -967,6 +1009,7 @@ if __name__ == "__main__":
         check_narrow_arguments(Path(sys.argv[1]).resolve(), Path(tmp))
         check_member_addresses(Path(sys.argv[1]).resolve(), Path(tmp))
         check_untyped_wrapper(Path(sys.argv[1]).resolve(), Path(tmp))
+        check_jump_setup(Path(sys.argv[1]).resolve(), Path(tmp))
         check_guarded_signature(Path(sys.argv[1]).resolve(), Path(tmp))
         check_call_setup_extras(Path(sys.argv[1]).resolve(), Path(tmp))
         check_repeated_imports(Path(sys.argv[1]).resolve(), Path(tmp))
