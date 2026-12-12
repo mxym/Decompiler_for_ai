@@ -537,6 +537,8 @@ NativeAnswer query_image(const native::Image &image, const std::filesystem::path
             }
         }
         const auto bytes = image.at(start, true);
+        if (bytes.empty() && !image.at(start).empty())
+            return selection_error("+0x"+native::hex_rva(start)+" is non-executable data");
         if (bytes.empty()) return selection_error("address has no file-backed executable bytes");
         assembly_span(image,bytes,start,limit,false,answer);
         locations.qualify(answer,known);

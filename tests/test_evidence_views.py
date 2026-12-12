@@ -1208,6 +1208,10 @@ def check(exe, root):
     first=query("--xref=str:0x411","--native-limit=1")
     second=query("--xref=str:0x411","--native-limit=1","--native-skip=1")
     assert first["next_skip"]==1 and first["lines"][0]["rva"]==0x2048
+    slots,code,raw=session("xref str:0x411 1\nasm @1 1\nbytes @1 8\n")
+    assert [r["rva"] for r in slots["lines"]]==[0x2048],slots
+    assert "+0x2048 is non-executable data" in code["error"],code
+    assert bytes.fromhex(raw["bytes"])==struct.pack("<Q",base+0x2010),raw
     assert second["lines"][0]["rva"]==0x1007 and "if index=1" in second["lines"][0]["text"]
     assert not second["limited"] and not query("--xref=str:0x411","--native-skip=2")["lines"]
     struct.pack_into("<H",data,0x4ca,0)
@@ -1238,6 +1242,19 @@ def check(exe, root):
         path.write_bytes(data)
         bad=query(f"--xref={tag}:0x{pos:x}")
         assert not bad["lines"] and bad["coverage"]=="partial" and "exact hit only" in bad["scope"],bad
+    data=image()
+    budget=8<<20
+    data[0x400:]=b"T"*budget+b"\0\0"
+    struct.pack_into("<I",data,sh+8,budget+2)
+    struct.pack_into("<I",data,sh+16,budget+2)
+    struct.pack_into("<I",data,0x98+56,budget+0x3000)
+    path.write_bytes(data)
+    end=query(f"--xref=str:0x{0x400+budget-1:x}")
+    assert [r["rva"] for r in end["lines"]]==[0x1005],end
+    data[-2]=ord("T")
+    path.write_bytes(data)
+    partial=query("--xref=str:0x401")
+    assert not partial["lines"] and "string start unverified" in partial["scope"],partial
 
     # One populated slot in a sparse table. Constant image displacements and
     # direct table bases occur in real leaf functions without unwind entries.

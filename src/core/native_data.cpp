@@ -90,7 +90,7 @@ std::optional<std::string> Image::float_literal(std::uint32_t rva, unsigned bits
 std::optional<Image::StringSpan> Image::string_span(std::uint32_t hit, bool wide) const {
     // Embedded documents and message catalogs routinely exceed a page. Bound
     // both walks even when a large section consists entirely of printable data.
-    constexpr std::size_t budget=1u<<20;
+    constexpr std::size_t budget=8u<<20;
     const unsigned unit = wide ? 2 : 1;
     const auto *section = readonly_section(hit, unit);
     if (!section) return {};
