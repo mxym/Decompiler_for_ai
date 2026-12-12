@@ -20,12 +20,17 @@ struct Compare {
 struct State {
     std::array<Value,16> regs{};
     Compare compare;
-    bool merge(const State &other) {
+    bool merge(const State &other, bool loop_header) {
         bool changed=false;
         for (unsigned i=0;i<regs.size();++i) {
             auto &old=regs[i];
             const auto &added=other.regs[i];
-            if (old.maximum<added.maximum) { old.maximum=added.maximum; changed=true; }
+            if (old.maximum<added.maximum) {
+                // Widen growing loop counters at the header. A selector still
+                // needs its own fresh upper bound before the table load.
+                old.maximum=loop_header ? UINT64_MAX : added.maximum;
+                changed=true;
+            }
             if (old.rva!=unknown_rva && old.rva!=added.rva) { old.rva=unknown_rva; changed=true; }
         }
         if (compare.reg>=0 && compare!=other.compare) { compare={}; changed=true; }
@@ -152,7 +157,7 @@ std::optional<SwitchBound> switch_bound(const Image &image,std::uint32_t start,s
             id=static_cast<int>(points.size());
             points.push_back({state,true});
             work.push_back(ip);
-        } else if (points[id].state.merge(state) && !points[id].queued) {
+        } else if (points[id].state.merge(state,loop_header && ip==*loop_header) && !points[id].queued) {
             points[id].queued=true;
             work.push_back(ip);
         }

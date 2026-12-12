@@ -413,6 +413,16 @@ def check(exe, root):
             path.write_bytes(program([body])[0])
             view=query("--explain=entry","--native-limit=64")
             assert ("switch (" in str(view))==verified and "1:+0x1025" in str(view),view
+            # The unrelated counter grows by two on every trip. It must not
+            # consume the entire dataflow budget or conceal a base clobber.
+            body[0x35:0x3d]=bytes.fromhex("49 83 c1 02 49 39 c9 75 c9")
+            body[0x0b]=0x32
+            struct.pack_into("<i",body,3,0x56-7)
+            struct.pack_into("<ii",body,0x56,0x1d-0x56,0x25-0x56)
+            body[:0]=bytes.fromhex("45 31 c9")
+            path.write_bytes(program([body])[0])
+            view=query("--explain=entry","--native-limit=64")
+            assert ("switch (" in str(view))==verified and "1:+0x1028" in str(view),view
 
     # Standard GCC-style bounded switch, with a table of signed offsets relative to .rdata.
     data = image()
