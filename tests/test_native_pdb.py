@@ -72,7 +72,8 @@ def record(kind, payload=b""):
 
 def types(pointer=0x1000c, customer=b"Customer", callback=0x2009, storage=b"code", union=b"Code",
           reference=0x1002c, referent=0x2006, array_kind=0x1503, element=0x21, index=0x23, extent=4,
-          method=None, enum_base=None, enum_flags=0, enum_list=0x202d, zero_return=None, result_type=0x75):
+          method=None, enum_base=None, enum_flags=0, enum_list=0x202d, zero_return=None, result_type=0x75,
+          part_fields=0x2022):
     def member(name, tid, offset):
         data = pack("<HHIH", 0x150d, 3, tid, offset) + name + b"\0"
         return data + bytes(range(0xf0 + (-len(data) % 4), 0xf0, -1))
@@ -124,7 +125,7 @@ def types(pointer=0x1000c, customer=b"Customer", callback=0x2009, storage=b"code
         record(0x1008, pack("<IHHI", 0x77, 0, 1, 0x2008)),
         record(0x1008, pack("<IHHI", 0x30, 0, 1, 0x2008)),
         record(0x1203, member(b"low", 0x77, 0) + member(b"high", 0x77, 8)),
-        struct(b"Parts", 2, 0x2022, 16),
+        struct(b"Parts", 2, part_fields, 16),
         record(0x1203, member(b"parts", 0x2023, 0) + member(b"value", 0x77, 0)),
         record(0x1506, pack("<HHIH", 2, 0, 0x2024, 16) + b"Wide\0"),
         record(0x1002, pack("<II", referent, reference)),
@@ -511,8 +512,8 @@ def check(exe, root):
     def span(first=0x1b4, length=6, section=1, offset=0, gap=b""):
         return record(0x1142, pack("<IIHH", offset, first, section, length) + gap)
 
-    def storage(*records):
-        local.write_bytes(pdb(stack=b"".join(records)))
+    def storage(*records, **options):
+        local.write_bytes(pdb(stack=b"".join(records), **options))
         result = query("--explain=11b0")
         assert "PDB void local_post" in result["scope"], result
         return body(result)
@@ -540,6 +541,48 @@ def check(exe, root):
                     (var(), span(), var(), span(offset=8), frame())):
         result = storage(*records)
         assert result.count("[rsp]") == 2, result
+
+    # Unsupported overlapping members in one object cannot hide a
+    # distinct, independently described scalar elsewhere in the frame.
+    overlap = (var(b"event", 0x2023), span(offset=8))
+    kept = storage(var(), span(), *overlap, frame(), part_fields=0x201a)
+    assert "amount=cents" in kept and "eax=amount" in kept, kept
+    hidden = storage(var(b"event", 0x2023), span(), frame(), part_fields=0x201a)
+    assert hidden.count("[rsp]") == 2, hidden
+
+    # Keep the PE and PDB boundaries fixed while varying a single access.
+    def access(instruction, *records):
+        patch = bytes.fromhex(instruction)
+        assert len(patch) <= 6
+        data = image(external)
+        data[512+0x1b4:512+0x1ba] = patch.ljust(6, b"\x90")
+        dll.write_bytes(data)
+        return storage(*records, frame())
+
+    header = (var(b"draft", 0x2013), span())
+    assert "draft.totals.amount=cents" in access("89 54 24 04", *header)
+    assert "mem32[&draft.totals.amount]" in body(query("--decompile=11b0"))
+    raw = body(query("--function-asm=11b0"))
+    assert "[rsp" in raw and "draft" not in raw, raw
+    assert "draft.rates[1]" in access("0f b7 44 24 0e", *header)
+    assert "rax=draft.buyer" in access("48 8b 44 24 10", *header)
+    assert "rax=&draft" in access("48 8d 04 24", *header)
+    assert "rax=&amount" in access("48 8d 44 24 08", var(), span(offset=8))
+    array = (var(b"costs", 0x2029), span())
+    assert "costs[1]" in access("0f b7 44 24 02", *array)
+    assert "rax=&costs" in access("48 8d 04 24", *array)
+    for instruction in ("8b 04 24", "8a 04 24", "0f b7 44 24 01", "0f b7 44 24 04"):
+        assert "costs" not in access(instruction, *array)
+    # Narrow, crossing, padding, indexed and truncated addresses.
+    for instruction in ("0f b7 44 24 04", "48 8b 44 24 04", "8a 44 24 0a",
+                        "48 8d 04 84", "8d 04 24", "48 8d 44 24 01"):
+        assert "draft" not in access(instruction, *header)
+    for records in ((var(b"draft", 0x2013), span(offset=24)),
+                    (var(b"draft", 0x2013, 8), span()),
+                    (var(b"draft", 0x2013), span(length=3)),
+                    (*header, var(), span(offset=4))):
+        assert "draft" not in access("89 54 24 04", *records)
+    assert "draft" not in access("48 8b 04 24", var(b"draft", 0x201b), span())
 
 
 if __name__ == "__main__":

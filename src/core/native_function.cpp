@@ -223,6 +223,9 @@ std::string assembly_text(const ZydisFormatter &fmt, const Image &image, std::ui
 std::string location(const Image &image, std::uint32_t ip, const FunctionOp &op, const ZydisDecodedOperand &v,
                      bool include_segment, std::string_view base_value = {}) {
     const auto &mem = v.mem;
+    if (op.names && op.ins.mnemonic==ZYDIS_MNEMONIC_LEA && &v==&op.ops[1] &&
+        mem.base==ZYDIS_REGISTER_RSP && base_value.empty() && !op.names->inputs[1].empty())
+        return op.names->inputs[1];
     std::string expr;
     if (mem.base == ZYDIS_REGISTER_RIP || mem.base == ZYDIS_REGISTER_EIP) {
         ZyanU64 va;
@@ -477,7 +480,7 @@ void analyze_flags(const Image &image,FunctionCode &code) {
     std::vector<Node> nodes;
     nodes.reserve(code.ops.size());
     for (auto &[ip, op] : code.ops) {
-        op.flags_index = static_cast<std::uint16_t>(nodes.size());
+        op.flow_index = static_cast<std::uint16_t>(nodes.size());
         nodes.push_back({ip, op, flags.access(op)});
     }
 
@@ -489,7 +492,7 @@ void analyze_flags(const Image &image,FunctionCode &code) {
         const auto cat = ins.meta.category;
         ZyanU32 target_flags = arithmetic_flags;
         if ((cat == ZYDIS_CATEGORY_COND_BR || cat == ZYDIS_CATEGORY_UNCOND_BR) && n.op.destination) {
-            auto &target = nodes[n.op.destination->flags_index];
+            auto &target = nodes[n.op.destination->flow_index];
             n.next_jump = target.first_jump;
             target.first_jump = i;
             target_flags = 0;

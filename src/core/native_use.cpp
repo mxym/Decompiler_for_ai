@@ -52,18 +52,11 @@ Effect access(const Image &image,std::uint32_t ip,const FunctionOp &op,Reg targe
     }
     // Calls can observe private arguments even in otherwise volatile GPRs.
     if (!ordinary(ins)) return Effect::Unproved;
-    const auto *args=op.ops;
     ZydisDecodedOperand all[ZYDIS_MAX_OPERAND_COUNT];
     // The function cache has only visible operands. Recover implicit
     // dependencies such as CL in a variable shift or AH in SAHF.
-    if (ins.operand_count!=ins.operand_count_visible) {
-        const auto bytes=image.at(ip,true);
-        ZydisDecodedInstruction decoded;
-        if (bytes.size()<ins.length || !ZYAN_SUCCESS(ZydisDecoderDecodeFull(&intel_decoder().decoder,
-            bytes.data(),ins.length,&decoded,all)) || decoded.length!=ins.length ||
-            decoded.mnemonic!=m || decoded.operand_count!=ins.operand_count) return Effect::Unproved;
-        args=all;
-    }
+    const auto args=data_operands(image,ip,op,all);
+    if (!args.data()) return Effect::Unproved;
     if ((m==ZYDIS_MNEMONIC_XOR || m==ZYDIS_MNEMONIC_SUB) && ins.operand_count_visible==2 &&
         args[0].type==ZYDIS_OPERAND_TYPE_REGISTER && args[1].type==ZYDIS_OPERAND_TYPE_REGISTER &&
         args[0].reg.value==args[1].reg.value && args[0].size>=32 && full(args[0].reg.value)==target)
@@ -71,8 +64,7 @@ Effect access(const Image &image,std::uint32_t ip,const FunctionOp &op,Reg targe
     // Check every read before accepting a write, including the address
     // input of a load that writes its own base register.
     bool killed=false;
-    for (unsigned i=0;i<ins.operand_count;++i) {
-        const auto &v=args[i];
+    for (const auto &v:args) {
         if (v.type==ZYDIS_OPERAND_TYPE_MEMORY && (full(v.mem.base)==target || full(v.mem.index)==target))
             return Effect::Unproved;
         if (v.type!=ZYDIS_OPERAND_TYPE_REGISTER || full(v.reg.value)!=target) continue;

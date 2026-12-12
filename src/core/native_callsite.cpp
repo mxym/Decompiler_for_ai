@@ -119,22 +119,20 @@ struct Copies {
         }
         // The function cache omits hidden operands. Account for MUL, CDQ,
         // string instructions, and conditional or partial register writes.
-        const auto *args=op.ops;
+        // RSP is never an entry copy. Only POP's visible destination
+        // can overwrite a tracked register.
+        if (ins.mnemonic==ZYDIS_MNEMONIC_PUSH) return;
         ZydisDecodedOperand all[ZYDIS_MAX_OPERAND_COUNT];
-        if (ins.operand_count>ins.operand_count_visible) {
-            const auto src=image.at(ip,true);
-            ZydisDecodedInstruction decoded;
-            if (!ZYAN_SUCCESS(ZydisDecoderDecodeFull(&intel_decoder().decoder,src.data(),src.size(),&decoded,all)) ||
-                decoded.length!=ins.length || decoded.operand_count!=ins.operand_count) {
-                regs={};
-                return;
-            }
-            args=all;
+        const auto args=ins.mnemonic==ZYDIS_MNEMONIC_POP ?
+            std::span<const ZydisDecodedOperand>(op.ops,ins.operand_count_visible) : data_operands(image,ip,op,all);
+        if (!args.data()) {
+            regs={};
+            return;
         }
-        for (unsigned i=0;i<ins.operand_count;++i) {
-            const auto &v=args[i];
-            if (v.type==ZYDIS_OPERAND_TYPE_REGISTER && (v.actions&ZYDIS_OPERAND_ACTION_MASK_WRITE) &&
-                bit(v.reg.value)) regs[full(v.reg.value)-ZYDIS_REGISTER_RAX]=0;
+        for (const auto &v:args) {
+            if (v.type!=ZYDIS_OPERAND_TYPE_REGISTER || !(v.actions&ZYDIS_OPERAND_ACTION_MASK_WRITE)) continue;
+            const auto r=full(v.reg.value);
+            if (r>=ZYDIS_REGISTER_RAX && r<=ZYDIS_REGISTER_R15) regs[r-ZYDIS_REGISTER_RAX]=0;
         }
     }
 };
@@ -142,22 +140,25 @@ struct Copies {
 // Track copies only for already grouped, untyped register snapshots. A
 // changed join must be propagated again, including through loop back edges.
 // Do not publish provisional states if the small local budget is exhausted.
-void entry_copies(const Image &image,const FunctionCode &code,FunctionBody &body,U32 entry,U32 last) {
+void entry_copies(const Image &image,FunctionCode &code,FunctionBody &body,U32 entry,U32 last) {
     if (code.ops.empty() || code.ops.size()>384 || !code.partial.empty() ||
         code.ops.begin()->first!=entry || !code.jumps.empty() || !code.switches.empty()) return;
     // A local CALL can enter the setup again with other registers, even
     // when it follows the last snapshot and there is no backward jump.
-    for (const auto &[ip,op]:code.ops)
-        if (op.ins.meta.category==ZYDIS_CATEGORY_CALL && op.direct &&
-            *op.direct>=entry && code.ops.contains(*op.direct)) return;
+    std::uint16_t count=0;
+    for (auto &[ip,op]:code.ops) {
+        const bool call=op.ins.meta.category==ZYDIS_CATEGORY_CALL;
+        if (call && op.destination) return;
+        if (call || op.incoming) op.flow_index=count++;
+    }
     const auto args=slots(image);
     Copies start;
     for (unsigned i=0;i<args.size();++i) start.regs[args[i]-ZYDIS_REGISTER_RAX]=i+1;
-    struct Call { Copies before; unsigned preserved=0; };
+    // A call which is itself a jump target needs just one merged state.
+    struct Point { Copies before; unsigned preserved=0; bool reached=false; };
     using Iter=decltype(code.ops)::const_iterator;
     std::vector<std::pair<Iter,Copies>> work{{code.ops.begin(),start}};
-    std::map<U32,Copies> joins;
-    std::map<U32,Call> calls;
+    std::vector<Point> points(count);
     unsigned probes=16,budget=768;
     while (!work.empty()) {
         auto [it,state]=work.back();
@@ -167,21 +168,28 @@ void entry_copies(const Image &image,const FunctionCode &code,FunctionBody &body
             --budget;
             const auto &[ip,op]=*it;
             const auto &ins=op.ins;
-            if (op.incoming) {
-                auto [join,first]=joins.emplace(ip,state);
-                if (!first && !join->second.merge(state)) break;
-                state=join->second;
-            }
+            if (!code.back_edge && ip>last) break;
             const auto kind=ins.meta.category;
+            bool first=false;
+            if (op.incoming || kind==ZYDIS_CATEGORY_CALL) {
+                auto &point=points[op.flow_index];
+                first=!point.reached;
+                if (first) {
+                    point.reached=true;
+                    point.before=state;
+                } else {
+                    if (!point.before.merge(state)) break;
+                    state=point.before;
+                }
+            }
             if (kind==ZYDIS_CATEGORY_CALL) {
-                auto [call,first]=calls.try_emplace(ip,Call{state});
-                if (!first) call->second.before.merge(state);
                 if (op.no_return || (!code.back_edge && ip>=last)) break;
+                auto &call=points[op.flow_index];
                 if (first) {
                     const auto live=state.candidates(image.sysv_abi());
-                    call->second.preserved=preserved_call_registers(image,ip,op,live,probes);
+                    call.preserved=preserved_call_registers(image,ip,op,live,probes);
                 }
-                state.cross_call(call->second.preserved);
+                state.cross_call(call.preserved);
             } else {
                 if (op.no_return || terminal_instruction(ins,image.pe.subsystem)) break;
                 state.step(image,ip,op);
@@ -200,12 +208,12 @@ void entry_copies(const Image &image,const FunctionCode &code,FunctionBody &body
     for (auto &row:body.rows) {
         if (row.kind!=BodyRowKind::CallSetup) continue;
         auto setup=code.ops.find(row.rva);
-        const auto call=calls.find(std::next(setup,row.count)->first);
-        if (call==calls.end()) continue;
+        const auto &call=points[row.op->flow_index];
+        if (!call.reached) continue;
         for (unsigned i=0;i<row.count;++i,++setup) {
             const auto &op=setup->second;
             if (!register_copy(op) || op.names || op.ops[0].reg.value==op.ops[1].reg.value) continue;
-            const auto copy=call->second.before.regs[full(op.ops[0].reg.value)-ZYDIS_REGISTER_RAX];
+            const auto copy=call.before.regs[full(op.ops[0].reg.value)-ZYDIS_REGISTER_RAX];
             const auto index=copy&Copies::slot;
             if (!index || ((copy&Copies::narrow) && op.ops[0].size==64) ||
                 args[index-1]==full(op.ops[1].reg.value)) continue;

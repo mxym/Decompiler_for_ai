@@ -124,19 +124,6 @@ std::vector<Iter> forward_order(const Image &image,FunctionCode &code,U32 start,
     return order;
 }
 
-// Visible operands are already decoded. Ask for the complete instruction
-// only when an implicit write could invalidate a pointer or a spill.
-const ZydisDecodedOperand *all_operands(const Image &image,U32 ip,const FunctionOp &op,
-                                        ZydisDecodedOperand (&args)[ZYDIS_MAX_OPERAND_COUNT]) {
-    if (op.ins.operand_count==op.ins.operand_count_visible) return op.ops;
-    const auto bytes=image.at(ip,true);
-    ZydisDecodedInstruction full;
-    if (bytes.empty() || !ZYAN_SUCCESS(ZydisDecoderDecodeFull(&intel_decoder().decoder,
-        bytes.data(),bytes.size(),&full,args)) || full.length!=op.ins.length ||
-        full.operand_count!=op.ins.operand_count) return nullptr;
-    return args;
-}
-
 bool unknown_effect(const ZydisDecodedInstruction &ins) {
     switch (ins.meta.category) {
     case ZYDIS_CATEGORY_SYSCALL: case ZYDIS_CATEGORY_SYSRET: case ZYDIS_CATEGORY_INTERRUPT:
@@ -218,10 +205,9 @@ State stable_inputs(const Image &image,const FunctionCode &code,U32 head,const S
             }
         }
         ZydisDecodedOperand args[ZYDIS_MAX_OPERAND_COUNT];
-        const auto *operands=all_operands(image,ip,op,args);
-        if (!operands) return {};
-        for (unsigned j=0;j<op.ins.operand_count;++j) {
-            const auto &v=operands[j];
+        const auto operands=data_operands(image,ip,op,args);
+        if (!operands.data()) return {};
+        for (const auto &v:operands) {
             if (v.type==ZYDIS_OPERAND_TYPE_REGISTER && (v.actions&ZYDIS_OPERAND_ACTION_MASK_WRITE))
                 block.kill|=active&(1u<<slot(v.reg.value));
         }
@@ -372,9 +358,9 @@ struct InputSpills {
             const auto &ins=op.ins;
             if (ins.meta.category==ZYDIS_CATEGORY_CALL) return false;
             ZydisDecodedOperand args[ZYDIS_MAX_OPERAND_COUNT];
-            const auto *operands=all_operands(image,pos,op,args);
-            if (!operands) return false;
-            for (unsigned n=0;n<ins.operand_count;++n) {
+            const auto operands=data_operands(image,pos,op,args);
+            if (!operands.data()) return false;
+            for (unsigned n=0;n<operands.size();++n) {
                 const auto &v=operands[n];
                 if (!(v.actions&ZYDIS_OPERAND_ACTION_MASK_WRITE)) continue;
                 if (v.type==ZYDIS_OPERAND_TYPE_REGISTER) {
@@ -386,7 +372,7 @@ struct InputSpills {
                         if (area->contains(base,offset)) { touched_input=true; continue; }
                     }
                     if (!frame_slot(v,ins.address_width) || v.mem.base!=base || !v.size || v.size>512 ||
-                        v.size%8 || bit_string_index(ins,operands)) return false;
+                        v.size%8 || bit_string_index(ins,operands.data())) return false;
                     const auto at=v.mem.disp.value;
                     if (at>=offset+8 || at+v.size/8<=offset) continue;
                     const auto saved=std::ranges::find(stores,pos,&Store::ip);
@@ -867,14 +853,14 @@ void Project::bind(const Image &image,U32 entry,FunctionCode &code,const FieldCa
         // without mentioning it among the visible operands.
         if (!saved.empty() || std::any_of(state.begin(),state.end(),[](auto p){return p.path!=0;})) {
             ZydisDecodedOperand args[ZYDIS_MAX_OPERAND_COUNT];
-            const auto *operands=all_operands(image,ip,op,args);
-            if (!operands) {
+            const auto operands=data_operands(image,ip,op,args);
+            if (!operands.data()) {
                 wrapper=false;
                 state={};
                 moved={};
                 saved.clear();
                 frame=false;
-            } else for (unsigned i=0;i<ins.operand_count;++i) {
+            } else for (unsigned i=0;i<operands.size();++i) {
                 const auto &v=operands[i];
                 if (!(v.actions&ZYDIS_OPERAND_ACTION_MASK_WRITE)) continue;
                 if (v.type==ZYDIS_OPERAND_TYPE_REGISTER && slot(v.reg.value)<16) {
@@ -912,8 +898,8 @@ void Project::bind(const Image &image,U32 entry,FunctionCode &code,const FieldCa
             // After a call the last tracked register can be gone. Reject
             // non-stack stores without changing ordinary frame tracking.
             ZydisDecodedOperand args[ZYDIS_MAX_OPERAND_COUNT];
-            const auto *values=all_operands(image,ip,op,args);
-            if (!values || std::ranges::any_of(std::span(values,ins.operand_count),[&](const auto &v) {
+            const auto values=data_operands(image,ip,op,args);
+            if (!values.data() || std::ranges::any_of(values,[&](const auto &v) {
                 return v.type==ZYDIS_OPERAND_TYPE_MEMORY && (v.actions&ZYDIS_OPERAND_ACTION_MASK_WRITE) &&
                        !stack_slot(v);
             })) wrapper=false;

@@ -831,7 +831,7 @@ struct Reader {
 // A frame-relative range belongs only to the immediately preceding
 // S_LOCAL. Ignore nested scopes, compiler-generated symbols, gaps, and
 // all bases except the fixed RSP explicitly identified by S_FRAMEPROC.
-PdbTypes::Locals read_locals(const Types &types,const Procedure &proc,const Function &fn,
+PdbTypes::Locals read_locals(const Types &types,Layouts &layouts,const Procedure &proc,const Function &fn,
                              unsigned section,U32 offset) {
     PdbTypes::Locals result;
     const auto &stream=proc.stream;
@@ -889,6 +889,7 @@ PdbTypes::Locals read_locals(const Types &types,const Procedure &proc,const Func
         }
         p+=n;
     }
+    unsigned field_budget=1024;
     for (const auto &v:candidates) {
         if (v.disp>=result.frame) continue;
         // A repeated source name would collapse two distinct locations
@@ -896,10 +897,35 @@ PdbTypes::Locals read_locals(const Types &types,const Procedure &proc,const Func
         if (std::any_of(candidates.begin(),candidates.end(),[&](const Candidate &other) {
             return other.name==v.name && (other.disp!=v.disp || other.id!=v.id);
         })) continue;
-        const auto t=resolve(types,v.id);
-        if (!t.size || t.size>8 || t.size>result.frame-v.disp || t.array_count ||
-            t.embedded || t.name.ends_with('&')) continue;
-        result.slots.push_back({v.name,v.first,v.last,v.disp,t.size*8});
+        // Keep the whole variable as one interval, including padding.
+        // A competing location must rule out a name even when its own
+        // fields cannot be represented (union, bit field, unknown type).
+        const auto t=resolve(types,v.id,Use::Field);
+        PdbTypes::Locals::Slot slot{v.name,v.first,v.last,v.disp,t.size,{}};
+        if (t.embedded) {
+            try {
+                const auto &layout=layouts.get(types,t.embedded);
+                if (!layout.size || layout.size>result.frame-v.disp) continue;
+                slot.bytes=layout.size;
+                if (layout.fields.size()<=field_budget) {
+                    field_budget-=static_cast<unsigned>(layout.fields.size());
+                    for (const auto &field:layout.fields) {
+                        if (!field.union_list)
+                            slot.fields.push_back({field.name,field.offset,field.type.size,field.type.array_count});
+                    }
+                }
+            } catch (const InvalidPdb &) {
+                // Anonymous unions can have overlapping direct members.
+                // Keep only the enclosing storage, not those alternatives.
+                const auto tag=types.definition(t.embedded);
+                if (tag.forward || !tag.size || tag.size>result.frame-v.disp) continue;
+                slot.bytes=tag.size;
+            }
+        } else {
+            if (!t.size || t.size>result.frame-v.disp || t.name.ends_with('&')) continue;
+            slot.fields.push_back({{},0,t.size,t.array_count});
+        }
+        result.slots.push_back(std::move(slot));
     }
     return result;
 }
@@ -1008,7 +1034,7 @@ std::optional<DebugTypes::Function> PdbTypes::lookup(const Image &image,std::uin
                 if (locals) {
                     const auto range=image.function_range(entry);
                     if (range && range->first==entry && range->second-entry==proc.size) {
-                        try { *locals=read_locals(state->types,proc,fn,i+1,entry-s.rva); }
+                        try { *locals=read_locals(state->types,state->layouts,proc,fn,i+1,entry-s.rva); }
                         catch (const InvalidPdb &) {} // locals cannot invalidate a confirmed signature
                     }
                 }

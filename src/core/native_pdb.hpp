@@ -13,9 +13,14 @@ public:
     bool available() const {return state!=nullptr;}
     ~PdbTypes();
     struct Locals {
+        struct Field {
+            std::string name;
+            std::uint32_t offset,bytes,count;
+        };
         struct Slot {
             std::string name;
-            std::uint32_t begin,end,offset,bits;
+            std::uint32_t begin,end,offset,bytes;
+            std::vector<Field> fields;
         };
         std::uint32_t frame=0,saved=0;
         std::vector<Slot> slots;

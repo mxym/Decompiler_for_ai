@@ -23,13 +23,11 @@ unsigned operands(const ZydisDecodedOperand &v) {
 }
 bool implicit_touches(const Image &image,U32 ip,const FunctionOp &op,unsigned forbidden) {
     const auto &ins=op.ins;
-    if (ins.operand_count_visible==ins.operand_count || ins.mnemonic==ZYDIS_MNEMONIC_CALL) return false;
-    const auto bytes=image.at(ip,true);
-    ZydisDecodedInstruction decoded;
+    if (ins.mnemonic==ZYDIS_MNEMONIC_CALL) return false;
     ZydisDecodedOperand args[ZYDIS_MAX_OPERAND_COUNT];
-    if (bytes.empty() || !ZYAN_SUCCESS(ZydisDecoderDecodeFull(&intel_decoder().decoder,bytes.data(),
-        bytes.size(),&decoded,args)) || decoded.length!=ins.length || decoded.mnemonic!=ins.mnemonic) return true;
-    for (unsigned i=decoded.operand_count_visible;i<decoded.operand_count;++i) if (operands(args[i])&forbidden) return true;
+    const auto values=data_operands(image,ip,op,args);
+    if (!values.data()) return true;
+    for (const auto &v:values.subspan(ins.operand_count_visible)) if (operands(v)&forbidden) return true;
     return false;
 }
 bool touches(const Image &image,U32 ip,const FunctionOp &op,unsigned forbidden) {
@@ -522,6 +520,26 @@ bool register_name(std::string_view name) {
     return name.starts_with("xmm") || name.starts_with("ymm") || name.starts_with("zmm");
 }
 
+// A scalar occupies one complete slot. Nested members and fixed arrays
+// use offsets within that same slot, never a guessed enclosing type.
+std::string local_access(const PdbTypes::Locals::Slot &slot,U32 offset,U32 bytes) {
+    if (register_name(slot.name)) return {};
+    const auto within=offset-slot.offset;
+    if (!bytes) return within ? std::string{} : "&"+slot.name;
+    for (const auto &field:slot.fields) {
+        if (within<field.offset || within>=field.offset+field.bytes) continue;
+        const auto delta=within-field.offset;
+        if (field.count) {
+            if (bytes!=field.bytes/field.count || delta%bytes) return {};
+        } else if (delta || bytes!=field.bytes) return {};
+        auto name=slot.name;
+        if (!field.name.empty()) name+="."+field.name;
+        if (field.count) name+="["+std::to_string(delta/bytes)+"]";
+        return name;
+    }
+    return {};
+}
+
 // Every path through a fixed Win64 frame must run its one prologue.
 // The only transitions back to the caller's RSP are contiguous epilogues
 // ending in RET, with no edge into the middle of a restore sequence.
@@ -595,24 +613,37 @@ void bind_pdb_locals(const Image &image,const PdbTypes::Locals &locals,FunctionC
         case ZYDIS_MNEMONIC_MOVSXD: case ZYDIS_MNEMONIC_CMP: case ZYDIS_MNEMONIC_TEST:
         case ZYDIS_MNEMONIC_ADD: case ZYDIS_MNEMONIC_SUB: case ZYDIS_MNEMONIC_INC:
         case ZYDIS_MNEMONIC_DEC: case ZYDIS_MNEMONIC_AND: case ZYDIS_MNEMONIC_OR:
-        case ZYDIS_MNEMONIC_XOR: break;
+        case ZYDIS_MNEMONIC_XOR: case ZYDIS_MNEMONIC_LEA: break;
         default: continue;
         }
         for (unsigned i=0;i<op.ins.operand_count_visible && i<2;++i) {
             const auto &v=op.ops[i];
-            if (!frame_slot(v,op.ins.address_width) || v.mem.base!=ZYDIS_REGISTER_RSP ||
-                v.mem.disp.value<(calls ? 32 : 0) || v.mem.disp.value+v.size/8>allocation) continue;
+            if (v.type!=ZYDIS_OPERAND_TYPE_MEMORY || v.mem.base!=ZYDIS_REGISTER_RSP ||
+                v.mem.disp.value<0 || v.mem.disp.value>=allocation) continue;
+            const bool address=op.ins.mnemonic==ZYDIS_MNEMONIC_LEA;
+            if (address) {
+                if (i!=1 || op.ops[0].size!=64 || op.ins.address_width!=64 ||
+                    v.mem.type!=ZYDIS_MEMOP_TYPE_AGEN || v.mem.index!=ZYDIS_REGISTER_NONE) continue;
+            } else if (!frame_slot(v,op.ins.address_width) || !v.size || v.size%8) continue;
+            const auto offset=static_cast<U32>(v.mem.disp.value);
+            const auto bytes=address ? 0u : v.size/8u;
+            const auto end=offset+(address ? 1 : bytes);
             const PdbTypes::Locals::Slot *match=nullptr;
             for (const auto &slot:locals.slots) {
                 if (ip+op.ins.length<=slot.begin || ip>=slot.end ||
-                    v.mem.disp.value+v.size/8<=slot.offset || v.mem.disp.value>=slot.offset+slot.bits/8) continue;
+                    end<=slot.offset || offset>=slot.offset+slot.bytes) continue;
                 if (match || ip<slot.begin || ip+op.ins.length>slot.end ||
-                    v.mem.disp.value!=slot.offset || v.size!=slot.bits) { match=nullptr; break; }
+                    (calls && slot.offset<32) || offset<slot.offset || end>slot.offset+slot.bytes) {
+                    match=nullptr;
+                    break;
+                }
                 match=&slot;
             }
-            if (!match || register_name(match->name)) continue;
+            if (!match) continue;
+            auto name=local_access(*match,offset,bytes);
+            if (name.empty()) continue;
             auto &names=code.operand_names[ip];
-            names.inputs[i]=match->name;
+            names.inputs[i]=std::move(name);
             op.names=&names;
         }
     }

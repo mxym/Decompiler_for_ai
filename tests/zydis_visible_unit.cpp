@@ -1,4 +1,4 @@
-#include "dfa_visible.h"
+#include "native_decode.hpp"
 #include <array>
 #include <cstdint>
 #include <charconv>
@@ -24,6 +24,20 @@ bool same_decode(const ZydisDecoder &decoder, ZydisVisibleCache &cache, std::spa
     if (std::memcmp(&actual, &reference, sizeof(actual)) ||
         std::memcmp(got, expected, reference.operand_count_visible * sizeof(got[0])))
         return false;
+    if (reference.operand_count_visible!=reference.operand_count && dfa::native::visible_data(actual)) {
+        ZydisDecodedOperand all[ZYDIS_MAX_OPERAND_COUNT];
+        if (!ZYAN_SUCCESS(ZydisDecoderDecodeOperands(&decoder,&context,&reference,all,reference.operand_count)))
+            return false;
+        for (unsigned i=reference.operand_count_visible;i<reference.operand_count;++i) {
+            if (all[i].type!=ZYDIS_OPERAND_TYPE_REGISTER) return false;
+            switch (all[i].reg.value) {
+            case ZYDIS_REGISTER_FLAGS: case ZYDIS_REGISTER_EFLAGS: case ZYDIS_REGISTER_RFLAGS:
+            case ZYDIS_REGISTER_IP: case ZYDIS_REGISTER_EIP: case ZYDIS_REGISTER_RIP:
+                break;
+            default: return false;
+            }
+        }
+    }
     for (unsigned i = 0; i < reference.operand_count_visible; ++i) {
         ZyanU64 a{}, b{};
         const ZyanU64 ip = 0x1400084ff;
@@ -77,6 +91,9 @@ int main() {
     // Reuse one cache across prefixes, decoder modes, truncations and colliding keys.
     auto cache = std::make_unique<ZydisVisibleCache>();
     const std::vector<std::vector<std::uint8_t>> forms{
+        {0x48,0xf7,0xe9}, {0x48,0x0f,0xaf,0xd1}, {0x48,0x6b,0xca,0x02},
+        {0x48,0xd3,0xe2}, {0x48,0x99}, {0x9f}, {0xe2,0xfe}, {0xe3,0xfe}, {0xf3,0xa4},
+        {0x0f,0x45,0xd6}, {0x0f,0x94,0xc0}, {0x66,0x0f,0x2e,0xda}, {0x0f,0xab,0x04,0x24},
         {0x48,0x83,0x44,0x8d,0x81,0xf9}, {0x48,0x83,0x44,0x8d,0x7e,0x02},
         {0x4c,0x8b,0x0d,0x01,0x00,0x00,0x80}, {0x4c,0x8b,0x0d,0xf0,0xff,0xff,0x7f},
         {0x48,0xc7,0x05,1,2,3,4,5,6,7,8}, {0x48,0xc7,0x05,0xff,0xfc,0xfb,0xfa,0xfe,0xfd,0xfc,0xfb},

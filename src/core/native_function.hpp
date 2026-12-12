@@ -1,6 +1,7 @@
 #pragma once
 
 #include "native_image.hpp"
+#include "native_decode.hpp"
 #include "native_switch.hpp"
 #include "native_flow.hpp"
 #include "dfa/native_query.hpp"
@@ -37,7 +38,8 @@ struct FunctionOp {
     FunctionOp *destination = nullptr;
     const OperandNames *names = nullptr;
     std::uint32_t incoming = 0;
-    std::uint16_t flags_index = 0;
+    // Pass-local scratch, first for flag propagation, then call input joins.
+    std::uint16_t flow_index = 0;
     enum Pair : std::uint8_t { Single, Either, Bypass };
     std::uint8_t comparisons : 3 = 0;
     std::uint8_t tests_result : 1 = 0;
@@ -52,6 +54,20 @@ struct FunctionOp {
     bool inline_guard : 1 = false;
     bool no_return : 1 = false;
 };
+
+// An empty span with null data denotes a failed full decode. An instruction
+// without data operands returns an empty span anchored at its cached array.
+inline std::span<const ZydisDecodedOperand> data_operands(
+    const Image &image,std::uint32_t ip,const FunctionOp &op,ZydisDecodedOperand (&all)[ZYDIS_MAX_OPERAND_COUNT]) {
+    const auto &ins=op.ins;
+    if (visible_data(ins)) return {op.ops,ins.operand_count_visible};
+    ZydisDecodedInstruction decoded;
+    const auto src=image.at(ip,true);
+    if (src.size()<ins.length || !ZYAN_SUCCESS(ZydisDecoderDecodeFull(&intel_decoder().decoder,
+        src.data(),ins.length,&decoded,all)) || decoded.length!=ins.length || decoded.mnemonic!=ins.mnemonic ||
+        decoded.operand_count!=ins.operand_count || decoded.operand_count_visible!=ins.operand_count_visible) return {};
+    return {all,decoded.operand_count};
+}
 
 struct FieldCall {
     struct Input {
