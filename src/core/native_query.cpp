@@ -353,7 +353,8 @@ struct FunctionLocations {
     std::span<const std::uint64_t> reader_entries{};
     std::uint64_t selected_reader=0;
 
-    native::InstructionPosition position(native::FlowRange range,std::uint32_t at) const {
+    native::InstructionPosition position(native::FlowRange range,std::uint32_t at,
+                                         std::uint32_t *interior_start=nullptr) const {
         using Position=native::InstructionPosition;
         if (recent) for (const auto &fn:*recent) {
             if (fn.verified_owner!=range || !fn.code || fn.code->overlap) continue;
@@ -362,12 +363,15 @@ struct FunctionLocations {
             if (it!=ops.begin()) {
                 --it;
                 if (it->first==at) return Position::Start;
-                if (at-it->first<it->second.ins.length) return Position::Interior;
+                if (at-it->first<it->second.ins.length) {
+                    if (interior_start) *interior_start=it->first;
+                    return Position::Interior;
+                }
             }
             if (fn.code->resume_rva==at) return Position::Fallthrough;
         }
         if (!session) session.emplace(image,gpu);
-        return session->position(range,at);
+        return session->position(range,at,interior_start);
     }
     static bool known(native::InstructionPosition position) {
         return position==native::InstructionPosition::Start || position==native::InstructionPosition::Fallthrough;
@@ -450,7 +454,8 @@ NativeAnswer query_image(const native::Image &image, const std::filesystem::path
         answer.error = "image header declares no entry point";
         return answer;
     }
-    auto rva=image.resolve(address);
+    const bool search_asm=mode==NativeMode::Assembly && (address.starts_with("str:") || address.starts_with("wstr:"));
+    auto rva=search_asm ? image.resolve("off:"+std::string(address.substr(address.find(':')+1))) : image.resolve(address);
     std::optional<std::uint32_t> case_index;
     const bool body=mode==NativeMode::Explain || mode==NativeMode::Decompile;
     if (!rva && body && address.ends_with(']')) {
@@ -518,9 +523,27 @@ NativeAnswer query_image(const native::Image &image, const std::filesystem::path
         return native::local_query(image,mode,*rva,*rva,reg,limit);
     }
     if (mode == NativeMode::Assembly) {
-        const auto bytes = image.at(*rva, true);
+        // A literal can start in the immediate or displacement of a longer
+        // instruction. Keep ordinary RVAs and explicit file offsets exact.
+        auto start=*rva;
+        bool known=!search_asm;
+        if (search_asm && !image.at(start,true).empty()) {
+            const auto home=image.function_home(start);
+            const auto root=home ? std::optional{home->first} : locations.candidate(start);
+            if (root) {
+                const native::FlowRange range{*root,home ? std::optional{home->second} : std::nullopt};
+                const auto pos=locations.position(range,*rva,&start);
+                known=locations.known(pos) || pos==native::InstructionPosition::Interior;
+            }
+        }
+        const auto bytes = image.at(start, true);
         if (bytes.empty()) return selection_error("address has no file-backed executable bytes");
-        assembly_span(image,bytes,*rva,limit,false,answer);
+        assembly_span(image,bytes,start,limit,false,answer);
+        locations.qualify(answer,known);
+        if (start!=*rva) {
+            if (!answer.scope.empty()) answer.scope+="; ";
+            answer.scope+="search hit +0x"+native::hex_rva(*rva)+" inside instruction";
+        }
         return answer;
     }
     if (mode == NativeMode::Explain || mode == NativeMode::Decompile || mode == NativeMode::FunctionAssembly ||
@@ -792,7 +815,7 @@ NativeAnswer visit_native_session(const std::filesystem::path &path, std::option
             if (request.mode == NativeMode::References) {
                 std::lock_guard lock(reference_mutex);
                 if (!cache) {
-                    std::string purpose="refs-v21-stack";
+                    std::string purpose="refs-v22-transfers";
                     if (member) purpose+=":zip:"+std::to_string(*member)+":"+std::to_string(crc);
                     std::error_code ec;
                     const auto size=cache_source ? cache_source->size() : member ? std::filesystem::file_size(path,ec) : bytes.size();

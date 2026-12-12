@@ -21,8 +21,8 @@ struct DecodedStep {
 
 inline bool indexed_pointer(const ZydisDecodedInstruction &ins,const ZydisDecodedOperand &v) {
     return ins.address_width==64 && v.type==ZYDIS_OPERAND_TYPE_MEMORY && v.mem.type==ZYDIS_MEMOP_TYPE_MEM &&
-        v.size==64 && v.mem.scale==8 && ZydisRegisterGetClass(v.mem.base)==ZYDIS_REGCLASS_GPR64 &&
-        ZydisRegisterGetClass(v.mem.index)==ZYDIS_REGCLASS_GPR64 &&
+        v.size==64 && ZydisRegisterGetClass(v.mem.base)==ZYDIS_REGCLASS_GPR64 &&
+        (v.mem.index==ZYDIS_REGISTER_NONE || ZydisRegisterGetClass(v.mem.index)==ZYDIS_REGCLASS_GPR64) &&
         v.mem.segment!=ZYDIS_REGISTER_FS && v.mem.segment!=ZYDIS_REGISTER_GS;
 }
 

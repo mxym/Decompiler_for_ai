@@ -68,8 +68,12 @@ struct Image {
     std::string export_label(std::uint32_t rva) const;
     bool vectorcall_entry(std::uint32_t rva) const;
     mutable std::once_flag exits_once;
-    mutable std::vector<std::uint32_t> exit_slots;
-    const std::vector<std::uint32_t> &nonreturning_imports() const;
+    struct NoReturnImports {
+        std::vector<std::uint32_t> exits, unwinds;
+        bool empty() const { return exits.empty() && unwinds.empty(); }
+    };
+    mutable NoReturnImports exit_slots;
+    const NoReturnImports &nonreturning_imports() const;
 
     explicit Image(std::span<const std::uint8_t> data) : bytes(data), pe(read_pe_layout(data, &import_directory, &xref_dirs)) {}
 

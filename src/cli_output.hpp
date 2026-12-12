@@ -324,7 +324,8 @@ struct SessionAddresses {
                 const auto &address=rows[i-1];
                 if (selected_reader && storage.empty() && address.entry!=UINT32_MAX)
                     *selected_reader=(address.n<<32)|address.entry;
-                storage+=offsets && mode!=dfa::NativeMode::References ? "off:" : address.prefix;
+                storage+=offsets && mode!=dfa::NativeMode::References && mode!=dfa::NativeMode::Assembly
+                    ? "off:" : address.prefix;
                 storage+="0x";
                 char hex[16];
                 storage.append(hex,std::to_chars(hex,hex+sizeof(hex),address.n,16).ptr);

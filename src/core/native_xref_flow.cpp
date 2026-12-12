@@ -108,6 +108,27 @@ bool flag_branch(const ZydisDecodedInstruction &ins) {
         ((ins.opcode_map==ZYDIS_OPCODE_MAP_DEFAULT && (ins.opcode&0xf0)==0x70) ||
          (ins.opcode_map==ZYDIS_OPCODE_MAP_0F && (ins.opcode&0xf0)==0x80));
 }
+
+// Other guards can exclude individual records inside the upper bound.
+struct IndexGuard {
+    std::uint64_t operand;
+    std::uint32_t conditions;
+    unsigned width, stride;
+    bool test, high;
+    bool accepts(unsigned index,unsigned final_stride) const {
+        const auto mask=value_mask(width), sign=UINT64_C(1)<<(width-1);
+        const auto lhs=((std::uint64_t(index)*(final_stride/stride))>>(high ? 8 : 0)) & mask;
+        const auto rhs=operand & mask;
+        const auto value=test ? lhs & rhs : (lhs-rhs) & mask;
+        auto flags=result_flags(value,sign);
+        if (!test && lhs<rhs) flags|=ZYDIS_CPUFLAG_CF;
+        if (!test && ((lhs^rhs)&(lhs^value)&sign)) flags|=ZYDIS_CPUFLAG_OF;
+        unsigned state=0;
+        for (unsigned i=0;i<flag_names.size();++i)
+            if (flags & flag_names[i]) state|=1u<<i;
+        return (conditions & (1u<<state))!=0;
+    }
+};
 } // namespace
 
 // All incoming paths must agree before using a guard to exclude targets.
@@ -173,46 +194,108 @@ std::optional<std::uint64_t> TransferPaths::constant(const Image &image,std::uin
     return {};
 }
 
-// Follow MOV copies backwards to the base address and to the register used
-// in the unsigned range check. A 32-bit CMP bounds a 64-bit address index
-// only when the code actually zero-extends the selected value.
+// Reconstruct base + index*stride + field. A 32-bit CMP bounds a 64-bit
+// address index only when the code actually zero-extends the selected value.
 bool TransferPaths::pointer_table(const Image &image,FilePointers &slots,std::uint32_t ip,
                                 const ZydisDecodedOperand &memory,TransferTargets &out) const {
     int base=gpr(memory.mem.base),index=gpr(memory.mem.index);
+    unsigned stride=index<0 ? 1 : memory.mem.scale;
+    auto field=memory.mem.disp.value;
     std::optional<std::uint32_t> table;
     unsigned count=0;
     std::optional<std::uint64_t> selected;
-    bool low=false,need_cmp=false,inclusive=false;
-    for (unsigned n=0;n<32 && (!table || !count);++n) {
+    bool low=false;
+    std::uint32_t condition=0;
+    std::array<IndexGuard,16> guards;
+    unsigned filters=0;
+    for (unsigned n=0;n<32;++n) {
         ZydisDecodedInstruction ins;
         ZydisDecodedOperand ops[ZYDIS_MAX_OPERAND_COUNT_VISIBLE];
         bool taken;
-        if (!incoming(image,ip,taken,ins,ops,out,true)) return false;
+        const bool bounded=table && count;
+        if (!incoming(image,ip,taken,ins,ops,out,!bounded)) break;
         const auto m=ins.mnemonic;
-        if (need_cmp) {
-            if (m!=ZYDIS_MNEMONIC_CMP || ops[0].type!=ZYDIS_OPERAND_TYPE_REGISTER || gpr(ops[0].reg.value)!=index ||
-                (ops[0].size!=64 && !(low && ops[0].size==32)) || ops[1].type!=ZYDIS_OPERAND_TYPE_IMMEDIATE ||
-                ops[1].imm.value.u>256) return false;
-            count=static_cast<unsigned>(ops[1].imm.value.u)+inclusive;
-            if (!count || count>256) return false;
-            selected=constant(image,ip,ops[0],out);
-            if (selected && *selected>=count) return false;
-            need_cmp=false;
+        if (condition && (m==ZYDIS_MNEMONIC_CMP || m==ZYDIS_MNEMONIC_TEST) && index>=0 &&
+            ops[0].type==ZYDIS_OPERAND_TYPE_REGISTER && gpr(ops[0].reg.value)==index) {
+            const bool test=m==ZYDIS_MNEMONIC_TEST;
+            const bool self=test && ops[1].type==ZYDIS_OPERAND_TYPE_REGISTER && ops[0].reg.value==ops[1].reg.value;
+            if (!self && ops[1].type!=ZYDIS_OPERAND_TYPE_IMMEDIATE) return false;
+            const auto rhs=self ? UINT64_MAX : ops[1].imm.value.u;
+            const bool inclusive=condition==(cf|zf);
+            if (!count && !test && (inclusive || condition==cf) && rhs<=256 &&
+                (ops[0].size==64 || (low && ops[0].size==32))) {
+                count=static_cast<unsigned>(rhs)+inclusive;
+                if (!count || count>256 || stride<8) return false;
+                selected=constant(image,ip,ops[0],out);
+                if (selected && *selected>=count) return false;
+            } else {
+                if (filters==guards.size() || (low && ops[0].size==64)) return false;
+                guards[filters++]={rhs,condition,ops[0].size,stride,test,high_byte(ops[0].reg.value)};
+            }
+            condition=0;
             continue;
         }
+        condition=0;
         if (ins.meta.category==ZYDIS_CATEGORY_COND_BR) {
-            if (count || !ins.raw.imm[0].is_relative) return false;
-            inclusive=(m==ZYDIS_MNEMONIC_JBE && taken) || (m==ZYDIS_MNEMONIC_JNBE && !taken);
-            if (!inclusive && !((m==ZYDIS_MNEMONIC_JB && taken) || (m==ZYDIS_MNEMONIC_JNB && !taken))) return false;
-            need_cmp=true;
+            // An unrelated field test can guard the call after the address
+            // is formed. Only an adjacent unsigned comparison can bound it.
+            if (!flag_branch(ins)) return false;
+            condition=condition_set(ins.opcode);
+            if (!taken) condition=~condition;
             continue;
         }
-        if (m==ZYDIS_MNEMONIC_NOP || m==ZYDIS_MNEMONIC_ENDBR64 ||
+        if (m==ZYDIS_MNEMONIC_NOP || m==ZYDIS_MNEMONIC_ENDBR64 || m==ZYDIS_MNEMONIC_CMP || m==ZYDIS_MNEMONIC_TEST ||
             (m==ZYDIS_MNEMONIC_JMP && ins.raw.imm[0].is_relative)) continue;
-        if ((m!=ZYDIS_MNEMONIC_MOV && m!=ZYDIS_MNEMONIC_LEA) || ops[0].type!=ZYDIS_OPERAND_TYPE_REGISTER)
-            return false;
+        // After finding the bound and base, check prior adjacent guards
+        // only. Do not trace through a reassignment or another entry.
+        if (bounded) break;
+        if (ins.operand_count_visible<2 || ops[0].type!=ZYDIS_OPERAND_TYPE_REGISTER) return false;
         const auto dst=gpr(ops[0].reg.value);
+        if (dst<0) return false;
         const bool copy=ops[1].type==ZYDIS_OPERAND_TYPE_REGISTER && gpr(ops[1].reg.value)>=0 && m==ZYDIS_MNEMONIC_MOV;
+        if (!table && index<0 && dst==base && ops[0].size==64) {
+            if (m==ZYDIS_MNEMONIC_ADD && ops[1].type==ZYDIS_OPERAND_TYPE_REGISTER) {
+                index=gpr(ops[1].reg.value);
+                if (index<0 || base==index) return false;
+                continue;
+            }
+            if (m==ZYDIS_MNEMONIC_LEA && ins.address_width==64 && gpr(ops[1].mem.index)>=0) {
+                base=gpr(ops[1].mem.base);
+                index=gpr(ops[1].mem.index);
+                if (base<0 || base==index) return false;
+                stride=ops[1].mem.scale;
+                field+=ops[1].mem.disp.value;
+                continue;
+            }
+        }
+        // ADD is commutative. Determine which input is the scaled index
+        // before accepting either input as a static table address.
+        if (!table && !count && index>=0 && stride==1 && !low &&
+            ((dst==base && (m==ZYDIS_MNEMONIC_SHL || m==ZYDIS_MNEMONIC_IMUL)) ||
+             (dst==index && m==ZYDIS_MNEMONIC_LEA && ops[1].mem.base==ZYDIS_REGISTER_RIP)))
+            std::swap(base,index);
+        if (!count && dst==index && ops[0].size==64) {
+            unsigned factor=0;
+            if (m==ZYDIS_MNEMONIC_SHL && ops[1].type==ZYDIS_OPERAND_TYPE_IMMEDIATE && ops[1].imm.value.u<=12)
+                factor=1u<<ops[1].imm.value.u;
+            if (m==ZYDIS_MNEMONIC_IMUL && ins.operand_count_visible==3 &&
+                ops[1].type==ZYDIS_OPERAND_TYPE_REGISTER && ops[2].type==ZYDIS_OPERAND_TYPE_IMMEDIATE &&
+                ops[2].imm.value.u<=4096) {
+                index=gpr(ops[1].reg.value);
+                factor=static_cast<unsigned>(ops[2].imm.value.u);
+            }
+            if (m==ZYDIS_MNEMONIC_LEA && ins.address_width==64 && !ops[1].mem.disp.value &&
+                ops[1].mem.base==ops[1].mem.index && gpr(ops[1].mem.base)>=0) {
+                index=gpr(ops[1].mem.base);
+                factor=1+ops[1].mem.scale;
+            }
+            if (factor) {
+                if (stride>4096/factor || (!table && index==base)) return false;
+                stride*=factor;
+                continue;
+            }
+        }
+        if (m!=ZYDIS_MNEMONIC_MOV && m!=ZYDIS_MNEMONIC_MOVZX && m!=ZYDIS_MNEMONIC_LEA) return false;
         if (!table && dst==base) {
             if (ops[0].size!=64) return false;
             if (copy) base=gpr(ops[1].reg.value);
@@ -226,13 +309,16 @@ bool TransferPaths::pointer_table(const Image &image,FilePointers &slots,std::ui
             low |= ops[0].size==32;
             index=gpr(ops[1].reg.value);
         }
+        if (!table && base==index) return false;
     }
-    if (!table || !count) return false;
-    const auto first=std::int64_t(*table)+memory.mem.disp.value;
-    if (first<0 || first+8*count>image.pe.image_size) return false;
+    if (!table || !count || stride<8) return false;
+    const auto first=std::int64_t(*table)+field;
+    if (first<0 || first+stride*(count-1)+8>image.pe.image_size) return false;
     const auto begin=static_cast<unsigned>(selected.value_or(0));
     for (unsigned i=begin;i<(selected ? begin+1 : count);++i) {
-        const auto target=slots.get(static_cast<std::uint32_t>(first+8*i));
+        if (std::any_of(guards.begin(),guards.begin()+filters,[&](const auto &g){return !g.accepts(i,stride);}))
+            continue;
+        const auto target=slots.get(static_cast<std::uint32_t>(first+stride*i));
         if (!target) out.complete=false;
         else if (std::find(out.values.begin(),out.values.end(),*target)==out.values.end()) out.values.push_back(*target);
     }

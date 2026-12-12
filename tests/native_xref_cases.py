@@ -346,6 +346,81 @@ def check_xref_cases(exe, tmp, image):
                     suffix = "?" if variant == "bad-slot" else "+0x10a0"
                     assert f" -> +0x1080, {suffix}" in text, (variant, page)
 
+    # Records can carry a pointer at a nonzero field offset. The pointer
+    # beside it is a decoy, not another entry of a dense callback array.
+    for variant in ("shift","reverse","imul","scaled","copy","signed","wide","changed","unknown","writable"):
+        data=fresh()
+        stride=24 if variant in ("imul","scaled") else 16
+        for i,target in enumerate((0x1080,0x10a0,0x1080)):
+            struct.pack_into("<QQ",data,0x420+i*stride,base+0x10c0,base+target)
+        if variant=="writable":
+            struct.pack_into("<I",data,0x98+240+40+36,0xc0000040)
+        body=bytearray.fromhex("83 fa 02 77 00 89 d2")
+        if variant=="signed": body[3]=0x7f
+        if variant=="wide": body[5:7]=b"\x90\x90"
+        body+=relative(bytes.fromhex("48 8d 35"),0x1007,0x2020)
+        body+=bytes.fromhex("0f b7 41 0c")
+        if variant=="changed": body+=bytes.fromhex("89 ca")
+        if variant=="unknown": body+=bytes.fromhex("48 d3 e2")
+        elif variant=="imul": body+=bytes.fromhex("48 6b d2 18")
+        elif variant=="scaled": body+=bytes.fromhex("48 8d 14 52")
+        else: body+=bytes.fromhex("48 c1 e2 04")
+        if variant=="scaled":
+            body+=bytes.fromhex("48 8d 74 d6 08")
+        elif variant=="reverse":
+            body+=bytes.fromhex("48 01 f2 48 89 d6")
+        else:
+            body+=bytes.fromhex("48 01 d6")
+        body+=bytes.fromhex("3b 46 10 72 00")
+        guard=len(body)-1
+        if variant=="copy": body+=bytes.fromhex("48 8b 46 08")
+        site=0x1000+len(body)
+        body+=bytes.fromhex("ff d0" if variant=="copy" else "ff 16" if variant=="scaled" else "ff 56 08")
+        body[4],body[guard]=len(body)-5,len(body)-guard-1
+        code(data,0x1000,body+b"\xc3")
+        for target in (0x1080,0x10a0,0x10c0): code(data,target,b"\xc3")
+        answers=query(data,"record-table-"+variant,"1080","10a0","10c0")
+        valid=variant in ("shift","reverse","imul","scaled","copy")
+        edge=line(site,"indirect-call")
+        assert [edge in a["lines"] for a in answers]==[valid,valid,False],(variant,answers)
+        assert ("unresolved calls" not in answers[0]["scope"])==valid,(variant,answers)
+        path=root/f"record-table-{variant}.exe"
+        raw=subprocess.check_output([exe,path,"--session-compact"],env=env,input=b"calls entry\nexplain entry 48\n")
+        for page in map(json.loads,raw.splitlines()):
+            assert (" -> +0x1080, +0x10a0" in str(page))==valid,(variant,page)
+
+    # TEST, a lower bound or a hole can exclude callbacks inside a valid
+    # table. Reversing the order of the guards must not change their effect.
+    for kind,check,allowed in (("nonzero","85 c9 74 00",{1,2,3}),
+                               ("middle","83 f9 01 76 00",{2,3}),
+                               ("odd","f6 c1 01 74 00",{1,3}),
+                               ("hole","83 f9 02 74 00",{0,1,3}),
+                               ("low","f6 c1 02 75 00",{0,1})):
+        for reverse in (False,True):
+            data=fresh()
+            targets=[0x1080+i*16 for i in range(4)]
+            for i,target in enumerate(targets):
+                struct.pack_into("<Q",data,0x420+16*i,base+target)
+                code(data,target,b"\xc3")
+            checks=[bytes.fromhex(s) for s in ("83 f9 03 77 00",check)]
+            if reverse: checks.reverse()
+            body=bytearray(b"".join(checks))+bytes.fromhex("89 c9")
+            body+=relative(bytes.fromhex("48 8d 1d"),0x1000+len(body),0x2020)
+            body+=bytes.fromhex("48 c1 e1 04 48 01 cb")
+            site=0x1000+len(body)
+            body+=bytes.fromhex("ff 13")
+            for j in (len(checks[0]),sum(map(len,checks))):
+                body[j-1]=len(body)-j
+            code(data,0x1000,body+b"\xc3")
+            key=f"index-filter-{kind}-{reverse}"
+            answers=query(data,key,*(f"{v:x}" for v in targets))
+            edge=line(site,"indirect-call")
+            assert {i for i,a in enumerate(answers) if edge in a["lines"]}==allowed,(key,answers)
+            raw=subprocess.check_output([exe,root/(key+".exe"),"--session-compact"],env=env,
+                                        input=b"calls entry\nfunction-asm entry 32\nexplain entry 32\n")
+            for page in map(json.loads,raw.splitlines()):
+                assert {i for i,t in enumerate(targets) if f"+0x{t:x}" in str(page)}==allowed,(key,page)
+
     # A constant index into a bounded table selects exactly one callback.
     # Index two takes the return path before reaching the tail jump.
     for index in (0, 1, 2):

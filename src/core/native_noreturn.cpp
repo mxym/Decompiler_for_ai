@@ -46,15 +46,14 @@ bool NoReturnCalls::candidate_tail(std::uint32_t entry,std::span<const std::uint
         auto closes=[&](std::int32_t disp,bool jump) {
             const auto dest=after+disp;
             return dest>=0 && dest<image.pe.image_size && ((jump && dest>=entry && std::size_t(dest-entry)<code.size()) ||
-                thunk(static_cast<std::uint32_t>(dest)));
+                thunk(static_cast<std::uint32_t>(dest))==Stop::Exit);
         };
         if (n>=2 && code[n-2]==0xeb && closes(static_cast<std::int8_t>(code[n-1]),true)) return true;
         if (n>=5 && (code[n-5]==0xe8 || code[n-5]==0xe9) &&
             closes(xref::detail::signed32(code.data()+n-4),code[n-5]==0xe9)) return true;
         if (n>=6 && code[n-6]==0xff && (code[n-5]==0x15 || code[n-5]==0x25)) {
             const auto slot=after+xref::detail::signed32(code.data()+n-4);
-            if (slot>=0 && slot<image.pe.image_size &&
-                std::binary_search(slots->begin(),slots->end(),static_cast<std::uint32_t>(slot))) return true;
+            if (classify(slot)==Stop::Exit) return true;
         }
         if (code[n-1]!=0x90 && code[n-1]!=0xcc) break;
     }
@@ -75,7 +74,7 @@ NoReturnCalls::NoReturnCalls(const Image &input,bool whole_image) : image(input)
         }
         break;
     }
-    if (slots->empty()) return;
+    if (slots->exits.empty()) return;
     // The global walk sees hundreds of thousands of ordinary functions. Mark
     // potential branch proofs in one pass over unwind rows in address order.
     auto rows=image.at(image.pe.exception.rva);
@@ -101,43 +100,49 @@ NoReturnCalls::NoReturnCalls(const Image &input,bool whole_image) : image(input)
     }
 }
 
-bool NoReturnCalls::through_slot(std::uint32_t ip, bool jump) const {
+NoReturnCalls::Stop NoReturnCalls::classify(std::int64_t slot) const {
+    if (slot<0 || slot>=image.pe.image_size) return Stop::None;
+    const auto addr=static_cast<std::uint32_t>(slot);
+    if (std::binary_search(slots->exits.begin(),slots->exits.end(),addr)) return Stop::Exit;
+    if (std::binary_search(slots->unwinds.begin(),slots->unwinds.end(),addr)) return Stop::Unwind;
+    return Stop::None;
+}
+
+NoReturnCalls::Stop NoReturnCalls::through_slot(std::uint32_t ip, bool jump) const {
     const auto bytes=code_at(ip);
     const auto transfer=xref::near_transfer(bytes);
     if (transfer.length) {
-        if (transfer.reg>=0 || transfer.call==jump) return false;
+        if (transfer.reg>=0 || transfer.call==jump) return Stop::None;
         const auto slot=std::int64_t(ip)+transfer.length+xref::detail::signed32(bytes.data()+transfer.length-4);
-        return slot>=0 && slot<image.pe.image_size &&
-            std::binary_search(slots->begin(),slots->end(),static_cast<std::uint32_t>(slot));
+        return classify(slot);
     }
     ZydisDecodedInstruction ins;
     ZydisDecodedOperand ops[ZYDIS_MAX_OPERAND_COUNT_VISIBLE];
     if (!intel_decoder().read(bytes,ins,ops) ||
-        ins.mnemonic!=(jump ? ZYDIS_MNEMONIC_JMP : ZYDIS_MNEMONIC_CALL)) return false;
+        ins.mnemonic!=(jump ? ZYDIS_MNEMONIC_JMP : ZYDIS_MNEMONIC_CALL)) return Stop::None;
     const auto &v=ops[0];
     if (v.type!=ZYDIS_OPERAND_TYPE_MEMORY || v.size!=64 || v.mem.base!=ZYDIS_REGISTER_RIP ||
-        v.mem.index!=ZYDIS_REGISTER_NONE || v.mem.segment==ZYDIS_REGISTER_FS || v.mem.segment==ZYDIS_REGISTER_GS) return false;
+        v.mem.index!=ZYDIS_REGISTER_NONE || v.mem.segment==ZYDIS_REGISTER_FS || v.mem.segment==ZYDIS_REGISTER_GS) return Stop::None;
     const auto slot=std::int64_t(ip)+ins.length+v.mem.disp.value;
-    return slot>=0 && slot<image.pe.image_size &&
-           std::binary_search(slots->begin(),slots->end(),static_cast<std::uint32_t>(slot));
+    return classify(slot);
 }
 
-bool NoReturnCalls::thunk(std::uint32_t target) const {
+NoReturnCalls::Stop NoReturnCalls::thunk(std::uint32_t target) const {
     for (unsigned i=0;i<5;++i) {
         const auto bytes=code_at(target);
-        if (bytes.empty()) return false;
+        if (bytes.empty()) return Stop::None;
         if (bytes[0]==0xff || (bytes.size()>=2 && (bytes[0]&0xf0)==0x40 && bytes[1]==0xff))
             return through_slot(target,true);
         if (bytes.size()>=4 && std::memcmp(bytes.data(),"\xf3\x0f\x1e\xfa",4)==0) { target+=4; continue; }
-        if (bytes[0]!=0xeb && bytes[0]!=0xe9) return false;
+        if (bytes[0]!=0xeb && bytes[0]!=0xe9) return Stop::None;
         const unsigned length=bytes[0]==0xeb ? 2 : 5;
-        if (bytes.size()<length) return false;
+        if (bytes.size()<length) return Stop::None;
         const auto disp=length==2 ? static_cast<std::int8_t>(bytes[1]) : xref::detail::signed32(bytes.data()+1);
         const auto next=std::int64_t(target)+length+disp;
-        if (next<0 || next>=image.pe.image_size) return false;
+        if (next<0 || next>=image.pe.image_size) return Stop::None;
         target=static_cast<std::uint32_t>(next);
     }
-    return false;
+    return Stop::None;
 }
 
 // A branching wrapper may converge on an exit or a closed loop. Follow both
@@ -145,7 +150,7 @@ bool NoReturnCalls::thunk(std::uint32_t target) const {
 // overlap, undecodable instruction or fall-through out of the range defeats
 // the proof. The cheap tail check only selects candidates for this extra walk.
 bool NoReturnCalls::closed_wrapper(std::uint32_t entry) const {
-    if (!slots->empty() && !pages.empty() && !(entry&15)) {
+    if (!slots->exits.empty() && !pages.empty() && !(entry&15)) {
         const auto &page=pages[entry>>16];
         if (!page || !page->possible_branching[(entry&65535)>>4]) return false;
     }
@@ -185,13 +190,16 @@ bool NoReturnCalls::closed_wrapper(std::uint32_t entry) const {
                         if (top==pending.size()) return false;
                         pending[top++]=target-entry;
                     } else {
-                        const bool exits=thunk(target);
-                        if (exits && !cond) break;
-                        if (!exits && !call) return false;
+                        const auto stop=thunk(target);
+                        if (stop==Stop::Unwind) return false;
+                        if (stop==Stop::Exit && !cond) break;
+                        if (stop==Stop::None && !call) return false;
                     }
                 } else {
                     if (cond) return false;
-                    if (through_slot(entry+off,jump)) break;
+                    const auto stop=through_slot(entry+off,jump);
+                    if (stop==Stop::Unwind) return false;
+                    if (stop==Stop::Exit) break;
                     if (jump) return false;
                 }
             }
@@ -224,12 +232,14 @@ bool NoReturnCalls::wrapper(std::uint32_t entry, unsigned depth) const {
         bytes=bytes.subspan(step.length);
         if (call || jump) {
             if (!step.relative) {
-                if (through_slot(ip,jump)) return fits(after);
+                const auto stop=through_slot(ip,jump);
+                if (stop!=Stop::None) return stop==Stop::Exit && fits(after);
             } else {
                 const auto dest=std::int64_t(after)+step.displacement;
                 if (dest>=0 && dest<image.pe.image_size) {
                     const auto target=static_cast<std::uint32_t>(dest);
-                    if (thunk(target)) return fits(after);
+                    const auto stop=thunk(target);
+                    if (stop!=Stop::None) return stop==Stop::Exit && fits(after);
                     bool tail=jump;
                     if (!tail && (bytes.empty() || bytes[0]==0x90 || bytes[0]==0xcc)) {
                         if (!fits(after)) return false;
@@ -249,11 +259,12 @@ bool NoReturnCalls::wrapper(std::uint32_t entry, unsigned depth) const {
 }
 
 bool NoReturnCalls::prove(std::uint32_t target) const {
-    if (slots->empty()) {
+    if (!slots->empty() && thunk(target)!=Stop::None) return true;
+    if (slots->exits.empty()) {
         const auto bytes=code_at(target);
         if (!has_fastfail_bytes(bytes.first(std::min<std::size_t>(bytes.size(),wrapper_extent)))) return false;
     }
-    return thunk(target) || wrapper(target,3);
+    return wrapper(target,3);
 }
 
 bool NoReturnCalls::cached(std::uint8_t &states, unsigned shift, std::uint32_t target) const {
@@ -267,7 +278,7 @@ bool NoReturnCalls::cached(std::uint8_t &states, unsigned shift, std::uint32_t t
 bool NoReturnCalls::stops(std::uint32_t ip, std::optional<std::uint32_t> direct) {
     if (!slots) slots=&image.nonreturning_imports();
     if (slots->empty() && (!direct || !windows_user_subsystem(image.pe.subsystem))) return false;
-    if (!direct) return through_slot(ip,false);
+    if (!direct) return through_slot(ip,false)!=Stop::None;
     if (!pages.empty() && *direct < image.pe.image_size) {
         if ((*direct & 15) == 0) {
             auto &page = pages[*direct >> 16];

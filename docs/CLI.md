@@ -21,6 +21,12 @@
 
 会话中输入 `calls entry` 可直接查看被调用方。把行中的导出名或 `+0x…` 传给 `explain` 可打开目标，`asm @1` 可核对首行的调用指令。Windows CFG 分派槽显示 `CFG dispatch via rax`，实际被调用方取决于调用时 RAX 的值。
 
+在代码段搜索时，字面量可能落在指令内部。比如 `search-in .text BOOK` 命中比较指令的立即数后，`asm @1 1` 会从已核实的指令起点显示整条比较，并给出命中的 RVA。无法确认边界时会注明。显式输入 `asm off:0x202 1` 始终从指定的文件偏移解码。
+
+对于只读结构体中的回调，`calls`、函数正文和 `xref` 共用可验证的基址、字段偏移、记录步长和下标条件。支持相邻的上下界比较和按位筛选。未知目标保留为间接调用，部分槽无法确认时已解析的候选后会附上 `?`。
+
+已识别的 C++ 抛出和继续展开异常的调用会终止当前顺序路径。用 `handlers` 查看已记录的清理和捕获入口。包含抛出调用的函数仍可能在捕获异常后正常返回。
+
 Windows x64 图形和控制台 PE 中，`int 0x29` 表示 `__fastfail(ecx)`。函数视图和 xref 在该路径停止。若另一条分支到达后面的指令，那些指令仍会收录。用 `linear-asm` 可以按文件中的顺序查看终止点之后的字节。[Microsoft 对 __fastfail 的说明](https://learn.microsoft.com/zh-cn/cpp/intrinsics/fastfail?view=msvc-170)
 
 伪 C 用 `高:低` 拼接两个寄存器。`sdivrem` 和 `udivrem` 按指令位宽同时产生商和余数，除零或商溢出会触发处理器异常。`smulwide` 和 `umulwide` 给出双倍位宽的积，`umulhi` 只取高半。前缀 `s` 表示有符号，`u` 表示无符号。

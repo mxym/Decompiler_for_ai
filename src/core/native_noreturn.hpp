@@ -9,7 +9,7 @@ namespace dfa::native {
 // keep two result bits per aligned call target in touched 64 KiB pages.
 class NoReturnCalls {
     const Image &image;
-    const std::vector<std::uint32_t> *slots=nullptr;
+    const Image::NoReturnImports *slots=nullptr;
     struct Entry { std::uint32_t target=UINT32_MAX; bool stops=false; };
     std::array<Entry,256> recent;
     struct Page {
@@ -30,8 +30,11 @@ class NoReturnCalls {
     }
     bool cached(std::uint8_t &states, unsigned shift, std::uint32_t target) const;
     bool prove(std::uint32_t target) const;
-    bool through_slot(std::uint32_t ip, bool jump) const;
-    bool thunk(std::uint32_t target) const;
+    // A throw has no normal fall-through, but a surrounding catch can return.
+    enum class Stop { None, Exit, Unwind };
+    Stop classify(std::int64_t slot) const;
+    Stop through_slot(std::uint32_t ip, bool jump) const;
+    Stop thunk(std::uint32_t target) const;
     bool candidate_tail(std::uint32_t entry,std::span<const std::uint8_t> code) const;
     bool closed_wrapper(std::uint32_t entry) const;
     bool wrapper(std::uint32_t entry, unsigned depth) const;

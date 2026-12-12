@@ -235,6 +235,7 @@ struct AssemblyListing {
     std::optional<std::uint32_t> resume;
 };
 struct Code : AssemblyListing {
+    bool overlapping=false;
     std::vector<std::uint32_t> labels, incoming;
     std::map<std::uint32_t, SwitchTable> switches;
     JumpEdges jumps;
@@ -261,7 +262,8 @@ Code discover(const Image &image, FlowRange r, std::span<const std::uint8_t> byt
         if (code.partial.empty())
             code.partial = s;
     };
-    bool ordered = true, overlap = false;
+    bool ordered = true;
+    auto &overlap=code.overlapping;
     auto order = [&] {
         if (!ordered && !visited.order(code.ops, r.start))
             std::sort(code.ops.begin(),code.ops.end(),[](const auto &a,const auto &b){return a.ip<b.ip;});
@@ -1479,8 +1481,9 @@ bool FlowSession::has_large_body(FlowRange range) const {
         if (fn.range==range) return fn.code.ops.size()>4096;
     return false;
 }
-InstructionPosition FlowSession::position(FlowRange range,std::uint32_t address) {
+InstructionPosition FlowSession::position(FlowRange range,std::uint32_t address,std::uint32_t *interior_start) {
     const auto &code=state->function_for(range).code;
+    if (interior_start && code.overlapping) return InstructionPosition::Unknown;
     const auto &ops=code.ops;
     const auto absent=code.partial.empty() ? InstructionPosition::Unreached : InstructionPosition::Unknown;
     const auto it=std::upper_bound(ops.begin(),ops.end(),address,[](auto ip,const auto &op){return ip<op.ip;});
@@ -1488,7 +1491,10 @@ InstructionPosition FlowSession::position(FlowRange range,std::uint32_t address)
         const auto &op=it[-1];
         const auto delta=address-op.ip;
         if (!delta) return InstructionPosition::Start;
-        if (delta<op.length) return InstructionPosition::Interior;
+        if (delta<op.length) {
+            if (interior_start) *interior_start=op.ip;
+            return InstructionPosition::Interior;
+        }
         if (delta==op.length && !op.stops()) return InstructionPosition::Fallthrough;
     }
     // The saved continuation is a reachable edge. A near-tail lookup can
@@ -1511,7 +1517,10 @@ InstructionPosition FlowSession::position(FlowRange range,std::uint32_t address)
         if (ip==address) return InstructionPosition::Start;
         const auto op=decode(image,ip,tail,-1);
         if (!op.length || next_known-ip<op.length) break;
-        if (address-ip<op.length) return InstructionPosition::Interior;
+        if (address-ip<op.length) {
+            if (interior_start) *interior_start=ip;
+            return InstructionPosition::Interior;
+        }
         if (op.stops() || op.interrupt || (op.flow==Flow::Call &&
             exit_calls.stops(ip,op.target==missing ? std::nullopt : std::optional{op.target}))) break;
         tail=tail.subspan(op.length);

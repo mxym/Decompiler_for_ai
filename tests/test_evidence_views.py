@@ -322,6 +322,19 @@ def check(exe, root):
     interleaved=[groups[i][j] for j in (0,3,1,2,0) for i in (9,3,8,1,7,0,4,6,5,2)]
     assert session("\n".join(interleaved)+"\n","--gpu=off")==[reference[cmd] for cmd in interleaved]
 
+    # A search hit inside a comparison is not itself an instruction boundary.
+    literal=image()
+    literal[0x200:0x20a]=bytes.fromhex("81 39 42 4f 4f 4b 75 01 c3 c3")
+    path.write_bytes(literal)
+    cmd="search-in .text BOOK\nasm @1 1\nnext\n"
+    for mode in ("--session","--session-compact"):
+        found,asm,more=map(json.loads,run(mode,commands=cmd).stdout.splitlines())
+        assert found["hits"][0]["offset"]==0x202,found
+        assert asm["lines"][0]["rva"]==0x1000 and asm["lines"][0]["text"].startswith("cmp "),asm
+        assert "+0x1002 inside instruction" in asm["scope"] and more["lines"][0]["rva"]==0x1006
+    assert query("--asm=off:202","--native-limit=1")["lines"][0]["rva"]==0x1002
+    assert query("--asm=str:202","--native-limit=1")["lines"][0]["rva"]==0x1000
+
     path.write_bytes(image())
     hit, = session("search ello\n")
     at = hit["hits"][0]["at"]
@@ -834,6 +847,27 @@ def check(exe, root):
     assert not query("--calls=1060")["lines"]
     batch=query("--function-asm=1020,1060")["functions"]
     assert all(item["answer"]==query("--function-asm="+item["address"]) for item in batch)
+    # A throw terminates a normal path, not necessarily the function that
+    # calls the throwing helper. Keep exact module and symbol qualification.
+    for dll, name, stops in (("libstdc++-6.dll","__cxa_throw",True),
+                             ("LIBSTDC++-6.DLL","__cxa_rethrow",True),
+                             ("libgcc_s_seh-1.dll","_Unwind_Resume",True),
+                             ("vcruntime140.dll","_CxxThrowException",True),
+                             ("libgcc_s_seh-1.dll","_Unwind_Resume_or_Rethrow",False),
+                             ("another.dll","__cxa_throw",False)):
+        throw=bytearray(data)
+        for off,label in ((0x450,dll),(0x492,name)):
+            throw[off:off+len(label)+1]=label.encode()+b"\0"
+        # This call through the import thunk precedes a separate cleanup.
+        throw[0x22a:0x230]=bytes.fromhex("e8 51 00 00 00 c3")
+        throw[0x280]=0xc3
+        # And a direct call through the IAT.
+        throw[0x260:0x268]=bytes.fromhex("ff 15 1a 10 00 00 90 c3")
+        path.write_bytes(throw)
+        assert len(query("--function-asm=entry")["lines"])==3
+        assert (len(query("--calls=1020")["lines"])==1)==stops
+        assert (len(query("--function-asm=1060")["lines"])==1)==stops
+        assert (not query("--xref=1080")["lines"])==stops
     # Qualified ordinary and delay imports, including C++ runtime and ordinal
     # names. One unprintable module must not hide another valid descriptor.
     for delayed,opaque in ((False,False),(True,False),(False,True)):

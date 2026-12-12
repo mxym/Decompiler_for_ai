@@ -491,7 +491,7 @@ std::optional<std::uint32_t> Image::import_slot(std::string_view qualified) cons
     return found;
 }
 
-const std::vector<std::uint32_t> &Image::nonreturning_imports() const {
+const Image::NoReturnImports &Image::nonreturning_imports() const {
     if (!import_directory.present) return exit_slots;
     std::call_once(exits_once,[&] {
         std::call_once(import_once,[&] { imports.emplace(import_ranges(*this)); });
@@ -503,7 +503,10 @@ const std::vector<std::uint32_t> &Image::nonreturning_imports() const {
                 (dll.starts_with("api-ms-win-crt-runtime-l1-") && dll.ends_with(".dll"));
             const bool win=dll=="kernel32.dll" || dll=="kernelbase.dll";
             const bool rtl=dll=="ntdll.dll";
-            if (!crt && !win && !rtl) continue;
+            const bool cxx=dll=="libstdc++-6.dll";
+            const bool gcc=dll=="libgcc_s_seh-1.dll";
+            const bool vc=dll=="vcruntime140.dll" || dll=="vcruntime140d.dll";
+            if (!crt && !win && !rtl && !cxx && !gcc && !vc) continue;
             const auto lookup=at(range.lookup);
             for (std::uint32_t i=0;i<range.count;++i) {
                 const auto item=integer<std::uint64_t>(lookup.data()+8ull*i);
@@ -514,9 +517,14 @@ const std::vector<std::uint32_t> &Image::nonreturning_imports() const {
                 if ((crt && (name=="exit" || name=="_exit" || name=="_Exit" || name=="abort" || name=="quick_exit")) ||
                     (win && (name=="ExitProcess" || name=="ExitThread")) ||
                     (rtl && (name=="RtlExitUserProcess" || name=="RtlExitUserThread")))
-                    exit_slots.push_back(range.first+8*i);
+                    exit_slots.exits.push_back(range.first+8*i);
+                else if ((cxx && (name=="__cxa_throw" || name=="__cxa_rethrow")) ||
+                         (gcc && name=="_Unwind_Resume") || (vc && name=="_CxxThrowException"))
+                    exit_slots.unwinds.push_back(range.first+8*i);
             }
         }
+        std::sort(exit_slots.exits.begin(),exit_slots.exits.end());
+        std::sort(exit_slots.unwinds.begin(),exit_slots.unwinds.end());
     });
     return exit_slots;
 }
