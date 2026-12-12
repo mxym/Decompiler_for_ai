@@ -302,9 +302,10 @@ std::vector<U32> frame_rows(const Image &image,const FunctionCode &code,Callees 
             if (op.ins.mnemonic==ZYDIS_MNEMONIC_CALL) call=true;
             else if (adjust(op,ZYDIS_MNEMONIC_SUB)) {
                 allocated=true;
-                keep_stack|=op.live_flags_after!=0;
-            } else if (op.live_flags_after && adjust(op,ZYDIS_MNEMONIC_ADD)) keep_stack=true;
-            else if (!sysv && op.ins.operand_count_visible==2 && op.ops[0].type==ZYDIS_OPERAND_TYPE_MEMORY) {
+                if (op.live_flags_after && !keep_stack) keep_stack=frame_flags_used(image,code,ip,op);
+            } else if (op.live_flags_after && adjust(op,ZYDIS_MNEMONIC_ADD)) {
+                if (!keep_stack) keep_stack=frame_flags_used(image,code,ip,op);
+            } else if (!sysv && op.ins.operand_count_visible==2 && op.ops[0].type==ZYDIS_OPERAND_TYPE_MEMORY) {
                 if (const auto move=slot_move(op)) {
                     // A store of a pushed register inside the local
                     // allocation can be a real use, not another save.
@@ -327,7 +328,7 @@ std::vector<U32> frame_rows(const Image &image,const FunctionCode &code,Callees 
     std::map<U32,Frame> joins;
     std::vector<U32> hidden;
     std::size_t visited=0;
-    bool returned=false;
+    bool exited=false;
     while (!pending.empty()) {
         auto [it,state]=pending.back();
         pending.pop_back();
@@ -346,7 +347,7 @@ std::vector<U32> frame_rows(const Image &image,const FunctionCode &code,Callees 
             if (m==ZYDIS_MNEMONIC_RET) {
                 if (ins.meta.branch_type!=ZYDIS_BRANCH_TYPE_NEAR || ins.operand_width!=64 ||
                     ins.operand_count_visible || state.count || state.allocation || state.active) return {};
-                returned=true;
+                exited=true;
                 break;
             }
             if (op.no_return || terminal_instruction(ins,image.pe.subsystem) ||
@@ -411,6 +412,11 @@ std::vector<U32> frame_rows(const Image &image,const FunctionCode &code,Callees 
                     if ((state.padding || (slots&vectors)) && (!op.direct || !checks.ordinary(*op.direct))) return {};
                 }
                 if (ins.meta.category==ZYDIS_CATEGORY_COND_BR || ins.meta.category==ZYDIS_CATEGORY_UNCOND_BR) {
+                    if (!op.destination && !state.count && !state.allocation && !state.active &&
+                        frame_tail(image,code,ip,op)) {
+                        exited=true;
+                        break;
+                    }
                     if (!op.destination || !op.direct || !op.destination->incoming) return {};
                     const auto target=code.ops.find(*op.direct);
                     if (target==code.ops.end() || &target->second!=op.destination) return {};
@@ -426,7 +432,7 @@ std::vector<U32> frame_rows(const Image &image,const FunctionCode &code,Callees 
             if (++it==code.ops.end() || std::uint64_t(ip)+ins.length!=it->first) return {};
         }
     }
-    if (!returned || visited!=code.ops.size()) return {};
+    if (!exited || visited!=code.ops.size()) return {};
     if (depth && !checked_slots(image,code,all,call,offsets,true)) return {};
     if (keep_stack) std::erase_if(hidden,[&](U32 ip){ return !slot_move(code.ops.find(ip)->second); });
     return hidden;

@@ -72,6 +72,9 @@ bool function_transfer_notes(const Image &image,FunctionRegions &regions,std::sp
                     notes[op.ip]=" ; CFG dispatch via rax";
                 else if (*slot && *slot==guards.check && *slot!=guards.dispatch)
                     notes[op.ip]=" ; CFG check";
+                // A named IAT tail transfer leaves this function. There
+                // is no local destination to recover from the file bytes.
+                else if (jump && ordinary_import_transfer(image,op.ip,ins,v)) continue;
                 else if (auto target=slots.get(*slot)) result.values.push_back(*target);
             }
             if (source.table || source.reg>=0) result=paths.resolve(image,slots,op.ip,source);

@@ -160,6 +160,22 @@ def check(exe, root):
     small = view(guarded, frame)[0]
     assert "[rsp+32]" in small and "return " in small and "pop" not in small, small
 
+    # A separate runtime function that overwrites incoming status flags
+    # can follow a balanced epilogue. Keep the actual jump in the text.
+    def tail(callee, restore="48 83 c4 20 5b", offset=0):
+        body = bytes.fromhex("53 48 83 ec 20 89 cb 85 db 74 0a "+restore)
+        dest = (len(body)+5+6+15)//16*16 + offset
+        jump = b"\xe9" + struct.pack("<i",dest-len(body)-5)
+        data, _ = program([body+jump+bytes.fromhex("48 83 c4 20 5b c3"),bytes.fromhex(callee)])
+        path.write_bytes(data)
+        return tuple(map(text,run(exe,path,["explain entry", "decompile entry","function-asm entry"])))
+    small,full,raw = tail("83 c1 01 89 c8 c3")
+    assert "push" not in small and "rsp" not in small and "jmp +0x1020" in small, small
+    assert all("push" in s and "rsp" in s and "pop" in s for s in (full,raw)), (full,raw)
+    for negative in (tail("11 d0 c3"), tail("c3"), tail("90 83 c1 01 c3",offset=1),
+                     tail("83 c1 01 c3","48 83 c4 18 5b"), tail("83 c1 01 c3","48 83 c4 20 5e")):
+        assert "push" in negative[0] and "rsp" in negative[0], negative
+
 
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as tmp:

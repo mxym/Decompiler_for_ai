@@ -460,6 +460,14 @@ def check_pointer_bases(exe, root):
     assert "rcx = mem64[rax+28]" in text(pe("48 8b 41 1c 48 8b 48 1c ff d3")[2])
     assert "eax = mem32[rcx];" in text(pe("85 d2 74 02 b1 01 8b 01 ff d3")[2])
     assert text(pe("48 89 cb 8b 53 1c 89 53 1c")[0]) == "[bill+28]=edx=[bill+28]"
+    # The machine index keeps its scale and is read before EDX changes.
+    assert "edx = u16(mem16[bill+rdx*2+28])" in text(pe("0f b7 54 51 1c ff d7")[2])
+    assert "edx = u16(mem16[rcx+rcx*2+28])" in text(pe("0f b7 54 49 1c ff d7")[2])
+    indexed, raw, full, _ = pe("48 89 cb 0f b7 54 73 1c ff d7")
+    assert text(indexed) == "call rdi [edx=u16([bill+rsi*2+28])]"
+    assert text(raw).startswith("movzx edx") and "mem16[bill+rsi*2+28]" in text(full)
+    update = text(pe("66 01 54 71 1c 31 c0 ff d3")[2])
+    assert "mem16[bill+rsi*2+28] += dx;" in update and update.count("[bill") == 1, update
     symbols.write_bytes(pdb().replace(b"bill\0", b"r10d\0"))
     assert "rax = mem64[rbx+28];" in text(pe(dispatch)[2])
 
@@ -818,6 +826,44 @@ def check_repeated_imports(exe, root):
     for answer in (guard(tail="11 c0 c3")[0], guard(callee="ff d0")[0],
                    guard(note="1004 ; compare cost\n")[0]):
         assert "test edx" in text(answer) or "test32" in text(answer), answer
+
+    # Only a named import is eligible. A live flag consumer on either
+    # side of the call must still see the original allocation.
+    def pricing(before="",after="",tail=False,slot=0x2080):
+        head = bytes.fromhex("53 48 83 ec 20 89 cb "+before)
+        end = bytes.fromhex("48 83 c4 20 5b")
+        if tail:
+            head += end
+        transfer = bytes.fromhex("ff 25" if tail else "ff 15")
+        body = head+transfer+struct.pack("<i",slot-0x1000-len(head)-6)
+        if not tail:
+            body += bytes.fromhex(after+" 89 d8")+end+b"\xc3"
+        struct.pack_into("<II",data,0x98+136,0x20d0,12)
+        struct.pack_into("<III",data,0x4d0,0x1000,0x1000+len(body),0)
+        data[0x200:0x200+len(body)] = body
+        path.write_bytes(data)
+        return tuple(map(text,run(exe,path,["explain entry","decompile entry","function-asm entry"])))
+    for short, full, raw in (pricing(),pricing(before="85 db",tail=True)):
+        assert "push" not in short and "rsp" not in short and "ReportCost" in short, short
+        assert all("push" in s and "rsp" in s and "pop" in s for s in (full,raw)), (full,raw)
+    for short, _, _ in (pricing(before="11 d3"),pricing(after="11 d3"),pricing(slot=0x20a0),
+                        pricing(before="85 db",tail=True,slot=0x20a0)):
+        assert "push" in short and "rsp" in short, short
+    # Both discovery paths should agree. A missing slot and a delay
+    # import may still lead to local code, so neither proves an exit.
+    def unresolved(expected):
+        commands = ["function-asm entry","explain entry","decompile entry"]
+        answers = run(exe,path,commands)
+        assert all(("unresolved indirect jump" in x["scope"]) == expected for x in answers), answers
+    unresolved(True)
+    pricing(before="85 db",tail=True)
+    unresolved(False)
+    struct.pack_into("<II",data,0x98+120,0,0)
+    struct.pack_into("<II",data,0x98+112+13*8,0x2020,64)
+    struct.pack_into("<8I",data,0x420,1,0x20b0,0,0x2080,0x2070,0,0,0)
+    delayed = pricing(before="85 db",tail=True)[0]
+    assert "ReportCost" in delayed and "push" in delayed, delayed
+    unresolved(True)
 
 
 def check_cpp_imports(exe, root):

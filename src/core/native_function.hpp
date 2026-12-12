@@ -246,6 +246,8 @@ void compact_results(const Image &image,const FunctionCode &code,FunctionBody &b
                      std::span<const std::uint32_t> hidden);
 void bind_stack_inputs(const Image &image,const Project &types,FunctionCode &code);
 void compact_frame(const Image &image,const FunctionCode &code,FunctionBody &body);
+bool frame_tail(const Image &image,const FunctionCode &code,std::uint32_t ip,const FunctionOp &op);
+bool frame_flags_used(const Image &image,const FunctionCode &code,std::uint32_t ip,const FunctionOp &op);
 void structure_regions(const Image &image,const FunctionCode &code,FunctionBody &body);
 void compact_alternatives(const Image &image,const FunctionCode &code,FunctionBody &body);
 void compact_loops(const Image &image,const FunctionCode &code,FunctionBody &body);

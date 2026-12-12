@@ -470,7 +470,7 @@ struct CallFlags {
     std::map<std::uint32_t,FlagAccess> cache;
     unsigned remaining=512;
 
-    FlagAccess inspect(std::uint32_t ip,std::span<const FlowInstruction> landing={}) {
+    FlagAccess inspect(std::uint32_t ip,std::span<const FlowInstruction> landing={},std::uint32_t limit=UINT32_MAX) {
         FlagAccess result{};
         for (unsigned n=0;n<16 && remaining;++n) {
             --remaining;
@@ -478,7 +478,7 @@ struct CallFlags {
             const auto bytes=image.at(ip,true);
             ZydisDecodedInstruction ins;
             if (bytes.empty() || !intel_decoder().read(bytes,ins,nullptr) ||
-                ip>UINT32_MAX-ins.length) break;
+                std::uint64_t(ip)+ins.length>limit) break;
             if (!landing.empty() && landing[n].length!=ins.length) break;
             if (ins.mnemonic==ZYDIS_MNEMONIC_RET && ins.meta.branch_type==ZYDIS_BRANCH_TYPE_NEAR)
                 return result;
@@ -1911,9 +1911,14 @@ bool flags_escape(const FunctionCode &code,decltype(FunctionCode::ops)::const_it
             if (op.linked() || ins.meta.branch_type!=ZYDIS_BRANCH_TYPE_NEAR) return false;
             // For a plain comparison, keep the opcode across unknown
             // calls and helpers that could take private flag arguments.
-            if (imports && (op.direct ? import_thunk_name(*imports,*op.direct).empty() :
-                ins.operand_count_visible!=1 || import_target(*imports,ip,ins,op.ops[0],false,false).empty()))
-                return false;
+            if (imports) {
+                if (ins.operand_count_visible!=1) return false;
+                if (imports->sysv_abi()) {
+                    if (op.direct ? import_thunk_name(*imports,*op.direct).empty() :
+                        import_target(*imports,ip,ins,op.ops[0],false,false).empty()) return false;
+                } else if (!(op.direct ? ordinary_import_thunk(*imports,*op.direct) :
+                             ordinary_import_transfer(*imports,ip,ins,op.ops[0]))) return false;
+            }
             if (op.no_return) return true;
         } else {
             const auto flags=flag_access(ins);
@@ -2909,6 +2914,46 @@ NativeAnswer body_page(const Image &image, const FunctionCode &code, FunctionBod
     return answer;
 }
 } // namespace
+
+// Keep the actual transfer in the body. A jump to cold code, another
+// window or a helper with private flag inputs is not a proven exit.
+bool frame_tail(const Image &image,const FunctionCode &code,std::uint32_t ip,const FunctionOp &op) {
+    const auto &ins=op.ins;
+    if (image.sysv_abi() || image.project || !code.bound || code.inferred || op.linked() ||
+        ins.mnemonic!=ZYDIS_MNEMONIC_JMP || ins.meta.branch_type!=ZYDIS_BRANCH_TYPE_NEAR ||
+        ins.operand_count_visible!=1 || (ins.attributes&ZYDIS_ATTRIB_HAS_BND)) return false;
+    if (!op.direct) return ordinary_import_transfer(image,ip,ins,op.ops[0]);
+    const auto target=*op.direct;
+    if (target>=code.ops.begin()->first && target<*code.bound) return false;
+    if (ordinary_import_thunk(image,target)) return true;
+    const auto home=image.function_home(target);
+    if (!home || home->first!=target || image.go_code(target)) return false;
+    CallFlags flags{image,{}};
+    const auto effect=flags.inspect(target,{},home->second);
+    return !effect.read && (effect.overwritten&arithmetic_flags)==arithmetic_flags;
+}
+
+bool frame_flags_used(const Image &image,const FunctionCode &code,std::uint32_t ip,const FunctionOp &op) {
+    if (!op.live_flags_after) return false;
+    if (image.sysv_abi() || image.project || !code.bound || code.inferred) return true;
+    auto it=std::next(code.ops.find(ip));
+    std::uint64_t next=std::uint64_t(ip)+op.ins.length;
+    if (it==code.ops.end() || it->first!=next) return true;
+    if (op.ins.mnemonic==ZYDIS_MNEMONIC_SUB) {
+        // A named Win64 import can obscure an otherwise dead allocation
+        // flag. Still check the continuation for ADC, SETcc and friends.
+        unsigned budget=20;
+        return !image.has_imports() || !flags_escape(code,it,op.live_flags_after,budget,&image);
+    }
+    // ADD RSP followed by restores and a tail jump. frame_rows will
+    // separately check the order, register identities and every join.
+    for (unsigned n=0;n<=8 && it!=code.ops.end() && it->first==next;++n,++it) {
+        const auto &[at,step]=*it;
+        if (step.ins.mnemonic!=ZYDIS_MNEMONIC_POP) return !frame_tail(image,code,at,step);
+        next+=step.ins.length;
+    }
+    return true;
+}
 
 NativeAnswer LargeBodyPages::page(const Image &image, FlowRange range, Offsets &offsets, std::span<const FlowInstruction> ops,
                                   const std::map<std::uint32_t,SwitchTable> &switches,const TransferNotes &transfers,

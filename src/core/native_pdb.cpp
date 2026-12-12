@@ -324,6 +324,16 @@ struct Procedure {
     }
 };
 
+// The tilde is permitted only on a member that exactly repeats its
+// enclosing class. Specialized classes are checked by template_owner().
+bool plain_destructor(View name) {
+    const auto sep=name.find("::~");
+    if (sep==name.npos) return false;
+    const auto owner=name.substr(0,sep);
+    const auto scope=owner.rfind("::");
+    return PdbTypes::valid_name(owner) && name.substr(sep+3)==owner.substr(scope==name.npos ? 0 : scope+2);
+}
+
 struct Modules {
     Stream dbi;
     std::size_t end,contributions,count,stride;
@@ -431,7 +441,7 @@ struct Modules {
                 if (symbols.u16(p+36)==section && symbols.u32(p+32)==offset && symbols.u32(p+16)) {
                     const auto record=symbols.copy(p,n);
                     const auto name=string_at(record,39);
-                    check(PdbTypes::valid_name(name) || PdbTypes::member_operator(name).inputs ||
+                    check(PdbTypes::valid_name(name) || plain_destructor(name) || PdbTypes::member_operator(name).inputs ||
                           !PdbTypes::template_owner(name).empty());
                     return {symbols,p+n,finish,symbols.u32(p+28),std::string(name),
                             (record[38]&0x80)!=0,assembler,symbols.u32(p+16),section,offset};
@@ -990,7 +1000,8 @@ struct Reader {
         check(member || word(signature,2)==ProcedureType);
         const auto op=PdbTypes::member_operator(proc.name);
         const auto specialization=PdbTypes::template_owner(proc.name);
-        if (op.inputs || !specialization.empty()) check(register_inputs && member && !proc.assembler);
+        if (op.inputs || !specialization.empty() || plain_destructor(proc.name))
+            check(register_inputs && member && !proc.assembler);
         const unsigned cc=member ? 16 : 8;
         check(signature.size()>=(member ? 28u : 16u) && signature[cc]==0);
         const bool udt_return=signature[cc+1]==1; // CxxReturnUdt only
@@ -1005,22 +1016,24 @@ struct Reader {
             const auto info=tag(types.record(owner));
             check(info.kind!=Union);
             if (specialization.empty()) check(PdbTypes::valid_name(info.name));
-            else check(self && !signature[cc+1] && info.name==specialization);
+            else check(self && (!signature[cc+1] || signature[cc+1]==8) && info.name==specialization);
             const View name=proc.name;
             check(name.starts_with(info.name+"::"));
             const auto method=name.substr(info.name.size()+2);
             const auto sep=info.name.rfind("::");
             const auto owner_name=View(info.name).substr(sep==View::npos ? 0 : sep+2);
-            if (method==owner_name) {
-                // LF_MFUNCTION constructor without virtual-base initialization
-                // or any other special calling convention. Only the body
-                // can consume this parameter list. In particular, do not
-                // advertise void to a caller or suppress a live RAX.
-                check(register_inputs && !proc.assembler && signature[cc+1]==2 &&
-                      dword(signature,4)==3 && self);
+            if (method==owner_name || method.starts_with('~')) {
+                // Only ordinary constructor/destructor records. Reject
+                // virtual-base initialization and deleting variants with
+                // additional flags or parameters.
+                const bool destructor=method.starts_with('~');
+                check(register_inputs && !proc.assembler && signature[cc+1]==(destructor ? 8 : 2) &&
+                      dword(signature,4)==3 && self &&
+                      (!destructor || (method.substr(1)==owner_name && !word(signature,cc+2))));
                 const auto pointer=types.record(self);
                 check(word(pointer,2)==Pointer && dword(pointer,4)==owner && dword(pointer,8)==0x1000c);
-                function.constructor=true;
+                function.constructor=!destructor;
+                function.destructor=destructor;
             } else {
                 check((!signature[cc+1] || udt_return) &&
                       (identifier(method) || (self && DebugTypes::member_operator(method).inputs)));
@@ -1094,7 +1107,7 @@ struct Reader {
         unsigned floating=0;
         bool has_gpr=false;
         register_inputs=register_inputs && !proc.assembler &&
-                        (!signature[cc+1] || function.constructor || function.hidden_result) &&
+                        (!signature[cc+1] || function.constructor || function.destructor || function.hidden_result) &&
                         ids.size()+function.hidden_result<=slots.size();
         for (unsigned i=0;i<ids.size();++i) {
             if (member) check((names[i]=="this")==(instance && !i));
@@ -1126,7 +1139,7 @@ struct Reader {
             function.parameters.push_back({type.name,names[i]});
             include(type,0);
         }
-        const bool verify_this=function.constructor || !specialization.empty() || function.result_after_this;
+        const bool verify_this=function.constructor || function.destructor || !specialization.empty() || function.result_after_this;
         if (floating || result.floating() || op.inputs || verify_this || function.hidden_result) {
             check(register_inputs && has_gpr && !image.vectorcall_entry(entry));
             proc.verify_registers(std::span<const U32>(slots).first(ids.size()),verify_this,
@@ -1295,12 +1308,16 @@ std::string_view PdbTypes::template_owner(std::string_view method) {
     if (method.size()>192) return {};
     const auto left=method.find('<');
     if (left==method.npos) return {};
-    const auto sep=method.rfind("::");
+    const auto dtor=method.find("::~");
+    const auto sep=dtor==method.npos ? method.rfind("::") : dtor;
     if (sep==method.npos || sep>96 || sep<=left+2 || method[sep-1]!='>') return {};
     const auto name=method.substr(sep+2),base=method.substr(0,left);
-    if (!identifier(name) || !valid_name(base)) return {};
+    if (!valid_name(base)) return {};
     const auto ns=base.rfind("::");
-    if (name==base.substr(ns==base.npos ? 0 : ns+2)) return {};
+    const auto start=ns==base.npos ? 0 : ns+2;
+    if (dtor!=method.npos) {
+        if (name.substr(1)!=method.substr(start,sep-start)) return {};
+    } else if (!identifier(name) || name==base.substr(start)) return {};
     const auto arg=method.substr(left+1,sep-left-2);
     if (!valid_name(arg) && (arg.size()>9 || (arg.size()>1 && arg.front()=='0') ||
                              arg.find_first_not_of("0123456789")!=arg.npos)) return {};

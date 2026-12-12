@@ -150,6 +150,10 @@ inline bool result_sets_zero_sign(const ZydisDecodedInstruction &ins, const Zydi
 std::string import_target(const Image &image, std::uint32_t ip, const ZydisDecodedInstruction &ins,
                           const ZydisDecodedOperand &operand,bool compact=false,bool repeated=false);
 std::string import_thunk_name(const Image &image,std::uint32_t ip,bool compact=false,bool repeated=false);
+// Ordinary PE import slots exclude delayed helper stubs and CFG dispatch.
+bool ordinary_import_transfer(const Image &image,std::uint32_t ip,const ZydisDecodedInstruction &ins,
+                              const ZydisDecodedOperand &operand);
+bool ordinary_import_thunk(const Image &image,std::uint32_t target);
 std::string compact_cpp_symbol(const Image &image,std::string_view raw,bool repeated);
 struct IntelDecoder {
     ZydisDecoder decoder;

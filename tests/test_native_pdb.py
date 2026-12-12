@@ -71,6 +71,8 @@ def record(kind, payload=b""):
 
 
 def invoice_type(method):
+    if method.startswith("dtor_spec"):
+        return b"orders::Invoice<Rate>"
     if not method.startswith("spec_"):
         return b"orders::Invoice"
     arg = {"spec_size": b"32", "spec_space": b" Rate", "spec_nested": b"Box<Rate>",
@@ -163,6 +165,12 @@ def types(pointer=0x1000c, customer=b"Customer", callback=0x2009, storage=b"code
             flags = {"ctor_virtual": 0x600, "ctor_hidden": 0x300, "ctor_plain": 0}.get(method, 0x200)
             pointee = 0x202d if method == "ctor_const" else 0x202c
             args = [0x75]
+        if method.startswith("dtor_"):
+            flags = {"dtor_plain": 0, "dtor_ctor": 0x200, "dtor_flags": 0x900}.get(method, 0x800)
+            pointee = 0x202d if method == "dtor_const" else 0x202c
+            args = [0x75] if method == "dtor_delete" else []
+            if method == "dtor_static":
+                self_type = 0
         if method.startswith("spec_"):
             args = [0x75]
             if method == "spec_size":
@@ -329,6 +337,16 @@ def symbols(method=None, compiler=b"", zero=False, stack=b""):
                 def location(reg, offset=0, gaps=b""):
                     return record(0x1141, pack("<HHIHH", reg, 0, i*16+offset, 1, 7-offset) + gaps)
 
+                if method.startswith("dtor_"):
+                    owner = invoice_type(method)
+                    word = {"dtor_name": b"Order", "dtor_ctrl": b"Invoice\nnext",
+                            "dtor_spec_wrong": b"Invoice<Tax>"}.get(method, owner.split(b"::")[-1])
+                    name = owner + b"::~" + word
+                    params = record(0x113e, pack("<IH", 0x202e, 1) + b"this\0")
+                    if method != "dtor_missing":
+                        params += location(331 if method == "dtor_slot" else 330)
+                    if method == "dtor_delete":
+                        params += record(0x113e, pack("<IH", 0x75, 1) + b"flags\0") + location(19)
                 if method.startswith("out_"):
                     free = method in ("out_free", "out_plain", "out_direct")
                     instance = not free and method != "out_static"
@@ -770,6 +788,25 @@ def check(exe, root):
     for case in ("wrong", "slot", "static", "receiver", "nested", "extra", "space", "number",
                  "ctor", "control", "empty", "scope"):
         local.write_bytes(pdb(method="spec_"+case))
+        answer = query("--fields=1140")
+        assert "PDB " not in answer["scope"] and "quantity" not in body(answer), (case, answer)
+
+    # A destructor needs the exact receiver and CodeView marking. A
+    # deleting variant with an additional input is not the same signature.
+    data = image(external, b"??1Invoice@orders@@QEAA@XZ")
+    data[0x340:0x347] = bytes.fromhex("8b 41 08 90 90 90 c3")
+    dll.write_bytes(data)
+    for case in ("ok", "spec"):
+        method = "dtor_"+case
+        owner = invoice_type(method).decode()
+        local.write_bytes(pdb(method=method, result_type=3))
+        answer = query("--fields=1140")
+        assert f"PDB destructor {owner}::~{owner.split('::')[-1]}({owner}* this)" in answer["scope"], answer
+        assert "this->quantity" in body(answer) and "return " not in body(query("--explain=1140"))
+        assert "destructor " not in str(query("--explain=entry"))
+    for case in ("name", "ctrl", "const", "plain", "ctor", "flags", "slot", "static", "delete",
+                 "missing", "spec_wrong", "result"):
+        local.write_bytes(pdb(method="dtor_"+case, result_type=0x75 if case == "result" else 3))
         answer = query("--fields=1140")
         assert "PDB " not in answer["scope"] and "quantity" not in body(answer), (case, answer)
 

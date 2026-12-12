@@ -80,9 +80,9 @@ public:
         // Low and high lanes of a fully observed, packed Win64 result.
         // This spelling is for display only, never for a caller prototype.
         std::string packed_result;
-        // Constructor metadata describes parameters only. CodeView's
-        // void placeholder is not a claim about the observed RAX result.
-        bool constructor=false;
+        // Constructors and destructors describe parameters only. A void
+        // placeholder is not a claim about the observed RAX result.
+        bool constructor=false,destructor=false;
         // Caller-provided storage occupies a separate physical slot,
         // first on SysV and after this on Win64 instance methods.
         bool hidden_result=false;
