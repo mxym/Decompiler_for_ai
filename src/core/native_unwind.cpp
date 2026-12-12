@@ -17,6 +17,24 @@ Bytes rows(Bytes section,U32 offset,U32 count,unsigned stride) {
     if (offset>section.size() || count>(section.size()-offset)/stride) return {};
     return section.subspan(offset,std::size_t(count)*stride);
 }
+
+// GNU and Clang C++ often give a cleanup its own sized FDE. A zPLR CIE
+// names the personality indirectly and supplies the LSDA and PC encodings.
+// Validate both PC-relative references without chasing the pointer or
+// treating exception handlers as normal control-flow edges.
+bool elf_augmentation(const Image &image,Bytes cie,Bytes fde,std::int64_t pc,U32 back) {
+    if (!image.is_elf() || cie.size()<25 || fde.size()<21 ||
+        std::memcmp(cie.data()+8,"\x01zPLR\0\x01\x78\x10\x07\x9b",11) ||
+        cie[23]!=0x1b || cie[24]!=0x1b || fde[16]!=4) return false;
+    const auto base=pc+4-back;
+    const auto mapped=[&](std::int64_t at,std::int32_t displacement,unsigned width) {
+        const auto target=at+displacement;
+        return displacement && target>=0 && target<image.pe.image_size &&
+               (target+width<=base || target>=pc+std::int64_t(fde.size())) &&
+               image.at(static_cast<U32>(target)).size()>=width;
+    };
+    return mapped(base+19,field<std::int32_t>(cie,19),8) && mapped(pc+17,field<std::int32_t>(fde,17),4);
+}
 } // namespace
 
 void add_indexed_frame(const Image &image,NativeSymbols &table,Bytes records,U32 frame,U32 offset,U32 start) {
@@ -26,21 +44,26 @@ void add_indexed_frame(const Image &image,NativeSymbols &table,Bytes records,U32
     if (length<13 || length>record.size()-4 || back<21 || back>offset+4) return;
     const auto cie=records.subspan(offset+4-back,back-4);
     const auto cie_length=field<U32>(cie,0);
-    // DWARF32 CIE v1, "zR", factors 1/-8, RIP return address, one
-    // PC-relative pointer encoding. The FDE has an empty augmentation.
-    if (cie_length<13 || cie_length>cie.size()-4 || field<U32>(cie,4)!=0 ||
-        std::memcmp(cie.data()+8,"\x01zR\0\x01\x78\x10\x01",8)) return;
-    const auto displacement=std::int64_t(start)-frame-offset-8;
+    // DWARF32 CIE v1, factors 1/-8, RIP return address. For zR the
+    // FDE has an empty augmentation. zPLR uses an additional LSDA.
+    if (cie_length<13 || cie_length>cie.size()-4 || field<U32>(cie,4)!=0) return;
+    const auto pc=std::int64_t(frame)+offset;
+    const auto displacement=std::int64_t(start)-pc-8;
+    const bool simple=!std::memcmp(cie.data()+8,"\x01zR\0\x01\x78\x10\x01",8);
     U64 size;
-    if (cie[16]==0x1b) {
-        if (record[16] || field<std::int32_t>(record,8)!=displacement) return;
+    if (simple && cie[16]==0x10) {
+        if (length<21 || record[24] || field<std::int64_t>(record,8)!=displacement) return;
+        size=field<U64>(record,16);
+    } else {
+        if (simple) {
+            if (cie[16]!=0x1b || record[16]) return;
+        } else if (!elf_augmentation(image,cie.first(std::size_t(cie_length)+4),
+                                     record.first(std::size_t(length)+4),pc,back)) return;
+        if (field<std::int32_t>(record,8)!=displacement) return;
         const auto span=field<std::int32_t>(record,12);
         if (span<=0) return;
         size=static_cast<U32>(span);
-    } else if (cie[16]==0x10) {
-        if (length<21 || record[24] || field<std::int64_t>(record,8)!=displacement) return;
-        size=field<U64>(record,16);
-    } else return;
+    }
     if (size && size<=image.at(start,true).size()) table.add_function(start,static_cast<U32>(size),{});
 }
 

@@ -195,6 +195,87 @@ def check_call_bytes(exe, root):
         assert '/* "' not in text(install(*args)[1])
 
 
+def check_call_setup_extras(exe, root):
+    # A stack store keeps its address and width. It might be a local.
+    path = root/"totals.dll"
+    def pe(setup, indirect=False, note=""):
+        head = bytes.fromhex("48 83 ec 38 "+setup)
+        call = b"\xff\x10" if indirect else b"\xe8"+struct.pack("<i", -16-len(head)-5)
+        code = head+call+bytes.fromhex("48 83 c4 38 c3")
+        data, _ = program([bytes.fromhex("8b 01 c3"), code])
+        path.write_bytes(data)
+        a, b = run(exe, path, ["decompile 1010", "explain 1010"], note)
+        return text(a), text(b)
+
+    regs, store = "ba 07000000 b9 09000000 ", "c7442420 01000000"
+    a, b = pe(regs+store)
+    line = "call(sub_1000, edx = 7, ecx = 9, mem32[rsp+32] = 1);"
+    assert line in a and "call +0x1000 [edx=7,ecx=9,mem32[rsp+32]=1]" in b, (a, b)
+    page, raw = run(exe, path, [f"decompile 1010 1 {a.splitlines().index(line)}", "asm @1 4"])
+    assert text(page) == line and page["lines"][0]["rva"] == 0x1014
+    assert [x["text"].split()[0] for x in raw["lines"]] == ["mov", "mov", "mov", "call"]
+    assert "mem64[rsp+32]=rbx]" in pe(regs+"48 895c24 20")[1]
+    # A bare store, a dependency, a second access, an indirect memory
+    # call, a non-standard offset or a narrow store remains separate.
+    for bad in (store, "ba 07000000 89542420", "8b 0b "+store, regs+"c7442418 01000000",
+                regs+"c7442428 01000000", regs+"c6442420 01"):
+        body, _ = pe(bad)
+        assert "call(sub_1000);" in body, body
+    assert "call(mem64[rax]);" in pe(regs+store, indirect=True)[0]
+    assert "call(sub_1000);" in pe(regs+store, note="101e ; next invoice\n")[0]
+
+    path = root/"totals.so"
+    def elf_call(setup, indirect=False):
+        data = elf()
+        head = bytes.fromhex("50 "+setup)
+        call = b"\xff\xd0" if indirect else b"\xe8"+struct.pack("<i", 0x20-len(head)-5)
+        code = head+call+b"\x59\xc3"
+        assert len(code) <= 32
+        data[0x200:0x200+len(code)] = code
+        for off in (0x428, 0x528):
+            struct.pack_into("<Q", data, off, len(code))
+        path.write_bytes(data)
+        return text(run(exe, path, ["decompile invoice"])[0])
+
+    regs = "be 07000000 bf 09000000 "
+    assert "call(add_tax, esi = 7, edi = 9, eax = 0);" in elf_call(regs+"31 c0")
+    assert "edi = 9, eax = 8);" in elf_call(regs+"b8 08000000")
+    assert "edi = 9, mem32[rsp] = 1);" in elf_call(regs+"c70424 01000000")
+    assert "call(add_tax);" in elf_call(regs+"b8 09000000")
+    assert "call(rax);" in elf_call(regs+"31 c0", indirect=True)
+    assert "call(add_tax);" in elf_call("31 c0")
+    wide = elf_call("31 ff 31 f6 31 d2 31 c9 45 31 c0 45 31 c9 31 c0")
+    assert "edi = 0, esi = 0, edx = 0, ecx = 0, r8d = 0, r9d = 0, eax = 0);" in wide, wide
+
+
+def check_repeated_imports(exe, root):
+    path = root/"pricing.dll"
+    def imported(module, ordinal=False):
+        data = pe_image()
+        struct.pack_into("<II", data, 0x98+120, 0x2020, 40)
+        struct.pack_into("<IIIII", data, 0x420, 0x2070, 0, 0, 0x20b0, 0x2080)
+        data[0x4b0:0x4b0+len(module)+1] = module.encode()+b"\0"
+        for pos in (0x470, 0x480):
+            struct.pack_into("<Q", data, pos, (1 << 63) + 9 if ordinal else 0x2090)
+        data[0x492:0x49d] = b"ReportCost\0"
+        body = bytearray()
+        for arg in (1, 2):
+            body += b"\xb9"+struct.pack("<I", arg)
+            body += b"\xff\x15"+struct.pack("<i", 0x1080-len(body)-6)
+        data[0x200:0x201+len(body)] = body+b"\xc3"
+        path.write_bytes(data)
+        return run(exe, path, ["explain entry 1 1", "explain entry", "decompile entry", "function-asm entry"])
+
+    module = "invoice-and-cost-reporting-library-v03.dll"
+    second, both, full, raw = imported(module)
+    assert text(both).splitlines()[:2] == [f"call iat[{module}!ReportCost] [ecx=1]",
+                                          "call iat[+0x2080 -> ReportCost] [ecx=2]"], both
+    assert text(second) == text(both).splitlines()[1] and second["lines"][0]["rva"] == 0x100b
+    assert all(text(r).count(module+"!ReportCost") == 2 for r in (full, raw)), (full, raw)
+    assert "iat[a.dll!ReportCost]" in text(imported("a.dll")[0])
+    assert module+"!#9" in text(imported(module, ordinal=True)[0])
+
+
 def check_names(exe, root):
     path = root/"sale.so"
     data = elf()
@@ -245,7 +326,7 @@ def check_names(exe, root):
     second, both, full, raw = run(exe, path, ["explain entry 1 1", "explain entry",
                                             "decompile entry", "function-asm entry"])
     assert text(both).splitlines()[:2] == ["call +0x1040 -> rates.dll!Sale::tax",
-                                         "call +0x1040 -> Sale::tax"], both
+                                         "call +0x1040 -> tax"], both
     assert text(second) == text(both).splitlines()[1] and second["lines"][0]["rva"] == 0x1005, second
     assert all(text(r).count("rates.dll!_ZN4Sale3taxEi") == 2 for r in (full, raw)), (full, raw)
     for symbol, name in (
@@ -263,6 +344,9 @@ def check_names(exe, root):
         path.write_bytes(data)
         small, full = run(exe, path, ["explain entry", "decompile entry"])
         assert "rates.dll!" + (name or symbol) + "\n" in text(small), small
+        if name:
+            short = name.split("::")[-1] if symbol.startswith("?") and not symbol.startswith("??") else name
+            assert text(small).splitlines()[1] == "call +0x1040 -> " + short, small
         assert text(full).count("rates.dll!" + symbol) == 2, full
 
 
@@ -342,6 +426,8 @@ if __name__ == "__main__":
         check_entry_copies(Path(sys.argv[1]).resolve(), Path(tmp))
         check_local_retry(Path(sys.argv[1]).resolve(), Path(tmp))
         check_call_bytes(Path(sys.argv[1]).resolve(), Path(tmp))
+        check_call_setup_extras(Path(sys.argv[1]).resolve(), Path(tmp))
+        check_repeated_imports(Path(sys.argv[1]).resolve(), Path(tmp))
         check_names(Path(sys.argv[1]).resolve(), Path(tmp))
         check_msvc_returns(Path(sys.argv[1]).resolve(), Path(tmp))
     print("[PASS] native call setup and typed arguments")

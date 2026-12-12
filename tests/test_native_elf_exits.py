@@ -71,14 +71,19 @@ def check(exe, root):
                                          input=b"fields 1000\nexplain 1000 80\n", env=env, timeout=20)
         return list(map(json.loads, result.splitlines()))
 
+    resume = dict(name="_Unwind_Resume", soname="libgcc_s.so.1", version="GCC_3.0")
+    throwing = dict(name="__cxa_throw", soname="libstdc++.so.6", version="CXXABI_1.3")
     positive = [{}, dict(plain=True), dict(name="exit"), dict(name="_exit"), dict(name="__assert_fail"),
                 dict(name="__stack_chk_fail", version="GLIBC_2.4"), dict(name="quick_exit", version="GLIBC_2.24"),
-                dict(indirect=True)]
+                dict(indirect=True), resume, dict(resume, indirect=True), throwing, dict(throwing, name="__cxa_rethrow")]
     negative = [dict(name="invoice_stop"), dict(version="GLIBC_2.4"), dict(soname="invoice.so"), dict(info=0x22),
                 dict(info=0x1a), dict(info=0x10), dict(defined=True), dict(binding=0x1040), dict(visibility=2),
                 dict(visibility=3), dict(flags=2), dict(version_id=1), dict(version_id=0x8002), dict(register=True),
                 dict(extra=True), dict(missing=True), dict(duplicate=True), dict(kind=37), dict(kind=6),
-                dict(indirect=True, kind=7)]
+                dict(indirect=True, kind=7), dict(resume, missing=True), dict(resume, soname="libc.so.6"),
+                dict(resume, version="GCC_3.3"), dict(resume, name="_Unwind_Resume_or_Rethrow"),
+                dict(throwing, name="__cxa_begin_catch"), dict(throwing, version="CXXABI_1.3.9"),
+                dict(throwing, soname="libgcc_s.so.1"), dict(throwing, flags=2), dict(throwing, duplicate=True)]
     for options in positive:
         fields, body = query(invoice(**options))
         assert "partial:" not in fields["scope"] and "partial:" not in body["scope"], (options, fields, body)
@@ -94,6 +99,10 @@ def check(exe, root):
         struct.pack_into("<"+fmt, data, pos, value)
         fields, _ = query(data)
         assert "extent ends at fall-through" in fields["scope"], (hex(pos), fields)
+    data = invoice(**resume, extra=True)
+    struct.pack_into("<QQ", data, 0x4c0, 1, data.index(b"libgcc_s.so.1")-0x600)
+    fields, _ = query(data)
+    assert "extent ends at fall-through" in fields["scope"], fields
     # Do not infer a local wrapper, even for a single jump.
     data = invoice()
     data[0x240:0x242] = bytes.fromhex("eb 0e")
@@ -101,8 +110,8 @@ def check(exe, root):
     fields, _ = query(data)
     assert "extent ends at fall-through" in fields["scope"], fields
     # A real continuation always wins.
-    for direct in (True, False):
-        _, body = query(invoice(indirect=not direct, trailer=bytes.fromhex("b8 2a000000 c3")))
+    for options in ({}, dict(indirect=True), resume, dict(throwing, indirect=True)):
+        _, body = query(invoice(**options, trailer=bytes.fromhex("b8 2a000000 c3")))
         assert "42" in str(body) or "0x2a" in str(body), body
 
 

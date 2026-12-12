@@ -4,6 +4,7 @@
 #include "native_decode.hpp"
 #include "native_noreturn.hpp"
 #include "native_use.hpp"
+#include "native_xref_decode.hpp"
 #include <algorithm>
 #include <array>
 #include <charconv>
@@ -277,7 +278,7 @@ std::string value(const Image &image, std::uint32_t ip, const FunctionOp &op, co
     }
     if (v.type == ZYDIS_OPERAND_TYPE_MEMORY) {
         if (op.names && !op.names->field.empty() && base_value.empty()) return op.names->field;
-        if (op.names && base_value.empty() && v.mem.base==ZYDIS_REGISTER_RSP) {
+        if (op.names && base_value.empty()) {
             for (unsigned i=0;i<op.names->inputs.size();++i) {
                 const auto &name=op.names->inputs[i];
                 if (&v==&op.ops[i] && !name.empty()) {
@@ -622,6 +623,8 @@ bool can_lift(const FunctionOp &op,bool tested_result=false) {
     }
 }
 
+std::size_t estimate(std::string_view text);
+
 std::string statement(const Image &image, std::uint32_t ip, const FunctionOp &op,
                       bool compact = false,bool repeated_call = false) {
     const auto &ins = op.ins;
@@ -698,8 +701,19 @@ std::string statement(const Image &image, std::uint32_t ip, const FunctionOp &op
     if (m == ZYDIS_MNEMONIC_PUSH || m == ZYDIS_MNEMONIC_POP)
         return std::string(m == ZYDIS_MNEMONIC_PUSH ? "push" : "pop") + (compact ? " " : "(") + a + (compact ? "" : ");");
     if (m == ZYDIS_MNEMONIC_CALL || m == ZYDIS_MNEMONIC_JMP) {
-        if (const auto name = import_target(image, ip, ins, op.ops[0]); !name.empty())
+        if (auto name = import_target(image, ip, ins, op.ops[0]); !name.empty()) {
+            if (compact && repeated_call && !image.symbols) {
+                const auto sep=name.find('!');
+                if (sep!=name.npos && sep+1<name.size() && name[sep+1]!='#') {
+                    if (auto slot=xref::static_address(image,ip,ins,op.ops[0])) {
+                        const auto where="+0x"+hex_rva(*slot)+" -> ";
+                        if (estimate(where)<estimate(std::string_view(name).substr(0,sep+1)))
+                            name.replace(0,sep+1,where);
+                    }
+                }
+            }
             a = image.symbols ? "got[" + name.substr(4) + "]" : "iat[" + name + "]";
+        }
         if (compact)
             return std::string(m == ZYDIS_MNEMONIC_CALL ? "call " : "jmp ") + a;
         return std::string(m == ZYDIS_MNEMONIC_CALL ? "call(" : "jump_to(") + a + ");";
@@ -1351,18 +1365,40 @@ std::size_t update_run(std::span<const BodyRow> rows) {
     return n<3 ? 1 : n;
 }
 
-void index_compact_rows(const FunctionCode &code, FunctionBody &body) {
-    // Compute repetition before pagination. A collision just prints the
-    // full name again. No dependence on the order of session queries.
+// Compute repetition in display order before pagination. A collision
+// just prints the full name again. Keep imports and direct calls apart.
+struct RepeatedCalls {
     std::array<std::uint32_t,64> targets{};
-    for (std::size_t i = 0; i < body.rows.size();) {
-        auto &row = body.rows[i];
-        if (row.op && row.op->ins.mnemonic==ZYDIS_MNEMONIC_CALL && row.op->direct) {
+    std::array<std::uint32_t,32> imports{};
+    void mark(const Image &image,const FunctionCode &code,BodyRow &row) {
+        if (!row.op || row.op->ins.mnemonic!=ZYDIS_MNEMONIC_CALL) return;
+        row.repeated_call=false;
+        if (row.op->direct) {
             const auto target=*row.op->direct;
             auto &seen=targets[(target>>3)%targets.size()];
             row.repeated_call=target && seen==target;
             seen=target;
+        } else if (!image.symbols && row.op->ins.operand_count_visible==1 &&
+                   row.op->ops[0].type==ZYDIS_OPERAND_TYPE_MEMORY &&
+                   row.op->ops[0].mem.base==ZYDIS_REGISTER_RIP) {
+            // Compare actual slots, not potentially ambiguous DLL names.
+            // A setup row is anchored at its first assignment.
+            const auto ip=row.kind==BodyRowKind::CallSetup ?
+                std::next(code.ops.find(row.rva),row.count)->first : row.rva;
+            if (auto slot=xref::static_address(image,ip,row.op->ins,row.op->ops[0])) {
+                auto &seen=imports[(*slot>>3)%imports.size()];
+                row.repeated_call=*slot && seen==*slot;
+                seen=*slot;
+            }
         }
+    }
+};
+
+void index_compact_rows(const Image &image,const FunctionCode &code,FunctionBody &body) {
+    RepeatedCalls calls;
+    for (std::size_t i = 0; i < body.rows.size();) {
+        auto &row=body.rows[i];
+        calls.mark(image,code,row);
         if (i + 1 < body.rows.size() && disposable_source(code, row, body.rows[i + 1]))
             row.compact_count = 2;
         else if (const int m = range_operand(row); m >= 0)
@@ -1584,7 +1620,7 @@ FunctionBody plan_body(const Image &image,FunctionCode &code,std::uint32_t entry
     if (code.ops.begin()->first>=entry) structure_regions(image,code,body);
     fold_call_sites(image,code,body,entry);
     identify_results(image,code,body,entry);
-    index_compact_rows(code, body);
+    index_compact_rows(image,code,body);
     if (!meaningful && body.compact_rows.empty() && !body.prefer_assembly.has_value())
         body.prefer_assembly = true;
     if (!code.switches.empty()) body.prefer_assembly = false;
@@ -1635,8 +1671,9 @@ std::string render_condition(const Image &image, const FunctionCode &code, const
             input=std::string(m==ZYDIS_MNEMONIC_MOVZX ? "u" : "i")+std::to_string(bits)+"("+input+")";
     }
     const bool latch=op.loop_latch || row.region==RegionForm::Latch;
-    const bool loop=row.region==RegionForm::While;
-    const bool guard=op.guard || row.region==RegionForm::If || loop;
+    const bool loop=row.region==RegionForm::While || row.region==RegionForm::WhileTaken;
+    const bool guard=op.guard || row.region==RegionForm::If || row.region==RegionForm::While ||
+                     row.region==RegionForm::BreakUnless;
     std::string result = latch ? "} while (" : loop ? "while (" : "if (";
     if (!op.comparisons) {
         result+=flag_predicate(image,code,it,guard ? opposite(op.ins.mnemonic) : op.ins.mnemonic,compact);
@@ -1665,7 +1702,9 @@ std::string render_condition(const Image &image, const FunctionCode &code, const
         return result;
     }
     if (compact && row.result_bits) return result+"return "+result_register(row.result_bits);
-    return result + (guard || row.region==RegionForm::Taken ? "{" : transfer(op, compact));
+    if (row.region==RegionForm::BreakIf || row.region==RegionForm::BreakUnless) return result+"break";
+    if (row.region==RegionForm::ContinueIf) return result+"continue";
+    return result + (guard || loop || row.region==RegionForm::Taken ? "{" : transfer(op, compact));
 }
 
 std::string render_select(const Image &image,const FunctionCode &code,const BodyRow &row,bool compact) {
@@ -1797,7 +1836,7 @@ const std::string &render_row(const Image &image, const FunctionCode &code, Body
                    (compact && row.kind == BodyRowKind::ShortAssembly && !row.op->names)) {
             row.text = instruction_text(intel_decoder().formatter, image, row.rva, *row.op, compact,row.repeated_call);
         } else {
-            row.text = statement(image, row.rva, *row.op, compact);
+            row.text = statement(image, row.rva, *row.op, compact,row.repeated_call);
         }
         append_transfer(code.transfers,row.rva,row.text);
         if (compact && row.compact_label) row.text.insert(0,"L"+hex_rva(row.rva)+": ");
@@ -2407,7 +2446,14 @@ NativeAnswer explain_function(const Image &image, std::uint32_t start, std::opti
         if (complete) compact_frame(image,code,*body);
     }
     if (mode==NativeMode::Explain && !body->alternatives_checked) {
-        if (code.ops.begin()->first==start) compact_alternatives(image,code,*body);
+        if (code.ops.begin()->first==start) {
+            compact_alternatives(image,code,*body);
+            compact_loops(image,code,*body);
+            if (!body->alternatives.empty()) {
+                RepeatedCalls calls;
+                for (auto id:body->compact_rows) calls.mark(image,code,body->compact_at(id));
+            }
+        }
         compact_labels(image,code,*body);
         body->alternatives_checked=true;
     }

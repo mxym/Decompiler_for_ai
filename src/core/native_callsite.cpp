@@ -35,7 +35,7 @@ bool zero(const FunctionOp &op) {
 // A snapshot lists only the adjacent setup instructions. No arity, return
 // register, or unseen argument is inferred. A destination must not feed the
 // call target, an address calculation, or any other grouped assignment.
-unsigned setup(const Image &image,std::span<const BodyRow> rows,const BodyRow &call,unsigned possible) {
+unsigned setup(const Image &image,std::span<const BodyRow> rows,const BodyRow &call,unsigned possible,bool untyped) {
     if (call.op->incoming || call.op->ins.operand_count_visible!=1 ||
         call.op->ins.meta.branch_type!=ZYDIS_BRANCH_TYPE_NEAR ||
         (call.op->direct && (*call.op->direct==call.rva+call.op->ins.length || call.op->destination))) return 0;
@@ -46,21 +46,48 @@ unsigned setup(const Image &image,std::span<const BodyRow> rows,const BodyRow &c
     if (marked(ip)) return 0;
     unsigned reads=inputs(call.op->ops[0]),writes=0,count=0;
     bool load=call.op->ops[0].type==ZYDIS_OPERAND_TYPE_MEMORY;
+    bool extra=untyped;
     for (auto it=rows.rbegin();it!=rows.rend();++it) {
         const auto &row=*it;
         if (row.kind!=BodyRowKind::Statement || row.region!=RegionForm::None || row.indented!=call.indented ||
             row.rva+row.op->ins.length!=ip || marked(row.rva)) break;
         const auto &op=*row.op;
-        if (op.ins.operand_count_visible!=2 || op.ops[0].type!=ZYDIS_OPERAND_TYPE_REGISTER ||
-            op.ops[0].size<32) break;
+        if (op.ins.operand_count_visible!=2 || op.ops[0].size<32) break;
         const auto m=op.ins.mnemonic;
-        const auto &src=op.ops[1];
+        const auto &dst=op.ops[0],&src=op.ops[1];
+        // One explicit stack write may accompany independent register
+        // assignments. Keep the actual address and width. Do not label it
+        // as a parameter or group it with any other memory access.
+        if (dst.type==ZYDIS_OPERAND_TYPE_MEMORY) {
+            if (!extra || load || op.names || m!=ZYDIS_MNEMONIC_MOV ||
+                !frame_slot(dst,op.ins.address_width) || dst.mem.base!=ZYDIS_REGISTER_RSP ||
+                dst.mem.disp.value!=(image.sysv_abi() ? 0 : 32) || (dst.size!=32 && dst.size!=64) ||
+                (src.type!=ZYDIS_OPERAND_TYPE_IMMEDIATE &&
+                 (src.type!=ZYDIS_OPERAND_TYPE_REGISTER || !bit(src.reg.value) || src.size!=dst.size)) ||
+                (inputs(src)&writes)) break;
+            reads|=inputs(src)|inputs(dst);
+            load=true;
+            extra=false;
+            ip=row.rva;
+            ++count;
+            if (op.incoming) break;
+            continue;
+        }
+        if (dst.type!=ZYDIS_OPERAND_TYPE_REGISTER) break;
         // A zeroing idiom reaches a Statement only if its flags are dead.
         if (!zero(op) && m!=ZYDIS_MNEMONIC_MOV && m!=ZYDIS_MNEMONIC_MOVZX && m!=ZYDIS_MNEMONIC_MOVSX &&
             m!=ZYDIS_MNEMONIC_MOVSXD && m!=ZYDIS_MNEMONIC_LEA) break;
         const auto dest=bit(op.ops[0].reg.value),used=zero(op) ? 0u : inputs(src);
         const bool memory=m!=ZYDIS_MNEMONIC_LEA && src.type==ZYDIS_OPERAND_TYPE_MEMORY;
-        if (!(dest&possible) || (dest&(reads|writes)) || (used&writes) || (load && memory)) break;
+        if ((dest&(reads|writes)) || (used&writes) || (load && memory)) break;
+        if (!(dest&possible)) {
+            // SysV can set EAX before a call. Retain it as a physical
+            // assignment, without inferring a variadic signature.
+            if (!extra || op.names || !image.sysv_abi() || dst.reg.value!=ZYDIS_REGISTER_EAX ||
+                (!zero(op) && (m!=ZYDIS_MNEMONIC_MOV || src.type!=ZYDIS_OPERAND_TYPE_IMMEDIATE ||
+                               src.imm.value.u>8))) break;
+            extra=false;
+        }
         writes|=dest;
         reads|=used;
         load|=memory;
@@ -68,7 +95,7 @@ unsigned setup(const Image &image,std::span<const BodyRow> rows,const BodyRow &c
         ++count;
         if (op.incoming) break;
     }
-    return count;
+    return writes&possible ? count : 0;
 }
 
 // Describe register values at function entry, without asserting that any
@@ -428,7 +455,7 @@ void fold_call_sites(const Image &image,FunctionCode &code,FunctionBody &body,U3
         if (row.region==RegionForm::None && (row.kind==BodyRowKind::Statement || row.kind==BodyRowKind::ShortAssembly) &&
             row.op->ins.mnemonic==ZYDIS_MNEMONIC_CALL && out) {
             const auto prior=std::span(rows).first(out);
-            if (const auto count=setup(image,prior,row,possible)) {
+            if (const auto count=setup(image,prior,row,possible,untyped)) {
                 const auto assigned=prior.last(count);
                 row.entry_inputs=0;
                 if (untyped) {
@@ -457,7 +484,8 @@ std::string render_call_site(const Image &image,const FunctionCode &code,const B
     const auto ip=std::next(begin,row.count)->first;
     auto known=code.known_calls.find(ip);
     if (known!=code.known_calls.end() && !known->second.count) known=code.known_calls.end();
-    std::array<std::string,6> values;
+    // Up to six GPRs and one additional explicit assignment.
+    std::array<std::string,7> values;
     for (unsigned i=0;i<row.count;++i,++begin) {
         const auto &[at,op]=*begin;
         if (const auto origin=(row.entry_inputs>>(3*i))&Copies::slot) {
@@ -468,9 +496,12 @@ std::string render_call_site(const Image &image,const FunctionCode &code,const B
             continue;
         }
         const bool omit=known!=code.known_calls.end() && (known->second.omit&bit(op.ops[0].reg.value));
-        const bool brief=compact && !omit;
+        const bool stack=op.ops[0].type==ZYDIS_OPERAND_TYPE_MEMORY;
+        const bool brief=compact && !omit && !stack;
         auto input=statement(image,at,op,brief,false);
         if (!brief) input.pop_back();
+        if (stack && compact)
+            if (const auto eq=input.find(" = ");eq!=input.npos) input.replace(eq,3,"=");
         if (row.preview_input==i+1)
             if (const auto addr=xref::static_address(image,at,op.ins,op.ops[1]))
                 input+=" /* "+image.literal(*addr)+" */";

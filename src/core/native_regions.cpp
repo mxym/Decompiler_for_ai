@@ -247,4 +247,144 @@ void structure_regions(const Image &image,const FunctionCode &code,FunctionBody 
     if (extra) expand_closes(rows,closes,extra);
     if (erased) std::erase_if(rows,[](const Row &row){return !row.count;});
 }
+
+// A compiler can place the test after the body and enter it with a
+// forward JMP. Moving the test to the top preserves zero iterations.
+// Only the compact view changes, so explicit decompilation and assembly
+// still provide the original order.
+void compact_loops(const Image &image,const FunctionCode &code,FunctionBody &body) {
+    if (!code.back_edge || code.overlap || code.fragment || !code.partial.empty() ||
+        !code.jumps.empty() || !code.switches.empty() || (image.project && image.project->has_comments())) return;
+    const auto &index=body.compact_rows;
+    const auto size=index.empty() ? body.rows.size() : index.size();
+    auto id=[&](std::size_t i) {return index.empty() ? i : index[i];};
+    auto row=[&](std::size_t i) -> const Row & {return body.compact_at(id(i));};
+    auto named=[&](U32 ip) {return image.project && !image.project->label(ip).empty();};
+    auto branch=[](const Row &r) {
+        return condition(r) && !r.result_bits && r.region==RegionForm::None &&
+               !r.op->guard && !r.op->loop_latch && r.op->destination;
+    };
+    std::vector<std::size_t> order;
+    std::size_t copied=0;
+    for (std::size_t i=0;i+4<size;++i) {
+        const auto &jump=row(i);
+        if (jump.kind!=Kind::Statement || jump.op->ins.mnemonic!=ZYDIS_MNEMONIC_JMP ||
+            !jump.op->destination || !jump.op->direct || jump.result_bits ||
+            *jump.op->direct<=jump.rva || jump.indented>=nesting_limit ||
+            code.transfers.contains(jump.rva)) continue;
+        const auto depth=jump.indented;
+        const auto test=*jump.op->direct;
+        const auto &start=row(i+1);
+        if (!target_label(start) || start.indented!=depth || start.rva>=test ||
+            named(start.rva) || named(test)) continue;
+        const auto first=code.ops.find(start.rva);
+        if (first==code.ops.begin() || first==code.ops.end() || &std::prev(first)->second!=jump.op) continue;
+
+        // The body must consist of complete statements and have no inner
+        // loop that could capture a break or continue. A detached block
+        // already moved by compact_alternatives must not straddle this cut.
+        auto check=i+2;
+        unsigned to_test=1,open=0;
+        std::size_t flatten=size;
+        for (;check<size && check-i<=row_limit;++check) {
+            const auto &r=row(check);
+            if (id(check)>=body.rows.size() || r.rva<row(check-1).rva ||
+                r.indented<depth || r.indented>=nesting_limit) break;
+            if (r.rva>=test && target_label(r)) break;
+            if (r.rva>test || (r.rva==test && r.text!="}")) break;
+            if (r.region==RegionForm::While || r.region==RegionForm::Latch ||
+                (r.op && r.op->loop_latch)) break;
+            if (r.kind==Kind::Text) {
+                if (r.text=="do {") break;
+                if (r.text=="}" || r.text=="} else {") {
+                    if (!open) break;
+                    if (r.text=="}") --open;
+                }
+            } else if (condition(r) && (r.region==RegionForm::If ||
+                                       (r.op->guard && !r.op->inline_guard))) ++open;
+            if (condition(r) && r.op->direct==test &&
+                (branch(r) || r.op->guard || r.region==RegionForm::If)) {
+                to_test+=r.op->branch_edges();
+                // An existing outer if ending immediately before the
+                // test can skip the remainder by continuing instead.
+                if (r.region==RegionForm::If && r.indented==depth) flatten=check;
+            }
+        }
+        if (open || check>=size || check-i>row_limit || check==i+2 || !target_label(row(check)) ||
+            row(check).rva!=test || row(check).indented!=depth || jump.op->destination->incoming!=to_test) continue;
+        if (flatten!=size) {
+            const auto &close=row(check-1);
+            if (close.kind!=Kind::Text || close.text!="}" || close.rva!=test || close.indented!=depth) continue;
+            bool enclosed=true;
+            for (auto j=flatten+1;j<check-1;++j)
+                if (row(j).indented<=depth) enclosed=false;
+            if (!enclosed) continue;
+        }
+
+        // Allow a small straight-line prefix (e.g. an index update or
+        // a load that stays live on exit). It must run before every test.
+        auto tail=check+1;
+        for (;tail<size && tail-check<=6;++tail) {
+            const auto &r=row(tail);
+            if (id(tail)>=body.rows.size() || r.indented!=depth || r.rva<row(tail-1).rva ||
+                r.kind==Kind::Text || condition(r) || r.result_bits || !r.op || r.op->no_return ||
+                r.op->ins.meta.category==ZYDIS_CATEGORY_COND_BR ||
+                r.op->ins.meta.category==ZYDIS_CATEGORY_UNCOND_BR ||
+                terminal_instruction(r.op->ins,image.pe.subsystem)) break;
+        }
+        if (tail>=size || tail-check>6 || id(tail)>=body.rows.size() || row(check+1).rva!=test) continue;
+        auto head=row(tail);
+        if (!branch(head) || head.indented!=depth || head.op->direct!=start.rva ||
+            first->second.incoming!=head.op->branch_edges()) continue;
+        auto last=code.ops.find(head.rva);
+        for (unsigned n=0;n<head.op->comparisons*2u && last!=code.ops.end() &&
+             &last->second!=head.op;++n) ++last;
+        if (last==code.ops.end() || &last->second!=head.op || code.transfers.contains(last->first)) continue;
+        const auto after=std::uint64_t(last->first)+last->second.ins.length;
+        if (!single_entry(image,code,first,after,1)) continue;
+
+        if (order.empty()) order.reserve(size);
+        while (copied<i) order.push_back(id(copied++));
+        auto append=[&](Row r) {
+            order.push_back(body.rows.size()+body.alternatives.size());
+            body.alternatives.push_back(std::move(r));
+        };
+        if (tail==check+1) head.region=RegionForm::WhileTaken;
+        else {
+            append({.rva=jump.rva,.kind=Kind::Text,.indented=depth,.op=nullptr,.text="while (true) {"});
+            for (auto j=check+1;j<tail;++j) {
+                auto r=row(j);
+                ++r.indented;
+                append(std::move(r));
+            }
+            ++head.indented;
+            head.region=RegionForm::BreakUnless;
+        }
+        append(std::move(head));
+        unsigned exits=0;
+        for (auto j=i+2;j<check-(flatten!=size);++j) {
+            auto r=row(j);
+            if (j<=flatten) ++r.indented;
+            if (j==flatten) r.region=RegionForm::ContinueIf;
+            else if (branch(r)) {
+                if (r.op->direct==after && !named(*r.op->direct)) {
+                    exits+=r.op->branch_edges();
+                    r.region=RegionForm::BreakIf;
+                } else if (r.op->direct==test) r.region=RegionForm::ContinueIf;
+            }
+            append(std::move(r));
+        }
+        append({.rva=last->first,.kind=Kind::Text,.indented=depth,.op=nullptr,.text="}"});
+        i=tail;
+        if (exits && i+1<size && target_label(row(i+1)) && row(i+1).rva==after) {
+            const auto next=std::next(last);
+            if (next!=code.ops.end() && next->first==after && next->second.incoming==exits) ++i;
+        }
+        copied=i+1;
+    }
+    if (!order.empty()) {
+        while (copied<size) order.push_back(id(copied++));
+        body.compact_rows=std::move(order);
+    }
+}
 } // namespace dfa::native

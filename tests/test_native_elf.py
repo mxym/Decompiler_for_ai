@@ -62,6 +62,38 @@ def framed():
     return data
 
 
+def cleanup_frame():
+    # The five-byte cleanup ends in a CALL. The RET following it is
+    # outside the indexed range, even with all symbol tables removed.
+    data = framed()
+    struct.pack_into("<QQ", data, 64+2*56+32, 0x60, 0x60)
+    struct.pack_into("<i", data, 0x310, 0x2034-0x2000)
+    cie = bytes.fromhex("01 7a 50 4c 52 00 01 78 10 07 9b")
+    cie += struct.pack("<i", 0x2058-0x2027) + bytes.fromhex("1b 1b 0c 07 08 90 01 00 00")
+    struct.pack_into("<II24s", data, 0x314, 28, 0, cie)
+    struct.pack_into("<IIiiBi3x", data, 0x334, 20, 36, 0x1030-0x203c, 5, 4, 0x2050-0x2045)
+    data[0x350:0x354] = bytes.fromhex("ff ff 01 00")
+    return data
+
+
+def check_cleanup(path, query):
+    data = cleanup_frame()
+    path.write_bytes(data)
+    assert query("--xref=1020")["lines"] == [{"rva": 0x1030, "text": "call"}]
+    body = query("--function-asm=1032")
+    assert [row["rva"] for row in body["lines"]] == [0x1030], body
+    # The CIE/FDE lengths, encodings, two references and the indexed
+    # start are independent checks. No guessed boundary on disagreement.
+    for offset, fmt, value in ((0x314, "I", 20), (0x325, "B", 6), (0x326, "B", 0x1b),
+                               (0x327, "i", 0x2059-0x2027), (0x32b, "B", 0), (0x32c, "B", 0),
+                               (0x334, "I", 16), (0x33c, "i", 0x1031-0x203c), (0x340, "i", -1),
+                               (0x344, "B", 0), (0x345, "i", 0), (0x345, "i", -0x3000)):
+        bad = bytearray(data)
+        struct.pack_into("<"+fmt, bad, offset, value)
+        path.write_bytes(bad)
+        assert not query("--xref=1020")["lines"], (offset, value)
+
+
 def linked():
     data = image(0)
     struct.pack_into("<H", data, 56, 4)
@@ -214,6 +246,7 @@ def check(exe, root):
     data[0x330] ^= 1  # FDE and index disagree about the same start address.
     path.write_bytes(data)
     assert not query("--xref=1020")["lines"]
+    check_cleanup(path, query)
 
     data = linked()
     path.write_bytes(data)

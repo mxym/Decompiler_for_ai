@@ -235,47 +235,59 @@ U32 dynamic_count(Bytes hash,bool gnu,NativeSymbols *table) {
 
 // A symbol spelling is not a contract. Match only the ordinary packed
 // ELF64 version-need layout, with an explicit dependency on this provider.
-struct LibcVersions {
-    enum Version : std::uint8_t { Absent, Other, V225, V24, V224 };
+struct RuntimeVersions {
+    enum Provider { Unknown, Libc, Libgcc, Libstdcpp, ProviderCount };
+    enum Version : std::uint8_t { Absent, Other, V225, V24, V224, Gcc30, Cxx13 };
     std::array<Version,512> version{};
     Bytes indices;
 
+    static Provider provider(std::string_view name) {
+        if (name=="libc.so.6") return Libc;
+        if (name=="libgcc_s.so.1") return Libgcc;
+        if (name=="libstdc++.so.6") return Libstdcpp;
+        return Unknown;
+    }
+
     bool read(const Image &image,Bytes tags,Bytes strings,U32 symbols) {
         U64 versions=0,needs=0,files=0;
-        unsigned libc=0;
+        std::array<unsigned,ProviderCount> dependencies{};
         for (;!tags.empty();tags=tags.subspan(16)) {
             const auto key=field<U64>(tags,0),value=field<U64>(tags,8);
             if (!key) break;
             // Other relocation tables could alias an otherwise unique GOT slot.
             if ((key>=17 && key<=19) || (key>=35 && key<=37)) return false; // REL, RELR
-            if (key==1 && value<=UINT32_MAX && string_at(strings,static_cast<U32>(value))=="libc.so.6") ++libc;
+            if (key==1 && value<=UINT32_MAX)
+                ++dependencies[provider(string_at(strings,static_cast<U32>(value)))];
             U64 *slot=key==0x6ffffff0 ? &versions : key==0x6ffffffe ? &needs : key==0x6fffffff ? &files : nullptr;
             if (slot) {
                 if (*slot || !value) return false;
                 *slot=value;
             }
         }
-        if (libc!=1 || !files || files>128 || !versions || !needs) return false;
+        if (!files || files>128 || !versions || !needs) return false;
+        if (dependencies[Libc]!=1 && dependencies[Libgcc]!=1 && dependencies[Libstdcpp]!=1) return false;
         const auto ids=image.from_va(versions),base=image.from_va(needs);
         if (!ids || !base) return false;
         indices=slice(image.at(*ids),0,2*symbols);
         if (indices.empty()) return false;
         auto records=image.at(*base);
-        unsigned providers=0;
+        std::array<bool,ProviderCount> listed{};
+        bool supported=false;
         for (U32 i=0;i<files;++i) {
             if (records.size()<16 || field<U16>(records,0)!=1 || field<U32>(records,8)!=16) return false;
             const auto count=field<U16>(records,2);
             const auto bytes=16u+16u*count;
             if (!count || bytes>records.size() || field<U32>(records,12)!=(i+1<files ? bytes : 0)) return false;
-            const bool soname=string_at(strings,field<U32>(records,4))=="libc.so.6";
-            if (soname) ++providers;
+            const auto library=provider(string_at(strings,field<U32>(records,4)));
+            if (library!=Unknown && listed[library]) return false;
+            listed[library]=true;
             for (unsigned j=0;j<count;++j) {
                 const auto row=records.subspan(16+16*j,16);
                 const auto id=field<U16>(row,6);
                 if (id<2 || id>=version.size() || version[id]!=Absent ||
                     field<U32>(row,12)!=(j+1<count ? 16u : 0u)) return false;
                 version[id]=Other;
-                if (!soname || field<U16>(row,4)) continue; // includes weak version requirements
+                if (library==Unknown || dependencies[library]!=1 || field<U16>(row,4)) continue;
                 const auto name=string_at(strings,field<U32>(row,8));
                 U32 hash=0;
                 for (char ch:name) {
@@ -283,16 +295,22 @@ struct LibcVersions {
                     hash=(hash^((hash&0xf0000000u)>>24))&0x0fffffffu;
                 }
                 if (field<U32>(row,0)!=hash) continue;
-                if (name=="GLIBC_2.2.5") version[id]=V225;
-                if (name=="GLIBC_2.4") version[id]=V24;
-                if (name=="GLIBC_2.24") version[id]=V224;
+                if (library==Libc) {
+                    if (name=="GLIBC_2.2.5") version[id]=V225;
+                    if (name=="GLIBC_2.4") version[id]=V24;
+                    if (name=="GLIBC_2.24") version[id]=V224;
+                } else if (library==Libgcc && name=="GCC_3.0") version[id]=Gcc30;
+                else if (library==Libstdcpp && name=="CXXABI_1.3") version[id]=Cxx13;
+                supported|=version[id]!=Other;
             }
             records=records.subspan(bytes);
         }
-        return providers==1;
+        return supported;
     }
 
-    bool exits(Bytes strings,Bytes symbols,U32 index) const {
+    // ELF uses this proof only at the end of an independently sized
+    // function. A throwing call does not make its wrapper non-returning.
+    bool terminal(Bytes strings,Bytes symbols,U32 index) const {
         if (!index || index>=symbols.size()/24) return false;
         const auto sym=symbols.subspan(24*index,24);
         // STB_GLOBAL / STT_FUNC, STV_DEFAULT, SHN_UNDEF. No local body,
@@ -301,6 +319,8 @@ struct LibcVersions {
         const auto id=field<U16>(indices,2*index);
         if (id>=version.size() || version[id]<=Other) return false;
         const auto name=string_at(strings,field<U32>(sym,0));
+        if (version[id]==Gcc30) return name=="_Unwind_Resume";
+        if (version[id]==Cxx13) return name=="__cxa_throw" || name=="__cxa_rethrow";
         if (version[id]==V24) return name=="__stack_chk_fail";
         if (version[id]==V224) return name=="quick_exit";
         return name=="abort" || name=="exit" || name=="_exit" ||
@@ -311,12 +331,12 @@ struct LibcVersions {
 void terminal_slots(const Image &image,Bytes tags,Bytes strings,Bytes symbols,Bytes data,Bytes jumps,
                     std::vector<U32> &out) {
     if (data.size()%24 || jumps.size()%24 || data.size()/24+jumps.size()/24>262144) return;
-    LibcVersions versions;
+    RuntimeVersions versions;
     if (!versions.read(image,tags,strings,static_cast<U32>(symbols.size()/24))) return;
     std::vector<U32> candidates;
     for (bool plt:{false,true}) for (auto rows=plt ? jumps : data;!rows.empty();rows=rows.subspan(24)) {
         const auto type=field<U32>(rows,8),index=field<U32>(rows,12);
-        if (type!=(plt ? 7u : 6u) || field<U64>(rows,16) || !versions.exits(strings,symbols,index)) continue;
+        if (type!=(plt ? 7u : 6u) || field<U64>(rows,16) || !versions.terminal(strings,symbols,index)) continue;
         const auto slot=image.from_va(field<U64>(rows,0));
         if (!slot || (*slot&7) || image.at(*slot).size()<8) continue;
         const auto it=std::upper_bound(image.pe.sections.begin(),image.pe.sections.end(),*slot,

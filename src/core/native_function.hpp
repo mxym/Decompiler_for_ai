@@ -142,7 +142,7 @@ std::optional<std::string> float_leaf(const Image &image, const FunctionCode &co
                                       FloatResult &result,std::vector<NativeLine> &fields);
 // Rows refer to decoded instructions owned by this function's arena.
 enum class BodyRowKind : std::uint8_t { Text, Statement, CallSetup, ReturnValue, FloatReturn, Assembly, ShortAssembly, Update, PointerLoad, Copy, Stack, Condition, LoadedCondition, Select, SwitchPage };
-enum class RegionForm : std::uint8_t { None, If, Latch, While, Taken };
+enum class RegionForm : std::uint8_t { None, If, Latch, While, Taken, WhileTaken, BreakIf, BreakUnless, ContinueIf };
 struct BodyRow {
     std::uint32_t rva;
     BodyRowKind kind;
@@ -187,6 +187,7 @@ void bind_stack_inputs(const Image &image,const Project &types,FunctionCode &cod
 void compact_frame(const Image &image,const FunctionCode &code,FunctionBody &body);
 void structure_regions(const Image &image,const FunctionCode &code,FunctionBody &body);
 void compact_alternatives(const Image &image,const FunctionCode &code,FunctionBody &body);
+void compact_loops(const Image &image,const FunctionCode &code,FunctionBody &body);
 void identify_results(const Image &image,const FunctionCode &code,FunctionBody &body,std::uint32_t entry);
 
 // One entry in the per-session cache, bounded by the discovery instruction budget.

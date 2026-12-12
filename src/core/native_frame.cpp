@@ -522,22 +522,66 @@ bool register_name(std::string_view name) {
 
 // A scalar occupies one complete slot. Nested members and fixed arrays
 // use offsets within that same slot, never a guessed enclosing type.
-std::string local_access(const PdbTypes::Locals::Slot &slot,U32 offset,U32 bytes) {
-    if (register_name(slot.name)) return {};
-    const auto within=offset-slot.offset;
-    if (!bytes) return within ? std::string{} : "&"+slot.name;
-    for (const auto &field:slot.fields) {
+using Locals=PdbTypes::Locals;
+std::string local_access(const std::string &base,const std::vector<Locals::Field> &fields,
+                         U32 within,U32 bytes,bool indirect) {
+    if (register_name(base)) return {};
+    if (!bytes) return within ? std::string{} : "&"+base;
+    for (const auto &field:fields) {
         if (within<field.offset || within>=field.offset+field.bytes) continue;
         const auto delta=within-field.offset;
         if (field.count) {
             if (bytes!=field.bytes/field.count || delta%bytes) return {};
         } else if (delta || bytes!=field.bytes) return {};
-        auto name=slot.name;
-        if (!field.name.empty()) name+="."+field.name;
+        auto name=base;
+        if (!field.name.empty()) name+=(indirect ? "->" : ".")+field.name;
         if (field.count) name+="["+std::to_string(delta/bytes)+"]";
         return name;
     }
     return {};
+}
+
+bool local_operation(ZydisMnemonic m) {
+    switch (m) {
+    case ZYDIS_MNEMONIC_MOV: case ZYDIS_MNEMONIC_MOVSX: case ZYDIS_MNEMONIC_MOVZX:
+    case ZYDIS_MNEMONIC_MOVSXD: case ZYDIS_MNEMONIC_CMP: case ZYDIS_MNEMONIC_TEST:
+    case ZYDIS_MNEMONIC_ADD: case ZYDIS_MNEMONIC_SUB: case ZYDIS_MNEMONIC_INC:
+    case ZYDIS_MNEMONIC_DEC: case ZYDIS_MNEMONIC_AND: case ZYDIS_MNEMONIC_OR:
+    case ZYDIS_MNEMONIC_XOR: return true;
+    default: return false;
+    }
+}
+
+// The debugger location is evidence for this instruction only. Do not
+// propagate it to copies, guess the contents of a gap, or rename a
+// register itself. An existing argument or project field takes priority.
+void bind_pdb_registers(const Locals &locals,FunctionCode &code) {
+    for (const auto &v:locals.registers) {
+        if (v.name.empty()) continue;
+        const auto fields=locals.pointees.find(v.type);
+        if (fields==locals.pointees.end() || fields->second.empty()) continue;
+        if (std::any_of(locals.registers.begin(),locals.registers.end(),[&](const auto &other) {
+            return &v!=&other && v.reg==other.reg && v.begin<other.end && other.begin<v.end;
+        })) continue;
+        for (auto it=code.ops.lower_bound(v.begin);it!=code.ops.end() && it->first<v.end;++it) {
+            auto &[ip,op]=*it;
+            if (ip+op.ins.length>v.end || op.ins.address_width!=64 || !local_operation(op.ins.mnemonic) ||
+                (op.names && !op.names->field.empty())) continue;
+            for (unsigned i=0;i<op.ins.operand_count_visible && i<2;++i) {
+                const auto &cell=op.ops[i];
+                if (cell.type!=ZYDIS_OPERAND_TYPE_MEMORY || cell.mem.type!=ZYDIS_MEMOP_TYPE_MEM ||
+                    (cell.mem.segment!=ZYDIS_REGISTER_DS && cell.mem.segment!=ZYDIS_REGISTER_SS) ||
+                    cell.mem.index!=ZYDIS_REGISTER_NONE || cell.mem.base<ZYDIS_REGISTER_RAX ||
+                    cell.mem.base>ZYDIS_REGISTER_R15 || v.reg!=ZydisRegisterGetString(cell.mem.base) ||
+                    cell.mem.disp.value<0 || cell.mem.disp.value>INT32_MAX || !cell.size || cell.size%8) continue;
+                auto name=local_access(v.name,fields->second,static_cast<U32>(cell.mem.disp.value),cell.size/8,true);
+                if (name.empty()) continue;
+                auto &names=code.operand_names[ip];
+                names.inputs[i]=std::move(name);
+                op.names=&names;
+            }
+        }
+    }
 }
 
 // Every path through a fixed Win64 frame must run its one prologue.
@@ -608,14 +652,7 @@ void bind_pdb_locals(const Image &image,const PdbTypes::Locals &locals,FunctionC
     for (auto it=body;it!=code.ops.end();++it) {
         auto &[ip,op]=*it;
         if (op.names && !op.names->field.empty()) continue;
-        switch (op.ins.mnemonic) {
-        case ZYDIS_MNEMONIC_MOV: case ZYDIS_MNEMONIC_MOVSX: case ZYDIS_MNEMONIC_MOVZX:
-        case ZYDIS_MNEMONIC_MOVSXD: case ZYDIS_MNEMONIC_CMP: case ZYDIS_MNEMONIC_TEST:
-        case ZYDIS_MNEMONIC_ADD: case ZYDIS_MNEMONIC_SUB: case ZYDIS_MNEMONIC_INC:
-        case ZYDIS_MNEMONIC_DEC: case ZYDIS_MNEMONIC_AND: case ZYDIS_MNEMONIC_OR:
-        case ZYDIS_MNEMONIC_XOR: case ZYDIS_MNEMONIC_LEA: break;
-        default: continue;
-        }
+        if (!local_operation(op.ins.mnemonic) && op.ins.mnemonic!=ZYDIS_MNEMONIC_LEA) continue;
         for (unsigned i=0;i<op.ins.operand_count_visible && i<2;++i) {
             const auto &v=op.ops[i];
             if (v.type!=ZYDIS_OPERAND_TYPE_MEMORY || v.mem.base!=ZYDIS_REGISTER_RSP ||
@@ -640,7 +677,7 @@ void bind_pdb_locals(const Image &image,const PdbTypes::Locals &locals,FunctionC
                 match=&slot;
             }
             if (!match) continue;
-            auto name=local_access(*match,offset,bytes);
+            auto name=local_access(match->name,match->fields,offset-match->offset,bytes,false);
             if (name.empty()) continue;
             auto &names=code.operand_names[ip];
             names.inputs[i]=std::move(name);
@@ -655,7 +692,10 @@ void bind_pdb_locals(const Image &image,const PdbTypes::Locals &locals,FunctionC
 // eight-byte argument slots in both supported ABIs. Name intact reads
 // while the entry RSP is known, before grouping any copies or conditions.
 void bind_stack_inputs(const Image &image,const Project &types,FunctionCode &code) {
-    if (types.from_pdb()) bind_pdb_locals(image,types.stack_locals(),code);
+    if (types.from_pdb()) {
+        bind_pdb_registers(types.stack_locals(),code);
+        bind_pdb_locals(image,types.stack_locals(),code);
+    }
     const bool sysv=image.sysv_abi();
     const unsigned regs=sysv ? 6 : 4;
     const auto start=code.ops.begin()->first;

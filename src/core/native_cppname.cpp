@@ -226,10 +226,25 @@ DebugTypes::ReturnHint DebugTypes::ReturnHint::msvc_export(const Image &image,st
 
 std::string Image::compact_callee(std::uint32_t target,bool repeated) const {
     if (project) if (auto label=project->label(target);!label.empty()) return std::string(label);
+    // A repeat retains its exact address. Only abbreviate an ordinary
+    // function identifier, never a conversion operator or a special name.
+    auto shorten=[&](std::string fn) {
+        if (repeated) {
+            const auto pos=fn.rfind("::");
+            if (pos!=fn.npos && fn.find("operator ")==fn.npos) {
+                const auto leaf=View(fn).substr(pos+2);
+                auto owner=View(fn).substr(0,pos);
+                if (const auto sep=owner.rfind("::");sep!=owner.npos) owner.remove_prefix(sep+2);
+                if (explicit_name(leaf) && owner.substr(0,owner.find_first_of("[<"))!=leaf)
+                    fn.erase(0,pos+2);
+            }
+        }
+        return fn;
+    };
     auto name=export_label(target,256);
     if (!name.empty()) {
         if (auto fn=cpp_function(*this,name.c_str());!fn.empty())
-            return "+0x"+hex_rva(target)+" -> "+fn;
+            return "+0x"+hex_rva(target)+" -> "+shorten(std::move(fn));
         if (name.size()<=96) return name;
     }
     auto where="+0x"+hex_rva(target);
@@ -241,7 +256,7 @@ std::string Image::compact_callee(std::uint32_t target,bool repeated) const {
     const auto begin=sep!=name.npos ? sep+1 : name.starts_with("got:") ? 4u : 0u;
     if (auto fn=cpp_function(*this,name.c_str()+begin);!fn.empty()) {
         name.resize(begin);
-        name+=fn;
+        name+=shorten(std::move(fn));
     }
     if (repeated && sep!=name.npos && begin<name.size() && name[begin]!='#')
         name.erase(0,begin);

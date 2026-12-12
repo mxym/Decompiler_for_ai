@@ -1,6 +1,7 @@
 #pragma once
 #include "native_debug.hpp"
 #include <filesystem>
+#include <map>
 #include <string_view>
 
 namespace dfa::native {
@@ -22,8 +23,15 @@ public:
             std::uint32_t begin,end,offset,bytes;
             std::vector<Field> fields;
         };
+        struct Register {
+            std::string_view reg;
+            std::string name;
+            std::uint32_t begin,end,type;
+        };
         std::uint32_t frame=0,saved=0;
         std::vector<Slot> slots;
+        std::vector<Register> registers;
+        std::map<std::uint32_t,std::vector<Field>> pointees;
     };
     std::optional<DebugTypes::Function> lookup(const Image &image,std::uint32_t entry,
                                                DebugTypes::ReturnHint *hint=nullptr,Locals *locals=nullptr);

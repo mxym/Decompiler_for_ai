@@ -2,7 +2,6 @@
 #include "native_decode.hpp"
 #include "native_project.hpp"
 #include <algorithm>
-#include <array>
 
 namespace dfa::native {
 namespace {
@@ -179,16 +178,5 @@ void compact_alternatives(const Image &image,const FunctionCode &code,FunctionBo
         i=a.join-1;
     }
     body.compact_rows=std::move(order);
-
-    // A moved call can now be the first use of its imported module.
-    std::array<U32,64> seen{};
-    for (auto index:body.compact_rows) {
-        auto &row=body.compact_at(index);
-        if (!row.op || row.op->ins.mnemonic!=ZYDIS_MNEMONIC_CALL || !row.op->direct) continue;
-        const auto target=*row.op->direct;
-        auto &slot=seen[(target>>3)%seen.size()];
-        row.repeated_call=target && target==slot;
-        slot=target;
-    }
 }
 } // namespace dfa::native

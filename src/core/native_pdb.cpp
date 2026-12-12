@@ -828,9 +828,52 @@ struct Reader {
     }
 };
 
-// A frame-relative range belongs only to the immediately preceding
-// S_LOCAL. Ignore nested scopes, compiler-generated symbols, gaps, and
-// all bases except the fixed RSP explicitly identified by S_FRAMEPROC.
+using Locals=PdbTypes::Locals;
+void local_fields(const Layout &layout,std::vector<Locals::Field> &fields,unsigned &budget) {
+    if (layout.fields.size()>budget) return;
+    budget-=static_cast<unsigned>(layout.fields.size());
+    for (const auto &field:layout.fields) {
+        if (!field.union_list)
+            fields.push_back({field.name,field.offset,field.type.size,field.type.array_count});
+    }
+}
+
+// S_DEFRANGE_REGISTER uses CodeView register numbers, not instruction
+// register indices. Subtract all unavailable byte intervals before use.
+bool register_ranges(Locals &out,Bytes record,U32 first,U32 length,const std::string &name,U32 type) {
+    static constexpr View regs[]{"rax","rbx","rcx","rdx","rsi","rdi","","",
+                                 "r8","r9","r10","r11","r12","r13","r14","r15"};
+    const auto id=word(record,4);
+    if (id<328 || id>343 || regs[id-328].empty()) return true;
+    if (record.size()%4 || out.registers.size()+1+(record.size()-16)/4>512) return false;
+    // Unusable declarations still block an ambiguous register assignment.
+    const auto label=word(record,6) ? std::string{} : name;
+    U32 pos=0;
+    for (std::size_t i=16;i<record.size();i+=4) {
+        const auto gap=word(record,i),size=word(record,i+2);
+        if (gap<pos || !size || gap+size>length) return false;
+        if (gap>pos) out.registers.push_back({regs[id-328],label,first+pos,first+gap,type});
+        pos=gap+size;
+    }
+    if (pos<length) out.registers.push_back({regs[id-328],label,first+pos,first+length,type});
+    return true;
+}
+
+void register_types(const Types &types,Layouts &layouts,Locals &out) {
+    unsigned budget=2048;
+    for (const auto &v:out.registers) {
+        if (v.name.empty() || v.type<0x1000 || !budget || out.pointees.size()>=64) continue;
+        auto [it,added]=out.pointees.try_emplace(v.type);
+        if (!added) continue;
+        try {
+            const auto t=resolve(types,v.type);
+            if (t.record) local_fields(layouts.get(types,t.record),it->second,budget);
+        } catch (const InvalidPdb &) {} // one unsupported pointee cannot hide another
+    }
+}
+
+// Each location record belongs only to the preceding S_LOCAL.
+// Ignore nested scopes, compiler-generated symbols and aliases.
 PdbTypes::Locals read_locals(const Types &types,Layouts &layouts,const Procedure &proc,const Function &fn,
                              unsigned section,U32 offset) {
     PdbTypes::Locals result;
@@ -840,12 +883,16 @@ PdbTypes::Locals read_locals(const Types &types,Layouts &layouts,const Procedure
     // Optimized MSVC often places S_FRAMEPROC last, after inline sites.
     struct Candidate { std::string name; U32 id,disp,first,last; };
     std::vector<Candidate> candidates;
+    auto usable=[&](View name) {
+        return identifier(name) &&
+            std::none_of(fn.parameters.begin(),fn.parameters.end(),[&](const auto &p){return p.name==name;});
+    };
     auto add=[&](View name,U32 id,U32 disp,U32 first,U32 last) {
-        if (!identifier(name) ||
-            std::any_of(fn.parameters.begin(),fn.parameters.end(),[&](const auto &p){return p.name==name;})) return;
+        if (!usable(name)) return;
         candidates.push_back({std::string(name),id,disp,first,last});
     };
     std::string local;
+    bool registers=true;
     U32 type=0;
     unsigned budget=2048;
     for (auto p=proc.begin;p<proc.end;) {
@@ -875,20 +922,24 @@ PdbTypes::Locals read_locals(const Types &types,Layouts &layouts,const Procedure
             add(string_at(symbol,14),dword(symbol,8),dword(symbol,4),fn.entry,end);
         } else if (k==0x113e && n>=12 && !stream.u16(p+8)) {
             const auto symbol=stream.copy(p,n);
-            local=string_at(symbol,10);
+            if (auto name=string_at(symbol,10); usable(name)) local=name;
             type=dword(symbol,4);
         } else if (!local.empty() && k==0x1144 && n==8) { // FULL_SCOPE
             add(local,type,stream.u32(p+4),fn.entry,end);
-        } else if (!local.empty() && k==0x1142 && n==16 && stream.u16(p+12)==section) {
+        } else if (((!local.empty() && k==0x1142 && n==16) || (registers && k==0x1141 && n>=16)) &&
+                   stream.u16(p+12)==section) {
             const auto start=stream.u32(p+8);
             const auto length=stream.u16(p+14);
             if (length && start>=offset && start-offset<proc.size && length<=proc.size-(start-offset)) {
                 const auto begin=fn.entry+(start-offset);
-                add(local,type,stream.u32(p+4),begin,begin+length);
+                if (k==0x1142) add(local,type,stream.u32(p+4),begin,begin+length);
+                else registers=register_ranges(result,stream.copy(p,n),begin,length,local,type);
             }
         }
         p+=n;
     }
+    if (registers && result.frame) register_types(types,layouts,result);
+    if (result.pointees.empty()) result.registers.clear();
     unsigned field_budget=1024;
     for (const auto &v:candidates) {
         if (v.disp>=result.frame) continue;
@@ -907,13 +958,7 @@ PdbTypes::Locals read_locals(const Types &types,Layouts &layouts,const Procedure
                 const auto &layout=layouts.get(types,t.embedded);
                 if (!layout.size || layout.size>result.frame-v.disp) continue;
                 slot.bytes=layout.size;
-                if (layout.fields.size()<=field_budget) {
-                    field_budget-=static_cast<unsigned>(layout.fields.size());
-                    for (const auto &field:layout.fields) {
-                        if (!field.union_list)
-                            slot.fields.push_back({field.name,field.offset,field.type.size,field.type.array_count});
-                    }
-                }
+                local_fields(layout,slot.fields,field_budget);
             } catch (const InvalidPdb &) {
                 // Anonymous unions can have overlapping direct members.
                 // Keep only the enclosing storage, not those alternatives.

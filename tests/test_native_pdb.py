@@ -584,6 +584,41 @@ def check(exe, root):
         assert "draft" not in access("89 54 24 04", *records)
     assert "draft" not in access("48 8b 04 24", var(b"draft", 0x201b), span())
 
+    # CV_AMD64_RBX is 329. Register locations may contain holes,
+    # including a gap covering just one byte of an instruction.
+    def register(reg=329, attr=0, start=0x1b4, length=6, section=1, gaps=()):
+        holes = b"".join(pack("<HH", pos, count) for pos, count in gaps)
+        return record(0x1141, pack("<HHIHH", reg, attr, start, section, length) + holes)
+
+    ptr = var(b"line", 0x2007)
+    pair = "8b 43 08 8b 53 0c"
+    result = access(pair, ptr, register())
+    assert "eax=line->quantity" in result and "edx=line->price" in result, result
+    assert "mem32[&line->quantity]" in body(query("--decompile=11b0"))
+    raw = body(query("--function-asm=11b0"))
+    assert "[rbx" in raw and "line->" not in raw, raw
+    assert "line->quantity=cents" in access("89 53 08", ptr, register())
+    assert "line->header.rates[1]" in access("0f b7 43 2e", ptr, register())
+    assert "line->quantity" in access("41 8b 47 08", ptr, register(343))
+    assert "bill->quantity" in access("8b 41 08", ptr, register(330))
+    first = access(pair, ptr, register(gaps=((4, 1),)))
+    assert "line->quantity" in first and "line->price" not in first, first
+    second = access(pair, ptr, register(gaps=((0, 3),)))
+    assert "line->quantity" not in second and "line->price" in second, second
+    split = access(pair, ptr, register(length=3), var(b"next", 0x2007), register(start=0x1b7, length=3))
+    assert "line->quantity" in split and "next->price" in split, split
+    for where in (register(328), register(335), register(section=2), register(attr=1),
+                  register(start=0x1b5, length=4), register(length=12), register(gaps=((0, 6),)),
+                  register(gaps=((5, 2),)), register(gaps=((1, 2), (2, 3)))):
+        assert "line->" not in access(pair, ptr, where)
+    for other in (var(b"line", 0x2014), var(b"line", 0x75), var(b"line", 0x2007, 8),
+                  var(b"line", 0x2007, 4), var(b"line", 0x2007, 0x20)):
+        assert "line->" not in access(pair, other, register())
+    conflict = access(pair, ptr, register(), var(b"other", 0x2007), register())
+    assert "line->" not in conflict and "other->" not in conflict, conflict
+    for cell in ("0f b7 43 08", "48 8b 43 08", "8b 44 8b 08", "67 8b 43 08", "64 8b 43 08"):
+        assert "line->" not in access(cell, ptr, register())
+
 
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as tmp:

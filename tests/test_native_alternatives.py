@@ -212,6 +212,41 @@ def check_compact_label(exe, root):
     assert text(again) == text(full)
 
 
+def check_rotated_loops(exe, root):
+    from test_native_callsite import run, text
+
+    path = root/"measure.dll"
+    simple = "eb 04 89 01 ff ca 85 d2 75 f8 c3"
+    rows = (simple,
+            "eb 09 89 01 45 85 c0 74 06 ff ca 85 d2 75 f3 c3",
+            "eb 04 89 01 ff ca 8b 42 04 85 d2 75 f5 c3",
+            "45 85 c0 74 04 "+simple,  # another entry to the decrement
+            "eb 04 89 01 ff ca 8b 12 85 d2 75 f6 c3",
+            # Both the initial JMP and an inner conditional reach the test.
+            "eb 0d ff ca 45 85 c0 74 06 85 c0 74 06 89 01 85 d2 75 ef c3")
+    image, ips = program([bytes.fromhex(code) for code in rows])
+    path.write_bytes(image)
+    commands = [f"explain {ip:x} 40" for ip in ips]
+    commands += ["decompile 1000 40", "explain 1000 1", "next", "next", "next", "next",
+                 "explain 1000 1 0", "asm @1 1", "explain 1000 40", "decompile 1000 40"]
+    answers = run(exe,path,commands)
+    basic, leave, prefix, side, update, skip = map(text,answers[:len(rows)])
+    assert basic == "while (edx) {\n [rcx]=eax\n edx--\n}\nret", basic
+    assert "if (!r8d) break" in leave and "goto" not in leave, leave
+    assert prefix.startswith("while (true) {\n eax=[rdx+4]\n if (!edx) break\n"), prefix
+    assert "while" not in side and f"L{ips[3]+9:x}:" in side, side
+    assert update.count("[rdx]")==1 and update.index("[rdx]")<update.index("[rcx]"), update
+    assert "if (!r8d) continue" in skip and "if (!eax) break" in skip, skip
+    rest = answers[len(rows):]
+    assert "goto L1006" in text(rest[0]) and "goto L1002" in text(rest[0]), rest[0]
+    assert "\n".join(map(text,rest[1:6])) == basic
+    assert [r["lines"][0]["rva"]-0x1000 for r in rest[1:6]] == [6,2,4,8,10]
+    assert text(rest[6]) == "while (edx) {" and text(rest[7]) == "test edx, edx"
+    assert text(rest[-2]) == basic and text(rest[-1]) == text(rest[0])
+    annotated, = run(exe,path,["explain 1000 40"],"1006 ; before each iteration\n")
+    assert text(annotated).count("// before each iteration")==1 and "goto L1006" in text(annotated)
+
+
 def check_detached(exe, root):
     code = "85 c9 74 04 89 42 08 c3 89 02 eb f8"
     image, sites = program([bytes.fromhex(s) for s in (
@@ -295,4 +330,5 @@ if __name__ == "__main__":
         check_status_reads(Path(sys.argv[1]).resolve(), Path(folder))
         check_float_pairs(Path(sys.argv[1]).resolve(), Path(folder))
         check_compact_label(Path(sys.argv[1]).resolve(), Path(folder))
+        check_rotated_loops(Path(sys.argv[1]).resolve(), Path(folder))
     print("[PASS] nested branches, loops, paging and alternate entries")
