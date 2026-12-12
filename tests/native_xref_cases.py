@@ -129,6 +129,23 @@ def check_xref_cases(exe, tmp, image):
     def line(ip, kind):
         return {"rva": ip, "text": kind}
 
+    # A long fall-through revisits its pending destinations and seals a
+    # predecessor run. The first branch in that run still supplies a distinct
+    # target for CALL RAX. Neither target is reachable by fall-through.
+    data=fresh()[:512]
+    span=(2<<20)+4096
+    a,b=0x1000+span-2,0x1000+span-1
+    struct.pack_into("<H",data,0x86,1)
+    struct.pack_into("<I",data,0x98+56,0x1000+span)
+    struct.pack_into("<III",data,0x98+240+8,span,0x1000,span)
+    data+=relative(bytes.fromhex("48 8d 05"),0x1000,a)+bytes.fromhex("85 c9 74 07")
+    data+=relative(bytes.fromhex("48 8d 05"),0x100b,b)+bytes.fromhex("ff d0")
+    data+=b"\x75\x00"*(1<<20)+b"\xc3"
+    data+=bytes(512+span-len(data)-2)+b"\xc3\xc3"
+    first,second,join=query(data,"sealed-predecessor-run",f"{a:x}",f"{b:x}","1012")
+    assert line(0x1012,"indirect-call") in first["lines"] and line(0x1012,"indirect-call") in second["lines"]
+    assert [row["rva"] for row in join["lines"]]==[0x1009] and "unresolved calls" not in join["scope"],join
+
     # A leaf reached solely through a register calls a second leaf. Neither
     # has a .pdata row. Later mutations must not invent an edge to that leaf.
     for name, prefix, tail, kind, known in [

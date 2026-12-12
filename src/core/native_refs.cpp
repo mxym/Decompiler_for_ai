@@ -197,7 +197,7 @@ bool relocated_immediates(const Image &image, Seen seen, Add add) {
     return mapped;
 }
 
-void compact_pending(std::vector<std::uint32_t> &pending) {
+void compact_pending(std::vector<std::uint32_t> &pending,const xref::InstructionStarts &visited) {
     // Keep the newest occurrence of hot destinations in the original
     // LIFO order. Hash collisions only retain an extra pending visit.
     std::array<std::uint32_t, 4096> latest;
@@ -205,6 +205,10 @@ void compact_pending(std::vector<std::uint32_t> &pending) {
     auto write = pending.size();
     for (auto i = pending.size(); i; --i) {
         const auto addr = pending[i - 1];
+        // A forward branch often rejoins the same long fall-through path
+        // before its queued visit. Discard only confirmed starts in memory.
+        // An evicted bitmap is checked normally when the visit is popped.
+        if (visited.resident_word(addr).value_or(0) & (UINT64_C(1) << (addr % 64))) continue;
         auto &last = latest[(addr * UINT32_C(2654435761)) >> 20];
         if (last != addr) {
             last = addr;
@@ -348,7 +352,7 @@ std::uint32_t trace(const Image &image, EncodedIndex &index, std::vector<Bucket>
                                                             : visited.resident_word(dest).value_or(0);
         if (word & (UINT64_C(1) << (dest % 64))) return;
         if (pending.size() == compact_at) {
-            compact_pending(pending);
+            compact_pending(pending,visited);
             compact_at = pending.size() + std::max<std::size_t>(65536, pending.size());
         }
         pending.push_back(dest);

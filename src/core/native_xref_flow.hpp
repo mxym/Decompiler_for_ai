@@ -4,6 +4,7 @@
 #include "native_xref_scratch.hpp"
 #include "native_xref_visited.hpp"
 #include <functional>
+#include <future>
 
 namespace dfa::native::xref {
 struct PointerSource {
@@ -60,7 +61,7 @@ public:
         return false;
     }
     std::uint32_t version=1;
-    bool available() const { return !storage_failed; }
+    bool available();
     void branch(std::uint32_t source,std::uint32_t target);
     TransferTargets resolve(const Image &image,FilePointers &slots,std::uint32_t ip,PointerSource input,
                             const std::function<unsigned(std::uint32_t)> &previous);
@@ -73,6 +74,8 @@ private:
     std::vector<Run> runs;
     std::size_t count=0;
     bool storage_failed=false;
+    std::future<std::optional<Run>> packing;
+    static std::optional<Run> pack(std::vector<Page> pages);
     bool spill();
     bool predecessors(std::uint32_t ip,const std::function<void(std::uint32_t)> &visit);
 };

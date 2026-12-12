@@ -17,9 +17,31 @@ void TransferFlow::branch(std::uint32_t source,std::uint32_t target) {
         runs.clear();
     }
 }
+bool TransferFlow::available() {
+    if (packing.valid()) {
+        auto run=packing.get();
+        if (run) runs.push_back(std::move(*run));
+        else storage_failed=true;
+    }
+    return !storage_failed;
+}
 bool TransferFlow::spill() {
+    if (!available()) return false;
+    // Only one immutable run may be in flight. Keep the dependency versions
+    // in the live graph while its previous edges are sorted and written.
+    std::vector<Page> frozen(pages.size());
+    for (std::size_t i=0;i<pages.size();++i) {
+        frozen[i].edges.swap(pages[i].edges);
+        frozen[i].sorted=pages[i].sorted;
+        pages[i].sorted=true;
+    }
+    count=0;
+    packing=std::async(std::launch::async | std::launch::deferred,pack,std::move(frozen));
+    return true;
+}
+std::optional<TransferFlow::Run> TransferFlow::pack(std::vector<Page> pages) {
     std::unique_ptr<std::FILE,decltype(&std::fclose)> file(open_scratch_file(),&std::fclose);
-    if (!file) return false;
+    if (!file) return std::nullopt;
     Run run;
     run.offsets.reserve(pages.size()+1);
     std::uint32_t offset=0;
@@ -28,21 +50,19 @@ bool TransferFlow::spill() {
         if (page.edges.empty()) continue;
         if (!page.sorted) std::sort(page.edges.begin(),page.edges.end());
         if (std::fwrite(page.edges.data(),sizeof(std::uint64_t),page.edges.size(),file.get())!=page.edges.size())
-            return false;
+            return std::nullopt;
         offset+=static_cast<std::uint32_t>(page.edges.size());
         std::vector<std::uint64_t>().swap(page.edges);
-        page.sorted=true;
     }
     run.offsets.push_back(offset);
-    if (!run.mapping.map_written(file.get(),count*sizeof(std::uint64_t))) return false;
-    runs.push_back(std::move(run));
-    count=0;
-    return true;
+    if (!run.mapping.map_written(file.get(),offset*sizeof(std::uint64_t))) return std::nullopt;
+    return run;
 }
 bool TransferFlow::predecessors(std::uint32_t ip,const std::function<void(std::uint32_t)> &visit) {
     // Every recorded branch destination is marked when it is enqueued. Most
     // intermediate instructions in a backward trace have only fall-through.
     if (!(entries.resident_word(ip).value_or(UINT64_MAX)&(UINT64_C(1)<<(ip%64)))) return true;
+    if (!available()) return false;
     auto &page=pages[ip>>16];
     if (!page.sorted) {
         std::sort(page.edges.begin(),page.edges.end());
