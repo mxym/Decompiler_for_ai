@@ -747,6 +747,8 @@ using OpIterator = decltype(FunctionCode::ops)::iterator;
 
 ZydisMnemonic opposite(ZydisMnemonic m) {
     switch (m) {
+    case ZYDIS_MNEMONIC_JO:   return ZYDIS_MNEMONIC_JNO;
+    case ZYDIS_MNEMONIC_JNO:  return ZYDIS_MNEMONIC_JO;
     case ZYDIS_MNEMONIC_JZ:   return ZYDIS_MNEMONIC_JNZ;
     case ZYDIS_MNEMONIC_JNZ:  return ZYDIS_MNEMONIC_JZ;
     case ZYDIS_MNEMONIC_JP:   return ZYDIS_MNEMONIC_JNP;
