@@ -1,4 +1,5 @@
 #include "search_disk_win.hpp"
+#include "search_blocks.hpp"
 #include "session_search.hpp"
 #include <fstream>
 #include <iostream>
@@ -117,6 +118,41 @@ int main(int argc, char **argv) {
         check(path, data, 51, 0, false, true, 2 * fixture_chunk + 3, data.size(), handle);
         check<4 * fixture_chunk>(path, data, 51, 0, false, true, 2 * fixture_chunk + 3, data.size(), handle);
         CloseHandle(handle);
+        // Force the buffered policy even on machines with enough RAM to
+        // map this entire fixture. Stop during prefetch, resume across a
+        // seam, and then reuse the learned masks for a different word.
+        {
+            constexpr auto tile=16*fixture_chunk;
+            constexpr std::size_t start=113;
+            const std::string text="approved invoice";
+            const std::array places{start+tile+43,start+3*tile-4,start+4*tile+11};
+            {
+                std::ofstream stream(path,std::ios::binary|std::ios::in);
+                const std::string dots(fixture_chunk,'.');
+                stream.seekp(0,std::ios::end);
+                for (int i=0;i<46;++i) stream.write(dots.data(),dots.size());
+                for (auto pos:places) {
+                    stream.seekp(pos);
+                    stream.write(text.data(),text.size());
+                }
+                require(stream.good(),"cannot extend the buffered fixture");
+            }
+            dfa::MappedFile source(path);
+            require(source.valid(),"cannot map the buffered fixture");
+            dfa::search_detail::BlockIndex index({},source.size(),{},0);
+            dfa::SessionSearch search(dfa::GpuMode::Off,false);
+            search.select_range(source.bytes().subspan(start),start,&source,&index,dfa::SessionSearch::ReadMode::Buffered);
+            for (auto pos:places) {
+                const auto page=search.query(text,1,pos!=places.front());
+                require(page.error.empty() && page.hits.size()==1 && page.hits[0].offset==pos,
+                        "lost a hit during buffered prefetch");
+            }
+            const auto tail=search.query(text,1,true);
+            require(tail.error.empty() && tail.hits.empty() && !tail.limited,"unexpected trailing hit");
+            const auto changed=search.query("invoice",1,false);
+            require(changed.error.empty() && changed.hits.size()==1 && changed.hits.front().offset==places[0]+9,
+                    "learned filter lost an earlier buffered tile");
+        }
         data.resize(3 * fixture_chunk);
         std::filesystem::resize_file(path, data.size());
         check(path, data, 0, 0, false, false);

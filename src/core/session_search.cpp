@@ -95,7 +95,8 @@ bool SessionSearch::scan_bytes(NativeAnswer &out, std::span<const std::uint8_t> 
 
 void SessionSearch::observe(std::span<const std::uint8_t> bytes,std::size_t base,std::size_t first,std::size_t end,bool parallel) {
     if (!learning || first>=end) return;
-    block_index->observe(bytes,file_offset+base,first-base,end-base,parallel ? workers.get() : nullptr);
+    const bool batch=parallel && end-first>=2*block_index->step;
+    block_index->observe(bytes,file_offset+base,first-base,end-base,batch ? &pool() : nullptr);
     if (block_index->loaded()) learning=false;
 }
 
@@ -116,7 +117,7 @@ std::span<const std::uint8_t> SessionSearch::read_window(std::size_t at, std::si
     }
     input_begin = at;
     input_end = at + length;
-    observe(std::span(input).first(length),at,at,at+requested);
+    observe(std::span(input).first(length),at,at,at+requested,true);
     return std::span(input).first(requested);
 }
 
@@ -210,7 +211,7 @@ bool SessionSearch::scan_disk(NativeAnswer &out, unsigned limit, gpu::Device *de
         if (learning) {
             const auto start=std::max(origin,source_offset);
             const auto finish=std::min(origin+bytes.size(),source_offset+data.size());
-            observe(bytes.subspan(start-origin,finish-start),start-source_offset,cursor,stop);
+            observe(bytes.subspan(start-origin,finish-start),start-source_offset,cursor,stop,true);
         }
         auto match=[&](std::size_t lo,std::size_t hi) {
             cursor=lo;
@@ -282,19 +283,15 @@ void SessionSearch::sample_anchors(std::span<const std::uint8_t> bytes) {
 
 std::optional<bool> SessionSearch::scan_tile(gpu::Device &device, NativeAnswer &out, std::size_t base, std::size_t end,
                                              unsigned limit, std::span<const std::uint8_t> streamed) {
-    const bool shared = !filtered && data.size() > tile_size;
+    // An index hit can cover many MiB inside a tile. Start at the first
+    // surviving byte and split that interval just like an unfiltered scan.
     const bool clipped = !streamed.empty() || (filtered && end - cursor < tile_size / 4);
-    if (clipped) base = cursor;
-    const auto owned = clipped ? end - base : std::min(tile_size, data.size() - base);
-    // With buffered I/O, retaining a greater fraction of a multi-GiB file
-    // also saves host reads when the user changes the word.
+    const bool shared = (!filtered || !clipped) && data.size() > tile_size;
+    if (filtered || clipped) base = cursor;
+    const auto owned = filtered || clipped ? end - base : std::min(tile_size, data.size() - base);
+    // Keep a consistent prefix so later filtered queries can reuse uploads.
     // The disk reader delivers four-MiB windows in 256-KiB search blocks.
-    auto prefix = streamed.empty() ? read_size : read_size / 4;
-    if (shared && !clipped && base && access == ReadMode::Buffered && data.size() > device.resident_budget) {
-        const auto tiles = 1 + (data.size() - 1) / tile_size;
-        const auto share = device.resident_budget / tiles;
-        if (share > halo + 15) prefix = std::clamp<std::size_t>((share - halo - 15) / read_size, 1, 4) * read_size;
-    }
+    const auto prefix = streamed.empty() ? read_size : read_size / 4;
     const auto split = base + (shared ? std::min(prefix, owned) : owned);
     const bool cacheable = !clipped && lookahead <= halo;
     const auto ahead = cacheable ? halo : lookahead;
@@ -540,6 +537,7 @@ NativeAnswer SessionSearch::scan(std::string_view word, unsigned limit, bool res
                 longest = std::max(longest, p->size());
         lookahead = longest ? longest - 1 : 0;
         filtered = false;
+        parallel_candidates = false;
         range_index = 0;
         candidates.clear();
         if (!allocated && block_index && !block_index->loaded()) block_index->load();
@@ -558,6 +556,9 @@ NativeAnswer SessionSearch::scan(std::string_view word, unsigned limit, bool res
                     masks[count++] = block_index->query_mask(*pattern);
             if (auto selected = block_index->select(std::span(masks).first(count), file_offset,
                                                     file_offset + data.size())) {
+                // A large buffered artifact can have a much smaller surviving
+                // set. Apply the normal memory budget to just these ranges.
+                parallel_candidates=access==ReadMode::Buffered && read_mode(selected->bytes)==ReadMode::Parallel;
                 candidates = std::move(selected->ranges);
                 filtered = true;
             }
@@ -582,6 +583,14 @@ NativeAnswer SessionSearch::scan(std::string_view word, unsigned limit, bool res
     // A first CPU-only lookup can stream straight to its answer. Start
     // proving repeated windows when a later request revisits this artifact.
     const bool reuse_buffered = saw_buffered_sweep;
+    // On the first continuous buffered scan the next full tile is known.
+    // Keep at most one extra tile in flight. A short query never starts it.
+    std::vector<std::uint8_t> incoming;
+    std::size_t incoming_at=0;
+    auto read_next=[file=source,offset=source_offset,&incoming_at](std::uint8_t *dest,std::size_t count) {
+        return file->read_at(offset+incoming_at,{dest,count});
+    };
+    std::optional<search_detail::NextRead<decltype(read_next)>> ahead;
     delivery_end = data.size();
     std::size_t searched = 0, previous = cursor;
     while (cursor < data.size()) {
@@ -646,6 +655,23 @@ NativeAnswer SessionSearch::scan(std::string_view word, unsigned limit, bool res
         // interval unless pagination stops it before the next disk read.
         if (device && !filtered && !base && cursor < read_size && data.size() > tile_size)
             end = std::min(end, read_size);
+        bool buffered_tile=false;
+        if (access==ReadMode::Buffered && source && learning && !filtered && base && cursor==base &&
+            end-base==tile_size && lookahead<=halo && out.hits.empty()) {
+            if (ahead && ahead->finish() && incoming_at==base) {
+                input.swap(incoming);
+                input_begin=base;
+                input_end=base+input.size();
+                buffered_tile=true;
+            }
+            if (data.size()-end>=tile_size) {
+                if (!ahead) ahead.emplace(read_next);
+                incoming_at=end;
+                incoming.resize(std::min(tile_size+halo+search_detail::BlockIndex::prefix-1,data.size()-end));
+                ahead->start(incoming.data(),incoming.size());
+            } else ahead.reset();
+            if (buffered_tile) observe(input,base,base,end,true);
+        }
         WindowProof *proof = nullptr;
         const bool first_buffered = !device && access == ReadMode::Buffered && !reuse_buffered;
         if (first_buffered && !filtered && base) saw_buffered_sweep = true;
@@ -653,7 +679,7 @@ NativeAnswer SessionSearch::scan(std::string_view word, unsigned limit, bool res
             lookahead <= halo && data.size() - end >= halo && out.hits.empty() && next[0] <= base && next[1] <= base) {
             proof = identify_window(base);
             if (proof && proof->absent == query_id) {
-                observe(data,0,cursor,end);
+                observe(data,0,cursor,end,true);
                 cursor = end;
                 continue;
             }
@@ -693,7 +719,8 @@ NativeAnswer SessionSearch::scan(std::string_view word, unsigned limit, bool res
         if (probe)
             end = std::min(end, probe_end);
         const bool bulk_cpu = !probe && !filtered;
-        if (bulk_cpu && (proof || (access == ReadMode::Buffered && reuse_buffered)) && end - cursor >= (4u << 20)) {
+        if (bulk_cpu && (proof || buffered_tile || (access == ReadMode::Buffered && reuse_buffered)) &&
+            end - cursor >= (4u << 20)) {
             const auto bytes = window_bytes(cursor, end - cursor + std::min(lookahead, data.size() - end));
             const auto first = cursor;
             cursor += pool().first(bytes, first, 0, end - first, {&*patterns[0], &*patterns[1]}, next, ignore_case,
@@ -703,7 +730,7 @@ NativeAnswer SessionSearch::scan(std::string_view word, unsigned limit, bool res
             if (scan_bytes(out, bytes, first, end, limit)) return out;
             continue;
         }
-        if (!probe && access == ReadMode::Parallel && range_end - cursor >= (4u << 20)) {
+        if (!probe && (access == ReadMode::Parallel || parallel_candidates) && range_end - cursor >= (4u << 20)) {
             // Search candidate starts independently, then emit in file order. Stop
             // at a bounded distance so an early match can be returned immediately.
             const auto stop = cursor + std::min(search_detail::ParallelSearch::window_size, range_end - cursor);

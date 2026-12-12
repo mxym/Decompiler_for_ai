@@ -164,6 +164,25 @@ def check(exe, mode, tmp):
     rows, _ = run(repeated, "search first-miss\nsearch bus-route\nsearch-next\nsearch-next\n")
     assert [row["hits"] for row in rows] == [[], [{"offset": 3 * tile + 5181, "encoding": "ascii"}],
                                              [{"offset": 5 * tile - 3, "encoding": "ascii"}], []]
+    # After learning an index, a large candidate run can begin inside a tile.
+    # The GPU prefix and host tail must agree at an unaligned search start,
+    # including a hit whose bytes straddle the split and later resumed pages.
+    selection = tmp / "selection.bin"
+    expected = []
+    with selection.open("wb") as stream:
+        for _ in range(36):
+            stream.write(chunk)
+        for i in range(9, 47):
+            at = i * block + (block - 5 if i % 4 == 0 else 37)
+            wide_hit = i % 3 == 0
+            stream.seek(at)
+            stream.write("Shipping-label".encode("utf-16le" if wide_hit else "ascii"))
+            expected.append({"offset": at, "encoding": "utf16le" if wide_hit else "ascii"})
+    cmds = ("search learn-catalog\nsearch Shipping-label\n" + "search-next\n" * (len(expected)-1) +
+            f"search-in {9*block+40:x}..{45*block:x} Shipping-label\n")
+    selected, _ = run(selection, cmds, "--native-limit=1")
+    assert selected[0]["hits"] == [] and selected[-1]["hits"] == expected[1:2], selected
+    assert [r["hits"] for r in selected[1:-1]] == [[hit] for hit in expected], selected
     # Disjoint scan blocks can finish out of order. Check tied encodings,
     # pagination and a final narrow match that ends at the view boundary.
     scoped = f"search-in {view:x}..{q_positions[-1] + 1:x} Q\n" + "search-next\n" * 3

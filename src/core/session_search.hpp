@@ -71,7 +71,7 @@ private:
     std::size_t allocation_begin = 0, allocation_end = 0;
     MappedFile::Ranges candidates;
     std::size_t range_index = 0;
-    bool filtered = false, learning = false;
+    bool filtered = false, learning = false, parallel_candidates = false;
     void observe(std::span<const std::uint8_t> bytes,std::size_t base,std::size_t first,std::size_t end,bool parallel=false);
     // Completed sparse queries fit in memory. Partially read or dense queries
     // can still skip the already verified prefix on another search for the word.
