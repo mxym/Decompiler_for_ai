@@ -58,6 +58,11 @@ struct Image {
     std::optional<RuntimePiece> runtime_piece(std::uint32_t rva) const;
     struct StackAllocation { std::uint32_t begin, body, end, bytes; };
     std::optional<StackAllocation> fixed_stack_allocation(std::uint32_t call) const;
+    struct FrameOp {
+        enum Kind { Push, Allocate, Save, SaveXmm } kind;
+        unsigned end, reg, value; // Instruction end, register id, byte count or slot relative to the final RSP.
+    };
+    bool matches_frame(std::uint32_t begin,std::uint32_t end,std::span<const FrameOp> proof) const;
     std::optional<RuntimePiece> gnu_unwind_record(std::uint32_t begin,std::uint32_t end,std::uint32_t unwind) const;
     std::vector<RuntimePiece> nearby_typed_records(const RuntimePiece &owner) const;
     std::optional<std::pair<std::uint32_t,std::uint32_t>> function_range(std::uint32_t rva) const {

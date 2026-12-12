@@ -735,12 +735,13 @@ struct Reader {
     }
     DebugTypes::ReturnHint result_hint() const {
         using Kind=DebugTypes::ReturnHint::Kind;
+        constexpr auto pdb=DebugTypes::ReturnHint::Source::Pdb;
         U32 id=result_id;
         for (unsigned depth=0;depth<24;++depth) {
             if (id<0x1000) {
-                if (id==0x03) return {Kind::Void,0,true};
-                if (id==0x40 || id==0x41) return {Kind::Float,id==0x40 ? 32u : 64u,true};
-                if (id==0x640 || id==0x641) return {Kind::Pointer,64,true};
+                if (id==0x03) return {Kind::Void,0,pdb};
+                if (id==0x40 || id==0x41) return {Kind::Float,id==0x40 ? 32u : 64u,pdb};
+                if (id==0x640 || id==0x641) return {Kind::Pointer,64,pdb};
             } else {
                 const auto record=types.record(id);
                 const auto kind=word(record,2);
@@ -752,17 +753,17 @@ struct Reader {
                     const auto attrs=dword(record,8),target=dword(record,4);
                     if (((attrs>>13)&63)!=8 || !target || target==id) return {};
                     if (target>=0x1000) types.seek(target);
-                    if ((attrs&255)==0x0c) return {Kind::Pointer,64,true};
-                    if ((attrs&255)==0x2c && target!=3) return {Kind::Reference,64,true};
+                    if ((attrs&255)==0x0c) return {Kind::Pointer,64,pdb};
+                    if ((attrs&255)==0x2c && target!=3) return {Kind::Reference,64,pdb};
                     return {};
                 }
                 if (kind!=Enumeration) return {};
             }
             const auto t=resolve(types,id);
             if (!t.size) return {};
-            if (t.name=="bool") return {Kind::Boolean,8,true};
-            if (t.name.ends_with('*')) return {Kind::Pointer,64,true};
-            return {t.name.starts_with('i') ? Kind::Signed : Kind::Unsigned,8*t.size,true};
+            if (t.name=="bool") return {Kind::Boolean,8,pdb};
+            if (t.name.ends_with('*')) return {Kind::Pointer,64,pdb};
+            return {t.name.starts_with('i') ? Kind::Signed : Kind::Unsigned,8*t.size,pdb};
         }
         return {};
     }
@@ -927,9 +928,18 @@ std::optional<DebugTypes::Function> PdbTypes::lookup(const Image &image,std::uin
             try {
                 return reader.read(proc,entry);
             } catch (const InvalidPdb &) {
-                if (hint && reader.result_id && !image.vectorcall_entry(entry) &&
-                    matches_public(image,entry,image.export_label(entry,256),proc.name))
-                    *hint=reader.result_hint();
+                if (hint && reader.result_id && !image.vectorcall_entry(entry)) {
+                    const auto raw=image.export_label(entry,256);
+                    if (matches_public(image,entry,raw,proc.name))
+                        *hint=reader.result_hint();
+                    else if (raw==proc.name && identifier(raw)) {
+                        // A plain C name must agree in the export table,
+                        // PROC32 and the unique S_PUB32 at this exact offset.
+                        const auto result=reader.result_hint();
+                        if (result.floating_bits() && state->modules.matches_public(state->msf,i+1,entry-s.rva,raw))
+                            *hint=result;
+                    }
+                }
                 return {};
             }
         }

@@ -480,6 +480,17 @@ void Project::bind(const Image &image,U32 entry,FunctionCode &code,const FieldCa
         if (via) {
             const auto &src=via->inputs[i];
             if (target_fn && (i>=target_fn->parameters.size() || target_fn->parameters[i].bits!=64)) continue;
+            if (via->depth && src.argument) {
+                // Use the single child expression captured in the caller.
+                // An incompatible declaration defeats this optional expansion.
+                const auto *decl=target_fn ? target_fn : find(entry);
+                if (decl && !decl->result.type.empty()) {
+                    if (i>=decl->parameters.size()) continue;
+                    const auto type=decl->parameters[i].record();
+                    if (type.empty() || (!via->record.empty() && type!=via->record)) continue;
+                }
+                paths.back()={via->object,via->record,Missing,via->depth,true,false,64};
+            }
             state[slot(inputs[i])]={src.argument,src.offset};
         } else if (arg || !fn || fn->result.type.empty()) state[slot(inputs[i])].path=i+1;
     }
@@ -542,6 +553,12 @@ void Project::bind(const Image &image,U32 entry,FunctionCode &code,const FieldCa
     using Slot=std::pair<Reg,std::int64_t>;
     std::map<Slot,Pointer> saved;
     InputSpills spills;
+    // One loaded object can be delegated by an otherwise trivial wrapper.
+    // Save register provenance only. Discovery runs for fields queries.
+    struct Handoff { U32 ip,target; unsigned input; Pointer value; };
+    Handoff child_call{};
+    bool wrapper=!via && !code.inferred && code.ops.size()<=48 && !code.back_edge &&
+                 code.partial.empty() && code.jumps.empty() && code.switches.empty();
     bool frame=false;
     unsigned call_budget=64;
     std::optional<State> fixed;
@@ -748,6 +765,25 @@ void Project::bind(const Image &image,U32 entry,FunctionCode &code,const FieldCa
             }
         }
 
+        if (wrapper) {
+            const auto kind=ins.meta.category;
+            if (unknown_effect(ins)) wrapper=false;
+            if (kind==ZYDIS_CATEGORY_CALL || (!op.destination &&
+                (kind==ZYDIS_CATEGORY_COND_BR || kind==ZYDIS_CATEGORY_UNCOND_BR))) {
+                const auto branch=ins.meta.branch_type;
+                if (child_call.input || !op.direct || op.destination || op.no_return ||
+                    (m!=ZYDIS_MNEMONIC_CALL && m!=ZYDIS_MNEMONIC_JMP) || ins.operand_width!=64 ||
+                    !ins.raw.imm[0].is_relative ||
+                    (branch!=ZYDIS_BRANCH_TYPE_NEAR && branch!=ZYDIS_BRANCH_TYPE_SHORT)) wrapper=false;
+                if (wrapper) for (unsigned i=0;i<inputs.size();++i) {
+                    const auto value=state[slot(inputs[i])];
+                    if (!value.path || !value.load) continue;
+                    if (child_call.input) { wrapper=false; break; }
+                    child_call={ip,*op.direct,i+1,value};
+                }
+                if (!child_call.input) wrapper=false;
+            }
+        }
         // Wrappers often pass a pointer on without touching it. Save just
         // the live input registers at a direct transfer. Discovery of the
         // callee is deferred to an explicit, otherwise empty fields query.
@@ -833,6 +869,7 @@ void Project::bind(const Image &image,U32 entry,FunctionCode &code,const FieldCa
             ZydisDecodedOperand args[ZYDIS_MAX_OPERAND_COUNT];
             const auto *operands=all_operands(image,ip,op,args);
             if (!operands) {
+                wrapper=false;
                 state={};
                 moved={};
                 saved.clear();
@@ -851,6 +888,7 @@ void Project::bind(const Image &image,U32 entry,FunctionCode &code,const FieldCa
                     }
                 } else if (v.type==ZYDIS_OPERAND_TYPE_MEMORY) {
                     if (!stack_slot(v) || !v.size || v.size%8 || bit_string_index(ins,op.ops)) {
+                        wrapper=false;
                         saved.clear();
                         continue;
                     }
@@ -870,6 +908,15 @@ void Project::bind(const Image &image,U32 entry,FunctionCode &code,const FieldCa
                     }
                 }
             }
+        } else if (wrapper) {
+            // After a call the last tracked register can be gone. Reject
+            // non-stack stores without changing ordinary frame tracking.
+            ZydisDecodedOperand args[ZYDIS_MAX_OPERAND_COUNT];
+            const auto *values=all_operands(image,ip,op,args);
+            if (!values || std::ranges::any_of(std::span(values,ins.operand_count),[&](const auto &v) {
+                return v.type==ZYDIS_OPERAND_TYPE_MEMORY && (v.actions&ZYDIS_OPERAND_ACTION_MASK_WRITE) &&
+                       !stack_slot(v);
+            })) wrapper=false;
         }
         if (assign && moved.path) state[slot(op.ops[0].reg.value)]=moved;
         const auto kind=ins.meta.category;
@@ -903,6 +950,27 @@ void Project::bind(const Image &image,U32 entry,FunctionCode &code,const FieldCa
         if (!via && !alternatives.empty()) compact_unions(output);
         code.field_calls.clear();
         code.field_limit=false;
+        if (!wrapper || !child_call.input) return;
+        const auto ptr=child_call.value;
+        const auto &path=paths[ptr.path];
+        if (path.depth!=fields.size()) return;
+        // Every local access must be one load in this exact chain. Reject
+        // indexed expressions, casts, unions, repeated reads and writes.
+        auto p=ptr.path;
+        while (p>inputs.size()) {
+            const auto id=paths[p].parent;
+            const auto child=children.find(id);
+            if (child==children.end() || child->second!=p) return;
+            const auto &f=fields[id];
+            if (f.read!=1 || f.write || f.storage || f.overlap ||
+                (!f.label.empty() && paths[p].record.empty())) return;
+            p=f.path;
+        }
+        auto &call=code.field_calls.emplace_back(entry,child_call.ip,child_call.target);
+        call.object=path.text;
+        call.record=path.record;
+        call.depth=path.depth;
+        call.inputs[child_call.input-1]={child_call.input,static_cast<std::int32_t>(ptr.offset)};
     }
 }
 } // namespace dfa::native

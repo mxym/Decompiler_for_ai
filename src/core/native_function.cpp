@@ -1487,7 +1487,7 @@ FunctionBody plan_body(const Image &image,FunctionCode &code,std::uint32_t entry
     fold_call_sites(image,code,body,entry);
     identify_results(image,code,body,entry);
     index_compact_rows(code, body);
-    if (!meaningful && body.compact_rows.empty())
+    if (!meaningful && body.compact_rows.empty() && !body.prefer_assembly.has_value())
         body.prefer_assembly = true;
     if (!code.switches.empty()) body.prefer_assembly = false;
     return body;
@@ -1679,6 +1679,8 @@ const std::string &render_row(const Image &image, const FunctionCode &code, Body
             row.text = value(image, ip, op, dst, lhs_width) + (compact ? "=" : " = ") + rhs + (compact ? "" : ";");
         } else if (row.kind==BodyRowKind::CallSetup) {
             row.text=render_call_site(image,code,row,compact,statement);
+        } else if (row.kind==BodyRowKind::FloatReturn) {
+            row.text="return xmm0.f"+std::to_string(code.return_hint.floating_bits())+(compact ? "" : ";");
         } else if (row.kind==BodyRowKind::ReturnValue || (compact && row.kind==BodyRowKind::Statement && row.result_bits)) {
             row.text=render_result(image,row,compact);
         } else if (row.kind == BodyRowKind::Update) {
@@ -1916,8 +1918,8 @@ std::string format_flow_instruction(const Image &image, std::uint32_t rva, unsig
 }
 
 namespace {
-// Walk at most one direct hop, and only for queries that would otherwise
-// have no field evidence. A callee row stays anchored to the actual access.
+// Walk at most one direct hop for empty wrappers or a single loaded object.
+// A callee row stays anchored to the actual access.
 // The transfer site is separate, so it cannot be mistaken for a local load.
 void forwarded_fields(const Image &image,const Project &types,FunctionCode &parent) {
     auto &out=*parent.observations;
@@ -1938,10 +1940,13 @@ void forwarded_fields(const Image &image,const Project &types,FunctionCode &pare
             if (std::uint64_t(ip)+op.ins.length>call.target) continue;
         }
         std::optional<std::uint32_t> end;
-        if (auto range=image.function_range(call.target)) {
+        if (call.depth && image.has_entry() && call.target==image.pe.entry_rva) continue;
+        const auto range=call.depth ? image.function_home(call.target) : image.function_range(call.target);
+        if (range) {
             if (range->first!=call.target || range->second<=call.target) continue;
             end=range->second;
-        } else if (parent.ops.at(call.ip).ins.meta.branch_type==ZYDIS_BRANCH_TYPE_SHORT) {
+        } else if (call.depth) continue;
+        else if (parent.ops.at(call.ip).ins.meta.branch_type==ZYDIS_BRANCH_TYPE_SHORT) {
             // A short jump over padding may still be inside the caller.
             const auto &entries=image.executable_exports();
             if (!std::binary_search(entries.begin(),entries.end(),call.target)) continue;
@@ -1950,7 +1955,7 @@ void forwarded_fields(const Image &image,const Project &types,FunctionCode &pare
         discover(image,call.target,end,true,code,false,std::min(budget,384u));
         budget-=static_cast<unsigned>(code.ops.size());
         if (code.ops.empty() || code.overlap || !code.partial.empty()) {
-            if (code.resume_rva) parent.field_limit=true;
+            if (code.resume_rva && !call.depth) parent.field_limit=true;
             continue;
         }
         link_targets(code);
@@ -1968,6 +1973,11 @@ void forwarded_fields(const Image &image,const Project &types,FunctionCode &pare
         if (name.empty()) name="+0x"+hex_rva(g.target);
         parent.field_scope+=" via "+name+" at +0x"+hex_rva(g.site);
         if (g.sites>1) parent.field_scope+=" x"+std::to_string(g.sites);
+        if (g.first) {
+            parent.field_scope.insert(0,"observed field accesses; ");
+            const auto via=" via +0x"+hex_rva(g.site);
+            for (auto &line:std::span(out).subspan(g.first)) line.text+=via;
+        }
     } else {
         // Repeated calls often touch exactly the same header fields. Preserve
         // the first access and transfer, and count distinct contributing sites.
@@ -2136,9 +2146,10 @@ NativeAnswer explain_function(const Image &image, std::uint32_t start, std::opti
                                          std::optional{pointer_return};
         }
         if (!leaf && !no_result && !width) {
-            leaf=float_leaf(image,code,start,float_result);
+            leaf=float_leaf(image,code,start,float_result,fields);
             if (fp_width && float_result.bits!=fp_width) {
                 leaf.reset();
+                fields.clear();
                 float_result={};
             }
         }
@@ -2163,9 +2174,10 @@ NativeAnswer explain_function(const Image &image, std::uint32_t start, std::opti
     if (!fields.empty()) {
         NativeAnswer answer;
         answer.scope = "pseudo-C" + scope;
-        if (leaf) answer.scope += result_scope;
+        if (leaf) answer.scope += float_result.bits ? "; XMM0.f" + std::to_string(float_result.bits) + " low lane" : result_scope;
         if (std::any_of(fields.begin(), fields.end(), [](const auto &row){return row.text.find("arg")!=row.text.npos;}))
             answer.scope.append(leaf ? ", " : "; ").append(abi);
+        if (float_result.file_constants) answer.scope += ", file constants";
         const auto first = std::min<std::size_t>(skip, fields.size());
         const auto last = first + std::min<std::size_t>(limit, fields.size() - first);
         answer.limited = last < fields.size();
@@ -2278,9 +2290,10 @@ NativeAnswer explain_function(const Image &image, std::uint32_t start, std::opti
     std::optional<FunctionBody> local_body;
     auto &body = recent ? recent->body : local_body;
     if (!body) {
+        const bool complete=!code.fragment && !code.overlap && code.partial.empty() && code.ops.begin()->first==start;
+        if (complete && types) bind_stack_inputs(image,*types,code);
         body.emplace(plan_body(image,code,start));
-        if (!code.fragment && !code.overlap && code.partial.empty() && code.ops.begin()->first==start)
-            compact_frame(image,code,*body);
+        if (complete) compact_frame(image,code,*body);
     }
     if (mode==NativeMode::Explain && !body->alternatives_checked) {
         if (code.ops.begin()->first==start) compact_alternatives(image,code,*body);

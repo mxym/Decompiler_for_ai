@@ -185,8 +185,79 @@ def check_names(exe, root):
         assert text(full).count("rates.dll!" + symbol) == 2, full
 
 
+def check_msvc_returns(exe, root):
+    # Ordinary AMD64 C++ exports from a small invoice model. Match only
+    # return types. The parameter names and layouts are not encoded.
+    path = root/"invoices.dll"
+    known = [
+        ("?ready@Invoice@market@@QEBA_NXZ", "bool", "0f b6 01 c3"),
+        ("?clear@Invoice@market@@QEAAXXZ", "void", "c7 01 00000000 c3"),
+        ("?approved@market@@YA_NPEBVInvoice@1@0@Z", "bool", "0f b6 01 c3"),
+        ("?view@Invoice@market@@QEBAAEBV12@XZ", "reference", "48 89 c8 c3"),
+        ("?first@Invoice@market@@QEBAPEBULine@2@XZ", "pointer", "48 89 c8 c3"),
+        ("?adjust@Invoice@market@@IEAAJJ@Z", "i32", "8d 42 07 c3"),
+        ("?scale@Invoice@market@@KAGI@Z", "u16", "0f b7 c1 c3"),
+        ("?net@Invoice@market@@QEBA_JAEBV12@@Z", "i64", "48 8b 01 c3"),
+        ("?commission@Invoice@market@@QEBAMM@Z", "f32", "0f 28 c1 c3"),
+        ("?projected@Invoice@market@@SANNN@Z", "f64", "f2 0f 58 c1 c3"),
+        ("?award@@YAMHMM@Z", "f32", "85 c9 74 06 f3 0f 10 c1 eb 04 f3 0f 10 c2 c3"),
+        ("?skips@@YAMHM@Z", "f32", "85 c9 74 04 f3 0f 10 c1 c3"),
+        ("?mixed@@YANHMN@Z", "f64", "85 c9 74 06 f3 0f 10 c1 eb 04 f2 0f 10 c2 c3"),
+        ("?wrong@@YANMM@Z", "f64", "f3 0f 10 c1 c3"),
+        ("?external@@YANNN@Z", "f64", "f2 0f 10 c1 ff d0 c3"),
+        ("?masked@@YANNN@Z", "f64", "62 f1 f7 09 58 c2 c3"),
+        ("?"+"a"*248+"@@YAHXZ", "i32", "8d 41 07 c3"),  # exactly 256
+    ]
+    bad = [
+        "?state@Invoice@market@@QEBA?AW4Status@2@XZ", "?initial@Invoice@market@@QEBADXZ",
+        "?policy@market@@YAP6AHAEBULine@1@@ZXZ", "?selector@Invoice@market@@QEBAPEQLine@2@HXZ",
+        "?configured@Invoice@market@@QEBAHAEBU?$Registers@H@2@@Z", "??$sum@H@@YAHH@Z",
+        "?amount@Invoice@@QEBQHH@Z", "??0Invoice@@QEAA@XZ", "?amount@0@@YAHH@Z",
+        "?tax@@YAHP\0EAH@Z", "?tax@@YAHPEAX", "?tax@@YAHHXZ", "?tax@@YAHHHZZ",
+        "?tax@@YAHH0@Z", "?tax@@YAHPEAU4@@Z", "?tax@@YAAEAXXZ", "?tax@@SAHXZ",
+        "?tax@@YAH"+"H"*65+"@Z", "?"+"b"*249+"@@YAHXZ",
+        "?duplicate@@YAHXZ", "?duplicate@@YAHXZ", "?alias@@YAHXZ", "",
+    ]
+    data, entries = program([bytes.fromhex(code) for _, _, code in known] + [b"\xc3"]*len(bad))
+    names = [name for name, _, _ in known] + bad
+    table = sorted([(s, entry) for s, entry in zip(names, entries) if s] +
+                   [("?other@@YAXXZ", entries[-2])])  # two names at the same address
+    header = 0x98+240+40
+    length, rva, _, raw = struct.unpack_from("<IIII", data, header+8)
+    pos, n = rva+length, len(table)
+    directory = bytes(16)+struct.pack("<6I", 1, n, n, pos+40, pos+40+4*n, pos+40+8*n)
+    directory += b"".join(struct.pack("<I", address) for _, address in table)
+    strings = bytearray()
+    for label, _ in table:
+        directory += struct.pack("<I", pos+40+10*n+len(strings))
+        strings += label.encode()+b"\0"
+    directory += struct.pack("<"+"H"*n, *range(n))+strings
+    data += directory
+    struct.pack_into("<II", data, 0x98+112, pos, len(directory))
+    struct.pack_into("<III", data, header+8, len(data)-raw, rva, len(data)-raw)
+    path.write_bytes(data)
+    answers = run(exe, path, [f"explain {a:x}" for a in entries])
+    for (_, kind, _), row in zip(known, answers):
+        assert f"MSVC export return {kind}" in row["scope"], row
+    assert "return " not in text(answers[1])
+    assert "return xmm0.f32" in text(answers[10]), answers[10]
+    for row in answers[11:16]:
+        assert "return " not in text(row), row
+    full, raw = run(exe, path, ["decompile 10a0", "function-asm 10a0"])
+    assert "return xmm0.f32;" in text(full) and "return " not in text(raw)
+    for name, row in zip(bad, answers[len(known):]):
+        assert "MSVC export" not in row["scope"], (name, row)
+    raw, fields, full, again = run(exe, path, ["function-asm 1000", "fields 1000",
+                                             "decompile 1000", "explain 1000"])
+    assert "MSVC export" not in str((raw, fields)) and again == answers[0]
+    assert "MSVC export return bool" in full["scope"]
+    override, = run(exe, path, ["explain 1000"], "1000 u32 manual(u32 amount)\n")
+    assert "MSVC export" not in override["scope"], override
+
+
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as tmp:
         check(Path(sys.argv[1]).resolve(), Path(tmp))
         check_names(Path(sys.argv[1]).resolve(), Path(tmp))
+        check_msvc_returns(Path(sys.argv[1]).resolve(), Path(tmp))
     print("[PASS] native call setup and typed arguments")

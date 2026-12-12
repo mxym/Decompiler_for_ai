@@ -15,9 +15,11 @@ public:
     // or their physical slots. It must never become a callable prototype.
     struct ReturnHint {
         enum class Kind : std::uint8_t { Unknown,Void,Signed,Unsigned,Boolean,Pointer,Reference,Float };
+        enum class Source : std::uint8_t { Dwarf,Pdb,MsExport };
         Kind kind=Kind::Unknown;
         unsigned bits=0;
-        bool pdb=false;
+        Source source=Source::Dwarf;
+        static ReturnHint msvc_export(const Image &image,std::uint32_t entry);
         bool known() const {return kind!=Kind::Unknown;}
         bool is_void() const {return kind==Kind::Void;}
         unsigned floating_bits() const {return kind==Kind::Float ? bits : 0;}
@@ -54,6 +56,7 @@ public:
         std::optional<std::string> linkage;
     };
     explicit DebugTypes(const Image &image);
+    bool available() const {return state!=nullptr;}
     ~DebugTypes();
     std::optional<Function> lookup(const Image &image,std::uint32_t entry,ReturnHint *hint=nullptr);
     std::string alternatives(std::uint64_t id,unsigned within,unsigned bits) const;

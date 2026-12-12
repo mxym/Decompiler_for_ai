@@ -109,33 +109,61 @@ UnwindInfo unwind_info(const Image &image, const RuntimeRow &row) {
     if (flags != 4 || bytes.size() < tail + sizeof(RuntimeRow)) return {};
     return {true, integer<RuntimeRow>(bytes.data() + tail)};
 }
-} // namespace
 
-// A bounded lookup for a fixed Win64 frame when the caller's entry lies
-// outside the local history. Corroborate its allocation against the actual
-// prologue. Saved registers above the allocation are excluded from the span.
-std::optional<Image::StackAllocation> Image::fixed_stack_allocation(std::uint32_t call) const {
-    const auto table=runtime_table(*this);
-    const auto next=next_runtime(table,call);
+struct FixedLayout {
+    RuntimeRow row;
+    unsigned prologue,alloc_end,bytes;
+};
+std::optional<FixedLayout> fixed_layout(const Image &image,std::uint32_t site,std::span<const Image::FrameOp> proof) {
+    using Op=Image::FrameOp;
+    const auto table=runtime_table(image);
+    const auto next=next_runtime(table,site);
     if (!next) return {};
     auto row_at=[&](std::size_t i) {return integer<RuntimeRow>(table.data()+12*i);};
     const auto row=row_at(next-1);
-    if (row.begin>call || call>=row.end || row.end>pe.image_size || !row.unwind || (row.unwind&3) ||
+    if (row.begin>site || site>=row.end || row.end>image.pe.image_size || !row.unwind || (row.unwind&3) ||
         (next>=2 && row_at(next-2).end>row.begin) || (next<table.size()/12 && row_at(next).begin<row.end)) return {};
-    const auto info=at(row.unwind);
+    const auto info=image.at(row.unwind);
     // Dynamic, chained and machine frames require a different coordinate system.
     if (info.size()<4 || (info[0]&7)!=1 || (info[0]>>3)>3 || info[3] || !info[1] ||
-        call-row.begin<info[1] || !unwind_info(*this,row).valid) return {};
+        !unwind_info(image,row).valid) return {};
+    if (proof.empty()) {
+        if (site-row.begin<info[1]) return {};
+    } else if (row.begin!=site || info[0]!=1 || info[1]>row.end-row.begin || proof.size()>19) return {};
+    // A Win64 prologue saves at most eight integer and ten vector registers
+    // and makes one allocation. Match each decoded operation exactly once.
+    unsigned used=0,sub=0;
+    for (const auto &op:proof) if (op.kind==Op::Allocate) sub=op.end;
+    const auto match=[&](Op::Kind kind,unsigned end,unsigned reg,unsigned value) {
+        if (proof.empty()) return true;
+        for (unsigned i=0;i<proof.size();++i) {
+            const auto &p=proof[i];
+            if ((used&(1u<<i)) || kind!=p.kind || reg!=p.reg || value!=p.value) continue;
+            // MSVC records saves to incoming home slots before the pushes
+            // at the offset where SUB establishes the final stack pointer.
+            if (p.end!=end && !(kind==Op::Save && end==sub && p.end<sub)) continue;
+            used|=1u<<i;
+            return true;
+        }
+        return false;
+    };
     unsigned alloc_end=0,bytes=0,previous=info[1]+1;
     for (unsigned i=0;i<info[2];) {
         const auto *entry=info.data()+4+2*i++;
         const unsigned end=entry[0], op=entry[1]&15, arg=entry[1]>>4;
-        if (!end || end>=previous) return {};
+        if (!end || end>previous || (end==previous && proof.empty())) return {};
         previous=end;
-        if (op==0) continue; // PUSH_NONVOL
+        if (op==0) { // PUSH_NONVOL
+            if (!match(Op::Push,end,arg,0)) return {};
+            continue;
+        }
         if (op==4 || op==5 || op==8 || op==9) { // SAVE_NONVOL or SAVE_XMM128
-            i+=(op==5 || op==9) ? 2 : 1;
+            const bool wide=op==5 || op==9, vector=op>=8;
+            i+=wide ? 2 : 1;
             if (i>info[2]) return {};
+            const auto slot=wide ? integer<std::uint32_t>(entry+2) :
+                integer<std::uint16_t>(entry+2)*(vector ? 16u : 8u);
+            if (!match(vector ? Op::SaveXmm : Op::Save,end,arg,slot)) return {};
             continue;
         }
         if (alloc_end) return {};
@@ -144,12 +172,30 @@ std::optional<Image::StackAllocation> Image::fixed_stack_allocation(std::uint32_
             bytes=arg ? integer<std::uint32_t>(entry+2) : 8u*integer<std::uint16_t>(entry+2);
             i+=1+arg;
         } else return {};
-        if (!bytes || (bytes&7)) return {};
+        if (!bytes || (bytes&7) || !match(Op::Allocate,end,0,bytes)) return {};
         alloc_end=end;
     }
+    if (!alloc_end || used!=(1u<<proof.size())-1) return {};
+    return FixedLayout{row,info[1],alloc_end,bytes};
+}
+} // namespace
+
+bool Image::matches_frame(std::uint32_t begin,std::uint32_t end,std::span<const FrameOp> proof) const {
+    if (proof.empty()) return false;
+    const auto layout=fixed_layout(*this,begin,proof);
+    return layout && layout->row.end==end && contiguous_code(begin,layout->prologue);
+}
+
+// A bounded lookup for a fixed Win64 frame when the caller's entry lies
+// outside the local history. Corroborate its allocation against the actual
+// prologue. Saved registers above the allocation are excluded from the span.
+std::optional<Image::StackAllocation> Image::fixed_stack_allocation(std::uint32_t call) const {
+    const auto layout=fixed_layout(*this,call,{});
+    if (!layout) return {};
+    const auto &[row,prologue,alloc_end,bytes]=*layout;
     const auto raw=at(row.begin,true);
-    if (!alloc_end || raw.size()<info[1] || !contiguous_code(row.begin,info[1])) return {};
-    const auto code=raw.first(info[1]);
+    if (raw.size()<prologue || !contiguous_code(row.begin,prologue)) return {};
+    const auto code=raw.first(prologue);
     bool matched=false,loaded_size=false,probed=false;
     for (unsigned off=0;off<code.size();) {
         ZydisDecodedInstruction ins;
@@ -182,7 +228,7 @@ std::optional<Image::StackAllocation> Image::fixed_stack_allocation(std::uint32_
         probed=probe;
     }
     if (!matched || probed) return {};
-    return StackAllocation{row.begin,row.begin+info[1],row.end,bytes};
+    return StackAllocation{row.begin,row.begin+prologue,row.end,bytes};
 }
 
 std::optional<Image::RuntimePiece> Image::gnu_unwind_record(std::uint32_t begin,std::uint32_t end,std::uint32_t unwind) const {

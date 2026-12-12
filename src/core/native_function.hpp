@@ -59,7 +59,8 @@ struct FieldCall {
     };
     std::uint32_t caller,ip,target;
     std::array<Input,6> inputs{};
-    unsigned sites=1;
+    unsigned sites=1,depth=0;
+    std::string object{},record{};
 };
 struct FunctionCode {
     explicit FunctionCode(std::pmr::memory_resource *storage) : ops(storage) {}
@@ -118,10 +119,11 @@ std::optional<std::string> leaf_return(const FunctionCode &code, std::uint32_t e
                                        unsigned declared_width=0);
 std::vector<NativeLine> field_stores(const FunctionCode &code,std::uint32_t entry,bool sysv);
 struct FloatResult { unsigned bits=0; bool file_constants=false; };
+unsigned floating_written(const FunctionOp &op,unsigned prior,unsigned width);
 std::optional<std::string> float_leaf(const Image &image, const FunctionCode &code, std::uint32_t entry,
-                                      FloatResult &result);
+                                      FloatResult &result,std::vector<NativeLine> &fields);
 // Rows refer to decoded instructions owned by this function's arena.
-enum class BodyRowKind : std::uint8_t { Text, Statement, CallSetup, ReturnValue, Assembly, ShortAssembly, Update, PointerLoad, Copy, Stack, Condition, LoadedCondition, Select, SwitchPage };
+enum class BodyRowKind : std::uint8_t { Text, Statement, CallSetup, ReturnValue, FloatReturn, Assembly, ShortAssembly, Update, PointerLoad, Copy, Stack, Condition, LoadedCondition, Select, SwitchPage };
 enum class RegionForm : std::uint8_t { None, If, Latch, While, Taken };
 struct BodyRow {
     std::uint32_t rva;
@@ -156,6 +158,7 @@ struct FunctionBody {
 };
 void compact_results(const Image &image,const FunctionCode &code,FunctionBody &body,
                      std::span<const std::uint32_t> hidden);
+void bind_stack_inputs(const Image &image,const Project &types,FunctionCode &code);
 void compact_frame(const Image &image,const FunctionCode &code,FunctionBody &body);
 void structure_regions(const Image &image,const FunctionCode &code,FunctionBody &body);
 void compact_alternatives(const Image &image,const FunctionCode &code,FunctionBody &body);

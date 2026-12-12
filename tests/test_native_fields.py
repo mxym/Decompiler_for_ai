@@ -12,6 +12,85 @@ from test_native_elf import image as elf
 from test_native_macho import image as macho
 
 
+def check_loaded_object(exe, root):
+    path = root / "delegates.dll"
+    project = root / "delegates.dfa"
+    env = dict(os.environ, DFA_CACHE=str(root/"cache"))
+    load = "48 8b 49 08 "
+    fee = "8b 41 04 c3"
+
+    def install(prefix=load, child=fee, jump=True, delta=0, suffix=""):
+        body = bytes.fromhex(prefix)
+        callee = bytes.fromhex(child)
+        dst = 0x1010
+        entry = dst + ((len(callee)+15) & ~15)
+        site = entry + len(body)
+        body += (b"\xe9" if jump else b"\xe8") + struct.pack("<i", dst+delta-site-5)
+        if not jump:
+            body += bytes.fromhex(suffix+" c3")
+        blob, points = program([b"\xc3", callee, body])
+        assert points == [0x1000, dst, entry]
+        path.write_bytes(blob)
+        return entry, site
+
+    def read(*commands, typed=False):
+        args = [exe, path, "--session-compact", "--gpu=off"]
+        if typed:
+            args.append("--project="+str(project))
+        out = subprocess.check_output(args, env=env, input=("\n".join(commands)+"\n").encode(), timeout=30)
+        return list(map(json.loads, out.splitlines()))
+
+    def fields(*args, **kwargs):
+        entry, site = install(*args, **kwargs)
+        answer, = read(f"fields {entry:x} 40")
+        return [r["text"] for r in answer["lines"]], site
+
+    for jump in (True, False):
+        entry, site = install(jump=jump)
+        body, whole, page, more, asm, repeated = read("explain 1020", "fields 1020", "fields 1020 1",
+                                                     "next", "asm @1 1", "explain 1020")
+        assert body == repeated and " via +" not in str(body), body
+        assert whole["lines"] == page["lines"] + more["lines"], whole
+        assert whole["lines"] == [{"rva": entry, "text": "arg1+0x8 read64"},
+                                  {"rva": 0x1010, "text": "*(arg1+0x8)+0x4 read32 via +0x1024"}], whole
+        assert "possible callee accesses" in whole["scope"] and asm["lines"][0]["rva"] == 0x1010, whole
+
+    for code, prefix in [(load+"48 8b 49 10", "*(*(arg1+0x8)+0x10)+0x4"),
+                         (load+"48 83 c1 08", "*(arg1+0x8)+0xc"),
+                         (load+"48 89 4c 24 08 31 c9 48 8b 4c 24 08", "*(arg1+0x8)+0x4"),
+                         ("48 85 c9 75 01 c3 "+load, "*(arg1+0x8)+0x4")]:
+        lines, site = fields(code)
+        assert lines[-1] == f"{prefix} read32 via +0x{site:x}", lines
+    # The other input remains unrelated to the forwarded object.
+    lines, site = fields("48 8b 51 08", "8b 41 0c 03 42 04 c3")
+    assert lines == ["arg1+0x8 read64", "*(arg1+0x8)+0x4 read32 via +0x1024"], lines
+
+    # Mixed origins, repeated loads, partial writes, indexed paths, extra
+    # transfers and writes cannot establish a single forwarding expression.
+    for code in [load+"b1 01", load+"48 89 ca", load+"0f 45 ca", "48 8b 4c d1 08",
+                 "85 d2 74 06 "+load+"eb 04 48 8b 4a 08", "85 d2 74 06 "+load+"eb 04 "+load,
+                 load+"8b 41 18", load+"89 41 04", load+"89 06", "ff d0 "+load, load+"ff d0",
+                 load+"48 89 4c 24 08 c6 44 24 0f 00 48 8b 4c 24 08"]:
+        lines, _ = fields(code)
+        assert " via +" not in str(lines), (code, lines)
+    for kwargs in [dict(child="90 "+fee, delta=1), dict(child="31 c9 "+fee), dict(child="90 "*400+fee),
+                   dict(jump=False, suffix="ff d0")]:
+        lines, _ = fields(**kwargs)
+        assert lines == ["arg1+0x8 read64"], lines
+
+    install()
+    outer = "1020 u32 getFee(Order* order)\nOrder+8 Item* item\nItem+4 u32 price\n"
+    project.write_text(outer + "1010 u32 read(Item* part)\n1010 ; from child\n")
+    whole, body, again = read("fields getFee", "decompile getFee", "fields getFee", typed=True)
+    assert whole == again and "order->item->price" in str(whole) and "from child" in str(whole), whole
+    assert "order->item->price" not in str(body), body
+    for text in [outer+"1010 u32 read(u32 key)\n", outer+"1010 u32 read(Other* part)\n",
+                 outer.replace("Item* item", "u64 item")]:
+        project.write_text(text)
+        whole, = read("fields getFee", typed=True)
+        assert len(whole["lines"]) == 1, whole
+
+
 def check(exe, root):
     path=root/"billing.dll"
     env=dict(os.environ,DFA_CACHE=str(root/"cache"))

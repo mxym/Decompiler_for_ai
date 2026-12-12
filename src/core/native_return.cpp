@@ -40,7 +40,7 @@ unsigned written(const FunctionOp &op,unsigned prior) {
 // Intersect at all control-flow joins. Each block's input can decrease
 // only three times, even in a loop. Keep straight-line code allocation-free
 // until an exit or a branch, and never assume unmodelled predecessors.
-std::map<U32,unsigned> exits(const Image &image,const FunctionCode &code) {
+std::map<U32,unsigned> exits(const Image &image,const FunctionCode &code,unsigned fp=0) {
     using Iter=decltype(code.ops)::const_iterator;
     std::vector<std::pair<Iter,unsigned>> pending;
     std::map<U32,unsigned> joins,returns;
@@ -63,8 +63,8 @@ std::map<U32,unsigned> exits(const Image &image,const FunctionCode &code) {
                 break;
             }
             if (op.no_return || terminal_instruction(ins,image.pe.subsystem)) break;
-            bits=written(op,bits);
-            if (ins.mnemonic==ZYDIS_MNEMONIC_CALL && op.direct) {
+            bits=fp ? floating_written(op,bits,fp) : written(op,bits);
+            if (!fp && ins.mnemonic==ZYDIS_MNEMONIC_CALL && op.direct) {
                 auto call=code.known_calls.find(ip);
                 if (call!=code.known_calls.end()) bits=call->second.result_bits;
                 if (image.project && image.project->typed(*op.direct))
@@ -215,6 +215,21 @@ void identify_results(const Image &image,const FunctionCode &code,FunctionBody &
     if (code.fragment || code.overlap || !code.partial.empty() || code.ops.empty() ||
         code.ops.begin()->first!=entry) return;
     const bool declared=types && types->typed(entry);
+    if (const auto fp=code.return_hint.floating_bits();fp && !declared) {
+        for (const auto &[ip,op]:code.ops)
+            if (op.ins.meta.category==ZYDIS_CATEGORY_CALL && op.destination) return;
+        const auto available=exits(image,code,fp);
+        for (auto &row:body.rows) {
+            if (row.kind!=Kind::Statement || row.op->ins.mnemonic!=ZYDIS_MNEMONIC_RET ||
+                row.op->ins.operand_width!=64 || row.op->ins.meta.branch_type!=ZYDIS_BRANCH_TYPE_NEAR ||
+                row.op->ins.operand_count_visible) continue;
+            const auto found=available.find(row.rva);
+            if (found==available.end() || found->second!=fp) continue;
+            row.kind=Kind::FloatReturn;
+            body.prefer_assembly=false;
+        }
+        return;
+    }
     const bool typed=declared || code.return_hint.known();
     const auto width=declared ? types->return_width(entry) : typed ? code.return_hint.gpr_bits() :
                      candidate(image,code,body);
@@ -254,9 +269,17 @@ void identify_results(const Image &image,const FunctionCode &code,FunctionBody &
 }
 
 namespace {
+bool restore_op(const FunctionOp &op) {
+    const auto m=op.ins.mnemonic;
+    if (m==ZYDIS_MNEMONIC_ADD || m==ZYDIS_MNEMONIC_POP) return true;
+    // Only already-hidden frame loads qualify. Never cross a parameter
+    // copy or the store that opened a register's lifetime.
+    return (m==ZYDIS_MNEMONIC_MOV || m==ZYDIS_MNEMONIC_MOVAPS || m==ZYDIS_MNEMONIC_MOVAPD ||
+            m==ZYDIS_MNEMONIC_MOVDQA) && op.ops[1].type==ZYDIS_OPERAND_TYPE_MEMORY;
+}
 // The frame pass has already proved and hidden these restores. Check
 // adjacency again in machine order, so even a jump into the middle of
-// a grouped POP sequence cannot borrow the fall-through result.
+// a restore sequence cannot borrow the fall-through result.
 bool restores(const FunctionCode &code,std::span<const U32> hidden,std::uint64_t first,U32 ret,bool shared=false) {
     if (first>=ret) return false;
     auto next=first;
@@ -265,7 +288,7 @@ bool restores(const FunctionCode &code,std::span<const U32> hidden,std::uint64_t
         if (it==code.ops.end() || it->first!=next || (it->second.incoming && !(shared && next==first)) ||
             !std::binary_search(hidden.begin(),hidden.end(),it->first)) return false;
         const auto &op=it->second;
-        if (op.ins.mnemonic!=ZYDIS_MNEMONIC_POP && op.ins.mnemonic!=ZYDIS_MNEMONIC_ADD) return false;
+        if (!restore_op(op)) return false;
         next+=op.ins.length;
     }
     return next==ret;
@@ -300,8 +323,7 @@ void share_results(const Image &image,const FunctionCode &code,FunctionBody &bod
         if (label.rva<ret.rva && (ret.op->incoming || !restores(code,hidden,label.rva,ret.rva,true))) continue;
         const auto &[ip,prev]=*std::prev(start);
         const bool contiguous=std::uint64_t(ip)+prev.ins.length==label.rva;
-        if (contiguous && (prev.ins.mnemonic==ZYDIS_MNEMONIC_POP || prev.ins.mnemonic==ZYDIS_MNEMONIC_ADD) &&
-            std::binary_search(hidden.begin(),hidden.end(),ip)) continue;
+        if (contiguous && restore_op(prev) && std::binary_search(hidden.begin(),hidden.end(),ip)) continue;
         const bool fall=contiguous && !prev.no_return &&
             prev.ins.meta.category!=ZYDIS_CATEGORY_UNCOND_BR && !terminal_instruction(prev.ins,image.pe.subsystem);
         targets.emplace(label.rva,Exit{i-1,start->second.incoming,0,fall,{}});

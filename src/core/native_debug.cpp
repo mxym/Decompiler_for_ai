@@ -760,10 +760,13 @@ struct Builder {
         // Only a unique symbol at this exact address can corroborate an
         // incomplete declaration. A hidden clone may share its linkage name.
         const auto raw=linkage(function,name,true);
-        if (!raw || raw->empty() || image.export_label(entry,256)!=*raw ||
+        // C linkage can omit DW_AT_linkage_name. For a scalar floating
+        // result only, require the exact plain name at this unique address.
+        if ((raw ? raw->empty() : !identifier(name)) ||
+            image.export_label(entry,256)!=(raw ? std::string_view(*raw) : name) ||
             (!image.sysv_abi() && image.vectorcall_entry(entry))) return {};
         U32 ref=function.type ? function.type : source.type;
-        if (!ref) return {Kind::Void,0};
+        if (!ref) return raw ? DebugTypes::ReturnHint{Kind::Void,0} : DebugTypes::ReturnHint{};
         for (unsigned depth=0;depth<24;++depth) {
             const auto &t=unit.get(ref);
             if (t.invalid || t.declaration || t.bit_size || t.bit_offset!=UINT32_MAX) return {};
@@ -772,6 +775,8 @@ struct Builder {
                 ref=t.type;
                 continue;
             }
+            if (t.tag==Base && t.encoding==4 && (t.size==4 || t.size==8)) return {Kind::Float,t.size*8};
+            if (!raw) return {};
             if (t.tag==Pointer || t.tag==Reference) {
                 if ((t.size && t.size!=8) || (!t.type && t.tag==Reference)) return {};
                 if (t.type) {
@@ -784,7 +789,6 @@ struct Builder {
                 }
                 return {t.tag==Reference ? Kind::Reference : Kind::Pointer,64};
             }
-            if (t.tag==Base && t.encoding==4 && (t.size==4 || t.size==8)) return {Kind::Float,t.size*8};
             if (t.tag!=Base && t.tag!=Enumeration) return {};
             const auto integer=type(ref);
             if (!integer.bytes) return {};
@@ -1382,7 +1386,8 @@ DebugTypes::DebugTypes(const Image &image) {
 }
 DebugTypes::~DebugTypes()=default;
 std::string DebugTypes::ReturnHint::description() const {
-    std::string text=pdb ? "PDB return " : "DWARF return ";
+    std::string text=source==Source::MsExport ? "MSVC export return " :
+                     source==Source::Pdb ? "PDB return " : "DWARF return ";
     switch (kind) {
         case Kind::Void: return text+"void";
         case Kind::Boolean: return text+"bool";

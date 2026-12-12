@@ -97,10 +97,16 @@ def check_float_returns(path,query,session):
         ("f3 0f 58 c1 f3 0f 5a c0","f64(f32(arg1) + f32(arg2))"),
         ("89 c9 c4 e1 fb 2a c1","f64(u32(arg1))"),
         ("c5 fb 10 01 c5 fb 58 c1","f64[arg1] + arg2"),
+        ("f3 0f 5d c1","minss(arg1, arg2)"),
+        ("f2 0f 5f c1","maxsd(arg1, arg2)"),
+        ("f2 0f 51 c1","sqrtsd(arg2)"),
+        ("c5 f2 51 c2","sqrtss(arg3)"),
     ]
     keep_body=[
         "f2 0f 10 01 f2 0f 58 c0",  # Same loaded value used twice
-        "f2 0f 10 01 f2 0f 58 02",  # Two independent pointer reads
+        "f2 0f 10 01 f2 0f 10 02",  # First read would disappear
+        "f3 0f 10 01 f2 0f 58 02",  # Incompatible lane widths
+        "f2 0f 10 01 f2 0f 58 02 f2 0f 5c c0",  # Would duplicate a calculation
         "f2 0f 11 09 f2 0f 58 c1",  # Observable store
         "f2 0f 58 c1 b8 01 00 00 00",  # Independent RAX result
         "62 f1 f7 09 58 c2",  # Merge-masked operation
@@ -115,6 +121,23 @@ def check_float_returns(path,query,session):
         assert "XMM0.f" in view["scope"] and "return "+expression+";" in str(view["lines"]),view
     for view in views[len(positive):]:
         assert "XMM0.f" not in view["scope"],view
+
+    # Multiple reads retain instruction order, including repeated reads
+    # of the same address. A later arithmetic step keeps its own precision.
+    bodies = ["f2 0f 10 01 f2 0f 58 02", "f2 0f 10 01 f2 0f 5c 01",
+              "f3 0f 10 41 04 f3 0f 59 01 f3 0f 58 02", "48 8b 01 f2 0f 10 40 08"]
+    data, entries = program([bytes.fromhex(code)+b"\xc3" for code in bodies])
+    path.write_bytes(data)
+    results = session("".join(f"decompile {e:x}\n" for e in entries))
+    expected = ["v1 = f64[arg1];\nreturn v1 + f64[arg2];",
+                "v1 = f64[arg1];\nreturn v1 - f64[arg1];",
+                "v1 = f32[arg1 + 4];\nv2 = v1 * f32[arg1];\nreturn v2 + f32[arg2];",
+                "v1 = mem64[arg1];\nreturn f64[v1 + 8];"]
+    for answer, want in zip(results, expected):
+        assert "XMM0.f" in answer["scope"] and answer["lines"][0]["text"] == want,answer
+    first, second, whole = session("explain 1000 1\nnext\nexplain 1000\n")
+    assert first["lines"][0]["rva"] == 0x1000 and second["lines"][0]["rva"] == 0x1004
+    assert first["lines"][0]["text"]+"\n"+second["lines"][0]["text"] == whole["lines"][0]["text"]
 
     # A finite constant may still be a loader-written slot. An origin query
     # can inspect its file bytes, but the return expression must preserve the load.

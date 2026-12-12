@@ -135,7 +135,7 @@ def types(pointer=0x1000c, customer=b"Customer", callback=0x2009, storage=b"code
     ]
     if method:
         # The this pointer is separate from LF_ARGLIST in LF_MFUNCTION.
-        static = method in ("static", "free", "spurious_this")
+        static = method in ("static", "free", "plain", "spurious_this")
         args = [0x202e]*2 if static else [0x2033 if method == "separate" else 0x202e]
         if method == "floating":
             args = [0x40]
@@ -146,7 +146,7 @@ def types(pointer=0x1000c, customer=b"Customer", callback=0x2009, storage=b"code
             record(0x1001, pack("<IH", 0x202c, 1)),  # const orders::Invoice
             record(0x1002, pack("<II", 0x202d, 0x1000c)),
             record(0x1201, pack("<I", len(args)) + b"".join(pack("<I", t) for t in args)),
-            record(0x1008, pack("<IHHI", 0x75, 0, 2, 0x202f)) if method == "free" else
+            record(0x1008, pack("<IHHI", result_type, 0, 2, 0x202f)) if method in ("free", "plain") else
             record(0x1009, pack("<IIIHHII", result_type, 0x202c, self_type, flags, len(args), 0x202f,
                                 8 if method == "adjusted" else 0)),
             record(0x1203, member(b"balance", 0x75, 12)),
@@ -215,10 +215,10 @@ def symbols(method=None, compiler=b"", zero=False):
             if method:
                 type_id = 0x2030
                 name = {"wrong_class": b"other::Invoice::mix", "bad_name": b"orders::::Invoice::mix",
-                        "constructor": b"orders::Invoice::Invoice", "free": b"orders::mix",
+                        "constructor": b"orders::Invoice::Invoice", "free": b"orders::mix", "plain": b"mix",
                         "control": b"orders::Invoice::mix\nnext", "space": b"orders::Invoice::mix 1",
                         "bad_method": b"orders::Invoice::extra::mix"}.get(method, b"orders::Invoice::mix")
-                first = b"sale" if method in ("static", "free", "missing_this") else b"this"
+                first = b"sale" if method in ("static", "free", "plain", "missing_this") else b"this"
                 local_type = 0x2007 if method in ("wrong_local", "wrong_type") else 0x202e
                 item_type = 0x2033 if method == "separate" else 0x202e
                 if method == "floating":
@@ -486,7 +486,15 @@ def check(exe, root):
             assert "return " not in body(answer), answer
         assert "rdx" in body(query("--explain=entry"))
         local.write_bytes(pdb(method="floating", public=publics(symbol, "duplicate"), result_type=tid))
-        assert "PDB " not in query("--explain=1140")["scope"]
+        scope = query("--explain=1140")["scope"]
+        assert "PDB " not in scope and "MSVC export" not in scope
+
+    dll.write_bytes(image(external, b"mix"))
+    for code, expected in ((0x40, "f32"), (0x41, "f64")):
+        local.write_bytes(pdb(method="plain", public=publics(b"mix"), result_type=code))
+        assert "PDB return "+expected in query("--explain=1140")["scope"]
+        local.write_bytes(pdb(method="plain", public=publics(b"other"), result_type=code))
+        assert "PDB return" not in query("--explain=1140")["scope"]
 
 
 if __name__ == "__main__":

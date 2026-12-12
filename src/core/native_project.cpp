@@ -104,6 +104,11 @@ std::unique_ptr<Project> Project::automatic(const Image &image,U32 entry,DebugTy
         origin="PDB ";
         valid=PdbTypes::valid_name;
     }
+    // Never fill a gap or break a tie inside matching debug metadata from
+    // the spelling of an export. A hint is only requested by the frontend.
+    if (hint && !info && !hint->known() && !image.debug->available() &&
+        (!image.pdb || !image.pdb->available()))
+        *hint=DebugTypes::ReturnHint::msvc_export(image,entry);
     if (!info || info->entry!=entry || !valid(info->result.name) ||
         (!width(info->result.type,false,valid) && info->result.type!="void") || info->parameters.size()>64) return {};
     auto result=std::make_unique<Project>();

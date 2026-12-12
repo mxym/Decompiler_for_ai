@@ -10,6 +10,7 @@ public:
     bool matches_public(const Image &image,std::uint32_t entry,std::string_view decorated,
                         std::string_view declared) const;
     PdbTypes(const Image &image,const std::filesystem::path &input);
+    bool available() const {return state!=nullptr;}
     ~PdbTypes();
     std::optional<DebugTypes::Function> lookup(const Image &image,std::uint32_t entry,
                                                DebugTypes::ReturnHint *hint=nullptr);

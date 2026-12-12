@@ -260,6 +260,8 @@ def linked_call(issue=None, hint=None):
         raw = b"_ZN250" + b"L"*250 + b"7add_taxEj"
     elif issue == "clone":
         raw += b".constprop.0"
+    elif issue in ("plain", "plain_other"):
+        raw = b"add_tax" if issue == "plain" else b"add_fee"
     link = raw if issue not in ("other", "long_other") else raw[:-1] + b"i"
     indexed = issue in ("indexed", "conflict")
     abbrev = bytearray()
@@ -272,7 +274,7 @@ def linked_call(issue=None, hint=None):
     code(3, 5, 0, 3, 8, 0x49, 19)
     code(4, 0x2e, 0, 3, 8, 0x49, 19, 0x11, 1, 0x12, 6)
     attribute = [0x87, 0x40] if issue == "mips" else [0x6e]
-    spelling = [] if issue == "missing" else attribute + [37 if indexed else 8]
+    spelling = [] if issue in ("missing", "plain", "plain_other") else attribute + [37 if indexed else 8]
     result_type = [] if hint == "void" else [0x49, 19]
     code(5, 0x2e, 1, 3, 8, *result_type, 0x3c, 25, *spelling)
     code(6, 0x2e, 0, 0x47, 19, *([0x6e, 8] if issue == "conflict" else []))
@@ -665,6 +667,8 @@ def check(exe, root):
             assert "return " not in str(answer["lines"]), answer
         assert "[edi=25]" in str(query(sample, "--explain=entry"))
         assert "DWARF" not in str(query(sample, "--function-asm=1020"))
+    assert "DWARF return f32" in query(linked_call("plain", "f32"))["scope"]
+    assert "DWARF return" not in query(linked_call("plain_other", "f32"))["scope"]
     for kind in ("missing", "other", "alias", "conflict", "clone"):
         assert "DWARF" not in str(query(linked_call(kind, hint="u32")))
     for result in ("record", "invalid"):

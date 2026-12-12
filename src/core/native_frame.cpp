@@ -10,7 +10,11 @@ using Reg=ZydisRegister;
 Reg full(Reg r) { return ZydisRegisterGetLargestEnclosing(ZYDIS_MACHINE_MODE_LONG_64,r); }
 unsigned mask(Reg r) {
     r=full(r);
-    return r>=ZYDIS_REGISTER_RAX && r<=ZYDIS_REGISTER_R15 ? 1u<<(r-ZYDIS_REGISTER_RAX) : 0u;
+    if (r>=ZYDIS_REGISTER_RAX && r<=ZYDIS_REGISTER_R15) return 1u<<(r-ZYDIS_REGISTER_RAX);
+    // A read of the enclosing YMM or ZMM can observe the low 128 bits.
+    if (r>=ZYDIS_REGISTER_ZMM6 && r<=ZYDIS_REGISTER_ZMM15) return 1u<<(16+r-ZYDIS_REGISTER_ZMM0);
+    if (r>=ZYDIS_REGISTER_YMM6 && r<=ZYDIS_REGISTER_YMM15) return 1u<<(16+r-ZYDIS_REGISTER_YMM0);
+    return 0;
 }
 unsigned operands(const ZydisDecodedOperand &v) {
     if (v.type==ZYDIS_OPERAND_TYPE_REGISTER) return mask(v.reg.value);
@@ -34,7 +38,7 @@ bool touches(const Image &image,U32 ip,const FunctionOp &op,unsigned forbidden) 
     return implicit_touches(image,ip,op,forbidden);
 }
 unsigned adjust(const FunctionOp &op,ZydisMnemonic m) {
-    if (op.ins.mnemonic!=m || op.ins.operand_count_visible!=2 || op.live_flags_after ||
+    if (op.ins.mnemonic!=m || op.ins.operand_count_visible!=2 ||
         op.ops[0].type!=ZYDIS_OPERAND_TYPE_REGISTER || op.ops[0].reg.value!=ZYDIS_REGISTER_RSP ||
         op.ops[1].type!=ZYDIS_OPERAND_TYPE_IMMEDIATE) return 0;
     const auto n=op.ops[1].imm.value.u;
@@ -135,6 +139,80 @@ struct Callees {
     }
 };
 
+// Win64 defines four incoming home slots. MSVC saves GPRs there before
+// adjusting RSP. XMM6..15 are saved inside the private allocation instead.
+// Accept only legacy 128-bit moves; VEX loads also clear upper lanes.
+constexpr unsigned vectors=0xffff0000u;
+struct SlotMove {
+    unsigned id,disp;
+    bool load;
+    unsigned bit() const { return 1u<<id; }
+    bool vector() const { return id>=16; }
+};
+std::optional<SlotMove> slot_move(const FunctionOp &op) {
+    const auto &ins=op.ins;
+    const auto m=ins.mnemonic;
+    if (m!=ZYDIS_MNEMONIC_MOV && m!=ZYDIS_MNEMONIC_MOVAPS &&
+        m!=ZYDIS_MNEMONIC_MOVAPD && m!=ZYDIS_MNEMONIC_MOVDQA) return {};
+    if (ins.operand_count_visible!=2 || ins.encoding!=ZYDIS_INSTRUCTION_ENCODING_LEGACY) return {};
+    const bool load=op.ops[0].type==ZYDIS_OPERAND_TYPE_REGISTER;
+    const auto &mem=op.ops[load],&reg=op.ops[!load];
+    if (!frame_slot(mem,ins.address_width) || mem.mem.base!=ZYDIS_REGISTER_RSP ||
+        mem.mem.disp.value<0 || mem.mem.disp.value>4096+8*8+32 ||
+        reg.type!=ZYDIS_OPERAND_TYPE_REGISTER || mem.size!=reg.size) return {};
+    const auto r=reg.reg.value;
+    unsigned id;
+    if (m==ZYDIS_MNEMONIC_MOV && reg.size==64 && win64_nonvolatile_gpr(r))
+        id=r-ZYDIS_REGISTER_RAX;
+    else if (m!=ZYDIS_MNEMONIC_MOV && reg.size==128 && r>=ZYDIS_REGISTER_XMM6 && r<=ZYDIS_REGISTER_XMM15)
+        id=16+r-ZYDIS_REGISTER_XMM0;
+    else return {};
+    return SlotMove{id,static_cast<unsigned>(mem.mem.disp.value),load};
+}
+
+// Require a straight-line prologue and exact agreement with the PE's
+// independent unwind records. Keep one immutable offset per saved register.
+// The path state below tracks which of these slots are still live.
+using Offsets=std::array<unsigned,32>;
+bool checked_slots(const Image &image,const FunctionCode &code,unsigned all,bool calls,Offsets &offsets) {
+    using Op=Image::FrameOp;
+    const auto start=code.ops.begin()->first;
+    std::vector<Op> proof;
+    proof.reserve(19);
+    unsigned pushed=0,allocated=0,seen=0;
+    for (const auto &[ip,op]:code.ops) {
+        const auto end=ip-start+op.ins.length;
+        const auto cat=op.ins.meta.category;
+        if (end>255 || op.incoming || cat==ZYDIS_CATEGORY_CALL || cat==ZYDIS_CATEGORY_COND_BR ||
+            cat==ZYDIS_CATEGORY_UNCOND_BR || op.ins.mnemonic==ZYDIS_MNEMONIC_RET) break;
+        if (op.ins.mnemonic==ZYDIS_MNEMONIC_PUSH) {
+            const auto reg=saved_register(op);
+            if (allocated) return false;
+            seen|=mask(reg);
+            pushed+=8;
+            proof.push_back({Op::Push,end,unsigned(reg-ZYDIS_REGISTER_RAX),0});
+        } else if (const auto n=adjust(op,ZYDIS_MNEMONIC_SUB)) {
+            if (allocated || (pushed+n)%16!=8) return false;
+            allocated=n;
+            proof.push_back({Op::Allocate,end,0,n});
+        } else if (const auto move=slot_move(op); move && !move->load) {
+            const auto kind=move->vector() ? Op::SaveXmm : Op::Save;
+            const unsigned d=move->disp;
+            if (move->vector()) {
+                if (d%16 || d+16>allocated || (calls && d<32)) return false;
+            } else if (pushed || allocated || d<8 || d>32 || d%8) return false;
+            for (const auto &prior:proof) if (prior.kind==kind && prior.value==d) return false;
+            seen|=move->bit();
+            offsets[move->id]=d;
+            proof.push_back({kind,end,move->id%16,d});
+        }
+    }
+    if (!allocated || seen!=all) return false;
+    for (auto &op:proof) if (op.kind==Op::Save) op.value+=pushed+allocated;
+    const auto &[last,op]=*code.ops.rbegin();
+    return image.matches_frame(start,last+op.ins.length,proof);
+}
+
 struct Frame {
     std::array<Reg,8> saves{};
     unsigned count=0,active=0,allocation=0;
@@ -142,14 +220,33 @@ struct Frame {
     bool operator==(const Frame &) const =default;
 };
 
+// Preserve the exact RSP coordinate system for ordinary data moves.
+// An incoming stack argument starts beyond the return address and all
+// four home slots. Private scalar slots are disjoint from those homes,
+// but could alias an XMM save, so keep that combination unsupported.
+bool separate_data(const FunctionOp &op,const Frame &state,unsigned slots) {
+    const auto m=op.ins.mnemonic;
+    if (m!=ZYDIS_MNEMONIC_MOV && m!=ZYDIS_MNEMONIC_MOVSX && m!=ZYDIS_MNEMONIC_MOVZX &&
+        m!=ZYDIS_MNEMONIC_MOVSXD && m!=ZYDIS_MNEMONIC_MOVD && m!=ZYDIS_MNEMONIC_MOVQ) return false;
+    if (op.ins.operand_count_visible!=2 || op.ins.operand_count!=2) return false;
+    const bool load=op.ops[0].type==ZYDIS_OPERAND_TYPE_REGISTER;
+    const auto &mem=op.ops[load],&other=op.ops[!load];
+    if (!frame_slot(mem,op.ins.address_width) || mem.mem.base!=ZYDIS_REGISTER_RSP ||
+        (operands(other)&mask(ZYDIS_REGISTER_RSP)) || mem.mem.disp.value<0 ||
+        !mem.size || mem.size>64 || mem.size%8) return false;
+    const auto d=static_cast<std::uint64_t>(mem.mem.disp.value);
+    return (load && d>=state.allocation+state.count*8+40) ||
+           (!(slots&vectors) && d+mem.size/8<=state.allocation);
+}
+
 // At every join, including a back edge, all incoming paths must agree on
 // the complete live frame. Visit each instruction once. Interleaved ordinary
-// arithmetic may neither inspect the stack nor touch a register before its
+// arithmetic may not use hidden stack state or touch a register before its
 // save or after its restoration.
 std::vector<U32> frame_rows(const Image &image,const FunctionCode &code,Callees &checks) {
     const bool sysv=image.sysv_abi();
-    unsigned all=0;
-    bool call=false,allocated=false,padding=false,initial=true;
+    unsigned all=0,slots=0;
+    bool call=false,allocated=false,padding=false,initial=true,keep_stack=false;
     for (const auto &[ip,op]:code.ops) {
         if (op.ins.mnemonic==ZYDIS_MNEMONIC_PUSH) {
             const auto reg=saved_register(op);
@@ -166,10 +263,25 @@ std::vector<U32> frame_rows(const Image &image,const FunctionCode &code,Callees 
         } else {
             if (op.ins.mnemonic!=ZYDIS_MNEMONIC_ENDBR64 || op.incoming) initial=false;
             if (op.ins.mnemonic==ZYDIS_MNEMONIC_CALL) call=true;
-            else if (adjust(op,ZYDIS_MNEMONIC_SUB)) allocated=true;
+            else if (adjust(op,ZYDIS_MNEMONIC_SUB)) {
+                allocated=true;
+                keep_stack|=op.live_flags_after!=0;
+            } else if (op.live_flags_after && adjust(op,ZYDIS_MNEMONIC_ADD)) keep_stack=true;
+            else if (!sysv && op.ins.operand_count_visible==2 && op.ops[0].type==ZYDIS_OPERAND_TYPE_MEMORY) {
+                if (const auto move=slot_move(op)) {
+                    if (all&move->bit()) return {};
+                    all|=move->bit();
+                    slots|=move->bit();
+                }
+            }
         }
     }
-    if ((!call && !allocated) || (!all && !allocated && !padding)) return {};
+    // The flags of SUB/ADD may be observable. In that case retain every
+    // stack adjustment, including PUSH and POP, and remove only matched
+    // slot transfers. Without any slots the original body already suffices.
+    if ((keep_stack && !slots) || (!call && !allocated) || (!all && !allocated && !padding)) return {};
+    Offsets offsets{};
+    if (slots && !checked_slots(image,code,all,call,offsets)) return {};
     using Iterator=decltype(code.ops)::const_iterator;
     std::vector<std::pair<Iterator,Frame>> pending{{code.ops.begin(),{}}};
     std::map<U32,Frame> joins;
@@ -193,7 +305,7 @@ std::vector<U32> frame_rows(const Image &image,const FunctionCode &code,Callees 
             if (++visited>code.ops.size()) return {};
             if (m==ZYDIS_MNEMONIC_RET) {
                 if (ins.meta.branch_type!=ZYDIS_BRANCH_TYPE_NEAR || ins.operand_width!=64 ||
-                    ins.operand_count_visible || state.count || state.allocation) return {};
+                    ins.operand_count_visible || state.count || state.allocation || state.active) return {};
                 returned=true;
                 break;
             }
@@ -221,18 +333,36 @@ std::vector<U32> frame_rows(const Image &image,const FunctionCode &code,Callees 
                 if (state.closing || state.allocation) return {};
                 state.allocation=n;
             } else if (const auto add=adjust(op,ZYDIS_MNEMONIC_ADD)) {
-                if (state.allocation!=add) return {};
+                if (state.allocation!=add || (state.active&vectors)) return {};
                 state.allocation=0;
                 state.padding=false;
                 state.closing=true;
+            } else if (const auto move=slots ? slot_move(op) : std::nullopt; move && (move->bit()&slots)) {
+                const unsigned depth=move->vector() ? 0 : state.count*8+state.allocation;
+                if (move->disp!=offsets[move->id]+depth || move->load!=bool(state.active&move->bit())) return {};
+                if (move->load) {
+                    state.active&=~move->bit();
+                    state.closing=true;
+                } else {
+                    if (state.closing) return {};
+                    state.active|=move->bit();
+                }
             } else {
                 hide=false;
-                if (touches(image,ip,op,mask(ZYDIS_REGISTER_RSP)|(all&~state.active))) return {};
+                if ((slots&vectors) && (m==ZYDIS_MNEMONIC_VZEROALL ||
+                    ins.meta.category==ZYDIS_CATEGORY_XSAVE || ins.meta.category==ZYDIS_CATEGORY_XSAVEOPT ||
+                    m==ZYDIS_MNEMONIC_FXSAVE || m==ZYDIS_MNEMONIC_FXSAVE64 ||
+                    m==ZYDIS_MNEMONIC_FXRSTOR || m==ZYDIS_MNEMONIC_FXRSTOR64)) return {};
+                const bool data=slots && separate_data(op,state,slots);
+                keep_stack|=data;
+                if (touches(image,ip,op,(data ? 0 : mask(ZYDIS_REGISTER_RSP))|(all&~state.active))) return {};
                 if (ins.meta.category==ZYDIS_CATEGORY_CALL) {
                     if (state.closing || m!=ZYDIS_MNEMONIC_CALL || op.destination ||
                         ins.meta.branch_type!=ZYDIS_BRANCH_TYPE_NEAR || (state.allocation+state.count*8)%16!=8 ||
                         (!sysv && state.allocation<32)) return {};
-                    if (state.padding && (!op.direct || !checks.ordinary(*op.direct))) return {};
+                    // Even beyond the shadow area a private slot might
+                    // overlap a fifth or later argument to an unknown call.
+                    if ((state.padding || (slots&vectors)) && (!op.direct || !checks.ordinary(*op.direct))) return {};
                 }
                 if (ins.meta.category==ZYDIS_CATEGORY_COND_BR || ins.meta.category==ZYDIS_CATEGORY_UNCOND_BR) {
                     if (!op.destination || !op.direct || !op.destination->incoming) return {};
@@ -251,6 +381,7 @@ std::vector<U32> frame_rows(const Image &image,const FunctionCode &code,Callees 
         }
     }
     if (!returned || visited!=code.ops.size()) return {};
+    if (keep_stack) std::erase_if(hidden,[&](U32 ip){ return !slot_move(code.ops.find(ip)->second); });
     return hidden;
 }
 
@@ -384,6 +515,65 @@ bool plain_leaf(const Image &image,const FunctionCode &code,const FunctionBody &
     return true;
 }
 } // namespace
+
+// Only integer and pointer declarations have a complete sequence of
+// eight-byte argument slots in both supported ABIs. Name intact reads
+// while the entry RSP is known, before grouping any copies or conditions.
+void bind_stack_inputs(const Image &image,const Project &types,FunctionCode &code) {
+    const bool sysv=image.sysv_abi();
+    const unsigned regs=sysv ? 6 : 4;
+    const auto start=code.ops.begin()->first;
+    if (!types.parameter(start,regs).bits || (!sysv && image.vectorcall_entry(start))) return;
+    // Skip the return address and, on Win64, four home slots.
+    std::int64_t first=sysv ? 8 : 40;
+    const unsigned sp=mask(ZYDIS_REGISTER_RSP);
+    auto next=start;
+    for (auto &[ip,op]:code.ops) {
+        const auto &ins=op.ins;
+        const auto m=ins.mnemonic;
+        if (ip!=next || op.incoming || op.no_return || terminal_instruction(ins,image.pe.subsystem) ||
+            ins.meta.category==ZYDIS_CATEGORY_CALL || ins.meta.category==ZYDIS_CATEGORY_COND_BR ||
+            ins.meta.category==ZYDIS_CATEGORY_UNCOND_BR || ins.meta.category==ZYDIS_CATEGORY_INTERRUPT ||
+            ins.meta.category==ZYDIS_CATEGORY_SYSCALL) break;
+        next=ip+ins.length;
+        if (m==ZYDIS_MNEMONIC_PUSH) {
+            const auto reg=saved_register(op);
+            if (reg==ZYDIS_REGISTER_NONE || reg==ZYDIS_REGISTER_RSP) break;
+            first+=8;
+            continue;
+        }
+        if ((m==ZYDIS_MNEMONIC_ADD || m==ZYDIS_MNEMONIC_SUB) &&
+            op.ops[0].type==ZYDIS_OPERAND_TYPE_REGISTER && op.ops[0].reg.value==ZYDIS_REGISTER_RSP) {
+            if (op.ops[1].type!=ZYDIS_OPERAND_TYPE_IMMEDIATE) break;
+            const auto n=op.ops[1].imm.value.s;
+            if (n%8 || n<INT32_MIN || n>INT32_MAX || (m==ZYDIS_MNEMONIC_SUB ? n<=0 : n>=0)) break;
+            first+=m==ZYDIS_MNEMONIC_SUB ? n : -n;
+            continue;
+        }
+        if (implicit_touches(image,ip,op,sp)) break;
+        // An address escape, indexed access, or overlapping write ends
+        // the proof. Ordinary outgoing stores below 'first' do not.
+        const ZydisDecodedOperand *cell=nullptr;
+        for (unsigned i=0;i<ins.operand_count_visible;++i) {
+            const auto &v=op.ops[i];
+            if (!(operands(v)&sp)) continue;
+            if (cell || !frame_slot(v,ins.address_width) || !v.size || v.size%8 ||
+                bit_string_index(ins,op.ops)) return;
+            cell=&v;
+        }
+        if (!cell) continue;
+        const auto delta=cell->mem.disp.value-first;
+        if ((cell->actions&ZYDIS_OPERAND_ACTION_MASK_WRITE) && delta+cell->size/8>0) break;
+        if (delta<0 || delta%8 || delta>=64*8 || cell->actions!=ZYDIS_OPERAND_ACTION_READ ||
+            (m!=ZYDIS_MNEMONIC_MOV && m!=ZYDIS_MNEMONIC_MOVSX && m!=ZYDIS_MNEMONIC_MOVSXD &&
+             m!=ZYDIS_MNEMONIC_MOVZX && m!=ZYDIS_MNEMONIC_CMP && m!=ZYDIS_MNEMONIC_TEST)) continue;
+        const auto arg=types.parameter(start,regs+static_cast<unsigned>(delta/8));
+        if (arg.bits!=cell->size || (op.names && !op.names->field.empty())) continue;
+        auto &names=code.operand_names[ip];
+        names.field=arg.reference ? "(&"+std::string(arg.name)+")" : std::string(arg.name);
+        op.names=&names;
+    }
+}
 
 // Keep the original body, assembly addresses and labels intact. Only
 // the index used to paginate the compact explanation changes.
