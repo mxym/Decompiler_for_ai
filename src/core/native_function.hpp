@@ -204,6 +204,7 @@ struct FunctionBody {
         return index<rows.size() ? rows[index] : alternatives[index-rows.size()];
     }
     std::size_t assembly_anchor_cost = 0;
+    std::uint16_t stack_depth = 0;
     std::uint8_t candidate_bits = 0;
     bool inline_assembly = false;
     bool has_short_assembly = false;

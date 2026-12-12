@@ -77,9 +77,10 @@ public:
         // Constructor metadata describes parameters only. CodeView's
         // void placeholder is not a claim about the observed RAX result.
         bool constructor=false;
-        // SysV RDI names caller-provided storage, separate from the
-        // source parameter list. No register contains the whole object.
+        // Caller-provided storage occupies a separate physical slot,
+        // first on SysV and after this on Win64 instance methods.
         bool hidden_result=false;
+        bool result_after_this=false;
     };
     // Optional locations are requested only for the function being read.
     // Register names reference static tables. Type keys are per function.

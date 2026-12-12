@@ -238,14 +238,37 @@ struct Copies {
     }
 };
 
+Reg indirect_source(const FunctionOp &op) {
+    const auto &ins=op.ins;
+    if (ins.mnemonic!=ZYDIS_MNEMONIC_CALL || op.direct || op.names || ins.operand_count_visible!=1 ||
+        ins.meta.branch_type!=ZYDIS_BRANCH_TYPE_NEAR || ins.operand_width!=64 || ins.address_width!=64 ||
+        (ins.attributes&(ZYDIS_ATTRIB_HAS_BND|ZYDIS_ATTRIB_HAS_NOTRACK))) return ZYDIS_REGISTER_NONE;
+    const auto &v=op.ops[0];
+    if (v.size!=64) return ZYDIS_REGISTER_NONE;
+    Reg src;
+    if (v.type==ZYDIS_OPERAND_TYPE_REGISTER) src=v.reg.value;
+    else if (v.type==ZYDIS_OPERAND_TYPE_MEMORY && v.mem.type==ZYDIS_MEMOP_TYPE_MEM &&
+             v.mem.index==ZYDIS_REGISTER_NONE && (v.mem.segment==ZYDIS_REGISTER_DS || v.mem.segment==ZYDIS_REGISTER_SS))
+        src=v.mem.base;
+    else return ZYDIS_REGISTER_NONE;
+    return bit(src) && src!=ZYDIS_REGISTER_RSP ? src : ZYDIS_REGISTER_NONE;
+}
+
 // Reuse the register states needed by call snapshots. Rendering an
 // untyped body does not require field inventories, spill histories,
 // nested paths or any scans of callees beyond the ordinary ABI check.
+constexpr std::size_t snapshot_limit=384;
 struct ObjectInputs {
     std::array<unsigned,16> copies{};
-    unsigned bases=0;
+    unsigned bases=0,targets=0;
+    bool calls=false;
     void observe(const FunctionOp &op) {
         const auto &ins=op.ins;
+        if (ins.meta.category==ZYDIS_CATEGORY_CALL) {
+            calls=true;
+            targets|=bit(indirect_source(op));
+            return;
+        }
         if (!ins.operand_count_visible || ins.operand_count_visible>2 || ins.address_width!=64) return;
         if (ins.mnemonic==ZYDIS_MNEMONIC_MOV && op.ops[0].size==64 && register_copy(op)) {
             const auto dst=op.ops[0].reg.value,src=op.ops[1].reg.value;
@@ -263,7 +286,8 @@ struct ObjectInputs {
     bool candidate(const Image &image,const FunctionCode &code,U32 entry) const {
         for (const auto reg:slots(image)) {
             const auto n=reg-ZYDIS_REGISTER_RAX;
-            if (!(bases&(1u<<n)) || !(bases&copies[n])) continue;
+            if (!((bases|targets)&copies[n])) continue;
+            if (!(bases&(1u<<n)) && (!calls || code.ops.size()>snapshot_limit)) continue;
             if (image.sysv_abi() ? (image.has_entry() && entry==image.pe.entry_rva) :
                 image.vectorcall_entry(entry)) return false;
             const auto extent=image.function_range(entry);
@@ -287,6 +311,10 @@ void track_object(FunctionOp &op,const Copies &state) {
         if (reads && v.type==ZYDIS_OPERAND_TYPE_REGISTER && v.size==64 &&
             (v.actions&ZYDIS_OPERAND_ACTION_MASK_READ) && !(v.actions&ZYDIS_OPERAND_ACTION_MASK_WRITE))
             r=v.reg.value;
+        else if (m==ZYDIS_MNEMONIC_LEA && v.type==ZYDIS_OPERAND_TYPE_MEMORY &&
+                 v.mem.type==ZYDIS_MEMOP_TYPE_AGEN && ins.address_width==64 &&
+                 op.ops[0].size==64 && v.mem.index==ZYDIS_REGISTER_NONE)
+            r=v.mem.base;
         else if (v.type==ZYDIS_OPERAND_TYPE_MEMORY && v.mem.type==ZYDIS_MEMOP_TYPE_MEM &&
                  ins.address_width==64 && v.mem.index==ZYDIS_REGISTER_NONE &&
                  (v.mem.segment==ZYDIS_REGISTER_DS || v.mem.segment==ZYDIS_REGISTER_SS) &&
@@ -304,12 +332,14 @@ void track_object(FunctionOp &op,const Copies &state) {
     }
 }
 
-void finalize_objects(FunctionCode &code,bool complete) {
+using PassedBases=std::array<unsigned,7>;
+void finalize_objects(FunctionCode &code,bool complete,const PassedBases &passed={}) {
     struct Object { unsigned bases=0; std::int64_t first=0; bool distinct=false; };
     std::array<Object,7> objects{};
     if (complete) for (const auto &[ip,op]:code.ops) for (unsigned i=0;i<2;++i) {
         const auto n=op.object_inputs[i]&Copies::slot;
-        if (!n || op.ops[i].type!=ZYDIS_OPERAND_TYPE_MEMORY) continue;
+        // An address computation is not itself evidence of a field.
+        if (!n || op.ops[i].type!=ZYDIS_OPERAND_TYPE_MEMORY || op.ins.mnemonic==ZYDIS_MNEMONIC_LEA) continue;
         const auto &v=op.ops[i].mem;
         auto &object=objects[n];
         if (!object.bases) object.first=v.disp.value;
@@ -319,7 +349,11 @@ void finalize_objects(FunctionCode &code,bool complete) {
     for (auto &[ip,op]:code.ops) for (auto &copy:op.object_inputs) {
         if (!copy) continue;
         const auto &object=objects[copy&Copies::slot];
-        if (!object.distinct || !(object.bases&(object.bases-1))) copy=0;
+        // A saved base may be the only register used for the fields.
+        // Require two real offsets and use of that same alias in
+        // the argument setup or as the base of an indirect call.
+        const auto multiple=object.bases&(object.bases-1);
+        if (!object.distinct || (!multiple && !(passed[copy&Copies::slot]&object.bases))) copy=0;
         else {
             code.object_bases=true;
             if (copy&Copies::saved) code.saved_bases=true;
@@ -333,7 +367,7 @@ void finalize_objects(FunctionCode &code,bool complete) {
 // Do not publish provisional states if the small local budget is exhausted.
 void entry_copies(const Image &image,FunctionCode &code,FunctionBody &body,U32 entry,U32 last,bool objects,
                   std::span<const std::size_t> pending) {
-    if (code.ops.empty() || code.ops.size()>(objects ? 1536u : 384u) || !code.partial.empty() ||
+    if (code.ops.empty() || code.ops.size()>(objects ? 1536u : snapshot_limit) || !code.partial.empty() ||
         code.ops.begin()->first!=entry || !code.jumps.empty() || !code.switches.empty()) return;
     // A local CALL can enter the setup again with other registers, even
     // when it follows the last snapshot and there is no backward jump.
@@ -354,7 +388,7 @@ void entry_copies(const Image &image,FunctionCode &code,FunctionBody &body,U32 e
         if (call || op.incoming) op.flow_index=count++;
     }
     objects=objects && access.candidate(image,code,entry);
-    if (!objects && (!last || code.ops.size()>384)) return;
+    if (!objects && (!last || code.ops.size()>snapshot_limit)) return;
     if (objects) last=code.ops.rbegin()->first;
     const auto args=slots(image);
     Copies start;
@@ -413,7 +447,29 @@ void entry_copies(const Image &image,FunctionCode &code,FunctionBody &body,U32 e
             if (++it==code.ops.end() || std::uint64_t(ip)+ins.length!=it->first) break;
         }
     }
-    if (objects) finalize_objects(code,true);
+    PassedBases passed{};
+    // Read the target before applying the call's effects. A register
+    // callback identifies only its exact entry value. An indirect memory
+    // operand still performs its own read, at the original call site.
+    if (objects && access.targets) for (auto &[ip,op]:code.ops) {
+        const auto source=indirect_source(op);
+        if (source==ZYDIS_REGISTER_NONE) continue;
+        const auto &call=points[op.flow_index];
+        if (!call.reached) continue;
+        const auto copy=call.before.regs[source-ZYDIS_REGISTER_RAX];
+        const auto n=copy&Copies::slot;
+        if (!n || (copy&Copies::narrow)) continue;
+        const auto initial=args[n-1];
+        if (op.ops[0].type==ZYDIS_OPERAND_TYPE_MEMORY) {
+            op.object_inputs[0]=copy;
+            if (source!=initial) passed[n]|=bit(source);
+        } else if (source!=initial) {
+            auto &names=code.operand_names[ip];
+            names.inputs[0]=std::string("entry.")+ZydisRegisterGetString(initial);
+            op.names=&names;
+            if (copy&Copies::saved) code.saved_bases=true;
+        }
+    }
     for (auto &row:body.rows) {
         if (row.kind!=BodyRowKind::CallSetup) continue;
         auto setup=code.ops.find(row.rva);
@@ -421,6 +477,11 @@ void entry_copies(const Image &image,FunctionCode &code,FunctionBody &body,U32 e
         if (!call.reached) continue;
         for (unsigned i=0;i<row.count;++i,++setup) {
             const auto &op=setup->second;
+            if (const auto n=op.object_inputs[1]&Copies::slot) {
+                const auto &v=op.ops[1];
+                const auto base=v.type==ZYDIS_OPERAND_TYPE_REGISTER ? v.reg.value : v.mem.base;
+                if (base!=args[n-1]) passed[n]|=bit(base);
+            }
             if (!register_copy(op) || op.names || op.ops[0].reg.value==op.ops[1].reg.value) continue;
             const auto copy=call.before.regs[full(op.ops[0].reg.value)-ZYDIS_REGISTER_RAX];
             const auto index=copy&Copies::slot;
@@ -430,6 +491,7 @@ void entry_copies(const Image &image,FunctionCode &code,FunctionBody &body,U32 e
             if (copy&Copies::saved) row.saved_input=true;
         }
     }
+    if (objects) finalize_objects(code,true,passed);
     // A pending copy is immediately before a plain snapshot. setup()
     // excludes later reads or writes of its destination, so that slot
     // at the call still holds the value copied by the first instruction.

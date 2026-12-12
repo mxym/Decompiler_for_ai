@@ -2736,6 +2736,8 @@ NativeAnswer body_page(const Image &image, const FunctionCode &code, FunctionBod
     NativeAnswer answer;
     answer.scope = "pseudo-C" + scope;
     if (code.object_bases) answer.scope+=image.sysv_abi() ? "; SysV integer inputs" : "; Win64 inputs";
+    if (body.stack_depth && mode==NativeMode::Explain)
+        answer.scope+="; rsp=entry.rsp-"+std::to_string(body.stack_depth);
     if (body.candidate_bits) answer.scope+=body.candidate_bits==8 ? "; AL result?" :
                                            body.candidate_bits==32 ? "; EAX result?" : "; RAX result?";
     if (body.uses_assembly(mode==NativeMode::Explain))

@@ -119,6 +119,36 @@ def check(exe, root):
     assert "[rsp" in view(wide, wide_info)[0]
     assert "[rsp" not in view(wide.replace("ff d0", ""), wide_info)[0]
 
+    # PUSH RBX and SUB RSP,48 give every stack access the same base
+    # 56 bytes below entry. A local copy of RBX is data, not a second save.
+    fixed = "53 48 83 ec 30 "
+    finish = " 48 83 c4 30 5b c3"
+    frame = "01 05 02 00 05 52 01 30"
+    fields = "48 89 cb 48 89 5c 24 20 8b 44 24 60 89 44 24 28 03 44 24 28"
+    small, full, raw = view(fixed+fields+finish, frame)
+    assert "push" not in small and "pop" not in small and "rsp-=" not in small, small
+    assert "[rsp+32]=rbx" in small and "[rsp+96]" in small and small.count("[rsp+40]")==2, small
+    for body in (full, raw):
+        assert "push" in body and "pop" in body, body
+    first, page, anchor, complete = run(exe, path, ["explain 1000 1", "next", "asm @1 1", "decompile 1000"])
+    assert "rsp=entry.rsp-56" in first["scope"] and "rsp=entry.rsp-56" in page["scope"]
+    assert "entry.rsp" not in complete["scope"] and anchor["lines"][0]["rva"] == 0x1008, anchor
+    for bad in ("48 89 5c 24 30",  # overwrites the real save
+                "48 8b 44 24 2c",  # crosses the save boundary
+                "8b 44 24 38",     # return address
+                "48 8d 44 24 20",  # address escapes
+                "48 89 64 24 20",  # observes the actual RSP
+                "8b 44 8c 20"):    # variable index
+        result = view(fixed+bad+" 89 d0"+finish, frame)[0]
+        assert "push" in result and "pop" in result, (bad, result)
+    for issue in ("", "01 05 02 00 05 42 01 30", "01 05 02 00 05 52 01 70"):
+        assert "push" in view(fixed+fields+finish, issue)[0]
+    assert "push" in view(fixed+fields+finish, frame, "1008 ; local copy\n")[0]
+    # Both exits have the same frame, including the conditional load.
+    guarded = fixed+"89 11 31 c0 85 d2 74 04 8b 44 24 20"+finish
+    small = view(guarded, frame)[0]
+    assert "[rsp+32]" in small and "return " in small and "pop" not in small, small
+
 
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as tmp:

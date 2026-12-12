@@ -70,6 +70,15 @@ def record(kind, payload=b""):
     return pack("<HH", len(payload)+2, kind) + payload
 
 
+def invoice_type(method):
+    if not method.startswith("spec_"):
+        return b"orders::Invoice"
+    arg = {"spec_size": b"32", "spec_space": b" Rate", "spec_nested": b"Box<Rate>",
+           "spec_extra": b"Rate,Fee", "spec_control": b"Rate\nnext", "spec_empty": b"",
+           "spec_number": b"032", "spec_scope": b"sales::::Rate"}.get(method, b"sales::Rate")
+    return b"orders::Invoice<" + arg + b">"
+
+
 def types(pointer=0x1000c, customer=b"Customer", callback=0x2009, storage=b"code", union=b"Code",
           reference=0x1002c, referent=0x2006, array_kind=0x1503, element=0x21, index=0x23, extent=4,
           method=None, enum_base=None, enum_flags=0, enum_list=0x202d, zero_return=None, result_type=0x75,
@@ -152,12 +161,29 @@ def types(pointer=0x1000c, customer=b"Customer", callback=0x2009, storage=b"code
             flags = {"ctor_virtual": 0x600, "ctor_hidden": 0x300, "ctor_plain": 0}.get(method, 0x200)
             pointee = 0x202d if method == "ctor_const" else 0x202c
             args = [0x75]
+        if method.startswith("spec_"):
+            args = [0x75]
+            if method == "spec_size":
+                pointee = 0x202c
+            if method == "spec_receiver":
+                pointee = 0x2032
+            if method == "spec_static":
+                self_type = 0
+        if method.startswith("out_"):
+            flags = 0 if method in ("out_plain", "out_direct", "out_no_flag") else 0x100
+            args = [0x75]
+            if method == "out_mixed":
+                args += [0x41]
+            if method == "out_static":
+                self_type = 0
+            result_type = 0x2035
         items += [
-            struct(b"orders::Invoice", 12, 0x2004, 88),
+            struct(invoice_type(method), 12, 0x2004, 88),
             record(0x1001, pack("<IH", 0x202c, 1)),  # const orders::Invoice
             record(0x1002, pack("<II", pointee, 0x1000c)),
             record(0x1201, pack("<I", len(args)) + b"".join(pack("<I", t) for t in args)),
-            record(0x1008, pack("<IHHI", result_type, 0, 2, 0x202f)) if method in ("free", "plain") else
+            record(0x1008, pack("<IHHI", result_type, flags, len(args), 0x202f))
+            if method in ("free", "plain", "out_free", "out_plain", "out_direct") else
             record(0x1009, pack("<IIIHHII", result_type, 0x202c, self_type, flags, len(args), 0x202f,
                                 8 if method == "adjusted" else 0)),
             record(0x1203, member(b"balance", 0x75, 12)),
@@ -166,6 +192,13 @@ def types(pointer=0x1000c, customer=b"Customer", callback=0x2009, storage=b"code
         ]
         if method.startswith("op_"):
             items += [record(0x1002, pack("<II", 0x202c, 0x1002c))]  # orders::Invoice&
+        if method.startswith("out_"):
+            size = 8 if method in ("out_small", "out_direct") else 16
+            offset = 2 if method == "out_overlap" else size//2
+            items += [
+                record(0x1203, member(b"amount", 0x75, 0) + member(b"tax", 0x75, offset)),
+                struct(b"orders::Totals", 2, 0x2034, size),
+            ]
     elif enum_base is not None:
         items += [
             record(0x1507, pack("<HHII", 1, enum_flags, enum_base, enum_list) + b"Quantity\0"),
@@ -292,6 +325,26 @@ def symbols(method=None, compiler=b"", zero=False, stack=b""):
                 def location(reg, offset=0, gaps=b""):
                     return record(0x1141, pack("<HHIHH", reg, 0, i*16+offset, 1, 7-offset) + gaps)
 
+                if method.startswith("out_"):
+                    free = method in ("out_free", "out_plain", "out_direct")
+                    instance = not free and method != "out_static"
+                    name = b"orders::total" if free else b"orders::Invoice::total"
+                    params = b""
+                    if instance:
+                        params += record(0x113e, pack("<IH", 0x202e, 1) + b"this\0")
+                        params += location(331 if method == "out_receiver" else 330)
+                    arg = b"sret" if method == "out_conflict" else b"units"
+                    params += record(0x113e, pack("<IH", 0x75, 1) + arg + b"\0")
+                    if method != "out_missing":
+                        params += location(360 if instance and method != "out_slot" else 19)
+                    if method == "out_mixed":
+                        params += record(0x113e, pack("<IH", 0x41, 1) + b"rate\0") + location(197)
+                if method.startswith("spec_"):
+                    owner = invoice_type("spec_size" if method == "spec_wrong" else method)
+                    name = owner + (b"::Invoice" if method == "spec_ctor" else b"::total")
+                    reg = 336 if method == "spec_slot" else 330
+                    params = (record(0x113e, pack("<IH", 0x202e, 1) + b"this\0") + location(reg) +
+                              record(0x113e, pack("<IH", 0x75, 1) + b"units\0") + location(19))
                 if method.startswith("ctor_"):
                     if method != "ctor_name":
                         name = b"orders::Invoice::Invoice"
@@ -628,6 +681,48 @@ def check(exe, root):
         dll.write_bytes(image(external, symbol))
         local.write_bytes(pdb(method="instance", public=publics(symbol[:-1]+b"X")))
         assert "orders::Invoice::mix(" not in body(query("--explain=entry"))
+
+    # A free function reserves RCX. A nonstatic method keeps this in
+    # RCX and reserves RDX. In both cases the next register corroborates
+    # the exact slot, even for a C++ result only eight bytes wide.
+    for case in ("free", "static", "plain", "instance", "mixed", "small"):
+        instance = case in ("instance", "mixed", "small")
+        data = image(external.resolve())
+        data[0x340:0x347] = bytes.fromhex("44 89 02 48 89 d0 c3" if instance else "89 11 48 89 c8 90 c3")
+        dll.write_bytes(data)
+        local.write_bytes(pdb(method="out_"+case))
+        answer = query("--explain=1140")
+        assert "PDB orders::Totals orders::" in answer["scope"], (case, answer)
+        assert ("sret@rdx" if instance else "sret@rcx") in answer["scope"]
+        assert ("* this" in answer["scope"]) == instance
+        if case == "mixed":
+            assert "f64 rate@xmm3" in answer["scope"]
+        assert "sret->amount=units" in body(answer).replace(" ", ""), answer
+        assert "return sret" not in body(answer) and "result?" not in answer["scope"]
+        assert "sret" not in str(query("--explain=entry"))
+    for case in ("receiver", "no_flag", "direct", "slot", "conflict", "overlap", "missing"):
+        local.write_bytes(pdb(method="out_"+case))
+        answer = query("--fields=1140")
+        assert "sret" not in str(answer) and "PDB " not in answer["scope"], (case, answer)
+
+    # The literal specialized name may label a corroborated receiver.
+    # A different type index or argument spelling cannot supply a layout.
+    data = image(external.resolve())
+    data[0x340:0x347] = bytes.fromhex("8b 41 08 03 c2 90 c3")
+    dll.write_bytes(data)
+    for case in ("rate", "size"):
+        method = "spec_"+case
+        local.write_bytes(pdb(method=method))
+        answer = query("--fields=1140")
+        owner = invoice_type(method).decode()
+        assert f"PDB u32 {owner}::total({owner}* this, u32 units)" in answer["scope"]
+        assert "this->quantity +0x8 read32" in body(answer)
+        assert owner not in body(query("--explain=entry"))
+    for case in ("wrong", "slot", "static", "receiver", "nested", "extra", "space", "number",
+                 "ctor", "control", "empty", "scope"):
+        local.write_bytes(pdb(method="spec_"+case))
+        answer = query("--fields=1140")
+        assert "PDB " not in answer["scope"] and "quantity" not in body(answer), (case, answer)
 
     # A constructor has no declared return type. Win64 RAX observations
     # must survive even though the LF_MFUNCTION has the void type index.

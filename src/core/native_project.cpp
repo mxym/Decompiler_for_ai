@@ -119,11 +119,17 @@ std::unique_ptr<Project> Project::automatic(const Image &image,U32 entry,DebugTy
     if (!info || info->entry!=entry || info->parameters.size()>64) return {};
     const auto &name=info->result.name;
     const auto op=use_pdb ? PdbTypes::member_operator(name) : DebugTypes::member_operator(name);
-    if (!valid(name) && !(local_data && op.inputs && op.inputs+info->hidden_result==info->parameters.size())) return {};
+    const auto owner=use_pdb && local_data ? PdbTypes::template_owner(name) : View{};
+    if (owner.empty() && !valid(name) &&
+        !(local_data && op.inputs && op.inputs+info->hidden_result==info->parameters.size())) return {};
+    if (!owner.empty() && (info->parameters.empty() || info->parameters.front().name!="this" ||
+                          info->parameters.front().type!=std::string(owner)+"*")) return {};
     auto result_bits=width(info->result.type,op.self_reference,valid);
     if (info->hidden_result) {
-        if (!registers || use_pdb || result_bits || !identifier(info->result.type) ||
+        if (!(registers || (use_pdb && local_data)) || result_bits || !valid(info->result.type) ||
             !info->result_member.empty() || !info->aliases.empty()) return {};
+        if (info->result_after_this && (!use_pdb || info->parameters.empty() ||
+                                       info->parameters.front().name!="this")) return {};
     } else if (!info->result_member.empty()) {
         if (!registers || result_bits || info->result.type=="void" || !identifier(info->result.type) ||
             !identifier(info->result_member)) return {};
@@ -145,7 +151,7 @@ std::unique_ptr<Project> Project::automatic(const Image &image,U32 entry,DebugTy
     } else item.declaration=item.result.type+" "+item.label+"(";
     unsigned xmm=0;
     for (const auto &v:info->parameters) {
-        const auto bits=width(v.type,true,valid);
+        const auto bits=!owner.empty() && item.parameters.empty() ? 64u : width(v.type,true,valid);
         const bool fp=(registers || (use_pdb && local_data)) && (v.type=="f32" || v.type=="f64");
         if (!identifier(v.name) || (!bits && !fp) ||
             std::any_of(item.parameters.begin(),item.parameters.end(),[&](const auto &p){return p.name==v.name;}))
@@ -153,7 +159,9 @@ std::unique_ptr<Project> Project::automatic(const Image &image,U32 entry,DebugTy
         if (!item.parameters.empty()) item.declaration+=", ";
         item.declaration+=v.type+" "+v.name;
         if (fp) {
-            item.declaration+="@xmm"+std::to_string(use_pdb ? item.parameters.size() : xmm);
+            const auto slot=item.parameters.size()+
+                (info->hidden_result && item.parameters.size()>=unsigned(info->result_after_this));
+            item.declaration+="@xmm"+std::to_string(use_pdb ? slot : xmm);
             ++xmm;
         }
         item.parameters.push_back({v.type,v.name,bits});
@@ -169,11 +177,14 @@ std::unique_ptr<Project> Project::automatic(const Image &image,U32 entry,DebugTy
     if (info->hidden_result) {
         // Project operands and fields use physical GPR slots. Keep the
         // hidden pointer out of the declaration and out of typed calls.
-        if (item.parameters.empty() || item.parameters.size()>5) return {};
-        item.parameters.insert(item.parameters.begin(),Variable{item.result.type+"*","sret",64});
+        const auto slot=unsigned(info->result_after_this);
+        if (item.parameters.size()<=slot || item.parameters.size()>(use_pdb ? 3u : 5u)) return {};
+        item.parameters.insert(item.parameters.begin()+slot,Variable{item.result.type+"*","sret",64});
         // Leave the layout bound with zero scalar result bits. Otherwise
         // a surviving copy of the buffer address could become "return sret".
-        result->source+=", sret@rdi (result address)";
+        result->source+=", sret@";
+        result->source+=use_pdb ? (slot ? "rdx" : "rcx") : "rdi";
+        result->source+=" (result address)";
     }
     if (!info->result_member.empty()) result->source+=", ."+info->result_member+" in RAX";
     for (const auto &field:info->members) {
@@ -189,7 +200,8 @@ std::unique_ptr<Project> Project::automatic(const Image &image,U32 entry,DebugTy
             bits=number(View(v.type).substr(4)).value_or(0);
             if (bits%8 || bits>8u*1024*1024) return {};
         }
-        if (!valid(field.record) || !member_path(v.name) || !bits) return {};
+        if ((!valid(field.record) && (owner.empty() || field.record!=owner)) || !member_path(v.name) || !bits)
+            return {};
         // Keep an entire fixed array in one interval. Never allocate one
         // layout node per element, even for multi-megabyte inline tables.
         Variable member{v.type,v.name,bits,field.array_count,field.union_id};

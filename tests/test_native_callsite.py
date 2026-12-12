@@ -228,6 +228,46 @@ def check_entry_copies(exe, root):
         path.write_bytes(data)
         return run(exe, path, ["decompile 1020", "explain 1020", "function-asm 1020"])
 
+    # A register callback denotes a saved entry value. A pointer in
+    # memory must still be read at the call, not at the earlier copy.
+    def callback(setup, target="ff d3"):
+        code = bytes.fromhex("53 48 83 ec 20 "+setup+" "+target+" 48 83 c4 20 5b c3")
+        path.write_bytes(program([code])[0])
+        return run(exe, path, ["decompile entry", "explain entry", "function-asm entry"])
+
+    prefix = "4c 89 c3 45 31 c0 "
+    full, brief, raw = callback(prefix+"48 89 d1")
+    assert "call(entry.r8, rcx = rdx);" in text(full) and "call entry.r8" in text(brief), (full, brief)
+    assert "call rbx" in text(raw) and "entry.r8" not in text(raw)
+    for edit in ("b7 01", "85 c0 74 02 b3 01", "48 8b 5b 08", "ff d0"):
+        assert "entry.r8" not in text(callback(prefix+edit)[0]), edit
+    assert "entry." not in text(callback("44 89 c3")[0])
+    saved = "48 89 d3 31 d2 "
+    full, brief, raw = callback(saved+"8b 43 04", "ff 53 10")
+    assert "call(mem64[arg2+16]);" in text(full) and "mem64[arg2+16]" in text(brief), (full, brief)
+    assert "arg2" not in text(callback(saved, "ff 53 10")[0])
+
+    # Only the saved alias is dereferenced. A grouped transfer of the
+    # same object, its address or a field can link the uses consistently.
+    one = "48 89 d3 31 d2 8b 43 04 "
+    two = one+"03 43 08 "
+    full, brief, raw = bill(two)
+    assert "rbx = arg2;" in text(full) and "mem32[arg2+8]" in text(full)
+    assert "call +0x1000 [rcx=arg2]" in text(brief) and "arg2" not in text(raw)
+    full, brief, raw = bill(two, src="48 8d 4b 10")
+    line = "call +0x1000 [rcx=arg2+16]"
+    at = text(brief).splitlines().index(line)
+    page, evidence = run(exe, path, [f"explain 1020 1 {at}", "asm @1 2"])
+    assert text(page) == line and "Win64 inputs" in page["scope"]
+    assert [r["text"].split()[0] for r in evidence["lines"]] == ["lea", "call"]
+    assert "mem32[arg2+12]" in text(bill(one, src="8b 4b 0c")[0])
+    # LEA alone is not another access. A partial write, a conflicting
+    # predecessor or a truncated address cannot supply the full alias.
+    assert "arg2" not in text(bill(one, src="48 8d 4b 10")[0])
+    assert "arg2" not in text(bill(two, src="8d 4b 10")[0])
+    for edit in ("b3 01", "85 c0 74 02 b3 01", "48 8b 5b 10"):
+        assert "arg2" not in text(bill(two+edit)[0])
+
     saved = "48 89 d3 e8 e3ffffff"  # RBX=RDX, call 1010
     full, brief, raw = bill(saved)
     assert "call(sub_1000, rcx = entry.rdx);" in text(full), full

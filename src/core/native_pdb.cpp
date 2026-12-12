@@ -261,7 +261,7 @@ struct Procedure {
     // The type/name list above is necessary but not sufficient for mixed
     // inputs. Require a unique S_DEFRANGE_REGISTER at this exact entry
     // for every S_LOCAL parameter. Ranges need not be in address order.
-    void verify_registers(std::span<const U32> expected,bool constructor) const {
+    void verify_registers(std::span<const U32> expected,bool allow_this_home) const {
         unsigned confirmed=0,parameters_seen=0,slot=4,budget=256;
         bool home=false;
         for (auto p=begin;p<end;) {
@@ -271,7 +271,7 @@ struct Procedure {
             if (kind==0x113e && n>=12 && (stream.u16(p+8)&1)) {
                 check(stream.u16(p+8)==1 && parameters_seen<expected.size());
                 slot=parameters_seen++;
-            } else if (constructor && !slot && kind==0x1144) {
+            } else if (allow_this_home && !slot && kind==0x1144) {
                 check(!home && (confirmed&1) && n==8);
                 verify_this_home(stream.u32(p+4));
                 home=true;
@@ -409,7 +409,8 @@ struct Modules {
                 if (symbols.u16(p+36)==section && symbols.u32(p+32)==offset && symbols.u32(p+16)) {
                     const auto record=symbols.copy(p,n);
                     const auto name=string_at(record,39);
-                    check(PdbTypes::valid_name(name) || PdbTypes::member_operator(name).inputs);
+                    check(PdbTypes::valid_name(name) || PdbTypes::member_operator(name).inputs ||
+                          !PdbTypes::template_owner(name).empty());
                     return {symbols,p+n,finish,symbols.u32(p+28),std::string(name),
                             (record[38]&0x80)!=0,assembler,symbols.u32(p+16),section,offset};
                 }
@@ -621,6 +622,13 @@ Type primitive(U32 id) {
     default: return {};
     }
 }
+bool record_name(View name) {
+    static constexpr View reserved[]{"fn","char","wchar_t","void","bool","u8","i8","u16","i16",
+                                     "u32","i32","u64","i64","f32","f64","bits8","bits16","bits32","bits64"};
+    return PdbTypes::valid_name(name) &&
+           std::find(std::begin(reserved),std::end(reserved),name)==std::end(reserved);
+}
+
 enum class Use { Result,Parameter,Field,Alternative };
 // A pointer to a procedure names one ordinary integer-register slot.
 // Its pointee's parameters and calling convention do not describe this call.
@@ -709,10 +717,7 @@ Type resolve(const Types &types,U32 id,Use use=Use::Result,bool register_inputs=
             if (reference && kind==Union) return {};
             if (!pointers && !reference) return {{},0,0,id};
             const auto info=tag(rec);
-            static constexpr View reserved[]{"fn","char","wchar_t","void","bool","u8","i8","u16","i16",
-                                             "u32","i32","u64","i64","f32","f64","bits8","bits16","bits32","bits64"};
-            if (!PdbTypes::valid_name(info.name) ||
-                std::find(std::begin(reserved),std::end(reserved),info.name)!=std::end(reserved)) return {};
+            if (!record_name(info.name)) return {};
             if (reference) return {info.name+"&",8,id};
             return {info.name+std::string(pointers,'*'),8,pointers==1 ? id : 0u};
         } else return {};
@@ -725,7 +730,7 @@ struct Layout {
     std::string name;
     U32 size;
     std::vector<Field> fields;
-    bool alternatives=false;
+    bool alternatives=false,complete_list=false;
     Layout(const Types &types,U32 list,U32 bytes):size(bytes),alternatives(true) {
         unsigned budget=64;
         members(types,Tag{Union,false,list,bytes,{},{}},0,{},0,{},budget);
@@ -736,7 +741,7 @@ struct Layout {
         name=layout.name;
         size=layout.size;
         unsigned budget=1024;
-        members(types,layout,0,{},0,{},budget);
+        complete_list=members(types,layout,0,{},0,{},budget);
     }
     // A partially decoded list still supplies its own explicit members.
     // Only a complete list can prove that an inherited name is visible.
@@ -943,10 +948,13 @@ struct Reader {
         const bool member=word(signature,2)==MemberFunction;
         check(member || word(signature,2)==ProcedureType);
         const auto op=PdbTypes::member_operator(proc.name);
-        if (op.inputs) check(register_inputs && member && !proc.assembler);
+        const auto specialization=PdbTypes::template_owner(proc.name);
+        if (op.inputs || !specialization.empty()) check(register_inputs && member && !proc.assembler);
         const unsigned cc=member ? 16 : 8;
         check(signature.size()>=(member ? 28u : 16u) && signature[cc]==0);
+        const bool udt_return=signature[cc+1]==1; // CxxReturnUdt only
         std::vector<U32> ids;
+        Type receiver;
         if (member) {
             // LF_MFUNCTION omits this from its argument list. Require
             // the class, procedure name, pointer type and local symbol
@@ -954,7 +962,9 @@ struct Reader {
             check(!dword(signature,24));
             const auto owner=dword(signature,8),self=dword(signature,12);
             const auto info=tag(types.record(owner));
-            check(info.kind!=Union && PdbTypes::valid_name(info.name));
+            check(info.kind!=Union);
+            if (specialization.empty()) check(PdbTypes::valid_name(info.name));
+            else check(self && !signature[cc+1] && info.name==specialization);
             const View name=proc.name;
             check(name.starts_with(info.name+"::"));
             const auto method=name.substr(info.name.size()+2);
@@ -971,12 +981,24 @@ struct Reader {
                 check(word(pointer,2)==Pointer && dword(pointer,4)==owner && dword(pointer,8)==0x1000c);
                 function.constructor=true;
             } else {
-                check(!signature[cc+1] &&
+                check((!signature[cc+1] || udt_return) &&
                       (identifier(method) || (self && DebugTypes::member_operator(method).inputs)));
             }
             if (self) {
-                const auto object=resolve(types,self,Use::Parameter);
-                check(object.record==owner && object.name==info.name+"*");
+                if (specialization.empty()) receiver=resolve(types,self,Use::Parameter);
+                else {
+                    // Use the actual specialization's type index. Never
+                    // infer its fields, arguments or size from the spelling.
+                    const auto pointer=types.record(self);
+                    check(word(pointer,2)==Pointer && dword(pointer,8)==0x1000c);
+                    const auto referent=dword(pointer,4);
+                    if (referent!=owner) {
+                        const auto mod=types.record(referent);
+                        check(word(mod,2)==Modifier && word(mod,8)==1 && dword(mod,4)==owner);
+                    }
+                    receiver={info.name+"*",8,owner};
+                }
+                check(receiver.record==owner && receiver.name==info.name+"*");
                 ids.push_back(self);
             }
         }
@@ -990,49 +1012,78 @@ struct Reader {
         for (unsigned i=0;i<count;++i) ids.push_back(dword(args,8+4*i));
         // The procedure, calling convention, owner and argument list are
         // established. A missing local name cannot change the result type.
-        if (!proc.assembler && !signature[cc+1]) result_id=dword(signature,4);
+        if (!proc.assembler && !signature[cc+1] && specialization.empty()) result_id=dword(signature,4);
         const auto names=proc.parameters(ids,member);
         check(names.size()==ids.size());
         const auto result=resolve(types,dword(signature,4),op.self_reference ? Use::Parameter : Use::Result);
-        check(result.size || result.name=="void");
+        if (result.embedded) {
+            // The C++ UDT flag can mark even an eight-byte class as
+            // indirect. A plain free-function result instead needs
+            // ordinary fields spanning more than one eightbyte.
+            check(register_inputs && !proc.assembler && !op.inputs && specialization.empty() &&
+                  ids.size()>unsigned(instance) && ids.size()<=3 &&
+                  (udt_return || (!instance && !signature[cc+1])));
+            const auto &layout=layouts.get(types,result.embedded);
+            check(layout.complete_list && record_name(layout.name) && layout.name!="sret" &&
+                  layout.size && layout.size<=(1u<<20));
+            bool first=false,later=false;
+            for (const auto &field:layout.fields) {
+                if (field.union_list || field.type.array_count) continue;
+                first|=!field.offset;
+                later|=field.offset>=8;
+            }
+            check(first && (udt_return || (layout.size>8 && later)));
+            function.hidden_result=true;
+            function.result_after_this=instance;
+            function.result={layout.name,proc.name};
+            include({layout.name+"*",8,result.embedded},0);
+        } else {
+            check(!udt_return && (result.size || result.name=="void"));
+            function.result={result.name,proc.name};
+            include(result,0);
+        }
         if (op.inputs) {
             check(instance && ids.size()==op.inputs);
             if (op.self_reference) check(result.record==dword(signature,8) && result.name.ends_with('&'));
             else check(result.name=="bool");
         }
         function.entry=entry;
-        function.result={result.name,proc.name};
-        include(result,0);
         std::array<U32,4> slots{};
         unsigned floating=0;
-        register_inputs=register_inputs && !proc.assembler && (!signature[cc+1] || function.constructor) &&
-                        ids.size()<=slots.size();
+        register_inputs=register_inputs && !proc.assembler &&
+                        (!signature[cc+1] || function.constructor || function.hidden_result) &&
+                        ids.size()+function.hidden_result<=slots.size();
         for (unsigned i=0;i<ids.size();++i) {
             if (member) check((names[i]=="this")==(instance && !i));
             // Repeated __formal placeholders would fail the project's
             // uniqueness check. Keep the result evidence available here.
             check(std::find(names.begin(),names.begin()+i,names[i])==names.begin()+i);
-            auto type=resolve(types,ids[i],Use::Parameter,register_inputs);
+            auto type=!i && instance ? std::move(receiver) : resolve(types,ids[i],Use::Parameter,register_inputs);
             check(type.size!=0);
+            // Corroborate the reserved slot using the next actual GPR
+            // argument, including when this itself consumes RCX.
+            if (function.hidden_result) check(names[i]!="sret" && (i!=unsigned(instance) || !type.floating()));
             if (register_inputs) {
                 // CodeView IDs for the four low bytes, words, dwords and
                 // qwords of RCX/RDX/R8/R9 and the low XMM scalar lanes.
                 static constexpr U32 gpr[][4]={{2,3,344,345},{10,11,352,353},
                                                 {18,19,360,361},{330,331,336,337}};
+                const auto slot=i+(function.hidden_result && i>=unsigned(instance));
                 if (type.floating()) {
                     ++floating;
-                    slots[i]=type.size==4 ? 162+4*i : 194+i;
+                    slots[i]=type.size==4 ? 162+4*slot : 194+slot;
                 } else {
                     check(type.size<=8 && std::has_single_bit(type.size));
-                    slots[i]=gpr[std::countr_zero(type.size)][i];
+                    slots[i]=gpr[std::countr_zero(type.size)][slot];
                 }
             }
             function.parameters.push_back({type.name,names[i]});
             include(type,0);
         }
-        if (floating || op.inputs || function.constructor) {
+        const bool verify_this=function.constructor || !specialization.empty() || function.result_after_this;
+        if (floating || op.inputs || verify_this || function.hidden_result) {
             check(register_inputs && floating<ids.size() && !image.vectorcall_entry(entry));
-            proc.verify_registers(std::span<const U32>(slots).first(ids.size()),function.constructor);
+            proc.verify_registers(std::span<const U32>(slots).first(ids.size()),verify_this);
         }
         for (std::size_t i=0;i<pending.size() && !members_full();++i) fields(pending[i]);
         return std::move(function);
@@ -1097,7 +1148,7 @@ PdbTypes::Locals read_locals(const Types &types,Layouts &layouts,const Procedure
     struct Candidate { std::string name; U32 id,disp,first,last; };
     std::vector<Candidate> candidates;
     auto usable=[&](View name) {
-        return identifier(name) &&
+        return identifier(name) && (!fn.hidden_result || name!="sret") &&
             std::none_of(fn.parameters.begin(),fn.parameters.end(),[&](const auto &p){return p.name==name;});
     };
     auto add=[&](View name,U32 id,U32 disp,U32 first,U32 last) {
@@ -1190,6 +1241,24 @@ PdbTypes::Locals read_locals(const Types &types,Layouts &layouts,const Procedure
     return result;
 }
 } // namespace
+
+// Only consume a short, literal CodeView class specialization in a
+// foreground LF_MFUNCTION. Leave general identifiers and PUBLICS alone.
+std::string_view PdbTypes::template_owner(std::string_view method) {
+    if (method.size()>192) return {};
+    const auto left=method.find('<');
+    if (left==method.npos) return {};
+    const auto sep=method.rfind("::");
+    if (sep==method.npos || sep>96 || sep<=left+2 || method[sep-1]!='>') return {};
+    const auto name=method.substr(sep+2),base=method.substr(0,left);
+    if (!identifier(name) || !valid_name(base)) return {};
+    const auto ns=base.rfind("::");
+    if (name==base.substr(ns==base.npos ? 0 : ns+2)) return {};
+    const auto arg=method.substr(left+1,sep-left-2);
+    if (!valid_name(arg) && (arg.size()>9 || (arg.size()>1 && arg.front()=='0') ||
+                             arg.find_first_not_of("0123456789")!=arg.npos)) return {};
+    return method.substr(0,sep);
+}
 
 DebugTypes::MemberOperator PdbTypes::member_operator(std::string_view name) {
     if (name.size()>256) return {};

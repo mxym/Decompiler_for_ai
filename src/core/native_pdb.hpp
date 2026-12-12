@@ -17,6 +17,7 @@ public:
                                                DebugTypes::ReturnHint *hint=nullptr,Locals *locals=nullptr);
     static bool valid_name(std::string_view name);
     static DebugTypes::MemberOperator member_operator(std::string_view name);
+    static std::string_view template_owner(std::string_view method);
     static constexpr std::uint64_t union_tag=std::uint64_t{1}<<63;
     std::string alternatives(std::uint32_t list,unsigned bytes,unsigned within,unsigned bits) const;
 

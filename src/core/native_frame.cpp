@@ -172,7 +172,8 @@ std::optional<SlotMove> slot_move(const FunctionOp &op) {
 // independent unwind records. Keep one immutable offset per saved register.
 // The path state below tracks which of these slots are still live.
 using Offsets=std::array<unsigned,32>;
-bool checked_slots(const Image &image,const FunctionCode &code,unsigned all,bool calls,Offsets &offsets) {
+bool checked_slots(const Image &image,const FunctionCode &code,unsigned all,bool calls,Offsets &offsets,
+                   bool pushes_only=false) {
     using Op=Image::FrameOp;
     const auto start=code.ops.begin()->first;
     std::vector<Op> proof;
@@ -194,6 +195,7 @@ bool checked_slots(const Image &image,const FunctionCode &code,unsigned all,bool
             allocated=n;
             proof.push_back({Op::Allocate,end,0,n});
         } else if (const auto move=slot_move(op); move && !move->load) {
+            if (pushes_only) continue;
             const auto kind=move->vector() ? Op::SaveXmm : Op::Save;
             const unsigned d=move->disp;
             if (move->vector()) {
@@ -237,11 +239,41 @@ bool separate_data(const FunctionOp &op,const Frame &state,unsigned slots) {
            (!(slots&vectors) && d+mem.size/8<=state.allocation);
 }
 
+// With a corroborated push/allocation frame, [rsp+d] has a stable
+// meaning if all visible accesses use exactly the same depth. Preserve
+// each access, including outgoing stack arguments. Exclude the saves,
+// the return address and any escape of the stack pointer.
+bool fixed_access(const Image &image,U32 ip,const FunctionOp &op,const Frame &state,unsigned &depth) {
+    if (!state.allocation || state.closing || state.padding || image.project) return false;
+    const auto &ins=op.ins;
+    if (ins.operand_count_visible!=2 || (ins.attributes&ZYDIS_ATTRIB_HAS_LOCK)) return false;
+    switch (ins.mnemonic) {
+    case ZYDIS_MNEMONIC_MOV: case ZYDIS_MNEMONIC_MOVSX: case ZYDIS_MNEMONIC_MOVZX:
+    case ZYDIS_MNEMONIC_MOVSXD: case ZYDIS_MNEMONIC_MOVD: case ZYDIS_MNEMONIC_MOVQ:
+    case ZYDIS_MNEMONIC_MOVSD: case ZYDIS_MNEMONIC_MOVSS:
+    case ZYDIS_MNEMONIC_ADD: case ZYDIS_MNEMONIC_SUB: case ZYDIS_MNEMONIC_CMP:
+    case ZYDIS_MNEMONIC_TEST: case ZYDIS_MNEMONIC_AND: case ZYDIS_MNEMONIC_OR:
+    case ZYDIS_MNEMONIC_XOR: break;
+    default: return false;
+    }
+    const unsigned n=op.ops[0].type==ZYDIS_OPERAND_TYPE_MEMORY ? 0 : 1;
+    const auto &mem=op.ops[n],&other=op.ops[1-n];
+    if (!frame_slot(mem,ins.address_width) || mem.mem.base!=ZYDIS_REGISTER_RSP ||
+        mem.mem.disp.value<0 || !mem.size || mem.size>64 || mem.size%8 ||
+        other.type==ZYDIS_OPERAND_TYPE_MEMORY || (operands(other)&mask(ZYDIS_REGISTER_RSP)) ||
+        implicit_touches(image,ip,op,mask(ZYDIS_REGISTER_RSP))) return false;
+    const unsigned here=state.count*8+state.allocation;
+    const auto d=static_cast<std::uint64_t>(mem.mem.disp.value);
+    if ((depth && here!=depth) || (d+mem.size/8>state.allocation && d<here+8)) return false;
+    depth=here;
+    return true;
+}
+
 // At every join, including a back edge, all incoming paths must agree on
 // the complete live frame. Visit each instruction once. Interleaved ordinary
 // arithmetic may not use hidden stack state or touch a register before its
 // save or after its restoration.
-std::vector<U32> frame_rows(const Image &image,const FunctionCode &code,Callees &checks) {
+std::vector<U32> frame_rows(const Image &image,const FunctionCode &code,Callees &checks,unsigned &depth) {
     const bool sysv=image.sysv_abi();
     unsigned all=0,slots=0;
     bool call=false,allocated=false,padding=false,initial=true,keep_stack=false;
@@ -267,6 +299,9 @@ std::vector<U32> frame_rows(const Image &image,const FunctionCode &code,Callees 
             } else if (op.live_flags_after && adjust(op,ZYDIS_MNEMONIC_ADD)) keep_stack=true;
             else if (!sysv && op.ins.operand_count_visible==2 && op.ops[0].type==ZYDIS_OPERAND_TYPE_MEMORY) {
                 if (const auto move=slot_move(op)) {
+                    // A store of a pushed register inside the local
+                    // allocation can be a real use, not another save.
+                    if (allocated && !move->vector() && (all&move->bit()) && !(slots&move->bit())) continue;
                     if (all&move->bit()) return {};
                     all|=move->bit();
                     slots|=move->bit();
@@ -351,8 +386,12 @@ std::vector<U32> frame_rows(const Image &image,const FunctionCode &code,Callees 
                     ins.meta.category==ZYDIS_CATEGORY_XSAVE || ins.meta.category==ZYDIS_CATEGORY_XSAVEOPT ||
                     m==ZYDIS_MNEMONIC_FXSAVE || m==ZYDIS_MNEMONIC_FXSAVE64 ||
                     m==ZYDIS_MNEMONIC_FXRSTOR || m==ZYDIS_MNEMONIC_FXRSTOR64)) return {};
-                const bool data=slots && separate_data(op,state,slots);
+                bool data=slots && separate_data(op,state,slots);
                 keep_stack|=data;
+                if (!slots && !sysv && code.bound && !code.inferred && state.allocation &&
+                    ins.operand_count_visible==2 &&
+                    ((operands(op.ops[0])|operands(op.ops[1]))&mask(ZYDIS_REGISTER_RSP)))
+                    data=fixed_access(image,ip,op,state,depth);
                 if (touches(image,ip,op,(data ? 0 : mask(ZYDIS_REGISTER_RSP))|(all&~state.active))) return {};
                 if (ins.meta.category==ZYDIS_CATEGORY_CALL) {
                     if (state.closing || m!=ZYDIS_MNEMONIC_CALL || op.destination ||
@@ -379,6 +418,7 @@ std::vector<U32> frame_rows(const Image &image,const FunctionCode &code,Callees 
         }
     }
     if (!returned || visited!=code.ops.size()) return {};
+    if (depth && !checked_slots(image,code,all,call,offsets,true)) return {};
     if (keep_stack) std::erase_if(hidden,[&](U32 ip){ return !slot_move(code.ops.find(ip)->second); });
     return hidden;
 }
@@ -790,7 +830,8 @@ void bind_stack_inputs(const Image &image,const Project &types,FunctionCode &cod
 void compact_frame(const Image &image,const FunctionCode &code,FunctionBody &body) {
     if (code.ops.size()<4 || !code.jumps.empty() || !code.switches.empty()) return;
     Callees checks{image,{}};
-    auto hidden=frame_rows(image,code,checks);
+    unsigned depth=0;
+    auto hidden=frame_rows(image,code,checks,depth);
     const bool frame=!hidden.empty();
     copy_rows(image,code,body,checks,hidden);
     if (hidden.empty()) {
@@ -809,6 +850,9 @@ void compact_frame(const Image &image,const FunctionCode &code,FunctionBody &bod
     } else for (auto i:body.compact_rows) keep(i);
     if (visible.size()<2) return;
     body.compact_rows=std::move(visible);
-    if (frame) compact_results(image,code,body,hidden);
+    if (frame) {
+        body.stack_depth=static_cast<std::uint16_t>(depth);
+        compact_results(image,code,body,hidden);
+    }
 }
 } // namespace dfa::native
