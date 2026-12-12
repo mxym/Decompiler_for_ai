@@ -62,7 +62,8 @@ def record(kind, payload=b""):
 
 
 def types(pointer=0x1000c, customer=b"Customer", callback=0x2009, storage=b"code", union=b"Code",
-          reference=0x1002c, referent=0x2006, array_kind=0x1503, element=0x21, index=0x23, extent=4):
+          reference=0x1002c, referent=0x2006, array_kind=0x1503, element=0x21, index=0x23, extent=4,
+          method=None, enum_base=None, enum_flags=0, enum_list=0x202d):
     def member(name, tid, offset):
         data = pack("<HHIH", 0x150d, 3, tid, offset) + name + b"\0"
         return data + bytes(range(0xf0 + (-len(data) % 4), 0xf0, -1))
@@ -74,7 +75,8 @@ def types(pointer=0x1000c, customer=b"Customer", callback=0x2009, storage=b"code
     # The requested types are beyond the first 4096 records. Seek via
     # the hash stream's second (type index, byte offset) checkpoint.
     first = record(0x1201, bytes(4)) * 4096
-    fields = b"".join([member(b"buyer", 0x2003, 0), member(b"quantity", 0x75, 8),
+    quantity = 0x75 if enum_base is None else 0x202c
+    fields = b"".join([member(b"buyer", 0x2003, 0), member(b"quantity", quantity, 8),
                        member(b"price", 0x75, 12), member(b"rebate", 0x75, 16),
                        member(b"paid", 0x75, 20), member(b"state", 0x75, 24),
                        member(b"verified", 0x200e, 28), member(b"active", 0x200f, 28),
@@ -87,7 +89,7 @@ def types(pointer=0x1000c, customer=b"Customer", callback=0x2009, storage=b"code
         record(0x1203, fields), struct(b"Invoice", 12, 0x2004, 88), struct(b"Invoice"),
         record(0x1002, pack("<II", 0x2006, 0x1000c)),
         record(0x1201, pack("<II", 1, 0x2007)),
-        record(0x1008, pack("<IHHI", 0x75, 0, 1, 0x2008)),
+        record(0x1008, pack("<IHHI", quantity, 0, 1, 0x2008)),
         record(0x1201, pack("<III", 2, 0x2007, 0x75)),
         record(0x1008, pack("<IHHI", 3, 0, 2, 0x200a)),
         record(0x1008, pack("<IHHI", 0x10, 0, 1, 0x2008)),
@@ -123,6 +125,29 @@ def types(pointer=0x1000c, customer=b"Customer", callback=0x2009, storage=b"code
         record(0x1001, pack("<IH", element, 1)),  # const element
         record(0x1503, pack("<IIH", 0x21, 0x23, 2) + b"\0"),  # nested dimension
     ]
+    if method:
+        # The this pointer is separate from LF_ARGLIST in LF_MFUNCTION.
+        static = method in ("static", "free", "spurious_this")
+        args = [0x202e]*2 if static else [0x2033 if method == "separate" else 0x202e]
+        self_type = 0 if static else 0x2007 if method == "wrong_type" else 0x202e
+        flags = {"stdcall": 7, "hidden_result": 0x100}.get(method, 0)
+        items += [
+            struct(b"orders::Invoice", 12, 0x2004, 88),
+            record(0x1001, pack("<IH", 0x202c, 1)),  # const orders::Invoice
+            record(0x1002, pack("<II", 0x202d, 0x1000c)),
+            record(0x1201, pack("<I", len(args)) + b"".join(pack("<I", t) for t in args)),
+            record(0x1008, pack("<IHHI", 0x75, 0, 2, 0x202f)) if method == "free" else
+            record(0x1009, pack("<IIIHHII", 0x75, 0x202c, self_type, flags, len(args), 0x202f,
+                                8 if method == "adjusted" else 0)),
+            record(0x1203, member(b"balance", 0x75, 12)),
+            struct(b"other::Invoice", 1, 0x2031, 16),
+            record(0x1002, pack("<II", 0x2032, 0x1000c)),
+        ]
+    elif enum_base is not None:
+        items += [
+            record(0x1507, pack("<HHII", 1, enum_flags, enum_base, enum_list) + b"Quantity\0"),
+            record(0x1203, pack("<HHH", 0x1502, 3, 1) + b"Single\0"),
+        ]
     records = first + b"".join(items)
     hashes = bytearray(4 * (4096 + len(items)))
     # V1 buckets for full definitions in an MSVC-generated billing PDB.
@@ -134,7 +159,7 @@ def types(pointer=0x1000c, customer=b"Customer", callback=0x2009, storage=b"code
     return hdr+records, hashes+pack("<IIII", 0x1000, 0, 0x2000, len(first))
 
 
-def symbols():
+def symbols(method=None):
     # The first S_GPROC32 straddles two nonadjacent pages.
     syms = pack("<I", 4) + record(0x1101, bytes(480))
     functions = ((b"subtotal", 0x2009), (b"tier", 0x2009), (b"post", 0x200b), (b"narrow", 0x2009),
@@ -171,12 +196,26 @@ def symbols():
         if name == b"mix":
             params = (record(0x113e, pack("<IH", 0x2026, 1) + b"sale\0") +
                       record(0x113e, pack("<IH", 0x2007, 1) + b"item\0"))
+            if method:
+                type_id = 0x2030
+                name = {"wrong_class": b"other::Invoice::mix", "bad_name": b"orders::::Invoice::mix",
+                        "constructor": b"orders::Invoice::Invoice", "free": b"orders::mix",
+                        "control": b"orders::Invoice::mix\nnext", "space": b"orders::Invoice::mix 1",
+                        "bad_method": b"orders::Invoice::extra::mix"}.get(method, b"orders::Invoice::mix")
+                first = b"sale" if method in ("static", "free", "missing_this") else b"this"
+                local_type = 0x2007 if method in ("wrong_local", "wrong_type") else 0x202e
+                item_type = 0x2033 if method == "separate" else 0x202e
+                params = (record(0x113e, pack("<IH", local_type, 1) + first + b"\0") +
+                          record(0x113e, pack("<IH", item_type, 1) + b"item\0"))
+                if method == "unoptimized":
+                    params = (record(0x1111, pack("<IIH", 8, 0x202e, 335) + b"this\0") +
+                              record(0x1111, pack("<IIH", 16, 0x202e, 335) + b"item\0"))
         syms += proc(len(syms) + len(proc(0)) + len(params)) + params + record(6)
     return syms
 
 
 def pdb(guid=GUID, age=AGE, dbi_age=AGE, **options):
-    syms = symbols()
+    syms = symbols(options.get("method"))
     tpi, hashes = types(**options)
     info = pack("<III", 20000404, 1, age) + guid
     modules = bytearray(64) + b"ld\0\0" + bytearray(64) + b"a\0b\0"
@@ -301,6 +340,25 @@ def check(exe, root):
     assert "bill->header.rates[2]" in body(query("--fields=1190"))
     local.write_bytes(pdb(element=0x71))
     assert "bill->header.rates[1]" in body(query("--fields=1150"))
+    for kind in ("instance", "unoptimized", "static", "free"):
+        local.write_bytes(pdb(method=kind))
+        answer = query("--explain=1140")
+        receiver = "sale" if kind in ("static", "free") else "this"
+        name = "orders::mix" if kind == "free" else "orders::Invoice::mix"
+        assert f"PDB u32 {name}(orders::Invoice* {receiver}, orders::Invoice* item)" in answer["scope"], answer
+        assert body(answer) == f"return u32({receiver}->quantity + item->price)", answer
+    local.write_bytes(pdb(method="separate"))
+    cmd = b"explain 1140\nexplain 1000\n"
+    output = subprocess.check_output([exe, dll, "--session"], input=cmd, env=env, timeout=30)
+    scoped, unscoped = map(json.loads, output.splitlines())
+    assert "orders::Invoice* this, other::Invoice* item" in scoped["scope"], scoped
+    assert body(scoped) == "return u32(this->quantity + item->balance)"
+    assert unscoped == subtotal
+    for kind in ("wrong_type", "wrong_local", "adjusted", "stdcall", "hidden_result", "spurious_this",
+                 "control", "space",
+                 "wrong_class", "bad_name", "constructor", "missing_this", "bad_method"):
+        local.write_bytes(pdb(method=kind))
+        assert "PDB " not in query("--explain=1140")["scope"], kind
     # Rvalue references, non-64-bit references, pointer references and
     # references to primitives or unions do not establish a record layout.
     for data in (pdb(reference=0x1008c), pdb(reference=0x802c), pdb(referent=0x2007),
@@ -317,6 +375,16 @@ def check(exe, root):
     project.write_text("1000 u32 user_total(Invoice* chosen)\n", encoding="utf8")
     custom = query("--explain=entry", "--project=" + str(project))
     assert "chosen" in body(custom) and "PDB " not in custom["scope"]
+    for tid, integer in ((0x74, "i32"), (0x75, "u32")):
+        local.write_bytes(pdb(enum_base=tid))
+        answer = query("--fields=entry")
+        assert f"PDB {integer} subtotal" in answer["scope"], answer
+        assert "bill->quantity +0x8 read32" in body(answer), answer
+        assert query("--explain=entry", "--project="+str(project)) == custom
+    for data in (pdb(enum_base=0x40), pdb(enum_base=0x603), pdb(enum_base=0x2006),
+                 pdb(enum_base=0x75, enum_flags=0x80), pdb(enum_base=0x75, enum_list=0x2008)):
+        local.write_bytes(data)
+        assert "PDB " not in query("--explain=entry")["scope"]
 
     # A matching name hash alone cannot identify a type. Nor does a
     # non-pointer CodeView mode establish the same indirection.

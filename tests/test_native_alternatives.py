@@ -65,7 +65,58 @@ def check(exe, root):
     assert "test32(" in code[-1],code[-1]
 
 
+def check_regions(exe, root):
+    first = "89 02 45 85 c0 74 03 89 42 04 "
+    tail = "89 42 08 "
+    nested = "85 c9 74 0d " + first + tail
+    shared = "85 c9 74 0a " + first
+    loop = first + tail + "ff c9 85 c9 75 ed "
+    arms = "85 c9 74 0f " + first + tail + "eb 03 89 42 0c "
+    data, sites = program(list(map(bytes.fromhex, (
+        nested + "c3", shared + "c3", loop + "c3", arms + "c3",
+        "85 c0 74 07 " + loop + "c3",    # second entrance into the loop
+        "85 c0 74 0b " + nested + "c3",  # reaches a guarded store directly
+        nested + "ff e0",                # unknown continuation
+    ))))
+    path = root / "records.dll"
+    path.write_bytes(data)
+    commands = [f"{mode} {ip:x} 40" for mode in ("explain", "decompile") for ip in sites]
+    # Every page start must keep the original evidence address, including
+    # braces that share their address with the actual continuation.
+    offsets = [0, 4, 6, 14, 17, 19, 22, 22]
+    for mode in ("explain", "decompile"):
+        commands += [f"{mode} {sites[3]:x} 1"] + ["next"] * (len(offsets)-1)
+        for i in range(len(offsets)):
+            commands += [f"{mode} {sites[3]:x} 1 {i}", "asm @1 1"]
+    out = subprocess.check_output([exe, path, "--session-compact"], timeout=30,
+                                  input=("\n".join(commands)+"\n").encode())
+    answers = [json.loads(line) for line in out.splitlines()]
+    assert len(answers) == len(commands) and all("error" not in x for x in answers), answers
+    rows = [answer["lines"][0] for answer in answers]
+    text = [r["text"] for r in rows]
+    assert text[0] == "if (ecx) {\n  [rdx]=eax\n  if (r8d) [rdx+4]=eax\n  [rdx+8]=eax\n}\nret", text[0]
+    assert text[1] == text[0].replace("  [rdx+8]=eax\n", ""), text[1]
+    assert text[2].startswith("do {\n") and "  ecx--\n} while (ecx)\nret" in text[2], text[2]
+    assert text[3] == text[0].replace("}\nret", "} else {\n  [rdx+12]=eax\n}\nret"), text[3]
+    for mode in range(2):
+        base = mode * len(sites)
+        assert all("goto" not in line for line in text[base:base+4]), text[base:base+4]
+        outside, crossing, unknown = text[base+4:base+7]
+        assert "while" not in outside and f"goto L{sites[4]+11:x}" in outside, outside
+        assert f"goto L{sites[5]+18:x}" in crossing and f"L{sites[5]+18:x}:" in crossing, crossing
+        store = "mem32[rdx+4] = eax;" if mode else "[rdx+4]=eax"
+        assert "\n}\n" + store + "\n" in crossing, crossing
+        assert "partial" in answers[base+6]["scope"] and f"L{sites[6]+17:x}:" in unknown, unknown
+        start = 2*len(sites) + 3*mode*len(offsets)
+        pages = rows[start:start+len(offsets)]
+        assert "\n".join(r["text"] for r in pages) == text[base+3], pages
+        for i, offset in enumerate(offsets):
+            j = start + len(offsets) + 2*i
+            assert rows[j] == pages[i] and rows[j+1]["rva"] == pages[i]["rva"] == sites[3]+offset, rows[j:j+2]
+
+
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as folder:
         check(Path(sys.argv[1]).resolve(), Path(folder))
-    print("[PASS] short branch structure, paging and alternate entries")
+        check_regions(Path(sys.argv[1]).resolve(), Path(folder))
+    print("[PASS] nested branches, loops, paging and alternate entries")

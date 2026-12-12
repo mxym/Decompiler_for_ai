@@ -123,7 +123,7 @@ struct Cursor {
     }
 };
 
-enum Tag : U16 { Array=1,Class=2,Parameter=5,Member=0x0d,Pointer=0x0f,Reference=0x10,CompileUnit=0x11,Structure=0x13,
+enum Tag : U16 { Array=1,Class=2,Enumeration=4,Parameter=5,Member=0x0d,Pointer=0x0f,Reference=0x10,CompileUnit=0x11,Structure=0x13,
                  Callable=0x15,Typedef=0x16,Union=0x17,Variadic=0x18,Inheritance=0x1c,Subrange=0x21,Base=0x24,Const=0x26,Subprogram=0x2e,
                  Local=0x34,Volatile=0x35,Restrict=0x37 };
 enum Attr : U16 { Storage=2,Name=3,ByteSize=0x0b,BitOffset=0x0c,BitSize=0x0d,LowPC=0x11,HighPC=0x12,
@@ -230,7 +230,8 @@ struct Die {
     U32 bit_offset=UINT32_MAX,bit_size=0,storage=0;
     U16 tag=0;
     std::uint8_t storage_form=0,encoding=0;
-    bool invalid=false,declaration=false,absolute_bit=false,artificial=false;
+    bool invalid=false,declaration=false,absolute_bit=false;
+    bool artificial:1=false,abstract_ref:1=false;
     Value name{0,0};
 };
 
@@ -389,9 +390,11 @@ struct Unit {
                     else die.invalid=true;
                     break;
                 case Encoding:
-                    if (v.constant() && n<256) die.encoding=static_cast<std::uint8_t>(n);
+                    if (die.tag==Enumeration && (!v.constant() || n<5 || n>8)) die.invalid=true;
+                    else if (v.constant() && n<256) die.encoding=static_cast<std::uint8_t>(n);
                     break;
                 case Type: case Origin: case Specification:
+                    if (attr.kind==Origin) die.abstract_ref=true;
                     if (v.form<Ref1 || v.form>RefUData || !n || n>=data.size()) die.invalid=true;
                     else {
                         auto &dest=attr.kind==Type ? die.type : die.origin;
@@ -400,11 +403,11 @@ struct Unit {
                     }
                     break;
                 case Artificial:
-                    if (n && die.tag==Parameter) die.artificial=true;
+                    if (n && (die.tag==Parameter || die.tag==Member)) die.artificial=true;
                     else if (n) die.invalid=true;
                     break;
                 case Declaration: die.declaration=n!=0; break;
-                case Virtuality: if (n && die.tag==Inheritance) die.invalid=true; break;
+                case Virtuality: if (die.tag==Inheritance && (!v.constant() || n)) die.invalid=true; break;
                 // Clang also emits DW_CC_pass_by_value on C++ records.
                 // We accept record pointers only, so that attribute has no
                 // effect on the function's argument slots.
@@ -581,6 +584,7 @@ struct Builder {
         if (!offset) return {};
         unsigned pointers=0;
         U32 array_count=0,array_bytes=0;
+        const Die *enumeration=nullptr;
         bool reference=false;
         const auto pointer=[&](std::string_view spelling) -> FieldType {
             return {std::string(spelling)+std::string(pointers,'*'),8};
@@ -590,13 +594,19 @@ struct Builder {
             const auto &die=unit.get(offset);
             if (die.invalid || die.bit_size || die.bit_offset!=UINT32_MAX) return {};
             if (die.declaration && die.tag!=Structure && die.tag!=Class && die.tag!=Union) return {};
-            if (array_count && die.tag!=Base && die.tag!=Typedef && die.tag!=Const &&
-                die.tag!=Volatile && die.tag!=Restrict) return {};
+            if ((array_count || enumeration) && die.tag!=Base && die.tag!=Typedef && die.tag!=Const &&
+                die.tag!=Volatile && die.tag!=Restrict && die.tag!=Enumeration) return {};
             switch (die.tag) {
             case Typedef:
                 if (alias.empty()) alias=unit.name(die);
                 break;
             case Const: case Volatile: case Restrict: break;
+            case Enumeration:
+                // Follow the explicit underlying type, including typedefs.
+                // No enumerator can be selected from a storage access.
+                if (enumeration || !die.type || !die.size || reference) return {};
+                enumeration=&die;
+                break;
             case Array: {
                 // An array value is only eligible as a member. One leaf
                 // subrange is required, with no nested dimension or stride.
@@ -629,6 +639,10 @@ struct Builder {
                 const auto boolean=die.encoding==2 && die.size==1;
                 const auto sign=die.encoding==5 || die.encoding==6;
                 if (!boolean && !sign && die.encoding!=7 && die.encoding!=8) return {};
+                if (enumeration) {
+                    const auto e=enumeration->encoding;
+                    if (boolean || enumeration->size!=die.size || (e && (e<=6)!=sign)) return {};
+                }
                 auto spelling=boolean ? std::string("bool") : (sign ? "i" : "u")+std::to_string(8*die.size);
                 if (pointers) return pointer(spelling);
                 if (array_count) {
@@ -705,29 +719,59 @@ struct Builder {
         require(value.bytes!=0);
         return {value.spelling,std::string(name)};
     }
-    void members(const Record &record,const Die &die,U32 base,unsigned depth,const std::string &prefix) {
-        if (die.declaration || die.tag==Union) return; // opaque pointer, no layout to apply
+    bool vtable_slot(const Die &owner,const Die &member) const {
+        const auto name=unit.name(member);
+        if (member.location || (member.size && member.size!=8) || member.bit_size || member.bit_offset!=UINT32_MAX ||
+            !(name.starts_with("_vptr.") || name.starts_with("_vptr$")) ||
+            name.size()<=6 || name.substr(6)!=unit.name(owner)) return false;
+        const auto &ptr=unit.get(member.type);
+        if (ptr.invalid || ptr.tag!=Pointer || (ptr.size && ptr.size!=8)) return false;
+        const auto &slot=unit.get(ptr.type);
+        return !slot.invalid && slot.tag==Pointer && (!slot.size || slot.size==8) &&
+               unit.get(slot.type).tag==Callable;
+    }
+    bool members(const Record &record,const Die &die,U32 base,unsigned depth,const std::string &prefix) {
+        if (die.declaration || die.tag==Union) return false; // opaque pointer, no layout to apply
         for (unsigned i=0;i<depth;++i) require(enclosing[i]!=die.offset);
         enclosing[depth]=die.offset;
         U64 end_bit=0;
         bool had_base=false;
+        const auto first=result.members.size();
+        auto inherited=first;
         unit.children(die,[&](const Die &child) {
             require(++examined<=4096);
             if (child.tag==Inheritance) {
-                // An empty, nonvirtual base such as ICU's UMemory contributes
-                // no data fields. Keep the derived class's explicit offsets.
-                require(!had_base && !child.invalid && child.location==0);
+                // Only a single complete, nonvirtual base at offset zero.
+                // Reserve its whole extent except for an empty marker class.
+                require(!had_base && !end_bit && !child.invalid && child.location==0 &&
+                        !child.declaration && depth+1<enclosing.size());
                 had_base=true;
                 const auto &parent=unit.get(child.type);
                 require((parent.tag==Class || parent.tag==Structure) && !parent.invalid &&
-                        !parent.declaration && parent.size==1);
-                unit.children(parent,[&](const Die &item) {
-                    require(++examined<=4096 && item.tag!=Inheritance && (item.tag!=Member || item.declaration));
-                });
+                        !parent.declaration && parent.size && parent.size<=die.size);
+                const bool used=members(record,parent,base,depth+1,prefix);
+                inherited=result.members.size();
+                if (used || parent.size!=1) end_bit=8ull*parent.size;
                 return;
+            }
+            // A derived declaration can hide an inherited field, including
+            // an embedded record's entire dotted path.
+            if (inherited!=first && child.name.form) {
+                const auto name=unit.name(child);
+                for (auto i=first;i<inherited;++i) {
+                    auto path=std::string_view(result.members[i].field.name).substr(prefix.size());
+                    require(path.substr(0,path.find('.'))!=name);
+                }
             }
             if (child.tag!=Member || child.declaration) return;
             require(!child.invalid);
+            if (child.artificial) {
+                // GCC and Clang describe the vptr as an artificial pointer
+                // to a function-pointer slot. Never render it as a user field.
+                require(!end_bit && die.size>=8 && vtable_slot(die,child));
+                end_bit=64;
+                return;
+            }
             // Reserve the bits, but never substitute a bitfield for a byte
             // load. DW_AT_bit_offset counts from the high end on x86-64.
             if (child.bit_size || child.bit_offset!=UINT32_MAX) {
@@ -765,6 +809,7 @@ struct Builder {
             if (!value.spelling.empty())
                 result.members.push_back({record.name,base+child.location,{value.spelling,path},record.bytes,value.array_count});
         });
+        return end_bit!=0;
     }
     void aliases(const Unit::Function &fn,bool sysv) {
         static constexpr std::array<const char *,16> regs{
@@ -838,8 +883,17 @@ struct Builder {
         result.entry=entry;
         result.result=variable(function);
         const auto &source=origin(function);
-        const bool method=function.object!=0;
-        require(method || !source.object);
+        const bool method=function.object || source.object;
+        U32 abstract_object=0;
+        if (method && !function.object) {
+            // GCC may put DW_AT_object_pointer on the abstract instance
+            // and declaration only. Require both and a concrete reference
+            // to the exact artificial parameter before consuming a slot.
+            const auto &abstract=unit.get(function.origin);
+            require(function.abstract_ref && !abstract.abstract_ref && !abstract.declaration &&
+                    abstract.origin==source.offset && abstract.object && source.declaration);
+            abstract_object=abstract.object;
+        }
         std::array<U32,16> origins{};
         auto arguments=[&](const Die &owner) {
             unit.children(owner,[&](const Die &child) {
@@ -854,7 +908,11 @@ struct Builder {
                 const bool object=method && result.parameters.empty();
                 require((child.artificial || origin(child).artificial)==object);
                 if (object) {
-                    require(child.offset==function.object && arg.name=="this");
+                    require(arg.name=="this");
+                    if (abstract_object)
+                        require(child.abstract_ref && child.origin==abstract_object &&
+                                unit.name(origin(child))=="this");
+                    else require(child.offset==function.object);
                     const auto known=std::find_if(records.begin(),records.end(),[&](const auto &r){
                         return r.bytes && arg.type==r.name+"*";
                     });

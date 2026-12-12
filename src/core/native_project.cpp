@@ -41,15 +41,15 @@ std::optional<U32> number(View s) {
     if (r.ec!=std::errc{} || r.ptr!=end) return {};
     return n;
 }
-unsigned width(View type,bool parameter=false) {
-    if (parameter && type.ends_with('&') && type!="void&" && identifier(type.substr(0,type.size()-1))) return 64;
+unsigned width(View type,bool parameter=false,bool (*valid)(View)=identifier) {
+    if (parameter && type.ends_with('&') && type!="void&" && valid(type.substr(0,type.size()-1))) return 64;
     if (type.ends_with('*')) {
         unsigned depth=0;
         do {
             if (++depth>8) return 0;
             type.remove_suffix(1);
         } while (type.ends_with('*'));
-        return identifier(type) ? 64 : 0;
+        return valid(type) ? 64 : 0;
     }
     if (type=="u8" || type=="i8" || type=="bool") return 8;
     if (type=="u16" || type=="i16") return 16;
@@ -88,25 +88,29 @@ std::unique_ptr<Project> Project::automatic(const Image &image,U32 entry) {
     if (!image.debug) image.debug=std::make_unique<DebugTypes>(image);
     auto info=image.debug->lookup(image,entry);
     const char *origin="DWARF ";
+    // Qualified names are permitted only for a matched local PDB.
+    // Text project declarations keep their original identifier grammar.
+    auto valid=identifier;
     if (!info && !image.symbols && image.input_path) {
         if (!image.pdb) image.pdb=std::make_unique<PdbTypes>(image,*image.input_path);
         info=image.pdb->lookup(image,entry);
         origin="PDB ";
+        valid=PdbTypes::valid_name;
     }
-    if (!info || info->entry!=entry || !identifier(info->result.name) ||
-        (!width(info->result.type) && info->result.type!="void") || info->parameters.size()>64) return {};
+    if (!info || info->entry!=entry || !valid(info->result.name) ||
+        (!width(info->result.type,false,valid) && info->result.type!="void") || info->parameters.size()>64) return {};
     auto result=std::make_unique<Project>();
     auto &item=result->items[entry];
     item.label=info->result.name;
-    item.result={info->result.type,item.label,width(info->result.type)};
+    item.result={info->result.type,item.label,width(info->result.type,false,valid)};
     item.declaration=item.result.type+" "+item.label+"(";
     for (const auto &v:info->parameters) {
-        if (!identifier(v.name) || !width(v.type,true) ||
+        if (!identifier(v.name) || !width(v.type,true,valid) ||
             std::any_of(item.parameters.begin(),item.parameters.end(),[&](const auto &p){return p.name==v.name;}))
             return {};
         if (!item.parameters.empty()) item.declaration+=", ";
         item.declaration+=v.type+" "+v.name;
-        item.parameters.push_back({v.type,v.name,width(v.type,true)});
+        item.parameters.push_back({v.type,v.name,width(v.type,true,valid)});
     }
     item.declaration+=")";
     result->source=origin+item.declaration;
@@ -114,14 +118,14 @@ std::unique_ptr<Project> Project::automatic(const Image &image,U32 entry) {
         const auto &v=field.field;
         // Debug metadata may describe the storage of a named union without
         // telling us which alternative is active. Preserve the access size.
-        auto bits=width(v.type);
+        auto bits=width(v.type,false,valid);
         if (field.array_count && v.type=="char") bits=8;
         if (field.array_count && v.type=="wchar_t") bits=16; // CodeView, Windows
         if (!bits && v.type.starts_with("bits")) {
             bits=number(View(v.type).substr(4)).value_or(0);
             if (bits%8 || bits>8u*1024*1024) return {};
         }
-        if (!identifier(field.record) || !member_path(v.name) || !bits) return {};
+        if (!valid(field.record) || !member_path(v.name) || !bits) return {};
         // Keep an entire fixed array in one interval. Never allocate one
         // layout node per element, even for multi-megabyte inline tables.
         Variable member{v.type,v.name,bits,field.array_count};

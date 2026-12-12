@@ -7,7 +7,7 @@ import subprocess
 import sys
 import tempfile
 
-from test_native_elf import image as elf
+from test_native_elf import image as elf, linked
 from test_native_macho import image as macho
 from test_native_query import program
 
@@ -186,6 +186,55 @@ def check(exe, root):
             struct.pack_into("<Q", data, table+24+16, len(caller))
         path.write_bytes(data)
         assert session(["fields 1000"]) == [expected]
+
+    # The first iteration jumps straight to the loop test. A fall-through
+    # or second entry must carry exactly the same pointer and load origin.
+    def joined(prefix="48 89 ce", alternate=None, step=""):
+        block=bytes.fromhex("8b 46 18 " + step + " 41 ff c8")
+        if alternate is None:
+            gate=bytes((0xeb,len(block)))
+        else:
+            other=bytes.fromhex(alternate)
+            gate=bytes.fromhex("45 85 c9 74")+bytes((len(block)+len(other),))+other
+        return bytes.fromhex(prefix)+gate+block+bytes.fromhex("45 85 c0 75")+struct.pack("b",-len(block)-5)+b"\xc3"
+
+    valid=[
+        joined(), joined(alternate="48 89 ce"), joined(step="45 85 c9 74 f8"),  # two back edges
+        joined(step="45 85 c9 74 04 48 89 d6 c3"),  # write only on an early-return path
+        joined("48 89 4c 24 08 48 8b 74 24 08"),   # unchanged spill
+    ]
+    invalid=[
+        joined(alternate="48 89 d6"), joined(alternate="48 8d 71 08"),  # other argument or bias
+        joined(step="40 b6 01"), joined(step="48 0f 45 f2"),  # SIL, conditional write
+        joined(step="f3 a4"), joined(step="ff d0"),           # implicit overwrite, unknown call
+        joined(step="45 85 c9 74 03 48 89 d6"),               # clobber on just one returning path
+        joined("48 89 4c 24 08 89 54 24 0c 48 8b 74 24 08"),   # overlapping spill
+    ]
+    root_load="48 8b 71 08"
+    nested=[joined(root_load),joined(root_load,root_load)]
+    data,starts=program(valid+invalid+nested)
+    path.write_bytes(data)
+    rows=session([f"fields {ip:x}" for ip in starts])
+    for ip,row,fn in zip(starts,rows,valid):
+        assert row==[(ip+fn.index(b"\x8b\x46\x18"),"arg1+0x18 read32")],row
+    assert not any(rows[len(valid):-2]),rows
+    assert rows[-2]==[(starts[-2],"arg1+0x8 read64 ptr"),(starts[-2]+6,"*(arg1+0x8)+0x18 read32")]
+    assert rows[-1]==[(starts[-1],"arg1+0x8 read64")]
+
+    # A real PLT relocation identifies the call. An unrecognized jump
+    # stub at the same address cannot establish the ABI on its own.
+    for known in (True,False):
+        data=linked()
+        struct.pack_into("<Q",data,24,0)
+        caller=bytes.fromhex("53 48 89 fb 89 f0 eb 08 8b 7b 18 e8 40000000 85 c0 75 f4 5b c3")
+        data[0x200:0x200+len(caller)]=caller
+        for table in (0x400,0x500):
+            struct.pack_into("<Q",data,table+24+16,len(caller))
+        if not known:
+            struct.pack_into("<Q",data,0x4a0,0x30e8)
+        path.write_bytes(data)
+        rows=session(["fields 1000"])
+        assert rows==([[(0x1008,"arg1+0x18 read32")]] if known else [[]]),rows
 
     # The same instruction visits quantity on one iteration and state on
     # the next. A byte step alone cannot justify naming every read quantity.

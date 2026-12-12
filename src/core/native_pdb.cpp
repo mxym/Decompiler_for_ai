@@ -184,9 +184,9 @@ struct Procedure {
     std::string name;
     bool optimized;
 
-    std::vector<std::string> parameters(const std::vector<U32> &types) const {
+    std::vector<std::string> parameters(const std::vector<U32> &types,bool member) const {
         std::vector<std::string> locals,homes(types.size());
-        if (types.empty()) return {};
+        if (types.empty() && !member) return {};
         std::size_t frame=0;
         unsigned budget=8192;
         for (auto p=begin;p<end && budget--;) {
@@ -195,6 +195,7 @@ struct Procedure {
             // Do not use parameters from a nested block or inline site.
             if (kind==0x1103 || kind==0x114d || kind==0x115d) break;
             if (kind==0x113e && n>=12 && (stream.u16(p+8)&1)) { // S_LOCAL, IsParameter
+                check(!types.empty());
                 if (locals.size()>=types.size() || stream.u32(p+4)!=types[locals.size()]) return {};
                 const auto rec=stream.copy(p,n);
                 const auto param=string_at(rec,10);
@@ -205,6 +206,8 @@ struct Procedure {
             } else if (!optimized && kind==0x1111 && n>=16 && stream.u16(p+12)==335) { // S_REGREL32, RSP
                 // Unoptimized MSVC uses the Win64 home/stack slots.
                 const auto offset=stream.u32(p+4);
+                if (types.empty() && offset>frame && offset-frame==8)
+                    check(string_at(stream.copy(p,n),14)!="this");
                 if (offset>frame && (offset-frame)%8==0 && (offset-frame)/8<=types.size()) {
                     const auto i=(offset-frame)/8-1;
                     const auto rec=stream.copy(p,n);
@@ -286,7 +289,7 @@ struct Modules {
                 if (symbols.u16(p+36)==section && symbols.u32(p+32)==offset && symbols.u32(p+16)) {
                     const auto record=symbols.copy(p,n);
                     const auto name=string_at(record,39);
-                    check(identifier(name));
+                    check(PdbTypes::valid_name(name));
                     return {symbols,p+n,finish,symbols.u32(p+28),std::string(name),(record[38]&0x80)!=0};
                 }
                 p=finish+4;
@@ -297,8 +300,10 @@ struct Modules {
 };
 
 enum Leaf : unsigned {
-    Modifier=0x1001,Pointer=0x1002,ProcedureType=0x1008,Arguments=0x1201,FieldList=0x1203,BitField=0x1205,
-    BaseClass=0x1400,Index=0x1404,VFuncTab=0x1409,Array=0x1503,Class=0x1504,Structure=0x1505,Union=0x1506,Alias=0x150a,
+    Modifier=0x1001,Pointer=0x1002,ProcedureType=0x1008,MemberFunction=0x1009,
+    Arguments=0x1201,FieldList=0x1203,BitField=0x1205,
+    BaseClass=0x1400,Index=0x1404,VFuncTab=0x1409,Array=0x1503,Class=0x1504,Structure=0x1505,Union=0x1506,
+    Enumeration=0x1507,Alias=0x150a,
     Member=0x150d,StaticMember=0x150e,Method=0x150f,NestedType=0x1510,OneMethod=0x1511,NestedTypeEx=0x1512
 };
 U32 numeric(Bytes bytes,std::size_t &p) {
@@ -494,6 +499,16 @@ Type resolve(const Types &types,U32 id,Use use=Use::Result) {
         const auto kind=word(rec,2);
         if (kind==Modifier || kind==Alias) {
             id=dword(rec,4); // qualifiers do not change layout
+        } else if (kind==Enumeration) {
+            // LF_ENUM carries the integer underlying type separately from
+            // the named values. Only use that type for a complete record.
+            if (reference || (word(rec,6)&0x80)) return {};
+            id=dword(rec,8);
+            if (!primitive(id).size || id==0x30) return {};
+            string_at(rec,16);
+            const auto list=dword(rec,12);
+            if (word(rec,4) && !list) return {};
+            if (list && types.data.u16(types.seek(list)+2)!=FieldList) return {};
         } else if (array_bytes) {
             return {}; // no pointers, arrays of records, or nested dimensions
         } else if (kind==Array && use==Use::Field && !pointers) {
@@ -524,7 +539,7 @@ Type resolve(const Types &types,U32 id,Use use=Use::Result) {
             const auto info=tag(rec);
             static constexpr View reserved[]{"fn","char","wchar_t","void","bool","u8","i8","u16","i16",
                                              "u32","i32","u64","i64","bits8","bits16","bits32","bits64"};
-            if (!identifier(info.name) ||
+            if (!PdbTypes::valid_name(info.name) ||
                 std::find(std::begin(reserved),std::end(reserved),info.name)!=std::end(reserved)) return {};
             if (reference) return {info.name+"&",8,id};
             return {info.name+std::string(pointers,'*'),8,pointers==1 ? id : 0u};
@@ -655,20 +670,45 @@ struct Reader {
     }
     Function read(const Procedure &proc,U32 entry) {
         const auto signature=types.record(proc.type);
-        check(signature.size()>=16 && word(signature,2)==ProcedureType && signature[8]==0);
-        const auto count=word(signature,10);
-        const auto args=types.record(dword(signature,12));
-        check(count<=64 && word(args,2)==Arguments && dword(args,4)==count);
+        const bool member=word(signature,2)==MemberFunction;
+        check(member || word(signature,2)==ProcedureType);
+        const unsigned cc=member ? 16 : 8;
+        check(signature.size()>=(member ? 28u : 16u) && signature[cc]==0);
         std::vector<U32> ids;
+        if (member) {
+            // LF_MFUNCTION omits this from its argument list. Require
+            // the class, procedure name, pointer type and local symbol
+            // to agree before assigning the first Win64 argument slot.
+            check(!signature[cc+1] && !dword(signature,24));
+            const auto owner=dword(signature,8),self=dword(signature,12);
+            const auto info=tag(types.record(owner));
+            check(info.kind!=Union && PdbTypes::valid_name(info.name));
+            const View name=proc.name;
+            check(name.starts_with(info.name+"::"));
+            const auto method=name.substr(info.name.size()+2);
+            const auto sep=info.name.rfind("::");
+            const auto owner_name=View(info.name).substr(sep==View::npos ? 0 : sep+2);
+            check(identifier(method) && method!=owner_name);
+            if (self) {
+                const auto object=resolve(types,self,Use::Parameter);
+                check(object.record==owner && object.name==info.name+"*");
+                ids.push_back(self);
+            }
+        }
+        const bool instance=!ids.empty();
+        const auto count=word(signature,cc+2);
+        const auto args=types.record(dword(signature,cc+4));
+        check(count+ids.size()<=64 && word(args,2)==Arguments && dword(args,4)==count);
         for (unsigned i=0;i<count;++i) ids.push_back(dword(args,8+4*i));
-        const auto names=proc.parameters(ids);
-        check(names.size()==count);
+        const auto names=proc.parameters(ids,member);
+        check(names.size()==ids.size());
         const auto result=resolve(types,dword(signature,4));
         check(result.size || result.name=="void");
         function.entry=entry;
         function.result={result.name,proc.name};
         include(result,0);
-        for (unsigned i=0;i<count;++i) {
+        for (unsigned i=0;i<ids.size();++i) {
+            if (member) check((names[i]=="this")==(instance && !i));
             auto type=resolve(types,ids[i],Use::Parameter);
             check(type.size!=0);
             function.parameters.push_back({type.name,names[i]});
@@ -679,6 +719,16 @@ struct Reader {
     }
 };
 } // namespace
+
+bool PdbTypes::valid_name(std::string_view name) {
+    if (name.size()>256) return false;
+    for (;;) {
+        const auto sep=name.find("::");
+        if (!identifier(name.substr(0,sep))) return false;
+        if (sep==name.npos) return true;
+        name.remove_prefix(sep+2);
+    }
+}
 
 struct PdbTypes::State {
     Msf msf;

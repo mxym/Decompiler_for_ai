@@ -23,6 +23,13 @@ public:
     void bind(const Image &image,std::uint32_t entry,FunctionCode &code,const FieldCall *via=nullptr) const;
     void name_values(std::uint32_t entry,const FunctionCode &code,std::span<NativeLine> fields,std::string *leaf) const;
     bool typed(std::uint32_t entry) const;
+    struct Parameter { std::string_view name; unsigned bits; bool reference; };
+    Parameter parameter(std::uint32_t entry,unsigned index) const {
+        const auto *item=find(entry);
+        if (!item || index>=item->parameters.size()) return {};
+        const auto &p=item->parameters[index];
+        return {p.name,p.bits,p.reference()};
+    }
     unsigned return_width(std::uint32_t entry) const {
         const auto *item=find(entry);
         return item ? item->result.bits : 0;

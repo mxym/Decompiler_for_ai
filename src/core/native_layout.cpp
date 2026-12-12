@@ -46,7 +46,7 @@ struct Pointer {
     bool operator==(const Pointer &) const =default;
 };
 using State=std::array<Pointer,16>;
-struct Edge { State state{}; unsigned arrivals=0,expected=0; };
+struct Edge { State state{}; unsigned arrivals=0,expected=0,changed=0; };
 
 std::string displacement(std::int64_t value) {
     return (value<0 ? "-0x" : "+0x")+hex_rva(value<0 ? std::uint64_t(0)-value : value);
@@ -119,6 +119,121 @@ std::vector<Iter> forward_order(const Image &image,FunctionCode &code,U32 start,
     }
     if (order.size()!=code.ops.size()) return {};
     return order;
+}
+
+// At the first unresolved back edge all transfers from the earlier
+// prefix are known. Keep a pointer at each later join only if every
+// path starts with the same origin and leaves the register untouched.
+State stable_inputs(const Image &image,const FunctionCode &code,U32 head,const State *entry,
+                    std::map<U32,Edge> &forward,std::span<const Path> paths) {
+    if (!code.back_edge || code.ops.size()>8192 || !code.partial.empty() ||
+        !code.jumps.empty() || !code.switches.empty()) return {};
+    const auto first=code.ops.find(head);
+    for (auto it=code.ops.begin();it!=first;++it)
+        if (it->second.ins.meta.category==ZYDIS_CATEGORY_CALL && it->second.destination) return {};
+    State seed{};
+    unsigned active=0;
+    auto propose=[&](const State &s) {
+        for (unsigned n=0;n<s.size();++n) if (!seed[n].path && s[n].path && n!=slot(ZYDIS_REGISTER_RSP)) {
+            const auto &path=paths[s[n].path];
+            if ((!path.root && path.parent==Missing) || !path.addressable()) continue;
+            seed[n]=s[n];
+            active|=1u<<n;
+        }
+    };
+    if (entry) propose(*entry);
+    for (const auto &[ip,e]:forward) if (e.arrivals) propose(e.state);
+    if (!active) return {};
+    // Pointer equality includes the load site and the byte offset. Two
+    // independent loads through the same field need not contain one value.
+    auto changed=[&](const State &s) {
+        unsigned bits=1u<<16; // reachable, including paths with no writes
+        for (unsigned n=0;n<s.size();++n) if (seed[n].path && seed[n]!=s[n]) bits|=1u<<n;
+        return bits;
+    };
+    for (auto &[ip,e]:forward) if (e.arrivals) e.changed=changed(e.state);
+
+    // Keep one mask per basic block. Decode hidden writes only if needed.
+    struct Block { Edge *start=nullptr,*jump=nullptr; unsigned kill=0; bool falls=false; };
+    std::vector<Block> blocks;
+    blocks.reserve(std::min(code.ops.size(),forward.size()*2+1));
+    std::map<U32,unsigned> calls;
+    auto target=forward.begin();
+    unsigned probes=64;
+    for (auto it=first;it!=code.ops.end();++it) {
+        const auto &[ip,op]=*it;
+        const auto kind=op.ins.meta.category;
+        switch (kind) {
+        case ZYDIS_CATEGORY_SYSCALL: case ZYDIS_CATEGORY_SYSRET: case ZYDIS_CATEGORY_INTERRUPT:
+        case ZYDIS_CATEGORY_SYSTEM: case ZYDIS_CATEGORY_UINTR: case ZYDIS_CATEGORY_VTX:
+        case ZYDIS_CATEGORY_SGX: return {};
+        default: break;
+        }
+        if (target!=forward.end() && target->first==ip) {
+            blocks.push_back({&target->second});
+            ++target;
+        } else if (blocks.empty() || !blocks.back().falls || blocks.back().jump) blocks.emplace_back();
+        auto &block=blocks.back();
+        block.falls=falls(image,op);
+        if (block.falls && (std::next(it)==code.ops.end() ||
+            std::uint64_t(ip)+op.ins.length!=std::next(it)->first)) return {};
+        if (kind==ZYDIS_CATEGORY_CALL) {
+            if (op.destination) return {};
+            if (!op.direct || op.ins.operand_width!=64 || op.ins.meta.branch_type!=ZYDIS_BRANCH_TYPE_NEAR ||
+                op.ins.mnemonic!=ZYDIS_MNEMONIC_CALL) block.kill=active;
+            else {
+                auto [callee,fresh]=calls.try_emplace(*op.direct);
+                if (fresh) callee->second=preserved_call_registers(image,ip,op,active,probes);
+                block.kill|=active&~callee->second;
+            }
+            continue;
+        }
+        if (kind==ZYDIS_CATEGORY_COND_BR || kind==ZYDIS_CATEGORY_UNCOND_BR) {
+            if (!op.direct) return {};
+            if (op.destination) {
+                auto dst=forward.find(*op.direct);
+                if (dst==forward.end()) return {};
+                block.jump=&dst->second;
+            }
+        }
+        ZydisDecodedInstruction full;
+        ZydisDecodedOperand args[ZYDIS_MAX_OPERAND_COUNT];
+        const auto *operands=op.ops;
+        if (op.ins.operand_count!=op.ins.operand_count_visible) {
+            const auto bytes=image.at(ip,true);
+            if (bytes.empty() || !ZYAN_SUCCESS(ZydisDecoderDecodeFull(&intel_decoder().decoder,bytes.data(),
+                bytes.size(),&full,args)) || full.length!=op.ins.length || full.operand_count!=op.ins.operand_count) return {};
+            operands=args;
+        }
+        for (unsigned j=0;j<op.ins.operand_count;++j) {
+            const auto &v=operands[j];
+            if (v.type==ZYDIS_OPERAND_TYPE_REGISTER && (v.actions&ZYDIS_OPERAND_ACTION_MASK_WRITE))
+                block.kill|=active&(1u<<slot(v.reg.value));
+        }
+    }
+    if (target!=forward.end()) return {};
+    // Merge changes along taken and fall-through edges to a fixed point.
+    // On a budget overrun the original single-loop analysis still runs.
+    const unsigned initial=entry ? changed(*entry) : 0;
+    for (unsigned pass=0;pass<16;++pass) {
+        bool again=false;
+        unsigned bits=initial;
+        for (const auto &block:blocks) {
+            if (block.start) {
+                block.start->changed|=bits;
+                bits=block.start->changed;
+            }
+            if (!bits) continue;
+            bits|=block.kill;
+            if (block.jump && (bits&~block.jump->changed)) {
+                block.jump->changed|=bits;
+                again=true;
+            }
+            if (!block.falls) bits=0;
+        }
+        if (!again) return seed;
+    }
+    return {};
 }
 } // namespace
 
@@ -218,6 +333,7 @@ void Project::bind(const Image &image,U32 entry,FunctionCode &code,const FieldCa
     std::map<Slot,Pointer> saved;
     bool frame=false;
     unsigned call_budget=64;
+    std::optional<State> fixed;
     auto cursor=code.ops.begin();
     for (std::size_t n=0;n<code.ops.size();++n) {
         auto &[ip,op]=*(order.empty() ? cursor++ : order[n]);
@@ -252,11 +368,16 @@ void Project::bind(const Image &image,U32 entry,FunctionCode &code,const FieldCa
             saved.clear();
             frame=false;
             if (edge.arrivals!=edge.expected) {
+                if (!fixed && order.empty() && code.ops.begin()->first==entry)
+                    fixed.emplace(stable_inputs(image,code,ip,next==ip ? &state : nullptr,forward,paths));
                 unsigned candidates=0;
                 if (next==ip && !edge.arrivals)
                     for (unsigned i=0;i<state.size();++i) if (state[i].path) candidates|=1u<<i;
                 const auto live=candidates ? invariant_registers(image,code,ip,edge.expected,candidates) : 0;
-                for (unsigned i=0;i<state.size();++i) if (!(live&(1u<<i))) state[i]={};
+                for (unsigned i=0;i<state.size();++i) if (!(live&(1u<<i))) {
+                    const bool intact=fixed && edge.changed && !(edge.changed&(1u<<i));
+                    state[i]=intact ? (*fixed)[i] : Pointer{};
+                }
             } else if (next==ip) merge(state,edge.state);
             else state=edge.state;
             forward.erase(found);
@@ -421,6 +542,18 @@ void Project::bind(const Image &image,U32 entry,FunctionCode &code,const FieldCa
             }
         }
         if (m==ZYDIS_MNEMONIC_CALL) {
+            // Save only intact entry arguments, never a derived address or
+            // a sampled field. The call renderer checks the slot width.
+            if (!via && fn && op.direct && !op.destination && code.known_calls.size()<64) {
+                for (unsigned i=0;i<inputs.size();++i) {
+                    const auto arg=state[slot(inputs[i])];
+                    if (!arg.path || arg.path>inputs.size() || arg.offset || arg.load ||
+                        !paths[arg.path].root || !paths[arg.path].input_bits) continue;
+                    auto &site=code.known_calls[ip];
+                    site.caller=entry;
+                    site.forwarded[i]=static_cast<std::uint8_t>(arg.path);
+                }
+            }
             saved.clear();
             for (unsigned i=0;i<state.size();++i) {
                 auto reg=static_cast<Reg>(ZYDIS_REGISTER_RAX+i);

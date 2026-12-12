@@ -73,6 +73,13 @@ struct FunctionCode {
     bool field_limit=false;
     bool types_checked = false;
     std::map<std::uint32_t, SwitchTable> switches;
+    struct KnownCall {
+        std::string name;
+        unsigned omit=0,count=0,wide=0;
+        std::uint32_t caller=0;
+        std::array<std::uint8_t,6> forwarded{};
+    };
+    std::map<std::uint32_t,KnownCall> known_calls;
     TransferNotes transfers;
     JumpEdges jumps;
     std::string partial;
@@ -108,13 +115,16 @@ struct FloatResult { unsigned bits=0; bool file_constants=false; };
 std::optional<std::string> float_leaf(const Image &image, const FunctionCode &code, std::uint32_t entry,
                                       FloatResult &result);
 // Rows refer to decoded instructions owned by this function's arena.
-enum class BodyRowKind : std::uint8_t { Text, Statement, Assembly, ShortAssembly, Update, PointerLoad, Copy, Stack, Condition, LoadedCondition, Select, SwitchPage };
+enum class BodyRowKind : std::uint8_t { Text, Statement, CallSetup, Assembly, ShortAssembly, Update, PointerLoad, Copy, Stack, Condition, LoadedCondition, Select, SwitchPage };
+enum class RegionForm : std::uint8_t { None, If, Latch };
 struct BodyRow {
     std::uint32_t rva;
     BodyRowKind kind;
     std::uint8_t count = 1;
     std::uint16_t compact_count = 1;
-    bool compact = false, indented = false;
+    bool compact = false;
+    std::uint8_t indented = 0;
+    RegionForm region = RegionForm::None;
     std::uint32_t first_case = 0;
     const FunctionOp *op;
     std::string text;
@@ -129,6 +139,7 @@ struct FunctionBody {
     std::optional<bool> prefer_assembly;
 };
 void compact_frame(const Image &image,const FunctionCode &code,FunctionBody &body);
+void structure_regions(const Image &image,const FunctionCode &code,FunctionBody &body);
 
 // One entry in the per-session cache, bounded by the discovery instruction budget.
 struct RecentFunction {

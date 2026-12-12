@@ -1,5 +1,6 @@
 #include "native_function.hpp"
 #include "native_call.hpp"
+#include "native_callsite.hpp"
 #include "native_decode.hpp"
 #include "native_noreturn.hpp"
 #include "native_use.hpp"
@@ -1326,7 +1327,8 @@ bool loaded_condition(const Image &image,const FunctionCode &code,const BodyRow 
     return dead_after_branch(image,code,branch->first,reg);
 }
 
-FunctionBody plan_body(const Image &image,FunctionCode &code,std::optional<std::uint32_t> continuation = {}) {
+FunctionBody plan_body(const Image &image,FunctionCode &code,std::uint32_t entry,
+                       std::optional<std::uint32_t> continuation = {}) {
     analyze_flags(image,code);
     shape_branches(code);
     FunctionBody body;
@@ -1447,7 +1449,9 @@ FunctionBody plan_body(const Image &image,FunctionCode &code,std::optional<std::
         if (!terminal(op) && gap && !(next==code.ops.end() && continuation==after))
             literal(it->first, "/* falls through to +0x" + hex_rva(after) + " */");
     }
-    structure_alternatives(image,code,body);
+    // A cold fragment can sort before the actual function entry.
+    if (code.ops.begin()->first>=entry) structure_regions(image,code,body);
+    fold_call_sites(image,code,body,entry);
     index_compact_rows(code, body);
     if (!meaningful && body.compact_rows.empty())
         body.prefer_assembly = true;
@@ -1496,16 +1500,18 @@ std::string render_condition(const Image &image, const FunctionCode &code, const
         if (m!=ZYDIS_MNEMONIC_MOV)
             input=std::string(m==ZYDIS_MNEMONIC_MOVZX ? "u" : "i")+std::to_string(bits)+"("+input+")";
     }
-    std::string result = op.loop_latch ? "} while (" : "if (";
+    const bool latch=op.loop_latch || row.region==RegionForm::Latch;
+    const bool guard=op.guard || row.region==RegionForm::If;
+    std::string result = latch ? "} while (" : "if (";
     for (unsigned i = 0; i < op.comparisons; ++i) {
         const auto cmp = it++;
         const auto branch = (it++)->second.ins.mnemonic;
         if (i)
-            result += op.guard ? " && " : " || ";
-        result += predicate(image, cmp, op.guard ? opposite(branch) : branch, compact,0,
+            result += guard ? " && " : " || ";
+        result += predicate(image, cmp, guard ? opposite(branch) : branch, compact,0,
                             !i && !input.empty() ? &input : nullptr);
     }
-    if (op.loop_latch)
+    if (latch)
         return result + (compact ? ")" : ");");
     result += ") ";
     if (op.inline_guard) {
@@ -1513,7 +1519,7 @@ std::string render_condition(const Image &image, const FunctionCode &code, const
         append_transfer(code.transfers,it->first,result);
         return result;
     }
-    return result + (op.guard ? "{" : transfer(op, compact));
+    return result + (guard ? "{" : transfer(op, compact));
 }
 
 std::string render_select(const Image &image,const FunctionCode &code,const BodyRow &row,bool compact) {
@@ -1600,6 +1606,8 @@ const std::string &render_row(const Image &image, const FunctionCode &code, Body
                 rhs = value(image, ip, op, op.ops[1], compact ? dst.size : 0, rhs);
             const auto lhs_width = compact && !pointer && src.type == ZYDIS_OPERAND_TYPE_REGISTER ? src.size : 0;
             row.text = value(image, ip, op, dst, lhs_width) + (compact ? "=" : " = ") + rhs + (compact ? "" : ";");
+        } else if (row.kind==BodyRowKind::CallSetup) {
+            row.text=render_call_site(image,code,row,compact,statement);
         } else if (row.kind == BodyRowKind::Update) {
             const auto &move = code.ops.find(row.rva)->second;
             const auto &op = *row.op;
@@ -1694,7 +1702,7 @@ NativeAnswer body_page(const Image &image, const FunctionCode &code, FunctionBod
         if (i != first)
             line.text += '\n';
         if (row.indented)
-            line.text += "  ";
+            line.text.append(2u*row.indented,' ');
         const auto &text = render_row(image, code, row, mode == NativeMode::Explain);
         if (mode == NativeMode::Decompile && row.kind == BodyRowKind::Assembly)
             line.text.append("asm { ").append(text).append(" }");
@@ -1764,7 +1772,7 @@ NativeAnswer LargeBodyPages::page(const Image &image, FlowRange range, Offsets &
                     if (auto op=code.ops.find(*it);op!=code.ops.end())
                         op->second.incoming=std::max(op->second.incoming,incoming[it-labels.begin()]);
             const auto next=(n+1)*width;
-            window.body.emplace(plan_body(image,code,next<ops.size() ? std::optional{ops[next].ip} : std::nullopt));
+            window.body.emplace(plan_body(image,code,range.start,next<ops.size() ? std::optional{ops[next].ip} : std::nullopt));
         }
         auto &window=cached->function;
         auto &body=*window.body;
@@ -2141,7 +2149,7 @@ NativeAnswer explain_function(const Image &image, std::uint32_t start, std::opti
     std::optional<FunctionBody> local_body;
     auto &body = recent ? recent->body : local_body;
     if (!body) {
-        body.emplace(plan_body(image,code));
+        body.emplace(plan_body(image,code,start));
         if (!code.fragment && !code.overlap && code.partial.empty() && code.ops.begin()->first==start)
             compact_frame(image,code,*body);
     }

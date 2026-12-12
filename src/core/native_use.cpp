@@ -37,16 +37,17 @@ bool replaces(ZydisMnemonic m) {
 }
 
 enum class Effect { Continue, Dead, Unproved };
-Effect access(const Image &image,std::uint32_t ip,const FunctionOp &op,Reg target) {
+Effect access(const Image &image,std::uint32_t ip,const FunctionOp &op,Reg target,bool scalar_result) {
     const auto &ins=op.ins;
     const auto m=ins.mnemonic;
     if (op.no_return) return Effect::Unproved;
     if (m==ZYDIS_MNEMONIC_NOP) return Effect::Continue;
     if (m==ZYDIS_MNEMONIC_RET && !ins.operand_count_visible && ins.operand_width==64 &&
         ins.meta.branch_type==ZYDIS_BRANCH_TYPE_NEAR) {
-        // At an ordinary ABI return, keep both potential integer result
-        // registers as well as those that must survive the function.
-        return target==ZYDIS_REGISTER_RAX || target==ZYDIS_REGISTER_RDX || nonvolatile_gpr(target,image.sysv_abi())
+        // Preserve both potential result registers unless reliable debug
+        // information identifies an ordinary single-register result.
+        return target==ZYDIS_REGISTER_RAX || (!scalar_result && target==ZYDIS_REGISTER_RDX) ||
+               nonvolatile_gpr(target,image.sysv_abi())
             ? Effect::Unproved : Effect::Dead;
     }
     // Calls can observe private arguments even in otherwise volatile GPRs.
@@ -83,21 +84,27 @@ Effect access(const Image &image,std::uint32_t ip,const FunctionOp &op,Reg targe
 } // namespace
 
 bool dead_after_branch(const Image &image,const FunctionCode &code,std::uint32_t branch_rva,Reg reg) {
+    const auto it=code.ops.find(branch_rva);
+    return it!=code.ops.end() && it->second.ins.meta.category==ZYDIS_CATEGORY_COND_BR &&
+           dead_from(image,code,branch_rva,reg);
+}
+
+bool dead_from(const Image &image,const FunctionCode &code,std::uint32_t first,Reg reg,bool scalar_result) {
     const auto target=full(reg);
     if (target<ZYDIS_REGISTER_RAX || target>ZYDIS_REGISTER_R15 || target==ZYDIS_REGISTER_RSP ||
         code.fragment || code.overlap || !code.partial.empty()) return false;
     // A path stops at its first proven overwrite. Every queued address
     // thus has the same live input and needs to be followed only once.
-    std::array<std::uint32_t,16> work{branch_rva};
+    std::array<std::uint32_t,16> work{first};
     unsigned size=1,left=64;
     for (unsigned n=0;n<size;++n) {
         auto i=code.ops.find(work[n]);
-        if (i==code.ops.end() || (n==0 && i->second.ins.meta.category!=ZYDIS_CATEGORY_COND_BR)) return false;
+        if (i==code.ops.end()) return false;
         for (;;) {
             if (!left) return false;
             --left;
             const auto &[ip,op]=*i;
-            const auto effect=access(image,ip,op,target);
+            const auto effect=access(image,ip,op,target,scalar_result);
             if (effect==Effect::Unproved) return false;
             if (effect==Effect::Dead) break;
             const auto kind=op.ins.meta.category;
@@ -115,86 +122,5 @@ bool dead_after_branch(const Image &image,const FunctionCode &code,std::uint32_t
         }
     }
     return true;
-}
-
-// Use the existing predicate inversion for short, single-entry arms.
-// Keep the exit instruction when no common continuation can be proved.
-void structure_alternatives(const Image &image,FunctionCode &code,FunctionBody &body) {
-    if (!code.has_targets || code.fragment || code.overlap || !code.local_branches_known() ||
-        !code.jumps.empty() || !code.switches.empty()) return;
-    using Kind=BodyRowKind;
-    auto &rows=body.rows;
-    const auto end=code.ops.end();
-    auto label=[&](std::uint32_t ip) {
-        const auto it=std::lower_bound(rows.begin(),rows.end(),ip,
-            [](const BodyRow &r,std::uint32_t at){return r.rva<at;});
-        if (it==rows.end() || it->rva!=ip || it->kind!=Kind::Text || !it->text.starts_with('L') ||
-            (image.project && !image.project->label(ip).empty())) return rows.size();
-        return static_cast<std::size_t>(it-rows.begin());
-    };
-    auto straight=[&](auto first,auto last) {
-        if (first==end || last==end || first->first>=last->first) return false;
-        unsigned left=32;
-        for (auto it=first;it!=last;++it) {
-            const auto &[ip,op]=*it;
-            const auto kind=op.ins.meta.category;
-            if (!left-- || (it!=first && op.incoming) || op.no_return || op.guard_end || op.loop_head ||
-                kind==ZYDIS_CATEGORY_COND_BR || kind==ZYDIS_CATEGORY_UNCOND_BR ||
-                terminal_instruction(op.ins,image.pe.subsystem) ||
-                std::uint64_t(ip)+op.ins.length!=std::next(it)->first) return false;
-        }
-        return true;
-    };
-    bool merged=false;
-    for (std::size_t i=0;i<rows.size();++i) {
-        const auto &row=rows[i];
-        if ((row.kind!=Kind::Condition && row.kind!=Kind::LoadedCondition) || row.indented) continue;
-        const auto &op=*row.op;
-        if (!op.comparisons || op.guard || op.loop_latch || !op.destination || !op.direct ||
-            op.destination->incoming!=op.comparisons) continue;
-        // The row starts at the first CMP/TEST or at its folded load.
-        auto branch=code.ops.find(row.rva);
-        const auto distance=2u*op.comparisons-(row.kind==Kind::Condition ? 1u : 0u);
-        for (unsigned n=0;n<distance && branch!=end;++n) ++branch;
-        if (branch==end || &branch->second!=&op || *op.direct<=branch->first) continue;
-        const auto other=code.ops.find(*op.direct);
-        if (other==end) continue;
-        const auto bridge=std::prev(other),first=std::next(branch);
-        if (bridge->first<=first->first || first->second.incoming ||
-            std::uint64_t(branch->first)+op.ins.length!=first->first || bridge->second.incoming ||
-            bridge->second.folded || !straight(first,bridge)) continue;
-        const auto alt=label(other->first);
-        if (alt+1>=rows.size() || alt<=i+2 || alt-i>=default_native_limit || rows[alt+1].rva!=other->first ||
-            rows[alt-1].kind!=Kind::Statement || rows[alt-1].op!=&bridge->second) continue;
-
-        const auto &jump=bridge->second;
-        const bool transfer=jump.ins.mnemonic==ZYDIS_MNEMONIC_JMP && jump.direct && jump.destination;
-        if (!transfer && (jump.ins.mnemonic!=ZYDIS_MNEMONIC_RET || jump.ins.operand_count_visible ||
-                          jump.ins.meta.branch_type!=ZYDIS_BRANCH_TYPE_NEAR)) continue;
-        // A side entry in the second arm or a shared join still permits a
-        // guard around the first arm, with its original exit and target.
-        std::size_t close=alt;
-        if (transfer && *jump.direct>other->first && jump.destination->incoming==1 &&
-            !code.transfers.contains(bridge->first)) {
-            const auto join=label(*jump.direct);
-            if (join<rows.size() && join>alt+1 && join-i<=default_native_limit &&
-                straight(other,code.ops.find(*jump.direct))) close=join;
-        }
-        if (close!=alt) {
-            // The JMP keeps its own address as the else marker. Drop only
-            // the duplicate label at the first instruction of the other arm.
-            auto &marker=rows[alt-1];
-            marker.kind=Kind::Text;
-            marker.text="} else {";
-            marker.op=nullptr;
-            rows[alt].count=0;
-            merged=true;
-        }
-        branch->second.guard=true;
-        for (auto j=i+1;j<close;++j) rows[j].indented=close==alt || j!=alt-1;
-        rows[close].text="}";
-        i=close;
-    }
-    if (merged) std::erase_if(rows,[](const BodyRow &row){return !row.count;});
 }
 } // namespace dfa::native

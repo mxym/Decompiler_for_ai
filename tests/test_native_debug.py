@@ -67,6 +67,12 @@ def metadata(va, indexed=False, issue=None, coverage=None):
     code(11, 0x0f, 0)                                       # void pointer
     code(12, 0x15, 0, 0x49, 19)                             # subroutine type
     code(13, 0x17, 1, 3, spelling, 0x0b, 11)                # union
+    enumeration = issue and issue.startswith("enum_")
+    if enumeration:
+        underlying = [] if issue == "enum_missing" else [0x49, 19]
+        encoding = [] if issue == "enum_clang" else [0x3e, 11]
+        code(14, 4, 0, 3, spelling, 0x0b, 11, *underlying, *encoding, 0x3c, 12)
+        code(15, 0x16, 0, 0x49, 19)
     abbrev.append(0)
 
     info = bytearray(4)
@@ -77,7 +83,18 @@ def metadata(va, indexed=False, issue=None, coverage=None):
     info += attrs
     scalar = len(info)
     widths = {"bool": 1, "width": 4, "union_pair": 8}
-    info += bytes([2, widths.get(issue, 2), 2 if issue == "bool" else 7])
+    enc = {"bool": 2, "enum_signed": 5, "enum_float": 4}.get(issue, 7)
+    info += bytes([2, widths.get(issue, 2), enc])
+    if enumeration:
+        alias = len(info)
+        info += b"\x0f" + u32(scalar)
+        scalar = len(info)
+        info += b"\x0e" + name("TaxCode") + bytes([4 if issue == "enum_size" else 2])
+        if underlying:
+            info += u32(alias)
+        if encoding:
+            info += bytes([5 if issue in ("enum_signed", "enum_disagree") else 7])
+        info += bytes([issue == "enum_forward"])
     field_type = scalar
     if issue in ("union", "union_width", "union_pointer", "union_pair"):
         field_type = len(info)
@@ -322,8 +339,11 @@ def cast_record(kind, issue=None):
 
 def method(issue=None):
     # A C++ declaration, a concrete function plus an optional GCC abstract
-    # instance. The empty base at byte zero contributes no data members.
+    # instance. The base at byte zero can supply inherited fields.
     abbrev = bytearray()
+    inherited_object = bool(issue and issue.startswith("origin_"))
+    abstract = issue == "abstract" or inherited_object
+    object_attr = [0x64, 19] if inherited_object else []
 
     def code(n, tag, children, *attrs):
         abbrev.extend((n, tag, children, *attrs, 0, 0))
@@ -333,47 +353,76 @@ def method(issue=None):
     code(3, 2, 1, 3, 8, 0x0b, 11)                       # class
     code(4, 0x1c, 0, 0x49, 19, 0x38, 11, 0x4c, 11)       # inheritance
     code(5, 0x0d, 0, 3, 8, 0x49, 19, 0x38, 11)
-    code(6, 0x2e, 1, 3, 8, 0x49, 19, 0x3c, 25)           # declaration
+    code(6, 0x2e, 1, 3, 8, 0x49, 19, 0x3c, 25, *object_attr)
     code(7, 5, 0, 0x49, 19, 0x34, 12)
     code(8, 0x0f, 0, 0x49, 19)
     code(9, 0x42 if issue == "rvalue" else 0x10, 0, 0x49, 19)
-    code(10, 0x2e, 1, 0x31 if issue == "abstract" else 0x47, 19, 0x64, 19, 0x11, 1, 0x12, 6)
+    concrete_pointer = [] if inherited_object else [0x64, 19]
+    code(10, 0x2e, 1, 0x31 if abstract else 0x47, 19, *concrete_pointer, 0x11, 1, 0x12, 6)
     code(11, 5, 0, 3, 8, 0x49, 19, 0x34, 12, 2, 24)      # named argument and location
-    code(12, 0x2e, 1, 0x47, 19)                          # abstract instance
+    code(12, 0x2e, 1, 0x47, 19, *object_attr)            # abstract instance
     code(13, 5, 0, 3, 8, 0x49, 19, 0x34, 12)
-    code(14, 5, 0, 0x31, 19, 2, 24)
+    code(14, 5, 0, 0x47 if issue == "origin_spec_arg" else 0x31, 19, 2, 24)
+    code(15, 0x0d, 0, 3, 8, 0x49, 19, 0x38, 11, 0x34, 25)
+    code(16, 0x15, 0)
     abbrev.append(0)
     info = bytearray(struct.pack("<IHBBIB", 0, 5, 1, 8, 0, 1))
     integer = len(info)
     info += b"\x02\x04\x07"
     byte = len(info)
     info += b"\x02\x01\x08"
+    vptr = issue in ("vptr", "clang_vptr", "wrong_owner", "wrong_type", "wrong_offset")
+    if vptr:
+        target = len(info)
+        info += b"\x10\x08" + u32(target)
+        table = len(info)
+        info += b"\x08" + u32(byte if issue == "wrong_type" else target+1)
     marker = len(info)
-    info += b"\x03Marker\0\x01"
+    size = {"inherited": 12, "overlap": 12, "shadow": 4, "too_large": 16}.get(issue, 8 if vptr else 1)
+    info += b"\x03Marker\0" + bytes([size])
     if issue == "nonempty":
         info += b"\x05tag\0" + u32(byte) + b"\0"
+    elif issue in ("inherited", "shadow"):
+        info += b"\x05subtotal\0" + u32(integer) + bytes([8 if issue == "inherited" else 0])
+    elif issue == "overlap":
+        info += b"\x05tag\0" + u32(integer) + b"\x08"
+    elif vptr:
+        name = {"clang_vptr": b"_vptr$Marker", "wrong_owner": b"_vptr.Other"}.get(issue, b"_vptr.Marker")
+        info += b"\x0f" + name + b"\0" + u32(table) + bytes([issue == "wrong_offset"])
     info += b"\0"
     bill = len(info)
-    info += b"\x03Invoice\0\x0c\x04" + u32(marker) + bytes([0, issue == "virtual"])
-    info += b"\x05subtotal\0" + u32(integer) + b"\x08"
+    parent = u32(bill if issue == "cycle" else marker)
+    info += b"\x03Invoice\0\x0c\x04" + parent + bytes([issue == "nonzero", issue == "virtual"])
+    if issue == "multiple":
+        info += b"\x04" + parent + b"\0\0"
+    if issue != "inherited":
+        info += b"\x05subtotal\0" + u32(integer) + b"\x08"
     source = len(info)
     info += b"\x06compare\0" + u32(integer)
+    if inherited_object:
+        info += u32(len(info)+4+(6 if issue == "origin_wrong_decl" else 0))
     pointer = len(info)+14
     declared_rhs = pointer if issue == "signature" else pointer+5
     info += b"\x07" + u32(pointer) + b"\x01\x07" + u32(declared_rhs) + b"\0\0\0"
     assert len(info) == pointer
     info += b"\x08" + u32(bill) + b"\x09" + u32(bill)
-    if issue == "abstract":
+    if abstract:
         declaration, source = source, len(info)
         info += b"\x0c" + u32(declaration)
+        if inherited_object:
+            info += u32(len(info)+4+(11 if issue == "origin_wrong_abstract" else 0))
         first = len(info)
         info += b"\x0dthis\0" + u32(pointer) + b"\x01"
         second = len(info)
         info += b"\x0drhs\0" + u32(pointer+5) + b"\0\0"
     info += b"\x0a" + u32(source)
-    info += u32(len(info)+16+(issue == "bad_object")) + struct.pack("<QI", 0x401020, 7)
-    if issue == "abstract":
-        info += b"\x0e" + u32(first) + b"\x01\x55\x0e" + u32(second) + b"\x01\x54"
+    if not inherited_object:
+        info += u32(len(info)+16+(issue == "bad_object"))
+    info += struct.pack("<QI", 0x401020, 7)
+    if abstract:
+        if issue != "origin_omitted":
+            info += b"\x0e" + u32(first) + bytes([1, 0x54 if issue == "origin_abi" else 0x55])
+        info += b"\x0e" + u32(second) + b"\x01\x54"
     else:
         info += b"\x0bthis\0" + u32(pointer) + bytes([issue != "explicit", 1, 0x54 if issue == "abi" else 0x55])
         info += b"\x0brhs\0" + u32(pointer+5) + bytes([0, 1, 0x55 if issue == "reference_abi" else 0x54])
@@ -441,6 +490,12 @@ def check(exe, root):
     for issue, spelling in (("double", "Order**"), ("callback", "fn*")):
         answer = query(with_elf(metadata(va, issue=issue)))
         assert f"Order* order, {spelling} source, void* state" in answer["scope"], answer
+    for kind, integer in (("enum_clang", "u16"), ("enum_signed", "i16"), ("enum_unsigned", "u16")):
+        answer = query(with_elf(metadata(va, kind == "enum_clang", issue=kind)), "--fields=1020")
+        assert f"DWARF {integer} add_tax(Order* order)" in answer["scope"], answer
+        assert "order->line->tax +0x6 read16" in str(answer["lines"]), answer
+    for kind in ("enum_missing", "enum_size", "enum_disagree", "enum_float", "enum_forward"):
+        assert "DWARF" not in str(query(with_elf(metadata(va, issue=kind)))), kind
     for legacy in (False, True):
         data = array_record(legacy=legacy)
         answer = query(data)
@@ -468,11 +523,18 @@ def check(exe, root):
             answer = query(cast_record(kind, issue))
             assert "DWARF u16 add_tax(Order* order)" in answer["scope"], (kind, issue, answer)
             assert "->tax" not in str(answer) and "Detail" not in str(answer), (kind, issue, answer)
-    for case in (None, "abstract"):
+    for case in (None, "abstract", "origin_only", "nonempty", "inherited", "vptr", "clang_vptr"):
         answer = query(method(case))
         assert "DWARF u32 compare(Invoice* this, Invoice& rhs)" in answer["scope"], answer
         assert "this->subtotal - rhs.subtotal" in str(answer["lines"]), answer
-    for issue in ("rvalue", "nonempty", "virtual", "bad_object", "explicit", "abi", "reference_abi", "signature"):
+    vptr_read = method("vptr")
+    vptr_read[0x222] = 0
+    storage = query(vptr_read, "--fields=1020")
+    assert storage["lines"][0]["text"] == "this+0x0 read32" and "_vptr" not in str(storage), storage
+    for issue in ("rvalue", "virtual", "bad_object", "explicit", "abi", "reference_abi", "signature",
+                  "nonzero", "multiple", "cycle", "shadow", "overlap", "too_large",
+                  "origin_wrong_decl", "origin_wrong_abstract", "origin_spec_arg", "origin_omitted", "origin_abi",
+                  "wrong_owner", "wrong_type", "wrong_offset"):
         answer = query(method(issue))
         assert "DWARF" not in str(answer) and "subtotal" not in str(answer), (issue, answer)
     assert "DWARF" not in str(query(with_elf(metadata(va+1))))
@@ -489,6 +551,8 @@ def check(exe, root):
     declarations = root / "billing.dfa"
     declarations.write_text("1020 u16 rate(Invoice* bill)\nInvoice+8 Line* item\nLine+6 u16 fee\n")
     answer = query(with_elf(metadata(va)), "--explain=1020", "--project="+str(declarations))
+    assert "bill->item->fee" in str(answer) and "DWARF" not in str(answer), answer
+    answer = query(with_elf(metadata(va, issue="enum_clang")), "--explain=1020", "--project="+str(declarations))
     assert "bill->item->fee" in str(answer) and "DWARF" not in str(answer), answer
 
     # A CU may follow megabytes of unrelated data. Use its address index
