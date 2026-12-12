@@ -252,6 +252,24 @@ def check(exe, mode, tmp):
         assert [page["hits"] for page in pages] == [
             [{"offset": a, "encoding": "utf8"}], [{"offset": b, "encoding": "utf16le"}], [],
         ]
+        # Packed sparse windows must preserve the original locations, real
+        # neighbour bytes and order even for hits straddling allocation edges.
+        shards=tmp/"records.bin"
+        shards.touch()
+        if os.name=="nt":
+            subprocess.run(["fsutil","sparse","setflag",shards],capture_output=True,check=True)
+        with shards.open("wb") as stream:
+            for i in range(128):
+                stream.seek((3*i+1)<<16)
+                stream.write(b"\x01B\0" if i in (2,67) else b"record.")
+            stream.write(b"end-marker")
+        def matched(gpu):
+            result=subprocess.run([exe,shards,"--search=ĀB","--search=end-marker","--json","--gpu="+gpu],
+                                  env=env,check=True,capture_output=True,timeout=30)
+            return [json.loads(row) for row in result.stdout.splitlines()]
+        got=matched(mode)
+        assert [row["offset"] for row in got]==[(7<<16)-1,(202<<16)-1,(382<<16)+7],got
+        if mode=="on":assert got==matched("off")
 
     raw = tmp / "search data"
     boundary = 16 << 20

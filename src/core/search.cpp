@@ -596,6 +596,40 @@ struct FileSearch {
     static constexpr std::size_t cpu_window_size = 1u << 20;
     static constexpr std::size_t gpu_window_size = 4u << 20;
 
+    template<class Work>
+    bool gpu_dispatch(std::size_t count,Work work) {
+        if (options.gpu==GpuMode::Off || plan.gpu_failed) return false;
+        try {
+            if (!plan.gpu_patterns) {
+                // A capped single-term lookup often finishes with a handful
+                // of CPU hits. Larger batches can open OpenCL while the host
+                // consumes its input. A ready queue is available to either.
+                const auto wave = search_detail::ParallelSearch::window_size;
+                const bool full_search = plan.terms.size() > 2 || options.build_index || !options.max_matches;
+                const bool bulk = plan.cpu_starts >= (full_search ? cpu_window_size : wave);
+                if (auto *d = gpu::Device::poll(options.gpu, bulk)) {
+                    auto terms=plan.patterns();
+                    if (terms.size()>2 && !plan.many) plan.many.emplace(terms);
+                    plan.gpu_patterns.emplace(*d,terms,options.ignore_case,plan.many ? &*plan.many : nullptr);
+                } else {
+                    plan.cpu_starts += std::min(count, wave - plan.cpu_starts);
+                    return false;
+                }
+            }
+            return work();
+        } catch (const std::runtime_error &) {
+            if (options.gpu == GpuMode::On)
+                throw;
+            plan.gpu_failed = true;
+            plan.gpu_patterns.reset();
+        } catch (const std::length_error &) {
+            // A pattern table larger than the kernel's address width stays on the CPU.
+            plan.gpu_failed = true;
+            plan.gpu_patterns.reset();
+        }
+        return false;
+    }
+
     void window(std::span<const std::uint8_t> bytes, std::size_t base, std::size_t begin, std::size_t end) {
         // A shared prefix can select every term at almost every offset.
         // If the entire input (including overlap) repeats, a first match
@@ -616,31 +650,9 @@ struct FileSearch {
             })) break;
             begin+=length;
         }
-        if (begin == end || options.gpu == GpuMode::Off || plan.gpu_failed) {
-            cpu_window(bytes, base, begin, end);
-            return;
-        }
-        // The index has already removed impossible start positions. Upload
-        // only each surviving window plus the suffix needed to verify matches.
-        try {
-            if (!plan.gpu_patterns) {
-                // A capped single-term lookup often finishes with a handful
-                // of CPU hits. Larger batches can open OpenCL while the host
-                // consumes its input. A ready queue is available to either.
-                const auto wave = search_detail::ParallelSearch::window_size;
-                const bool full_search = plan.terms.size() > 2 || options.build_index || !options.max_matches;
-                const bool bulk = plan.cpu_starts >= (full_search ? cpu_window_size : wave);
-                if (auto *d = gpu::Device::poll(options.gpu, bulk)) {
-                    auto terms=plan.patterns();
-                    if (terms.size()>2 && !plan.many) plan.many.emplace(terms);
-                    plan.gpu_patterns.emplace(*d,terms,options.ignore_case,plan.many ? &*plan.many : nullptr);
-                } else {
-                    plan.cpu_starts += std::min(end - begin, wave - plan.cpu_starts);
-                    cpu_window(bytes, base, begin, end);
-                    return;
-                }
-            }
-            while (plan.gpu_patterns && begin < end) {
+        if (begin==end) return;
+        if (gpu_dispatch(end-begin,[&] {
+            while (begin < end) {
                 const auto length = std::min(gpu_window_size, end - begin);
                 const auto stop = begin + length;
                 // Multiple words already share one upload. For a single word
@@ -669,19 +681,11 @@ struct FileSearch {
                     if (!stats.limit_reached) cpu_window(bytes, base, first, stop);
                 }
                 if (stats.limit_reached)
-                    return;
+                    return true;
                 begin = stop;
             }
-        } catch (const std::runtime_error &) {
-            if (options.gpu == GpuMode::On)
-                throw;
-            plan.gpu_failed = true;
-            plan.gpu_patterns.reset();
-        } catch (const std::length_error &) {
-            // A pattern table larger than the kernel's address width stays on the CPU.
-            plan.gpu_failed = true;
-            plan.gpu_patterns.reset();
-        }
+            return true;
+        })) return;
         if (begin < end)
             cpu_window(bytes, base, begin, end);
     }
@@ -707,16 +711,69 @@ struct FileSearch {
                             [&](auto bytes, auto base, auto begin, auto end){ window(bytes, base, begin, end); });
     }
 
+    // Pack short ranges into one transfer, including the real lookahead and
+    // context on each side. Only starts inside the original intervals count.
+    void sparse_many(std::span<const std::uint8_t> bytes,const ByteRanges &starts,search_detail::SparseView sparse) {
+        // sparse_windows caps the interval, term and both context sides.
+        static_assert(4*block_size<=gpu_window_size);
+        struct Part { std::size_t offset, base, size, lo, hi; };
+        std::vector<Part> parts;
+        std::vector<std::uint8_t> buffer;
+        for (std::size_t i=0;i<starts.size() && !stats.limit_reached;) {
+            parts.clear();
+            std::size_t used=0;
+            for (;i<starts.size();++i) {
+                const auto [lo,hi]=starts[i];
+                const auto base=lo-std::min(lo,options.context);
+                const auto end=hi+std::min(plan.max_size-1+options.context,bytes.size()-hi);
+                if (end-base>gpu_window_size-used) break;
+                parts.push_back({used,base,end-base,lo-base,hi-base});
+                used+=end-base;
+            }
+            if (buffer.size()<used) buffer.resize(used);
+            const auto packed=std::span(buffer).first(used);
+            plan.workers->each_index(parts.size(),[&](std::size_t j) noexcept {
+                const auto &p=parts[j];
+                sparse.copy(bytes,p.base,packed.subspan(p.offset,p.size));
+            });
+#if defined(DFA_SEARCH_TARGET_AVX2)
+            if (plan.excludes_batch(packed)) continue;
+#endif
+            if (gpu_dispatch(used,[&]{return plan.gpu_patterns->scan(packed,used,plan.gpu_hits);})) {
+                std::size_t j=0;
+                for (const auto [at,k]:plan.gpu_hits) {
+                    while (j+1<parts.size() && at>=parts[j+1].offset) ++j;
+                    const auto &p=parts[j];
+                    const auto pos=at-p.offset;
+                    if (pos<p.lo || pos>=p.hi || p.base+pos<next[k] || plan.terms[k].pattern.size()>p.size-pos)
+                        continue;
+                    hit(k,packed.subspan(p.offset,p.size),p.base,pos);
+                    if (stats.limit_reached) return;
+                }
+            } else {
+                for (const auto &p:parts) {
+                    cpu_window(packed.subspan(p.offset,p.size),p.base,p.lo,p.hi);
+                    if (stats.limit_reached) return;
+                }
+            }
+        }
+    }
+
     // Use the mapping for independent reads across many short ranges. A
     // single-term search can prove a whole group empty, or resume exactly at
     // its first match. Long ranges still use the ordinary streaming reader.
-    bool sparse_pairs(const ByteRanges &starts, search_detail::SparseView sparse, std::size_t length) {
-        if (plan.terms.size()!=2 || starts.size()<=search_detail::search_workers() ||
+    bool sparse_windows(const ByteRanges &starts, search_detail::SparseView sparse, std::size_t length) {
+        if (starts.size()<=search_detail::search_workers() ||
+            plan.max_size>block_size || options.context>block_size ||
             std::any_of(starts.begin(),starts.end(),[](auto r){return r.second-r.first>block_size;})) return false;
         MappedFile source(path);
         if (!source.valid() || source.size()!=length) return false;
         const auto bytes=source.bytes();
         if (!plan.workers) plan.workers.emplace();
+        if (plan.terms.size()!=2) {
+            sparse_many(bytes,starts,sparse);
+            return true;
+        }
         for (std::size_t i=0;i<starts.size() && !stats.limit_reached;) {
             const auto [lo,hi]=starts[i];
             const auto first_byte=lo-std::min(lo,options.context);
@@ -845,11 +902,11 @@ struct FileSearch {
             std::error_code ec;
             const auto absolute = std::filesystem::absolute(path, ec);
             if (!ec && GetDriveTypeW(absolute.root_path().c_str()) == DRIVE_FIXED) {
-                if (auto extents = search_detail::sparse_ranges(input.file, 0, length)) {
+                if (auto extents = search_detail::sparse_directory(input.file, length)) {
                     const search_detail::SparseView sparse{*extents};
                     ByteRanges starts;
                     sparse.candidates(starts,length,plan.max_size-1);
-                    if (!resume && !ranges && sparse_pairs(starts,sparse,length)) return true;
+                    if (!resume && !ranges && sparse_windows(starts,sparse,length)) return true;
                     if (resume) {
                         starts.erase(starts.begin(),std::partition_point(starts.begin(),starts.end(),
                             [&](auto r){return r.second<=resume;}));
@@ -871,7 +928,7 @@ struct FileSearch {
                 const search_detail::SparseView sparse{*sparse_extents};
                 ByteRanges starts;
                 sparse.candidates(starts,length,plan.max_size-1);
-                if (sparse_pairs(starts,sparse,length)) return true;
+                if (sparse_windows(starts,sparse,length)) return true;
                 return buffered(seek, read, 0, &starts);
             }
         }

@@ -35,6 +35,37 @@ def session_hits(binary, path, words, *flags):
     return [json.loads(line)["hits"] for line in output.splitlines()]
 
 
+def check_sparse_rewrite(binary, path):
+    if os.name != "nt":
+        return
+    import msvcrt
+    size = 24 << 20
+    for i in range(4):
+        word = f"rewritten-record-{i}"
+        at = (21 << 20) + i * 113
+        with path.open("wb", buffering=0) as out:
+            if not sparse(out):
+                return
+            out.truncate(size)
+            bounds = (ctypes.c_int64 * 2)(0, size)
+            returned = ctypes.c_ulong()
+            if not ctypes.windll.kernel32.DeviceIoControl(
+                    ctypes.c_void_p(msvcrt.get_osfhandle(out.fileno())), 0x980c8,  # FSCTL_SET_ZERO_DATA
+                    ctypes.byref(bounds), ctypes.sizeof(bounds), None, 0, ctypes.byref(returned), None):
+                return
+            for pos in range(65536, 18 << 20, 3 << 16):
+                out.seek(pos)
+                out.write(b"row")
+            out.seek(at)
+            out.write(word.encode())
+        # No fsync or pre-read. Query immediately after closing the writer.
+        if i == 3:
+            assert session_hits(binary, path, [word], "--gpu=off") == [[{"offset": at, "encoding": "ascii"}]]
+        else:
+            hits = query(binary, path, [word, "absent-row"] if i == 2 else [word], "--gpu=off")
+            assert [hit["offset"] for hit in hits] == [at]
+
+
 def check_periodic_index(binary, tmp, cache):
     path = tmp / "catalog.dat"
     record = b"".join(
@@ -217,6 +248,7 @@ def main():
         dense, holes = [Path(tmp) / name for name in ("dense.bin", "sparse.bin")]
         cache = Path(tmp) / "filters"
         os.environ["DFA_CACHE"] = str(cache)
+        check_sparse_rewrite(binary, Path(tmp) / "rewrite.bin")
         words = ["ĀB", "测Anchor", *(f"Control{i:02d}Test" for i in range(12))]
         length = 16 * (1 << 20) + 93
         writes = [(65536, b"\x01B\0"), (2**20 - 3, b"control02test"),
@@ -285,6 +317,18 @@ def main():
         replies = subprocess.check_output([binary,fragment,"--session-compact","--gpu=off"],
                                           input=commands.encode(),timeout=20)
         assert [r["offset"] for line in replies.splitlines() for r in json.loads(line)["hits"]]==offsets,replies
+        terms=["q","missing_item","other"]+[f"unused{i}" for i in range(9)]
+        with fragment.open("r+b") as out:
+            out.seek((128<<10)*321)
+            out.write(b"other")
+            out.seek((128<<10)*399)
+            out.write(b"\x01B\0")
+        terms.append("ĀB")
+        expected=sorted(offsets+[(128<<10)*321,(128<<10)*399-1])
+        matches=query(binary,fragment,terms,"--gpu=off")
+        assert [r["offset"] for r in matches]==expected,matches
+        assert query(binary,fragment,terms,"--gpu=auto")==matches
+        assert query(binary,fragment,terms,"--search-limit=7","--gpu=auto")==matches[:7]
         # An existing v1 mask admits all candidates; asking to build again
         # must consume it directly and leave the file intact.
         blocks=(dense.stat().st_size+(256<<10)-1)//(256<<10)

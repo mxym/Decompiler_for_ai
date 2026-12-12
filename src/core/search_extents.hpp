@@ -35,6 +35,19 @@ struct SparseView {
 
     // Faulting even one byte just outside every extent can make the OS report
     // those holes as allocated on later queries. Supply known zeroes locally.
+    void copy(std::span<const std::uint8_t> data,std::size_t start,std::span<std::uint8_t> out) const {
+        const auto end=start+out.size();
+        auto pos=start;
+        for (auto it=first_after(origin+start);it!=allocated.end() && it->first<origin+end;++it) {
+            const auto lo=std::max(origin+pos,it->first)-origin;
+            const auto hi=std::min(origin+end,it->second)-origin;
+            std::fill_n(out.data()+(pos-start),lo-pos,0);
+            std::copy_n(data.data()+lo,hi-lo,out.data()+(lo-start));
+            pos=hi;
+        }
+        std::fill_n(out.data()+(pos-start),end-pos,0);
+    }
+
     // A borrowed scratch view lasts until the next read on this thread.
     std::span<const std::uint8_t> read(std::span<const std::uint8_t> data,
                                        std::size_t start,std::size_t end) const {
@@ -47,16 +60,9 @@ struct SparseView {
             try { buffer.resize(raw.size()); }
             catch (const std::bad_alloc &) { return raw; }
         }
-        auto pos=start;
-        for (;it!=allocated.end() && it->first<origin+end;++it) {
-            const auto lo=std::max(origin+pos,it->first)-origin;
-            const auto hi=std::min(origin+end,it->second)-origin;
-            std::fill_n(buffer.data()+(pos-start),lo-pos,0);
-            std::copy_n(data.data()+lo,hi-lo,buffer.data()+(lo-start));
-            pos=hi;
-        }
-        std::fill_n(buffer.data()+(pos-start),end-pos,0);
-        return {buffer.data(),raw.size()};
+        auto view=std::span(buffer).first(raw.size());
+        copy(data,start,view);
+        return view;
     }
 };
 

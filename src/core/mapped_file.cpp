@@ -76,6 +76,14 @@ MappedFile::MappedFile(const std::filesystem::path& path) {
     metadata_.write_time=native_write_time(static_cast<std::int64_t>(ticks/10000000)-11644473600LL,static_cast<std::int64_t>(ticks%10000000)*100);
 #endif
     if(size_==0)return;
+    if (info.dwFileAttributes & FILE_ATTRIBUTE_SPARSE_FILE) {
+        // Limit work at open to one request. Fragmented files still enumerate
+        // only the requested search interval on demand.
+        std::error_code ec;
+        const auto absolute = std::filesystem::absolute(path, ec);
+        if (!ec && GetDriveTypeW(absolute.root_path().c_str()) == DRIVE_FIXED)
+            early_ranges_ = search_detail::sparse_directory(f, size_, true);
+    }
     HANDLE m=CreateFileMappingW(f,nullptr,PAGE_READONLY,0,0,nullptr); if(!m){error_=win32_failure("CreateFileMappingW",GetLastError());reset();return;} mapping_=m;
     void* v=MapViewOfFile(m,FILE_MAP_READ,0,0,0); if(!v){error_=win32_failure("MapViewOfFile",GetLastError());reset();return;} data_=static_cast<const std::uint8_t*>(v);
 #else
@@ -105,6 +113,14 @@ std::optional<MappedFile::Ranges> MappedFile::allocated_ranges(std::size_t begin
     end = std::min(end, size_);
     if (begin >= end) return Ranges{};
 #ifdef _WIN32
+    if (early_ranges_) {
+        Ranges clipped;
+        for (const auto &[first, last] : *early_ranges_) {
+            if (first >= end) break;
+            if (last > begin) clipped.emplace_back(std::max(begin, first), std::min(end, last));
+        }
+        return clipped;
+    }
     BY_HANDLE_FILE_INFORMATION info{};
     if (GetFileInformationByHandle(file_, &info) && (info.dwFileAttributes & FILE_ATTRIBUTE_SPARSE_FILE))
         return search_detail::sparse_ranges(file_, begin, end);
@@ -164,6 +180,7 @@ MappedFile& MappedFile::operator=(MappedFile&& o) noexcept {
     metadata_=std::move(o.metadata_);o.metadata_.exists=false;
 #ifdef _WIN32
     file_=o.file_;mapping_=o.mapping_;o.file_=reinterpret_cast<void*>(-1);o.mapping_=nullptr;
+    early_ranges_ = std::move(o.early_ranges_);
 #else
     fd_=o.fd_;o.fd_=-1;
 #endif
@@ -175,6 +192,7 @@ void MappedFile::reset() noexcept {
     data_=nullptr;
     if(mapping_)CloseHandle(static_cast<HANDLE>(mapping_));
     mapping_=nullptr;
+    early_ranges_.reset();
     if(file_!=reinterpret_cast<void*>(-1))CloseHandle(static_cast<HANDLE>(file_));
     file_=reinterpret_cast<void*>(-1);
 #else

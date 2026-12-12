@@ -54,6 +54,7 @@ private:
 #ifdef _WIN32
     void* file_{reinterpret_cast<void*>(-1)};
     void* mapping_{nullptr};
+    std::optional<Ranges> early_ranges_;
 #else
     int fd_{-1};
 #endif

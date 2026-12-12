@@ -86,9 +86,10 @@ class DiskReadQueue {
 
 // Retain raw boundaries so the reader can synthesize surrounding zeroes.
 using DiskRanges = std::vector<std::pair<std::size_t, std::size_t>>;
-inline std::optional<DiskRanges> sparse_ranges(HANDLE file, std::size_t first, std::size_t length) {
+inline std::optional<DiskRanges> sparse_ranges(HANDLE file, std::size_t first, std::size_t length,
+                                              bool one_batch = false) {
     SearchExtents result(length - first);
-    std::array<FILE_ALLOCATED_RANGE_BUFFER, 128> output;
+    std::array<FILE_ALLOCATED_RANGE_BUFFER, 1024> output;
     FILE_ALLOCATED_RANGE_BUFFER query{};
     query.FileOffset.QuadPart = static_cast<LONGLONG>(first);
     while (static_cast<std::uint64_t>(query.FileOffset.QuadPart) < length) {
@@ -97,7 +98,7 @@ inline std::optional<DiskRanges> sparse_ranges(HANDLE file, std::size_t first, s
         DWORD returned = 0;
         const auto ok = DeviceIoControl(file, FSCTL_QUERY_ALLOCATED_RANGES, &query, sizeof(query), output.data(),
                                         sizeof(output), &returned, nullptr);
-        if ((!ok && GetLastError() != ERROR_MORE_DATA) || returned % sizeof(output[0]))
+        if ((!ok && (one_batch || GetLastError() != ERROR_MORE_DATA)) || returned % sizeof(output[0]))
             return {};
         auto next = cursor;
         for (std::size_t i = 0; i < returned / sizeof(output[0]); ++i) {
@@ -124,6 +125,23 @@ inline std::optional<DiskRanges> sparse_ranges(HANDLE file, std::size_t first, s
         query.FileOffset.QuadPart = static_cast<LONGLONG>(next);
     }
     return std::move(result.ranges);
+}
+
+inline std::optional<DiskRanges> sparse_directory(HANDLE file, std::size_t length, bool one_batch = false) {
+    // On NTFS a recent cached rewrite can leave nonzero bytes invisible to
+    // QUERY_ALLOCATED_RANGES until a section is created. Drop the section
+    // before asking, since a live mapping can also include cached holes.
+    const auto section = CreateFileMappingW(file, nullptr, PAGE_READONLY, 0, 0, nullptr);
+    if (!section)
+        return {};
+    CloseHandle(section);
+    auto ranges = sparse_ranges(file, 0, length, one_batch);
+    if (ranges && ranges->empty()) {
+        FILE_STANDARD_INFO info{};
+        if (!GetFileInformationByHandleEx(file, FileStandardInfo, &info, sizeof(info)) || info.AllocationSize.QuadPart)
+            return {};
+    }
+    return ranges;
 }
 
 inline bool exceeds_physical_memory(std::size_t length) {
