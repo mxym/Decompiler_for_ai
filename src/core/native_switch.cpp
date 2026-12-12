@@ -17,10 +17,13 @@ bool reg(const ZydisDecodedOperand &op, unsigned width = 0) {
 ZydisRegister parent(ZydisRegister r) { return ZydisRegisterGetLargestEnclosing(ZYDIS_MACHINE_MODE_LONG_64,r); }
 bool high_byte(ZydisRegister r) { return r >= ZYDIS_REGISTER_AH && r <= ZYDIS_REGISTER_BH; }
 std::uint64_t low(unsigned width) { return width >= 64 ? UINT64_MAX : (UINT64_C(1) << width)-1; }
+bool range_branch(ZydisMnemonic m) {
+    return m==ZYDIS_MNEMONIC_JNBE || m==ZYDIS_MNEMONIC_JNB || m==ZYDIS_MNEMONIC_JB;
+}
 bool modeled(ZydisMnemonic m) {
     return m==ZYDIS_MNEMONIC_MOV || m==ZYDIS_MNEMONIC_MOVZX || m==ZYDIS_MNEMONIC_MOVSXD || m==ZYDIS_MNEMONIC_MOVSX ||
            m==ZYDIS_MNEMONIC_AND || m==ZYDIS_MNEMONIC_ADD || m==ZYDIS_MNEMONIC_SUB || m==ZYDIS_MNEMONIC_LEA ||
-           m==ZYDIS_MNEMONIC_SHR || m==ZYDIS_MNEMONIC_NOP || m==ZYDIS_MNEMONIC_CMP || m==ZYDIS_MNEMONIC_JNBE;
+           m==ZYDIS_MNEMONIC_SHR || m==ZYDIS_MNEMONIC_NOP || m==ZYDIS_MNEMONIC_CMP || range_branch(m);
 }
 using Window = std::span<const Instruction>;
 int writer(Window w, int before, ZydisRegister r) {
@@ -67,13 +70,25 @@ bool table_address(const Instruction &v) {
         v.address_width==64 && v.b.mem.base==ZYDIS_REGISTER_RIP && v.b.mem.index==ZYDIS_REGISTER_NONE;
 }
 
-std::string checked_stack_index(Window w, int compare, const Bits &index, std::uint32_t &first) {
+std::string checked_memory_index(Window w, int compare, const Bits &index, std::uint32_t &first) {
     const auto &cmp=w[compare];
     const auto &slot=cmp.a;
-    if (!frame_slot(slot,cmp.address_width) || index.definition<0 || index.mask!=low(slot.size)) return {};
+    if (slot.type!=ZYDIS_OPERAND_TYPE_MEMORY || index.definition<0 || index.mask!=low(slot.size)) return {};
     const auto &read=w[index.definition];
-    if ((read.m!=ZYDIS_MNEMONIC_MOV && read.m!=ZYDIS_MNEMONIC_MOVZX) ||
-        !same_frame_slot(slot,read.b,read.address_width)) return {};
+    if (read.m!=ZYDIS_MNEMONIC_MOV && read.m!=ZYDIS_MNEMONIC_MOVZX) return {};
+    if (frame_slot(slot,cmp.address_width)) {
+        if (!same_frame_slot(slot,read.b,read.address_width)) return {};
+    } else {
+        // A field may be checked in memory and loaded again immediately
+        // after the guard. Require a plain, identical base+offset access.
+        const auto &a=slot.mem, &b=read.b.mem;
+        if (index.definition!=compare+2 || cmp.address_width!=64 || read.address_width!=64 ||
+            read.b.type!=ZYDIS_OPERAND_TYPE_MEMORY || slot.size!=read.b.size ||
+            a.type!=ZYDIS_MEMOP_TYPE_MEM || b.type!=ZYDIS_MEMOP_TYPE_MEM ||
+            ZydisRegisterGetClass(a.base)!=ZYDIS_REGCLASS_GPR64 || a.index!=ZYDIS_REGISTER_NONE ||
+            (a.segment!=ZYDIS_REGISTER_DS && a.segment!=ZYDIS_REGISTER_SS) ||
+            a.segment!=b.segment || a.base!=b.base || a.index!=b.index || a.disp.value!=b.disp.value) return {};
+    }
     // Either order of CMP and reload is safe only while the slot, its address,
     // and its value at the dispatch remain identical. Unknown aliases count.
     for (auto i=std::min(compare,index.definition); i<int(w.size()); ++i) {
@@ -166,7 +181,7 @@ std::optional<SwitchTable> resolve(const Image &image, Window w, std::uint32_t s
         ZydisRegisterGetClass(mem.mem.base)!=ZYDIS_REGCLASS_GPR64 || mem.mem.index==ZYDIS_REGISTER_NONE || mem.mem.scale!=4 ||
         mem.mem.segment==ZYDIS_REGISTER_FS || mem.mem.segment==ZYDIS_REGISTER_GS) return {};
     int guard=jump-1;
-    while (guard>=0 && w[guard].m!=ZYDIS_MNEMONIC_JNBE) --guard;
+    while (guard>=0 && !range_branch(w[guard].m)) --guard;
     std::uint32_t first=v.ip, selector_ip=v.ip;
     const auto index=value_before(w,load,mem.mem.index,UINT64_MAX,first);
     std::string selector;
@@ -187,12 +202,29 @@ std::optional<SwitchTable> resolve(const Image &image, Window w, std::uint32_t s
     } else if (guard>=0) {
         if (guard<1 || guard>=load) return {};
         const auto &cmp=w[guard-1], &branch=w[guard];
-        if (cmp.m!=ZYDIS_MNEMONIC_CMP || cmp.b.type!=ZYDIS_OPERAND_TYPE_IMMEDIATE || cmp.b.imm.value.u>=65536 ||
+        if (cmp.m!=ZYDIS_MNEMONIC_CMP || cmp.b.type!=ZYDIS_OPERAND_TYPE_IMMEDIATE ||
             branch.a.type!=ZYDIS_OPERAND_TYPE_IMMEDIATE || !branch.a.imm.is_relative) return {};
-        count=static_cast<unsigned>(cmp.b.imm.value.u)+1;
+        const bool biased=branch.m==ZYDIS_MNEMONIC_JB;
+        if (biased) {
+            // CMP r32,-N / JB default selects exactly the final N values
+            // of the unsigned domain. Only a matching 32-bit wraparound
+            // maps them to [0,N). A 64-bit LEA can retain unknown high bits.
+            if (!reg(cmp.a,32) || index.definition<=guard || index.mask!=UINT32_MAX) return {};
+            const auto &lea=w[index.definition];
+            count=0u-static_cast<std::uint32_t>(cmp.b.imm.value.u);
+            if (!count || count>65536 || lea.m!=ZYDIS_MNEMONIC_LEA || !reg(lea.a,32) ||
+                lea.b.type!=ZYDIS_OPERAND_TYPE_MEMORY || lea.b.mem.base!=parent(cmp.a.reg.value) ||
+                lea.b.mem.index!=ZYDIS_REGISTER_NONE || lea.b.mem.disp.value!=count ||
+                writer(w,index.definition,lea.b.mem.base)>=guard) return {};
+            selector="u32("+std::string(ZydisRegisterGetString(cmp.a.reg.value))+"+"+std::to_string(count)+")";
+        } else {
+            const auto exclusive=branch.m==ZYDIS_MNEMONIC_JNB;
+            if (cmp.b.imm.value.u>65535u+exclusive || (exclusive && !cmp.b.imm.value.u)) return {};
+            count=static_cast<unsigned>(cmp.b.imm.value.u)+!exclusive;
+        }
         selector_ip=cmp.ip;
         first=std::min(first,cmp.ip);
-        if (reg(cmp.a)) {
+        if (!biased && reg(cmp.a)) {
             if (high_byte(cmp.a.reg.value)) return {};
             const auto checked=value_before(w,guard-1,cmp.a.reg.value,low(cmp.a.size),first);
             if (checked!=index) {
@@ -209,8 +241,8 @@ std::optional<SwitchTable> resolve(const Image &image, Window w, std::uint32_t s
                 if (source!=value_before(w,guard-1,cmp.a.reg.value,low(ext.b.size),first)) return {};
             }
             selector=ZydisRegisterGetString(cmp.a.reg.value);
-        } else {
-            selector=checked_stack_index(w,guard-1,index,first);
+        } else if (!biased) {
+            selector=checked_memory_index(w,guard-1,index,first);
             if (selector.empty()) return {};
         }
         const auto dest=std::int64_t(branch.ip)+branch.length+branch.a.imm.value.s;
@@ -346,6 +378,7 @@ std::optional<SwitchTable> read_switch(const Image &image, std::span<const std::
     if (ips.size()<5 || ips.size()>decoded.size()) return {};
     unsigned first=static_cast<unsigned>(ips.size());
     bool guard=false;
+    unsigned independent=0;
     while (first) {
         const auto i=first-1, ip=ips[i];
         ZydisDecodedInstruction ins;
@@ -354,13 +387,21 @@ std::optional<SwitchTable> read_switch(const Image &image, std::span<const std::
         if (i+1==ips.size()) {
             if (ins.mnemonic!=ZYDIS_MNEMONIC_JMP || !reg(ops[0],64)) return {};
         } else if (ip+ins.length!=ips[i+1] || !modeled(ins.mnemonic)) break;
-        if (ins.mnemonic==ZYDIS_MNEMONIC_JNBE) {
+        if (range_branch(ins.mnemonic)) {
             if (guard) break;
             guard=true;
+            if (ins.mnemonic!=ZYDIS_MNEMONIC_JNBE) independent=i+1;
         }
         decoded[i]={ip,ins.mnemonic,ins.length,ins.address_width,ops[0],ops[1]};
         first=i;
     }
-    return resolve(image,std::span(decoded).subspan(first,ips.size()-first),start,end,view);
+    const Window sequence{decoded.data(),ips.size()};
+    auto result=resolve(image,sequence.subspan(first),start,end,view);
+    // An unrelated earlier branch must not hide a selector bounded by
+    // its own zero-extension or mask. Retry only the straight-line suffix,
+    // without assigning the unrelated branch as the switch default.
+    if (!result && independent && ips.size()-independent>=5)
+        return resolve(image,sequence.subspan(independent),start,end,view);
+    return result;
 }
 } // namespace dfa::native

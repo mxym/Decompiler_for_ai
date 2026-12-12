@@ -561,6 +561,45 @@ def check(exe, root):
     assert query("--xref=1023")["lines"]==[{"rva":0x1015,"text":"indirect-jump"}]
     batch=query("--function-asm=entry,entry","--gpu=off")["functions"]
     assert all(any(row["rva"]==0x1021 for row in f["answer"]["lines"]) for f in batch)
+    # Table subscripts derived from a wrapped 32-bit range, an exclusive
+    # upper bound or an immediately reloaded field. Check the independent
+    # index and the default edge in both local and global analysis.
+    for guard,adjust,selector in (
+        ("83 f9 fe 72","8d 49 02","u32(ecx+2)"),
+        ("83 f9 fe 72","8d 49 03",None),
+        ("83 f9 fe 72","8d 4a 02",None),
+        ("83 f9 fe 72","48 8d 49 02",None),
+        ("83 f9 fe 72","89 d1 8d 49 02",None),
+        ("83 f9 02 73","89 c9","ecx"),
+        ("83 f9 00 73","89 c9",None),
+        ("41 83 7a 18 01 77","41 8b 4a 18","mem32[r10+24]"),
+        ("41 83 7a 18 01 77","41 8b 4a 1c",None),
+        ("41 83 7a 18 01 77","41 8b 4b 18",None),
+        ("41 83 7a 18 01 77","41 0f b6 4a 18",None)):
+        variant=bytearray(data)
+        prefix=bytes.fromhex(guard)
+        prefix+=bytes([0x20-len(prefix)-1])+bytes.fromhex(adjust)
+        seq=prefix+code[5:8]+struct.pack("<i",0x1000-len(prefix)-7)+code[14:]
+        variant[0x200:0x200+len(seq)]=seq
+        path.write_bytes(variant)
+        view,refs=session("explain entry 64\nxref 1023\n","--gpu=off")
+        assert bool(refs["lines"])==bool(selector),(guard,adjust,refs)
+        if selector:
+            assert selector in str(view) and "1:+0x1023" in str(view) and "default:+0x1020" in str(view),view
+        else:
+            assert "unresolved indirect jump" in view["scope"],view
+    # A prior unsigned test governs a different value. The selector has
+    # an independent mask, with no default edge belonging to this switch.
+    for branch in (0x72,0x73):
+        masked=bytearray(data)
+        seq=bytes.fromhex("83 fa 04")+bytes([branch,0x1b])+code[5:12]+bytes.fromhex("83 e1 01")+code[14:]
+        masked[0x200:0x200+len(seq)]=seq
+        struct.pack_into("<II",masked,0x98+136,0x20a0,12)
+        struct.pack_into("<III",masked,0x4a0,0x1000,0x1024,0)
+        path.write_bytes(masked)
+        view,refs=session("explain entry 64\nxref 1023\n","--gpu=off")
+        assert "switch (" in str(view) and "1:+0x1023" in str(view) and "default:" not in str(view),view
+        assert [r["rva"] for r in refs["lines"]]==[0x1016],refs
     # GCC can split off just the default as a distinct runtime function.
     # The advertised entry is readable, adjacent functions are unrelated.
     cold=bytearray(data)
@@ -1143,6 +1182,27 @@ def check(exe, root):
         callers=query("--xref=1070")
         assert ("ret" in str(body["lines"]))==falls_through
         assert ([r["rva"] for r in callers["lines"]]==[0x1005])==falls_through
+
+    # One arm is a separate cold extent. A direct call through a thunk
+    # and an indirect call through the exit slot are equivalent. Neither
+    # a partial extent nor an ordinary returning arm can remove the caller.
+    split=bytearray(branching)
+    split[0x220:0x22a]=bytes.fromhex("85 c9 75 3c e8 17 00 00 00 90")
+    split[0x260:0x266]=bytes.fromhex("e8 db ff ff ff 90")
+    struct.pack_into("<II",split,0x98+136,0x20a0,36)
+    struct.pack_into("<6I",split,0x4ac,0x1020,0x102a,0,0x1060,0x1066,0)
+    for pos,edit,stops in ((0,b"",True),(0x260,b"\xff\x15"+struct.pack("<i",0x2080-0x1066),True),
+                           (0x4b8,b"\x5f",False),(0x4bc,b"\x64",False),(0x265,b"\xc3",False),
+                           (0x261,b"\x0b\0\0\0",False),(0x224,b"\xc3",False),(0x450,b"x",False)):
+        sample=bytearray(split)
+        sample[pos:pos+len(edit)]=edit
+        path.write_bytes(sample)
+        expected=[0x1000] if stops else [0x1000,0x1005]
+        assert [r["rva"] for r in query("--calls=entry")["lines"]]==expected,pos
+        assert [r["rva"] for r in query("--function-asm=entry")["lines"]]==expected+([] if stops else [0x100a]),pos
+        # The returning cold arm itself also calls 1070 in this variant.
+        refs=query("--xref=1070")["lines"]
+        assert [r["rva"] for r in refs]==expected[1:]+([0x1060] if pos==0x261 else []),(pos,refs)
 
     # Two helpers can call each other on their final path. The other
     # branch calls exit. All branches, ranges and frames must agree.

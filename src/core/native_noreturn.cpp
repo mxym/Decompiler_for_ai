@@ -288,6 +288,25 @@ bool NoReturnCalls::closed_member(std::uint32_t entry,bool nested,
     const auto size=range->end-entry;
     const auto code=code_at(entry);
     if (code.size()<size || !image.contiguous_code(entry,size) || !candidate_tail(entry,code.first(size))) return false;
+    // A compiler can split a cold arm into a separate runtime row. Only
+    // cross to an independent, disjoint entry containing a single call to
+    // a known process exit. In particular, do not follow arbitrary helpers
+    // or propagate a throw back through a possible exception handler.
+    const auto exit_block=[&](std::uint32_t target) {
+        if (range->handler_data || range->entry!=entry || range->entry_end!=range->end) return false;
+        const auto arm=image.runtime_piece(target);
+        if (!arm || arm->begin!=target || arm->entry!=target || arm->end!=arm->entry_end ||
+            arm->handler_data || (target<range->end && arm->end>entry)) return false;
+        const auto n=arm->end-target;
+        const auto bytes=code_at(target);
+        if (n<5 || n>14 || bytes.size()<n || !image.contiguous_code(target,n)) return false;
+        const unsigned len=bytes[0]==0xe8 ? 5 : 6;
+        if (n<len || n-len>8 ||
+            !std::all_of(bytes.begin()+len,bytes.begin()+n,[](auto b){return b==0x90;})) return false;
+        if (len==6) return bytes[0]==0xff && bytes[1]==0x15 && through_slot(target,false)==Stop::Exit;
+        const auto dest=std::int64_t(target)+len+xref::detail::signed32(bytes.data()+1);
+        return dest>=0 && dest<image.pe.image_size && thunk(static_cast<std::uint32_t>(dest))==Stop::Exit;
+    };
     std::bitset<wrapper_extent> starts, occupied;
     std::array<unsigned,96> pending;
     unsigned top=1, fuel=96;
@@ -321,8 +340,10 @@ bool NoReturnCalls::closed_member(std::uint32_t entry,bool nested,
                     } else {
                         const auto stop=thunk(target);
                         if (stop==Stop::Unwind) return false;
-                        if (stop==Stop::Exit && !cond) { exits=true; break; }
-                        if (stop==Stop::None && !call) return false;
+                        if (stop==Stop::Exit || (!call && exit_block(target))) {
+                            exits=true;
+                            if (!cond) break;
+                        } else if (!call) return false;
                         if (call && step.length==5 && code[off]==0xe8 && size>after && size-after<=8 &&
                             std::all_of(code.begin()+after,code.begin()+size,[](auto b){return b==0x90;})) {
                             if (next || !target || (target>entry && target<range->end)) return false;
