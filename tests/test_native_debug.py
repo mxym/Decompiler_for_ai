@@ -250,10 +250,10 @@ def with_pe(sections):
     return data + names
 
 
-def linked_call(issue=None):
+def linked_call(issue=None, hint=None):
     # Two calls to billing::add_tax(unsigned). Only the declaration
     # behind an abstract origin carries the linkage name.
-    raw = b"_ZN7billing7add_taxEj"
+    raw = b"_ZN7billing7add_taxEjf" if hint else b"_ZN7billing7add_taxEj"
     if issue in ("long", "long_other"):
         raw = b"_ZN90" + b"L"*90 + b"7add_taxEj"
     elif issue == "oversize":
@@ -273,22 +273,38 @@ def linked_call(issue=None):
     code(4, 0x2e, 0, 3, 8, 0x49, 19, 0x11, 1, 0x12, 6)
     attribute = [0x87, 0x40] if issue == "mips" else [0x6e]
     spelling = [] if issue == "missing" else attribute + [37 if indexed else 8]
-    code(5, 0x2e, 1, 3, 8, 0x49, 19, 0x3c, 25, *spelling)
+    result_type = [] if hint == "void" else [0x49, 19]
+    code(5, 0x2e, 1, 3, 8, *result_type, 0x3c, 25, *spelling)
     code(6, 0x2e, 0, 0x47, 19, *([0x6e, 8] if issue == "conflict" else []))
     code(7, 0x2e, 0, 0x31, 19, 0x11, 1, 0x12, 6)
     code(8, 0x2f, 0, 0x49, 19)
     code(9, 0x2e, 1, 3, 8, 0x49, 19, 0x11, 1, 0x12, 6, 0x6e, 8)
+    code(10, 0x13, 0, 3, 8, 0x0b, 11)
     abbrev.append(0)
     info = bytearray(4)
     info += struct.pack("<HBBIBI", 5, 1, 8, 0, 1, 8) if indexed else struct.pack("<HIBB", 4, 0, 8, 1)
     scalar = len(info)
     info += b"\x02\x04\x07"
     info += b"\x04invoice\0" + u32(scalar) + struct.pack("<QI", 0x401000, 21)
+    result = scalar
+    if hint:
+        # A second floating argument prevents a full integer prototype.
+        floating = len(info)
+        info += b"\x02\x04\x04"
+        if hint == "f32":
+            result = floating
+        elif hint == "record":
+            result = len(info)
+            info += b"\x0aPrice\0\x08"
+        elif hint == "invalid":
+            result = 0xffffff
     declaration = len(info)
-    info += b"\x05add_tax\0" + u32(scalar)
+    info += b"\x05add_tax\0" + (u32(result) if result_type else b"")
     if spelling:
         info += b"\0" if indexed else link + b"\0"
     info += b"\x03amount\0" + u32(scalar)
+    if hint:
+        info += b"\x03factor\0" + u32(floating)
     if issue == "template":
         info += b"\x08" + u32(scalar)
     info += b"\0"
@@ -641,6 +657,18 @@ def check(exe, root):
         assert source.count("/* +0x1020 */") == 2 and "add_tax(25)" in source, source
     overload = query(linked_call("overload"), "--explain=entry")["lines"][0]["text"]
     assert "+0x1020 -> billing::add_tax(25)" in overload and "+0x1030 -> billing::add_tax(7)" in overload
+    for result in ("u32", "void", "f32"):
+        sample = linked_call("indexed", hint=result)
+        answer = query(sample, "--decompile=1020")
+        assert f"DWARF return {result}" in answer["scope"] and "factor" not in str(answer)
+        if result != "u32":
+            assert "return " not in str(answer["lines"]), answer
+        assert "[edi=25]" in str(query(sample, "--explain=entry"))
+        assert "DWARF" not in str(query(sample, "--function-asm=1020"))
+    for kind in ("missing", "other", "alias", "conflict", "clone"):
+        assert "DWARF" not in str(query(linked_call(kind, hint="u32")))
+    for result in ("record", "invalid"):
+        assert "DWARF" not in str(query(linked_call(hint=result)))
     for kind in ("conflict", "missing", "other", "long_other", "oversize", "template", "alias", "clone"):
         sample = linked_call(kind)
         text = query(sample, "--explain=entry")["lines"][0]["text"]

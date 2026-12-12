@@ -11,6 +11,19 @@ struct Image;
 
 class DebugTypes {
 public:
+    // A result alone does not establish parameter count, hidden arguments
+    // or their physical slots. It must never become a callable prototype.
+    struct ReturnHint {
+        enum class Kind : std::uint8_t { Unknown,Void,Signed,Unsigned,Boolean,Pointer,Reference,Float };
+        Kind kind=Kind::Unknown;
+        unsigned bits=0;
+        bool pdb=false;
+        bool known() const {return kind!=Kind::Unknown;}
+        bool is_void() const {return kind==Kind::Void;}
+        unsigned floating_bits() const {return kind==Kind::Float ? bits : 0;}
+        unsigned gpr_bits() const {return kind==Kind::Float ? 0 : bits;}
+        std::string description() const;
+    };
     struct Variable { std::string type,name; };
     struct Member {
         std::string record;
@@ -42,7 +55,7 @@ public:
     };
     explicit DebugTypes(const Image &image);
     ~DebugTypes();
-    std::optional<Function> lookup(const Image &image,std::uint32_t entry);
+    std::optional<Function> lookup(const Image &image,std::uint32_t entry,ReturnHint *hint=nullptr);
     std::string alternatives(std::uint64_t id,unsigned within,unsigned bits) const;
     struct Choices {
         std::string names;

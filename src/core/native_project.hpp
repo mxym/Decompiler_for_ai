@@ -14,13 +14,17 @@ struct FieldCall;
 class Project {
 public:
     static std::unique_ptr<Project> read(const std::filesystem::path &path,const Image &image);
-    static std::unique_ptr<Project> automatic(const Image &image,std::uint32_t entry);
+    static std::unique_ptr<Project> automatic(const Image &image,std::uint32_t entry,
+                                               DebugTypes::ReturnHint *hint=nullptr);
     std::string_view description() const {return source;}
     bool from_pdb() const {return pdb_signature;}
     const std::optional<std::string> &linkage() const {return debug_linkage;}
     std::optional<std::uint32_t> resolve(std::string_view name) const;
     std::string_view label(std::uint32_t rva) const;
     std::string_view comment(std::uint32_t rva) const;
+    bool has_comments() const {return commented;}
+    void append_comments(NativeLine &line,const FunctionCode &code,std::uint32_t anchor,
+                         std::uint64_t first,std::uint64_t after) const;
     void annotate(NativeAnswer &answer,std::optional<std::uint32_t> subject) const;
     void bind(const Image &image,std::uint32_t entry,FunctionCode &code,const FieldCall *via=nullptr) const;
     void name_values(std::uint32_t entry,const FunctionCode &code,std::span<NativeLine> fields,std::string *leaf) const;
@@ -74,7 +78,7 @@ private:
     std::map<std::uint32_t,Item> items;
     std::vector<DebugTypes::Alias> aliases;
     std::string source;
-    bool pdb_signature=false;
+    bool pdb_signature=false,commented=false;
     std::optional<std::string> debug_linkage;
     const Item *find(std::uint32_t rva) const;
     const Variable *member(std::string_view record,std::uint32_t offset,unsigned bits,unsigned &within) const;

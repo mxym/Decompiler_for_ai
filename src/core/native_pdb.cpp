@@ -711,6 +711,7 @@ struct Reader {
     const Types &types;
     Layouts &layouts;
     Function function{};
+    U32 result_id=0;
     // Limit expansion to the signature's records and their pointer fields.
     // Resolving one function must not walk the entire application type graph.
     struct Request {U32 id; unsigned depth;};
@@ -731,6 +732,39 @@ struct Reader {
                                         field.type.array_count,field.union_list ? PdbTypes::union_tag|field.union_list : 0});
             include(field.type,request.depth+1);
         }
+    }
+    DebugTypes::ReturnHint result_hint() const {
+        using Kind=DebugTypes::ReturnHint::Kind;
+        U32 id=result_id;
+        for (unsigned depth=0;depth<24;++depth) {
+            if (id<0x1000) {
+                if (id==0x03) return {Kind::Void,0,true};
+                if (id==0x40 || id==0x41) return {Kind::Float,id==0x40 ? 32u : 64u,true};
+                if (id==0x640 || id==0x641) return {Kind::Pointer,64,true};
+            } else {
+                const auto record=types.record(id);
+                const auto kind=word(record,2);
+                if (kind==Modifier || kind==Alias) {
+                    id=dword(record,4);
+                    continue;
+                }
+                if (kind==Pointer) {
+                    const auto attrs=dword(record,8),target=dword(record,4);
+                    if (((attrs>>13)&63)!=8 || !target || target==id) return {};
+                    if (target>=0x1000) types.seek(target);
+                    if ((attrs&255)==0x0c) return {Kind::Pointer,64,true};
+                    if ((attrs&255)==0x2c && target!=3) return {Kind::Reference,64,true};
+                    return {};
+                }
+                if (kind!=Enumeration) return {};
+            }
+            const auto t=resolve(types,id);
+            if (!t.size) return {};
+            if (t.name=="bool") return {Kind::Boolean,8,true};
+            if (t.name.ends_with('*')) return {Kind::Pointer,64,true};
+            return {t.name.starts_with('i') ? Kind::Signed : Kind::Unsigned,8*t.size,true};
+        }
+        return {};
     }
     Function read(const Procedure &proc,U32 entry) {
         const auto signature=types.record(proc.type);
@@ -767,6 +801,9 @@ struct Reader {
         const auto args=types.record(dword(signature,cc+4));
         check(count+ids.size()<=64 && word(args,2)==Arguments && dword(args,4)==count);
         for (unsigned i=0;i<count;++i) ids.push_back(dword(args,8+4*i));
+        // The procedure, calling convention, owner and argument list are
+        // established. A missing local name cannot change the result type.
+        if (!proc.assembler && !signature[cc+1]) result_id=dword(signature,4);
         const auto names=proc.parameters(ids,member);
         check(names.size()==ids.size());
         const auto result=resolve(types,dword(signature,4));
@@ -776,6 +813,9 @@ struct Reader {
         include(result,0);
         for (unsigned i=0;i<ids.size();++i) {
             if (member) check((names[i]=="this")==(instance && !i));
+            // Repeated __formal placeholders would fail the project's
+            // uniqueness check. Keep the result evidence available here.
+            check(std::find(names.begin(),names.begin()+i,names[i])==names.begin()+i);
             auto type=resolve(types,ids[i],Use::Parameter);
             check(type.size!=0);
             function.parameters.push_back({type.name,names[i]});
@@ -872,7 +912,9 @@ std::string PdbTypes::alternatives(std::uint32_t list,unsigned bytes,unsigned wi
     } catch (const InvalidPdb &) { return {}; }
 }
 
-std::optional<DebugTypes::Function> PdbTypes::lookup(const Image &image,std::uint32_t entry) {
+std::optional<DebugTypes::Function> PdbTypes::lookup(const Image &image,std::uint32_t entry,
+                                                    DebugTypes::ReturnHint *hint) {
+    if (hint) *hint={};
     if (!state || image.at(entry,true).empty()) return {};
     try {
         for (unsigned i=0;i<image.pe.sections.size();++i) {
@@ -881,7 +923,15 @@ std::optional<DebugTypes::Function> PdbTypes::lookup(const Image &image,std::uin
             if (!(s.characteristics&0x20000000) || entry<s.rva || entry-s.rva>=extent) continue;
             const auto proc=state->modules.find(state->msf,i+1,entry-s.rva);
             std::lock_guard lock(state->mutex);
-            return Reader{state->types,state->layouts}.read(proc,entry);
+            Reader reader{state->types,state->layouts};
+            try {
+                return reader.read(proc,entry);
+            } catch (const InvalidPdb &) {
+                if (hint && reader.result_id && !image.vectorcall_entry(entry) &&
+                    matches_public(image,entry,image.export_label(entry,256),proc.name))
+                    *hint=reader.result_hint();
+                return {};
+            }
         }
     } catch (const InvalidPdb &) {}
     return {};

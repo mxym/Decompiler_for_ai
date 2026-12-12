@@ -150,7 +150,7 @@ if(BUILD_TESTING AND CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
     if(Python3_Interpreter_FOUND)
         foreach(suite native_query evidence_views search_ranges zip_list standalone native_elf native_elf_exits native_macho
                       native_project native_debug native_fields native_pdb native_callsite native_stride
-                      native_alternatives native_frame native_spills native_returns native_exit)
+                      native_alternatives native_frame native_spills native_returns native_exit native_notes)
             add_test(NAME ${suite} COMMAND "${Python3_EXECUTABLE}" -B -X utf8
                      "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_${suite}.py" $<TARGET_FILE:dfa>)
         endforeach()

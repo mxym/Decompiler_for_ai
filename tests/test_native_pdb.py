@@ -71,7 +71,7 @@ def record(kind, payload=b""):
 
 def types(pointer=0x1000c, customer=b"Customer", callback=0x2009, storage=b"code", union=b"Code",
           reference=0x1002c, referent=0x2006, array_kind=0x1503, element=0x21, index=0x23, extent=4,
-          method=None, enum_base=None, enum_flags=0, enum_list=0x202d, zero_return=None):
+          method=None, enum_base=None, enum_flags=0, enum_list=0x202d, zero_return=None, result_type=0x75):
     def member(name, tid, offset):
         data = pack("<HHIH", 0x150d, 3, tid, offset) + name + b"\0"
         return data + bytes(range(0xf0 + (-len(data) % 4), 0xf0, -1))
@@ -137,6 +137,8 @@ def types(pointer=0x1000c, customer=b"Customer", callback=0x2009, storage=b"code
         # The this pointer is separate from LF_ARGLIST in LF_MFUNCTION.
         static = method in ("static", "free", "spurious_this")
         args = [0x202e]*2 if static else [0x2033 if method == "separate" else 0x202e]
+        if method == "floating":
+            args = [0x40]
         self_type = 0 if static else 0x2007 if method == "wrong_type" else 0x202e
         flags = {"stdcall": 7, "hidden_result": 0x100}.get(method, 0)
         items += [
@@ -145,7 +147,7 @@ def types(pointer=0x1000c, customer=b"Customer", callback=0x2009, storage=b"code
             record(0x1002, pack("<II", 0x202d, 0x1000c)),
             record(0x1201, pack("<I", len(args)) + b"".join(pack("<I", t) for t in args)),
             record(0x1008, pack("<IHHI", 0x75, 0, 2, 0x202f)) if method == "free" else
-            record(0x1009, pack("<IIIHHII", 0x75, 0x202c, self_type, flags, len(args), 0x202f,
+            record(0x1009, pack("<IIIHHII", result_type, 0x202c, self_type, flags, len(args), 0x202f,
                                 8 if method == "adjusted" else 0)),
             record(0x1203, member(b"balance", 0x75, 12)),
             struct(b"other::Invoice", 1, 0x2031, 16),
@@ -219,6 +221,8 @@ def symbols(method=None, compiler=b"", zero=False):
                 first = b"sale" if method in ("static", "free", "missing_this") else b"this"
                 local_type = 0x2007 if method in ("wrong_local", "wrong_type") else 0x202e
                 item_type = 0x2033 if method == "separate" else 0x202e
+                if method == "floating":
+                    item_type = 0x40
                 params = (record(0x113e, pack("<IH", local_type, 1) + first + b"\0") +
                           record(0x113e, pack("<IH", item_type, 1) + b"item\0"))
                 if method == "unoptimized":
@@ -468,6 +472,21 @@ def check(exe, root):
         dll.write_bytes(image(external, symbol))
         local.write_bytes(pdb(method="instance", public=publics(symbol[:-1]+b"X")))
         assert "orders::Invoice::mix(" not in body(query("--explain=entry"))
+
+    # A result from a corroborated method is independent of its floating
+    # parameter. Do not present it as a function with no arguments.
+    for tid, encoding, expected in ((3, b"X", "void"), (0x40, b"M", "f32"), (0x75, b"I", "u32"),
+                                    (0x640, b"PEAM", "pointer"), (0x2026, b"AEAU12@", "reference")):
+        symbol = b"?mix@Invoice@orders@@QEAA" + encoding + b"M@Z"
+        dll.write_bytes(image(external, symbol))
+        local.write_bytes(pdb(method="floating", public=publics(symbol), result_type=tid))
+        answer = query("--decompile=1140")
+        assert f"PDB return {expected}" in answer["scope"] and "mix(" not in str(answer), answer
+        if expected in ("void", "f32"):
+            assert "return " not in body(answer), answer
+        assert "rdx" in body(query("--explain=entry"))
+        local.write_bytes(pdb(method="floating", public=publics(symbol, "duplicate"), result_type=tid))
+        assert "PDB " not in query("--explain=1140")["scope"]
 
 
 if __name__ == "__main__":

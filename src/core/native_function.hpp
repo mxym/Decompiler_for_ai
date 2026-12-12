@@ -67,6 +67,7 @@ struct FunctionCode {
     // a cast only if every access to this argument/offset/width agreed.
     std::map<std::tuple<unsigned,std::uint32_t,unsigned>,std::string> field_casts;
     std::unique_ptr<Project> automatic_types;
+    DebugTypes::ReturnHint return_hint;
     std::optional<std::vector<NativeLine>> observations;
     std::vector<FieldCall> field_calls;
     std::string field_scope;

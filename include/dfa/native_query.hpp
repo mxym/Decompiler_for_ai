@@ -20,6 +20,8 @@ struct NativeLine {
     std::uint32_t rva;
     std::string text;
     std::uint32_t reader_entry = UINT32_MAX;
+    // Internal. A grouped page has already placed its per-instruction notes.
+    bool comments_rendered = false;
 };
 
 struct NativeAnswer {

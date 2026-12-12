@@ -11,7 +11,8 @@ public:
                         std::string_view declared) const;
     PdbTypes(const Image &image,const std::filesystem::path &input);
     ~PdbTypes();
-    std::optional<DebugTypes::Function> lookup(const Image &image,std::uint32_t entry);
+    std::optional<DebugTypes::Function> lookup(const Image &image,std::uint32_t entry,
+                                               DebugTypes::ReturnHint *hint=nullptr);
     static bool valid_name(std::string_view name);
     static constexpr std::uint64_t union_tag=std::uint64_t{1}<<63;
     std::string alternatives(std::uint32_t list,unsigned bytes,unsigned within,unsigned bits) const;

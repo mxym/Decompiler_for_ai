@@ -84,9 +84,9 @@ std::unique_ptr<Project> Project::read(const std::filesystem::path &path,const I
     return result;
 }
 
-std::unique_ptr<Project> Project::automatic(const Image &image,U32 entry) {
+std::unique_ptr<Project> Project::automatic(const Image &image,U32 entry,DebugTypes::ReturnHint *hint) {
     if (!image.debug) image.debug=std::make_unique<DebugTypes>(image);
-    auto info=image.debug->lookup(image,entry);
+    auto info=image.debug->lookup(image,entry,hint);
     const char *origin="DWARF ";
     // Qualified names are permitted only for a matched local PDB.
     // Text project declarations keep their original identifier grammar.
@@ -94,7 +94,13 @@ std::unique_ptr<Project> Project::automatic(const Image &image,U32 entry) {
     const bool use_pdb=!info && !image.symbols && image.input_path;
     if (use_pdb) {
         if (!image.pdb) image.pdb=std::make_unique<PdbTypes>(image,*image.input_path);
-        info=image.pdb->lookup(image,entry);
+        DebugTypes::ReturnHint other;
+        info=image.pdb->lookup(image,entry,hint ? &other : nullptr);
+        if (hint) {
+            if (info || (hint->known() && other.known() && (hint->bits!=other.bits || hint->kind!=other.kind)))
+                *hint={};
+            else if (!hint->known()) *hint=other;
+        }
         origin="PDB ";
         valid=PdbTypes::valid_name;
     }
@@ -193,6 +199,7 @@ void Project::parse(const Image &image,View line) {
     if (!note.empty()) {
         if (!item.comment.empty()) throw std::invalid_argument("duplicate address comment");
         item.comment=note;
+        commented=true;
     }
     if (line.empty()) {
         if (note.empty()) throw std::invalid_argument("empty declaration");
@@ -247,6 +254,7 @@ View Project::label(U32 rva) const {
     return item ? View(item->label) : View{};
 }
 View Project::comment(U32 rva) const {
+    if (!commented) return {};
     const auto *item=find(rva);
     return item ? View(item->comment) : View{};
 }
@@ -271,13 +279,30 @@ const Project::Variable *Project::member(View record,U32 offset,unsigned bits,un
     }
     return &field->second;
 }
+// Folded instructions retain their own addresses. A note on data, an
+// instruction interior or a gap is not evidence about this expression.
+void Project::append_comments(NativeLine &line,const FunctionCode &code,U32 anchor,
+                              std::uint64_t first,std::uint64_t after) const {
+    line.comments_rendered=true;
+    if (first>=after || first>UINT32_MAX) return;
+    for (auto it=items.lower_bound(static_cast<U32>(first));it!=items.end() && it->first<after;++it) {
+        const auto &[ip,item]=*it;
+        if (item.comment.empty() || !code.ops.contains(ip)) continue;
+        line.text+=" // ";
+        if (ip!=anchor) line.text+="+0x"+hex_rva(ip)+" ";
+        line.text+=item.comment;
+    }
+}
+
 void Project::annotate(NativeAnswer &answer,std::optional<U32> subject) const {
     if (answer.lines.empty()) return;
     const auto *item=find(subject.value_or(answer.lines.front().rva));
     if (!answer.scope.empty()) answer.scope+="; ";
     answer.scope+="project";
     if (item && !item->declaration.empty()) answer.scope+=" "+item->declaration;
+    if (!commented) return;
     for (auto &line:answer.lines) {
+        if (line.comments_rendered) continue;
         const auto note=comment(line.rva);
         if (!note.empty()) line.text.insert(std::min(line.text.size(),line.text.find('\n'))," // "+std::string(note));
     }

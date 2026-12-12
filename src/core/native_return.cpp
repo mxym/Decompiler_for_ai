@@ -214,8 +214,10 @@ void identify_results(const Image &image,const FunctionCode &code,FunctionBody &
     const auto *types=code.automatic_types ? code.automatic_types.get() : image.project.get();
     if (code.fragment || code.overlap || !code.partial.empty() || code.ops.empty() ||
         code.ops.begin()->first!=entry) return;
-    const bool typed=types && types->typed(entry);
-    const auto width=typed ? types->return_width(entry) : candidate(image,code,body);
+    const bool declared=types && types->typed(entry);
+    const bool typed=declared || code.return_hint.known();
+    const auto width=declared ? types->return_width(entry) : typed ? code.return_hint.gpr_bits() :
+                     candidate(image,code,body);
     if (width!=8 && width!=16 && width!=32 && width!=64) return;
     if (typed) {
         for (const auto &[ip,op]:code.ops)

@@ -9,6 +9,24 @@ from test_native_query import program
 
 def check(exe, root):
     path = root/"receipt.dll"
+    # A complete register write can supply a narrower result. Keep the
+    # original load width, and don't switch register classes on failure.
+    for code, ty, expr in [
+            ("48 89 c8", "u32", "u32(entry)"),
+            ("48 89 c8", "u64", "entry"),
+            ("48 8b 41 08", "u32", "u32(entry->total)"),
+            ("48 89 c8", "void", ""),
+            ("f2 0f 58 c1", "u32", "")]:
+        path.write_bytes(program([bytes.fromhex(code+" c3")])[0])
+        brief, full = run(exe, path, ["explain 1000", "decompile 1000"],
+                          "1000 "+ty+" show(Item* entry)\nItem+8 u64 total\n")
+        if expr:
+            assert text(brief) == "return "+expr and "return "+expr+";" in text(full), (brief, full)
+            assert ("EAX result" if ty == "u32" else "RAX result") in brief["scope"], brief
+        else:
+            assert all("return " not in text(q) and "XMM0.f" not in q["scope"]
+                       for q in (brief, full)), (brief, full)
+
     prefix = "89 51 04 "  # entry->paid = cost
     declarations = " mark(Item* entry, u32 cost)\nItem+4 u32 paid\nItem+8 u32 total\n"
 

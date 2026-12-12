@@ -981,6 +981,10 @@ std::string instruction_text(const ZydisFormatter &fmt, const Image &image, std:
     return assembly_text(compact ? explain_formatter(op.ins) : fmt, image, ip, op);
 }
 
+const Project *comments(const Image &image) {
+    return image.project && image.project->has_comments() ? image.project.get() : nullptr;
+}
+
 NativeAnswer assembly_page(const ZydisFormatter &fmt, const Image &image, const FunctionCode &code, std::string scope,
                            std::size_t limit, std::size_t skip, bool operands, RecentFunction *recent, bool compact = false) {
     NativeAnswer answer;
@@ -1007,6 +1011,7 @@ NativeAnswer assembly_page(const ZydisFormatter &fmt, const Image &image, const 
     } else {
         std::advance(it, first);
     }
+    const auto *notes=compact ? comments(image) : nullptr;
     bool block = true;
     std::uint32_t after = 0;
     for (std::size_t n = 0; n < count; ++n, ++it) {
@@ -1026,7 +1031,11 @@ NativeAnswer assembly_page(const ZydisFormatter &fmt, const Image &image, const 
             answer.lines.push_back({ip, std::move(text)});
         else {
             answer.lines.back().text += '\n';
-            answer.lines.back().text += text;
+            auto &group=answer.lines.back().text;
+            group+=text;
+            if (notes) {
+                if (auto note=notes->comment(ip);!note.empty()) group.append(" // ").append(note);
+            }
         }
         after = ip + op.ins.length;
         block = terminal(op) || op.ins.meta.category == ZYDIS_CATEGORY_COND_BR;
@@ -1723,6 +1732,19 @@ bool prefer_assembly(const Image &image, const FunctionCode &code, FunctionBody 
     return *body.prefer_assembly;
 }
 
+// Use the neighbouring anchors in the complete view, not just this page.
+// At a shared RVA (label plus statement) the first row owns the exact
+// note, the last owns the following folded instructions.
+template<class Anchor>
+void row_comments(const Project &notes,const FunctionCode &code,NativeLine &line,
+                  std::size_t i,std::size_t size,Anchor anchor) {
+    const auto ip=anchor(i);
+    const auto first=i ? std::uint64_t(ip)+(anchor(i-1)==ip) : code.ops.begin()->first;
+    const auto after=i+1<size ? std::uint64_t(anchor(i+1))+(anchor(i+1)==ip) :
+                               std::uint64_t(code.ops.rbegin()->first)+1;
+    notes.append_comments(line,code,ip,first,after);
+}
+
 NativeAnswer body_page(const Image &image, const FunctionCode &code, FunctionBody &body, std::string scope,
                        NativeMode mode, std::size_t limit, std::size_t skip,bool overview=false) {
     NativeAnswer answer;
@@ -1748,6 +1770,7 @@ NativeAnswer body_page(const Image &image, const FunctionCode &code, FunctionBod
     answer.limited = end < size;
     if (first == end)
         return answer;
+    const auto *notes=comments(image);
     auto &line = answer.lines.emplace_back(NativeLine{row_at(first).rva, {}});
     for (auto i = first; i < end; ++i) {
         auto &row = row_at(i);
@@ -1760,9 +1783,7 @@ NativeAnswer body_page(const Image &image, const FunctionCode &code, FunctionBod
             line.text.append("asm { ").append(text).append(" }");
         else
             line.text += text;
-        if (image.project && row.rva!=line.rva && (i==first || row_at(i-1).rva!=row.rva)) {
-            if (auto note=image.project->comment(row.rva);!note.empty()) line.text.append(" // ").append(note);
-        }
+        if (notes) row_comments(*notes,code,line,i,size,[&](std::size_t j){return row_at(j).rva;});
     }
     return answer;
 }
@@ -2024,14 +2045,14 @@ NativeAnswer explain_function(const Image &image, std::uint32_t start, std::opti
         return assembly_page(fmt, image, code, std::move(scope), limit, skip, recent != nullptr, recent);
     const Project *types=image.project.get();
     if (!fragment && !code.types_checked) {
-        if (!types || !types->typed(start)) code.automatic_types=Project::automatic(image,start);
+        if (!types || !types->typed(start)) code.automatic_types=Project::automatic(image,start,&code.return_hint);
         if (const auto *info=code.automatic_types ? code.automatic_types.get() : types) info->bind(image,start,code);
         code.types_checked=true;
     }
     if (code.automatic_types) {
         types=code.automatic_types.get();
         scope.append("; ").append(types->description());
-    }
+    } else if (code.return_hint.known() && mode!=NativeMode::Fields) scope+="; "+code.return_hint.description();
     if (mode==NativeMode::Fields) {
         if (!code.observations) Project{}.bind(image,start,code);
         if (!code.field_calls.empty()) {
@@ -2051,8 +2072,13 @@ NativeAnswer explain_function(const Image &image, std::uint32_t start, std::opti
         answer.scope+=scope;
         return answer;
     }
+    const bool declared=types && types->typed(start);
+    const auto width=declared ? types->return_width(start) : code.return_hint.gpr_bits();
+    const bool no_result=declared ? !width : code.return_hint.is_void();
+    const auto fp_width=code.return_hint.floating_bits();
+    const bool result_known=declared || code.return_hint.known();
     std::string pointer_return;
-    if (!fragment && code.ops.size() == 2 && code.partial.empty()) {
+    if (!fragment && (!result_known || width==64) && code.ops.size()==2 && code.partial.empty()) {
         const auto &op = code.ops.begin()->second;
         const auto &[last, ret] = *code.ops.rbegin();
         if (start + op.ins.length == last && ret.ins.mnemonic == ZYDIS_MNEMONIC_RET &&
@@ -2072,7 +2098,7 @@ NativeAnswer explain_function(const Image &image, std::uint32_t start, std::opti
         }
     }
     if (pointer_return.empty() && mode == NativeMode::Explain && code.ops.size() <= 2 &&
-        !(types && types->typed(start)) && terminal(code.ops.rbegin()->second)) {
+        !result_known && terminal(code.ops.rbegin()->second)) {
         const auto &head = code.ops.begin()->second;
         if (std::none_of(head.ops, head.ops + head.ins.operand_count_visible,
                          [](const auto &op) {return op.type == ZYDIS_OPERAND_TYPE_MEMORY;}))
@@ -2088,18 +2114,23 @@ NativeAnswer explain_function(const Image &image, std::uint32_t start, std::opti
     auto &leaf = recent ? recent->leaf : local_leaf;
     auto &fields = recent ? recent->fields : local_fields;
     if (!fragment && (!recent || !recent->checked_leaf)) {
-        const auto width=types ? types->return_width(start) : 0;
-        leaf = pointer_return.empty() ? leaf_return(code, start, image.sysv_abi(), fields,&image,width) : std::optional{pointer_return};
-        if (leaf && pointer_return.empty() && (width==8 || width==16)) narrow_result=width;
-        if (!leaf) leaf = float_leaf(image, code, start, float_result);
-        if (!leaf && !width) fields = field_stores(code, start, image.sysv_abi());
-        if (!leaf && fields.empty() && width!=8 && width!=16) leaf=call_result(image,code,start,fields);
-        if (leaf && types && types->typed(start) && !width) {
-            // A void routine can leave a scratch value in the return register.
-            leaf.reset();
-            fields.clear();
-            float_result={};
+        // A known result selects the corresponding register class only.
+        // For void functions a surviving scratch value is not a result.
+        if (!no_result && !fp_width) {
+            leaf=pointer_return.empty() ? leaf_return(code,start,image.sysv_abi(),fields,&image,width) :
+                                         std::optional{pointer_return};
         }
+        if (!leaf && !no_result && !width) {
+            leaf=float_leaf(image,code,start,float_result);
+            if (fp_width && float_result.bits!=fp_width) {
+                leaf.reset();
+                float_result={};
+            }
+        }
+        if (!leaf && !width && !fp_width) fields=field_stores(code,start,image.sysv_abi());
+        if (!no_result && !fp_width && !leaf && fields.empty())
+            leaf=call_result(image,code,start,fields,width);
+        if (leaf && width<64) narrow_result=width;
         if (!image.sysv_abi() && (!fields.empty() || (leaf && (float_result.bits || leaf->find("arg")!=leaf->npos))) &&
             image.vectorcall_entry(start)) {
             leaf.reset();
@@ -2112,7 +2143,8 @@ NativeAnswer explain_function(const Image &image, std::uint32_t start, std::opti
             recent->checked_leaf = true;
     }
     const char *abi = image.sysv_abi() ? "assumes SysV integer arguments" : "assumes Win64 arguments";
-    const char *result_scope = narrow_result==8 ? "; AL result" : narrow_result==16 ? "; AX result" : "; RAX result";
+    const char *result_scope=narrow_result==8 ? "; AL result" : narrow_result==16 ? "; AX result" :
+                             narrow_result==32 ? "; EAX result" : "; RAX result";
     if (!fields.empty()) {
         NativeAnswer answer;
         answer.scope = "pseudo-C" + scope;
@@ -2123,12 +2155,32 @@ NativeAnswer explain_function(const Image &image, std::uint32_t start, std::opti
         const auto last = first + std::min<std::size_t>(limit, fields.size() - first);
         answer.limited = last < fields.size();
         if (first < last) {
+            const auto *notes=comments(image);
+            // A cold block can load a value and jump back to an earlier
+            // return. Keep execution order for rendering, address order
+            // for comment ownership. Only small leaf expressions reorder.
+            std::vector<std::size_t> order;
+            if (notes && !std::is_sorted(fields.begin(),fields.end(),[](const auto &a,const auto &b){
+                    return a.rva<b.rva;
+                })) {
+                order.reserve(fields.size());
+                for (std::size_t j=0;j<fields.size();++j) order.push_back(j);
+                std::sort(order.begin(),order.end(),[&](auto a,auto b){
+                    return std::pair{fields[a].rva,a}<std::pair{fields[b].rva,b};
+                });
+            }
             auto &line = answer.lines.emplace_back(NativeLine{fields[first].rva, {}});
             for (auto i = first; i < last; ++i) {
                 const auto &text = fields[i].text;
                 if (i > first) line.text += '\n';
                 line.text += text;
                 if (mode == NativeMode::Decompile) line.text += text == "ret" ? "();" : ";";
+                if (notes) {
+                    const auto index=order.empty() ? i : std::size_t(std::find(order.begin(),order.end(),i)-order.begin());
+                    row_comments(*notes,code,line,index,fields.size(),[&](std::size_t j){
+                        return fields[order.empty() ? j : order[j]].rva;
+                    });
+                }
             }
         }
         return answer;
@@ -2146,8 +2198,7 @@ NativeAnswer explain_function(const Image &image, std::uint32_t start, std::opti
         // pointer depth, including two-instruction accessors.
         const bool accessor = leaf->size() <= 120 && leaf->find("arg") != leaf->npos &&
             (leaf->find("mem") != leaf->npos || leaf->find("f32[") != leaf->npos || leaf->find("f64[") != leaf->npos);
-        if (mode == NativeMode::Explain && pointer_return.empty() && !accessor &&
-            !(types && types->typed(start))) {
+        if (mode == NativeMode::Explain && pointer_return.empty() && !accessor && !result_known) {
             // Both forms have an anchored row. "pseudo-C" adds one token to
             // the representation label before the return/ABI qualifications.
             const auto expression_cost = estimate(expression);
@@ -2182,9 +2233,13 @@ NativeAnswer explain_function(const Image &image, std::uint32_t start, std::opti
         }
         NativeAnswer answer;
         answer.scope = "pseudo-C" + scope + detail;
+        const auto *notes=comments(image);
+        const auto after=std::uint64_t(code.ops.rbegin()->first)+1;
         if (mode == NativeMode::Explain) {
-            if (!skip && limit)
+            if (!skip && limit) {
                 answer.lines.push_back({start, expression});
+                if (notes) notes->append_comments(answer.lines.back(),code,start,start,after);
+            }
             return answer;
         }
         const std::array<std::string, 3> rows{"fn_" + hex_rva(start) + " {", "  " + expression, "}"};
@@ -2192,9 +2247,15 @@ NativeAnswer explain_function(const Image &image, std::uint32_t start, std::opti
         const auto last = first + std::min<std::size_t>(limit, rows.size() - first);
         answer.limited = last < rows.size();
         if (first < last) {
-            auto &line = answer.lines.emplace_back(NativeLine{start, rows[first]});
-            for (auto i = first + 1; i < last; ++i)
-                line.text.append("\n").append(rows[i]);
+            auto &line = answer.lines.emplace_back(NativeLine{start, {}});
+            line.comments_rendered=notes!=nullptr;
+            for (auto i=first;i<last;++i) {
+                if (i>first) line.text+='\n';
+                line.text+=rows[i];
+                if (!notes || i>1) continue;
+                const auto tail=std::uint64_t(start)+1;
+                notes->append_comments(line,code,start,i ? tail : start,i ? after : tail);
+            }
         }
         return answer;
     }

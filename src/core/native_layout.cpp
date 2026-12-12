@@ -253,12 +253,13 @@ State stable_inputs(const Image &image,const FunctionCode &code,U32 head,const S
 
 // An incoming pointer cannot refer to a private allocation in this
 // activation. Require a fixed frame, no address escape and a normal ABI.
-// Home space, incoming slots and the red zone never qualify.
+// The SysV red zone below RSP is private only for a call-free function.
 struct LocalArea {
     std::int64_t size=0,pushed=0;
-    bool frame=false;
+    bool frame=false,red_zone=false;
     bool contains(Reg base,std::int64_t at) const {
-        if (base==ZYDIS_REGISTER_RSP) return at>=0 && at+8<=size;
+        if (base==ZYDIS_REGISTER_RSP)
+            return red_zone ? at>=-size && at+8<=0 : at>=0 && at+8<=size;
         return frame && base==ZYDIS_REGISTER_RBP && at+pushed>=-size && at+pushed+8<=0;
     }
     static LocalArea find(const Image &image,const FunctionCode &code,U32 entry) {
@@ -294,7 +295,12 @@ struct LocalArea {
                 continue;
             }
             setup=false;
-            if (!out.size) return {};
+            if (!out.size) {
+                if (!image.is_elf() || (image.bytes[7]!=0 && image.bytes[7]!=3)) return {};
+                out.red_zone=true;
+                out.size=128;
+            }
+            if (out.red_zone && ins.meta.category==ZYDIS_CATEGORY_CALL) return {};
             if (m==ZYDIS_MNEMONIC_RET) {teardown=false; continue;}
             if ((m==ZYDIS_MNEMONIC_ADD && a[0].type==ZYDIS_OPERAND_TYPE_REGISTER &&
                 a[0].reg.value==ZYDIS_REGISTER_RSP && a[1].type==ZYDIS_OPERAND_TYPE_IMMEDIATE) ||

@@ -122,7 +122,55 @@ def check(exe,root):
     full,first,second=query(f"fields {ip:x} 10",f"fields {ip:x} 1","next")
     assert full==first+second and [t for _,t in full]==["bill->state +0x18 read32","bill->count +0x1c read32"],full
 
+def bill(offset=-8, *, bp=False, before="", after="", address="", step=""):
+    base = "85" if bp else "84 24"
+    slot = bytes.fromhex(base) + struct.pack("<i", offset)
+    save = bytes.fromhex("48 89") + bytes([slot[0] | 0x38]) + slot[1:]
+    take = bytes.fromhex("48 8b") + slot
+    return ((bytes.fromhex("55 48 89 e5") if bp else b"") + bytes.fromhex(address) + save +
+            bytes.fromhex(before+" 89 46 10 "+step) + take + bytes.fromhex("8b 40 18 "+after) +
+            (b"\x5d" if bp else b"") + b"\xc3")
+
+
+def check_red_zone(exe, root):
+    from test_native_elf import sectionless
+    path = root / "bill.elf"
+    env = dict(os.environ, DFA_CACHE=str(root / "cache"))
+
+    def query(body, abi=0):
+        data = sectionless(False)
+        data[7] = abi
+        struct.pack_into("<Q", data, 24, 0)
+        data[0x200:0x200+len(body)] = body
+        struct.pack_into("<Q", data, 0x528, len(body))
+        path.write_bytes(data)
+        out = subprocess.check_output([exe, path, "--session-compact", "--gpu=off"], input=b"fields 1000\n",
+                                      timeout=20, env=env)
+        return [r["text"] for r in json.loads(out)["lines"]]
+
+    for code in [bill(), bill(-128), bill(bp=True), bill(-128, bp=True)]:
+        assert query(code) == ["arg2+0x10 write32", "arg1+0x18 read32"]
+    derived = bill(address="48 8d 7f 08")
+    assert query(derived, 3) == ["arg2+0x10 write32", "arg1+0x20 read32"]
+    for code in [bill(-129), bill(-129, bp=True), bill(-4), bill(0), bill(8, bp=True),
+                 bill(before="48 8d 4c 24 f8"), bill(before="48 89 e1"), bill(bp=True, before="48 89 e9"),
+                 bill(before="ff d0"), bill(after="ff d1"), bill(step="ff d0"), bill(step="c6 44 24 ff 00"),
+                 bill(step="48 83 ec 10 48 83 c4 10"), bill(address="48 8b 7f 08")]:
+        rows = query(code)
+        assert all("+0x18 read" not in s for s in rows), (code.hex(), rows)
+    assert "arg1+0x18 read32" not in query(bill(), 9)
+
+    # Same shape on Win64. No local allocation, no red zone.
+    code = bytes.fromhex("48 89 4c 24 f8 89 42 10 48 8b 44 24 f8 8b 40 18 c3")
+    path = root / "bill.dll"
+    path.write_bytes(program([code])[0])
+    out = subprocess.check_output([exe, path, "--session-compact", "--gpu=off"], input=b"fields 1000\n",
+                                  timeout=20, env=env)
+    assert b"arg1+0x18 read32" not in out, out
+
+
 if __name__=="__main__":
     with tempfile.TemporaryDirectory()as d:
         check(Path(sys.argv[1]).resolve(),Path(d))
+        check_red_zone(Path(sys.argv[1]).resolve(),Path(d))
     print("[PASS] Stack spill origins, reloads, joins and alias invalidation")

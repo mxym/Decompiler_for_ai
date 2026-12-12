@@ -905,7 +905,7 @@ std::optional<Value> compute(const FunctionOp &op, State &s,std::uint32_t ip=0) 
 // the low half, flags, loads, or a partial register force the normal view.
 bool division_tail(const FunctionCode &code,const FunctionOp &mul,State &s,std::uint32_t &ip,unsigned &fuel) {
     using Term=Reciprocal::Term;
-    if (s.call || s.narrow_result || mul.ins.operand_count_visible!=1 ||
+    if (s.call || (s.narrow_result && s.narrow_result<32) || mul.ins.operand_count_visible!=1 ||
         mul.ops[0].type!=ZYDIS_OPERAND_TYPE_REGISTER || mul.ops[0].size!=64) return false;
     auto a=read_reg(s,ZYDIS_REGISTER_RAX),b=read_reg(s,mul.ops[0].reg.value);
     if (!a || !b || a->literal==b->literal) return false;
@@ -1058,11 +1058,13 @@ std::optional<std::string> evaluate(const FunctionCode &code, std::uint32_t ip, 
             ins.meta.branch_type == ZYDIS_BRANCH_TYPE_FAR)
             return {};
         if ((m == ZYDIS_MNEMONIC_RET && !ins.operand_count_visible) || (s.call && ip==s.call->end)) {
-            // A proven byte/word signature permits reading just AL/AX.
+            // A known width selects AL, AX or EAX even when a larger
+            // register was written. Preserve widths of earlier reads.
             // Without it a partial write leaves the return value unknown.
             std::string result;
             if (s.narrow_result) {
-                auto low=read_reg(s,s.narrow_result==8 ? ZYDIS_REGISTER_AL : ZYDIS_REGISTER_AX);
+                auto low=read_reg(s,s.narrow_result==8 ? ZYDIS_REGISTER_AL :
+                                    s.narrow_result==16 ? ZYDIS_REGISTER_AX : ZYDIS_REGISTER_EAX);
                 if (!low) return {};
                 result=expression(*low);
                 if (proof) proof->observe(*low);
@@ -1506,6 +1508,7 @@ std::optional<std::string> evaluate_call_tail(const FunctionCode &code,const Cal
                                               bool sysv,std::vector<NativeLine> &fields) {
     State state(sysv);
     state.call=&frame;
+    if (frame.caller_bits<64) state.narrow_result=frame.caller_bits;
     for (auto &value:state.regs) value={};
     for (unsigned i=1;i<frame.surviving.size();++i) {
         const auto id=slot(static_cast<ZydisRegister>(ZYDIS_REGISTER_RAX+i));
@@ -1555,7 +1558,7 @@ std::optional<std::string> leaf_return(const FunctionCode &code, std::uint32_t e
     State state(sysv);
     state.restore=frame.restore;
     state.image=image;
-    if (declared_width==8 || declared_width==16) state.narrow_result=declared_width;
+    if (declared_width<64) state.narrow_result=declared_width;
     return evaluate(code,frame.body,std::move(state),fuel,0,&fields);
 }
 

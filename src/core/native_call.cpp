@@ -114,7 +114,7 @@ bool stack_operand(const FunctionOp &op) {
 // One straight-line caller with a balanced frame. Model the result as a
 // local at the call site, so an expression cannot duplicate or skip a call.
 std::optional<std::string> call_result(const Image &image,const FunctionCode &code,U32 start,
-                                       std::vector<NativeLine> &fields) {
+                                       std::vector<NativeLine> &fields,unsigned caller_bits) {
     if (!code.partial.empty() || code.overlap || code.ops.size()<3 || code.ops.size()>48 ||
         code.ops.rbegin()->second.ins.mnemonic!=ZYDIS_MNEMONIC_RET ||
         code.ops.rbegin()->second.ins.operand_count_visible || !fields.empty()) return {};
@@ -129,7 +129,7 @@ std::optional<std::string> call_result(const Image &image,const FunctionCode &co
     std::vector<Reg> saved;
     U32 allocated=0,ip=start;
     for (unsigned i=0;i<args.size();++i) frame.surviving[id(args[i])]=i+1;
-    bool closing=false;
+    bool closing=false,updates_result=false;
     const auto target=*call->second.direct;
     for (const auto &[at,op]:code.ops) {
         const auto &ins=op.ins;
@@ -172,6 +172,14 @@ std::optional<std::string> call_result(const Image &image,const FunctionCode &co
             const auto cat=ins.meta.category;
             if (cat==ZYDIS_CATEGORY_COND_BR || cat==ZYDIS_CATEGORY_UNCOND_BR || cat==ZYDIS_CATEGORY_CALL ||
                 m==ZYDIS_MNEMONIC_PUSH || stack_operand(op)) return {};
+            // This view represents a transformation of the call result.
+            // Narrowing an untouched RAX to the caller's declared width
+            // must not make unrelated work in other registers disappear.
+            for (unsigned i=0;i<ins.operand_count_visible;++i) {
+                const auto &v=op.ops[i];
+                if (v.type==ZYDIS_OPERAND_TYPE_REGISTER && full(v.reg.value)==ZYDIS_REGISTER_RAX &&
+                    (v.actions&ZYDIS_OPERAND_ACTION_MASK_WRITE)) updates_result=true;
+            }
             continue;
         }
         if (m==ZYDIS_MNEMONIC_RET && at==code.ops.rbegin()->first) break;
@@ -189,10 +197,11 @@ std::optional<std::string> call_result(const Image &image,const FunctionCode &co
                    reg(op.ops[0],saved.back()) && saved.back()!=ZYDIS_REGISTER_RAX) saved.pop_back();
         else return {};
     }
-    if (!closing || frame.first>=frame.end || !saved.empty() || allocated) return {};
+    if (!closing || !updates_result || frame.first>=frame.end || !saved.empty() || allocated) return {};
     const auto effects=inspect(image,target);
     if (!effects) return {};
     frame.result_bits=effects->result;
+    frame.caller_bits=caller_bits;
     for (unsigned i=0;i<frame.surviving.size();++i)
         if (effects->written&(1u<<i)) frame.surviving[i]=0;
     std::vector<NativeLine> rows;

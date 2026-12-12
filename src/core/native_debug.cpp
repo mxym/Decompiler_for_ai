@@ -728,13 +728,14 @@ struct Builder {
         require((!source.type || source.type==declaration.type) && (!die.type || die.type==declaration.type));
         return declaration;
     }
-    std::optional<std::string> linkage(const Die &function,std::string_view name) const {
+    std::optional<std::string> linkage(const Die &function,std::string_view name,bool result_only=false) const {
         // origin() has already validated these subprogram references.
         // A concrete body, abstract instance and declaration must agree.
         std::string_view raw;
         unsigned depth=0;
         for (auto *die=&function;;die=&unit.get(die->origin)) {
-            if (++depth>3 || die->has_template || (die->name.form && unit.name(*die)!=name)) return std::string{};
+            if (++depth>3 || (die->has_template && !result_only) ||
+                (die->name.form && unit.spelling(die->name,257)!=name)) return std::string{};
             if (die->storage_form) {
                 const auto text=unit.spelling({die->storage_form,die->storage},257);
                 if (text.empty() || (!raw.empty() && raw!=text)) return std::string{};
@@ -748,6 +749,49 @@ struct Builder {
             raw.find_first_not_of("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_")!=raw.npos)
             return std::string{};
         return std::string(raw);
+    }
+    DebugTypes::ReturnHint result_hint(const Die &function,const Image &image,U32 entry) {
+        using Kind=DebugTypes::ReturnHint::Kind;
+        const auto &source=origin(function);
+        const auto name=unit.spelling(function.name.form ? function.name : source.name,257);
+        if (name.empty() || name.starts_with('~') ||
+            !std::all_of(name.begin(),name.end(),[](unsigned char c){return c>=32 && c<127;}))
+            return {};
+        // Only a unique symbol at this exact address can corroborate an
+        // incomplete declaration. A hidden clone may share its linkage name.
+        const auto raw=linkage(function,name,true);
+        if (!raw || raw->empty() || image.export_label(entry,256)!=*raw ||
+            (!image.sysv_abi() && image.vectorcall_entry(entry))) return {};
+        U32 ref=function.type ? function.type : source.type;
+        if (!ref) return {Kind::Void,0};
+        for (unsigned depth=0;depth<24;++depth) {
+            const auto &t=unit.get(ref);
+            if (t.invalid || t.declaration || t.bit_size || t.bit_offset!=UINT32_MAX) return {};
+            if (t.tag==Typedef || t.tag==Const || t.tag==Volatile || t.tag==Restrict) {
+                if (!t.type) return {};
+                ref=t.type;
+                continue;
+            }
+            if (t.tag==Pointer || t.tag==Reference) {
+                if ((t.size && t.size!=8) || (!t.type && t.tag==Reference)) return {};
+                if (t.type) {
+                    const auto &target=unit.get(t.type);
+                    if (target.invalid || t.type==ref ||
+                        (target.tag!=Base && target.tag!=Structure && target.tag!=Class && target.tag!=Union &&
+                         target.tag!=Typedef && target.tag!=Const && target.tag!=Volatile && target.tag!=Restrict &&
+                         target.tag!=Pointer && target.tag!=Callable && target.tag!=Enumeration && target.tag!=Array))
+                        return {};
+                }
+                return {t.tag==Reference ? Kind::Reference : Kind::Pointer,64};
+            }
+            if (t.tag==Base && t.encoding==4 && (t.size==4 || t.size==8)) return {Kind::Float,t.size*8};
+            if (t.tag!=Base && t.tag!=Enumeration) return {};
+            const auto integer=type(ref);
+            if (!integer.bytes) return {};
+            if (integer.spelling=="bool") return {Kind::Boolean,8};
+            return {integer.spelling.starts_with("i") ? Kind::Signed : Kind::Unsigned,integer.bytes*8};
+        }
+        return {};
     }
     DebugTypes::Variable variable(const Die &die,bool allow_unnamed=false) {
         const auto &source=origin(die);
@@ -1337,7 +1381,21 @@ DebugTypes::DebugTypes(const Image &image) {
     }
 }
 DebugTypes::~DebugTypes()=default;
-std::optional<DebugTypes::Function> DebugTypes::lookup(const Image &image,std::uint32_t entry) {
+std::string DebugTypes::ReturnHint::description() const {
+    std::string text=pdb ? "PDB return " : "DWARF return ";
+    switch (kind) {
+        case Kind::Void: return text+"void";
+        case Kind::Boolean: return text+"bool";
+        case Kind::Pointer: return text+"pointer";
+        case Kind::Reference: return text+"reference";
+        case Kind::Float: return text+"f"+std::to_string(bits);
+        case Kind::Signed: return text+"i"+std::to_string(bits);
+        case Kind::Unsigned: return text+"u"+std::to_string(bits);
+        default: return {};
+    }
+}
+std::optional<DebugTypes::Function> DebugTypes::lookup(const Image &image,std::uint32_t entry,ReturnHint *hint) {
+    if (hint) *hint={};
     if (!state) return {};
     const auto code=image.at(entry,true);
     if (code.empty() || image.pe.image_base>UINT64_MAX-entry) return {};
@@ -1361,13 +1419,19 @@ std::optional<DebugTypes::Function> DebugTypes::lookup(const Image &image,std::u
         if (!selected || function->size>limit-va) return {};
         if (const auto range=image.function_range(entry))
             require(range->first==entry && function->size<=range->second-entry);
-        auto result=Builder{*selected,{},{}}.build(*function,entry,image.sysv_abi());
-        // Store both the CU start and the relative DIE. A nested lookup
-        // may have switched or evicted the owning unit before fields().
-        const U64 base=selected->data.data()-state->sections.info.data();
-        for (auto &member:result.members) if (member.union_id)
-            member.union_id=base<PdbTypes::union_tag/max_info ? base*max_info+member.union_id : 0;
-        return result;
+        Builder builder{*selected,{},{}};
+        try {
+            auto result=builder.build(*function,entry,image.sysv_abi());
+            // Store both the CU start and the relative DIE. A nested lookup
+            // may have switched or evicted the owning unit before fields().
+            const U64 base=selected->data.data()-state->sections.info.data();
+            for (auto &member:result.members) if (member.union_id)
+                member.union_id=base<PdbTypes::union_tag/max_info ? base*max_info+member.union_id : 0;
+            return result;
+        } catch (const Unavailable &) {
+            if (hint) *hint=builder.result_hint(selected->dies[function->index],image,entry);
+            return {};
+        }
     } catch (const Unavailable &) {
         if (!state->ranges) state.reset(); // keep a malformed address index from being read again
         return {};
