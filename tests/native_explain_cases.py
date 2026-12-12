@@ -48,6 +48,9 @@ def check_explain_cases(exe, directory, program):
         "invalid_opcode": "89 02 0f b9 c0 31 c0 c3",
         "far_return": "89 c8 83 c0 01 cb",
         "min_store": "39 d1 0f 47 ca 41 89 08 c3",
+        "min_landing": "85 c0 74 02 89 01 39 d1 41 89 d0 44 0f 46 c1 45 89 01 c3",
+        "min_interrupted": "85 c0 74 04 89 01 39 d1 41 89 d0 44 0f 46 c1 45 89 01 c3",
+        "max_scheduled": "4c 39 ca 49 89 d2 4d 0f 4c d1 4c 89 11 c3",
         "min_side_entry": "75 02 39 d1 0f 47 ca 41 89 08 c3",
         "select_flags": "39 d1 0f 47 ca 11 d0 41 89 08 c3",
         "select_memory": "39 d1 0f 47 08 41 89 08 c3",
@@ -426,6 +429,9 @@ def check_explain_cases(exe, directory, program):
     assert "return u8(arg1)" in text["byte_widened"],text["byte_widened"]
     assert all(part in text["byte_merge"] for part in ("return ", "arg1", "0xffffff00", "u8(arg2)")),text["byte_merge"]
     assert "ecx = min(u32(ecx), u32(edx));" in text["min_store"],text["min_store"]
+    assert "r8d = min(u32(ecx), u32(edx));" in text["min_landing"],text["min_landing"]
+    assert "cmovbe" in text["min_interrupted"] and "min(" not in text["min_interrupted"],text["min_interrupted"]
+    assert "r10 = max(i64(rdx), i64(r9));" in text["max_scheduled"],text["max_scheduled"]
     for name in ("min_side_entry","select_flags","select_memory"):
         assert "min(" not in text[name] and "cmovnbe " in text[name],(name,text[name])
     assert "mem8[rdx] = ((ecx & 4) != 0);" in text["set_mask"],text["set_mask"]

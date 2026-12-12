@@ -316,8 +316,13 @@ def packed_win64(issue=None):
     return exported_pe(info, abbrev, body, raw if issue != "link" else b"_Z5wrongv\0", issue)
 
 
-def exported_pe(info, abbrev, body, raw, issue=None):
-    data = with_pe({".debug_info": info, ".debug_abbrev": abbrev})
+def exported_pe(info, abbrev, body, raw, issue=None, frames=None, locations=None):
+    sections = {".debug_info": info, ".debug_abbrev": abbrev}
+    if frames:
+        sections[".debug_frame"] = frames
+    if locations:
+        sections[".debug_loclists"] = locations
+    data = with_pe(sections)
     data[0x420:0x420+len(body)] = body
     struct.pack_into("<II", data, 0x98+112, 0x2020, 0x90)
     struct.pack_into("<7I", data, 0x62c, 0x20a0, 1, 1, 1, 0x2050, 0x2054, 0x2058)
@@ -478,7 +483,7 @@ def linked_call(issue=None, hint=None):
     return data
 
 
-def pointer_result(issue=None):
+def pointer_result(issue=None, win=False):
     # Cursor first(Cursor*) returns a complete one-pointer class by value.
     # Clang often marks DW_CC_pass_by_value. GCC may omit it.
     abbrev = bytearray()
@@ -496,8 +501,19 @@ def pointer_result(issue=None):
     code(7, 5, 0, 3, 8, 0x49, 19, 2, 24)
     code(8, 0x2e, 0, 0x4c, 11)
     code(9, 0x1c, 0, 0x49, 19, 0x38, 11)
+    code(10, 0x2e, 0, 3, 8)
     abbrev.append(0)
     body = bytes.fromhex("8a 07 c3" if issue == "partial" else "48 8b 07 c3")
+    if win:
+        body = bytes.fromhex({
+            "guard": "48 8b 01 48 85 c0 74 03 48 8b 00 c3",
+            "defined": "31 c0 48 8b 11 48 85 d2 74 03 48 8b 02 c3",
+            "hidden": "48 89 d0 c3",
+            "branch": "48 8b 01 48 85 c0 74 03 48 8b 02 c3",
+            "narrow": "66 31 d2 48 89 d0 c3",
+            "call": "e8 0b 00 00 00 c3",
+            "jump": "eb 10 c3",
+        }.get(issue, "48 8b 01 c3"))
     info = bytearray(struct.pack("<IHBBIB", 0, 5, 1, 8, 0, 1))
     node = len(info)
     info += b"\x02Cursor\0\x08" if issue == "ambiguous" else b"\x02Node\0\x08"
@@ -514,19 +530,27 @@ def pointer_result(issue=None):
         info += b"\x08\x01"
     if issue == "base":
         info += b"\x09" + u32(node) + b"\0"
+    if issue == "destructor":
+        info += b"\x0a~Cursor\0"
     info += b"\0"
     argument = len(info)
     info += b"\x03" + u32(node if issue == "ambiguous" else cursor)
     raw = b"_Z5firstP6Cursor\0"
-    info += b"\x06first\0" + u32(cursor) + struct.pack("<QI", 0x401020, len(body)) + raw
+    va = 0x140001020 if win else 0x401020
+    info += b"\x06first\0" + u32(cursor) + struct.pack("<QI", va, len(body)) + raw
     if issue != "no_input":
-        info += b"\x07list\0" + u32(argument) + bytes([1, 0x54 if issue == "sret" else 0x55])
+        first, second = (0x52, 0x51) if win else (0x55, 0x54)
+        info += b"\x07list\0" + u32(argument) + bytes([1, second if issue == "sret" else first])
     info += b"\0\0"
     info[:4] = u32(len(info)-4)
-    data = with_elf({".debug_info": info, ".debug_abbrev": abbrev})
-    data[0x220:0x220+len(body)] = body
     if issue == "identity":
         raw = b"_Z5otherP6Cursor\0"
+    if win:
+        cie = bytes.fromhex("14 00 00 00 ff ff ff ff 01 00 01 78 20 0c 07 08 a0 01 00 00 00 00 00 00")
+        fde = struct.pack("<IIQQ", 20, 0, va, len(body))
+        return exported_pe(info, abbrev, body, raw, frames=None if issue == "frame" else cie+fde)
+    data = with_elf({".debug_info": info, ".debug_abbrev": abbrev})
+    data[0x220:0x220+len(body)] = body
     return named_function(data, raw, len(body))
 
 
@@ -670,6 +694,7 @@ def mixed_record(issue=None, win=False):
     # (double, Order*, float, unsigned) occupies XMM0, RDI, XMM1, RSI.
     # The integer return intentionally reads only the two GPR inputs.
     abbrev = bytearray()
+    stacked = win and issue and issue.startswith("stack_")
 
     def code(i, tag, children, *attrs):
         abbrev.extend((i, tag, children, *attrs, 0, 0))
@@ -679,9 +704,11 @@ def mixed_record(issue=None, win=False):
     code(3, 0x13, 1, 3, 8, 0x0b, 11)
     code(4, 0x0d, 0, 3, 8, 0x49, 19, 0x38, 11)
     code(5, 0x10 if issue == "reference" else 0x0f, 0, 0x49, 19)
-    code(6, 0x2e, 1, 3, 8, 0x49, 19, 0x11, 1, 0x12, 6, *([0x6e, 8] if win else []))
+    code(6, 0x2e, 1, 3, 8, 0x49, 19, 0x11, 1, 0x12, 6, *([0x6e, 8] if win else []),
+         *([0x40, 24] if stacked else []))
     code(7, 5, 0, 3, 8, 0x49, 19, 2, 24)
     code(8, 0x18, 0)
+    code(9, 5, 0, 3, 8, 0x49, 19, 2, 23)
     abbrev.append(0)
     leaf = bool(issue and issue.startswith("scalar_"))
     pe = win or issue == "win"
@@ -701,14 +728,20 @@ def mixed_record(issue=None, win=False):
     pointer = len(info)
     info += b"\x05" + u32(record)
     body = bytes.fromhex("f2 0f 58 47 08 c3" if leaf else "8b 47 04 01 f0 c3")
+    stack_leaf = issue in ("stack_leaf", "stack_width")
     if win:
         body = bytes.fromhex("f2 0f 58 42 08 c3" if leaf else "8b 42 04 44 01 c8 c3")
         if issue == "holes":
             body = bytes.fromhex("8b 41 04 44 01 c0 c3")
         raw = b"_Z5totaldR5Orderfj\0" if issue == "reference" else b"_Z5totaldP5Orderfj\0"
-    info += b"\x06total\0" + u32(wide if leaf else scalar) + struct.pack("<QI", va, len(body))
+        if stacked:
+            body = bytes.fromhex("f2 0f 10 44 24 28 c3" if stack_leaf else "8b 44 24 28 c3")
+            raw = raw[:-1]+(b"df\0" if issue == "stack_leaf" else b"ff\0" if stack_leaf or issue == "stack_float" else b"jf\0")
+    info += b"\x06total\0" + u32(wide if leaf or stack_leaf else scalar) + struct.pack("<QI", va, len(body))
     if win:
         info += raw
+    if stacked:
+        info += b"\x01\x57" if issue == "stack_rsp" else b"\x01\x9c"
 
     def param(name, ref, expr):
         info.extend(b"\x07" + name + b"\0" + u32(ref) + bytes([len(expr)]) + expr)
@@ -723,10 +756,29 @@ def mixed_record(issue=None, win=False):
     if issue == "stack":
         for i, reg in enumerate((0x51, 0x52, 0x58, 0x59, 0x50)):
             param(f"item{i}".encode(), scalar, bytes([reg]))
+    frames = locations = None
+    if stacked:
+        if issue.startswith("stack_loc"):
+            info += b"\x09tip\0" + u32(scalar) + u32(12)
+            skip = issue == "stack_loc_late"
+            change = 3 if issue == "stack_loc_overlap" else 4
+            rows = b"\x08" + struct.pack("<QB", va+skip, 4-skip) + b"\x02\x91\x20"
+            rows += b"\x08" + struct.pack("<QB", va+change, 1) + b"\x01\x50\0"
+            locations = struct.pack("<IHBBI", len(rows)+8, 5, 8, 0, 0) + rows
+        else:
+            typ = wide if issue == "stack_leaf" else single if issue in ("stack_width", "stack_float") else scalar
+            param(b"tip", typ, b"\x91\x20\x93\x04" if issue == "stack_piece" else b"\x91\x20")
+        param(b"rate", single, b"\x91\x20" if issue == "stack_duplicate" else b"\x91\x28")
+        cie = bytes.fromhex("14 00 00 00 ff ff ff ff 01 00 01 78 20 0c 07 08 a0 01 00 00 00 00 00 00")
+        rules = bytes.fromhex("0e 10 00 00") if issue == "stack_cfa" else bytes(4)
+        fde = struct.pack("<IIQQ", 24, 0, va, len(body)+(issue=="stack_extent")) + rules
+        if issue != "stack_missing":
+            frames = cie + fde * (2 if issue == "stack_conflict" else 1)
     info += b"\0\0"
     info[:4] = u32(len(info)-4)
     if win:
-        return exported_pe(info, abbrev, body, b"_Z5totaldP5Orderfd\0" if issue == "identity" else raw)
+        return exported_pe(info, abbrev, body, b"_Z5totaldP5Orderfd\0" if issue == "identity" else raw,
+                           frames=frames, locations=locations)
     data = (with_pe if pe else with_elf)({".debug_info": info, ".debug_abbrev": abbrev})
     start = 0x420 if pe else 0x220
     data[start:start+len(body)] = body
@@ -1212,6 +1264,14 @@ def check(exe, root):
         answer = query(pointer_result(kind))
         assert "DWARF Cursor first(Cursor* list), .item in RAX" in answer["scope"], answer
         assert "return list->item" in str(answer["lines"]), answer
+    # A hidden second argument must be excluded on every reachable path.
+    for kind in (None, "guard", "defined"):
+        answer = query(pointer_result(kind, win=True))
+        assert "DWARF Cursor first(Cursor* list), .item in RAX" in answer["scope"], answer
+    for kind in ("hidden", "branch", "narrow", "call", "jump", "indirect", "multiple", "offset",
+                 "sret", "virtual", "base", "identity", "frame", "destructor"):
+        answer = query(pointer_result(kind, win=True))
+        assert ".item in RAX" not in answer["scope"], (kind, answer)
     partial = query(pointer_result("partial"), "--decompile=1020")
     assert "return " not in str(partial["lines"]), partial
     for kind in ("indirect", "multiple", "offset", "padding", "virtual", "base", "sret",
@@ -1309,6 +1369,15 @@ def check(exe, root):
         assert "tax" not in str(query(mixed, "--explain=entry")), answer
     body = query(mixed_record("holes", win=True), "--decompile=1020")["lines"]
     assert not any(word in str(body) for word in ("price", "fee", "tax", "units")), body
+    # Win64's fifth argument at CFA+32 starts 40 bytes above entry RSP.
+    for kind in ("int", "float", "loc", "leaf", "width"):
+        answer = query(mixed_record("stack_"+kind, win=True))
+        assert "f32 rate@rsp+48" in answer["scope"] and "xmm5" not in answer["scope"], answer
+        assert ("tip" in str(answer["lines"])) == (kind in ("int", "loc", "leaf")), answer
+    for kind in ("missing", "conflict", "cfa", "extent", "duplicate", "piece", "rsp",
+                 "loc_late", "loc_overlap"):
+        answer = query(mixed_record("stack_"+kind, win=True))
+        assert "rate@" not in answer["scope"] and "tip" not in str(answer["lines"]), (kind, answer)
     for kind in ("duplicate", "piece", "missing", "dense", "gpr", "variadic", "stack", "identity"):
         answer = query(mixed_record(kind, win=True))
         assert "tax@xmm" not in answer["scope"] and "order" not in str(answer["lines"]), (kind, answer)

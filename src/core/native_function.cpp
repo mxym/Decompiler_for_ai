@@ -1241,12 +1241,15 @@ void delayed_comparison(const Image &image,FunctionCode &code,OpIterator branch,
         const auto next=it->first;
         auto &[ip,op]=*--it;
         const auto &ins=op.ins;
-        if (ip+ins.length!=next || op.incoming || op.folded || (ins.attributes&special_prefix) ||
+        if (ip+ins.length!=next || op.folded || (ins.attributes&special_prefix) ||
             ins.operand_count_visible!=2) return;
         const auto &dst=op.ops[0],&src=op.ops[1];
         const auto m=ins.mnemonic;
         if (m==ZYDIS_MNEMONIC_TEST || m==ZYDIS_MNEMONIC_CMP) {
-            if (!n || !ins.cpu_flags || (test.live_flags_after & written_flags(*ins.cpu_flags)) ||
+            // An edge to the comparison itself still executes it. Keep
+            // its label, and never admit an edge to an intervening move.
+            if (!n || (op.incoming && test.ins.meta.category!=ZYDIS_CATEGORY_CMOV) ||
+                !ins.cpu_flags || (test.live_flags_after & written_flags(*ins.cpu_flags)) ||
                 dst.type!=ZYDIS_OPERAND_TYPE_REGISTER || src.type==ZYDIS_OPERAND_TYPE_MEMORY ||
                 !integer_operand(dst) || !integer_operand(src) ||
                 !comparison_supported(op,j) || !comparison_supported(op,opposite(j)) ||
@@ -1259,7 +1262,7 @@ void delayed_comparison(const Image &image,FunctionCode &code,OpIterator branch,
             test.compare_back=static_cast<std::uint8_t>(n+1);
             return;
         }
-        if (n==changed.size() || (m!=ZYDIS_MNEMONIC_MOV && m!=ZYDIS_MNEMONIC_LEA &&
+        if (op.incoming || n==changed.size() || (m!=ZYDIS_MNEMONIC_MOV && m!=ZYDIS_MNEMONIC_LEA &&
             m!=ZYDIS_MNEMONIC_MOVZX && m!=ZYDIS_MNEMONIC_MOVSX && m!=ZYDIS_MNEMONIC_MOVSXD) ||
             !integer_operand(dst) || !integer_operand(src)) return;
         changed[n]=dst.type==ZYDIS_OPERAND_TYPE_REGISTER ? full_register(dst.reg.value) : ZYDIS_REGISTER_NONE;
@@ -1888,20 +1891,25 @@ void index_compact_rows(const Image &image,const FunctionCode &code,FunctionBody
 // exact update (SUB stays -=, never DEC) together with the branch on
 // its result. Do not hide any additional local observer of these flags.
 bool flags_escape(const FunctionCode &code,decltype(FunctionCode::ops)::const_iterator it,
-                  ZyanU32 bits,unsigned &budget) {
+                  ZyanU32 bits,unsigned &budget,const Image *imports) {
     for (unsigned n=0;n<20 && budget && it!=code.ops.end();++n) {
         --budget;
         const auto &[ip,op]=*it;
         const auto &ins=op.ins;
         if (ins.mnemonic==ZYDIS_MNEMONIC_RET) return ins.meta.branch_type==ZYDIS_BRANCH_TYPE_NEAR;
         if (ins.mnemonic==ZYDIS_MNEMONIC_JMP && ins.meta.branch_type==ZYDIS_BRANCH_TYPE_NEAR) {
-            if (!op.destination) return !op.remote_label;
+            if (!op.destination) return !op.remote_label && !imports;
             if (!op.direct) return false;
             it=code.ops.find(*op.direct);
             continue;
         }
         if (ins.meta.category==ZYDIS_CATEGORY_CALL) {
             if (op.linked() || ins.meta.branch_type!=ZYDIS_BRANCH_TYPE_NEAR) return false;
+            // For a plain comparison, keep the opcode across unknown
+            // calls and helpers that could take private flag arguments.
+            if (imports && (op.direct ? import_thunk_name(*imports,*op.direct).empty() :
+                ins.operand_count_visible!=1 || import_target(*imports,ip,ins,op.ops[0],false,false).empty()))
+                return false;
             if (op.no_return) return true;
         } else {
             const auto flags=flag_access(ins);
@@ -1916,24 +1924,35 @@ bool flags_escape(const FunctionCode &code,decltype(FunctionCode::ops)::const_it
     return false;
 }
 
-bool compact_store_test(const Image &image,const FunctionCode &code,const BodyRow &store,
-                        const BodyRow &test,unsigned &budget) {
-    if (!budget || store.kind!=BodyRowKind::Assembly || !test.conditional() ||
+bool compact_flag_test(const Image &image,const FunctionCode &code,const BodyRow &store,
+                       const BodyRow &test,unsigned &budget) {
+    if (!budget || !test.conditional() ||
         store.indented!=test.indented || test.op->incoming || !test.op->direct || !test.op->destination ||
         test.op->comparisons || test.op->compare_back || (test.op->ins.attributes&special_prefix) ||
         test.op->pair!=FunctionOp::Single ||
         test.region==RegionForm::While || test.region==RegionForm::WhileTaken ||
         store.rva+store.op->ins.length!=test.rva || !store.op->ins.cpu_flags ||
-        !memory_test(*store.op,test.op->ins.mnemonic) || code.overlap || code.fragment ||
+        code.overlap || code.fragment ||
         !code.partial.empty() || !code.switches.empty() || !code.jumps.empty() ||
         code.transfers.contains(store.rva) || code.transfers.contains(test.rva) ||
         (image.project && !image.project->label(test.rva).empty())) return false;
+    const bool compare=store.kind==BodyRowKind::ShortAssembly;
+    if (compare) {
+        const auto &writer=*store.op;
+        const auto j=test.op->ins.mnemonic;
+        if (!image.has_imports() || image.project || test.compact_label || test.op->tests_result ||
+            (writer.ins.mnemonic!=ZYDIS_MNEMONIC_CMP && writer.ins.mnemonic!=ZYDIS_MNEMONIC_TEST) ||
+            (writer.ins.attributes&special_prefix) || !comparison_supported(writer,j) ||
+            !comparison_supported(writer,opposite(j))) return false;
+    } else if (!memory_test(*store.op,test.op->ins.mnemonic)) return false;
     const auto branch=code.ops.find(test.rva);
     if (branch==code.ops.end() || &branch->second!=test.op) return false;
     const auto next=std::next(branch);
     const auto bits=test.op->live_flags_after & written_flags(*store.op->ins.cpu_flags);
+    const auto imports=compare ? &image : nullptr;
     return bits && next!=code.ops.end() && test.rva+test.op->ins.length==next->first &&
-           flags_escape(code,next,bits,budget) && flags_escape(code,code.ops.find(*test.op->direct),bits,budget);
+           flags_escape(code,next,bits,budget,imports) &&
+           flags_escape(code,code.ops.find(*test.op->direct),bits,budget,imports);
 }
 
 // A landing label and its first operation have the same evidence address.
@@ -2053,18 +2072,18 @@ void compact_labels(const Image &image,const FunctionCode &code,FunctionBody &bo
                 continue;
             }
         }
-        if (label.kind==BodyRowKind::Assembly && i+1<size &&
-            compact_store_test(image,code,label,body.compact_at(id_at(i+1)),budget)) {
+        if ((label.kind==BodyRowKind::Assembly || label.kind==BodyRowKind::ShortAssembly) && i+1<size &&
+            compact_flag_test(image,code,label,body.compact_at(id_at(i+1)),budget)) {
             auto row=body.compact_at(id_at(i+1));
-            row.kind=BodyRowKind::StoreCondition;
+            row.kind=BodyRowKind::FlagCondition;
             row.rva=label.rva;
             row.count=2;
             row.compact_label=label.compact_label;
             row.text.clear();
             ensure_index();
-            index[kept++]=body.rows.size()+body.alternatives.size();
+            // Revisit the combined row so it can keep a single inline action.
+            index[i+1]=body.rows.size()+body.alternatives.size();
             body.alternatives.push_back(std::move(row));
-            ++i;
             stores=true;
             continue;
         }
@@ -2082,7 +2101,8 @@ void compact_labels(const Image &image,const FunctionCode &code,FunctionBody &bo
         // one statement inside a guard. Reuse the existing row and keep
         // lazy rendering, the original decompile page and the guard RVA.
         if (i+2<size && !label.has_action() &&
-            (label.kind==BodyRowKind::Condition || label.kind==BodyRowKind::LoadedCondition) &&
+            (label.kind==BodyRowKind::Condition || label.kind==BodyRowKind::LoadedCondition ||
+             label.kind==BodyRowKind::FlagCondition) &&
             (label.region==RegionForm::If || (label.op->guard && !label.op->inline_guard))) {
             const auto action=id_at(i+1);
             const auto &mid=body.compact_at(action),&close=body.compact_at(id_at(i+2));
@@ -2384,8 +2404,11 @@ std::string render_condition(const Image &image, const FunctionCode &code, const
                      row.region==RegionForm::BreakUnless;
     std::string result = latch ? "} while (" : loop ? "while (" :
                          row.region==RegionForm::ElseIf ? "} else if (" : "if (";
-    if (row.kind==BodyRowKind::StoreCondition) {
-        result+=store_predicate(image,it->first,it->second,guard ? opposite(op.ins.mnemonic) : op.ins.mnemonic,true,true);
+    if (row.kind==BodyRowKind::FlagCondition) {
+        const auto j=guard ? opposite(op.ins.mnemonic) : op.ins.mnemonic;
+        const auto m=it->second.ins.mnemonic;
+        result+=(m==ZYDIS_MNEMONIC_CMP || m==ZYDIS_MNEMONIC_TEST) ? predicate(image,it,j,true)
+            : store_predicate(image,it->first,it->second,j,true,true);
         std::advance(it,2);
     } else if (op.compare_back) {
         result+=predicate(image,std::prev(it,op.compare_back),
@@ -2440,13 +2463,13 @@ std::string render_select(const Image &image,const FunctionCode &code,const Body
     if (select.ins.meta.category==ZYDIS_CATEGORY_SETCC)
         return assignment+"("+predicate(image,cmp,branch,false)+")"+end;
     const auto src=reg(select.ops[1].reg.value);
-    if (row.count==1 && writer.ins.mnemonic==ZYDIS_MNEMONIC_CMP && writer.ops[0].type==ZYDIS_OPERAND_TYPE_REGISTER &&
+    const auto other=row.count==1 ? dst : value(image,first->first,first->second,first->second.ops[1]);
+    if (writer.ins.mnemonic==ZYDIS_MNEMONIC_CMP && writer.ops[0].type==ZYDIS_OPERAND_TYPE_REGISTER &&
         writer.ops[1].type==ZYDIS_OPERAND_TYPE_REGISTER) {
         auto bound=register_extremum(branch,writer.ops[0].size,reg(writer.ops[0].reg.value),
-                                     reg(writer.ops[1].reg.value),src,dst);
+                                     reg(writer.ops[1].reg.value),src,other);
         if (bound) return assignment+*bound+end;
     }
-    const auto other=row.count==1 ? dst : value(image,first->first,first->second,first->second.ops[1]);
     return assignment+"("+predicate(image,cmp,branch,compact,select.ops[0].size)+" ? "+src+" : "+other+")"+end;
 }
 
@@ -2528,7 +2551,7 @@ const std::string &render_row(const Image &image, const FunctionCode &code, Func
                            (m == 0 ? memory + "," + regs : regs + "," + memory);
             }
         } else if (row.kind == BodyRowKind::Condition || row.kind==BodyRowKind::LoadedCondition ||
-                   row.kind==BodyRowKind::StoreCondition ||
+                   row.kind==BodyRowKind::FlagCondition ||
                    (compact && row.kind==BodyRowKind::ShortAssembly && row.compact_exit())) {
             row.text = render_condition(image, code, row, compact);
             if (compact && row.has_action())

@@ -132,6 +132,20 @@ def check(exe, root):
     full, _ = pe("48 89 cb 89 c2 c1 e2 04 89 d9", note="")
     assert "edx = u32(eax) << 4, ecx = entry.ecx" in full, full
 
+    # An unbound snapshot can span a single independent arithmetic
+    # instruction. Keep its write, address inputs and exact ordering.
+    setup = "89 da c1 e1 03 41 b8 09000000"
+    full, brief = pe(setup, note="")
+    line = "call(sub_1000, edx = ebx, ecx <<= 3, r8d = 9);"
+    assert line in full and "call +0x1000 [edx=ebx,ecx<<=3,r8d=9]" in brief, (full, brief)
+    page, raw = run(exe, path, [f"decompile 1010 1 {full.splitlines().index(line)}", "asm @1 4"])
+    assert text(page) == line and [v["rva"] for v in raw["lines"]] == [0x1014, 0x1016, 0x1019, 0x101f]
+    assert "edx = ebx;\ncall(sub_1000, ecx += edx);" in pe("89 da 01 d1", note="")[0]
+    assert "edx = ecx;\ncall(sub_1000, ecx <<= 3);" in pe("89 ca c1 e1 03", note="")[0]
+    assert "edx = mem32[rbx+4];\ncall(" in pe("8b 53 04 03 4f 08", note="")[0]
+    assert "if (eax) edx=ebx\ncall " in pe("85 c0 74 02 "+setup, note="")[1]
+    assert line not in pe(setup, note="1016 ; scale\n")[0]
+
     # A later setup overwrites the copy's source. Fuse the copy only
     # if the old value still has a precise, independent name.
     swap = "48 89 ca 4c 89 c9"
@@ -677,6 +691,44 @@ def check_call_setup_extras(exe, root):
     assert "edi = 0, esi = 0, edx = 0, ecx = 0, r8d = 0, r9d = 0, eax = 0);" in wide, wide
 
 
+def check_automatic_call_extras(exe, root):
+    from test_native_pdb import image, pdb
+    from test_native_debug import metadata, with_elf
+
+    path = root/"automatic.dll"
+    symbols = path.with_suffix(".pdb")
+    symbols.write_bytes(pdb())
+
+    def pe(setup, note=""):
+        data = image(symbols)
+        code = bytes.fromhex(setup+" 41 ff d3")
+        data[0x3b0:0x3bf] = code.ljust(14, b"\x90")+b"\xc3"
+        path.write_bytes(data)
+        view, = run(exe, path, ["decompile 11b0"], note)
+        assert "PDB void local_post(" in view["scope"]
+        return text(view)
+
+    store = "c7 44 24 20 01000000"
+    assert "call(r11, edx = esi, mem32[rsp+32] = 1);" in pe("89 f2 "+store)
+    assert "call(r11, mem32[rsp+32] = 1, edx = esi);" in pe(store+" 89 f2")
+    # A register spill, another memory read, or a project note stays separate.
+    assert "call(r11);" in pe("89 f2 89 74 24 20")
+    assert "call(r11);" in pe("8b 13 "+store)
+    assert "call(r11);" in pe("89 f2 "+store, "11b2 ; save amount\n")
+
+    path = root/"automatic.so"
+    # This DWARF fixture's range and both ELF symbols span ten bytes.
+    data = with_elf(metadata(0x401020, issue="range"))
+    for off in (0x440, 0x540):
+        struct.pack_into("<Q", data, off, 10)
+    data[0x200:0x204] = bytes.fromhex("8d 04 37 c3")
+    data[0x220:0x22a] = bytes.fromhex("89 df 31 c0 e8 d7ffffff c3")
+    path.write_bytes(data)
+    view, raw = run(exe, path, ["decompile 1020 1", "asm @1 3"])
+    assert "DWARF u16 add_tax(" in view["scope"] and text(view) == "call(invoice, edi = ebx, eax = 0);", view
+    assert [v["rva"] for v in raw["lines"]] == [0x1020, 0x1022, 0x1024]
+
+
 def check_repeated_imports(exe, root):
     path = root/"pricing.dll"
     def imported(module, ordinal=False):
@@ -703,6 +755,28 @@ def check_repeated_imports(exe, root):
     assert all(text(r).count(module+"!ReportCost") == 2 for r in (full, raw)), (full, raw)
     assert "iat[a.dll!ReportCost]" in text(imported("a.dll")[0])
     assert module+"!#9" in text(imported(module, ordinal=True)[0])
+
+    # The comparison can be the condition itself in the compact view.
+    # Its flags must remain explicit if a later local instruction observes
+    # them or the callee is not a known import.
+    imported("prices.dll")
+    data = bytearray(path.read_bytes())
+    def guard(test="85 d2", tail="c3", callee=None, note=""):
+        before = bytes.fromhex("89 11 "+test)
+        direct = b"\xff\x15"+struct.pack("<i", 0x1080-len(before)-8)
+        call = direct if callee is None else bytes.fromhex(callee)
+        body = before+bytes([0x74,len(call)])+call+bytes.fromhex(tail)
+        data[0x200:0x200+len(body)] = body
+        path.write_bytes(data)
+        return run(exe,path,["explain entry", "decompile entry", "function-asm entry"],note)
+    brief, full, raw = guard()
+    assert "if (edx)" in text(brief) and "test edx" not in text(brief), brief
+    assert "flags = test32" in text(full) and "test edx, edx" in text(raw), (full,raw)
+    memory = text(guard("83 79 04 00")[0])
+    assert memory.count("[rcx+4]")==1 and "cmp " not in memory and "if (" in memory, memory
+    for answer in (guard(tail="11 c0 c3")[0], guard(callee="ff d0")[0],
+                   guard(note="1004 ; compare cost\n")[0]):
+        assert "test edx" in text(answer) or "test32" in text(answer), answer
 
 
 def check_cpp_imports(exe, root):
@@ -1044,6 +1118,7 @@ if __name__ == "__main__":
         check_jump_setup(Path(sys.argv[1]).resolve(), Path(tmp))
         check_guarded_signature(Path(sys.argv[1]).resolve(), Path(tmp))
         check_call_setup_extras(Path(sys.argv[1]).resolve(), Path(tmp))
+        check_automatic_call_extras(Path(sys.argv[1]).resolve(), Path(tmp))
         check_repeated_imports(Path(sys.argv[1]).resolve(), Path(tmp))
         check_cpp_imports(Path(sys.argv[1]).resolve(), Path(tmp))
         check_lifetime_aliases(Path(sys.argv[1]).resolve(), Path(tmp))

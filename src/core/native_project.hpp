@@ -42,6 +42,13 @@ public:
         if (lane>=floating_inputs.size() || floating_inputs[lane].bits!=bits || !find(entry)) return {};
         return floating_inputs[lane].name;
     }
+    std::string_view win64_stack_float(std::uint32_t entry,std::uint64_t offset,unsigned bits) const {
+        const auto *item=find(entry);
+        if (!item || offset<40 || offset%8 || offset/8>item->parameters.size()) return {};
+        const auto &v=item->parameters[static_cast<std::size_t>(offset/8-1)];
+        if ((bits==32 && v.type=="f32") || (bits==64 && v.type=="f64")) return v.name;
+        return {};
+    }
     unsigned return_width(std::uint32_t entry) const {
         const auto *item=find(entry);
         return item ? item->result.bits : 0;

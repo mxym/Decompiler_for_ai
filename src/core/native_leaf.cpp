@@ -1414,6 +1414,11 @@ struct FloatState {
         Scalar value{"",bits,0,Atom,bit};
         if (!integers.sysv && v.mem.base==ZYDIS_REGISTER_RSP && v.mem.index==ZYDIS_REGISTER_NONE && v.mem.segment==ZYDIS_REGISTER_SS &&
             v.mem.disp.value>=40 && !(v.mem.disp.value%8)) {
+            const auto name=types ? types->win64_stack_float(entry,v.mem.disp.value,bits) : std::string_view{};
+            if (source_name(name)) {
+                value.text=name;
+                return value;
+            }
             value.text="arg"+std::to_string(v.mem.disp.value/8);
             value.typed=float_type(bits)+"("+value.text+")";
             return value;

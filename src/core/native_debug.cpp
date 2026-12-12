@@ -84,6 +84,13 @@ struct PeFrames {
         require(it!=ranges.end() && it->begin==begin && it->end-begin==size);
         return data.subspan(it->offset+24,field<U32>(data,it->offset)-20);
     }
+    // index() validated the CIE's initial CFA=RSP+8. Only the entry
+    // position is used here. Do not reuse it after a prologue.
+    void verify_entry(U64 begin,U32 size) {
+        const auto rules=instructions(begin,size);
+        const auto first=std::find_if(rules.begin(),rules.end(),[](auto op){return op!=0;});
+        require(first==rules.end() || (*first>0x40 && *first<0x80 && (*first&63u)<=size));
+    }
 };
 
 struct Sections {
@@ -1029,31 +1036,6 @@ struct Builder {
         }
         return {};
     }
-    // A complete, naturally placed data pointer occupying the entire
-    // object is one SysV INTEGER eightbyte. Check the concrete argument
-    // locations separately: a hidden result pointer would consume RDI.
-    DebugTypes::Variable pointer_result(const Die &record,std::string_view function) {
-        const auto name=unit.name(record);
-        require(!record.invalid && !record.declaration && !record.indirect && !record.has_template &&
-                record.size==8 && !record.bit_size && record.bit_offset==UINT32_MAX &&
-                record_name(name) && name!=function);
-        unit.children(record,[&](const Die &child) {
-            require(++examined<=4096);
-            if (child.tag==Typedef || (child.tag==Subprogram && !child.virtual_method)) return;
-            require(child.tag==Member && result.result_member.empty() && !child.invalid && !child.artificial &&
-                    !child.declaration && !child.location && (!child.size || child.size==8) &&
-                    !child.bit_size && child.bit_offset==UINT32_MAX && identifier(unit.name(child)));
-            const auto &pointer=unit.get(child.type);
-            require(pointer.tag==Pointer && !pointer.invalid && !pointer.declaration &&
-                    !pointer.bit_size && pointer.bit_offset==UINT32_MAX && (!pointer.size || pointer.size==8));
-            const auto &target=unit.get(pointer.type);
-            require((target.tag==Structure || target.tag==Class) && !target.invalid && target.size &&
-                    !target.declaration && identifier(unit.name(target)));
-            result.result_member=unit.name(child);
-        });
-        require(!result.result_member.empty());
-        return {std::string(name),std::string(function)};
-    }
     // A nested iterator typedef can name the same concrete record as
     // the receiver. Compare their actual DIE identities, never names alone.
     const Die &unalias(U32 ref,U32 bytes=0) const {
@@ -1065,32 +1047,47 @@ struct Builder {
         }
         return *die;
     }
-    // A pair of like, contiguous 32-bit scalars. Reject inheritance,
-    // virtual functions, destructors and possible copy/move constructors.
-    // The layout alone cannot distinguish a direct return from sret.
-    DebugTypes::Variable pair_result(const Die &record,std::string_view function) {
+    // A complete data pointer, or two like 32-bit scalars on Win64.
+    // Neither layout alone establishes where the object was returned.
+    DebugTypes::Variable small_result(const Die &record,std::string_view function) {
         const auto name=unit.name(record);
         require(!record.invalid && !record.declaration && !record.indirect && !record.has_template &&
                 record.size==8 && !record.bit_size && record.bit_offset==UINT32_MAX &&
                 record_name(name) && name!=function);
         std::string_view low,high,kind;
         unit.children(record,[&](const Die &child) {
-            require(++examined<=4096 && !child.invalid);
+            require(++examined<=4096);
+            if (child.tag==Typedef || (!win64_inputs && child.tag==Subprogram && !child.virtual_method)) return;
+            require(!child.invalid);
             const auto field=unit.name(child);
             if (child.tag==Subprogram) {
-                require(!child.virtual_method && !field.empty() && field.front()!='~');
+                require(win64_inputs && !child.virtual_method);
+                // A copy/move constructor or destructor could require a
+                // hidden object even when the whole layout fits into RAX.
+                require(!field.empty() && field.front()!='~');
                 if (field==name) {
                     unit.children(child,[&](const Die &arg) {
                         require(++examined<=4096 && arg.tag==Parameter && !arg.invalid);
                         const auto &type=unit.get(arg.type);
-                        require(!type.invalid && (arg.artificial ? type.tag==Pointer : type.tag==Base));
+                        require(!type.invalid && (type.tag==Pointer || (!arg.artificial && type.tag==Base)));
                     });
                 }
                 return;
             }
-            require(child.tag==Member && !child.artificial && !child.declaration && identifier(field) &&
-                    (child.location==0 || child.location==4) && (!child.size || child.size==4) &&
-                    !child.bit_size && child.bit_offset==UINT32_MAX);
+            require(child.tag==Member && result.result_member.empty() && !child.artificial && !child.declaration &&
+                    identifier(field) && !child.bit_size && child.bit_offset==UINT32_MAX);
+            const auto &type=unit.get(child.type);
+            if (type.tag==Pointer) {
+                require(low.empty() && high.empty() && !child.location && (!child.size || child.size==8) &&
+                        !type.invalid && !type.declaration && !type.bit_size && type.bit_offset==UINT32_MAX &&
+                        (!type.size || type.size==8));
+                const auto &target=unit.get(type.type);
+                require((target.tag==Structure || target.tag==Class) && !target.invalid && target.size &&
+                        !target.declaration && identifier(unit.name(target)));
+                result.result_member=field;
+                return;
+            }
+            require(win64_inputs && (child.location==0 || child.location==4) && (!child.size || child.size==4));
             auto &lane=child.location ? high : low;
             require(lane.empty());
             lane=field;
@@ -1102,9 +1099,11 @@ struct Builder {
             require(kind.empty() || kind==value);
             kind=value;
         });
-        require(!low.empty() && !high.empty() && low!=high);
-        packed_float=kind=="f32";
-        result.packed_result=std::string(kind)+"{"+std::string(low)+","+std::string(high)+"}";
+        if (result.result_member.empty()) {
+            require(!low.empty() && !high.empty() && low!=high);
+            packed_float=kind=="f32";
+            result.packed_result=std::string(kind)+"{"+std::string(low)+","+std::string(high)+"}";
+        }
         return {std::string(name),std::string(function)};
     }
     DebugTypes::Variable variable(const Die &die,bool allow_unnamed=false) {
@@ -1118,8 +1117,7 @@ struct Builder {
         if ((register_inputs || win64_inputs) && die.tag==Subprogram) {
             const auto &record=unalias(ref);
             if (record.tag==Class || record.tag==Structure) {
-                if (win64_inputs && record.size<=8) return pair_result(record,name);
-                if (register_inputs && record.size<=16) return pointer_result(record,name);
+                if (record.size<=(win64_inputs ? 8u : 16u)) return small_result(record,name);
                 const auto spelling=unit.name(record);
                 require(!record.invalid && !record.declaration && !record.unknown_convention && !record.has_template &&
                         record.size<=(1u<<20) && !record.bit_size && record.bit_offset==UINT32_MAX &&
@@ -1443,10 +1441,11 @@ struct Builder {
         const auto slots=argument_registers(sysv);
         // A hidden result needs at least one explicit integer/address
         // argument in RSI or RDX, in addition to a checked record layout.
-        require(xmm<=8 && result.parameters.size()>xmm &&
-                result.parameters.size()-(sysv ? xmm : 0)+result.hidden_result<=slots.size());
+        if (sysv) require(xmm<=8 && result.parameters.size()>xmm &&
+                          result.parameters.size()-xmm+result.hidden_result<=slots.size());
         Locations locations{unit,fn};
         unsigned i=0,integer=result.hidden_result,vector=0;
+        bool gpr=false;
         unit.children(unit.dies[fn.index],[&](const Die &d) {
             if (d.tag!=Parameter) return;
             require(i<result.parameters.size() && !d.declaration);
@@ -1455,12 +1454,26 @@ struct Builder {
             const auto &type=result.parameters[i].type;
             const auto slot=i+result.hidden_result;
             ++i;
-            const auto expected=(type=="f32" || type=="f64") ?
-                17+(sysv ? vector++ : slot) : slots[sysv ? integer++ : slot];
+            if (!sysv && slot>=slots.size()) {
+                // Four home slots separate the return address from the
+                // fifth argument at CFA+32. Require the complete slot,
+                // not a piece, a later location, or a computed address.
+                require(unit.dies[fn.index].cfa_base);
+                if (d.storage_form==FrameRelative) require(d.storage==slot*8u);
+                else {
+                    std::vector<StackLocation> live;
+                    locations.ranges(d,&live);
+                    require(!live.empty() && live.front().begin==fn.start && live.front().displacement==slot*8u);
+                }
+                return;
+            }
+            const bool fp=type=="f32" || type=="f64";
+            const auto expected=fp ? 17+(sysv ? vector++ : slot) : slots[sysv ? integer++ : slot];
             const auto live=locations.ranges(d,nullptr,true);
             require(!live.empty() && live.front().begin==fn.start && live.front().reg==expected);
+            gpr|=!fp;
         });
-        require(i==result.parameters.size());
+        require(gpr && i==result.parameters.size());
     }
     DebugTypes::Function build(const Unit::Function &fn,U32 entry,bool sysv) {
         const auto &function=unit.dies[fn.index];
@@ -1481,6 +1494,7 @@ struct Builder {
         }
         std::array<U32,16> origins{};
         unsigned unnamed=0,xmm=0;
+        bool stack_reference=false;
         auto arguments=[&](const Die &owner) {
             unit.children(owner,[&](const Die &child) {
                 require(child.tag!=Variadic);
@@ -1509,7 +1523,9 @@ struct Builder {
                     });
                     require(known!=records.end() && result.result.name!=known->name);
                 }
-                if (object || arg.type.ends_with('&') || arg.name.empty()) {
+                if (win64_inputs && index>=4 && arg.type.ends_with('&') && !arg.name.empty()) {
+                    stack_reference=true; // verify the full sequence below
+                } else if (object || arg.type.ends_with('&') || arg.name.empty()) {
                     const auto slots=argument_registers(sysv);
                     const auto live=Locations{unit,fn}.ranges(child);
                     require(index<slots.size() && !live.empty() && live[0].begin==fn.start && live[0].reg==slots[index]);
@@ -1574,7 +1590,7 @@ struct Builder {
                 require(result.parameters.front().type.ends_with('*'));
                 verify_inputs(fn,0,false);
             }
-        } else if (xmm || fp_result || !result.result_member.empty() || op.inputs ||
+        } else if (xmm || fp_result || stack_reference || !result.result_member.empty() || op.inputs ||
                    result.hidden_result || result.template_receiver) {
             // MinGW places the result buffer before this, unlike MSVC
             // instance methods. Every source parameter must corroborate
@@ -1822,6 +1838,60 @@ const AddressRange *covering(std::span<const AddressRange> ranges,U64 va) {
     const auto it=std::upper_bound(ranges.begin(),ranges.end(),va,[](U64 pc,const auto &r){return pc<r.begin;});
     return it!=ranges.begin() && va<it[-1].end ? &it[-1] : nullptr;
 }
+// With only this in RCX, an after-this result buffer could still occupy
+// RDX. Follow each path until return or the first full definition of RDX.
+// A read before that point, a call, or an unknown edge leaves it ambiguous.
+void exclude_second_input(Bytes code) {
+    std::array<std::uint8_t,128> marks{},pending{};
+    require(code.size()<=marks.size());
+    std::size_t count=0;
+    auto schedule=[&](U64 offset) {
+        require(offset<code.size() && marks[offset]!=2);
+        if (marks[offset]) return;
+        marks[offset]=1;
+        pending[count++]=static_cast<std::uint8_t>(offset);
+    };
+    auto second=[](ZydisRegister reg) {
+        return ZydisRegisterGetLargestEnclosing(ZYDIS_MACHINE_MODE_LONG_64,reg)==ZYDIS_REGISTER_RDX;
+    };
+    schedule(0);
+    while (count) {
+        const auto at=pending[--count];
+        if (code[at]==0xc3) continue;
+        ZydisDecodedInstruction ins;
+        ZydisDecodedOperand op[ZYDIS_MAX_OPERAND_COUNT_VISIBLE];
+        require(intel_decoder().read(code.subspan(at),ins,op) && visible_data(ins) &&
+                ins.encoding==ZYDIS_INSTRUCTION_ENCODING_LEGACY);
+        const auto next=unsigned(at)+ins.length;
+        for (auto i=unsigned(at)+1;i<next;++i) {
+            require(!marks[i]);
+            marks[i]=2;
+        }
+        if (ins.meta.category==ZYDIS_CATEGORY_UNCOND_BR || ins.meta.category==ZYDIS_CATEGORY_COND_BR) {
+            require(ins.operand_count_visible==1 && op[0].type==ZYDIS_OPERAND_TYPE_IMMEDIATE && op[0].imm.is_relative);
+            schedule(next+op[0].imm.value.s);
+            if (ins.meta.category==ZYDIS_CATEGORY_COND_BR) schedule(next);
+            continue;
+        }
+        require(ins.meta.category==ZYDIS_CATEGORY_DATAXFER || ins.meta.category==ZYDIS_CATEGORY_BINARY ||
+                ins.meta.category==ZYDIS_CATEGORY_LOGICAL || ins.meta.category==ZYDIS_CATEGORY_CMOV ||
+                ins.mnemonic==ZYDIS_MNEMONIC_LEA || ins.mnemonic==ZYDIS_MNEMONIC_NOP);
+        if ((ins.mnemonic==ZYDIS_MNEMONIC_XOR || ins.mnemonic==ZYDIS_MNEMONIC_SUB) &&
+            op[0].type==ZYDIS_OPERAND_TYPE_REGISTER && op[1].type==ZYDIS_OPERAND_TYPE_REGISTER &&
+            op[0].reg.value==op[1].reg.value && second(op[0].reg.value) && op[0].size>=32) continue;
+        bool killed=false;
+        for (unsigned i=0;i<ins.operand_count_visible;++i) {
+            const auto &v=op[i];
+            if (v.type==ZYDIS_OPERAND_TYPE_MEMORY)
+                require(!second(v.mem.base) && !second(v.mem.index));
+            if (v.type!=ZYDIS_OPERAND_TYPE_REGISTER || !second(v.reg.value)) continue;
+            require(!(v.actions&ZYDIS_OPERAND_ACTION_MASK_READ));
+            killed|=v.actions==ZYDIS_OPERAND_ACTION_WRITE && v.size>=32;
+        }
+        if (!killed) schedule(next);
+    }
+}
+
 // Evidence for a register return is local to the exact DWARF body. No
 // stores, calls, implicit inputs or alternate exits. In particular, never
 // accept a hidden destination pointer copied from RCX into RAX.
@@ -2032,6 +2102,10 @@ std::optional<DebugTypes::Function> DebugTypes::lookup(const Image &image,std::u
             if (builder.checked_win64 || !result.packed_result.empty()) {
                 require(result.linkage && !result.linkage->empty() && image.export_label(entry,256)==*result.linkage &&
                         !image.vectorcall_entry(entry));
+                if (result.parameters.size()+result.hidden_result>4 || !result.result_member.empty())
+                    state->sections.frames.verify_entry(function->start,function->size);
+                if (!result.result_member.empty() && result.parameters.size()==1)
+                    exclude_second_input(code.first(function->size));
                 if (!result.packed_result.empty())
                     require(packed_leaf(code.first(function->size),!result.parameters.empty(),builder.packed_float));
             } else if (result.hidden_result || result.result.type=="f32" || result.result.type=="f64") {

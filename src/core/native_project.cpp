@@ -140,7 +140,8 @@ std::unique_ptr<Project> Project::automatic(const Image &image,U32 entry,DebugTy
         if (info->result_after_this && (!use_pdb || info->parameters.empty() ||
                                        info->parameters.front().name!="this")) return {};
     } else if (!info->result_member.empty()) {
-        if (!registers || result_bits || info->result.type=="void" || !identifier(info->result.type) ||
+        if (!(registers || (win64 && !use_pdb)) || (image.project && image.project->typed(entry)) ||
+            result_bits || info->result.type=="void" || !identifier(info->result.type) ||
             !identifier(info->result_member)) return {};
         result_bits=64;
     } else if (!info->packed_result.empty()) {
@@ -177,10 +178,11 @@ std::unique_ptr<Project> Project::automatic(const Image &image,U32 entry,DebugTy
             const auto slot=item.parameters.size()+
                 (info->hidden_result && item.parameters.size()>=unsigned(info->result_after_this));
             const auto lane=win64 ? slot : xmm;
-            item.declaration+="@xmm"+std::to_string(lane);
+            const bool stacked=win64 && lane>=4;
+            item.declaration+=stacked ? "@rsp+"+std::to_string(8*(lane+1)) : "@xmm"+std::to_string(lane);
             // Keep a separate physical XMM map only for the floating
             // evaluator. In particular, don't close the Win64 GPR holes.
-            if (fp_result) {
+            if (fp_result && !stacked) {
                 if (lane>=8) return {};
                 result->floating_inputs.resize(lane+1);
                 result->floating_inputs[lane]={v.name,v.type=="f32" ? 32u : 64u};
@@ -201,7 +203,7 @@ std::unique_ptr<Project> Project::automatic(const Image &image,U32 entry,DebugTy
         // Project operands and fields use physical GPR slots. Keep the
         // hidden pointer out of the declaration and out of typed calls.
         const auto slot=unsigned(info->result_after_this);
-        if (item.parameters.size()<=slot || item.parameters.size()>(registers ? 5u : 3u)) return {};
+        if (item.parameters.size()<=slot || item.parameters.size()>(registers ? 5u : use_pdb ? 3u : 16u)) return {};
         item.parameters.insert(item.parameters.begin()+slot,Variable{item.result.type+"*","sret",64});
         // Leave the layout bound with zero scalar result bits. Otherwise
         // a surviving copy of the buffer address could become "return sret".

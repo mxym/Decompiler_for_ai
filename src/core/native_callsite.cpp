@@ -54,9 +54,9 @@ bool arithmetic(const BodyRow &row) {
     }
 }
 
-// Reuse the exact arithmetic row already lifted by the body planner. It
-// must remain the first assignment. None of its inputs may be overwritten
-// by a later assignment, and no later assignment may read the result.
+// Reuse an arithmetic row already lifted by the body planner.
+// None of its inputs may be overwritten by a later assignment,
+// and no later assignment may read the result.
 bool leading_update(const FunctionCode &code,const BodyRow &row,U32 after,unsigned possible,
                     unsigned reads,unsigned writes,bool load) {
     const auto &dst=row.op->ops[0];
@@ -89,7 +89,7 @@ bool register_copy(const FunctionOp &op);
 // call target, an address calculation, or any other grouped assignment.
 unsigned setup(const Image &image,const FunctionCode &code,std::span<const BodyRow> rows,
                const BodyRow &call,unsigned possible,bool untyped,unsigned &leading,
-               PriorCopy &copy) {
+               PriorCopy &copy,bool cross_update=false) {
     if (call.op->incoming || call.op->ins.operand_count_visible!=1 ||
         call.op->ins.meta.branch_type!=ZYDIS_BRANCH_TYPE_NEAR ||
         (call.op->direct && (*call.op->direct==call.rva+call.op->ins.length || call.op->linked()))) return 0;
@@ -105,8 +105,21 @@ unsigned setup(const Image &image,const FunctionCode &code,std::span<const BodyR
         const auto &row=*it;
         if (row.region!=RegionForm::None || row.indented!=call.indented || marked(row.rva)) break;
         if (arithmetic(row) && leading_update(code,row,ip,possible,reads,writes,load)) {
-            leading=row.count;
-            return count+1;
+            if (!cross_update || row.kind!=BodyRowKind::Statement || row.count!=1 || row.op->incoming) {
+                leading=row.count;
+                return count+1;
+            }
+            // Only a physical snapshot can move past a single update.
+            // Preserve its exact assignment, including the old destination
+            // and every address input, when checking earlier instructions.
+            const auto dest=bit(row.op->ops[0].reg.value);
+            writes|=dest;
+            reads|=inputs(row.op->ops[1])|dest;
+            load|=row.op->ops[1].type==ZYDIS_OPERAND_TYPE_MEMORY;
+            ip=row.rva;
+            ++count;
+            cross_update=false;
+            continue;
         }
         if (row.kind!=BodyRowKind::Statement || row.rva+row.op->ins.length!=ip) break;
         const auto &op=*row.op;
@@ -170,6 +183,41 @@ unsigned setup(const Image &image,const FunctionCode &code,std::span<const BodyR
         if (op.incoming || (!untyped && dst.size<32)) break;
     }
     return writes&possible ? count : 0;
+}
+
+// Give conventional arguments first choice. Otherwise a snapshot can
+// include preceding independent assignments or the same stack/EAX write
+// used in a caller without debug data.
+unsigned extra_setup(const Image &image,const FunctionCode &code,std::span<const BodyRow> rows,
+                     const BodyRow &call,unsigned possible,unsigned count,const BodyRow *next,bool update) {
+    if (rows.size()<=count) return count;
+    const auto &before=rows[rows.size()-count-1];
+    if (before.kind!=BodyRowKind::Statement || before.op->ins.operand_count_visible!=2) return count;
+    const auto &dst=before.op->ops[0];
+    if (update) {
+        if (dst.type!=ZYDIS_OPERAND_TYPE_REGISTER || dst.size<32 || !(bit(dst.reg.value)&possible))
+            return count;
+    } else if (before.op->names) return count;
+    else if (dst.type==ZYDIS_OPERAND_TYPE_MEMORY) {
+        // A register store is often a spill for use after the call.
+        if (before.op->ops[1].type!=ZYDIS_OPERAND_TYPE_IMMEDIATE) return count;
+    } else if (!image.sysv_abi() || dst.type!=ZYDIS_OPERAND_TYPE_REGISTER || dst.reg.value!=ZYDIS_REGISTER_EAX)
+        return count;
+    // A bare call may yet be bound by forward_calls(). Never consume it.
+    const auto site=code.known_calls.find(call.rva);
+    if (site!=code.known_calls.end() && (!count || site->second.count)) return count;
+    // Leave a neighbouring call and result test or copy available
+    // for the compact expression planner.
+    const auto result_copy=[](const BodyRow &row) {
+        return row.kind==BodyRowKind::Statement && register_copy(*row.op) &&
+               full(row.op->ops[1].reg.value)==ZYDIS_REGISTER_RAX;
+    };
+    if (call.op->direct && next && (next->conditional() || result_copy(*next))) return count;
+    unsigned leading=0;
+    PriorCopy copy=PriorCopy::None;
+    const auto more=setup(image,code,rows,call,possible,!update,leading,copy,update);
+    if (more<=count || leading || copy!=PriorCopy::None || result_copy(rows[rows.size()-more])) return count;
+    return more;
 }
 
 // Describe register values at function entry, without asserting that any
@@ -930,7 +978,9 @@ void fold_call_sites(const Image &image,FunctionCode &code,FunctionBody &body,U3
             PriorCopy copy=PriorCopy::None;
             // A jump retains every assignment in order. Stack stores,
             // SysV EAX, and pending reorderings stay outside the group.
-            if (const auto count=setup(image,code,prior,row,possible,untyped && !jump,leading,copy)) {
+            const bool extend=!jump && !untyped && !image.project;
+            const auto count=setup(image,code,prior,row,possible,untyped && !jump,leading,copy);
+            if (count || extend) {
                 auto assigned=prior.last(count);
                 if (jump) {
                     // A lone assignment in straight-line code is usually
@@ -945,10 +995,7 @@ void fold_call_sites(const Image &image,FunctionCode &code,FunctionBody &body,U3
                             return v.type==ZYDIS_OPERAND_TYPE_REGISTER && (bit(v.reg.value)&possible);
                         })) known.bind(assigned,row);
                     if (copy==PriorCopy::Pending) pending.push_back(out-count);
-                    if (copy==PriorCopy::Pending || std::any_of(assigned.begin(),assigned.end(),[](const auto &r) {
-                        return register_copy(*r.op);
-                    })) last_copy=std::max(last_copy,row.rva);
-                } else {
+                } else if (count) {
                     const bool named=copy==PriorCopy::Named;
                     const bool extended=leading || named || assigned.front().op->ops[0].size<32;
                     auto &pool=extended && count==1 ? standalone : known;
@@ -975,7 +1022,20 @@ void fold_call_sites(const Image &image,FunctionCode &code,FunctionBody &body,U3
                         }
                     }
                 }
+                const bool update=leading==1 && !jump && !image.project;
+                if ((update || (extend && !leading)) && copy==PriorCopy::None && assigned.size()==count) {
+                    const auto next=i+1<rows.size() ? &rows[i+1] : nullptr;
+                    const auto more=extra_setup(image,code,prior,row,possible,count,next,update);
+                    if (more>count) {
+                        assigned=prior.last(more);
+                        leading=0;
+                    }
+                }
                 if (!assigned.empty()) {
+                    if (untyped && !jump && (copy==PriorCopy::Pending ||
+                        std::any_of(assigned.begin(),assigned.end(),[](const auto &r) {
+                            return register_copy(*r.op);
+                        }))) last_copy=std::max(last_copy,row.rva);
                     // The signature check can trim the leading assignment.
                     // Keep previews indexed by the final physical writes,
                     // before any argument reordering in the renderer.
