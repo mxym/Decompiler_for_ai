@@ -47,6 +47,7 @@ add_library(dfa_core STATIC
     src/core/native_debug.cpp
     src/core/native_elf.cpp
     src/core/native_go.cpp
+    src/core/native_go_stack.cpp
     src/core/native_coff.cpp
     src/core/native_symbols.cpp
     src/core/native_unwind.cpp

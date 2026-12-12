@@ -567,6 +567,33 @@ def check_explain_cases(exe, directory, program):
         "index_alias": "48 8b 01 48 8b 44 00 08 48 89 02",
         "segments": "65 48 8b 01 64 48 8b 40 10 48 89 02",
         "copy": "8b 01 89 02 b8 2a 00 00 00",
+        "copy_addr": "4c 8d 41 10 4c 89 02",
+        "copy_trunc": "44 8d 41 01 44 89 02",
+        "copy_signed": "44 0f be 41 03 44 89 02",
+        "copy_branch": "44 8b 01 44 89 02 85 c9 74 03 45 31 c0",
+        "copy_branch_live": "44 8b 01 44 89 02 85 c9 74 03 44 89 01",
+        "copy_alias": "4c 8d 41 08 4d 89 00",
+        "nested_zero": "4c 8b 01 45 0f b6 40 0c 44 89 02",
+        "nested_signed": "4c 8b 01 41 0f be 50 08",
+        "nested_store": "4c 8b 01 41 c6 40 0c 01",
+        "nested_store_alias": "4c 8b 01 45 88 40 0c",
+        "nested_index_alias": "4c 8b 01 43 8b 04 40",
+        "nested_branch": "75 03 4c 8b 01 41 8b 50 04",
+        "nested_read": "4c 8b 01 41 8b 50 04 4c 89 01",
+        "nested_result": "48 8b 11 8b 42 04",
+        "nested_partial": "4c 8b 01 41 8b 50 04 41 b0 03 4c 89 01",
+        "cmp_loaded_right": "44 0f b7 41 0a 44 39 c2 7f 03 89 51 04",
+        "cmp_loaded_left": "44 0f be 41 08 41 39 d0 72 03 89 51 04",
+        "cmp_loaded_test": "44 0f b6 41 08 44 85 c2 74 03 89 51 04",
+        "cmp_lea": "44 8d 41 ff 41 83 f8 03 77 03 89 51 04",
+        "cmp_address": "4c 8d 41 04 4c 39 c2 72 03 89 51 04",
+        "cmp_loaded_live": "44 0f b7 41 0a 44 39 c2 7f 03 89 51 04 44 89 01",
+        "cmp_loaded_partial": "44 0f b7 41 0a 66 44 39 c2 7f 03 89 51 04",
+        "cmp_loaded_memory": "44 0f b7 41 0a 44 39 02 7f 03 89 51 04",
+        "cmp_loaded_duplicate": "44 0f b7 41 0a 45 39 c0 75 03 89 51 04",
+        "cmp_loaded_alt": "75 05 44 0f b7 41 0a 44 39 c2 7f 03 89 51 04",
+        "cmp_loaded_nested": "85 d2 74 0a 44 8d 41 f9 41 83 f8 01 76 04 89 11 eb 02 89 0a",
+        "cmp_loaded_chain": "44 0f b7 41 0a 44 39 c2 7f 09 83 79 08 00 74 03 89 51 04",
         "consumed": "44 8b 01 44 01 c2 45 31 c0",
         "consumed_live": "44 8b 01 44 01 c2 44 89 01 45 31 c0",
         "consumed_flags": "44 8b 01 44 01 c2 11 d0 45 31 c0",
@@ -630,6 +657,34 @@ def check_explain_cases(exe, directory, program):
     assert "rax=[rcx]\nrax=[rax+rax+8]" in auto["index_alias"]
     assert "rax=[fs.base+([gs.base+(rcx)]+16)]" in auto["segments"]
     assert "mem32[rdx]=[rcx]\neax=42" in auto["copy"]
+    assert "mem64[rdx]=rcx+16" in auto["copy_addr"]
+    assert "mem32[rdx]=u32(rcx+1)" in auto["copy_trunc"]
+    assert "mem32[rdx]=i8([rcx+3])" in auto["copy_signed"]
+    assert "mem32[rdx]=[rcx]" in auto["copy_branch"]
+    assert "r8d=[rcx]\n[rdx]=r8d" in auto["copy_branch_live"]
+    assert "r8=rcx+8\n[r8]=r8" in auto["copy_alias"]
+    assert "r8d=u8([[rcx]+12])" in auto["nested_zero"]
+    assert "edx = i8(mem8[mem64[rcx]+8]);" in full["nested_signed"]
+    assert "mem8[[rcx]+12]=1" in auto["nested_store"]
+    assert "mem8[mem64[rcx]+12] = 1;" in full["nested_store"]
+    assert "rdx=[rcx]\neax=[rdx+4]" in auto["nested_result"]
+    for name in ("nested_store_alias", "nested_index_alias", "nested_branch", "nested_read", "nested_partial"):
+        assert "r8=[rcx]\n" in auto[name], (name, auto[name])
+    for name in ("copy_signed", "nested_signed", "nested_store"):
+        anchor = addr[name]+4
+        one, raw = session([f"explain {addr[name]:x} 1 1", f"function-asm {addr[name]:x} 1 5"])
+        assert one["lines"][0]["rva"] == anchor and content(one) == auto[name].splitlines()[1]
+        assert raw["lines"][0]["rva"] > anchor and "r8" in content(raw), (name, raw)
+    assert "i32(edx) <= i32(u16(mem16[rcx+10]))" in full["cmp_loaded_right"]
+    assert "u32(i8([rcx+8])) >= u32(edx)" in auto["cmp_loaded_left"]
+    assert "if (edx & u8([rcx+8]))" in auto["cmp_loaded_test"]
+    assert "if (u32(rcx-1) <= 3)" in auto["cmp_lea"]
+    assert "if (u64(rdx) >= u64(rcx+4))" in auto["cmp_address"]
+    assert "if (edx) {\n if (u32(rcx-7) <= 1)" in auto["cmp_loaded_nested"]
+    assert "i32(u16([rcx+10])) && mem32[rcx+8]" in auto["cmp_loaded_chain"], auto["cmp_loaded_chain"]
+    for suffix in ("live", "partial", "memory", "duplicate", "alt"):
+        case = auto["cmp_loaded_"+suffix]
+        assert "r8d=u16([rcx+10])" in case and case.count("[rcx+10]") == 1, case
     assert "edx+=[rcx]\nr8d=0" in auto["consumed"] and "r8d=[rcx]" not in auto["consumed"]
     assert "r8d = mem32[rcx];\nedx += r8d;" in full["consumed"]
     assert "r8d=[rcx]\nedx+=r8d" in auto["consumed_live"] and "[rcx]=r8d" in auto["consumed_live"]

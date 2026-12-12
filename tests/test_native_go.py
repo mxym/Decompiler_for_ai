@@ -7,6 +7,7 @@ import sys
 import tempfile
 
 from test_native_elf import image
+from test_native_query import image as pe
 
 
 def fixture(modern):
@@ -56,6 +57,48 @@ def fixture(modern):
     return data
 
 
+def windows(modern, unwind=0):
+    # PE has no named .gopclntab. The Go module itself points at the
+    # relevant span in .rdata. The Windows entry is optional for a leaf.
+    src = fixture(modern)
+    data = pe()
+    data.extend(bytes(0xa00-len(data)))
+    struct.pack_into("<H", data, 0x86, 3)
+    struct.pack_into("<Q", data, 0x98+24, 0x400000)
+    struct.pack_into("<I", data, 0x98+56, 0x4000)
+    sh = 0x98+240
+    struct.pack_into("<IIII", data, sh+48, 0x400, 0x2000, 0x400, 0x400)
+    struct.pack_into("<8s4I", data, sh+80, b".data", 0x200, 0x3000, 0x200, 0x800)
+    struct.pack_into("<I", data, sh+116, 0xc0000040)
+    data[0x200:0x280] = src[0x200:0x280]
+    data[0x400:0x700] = src[0x1000:0x1300]
+    data[0x800:0x810] = b"\xff Go buildinf:\x08\x02"
+    module = 0x1400 if modern else 0x1420
+    data[0x880:0x940] = src[module:module+192]
+    if unwind:
+        struct.pack_into("<II", data, 0x98+136, 0x2300, 12)
+        struct.pack_into("<III", data, 0x700, 0x1020, unwind, 0)
+    return data
+
+
+def retry_body(pe_file, save="48 89 44 24 08", restore="48 8b 44 24 08",
+               hot="48 8b 40 08 c3", helper=b"runtime.morestack_noctxt"):
+    data = windows(True) if pe_file else fixture(True)
+    table = 0x400 if pe_file else 0x1000
+    hot = bytes.fromhex(hot)
+    code = bytes.fromhex("49 3b 66 10 76")+bytes([len(hot)])+hot+bytes.fromhex(save)
+    code += b"\xe8"+struct.pack("<i", 32-len(code)-5)+bytes.fromhex(restore)
+    code += b"\xeb"+struct.pack("b", -len(code)-2)
+    assert len(code) <= 32
+    data[0x200:0x200+len(code)] = code
+    for at in (0x102, 0x105, 0x108):
+        data[table+at] = len(code)
+    names = b"main.invoice\0"+helper+b"\0billing/order.Subtotal\0"
+    data[table+0x60:table+0x60+len(names)] = names
+    struct.pack_into("<I", data, table+0x1c4, names.index(b"billing/"))
+    return data
+
+
 def check(exe, root):
     path = root/"orders"
 
@@ -93,6 +136,32 @@ def check(exe, root):
         method, fields = run(data, "explain 1030", "fields 1030")
         assert "arg1" not in str(method) and "entry.rdi+0x18 read64" in str(fields), (method,fields)
 
+    for pe_file in (False, True):
+        data = retry_body(pe_file)
+        raw, fields, short, page, site, full, again = run(data, "decompile 1000", "fields 1000",
+            "explain 1000", "explain 1000 1 1", "asm @1 1", "function-asm 1000", "decompile 1000")
+        assert "entry.rax+0x8 read64" in str(fields), fields
+        assert "save rax @rsp+8" in str(short) and "goto L1000" in str(short), short
+        assert "runtime.morestack_noctxt" in str(short) and "restore" in str(short), short
+        assert "goto L100b" in str(short) and "L100b: save rax" in str(short), short
+        assert page["lines"][0]["rva"] == site["lines"][0]["rva"] == 0x1006, page
+        assert raw == again and "save rax" not in str(raw), (raw, again)
+        assert [r["rva"] for r in full["lines"]] == [0x1000, 0x1004, 0x1006, 0x100a,
+                                                       0x100b, 0x1010, 0x1015, 0x101a], full
+        second, result, cold, save = run(data, "explain 1000", "fields 1000", "explain 1000 1 3", "asm @1 1")
+        assert second == short and result == fields, (second, result)
+        assert cold["lines"][0]["rva"] == save["lines"][0]["rva"] == 0x100b, cold
+
+    # Do not assume a whole pointer survived a narrow spill, mismatched
+    # source, different slot, other callee, extra entry or fall-through.
+    for options in (dict(save="89 44 24 08", restore="8b 44 24 08"),
+                    dict(restore="48 8b 44 24 10"), dict(restore="48 8b 5c 24 08"),
+                    dict(save="48 89 5c 24 08", restore="48 8b 5c 24 08"),
+                    dict(hot="48 8b 40 08 75 01 c3"), dict(hot="48 8b 40 08 90"),
+                    dict(helper=b"main.custom")):
+        short, fields = run(retry_body(False, **options), "explain 1000", "fields 1000")
+        assert "save rax" not in str(short) and "entry.rax" not in str(fields), (options, short, fields)
+
     # Independently corrupt the module, function directory, record,
     # stack/line agreement, program encoding and name terminator boundary.
     for at, fmt, value in ((0x1408, "Q", 0), (0x14b0, "Q", 0x401001), (0x1148, "I", 0),
@@ -103,8 +172,34 @@ def check(exe, root):
         rejected, raw = run(data, "asm sym:"+target+" 1", "asm 1020 1")
         assert "error" in rejected and raw["lines"][0]["rva"] == 0x1020, (at, rejected)
 
+    for modern, end in ((False, 0), (True, 0x1025)):
+        site, inside, refs, body = run(windows(modern, end), "asm sym:"+target+" 1",
+            "function-asm 1021", "xref 1020", "explain main.invoice")
+        assert site["lines"][0]["rva"] == 0x1020 and inside["lines"][0]["rva"] == 0x1020
+        assert {r["rva"] for r in refs["lines"]} == {0x1000, 0x1030}, refs
+        assert "+0x1020 -> "+target in str(body) and "Win64 arg" not in str(body), body
+
+    # A mismatched Windows extent, an absent marker or a pointer outside
+    # the declared read-only section cannot authorize a Go name.
+    for at, value in ((0x704, 0x1024), (0x800, 0), (0x880, 0x401000), (0x8f0, 0x2000)):
+        data = windows(True, 0x1025)
+        struct.pack_into("<I", data, at, value)
+        rejected, raw = run(data, "asm sym:"+target+" 1", "asm 1020 1")
+        assert "error" in rejected and raw["lines"][0]["rva"] == 0x1020, (at, rejected)
+
+    # Independent, interleaved Windows records still have exact ownership.
+    # Reject an overlap even when the Go record by itself looks consistent.
+    data = windows(True, 0x1025)
+    struct.pack_into("<I", data, 0x98+140, 24)
+    struct.pack_into("<III", data, 0x70c, 0x1000, 0x1006, 0)
+    site, = run(data, "asm sym:"+target+" 1")
+    assert site["lines"][0]["rva"] == 0x1020
+    struct.pack_into("<I", data, 0x710, 0x1021)
+    rejected, = run(data, "asm sym:"+target+" 1")
+    assert "error" in rejected, rejected
+
 
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as tmp:
         check(Path(sys.argv[1]).resolve(), Path(tmp))
-    print("[PASS] Go ELF module identity, method names and precise PC ranges")
+    print("[PASS] Go ELF and PE module identity, method names and precise PC ranges")

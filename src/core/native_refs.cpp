@@ -84,6 +84,9 @@ void metadata_roots(const Image &image, Stats &s, Seed seed) {
             if (paths.gnu_roots) for (const auto &p:paths.paths) seed(p.entry);
         }
 
+    if (image.coff && image.coff->has_go_section)
+        for (const auto rva:image.coff->load(image).entries()) seed(rva);
+
     const auto &ex = image.xref_dirs.exports;
     if (ex.rva || ex.size) {
         const auto header = table(ex);

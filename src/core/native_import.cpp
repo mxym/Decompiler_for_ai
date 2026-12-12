@@ -274,13 +274,22 @@ std::optional<Image::RuntimePiece> Image::runtime_piece(std::uint32_t rva) const
         if (is_elf() && symbols->sections.empty() && !import_thunk_name(*this,begin).empty()) return {};
         return RuntimePiece{begin,end,begin,end};
     }
+    // A Go leaf is often absent from .pdata. Only use a validated Go
+    // range in a gap. Native unwind rows keep their handlers and chains.
+    const auto go_piece=[&]() -> std::optional<RuntimePiece> {
+        if (!coff || !coff->has_go_section) return {};
+        const auto range=coff->load(*this).function(rva);
+        if (!range) return {};
+        const auto [begin,end]=*range;
+        return RuntimePiece{begin,end,begin,end};
+    };
     const auto table=runtime_table(*this);
     const auto lo=next_runtime(table,rva);
-    if (!lo) return {};
+    if (!lo) return go_piece();
     auto row_at = [&](std::size_t i) { return integer<RuntimeRow>(table.data() + i * 12); };
     const auto selected = row_at(lo - 1);
-    if (selected.begin > rva || rva >= selected.end || selected.end > pe.image_size ||
-        at(selected.begin, true).empty()) return {};
+    if (selected.begin>rva || rva>=selected.end) return go_piece();
+    if (selected.end>pe.image_size || at(selected.begin,true).empty()) return {};
     const RuntimePiece single{selected.begin, selected.end, selected.begin, selected.end};
     // Resolve chained UNWIND_INFO without building a global unwind index.
     // The copied row may lie on either side of the child in RVA order.
@@ -347,6 +356,7 @@ const Image::GuardSlots &Image::guard_slots() const {
 
 const std::vector<std::uint32_t> &Image::executable_exports() const {
     if (symbols) return symbols->load(*this).entries();
+    if (!xref_dirs.exports.present && coff && coff->has_go_section) return coff->load(*this).entries();
     // Leaf functions need no unwind row. Their exported entries still bound
     // an inferred body, including aliases and ordinal-only functions.
     std::call_once(export_entries_once,[&] {
@@ -384,6 +394,11 @@ std::size_t Image::inferred_length(std::uint32_t start,std::size_t limit) const 
     if (it!=exports.end()) shorten(*it);
     if (symbols && symbols->large_frames)
         if (const auto next=next_elf_frame(*this,start)) shorten(*next);
+    if (coff && coff->has_go_section && xref_dirs.exports.present) {
+        const auto &entries=coff->load(*this).entries();
+        const auto next=std::upper_bound(entries.begin(),entries.end(),start);
+        if (next!=entries.end()) shorten(*next);
+    }
     return limit;
 }
 

@@ -206,6 +206,7 @@ struct FunctionBody {
     bool inline_assembly = false;
     bool has_short_assembly = false;
     bool alternatives_checked = false;
+    bool dedent = false;
     std::optional<bool> prefer_assembly;
 };
 void compact_results(const Image &image,const FunctionCode &code,FunctionBody &body,
@@ -215,6 +216,8 @@ void compact_frame(const Image &image,const FunctionCode &code,FunctionBody &bod
 void structure_regions(const Image &image,const FunctionCode &code,FunctionBody &body);
 void compact_alternatives(const Image &image,const FunctionCode &code,FunctionBody &body);
 void compact_loops(const Image &image,const FunctionCode &code,FunctionBody &body);
+std::optional<unsigned> go_retry_inputs(const Image &image,const FunctionCode &code);
+void compact_go_stack(const Image &image,const FunctionCode &code,FunctionBody &body);
 void identify_results(const Image &image,const FunctionCode &code,FunctionBody &body,std::uint32_t entry);
 
 // One entry in the per-session cache, bounded by the discovery instruction budget.

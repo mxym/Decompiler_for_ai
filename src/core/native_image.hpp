@@ -39,7 +39,8 @@ struct Image {
     // True only for code covered by a corroborated Go runtime record.
     // The record by itself does not distinguish ABIInternal from ABI0.
     bool go_code(std::uint32_t rva) const {
-        return symbols && symbols->has_go_section && symbols->load(*this).go_code(rva);
+        auto *table=symbols ? symbols.get() : coff.get();
+        return table && table->has_go_section && table->load(*this).go_code(rva);
     }
     bool has_entry() const { return symbols ? symbols->has_entry : pe.entry_rva!=0; }
 

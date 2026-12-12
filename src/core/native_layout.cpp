@@ -465,8 +465,8 @@ void Project::bind(const Image &image,U32 entry,FunctionCode &code,const FieldCa
     if (go && via) return;
     const auto *fn=find(via ? via->caller : entry);
     const bool sysv=image.sysv_abi();
-    if ((!sysv && image.vectorcall_entry(entry)) ||
-        (image.is_elf() && image.has_entry() && entry==image.pe.entry_rva && !fn)) return;
+    if (!go && ((!sysv && image.vectorcall_entry(entry)) ||
+        (image.is_elf() && image.has_entry() && entry==image.pe.entry_rva && !fn))) return;
     // A wrapper may see only a forward declaration. An independently typed
     // callee can have the definition, and casts scoped to its own registers.
     auto child_types=via && !source.empty() ? Project::automatic(image,entry) : nullptr;
@@ -494,7 +494,9 @@ void Project::bind(const Image &image,U32 entry,FunctionCode &code,const FieldCa
                       sysv ? std::span<const Reg>(unix_regs) : std::span<const Reg>(win);
     // A Go pointer can arrive in a register that a C ABI reserves for
     // another purpose. Name observed origins, never parameter positions.
+    const auto retry=go && code.ops.begin()->first==entry ? go_retry_inputs(image,code) : std::nullopt;
     if (go) for (unsigned i=0;i<state.size();++i) {
+        if (retry && !(*retry & (1u<<i))) continue;
         const auto reg=static_cast<Reg>(ZYDIS_REGISTER_RAX+i);
         if (reg==ZYDIS_REGISTER_RSP || reg==ZYDIS_REGISTER_RBP || reg==ZYDIS_REGISTER_R14) continue;
         state[i].path=static_cast<unsigned>(paths.size());
@@ -534,6 +536,9 @@ void Project::bind(const Image &image,U32 entry,FunctionCode &code,const FieldCa
     // body. An unknown switch input or back-edge discards ambiguous values.
     std::map<U32,Edge> forward;
     for (const auto &[ip,op]:code.ops) {
+        // The stack check can only retry with the validated input spills.
+        // All other backward edges still use the usual loop analysis.
+        if (retry && ip==code.ops.rbegin()->first) continue;
         if (op.destination && op.direct && op.ins.meta.category!=ZYDIS_CATEGORY_CALL) ++forward[*op.direct].expected;
         if (track_results && (unknown_effect(op.ins) ||
             (op.ins.meta.category==ZYDIS_CATEGORY_CALL && op.destination))) track_results=false;
@@ -541,7 +546,7 @@ void Project::bind(const Image &image,U32 entry,FunctionCode &code,const FieldCa
     for (const auto &[ip,table]:code.switches)
         table.each_transfer([&](U32 target,unsigned){++forward[target].expected;});
     for (const auto &[ip,targets]:code.jumps) for (auto target:targets) ++forward[target].expected;
-    const auto order=forward_order(image,code,entry,forward);
+    const auto order=retry ? std::vector<Iter>{} : forward_order(image,code,entry,forward);
 
     struct Array { Reg base,index; unsigned path,stride; };
     std::vector<Array> arrays;

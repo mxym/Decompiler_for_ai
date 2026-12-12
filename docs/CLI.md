@@ -123,7 +123,11 @@ xref 只沿受支持的静态入口遍历。缺少异常表、遇到解码中断
 
 在有歧义时使用 `rva:1000`、`va:401000` 或 `off:200`。映像内使用 32 位相对地址，文件偏移可超过 4 GiB。文件中的指针槽和程序运行时最终选中的函数可能不同。`calls` 中的 `+0x1030 -> got:tax` 表示调用经跳板访问该槽。可用 `xref got:tax` 找到实际读取位置。
 
-ELF 和 Mach-O 的整数参数按 SysV 整数寄存器顺序编号。浮点数、结构体传值和隐藏参数可能改变它们在源代码参数表中的位置。仅有函数起点时，函数视图会标明 `inferred extent`。解析符号或展开表达到预算会提示 `metadata budget reached`。`handlers` 只处理 PE 异常表。
+常规 C 函数在 ELF 和 Mach-O 上按 SysV 整数寄存器顺序编号。浮点数、结构体传值和隐藏参数可能改变它们在源代码参数表中的位置。仅有函数起点时，函数视图会标明 `inferred extent`。解析符号或展开表达到预算会提示 `metadata budget reached`。`handlers` 只处理 PE 异常表。
+
+在保留 Go 运行时表的 x86-64 PE 和 ELF 中，剥离调试信息后仍可尝试按名称查询，例如 `explain main.main`。范围标有 `Go registers` 时，`fields` 里的 `entry.rax+0x8` 表示以入口 RAX 的值为基址、偏移 8 字节。参数顺序和返回值个数可能未知。
+
+对可核对的栈扩容路径，`explain` 把连续保存和恢复的操作合在分支末尾。`save rax,rbx @rsp+8` 表示依次保存到 `[rsp+8]` 和 `[rsp+16]`。`function-asm` 保留每条指令及原地址。
 
 ## 结构体访问
 

@@ -151,6 +151,154 @@ void expand_closes(std::vector<Row> &rows,std::span<const std::uint8_t> closes,s
         if (dst==i) break;
     }
 }
+
+// A loop can end inside a sequence of forward guards. Each guard still
+// open at the last back edge must skip to the *same* exit. For example,
+//   L: fetch; if (valid) { use; if (more) goto L; }
+// becomes a loop with two exits. A continue always goes to the header,
+// never to the bottom test. Keep several branches to one header together.
+void guarded_loops(const Image &image,const FunctionCode &code,FunctionBody &body) {
+    const auto &index=body.compact_rows;
+    const auto size=index.empty() ? body.rows.size() : index.size();
+    const auto original=body.rows.size();
+    auto id=[&](std::size_t i){return index.empty() ? i : index[i];};
+    auto row=[&](std::size_t i) -> const Row& {return body.compact_at(id(i));};
+    auto jump=[](const Row &r) {
+        return r.op && r.op->destination && r.op->direct && !r.compact_exit() &&
+               r.region==RegionForm::None && !r.op->guard && !r.op->loop_latch &&
+               (r.conditional() || (r.kind==Kind::Statement && r.op->ins.mnemonic==ZYDIS_MNEMONIC_JMP));
+    };
+    auto named=[&](U32 ip){return image.project && !image.project->label(ip).empty();};
+    std::vector<std::size_t> order;
+    auto append=[&](Row r) {
+        order.push_back(original+body.alternatives.size());
+        body.alternatives.push_back(std::move(r));
+    };
+    auto literal=[&](U32 ip,unsigned level,std::string text) {
+        append({.rva=ip,.kind=Kind::Text,.indented=static_cast<std::uint8_t>(level),
+                .op=nullptr,.text=std::move(text)});
+    };
+    std::size_t copied=0,budget=size*8;
+    for (std::size_t i=0;i+2<size && budget;++i) {
+        if (id(i)>=original || row(i).kind!=Kind::Text) continue;
+        const bool existing=row(i).text=="do {";
+        if (!existing && !target_label(row(i))) continue;
+        const auto start=row(i).rva;
+        const auto depth=row(i).indented;
+        if (depth>=nesting_limit || row(i+1).rva!=start || named(start)) continue;
+        const auto first=code.ops.find(start);
+        if (first==code.ops.end() || !first->second.incoming ||
+            (first==code.ops.begin() && image.go_code(start))) continue;
+
+        std::array<std::size_t,nesting_limit> guards{};
+        unsigned open=0,back=0;
+        auto tail=i+1;
+        for (;tail<size && tail-i<=row_limit && budget;++tail) {
+            --budget;
+            const auto &r=row(tail);
+            if (id(tail)>=original || id(tail)<=id(tail-1) || r.rva<row(tail-1).rva ||
+                r.indented<depth || r.indented>=nesting_limit || r.has_action()) break;
+            if (r.kind==Kind::Text) {
+                if (r.text=="}") {
+                    if (!open) break;
+                    --open;
+                } else if (r.text=="do {" || r.text=="} else {") break;
+                if (r.indented!=depth+open+existing) break;
+                continue;
+            }
+            if (existing && r.region==RegionForm::Latch) {
+                if (!open && r.indented==depth && r.op->direct==start) back=r.op->branch_edges();
+                break;
+            }
+            if (r.indented!=depth+open+existing || (r.region!=RegionForm::None && r.region!=RegionForm::If) ||
+                (r.op && r.op->loop_latch)) break;
+            if (r.conditional() && (r.region==RegionForm::If || (r.op->guard && !r.op->inline_guard))) {
+                if (open==guards.size() || r.compact_exit()) break;
+                guards[open++]=tail;
+            } else if (jump(r) && r.op->direct==start) {
+                back+=r.op->branch_edges();
+                if (back>=first->second.incoming) break;
+            }
+        }
+        if (tail>=size || tail==i+1 || back!=first->second.incoming) continue;
+        const auto &latch=row(tail);
+        if (existing ? latch.region!=RegionForm::Latch :
+            (!open && back==latch.op->branch_edges() && latch.conditional())) continue;
+        // Locate the actual transfer. A condition can start with a folded
+        // load and include several comparisons sharing this destination.
+        auto last=code.ops.find(latch.rva);
+        for (unsigned n=0;n<=2u*latch.op->comparisons && last!=code.ops.end() &&
+             &last->second!=latch.op;++n) ++last;
+        if (last==code.ops.end() || &last->second!=latch.op ||
+            code.ops.at(latch.rva).incoming || code.transfers.contains(last->first)) continue;
+        const auto after=std::uint64_t(last->first)+last->second.ins.length;
+        if (!single_entry(image,code,first,after)) continue;
+        const auto following=std::next(last);
+        const bool adjacent=following!=code.ops.end() && (following->first==after || !latch.conditional());
+        if (open && (!adjacent || tail+open>=size)) continue;
+        const auto exit=adjacent ? following->first : 0u;
+        bool valid=true;
+        unsigned exits=0;
+        for (unsigned j=0;j<open;++j) {
+            const auto &head=row(guards[j]);
+            const auto &close=row(tail+open-j);
+            if (head.op->direct!=exit || close.rva!=exit || close.kind!=Kind::Text ||
+                close.text!="}" || close.indented!=head.indented || id(tail+open-j)>=original) valid=false;
+            exits+=head.op->branch_edges();
+        }
+        if (!valid) continue;
+        const auto &test=row(i+1);
+        const bool first_exit=adjacent && jump(test) && test.conditional() &&
+                              test.op->direct==exit && !named(exit);
+        if (existing && !first_exit) continue;
+        const bool pretest=first_exit || (open && guards[0]==i+1);
+        if (order.empty()) order.reserve(size);
+        while (copied<i) order.push_back(id(copied++));
+        if (!pretest) literal(start,depth,"while (true) {");
+        unsigned used=0;
+        for (auto j=i+1;j<tail;++j) {
+            auto r=row(j);
+            if (first_exit && j==i+1) {
+                r.structure(RegionForm::While);
+                r.indented=depth;
+                exits+=r.op->branch_edges();
+            } else if (used<open && guards[used]==j) {
+                const bool header=pretest && !used;
+                r.structure(header ? RegionForm::While : RegionForm::BreakIf);
+                r.indented=static_cast<std::uint8_t>(depth+!header);
+                ++used;
+            } else {
+                r.indented=static_cast<std::uint8_t>(r.indented+!existing-used);
+                if (jump(r) && (r.op->direct==start ||
+                    (adjacent && r.op->direct==exit && !named(exit)))) {
+                    const bool repeat=r.op->direct==start;
+                    if (!repeat) exits+=r.op->branch_edges();
+                    if (!r.conditional()) {
+                        literal(r.rva,r.indented,repeat ? "continue" : "break");
+                        continue;
+                    }
+                    r.structure(repeat ? RegionForm::ContinueIf : RegionForm::BreakIf);
+                }
+            }
+            append(std::move(r));
+        }
+        if (latch.conditional()) {
+            auto test=latch;
+            test.structure(RegionForm::BreakUnless);
+            test.indented=depth+1;
+            append(std::move(test));
+        }
+        literal(last->first,depth,"}");
+        i=tail+open;
+        if (adjacent && exits && following->second.incoming==exits && i+1<size &&
+            target_label(row(i+1)) && row(i+1).rva==exit && !named(exit)) ++i;
+        copied=i+1;
+    }
+    if (!order.empty()) {
+        while (copied<size) order.push_back(id(copied++));
+        body.compact_rows=std::move(order);
+    }
+}
 } // namespace
 
 // Keep the instruction order, expression identities and original RVAs.
@@ -173,7 +321,11 @@ void structure_regions(const Image &image,const FunctionCode &code,FunctionBody 
         auto first=std::min(i,label),last=std::max(i,label);
         // Single statements already use inline guards where possible.
         // Wrapping a bare RET or another goto in braces adds a page row.
-        if (last-first>row_limit || first+2>=last) continue;
+        // Folding a temporary into an inner test must not introduce a
+        // second goto where that load was already inside an outer guard.
+        const bool nested=label==i+2 && rows[i+1].kind==Kind::LoadedCondition &&
+                          op.destination->incoming==op.branch_edges();
+        if (last-first>row_limit || (first+2>=last && !nested)) continue;
         auto branch=code.ops.find(row.rva);
         for (unsigned j=0;j<2u*op.comparisons && branch!=end && &branch->second!=&op;++j) ++branch;
         if (branch==end || &branch->second!=&op) continue;
@@ -383,5 +535,6 @@ void compact_loops(const Image &image,const FunctionCode &code,FunctionBody &bod
         while (copied<size) order.push_back(id(copied++));
         body.compact_rows=std::move(order);
     }
+    guarded_loops(image,code,body);
 }
 } // namespace dfa::native

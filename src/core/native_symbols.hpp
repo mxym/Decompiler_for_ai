@@ -30,6 +30,7 @@ struct NativeSymbols {
     void add_name(std::uint32_t rva,std::string_view name);
     void add_slot(std::uint32_t rva,std::string_view name);
     void read_go(const Image &image);
+    static bool pe_go_header(std::span<const std::uint8_t> data,const PeInfo &layout);
     static bool go_name(std::string_view name);
     bool go_code(std::uint32_t rva) const;
     void mark_limited() { truncated.store(true,std::memory_order_relaxed); }

@@ -112,7 +112,104 @@ U32 extent(Bytes programs,U32 at,U32 limit,U32 &budget) {
     }
     return 0;
 }
+
+constexpr std::string_view build_info="\xff Go buildinf:\x08\x02";
+
+// Windows Go links the PC tables into .rdata. Use the module pointers
+// and their declared spans. Do not search the read-only section for magic.
+bool pe_sections(const Image &image,NativeSymbols &symbols) {
+    Section code{},data{},ro{};
+    for (const auto &s:image.pe.sections) {
+        auto *out=s.name==".text" ? &code : s.name==".rdata" ? &ro : s.name==".data" ? &data : nullptr;
+        if (!out) continue;
+        const auto length=std::min(s.vsize,s.raw_size);
+        const auto bytes=image.at(s.rva);
+        const auto flags=s.characteristics&0xe0000000u;
+        if (out->size || !length || bytes.size()<length ||
+            flags!=(out==&code ? 0x60000000u : out==&ro ? 0x40000000u : 0xc0000000u) ||
+            static_cast<U64>(bytes.data()-image.bytes.data())!=s.raw_offset) return false;
+        *out={s.name,s.rva,length};
+    }
+    if (!code.size || !ro.size || data.size<192 || (data.rva&7) ||
+        image.pe.image_base>UINT64_MAX-image.pe.image_size) return false;
+    const auto writable=image.at(data.rva).first(data.size);
+    if (std::memcmp(writable.data(),build_info.data(),build_info.size())) return false;
+    const auto first=image.pe.image_base+ro.rva,end=first+ro.size;
+    const auto bound=std::min<U32>(data.size,4u<<20);
+    for (U32 pos=32;pos<=bound-192;pos+=8) {
+        const auto m=writable.subspan(pos,192);
+        const auto header=field<U64>(m,0);
+        if (header<first || header>=end || end-header<72 || (header&7)) continue;
+        const auto funcs=field<U64>(m,104),length=field<U64>(m,112);
+        if (funcs<header+72 || funcs>=end || !length || length>end-funcs ||
+            length!=field<U64>(m,120) || funcs!=field<U64>(m,128) ||
+            field<U64>(m,8)<header+72 || field<U64>(m,8)>=funcs) continue;
+        const auto rva=static_cast<U32>(header-image.pe.image_base);
+        const auto bytes=image.at(rva);
+        if (bytes.size()<72 || field<U64>(bytes,64)!=funcs-header || field<U32>(bytes,4)!=0x08010000 ||
+            (field<U32>(bytes,0)!=Go118 && field<U32>(bytes,0)!=Go120)) continue;
+        if (!symbols.sections.empty()) return false;
+        symbols.sections={code,{".gopclntab",rva,static_cast<U32>(funcs+length-header)},
+                          {".go.module",data.rva+pos,192}};
+    }
+    if (symbols.sections.empty() && bound<data.size) symbols.mark_limited();
+    return !symbols.sections.empty();
+}
+
+// PE has its own authoritative unwind table. Only accept a matching
+// interval or a complete gap, never a slice through a Windows function.
+struct PeOwners {
+    Bytes rows;
+    std::vector<std::pair<U32,U32>> ordered;
+    std::size_t cursor=0;
+    bool load(const Image &image,NativeSymbols &symbols) {
+        const auto dir=image.pe.exception;
+        if (!dir.present) return !dir.rva && !dir.size;
+        if (dir.size/12>(1u<<20)) { symbols.mark_limited(); return false; }
+        rows=image.at(dir.rva);
+        if (dir.size%12 || dir.size>rows.size()) return false;
+        rows=rows.first(dir.size);
+        U32 previous=0;
+        bool sorted=true;
+        for (auto rest=rows;!rest.empty();rest=rest.subspan(12)) {
+            const auto lo=field<U32>(rest,0),hi=field<U32>(rest,4);
+            if (hi<=lo || hi>image.pe.image_size) return false;
+            if (lo<previous) sorted=false;
+            previous=hi;
+        }
+        // Linker-generated .pdata can interleave separately ordered
+        // blocks. Check a temporary copy and keep all raw rows intact.
+        if (!sorted) {
+            ordered.reserve(rows.size()/12);
+            for (auto rest=rows;!rest.empty();rest=rest.subspan(12))
+                ordered.emplace_back(field<U32>(rest,0),field<U32>(rest,4));
+            std::sort(ordered.begin(),ordered.end());
+            for (std::size_t i=1;i<ordered.size();++i)
+                if (ordered[i].first<ordered[i-1].second) return false;
+        }
+        return true;
+    }
+    bool matches(U32 begin,U32 end) {
+        if (!ordered.empty()) {
+            while (cursor<ordered.size() && ordered[cursor].second<=begin) ++cursor;
+            return cursor==ordered.size() || ordered[cursor].first>=end || ordered[cursor]==std::pair{begin,end};
+        }
+        while (!rows.empty() && field<U32>(rows,4)<=begin) rows=rows.subspan(12);
+        return rows.empty() || field<U32>(rows,0)>=end ||
+            (field<U32>(rows,0)==begin && field<U32>(rows,4)==end);
+    }
+};
 } // namespace
+
+bool NativeSymbols::pe_go_header(Bytes bytes,const PeInfo &layout) {
+    if (!layout.valid || !layout.pe64 || layout.machine!=0x8664 || layout.sections.size()>256) return false;
+    for (const auto &s:layout.sections) if (s.name==".data") {
+        return s.raw_size>=build_info.size() && s.raw_offset<=bytes.size() &&
+            build_info.size()<=bytes.size()-s.raw_offset &&
+            !std::memcmp(bytes.data()+s.raw_offset,build_info.data(),build_info.size());
+    }
+    return false;
+}
 
 bool NativeSymbols::go_name(std::string_view name) {
     constexpr std::string_view plain="abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_";
@@ -132,6 +229,8 @@ bool NativeSymbols::go_name(std::string_view name) {
 }
 
 void NativeSymbols::read_go(const Image &image) {
+    const bool windows=format==Format::Coff;
+    if (windows && !pe_sections(image,*this)) return;
     const Section *code=nullptr,*pcln=nullptr,*module=nullptr,*data=nullptr;
     for (const auto &section:sections) {
         const auto name=section.name;
@@ -168,14 +267,28 @@ void NativeSymbols::read_go(const Image &image) {
             !table.name(i).empty()) lengths[i]=n;
         if (!budget) { mark_limited(); return; }
     }
-    // Prefer full ELF spellings, including any ABI suffix. Go runtime
+    // Prefer full native spellings, including any ABI suffix. Go runtime
     // names may be shared between an ordinary body and its ABI0 wrapper.
     std::vector<U32> named;
     for (const auto &row:names) named.push_back(row.second);
+    PeOwners owners;
+    if (windows) {
+        if (!owners.load(image,*this)) return;
+        if (image.xref_dirs.exports.present) {
+            const auto header=image.at(image.xref_dirs.exports.rva);
+            if (header.size()<40 || field<U32>(header,20)>(1u<<17)) return;
+            const auto &exports=image.executable_exports();
+            named.insert(named.end(),exports.begin(),exports.end());
+        }
+    }
     std::sort(named.begin(),named.end());
     for (U32 i=0;i<table.count;++i) {
         if (!lengths[i]) continue;
         const auto rva=*base+table.start(i);
+        if (windows) {
+            const auto next=std::upper_bound(named.begin(),named.end(),rva);
+            if ((next!=named.end() && *next<rva+lengths[i]) || !owners.matches(rva,rva+lengths[i])) continue;
+        }
         const auto name=table.name(i);
         const bool label=go_name(name) && !std::binary_search(named.begin(),named.end(),rva);
         add_function(rva,lengths[i],label ? name : std::string_view{});

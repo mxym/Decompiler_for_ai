@@ -289,6 +289,37 @@ def check_rotated_loops(exe, root):
     assert text(annotated).count("// before each iteration")==1 and "goto L1006" in text(annotated)
 
 
+def check_guarded_loops(exe, root):
+    from test_native_callsite import run, text
+
+    path = root/"scan.dll"
+    # First test at the header, after a read, merged tests, two back
+    # edges, and a second entry that bypasses the proposed header.
+    rows = ("85 d2 74 09 89 01 ff ca 45 85 c0 75 f3 c3",
+            "8b 01 85 c0 74 08 89 02 48 83 c1 04 eb f2 c3",
+            "8b 01 85 c0 74 0f 85 d2 74 0b 89 02 48 83 c1 04 45 85 c0 75 eb c3",
+            "ff ca 74 0f 45 85 c0 74 f7 89 01 48 83 c1 04 85 d2 75 ed c3",
+            "45 85 c9 74 04 85 d2 74 09 89 01 ff ca 45 85 c0 75 f3 c3")
+    data, sites = program([bytes.fromhex(s) for s in rows])
+    path.write_bytes(data)
+    commands = [f"explain {ip:x} 30" for ip in sites]
+    commands += ["decompile 1000 30", "explain 1000 1 3", "asm @1 2", "explain 1000 30",
+                 "decompile 1000 30"]
+    answers = run(exe, path, commands)
+    header, load, merged, two, shared = map(text, answers[:len(rows)])
+    assert header == "while (edx) {\n [rcx]=eax\n edx--\n if (!r8d) break\n}\nret", header
+    assert load.startswith("while (true) {\n eax=[rcx]\n if (!eax) break") and "goto" not in load, load
+    assert "if (!eax || !edx) break" in merged and "if (!r8d) break" in merged, merged
+    assert two.count("if (!edx) break")==2 and "if (!r8d) continue" in two and "goto" not in two, two
+    assert "while" not in shared and f"L{sites[4]+9:x}:" in shared, shared
+    full, page, raw, again, full2 = answers[len(rows):]
+    assert full==full2 and "goto L100d" in text(full) and text(again)==header
+    assert page["lines"][0]["rva"]==raw["lines"][0]["rva"]==0x1008
+    assert "if (!r8d) break" in text(page) and "test r8d" in text(raw)
+    notes, = run(exe, path, ["explain 1000 30"], "1004 ; write current value\n")
+    assert text(notes).count("// write current value")==1 and "goto L100d" in text(notes)
+
+
 def check_detached(exe, root):
     code = "85 c9 74 04 89 42 08 c3 89 02 eb f8"
     image, sites = program([bytes.fromhex(s) for s in (
@@ -444,4 +475,5 @@ if __name__ == "__main__":
         check_float_pairs(Path(sys.argv[1]).resolve(), Path(folder))
         check_compact_label(Path(sys.argv[1]).resolve(), Path(folder))
         check_rotated_loops(Path(sys.argv[1]).resolve(), Path(folder))
+        check_guarded_loops(Path(sys.argv[1]).resolve(), Path(folder))
     print("[PASS] nested branches, loops, paging and alternate entries")

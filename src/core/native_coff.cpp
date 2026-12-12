@@ -91,8 +91,15 @@ bool entry(const Image &image,U32 rva) {
 
 std::unique_ptr<NativeSymbols> load_coff(Bytes data,const PeInfo &layout) {
     // Do not fault in the symbol records or strings for address-only reads.
-    if (rows(data,layout).symbols.empty()) return {};
-    return std::make_unique<NativeSymbols>(NativeSymbols::Format::Coff,read_names);
+    const bool go=NativeSymbols::pe_go_header(data,layout);
+    if (!go && rows(data,layout).symbols.empty()) return {};
+    auto result=std::make_unique<NativeSymbols>(NativeSymbols::Format::Coff,
+        [](const Image &image,NativeSymbols &table) {
+            read_names(image,table);
+            if (table.has_go_section) table.read_go(image);
+        });
+    result->has_go_section=go;
+    return result;
 }
 
 std::optional<U32> Image::coff_rva(std::string_view name) const {
