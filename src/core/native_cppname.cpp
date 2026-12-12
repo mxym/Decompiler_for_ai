@@ -334,7 +334,7 @@ std::string compact_cpp_symbol(const Image &image,View raw,bool repeated) {
 
 std::string Image::compact_callee(std::uint32_t target,bool repeated) const {
     if (project) if (auto label=project->label(target);!label.empty()) return std::string(label);
-    auto name=export_label(target,256);
+    auto name=display_name(target,256);
     if (!name.empty()) {
         if (auto fn=compact_cpp_symbol(*this,name,repeated);!fn.empty())
             return "+0x"+hex_rva(target)+" -> "+fn;

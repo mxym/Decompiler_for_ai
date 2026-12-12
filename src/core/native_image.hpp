@@ -26,6 +26,7 @@ struct Image {
     PeXrefDirectories xref_dirs;
     PeInfo pe;
     std::unique_ptr<NativeSymbols> symbols;
+    std::unique_ptr<NativeSymbols> coff;
     std::unique_ptr<const Project> project;
     // Debug metadata is needed only for function presentation. The session
     // owns the input path. ZIP members never look for a PDB next to the ZIP.
@@ -93,11 +94,15 @@ struct Image {
     mutable std::vector<std::pair<std::uint32_t,std::uint32_t>> names_by_rva;
     std::span<const std::pair<std::uint32_t,std::uint32_t>> export_aliases(std::uint32_t rva) const;
     std::string export_label(std::uint32_t rva,std::size_t limit=96) const;
+    std::optional<std::uint32_t> coff_rva(std::string_view name) const;
+    std::string coff_label(std::uint32_t rva,std::size_t limit) const;
     std::string compact_callee(std::uint32_t rva,bool repeated=false) const;
     std::string data_operand(std::uint32_t rva) const;
     std::string display_name(std::uint32_t rva,std::size_t limit=96) const {
         if (project) if (auto name=project->label(rva);!name.empty()) return std::string(name);
-        return export_label(rva,limit);
+        auto name=export_label(rva,limit);
+        if (name.empty() && coff) return coff_label(rva,limit);
+        return name;
     }
     bool vectorcall_entry(std::uint32_t rva) const;
     mutable std::once_flag exits_once;
@@ -107,7 +112,10 @@ struct Image {
     explicit Image(std::span<const std::uint8_t> data) : bytes(data) {
         if (elf_magic(data)) symbols=load_elf(data,pe);
         else if (macho_magic(data)) symbols=load_macho(data,pe);
-        else pe=read_pe_layout(data,&import_directory,&xref_dirs);
+        else {
+            pe=read_pe_layout(data,&import_directory,&xref_dirs);
+            coff=load_coff(data,pe);
+        }
     }
 
     std::span<const std::uint8_t> at(std::uint32_t rva, bool executable = false) const {
@@ -186,7 +194,7 @@ struct Image {
     std::optional<std::uint32_t> resolve(std::string_view value) const {
         if (project) if (auto address=project->resolve(value)) return address;
         const auto original = value;
-        if (symbols && value.starts_with("sym:")) return export_rva(value.substr(4));
+        if (value.starts_with("sym:")) return symbols ? export_rva(value.substr(4)) : coff_rva(value.substr(4));
         if (symbols && value.starts_with("got:")) return symbols->load(*this).slot(value.substr(4));
         if (symbols && value.starts_with("got[") && value.ends_with(']'))
             return symbols->load(*this).slot(value.substr(4,value.size()-5));
@@ -218,7 +226,11 @@ struct Image {
             value.remove_prefix(value.find(':') + 1);
         const bool decimal = value.starts_with("dec:");
         const auto parsed = number(value);
-        if (!parsed) return original.find(':') == original.npos ? export_rva(original) : std::nullopt;
+        if (!parsed) {
+            if (original.find(':')!=original.npos) return {};
+            if (auto address=export_rva(original)) return address;
+            return coff_rva(original);
+        }
         const auto n = *parsed;
         if (va)
             return from_va(n);

@@ -86,7 +86,7 @@ struct Arm {
     std::size_t test,block,last,join;
     bool rejoins;
 };
-std::optional<Arm> analyze(const Layout &view,std::size_t test) {
+std::optional<Arm> analyze(const Layout &view,std::size_t test,std::size_t enclosing_join=0) {
     const auto &head=view.row(test);
     if (!head.conditional() || head.region!=RegionForm::None || head.indented>=4 || head.compact_exit()) return {};
     const auto &op=*head.op;
@@ -107,6 +107,14 @@ std::optional<Arm> analyze(const Layout &view,std::size_t test) {
     while (last+1<view.size && view.row(last+1).rva<=ip) ++last;
     if (last==block || (block<=test && test<=last) || !view.plain(block+1,last+1,0)) return {};
     const auto &final=view.row(last);
+    if (enclosing_join) {
+        // The suffix of either parent arm already ends at this join.
+        // Moving the taken path is valid even if the join is behind it.
+        if (tail.ins.mnemonic!=ZYDIS_MNEMONIC_JMP || final.op!=&tail || final.kind!=Kind::Statement ||
+            final.compact_exit() || !tail.destination || tail.direct!=view.row(enclosing_join).rva ||
+            last==block+1 || last-block>7) return {};
+        return Arm{test,block,last,enclosing_join,true};
+    }
     if (tail.ins.mnemonic==ZYDIS_MNEMONIC_JMP) {
         if (final.op!=&tail || final.kind!=Kind::Statement || final.compact_exit()) return {};
         if (tail.destination && tail.direct && *tail.direct>head.rva &&
@@ -153,6 +161,32 @@ void compact_alternatives(const Image &image,const FunctionCode &code,FunctionBo
         arms.push_back(*arm);
     }
     if (arms.empty()) return;
+    // Within a verified alternative both the straight-line and detached
+    // sides can contain further tests leading to the same continuation.
+    // Claim disjoint blocks before emission so a backward target can be
+    // removed safely. Keep detached work bounded on the first page.
+    std::vector<Arm> nested;
+    for (const auto &a:arms) {
+        if (!a.rejoins || view.row(a.test).indented>=3) continue;
+        unsigned removed=1,budget=12;
+        auto collect=[&](std::size_t first,std::size_t end) {
+            auto depth=1u+view.row(a.test).indented;
+            for (auto j=first;j<end && budget && depth<4;++j) {
+                auto sub=analyze(view,j,a.join);
+                if (!sub || sub->last-sub->block>budget ||
+                    std::any_of(used.begin()+sub->block,used.begin()+sub->last+1,[](auto x){return x!=0;})) continue;
+                if (j!=first && !nested.empty() && nested.back().test+1==j) --depth;
+                ++depth;
+                std::fill(used.begin()+sub->block,used.begin()+sub->last+1,2);
+                nested.push_back(*sub);
+                budget-=static_cast<unsigned>(sub->last-sub->block);
+                ++removed;
+            }
+        };
+        collect(a.test+1,a.join);
+        collect(a.block+1,a.last);
+        if (!used[a.join] && view.row(a.last).op->destination->incoming==removed) used[a.join]=2;
+    }
     auto &extra=body.alternatives;
     std::vector<std::size_t> order;
     order.reserve(view.size);
@@ -161,6 +195,7 @@ void compact_alternatives(const Image &image,const FunctionCode &code,FunctionBo
         extra.push_back(std::move(row));
     };
     auto next=arms.begin();
+    auto child=nested.begin();
     for (std::size_t i=0;i<view.size;++i) {
         if (used[i]==2) continue;
         if (next==arms.end() || next->test!=i) {
@@ -174,11 +209,33 @@ void compact_alternatives(const Image &image,const FunctionCode &code,FunctionBo
         head.structure(two ? RegionForm::If : RegionForm::Taken);
         append(std::move(head));
         auto indent=[&](std::size_t first,std::size_t after) {
+            auto level=static_cast<std::uint8_t>(depth+1);
+            bool chain=false;
             for (auto j=first;j<after;++j) {
                 auto row=view.row(j);
-                row.indented=depth+1;
+                row.indented=level;
+                if (child==nested.end() || child->test!=j) {
+                    append(std::move(row));
+                    continue;
+                }
+                const auto &side=*child++;
+                row.structure(chain ? RegionForm::ElseIf : RegionForm::Taken);
                 append(std::move(row));
+                for (auto k=side.block+1;k<side.last;++k) {
+                    auto taken=view.row(k);
+                    taken.indented=level+1;
+                    append(std::move(taken));
+                }
+                chain=j+1<after && child!=nested.end() && child->test==j+1;
+                if (!chain) {
+                    const bool more=j+1<after;
+                    append({.rva=view.row(side.last).rva,.kind=Kind::Text,.indented=level,
+                            .op=nullptr,.text=more ? "} else {" : "}"});
+                    if (more) ++level;
+                }
             }
+            while (level>depth+1)
+                append({.rva=view.row(after).rva,.kind=Kind::Text,.indented=--level,.op=nullptr,.text="}"});
         };
         if (two) {
             indent(i+1,a.join);

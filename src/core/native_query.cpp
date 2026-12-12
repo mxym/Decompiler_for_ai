@@ -138,7 +138,7 @@ void assembly_span(const native::Image &image, std::span<const std::uint8_t> byt
                 if (dest>=0 && dest<image.pe.image_size) {
                     const auto target=static_cast<std::uint32_t>(dest);
                     auto symbol=native::import_thunk_name(image,target);
-                    if (symbol.empty() && (image.symbols || image.project)) symbol=image.display_name(target);
+                    if (symbol.empty() && (image.symbols || image.coff || image.project)) symbol=image.display_name(target);
                     if (!symbol.empty()) line.append(" ; ").append(symbol);
                 }
             }

@@ -15,7 +15,7 @@ struct ElfFrames;
 // ELF and Mach-O names refer to the mapped input. Layout and named sections
 // are cheap to inspect. Read function and symbol tables only on first use.
 struct NativeSymbols {
-    enum class Format { Elf, MachO };
+    enum class Format { Elf, MachO, Coff };
     using Reader = void (*)(const Image &,NativeSymbols &);
     struct Section { std::string_view name; std::uint32_t rva, size; };
     Format format;
@@ -52,4 +52,7 @@ private:
     mutable std::once_flag slot_once;
     mutable std::vector<std::uint32_t> slots_by_name;
 };
+
+// PE keeps the Win64 image model. COFF is an optional source of names.
+std::unique_ptr<NativeSymbols> load_coff(std::span<const std::uint8_t> data,const PeInfo &layout);
 } // namespace dfa::native

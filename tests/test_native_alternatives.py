@@ -327,6 +327,37 @@ def check_detached(exe, root):
     assert "goto L1008" in annotated and annotated.count("// supplement") == 1, annotated
 
 
+def check_detached_chain(exe, root):
+    # Both sides of an outer branch have their own detached stores, all
+    # continuing at the same final write. One variant has another entry
+    # to a detached store, another has an extra edge to the continuation.
+    code = "85 c9 74 13 41 83 f8 01 74 17 41 83 f8 02 74 16 89 42 04 89 4a 14 c3 45 85 c9 74 0f 89 42 08 eb f2 89 42 0c eb ed 89 42 10 eb e8 89 42 18 eb e3"
+    image, sites = program([bytes.fromhex(prefix+code) for prefix in ("", "85 c0 74 21 ", "85 c0 74 13 ")])
+    path = root / "rates.dll"
+    path.write_bytes(image)
+    offsets = [0,4,33,10,38,41,16,19,23,23,43,46,28,31,31,19,22]
+    commands = ["decompile 1000 48", "explain 1000 48", "decompile 1000 48"]
+    commands += ["explain 1000 1"] + ["next"]*(len(offsets)-1)
+    commands += ["explain 1000 1 3", "asm @1 1", "explain 1000 1 10", "asm @1 1"]
+    commands += [f"explain {addr:x} 48" for addr in sites[1:]]
+    raw = subprocess.check_output([exe,path,"--session-compact"], timeout=30,
+                                  input=("\n".join(commands)+"\n").encode())
+    rows = [json.loads(line)["lines"][0] for line in raw.splitlines()]
+    full, brief, again = rows[:3]
+    assert again == full and "goto L1021" in full["text"], full
+    pages = rows[3:3+len(offsets)]
+    assert [row["rva"]-sites[0] for row in pages] == offsets, pages
+    text = brief["text"]
+    assert "\n".join(row["text"] for row in pages) == text and "goto" not in text, text
+    assert "if (r8d == 1) {\n  [rdx+12]=eax\n } else if (r8d == 2) {\n  [rdx+16]=eax" in text, text
+    assert "if (!r9d) {\n  [rdx+24]=eax\n } else {\n  [rdx+8]=eax" in text, text
+    assert rows[-5]["rva"]==0x100a and rows[-5]["text"].startswith("cmp r8d"), rows[-5]
+    assert rows[-3]["rva"]==0x102b and rows[-3]["text"].startswith("mov "), rows[-3]
+    side, join = rows[-2]["text"], rows[-1]["text"]
+    assert side.count(f"goto L{sites[1]+37:x}")==2 and f"L{sites[1]+37:x}:" in side, side
+    assert f"goto L{sites[2]+23:x}" in join and f"L{sites[2]+23:x}:" in join, join
+
+
 def check_detached_exits(exe, root):
     from test_native_callsite import run, text
 
@@ -406,6 +437,7 @@ if __name__ == "__main__":
         check_regions(Path(sys.argv[1]).resolve(), Path(folder))
         check_shared_closes(Path(sys.argv[1]).resolve(), Path(folder))
         check_detached(Path(sys.argv[1]).resolve(), Path(folder))
+        check_detached_chain(Path(sys.argv[1]).resolve(), Path(folder))
         check_detached_exits(Path(sys.argv[1]).resolve(), Path(folder))
         check_status_reads(Path(sys.argv[1]).resolve(), Path(folder))
         check_flag_paths(Path(sys.argv[1]).resolve(), Path(folder))

@@ -1796,7 +1796,8 @@ std::string render_condition(const Image &image, const FunctionCode &code, const
     const bool loop=row.region==RegionForm::While || row.region==RegionForm::WhileTaken;
     const bool guard=op.guard || row.region==RegionForm::If || row.region==RegionForm::While ||
                      row.region==RegionForm::BreakUnless;
-    std::string result = latch ? "} while (" : loop ? "while (" : "if (";
+    std::string result = latch ? "} while (" : loop ? "while (" :
+                         row.region==RegionForm::ElseIf ? "} else if (" : "if (";
     if (op.compare_back) {
         result+=predicate(image,std::prev(it,op.compare_back),
                           guard ? opposite(op.ins.mnemonic) : op.ins.mnemonic,compact);
@@ -1832,7 +1833,8 @@ std::string render_condition(const Image &image, const FunctionCode &code, const
     if (compact && row.result_bits) return result+"return "+result_register(row.result_bits);
     if (row.region==RegionForm::BreakIf || row.region==RegionForm::BreakUnless) return result+"break";
     if (row.region==RegionForm::ContinueIf) return result+"continue";
-    return result + (guard || loop || row.region==RegionForm::Taken ? "{" : transfer(op, compact));
+    return result + (guard || loop || row.region==RegionForm::Taken || row.region==RegionForm::ElseIf ?
+                     "{" : transfer(op, compact));
 }
 
 std::string render_select(const Image &image,const FunctionCode &code,const BodyRow &row,bool compact) {

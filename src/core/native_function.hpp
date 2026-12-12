@@ -150,7 +150,7 @@ enum class BodyRowKind : std::uint8_t {
     Text, Statement, CallSetup, ForwardCall, ReturnValue, FloatReturn, Assembly, ShortAssembly,
     Update, PointerLoad, Copy, Stack, Condition, LoadedCondition, Select, SwitchPage
 };
-enum class RegionForm : std::uint8_t { None, If, Latch, While, Taken, WhileTaken, BreakIf, BreakUnless, ContinueIf };
+enum class RegionForm : std::uint8_t { None, If, Latch, While, Taken, ElseIf, WhileTaken, BreakIf, BreakUnless, ContinueIf };
 struct BodyRow {
     std::uint32_t rva;
     BodyRowKind kind;
