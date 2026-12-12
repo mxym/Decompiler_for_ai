@@ -783,6 +783,21 @@ def check(exe, root):
         local.write_bytes(pdb(method="mixed_"+case))
         assert "PDB " not in query("--fields=1140")["scope"], case
 
+    # A located float signature can bind this without allowing the
+    # scalar result path to replace XMM0 with an integer or void result.
+    data = image(external.resolve())
+    data[0x340:0x347] = bytes.fromhex("f3 0f 10 41 0c 90 c3")
+    dll.write_bytes(data)
+    manual = folder / "price.dfa"
+    manual.write_text("1140 u32 manual(Invoice* order)\n", encoding="utf8")
+    for tid, spelling in ((0x40, "f32"), (0x41, "f64")):
+        local.write_bytes(pdb(method="mixed_ok", result_type=tid, floating=True))
+        answer = query("--explain=1140")
+        assert f"PDB {spelling} orders::Invoice::mix(" in answer["scope"], answer
+        assert "this->price +0xc read32" in body(query("--fields=1140"))
+        assert ("return " in body(answer)) == (tid == 0x40), answer  # MOVSS does not establish a double
+        override = query("--explain=1140", "--project="+str(manual))
+        assert "PDB " not in override["scope"] and "XMM0" not in override["scope"]
     # A result from a corroborated method is independent of its floating
     # parameter. Do not present it as a function with no arguments.
     for tid, encoding, expected in ((3, b"X", "void"), (0x40, b"M", "f32"), (0x75, b"I", "u32"),

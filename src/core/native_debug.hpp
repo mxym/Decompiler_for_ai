@@ -54,6 +54,9 @@ public:
         std::uint32_t array_count=0;
         // Opaque identity of the union itself, never an active member.
         std::uint64_t union_id=0;
+        // Prefix of the field name identifying the outermost object
+        // starting at this offset. Zero if no unique start is proven.
+        unsigned address_length=0;
     };
     // A local and a zero-based parameter occupy the same physical register
     // throughout [begin,end). Only a fully covered instruction can use it.
@@ -81,6 +84,7 @@ public:
         // first on SysV and after this on Win64 instance methods.
         bool hidden_result=false;
         bool result_after_this=false;
+        bool template_receiver=false;
     };
     // Optional locations are requested only for the function being read.
     // Register names reference static tables. Type keys are per function.

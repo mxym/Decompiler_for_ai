@@ -291,11 +291,64 @@ def check_guarded_results(exe, root):
     assert "compare units" in text(kept) and " ? " not in text(kept), kept
 
 
+def check_computed_results(exe, root):
+    path = root/"grouped.dll"
+    rows = (
+        "48 8b 01 8b 40 08",             # both loads have their own width
+        "8b 41 04 83 c0 03",             # full write followed by arithmetic
+        "89 d0 85 d2 41 0f 45 c0",       # register default then conditional copy
+        "83 c0 02 83 e0 01",             # no full write
+        "85 d2 41 0f 45 c0",             # only a conditional write
+        "48 8b 01 8b 40 08 89 41 0c",    # final store
+        "48 8b 01 66 8b 40 08",          # incomplete high bits
+        "8b 41 04 85 d2 74 03 83 c0 03", # update can be bypassed
+    )
+    data, sites = program([bytes.fromhex("89 11 "+s+" c3") for s in rows])
+    path.write_bytes(data)
+    answers = run(exe, path, [f"decompile {ip:x}" for ip in sites])
+    for r, expr in zip(answers, ("mem32[mem64[rcx]+8]", "u32(mem32[rcx+4] + 3)", "(edx != 0 ? r8d : edx)")):
+        assert "EAX result?" in r["scope"] and "return "+expr+";" in text(r), r
+    for r in answers[3:]:
+        assert "result?" not in r["scope"] and "return " not in text(r), r
+    short, raw = run(exe, path, ["explain entry 1 1", "asm @1 2"])
+    assert text(short) == "return mem32[mem64[rcx]+8]" and raw["lines"][0]["rva"] == 0x1002
+    for note in ("1000 void work(u64 p, u32 units)\n", "1005 ; final load\n"):
+        kept, = run(exe, path, ["decompile entry"], note)
+        assert "return " not in text(kept), kept
+
+
+def check_live_copies(exe, root):
+    path = root/"copy.dll"
+    rows = (
+        "48 8b 42 08 48 89 01 48 89 41 08",
+        "0f b6 42 04 89 41 10 89 41 14",
+        "48 8b 42 08 49 89 c0 48 89 41 08",
+        "48 8b 42 08 48 89 00 48 89 41 08",        # address consumes RAX
+        "48 8b 42 08 48 89 04 41 48 89 41 08",     # scaled index
+        "48 8b 42 08 89 01 48 89 41 08",           # narrow second read
+        "85 d2 74 04 48 8b 42 08 48 89 01 48 89 41 08",  # alternate entry
+    )
+    data, sites = program([bytes.fromhex(s+" c3") for s in rows])
+    path.write_bytes(data)
+    answers = run(exe, path, [f"explain {ip:x}" for ip in sites])
+    for r, expected in zip(answers, ("[rcx]=rax=[rdx+8]", "[rcx+16]=eax=u8([rdx+4])", "r8=rax=[rdx+8]")):
+        assert text(r).splitlines()[0] == expected, r
+    for r in answers[3:]:
+        assert "=rax=" not in text(r) and "=eax=" not in text(r), r
+    full, page, raw, again = run(exe, path, ["decompile entry", "explain entry 1", "asm @1 2", "decompile entry"])
+    assert full == again and "rax = mem64[rdx+8];" in text(full), full
+    assert text(page) == "[rcx]=rax=[rdx+8]" and len(raw["lines"]) == 2, (page, raw)
+    noted, = run(exe, path, ["explain entry"], "1004 ; copy result\n")
+    assert "=rax=" not in text(noted) and "copy result" in text(noted), noted
+
+
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as tmp:
         check(Path(sys.argv[1]).resolve(), Path(tmp))
         check_restored_results(Path(sys.argv[1]).resolve(), Path(tmp))
         check_common_exits(Path(sys.argv[1]).resolve(), Path(tmp))
         check_guarded_results(Path(sys.argv[1]).resolve(), Path(tmp))
+        check_computed_results(Path(sys.argv[1]).resolve(), Path(tmp))
+        check_live_copies(Path(sys.argv[1]).resolve(), Path(tmp))
         check_vector_temporaries(Path(sys.argv[1]).resolve(), Path(tmp))
     print("[PASS] typed terminal results and preserved return addresses")

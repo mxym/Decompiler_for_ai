@@ -132,7 +132,8 @@ def check(exe, root):
         assert "push" in body and "pop" in body, body
     first, page, anchor, complete = run(exe, path, ["explain 1000 1", "next", "asm @1 1", "decompile 1000"])
     assert "rsp=entry.rsp-56" in first["scope"] and "rsp=entry.rsp-56" in page["scope"]
-    assert "entry.rsp" not in complete["scope"] and anchor["lines"][0]["rva"] == 0x1008, anchor
+    assert text(first) == "[rsp+32]=rbx=rcx" and first["lines"][0]["rva"] == 0x1005, first
+    assert "entry.rsp" not in complete["scope"] and anchor["lines"][0]["rva"] == 0x100d, anchor
     for bad in ("48 89 5c 24 30",  # overwrites the real save
                 "48 8b 44 24 2c",  # crosses the save boundary
                 "8b 44 24 38",     # return address

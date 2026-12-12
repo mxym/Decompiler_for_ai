@@ -192,6 +192,46 @@ bool final_update(const Image &image,const FunctionCode &code,const BodyRow &row
     return pc==ret.rva;
 }
 
+// A pointer load has two instruction addresses. The second read must
+// write exactly the requested register. Keep both reads and their widths
+// in the returned expression, and leave annotated instructions separate.
+bool pointer_result(const Image &image,const FunctionCode &code,const BodyRow &row,
+                    const BodyRow &ret,unsigned width) {
+    if (row.kind!=Kind::PointerLoad || row.indented!=ret.indented ||
+        (width!=32 && width!=64) || anchored(image,code,row.rva)) return false;
+    auto at=code.ops.find(row.rva);
+    if (at==code.ops.end()) return false;
+    const auto &first=at->second;
+    const auto next=std::uint64_t(row.rva)+first.ins.length;
+    if (++at==code.ops.end() || at->first!=next || &at->second!=row.op ||
+        row.op->incoming || anchored(image,code,at->first)) return false;
+    const auto &op=*row.op;
+    const auto dst=width==32 ? ZYDIS_REGISTER_EAX : ZYDIS_REGISTER_RAX;
+    return next+op.ins.length==ret.rva && first.ins.mnemonic==ZYDIS_MNEMONIC_MOV &&
+        first.ops[0].type==ZYDIS_OPERAND_TYPE_REGISTER && first.ops[0].reg.value==ZYDIS_REGISTER_RAX &&
+        first.ops[1].type==ZYDIS_OPERAND_TYPE_MEMORY && first.ops[1].size==64 &&
+        op.ins.mnemonic==ZYDIS_MNEMONIC_MOV && op.ops[0].type==ZYDIS_OPERAND_TYPE_REGISTER &&
+        op.ops[0].reg.value==dst && op.ops[1].type==ZYDIS_OPERAND_TYPE_MEMORY &&
+        op.ops[1].mem.base==ZYDIS_REGISTER_RAX && op.ops[1].size==width;
+}
+
+// Grouping an assignment with arithmetic or CMOV must not erase its
+// contribution to an exit. Require a full initial write in the group.
+// Neither a conditional assignment alone nor a read-modify-write suffices.
+bool computed_result(const Image &image,const FunctionCode &code,const BodyRow &row,
+                     const BodyRow &ret,unsigned width) {
+    if (!code.bound || code.inferred) return false;
+    if (row.kind==Kind::PointerLoad) return pointer_result(image,code,row,ret,width);
+    if (row.kind==Kind::Select) {
+        if (row.count!=2 || row.op->ins.meta.category!=ZYDIS_CATEGORY_CMOV ||
+            !selectable(code,row,ret,width) || anchored(image,code,row.rva)) return false;
+    } else if (!final_update(image,code,row,ret,width)) return false;
+    const auto &seed=code.ops.find(row.rva)->second;
+    return seed.ops[0].type==ZYDIS_OPERAND_TYPE_REGISTER && seed.ops[0].size==width &&
+           seed.ops[0].reg.value==(width==32 ? ZYDIS_REGISTER_EAX : ZYDIS_REGISTER_RAX) &&
+           written(seed,0)>=width;
+}
+
 // A SETcc produces a full-register 0 or 1 only when the other bits
 // have been cleared on every incoming path. Keep the zeroing instruction
 // if it also supplies either operand or the address of the comparison.
@@ -445,9 +485,10 @@ unsigned local_candidate(const Image &image,const FunctionCode &code,const Funct
         const auto &op=*row.op;
         const bool boolean=zeroed_comparison(image,code,body.rows,end);
         const unsigned size=boolean ? 32 : op.ops[0].size;
-        if ((bits && bits!=size) || (size!=32 && size!=64) ||
-            (!boolean && (!is_result(row,body.rows[end],size) || written(op,0)<size))) return 0;
-        value|=op.ins.mnemonic!=ZYDIS_MNEMONIC_XOR && op.ins.mnemonic!=ZYDIS_MNEMONIC_SUB;
+        if ((bits && bits!=size) || (size!=32 && size!=64)) return 0;
+        const bool computed=computed_result(image,code,row,body.rows[end],size);
+        if (!boolean && !computed && (!is_result(row,body.rows[end],size) || written(op,0)<size)) return 0;
+        value|=computed || (op.ins.mnemonic!=ZYDIS_MNEMONIC_XOR && op.ins.mnemonic!=ZYDIS_MNEMONIC_SUB);
         bits=size;
         ++found;
     }
@@ -551,7 +592,8 @@ void identify_results(const Image &image,const FunctionCode &code,FunctionBody &
     const auto *types=code.automatic_types ? code.automatic_types.get() : image.project.get();
     if (code.fragment || code.overlap || !code.partial.empty() || code.ops.empty() ||
         code.ops.begin()->first!=entry) return;
-    const bool declared=types && types->typed(entry);
+    const bool declared=types && types->typed(entry) &&
+                        !(code.automatic_types && code.return_hint.floating_bits());
     if (const auto fp=code.return_hint.floating_bits();fp && !declared) {
         for (const auto &[ip,op]:code.ops)
             if (op.ins.meta.category==ZYDIS_CATEGORY_CALL && op.destination) return;
@@ -589,9 +631,11 @@ void identify_results(const Image &image,const FunctionCode &code,FunctionBody &
         const bool boolean=local && zeroed_comparison(image,code,rows,i);
         const bool combine=local &&
             (boolean || is_result(rows[i-1],ret,width) || selectable(code,rows[i-1],ret,width) ||
-             (typed && final_update(image,code,rows[i-1],ret,width)));
+             pointer_result(image,code,rows[i-1],ret,width) ||
+             (typed ? final_update(image,code,rows[i-1],ret,width) :
+                      computed_result(image,code,rows[i-1],ret,width)));
         auto &at=combine ? rows[i-1] : ret;
-        if (at.kind!=Kind::Select && at.kind!=Kind::Update) at.kind=Kind::ReturnValue;
+        if (at.kind!=Kind::Select && at.kind!=Kind::Update && at.kind!=Kind::PointerLoad) at.kind=Kind::ReturnValue;
         at.result_bits=static_cast<std::uint8_t>(width);
         if (boolean) {
             at.rva=rows[i-2].rva;

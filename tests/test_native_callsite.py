@@ -352,6 +352,41 @@ def check_call_bytes(exe, root):
         assert '/* "' not in text(install(*args)[1])
 
 
+def check_member_addresses(exe, root):
+    from test_native_pdb import image, pdb
+
+    path = root/"addresses.dll"
+    symbols = path.with_suffix(".pdb")
+    symbols.write_bytes(pdb())
+
+    def caller(setup):
+        data = image(symbols)
+        prefix = bytes.fromhex(setup)
+        code = prefix+b"\xe8"+struct.pack("<i", 0x40-len(prefix)-5)
+        data[512:523] = code.ljust(10, b"\x90")+b"\xc3"
+        data[576:580] = bytes.fromhex("31 c0 90 c3")
+        path.write_bytes(data)
+        return run(exe, path, ["explain entry 1", "asm @1 2", "decompile entry", "fields entry"])
+
+    # Both header and header.id start at +32, both header.totals and
+    # header.totals.amount at +36. LEA does not read the scalar field.
+    for offset, name in ((8, "quantity"), (32, "header"), (36, "header.totals")):
+        a, raw, b, fields = caller(f"48 8d 49 {offset:02x}")
+        assert f"[rcx=&bill->{name}]" in text(a), a
+        assert f"rcx = &bill->{name});" in text(b), b
+        assert not fields["lines"], fields
+        assert text(raw).startswith("lea rcx, [rcx+") and raw["lines"][1]["rva"] == 0x1004, raw
+
+    for setup in ("8d 49 08",        # truncates the address
+                  "48 8d 4c 11 08",  # also depends on RDX
+                  "48 8d 49 09",     # interior byte
+                  "48 8d 49 1c",     # bit fields share this offset
+                  "48 8d 49 28",     # nested fee does not begin an embedded object
+                  "48 8d 49 2e"):    # interior of an array
+        a, _, b, _ = caller(setup)
+        assert "&bill" not in text(a)+text(b), (setup, a, b)
+
+
 def check_guarded_signature(exe, root):
     from test_native_pdb import image, pdb
 
@@ -893,6 +928,7 @@ if __name__ == "__main__":
         check_call_bytes(Path(sys.argv[1]).resolve(), Path(tmp))
         check_bound_results(Path(sys.argv[1]).resolve(), Path(tmp))
         check_narrow_arguments(Path(sys.argv[1]).resolve(), Path(tmp))
+        check_member_addresses(Path(sys.argv[1]).resolve(), Path(tmp))
         check_guarded_signature(Path(sys.argv[1]).resolve(), Path(tmp))
         check_call_setup_extras(Path(sys.argv[1]).resolve(), Path(tmp))
         check_repeated_imports(Path(sys.argv[1]).resolve(), Path(tmp))

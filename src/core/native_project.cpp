@@ -119,12 +119,19 @@ std::unique_ptr<Project> Project::automatic(const Image &image,U32 entry,DebugTy
     if (!info || info->entry!=entry || info->parameters.size()>64) return {};
     const auto &name=info->result.name;
     const auto op=use_pdb ? PdbTypes::member_operator(name) : DebugTypes::member_operator(name);
-    const auto owner=use_pdb && local_data ? PdbTypes::template_owner(name) : View{};
+    auto owner=use_pdb && local_data ? PdbTypes::template_owner(name) : View{};
+    if (info->template_receiver) {
+        if (!registers || use_pdb || !valid(name) || info->parameters.empty()) return {};
+        const View type=info->parameters.front().type;
+        if (!type.ends_with(">*")) return {};
+        owner=type.substr(0,type.size()-1);
+    }
     if (owner.empty() && !valid(name) &&
         !(local_data && op.inputs && op.inputs+info->hidden_result==info->parameters.size())) return {};
     if (!owner.empty() && (info->parameters.empty() || info->parameters.front().name!="this" ||
                           info->parameters.front().type!=std::string(owner)+"*")) return {};
     auto result_bits=width(info->result.type,op.self_reference,valid);
+    const bool fp_result=info->result.type=="f32" || info->result.type=="f64";
     if (info->hidden_result) {
         if (!(registers || (use_pdb && local_data)) || result_bits || !valid(info->result.type) ||
             !info->result_member.empty() || !info->aliases.empty()) return {};
@@ -134,6 +141,8 @@ std::unique_ptr<Project> Project::automatic(const Image &image,U32 entry,DebugTy
         if (!registers || result_bits || info->result.type=="void" || !identifier(info->result.type) ||
             !identifier(info->result_member)) return {};
         result_bits=64;
+    } else if (fp_result) {
+        if (!local_data || (image.project && image.project->typed(entry))) return {};
     } else if (!result_bits && info->result.type!="void") return {};
     auto result=std::make_unique<Project>();
     auto &item=result->items[entry];
@@ -204,7 +213,7 @@ std::unique_ptr<Project> Project::automatic(const Image &image,U32 entry,DebugTy
             return {};
         // Keep an entire fixed array in one interval. Never allocate one
         // layout node per element, even for multi-megabyte inline tables.
-        Variable member{v.type,v.name,bits,field.array_count,field.union_id};
+        Variable member{v.type,v.name,bits,field.array_count,field.union_id,field.address_length};
         if (field.array_count && (!field.record_bytes || member.storage() || !member.record().empty())) return {};
         const auto end=field.offset+member.bytes();
         if (end>UINT32_MAX) return {};
@@ -224,6 +233,13 @@ std::unique_ptr<Project> Project::automatic(const Image &image,U32 entry,DebugTy
         if (alias.begin>=alias.end || !input || input->record().empty() || !identifier(alias.record) ||
             !identifier(alias.reg) || !identifier(alias.local)) continue;
         result->aliases.push_back(std::move(alias));
+    }
+    // A full floating signature binds inputs and layouts. Its result
+    // still needs the dedicated XMM0 width and exit checks.
+    if (fp_result) {
+        using Hint=DebugTypes::ReturnHint;
+        *hint={Hint::Kind::Float,info->result.type=="f32" ? 32u : 64u,
+               use_pdb ? Hint::Source::Pdb : Hint::Source::Dwarf};
     }
     return result;
 }

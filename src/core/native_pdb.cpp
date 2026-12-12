@@ -648,7 +648,7 @@ Type resolve(const Types &types,U32 id,Use use=Use::Result,bool register_inputs=
             }
             // T_REAL32 and T_REAL64 have a known member width, but do
             // not qualify as integer arguments, results or enum bases.
-            const bool fp=(use==Use::Field || (use==Use::Parameter && register_inputs)) &&
+            const bool fp=(use==Use::Field || ((use==Use::Parameter || use==Use::Result) && register_inputs)) &&
                           !pointers && (id==0x40 || id==0x41);
             if (array_bytes || fp) {
                 auto element=fp ? (id==0x40 ? Type{"f32",4} : Type{"f64",8}) : primitive(id);
@@ -726,7 +726,13 @@ Type resolve(const Types &types,U32 id,Use use=Use::Result,bool register_inputs=
 }
 
 struct Layout {
-    struct Field { U32 offset; Type type; std::string name; U32 union_list=0; };
+    struct Field {
+        U32 offset;
+        Type type;
+        std::string name;
+        U32 union_list=0;
+        unsigned address_length=0;
+    };
     std::string name;
     U32 size;
     std::vector<Field> fields;
@@ -791,16 +797,27 @@ struct Layout {
                     last_bit=bit+std::max<std::uint64_t>(length,1);
                     if (bytes && identifier(field) && prefix.size()+field.size()<=256) {
                         auto path=prefix+std::string(field);
+                        const auto direct=prefix.empty() ? static_cast<unsigned>(path.size()) : 0u;
                         if (child && child->kind==Union) {
                             // A full or partial access can identify this
                             // storage slot but cannot select an active variant.
                             if (child->list && bytes<=(1u<<20) &&
                                 word(types.record(child->list),2)==FieldList)
-                                fields.push_back({base+offset,{"bits"+std::to_string(bytes*8),bytes},std::move(path),child->list});
-                        } else if (child)
-                            members(types,*child,base+offset,path+".",depth+1,enclosing,member_budget);
-                        else
-                            fields.push_back({base+offset,field_type,std::move(path)});
+                                fields.push_back({base+offset,{"bits"+std::to_string(bytes*8),bytes},
+                                                  std::move(path),child->list,direct});
+                        } else if (child) {
+                            const auto begin=fields.size();
+                            const bool known=members(types,*child,base+offset,path+".",depth+1,enclosing,
+                                                     member_budget);
+                            // Inherited fields can follow the derived
+                            // ones in this list. Check physical offsets.
+                            for (auto i=begin;i<fields.size();++i) {
+                                if (!known) fields[i].address_length=0;
+                                else if (fields[i].offset==base+offset)
+                                    fields[i].address_length=static_cast<unsigned>(path.size());
+                            }
+                        } else
+                            fields.push_back({base+offset,field_type,std::move(path),0,direct});
                     }
                 } else if (kind==OneMethod) {
                     const auto property=(word(rec,p+2)>>2)&7;
@@ -905,7 +922,9 @@ struct Reader {
                 ++floating_members;
             }
             function.members.push_back({layout->name,field.offset,{field.type.name,field.name},layout->size,
-                                        field.type.array_count,field.union_list ? PdbTypes::union_tag|field.union_list : 0});
+                                        field.type.array_count,
+                                        field.union_list ? PdbTypes::union_tag|field.union_list : 0,
+                                        layout->complete_list ? field.address_length : 0u});
             include(field.type,request.depth+1);
         }
     }
@@ -1015,7 +1034,8 @@ struct Reader {
         if (!proc.assembler && !signature[cc+1] && specialization.empty()) result_id=dword(signature,4);
         const auto names=proc.parameters(ids,member);
         check(names.size()==ids.size());
-        const auto result=resolve(types,dword(signature,4),op.self_reference ? Use::Parameter : Use::Result);
+        const auto result=resolve(types,dword(signature,4),op.self_reference ? Use::Parameter : Use::Result,
+                                  register_inputs && !proc.assembler && !signature[cc+1]);
         if (result.embedded) {
             // The C++ UDT flag can mark even an eight-byte class as
             // indirect. A plain free-function result instead needs
@@ -1081,7 +1101,7 @@ struct Reader {
             include(type,0);
         }
         const bool verify_this=function.constructor || !specialization.empty() || function.result_after_this;
-        if (floating || op.inputs || verify_this || function.hidden_result) {
+        if (floating || result.floating() || op.inputs || verify_this || function.hidden_result) {
             check(register_inputs && floating<ids.size() && !image.vectorcall_entry(entry));
             proc.verify_registers(std::span<const U32>(slots).first(ids.size()),verify_this);
         }

@@ -537,6 +537,54 @@ def hidden_result(issue=None):
     return named_function(data, b"_Z6otherxP6Totalsi\0" if issue == "identity" else raw, len(body))
 
 
+def template_method(issue=None):
+    # A direct type or integer argument DIE corroborates the spelling.
+    abbrev = bytearray()
+
+    def code(i, tag, children, *attrs):
+        abbrev.extend((i, tag, children, *attrs, 0, 0))
+
+    code(1, 0x11, 1)
+    code(2, 0x24, 0, 0x0b, 11, 0x3e, 11)
+    code(3, 0x13, 1, 3, 8, 0x0b, 11)
+    code(4, 0x0d, 0, 3, 8, 0x49, 19, 0x38, 11)
+    code(5, 0x0f, 0, 0x49, 19)
+    code(6, 0x2e, 1, 3, 8, 0x49, 19, 0x11, 1, 0x12, 6, 0x6e, 8, 0x64, 19)
+    code(7, 5, 0, 3, 8, 0x49, 19, 0x34, 12, 2, 24)
+    code(8, 0x30, 0, 0x49, 19, 0x1c, 11)
+    code(9, 0x2f, 0, 0x49, 19)
+    code(10, 0x13, 0, 3, 8, 0x0b, 11)
+    abbrev.append(0)
+    info = bytearray(struct.pack("<IHBBIB", 0, 5, 1, 8, 0, 1))
+    integer = len(info)
+    info += bytes([2, 4, 5 if issue == "signed" else 7])
+    item = len(info)
+    info += b"\x0aOther\0\x04" if issue == "wrong_type" else b"\x0aItem\0\x04"
+    record = len(info)
+    typed = issue in ("type", "wrong_type")
+    arg = b"Item" if typed else b"80U" if issue in ("unsigned", "signed") else b"80"
+    info += b"\x03Ledger<" + arg + b">\0\x08"
+    if typed:
+        info += b"\x09" + u32(item)
+    elif issue != "missing":
+        info += b"\x08" + u32(integer) + bytes([81 if issue == "value" else 80])
+    if issue == "extra":
+        info += b"\x09" + u32(item)
+    info += b"\x04due\0" + u32(integer) + b"\x04\0"
+    pointer = len(info)
+    info += b"\x05" + u32(record)
+    raw = b"_ZN6LedgerI4ItemE5totalEj\0" if typed else b"_ZN6LedgerILj80EE5totalEj\0"
+    info += b"\x06total\0" + u32(integer) + struct.pack("<QI", 0x401020, 6) + raw
+    info += u32(len(info)+4)
+    info += b"\x07this\0" + u32(pointer) + b"\x01\x01\x55"
+    info += b"\x07units\0" + u32(integer) + bytes([0, 1, 0x55 if issue == "slot" else 0x54])
+    info += b"\0\0"
+    info[:4] = u32(len(info)-4)
+    data = with_elf({".debug_info": info, ".debug_abbrev": abbrev})
+    data[0x220:0x226] = bytes.fromhex("8b 47 04 01 f0 c3")
+    return named_function(data, raw.replace(b"80", b"81") if issue == "identity" else raw, 6)
+
+
 def mixed_record(issue=None):
     # (double, Order*, float, unsigned) occupies XMM0, RDI, XMM1, RSI.
     # The integer return intentionally reads only the two GPR inputs.
@@ -1057,6 +1105,15 @@ def check(exe, root):
     for kind in ("indirect", "multiple", "offset", "padding", "virtual", "base", "sret",
                  "no_input", "identity", "ambiguous"):
         assert "DWARF " not in query(pointer_result(kind))["scope"], kind
+    # The literal class specialization belongs to this receiver only.
+    for case, arg in ((None, "80"), ("unsigned", "80U"), ("type", "Item")):
+        sample = template_method(case)
+        answer = query(sample)
+        assert f"DWARF u32 total(Ledger<{arg}>* this, u32 units)" in answer["scope"], answer
+        assert "this->due + units" in str(answer["lines"]), answer
+    for case in ("missing", "extra", "signed", "value", "wrong_type", "slot", "identity"):
+        answer = query(template_method(case), "--fields=1020")
+        assert "Ledger<" not in answer["scope"] and "due" not in str(answer["lines"]), (case, answer)
     # Hidden storage occupies RDI without becoming a source parameter.
     for case in (None, "mixed", "postfix"):
         sample = hidden_result(case)
@@ -1087,6 +1144,15 @@ def check(exe, root):
     located = linked_call("positions", "u32")
     assert "f32 factor@xmm0" in query(located)["scope"]
     assert "[edi=25]" in str(query(located, "--explain=entry"))
+    # A fully located floating signature still uses XMM0 for the result.
+    sample = linked_call("positions", "f32")
+    sample[0x220:0x224] = bytes.fromhex("0f 57 c0 c3")
+    answer = query(sample)
+    assert "DWARF f32 add_tax(u32 amount, f32 factor@xmm0)" in answer["scope"], answer
+    assert "return xmm0.f32" in str(answer["lines"]), answer
+    assert "[edi=25]" in str(query(sample, "--explain=entry"))
+    sample[0x220:0x224] = bytes.fromhex("8d 47 07 c3")
+    assert "return " not in str(query(sample)["lines"])
     for kind in (None, "reference"):
         mixed = mixed_record(kind)
         answer = query(mixed)
@@ -1307,6 +1373,8 @@ def check(exe, root):
 
     declarations = root / "billing.dfa"
     declarations.write_text("1020 u16 rate(Invoice* bill)\nInvoice+8 Line* item\nLine+6 u16 fee\n")
+    override = query(linked_call("positions", "f32"), "--explain=1020", "--project="+str(declarations))
+    assert "DWARF" not in str(override) and "f32" not in str(override), override
     answer = query(with_elf(metadata(va)), "--explain=1020", "--project="+str(declarations))
     assert "bill->item->fee" in str(answer) and "DWARF" not in str(answer), answer
     answer = query(with_elf(metadata(va, issue="enum_clang")), "--explain=1020", "--project="+str(declarations))

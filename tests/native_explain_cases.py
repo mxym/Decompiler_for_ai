@@ -711,7 +711,7 @@ def check_explain_cases(exe, directory, program):
     assert "mem32[rdx]=u32(rcx+1)" in auto["copy_trunc"]
     assert "mem32[rdx]=i8([rcx+3])" in auto["copy_signed"]
     assert "mem32[rdx]=[rcx]" in auto["copy_branch"]
-    assert "r8d=[rcx]\n[rdx]=r8d" in auto["copy_branch_live"]
+    assert "[rdx]=r8d=[rcx]" in auto["copy_branch_live"]
     assert "r8=rcx+8\n[r8]=r8" in auto["copy_alias"]
     assert "r8d=u8([[rcx]+12])" in auto["nested_zero"]
     assert "edx = i8(mem8[mem64[rcx]+8]);" in full["nested_signed"]
@@ -804,7 +804,8 @@ def check_explain_cases(exe, directory, program):
         assert [content(first), content(second)] == expected.splitlines()[1:3]
         assert first["lines"][0]["rva"] == ip + 4 and first["next_skip"] == 2
     for name in ("still_read", "partial_write", "call", "address_read"):
-        assert "eax=[rcx]\n[rdx]=eax" in auto[name], (name, auto[name])
+        assert "[rdx]=eax=[rcx]" in auto[name], (name, auto[name])
+        assert "eax = mem32[rcx];\nmem32[rdx] = eax;" in full[name], (name, full[name])
     assert "rax=[rcx]\n[rax]=rax" in auto["store_address"]
     # The load is conditional. The store still runs on both paths.
     assert "if (ZF) eax=[rcx]\n[rdx]=eax" in auto["store_entry"]

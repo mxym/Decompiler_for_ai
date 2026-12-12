@@ -232,7 +232,7 @@ std::string location(const Image &image, std::uint32_t ip, const FunctionOp &op,
                      bool include_segment, std::string_view base_value = {}) {
     const auto &mem = v.mem;
     if (op.names && op.ins.mnemonic==ZYDIS_MNEMONIC_LEA && &v==&op.ops[1] &&
-        mem.base==ZYDIS_REGISTER_RSP && base_value.empty() && !op.names->inputs[1].empty())
+        base_value.empty() && !op.names->inputs[1].empty())
         return op.names->inputs[1];
     std::string expr;
     if (mem.base == ZYDIS_REGISTER_RIP || mem.base == ZYDIS_REGISTER_EIP) {
@@ -2463,6 +2463,9 @@ const std::string &render_row(const Image &image, const FunctionCode &code, Func
             const auto &op = *row.op;
             if (row.kind==BodyRowKind::Vector && op.ins.mnemonic==ZYDIS_MNEMONIC_MOVQ) {
                 row.text=vector_lanes(image,row.rva,op,ip,last);
+            } else if (row.kind==BodyRowKind::Statement && row.compact_count==2 &&
+                       last.ins.mnemonic==ZYDIS_MNEMONIC_MOV && op.ops[0].type==ZYDIS_OPERAND_TYPE_REGISTER) {
+                row.text=value(image,ip,last,last.ops[0],last.ops[1].size)+"="+statement(image,row.rva,op,true);
             } else if (row.kind==BodyRowKind::Statement && op.ops[0].type==ZYDIS_OPERAND_TYPE_MEMORY) {
                 row.text=value(image,row.rva,op,op.ops[0])+".."+value(image,ip,last,last.ops[0],last.ops[0].size)+
                          "="+value(image,row.rva,op,op.ops[1]);
@@ -2505,7 +2508,7 @@ const std::string &render_row(const Image &image, const FunctionCode &code, Func
             // The pointer is read first, once, with its own instruction PC.
             // Never infer the final access width from that 64-bit read.
             std::string base,lhs,rhs;
-            if (pointer) base=value(image,row.rva,first,src,compact ? 64 : 0);
+            if (pointer) base=value(image,row.rva,first,src,compact && !row.result_bits ? 64 : 0);
             if (pointer && dst.type==ZYDIS_OPERAND_TYPE_MEMORY) {
                 lhs=value(image,ip,op,dst,compact && input.type==ZYDIS_OPERAND_TYPE_REGISTER ? bits : 0,base);
                 rhs=value(image,ip,op,input);
@@ -2517,12 +2520,12 @@ const std::string &render_row(const Image &image, const FunctionCode &code, Func
                     if (dst.size<first.ins.address_width) rhs="u32("+rhs+")";
                 } else {
                     const bool named=op.names && !op.names->field.empty();
-                    const unsigned implied=compact && (cast || !named) ? bits : 0;
+                    const unsigned implied=compact && !row.result_bits && (cast || !named) ? bits : 0;
                     rhs=pointer ? value(image,ip,op,input,implied,base) : value(image,row.rva,first,input,implied);
                     if (cast) rhs=std::string(m==ZYDIS_MNEMONIC_MOVZX ? "u" : "i")+std::to_string(bits)+"("+rhs+")";
                 }
             }
-            row.text=lhs+(compact ? "=" : " = ")+rhs+(compact ? "" : ";");
+            row.text=(row.result_bits ? "return " : lhs+(compact ? "=" : " = "))+rhs+(compact ? "" : ";");
         } else if (row.kind==BodyRowKind::CallSetup || row.kind==BodyRowKind::ForwardCall) {
             row.text=render_call_site(image,code,row,compact,statement,update_expression);
         } else if (row.kind==BodyRowKind::FloatReturn) {
@@ -2629,7 +2632,34 @@ std::string projected_call(const Image &image,const FunctionCode &code,const Bod
 
 // Work on the final compact order. Keep the original rows available for
 // decompile, and reuse the first setup address and repeated-target decision.
-void compact_call_uses(const Image &image,const FunctionCode &code,FunctionBody &body) {
+// Keep the intermediate register when it can still be read. The second
+// destination must be independent of the write, even through its address.
+// This only changes the compact display; each load still executes once.
+bool chained_move(const BodyRow &first,const BodyRow &second) {
+    using Kind=BodyRowKind;
+    if (first.kind!=Kind::Statement || second.kind!=Kind::Statement ||
+        first.compact_count!=1 || second.compact_count!=1 || first.count!=1 || second.count!=1 ||
+        first.indented!=second.indented || first.compact_exit() || second.compact_exit() ||
+        first.region!=RegionForm::None || second.region!=RegionForm::None || second.compact_label) return false;
+    const auto &a=*first.op,&b=*second.op;
+    const auto m=a.ins.mnemonic;
+    if ((m!=ZYDIS_MNEMONIC_MOV && !extending_move(m) && m!=ZYDIS_MNEMONIC_LEA) ||
+        b.ins.mnemonic!=ZYDIS_MNEMONIC_MOV || b.incoming || b.loop_head || b.guard_end ||
+        std::uint64_t(first.rva)+a.ins.length!=second.rva ||
+        (b.names && !b.names->inputs[1].empty()) || b.object_inputs[1]) return false;
+    const auto &tmp=a.ops[0],&dst=b.ops[0],&src=b.ops[1];
+    if (tmp.type!=ZYDIS_OPERAND_TYPE_REGISTER || tmp.size<32 || tmp.size!=dst.size ||
+        src.type!=ZYDIS_OPERAND_TYPE_REGISTER || src.reg.value!=tmp.reg.value ||
+        (m==ZYDIS_MNEMONIC_MOV && a.ops[1].type==ZYDIS_OPERAND_TYPE_REGISTER &&
+         a.ops[1].reg.value==tmp.reg.value)) return false;
+    const auto full=full_register(tmp.reg.value);
+    if (full==ZYDIS_REGISTER_RSP || uses_address(a.ops[1],full)) return false;
+    if (dst.type==ZYDIS_OPERAND_TYPE_MEMORY) return !uses_address(dst,full);
+    return dst.type==ZYDIS_OPERAND_TYPE_REGISTER && dst.reg.value!=tmp.reg.value &&
+           full_register(dst.reg.value)!=ZYDIS_REGISTER_RSP;
+}
+
+void compact_first_uses(const Image &image,const FunctionCode &code,FunctionBody &body) {
     if (image.project || !code.transfers.empty() || code.fragment || code.overlap ||
         !code.partial.empty() || !code.jumps.empty() || !code.switches.empty())
         return;
@@ -2641,15 +2671,19 @@ void compact_call_uses(const Image &image,const FunctionCode &code,FunctionBody 
     bool raw=false;
     for (std::size_t i=0;i<size;++i) {
         auto id=id_at(i);
-        const auto &call=body.compact_at(id);
-        if (i+1<size && budget && call.op && call.op->ins.mnemonic==ZYDIS_MNEMONIC_CALL) {
+        const auto &first=body.compact_at(id);
+        if (i+1<size && first.kind==BodyRowKind::Statement && chained_move(first,body.compact_at(id_at(i+1)))) {
+            const auto &second=body.compact_at(id_at(i+1));
+            id=body.rows.size()+body.alternatives.size();
+            body.alternatives.push_back({.rva=first.rva,.kind=BodyRowKind::Statement,.compact_count=2,
+                .compact_label=first.compact_label,.saved_input=bool(first.saved_input || second.saved_input),
+                .indented=first.indented,.op=first.op,.text={}});
+            ++i;
+        } else if (i+1<size && budget && first.op && first.op->ins.mnemonic==ZYDIS_MNEMONIC_CALL) {
+            const auto &call=first;
             --budget;
             auto text=projected_call(image,code,call,body.compact_at(id_at(i+1)));
             if (!text.empty() && text.size()<=80) {
-                if (index.empty()) {
-                    index.resize(size);
-                    for (std::size_t j=0;j<size;++j) index[j]=j;
-                }
                 id=body.rows.size()+body.alternatives.size();
                 body.alternatives.push_back({.rva=call.rva,.kind=BodyRowKind::Text,.saved_input=call.saved_input,
                     .indented=call.indented,.op=nullptr,.text=std::move(text)});
@@ -2662,7 +2696,13 @@ void compact_call_uses(const Image &image,const FunctionCode &code,FunctionBody 
             const auto &action=body.compact_at(row.inline_action-1);
             raw=action.kind==BodyRowKind::Assembly || action.short_assembly();
         }
-        if (!index.empty() && kept<i) index[kept]=id;
+        if (kept<i) {
+            if (index.empty()) {
+                index.resize(size);
+                for (std::size_t j=0;j<size;++j) index[j]=j;
+            }
+            index[kept]=id;
+        }
         ++kept;
     }
     if (kept<size) {
@@ -3086,7 +3126,8 @@ NativeAnswer explain_function(const Image &image, std::uint32_t start, std::opti
         answer.scope+=scope;
         return answer;
     }
-    const bool declared=types && types->typed(start);
+    const bool declared=types && types->typed(start) &&
+                        !(code.automatic_types && code.return_hint.floating_bits());
     const auto width=declared ? types->return_width(start) : code.return_hint.gpr_bits();
     const bool no_result=declared ? !width : code.return_hint.is_void();
     const auto fp_width=code.return_hint.floating_bits();
@@ -3308,7 +3349,7 @@ NativeAnswer explain_function(const Image &image, std::uint32_t start, std::opti
         outline=switch_outline(code.switches,true,[&](auto ip){return code.ops.contains(ip);});
     const auto count=static_cast<unsigned>(outline.size());
     const bool assembly=mode==NativeMode::Explain && code.operand_names.empty() && prefer_assembly(image,code,*body);
-    if (first_explain && !assembly && !go) compact_call_uses(image,code,*body);
+    if (first_explain && !assembly && !go) compact_first_uses(image,code,*body);
     auto answer = assembly ? assembly_page(fmt, image, code, std::move(scope), limit-count, skip, true, recent, true)
         : body_page(image, code, *body, std::move(scope), mode, limit-count, skip,count!=0);
     if (count) {

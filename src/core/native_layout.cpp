@@ -716,6 +716,24 @@ void Project::bind(const Image &image,U32 entry,FunctionCode &code,const FieldCa
             if (offset<INT32_MIN || offset>INT32_MAX) continue;
             if (m==ZYDIS_MNEMONIC_LEA && i==1 && op.ops[0].size==64) {
                 loaded={ptr.path,offset,ptr.load};
+                // LEA names a location, never a load. Leave the propagated
+                // pointer (including its byte displacement) untouched.
+                const auto &path=paths[ptr.path];
+                if (via || !fn || source.empty() || image.project || op.names || offset<=0 ||
+                    ptr.offset || ptr.load || !path.root || path.input_bits!=64 || path.record.empty() ||
+                    v.mem.index!=ZYDIS_REGISTER_NONE || v.mem.type!=ZYDIS_MEMOP_TYPE_AGEN) continue;
+                const auto layout=records.find(path.record);
+                if (layout==records.end()) continue;
+                const auto at=layout->second.find(static_cast<U32>(offset));
+                if (at==layout->second.end()) continue;
+                const auto &field=at->second;
+                // A dotted leaf alone is not evidence that its enclosing
+                // object starts here. Use the exact debug layout instead.
+                const auto n=field.address_length;
+                if (!n || (n==field.name.size() && (field.reference() || field.array_count))) continue;
+                auto &names=code.operand_names[ip];
+                names.inputs[1]="&"+path.select(field.name.substr(0,n));
+                op.names=&names;
                 continue;
             }
             if (v.mem.type!=ZYDIS_MEMOP_TYPE_MEM || !v.size || v.size>512 || v.size%8) continue;

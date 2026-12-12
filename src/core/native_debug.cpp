@@ -180,7 +180,7 @@ enum Tag : U16 { Array=1,Class=2,Enumeration=4,Parameter=5,Member=0x0d,Pointer=0
                  TemplateType=0x2f,TemplateValue=0x30,Local=0x34,Volatile=0x35,Restrict=0x37,
                  GnuTemplate=0x4106,GnuTemplatePack=0x4107 };
 enum Attr : U16 { Storage=2,Name=3,ByteSize=0x0b,BitOffset=0x0c,BitSize=0x0d,LowPC=0x11,HighPC=0x12,
-                  Language=0x13,LowerBound=0x22,StartScope=0x2c,BitStride=0x2e,UpperBound=0x2f,
+                  Language=0x13,ConstValue=0x1c,LowerBound=0x22,StartScope=0x2c,BitStride=0x2e,UpperBound=0x2f,
                   Origin=0x31,Artificial=0x34,Convention=0x36,Count=0x37,Location=0x38,Declaration=0x3c,
                   FrameBase=0x40,
                   Encoding=0x3e,Specification=0x47,Type=0x49,Virtuality=0x4c,ObjectPointer=0x64,DataBitOffset=0x6b,
@@ -419,6 +419,17 @@ struct Unit {
                 const auto n=v.value;
                 switch (attr.kind) {
                 case Name: die.name=v; break;
+                case ConstValue:
+                    // Template value parameters use neither locations nor
+                    // linkage names. Reuse their storage for small literals.
+                    if (die.tag==TemplateValue) {
+                        if (!v.constant() || n>999999999 || die.storage_form) die.invalid=true;
+                        else {
+                            die.storage=static_cast<U32>(n);
+                            die.storage_form=Data4;
+                        }
+                    }
+                    break;
                 case Language:
                     if (!index) zero_based=v.constant() && zero_based_language(n);
                     break;
@@ -775,7 +786,36 @@ struct Builder {
         return true;
     }
 
-    FieldType type(U32 offset,unsigned level=0,bool parameter=false) {
+    // The literal specialization and its direct template parameter DIE
+    // must agree. Its data layout always comes from the receiver's DIE.
+    void verify_template(const Die &record,std::string_view name) {
+        const auto left=name.find('<');
+        require(left!=name.npos && name.ends_with('>') && identifier(name.substr(0,left)) &&
+                !record.declaration && record.size && record.tag!=Union);
+        const auto arg=name.substr(left+1,name.size()-left-2);
+        bool found=false;
+        unit.children(record,[&](const Die &p) {
+            require(++examined<=4096 && p.tag!=GnuTemplate && p.tag!=GnuTemplatePack);
+            if (p.tag!=TemplateType && p.tag!=TemplateValue) return;
+            require(!found && !p.invalid && !p.declaration);
+            const auto &target=unit.get(p.type);
+            require(!target.invalid);
+            if (p.tag==TemplateType) {
+                require(identifier(arg) && unit.name(target)==arg &&
+                        (target.tag==Base || target.tag==Class || target.tag==Structure ||
+                         target.tag==Enumeration || target.tag==Typedef));
+            } else {
+                require(target.tag==Base && (target.size==4 || target.size==8) &&
+                        (target.encoding==5 || target.encoding==7) && p.storage_form==Data4);
+                const auto literal=std::to_string(p.storage);
+                // Clang can preserve an unsigned int suffix in DW_AT_name.
+                require(arg==literal || (target.encoding==7 && target.size==4 && arg==literal+"U"));
+            }
+            found=true;
+        });
+        require(found);
+    }
+    FieldType type(U32 offset,unsigned level=0,bool parameter=false,bool result_type=false) {
         if (!offset) return {};
         unsigned pointers=0;
         U32 array_count=0,array_bytes=0;
@@ -835,8 +875,8 @@ struct Builder {
                 const auto sign=die.encoding==5 || die.encoding==6;
                 // A floating member has a known extent without implying an
                 // integer ABI slot for a floating argument or result.
-                const auto fp=(level || pointers || (parameter && register_inputs)) && !enumeration && die.encoding==4 &&
-                              (die.size==4 || die.size==8);
+                const auto fp=(level || pointers || ((parameter || result_type) && register_inputs)) &&
+                              !enumeration && die.encoding==4 && (die.size==4 || die.size==8);
                 if (!boolean && !sign && !fp && die.encoding!=7 && die.encoding!=8) return {};
                 if (enumeration) {
                     const auto e=enumeration->encoding;
@@ -871,7 +911,14 @@ struct Builder {
                 auto name=unit.name(die);
                 if (name.empty() && !die.name.form) name=alias; // typedef of an anonymous record
                 // Keep record spellings disjoint from normalized scalar pointers.
-                if (!record_name(name)) return {};
+                if (!record_name(name)) {
+                    if (!register_inputs || !parameter || pointers!=1 || !die.has_template) return {};
+                    if (!result.template_receiver) {
+                        require(result.parameters.empty() && records.empty());
+                        verify_template(die,name);
+                        result.template_receiver=true;
+                    } else require(!records.empty() && records.front().offset==offset);
+                }
                 if (pointers>1) return pointer(name); // never bind a layout directly to T**
                 const auto existing=std::find_if(records.begin(),records.end(),[&](const auto &r){return r.name==name;});
                 if (existing==records.end()) {
@@ -1029,7 +1076,7 @@ struct Builder {
                 return {std::string(spelling),std::string(name)};
             }
         }
-        const auto value=type(ref,0,die.tag==Parameter || op.self_reference);
+        const auto value=type(ref,0,die.tag==Parameter || op.self_reference,die.tag==Subprogram);
         require(value.bytes!=0);
         return {value.spelling,std::string(name)};
     }
@@ -1115,8 +1162,15 @@ struct Builder {
             if (!identifier(name) || prefix.size()+name.size()>96) return;
             const auto path=prefix+std::string(name);
             if (value.embedded) {
-                if (depth+1<enclosing.size())
-                    members(record,unit.get(value.embedded),base+child.location,depth+1,path+".",fields);
+                if (depth+1<enclosing.size()) {
+                    const auto begin=result.members.size();
+                    const auto offset=base+child.location;
+                    members(record,unit.get(value.embedded),offset,depth+1,path+".",fields);
+                    // A vptr, a bit field or padding can precede the
+                    // first named member. Trust only an exact start.
+                    if (result.members.size()>begin && result.members[begin].offset==offset)
+                        result.members[begin].address_length=static_cast<unsigned>(path.size());
+                }
                 return;
             }
             for (auto it=result.members.rbegin();it!=result.members.rend() && it->record==record.name;++it)
@@ -1124,7 +1178,8 @@ struct Builder {
             if (!value.spelling.empty()) {
                 if (value.floating()) ++floating_members;
                 result.members.push_back({record.name,base+child.location,{value.spelling,path},record.bytes,
-                                          value.array_count,value.union_id});
+                                          value.array_count,value.union_id,
+                                          prefix.empty() ? static_cast<unsigned>(path.size()) : 0u});
                 // Untyped local names cannot preserve a bit-pattern cast.
                 if (fields && !value.union_id && !value.floating())
                     fields->push_back({path,base+child.location,value.bytes,value.array_count});
@@ -1446,7 +1501,13 @@ struct Builder {
                 require(owner.ends_with('*') && result.result.type==owner.substr(0,owner.size()-1)+"&");
             } else require(result.result.type=="bool");
         }
-        if (xmm || !result.result_member.empty() || op.inputs || result.hidden_result) {
+        if (result.template_receiver) {
+            require(method && !op.inputs && !result.hidden_result && result.result_member.empty() &&
+                    !records.empty() && result.parameters.front().type==records.front().name+"*" &&
+                    result.result.name!=std::string_view(records.front().name).substr(0,records.front().name.find('<')));
+        }
+        const bool fp_result=result.result.type=="f32" || result.result.type=="f64";
+        if (xmm || fp_result || !result.result_member.empty() || op.inputs || result.hidden_result || result.template_receiver) {
             require((!unnamed || (postfix && unnamed==2)) && sysv && register_inputs);
             if (!result.result_member.empty()) {
                 require(!xmm);
@@ -1850,10 +1911,11 @@ std::optional<DebugTypes::Function> DebugTypes::lookup(const Image &image,std::u
         builder.register_inputs=register_inputs && image.is_elf();
         try {
             auto result=builder.build(*function,entry,image.sysv_abi());
-            if (result.hidden_result) {
+            if (result.hidden_result || result.result.type=="f32" || result.result.type=="f64") {
                 const auto raw=image.export_label(entry,256);
                 require(!raw.empty() && raw==(result.linkage ? *result.linkage : result.result.name));
-            } else if (!result.result_member.empty() || member_operator(result.result.name).inputs)
+            } else if (!result.result_member.empty() || member_operator(result.result.name).inputs ||
+                       result.template_receiver)
                 require(result.linkage && !result.linkage->empty() && image.export_label(entry,256)==*result.linkage);
             if (locals) {
                 try { *locals=builder.local_pointers(*function,result); }

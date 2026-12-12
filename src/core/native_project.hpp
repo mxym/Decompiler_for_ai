@@ -48,6 +48,7 @@ private:
         unsigned bits=0;
         std::uint32_t array_count=0;
         std::uint64_t union_id=0;
+        unsigned address_length=0;
         std::uint64_t bytes() const {
             return std::uint64_t(array_count ? array_count : 1u)*(bits/8);
         }
