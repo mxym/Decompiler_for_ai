@@ -47,6 +47,22 @@ def check_explain_cases(exe, directory, program):
         "signed_wide": "31 c0 89 c9 48 39 d1 0f 9c c0 c3",
         "extend_sign": "0f bf c1 c3",
         "shift_sign": "89 c8 c1 f8 08 c3",
+        "stock": "89 d0 85 c9 0f 95 c2 85 c0 0f 9f c0 0f b6 c0 21 d0 c3",
+        "stock_signed": "89 d0 85 c9 0f 9f c2 85 c0 0f 9f c0 0f b6 c0 21 d0 c3",
+        "eligible": "83 fa 04 0f 9f c0 45 85 c0 0f 95 c2 21 c2 31 c0 83 f9 11 0f 9f c0 21 d0 c3",
+        "range_check": "39 d1 0f 93 c2 31 c0 41 39 c8 0f 93 c0 21 d0 c3",
+        "compare_signed": "31 c0 39 d1 0f 9c c2 0f 9f c0 0f b6 d2 29 d0 c3",
+        "mixed_bool": "85 c9 0f 95 c0 85 d2 0f 95 c2 09 d0 31 c9 45 85 c0 0f 9f c1 21 c8 c3",
+        "or_byte": "85 c9 0f 95 c0 85 d2 0f 95 c2 08 d0 0f b6 c0 c3",
+        "or_high": "85 c9 0f 95 c0 85 d2 0f 95 c2 08 f0 0f b6 c0 c3",
+        "set_dirty": "b8 00 01 00 00 85 c9 0f 95 c0 c3",
+        "and_dirty": "85 c9 0f 95 c0 85 d2 0f 95 c2 21 d0 c3",
+        "or_dirty": "31 c0 85 c9 0f 95 c0 85 d2 0f 95 c2 09 d0 c3",
+        "or_flags": "85 c9 0f 95 c0 85 d2 0f 95 c2 09 d0 0f 94 c0 0f b6 c0 c3",
+        "eager_bool": "44 8b 01 45 85 c0 0f 9f c1 31 c0 85 d2 0f 95 c0 21 c8 c3",
+        "mask_not_bool": "31 c0 85 c9 0f 95 c0 21 d0 c3",
+        "add_bool": "31 c0 85 c9 0f 95 c0 85 d2 0f 95 c2 0f b6 d2 01 d0 c3",
+        "xor_bool": "31 c0 85 c9 0f 95 c0 85 d2 0f 95 c2 0f b6 d2 31 d0 c3",
         "tenths": "ba cd cc cc cc 89 c8 48 0f af c2 48 c1 e8 23 c3",
         "percent": "0f af ca 48 69 c1 1f 85 eb 51 48 c1 e8 25 c3",
         "tenths_word": "0f b7 c1 69 c0 cd cc 00 00 c1 e8 13 c3",
@@ -125,6 +141,21 @@ def check_explain_cases(exe, directory, program):
     assert "return (i64(u32(arg1)) < i64(arg2));" in text["signed_wide"]
     assert "return u32(i16(arg1));" in text["extend_sign"]
     assert "return u32(i32(arg1) >> 8);" in text["shift_sign"]
+    # With arg1=0xffffffff and a positive cost, only the unsigned quantity passes.
+    assert content(query(addr["stock"])) == "return i32(arg2) > 0 && u32(arg1) != 0"
+    assert "return i32(arg2) > 0 && i32(arg1) > 0;" in text["stock_signed"]
+    assert "return i32(arg1) > 17 && u32(arg3) != 0 && i32(arg2) > 4;" in text["eligible"]
+    assert "return u32(arg3) >= u32(arg1) && u32(arg1) >= u32(arg2);" in text["range_check"]
+    assert "return u32((i32(arg1) > i32(arg2)) - (i32(arg1) < i32(arg2)));" in text["compare_signed"]
+    assert "return (u32(arg1) != 0 || u32(arg2) != 0) && i32(arg3) > 0;" in text["mixed_bool"]
+    assert "return u32(arg1) != 0 || u32(arg2) != 0;" in text["or_byte"]
+    # Unwritten high bits can affect both a wider result and its zero flag.
+    for name in ("or_high", "set_dirty", "and_dirty", "or_dirty", "or_flags"):
+        assert "return " not in text[name], (name, text[name])
+    assert "return (u32(arg2) != 0) & (i32(mem32[arg1]) > 0);" in text["eager_bool"]
+    assert "return (u32(arg1) != 0) & arg2;" in text["mask_not_bool"]
+    assert "return (u32(arg1) != 0) + (u32(arg2) != 0);" in text["add_bool"]
+    assert "return (u32(arg1) != 0) ^ (u32(arg2) != 0);" in text["xor_bool"]
     # Integer division rounds before any following product. The original
     # 32-bit multiplication wraps before the widened percentage calculation.
     assert "return u32(arg1) / 10;" in text["tenths"]

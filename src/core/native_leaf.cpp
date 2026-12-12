@@ -29,6 +29,7 @@ struct Division {
     std::string dividend;
     std::uint64_t maximum=0, multiplier=0;
 };
+enum class Predicate : unsigned char { None, Comparison, And, Or, Bitwise };
 struct Value {
     std::string text;
     unsigned width = 64;
@@ -42,6 +43,7 @@ struct Value {
     // Partial writes can establish a low slice of an otherwise unknown GPR.
     unsigned available = 64;
     bool literal = false; // maximum is the immediate itself, not just a bound
+    Predicate predicate = Predicate::None; // 0 or 1 within the known low slice
     std::optional<Division> division;
 };
 
@@ -88,7 +90,7 @@ Value narrow(Value v, unsigned bits) {
     if (bits == 64 && v.width < bits) {
         const bool unwrap=v.low_width>=v.width;
         return {cast(bits,v.text),bits,unwrap ? std::move(v.low_expression) : std::move(v.text),
-                v.width,unwrap ? v.precedence : Atom,v.maximum,false,64,v.literal};
+                v.width,unwrap ? v.precedence : Atom,v.maximum,false,64,v.literal,v.predicate};
     }
     v.width = bits;
     return v;
@@ -405,6 +407,41 @@ std::optional<Value> quotient(const Division &v,unsigned width,unsigned shift) {
     return Value{cast(width,expr),width,std::move(expr),width/2,Quotient,v.maximum/divisor,true};
 }
 
+Value predicate_value(std::string expression,unsigned width,unsigned available,Predicate form) {
+    Value value{"("+expression+")",width,std::move(expression),0,Atom,1};
+    value.exact=form!=Predicate::Comparison;
+    value.available=available;
+    value.predicate=form;
+    return value;
+}
+
+// Compilers often combine two SETcc results in full registers and zero
+// extend just the final byte. AND needs only one clean input to clear every
+// upper bit. OR and XOR need two. Keep any load eager in the printed form.
+std::optional<Value> combine_predicates(const FunctionOp &op,const State &s) {
+    const auto width=op.ops[0].size;
+    if (op.ops[1].type!=ZYDIS_OPERAND_TYPE_REGISTER || high_byte(op.ops[1].reg.value)) return {};
+    const auto lhs=slot(op.ops[0].reg.value), rhs=slot(op.ops[1].reg.value);
+    if (!lhs || !rhs) return {};
+    const auto &a=s.regs[*lhs], &b=s.regs[*rhs];
+    if (a.predicate==Predicate::None || b.predicate==Predicate::None) return {};
+    const auto m=op.ins.mnemonic;
+    const bool complete=m==ZYDIS_MNEMONIC_AND ? a.available>=width || b.available>=width :
+                                                a.available>=width && b.available>=width;
+    // Partial-register writes merge with existing bits in write_reg.
+    if (!complete && width<32) return {};
+    const bool lazy=s.memory_read.empty() && m!=ZYDIS_MNEMONIC_XOR;
+    const auto form=!lazy ? Predicate::Bitwise : m==ZYDIS_MNEMONIC_AND ? Predicate::And : Predicate::Or;
+    const char *symbol=m==ZYDIS_MNEMONIC_AND ? (lazy ? " && " : " & ") :
+                       m==ZYDIS_MNEMONIC_OR ? (lazy ? " || " : " | ") : " ^ ";
+    auto term=[&](const Value &v) -> const std::string & {
+        if (lazy && (v.predicate==Predicate::Comparison || v.predicate==form))
+            return v.low_expression;
+        return v.text;
+    };
+    return predicate_value(term(a)+symbol+term(b),width,complete ? 64u : 8u,form);
+}
+
 std::optional<Value> compute(const FunctionOp &op, State &s) {
     const auto m = op.ins.mnemonic;
     const auto width = op.ops[0].size;
@@ -440,6 +477,9 @@ std::optional<Value> compute(const FunctionOp &op, State &s) {
     if ((m == ZYDIS_MNEMONIC_XOR || m == ZYDIS_MNEMONIC_SUB) && op.ops[1].type == ZYDIS_OPERAND_TYPE_REGISTER &&
         op.ops[0].reg.value == op.ops[1].reg.value)
         return Value{"0",width,{},0,Atom,0};
+    if (m==ZYDIS_MNEMONIC_AND || m==ZYDIS_MNEMONIC_OR || m==ZYDIS_MNEMONIC_XOR) {
+        if (auto value=combine_predicates(op,s)) return value;
+    }
     auto a = operand(s, op.ops[0], width);
     if (m == ZYDIS_MNEMONIC_IMUL && op.ins.operand_count_visible == 3)
         a = operand(s, op.ops[1], width);
@@ -618,9 +658,11 @@ std::optional<std::string> evaluate(const FunctionCode &code, std::uint32_t ip, 
                 if (!selected) return {};
                 s.regs[*id] = {std::move(*selected),op.ops[0].size,{},0,Atom,std::max(old->maximum,rhs->maximum)};
             } else {
-                if (s.regs[*id].text != "0" || s.regs[*id].available != 64)
-                    return {};
-                s.regs[*id] = {"(" + *pred + ")",8,{},0,Atom,1};
+                // SETcc only overwrites the low byte. The other bits can
+                // contribute to a wider read unless already known zero.
+                const auto &prior=s.regs[*id];
+                const auto available=prior.maximum<=UINT8_MAX ? prior.available : 8u;
+                s.regs[*id]=predicate_value(*pred,8,available,Predicate::Comparison);
             }
             if (s.regs[*id].text.size() > 240)
                 return {};
@@ -636,7 +678,8 @@ std::optional<std::string> evaluate(const FunctionCode &code, std::uint32_t ip, 
                 return {};
             // Capture the flag-producing value before another MOV or CMOV
             // replaces its register. Overflow and carry need their own proof.
-            if (result_sets_zero_sign(ins,op.ops)) s.cmp=Comparison{*v,{},true,true};
+            if (v->available>=op.ops[0].size && result_sets_zero_sign(ins,op.ops))
+                s.cmp=Comparison{*v,{},true,true};
             write_reg(s.regs[*reg], std::move(*v), op.ops[0].size);
             if (s.regs[*reg].text.size() > 240) return {};
         }
