@@ -129,6 +129,48 @@ def check_xref_cases(exe, tmp, image):
     def line(ip, kind):
         return {"rva": ip, "text": kind}
 
+    # One run is invalid as UTF-8 but valid as UTF-16LE. Another contains
+    # an unpaired surrogate only at the even alignment. Exact references
+    # and a separate string after the terminator must survive both misses.
+    data = fresh()
+    data[0x400:0x40a] = b"ABCD\xffEFG\0\0"
+    data[0x410:0x41a] = b"A\0B\0\0\xd8Y\0\0\0"
+    data[0x420:0x426] = b"label\0"
+    for i, target in enumerate((0x2000, 0x2006, 0x2010, 0x2020)):
+        ip = 0x1000 + i * 7
+        code(data, ip, relative(b"\x48\x8d\x15", ip, target))
+    code(data, 0x101c, b"\xc3")
+    locations = ("str:402", "str:406", "wstr:402", "wstr:412", "wstr:416", "wstr:415", "str:422")
+    rows = query(data, "mixed-string-runs", *locations, *reversed(locations))
+    assert rows == rows[::-1]
+    assert [[v["rva"] for v in r["lines"]] for r in rows[:7]] == [[], [0x1007], [0x1000], [], [], [], [0x1015]]
+    for i in range(7):
+        assert ("exact hit only" in rows[i]["scope"]) == (i in (0, 1, 3, 4)), rows[i]
+
+    # A relocation page can start before the read-only section. The first
+    # query crosses a gap in the slots, but an indexed load on either page
+    # of address references must remain available for the adjacent slot.
+    for reader in (None, 0, 64):
+        data = fresh()
+        struct.pack_into("<I", data, 0x98 + 32, 0x200)
+        struct.pack_into("<I", data, 0x98 + 240 + 8, 512)
+        struct.pack_into("<I", data, 0x98 + 240 + 40 + 12, 0x2200)
+        data[0x410:0x416] = b"label\0"
+        for offset in (0x40, 0x48, 0x60):
+            struct.pack_into("<Q", data, 0x400 + offset, base + 0x2210)
+        directories(data, 5, 0x22c0, 16)
+        struct.pack_into("<II4H", data, 0x4c0, 0x2000, 16, 0xa240, 0xa248, 0xa260, 0)
+        body = bytearray()
+        for i in range(65):
+            body += relative(b"\x48\x8d\x15", 0x1000 + len(body), 0x2240)
+            if i == reader:
+                body += b"\x48\x8b\x04\xca"
+        code(data, 0x1000, body + b"\xc3")
+        gap, near, again = query(data, f"paged-base-{reader}", "2260", "2248", "2260")
+        assert not gap["lines"] and again == gap
+        expected = [] if reader is None else [line(0x1007 + reader * 7, "table +0x2240 reads slot +0x2248 if index=1")]
+        assert near["lines"] == expected, near
+
     # A long fall-through revisits its pending destinations and seals a
     # predecessor run. The first branch in that run still supplies a distinct
     # target for CALL RAX. Neither target is reachable by fall-through.

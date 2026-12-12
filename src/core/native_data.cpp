@@ -105,22 +105,28 @@ std::optional<Image::StringSpan> Image::string_span(std::uint32_t hit, bool wide
     if (pos-begin >= budget || (begin >= unit && character(begin-unit))) return {};
     auto end = std::size_t(pos);
     while (bytes.size()-end >= unit && end-begin < budget && printable(character(end))) end += unit;
-    if (end == pos || bytes.size()-end < unit || character(end) != 0 ||
-        !readonly_section(section->rva+begin, end-begin+unit)) return {};
+    // All aligned hits inside this printable run share its start and the
+    // same forward scan budget. A missing terminator or invalid encoding
+    // rules out that start for the whole run, but not an exact reference.
+    const bool terminated = bytes.size()-end >= unit && character(end) == 0;
+    if (end == pos || !readonly_section(section->rva+begin, end-begin+(terminated ? unit : 0))) return {};
+    StringSpan span{section->rva+begin,section->rva+static_cast<std::uint32_t>(end),wide,false};
+    if (!terminated) return span;
     if (!wide) {
         const std::string_view text(reinterpret_cast<const char *>(bytes.data()+begin), end-begin);
-        if (!zip_detail::valid_utf8(text)) return {};
+        if (!zip_detail::valid_utf8(text)) return span;
     } else {
         for (std::size_t i = begin; i < end; i += 2) {
             const auto c = character(i);
             if (c < 0xd800 || c > 0xdfff) continue;
-            if (c >= 0xdc00 || i+2 >= end) return {};
+            if (c >= 0xdc00 || i+2 >= end) return span;
             const auto low = character(i+2);
-            if (low < 0xdc00 || low > 0xdfff) return {};
+            if (low < 0xdc00 || low > 0xdfff) return span;
             i += 2;
         }
     }
-    return StringSpan{section->rva+begin,section->rva+static_cast<std::uint32_t>(end),wide};
+    span.verified=true;
+    return span;
 }
 
 std::string Image::literal(std::uint32_t rva) const {

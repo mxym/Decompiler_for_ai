@@ -172,6 +172,14 @@ ReferenceIndex::RelocatedPointers::RelocatedPointers(const Image &input) : image
         const auto block = bytes.first(size);
         bytes = bytes.subspan(size);
         if (base >= image.pe.image_size) continue;
+        // FilePointers accepts slots only in read-only data. A section can
+        // start partway through a relocation page, so keep any overlap and
+        // leave the exact slot checks to valid_slot().
+        if (std::none_of(image.pe.sections.begin(), image.pe.sections.end(), [base](const auto &s) {
+            return (s.characteristics & 0xe0000000u) == 0x40000000u &&
+                   s.rva < std::uint64_t(base) + 4096 &&
+                   base < std::uint64_t(s.rva) + (s.vsize ? s.vsize : s.raw_size);
+        })) continue;
         const auto contents = image.at(base);
         auto &index = by_page[base >> 12];
         Page *page = index == missing ? nullptr : &pages[index];
@@ -572,17 +580,17 @@ std::uint32_t ReferenceIndex::remaining_skip(const Image &image,const std::files
 }
 
 std::optional<std::uint32_t> ReferenceIndex::string_start(const Image &image,std::uint32_t hit,bool wide) {
-    // A cached span proves the text, not that this particular byte starts a
-    // code point. UTF-16 also needs the original code-unit alignment.
+    // A verified span still needs a code point boundary at the hit. Both
+    // verified and rejected UTF-16 runs require the original alignment.
     const auto bytes=image.at(hit);
     if (wide ? (bytes.size()<2 || (bytes[1]&0xfc)==0xdc)
              : (bytes.empty() || (bytes[0]&0xc0)==0x80)) return {};
     for (const auto &s:strings_)
         if (wide==s.wide && hit>=s.first && hit<s.end && (!wide || (hit-s.first)%2==0))
-            return s.first;
+            return s.verified ? std::optional{s.first} : std::nullopt;
     if (const auto span=image.string_span(hit,wide)) {
         strings_[next_string_++%strings_.size()]=*span;
-        return span->first;
+        if (span->verified) return span->first;
     }
     return {};
 }
@@ -833,6 +841,7 @@ void ReferenceIndex::string_table_uses(const Image &image,const std::filesystem:
             if (resumed && n<start.distance) continue;
             const bool same=resumed && n==start.distance;
             auto row=same ? start.reference : 0u;
+            bool no_readers=row==0;
             for (;;) {
                 constexpr auto count=RelocatedPointers::BasePage::capacity;
                 const auto first=row-row%count;
@@ -850,11 +859,19 @@ void ReferenceIndex::string_table_uses(const Image &image,const std::filesystem:
                                 access={base,UINT32_MAX,*load,8,{},true};
                         }
                     }
+                    if (access.stride) no_readers=false;
                     if (access.needs_dense && !dense_through(n)) continue;
                     const auto read=access.at(slot);
                     if (read && !emit_read(*read,base,n,first+i,false,page.anchors[i])) return false;
                 }
-                if (!page.more || first>UINT32_MAX-count) break;
+                if (!page.more) {
+                    // A complete scan without any indexed access applies to
+                    // every slot. Retain an empty first page instead of the
+                    // last page of a long list of ordinary address references.
+                    if (first && no_readers) page.skip=page.count=0;
+                    break;
+                }
+                if (first>UINT32_MAX-count) break;
                 row=first+count;
             }
         }
