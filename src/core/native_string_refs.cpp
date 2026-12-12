@@ -13,6 +13,24 @@ struct DisplacedRead {
     unsigned scale;
     std::optional<std::uint32_t> second;
 };
+struct TableRead {
+    std::uint32_t site;
+    unsigned index;
+    std::optional<std::uint32_t> second;
+};
+// A proven straight-line access has the same start, scale and bound for
+// every slot. Only the required subscript changes between adjacent hits.
+struct TableAccess {
+    std::uint64_t first=0,last=0;
+    std::uint32_t site=0;
+    unsigned stride=0;
+    std::optional<std::uint32_t> second;
+    bool needs_dense=false;
+    std::optional<TableRead> at(std::uint32_t slot) const {
+        if (!stride || slot<first || slot>last || (slot-first)%stride) return {};
+        return TableRead{site,static_cast<unsigned>((slot-first)/stride),second};
+    }
+};
 }
 struct ReferenceIndex::RelocatedPointers {
     static constexpr std::uint32_t missing = UINT32_MAX;
@@ -52,6 +70,7 @@ struct ReferenceIndex::RelocatedPointers {
         std::uint32_t base=missing, skip=0;
         std::array<std::uint32_t,capacity> sites;
         std::array<std::optional<Anchor>,capacity> anchors;
+        std::array<TableAccess,capacity> accesses;
         unsigned count=0;
         bool more=false,partial=false;
     };
@@ -238,12 +257,6 @@ const std::vector<std::uint32_t> &ReferenceIndex::RelocatedPointers::slots(Targe
 }
 
 namespace {
-struct TableRead {
-    std::uint32_t site;
-    unsigned index;
-    std::optional<std::uint32_t> second;
-};
-
 bool guarded_lea(const Image &image,std::uint32_t lea) {
     if (lea<6) return false;
     const auto bytes=image.at(lea-6,true);
@@ -277,8 +290,8 @@ std::optional<std::uint32_t> nonnull_read(const Image &image, std::uint32_t at, 
 // Follow a bounded straight-line table access. The upper bound comes from
 // an unsigned check whose taken edge skips the load. The index can be copied
 // or scaled between the check and the actual pointer read.
-std::optional<TableRead> record_load(const Image &image,std::uint32_t lea,std::uint32_t base,std::uint32_t slot,
-                                     std::uint32_t start,std::uint64_t limit,bool &bounded,std::uint64_t *last_slot=nullptr) {
+std::optional<TableAccess> record_load(const Image &image,std::uint32_t lea,std::uint32_t base,
+                                       std::uint32_t start,std::uint64_t limit,bool &bounded) {
     struct Index { unsigned scale=0; std::uint64_t maximum=0; bool wide=false; };
     std::array<Index,16> regs{};
     std::array<bool,16> zero_high{};
@@ -357,11 +370,9 @@ std::optional<TableRead> record_load(const Image &image,std::uint32_t lea,std::u
             const auto &idx=regs[mem_base==table_reg ? mem_index : mem_base];
             const auto stride=idx.scale*mem.scale;
             if (!idx.wide || !stride) return {};
-            if (last_slot) *last_slot=std::uint64_t(base)+mem.disp.value+idx.maximum*stride;
-            const auto delta=std::int64_t(slot-base)-mem.disp.value;
-            if (delta<0 || delta%stride || std::uint64_t(delta)/stride>idx.maximum) return {};
-            return TableRead{ip,static_cast<unsigned>(delta/stride),
-                             compare && !v[1].imm.value.u ? nonnull_read(image,next,end,read) : std::nullopt};
+            const auto first=std::uint64_t(base)+mem.disp.value;
+            return TableAccess{first,first+idx.maximum*stride,ip,stride,
+                               compare && !v[1].imm.value.u ? nonnull_read(image,next,end,read) : std::nullopt};
         } else if ((ins.operand_count_visible==2 || (m==ZYDIS_MNEMONIC_IMUL && ins.operand_count_visible==3)) &&
                    gpr(v[0]) && (v[0].actions & ZYDIS_OPERAND_ACTION_WRITE)) {
             const auto dst=id(v[0].reg.value);
@@ -532,8 +543,8 @@ std::optional<TableRead> checked_subscript(const Image &image,std::uint32_t star
 std::uint32_t displaced_end(const Image &image,const DisplacedRead &read,std::uint32_t begin,std::uint64_t end) {
     if (begin>read.lea || read.lea-begin>96) return 0;
     bool bounded=false;
-    std::uint64_t last=0;
-    record_load(image,read.lea,0,read.base,begin,end,bounded,&last);
+    const auto access=record_load(image,read.lea,0,begin,end,bounded);
+    std::uint64_t last=access ? access->last : 0;
     const auto maximum=(image.pe.image_size-1-read.base)/read.scale;
     std::uint32_t index=0;
     for (unsigned part=0;part<128;++part) {
@@ -712,14 +723,16 @@ void ReferenceIndex::string_table_uses(const Image &image,const std::filesystem:
     };
     auto checked_read=[&](std::uint32_t site,std::uint32_t base,std::uint32_t slot,
                           std::optional<RelocatedPointers::Anchor> &anchor,bool &bounded,
-                          RelocatedPointers::ImageTable *displaced=nullptr) -> std::optional<TableRead> {
+                          RelocatedPointers::ImageTable *displaced=nullptr,TableAccess *saved=nullptr) -> std::optional<TableRead> {
         if (anchor && anchor->start==RelocatedPointers::missing) return {};
         const auto piece=image.runtime_piece(site);
         auto try_from=[&](std::uint32_t begin) -> std::optional<TableRead> {
             if (begin>site || site-begin>96) return {};
             const auto end=piece && begin>=piece->begin ? std::uint64_t(piece->end) :
                 std::uint64_t(begin)+image.inferred_length(begin,128);
-            auto read=record_load(image,site,base,slot,begin,end,bounded);
+            const auto access=record_load(image,site,base,begin,end,bounded);
+            if (saved && access) *saved=*access;
+            auto read=access ? access->at(slot) : std::nullopt;
             if (!read && displaced) {
                 read=checked_subscript(image,begin,end,displaced->read,slot);
                 if (read) bounded=true;
@@ -754,6 +767,8 @@ void ReferenceIndex::string_table_uses(const Image &image,const std::filesystem:
         if (!displaced) anchor=Anchor{RelocatedPointers::missing,false};
         return {};
     };
+    std::array<std::vector<std::uint32_t>,8> candidates;
+    bool planned=false;
     auto visit = [&](unsigned group, std::uint32_t target, std::uint32_t slot) {
         const bool resumed=group==start.group && slot==start.slot && !start.pointer;
         if (!single_slot && !resumed && !emit({group,slot},slot,[&]{return "pointer to string +0x"+hex_rva(target);})) return false;
@@ -777,11 +792,24 @@ void ReferenceIndex::string_table_uses(const Image &image,const std::filesystem:
             pos.access=1;
             return !read.second || emit(pos,*read.second,text,entry);
         };
+        unsigned validated=0;
         bool dense=true;
-        for (unsigned n=0;n<distance_limit && n<=slot/8 && !(resumed && start.image_relative);++n) {
+        auto dense_through=[&](unsigned n) {
+            while (dense && validated<=n) dense=p.valid_slot(slot-8*validated++);
+            return dense;
+        };
+        const auto &bases=candidates[slot%8];
+        auto cursor=planned ? std::upper_bound(bases.begin(),bases.end(),slot) : bases.end();
+        for (unsigned step=0;step<distance_limit && step<=slot/8 && !(resumed && start.image_relative);++step) {
+            unsigned n=step;
+            if (planned) {
+                if (cursor==bases.begin()) break;
+                n=(slot-*--cursor)/8;
+                if (n>=distance_limit) break;
+            }
             const auto base=slot-n*8;
-            dense = dense && p.valid_slot(base);
-            if (!dense && !image.readonly_section(base,slot-base+8)) break;
+            if (!planned) dense_through(n);
+            if ((planned || !dense) && !image.readonly_section(base,slot-base+8) && !dense_through(n)) break;
             if (resumed && n<start.distance) continue;
             const bool same=resumed && n==start.distance;
             auto row=same ? start.reference : 0u;
@@ -792,11 +820,18 @@ void ReferenceIndex::string_table_uses(const Image &image,const std::filesystem:
                 for (unsigned i=row-first;i<page.count;++i) {
                     const auto site=page.sites[i];
                     if (site==UINT32_MAX) continue;
-                    bool bounded=false;
-                    auto read=checked_read(site,base,slot,page.anchors[i],bounded);
-                    if (!read && dense && !bounded && !guarded_lea(image,site)) {
-                        if (const auto load=indexed_load(image,site,base)) read=TableRead{*load,n,{}};
+                    auto &access=page.accesses[i];
+                    if (!page.anchors[i]) {
+                        access={};
+                        bool bounded=false;
+                        checked_read(site,base,slot,page.anchors[i],bounded,nullptr,&access);
+                        if (!bounded && !guarded_lea(image,site)) {
+                            if (const auto load=indexed_load(image,site,base))
+                                access={base,UINT32_MAX,*load,8,{},true};
+                        }
                     }
+                    if (access.needs_dense && !dense_through(n)) continue;
+                    const auto read=access.at(slot);
                     if (read && !emit_read(*read,base,n,first+i,false,page.anchors[i])) return false;
                 }
                 if (!page.more || first>UINT32_MAX-count) break;
@@ -851,18 +886,32 @@ void ReferenceIndex::string_table_uses(const Image &image,const std::filesystem:
     // reference to one of the preceding 128 candidate bases. Intersect the
     // gaps of every index run, and recheck at regional cache boundaries.
     std::uint32_t empty_until=0;
-    auto plain_page=[&](std::uint32_t page) {
+    auto plan_page=[&](std::uint32_t page) {
         image_tables();
+        for (auto &list:candidates) list.clear();
         const auto end=std::uint64_t(page)+4096;
-        if (p.table_overlaps(page,end)) return false;
         constexpr auto back=8u*(distance_limit-1);
-        auto at=std::max(empty_until,page>back ? page-back : 0u);
+        std::uint64_t at=std::max(empty_until,page>back ? page-back : 0u);
+        unsigned occupied=0;
         while (at<end) {
-            const auto probe=find(image,cache,at,1,0,xref::Detail::Silent);
-            if (probe.xref_gap_end<=at) return false;
-            at=empty_until=probe.xref_gap_end;
+            const auto addr=static_cast<std::uint32_t>(at);
+            const auto probe=find(image,cache,addr,1,0,xref::Detail::Silent);
+            answer.partial_xref|=probe.partial_xref;
+            if (probe.xref_gap_end>addr) {
+                at=probe.xref_gap_end;
+                // The next page looks back into this one. A gap after an
+                // occupied address cannot exclude that earlier candidate.
+                if (!occupied) empty_until=probe.xref_gap_end;
+                continue;
+            }
+            // Keep every occupied address, including those with mixed kinds.
+            // For dense pages or a missing gap proof retain the ordinary walk.
+            if (probe.lines.empty() || ++occupied>distance_limit) return false;
+            candidates[addr%8].push_back(addr);
+            ++at;
         }
-        return true;
+        planned=true;
+        return !occupied && !p.table_overlaps(page,end);
     };
     for (unsigned group=start.group;group<(hit==owner ? 1u : 2u);++group) {
         const auto target=group ? owner : hit;
@@ -871,9 +920,10 @@ void ReferenceIndex::string_table_uses(const Image &image,const std::filesystem:
         empty_until=0;
         auto page=std::lower_bound(matches.pages.begin(),matches.pages.end(),first & ~4095u);
         for (;page!=matches.pages.end();++page) {
+            planned=false;
             auto &plain=matches.plain[page-matches.pages.begin()];
             if (skip && first<=*page) {
-                if (!plain && plain_page(*page))
+                if (!plain && plan_page(*page))
                     plain=static_cast<std::uint16_t>(p.slots(matches,*page).size());
                 if (plain && skip>=plain) { skip-=plain; continue; }
             }

@@ -1394,6 +1394,23 @@ def check(exe, root):
         assert [r["rva"] for r in page["lines"]]==expected[skip:skip+1],page
         assert page["limited"]==(skip+1<len(expected))
 
+    # Both neighboring relocation pages now contain the selected string.
+    # The first page has two address references and ends in a gap. Its last
+    # table base still covers the first slot of the second page.
+    struct.pack_into("<Q",data,table_offset(0xf811),base+0x2010)
+    table+=struct.pack("<IIHH",0xf000,12,0xa811,0)
+    data[0x500:0x500+len(table)]=table
+    struct.pack_into("<II",data,0x98+112+5*8,0x2100,len(table))
+    data[0x200:0x213]=(bytes.fromhex("48 8d 15")+struct.pack("<i",0xfab0-0x1007)+
+                        bytes.fromhex("48 8d 0d")+struct.pack("<i",0xfff8-0x100e)+bytes.fromhex("48 8b 04 c1 c3"))
+    path.write_bytes(data)
+    order=[4,2,5,0,3,1,4]
+    expected=[0x3040,0x6013,0xf811,0x10000,0x100e]
+    pages=session("".join(f"xref str:0x411 1 {skip}\n" for skip in order))
+    for page,skip in zip(pages,order,strict=True):
+        assert [r["rva"] for r in page["lines"]]==expected[skip:skip+1],page
+        assert page["limited"]==(skip+1<len(expected))
+
     # Every slot is relocated, but this lookup reads only even slots. The
     # guarded 16-byte stride rules out the otherwise plausible dense lookup.
     data=image()
