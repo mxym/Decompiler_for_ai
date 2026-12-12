@@ -633,11 +633,12 @@ struct Locations {
     Lists lists{};
     U32 remaining=2048;
 
-    std::vector<Live> ranges(const Die &die,std::vector<StackLocation> *stack=nullptr) {
+    std::vector<Live> ranges(const Die &die,std::vector<StackLocation> *stack=nullptr,bool xmm=false) {
         std::vector<Live> result;
         const auto limit=function.start+function.size;
         auto add=[&](U64 begin,U64 end,U32 op) {
-            if (begin<end && op>=0x50 && op<=0x5f && op!=0x57)
+            if (begin<end && ((op>=0x50 && op<=0x5f && op!=0x57) ||
+                             (xmm && op>=0x61 && op<=0x68)))
                 result.push_back({begin,end,op-0x50});
         };
         if (die.storage_form==Exprloc) {
@@ -755,6 +756,7 @@ struct Builder {
     // Additional scalar leaves must not displace later pointer fields
     // from a large record or stop traversal of the next record early.
     U32 floating_members=0;
+    bool mixed_inputs=false;
     bool members_full() const { return result.members.size()>=256+floating_members; }
 
     FieldType type(U32 offset,unsigned level=0,bool parameter=false) {
@@ -817,7 +819,7 @@ struct Builder {
                 const auto sign=die.encoding==5 || die.encoding==6;
                 // A floating member has a known extent without implying an
                 // integer ABI slot for a floating argument or result.
-                const auto fp=(level || pointers) && !enumeration && die.encoding==4 &&
+                const auto fp=(level || pointers || (parameter && mixed_inputs)) && !enumeration && die.encoding==4 &&
                               (die.size==4 || die.size==8);
                 if (!boolean && !sign && !fp && die.encoding!=7 && die.encoding!=8) return {};
                 if (enumeration) {
@@ -1267,6 +1269,24 @@ struct Builder {
             fixed_cfa(out,rules,prototype.entry,end,!image.symbols);
         }
     }
+    // Source order and the two physical register sequences differ on
+    // SysV. Accept only complete, non-variadic lists with each actual
+    // parameter described in its own expected register at entry.
+    void verify_mixed(const Unit::Function &fn,unsigned xmm) const {
+        const auto slots=argument_registers(true);
+        require(xmm<=8 && result.parameters.size()>xmm && result.parameters.size()-xmm<=slots.size());
+        Locations locations{unit,fn};
+        unsigned i=0,integer=0,vector=0;
+        unit.children(unit.dies[fn.index],[&](const Die &d) {
+            if (d.tag!=Parameter) return;
+            require(i<result.parameters.size() && !d.declaration);
+            const auto &type=result.parameters[i++].type;
+            const auto expected=(type=="f32" || type=="f64") ? 17+vector++ : slots[integer++];
+            const auto live=locations.ranges(d,nullptr,true);
+            require(!live.empty() && live.front().begin==fn.start && live.front().reg==expected);
+        });
+        require(i==result.parameters.size());
+    }
     DebugTypes::Function build(const Unit::Function &fn,U32 entry,bool sysv) {
         const auto &function=unit.dies[fn.index];
         result.entry=entry;
@@ -1285,7 +1305,7 @@ struct Builder {
             abstract_object=abstract.object;
         }
         std::array<U32,16> origins{};
-        unsigned unnamed=0;
+        unsigned unnamed=0,xmm=0;
         auto arguments=[&](const Die &owner) {
             unit.children(owner,[&](const Die &child) {
                 require(child.tag!=Variadic);
@@ -1293,6 +1313,11 @@ struct Builder {
                 require(result.parameters.size()<origins.size());
                 origins[result.parameters.size()]=child.origin;
                 auto arg=variable(child,&owner==&function);
+                const auto index=result.parameters.size()-xmm;
+                if (arg.type=="f32" || arg.type=="f64") {
+                    require(!arg.name.empty());
+                    ++xmm;
+                }
                 // A hidden ABI slot is usable only as the explicitly named
                 // C++ object pointer. Require the concrete parameter DIE and
                 // its entry register, even if there is a class declaration.
@@ -1310,7 +1335,6 @@ struct Builder {
                     require(known!=records.end() && result.result.name!=known->name);
                 }
                 if (object || arg.type.ends_with('&') || arg.name.empty()) {
-                    const auto index=result.parameters.size();
                     const auto slots=argument_registers(sysv);
                     const auto live=Locations{unit,fn}.ranges(child);
                     require(index<slots.size() && !live.empty() && live[0].begin==fn.start && live[0].reg==slots[index]);
@@ -1349,6 +1373,10 @@ struct Builder {
                 if (&direct!=&source) validate(source);
             }
         }
+        if (xmm) {
+            require(!unnamed && sysv && mixed_inputs);
+            verify_mixed(fn,xmm);
+        }
         if (unnamed) {
             // Include nested lexical scopes and the corresponding abstract
             // instance. An unresolved name cannot disprove a collision.
@@ -1382,7 +1410,7 @@ struct Builder {
         };
         expand(0);
         const auto original=result.members.size();
-        if (!members_full() && !result.parameters.empty()) {
+        if (!xmm && !members_full() && !result.parameters.empty()) {
             try {
                 const auto first=records.size();
                 aliases(fn,sysv);
@@ -1700,7 +1728,7 @@ std::string DebugTypes::ReturnHint::description() const {
     }
 }
 std::optional<DebugTypes::Function> DebugTypes::lookup(const Image &image,std::uint32_t entry,ReturnHint *hint,
-                                                        Locals *locals) {
+                                                        Locals *locals,bool mixed_inputs) {
     if (hint) *hint={};
     if (locals) *locals={};
     if (!state) return {};
@@ -1727,6 +1755,7 @@ std::optional<DebugTypes::Function> DebugTypes::lookup(const Image &image,std::u
         if (const auto range=image.function_range(entry))
             require(range->first==entry && function->size<=range->second-entry);
         Builder builder{*selected,{},{}};
+        builder.mixed_inputs=mixed_inputs && image.is_elf();
         try {
             auto result=builder.build(*function,entry,image.sysv_abi());
             if (locals) {

@@ -289,6 +289,40 @@ def check_rotated_loops(exe, root):
     assert text(annotated).count("// before each iteration")==1 and "goto L1006" in text(annotated)
 
 
+def check_conditional_entry(exe, root):
+    from test_native_callsite import run, text
+
+    path = root/"walk.dll"
+    # Test before the first read, separate test after the update, and
+    # a common exit which must remain reachable from both places.
+    split = "85 d2 75 08 eb 0e 8b 12 85 d2 74 08 83 3a 03 75 f5 8b 02 c3 31 c0 c3"
+    early = "eb 04 89 01 ff ca 45 85 c0 74 04 85 d2 75 f3 89 11 c3"
+    bare = "85 d2 75 04 eb 07 8b 12 83 3a 03 75 f9 c3"
+    rows = (split, early, bare,
+            "45 85 c0 74 04 "+bare,  # independent jump to the bypass JMP
+            "45 85 c0 74 06 "+bare,  # independent jump to the update
+            "45 85 c0 74 0a 89 01 "+bare,  # independent jump skipping a store
+            "45 85 c0 74 08 "+bare)  # two checks feeding a single gate
+    data, sites = program([bytes.fromhex(s) for s in rows])
+    path.write_bytes(data)
+    commands = [f"explain {ip:x} 50" for ip in sites]
+    commands += ["decompile 1000 50", "explain 1000 1", "next", "asm @1 1", "explain 1000 50"]
+    replies = run(exe,path,commands)
+    walk, two, direct, *extra = map(text,replies[:len(rows)])
+    assert walk.startswith("if (!edx) goto L1014\nwhile (mem32[rdx] != 3) {\n edx=[rdx]\n"), walk
+    assert walk.count("if (!edx) goto L1014")==2 and walk.count("L1014:")==1, walk
+    assert two.startswith("while (true) {\n if (!r8d) break\n if (!edx) break\n"), two
+    assert "goto" not in two and two.count("[rcx]=")==2, two
+    assert direct.startswith("if (!edx) goto ") and "while (" in direct, direct
+    assert all("while (" not in s for s in extra[:3]), extra
+    assert extra[3].startswith("if (r8d && !edx) goto ") and "while (" in extra[3], extra
+    full, first, second, ins, again = map(text,replies[len(rows):])
+    assert "goto L100c" in full and "goto L1006" in full and walk==again, full
+    assert walk.startswith(first+"\n"+second+"\n") and ins.startswith("cmp "), ins
+    note, = run(exe,path,["explain 1000 50"],"1004 ; bypass\n")
+    assert text(note).count("// bypass")==1 and "goto L100c" in text(note), note
+
+
 def check_guarded_loops(exe, root):
     from test_native_callsite import run, text
 
@@ -475,5 +509,6 @@ if __name__ == "__main__":
         check_float_pairs(Path(sys.argv[1]).resolve(), Path(folder))
         check_compact_label(Path(sys.argv[1]).resolve(), Path(folder))
         check_rotated_loops(Path(sys.argv[1]).resolve(), Path(folder))
+        check_conditional_entry(Path(sys.argv[1]).resolve(), Path(folder))
         check_guarded_loops(Path(sys.argv[1]).resolve(), Path(folder))
     print("[PASS] nested branches, loops, paging and alternate entries")

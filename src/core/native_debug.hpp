@@ -86,7 +86,7 @@ public:
     bool available() const {return state!=nullptr;}
     ~DebugTypes();
     std::optional<Function> lookup(const Image &image,std::uint32_t entry,ReturnHint *hint=nullptr,
-                                   Locals *locals=nullptr);
+                                   Locals *locals=nullptr,bool mixed_inputs=false);
     std::string alternatives(std::uint64_t id,unsigned within,unsigned bits) const;
     struct Choices {
         std::string names;

@@ -89,7 +89,10 @@ std::unique_ptr<Project> Project::automatic(const Image &image,U32 entry,DebugTy
     if (!image.debug) image.debug=std::make_unique<DebugTypes>(image);
     DebugTypes::Locals locals;
     auto *local_data=hint && read_locals ? &locals : nullptr;
-    auto info=image.debug->lookup(image,entry,hint,local_data);
+    // Foreground analysis can use a fully witnessed SysV mixed register
+    // list. A callee lookup must never see it as a pure integer prototype.
+    const bool mixed=local_data && image.is_elf() && image.sysv_abi();
+    auto info=image.debug->lookup(image,entry,hint,local_data,mixed);
     const char *origin="DWARF ";
     // Qualified names are permitted only for a matched local PDB.
     // Text project declarations keep their original identifier grammar.
@@ -123,15 +126,25 @@ std::unique_ptr<Project> Project::automatic(const Image &image,U32 entry,DebugTy
     item.label=info->result.name;
     item.result={info->result.type,item.label,width(info->result.type,false,valid)};
     item.declaration=item.result.type+" "+item.label+"(";
+    unsigned xmm=0;
     for (const auto &v:info->parameters) {
-        if (!identifier(v.name) || !width(v.type,true,valid) ||
+        const auto bits=width(v.type,true,valid);
+        const bool fp=mixed && (v.type=="f32" || v.type=="f64");
+        if (!identifier(v.name) || (!bits && !fp) ||
             std::any_of(item.parameters.begin(),item.parameters.end(),[&](const auto &p){return p.name==v.name;}))
             return {};
         if (!item.parameters.empty()) item.declaration+=", ";
         item.declaration+=v.type+" "+v.name;
-        item.parameters.push_back({v.type,v.name,width(v.type,true,valid)});
+        if (fp) item.declaration+="@xmm"+std::to_string(xmm++);
+        item.parameters.push_back({v.type,v.name,bits});
     }
     item.declaration+=")";
+    if (xmm) {
+        // The declaration retains source order. Integer operands, field
+        // paths and argN expressions are indexed by physical GPR slot.
+        if (!info->aliases.empty()) return {};
+        std::erase_if(item.parameters,[](const auto &p){return p.floating();});
+    }
     result->source=origin+item.declaration;
     for (const auto &field:info->members) {
         const auto &v=field.field;

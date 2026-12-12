@@ -1740,7 +1740,8 @@ void compact_labels(const Image &image,const FunctionCode &code,FunctionBody &bo
         // Folding an argument setup or a memory copy can leave just
         // one statement inside a guard. Reuse the existing row and keep
         // lazy rendering, the original decompile page and the guard RVA.
-        if (i+2<size && (label.kind==BodyRowKind::Condition || label.kind==BodyRowKind::LoadedCondition) &&
+        if (i+2<size && !label.has_action() &&
+            (label.kind==BodyRowKind::Condition || label.kind==BodyRowKind::LoadedCondition) &&
             (label.region==RegionForm::If || (label.op->guard && !label.op->inline_guard))) {
             const auto action=id_at(i+1);
             const auto &mid=body.compact_at(action),&close=body.compact_at(id_at(i+2));

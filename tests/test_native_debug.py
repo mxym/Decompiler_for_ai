@@ -341,6 +341,7 @@ def linked_call(issue=None, hint=None):
     code(8, 0x2f, 0, 0x49, 19)
     code(9, 0x2e, 1, 3, 8, 0x49, 19, 0x11, 1, 0x12, 6, 0x6e, 8)
     code(10, 0x13, 0, 3, 8, 0x0b, 11)
+    code(11, 5, 0, 3, 8, 0x49, 19, 2, 24)
     abbrev.append(0)
     info = bytearray(4)
     info += struct.pack("<HBBIBI", 5, 1, 8, 0, 1, 8) if indexed else struct.pack("<HIBB", 4, 0, 8, 1)
@@ -373,7 +374,12 @@ def linked_call(issue=None, hint=None):
     info += b"\x06" + u32(declaration)
     if issue == "conflict":
         info += raw[:-1] + b"i\0"
-    info += b"\x07" + u32(abstract) + struct.pack("<QI", 0x401020, 4)
+    if issue == "positions":
+        info += b"\x09add_tax\0" + u32(result) + struct.pack("<QI", 0x401020, 4) + link + b"\0"
+        info += b"\x0bamount\0" + u32(scalar) + b"\x01\x55"
+        info += b"\x0bfactor\0" + u32(floating) + b"\x01\x61\0"
+    else:
+        info += b"\x07" + u32(abstract) + struct.pack("<QI", 0x401020, 4)
     other = b"_ZN7billing7add_taxEi\0" if issue == "overload" else b""
     if other:
         signed = len(info)
@@ -403,6 +409,59 @@ def linked_call(issue=None, hint=None):
         if issue != "alias" or at == 0x400:
             struct.pack_into("<I", data, at+48, size)
         struct.pack_into("<Q", data, at+64, 4)
+    return data
+
+
+def mixed_record(issue=None):
+    # (double, Order*, float, unsigned) occupies XMM0, RDI, XMM1, RSI.
+    # The integer return intentionally reads only the two GPR inputs.
+    abbrev = bytearray()
+
+    def code(i, tag, children, *attrs):
+        abbrev.extend((i, tag, children, *attrs, 0, 0))
+
+    code(1, 0x11, 1)
+    code(2, 0x24, 0, 0x0b, 11, 0x3e, 11)
+    code(3, 0x13, 1, 3, 8, 0x0b, 11)
+    code(4, 0x0d, 0, 3, 8, 0x49, 19, 0x38, 11)
+    code(5, 0x10 if issue == "reference" else 0x0f, 0, 0x49, 19)
+    code(6, 0x2e, 1, 3, 8, 0x49, 19, 0x11, 1, 0x12, 6)
+    code(7, 5, 0, 3, 8, 0x49, 19, 2, 24)
+    code(8, 0x18, 0)
+    abbrev.append(0)
+    pe = issue == "win"
+    va = 0x140001020 if pe else 0x401020
+    info = bytearray(struct.pack("<IHBBIB", 0, 5, 1, 8, 0, 1))
+    scalar = len(info)
+    info += b"\x02\x04\x07"
+    wide = len(info)
+    info += b"\x02\x08\x04"
+    single = len(info)
+    info += b"\x02\x04\x04"
+    record = len(info)
+    info += b"\x03Order\0\x08\x04price\0" + u32(scalar) + b"\x04\0"
+    pointer = len(info)
+    info += b"\x05" + u32(record)
+    info += b"\x06total\0" + u32(scalar) + struct.pack("<QI", va, 6)
+
+    def param(name, ref, expr):
+        info.extend(b"\x07" + name + b"\0" + u32(ref) + bytes([len(expr)]) + expr)
+
+    param(b"tax", wide, b"\x61")
+    param(b"order", pointer, b"\x55")
+    param(b"fee", single, {"duplicate": b"\x61", "piece": b"\x62\x93\x04",
+                           "missing": b""}.get(issue, b"\x62"))
+    param(b"units", scalar, b"\x51" if issue == "gpr" else b"\x54")
+    if issue == "variadic":
+        info += b"\x08"
+    if issue == "stack":
+        for i, reg in enumerate((0x51, 0x52, 0x58, 0x59, 0x50)):
+            param(f"item{i}".encode(), scalar, bytes([reg]))
+    info += b"\0\0"
+    info[:4] = u32(len(info)-4)
+    data = (with_pe if pe else with_elf)({".debug_info": info, ".debug_abbrev": abbrev})
+    start = 0x420 if pe else 0x220
+    data[start:start+6] = bytes.fromhex("8b 47 04 01 f0 c3")
     return data
 
 
@@ -841,6 +900,21 @@ def check(exe, root):
             assert "return " not in str(answer["lines"]), answer
         assert "[edi=25]" in str(query(sample, "--explain=entry"))
         assert "DWARF" not in str(query(sample, "--function-asm=1020"))
+    # Register evidence is local to the current body. Call reconstruction
+    # must not reduce a mixed signature to its integer arguments.
+    located = linked_call("positions", "u32")
+    assert "f32 factor@xmm0" in query(located)["scope"]
+    assert "[edi=25]" in str(query(located, "--explain=entry"))
+    for kind in (None, "reference"):
+        mixed = mixed_record(kind)
+        answer = query(mixed)
+        assert "f64 tax@xmm0" in answer["scope"] and "f32 fee@xmm1, u32 units" in answer["scope"], answer
+        price = "order.price" if kind else "order->price"
+        assert f"{price} + units" in str(answer["lines"]), answer
+        assert price in str(query(mixed, "--fields=1020")["lines"])
+        assert "fee" not in str(query(mixed, "--decompile=1020")["lines"])
+    for kind in ("duplicate", "piece", "missing", "gpr", "variadic", "stack", "win"):
+        assert "DWARF " not in query(mixed_record(kind))["scope"], kind
     assert "DWARF return f32" in query(linked_call("plain", "f32"))["scope"]
     assert "DWARF return" not in query(linked_call("plain_other", "f32"))["scope"]
     for kind in ("missing", "other", "alias", "conflict", "clone"):
