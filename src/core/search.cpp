@@ -245,6 +245,47 @@ class SearchPlan {
     std::optional<search_detail::ManyPatterns> many;
 #if defined(DFA_SEARCH_TARGET_AVX2)
     std::optional<search_detail::GramFilter> filter;
+    std::array<search_detail::SearchAnchors,2> breaks{};
+    unsigned break_count=0;
+
+    // When a batch shares a repeating header, the differing byte can occur
+    // at a different offset in every term. The pair a common period apart
+    // has to occur somewhere, even in files interspersed with varying IDs.
+    void collect_breaks() {
+        unsigned count=0;
+        // Prefer the wide period. A narrow pair two bytes apart may match
+        // two adjacent UTF-16 letters even on an unchanged record.
+        std::size_t gap=0;
+        for (const auto &term:terms) {
+            const auto period=term.pattern.repeat_period();
+            if (!period) return;
+            gap=std::max(gap,period);
+        }
+        for (const auto &term:terms) {
+            const auto &p=term.pattern;
+            const auto at=p.anchor_offset();
+            if (at<gap || gap%p.repeat_period()) return;
+            const auto a=p.keys()[at-gap], b=p.keys()[at];
+            if (std::any_of(breaks.begin(),breaks.begin()+count,[&](auto pair){
+                return pair.offset==gap && pair.first==a && pair.second==b;
+            })) continue;
+            if (count==breaks.size()) return;
+            breaks[count++]={gap,a,b};
+        }
+        break_count=count;
+    }
+    bool excludes_batch(std::span<const std::uint8_t> data) const {
+        for (unsigned i=0;i<break_count;++i) {
+            const auto [gap,a,b]=breaks[i];
+            if (data.size()<=gap) continue;
+            const auto stop=data.size()-gap;
+            std::size_t pos=0;
+            if (search_detail::avx2_candidates(data.data(),pos,stop,gap,a,b,ignore_case)) return false;
+            for (;pos<stop;++pos)
+                if (key(data[pos])==a && key(data[pos+gap])==b) return false;
+        }
+        return break_count!=0;
+    }
 #endif
     bool ignore_case;
     std::vector<const search_detail::Pattern *> patterns() const {
@@ -273,6 +314,9 @@ class SearchPlan {
             add(text);
         if (terms.size() < 16)
             return;
+#if defined(DFA_SEARCH_TARGET_AVX2)
+        if (search_detail::has_search_avx2()) collect_breaks();
+#endif
         many.emplace(patterns());
         prefix=many->prefix;
         shift.assign(65536, static_cast<std::uint8_t>(prefix - 1));
@@ -560,6 +604,12 @@ struct FileSearch {
         while (plan.terms.size()>2 && begin<end && plan.max_size<=gpu_window_size) {
             const auto length=std::min(end-begin,gpu_window_size);
             const auto data=bytes.subspan(begin,std::min(bytes.size()-begin,length+plan.max_size-1));
+#if defined(DFA_SEARCH_TARGET_AVX2)
+            if (plan.excludes_batch(data)) {
+                begin+=length;
+                continue;
+            }
+#endif
             const auto period=search_detail::verified_period(data);
             if (!period || std::any_of(plan.terms.begin(),plan.terms.end(),[&](const auto &term) {
                 return term.pattern.find(data,0,period)!=std::string_view::npos;

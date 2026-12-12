@@ -367,6 +367,18 @@ def main():
             expected=[((4<<20)-100 + 154-i,word) for i,word in zip(range(154,202,2),words)]
             expected+=[((9<<20)+2 + 200-i,word) for i,word in zip(range(154,202,2),words)]
             assert [(r["offset"], r["needle"]) for r in rows]==sorted(expected),rows
+        # Occasional varying IDs defeat exact whole-window repetition. The
+        # only change from the repeated header is the last UTF-16 code unit,
+        # outside the last complete vector. Keep case folding and hit order.
+        words=[record[:i]+"a"+record[i+1:] for i in range(481,512,2)]
+        data=bytearray(b"A\0B\0"*(1<<19))
+        for pos in range(0,len(data),4096):
+            field=f"{pos:08d}".encode("utf-16le")
+            data[pos:pos+len(field)]=field
+        data[-2:]=b"A\0"
+        dense.write_bytes(data)
+        rows=query(binary,dense,words,"--search-ignore-case","--gpu=off")
+        assert [(r["offset"],r["encoding"],r["needle"]) for r in rows]==[(len(data)-1024,"utf16le",words[-1])],rows
         # Vary distinct byte pairs, tails, and encodings. Single-word searches
         # provide independent expected matches for the batched iterator.
         rng = random.Random(2309)

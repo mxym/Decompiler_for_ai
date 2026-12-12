@@ -80,7 +80,8 @@ class Pattern {
 
     std::size_t size() const { return bytes_.size(); }
     std::size_t anchor_offset() const { return anchor_; }
-    bool use_lanes() const { return size() <= 256 || broken_repeat_; }
+    bool use_lanes() const { return size() <= 256 || period_; }
+    std::size_t repeat_period() const { return period_; }
     SearchAnchors anchors() const { return {anchor_, bytes_[0], bytes_[anchor_]}; }
     bool anchor_matches(const std::uint8_t *at) const {
         return (at[anchor_] | fold_mask_[anchor_]) == exact_[anchor_];
@@ -151,7 +152,7 @@ class Pattern {
         for (std::size_t i=1; i<probe; ++i) {
             if (i>=16 && border>=i-border && bytes_[i]!=bytes_[border]) {
                 anchor_=i;
-                broken_repeat_=true;
+                period_=i-border;
                 return;
             }
             while (border && bytes_[i]!=bytes_[border]) border=borders[border-1];
@@ -163,7 +164,7 @@ class Pattern {
         for (std::size_t i=probe; i<size(); ++i) {
             if (bytes_[i]!=bytes_[i-period]) {
                 anchor_=i;
-                broken_repeat_=true;
+                period_=period;
                 return;
             }
         }
@@ -199,8 +200,8 @@ class Pattern {
 #endif
     std::vector<std::uint8_t> bytes_, exact_, fold_mask_;
     std::array<std::size_t, 256> skip_{};
-    std::size_t anchor_ = 0;
-    bool ignore_case_, broken_repeat_=false;
+    std::size_t anchor_ = 0, period_ = 0;
+    bool ignore_case_;
 };
 
 // Scan both encodings in file order. Offsets passed to match are relative to
