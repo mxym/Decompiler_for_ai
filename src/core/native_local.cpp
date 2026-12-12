@@ -478,7 +478,7 @@ struct StackHistory {
     static std::string argument_text(const Image &image,std::uint32_t entry,std::int64_t arg,std::int64_t address,bool value_known) {
         // SysV integer and vector arguments use separate sets of registers.
         // The stack address alone cannot determine a source argument number.
-        if (image.sysv_abi() || image.vectorcall_entry(entry))
+        if (image.sysv_abi() || image.go_code(entry) || image.vectorcall_entry(entry))
             return std::string(value_known ? " ; entry " : " ; at entry ")+"[rsp+0x"+hex_rva(address)+"]";
         auto text=std::string(value_known ? " ; Win64 arg" : " ; at Win64 arg")+std::to_string(arg)+" slot";
         if (address%8) text+="+"+std::to_string(address%8);
@@ -657,11 +657,12 @@ CallEffect call_effect(const Decoder &decoder,const Image &image,std::uint32_t i
     const int vector=root<ZYDIS_REGISTER_XMM0 ? -1 : xmm_id(root);
     const bool saved=nonvolatile_gpr(root,image.sysv_abi()) || (!image.sysv_abi() && vector>=6 && vector<=15);
     const auto fallback=saved ? CallEffect::Convention : CallEffect::Unproved;
-    if (opaque(call) || root==ZYDIS_REGISTER_RSP) return CallEffect::Unproved;
+    if (opaque(call) || root==ZYDIS_REGISTER_RSP || image.go_code(ip)) return CallEffect::Unproved;
     if ((site || root==ZYDIS_REGISTER_NONE) && (call.meta.branch_type!=ZYDIS_BRANCH_TYPE_NEAR || call.operand_width!=64))
         return CallEffect::Unproved;
     auto body=direct_body(image,ip,call);
     if (!body) return check_save ? CallEffect::Unproved : fallback;
+    if (image.go_code(body->start)) return CallEffect::Unproved;
     CallWalk first;
     if (!walk && site && result_bytes && (root==ZYDIS_REGISTER_RAX || root==ZYDIS_REGISTER_XMM0)) walk=&first;
     auto enter=[&](std::uint32_t start,unsigned level) {
@@ -1280,7 +1281,8 @@ void select_sources(NativeAnswer &out,const Decoder &decoder,const Image &image,
 
 // The ELF process entry is not a call from an ordinary SysV function.
 bool sysv_function(const Image &image,std::uint32_t entry) {
-    return image.sysv_abi() && !(image.is_elf() && image.has_entry() && image.pe.entry_rva==entry);
+    return image.sysv_abi() && !image.go_code(entry) &&
+           !(image.is_elf() && image.has_entry() && image.pe.entry_rva==entry);
 }
 
 // Accumulate dependencies backwards in one pass. Each bit in active selects
@@ -1557,7 +1559,7 @@ public:
             incoming+=xmm_part({id,live[id]});
             if (image.sysv_abi()) {
                 if (id<8 && sysv_function(image,entry)) incoming+=" (SysV vector arg"+std::to_string(id+1)+")";
-            } else if (id<4 && (live[id]&1) && !image.vectorcall_entry(entry)) {
+            } else if (id<4 && (live[id]&1) && !image.go_code(entry) && !image.vectorcall_entry(entry)) {
                 incoming+=live[id]&~3u ? " (low scalar: Win64 arg" : " (Win64 arg";
                 incoming+=std::to_string(id+1)+")";
             }
@@ -2054,7 +2056,11 @@ NativeAnswer local_query(const Image &image, NativeMode mode, std::uint32_t begi
                 }
             } else {
                 if (origin) origin->uncertain=true;
-                if (nonvolatile_gpr(root,image.sysv_abi())) {
+                if (image.go_code(previous)) {
+                    if (out.lines.size()<limit) evidence(previous,decoder.format(item,image.pe.image_base+previous));
+                    else out.limited=true;
+                    out.scope+="; Go call, earlier source unresolved";
+                } else if (nonvolatile_gpr(root,image.sysv_abi())) {
                     if (out.lines.size()<limit) evidence(previous,decoder.format(item,image.pe.image_base+previous));
                     else out.limited=true;
                     out.scope+="; callee preservation unproved, earlier source unresolved";
@@ -2367,10 +2373,11 @@ NativeAnswer local_query(const Image &image, NativeMode mode, std::uint32_t begi
                                          ZYDIS_REGISTER_RCX,ZYDIS_REGISTER_R8,ZYDIS_REGISTER_R9};
         const auto args=image.sysv_abi() ? std::span<const ZydisRegister>(sysv) : std::span<const ZydisRegister>(win);
         const auto it=std::find(args.begin(),args.end(),root);
-        if (it!=args.end()) {
+        const bool go=image.go_code(begin);
+        if (it!=args.end() || go) {
             auto text="entry "+std::string(ZydisRegisterGetString(wanted));
             if (sysv_function(image,begin)) text+=" (SysV integer arg"+std::to_string(it-args.begin()+1)+")";
-            else if (!image.sysv_abi() && !image.vectorcall_entry(begin)) text+=" (Win64 arg"+std::to_string(it-args.begin()+1)+")";
+            else if (!go && !image.sysv_abi() && !image.vectorcall_entry(begin)) text+=" (Win64 arg"+std::to_string(it-args.begin()+1)+")";
             if (out.lines.empty()) out.lines.push_back({begin,text});
             else out.lines.back().text += (next_is_base ? " ; base: " : " ; ")+text;
             return out;

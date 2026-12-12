@@ -29,7 +29,7 @@ struct Effects {
 // the entire callee, including every load. Record reads before definitions
 // instead of guessing the arity from the caller's register assignments.
 std::optional<Effects> inspect(const Image &image,U32 target) {
-    if (!image.sysv_abi() && image.vectorcall_entry(target)) return {};
+    if (image.go_code(target) || (!image.sysv_abi() && image.vectorcall_entry(target))) return {};
     auto bytes=image.at(target,true);
     if (bytes.empty()) return {};
     if (auto bounds=image.function_range(target)) {

@@ -336,6 +336,8 @@ std::string Image::compact_callee(std::uint32_t target,bool repeated) const {
     if (project) if (auto label=project->label(target);!label.empty()) return std::string(label);
     auto name=display_name(target,256);
     if (!name.empty()) {
+        if (go_code(target))
+            return "+0x"+hex_rva(target)+(repeated || name.size()>96 ? "" : " -> "+name);
         if (auto fn=compact_cpp_symbol(*this,name,repeated);!fn.empty())
             return "+0x"+hex_rva(target)+" -> "+fn;
         if (name.size()<=96) return name;

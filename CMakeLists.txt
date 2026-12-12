@@ -46,6 +46,7 @@ add_library(dfa_core STATIC
     src/core/native_decompile.cpp
     src/core/native_debug.cpp
     src/core/native_elf.cpp
+    src/core/native_go.cpp
     src/core/native_coff.cpp
     src/core/native_symbols.cpp
     src/core/native_unwind.cpp
@@ -152,7 +153,7 @@ if(BUILD_TESTING AND CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
     find_package(Python3 3.10 QUIET COMPONENTS Interpreter)
     if(Python3_Interpreter_FOUND)
         foreach(suite native_query evidence_views search_ranges zip_list standalone native_elf native_elf_exits native_macho
-                      native_project native_debug native_fields native_pdb native_coff native_callsite native_stride
+                      native_project native_debug native_fields native_pdb native_coff native_go native_callsite native_stride
                       native_alternatives native_frame native_spills native_returns native_exit native_notes
                       native_slots native_stack_inputs)
             add_test(NAME ${suite} COMMAND "${Python3_EXECUTABLE}" -B -X utf8

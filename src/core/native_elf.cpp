@@ -91,6 +91,7 @@ void named_sections(Bytes file,const PeInfo &layout,NativeSymbols &table) {
         const auto rva=allocated(layout,sh);
         if (!rva) continue;
         const auto name=string_at(names,field<U32>(sh,0));
+        if (name==".gopclntab" || name==".data.rel.ro.gopclntab") table.has_go_section=true;
         if (!name.empty()) table.sections.push_back({name,*rva,static_cast<U32>(field<U64>(sh,32))});
     }
 }
@@ -644,6 +645,7 @@ void read_symbols(const Image &image,NativeSymbols &table) {
         budget-=symbols.size()/24;
         definitions(image,table,symbols,names,&sections);
     }
+    if (table.has_go_section) table.read_go(image);
 }
 } // namespace
 

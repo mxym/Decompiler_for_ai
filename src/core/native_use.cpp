@@ -46,7 +46,7 @@ Effect access(const Image &image,std::uint32_t ip,const FunctionOp &op,Reg targe
         ins.meta.branch_type==ZYDIS_BRANCH_TYPE_NEAR) {
         // Preserve both potential result registers unless reliable debug
         // information identifies an ordinary single-register result.
-        return target==ZYDIS_REGISTER_RAX || (!scalar_result && target==ZYDIS_REGISTER_RDX) ||
+        return image.go_code(ip) || target==ZYDIS_REGISTER_RAX || (!scalar_result && target==ZYDIS_REGISTER_RDX) ||
                nonvolatile_gpr(target,image.sysv_abi())
             ? Effect::Unproved : Effect::Dead;
     }

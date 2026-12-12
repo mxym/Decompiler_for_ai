@@ -36,6 +36,11 @@ struct Image {
     bool is_elf() const { return symbols && symbols->format==NativeSymbols::Format::Elf; }
     bool is_macho() const { return symbols && symbols->format==NativeSymbols::Format::MachO; }
     bool sysv_abi() const { return symbols!=nullptr; }
+    // True only for code covered by a corroborated Go runtime record.
+    // The record by itself does not distinguish ABIInternal from ABI0.
+    bool go_code(std::uint32_t rva) const {
+        return symbols && symbols->has_go_section && symbols->load(*this).go_code(rva);
+    }
     bool has_entry() const { return symbols ? symbols->has_entry : pe.entry_rva!=0; }
 
     struct GuardSlots {

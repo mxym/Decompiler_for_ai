@@ -20,6 +20,7 @@ struct NativeSymbols {
     struct Section { std::string_view name; std::uint32_t rva, size; };
     Format format;
     bool has_entry = false;
+    bool has_go_section = false;
     std::vector<Section> sections;
     // Oversized GNU unwind indices stay mapped. Published by load().
     std::shared_ptr<const ElfFrames> large_frames;
@@ -28,6 +29,9 @@ struct NativeSymbols {
     void add_function(std::uint32_t rva,std::uint32_t size,std::string_view name);
     void add_name(std::uint32_t rva,std::string_view name);
     void add_slot(std::uint32_t rva,std::string_view name);
+    void read_go(const Image &image);
+    static bool go_name(std::string_view name);
+    bool go_code(std::uint32_t rva) const;
     void mark_limited() { truncated.store(true,std::memory_order_relaxed); }
     bool limited() const { return truncated.load(std::memory_order_relaxed); }
     const NativeSymbols &load(const Image &image);
@@ -44,6 +48,7 @@ private:
     std::atomic_bool truncated=false;
     std::once_flag once;
     std::vector<std::pair<std::uint32_t,std::uint32_t>> ranges;
+    std::vector<std::pair<std::uint32_t,std::uint32_t>> go_ranges;
     std::vector<std::uint32_t> starts;
     std::vector<std::pair<std::string_view,std::uint32_t>> names;
     std::vector<std::uint32_t> by_address;

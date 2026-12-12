@@ -406,7 +406,7 @@ bool consumes(const Image &image,U32 target,unsigned need,unsigned possible) {
     return seen==need;
 }
 
-Signature signature(const Image &image,U32 target) {
+Signature signature(const Image &image,U32 target,std::unique_ptr<Project> *result_layout=nullptr) {
     if (image.at(target,true).empty() || (!image.sysv_abi() && image.vectorcall_entry(target)) ||
         !import_thunk_name(image,target).empty()) return {};
     const Project *info=image.project.get();
@@ -455,6 +455,7 @@ Signature signature(const Image &image,U32 target) {
     for (auto r:slots(image).first(result.count)) required|=bit(r);
     if (!required || !consumes(image,target,required,possible)) return {};
     result.result_bits=info->return_width(target);
+    if (result_layout && result.result_bits==64) *result_layout=std::move(automatic);
     return result;
 }
 
@@ -578,6 +579,12 @@ struct Previews {
     }
 };
 } // namespace
+
+std::unique_ptr<Project> call_result_layout(const Image &image,U32 target) {
+    std::unique_ptr<Project> layout;
+    signature(image,target,&layout);
+    return layout;
+}
 
 void fold_call_sites(const Image &image,FunctionCode &code,FunctionBody &body,U32 entry) {
     if (code.fragment || code.overlap || !code.local_branches_known()) return;

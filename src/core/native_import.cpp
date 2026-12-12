@@ -490,7 +490,8 @@ std::string Image::export_label(std::uint32_t target,std::size_t limit) const {
     if (symbols) {
         if (at(target,true).empty()) return {};
         name=symbols->load(*this).label(target);
-        if (name.size()>limit || !std::all_of(name.begin(),name.end(),identifier_character)) return {};
+        if (name.size()>limit || (!std::all_of(name.begin(),name.end(),identifier_character) &&
+            !(go_code(target) && NativeSymbols::go_name(name)))) return {};
     } else {
         const auto aliases=export_aliases(target);
         if (aliases.size()!=1 || at(target,true).empty()) return {};

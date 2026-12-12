@@ -1740,8 +1740,10 @@ FunctionBody plan_body(const Image &image,FunctionCode &code,std::uint32_t entry
     }
     // A cold fragment can sort before the actual function entry.
     if (code.ops.begin()->first>=entry) structure_regions(image,code,body);
-    fold_call_sites(image,code,body,entry);
-    identify_results(image,code,body,entry);
+    if (!image.go_code(entry)) {
+        fold_call_sites(image,code,body,entry);
+        identify_results(image,code,body,entry);
+    }
     index_compact_rows(image,code,body);
     if (!meaningful && body.compact_rows.empty() && !body.prefer_assembly.has_value())
         body.prefer_assembly = true;
@@ -2257,7 +2259,9 @@ void forwarded_fields(const Image &image,const Project &types,FunctionCode &pare
         out.insert(out.end(),std::make_move_iterator(rows.begin()),std::make_move_iterator(rows.end()));
     }
     if (groups.empty()) return;
+    const auto first=groups.front().first;
     parent.field_scope="possible callee accesses";
+    if (first) parent.field_scope.insert(0,"observed field accesses; ");
     if (groups.size()==1) {
         const auto &g=groups.front();
         auto name=image.display_name(g.target);
@@ -2265,7 +2269,6 @@ void forwarded_fields(const Image &image,const Project &types,FunctionCode &pare
         parent.field_scope+=" via "+name+" at +0x"+hex_rva(g.site);
         if (g.sites>1) parent.field_scope+=" x"+std::to_string(g.sites);
         if (g.first) {
-            parent.field_scope.insert(0,"observed field accesses; ");
             const auto via=" via +0x"+hex_rva(g.site);
             for (auto &line:std::span(out).subspan(g.first)) line.text+=via;
         }
@@ -2277,7 +2280,7 @@ void forwarded_fields(const Image &image,const Project &types,FunctionCode &pare
         {
             std::map<std::string_view,std::size_t> seen;
             std::size_t group=0;
-            for (std::size_t i=0;i<out.size();++i) {
+            for (std::size_t i=first;i<out.size();++i) {
                 if (group+1<groups.size() && groups[group+1].first==i) ++group;
                 const auto site=groups[group].site;
                 auto [it,fresh]=seen.try_emplace(out[i].text,i);
@@ -2287,8 +2290,8 @@ void forwarded_fields(const Image &image,const Project &types,FunctionCode &pare
                 item.last=site;
             }
         }
-        std::size_t n=0;
-        for (std::size_t i=0;i<out.size();++i) if (sites[i].count) {
+        std::size_t n=first;
+        for (std::size_t i=first;i<out.size();++i) if (sites[i].count) {
             auto &row=out[i];
             row.text+=" via +0x"+hex_rva(sites[i].first);
             if (sites[i].count>1) row.text+=" x"+std::to_string(sites[i].count);
@@ -2359,9 +2362,13 @@ NativeAnswer explain_function(const Image &image, std::uint32_t start, std::opti
         scope += "; partial: " + code.partial;
     if (mode == NativeMode::FunctionAssembly)
         return assembly_page(fmt, image, code, std::move(scope), limit, skip, recent != nullptr, recent);
-    const Project *types=image.project.get();
+    // Go can return several registers and can use ABI0 wrappers. A
+    // function extent does not by itself identify either calling sequence.
+    const bool go=image.go_code(start);
+    if (go) scope+="; Go registers";
+    const Project *types=go ? nullptr : image.project.get();
     if (!fragment && !code.types_checked) {
-        if (!types || !types->typed(start)) code.automatic_types=Project::automatic(image,start,&code.return_hint);
+        if (!go && (!types || !types->typed(start))) code.automatic_types=Project::automatic(image,start,&code.return_hint);
         if (const auto *info=code.automatic_types ? code.automatic_types.get() : types) info->bind(image,start,code);
         code.types_checked=true;
     }
@@ -2381,10 +2388,11 @@ NativeAnswer explain_function(const Image &image, std::uint32_t start, std::opti
         const auto end_row=first+std::min<std::size_t>(limit,rows.size()-first);
         answer.lines.assign(rows.begin()+first,rows.begin()+end_row);
         answer.limited=end_row<rows.size();
-        answer.scope=rows.empty() ? "no confirmed argument fields" : "observed field accesses";
+        answer.scope=rows.empty() ? (go ? "no confirmed register fields" : "no confirmed argument fields") :
+                                   "observed field accesses";
         if (!code.field_scope.empty()) answer.scope=code.field_scope;
         if (code.field_limit) answer.scope+="; partial: callee budget";
-        if (!rows.empty()) answer.scope+=image.sysv_abi() ? "; SysV integer inputs" : "; Win64 inputs";
+        if (!go && !rows.empty()) answer.scope+=image.sysv_abi() ? "; SysV integer inputs" : "; Win64 inputs";
         answer.scope+=scope;
         return answer;
     }
@@ -2394,7 +2402,7 @@ NativeAnswer explain_function(const Image &image, std::uint32_t start, std::opti
     const auto fp_width=code.return_hint.floating_bits();
     const bool result_known=declared || code.return_hint.known();
     std::string pointer_return;
-    if (!fragment && (!result_known || width==64) && code.ops.size()==2 && code.partial.empty()) {
+    if (!go && !fragment && (!result_known || width==64) && code.ops.size()==2 && code.partial.empty()) {
         const auto &op = code.ops.begin()->second;
         const auto &[last, ret] = *code.ops.rbegin();
         if (start + op.ins.length == last && ret.ins.mnemonic == ZYDIS_MNEMONIC_RET &&
@@ -2429,7 +2437,7 @@ NativeAnswer explain_function(const Image &image, std::uint32_t start, std::opti
     auto &float_result = recent ? recent->float_result : local_float;
     auto &leaf = recent ? recent->leaf : local_leaf;
     auto &fields = recent ? recent->fields : local_fields;
-    if (!fragment && (!recent || !recent->checked_leaf)) {
+    if (!go && !fragment && (!recent || !recent->checked_leaf)) {
         // A known result selects the corresponding register class only.
         // For void functions a surviving scratch value is not a result.
         if (!no_result && !fp_width) {
@@ -2584,7 +2592,7 @@ NativeAnswer explain_function(const Image &image, std::uint32_t start, std::opti
         const bool complete=!code.fragment && !code.overlap && code.partial.empty() && code.ops.begin()->first==start;
         if (complete && types) bind_stack_inputs(image,*types,code);
         body.emplace(plan_body(image,code,start));
-        if (complete) compact_frame(image,code,*body);
+        if (complete && !go) compact_frame(image,code,*body);
     }
     if (mode==NativeMode::Explain && !body->alternatives_checked) {
         if (code.ops.begin()->first==start) {

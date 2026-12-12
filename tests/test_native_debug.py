@@ -250,6 +250,50 @@ def with_pe(sections):
     return data + names
 
 
+def returned_record(body="8b 40 04 85 c0 74 02 ff c0", issue=None):
+    # invoice(Order *bill) calls Line *add_tax(Order *order). The member
+    # read from the result and the forwarded Order access have distinct PCs.
+    caller = bytes.fromhex("48 83 ec 08 e8 17000000 " + body + " 48 83 c4 08 c3")
+    callee = bytes.fromhex("48 8b 46 08 c3" if issue == "abi" else "48 8b 47 08 c3")
+    abbrev = bytes([
+        1, 0x11, 1, 0, 0,
+        2, 0x24, 0, 0x0b, 11, 0x3e, 11, 0, 0,
+        3, 0x13, 1, 3, 8, 0x0b, 11, 0, 0,
+        4, 0x0d, 0, 3, 8, 0x49, 19, 0x38, 11, 0, 0,
+        5, 0x0f, 0, 0x49, 19, 0, 0,
+        6, 0x2e, 1, 3, 8, 0x49, 19, 0x11, 1, 0x12, 6, 0, 0,
+        7, 5, 0, 3, 8, 0x49, 19, 0, 0,
+        8, 0x34, 0, 3, 8, 0x49, 19, 2, 24, 0, 0, 0,
+    ])
+    info = bytearray(struct.pack("<IHIBB", 0, 4, 0, 8, 1))
+    scalar = len(info)
+    info += b"\x02\x04\x07"
+    line = len(info)
+    info += b"\x03Line\0\x08\x04fee\0" + u32(scalar) + b"\x04\0"
+    result = len(info)
+    info += b"\x05" + u32(line)
+    order = len(info)
+    info += b"\x03Order\0\x10\x04line\0" + u32(result) + b"\x08\0"
+    arg = len(info)
+    info += b"\x05" + u32(order)
+    info += b"\x06invoice\0" + u32(scalar) + struct.pack("<QI", 0x401000, len(caller))
+    info += b"\x07bill\0" + u32(arg)
+    if issue == "local":
+        info += b"\x08chosen\0" + u32(result) + b"\x01\x50"
+    info += b"\0\x06" + (b"add_fee\0" if issue == "name" else b"add_tax\0")
+    info += u32(scalar if issue == "scalar" else result) + struct.pack("<QI", 0x401020, len(callee))
+    info += b"\x07order\0" + u32(arg) + b"\0\0"
+    info[:4] = u32(len(info)-4)
+    data = with_elf({".debug_info": info, ".debug_abbrev": abbrev})
+    data[0x200:0x200+len(caller)] = caller
+    data[0x220:0x220+len(callee)] = callee
+    for at in (0x400, 0x500):
+        struct.pack_into("<Q", data, at+40, len(caller))
+        struct.pack_into("<Q", data, at+64, len(callee))
+    data[0x230:0x236] = bytes.fromhex("48 8b 07 c3 90 90")  # refund reads a different slot
+    return data
+
+
 def linked_call(issue=None, hint=None):
     # Two calls to billing::add_tax(unsigned). Only the declaration
     # behind an abstract origin carries the linkage name.
@@ -707,6 +751,33 @@ def check(exe, root):
         path.write_bytes(data)
         out = subprocess.check_output([exe, path, option, "--json", *extra], env=env, timeout=30)
         return json.loads(out)
+
+    record = returned_record()
+    for mode in ("explain", "decompile"):
+        for issue, operand in ((None, "rax->fee"), ("local", "chosen->fee")):
+            answer = query(returned_record(issue=issue), f"--{mode}=1000")
+            assert operand in str(answer["lines"]), answer
+    asm = query(record, "--function-asm=1000")
+    assert "fee" not in str(asm) and "rax" in str(asm), asm
+    rows = query(record, "--fields=1000")["lines"]
+    assert [(row["rva"], row["text"]) for row in rows] == [
+        (0x1009, "rax@1004->fee +0x4 read32"),
+        (0x1020, "bill->line +0x8 read64 via +0x1004")], rows
+    multiple = query(returned_record("8b 40 04 e8 1f000000"), "--fields=1000")
+    assert [r["text"] for r in multiple["lines"]] == [
+        "rax@1004->fee +0x4 read32", "bill->line +0x8 read64 via +0x1004",
+        "bill+0x0 read64 via +0x100c"], multiple
+    copy = query(returned_record("48 89 c1 31 c0 8b 41 04"), "--fields=1000")
+    assert "rax@1004->fee" in str(copy), copy
+    for issue in ("abi", "name", "scalar"):
+        invalid = returned_record(issue=issue)
+        assert "->fee" not in str(query(invalid, "--explain=1000")), issue
+        assert "rax@" not in str(query(invalid, "--fields=1000")), issue
+    for body in ("0f b7 40 04", "b0 01 8b 40 04", "89 c1 8b 41 04",
+                 "85 d2 74 03 48 89 d0 8b 40 04"):
+        invalid = returned_record(body)
+        assert "->fee" not in str(query(invalid, "--explain=1000")), body
+        assert "rax@" not in str(query(invalid, "--fields=1000")), body
 
     va = 0x401020
     for make, sections in ((with_elf, metadata(va)), (with_elf, metadata(va, True)),

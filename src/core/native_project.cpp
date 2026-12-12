@@ -85,6 +85,7 @@ std::unique_ptr<Project> Project::read(const std::filesystem::path &path,const I
 }
 
 std::unique_ptr<Project> Project::automatic(const Image &image,U32 entry,DebugTypes::ReturnHint *hint) {
+    if (image.go_code(entry)) return {};
     if (!image.debug) image.debug=std::make_unique<DebugTypes>(image);
     DebugTypes::Locals locals;
     auto info=image.debug->lookup(image,entry,hint,hint ? &locals : nullptr);

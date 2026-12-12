@@ -110,6 +110,7 @@ void update(State &s,const Image &image,std::uint32_t ip,const ZydisDecodedInstr
         s.compare={};
     if (ins.meta.category==ZYDIS_CATEGORY_CALL) {
         s.compare={};
+        if (image.go_code(ip)) { s.regs={}; return; }
         for (unsigned i=0;i<s.regs.size();++i)
             if (!nonvolatile_gpr(ZydisRegisterEncode(ZYDIS_REGCLASS_GPR64,i),image.sysv_abi())) s.regs[i]={};
     }

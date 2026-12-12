@@ -376,7 +376,7 @@ std::optional<ArrayWalk> inspect(const Image &image,const FunctionCode &code,It 
 // An exact import stub can establish an ABI boundary without owning an
 // unwind range. Reject interior calls and unrecognized transfers.
 unsigned preserved_call_registers(const Image &image,std::uint32_t ip,const FunctionOp &op,unsigned live,unsigned &probes) {
-    if (!live) return 0;
+    if (!live || image.go_code(ip) || (op.direct && image.go_code(*op.direct))) return 0;
     const bool sysv=image.sysv_abi();
     if (!op.direct || op.destination || op.ins.mnemonic!=ZYDIS_MNEMONIC_CALL ||
         op.ins.meta.branch_type!=ZYDIS_BRANCH_TYPE_NEAR || op.ins.operand_width!=64 ||
