@@ -115,21 +115,29 @@ std::unique_ptr<Project> Project::automatic(const Image &image,U32 entry) {
         // Debug metadata may describe the storage of a named union without
         // telling us which alternative is active. Preserve the access size.
         auto bits=width(v.type);
+        if (field.array_count && v.type=="char") bits=8;
+        if (field.array_count && v.type=="wchar_t") bits=16; // CodeView, Windows
         if (!bits && v.type.starts_with("bits")) {
             bits=number(View(v.type).substr(4)).value_or(0);
             if (bits%8 || bits>8u*1024*1024) return {};
         }
-        if (!identifier(field.record) || !member_path(v.name) || !bits || field.offset>UINT32_MAX-bits/8) return {};
+        if (!identifier(field.record) || !member_path(v.name) || !bits) return {};
+        // Keep an entire fixed array in one interval. Never allocate one
+        // layout node per element, even for multi-megabyte inline tables.
+        Variable member{v.type,v.name,bits,field.array_count};
+        if (field.array_count && (!field.record_bytes || member.storage() || !member.record().empty())) return {};
+        const auto end=field.offset+member.bytes();
+        if (end>UINT32_MAX) return {};
         if (field.record_bytes) {
             const auto [size,fresh]=result->record_sizes.try_emplace(field.record,field.record_bytes);
-            if ((!fresh && size->second!=field.record_bytes) || field.offset+bits/8>field.record_bytes) return {};
+            if ((!fresh && size->second!=field.record_bytes) || end>field.record_bytes) return {};
         }
         auto &fields=result->records[field.record];
         auto after=fields.lower_bound(field.offset);
-        if ((after!=fields.end() && after->first<field.offset+bits/8) ||
-            (after!=fields.begin() && std::prev(after)->first+std::prev(after)->second.bits/8>field.offset))
+        if ((after!=fields.end() && after->first<end) ||
+            (after!=fields.begin() && std::prev(after)->first+std::prev(after)->second.bytes()>field.offset))
             return {};
-        fields.emplace_hint(after,field.offset,Variable{v.type,v.name,bits});
+        fields.emplace_hint(after,field.offset,std::move(member));
     }
     for (auto &alias:info->aliases) {
         if (alias.begin>=alias.end || alias.argument>=item.parameters.size() ||
@@ -243,6 +251,12 @@ const Project::Variable *Project::member(View record,U32 offset,unsigned bits,un
     const auto end=ty->second.upper_bound(offset);
     if (end==ty->second.begin()) return nullptr;
     const auto field=std::prev(end);
+    if (field->second.array_count) {
+        const auto delta=offset-field->first;
+        if (bits!=field->second.bits || delta>=field->second.bytes() || delta%(bits/8)) return nullptr;
+        within=delta;
+        return &field->second;
+    }
     if (offset!=field->first || bits!=field->second.bits) {
         if (!field->second.storage() || bits%8 || bits>field->second.bits ||
             offset-field->first>(field->second.bits-bits)/8) return nullptr;
@@ -338,6 +352,13 @@ void Project::name_values(U32 entry,const FunctionCode &code,std::span<NativeLin
             }
         }
         while (!rest.empty()) {
+            if (rest.starts_with("&sym:") || rest.starts_with("&export:") || rest.starts_with("&name:")) {
+                auto end=rest.find(':')+1;
+                while (end<rest.size() && (word(rest[end]) || rest[end]=='.')) ++end;
+                out+=rest.substr(0,end);
+                rest.remove_prefix(end);
+                continue;
+            }
             if (!alpha(rest.front())) {
                 out+=rest.front();
                 rest.remove_prefix(1);

@@ -308,7 +308,8 @@ struct CallSite {
         : caller(prefix),ip(call),reaches_entry(from_entry),frame_entry(from_entry || known_frame) {}
 };
 CallEffect call_effect(const Decoder &,const Image &,std::uint32_t,const ZydisDecodedInstruction &,ZydisRegister,
-                       unsigned result_bytes=0,CallSite *site=nullptr,CallWalk *walk=nullptr,unsigned depth=0);
+                       unsigned result_bytes=0,CallSite *site=nullptr,CallWalk *walk=nullptr,unsigned depth=0,
+                       bool check_save=false);
 bool fixed_data_write(const Image &,std::uint32_t,const Instruction &,const ZydisDecodedOperand &);
 
 bool fixed_memory_update(ZydisMnemonic m) {
@@ -646,7 +647,8 @@ bool local_frame_write(const Instruction &op,const ZydisDecodedOperand &v,std::i
 }
 
 CallEffect call_effect(const Decoder &decoder,const Image &image,std::uint32_t ip,const ZydisDecodedInstruction &call,
-                       ZydisRegister root,unsigned result_bytes,CallSite *site,CallWalk *walk,unsigned depth) {
+                       ZydisRegister root,unsigned result_bytes,CallSite *site,CallWalk *walk,unsigned depth,
+                       bool check_save) {
     if (site) {
         site->returned=false; site->tail_count=0; site->ret=0;
         site->low_sp=0;
@@ -659,7 +661,7 @@ CallEffect call_effect(const Decoder &decoder,const Image &image,std::uint32_t i
     if ((site || root==ZYDIS_REGISTER_NONE) && (call.meta.branch_type!=ZYDIS_BRANCH_TYPE_NEAR || call.operand_width!=64))
         return CallEffect::Unproved;
     auto body=direct_body(image,ip,call);
-    if (!body) return fallback;
+    if (!body) return check_save ? CallEffect::Unproved : fallback;
     CallWalk first;
     if (!walk && site && result_bytes && (root==ZYDIS_REGISTER_RAX || root==ZYDIS_REGISTER_XMM0)) walk=&first;
     auto enter=[&](std::uint32_t start,unsigned level) {
@@ -676,7 +678,7 @@ CallEffect call_effect(const Decoder &decoder,const Image &image,std::uint32_t i
     unsigned first_write=48,last_write=0;
     unsigned defined_bytes=0,changed_bytes=0;
     std::int64_t sp=0;
-    bool check_frame=false;
+    bool check_frame=false,needs_save=check_save;
     for (unsigned off=0, n=0;off<body->size && n<path.size();++n) {
         if (walk) {
             if (!walk->remaining) return fallback;
@@ -684,7 +686,19 @@ CallEffect call_effect(const Decoder &decoder,const Image &image,std::uint32_t i
         }
         Instruction op;
         path[n]=body->start+off;
-        if (!decoder.read(image,path[n],op) || op.ins.length>body->size-off || opaque(op.ins)) return fallback;
+        if (!decoder.read(image,path[n],op) || op.ins.length>body->size-off || opaque(op.ins))
+            return check_save ? CallEffect::Unproved : fallback;
+        // Before a branch or nested call can fall back to the ABI, reject
+        // any write observed before a full-width save, including aliases.
+        if (needs_save) {
+            for (unsigned i=0;i<op.ins.operand_count;++i)
+                if (writes(op.op[i],root)) return CallEffect::Unproved;
+            const bool push=op.ins.mnemonic==ZYDIS_MNEMONIC_PUSH;
+            if (push || (op.ins.mnemonic==ZYDIS_MNEMONIC_MOV && frame_slot(op.op[0],op.ins.address_width))) {
+                const auto &src=op.op[push ? 0 : 1];
+                if (src.type==ZYDIS_OPERAND_TYPE_REGISTER && src.reg.value==root) needs_save=false;
+            }
+        }
         if (site && site->route) {
             auto &route=*site->route;
             if (off+op.ins.length>route.owner.size()) return fallback;
@@ -1634,9 +1648,11 @@ NativeLine BranchFlags::describe(const Image &image,const Writer &writer) const 
     return line;
 }
 
-bool direct_call_preserves(const Image &image,std::uint32_t ip,const ZydisDecodedInstruction &call,ZydisRegister reg) {
+bool direct_call_preserves(const Image &image,std::uint32_t ip,const ZydisDecodedInstruction &call,ZydisRegister reg,
+                           bool allow_abi) {
     static const Decoder decoder;
-    return call_effect(decoder,image,ip,call,reg)==CallEffect::Preserved;
+    const auto effect=call_effect(decoder,image,ip,call,reg,0,nullptr,nullptr,0,allow_abi);
+    return effect==CallEffect::Preserved || (allow_abi && effect==CallEffect::Convention);
 }
 
 LoopEffect loop_register_effect(const Image &image,std::span<const std::uint32_t> path,std::string_view reg) {

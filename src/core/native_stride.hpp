@@ -20,5 +20,8 @@ struct ArrayWalk {
 std::vector<ArrayWalk> array_walks(const Image &image,const FunctionCode &code);
 // Bits relative to RAX for GPRs unchanged along every returning edge of
 // a single-entry loop. Unknown transfers discard the whole mask.
-unsigned invariant_registers(const FunctionCode &code,std::uint32_t head,unsigned back_edges);
+// Pass only registers that still hold an input. Across ordinary calls the
+// result is restricted to nonvolatile registers under the image's ABI.
+unsigned invariant_registers(const Image &image,const FunctionCode &code,std::uint32_t head,
+                             unsigned back_edges,unsigned candidates);
 } // namespace dfa::native

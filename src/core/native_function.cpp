@@ -24,7 +24,7 @@ bool terminal(const FunctionOp &op) {
 }
 
 void discover(const Image &image, std::uint32_t start, std::optional<std::uint32_t> end, bool operands,
-              FunctionCode &code, bool recover_switches = true) {
+              FunctionCode &code, bool recover_switches = true, unsigned budget=4096) {
     code.bound = end;
     code.inferred = !end.has_value();
     const auto region = image.at(start, true);
@@ -38,9 +38,15 @@ void discover(const Image &image, std::uint32_t start, std::optional<std::uint32
     const auto &decoder = intel_decoder();
     NoReturnCalls exit_calls(image);
     std::vector<std::uint32_t> pending{start};
-    auto issue = [&](const char *reason) {
-        if (code.partial.empty())
+    code.final_breakpoint=false;
+    auto issue = [&](const char *reason,bool final_breakpoint=false) {
+        if (code.partial.empty()) {
             code.partial = reason;
+            code.final_breakpoint=final_breakpoint;
+        } else if (code.final_breakpoint && !final_breakpoint) {
+            code.final_breakpoint=false;
+            if (code.partial!=reason) code.partial.append(", ").append(reason);
+        }
     };
     using Iterator=decltype(code.ops)::iterator;
     std::vector<Iterator> deferred;
@@ -74,10 +80,10 @@ void discover(const Image &image, std::uint32_t start, std::optional<std::uint32
                     break;
                 }
             }
-            if (code.ops.size() >= 4096) {
+            if (code.ops.size() >= budget) {
                 if (!code.partial.empty())
                     code.partial += ", ";
-                code.partial += "4096-instruction budget";
+                code.partial += std::to_string(budget)+"-instruction budget";
                 code.resume_rva = ip;
                 return;
             }
@@ -118,7 +124,8 @@ void discover(const Image &image, std::uint32_t start, std::optional<std::uint32
             }
             if (cat == ZYDIS_CATEGORY_INTERRUPT) {
                 op.no_return=windows_fastfail(op.ins,image.pe.subsystem);
-                if (!op.no_return) issue("interrupt transfer");
+                if (!op.no_return)
+                    issue("interrupt transfer",op.ins.mnemonic==ZYDIS_MNEMONIC_INT3 && end && after==*end);
             }
             if (cat==ZYDIS_CATEGORY_CALL)
                 op.no_return=exit_calls.stops(ip,op.direct);
@@ -221,7 +228,7 @@ std::string location(const Image &image, std::uint32_t ip, const FunctionOp &op,
         if (!ZYAN_SUCCESS(ZydisCalcAbsoluteAddress(&op.ins, &v, image.pe.image_base + ip, &va)))
             return {};
         const auto rva = image.from_va(va);
-        expr = rva ? "image+0x" + hex_rva(*rva) : "0x" + hex_rva(va);
+        expr = rva ? image.data_operand(*rva) : "0x" + hex_rva(va);
     } else {
         if (!base_value.empty())
             expr = base_value;
@@ -771,7 +778,8 @@ std::string predicate(const Image &image, decltype(FunctionCode::ops)::const_ite
     }
     if (op.ops[1].type == ZYDIS_OPERAND_TYPE_IMMEDIATE && op.ops[1].imm.is_signed && op.ops[1].imm.value.s < 0)
         right = "u" + std::to_string(op.ops[0].size) + "(" + right + ")";
-    return comparison_condition(op.ins.mnemonic, branch, op.ops[0].size, std::move(left), std::move(right)).value();
+    const auto immediate=rhs.type==ZYDIS_OPERAND_TYPE_IMMEDIATE ? std::optional{rhs.imm.value.u} : std::nullopt;
+    return comparison_condition(op.ins.mnemonic, branch, op.ops[0].size, std::move(left), std::move(right),immediate).value();
 }
 
 // Return the number of instructions skipped by this forward branch only if
@@ -780,7 +788,7 @@ unsigned guarded_span(const FunctionCode &code, OpIterator branch) {
     const auto &op = branch->second;
     auto expected = branch->first + op.ins.length;
     const auto end = *op.direct;
-    if (!code.partial.empty() || end <= expected || !op.destination)
+    if (!code.local_branches_known() || end <= expected || !op.destination)
         return 0;
     unsigned count = 0;
     for (auto it = std::next(branch); it != code.ops.end() && it->first == expected && expected < end; ++it) {
@@ -805,7 +813,8 @@ void join_previous(const FunctionCode &code, OpIterator cmp, OpIterator branch) 
         return;
     op.comparisons += previous.comparisons;
     previous.folded = true;
-    --op.destination->incoming;
+    // Keep the physical edge count immutable. A later fields query checks
+    // the original loop predecessors, even after a cached body was rendered.
 }
 
 void shape_branches(FunctionCode &code) {
@@ -833,7 +842,7 @@ void shape_branches(FunctionCode &code) {
             const bool fp = scalar_compare_width(m) && float_branch(op.ins.mnemonic) && !cmp.ins.avx.has_sae;
             const bool integer_cmp = (m == ZYDIS_MNEMONIC_CMP || m == ZYDIS_MNEMONIC_TEST) &&
                 integer_operand(cmp.ops[0]) && integer_operand(cmp.ops[1]) &&
-                comparison_supported(m, op.ins.mnemonic) && comparison_supported(m, opposite(op.ins.mnemonic));
+                comparison_supported(cmp,op.ins.mnemonic) && comparison_supported(cmp,opposite(op.ins.mnemonic));
             if (prev + cmp.ins.length == ip && (fp || integer_cmp) && cmp.ins.cpu_flags && !(cmp.ins.attributes & special_prefix)) {
                 const auto &f = *cmp.ins.cpu_flags;
                 if (!(op.live_flags_after & written_flags(f))) {
@@ -848,7 +857,7 @@ void shape_branches(FunctionCode &code) {
                         } else {
                             op.destination->guard_end = true;
                         }
-                        if (op.destination->incoming == 1)
+                        if (op.destination->incoming == op.comparisons)
                             op.destination->hide_label = true;
                     }
                 }
@@ -1279,7 +1288,7 @@ bool consumes_comparison(const FunctionOp &cmp,const FunctionOp &select) {
     const auto category=select.ins.meta.category;
     if (category!=ZYDIS_CATEGORY_SETCC && (category!=ZYDIS_CATEGORY_CMOV ||
         select.ops[1].type!=ZYDIS_OPERAND_TYPE_REGISTER)) return false;
-    return comparison_supported(cmp.ins.mnemonic,branch_for_select(select.ins.mnemonic));
+    return comparison_supported(cmp,branch_for_select(select.ins.mnemonic));
 }
 
 unsigned anchor_cost(std::uint32_t ip) {
@@ -1438,6 +1447,7 @@ FunctionBody plan_body(const Image &image,FunctionCode &code,std::optional<std::
         if (!terminal(op) && gap && !(next==code.ops.end() && continuation==after))
             literal(it->first, "/* falls through to +0x" + hex_rva(after) + " */");
     }
+    structure_alternatives(image,code,body);
     index_compact_rows(code, body);
     if (!meaningful && body.compact_rows.empty())
         body.prefer_assembly = true;
@@ -1462,7 +1472,7 @@ std::string render_condition(const Image &image, const FunctionCode &code, const
                 if ((m==ZYDIS_MNEMONIC_CMP || m==ZYDIS_MNEMONIC_TEST) &&
                     writer.ops[0].type==ZYDIS_OPERAND_TYPE_REGISTER &&
                     (writer.ops[1].type==ZYDIS_OPERAND_TYPE_REGISTER || writer.ops[1].type==ZYDIS_OPERAND_TYPE_IMMEDIATE) &&
-                    comparison_supported(m,j))
+                    comparison_supported(writer,j))
                     condition=predicate(image,prior,j,compact);
                 else if (result_sets_zero_sign(writer.ins,writer.ops)) {
                     const auto name=reg(writer.ops[0].reg.value);
@@ -1809,6 +1819,90 @@ std::string format_flow_instruction(const Image &image, std::uint32_t rva, unsig
     return instruction_text(decoder.formatter, image, rva, op);
 }
 
+namespace {
+// Walk at most one direct hop, and only for queries that would otherwise
+// have no field evidence. A callee row stays anchored to the actual access.
+// The transfer site is separate, so it cannot be mistaken for a local load.
+void forwarded_fields(const Image &image,const Project &types,FunctionCode &parent) {
+    auto &out=*parent.observations;
+    auto calls=std::move(parent.field_calls);
+    parent.field_calls.clear();
+    std::sort(calls.begin(),calls.end(),[](const auto &a,const auto &b){return a.ip<b.ip;});
+    unsigned budget=1024;
+    struct Group { std::size_t first; std::uint32_t site,target; unsigned sites; };
+    std::vector<Group> groups;
+    std::pmr::unsynchronized_pool_resource storage;
+    for (const auto &call:calls) {
+        if (!budget) { parent.field_limit=true; break; }
+        if (image.at(call.target,true).empty() || parent.ops.contains(call.target) ||
+            (parent.bound && call.target>=call.caller && call.target<*parent.bound)) continue;
+        auto next=parent.ops.lower_bound(call.target);
+        if (next!=parent.ops.begin()) {
+            const auto &[ip,op]=*std::prev(next);
+            if (std::uint64_t(ip)+op.ins.length>call.target) continue;
+        }
+        std::optional<std::uint32_t> end;
+        if (auto range=image.function_range(call.target)) {
+            if (range->first!=call.target || range->second<=call.target) continue;
+            end=range->second;
+        } else if (parent.ops.at(call.ip).ins.meta.branch_type==ZYDIS_BRANCH_TYPE_SHORT) {
+            // A short jump over padding may still be inside the caller.
+            const auto &entries=image.executable_exports();
+            if (!std::binary_search(entries.begin(),entries.end(),call.target)) continue;
+        }
+        FunctionCode code(&storage);
+        discover(image,call.target,end,true,code,false,std::min(budget,384u));
+        budget-=static_cast<unsigned>(code.ops.size());
+        if (code.ops.empty() || code.overlap || !code.partial.empty()) {
+            if (code.resume_rva) parent.field_limit=true;
+            continue;
+        }
+        link_targets(code);
+        types.bind(image,call.target,code,&call);
+        auto &rows=*code.observations;
+        if (rows.empty()) continue;
+        groups.push_back({out.size(),call.ip,call.target,call.sites});
+        out.insert(out.end(),std::make_move_iterator(rows.begin()),std::make_move_iterator(rows.end()));
+    }
+    if (groups.empty()) return;
+    parent.field_scope="possible callee accesses";
+    if (groups.size()==1) {
+        const auto &g=groups.front();
+        auto name=image.display_name(g.target);
+        if (name.empty()) name="+0x"+hex_rva(g.target);
+        parent.field_scope+=" via "+name+" at +0x"+hex_rva(g.site);
+        if (g.sites>1) parent.field_scope+=" x"+std::to_string(g.sites);
+    } else {
+        // Repeated calls often touch exactly the same header fields. Preserve
+        // the first access and transfer, and count distinct contributing sites.
+        struct Sites { std::uint32_t first=0,last=0,count=0; };
+        std::vector<Sites> sites(out.size());
+        {
+            std::map<std::string_view,std::size_t> seen;
+            std::size_t group=0;
+            for (std::size_t i=0;i<out.size();++i) {
+                if (group+1<groups.size() && groups[group+1].first==i) ++group;
+                const auto site=groups[group].site;
+                auto [it,fresh]=seen.try_emplace(out[i].text,i);
+                auto &item=sites[it->second];
+                if (fresh) item.first=site;
+                if (fresh || item.last!=site) item.count+=groups[group].sites;
+                item.last=site;
+            }
+        }
+        std::size_t n=0;
+        for (std::size_t i=0;i<out.size();++i) if (sites[i].count) {
+            auto &row=out[i];
+            row.text+=" via +0x"+hex_rva(sites[i].first);
+            if (sites[i].count>1) row.text+=" x"+std::to_string(sites[i].count);
+            if (n!=i) out[n]=std::move(row);
+            ++n;
+        }
+        out.resize(n);
+    }
+}
+} // namespace
+
 NativeAnswer explain_function(const Image &image, std::uint32_t start, std::optional<std::uint32_t> end,
                               NativeMode mode, std::uint32_t limit, std::uint32_t skip, RecentFunction *recent, bool fragment,
                               bool *large,bool overview) {
@@ -1879,6 +1973,10 @@ NativeAnswer explain_function(const Image &image, std::uint32_t start, std::opti
     }
     if (mode==NativeMode::Fields) {
         if (!code.observations) Project{}.bind(image,start,code);
+        if (!code.field_calls.empty()) {
+            if (types) forwarded_fields(image,*types,code);
+            else forwarded_fields(image,Project{},code);
+        }
         const auto &rows=*code.observations;
         NativeAnswer answer;
         const auto first=std::min<std::size_t>(rows.size(),skip);
@@ -1886,6 +1984,8 @@ NativeAnswer explain_function(const Image &image, std::uint32_t start, std::opti
         answer.lines.assign(rows.begin()+first,rows.begin()+end_row);
         answer.limited=end_row<rows.size();
         answer.scope=rows.empty() ? "no confirmed argument fields" : "observed field accesses";
+        if (!code.field_scope.empty()) answer.scope=code.field_scope;
+        if (code.field_limit) answer.scope+="; partial: callee budget";
         if (!rows.empty()) answer.scope+=image.sysv_abi() ? "; SysV integer inputs" : "; Win64 inputs";
         answer.scope+=scope;
         return answer;
@@ -1903,7 +2003,7 @@ NativeAnswer explain_function(const Image &image, std::uint32_t start, std::opti
             const auto address = std::int64_t(last) + op.ops[1].mem.disp.value;
             if (address >= 0 && address < image.pe.image_size) {
                 const auto rva = static_cast<std::uint32_t>(address);
-                pointer_return = "image+0x" + hex_rva(rva);
+                pointer_return = image.data_operand(rva);
                 const auto preview = image.literal(rva);
                 // A printable byte prefix does not establish the pointed-to type.
                 if (!preview.empty()) pointer_return += " /* bytes " + preview + " */";

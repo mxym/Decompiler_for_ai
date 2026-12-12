@@ -29,6 +29,17 @@ def check(exe, root):
         assert len(replies) == len(commands), replies
         return [[(r["rva"], r["text"]) for r in answer["lines"]] for answer in replies]
 
+    # A fused short-circuit predicate has two physical edges to the same
+    # join. Rendering it must not change the loop's invariant pointer.
+    joined = loop(body="45 85 c0 74 07 45 85 c9 74 02", step="ff c0", tail="8b 41 18 c3")
+    path.write_bytes(program([joined])[0])
+    first, = session(["fields entry"])
+    assert first == [(0x1010, "arg1+0x18 read32")], first
+    for mode in ("explain", "decompile"):
+        body, after, raw, again = session([mode+" entry", "fields entry", "asm @1 1", "fields entry"])
+        assert " && " in body[0][1] and first == after == again, (body, after)
+        assert raw[0][0] == 0x1010 and "mov eax" in raw[0][1], raw
+
     # A running total calls pending(), which in turn calls subtotal(). The
     # loop's volatile R8 and R9 remain live only if both callees preserve them.
     ledger = bytes.fromhex(
@@ -134,6 +145,47 @@ def check(exe, root):
     assert rows[2] == [(starts[2], "arg1+0x10 read128")], rows
     assert rows[3] == [(starts[3], "arg1+0x18 read32")], rows
     assert not any(rows[4:]), rows
+
+    # Two helpers receive the same Win64 input via RSI on every iteration.
+    prefix, tail = "56 48 83 ec 20 48 89 ce", "48 83 c4 20 5e c3"
+    forward = loop(prefix, "48 89 f1 e8 20000000 48 89 f1", "e8 28000000", "85 c0", tail)
+    data, (entry, first, second) = program([forward, bytes.fromhex("8b 41 10 c3"), bytes.fromhex("8b 41 20 c3")])
+    path.write_bytes(data)
+    assert session(["fields entry"]) == [[(first, f"arg1+0x10 read32 via +0x{entry+11:x}"),
+                                          (second, f"arg1+0x20 read32 via +0x{entry+19:x}")]]
+
+    # A branch in the helper must not hide an unprotected write. Check
+    # the direction and width of a save, and hidden writes from MOVSB.
+    caller = loop(prefix, "8b 46 18", "e8 10000000", "85 c0", tail)
+    helpers = [
+        "56 be 04000000 85 c0 75 02 31 c0 5e c3",            # push/pop RSI
+        "48 89 74 24 08 31 f6 85 c0 75 02 31 c0 48 8b 74 24 08 c3",
+        "be 04000000 31 c0 c3",                               # ESI
+        "40 b6 04 85 c0 75 02 31 c0 c3",                     # SIL
+        "48 8b 74 24 08 85 c0 75 02 31 c0 c3",               # load, not a save
+        "89 74 24 08 31 f6 85 c0 75 02 31 c0 c3",            # only a 32-bit save
+        "f3 a4 31 c0 c3",
+    ]
+    bodies = [fn for helper in helpers for fn in (caller, bytes.fromhex(helper))]
+    for transfer in ("ff d0", "e8 11000000", "e8 10000000 40 b6 01"):
+        # Indirect call, direct call to an interior instruction, local SIL update.
+        bodies.extend((loop(prefix, "8b 46 18", transfer, "85 c0", tail), bytes.fromhex("90 31 c0 c3")))
+    data, starts = program(bodies)
+    path.write_bytes(data)
+    rows = session([f"fields {ip:x}" for ip in starts[::2]])
+    assert rows[:2] == [[(ip+8, "arg1+0x18 read32")] for ip in starts[:4:2]] and not any(rows[2:]), rows
+
+    # SysV preserves RBX, but RSI is volatile even across this tiny call.
+    for start, read, finish, expected in (("53 48 89 fb", "8b 43 18", "5b c3", [(0x1004, "arg1+0x18 read32")]),
+                                          ("56 48 89 fe", "8b 46 18", "5e c3", [])):
+        data = elf(0)
+        struct.pack_into("<Q", data, 24, 0)
+        caller = loop(start, read, "e8 14000000", "85 c0", finish)
+        data[0x200:0x200+len(caller)] = caller
+        for table in (0x400, 0x500):
+            struct.pack_into("<Q", data, table+24+16, len(caller))
+        path.write_bytes(data)
+        assert session(["fields 1000"]) == [expected]
 
     # The same instruction visits quantity on one iteration and state on
     # the next. A byte step alone cannot justify naming every read quantity.

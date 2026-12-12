@@ -1,5 +1,6 @@
 #include "native_decode.hpp"
 #include "native_image.hpp"
+#include "native_function.hpp"
 #include "native_xmm.hpp"
 #include <array>
 #include <cstring>
@@ -410,6 +411,27 @@ std::span<const std::pair<std::uint32_t,std::uint32_t>> Image::export_aliases(st
     auto end=it;
     while (end!=names_by_rva.end() && end->first==target) ++end;
     return std::span(it,end);
+}
+
+std::string Image::data_operand(std::uint32_t target) const {
+    // An address embedded in an expression must round-trip in a query. Keep
+    // symbol spelling separate from generated locals and arithmetic operators.
+    const auto raw=[&]{return "image+0x"+hex_rva(target);};
+    if (project) if (auto name=project->label(target);!name.empty()) {
+        if (name.starts_with("name:")) name.remove_prefix(5);
+        return "&name:"+std::string(name);
+    }
+    std::string_view name;
+    if (symbols) name=symbols->load(*this).label(target);
+    else {
+        const auto aliases=export_aliases(target);
+        if (aliases.size()!=1) return raw();
+        name=identifier(at(aliases.front().second));
+    }
+    if (name.empty() || name.size()>64 ||
+        name.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_.")!=name.npos ||
+        export_rva(name)!=target) return raw();
+    return (symbols ? "&sym:" : "&export:")+std::string(name);
 }
 
 std::string Image::export_label(std::uint32_t target) const {

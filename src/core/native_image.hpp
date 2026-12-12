@@ -80,6 +80,7 @@ struct Image {
     mutable std::vector<std::pair<std::uint32_t,std::uint32_t>> names_by_rva;
     std::span<const std::pair<std::uint32_t,std::uint32_t>> export_aliases(std::uint32_t rva) const;
     std::string export_label(std::uint32_t rva) const;
+    std::string data_operand(std::uint32_t rva) const;
     std::string display_name(std::uint32_t rva) const {
         if (project) if (auto name=project->label(rva);!name.empty()) return std::string(name);
         return export_label(rva);

@@ -147,6 +147,47 @@ def check(exe, root):
         _,address=pe(callee,caller)
         assert "v0 = " not in body(address),(callee,caller,body(address))
 
+    # Empty wrappers can forward their input in another register. Validate
+    # both the adjusted field and the instruction that actually dereferenced
+    # it. Local fields above always take precedence over this one-hop view.
+    labels.write_text("1000 load\n1010 i32 read(Invoice* bill)\nInvoice+20 i32 paid\n")
+    for transfer in ("e9 e7ffffff","e8 e7ffffff c3"):
+        _,at=pe("8b 42 04 c3","48 8d 51 10 "+transfer)
+        answer=query("--fields=read",project)
+        assert answer["lines"]==[{"rva":0x1000,"text":"bill->paid +0x14 read32"}],answer
+        assert "possible callee accesses via load at +0x1014" in answer["scope"],answer
+        assert fields(at)==["arg1+0x14 read32"]
+        answers=list(map(json.loads,subprocess.check_output([exe,path,"--session",project],
+                    input=b"explain read\nfields read\nasm @1 1\nfields read\n",env=env).splitlines()))
+        assert answers[1]==answers[3] and answers[2]["lines"][0]["rva"]==0x1000,answers
+    _,at=pe("8b 42 04 c3","48 89 ca b2 01 e9 e6ffffff")
+    assert not fields(at)
+    _,mid,at=pe("8b 41 04 c3","e9 ebffffff","e9 ebffffff")
+    assert fields(mid)==["arg1+0x4 read32"] and not fields(at)
+    _,at=pe("8b 41 04 c3","48 83 c1 08 eb ea")
+    assert fields(at)==["arg1+0xc read32"],fields(at)
+    _,at=pe("90 8b 41 04 c3","48 83 c1 08 eb eb")
+    assert not fields(at)
+    _,at=pe("8b 41 04 c3","85 d2 74 05 e9 e7ffffff 48 89 d1 e9 dfffffff")
+    # Both rows refer to the same callee instruction but to different
+    # caller objects. Only identical accesses may share the first site.
+    assert fields(at)==["arg1+0x4 read32 via +0x1014","arg2+0x4 read32 via +0x101c"],fields(at)
+    _,_,at=pe("8b 41 04 c3","8b 51 04 c3","85 d2 75 05 e9 d7ffffff e9 e2ffffff")
+    assert fields(at)==["arg1+0x4 read32 via +0x1024 x2"],fields(at)
+    _,at=pe("8b 41 04 c3","ff d2 c3")
+    assert not fields(at)
+    # The second routine inspects a new object from a factory. Calling it
+    # from the third does not make that object a field of the wrapper input.
+    pe("c3","e8 ebffffff 8b 40 04 c3","e9 ebffffff")
+    labels.write_text("1000 Item* factory()\n1010 u32 inspect()\n1020 u32 wrap(Item* item)\nItem+4 u32 value\n")
+    assert any("->value" in s for s in fields(0x1010,project))
+    assert not fields(0x1020,project)
+    # No unbounded secondary discovery and no silent partial result.
+    _,at=pe("90 "*400+"8b 41 04 c3","e9 5bfeffff")
+    assert at==0x11a0
+    answer=query("--fields=11a0")
+    assert not answer["lines"] and "callee budget" in answer["scope"],answer
+
     # A table base formed with a RIP-relative LEA, followed by a masked
     # index derived from a field. No static substitution of the table data.
     data=image()
@@ -158,6 +199,23 @@ def check(exe, root):
     struct.pack_into("<i",data,0x203,0x7fffffff)
     path.write_bytes(data)
     assert "return mem8[" not in body()
+
+    # A real data symbol is directly queryable. Its spelling cannot be
+    # rewritten as a formal parameter in a generated expression.
+    data=elf()
+    data[0x200:0x208]=bytes.fromhex("0f b6 05 f90f0000 c3")
+    path.write_bytes(data)
+    assert body()=="return mem8[&sym:currency]",body()
+    name=data.find(b"currency\0")
+    assert name>0
+    data[name:name+5]=b"arg1\0"
+    path.write_bytes(data)
+    labels.write_text("1000 u32 check(Item* item)\n")
+    assert "mem8[&sym:arg1]" in str(query("--explain=check",project))
+    data[name:name+5]=b"x+y1\0"
+    path.write_bytes(data)
+    assert "image+0x2000" in str(query("--decompile=entry")["lines"])
+    assert "x+y1" not in body()
 
     for data,offset,rva in ((elf(),0x220,0x1020),(macho(),0x320,0x320)):
         data[offset:offset+4]=bytes.fromhex("8b 47 08 c3")

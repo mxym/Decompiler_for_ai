@@ -298,7 +298,7 @@ struct Modules {
 
 enum Leaf : unsigned {
     Modifier=0x1001,Pointer=0x1002,ProcedureType=0x1008,Arguments=0x1201,FieldList=0x1203,BitField=0x1205,
-    BaseClass=0x1400,Index=0x1404,VFuncTab=0x1409,Class=0x1504,Structure=0x1505,Union=0x1506,Alias=0x150a,
+    BaseClass=0x1400,Index=0x1404,VFuncTab=0x1409,Array=0x1503,Class=0x1504,Structure=0x1505,Union=0x1506,Alias=0x150a,
     Member=0x150d,StaticMember=0x150e,Method=0x150f,NestedType=0x1510,OneMethod=0x1511,NestedTypeEx=0x1512
 };
 U32 numeric(Bytes bytes,std::size_t &p) {
@@ -442,6 +442,7 @@ struct Type {
     unsigned size=0;
     U32 record=0,embedded=0;
     unsigned bit_count=0,bit_position=0;
+    U32 array_count=0;
 };
 Type primitive(U32 id) {
     switch (id) {
@@ -458,14 +459,25 @@ Type primitive(U32 id) {
     default: return {};
     }
 }
+enum class Use { Result,Parameter,Field };
 // A pointer to a procedure names one ordinary integer-register slot.
 // Its pointee's parameters and calling convention do not describe this call.
-Type resolve(const Types &types,U32 id,bool parameter=false) {
+Type resolve(const Types &types,U32 id,Use use=Use::Result) {
     unsigned pointers=0;
+    U32 array_bytes=0;
     bool reference=false;
     for (unsigned depth=0;depth<24;++depth) {
         if (id<0x1000) {
             if (reference) return {};
+            if (array_bytes) {
+                auto element=primitive(id);
+                if (id==0x70) element={"char",1};
+                if (id==0x71) element={"wchar_t",2};
+                if (!element.size || array_bytes%element.size) return {};
+                element.array_count=array_bytes/element.size;
+                element.size=array_bytes;
+                return element;
+            }
             if ((id&0xf00)==0x600) { // simple 64-bit pointer type
                 if (++pointers>8) return {};
                 id&=255;
@@ -482,12 +494,24 @@ Type resolve(const Types &types,U32 id,bool parameter=false) {
         const auto kind=word(rec,2);
         if (kind==Modifier || kind==Alias) {
             id=dword(rec,4); // qualifiers do not change layout
+        } else if (array_bytes) {
+            return {}; // no pointers, arrays of records, or nested dimensions
+        } else if (kind==Array && use==Use::Field && !pointers) {
+            // LF_ARRAY stores a byte extent. Only a primitive element with
+            // an integral index type can turn it into an exact count.
+            const auto index=primitive(dword(rec,8));
+            if (!index.size || index.name=="bool") return {};
+            std::size_t pos=12;
+            array_bytes=numeric(rec,pos);
+            if (!array_bytes) return {};
+            string_at(rec,pos);
+            id=dword(rec,4);
         } else if (kind==Pointer) {
             const auto attrs=dword(rec,8);
             if (reference || ((attrs>>13)&63)!=8) return {};
             // A direct lvalue reference to a class/struct is one Win64
             // address argument. Do not apply it to fields or results.
-            if ((attrs&255)==0x2c && parameter && !pointers) reference=true;
+            if ((attrs&255)==0x2c && use==Use::Parameter && !pointers) reference=true;
             else if ((attrs&255)!=0x0c || ++pointers>8) return {};
             id=dword(rec,4);
         } else if (pointers && kind==ProcedureType && rec.size()>=16) {
@@ -541,7 +565,7 @@ struct Layout {
                 }
                 auto name_pos=p+8;
                 if (kind==Member) {
-                    const auto field_type=resolve(types,dword(rec,p+4));
+                    const auto field_type=resolve(types,dword(rec,p+4),Use::Field);
                     const auto offset=numeric(rec,name_pos);
                     const auto field=string_at(rec,name_pos);
                     auto bytes=field_type.size;
@@ -624,7 +648,8 @@ struct Reader {
         const auto &layout=layouts.get(types,request.id);
         for (const auto &field:layout.fields) {
             if (function.members.size()>=1024) break;
-            function.members.push_back({layout.name,field.offset,{field.type.name,field.name},layout.size});
+            function.members.push_back({layout.name,field.offset,{field.type.name,field.name},layout.size,
+                                        field.type.array_count});
             include(field.type,request.depth+1);
         }
     }
@@ -644,7 +669,7 @@ struct Reader {
         function.result={result.name,proc.name};
         include(result,0);
         for (unsigned i=0;i<count;++i) {
-            auto type=resolve(types,ids[i],true);
+            auto type=resolve(types,ids[i],Use::Parameter);
             check(type.size!=0);
             function.parameters.push_back({type.name,names[i]});
             include(type,0);

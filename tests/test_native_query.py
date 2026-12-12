@@ -298,7 +298,7 @@ def main():
         wrapping=function("add-or-default","89 c8 83 c0 01 0f 44 c2 c3")
         assert "return (u32(arg1 + 1) ?: u32(arg2));" in wrapping,wrapping
         carry=function("add-carry","89 c8 83 c0 01 0f 42 c2 c3")
-        assert "return " not in carry and "cmovb " in carry,carry
+        assert "return (u32(arg1 + 1) < u32(arg1) ? u32(arg2) : u32(arg1 + 1));" in carry,carry
         masked=function("test-mask","8d 04 11 85 c8 ba 17 00 00 00 0f 44 c2 c3")
         assert " ? " in masked and " ?: " not in masked,masked
         partial_test=function("low-test","48 8d 04 11 85 c0 ba 17 00 00 00 48 0f 44 c2 c3")
@@ -333,7 +333,7 @@ def main():
         dropped = function("preserve-read", "8b 01 31 c0 c3")
         assert "mem32[rcx]" in dropped and "return 0" not in dropped, dropped
         doubled = function("single-read", "8b 01 01 c0 c3")
-        assert doubled.count("mem32[") == 1 and "eax += eax" in doubled, doubled
+        assert doubled.count("mem32[") == 1 and "v1 = mem32[arg1];\nreturn u32(v1 + v1);" in doubled,doubled
         store = function("store", "89 11 c3")
         assert "mem32[arg1] = u32(arg2);" in store, store
         assert query("--function-asm=entry")["lines"] == [

@@ -11,7 +11,15 @@ struct Image;
 class DebugTypes {
 public:
     struct Variable { std::string type,name; };
-    struct Member { std::string record; std::uint32_t offset; Variable field; std::uint32_t record_bytes=0; };
+    struct Member {
+        std::string record;
+        std::uint32_t offset;
+        Variable field;
+        std::uint32_t record_bytes=0;
+        // Nonzero for a contiguous fixed array. The field's type then
+        // describes one element, and offset addresses its first element.
+        std::uint32_t array_count=0;
+    };
     // A local and a zero-based parameter occupy the same physical register
     // throughout [begin,end). Only a fully covered instruction can use it.
     struct Alias {

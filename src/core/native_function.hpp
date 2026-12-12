@@ -49,6 +49,16 @@ struct FunctionOp {
     bool no_return : 1 = false;
 };
 
+struct FieldCall {
+    struct Input {
+        unsigned argument=0;
+        std::int32_t offset=0;
+        bool operator==(const Input &) const =default;
+    };
+    std::uint32_t caller,ip,target;
+    std::array<Input,6> inputs{};
+    unsigned sites=1;
+};
 struct FunctionCode {
     explicit FunctionCode(std::pmr::memory_resource *storage) : ops(storage) {}
     std::pmr::map<std::uint32_t, FunctionOp> ops;
@@ -58,6 +68,9 @@ struct FunctionCode {
     std::map<std::tuple<unsigned,std::uint32_t,unsigned>,std::string> field_casts;
     std::unique_ptr<Project> automatic_types;
     std::optional<std::vector<NativeLine>> observations;
+    std::vector<FieldCall> field_calls;
+    std::string field_scope;
+    bool field_limit=false;
     bool types_checked = false;
     std::map<std::uint32_t, SwitchTable> switches;
     TransferNotes transfers;
@@ -68,17 +81,25 @@ struct FunctionCode {
     bool fragment = false;
     bool has_targets = false, back_edge = false;
     bool overlap = false;
+    bool final_breakpoint = false;
+    // INT3 at the recorded end leaves interrupt handling unknown. It
+    // cannot add a normal predecessor to the earlier local guard spans.
+    bool local_branches_known() const {
+        return partial.empty() || (final_breakpoint && !overlap && !fragment && !resume_rva &&
+                                   switches.empty() && jumps.empty());
+    }
 };
 
 std::string hex_rva(std::uint64_t value);
 std::string format_flow_instruction(const Image &image, std::uint32_t rva, unsigned length,
                                     std::optional<std::uint32_t> direct);
-bool comparison_supported(ZydisMnemonic operation, ZydisMnemonic branch);
+bool comparison_supported(const FunctionOp &op,ZydisMnemonic branch);
 ZydisMnemonic branch_for_select(ZydisMnemonic mnemonic);
 std::optional<std::string> register_extremum(ZydisMnemonic branch,unsigned bits,std::string left,std::string right,
                                              const std::string &yes,const std::string &no);
 std::optional<std::string> comparison_condition(ZydisMnemonic operation, ZydisMnemonic branch, unsigned bits,
-                                                std::string left, std::string right);
+                                                std::string left, std::string right,
+                                                std::optional<std::uint64_t> immediate={});
 std::optional<std::string> leaf_return(const FunctionCode &code, std::uint32_t entry, bool sysv,
                                        std::vector<NativeLine> &fields,const Image *image=nullptr,
                                        unsigned declared_width=0);

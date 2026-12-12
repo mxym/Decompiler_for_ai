@@ -7,6 +7,7 @@
 namespace dfa::native {
 struct Image;
 struct FunctionCode;
+struct FieldCall;
 
 // User declarations influence presentation only. The loader, function roots,
 // xref index, boundary checks and no-return decisions use the original image.
@@ -19,7 +20,7 @@ public:
     std::string_view label(std::uint32_t rva) const;
     std::string_view comment(std::uint32_t rva) const;
     void annotate(NativeAnswer &answer,std::optional<std::uint32_t> subject) const;
-    void bind(const Image &image,std::uint32_t entry,FunctionCode &code) const;
+    void bind(const Image &image,std::uint32_t entry,FunctionCode &code,const FieldCall *via=nullptr) const;
     void name_values(std::uint32_t entry,const FunctionCode &code,std::span<NativeLine> fields,std::string *leaf) const;
     bool typed(std::uint32_t entry) const;
     unsigned return_width(std::uint32_t entry) const {
@@ -30,9 +31,17 @@ private:
     struct Variable {
         std::string type, name;
         unsigned bits=0;
+        std::uint32_t array_count=0;
+        std::uint64_t bytes() const {
+            return std::uint64_t(array_count ? array_count : 1u)*(bits/8);
+        }
+        std::string subscript(unsigned within) const {
+            return "["+std::to_string(within/(bits/8))+"]";
+        }
         bool reference() const {return type.ends_with('&');}
         bool storage() const {return !type.ends_with('*') && type.starts_with("bits");}
         std::string access(std::string text,unsigned read_bits,unsigned within) const {
+            if (array_count) return text+subscript(within);
             if (!storage()) return text;
             if (read_bits==bits && !within) return type+"("+text+")";
             return "mem"+std::to_string(read_bits)+"[&"+text+

@@ -5,6 +5,9 @@ import subprocess
 
 
 def check_explain_cases(exe, directory, program):
+    third = "48 b8 abaaaaaaaaaaaaaa 48 f7 e1 "
+    seventh = "48 b8 9324499224499224 48 f7 e1 "
+    hundredth = "48 b8 c3f5285c8fc2f528 "
     samples = {
         "update": "53 55 56 57 8b 01 83 c0 07 89 02 5f 5e 5d 5b c3",
         "alias": "8b 01 01 c0 89 02 c3",
@@ -35,6 +38,8 @@ def check_explain_cases(exe, directory, program):
         "load_call": "44 8b 41 08 45 85 c0 74 02 ff d2 c3",
         "load_alt": "75 04 44 8b 41 08 45 85 c0 74 03 89 51 04 c3",
         "load_result": "8b 41 08 85 c0 74 03 89 51 04 c3",
+        "lower_signed": "81 fa 60 79 fe ff 7c 03 89 51 04 c3",
+        "lower_unsigned": "83 fa fd 72 03 89 51 04 c3",
         "unknown_exit": "89 02 01 d0 ff e1",
         "unused_flags": "89 02 85 c9 83 39 01 c3",
         "zero_extend": "89 02 89 d2 c3",
@@ -165,6 +170,36 @@ def check_explain_cases(exe, directory, program):
         "paired_cdq": "89 c8 99 c3",
         "cmov_mask": "89 c8 83 e0 08 0f 45 c2 c3",
         "cmov_byte": "89 d0 84 c9 0f 44 c1 c3",
+        "guard_cmov": "31 c0 48 85 c9 74 09 8b 41 10 85 d2 0f 45 41 0c c3",
+        "guard_repeat": "48 85 c9 75 03 31 c0 c3 8b 01 01 c0 c3",
+        "guard_dropped": "31 c0 48 85 c9 74 05 8b 41 04 31 c0 c3",
+        "cmp_sign": "31 c0 80 79 04 00 0f 98 c0 c3",
+        "cmp_overflow": "31 c0 80 79 04 01 0f 98 c0 c3",
+        "sign_and": "39 d1 0f 9c c0 41 c1 e8 1f 44 21 c0 c3",
+        "two_bits": "39 d1 0f 9c c0 41 c1 e8 1e 44 21 c0 c3",
+        "partial_or": "39 d1 0f 9c c0 41 c1 e8 1f 44 09 c0 c3",
+        "credit": "31 c0 39 d1 0f 92 c0 41 83 f8 01 83 d8 ff c3",
+        "add_overflow": "31 c0 01 d1 0f 92 c0 c3",
+        "carry_adc": "89 c8 39 d1 83 d0 02 c3",
+        "carry_regs": "89 c8 39 d1 44 11 c0 c3",
+        "nested_reads": "31 c0 48 85 c9 74 12 44 8b 41 08 44 39 01 76 09 8b 41 10 85 d2 41 0f 45 c0 c3",
+        "backward_return": "31 c0 48 85 c9 75 01 c3 8b 01 85 c0 74 f9 8b 41 04 c3",
+        "read_cycle": "31 c0 48 85 c9 74 06 8b 01 85 c0 74 fa c3",
+        "div3_64": third+"48 89 d0 48 d1 e8 c3",
+        "div7_64": seventh+"48 29 d1 48 d1 e9 48 8d 04 0a 48 c1 e8 02 c3",
+        "div100_64": hundredth+"48 c1 e9 02 48 f7 e1 48 89 d0 48 c1 e8 02 c3",
+        "mod3_64": third+"48 89 d0 48 83 e2 fe 48 d1 e8 48 01 c2 48 89 c8 48 29 d0 c3",
+        "mod7_64": seventh+("48 89 c8 48 29 d0 48 d1 e8 48 01 d0 48 c1 e8 02 "
+                           "48 8d 14 c5 00000000 48 29 c2 48 89 c8 48 29 d0 c3"),
+        "off_by_one": "48 b8 acaaaaaaaaaaaaaa 48 f7 e1 48 89 d0 48 d1 e8 c3",
+        "other_input": third+"48 89 d0 48 83 e2 fe 48 d1 e8 48 01 c2 4c 89 c0 48 29 d0 c3",
+        "missing_shift": hundredth+"48 f7 e1 48 89 d0 48 c1 e8 02 c3",
+        "biased_average": seventh+"48 29 d1 48 d1 e9 48 8d 44 0a 01 48 c1 e8 02 c3",
+        "mul_low_used": third+"48 01 d0 48 d1 e8 c3",
+        "scaled_sum": "48 8d 04 49 48 89 c2 48 c1 e2 05 48 8d 44 10 32 c3",
+        "scaled_cut": "48 8d 04 49 89 c2 48 c1 e2 05 48 8d 44 10 32 c3",
+        "product_sign": "48 63 c1 48 69 c8 67 66 66 66 48 89 ca 48 c1 ea 3f 48 c1 f9 22 01 d1 89 c8 c3",
+        "product_top2": "48 63 c1 48 69 c8 67 66 66 66 48 89 ca 48 c1 ea 3e 48 c1 f9 22 01 d1 89 c8 c3",
     }
     bodies = {name: bytes.fromhex(text) for name, text in samples.items()}
     # Reach a modeled interrupt and span three rich-decoding windows.
@@ -210,6 +245,8 @@ def check_explain_cases(exe, directory, program):
         assert "r8d = mem32[rcx+8]" in text[name],(name,text[name])
     for name in ("load_implicit","load_high","load_result"):
         assert " = mem32[" in text[name],(name,text[name])
+    assert "i32(edx) >= -0x186a0" in text["lower_signed"],text["lower_signed"]
+    assert "u32(edx) >= 0xfffffffd" in text["lower_unsigned"],text["lower_unsigned"]
     assert "test32" not in text["unused_flags"] and "mem32[rcx]" in text["unused_flags"]
     assert "rdx = u32(edx);" in text["zero_extend"]
     assert "2 NOPs, 4 bytes" in text["padding"] and "2 NOPs, 2 bytes" in text["padding"]
@@ -275,7 +312,37 @@ def check_explain_cases(exe, directory, program):
                                   "return (u32(arg2) != 0 ? v2 : v1);")
     assert text["branch_reads"] == ("v1 = mem32[arg1];\nreturn (v1 != 0 && mem32[arg1 + 4] != 0 "
                                     "? mem32[arg1 + 8] & 1 : 0);")
-    assert "return " not in text["branch_unconditional"] and text["branch_unconditional"].count("[rcx+4]") == 1
+    # The field load must be after the outer guard but before the inner
+    # condition. Both CMOV source loads must also stay inside the guard.
+    assert text["branch_unconditional"] == ("if (u32(arg2) == 0) return 0;\nv1 = mem32[arg1 + 4];\n"
+                                             "return (u32(arg3) == 0 ? v1 : 0);")
+    assert text["guard_cmov"] == "if (arg1 == 0) return 0;\n"+text["cmov_reads"]
+    assert text["guard_repeat"] == "if (arg1 == 0) return 0;\nv1 = mem32[arg1];\nreturn u32(v1 + v1);"
+    assert text["guard_dropped"].count("[rcx+4]")==1 and "return " not in text["guard_dropped"]
+    assert "return (i8(mem8[arg1 + 4]) < 0);" in text["cmp_sign"]
+    assert "return " not in text["cmp_overflow"] and "sets al" in text["cmp_overflow"]
+    assert "return i32(arg1) < i32(arg2) && i32(arg3) < 0;" in text["sign_and"]
+    assert all("return " not in text[k] for k in ("two_bits","partial_or"))
+    assert "return u32((u32(arg1) < u32(arg2)) + (u32(arg3) >= 1));" in text["credit"]
+    assert "return (u32(arg1 + arg2) < u32(arg1));" in text["add_overflow"]
+    assert "return u32(arg1 + 2 + (u32(arg1) < u32(arg2)));" in text["carry_adc"]
+    assert "return u32(arg1 + arg3 + (u32(arg1) < u32(arg2)));" in text["carry_regs"]
+    assert text["nested_reads"] == ("if (arg1 == 0) return 0;\nv1 = mem32[arg1 + 8];\nv2 = mem32[arg1];\n"
+                                    "if (v2 <= v1) return 0;\nv3 = mem32[arg1 + 16];\n"
+                                    "return (u32(arg2) != 0 ? v1 : v3);")
+    assert "return (arg1 != 0 && mem32[arg1] != 0 ? mem32[arg1 + 4] : 0);" in text["backward_return"]
+    assert "while (" in text["read_cycle"] and "return " not in text["read_cycle"]
+    for d in (3, 7, 100):
+        assert f"return u64(arg1) / {d};" in text[f"div{d}_64"]
+    for d in (3, 7):
+        assert f"return u64(arg1) % {d};" in text[f"mod{d}_64"]
+    # At 2**64-2 the near reciprocal rounds one integer above floor(x/3).
+    for name in ("off_by_one", "other_input", "missing_shift", "biased_average", "mul_low_used"):
+        assert "umulwide(" in text[name] and "return " not in text[name], text[name]
+    assert "return u64(arg1 * 99 + 50);" in text["scaled_sum"]
+    assert "u32(arg1 * 3)" in text["scaled_cut"] and " * 99" not in text["scaled_cut"]
+    assert "return u32(i32(arg1) / 10);" in text["product_sign"]
+    assert " / 10" not in text["product_top2"] and " >> 62" in text["product_top2"]
     assert ("arg1 != 0 && mem64[arg1 + 16] != 0 && mem64[arg1 + 8] != 0 "
             "? mem32[arg1 + 24] : 0") in text["checked_three"]
     assert "return arg1 == 0 || (mem8[arg1 + 8] & 3) != 0;" in text["checked_true"]

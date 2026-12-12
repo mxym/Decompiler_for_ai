@@ -1,6 +1,7 @@
 #include "native_function.hpp"
 #include "native_call.hpp"
 #include "native_decode.hpp"
+#include "native_quotient.hpp"
 #include "native_xmm.hpp"
 #include "native_xref_decode.hpp"
 #include <array>
@@ -25,7 +26,7 @@ std::uint64_t upper_product(std::uint64_t a,std::uint64_t b) {
 // Keep the ordinary expression until every step of a reciprocal division
 // is proved. In particular the signed high half still needs a correction.
 struct Division {
-    enum Step { SignExtended, SignMask, UnsignedProduct, SignedProduct, SignedHigh } step;
+    enum Step { SignExtended, SignMask, SignBit, UnsignedProduct, SignedProduct, SignedHigh, PreShift, ScaledInput } step;
     unsigned shift;
     std::string dividend;
     std::uint64_t maximum=0, multiplier=0;
@@ -92,7 +93,7 @@ Value narrow(Value v, unsigned bits) {
     if (v.width > bits) {
         if (v.maximum<=width_mask(bits)) {
             v.width=bits;
-            v.division.reset();
+            if (bits!=32 || !v.division || v.division->step!=Division::SignBit) v.division.reset();
             return v;
         }
         if (v.choice) return choice(bits,std::move(v.choice->condition),v.choice->yes,v.choice->no);
@@ -146,6 +147,8 @@ struct Comparison {
     // SUB and NEG produce CMP's ordering flags. JS/JNS inspect the
     // truncated result instead, since signed subtraction can overflow.
     std::optional<Value> difference;
+    // For ADD, left is the truncated sum and right is one original addend.
+    bool sum=false;
 };
 
 // A balanced frame with no stack references is bookkeeping. Check the
@@ -206,6 +209,8 @@ struct State {
     std::vector<NativeLine> reads;
     std::size_t bound_reads=0; // reads that dominate both arms of a branch
     std::size_t eager_reads=0; // CMOV's source is read even when not selected
+    std::array<std::uint32_t,6> backward{};
+    unsigned backward_count=0;
     const FunctionOp *restore=nullptr;
     const CallFrame *call=nullptr;
     const Image *image=nullptr;
@@ -302,9 +307,13 @@ std::optional<std::string> condition(const Comparison &c, ZydisMnemonic branch,b
                                      bool inverse=false) {
     if (c.difference && (branch==ZYDIS_MNEMONIC_JS || branch==ZYDIS_MNEMONIC_JNS))
         return condition({*c.difference,{},true,true},branch,raw_operands,inverse);
+    if (c.sum && (branch==ZYDIS_MNEMONIC_JB || branch==ZYDIS_MNEMONIC_JNB))
+        return condition({c.left,c.right,false},branch,raw_operands,inverse);
     if (c.result_flags && branch!=ZYDIS_MNEMONIC_JZ && branch!=ZYDIS_MNEMONIC_JNZ &&
         branch!=ZYDIS_MNEMONIC_JS && branch!=ZYDIS_MNEMONIC_JNS) return {};
-    auto rel = relation(c.test, branch);
+    // SF alone gives the sign of a subtraction, not signed ordering when
+    // overflow is possible. Subtracting the literal zero cannot overflow.
+    auto rel = relation(c.test || (c.right.literal && !c.right.maximum), branch);
     if (!rel.op)
         return {};
     auto left = c.left.text, right = c.right.text;
@@ -321,10 +330,14 @@ std::optional<std::string> condition(const Comparison &c, ZydisMnemonic branch,b
     if (rel.signed_operands) {
         left = masked ? cast(c.left.width,low_term(c.left,c.left.width,BitAnd)+" & "+
                                            low_term(c.right,c.left.width,BitAnd),true) : signed_term(c.left);
+        if (!masked && (c.test || (c.right.literal && !c.right.maximum)) &&
+            c.left.division && c.left.division->step==Division::SignExtended)
+            left=c.left.division->dividend;
         if (!c.test) {
             const auto mask=width_mask(c.left.width);
             const auto n=c.right.maximum;
-            if (c.right.literal && n<=mask/2 && n<1000) right=std::to_string(n);
+            if (raw_operands && c.right.literal) right=n<=mask/2 ? number(n) : "-"+number(mask-n+1);
+            else if (c.right.literal && n<=mask/2 && n<1000) right=std::to_string(n);
             else if (c.right.literal && n>mask/2 && mask-n<999) right="-"+std::to_string(mask-n+1);
             else right=signed_term(c.right);
         }
@@ -337,7 +350,10 @@ std::optional<std::string> condition(const Comparison &c, ZydisMnemonic branch,b
             }
         };
         typed(left,c.left);
-        if (!c.test) typed(right,c.right);
+        if (!c.test) {
+            if (raw_operands && c.right.literal) right=number(c.right.maximum);
+            else typed(right,c.right);
+        }
     }
     return left + (inverse ? rel.inverse : rel.op) + right;
 }
@@ -447,6 +463,13 @@ ZydisMnemonic branch_for_select(ZydisMnemonic m) {
 }
 
 namespace {
+// Track exact multiples at one machine width. Equality is between value
+// expressions (including individual load IDs), never between register names.
+Division scaled_input(const Value &v,unsigned width,std::uint64_t factor) {
+    if (v.division && v.division->step==Division::ScaledInput && v.division->shift==width)
+        return {Division::ScaledInput,width,v.division->dividend,0,(factor*v.division->multiplier)&width_mask(width)};
+    return {Division::ScaledInput,width,low_term(v,width,Product),0,factor};
+}
 std::optional<Value> address(const State &s, const FunctionOp &op, bool load = false, unsigned operand_index = 1,
                              std::uint32_t ip=0) {
     const auto &mem = op.ops[operand_index].mem;
@@ -456,10 +479,15 @@ std::optional<Value> address(const State &s, const FunctionOp &op, bool load = f
     if (mem.base==ZYDIS_REGISTER_RIP && s.image && width==64 && mem.index==ZYDIS_REGISTER_NONE) {
         const auto target=xref::static_address(*s.image,ip,op.ins,op.ops[operand_index]);
         if (!target || s.image->at(*target).size()<(load ? op.ops[operand_index].size/8u : 1u)) return {};
-        return Value{"image+0x"+hex_rva(*target),64};
+        auto base=s.image->data_operand(*target);
+        if (load || base.starts_with('&')) return Value{std::move(base),64};
+        // Give image + offset its real precedence when an address feeds
+        // multiplication, subtraction or a shift, not only a subscript.
+        return Value{"("+base+")",64,std::move(base),64,Sum,UINT64_MAX,true};
     }
     std::string expr;
     std::uint64_t maximum=0;
+    std::optional<Division> scaled;
     const bool shared=mem.base!=ZYDIS_REGISTER_NONE && mem.base==mem.index;
     if (mem.base != ZYDIS_REGISTER_NONE) {
         const auto base = load && s.sysv && mem.base==ZYDIS_REGISTER_RSP ? Value{"rsp",64} : read_reg(s, mem.base);
@@ -472,6 +500,8 @@ std::optional<Value> address(const State &s, const FunctionOp &op, bool load = f
             expr=load && mem.index==ZYDIS_REGISTER_NONE && !mem.disp.value ? base->text : low_term(*base,width,Sum);
             maximum=base->maximum;
         }
+        if (!load && width>=32 && mem.index!=ZYDIS_REGISTER_NONE)
+            scaled=scaled_input(*base,width,shared ? 1+mem.scale : 1);
     }
     if (!shared && mem.index != ZYDIS_REGISTER_NONE) {
         const auto idx = read_reg(s, mem.index);
@@ -483,6 +513,15 @@ std::optional<Value> address(const State &s, const FunctionOp &op, bool load = f
         if (mem.scale > 1)
             expr += " * " + std::to_string(mem.scale);
         maximum=upper_sum(maximum,upper_product(idx->maximum,mem.scale));
+        if (scaled) {
+            auto other=scaled_input(*idx,width,mem.scale);
+            if (other.dividend!=scaled->dividend) scaled.reset();
+            else scaled->multiplier=(scaled->multiplier+other.multiplier)&width_mask(width);
+        }
+    }
+    if (scaled && scaled->multiplier>1 && scaled->multiplier<=INT32_MAX) {
+        auto compact=scaled->dividend+" * "+std::to_string(scaled->multiplier);
+        if (compact.size()<expr.size()) expr=std::move(compact);
     }
     const auto d = mem.disp.value;
     if (d && !expr.empty()) {
@@ -496,7 +535,9 @@ std::optional<Value> address(const State &s, const FunctionOp &op, bool load = f
     if (load && width == 64)
         return Value{expr, width};
     maximum=d<0 ? UINT64_MAX : upper_sum(maximum,static_cast<std::uint64_t>(d));
-    return modular(width,std::move(expr),shared && !d ? Product : Sum,maximum);
+    auto result=modular(width,std::move(expr),shared && !d ? Product : Sum,maximum);
+    if (!d && scaled) result.division=std::move(scaled);
+    return result;
 }
 
 // Both factors must fit half a register so the product is exact.
@@ -581,6 +622,28 @@ std::optional<Value> read_value(State &s,const FunctionOp &op,unsigned index,uns
     return Value{std::move(token),v.size};
 }
 
+// Materialize only the prefix belonging to this guard. Reads inherited
+// from its parent keep their identities until that parent is emitted.
+bool bind_prefix(const State &s,std::size_t first,std::size_t count,std::vector<NativeLine> &rows) {
+    if (first==count) return true;
+    rows.insert(rows.begin(),count-first,NativeLine{});
+    for (auto i=first;i<count;++i)
+        rows[i-first]={s.reads[i].rva,"v"+std::to_string(i+1)+" = "+s.reads[i].text};
+    for (auto i=first;i<count;++i) {
+        const auto key=read_marker(i);
+        const auto name="v"+std::to_string(i+1);
+        bool used=false;
+        for (auto j=i-first+1;j<rows.size();++j) {
+            auto &text=rows[j].text;
+            for (auto p=text.find(key);p!=text.npos;p=text.find(key,p+name.size())) {
+                text.replace(p,key.size(),name);
+                used=true;
+            }
+        }
+        if (!used) return false;
+    }
+    return true;
+}
 std::optional<std::string> finish_reads(State &s,std::string result,std::uint32_t ip,
                                         std::vector<NativeLine> *fields) {
     auto count=s.reads.size();
@@ -599,28 +662,15 @@ std::optional<std::string> finish_reads(State &s,std::string result,std::uint32_
         result.replace(pos,key.size(),s.reads[--count].text);
         if (result.size()>400) return {};
     }
-    if (!count || (!fields && count==s.bound_reads)) return result;
-    if (!fields || (s.reads.size()==1 && !prefix)) return {};
+    if (count==s.bound_reads) return result;
+    if (!fields) return {};
 
     // A shared pointer, a reordered operand or a read dominating a branch
     // needs an explicit, addressable local. Never discard an unused read.
     std::vector<NativeLine> rows;
-    for (std::size_t i=0;i<count;++i) {
-        const auto key=read_marker(i);
-        const auto name="v"+std::to_string(i+1);
-        bool used=false;
-        auto replace=[&](std::string &text) {
-            for (auto p=text.find(key);p!=text.npos;p=text.find(key,p+name.size())) {
-                text.replace(p,key.size(),name);
-                used=true;
-            }
-        };
-        replace(result);
-        for (auto j=i+1;j<count;++j) replace(s.reads[j].text);
-        if (!used) return {};
-        rows.push_back({s.reads[i].rva,name+" = "+s.reads[i].text});
-    }
     rows.push_back({count<s.reads.size() ? s.reads[count].rva : ip,"return "+result});
+    if (!bind_prefix(s,s.bound_reads,count,rows)) return {};
+    result=rows.back().text.substr(7);
     *fields=std::move(rows);
     return result;
 }
@@ -628,7 +678,7 @@ std::optional<std::string> finish_reads(State &s,std::string result,std::uint32_
 Value sign_extend(const Value &v,unsigned width) {
     auto input=signed_term(v);
     Value result{cast(width,input),width};
-    if (width==64 && v.width==32)
+    if (width>=32 && width>v.width)
         result.division=Division{Division::SignExtended,0,std::move(input)};
     return result;
 }
@@ -646,25 +696,41 @@ std::optional<Value> compute(const FunctionOp &op, State &s,std::uint32_t ip=0) 
             return sign_extend(*v,width);
         return narrow(*v, width);
     }
-    // CMP/SUB/NEG establish unsigned borrow. SBB r,r produces exactly
-    // -CF, even when the prior value of r is unknown. A saved sign or
-    // zero flag alone cannot establish this mask.
+    // CMP/SUB/NEG establish unsigned borrow. ADD carries when its truncated
+    // sum is below one original addend. SBB r,r produces exactly -CF, even
+    // when the prior value of r is unknown.
     if ((m==ZYDIS_MNEMONIC_SBB || m==ZYDIS_MNEMONIC_ADC) && width>=32 && s.cmp &&
-        !s.cmp->test && !s.cmp->result_flags) {
-        auto carry=condition(*s.cmp,ZYDIS_MNEMONIC_JB);
+        (!s.cmp->test || s.cmp->sum)) {
+        auto previous=std::move(*s.cmp);
         s.cmp.reset();
+        auto carry=condition(previous,ZYDIS_MNEMONIC_JB);
         if (!carry) return {};
         const bool subtract=m==ZYDIS_MNEMONIC_SBB;
         if (subtract && op.ops[1].type==ZYDIS_OPERAND_TYPE_REGISTER && op.ops[0].reg.value==op.ops[1].reg.value)
             return choice(width,std::move(*carry),width_mask(width),0);
-        if (op.ops[1].type!=ZYDIS_OPERAND_TYPE_IMMEDIATE || op.ops[1].imm.value.u) return {};
         const auto a=operand(s,op.ops[0],width);
         if (!a) return {};
+        if (op.ops[1].type==ZYDIS_OPERAND_TYPE_REGISTER) {
+            const auto b=operand(s,op.ops[1],width);
+            if (!b) return {};
+            const auto sign=subtract ? " - " : " + ";
+            return modular(width,low_term(*a,width,Sum)+sign+low_term(*b,width,Sum+unsigned(subtract))+
+                           sign+"("+*carry+")",Sum);
+        }
+        if (op.ops[1].type!=ZYDIS_OPERAND_TYPE_IMMEDIATE) return {};
+        const auto imm=op.ops[1].imm.value.u&width_mask(width);
         if (a->literal) {
-            const auto n=a->maximum;
+            const auto n=subtract ? a->maximum-imm : a->maximum+imm;
             return choice(width,std::move(*carry),subtract ? n-1 : n+1,n);
         }
-        return modular(width,low_term(*a,width,Sum)+(subtract ? " - (" : " + (")+*carry+")",Sum);
+        // SBB a,-1 adds one precisely on the no-borrow arm. ADC a,-1
+        // subtracts one on that arm. Both wrap at the destination width.
+        const bool complement=imm==width_mask(width);
+        auto lhs=low_term(*a,width,Sum);
+        if (imm && !complement) lhs+=(subtract ? " - " : " + ")+number(imm);
+        if (complement) carry=condition(previous,ZYDIS_MNEMONIC_JNB);
+        if (!carry) return {};
+        return modular(width,lhs+(subtract!=complement ? " - (" : " + (")+*carry+")",Sum);
     }
     // A write to flags invalidates the saved comparison for subsequent Jcc.
     if (m != ZYDIS_MNEMONIC_NOT)
@@ -738,6 +804,12 @@ std::optional<Value> compute(const FunctionOp &op, State &s,std::uint32_t ip=0) 
     Precedence precedence;
     switch (m) {
     case ZYDIS_MNEMONIC_ADD:
+        if (width==32 && a->division && b->division && a->division->dividend==b->division->dividend) {
+            const auto &x=*a->division,&y=*b->division;
+            const auto &high=x.step==Division::SignBit ? y : x;
+            if ((x.step==Division::SignBit || y.step==Division::SignBit) && high.step==Division::SignedHigh)
+                if (auto value=quotient(high,width,high.shift)) return value;
+        }
         symbol = " + "; precedence=Sum;
         break;
     case ZYDIS_MNEMONIC_SUB:
@@ -772,6 +844,14 @@ std::optional<Value> compute(const FunctionOp &op, State &s,std::uint32_t ip=0) 
         const unsigned mask=width==64 ? 63 : 31;
         const bool fixed=count.type==ZYDIS_OPERAND_TYPE_IMMEDIATE;
         const unsigned shift=fixed ? count.imm.value.u & mask : 0;
+        if (m==ZYDIS_MNEMONIC_SHR && width>=32 && shift==width-1u) {
+            auto result=predicate_value(signed_term(*a)+" < 0",width,64,Predicate::Comparison);
+            // A signed 32-bit input times a positive signed 32-bit scale
+            // fits in 64 bits, so the product has the input's sign.
+            if (width==64 && a->division && a->division->step==Division::SignedProduct)
+                result.division=Division{Division::SignBit,0,a->division->dividend};
+            return result;
+        }
         if (m==ZYDIS_MNEMONIC_SHR && shift && a->division && a->division->step==Division::UnsignedProduct) {
             if (auto value=quotient(*a->division,width,shift)) return value;
         }
@@ -779,6 +859,8 @@ std::optional<Value> compute(const FunctionOp &op, State &s,std::uint32_t ip=0) 
             "("+b->text+" & "+std::to_string(mask)+")";
         auto expr=source+(m==ZYDIS_MNEMONIC_SHL ? " << " : " >> ")+amount;
         auto result=m==ZYDIS_MNEMONIC_SHR ? Value{"("+expr+")",width} : modular(width,std::move(expr),Shift);
+        if (m==ZYDIS_MNEMONIC_SHL && width>=32 && shift)
+            result.division=scaled_input(*a,width,UINT64_C(1)<<shift);
         if (m==ZYDIS_MNEMONIC_SAR && width==32 && shift==31)
             result.division=Division{Division::SignMask,0,source};
         // SHR and SAR by 32 have identical low halves. A larger shift
@@ -788,7 +870,8 @@ std::optional<Value> compute(const FunctionOp &op, State &s,std::uint32_t ip=0) 
             result.division=std::move(a->division);
             result.division->step=Division::SignedHigh;
             result.division->shift=shift;
-        }
+        } else if (width==64 && m==ZYDIS_MNEMONIC_SHR && shift)
+            result.division=Division{Division::PreShift,shift,a->text};
         return result;
     }
     default:
@@ -802,6 +885,84 @@ std::optional<Value> compute(const FunctionOp &op, State &s,std::uint32_t ip=0) 
     if (m==ZYDIS_MNEMONIC_IMUL && width>=32)
         result.division=a->literal ? wide_product(*b,*a,width) : wide_product(*a,*b,width);
     return result;
+}
+
+// The high half of a product is not an ordinary wrapping multiplication.
+// Follow only register arithmetic ending in a near return. Unknown uses of
+// the low half, flags, loads, or a partial register force the normal view.
+bool division_tail(const FunctionCode &code,const FunctionOp &mul,State &s,std::uint32_t &ip,unsigned &fuel) {
+    using Term=Reciprocal::Term;
+    if (s.call || s.narrow_result || mul.ins.operand_count_visible!=1 ||
+        mul.ops[0].type!=ZYDIS_OPERAND_TYPE_REGISTER || mul.ops[0].size!=64) return false;
+    auto a=read_reg(s,ZYDIS_REGISTER_RAX),b=read_reg(s,mul.ops[0].reg.value);
+    if (!a || !b || a->literal==b->literal) return false;
+    if (a->literal) std::swap(a,b);
+    const auto *preshr=a->division && a->division->step==Division::PreShift ? &*a->division : nullptr;
+    const auto &input=preshr ? preshr->dividend : a->text;
+    const Reciprocal proof{b->maximum,preshr ? preshr->shift : 0u};
+    std::array<Term,9> regs{};
+    // Use value identity, including distinct markers for repeated reads
+    // of the same address. MUL overwrites both RAX and RDX.
+    for (unsigned i=1;i<regs.size();++i) {
+        const auto &v=s.regs[i];
+        if (i!=2 && v.available==64 && !v.text.empty() && narrow(v,64).text==input)
+            regs[i]={Term::Input};
+    }
+    regs[2]={Term::High};
+    auto reg=[&](ZydisRegister r) {
+        const auto id=slot(r);
+        return id && ZydisRegisterGetWidth(ZYDIS_MACHINE_MODE_LONG_64,r)==64 ? regs[*id] : Term{};
+    };
+    auto next=ip+mul.ins.length;
+    auto it=code.ops.find(ip);
+    for (unsigned steps=0;steps<16 && fuel && ++it!=code.ops.end();++steps) {
+        const auto &[at,op]=*it;
+        const auto &ins=op.ins;
+        const auto m=ins.mnemonic;
+        if (next!=at || (ins.attributes&(ZYDIS_ATTRIB_HAS_LOCK | ZYDIS_ATTRIB_HAS_BND | ZYDIS_ATTRIB_HAS_NOTRACK)))
+            return false;
+        next=at+ins.length;
+        if (m==ZYDIS_MNEMONIC_RET) {
+            const auto result=proof.resolve(regs[0]);
+            const bool remainder=result.kind==Term::Remainder;
+            if (!remainder && (result.kind!=Term::Multiple || result.factor!=1)) return false;
+            auto expr=(input.starts_with("u64(") ? input : cast(64,input))+
+                (remainder ? " % " : " / ")+number(result.divisor);
+            s.regs[0]={std::move(expr),64};
+            s.regs[2]={};
+            s.cmp.reset();
+            ip=at; // the evaluator still verifies RET and binds all reads
+            return true;
+        }
+        --fuel;
+        if (&op==s.restore || m==ZYDIS_MNEMONIC_NOP) continue;
+        if (ins.operand_count_visible<2 || op.ops[0].type!=ZYDIS_OPERAND_TYPE_REGISTER || op.ops[0].size!=64)
+            return false;
+        const auto id=slot(op.ops[0].reg.value);
+        if (!id || !s.writable(*id)) return false;
+        const auto &rhs=op.ops[1];
+        const auto lhs=regs[*id];
+        Term out;
+        if (rhs.type==ZYDIS_OPERAND_TYPE_REGISTER) {
+            const auto src=reg(rhs.reg.value);
+            if (m==ZYDIS_MNEMONIC_MOV) out=src;
+            else if (m==ZYDIS_MNEMONIC_ADD || m==ZYDIS_MNEMONIC_SUB) out=proof.combine(lhs,src,m==ZYDIS_MNEMONIC_SUB);
+            else if (m==ZYDIS_MNEMONIC_IMUL && ins.operand_count_visible==3 &&
+                     op.ops[2].type==ZYDIS_OPERAND_TYPE_IMMEDIATE) out=proof.scale(src,op.ops[2].imm.value.u);
+        } else if (rhs.type==ZYDIS_OPERAND_TYPE_IMMEDIATE) {
+            const unsigned shift=rhs.imm.value.u&63;
+            if (m==ZYDIS_MNEMONIC_SHR) out=proof.right(lhs,shift);
+            else if (m==ZYDIS_MNEMONIC_SHL) out=proof.scale(lhs,UINT64_C(1)<<shift);
+            else if (m==ZYDIS_MNEMONIC_AND) out=proof.mask(lhs,rhs.imm.value.u);
+        } else if (m==ZYDIS_MNEMONIC_LEA && rhs.type==ZYDIS_OPERAND_TYPE_MEMORY &&
+                   ins.address_width==64 && !rhs.mem.disp.value && rhs.mem.index!=ZYDIS_REGISTER_NONE) {
+            const auto index=proof.scale(reg(rhs.mem.index),rhs.mem.scale);
+            out=rhs.mem.base==ZYDIS_REGISTER_NONE ? index : proof.combine(reg(rhs.mem.base),index);
+        }
+        if (!out) return false;
+        regs[*id]=out;
+    }
+    return false;
 }
 
 // Carry proven facts between nested Jcc arms. A zero fallback can be
@@ -902,8 +1063,14 @@ std::optional<std::string> evaluate(const FunctionCode &code, std::uint32_t ip, 
             return finish_reads(s,std::move(result),ip,fields);
         }
         if (ins.meta.category == ZYDIS_CATEGORY_COND_BR || m == ZYDIS_MNEMONIC_JMP) {
-            if (!op.direct || *op.direct < next)
-                return {};
+            if (!op.direct) return {};
+            if (*op.direct<next) {
+                // A cold path can rejoin an earlier return or comparison.
+                // A second visit to the same backward branch proves a cycle.
+                if (s.call || code.overlap || s.backward_count==s.backward.size()) return {};
+                for (unsigned i=0;i<s.backward_count;++i) if (s.backward[i]==ip) return {};
+                s.backward[s.backward_count++]=ip;
+            }
             if (m == ZYDIS_MNEMONIC_JMP) {
                 ip = *op.direct;
                 continue;
@@ -920,6 +1087,24 @@ std::optional<std::string> evaluate(const FunctionCode &code, std::uint32_t ip, 
             BranchResult left,right,combined;
             auto yes = evaluate(code, *op.direct, s, fuel, depth + 1,nullptr,&left);
             auto no = evaluate(code, next, s, fuel, depth + 1,nullptr,&right);
+            // If one arm needs temporaries, first return from the other
+            // arm. The guarded loads stay below the branch in their actual
+            // execution order, including both source operands of a CMOV.
+            // No parent load may cross this guard. The retry shares fuel
+            // with the expression pass and publishes only complete rows.
+            if (fields && yes.has_value()!=no.has_value() && fuel) {
+                auto test=yes ? pred : condition(*s.cmp,m,false,true);
+                const auto &early=yes ? *yes : *no;
+                if (!test || test->size()+early.size()>240) return {};
+                std::vector<NativeLine> later;
+                auto value=evaluate(code,yes ? next : *op.direct,s,fuel,depth+1,&later);
+                if (!value || later.empty() || later.size()>14) return {};
+                later.insert(later.begin(),NativeLine{ip,"if ("+*test+") return "+early});
+                if (!bind_prefix(s,prior,s.reads.size(),later) || later.size()>15) return {};
+                *value=later.back().text.substr(7);
+                *fields=std::move(later);
+                return value;
+            }
             if (!yes || !no || yes->size() + no->size() + pred->size() > 500)
                 return {};
             bool zero_arm=false;
@@ -943,8 +1128,18 @@ std::optional<std::string> evaluate(const FunctionCode &code, std::uint32_t ip, 
                 }
                 *proof=std::move(combined);
             }
-            if (bind_reads) return finish_reads(s,std::move(*result),ip,fields);
+            if (bind_reads) {
+                if (fields) {
+                    s.eager_reads=s.reads.size();
+                    s.bound_reads=prior;
+                }
+                return finish_reads(s,std::move(*result),ip,fields);
+            }
             return result;
+        }
+        if (m==ZYDIS_MNEMONIC_MUL) {
+            if (!division_tail(code,op,s,ip,fuel)) return {};
+            continue;
         }
         if (m == ZYDIS_MNEMONIC_CMP || m == ZYDIS_MNEMONIC_TEST) {
             auto a=read_value(s,op,0,op.ops[0].size,ip);
@@ -1003,11 +1198,16 @@ std::optional<std::string> evaluate(const FunctionCode &code, std::uint32_t ip, 
             if (!v || v->text.size() > 240)
                 return {};
             // Capture the flag-producing value before another MOV or CMOV
-            // replaces its register. Overflow and carry need their own proof.
+            // replaces its register. ADD uses the old value, never a later
+            // read of that register. ZF and SF still use the truncated sum.
             if (v->available>=op.ops[0].size && result_sets_zero_sign(ins,op.ops)) {
                 if (s.cmp && (m==ZYDIS_MNEMONIC_SUB || m==ZYDIS_MNEMONIC_NEG))
                     s.cmp->difference=*v;
-                else
+                else if (m==ZYDIS_MNEMONIC_ADD) {
+                    auto lhs=read_reg(s,op.ops[0].reg.value);
+                    if (!lhs) return {};
+                    s.cmp=Comparison{*v,std::move(*lhs),true,true,{},true};
+                } else
                     s.cmp=Comparison{*v,{},true,true};
             }
             write_reg(s.regs[*reg], std::move(*v), op.ops[0].size);
@@ -1272,13 +1472,21 @@ struct FloatState {
 };
 } // namespace
 
-bool comparison_supported(ZydisMnemonic operation, ZydisMnemonic branch) {
-    return relation(operation == ZYDIS_MNEMONIC_TEST, branch).op != nullptr;
+bool comparison_supported(const FunctionOp &op,ZydisMnemonic branch) {
+    const bool zero=op.ins.mnemonic==ZYDIS_MNEMONIC_CMP &&
+        op.ops[1].type==ZYDIS_OPERAND_TYPE_IMMEDIATE && !op.ops[1].imm.value.u;
+    return relation(op.ins.mnemonic==ZYDIS_MNEMONIC_TEST || zero,branch).op!=nullptr;
 }
 
 std::optional<std::string> comparison_condition(ZydisMnemonic operation, ZydisMnemonic branch, unsigned bits,
-                                                std::string left, std::string right) {
-    return condition({{std::move(left), bits}, {std::move(right), bits}, operation == ZYDIS_MNEMONIC_TEST}, branch,true);
+                                                std::string left, std::string right,
+                                                std::optional<std::uint64_t> immediate) {
+    Value rhs{std::move(right),bits};
+    if (immediate) {
+        rhs.literal=true;
+        rhs.maximum=*immediate & width_mask(bits);
+    }
+    return condition({{std::move(left), bits}, std::move(rhs), operation == ZYDIS_MNEMONIC_TEST}, branch,true);
 }
 
 std::optional<std::string> evaluate_call_tail(const FunctionCode &code,const CallFrame &frame,

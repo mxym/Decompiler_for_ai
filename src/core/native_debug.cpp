@@ -69,11 +69,11 @@ struct Sections {
         const auto table=slice(file,start,count*64);
         const auto header=table.subspan(names*64,64);
         if (field<U32>(header,4)!=3 || field<U64>(header,32)>max_info) return;
-        const auto strings=slice(file,field<U64>(header,24),field<U64>(header,32));
+        const auto section_names=slice(file,field<U64>(header,24),field<U64>(header,32));
         for (U32 i=1;i<count;++i) {
             const auto row=table.subspan(i*64,64);
             if (field<U32>(row,4)!=1 || (field<U64>(row,8)&0x800)) continue;
-            add(text_at(strings,field<U32>(row,0),32),file,field<U64>(row,24),field<U64>(row,32));
+            add(text_at(section_names,field<U32>(row,0),32),file,field<U64>(row,24),field<U64>(row,32));
         }
     }
     void pe(const Image &image) {
@@ -123,12 +123,14 @@ struct Cursor {
     }
 };
 
-enum Tag : U16 { Class=2,Parameter=5,Member=0x0d,Pointer=0x0f,Reference=0x10,CompileUnit=0x11,Structure=0x13,
-                 Callable=0x15,Typedef=0x16,Union=0x17,Variadic=0x18,Inheritance=0x1c,Base=0x24,Const=0x26,Subprogram=0x2e,
+enum Tag : U16 { Array=1,Class=2,Parameter=5,Member=0x0d,Pointer=0x0f,Reference=0x10,CompileUnit=0x11,Structure=0x13,
+                 Callable=0x15,Typedef=0x16,Union=0x17,Variadic=0x18,Inheritance=0x1c,Subrange=0x21,Base=0x24,Const=0x26,Subprogram=0x2e,
                  Local=0x34,Volatile=0x35,Restrict=0x37 };
 enum Attr : U16 { Storage=2,Name=3,ByteSize=0x0b,BitOffset=0x0c,BitSize=0x0d,LowPC=0x11,HighPC=0x12,
-                  Origin=0x31,Artificial=0x34,Convention=0x36,Location=0x38,Declaration=0x3c,
+                  Language=0x13,LowerBound=0x22,BitStride=0x2e,UpperBound=0x2f,
+                  Origin=0x31,Artificial=0x34,Convention=0x36,Count=0x37,Location=0x38,Declaration=0x3c,
                   Encoding=0x3e,Specification=0x47,Type=0x49,Virtuality=0x4c,ObjectPointer=0x64,DataBitOffset=0x6b,
+                  Allocated=0x4e,Associated=0x4f,DataLocation=0x50,ByteStride=0x51,Rank=0x71,GnuVector=0x2107,
                   Ranges=0x55,StringsBase=0x72,AddressBase=0x73,RangesBase=0x74,LocBase=0x8c };
 enum Form : U16 { Addr=1,Block2=3,Block4=4,Data2=5,Data4=6,Data8=7,String=8,Block=9,Block1=10,
                   Data1=11,Flag=12,SData=13,Strp=14,UData=15,RefAddr=16,Ref1=17,Ref2=18,Ref4=19,
@@ -221,13 +223,25 @@ struct Budget {
 // All references here are CU-relative and must land on an actual DIE.
 // Keep string offsets until the requested function needs its spelling.
 struct Die {
-    U32 offset,after,type=0,origin=0,size=0,location=UINT32_MAX,object=0;
+    U32 offset,after,type=0,origin=0,size=0,location=UINT32_MAX;
+    // Tag-specific values share a slot so ordinary CUs retain the same
+    // per-entry footprint, even at the DIE budget.
+    union { U32 object=0; U32 array_count; }; // Subprogram / Subrange
     U32 bit_offset=UINT32_MAX,bit_size=0,storage=0;
     U16 tag=0;
     std::uint8_t storage_form=0,encoding=0;
     bool invalid=false,declaration=false,absolute_bit=false,artificial=false;
     Value name{0,0};
 };
+
+bool zero_based_language(U64 language) {
+    switch (language) {
+    case 0x01: case 0x02: case 0x0c: case 0x1d: case 0x2c: // C89 through C17
+    case 0x04: case 0x19: case 0x1a: case 0x21: case 0x2a: case 0x2b: // C++ through C++20
+        return true;
+    default: return false;
+    }
+}
 
 Bytes contribution(Bytes data,U64 base,unsigned width) {
     require(base>=8);
@@ -296,6 +310,7 @@ struct Unit {
 
         std::array<U32,64> parents{};
         unsigned depth=0;
+        bool zero_based=false;
         while (!cursor.data.empty()) {
             const auto at=static_cast<U32>(data.size()-cursor.data.size());
             const auto id=cursor.leb();
@@ -312,8 +327,12 @@ struct Unit {
             budget.fields-=static_cast<U32>(code.attributes.size());
             const auto index=static_cast<U32>(dies.size());
             require(index ? depth!=0 : code.tag==CompileUnit && code.children);
-            auto &die=dies.emplace_back(Die{at,index+1});
+            auto &die=dies.emplace_back();
+            die.offset=at;
+            die.after=index+1;
             die.tag=code.tag;
+            bool from_zero=zero_based;
+            if (die.tag==Subrange) die.array_count=0;
             if (code.children) {
                 require(depth<parents.size());
                 parents[depth++]=index;
@@ -324,6 +343,25 @@ struct Unit {
                 const auto n=v.value;
                 switch (attr.kind) {
                 case Name: die.name=v; break;
+                case Language:
+                    if (!index) zero_based=v.constant() && zero_based_language(n);
+                    break;
+                case LowerBound:
+                    if (die.tag==Subrange) from_zero=v.constant() && !n;
+                    else if (die.tag==Array) die.invalid=true;
+                    break;
+                case UpperBound: case Count:
+                    if (die.tag==Subrange) {
+                        // For a zero-based dimension the upper bound is inclusive.
+                        if (!v.constant() || n>UINT32_MAX || die.array_count ||
+                            (attr.kind==UpperBound ? n==UINT32_MAX : !n)) die.invalid=true;
+                        else die.array_count=static_cast<U32>(n+(attr.kind==UpperBound));
+                    } else if (die.tag==Array) die.invalid=true;
+                    break;
+                case BitStride: case ByteStride: case DataLocation: case Allocated:
+                case Associated: case GnuVector: case Rank:
+                    if (die.tag==Array || die.tag==Subrange) die.invalid=true;
+                    break;
                 case LowPC: low=v; break;
                 case HighPC: high=v; break;
                 case StringsBase:
@@ -343,7 +381,7 @@ struct Unit {
                     }
                     break;
                 case ByteSize:
-                    if (v.constant() && n<=UINT32_MAX) die.size=static_cast<U32>(n);
+                    if (v.constant() && n<=UINT32_MAX && (die.tag!=Array || n)) die.size=static_cast<U32>(n);
                     else die.invalid=true;
                     break;
                 case Location:
@@ -389,6 +427,7 @@ struct Unit {
                 default: break;
                 }
             }
+            if (die.tag==Subrange && !from_zero) die.invalid=true;
             if (!index) base_pc=address(low);
             if (die.tag==Subprogram && low.form && !die.declaration) {
                 const auto start=address(low),end=address(high);
@@ -530,7 +569,7 @@ std::span<const U32> argument_registers(bool sysv) {
 }
 
 struct Builder {
-    struct FieldType { std::string spelling; U32 bytes=0,embedded=0; };
+    struct FieldType { std::string spelling; U32 bytes=0,embedded=0,array_count=0; };
     struct Record { std::string name; U32 offset,bytes; bool nested; };
     const Unit &unit;
     std::vector<Record> records;
@@ -541,6 +580,7 @@ struct Builder {
     FieldType type(U32 offset,unsigned level=0,bool parameter=false) {
         if (!offset) return {};
         unsigned pointers=0;
+        U32 array_count=0,array_bytes=0;
         bool reference=false;
         const auto pointer=[&](std::string_view spelling) -> FieldType {
             return {std::string(spelling)+std::string(pointers,'*'),8};
@@ -550,11 +590,25 @@ struct Builder {
             const auto &die=unit.get(offset);
             if (die.invalid || die.bit_size || die.bit_offset!=UINT32_MAX) return {};
             if (die.declaration && die.tag!=Structure && die.tag!=Class && die.tag!=Union) return {};
+            if (array_count && die.tag!=Base && die.tag!=Typedef && die.tag!=Const &&
+                die.tag!=Volatile && die.tag!=Restrict) return {};
             switch (die.tag) {
             case Typedef:
                 if (alias.empty()) alias=unit.name(die);
                 break;
             case Const: case Volatile: case Restrict: break;
+            case Array: {
+                // An array value is only eligible as a member. One leaf
+                // subrange is required, with no nested dimension or stride.
+                const auto index=static_cast<std::size_t>(&die-unit.dies.data());
+                if (!level || pointers || reference || die.after!=index+2) return {};
+                const auto &range=unit.dies[index+1];
+                if (range.tag!=Subrange || range.invalid || range.declaration ||
+                    range.bit_size || range.bit_offset!=UINT32_MAX || !range.array_count) return {};
+                array_count=range.array_count;
+                array_bytes=die.size;
+                break;
+            }
             case Reference:
                 // A C++ lvalue record reference is a single address slot.
                 // Require the matching physical argument register below.
@@ -572,12 +626,16 @@ struct Builder {
                 return pointers ? pointer("fn") : FieldType{};
             case Base: {
                 if (reference || !(die.size==1 || die.size==2 || die.size==4 || die.size==8)) return {};
-                if (die.encoding==2 && die.size==1)
-                    return pointers ? pointer("bool") : FieldType{"bool",1};
+                const auto boolean=die.encoding==2 && die.size==1;
                 const auto sign=die.encoding==5 || die.encoding==6;
-                if (!sign && die.encoding!=7 && die.encoding!=8) return {};
-                auto spelling=(sign ? "i" : "u")+std::to_string(8*die.size);
+                if (!boolean && !sign && die.encoding!=7 && die.encoding!=8) return {};
+                auto spelling=boolean ? std::string("bool") : (sign ? "i" : "u")+std::to_string(8*die.size);
                 if (pointers) return pointer(spelling);
+                if (array_count) {
+                    const U64 bytes=U64(array_count)*die.size;
+                    if (bytes>UINT32_MAX || (array_bytes && array_bytes!=bytes)) return {};
+                    return {std::move(spelling),static_cast<U32>(bytes),0,array_count};
+                }
                 return {std::move(spelling),die.size};
             }
             case Structure: case Class: case Union: {
@@ -683,11 +741,17 @@ struct Builder {
                 end_bit=begin+child.bit_size;
                 return;
             }
-            require(8ull*child.location>=end_bit && child.location<die.size);
+            require(8ull*child.location>=end_bit && child.location<=die.size);
             const auto value=type(child.type,record.nested ? 2 : 1);
+            // A flexible trailing array can start at sizeof(record). It
+            // provides no elements, but earlier members remain usable.
+            if (child.location==die.size && child.after==die.after && !value.bytes &&
+                child.type && unit.get(child.type).tag==Array) return;
+            require(child.location<die.size);
             require(value.bytes<=die.size-child.location);
             end_bit=8ull*(child.location+std::max(1u,value.bytes));
             if (!value.bytes || result.members.size()>=256) return;
+            if (value.array_count && child.size && child.size!=value.bytes) return;
             const auto name=unit.name(child);
             if (!identifier(name) || prefix.size()+name.size()>96) return;
             const auto path=prefix+std::string(name);
@@ -699,7 +763,7 @@ struct Builder {
             for (auto it=result.members.rbegin();it!=result.members.rend() && it->record==record.name;++it)
                 require(it->field.name!=path);
             if (!value.spelling.empty())
-                result.members.push_back({record.name,base+child.location,{value.spelling,path},record.bytes});
+                result.members.push_back({record.name,base+child.location,{value.spelling,path},record.bytes,value.array_count});
         });
     }
     void aliases(const Unit::Function &fn,bool sysv) {
@@ -812,29 +876,22 @@ struct Builder {
             if (result.parameters.empty()) arguments(source);
             else {
                 const auto &direct=unit.get(function.origin);
-                U32 count=0;
-                unit.children(direct,[&](const Die &d){
-                    require(d.tag!=Variadic);
-                    if (d.tag!=Parameter) return;
-                    require(count<origins.size() && (!origins[count] || origins[count]==d.offset));
-                    require(d.artificial==(method && !count));
-                    if (method && !count) {
-                        require(!direct.object || direct.object==d.offset);
-                        require(type(d.type).spelling==result.parameters[0].type);
-                    }
-                    ++count;
-                });
-                require(count==result.parameters.size());
-                if (&direct!=&source) {
-                    count=0;
-                    unit.children(source,[&](const Die &d) {
+                auto validate=[&](const Die &owner) {
+                    U32 count=0;
+                    unit.children(owner,[&](const Die &d) {
                         require(d.tag!=Variadic);
                         if (d.tag!=Parameter) return;
-                        require(count<result.parameters.size() && origins[count] && d.artificial==(method && !count));
-                        require(type(d.type,0,true).spelling==result.parameters[count++].type);
+                        require(count<result.parameters.size() && !d.invalid && d.artificial==(method && !count));
+                        if (&owner==&direct) require(!origins[count] || origins[count]==d.offset);
+                        else require(origins[count]);
+                        if (method && !count) require(!owner.object || owner.object==d.offset);
+                        require(type(d.type,0,true).spelling==result.parameters[count].type);
+                        ++count;
                     });
                     require(count==result.parameters.size());
-                }
+                };
+                validate(direct);
+                if (&direct!=&source) validate(source);
             }
         }
         // Limit traversal to the prototype and one nested record pointer.
@@ -1008,11 +1065,15 @@ struct DebugTypes::State {
             known.reserve(ranges->size());
             for (auto range:*ranges) known.push_back(range.unit);
             std::sort(known.begin(),known.end());
-            std::vector<AddressRange> merged=*ranges;
+            std::vector<AddressRange> merged;
             index_roots(sections,merged,known);
-            normalize(merged);
-            ranges=std::move(merged);
-            match=covering(*ranges,va);
+            if (!merged.empty()) {
+                require(merged.size()<=max_dies-ranges->size());
+                merged.insert(merged.end(),ranges->begin(),ranges->end());
+                normalize(merged);
+                ranges=std::move(merged);
+                match=covering(*ranges,va);
+            }
         }
         U64 target=absent;
         U64 limit=absent;

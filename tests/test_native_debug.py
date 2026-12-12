@@ -191,6 +191,71 @@ def with_pe(sections):
     return data + names
 
 
+def array_record(*, legacy=False, count=4, offset=4, width=2, issue=None):
+    # Order has an embedded Line at +8. Line.data is a contiguous u16 array
+    # beginning at +2. No array elements are materialized in this fixture.
+    va = 0x140001020 if legacy else 0x401020
+    abbrev = bytearray()
+    info = bytearray(4)
+    info += struct.pack("<HIB", 4, 0, 8) if legacy else struct.pack("<HBBI", 5, 1, 8, 0)
+
+    def code(num, tag, children, *attrs):
+        abbrev.extend((num, tag, children, *attrs, 0, 0))
+
+    shape = [0x2f if legacy else 0x37, 6]  # inclusive upper bound or element count
+    dimension = u32(count-1 if legacy else count)
+    if issue == "flexible":
+        shape, dimension = [], b""
+    elif issue == "dynamic":
+        shape, dimension = [0x37, 24], b"\x01\x51"
+    elif issue in ("one_based", "explicit_zero"):
+        shape += [0x22, 11]
+        dimension += bytes([issue == "one_based"])
+    elif issue == "conflicting":
+        shape += [0x2f, 6]
+        dimension += u32(count+1)
+    extra, data = {
+        "stride": ([0x51, 11], b"\x04"),
+        "bit_stride": ([0x2e, 11], b"\x08"),
+        "wrong_size": ([0x0b, 11], b"\x03"),
+        "vector": ([0x87, 0x42, 25], b""),  # DW_AT_GNU_vector
+    }.get(issue, ([], b""))
+    code(1, 0x11, 1, 0x13, 11)
+    code(2, 0x24, 0, 0x0b, 11, 0x3e, 11)
+    code(3, 1, 1, 0x49, 19, *extra)
+    code(4, 0x21, 0, *shape)
+    code(5, 0x13, 1, 3, 8, 0x0b, 6)
+    code(6, 0x0d, 0, 3, 8, 0x49, 19, 0x38, 11)
+    code(7, 0x0f, 0, 0x49, 19)
+    code(8, 0x2e, 1, 3, 8, 0x49, 19, 0x11, 1, 0x12, 6)
+    code(9, 5, 0, 3, 8, 0x49, 19)
+    abbrev.append(0)
+    info += bytes([1, 0x08 if issue in ("fortran", "explicit_zero") else 0x1d])
+    scalar = len(info)
+    info += b"\x02\x02\x07"
+    array = len(info)
+    info += b"\x03" + u32(scalar) + data
+    info += (b"\x04" + dimension) * (2 if issue == "multi" else 1) + b"\0"
+    line = len(info)
+    size = 2 + (0 if issue == "flexible" else 2*min(count, 1 << 24))
+    info += b"\x05Line\0" + u32(size)
+    info += b"\x06id\0" + u32(scalar) + b"\0"
+    info += b"\x06data\0" + u32(array) + b"\x02\0"
+    order = len(info)
+    info += b"\x05Order\0" + u32(size+8) + b"\x06line\0" + u32(line) + b"\x08\0"
+    pointer = len(info)
+    info += b"\x07" + u32(order)
+    info += b"\x08rate\0" + u32(scalar) + struct.pack("<QI", va, 9)
+    info += b"\x09order\0" + u32(pointer) + b"\0\0"
+    info[:4] = u32(len(info)-4)
+    image = (with_pe if legacy else with_elf)({".debug_info": info, ".debug_abbrev": abbrev})
+    start = 0x420 if legacy else 0x220
+    load = {1: b"\x0f\xb6", 2: b"\x0f\xb7", 4: b"\x8b"}[width]
+    body = load + bytes([0x81 if legacy else 0x87]) + u32(10+offset) + b"\xc3"
+    image[start:start+9] = body.ljust(9, b"\x90")
+    return image
+
+
 def cast_record(kind, issue=None):
     # Detail *line = (Detail *)order. Only the load at +4..+8 is covered
     # by the intersection of the two variables' live register intervals.
@@ -281,10 +346,12 @@ def method(issue=None):
     info = bytearray(struct.pack("<IHBBIB", 0, 5, 1, 8, 0, 1))
     integer = len(info)
     info += b"\x02\x04\x07"
+    byte = len(info)
+    info += b"\x02\x01\x08"
     marker = len(info)
     info += b"\x03Marker\0\x01"
     if issue == "nonempty":
-        info += b"\x05tag\0" + u32(integer) + b"\0"
+        info += b"\x05tag\0" + u32(byte) + b"\0"
     info += b"\0"
     bill = len(info)
     info += b"\x03Invoice\0\x0c\x04" + u32(marker) + bytes([0, issue == "virtual"])
@@ -292,7 +359,8 @@ def method(issue=None):
     source = len(info)
     info += b"\x06compare\0" + u32(integer)
     pointer = len(info)+14
-    info += b"\x07" + u32(pointer) + b"\x01\x07" + u32(pointer+5) + b"\0\0\0"
+    declared_rhs = pointer if issue == "signature" else pointer+5
+    info += b"\x07" + u32(pointer) + b"\x01\x07" + u32(declared_rhs) + b"\0\0\0"
     assert len(info) == pointer
     info += b"\x08" + u32(bill) + b"\x09" + u32(bill)
     if issue == "abstract":
@@ -373,6 +441,23 @@ def check(exe, root):
     for issue, spelling in (("double", "Order**"), ("callback", "fn*")):
         answer = query(with_elf(metadata(va, issue=issue)))
         assert f"Order* order, {spelling} source, void* state" in answer["scope"], answer
+    for legacy in (False, True):
+        data = array_record(legacy=legacy)
+        answer = query(data)
+        assert "return order->line.data[2]" in str(answer["lines"]), answer
+        assert query(data, "--fields=1020")["lines"] == [
+            {"rva": 0x1020, "text": "order->line.data[2] +0xe read16"}]
+    for count in (1, 1 << 24):
+        answer = query(array_record(count=count, offset=2*(count-1)))
+        assert f"order->line.data[{count-1}]" in str(answer["lines"]), answer
+    for params in ({"width": 1}, {"width": 4}, {"offset": 3}, {"offset": 8},
+                   {"count": 0}, {"count": 0xffffffff}):
+        assert "line.data" not in str(query(array_record(**params))), params
+    for issue in ("flexible", "dynamic", "one_based", "fortran", "multi", "stride",
+                  "bit_stride", "vector", "wrong_size", "conflicting"):
+        assert "line.data" not in str(query(array_record(issue=issue))), issue
+    assert "order->line.id" in str(query(array_record(issue="flexible", offset=-2)))
+    assert "order->line.data[2]" in str(query(array_record(issue="explicit_zero")))
     for kind in ("legacy", "index", "direct"):
         answer = query(cast_record(kind))
         assert "DWARF u16 add_tax(Order* order)" in answer["scope"], answer
@@ -387,7 +472,7 @@ def check(exe, root):
         answer = query(method(case))
         assert "DWARF u32 compare(Invoice* this, Invoice& rhs)" in answer["scope"], answer
         assert "this->subtotal - rhs.subtotal" in str(answer["lines"]), answer
-    for issue in ("rvalue", "nonempty", "virtual", "bad_object", "explicit", "abi", "reference_abi"):
+    for issue in ("rvalue", "nonempty", "virtual", "bad_object", "explicit", "abi", "reference_abi", "signature"):
         answer = query(method(issue))
         assert "DWARF" not in str(answer) and "subtotal" not in str(answer), (issue, answer)
     assert "DWARF" not in str(query(with_elf(metadata(va+1))))

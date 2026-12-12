@@ -24,7 +24,9 @@ inline bool bit_string_index(const ZydisDecodedInstruction &ins,const ZydisDecod
             ins.mnemonic==ZYDIS_MNEMONIC_BTR || ins.mnemonic==ZYDIS_MNEMONIC_BTC) &&
            ins.operand_count_visible==2 && ops[1].type==ZYDIS_OPERAND_TYPE_REGISTER;
 }
-bool direct_call_preserves(const Image &image,std::uint32_t ip,const ZydisDecodedInstruction &call,ZydisRegister reg);
+// ABI fallback requires a separately established function boundary.
+bool direct_call_preserves(const Image &image,std::uint32_t ip,const ZydisDecodedInstruction &call,ZydisRegister reg,
+                           bool allow_abi=false);
 struct AccumulatorExtension {
     ZydisRegister source = ZYDIS_REGISTER_NONE, destination = ZYDIS_REGISTER_NONE;
     bool high = false;

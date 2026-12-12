@@ -34,6 +34,12 @@ BODIES = [
     bytes.fromhex("48 8b 41 50 c3"),  # second half of a 16-byte slot
     bytes.fromhex("48 8b 41 3c c3"),  # crosses separate members
     bytes.fromhex("8b 41 08 03 42 0c c3"),  # Invoice& plus Invoice*
+    bytes.fromhex("0f b7 41 2e c3"),  # header.rates[1]
+    bytes.fromhex("0f b7 41 2c c3"),  # header.rates[0]
+    bytes.fromhex("0f b7 41 2d c3"),  # straddles two elements
+    bytes.fromhex("8b 41 2c c3"),     # combines two elements
+    bytes.fromhex("0f b6 41 2e c3"),  # half an element
+    bytes.fromhex("0f b7 41 30 c3"),  # one past the array
 ]
 
 
@@ -56,7 +62,7 @@ def record(kind, payload=b""):
 
 
 def types(pointer=0x1000c, customer=b"Customer", callback=0x2009, storage=b"code", union=b"Code",
-          reference=0x1002c, referent=0x2006):
+          reference=0x1002c, referent=0x2006, array_kind=0x1503, element=0x21, index=0x23, extent=4):
     def member(name, tid, offset):
         data = pack("<HHIH", 0x150d, 3, tid, offset) + name + b"\0"
         return data + bytes(range(0xf0 + (-len(data) % 4), 0xf0, -1))
@@ -90,8 +96,8 @@ def types(pointer=0x1000c, customer=b"Customer", callback=0x2009, storage=b"code
         record(0x1203, member(b"amount", 0x75, 0) + member(b"fee", 0x21, 4)),
         struct(b"Totals", 2, 0x2010, 8),
         record(0x1203, member(b"id", 0x75, 0) + member(b"totals", 0x2011, 4) +
-               member(b"buyer", 0x2003, 16)),
-        struct(b"Header", 3, 0x2012, 24),
+               member(b"rates", 0x2029, 12) + member(b"buyer", 0x2003, 16)),
+        struct(b"Header", 4, 0x2012, 24),
         record(0x1002, pack("<II", 0x2007, 0x1000c)),  # Invoice**
         record(0x1002, pack("<II", callback, 0x1000c)),
         record(0x1201, pack("<6I", 5, 0x2015, 0x2014, 0x2007, 0x2007, 0x75)),
@@ -113,6 +119,9 @@ def types(pointer=0x1000c, customer=b"Customer", callback=0x2009, storage=b"code
         record(0x1002, pack("<II", referent, reference)),
         record(0x1201, pack("<III", 2, 0x2026, 0x2007)),
         record(0x1008, pack("<IHHI", 0x75, 0, 2, 0x2027)),
+        record(array_kind, pack("<IIH", 0x202a, index, extent) + b"\0"),
+        record(0x1001, pack("<IH", element, 1)),  # const element
+        record(0x1503, pack("<IIH", 0x21, 0x23, 2) + b"\0"),  # nested dimension
     ]
     records = first + b"".join(items)
     hashes = bytearray(4 * (4096 + len(items)))
@@ -133,7 +142,9 @@ def symbols():
                  (b"fee", 0x2009), (b"rank", 0x2009), (b"flags", 0x2009),
                  (b"charge", 0x2017), (b"quantity", 0x2019), (b"code", 0x2020),
                  (b"partial", 0x2009), (b"ready", 0x2021), (b"raw_code", 0x201f),
-                 (b"second", 0x2020), (b"crossing", 0x2020), (b"mix", 0x2028))
+                 (b"second", 0x2020), (b"crossing", 0x2020), (b"mix", 0x2028),
+                 (b"last_rate", 0x2009), (b"first_rate", 0x2009), (b"unaligned", 0x2009),
+                 (b"two_rates", 0x2009), (b"byte", 0x2009), (b"past", 0x2009))
     assert len(functions) == len(BODIES)
     for i, (name, type_id) in enumerate(functions):
         if not name:
@@ -277,6 +288,19 @@ def check(exe, root):
     mixed = query("--explain=1140")
     assert "PDB u32 mix(Invoice& sale, Invoice* item)" in mixed["scope"]
     assert body(mixed) == "return u32(sale.quantity + item->price)"
+    assert body(query("--explain=1150")) == "return bill->header.rates[1]"
+    assert "return bill->header.rates[0];" in body(query("--decompile=1160"))
+    assert body(query("--fields=1150")) == "bill->header.rates[1] +0x2e read16"
+    for entry in ("1170", "1180", "1190", "11a0"):
+        assert "rates" not in body(query("--explain="+entry))
+    for data in (pdb(element=0x202b), pdb(element=0x2007), pdb(array_kind=0x1516),
+                 pdb(index=0x2007), pdb(extent=0), pdb(extent=3), pdb(extent=6)):
+        local.write_bytes(data)
+        assert "rates" not in body(query("--fields=1150"))
+    local.write_bytes(pdb(element=0x70))
+    assert "bill->header.rates[2]" in body(query("--fields=1190"))
+    local.write_bytes(pdb(element=0x71))
+    assert "bill->header.rates[1]" in body(query("--fields=1150"))
     # Rvalue references, non-64-bit references, pointer references and
     # references to primitives or unions do not establish a record layout.
     for data in (pdb(reference=0x1008c), pdb(reference=0x802c), pdb(referent=0x2007),

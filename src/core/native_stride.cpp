@@ -373,8 +373,9 @@ std::optional<ArrayWalk> inspect(const Image &image,const FunctionCode &code,It 
 }
 } // namespace
 
-unsigned invariant_registers(const FunctionCode &code,std::uint32_t head,unsigned back_edges) {
-    if (!back_edges || !code.back_edge || code.fragment || code.overlap || !code.partial.empty() ||
+unsigned invariant_registers(const Image &image,const FunctionCode &code,std::uint32_t head,
+                             unsigned back_edges,unsigned candidates) {
+    if (!candidates || !back_edges || !code.back_edge || code.fragment || code.overlap || !code.partial.empty() ||
         !code.switches.empty() || !code.jumps.empty()) return 0;
     auto first=code.ops.find(head);
     if (first==code.ops.end() || first->second.incoming!=back_edges) return 0;
@@ -385,7 +386,8 @@ unsigned invariant_registers(const FunctionCode &code,std::uint32_t head,unsigne
     for (;last!=code.ops.end() && budget;++last,--budget)
         if (last->second.direct==head && --back_edges==0) break;
     if (back_edges) return 0;
-    unsigned live=0xffffu & ~(1u<<(ZYDIS_REGISTER_RSP-ZYDIS_REGISTER_RAX));
+    unsigned live=candidates & ~(1u<<(ZYDIS_REGISTER_RSP-ZYDIS_REGISTER_RAX));
+    unsigned probes=16;
     const auto forget=[&](Reg alias) {
         const auto r=root(alias);
         if (gpr(r)) live&=~(1u<<(r-ZYDIS_REGISTER_RAX));
@@ -401,6 +403,27 @@ unsigned invariant_registers(const FunctionCode &code,std::uint32_t head,unsigne
             if (!plain_branch(op.ins.mnemonic) || !op.direct || !op.destination ||
                 (*op.direct<=ip && *op.direct!=head)) return 0;
             if (*op.direct<=last->first) ++edges;
+        } else if (kind==ZYDIS_CATEGORY_CALL) {
+            // Use an ABI only at a known function boundary. Reject calls
+            // into this body and never carry volatile inputs around a loop.
+            const bool sysv=image.sysv_abi();
+            if (!op.direct || op.destination || op.ins.mnemonic!=ZYDIS_MNEMONIC_CALL ||
+                op.ins.meta.branch_type!=ZYDIS_BRANCH_TYPE_NEAR || op.ins.operand_width!=64 ||
+                (image.has_entry() && *op.direct==image.pe.entry_rva) ||
+                (!sysv && (image.vectorcall_entry(*op.direct) ||
+                           (image.pe.subsystem!=2 && image.pe.subsystem!=3)))) return 0;
+            const auto owner=image.function_home(*op.direct);
+            if (!owner || owner->first!=*op.direct) return 0;
+            for (unsigned n=0;n<16;++n) if (live&(1u<<n)) {
+                const auto r=static_cast<Reg>(ZYDIS_REGISTER_RAX+n);
+                if (nonvolatile_gpr(r,sysv)) {
+                    if (!probes) return 0;
+                    --probes;
+                    if (direct_call_preserves(image,ip,op.ins,r,true)) continue;
+                }
+                live&=~(1u<<n);
+            }
+            if (!live) return 0;
         } else {
             // For register transfers and vector math there may be no
             // hidden operands at all. In that case all GPR writes are visible.
