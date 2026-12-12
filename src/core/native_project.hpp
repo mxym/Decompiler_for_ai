@@ -38,6 +38,10 @@ public:
         const auto *p=item ? item->input(index) : nullptr;
         return p ? Parameter{p->name,p->bits,p->reference()} : Parameter{};
     }
+    std::string_view floating_parameter(std::uint32_t entry,unsigned lane,unsigned bits) const {
+        if (lane>=floating_inputs.size() || floating_inputs[lane].bits!=bits || !find(entry)) return {};
+        return floating_inputs[lane].name;
+    }
     unsigned return_width(std::uint32_t entry) const {
         const auto *item=find(entry);
         return item ? item->result.bits : 0;
@@ -92,6 +96,8 @@ private:
     DebugTypes::Locals debug_locals;
     bool pdb_signature=false,commented=false;
     std::optional<std::string> debug_linkage;
+    struct FloatInput { std::string name; unsigned bits=0; };
+    std::vector<FloatInput> floating_inputs;
     const Item *find(std::uint32_t rva) const;
     const Variable *member(std::string_view record,std::uint32_t offset,unsigned bits,unsigned &within) const;
     void parse(const Image &image,std::string_view line);

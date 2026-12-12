@@ -707,7 +707,9 @@ struct KnownCalls {
     std::map<U32,Signature> cache;
     unsigned checks=64,targets=12,narrow_checks=16;
     void bind(std::span<const BodyRow> assigned,const BodyRow &call) {
-        if (!call.op->direct || call.op->no_return || (!code.automatic_types && !image.project)) return;
+        if (!call.op->direct || call.op->no_return) return;
+        const bool untyped=!code.automatic_types && !image.project;
+        if (untyped && assigned.empty()) return;
         const auto target=*call.op->direct;
         auto known=cache.find(target);
         if (known==cache.end()) {
@@ -717,6 +719,9 @@ struct KnownCalls {
         const auto &sig=known->second;
         auto &remaining=sig.narrow ? narrow_checks : checks;
         if (sig.name.empty() || sig.count<assigned.size() || remaining<sig.count) return;
+        // Without a caller prototype require a visible assignment to
+        // every physical slot. No forwarded or implicit arguments.
+        if (untyped && sig.count!=assigned.size()) return;
         if (assigned.empty()) {
             if (sig.narrow) return;
             // No setup can be removed. Only expand a plain CALL when
@@ -788,7 +793,7 @@ struct KnownCalls {
         for (unsigned i=0;i<sig.count;++i) if (sig.widths[i]==64) wide|=1u<<i;
         auto &site=code.known_calls[call.rva];
         site.name=sig.name;
-        site.show_target=sig.linked_cpp || (assigned.empty() && sig.unnamed);
+        site.show_target=sig.linked_cpp || ((untyped || assigned.empty()) && sig.unnamed);
         site.omit=omit;
         site.count=sig.count;
         site.wide=wide;
@@ -884,6 +889,13 @@ void fold_call_sites(const Image &image,FunctionCode &code,FunctionBody &body,U3
     // evict a later proven signature from the ordinary setup cache.
     KnownCalls standalone{image,code,scalar,{},16,4};
     const bool untyped=!image.project && !code.automatic_types;
+    // An unsupported caller (for example, a variadic wrapper) can
+    // still call an ordinary function with a complete debug signature.
+    // Consult only a debug source already opened for this exact body.
+    const bool debug_targets=untyped && ((image.pdb && image.pdb->available()) ||
+        (image.debug && image.debug->available())) && !code.inferred && code.bound &&
+        code.partial.empty() && !code.ops.empty() && code.ops.begin()->first==entry &&
+        !image.go_code(entry) && (image.sysv_abi() || !image.vectorcall_entry(entry));
     bool objects=false;
     U32 last_copy=0;
     Previews previews;
@@ -904,6 +916,13 @@ void fold_call_sites(const Image &image,FunctionCode &code,FunctionBody &body,U3
                 auto assigned=prior.last(count);
                 if (untyped) {
                     previews.select(image,assigned,row);
+                    // A pending input may extend the snapshot below.
+                    // Extra stack or EAX writes must remain explicit.
+                    if (debug_targets && row.op->direct && copy==PriorCopy::None &&
+                        std::all_of(assigned.begin(),assigned.end(),[&](const auto &item) {
+                            const auto &v=item.op->ops[0];
+                            return v.type==ZYDIS_OPERAND_TYPE_REGISTER && (bit(v.reg.value)&possible);
+                        })) known.bind(assigned,row);
                     if (copy==PriorCopy::Pending) pending.push_back(out-count);
                     if (copy==PriorCopy::Pending || std::any_of(assigned.begin(),assigned.end(),[](const auto &r) {
                         return register_copy(*r.op);
@@ -965,23 +984,22 @@ std::string render_call_site(const Image &image,const FunctionCode &code,const B
     std::array<std::string,7> values;
     for (unsigned i=0;i<setup_count;++i,++begin) {
         const auto &[at,op]=*begin;
-        if (const auto origin=(row.entry_inputs>>(3*(i+extra)))&Copies::slot) {
-            if (op.ops[0].size==64 && op.object_inputs[1]==origin) {
-                values[i]=std::string(ZydisRegisterGetString(op.ops[0].reg.value))+
-                          (compact ? "=arg" : " = arg")+std::to_string(origin);
-                continue;
-            }
-            auto source=slots(image)[origin-1];
-            if (op.ops[0].size==32) source=ZydisRegisterEncode(ZYDIS_REGCLASS_GPR32,ZydisRegisterGetId(source));
-            values[i]=std::string(ZydisRegisterGetString(op.ops[0].reg.value))+
-                      (compact ? "=entry." : " = entry.")+ZydisRegisterGetString(source);
-            continue;
-        }
         const bool omit=known!=code.known_calls.end() && (known->second.omit&bit(op.ops[0].reg.value));
         const bool stack=op.ops[0].type==ZYDIS_OPERAND_TYPE_MEMORY;
         const bool brief=compact && !omit && !stack;
         std::string input;
-        if (!i && leading && (extra || omit)) {
+        if (const auto origin=(row.entry_inputs>>(3*(i+extra)))&Copies::slot) {
+            // Keep the proven input, then perform the same argument
+            // reordering and destination liveness check as other copies.
+            input=std::string(ZydisRegisterGetString(op.ops[0].reg.value))+(brief ? "=" : " = ");
+            if (op.ops[0].size==64 && op.object_inputs[1]==origin) {
+                input+="arg"+std::to_string(origin);
+            } else {
+                auto source=slots(image)[origin-1];
+                if (op.ops[0].size==32) source=ZydisRegisterEncode(ZYDIS_REGCLASS_GPR32,ZydisRegisterGetId(source));
+                input+=std::string("entry.")+ZydisRegisterGetString(source);
+            }
+        } else if (!i && leading && (extra || omit)) {
             const BodyRow term{.rva=row.rva,.kind=BodyRowKind::Update,
                                .count=static_cast<std::uint8_t>(leading),.op=&op,.text={}};
             input=update(image,code,term,brief);

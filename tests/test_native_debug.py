@@ -602,6 +602,7 @@ def mixed_record(issue=None):
     code(7, 5, 0, 3, 8, 0x49, 19, 2, 24)
     code(8, 0x18, 0)
     abbrev.append(0)
+    leaf = bool(issue and issue.startswith("scalar_"))
     pe = issue == "win"
     va = 0x140001020 if pe else 0x401020
     info = bytearray(struct.pack("<IHBBIB", 0, 5, 1, 8, 0, 1))
@@ -612,16 +613,19 @@ def mixed_record(issue=None):
     single = len(info)
     info += b"\x02\x04\x04"
     record = len(info)
-    info += b"\x03Order\0\x08\x04price\0" + u32(scalar) + b"\x04\0"
+    if leaf:
+        info += b"\x03Order\0\x10\x04price\0" + u32(single if issue == "scalar_field" else wide) + b"\x08\0"
+    else:
+        info += b"\x03Order\0\x08\x04price\0" + u32(scalar) + b"\x04\0"
     pointer = len(info)
     info += b"\x05" + u32(record)
-    info += b"\x06total\0" + u32(scalar) + struct.pack("<QI", va, 6)
+    info += b"\x06total\0" + u32(wide if leaf else scalar) + struct.pack("<QI", va, 6)
 
     def param(name, ref, expr):
         info.extend(b"\x07" + name + b"\0" + u32(ref) + bytes([len(expr)]) + expr)
 
-    param(b"tax", wide, b"\x61")
-    param(b"order", pointer, b"\x55")
+    param(b"v1" if issue == "scalar_collision" else b"tax", single if issue == "scalar_input" else wide, b"\x61")
+    param(b"arg2" if issue == "scalar_collision" else b"order", pointer, b"\x55")
     param(b"fee", single, {"duplicate": b"\x61", "piece": b"\x62\x93\x04",
                            "missing": b""}.get(issue, b"\x62"))
     param(b"units", scalar, b"\x51" if issue == "gpr" else b"\x54")
@@ -634,6 +638,9 @@ def mixed_record(issue=None):
     info[:4] = u32(len(info)-4)
     data = (with_pe if pe else with_elf)({".debug_info": info, ".debug_abbrev": abbrev})
     start = 0x420 if pe else 0x220
+    if leaf:
+        data[start:start+6] = bytes.fromhex("f2 0f 58 47 08 c3")
+        return named_function(data, b"total\0", 6)
     data[start:start+6] = bytes.fromhex("8b 47 04 01 f0 c3")
     return data
 
@@ -1153,6 +1160,12 @@ def check(exe, root):
     assert "[edi=25]" in str(query(sample, "--explain=entry"))
     sample[0x220:0x224] = bytes.fromhex("8d 47 07 c3")
     assert "return " not in str(query(sample)["lines"])
+    # A floating leaf may name a direct read and a separate XMM input
+    # only at their own widths. Preserve temporary and raw slot names.
+    for case, expected in (("ok", "tax + order->price"), ("field", "tax + f64[arg1 + 8]"),
+                           ("input", "xmm0.f64 + order->price"), ("collision", "xmm0.f64 + f64[arg1 + 8]")):
+        answer = query(mixed_record("scalar_"+case))
+        assert expected in str(answer["lines"]), (case, answer)
     for kind in (None, "reference"):
         mixed = mixed_record(kind)
         answer = query(mixed)

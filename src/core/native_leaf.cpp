@@ -1,6 +1,7 @@
 #include "native_function.hpp"
 #include "native_call.hpp"
 #include "native_decode.hpp"
+#include "native_project.hpp"
 #include "native_quotient.hpp"
 #include "native_xmm.hpp"
 #include "native_xref_decode.hpp"
@@ -1304,6 +1305,8 @@ std::string float_term(const Scalar &v, unsigned precedence,bool typed) {
 
 struct FloatState {
     State integers;
+    const Project *types=nullptr;
+    std::uint32_t entry=0;
     std::array<std::uint64_t,9> definitions{};
     std::array<unsigned,9> integer_inputs{0,1,2,4,8};
     std::array<ScalarRegister,8> regs;
@@ -1318,6 +1321,31 @@ struct FloatState {
             regs[i].low={sysv ? "xmm"+std::to_string(i) : "arg"+std::to_string(i+1),0,i+1};
     }
     int xmm(const ZydisDecodedOperand &v) const { return scalar_register(v,integers.sysv); }
+
+    static bool source_name(std::string_view name) {
+        if (name.empty() || name.size()>32) return false;
+        // Keep temporary and unresolved input names unambiguous.
+        for (std::string_view prefix:{"v","arg","xmm"})
+            if (name.size()>prefix.size() && name.starts_with(prefix) &&
+                name.find_first_not_of("0123456789",prefix.size())==name.npos) return false;
+        return true;
+    }
+    std::string_view direct_field(const FunctionOp &op,const ZydisDecodedOperand &v,unsigned bits) const {
+        if (!types || !op.names || op.names->floating_bits!=bits ||
+            v.mem.index!=ZYDIS_REGISTER_NONE || op.names->field.size()>48) return {};
+        const auto id=slot(v.mem.base);
+        if (!id) return {};
+        // A load through a pointer loaded earlier must retain its own
+        // read marker. Only a direct 64-bit input can use a member name.
+        const auto &base=integers.regs[*id];
+        if (base.width!=64 || base.text.size()!=4 || !base.text.starts_with("arg") ||
+            base.text[3]<'1' || base.text[3]>'6') return {};
+        const auto input=types->parameter(entry,base.text[3]-'1');
+        const std::string_view field=op.names->field;
+        if (input.bits!=64 || !source_name(input.name) || !field.starts_with(input.name) ||
+            !field.substr(input.name.size()).starts_with(input.reference ? "." : "->")) return {};
+        return field;
+    }
 
     bool move_integer(std::uint32_t ip,const FunctionOp &op,std::uint64_t bit) {
         if (op.ins.operand_count_visible!=2 || op.ops[0].type!=ZYDIS_OPERAND_TYPE_REGISTER ||
@@ -1371,7 +1399,9 @@ struct FloatState {
                 const unsigned i=value.input-1;
                 if ((used_integers&(1u<<i)) || (argument_bits[i] && argument_bits[i]!=bits)) return {};
                 argument_bits[i]=bits;
-                if (integers.sysv) value.text="xmm"+std::to_string(i)+"."+float_type(bits);
+                const auto name=types ? types->floating_parameter(entry,i,bits) : std::string_view{};
+                if (source_name(name)) value.text=name;
+                else if (integers.sysv) value.text="xmm"+std::to_string(i)+"."+float_type(bits);
                 else value.typed=float_type(bits)+"("+value.text+")";
             }
             if (!value.bits && !value.input) value.text=bits==32 ? "0.0f" : "0.0";
@@ -1405,7 +1435,8 @@ struct FloatState {
             }
             const auto addr=address(integers,op,true,index);
             if (!addr) return {};
-            value.text=float_type(bits)+"["+low_term(*addr,64,0)+"]";
+            if (const auto name=direct_field(op,v,bits); !name.empty()) value.text=name;
+            else value.text=float_type(bits)+"["+low_term(*addr,64,0)+"]";
         }
         return value;
     }
@@ -1732,6 +1763,10 @@ std::optional<std::string> float_leaf(const Image &image,const FunctionCode &cod
     const auto frame=leaf_frame(code,entry);
     FloatState state(image.sysv_abi());
     state.integers.image=&image;
+    if (code.return_hint.floating_bits()) {
+        state.types=code.automatic_types.get();
+        state.entry=entry;
+    }
     unsigned memory_ops=0;
     for (const auto &[ip,op]:code.ops) {
         const auto count=op.ins.operand_count_visible;

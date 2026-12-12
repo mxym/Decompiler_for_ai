@@ -170,7 +170,15 @@ std::unique_ptr<Project> Project::automatic(const Image &image,U32 entry,DebugTy
         if (fp) {
             const auto slot=item.parameters.size()+
                 (info->hidden_result && item.parameters.size()>=unsigned(info->result_after_this));
-            item.declaration+="@xmm"+std::to_string(use_pdb ? slot : xmm);
+            const auto lane=use_pdb ? slot : xmm;
+            item.declaration+="@xmm"+std::to_string(lane);
+            // Keep a separate physical XMM map only for the floating
+            // evaluator. In particular, don't close the Win64 GPR holes.
+            if (fp_result) {
+                if (lane>=8) return {};
+                result->floating_inputs.resize(lane+1);
+                result->floating_inputs[lane]={v.name,v.type=="f32" ? 32u : 64u};
+            }
             ++xmm;
         }
         item.parameters.push_back({v.type,v.name,bits});

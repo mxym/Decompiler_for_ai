@@ -43,38 +43,67 @@ struct Layout {
         return op.no_return || op.ins.meta.category==ZYDIS_CATEGORY_UNCOND_BR ||
                terminal_instruction(op.ins,image.pe.subsystem);
     }
-    // The path can have side exits but no interior entry. Check every
+    // A forward guard may rejoin in the middle of the arm. Every
+    // physical predecessor at that point must come from the prefix
+    // already walked. Do not accept a backward edge or another entry.
+    static bool local_join(It first,It target,unsigned &budget) {
+        if (!target->second.incoming) return true;
+        if (!budget) return false;
+        --budget;
+        unsigned edges=0;
+        for (auto p=first;p!=target;++p) {
+            const auto &op=p->second;
+            if (op.ins.meta.category==ZYDIS_CATEGORY_COND_BR && op.destination==&target->second &&
+                op.direct==target->first) ++edges;
+        }
+        return edges==target->second.incoming;
+    }
+    // The path can have side exits but no exterior entry. Check every
     // physical instruction, including restores hidden by the compact view.
     It last_op(It first) const {
         auto it=first;
+        unsigned budget=8;
         for (unsigned n=0;n<64;++n) {
             const auto &[ip,op]=*it;
             if (named(ip) || (op.ins.meta.category==ZYDIS_CATEGORY_COND_BR &&
                               (!op.direct || !op.destination))) break;
             if (stops(op)) return it;
             ++it;
-            if (it==code.ops.end() || it->first!=std::uint64_t(ip)+op.ins.length || it->second.incoming) break;
+            if (it==code.ops.end() || it->first!=std::uint64_t(ip)+op.ins.length || !local_join(first,it,budget)) break;
         }
         return code.ops.end();
     }
-    bool plain(std::size_t a,std::size_t b,unsigned indent) const {
+    // Admit complete nested if blocks only. An unmatched close would
+    // move code across the boundary of a different region. The caller
+    // separately checks the machine edges and the maximum output depth.
+    bool scope(std::size_t a,std::size_t b,unsigned base,unsigned limit,bool &flat) const {
+        unsigned level=0;
         for (;a<b;++a) {
             const auto &r=row(a);
-            if (r.kind==Kind::Text || r.indented!=indent || r.region!=RegionForm::None ||
-                (r.op && (r.op->loop_latch || (r.op->guard && !r.op->inline_guard)))) return false;
+            if (r.kind==Kind::Text) {
+                if (!level || r.text!="}") return false;
+                --level;
+            } else if (r.region!=RegionForm::None && r.region!=RegionForm::If) return false;
+            if (r.indented!=base+level || (r.op && r.op->loop_latch)) return false;
+            if (r.conditional() && (r.region==RegionForm::If || (r.op->guard && !r.op->inline_guard))) {
+                if (++level>limit) return false;
+                flat=false;
+            }
         }
-        return true;
+        return !level;
     }
     bool fallthrough(const Row &head,U32 join) const {
         auto it=code.ops.find(head.rva);
         for (unsigned j=0;j<2u*head.op->comparisons && it!=code.ops.end() && &it->second!=head.op;++j) ++it;
         if (it==code.ops.end() || &it->second!=head.op) return false;
         std::uint64_t ip=std::uint64_t(it->first)+it->second.ins.length;
+        const auto start=std::next(it);
+        unsigned budget=8;
         for (unsigned n=0;ip<join && n<64;++n) {
             ++it;
             if (it==code.ops.end() || it->first!=ip || named(it->first) || stops(it->second)) return false;
             const auto &op=it->second;
-            if (op.incoming!=unsigned(!n && head.op->pair==FunctionOp::Bypass) ||
+            if ((n ? !local_join(start,it,budget) : op.incoming!=unsigned(head.op->pair==FunctionOp::Bypass)) ||
                 (op.ins.meta.category==ZYDIS_CATEGORY_COND_BR && (!op.direct || !op.destination))) return false;
             ip+=it->second.ins.length;
         }
@@ -84,7 +113,7 @@ struct Layout {
 
 struct Arm {
     std::size_t test,block,last,join;
-    bool rejoins;
+    bool rejoins,flat;
 };
 std::optional<Arm> analyze(const Layout &view,std::size_t test,std::size_t enclosing_join=0) {
     const auto &head=view.row(test);
@@ -105,7 +134,9 @@ std::optional<Arm> analyze(const Layout &view,std::size_t test,std::size_t enclo
     if (tail.folded || view.code.transfers.contains(ip)) return {};
     auto last=block;
     while (last+1<view.size && view.row(last+1).rva<=ip) ++last;
-    if (last==block || (block<=test && test<=last) || !view.plain(block+1,last+1,0)) return {};
+    bool flat=true;
+    const auto limit=enclosing_join ? 0u : 3u-head.indented;
+    if (last==block || (block<=test && test<=last) || !view.scope(block+1,last+1,0,limit,flat)) return {};
     const auto &final=view.row(last);
     if (enclosing_join) {
         // The suffix of either parent arm already ends at this join.
@@ -113,7 +144,7 @@ std::optional<Arm> analyze(const Layout &view,std::size_t test,std::size_t enclo
         if (tail.ins.mnemonic!=ZYDIS_MNEMONIC_JMP || final.op!=&tail || final.kind!=Kind::Statement ||
             final.compact_exit() || !tail.destination || tail.direct!=view.row(enclosing_join).rva ||
             last==block+1 || last-block>7) return {};
-        return Arm{test,block,last,enclosing_join,true};
+        return Arm{test,block,last,enclosing_join,true,flat};
     }
     if (tail.ins.mnemonic==ZYDIS_MNEMONIC_JMP) {
         if (final.op!=&tail || final.kind!=Kind::Statement || final.compact_exit()) return {};
@@ -122,8 +153,8 @@ std::optional<Arm> analyze(const Layout &view,std::size_t test,std::size_t enclo
             const auto join=view.label(*tail.direct);
             if (join<view.size && join>test && (join<block || block<test) &&
                 join-test<=17 && view.row(join).indented==head.indented &&
-                view.plain(test+1,join,head.indented) && view.fallthrough(head,*tail.direct))
-                return Arm{test,block,last,join,true};
+                view.scope(test+1,join,head.indented,limit,flat) && view.fallthrough(head,*tail.direct))
+                return Arm{test,block,last,join,true,flat};
         }
         // Do not trade a single transfer for an empty conditional.
         if (last==block+1) return {};
@@ -131,7 +162,7 @@ std::optional<Arm> analyze(const Layout &view,std::size_t test,std::size_t enclo
     // Preserve the final transfer if the continuation is elsewhere.
     // Keep large cold paths outside the first page of the hot path.
     if (last-block>6) return {};
-    return Arm{test,block,last,test+1,false};
+    return Arm{test,block,last,test+1,false,flat};
 }
 
 } // namespace
@@ -150,7 +181,7 @@ void compact_alternatives(const Image &image,const FunctionCode &code,FunctionBo
         const auto arm=analyze(view,i);
         if (!arm) continue;
         if (used.empty()) used.resize(view.size);
-        const auto &[test,block,last,join,rejoins]=*arm;
+        const auto &[test,block,last,join,rejoins,flat]=*arm;
         const auto busy=[&](std::size_t a,std::size_t b) {
             return std::any_of(used.begin()+a,used.begin()+b,[](auto x){return x!=0;});
         };
@@ -167,7 +198,7 @@ void compact_alternatives(const Image &image,const FunctionCode &code,FunctionBo
     // removed safely. Keep detached work bounded on the first page.
     std::vector<Arm> nested;
     for (const auto &a:arms) {
-        if (!a.rejoins || view.row(a.test).indented>=3) continue;
+        if (!a.rejoins || !a.flat || view.row(a.test).indented>=3) continue;
         unsigned removed=1,budget=12;
         auto collect=[&](std::size_t first,std::size_t end) {
             auto depth=1u+view.row(a.test).indented;
@@ -208,12 +239,12 @@ void compact_alternatives(const Image &image,const FunctionCode &code,FunctionBo
         const bool two=a.join>i+1;
         head.structure(two ? RegionForm::If : RegionForm::Taken);
         append(std::move(head));
-        auto indent=[&](std::size_t first,std::size_t after) {
+        auto indent=[&](std::size_t first,std::size_t after,unsigned base) {
             auto level=static_cast<std::uint8_t>(depth+1);
             bool chain=false;
             for (auto j=first;j<after;++j) {
                 auto row=view.row(j);
-                row.indented=level;
+                row.indented=static_cast<std::uint8_t>(level+row.indented-base);
                 if (child==nested.end() || child->test!=j) {
                     append(std::move(row));
                     continue;
@@ -238,10 +269,10 @@ void compact_alternatives(const Image &image,const FunctionCode &code,FunctionBo
                 append({.rva=view.row(after).rva,.kind=Kind::Text,.indented=--level,.op=nullptr,.text="}"});
         };
         if (two) {
-            indent(i+1,a.join);
+            indent(i+1,a.join,depth);
             append({.rva=view.row(a.block).rva,.kind=Kind::Text,.indented=depth,.op=nullptr,.text="} else {"});
         }
-        indent(a.block+1,a.last+!a.rejoins);
+        indent(a.block+1,a.last+!a.rejoins,0);
         append({.rva=view.row(a.last).rva,.kind=Kind::Text,.indented=depth,.op=nullptr,.text="}"});
         i=a.join-1;
     }

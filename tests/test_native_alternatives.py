@@ -442,6 +442,40 @@ def check_detached(exe, root):
     assert "goto L1008" in annotated and annotated.count("// supplement") == 1, annotated
 
 
+def check_nested_arms(exe, root):
+    # An internal forward guard can be in either arm. Its join has no
+    # predecessor outside that arm. Keep the independent guard and all
+    # its stores when moving the detached code into display order.
+    far = "85 c9 74 06 89 02 89 42 08 c3 45 85 c0 74 06 89 42 0c 89 42 10 89 42 04 eb ec"
+    near = "85 c9 74 11 45 85 c0 74 06 89 42 0c 89 42 10 89 02 89 42 08 c3 89 42 04 eb f7"
+    # Branch directly to the inner continuation, or to its second store.
+    data, sites = program([bytes.fromhex(s) for s in
+                           (far, near, "45 85 c9 74 15 "+far, "45 85 c9 74 12 "+far)])
+    path = root/"nested.dll"
+    path.write_bytes(data)
+
+    def run(commands):
+        out = subprocess.check_output([exe, path, "--session-compact"],
+                                      input=("\n".join(commands)+"\n").encode(), timeout=30)
+        return [json.loads(l)["lines"][0] for l in out.splitlines()]
+
+    inner = " if (r8d) {\n  [rdx+12]=eax\n  [rdx+16]=eax\n }\n"
+    for i, ip in enumerate(sites[:2]):
+        commands = [f"decompile {ip:x}", f"explain {ip:x} 30", f"decompile {ip:x}"]
+        full, brief, again = run(commands)
+        assert full == again and "goto" in full["text"], full
+        expected = ("if (ecx) {\n" + (inner if i else "") + " [rdx]=eax\n} else {\n" +
+                    ("" if i else inner) + " [rdx+4]=eax\n}\n[rdx+8]=eax\nret")
+        assert brief["text"] == expected, brief
+        pages = run([f"explain {ip:x} 1"]+["next"]*(len(expected.splitlines())-1))
+        assert "\n".join(r["text"] for r in pages) == expected, pages
+        p = next(r for r in pages if "[rdx+16]" in r["text"])
+        assert p["rva"] == ip+(12 if i else 18), p
+    for ip in sites[2:]:
+        result = run([f"explain {ip:x} 48"])[0]["text"]
+        assert "goto" in result and result.count("[rdx+16]")==1, result
+
+
 def check_detached_chain(exe, root):
     # Both sides of an outer branch have their own detached stores, all
     # continuing at the same final write. One variant has another entry
@@ -552,6 +586,7 @@ if __name__ == "__main__":
         check_regions(Path(sys.argv[1]).resolve(), Path(folder))
         check_shared_closes(Path(sys.argv[1]).resolve(), Path(folder))
         check_detached(Path(sys.argv[1]).resolve(), Path(folder))
+        check_nested_arms(Path(sys.argv[1]).resolve(), Path(folder))
         check_detached_chain(Path(sys.argv[1]).resolve(), Path(folder))
         check_detached_exits(Path(sys.argv[1]).resolve(), Path(folder))
         check_status_reads(Path(sys.argv[1]).resolve(), Path(folder))

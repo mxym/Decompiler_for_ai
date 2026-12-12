@@ -796,6 +796,8 @@ def check(exe, root):
         assert f"PDB {spelling} orders::Invoice::mix(" in answer["scope"], answer
         assert "this->price +0xc read32" in body(query("--fields=1140"))
         assert ("return " in body(answer)) == (tid == 0x40), answer  # MOVSS does not establish a double
+        if tid == 0x40:
+            assert "return this->price" in body(answer), answer
         override = query("--explain=1140", "--project="+str(manual))
         assert "PDB " not in override["scope"] and "XMM0" not in override["scope"]
     # A result from a corroborated method is independent of its floating

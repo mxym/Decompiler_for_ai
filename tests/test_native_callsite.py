@@ -387,6 +387,43 @@ def check_member_addresses(exe, root):
         assert "&bill" not in text(a)+text(b), (setup, a, b)
 
 
+def check_untyped_wrapper(exe, root):
+    from test_native_pdb import image, pdb
+
+    path = root/"wrapper.dll"
+    symbols = path.with_suffix(".pdb")
+    symbols.write_bytes(pdb())
+
+    def caller(setup, tail="31 d2 c3"):
+        # 1040 has runtime bounds but no PDB procedure. Its direct
+        # target at 1020 has a complete post(Invoice*, u32) declaration.
+        data = image(symbols)
+        prefix = bytes.fromhex(setup)
+        call = b"\xe8"+struct.pack("<i", 0x1020-0x1040-len(prefix)-5)
+        code = prefix+call+bytes.fromhex(tail)
+        table = struct.unpack_from("<I", data, 0x98+240+40+20)[0]
+        assert len(code) <= 16 and struct.unpack_from("<I", data, table+4*12)[0] == 0x1040
+        struct.pack_into("<I", data, table+4*12+4, 0x1040+len(code))
+        data[576:576+len(code)] = code
+        path.write_bytes(data)
+        return run(exe, path, ["explain 1040", "decompile 1040"])
+
+    setup = "89 da 48 89 e9"
+    a, b = caller(setup)
+    assert "+0x1020 -> post(rbp,ebx)" in text(a) and "post(rbp, ebx);" in text(b), (a, b)
+    first, raw = run(exe, path, ["decompile 1040 1", "asm @1 3"])
+    assert first["lines"][0]["rva"] == 0x1040
+    assert [v["rva"] for v in raw["lines"]] == [0x1040, 0x1042, 0x1045]
+    assert "post(rbp, entry.ecx);" in text(caller("89 cb "+setup)[1])
+    # The untyped caller can still expose RDX as a secondary result.
+    assert "post(rbp, edx = ebx);" in text(caller(setup, "c3")[1])
+    for code in ("48 89 d9", "89 da 89 e9", setup+" 45 31 c0"):
+        # Missing amount, truncated pointer, or an extra register.
+        assert "call(sub_1020," in text(caller(code)[1]), code
+    symbols.write_bytes(pdb(age=4))
+    assert "call(sub_1020," in text(caller(setup)[1])
+
+
 def check_guarded_signature(exe, root):
     from test_native_pdb import image, pdb
 
@@ -929,6 +966,7 @@ if __name__ == "__main__":
         check_bound_results(Path(sys.argv[1]).resolve(), Path(tmp))
         check_narrow_arguments(Path(sys.argv[1]).resolve(), Path(tmp))
         check_member_addresses(Path(sys.argv[1]).resolve(), Path(tmp))
+        check_untyped_wrapper(Path(sys.argv[1]).resolve(), Path(tmp))
         check_guarded_signature(Path(sys.argv[1]).resolve(), Path(tmp))
         check_call_setup_extras(Path(sys.argv[1]).resolve(), Path(tmp))
         check_repeated_imports(Path(sys.argv[1]).resolve(), Path(tmp))
