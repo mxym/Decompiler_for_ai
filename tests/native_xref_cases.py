@@ -412,7 +412,12 @@ def check_xref_cases(exe, tmp, image):
                                ("middle","83 f9 01 76 00",{2,3}),
                                ("odd","f6 c1 01 74 00",{1,3}),
                                ("hole","83 f9 02 74 00",{0,1,3}),
-                               ("low","f6 c1 02 75 00",{0,1})):
+                               ("low","f6 c1 02 75 00",{0,1}),
+                               ("doubled","83 f9 03 74 00",{0,2}),
+                               ("twice-plus-one","83 f9 00 74 00",{1,3}),
+                               ("blocked","83 f9 01 74 00",set()),
+                               ("masked","83 f9 03 74 00",{0,1}),
+                               ("force-bit","83 f9 00 74 00",{2,3})):
         for reverse in (False,True):
             data=fresh()
             targets=[0x1080+i*16 for i in range(4)]
@@ -420,13 +425,19 @@ def check_xref_cases(exe, tmp, image):
                 struct.pack_into("<Q",data,0x420+16*i,base+target)
                 code(data,target,b"\xc3")
             checks=[bytes.fromhex(s) for s in ("83 f9 03 77 00",check)]
-            if reverse: checks.reverse()
-            body=bytearray(b"".join(checks))+bytes.fromhex("89 c9")
+            if reverse:
+                checks.reverse()
+                # A read of an unrelated field between two guards.
+                checks.insert(1,bytes.fromhex("8b 32"))
+            producer=bytes.fromhex({"doubled":"01 c9","twice-plus-one":"8d 4c 09 01",
+                                    "blocked":"b9 01 00 00 00","masked":"83 e1 01",
+                                    "force-bit":"83 c9 02"}.get(kind,""))
+            body=bytearray(producer+b"".join(checks))+bytes.fromhex("89 c9")
             body+=relative(bytes.fromhex("48 8d 1d"),0x1000+len(body),0x2020)
             body+=bytes.fromhex("48 c1 e1 04 48 01 cb")
             site=0x1000+len(body)
             body+=bytes.fromhex("ff 13")
-            for j in (len(checks[0]),sum(map(len,checks))):
+            for j in (len(producer)+len(checks[0]),len(producer)+sum(map(len,checks))):
                 body[j-1]=len(body)-j
             code(data,0x1000,body+b"\xc3")
             key=f"index-filter-{kind}-{reverse}"
