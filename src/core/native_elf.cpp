@@ -201,9 +201,13 @@ void unindexed_frames(const Image &image,NativeSymbols &table,const Sections &se
     }
 }
 
-struct FrameIndex {
+} // namespace
+
+struct ElfFrames {
     Bytes header,records;
     U32 base=0,frame=0,count=0;
+    U32 resolver=0,through=0;
+    std::vector<std::pair<U32,U32>> stubs;
     std::int64_t start(U32 i) const {
         return std::int64_t(base)+field<std::int32_t>(header,12+8*i);
     }
@@ -212,10 +216,31 @@ struct FrameIndex {
         if (at<0 || U64(at)>=records.size()) return {};
         return static_cast<U32>(at);
     }
+    U32 after(U32 rva) const {
+        U32 lo=0,hi=count;
+        while (lo<hi) {
+            const auto mid=lo+(hi-lo)/2;
+            if (start(mid)<=rva) lo=mid+1;
+            else hi=mid;
+        }
+        return lo;
+    }
+    std::optional<std::pair<U32,U32>> read(const Image &image,U32 i) const {
+        const auto pc=start(i);
+        const auto off=offset(i);
+        if (pc<0 || pc>=image.pe.image_size || !off) return {};
+        const auto rva=static_cast<U32>(pc);
+        const auto next=std::upper_bound(stubs.begin(),stubs.end(),std::pair{rva,UINT32_MAX});
+        if (next!=stubs.begin() && rva<std::prev(next)->second) return {};
+        const auto range=frame_range(image,records,frame,*off);
+        if (!range || range->first!=rva || (through && rva==resolver && range->second>=through)) return {};
+        return range;
+    }
 };
 
+namespace {
 // Distinguish an absent index (empty header) from a malformed one.
-std::optional<FrameIndex> frame_index(const Image &image,NativeSymbols *table) {
+std::optional<ElfFrames> frame_index(const Image &image,NativeSymbols *table) {
     const auto file=image.bytes;
     const auto ph=slice(file,field<U64>(file,32),U64(field<U16>(file,56))*56);
     Bytes header;
@@ -233,42 +258,52 @@ std::optional<FrameIndex> frame_index(const Image &image,NativeSymbols *table) {
     }
     // version 1, PC-relative signed 32-bit EH pointer, unsigned count,
     // then pairs of signed 32-bit offsets from the header's address.
-    if (header.empty()) return FrameIndex{};
+    if (header.empty()) return ElfFrames{};
     if (field<U32>(header,0)!=0x3b031b01) return {};
     const auto count=field<U32>(header,8);
     if (count>(header.size()-12)/8) return {};
-    if (count>MaxSymbols) { if (table) table->mark_limited(); return {}; }
+    if (count>MaxSymbols) {
+        if (table) table->mark_limited();
+        else if (!image.symbols->load(image).large_frames) return {};
+        // Bound the one-time ordering check to 64 MiB of index entries.
+        if (count>8*MaxSymbols) return {};
+    }
     const auto frame=std::int64_t(base)+4+field<std::int32_t>(header,4);
     if (frame<0 || frame>=image.pe.image_size) return {};
     const auto rva=static_cast<U32>(frame);
-    return FrameIndex{header,image.at(rva),base,rva,count};
+    return ElfFrames{header,image.at(rva),base,rva,count,0,0,{}};
 }
 
 struct PltResolver { U32 start=0, through=0; };
 
 void frame_ranges(const Image &image,NativeSymbols &table,const Sections &sections,PltResolver resolver={}) {
-    const auto index=frame_index(image,&table);
+    auto index=frame_index(image,&table);
     if (!index) return;
     if (index->header.empty()) return unindexed_frames(image,table,sections);
     // GNU linkers can emit one FDE for an entire bank of independently
     // callable PLT stubs. Its first stub does not own the others.
-    std::vector<std::pair<U32,U32>> stubs;
+    index->resolver=resolver.start;
+    index->through=resolver.through;
+    auto &stubs=index->stubs;
     for (const auto &s:table.sections)
         if (plt_section(s.name))
             stubs.emplace_back(s.rva,s.rva+s.size);
     std::sort(stubs.begin(),stubs.end());
-    for (U32 i=0;i<index->count;++i) {
-        const auto start=index->start(i);
-        const auto offset=index->offset(i);
-        if (start<0 || start>=image.pe.image_size || !offset) continue;
-        const auto rva=static_cast<U32>(start);
-        const auto next=std::upper_bound(stubs.begin(),stubs.end(),std::pair{rva,UINT32_MAX});
-        if (next!=stubs.begin() && rva<std::prev(next)->second) continue;
-        if (resolver.through && rva==resolver.start) {
-            const auto range=frame_range(image,index->records,index->frame,*offset);
-            if (range && range->second>=resolver.through) continue;
+    if (index->count>MaxSymbols) {
+        // A remote duplicate or reversal would make a binary lookup
+        // ambiguous. Check all keys, but decode only the requested FDE.
+        std::int64_t previous=-1;
+        for (U32 i=0;i<index->count;++i) {
+            const auto pc=index->start(i);
+            if (pc<=previous || pc>=image.pe.image_size) return;
+            previous=pc;
         }
-        add_indexed_frame(image,table,index->records,index->frame,*offset,rva);
+        table.large_frames=std::make_shared<ElfFrames>(std::move(*index));
+        return;
+    }
+    for (U32 i=0;i<index->count;++i) {
+        if (auto range=index->read(image,i))
+            table.add_function(range->first,range->second-range->first,{});
     }
 }
 
@@ -611,6 +646,42 @@ void read_symbols(const Image &image,NativeSymbols &table) {
     }
 }
 } // namespace
+
+std::optional<std::pair<U32,U32>> merged_elf_range(
+    const Image &image,U32 rva,std::optional<std::pair<U32,U32>> known) {
+    const auto &index=*image.symbols->large_frames;
+    if (known) {
+        const auto next=index.after(known->first);
+        if (next==index.count || index.start(next)>=known->second) {
+            // A conflicting sized symbol and FDE invalidate both lengths.
+            if (next && index.start(next-1)==known->first) {
+                const auto frame=index.read(image,next-1);
+                if (frame && frame->second!=known->second) return {};
+            }
+            return known;
+        }
+        // The old symbol spans another root. An independent FDE starting
+        // at that later root may still own the requested address.
+    }
+    const auto next=index.after(rva);
+    if (!next) return {};
+    const auto frame=index.read(image,next-1);
+    if (!frame || rva>=frame->second || (next<index.count && index.start(next)<frame->second)) return {};
+    // Include the start itself. A symbol with no usable length may have
+    // conflicting aliases, and cannot be silently replaced by this FDE.
+    const auto &roots=image.symbols->entries();
+    const auto it=std::lower_bound(roots.begin(),roots.end(),frame->first);
+    if (it!=roots.end() && *it<frame->second) return {};
+    return frame;
+}
+
+std::optional<U32> next_elf_frame(const Image &image,U32 rva) {
+    const auto &index=*image.symbols->large_frames;
+    const auto next=index.after(rva);
+    if (next<index.count)
+        if (auto frame=index.read(image,next)) return frame->first;
+    return {};
+}
 
 std::optional<std::pair<U32,U32>> indexed_elf_fde(const Image &image,U32 entry) {
     if (!image.is_elf()) return {};

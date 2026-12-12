@@ -91,7 +91,69 @@ def check_loaded_object(exe, root):
         assert len(whole["lines"]) == 1, whole
 
 
+def check_object_inputs(exe, root):
+    path = root / "balances.bin"
+    env = dict(os.environ, DFA_CACHE=str(root/"cache"))
+
+    def install(body):
+        path.write_bytes(program([bytes.fromhex(body)])[0])
+
+    def read(*commands):
+        out = subprocess.check_output([exe, path, "--session-compact"], env=env,
+                                      input=("\n".join(commands)+"\n").encode(), timeout=30)
+        return list(map(json.loads, out.splitlines()))
+
+    def body():
+        answer, = read("decompile 1000 40")
+        return "\n".join(row["text"] for row in answer["lines"])
+
+    # The original RCX is dead when RBX supplies the other two addresses.
+    start = "53 48 89 cb 8b 41 04 31 c9 03 43 08 "
+    finish = " 89 43 0c 5b c3"
+    install(start+finish)
+    a, fields, again, page, raw = read("explain 1000", "fields 1000", "explain 1000",
+                                       "explain 1000 1 2", "asm @1 1")
+    f, b = read("fields 1000", "explain 1000")
+    assert a == again == b and fields == f, (a, b, fields, f)
+    assert "Win64 inputs" in a["scope"] and "[arg1+12]=eax" in str(a["lines"]), a
+    assert page["lines"] == [{"rva": 0x1004, "text": "eax=[arg1+4]"}], page
+    assert raw["lines"][0]["rva"] == 0x1004 and "rcx" in str(raw["lines"]), raw
+    assert "mem32[arg1+8]" in body()
+    view = json.loads(subprocess.check_output([exe, path, "--explain=entry", "--from=1001", "--json"],
+                                              env=env, timeout=30))
+    assert "fragment" in view["scope"] and "arg1" not in str(view["lines"]), view
+
+    # Partial and implicit writes, disagreeing paths, a changed address
+    # in the loop, and reloading another pointer all break the alias.
+    for edit in ("b3 01", "b7 02", "66 bb 08 00", "89 d3", "48 8b 5b 10",
+                 "85 d2 74 03 48 89 d3", "03 43 10 48 83 c3 04 ff ca 75 f5",
+                 "48 89 5c 24 20 88 44 24 23 48 8b 5c 24 20"):
+        install(start+edit+finish)
+        text = body()
+        assert "[arg1+8]" in text and "[rbx+12]" in text and "[arg1+12]" not in text, (edit, text)
+        if edit.startswith("03 "):
+            assert "[rbx+16]" in text, text
+    install(start+"03 43 10 ff ca 75 f9"+finish)
+    text = body()
+    assert "[arg1+16]" in text and "[arg1+12]" in text, text
+    for code, reg in (("48 89 ca 8b 41 04 03 42 08 99 8b 42 0c c3", "rdx"),
+                      ("49 89 ca 8b 41 04 41 03 42 08 ff d0 41 8b 42 0c c3", "r10")):
+        install(code)
+        text = body()
+        assert "[arg1+4]" in text and f"[{reg}+12]" in text and "[arg1+12]" not in text, text
+
+    data = elf()
+    code = bytes.fromhex("53 48 89 fb 8b 47 04 31 ff 03 43 08 5b c3")
+    data[0x220:0x220+len(code)] = code
+    for pos in (0x440, 0x540):
+        struct.pack_into("<Q", data, pos, len(code))
+    path.write_bytes(data)
+    answer, = read("explain 1020")
+    assert "SysV integer inputs" in answer["scope"] and "[arg1+8]" in str(answer["lines"]), answer
+
+
 def check(exe, root):
+    check_object_inputs(exe, root)
     path=root/"billing.dll"
     env=dict(os.environ,DFA_CACHE=str(root/"cache"))
 

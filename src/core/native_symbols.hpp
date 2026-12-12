@@ -10,6 +10,7 @@
 
 namespace dfa::native {
 struct Image;
+struct ElfFrames;
 
 // ELF and Mach-O names refer to the mapped input. Layout and named sections
 // are cheap to inspect. Read function and symbol tables only on first use.
@@ -20,6 +21,8 @@ struct NativeSymbols {
     Format format;
     bool has_entry = false;
     std::vector<Section> sections;
+    // Oversized GNU unwind indices stay mapped. Published by load().
+    std::shared_ptr<const ElfFrames> large_frames;
 
     NativeSymbols(Format format,Reader reader) : format(format), reader(reader) {}
     void add_function(std::uint32_t rva,std::uint32_t size,std::string_view name);
@@ -32,6 +35,7 @@ struct NativeSymbols {
     std::optional<std::pair<std::uint32_t,std::uint32_t>> function(std::uint32_t rva) const;
     std::optional<std::uint32_t> resolve(std::string_view name) const;
     std::string_view label(std::uint32_t rva) const;
+    std::pair<std::string_view,std::string_view> alias_pair(std::uint32_t rva) const;
     std::string_view slot_name(std::uint32_t rva) const;
     std::optional<std::uint32_t> slot(std::string_view name) const;
 
@@ -43,6 +47,7 @@ private:
     std::vector<std::uint32_t> starts;
     std::vector<std::pair<std::string_view,std::uint32_t>> names;
     std::vector<std::uint32_t> by_address;
+    std::vector<std::uint32_t> ambiguous_names;
     std::vector<std::pair<std::uint32_t,std::string_view>> slots;
     mutable std::once_flag slot_once;
     mutable std::vector<std::uint32_t> slots_by_name;

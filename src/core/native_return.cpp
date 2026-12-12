@@ -113,8 +113,9 @@ bool selectable(const FunctionCode &code,const BodyRow &row,const BodyRow &ret,u
     if (op.ops[0].type!=ZYDIS_OPERAND_TYPE_REGISTER || op.ops[0].size!=width ||
         ZydisRegisterGetLargestEnclosing(ZYDIS_MACHINE_MODE_LONG_64,op.ops[0].reg.value)!=ZYDIS_REGISTER_RAX ||
         op.ops[0].reg.value==ZYDIS_REGISTER_AH) return false;
-    const auto cmp=code.ops.find(row.rva);
-    return std::uint64_t(row.rva)+cmp->second.ins.length+op.ins.length==ret.rva;
+    const auto anchor=std::next(code.ops.find(row.rva),row.count-1);
+    const auto ip=std::uint64_t(anchor->first)+(op.compare_back ? 0u : anchor->second.ins.length);
+    return ip+op.ins.length==ret.rva;
 }
 
 bool anchored(const Image &image,const FunctionCode &code,U32 ip) {
@@ -127,7 +128,8 @@ bool anchored(const Image &image,const FunctionCode &code,U32 ip) {
 // if it also supplies either operand or the address of the comparison.
 bool zeroed_comparison(const Image &image,const FunctionCode &code,const std::vector<BodyRow> &rows,
                        std::size_t i) {
-    if (i<2 || rows[i-1].kind!=Kind::Select || rows[i-2].kind!=Kind::Statement ||
+    if (i<2 || rows[i-1].kind!=Kind::Select || rows[i-1].op->compare_back ||
+        rows[i-2].kind!=Kind::Statement ||
         rows[i-2].indented!=rows[i-1].indented || !selectable(code,rows[i-1],rows[i],8)) return false;
     const auto &zero=rows[i-2];
     const auto &op=*zero.op;

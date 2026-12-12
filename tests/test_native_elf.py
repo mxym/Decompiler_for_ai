@@ -62,6 +62,52 @@ def framed():
     return data
 
 
+def check_large_index(path, query):
+    from array import array
+
+    # Exceed the materialization budget. Only the requested refund FDE
+    # has a usable offset. The adjacent RET belongs to a different routine.
+    count = (1 << 20) + 1
+    size = 12 + count*8
+    data = image(0)
+    struct.pack_into("<H", data, 56, 4)
+    struct.pack_into("<I", data, 0x700+3*64+4, 0)  # hide static symbols
+    desc = (4, 0x1000, 0x2000, 0x2000)
+    struct.pack_into("<IIQQQQQQ", data, 64+2*56, 1, *desc, size+40, size+40, 4)
+    struct.pack_into("<IIQQQQQQ", data, 64+3*56, 0x6474e550, *desc, size, size, 4)
+    keys = array("i", (0, 0))*count
+    keys[::2] = array("i", range(0x1030-0x2000, 0x1030-0x2000+count*4, 4))
+    keys[1] = size+20
+    keys[2] += 2
+    if sys.byteorder != "little":
+        keys.byteswap()
+    with path.open("wb") as out:
+        out.write(data)
+        out.seek(0x1000)
+        out.write(struct.pack("<IiI", 0x3b031b01, size-4, count))
+        keys.tofile(out)
+        out.write(struct.pack("<II12s", 16, 0, bytes.fromhex("01 7a 52 00 01 78 10 01 1b")))
+        out.write(struct.pack("<IIiiI", 16, 24, 0x1030-(0x2000+size+28), 5, 0))
+
+    def extent():
+        answer = query("--function-asm=1030")
+        assert "metadata budget" in answer["scope"], answer
+        return "inferred extent" in answer["scope"], [row["rva"] for row in answer["lines"]]
+
+    def put(at, value):
+        with path.open("r+b") as out:
+            out.seek(at)
+            out.write(struct.pack("<I", value))
+
+    assert extent() == (False, [0x1030])
+    assert query("--function-asm=1032")["lines"][0]["rva"] == 0x1030
+    put(0x700+3*64+4, 2)  # the static symbol says six bytes
+    assert extent() == (True, [0x1030, 0x1035])
+    put(0x700+3*64+4, 0)
+    put(0x1000+size-8, 0)  # remote out-of-order key
+    assert extent() == (True, [0x1030, 0x1035])
+
+
 def cleanup_frame():
     # The five-byte cleanup ends in a CALL. The RET following it is
     # outside the indexed range, even with all symbol tables removed.
@@ -380,6 +426,7 @@ def check(exe, root):
     check_cleanup_widths(path, query)
     check_unindexed(path, query)
     check_lazy_plt(path, query)
+    check_large_index(path, query)
 
     data = linked()
     path.write_bytes(data)

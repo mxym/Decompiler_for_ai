@@ -46,9 +46,15 @@ const NativeSymbols &NativeSymbols::load(const Image &image) {
         // into a query. Neither address should advertise that spelling.
         for (std::size_t i=0;i<names.size();++i) {
             if ((i && names[i-1].first==names[i].first) ||
-                (i+1<names.size() && names[i+1].first==names[i].first)) continue;
+                (i+1<names.size() && names[i+1].first==names[i].first)) {
+                // Such a spelling still counts as an extra alias when
+                // checking whether a pair is the entire set at this RVA.
+                if (format==Format::Elf) ambiguous_names.push_back(names[i].second);
+                continue;
+            }
             by_address.push_back(static_cast<std::uint32_t>(i));
         }
+        std::sort(ambiguous_names.begin(),ambiguous_names.end());
         std::sort(by_address.begin(),by_address.end(),[&](auto a,auto b){return names[a].second<names[b].second;});
     });
     return *this;
@@ -84,6 +90,15 @@ std::string_view NativeSymbols::label(std::uint32_t rva) const {
     if (it==by_address.end() || names[*it].second!=rva ||
         (it+1!=by_address.end() && names[*(it+1)].second==rva)) return {};
     return names[*it].first;
+}
+
+std::pair<std::string_view,std::string_view> NativeSymbols::alias_pair(std::uint32_t rva) const {
+    const auto it=std::lower_bound(by_address.begin(),by_address.end(),rva,
+                                  [&](auto i,auto address){return names[i].second<address;});
+    if (by_address.end()-it<2 || names[*it].second!=rva || names[it[1]].second!=rva ||
+        (it+2!=by_address.end() && names[it[2]].second==rva) ||
+        std::binary_search(ambiguous_names.begin(),ambiguous_names.end(),rva)) return {};
+    return {names[*it].first,names[it[1]].first};
 }
 
 std::string_view NativeSymbols::slot_name(std::uint32_t rva) const {

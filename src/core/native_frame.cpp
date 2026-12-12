@@ -489,7 +489,9 @@ void copy_rows(const Image &image,const FunctionCode &code,const FunctionBody &b
             row.region==RegionForm::None)
             for (unsigned i=0;i<n;++i) if (copies[i].ip==row.rva) single|=copies[i].bit;
         if (row.kind==BodyRowKind::Assembly || row.kind==BodyRowKind::Select) {
-            const auto &op=std::next(code.ops.find(row.rva),row.kind==BodyRowKind::Select ? row.count-1 : 0)->second;
+            auto it=std::next(code.ops.find(row.rva),row.kind==BodyRowKind::Select ? row.count-1 : 0);
+            if (row.kind==BodyRowKind::Select && row.op->compare_back) std::advance(it,-int(row.op->compare_back));
+            const auto &op=it->second;
             for (unsigned j=0;j<op.ins.operand_count_visible;++j) active&=~operands(op.ops[j]);
         }
     }

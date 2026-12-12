@@ -76,6 +76,30 @@ def check(exe, root):
     full = text(query("31 c0 85 d2 74 02 b0 03", "u16")[1])
     assert "al = 3" in full and "return ax;" in full, full
 
+    # A register comparison can be scheduled on either side of an
+    # independent default. Keep the physical source of a memory CMOV.
+    choose = "41 0f 45 c0"  # cmovnz eax,r8d
+    for prepare in ("85 d2 b8 07000000 ", "b8 07000000 85 d2 "):
+        compact, full, page, raw = query(prepare+choose, commands=[
+            "explain 1000", "decompile 1000", "explain 1000 1 1", "asm @1 3"])
+        assert text(compact) == "entry->paid=cost\nreturn (cost ? r8d : 7)", compact
+        assert text(full).endswith("return (cost != 0 ? r8d : 7);"), full
+        assert text(page) == text(compact).splitlines()[-1]
+        assert raw["lines"][0]["rva"] == page["lines"][0]["rva"]
+        assert "cmovnz eax, r8d" in text(raw), raw
+    for tail in ("85 d2 b2 01 "+choose,             # low byte of comparison changed
+                 "85 d2 b6 01 "+choose,             # high byte of comparison changed
+                 "39 51 08 b8 07000000 "+choose,    # comparison reads memory
+                 "85 d2 b8 07000000 0f 45 41 08",   # unconditional memory read
+                 "85 d2 b8 07000000 "+choose+" 11 d0",  # ADC observes carry
+                 "45 85 c0 74 02 85 d2 b8 07000000 "+choose):  # second entry
+        full = text(query(tail)[1])
+        assert "cmovnz" in full and " ? " not in full, (tail, full)
+    full = text(query("85 d2 41 b8 07000000 0f 95 c0", "u8")[1])
+    assert "r8d = 7;" in full and "return (cost != 0);" in full, full
+    full = text(query("85 d2 b8 07000000 "+choose, note="1003 ; still here\n")[1])
+    assert "still here" in full and "cmovnz" in full, full
+
     # SETcc only changes AL. It may stand for a wider 0/1 result after
     # a dominating zero, unless the comparison itself depends on that zero.
     for ty in ("u8", "u16", "u32", "u64"):

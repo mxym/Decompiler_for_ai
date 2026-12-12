@@ -3,6 +3,7 @@
 #include "demangle.hpp"
 #include <algorithm>
 #include <array>
+#include <charconv>
 #include <optional>
 
 namespace dfa::native {
@@ -17,29 +18,97 @@ bool explicit_name(View atom) {
 
 struct MsFunction {
     std::array<View,16> names;
-    unsigned count=0;
+    unsigned count=0,templates=0;
     char special=0;
     bool global=false;
     View signature;
 };
 
+// For display only, traverse a bounded set of MSVC template arguments.
+// Do not print their types. Each nested class consumes its own qualified
+// name, so the first "@@" need not end the enclosing function name.
+struct TemplatePath {
+    View rest;
+    MsFunction &fn;
+    unsigned budget=64;
+
+    bool argument(unsigned depth) {
+        if (!budget || rest.empty()) return false;
+        --budget;
+        const auto code=rest.front();
+        rest.remove_prefix(1);
+        if (View("CDEFGHIJKMNOX").find(code)!=View::npos) return true;
+        if (code=='_' && !rest.empty() && View("JKNQSUW").find(rest.front())!=View::npos) {
+            rest.remove_prefix(1);
+            return true;
+        }
+        if (code=='$' && rest.size()>=2 && rest[0]=='0' && rest[1]>='0' && rest[1]<='9') {
+            rest.remove_prefix(2); // small unsigned integral constant
+            return true;
+        }
+        if (code=='W' && rest.starts_with('4')) rest.remove_prefix(1);
+        else if (code!='U' && code!='V' && code!='T') return false;
+        return path(depth+1);
+    }
+
+    bool path(unsigned depth=0) {
+        if (depth>4 || rest.empty() || rest.front()=='@') return false;
+        while (!rest.empty() && rest.front()!='@') {
+            if (!budget) return false;
+            --budget;
+            const bool templated=rest.starts_with("?$");
+            if (templated) rest.remove_prefix(2);
+            const auto end=rest.find('@');
+            if (end==View::npos || !explicit_name(rest.substr(0,end))) return false;
+            if (!depth) {
+                if (fn.count==fn.names.size()) return false;
+                if (templated) fn.templates|=1u<<fn.count;
+                fn.names[fn.count++]=rest.substr(0,end);
+            }
+            rest.remove_prefix(end+1);
+            if (!templated) continue;
+            if (rest.empty() || rest.front()=='@') return false;
+            while (!rest.empty() && rest.front()!='@') if (!argument(depth)) return false;
+            if (rest.empty()) return false;
+            rest.remove_prefix(1);
+        }
+        if (rest.empty()) return false;
+        rest.remove_prefix(1);
+        return true;
+    }
+};
+
 // Read only the scoped name at the front of a conventional x64 MSVC
 // function symbol. A name component must be explicit. Back references,
-// local scopes, templates, conversion operators and adjustor thunks need
-// type context and retain the decorated name.
+// local scopes, conversion operators and adjustor thunks stay decorated.
 std::optional<MsFunction> ms_function(View raw,bool display=false) {
     if (raw.size()<8 || raw.size()>(display ? 1024u : 256u) || !raw.starts_with('?') || raw.back()!='Z') return {};
     raw.remove_prefix(1);
     char special=0;
-    if (raw.starts_with('?')) {
+    if (raw.starts_with('?') && !(display && raw.starts_with("?$"))) {
         special=raw[1];
         raw.remove_prefix(2);
     }
     const auto stop=raw.find("@@");
     if (!stop || stop==raw.npos) return {};
-    auto type=raw.substr(stop+2);
-    if (type.size()<5 || !(type.ends_with("@Z") || type.ends_with("XZ") || type.ends_with("ZZ"))) return {};
     MsFunction fn;
+    auto type=raw.substr(stop+2);
+    if (display && raw.find("?$")<stop) {
+        TemplatePath path{raw,fn};
+        if (!path.path()) return {};
+        type=path.rest;
+    } else {
+        auto path=raw.substr(0,stop);
+        while (!path.empty()) {
+            const auto end=path.find('@');
+            const auto atom=path.substr(0,end);
+            if (fn.count==fn.names.size() || !explicit_name(atom)) return {};
+            fn.names[fn.count++]=atom;
+            if (end==path.npos) break;
+            path.remove_prefix(end+1);
+        }
+    }
+    if (type.size()<5 || !(type.ends_with("@Z") || type.ends_with("XZ") || type.ends_with("ZZ"))) return {};
     fn.global=type.front()=='Y';
     // Non-static methods carry the pointer width and this qualifiers.
     const bool method=View("AEIMQU").find(type.front())!=View::npos;
@@ -52,17 +121,8 @@ std::optional<MsFunction> ms_function(View raw,bool display=false) {
     const bool lifetime=special=='0' || special=='1';
     if ((lifetime && !method) || lifetime!=(type[1]=='@')) return {};
 
-    View path=raw.substr(0,stop);
     fn.special=special;
     fn.signature=type.substr(1);
-    while (!path.empty()) {
-        const auto end=path.find('@');
-        const auto atom=path.substr(0,end);
-        if (fn.count==fn.names.size() || !explicit_name(atom)) return {};
-        fn.names[fn.count++]=atom;
-        if (end==path.npos) break;
-        path.remove_prefix(end+1);
-    }
     if (!special && method && fn.count<2) return {};
     return fn;
 }
@@ -77,6 +137,7 @@ std::string microsoft_function(View raw) {
     while (count) {
         if (!result.empty()) result+="::";
         result+=names[--count];
+        if (fn->templates&(1u<<count)) result+="<...>";
     }
     if (!special) return result;
     result+="::";
@@ -214,6 +275,35 @@ std::string cpp_function(const Image &image,View raw) {
     result.append(name);
     return result;
 }
+
+// ELF often aliases the complete-object and base-object constructor
+// or destructor. Show only the common source spelling. Neither entry
+// point is selected for symbol resolution or signature matching.
+std::string lifetime_alias(const Image &image,std::uint32_t target) {
+    auto [a,b]=image.symbols->load(image).alias_pair(target);
+    if (a.size()!=b.size() || a.size()>256 || !a.starts_with("_ZN")) return {};
+    if (b<a) std::swap(a,b);
+    // Walk explicit length-coded scopes. A C1 or D1 in the middle of
+    // an identifier, a template argument or a type is not the marker.
+    auto path=a.substr(3);
+    unsigned depth=0;
+    while (!path.empty() && path.front()>='1' && path.front()<='9') {
+        unsigned length;
+        const auto parsed=std::from_chars(path.data(),path.data()+path.size(),length);
+        if (parsed.ec!=std::errc{} || ++depth>16) return {};
+        path.remove_prefix(parsed.ptr-path.data());
+        if (path.size()<length || !explicit_name(path.substr(0,length))) return {};
+        path.remove_prefix(length);
+    }
+    if (!depth || path.size()<=3 || !(path.starts_with("C1E") || path.starts_with("D1E"))) return {};
+    const auto pos=a.size()-path.size()+1;
+    if (b[pos]!='2' || b.substr(0,pos)!=a.substr(0,pos) || b.substr(pos+1)!=a.substr(pos+1)) return {};
+    const auto bounds=image.function_range(target);
+    if (!bounds || bounds->first!=target) return {};
+    auto name=cpp_function(image,a);
+    if (name.empty() || name.size()>96 || name!=cpp_function(image,b)) return {};
+    return name;
+}
 } // namespace
 
 DebugTypes::ReturnHint DebugTypes::ReturnHint::msvc_export(const Image &image,std::uint32_t entry) {
@@ -249,6 +339,9 @@ std::string Image::compact_callee(std::uint32_t target,bool repeated) const {
         if (auto fn=compact_cpp_symbol(*this,name,repeated);!fn.empty())
             return "+0x"+hex_rva(target)+" -> "+fn;
         if (name.size()<=96) return name;
+    } else if (!repeated && is_elf()) {
+        if (auto fn=lifetime_alias(*this,target);!fn.empty())
+            return "+0x"+hex_rva(target)+" -> "+fn;
     }
     auto where="+0x"+hex_rva(target);
     name=import_thunk_name(*this,target,true,repeated);

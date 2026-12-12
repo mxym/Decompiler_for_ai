@@ -54,6 +54,9 @@ struct FunctionOp {
     bool guard_end : 1 = false;
     bool inline_guard : 1 = false;
     bool no_return : 1 = false;
+    // An intact integer input, used either as a memory base or as an
+    // exact-width register read. A zero slot keeps the physical register.
+    std::array<std::uint8_t,2> object_inputs{};
 };
 
 // An empty span with null data denotes a failed full decode. An instruction
@@ -95,6 +98,7 @@ struct FunctionCode {
     std::string field_scope;
     bool field_limit=false;
     bool types_checked = false;
+    bool object_bases = false, saved_bases = false;
     std::map<std::uint32_t, SwitchTable> switches;
     struct KnownCall {
         std::string name;
@@ -102,7 +106,7 @@ struct FunctionCode {
         std::uint32_t caller=0;
         std::array<std::uint8_t,6> forwarded{};
         std::uint8_t result_bits=0;
-        bool linked_cpp=false;
+        bool show_target=false;
     };
     std::map<std::uint32_t,KnownCall> known_calls;
     TransferNotes transfers;
@@ -142,7 +146,10 @@ unsigned floating_written(const FunctionOp &op,unsigned prior,unsigned width);
 std::optional<std::string> float_leaf(const Image &image, const FunctionCode &code, std::uint32_t entry,
                                       FloatResult &result,std::vector<NativeLine> &fields);
 // Rows refer to decoded instructions owned by this function's arena.
-enum class BodyRowKind : std::uint8_t { Text, Statement, CallSetup, ReturnValue, FloatReturn, Assembly, ShortAssembly, Update, PointerLoad, Copy, Stack, Condition, LoadedCondition, Select, SwitchPage };
+enum class BodyRowKind : std::uint8_t {
+    Text, Statement, CallSetup, ForwardCall, ReturnValue, FloatReturn, Assembly, ShortAssembly,
+    Update, PointerLoad, Copy, Stack, Condition, LoadedCondition, Select, SwitchPage
+};
 enum class RegionForm : std::uint8_t { None, If, Latch, While, Taken, WhileTaken, BreakIf, BreakUnless, ContinueIf };
 struct BodyRow {
     std::uint32_t rva;
@@ -159,7 +166,10 @@ struct BodyRow {
     RegionForm region = RegionForm::None;
     std::uint8_t result_bits = 0;
     union {
-        std::uint32_t first_case = 0;
+        // Conditional rows only. A one-based row id, never a pointer
+        // into a vector that another layout pass could reallocate.
+        std::uint32_t inline_action = 0;
+        std::uint32_t first_case;
         // CallSetup only. One-based entry register per move (three bits).
         std::uint32_t entry_inputs;
     };
@@ -170,6 +180,9 @@ struct BodyRow {
                (kind==BodyRowKind::ShortAssembly && op->ins.meta.category==ZYDIS_CATEGORY_COND_BR);
     }
     bool compact_exit() const { return bare_exit || result_bits; }
+    bool has_action() const {
+        return (kind==BodyRowKind::Condition || kind==BodyRowKind::LoadedCondition) && inline_action;
+    }
     bool short_assembly() const { return kind==BodyRowKind::ShortAssembly && !compact_exit() && !op->names; }
     // ShortAssembly admits only direct Jcc with a known flag predicate.
     // Keep the compact opcode spelling until a structure needs its test.

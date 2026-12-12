@@ -674,7 +674,8 @@ def check_explain_cases(exe, directory, program):
     assert f"!ebx) goto L{target:x}\nif (esi && edi) [rcx]=eax\nL{target:x}:" in auto["long_chain"]
     assert "flags = cmp32(ecx, edx);\nif (!SF) mem32[rcx] = eax;" in full["cmp_sign"]
     assert "flags = test32(ecx, ecx);\nif (PF) mem32[rcx] = eax;" in full["parity"]
-    assert "if (ecx) {\n rol ecx, 1\n}" in auto["guard_asm"]
+    assert "if (ecx) rol ecx, 1" in auto["guard_asm"]
+    assert "if (ecx != 0) {\n  asm { rol ecx, 0x01 }\n}" in full["guard_asm"], full["guard_asm"]
     target = addr["or"] + 13
     assert "if (!ecx || !edx) {\n [rcx]=eax\n pop rdi,rsi,rbp,rbx\n ret\n}\nret" in auto["or"]
     assert f"if (ecx == 0 || edx == 0) goto L{target:x};\nret();\nL{target:x}:" in full["or"]

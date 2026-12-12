@@ -265,7 +265,8 @@ std::vector<Image::RuntimePiece> Image::nearby_typed_records(const RuntimePiece 
 
 std::optional<Image::RuntimePiece> Image::runtime_piece(std::uint32_t rva) const {
     if (symbols) {
-        const auto range=symbols->load(*this).function(rva);
+        auto range=symbols->load(*this).function(rva);
+        if (symbols->large_frames) range=merged_elf_range(*this,rva,range);
         if (!range) return {};
         const auto [begin,end]=*range;
         // A sectionless GNU image may give a whole PLT bank a single
@@ -381,6 +382,8 @@ std::size_t Image::inferred_length(std::uint32_t start,std::size_t limit) const 
     const auto &exports=executable_exports();
     const auto it=std::upper_bound(exports.begin(),exports.end(),start);
     if (it!=exports.end()) shorten(*it);
+    if (symbols && symbols->large_frames)
+        if (const auto next=next_elf_frame(*this,start)) shorten(*next);
     return limit;
 }
 

@@ -45,6 +45,24 @@ def check(exe, root):
         a, b = run(exe, path, ["decompile 1010 40", "explain 1010 40"], note)
         return text(a), text(b)
 
+    # A direct call needs no adjacent assignments when both declarations
+    # and the unchanged physical inputs agree. Keep the call as its own row.
+    caller = signature+"1010 u32 total(u32 price, u32 qty)\n"
+    full, brief = pe("", note=caller)
+    assert "subtotal(price, qty);" in full and "subtotal(price,qty)" in brief, (full, brief)
+    at = brief.splitlines().index("subtotal(price,qty)")
+    page, raw = run(exe, path, [f"explain 1010 1 {at}", "asm @1 1"], caller)
+    assert page["lines"][0]["rva"] == 0x1014 and text(raw).startswith("call "), (page, raw)
+    # A clobbered or mismatched slot must use its register. When neither
+    # input is intact, keep the plain call and all preceding instructions.
+    full, _ = pe("b2 05", note=caller)
+    assert "dl = 5;" in full and "subtotal(price, edx);" in full, full
+    assert "subtotal(ecx, qty);" in pe("", note=caller.replace("u32 price", "u64 price"))[0]
+    assert "call(subtotal);" in pe("b1 02 b2 05", note=caller)[0]
+    assert "call(subtotal);" in pe("", callee="89 c8 c3", note=caller)[0]
+    assert "call(subtotal);" in pe("", note=caller+"1014 ; review call\n")[0]
+    assert "call(subtotal);" in pe("", note=signature)[0]
+
     a, b = pe(note="")
     assert "call(sub_1000, edx = 7, ecx = 9);" in a and "call +0x1000 [edx=7,ecx=9]" in b, (a, b)
     a, b = pe()
@@ -113,6 +131,17 @@ def check(exe, root):
                "1020 u32 add_tax(u32 amount, u32 rate)\n")
     assert "add_tax(9, 7);" in text(a) and "mov esi" in text(b) and "mov edi" in text(b), (a, b)
 
+    data = elf()
+    code = bytes.fromhex("48 83 ec 08 e8 17000000 31 d2 48 83 c4 08 c3")
+    data[0x200:0x200+len(code)] = code
+    data[0x220:0x224] = bytes.fromhex("8d 04 37 c3")
+    for off in (0x428, 0x528):
+        struct.pack_into("<Q", data, off, len(code))
+    path.write_bytes(data)
+    a, = run(exe, path, ["decompile 1000 30"],
+             "1000 u32 invoice(u32 cents, u32 tax)\n1020 u32 add_tax(u32 amount, u32 rate)\n")
+    assert "add_tax(cents, tax);" in text(a), a
+
 
 def check_entry_copies(exe, root):
     path = root/"forward.dll"
@@ -145,6 +174,20 @@ def check_entry_copies(exe, root):
     assert "rcx = entry.rdx" in text(bill("48 89 d3 85 c9 74 03 48 89 d3")[0])
     assert "entry." not in text(bill("48 89 d3 85 c9 74 03 4c 89 c3")[0])
     assert "entry." not in text(bill("48 89 d3 85 c9 74 05 4c 89 c3 eb f7")[0])  # loop back edge
+
+    # In compact mode one guarded call includes the setup and the guard.
+    # Preserve the callee-save qualification even on a one-line page.
+    full, brief, _ = bill(saved+" 85 c0 74 08")
+    guard = "if (eax) call +0x1000 [rcx=entry.rdx]"
+    index = text(brief).splitlines().index(guard)
+    before, page, evidence, last, whole, after = run(exe, path, [
+        "decompile 1020", f"explain 1020 1 {index}", "asm @1 1",
+        f"explain 1020 1 {index+1}", "explain 1020", "decompile 1020"])
+    assert before == full == after and whole == brief
+    assert "if (eax != 0) {\n  call(sub_1000, rcx = entry.rdx);\n}" in text(full)
+    assert text(page) == guard and "assumes Win64 callee-save" in page["scope"], page
+    assert evidence["lines"][0]["rva"] == 0x102d and text(evidence).startswith("test eax"), evidence
+    assert text(last) == "ret" and "callee-save" not in last["scope"], last
 
     path = root/"forward.so"
     data = elf()
@@ -313,6 +356,16 @@ def check_cpp_imports(exe, root):
     assert text(page) == text(small).splitlines()[3] and names[0] in text(evidence), (page, evidence)
     assert all(text(r).count(x)==2 for r in (full, raw) for x in names[:2]), (full, raw)
 
+    # Eliding template arguments must not conflate the two specializations.
+    names = ("?tax@?$Sale@I@@QEBAHH@Z", "?tax@?$Sale@D@@QEBAHH@Z")
+    install(names, (0, 1, 0))
+    small, raw = run(exe, path, ["explain entry", "function-asm entry"])
+    assert text(small).splitlines()[:3] == [
+        "call iat[+0x20b0 -> rates.dll!Sale<...>::tax] [ecx=1]",
+        "call iat[+0x20b8 -> rates.dll!Sale<...>::tax] [ecx=2]",
+        "call iat[+0x20b0 -> tax] [ecx=1]"], small
+    assert all(n in text(raw) for n in names), raw
+
     # Long signatures can expose a short path. Never paste them verbatim,
     # accept an incomplete symbol, or raise the ordinary name limit.
     long_name = "?post@Bill@@QEAAXPEBU"+"Line"*80+"@@@Z"
@@ -338,6 +391,48 @@ def check_cpp_imports(exe, root):
     assert "call +0x1050 -> got:Sale::tax" in text(plt), plt
     assert "call got[+0x30e0 -> Sale::tax] [edi=7]" in text(indirect), indirect
     assert "Sale::tax" not in text(raw) and "iiiiiii" not in text(raw), raw
+
+
+def check_lifetime_aliases(exe, root):
+    path = root/"orders.so"
+
+    def fixture(first, second):
+        data = elf(0)
+        data[0x200:0x20b] = bytes.fromhex("e8 1b000000 e8 16000000 c3")
+        names = first.encode()+b"\0"+second.encode()+b"\0"
+        data[0x660:0x660+len(names)] = names
+        struct.pack_into("<I", data, 0x430, 0x60)
+        struct.pack_into("<I", data, 0x530, 0x61+len(first))
+        struct.pack_into("<Q", data, 0x700+5*64+32, 0x60+len(names))
+        return data
+
+    for first, second, label in (
+        ("_ZN4SaleC1Ev", "_ZN4SaleC2Ev", "Sale::Sale"),
+        ("_ZN4cart4SaleD2Ev", "_ZN4cart4SaleD1Ev", "cart::Sale::~Sale"),
+    ):
+        path.write_bytes(fixture(first, second))
+        page, body, calls, raw, a, b = run(exe, path, [
+            "explain invoice 1 1", "explain invoice", "calls invoice", "function-asm invoice",
+            "asm sym:"+first+" 1", "asm sym:"+second+" 1"])
+        assert text(body).splitlines()[:2] == ["call +0x1020 -> "+label, "call +0x1020"], body
+        assert text(page) == "call +0x1020" and a == b and a["lines"][0]["rva"] == 0x1020
+        assert text(calls) == "+0x1020 x2" and text(raw).count("+0x1020") == 2 and label not in text(raw)
+        override, = run(exe, path, ["explain invoice"], "1020 bill_item\n")
+        assert "call bill_item" in text(override) and label not in text(override)
+
+    collision = fixture("_ZN4SaleC1Ev", "_ZN4SaleC2Ev")
+    struct.pack_into("<Q", collision, 0x540, 3)  # conflicting sizes
+    extra = fixture("_ZN4SaleC1Ev", "_ZN4SaleC2Ev")
+    struct.pack_into("<QQ", extra, 0x450, 0x1020, 4)  # third distinct label
+    hidden = bytearray(extra)
+    hidden[0x460:0x464] = hidden[0x448:0x44c]  # extra label also has another address
+    for data in (collision, extra, hidden,
+                 fixture("_ZN4SaleD1Ev", "_ZN4SaleD0Ev"),
+                 fixture("_ZN4SaleC1Ei", "_ZN4SaleC2Ej"),
+                 fixture("_ZN5C1End4costEv", "_ZN5C2End4costEv")):
+        path.write_bytes(data)
+        body, = run(exe, path, ["explain invoice"])
+        assert text(body).splitlines()[0] == "call +0x1020", body
 
 
 def check_names(exe, root):
@@ -393,6 +488,9 @@ def check_names(exe, root):
                                          "call +0x1040 -> tax"], both
     assert text(second) == text(both).splitlines()[1] and second["lines"][0]["rva"] == 0x1005, second
     assert all(text(r).count("rates.dll!_ZN4Sale3taxEi") == 2 for r in (full, raw)), (full, raw)
+    nested = "H"
+    for _ in range(5):
+        nested = "U?$Layer@"+nested+"@@"
     for symbol, name in (
         ("?tax@Sale@cart@@QEBAHH@Z", "cart::Sale::tax"),
         ("??0Sale@cart@@QEAA@XZ", "cart::Sale::Sale"),
@@ -401,7 +499,17 @@ def check_names(exe, root):
         ("?total@cart@@YAHH@Z", "cart::total"),
         ("?limit@Sale@@2HA", ""),          # data
         ("?tax@Sale@0@@QEBAHH@Z", ""),     # scope back-reference
-        ("?tax@?$Sale@I@@QEBAHH@Z", ""),   # template
+        ("?tax@?$Sale@I@@QEBAHH@Z", "Sale<...>::tax"),
+        ("??0?$Sale@D@cart@@QEAA@XZ", "cart::Sale<...>::Sale"),
+        ("??1?$Sale@D@cart@@QEAA@XZ", "cart::Sale<...>::~Sale"),
+        ("??6?$Entry@DU?$Traits@D@cart@@@cart@@QEAAAEAV01@_K@Z", "cart::Entry<...>::operator<<"),
+        ("??$total@I@cart@@YAIPEBIH@Z", "cart::total<...>"),
+        ("?id@?$Group@$04ULine@cart@@@cart@@QEBAIXZ", "cart::Group<...>::id"),
+        ("?tax@?$Sale@I@@2HA", ""),         # data
+        ("?tax@?$Sale@@@QEBAHH@Z", ""),     # no explicit arguments
+        ("?tax@?$Sale@1@@QEBAHH@Z", ""),    # argument back-reference
+        ("?tax@?$Sale@U?$Item@D@1@@@cart@@QEBAHH@Z", ""),
+        ("?tax@?$Sale@"+nested+"@@QEBAHH@Z", ""),  # depth budget
         ("?tax@Sale@@QEBAHH", ""),         # incomplete
     ):
         data[0x492:0x492+len(symbol)+1] = symbol.encode()+bytes(1)
@@ -493,6 +601,7 @@ if __name__ == "__main__":
         check_call_setup_extras(Path(sys.argv[1]).resolve(), Path(tmp))
         check_repeated_imports(Path(sys.argv[1]).resolve(), Path(tmp))
         check_cpp_imports(Path(sys.argv[1]).resolve(), Path(tmp))
+        check_lifetime_aliases(Path(sys.argv[1]).resolve(), Path(tmp))
         check_names(Path(sys.argv[1]).resolve(), Path(tmp))
         check_msvc_returns(Path(sys.argv[1]).resolve(), Path(tmp))
     print("[PASS] native call setup and typed arguments")
