@@ -289,6 +289,56 @@ def check_rotated_loops(exe, root):
     assert text(annotated).count("// before each iteration")==1 and "goto L1006" in text(annotated)
 
 
+def check_memory_conditions(exe, root):
+    from test_native_callsite import run, text
+
+    path = root/"counters.dll"
+    dec = "48 83 29 01 "
+    guard = "74 02 89 02 c3"
+    rows = (dec+guard,
+            "66 ff 02 75 02 89 01 c3",
+            "80 61 03 7f 78 02 89 02 c3",
+            "31 11 75 02 89 02 c3",
+            "85 c9 74 08 "+dec+guard,  # first test skips the update and store
+            "89 02 "+dec+"75 f8 c3",
+            "f0 "+dec+guard,           # atomic decrement
+            dec+"74 02 89 02 11 c0 c3",  # carry remains live
+            "85 c0 74 04 "+dec+guard, # second entry directly into JZ
+            dec+"72 02 89 02 c3",     # unsigned borrow
+            "48 83 01 ff 75 02 89 02 c3",
+            "85 c9 74 06 "+dec+guard,  # bypass only the update
+            "89 11 "+dec+"74 01 c3 48 8b 41 08 ff 50 30 c3",  # conditional block
+            "89 11 "+dec+"75 02 ff d2 c3",                # conditional call
+            "89 11 "+dec+"75 02 ff d2 11 c0 c3",           # carry read after the call
+            "89 11 "+dec+"74 01 c3 48 8b 41 08 ff 60 30")  # unresolved indirect tail
+    data, sites=program([bytes.fromhex(s) for s in rows])
+    path.write_bytes(data)
+    modes=("decompile","explain","function-asm","decompile")
+    answers=run(exe,path,[f"{mode} {ip:x} 40" for ip in sites for mode in modes])
+    full, compact, raw, repeated=[list(map(text,answers[i::4])) for i in range(4)]
+    assert full==repeated
+    assert "if (--mem64[rcx] != 0)" in full[0] and full[0].count("mem64[rcx]")==1, full[0]
+    assert "if (++mem16[rdx] == 0)" in full[1], full[1]
+    assert "i8((mem8[rcx+3] &= 127)) >= 0" in full[2], full[2]
+    assert "(mem32[rcx] ^= edx) == 0" in full[3], full[3]
+    assert "ecx != 0 && --mem64[rcx] != 0" in full[4], full[4]
+    assert "while (--mem64[rcx] != 0)" in full[5], full[5]
+    assert "--mem64[rcx]" in compact[0] and "sub qword ptr [rcx]" in raw[0], (compact[0],raw[0])
+    for item in full[6:10]:
+        assert "--mem64[rcx]" not in item and "sub qword ptr [rcx]" in item, item
+    assert "(mem64[rcx] -= 1) == 0" in full[10], full[10]
+    assert "&&" not in full[11] and full[11].count("--mem64[rcx]")==1, full[11]
+    for index in (12,13):
+        assert "sub qword ptr [rcx]" in full[index] and "ZF" in full[index], full[index]
+        assert compact[index].count("(mem64[rcx]-=1) == 0")==1 and "ZF" not in compact[index], compact[index]
+        assert "inline assembly" not in answers[index*4+1]["scope"], answers[index*4+1]
+    assert "sub qword ptr [rcx]" in compact[14] and "adc" in compact[14], compact[14]
+    assert "sub qword ptr [rcx]" in compact[15] and "partial:" in answers[15*4+1]["scope"]
+    assert "sub qword ptr [rcx]" in compact[7] and "adc" in compact[7], compact[7]
+    note,=run(exe,path,["decompile 1000"],"1004 ; at zero\n")
+    assert text(note).count("// at zero")==1 and "--mem64" not in text(note), note
+
+
 def check_conditional_entry(exe, root):
     from test_native_callsite import run, text
 
@@ -510,5 +560,6 @@ if __name__ == "__main__":
         check_compact_label(Path(sys.argv[1]).resolve(), Path(folder))
         check_rotated_loops(Path(sys.argv[1]).resolve(), Path(folder))
         check_conditional_entry(Path(sys.argv[1]).resolve(), Path(folder))
+        check_memory_conditions(Path(sys.argv[1]).resolve(), Path(folder))
         check_guarded_loops(Path(sys.argv[1]).resolve(), Path(folder))
     print("[PASS] nested branches, loops, paging and alternate entries")

@@ -461,13 +461,17 @@ def pointer_result(issue=None):
     data[0x220:0x220+len(body)] = body
     if issue == "identity":
         raw = b"_Z5otherP6Cursor\0"
+    return named_function(data, raw, len(body))
+
+
+def named_function(data, raw, length):
     table = struct.unpack_from("<Q", data, 40)[0]
     strings, size = struct.unpack_from("<QQ", data, table + 5*64 + 24)
     struct.pack_into("<QQ", data, table + 5*64 + 24, len(data), size+len(raw))
     data += data[strings:strings+size] + raw
     for at in (0x400, 0x500):
         struct.pack_into("<I", data, at+48, size)
-        struct.pack_into("<Q", data, at+64, len(body))
+        struct.pack_into("<Q", data, at+64, length)
     return data
 
 
@@ -747,6 +751,7 @@ def method(issue=None):
     abbrev = bytearray()
     inherited_object = bool(issue and issue.startswith("origin_"))
     abstract = issue == "abstract" or inherited_object
+    operator = bool(issue and issue.startswith("op_"))
     object_attr = [0x64, 19] if inherited_object else []
 
     def code(n, tag, children, *attrs):
@@ -757,7 +762,7 @@ def method(issue=None):
     code(3, 2, 1, 3, 8, 0x0b, 11)                       # class
     code(4, 0x1c, 0, 0x49, 19, 0x38, 11, 0x4c, 11)       # inheritance
     code(5, 0x0d, 0, 3, 8, 0x49, 19, 0x38, 11)
-    code(6, 0x2e, 1, 3, 8, 0x49, 19, 0x3c, 25, *object_attr)
+    code(6, 0x2e, 1, 3, 8, 0x49, 19, 0x3c, 25, *object_attr, *([0x6e, 8] if operator else []))
     code(7, 5, 0, 0x49, 19, 0x34, 12)
     code(8, 0x0f, 0, 0x49, 19)
     code(9, 0x42 if issue == "rvalue" else 0x10, 0, 0x49, 19)
@@ -801,11 +806,25 @@ def method(issue=None):
         info += b"\x04" + parent + b"\0\0"
     if issue != "inherited":
         info += b"\x05subtotal\0" + u32(integer) + b"\x08"
+    if operator:
+        boolean = len(info)
+        info += b"\x02\x01\x02"
+        assign = issue in ("op_assign", "op_ptr")
+        word = {"op_space": b"== other", "op_ctrl": b"==\nnext", "op_other": b"+=",
+                "op_arity": b"!"}.get(issue, b"=" if assign else b"==")
+        raw = b"_ZN7InvoiceaSERKS_\0" if assign else b"_ZNK7InvoiceeqERKS_\0"
     source = len(info)
-    info += b"\x06compare\0" + u32(integer)
+    if operator:
+        info += b"\x06operator" + word + b"\0"
+        returned = len(info)
+        info += u32(integer if issue == "op_result" else boolean) + raw
+    else:
+        info += b"\x06compare\0" + u32(integer)
     if inherited_object:
         info += u32(len(info)+4+(6 if issue == "origin_wrong_decl" else 0))
     pointer = len(info)+14
+    if operator and assign:
+        info[returned:returned+4] = u32(pointer if issue == "op_ptr" else pointer+5)
     declared_rhs = pointer if issue == "signature" else pointer+5
     info += b"\x07" + u32(pointer) + b"\x01\x07" + u32(declared_rhs) + b"\0\0\0"
     assert len(info) == pointer
@@ -822,18 +841,24 @@ def method(issue=None):
     info += b"\x0a" + u32(source)
     if not inherited_object:
         info += u32(len(info)+16+(issue == "bad_object"))
-    info += struct.pack("<QI", 0x401020, 7)
+    body = bytes.fromhex("8b 47 08 2b 46 08 c3")
+    if operator:
+        body = bytes.fromhex("48 89 f8 c3" if assign else "8b 47 08 3b 46 08 0f 94 c0 c3")
+    info += struct.pack("<QI", 0x401020, len(body))
     if abstract:
         if issue != "origin_omitted":
             info += b"\x0e" + u32(first) + bytes([1, 0x54 if issue == "origin_abi" else 0x55])
         info += b"\x0e" + u32(second) + b"\x01\x54"
     else:
         info += b"\x0bthis\0" + u32(pointer) + bytes([issue != "explicit", 1, 0x54 if issue == "abi" else 0x55])
-        info += b"\x0brhs\0" + u32(pointer+5) + bytes([0, 1, 0x55 if issue == "reference_abi" else 0x54])
+        wrong = issue in ("op_slot", "reference_abi")
+        info += b"\x0brhs\0" + u32(pointer+5) + bytes([0, 1, 0x55 if wrong else 0x54])
     info += b"\0\0"
     info[:4] = u32(len(info)-4)
     data = with_elf({".debug_info": info, ".debug_abbrev": abbrev})
-    data[0x220:0x227] = bytes.fromhex("8b 47 08 2b 46 08 c3")
+    data[0x220:0x220+len(body)] = body
+    if operator:
+        return named_function(data, b"_ZNK7InvoiceneERKS_\0" if issue == "op_identity" else raw, len(body))
     for size in (0x440, 0x540):
         struct.pack_into("<Q", data, size, 7)
     return data
@@ -1162,6 +1187,16 @@ def check(exe, root):
         answer = query(method(case))
         assert "DWARF u32 compare(Invoice* this, Invoice& rhs)" in answer["scope"], answer
         assert "this->subtotal - rhs.subtotal" in str(answer["lines"]), answer
+    # A matched operator is local evidence. A return hint may survive
+    # when the complete declaration is unavailable.
+    answer = query(method("op_equal"), "--fields=1020")
+    assert "DWARF bool operator==(Invoice* this, Invoice& rhs)" in answer["scope"], answer
+    assert "this->subtotal" in str(answer["lines"]) and "rhs.subtotal" in str(answer["lines"]), answer
+    answer = query(method("op_assign"))
+    assert "DWARF Invoice& operator=(Invoice* this, Invoice& rhs)" in answer["scope"], answer
+    for case in ("slot", "identity", "arity", "ptr", "result", "space", "ctrl", "other"):
+        answer = query(method("op_"+case), "--fields=1020")
+        assert "operator" not in answer["scope"] and "subtotal" not in str(answer["lines"]), (case, answer)
     vptr_read = method("vptr")
     vptr_read[0x222] = 0
     storage = query(vptr_read, "--fields=1020")

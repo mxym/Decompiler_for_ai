@@ -116,8 +116,11 @@ std::unique_ptr<Project> Project::automatic(const Image &image,U32 entry,DebugTy
     if (hint && !info && !hint->known() && !image.debug->available() &&
         (!image.pdb || !image.pdb->available()))
         *hint=DebugTypes::ReturnHint::msvc_export(image,entry);
-    if (!info || info->entry!=entry || !valid(info->result.name) || info->parameters.size()>64) return {};
-    auto result_bits=width(info->result.type,false,valid);
+    if (!info || info->entry!=entry || info->parameters.size()>64) return {};
+    const auto &name=info->result.name;
+    const auto op=use_pdb ? PdbTypes::member_operator(name) : DebugTypes::member_operator(name);
+    if (!valid(name) && !(local_data && op.inputs && op.inputs==info->parameters.size())) return {};
+    auto result_bits=width(info->result.type,op.self_reference,valid);
     if (!info->result_member.empty()) {
         if (!registers || result_bits || info->result.type=="void" || !identifier(info->result.type) ||
             !identifier(info->result_member)) return {};
@@ -134,13 +137,16 @@ std::unique_ptr<Project> Project::automatic(const Image &image,U32 entry,DebugTy
     unsigned xmm=0;
     for (const auto &v:info->parameters) {
         const auto bits=width(v.type,true,valid);
-        const bool fp=registers && (v.type=="f32" || v.type=="f64");
+        const bool fp=(registers || (use_pdb && local_data)) && (v.type=="f32" || v.type=="f64");
         if (!identifier(v.name) || (!bits && !fp) ||
             std::any_of(item.parameters.begin(),item.parameters.end(),[&](const auto &p){return p.name==v.name;}))
             return {};
         if (!item.parameters.empty()) item.declaration+=", ";
         item.declaration+=v.type+" "+v.name;
-        if (fp) item.declaration+="@xmm"+std::to_string(xmm++);
+        if (fp) {
+            item.declaration+="@xmm"+std::to_string(use_pdb ? item.parameters.size() : xmm);
+            ++xmm;
+        }
         item.parameters.push_back({v.type,v.name,bits});
     }
     item.declaration+=")";
@@ -148,7 +154,7 @@ std::unique_ptr<Project> Project::automatic(const Image &image,U32 entry,DebugTy
         // The declaration retains source order. Integer operands, field
         // paths and argN expressions are indexed by physical GPR slot.
         if (!info->aliases.empty()) return {};
-        std::erase_if(item.parameters,[](const auto &p){return p.floating();});
+        if (!use_pdb) std::erase_if(item.parameters,[](const auto &p){return p.floating();});
     }
     result->source=origin+item.declaration;
     if (!info->result_member.empty()) result->source+=", ."+info->result_member+" in RAX";
@@ -184,8 +190,8 @@ std::unique_ptr<Project> Project::automatic(const Image &image,U32 entry,DebugTy
         fields.emplace_hint(after,field.offset,std::move(member));
     }
     for (auto &alias:info->aliases) {
-        if (alias.begin>=alias.end || alias.argument>=item.parameters.size() ||
-            item.parameters[alias.argument].record().empty() || !identifier(alias.record) ||
+        const auto *input=item.input(alias.argument);
+        if (alias.begin>=alias.end || !input || input->record().empty() || !identifier(alias.record) ||
             !identifier(alias.reg) || !identifier(alias.local)) continue;
         result->aliases.push_back(std::move(alias));
     }
@@ -355,9 +361,10 @@ void Project::name_values(U32 entry,const FunctionCode &code,std::span<NativeLin
         s.remove_prefix(token.size());
         if (token.starts_with("arg")) {
             const auto i=number(token.substr(3));
-            if (!i || !*i || *i>fn->parameters.size()) return {};
-            const auto &v=fn->parameters[*i-1];
-            return Atom{v.reference() ? "(&"+v.name+")" : v.name,&v,*i};
+            if (!i || !*i) return {};
+            const auto *v=fn->input(*i-1);
+            if (!v) return {};
+            return Atom{v->reference() ? "(&"+v->name+")" : v->name,v,*i};
         }
         if (auto it=locals.find(token);it!=locals.end()) return Atom{std::string(token),it->second};
         if (!token.starts_with("mem") || !s.starts_with('[')) return {};

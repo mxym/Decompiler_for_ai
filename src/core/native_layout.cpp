@@ -503,19 +503,21 @@ void Project::bind(const Image &image,U32 entry,FunctionCode &code,const FieldCa
         paths.push_back({"entry."+std::string(ZydisRegisterGetString(reg)),{},Missing,0,true});
     }
     for (unsigned i=0;i<inputs.size();++i) {
-        const auto *arg=fn && i<fn->parameters.size() ? &fn->parameters[i] : nullptr;
+        const auto *arg=fn ? fn->input(i) : nullptr;
         paths.push_back({arg ? arg->name : "arg"+std::to_string(i+1),arg ? arg->record() : View{},Missing,0,true,
                          arg && arg->reference(),arg ? arg->bits : 0u});
         if (via) {
             const auto &src=via->inputs[i];
-            if (target_fn && (i>=target_fn->parameters.size() || target_fn->parameters[i].bits!=64)) continue;
+            const auto *target=target_fn ? target_fn->input(i) : nullptr;
+            if (target_fn && (!target || target->bits!=64)) continue;
             if (via->depth && src.argument) {
                 // Use the single child expression captured in the caller.
                 // An incompatible declaration defeats this optional expansion.
                 const auto *decl=target_fn ? target_fn : find(entry);
                 if (decl && !decl->result.type.empty()) {
-                    if (i>=decl->parameters.size()) continue;
-                    const auto type=decl->parameters[i].record();
+                    const auto *input=decl->input(i);
+                    if (!input) continue;
+                    const auto type=input->record();
                     if (type.empty() || (!via->record.empty() && type!=via->record)) continue;
                 }
                 paths.back()={via->object,via->record,Missing,via->depth,true,false,64};
@@ -527,7 +529,8 @@ void Project::bind(const Image &image,U32 entry,FunctionCode &code,const FieldCa
         const auto &arg=via->inputs[i];
         if (!arg.argument || arg.offset) continue;
         auto &root=paths[arg.argument];
-        if (!root.record.empty() && root.record==target_fn->parameters[i].record() &&
+        const auto *input=target_fn->input(i);
+        if (input && !root.record.empty() && root.record==input->record() &&
             !records.contains(root.record) && child_types->records.contains(root.record))
             root.layout=child_types.get();
     }

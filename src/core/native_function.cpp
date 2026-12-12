@@ -1047,10 +1047,50 @@ struct ConditionInput {
     std::string text;
 };
 
+// A branch testing a read-modify-write must consume the value of the
+// write itself. Comparing the destination afterwards would reread memory.
+// Keep a lock, a separately observed flag, or an alternate Jcc entry raw.
+bool memory_test(const FunctionOp &writer,ZydisMnemonic branch) {
+    const auto &ins=writer.ins;
+    if (branch!=ZYDIS_MNEMONIC_JZ && branch!=ZYDIS_MNEMONIC_JNZ &&
+        branch!=ZYDIS_MNEMONIC_JS && branch!=ZYDIS_MNEMONIC_JNS) return false;
+    if (!ins.operand_count_visible || writer.ops[0].type!=ZYDIS_OPERAND_TYPE_MEMORY ||
+        writer.ops[0].mem.type!=ZYDIS_MEMOP_TYPE_MEM ||
+        (ins.attributes&(special_prefix|ZYDIS_ATTRIB_HAS_REP|ZYDIS_ATTRIB_HAS_REPE|ZYDIS_ATTRIB_HAS_REPNE)) ||
+        (writer.names && writer.names->floating_bits)) return false;
+    const auto m=ins.mnemonic;
+    if (m==ZYDIS_MNEMONIC_INC || m==ZYDIS_MNEMONIC_DEC) return true;
+    return ins.operand_count_visible==2 && (m==ZYDIS_MNEMONIC_ADD || m==ZYDIS_MNEMONIC_SUB ||
+           m==ZYDIS_MNEMONIC_AND || m==ZYDIS_MNEMONIC_OR || m==ZYDIS_MNEMONIC_XOR) &&
+           integer_operand(writer.ops[1]);
+}
+
+std::string store_predicate(const Image &image,std::uint32_t ip,const FunctionOp &op,
+                            ZydisMnemonic branch,bool compact,bool exact=false) {
+    const auto m=op.ins.mnemonic;
+    const auto &dst=op.ops[0];
+    auto term=value(image,ip,op,dst);
+    const bool unary=m==ZYDIS_MNEMONIC_INC || m==ZYDIS_MNEMONIC_DEC;
+    const auto step=unary || (!exact && (m==ZYDIS_MNEMONIC_SUB || m==ZYDIS_MNEMONIC_ADD) &&
+                              op.ops[1].type==ZYDIS_OPERAND_TYPE_IMMEDIATE && op.ops[1].imm.value.u==1);
+    if (step) {
+        term.insert(0,m==ZYDIS_MNEMONIC_INC || m==ZYDIS_MNEMONIC_ADD ? "++" : "--");
+    } else {
+        auto rhs=value(image,ip,op,op.ops[1]);
+        const auto symbol=exact ? compound_operator(m) : update_symbol(op,rhs);
+        term="("+term+(compact ? "" : " ")+symbol+(compact ? "=" : "= ")+rhs+")";
+    }
+    if (branch==ZYDIS_MNEMONIC_JS || branch==ZYDIS_MNEMONIC_JNS)
+        return "i"+std::to_string(dst.size)+"("+term+")"+(branch==ZYDIS_MNEMONIC_JS ? " < 0" : " >= 0");
+    return term+(branch==ZYDIS_MNEMONIC_JZ ? " == 0" : " != 0");
+}
+
 std::string predicate(const Image &image, decltype(FunctionCode::ops)::const_iterator cmp, ZydisMnemonic branch,
                       bool compact, unsigned result_width=0,const ConditionInput *loaded=nullptr) {
     const auto &[ip, op] = *cmp;
     if (scalar_compare_width(op.ins.mnemonic)) return float_condition(image,ip,op,float_outcomes(branch));
+    if (op.ins.mnemonic!=ZYDIS_MNEMONIC_CMP && op.ins.mnemonic!=ZYDIS_MNEMONIC_TEST &&
+        memory_test(op,branch)) return store_predicate(image,ip,op,branch,compact);
     const auto &lhs = op.ops[0], &rhs = op.ops[1];
     // In a ternary the selected value can be wider than the memory read.
     const bool imply_width=compact && (!result_width || result_width==lhs.size);
@@ -1223,7 +1263,10 @@ void shape_branches(const Image &image,FunctionCode &code) {
                 pair_float_branches(code,std::prev(it),it);
             } else if (prev + cmp.ins.length == ip && cmp.ins.cpu_flags && !(cmp.ins.attributes & special_prefix) &&
                 !(op.live_flags_after & written_flags(*cmp.ins.cpu_flags))) {
-                if (fp || integer_cmp) {
+                if (fp || integer_cmp || (!cmp.folded && op.destination && !code.overlap && !code.fragment &&
+                    code.local_branches_known() &&
+                    memory_test(cmp,op.ins.mnemonic) && !code.transfers.contains(prev) &&
+                    (!image.project || (image.project->label(ip).empty() && !image.project->has_comments())))) {
                     cmp.folded = true;
                     op.comparisons = 1;
                     join_previous(code, std::prev(it), it);
@@ -1796,6 +1839,59 @@ void index_compact_rows(const Image &image,const FunctionCode &code,FunctionBody
     }
 }
 
+// A call or tail transfer with unknown flag inputs can keep a store
+// live. The full view keeps its opcode. In the compact view keep the
+// exact update (SUB stays -=, never DEC) together with the branch on
+// its result. Do not hide any additional local observer of these flags.
+bool flags_escape(const FunctionCode &code,decltype(FunctionCode::ops)::const_iterator it,
+                  ZyanU32 bits,unsigned &budget) {
+    for (unsigned n=0;n<20 && budget && it!=code.ops.end();++n) {
+        --budget;
+        const auto &[ip,op]=*it;
+        const auto &ins=op.ins;
+        if (ins.mnemonic==ZYDIS_MNEMONIC_RET) return ins.meta.branch_type==ZYDIS_BRANCH_TYPE_NEAR;
+        if (ins.mnemonic==ZYDIS_MNEMONIC_JMP && ins.meta.branch_type==ZYDIS_BRANCH_TYPE_NEAR) {
+            if (!op.destination) return true;
+            if (!op.direct) return false;
+            it=code.ops.find(*op.direct);
+            continue;
+        }
+        if (ins.meta.category==ZYDIS_CATEGORY_CALL) {
+            if (op.destination || ins.meta.branch_type!=ZYDIS_BRANCH_TYPE_NEAR) return false;
+            if (op.no_return) return true;
+        } else {
+            const auto flags=flag_access(ins);
+            if (flags.read&bits) return false;
+            bits&=~flags.overwritten;
+            if (ins.meta.category==ZYDIS_CATEGORY_COND_BR || terminal(op)) return false;
+        }
+        if (!(op.live_flags_after&bits)) return true;
+        ++it;
+        if (it==code.ops.end() || it->first!=std::uint64_t(ip)+ins.length) return false;
+    }
+    return false;
+}
+
+bool compact_store_test(const Image &image,const FunctionCode &code,const BodyRow &store,
+                        const BodyRow &test,unsigned &budget) {
+    if (!budget || store.kind!=BodyRowKind::Assembly || !test.conditional() ||
+        store.indented!=test.indented || test.op->incoming || !test.op->direct || !test.op->destination ||
+        test.op->comparisons || test.op->compare_back || (test.op->ins.attributes&special_prefix) ||
+        test.op->pair!=FunctionOp::Single ||
+        test.region==RegionForm::While || test.region==RegionForm::WhileTaken ||
+        store.rva+store.op->ins.length!=test.rva || !store.op->ins.cpu_flags ||
+        !memory_test(*store.op,test.op->ins.mnemonic) || code.overlap || code.fragment ||
+        !code.partial.empty() || !code.switches.empty() || !code.jumps.empty() ||
+        code.transfers.contains(store.rva) || code.transfers.contains(test.rva) ||
+        (image.project && !image.project->label(test.rva).empty())) return false;
+    const auto branch=code.ops.find(test.rva);
+    if (branch==code.ops.end() || &branch->second!=test.op) return false;
+    const auto next=std::next(branch);
+    const auto bits=test.op->live_flags_after & written_flags(*store.op->ins.cpu_flags);
+    return bits && next!=code.ops.end() && test.rva+test.op->ins.length==next->first &&
+           flags_escape(code,next,bits,budget) && flags_escape(code,code.ops.find(*test.op->direct),bits,budget);
+}
+
 // A landing label and its first operation have the same evidence address.
 // Combine them after structuring and frame removal. Never attach a label
 // to a later instruction whose predecessors might be different.
@@ -1809,10 +1905,27 @@ void compact_labels(const Image &image,const FunctionCode &code,FunctionBody &bo
         index.resize(size);
         for (std::size_t j=0;j<size;++j) index[j]=j;
     };
+    unsigned budget=512;
+    bool stores=false;
     std::size_t kept=0;
     for (std::size_t i=0;i<size;++i) {
         const auto id=id_at(i);
         auto &label=body.compact_at(id);
+        if (label.kind==BodyRowKind::Assembly && i+1<size &&
+            compact_store_test(image,code,label,body.compact_at(id_at(i+1)),budget)) {
+            auto row=body.compact_at(id_at(i+1));
+            row.kind=BodyRowKind::StoreCondition;
+            row.rva=label.rva;
+            row.count=2;
+            row.compact_label=label.compact_label;
+            row.text.clear();
+            ensure_index();
+            index[kept++]=body.rows.size()+body.alternatives.size();
+            body.alternatives.push_back(std::move(row));
+            ++i;
+            stores=true;
+            continue;
+        }
         if (i+1<size && label.kind==BodyRowKind::Text && label.text.starts_with('L')) {
             auto &next=body.compact_at(id_at(i+1));
             if (next.rva==label.rva && next.indented==label.indented && !next.result_bits &&
@@ -1844,6 +1957,13 @@ void compact_labels(const Image &image,const FunctionCode &code,FunctionBody &bo
         ++kept;
     }
     if (!index.empty()) index.resize(kept);
+    if (stores) {
+        const auto raw=[](const BodyRow &r){return r.kind==BodyRowKind::Assembly || r.short_assembly();};
+        body.compact_assembly=std::any_of(index.begin(),index.end(),[&](auto id) {
+            const auto &row=body.compact_at(id);
+            return raw(row) || (row.has_action() && raw(body.compact_at(row.inline_action-1)));
+        });
+    }
 }
 
 bool consumes_comparison(const FunctionOp &cmp,const FunctionOp &select) {
@@ -2122,7 +2242,10 @@ std::string render_condition(const Image &image, const FunctionCode &code, const
                      row.region==RegionForm::BreakUnless;
     std::string result = latch ? "} while (" : loop ? "while (" :
                          row.region==RegionForm::ElseIf ? "} else if (" : "if (";
-    if (op.compare_back) {
+    if (row.kind==BodyRowKind::StoreCondition) {
+        result+=store_predicate(image,it->first,it->second,guard ? opposite(op.ins.mnemonic) : op.ins.mnemonic,true,true);
+        std::advance(it,2);
+    } else if (op.compare_back) {
         result+=predicate(image,std::prev(it,op.compare_back),
                           guard ? opposite(op.ins.mnemonic) : op.ins.mnemonic,compact);
         ++it;
@@ -2260,6 +2383,7 @@ const std::string &render_row(const Image &image, const FunctionCode &code, Func
                            (m == 0 ? memory + "," + regs : regs + "," + memory);
             }
         } else if (row.kind == BodyRowKind::Condition || row.kind==BodyRowKind::LoadedCondition ||
+                   row.kind==BodyRowKind::StoreCondition ||
                    (compact && row.kind==BodyRowKind::ShortAssembly && row.compact_exit())) {
             row.text = render_condition(image, code, row, compact);
             if (compact && row.has_action())
@@ -2360,7 +2484,7 @@ bool prefer_assembly(const Image &image, const FunctionCode &code, FunctionBody 
         auto costs=[&](std::size_t budget) {
             auto pseudo=body.compact_rows.empty() ? sampled_cost(body.rows.begin(),rows,budget,row_cost) :
                 sampled_cost(body.compact_rows.begin(),rows,budget,[&](auto i){return row_cost(body.compact_at(i));});
-            if (body.inline_assembly || body.has_short_assembly) pseudo+=estimate("; inline assembly");
+            if (body.uses_assembly(true)) pseudo+=estimate("; inline assembly");
             const auto assembly=sampled_cost(code.ops.begin(),code.ops.size(),budget,assembly_cost);
             return std::pair{pseudo+pages(rows),assembly+body.assembly_anchor_cost+pages(code.ops.size())};
         };
@@ -2396,7 +2520,7 @@ NativeAnswer body_page(const Image &image, const FunctionCode &code, FunctionBod
     if (code.object_bases) answer.scope+=image.sysv_abi() ? "; SysV integer inputs" : "; Win64 inputs";
     if (body.candidate_bits) answer.scope+=body.candidate_bits==8 ? "; AL result?" :
                                            body.candidate_bits==32 ? "; EAX result?" : "; RAX result?";
-    if (body.inline_assembly || (mode == NativeMode::Explain && body.has_short_assembly))
+    if (body.uses_assembly(mode==NativeMode::Explain))
         answer.scope += "; inline assembly";
     const bool grouped = mode == NativeMode::Explain && !body.compact_rows.empty();
     const auto size = grouped ? body.compact_rows.size() : body.rows.size();
@@ -2516,7 +2640,7 @@ NativeAnswer LargeBodyPages::page(const Image &image, FlowRange range, Offsets &
         const auto local=skip>begin ? skip-begin : 0;
         const auto count=std::min<std::size_t>(limit,end-begin-local);
         auto slice=body_page(image,*window.code,body,{},mode,count,local,overview);
-        inline_asm|=body.inline_assembly || (mode==NativeMode::Explain && body.has_short_assembly);
+        inline_asm|=body.uses_assembly(mode==NativeMode::Explain);
         for (auto &line:slice.lines) answer.lines.push_back(std::move(line));
         if (slice.preview_body_rows) {
             answer.preview_body_rows=requested-limit+*slice.preview_body_rows;

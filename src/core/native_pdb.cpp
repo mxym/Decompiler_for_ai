@@ -184,7 +184,7 @@ struct Procedure {
     U32 type;
     std::string name;
     bool optimized,assembler;
-    U32 size;
+    U32 size,section,section_offset;
 
     std::vector<std::string> parameters(const std::vector<U32> &types,bool member) const {
         std::vector<std::string> locals,homes(types.size());
@@ -225,6 +225,43 @@ struct Procedure {
         if (locals.size()==types.size()) return locals;
         if (std::any_of(homes.begin(),homes.end(),[](const auto &s){return s.empty();})) return {};
         return homes;
+    }
+    // The type/name list above is necessary but not sufficient for mixed
+    // inputs. Require a unique S_DEFRANGE_REGISTER at this exact entry
+    // for every S_LOCAL parameter. Ranges need not be in address order.
+    void verify_registers(std::span<const U32> expected) const {
+        unsigned confirmed=0,parameters_seen=0,slot=4,budget=256;
+        for (auto p=begin;p<end;) {
+            check(budget--);
+            const auto n=stream.record_size(p,end);
+            const auto kind=stream.u16(p+2);
+            if (kind==0x113e && n>=12 && (stream.u16(p+8)&1)) {
+                check(stream.u16(p+8)==1 && parameters_seen<expected.size());
+                slot=parameters_seen++;
+            } else if (slot<4 && kind>=0x113f && kind<=0x1145) {
+                check(kind==0x1141 && n>=16 && stream.u16(p+12)==section);
+                const auto offset=stream.u32(p+8),length=stream.u16(p+14);
+                check(offset>=section_offset && offset-section_offset<size &&
+                      length && length<=size-(offset-section_offset));
+                if (offset==section_offset) {
+                    check(!(confirmed&(1u<<slot)) && stream.u16(p+4)==expected[slot] && !stream.u16(p+6));
+                    // A gap beginning at zero invalidates the entry proof.
+                    check(n<=1024);
+                    unsigned previous=0;
+                    for (unsigned i=16;i<n;i+=4) {
+                        const auto gap=stream.u16(p+i),span=stream.u16(p+i+2);
+                        check(gap && gap>=previous && span && gap+span<=length);
+                        previous=gap+span;
+                    }
+                    confirmed|=1u<<slot;
+                }
+            } else {
+                if (parameters_seen==expected.size() || kind==0x1103 || kind==0x114d || kind==0x115d) break;
+                slot=4;
+            }
+            p+=n;
+        }
+        check(confirmed==(1u<<expected.size())-1);
     }
 };
 
@@ -335,9 +372,9 @@ struct Modules {
                 if (symbols.u16(p+36)==section && symbols.u32(p+32)==offset && symbols.u32(p+16)) {
                     const auto record=symbols.copy(p,n);
                     const auto name=string_at(record,39);
-                    check(PdbTypes::valid_name(name));
+                    check(PdbTypes::valid_name(name) || PdbTypes::member_operator(name).inputs);
                     return {symbols,p+n,finish,symbols.u32(p+28),std::string(name),
-                            (record[38]&0x80)!=0,assembler,symbols.u32(p+16)};
+                            (record[38]&0x80)!=0,assembler,symbols.u32(p+16),section,offset};
                 }
                 p=finish+4;
             } else p+=n;
@@ -550,7 +587,7 @@ Type primitive(U32 id) {
 enum class Use { Result,Parameter,Field,Alternative };
 // A pointer to a procedure names one ordinary integer-register slot.
 // Its pointee's parameters and calling convention do not describe this call.
-Type resolve(const Types &types,U32 id,Use use=Use::Result) {
+Type resolve(const Types &types,U32 id,Use use=Use::Result,bool register_inputs=false) {
     unsigned pointers=0;
     U32 array_bytes=0;
     bool reference=false;
@@ -566,7 +603,8 @@ Type resolve(const Types &types,U32 id,Use use=Use::Result) {
             }
             // T_REAL32 and T_REAL64 have a known member width, but do
             // not qualify as integer arguments, results or enum bases.
-            const bool fp=use==Use::Field && !pointers && (id==0x40 || id==0x41);
+            const bool fp=(use==Use::Field || (use==Use::Parameter && register_inputs)) &&
+                          !pointers && (id==0x40 || id==0x41);
             if (array_bytes || fp) {
                 auto element=fp ? (id==0x40 ? Type{"f32",4} : Type{"f64",8}) : primitive(id);
                 if (!array_bytes) return element;
@@ -863,10 +901,12 @@ struct Reader {
         }
         return {};
     }
-    Function read(const Procedure &proc,U32 entry) {
+    Function read(const Procedure &proc,U32 entry,const Image &image,bool register_inputs) {
         const auto signature=types.record(proc.type);
         const bool member=word(signature,2)==MemberFunction;
         check(member || word(signature,2)==ProcedureType);
+        const auto op=PdbTypes::member_operator(proc.name);
+        if (op.inputs) check(register_inputs && member && !proc.assembler);
         const unsigned cc=member ? 16 : 8;
         check(signature.size()>=(member ? 28u : 16u) && signature[cc]==0);
         std::vector<U32> ids;
@@ -883,7 +923,8 @@ struct Reader {
             const auto method=name.substr(info.name.size()+2);
             const auto sep=info.name.rfind("::");
             const auto owner_name=View(info.name).substr(sep==View::npos ? 0 : sep+2);
-            check(identifier(method) && method!=owner_name);
+            check((identifier(method) || (self && DebugTypes::member_operator(method).inputs)) &&
+                  method!=owner_name);
             if (self) {
                 const auto object=resolve(types,self,Use::Parameter);
                 check(object.record==owner && object.name==info.name+"*");
@@ -903,20 +944,45 @@ struct Reader {
         if (!proc.assembler && !signature[cc+1]) result_id=dword(signature,4);
         const auto names=proc.parameters(ids,member);
         check(names.size()==ids.size());
-        const auto result=resolve(types,dword(signature,4));
+        const auto result=resolve(types,dword(signature,4),op.self_reference ? Use::Parameter : Use::Result);
         check(result.size || result.name=="void");
+        if (op.inputs) {
+            check(instance && ids.size()==op.inputs);
+            if (op.self_reference) check(result.record==dword(signature,8) && result.name.ends_with('&'));
+            else check(result.name=="bool");
+        }
         function.entry=entry;
         function.result={result.name,proc.name};
         include(result,0);
+        std::array<U32,4> slots{};
+        unsigned floating=0;
+        register_inputs=register_inputs && !proc.assembler && !signature[cc+1] && ids.size()<=slots.size();
         for (unsigned i=0;i<ids.size();++i) {
             if (member) check((names[i]=="this")==(instance && !i));
             // Repeated __formal placeholders would fail the project's
             // uniqueness check. Keep the result evidence available here.
             check(std::find(names.begin(),names.begin()+i,names[i])==names.begin()+i);
-            auto type=resolve(types,ids[i],Use::Parameter);
+            auto type=resolve(types,ids[i],Use::Parameter,register_inputs);
             check(type.size!=0);
+            if (register_inputs) {
+                // CodeView IDs for the four low bytes, words, dwords and
+                // qwords of RCX/RDX/R8/R9 and the low XMM scalar lanes.
+                static constexpr U32 gpr[][4]={{2,3,344,345},{10,11,352,353},
+                                                {18,19,360,361},{330,331,336,337}};
+                if (type.floating()) {
+                    ++floating;
+                    slots[i]=type.size==4 ? 162+4*i : 194+i;
+                } else {
+                    check(type.size<=8 && std::has_single_bit(type.size));
+                    slots[i]=gpr[std::countr_zero(type.size)][i];
+                }
+            }
             function.parameters.push_back({type.name,names[i]});
             include(type,0);
+        }
+        if (floating || op.inputs) {
+            check(floating<ids.size() && !image.vectorcall_entry(entry));
+            proc.verify_registers(std::span<const U32>(slots).first(ids.size()));
         }
         for (std::size_t i=0;i<pending.size() && !members_full();++i) fields(pending[i]);
         return std::move(function);
@@ -1075,6 +1141,14 @@ PdbTypes::Locals read_locals(const Types &types,Layouts &layouts,const Procedure
 }
 } // namespace
 
+DebugTypes::MemberOperator PdbTypes::member_operator(std::string_view name) {
+    if (name.size()>256) return {};
+    const auto sep=name.rfind("::");
+    if (sep==name.npos) return {};
+    auto op=DebugTypes::member_operator(name.substr(sep+2));
+    return op.inputs && valid_name(name.substr(0,sep)) ? op : DebugTypes::MemberOperator{};
+}
+
 bool PdbTypes::valid_name(std::string_view name) {
     if (name.size()>256) return false;
     for (;;) {
@@ -1174,7 +1248,9 @@ std::optional<DebugTypes::Function> PdbTypes::lookup(const Image &image,std::uin
             std::lock_guard lock(state->mutex);
             Reader reader{state->types,state->layouts};
             try {
-                auto fn=reader.read(proc,entry);
+                // Only the current body requests locals. Callee lookups
+                // must still reject mixed integer and XMM prototypes.
+                auto fn=reader.read(proc,entry,image,locals && hint && !image.sysv_abi());
                 if (locals) {
                     const auto range=image.function_range(entry);
                     if (range && range->first==entry && range->second-entry==proc.size) {

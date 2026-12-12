@@ -105,6 +105,22 @@ def check(exe, root):
     full, _ = pe("48 89 cb 89 c2 c1 e2 04 89 d9", note="")
     assert "edx = u32(eax) << 4, ecx = entry.ecx" in full, full
 
+    # A later setup overwrites the copy's source. Fuse the copy only
+    # if the old value still has a precise, independent name.
+    swap = "48 89 ca 4c 89 c9"
+    full, brief = pe(swap, note="")
+    line = "call(sub_1000, rdx = entry.rcx, rcx = r9);"
+    assert line in full and "call +0x1000 [rdx=entry.rcx,rcx=r9]" in brief, (full, brief)
+    page, raw = run(exe, path, [f"decompile 1010 1 {full.splitlines().index(line)}", "asm @1 3"])
+    assert text(page) == line and page["lines"][0]["rva"] == 0x1014
+    assert [v["text"].split()[0] for v in raw["lines"]] == ["mov", "mov", "call"]
+    assert "subtotal(r8d, price);" in pe("89 ca 44 89 c1", note=caller)[0]
+    assert "edx = entry.ecx, ecx = r8d" in pe("89 ca 44 89 c1", note="")[0]
+    assert "rdx = rcx;" in pe("85 c0 74 02 b1 03 "+swap, note="")[0]  # conflicting join
+    assert "rdx = rcx;" in pe("44 89 c1 "+swap, note="")[0]  # missing high half
+    assert "rdx = rcx;" in pe("48 89 ca 48 8b 0a", note="")[0]  # read through RDX
+    assert "rdx = rcx;" in pe(swap, direct="ff d2", note="")[0]  # indirect target
+
     # A declaration provided by the user does not exclude an RDX result.
     assert "subtotal(9, edx = 7);" in pe(end="")[0]
     assert "subtotal(ecx = 9, 7);" in pe(end="01 c8 31 d2")[0]
@@ -126,6 +142,9 @@ def check(exe, root):
         assert "saved invoice step" in a and "subtotal(9, 7)" not in a, a
     a, _ = pe(note=signature+"101e apply_line\n")
     assert "call(subtotal);" in a, a
+    assert "call(sub_1000, dl = 7);" in pe("b2 07", note="")[0]
+    assert "dh = 7;\ncall(sub_1000);" in pe("b6 07", note="")[0]
+    assert "dl = 7;\ncall(sub_1000, ecx = edx);" in pe("b2 07 89 d1", note="")[0]
     # A narrow write is not a definition of the whole register.
     a, _ = pe("b2 07 b9 09000000")
     assert "dl = 7;" in a and "subtotal(9, edx);" in a, a
@@ -310,6 +329,47 @@ def check_guarded_signature(exe, root):
     assert "tier(" not in caller("8b 41 04 c3", "b9 ffffffff", 0x1010)
 
 
+def check_narrow_arguments(exe, root):
+    from test_native_pdb import image, pdb, record
+
+    path = root / "amount.dll"
+    symbols = path.with_suffix(".pdb")
+
+    def caller(setup, callee, width=0x20):
+        # Change the CodeView argument list and the matching cents local.
+        arguments = lambda tid: record(0x1201, struct.pack("<III", 2, 0x2007, tid))
+        cents = lambda tid: record(0x113e, struct.pack("<IH", tid, 1)+b"cents\0")
+        symbols.write_bytes(pdb().replace(arguments(0x75), arguments(width)).replace(cents(0x75), cents(width)))
+        data = image(symbols)
+        head = bytes.fromhex(setup)
+        code = head+b"\xe8"+struct.pack("<i", 0x20-len(head)-5)+b"\xc3"
+        data[512:512+len(code)] = code
+        body = bytes.fromhex(callee)
+        data[544:544+len(body)] = body
+        path.write_bytes(data)
+        full, short, raw = run(exe, path, ["decompile entry", "explain entry", "function-asm entry"])
+        return text(full), text(short), text(raw)
+
+    # Even when the target is known, a low write does not define a
+    # wider argument or clear any other bits. Preserve the assignment.
+    byte = "88 51 14 c3"
+    full, short, raw = caller("b2 07", byte)
+    assert "post(bill, dl = 7);" in full and "post(bill,dl=7)" in short, (full, short)
+    assert "mov dl" in raw and "mov edx" not in raw
+    assert "post(bill, dx = 7);" in caller("66 ba 0700", "66 89 51 14 c3", 0x21)[0]
+    assert "post(bill, edx = i8(al));" in caller("0f be d0", "0f be d2 89 51 14 c3", 0x10)[0]
+    assert "post(bill, edx = u8(al));" in caller("0f b6 d0", byte)[0]
+    for setup, callee in (("b6 07", byte),               # DH is not DL
+                          ("b2 07", "88 71 14 c3"),     # high byte read
+                          ("b2 07", "89 51 14 c3"),     # wider read
+                          ("b2 07", "88 51 14 89 51 18 c3"),
+                          ("b2 07", "88 51 14 8b 02 c3"),
+                          ("66 ba 0700", byte),
+                          ("ba ffffffff", byte)):
+        full, _, _ = caller(setup, callee)
+        assert "post(" not in full, (setup, callee, full)
+
+
 def check_call_setup_extras(exe, root):
     # A stack store keeps its address and width. It might be a local.
     path = root/"totals.dll"
@@ -358,6 +418,7 @@ def check_call_setup_extras(exe, root):
     assert "edi = 9, mem32[rsp] = 1);" in elf_call(regs+"c70424 01000000")
     assert "call(add_tax);" in elf_call(regs+"b8 09000000")
     assert "call(rax);" in elf_call(regs+"31 c0", indirect=True)
+    assert "call(add_tax, sil = 1);" in elf_call("40 b6 01")
     # Six SysV slots, EAX and an initial three-instruction computation.
     maximum = "89 df d1 e7 09 ef 89 ee 89 ea 89 e9 41 89 e8 41 89 e9 31 c0"
     full = elf_call(maximum)
@@ -728,6 +789,7 @@ if __name__ == "__main__":
         check_entry_copies(Path(sys.argv[1]).resolve(), Path(tmp))
         check_local_retry(Path(sys.argv[1]).resolve(), Path(tmp))
         check_call_bytes(Path(sys.argv[1]).resolve(), Path(tmp))
+        check_narrow_arguments(Path(sys.argv[1]).resolve(), Path(tmp))
         check_guarded_signature(Path(sys.argv[1]).resolve(), Path(tmp))
         check_call_setup_extras(Path(sys.argv[1]).resolve(), Path(tmp))
         check_repeated_imports(Path(sys.argv[1]).resolve(), Path(tmp))

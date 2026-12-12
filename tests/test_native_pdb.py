@@ -141,6 +141,10 @@ def types(pointer=0x1000c, customer=b"Customer", callback=0x2009, storage=b"code
         args = [0x202e]*2 if static else [0x2033 if method == "separate" else 0x202e]
         if method == "floating":
             args = [0x40]
+        if method.startswith("mixed_"):
+            args = [0x40, 0x75]
+        if method.startswith("op_"):
+            args = [0x2034]
         self_type = 0 if static else 0x2007 if method == "wrong_type" else 0x202e
         flags = {"stdcall": 7, "hidden_result": 0x100}.get(method, 0)
         items += [
@@ -155,6 +159,8 @@ def types(pointer=0x1000c, customer=b"Customer", callback=0x2009, storage=b"code
             struct(b"other::Invoice", 1, 0x2031, 16),
             record(0x1002, pack("<II", 0x2032, 0x1000c)),
         ]
+        if method.startswith("op_"):
+            items += [record(0x1002, pack("<II", 0x202c, 0x1002c))]  # orders::Invoice&
     elif enum_base is not None:
         items += [
             record(0x1507, pack("<HHII", 1, enum_flags, enum_base, enum_list) + b"Quantity\0"),
@@ -278,6 +284,35 @@ def symbols(method=None, compiler=b"", zero=False, stack=b""):
                 if method == "unoptimized":
                     params = (record(0x1111, pack("<IIH", 8, 0x202e, 335) + b"this\0") +
                               record(0x1111, pack("<IIH", 16, 0x202e, 335) + b"item\0"))
+                def location(reg, offset=0, gaps=b""):
+                    return record(0x1141, pack("<HHIHH", reg, 0, i*16+offset, 1, 7-offset) + gaps)
+
+                if method.startswith("op_"):
+                    owner = b"other" if method == "op_owner" else b"orders"
+                    word = {"op_arity": b"!", "op_assign": b"=", "op_ptr": b"=",
+                            "op_space": b"== bad", "op_ctrl": b"==\nnext"}.get(method, b"==")
+                    name = owner + b"::Invoice::operator" + word
+                    regs = b"" if method == "op_missing" else location(336 if method == "op_slot" else 331)
+                    params = (record(0x113e, pack("<IH", 0x202e, 1) + b"this\0") + location(330) +
+                              record(0x113e, pack("<IH", 0x2034, 1) + b"item\0") + regs)
+                if method.startswith("mixed_"):
+                    # The XMM1 scalar is in slot two. R8D stays in slot
+                    # three even if the procedure does not read the float.
+                    regs = location(166)
+                    if method == "mixed_late":
+                        regs = location(166, 1)
+                    elif method == "mixed_gap":
+                        regs = location(166, gaps=pack("<HH", 0, 1))
+                    elif method == "mixed_wrong":
+                        regs = location(162)
+                    elif method == "mixed_conflict":
+                        regs += location(170)
+                    elif method == "mixed_missing":
+                        regs = b""
+                    scalar = 19 if method == "mixed_packed" else 360
+                    params = (record(0x113e, pack("<IH", 0x202e, 1) + b"this\0") + location(330) +
+                              record(0x113e, pack("<IH", 0x40, 1) + b"factor\0") + regs +
+                              record(0x113e, pack("<IH", 0x75, 1) + b"units\0") + location(scalar))
         syms += proc(len(syms) + len(proc(0)) + len(params)) + params + record(6)
     return syms
 
@@ -574,6 +609,42 @@ def check(exe, root):
         dll.write_bytes(image(external, symbol))
         local.write_bytes(pdb(method="instance", public=publics(symbol[:-1]+b"X")))
         assert "orders::Invoice::mix(" not in body(query("--explain=entry"))
+
+    # Only specific C++ member operators with corroborated physical
+    # slots and exact result types may use the non-identifier spelling.
+    dll.write_bytes(image(external, b"??8Invoice@orders@@QEBA_NAEBU01@@Z"))
+    local.write_bytes(pdb(method="op_equal", result_type=0x30))
+    answer = query("--fields=1140")
+    assert "PDB bool orders::Invoice::operator==(orders::Invoice* this, orders::Invoice& item)" in answer["scope"]
+    assert "this->quantity" in body(answer) and "item.price" in body(answer)
+    for case in ("arity", "owner", "slot", "missing", "result", "ptr", "space", "ctrl"):
+        returned = {"result": 0x75, "ptr": 0x202e}.get(case, 0x30)
+        local.write_bytes(pdb(method="op_"+case, result_type=returned))
+        answer = query("--fields=1140")
+        assert "operator" not in answer["scope"] and "quantity" not in body(answer), (case, answer)
+    data = image(external, b"??4Invoice@orders@@QEAAAEAU01@AEBU01@@Z")
+    data[0x340:0x347] = bytes.fromhex("48 89 c8 90 90 90 c3")
+    dll.write_bytes(data)
+    local.write_bytes(pdb(method="op_assign", result_type=0x2034))
+    assert "PDB orders::Invoice& orders::Invoice::operator=(" in query("--explain=1140")["scope"]
+
+    # Position and width must match every register at entry. The
+    # declaration is local and must never type a call with a missing XMM.
+    symbol = b"?mix@Invoice@orders@@QEAAIMI@Z"
+    data = image(external, symbol)
+    local.write_bytes(pdb(method="mixed_ok", public=publics(symbol)))
+    dll.write_bytes(data)
+    assert "price" not in body(query("--fields=1140"))  # RDX has no integer input
+    assert "factor" not in body(query("--decompile=1140"))
+    data[0x340:0x347] = bytes.fromhex("8b 41 08 44 01 c0 c3")
+    dll.write_bytes(data)
+    answer = query("--explain=1140")
+    assert "orders::Invoice* this, f32 factor@xmm1, u32 units" in answer["scope"], answer
+    assert body(answer) == "return u32(this->quantity + units)", answer
+    assert "orders::Invoice::mix(" not in body(query("--explain=entry"))
+    for case in ("late", "gap", "wrong", "conflict", "missing", "packed"):
+        local.write_bytes(pdb(method="mixed_"+case))
+        assert "PDB " not in query("--fields=1140")["scope"], case
 
     # A result from a corroborated method is independent of its floating
     # parameter. Do not present it as a function with no arguments.

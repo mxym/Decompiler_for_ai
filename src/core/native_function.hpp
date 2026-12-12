@@ -149,7 +149,7 @@ std::optional<std::string> float_leaf(const Image &image, const FunctionCode &co
 // Rows refer to decoded instructions owned by this function's arena.
 enum class BodyRowKind : std::uint8_t {
     Text, Statement, CallSetup, ForwardCall, ReturnValue, FloatReturn, Assembly, ShortAssembly, Vector,
-    Update, PointerLoad, Copy, Stack, Condition, LoadedCondition, Select, SwitchPage
+    Update, PointerLoad, Copy, Stack, Condition, LoadedCondition, StoreCondition, Select, SwitchPage
 };
 enum class RegionForm : std::uint8_t { None, If, Latch, While, Taken, ElseIf, WhileTaken, BreakIf, BreakUnless, ContinueIf };
 struct BodyRow {
@@ -177,12 +177,13 @@ struct BodyRow {
     const FunctionOp *op;
     std::string text;
     bool conditional() const {
-        return kind==BodyRowKind::Condition || kind==BodyRowKind::LoadedCondition ||
+        return kind==BodyRowKind::Condition || kind==BodyRowKind::LoadedCondition || kind==BodyRowKind::StoreCondition ||
                (kind==BodyRowKind::ShortAssembly && op->ins.meta.category==ZYDIS_CATEGORY_COND_BR);
     }
     bool compact_exit() const { return bare_exit || result_bits; }
     bool has_action() const {
-        return (kind==BodyRowKind::Condition || kind==BodyRowKind::LoadedCondition) && inline_action;
+        return (kind==BodyRowKind::Condition || kind==BodyRowKind::LoadedCondition ||
+                kind==BodyRowKind::StoreCondition) && inline_action;
     }
     bool short_assembly() const { return kind==BodyRowKind::ShortAssembly && !compact_exit() && !op->names; }
     // ShortAssembly admits only direct Jcc with a known flag predicate.
@@ -206,6 +207,10 @@ struct FunctionBody {
     std::uint8_t candidate_bits = 0;
     bool inline_assembly = false;
     bool has_short_assembly = false;
+    std::optional<bool> compact_assembly;
+    bool uses_assembly(bool compact) const {
+        return compact ? compact_assembly.value_or(inline_assembly || has_short_assembly) : inline_assembly;
+    }
     bool alternatives_checked = false;
     bool dedent = false;
     std::optional<bool> prefer_assembly;

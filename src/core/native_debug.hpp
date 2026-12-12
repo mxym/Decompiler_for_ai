@@ -28,6 +28,22 @@ public:
         std::string description() const;
     };
     struct Variable { std::string type,name; };
+    struct MemberOperator {
+        unsigned inputs=0; // including this
+        bool self_reference=false;
+    };
+    // A closed set of member spellings, separate from the identifier
+    // rules for user declarations, debug types, parameters and fields.
+    static MemberOperator member_operator(std::string_view name) {
+        if (!name.starts_with("operator")) return {};
+        name.remove_prefix(8);
+        if (name=="!" || name==" bool") return {1,false};
+        if (name=="==" || name=="!=" || name=="<" || name=="<=" || name==">" || name==">=")
+            return {2,false};
+        if (name=="++" || name=="--") return {1,true};
+        if (name=="=") return {2,true};
+        return {};
+    }
     struct Member {
         std::string record;
         std::uint32_t offset;

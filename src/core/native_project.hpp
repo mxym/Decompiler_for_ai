@@ -35,9 +35,8 @@ public:
     struct Parameter { std::string_view name; unsigned bits; bool reference; };
     Parameter parameter(std::uint32_t entry,unsigned index) const {
         const auto *item=find(entry);
-        if (!item || index>=item->parameters.size()) return {};
-        const auto &p=item->parameters[index];
-        return {p.name,p.bits,p.reference()};
+        const auto *p=item ? item->input(index) : nullptr;
+        return p ? Parameter{p->name,p->bits,p->reference()} : Parameter{};
     }
     unsigned return_width(std::uint32_t entry) const {
         const auto *item=find(entry);
@@ -76,6 +75,11 @@ private:
         std::string label, declaration, comment;
         Variable result;
         std::vector<Variable> parameters;
+        // Physical integer slot. A Win64 XMM argument leaves a hole at
+        // its own position, unlike the independent SysV input sequences.
+        const Variable *input(std::size_t slot) const {
+            return slot<parameters.size() && !parameters[slot].floating() ? &parameters[slot] : nullptr;
+        }
     };
     using Fields=std::map<std::uint32_t,Variable>;
     std::map<std::string,Fields,std::less<>> records;

@@ -21,6 +21,10 @@ unsigned bit(Reg r) {
     r=full(r);
     return r>=ZYDIS_REGISTER_RAX && r<=ZYDIS_REGISTER_R15 ? 1u<<(r-ZYDIS_REGISTER_RAX) : 0;
 }
+bool low_register(const ZydisDecodedOperand &v) {
+    return v.type==ZYDIS_OPERAND_TYPE_REGISTER && (v.size==8 || v.size==16) &&
+           !(v.reg.value>=ZYDIS_REGISTER_AH && v.reg.value<=ZYDIS_REGISTER_BH);
+}
 unsigned inputs(const ZydisDecodedOperand &v) {
     if (v.type==ZYDIS_OPERAND_TYPE_REGISTER) return bit(v.reg.value);
     if (v.type==ZYDIS_OPERAND_TYPE_MEMORY) return bit(v.mem.base)|bit(v.mem.index);
@@ -77,11 +81,15 @@ bool leading_update(const FunctionCode &code,const BodyRow &row,U32 after,unsign
     return pc==after;
 }
 
+enum class PriorCopy { None, Named, Pending };
+bool register_copy(const FunctionOp &op);
+
 // A snapshot lists only the adjacent setup instructions. No arity, return
 // register, or unseen argument is inferred. A destination must not feed the
 // call target, an address calculation, or any other grouped assignment.
 unsigned setup(const Image &image,const FunctionCode &code,std::span<const BodyRow> rows,
-               const BodyRow &call,unsigned possible,bool untyped,unsigned &leading) {
+               const BodyRow &call,unsigned possible,bool untyped,unsigned &leading,
+               PriorCopy &copy) {
     if (call.op->incoming || call.op->ins.operand_count_visible!=1 ||
         call.op->ins.meta.branch_type!=ZYDIS_BRANCH_TYPE_NEAR ||
         (call.op->direct && (*call.op->direct==call.rva+call.op->ins.length || call.op->destination))) return 0;
@@ -102,9 +110,12 @@ unsigned setup(const Image &image,const FunctionCode &code,std::span<const BodyR
         }
         if (row.kind!=BodyRowKind::Statement || row.rva+row.op->ins.length!=ip) break;
         const auto &op=*row.op;
-        if (op.ins.operand_count_visible!=2 || op.ops[0].size<32) break;
+        if (op.ins.operand_count_visible!=2) break;
         const auto m=op.ins.mnemonic;
         const auto &dst=op.ops[0],&src=op.ops[1];
+        // A physical low-register write leaves the other bits untouched.
+        // Keep its actual destination even when its source is a constant.
+        if (dst.size<32 && (image.project || m!=ZYDIS_MNEMONIC_MOV || !low_register(dst))) break;
         // One explicit stack write may accompany independent register
         // assignments. Keep the actual address and width. Do not label it
         // as a parameter or group it with any other memory access.
@@ -129,7 +140,20 @@ unsigned setup(const Image &image,const FunctionCode &code,std::span<const BodyR
             m!=ZYDIS_MNEMONIC_MOVSXD && m!=ZYDIS_MNEMONIC_LEA) break;
         const auto dest=bit(op.ops[0].reg.value),used=zero(op) ? 0u : inputs(src);
         const bool memory=m!=ZYDIS_MNEMONIC_LEA && src.type==ZYDIS_OPERAND_TYPE_MEMORY;
-        if ((dest&(reads|writes)) || (used&writes) || (load && memory)) break;
+        if ((dest&(reads|writes)) || (load && memory)) break;
+        if (used&writes) {
+            // An earlier copy must not appear to read the new value of
+            // its source. A named input already identifies the old value.
+            // For a raw register defer the decision until all paths agree.
+            if (!(dest&possible) || !(used&writes&possible) || !register_copy(op)) break;
+            if (op.names && !op.names->inputs[1].empty() &&
+                op.names->inputs[1]!=ZydisRegisterGetString(src.reg.value)) {
+                copy=PriorCopy::Named;
+                return count+1;
+            }
+            if (untyped && !op.names) copy=PriorCopy::Pending;
+            break;
+        }
         if (!(dest&possible)) {
             // SysV can set EAX before a call. Retain it as a physical
             // assignment, without inferring a variadic signature.
@@ -143,7 +167,7 @@ unsigned setup(const Image &image,const FunctionCode &code,std::span<const BodyR
         load|=memory;
         ip=row.rva;
         ++count;
-        if (op.incoming) break;
+        if (op.incoming || (!untyped && dst.size<32)) break;
     }
     return writes&possible ? count : 0;
 }
@@ -307,7 +331,8 @@ void finalize_objects(FunctionCode &code,bool complete) {
 // Track copies for untyped register snapshots and object accesses. A
 // changed join must be propagated again, including through loop back edges.
 // Do not publish provisional states if the small local budget is exhausted.
-void entry_copies(const Image &image,FunctionCode &code,FunctionBody &body,U32 entry,U32 last,bool objects) {
+void entry_copies(const Image &image,FunctionCode &code,FunctionBody &body,U32 entry,U32 last,bool objects,
+                  std::span<const std::size_t> pending) {
     if (code.ops.empty() || code.ops.size()>(objects ? 1536u : 384u) || !code.partial.empty() ||
         code.ops.begin()->first!=entry || !code.jumps.empty() || !code.switches.empty()) return;
     // A local CALL can enter the setup again with other registers, even
@@ -405,19 +430,40 @@ void entry_copies(const Image &image,FunctionCode &code,FunctionBody &body,U32 e
             if (copy&Copies::saved) row.saved_input=true;
         }
     }
+    // A pending copy is immediately before a plain snapshot. setup()
+    // excludes later reads or writes of its destination, so that slot
+    // at the call still holds the value copied by the first instruction.
+    for (auto i:pending) {
+        auto &row=body.rows[i],&prev=body.rows[i-1];
+        const auto &call=points[row.op->flow_index];
+        if (!call.reached || row.count>=7) continue;
+        const auto &dst=prev.op->ops[0];
+        const auto copy=call.before.regs[full(dst.reg.value)-ZYDIS_REGISTER_RAX];
+        const auto origin=copy&Copies::slot;
+        if (!origin || ((copy&Copies::narrow) && dst.size==64)) continue;
+        row.rva=prev.rva;
+        ++row.count;
+        if (row.preview_input) ++row.preview_input;
+        row.entry_inputs=(row.entry_inputs<<3)|origin;
+        if (copy&Copies::saved) row.saved_input=true;
+        prev.count=0;
+    }
+    if (!pending.empty()) std::erase_if(body.rows,[](const BodyRow &r) {
+        return !r.count && r.kind==BodyRowKind::Statement;
+    });
 }
 
 struct Signature {
     std::string name;
     std::array<unsigned,6> widths{};
-    unsigned count=0,result_bits=0;
+    unsigned count=0,result_bits=0,narrow=0;
     bool linked_cpp=false,unnamed=false;
 };
 
 // A same-name clone may have specialized its ABI. Match the declared
 // inputs against actual reads before their first writes in the callee.
 struct ArgumentReads {
-    unsigned seen=0,defined=0;
+    unsigned seen=0,defined=0,byte_slots=0,word_slots=0;
     bool certain=true;
 
     // Stop at a transfer. A positive result is the displacement of a
@@ -461,10 +507,17 @@ struct ArgumentReads {
             unsigned reads=0,writes=0;
             for (unsigned i=0;i<ins.operand_count;++i) {
                 const auto &v=ops[i];
-                if (v.type==ZYDIS_OPERAND_TYPE_MEMORY) reads|=inputs(v);
-                else if (v.type==ZYDIS_OPERAND_TYPE_REGISTER) {
+                if (v.type==ZYDIS_OPERAND_TYPE_MEMORY) {
+                    const auto address=inputs(v);
+                    if (address&(byte_slots|word_slots)&~defined) certain=false;
+                    reads|=address;
+                } else if (v.type==ZYDIS_OPERAND_TYPE_REGISTER) {
                     const auto r=bit(v.reg.value);
-                    if (!clear && (v.actions&ZYDIS_OPERAND_ACTION_READ)) reads|=r;
+                    if (!clear && (v.actions&ZYDIS_OPERAND_ACTION_READ)) {
+                        if ((r&(byte_slots|word_slots)&~defined) &&
+                            (!low_register(v) || v.size!=(r&byte_slots ? 8 : 16))) certain=false;
+                        reads|=r;
+                    }
                     if (v.actions&ZYDIS_OPERAND_ACTION_MASK_WRITE) writes|=r;
                     // A partial or conditional write cannot establish a
                     // fresh full register across a second basic block.
@@ -481,7 +534,8 @@ struct ArgumentReads {
     }
 };
 
-bool consumes(const Image &image,U32 target,unsigned need,unsigned possible,bool automatic) {
+bool consumes(const Image &image,U32 target,unsigned need,unsigned possible,bool automatic,
+              ArgumentReads prefix) {
     auto bytes=image.at(target,true);
     const auto range=image.function_range(target);
     if (range) {
@@ -490,10 +544,11 @@ bool consumes(const Image &image,U32 target,unsigned need,unsigned possible,bool
     } else {
         bytes=bytes.first(std::min<std::size_t>(bytes.size(),image.inferred_length(target,240)));
     }
-    ArgumentReads prefix;
+    const bool narrow=prefix.byte_slots || prefix.word_slots;
+    if (narrow && !range) return false;
     bool more=false;
     auto skip=prefix.inspect(image,bytes,possible,16,&more);
-    if (prefix.seen==need) return true;
+    if (prefix.seen==need) return !narrow || prefix.certain;
     // Extend only a verified automatic declaration at a known entry.
     // User declarations and inferred extents keep the straight-line check.
     if (!automatic || !range || !prefix.certain || (prefix.seen&~need)) return false;
@@ -559,10 +614,17 @@ Signature signature(const Image &image,U32 target,std::unique_ptr<Project> *resu
         info=automatic.get();
     }
     Signature result;
-    for (unsigned i=0;i<=slots(image).size();++i) {
+    ArgumentReads reads;
+    const auto args=slots(image);
+    for (unsigned i=0;i<=args.size();++i) {
         const unsigned w=info->parameter(target,i).bits;
         if (!w) break;
-        if (i>=slots(image).size() || (w!=32 && w!=64)) return {};
+        if (i>=args.size()) return {};
+        if (w!=32 && w!=64) {
+            if (!automatic || result_layout || image.project || (w!=8 && w!=16)) return {};
+            (w==8 ? reads.byte_slots : reads.word_slots)|=bit(args[i]);
+            result.narrow|=bit(args[i]);
+        }
         result.widths[i]=w;
         ++result.count;
     }
@@ -570,7 +632,7 @@ Signature signature(const Image &image,U32 target,std::unique_ptr<Project> *resu
     unsigned required=0,possible=0;
     for (auto r:slots(image)) possible|=bit(r);
     for (auto r:slots(image).first(result.count)) required|=bit(r);
-    if (!required || !consumes(image,target,required,possible,automatic && !result_layout)) return {};
+    if (!required || !consumes(image,target,required,possible,automatic && !result_layout,reads)) return {};
     result.result_bits=info->return_width(target);
     if (result_layout && result.result_bits==64) *result_layout=std::move(automatic);
     return result;
@@ -581,7 +643,7 @@ struct KnownCalls {
     FunctionCode &code;
     const bool scalar_result;
     std::map<U32,Signature> cache;
-    unsigned checks=64,targets=12;
+    unsigned checks=64,targets=12,narrow_checks=16;
     void bind(std::span<const BodyRow> assigned,const BodyRow &call) {
         if (!call.op->direct || call.op->no_return || (!code.automatic_types && !image.project)) return;
         const auto target=*call.op->direct;
@@ -591,8 +653,10 @@ struct KnownCalls {
             known=cache.emplace(target,signature(image,target)).first;
         }
         const auto &sig=known->second;
-        if (sig.name.empty() || sig.count<assigned.size() || checks<sig.count) return;
+        auto &remaining=sig.narrow ? narrow_checks : checks;
+        if (sig.name.empty() || sig.count<assigned.size() || remaining<sig.count) return;
         if (assigned.empty()) {
+            if (sig.narrow) return;
             // No setup can be removed. Only expand a plain CALL when
             // at least one exact-width caller input survives to its slot.
             const auto &site=code.known_calls.at(call.rva);
@@ -604,11 +668,26 @@ struct KnownCalls {
             checks-=sig.count;
         }
         const auto args=slots(image).first(sig.count);
+        unsigned missing=sig.narrow;
         for (const auto &row:assigned) {
             const auto &op=*row.op;
             const auto it=std::find(args.begin(),args.end(),full(op.ops[0].reg.value));
             if (it==args.end()) return;
             const auto width=sig.widths[it-args.begin()];
+            if (width<32) {
+                // Every narrow slot needs a visible, compatible assignment.
+                // A physical MOVSX/MOVZX states the actual extension. Never
+                // invent one from the prototype or project an unassigned slot.
+                const auto m=op.ins.mnemonic;
+                const auto &src=op.ops[1];
+                const bool literal=m==ZYDIS_MNEMONIC_MOV && src.type==ZYDIS_OPERAND_TYPE_IMMEDIATE &&
+                                   src.imm.value.u<(1u<<(width-1));
+                const bool extend=(m==ZYDIS_MNEMONIC_MOVZX || m==ZYDIS_MNEMONIC_MOVSX) && src.size==width;
+                if (row.kind!=BodyRowKind::Statement || (op.ops[0].size!=width &&
+                    (op.ops[0].size<32 || (!literal && !extend && !zero(op))))) return;
+                missing&=~bit(*it);
+                continue;
+            }
             // MOV r32,imm32 clears the upper half. Accept a nonnegative
             // constant only for an automatic target prototype. Keep a
             // user-declared width mismatch visible in its snapshot.
@@ -617,13 +696,17 @@ struct KnownCalls {
                 (!image.project || !image.project->typed(target));
             if (op.ops[0].size!=width && !(width==64 && (zero(op) || immediate))) return;
         }
+        if (missing) return;
         // A direct callee may preserve temporary registers even when the ABI
         // permits a clobber. Keep the assignment unless all continuations
         // lose this particular value before reading it.
         unsigned omit=0;
         for (const auto &row:assigned) {
-            --checks;
+            --remaining;
             const auto reg=row.op->ops[0].reg.value;
+            // A later instruction in the callee may still use the upper
+            // half. Preserve the real register write and its ordering.
+            if (sig.narrow&bit(reg)) continue;
             if (dead_from(image,code,call.rva+call.op->ins.length,reg,scalar_result)) omit|=bit(reg);
         }
         // Keep every observable assignment and memory acquisition in order.
@@ -742,6 +825,7 @@ void fold_call_sites(const Image &image,FunctionCode &code,FunctionBody &body,U3
     bool objects=false;
     U32 last_copy=0;
     Previews previews;
+    std::vector<std::size_t> pending;
     auto &rows=body.rows;
     std::size_t out=0;
     for (std::size_t i=0;i<rows.size();++i) {
@@ -753,31 +837,38 @@ void fold_call_sites(const Image &image,FunctionCode &code,FunctionBody &body,U3
             row.op->ins.mnemonic==ZYDIS_MNEMONIC_CALL && out) {
             const auto prior=std::span(rows).first(out);
             unsigned leading=0;
-            if (const auto count=setup(image,code,prior,row,possible,untyped,leading)) {
+            PriorCopy copy=PriorCopy::None;
+            if (const auto count=setup(image,code,prior,row,possible,untyped,leading,copy)) {
                 auto assigned=prior.last(count);
                 if (untyped) {
                     previews.select(image,assigned,row);
-                    if (std::any_of(assigned.begin(),assigned.end(),[](const auto &r) {
+                    if (copy==PriorCopy::Pending) pending.push_back(out-count);
+                    if (copy==PriorCopy::Pending || std::any_of(assigned.begin(),assigned.end(),[](const auto &r) {
                         return register_copy(*r.op);
                     })) last_copy=std::max(last_copy,row.rva);
                 } else {
-                    auto &pool=leading && count==1 ? standalone : known;
-                    const auto checks=pool.checks;
+                    const bool named=copy==PriorCopy::Named;
+                    const bool extended=leading || named || assigned.front().op->ops[0].size<32;
+                    auto &pool=extended && count==1 ? standalone : known;
+                    const auto checks=pool.checks,narrow_checks=pool.narrow_checks;
                     pool.bind(assigned,row);
                     // A wider call snapshot must not displace a proven
                     // invocation, e.g. when the update writes an extra slot.
-                    if (leading && row.op->direct) {
+                    if (extended && row.op->direct) {
                         const auto sig=pool.cache.find(*row.op->direct);
                         const auto site=code.known_calls.find(row.rva);
+                        const bool retry=sig!=pool.cache.end() && sig->second.count && (named || !sig->second.narrow);
+                        const bool old_forward=count==1 && site!=code.known_calls.end() &&
+                                               (leading || sig==pool.cache.end());
                         if (site!=code.known_calls.end() && site->second.count) {
                             // Charge a pre-existing setup for its original
                             // slots. At most one new liveness walk per setup.
-                            if (count>1) ++pool.checks;
-                        } else if ((sig!=pool.cache.end() && sig->second.count) ||
-                                   (count==1 && site!=code.known_calls.end())) {
+                            if (count>1 && retry) ++(sig->second.narrow ? pool.narrow_checks : pool.checks);
+                        } else if (retry || old_forward) {
                             leading=0;
                             assigned=assigned.subspan(1);
                             pool.checks=checks;
+                            pool.narrow_checks=narrow_checks;
                             if (!assigned.empty()) known.bind(assigned,row);
                         }
                     }
@@ -795,7 +886,7 @@ void fold_call_sites(const Image &image,FunctionCode &code,FunctionBody &body,U3
         ++out;
     }
     rows.resize(out);
-    if (last_copy || objects) entry_copies(image,code,body,entry,last_copy,objects);
+    if (last_copy || objects) entry_copies(image,code,body,entry,last_copy,objects,pending);
     if (!untyped) forward_calls(image,code,body,entry,known);
 }
 

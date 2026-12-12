@@ -1005,14 +1005,16 @@ struct Builder {
     DebugTypes::Variable variable(const Die &die,bool allow_unnamed=false) {
         const auto &source=origin(die);
         const auto name=unit.name(die.name.form ? die : source);
-        require(identifier(name) || (allow_unnamed && !die.name.form && !source.name.form));
+        const auto op=die.tag==Subprogram && register_inputs ?
+            DebugTypes::member_operator(name) : DebugTypes::MemberOperator{};
+        require(identifier(name) || op.inputs || (allow_unnamed && !die.name.form && !source.name.form));
         const auto ref=die.type ? die.type : source.type;
         if (!ref && die.tag==Subprogram) return {"void",std::string(name)};
         if (register_inputs && die.tag==Subprogram) {
             const auto &record=unit.get(ref);
             if (record.tag==Class || record.tag==Structure) return pointer_result(record,name);
         }
-        const auto value=type(ref,0,die.tag==Parameter);
+        const auto value=type(ref,0,die.tag==Parameter || op.self_reference);
         require(value.bytes!=0);
         return {value.spelling,std::string(name)};
     }
@@ -1412,7 +1414,17 @@ struct Builder {
                 if (&direct!=&source) validate(source);
             }
         }
-        if (xmm || !result.result_member.empty()) {
+        const auto op=DebugTypes::member_operator(result.result.name);
+        if (op.inputs) {
+            require(method && result.parameters.size()==op.inputs);
+            if (op.self_reference) {
+                // Both uses were resolved against the same unique record
+                // DIE. Only the returned address is carried in RAX.
+                const auto &owner=result.parameters.front().type;
+                require(owner.ends_with('*') && result.result.type==owner.substr(0,owner.size()-1)+"&");
+            } else require(result.result.type=="bool");
+        }
+        if (xmm || !result.result_member.empty() || op.inputs) {
             require(!unnamed && sysv && register_inputs);
             if (!result.result_member.empty()) {
                 require(!xmm);
@@ -1803,7 +1815,7 @@ std::optional<DebugTypes::Function> DebugTypes::lookup(const Image &image,std::u
         builder.register_inputs=register_inputs && image.is_elf();
         try {
             auto result=builder.build(*function,entry,image.sysv_abi());
-            if (!result.result_member.empty())
+            if (!result.result_member.empty() || member_operator(result.result.name).inputs)
                 require(result.linkage && !result.linkage->empty() && image.export_label(entry,256)==*result.linkage);
             if (locals) {
                 try { *locals=builder.local_pointers(*function,result); }
