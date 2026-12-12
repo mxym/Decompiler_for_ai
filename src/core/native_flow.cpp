@@ -232,12 +232,12 @@ struct AssemblyListing {
     std::vector<Op> ops;
     TransferNotes transfers;
     std::string partial;
+    std::optional<std::uint32_t> resume;
 };
 struct Code : AssemblyListing {
     std::vector<std::uint32_t> labels, incoming;
     std::map<std::uint32_t, SwitchTable> switches;
     JumpEdges jumps;
-    std::optional<std::uint32_t> resume;
 };
 std::span<const std::uint8_t> extent(const Image &image, FlowRange r, unsigned inferred_limit) {
     auto bytes = image.at(r.start, true);
@@ -267,7 +267,7 @@ Code discover(const Image &image, FlowRange r, std::span<const std::uint8_t> byt
             std::sort(code.ops.begin(),code.ops.end(),[](const auto &a,const auto &b){return a.ip<b.ip;});
         ordered=true;
     };
-    bool indirect=false;
+    bool indirect=false, reached_entry=false;
     std::size_t proof_work=0;
     std::vector<std::uint32_t> deferred;
     auto resolve_switch = [&](std::uint32_t jump) {
@@ -344,7 +344,10 @@ Code discover(const Image &image, FlowRange r, std::span<const std::uint8_t> byt
             ip += op.length;
             if (ip == span.second) {
                 if (regions.locate(ip).second) todo.push_back(ip);
-                else issue("extent ends at fall-through");
+                else if (regions.ends_at_entry()) {
+                    issue("fall-through reaches another function entry");
+                    reached_entry=true;
+                } else issue("extent ends at fall-through");
             }
         }
         if (todo.empty() && code.ops.size()<budget && !deferred.empty()) std::erase_if(deferred,resolve_switch);
@@ -367,6 +370,9 @@ Code discover(const Image &image, FlowRange r, std::span<const std::uint8_t> byt
         for (const auto dest : code.labels) note_switch_entry(code.switches,dest);
         switch_coverage(code.switches,code.partial);
     }
+    // A fall-through at the inferred boundary must not stop discovery of
+    // other edges or replace a continuation inside the instruction budget.
+    if (reached_entry && !code.resume) code.resume=regions.initial.second;
     if (listing_only) return code;
     std::sort(code.labels.begin(), code.labels.end());
     if (code.ops.size()>4096) {
@@ -391,13 +397,15 @@ std::optional<std::uint32_t> direct(const Op &op) {
 }
 template<class Visit>
 NativeAnswer assembly_page(const Image &image, FlowRange r, unsigned limit, unsigned skip, std::size_t count,
-                           const std::string &partial, const TransferNotes &transfers, Visit visit) {
+                           const std::string &partial, const TransferNotes &transfers,
+                           std::optional<std::uint32_t> resume, Visit visit) {
     NativeAnswer out;
     if (!count) {
         out.error = "could not decode function entry";
         return out;
     }
     out.scope = "assembly";
+    out.resume_rva = resume;
     if (!r.end)
         out.scope += "; inferred extent";
     if (!partial.empty())
@@ -414,7 +422,7 @@ NativeAnswer assembly_page(const Image &image, FlowRange r, unsigned limit, unsi
     return out;
 }
 NativeAnswer assembly_page(const Image &image, const AssemblyListing &code, FlowRange r, unsigned limit, unsigned skip) {
-    return assembly_page(image,r,limit,skip,code.ops.size(),code.partial,code.transfers,[&](auto first, auto last, auto emit) {
+    return assembly_page(image,r,limit,skip,code.ops.size(),code.partial,code.transfers,code.resume,[&](auto first, auto last, auto emit) {
         for (auto i=first; i<last; ++i) {
             const auto &op=code.ops[i];
             emit(op.ip,op.length,direct(op));
@@ -448,10 +456,11 @@ struct CachedAssembly {
     std::vector<std::uint8_t> lengths;
     TransferNotes transfers;
     std::string partial;
+    std::optional<std::uint32_t> resume;
 
     explicit CachedAssembly(AssemblyListing &&listing)
         : count(static_cast<std::uint32_t>(listing.ops.size())),
-          transfers(std::move(listing.transfers)), partial(std::move(listing.partial)) {
+          transfers(std::move(listing.transfers)), partial(std::move(listing.partial)), resume(listing.resume) {
         std::array<std::uint8_t, run_length/2> packed;
         std::array<std::uint32_t, 4> recent{missing,missing,missing,missing};
         unsigned hand = 0;
@@ -495,7 +504,7 @@ struct CachedAssembly {
         return (pair >> ((offset & 1)*4)) & 15;
     }
     NativeAnswer page(const Image &image,FlowRange range,unsigned limit,unsigned skip) const {
-        return assembly_page(image,range,limit,skip,count,partial,transfers,[&](auto first, auto last, auto emit) {
+        return assembly_page(image,range,limit,skip,count,partial,transfers,resume,[&](auto first, auto last, auto emit) {
             auto next=std::upper_bound(runs.begin(),runs.end(),first,[](auto row,const Run &run){return row<run.row;});
             auto run=std::prev(next);
             auto ip=run->ip;
@@ -566,6 +575,32 @@ struct GuardResult {
     unsigned target = missing;
     std::size_t sorted = 0;
     std::vector<Choice> choices;
+
+    void order_through(std::size_t last) {
+        if (last<=sorted) return;
+        auto later=[](const Choice &a,const Choice &b) {
+            return a.distance!=b.distance ? a.distance>b.distance : a.block>b.block;
+        };
+        // Linear chains already arrive in reverse distance order. For a
+        // general graph keep the unconsumed part as a reverse min-heap.
+        // Popping appends to a stable prefix, so backtracking is free.
+        if (!sorted) {
+            if (std::is_sorted(choices.begin(),choices.end(),later)) {
+                std::reverse(choices.begin(),choices.end());
+                sorted=choices.size();
+                return;
+            }
+            if (std::is_sorted(choices.rbegin(),choices.rend(),later)) {
+                sorted=choices.size();
+                return;
+            }
+            std::make_heap(choices.rbegin(),choices.rend(),later);
+        }
+        while (sorted<last) {
+            std::pop_heap(choices.rbegin(),choices.rend()-sorted,later);
+            ++sorted;
+        }
+    }
 };
 struct Graph {
     const Code &code;
@@ -577,6 +612,14 @@ struct Graph {
     std::array<GuardResult, 4> recent;
     unsigned next_result = 0;
     bool uploaded = false, may_repeat = false;
+    std::size_t storage_bytes() const {
+        auto size=sizeof(Graph)+blocks.capacity()*sizeof(Block)+
+            (owner.capacity()+offsets.capacity()+parents.capacity()+distances.capacity())*sizeof(unsigned)+
+            branches.capacity()*sizeof(branches.front())+switch_edges.capacity()*sizeof(switch_edges.front());
+        for (const auto &result:recent) size+=result.choices.capacity()*sizeof(Choice);
+        return size+gpu_offsets.size+gpu_parents.size+depth.size+front.size+next.size+count.size+
+               gpu_branches.size+gpu_choices.size;
+    }
     explicit Graph(const Code &c) : code(c), owner(c.ops.size()) {
         auto label = code.labels.begin();
         for (unsigned i = 0; i < code.ops.size(); ++i) {
@@ -850,9 +893,8 @@ struct FunctionView {
     std::optional<std::vector<CallGroup>> calls;
     std::optional<std::vector<NativeLine>> outline;
 
-    Graph &control_flow() {
-        if (!graph) graph=std::make_unique<Graph>(code);
-        return *graph;
+    std::size_t storage_bytes() const {
+        return bytes+(graph ? graph->storage_bytes() : 0);
     }
 };
 
@@ -1171,10 +1213,19 @@ struct FlowSession::State {
     std::list<FunctionView> functions;
     std::array<std::optional<FlowRange>,64> evicted{};
     std::size_t next_evicted=0;
-    std::size_t retained_instructions=0, retained_bytes=0;
     LargeBodyPages body_pages;
     State(const Image &i, GpuMode m) : image(i), mode(m) {}
+    FunctionView *find_function(FlowRange selected);
     FunctionView &function_for(FlowRange selected);
+    Graph &control_flow(FlowRange range) {
+        auto &fn=function_for(range);
+        if (!fn.graph) {
+            fn.graph=std::make_unique<Graph>(fn.code);
+            trim();
+        }
+        return *fn.graph;
+    }
+    void trim();
     void hints(gpu::Device &device, std::vector<std::uint8_t> &bytes, std::vector<std::uint8_t> &out) {
         if (!bytes.empty() && !predecoder.run(device, bytes, out) && mode == GpuMode::On)
             throw std::runtime_error("GPU instruction decoding failed");
@@ -1188,6 +1239,9 @@ NativeAnswer FlowSession::assembly_batch(const std::vector<BatchFunction> &funct
     NativeAnswer out;
     out.functions.resize(functions.size());
     std::vector<std::shared_ptr<const CachedAssembly>> cached(functions.size());
+    // Session lookups are serialized. Existing full listings stay resident
+    // throughout this batch, including while workers format their pages.
+    std::vector<const Code *> decoded(functions.size());
     // Different call sites and labels can name the same runtime function.
     // Decode and format it once, then return a row for each original address.
     std::unordered_map<std::uint64_t, std::size_t> unique;
@@ -1197,7 +1251,11 @@ NativeAnswer FlowSession::assembly_batch(const std::vector<BatchFunction> &funct
         if (const auto &range = functions[i].range) {
             const auto [it, first] = unique.emplace(range_key(*range), i);
             source[i] = it->second;
-            if (first) cached[i] = s.listings.find(*range);
+            if (first) {
+                if (range->end)
+                    if (auto *fn=s.find_function(*range)) decoded[i]=&fn->code;
+                if (!decoded[i]) cached[i]=s.listings.find(*range);
+            }
         }
     }
     std::future<void> previous;
@@ -1222,8 +1280,8 @@ NativeAnswer FlowSession::assembly_batch(const std::vector<BatchFunction> &funct
                 slices.push_back({});
                 continue;
             }
-            if (cached[last]) {
-                const auto rows = cached[last]->count;
+            if (cached[last] || decoded[last]) {
+                const auto rows = decoded[last] ? decoded[last]->ops.size() : cached[last]->count;
                 cached_rows += std::min<std::size_t>(limit, rows - std::min<std::size_t>(skip, rows));
                 slices.push_back({});
                 continue;
@@ -1292,6 +1350,8 @@ NativeAnswer FlowSession::assembly_batch(const std::vector<BatchFunction> &funct
                 NativeAnswer answer;
                 if (!r)
                     answer.error = "invalid or unmapped function address";
+                else if (decoded[i])
+                    answer = assembly_page(s.image, *decoded[i], *r, limit, skip);
                 else if (cached[i])
                     answer = cached[i]->page(s.image, *r, limit, skip);
                 else {
@@ -1354,13 +1414,42 @@ NativeAnswer FlowSession::assembly_batch(const std::vector<BatchFunction> &funct
     }
     return out;
 }
-FunctionView &FlowSession::State::function_for(FlowRange range) {
-    const auto hit=std::find_if(functions.begin(),functions.end(),[&](const FunctionView &fn){return fn.range==range;});
-    if (hit!=functions.end()) {
-        if (hit!=functions.begin()) hit->revisited=true;
-        functions.splice(functions.begin(),functions,hit);
-        return *hit;
+// The discovery budget limits one walk, not the sum of all decoded functions.
+// Charge the actual listing and lazily allocated graphs, including guard pages
+// and device buffers. The currently queried function always stays resident.
+void FlowSession::State::trim() {
+    constexpr std::size_t budget=128u<<20;
+    std::size_t retained=0;
+    unsigned one_time=0;
+    for (const auto &fn:functions) {
+        retained+=fn.storage_bytes();
+        one_time+=!fn.revisited;
     }
+    while (functions.size()>1 && (retained>budget || functions.size()>evicted.size() || one_time>4)) {
+        auto victim=std::prev(functions.end());
+        if (one_time>unsigned(!functions.front().revisited)) {
+            while (victim->revisited) --victim;
+            --one_time;
+        }
+        retained-=victim->storage_bytes();
+        evicted[next_evicted]=victim->range;
+        next_evicted=(next_evicted+1)%evicted.size();
+        for (auto &window:body_pages.recent)
+            if (window.range==victim->range) window.index=SIZE_MAX;
+        functions.erase(victim);
+    }
+}
+
+FunctionView *FlowSession::State::find_function(FlowRange range) {
+    const auto hit=std::find_if(functions.begin(),functions.end(),[&](const FunctionView &fn){return fn.range==range;});
+    if (hit==functions.end()) return nullptr;
+    if (hit!=functions.begin()) hit->revisited=true;
+    functions.splice(functions.begin(),functions,hit);
+    return &*hit;
+}
+
+FunctionView &FlowSession::State::function_for(FlowRange range) {
+    if (auto *hit=find_function(range)) return *hit;
     const auto bytes = extent(image, range, 16u << 20);
     const bool contiguous = image.contiguous_code(range.start, bytes.size());
     auto *device = !bytes.empty() && contiguous ? gpu::Device::get(mode, false) : nullptr;
@@ -1372,35 +1461,16 @@ FunctionView &FlowSession::State::function_for(FlowRange range) {
     }
     constexpr std::size_t instruction_budget = 1u << 20;
     auto code = discover(image, range, bytes, descriptors, instruction_budget, contiguous);
-    // A dense switch can have many more destinations than instructions.
-    // Bound retained listings by both measures, always admitting the active function.
     const auto cost=listing_bytes(code);
     const bool returning=std::find(evicted.begin(),evicted.end(),range)!=evicted.end();
-    auto one_time=std::count_if(functions.begin(),functions.end(),[](const FunctionView &fn){return !fn.revisited;});
-    // Sequential browsing needs only a few speculative listings. Remember
-    // their identities so a larger rotating set is admitted on its next visit.
-    while (!functions.empty() && ((!returning && one_time>=4) || functions.size()>=evicted.size() ||
-           retained_instructions+code.ops.size()>instruction_budget+4096 || retained_bytes+cost>(64u<<20))) {
-        auto victim=std::prev(functions.end());
-        if (one_time) {
-            while (victim->revisited) --victim;
-            --one_time;
-        }
-        retained_instructions-=victim->code.ops.size();
-        retained_bytes-=victim->bytes;
-        evicted[next_evicted]=victim->range;
-        next_evicted=(next_evicted+1)%evicted.size();
-        for (auto &window:body_pages.recent)
-            if (window.range==victim->range) window.index=SIZE_MAX;
-        functions.erase(victim);
-    }
     auto &fn=functions.emplace_front(range,std::move(code),cost,returning);
-    retained_instructions+=fn.code.ops.size();
-    retained_bytes+=cost;
+    trim();
     return fn;
 }
 
 NativeAnswer FlowSession::assembly(FlowRange range, unsigned limit, unsigned skip) {
+    if (range.end)
+        if (auto saved=state->listings.find(range)) return saved->page(state->image,range,limit,skip);
     return assembly_page(state->image,state->function_for(range).code,range,limit,skip);
 }
 
@@ -1477,7 +1547,7 @@ NativeAnswer FlowSession::calls(FlowRange range,unsigned limit,unsigned skip) {
         const auto cost=groups.capacity()*sizeof(FunctionView::CallGroup);
         fn.calls.emplace(std::move(groups));
         fn.bytes+=cost;
-        state->retained_bytes+=cost;
+        state->trim();
     }
     const auto &groups=*fn.calls;
     const auto first=std::min<std::size_t>(skip,groups.size());
@@ -1680,7 +1750,7 @@ unsigned first_xmm_repeat(const Image &image,std::span<const Op> ops,unsigned fi
 
 NativeAnswer FlowSession::local(FlowRange range, std::uint32_t target, NativeMode mode,
                                 std::string_view reg, unsigned limit, bool function_entry) {
-    auto &g=state->function_for(range).control_flow();
+    auto &g=state->control_flow(range);
     auto block=g.block_at(target);
     if (block==missing) {
         NativeAnswer out;
@@ -1763,7 +1833,7 @@ NativeAnswer FlowSession::local(FlowRange range, std::uint32_t target, NativeMod
 NativeAnswer FlowSession::guards(FlowRange range, std::uint32_t target, unsigned limit, unsigned skip) {
     auto &s = *state;
     NativeAnswer out;
-    auto &g = s.function_for(range).control_flow();
+    auto &g = s.control_flow(range);
     const auto dest = g.block_at(target);
     out.scope = "known intrafunction paths to +0x" + hex_rva(target);
     if (!range.end)
@@ -1776,14 +1846,12 @@ NativeAnswer FlowSession::guards(FlowRange range, std::uint32_t target, unsigned
     }
     auto &result = g.reverse(dest, s.mode);
     auto &choices = result.choices;
-    auto order = [](auto a, auto b) { return a.distance != b.distance ? a.distance < b.distance : a.block < b.block; };
     const auto first = std::min<std::size_t>(skip, choices.size());
     const auto last = first + std::min<std::size_t>(limit, choices.size() - first);
-    if (first < last && result.sorted < last) {
-        std::partial_sort(choices.begin() + result.sorted, choices.begin() + last, choices.end(), order);
-        result.sorted = last;
-    }
+    if (first<last) result.order_through(last);
+    s.trim();
     out.limited = last < choices.size();
+    out.lines.reserve(last-first);
     for (auto i = first; i < last; ++i) {
         const auto &c = choices[i];
         const auto &b = g.blocks[c.block];

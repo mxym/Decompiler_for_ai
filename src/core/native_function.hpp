@@ -74,7 +74,8 @@ enum class BodyRowKind : std::uint8_t { Text, Statement, Assembly, ShortAssembly
 struct BodyRow {
     std::uint32_t rva;
     BodyRowKind kind;
-    std::uint8_t count = 1, compact_count = 1;
+    std::uint8_t count = 1;
+    std::uint16_t compact_count = 1;
     bool compact = false, indented = false;
     std::uint32_t first_case = 0;
     const FunctionOp *op;

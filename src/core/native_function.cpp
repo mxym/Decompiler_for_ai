@@ -127,7 +127,7 @@ void discover(const Image &image, std::uint32_t start, std::optional<std::uint32
                     pending.push_back(static_cast<std::uint32_t>(after));
                     break;
                 }
-                if (code.inferred && length<region.size() && length<65536) {
+                if (regions.ends_at_entry()) {
                     issue("fall-through reaches another function entry");
                     code.resume_rva=static_cast<std::uint32_t>(after);
                 } else issue("extent ends at fall-through");
@@ -912,6 +912,7 @@ NativeAnswer assembly_page(const ZydisFormatter &fmt, const Image &image, const 
                            std::size_t limit, std::size_t skip, bool operands, RecentFunction *recent, bool compact = false) {
     NativeAnswer answer;
     answer.scope = "assembly" + scope;
+    answer.resume_rva = code.resume_rva;
     const auto first = std::min(skip, code.ops.size());
     const auto count = std::min(limit, code.ops.size() - first);
     answer.limited = count < code.ops.size() - first;
@@ -965,7 +966,7 @@ NativeAnswer assembly_page(const ZydisFormatter &fmt, const Image &image, const 
 // flags must have passed can_lift. A memory source is read exactly once.
 bool consumes_move(const BodyRow &row, std::uint32_t ip, const FunctionOp &op) {
     if (row.kind != BodyRowKind::Statement || row.op->ins.mnemonic != ZYDIS_MNEMONIC_MOV ||
-        row.rva + row.op->ins.length != ip || !compound_operator(op.ins.mnemonic) ||
+        row.rva + row.op->ins.length != ip || op.ins.operand_count_visible != 2 || !compound_operator(op.ins.mnemonic) ||
         op.ops[0].type != ZYDIS_OPERAND_TYPE_REGISTER || row.op->ops[0].type != ZYDIS_OPERAND_TYPE_REGISTER ||
         row.op->ops[0].reg.value != op.ops[0].reg.value)
         return false;
@@ -1083,7 +1084,8 @@ std::string stack_text(const FunctionCode &code, const BodyRow &row, bool compac
 // consumed once and its enclosing register is overwritten before the next read.
 bool disposable_source(const FunctionCode &code, const BodyRow &a, const BodyRow &b) {
     if (a.kind != BodyRowKind::Statement || b.kind != BodyRowKind::Statement ||
-        a.op->ins.mnemonic != ZYDIS_MNEMONIC_MOV || !compound_operator(b.op->ins.mnemonic) ||
+        a.op->ins.mnemonic != ZYDIS_MNEMONIC_MOV || b.op->ins.operand_count_visible != 2 ||
+        !compound_operator(b.op->ins.mnemonic) ||
         a.rva + a.op->ins.length != b.rva || b.op->incoming || a.indented != b.indented)
         return false;
     const auto &tmp = a.op->ops[0], &dst = b.op->ops[0], &src = b.op->ops[1];
@@ -1096,13 +1098,21 @@ bool disposable_source(const FunctionCode &code, const BodyRow &a, const BodyRow
            overwritten_before_read(code.ops.lower_bound(after), code.ops.end(), after, full);
 }
 
-// Summarize an uninterrupted run of full vector loads or stores. Retain the
-// exact mnemonic (including alignment and VEX semantics), order and endpoints.
-int vector_stack_operand(const BodyRow &row) {
-    if (row.kind != BodyRowKind::Assembly || row.op->ins.operand_count_visible != 2 ||
-        row.op->ins.address_width != 64)
+// The endpoints describe a sequence of adjacent, equal-width accesses.
+// Restrict integer moves to stores so no load can change the address base.
+int range_operand(const BodyRow &row) {
+    if ((row.kind != BodyRowKind::Assembly && row.kind != BodyRowKind::Statement) ||
+        row.op->ins.operand_count_visible != 2 || row.op->ins.address_width != 64)
         return -1;
     const auto &op = *row.op;
+    const int index = op.ops[0].type == ZYDIS_OPERAND_TYPE_MEMORY ? 0 : 1;
+    const auto &mem = op.ops[index], &other = op.ops[1 - index];
+    if (mem.type!=ZYDIS_OPERAND_TYPE_MEMORY || mem.mem.type!=ZYDIS_MEMOP_TYPE_MEM ||
+        mem.mem.base<ZYDIS_REGISTER_RAX || mem.mem.base>ZYDIS_REGISTER_R15 ||
+        mem.mem.index!=ZYDIS_REGISTER_NONE || (mem.mem.segment!=ZYDIS_REGISTER_SS && mem.mem.segment!=ZYDIS_REGISTER_DS) ||
+        (op.ins.attributes & special_prefix)) return -1;
+    if (row.kind==BodyRowKind::Statement)
+        return op.ins.mnemonic==ZYDIS_MNEMONIC_MOV && index==0 ? 0 : -1;
     switch (op.ins.mnemonic) {
     case ZYDIS_MNEMONIC_MOVAPS: case ZYDIS_MNEMONIC_MOVUPS: case ZYDIS_MNEMONIC_MOVAPD:
     case ZYDIS_MNEMONIC_MOVUPD: case ZYDIS_MNEMONIC_MOVDQA: case ZYDIS_MNEMONIC_MOVDQU:
@@ -1114,39 +1124,68 @@ int vector_stack_operand(const BodyRow &row) {
     }
     if (op.ins.encoding != ZYDIS_INSTRUCTION_ENCODING_LEGACY && op.ins.encoding != ZYDIS_INSTRUCTION_ENCODING_VEX)
         return -1;
-    const int index = op.ops[0].type == ZYDIS_OPERAND_TYPE_MEMORY ? 0 : 1;
-    const auto &mem = op.ops[index], &vec = op.ops[1 - index];
-    if (mem.type != ZYDIS_OPERAND_TYPE_MEMORY || vec.type != ZYDIS_OPERAND_TYPE_REGISTER ||
-        mem.size != vec.size || (vec.size != 128 && vec.size != 256) || mem.mem.segment != ZYDIS_REGISTER_SS ||
-        (mem.mem.base != ZYDIS_REGISTER_RSP && mem.mem.base != ZYDIS_REGISTER_RBP) || mem.mem.index != ZYDIS_REGISTER_NONE)
+    if (other.type != ZYDIS_OPERAND_TYPE_REGISTER || mem.size != other.size ||
+        (other.size != 128 && other.size != 256))
         return -1;
     return index;
 }
 
-std::size_t stack_move_run(std::span<const BodyRow> rows, int m) {
+bool follows(const BodyRow &prev,const BodyRow &row) {
+    return row.kind==prev.kind && !row.op->incoming && row.indented==prev.indented &&
+           prev.rva+prev.op->ins.length==row.rva && row.op->ins.mnemonic==prev.op->ins.mnemonic;
+}
+
+std::size_t move_run(std::span<const BodyRow> rows, int m) {
     const auto &first = *rows.front().op;
     const auto &mem = first.ops[m];
+    const auto &source = first.ops[1-m];
     int reg_step = 0, offset_step = 0;
     std::size_t n = 1;
     for (; n < rows.size(); ++n) {
         const auto &prev = rows[n - 1], &row = rows[n];
-        if (vector_stack_operand(row) != m || row.op->ins.mnemonic != first.ins.mnemonic ||
-            row.op->incoming || row.indented != prev.indented || prev.rva + prev.op->ins.length != row.rva)
+        if (!follows(prev,row) || range_operand(row)!=m)
             break;
         const auto &op = *row.op;
-        if (op.ops[m].size != mem.size || op.ops[m].mem.base != mem.mem.base)
+        const auto &v=op.ops[1-m];
+        if (op.ops[m].size != mem.size || op.ops[m].mem.base != mem.mem.base || v.type!=source.type ||
+            (v.type==ZYDIS_OPERAND_TYPE_IMMEDIATE && v.imm.value.u!=source.imm.value.u))
             break;
-        const int dr = op.ops[1 - m].reg.value - prev.op->ops[1 - m].reg.value;
+        const int dr = v.type==ZYDIS_OPERAND_TYPE_REGISTER ? int(v.reg.value)-int(prev.op->ops[1-m].reg.value) : 0;
         const auto delta = op.ops[m].mem.disp.value - prev.op->ops[m].mem.disp.value;
         if (n == 1) {
-            if ((dr != 1 && dr != -1) || (delta != mem.size / 8 && delta != -int(mem.size / 8)))
+            const bool vector_step=mem.size>=128 && (dr==1 || dr==-1);
+            if ((!vector_step && (dr || m!=0)) || (delta != mem.size / 8 && delta != -int(mem.size / 8)))
                 break;
             reg_step = dr;
             offset_step = static_cast<int>(delta);
         } else if (dr != reg_step || delta != offset_step)
             break;
     }
-    return n;
+    return !reg_step && n<3 ? 1 : n;
+}
+
+// Keep every rounding and overflow step. A repeat denotes execution in
+// order, including updates whose source is also their destination.
+std::size_t update_run(std::span<const BodyRow> rows) {
+    const auto &first=*rows.front().op;
+    const auto m=first.ins.mnemonic;
+    const bool unary=m==ZYDIS_MNEMONIC_INC || m==ZYDIS_MNEMONIC_DEC;
+    if (first.ins.operand_count_visible!=(unary ? 1 : 2) ||
+        !(unary || compound_operator(m) || scalar_update(m)) ||
+        first.ops[0].type!=ZYDIS_OPERAND_TYPE_REGISTER) return 1;
+    std::size_t n=1;
+    for (;n<rows.size() && follows(rows[n-1],rows[n]);++n) {
+        const auto &op=*rows[n].op;
+        if (op.ins.operand_count_visible!=first.ins.operand_count_visible ||
+            op.ops[0].type!=ZYDIS_OPERAND_TYPE_REGISTER || op.ops[0].reg.value!=first.ops[0].reg.value) break;
+        if (unary) continue;
+        const auto &a=first.ops[1],&b=op.ops[1];
+        if (a.type!=b.type) break;
+        if (a.type==ZYDIS_OPERAND_TYPE_REGISTER && a.reg.value==b.reg.value) continue;
+        if (a.type==ZYDIS_OPERAND_TYPE_IMMEDIATE && a.imm.value.u==b.imm.value.u) continue;
+        break;
+    }
+    return n<3 ? 1 : n;
 }
 
 void index_compact_rows(const FunctionCode &code, FunctionBody &body) {
@@ -1154,8 +1193,10 @@ void index_compact_rows(const FunctionCode &code, FunctionBody &body) {
         auto &row = body.rows[i];
         if (i + 1 < body.rows.size() && disposable_source(code, row, body.rows[i + 1]))
             row.compact_count = 2;
-        else if (const int m = vector_stack_operand(row); m >= 0)
-            row.compact_count = static_cast<std::uint8_t>(stack_move_run(std::span(body.rows).subspan(i), m));
+        else if (const int m = range_operand(row); m >= 0)
+            row.compact_count = static_cast<std::uint16_t>(move_run(std::span(body.rows).subspan(i), m));
+        else if (row.kind==BodyRowKind::Statement)
+            row.compact_count = static_cast<std::uint16_t>(update_run(std::span(body.rows).subspan(i)));
         if (row.compact_count > 1 && body.compact_rows.empty()) {
             body.compact_rows.reserve(body.rows.size());
             for (std::size_t j = 0; j < i; ++j)
@@ -1300,10 +1341,10 @@ FunctionBody plan_body(FunctionCode &code,std::optional<std::uint32_t> continuat
         if (!terminal(op) && gap && !(next==code.ops.end() && continuation==after))
             literal(it->first, "/* falls through to +0x" + hex_rva(after) + " */");
     }
-    if (!meaningful)
+    index_compact_rows(code, body);
+    if (!meaningful && body.compact_rows.empty())
         body.prefer_assembly = true;
     if (!code.switches.empty()) body.prefer_assembly = false;
-    index_compact_rows(code, body);
     return body;
 }
 
@@ -1405,14 +1446,20 @@ const std::string &render_row(const Image &image, const FunctionCode &code, Body
             const auto first = code.ops.find(row.rva);
             const auto &[ip, last] = *std::next(first, row.compact_count - 1);
             const auto &op = *row.op;
-            if (row.kind == BodyRowKind::Statement) {
+            if (row.kind==BodyRowKind::Statement && op.ops[0].type==ZYDIS_OPERAND_TYPE_MEMORY) {
+                row.text=value(image,row.rva,op,op.ops[0])+".."+value(image,ip,last,last.ops[0],last.ops[0].size)+
+                         "="+value(image,row.rva,op,op.ops[1]);
+            } else if (row.kind==BodyRowKind::Statement && row.compact_count>2) {
+                row.text="repeat "+std::to_string(row.compact_count)+" { "+statement(image,row.rva,op,true)+" }";
+            } else if (row.kind == BodyRowKind::Statement) {
                 row.text = reg(last.ops[0].reg.value) + compound_operator(last.ins.mnemonic) + "=" +
                            value(image, row.rva, op, op.ops[1], last.ops[0].size);
             } else {
                 const int m = op.ops[0].type == ZYDIS_OPERAND_TYPE_MEMORY ? 0 : 1;
                 const auto memory = value(image, row.rva, op, op.ops[m], op.ops[m].size) + ".." +
                                     value(image, ip, last, last.ops[m], last.ops[m].size);
-                const auto regs = reg(op.ops[1 - m].reg.value) + ".." + reg(last.ops[1 - m].reg.value);
+                auto regs = reg(op.ops[1 - m].reg.value);
+                if (op.ops[1-m].reg.value!=last.ops[1-m].reg.value) regs+=".."+reg(last.ops[1-m].reg.value);
                 row.text = std::string(ZydisMnemonicGetString(op.ins.mnemonic)) + " " +
                            (m == 0 ? memory + "," + regs : regs + "," + memory);
             }

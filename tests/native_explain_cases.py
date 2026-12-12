@@ -39,12 +39,13 @@ def check_explain_cases(exe, directory, program):
         "byte_only": "88 c8 c3",
         "byte_widened": "88 c8 0f b6 c0 c3",
         "byte_merge": "89 c8 88 d0 c3",
+        "implicit_product": "89 d1 f7 e9 31 c9 c3",
         "leaf": "89 c8 83 c0 01 c3",
     }
-    bodies = [bytes.fromhex(text) for text in samples.values()]
+    bodies = {name: bytes.fromhex(text) for name, text in samples.items()}
     # Reach a modeled interrupt and span three rich-decoding windows.
     huge = bytes.fromhex("cd 2e") + b"\x90" * 8200 + bytes.fromhex("89 11 c3")
-    image, starts = program([*bodies, huge])
+    image, starts = program([*bodies.values(), huge])
     path = directory / "explain bodies.exe"
     path.write_bytes(image)
     addr = dict(zip(samples, starts))
@@ -60,9 +61,11 @@ def check_explain_cases(exe, directory, program):
     def content(answer):
         return "\n".join(line["text"] for line in answer["lines"])
 
-    forced = session([f"decompile {at:x}" for at in addr.values()])
-    text = {name: content(ans) for name, ans in zip(samples, forced)}
+    forced = dict(zip(samples, session([f"decompile {at:x}" for at in addr.values()]), strict=True))
+    text = {name: content(ans) for name, ans in forced.items()}
     assert "eax = mem32[rcx] + 7;" in text["update"]
+    # Unary IMUL consumes an implicit accumulator, not a two-operand update.
+    assert "ecx = edx;\nedx:eax = smulwide(eax, ecx);" in text["implicit_product"]
     assert text["alias"].count("mem32[rcx]") == 1 and "eax += eax;" in text["alias"]
     for name in ("jump_to_update", "call_to_update"):
         assert "eax = mem32[rcx];" in text[name] and "eax += 7;" in text[name], text[name]
@@ -125,8 +128,8 @@ def check_explain_cases(exe, directory, program):
     commands = [f"explain {huge_addr:x} 1", f"explain {huge_addr:x} 12 0 {resume}",
                 f"decompile {leaf:x}", f"explain {leaf:x} 12 0 {leaf + 2:x}", f"explain {leaf:x}",
                 f"explain {huge_addr:x} 12 0 {b['resume_from']}", f"explain {huge_addr:x} 1"]
-    assert session(commands) == [a, b, forced[-1], fragment, query(leaf), c, a]
-    for bad in (leaf - 1, leaf + len(bodies[-1]), huge_addr):
+    assert session(commands) == [a, b, forced["leaf"], fragment, query(leaf), c, a]
+    for bad in (leaf - 1, leaf + len(bodies["leaf"]), huge_addr):
         failure, = session([f"explain {leaf:x} 1 0 {bad:x}"])
         assert "error" in failure, failure
 
@@ -174,6 +177,16 @@ def check_explain_cases(exe, directory, program):
     continued = query(start, "--from=" + inferred["resume_from"])
     assert "fragment" in continued["scope"] and "resume_from" not in continued
     assert "[rcx]=edx" in content(continued) or "mov [rcx], edx" in content(continued)
+    single, batch, cached = session(["function-asm entry 1 4095", "function-asm entry,entry 1 4095",
+                                     "function-asm entry,entry 1 4095"])
+    assert single["resume_from"] == inferred["resume_from"] and batch == cached
+    assert all(item["answer"] == single for item in batch["functions"])
+    # A return immediately before the next entry has no fall-through.
+    image[0x200 + 4095] = 0xc3
+    path.write_bytes(image)
+    single, batch = session(["function-asm entry 1 4095", "function-asm entry,entry 1 4095"])
+    assert content(single) == "ret" and "resume_from" not in single
+    assert all(item["answer"] == single for item in batch["functions"])
 
     # At the full-graph limit, keep a usable instruction address in the JSON.
     budget = 1 << 20
@@ -182,8 +195,14 @@ def check_explain_cases(exe, directory, program):
     tail_code=bytes.fromhex("41 89 00")*10 + b"\xc3"
     image, (start,) = program([bytes.fromhex("89 11")*budget + tail_code + bytes.fromhex("41 89 01 90 c3")])
     path.write_bytes(image)
+    tail=start+2*budget
+    single=f"function-asm entry 4 {budget-4}"
+    batch=f"function-asm entry,entry 4 {budget-4}"
+    for commands in ([single,batch],[batch,batch,single]):
+        for result in session(commands):
+            for page in ([item["answer"] for item in result["functions"]] if "functions" in result else [result]):
+                assert not page["limited"] and int(page["resume_from"],16)==tail and page["lines"][-1]["rva"]==tail-2
     for mode in ("explain","decompile"):
-        tail = start + budget*2
         first,last = session([f"{mode} {start:x} 1", f"{mode} {start:x} 3 0 {tail:x}"])
         assert "1048576" in first["scope"] and int(first["resume_from"],16)==tail and first["limited"]
         assert last["lines"][0]["rva"]==tail and "fragment" in last["scope"] and "resume_from" not in last
@@ -229,6 +248,15 @@ def check_explain_cases(exe, directory, program):
         "vectors": "0f 29 74 24 20 0f 29 7c 24 30 44 0f 29 44 24 40",
         "vector_gap": "0f 29 74 24 20 0f 29 7c 24 40",
         "vector_entry": "75 05 0f 29 74 24 20 0f 29 7c 24 30",
+        "vector_fill": "0f 11 01 0f 11 41 10 0f 11 41 20 0f 11 41 30",
+        "fill": "48 89 11 48 89 51 08 48 89 51 10 48 89 51 18",
+        "zero": "c7 41 08 00000000 c7 41 04 00000000 c7 01 00000000",
+        "different": "89 11 89 51 04 44 89 41 08",
+        "side_entry": "75 02 89 11 89 51 04 89 51 08",
+        "update_run": "83 c0 03 "*320,
+        "fp_run": "f2 0f 58 c1 "*12,
+        "changed": "83 c0 03 83 c0 03 83 c0 04",
+        "read_run": "03 01 "*5,
         "still_read": "8b 01 89 02 01 c3 b8 2a 00 00 00",
         "partial_write": "8b 01 89 02 b0 2a",
         "call": "8b 01 89 02 ff d3 b8 2a 00 00 00",
@@ -281,6 +309,13 @@ def check_explain_cases(exe, directory, program):
     assert "movaps [rsp+32]..[rsp+64],xmm6..xmm8" in auto["vectors"]
     assert full["vectors"].count("asm { movaps ") == 3
     assert "xmm6..xmm7" not in auto["vector_gap"] and "xmm6..xmm7" not in auto["vector_entry"]
+    assert "movups [rcx]..[rcx+48],xmm0" in auto["vector_fill"]
+    assert "mem64[rcx]..[rcx+24]=rdx" in auto["fill"] and full["fill"].count(" = rdx;")==4
+    assert "mem32[rcx+8]..[rcx]=0" in auto["zero"]
+    assert all(".." not in auto[name] for name in ("different","side_entry"))
+    assert "repeat 320 { eax+=3 }" in auto["update_run"]
+    assert "repeat 12 { xmm0.f64+=xmm1.f64 }" in auto["fp_run"]
+    assert "repeat" not in auto["changed"] and "repeat" not in auto["read_run"]
     for mode, name in (("explain", "vectors"), ("decompile", "vectors"), ("explain", "consumed")):
         ip = addr[name]
         first, second = session([f"{mode} {ip:x} 1 1", f"{mode} {ip:x} 1 2"])

@@ -188,6 +188,14 @@ struct FunctionRegions {
     std::optional<std::uint32_t> owner;
     std::vector<Span> pieces;
 
+    // Probe one byte past a fall-through to distinguish a known entry from
+    // the end of the file-backed span or the caller's scan window.
+    bool ends_at_entry() const {
+        if (bounded) return false;
+        const auto size=std::size_t(initial.second-initial.first);
+        return size<image.at(initial.first,true).size() && image.inferred_length(initial.first,size+1)==size;
+    }
+
     Span locate(std::uint32_t ip) {
         if (ip >= initial.first && ip < initial.second) return initial;
         if (!bounded || (fragment && ip < initial.first)) return {};

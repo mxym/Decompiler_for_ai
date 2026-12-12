@@ -231,6 +231,18 @@ def check(exe, root):
     assert query("--bytes=10ff..off:300")["bytes"]=="00"
     assert query("--bytes=1007..100c")["bytes"] == "b8 34 12 00 00"
     assert query("--bytes=off:dec:519..off:20c")["bytes"] == "b8 34 12 00 00"
+    # Identical encodings can name different locations. Include an immediate
+    # changing after the first four bytes, plus a truncated final copy.
+    pattern=bytes.fromhex("48 8d 05 00 00 00 00 e8 00 00 00 00 48 83 c0 01 b8 01 02 03 04")
+    stream=pattern*3+pattern[:-1]+b"\x05"+pattern[:-1]
+    mapped,_=program([stream])
+    extra=root/"linear-repeat.exe"
+    extra.write_bytes(mapped)
+    linear=query(f"--linear-asm=1000..{0x1000+len(stream):x}","--native-limit=all",source=extra)
+    rows=linear["lines"]
+    for index in (0,1):
+        assert len({rows[k*4+index]["text"] for k in range(5)})==5
+    assert rows[3]["text"]!=rows[15]["text"] and rows[19]["text"]=="db 0xb8"
     archive = root/"sample.zip"
     with zipfile.ZipFile(archive, "w", zipfile.ZIP_DEFLATED) as z:
         z.writestr("module.exe", data)
@@ -338,6 +350,20 @@ def check(exe, root):
     assert second["lines"]==[{"rva":0x100c,"text":"ret"}] and "error" in done and raw["lines"]==second["lines"]
     batch,lookup=session("function-asm entry,1020 2\nasm @3 1\n")
     assert lookup["lines"][0]["rva"]==batch["functions"][1]["answer"]["lines"][0]["rva"]
+    # Compact continuations skip exhausted and failed members. Keep duplicate
+    # addresses, the batch envelope for a sole survivor, and flattened @N.
+    commands="function-asm 1020,entry,invalid,1020 1\nnext\nasm @99\nnext\nasm @1 1\n"
+    complete=session(commands)
+    compact=run("--session-compact",commands=commands)
+    first,second,bad,last,lookup=map(json.loads,compact.stdout.splitlines())
+    assert first==complete[0] and "error" in bad
+    assert second["functions"]==[item for item in complete[1]["functions"] if "error" not in item["answer"]]
+    assert last["functions"]==[complete[3]["functions"][1]]
+    assert last["functions"][0]["answer"]["lines"]==lookup["lines"]==[{"rva":0x100c,"text":"ret"}]
+    duplicates=run("--session-compact",commands="function-asm entry,1020,entry 2\nnext\nasm @2 1\n")
+    _,pair,lookup=map(json.loads,duplicates.stdout.splitlines())
+    assert [f["address"] for f in pair["functions"]]==["entry","entry"]
+    assert pair["functions"][1]["answer"]["lines"]==lookup["lines"]
     page,continued=session("bytes off:0x200..off:0x206 3\nnext\n")
     assert page["bytes"]+" "+continued["bytes"]==query("--bytes=off:200..off:206")["bytes"]
     old_paste=session(f"xref {at}\nasm 0x1020 1\nbytes off:0 2\nasm {ref['rva']} 1\n")

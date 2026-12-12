@@ -546,6 +546,20 @@ def check(exe, mode, tmp):
         counters = r"\b(?:decode|reverse|guards|upload)=(\d+)"
         assert re.findall(counters, once_trace) == re.findall(counters, twice_trace), twice_trace
 
+    # Alternate direct arrivals and exits. Equal-distance choices are sorted
+    # by address even on a backward seek into an already consumed prefix.
+    count=1200
+    body=b"".join(b"\x85\xc9\x0f\x84"+struct.pack("<i",8*(count-i-1)+(i%2)) for i in range(count))
+    pe,(entry,)=program([body+b"\xc3\xc3"])
+    code.write_bytes(pe)
+    target=entry+len(body)+1
+    expected=[entry+8*i+2 for parity in (1,0) for i in range(parity,count,2)]
+    pages=[(0,1),(1,12),(595,25),(0,7),(890,120),(700,53),(1199,1),(1200,4)]
+    replies,_=run(code,"".join(f"guards {target:x} {width} {skip}\n" for skip,width in pages))
+    for answer,(skip,width) in zip(replies,pages,strict=True):
+        assert [row["rva"] for row in answer["lines"]]==expected[skip:skip+width],answer
+        assert answer["limited"]==(skip+width<count)
+
 
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as d:

@@ -62,8 +62,33 @@ std::string byte_directive(std::uint8_t byte) {
 void assembly_span(const native::Image &image, std::span<const std::uint8_t> bytes, std::uint32_t start,
                    std::uint32_t limit, bool linear, NativeAnswer &answer) {
     const auto &config = native::intel_decoder();
+    // Reuse the already formatted row only within this contiguous span.
+    // A prefix picks a slot, but the complete instruction must match. Never
+    // reuse a PC-relative operand or a failed decode (including a cut tail).
+    struct Prior { std::uint32_t row; unsigned length; };
+    std::array<Prior,512> recent;
+    if (linear) recent.fill({});
+    const auto data=bytes.data();
+    const auto reserve=std::min<std::size_t>(limit,4096);
+    if (answer.lines.capacity()<reserve) answer.lines.reserve(reserve);
     std::uint32_t pos = start;
     while (!bytes.empty() && answer.lines.size() < limit) {
+        Prior *prior=nullptr;
+        if (linear && bytes.size()>=4) {
+            std::uint32_t prefix;
+            std::memcpy(&prefix,bytes.data(),sizeof(prefix));
+            prior=&recent[(prefix*0x9e3779b1u)>>23];
+            const auto length=prior->length;
+            if (length && length<=bytes.size()) {
+                const auto &row=answer.lines[prior->row];
+                if (std::memcmp(data+(row.rva-start),bytes.data(),length)==0) {
+                    answer.lines.push_back({pos,row.text});
+                    pos+=length;
+                    bytes=bytes.subspan(length);
+                    continue;
+                }
+            }
+        }
         ZydisDecodedInstruction instruction;
         ZydisDecodedOperand operands[ZYDIS_MAX_OPERAND_COUNT_VISIBLE];
         if (!config.read(bytes, instruction, operands)) {
@@ -102,6 +127,8 @@ void assembly_span(const native::Image &image, std::span<const std::uint8_t> byt
             const auto name=native::import_target(image,pos,instruction,operands[0]);
             if (!name.empty()) line.append(" ; ").append(name);
         }
+        if (prior && !(instruction.attributes & ZYDIS_ATTRIB_IS_RELATIVE))
+            *prior={static_cast<std::uint32_t>(answer.lines.size()),instruction.length};
         answer.lines.push_back({pos, std::move(line)});
         const auto category = instruction.meta.category;
         if (!linear && (category == ZYDIS_CATEGORY_UNCOND_BR || category == ZYDIS_CATEGORY_COND_BR ||
@@ -667,7 +694,8 @@ NativeAnswer visit_native_session(const std::filesystem::path &path, std::option
                     return FunctionLocations{image,flow,gpu,&recent,&index,request.reader_entries,request.selected_reader}.select(*at,owner);
                 return native::FlowRange{*at, {}};
             };
-            if (request.mode == NativeMode::FunctionAssembly && request.location.find(',') != std::string_view::npos) {
+            if (request.mode == NativeMode::FunctionAssembly &&
+                (request.function_batch || request.location.find(',') != std::string_view::npos)) {
                 if (!flow)
                     flow.emplace(image, gpu);
                 auto list = request.location;

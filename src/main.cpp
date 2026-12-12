@@ -214,13 +214,8 @@ int run(Options o, bool json_errors) {
                     scope = page.scope;
                     if (o.json) std::cout << "{\"lines\":[";
                 }
-                for (const auto &line : page.lines) {
-                    if (o.json) {
-                        if (!first) std::cout << ',';
-                        write_native_line(line);
-                    } else std::cout << "+0x" << std::hex << line.rva << std::dec << "  " << line.text << '\n';
-                    first = false;
-                }
+                write_native_lines(page.lines,o.json,false,!first);
+                first=false;
                 if (!page.limited) {
                     if (o.json) std::cout << "],\"limited\":false,\"scope\":\"" << cli_json_escape(scope) << "\"}\n";
                     else if (!scope.empty()) std::cout << scope << '\n';
@@ -241,15 +236,18 @@ int run(Options o, bool json_errors) {
     else {
         for (const auto &item : answer.functions) {
             std::cout << item.requested_address << '\n';
-            for (const auto &line : item.lines)
-                std::cout << "+0x" << std::hex << line.rva << std::dec << "  " << line.text << '\n';
+            write_native_lines(item.lines,false);
             std::cout << (item.error.empty() ? item.scope : item.error) << '\n';
+            if (item.resume_rva) std::cout << "resume_from 0x" << std::hex << *item.resume_rva << std::dec << '\n';
             if (item.limited) std::cout << "continue --native-skip=" << std::uint64_t(o.skip)+o.limit << '\n';
         }
         if (!answer.byte_dump.empty()) std::cout << answer.byte_dump << '\n';
-        for (const auto &line : answer.lines) std::cout << "+0x" << std::hex << line.rva << std::dec << "  " << line.text << '\n';
+        write_native_lines(answer.lines,false);
         if (!answer.scope.empty()) std::cout << answer.scope << '\n';
-        if (answer.resume_rva) std::cout << "fragment --from=0x" << std::hex << *answer.resume_rva << std::dec << '\n';
+        if (answer.resume_rva) {
+            std::cout << (o.mode==Mode::FunctionAssembly ? "resume_from 0x" : "fragment --from=0x")
+                      << std::hex << *answer.resume_rva << std::dec << '\n';
+        }
         if (!answer.next_address.empty()) std::cout << "next " << answer.next_address << '\n';
         else if (answer.next_rva) std::cout << "continue --asm=0x" << std::hex << *answer.next_rva << std::dec << '\n';
         else if (answer.limited) std::cout << "continue --native-skip=" << std::uint64_t(o.skip) + answer.rows_consumed(o.limit) << '\n';
@@ -287,6 +285,7 @@ int main(int argc, char **argv) {
         if (!std::cout) { stage = "output"; throw std::runtime_error("standard output write failed"); }
         return status;
     } catch (const std::exception &e) {
+        if (!std::cout) stage="output";
         const auto code = stage == "argument_parsing" ? 2 : stage == "output" ? 4 : 3;
         if (json_errors) {
             const auto kind = code == 2 ? "usage" : code == 4 ? "internal" : "input";

@@ -12,22 +12,32 @@
 #include <string_view>
 
 namespace dfa::cli {
-inline std::string cli_json_escape(std::string_view value){
-    std::string out;
-    out.reserve(value.size()+8);
-    for(unsigned char c:value){
+inline void append_json_text(std::string &out,std::string_view value) {
+    std::size_t start=0;
+    for (std::size_t i=0;i<value.size();++i) {
+        const unsigned char c=value[i];
+        if (c>=0x20 && c!='\\' && c!='"') continue;
+        out.append(value.substr(start,i-start));
+        start=i+1;
         switch(c){
         case '\\': out += "\\\\"; break;
         case '"': out += "\\\""; break;
         case '\n': out += "\\n"; break;
         case '\r': out += "\\r"; break;
         case '\t': out += "\\t"; break;
-        default:
-            if(c<0x20){
-                char buf[7];std::snprintf(buf,sizeof(buf),"\\u%04x",static_cast<unsigned int>(c));out += buf;
-            }else out.push_back(static_cast<char>(c));
+        default: {
+            char buf[7];
+            std::snprintf(buf,sizeof(buf),"\\u%04x",static_cast<unsigned int>(c));
+            out+=buf;
+        }
         }
     }
+    out.append(value.substr(start));
+}
+inline std::string cli_json_escape(std::string_view value){
+    std::string out;
+    out.reserve(value.size()+8);
+    append_json_text(out,value);
     return out;
 }
 
@@ -67,10 +77,43 @@ inline bool site_rows(dfa::NativeMode mode) {
     return mode==M::References || mode==M::Calls || mode==M::Guards || mode==M::Handlers;
 }
 
-inline void write_native_line(const dfa::NativeLine &line, bool address = false) {
-    std::cout << "{\"rva\":" << line.rva;
-    if (address) std::cout << ",\"at\":\"0x" << std::hex << line.rva << std::dec << '"';
-    std::cout << ",\"text\":\"" << cli_json_escape(line.text) << "\"}";
+inline void write_native_lines(std::span<const dfa::NativeLine> lines, bool json, bool address=false, bool comma=false) {
+    if (lines.empty()) return;
+    constexpr std::size_t chunk=64u<<10;
+    std::string buffer;
+    buffer.reserve(std::min(chunk,lines.size()*64));
+    auto number=[&](std::uint32_t rva,int base) {
+        char digits[10];
+        buffer.append(digits,std::to_chars(digits,digits+sizeof(digits),rva,base).ptr);
+    };
+    for (const auto &line:lines) {
+        if (json) {
+            if (comma) buffer+=',';
+            comma=true;
+            buffer+="{\"rva\":";
+            number(line.rva,10);
+            if (address) {
+                buffer+=",\"at\":\"0x";
+                number(line.rva,16);
+                buffer+='"';
+            }
+            buffer+=",\"text\":\"";
+            append_json_text(buffer,line.text);
+            buffer+="\"}";
+        } else {
+            buffer+="+0x";
+            number(line.rva,16);
+            buffer+="  ";
+            buffer+=line.text;
+            buffer+='\n';
+        }
+        if (buffer.size()>=chunk) {
+            std::cout.write(buffer.data(),buffer.size());
+            buffer.clear();
+            if (!std::cout) return;
+        }
+    }
+    if (!buffer.empty()) std::cout.write(buffer.data(),buffer.size());
 }
 
 inline void write_native_json(const dfa::NativeAnswer &answer, dfa::NativeMode mode, std::uint32_t limit,
@@ -116,12 +159,7 @@ inline void write_native_json(const dfa::NativeAnswer &answer, dfa::NativeMode m
         return;
     }
     std::cout << "{\"lines\":[";
-    for (std::size_t i = 0; i < answer.lines.size(); ++i) {
-        const auto &line = answer.lines[i];
-        if (i)
-            std::cout << ',';
-        write_native_line(line,mixed && !prior_scope && site_rows(mode));
-    }
+    write_native_lines(answer.lines,true,mixed && !prior_scope && site_rows(mode));
     std::cout << "],\"limited\":" << (answer.limited ? "true" : "false");
     if (answer.outline_rows) std::cout << ",\"outline_rows\":" << answer.outline_rows;
     if (mode == dfa::NativeMode::References)
@@ -321,8 +359,9 @@ struct SessionPage {
     std::string address, from;
     std::uint32_t limit, skip;
     std::uint64_t selected_reader=0;
+    bool function_batch=false;
 
-    static std::optional<SessionPage> after(const dfa::NativeRequest &q, const dfa::NativeAnswer &result) {
+    static std::optional<SessionPage> after(const dfa::NativeRequest &q, const dfa::NativeAnswer &result,bool compact) {
         using M = dfa::NativeMode;
         if (!result.limited && std::none_of(result.functions.begin(), result.functions.end(),
                                              [](const auto &fn) { return fn.limited; })) return {};
@@ -337,6 +376,17 @@ struct SessionPage {
         }
         const auto count=result.rows_consumed(q.limit);
         if (q.skip > UINT32_MAX - count) return {};
+        if (compact && !result.functions.empty()) {
+            // Carry the original spellings and order, including duplicate
+            // requests. Exhausted functions have no rows to number with @N.
+            std::string pending;
+            for (const auto &item:result.functions) {
+                if (!item.limited) continue;
+                if (!pending.empty()) pending+=',';
+                pending+=item.requested_address;
+            }
+            return SessionPage{q.mode,std::move(pending),{},q.limit,q.skip+count,0,true};
+        }
         return SessionPage{q.mode,std::string(q.location),std::string(q.from),q.limit,q.skip+count,q.selected_reader};
     }
 };
@@ -376,7 +426,8 @@ inline dfa::NativeAnswer read_native_addresses(const dfa::SessionLookup &lookup,
                         collect=true;
                     }
                 } else if (command == "next") {
-                    if (page) request = {page->mode,page->address,page->limit,page->skip,page->from,compact,false,{},page->selected_reader};
+                    if (page) request = {page->mode,page->address,page->limit,page->skip,page->from,compact,false,{},
+                                         page->selected_reader,page->function_batch};
                     else result.error = "no next page";
                 } else {
                     if (command == "search-next") request.location=command;
@@ -417,7 +468,7 @@ inline dfa::NativeAnswer read_native_addresses(const dfa::SessionLookup &lookup,
                     result=lookup(request);
                 }
                 if (mode == dfa::NativeMode::Session && result.error.empty())
-                    page = SessionPage::after(request, result);
+                    page = SessionPage::after(request, result, compact);
             }
         } else if (std::cin.bad()) {
             result.error = "could not read native query input";
