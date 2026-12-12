@@ -101,10 +101,10 @@ inline BlockMask word_mask(std::span<const std::uint8_t> data) {
     return mask;
 }
 
-inline BlockMask file_block_mask(std::span<const std::uint8_t> data, std::size_t used) {
-    // Inspect a small prefix for a repeating record, then prove periodicity
-    // with one contiguous comparison. Include the transition to the next
-    // block, whose contents may have a completely different alphabet.
+// Inspect a small prefix for a repeating record, then prove periodicity
+// with one contiguous comparison. A sampled match alone is never sufficient.
+inline std::size_t verified_period(std::span<const std::uint8_t> data) {
+    const auto used=data.size();
     if (used>=512) {
         const auto probe=std::min<std::size_t>(4096,used/2);
         std::size_t offset=1;
@@ -125,14 +125,21 @@ inline BlockMask file_block_mask(std::span<const std::uint8_t> data, std::size_t
                 std::memcmp(candidate+length-32,data.data()+length-32,32))
                 continue;
             ++proofs;
-            if (!std::memcmp(candidate+32,data.data()+32,length-32)) {
-                auto mask=word_mask(data.first(period+3));
-                const auto edge=word_mask(data.subspan(used-3));
-                for (std::size_t j=0;j<mask.bits.size();++j) mask.bits[j]|=edge.bits[j];
-                for (std::size_t j=0;j<mask.grams.size();++j) mask.grams[j]|=edge.grams[j];
-                return mask;
-            }
+            if (!std::memcmp(candidate+32,data.data()+32,length-32)) return period;
         }
+    }
+    return 0;
+}
+
+inline BlockMask file_block_mask(std::span<const std::uint8_t> data, std::size_t used) {
+    if (const auto period=verified_period(data.first(used))) {
+        // Include the transition to the next block, whose contents may
+        // have a completely different alphabet.
+        auto mask=word_mask(data.first(period+3));
+        const auto edge=word_mask(data.subspan(used-3));
+        for (std::size_t j=0;j<mask.bits.size();++j) mask.bits[j]|=edge.bits[j];
+        for (std::size_t j=0;j<mask.grams.size();++j) mask.grams[j]|=edge.grams[j];
+        return mask;
     }
     auto mask=block_mask(data);
     mask.grams.fill(UINT64_MAX);

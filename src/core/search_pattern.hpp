@@ -18,7 +18,9 @@ class Pattern {
         auto append = [&](std::uint8_t c, bool ascii) {
             bytes_.push_back(key(c));
             exact_.push_back(ascii ? key(c) : c);
-            foldable_.push_back(ignore_case_ && ascii);
+            // ORing this bit is equivalent to ASCII case folding only for a
+            // letter in the query. Never fold bytes inside a non-ASCII unit.
+            fold_mask_.push_back(ignore_case_ && ascii && key(c)>='a' && key(c)<='z' ? 32 : 0);
         };
         if (!wide) {
             for (unsigned char c : text)
@@ -73,11 +75,16 @@ class Pattern {
         }
         if (!anchor_ && size() > 1)
             anchor_ = size() - 1;
+        if (size() >= 32) anchor_repetition();
     }
 
     std::size_t size() const { return bytes_.size(); }
     std::size_t anchor_offset() const { return anchor_; }
+    bool use_lanes() const { return size() <= 256 || broken_repeat_; }
     SearchAnchors anchors() const { return {anchor_, bytes_[0], bytes_[anchor_]}; }
+    bool anchor_matches(const std::uint8_t *at) const {
+        return (at[anchor_] | fold_mask_[anchor_]) == exact_[anchor_];
+    }
     void choose_anchor(const std::array<unsigned, 256> &counts) {
         auto best = anchor_;
         for (std::size_t i = 1; i < size(); ++i)
@@ -90,13 +97,29 @@ class Pattern {
     std::span<const std::uint8_t> keys() const { return bytes_; }
     void append_gpu_word(std::vector<std::uint16_t> &out) const {
         for (std::size_t i = 0; i < size(); ++i)
-            out.push_back(exact_[i] | (std::uint16_t(foldable_[i]) << 8));
+            out.push_back(exact_[i] | (std::uint16_t(fold_mask_[i] != 0) << 8));
     }
     bool matches(const std::uint8_t *at) const {
         if (!ignore_case_)
             return std::memcmp(at, bytes_.data(), size()) == 0;
+        if (size() >= 8) {
+            // Test the end first. Prefixes are already common among starts
+            // selected by the anchor or a multi-pattern bucket.
+            const auto equal = [&](std::size_t i) {
+                std::uint64_t data, mask, expected;
+                std::memcpy(&data, at+i, 8);
+                std::memcpy(&mask, fold_mask_.data()+i, 8);
+                std::memcpy(&expected, exact_.data()+i, 8);
+                return (data | mask) == expected;
+            };
+            const auto tail = size()-8;
+            if (!equal(tail)) return false;
+            for (std::size_t i=0; i<tail; i+=8)
+                if (!equal(i)) return false;
+            return true;
+        }
         for (std::size_t i = 0; i < size(); ++i)
-            if ((foldable_[i] ? key(at[i]) : at[i]) != exact_[i])
+            if ((at[i] | fold_mask_[i]) != exact_[i])
                 return false;
         return true;
     }
@@ -110,13 +133,42 @@ class Pattern {
         if (from >= end)
             return std::string_view::npos;
 #if defined(DFA_SEARCH_TARGET_AVX2)
-        if (has_search_avx2() && size() <= 256 && end - from >= 32)
+        if (has_search_avx2() && use_lanes() && end - from >= 32)
             return find_avx2(data.data(), from, end);
 #endif
         return find_scalar(data.data(), from, end);
     }
 
   private:
+    void anchor_repetition() {
+        // A repeating header can make both end bytes pass at nearly every
+        // candidate. Track the shortest period of a growing prefix and probe
+        // the first byte that departs from it, on both the CPU and the GPU.
+        std::array<std::uint8_t,256> borders;
+        const auto probe = std::min(borders.size(),size()/2);
+        borders[0] = 0;
+        std::size_t border = 0;
+        for (std::size_t i=1; i<probe; ++i) {
+            if (i>=16 && border>=i-border && bytes_[i]!=bytes_[border]) {
+                anchor_=i;
+                broken_repeat_=true;
+                return;
+            }
+            while (border && bytes_[i]!=bytes_[border]) border=borders[border-1];
+            if (bytes_[i]==bytes_[border]) ++border;
+            borders[i]=static_cast<std::uint8_t>(border);
+        }
+        const auto period=probe-border;
+        if (period>border) return;
+        for (std::size_t i=probe; i<size(); ++i) {
+            if (bytes_[i]!=bytes_[i-period]) {
+                anchor_=i;
+                broken_repeat_=true;
+                return;
+            }
+        }
+    }
+
     std::uint8_t key(std::uint8_t c) const {
         return ignore_case_ && c >= 'A' && c <= 'Z' ? static_cast<std::uint8_t>(c + 32) : c;
     }
@@ -145,10 +197,10 @@ class Pattern {
         return find_scalar(data, pos, end);
     }
 #endif
-    std::vector<std::uint8_t> bytes_, exact_, foldable_;
+    std::vector<std::uint8_t> bytes_, exact_, fold_mask_;
     std::array<std::size_t, 256> skip_{};
     std::size_t anchor_ = 0;
-    bool ignore_case_;
+    bool ignore_case_, broken_repeat_=false;
 };
 
 // Scan both encodings in file order. Offsets passed to match are relative to
@@ -159,7 +211,8 @@ bool visit_pair(std::span<const std::uint8_t> bytes, std::size_t base, std::size
                 bool ignore_case, Match match) {
 #if defined(DFA_SEARCH_TARGET_AVX2)
     const auto longest = std::max(patterns[0]->size(), patterns[1]->size());
-    if (patterns[1]->size() && longest <= 256 && longest <= bytes.size() && has_search_avx2()) {
+    if (patterns[1]->size() && patterns[0]->use_lanes() && patterns[1]->use_lanes() &&
+        longest <= bytes.size() && has_search_avx2()) {
         const auto last = std::min(stop, bytes.size() - longest + 1);
         const auto a = patterns[0]->anchors(), b = patterns[1]->anchors();
         while (pos < last) {

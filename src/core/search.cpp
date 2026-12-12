@@ -410,7 +410,7 @@ struct FileSearch {
                         take=take.subspan(1);
                         const auto &pattern = plan.terms[k].pattern;
                         if (base + pos >= next[k] && pattern.size() <= bytes.size() - pos &&
-                            pattern.matches(bytes.data() + pos)) {
+                            pattern.anchor_matches(bytes.data() + pos) && pattern.matches(bytes.data() + pos)) {
                             hit(k, bytes, base, pos);
                             if (stats.limit_reached)
                                 return true;
@@ -553,6 +553,19 @@ struct FileSearch {
     static constexpr std::size_t gpu_window_size = 4u << 20;
 
     void window(std::span<const std::uint8_t> bytes, std::size_t base, std::size_t begin, std::size_t end) {
+        // A shared prefix can select every term at almost every offset.
+        // If the entire input (including overlap) repeats, a first match
+        // must also occur within one period. Ignore pagination here: a real
+        // match hands the original interval back to the ordered scanner.
+        while (plan.terms.size()>2 && begin<end && plan.max_size<=gpu_window_size) {
+            const auto length=std::min(end-begin,gpu_window_size);
+            const auto data=bytes.subspan(begin,std::min(bytes.size()-begin,length+plan.max_size-1));
+            const auto period=search_detail::verified_period(data);
+            if (!period || std::any_of(plan.terms.begin(),plan.terms.end(),[&](const auto &term) {
+                return term.pattern.find(data,0,period)!=std::string_view::npos;
+            })) break;
+            begin+=length;
+        }
         if (begin == end || options.gpu == GpuMode::Off || plan.gpu_failed) {
             cpu_window(bytes, base, begin, end);
             return;

@@ -354,6 +354,19 @@ def main():
         check_localized_quick_queries(binary, Path(tmp))
         check_partial_directory(binary, Path(tmp))
         check_session_filter(binary,Path(tmp),cache)
+        # A long batch with a single change in the repeated prefix. Include a
+        # hit starting inside a periodic window but changing only in its halo.
+        record = "ab"*256
+        words = [record[:i]+"b"+record[i+1:] for i in range(154,202,2)]
+        data = bytearray(b"AB"*(5<<20))
+        for at, w in [((4<<20)-100,words[0]),((9<<20)+2,words[-1])]:
+            data[at:at+len(w)] = w.upper().encode()
+        dense.write_bytes(data)
+        for flags in (["--gpu=off"], ["--search-index"], []):
+            rows=query(binary,dense,words,"--search-ignore-case",*flags)
+            expected=[((4<<20)-100 + 154-i,word) for i,word in zip(range(154,202,2),words)]
+            expected+=[((9<<20)+2 + 200-i,word) for i,word in zip(range(154,202,2),words)]
+            assert [(r["offset"], r["needle"]) for r in rows]==sorted(expected),rows
         # Vary distinct byte pairs, tails, and encodings. Single-word searches
         # provide independent expected matches for the batched iterator.
         rng = random.Random(2309)

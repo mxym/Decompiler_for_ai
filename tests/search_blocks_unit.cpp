@@ -3,6 +3,16 @@
 
 int main() {
     using namespace dfa::search_detail;
+    // Only standalone ASCII letters fold. The low and high bytes of
+    // U+0141 and U+4161 happen to look like letters as well.
+    const Pattern mixed("Ab\xc5\x81\xe4\x85\xa1[X]",true,true);
+    std::array<std::uint8_t,14> encoded{'a',0,'B',0,0x41,1,0x61,0x41,'[',0,'x',0,']',0};
+    if (!mixed.matches(encoded.data())) return 1;
+    for (auto i : {1,4,6,7,8,12,13}) {
+        encoded[i]^=32;
+        if (mixed.matches(encoded.data())) return 1;
+        encoded[i]^=32;
+    }
     const auto step=BlockIndex::min_block;
     std::vector<std::uint8_t> data(3*step+29,'.');
     const std::string marker="reference";

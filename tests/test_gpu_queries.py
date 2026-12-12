@@ -132,6 +132,19 @@ def check(exe, mode, tmp):
         transferred = int(re.search(r"\bupload=(\d+)", seam_trace)[1])
         assert 0 < transferred < len(entries) // 2, seam_trace
 
+    # A repeated header and suffix agree with the entire file. The one
+    # different letter must select both encodings, including a split start.
+    periodic = tmp / "record.bin"
+    record = "ab"*252 + "aa" + "ab"*3
+    contents = bytearray(b"AB" * (1 << 20))
+    expected = [((1 << 18)-23, "ascii"), ((1 << 20)-71, "utf16le")]
+    for at, encoding in expected:
+        payload = record.upper().encode("utf-16le" if encoding=="utf16le" else "ascii")
+        contents[at:at+len(payload)] = payload
+    periodic.write_bytes(contents)
+    rows, _ = run(periodic, f"search {record}\nsearch-next\nsearch-next\n", "--search-ignore-case")
+    assert [(h["offset"],h["encoding"]) for page in rows for h in page["hits"]]==expected,rows
+
     # Several windows have the same sampled bytes. A difference inside the
     # window or in the next window's halo must survive negative-result reuse.
     repeated = tmp / "repeated.bin"
