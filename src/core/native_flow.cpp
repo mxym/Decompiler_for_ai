@@ -228,18 +228,7 @@ public:
     }
 };
 
-struct AssemblyListing {
-    std::vector<Op> ops;
-    TransferNotes transfers;
-    std::string partial;
-    std::optional<std::uint32_t> resume;
-};
-struct Code : AssemblyListing {
-    bool overlapping=false;
-    std::vector<std::uint32_t> labels, incoming;
-    std::map<std::uint32_t, SwitchTable> switches;
-    JumpEdges jumps;
-};
+using Code=FlowListing;
 std::span<const std::uint8_t> extent(const Image &image, FlowRange r, unsigned inferred_limit) {
     auto bytes = image.at(r.start, true);
     const auto count = r.end ? *r.end - r.start :
@@ -1543,10 +1532,23 @@ NativeAnswer FlowSession::assembly(FlowRange range, unsigned limit, unsigned ski
     return assembly_page(state->image,state->function_for(range).code,range,limit,skip);
 }
 
-bool FlowSession::has_large_body(FlowRange range,bool prepare) {
+const FlowListing *FlowSession::body_listing(FlowRange range,bool prepare) {
     for (const auto &fn : state->functions)
-        if (fn.range==range) return fn.code.ops.size()>4096;
-    return prepare && state->function_for(range).code.ops.size()>4096;
+        if (fn.range==range) return &fn.code;
+    if (!prepare) return nullptr;
+    // Padding can make even a two-instruction leaf span megabytes. A short
+    // straight-line exit needs neither a bitmap nor a device upload. This
+    // probe chooses the work order only, never the reachable addresses.
+    auto bytes=extent(state->image,range,128);
+    auto ip=range.start;
+    for (unsigned i=0;i<24;++i) {
+        const auto op=decode(state->image,ip,bytes,-1);
+        if (!op.length || op.flow==Flow::Stop) return nullptr;
+        if (op.flow!=Flow::Next) break;
+        ip+=op.length;
+        bytes=bytes.subspan(op.length);
+    }
+    return &state->function_for(range).code;
 }
 InstructionPosition FlowSession::position(FlowRange range,std::uint32_t address,std::uint32_t *interior_start) {
     const auto &code=state->function_for(range).code;

@@ -614,13 +614,15 @@ NativeAnswer query_image(const native::Image &image, const std::filesystem::path
             return native::decompile(image, path, start, limit, skip);
         const native::FlowRange range{start,end};
         const bool whole=selected->end && start==entry && from.empty() && !case_index;
+        const native::FlowListing *listing=nullptr;
         if (whole && mode!=NativeMode::FunctionAssembly && mode!=NativeMode::Fields) {
             // A full rich probe would throw away the first 4096 operand
             // records on overflow. For likely multi-window bodies, build
             // the reusable listing first. Only reachable instructions count.
             const bool prepare=end && *end>start && *end-start>=5u*4096u;
             if (prepare && !flow) flow.emplace(image,gpu);
-            if (flow && flow->has_large_body(range,prepare))
+            if (flow) listing=flow->body_listing(range,prepare);
+            if (listing && listing->ops.size()>4096)
                 return flow->body(range,mode,limit,skip,request.overview);
         }
         std::list<native::RecentFunction>::iterator slot;
@@ -635,7 +637,8 @@ NativeAnswer query_image(const native::Image &image, const std::filesystem::path
         }
         bool large=false;
         auto result=native::explain_function(image,start,end,mode,limit,skip,recent ? &*slot : nullptr,start!=entry,
-                                              whole && mode!=NativeMode::Fields ? &large : nullptr,request.overview && from.empty() && !case_index);
+                                              whole && mode!=NativeMode::Fields ? &large : nullptr,
+                                              request.overview && from.empty() && !case_index,listing);
         if (large) {
             if (recent) {
                 // A full-function listing replaces this 4096-instruction probe.

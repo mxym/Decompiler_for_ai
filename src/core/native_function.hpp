@@ -17,6 +17,18 @@ extern "C" {
 namespace dfa::native {
 using TransferNotes=std::map<std::uint32_t,std::string>;
 using JumpEdges=std::map<std::uint32_t,std::vector<std::uint32_t>>;
+struct AssemblyListing {
+    std::vector<FlowInstruction> ops;
+    TransferNotes transfers;
+    std::string partial;
+    std::optional<std::uint32_t> resume;
+};
+struct FlowListing : AssemblyListing {
+    bool overlapping=false;
+    std::vector<std::uint32_t> labels, incoming;
+    std::map<std::uint32_t, SwitchTable> switches;
+    JumpEdges jumps;
+};
 inline void append_transfer(const TransferNotes &notes,std::uint32_t ip,std::string &text) {
     if (const auto it=notes.find(ip); it!=notes.end()) text+=it->second;
 }
@@ -232,9 +244,39 @@ std::optional<unsigned> go_retry_inputs(const Image &image,const FunctionCode &c
 void compact_go_stack(const Image &image,const FunctionCode &code,FunctionBody &body);
 void identify_results(const Image &image,const FunctionCode &code,FunctionBody &body,std::uint32_t entry);
 
+// Nodes live as long as their decoded function. Recycle their storage in
+// address order on the next query, without maintaining a free list per node.
+class InstructionStorage final : public std::pmr::memory_resource {
+    static constexpr std::size_t capacity=64u<<10;
+    struct alignas(std::max_align_t) Page { std::byte data[capacity]; };
+    std::vector<std::unique_ptr<Page>> pages;
+    std::size_t used=0,left=0;
+    void *next=nullptr;
+    void *do_allocate(std::size_t bytes,std::size_t alignment) override {
+        if (bytes>capacity || alignment>alignof(Page))
+            return std::pmr::new_delete_resource()->allocate(bytes,alignment);
+        if (!left || !std::align(alignment,bytes,next,left)) {
+            if (used==pages.size()) pages.push_back(std::make_unique_for_overwrite<Page>());
+            next=pages[used++]->data;
+            left=capacity;
+        }
+        auto *result=static_cast<std::byte *>(next);
+        next=result+bytes;
+        left-=bytes;
+        return result;
+    }
+    void do_deallocate(void *p,std::size_t bytes,std::size_t alignment) override {
+        if (bytes>capacity || alignment>alignof(Page))
+            std::pmr::new_delete_resource()->deallocate(p,bytes,alignment);
+    }
+    bool do_is_equal(const std::pmr::memory_resource &other) const noexcept override {return this==&other;}
+public:
+    void rewind() noexcept {used=left=0;next=nullptr;}
+};
+
 // One entry in the per-session cache, bounded by the discovery instruction budget.
 struct RecentFunction {
-    std::pmr::unsynchronized_pool_resource pool;
+    InstructionStorage pool;
     std::optional<FunctionCode> code;
     std::vector<decltype(FunctionCode::ops)::const_iterator> assembly_checkpoints;
     std::uint32_t entry = 0;
@@ -249,7 +291,7 @@ struct RecentFunction {
         body.reset();
         assembly_checkpoints.clear();
         code.reset();
-        // Reuse these fixed-size nodes on the next function in this session slot.
+        pool.rewind();
         code.emplace(&pool);
         entry = start;
         verified_owner.reset();
@@ -264,7 +306,8 @@ std::vector<NativeLine> switch_outline(const std::map<std::uint32_t,SwitchTable>
                                        const std::function<bool(std::uint32_t)> &reached);
 NativeAnswer explain_function(const Image &image, std::uint32_t start, std::optional<std::uint32_t> end,
                               NativeMode mode, std::uint32_t limit, std::uint32_t skip, RecentFunction *recent = nullptr,
-                              bool fragment = false, bool *large = nullptr,bool overview=false);
+                              bool fragment = false, bool *large = nullptr,bool overview=false,
+                              const FlowListing *listing=nullptr);
 
 // Each function keeps its row offsets. All large functions in the session
 // share the heavier decoded windows, including their reusable operand pools.

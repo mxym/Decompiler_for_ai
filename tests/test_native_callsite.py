@@ -351,6 +351,38 @@ def check_call_bytes(exe, root):
                  (b"cost */ today",), (b"long output label",), (b"@@@",)):
         assert '/* "' not in text(install(*args)[1])
 
+    # A caller can have a complete PDB signature even when the callee
+    # has none. The preview belongs to the address-bearing input only.
+    from test_native_pdb import image, pdb
+
+    path = root/"format.dll"
+    symbols = path.with_suffix(".pdb")
+    symbols.write_bytes(pdb())
+    data = image(symbols)
+    section = 0x98+240+40
+    length, rva, _, raw = struct.unpack_from("<IIII", data, section+8)
+    label = rva+length
+    assert len(data) == raw+length
+    data += b"currency %u\0"
+    struct.pack_into("<III", data, section+8, len(data)-raw, rva, len(data)-raw)
+
+    def typed(setup, tail, project=""):
+        head = bytes.fromhex(setup)
+        after = 0x11b0+len(head)+4
+        code = head+struct.pack("<i", label-after)+b"\xe8"+struct.pack("<i", 0x1040-after-5)
+        data[0x3b0:0x3bf] = code+bytes.fromhex(tail)
+        path.write_bytes(data)
+        return run(exe, path, ["explain 11b0", "decompile 11b0", "function-asm 11b0"], project)
+
+    address = f'image+0x{label:x} /* "currency %u" */'
+    setup = "89 d1 4c 8d 05"
+    brief, full, raw = typed(setup, "c3")
+    assert "r8="+address in text(brief) and "r8 = "+address in text(full), (brief, full)
+    assert "currency" not in text(raw)+text(typed(setup, "c3", "1040 ; note\n")[1])
+    # A post-call EAX projection remains a single expression.
+    brief, full, _ = typed("48 8d 15", "89 c3 c3")
+    assert "ebx=call(" in text(brief) and ").eax" in text(brief) and address in text(full), (brief, full)
+
 
 def check_member_addresses(exe, root):
     from test_native_pdb import image, pdb

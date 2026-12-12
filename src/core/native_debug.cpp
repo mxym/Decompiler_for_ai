@@ -777,7 +777,8 @@ struct Builder {
     // Additional scalar leaves must not displace later pointer fields
     // from a large record or stop traversal of the next record early.
     U32 floating_members=0;
-    bool register_inputs=false,win64_records=false,packed_float=false;
+    bool register_inputs=false,win64_inputs=false,packed_float=false;
+    bool checked_win64=false;
     bool members_full() const { return result.members.size()>=256+floating_members; }
     static bool record_name(std::string_view name) {
         if (!identifier(name)) return false;
@@ -876,7 +877,7 @@ struct Builder {
                 const auto sign=die.encoding==5 || die.encoding==6;
                 // A floating member has a known extent without implying an
                 // integer ABI slot for a floating argument or result.
-                const auto fp=(level || pointers || ((parameter || result_type) && register_inputs)) &&
+                const auto fp=(level || pointers || ((parameter || result_type) && (register_inputs || win64_inputs))) &&
                               !enumeration && die.encoding==4 && (die.size==4 || die.size==8);
                 if (!boolean && !sign && !fp && die.encoding!=7 && die.encoding!=8) return {};
                 if (enumeration) {
@@ -1109,15 +1110,15 @@ struct Builder {
     DebugTypes::Variable variable(const Die &die,bool allow_unnamed=false) {
         const auto &source=origin(die);
         const auto name=unit.name(die.name.form ? die : source);
-        const auto op=die.tag==Subprogram && (register_inputs || win64_records) ?
+        const auto op=die.tag==Subprogram && (register_inputs || win64_inputs) ?
             DebugTypes::member_operator(name) : DebugTypes::MemberOperator{};
         require(identifier(name) || op.inputs || (allow_unnamed && !die.name.form && !source.name.form));
         const auto ref=die.type ? die.type : source.type;
         if (!ref && die.tag==Subprogram) return {"void",std::string(name)};
-        if ((register_inputs || win64_records) && die.tag==Subprogram) {
+        if ((register_inputs || win64_inputs) && die.tag==Subprogram) {
             const auto &record=unalias(ref);
             if (record.tag==Class || record.tag==Structure) {
-                if (win64_records && record.size<=8) return pair_result(record,name);
+                if (win64_inputs && record.size<=8) return pair_result(record,name);
                 if (register_inputs && record.size<=16) return pointer_result(record,name);
                 const auto spelling=unit.name(record);
                 require(!record.invalid && !record.declaration && !record.unknown_convention && !record.has_template &&
@@ -1443,14 +1444,19 @@ struct Builder {
         // A hidden result needs at least one explicit integer/address
         // argument in RSI or RDX, in addition to a checked record layout.
         require(xmm<=8 && result.parameters.size()>xmm &&
-                result.parameters.size()-xmm+result.hidden_result<=slots.size());
+                result.parameters.size()-(sysv ? xmm : 0)+result.hidden_result<=slots.size());
         Locations locations{unit,fn};
         unsigned i=0,integer=result.hidden_result,vector=0;
         unit.children(unit.dies[fn.index],[&](const Die &d) {
             if (d.tag!=Parameter) return;
             require(i<result.parameters.size() && !d.declaration);
-            const auto &type=result.parameters[i++].type;
-            const auto expected=(type=="f32" || type=="f64") ? 17+vector++ : slots[integer++];
+            // Win64 has one slot sequence even when successive arguments
+            // alternate between GPR and XMM. SysV numbers them separately.
+            const auto &type=result.parameters[i].type;
+            const auto slot=i+result.hidden_result;
+            ++i;
+            const auto expected=(type=="f32" || type=="f64") ?
+                17+(sysv ? vector++ : slot) : slots[sysv ? integer++ : slot];
             const auto live=locations.ranges(d,nullptr,true);
             require(!live.empty() && live.front().begin==fn.start && live.front().reg==expected);
         });
@@ -1482,7 +1488,7 @@ struct Builder {
                 require(result.parameters.size()<origins.size());
                 origins[result.parameters.size()]=child.origin;
                 auto arg=variable(child,&owner==&function);
-                const auto index=result.parameters.size()-xmm+result.hidden_result;
+                const auto index=result.parameters.size()-(sysv ? xmm : 0)+result.hidden_result;
                 if (arg.type=="f32" || arg.type=="f64") {
                     require(!arg.name.empty());
                     ++xmm;
@@ -1563,7 +1569,7 @@ struct Builder {
         }
         const bool fp_result=result.result.type=="f32" || result.result.type=="f64";
         if (!result.packed_result.empty()) {
-            require(win64_records && !sysv && !xmm && !unnamed && result.parameters.size()<=1);
+            require(win64_inputs && !sysv && !xmm && !unnamed && result.parameters.size()<=1);
             if (!result.parameters.empty()) {
                 require(result.parameters.front().type.ends_with('*'));
                 verify_inputs(fn,0,false);
@@ -1572,10 +1578,11 @@ struct Builder {
                    result.hidden_result || result.template_receiver) {
             // MinGW places the result buffer before this, unlike MSVC
             // instance methods. Every source parameter must corroborate
-            // the shift. A mixed GPR/XMM sequence is only handled on SysV.
+            // the shift. Keep PE mixed inputs separate from hidden results.
             require(!unnamed || (postfix && unnamed==2));
-            require(sysv ? register_inputs : (win64_records && result.hidden_result && !xmm));
+            require(sysv ? register_inputs : (win64_inputs && (!result.hidden_result || !xmm)));
             verify_inputs(fn,xmm,sysv);
+            checked_win64=!sysv;
         }
         if (!result.result_member.empty() || !result.packed_result.empty()) {
             require(!xmm);
@@ -2018,18 +2025,16 @@ std::optional<DebugTypes::Function> DebugTypes::lookup(const Image &image,std::u
         Builder builder{*selected,{},{}};
         builder.register_inputs=register_inputs && image.is_elf();
         // Require the PE runtime extent and DWARF body to agree exactly.
-        builder.win64_records=hint && locals && !image.symbols && image.pe.pe64 && image.pe.machine==0x8664 &&
-                              range && function->size==range->second-entry;
+        builder.win64_inputs=hint && locals && !image.symbols && image.pe.pe64 && image.pe.machine==0x8664 &&
+                             range && function->size==range->second-entry;
         try {
             auto result=builder.build(*function,entry,image.sysv_abi());
-            if (builder.win64_records && result.hidden_result)
-                require(result.linkage && !result.linkage->empty() && !image.vectorcall_entry(entry));
-            if (!result.packed_result.empty()) {
+            if (builder.checked_win64 || !result.packed_result.empty()) {
                 require(result.linkage && !result.linkage->empty() && image.export_label(entry,256)==*result.linkage &&
-                        !image.vectorcall_entry(entry) && packed_leaf(code.first(function->size),
-                            !result.parameters.empty(),builder.packed_float));
-            }
-            if (result.hidden_result || result.result.type=="f32" || result.result.type=="f64") {
+                        !image.vectorcall_entry(entry));
+                if (!result.packed_result.empty())
+                    require(packed_leaf(code.first(function->size),!result.parameters.empty(),builder.packed_float));
+            } else if (result.hidden_result || result.result.type=="f32" || result.result.type=="f64") {
                 const auto raw=image.export_label(entry,256);
                 require(!raw.empty() && raw==(result.linkage ? *result.linkage : result.result.name));
             } else if (!result.result_member.empty() || member_operator(result.result.name).inputs ||

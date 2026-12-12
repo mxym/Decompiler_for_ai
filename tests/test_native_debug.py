@@ -666,7 +666,7 @@ def template_method(issue=None):
     return named_function(data, raw.replace(b"80", b"81") if issue == "identity" else raw, 6)
 
 
-def mixed_record(issue=None):
+def mixed_record(issue=None, win=False):
     # (double, Order*, float, unsigned) occupies XMM0, RDI, XMM1, RSI.
     # The integer return intentionally reads only the two GPR inputs.
     abbrev = bytearray()
@@ -679,12 +679,12 @@ def mixed_record(issue=None):
     code(3, 0x13, 1, 3, 8, 0x0b, 11)
     code(4, 0x0d, 0, 3, 8, 0x49, 19, 0x38, 11)
     code(5, 0x10 if issue == "reference" else 0x0f, 0, 0x49, 19)
-    code(6, 0x2e, 1, 3, 8, 0x49, 19, 0x11, 1, 0x12, 6)
+    code(6, 0x2e, 1, 3, 8, 0x49, 19, 0x11, 1, 0x12, 6, *([0x6e, 8] if win else []))
     code(7, 5, 0, 3, 8, 0x49, 19, 2, 24)
     code(8, 0x18, 0)
     abbrev.append(0)
     leaf = bool(issue and issue.startswith("scalar_"))
-    pe = issue == "win"
+    pe = win or issue == "win"
     va = 0x140001020 if pe else 0x401020
     info = bytearray(struct.pack("<IHBBIB", 0, 5, 1, 8, 0, 1))
     scalar = len(info)
@@ -700,16 +700,24 @@ def mixed_record(issue=None):
         info += b"\x03Order\0\x08\x04price\0" + u32(scalar) + b"\x04\0"
     pointer = len(info)
     info += b"\x05" + u32(record)
-    info += b"\x06total\0" + u32(wide if leaf else scalar) + struct.pack("<QI", va, 6)
+    body = bytes.fromhex("f2 0f 58 47 08 c3" if leaf else "8b 47 04 01 f0 c3")
+    if win:
+        body = bytes.fromhex("f2 0f 58 42 08 c3" if leaf else "8b 42 04 44 01 c8 c3")
+        if issue == "holes":
+            body = bytes.fromhex("8b 41 04 44 01 c0 c3")
+        raw = b"_Z5totaldR5Orderfj\0" if issue == "reference" else b"_Z5totaldP5Orderfj\0"
+    info += b"\x06total\0" + u32(wide if leaf else scalar) + struct.pack("<QI", va, len(body))
+    if win:
+        info += raw
 
     def param(name, ref, expr):
         info.extend(b"\x07" + name + b"\0" + u32(ref) + bytes([len(expr)]) + expr)
 
     param(b"v1" if issue == "scalar_collision" else b"tax", single if issue == "scalar_input" else wide, b"\x61")
-    param(b"arg2" if issue == "scalar_collision" else b"order", pointer, b"\x55")
+    param(b"arg2" if issue == "scalar_collision" else b"order", pointer, b"\x51" if win else b"\x55")
     param(b"fee", single, {"duplicate": b"\x61", "piece": b"\x62\x93\x04",
-                           "missing": b""}.get(issue, b"\x62"))
-    param(b"units", scalar, b"\x51" if issue == "gpr" else b"\x54")
+                           "missing": b"", "dense": b"\x62"}.get(issue, b"\x63" if win else b"\x62"))
+    param(b"units", scalar, b"\x51" if issue == "gpr" else (b"\x59" if win else b"\x54"))
     if issue == "variadic":
         info += b"\x08"
     if issue == "stack":
@@ -717,13 +725,12 @@ def mixed_record(issue=None):
             param(f"item{i}".encode(), scalar, bytes([reg]))
     info += b"\0\0"
     info[:4] = u32(len(info)-4)
+    if win:
+        return exported_pe(info, abbrev, body, b"_Z5totaldP5Orderfd\0" if issue == "identity" else raw)
     data = (with_pe if pe else with_elf)({".debug_info": info, ".debug_abbrev": abbrev})
     start = 0x420 if pe else 0x220
-    if leaf:
-        data[start:start+6] = bytes.fromhex("f2 0f 58 47 08 c3")
-        return named_function(data, b"total\0", 6)
-    data[start:start+6] = bytes.fromhex("8b 47 04 01 f0 c3")
-    return data
+    data[start:start+len(body)] = body
+    return named_function(data, b"total\0", len(body)) if leaf else data
 
 
 def array_record(*, legacy=False, count=4, offset=4, width=2, issue=None, fp=0):
@@ -943,7 +950,7 @@ def stack_record(issue=None, cfi=False, intervals=None, win=False):
     return data
 
 
-def method(issue=None):
+def method(issue=None, win=False):
     # A C++ declaration, a concrete function plus an optional GCC abstract
     # instance. The base at byte zero can supply inherited fields.
     abbrev = bytearray()
@@ -1042,21 +1049,28 @@ def method(issue=None):
     body = bytes.fromhex("8b 47 08 2b 46 08 c3")
     if operator:
         body = bytes.fromhex("48 89 f8 c3" if assign else "8b 47 08 3b 46 08 0f 94 c0 c3")
-    info += struct.pack("<QI", 0x401020, len(body))
+        if win:
+            body = bytes.fromhex("48 89 c8 c3" if assign else "8b 41 08 3b 42 08 0f 94 c0 c3")
+    info += struct.pack("<QI", 0x140001020 if win else 0x401020, len(body))
     if abstract:
         if issue != "origin_omitted":
             info += b"\x0e" + u32(first) + bytes([1, 0x54 if issue == "origin_abi" else 0x55])
         info += b"\x0e" + u32(second) + b"\x01\x54"
     else:
-        info += b"\x0bthis\0" + u32(pointer) + bytes([issue != "explicit", 1, 0x54 if issue == "abi" else 0x55])
+        first, second = (0x52, 0x51) if win else (0x55, 0x54)
+        info += b"\x0bthis\0" + u32(pointer) + bytes([issue != "explicit", 1, second if issue == "abi" else first])
         wrong = issue in ("op_slot", "reference_abi")
-        info += b"\x0brhs\0" + u32(pointer+5) + bytes([0, 1, 0x55 if wrong else 0x54])
+        info += b"\x0brhs\0" + u32(pointer+5) + bytes([0, 1, first if wrong else second])
     info += b"\0\0"
     info[:4] = u32(len(info)-4)
+    if issue == "op_identity":
+        raw = b"_ZNK7InvoiceneERKS_\0"
+    if win:
+        return exported_pe(info, abbrev, body, raw)
     data = with_elf({".debug_info": info, ".debug_abbrev": abbrev})
     data[0x220:0x220+len(body)] = body
     if operator:
-        return named_function(data, b"_ZNK7InvoiceneERKS_\0" if issue == "op_identity" else raw, len(body))
+        return named_function(data, raw, len(body))
     for size in (0x440, 0x540):
         struct.pack_into("<Q", data, size, 7)
     return data
@@ -1284,6 +1298,20 @@ def check(exe, root):
         assert "fee" not in str(query(mixed, "--decompile=1020")["lines"])
     for kind in ("duplicate", "piece", "missing", "gpr", "variadic", "stack", "win"):
         assert "DWARF " not in query(mixed_record(kind))["scope"], kind
+    # MinGW uses the same physical slot number for GPR and XMM inputs.
+    for kind in (None, "reference", "scalar_ok"):
+        mixed = mixed_record(kind, win=True)
+        answer = query(mixed)
+        assert "f64 tax@xmm0" in answer["scope"] and "f32 fee@xmm2, u32 units" in answer["scope"], answer
+        price = "order.price" if kind == "reference" else "order->price"
+        expected = "tax + "+price if kind == "scalar_ok" else price+" + units"
+        assert expected in str(answer["lines"]), answer
+        assert "tax" not in str(query(mixed, "--explain=entry")), answer
+    body = query(mixed_record("holes", win=True), "--decompile=1020")["lines"]
+    assert not any(word in str(body) for word in ("price", "fee", "tax", "units")), body
+    for kind in ("duplicate", "piece", "missing", "dense", "gpr", "variadic", "stack", "identity"):
+        answer = query(mixed_record(kind, win=True))
+        assert "tax@xmm" not in answer["scope"] and "order" not in str(answer["lines"]), (kind, answer)
     assert "DWARF return f32" in query(linked_call("plain", "f32"))["scope"]
     assert "DWARF return" not in query(linked_call("plain_other", "f32"))["scope"]
     for kind in ("missing", "other", "alias", "conflict", "clone"):
@@ -1463,11 +1491,15 @@ def check(exe, root):
         assert "this->subtotal - rhs.subtotal" in str(answer["lines"]), answer
     # A matched operator is local evidence. A return hint may survive
     # when the complete declaration is unavailable.
-    answer = query(method("op_equal"), "--fields=1020")
-    assert "DWARF bool operator==(Invoice* this, Invoice& rhs)" in answer["scope"], answer
-    assert "this->subtotal" in str(answer["lines"]) and "rhs.subtotal" in str(answer["lines"]), answer
-    answer = query(method("op_assign"))
-    assert "DWARF Invoice& operator=(Invoice* this, Invoice& rhs)" in answer["scope"], answer
+    for win in (False, True):
+        answer = query(method("op_equal", win), "--fields=1020")
+        assert "DWARF bool operator==(Invoice* this, Invoice& rhs)" in answer["scope"], answer
+        assert "this->subtotal" in str(answer["lines"]) and "rhs.subtotal" in str(answer["lines"]), answer
+        answer = query(method("op_assign", win))
+        assert "DWARF Invoice& operator=(Invoice* this, Invoice& rhs)" in answer["scope"], answer
+    for case in ("slot", "identity", "arity", "ptr"):
+        answer = query(method("op_"+case, win=True), "--fields=1020")
+        assert "operator" not in answer["scope"] and "subtotal" not in str(answer["lines"]), (case, answer)
     for case in ("slot", "identity", "arity", "ptr", "result", "space", "ctrl", "other"):
         answer = query(method("op_"+case), "--fields=1020")
         assert "operator" not in answer["scope"] and "subtotal" not in str(answer["lines"]), (case, answer)

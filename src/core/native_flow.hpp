@@ -26,12 +26,14 @@ struct BatchFunction {
     std::optional<FlowRange> range;
     std::uint32_t handler = 0;
 };
+struct FlowListing;
 class FlowSession {
 public:
     FlowSession(const Image &image, GpuMode mode);
     ~FlowSession();
     NativeAnswer assembly(FlowRange range, unsigned limit, unsigned skip);
-    bool has_large_body(FlowRange range,bool prepare=false);
+    // The view remains valid until the next flow query in this session.
+    const FlowListing *body_listing(FlowRange range,bool prepare);
     InstructionPosition position(FlowRange range,std::uint32_t address,std::uint32_t *interior_start=nullptr);
     NativeAnswer calls(FlowRange range,unsigned limit,unsigned skip);
     NativeAnswer body(FlowRange range, NativeMode mode, unsigned limit, unsigned skip, bool overview);

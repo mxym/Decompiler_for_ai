@@ -170,6 +170,48 @@ void discover(const Image &image, std::uint32_t start, std::optional<std::uint32
     }
 }
 
+// A previous flow query already walked every edge and resolved the indirect
+// transfers. Inflate a complete, single-extent listing in address order.
+// Abandon the whole replay if a boundary or transfer disagrees.
+bool replay_listing(const Image &image,std::uint32_t start,std::uint32_t end,
+                    const FlowListing &source,FunctionCode &code) {
+    if (source.ops.empty() || source.ops.size()>4096 || !source.partial.empty() ||
+        source.resume || source.overlapping || source.ops.front().ip!=start ||
+        std::uint64_t(source.ops.back().ip)+source.ops.back().length>end) return false;
+    const auto bytes=image.at(start,true);
+    if (bytes.size()<end-start || !image.contiguous_code(start,end-start)) return false;
+    const auto &decoder=intel_decoder();
+    bool targets=!source.switches.empty() || !source.jumps.empty();
+    auto abandon=[&] {code.ops.clear();return false;};
+    for (const auto &item:source.ops) {
+        auto &op=code.ops.try_emplace(code.ops.end(),item.ip)->second;
+        if (!decoder.read(bytes.subspan(item.ip-start,end-item.ip),op.ins,op.ops) ||
+            op.ins.length!=item.length) return abandon();
+        const auto cat=op.ins.meta.category;
+        const bool direct=op.ins.raw.imm[0].is_relative &&
+            (cat==ZYDIS_CATEGORY_COND_BR || cat==ZYDIS_CATEGORY_UNCOND_BR || cat==ZYDIS_CATEGORY_CALL);
+        if (direct) {
+            const auto target=std::int64_t(item.ip)+item.length+op.ins.raw.imm[0].value.s;
+            if (target>=0 && target<image.pe.image_size) {
+                op.direct=static_cast<std::uint32_t>(target);
+                targets|=target>=start && target<end;
+            }
+        }
+        op.no_return=item.no_return;
+        const auto flow=cat==ZYDIS_CATEGORY_CALL ? Flow::Call :
+            cat==ZYDIS_CATEGORY_COND_BR ? Flow::Conditional :
+            cat==ZYDIS_CATEGORY_UNCOND_BR ? (direct ? Flow::Jump : Flow::IndirectJump) :
+            terminal(op) ? Flow::Stop : Flow::Next;
+        if (flow!=item.flow || item.target!=op.direct.value_or(UINT32_MAX)) return abandon();
+    }
+    code.bound=end;
+    code.has_targets=targets;
+    code.switches=source.switches;
+    code.jumps=source.jumps;
+    code.transfers=source.transfers;
+    return true;
+}
+
 // Resolve each direct transfer once, including calls into decoded code.
 // The map's node addresses stay stable for the lifetime of the function.
 void link_targets(FunctionCode &code) {
@@ -2569,7 +2611,8 @@ std::string projected_call(const Image &image,const FunctionCode &code,const Bod
     if ((call.kind!=Kind::Statement && call.kind!=Kind::ShortAssembly &&
          call.kind!=Kind::CallSetup && call.kind!=Kind::ForwardCall) ||
         !op.direct || op.linked() || op.no_return || op.ins.length!=5 || !op.ins.raw.imm[0].is_relative ||
-        op.ins.meta.branch_type!=ZYDIS_BRANCH_TYPE_NEAR || call.region!=RegionForm::None || call.preview_input ||
+        op.ins.meta.branch_type!=ZYDIS_BRANCH_TYPE_NEAR || call.region!=RegionForm::None ||
+        (call.preview_input && !code.automatic_types) ||
         call.compact_label || call.count>3 || call.indented!=use.indented || use.compact_label ||
         use.compact_count!=1 || (use.kind!=Kind::Statement && use.kind!=Kind::Condition)) return {};
     const auto it=code.ops.find(use.rva);
@@ -3066,7 +3109,7 @@ void forwarded_fields(const Image &image,const Project &types,FunctionCode &pare
 
 NativeAnswer explain_function(const Image &image, std::uint32_t start, std::optional<std::uint32_t> end,
                               NativeMode mode, std::uint32_t limit, std::uint32_t skip, RecentFunction *recent, bool fragment,
-                              bool *large,bool overview) {
+                              bool *large,bool overview,const FlowListing *listing) {
     NativeAnswer error;
     if (image.at(start, true).empty()) {
         error.error = "address has no executable file bytes";
@@ -3082,7 +3125,8 @@ NativeAnswer explain_function(const Image &image, std::uint32_t start, std::opti
     auto &code = recent ? *recent->code : local;
     if (fresh) {
         code.fragment = fragment;
-        discover(image, start, end, recent || mode != NativeMode::FunctionAssembly, code);
+        const bool replayed=listing && end && !fragment && replay_listing(image,start,*end,*listing,code);
+        if (!replayed) discover(image, start, end, recent || mode != NativeMode::FunctionAssembly, code);
         if ((!code.switches.empty() || !code.jumps.empty()) && code.overlap) {
             code.ops.clear();
             code.switches.clear();
@@ -3093,7 +3137,7 @@ NativeAnswer explain_function(const Image &image, std::uint32_t start, std::opti
             code.has_targets = false;
             discover(image, start, end, recent || mode != NativeMode::FunctionAssembly, code, false);
         }
-        if (!code.switches.empty()) {
+        if (!replayed && !code.switches.empty()) {
             for (const auto &[ip,op] : code.ops)
                 if (op.direct) note_switch_entry(code.switches,*op.direct);
             for (const auto &[ip,table] : code.switches)

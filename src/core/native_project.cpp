@@ -92,6 +92,7 @@ std::unique_ptr<Project> Project::automatic(const Image &image,U32 entry,DebugTy
     // Only the foreground body consumes verified mixed inputs and
     // record results. Never export these as call hints.
     const bool registers=local_data && image.is_elf() && image.sysv_abi();
+    const bool win64=local_data && !image.symbols;
     auto info=image.debug->lookup(image,entry,hint,local_data,registers);
     const char *origin="DWARF ";
     // Qualified names are permitted only for a matched local PDB.
@@ -133,7 +134,7 @@ std::unique_ptr<Project> Project::automatic(const Image &image,U32 entry,DebugTy
     auto result_bits=width(info->result.type,op.self_reference,valid);
     const bool fp_result=info->result.type=="f32" || info->result.type=="f64";
     if (info->hidden_result) {
-        if (!(registers || (!image.symbols && local_data)) || (image.project && image.project->typed(entry)) ||
+        if (!(registers || win64) || (image.project && image.project->typed(entry)) ||
             result_bits || !valid(info->result.type) ||
             !info->result_member.empty() || !info->aliases.empty()) return {};
         if (info->result_after_this && (!use_pdb || info->parameters.empty() ||
@@ -166,7 +167,7 @@ std::unique_ptr<Project> Project::automatic(const Image &image,U32 entry,DebugTy
     unsigned xmm=0;
     for (const auto &v:info->parameters) {
         const auto bits=!owner.empty() && item.parameters.empty() ? 64u : width(v.type,true,valid);
-        const bool fp=(registers || (use_pdb && local_data)) && (v.type=="f32" || v.type=="f64");
+        const bool fp=(registers || win64) && (v.type=="f32" || v.type=="f64");
         if (!identifier(v.name) || (!bits && !fp) ||
             std::any_of(item.parameters.begin(),item.parameters.end(),[&](const auto &p){return p.name==v.name;}))
             return {};
@@ -175,7 +176,7 @@ std::unique_ptr<Project> Project::automatic(const Image &image,U32 entry,DebugTy
         if (fp) {
             const auto slot=item.parameters.size()+
                 (info->hidden_result && item.parameters.size()>=unsigned(info->result_after_this));
-            const auto lane=use_pdb ? slot : xmm;
+            const auto lane=win64 ? slot : xmm;
             item.declaration+="@xmm"+std::to_string(lane);
             // Keep a separate physical XMM map only for the floating
             // evaluator. In particular, don't close the Win64 GPR holes.
@@ -193,7 +194,7 @@ std::unique_ptr<Project> Project::automatic(const Image &image,U32 entry,DebugTy
         // The declaration retains source order. Integer operands, field
         // paths and argN expressions are indexed by physical GPR slot.
         if (!info->aliases.empty()) return {};
-        if (!use_pdb) std::erase_if(item.parameters,[](const auto &p){return p.floating();});
+        if (!win64) std::erase_if(item.parameters,[](const auto &p){return p.floating();});
     }
     result->source=origin+item.declaration;
     if (info->hidden_result) {

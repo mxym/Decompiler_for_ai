@@ -937,7 +937,6 @@ void fold_call_sites(const Image &image,FunctionCode &code,FunctionBody &body,U3
                     // cheaper on its own. In a guard it can remove braces.
                     if (count==1 && !row.indented) assigned={};
                 } else if (untyped) {
-                    previews.select(image,assigned,row);
                     // A pending input may extend the snapshot below.
                     // Extra stack or EAX writes must remain explicit.
                     if (debug_targets && row.op->direct && copy==PriorCopy::None &&
@@ -977,6 +976,10 @@ void fold_call_sites(const Image &image,FunctionCode &code,FunctionBody &body,U3
                     }
                 }
                 if (!assigned.empty()) {
+                    // The signature check can trim the leading assignment.
+                    // Keep previews indexed by the final physical writes,
+                    // before any argument reordering in the renderer.
+                    if (!jump && !image.project) previews.select(image,assigned,row);
                     out-=assigned.size();
                     row.rva=rows[out].rva;
                     row.kind=BodyRowKind::CallSetup;
@@ -1034,7 +1037,10 @@ std::string render_call_site(const Image &image,const FunctionCode &code,const B
         }
         if (stack && compact)
             if (const auto eq=input.find(" = ");eq!=input.npos) input.replace(eq,3,"=");
-        if (row.preview_input==i+1)
+        // Do not split projected results or tip an otherwise unnamed
+        // compact view back to assembly just to add a debug preview.
+        if (!expression && row.preview_input==i+1 &&
+            (!compact || !code.automatic_types || !code.operand_names.empty()))
             if (const auto addr=xref::static_address(image,at,op.ins,op.ops[1]))
                 input+=" /* "+image.literal(*addr)+" */";
         auto index=i;

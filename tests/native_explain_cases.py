@@ -221,6 +221,11 @@ def check_explain_cases(exe, directory, program):
         return "\n".join(line["text"] for line in answer["lines"])
 
     forced = dict(zip(samples, session([f"decompile {at:x}" for at in addr.values()]), strict=True))
+    # Warming the flow cache before a rich query must not change labels,
+    # partial coverage or decoded operands, even after cache slot reuse.
+    warm = session([cmd for at in addr.values() for cmd in (f"calls {at:x}", f"decompile {at:x}")])
+    for name, answer in zip(samples, warm[1::2], strict=True):
+        assert answer == forced[name], (name, answer, forced[name])
     text = {name: content(ans) for name, ans in forced.items()}
     assert "eax = mem32[rcx] + 7;" in text["update"]
     # Unary IMUL consumes an implicit accumulator, not a two-operand update.
@@ -535,6 +540,19 @@ def check_explain_cases(exe, directory, program):
             assert "r8d = mem32[rdx+16];\nmem32[rcx+12] = r8d;" in body_text, full
         pages = session([f"{mode} {start:x} 1"] + ["next"]*(len(body_text.splitlines())-1))
         assert "\n".join(map(content,pages))==body_text and not pages[-1]["limited"], pages
+
+    # The recorded extent is large but the reachable instruction count fits
+    # in one window. Reusing a listing must keep full-function semantics.
+    single = bytes.fromhex("85 c9 74 04 89 11 89 02 8b 41 08 c3")
+    ordinary = []
+    for padding in (0, 256*1024):
+        image, (start,) = program([single + b"\xcc"*padding])
+        path.write_bytes(image)
+        commands = [f"explain {start:x}", f"decompile {start:x}", f"fields {start:x}"]
+        direct = session(commands)
+        assert direct == session([f"calls {start:x}", *commands])[1:]
+        ordinary.append(direct)
+    assert ordinary[0] == ordinary[1], ordinary
 
     # A gap in .pdata can leave the entry inferred even when the continuation
     # itself has a runtime entry. Every advertised resume point is usable.
