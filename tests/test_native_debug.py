@@ -642,6 +642,93 @@ def hidden_result(issue=None, win=False):
     return named_function(data, raw, len(body))
 
 
+def lifetime_method(issue=None, win=False, destructor=False, template=None):
+    # A concrete constructor or destructor and its declaration in Order.
+    # The GCC destructor also has a phase parameter on the abstract DIE.
+    abbrev = bytearray()
+
+    def code(i, tag, children, *attrs):
+        abbrev.extend((i, tag, children, *attrs, 0, 0))
+
+    code(1, 0x11, 1)
+    code(2, 0x24, 0, 0x0b, 11, 0x3e, 11)
+    code(3, 0x13, 1, 3, 8, 0x0b, 11)
+    code(4, 0x0d, 0, 3, 8, 0x49, 19, 0x38, 11)
+    code(5, 0x0f, 0, 0x49, 19)
+    code(6, 0x2e, 1, 3, 8, 0x3c, 25, *((0x6e, 8) if destructor else ()))
+    code(7, 5, 0, 0x49, 19, 0x34, 12)
+    code(8, 0x2e, 1, 0x31 if destructor else 0x47, 19, 0x64, 19, 0x11, 1, 0x12, 6, 0x6e, 8)
+    code(9, 5, 0, 3, 8, 0x49, 19, 0x34, 12, 2, 24)
+    code(10, 0x2e, 1, 0x47, 19, 0x64, 19)
+    code(11, 5, 0, 3, 8, 0x49, 19, 0x34, 12)
+    code(12, 5, 0, 0x31, 19, 2, 24)
+    code(13, 0x30, 0, 0x49, 19, 0x1c, 11)
+    code(14, 0x2f, 0, 0x49, 19)
+    code(15, 0x13, 0, 3, 8, 0x0b, 11)
+    code(16, 0x24, 0, 0x0b, 11, 0x3e, 11, 3, 8)
+    abbrev.append(0)
+    info = bytearray(struct.pack("<IHBBIB", 0, 5, 1, 8, 0, 1))
+    integer = len(info)
+    info += b"\x10\x04\x05int\0"
+    line = len(info)
+    info += b"\x0fLine\0\x04"
+    pointer = len(info)
+    info += b"\x05" + u32(pointer + 5)
+    if template == "value":
+        info += b"\x03Order<5>\0\x08\x0d" + u32(integer) + b"\x05"
+        encoding = b"ILi6EE" if issue == "encoding" else b"ILi5EE"
+    elif template == "type":
+        info += b"\x03Order<Line>\0\x08\x0e" + u32(line)
+        encoding = b"I4BillE" if issue == "encoding" else b"I4LineE"
+    else:
+        info += b"\x03Order\0\x08"
+        encoding = b""
+    info += b"\x04due\0" + u32(integer) + b"\x04"
+    method = len(info)
+    info += b"\x06~Order\0" if destructor else b"\x06Order\0"
+    if destructor:
+        info += b"_ZN5OtherD4Ev\0" if issue == "conflict" else b"_ZN5Order" + encoding + b"D4Ev\0"
+    info += b"\x07" + u32(pointer) + b"\x01\x07" + u32(integer) + bytes([destructor, 0, 0])
+    if destructor:
+        abstract = len(info)
+        info += b"\x0a" + u32(method) + u32(abstract + 9)
+        info += b"\x0bthis\0" + u32(pointer) + b"\x01\x0b"
+        info += b"extra\0" if issue == "phase" else b"__in_chrg\0"
+        info += u32(integer) + b"\x01\0"
+        body = bytes.fromhex("8b 41 04 c3" if win else "8b 47 04 c3")
+        raw = b"_ZN5OrderD0Ev\0" if issue == "deleting" else b"_ZN5Order" + encoding + b"D2Ev\0"
+    else:
+        body = bytes.fromhex("89 51 04 48 89 c8 c3" if win else "89 77 04 48 89 f8 c3")
+        raw = b"_ZN5OtherC2Ei\0" if issue == "owner" else b"_ZN5OrderC2Ei\0"
+    info += b"\x08" + u32(abstract if destructor else method)
+    info += u32(len(info)+16+len(raw)) + struct.pack("<QI", 0x140001020 if win else 0x401020, len(body)) + raw
+    first, second = (0x52, 0x51) if win else (0x55, 0x54)
+    if destructor:
+        info += b"\x0c" + u32(abstract + 9)
+    else:
+        info += b"\x09this\0" + u32(pointer) + b"\x01"
+    info += bytes([1, second if issue == "slot" else first])
+    if not destructor:
+        info += b"\x09units\0" + u32(integer) + bytes([0, 1, first if issue == "argument" else second])
+    info += b"\0\0"
+    info[:4] = u32(len(info)-4)
+    if win:
+        data = exported_pe(info, abbrev, body, raw, issue)
+        other = raw.replace(b"2E", b"1E")
+        if issue == "alias":
+            other = other.replace(b"Ei", b"Ej").replace(b"Ev", b"Ei")
+        # Two sorted names with the same entry.
+        struct.pack_into("<I", data, 0x638, 2)
+        struct.pack_into("<I", data, 0x644, 0x205c)
+        struct.pack_into("<IIHH", data, 0x654, 0x2060, 0x2080, 0, 0)
+        data[0x660:0x660+len(other)] = other
+        data[0x680:0x680+len(raw)] = raw
+        return data
+    data = with_elf({".debug_info": info, ".debug_abbrev": abbrev})
+    data[0x220:0x220+len(body)] = body
+    return named_function(data, raw, len(body))
+
+
 def template_method(issue=None, win=False):
     # A direct type or integer argument DIE corroborates the spelling.
     abbrev = bytearray()
@@ -695,11 +782,23 @@ def template_method(issue=None, win=False):
     return named_function(data, raw, 6)
 
 
+def indexed_frame(data, length, rules):
+    # One indexed zR FDE with initial CFA=RSP+8.
+    struct.pack_into("<H", data, 56, 4)
+    struct.pack_into("<QQ", data, 64+2*56+32, 0xa0, 0xa0)
+    struct.pack_into("<IIQQQQQQ", data, 64+3*56, 0x6474e550, 4, 0x320, 0x402020, 0x402020, 20, 20, 4)
+    struct.pack_into("<IiIii", data, 0x320, 0x3b031b01, 28, 1, -0x1000, 0x38)
+    data[0x340:0x358] = bytes.fromhex("14 00 00 00 00 00 00 00 01 7a 52 00 01 78 10 01 1b 0c 07 08 90 01 00 00")
+    struct.pack_into("<IIiiB6sx", data, 0x358, 20, 28, 0x1020-0x2060, length, 0, rules)
+    return data
+
+
 def mixed_record(issue=None, win=False):
     # (double, Order*, float, unsigned) occupies XMM0, RDI, XMM1, RSI.
     # The integer return intentionally reads only the two GPR inputs.
     abbrev = bytearray()
     stacked = win and issue and issue.startswith("stack_")
+    sysv_stack = not win and issue and issue.startswith("sysv_")
 
     def code(i, tag, children, *attrs):
         abbrev.extend((i, tag, children, *attrs, 0, 0))
@@ -710,10 +809,11 @@ def mixed_record(issue=None, win=False):
     code(4, 0x0d, 0, 3, 8, 0x49, 19, 0x38, 11)
     code(5, 0x10 if issue == "reference" else 0x0f, 0, 0x49, 19)
     code(6, 0x2e, 1, 3, 8, 0x49, 19, 0x11, 1, 0x12, 6, *([0x6e, 8] if win else []),
-         *([0x40, 24] if stacked else []))
+         *([0x40, 24] if stacked or sysv_stack else []))
     code(7, 5, 0, 3, 8, 0x49, 19, 2, 24)
     code(8, 0x18, 0)
     code(9, 5, 0, 3, 8, 0x49, 19, 2, 23)
+    code(10, 0x10, 0, 0x49, 19)
     abbrev.append(0)
     leaf = bool(issue and issue.startswith("scalar_"))
     pe = win or issue == "win"
@@ -733,6 +833,10 @@ def mixed_record(issue=None, win=False):
     pointer = len(info)
     info += b"\x05" + u32(record)
     body = bytes.fromhex("f2 0f 58 47 08 c3" if leaf else "8b 47 04 01 f0 c3")
+    if sysv_stack:
+        reference = len(info)
+        info += b"\x0a" + u32(record)
+        body = bytes.fromhex("8b 44 24 08 89 47 04 c3")
     stack_leaf = issue in ("stack_leaf", "stack_width")
     if win:
         body = bytes.fromhex("f2 0f 58 42 08 c3" if leaf else "8b 42 04 44 01 c8 c3")
@@ -745,8 +849,8 @@ def mixed_record(issue=None, win=False):
     info += b"\x06total\0" + u32(wide if leaf or stack_leaf else scalar) + struct.pack("<QI", va, len(body))
     if win:
         info += raw
-    if stacked:
-        info += b"\x01\x57" if issue == "stack_rsp" else b"\x01\x9c"
+    if stacked or sysv_stack:
+        info += b"\x01\x57" if issue in ("stack_rsp", "sysv_rsp") else b"\x01\x9c"
 
     def param(name, ref, expr):
         info.extend(b"\x07" + name + b"\0" + u32(ref) + bytes([len(expr)]) + expr)
@@ -761,6 +865,12 @@ def mixed_record(issue=None, win=False):
     if issue == "stack":
         for i, reg in enumerate((0x51, 0x52, 0x58, 0x59, 0x50)):
             param(f"item{i}".encode(), scalar, bytes([reg]))
+    if sysv_stack:
+        for i, reg in enumerate((0x51, 0x52, 0x58, 0x59)):
+            param(f"item{i}".encode(), scalar, bytes([reg]))
+        param(b"tip", scalar, b"\x91\x00\x93\x04" if issue == "sysv_piece" else b"\x91\x00")
+        param(b"rate", single, b"\x91\x08" if issue == "sysv_lane" else b"\x63")
+        param(b"invoice", reference, b"\x91\x00" if issue == "sysv_duplicate" else b"\x91\x08")
     frames = locations = None
     if stacked:
         if issue.startswith("stack_loc"):
@@ -787,6 +897,10 @@ def mixed_record(issue=None, win=False):
     data = (with_pe if pe else with_elf)({".debug_info": info, ".debug_abbrev": abbrev})
     start = 0x420 if pe else 0x220
     data[start:start+len(body)] = body
+    if sysv_stack:
+        named_function(data, b"total\0", len(body))
+        if issue != "sysv_missing":
+            indexed_frame(data, len(body)+(issue=="sysv_extent"), b"\x0e\x10" if issue == "sysv_cfa" else b"\x41")
     return named_function(data, b"total\0", len(body)) if leaf else data
 
 
@@ -996,14 +1110,9 @@ def stack_record(issue=None, cfi=False, intervals=None, win=False):
     for size in (0x440, 0x540):
         struct.pack_into("<Q", data, size, len(code))
     if cfi:
-        # One indexed zR FDE. After SUB rsp,24 the CFA is rsp+32.
-        struct.pack_into("<H", data, 56, 4)
-        struct.pack_into("<QQ", data, 64+2*56+32, 0xa0, 0xa0)
-        struct.pack_into("<IIQQQQQQ", data, 64+3*56, 0x6474e550, 4, 0x320, 0x402020, 0x402020, 20, 20, 4)
-        struct.pack_into("<IiIii", data, 0x320, 0x3b031b01, 28, 1, -0x1000, 0x38)
-        data[0x340:0x358] = bytes.fromhex("14 00 00 00 00 00 00 00 01 7a 52 00 01 78 10 01 1b 0c 07 08 90 01 00 00")
+        # After SUB rsp,24 the CFA is rsp+32.
         rules = bytes([0x44, 0x0e, 32, 0x4a, 0x0e, 8])
-        struct.pack_into("<IIiiB6sx", data, 0x358, 20, 28, 0x1020-0x2060, len(code), 0, rules)
+        indexed_frame(data, len(code), rules)
     return data
 
 
@@ -1282,6 +1391,32 @@ def check(exe, root):
     for kind in ("indirect", "multiple", "offset", "padding", "virtual", "base", "sret",
                  "no_input", "identity", "ambiguous"):
         assert "DWARF " not in query(pointer_result(kind))["scope"], kind
+    # Lifetime functions preserve the raw RAX copy without returning an
+    # object. Only exact base/complete pairs may share a symbol address.
+    for win in (False, True):
+        for destructor in (False, True):
+            answer = query(lifetime_method(None, win, destructor))
+            signature = ("destructor ~Order(Order* this)" if destructor else
+                         "constructor Order(Order* this, i32 units)")
+            assert "DWARF " + signature in answer["scope"], answer
+            text = str(answer["lines"])
+            assert "this->due" in text and "return " not in text, answer
+            assert destructor or ("this->due=units" in text and "rax=this" in text), answer
+            cases = ("slot",) + (("deleting", "phase", "conflict") if destructor else ("owner", "argument"))
+            for case in cases + (("alias", "extent") if win else ()):
+                answer = query(lifetime_method(case, win, destructor))
+                assert "DWARF" not in answer["scope"] and "this->due" not in str(answer["lines"]), answer
+
+    # An exact symbol pair with an argument that disagrees with the
+    # receiver's own template DIE is still insufficient.
+    for template, value in (("value", "5"), ("type", "Line")):
+        for win in (False, True):
+            answer = query(lifetime_method(None, win, True, template))
+            assert f"destructor ~Order(Order<{value}>* this)" in answer["scope"], answer
+            assert "this->due" in str(answer["lines"]), answer
+            answer = query(lifetime_method("encoding", win, True, template))
+            assert "DWARF" not in answer["scope"] and "this->due" not in str(answer["lines"]), answer
+
     # The literal class specialization belongs to this receiver only.
     answer = query(template_method(win=True))
     assert "Ledger<80>* this" in answer["scope"] and "this->due + units" in str(answer["lines"]), answer
@@ -1378,6 +1513,15 @@ def check(exe, root):
         assert "tax" not in str(query(mixed, "--explain=entry")), answer
     body = query(mixed_record("holes", win=True), "--decompile=1020")["lines"]
     assert not any(word in str(body) for word in ("price", "fee", "tax", "units")), body
+    # Two independent SysV register sequences. The seventh integer is
+    # at CFA+0, even with an XMM argument on either side of that slot.
+    answer = query(mixed_record("sysv_ok"))
+    assert "u32 tip, f32 rate@xmm2, Order& invoice)" in answer["scope"], answer
+    assert "order->price" in str(answer["lines"]) and "=tip" in str(answer["lines"]), answer
+    for kind in ("piece", "duplicate", "lane", "rsp", "missing", "extent", "cfa"):
+        answer = query(mixed_record("sysv_"+kind))
+        assert "xmm2" not in answer["scope"] and "order->price" not in str(answer["lines"]), answer
+
     # Win64's fifth argument at CFA+32 starts 40 bytes above entry RSP.
     for kind in ("int", "float", "loc", "leaf", "width"):
         answer = query(mixed_record("stack_"+kind, win=True))

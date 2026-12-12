@@ -122,13 +122,14 @@ std::unique_ptr<Project> Project::automatic(const Image &image,U32 entry,DebugTy
     const auto op=use_pdb ? PdbTypes::member_operator(name) : DebugTypes::member_operator(name);
     auto owner=use_pdb && local_data ? PdbTypes::template_owner(name) : View{};
     if (info->template_receiver) {
-        if (!(registers || win64) || use_pdb || !valid(name) || info->parameters.empty()) return {};
+        if (!(registers || win64) || use_pdb || (!valid(name) && !info->destructor) || info->parameters.empty())
+            return {};
         const View type=info->parameters.front().type;
         if (!type.ends_with(">*")) return {};
         owner=type.substr(0,type.size()-1);
     }
     if (owner.empty() && !valid(name) &&
-        !(local_data && use_pdb && info->destructor) &&
+        !(local_data && info->destructor) &&
         !(local_data && op.inputs && op.inputs+info->hidden_result==info->parameters.size())) return {};
     if (!owner.empty() && (info->parameters.empty() || info->parameters.front().name!="this" ||
                           info->parameters.front().type!=std::string(owner)+"*")) return {};
@@ -160,7 +161,7 @@ std::unique_ptr<Project> Project::automatic(const Image &image,U32 entry,DebugTy
     item.label=info->result.name;
     item.result={info->result.type,item.label,result_bits};
     if (info->constructor || info->destructor) {
-        if (!local_data || !use_pdb || item.result.type!="void" || info->parameters.empty() ||
+        if (!local_data || item.result.type!="void" || info->parameters.empty() ||
             info->parameters.front().name!="this") return {};
         // Keep the signature bound with zero scalar result bits. A copy of
         // this in RAX is physical evidence, not a source-level return.

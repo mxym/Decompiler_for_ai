@@ -510,6 +510,12 @@ def check_untyped_wrapper(exe, root):
     assert first["lines"][0]["rva"] == 0x1040
     assert [v["rva"] for v in raw["lines"]] == [0x1040, 0x1042, 0x1045]
     assert "post(rbp, entry.ecx);" in text(caller("89 cb "+setup)[1])
+    # A separate store leaves both register writes visible. The caller
+    # still has no signature, so every typed argument needs its own write.
+    _, bound = caller(setup+" 89 07")
+    assert "mem32[rdi] = eax;\npost(rcx, edx);" in text(bound), bound
+    for prefix in ("48 89 e9", "89 da 89 e9"):
+        assert "call(sub_1020);" in text(caller(prefix+" 89 07")[1])
     # The untyped caller can still expose RDX as a secondary result.
     assert "post(rbp, edx = ebx);" in text(caller(setup, "c3")[1])
     for code in ("48 89 d9", "89 da 89 e9", setup+" 45 31 c0"):
@@ -559,6 +565,38 @@ def check_jump_setup(exe, root):
     brief, full = run(exe, path, ["explain 1000", "decompile 1000"])
     assert text(brief) == "jmp add_tax [esi=7,edi=9]", brief
     assert text(full) == "jump_to(add_tax, esi = 7, edi = 9);", full
+
+
+def check_prepared_inputs(exe, root):
+    from test_native_pdb import image, pdb
+
+    path = root/"prepared.dll"
+    symbols = path.with_suffix(".pdb")
+    symbols.write_bytes(pdb())
+
+    def call(setup, tail="", note=""):
+        data = image(symbols)
+        head = bytes.fromhex(setup)
+        direct = b"\xe8"+struct.pack("<i", 0x1020-0x11b0-len(head)-5)
+        body = head+direct+bytes.fromhex(tail)
+        data[0x3b0:0x3bf] = body.ljust(14, b"\x90")+b"\xc3"
+        path.write_bytes(data)
+        return run(exe, path, ["explain 11b0", "decompile 11b0"], note)
+
+    # The store stays between setting the two arguments and calling post.
+    setup = "48 89 d9 89 fa 89 07"
+    brief, full = call("89 d0 "+setup)
+    assert "[rdi]=cents\n+0x1020 -> post(rcx,edx)" in text(brief), brief
+    assert "rcx = rbx;\nedx = edi;\nmem32[rdi] = cents;\npost(rcx, edx);" in text(full)
+    at = text(brief).splitlines().index("+0x1020 -> post(rcx,edx)")
+    page, raw = run(exe, path, [f"explain 11b0 1 {at}", "asm @1 1"])
+    assert page["lines"][0]["rva"] == 0x11b9 and text(raw).startswith("call ")
+    for bad in ("89 d9 89 fa 89 07", "48 89 d9 48 89 fa 89 07",  # wrong widths
+                "48 89 d9 89 fa b1 01 89 07",                    # CL overwritten
+                "48 89 d9 75 02 89 fa 89 07"):                   # second entry
+        assert "call(sub_1020);" in text(call(bad)[1]), bad
+    assert "ebx=call(+0x1020).eax" in text(call(setup, "89 c3")[0])
+    assert "keep amount\ncall(sub_1020);" in text(call(setup, note="11b5 ; keep amount\n")[1])
 
 
 def check_guarded_signature(exe, root):
@@ -1180,6 +1218,24 @@ def check_switch_returns(exe, root):
             assert ("return eax" in text(item)) == covered, item
         assert "return " not in text(raw) and "jmp rax" in text(raw), raw
 
+    # The two cases share an epilogue, the default arm has its own.
+    # Keep the dispatch addresses and every case label after compaction.
+    def framed(default="48 83 c4 20 5b c3",second=0x20,restore="48 83 c4 20 5b c3"):
+        b = body.copy()
+        b[0x20] = 0xb8
+        b[0x28:0x2e] = bytes.fromhex(restore)
+        b[0x35:0x3b] = bytes.fromhex(default)
+        struct.pack_into("<i",b,0x54,second-0x50)
+        path.write_bytes(program([bytes.fromhex("53 48 83 ec 20")+b])[0])
+        return tuple(map(text,run(exe,path,["explain entry 50","decompile entry 50","function-asm entry 50"])))
+    short, full, raw = framed()
+    assert "switch (" in short and "L101d:" in short and "L1025:" in short, short
+    assert "push" not in short and "pop" not in short and "rsp" not in short, short
+    assert all("push" in s and s.count("pop")==2 for s in (full,raw)), (full,raw)
+    for bad,_,_ in (framed(default="48 83 c4 18 5b c3"),framed(second=0x2c),
+                    framed(restore="48 83 c4 20 5e c3")):
+        assert "push" in bad and "pop" in bad, bad
+
     # A visible store selects the statement renderer, not a leaf ternary.
     path.write_bytes(program([bytes.fromhex("89 11 85 d2 74 08 8b 41 04 c1 e0 03 09 d0 c3")])[0])
     spec = "1000 u32 calculate(u32* basis, u32 mask)\n"
@@ -1204,6 +1260,7 @@ if __name__ == "__main__":
         check_pointer_bases(Path(sys.argv[1]).resolve(), Path(tmp))
         check_untyped_wrapper(Path(sys.argv[1]).resolve(), Path(tmp))
         check_jump_setup(Path(sys.argv[1]).resolve(), Path(tmp))
+        check_prepared_inputs(Path(sys.argv[1]).resolve(), Path(tmp))
         check_guarded_signature(Path(sys.argv[1]).resolve(), Path(tmp))
         check_call_setup_extras(Path(sys.argv[1]).resolve(), Path(tmp))
         check_automatic_call_extras(Path(sys.argv[1]).resolve(), Path(tmp))

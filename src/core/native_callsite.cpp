@@ -185,6 +185,11 @@ unsigned setup(const Image &image,const FunctionCode &code,std::span<const BodyR
     return writes&possible ? count : 0;
 }
 
+bool result_copy(const BodyRow &row) {
+    return row.kind==BodyRowKind::Statement && register_copy(*row.op) &&
+           full(row.op->ops[1].reg.value)==ZYDIS_REGISTER_RAX;
+}
+
 // Give conventional arguments first choice. Otherwise a snapshot can
 // include preceding independent assignments or the same stack/EAX write
 // used in a caller without debug data.
@@ -208,10 +213,6 @@ unsigned extra_setup(const Image &image,const FunctionCode &code,std::span<const
     if (site!=code.known_calls.end() && (!count || site->second.count)) return count;
     // Leave a neighbouring call and result test or copy available
     // for the compact expression planner.
-    const auto result_copy=[](const BodyRow &row) {
-        return row.kind==BodyRowKind::Statement && register_copy(*row.op) &&
-               full(row.op->ops[1].reg.value)==ZYDIS_REGISTER_RAX;
-    };
     if (call.op->direct && next && (next->conditional() || result_copy(*next))) return count;
     unsigned leading=0;
     PriorCopy copy=PriorCopy::None;
@@ -563,9 +564,10 @@ void entry_copies(const Image &image,FunctionCode &code,FunctionBody &body,U32 e
     });
 }
 
+using Widths=std::array<unsigned,6>;
 struct Signature {
     std::string name;
-    std::array<unsigned,6> widths{};
+    Widths widths{};
     unsigned count=0,result_bits=0,narrow=0;
     bool linked_cpp=false,unnamed=false;
 };
@@ -754,10 +756,10 @@ struct KnownCalls {
     const bool scalar_result;
     std::map<U32,Signature> cache;
     unsigned checks=64,targets=12,narrow_checks=16;
-    void bind(std::span<const BodyRow> assigned,const BodyRow &call) {
+    void bind(std::span<const BodyRow> assigned,const BodyRow &call,const Widths *prepared=nullptr) {
         if (!call.op->direct || call.op->no_return) return;
         const bool untyped=!code.automatic_types && !image.project;
-        if (untyped && assigned.empty()) return;
+        if (untyped && assigned.empty() && !prepared) return;
         const auto target=*call.op->direct;
         auto known=cache.find(target);
         if (known==cache.end()) {
@@ -769,17 +771,19 @@ struct KnownCalls {
         if (sig.name.empty() || sig.count<assigned.size() || remaining<sig.count) return;
         // Without a caller prototype require a visible assignment to
         // every physical slot. No forwarded or implicit arguments.
-        if (untyped && sig.count!=assigned.size()) return;
+        if (untyped && sig.count!=assigned.size() && !prepared) return;
+        if (prepared && sig.widths!=*prepared) return;
         if (assigned.empty()) {
             if (sig.narrow) return;
-            // No setup can be removed. Only expand a plain CALL when
-            // at least one exact-width caller input survives to its slot.
-            const auto &site=code.known_calls.at(call.rva);
-            const auto *caller=code.automatic_types ? code.automatic_types.get() : image.project.get();
-            bool matched=false;
-            for (unsigned i=0;i<sig.count;++i) if (auto n=site.forwarded[i])
-                matched|=caller->parameter(site.caller,n-1).bits==sig.widths[i];
-            if (!matched) return;
+            if (!prepared) {
+                // A plain CALL may also have a surviving exact-width input.
+                const auto &site=code.known_calls.at(call.rva);
+                const auto *caller=code.automatic_types ? code.automatic_types.get() : image.project.get();
+                bool matched=false;
+                for (unsigned i=0;i<sig.count;++i) if (auto n=site.forwarded[i])
+                    matched|=caller->parameter(site.caller,n-1).bits==sig.widths[i];
+                if (!matched) return;
+            }
             checks-=sig.count;
         }
         const auto args=slots(image).first(sig.count);
@@ -849,17 +853,57 @@ struct KnownCalls {
     }
 };
 
+// A store or an unrelated assignment can separate arguments from their
+// call. Keep all instructions in place. Only report exact register widths
+// written in a short contiguous suffix of ordinary statements.
+Widths prepared_inputs(const Image &image,const BodyRow &call,std::span<const BodyRow> rows) {
+    const auto args=slots(image);
+    Widths widths{};
+    U32 ip=call.rva;
+    unsigned left=6;
+    for (auto it=rows.rbegin();it!=rows.rend() && left;--left,++it) {
+        const auto &row=*it;
+        if (row.kind!=BodyRowKind::Statement || row.region!=RegionForm::None || row.count!=1 ||
+            row.indented!=call.indented || row.rva+row.op->ins.length!=ip) break;
+        const auto &op=*row.op;
+        const auto m=op.ins.mnemonic;
+        if (op.ins.operand_count_visible!=2) break;
+        const auto &dst=op.ops[0];
+        if (!(dst.type==ZYDIS_OPERAND_TYPE_REGISTER && zero(op)) && m!=ZYDIS_MNEMONIC_MOV &&
+            m!=ZYDIS_MNEMONIC_MOVZX && m!=ZYDIS_MNEMONIC_MOVSX &&
+            m!=ZYDIS_MNEMONIC_MOVSXD && m!=ZYDIS_MNEMONIC_LEA) break;
+        if (dst.type==ZYDIS_OPERAND_TYPE_REGISTER) {
+            const auto reg=full(dst.reg.value);
+            if (!bit(reg) || reg==ZYDIS_REGISTER_RSP) break;
+            const auto pos=std::find(args.begin(),args.end(),reg);
+            if (pos!=args.end()) {
+                auto &width=widths[pos-args.begin()];
+                if (width || ip==call.rva || dst.size<32) break;
+                width=dst.size;
+            }
+        } else if (m!=ZYDIS_MNEMONIC_MOV || dst.type!=ZYDIS_OPERAND_TYPE_MEMORY) break;
+        if (op.incoming) break;
+        ip=row.rva;
+    }
+    return widths;
+}
+
 // A local call can re-enter a block with different arguments. Do not
 // use a provisional join or an interior start to name a forwarded value.
-void forward_calls(const Image &image,FunctionCode &code,FunctionBody &body,U32 entry,KnownCalls &known) {
-    if (!code.bound || code.known_calls.empty() || !code.partial.empty() || !code.switches.empty() ||
-        !code.jumps.empty() || code.ops.begin()->first!=entry) return;
+void forward_calls(const Image &image,FunctionCode &code,FunctionBody &body,U32 entry,KnownCalls &known,
+                   bool debug_targets) {
+    const bool observe=debug_targets || (code.automatic_types && !image.project && !code.inferred &&
+                                        (image.sysv_abi() || !image.vectorcall_entry(entry)));
+    if (!code.bound || (!observe && code.known_calls.empty()) || !code.partial.empty() ||
+        !code.switches.empty() || !code.jumps.empty() || code.ops.begin()->first!=entry) return;
     for (const auto &[ip,op]:code.ops) {
         if (op.ins.meta.category==ZYDIS_CATEGORY_CALL &&
             (op.destination || (op.direct && *op.direct>=entry && *op.direct<*code.bound))) return;
     }
-    // Existing setups got first choice of the bounded signature cache.
-    for (auto &row:body.rows) {
+    // Independent lookups must not displace a previously verified site.
+    KnownCalls fresh{image,code,known.scalar_result,{},12,4};
+    for (std::size_t i=0;i<body.rows.size();++i) {
+        auto &row=body.rows[i];
         if (row.region!=RegionForm::None ||
             (row.kind!=BodyRowKind::Statement && row.kind!=BodyRowKind::ShortAssembly)) continue;
         const auto &op=*row.op;
@@ -868,9 +912,18 @@ void forward_calls(const Image &image,FunctionCode &code,FunctionBody &body,U32 
             (image.project && (!image.project->comment(row.rva).empty() || !image.project->label(row.rva).empty())))
             continue;
         const auto site=code.known_calls.find(row.rva);
-        if (site==code.known_calls.end() || site->second.count) continue;
-        known.bind({},row);
-        if (site->second.count) row.kind=BodyRowKind::ForwardCall;
+        if (site!=code.known_calls.end()) {
+            if (site->second.count) continue;
+            known.bind({},row);
+            if (site->second.count) row.kind=BodyRowKind::ForwardCall;
+        } else if (observe && fresh.checks && i>=2 && !op.no_return && !op.linked() &&
+                   op.ins.length==5 && op.ins.raw.imm[0].is_relative) {
+            if (i+1<body.rows.size() && (body.rows[i+1].conditional() || result_copy(body.rows[i+1]))) continue;
+            const auto widths=prepared_inputs(image,row,std::span(body.rows).first(i));
+            if (!widths[0]) continue;
+            fresh.bind({},row,&widths);
+            if (code.known_calls.contains(row.rva)) row.kind=BodyRowKind::ForwardCall;
+        }
     }
 }
 
@@ -1053,7 +1106,7 @@ void fold_call_sites(const Image &image,FunctionCode &code,FunctionBody &body,U3
     }
     rows.resize(out);
     if (last_copy || objects) entry_copies(image,code,body,entry,last_copy,objects,pending);
-    if (!untyped) forward_calls(image,code,body,entry,known);
+    if (!untyped || debug_targets) forward_calls(image,code,body,entry,known,debug_targets);
 }
 
 std::string render_call_site(const Image &image,const FunctionCode &code,const BodyRow &row,

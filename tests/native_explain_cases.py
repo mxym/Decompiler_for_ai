@@ -18,6 +18,9 @@ def check_explain_cases(exe, directory, program):
         "guard_live_flags": "85 c9 74 02 89 11 11 c0 c3",
         "forward_jump": "89 02 01 d0 eb 02 90 90 89 01 c3",
         "back_edge": "89 02 01 d0 eb 02 11 c8 eb fc",
+        "loop_align": "89 11 31 c0 90 0f 1f 00 ff c0 39 d0 72 fa 89 01 c3",
+        "loop_landing": "85 c9 75 02 89 11 90 90 ff c0 39 d0 72 fa 89 01 c3",
+        "loop_long": "89 11 31 c0 " + "90 "*36 + "ff c0 39 d0 72 fa 89 01 c3",
         "shift_by_cl": "89 02 01 d0 d3 e2 11 c8 c3",
         "read_flags": "89 02 01 d0 9c 59 c3",
         "call_flags": "89 02 01 d0 ff d1 c3",
@@ -258,6 +261,14 @@ def check_explain_cases(exe, directory, program):
     assert "test32" not in text["unused_flags"] and "mem32[rcx]" in text["unused_flags"]
     assert "rdx = u32(edx);" in text["zero_extend"]
     assert "2 NOPs, 4 bytes" in text["padding"] and "2 NOPs, 2 bytes" in text["padding"]
+    before, aligned, landing, long_run = session([f"explain {addr[k]:x} 50" for k in
+                                                ("loop_align","loop_align","loop_landing","loop_long")])
+    assert before == aligned and "2 NOPs" in text["loop_align"]
+    assert "NOPs" not in content(aligned) and "while (" in content(aligned), aligned
+    assert "2 NOPs" in content(landing) and "36 NOPs" in content(long_run), (landing,long_run)
+    pos = content(aligned).splitlines().index("do {")
+    loop, anchor = session([f"explain {addr['loop_align']:x} 1 {pos}","asm @1 1"])
+    assert content(loop)=="do {" and anchor["lines"][0]["rva"]==addr["loop_align"]+8, (loop,anchor)
     assert "pause" in text["padding"] and "endbr64" in text["padding"]
     assert f"L{addr['pad_target'] + 3:x}:" in text["pad_target"] and "2 NOPs" in text["pad_target"]
     assert "ud1" in text["invalid_opcode"] and "xor" not in text["invalid_opcode"]

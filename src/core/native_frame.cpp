@@ -328,6 +328,7 @@ std::vector<U32> frame_rows(const Image &image,const FunctionCode &code,Callees 
     std::map<U32,Frame> joins;
     std::vector<U32> hidden;
     std::size_t visited=0;
+    std::size_t dispatch_budget=code.ops.size()*8+256;
     bool exited=false;
     while (!pending.empty()) {
         auto [it,state]=pending.back();
@@ -412,6 +413,26 @@ std::vector<U32> frame_rows(const Image &image,const FunctionCode &code,Callees 
                     if ((state.padding || (slots&vectors)) && (!op.direct || !checks.ordinary(*op.direct))) return {};
                 }
                 if (ins.meta.category==ZYDIS_CATEGORY_COND_BR || ins.meta.category==ZYDIS_CATEGORY_UNCOND_BR) {
+                    if (!op.direct && !code.switches.empty()) {
+                        const auto table=code.switches.find(ip);
+                        if (table!=code.switches.end()) {
+                            // A selector can have many aliases. Visit each
+                            // destination with the frame at the dispatch,
+                            // then check joins against ordinary branches.
+                            const auto &s=table->second;
+                            if (m!=ZYDIS_MNEMONIC_JMP || s.possible() || s.targets.empty()) return {};
+                            bool complete=true;
+                            s.each_transfer([&](U32 target,unsigned) {
+                                if (!complete || !dispatch_budget) { complete=false; return; }
+                                --dispatch_budget;
+                                const auto entry=code.ops.find(target);
+                                if (entry==code.ops.end() || !entry->second.incoming) { complete=false; return; }
+                                pending.emplace_back(entry,state);
+                            });
+                            if (!complete) return {};
+                            break;
+                        }
+                    }
                     if (!op.destination && !state.count && !state.allocation && !state.active &&
                         frame_tail(image,code,ip,op)) {
                         exited=true;
@@ -838,14 +859,14 @@ void bind_stack_inputs(const Image &image,const Project &types,FunctionCode &cod
 // Keep the original body, assembly addresses and labels intact. Only
 // the index used to paginate the compact explanation changes.
 void compact_frame(const Image &image,const FunctionCode &code,FunctionBody &body) {
-    if (code.ops.size()<4 || !code.jumps.empty() || !code.switches.empty()) return;
+    if (code.ops.size()<4 || !code.jumps.empty()) return;
     Callees checks{image,{}};
     unsigned depth=0;
     auto hidden=frame_rows(image,code,checks,depth);
     const bool frame=!hidden.empty();
-    copy_rows(image,code,body,checks,hidden);
+    if (code.switches.empty()) copy_rows(image,code,body,checks,hidden);
     if (hidden.empty()) {
-        if (plain_leaf(image,code,body)) compact_results(image,code,body,{});
+        if (code.switches.empty() && plain_leaf(image,code,body)) compact_results(image,code,body,{});
         return;
     }
     std::sort(hidden.begin(),hidden.end());

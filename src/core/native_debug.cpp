@@ -3,6 +3,7 @@
 #include "native_image.hpp"
 #include "native_unwind.hpp"
 #include <array>
+#include <charconv>
 #include <cstring>
 #include <list>
 #include <map>
@@ -41,6 +42,13 @@ bool identifier(std::string_view name) {
     return std::all_of(name.begin(),name.end(),[](unsigned char c) {
         return c=='_' || (c>='a' && c<='z') || (c>='A' && c<='Z') || (c>='0' && c<='9');
     });
+}
+
+// Both supported CIEs start at CFA=RSP+8. Accept that position only
+// at entry, before any prologue, if no FDE rule overrides it.
+void verify_entry_cfa(Bytes rules,U32 size) {
+    const auto first=std::find_if(rules.begin(),rules.end(),[](auto op){return op!=0;});
+    require(first==rules.end() || (*first>0x40 && *first<0x80 && (*first&63u)<=size));
 }
 
 // MinGW .debug_frame has no sorted lookup table. Build one bounded
@@ -84,12 +92,8 @@ struct PeFrames {
         require(it!=ranges.end() && it->begin==begin && it->end-begin==size);
         return data.subspan(it->offset+24,field<U32>(data,it->offset)-20);
     }
-    // index() validated the CIE's initial CFA=RSP+8. Only the entry
-    // position is used here. Do not reuse it after a prologue.
     void verify_entry(U64 begin,U32 size) {
-        const auto rules=instructions(begin,size);
-        const auto first=std::find_if(rules.begin(),rules.end(),[](auto op){return op!=0;});
-        require(first==rules.end() || (*first>0x40 && *first<0x80 && (*first&63u)<=size));
+        verify_entry_cfa(instructions(begin,size),size);
     }
 };
 
@@ -769,6 +773,33 @@ std::span<const U32> argument_registers(bool sysv) {
     return sysv ? std::span<const U32>(elf) : std::span<const U32>(win);
 }
 
+// Consume only explicit, length-coded scopes. A C1 or D2 within an
+// identifier or parameter spelling is not a constructor/destructor tag.
+std::size_t lifetime_marker(std::string_view raw,std::string_view owner,char kind,
+                            std::string_view specialization={}) {
+    if (!raw.starts_with("_ZN") || raw.size()>256 || owner.empty() ||
+        raw.find_first_not_of("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_")!=raw.npos)
+        return raw.npos;
+    auto tail=raw.substr(3);
+    unsigned depth=0;
+    std::string_view leaf;
+    while (!tail.empty() && tail[0]>='1' && tail[0]<='9') {
+        unsigned length;
+        const auto parsed=std::from_chars(tail.data(),tail.data()+tail.size(),length);
+        if (parsed.ec!=std::errc{} || ++depth>16) return raw.npos;
+        tail.remove_prefix(parsed.ptr-tail.data());
+        if (length>tail.size()) return raw.npos;
+        leaf=tail.substr(0,length);
+        if (!identifier(leaf)) return raw.npos;
+        tail.remove_prefix(length);
+    }
+    if (!tail.starts_with(specialization)) return raw.npos;
+    tail.remove_prefix(specialization.size());
+    if (leaf!=owner || tail.size()<4 || tail[0]!=kind || tail[2]!='E' ||
+        (tail[1]!='1' && tail[1]!='2') || (kind=='D' && tail.substr(3)!="v")) return raw.npos;
+    return raw.size()-tail.size()+1;
+}
+
 struct Builder {
     struct FieldType {
         std::string spelling;
@@ -785,7 +816,10 @@ struct Builder {
     // from a large record or stop traversal of the next record early.
     U32 floating_members=0;
     bool register_inputs=false,win64_inputs=false,packed_float=false;
-    bool checked_win64=false;
+    bool checked_win64=false,sysv_stack=false;
+    std::size_t lifetime=std::string_view::npos;
+    bool generic_lifetime=false;
+    U32 template_parameter=0;
     bool members_full() const { return result.members.size()>=256+floating_members; }
     static bool record_name(std::string_view name) {
         if (!identifier(name)) return false;
@@ -802,11 +836,10 @@ struct Builder {
         require(left!=name.npos && name.ends_with('>') && identifier(name.substr(0,left)) &&
                 !record.declaration && record.size && record.tag!=Union);
         const auto arg=name.substr(left+1,name.size()-left-2);
-        bool found=false;
         unit.children(record,[&](const Die &p) {
             require(++examined<=4096 && p.tag!=GnuTemplate && p.tag!=GnuTemplatePack);
             if (p.tag!=TemplateType && p.tag!=TemplateValue) return;
-            require(!found && !p.invalid && !p.declaration);
+            require(!template_parameter && !p.invalid && !p.declaration);
             const auto &target=unit.get(p.type);
             require(!target.invalid);
             if (p.tag==TemplateType) {
@@ -820,9 +853,24 @@ struct Builder {
                 // Clang can preserve an unsigned int suffix in DW_AT_name.
                 require(arg==literal || (target.encoding==7 && target.size==4 && arg==literal+"U"));
             }
-            found=true;
+            template_parameter=p.offset;
         });
-        require(found);
+        require(template_parameter);
+    }
+    // The ordinary template receiver check above ties the spelling to
+    // one direct argument DIE. A D1/D2 pair additionally needs its exact
+    // encoded argument, with no substitutions or nested names.
+    std::string lifetime_specialization() const {
+        const auto &p=unit.get(template_parameter);
+        const auto &target=unit.get(p.type);
+        const auto name=unit.name(target);
+        if (p.tag==TemplateValue) {
+            require(target.size==4 && ((target.encoding==5 && name=="int" && p.storage<=INT32_MAX) ||
+                                       (target.encoding==7 && name=="unsigned int")));
+            return std::string(target.encoding==5 ? "ILi" : "ILj")+std::to_string(p.storage)+"EE";
+        }
+        require((target.tag==Class || target.tag==Structure) && !target.has_template);
+        return "I"+std::to_string(name.size())+std::string(name)+"E";
     }
     FieldType type(U32 offset,unsigned level=0,bool parameter=false,bool result_type=false) {
         if (!offset) return {};
@@ -989,11 +1037,53 @@ struct Builder {
             return std::string{};
         return std::string(raw);
     }
+    void bind_lifetime(const Die &function,const Record &record) {
+        const auto &source=origin(function);
+        const std::string_view name=result.result.name;
+        result.destructor=name.starts_with('~');
+        result.constructor=!result.destructor;
+        const auto owner=std::string_view(record.name).substr(0,record.name.find('<'));
+        require(!result.template_receiver || (result.destructor && template_parameter));
+        require((register_inputs || win64_inputs) && function.object && source.declaration &&
+                result.result.type=="void" && identifier(owner) &&
+                name.substr(result.destructor ? 1 : 0)==owner);
+        bool declared=false;
+        unit.children(unit.get(record.offset),[&](const Die &d) {
+            require(++examined<=4096);
+            declared|=d.offset==source.offset;
+        });
+        require(declared);
+        std::string_view raw;
+        for (auto *die=&function;;die=&unit.get(die->origin)) {
+            require(!die->type && !die->has_template && (!die->name.form || unit.name(*die)==name));
+            if (die->storage_form) {
+                const auto text=unit.spelling({die->storage_form,die->storage},257);
+                if (raw.empty()) {
+                    // C1/C2 and D1/D2 are concrete variants. Never treat
+                    // a deleting destructor (D0) as an ordinary one.
+                    require(!die->declaration);
+                    lifetime=lifetime_marker(text,owner,result.destructor ? 'D' : 'C',
+                                             result.template_receiver ? lifetime_specialization() : std::string{});
+                    require(lifetime!=text.npos);
+                    raw=text;
+                } else if (raw!=text) {
+                    // GCC's class declaration may carry the abstract C4/D4.
+                    require(die==&source && text.size()==raw.size() && text[lifetime]=='4' &&
+                            raw.substr(0,lifetime)==text.substr(0,lifetime) &&
+                            raw.substr(lifetime+1)==text.substr(lifetime+1));
+                    generic_lifetime=true;
+                }
+            }
+            if (!die->origin) break;
+        }
+        require(!raw.empty());
+        result.linkage=std::string(raw);
+    }
     DebugTypes::ReturnHint result_hint(const Die &function,const Image &image,U32 entry) {
         using Kind=DebugTypes::ReturnHint::Kind;
         const auto &source=origin(function);
         const auto name=unit.spelling(function.name.form ? function.name : source.name,257);
-        if (name.empty() || name.starts_with('~') ||
+        if (result.constructor || name.empty() || name.starts_with('~') ||
             !std::all_of(name.begin(),name.end(),[](unsigned char c){return c>=32 && c<127;}))
             return {};
         // Only a unique symbol at this exact address can corroborate an
@@ -1005,7 +1095,10 @@ struct Builder {
             image.export_label(entry,256)!=(raw ? std::string_view(*raw) : name) ||
             (!image.sysv_abi() && image.vectorcall_entry(entry))) return {};
         U32 ref=function.type ? function.type : source.type;
-        if (!ref) return raw ? DebugTypes::ReturnHint{Kind::Void,0} : DebugTypes::ReturnHint{};
+        if (!ref) {
+            if (!raw || lifetime_marker(*raw,name,'C')!=raw->npos) return {};
+            return {Kind::Void,0};
+        }
         for (unsigned depth=0;depth<24;++depth) {
             const auto &t=unit.get(ref);
             if (t.invalid || t.declaration || t.bit_size || t.bit_offset!=UINT32_MAX) return {};
@@ -1111,7 +1204,10 @@ struct Builder {
         const auto name=unit.name(die.name.form ? die : source);
         const auto op=die.tag==Subprogram && (register_inputs || win64_inputs) ?
             DebugTypes::member_operator(name) : DebugTypes::MemberOperator{};
-        require(identifier(name) || op.inputs || (allow_unnamed && !die.name.form && !source.name.form));
+        const bool destructor=die.tag==Subprogram && (register_inputs || win64_inputs) &&
+                              name.starts_with('~') && identifier(name.substr(1));
+        require(identifier(name) || op.inputs || destructor ||
+                (allow_unnamed && !die.name.form && !source.name.form));
         const auto ref=die.type ? die.type : source.type;
         if (!ref && die.tag==Subprogram) return {"void",std::string(name)};
         if ((register_inputs || win64_inputs) && die.tag==Subprogram) {
@@ -1436,13 +1532,13 @@ struct Builder {
     }
     // Source order and the two physical register sequences differ on
     // SysV. Accept only complete, non-variadic lists with each actual
-    // parameter described in its own expected register at entry.
-    void verify_inputs(const Unit::Function &fn,unsigned xmm,bool sysv) const {
+    // parameter described in its expected register or stack slot at entry.
+    void verify_inputs(const Unit::Function &fn,unsigned xmm,bool sysv) {
         const auto slots=argument_registers(sysv);
         // A hidden result needs at least one explicit integer/address
         // argument in RSI or RDX, in addition to a checked record layout.
         if (sysv) require(xmm<=8 && result.parameters.size()>xmm &&
-                          result.parameters.size()-xmm+result.hidden_result<=slots.size());
+                          (!result.hidden_result || result.parameters.size()-xmm<slots.size()));
         Locations locations{unit,fn};
         unsigned i=0,integer=result.hidden_result,vector=0;
         bool gpr=false;
@@ -1452,23 +1548,25 @@ struct Builder {
             // Win64 has one slot sequence even when successive arguments
             // alternate between GPR and XMM. SysV numbers them separately.
             const auto &type=result.parameters[i].type;
-            const auto slot=i+result.hidden_result;
+            const bool fp=type=="f32" || type=="f64";
+            const auto slot=sysv ? (fp ? vector++ : integer++) : i+result.hidden_result;
             ++i;
-            if (!sysv && slot>=slots.size()) {
-                // Four home slots separate the return address from the
-                // fifth argument at CFA+32. Require the complete slot,
-                // not a piece, a later location, or a computed address.
+            if ((!sysv || !fp) && slot>=slots.size()) {
+                // The seventh SysV integer is at CFA+0, independently
+                // of the (unspilled) XMM sequence. Win64 has four home
+                // slots and places the fifth argument at CFA+32.
                 require(unit.dies[fn.index].cfa_base);
-                if (d.storage_form==FrameRelative) require(d.storage==slot*8u);
+                if (sysv) sysv_stack=true;
+                const auto offset=(sysv ? slot-6 : slot)*8u;
+                if (d.storage_form==FrameRelative) require(d.storage==offset);
                 else {
                     std::vector<StackLocation> live;
                     locations.ranges(d,&live);
-                    require(!live.empty() && live.front().begin==fn.start && live.front().displacement==slot*8u);
+                    require(!live.empty() && live.front().begin==fn.start && live.front().displacement==offset);
                 }
                 return;
             }
-            const bool fp=type=="f32" || type=="f64";
-            const auto expected=fp ? 17+(sysv ? vector++ : slot) : slots[sysv ? integer++ : slot];
+            const auto expected=fp ? 17+slot : slots[slot];
             const auto live=locations.ranges(d,nullptr,true);
             require(!live.empty() && live.front().begin==fn.start && live.front().reg==expected);
             gpr|=!fp;
@@ -1521,9 +1619,12 @@ struct Builder {
                     const auto known=std::find_if(records.begin(),records.end(),[&](const auto &r){
                         return r.bytes && arg.type==r.name+"*";
                     });
-                    require(known!=records.end() && result.result.name!=known->name);
+                    require(known!=records.end());
+                    if (result.result.name==known->name || result.result.name.starts_with('~'))
+                        bind_lifetime(function,*known);
                 }
-                if (win64_inputs && index>=4 && arg.type.ends_with('&') && !arg.name.empty()) {
+                if (((win64_inputs && index>=4) || (register_inputs && index>=6)) &&
+                    arg.type.ends_with('&') && !arg.name.empty()) {
                     stack_reference=true; // verify the full sequence below
                 } else if (object || arg.type.ends_with('&') || arg.name.empty()) {
                     const auto slots=argument_registers(sysv);
@@ -1542,15 +1643,34 @@ struct Builder {
         };
         arguments(function);
         require(!method || !result.parameters.empty());
+        require(!result.result.name.starts_with('~') || result.destructor);
+        if (result.constructor || result.destructor) {
+            const auto suffix=std::string_view(*result.linkage).substr(lifetime+2);
+            require(!unnamed && (result.parameters.size()==1)==(suffix=="v"));
+            require(!result.destructor || result.parameters.size()==1);
+        }
         if (&source!=&function) {
             if (result.parameters.empty()) arguments(source);
             else {
                 const auto &direct=unit.get(function.origin);
+                bool phase=false;
                 auto validate=[&](const Die &owner) {
                     U32 count=0;
+                    bool seen_phase=false;
                     unit.children(owner,[&](const Die &d) {
                         require(d.tag!=Variadic);
                         if (d.tag!=Parameter) return;
+                        if (result.destructor && generic_lifetime && &direct!=&source && count==1) {
+                            // GCC's abstract destructor can additionally
+                            // describe the phase. It is absent from D1/D2.
+                            require(!seen_phase && !d.invalid && d.artificial && type(d.type,0,true).spelling=="i32");
+                            if (&owner==&direct) {
+                                require(unit.name(d)=="__in_chrg");
+                                phase=true;
+                            } else require(phase && (!d.name.form || unit.name(d)=="__in_chrg"));
+                            seen_phase=true;
+                            return;
+                        }
                         require(count<result.parameters.size() && !d.invalid && d.artificial==(method && !count));
                         if (&owner==&direct) require(!origins[count] || origins[count]==d.offset);
                         else require(origins[count]);
@@ -1559,6 +1679,7 @@ struct Builder {
                         ++count;
                     });
                     require(count==result.parameters.size());
+                    require(!phase || seen_phase);
                 };
                 validate(direct);
                 if (&direct!=&source) validate(source);
@@ -1590,7 +1711,8 @@ struct Builder {
                 require(result.parameters.front().type.ends_with('*'));
                 verify_inputs(fn,0,false);
             }
-        } else if (xmm || fp_result || stack_reference || !result.result_member.empty() || op.inputs ||
+        } else if (xmm || fp_result || stack_reference || result.constructor || result.destructor ||
+                   !result.result_member.empty() || op.inputs ||
                    result.hidden_result || result.template_receiver) {
             // MinGW places the result buffer before this, unlike MSVC
             // instance methods. Every source parameter must corroborate
@@ -2099,7 +2221,30 @@ std::optional<DebugTypes::Function> DebugTypes::lookup(const Image &image,std::u
                              range && function->size==range->second-entry;
         try {
             auto result=builder.build(*function,entry,image.sysv_abi());
-            if (builder.checked_win64 || !result.packed_result.empty()) {
+            if (builder.sysv_stack) {
+                require(range && function->size==range->second-entry);
+                verify_entry_cfa(elf_frame(image,entry,range->second),function->size);
+            }
+            if (result.constructor || result.destructor) {
+                require(range && function->size==range->second-entry &&
+                        (image.is_elf() || (builder.checked_win64 && !image.vectorcall_entry(entry))));
+                const auto &raw=*result.linkage;
+                require(image.export_rva(raw)==entry);
+                if (image.export_label(entry,256)!=raw) {
+                    // Two names may describe the same base/complete
+                    // implementation. Require exactly that pair and
+                    // independently resolve both to this function.
+                    auto other=raw;
+                    other[builder.lifetime]=raw[builder.lifetime]=='1' ? '2' : '1';
+                    if (image.is_elf()) {
+                        const auto [a,b]=image.symbols->load(image).alias_pair(entry);
+                        require((a==raw && b==other) || (b==raw && a==other));
+                    } else require(image.export_aliases(entry).size()==2);
+                    require(image.export_rva(other)==entry);
+                }
+                if (builder.checked_win64 && result.parameters.size()>4)
+                    state->sections.frames.verify_entry(function->start,function->size);
+            } else if (builder.checked_win64 || !result.packed_result.empty()) {
                 require(result.linkage && !result.linkage->empty() && image.export_label(entry,256)==*result.linkage &&
                         !image.vectorcall_entry(entry));
                 if (result.parameters.size()+result.hidden_result>4 || !result.result_member.empty())

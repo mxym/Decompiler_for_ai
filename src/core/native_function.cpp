@@ -2051,6 +2051,24 @@ std::optional<BodyRow> branch_select(const Image &image,const FunctionCode &code
                    .indented=first.indented,.op=nullptr,.text=std::move(text)};
 }
 
+// An untargeted run of NOPs before an aligned join is not a loop
+// statement. Check the physical bytes represented by the row, even after
+// a cold arm moved. Keep entry padding, landing sites and partial views.
+bool alignment_before_join(const FunctionCode &code,const BodyRow &row,const BodyRow &next) {
+    if (next.kind!=BodyRowKind::Text || (next.text!="do {" && !next.text.starts_with('L')) ||
+        next.indented!=row.indented || next.rva<=row.rva || next.rva-row.rva>=32 || (next.rva&7) ||
+        row.rva==code.ops.begin()->first) return false;
+    auto it=code.ops.find(row.rva);
+    for (auto ip=row.rva;ip<next.rva;++it) {
+        if (it==code.ops.end() || it->first!=ip) return false;
+        const auto &op=it->second;
+        if (op.ins.mnemonic!=ZYDIS_MNEMONIC_NOP || op.incoming || op.loop_head || op.guard_end ||
+            (op.ins.attributes&special_prefix) || op.ins.length>next.rva-ip) return false;
+        ip+=op.ins.length;
+    }
+    return it!=code.ops.end() && it->first==next.rva && it->second.incoming;
+}
+
 void compact_labels(const Image &image,const FunctionCode &code,FunctionBody &body) {
     if (!code.has_targets || (image.project && image.project->has_comments())) return;
     auto &index=body.compact_rows;
@@ -2065,10 +2083,17 @@ void compact_labels(const Image &image,const FunctionCode &code,FunctionBody &bo
     bool stores=false;
     const bool choices=!image.project && !code.overlap && !code.fragment && code.partial.empty() &&
         code.jumps.empty() && code.switches.empty() && code.transfers.empty();
+    const bool trim_padding=!image.project && !code.overlap && !code.fragment && code.partial.empty();
     std::size_t kept=0;
     for (std::size_t i=0;i<size;++i) {
         const auto id=id_at(i);
         auto &label=body.compact_at(id);
+        if (trim_padding && label.kind==BodyRowKind::Text && i+1<size &&
+            (label.text=="nop" || label.text.starts_with("/* ")) &&
+            alignment_before_join(code,label,body.compact_at(id_at(i+1)))) {
+            ensure_index();
+            continue;
+        }
         if (choices && !label.compact_label && i+1<size &&
             (label.kind==BodyRowKind::Condition ||
              (label.kind==BodyRowKind::Statement && body.compact_at(id_at(i+1)).kind==BodyRowKind::Condition))) {
