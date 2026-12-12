@@ -275,11 +275,12 @@ bool TransferPaths::pointer_table(const Image &image,FilePointers &slots,std::ui
             if (!self && ops[1].type!=ZYDIS_OPERAND_TYPE_IMMEDIATE) return false;
             const auto rhs=self ? UINT64_MAX : ops[1].imm.value.u;
             const bool inclusive=condition==(cf|zf);
-            if (!count && !test && (inclusive || condition==cf) && rhs<=256 &&
+            if (!test && (inclusive || condition==cf) && rhs<=256u-inclusive &&
                 (ops[0].size==64 || (low && ops[0].size==32))) {
-                count=static_cast<unsigned>(rhs)+inclusive;
-                if (!count || count>256 || stride<8) return false;
-                selected=constant(image,ip,ops[0],out);
+                const unsigned bound=static_cast<unsigned>(rhs)+inclusive;
+                if (!bound || stride<8) return false;
+                if (!count) selected=constant(image,ip,ops[0],out);
+                count=count ? std::min(count,bound) : bound;
                 if (selected && *selected>=count) return false;
             } else {
                 if (filters==guards.size() || (low && ops[0].size==64)) return false;
@@ -384,13 +385,17 @@ bool TransferPaths::pointer_table(const Image &image,FilePointers &slots,std::ui
     }
     if (!table || !count || stride<8) return false;
     const auto first=std::int64_t(*table)+field;
-    if (first<0 || first+stride*(count-1)+8>image.pe.image_size) return false;
     const auto begin=static_cast<unsigned>(selected.value_or(0));
     for (unsigned i=begin;i<(selected ? begin+1 : count);++i) {
         if ((i & fixed.mask)!=fixed.bits ||
             std::any_of(guards.begin(),guards.begin()+filters,[&](const auto &g){return !g.accepts(i,stride);}))
             continue;
-        const auto target=slots.get(static_cast<std::uint32_t>(first+stride*i));
+        const auto address=first+stride*i;
+        if (address<0 || address+8>image.pe.image_size) {
+            out.complete=false;
+            continue;
+        }
+        const auto target=slots.get(static_cast<std::uint32_t>(address));
         if (!target) out.complete=false;
         else if (std::find(out.values.begin(),out.values.end(),*target)==out.values.end()) out.values.push_back(*target);
     }
