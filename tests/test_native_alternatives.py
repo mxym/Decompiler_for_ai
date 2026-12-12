@@ -143,6 +143,45 @@ def check_status_reads(exe, root):
     assert "flags = cmp32(ecx, 4);" in text(q), q
 
 
+def check_flag_paths(exe, root):
+    from test_native_callsite import run, text
+
+    path = root/"flag-paths.dll"
+    # A MOV preserves all flags. One layout skips a store, the other
+    # jumps to a physically detached else arm and then rejoins.
+    tests = ("OF", "!OF", "CF", "!CF", "ZF", "!ZF", "CF || ZF", "!(CF || ZF)",
+             "SF", "!SF", "PF", "!PF", "SF != OF", "SF == OF", "ZF || SF != OF", "!ZF && SF == OF")
+    cases = [bytes.fromhex(f"89 d0 {0x70+i:x} " + suffix)
+             for i in range(16) for suffix in ("02 89 01 c3", "06 89 01 89 51 04 c3 89 02 eb f8")]
+    image, ips = program(cases)
+    path.write_bytes(image)
+    replies = run(exe, path, [f"explain {ip:x} 32" for ip in ips])
+    for i in range(16):
+        single, either = map(text, replies[2*i:2*i+2])
+        assert all("inline assembly" not in q["scope"] for q in replies[2*i:2*i+2])
+        guard = f"if ({tests[i ^ 1]})"
+        assert guard+" [rcx]=eax" in single, single
+        assert guard+" {\n [rcx]=eax\n} else {\n [rdx]=eax\n}\n[rcx+4]=edx" in either, either
+
+    # A register-only comparison may cross independent moves. Reject a
+    # partial alias, a memory read, a live AF or a second path into a gap.
+    samples = ("39 d0 89 01 74 05 89 02 89 51 04 c3",
+               "45 85 c0 89 01 44 8d 4a 02 74 02 89 02 c3",
+               "39 d0 b4 01 74 02 89 02 c3", "39 d0 66 89 ca 74 02 89 02 c3",
+               "39 10 89 01 74 02 89 02 c3", "39 d0 89 01 74 02 89 02 9f c3",
+               "72 02 39 d0 89 01 74 02 89 02 c3")
+    image, ips = program(list(map(bytes.fromhex, samples)))
+    path.write_bytes(image)
+    replies = run(exe, path, [f"decompile {ip:x} 32" for ip in ips])
+    first, second = map(text, replies[:2])
+    assert "if (eax != edx) {" in first and "flags =" not in first, first
+    assert "if (r8d != 0) mem32[rdx] = eax;" in second and "test32" not in second, second
+    pages = run(exe, path, [f"decompile {ips[0]:x} 1", "next"])
+    assert [page["lines"][0]["rva"]-ips[0] for page in pages] == [2, 4], pages
+    for item in replies[2:]:
+        assert "flags = cmp32" in text(item) and "ZF" in text(item), item
+
+
 def check_float_pairs(exe, root):
     from test_native_callsite import run, text
 
@@ -342,7 +381,7 @@ def check_shared_closes(exe, root):
         assert "if (ecx" in masked and "jz " not in masked, masked
         assert "if (i32(ecx) >= 0)" in signed, signed
         assert "add ecx, edx" in carry and "adc eax, edx" in carry, carry
-        assert "shl eax, cl" in shift and ("jz " if mode=="explain" else "if (ZF)") in shift, shift
+        assert "shl eax, cl" in shift and "if (!ZF)" in shift and "if (eax)" not in shift, shift
         pages = rows[len(sites):]
         assert "\n".join(r["text"] for r in pages) == nested, pages
         assert [r["rva"]-sites[0] for r in pages] == [0,4,6,10,13,21,24,24,24,27], pages
@@ -356,6 +395,7 @@ if __name__ == "__main__":
         check_detached(Path(sys.argv[1]).resolve(), Path(folder))
         check_detached_exits(Path(sys.argv[1]).resolve(), Path(folder))
         check_status_reads(Path(sys.argv[1]).resolve(), Path(folder))
+        check_flag_paths(Path(sys.argv[1]).resolve(), Path(folder))
         check_float_pairs(Path(sys.argv[1]).resolve(), Path(folder))
         check_compact_label(Path(sys.argv[1]).resolve(), Path(folder))
         check_rotated_loops(Path(sys.argv[1]).resolve(), Path(folder))

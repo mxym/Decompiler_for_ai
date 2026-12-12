@@ -94,6 +94,93 @@ def check_cleanup(path, query):
         assert not query("--xref=1020")["lines"], (offset, value)
 
 
+def check_cleanup_widths(path, query):
+    def recognized(data):
+        path.write_bytes(data)
+        return bool(query("--xref=1020")["lines"])
+
+    # Non-PIE executables use a direct fixed VA for the personality.
+    # In the large code model the LSDA may be wider than the PC.
+    for absolute, width, pc in ((True, 4, 4), (True, 8, 4), (True, 8, 8),
+                                (False, 8, 4), (False, 8, 8)):
+        data = framed()
+        base = 0x400000 if absolute else 0
+        if absolute:
+            struct.pack_into("<H", data, 16, 2)
+            for i in range(4):
+                at = 64+56*i+16
+                va = base+struct.unpack_from("<Q", data, at)[0]
+                struct.pack_into("<QQ", data, at, va, va)
+        struct.pack_into("<QQ", data, 64+2*56+32, 0x90, 0x90)
+        ref = (3 if width == 4 else 0) if absolute else 0x1c
+        cie = bytes.fromhex("01 7a 50 4c 52 00 01 78 10")
+        cie += bytes([width+3, ref if absolute else ref | 0x80])
+        cie += (base+0x1020 if absolute else 0x2088-0x2027).to_bytes(width, "little")
+        cie += bytes([ref, 0x1b if pc == 4 else 0x1c])+bytes.fromhex("0c 07 08 90 01 00 00")
+        data[0x314:0x31c+len(cie)] = struct.pack("<II", 4+len(cie), 0)+cie
+        pos = 0x31c+len(cie)
+        va = 0x2000+pos-0x300
+        struct.pack_into("<i", data, 0x310, va-0x2000)
+        fde = (0x1030-va-8).to_bytes(pc, "little", signed=True)+(5).to_bytes(pc, "little")
+        addr = base+0x2080 if absolute else 0x2080-va-9-2*pc
+        fde += bytes([width])+addr.to_bytes(width, "little")+bytes(3)
+        data[pos:pos+8+len(fde)] = struct.pack("<II", 4+len(fde), pos+4-0x314)+fde
+        data[0x380:0x384] = bytes.fromhex("ff ff 01 00")
+        assert recognized(data), (absolute, width, pc)
+        bad = bytearray(data)
+        bad[pos+8+2*pc] = 1
+        assert not recognized(bad)
+        if absolute:
+            bad = bytearray(data)
+            struct.pack_into("<H", bad, 16, 3)
+            assert not recognized(bad)
+            data[0x327:0x327+width] = (base+0x2080).to_bytes(width, "little")
+        else:
+            struct.pack_into("<q", data, 0x327, (1 << 63)-1)
+        assert not recognized(data)
+
+
+def unindexed():
+    # Only .text, .eh_frame and the section-name table remain.
+    data = framed()
+    struct.pack_into("<Q", data, 40, 0x700)
+    struct.pack_into("<HHHH", data, 56, 3, 64, 6, 5)
+    for i in (3, 4):
+        struct.pack_into("<I", data, 0x700+64*i+4, 0)
+    data[0x660:0x66a] = b".eh_frame\0"
+    struct.pack_into("<Q", data, 0x700+5*64+32, 0x6a)
+    struct.pack_into("<IIQQQQIIQQ", data, 0x780, 0x60, 1, 2, 0x2014, 0x314, 44, 0, 0, 4, 0)
+    return data
+
+
+def check_unindexed(path, query):
+    data = unindexed()
+    path.write_bytes(data)
+    assert query("--xref=1020")["lines"] == [{"rva": 0x1030, "text": "call"}]
+    assert [x["rva"] for x in query("--function-asm=1032")["lines"]] == [0x1030, 0x1035]
+    # Verify the complete chain, the CIE back-reference, executable section
+    # ownership and the section's actual file mapping. A defective header
+    # cannot be ignored even if a readable .eh_frame remains.
+    for at, fmt, value in ((0x33c, "I", 12), (0x32c, "I", 20), (0x328, "I", 0xffffffff),
+                           (0x324, "B", 0), (0x334, "i", 0x20), (0x788, "Q", 3),
+                           (0x798, "Q", 0x318), (0x748, "Q", 2), (0x784, "I", 8)):
+        bad = bytearray(data)
+        struct.pack_into("<"+fmt, bad, at, value)
+        path.write_bytes(bad)
+        assert not query("--xref=1020")["lines"], (hex(at), value)
+    for kind in ("plt", "duplicate", "bad_index"):
+        bad = bytearray(data)
+        if kind == "plt":
+            bad[0x601:0x607] = b".plt\0\0"
+        elif kind == "duplicate":
+            bad[0x7c0:0x800] = bad[0x780:0x7c0]
+        else:
+            struct.pack_into("<H", bad, 56, 4)
+            bad[0x300] ^= 1
+        path.write_bytes(bad)
+        assert not query("--xref=1020")["lines"], kind
+
+
 def linked():
     data = image(0)
     struct.pack_into("<H", data, 56, 4)
@@ -126,6 +213,49 @@ def sectionless(gnu):
     else:
         struct.pack_into("<6I", data, 0x670, 1, 3, 1, 0, 2, 0)
     return data
+
+
+def lazy_plt(ibt):
+    # One unwind range covers both the resolver and the first import.
+    data = sectionless(False)
+    fde = framed()
+    struct.pack_into("<H", data, 56, 6)
+    data[64+5*56:64+6*56] = fde[64+3*56:64+4*56]
+    data[0x300:0x340] = fde[0x300:0x340]
+    struct.pack_into("<i", data, 0x30c, 0x1040-0x2000)
+    struct.pack_into("<ii", data, 0x330, 0x1040-0x2030, 32)
+    struct.pack_into("<QQ", data, 64+4*56+32, 160, 160)
+    struct.pack_into("<QQQQ", data, 0x5d0, 3, 0x30c8, 0, 0)
+    struct.pack_into("<Q", data, 0x4e0, 0x1050 if ibt else 0x1056)
+    resolver = b"\xff\x35" + struct.pack("<i", 0x30d0-0x1046)
+    resolver += (b"\xf2" if ibt else b"")+b"\xff\x25"+struct.pack("<i", 0x30d8-0x104c-int(ibt))
+    data[0x240:0x250] = resolver+(bytes.fromhex("0f 1f 00") if ibt else bytes.fromhex("0f 1f 40 00"))
+    if ibt:
+        data[0x250:0x260] = bytes.fromhex("f3 0f 1e fa 68 00000000 f2 e9 e1ffffff 90")
+    else:
+        jmp = b"\xff\x25" + struct.pack("<i", 0x30e0-0x1056)
+        data[0x250:0x260] = jmp+bytes.fromhex("68 00000000 e9 e0ffffff")
+    return data
+
+
+def check_lazy_plt(path, query):
+    for ibt in (False, True):
+        data = lazy_plt(ibt)
+        path.write_bytes(data)
+        stub = query("--function-asm=1050")["lines"]
+        assert stub[0]["rva"] == 0x1050 and all(0x1050 <= x["rva"] < 0x1060 for x in stub), stub
+        if not ibt:
+            assert "got:add_tax" in stub[0]["text"], stub
+        # Neither the bytes alone nor a relocation alone invalidates an
+        # indexed function. Each link in the lazy binding must agree.
+        for pos in (0x4a8, 0x4e0, 0x242, 0x248+int(ibt), 0x257-int(ibt)*2, 0x25b-int(ibt), 0x5d8):
+            bad = bytearray(data)
+            bad[pos] ^= 1
+            path.write_bytes(bad)
+            assert query("--function-asm=1050")["lines"][0]["rva"] == 0x1040, (ibt, hex(pos))
+        struct.pack_into("<I", data, 0x334, 22)
+        path.write_bytes(data)
+        assert query("--function-asm=1050")["lines"][0]["rva"] == 0x1040
 
 
 def check_origin(exe, root):
@@ -247,6 +377,9 @@ def check(exe, root):
     path.write_bytes(data)
     assert not query("--xref=1020")["lines"]
     check_cleanup(path, query)
+    check_cleanup_widths(path, query)
+    check_unindexed(path, query)
+    check_lazy_plt(path, query)
 
     data = linked()
     path.write_bytes(data)

@@ -12,9 +12,6 @@ using Iter=decltype(FunctionCode::ops)::const_iterator;
 constexpr auto nesting_limit=4u;
 constexpr auto row_limit=8u*default_native_limit;
 
-bool condition(const Row &row) {
-    return row.kind==Kind::Condition || row.kind==Kind::LoadedCondition;
-}
 bool target_label(const Row &row) {
     return row.count && row.kind==Kind::Text && row.text.starts_with('L');
 }
@@ -78,7 +75,7 @@ bool balanced(const std::vector<Row> &rows,std::span<const std::uint8_t> closes,
                 --depth;
             } else if (row.text=="do {") ++depth;
             else if (row.text=="} else {" && !depth) return false;
-        } else if (condition(row)) {
+        } else if (row.conditional()) {
             if (row.region==RegionForm::Latch || row.op->loop_latch) {
                 if (!depth) return false;
                 --depth;
@@ -105,7 +102,7 @@ bool covered_join(const std::vector<Row> &rows,std::size_t first,std::size_t las
     if (covered==owner.destination->incoming) return true;
     for (auto i=first+1;i<last;++i) {
         const auto &row=rows[i];
-        if (condition(row) && (row.op->guard || row.region==RegionForm::If) &&
+        if (row.conditional() && (row.op->guard || row.region==RegionForm::If) &&
             row.op->destination==owner.destination)
             covered+=row.op->branch_edges();
     }
@@ -167,7 +164,7 @@ void structure_regions(const Image &image,const FunctionCode &code,FunctionBody 
     std::vector<Region> candidates;
     for (std::size_t i=0;i<rows.size();++i) {
         const auto &row=rows[i];
-        if (!condition(row) || row.indented) continue;
+        if (!row.conditional() || row.indented) continue;
         const auto &op=*row.op;
         if (op.guard || op.loop_latch || !op.direct || !op.destination ||
             (*op.direct<row.rva && op.destination->incoming!=op.branch_edges())) continue;
@@ -196,7 +193,7 @@ void structure_regions(const Image &image,const FunctionCode &code,FunctionBody 
         if (loop) {
             if (!single_entry(image,code,code.ops.find(marker.rva),after)) continue;
             marker.text="do {";
-            rows[last].region=RegionForm::Latch;
+            rows[last].structure(RegionForm::Latch);
             for (auto i=first+1;i<last;++i) ++rows[i].indented;
             continue;
         }
@@ -208,7 +205,7 @@ void structure_regions(const Image &image,const FunctionCode &code,FunctionBody 
         auto &bridge=rows[last-1];
         if (while_header(code,rows,closes,first,last) && label_at(image,rows,rows[first].rva)==first-1) {
             rows[first-1].count=0;
-            rows[first].region=RegionForm::While;
+            rows[first].structure(RegionForm::While);
             bridge.kind=Kind::Text;
             bridge.op=nullptr;
             bridge.text="}";
@@ -228,7 +225,7 @@ void structure_regions(const Image &image,const FunctionCode &code,FunctionBody 
             if (join<rows.size() && join>last+1 && join-first<=row_limit && balanced(rows,closes,last,join) &&
                 single_entry(image,code,code.ops.find(marker.rva),*bridge.op->direct,op.branch_edges())) close=join;
         }
-        rows[first].region=RegionForm::If;
+        rows[first].structure(RegionForm::If);
         if (close!=last) {
             bridge.kind=Kind::Text;
             bridge.op=nullptr;
@@ -261,7 +258,7 @@ void compact_loops(const Image &image,const FunctionCode &code,FunctionBody &bod
     auto row=[&](std::size_t i) -> const Row & {return body.compact_at(id(i));};
     auto named=[&](U32 ip) {return image.project && !image.project->label(ip).empty();};
     auto branch=[](const Row &r) {
-        return condition(r) && !r.result_bits && r.region==RegionForm::None &&
+        return r.conditional() && !r.result_bits && r.region==RegionForm::None &&
                !r.op->guard && !r.op->loop_latch && r.op->destination;
     };
     std::vector<std::size_t> order;
@@ -300,9 +297,9 @@ void compact_loops(const Image &image,const FunctionCode &code,FunctionBody &bod
                     if (!open) break;
                     if (r.text=="}") --open;
                 }
-            } else if (condition(r) && (r.region==RegionForm::If ||
+            } else if (r.conditional() && (r.region==RegionForm::If ||
                                        (r.op->guard && !r.op->inline_guard))) ++open;
-            if (condition(r) && r.op->direct==test &&
+            if (r.conditional() && r.op->direct==test &&
                 (branch(r) || r.op->guard || r.region==RegionForm::If)) {
                 to_test+=r.op->branch_edges();
                 // An existing outer if ending immediately before the
@@ -327,7 +324,7 @@ void compact_loops(const Image &image,const FunctionCode &code,FunctionBody &bod
         for (;tail<size && tail-check<=6;++tail) {
             const auto &r=row(tail);
             if (id(tail)>=body.rows.size() || r.indented!=depth || r.rva<row(tail-1).rva ||
-                r.kind==Kind::Text || condition(r) || r.result_bits || !r.op || r.op->no_return ||
+                r.kind==Kind::Text || r.conditional() || r.result_bits || !r.op || r.op->no_return ||
                 r.op->ins.meta.category==ZYDIS_CATEGORY_COND_BR ||
                 r.op->ins.meta.category==ZYDIS_CATEGORY_UNCOND_BR ||
                 terminal_instruction(r.op->ins,image.pe.subsystem)) break;
@@ -349,7 +346,7 @@ void compact_loops(const Image &image,const FunctionCode &code,FunctionBody &bod
             order.push_back(body.rows.size()+body.alternatives.size());
             body.alternatives.push_back(std::move(r));
         };
-        if (tail==check+1) head.region=RegionForm::WhileTaken;
+        if (tail==check+1) head.structure(RegionForm::WhileTaken);
         else {
             append({.rva=jump.rva,.kind=Kind::Text,.indented=depth,.op=nullptr,.text="while (true) {"});
             for (auto j=check+1;j<tail;++j) {
@@ -358,19 +355,19 @@ void compact_loops(const Image &image,const FunctionCode &code,FunctionBody &bod
                 append(std::move(r));
             }
             ++head.indented;
-            head.region=RegionForm::BreakUnless;
+            head.structure(RegionForm::BreakUnless);
         }
         append(std::move(head));
         unsigned exits=0;
         for (auto j=i+2;j<check-(flatten!=size);++j) {
             auto r=row(j);
             if (j<=flatten) ++r.indented;
-            if (j==flatten) r.region=RegionForm::ContinueIf;
+            if (j==flatten) r.structure(RegionForm::ContinueIf);
             else if (branch(r)) {
                 if (r.op->direct==after && !named(*r.op->direct)) {
                     exits+=r.op->branch_edges();
-                    r.region=RegionForm::BreakIf;
-                } else if (r.op->direct==test) r.region=RegionForm::ContinueIf;
+                    r.structure(RegionForm::BreakIf);
+                } else if (r.op->direct==test) r.structure(RegionForm::ContinueIf);
             }
             append(std::move(r));
         }

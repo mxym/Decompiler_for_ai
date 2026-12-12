@@ -901,7 +901,50 @@ void pair_float_branches(FunctionCode &code,OpIterator first,OpIterator second) 
     if (pair==FunctionOp::Bypass && a.destination->incoming==1) a.destination->hide_label=true;
 }
 
-void shape_branches(FunctionCode &code) {
+ZydisRegister full_register(ZydisRegister reg) {
+    return ZydisRegisterGetLargestEnclosing(ZYDIS_MACHINE_MODE_LONG_64, reg);
+}
+
+// Schedulers can put independent transfers between CMP/TEST and Jcc.
+// Only sink a pure register comparison. The moves stay in place and no
+// other instruction may read its flags or change either input, even AL/AH.
+void delayed_comparison(const Image &image,FunctionCode &code,OpIterator branch) {
+    auto &test=branch->second;
+    if (!test.destination || code.fragment || code.overlap || !code.partial.empty() ||
+        !code.switches.empty() || !code.jumps.empty()) return;
+    std::array<ZydisRegister,6> changed;
+    auto it=branch;
+    for (unsigned n=0;it!=code.ops.begin();++n) {
+        const auto next=it->first;
+        auto &[ip,op]=*--it;
+        const auto &ins=op.ins;
+        if (ip+ins.length!=next || op.incoming || op.folded || (ins.attributes&special_prefix) ||
+            ins.operand_count_visible!=2) return;
+        const auto &dst=op.ops[0],&src=op.ops[1];
+        const auto m=ins.mnemonic;
+        if (m==ZYDIS_MNEMONIC_TEST || m==ZYDIS_MNEMONIC_CMP) {
+            const auto j=test.ins.mnemonic;
+            if (!n || !ins.cpu_flags || (test.live_flags_after & written_flags(*ins.cpu_flags)) ||
+                dst.type!=ZYDIS_OPERAND_TYPE_REGISTER || src.type==ZYDIS_OPERAND_TYPE_MEMORY ||
+                !integer_operand(dst) || !integer_operand(src) ||
+                !comparison_supported(op,j) || !comparison_supported(op,opposite(j)) ||
+                (image.project && (!image.project->label(ip).empty() || !image.project->comment(ip).empty()))) return;
+            const auto a=full_register(dst.reg.value);
+            const auto b=src.type==ZYDIS_OPERAND_TYPE_REGISTER ? full_register(src.reg.value) : ZYDIS_REGISTER_NONE;
+            for (unsigned i=0;i<n;++i)
+                if (changed[i]==a || (b!=ZYDIS_REGISTER_NONE && changed[i]==b)) return;
+            op.folded=true;
+            test.compare_back=static_cast<std::uint8_t>(n+1);
+            return;
+        }
+        if (n==changed.size() || (m!=ZYDIS_MNEMONIC_MOV && m!=ZYDIS_MNEMONIC_LEA &&
+            m!=ZYDIS_MNEMONIC_MOVZX && m!=ZYDIS_MNEMONIC_MOVSX && m!=ZYDIS_MNEMONIC_MOVSXD) ||
+            !integer_operand(dst) || !integer_operand(src)) return;
+        changed[n]=dst.type==ZYDIS_OPERAND_TYPE_REGISTER ? full_register(dst.reg.value) : ZYDIS_REGISTER_NONE;
+    }
+}
+
+void shape_branches(const Image &image,FunctionCode &code) {
     if (!code.has_targets)
         return;
     for (auto it = code.ops.begin(); it != code.ops.end(); ++it) {
@@ -944,7 +987,11 @@ void shape_branches(FunctionCode &code) {
                     op.tests_result=true;
                 }
             }
-            if (op.comparisons || op.tests_result) {
+            if (!op.comparisons && !op.tests_result && !op.folded)
+                delayed_comparison(image,code,it);
+            if (op.comparisons || op.tests_result || op.compare_back ||
+                (code.partial.empty() && !code.overlap && !code.fragment &&
+                 code.jumps.empty() && code.switches.empty())) {
                 if (const auto count = guarded_span(code, it)) {
                     op.guard = true;
                     if (count == 1 && can_lift(following->second)) {
@@ -1148,10 +1195,6 @@ bool consumes_move(const BodyRow &row, std::uint32_t ip, const FunctionOp &op) {
            (rhs.type == ZYDIS_OPERAND_TYPE_REGISTER &&
             ZydisRegisterGetLargestEnclosing(ZYDIS_MACHINE_MODE_LONG_64, rhs.reg.value) !=
             ZydisRegisterGetLargestEnclosing(ZYDIS_MACHINE_MODE_LONG_64, op.ops[0].reg.value));
-}
-
-ZydisRegister full_register(ZydisRegister reg) {
-    return ZydisRegisterGetLargestEnclosing(ZYDIS_MACHINE_MODE_LONG_64, reg);
 }
 
 bool uses_address(const ZydisDecodedOperand &operand, ZydisRegister reg) {
@@ -1398,8 +1441,10 @@ struct RepeatedCalls {
 
 void index_compact_rows(const Image &image,const FunctionCode &code,FunctionBody &body) {
     RepeatedCalls calls;
+    body.has_short_assembly=false;
     for (std::size_t i = 0; i < body.rows.size();) {
         auto &row=body.rows[i];
+        body.has_short_assembly|=row.kind==BodyRowKind::ShortAssembly && !row.op->names;
         calls.mark(image,code,row);
         if (i + 1 < body.rows.size() && disposable_source(code, row, body.rows[i + 1]))
             row.compact_count = 2;
@@ -1498,7 +1543,7 @@ bool loaded_condition(const Image &image,const FunctionCode &code,const BodyRow 
 FunctionBody plan_body(const Image &image,FunctionCode &code,std::uint32_t entry,
                        std::optional<std::uint32_t> continuation = {}) {
     analyze_flags(image,code);
-    shape_branches(code);
+    shape_branches(image,code);
     FunctionBody body;
     body.rows.reserve(code.ops.size());
     bool new_block = true, meaningful = false, in_guard = false;
@@ -1557,7 +1602,7 @@ FunctionBody plan_body(const Image &image,FunctionCode &code,std::uint32_t entry
             meaningful = true;
         } else if (op.ins.mnemonic==ZYDIS_MNEMONIC_NOP && !(op.ins.attributes & special_prefix)) {
             if (head || gap || in_guard || op.loop_head) literal(ip,"nop");
-        } else if (op.comparisons || op.tests_result || op.loop_latch) {
+        } else if (op.comparisons || op.tests_result || op.loop_latch || op.guard || op.compare_back) {
             // Each comparison is immediately followed by its branch. The
             // first one is the evidence address for the whole condition.
             const auto first = op.pair!=FunctionOp::Single ? std::prev(it,2) :
@@ -1606,7 +1651,6 @@ FunctionBody plan_body(const Image &image,FunctionCode &code,std::uint32_t entry
                     // Keep this spelling when the condition could not be lifted.
                     const bool short_asm = compare || op.ins.meta.category == ZYDIS_CATEGORY_COND_BR ||
                                            (m == ZYDIS_MNEMONIC_CALL && op.direct);
-                    body.has_short_assembly |= short_asm;
                     append(ip, short_asm ? BodyRowKind::ShortAssembly : BodyRowKind::Statement, &op);
                 }
             }
@@ -1677,7 +1721,11 @@ std::string render_condition(const Image &image, const FunctionCode &code, const
     const bool guard=op.guard || row.region==RegionForm::If || row.region==RegionForm::While ||
                      row.region==RegionForm::BreakUnless;
     std::string result = latch ? "} while (" : loop ? "while (" : "if (";
-    if (!op.comparisons) {
+    if (op.compare_back) {
+        result+=predicate(image,std::prev(it,op.compare_back),
+                          guard ? opposite(op.ins.mnemonic) : op.ins.mnemonic,compact);
+        ++it;
+    } else if (!op.comparisons) {
         result+=flag_predicate(image,code,it,guard ? opposite(op.ins.mnemonic) : op.ins.mnemonic,compact);
         ++it;
     } else if (op.pair!=FunctionOp::Single) {
@@ -2453,7 +2501,12 @@ NativeAnswer explain_function(const Image &image, std::uint32_t start, std::opti
             compact_loops(image,code,*body);
             if (!body->alternatives.empty()) {
                 RepeatedCalls calls;
-                for (auto id:body->compact_rows) calls.mark(image,code,body->compact_at(id));
+                body->has_short_assembly=false;
+                for (auto id:body->compact_rows) {
+                    auto &row=body->compact_at(id);
+                    body->has_short_assembly|=row.kind==BodyRowKind::ShortAssembly && !row.op->names;
+                    calls.mark(image,code,row);
+                }
             }
         }
         compact_labels(image,code,*body);

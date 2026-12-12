@@ -653,8 +653,9 @@ def check_explain_cases(exe, directory, program):
     for name in ("still_read", "partial_write", "call", "address_read"):
         assert "eax=[rcx]\n[rdx]=eax" in auto[name], (name, auto[name])
     assert "rax=[rcx]\n[rax]=rax" in auto["store_address"]
-    assert f"eax=[rcx]\nL{addr['store_entry'] + 8:x}: [rdx]=eax" in auto["store_entry"]
-    assert f"L{addr['store_entry'] + 8:x}:\nmem32[rdx] = eax;" in full["store_entry"]
+    # The load is conditional. The store still runs on both paths.
+    assert "if (ZF) eax=[rcx]\n[rdx]=eax" in auto["store_entry"]
+    assert "if (ZF) eax = mem32[rcx];\nmem32[rdx] = eax;" in full["store_entry"]
     assert "ah=[rcx]\n[rdx]=ah" in auto["byte_alias"]
     assert "mem8[rcx]=1\nmem32[rdx]=2\neax=u8([rcx])" in auto["width"]
     assert "[rcx]+=eax\nedx+=[rdx]\nmem32[rcx]+=7" in auto["update_width"]
@@ -671,15 +672,15 @@ def check_explain_cases(exe, directory, program):
     assert f"if (ecx) [image+0x{addr['guard_rip'] + 30:x}]=eax" in auto["guard_rip"]
     target = addr["long_chain"] + 30
     assert f"!ebx) goto L{target:x}\nif (esi && edi) [rcx]=eax\nL{target:x}:" in auto["long_chain"]
-    assert "flags = cmp32(ecx, edx);\nif (SF) goto L" in full["cmp_sign"]
-    assert "flags = test32(ecx, ecx);\nif (!PF) goto L" in full["parity"]
+    assert "flags = cmp32(ecx, edx);\nif (!SF) mem32[rcx] = eax;" in full["cmp_sign"]
+    assert "flags = test32(ecx, ecx);\nif (PF) mem32[rcx] = eax;" in full["parity"]
     assert "if (ecx) {\n rol ecx, 1\n}" in auto["guard_asm"]
     target = addr["or"] + 13
     assert "if (!ecx || !edx) {\n [rcx]=eax\n pop rdi,rsi,rbp,rbx\n ret\n}\nret" in auto["or"]
     assert f"if (ecx == 0 || edx == 0) goto L{target:x};\nret();\nL{target:x}:" in full["or"]
     assert " && " not in auto["cmp_entry"] and f"L{addr['cmp_entry'] + 10:x}:" in auto["cmp_entry"]
-    assert "goto L" in auto["block_entry"] and " {" not in auto["block_entry"]
-    assert auto["flags"].count("jz ") == 2 and "adc eax, eax" in auto["flags"]
+    assert f"if (ZF) {{\n if (!ecx) goto L{addr['block_entry']+15:x}\n [rcx]=eax\n}}\n[rcx+4]=edx" in auto["block_entry"]
+    assert "test ecx, ecx\nif (ecx) {\n cmp dword ptr [rdx], 0\n if (!ZF) [rcx]=eax\n}\nadc eax, eax" in auto["flags"]
     assert "add rax, -8" in auto["numbers"] and "and ecx, 0xfff00000" in auto["numbers"]
     assert "rol eax, 5" in auto["numbers"] and "rol eax, 0x05" in asm["numbers"]
 

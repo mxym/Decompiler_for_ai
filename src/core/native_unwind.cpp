@@ -18,53 +18,74 @@ Bytes rows(Bytes section,U32 offset,U32 count,unsigned stride) {
     return section.subspan(offset,std::size_t(count)*stride);
 }
 
-// GNU and Clang C++ often give a cleanup its own sized FDE. A zPLR CIE
-// names the personality indirectly and supplies the LSDA and PC encodings.
-// Validate both PC-relative references without chasing the pointer or
-// treating exception handlers as normal control-flow edges.
-bool elf_augmentation(const Image &image,Bytes cie,Bytes fde,std::int64_t pc,U32 back) {
-    if (!image.is_elf() || cie.size()<25 || fde.size()<21 ||
-        std::memcmp(cie.data()+8,"\x01zPLR\0\x01\x78\x10\x07\x9b",11) ||
-        cie[23]!=0x1b || cie[24]!=0x1b || fde[16]!=4) return false;
+std::int64_t signed_field(Bytes data,unsigned at,unsigned width) {
+    return width==4 ? field<std::int32_t>(data,at) : field<std::int64_t>(data,at);
+}
+
+std::optional<U32> relative_rva(const Image &image,std::int64_t at,std::int64_t delta) {
+    if (delta < -at || delta>=image.pe.image_size-at) return {};
+    return static_cast<U32>(at+delta);
+}
+
+// GNU and Clang C++ may use different widths for the personality, LSDA
+// and initial PC. Return the PC width only for a known combination.
+// Check the references without chasing a slot or adding exception edges.
+unsigned elf_pc_width(const Image &image,Bytes cie,Bytes fde,std::int64_t pc,U32 back) {
+    if (!image.is_elf() || cie.size()<25 || std::memcmp(cie.data()+8,"\x01zPLR\0\x01\x78\x10",9) ||
+        (cie[17]!=7 && cie[17]!=11) || cie.size()<18u+cie[17]) return 0;
+    const unsigned width=cie[17]-3;
+    const auto personality=cie[18],lsda=cie[19+width],code=cie[20+width];
+    const bool absolute=width==4 ? personality==3 && lsda==3 : personality==0 && lsda==0;
+    if (absolute) {
+        if (field<U16>(image.bytes,16)!=2) return 0; // only fixed ET_EXEC addresses
+    } else if (lsda!=(width==4 ? 0x1b : 0x1c) || personality!=(lsda|0x80)) return 0;
+    const unsigned pc_width=code==0x1b ? 4 : (code==0x1c && width==8 ? 8 : 0);
+    const unsigned data=9+2*pc_width;
+    if (!pc_width || fde.size()<data+width || fde[data-1]!=width) return 0;
     const auto base=pc+4-back;
-    const auto mapped=[&](std::int64_t at,std::int32_t displacement,unsigned width) {
-        const auto target=at+displacement;
-        return displacement && target>=0 && target<image.pe.image_size &&
-               (target+width<=base || target>=pc+std::int64_t(fde.size())) &&
-               image.at(static_cast<U32>(target)).size()>=width;
+    const auto mapped=[&](Bytes record,std::int64_t origin,unsigned at,unsigned bytes,bool executable) {
+        const auto value=width==4 ? field<U32>(record,at) : field<U64>(record,at);
+        if (!value) return false;
+        const auto target=absolute ? image.from_va(value) : relative_rva(image,origin+at,signed_field(record,at,width));
+        return target && (std::int64_t(*target)+bytes<=base || *target>=pc+std::int64_t(fde.size())) &&
+               image.at(*target,executable).size()>=bytes;
     };
-    return mapped(base+19,field<std::int32_t>(cie,19),8) && mapped(pc+17,field<std::int32_t>(fde,17),4);
+    if (!mapped(cie,base,19,absolute ? 1 : 8,absolute) || !mapped(fde,pc,data,4,false)) return 0;
+    return pc_width;
 }
 } // namespace
 
-void add_indexed_frame(const Image &image,NativeSymbols &table,Bytes records,U32 frame,U32 offset,U32 start) {
-    if (offset>records.size() || records.size()-offset<17) return;
+std::optional<std::pair<U32,U32>> frame_range(const Image &image,Bytes records,U32 frame,U32 offset) {
+    if (offset>records.size() || records.size()-offset<17) return {};
     const auto record=records.subspan(offset);
     const auto length=field<U32>(record,0),back=field<U32>(record,4);
-    if (length<13 || length>record.size()-4 || back<21 || back>offset+4) return;
+    if (length<13 || length>record.size()-4 || back<21 || back>offset+4) return {};
     const auto cie=records.subspan(offset+4-back,back-4);
     const auto cie_length=field<U32>(cie,0);
     // DWARF32 CIE v1, factors 1/-8, RIP return address. For zR the
     // FDE has an empty augmentation. zPLR uses an additional LSDA.
-    if (cie_length<13 || cie_length>cie.size()-4 || field<U32>(cie,4)!=0) return;
+    if (cie_length<13 || cie_length>cie.size()-4 || field<U32>(cie,4)!=0) return {};
     const auto pc=std::int64_t(frame)+offset;
-    const auto displacement=std::int64_t(start)-pc-8;
-    const bool simple=!std::memcmp(cie.data()+8,"\x01zR\0\x01\x78\x10\x01",8);
-    U64 size;
-    if (simple && cie[16]==0x10) {
-        if (length<21 || record[24] || field<std::int64_t>(record,8)!=displacement) return;
-        size=field<U64>(record,16);
+    unsigned width;
+    if (!std::memcmp(cie.data()+8,"\x01zR\0\x01\x78\x10\x01",8)) {
+        if (cie[16]==0x1b) width=4;
+        else if (cie[16]==0x10 || (image.is_elf() && cie[16]==0x1c)) width=8;
+        else return {};
+        if (length<5+2*width || record[8+2*width]) return {};
     } else {
-        if (simple) {
-            if (cie[16]!=0x1b || record[16]) return;
-        } else if (!elf_augmentation(image,cie.first(std::size_t(cie_length)+4),
-                                     record.first(std::size_t(length)+4),pc,back)) return;
-        if (field<std::int32_t>(record,8)!=displacement) return;
-        const auto span=field<std::int32_t>(record,12);
-        if (span<=0) return;
-        size=static_cast<U32>(span);
+        width=elf_pc_width(image,cie.first(std::size_t(cie_length)+4),
+                           record.first(std::size_t(length)+4),pc,back);
+        if (!width) return {};
     }
-    if (size && size<=image.at(start,true).size()) table.add_function(start,static_cast<U32>(size),{});
+    const auto start=relative_rva(image,pc+8,signed_field(record,8,width));
+    const auto size=signed_field(record,8+width,width);
+    if (!start || size<=0 || U64(size)>image.at(*start,true).size()) return {};
+    return std::pair{*start,static_cast<U32>(*start+size)};
+}
+
+void add_indexed_frame(const Image &image,NativeSymbols &table,Bytes records,U32 frame,U32 offset,U32 start) {
+    const auto range=frame_range(image,records,frame,offset);
+    if (range && range->first==start) table.add_function(start,range->second-start,{});
 }
 
 // Compact unwind pages can merge functions that share the same stack

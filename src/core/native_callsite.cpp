@@ -449,7 +449,6 @@ void fold_call_sites(const Image &image,FunctionCode &code,FunctionBody &body,U3
     Previews previews;
     auto &rows=body.rows;
     std::size_t out=0;
-    body.has_short_assembly=false;
     for (std::size_t i=0;i<rows.size();++i) {
         auto &row=rows[i];
         if (row.region==RegionForm::None && (row.kind==BodyRowKind::Statement || row.kind==BodyRowKind::ShortAssembly) &&
@@ -470,7 +469,6 @@ void fold_call_sites(const Image &image,FunctionCode &code,FunctionBody &body,U3
                 row.count=static_cast<std::uint8_t>(count);
             }
         }
-        body.has_short_assembly|=row.kind==BodyRowKind::ShortAssembly;
         if (out!=i) rows[out]=std::move(row);
         ++out;
     }

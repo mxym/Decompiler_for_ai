@@ -40,6 +40,7 @@ struct FunctionOp {
     std::uint32_t incoming = 0;
     // Pass-local scratch, first for flag propagation, then call input joins.
     std::uint16_t flow_index = 0;
+    std::uint8_t compare_back = 0;
     enum Pair : std::uint8_t { Single, Either, Bypass };
     std::uint8_t comparisons : 3 = 0;
     std::uint8_t tests_result : 1 = 0;
@@ -163,6 +164,16 @@ struct BodyRow {
     };
     const FunctionOp *op;
     std::string text;
+    bool conditional() const {
+        return kind==BodyRowKind::Condition || kind==BodyRowKind::LoadedCondition ||
+               (kind==BodyRowKind::ShortAssembly && op->ins.meta.category==ZYDIS_CATEGORY_COND_BR);
+    }
+    // ShortAssembly admits only direct Jcc with a known flag predicate.
+    // Keep the compact opcode spelling until a structure needs its test.
+    void structure(RegionForm form) {
+        if (kind==BodyRowKind::ShortAssembly) kind=BodyRowKind::Condition;
+        region=form;
+    }
 };
 struct FunctionBody {
     std::vector<BodyRow> rows;

@@ -88,9 +88,7 @@ struct Arm {
 };
 std::optional<Arm> analyze(const Layout &view,std::size_t test) {
     const auto &head=view.row(test);
-    const bool flags=head.kind==Kind::ShortAssembly && head.op->ins.meta.category==ZYDIS_CATEGORY_COND_BR;
-    if ((!flags && head.kind!=Kind::Condition && head.kind!=Kind::LoadedCondition) ||
-        head.region!=RegionForm::None || head.indented>=4 || head.result_bits) return {};
+    if (!head.conditional() || head.region!=RegionForm::None || head.indented>=4 || head.result_bits) return {};
     const auto &op=*head.op;
     if (op.guard || op.loop_latch || !op.direct || *op.direct==head.rva || !op.destination ||
         op.destination->incoming!=op.branch_edges()) return {};
@@ -171,10 +169,9 @@ void compact_alternatives(const Image &image,const FunctionCode &code,FunctionBo
         }
         const auto &a=*next++;
         auto head=view.row(i);
-        if (head.kind==Kind::ShortAssembly) head.kind=Kind::Condition;
         const auto depth=head.indented;
         const bool two=a.join>i+1;
-        head.region=two ? RegionForm::If : RegionForm::Taken;
+        head.structure(two ? RegionForm::If : RegionForm::Taken);
         append(std::move(head));
         auto indent=[&](std::size_t first,std::size_t after) {
             for (auto j=first;j<after;++j) {

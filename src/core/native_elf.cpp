@@ -129,10 +129,92 @@ void relocation_slots(const Image &image,NativeSymbols &table,const Sections &se
     }
 }
 
-// A stripped executable can retain a PT_GNU_EH_FRAME search table. Accept
-// only the common x86-64 encodings. Check each indexed PC against the FDE
-// and its CIE before using the extent. No exception paths are inferred.
-void frame_ranges(const Image &image,NativeSymbols &table) {
+bool plt_section(std::string_view name) {
+    return name==".plt" || name.starts_with(".plt.") || name==".iplt";
+}
+
+// Some linkers keep .eh_frame without a search index. Accept only one
+// uncompressed, read-only section, and a precise executable section owner.
+// Never use this fallback to bypass contradictory index evidence.
+void unindexed_frames(const Image &image,NativeSymbols &table,const Sections &sections) {
+    if (sections.rows.empty() || std::none_of(table.sections.begin(),table.sections.end(),
+        [](const auto &s) { return s.name==".eh_frame"; })) return;
+    const auto index=field<U16>(image.bytes,62);
+    const auto names=sections.strings(index==0xffff ? field<U32>(sections.row(0),40) : index);
+    Bytes records;
+    U32 frame=0;
+    std::vector<std::pair<U32,U32>> code;
+    for (U32 i=1;i<sections.rows.size()/64;++i) {
+        const auto sh=sections.row(i);
+        const auto name=string_at(names,field<U32>(sh,0));
+        if (name==".eh_frame_hdr") return;
+        const auto type=field<U32>(sh,4);
+        const auto flags=field<U64>(sh,8);
+        if (name==".eh_frame") {
+            const auto rva=allocated(image.pe,sh);
+            if (!records.empty() || !rva || (*rva&3) || flags!=2 || field<U64>(sh,56) ||
+                (type!=1 && type!=0x70000001)) return; // PROGBITS or X86_64_UNWIND
+            frame=*rva;
+            records=slice(image.bytes,field<U64>(sh,24),field<U64>(sh,32));
+        } else if (!name.empty() && !plt_section(name) && type==1 && (flags&0x807)==6) {
+            const auto rva=allocated(image.pe,sh);
+            if (rva) code.emplace_back(*rva,*rva+static_cast<U32>(field<U64>(sh,32)));
+        }
+    }
+    if (records.empty() || (records.size()&3) || code.empty()) return;
+    if (records.size()>(64u<<20)) { table.mark_limited(); return; }
+    std::sort(code.begin(),code.end());
+    for (std::size_t i=0;i<code.size();++i) {
+        if (i && code[i].first<code[i-1].second) return;
+        if (code[i].second>frame && code[i].first<frame+records.size()) return;
+    }
+
+    // Validate the complete DWARF32 record chain before adding any
+    // ranges. A CIE pointer must name the physical start of a prior CIE.
+    std::vector<U32> cies;
+    U32 count=0;
+    for (U32 pos=0;pos<records.size();) {
+        const auto length=field<U32>(records,pos);
+        if (!length) {
+            const auto padding=records.subspan(pos);
+            if (padding.size()>8 || std::any_of(padding.begin(),padding.end(),[](auto b) { return b!=0; })) return;
+            records=records.first(pos);
+            break;
+        }
+        if ((length&3) || length>records.size()-pos-4) return;
+        if (++count>MaxSymbols) { table.mark_limited(); return; }
+        const auto back=field<U32>(records,pos+4);
+        if (!back) {
+            if (cies.size()>=4096) { table.mark_limited(); return; }
+            cies.push_back(pos);
+        } else if (back>pos+4 || !std::binary_search(cies.begin(),cies.end(),pos+4-back)) return;
+        pos+=4+length;
+    }
+    for (U32 pos=0;pos<records.size();pos+=4+field<U32>(records,pos)) {
+        if (!field<U32>(records,pos+4)) continue;
+        const auto range=frame_range(image,records,frame,pos);
+        if (!range) continue;
+        const auto next=std::upper_bound(code.begin(),code.end(),std::pair{range->first,UINT32_MAX});
+        if (next!=code.begin() && range->second<=std::prev(next)->second)
+            table.add_function(range->first,range->second-range->first,{});
+    }
+}
+
+struct FrameIndex {
+    Bytes header,records;
+    U32 base=0,frame=0,count=0;
+    std::int64_t start(U32 i) const {
+        return std::int64_t(base)+field<std::int32_t>(header,12+8*i);
+    }
+    std::optional<U32> offset(U32 i) const {
+        const auto at=std::int64_t(base)+field<std::int32_t>(header,16+8*i)-frame;
+        if (at<0 || U64(at)>=records.size()) return {};
+        return static_cast<U32>(at);
+    }
+};
+
+// Distinguish an absent index (empty header) from a malformed one.
+std::optional<FrameIndex> frame_index(const Image &image,NativeSymbols *table) {
     const auto file=image.bytes;
     const auto ph=slice(file,field<U64>(file,32),U64(field<U16>(file,56))*56);
     Bytes header;
@@ -140,39 +222,52 @@ void frame_ranges(const Image &image,NativeSymbols &table) {
     for (std::size_t pos=0;pos<ph.size();pos+=56) {
         const auto row=ph.subspan(pos,56);
         if (field<U32>(row,0)!=0x6474e550) continue;
-        if (!header.empty()) return;
+        if (!header.empty()) return {};
         header=slice(file,field<U64>(row,8),field<U64>(row,32));
         const auto rva=image.from_va(field<U64>(row,16));
-        if (header.size()<12 || !rva) return;
+        if (header.size()<12 || !rva) return {};
         base=*rva;
         const auto mapped=image.at(base);
-        if (mapped.data()!=header.data() || mapped.size()<header.size()) return;
+        if (mapped.data()!=header.data() || mapped.size()<header.size()) return {};
     }
     // version 1, PC-relative signed 32-bit EH pointer, unsigned count,
     // then pairs of signed 32-bit offsets from the header's address.
-    if (header.empty() || field<U32>(header,0)!=0x3b031b01) return;
+    if (header.empty()) return FrameIndex{};
+    if (field<U32>(header,0)!=0x3b031b01) return {};
     const auto count=field<U32>(header,8);
-    if (count>(header.size()-12)/8) return;
-    if (count>MaxSymbols) { table.mark_limited(); return; }
+    if (count>(header.size()-12)/8) return {};
+    if (count>MaxSymbols) { if (table) table->mark_limited(); return {}; }
     const auto frame=std::int64_t(base)+4+field<std::int32_t>(header,4);
-    if (frame<0 || frame>=image.pe.image_size) return;
-    const auto records=image.at(static_cast<U32>(frame));
+    if (frame<0 || frame>=image.pe.image_size) return {};
+    const auto rva=static_cast<U32>(frame);
+    return FrameIndex{header,image.at(rva),base,rva,count};
+}
+
+struct PltResolver { U32 start=0, through=0; };
+
+void frame_ranges(const Image &image,NativeSymbols &table,const Sections &sections,PltResolver resolver={}) {
+    const auto index=frame_index(image,&table);
+    if (!index) return;
+    if (index->header.empty()) return unindexed_frames(image,table,sections);
     // GNU linkers can emit one FDE for an entire bank of independently
     // callable PLT stubs. Its first stub does not own the others.
     std::vector<std::pair<U32,U32>> stubs;
     for (const auto &s:table.sections)
-        if (s.name==".plt" || s.name.starts_with(".plt.") || s.name==".iplt")
+        if (plt_section(s.name))
             stubs.emplace_back(s.rva,s.rva+s.size);
     std::sort(stubs.begin(),stubs.end());
-    for (U32 i=0;i<count;++i) {
-        const auto row=header.subspan(12+8*i,8);
-        const auto start=std::int64_t(base)+field<std::int32_t>(row,0);
-        const auto fde=std::int64_t(base)+field<std::int32_t>(row,4);
-        if (start<0 || start>=image.pe.image_size || fde<frame || fde>=image.pe.image_size) continue;
+    for (U32 i=0;i<index->count;++i) {
+        const auto start=index->start(i);
+        const auto offset=index->offset(i);
+        if (start<0 || start>=image.pe.image_size || !offset) continue;
         const auto rva=static_cast<U32>(start);
         const auto next=std::upper_bound(stubs.begin(),stubs.end(),std::pair{rva,UINT32_MAX});
         if (next!=stubs.begin() && rva<std::prev(next)->second) continue;
-        add_indexed_frame(image,table,records,static_cast<U32>(frame),static_cast<U32>(fde-frame),rva);
+        if (resolver.through && rva==resolver.start) {
+            const auto range=frame_range(image,index->records,index->frame,*offset);
+            if (range && range->second>=resolver.through) continue;
+        }
+        add_indexed_frame(image,table,index->records,index->frame,*offset,rva);
     }
 }
 
@@ -382,9 +477,45 @@ void terminal_slots(const Image &image,Bytes tags,Bytes strings,Bytes symbols,By
     if (catches!=1) out.begin_catch.reset();
 }
 
+// Without section names the initial lazy GOT slot can still prove that
+// a single FDE covers distinct PLT entries. Check its first JUMP_SLOT,
+// the relocation index pushed by its stub, its direct jump to PLT0 and
+// both PLT0 references to the reserved GOT words. Do not infer a stride.
+PltResolver lazy_resolver(const Image &image,U64 got_va,Bytes jumps,Bytes symbols) {
+    if (!got_va || jumps.empty() || jumps.size()%24 || field<U32>(jumps,8)!=7 || field<U64>(jumps,16)) return {};
+    const auto sym=field<U32>(jumps,12);
+    const auto got=image.from_va(got_va),slot=image.from_va(field<U64>(jumps,0));
+    if (!sym || sym>=symbols.size()/24 || !got || (*got&7) || !slot || !image.at(*got,true).empty()) return {};
+    const auto words=image.at(*got);
+    if (words.size()<32 || *slot!=*got+24) return {};
+    const auto first=image.from_va(field<U64>(words,24));
+    if (!first) return {};
+    const auto code=image.at(*first,true);
+    const bool ibt=code.size()>=15 && !std::memcmp(code.data(),"\xf3\x0f\x1e\xfa\x68",5);
+    const auto length=ibt ? 15u : 10u;
+    if (code.size()<length || field<U32>(code,ibt ? 5 : 1) || code[length-5]!=0xe9) return {};
+    if (ibt) {
+        if (code[9]!=0xf2) return {};
+    } else {
+        if (code[0]!=0x68 || *first<6) return {};
+        const auto jump=image.at(*first-6,true);
+        if (jump.size()<6 || jump[0]!=0xff || jump[1]!=0x25 ||
+            std::int64_t(*first)+field<std::int32_t>(jump,2)!=*slot) return {};
+    }
+    const auto start=std::int64_t(*first)+length+field<std::int32_t>(code,length-4);
+    const auto jmp=ibt ? 7u : 6u;
+    if (start<0 || start+jmp+6>std::int64_t(*first)-(ibt ? 0 : 6)) return {};
+    const auto bytes=image.at(static_cast<U32>(start),true);
+    if (bytes.size()<jmp+6 || bytes[0]!=0xff || bytes[1]!=0x35 || (ibt && bytes[6]!=0xf2) ||
+        bytes[jmp]!=0xff || bytes[jmp+1]!=0x25 || start+6+field<std::int32_t>(bytes,2)!=*got+8 ||
+        start+jmp+6+field<std::int32_t>(bytes,jmp+2)!=*got+16) return {};
+    return {static_cast<U32>(start),*first+length};
+}
+
 // With section headers removed, require a terminated, mapped PT_DYNAMIC
 // and a hash-backed symbol count. Never guess the table end from a gap.
-void dynamic_symbols(const Image &image,NativeSymbols &table,NoReturnImports *exits=nullptr) {
+void dynamic_symbols(const Image &image,NativeSymbols &table,NoReturnImports *exits=nullptr,
+                     PltResolver *resolver=nullptr) {
     const auto file=image.bytes;
     const auto ph=slice(file,field<U64>(file,32),U64(field<U16>(file,56))*56);
     const auto mapped=[&](U64 va) {
@@ -402,7 +533,7 @@ void dynamic_symbols(const Image &image,NativeSymbols &table,NoReturnImports *ex
     }
     if (tags.size()/16>4096) { if (!exits) table.mark_limited(); return; }
     const auto all_tags=tags;
-    enum Tag { PltSize=2, Hash=4, Str=5, Sym=6, Rela=7, RelaSize=8, RelaEntry=9, StrSize=10, SymEntry=11,
+    enum Tag { PltSize=2, PltGot=3, Hash=4, Str=5, Sym=6, Rela=7, RelaSize=8, RelaEntry=9, StrSize=10, SymEntry=11,
                PltType=20, JumpRel=23 };
     std::array<U64,24> values{};
     U64 gnu_hash=0;
@@ -439,14 +570,21 @@ void dynamic_symbols(const Image &image,NativeSymbols &table,NoReturnImports *ex
     U32 budget=MaxSymbols;
     if (values[Rela] && values[RelaEntry]==24)
         read_slots(image,table,slice(mapped(values[Rela]),0,values[RelaSize]),symbols,names,budget);
-    if (values[JumpRel] && values[PltType]==Rela)
-        read_slots(image,table,slice(mapped(values[JumpRel]),0,values[PltSize]),symbols,names,budget);
+    if (values[JumpRel] && values[PltType]==Rela) {
+        const auto jumps=slice(mapped(values[JumpRel]),0,values[PltSize]);
+        if (resolver) *resolver=lazy_resolver(image,values[PltGot],jumps,symbols);
+        read_slots(image,table,jumps,symbols,names,budget);
+    }
 }
 
 void read_symbols(const Image &image,NativeSymbols &table) {
     const Sections sections(image.bytes);
-    frame_ranges(image,table);
-    if (sections.rows.empty()) return dynamic_symbols(image,table);
+    if (sections.rows.empty()) {
+        PltResolver resolver;
+        dynamic_symbols(image,table,nullptr,&resolver);
+        return frame_ranges(image,table,sections,resolver);
+    }
+    frame_ranges(image,table,sections);
     relocation_slots(image,table,sections);
     // Cap work across all tables. An oversized debug table must not force a
     // large allocation or a full-file read just to inspect a single function.
@@ -464,6 +602,25 @@ void read_symbols(const Image &image,NativeSymbols &table) {
     }
 }
 } // namespace
+
+std::optional<std::pair<U32,U32>> indexed_elf_fde(const Image &image,U32 entry) {
+    if (!image.is_elf()) return {};
+    const auto index=frame_index(image,nullptr);
+    if (!index || !index->count) return {};
+    U32 lo=0,hi=index->count;
+    while (lo<hi) {
+        const auto mid=lo+(hi-lo)/2;
+        if (index->start(mid)<entry) lo=mid+1;
+        else hi=mid;
+    }
+    if (lo==index->count || index->start(lo)!=entry ||
+        (lo && index->start(lo-1)>=entry) || (lo+1<index->count && index->start(lo+1)<=entry)) return {};
+    const auto offset=index->offset(lo);
+    if (!offset) return {};
+    const auto range=frame_range(image,index->records,index->frame,*offset);
+    if (!range || range->first!=entry || (lo+1<index->count && range->second>index->start(lo+1))) return {};
+    return std::pair{index->frame,*offset};
+}
 
 void elf_exit_slots(const Image &image,NoReturnImports &out) {
     dynamic_symbols(image,*image.symbols,&out);
