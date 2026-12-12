@@ -66,6 +66,36 @@ def check_sparse_rewrite(binary, path):
             assert [hit["offset"] for hit in hits] == [at]
 
 
+def check_continuous_search(binary, path):
+    # Cross the CPU prefix, worker boundaries, sequential read windows and
+    # the last partial window. The same match can satisfy several patterns.
+    mib = 1 << 20
+    words = ["Receipt", "Receipt-AB", "ABAB", "領収書", "Stock-count", "Deposit", "Catalog", "Invoice"]
+    small = words[:3]
+    with path.open("wb") as out:
+        block = b"." * mib
+        for _ in range(129):
+            out.write(block)
+        out.write(b"Receipt-AB")
+        for boundary, text, encoding in [
+                (mib, "Receipt-AB", "ascii"),
+                (mib + (1 << 18), "ABABABABAB", "ascii"),
+                (3 * mib, "Receipt-AB", "utf-16le"),
+                (5 * mib, "領収書", "utf-8"),
+                (127 * mib, "領収書", "utf-16le")]:
+            out.seek(boundary - 3)
+            out.write(text.encode(encoding))
+    hits = query(binary, path, words, "--gpu=off")
+    expected = [(mib-3, 0), (mib-3, 1), (mib+(1<<18)-3, 2), (mib+(1<<18)+1, 2),
+                (3*mib-3, 0), (3*mib-3, 1), (5*mib-3, 3), (127*mib-3, 3),
+                (129*mib, 0), (129*mib, 1)]
+    assert [(h["offset"], words.index(h["needle"])) for h in hits] == expected, hits
+    assert query(binary, path, small, "--gpu=auto") == [h for h in hits if h["needle"] in small]
+    assert query(binary, path, words, "--gpu=off", "--search-limit=1") == hits[:1]
+    assert query(binary, path, words, "--search-index", "--gpu=off") == hits
+    assert query(binary, path, words, "--gpu=off") == hits
+
+
 def check_periodic_index(binary, tmp, cache):
     path = tmp / "catalog.dat"
     record = b"".join(
@@ -469,6 +499,7 @@ def main():
             def hits(rows):
                 return sorted((r["offset"], r["needle"], r["encoding"], r["context"]) for r in rows)
             assert hits(batch) == hits(individual)
+        check_continuous_search(binary, Path(tmp) / "receipts.dat")
     print("[PASS] batch search filters, sparse boundaries, encoding, context and limits")
 
 

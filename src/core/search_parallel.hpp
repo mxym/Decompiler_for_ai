@@ -4,6 +4,8 @@
 #include <atomic>
 #include <condition_variable>
 #include <mutex>
+#include <semaphore>
+#include <system_error>
 #include <thread>
 #include <type_traits>
 
@@ -12,6 +14,49 @@ inline unsigned search_workers() {
     static const auto count = std::clamp(std::thread::hardware_concurrency(), 1u, 8u);
     return count;
 }
+
+// One outstanding sequential read into the next window. The worker owns the
+// reader until finish() or destruction, including early stops and exceptions.
+template<class Read> class NextRead {
+    std::counting_semaphore<2> requested{0};
+    std::binary_semaphore ready{0};
+    std::uint8_t *dest=nullptr;
+    std::size_t size=0;
+    bool success=false;
+    Read &read;
+    std::jthread reader;
+public:
+    explicit NextRead(Read &input) : read(input) {
+        try {
+            reader=std::jthread([this](std::stop_token stopping) {
+                for (;;) {
+                    requested.acquire();
+                    if (stopping.stop_requested()) return;
+                    try { success=read(dest,size); }
+                    catch (...) { success=false; }
+                    ready.release();
+                }
+            });
+        } catch (const std::system_error &) {}
+        catch (const std::bad_alloc &) {}
+    }
+    ~NextRead() {
+        if (reader.joinable()) {
+            reader.request_stop();
+            requested.release();
+        }
+    }
+    void start(std::uint8_t *where,std::size_t count) {
+        dest=where;
+        size=count;
+        if (reader.joinable()) requested.release();
+        else success=read(dest,size);
+    }
+    bool finish() {
+        if (reader.joinable()) ready.acquire();
+        return success;
+    }
+};
 
 // Claim independent candidate starts. The full byte view includes the tail of
 // a match crossing a claim boundary. Only the foreground emits ordered hits.
@@ -141,7 +186,8 @@ public:
         wait();
         return current.best.load(std::memory_order_relaxed);
     }
-    template<class Visit> void each_index(std::size_t count,const Visit &visit) {
+    template<class Visit, class Foreground>
+    void each_index(std::size_t count,const Visit &visit,Foreground foreground) {
         static_assert(std::is_nothrow_invocable_v<const Visit &,std::size_t>);
         struct Indices {
             std::size_t count;
@@ -153,8 +199,18 @@ public:
             }
         } current{count,visit};
         start(current);
-        current.scan();
+        try {
+            if (foreground()) current.next.store(count,std::memory_order_relaxed);
+            else current.scan();
+        } catch (...) {
+            current.next.store(count,std::memory_order_relaxed);
+            wait();
+            throw;
+        }
         wait();
+    }
+    template<class Visit> void each_index(std::size_t count,const Visit &visit) {
+        each_index(count,visit,[]{return false;});
     }
 };
 } // namespace dfa::search_detail

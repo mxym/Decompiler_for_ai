@@ -427,6 +427,75 @@ struct FileSearch {
 
     static constexpr std::size_t block_size = 256 * 1024;
 
+    template<class Visit>
+    bool visit_many(std::span<const std::uint8_t> bytes,std::size_t begin,std::size_t stop,Visit visit) const {
+        const auto &many=*plan.many;
+        const auto last=std::min(stop,bytes.size()>=plan.prefix ? bytes.size()-plan.prefix+1 : 0);
+        const auto *tails=bytes.data()+std::min(bytes.size(),plan.prefix-2);
+        auto gram_at = [&](std::size_t pos) { return (plan.key(tails[pos]) << 8) | plan.key(tails[pos + 1]); };
+        auto verify = [&](std::size_t pos, unsigned gram) {
+            auto longs=many.list(many.candidates(gram,bytes.data()+pos,bytes.size()-pos,
+                                                [&](auto c){return plan.key(c);}));
+            auto shorts=many.singles ? many.list(many.ranges[gram>>8]) : decltype(longs){};
+            // Preserve input keyword order when several lengths match at the same start.
+            while (!longs.empty() || !shorts.empty()) {
+                auto &take=shorts.empty() || (!longs.empty() && longs.front()<shorts.front()) ? longs : shorts;
+                const auto k=take.front();
+                take=take.subspan(1);
+                const auto &pattern = plan.terms[k].pattern;
+                if (pattern.size() <= bytes.size() - pos &&
+                    pattern.anchor_matches(bytes.data() + pos) && pattern.matches(bytes.data() + pos) &&
+                    visit(k, pos)) return true;
+            }
+            return false;
+        };
+        auto pos = begin;
+#if defined(DFA_SEARCH_TARGET_AVX2)
+        if (plan.filter && pos<last) {
+            while (auto mask = search_detail::avx2_gram_candidates(tails, pos, last, *plan.filter)) {
+                if (std::popcount(mask) >= 8)
+                    break; // Dense candidates favor the scalar shift table for this block.
+                while (mask) {
+                    const auto candidate = pos + std::countr_zero(mask);
+                    const auto gram = gram_at(candidate);
+                    if (!plan.shift[gram] && verify(candidate, gram))
+                        return true;
+                    mask &= mask - 1;
+                }
+                pos += 32;
+            }
+        }
+#endif
+        while (pos < last) {
+            const auto gram = gram_at(pos);
+            if (const auto jump = plan.shift[gram]) {
+                pos += jump;
+            } else {
+                if (verify(pos, gram))
+                    return true;
+                ++pos;
+            }
+        }
+        if (many.singles && stop==bytes.size() && begin<stop && last<stop &&
+            verify(stop-1,plan.key(bytes.back())<<8)) return true;
+        return false;
+    }
+
+    // Probe independently of earlier terms' suppression cursors. A worker
+    // may find an overlapping occurrence. Only the ordered pass commits it.
+    std::size_t first_many(std::span<const std::uint8_t> bytes,std::size_t begin,std::size_t stop) const {
+        auto first=stop;
+        if (!plan.shift.empty()) {
+            visit_many(bytes,begin,stop,[&](auto,auto pos){ first=pos; return true; });
+        } else {
+            for (const auto &term:plan.terms) {
+                if (first==begin) break;
+                first=std::min(first,term.pattern.find(bytes,begin,first));
+            }
+        }
+        return first;
+    }
+
     void cpu_window(std::span<const std::uint8_t> bytes, std::size_t base, std::size_t begin, std::size_t end) {
         while (begin < end) {
             const auto stop = begin + std::min(block_size, end - begin);
@@ -439,58 +508,10 @@ struct FileSearch {
                                               }))
                     return;
             } else if (!plan.shift.empty()) {
-                const auto &many=*plan.many;
-                const auto last=std::min(stop,bytes.size()>=plan.prefix ? bytes.size()-plan.prefix+1 : 0);
-                const auto *tails=bytes.data()+std::min(bytes.size(),plan.prefix-2);
-                auto gram_at = [&](std::size_t pos) { return (plan.key(tails[pos]) << 8) | plan.key(tails[pos + 1]); };
-                auto verify = [&](std::size_t pos, unsigned gram) {
-                    auto longs=many.list(many.candidates(gram,bytes.data()+pos,bytes.size()-pos,
-                                                        [&](auto c){return plan.key(c);}));
-                    auto shorts=many.singles ? many.list(many.ranges[gram>>8]) : decltype(longs){};
-                    // Preserve input keyword order when several lengths match at the same start.
-                    while (!longs.empty() || !shorts.empty()) {
-                        auto &take=shorts.empty() || (!longs.empty() && longs.front()<shorts.front()) ? longs : shorts;
-                        const auto k=take.front();
-                        take=take.subspan(1);
-                        const auto &pattern = plan.terms[k].pattern;
-                        if (base + pos >= next[k] && pattern.size() <= bytes.size() - pos &&
-                            pattern.anchor_matches(bytes.data() + pos) && pattern.matches(bytes.data() + pos)) {
-                            hit(k, bytes, base, pos);
-                            if (stats.limit_reached)
-                                return true;
-                        }
-                    }
-                    return false;
-                };
-                auto pos = begin;
-#if defined(DFA_SEARCH_TARGET_AVX2)
-                if (plan.filter && pos<last) {
-                    while (auto mask = search_detail::avx2_gram_candidates(tails, pos, last, *plan.filter)) {
-                        if (std::popcount(mask) >= 8)
-                            break; // Dense candidates favor the scalar shift table for this block.
-                        while (mask) {
-                            const auto candidate = pos + std::countr_zero(mask);
-                            const auto gram = gram_at(candidate);
-                            if (!plan.shift[gram] && verify(candidate, gram))
-                                return;
-                            mask &= mask - 1;
-                        }
-                        pos += 32;
-                    }
-                }
-#endif
-                while (pos < last) {
-                    const auto gram = gram_at(pos);
-                    if (const auto jump = plan.shift[gram]) {
-                        pos += jump;
-                    } else {
-                        if (verify(pos, gram))
-                            return;
-                        ++pos;
-                    }
-                }
-                if (many.singles && stop==bytes.size() && begin<stop && last<stop &&
-                    verify(stop-1,plan.key(bytes.back())<<8)) return;
+                if (visit_many(bytes,begin,stop,[&](auto k,auto pos) {
+                    if (base+pos>=next[k]) hit(k,bytes,base,pos);
+                    return stats.limit_reached;
+                })) return;
             } else {
                 pending.clear();
                 auto find_next = [&](std::size_t k,std::size_t from) {
@@ -596,6 +617,25 @@ struct FileSearch {
     static constexpr std::size_t cpu_window_size = 1u << 20;
     static constexpr std::size_t gpu_window_size = 4u << 20;
 
+    // The foreground owns the first interval, on either device. Workers
+    // prove empty blocks or locate the earliest possible ordered restart.
+    template<class Foreground>
+    void parallel_many(std::span<const std::uint8_t> bytes,std::size_t base,std::size_t split,
+                       std::size_t end,Foreground foreground) {
+        if (!plan.workers) plan.workers.emplace();
+        std::array<std::size_t,gpu_window_size/block_size> first;
+        const auto blocks=1+(end-split-1)/block_size;
+        auto finish=[&](auto lo){return lo+std::min(block_size,end-lo);};
+        plan.workers->each_index(blocks,[&](std::size_t i) noexcept {
+            const auto lo=split+i*block_size;
+            first[i]=first_many(bytes,lo,finish(lo));
+        },foreground);
+        for (std::size_t i=0;i<blocks && !stats.limit_reached;++i) {
+            const auto stop=finish(split+i*block_size);
+            if (first[i]<stop) cpu_window(bytes,base,first[i],stop);
+        }
+    }
+
     template<class Work>
     bool gpu_dispatch(std::size_t count,Work work) {
         if (options.gpu==GpuMode::Off || plan.gpu_failed) return false;
@@ -655,9 +695,11 @@ struct FileSearch {
             while (begin < end) {
                 const auto length = std::min(gpu_window_size, end - begin);
                 const auto stop = begin + length;
-                // Multiple words already share one upload. For a single word
-                // let the CPU check the remaining starts during the upload.
-                const auto split = plan.terms.size() == 2 ? begin + std::min(length, block_size) : stop;
+                // A single word is cheap to check on the host. For batches
+                // keep most bytes in one upload while workers check the tail.
+                const auto prefix_size=std::min(length,block_size);
+                const auto tail=std::min(length-prefix_size,(search_detail::search_workers()-1)/2*block_size);
+                const auto split=plan.terms.size()==2 ? begin+prefix_size : stop-tail;
                 auto prefix = [&] {
                     const auto extra = std::min(plan.max_size - 1, bytes.size() - split);
                     if (!plan.gpu_patterns->scan(bytes.subspan(begin, split - begin + extra), split - begin, plan.gpu_hits)) {
@@ -673,6 +715,8 @@ struct FileSearch {
                 };
                 if (split == stop) {
                     prefix();
+                } else if (plan.terms.size()!=2) {
+                    parallel_many(bytes,base,split,stop,prefix);
                 } else {
                     if (!plan.workers) plan.workers.emplace();
                     const auto first = plan.workers->first(bytes, base, split, stop,
@@ -686,8 +730,19 @@ struct FileSearch {
             }
             return true;
         })) return;
-        if (begin < end)
-            cpu_window(bytes, base, begin, end);
+        while (begin<end && !stats.limit_reached) {
+            const auto stop=begin+std::min(end-begin,gpu_window_size);
+            if (plan.terms.size()==2 || stop-begin<=block_size || search_detail::search_workers()==1)
+                cpu_window(bytes,base,begin,stop);
+            else {
+                const auto split=begin+block_size;
+                parallel_many(bytes,base,split,stop,[&] {
+                    cpu_window(bytes,base,begin,split);
+                    return stats.limit_reached;
+                });
+            }
+            begin=stop;
+        }
     }
 
     bool run(std::optional<std::size_t> length) {
@@ -751,6 +806,10 @@ struct FileSearch {
                     if (stats.limit_reached) return;
                 }
             } else {
+                plan.workers->each_index(parts.size(),[&](std::size_t j) noexcept {
+                    auto &p=parts[j];
+                    p.lo=first_many(packed.subspan(p.offset,p.size),p.lo,p.hi);
+                });
                 for (const auto &p:parts) {
                     cpu_window(packed.subspan(p.offset,p.size),p.base,p.lo,p.hi);
                     if (stats.limit_reached) return;
@@ -799,6 +858,34 @@ struct FileSearch {
         return true;
     }
 
+    // Keep read-ahead bounded to one tile and carry the real overlap, so a
+    // match at the seam has the same context as a match inside a tile.
+    template<class Read,class Visit>
+    bool pipeline(std::size_t length,std::size_t ahead,Read &read,Visit &visit) {
+        constexpr std::size_t tile=2*cpu_window_size;
+        const auto context=options.context;
+        std::vector<std::uint8_t> front(tile+context+ahead),back(front.size());
+        std::size_t base=0,begin=0,end=cpu_window_size,loaded=end+ahead;
+        if (!read(front.data(),loaded)) return false;
+        search_detail::NextRead job(read);
+        for (;;) {
+            const auto upper=end+std::min(tile,length-end);
+            const auto next_base=end-context;
+            const auto kept=loaded-next_base;
+            const auto total=upper+std::min(ahead,length-upper);
+            if (loaded<total) job.start(back.data()+kept,total-loaded);
+            visit(std::span<const std::uint8_t>(front.data(),loaded-base),base,begin-base,end-base);
+            if (stats.limit_reached || end==length) return true;
+            std::memcpy(back.data(),front.data()+(next_base-base),kept);
+            if (loaded<total && !job.finish()) return false;
+            front.swap(back);
+            base=next_base;
+            begin=end;
+            end=upper;
+            loaded=total;
+        }
+    }
+
     // Keep just the suffix needed to verify a cross-window match and print
     // both sides of its context. No overlap is read from disk twice.
     template<class Visit>
@@ -811,9 +898,9 @@ struct FileSearch {
                     return false;
                 std::size_t kept = 0;
                 while (begin < last) {
-                    // Once the first window has selected a device, feed full GPU tiles.
+                    // Feed full tiles once a queue or a worker group is active.
                     // Reuse the same input buffer and its cross-window suffix.
-                    const auto step = plan.gpu_patterns ? gpu_window_size : cpu_window_size;
+                    const auto step = plan.gpu_patterns || plan.workers ? gpu_window_size : cpu_window_size;
                     const auto end = begin + std::min(step, last - begin);
                     const auto wanted = end - base + std::min(ahead, length - end);
                     if (buffer.size() < wanted)
@@ -933,6 +1020,11 @@ struct FileSearch {
             }
         }
 #endif
+        // Only continuous scans can overlap the next read without seeking.
+        // Sparse spans, saved filters and direct I/O retain their own readers.
+        if (!resume && !ranges && length>=search_detail::ParallelSearch::window_size &&
+            ahead<=cpu_window_size && options.context<=block_size)
+            return pipeline(length,ahead,read,visit);
         return buffered(seek,read,resume,ranges);
     }
 };
