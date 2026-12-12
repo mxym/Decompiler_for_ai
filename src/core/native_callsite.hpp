@@ -11,5 +11,5 @@ void fold_call_sites(const Image &image,FunctionCode &code,FunctionBody &body,st
 using RenderStatement=std::string(*)(const Image &,std::uint32_t,const FunctionOp &,bool,bool);
 using RenderUpdate=std::string(*)(const Image &,const FunctionCode &,const BodyRow &,bool);
 std::string render_call_site(const Image &image,const FunctionCode &code,const BodyRow &row,
-                             bool compact,RenderStatement statement,RenderUpdate update);
+                             bool compact,RenderStatement statement,RenderUpdate update,bool expression=false);
 } // namespace dfa::native

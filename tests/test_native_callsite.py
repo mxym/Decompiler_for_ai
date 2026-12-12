@@ -45,6 +45,33 @@ def check(exe, root):
         a, b = run(exe, path, ["decompile 1010 40", "explain 1010 40"], note)
         return text(a), text(b)
 
+    # The projection names the physical register read after a direct
+    # call, even when its signature and other possible results are unknown.
+    for test, reg in (("84 c0", "al"), ("66 85 c0", "ax"), ("85 c0", "eax"), ("48 85 c0", "rax")):
+        tail = test+" 74 05 b8 01000000 31 d2"
+        full, brief = pe(end=tail, note="")
+        line = "if (call(+0x1000,edx=7,ecx=9)."+reg+") eax=1"
+        assert line in brief and brief.count("call(") == 1, brief
+        assert "call(sub_1000, edx = 7, ecx = 9);" in full and ")."+reg not in full, full
+        at = brief.splitlines().index(line)
+        page, raw, again = run(exe, path, [f"explain 1010 1 {at}", "asm @1 5", "explain 1010 40"])
+        assert page["lines"][0]["rva"] == 0x1014 and text(page) == line and text(again) == brief
+        assert [v["text"].split()[0] for v in raw["lines"]][:4] == ["mov", "mov", "call", "test"]
+    # Cold lookup of the second call, then alternating full and brief views.
+    full, brief = pe("", end="48 89 c3 e8 dfffffff 89 c1 31 d2", note="")
+    assert brief.splitlines()[:2] == ["rbx=call(+0x1000).rax", "ecx=call(+0x1000).eax"], brief
+    page, raw, wide, again = run(exe, path, [
+        "explain 1010 1 1", "asm @1 2", "decompile 1010 40", "explain 1010 40"])
+    assert text(page) == brief.splitlines()[1] and text(wide) == full and text(again) == brief
+    assert [v["rva"] for v in raw["lines"]] == [0x101c, 0x1021]
+    tail = "74 05 b8 01000000 31 d2"
+    for test in ("84 e4", "39 d0"):  # high byte or another register
+        assert "call +0x1000\nif (" in pe("", end=test+" "+tail, note="")[1]
+    test = "85 c0 "+tail
+    assert "call rbx\nif (eax)" in pe("", end=test, note="", direct="ff d3")[1]
+    assert "call +0x1000\nif (eax)" in pe("85 c0 74 05", end=test, note="")[1]
+    assert "call +0x1000\nif (eax) eax=1 // tax" in pe("", end=test, note="1019 ; tax\n")[1]
+
     # A direct call needs no adjacent assignments when both declarations
     # and the unchanged physical inputs agree. Keep the call as its own row.
     caller = signature+"1010 u32 total(u32 price, u32 qty)\n"

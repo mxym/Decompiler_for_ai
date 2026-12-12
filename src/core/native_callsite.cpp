@@ -891,11 +891,11 @@ void fold_call_sites(const Image &image,FunctionCode &code,FunctionBody &body,U3
 }
 
 std::string render_call_site(const Image &image,const FunctionCode &code,const BodyRow &row,
-                             bool compact,RenderStatement statement,RenderUpdate update) {
+                             bool compact,RenderStatement statement,RenderUpdate update,bool expression) {
     const auto leading=row.kind==BodyRowKind::CallSetup ? row.entry_inputs>>update_shift : 0u;
     const auto extra=leading ? leading-1 : 0;
     auto begin=std::next(code.ops.find(row.rva),extra);
-    const auto setup_count=row.kind==BodyRowKind::ForwardCall ? 0u : row.count-extra;
+    const auto setup_count=row.kind==BodyRowKind::CallSetup ? row.count-extra : 0u;
     const auto ip=std::next(begin,setup_count)->first;
     auto known=code.known_calls.find(ip);
     if (known!=code.known_calls.end() && !known->second.count) known=code.known_calls.end();
@@ -989,6 +989,10 @@ std::string render_call_site(const Image &image,const FunctionCode &code,const B
         }
         text+="("+joined+(compact ? ")" : ");");
         if (site.show_target && !compact) text+=" /* +0x"+hex_rva(*row.op->direct)+" */";
+    } else if (expression && compact && row.op->direct) {
+        text="call("+image.compact_callee(*row.op->direct,row.repeated_call);
+        if (!joined.empty()) text+=","+joined;
+        text+=")";
     } else {
         text=statement(image,ip,*row.op,compact,row.repeated_call);
         if (compact) text+=" ["+joined+"]";

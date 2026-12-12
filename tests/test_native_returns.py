@@ -191,6 +191,35 @@ def check_restored_results(exe, root):
     assert "result?" not in marked["scope"] and text(marked).count("// restore")==1, marked
 
 
+def check_vector_temporaries(exe, root):
+    path = root/"buffers.dll"
+    clear = "66 0f ef c0 "
+    write = "0f 11 01 "
+    code = (
+        clear+write,
+        "0f 10 02 89 51 18 "+write,
+        clear+write+"0f 11 41 10 ",
+        clear,                              # could itself be a result
+        clear+"f2 0f 11 01 ",               # a scalar store only
+        clear+"85 d2 74 03 "+write,         # store not on every path
+        clear+write+"f2 0f 58 c1 ",         # independent floating arithmetic
+        clear+"66 0f 38 10 ca "+write,      # PBLENDVB reads XMM0
+        clear+"0f 11 09 ",                  # store of XMM1
+        "f2 0f 10 02 "+write,               # scalar load
+        clear+write+"66 0f ef c0 ",         # second definition not stored
+    )
+    data, sites=program([bytes.fromhex(s+"8b 41 20 c3") for s in code])
+    path.write_bytes(data)
+    answers=run(exe,path,[f"decompile {ip:x} 36" for ip in sites])
+    for r in answers[:3]:
+        assert "EAX result?" in r["scope"] and "return " in text(r), r
+        assert "mem128[rcx] = xmm0;" in text(r), r
+    for r in answers[3:]:
+        assert "result?" not in r["scope"] and "return " not in text(r), r
+    declared,=run(exe,path,["decompile 1000"],"1000 void clear(u64 p)\n")
+    assert "result?" not in declared["scope"] and "return " not in text(declared), declared
+
+
 def check_common_exits(exe, root):
     path = root/"selection.dll"
     store = "89 11 "
@@ -229,4 +258,5 @@ if __name__ == "__main__":
         check(Path(sys.argv[1]).resolve(), Path(tmp))
         check_restored_results(Path(sys.argv[1]).resolve(), Path(tmp))
         check_common_exits(Path(sys.argv[1]).resolve(), Path(tmp))
+        check_vector_temporaries(Path(sys.argv[1]).resolve(), Path(tmp))
     print("[PASS] typed terminal results and preserved return addresses")

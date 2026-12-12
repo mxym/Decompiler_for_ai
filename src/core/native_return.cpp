@@ -1,6 +1,7 @@
 #include "native_function.hpp"
 #include "native_callsite.hpp"
 #include "native_decode.hpp"
+#include "native_xmm.hpp"
 #include <algorithm>
 
 namespace dfa::native {
@@ -427,6 +428,61 @@ unsigned local_candidate(const Image &image,const FunctionCode &code,const Funct
     return value ? bits : 0;
 }
 
+// A complete XMM0 copy or zero followed by a full-width store is
+// evidence for temporary storage. It does not by itself disqualify an
+// independently established scalar result. Never delete the vector
+// assignments, or infer a type from that result. A scalar use, missing
+// store, branch, or another entry before the store defeats the proof.
+struct VectorSpills {
+    bool pending=false,stored=false,other_read=false;
+    std::uint64_t next=0;
+    bool observe(const Image &image,U32 ip,const FunctionOp &op) {
+        const auto &ins=op.ins;
+        const auto m=ins.mnemonic;
+        const auto kind=ins.meta.category;
+        if (pending) {
+            if (next!=ip || op.incoming || op.no_return || terminal_instruction(ins,image.pe.subsystem) ||
+                kind==ZYDIS_CATEGORY_CALL || kind==ZYDIS_CATEGORY_COND_BR || kind==ZYDIS_CATEGORY_UNCOND_BR ||
+                ins.mnemonic==ZYDIS_MNEMONIC_VZEROALL) return false;
+            // Legacy BLENDV instructions can read the mask implicitly.
+            if (ins.operand_count>ins.operand_count_visible) {
+                ZydisDecodedOperand storage[ZYDIS_MAX_OPERAND_COUNT];
+                const auto all=data_operands(image,ip,op,storage);
+                if (!all.data()) return false;
+                for (const auto &arg:all.subspan(ins.operand_count_visible))
+                    if (arg.type==ZYDIS_OPERAND_TYPE_REGISTER && xmm_id(arg.reg.value)==0) return false;
+            }
+            next+=ins.length;
+        }
+        const auto *v=op.ops;
+        for (unsigned i=0;i<ins.operand_count_visible;++i) {
+            const auto &arg=v[i];
+            if (arg.type!=ZYDIS_OPERAND_TYPE_REGISTER) continue;
+            const auto r=arg.reg.value;
+            if (r!=ZYDIS_REGISTER_XMM0 && r!=ZYDIS_REGISTER_YMM0 && r!=ZYDIS_REGISTER_ZMM0 &&
+                r!=ZYDIS_REGISTER_ST0) continue;
+            if (!(arg.actions&ZYDIS_OPERAND_ACTION_MASK_WRITE)) {
+                if (r==ZYDIS_REGISTER_XMM0 && i==1 && v[0].type==ZYDIS_OPERAND_TYPE_MEMORY &&
+                    v[0].size==128 && xmm_full_copy(ins)) {
+                    stored|=pending;
+                    pending=false;
+                } else other_read=true;
+                continue;
+            }
+            if (pending || other_read || r!=ZYDIS_REGISTER_XMM0 || i || ins.operand_count_visible!=2 ||
+                ins.encoding!=ZYDIS_INSTRUCTION_ENCODING_LEGACY) return false;
+            const bool zero=(m==ZYDIS_MNEMONIC_XORPS || m==ZYDIS_MNEMONIC_XORPD || m==ZYDIS_MNEMONIC_PXOR) &&
+                            v[1].type==ZYDIS_OPERAND_TYPE_REGISTER && v[1].reg.value==r;
+            if (!zero && !(v[1].type==ZYDIS_OPERAND_TYPE_MEMORY && v[1].size==128 && xmm_full_copy(ins)))
+                return false;
+            pending=true;
+            next=std::uint64_t(ip)+ins.length;
+            break;
+        }
+        return true;
+    }
+};
+
 unsigned candidate(const Image &image,const FunctionCode &code,const FunctionBody &body) {
     if (!code.jumps.empty() || !code.switches.empty()) return 0;
     unsigned found=0;
@@ -442,6 +498,7 @@ unsigned candidate(const Image &image,const FunctionCode &code,const FunctionBod
     const auto &[last,tail]=*code.ops.rbegin();
     if (!image.contiguous_code(first,std::size_t(last-first)+tail.ins.length) ||
         (!image.sysv_abi() && image.vectorcall_entry(first))) return 0;
+    VectorSpills vector;
     for (const auto &[ip,op]:code.ops) {
         const auto kind=op.ins.meta.category;
         // A vector, floating-point or implicit paired result can coexist
@@ -450,13 +507,7 @@ unsigned candidate(const Image &image,const FunctionCode &code,const FunctionBod
         if (m==ZYDIS_MNEMONIC_CDQ || m==ZYDIS_MNEMONIC_CQO ||
             m==ZYDIS_MNEMONIC_MUL || m==ZYDIS_MNEMONIC_DIV || m==ZYDIS_MNEMONIC_IDIV ||
             (m==ZYDIS_MNEMONIC_IMUL && op.ins.operand_count_visible==1)) return 0;
-        for (unsigned i=0;i<op.ins.operand_count_visible;++i) {
-            const auto &v=op.ops[i];
-            if (v.type!=ZYDIS_OPERAND_TYPE_REGISTER || !(v.actions&ZYDIS_OPERAND_ACTION_MASK_WRITE)) continue;
-            const auto r=v.reg.value;
-            if (r==ZYDIS_REGISTER_XMM0 || r==ZYDIS_REGISTER_YMM0 || r==ZYDIS_REGISTER_ZMM0 ||
-                r==ZYDIS_REGISTER_ST0) return 0;
-        }
+        if (!vector.observe(image,ip,op)) return 0;
         if (kind==ZYDIS_CATEGORY_RET) {
             if (!found) return 0;
             --found;
@@ -464,6 +515,7 @@ unsigned candidate(const Image &image,const FunctionCode &code,const FunctionBod
                    ((kind==ZYDIS_CATEGORY_COND_BR || kind==ZYDIS_CATEGORY_UNCOND_BR) && !op.destination))
             return 0;
     }
+    if (vector.pending || (vector.stored && (vector.other_read || !code.bound || code.inferred))) return 0;
     return found ? 0 : bits;
 }
 } // namespace
