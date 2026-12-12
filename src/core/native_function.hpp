@@ -148,7 +148,7 @@ std::optional<std::string> float_leaf(const Image &image, const FunctionCode &co
                                       FloatResult &result,std::vector<NativeLine> &fields);
 // Rows refer to decoded instructions owned by this function's arena.
 enum class BodyRowKind : std::uint8_t {
-    Text, Statement, CallSetup, ForwardCall, ReturnValue, FloatReturn, Assembly, ShortAssembly,
+    Text, Statement, CallSetup, ForwardCall, ReturnValue, FloatReturn, Assembly, ShortAssembly, Vector,
     Update, PointerLoad, Copy, Stack, Condition, LoadedCondition, Select, SwitchPage
 };
 enum class RegionForm : std::uint8_t { None, If, Latch, While, Taken, ElseIf, WhileTaken, BreakIf, BreakUnless, ContinueIf };

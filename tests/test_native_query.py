@@ -343,8 +343,17 @@ def main():
         loop = function("loop", "01 c8 ff ca 75 fa c3")
         assert "do {" in loop and "} while (edx != 0);" in loop and "edx--;" in loop, loop
         assert query("--function-asm=entry")["lines"][1] == {"rva": 0x1002, "text": "dec edx"}
-        simd = function("simd", "66 0f ef c0 c3")
-        assert "asm { pxor xmm0, xmm0 }" in simd, simd
+        cleared = function("zero-xmm", "66 0f ef c0 c3")
+        assert "xmm0 = 0;" in cleared and "asm {" not in cleared, cleared
+        low = function("low-xmm", "66 48 0f 6e c1 66 48 0f 7e 02 f3 0f 7e ca c3")
+        assert "xmm0 = {rcx,0};\nmem64[rdx] = xmm0.lo64;\nxmm1 = {xmm2.lo64,0};" in low, low
+        brief = query("--explain=entry")
+        if brief["scope"].startswith("assembly"):
+            assert "movq xmm1, xmm2" in brief["lines"][0]["text"], brief
+        else:
+            assert "xmm0={rcx,0}\n[rdx]=xmm0.lo64\nxmm1={xmm2.lo64,0}" in brief["lines"][0]["text"], brief
+        simd = function("simd", "66 0f ef c1 c3")
+        assert "asm { pxor xmm0, xmm1 }" in simd, simd
         assert query("--explain=entry")["scope"].startswith("assembly")
         joined = query("--function-asm=entry")
         assert [row["rva"] for row in joined["lines"]] == [0x1000, 0x1004]

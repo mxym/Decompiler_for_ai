@@ -616,6 +616,91 @@ bool scalar_field_move(const FunctionOp &op) {
            op.ops[1-i].reg.value>=ZYDIS_REGISTER_XMM0 && op.ops[1-i].reg.value<=ZYDIS_REGISTER_XMM15;
 }
 
+// Only legacy XMM writes are confined to 128 bits. VEX and EVEX can
+// clear upper lanes, and the same mnemonics can also refer to MMX.
+bool xmm_operand(const ZydisDecodedOperand &arg) {
+    return arg.type==ZYDIS_OPERAND_TYPE_REGISTER &&
+           arg.reg.value>=ZYDIS_REGISTER_XMM0 && arg.reg.value<=ZYDIS_REGISTER_XMM15;
+}
+bool vector_transfer(const FunctionOp &op) {
+    const auto &ins=op.ins;
+    if (ins.encoding!=ZYDIS_INSTRUCTION_ENCODING_LEGACY || ins.operand_count_visible!=2 ||
+        (ins.attributes&special_prefix)) return false;
+    const auto &a=op.ops[0],&b=op.ops[1];
+    const bool dst=xmm_operand(a),src=xmm_operand(b);
+    if (!dst && !src) return false;
+    const auto &other=dst ? b : a;
+    switch (ins.mnemonic) {
+    case ZYDIS_MNEMONIC_MOVAPS: case ZYDIS_MNEMONIC_MOVAPD: case ZYDIS_MNEMONIC_MOVDQA:
+    case ZYDIS_MNEMONIC_MOVUPS: case ZYDIS_MNEMONIC_MOVUPD: case ZYDIS_MNEMONIC_MOVDQU:
+        return a.size==128 && b.size==128;
+    case ZYDIS_MNEMONIC_PXOR: case ZYDIS_MNEMONIC_XORPS: case ZYDIS_MNEMONIC_XORPD:
+        return dst && src && a.reg.value==b.reg.value;
+    case ZYDIS_MNEMONIC_MOVQ:
+        return (dst && src) || (other.size==64 && integer_operand(other));
+    case ZYDIS_MNEMONIC_MOVHPS: case ZYDIS_MNEMONIC_MOVHPD:
+        return other.type==ZYDIS_OPERAND_TYPE_MEMORY && other.size==64;
+    case ZYDIS_MNEMONIC_PUNPCKLQDQ:
+        // The memory form reads a full 128 bits even though it only
+        // inserts the low half. Do not shrink that access to a scalar.
+        return dst && src;
+    default: return false;
+    }
+}
+
+std::string vector_statement(const Image &image,std::uint32_t ip,const FunctionOp &op,bool compact) {
+    const auto &a=op.ops[0],&b=op.ops[1];
+    const auto m=op.ins.mnemonic;
+    const char *eq=compact ? "=" : " = ";
+    const char *end=compact ? "" : ";";
+    if (m==ZYDIS_MNEMONIC_PXOR || m==ZYDIS_MNEMONIC_XORPS || m==ZYDIS_MNEMONIC_XORPD)
+        return reg(a.reg.value)+eq+"0"+end;
+    if (m==ZYDIS_MNEMONIC_MOVQ) {
+        const auto low=xmm_operand(b) ? reg(b.reg.value)+".lo64" : value(image,ip,op,b);
+        if (xmm_operand(a)) return reg(a.reg.value)+eq+"{"+low+",0}"+end;
+        return value(image,ip,op,a,compact ? 64 : 0)+eq+low+end;
+    }
+    if (m==ZYDIS_MNEMONIC_PUNPCKLQDQ)
+        return reg(a.reg.value)+".hi64"+eq+reg(b.reg.value)+".lo64"+end;
+    if (m==ZYDIS_MNEMONIC_MOVHPS || m==ZYDIS_MNEMONIC_MOVHPD) {
+        auto half=[&](const auto &v) {
+            return xmm_operand(v) ? reg(v.reg.value)+".hi64" : value(image,ip,op,v,compact ? 64 : 0);
+        };
+        return half(a)+eq+half(b)+end;
+    }
+    const bool aligned=m==ZYDIS_MNEMONIC_MOVAPS || m==ZYDIS_MNEMONIC_MOVAPD || m==ZYDIS_MNEMONIC_MOVDQA;
+    auto whole=[&](const auto &v) {
+        if (v.type!=ZYDIS_OPERAND_TYPE_MEMORY || !aligned) return value(image,ip,op,v,compact ? 128 : 0);
+        auto target=value(image,ip,op,v,128);
+        return target.starts_with('[') ? "aligned128"+target : "aligned128("+target+")";
+    };
+    return whole(a)+eq+whole(b)+end;
+}
+
+// MOVQ followed by a write of the high half builds a two-lane value.
+// Keep an intervening label, comment, or separate read of the same XMM.
+bool vector_pair(const Image &image,const FunctionCode &code,const BodyRow &a,const BodyRow &b) {
+    if (a.kind!=BodyRowKind::Vector || b.kind!=BodyRowKind::Vector ||
+        a.op->ins.mnemonic!=ZYDIS_MNEMONIC_MOVQ || !xmm_operand(a.op->ops[0]) ||
+        a.op->ops[1].type!=ZYDIS_OPERAND_TYPE_REGISTER || b.op->incoming ||
+        a.indented!=b.indented || a.rva+a.op->ins.length!=b.rva ||
+        !xmm_operand(b.op->ops[0]) || a.op->ops[0].reg.value!=b.op->ops[0].reg.value ||
+        code.transfers.contains(b.rva) ||
+        (image.project && (!image.project->label(b.rva).empty() || image.project->has_comments()))) return false;
+    const auto m=b.op->ins.mnemonic;
+    return m==ZYDIS_MNEMONIC_MOVHPS || m==ZYDIS_MNEMONIC_MOVHPD ||
+           (m==ZYDIS_MNEMONIC_PUNPCKLQDQ && b.op->ops[1].reg.value!=b.op->ops[0].reg.value);
+}
+
+std::string vector_lanes(const Image &image,std::uint32_t ip,const FunctionOp &a,
+                         std::uint32_t next,const FunctionOp &b) {
+    auto low=[&](std::uint32_t at,const FunctionOp &op) {
+        const auto &v=op.ops[1];
+        return xmm_operand(v) ? reg(v.reg.value)+".lo64" : value(image,at,op,v);
+    };
+    return reg(a.ops[0].reg.value)+"={"+low(ip,a)+","+low(next,b)+"}";
+}
+
 // Classify without formatting operands. This also establishes the function-wide
 // inline-assembly scope when the caller requests just one page.
 bool can_lift(const FunctionOp &op,bool tested_result=false) {
@@ -749,7 +834,7 @@ std::string update_expression(const Image &image,const FunctionCode &code,const 
     auto it=code.ops.find(row.rva);
     const auto &first=it->second;
     const auto *seed=update_seed(first.ins.mnemonic) ? &first : nullptr;
-    const bool chain=!seed || row.count==3;
+    const bool chain=row.count==(seed ? 3 : 2);
     std::string input;
     if (seed) {
         input=move_input(image,row.rva,first,compact,true);
@@ -1568,7 +1653,7 @@ bool disposable_source(const FunctionCode &code, const BodyRow &a, const BodyRow
 // The endpoints describe a sequence of adjacent, equal-width accesses.
 // Restrict integer moves to stores so no load can change the address base.
 int range_operand(const BodyRow &row) {
-    if ((row.kind != BodyRowKind::Assembly && row.kind != BodyRowKind::Statement) ||
+    if ((row.kind != BodyRowKind::Assembly && row.kind != BodyRowKind::Statement && row.kind!=BodyRowKind::Vector) ||
         row.op->ins.operand_count_visible != 2 || row.op->ins.address_width != 64)
         return -1;
     const auto &op = *row.op;
@@ -1693,7 +1778,8 @@ void index_compact_rows(const Image &image,const FunctionCode &code,FunctionBody
         auto &row=body.rows[i];
         body.has_short_assembly|=row.short_assembly();
         calls.mark(image,code,row);
-        if (i + 1 < body.rows.size() && disposable_source(code, row, body.rows[i + 1]))
+        if (i + 1 < body.rows.size() && (disposable_source(code,row,body.rows[i+1]) ||
+                                        vector_pair(image,code,row,body.rows[i+1])))
             row.compact_count = 2;
         else if (const int m = range_operand(row); m >= 0)
             row.compact_count = static_cast<std::uint16_t>(move_run(std::span(body.rows).subspan(i), m));
@@ -1964,6 +2050,9 @@ FunctionBody plan_body(const Image &image,FunctionCode &code,std::uint32_t entry
                     append(ip, short_asm ? BodyRowKind::ShortAssembly : BodyRowKind::Statement, &op);
                 }
             }
+        } else if (vector_transfer(op)) {
+            append(ip,BodyRowKind::Vector,&op);
+            meaningful=true;
         } else {
             body.inline_assembly = true;
             append(ip, BodyRowKind::Assembly, &op);
@@ -2151,7 +2240,9 @@ const std::string &render_row(const Image &image, const FunctionCode &code, Func
             const auto first = code.ops.find(row.rva);
             const auto &[ip, last] = *std::next(first, row.compact_count - 1);
             const auto &op = *row.op;
-            if (row.kind==BodyRowKind::Statement && op.ops[0].type==ZYDIS_OPERAND_TYPE_MEMORY) {
+            if (row.kind==BodyRowKind::Vector && op.ins.mnemonic==ZYDIS_MNEMONIC_MOVQ) {
+                row.text=vector_lanes(image,row.rva,op,ip,last);
+            } else if (row.kind==BodyRowKind::Statement && op.ops[0].type==ZYDIS_OPERAND_TYPE_MEMORY) {
                 row.text=value(image,row.rva,op,op.ops[0])+".."+value(image,ip,last,last.ops[0],last.ops[0].size)+
                          "="+value(image,row.rva,op,op.ops[1]);
             } else if (row.kind==BodyRowKind::Statement && row.compact_count>2) {
@@ -2211,7 +2302,7 @@ const std::string &render_row(const Image &image, const FunctionCode &code, Func
             }
             row.text=lhs+(compact ? "=" : " = ")+rhs+(compact ? "" : ";");
         } else if (row.kind==BodyRowKind::CallSetup || row.kind==BodyRowKind::ForwardCall) {
-            row.text=render_call_site(image,code,row,compact,statement);
+            row.text=render_call_site(image,code,row,compact,statement,update_expression);
         } else if (row.kind==BodyRowKind::FloatReturn) {
             row.text="return xmm0.f"+std::to_string(code.return_hint.floating_bits())+(compact ? "" : ";");
         } else if (row.kind==BodyRowKind::ReturnValue || (compact && row.kind==BodyRowKind::Statement && row.result_bits)) {
@@ -2224,6 +2315,8 @@ const std::string &render_row(const Image &image, const FunctionCode &code, Func
                          update_expression(image,code,row,false)+")"+(compact ? "" : ";");
             } else row.text=reg(row.op->ops[0].reg.value)+(compact ? "=" : " = ")+
                             update_expression(image,code,row,compact)+(compact ? "" : ";");
+        } else if (row.kind==BodyRowKind::Vector) {
+            row.text=vector_statement(image,row.rva,*row.op,compact);
         } else if (row.kind == BodyRowKind::Assembly ||
                    (compact && row.kind == BodyRowKind::ShortAssembly && !row.op->names)) {
             row.text = instruction_text(intel_decoder().formatter, image, row.rva, *row.op, compact,row.repeated_call);

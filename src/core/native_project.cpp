@@ -89,10 +89,10 @@ std::unique_ptr<Project> Project::automatic(const Image &image,U32 entry,DebugTy
     if (!image.debug) image.debug=std::make_unique<DebugTypes>(image);
     DebugTypes::Locals locals;
     auto *local_data=hint && read_locals ? &locals : nullptr;
-    // Foreground analysis can use a fully witnessed SysV mixed register
-    // list. A callee lookup must never see it as a pure integer prototype.
-    const bool mixed=local_data && image.is_elf() && image.sysv_abi();
-    auto info=image.debug->lookup(image,entry,hint,local_data,mixed);
+    // Only the foreground body consumes verified mixed inputs and
+    // single-pointer record results. Never export these as call hints.
+    const bool registers=local_data && image.is_elf() && image.sysv_abi();
+    auto info=image.debug->lookup(image,entry,hint,local_data,registers);
     const char *origin="DWARF ";
     // Qualified names are permitted only for a matched local PDB.
     // Text project declarations keep their original identifier grammar.
@@ -116,20 +116,25 @@ std::unique_ptr<Project> Project::automatic(const Image &image,U32 entry,DebugTy
     if (hint && !info && !hint->known() && !image.debug->available() &&
         (!image.pdb || !image.pdb->available()))
         *hint=DebugTypes::ReturnHint::msvc_export(image,entry);
-    if (!info || info->entry!=entry || !valid(info->result.name) ||
-        (!width(info->result.type,false,valid) && info->result.type!="void") || info->parameters.size()>64) return {};
+    if (!info || info->entry!=entry || !valid(info->result.name) || info->parameters.size()>64) return {};
+    auto result_bits=width(info->result.type,false,valid);
+    if (!info->result_member.empty()) {
+        if (!registers || result_bits || info->result.type=="void" || !identifier(info->result.type) ||
+            !identifier(info->result_member)) return {};
+        result_bits=64;
+    } else if (!result_bits && info->result.type!="void") return {};
     auto result=std::make_unique<Project>();
     auto &item=result->items[entry];
     result->pdb_signature=use_pdb;
     result->debug_locals=std::move(locals);
     result->debug_linkage=std::move(info->linkage);
     item.label=info->result.name;
-    item.result={info->result.type,item.label,width(info->result.type,false,valid)};
+    item.result={info->result.type,item.label,result_bits};
     item.declaration=item.result.type+" "+item.label+"(";
     unsigned xmm=0;
     for (const auto &v:info->parameters) {
         const auto bits=width(v.type,true,valid);
-        const bool fp=mixed && (v.type=="f32" || v.type=="f64");
+        const bool fp=registers && (v.type=="f32" || v.type=="f64");
         if (!identifier(v.name) || (!bits && !fp) ||
             std::any_of(item.parameters.begin(),item.parameters.end(),[&](const auto &p){return p.name==v.name;}))
             return {};
@@ -146,6 +151,7 @@ std::unique_ptr<Project> Project::automatic(const Image &image,U32 entry,DebugTy
         std::erase_if(item.parameters,[](const auto &p){return p.floating();});
     }
     result->source=origin+item.declaration;
+    if (!info->result_member.empty()) result->source+=", ."+info->result_member+" in RAX";
     for (const auto &field:info->members) {
         const auto &v=field.field;
         // Debug metadata may describe the storage of a named union without

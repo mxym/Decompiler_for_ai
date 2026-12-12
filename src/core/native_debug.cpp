@@ -302,7 +302,7 @@ struct Die {
     std::uint8_t storage_form=0,encoding=0;
     bool invalid=false,declaration=false,absolute_bit=false;
     bool artificial:1=false,abstract_ref:1=false,has_template:1=false,stack_base:1=false,cfa_base:1=false;
-    bool scoped:1=false;
+    bool scoped:1=false,virtual_method:1=false,indirect:1=false;
     Value name{0,0};
 };
 
@@ -501,11 +501,17 @@ struct Unit {
                     else if (n) die.invalid=true;
                     break;
                 case Declaration: die.declaration=n!=0; break;
-                case Virtuality: if (die.tag==Inheritance && (!v.constant() || n)) die.invalid=true; break;
-                // Clang also emits DW_CC_pass_by_value on C++ records.
-                // We accept record pointers only, so that attribute has no
-                // effect on the function's argument slots.
-                case Convention: if (die.tag==Subprogram && n!=1) die.invalid=true; break;
+                case Virtuality:
+                    if (die.tag==Inheritance && (!v.constant() || n)) die.invalid=true;
+                    if (die.tag==Subprogram && (!v.constant() || n)) die.virtual_method=true;
+                    break;
+                case Convention:
+                    if (die.tag==Subprogram && (!v.constant() || n!=1)) die.invalid=true;
+                    // Only DW_CC_pass_by_value is compatible with the
+                    // simple return below. A pointer to this type is fine
+                    // even when the record itself must pass indirectly.
+                    if ((die.tag==Class || die.tag==Structure) && (!v.constant() || n!=5)) die.indirect=true;
+                    break;
                 case BitOffset: case DataBitOffset:
                     if (v.constant() && n<UINT32_MAX && die.bit_offset==UINT32_MAX) {
                         die.bit_offset=static_cast<U32>(n);
@@ -756,8 +762,15 @@ struct Builder {
     // Additional scalar leaves must not displace later pointer fields
     // from a large record or stop traversal of the next record early.
     U32 floating_members=0;
-    bool mixed_inputs=false;
+    bool register_inputs=false;
     bool members_full() const { return result.members.size()>=256+floating_members; }
+    static bool record_name(std::string_view name) {
+        if (!identifier(name)) return false;
+        for (auto reserved:{"void","fn","bool","u8","i8","u16","i16","u32","i32","u64","i64","f32","f64",
+                            "bits8","bits16","bits32","bits64"})
+            if (name==reserved) return false;
+        return true;
+    }
 
     FieldType type(U32 offset,unsigned level=0,bool parameter=false) {
         if (!offset) return {};
@@ -819,7 +832,7 @@ struct Builder {
                 const auto sign=die.encoding==5 || die.encoding==6;
                 // A floating member has a known extent without implying an
                 // integer ABI slot for a floating argument or result.
-                const auto fp=(level || pointers || (parameter && mixed_inputs)) && !enumeration && die.encoding==4 &&
+                const auto fp=(level || pointers || (parameter && register_inputs)) && !enumeration && die.encoding==4 &&
                               (die.size==4 || die.size==8);
                 if (!boolean && !sign && !fp && die.encoding!=7 && die.encoding!=8) return {};
                 if (enumeration) {
@@ -854,11 +867,8 @@ struct Builder {
                 if (!die.size && !die.declaration) return {};
                 auto name=unit.name(die);
                 if (name.empty() && !die.name.form) name=alias; // typedef of an anonymous record
-                if (!identifier(name)) return {};
                 // Keep record spellings disjoint from normalized scalar pointers.
-                for (auto reserved:{"void","fn","bool","u8","i8","u16","i16","u32","i32","u64","i64","f32","f64",
-                                    "bits8","bits16","bits32","bits64"})
-                    if (name==reserved) return {};
+                if (!record_name(name)) return {};
                 if (pointers>1) return pointer(name); // never bind a layout directly to T**
                 const auto existing=std::find_if(records.begin(),records.end(),[&](const auto &r){return r.name==name;});
                 if (existing==records.end()) {
@@ -967,12 +977,41 @@ struct Builder {
         }
         return {};
     }
+    // A complete, naturally placed data pointer occupying the entire
+    // object is one SysV INTEGER eightbyte. Check the concrete argument
+    // locations separately: a hidden result pointer would consume RDI.
+    DebugTypes::Variable pointer_result(const Die &record,std::string_view function) {
+        const auto name=unit.name(record);
+        require(!record.invalid && !record.declaration && !record.indirect && !record.has_template &&
+                record.size==8 && !record.bit_size && record.bit_offset==UINT32_MAX &&
+                record_name(name) && name!=function);
+        unit.children(record,[&](const Die &child) {
+            require(++examined<=4096);
+            if (child.tag==Typedef || (child.tag==Subprogram && !child.virtual_method)) return;
+            require(child.tag==Member && result.result_member.empty() && !child.invalid && !child.artificial &&
+                    !child.declaration && !child.location && (!child.size || child.size==8) &&
+                    !child.bit_size && child.bit_offset==UINT32_MAX && identifier(unit.name(child)));
+            const auto &pointer=unit.get(child.type);
+            require(pointer.tag==Pointer && !pointer.invalid && !pointer.declaration &&
+                    !pointer.bit_size && pointer.bit_offset==UINT32_MAX && (!pointer.size || pointer.size==8));
+            const auto &target=unit.get(pointer.type);
+            require((target.tag==Structure || target.tag==Class) && !target.invalid && target.size &&
+                    !target.declaration && identifier(unit.name(target)));
+            result.result_member=unit.name(child);
+        });
+        require(!result.result_member.empty());
+        return {std::string(name),std::string(function)};
+    }
     DebugTypes::Variable variable(const Die &die,bool allow_unnamed=false) {
         const auto &source=origin(die);
         const auto name=unit.name(die.name.form ? die : source);
         require(identifier(name) || (allow_unnamed && !die.name.form && !source.name.form));
         const auto ref=die.type ? die.type : source.type;
         if (!ref && die.tag==Subprogram) return {"void",std::string(name)};
+        if (register_inputs && die.tag==Subprogram) {
+            const auto &record=unit.get(ref);
+            if (record.tag==Class || record.tag==Structure) return pointer_result(record,name);
+        }
         const auto value=type(ref,0,die.tag==Parameter);
         require(value.bytes!=0);
         return {value.spelling,std::string(name)};
@@ -1272,7 +1311,7 @@ struct Builder {
     // Source order and the two physical register sequences differ on
     // SysV. Accept only complete, non-variadic lists with each actual
     // parameter described in its own expected register at entry.
-    void verify_mixed(const Unit::Function &fn,unsigned xmm) const {
+    void verify_inputs(const Unit::Function &fn,unsigned xmm) const {
         const auto slots=argument_registers(true);
         require(xmm<=8 && result.parameters.size()>xmm && result.parameters.size()-xmm<=slots.size());
         Locations locations{unit,fn};
@@ -1373,9 +1412,15 @@ struct Builder {
                 if (&direct!=&source) validate(source);
             }
         }
-        if (xmm) {
-            require(!unnamed && sysv && mixed_inputs);
-            verify_mixed(fn,xmm);
+        if (xmm || !result.result_member.empty()) {
+            require(!unnamed && sysv && register_inputs);
+            if (!result.result_member.empty()) {
+                require(!xmm);
+                const auto id=function.type ? function.type : source.type;
+                for (const auto &record:records)
+                    require(record.name!=result.result.type || record.offset==id);
+            }
+            verify_inputs(fn,xmm);
         }
         if (unnamed) {
             // Include nested lexical scopes and the corresponding abstract
@@ -1728,7 +1773,7 @@ std::string DebugTypes::ReturnHint::description() const {
     }
 }
 std::optional<DebugTypes::Function> DebugTypes::lookup(const Image &image,std::uint32_t entry,ReturnHint *hint,
-                                                        Locals *locals,bool mixed_inputs) {
+                                                        Locals *locals,bool register_inputs) {
     if (hint) *hint={};
     if (locals) *locals={};
     if (!state) return {};
@@ -1755,9 +1800,11 @@ std::optional<DebugTypes::Function> DebugTypes::lookup(const Image &image,std::u
         if (const auto range=image.function_range(entry))
             require(range->first==entry && function->size<=range->second-entry);
         Builder builder{*selected,{},{}};
-        builder.mixed_inputs=mixed_inputs && image.is_elf();
+        builder.register_inputs=register_inputs && image.is_elf();
         try {
             auto result=builder.build(*function,entry,image.sysv_abi());
+            if (!result.result_member.empty())
+                require(result.linkage && !result.linkage->empty() && image.export_label(entry,256)==*result.linkage);
             if (locals) {
                 try { *locals=builder.local_pointers(*function,result); }
                 catch (const Unavailable &) {} // optional variable locations

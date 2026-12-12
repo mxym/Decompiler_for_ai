@@ -77,6 +77,34 @@ def check(exe, root):
     assert "mov edx" in text(full) and "mov ecx" in text(full)
     assert (text(page)+"\n"+text(rest)).splitlines() == a.splitlines()[:4]
 
+    # A lifted integer update may supply one argument. A snapshot or
+    # live destination preserves the assignment. Only a dead write can
+    # become a value, with the original register width.
+    full, brief = pe("01 d1", note="")
+    assert "call(sub_1000, ecx += edx);" in full and "call +0x1000 [ecx+=edx]" in brief
+    full, _ = pe("01 d1")
+    assert "subtotal(u32(ecx + edx), edx);" in full and "ecx +=" not in full, full
+    full, _ = pe("01 d1", end="01 c8 31 d2")
+    assert "subtotal(ecx += edx, edx);" in full and full.count("ecx +=") == 1, full
+    setup = "8b 4b 08 c1 e1 10 09 c1 ba 05000000"
+    full, _ = pe(setup)
+    line = "subtotal(u32((u32(mem32[rbx+8]) << 16) | eax), 5);"
+    assert line in full and full.count("mem32[rbx+8]") == 1, full
+    first, raw = run(exe, path, [f"decompile 1010 1 {full.splitlines().index(line)}", "asm @1 5"], signature)
+    assert text(first) == line and first["lines"][0]["rva"] == 0x1014
+    assert [v["text"].split()[0] for v in raw["lines"]] == ["mov", "shl", "or", "mov", "call"]
+    full, _ = pe(setup, note=signature+"1017 ; scale\n")
+    assert "scale" in full and line not in full
+    assert "ecx <<= 16;\nsubtotal(ecx, ecx);" in pe("c1 e1 10 89 ca")[0]
+    assert "ecx += edx;\nsubtotal(ecx, 7);" in pe("01 d1 ba 07000000")[0]
+    assert "r8d += eax;\nsubtotal(ecx, 7);" in pe("41 01 c0 ba 07000000")[0]
+    assert "cx += dx;\ncall(subtotal);" in pe("66 01 d1")[0]
+    assert "add ecx, edx" in pe("01 d1", end="11 d0")[0]  # callee preserves CF
+    full, _ = pe("8b 4b 08 c1 e1 10 8b 53 0c")
+    assert "ecx = u32(mem32[rbx+8]) << 16;\nsubtotal(ecx, mem32[rbx+12]);" in full, full
+    full, _ = pe("48 89 cb 89 c2 c1 e2 04 89 d9", note="")
+    assert "edx = u32(eax) << 4, ecx = entry.ecx" in full, full
+
     # A declaration provided by the user does not exclude an RDX result.
     assert "subtotal(9, edx = 7);" in pe(end="")[0]
     assert "subtotal(ecx = 9, 7);" in pe(end="01 c8 31 d2")[0]
@@ -330,6 +358,11 @@ def check_call_setup_extras(exe, root):
     assert "edi = 9, mem32[rsp] = 1);" in elf_call(regs+"c70424 01000000")
     assert "call(add_tax);" in elf_call(regs+"b8 09000000")
     assert "call(rax);" in elf_call(regs+"31 c0", indirect=True)
+    # Six SysV slots, EAX and an initial three-instruction computation.
+    maximum = "89 df d1 e7 09 ef 89 ee 89 ea 89 e9 41 89 e8 41 89 e9 31 c0"
+    full = elf_call(maximum)
+    assert "call(add_tax, edi = (u32(ebx) << 1) | ebp, esi = ebp, edx = ebp, " in full, full
+    assert "ecx = ebp, r8d = ebp, r9d = ebp, eax = 0);" in full, full
     assert "call(add_tax);" in elf_call("31 c0")
     wide = elf_call("31 ff 31 f6 31 d2 31 c9 45 31 c0 45 31 c9 31 c0")
     assert "edi = 0, esi = 0, edx = 0, ecx = 0, r8d = 0, r9d = 0, eax = 0);" in wide, wide

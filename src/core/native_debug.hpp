@@ -55,6 +55,9 @@ public:
         // A present but empty linkage name means that the declarations
         // cannot establish identity. Never fall back to the short name.
         std::optional<std::string> linkage;
+        // Sole data-pointer member of a verified register-returned record.
+        // The expression represents this payload, not a pointer to the record.
+        std::string result_member;
     };
     // Optional locations are requested only for the function being read.
     // Register names reference static tables. Type keys are per function.
@@ -86,7 +89,7 @@ public:
     bool available() const {return state!=nullptr;}
     ~DebugTypes();
     std::optional<Function> lookup(const Image &image,std::uint32_t entry,ReturnHint *hint=nullptr,
-                                   Locals *locals=nullptr,bool mixed_inputs=false);
+                                   Locals *locals=nullptr,bool register_inputs=false);
     std::string alternatives(std::uint64_t id,unsigned within,unsigned bits) const;
     struct Choices {
         std::string names;

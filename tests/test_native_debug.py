@@ -412,6 +412,65 @@ def linked_call(issue=None, hint=None):
     return data
 
 
+def pointer_result(issue=None):
+    # Cursor first(Cursor*) returns a complete one-pointer class by value.
+    # Clang often marks DW_CC_pass_by_value. GCC may omit it.
+    abbrev = bytearray()
+    conv = issue != "gcc"
+
+    def code(i, tag, children, *attrs):
+        abbrev.extend((i, tag, children, *attrs, 0, 0))
+
+    code(1, 0x11, 1)
+    code(2, 0x13, 0, 3, 8, 0x0b, 11)
+    code(3, 0x0f, 0, 0x49, 19)
+    code(4, 2, 1, 3, 8, 0x0b, 11, *([0x36, 11] if conv else []))
+    code(5, 0x0d, 0, 3, 8, 0x49, 19, 0x38, 11)
+    code(6, 0x2e, 1, 3, 8, 0x49, 19, 0x11, 1, 0x12, 6, 0x6e, 8)
+    code(7, 5, 0, 3, 8, 0x49, 19, 2, 24)
+    code(8, 0x2e, 0, 0x4c, 11)
+    code(9, 0x1c, 0, 0x49, 19, 0x38, 11)
+    abbrev.append(0)
+    body = bytes.fromhex("8a 07 c3" if issue == "partial" else "48 8b 07 c3")
+    info = bytearray(struct.pack("<IHBBIB", 0, 5, 1, 8, 0, 1))
+    node = len(info)
+    info += b"\x02Cursor\0\x08" if issue == "ambiguous" else b"\x02Node\0\x08"
+    pointer = len(info)
+    info += b"\x03" + u32(node)
+    cursor = len(info)
+    info += b"\x04Cursor\0" + bytes([16 if issue == "padding" else 8])
+    if conv:
+        info.append(4 if issue == "indirect" else 5)
+    info += b"\x05item\0" + u32(pointer) + bytes([issue == "offset"])
+    if issue == "multiple":
+        info += b"\x05other\0" + u32(pointer) + b"\0"
+    if issue == "virtual":
+        info += b"\x08\x01"
+    if issue == "base":
+        info += b"\x09" + u32(node) + b"\0"
+    info += b"\0"
+    argument = len(info)
+    info += b"\x03" + u32(node if issue == "ambiguous" else cursor)
+    raw = b"_Z5firstP6Cursor\0"
+    info += b"\x06first\0" + u32(cursor) + struct.pack("<QI", 0x401020, len(body)) + raw
+    if issue != "no_input":
+        info += b"\x07list\0" + u32(argument) + bytes([1, 0x54 if issue == "sret" else 0x55])
+    info += b"\0\0"
+    info[:4] = u32(len(info)-4)
+    data = with_elf({".debug_info": info, ".debug_abbrev": abbrev})
+    data[0x220:0x220+len(body)] = body
+    if issue == "identity":
+        raw = b"_Z5otherP6Cursor\0"
+    table = struct.unpack_from("<Q", data, 40)[0]
+    strings, size = struct.unpack_from("<QQ", data, table + 5*64 + 24)
+    struct.pack_into("<QQ", data, table + 5*64 + 24, len(data), size+len(raw))
+    data += data[strings:strings+size] + raw
+    for at in (0x400, 0x500):
+        struct.pack_into("<I", data, at+48, size)
+        struct.pack_into("<Q", data, at+64, len(body))
+    return data
+
+
 def mixed_record(issue=None):
     # (double, Order*, float, unsigned) occupies XMM0, RDI, XMM1, RSI.
     # The integer return intentionally reads only the two GPR inputs.
@@ -900,6 +959,17 @@ def check(exe, root):
             assert "return " not in str(answer["lines"]), answer
         assert "[edi=25]" in str(query(sample, "--explain=entry"))
         assert "DWARF" not in str(query(sample, "--function-asm=1020"))
+    # The returned object consists solely of item. A partial write to AL
+    # still does not provide the full 64-bit result.
+    for kind in (None, "gcc"):
+        answer = query(pointer_result(kind))
+        assert "DWARF Cursor first(Cursor* list), .item in RAX" in answer["scope"], answer
+        assert "return list->item" in str(answer["lines"]), answer
+    partial = query(pointer_result("partial"), "--decompile=1020")
+    assert "return " not in str(partial["lines"]), partial
+    for kind in ("indirect", "multiple", "offset", "padding", "virtual", "base", "sret",
+                 "no_input", "identity", "ambiguous"):
+        assert "DWARF " not in query(pointer_result(kind))["scope"], kind
     # Register evidence is local to the current body. Call reconstruction
     # must not reduce a mixed signature to its integer arguments.
     located = linked_call("positions", "u32")

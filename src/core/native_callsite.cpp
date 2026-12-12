@@ -32,10 +32,56 @@ bool zero(const FunctionOp &op) {
         op.ops[1].type==ZYDIS_OPERAND_TYPE_REGISTER && op.ops[1].reg.value==op.ops[0].reg.value;
 }
 
+// CallSetup stores three bits per contributing instruction in entry_inputs.
+// Six register slots, one extra statement and two steps of a leading
+// arithmetic expression leave the top five bits available for its length.
+constexpr unsigned update_shift=3*(6+1+2);
+
+bool arithmetic(const BodyRow &row) {
+    if (row.kind==BodyRowKind::Update) return true;
+    if (row.kind!=BodyRowKind::Statement || row.op->ins.operand_count_visible<2) return false;
+    switch (row.op->ins.mnemonic) {
+    case ZYDIS_MNEMONIC_XOR: case ZYDIS_MNEMONIC_SUB:
+        return row.op->ops[0].type==ZYDIS_OPERAND_TYPE_REGISTER && !zero(*row.op);
+    case ZYDIS_MNEMONIC_ADD: case ZYDIS_MNEMONIC_AND: case ZYDIS_MNEMONIC_OR:
+    case ZYDIS_MNEMONIC_IMUL: case ZYDIS_MNEMONIC_SHL: case ZYDIS_MNEMONIC_SHR: case ZYDIS_MNEMONIC_SAR:
+        return true;
+    default: return false;
+    }
+}
+
+// Reuse the exact arithmetic row already lifted by the body planner. It
+// must remain the first assignment. None of its inputs may be overwritten
+// by a later assignment, and no later assignment may read the result.
+bool leading_update(const FunctionCode &code,const BodyRow &row,U32 after,unsigned possible,
+                    unsigned reads,unsigned writes,bool load) {
+    const auto &dst=row.op->ops[0];
+    if (dst.type!=ZYDIS_OPERAND_TYPE_REGISTER || dst.size<32 || !row.count || row.count>3) return false;
+    const auto dest=bit(dst.reg.value);
+    if (!(dest&possible) || (dest&(reads|writes))) return false;
+    auto it=code.ops.find(row.rva);
+    auto pc=row.rva;
+    for (unsigned n=0;n<row.count;++n,++it) {
+        if (it==code.ops.end() || it->first!=pc) return false;
+        const auto &op=it->second;
+        if ((n && op.incoming) || op.ins.operand_count_visible<2 ||
+            op.ops[0].type!=ZYDIS_OPERAND_TYPE_REGISTER || op.ops[0].reg.value!=dst.reg.value ||
+            (op.ins.operand_count_visible>2 && op.ops[2].type!=ZYDIS_OPERAND_TYPE_IMMEDIATE) ||
+            (inputs(op.ops[1])&writes)) return false;
+        if (op.ops[1].type==ZYDIS_OPERAND_TYPE_MEMORY && op.ins.mnemonic!=ZYDIS_MNEMONIC_LEA) {
+            if (load) return false;
+            load=true;
+        }
+        pc+=op.ins.length;
+    }
+    return pc==after;
+}
+
 // A snapshot lists only the adjacent setup instructions. No arity, return
 // register, or unseen argument is inferred. A destination must not feed the
 // call target, an address calculation, or any other grouped assignment.
-unsigned setup(const Image &image,std::span<const BodyRow> rows,const BodyRow &call,unsigned possible,bool untyped) {
+unsigned setup(const Image &image,const FunctionCode &code,std::span<const BodyRow> rows,
+               const BodyRow &call,unsigned possible,bool untyped,unsigned &leading) {
     if (call.op->incoming || call.op->ins.operand_count_visible!=1 ||
         call.op->ins.meta.branch_type!=ZYDIS_BRANCH_TYPE_NEAR ||
         (call.op->direct && (*call.op->direct==call.rva+call.op->ins.length || call.op->destination))) return 0;
@@ -49,8 +95,12 @@ unsigned setup(const Image &image,std::span<const BodyRow> rows,const BodyRow &c
     bool extra=untyped;
     for (auto it=rows.rbegin();it!=rows.rend();++it) {
         const auto &row=*it;
-        if (row.kind!=BodyRowKind::Statement || row.region!=RegionForm::None || row.indented!=call.indented ||
-            row.rva+row.op->ins.length!=ip || marked(row.rva)) break;
+        if (row.region!=RegionForm::None || row.indented!=call.indented || marked(row.rva)) break;
+        if (arithmetic(row) && leading_update(code,row,ip,possible,reads,writes,load)) {
+            leading=row.count;
+            return count+1;
+        }
+        if (row.kind!=BodyRowKind::Statement || row.rva+row.op->ins.length!=ip) break;
         const auto &op=*row.op;
         if (op.ins.operand_count_visible!=2 || op.ops[0].size<32) break;
         const auto m=op.ins.mnemonic;
@@ -531,13 +581,13 @@ struct KnownCalls {
     FunctionCode &code;
     const bool scalar_result;
     std::map<U32,Signature> cache;
-    unsigned checks=64;
+    unsigned checks=64,targets=12;
     void bind(std::span<const BodyRow> assigned,const BodyRow &call) {
         if (!call.op->direct || call.op->no_return || (!code.automatic_types && !image.project)) return;
         const auto target=*call.op->direct;
         auto known=cache.find(target);
         if (known==cache.end()) {
-            if (cache.size()>=12) return;
+            if (cache.size()>=targets) return;
             known=cache.emplace(target,signature(image,target)).first;
         }
         const auto &sig=known->second;
@@ -583,8 +633,9 @@ struct KnownCalls {
         for (const auto &row:assigned) {
             const auto &op=*row.op;
             const auto reg=full(op.ops[0].reg.value);
+            const auto &first=row.kind==BodyRowKind::Update ? code.ops.find(row.rva)->second : op;
             if ((omit&bit(reg)) &&
-                (op.ins.mnemonic==ZYDIS_MNEMONIC_LEA || op.ops[1].type!=ZYDIS_OPERAND_TYPE_MEMORY)) continue;
+                (first.ins.mnemonic==ZYDIS_MNEMONIC_LEA || first.ops[1].type!=ZYDIS_OPERAND_TYPE_MEMORY)) continue;
             const auto index=static_cast<unsigned>(std::find(args.begin(),args.end(),reg)-args.begin());
             if (ordered>index) return;
             ordered=index+1;
@@ -684,6 +735,9 @@ void fold_call_sites(const Image &image,FunctionCode &code,FunctionBody &body,U3
     const bool scalar=code.automatic_types && code.automatic_types->return_width(entry) &&
                        (image.sysv_abi() || !image.vectorcall_entry(entry));
     KnownCalls known{image,code,scalar,{}};
+    // Previously plain calls get a small separate budget. They must not
+    // evict a later proven signature from the ordinary setup cache.
+    KnownCalls standalone{image,code,scalar,{},16,4};
     const bool untyped=!image.project && !code.automatic_types;
     bool objects=false;
     U32 last_copy=0;
@@ -698,19 +752,43 @@ void fold_call_sites(const Image &image,FunctionCode &code,FunctionBody &body,U3
         if (row.region==RegionForm::None && (row.kind==BodyRowKind::Statement || row.kind==BodyRowKind::ShortAssembly) &&
             row.op->ins.mnemonic==ZYDIS_MNEMONIC_CALL && out) {
             const auto prior=std::span(rows).first(out);
-            if (const auto count=setup(image,prior,row,possible,untyped)) {
-                const auto assigned=prior.last(count);
-                row.entry_inputs=0;
+            unsigned leading=0;
+            if (const auto count=setup(image,code,prior,row,possible,untyped,leading)) {
+                auto assigned=prior.last(count);
                 if (untyped) {
                     previews.select(image,assigned,row);
                     if (std::any_of(assigned.begin(),assigned.end(),[](const auto &r) {
                         return register_copy(*r.op);
                     })) last_copy=std::max(last_copy,row.rva);
-                } else known.bind(assigned,row);
-                out-=count;
-                row.rva=rows[out].rva;
-                row.kind=BodyRowKind::CallSetup;
-                row.count=static_cast<std::uint8_t>(count);
+                } else {
+                    auto &pool=leading && count==1 ? standalone : known;
+                    const auto checks=pool.checks;
+                    pool.bind(assigned,row);
+                    // A wider call snapshot must not displace a proven
+                    // invocation, e.g. when the update writes an extra slot.
+                    if (leading && row.op->direct) {
+                        const auto sig=pool.cache.find(*row.op->direct);
+                        const auto site=code.known_calls.find(row.rva);
+                        if (site!=code.known_calls.end() && site->second.count) {
+                            // Charge a pre-existing setup for its original
+                            // slots. At most one new liveness walk per setup.
+                            if (count>1) ++pool.checks;
+                        } else if ((sig!=pool.cache.end() && sig->second.count) ||
+                                   (count==1 && site!=code.known_calls.end())) {
+                            leading=0;
+                            assigned=assigned.subspan(1);
+                            pool.checks=checks;
+                            if (!assigned.empty()) known.bind(assigned,row);
+                        }
+                    }
+                }
+                if (!assigned.empty()) {
+                    out-=assigned.size();
+                    row.rva=rows[out].rva;
+                    row.kind=BodyRowKind::CallSetup;
+                    row.entry_inputs=leading<<update_shift;
+                    row.count=static_cast<std::uint8_t>(assigned.size()+(leading ? leading-1 : 0));
+                }
             }
         }
         if (out!=i) rows[out]=std::move(row);
@@ -722,9 +800,11 @@ void fold_call_sites(const Image &image,FunctionCode &code,FunctionBody &body,U3
 }
 
 std::string render_call_site(const Image &image,const FunctionCode &code,const BodyRow &row,
-                             bool compact,RenderStatement statement) {
-    auto begin=code.ops.find(row.rva);
-    const auto setup_count=row.kind==BodyRowKind::ForwardCall ? 0u : unsigned(row.count);
+                             bool compact,RenderStatement statement,RenderUpdate update) {
+    const auto leading=row.kind==BodyRowKind::CallSetup ? row.entry_inputs>>update_shift : 0u;
+    const auto extra=leading ? leading-1 : 0;
+    auto begin=std::next(code.ops.find(row.rva),extra);
+    const auto setup_count=row.kind==BodyRowKind::ForwardCall ? 0u : row.count-extra;
     const auto ip=std::next(begin,setup_count)->first;
     auto known=code.known_calls.find(ip);
     if (known!=code.known_calls.end() && !known->second.count) known=code.known_calls.end();
@@ -732,7 +812,7 @@ std::string render_call_site(const Image &image,const FunctionCode &code,const B
     std::array<std::string,7> values;
     for (unsigned i=0;i<setup_count;++i,++begin) {
         const auto &[at,op]=*begin;
-        if (const auto origin=(row.entry_inputs>>(3*i))&Copies::slot) {
+        if (const auto origin=(row.entry_inputs>>(3*(i+extra)))&Copies::slot) {
             if (op.ops[0].size==64 && op.object_inputs[1]==origin) {
                 values[i]=std::string(ZydisRegisterGetString(op.ops[0].reg.value))+
                           (compact ? "=arg" : " = arg")+std::to_string(origin);
@@ -747,8 +827,18 @@ std::string render_call_site(const Image &image,const FunctionCode &code,const B
         const bool omit=known!=code.known_calls.end() && (known->second.omit&bit(op.ops[0].reg.value));
         const bool stack=op.ops[0].type==ZYDIS_OPERAND_TYPE_MEMORY;
         const bool brief=compact && !omit && !stack;
-        auto input=statement(image,at,op,brief,false);
-        if (!brief) input.pop_back();
+        std::string input;
+        if (!i && leading && (extra || omit)) {
+            const BodyRow term{.rva=row.rva,.kind=BodyRowKind::Update,
+                               .count=static_cast<std::uint8_t>(leading),.op=&op,.text={}};
+            input=update(image,code,term,brief);
+            // Removing the write cannot remove its low-half truncation.
+            if (omit) input="u"+std::to_string(op.ops[0].size)+"("+input+")";
+            else input=std::string(ZydisRegisterGetString(op.ops[0].reg.value))+(brief ? "=" : " = ")+input;
+        } else {
+            input=statement(image,at,op,brief,false);
+            if (!brief) input.pop_back();
+        }
         if (stack && compact)
             if (const auto eq=input.find(" = ");eq!=input.npos) input.replace(eq,3,"=");
         if (row.preview_input==i+1)
@@ -759,7 +849,7 @@ std::string render_call_site(const Image &image,const FunctionCode &code,const B
             const auto reg=full(op.ops[0].reg.value);
             const auto args=slots(image);
             index=static_cast<unsigned>(std::find(args.begin(),args.end(),reg)-args.begin());
-            if (omit) {
+            if (omit && (i || !leading)) {
                 // Statement supplies an exact-width RHS even in compact
                 // mode. Drop only the leading destination of this copy.
                 if (const auto eq=input.find(" = ");eq!=input.npos) input.erase(0,eq+3);
@@ -770,7 +860,7 @@ std::string render_call_site(const Image &image,const FunctionCode &code,const B
         values[index]=std::move(input);
     }
     std::string joined;
-    const unsigned count=known==code.known_calls.end() ? row.count : known->second.count;
+    const unsigned count=known==code.known_calls.end() ? setup_count : known->second.count;
     for (unsigned i=0;i<count;++i) {
         if (i) joined+=compact ? "," : ", ";
         if (known!=code.known_calls.end() && values[i].empty()) {

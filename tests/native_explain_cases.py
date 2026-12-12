@@ -644,6 +644,13 @@ def check_explain_cases(exe, directory, program):
         "vector_gap": "0f 29 74 24 20 0f 29 7c 24 40",
         "vector_entry": "75 05 0f 29 74 24 20 0f 29 7c 24 30",
         "vector_fill": "0f 11 01 0f 11 41 10 0f 11 41 20 0f 11 41 30",
+        "vector_copy": "0f 10 01 f3 0f 7f 42 10 66 0f 6f 49 20 0f 29 0a",
+        "vector_zero": "66 0f ef c0 0f 57 c9 66 0f 57 d2",
+        "vector_pack": "66 48 0f 6e c1 66 0f 6c c1 0f 11 02",
+        "vector_high": "66 48 0f 6e c1 0f 16 42 08 0f 17 01",
+        "vector_alias": "66 48 0f 6e c1 66 0f 6c c0",
+        "vector_other": "75 05 66 48 0f 6e c1 66 0f 6c c1",
+        "vector_raw": "0f ef c0 66 0f 6c 0a c5 f9 ef c0",
         "fill": "48 89 11 48 89 51 08 48 89 51 10 48 89 51 18",
         "zero": "c7 41 08 00000000 c7 41 04 00000000 c7 01 00000000",
         "different": "89 11 89 51 04 44 89 41 08",
@@ -772,9 +779,18 @@ def check_explain_cases(exe, directory, program):
     assert "r8d=[rcx]\nedx+=r8d" in auto["consumed_live"] and "[rcx]=r8d" in auto["consumed_live"]
     assert "add edx, r8d" in auto["consumed_flags"] and "adc eax, edx" in auto["consumed_flags"]
     assert "movaps [rsp+32]..[rsp+64],xmm6..xmm8" in auto["vectors"]
-    assert full["vectors"].count("asm { movaps ") == 3
+    assert full["vectors"].count("aligned128[") == 3 and asm["vectors"].count("movaps ") == 3
     assert "xmm6..xmm7" not in auto["vector_gap"] and "xmm6..xmm7" not in auto["vector_entry"]
     assert "movups [rcx]..[rcx+48],xmm0" in auto["vector_fill"]
+    assert "xmm0=[rcx]\n[rdx+16]=xmm0\nxmm1=aligned128[rcx+32]\naligned128[rdx]=xmm1" in auto["vector_copy"]
+    assert "xmm0 = mem128[rcx];\nmem128[rdx+16] = xmm0;" in full["vector_copy"]
+    assert "xmm0=0\nxmm1=0\nxmm2=0" in auto["vector_zero"]
+    assert "xmm0={rcx,xmm1.lo64}\n[rdx]=xmm0" in auto["vector_pack"]
+    assert "xmm0 = {rcx,0};\nxmm0.hi64 = xmm1.lo64;" in full["vector_pack"]
+    assert "xmm0={rcx,mem64[rdx+8]}\n[rcx]=xmm0.hi64" in auto["vector_high"]
+    assert "xmm0={rcx,0}\nxmm0.hi64=xmm0.lo64" in auto["vector_alias"]
+    assert "xmm0={rcx,0}" in auto["vector_other"] and "xmm0.hi64=xmm1.lo64" in auto["vector_other"]
+    assert full["vector_raw"].count("asm { ")==3
     assert "mem64[rcx]..[rcx+24]=rdx" in auto["fill"] and full["fill"].count(" = rdx;")==4
     assert "mem32[rcx+8]..[rcx]=0" in auto["zero"]
     assert all(".." not in auto[name] for name in ("different","side_entry"))
