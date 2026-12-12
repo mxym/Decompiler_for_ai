@@ -132,7 +132,43 @@ def check(exe, root):
             assert "return " not in full and "u8(ah)" in full, (tail, full)
 
 
+def check_restored_results(exe, root):
+    path = root/"balance.dll"
+    setup = "53 56 48 83 ec 28 89 11 "
+    end = "48 83 c4 28 5e 5b c3"
+    programs = (
+        setup+"8b 41 08 "+end,
+        setup+"48 89 c8 "+end,
+        setup+"8b 41 08 48 83 c4 28 5e 58 c3",    # POP RAX
+        setup+"85 d2 74 03 8b 41 08 "+end,        # branch to ADD
+        setup+"85 d2 74 08 8b 41 08 "+end,        # branch to second POP
+        setup+"b0 01 "+end,                        # partial write
+        setup+"89 d0 48 83 c4 28 89 01 5e 5b c3", # useful work after result
+        setup+"85 d2 74 0a 8b 41 08 "+end+" 48 89 c8 "+end,
+        setup+"85 d2 74 0a 8b 41 08 "+end+" 31 c0 "+end,
+        setup+"0f 28 c1 89 d0 "+end,
+        setup+"89 54 24 20 8b 41 08 "+end,        # frame stays visible
+    )
+    image, ips = program([bytes.fromhex(s) for s in programs])
+    path.write_bytes(image)
+    cases = run(exe,path,[f"decompile {p:x} 32" for p in ips])
+    for i in (0,1,8,10):
+        reg = "rax" if i==1 else "eax"
+        assert (reg.upper()+" result?") in cases[i]["scope"], cases[i]
+        assert text(cases[i]).count("return "+reg+";") == (2 if i==8 else 1), cases[i]
+    for i in (2,3,4,5,6,7,9):
+        assert "result?" not in cases[i]["scope"] and "return " not in text(cases[i]), cases[i]
+    compact, full, raw = run(exe,path,["explain 1000 32","decompile 1000 32","function-asm 1000 32"])
+    assert "return mem32[rcx+8]" in text(compact) and "pop " not in text(compact), compact
+    assert full == cases[0] and "pop rsi" in text(raw) and "pop rbx" in text(raw), (full,raw)
+    declared, = run(exe,path,["explain 1000 32"],"1000 void post(u64 ptr, u32 amount)\n")
+    assert "return " not in text(declared) and "result?" not in declared["scope"], declared
+    marked, = run(exe,path,["decompile 1000 32"],"100f ; restore\n")
+    assert "result?" not in marked["scope"] and text(marked).count("// restore")==1, marked
+
+
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as tmp:
         check(Path(sys.argv[1]).resolve(), Path(tmp))
+        check_restored_results(Path(sys.argv[1]).resolve(), Path(tmp))
     print("[PASS] typed terminal results and preserved return addresses")

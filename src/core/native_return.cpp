@@ -154,6 +154,44 @@ bool zeroed_comparison(const Image &image,const FunctionCode &code,const std::ve
     return true;
 }
 
+// Locate the final assignment even when the compiler restores the stack
+// after computing the result. This does not hide any restores. Walk the
+// physical POPs inside a grouped row so a jump to the second POP cannot
+// silently skip the assignment.
+std::size_t result_boundary(const Image &image,const FunctionCode &code,
+                            const std::vector<BodyRow> &rows,std::size_t ret) {
+    auto i=ret;
+    bool adjusted=false;
+    unsigned count=0;
+    while (i && !adjusted) {
+        const auto &r=rows[i-1];
+        if (!r.op || r.indented!=rows[ret].indented) break;
+        const auto &op=*r.op;
+        if (r.kind==Kind::Stack && op.ins.mnemonic==ZYDIS_MNEMONIC_POP) {
+            auto it=code.ops.find(r.rva);
+            std::uint64_t ip=r.rva;
+            for (unsigned n=0;n<r.count;++n,++it) {
+                if (++count>8 || it==code.ops.end() || it->first!=ip || anchored(image,code,it->first)) return 0;
+                const auto &pop=it->second;
+                if (pop.incoming || pop.ins.mnemonic!=ZYDIS_MNEMONIC_POP || pop.ins.operand_width!=64 ||
+                    pop.ins.operand_count_visible!=1 || pop.ops[0].type!=ZYDIS_OPERAND_TYPE_REGISTER ||
+                    !nonvolatile_gpr(pop.ops[0].reg.value,image.sysv_abi())) return 0;
+                ip+=pop.ins.length;
+            }
+            if (ip!=rows[i].rva) return 0;
+        } else if (r.kind==Kind::Statement && op.ins.mnemonic==ZYDIS_MNEMONIC_ADD &&
+                   op.ins.operand_count_visible==2 && op.ops[0].type==ZYDIS_OPERAND_TYPE_REGISTER &&
+                   op.ops[0].reg.value==ZYDIS_REGISTER_RSP && op.ops[1].type==ZYDIS_OPERAND_TYPE_IMMEDIATE) {
+            const auto bytes=op.ops[1].imm.value.u;
+            if (!bytes || bytes>4096 || bytes%8 || op.incoming || anchored(image,code,r.rva) ||
+                std::uint64_t(r.rva)+op.ins.length!=rows[i].rva) return 0;
+            adjusted=true;
+        } else break;
+        --i;
+    }
+    return i;
+}
+
 // With no declaration we can still show the value in a specific register
 // at an exit. Require every normal exit to have its own explicit final
 // write of exactly the same width. No tail, alternate RET entry, conditional
@@ -168,13 +206,15 @@ unsigned candidate(const Image &image,const FunctionCode &code,const FunctionBod
         if (!i || ret.kind!=Kind::Statement || ret.op->incoming || ret.op->ins.operand_width!=64 ||
             ret.op->ins.meta.branch_type!=ZYDIS_BRANCH_TYPE_NEAR || ret.op->ins.operand_count_visible ||
             anchored(image,code,ret.rva)) return 0;
-        const auto &row=body.rows[i-1];
+        const auto end=result_boundary(image,code,body.rows,i);
+        if (!end) return 0;
+        const auto &row=body.rows[end-1];
         if (!row.op || !row.op->ins.operand_count_visible) return 0;
         const auto &op=*row.op;
-        const bool boolean=zeroed_comparison(image,code,body.rows,i);
+        const bool boolean=zeroed_comparison(image,code,body.rows,end);
         const unsigned size=boolean ? 32 : op.ops[0].size;
         if ((bits && bits!=size) || (size!=32 && size!=64) ||
-            (!boolean && (!is_result(row,ret,size) || written(op,0)<size))) return 0;
+            (!boolean && (!is_result(row,body.rows[end],size) || written(op,0)<size))) return 0;
         value|=op.ins.mnemonic!=ZYDIS_MNEMONIC_XOR && op.ins.mnemonic!=ZYDIS_MNEMONIC_SUB;
         bits=size;
         ++found;
@@ -378,8 +418,7 @@ void share_results(const Image &image,const FunctionCode &code,FunctionBody &bod
 // decompile. Only a result previously proven by identify_results qualifies.
 void compact_results(const Image &image,const FunctionCode &code,FunctionBody &body,
                      std::span<const U32> hidden) {
-    if (body.candidate_bits) return;
-    share_results(image,code,body,hidden);
+    if (!body.candidate_bits) share_results(image,code,body,hidden);
     auto &index=body.compact_rows;
     std::size_t count=0;
     for (auto current:index) {
