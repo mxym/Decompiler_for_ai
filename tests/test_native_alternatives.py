@@ -116,6 +116,102 @@ def check_regions(exe, root):
             assert rows[j] == pages[i] and rows[j+1]["rva"] == pages[i]["rva"] == sites[3]+offset, rows[j:j+2]
 
 
+def check_status_reads(exe, root):
+    from test_native_callsite import run, text
+
+    path = root/"status-bits.dll"
+    before = "83 f9 04 74 02 89 01 "
+    # The logical operation supplies all defined arithmetic status to
+    # the opaque call. The first CMP is still needed if AF is inspected.
+    cases = [before+op+" ff d6 c3" for op in ("85 d2", "21 da", "09 da", "31 da")]
+    cases += [before+"85 d2 "+read+" c3" for read in ("9f", "9c 58", "75 02 9f c3")]
+    cases += [before+"d3 e2 ff d6 c3", before+"c1 e2 20 ff d6 c3"]
+    cases += [before+"85 d2 9f 75 f4 c3"]  # an AF reader on the back edge
+    image, ips = program([bytes.fromhex(code) for code in cases])
+    path.write_bytes(image)
+    replies = run(exe, path, [f"decompile {ip:x} 40" for ip in ips])
+    for q in replies[:4]:
+        assert "if (ecx != 4) mem32[rcx] = eax;" in text(q) and "flags = cmp32" not in text(q), q
+    for q in replies[4:]:
+        assert "flags = cmp32(ecx, 4);" in text(q), q
+
+    # A plain callee with a logical prefix can read undefined AF before
+    # overwriting it. Do not stop checking after just the logical operation.
+    path.write_bytes(program([bytes.fromhex(before+"e8 04 00 00 00 c3"),
+                              bytes.fromhex("85 d2 9f c3")])[0])
+    q, = run(exe, path, ["decompile 1000 40"])
+    assert "flags = cmp32(ecx, 4);" in text(q), q
+
+
+def check_float_pairs(exe, root):
+    from test_native_callsite import run, text
+
+    path = root/"measurements.dll"
+    jumps = (0x72, 0x73, 0x76, 0x77, 0x7a, 0x7b, 0x74, 0x75)
+    pairs = [(a, b, skip) for a in jumps for b in jumps for skip in (False, True)]
+    compare = bytes.fromhex("0f 2e 01")
+    bodies = [compare + bytes((a, 2 if skip else 4, b, 2, 0x89, 2, 0xc3)) for a,b,skip in pairs]
+    image, ips = program(bodies)
+    path.write_bytes(image)
+
+    # Logical outcomes of UCOMISS, including the unordered case. Evaluate
+    # the two physical jumps independently of the expression printed by DFA.
+    def taken(jump, x):
+        pf = x != x
+        cf, zf = x < 0 or pf, x == 0 or pf
+        return dict(zip(jumps, (cf, not cf, cf or zf, not (cf or zf), pf, not pf, zf, not zf)))[jump]
+
+    values = (-1., 0., 1., float("nan"))
+    expressions = {}
+    for name, op in (("<", float.__lt__), ("==", float.__eq__), ("<=", float.__le__),
+                     (">", float.__gt__), (">=", float.__ge__), ("!=", float.__ne__),
+                     ("isunordered", lambda x,y: x!=x or y!=y),
+                     ("islessgreater", lambda x,y: x<y or x>y)):
+        fn = name.startswith("is")
+        expr = name+"(xmm0.f32, f32[rcx])" if fn else "xmm0.f32 "+name+" f32[rcx]"
+        expressions[expr] = [op(x, 0.) for x in values]
+        expressions["!"+expr if fn else "!("+expr+")"] = [not op(x, 0.) for x in values]
+    for mode in ("decompile", "explain"):
+        replies = run(exe, path, [f"{mode} {ip:x} 20" for ip in ips])
+        for (a,b,skip), reply in zip(pairs,replies):
+            body = text(reply)
+            stores = [skip if taken(a,x) else not taken(b,x) for x in values]
+            if len(set(stores)) == 1:
+                assert "ucomiss" in body, (a,b,skip,body)
+                continue
+            store = "mem32[rdx] = eax;" if mode=="decompile" else "[rdx]=eax"
+            assert body.startswith("if (") and (") "+store+"\n") in body, (a,b,skip,body)
+            expr = body[4:body.index(") "+store)]
+            assert expressions.get(expr) == stores and body.count("[rcx]")==1, (a,b,skip,body,stores)
+
+    cases = ("66 0f 2e c1 7a 04 75 02 89 02 c3",
+             "66 0f 2e c1 7a 02 74 02 89 02 c3",
+             "0f 2e 01 7a 04 75 02 89 02 11 d0 c3",  # ADC after the join
+             "45 85 c0 74 05 0f 2e 01 7a 04 75 02 89 02 c3",  # extra entry at JNE
+             "0f 2e 01 7a 06 75 02 89 02 89 0a c3",  # different destinations
+             "0f 2e 01 7a 02 74 02 11 d0 c3")  # CF needed on the bypass
+    image, ips = program([bytes.fromhex(code) for code in cases])
+    path.write_bytes(image)
+    equal, unequal, *kept = map(text,run(exe,path,[f"explain {ip:x} 20" for ip in ips]))
+    assert "if (xmm0.f64 == xmm1.f64)" in equal and "if (xmm0.f64 != xmm1.f64)" in unequal
+    assert all("ucomiss" in body for body in kept), kept
+
+
+def check_compact_label(exe, root):
+    from test_native_callsite import run, text
+
+    path = root/"discount.dll"
+    path.write_bytes(program([bytes.fromhex("75 02 8b 01 89 02 31 c0 c3")])[0])
+    full, first, load, label, store, expanded, again = run(exe, path, [
+        "explain 1000 20", "explain 1000 1", "next", "next", "asm @1 1",
+        "decompile 1000 20", "explain 1000 20"])
+    assert text(full).splitlines()[:3] == list(map(text, (first,load,label)))
+    assert text(label) == "L1004: [rdx]=eax" and text(store) == "mov [rdx], eax"
+    assert store["lines"][0]["rva"] == label["lines"][0]["rva"] == 0x1004
+    assert "L1004:\nmem32[rdx] = eax;" in text(expanded)
+    assert text(again) == text(full)
+
+
 def check_detached(exe, root):
     code = "85 c9 74 04 89 42 08 c3 89 02 eb f8"
     image, sites = program([bytes.fromhex(s) for s in (
@@ -196,4 +292,7 @@ if __name__ == "__main__":
         check_regions(Path(sys.argv[1]).resolve(), Path(folder))
         check_shared_closes(Path(sys.argv[1]).resolve(), Path(folder))
         check_detached(Path(sys.argv[1]).resolve(), Path(folder))
+        check_status_reads(Path(sys.argv[1]).resolve(), Path(folder))
+        check_float_pairs(Path(sys.argv[1]).resolve(), Path(folder))
+        check_compact_label(Path(sys.argv[1]).resolve(), Path(folder))
     print("[PASS] nested branches, loops, paging and alternate entries")

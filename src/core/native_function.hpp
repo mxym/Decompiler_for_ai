@@ -38,9 +38,11 @@ struct FunctionOp {
     const OperandNames *names = nullptr;
     std::uint32_t incoming = 0;
     std::uint16_t flags_index = 0;
-    std::uint8_t comparisons : 7 = 0;
+    enum Pair : std::uint8_t { Single, Either, Bypass };
+    std::uint8_t comparisons : 3 = 0;
     std::uint8_t tests_result : 1 = 0;
-    unsigned branch_edges() const { return comparisons ? comparisons : 1u; }
+    Pair pair : 2 = Single;
+    unsigned branch_edges() const { return pair==Either ? 2u : comparisons ? comparisons : 1u; }
     bool folded : 1 = false;
     bool hide_label : 1 = false;
     bool loop_head : 1 = false;
@@ -132,6 +134,7 @@ struct BodyRow {
     std::uint16_t compact_count = 1;
     bool compact : 1 = false;
     bool repeated_call : 1 = false;
+    bool compact_label : 1 = false;
     std::uint8_t indented = 0;
     RegionForm region = RegionForm::None;
     std::uint8_t result_bits = 0;

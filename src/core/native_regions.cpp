@@ -201,7 +201,8 @@ void structure_regions(const Image &image,const FunctionCode &code,FunctionBody 
             continue;
         }
         auto begin=std::next(branch);
-        if (begin==end || begin->first!=after || !single_entry(image,code,begin,marker.rva)) continue;
+        if (begin==end || begin->first!=after ||
+            !single_entry(image,code,begin,marker.rva,op.pair==FunctionOp::Bypass)) continue;
         const bool covered=covered_join(rows,first,last);
         auto close=last;
         auto &bridge=rows[last-1];

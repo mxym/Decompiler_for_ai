@@ -653,7 +653,8 @@ def check_explain_cases(exe, directory, program):
     for name in ("still_read", "partial_write", "call", "address_read"):
         assert "eax=[rcx]\n[rdx]=eax" in auto[name], (name, auto[name])
     assert "rax=[rcx]\n[rax]=rax" in auto["store_address"]
-    assert f"eax=[rcx]\nL{addr['store_entry'] + 8:x}:\n[rdx]=eax" in auto["store_entry"]
+    assert f"eax=[rcx]\nL{addr['store_entry'] + 8:x}: [rdx]=eax" in auto["store_entry"]
+    assert f"L{addr['store_entry'] + 8:x}:\nmem32[rdx] = eax;" in full["store_entry"]
     assert "ah=[rcx]\n[rdx]=ah" in auto["byte_alias"]
     assert "mem8[rcx]=1\nmem32[rdx]=2\neax=u8([rcx])" in auto["width"]
     assert "[rcx]+=eax\nedx+=[rdx]\nmem32[rcx]+=7" in auto["update_width"]
