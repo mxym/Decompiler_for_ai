@@ -594,6 +594,49 @@ def check_explain_cases(exe, directory, program):
         "cmp_loaded_alt": "75 05 44 0f b7 41 0a 44 39 c2 7f 03 89 51 04",
         "cmp_loaded_nested": "85 d2 74 0a 44 8d 41 f9 41 83 f8 01 76 04 89 11 eb 02 89 0a",
         "cmp_loaded_chain": "44 0f b7 41 0a 44 39 c2 7f 09 83 79 08 00 74 03 89 51 04",
+        "scale_shl": "c1 e2 04",
+        "scale_shr": "c1 ea 04",
+        "scale_sar": "c1 fa 04",
+        "scale_move": "89 ca c1 ea 03",
+        "scale_bit": "44 0f b6 41 08 41 83 e0 0f",
+        "scale_product": "4c 63 c0 4d 6b c0 38",
+        "scale_address": "44 8d 42 01 41 c1 e0 04",
+        "scale_negative": "6b c1 f9",
+        "scale_wide": "48 69 c1 feffffff",
+        "scale_memory": "48 6b 41 08 ff",
+        "scale_source": "8b 02 d1 f8",
+        "scale_one": "d1 e8",
+        "scale_zero": "c1 e8 20",
+        "scale_cl": "d3 e8",
+        "scale_carry": "c1 e8 04 11 d0",
+        "scale_overflow": "6b c1 03 70 02 89 02",
+        "scale_branch": "c1 e8 03 74 02 89 02",
+        "scale_entry": "75 02 89 ca c1 ea 03",
+        "scale_alias": "44 0f b6 41 08 45 01 c0",
+        "scale_other": "89 d0 6b c1 09",
+        "scale_unsupported": "66 c1 e8 05",
+        "scale_sp": "48 8b 21 48 c1 ec 03",
+        "scale_static": "48 8b 05 f9ffffff 48 c1 e8 04",
+        "scale_cond": "c1 e8 01 74 02 11 d0",
+        "chain_pack": "c1 e1 10 09 d1",
+        "chain_product": "6b c2 0f 44 01 d8",
+        "chain_field": "8b 41 08 c1 e0 0c 05 0088ffff",
+        "chain_sign": "29 d0 c1 f8 02",
+        "chain_zero": "01 d0 c1 e8 02",
+        "chain_signed_load": "0f be 41 08 c1 e8 03 09 d0",
+        "chain_wide": "48 63 c2 48 6b c0 38 48 01 c8",
+        "chain_base": "48 8d 44 92 fc",
+        "chain_address32": "67 48 8d 44 52 fc",
+        "chain_negative": "48 83 e8 f8",
+        "chain_min": "48 05 00000080",
+        "chain_memory": "c1 e1 10 0b 0a",
+        "chain_alias": "c1 e1 10 01 c9",
+        "chain_partial": "d1 e1 66 09 d1",
+        "chain_narrow": "66 83 c1 02 66 09 d1",
+        "chain_entry": "74 03 c1 e1 10 09 d1",
+        "chain_flags": "c1 e1 10 01 d1 72 02 89 0a",
+        "chain_bound": "c1 e1 10 09 d1 31 c1",
+        "chain_static": "8b 05 faffffff c1 e0 10 09 d0",
         "consumed": "44 8b 01 44 01 c2 45 31 c0",
         "consumed_live": "44 8b 01 44 01 c2 44 89 01 45 31 c0",
         "consumed_flags": "44 8b 01 44 01 c2 11 d0 45 31 c0",
@@ -685,6 +728,45 @@ def check_explain_cases(exe, directory, program):
     for suffix in ("live", "partial", "memory", "duplicate", "alt"):
         case = auto["cmp_loaded_"+suffix]
         assert "r8d=u16([rcx+10])" in case and case.count("[rcx+10]") == 1, case
+    assert "edx<<=4" in auto["scale_shl"] and "edx>>=4" in auto["scale_shr"]
+    assert "edx=i32(edx)>>4" in auto["scale_sar"] and "edx=u32(ecx)>>3" in auto["scale_move"]
+    assert "r8d=u8([rcx+8]) & 15" in auto["scale_bit"]
+    assert "r8 = u64(i32(eax)) * 56;" in full["scale_product"]
+    assert "r8d=u32(rdx+1)<<4" in auto["scale_address"]
+    assert "eax = ecx * -7;" in full["scale_negative"] and "rax = rcx * -2;" in full["scale_wide"]
+    assert "rax = mem64[rcx+8] * -1;" in full["scale_memory"]
+    assert "eax=i32([rdx])>>1" in auto["scale_source"] and "eax>>=1" in auto["scale_one"]
+    assert "eax>>=3\nif (eax)" in auto["scale_branch"]
+    assert "if (ZF) edx=ecx\nedx>>=3" in auto["scale_entry"]
+    assert "r8d=u8([rcx+8])\nr8d+=r8d" in auto["scale_alias"]
+    assert "eax=edx\neax=ecx*9" in auto["scale_other"]
+    assert "rsp=[rcx]\nrsp>>=3" in auto["scale_sp"]
+    for suffix in ("zero", "cl", "carry", "overflow", "unsupported", "cond"):
+        assert "asm {" in full["scale_"+suffix], (suffix, full["scale_"+suffix])
+    site = addr["scale_static"]
+    merged, raw = session([f"decompile {site:x} 1 1", f"function-asm {site:x} 1 5"])
+    assert merged["lines"][0]["rva"] == site+4 and f"mem64[image+0x{site+4:x}]" in content(merged), merged
+    assert raw["lines"][0]["rva"] == site+11 and "shr rax" in content(raw), raw
+    assert "ecx=(ecx<<16)|edx" in auto["chain_pack"]
+    assert "eax=(edx*15)+r11d" in auto["chain_product"]
+    assert "eax=(u32([rcx+8])<<12)-0x7800" in auto["chain_field"]
+    assert "eax=i32(eax-edx)>>2" in auto["chain_sign"]
+    assert "eax=u32(eax+edx)>>2" in auto["chain_zero"]
+    assert "eax=(u32(i8([rcx+8]))>>3)|edx" in auto["chain_signed_load"]
+    assert "rax=(u64(i32(edx))*56)+rcx" in auto["chain_wide"]
+    assert "rax=rdx*5-4" in auto["chain_base"]
+    assert "rax=u32(edx*3-4)" in auto["chain_address32"]
+    assert "rax+=8" in auto["chain_negative"] and "rax-=0x80000000" in auto["chain_min"]
+    assert "ecx<<=16\necx|=[rdx]" in auto["chain_memory"]
+    assert "ecx<<=16\necx+=ecx" in auto["chain_alias"]
+    assert "ecx<<=1\ncx|=dx" in auto["chain_partial"] and "cx+=2\ncx|=dx" in auto["chain_narrow"]
+    assert "ecx<<=16\necx|=edx" in auto["chain_entry"]
+    assert "asm { add ecx, edx" in full["chain_flags"]
+    assert "ecx=(ecx<<16)|edx\necx^=eax" in auto["chain_bound"]
+    site = addr["chain_static"]
+    merged, raw = session([f"decompile {site:x} 1 1", f"function-asm {site:x} 1 6"])
+    assert merged["lines"][0]["rva"] == site+4 and f"mem32[image+0x{site+4:x}]" in content(merged), merged
+    assert raw["lines"][0]["rva"] == site+13 and "or eax" in content(raw), raw
     assert "edx+=[rcx]\nr8d=0" in auto["consumed"] and "r8d=[rcx]" not in auto["consumed"]
     assert "r8d = mem32[rcx];\nedx += r8d;" in full["consumed"]
     assert "r8d=[rcx]\nedx+=r8d" in auto["consumed_live"] and "[rcx]=r8d" in auto["consumed_live"]

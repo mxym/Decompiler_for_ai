@@ -805,7 +805,11 @@ void Project::bind(const Image &image,U32 entry,FunctionCode &code,const FieldCa
                 const auto expr=path.root ? path.select(named->name) :
                     std::string(ZydisRegisterGetString(v.mem.base))+"->"+named->name;
                 auto &names=code.operand_names[ip];
-                names.field=named->access(expr,v.size,within);
+                if (named->floating() && named->bits==v.size) {
+                    names.floating_bits=static_cast<std::uint8_t>(v.size);
+                    names.field=expr;
+                    if (named->array_count) names.field+=named->subscript(within);
+                } else names.field=named->access(expr,v.size,within);
                 op.names=&names;
             }
             if (m==ZYDIS_MNEMONIC_MOV && i==1 && v.size==64 && path.depth<4 &&

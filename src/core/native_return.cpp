@@ -1,4 +1,5 @@
 #include "native_function.hpp"
+#include "native_callsite.hpp"
 #include "native_decode.hpp"
 #include <algorithm>
 
@@ -23,11 +24,12 @@ unsigned written(const FunctionOp &op,unsigned prior) {
         op.ops[1].type==ZYDIS_OPERAND_TYPE_REGISTER && op.ops[1].reg.value==dst.reg.value;
     if (!zero) {
         if (dst.actions!=ZYDIS_OPERAND_ACTION_WRITE) return prior;
-        if (m!=ZYDIS_MNEMONIC_MOV && m!=ZYDIS_MNEMONIC_MOVSX && m!=ZYDIS_MNEMONIC_MOVSXD &&
+        const bool product=m==ZYDIS_MNEMONIC_IMUL && ins.operand_count_visible==3;
+        if (!product && m!=ZYDIS_MNEMONIC_MOV && m!=ZYDIS_MNEMONIC_MOVSX && m!=ZYDIS_MNEMONIC_MOVSXD &&
             m!=ZYDIS_MNEMONIC_MOVZX && m!=ZYDIS_MNEMONIC_LEA && m!=ZYDIS_MNEMONIC_POP &&
             m!=ZYDIS_MNEMONIC_MOVD && m!=ZYDIS_MNEMONIC_MOVQ && ins.meta.category!=ZYDIS_CATEGORY_SETCC)
             return prior;
-        if (ins.operand_count_visible==2) {
+        if (ins.operand_count_visible==2 || product) {
             const auto &v=op.ops[1];
             if (v.type==ZYDIS_OPERAND_TYPE_REGISTER &&
                 ZydisRegisterGetLargestEnclosing(ZYDIS_MACHINE_MODE_LONG_64,v.reg.value)==ZYDIS_REGISTER_RAX &&
@@ -37,14 +39,37 @@ unsigned written(const FunctionOp &op,unsigned prior) {
     return std::max<unsigned>(prior,dst.size>=32 ? 64 : dst.size);
 }
 
+using Iter=decltype(FunctionCode::ops)::const_iterator;
+
+// Reserve debug lookups for calls that could actually supply this
+// function's result. The normal data-flow pass below still checks every
+// path, including any other entrances to the epilogue.
+bool near_return(const FunctionCode &code,Iter it,unsigned width,unsigned fp) {
+    for (unsigned left=16;left;--left) {
+        const auto &[ip,op]=*it;
+        if (op.ins.meta.category==ZYDIS_CATEGORY_UNCOND_BR) {
+            if (!op.destination || !op.direct) return false;
+            it=code.ops.find(*op.direct);
+            if (it==code.ops.end()) return false;
+        } else if (++it==code.ops.end() || it->first!=ip+op.ins.length) return false;
+        const auto &next=it->second;
+        if (next.ins.mnemonic==ZYDIS_MNEMONIC_RET) return true;
+        if (next.no_return || next.ins.meta.category==ZYDIS_CATEGORY_CALL) return false;
+        if (fp ? (floating_written(next,0,fp) || !floating_written(next,fp,fp)) :
+                 (written(next,0)>=width || written(next,width)<width)) return false;
+    }
+    return false;
+}
+
 // Intersect at all control-flow joins. Each block's input can decrease
 // only three times, even in a loop. Keep straight-line code allocation-free
 // until an exit or a branch, and never assume unmodelled predecessors.
-std::map<U32,unsigned> exits(const Image &image,const FunctionCode &code,unsigned fp=0) {
-    using Iter=decltype(code.ops)::const_iterator;
+std::map<U32,unsigned> exits(const Image &image,const FunctionCode &code,unsigned width,bool floating=false) {
+    const auto fp=floating ? width : 0u;
     std::vector<std::pair<Iter,unsigned>> pending;
-    std::map<U32,unsigned> joins,returns;
-    if (!code.jumps.empty() || !code.switches.empty()) return {};
+    std::map<U32,unsigned> joins,returns,results;
+    if (!code.jumps.empty()) return {};
+    std::size_t dispatch_budget=code.ops.size()*8+256;
     pending.emplace_back(code.ops.begin(),0);
     while (!pending.empty()) {
         auto [it,bits]=pending.back();
@@ -64,14 +89,40 @@ std::map<U32,unsigned> exits(const Image &image,const FunctionCode &code,unsigne
             }
             if (op.no_return || terminal_instruction(ins,image.pe.subsystem)) break;
             bits=fp ? floating_written(op,bits,fp) : written(op,bits);
-            if (!fp && ins.mnemonic==ZYDIS_MNEMONIC_CALL && op.direct) {
+            if (ins.mnemonic==ZYDIS_MNEMONIC_CALL && op.direct) {
                 auto call=code.known_calls.find(ip);
-                if (call!=code.known_calls.end()) bits=call->second.result_bits;
-                if (image.project && image.project->typed(*op.direct))
-                    bits=image.project->return_width(*op.direct);
+                if (!fp && call!=code.known_calls.end()) bits=call->second.result_bits;
+                const auto target=*op.direct;
+                if (image.project && image.project->typed(target)) {
+                    bits=fp ? 0u : image.project->return_width(target);
+                } else if (!bits && !op.destination && code.bound && !code.inferred &&
+                           (target<code.ops.begin()->first || target>=*code.bound) &&
+                           ins.operand_width==64 && ins.meta.branch_type==ZYDIS_BRANCH_TYPE_NEAR &&
+                           ins.raw.imm[0].is_relative && near_return(code,it,width,fp)) {
+                    auto cached=results.find(target);
+                    if (cached==results.end() && results.size()<8)
+                        cached=results.emplace(target,call_result_width(image,target,floating)).first;
+                    if (cached!=results.end() && (!fp || cached->second==fp)) bits=cached->second;
+                }
             }
             if (ins.meta.category==ZYDIS_CATEGORY_COND_BR || ins.meta.category==ZYDIS_CATEGORY_UNCOND_BR) {
-                if (!op.direct) return {};
+                if (!op.direct) {
+                    auto table=code.switches.find(ip);
+                    if (ins.mnemonic!=ZYDIS_MNEMONIC_JMP || table==code.switches.end() ||
+                        table->second.possible()) return {};
+                    bool complete=true;
+                    table->second.each_transfer([&](U32 target,unsigned) {
+                        if (!complete || !dispatch_budget) { complete=false; return; }
+                        --dispatch_budget;
+                        auto next=code.ops.find(target);
+                        if (next==code.ops.end() || !next->second.incoming) { complete=false; return; }
+                        // A selector or table address can occupy the result
+                        // register. Require a new definition inside the case.
+                        pending.emplace_back(next,0);
+                    });
+                    if (!complete) return {};
+                    break;
+                }
                 if (op.destination) {
                     if (!op.destination->incoming) return {};
                     pending.emplace_back(code.ops.find(*op.direct),bits);
@@ -121,6 +172,23 @@ bool selectable(const FunctionCode &code,const BodyRow &row,const BodyRow &ret,u
 bool anchored(const Image &image,const FunctionCode &code,U32 ip) {
     return code.transfers.contains(ip) ||
         (image.project && (!image.project->comment(ip).empty() || !image.project->label(ip).empty()));
+}
+
+bool final_update(const Image &image,const FunctionCode &code,const BodyRow &row,const BodyRow &ret,unsigned width) {
+    if (row.kind!=Kind::Update || row.indented!=ret.indented || row.count<2 || row.count>3 ||
+        (width!=32 && width!=64)) return false;
+    const auto reg=width==32 ? ZYDIS_REGISTER_EAX : ZYDIS_REGISTER_RAX;
+    auto at=code.ops.find(row.rva);
+    auto pc=std::uint64_t(row.rva);
+    for (unsigned n=0;n<row.count;++n,++at) {
+        if (at==code.ops.end() || at->first!=pc || anchored(image,code,at->first)) return false;
+        const auto &op=at->second;
+        if ((n && op.incoming) || !op.ins.operand_count_visible ||
+            op.ops[0].type!=ZYDIS_OPERAND_TYPE_REGISTER || op.ops[0].reg.value!=reg) return false;
+        pc+=op.ins.length;
+        if (n+1==row.count && &op!=row.op) return false;
+    }
+    return pc==ret.rva;
 }
 
 // A SETcc produces a full-register 0 or 1 only when the other bits
@@ -260,7 +328,7 @@ void identify_results(const Image &image,const FunctionCode &code,FunctionBody &
     if (const auto fp=code.return_hint.floating_bits();fp && !declared) {
         for (const auto &[ip,op]:code.ops)
             if (op.ins.meta.category==ZYDIS_CATEGORY_CALL && op.destination) return;
-        const auto available=exits(image,code,fp);
+        const auto available=exits(image,code,fp,true);
         for (auto &row:body.rows) {
             if (row.kind!=Kind::Statement || row.op->ins.mnemonic!=ZYDIS_MNEMONIC_RET ||
                 row.op->ins.operand_width!=64 || row.op->ins.meta.branch_type!=ZYDIS_BRANCH_TYPE_NEAR ||
@@ -280,7 +348,7 @@ void identify_results(const Image &image,const FunctionCode &code,FunctionBody &
         for (const auto &[ip,op]:code.ops)
             if (op.ins.meta.category==ZYDIS_CATEGORY_CALL && op.destination) return;
     } else body.candidate_bits=static_cast<std::uint8_t>(width);
-    const auto available=typed ? exits(image,code) : std::map<U32,unsigned>{};
+    const auto available=typed ? exits(image,code,width) : std::map<U32,unsigned>{};
     bool erased=false;
     auto &rows=body.rows;
     for (std::size_t i=0;i<rows.size();++i) {
@@ -293,9 +361,10 @@ void identify_results(const Image &image,const FunctionCode &code,FunctionBody &
         const bool local=i && !ret.op->incoming && !anchored(image,code,ret.rva);
         const bool boolean=local && zeroed_comparison(image,code,rows,i);
         const bool combine=local &&
-            (boolean || is_result(rows[i-1],ret,width) || selectable(code,rows[i-1],ret,width));
+            (boolean || is_result(rows[i-1],ret,width) || selectable(code,rows[i-1],ret,width) ||
+             (typed && final_update(image,code,rows[i-1],ret,width)));
         auto &at=combine ? rows[i-1] : ret;
-        if (at.kind!=Kind::Select) at.kind=Kind::ReturnValue;
+        if (at.kind!=Kind::Select && at.kind!=Kind::Update) at.kind=Kind::ReturnValue;
         at.result_bits=static_cast<std::uint8_t>(width);
         if (boolean) {
             at.rva=rows[i-2].rva;

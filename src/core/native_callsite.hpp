@@ -5,6 +5,7 @@ namespace dfa::native {
 // A local automatic declaration with confirmed target identity, input
 // registers and a full-width return. The layout remains callee-owned.
 std::unique_ptr<Project> call_result_layout(const Image &image,std::uint32_t target);
+unsigned call_result_width(const Image &image,std::uint32_t target,bool floating);
 // A grouped call retains the first contributing instruction as its anchor.
 void fold_call_sites(const Image &image,FunctionCode &code,FunctionBody &body,std::uint32_t entry);
 using RenderStatement=std::string(*)(const Image &,std::uint32_t,const FunctionOp &,bool,bool);

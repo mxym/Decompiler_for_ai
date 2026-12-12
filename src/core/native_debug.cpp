@@ -741,13 +741,21 @@ std::span<const U32> argument_registers(bool sysv) {
 }
 
 struct Builder {
-    struct FieldType { std::string spelling; U32 bytes=0,embedded=0,array_count=0,union_id=0; };
+    struct FieldType {
+        std::string spelling;
+        U32 bytes=0,embedded=0,array_count=0,union_id=0;
+        bool floating() const { return spelling=="f32" || spelling=="f64"; }
+    };
     struct Record { std::string name; U32 offset,bytes; bool nested; };
     const Unit &unit;
     std::vector<Record> records;
     DebugTypes::Function result;
     std::array<U32,4> enclosing{};
     U32 examined=0;
+    // Additional scalar leaves must not displace later pointer fields
+    // from a large record or stop traversal of the next record early.
+    U32 floating_members=0;
+    bool members_full() const { return result.members.size()>=256+floating_members; }
 
     FieldType type(U32 offset,unsigned level=0,bool parameter=false) {
         if (!offset) return {};
@@ -807,12 +815,16 @@ struct Builder {
                 if (reference || !(die.size==1 || die.size==2 || die.size==4 || die.size==8)) return {};
                 const auto boolean=die.encoding==2 && die.size==1;
                 const auto sign=die.encoding==5 || die.encoding==6;
-                if (!boolean && !sign && die.encoding!=7 && die.encoding!=8) return {};
+                // A floating member has a known extent without implying an
+                // integer ABI slot for a floating argument or result.
+                const auto fp=level && !pointers && !enumeration && die.encoding==4 &&
+                              (die.size==4 || die.size==8);
+                if (!boolean && !sign && !fp && die.encoding!=7 && die.encoding!=8) return {};
                 if (enumeration) {
                     const auto e=enumeration->encoding;
                     if (boolean || enumeration->size!=die.size || (e && (e<=6)!=sign)) return {};
                 }
-                auto spelling=boolean ? std::string("bool") : (sign ? "i" : "u")+std::to_string(8*die.size);
+                auto spelling=boolean ? std::string("bool") : (fp ? "f" : sign ? "i" : "u")+std::to_string(8*die.size);
                 if (pointers) return pointer(spelling);
                 if (array_count) {
                     const U64 bytes=U64(array_count)*die.size;
@@ -1033,8 +1045,8 @@ struct Builder {
             require(child.location<die.size);
             require(value.bytes<=die.size-child.location);
             end_bit=8ull*(child.location+std::max(1u,value.bytes));
-            if (!value.bytes || result.members.size()>=256) return;
-            if (value.array_count && child.size && child.size!=value.bytes) return;
+            if (!value.bytes || members_full() || (value.floating() && floating_members>=128)) return;
+            if ((value.array_count || value.floating()) && child.size && child.size!=value.bytes) return;
             const auto name=unit.name(child);
             if (!identifier(name) || prefix.size()+name.size()>96) return;
             const auto path=prefix+std::string(name);
@@ -1046,9 +1058,11 @@ struct Builder {
             for (auto it=result.members.rbegin();it!=result.members.rend() && it->record==record.name;++it)
                 require(it->field.name!=path);
             if (!value.spelling.empty()) {
+                if (value.floating()) ++floating_members;
                 result.members.push_back({record.name,base+child.location,{value.spelling,path},record.bytes,
                                           value.array_count,value.union_id});
-                if (fields && !value.union_id)
+                // Untyped local names cannot preserve a bit-pattern cast.
+                if (fields && !value.union_id && !value.floating())
                     fields->push_back({path,base+child.location,value.bytes,value.array_count});
             }
         });
@@ -1215,7 +1229,7 @@ struct Builder {
                     const Record record{{},value.embedded,value.bytes,false};
                     try { probe.members(record,unit.get(value.embedded),0,0,{},&fields); }
                     catch (const Unavailable &) { fields.clear(); }
-                } else if (!value.union_id) {
+                } else if (!value.union_id && !value.floating()) {
                     fields.push_back({{},0,value.bytes,value.array_count});
                 }
             }
@@ -1355,14 +1369,14 @@ struct Builder {
         // Limit traversal to the prototype and one nested record pointer.
         // Self-references reuse an existing record without walking it again.
         auto expand=[&](std::size_t first) {
-            for (auto i=first;i<records.size() && result.members.size()<256;++i) {
+            for (auto i=first;i<records.size() && !members_full();++i) {
                 const auto record=records[i]; // traversal can append to records
                 members(record,unit.get(record.offset),0,0,{});
             }
         };
         expand(0);
         const auto original=result.members.size();
-        if (original<256 && !result.parameters.empty()) {
+        if (!members_full() && !result.parameters.empty()) {
             try {
                 const auto first=records.size();
                 aliases(fn,sysv);

@@ -73,7 +73,7 @@ def record(kind, payload=b""):
 def types(pointer=0x1000c, customer=b"Customer", callback=0x2009, storage=b"code", union=b"Code",
           reference=0x1002c, referent=0x2006, array_kind=0x1503, element=0x21, index=0x23, extent=4,
           method=None, enum_base=None, enum_flags=0, enum_list=0x202d, zero_return=None, result_type=0x75,
-          part_fields=0x2022):
+          part_fields=0x2022, floating=False, inherit=None, distant=None, overlap=None):
     def member(name, tid, offset):
         data = pack("<HHIH", 0x150d, 3, tid, offset) + name + b"\0"
         return data + bytes(range(0xf0 + (-len(data) % 4), 0xf0, -1))
@@ -87,10 +87,10 @@ def types(pointer=0x1000c, customer=b"Customer", callback=0x2009, storage=b"code
     first = record(0x1201, bytes(4)) * 4096
     quantity = 0x75 if enum_base is None else 0x202c
     fields = b"".join([member(b"buyer", 0x2003, 0), member(b"quantity", quantity, 8),
-                       member(b"price", 0x75, 12), member(b"rebate", 0x75, 16),
+                       member(b"price", 0x40 if floating else 0x75, 12), member(b"rebate", 0x75, 16),
                        member(b"paid", 0x75, 20), member(b"state", 0x75, 24),
                        member(b"verified", 0x200e, 28), member(b"active", 0x200f, 28),
-                       member(b"header", 0x2013, 32), member(storage, 0x201c, 56),
+                       member(b"header", 0x2013, 32), member(storage, 0x41 if floating else 0x201c, 56),
                        member(b"ready", 0x30, 64), member(b"wide", 0x2025, 72)])
     items = [
         record(0x1203, member(b"tier", 0x21, 4) + member(b"month", 0x10, 6)),
@@ -164,12 +164,58 @@ def types(pointer=0x1000c, customer=b"Customer", callback=0x2009, storage=b"code
         assert len(items) == 0x2c
         items += [record(0x1201, pack("<I", 0)),
                   record(0x1008, pack("<IHHI", zero_return, 0, 0, 0x202c))]
+    if inherit:
+        assert method == "instance" and not floating
+        split = fields.index(member(storage, 0x201c, 56))
+        parent = 0x2000 + len(items) + 1
+        items += [record(0x1203, fields[:split]),
+                  struct(b"orders::Base", 9, parent-1, 64 if inherit == "overlap" else 56)]
+        target = {"recursive": 0x202c, "unknown": 0x3000}.get(inherit, parent)
+        bases = pack("<HHIH", 0x1400, 3, target, 8 if inherit == "adjust" else 0) + b"\xf2\xf1"
+        own = fields[split:]
+        if inherit == "multiple":
+            bases += bases
+        elif inherit == "virtual":
+            bases = pack("<HHIIHH", 0x1401, 3, parent, 0x2007, 0, 4)
+        elif inherit == "hidden":
+            own = own.replace(member(b"ready", 0x30, 64), member(b"header", 0x30, 64))
+            own += pack("<HHI", 0x150e, 3, 0x75) + b"quantity\0\xf3\xf2\xf1"
+        elif inherit == "partial":
+            own += pack("<HH", 0x7777, 0)
+        items[4] = record(0x1203, bases + own)
+        count = 4 + int(inherit in ("multiple", "hidden", "partial"))
+        items[5] = struct(b"Invoice", count, 0x2004, 88)
+        items[0x2c] = struct(b"orders::Invoice", count, 0x2004, 88)
+    if overlap == "customer":
+        items[0] = record(0x1203, member(b"tier", 0x21, 4) + member(b"ratio", 0x40, 4))
+    if overlap == "invoice":
+        items[4] = record(0x1203, fields.replace(member(b"price", 0x75, 12), member(b"price", 0x75, 8)))
+    if distant:
+        # Put the Customer definition 4098 type indices before its
+        # declaration. A second, incompatible layout must veto both.
+        dummy = record(0x1201, bytes(4))
+        definition = items[1]
+        if distant == "conflict":
+            definition = struct(customer, 2, 0x2000, 16)
+        else:
+            items[1] = dummy
+        if distant == "identity":
+            definition = record(0x1505, pack("<HHIIIH", 2, 0x200, 0x2000, 0, 0, 8) +
+                                customer + b"\0.?AUCustomer@other@@\0")
+        first = definition + first[len(dummy):]
+        if distant != "small":
+            items += [dummy] * (131072 if distant == "large" else 4608)
     records = first + b"".join(items)
     hashes = bytearray(4 * (4096 + len(items)))
     # V1 buckets for full definitions in an MSVC-generated billing PDB.
     pack_into("<I", hashes, 4*4097, 0x2e265)
     pack_into("<I", hashes, 4*4101, 0x3c8b9)
     pack_into("<I", hashes, 4*(4096+0x1b), 0xbfe0)
+    if distant:
+        pack_into("<I", hashes, 0, 0x2e265)
+        if distant == "crowded":
+            for i in range(1, 130):
+                pack_into("<I", hashes, 4*i, 0x2e265)
     hdr = pack("<IIIIIHHIIIIIIII", 20040203, 56, 0x1000, 0x2000+len(items), len(records),
                6, 0xffff, 4, 0x3ffff, 0, len(hashes), len(hashes), 16, 0, 0)
     return hdr+records, hashes+pack("<IIII", 0x1000, 0, 0x2000, len(first))
@@ -277,16 +323,17 @@ def pdb(guid=GUID, age=AGE, dbi_age=AGE, public=None, stack=b"", **options):
     if public:
         streams.extend(public)
     directory = pack("<I", len(streams)) + b"".join(pack("<I", len(s)) for s in streams)
-    pages = [bytearray(512) for _ in range(5)]
+    block = 4096 if options.get("distant") else 512
+    pages = [bytearray(block) for _ in range(5)]
     for data in streams:
-        for start in range(0, len(data), 512):
+        for start in range(0, len(data), block):
             directory += pack("<I", len(pages))
-            pages.extend((data[start:start+512].ljust(512, b"\0"), bytes(512)))
-    assert len(directory) <= 512
+            pages.extend((data[start:start+block].ljust(block, b"\0"), bytes(block)))
+    assert len(directory) <= block
     pages[4][:len(directory)] = directory
     pack_into("<I", pages[3], 0, 4)
     pages[0][:32] = b"Microsoft C/C++ MSF 7.00\r\n\x1aDS\0\0\0"
-    pack_into("<IIIIII", pages[0], 32, 512, 1, len(pages), len(directory), 0, 3)
+    pack_into("<IIIIII", pages[0], 32, block, 1, len(pages), len(directory), 0, 3)
     return b"".join(pages)
 
 def check(exe, root):
@@ -392,6 +439,14 @@ def check(exe, root):
     assert "bill->header.rates[2]" in body(query("--fields=1190"))
     local.write_bytes(pdb(element=0x71))
     assert "bill->header.rates[1]" in body(query("--fields=1150"))
+    # Integer arithmetic on the object representation is not an FP multiply.
+    local.write_bytes(pdb(floating=True, element=0x40))
+    assert "bill->quantity * bits32(bill->price)" in body(query("--explain=1000"))
+    assert body(query("--explain=10e0")) == "return bits64(bill->code)"
+    assert body(query("--fields=10e0")) == "bill->code +0x38 read64"
+    assert "bill->code" not in body(query("--explain=10f0"))
+    assert "bits32(bill->header.rates[0])" in body(query("--explain=1180"))
+    assert "rates" not in body(query("--fields=1150"))
     # MASM labels can share a void() placeholder even when the code
     # consumes RCX and returns EAX. Other languages keep genuine void().
     for kind in (1, 0x1013, 0x1116, 0x113c):
@@ -456,6 +511,42 @@ def check(exe, root):
     for data in (pdb(customer=b"Different"), pdb(pointer=0x1002c)):
         local.write_bytes(data)
         assert "->tier" not in body(query("--explain=1010"))
+
+    # A far TPI entry can identify a small record. The same spelling
+    # with different type identity or multiple layouts is insufficient.
+    for case in ("small", "indexed", "identity", "conflict", "crowded", "large"):
+        local.write_bytes(pdb(distant=case))
+        answer = query("--explain=1010")
+        assert "PDB " in answer["scope"], (case, answer)
+        assert ("->tier" in body(answer)) == (case in ("small", "indexed")), (case, answer)
+
+    # An ambiguous pointee must not leak partial field names or discard
+    # the separately verified pointer signature and unrelated records.
+    local.write_bytes(pdb(overlap="customer"))
+    assert query("--explain=entry") == subtotal
+    buyer = body(query("--explain=1010"))
+    assert "bill->buyer" in buyer and "tier" not in buyer and "ratio" not in buyer
+    local.write_bytes(pdb(overlap="invoice"))
+    issue = query("--explain=entry")
+    assert issue["scope"] == subtotal["scope"] and "bill->" not in body(issue)
+    local.write_bytes(pdb(method="instance", result_type=0x2006, overlap="invoice"))
+    assert "PDB " not in query("--explain=1140")["scope"]  # by-value record result
+
+    # A complete nonvirtual base can supply both the receiver and an
+    # embedded field. A declaration can hide the entire inherited path.
+    local.write_bytes(pdb(method="instance", inherit="direct"))
+    assert body(query("--explain=1140")) == "return u32(this->quantity + item->price)"
+    assert body(query("--explain=1090")) == "return bill->header.totals.fee"
+    local.write_bytes(pdb(method="instance", inherit="hidden"))
+    hidden = body(query("--explain=1140"))
+    assert "quantity" not in hidden and "item->price" in hidden
+    assert "totals" not in body(query("--fields=1090"))
+    for case in ("adjust", "overlap", "multiple", "virtual", "recursive", "unknown", "partial"):
+        local.write_bytes(pdb(method="instance", inherit=case))
+        answer = query("--fields=1140")
+        assert "PDB " in answer["scope"] and "quantity" not in body(answer), (case, answer)
+        if case != "virtual":
+            assert "bill->ready" in body(query("--fields=1100"))
 
     decorated = b"?mix@Invoice@orders@@QEAAIPEBU12@@Z"
     dll.write_bytes(image(external, decorated))

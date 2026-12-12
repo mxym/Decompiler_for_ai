@@ -545,6 +545,17 @@ def check_msvc_returns(exe, root):
         ("?masked@@YANNN@Z", "f64", "62 f1 f7 09 58 c2 c3"),
         ("?"+"a"*248+"@@YAHXZ", "i32", "8d 41 07 c3"),  # exactly 256
     ]
+    first_forward = len(known)
+    known += [
+        ("?forwardCount@@YAHH@Z", "i32", "48 83 ec 28 e8 00 00 00 00 48 83 c4 28 c3"),
+        ("?forwardRate@@YAMHMM@Z", "f32", "48 83 ec 28 e8 00 00 00 00 48 83 c4 28 c3"),
+        ("?wrongRate@@YANHMM@Z", "f64", "48 83 ec 28 e8 00 00 00 00 48 83 c4 28 c3"),
+        ("?bypassCount@@YAHH@Z", "i32", "85 c9 74 05 e8 00 00 00 00 c3"),
+        ("?voidCount@@YAHH@Z", "i32", "48 83 ec 28 e8 00 00 00 00 48 83 c4 28 c3"),
+        ("?chooseRate@@YANHNN@Z", "f64", "85 c9 74 05 0f 28 c1 eb 03 0f 28 c2 c3"),
+        ("?maybeRate@@YANHNN@Z", "f64", "85 c9 74 05 0f 28 c0 eb 03 0f 28 c2 c3"),
+        ("?wrongWidth@@YA_JH@Z", "i64", "48 83 ec 28 e8 00 00 00 00 48 83 c4 28 c3"),
+    ]
     bad = [
         "?state@Invoice@market@@QEBA?AW4Status@2@XZ", "?initial@Invoice@market@@QEBADXZ",
         "?policy@market@@YAP6AHAEBULine@1@@ZXZ", "?selector@Invoice@market@@QEBAPEQLine@2@HXZ",
@@ -556,6 +567,9 @@ def check_msvc_returns(exe, root):
         "?duplicate@@YAHXZ", "?duplicate@@YAHXZ", "?alias@@YAHXZ", "",
     ]
     data, entries = program([bytes.fromhex(code) for _, _, code in known] + [b"\xc3"]*len(bad))
+    for i, target in ((0, 5), (1, 10), (2, 10), (3, 5), (4, 1), (7, 5)):
+        entry = entries[first_forward+i]
+        struct.pack_into("<i", data, 0x200+entry-0x1000+5, entries[target]-entry-9)
     names = [name for name, _, _ in known] + bad
     table = sorted([(s, entry) for s, entry in zip(names, entries) if s] +
                    [("?other@@YAXXZ", entries[-2])])  # two names at the same address
@@ -580,6 +594,12 @@ def check_msvc_returns(exe, root):
     assert "return xmm0.f32" in text(answers[10]), answers[10]
     for row in answers[11:16]:
         assert "return " not in text(row), row
+    forwarded = answers[first_forward:len(known)]
+    assert "return eax" in text(forwarded[0]), forwarded[0]
+    assert "return xmm0.f32" in text(forwarded[1]), forwarded[1]
+    assert "return xmm0.f64" in text(forwarded[5]), forwarded[5]
+    for i in (2, 3, 4, 6, 7):
+        assert "return " not in text(forwarded[i]), forwarded[i]
     full, raw = run(exe, path, ["decompile 10a0", "function-asm 10a0"])
     assert "return xmm0.f32;" in text(full) and "return " not in text(raw)
     for name, row in zip(bad, answers[len(known):]):
@@ -590,6 +610,39 @@ def check_msvc_returns(exe, root):
     assert "MSVC export return bool" in full["scope"]
     override, = run(exe, path, ["explain 1000"], "1000 u32 manual(u32 amount)\n")
     assert "MSVC export" not in override["scope"], override
+
+
+def check_switch_returns(exe, root):
+    path = root/"discounts.dll"
+    body = bytearray(b"\xcc"*0x58)
+    body[:0x18] = bytes.fromhex("4c 8d 05 49 00 00 00 0f b6 02 83 f8 01 77 21 49 63 04 80 4c 01 c0 ff e0")
+    body[0x18:0x1f] = bytes.fromhex("b8 0b000000 eb 09")
+    body[0x20:0x27] = bytes.fromhex("b8 16000000 eb 01")
+    body[0x28] = 0xc3
+    body[0x30:0x36] = bytes.fromhex("b8 21000000 c3")
+    struct.pack_into("<ii", body, 0x50, 0x18-0x50, 0x20-0x50)
+    for opcode, covered in ((0xb8, True), (0xba, False)):
+        # MOV EDX on one arm cannot prove a shared EAX result. In
+        # particular the table lookup left a dispatch address in RAX.
+        body[0x20] = opcode
+        path.write_bytes(program([body])[0])
+        full, short, raw = run(exe, path, ["decompile entry 50", "explain entry 50", "function-asm entry 50"],
+                               "1000 i32 amount(u64 order, u8* kind)\n")
+        for item in (short, full):
+            assert "switch (" in text(item) and "return 33" in text(item), item
+            assert ("return eax" in text(item)) == covered, item
+        assert "return " not in text(raw) and "jmp rax" in text(raw), raw
+
+    # A visible store selects the statement renderer, not a leaf ternary.
+    path.write_bytes(program([bytes.fromhex("89 11 85 d2 74 08 8b 41 04 c1 e0 03 09 d0 c3")])[0])
+    spec = "1000 u32 calculate(u32* basis, u32 mask)\n"
+    # Both paths reach the same RET. The arithmetic path cannot claim it.
+    item, = run(exe, path, ["decompile entry 50"], spec)
+    assert "return u32(" not in text(item), item
+    path.write_bytes(program([bytes.fromhex("89 11 85 d2 74 09 8b 41 04 c1 e0 03 09 d0 c3 31 c0 c3")])[0])
+    full, raw = run(exe, path, ["decompile entry 50", "function-asm entry 50"], spec)
+    assert "return u32(" in text(full) and "<< 3" in text(full) and "| mask" in text(full), full
+    assert "shl eax" in text(raw) and "or eax" in text(raw), raw
 
 
 if __name__ == "__main__":
@@ -604,4 +657,5 @@ if __name__ == "__main__":
         check_lifetime_aliases(Path(sys.argv[1]).resolve(), Path(tmp))
         check_names(Path(sys.argv[1]).resolve(), Path(tmp))
         check_msvc_returns(Path(sys.argv[1]).resolve(), Path(tmp))
+        check_switch_returns(Path(sys.argv[1]).resolve(), Path(tmp))
     print("[PASS] native call setup and typed arguments")

@@ -1702,8 +1702,12 @@ unsigned floating_written(const FunctionOp &op,unsigned prior,unsigned width) {
     if (write.zero==15) return width;
     const unsigned lanes=width==32 ? 1 : 3;
     if (!(write.affected&lanes)) return prior;
-    // MOVSS between registers only writes the low 32 bits. Even a full
-    // vector copy is insufficient to establish a scalar type on its own.
+    // An independently known scalar result can arrive via a full-width
+    // register copy. A self-copy establishes no new lanes. This evidence
+    // does not infer a scalar type for an otherwise untyped vector.
+    if (xmm_full_copy(ins) && ins.operand_count_visible==2 && dst.size==128 &&
+        op.ops[1].type==ZYDIS_OPERAND_TYPE_REGISTER && op.ops[1].size==128 &&
+        xmm_id(op.ops[1].reg.value)>0 && (write.affected&lanes)==lanes) return width;
     if (math.bits!=width || (write.affected&lanes)!=lanes) return 0;
     for (unsigned i=0;i<ins.operand_count_visible;++i) {
         const auto &v=op.ops[i];

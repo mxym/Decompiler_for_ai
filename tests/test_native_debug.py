@@ -391,7 +391,7 @@ def linked_call(issue=None, hint=None):
     return data
 
 
-def array_record(*, legacy=False, count=4, offset=4, width=2, issue=None):
+def array_record(*, legacy=False, count=4, offset=4, width=2, issue=None, fp=0):
     # Order has an embedded Line at +8. Line.data is a contiguous u16 array
     # beginning at +2. No array elements are materialized in this fixture.
     va = 0x140001020 if legacy else 0x401020
@@ -432,14 +432,19 @@ def array_record(*, legacy=False, count=4, offset=4, width=2, issue=None):
     abbrev.append(0)
     info += bytes([1, 0x08 if issue in ("fortran", "explicit_zero") else 0x1d])
     scalar = len(info)
-    info += b"\x02\x02\x07"
+    info += bytes([2, width if fp else 2, 7])
+    element = scalar
+    if fp:
+        element = len(info)
+        info += bytes([2, fp, 4])
     array = len(info)
-    info += b"\x03" + u32(scalar) + data
+    info += b"\x03" + u32(element) + data
     info += (b"\x04" + dimension) * (2 if issue == "multi" else 1) + b"\0"
     line = len(info)
-    size = 2 + (0 if issue == "flexible" else 2*min(count, 1 << 24))
+    size = 2 + (0 if issue == "flexible" else (fp or 2)*min(count, 1 << 24))
     info += b"\x05Line\0" + u32(size)
-    info += b"\x06id\0" + u32(scalar) + b"\0"
+    if not fp:
+        info += b"\x06id\0" + u32(scalar) + b"\0"
     info += b"\x06data\0" + u32(array) + b"\x02\0"
     order = len(info)
     info += b"\x05Order\0" + u32(size+8) + b"\x06line\0" + u32(line) + b"\x08\0"
@@ -450,7 +455,7 @@ def array_record(*, legacy=False, count=4, offset=4, width=2, issue=None):
     info[:4] = u32(len(info)-4)
     image = (with_pe if legacy else with_elf)({".debug_info": info, ".debug_abbrev": abbrev})
     start = 0x420 if legacy else 0x220
-    load = {1: b"\x0f\xb6", 2: b"\x0f\xb7", 4: b"\x8b"}[width]
+    load = {1: b"\x0f\xb6", 2: b"\x0f\xb7", 4: b"\x8b", 8: b"\x48\x8b"}[width]
     body = load + bytes([0x81 if legacy else 0x87]) + u32(10+offset) + b"\xc3"
     image[start:start+9] = body.ljust(9, b"\x90")
     return image
@@ -900,6 +905,22 @@ def check(exe, root):
         assert "line.data" not in str(query(array_record(issue=issue))), issue
     assert "order->line.id" in str(query(array_record(issue="flexible", offset=-2)))
     assert "order->line.data[2]" in str(query(array_record(issue="explicit_zero")))
+    for size, legacy in ((4, False), (8, True)):
+        data = array_record(legacy=legacy, width=size, fp=size, offset=size)
+        assert f"bits{8*size}(order->line.data[1])" in str(query(data)["lines"])
+        assert "order->line.data[1]" in str(query(data, "--fields=1020")["lines"])
+        start = 0x420 if legacy else 0x220
+        prefix = 0xf3 if size == 4 else 0xf2
+        field = "order->line.data[1]"
+        lane = f"xmm0.f{8*size}"
+        for op, expr in ((0x10, "xmm0 = {"+field+(",0,0,0}" if size == 4 else ",0}")),
+                         (0x11, field+" = "+lane), (0x58, lane+" += "+field)):
+            data[start:start+9] = bytes([prefix, 0x0f, op, 0x41 if legacy else 0x47,
+                                         10+size, 0x31, 0xc0, 0x90, 0xc3])
+            full = query(data, "--decompile=1020")
+            assert expr in str(full["lines"]) and "bits" not in str(full["lines"]), full
+    for fp, width, offset in ((2, 2, 2), (8, 4, 4), (4, 8, 0), (4, 4, 2)):
+        assert "line.data" not in str(query(array_record(fp=fp, width=width, offset=offset)))
     for kind in ("legacy", "index", "direct"):
         answer = query(cast_record(kind))
         assert "DWARF u16 add_tax(Order* order)" in answer["scope"], answer

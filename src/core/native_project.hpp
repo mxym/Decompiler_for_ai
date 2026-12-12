@@ -16,7 +16,7 @@ class Project {
 public:
     static std::unique_ptr<Project> read(const std::filesystem::path &path,const Image &image);
     static std::unique_ptr<Project> automatic(const Image &image,std::uint32_t entry,
-                                               DebugTypes::ReturnHint *hint=nullptr);
+                                               DebugTypes::ReturnHint *hint=nullptr,bool read_locals=true);
     std::string_view description() const {return source;}
     bool from_pdb() const {return pdb_signature;}
     const DebugTypes::Locals &local_variables() const {return debug_locals;}
@@ -57,8 +57,12 @@ private:
         }
         bool reference() const {return type.ends_with('&');}
         bool storage() const {return !type.ends_with('*') && type.starts_with("bits");}
+        bool floating() const {return type=="f32" || type=="f64";}
         std::string access(std::string text,unsigned read_bits,unsigned within) const {
-            if (array_count) return text+subscript(within);
+            if (array_count) text+=subscript(within);
+            // Even a complete integer read of an FP field observes its
+            // representation. A numeric conversion would change the value.
+            if (floating()) return "bits"+std::to_string(bits)+"("+text+")";
             if (!storage()) return text;
             if (read_bits==bits && !within) return type+"("+text+")";
             return "mem"+std::to_string(read_bits)+"[&"+text+

@@ -84,11 +84,12 @@ std::unique_ptr<Project> Project::read(const std::filesystem::path &path,const I
     return result;
 }
 
-std::unique_ptr<Project> Project::automatic(const Image &image,U32 entry,DebugTypes::ReturnHint *hint) {
+std::unique_ptr<Project> Project::automatic(const Image &image,U32 entry,DebugTypes::ReturnHint *hint,bool read_locals) {
     if (image.go_code(entry)) return {};
     if (!image.debug) image.debug=std::make_unique<DebugTypes>(image);
     DebugTypes::Locals locals;
-    auto info=image.debug->lookup(image,entry,hint,hint ? &locals : nullptr);
+    auto *local_data=hint && read_locals ? &locals : nullptr;
+    auto info=image.debug->lookup(image,entry,hint,local_data);
     const char *origin="DWARF ";
     // Qualified names are permitted only for a matched local PDB.
     // Text project declarations keep their original identifier grammar.
@@ -98,7 +99,7 @@ std::unique_ptr<Project> Project::automatic(const Image &image,U32 entry,DebugTy
         if (!image.pdb) image.pdb=std::make_unique<PdbTypes>(image,*image.input_path);
         DebugTypes::ReturnHint other;
         // A prototype used only to label a call needs no local records.
-        info=image.pdb->lookup(image,entry,hint ? &other : nullptr,hint ? &locals : nullptr);
+        info=image.pdb->lookup(image,entry,hint ? &other : nullptr,local_data);
         if (hint) {
             if (info || (hint->known() && other.known() && (hint->bits!=other.bits || hint->kind!=other.kind)))
                 *hint={};
@@ -108,7 +109,7 @@ std::unique_ptr<Project> Project::automatic(const Image &image,U32 entry,DebugTy
         valid=PdbTypes::valid_name;
     }
     // Never fill a gap or break a tie inside matching debug metadata from
-    // the spelling of an export. A hint is only requested by the frontend.
+    // the spelling of an export.
     if (hint && !info && !hint->known() && !image.debug->available() &&
         (!image.pdb || !image.pdb->available()))
         *hint=DebugTypes::ReturnHint::msvc_export(image,entry);
@@ -139,6 +140,8 @@ std::unique_ptr<Project> Project::automatic(const Image &image,U32 entry,DebugTy
         auto bits=width(v.type,false,valid);
         if (field.array_count && v.type=="char") bits=8;
         if (field.array_count && v.type=="wchar_t") bits=16; // CodeView, Windows
+        if (v.type=="f32") bits=32;
+        if (v.type=="f64") bits=64;
         if (!bits && v.type.starts_with("bits")) {
             bits=number(View(v.type).substr(4)).value_or(0);
             if (bits%8 || bits>8u*1024*1024) return {};

@@ -2,6 +2,7 @@
 #include "native_image.hpp"
 #include "dfa/mapped_file.hpp"
 #include "dfa/zip_name.hpp"
+#include <algorithm>
 #include <array>
 #include <bit>
 #include <cstring>
@@ -413,6 +414,9 @@ struct Types {
     Stream data,hash;
     U32 first,last,buckets=0;
     std::size_t header,end,offsets=0,count=0,values=0;
+    // Guarded by State::mutex. Only materialized for a forward reference
+    // whose hash table is too large for one normal window and <=512 KiB.
+    mutable std::vector<U32> chains;
     explicit Types(const Msf &msf):data(msf.stream(2)) {
         check(data.size>=56);
         header=data.u32(4);
@@ -456,33 +460,65 @@ struct Types {
         const auto p=seek(id);
         return data.copy(p,data.record_size(p,end));
     }
+    U32 head(U32 bucket) const {
+        const auto n=last-first;
+        if (chains.empty()) {
+            // Heads and links are type indices. Zero terminates a chain.
+            // Publish only a complete index, never a prefix of a bad stream.
+            std::vector<U32> index(n*2);
+            Bytes page;
+            for (U32 i=0;i<n;++i) {
+                if (page.empty()) page=hash.window(values+i*4);
+                auto &slot=index[dword(page,0)%n];
+                index[n+i]=slot;
+                slot=first+i;
+                page=page.subspan(4);
+            }
+            chains=std::move(index);
+        }
+        return chains[bucket%n];
+    }
     Tag definition(U32 id) const {
         auto decl=tag(record(id));
         if (!decl.forward) return decl;
-        // C/C++ forward declarations have a different TI. Inspect a
-        // bounded neighborhood of the compact hash array, verifying both
-        // the name and the decorated identity before accepting a layout.
-        const U32 radius=buckets ? 4096 : 64;
-        const auto begin=id-std::min(id-first,radius),stop=std::min(last,id+radius+1);
-        const auto bucket=buckets ? name_hash(decl.name)%buckets : 0;
+        // Forward and complete types have distinct indices. A hash match
+        // only selects candidates, including possible conflicting layouts.
         std::optional<Tag> found;
         unsigned budget=128;
-        Bytes hashes;
-        for (auto i=begin;i<stop;++i) {
-            if (buckets) {
-                if (hashes.empty()) hashes=hash.window(values+(i-first)*4);
-                const auto key=dword(hashes,0);
-                hashes=hashes.subspan(4);
-                if (key!=bucket) continue;
-            }
-            if (i==id) continue;
-            if (!budget--) return decl;
+        const auto consider=[&](U32 i) {
+            if (i==id) return true;
+            if (!budget--) return false;
             const auto pos=seek(i);
-            if (data.u16(pos+2)!=decl.kind) continue;
+            if (data.u16(pos+2)!=decl.kind) return true;
             auto candidate=tag(data.copy(pos,data.record_size(pos,end)));
-            if (candidate.forward || candidate.name!=decl.name || candidate.unique!=decl.unique) continue;
-            if (found && (found->list!=candidate.list || found->size!=candidate.size)) return decl;
+            if (candidate.forward || candidate.name!=decl.name || candidate.unique!=decl.unique) return true;
+            if (found && (found->list!=candidate.list || found->size!=candidate.size)) return false;
             found=std::move(candidate);
+            return true;
+        };
+        constexpr U32 radius=4096,window=2*radius+1;
+        const auto n=last-first,bucket=buckets ? name_hash(decl.name)%buckets : 0;
+        if (buckets && n>window && n<=131072) {
+            unsigned probes=1024;
+            for (auto i=head(bucket);i;i=chains[n+(i-first)]) {
+                if (!probes--) return decl;
+                if (hash.u32(values+(i-first)*4)==bucket && !consider(i)) return decl;
+            }
+        } else {
+            // Include the far edge when the whole table fits one window.
+            // Very large PDBs retain a bounded, local page walk.
+            const U32 reach=!buckets ? 64 : n<=window ? window-1 : radius;
+            const auto begin=id-std::min(id-first,reach),stop=std::min(last,id+reach+1);
+            Bytes page;
+            for (auto i=begin;i<stop;++i) {
+                if (buckets) {
+                    if (page.empty()) page=hash.window(values+(i-first)*4);
+                    const auto key=dword(page,0);
+                    page=page.subspan(4);
+                    if (key!=bucket) continue;
+                }
+                if (!consider(i)) return decl;
+            }
         }
         if (found) return std::move(*found);
         return decl;
@@ -494,6 +530,7 @@ struct Type {
     U32 record=0,embedded=0;
     unsigned bit_count=0,bit_position=0;
     U32 array_count=0;
+    bool floating() const { return name=="f32" || name=="f64"; }
 };
 Type primitive(U32 id) {
     switch (id) {
@@ -527,8 +564,12 @@ Type resolve(const Types &types,U32 id,Use use=Use::Result) {
                 if (id==0x40) return {{},4};
                 if (id==0x70 || id==0x71) return {{},id==0x70 ? 1u : 2u};
             }
-            if (array_bytes) {
-                auto element=primitive(id);
+            // T_REAL32 and T_REAL64 have a known member width, but do
+            // not qualify as integer arguments, results or enum bases.
+            const bool fp=use==Use::Field && !pointers && (id==0x40 || id==0x41);
+            if (array_bytes || fp) {
+                auto element=fp ? (id==0x40 ? Type{"f32",4} : Type{"f64",8}) : primitive(id);
+                if (!array_bytes) return element;
                 if (id==0x70) element={"char",1};
                 if (id==0x71) element={"wchar_t",2};
                 if (!element.size || array_bytes%element.size) return {};
@@ -620,12 +661,17 @@ struct Layout {
         unsigned budget=1024;
         members(types,layout,0,{},0,{},budget);
     }
-    void members(const Types &types,const Tag &layout,U32 base,const std::string &prefix,
+    // A partially decoded list still supplies its own explicit members.
+    // Only a complete list can prove that an inherited name is visible.
+    bool members(const Types &types,const Tag &layout,U32 base,const std::string &prefix,
                  unsigned depth,std::array<U32,4> enclosing,unsigned &member_budget) {
-        if ((layout.kind==Union && !alternatives) || layout.forward || !layout.list || depth>=enclosing.size()) return;
+        if ((layout.kind==Union && !alternatives) || layout.forward || !layout.list || depth>=enclosing.size()) return false;
         check(std::find(enclosing.begin(),enclosing.end(),layout.list)==enclosing.end());
         enclosing[depth]=layout.list;
         std::uint64_t last_bit=0;
+        U32 parent=0,first=layout.size;
+        bool complete=true,vtable=false;
+        std::vector<std::string> declared;
         U32 list=layout.list;
         for (unsigned page=0;page<8 && list && member_budget;++page) {
             const auto rec=types.record(list);
@@ -636,12 +682,14 @@ struct Layout {
                 const auto kind=word(rec,p);
                 if (kind==Index) {
                     list=dword(rec,p+4);
+                    if (!list || p+8!=rec.size()) complete=false;
                     break;
                 }
                 auto name_pos=p+8;
                 if (kind==Member) {
                     const auto field_type=resolve(types,dword(rec,p+4),alternatives ? Use::Alternative : Use::Field);
                     const auto offset=numeric(rec,name_pos);
+                    first=std::min(first,offset);
                     const auto field=string_at(rec,name_pos);
                     auto bytes=field_type.size;
                     std::optional<Tag> child;
@@ -677,17 +725,51 @@ struct Layout {
                     if (property==4 || property==6) name_pos+=4;
                 } else if (kind==BaseClass || kind==VFuncTab) {
                     check(!alternatives);
-                    if (kind==BaseClass) numeric(rec,name_pos);
+                    if (kind==BaseClass) {
+                        const auto offset=numeric(rec,name_pos);
+                        // LF_BCLASS is nonvirtual. Never combine multiple
+                        // bases or apply an implicit adjustment to this.
+                        if (page || p!=4 || offset || !dword(rec,p+4) || word(rec,p+2)>3) complete=false;
+                        else parent=dword(rec,p+4);
+                    } else vtable=true;
                     p=(name_pos+3)&~std::size_t{3};
                     continue;
                 } else if (kind!=StaticMember && kind!=Method && kind!=NestedType && kind!=NestedTypeEx) {
                     check(!alternatives);
-                    return; // unknown field-list entries have no explicit length
+                    return false; // includes virtual bases and unknown variable-length records
                 }
-                p=(name_pos+string_at(rec,name_pos).size()+4)&~std::size_t{3};
+                const auto declared_name=string_at(rec,name_pos);
+                if (parent) {
+                    if (declared_name.empty()) complete=false;
+                    else if (identifier(declared_name)) declared.emplace_back(declared_name);
+                }
+                p=(name_pos+declared_name.size()+4)&~std::size_t{3};
             }
         }
         if (alternatives) check(!list);
+        if (list || !member_budget || !complete || (vtable && (parent || first<8))) return false;
+        if (!parent) return true;
+        const auto own=fields.size();
+        try {
+            const auto ancestor=types.definition(parent);
+            if (ancestor.kind==Union || ancestor.name==layout.name || !ancestor.size || ancestor.size>first)
+                return false;
+            if (members(types,ancestor,base,prefix,depth+1,enclosing,member_budget)) {
+                // Data members, static declarations, methods and nested
+                // types can all hide a base member or a whole dotted path.
+                std::sort(declared.begin(),declared.end());
+                const auto hidden=[&](const Field &field) {
+                    const auto path=View(field.name).substr(prefix.size());
+                    return std::binary_search(declared.begin(),declared.end(),path.substr(0,path.find('.')));
+                };
+                fields.erase(std::remove_if(fields.begin()+own,fields.end(),hidden),fields.end());
+                return true;
+            }
+        } catch (const InvalidPdb &) {
+            // A missing base definition cannot invalidate direct offsets.
+        }
+        fields.resize(own);
+        return false;
     }
 };
 
@@ -713,6 +795,8 @@ struct Reader {
     Layouts &layouts;
     Function function{};
     U32 result_id=0;
+    U32 floating_members=0;
+    bool members_full() const { return function.members.size()>=1024+floating_members; }
     // Limit expansion to the signature's records and their pointer fields.
     // Resolving one function must not walk the entire application type graph.
     struct Request {U32 id; unsigned depth;};
@@ -726,10 +810,19 @@ struct Reader {
         else check(it->second==type.record);
     }
     void fields(Request request) {
-        const auto &layout=layouts.get(types,request.id);
-        for (const auto &field:layout.fields) {
-            if (function.members.size()>=1024) break;
-            function.members.push_back({layout.name,field.offset,{field.type.name,field.name},layout.size,
+        // Only proven pointer/reference slots reach this expansion.
+        // An ambiguous referent (e.g. an anonymous union) invalidates its
+        // whole layout, not the separate pointer or sibling declarations.
+        const Layout *layout;
+        try { layout=&layouts.get(types,request.id); }
+        catch (const InvalidPdb &) { return; }
+        for (const auto &field:layout->fields) {
+            if (members_full()) break;
+            if (field.type.floating()) {
+                if (floating_members>=256) continue;
+                ++floating_members;
+            }
+            function.members.push_back({layout->name,field.offset,{field.type.name,field.name},layout->size,
                                         field.type.array_count,field.union_list ? PdbTypes::union_tag|field.union_list : 0});
             include(field.type,request.depth+1);
         }
@@ -823,17 +916,19 @@ struct Reader {
             function.parameters.push_back({type.name,names[i]});
             include(type,0);
         }
-        for (std::size_t i=0;i<pending.size() && function.members.size()<1024;++i) fields(pending[i]);
+        for (std::size_t i=0;i<pending.size() && !members_full();++i) fields(pending[i]);
         return std::move(function);
     }
 };
 
 using Locals=PdbTypes::Locals;
 void local_fields(const Layout &layout,std::vector<Locals::Field> &fields,unsigned &budget) {
-    if (layout.fields.size()>budget) return;
-    budget-=static_cast<unsigned>(layout.fields.size());
+    const auto count=std::count_if(layout.fields.begin(),layout.fields.end(),
+                                   [](const auto &field){ return !field.type.floating(); });
+    if (static_cast<unsigned>(count)>budget) return;
+    budget-=static_cast<unsigned>(count);
     for (const auto &field:layout.fields) {
-        if (!field.union_list)
+        if (!field.union_list && !field.type.floating())
             fields.push_back({field.name,field.offset,field.type.size,field.type.array_count});
     }
 }
@@ -968,7 +1063,9 @@ PdbTypes::Locals read_locals(const Types &types,Layouts &layouts,const Procedure
             }
         } else {
             if (!t.size || t.size>result.frame-v.disp || t.name.ends_with('&')) continue;
-            slot.fields.push_back({{},0,t.size,t.array_count});
+            // Local names have no raw-bit cast. Keep the storage extent
+            // for overlap checks without turning an integer load into FP.
+            if (!t.floating()) slot.fields.push_back({{},0,t.size,t.array_count});
         }
         result.slots.push_back(std::move(slot));
     }

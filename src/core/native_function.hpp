@@ -26,6 +26,7 @@ bool function_transfer_notes(const Image &image,FunctionRegions &regions,std::sp
 struct OperandNames {
     std::string field;
     std::array<std::string,2> inputs;
+    std::uint8_t floating_bits=0;
 };
 struct FunctionOp {
     // Zydis initializes the instruction and every decoded visible operand.

@@ -406,9 +406,43 @@ bool consumes(const Image &image,U32 target,unsigned need,unsigned possible) {
     return seen==need;
 }
 
+bool target_name(const Image &image,U32 target,const Project *info,const Project *automatic,Signature &result) {
+    const bool pdb=automatic && automatic->from_pdb();
+    result.name=image.display_name(target,automatic ? 256 : 96);
+    if (automatic && automatic->linkage()) {
+        // The automatic signature belongs to this exact entry. Reject a
+        // missing or ambiguous symbol, clone suffix, or user label.
+        if (result.name.empty() || result.name!=*automatic->linkage() ||
+            (image.project && !image.project->label(target).empty()))
+            return false;
+        result.name=info->label(target);
+        result.linked_cpp=true;
+    } else if (result.name.empty()) {
+        result.unnamed=true;
+        if (pdb && !image.export_aliases(target).empty()) return false;
+        result.name=info->label(target);
+    } else if (result.name!=info->label(target)) {
+        std::string_view alias=result.name;
+        if (alias.starts_with("sym:")) alias.remove_prefix(4);
+        else if (alias.starts_with("export:")) alias.remove_prefix(7);
+        if (alias!=info->label(target)) {
+            if (!pdb || !image.pdb ||
+                (image.project && !image.project->label(target).empty()) ||
+                !image.pdb->matches_public(image,target,alias,info->label(target))) return false;
+            result.name=info->label(target);
+            result.linked_cpp=true;
+        }
+    }
+    return true;
+}
+
+bool callable(const Image &image,U32 target) {
+    return !image.at(target,true).empty() && (image.sysv_abi() || !image.vectorcall_entry(target)) &&
+           !image.go_code(target) && import_thunk_name(image,target).empty();
+}
+
 Signature signature(const Image &image,U32 target,std::unique_ptr<Project> *result_layout=nullptr) {
-    if (image.at(target,true).empty() || (!image.sysv_abi() && image.vectorcall_entry(target)) ||
-        !import_thunk_name(image,target).empty()) return {};
+    if (!callable(image,target)) return {};
     const Project *info=image.project.get();
     std::unique_ptr<Project> automatic;
     if (!info || !info->typed(target)) {
@@ -424,32 +458,7 @@ Signature signature(const Image &image,U32 target,std::unique_ptr<Project> *resu
         result.widths[i]=w;
         ++result.count;
     }
-    const bool pdb=automatic && automatic->from_pdb();
-    result.name=image.display_name(target,automatic ? 256 : 96);
-    if (automatic && automatic->linkage()) {
-        // The automatic signature belongs to this exact entry. Reject a
-        // missing or ambiguous symbol, clone suffix, or user label.
-        if (result.name.empty() || result.name!=*automatic->linkage() ||
-            (image.project && !image.project->label(target).empty()))
-            return {};
-        result.name=info->label(target);
-        result.linked_cpp=true;
-    } else if (result.name.empty()) {
-        result.unnamed=true;
-        if (pdb && !image.export_aliases(target).empty()) return {};
-        result.name=info->label(target);
-    } else if (result.name!=info->label(target)) {
-        std::string_view alias=result.name;
-        if (alias.starts_with("sym:")) alias.remove_prefix(4);
-        else if (alias.starts_with("export:")) alias.remove_prefix(7);
-        if (alias!=info->label(target)) {
-            if (!pdb || !image.pdb ||
-                (image.project && !image.project->label(target).empty()) ||
-                !image.pdb->matches_public(image,target,alias,info->label(target))) return {};
-            result.name=info->label(target);
-            result.linked_cpp=true;
-        }
-    }
+    if (!target_name(image,target,info,automatic.get(),result)) return {};
     unsigned required=0,possible=0;
     for (auto r:slots(image)) possible|=bit(r);
     for (auto r:slots(image).first(result.count)) required|=bit(r);
@@ -584,6 +593,22 @@ std::unique_ptr<Project> call_result_layout(const Image &image,U32 target) {
     std::unique_ptr<Project> layout;
     signature(image,target,&layout);
     return layout;
+}
+
+// A callee can establish the return register even if argument forwarding
+// cannot be proved. Never turn this information into a call prototype.
+unsigned call_result_width(const Image &image,U32 target,bool floating) {
+    if (!callable(image,target)) return 0;
+    if (image.project) {
+        if (image.project->typed(target)) return floating ? 0 : image.project->return_width(target);
+        if (!image.project->label(target).empty()) return 0;
+    }
+    DebugTypes::ReturnHint hint;
+    auto info=Project::automatic(image,target,&hint,false);
+    if (!info) return floating ? hint.floating_bits() : hint.gpr_bits();
+    Signature identity;
+    if (floating || !target_name(image,target,info.get(),info.get(),identity)) return 0;
+    return info->return_width(target);
 }
 
 void fold_call_sites(const Image &image,FunctionCode &code,FunctionBody &body,U32 entry) {
