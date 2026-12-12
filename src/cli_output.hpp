@@ -10,6 +10,7 @@
 #include <iostream>
 #include <limits>
 #include <string_view>
+#include <unordered_set>
 
 namespace dfa::cli {
 inline void append_json_text(std::string &out,std::string_view value) {
@@ -75,6 +76,19 @@ inline void write_zip_list(const dfa::ZipDirectoryPage &page, bool json, bool ch
 inline bool site_rows(dfa::NativeMode mode) {
     using M=dfa::NativeMode;
     return mode==M::References || mode==M::Calls || mode==M::Guards || mode==M::Handlers;
+}
+
+// Keep every indirect call site and its exact slot. Repeat the import name
+// once per page, and never shorten a row carrying other transfer evidence.
+inline void compact_import_calls(std::span<dfa::NativeLine> lines) {
+    std::unordered_set<std::string_view> named;
+    for (auto &line:lines) {
+        const std::string_view text=line.text;
+        if (!text.starts_with("call [0x")) continue;
+        const auto split=text.find("] ; ");
+        if (split==text.npos || text.find('!',split+4)==text.npos || text.find(' ',split+4)!=text.npos) continue;
+        if (!named.insert(text).second) line.text.resize(split+1);
+    }
 }
 
 inline void write_native_lines(std::span<const dfa::NativeLine> lines, bool json, bool address=false, bool comma=false) {
@@ -280,7 +294,7 @@ struct SessionAddresses {
     std::array<Page,8> recent;
     std::size_t next_page = 0;
 
-    void remember(dfa::NativeAnswer &answer, dfa::NativeMode mode,std::uint64_t selected) {
+    void remember(dfa::NativeAnswer &answer, dfa::NativeMode mode,std::uint64_t selected,bool compact) {
         rows.clear();
         if (!answer.reader_entries.empty()) reader_entries=std::move(answer.reader_entries);
         outline_rows=answer.outline_rows;
@@ -294,23 +308,32 @@ struct SessionAddresses {
         }
         for (const auto &function : answer.functions)
             for (const auto &line : function.lines) rows.push_back({line.rva, {}});
-        if (!rows.empty() && (offsets || site_rows(mode))) {
+        // Compact instruction pages expose decimal RVAs too. Remember them
+        // across mode changes without retaining arbitrarily large batches.
+        if (!rows.empty() && (offsets || site_rows(mode) || (compact && rows.size()<=4096))) {
             auto &page=recent[next_page++ % recent.size()];
             page.numbers.clear();
             page.offsets=offsets;
             for (const auto &row : rows) page.numbers.push_back(row.n);
+            if (compact && answer.next_rva) page.numbers.push_back(*answer.next_rva);
             if (!std::is_sorted(page.numbers.begin(),page.numbers.end()))
                 std::sort(page.numbers.begin(),page.numbers.end());
         }
     }
 
+    static std::size_t separator(std::string_view input) {
+        for (std::size_t at=0;;) {
+            at=input.find_first_of(",.",at);
+            if (at==input.npos || input[at]==',' || input.substr(at).starts_with("..")) return at;
+            ++at;
+        }
+    }
     std::string expand(std::string_view input, dfa::NativeMode mode, std::string &storage, std::string_view &out,
                        bool *outline_fragment=nullptr,std::uint64_t *selected_reader=nullptr) const {
         // A row reference occupies an entire address token, including the
         // endpoints of a range or elements of a comma-separated function list.
         while (!input.empty()) {
-            const auto comma=input.find(','), range=input.find("..");
-            const auto end=std::min(comma,range);
+            const auto end=separator(input);
             const auto token=input.substr(0,end);
             if (token.starts_with('@') && token.size()>1 && token[1]>='0' && token[1]<='9') {
                 unsigned i;
@@ -332,15 +355,14 @@ struct SessionAddresses {
                 storage+=token.substr(number.size());
             } else storage+=token;
             if (end==input.npos) break;
-            const auto length=end==comma ? 1u : 2u;
+            const auto length=input[end]==',' ? 1u : 2u;
             storage+=input.substr(end,length);
             input.remove_prefix(end+length);
         }
         out=storage;
         return {};
     }
-    std::string ambiguity(std::string_view input) const {
-        auto token=input.substr(0,input.find_first_of(",."));
+    std::string ambiguous_number(std::string_view token,bool check_rows) const {
         const bool offset=token.starts_with("off:");
         if (offset) token.remove_prefix(4);
         if (token.size()<2 || token.front()<'1' || token.front()>'9') return {};
@@ -348,7 +370,8 @@ struct SessionAddresses {
         const auto r=std::from_chars(token.data(),token.data()+token.size(),decimal,10);
         if (r.ec!=std::errc{} || r.ptr!=token.data()+token.size()) return {};
         bool file=offsets;
-        if ((offset && !offsets) || std::none_of(rows.begin(),rows.end(),[&](const Address &a){return a.n==decimal;})) {
+        if (!check_rows || (offset && !offsets) ||
+            std::none_of(rows.begin(),rows.end(),[&](const Address &a){return a.n==decimal;})) {
             const auto page=std::find_if(recent.begin(), recent.end(), [&](const Page &p) {
                 return (!offset || p.offsets) && std::binary_search(p.numbers.begin(),p.numbers.end(),decimal);
             });
@@ -357,6 +380,21 @@ struct SessionAddresses {
         }
         return "ambiguous address: previous JSON "+std::string(file ? "off:dec:" : "dec:")+std::string(token)+
                " or hexadecimal "+(offset ? "off:0x" : "0x")+std::string(token);
+    }
+    std::string ambiguity(std::string_view input,bool compact) const {
+        // Check subsequent list elements against the bounded, sorted pages.
+        // Re-scanning every previous instruction for every argument is quadratic.
+        bool first=true;
+        while (!input.empty()) {
+            const auto end=separator(input);
+            auto token=input.substr(0,end);
+            if (compact) token=token.substr(0,token.find('['));
+            auto error=ambiguous_number(token,first);
+            if (!error.empty() || !compact || end==input.npos) return error;
+            input.remove_prefix(end+(input[end]==',' ? 1u : 2u));
+            first=false;
+        }
+        return {};
     }
 };
 
@@ -444,9 +482,12 @@ inline dfa::NativeAnswer read_native_addresses(const dfa::SessionLookup &lookup,
                             bool fragment=false;
                             result.error=previous.expand(request.location,request.mode,location,request.location,&fragment,&request.selected_reader);
                             if (fragment && request.from.empty()) request.from=request.location;
-                        } else result.error=previous.ambiguity(request.location);
+                            if (compact && result.error.empty()) result.error=previous.ambiguity(request.location,true);
+                        } else result.error=previous.ambiguity(request.location,compact);
                         if (result.error.empty() && request.from.starts_with('@'))
                             result.error=previous.expand(request.from,dfa::NativeMode::Assembly,origin,request.from);
+                        else if (compact && result.error.empty() && !request.from.empty())
+                            result.error=previous.ambiguity(request.from,true);
                     }
                 }
             }
@@ -487,8 +528,9 @@ inline dfa::NativeAnswer read_native_addresses(const dfa::SessionLookup &lookup,
             std::cin.ignore(std::numeric_limits<std::streamsize>::max(), '\n');
             result.error = "address line too long";
         }
+        if (compact && request.mode==dfa::NativeMode::Calls) compact_import_calls(result.lines);
         write_native_json(result, request.mode, request.limit, request.skip, mode==dfa::NativeMode::Session, compact ? &prior_scope : nullptr);
-        if (mode == dfa::NativeMode::Session && result.error.empty()) previous.remember(result,request.mode,request.selected_reader);
+        if (mode == dfa::NativeMode::Session && result.error.empty()) previous.remember(result,request.mode,request.selected_reader,compact);
         std::cout.flush();
     }
     return {};

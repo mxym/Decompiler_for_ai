@@ -382,6 +382,22 @@ def check(exe, root):
     old_paste=session(f"xref {at}\nasm 0x1020 1\nbytes off:0 2\nasm {ref['rva']} 1\n")
     assert old_paste[-1]["error"].startswith("ambiguous address")
 
+    # Both 4097 decimal and 0x4097 are executable here. A change of mode
+    # must not silently redirect an address copied from a compact asm page.
+    path.write_bytes(program([b"\x90\x90\xc3"+b"\x90"*0x3100])[0])
+    commands=("asm entry 2\ncalls entry\nasm 4097 1\nexplain entry 1 0 4098\n"
+              "asm dec:4097 1\nasm 0x4097 1\nexplain entry 1 0 dec:4098\n")
+    page,_,bad,origin,dec,hex_page,body=map(json.loads,run("--session-compact",commands=commands).stdout.splitlines())
+    assert "dec:4097" in bad["error"] and "0x4097" in bad["error"]
+    assert "dec:4098" in origin["error"] and body["lines"][0]["rva"]==page["next_rva"]
+    assert dec["lines"]==page["lines"][1:] and hex_page["lines"][0]["rva"]==0x4097
+    commands=("asm entry 2\nfunction-asm @1,4097 1\nasm 0x1000..4098 1\n"
+              "function-asm @1,dec:4097 1\n")
+    _,later,endpoint,explicit=map(json.loads,run("--session-compact",commands=commands).stdout.splitlines())
+    assert "dec:4097" in later["error"] and "dec:4098" in endpoint["error"]
+    assert len(explicit["functions"])==2,explicit
+    assert session("asm entry 2\ncalls entry\nasm 4097 1\n")[-1]==hex_page
+
     # GCC can hoist a jump table LEA before a loop. The back edge skips the
     # LEA but executes both the selector load and the unsigned guard again.
     # Clobbering the base on just one case or skipping the guard must keep
@@ -936,6 +952,24 @@ def check(exe, root):
         if not opaque:
             named,ordinal=session("xref libstdc++-6.dll!__gxx_personality_seh0\nxref iat[libstdc++-6.dll!#73]\n")
             assert named["lines"][0]["rva"]==0x1000 and ordinal["lines"][0]["rva"]==0x1006
+        if not delayed and not opaque:
+            # Two slots name the same import. Keep both slot addresses and
+            # every call site, restoring the label on each compact page.
+            for off in (0x488,0x4c8): struct.pack_into("<Q",imports,off,0x2160)
+            for i,slot in enumerate((0x20c0,0x20c0,0x20c8)*2):
+                struct.pack_into("<BBi",imports,0x200+6*i,0xff,0x15,slot-0x1000-6*i-6)
+            imports[0x224]=0xc3
+            path.write_bytes(imports)
+            commands="calls entry 3\nnext\nasm @2 1\n"
+            compact=list(map(json.loads,run("--session-compact",commands=commands).stdout.splitlines()))
+            full=session(commands)
+            for page,original in zip(compact[:2],full[:2],strict=True):
+                a,b,c=page["lines"]
+                assert [x["rva"] for x in page["lines"]]==[x["rva"] for x in original["lines"]]
+                assert a["text"]==original["lines"][1]["text"] and "!" in a["text"]
+                assert b["text"]==a["text"].split(" ; ")[0]
+                assert c["text"]!=a["text"] and "!" in c["text"]
+            assert compact[2]==full[2] and compact[2]["lines"][0]["rva"]==0x1018
     path.write_bytes(data)
     dead=bytearray(data)
     dead[0x205:0x20a]=bytes.fromhex("e8 56 00 00 00")
