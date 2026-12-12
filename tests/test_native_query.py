@@ -192,9 +192,14 @@ def main():
         assert rows[5]==query("--decompile=1020","--native-limit=2","--native-skip=1")
         assert query("--asm=+0x1020")==query("--asm=0x140001020")==query("--asm=1020")
         compact = subprocess.run([exe,path,"--session-compact"],check=True,capture_output=True,
-                                 input=b"xref 1030\nxref 1030\n")
+                                 input=b"xref 1030\nxref 1030\nfunction-asm entry,1020 1\nxref 1030\n"
+                                       b"search MZ\nxref 1030\nwrong entry\nxref 1030\nbytes entry 1\n"
+                                       b"xref 1030\nxref 1030 &\nwait\nxref 1030\n")
         scopes=[json.loads(line) for line in compact.stdout.splitlines()]
         assert scopes[0]["scope"] and scopes[1]["scope_ref"]=="prev" and "scope" not in scopes[1]
+        assert len(scopes)==13 and "functions" in scopes[2] and "hits" in scopes[4]
+        assert "error" in scopes[6] and "bytes" in scopes[8] and scopes[10]=={"pending":"xref"}
+        assert all(scopes[i]==scopes[0] for i in (3,5,7,9,11)) and scopes[12]==scopes[1]
         result = query("--asm=entry")
         assert [r["rva"] for r in result["lines"]] == [0x1000, 0x1005, 0x100c], result
         assert result["lines"][0]["text"].startswith("call")

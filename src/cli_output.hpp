@@ -119,6 +119,11 @@ inline void write_native_lines(std::span<const dfa::NativeLine> lines, bool json
 inline void write_native_json(const dfa::NativeAnswer &answer, dfa::NativeMode mode, std::uint32_t limit,
                        std::uint32_t skip, bool mixed=false, std::string *prior_scope=nullptr, bool newline=true) {
     const char *end = newline ? "}\n" : "}";
+    // Only the immediately preceding top-level response can supply "prev".
+    // Nested function scopes belong to their own answers.
+    if (prior_scope && (!answer.error.empty() || !answer.functions.empty() || mode==dfa::NativeMode::Bytes ||
+                        mode==dfa::NativeMode::Search || mode==dfa::NativeMode::SearchNext))
+        prior_scope->clear();
     if (!answer.error.empty()) {
         std::cout << "{\"error\":\"" << cli_json_escape(answer.error) << '"' << end;
         return;
@@ -452,6 +457,7 @@ inline dfa::NativeAnswer read_native_addresses(const dfa::SessionLookup &lookup,
                         pending=std::async(std::launch::async,[&lookup,job=*background,compact] {
                             return lookup({job.mode,job.address,job.limit,job.skip,{},compact});
                         });
+                        prior_scope.clear();
                         std::cout<<"{\"pending\":\"xref\"}\n"<<std::flush;
                         continue;
                     } catch (const std::system_error &e) {

@@ -16,9 +16,9 @@ class ReferenceIndex {
     ReferenceIndex();
     ~ReferenceIndex();
     NativeAnswer find(const Image &image, const std::filesystem::path &cache, std::uint32_t target, std::uint32_t limit,
-                      std::uint32_t skip);
+                      std::uint32_t skip, xref::Detail detail=xref::Detail::Full);
     NativeAnswer string_uses(const Image &image, const std::filesystem::path &cache, std::uint32_t hit, bool wide,
-                             std::uint32_t limit, std::uint32_t skip);
+                             std::uint32_t limit, std::uint32_t skip, xref::Detail detail);
     void slot_uses(const Image &image,const std::filesystem::path &cache,std::uint32_t slot,
                    std::uint32_t limit,std::uint32_t skip,NativeAnswer &answer);
     void publish_readers(std::vector<std::uint64_t> &entries) {

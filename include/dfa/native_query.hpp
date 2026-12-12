@@ -41,6 +41,9 @@ struct NativeAnswer {
     // A branch overview can stop before a long switch listing. Its next
     // page starts at the first unshown body row, even if the preview is empty.
     std::optional<std::uint32_t> preview_body_rows;
+    // Internal, exclusive upper bound of a proven empty target interval.
+    // Zero when the index cannot rule out a reference at the queried RVA.
+    std::uint32_t xref_gap_end = 0;
     std::uint32_t rows_consumed(std::uint32_t limit) const {
         return preview_body_rows.value_or(limit-outline_rows);
     }

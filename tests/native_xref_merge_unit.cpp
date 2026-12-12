@@ -335,8 +335,10 @@ bool check_xref_offsets() {
             if (!index.flush(buckets, static_cast<std::uint32_t>(targets.size()), true)) return false;
             for (std::size_t i = 0; i < targets.size(); ++i) {
                 const auto answer = index.find(targets[i], 2, 0);
+                const auto before = index.find(targets[i]-1, 1, 0, Detail::Silent);
                 if (answer.limited || answer.lines.size() != 1 || answer.lines[0].rva != sources[i] ||
-                    answer.lines[0].text != "address" || !index.find(targets[i] - 1, 1, 0).lines.empty())
+                    answer.lines[0].text != "address" || answer.xref_gap_end ||
+                    !before.lines.empty() || before.xref_gap_end!=targets[i] || !before.scope.empty())
                     return false;
             }
         }
@@ -399,6 +401,8 @@ bool check_xref_pages() {
             index.stats.edges += count;
             if (!index.flush(buckets, count, run + 1 == runs)) return false;
         }
+        if (index.find(0x700, 1, 0).xref_gap_end!=0x800 || index.find(0x803, 1, 0).xref_gap_end!=0x10000)
+            return false;
         for (unsigned target = 0; target < expected.size(); ++target) {
             auto &keys = expected[target];
             std::sort(keys.begin(), keys.end());
@@ -409,7 +413,7 @@ bool check_xref_pages() {
                 const auto limit = 1u + random() % 35;
                 const auto answer = index.find(0x800 + target, limit, skip);
                 const auto count = std::min<std::uint32_t>(limit, size - std::min(skip, size));
-                if (answer.lines.size() != count || answer.limited != (std::uint64_t(skip) + count < size))
+                if (answer.xref_gap_end || answer.lines.size() != count || answer.limited != (std::uint64_t(skip) + count < size))
                     return false;
                 for (std::uint32_t i = 0; i < count; ++i) {
                     const auto key = keys[skip + i];

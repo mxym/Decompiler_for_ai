@@ -7,6 +7,7 @@
 
 namespace dfa::native { struct Image; struct CacheWrite; }
 namespace dfa::native::xref {
+enum class Detail { Silent, Compact, Full };
 enum Stop : std::uint32_t { Complete, BitmapIO = 4, EdgeIO, PredecessorIO };
 enum Issue : std::uint32_t {
     BadEntry = 1, BadPdata = 2, BadExports = 4, BadTls = 8, BadGuard = 16, UnmappedFlow = 32, BadRelocations = 64
@@ -37,7 +38,7 @@ public:
     // A concurrent producer supplies its coverage snapshot for this run.
     bool flush(std::vector<Bucket> &buckets, std::uint32_t count, bool final, std::uint32_t first_bucket = 0,
                std::span<const std::uint8_t> literal = {}, const Stats *snapshot = nullptr);
-    NativeAnswer find(std::uint32_t target, std::uint32_t limit, std::uint32_t skip) const;
+    NativeAnswer find(std::uint32_t target, std::uint32_t limit, std::uint32_t skip, Detail detail=Detail::Full) const;
     bool exceeds_disk_limit() const;
     // A recovered single run can be retained for a pending cache write.
     std::size_t single_run_capacity() const {
@@ -52,7 +53,8 @@ public:
                       const std::filesystem::path &directory, CacheWrite *deferred = nullptr) const;
     static std::span<const std::uint8_t> checked_directory(std::span<const std::uint8_t> file);
     // The following directory queries share one verified view per mapping.
-    static std::optional<NativeAnswer> empty_region(std::span<const std::uint8_t> directory, std::uint32_t region);
+    static std::optional<NativeAnswer> empty_region(std::span<const std::uint8_t> directory, std::uint32_t region,
+                                                   Detail detail=Detail::Full);
     static bool within_replay_budget(std::span<const std::uint8_t> directory, std::uint64_t work);
     static void prepare_replay(std::span<const std::uint8_t> directory, SourceReplay &replay);
     static std::optional<EncodedIndex> recover_region(std::span<const std::uint8_t> directory,
@@ -61,7 +63,7 @@ public:
     static std::span<const std::uint8_t> checked_region(std::span<const std::uint8_t> file, std::uint32_t region);
     static std::optional<NativeAnswer> from_disk(std::span<const std::uint8_t> data, std::uint32_t target,
                                                   std::uint32_t limit, std::uint32_t skip, bool regional = false,
-                                                  const Image *source = nullptr);
+                                                  const Image *source = nullptr, Detail detail=Detail::Full);
 
 private:
     struct Part {

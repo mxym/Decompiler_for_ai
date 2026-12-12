@@ -600,6 +600,11 @@ std::string statement(const Image &image, std::uint32_t ip, const FunctionOp &op
             if (compact) return std::string(m==ZYDIS_MNEMONIC_CALL ? "call " : "jmp ")+name;
             return std::string(m==ZYDIS_MNEMONIC_CALL ? "call(" : "jump_to(")+name+");";
         }
+        if (const auto symbol=import_thunk_name(image,*op.direct); !symbol.empty()) {
+            const auto dest="+0x"+hex_rva(*op.direct);
+            if (compact) return std::string(m==ZYDIS_MNEMONIC_CALL ? "call " : "jmp ")+dest+" -> "+symbol;
+            return std::string(m==ZYDIS_MNEMONIC_CALL ? "call(image" : "jump_to(image")+dest+"); /* "+symbol+" */";
+        }
     }
     if (m == ZYDIS_MNEMONIC_JMP && op.direct)
         return transfer(op, compact);
@@ -903,7 +908,10 @@ std::string instruction_text(const ZydisFormatter &fmt, const Image &image, std:
             const auto name=image.export_label(*op.direct);
             if (!name.empty()) return std::string(ZydisMnemonicGetString(op.ins.mnemonic))+" "+name;
         }
-        return std::string(ZydisMnemonicGetString(op.ins.mnemonic)) + " +0x" + hex_rva(*op.direct);
+        auto text=std::string(ZydisMnemonicGetString(op.ins.mnemonic)) + " +0x" + hex_rva(*op.direct);
+        if (op.ins.mnemonic==ZYDIS_MNEMONIC_CALL || op.ins.mnemonic==ZYDIS_MNEMONIC_JMP)
+            if (const auto name=import_thunk_name(image,*op.direct); !name.empty()) text+=" -> "+name;
+        return text;
     }
     return assembly_text(compact ? explain_formatter(op.ins) : fmt, image, ip, op);
 }

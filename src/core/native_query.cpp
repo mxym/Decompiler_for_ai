@@ -126,6 +126,14 @@ void assembly_span(const native::Image &image, std::span<const std::uint8_t> byt
         if (instruction.operand_count_visible) {
             const auto name=native::import_target(image,pos,instruction,operands[0]);
             if (!name.empty()) line.append(" ; ").append(name);
+            else if (!linear && instruction.raw.imm[0].is_relative &&
+                     (instruction.mnemonic==ZYDIS_MNEMONIC_CALL || instruction.mnemonic==ZYDIS_MNEMONIC_JMP)) {
+                const auto dest=std::int64_t(pos)+instruction.length+instruction.raw.imm[0].value.s;
+                if (dest>=0 && dest<image.pe.image_size) {
+                    const auto symbol=native::import_thunk_name(image,static_cast<std::uint32_t>(dest));
+                    if (!symbol.empty()) line.append(" ; ").append(symbol);
+                }
+            }
         }
         if (prior && !(instruction.attributes & ZYDIS_ATTRIB_IS_RELATIVE))
             *prior={static_cast<std::uint32_t>(answer.lines.size()),instruction.length};
@@ -304,7 +312,7 @@ std::string memory_access(const native::Image &image,std::uint32_t ip,std::uint3
 }
 
 NativeAnswer reference_query(const native::Image &image, native::ReferenceIndex &index,
-                             const std::filesystem::path &cache, const NativeRequest &request) {
+                             const std::filesystem::path &cache, const NativeRequest &request, bool compact) {
     const auto address=request.location;
     if (address=="entry" && !image.pe.entry_rva) return selection_error("image header declares no entry point");
     const bool wide=address.starts_with("wstr:");
@@ -313,8 +321,9 @@ NativeAnswer reference_query(const native::Image &image, native::ReferenceIndex 
     if (!rva) return selection_error("invalid xref address (entry, hex RVA, dec:DECIMAL_RVA, va:HEX or off:HEX)");
     const auto limit=request.limit, skip=request.skip;
     const bool describe_memory=request.describe_memory;
-    if (string_hit) return index.string_uses(image,cache,*rva,wide,limit,skip);
-    auto result = index.find(image, cache, *rva, limit, skip);
+    const auto detail=compact ? native::xref::Detail::Compact : native::xref::Detail::Full;
+    if (string_hit) return index.string_uses(image,cache,*rva,wide,limit,skip,detail);
+    auto result = index.find(image, cache, *rva, limit, skip, detail);
     if (!result.limited && result.error.empty() && !address.starts_with("off:"))
         index.slot_uses(image,cache,*rva,limit,skip,result);
     if (std::any_of(result.lines.begin(),result.lines.end(),[](const auto &l){ return l.text == "memory"; }) &&
@@ -529,7 +538,7 @@ NativeAnswer query_image(const native::Image &image, const std::filesystem::path
         auto start = entry;
         auto end=selected->end;
         bool verified=true;
-        bool alternate_case=false;
+        bool alternate_case=false, external_default=false;
         if (body && handler && !case_index) {
             const auto &paths=exceptions.get(image,*owner).paths;
             if (from.empty() && std::any_of(paths.begin(),paths.end(),[&](const auto &p){return p.entry==*rva;})) {
@@ -549,7 +558,18 @@ NativeAnswer query_image(const native::Image &image, const std::filesystem::path
             if (!at || image.at(*at,true).empty())
                 return selection_error("--from must point to executable bytes within the selected function range");
             const auto piece=image.runtime_piece(*at);
-            if (const auto error=locations.fragment_error(*selected,*at,piece,verified)) return selection_error(error);
+            // MinGW may put a switch default in a separate unwind entry.
+            // Open only the advertised branch destination as a fragment.
+            if (!case_index && selected->end && piece && piece->entry!=entry && piece->begin==*at) {
+                if (!flow) flow.emplace(image,gpu);
+                external_default=flow->switch_default(*selected,*at);
+            }
+            if (external_default) {
+                handler=piece->handler && !image.at(piece->handler,true).empty() ? piece->handler : 0;
+                if (handler) exceptions.get(image,*piece);
+            } else if (const auto error=locations.fragment_error(*selected,*at,piece,verified)) {
+                return selection_error(error);
+            }
             start = *at;
             if (piece) end = piece->end;
         }
@@ -584,11 +604,12 @@ NativeAnswer query_image(const native::Image &image, const std::filesystem::path
             return mode==NativeMode::FunctionAssembly ? flow->assembly(range,limit,skip) : flow->body(range,mode,limit,skip,request.overview);
         }
         locations.qualify(result,verified);
+        if (external_default && result.error.empty()) result.scope+="; switch default in separate runtime function";
         if (alternate_case && result.error.empty()) result.scope+="; table target on verified path, other dispatch paths unresolved";
         if (recent) {
             // A caller may select an unverified starting byte. Only fragments
             // rooted at an established boundary can certify later requests.
-            if (verified && result.error.empty()) slot->verified_owner=*selected;
+            if (verified && !external_default && result.error.empty()) slot->verified_owner=*selected;
             recent->splice(recent->begin(),*recent,slot);
         }
         return result;
@@ -777,7 +798,7 @@ NativeAnswer visit_native_session(const std::filesystem::path &path, std::option
                     const auto size=cache_source ? cache_source->size() : member ? std::filesystem::file_size(path,ec) : bytes.size();
                     cache=ec ? std::filesystem::path{} : native::cache_path(path,size,purpose,native::CacheStamp::FileIdentity,cache_source);
                 }
-                auto result=reference_query(image,index,*cache,request);
+                auto result=reference_query(image,index,*cache,request,mode==NativeMode::Session && request.describe_memory);
                 index.publish_readers(result.reader_entries);
                 annotate(result);
                 return result;

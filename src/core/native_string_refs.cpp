@@ -3,6 +3,7 @@
 #include "native_function.hpp"
 #include "native_xref_indirect.hpp"
 #include <bit>
+#include <list>
 
 namespace dfa::native {
 namespace {
@@ -37,8 +38,14 @@ struct ReferenceIndex::RelocatedPointers {
     struct Target {
         std::uint32_t rva = missing, loaded = missing;
         std::vector<std::uint32_t> pages, slots;
+        // Positive only for pages proven to have no indexed reads. Count
+        // validated slots, including any unaligned ones, in output order.
+        std::vector<std::uint16_t> plain;
+        std::size_t bytes() const {
+            return (pages.capacity()+slots.capacity())*sizeof(std::uint32_t)+plain.capacity()*sizeof(std::uint16_t);
+        }
     };
-    std::array<Target, 2> targets;
+    std::list<Target> targets;
     struct Anchor { std::uint32_t start; bool entry; };
     struct BasePage {
         static constexpr unsigned capacity=64;
@@ -57,6 +64,22 @@ struct ReferenceIndex::RelocatedPointers {
     std::vector<ImageTable> image_tables;
     std::vector<std::uint32_t> table_ends;
     bool image_tables_ready=false;
+    bool table_overlaps(std::uint32_t page,std::uint64_t end) const {
+        if (image_tables.empty() || table_ends[1]<page) return false;
+        // Only the prefix whose bases precede end can reach this page.
+        // Inspect complete subtrees of that prefix. Unknown bounds stay live.
+        const auto last=std::lower_bound(image_tables.begin(),image_tables.end(),end,
+                                        [](const auto &t,auto limit){return t.read.base<limit;});
+        const auto leaves=table_ends.size()/2;
+        auto left=leaves,right=leaves+static_cast<std::size_t>(last-image_tables.begin());
+        while (left<right) {
+            if ((right&1) && table_ends[--right]>=page) return true;
+            if ((left&1) && table_ends[left++]>=page) return true;
+            left/=2;
+            right/=2;
+        }
+        return false;
+    }
     struct Position {
         unsigned group=0;
         std::uint32_t slot=0;
@@ -72,11 +95,12 @@ struct ReferenceIndex::RelocatedPointers {
         Position position;
         bool single_slot;
     };
-    std::optional<Continuation> next;
+    std::array<std::optional<Continuation>,64> recent;
+    unsigned hand=0;
     bool partial = false;
     explicit RelocatedPointers(const Image &input);
     bool valid_slot(std::uint32_t slot);
-    Target &select(std::uint32_t rva, unsigned group);
+    Target &select(std::uint32_t rva);
     const std::vector<std::uint32_t> &slots(Target &target, std::uint32_t page);
 
     static std::uint64_t region_bit(std::uint32_t target) {
@@ -181,17 +205,26 @@ bool ReferenceIndex::RelocatedPointers::valid_slot(std::uint32_t slot) {
     return (cache.valid[offset / 64] & mask) != 0;
 }
 
-auto ReferenceIndex::RelocatedPointers::select(std::uint32_t rva, unsigned group) -> Target & {
-    auto &target = targets[group];
-    if (target.rva == rva) return target;
+auto ReferenceIndex::RelocatedPointers::select(std::uint32_t rva) -> Target & {
+    const auto hit=std::find_if(targets.begin(),targets.end(),[&](const auto &t){return t.rva==rva;});
+    if (hit!=targets.end()) {
+        targets.splice(targets.begin(),targets,hit);
+        return *hit;
+    }
+    auto &target=targets.emplace_front();
     target.rva = rva;
-    target.loaded = missing;
-    target.pages.clear();
     const auto bit = region_bit(rva);
     for (const auto &page : pages)
         if (rva >= page.low && rva <= page.high && (page.regions & bit) && matches(page, rva, nullptr))
             target.pages.push_back(page.rva);
     if (!std::is_sorted(target.pages.begin(), target.pages.end())) std::sort(target.pages.begin(), target.pages.end());
+    target.plain.resize(target.pages.size());
+    std::size_t bytes=0;
+    for (const auto &t:targets) bytes+=t.bytes();
+    while (targets.size()>1 && (targets.size()>32 || bytes>(16u<<20))) {
+        bytes-=targets.back().bytes();
+        targets.pop_back();
+    }
     return target;
 }
 
@@ -516,19 +549,20 @@ std::uint32_t displaced_end(const Image &image,const DisplacedRead &read,std::ui
 
 std::uint32_t ReferenceIndex::remaining_skip(const Image &image,const std::filesystem::path &cache,
                                             std::uint32_t target,std::uint32_t skip) {
-    if (!skip || !find(image,cache,target,1,skip-1).lines.empty()) return 0;
-    if (find(image,cache,target,1,0).lines.empty()) return skip;
+    if (!skip || !find(image,cache,target,1,skip-1,xref::Detail::Silent).lines.empty()) return 0;
+    if (find(image,cache,target,1,0,xref::Detail::Silent).lines.empty()) return skip;
     std::uint32_t lo=1,hi=skip-1;
     while (lo<hi) {
         const auto mid=lo+(hi-lo)/2;
-        if (find(image,cache,target,1,mid).lines.empty()) hi=mid;
+        if (find(image,cache,target,1,mid,xref::Detail::Silent).lines.empty()) hi=mid;
         else lo=mid+1;
     }
     return skip-lo;
 }
 
 NativeAnswer ReferenceIndex::string_uses(const Image &image, const std::filesystem::path &cache,
-                                        std::uint32_t hit, bool wide, std::uint32_t limit, std::uint32_t skip) {
+                                        std::uint32_t hit, bool wide, std::uint32_t limit, std::uint32_t skip,
+                                        xref::Detail detail) {
     NativeAnswer answer;
     const auto owner = image.string_start(hit,wide);
     auto group = [&](std::uint32_t target, std::string suffix) {
@@ -536,7 +570,7 @@ NativeAnswer ReferenceIndex::string_uses(const Image &image, const std::filesyst
         // Most interactive queries are the first page. Count a preceding
         // group only when a page begins past its last result.
         if (const auto rest=remaining_skip(image,cache,target,skip)) { skip=rest; return; }
-        auto page = find(image,cache,target,limit+1-static_cast<unsigned>(answer.lines.size()),skip);
+        auto page = find(image,cache,target,limit+1-static_cast<unsigned>(answer.lines.size()),skip,detail);
         skip = 0;
         answer.partial_xref |= page.partial_xref;
         if (answer.scope.empty()) answer.scope = std::move(page.scope);
@@ -548,7 +582,7 @@ NativeAnswer ReferenceIndex::string_uses(const Image &image, const std::filesyst
     group(hit, {});
     if (owner && *owner != hit) group(*owner, " (string start +0x"+hex_rva(*owner)+")");
     if (answer.scope.empty()) {
-        auto first = find(image,cache,hit,1,0);
+        auto first = find(image,cache,hit,1,0,detail);
         answer.scope = std::move(first.scope);
         answer.partial_xref |= first.partial_xref;
     }
@@ -570,11 +604,21 @@ void ReferenceIndex::string_table_uses(const Image &image,const std::filesystem:
     if (p.partial) { answer.partial_xref=true; answer.scope+="; partial relocations"; }
     using Position=RelocatedPointers::Position;
     Position start;
+    const auto requested_row=skip;
     const auto next_row=std::uint64_t(skip)+limit-answer.lines.size();
-    if (p.next && p.next->hit==hit && p.next->owner==owner && p.next->single_slot==single_slot && skip>=p.next->row) {
-        start=p.next->position;
-        skip-=static_cast<std::uint32_t>(p.next->row);
+    std::uint32_t resumed_at=0;
+    for (const auto &saved:p.recent) {
+        if (saved && saved->hit==hit && saved->owner==owner && saved->single_slot==single_slot &&
+            saved->row<=skip && saved->row>=resumed_at) {
+            start=saved->position;
+            resumed_at=static_cast<std::uint32_t>(saved->row);
+        }
     }
+    skip-=resumed_at;
+    const auto first_line=answer.lines.size();
+    auto save=[&](std::uint64_t row, Position position) {
+        p.recent[p.hand++%p.recent.size()]=RelocatedPointers::Continuation{hit,owner,row,position,single_slot};
+    };
     bool described=false;
     auto emit=[&](Position position,std::uint32_t rva,auto text,std::uint32_t entry=UINT32_MAX) {
         if (!skip && !described) {
@@ -584,12 +628,13 @@ void ReferenceIndex::string_table_uses(const Image &image,const std::filesystem:
         }
         if (skip) --skip;
         else if (answer.lines.size()<limit) {
+            if (answer.lines.size()==first_line) save(requested_row,position);
             answer.lines.push_back({rva,text(),entry});
             if (entry!=UINT32_MAX) answer.reader_entries.push_back((std::uint64_t(rva)<<32)|entry);
         }
         else {
             answer.limited=true;
-            p.next=RelocatedPointers::Continuation{hit,owner,next_row,position,single_slot};
+            save(next_row,position);
             return false;
         }
         return true;
@@ -601,7 +646,7 @@ void ReferenceIndex::string_table_uses(const Image &image,const std::filesystem:
         if (p.image_tables_ready) return;
         constexpr unsigned batch=512;
         for (std::uint32_t first=0;;first+=batch) {
-            const auto refs=find(image,cache,0,batch,first);
+            const auto refs=find(image,cache,0,batch,first,xref::Detail::Silent);
             for (const auto &line:refs.lines) {
                 if (line.text!="address") continue;
                 if (const auto table=displaced_table(image,line.rva))
@@ -628,7 +673,7 @@ void ReferenceIndex::string_table_uses(const Image &image,const std::filesystem:
         if (p.bases.empty()) p.bases.resize(distance_limit);
         auto &page=p.bases[(base/8)%distance_limit];
         if (page.base!=base || page.skip!=first) {
-            const auto refs=find(image,cache,base,static_cast<unsigned>(page.sites.size()),first);
+            const auto refs=find(image,cache,base,static_cast<unsigned>(page.sites.size()),first,xref::Detail::Silent);
             page.base=base;
             page.skip=first;
             page.count=static_cast<unsigned>(refs.lines.size());
@@ -655,7 +700,7 @@ void ReferenceIndex::string_table_uses(const Image &image,const std::filesystem:
             const auto candidate=site-offset;
             bool branch=false,entry=false;
             for (unsigned skip=0;;skip+=batch) {
-                const auto refs=find(image,cache,candidate,batch,skip);
+                const auto refs=find(image,cache,candidate,batch,skip,xref::Detail::Silent);
                 for (const auto &line:refs.lines) {
                     entry|=line.text=="call" || line.text=="indirect-call";
                     branch|=line.text=="jump" || line.text=="branch" || line.text=="indirect-jump";
@@ -802,12 +847,36 @@ void ReferenceIndex::string_table_uses(const Image &image,const std::filesystem:
         return overlaps(overlaps,1,0,p.table_ends.size()/2);
     };
     if (single_slot) { visit(0,0,hit); return; }
+    // A reader would need either an image-relative table or an address
+    // reference to one of the preceding 128 candidate bases. Intersect the
+    // gaps of every index run, and recheck at regional cache boundaries.
+    std::uint32_t empty_until=0;
+    auto plain_page=[&](std::uint32_t page) {
+        image_tables();
+        const auto end=std::uint64_t(page)+4096;
+        if (p.table_overlaps(page,end)) return false;
+        constexpr auto back=8u*(distance_limit-1);
+        auto at=std::max(empty_until,page>back ? page-back : 0u);
+        while (at<end) {
+            const auto probe=find(image,cache,at,1,0,xref::Detail::Silent);
+            if (probe.xref_gap_end<=at) return false;
+            at=empty_until=probe.xref_gap_end;
+        }
+        return true;
+    };
     for (unsigned group=start.group;group<(hit==owner ? 1u : 2u);++group) {
         const auto target=group ? owner : hit;
         const auto first=group==start.group ? start.slot : 0u;
-        auto &matches=p.select(target,group);
+        auto &matches=p.select(target);
+        empty_until=0;
         auto page=std::lower_bound(matches.pages.begin(),matches.pages.end(),first & ~4095u);
         for (;page!=matches.pages.end();++page) {
+            auto &plain=matches.plain[page-matches.pages.begin()];
+            if (skip && first<=*page) {
+                if (!plain && plain_page(*page))
+                    plain=static_cast<std::uint16_t>(p.slots(matches,*page).size());
+                if (plain && skip>=plain) { skip-=plain; continue; }
+            }
             const auto &slots=p.slots(matches,*page);
             for (auto it=std::lower_bound(slots.begin(),slots.end(),first);it!=slots.end();++it)
                 if (!visit(group,target,*it)) return;

@@ -20,15 +20,20 @@ std::uint32_t read32(const std::uint8_t *p) {
     return value;
 }
 
-void describe(NativeAnswer &result, const Stats &s) {
+void describe(NativeAnswer &result, const Stats &s, Detail detail) {
     result.partial_xref = s.stop != Complete || s.issues || s.stops || !s.table_rows || s.rows < s.table_rows ||
                           s.unresolved_calls || s.unresolved_jumps;
-    result.scope = "reachable code only; " + std::to_string(s.instructions) + " instructions; " +
-                   std::to_string(s.edges) + " refs; .pdata rows " + std::to_string(s.rows) + "/" +
-                   std::to_string(s.table_rows);
-    if (s.exports) result.scope += "; exports=" + std::to_string(s.exports);
-    if (s.tls) result.scope += "; TLS callbacks=" + std::to_string(s.tls);
-    if (s.guard) result.scope += "; CFG targets=" + std::to_string(s.guard);
+    if (detail==Detail::Silent) return;
+    result.scope = "reachable code only";
+    if (detail==Detail::Full)
+        result.scope += "; " + std::to_string(s.instructions) + " instructions; " + std::to_string(s.edges) + " refs";
+    if (detail==Detail::Full || s.rows<s.table_rows)
+        result.scope += "; .pdata rows " + std::to_string(s.rows) + "/" + std::to_string(s.table_rows);
+    if (detail==Detail::Full) {
+        if (s.exports) result.scope += "; exports=" + std::to_string(s.exports);
+        if (s.tls) result.scope += "; TLS callbacks=" + std::to_string(s.tls);
+        if (s.guard) result.scope += "; CFG targets=" + std::to_string(s.guard);
+    }
     if (!s.table_rows) result.scope += "; no .pdata roots";
     if (s.unresolved_calls) result.scope += "; unresolved calls=" + std::to_string(s.unresolved_calls);
     if (s.unresolved_jumps) result.scope += "; unresolved jumps=" + std::to_string(s.unresolved_jumps);
@@ -674,6 +679,7 @@ class Hits {
 public:
     std::uint64_t first_key = 0, last_key = 0;
     std::uint32_t count = 0;
+    std::uint32_t gap_end = 0;
 
     void open(std::span<const std::uint8_t> data, std::uint32_t wanted, const Image *image) {
         if (data.size() < index_header_size || !run_signature(data.data())) throw BadIndex{};
@@ -683,14 +689,25 @@ public:
         groups_ = groups;
         rows_ = data.data() + index_header_size;
         payload_ = data.subspan(index_header_size + groups * slot);
-        if (!groups || wanted < read32(rows_) || wanted > read32(row(groups - 1) + 4)) return;
+        if (!groups || wanted > read32(row(groups - 1) + 4)) {
+            gap_end=UINT32_MAX;
+            return;
+        }
+        if (wanted < read32(rows_)) {
+            gap_end=read32(rows_);
+            return;
+        }
         std::uint32_t lo = 0, hi = groups;
         while (lo < hi) {
             const auto mid = lo + (hi - lo) / 2;
             if (read32(row(mid) + 4) < wanted) lo = mid + 1;
             else hi = mid;
         }
-        if (lo == groups || read32(row(lo)) > wanted) return;
+        if (lo == groups) return;
+        if (read32(row(lo)) > wanted) {
+            gap_end=read32(row(lo));
+            return;
+        }
         first_row_ = lo;
         auto end_row = lo;
         if (lo + 1 < groups && read32(row(lo + 1)) <= wanted) {
@@ -705,7 +722,11 @@ public:
         wanted_ = std::uint64_t(wanted & bucket_mask) << 35;
         load(first_row_);
         begin_ = block_.lower(wanted_);
-        if (begin_ == block_.count || (block_.at(begin_) & ~source_mask) != wanted_) return;
+        if (begin_ == block_.count) return;
+        if ((block_.at(begin_) & ~source_mask) != wanted_) {
+            gap_end=(wanted & ~bucket_mask) | static_cast<std::uint32_t>(block_.at(begin_) >> 35);
+            return;
+        }
         first_key = block_.at(begin_) & source_mask;
         if (first_row_ != end_row && block_.count != group) throw BadIndex{};
         load(end_row);
@@ -881,13 +902,22 @@ void merge_hits(std::span<Hits *> spans, std::uint64_t skip, std::uint32_t take_
 }
 using View = std::span<const std::uint8_t>;
 
+constexpr std::uint32_t region_end(std::uint32_t target) {
+    const auto last=target | bucket_mask;
+    return last==UINT32_MAX ? last : last+1;
+}
+
 NativeAnswer lookup(const Stats &stats, std::span<const View> parts, std::uint32_t wanted, std::uint32_t limit,
-                    std::uint32_t skip, const Image *image) {
+                    std::uint32_t skip, const Image *image, Detail detail) {
     NativeAnswer answer;
-    describe(answer, stats);
+    describe(answer, stats, detail);
+    // A lookup can be backed by just one recovered region. Never extend
+    // the negative result beyond that region, even on the last run.
+    answer.xref_gap_end=region_end(wanted);
     if (parts.size() == 1) {
         Hits hits;
         hits.open(parts.front(), wanted, image);
+        answer.xref_gap_end=std::min(answer.xref_gap_end,hits.gap_end);
         if (skip < hits.count) {
             const auto take_count = std::min(limit, hits.count - skip);
             for (std::uint32_t i = 0; i < take_count; ++i) emit(answer, hits.at(skip + i));
@@ -901,6 +931,7 @@ NativeAnswer lookup(const Stats &stats, std::span<const View> parts, std::uint32
     for (const auto part : parts) {
         auto &hits = matches.emplace_back();
         hits.open(part, wanted, image);
+        answer.xref_gap_end=std::min(answer.xref_gap_end,hits.gap_end);
         if (hits.count) total += hits.count;
         else matches.pop_back();
     }
@@ -1019,15 +1050,15 @@ bool EncodedIndex::flush(std::vector<Bucket> &buckets, std::uint32_t count, bool
     return !spill;
 }
 
-NativeAnswer EncodedIndex::find(std::uint32_t target, std::uint32_t limit, std::uint32_t skip) const {
+NativeAnswer EncodedIndex::find(std::uint32_t target, std::uint32_t limit, std::uint32_t skip, Detail detail) const {
     if (parts_.size() == 1) {
         const auto view = parts_.front().bytes();
-        return lookup(stats, {&view, 1}, target, limit, skip, source_);
+        return lookup(stats, {&view, 1}, target, limit, skip, source_, detail);
     }
     std::vector<View> views;
     views.reserve(parts_.size());
     for (const auto &part : parts_) views.push_back(part.bytes());
-    return lookup(stats, views, target, limit, skip, source_);
+    return lookup(stats, views, target, limit, skip, source_, detail);
 }
 
 bool EncodedIndex::exceeds_disk_limit() const {
@@ -1327,11 +1358,12 @@ Stats directory_stats(View data) {
 }
 } // namespace
 
-std::optional<NativeAnswer> EncodedIndex::empty_region(View directory, std::uint32_t id) {
+std::optional<NativeAnswer> EncodedIndex::empty_region(View directory, std::uint32_t id, Detail detail) {
     if (directory.size() < plan_table || id >= region_count || read32(directory.data() + 16) != Complete ||
         (directory[set_header_size + id / 8] & (1u << (id % 8)))) return {};
     NativeAnswer answer;
-    describe(answer, directory_stats(directory));
+    describe(answer, directory_stats(directory),detail);
+    answer.xref_gap_end=region_end(id<<bucket_shift);
     return answer;
 }
 
@@ -1428,7 +1460,8 @@ std::optional<EncodedIndex> EncodedIndex::recover_region(View directory, const I
 }
 
 std::optional<NativeAnswer> EncodedIndex::from_disk(View data, std::uint32_t target,
-                                                     std::uint32_t limit, std::uint32_t skip, bool region, const Image *image) {
+                                                     std::uint32_t limit, std::uint32_t skip, bool region, const Image *image,
+                                                     Detail detail) {
     if (data.size() < index_header_size || data.size() > xref_file_limit) return {};
     const bool region_header = std::memcmp(data.data(), region_magic.data(), region_magic.size()) == 0;
     if (region != region_header) return {};
@@ -1436,7 +1469,7 @@ std::optional<NativeAnswer> EncodedIndex::from_disk(View data, std::uint32_t tar
         auto stats = read_stats(data.data());
         if (run_signature(data.data())) {
             if (stats.edges > run_edges) return {};
-            return lookup(stats, {&data, 1}, target, limit, skip, image);
+            return lookup(stats, {&data, 1}, target, limit, skip, image, detail);
         }
         if (data.size() < set_header_size) return {};
         stats.edges |= std::uint64_t(read32(data.data() + index_header_size)) << 32;
@@ -1470,7 +1503,7 @@ std::optional<NativeAnswer> EncodedIndex::from_disk(View data, std::uint32_t tar
             remaining -= count;
         }
         if (!tail.empty()) return {};
-        return lookup(stats, parts, target, limit, skip, image);
+        return lookup(stats, parts, target, limit, skip, image, detail);
     } catch (const BadIndex &) {
         return {};
     }

@@ -381,6 +381,22 @@ def check(exe, root):
     assert query("--xref=1023")["lines"]==[{"rva":0x1015,"text":"indirect-jump"}]
     batch=query("--function-asm=entry,entry","--gpu=off")["functions"]
     assert all(any(row["rva"]==0x1021 for row in f["answer"]["lines"]) for f in batch)
+    # GCC can split off just the default as a distinct runtime function.
+    # The advertised entry is readable, adjacent functions are unrelated.
+    cold=bytearray(data)
+    cold[0x204]=0x3b
+    cold[0x240:0x246]=bytes.fromhex("b8 ff ff ff ff c3")
+    cold[0x250]=0xc3
+    struct.pack_into("<II",cold,0x98+136,0x20a0,36)
+    struct.pack_into("<9I",cold,0x4a0,0x1000,0x1024,0,0x1040,0x1046,0,0x1050,0x1051,0)
+    path.write_bytes(cold)
+    for mode in ("explain","decompile"):
+        preview,fragment,interior,unrelated,repeat=session(
+            f"{mode} entry\n{mode} entry 2 0 1040\n{mode} entry 2 0 1041\n"
+            f"{mode} entry 2 0 1050\n{mode} entry 2 0 1040\n")
+        assert "default:+0x1040" in str(preview),preview
+        assert fragment==repeat and fragment["lines"][0]["rva"]==0x1040 and "separate runtime" in fragment["scope"]
+        assert "error" in interior and "error" in unrelated
     # A nonnegative checked register survives sign extension. Extending a
     # different input does not carry that bound to the table subscript.
     for src,valid in ((0xc9,True),(0xca,False)):
@@ -807,6 +823,17 @@ def check(exe, root):
     assert query("--calls=1020")["lines"]==[{"rva":0x1025,"text":"+0x1040 -> ucrtbase.dll!exit"}]
     assert query("--calls=entry")["lines"]==[{"rva":0x1000,"text":"+0x1020"}]
     assert len(query("--linear-asm=1000..100b")["lines"])==3
+    # An import through a direct tail jump retains both the thunk and name.
+    # Tail jumps do not enter the reachable-call list.
+    data[0x260:0x265]=b"\xe9"+struct.pack("<i",0x1040-0x1065)
+    path.write_bytes(data)
+    for addr in ("1020","1060"):
+        for mode in ("asm","function-asm","explain","decompile"):
+            view=query(f"--{mode}={addr}")
+            assert "ucrtbase.dll!exit" in str(view) and "1040" in str(view),view
+    assert not query("--calls=1060")["lines"]
+    batch=query("--function-asm=1020,1060")["functions"]
+    assert all(item["answer"]==query("--function-asm="+item["address"]) for item in batch)
     # Qualified ordinary and delay imports, including C++ runtime and ordinal
     # names. One unprintable module must not hide another valid descriptor.
     for delayed,opaque in ((False,False),(True,False),(False,True)):
@@ -1307,6 +1334,31 @@ def check(exe, root):
     pages=session("xref str:0x411 1\nnext\nnext\n")
     assert [p["lines"][0]["rva"] for p in pages]==[0x2040,0x2053,0x2080],pages
     assert not pages[-1]["limited"] and all("partial relocations" not in p["scope"] for p in pages)
+
+    # A table crosses a 64 KiB index boundary. Skip two plain pages, but
+    # keep the reader whose base lies in the preceding region. Include an
+    # unaligned slot and reverse the relocation block order.
+    data=image()
+    data.extend(bytes(0x400+0x10000-len(data)))
+    for field in (8,16): struct.pack_into("<I",data,header+field,0x10000)
+    struct.pack_into("<I",data,0x98+56,0x12000)
+    data[0x410:0x416]=b"world\0"
+    data[0x200:0x20c]=bytes.fromhex("48 8d 0d")+struct.pack("<i",0xfff8-0x1007)+bytes.fromhex("48 8b 04 c1 c3")
+    def table_offset(rva):
+        return rva-0x2000+0x400
+    table=b""
+    for slot in (0x10000,0xfff8,0x6013,0x3040):
+        struct.pack_into("<Q",data,table_offset(slot),base+(0x2000 if slot==0xfff8 else 0x2010))
+        table+=struct.pack("<IIHH",slot&~4095,12,0xa000+(slot&4095),0)
+    data[0x500:0x500+len(table)]=table
+    struct.pack_into("<II",data,0x98+112+5*8,0x2100,len(table))
+    path.write_bytes(data)
+    skips=[3,1,2,0,3,4,2,3]
+    pages=session("".join(f"xref str:0x411 1 {skip}\nxref str:0x400 1\n" for skip in skips))
+    expected=[0x3040,0x6013,0x10000,0x1007]
+    for page,skip in zip(pages[::2],skips,strict=True):
+        assert [r["rva"] for r in page["lines"]]==expected[skip:skip+1],page
+        assert page["limited"]==(skip+1<len(expected))
 
     # Every slot is relocated, but this lookup reads only even slots. The
     # guarded 16-byte stride rules out the otherwise plausible dense lookup.

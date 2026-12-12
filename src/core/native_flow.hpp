@@ -37,6 +37,7 @@ public:
     NativeAnswer body(FlowRange range, NativeMode mode, unsigned limit, unsigned skip, bool overview);
     struct CaseTarget { std::uint32_t ip; bool alternate_entry; };
     std::optional<CaseTarget> case_target(FlowRange range,std::uint32_t at,std::uint32_t index);
+    bool switch_default(FlowRange range,std::uint32_t target);
     NativeAnswer assembly_batch(const std::vector<BatchFunction> &functions, unsigned limit, unsigned skip);
     NativeAnswer guards(FlowRange range, std::uint32_t target, unsigned limit, unsigned skip);
     NativeAnswer local(FlowRange range, std::uint32_t target, NativeMode mode, std::string_view reg, unsigned limit,

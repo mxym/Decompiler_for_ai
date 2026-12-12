@@ -1705,6 +1705,18 @@ std::optional<FlowSession::CaseTarget> FlowSession::case_target(FlowRange range,
     return reached(code,target) ? std::optional{CaseTarget{target,table->possible()}} : std::nullopt;
 }
 
+bool FlowSession::switch_default(FlowRange range,std::uint32_t target) {
+    const auto &code=state->function_for(range).code;
+    for (const auto &[jump,table]:code.switches) {
+        if (table.otherwise!=target) continue;
+        auto it=std::lower_bound(code.ops.begin(),code.ops.end(),table.proof_start,
+                                 [](const auto &op,auto ip){return op.ip<ip;});
+        for (;it!=code.ops.end() && it->ip<jump;++it)
+            if (it->flow==Flow::Conditional && it->target==target) return true;
+    }
+    return false;
+}
+
 NativeAnswer FlowSession::body(FlowRange range, NativeMode mode, unsigned limit, unsigned skip,bool overview) {
     auto &fn=state->function_for(range);
     const auto &code=fn.code;
