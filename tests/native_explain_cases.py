@@ -40,6 +40,35 @@ def check_explain_cases(exe, directory, program):
         "byte_widened": "88 c8 0f b6 c0 c3",
         "byte_merge": "89 c8 88 d0 c3",
         "implicit_product": "89 d1 f7 e9 31 c9 c3",
+        "signed_less": "31 c0 39 d1 0f 9c c0 c3",
+        "signed_limit": "31 c0 81 f9 f3 01 00 00 0f 9f c0 c3",
+        "signed_byte": "31 c0 80 f9 80 0f 9f c0 c3",
+        "signed_mask": "31 c0 85 d1 0f 9c c0 c3",
+        "signed_wide": "31 c0 89 c9 48 39 d1 0f 9c c0 c3",
+        "extend_sign": "0f bf c1 c3",
+        "shift_sign": "89 c8 c1 f8 08 c3",
+        "tenths": "ba cd cc cc cc 89 c8 48 0f af c2 48 c1 e8 23 c3",
+        "percent": "0f af ca 48 69 c1 1f 85 eb 51 48 c1 e8 25 c3",
+        "tenths_word": "0f b7 c1 69 c0 cd cc 00 00 c1 e8 13 c3",
+        "tenths_mem": "ba cd cc cc cc 8b 01 48 0f af c2 48 c1 e8 23 c3",
+        "tenths_widen": "ba cd cc cc cc 89 c8 48 0f af c2 48 c1 e8 23 48 c1 e0 21 c3",
+        "tenths_rhs": "ba cd cc cc cc 89 c8 48 0f af c2 48 c1 e8 23 44 0f af c0 44 89 c0 c3",
+        "near_reciprocal": "ba ce cc cc cc 89 c8 48 0f af c2 48 c1 e8 23 c3",
+        "product_overflow": "ba cd cc cc cc 48 89 c8 48 0f af c2 48 c1 e8 23 c3",
+        "product_low": "ba cd cc cc cc 89 c8 48 0f af c2 c1 e8 03 c3",
+        "product_bound": "81 e2 cd cc cc cc 89 c8 48 0f af c2 48 c1 e8 23 c3",
+        "product_signed": "89 c8 48 69 c0 cd cc cc cc 48 c1 e8 23 c3",
+        "product_sar": "ba cd cc cc cc 89 c8 48 0f af c2 48 c1 f8 23 c3",
+        "signed_tenths": "48 63 c1 c1 f9 1f 48 69 c0 67 66 66 66 48 c1 f8 22 29 c8 c3",
+        "signed_thirds": "48 63 c1 c1 f9 1f 48 69 c0 56 55 55 55 48 c1 e8 20 29 c8 c3",
+        "signed_rounded": "83 c1 05 48 63 c1 c1 f9 1f 48 69 c0 67 66 66 66 48 c1 f8 22 29 c8 c3",
+        "wrong_sign": "48 63 c1 c1 fa 1f 48 69 c0 67 66 66 66 48 c1 f8 22 29 d0 c3",
+        "changed_input": "48 63 c1 83 c1 01 c1 f9 1f 48 69 c0 67 66 66 66 48 c1 f8 22 29 c8 c3",
+        "exact_scale": "48 63 c1 c1 f9 1f 48 69 c0 00 00 00 40 48 c1 f8 20 29 c8 c3",
+        "high_scale": "48 63 c1 c1 f9 1f 48 69 c0 68 66 66 66 48 c1 f8 22 29 c8 c3",
+        "logical_high": "48 63 c1 c1 f9 1f 48 69 c0 67 66 66 66 48 c1 e8 22 29 c8 c3",
+        "wide_correction": "48 63 c1 c1 f9 1f 48 69 c0 67 66 66 66 48 c1 f8 22 48 29 c8 c3",
+        "no_correction": "48 63 c1 48 69 c0 67 66 66 66 48 c1 f8 22 c3",
         "leaf": "89 c8 83 c0 01 c3",
     }
     bodies = {name: bytes.fromhex(text) for name, text in samples.items()}
@@ -89,6 +118,32 @@ def check_explain_cases(exe, directory, program):
         assert "ud1" in content(item["answer"]) and "xor" not in content(item["answer"])
     assert "return u32" not in text["far_return"] and "asm { ret" in text["far_return"]
     assert "arg1" in text["leaf"]
+    assert "return (i32(arg1) < i32(arg2));" in text["signed_less"]
+    assert "return (i32(arg1) > 499);" in text["signed_limit"]
+    assert "return (i8(arg1) > -128);" in text["signed_byte"]
+    assert "return (i32(arg1 & arg2) < 0);" in text["signed_mask"]
+    assert "return (i64(u32(arg1)) < i64(arg2));" in text["signed_wide"]
+    assert "return u32(i16(arg1));" in text["extend_sign"]
+    assert "return u32(i32(arg1) >> 8);" in text["shift_sign"]
+    # Integer division rounds before any following product. The original
+    # 32-bit multiplication wraps before the widened percentage calculation.
+    assert "return u32(arg1) / 10;" in text["tenths"]
+    assert "return u32(arg1 * arg2) / 100;" in text["percent"]
+    assert "return u16(arg1) / 10;" in text["tenths_word"]
+    assert "return u32(mem32[arg1]) / 10;" in text["tenths_mem"]
+    assert "u64(u32(arg1) / 10) << 33" in text["tenths_widen"]
+    assert "arg3 * (u32(arg1) / 10)" in text["tenths_rhs"]
+    assert "return u32(i32(arg1) / 10);" in text["signed_tenths"]
+    assert "return u32(i32(arg1) / 3);" in text["signed_thirds"]
+    assert "return u32(i32(arg1 + 5) / 10);" in text["signed_rounded"]
+    # The /3 proof reaches its upper bound at INT32_MIN. Conversely, an
+    # exact 1/4 scale plus the sign correction returns 0 for -4, not -1.
+    for name in ("near_reciprocal", "product_overflow", "product_low", "product_bound", "product_signed",
+                 "product_sar", "wrong_sign", "changed_input", "exact_scale", "high_scale", "logical_high",
+                 "wide_correction", "no_correction"):
+        assert " * " in text[name] and " >> " in text[name] and " / " not in text[name], (name, text[name])
+    compact = query(addr["tenths"])
+    assert content(compact) == "return u32(arg1) / 10" and "assumes Win64 arguments" in compact["scope"]
     assert "return rotl32(arg1, arg2)" in text["rotate32"],text["rotate32"]
     assert "return fshr64(arg2, arg1, arg3)" in text["funnel64"],text["funnel64"]
     assert "return fshr16(" in text["funnel16_mask"] and "arg3" in text["funnel16_mask"],text["funnel16_mask"]
