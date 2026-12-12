@@ -182,7 +182,7 @@ struct Procedure {
     std::size_t begin,end;
     U32 type;
     std::string name;
-    bool optimized;
+    bool optimized,assembler;
 
     std::vector<std::string> parameters(const std::vector<U32> &types,bool member) const {
         std::vector<std::string> locals,homes(types.size());
@@ -250,6 +250,42 @@ struct Modules {
             check(dbi.u16(at+6)==0xffff && dbi.u16(at+8)==0xffff);
         }
     }
+    // PUBLICS stores an address-ordered array of offsets into the global
+    // symbol record stream. Look up one address without materializing or
+    // walking either stream, then reject aliases at the same address.
+    bool matches_public(const Msf &msf,unsigned section,U32 offset,View name) const {
+        const auto publics=msf.stream(dbi.u16(16)),symbols=msf.stream(dbi.u16(20));
+        const auto hash=publics.u32(0),bytes=publics.u32(4);
+        check(publics.size>=28 && hash>=16 && hash<=publics.size-28 && !(hash%4));
+        check(bytes && !(bytes%4) && bytes<=publics.size-28-hash);
+        check(publics.u32(28)==UINT32_MAX && publics.u32(32)==0xf12f091a &&
+              publics.u32(36)==2ull*bytes && hash==16ull+2ull*bytes+publics.u32(40));
+        auto position=[&](U32 i) {
+            const auto pos=publics.u32(28+hash+i*4);
+            check(!(pos%4) && symbols.record_size(pos,symbols.size)>=16 &&
+                  symbols.u16(pos+2)==0x110e); // S_PUB32
+            return pos;
+        };
+        auto address=[&](U32 i) {
+            const auto pos=position(i);
+            return std::pair{symbols.u16(pos+12),symbols.u32(pos+8)};
+        };
+        const auto wanted=std::pair{section,offset};
+        U32 lo=0,hi=bytes/4;
+        while (lo<hi) {
+            const auto mid=lo+(hi-lo)/2;
+            if (address(mid)<wanted) lo=mid+1;
+            else hi=mid;
+        }
+        if (lo==bytes/4 || address(lo)!=wanted || (lo && address(lo-1)>=wanted) ||
+            (lo+1<bytes/4 && address(lo+1)<=wanted)) return false;
+        const auto pos=position(lo);
+        // Require a native function, the exact export spelling and only
+        // record-alignment padding after the terminating NUL.
+        if ((symbols.u32(pos+4)&~1u)!=2 ||
+            symbols.record_size(pos,symbols.size)!=((15+name.size()+3)&~std::size_t{3})) return false;
+        return string_at(symbols.copy(pos+14,name.size()+1),0)==name;
+    }
     unsigned owner(unsigned section,U32 offset) const {
         std::size_t lo=0,hi=count;
         while (lo<hi) {
@@ -278,10 +314,18 @@ struct Modules {
         auto symbols=msf.stream(dbi.u16(module+34));
         const auto bytes=dbi.u32(module+36);
         check(bytes>=4 && bytes<=symbols.size && symbols.u32(0)==4);
+        bool assembler=false;
         unsigned budget=131072;
         for (std::size_t p=4;p<bytes && budget--;) {
             const auto n=symbols.record_size(p,bytes);
             const auto kind=symbols.u16(p+2);
+            // The low byte of S_COMPILE2(_ST) / S_COMPILE3 flags is
+            // the source language. Legacy S_COMPILE puts the CPU first.
+            if (kind==1 || kind==0x1013 || kind==0x1116 || kind==0x113c) {
+                check(n>=8);
+                const auto flags=symbols.u16(p+4);
+                assembler=(kind==1 ? flags>>8 : flags&0xff)==3; // CV_CFL_MASM
+            }
             if (kind==0x110f || kind==0x1110) { // S_LPROC32 / S_GPROC32
                 check(n>=40);
                 const std::size_t finish=symbols.u32(p+8);
@@ -290,7 +334,8 @@ struct Modules {
                     const auto record=symbols.copy(p,n);
                     const auto name=string_at(record,39);
                     check(PdbTypes::valid_name(name));
-                    return {symbols,p+n,finish,symbols.u32(p+28),std::string(name),(record[38]&0x80)!=0};
+                    return {symbols,p+n,finish,symbols.u32(p+28),std::string(name),
+                            (record[38]&0x80)!=0,assembler};
                 }
                 p=finish+4;
             } else p+=n;
@@ -464,7 +509,7 @@ Type primitive(U32 id) {
     default: return {};
     }
 }
-enum class Use { Result,Parameter,Field };
+enum class Use { Result,Parameter,Field,Alternative };
 // A pointer to a procedure names one ordinary integer-register slot.
 // Its pointee's parameters and calling convention do not describe this call.
 Type resolve(const Types &types,U32 id,Use use=Use::Result) {
@@ -474,6 +519,13 @@ Type resolve(const Types &types,U32 id,Use use=Use::Result) {
     for (unsigned depth=0;depth<24;++depth) {
         if (id<0x1000) {
             if (reference) return {};
+            if (use==Use::Alternative) {
+                // Only the extent is needed. No signature or field type
+                // is inferred from the possibly inactive member.
+                if ((id&0xf00)==0x600 || id==0x41) return {{},8};
+                if (id==0x40) return {{},4};
+                if (id==0x70 || id==0x71) return {{},id==0x70 ? 1u : 2u};
+            }
             if (array_bytes) {
                 auto element=primitive(id);
                 if (id==0x70) element={"char",1};
@@ -524,6 +576,7 @@ Type resolve(const Types &types,U32 id,Use use=Use::Result) {
         } else if (kind==Pointer) {
             const auto attrs=dword(rec,8);
             if (reference || ((attrs>>13)&63)!=8) return {};
+            if (use==Use::Alternative && (attrs&255)==0x0c) return {{},8};
             // A direct lvalue reference to a class/struct is one Win64
             // address argument. Do not apply it to fields or results.
             if ((attrs&255)==0x2c && use==Use::Parameter && !pointers) reference=true;
@@ -549,10 +602,16 @@ Type resolve(const Types &types,U32 id,Use use=Use::Result) {
 }
 
 struct Layout {
-    struct Field { U32 offset; Type type; std::string name; };
+    struct Field { U32 offset; Type type; std::string name; U32 union_list=0; };
     std::string name;
     U32 size;
     std::vector<Field> fields;
+    bool alternatives=false;
+    Layout(const Types &types,U32 list,U32 bytes):size(bytes),alternatives(true) {
+        unsigned budget=64;
+        members(types,Tag{Union,false,list,bytes,{},{}},0,{},0,{},budget);
+        check(budget!=0);
+    }
     Layout(const Types &types,U32 id) {
         auto layout=types.definition(id);
         name=layout.name;
@@ -562,7 +621,7 @@ struct Layout {
     }
     void members(const Types &types,const Tag &layout,U32 base,const std::string &prefix,
                  unsigned depth,std::array<U32,4> enclosing,unsigned &member_budget) {
-        if (layout.kind==Union || layout.forward || !layout.list || depth>=enclosing.size()) return;
+        if ((layout.kind==Union && !alternatives) || layout.forward || !layout.list || depth>=enclosing.size()) return;
         check(std::find(enclosing.begin(),enclosing.end(),layout.list)==enclosing.end());
         enclosing[depth]=layout.list;
         std::uint64_t last_bit=0;
@@ -580,7 +639,7 @@ struct Layout {
                 }
                 auto name_pos=p+8;
                 if (kind==Member) {
-                    const auto field_type=resolve(types,dword(rec,p+4),Use::Field);
+                    const auto field_type=resolve(types,dword(rec,p+4),alternatives ? Use::Alternative : Use::Field);
                     const auto offset=numeric(rec,name_pos);
                     const auto field=string_at(rec,name_pos);
                     auto bytes=field_type.size;
@@ -593,7 +652,9 @@ struct Layout {
                     // byte or word read cannot be named after one of them.
                     const auto bit=std::uint64_t(offset)*8+field_type.bit_position;
                     const auto length=field_type.bit_count ? field_type.bit_count : std::uint64_t(bytes)*8;
-                    check(bit>=last_bit && bit+length<=std::uint64_t(layout.size)*8);
+                    if (layout.kind==Union) check(!offset);
+                    else check(bit>=last_bit);
+                    check(bit+length<=std::uint64_t(layout.size)*8);
                     // An anonymous union can appear as overlapping direct
                     // members, even when one of their types is unsupported.
                     last_bit=bit+std::max<std::uint64_t>(length,1);
@@ -604,7 +665,7 @@ struct Layout {
                             // storage slot but cannot select an active variant.
                             if (child->list && bytes<=(1u<<20) &&
                                 word(types.record(child->list),2)==FieldList)
-                                fields.push_back({base+offset,{"bits"+std::to_string(bytes*8),bytes},std::move(path)});
+                                fields.push_back({base+offset,{"bits"+std::to_string(bytes*8),bytes},std::move(path),child->list});
                         } else if (child)
                             members(types,*child,base+offset,path+".",depth+1,enclosing,member_budget);
                         else
@@ -614,15 +675,18 @@ struct Layout {
                     const auto property=(word(rec,p+2)>>2)&7;
                     if (property==4 || property==6) name_pos+=4;
                 } else if (kind==BaseClass || kind==VFuncTab) {
+                    check(!alternatives);
                     if (kind==BaseClass) numeric(rec,name_pos);
                     p=(name_pos+3)&~std::size_t{3};
                     continue;
                 } else if (kind!=StaticMember && kind!=Method && kind!=NestedType && kind!=NestedTypeEx) {
+                    check(!alternatives);
                     return; // unknown field-list entries have no explicit length
                 }
                 p=(name_pos+string_at(rec,name_pos).size()+4)&~std::size_t{3};
             }
         }
+        if (alternatives) check(!list);
     }
 };
 
@@ -664,7 +728,7 @@ struct Reader {
         for (const auto &field:layout.fields) {
             if (function.members.size()>=1024) break;
             function.members.push_back({layout.name,field.offset,{field.type.name,field.name},layout.size,
-                                        field.type.array_count});
+                                        field.type.array_count,field.union_list ? PdbTypes::union_tag|field.union_list : 0});
             include(field.type,request.depth+1);
         }
     }
@@ -697,6 +761,9 @@ struct Reader {
         }
         const bool instance=!ids.empty();
         const auto count=word(signature,cc+2);
+        // MASM emits the same LF_PROCEDURE void() for PROC labels with
+        // different inputs and results. It supplies no C prototype here.
+        check(!proc.assembler || member || count || dword(signature,4)!=3);
         const auto args=types.record(dword(signature,cc+4));
         check(count+ids.size()<=64 && word(args,2)==Arguments && dword(args,4)==count);
         for (unsigned i=0;i<count;++i) ids.push_back(dword(args,8+4*i));
@@ -739,6 +806,32 @@ struct PdbTypes::State {
     State(const Path &path,const Identity &id):msf(path,id),modules(msf,id.age),types(msf) {}
 };
 
+bool PdbTypes::matches_public(const Image &image,U32 entry,View decorated,View declared) const {
+    if (!state || !decorated.starts_with('?') || !decorated.ends_with('Z') || decorated.size()>256 ||
+        decorated.find("?$")!=View::npos || !valid_name(declared)) return false;
+    // Check each enclosing scope of an ordinary MSVC C++ name against the
+    // procedure record. Never demangle, shorten or guess a template name.
+    auto scope=decorated.substr(1);
+    for (;;) {
+        const auto split=declared.rfind("::");
+        const auto part=split==View::npos ? declared : declared.substr(split+2);
+        if (!scope.starts_with(part) || scope.size()<=part.size() || scope[part.size()]!='@') return false;
+        scope.remove_prefix(part.size()+1);
+        if (split==View::npos) break;
+        declared=declared.substr(0,split);
+    }
+    if (!scope.starts_with('@') || scope.size()<2) return false;
+    try {
+        for (unsigned i=0;i<image.pe.sections.size();++i) {
+            const auto &s=image.pe.sections[i];
+            const auto extent=s.vsize ? std::min(s.vsize,s.raw_size) : s.raw_size;
+            if (!(s.characteristics&0x20000000) || entry<s.rva || entry-s.rva>=extent) continue;
+            return state->modules.matches_public(state->msf,i+1,entry-s.rva,decorated);
+        }
+    } catch (const InvalidPdb &) {}
+    return false;
+}
+
 PdbTypes::PdbTypes(const Image &image,const std::filesystem::path &input) {
     try {
         if (!input.has_filename()) return;
@@ -766,6 +859,18 @@ PdbTypes::PdbTypes(const Image &image,const std::filesystem::path &input) {
     }
 }
 PdbTypes::~PdbTypes()=default;
+std::string PdbTypes::alternatives(std::uint32_t list,unsigned bytes,unsigned within,unsigned bits) const {
+    if (!state || !bits || bits%8 || bits>64 || within>=bytes || bits/8>bytes-within) return {};
+    try {
+        std::lock_guard lock(state->mutex);
+        const Layout layout{state->types,list,bytes};
+        DebugTypes::Choices choices;
+        for (const auto &field:layout.fields)
+            if (field.offset==within && field.type.size==bits/8)
+                check(choices.add(field.name));
+        return std::move(choices.names);
+    } catch (const InvalidPdb &) { return {}; }
+}
 
 std::optional<DebugTypes::Function> PdbTypes::lookup(const Image &image,std::uint32_t entry) {
     if (!state || image.at(entry,true).empty()) return {};

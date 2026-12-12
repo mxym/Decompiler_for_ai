@@ -231,8 +231,21 @@ std::optional<Value> read_reg(const State &s, ZydisRegister reg) {
             if (auto arg=s.call->surviving[full-ZYDIS_REGISTER_RAX])
                 return narrow({"arg"+std::to_string(arg),64},bits);
     }
-    if (!id || high_byte(reg) || s.regs[*id].text.empty() || bits > s.regs[*id].available)
+    if (!id || s.regs[*id].text.empty() || bits > s.regs[*id].available)
         return {};
+    if (high_byte(reg)) {
+        // AH..BH select bits 8..15, even when the preceding instruction
+        // wrote only a low byte. Consume the already materialized word
+        // so a wider memory read is neither narrowed nor repeated.
+        const auto &src=s.regs[*id];
+        if (src.available<16) return {};
+        if (src.literal) {
+            const auto n=(src.maximum>>8)&255;
+            return Value{number(n),8,{},0,Atom,n,false,64,true};
+        }
+        const auto word=narrow(src,16);
+        return Value{"("+word.text+" >> 8)",8,{},0,Atom,word.maximum>>8};
+    }
     auto value = narrow(s.regs[*id], bits);
     value.available = 64;
     return value;
@@ -1503,10 +1516,7 @@ std::optional<std::string> evaluate_call_tail(const FunctionCode &code,const Cal
     return evaluate(code,frame.first,std::move(state),fuel,0,&fields);
 }
 
-std::optional<std::string> leaf_return(const FunctionCode &code, std::uint32_t entry,bool sysv,
-                                       std::vector<NativeLine> &fields,const Image *image,unsigned declared_width) {
-    if (!code.partial.empty() || code.ops.size() > 64)
-        return {};
+bool independent_result(const FunctionCode &code) {
     // Some native ABIs return a pair in RAX and RDX. Retain independent
     // writes to RDX even when the compiler computes RAX afterwards.
     const auto is_rdx=[](ZydisRegister r) {
@@ -1526,7 +1536,7 @@ std::optional<std::string> leaf_return(const FunctionCode &code, std::uint32_t e
             for (unsigned i=0;i<op.ins.operand_count_visible;++i) {
                 const auto &v=op.ops[i];
                 if (v.type==ZYDIS_OPERAND_TYPE_REGISTER && is_rdx(v.reg.value)) {
-                    if (v.actions & ZYDIS_OPERAND_ACTION_MASK_WRITE) return {};
+                    if (v.actions & ZYDIS_OPERAND_ACTION_MASK_WRITE) return true;
                     read |= (v.actions & ZYDIS_OPERAND_ACTION_MASK_READ)!=0;
                 } else if (v.type==ZYDIS_OPERAND_TYPE_MEMORY)
                     read |= is_rdx(v.mem.base) || is_rdx(v.mem.index);
@@ -1534,6 +1544,12 @@ std::optional<std::string> leaf_return(const FunctionCode &code, std::uint32_t e
             if (read || op.incoming) break;
         }
     }
+    return false;
+}
+
+std::optional<std::string> leaf_return(const FunctionCode &code, std::uint32_t entry,bool sysv,
+                                       std::vector<NativeLine> &fields,const Image *image,unsigned declared_width) {
+    if (!code.partial.empty() || code.ops.size()>64 || independent_result(code)) return {};
     unsigned fuel = 128;
     const auto frame=leaf_frame(code,entry);
     State state(sysv);

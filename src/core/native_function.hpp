@@ -78,6 +78,8 @@ struct FunctionCode {
         unsigned omit=0,count=0,wide=0;
         std::uint32_t caller=0;
         std::array<std::uint8_t,6> forwarded{};
+        std::uint8_t result_bits=0;
+        bool linked_cpp=false;
     };
     std::map<std::uint32_t,KnownCall> known_calls;
     TransferNotes transfers;
@@ -107,6 +109,7 @@ std::optional<std::string> register_extremum(ZydisMnemonic branch,unsigned bits,
 std::optional<std::string> comparison_condition(ZydisMnemonic operation, ZydisMnemonic branch, unsigned bits,
                                                 std::string left, std::string right,
                                                 std::optional<std::uint64_t> immediate={});
+bool independent_result(const FunctionCode &code);
 std::optional<std::string> leaf_return(const FunctionCode &code, std::uint32_t entry, bool sysv,
                                        std::vector<NativeLine> &fields,const Image *image=nullptr,
                                        unsigned declared_width=0);
@@ -115,17 +118,18 @@ struct FloatResult { unsigned bits=0; bool file_constants=false; };
 std::optional<std::string> float_leaf(const Image &image, const FunctionCode &code, std::uint32_t entry,
                                       FloatResult &result);
 // Rows refer to decoded instructions owned by this function's arena.
-enum class BodyRowKind : std::uint8_t { Text, Statement, CallSetup, Assembly, ShortAssembly, Update, PointerLoad, Copy, Stack, Condition, LoadedCondition, Select, SwitchPage };
+enum class BodyRowKind : std::uint8_t { Text, Statement, CallSetup, ReturnValue, Assembly, ShortAssembly, Update, PointerLoad, Copy, Stack, Condition, LoadedCondition, Select, SwitchPage };
 enum class RegionForm : std::uint8_t { None, If, Latch };
 struct BodyRow {
     std::uint32_t rva;
     BodyRowKind kind;
     std::uint8_t count = 1;
     std::uint16_t compact_count = 1;
-    bool compact = false;
+    bool compact : 1 = false;
+    bool repeated_call : 1 = false;
     std::uint8_t indented = 0;
     RegionForm region = RegionForm::None;
-    bool repeated_call = false;
+    std::uint8_t result_bits = 0;
     std::uint32_t first_case = 0;
     const FunctionOp *op;
     std::string text;
@@ -135,12 +139,16 @@ struct FunctionBody {
     // Indirection for compact groups and elided frame bookkeeping.
     std::vector<std::size_t> compact_rows;
     std::size_t assembly_anchor_cost = 0;
+    std::uint8_t candidate_bits = 0;
     bool inline_assembly = false;
     bool has_short_assembly = false;
     std::optional<bool> prefer_assembly;
 };
+void compact_results(const Image &image,const FunctionCode &code,FunctionBody &body,
+                     std::span<const std::uint32_t> hidden);
 void compact_frame(const Image &image,const FunctionCode &code,FunctionBody &body);
 void structure_regions(const Image &image,const FunctionCode &code,FunctionBody &body);
+void identify_results(const Image &image,const FunctionCode &code,FunctionBody &body,std::uint32_t entry);
 
 // One entry in the per-session cache, bounded by the discovery instruction budget.
 struct RecentFunction {

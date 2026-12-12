@@ -72,7 +72,8 @@ unsigned setup(const Image &image,std::span<const BodyRow> rows,const BodyRow &c
 struct Signature {
     std::string name;
     std::array<unsigned,6> widths{};
-    unsigned count=0;
+    unsigned count=0,result_bits=0;
+    bool linked_cpp=false;
 };
 
 // Cross-check the declared integer slots against actual reads before the
@@ -135,18 +136,36 @@ Signature signature(const Image &image,U32 target) {
         result.widths[i]=w;
         ++result.count;
     }
-    result.name=image.display_name(target);
-    if (result.name.empty()) result.name=info->label(target);
-    else if (result.name!=info->label(target)) {
+    const bool pdb=automatic && automatic->from_pdb();
+    result.name=image.display_name(target,automatic ? 256 : 96);
+    if (automatic && automatic->linkage()) {
+        // The automatic signature belongs to this exact entry. Reject a
+        // missing or ambiguous symbol, clone suffix, or user label.
+        if (result.name.empty() || result.name!=*automatic->linkage() ||
+            (image.project && !image.project->label(target).empty()))
+            return {};
+        result.name=info->label(target);
+        result.linked_cpp=true;
+    } else if (result.name.empty()) {
+        if (pdb && !image.export_aliases(target).empty()) return {};
+        result.name=info->label(target);
+    } else if (result.name!=info->label(target)) {
         std::string_view alias=result.name;
         if (alias.starts_with("sym:")) alias.remove_prefix(4);
         else if (alias.starts_with("export:")) alias.remove_prefix(7);
-        if (alias!=info->label(target)) return {};
+        if (alias!=info->label(target)) {
+            if (!pdb || !image.pdb ||
+                (image.project && !image.project->label(target).empty()) ||
+                !image.pdb->matches_public(image,target,alias,info->label(target))) return {};
+            result.name=info->label(target);
+            result.linked_cpp=true;
+        }
     }
     unsigned required=0,possible=0;
     for (auto r:slots(image)) possible|=bit(r);
     for (auto r:slots(image).first(result.count)) required|=bit(r);
     if (!required || !consumes(image,target,required,possible)) return {};
+    result.result_bits=info->return_width(target);
     return result;
 }
 
@@ -199,9 +218,11 @@ struct KnownCalls {
         for (unsigned i=0;i<sig.count;++i) if (sig.widths[i]==64) wide|=1u<<i;
         auto &site=code.known_calls[call.rva];
         site.name=sig.name;
+        site.linked_cpp=sig.linked_cpp;
         site.omit=omit;
         site.count=sig.count;
         site.wide=wide;
+        site.result_bits=static_cast<std::uint8_t>(sig.result_bits);
     }
 };
 } // namespace
@@ -288,8 +309,24 @@ std::string render_call_site(const Image &image,const FunctionCode &code,const B
         } else joined+=values[i];
     }
     std::string text;
-    if (known!=code.known_calls.end()) text=known->second.name+"("+joined+(compact ? ")" : ");");
-    else {
+    if (known!=code.known_calls.end()) {
+        const auto &site=known->second;
+        text=site.name;
+        if (site.linked_cpp && compact) {
+            const auto target=*row.op->direct;
+            const auto where="+0x"+hex_rva(target)+" -> ";
+            if (row.repeated_call) {
+                const auto pos=text.rfind("::");
+                if (pos!=text.npos) text.erase(0,pos+2);
+                text=where+text;
+            } else {
+                auto label=image.compact_callee(target);
+                text=label.starts_with(where) ? std::move(label) : where+text;
+            }
+        }
+        text+="("+joined+(compact ? ")" : ");");
+        if (site.linked_cpp && !compact) text+=" /* +0x"+hex_rva(*row.op->direct)+" */";
+    } else {
         text=statement(image,ip,*row.op,compact,row.repeated_call);
         if (compact) text+=" ["+joined+"]";
         else {

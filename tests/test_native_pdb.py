@@ -43,7 +43,7 @@ BODIES = [
 ]
 
 
-def image(path):
+def image(path, decorated=None):
     data, starts = program(BODIES)
     assert starts == list(range(0x1000, 0x1000 + 16*len(BODIES), 16))
     sh = 0x98 + 240 + 40
@@ -52,6 +52,14 @@ def image(path):
     cv = b"RSDS" + GUID + pack("<I", AGE) + str(path).encode() + b"\0"
     data += pack("<IIHHIIII", 0, 0, 0, 0, 2, len(cv), rva+length+28, raw+length+28) + cv
     pack_into("<II", data, 0x98+112+6*8, rva+length, 28)
+    if decorated:
+        # A typed caller forwards its own pointer to two parameters of mix.
+        data[512:523] = bytes.fromhex("48 89 ca e8 38 01 00 00 90 90 c3")
+        export = rva + len(data) - raw
+        directory = bytes(16) + pack("<IIIIII", 1, 1, 1, export+40, export+44, export+48)
+        directory += pack("<IIH", 0x1140, export+50, 0) + decorated + b"\0"
+        pack_into("<II", data, 0x98+112, export, len(directory))
+        data += directory
     pack_into("<III", data, sh+8, len(data)-raw, rva, len(data)-raw)
     return data
 
@@ -63,7 +71,7 @@ def record(kind, payload=b""):
 
 def types(pointer=0x1000c, customer=b"Customer", callback=0x2009, storage=b"code", union=b"Code",
           reference=0x1002c, referent=0x2006, array_kind=0x1503, element=0x21, index=0x23, extent=4,
-          method=None, enum_base=None, enum_flags=0, enum_list=0x202d):
+          method=None, enum_base=None, enum_flags=0, enum_list=0x202d, zero_return=None):
     def member(name, tid, offset):
         data = pack("<HHIH", 0x150d, 3, tid, offset) + name + b"\0"
         return data + bytes(range(0xf0 + (-len(data) % 4), 0xf0, -1))
@@ -148,6 +156,10 @@ def types(pointer=0x1000c, customer=b"Customer", callback=0x2009, storage=b"code
             record(0x1507, pack("<HHII", 1, enum_flags, enum_base, enum_list) + b"Quantity\0"),
             record(0x1203, pack("<HHH", 0x1502, 3, 1) + b"Single\0"),
         ]
+    if zero_return is not None:
+        assert len(items) == 0x2c
+        items += [record(0x1201, pack("<I", 0)),
+                  record(0x1008, pack("<IHHI", zero_return, 0, 0, 0x202c))]
     records = first + b"".join(items)
     hashes = bytearray(4 * (4096 + len(items)))
     # V1 buckets for full definitions in an MSVC-generated billing PDB.
@@ -159,9 +171,9 @@ def types(pointer=0x1000c, customer=b"Customer", callback=0x2009, storage=b"code
     return hdr+records, hashes+pack("<IIII", 0x1000, 0, 0x2000, len(first))
 
 
-def symbols(method=None):
+def symbols(method=None, compiler=b"", zero=False):
     # The first S_GPROC32 straddles two nonadjacent pages.
-    syms = pack("<I", 4) + record(0x1101, bytes(480))
+    syms = pack("<I", 4) + record(0x1101, bytes(480)) + compiler
     functions = ((b"subtotal", 0x2009), (b"tier", 0x2009), (b"post", 0x200b), (b"narrow", 0x2009),
                  (b"", 0), (b"month", 0x200c), (b"level", 0x200d), (b"wrong", 0x200d), (b"low", 0x200c),
                  (b"fee", 0x2009), (b"rank", 0x2009), (b"flags", 0x2009),
@@ -180,6 +192,8 @@ def symbols(method=None):
             return record(0x1110, payload + name + b"\0")
 
         params = record(0x113e, pack("<IH", 0x2007, 1) + b"bill\0")
+        if i == 0 and zero:
+            type_id, params = 0x202d, b""
         if i == 2:
             params += record(0x113e, pack("<IH", 0x75, 1) + b"cents\0")
         if i == 3:
@@ -214,8 +228,30 @@ def symbols(method=None):
     return syms
 
 
-def pdb(guid=GUID, age=AGE, dbi_age=AGE, **options):
-    syms = symbols(options.get("method"))
+def publics(name, error=None):
+    # S_PUB32 names can span a physical MSF page boundary.
+    records = record(0x1101, bytes(484))
+    offsets = []
+    for pos in (0x100, 0x140, 0x170):
+        if pos == 0x140:
+            symbol = name
+            if error == "address":
+                pos += 1
+        else:
+            symbol = b"another"
+            if error == "duplicate" and pos == 0x170:
+                pos = 0x140
+        offsets.append(len(records))
+        records += record(0x110e, pack("<IIH", 0 if error == "flags" else 2, pos, 1) + symbol + b"\0")
+    if error == "index":
+        offsets[1] = len(records)
+    h = pack("<IIII", 0xffffffff, 0xf12f091a, 24, 0) + bytes(24)
+    table = pack("<II20x", len(h), 8 if error == "size" else 12) + h + pack("<III", *offsets)
+    return table, records
+
+
+def pdb(guid=GUID, age=AGE, dbi_age=AGE, public=None, **options):
+    syms = symbols(options.get("method"), options.pop("compiler", b""), options.get("zero_return") is not None)
     tpi, hashes = types(**options)
     info = pack("<III", 20000404, 1, age) + guid
     modules = bytearray(64) + b"ld\0\0" + bytearray(64) + b"a\0b\0"
@@ -227,7 +263,11 @@ def pdb(guid=GUID, age=AGE, dbi_age=AGE, **options):
     pack_into("<III", dbi, 0, 0xffffffff, 19990903, dbi_age)
     pack_into("<II", dbi, 24, len(modules), len(contributions))
     pack_into("<H", dbi, 58, 0x8664)
+    if public:
+        pack_into("<H2xH", dbi, 16, 7, 8)
     streams = [b"", info, tpi, dbi+modules+contributions, b"", syms, hashes]
+    if public:
+        streams.extend(public)
     directory = pack("<I", len(streams)) + b"".join(pack("<I", len(s)) for s in streams)
     pages = [bytearray(512) for _ in range(5)]
     for data in streams:
@@ -318,12 +358,16 @@ def check(exe, root):
     assert body(quantity) == "return mem32[mem64[out] + 8]"
     assert body(query("--explain=10e0")) == "return bits64(bill->code)"
     assert body(query("--explain=10f0")) == "return mem32[&bill->code]"
+    assert body(query("--fields=10e0")) == "bill->code +0x38 read64 union? id|ptr"
+    assert body(query("--fields=10f0")) == "bill->code +0x38 read32 union"
     ready = query("--explain=1100")
     assert "PDB bool ready(Invoice* bill)" in ready["scope"] and body(ready) == "return bill->ready"
     opaque = query("--explain=1110")
     assert "PDB u64 raw_code(Code* slot)" in opaque["scope"] and body(opaque) == "return mem64[slot]"
     assert body(query("--explain=1120")) == "return mem64[&bill->wide + 8]"
+    assert body(query("--fields=1120")) == "bill->wide[+0x8] +0x50 read64 union? parts.high"
     assert body(query("--explain=1130")) == "return mem64[bill + 60]"
+    assert "union?" not in body(query("--fields=1130"))
     mixed = query("--explain=1140")
     assert "PDB u32 mix(Invoice& sale, Invoice* item)" in mixed["scope"]
     assert body(mixed) == "return u32(sale.quantity + item->price)"
@@ -340,6 +384,19 @@ def check(exe, root):
     assert "bill->header.rates[2]" in body(query("--fields=1190"))
     local.write_bytes(pdb(element=0x71))
     assert "bill->header.rates[1]" in body(query("--fields=1150"))
+    # MASM labels can share a void() placeholder even when the code
+    # consumes RCX and returns EAX. Other languages keep genuine void().
+    for kind in (1, 0x1013, 0x1116, 0x113c):
+        language = record(kind, (b"\xd0" if kind == 1 else b"") + b"\x03" + bytes(27))
+        local.write_bytes(pdb(compiler=language, zero_return=3))
+        assert "PDB " not in query("--explain=entry")["scope"]
+        assert query("--function-asm=entry") == raw
+        local.write_bytes(pdb(compiler=language, zero_return=0x75))
+        assert "PDB u32 subtotal()" in query("--explain=entry")["scope"]
+    for language in (0, 1, 21):
+        compiler = record(0x113c, pack("<I", 0x300 | language) + bytes(24))
+        local.write_bytes(pdb(compiler=compiler, zero_return=3))
+        assert "PDB void subtotal()" in query("--explain=entry")["scope"]
     for kind in ("instance", "unoptimized", "static", "free"):
         local.write_bytes(pdb(method=kind))
         answer = query("--explain=1140")
@@ -391,6 +448,26 @@ def check(exe, root):
     for data in (pdb(customer=b"Different"), pdb(pointer=0x1002c)):
         local.write_bytes(data)
         assert "->tier" not in body(query("--explain=1010"))
+
+    decorated = b"?mix@Invoice@orders@@QEAAIPEBU12@@Z"
+    dll.write_bytes(image(external, decorated))
+    local.write_bytes(pdb(method="instance", public=publics(decorated)))
+    text = body(query("--explain=entry"))
+    assert "+0x1140 -> orders::Invoice::mix(" in text, text
+    assert "/* +0x1140 */" in body(query("--decompile=entry"))
+    for error in ("address", "duplicate", "flags", "size", "index"):
+        local.write_bytes(pdb(method="instance", public=publics(decorated, error)))
+        text = body(query("--explain=entry"))
+        assert "orders::Invoice::mix(" not in text and "rdx" in text, text
+    for wrong in (b"?other@Invoice@orders@@QEAAIPEBU12@@Z", b"?mix@Invoice@others@@QEAAIPEBU12@@Z",
+                  b"??$mix@H@Invoice@orders@@QEAAIXZ"):
+        dll.write_bytes(image(external, wrong))
+        local.write_bytes(pdb(method="instance", public=publics(wrong)))
+        assert "orders::Invoice::mix(" not in body(query("--explain=entry"))
+    for symbol in (decorated, decorated[:-1]+b"PEAU12@"*12+b"Z"):
+        dll.write_bytes(image(external, symbol))
+        local.write_bytes(pdb(method="instance", public=publics(symbol[:-1]+b"X")))
+        assert "orders::Invoice::mix(" not in body(query("--explain=entry"))
 
 
 if __name__ == "__main__":

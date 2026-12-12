@@ -1,0 +1,112 @@
+"""Versioned ELF import proofs and recovered loop fields. Fixtures are never executed."""
+import json
+import os
+from pathlib import Path
+import struct
+import subprocess
+import sys
+import tempfile
+
+from test_native_elf import sectionless
+
+
+def invoice(*, name="abort", version="GLIBC_2.2.5", soname="libc.so.6", info=0x12, visibility=0,
+            flags=0, version_id=2, defined=False, extra=False, indirect=False, plain=False,
+            duplicate=False, kind=None, binding=0, missing=False, trailer=b"", register=False):
+    data = sectionless(False)
+    struct.pack_into("<Q", data, 24, 0)
+    symbol = name.encode()
+    strings = b"\0invoice\0" + symbol + b"\0" + soname.encode() + b"\0" + version.encode() + b"\0"
+    data[0x600:0x600+len(strings)] = strings
+    # Save the bill pointer, loop over its cents field, or call an external function.
+    loop = bytes.fromhex("53 48 89 fb 85 f6 78 09 8b 43 18 ff ce 75 f9 5b c3")
+    dest = 0x32e0
+    if indirect:
+        tail = b"\xff\x15" + struct.pack("<i", dest-0x1017)
+    elif register:
+        tail = b"\xff\xd0"
+    else:
+        tail = b"\xe8" + struct.pack("<i", 0x1050-0x1016)
+    code = loop + tail + trailer
+    data[0x200:0x200+len(code)] = code
+    prefix = b"" if plain else bytes.fromhex("f3 0f 1e fa f2")
+    data[0x250:0x250+len(prefix)+6] = prefix + b"\xff\x25" + struct.pack("<i", dest-0x1056-len(prefix))
+    struct.pack_into("<IBBHQQ", data, 0x518, 1, 0x12, 0, 1, 0x1000, len(code))
+    struct.pack_into("<IBBHQQ", data, 0x530, strings.index(symbol), info, visibility, int(defined), binding, 0)
+    # Loader records are independent of section names.
+    tags = [(1, strings.index(soname.encode())), (5, 0x3200), (10, len(strings)), (6, 0x3100),
+            (11, 24), (4, 0x3270), (0x6ffffff0, 0x3290), (0x6ffffffe, 0x3298), (0x6fffffff, 1)]
+    if missing:
+        tags = tags[1:]
+    tags += ([(7, 0x32b8), (8, 24), (9, 24)] if indirect else [(23, 0x32b8), (2, 48 if duplicate else 24), (20, 7)])
+    if extra:
+        tags.append((0x6ffffff0, 0x3290))
+    tags.append((0, 0))
+    size = len(tags)*16
+    struct.pack_into("<IIQQQQQQ", data, 64+4*56, 2, 6, 0x400, 0x3000, 0x3000, size, size, 8)
+    for n, pair in enumerate(tags):
+        struct.pack_into("<QQ", data, 0x400+n*16, *pair)
+    struct.pack_into("<3H", data, 0x690, 0, 1, version_id)
+    struct.pack_into("<HHIII", data, 0x698, 1, 1, strings.index(soname.encode()), 16, 0)
+    h = 0
+    for ch in version.encode():
+        h = (h << 4) + ch
+        h = (h ^ ((h & 0xf0000000) >> 24)) & 0x0fffffff
+    struct.pack_into("<IHHII", data, 0x6a8, h, flags, 2, strings.index(version.encode()), 0)
+    if kind is None:
+        kind = 6 if indirect else 7
+    struct.pack_into("<QQQ", data, 0x6b8, dest, (2 << 32) | kind, 0)
+    if duplicate:
+        struct.pack_into("<QQQ", data, 0x6d0, dest, 8, 0x1020)
+    return data
+
+
+def check(exe, root):
+    path = root / "invoice.so"
+    env = dict(os.environ, DFA_CACHE=str(root / "cache"))
+
+    def query(data):
+        path.write_bytes(data)
+        result = subprocess.check_output([exe, path, "--session-compact", "--gpu=off"],
+                                         input=b"fields 1000\nexplain 1000 80\n", env=env, timeout=20)
+        return list(map(json.loads, result.splitlines()))
+
+    positive = [{}, dict(plain=True), dict(name="exit"), dict(name="_exit"), dict(name="__assert_fail"),
+                dict(name="__stack_chk_fail", version="GLIBC_2.4"), dict(name="quick_exit", version="GLIBC_2.24"),
+                dict(indirect=True)]
+    negative = [dict(name="invoice_stop"), dict(version="GLIBC_2.4"), dict(soname="invoice.so"), dict(info=0x22),
+                dict(info=0x1a), dict(info=0x10), dict(defined=True), dict(binding=0x1040), dict(visibility=2),
+                dict(visibility=3), dict(flags=2), dict(version_id=1), dict(version_id=0x8002), dict(register=True),
+                dict(extra=True), dict(missing=True), dict(duplicate=True), dict(kind=37), dict(kind=6),
+                dict(indirect=True, kind=7)]
+    for options in positive:
+        fields, body = query(invoice(**options))
+        assert "partial:" not in fields["scope"] and "partial:" not in body["scope"], (options, fields, body)
+        assert fields["lines"] == [{"rva": 0x1008, "text": "arg1+0x18 read32"}], (options, fields)
+    for options in negative:
+        fields, body = query(invoice(**options))
+        assert "extent ends at fall-through" in fields["scope"] and not fields["lines"], (options, fields, body)
+    # Ambiguous relocations, invalid version records and unsupported modes.
+    for pos, fmt, value in [(0x6a8, "I", 1), (0x69c, "I", 1), (0x69e, "H", 1), (0x6c8, "Q", 8),
+                            (0x6d0, "Q", 0x32e1), (0x6d0, "Q", 0x32dc), (0x4c0, "Q", 36),
+                            (64+3*56+4, "I", 4), (0x6b0, "I", 1)]:
+        data = invoice(duplicate=pos == 0x6d0, extra=pos == 0x4c0)
+        struct.pack_into("<"+fmt, data, pos, value)
+        fields, _ = query(data)
+        assert "extent ends at fall-through" in fields["scope"], (hex(pos), fields)
+    # Do not infer a local wrapper, even for a single jump.
+    data = invoice()
+    data[0x240:0x242] = bytes.fromhex("eb 0e")
+    struct.pack_into("<i", data, 0x212, 0x1040-0x1016)
+    fields, _ = query(data)
+    assert "extent ends at fall-through" in fields["scope"], fields
+    # A real continuation always wins.
+    for direct in (True, False):
+        _, body = query(invoice(indirect=not direct, trailer=bytes.fromhex("b8 2a000000 c3")))
+        assert "42" in str(body) or "0x2a" in str(body), body
+
+
+if __name__ == "__main__":
+    with tempfile.TemporaryDirectory() as tmp:
+        check(Path(sys.argv[1]).resolve(), Path(tmp))
+    print("[PASS] Versioned ELF terminal calls and fall-through scope")

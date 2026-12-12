@@ -63,7 +63,7 @@ bool NoReturnCalls::candidate_tail(std::uint32_t entry,std::span<const std::uint
 NoReturnCalls::NoReturnCalls(const Image &input,bool whole_image) : image(input) {
     if (!whole_image) return;
     slots=&image.nonreturning_imports();
-    if (slots->empty() && !windows_user_subsystem(image.pe.subsystem)) return;
+    if (image.is_elf() || (slots->empty() && !windows_user_subsystem(image.pe.subsystem))) return;
     pages.resize((std::uint64_t(image.pe.image_size)+65535)/65536);
     for (const auto &section : image.pe.sections) {
         if (!(section.characteristics & 0x20000000u)) continue;
@@ -278,6 +278,27 @@ bool NoReturnCalls::cached(std::uint8_t &states, unsigned shift, std::uint32_t t
 bool NoReturnCalls::stops(std::uint32_t ip, std::optional<std::uint32_t> direct) {
     if (!slots) slots=&image.nonreturning_imports();
     if (slots->empty() && (!direct || !windows_user_subsystem(image.pe.subsystem))) return false;
+    if (image.is_elf()) {
+        // A versioned ELF binding is still dynamically resolved. Use it
+        // only at the exact end of a known function, never to remove a
+        // possible in-body continuation or to infer another wrapper.
+        if (direct) {
+            auto target=*direct;
+            auto bytes=code_at(target);
+            if (bytes.size()>=4 && !std::memcmp(bytes.data(),"\xf3\x0f\x1e\xfa",4)) {
+                target+=4;
+                bytes=code_at(target);
+            }
+            if (bytes.empty() || (bytes[0]!=0xff && bytes[0]!=0xf2) ||
+                through_slot(target,true)!=Stop::Exit) return false;
+        } else if (through_slot(ip,false)!=Stop::Exit) return false;
+        const auto fn=image.function_range(ip);
+        ZydisDecodedInstruction ins;
+        return fn && intel_decoder().read(code_at(ip),ins,nullptr) && ins.mnemonic==ZYDIS_MNEMONIC_CALL &&
+               ins.meta.branch_type==ZYDIS_BRANCH_TYPE_NEAR && ins.operand_width==64 && fn->second-ip==ins.length &&
+               (!direct || (ins.raw.imm[0].is_relative &&
+                            std::int64_t(ip)+ins.length+ins.raw.imm[0].value.s==*direct));
+    }
     if (!direct) return through_slot(ip,false)!=Stop::None;
     if (!pages.empty() && *direct < image.pe.image_size) {
         if ((*direct & 15) == 0) {

@@ -16,6 +16,8 @@ public:
     static std::unique_ptr<Project> read(const std::filesystem::path &path,const Image &image);
     static std::unique_ptr<Project> automatic(const Image &image,std::uint32_t entry);
     std::string_view description() const {return source;}
+    bool from_pdb() const {return pdb_signature;}
+    const std::optional<std::string> &linkage() const {return debug_linkage;}
     std::optional<std::uint32_t> resolve(std::string_view name) const;
     std::string_view label(std::uint32_t rva) const;
     std::string_view comment(std::uint32_t rva) const;
@@ -23,6 +25,7 @@ public:
     void bind(const Image &image,std::uint32_t entry,FunctionCode &code,const FieldCall *via=nullptr) const;
     void name_values(std::uint32_t entry,const FunctionCode &code,std::span<NativeLine> fields,std::string *leaf) const;
     bool typed(std::uint32_t entry) const;
+    static void compact_unions(std::span<NativeLine> fields);
     struct Parameter { std::string_view name; unsigned bits; bool reference; };
     Parameter parameter(std::uint32_t entry,unsigned index) const {
         const auto *item=find(entry);
@@ -39,6 +42,7 @@ private:
         std::string type, name;
         unsigned bits=0;
         std::uint32_t array_count=0;
+        std::uint64_t union_id=0;
         std::uint64_t bytes() const {
             return std::uint64_t(array_count ? array_count : 1u)*(bits/8);
         }
@@ -70,6 +74,8 @@ private:
     std::map<std::uint32_t,Item> items;
     std::vector<DebugTypes::Alias> aliases;
     std::string source;
+    bool pdb_signature=false;
+    std::optional<std::string> debug_linkage;
     const Item *find(std::uint32_t rva) const;
     const Variable *member(std::string_view record,std::uint32_t offset,unsigned bits,unsigned &within) const;
     void parse(const Image &image,std::string_view line);

@@ -207,11 +207,11 @@ void definitions(const Image &image,NativeSymbols &table,Bytes symbols,Bytes nam
 
 // DT_HASH gives the exact chain count. GNU hash instead groups symbols by
 // bucket, so the final bucket's terminating chain bit determines the end.
-U32 dynamic_count(Bytes hash,bool gnu,NativeSymbols &table) {
+U32 dynamic_count(Bytes hash,bool gnu,NativeSymbols *table) {
     if (hash.size()<(gnu ? 16u : 8u)) return 0;
     const auto buckets=field<U32>(hash,0),first=field<U32>(hash,4);
     if (!buckets) return 0;
-    if (buckets>MaxSymbols || first>MaxSymbols) { table.mark_limited(); return 0; }
+    if (buckets>MaxSymbols || first>MaxSymbols) { if (table) table->mark_limited(); return 0; }
     if (!gnu) return U64(2+buckets+first)*4<=hash.size() ? first : 0;
     const auto bloom=field<U32>(hash,8);
     if (!std::has_single_bit(bloom)) return 0;
@@ -229,13 +229,120 @@ U32 dynamic_count(Bytes hash,bool gnu,NativeSymbols &table) {
         if (i-first>=chains.size()/4) return 0;
         if (field<U32>(chains,4*(i-first))&1) return i+1;
     }
-    table.mark_limited();
+    if (table) table->mark_limited();
     return 0;
+}
+
+// A symbol spelling is not a contract. Match only the ordinary packed
+// ELF64 version-need layout, with an explicit dependency on this provider.
+struct LibcVersions {
+    enum Version : std::uint8_t { Absent, Other, V225, V24, V224 };
+    std::array<Version,512> version{};
+    Bytes indices;
+
+    bool read(const Image &image,Bytes tags,Bytes strings,U32 symbols) {
+        U64 versions=0,needs=0,files=0;
+        unsigned libc=0;
+        for (;!tags.empty();tags=tags.subspan(16)) {
+            const auto key=field<U64>(tags,0),value=field<U64>(tags,8);
+            if (!key) break;
+            // Other relocation tables could alias an otherwise unique GOT slot.
+            if ((key>=17 && key<=19) || (key>=35 && key<=37)) return false; // REL, RELR
+            if (key==1 && value<=UINT32_MAX && string_at(strings,static_cast<U32>(value))=="libc.so.6") ++libc;
+            U64 *slot=key==0x6ffffff0 ? &versions : key==0x6ffffffe ? &needs : key==0x6fffffff ? &files : nullptr;
+            if (slot) {
+                if (*slot || !value) return false;
+                *slot=value;
+            }
+        }
+        if (libc!=1 || !files || files>128 || !versions || !needs) return false;
+        const auto ids=image.from_va(versions),base=image.from_va(needs);
+        if (!ids || !base) return false;
+        indices=slice(image.at(*ids),0,2*symbols);
+        if (indices.empty()) return false;
+        auto records=image.at(*base);
+        unsigned providers=0;
+        for (U32 i=0;i<files;++i) {
+            if (records.size()<16 || field<U16>(records,0)!=1 || field<U32>(records,8)!=16) return false;
+            const auto count=field<U16>(records,2);
+            const auto bytes=16u+16u*count;
+            if (!count || bytes>records.size() || field<U32>(records,12)!=(i+1<files ? bytes : 0)) return false;
+            const bool soname=string_at(strings,field<U32>(records,4))=="libc.so.6";
+            if (soname) ++providers;
+            for (unsigned j=0;j<count;++j) {
+                const auto row=records.subspan(16+16*j,16);
+                const auto id=field<U16>(row,6);
+                if (id<2 || id>=version.size() || version[id]!=Absent ||
+                    field<U32>(row,12)!=(j+1<count ? 16u : 0u)) return false;
+                version[id]=Other;
+                if (!soname || field<U16>(row,4)) continue; // includes weak version requirements
+                const auto name=string_at(strings,field<U32>(row,8));
+                U32 hash=0;
+                for (char ch:name) {
+                    hash=(hash<<4)+static_cast<unsigned char>(ch);
+                    hash=(hash^((hash&0xf0000000u)>>24))&0x0fffffffu;
+                }
+                if (field<U32>(row,0)!=hash) continue;
+                if (name=="GLIBC_2.2.5") version[id]=V225;
+                if (name=="GLIBC_2.4") version[id]=V24;
+                if (name=="GLIBC_2.24") version[id]=V224;
+            }
+            records=records.subspan(bytes);
+        }
+        return providers==1;
+    }
+
+    bool exits(Bytes strings,Bytes symbols,U32 index) const {
+        if (!index || index>=symbols.size()/24) return false;
+        const auto sym=symbols.subspan(24*index,24);
+        // STB_GLOBAL / STT_FUNC, STV_DEFAULT, SHN_UNDEF. No local body,
+        // weak reference, IFUNC, hidden version or alternate definition.
+        if (sym[4]!=0x12 || sym[5] || field<U16>(sym,6) || field<U64>(sym,8) || field<U64>(sym,16)) return false;
+        const auto id=field<U16>(indices,2*index);
+        if (id>=version.size() || version[id]<=Other) return false;
+        const auto name=string_at(strings,field<U32>(sym,0));
+        if (version[id]==V24) return name=="__stack_chk_fail";
+        if (version[id]==V224) return name=="quick_exit";
+        return name=="abort" || name=="exit" || name=="_exit" ||
+               name=="__assert_fail" || name=="__assert_perror_fail";
+    }
+};
+
+void terminal_slots(const Image &image,Bytes tags,Bytes strings,Bytes symbols,Bytes data,Bytes jumps,
+                    std::vector<U32> &out) {
+    if (data.size()%24 || jumps.size()%24 || data.size()/24+jumps.size()/24>262144) return;
+    LibcVersions versions;
+    if (!versions.read(image,tags,strings,static_cast<U32>(symbols.size()/24))) return;
+    std::vector<U32> candidates;
+    for (bool plt:{false,true}) for (auto rows=plt ? jumps : data;!rows.empty();rows=rows.subspan(24)) {
+        const auto type=field<U32>(rows,8),index=field<U32>(rows,12);
+        if (type!=(plt ? 7u : 6u) || field<U64>(rows,16) || !versions.exits(strings,symbols,index)) continue;
+        const auto slot=image.from_va(field<U64>(rows,0));
+        if (!slot || (*slot&7) || image.at(*slot).size()<8) continue;
+        const auto it=std::upper_bound(image.pe.sections.begin(),image.pe.sections.end(),*slot,
+                                      [](U32 addr,const auto &s){return addr<s.rva;});
+        if (it==image.pe.sections.begin() || (std::prev(it)->characteristics&0xe0000000u)!=0xc0000000u) continue;
+        if (candidates.size()>=32) return;
+        candidates.push_back(*slot);
+    }
+    // A second relocation may change what the same slot denotes.
+    if (candidates.empty()) return;
+    std::sort(candidates.begin(),candidates.end());
+    std::array<unsigned,32> hits{};
+    for (auto rows:{data,jumps}) for (;!rows.empty();rows=rows.subspan(24)) {
+        const auto slot=image.from_va(field<U64>(rows,0));
+        if (!slot) continue;
+        const auto it=std::lower_bound(candidates.begin(),candidates.end(),*slot>7 ? *slot-7 : 0u);
+        if (it==candidates.end() || U64(*it)>=U64(*slot)+8) continue;
+        if (*it!=*slot) return;
+        ++hits[it-candidates.begin()];
+    }
+    for (unsigned i=0;i<candidates.size();++i) if (hits[i]==1) out.push_back(candidates[i]);
 }
 
 // With section headers removed, require a terminated, mapped PT_DYNAMIC
 // and a hash-backed symbol count. Never guess the table end from a gap.
-void dynamic_symbols(const Image &image,NativeSymbols &table) {
+void dynamic_symbols(const Image &image,NativeSymbols &table,std::vector<U32> *exits=nullptr) {
     const auto file=image.bytes;
     const auto ph=slice(file,field<U64>(file,32),U64(field<U16>(file,56))*56);
     const auto mapped=[&](U64 va) {
@@ -251,7 +358,8 @@ void dynamic_symbols(const Image &image,NativeSymbols &table) {
         const auto segment=mapped(field<U64>(row,16));
         if (tags.empty() || tags.size()%16 || tags.data()!=segment.data() || tags.size()>segment.size()) return;
     }
-    if (tags.size()/16>4096) { table.mark_limited(); return; }
+    if (tags.size()/16>4096) { if (!exits) table.mark_limited(); return; }
+    const auto all_tags=tags;
     enum Tag { PltSize=2, Hash=4, Str=5, Sym=6, Rela=7, RelaSize=8, RelaEntry=9, StrSize=10, SymEntry=11,
                PltType=20, JumpRel=23 };
     std::array<U64,24> values{};
@@ -272,10 +380,19 @@ void dynamic_symbols(const Image &image,NativeSymbols &table) {
     auto hash=mapped(source);
     if (values[Sym]>source && values[Sym]-source<hash.size())
         hash=hash.first(static_cast<std::size_t>(values[Sym]-source));
-    const auto count=dynamic_count(hash,!values[Hash],table);
+    const auto count=dynamic_count(hash,!values[Hash],exits ? nullptr : &table);
     const auto names=slice(mapped(values[Str]),0,values[StrSize]);
     const auto symbols=slice(mapped(values[Sym]),0,24*count);
     if (names.empty() || symbols.empty() || names.front()!=0) return;
+    if (exits) {
+        if ((values[RelaSize] && (!values[Rela] || values[RelaEntry]!=24)) ||
+            (values[PltSize] && (!values[JumpRel] || values[PltType]!=Rela))) return;
+        const auto data=slice(mapped(values[Rela]),0,values[RelaSize]);
+        const auto jumps=slice(mapped(values[JumpRel]),0,values[PltSize]);
+        if (data.size()!=values[RelaSize] || jumps.size()!=values[PltSize]) return;
+        terminal_slots(image,all_tags,names,symbols,data,jumps,*exits);
+        return;
+    }
     definitions(image,table,symbols,names,nullptr);
     U32 budget=MaxSymbols;
     if (values[Rela] && values[RelaEntry]==24)
@@ -305,6 +422,10 @@ void read_symbols(const Image &image,NativeSymbols &table) {
     }
 }
 } // namespace
+
+void elf_exit_slots(const Image &image,std::vector<U32> &out) {
+    dynamic_symbols(image,*image.symbols,&out);
+}
 
 std::unique_ptr<NativeSymbols> load_elf(Bytes file,PeInfo &layout) {
     auto fail=[&](const char *message) -> std::unique_ptr<NativeSymbols> {

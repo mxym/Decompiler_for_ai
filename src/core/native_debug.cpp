@@ -2,6 +2,8 @@
 #include "native_image.hpp"
 #include <array>
 #include <cstring>
+#include <list>
+#include <map>
 
 namespace dfa::native {
 namespace {
@@ -125,13 +127,15 @@ struct Cursor {
 
 enum Tag : U16 { Array=1,Class=2,Enumeration=4,Parameter=5,Member=0x0d,Pointer=0x0f,Reference=0x10,CompileUnit=0x11,Structure=0x13,
                  Callable=0x15,Typedef=0x16,Union=0x17,Variadic=0x18,Inheritance=0x1c,Subrange=0x21,Base=0x24,Const=0x26,Subprogram=0x2e,
-                 Local=0x34,Volatile=0x35,Restrict=0x37 };
+                 TemplateType=0x2f,TemplateValue=0x30,Local=0x34,Volatile=0x35,Restrict=0x37,
+                 GnuTemplate=0x4106,GnuTemplatePack=0x4107 };
 enum Attr : U16 { Storage=2,Name=3,ByteSize=0x0b,BitOffset=0x0c,BitSize=0x0d,LowPC=0x11,HighPC=0x12,
                   Language=0x13,LowerBound=0x22,BitStride=0x2e,UpperBound=0x2f,
                   Origin=0x31,Artificial=0x34,Convention=0x36,Count=0x37,Location=0x38,Declaration=0x3c,
                   Encoding=0x3e,Specification=0x47,Type=0x49,Virtuality=0x4c,ObjectPointer=0x64,DataBitOffset=0x6b,
                   Allocated=0x4e,Associated=0x4f,DataLocation=0x50,ByteStride=0x51,Rank=0x71,GnuVector=0x2107,
-                  Ranges=0x55,StringsBase=0x72,AddressBase=0x73,RangesBase=0x74,LocBase=0x8c };
+                  Ranges=0x55,Linkage=0x6e,StringsBase=0x72,AddressBase=0x73,RangesBase=0x74,
+                  LocBase=0x8c,MipsLinkage=0x2007 };
 enum Form : U16 { Addr=1,Block2=3,Block4=4,Data2=5,Data4=6,Data8=7,String=8,Block=9,Block1=10,
                   Data1=11,Flag=12,SData=13,Strp=14,UData=15,RefAddr=16,Ref1=17,Ref2=18,Ref4=19,
                   Ref8=20,RefUData=21,Indirect=22,SecOffset=23,Exprloc=24,FlagPresent=25,Strx=26,
@@ -227,11 +231,13 @@ struct Die {
     // Tag-specific values share a slot so ordinary CUs retain the same
     // per-entry footprint, even at the DIE budget.
     union { U32 object=0; U32 array_count; }; // Subprogram / Subrange
+    // Subprograms use the same slots for linkage as parameters and
+    // locals use for DW_AT_location. Keep the per-DIE size unchanged.
     U32 bit_offset=UINT32_MAX,bit_size=0,storage=0;
     U16 tag=0;
     std::uint8_t storage_form=0,encoding=0;
     bool invalid=false,declaration=false,absolute_bit=false;
-    bool artificial:1=false,abstract_ref:1=false;
+    bool artificial:1=false,abstract_ref:1=false,has_template:1=false;
     Value name{0,0};
 };
 
@@ -285,13 +291,14 @@ struct Unit {
     std::vector<Function> functions;
 
     U64 address(Value v) const { return address_of(addresses,v); }
-    std::string_view name(const Die &die) const {
-        const auto [form,index]=die.name;
-        if (form==String) return text_at(data,index);
-        if (form==Strp) return text_at(strings,index);
-        if (form==Strx && index<offsets.size()/4) return text_at(strings,field<U32>(offsets,4*index));
+    std::string_view spelling(Value value,std::size_t limit) const {
+        const auto [form,index]=value;
+        if (form==String) return text_at(data,index,limit);
+        if (form==Strp) return text_at(strings,index,limit);
+        if (form==Strx && index<offsets.size()/4) return text_at(strings,field<U32>(offsets,4*index),limit);
         return {};
     }
+    std::string_view name(const Die &die) const {return spelling(die.name,97);}
     const Die &get(U32 offset) const {
         const auto it=std::lower_bound(dies.begin(),dies.end(),offset,[](const auto &d,U32 off){return d.offset<off;});
         require(it!=dies.end() && it->offset==offset);
@@ -332,6 +339,9 @@ struct Unit {
             die.offset=at;
             die.after=index+1;
             die.tag=code.tag;
+            if (depth && (die.tag==TemplateType || die.tag==TemplateValue ||
+                          die.tag==GnuTemplate || die.tag==GnuTemplatePack))
+                dies[parents[depth-1]].has_template=true;
             bool from_zero=zero_based;
             if (die.tag==Subrange) die.array_count=0;
             if (code.children) {
@@ -373,6 +383,15 @@ struct Unit {
                     break;
                 case LocBase:
                     if (!index && v.form==SecOffset) loc_base=n;
+                    break;
+                case Linkage: case MipsLinkage:
+                    if (die.tag==Subprogram) {
+                        if (!die.storage_form && n<=UINT32_MAX &&
+                            (v.form==String || v.form==Strp || v.form==Strx)) {
+                            die.storage=static_cast<U32>(n);
+                            die.storage_form=static_cast<std::uint8_t>(v.form);
+                        } else die.storage_form=UINT8_MAX;
+                    }
                     break;
                 case Storage:
                     if ((die.tag==Parameter || die.tag==Local) && n<=UINT32_MAX &&
@@ -572,7 +591,7 @@ std::span<const U32> argument_registers(bool sysv) {
 }
 
 struct Builder {
-    struct FieldType { std::string spelling; U32 bytes=0,embedded=0,array_count=0; };
+    struct FieldType { std::string spelling; U32 bytes=0,embedded=0,array_count=0,union_id=0; };
     struct Record { std::string name; U32 offset,bytes; bool nested; };
     const Unit &unit;
     std::vector<Record> records;
@@ -663,7 +682,7 @@ struct Builder {
                         // including accesses to only part of it. No active
                         // variant can be determined from a load or store.
                         if (die.size<=(1u<<20))
-                            return {"bits"+std::to_string(8*die.size),die.size};
+                            return {"bits"+std::to_string(8*die.size),die.size,0,0,offset};
                         return {{},die.size};
                     }
                     return {{},die.size,offset};
@@ -708,6 +727,27 @@ struct Builder {
         require(!source.name.form || unit.name(source)==unit.name(declaration));
         require((!source.type || source.type==declaration.type) && (!die.type || die.type==declaration.type));
         return declaration;
+    }
+    std::optional<std::string> linkage(const Die &function,std::string_view name) const {
+        // origin() has already validated these subprogram references.
+        // A concrete body, abstract instance and declaration must agree.
+        std::string_view raw;
+        unsigned depth=0;
+        for (auto *die=&function;;die=&unit.get(die->origin)) {
+            if (++depth>3 || die->has_template || (die->name.form && unit.name(*die)!=name)) return std::string{};
+            if (die->storage_form) {
+                const auto text=unit.spelling({die->storage_form,die->storage},257);
+                if (text.empty() || (!raw.empty() && raw!=text)) return std::string{};
+                raw=text;
+            }
+            if (!die->origin) break;
+        }
+        if (raw.empty() || raw==name) return std::nullopt;
+        if (raw.size()<4 || !raw.starts_with("_Z") ||
+            std::string_view("NL123456789").find(raw[2])==raw.npos ||
+            raw.find_first_not_of("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_")!=raw.npos)
+            return std::string{};
+        return std::string(raw);
     }
     DebugTypes::Variable variable(const Die &die,bool allow_unnamed=false) {
         const auto &source=origin(die);
@@ -807,7 +847,8 @@ struct Builder {
             for (auto it=result.members.rbegin();it!=result.members.rend() && it->record==record.name;++it)
                 require(it->field.name!=path);
             if (!value.spelling.empty())
-                result.members.push_back({record.name,base+child.location,{value.spelling,path},record.bytes,value.array_count});
+                result.members.push_back({record.name,base+child.location,{value.spelling,path},record.bytes,
+                                          value.array_count,value.union_id});
         });
         return end_bit!=0;
     }
@@ -883,6 +924,7 @@ struct Builder {
         result.entry=entry;
         result.result=variable(function);
         const auto &source=origin(function);
+        result.linkage=linkage(function,result.result.name);
         const bool method=function.object || source.object;
         U32 abstract_object=0;
         if (method && !function.object) {
@@ -1010,6 +1052,56 @@ struct Builder {
     }
 };
 
+// Names are evidence about possible storage layouts only. Do not call the
+// function type resolver here: that would register a variant's pointee as
+// if it were a known field in the enclosing record.
+struct UnionNames {
+    const Unit &unit;
+    U32 width;
+    DebugTypes::Choices choices{};
+    unsigned budget=64;
+
+    const Die &type(U32 id) const {
+        for (unsigned n=0;n<12;++n) {
+            const auto &die=unit.get(id);
+            require(!die.invalid && !die.declaration && !die.bit_size && die.bit_offset==UINT32_MAX);
+            if (die.tag!=Typedef && die.tag!=Const && die.tag!=Volatile && die.tag!=Restrict) return die;
+            id=die.type;
+        }
+        throw Unavailable{};
+    }
+    void collect(const Die &record,U32 within,const std::string &prefix={},unsigned depth=0) {
+        require(record.size && within<record.size && width<=record.size-within && depth<4);
+        U32 end=0;
+        unit.children(record,[&](const Die &m) {
+            require(budget-- && m.tag!=Inheritance);
+            if (m.tag!=Member || m.declaration) return;
+            require(!m.invalid && !m.artificial);
+            if (m.bit_size || m.bit_offset!=UINT32_MAX) return;
+            const auto at=record.tag==Union ? 0 : m.location;
+            if (record.tag==Union) require(!m.location || m.location==UINT32_MAX);
+            else require(at>=end);
+            require(at<record.size);
+            const auto &t=type(m.type);
+            const auto bytes=t.tag==Pointer ? 8u : t.size;
+            require(bytes<=record.size-at && (!m.size || m.size==bytes));
+            if (t.tag==Pointer) require(!t.size || t.size==8);
+            end=at+std::max(1u,bytes);
+            if (at>within || within+width>at+bytes) return;
+            const auto name=unit.name(m);
+            require(identifier(name) && prefix.size()+name.size()<=32);
+            auto path=prefix+std::string(name);
+            if (t.tag==Structure || t.tag==Class)
+                collect(t,within-at,path+".",depth+1);
+            // A nested union contributes its own name at full width. Never
+            // recursively enumerate its alternatives or follow a pointer.
+            else if (within==at && bytes==width &&
+                     (t.tag==Base || t.tag==Enumeration || t.tag==Pointer || t.tag==Union))
+                require(choices.add(path));
+        });
+    }
+};
+
 struct AddressRange { U64 begin,end,unit; };
 
 // Large Clang builds frequently omit .debug_aranges. Read just the initial
@@ -1133,9 +1225,66 @@ const AddressRange *covering(std::span<const AddressRange> ranges,U64 va) {
 struct DebugTypes::State {
     Sections sections;
     std::optional<std::vector<AddressRange>> ranges;
-    std::vector<Unit> units;
-    std::optional<U64> loaded;
     bool roots_checked=false;
+
+    // Caller, callee and forwarded field lookups often alternate between
+    // translation units. Charge retained allocations, not on-disk lengths.
+    // The no-index fallback is one atomic entry even if it has many CUs.
+    static constexpr std::size_t byte_limit=64u<<20,group_limit=128;
+    struct Group {
+        U64 offset;
+        std::vector<Unit> units;
+        std::size_t bytes;
+    };
+    std::list<Group> recent;
+    std::map<U64,std::list<Group>::iterator> cached;
+    std::size_t retained=0;
+
+    std::vector<Unit> parse(U64 target) const {
+        Budget budget;
+        std::vector<Unit> result;
+        if (target!=absent) {
+            result.emplace_back(sections,target,budget);
+            return result;
+        }
+        // Clang often omits .debug_aranges. Bound the *whole* fallback scan
+        // and publish it only if all CUs fit, so a duplicate cannot be hidden.
+        require(sections.info.size()<=max_info);
+        for (U32 offset=0;offset<sections.info.size();) {
+            require(result.size()<512);
+            auto &unit=result.emplace_back(sections,offset,budget);
+            offset+=static_cast<U32>(unit.data.size());
+        }
+        return result;
+    }
+
+    const std::vector<Unit> &load(U64 target) {
+        if (!recent.empty() && recent.front().offset==target) return recent.front().units;
+        const auto pos=cached.lower_bound(target);
+        if (pos!=cached.end() && pos->first==target) {
+            recent.splice(recent.begin(),recent,pos->second);
+            return recent.front().units;
+        }
+        std::vector<Unit> units;
+        try {
+            units=parse(target);
+        } catch (const Unavailable &) {
+            // A failed optional lookup is specific to this exact CU.
+            // Remember it without retaining a partially decoded tree.
+        }
+        auto bytes=sizeof(Group)+units.capacity()*sizeof(Unit);
+        for (const auto &u:units)
+            bytes+=u.dies.capacity()*sizeof(Die)+u.functions.capacity()*sizeof(Unit::Function);
+        recent.push_front({target,std::move(units),bytes});
+        cached.emplace_hint(pos,target,recent.begin());
+        retained+=bytes;
+        while (recent.size()>1 && (retained>byte_limit || recent.size()>group_limit)) {
+            retained-=recent.back().bytes;
+            cached.erase(recent.back().offset);
+            recent.pop_back();
+        }
+        return recent.front().units;
+    }
 
     U64 select(U64 va) {
         if (!ranges) {
@@ -1170,24 +1319,7 @@ struct DebugTypes::State {
             target=match->unit;
             limit=match->end;
         }
-        if (loaded==target) return limit;
-        units.clear();
-        loaded=target;
-        Budget budget;
-        if (target!=absent) {
-            units.emplace_back(sections,target,budget);
-            return limit;
-        }
-        // Clang often omits .debug_aranges. Bound the *whole* fallback scan
-        // and publish it only if all CUs fit, so a duplicate cannot be hidden.
-        require(sections.info.size()<=max_info);
-        std::vector<Unit> pending;
-        for (U32 offset=0;offset<sections.info.size();) {
-            require(pending.size()<512);
-            auto &unit=pending.emplace_back(sections,offset,budget);
-            offset+=static_cast<U32>(unit.data.size());
-        }
-        units=std::move(pending);
+        load(target);
         return limit;
     }
 };
@@ -1214,7 +1346,7 @@ std::optional<DebugTypes::Function> DebugTypes::lookup(const Image &image,std::u
         auto limit=state->select(va);
         const Unit *selected=nullptr;
         const Unit::Function *function=nullptr;
-        for (const auto &unit:state->units) {
+        for (const auto &unit:state->recent.front().units) {
             const auto &functions=unit.functions;
             auto it=std::lower_bound(functions.begin(),functions.end(),va,
                                      [](const auto &fn,U64 key){return fn.start<key;});
@@ -1229,10 +1361,32 @@ std::optional<DebugTypes::Function> DebugTypes::lookup(const Image &image,std::u
         if (!selected || function->size>limit-va) return {};
         if (const auto range=image.function_range(entry))
             require(range->first==entry && function->size<=range->second-entry);
-        return Builder{*selected,{},{}}.build(*function,entry,image.sysv_abi());
+        auto result=Builder{*selected,{},{}}.build(*function,entry,image.sysv_abi());
+        // Store both the CU start and the relative DIE. A nested lookup
+        // may have switched or evicted the owning unit before fields().
+        const U64 base=selected->data.data()-state->sections.info.data();
+        for (auto &member:result.members) if (member.union_id)
+            member.union_id=base<PdbTypes::union_tag/max_info ? base*max_info+member.union_id : 0;
+        return result;
     } catch (const Unavailable &) {
         if (!state->ranges) state.reset(); // keep a malformed address index from being read again
         return {};
     }
+}
+std::string DebugTypes::alternatives(std::uint64_t id,unsigned within,unsigned bits) const {
+    if (!state || !bits || bits%8 || bits>64) return {};
+    try {
+        if (!state->ranges) return {};
+        const auto base=id/max_info;
+        for (const auto &unit:state->load(state->ranges->empty() ? absent : base)) {
+            if (static_cast<U64>(unit.data.data()-state->sections.info.data())!=base) continue;
+            const auto &die=unit.get(static_cast<U32>(id%max_info));
+            require(die.tag==Union && !die.declaration && !die.invalid);
+            UnionNames names{unit,bits/8};
+            names.collect(die,within);
+            return std::move(names.choices.names);
+        }
+    } catch (const Unavailable &) {}
+    return {};
 }
 } // namespace dfa::native

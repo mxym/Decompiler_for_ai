@@ -1,0 +1,120 @@
+"""Check value widths, joins and return-site evidence in functions with effects."""
+from pathlib import Path
+import sys
+import tempfile
+
+from test_native_callsite import run, text
+from test_native_query import program
+
+
+def check(exe, root):
+    path = root/"receipt.dll"
+    prefix = "89 51 04 "  # entry->paid = cost
+    declarations = " mark(Item* entry, u32 cost)\nItem+4 u32 paid\nItem+8 u32 total\n"
+
+    def query(tail, ty="u32", note="", commands=None):
+        path.write_bytes(program([bytes.fromhex(prefix+tail+" c3")])[0])
+        return run(exe, path, commands or ["explain 1000 40", "decompile 1000 40"],
+                   "1000 "+ty+declarations+note)
+
+    for code, ty, expr in [
+            ("b8 07000000", "u32", "7"),
+            ("8b 41 08", "u32", "entry->total"),
+            ("8b 41 08", "u8", "u8(entry->total)"),
+            ("66 b8 0800", "u16", "8"),
+            ("8d 42 08", "u32", "u32(rdx+8)"),
+            ("0f be 41 04", "u64", "u32(i8(mem8[rcx+4]))"),
+            ("b8 ffffffff", "u64", "u32(-1)"),
+            ("31 c0", "u8", "0"),
+            ("89 d0", "u32", "cost")]:
+        compact, full = query(code, ty)
+        assert text(compact) == "entry->paid=cost\nreturn "+expr, compact
+        assert text(full) == "entry->paid = cost;\nreturn "+expr+";", full
+    # RET is still independently accessible after folding a result.
+    page, last, asm, full, fields, again = query("8b 41 08", commands=[
+        "explain 1000 1", "next", "asm @1 2", "function-asm 1000 40",
+        "fields 1000 10", "explain 1000 1 1"])
+    assert text(page) == "entry->paid=cost" and text(last) == text(again) == "return entry->total"
+    assert last["lines"][0]["rva"] == again["lines"][0]["rva"] == 0x1003
+    assert [row["rva"] for row in asm["lines"]] == [0x1003, 0x1006]
+    assert "mov eax" in text(asm) and "ret" in text(asm) and len(full["lines"]) == 3
+    assert "entry->paid" in text(fields) and "entry->total" in text(fields)
+    for ty, tail in [
+            ("u8", "b4 08"),                    # AH alone
+            ("u16", "b0 01"),                   # only AL written
+            ("u32", "66 89 d0"),                # only AX written
+            ("u16", "85 d2 0f 95 c0"),          # only a SETcc
+            ("u32", "85 d2 74 05 b8 08000000"), # branch directly to RET
+            ("u16", "b0 01 85 d2 74 02 31 c0"),
+            ("u32", "89 d0 ff d1"),             # unknown call clobbers input
+            ("void", "89 d0")]:
+        full = text(query(tail, ty)[1])
+        assert "return " not in full and "ret();" in full, (ty, tail, full)
+
+    # A proven prior write can supply all other bits. A jump directly
+    # to RET always bypasses the last write.
+    full = text(query("89 d0 85 d2 74 05 b8 08000000")[1])
+    assert "eax = 8;" in full and "return eax;" in full and "return 8" not in full, full
+    full = text(query("31 c0 85 d2 74 02 b0 03", "u16")[1])
+    assert "al = 3" in full and "return ax;" in full, full
+
+    # SETcc only changes AL. It may stand for a wider 0/1 result after
+    # a dominating zero, unless the comparison itself depends on that zero.
+    for ty in ("u8", "u16", "u32", "u64"):
+        compact, full = query("31 c0 85 d2 0f 95 c0", ty)
+        assert text(compact) == "entry->paid=cost\nreturn (cost != 0)", compact
+        assert text(full).endswith("return (cost != 0);"), full
+    raw, = run(exe, path, ["decompile 1000"])
+    assert "EAX result?" in raw["scope"] and "return (edx != 0)" in text(raw), raw
+    for tail in ("b8 00010000 85 d2 0f 95 c0", "31 c0 85 c0 0f 94 c0",
+                 "85 d2 74 02 31 c0 85 d2 0f 95 c0", "31 c0 39 10 0f 95 c0"):
+        typed = text(query(tail)[1])
+        assert "return (" not in typed and "al = " in typed, typed
+        untyped, = run(exe, path, ["decompile 1000"])
+        assert "return " not in text(untyped) and "result?" not in untyped["scope"], untyped
+    # Truncation of a wider load must remain explicit and every alternate
+    # entry into an exit must also supply the entire return register.
+    for tail in ("8a 41 08", "66 8b 41 08", "85 d2 74 05 b8 01000000",
+                 "85 d2 74 06 b8 01000000 c3 b0 01",
+                 "48 89 ca b8 07000000",        # possible RDX:RAX pair
+                 "0f 28 c1 b8 07000000"):       # independent XMM0 result
+        query(tail)
+        untyped, = run(exe, path, ["decompile 1000"])
+        assert "return " not in text(untyped), untyped
+
+    # The return-site annotation must not migrate to the earlier load.
+    for note in ("1006 ; finish line\n", "1006 done\n"):
+        compact, full = query("8b 41 08", note=note,
+                              commands=["explain 1000 1 2", "decompile 1000 1 2"])
+        for answer in (compact, full):
+            last = answer["lines"][-1]
+            assert last["rva"] == 0x1006 and "return eax" in last["text"], answer
+            if ";" in note:
+                assert "finish line" in last["text"], answer
+        if ";" not in note:
+            raw, = query("8b 41 08", note=note, commands=["asm done 1"])
+            assert text(raw) == "ret" and raw["lines"][0]["rva"] == 0x1006, raw
+
+    # High-byte sources are slices of an existing word. A low-byte write
+    # cannot supply the missing bits. Preserve the original memory width.
+    for tail, expr in [
+            ("0f b6 c5", "(u16(arg1) >> 8)"),
+            ("0f be c5", "u32(i8((u16(arg1) >> 8)))"),
+            ("89 d0 0f b6 c4", "(u16(arg2) >> 8)"),
+            ("8b 01 0f b6 c4", "(u16(mem32[arg1]) >> 8)"),
+            ("66 b8 1234 0f b6 c4", "52"),
+            ("89 c8 38 c4 0f 94 c0 0f b6 c0", "((u16(arg1) >> 8) == u8(arg1))"),
+            ("88 c8 0f b6 c4", ""),
+            ("b0 42 0f b6 c4", "")]:
+        path.write_bytes(program([bytes.fromhex(tail+" c3")])[0])
+        full = text(run(exe, path, ["decompile 1000"])[0])
+        if expr:
+            assert "return "+expr+";" in full, (tail, full)
+        else:
+            assert "return " not in full and "u8(ah)" in full, (tail, full)
+
+
+if __name__ == "__main__":
+    with tempfile.TemporaryDirectory() as tmp:
+        check(Path(sys.argv[1]).resolve(), Path(tmp))
+    print("[PASS] typed terminal results and preserved return addresses")

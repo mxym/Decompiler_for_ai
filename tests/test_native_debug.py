@@ -102,12 +102,25 @@ def metadata(va, indexed=False, issue=None, coverage=None, unnamed=None):
             info += bytes([5 if issue in ("enum_signed", "enum_disagree") else 7])
         info += bytes([issue == "enum_forward"])
     field_type = scalar
-    if issue in ("union", "union_width", "union_pointer", "union_pair"):
+    if issue == "union_pair":
+        pair_type = len(info)
+        info += b"\x03" + name("Pair") + bytes([16, 5])
+        info += b"\x04" + name("first") + u32(scalar) + b"\0"
+        info += b"\x04" + name("second") + u32(scalar) + b"\x08\0"
+    if issue and issue.startswith("union"):
         field_type = len(info)
         storage = {"union_pair": 16, "union_width": 4}.get(issue, 2)
         info += b"\x0d" + name("Payload") + bytes([storage])
         info += b"\x04" + name("value") + u32(scalar) + b"\0"
-        info += b"\x04" + name("amount") + u32(scalar) + b"\0\0"
+        if issue == "union_pair":
+            info += b"\x04" + name("parts") + u32(pair_type) + b"\0"
+        else:
+            candidate = {"union_long": "a"*32, "union_invalid": "x|y",
+                         "union_duplicate": "value"}.get(issue, "amount")
+            info += b"\x04" + name(candidate) + u32(scalar) + bytes([issue == "union_offset"])
+            if issue == "union_many":
+                info += b"\x04" + name("other") + u32(scalar) + b"\0"
+        info += b"\0"
     unit = len(info)
     info += b"\x03" + name("Unit") + bytes([24 if issue == "union_pair" else 12, 5])
     # No whole-byte load should ever be rendered as an individual flag.
@@ -115,6 +128,8 @@ def metadata(va, indexed=False, issue=None, coverage=None, unnamed=None):
     info += b"\x04" + name("tax") + u32(field_type) + bytes([8 if issue == "union_pair" else 6])
     if issue == "overlap":
         info += b"\x04" + name("fee") + u32(scalar) + b"\x06"
+    if issue == "union_repeat":
+        info += b"\x04" + name("fee") + u32(field_type) + b"\x08"
     info += b"\0"
     unit_ptr = len(info)
     info += b"\x05" + u32(field_type if issue == "union_pointer" else unit)
@@ -123,7 +138,8 @@ def metadata(va, indexed=False, issue=None, coverage=None, unnamed=None):
         info += b"\x0a" + name("Order")
     else:
         info += b"\x03" + name("Order") + b"\x18\x05"
-        info += b"\x04" + name("line") + u32(unit if issue == "inline" else unit_ptr) + b"\x08\0"
+        inline = issue in ("inline", "union_repeat")
+        info += b"\x04" + name("line") + u32(unit if inline else unit_ptr) + b"\x08\0"
     order_ptr = len(info)
     info += bytes([19 if unnamed == "reference" else 5]) + u32(order + (issue == "bad_ref"))
     extra_params = issue in ("inline", "double", "too_deep", "callback")
@@ -232,6 +248,85 @@ def with_pe(sections):
     names[:4] = u32(len(names))
     struct.pack_into("<I", data, 0x8c, len(data))
     return data + names
+
+
+def linked_call(issue=None):
+    # Two calls to billing::add_tax(unsigned). Only the declaration
+    # behind an abstract origin carries the linkage name.
+    raw = b"_ZN7billing7add_taxEj"
+    if issue in ("long", "long_other"):
+        raw = b"_ZN90" + b"L"*90 + b"7add_taxEj"
+    elif issue == "oversize":
+        raw = b"_ZN250" + b"L"*250 + b"7add_taxEj"
+    elif issue == "clone":
+        raw += b".constprop.0"
+    link = raw if issue not in ("other", "long_other") else raw[:-1] + b"i"
+    indexed = issue in ("indexed", "conflict")
+    abbrev = bytearray()
+
+    def code(number, tag, children, *attrs):
+        abbrev.extend((number, tag, children, *attrs, 0, 0))
+
+    code(1, 0x11, 1, *([0x72, 23] if indexed else []))
+    code(2, 0x24, 0, 0x0b, 11, 0x3e, 11)
+    code(3, 5, 0, 3, 8, 0x49, 19)
+    code(4, 0x2e, 0, 3, 8, 0x49, 19, 0x11, 1, 0x12, 6)
+    attribute = [0x87, 0x40] if issue == "mips" else [0x6e]
+    spelling = [] if issue == "missing" else attribute + [37 if indexed else 8]
+    code(5, 0x2e, 1, 3, 8, 0x49, 19, 0x3c, 25, *spelling)
+    code(6, 0x2e, 0, 0x47, 19, *([0x6e, 8] if issue == "conflict" else []))
+    code(7, 0x2e, 0, 0x31, 19, 0x11, 1, 0x12, 6)
+    code(8, 0x2f, 0, 0x49, 19)
+    code(9, 0x2e, 1, 3, 8, 0x49, 19, 0x11, 1, 0x12, 6, 0x6e, 8)
+    abbrev.append(0)
+    info = bytearray(4)
+    info += struct.pack("<HBBIBI", 5, 1, 8, 0, 1, 8) if indexed else struct.pack("<HIBB", 4, 0, 8, 1)
+    scalar = len(info)
+    info += b"\x02\x04\x07"
+    info += b"\x04invoice\0" + u32(scalar) + struct.pack("<QI", 0x401000, 21)
+    declaration = len(info)
+    info += b"\x05add_tax\0" + u32(scalar)
+    if spelling:
+        info += b"\0" if indexed else link + b"\0"
+    info += b"\x03amount\0" + u32(scalar)
+    if issue == "template":
+        info += b"\x08" + u32(scalar)
+    info += b"\0"
+    abstract = len(info)
+    info += b"\x06" + u32(declaration)
+    if issue == "conflict":
+        info += raw[:-1] + b"i\0"
+    info += b"\x07" + u32(abstract) + struct.pack("<QI", 0x401020, 4)
+    other = b"_ZN7billing7add_taxEi\0" if issue == "overload" else b""
+    if other:
+        signed = len(info)
+        info += b"\x02\x04\x05"
+        info += b"\x09add_tax\0" + u32(scalar) + struct.pack("<QI", 0x401030, 4) + other
+        info += b"\x03amount\0" + u32(signed) + b"\0"
+    info += b"\0"
+    info[:4] = u32(len(info)-4)
+    sections = {".debug_info": info, ".debug_abbrev": abbrev}
+    if indexed:
+        sections.update({".debug_str": link+b"\0", ".debug_str_offsets": struct.pack("<IHHI", 8, 5, 0, 0)})
+    data = with_elf(sections)
+    data[0x200:0x215] = bytes.fromhex("bf 19000000 e8 16000000 bf 07000000 e8 0c000000 c3")
+    data[0x220:0x224] = bytes.fromhex("8d 47 07 c3")
+    # Point both symbol tables at the same spelling unless testing aliases.
+    table = struct.unpack_from("<Q", data, 40)[0]
+    strings, size = struct.unpack_from("<QQ", data, table + 5*64 + 24)
+    struct.pack_into("<QQ", data, table + 5*64 + 24, len(data), size+len(raw)+1+len(other))
+    data += data[strings:strings+size] + raw + b"\0" + other
+    if other:
+        data[0x210] = 0x1c
+        data[0x230:0x234] = bytes.fromhex("8d 47 05 c3")
+        struct.pack_into("<I", data, 0x448, size+len(raw)+1)
+        struct.pack_into("<Q", data, 0x458, 4)
+    for at in (0x400, 0x500):
+        struct.pack_into("<Q", data, at+40, 21)
+        if issue != "alias" or at == 0x400:
+            struct.pack_into("<I", data, at+48, size)
+        struct.pack_into("<Q", data, at+64, 4)
+    return data
 
 
 def array_record(*, legacy=False, count=4, offset=4, width=2, issue=None):
@@ -461,9 +556,51 @@ def method(issue=None):
     return data
 
 
+def check_units(exe, path, env):
+    # Each unit has the same relative DIE offsets but names its own
+    # routine and member. Alternate, evict and revisit units in one session.
+    count = 144
+    start = 0x401100
+    sections = metadata(start)
+    info, index = bytearray(), bytearray()
+    for i in range(count):
+        va = start+16*i
+        raw = metadata(va)[".debug_info"].replace(b"add_tax\0", b"tax%04d\0" % i)
+        raw = raw.replace(b"tax\0", b"f%02x\0" % i)
+        if i == 3:
+            raw[4] = 9   # unsupported DWARF version for this CU only
+        index += struct.pack("<IHIBB4xQQQQ", 44, 2, len(info), 8, 0, va, 9, 0, 0)
+        info += raw
+    sections[".debug_info"] = info
+    sections[".debug_aranges"] = index
+    data = with_elf(sections)
+    offset = (len(data)+255) & ~255
+    table, = struct.unpack_from("<Q", data, 40)
+    code = bytes(data[0x200:0x280])+bytes(128)
+    code += (bytes(data[0x220:0x229])+bytes(7))*count
+    struct.pack_into("<Q", data, 64+56+8, offset)
+    struct.pack_into("<QQ", data, 64+56+32, len(code), len(code))
+    struct.pack_into("<QQ", data, table+64+24, offset, len(code))
+    path.write_bytes(data+bytes(offset-len(data))+code)
+    order = [1, 2, 1, 3, 0, 3, 2, *range(count), 1, count-1, 0, 3, 1]
+    cmds = "".join(f"explain {0x1100+16*i:x}\n" for i in order)
+    output = subprocess.check_output([exe, path, "--session"], env=env, input=cmds.encode(), timeout=30)
+    results = list(map(json.loads, output.splitlines()))
+    assert len(results) == len(order)
+    first = {}
+    for i, item in zip(order, results):
+        assert item == first.setdefault(i, item), (i, item)
+        if i == 3:
+            assert "DWARF" not in item["scope"] and "error" not in item, item
+        else:
+            assert f"tax{i:04d}(" in item["scope"], (i, item)
+            assert f"order->line->f{i:02x}" in str(item["lines"]), (i, item)
+
+
 def check(exe, root):
     path = root / "order.bin"
     env = dict(os.environ, DFA_CACHE=str(root / "cache"))
+    check_units(exe, path, env)
 
     def query(data, option="--explain=1020", *extra):
         path.write_bytes(data)
@@ -493,9 +630,37 @@ def check(exe, root):
     boolean[0x225] = 0xb6
     answer = query(boolean)
     assert "DWARF bool add_tax(Order* order)" in answer["scope"] and "order->line->tax" in str(answer), answer
+    for kind in (None, "mips", "indexed", "long"):
+        sample = linked_call(kind)
+        text = query(sample, "--explain=entry")["lines"][0]["text"].splitlines()
+        assert text[0].startswith("+0x1020 -> ") and text[0].endswith("::add_tax(25)"), text
+        assert text[1] == "+0x1020 -> add_tax(7)", text
+        page = query(sample, "--explain=entry", "--native-limit=1", "--native-skip=1")
+        assert page["lines"][0]["text"] == text[1], page
+        source = query(sample, "--decompile=entry")["lines"][0]["text"]
+        assert source.count("/* +0x1020 */") == 2 and "add_tax(25)" in source, source
+    overload = query(linked_call("overload"), "--explain=entry")["lines"][0]["text"]
+    assert "+0x1020 -> billing::add_tax(25)" in overload and "+0x1030 -> billing::add_tax(7)" in overload
+    for kind in ("conflict", "missing", "other", "long_other", "oversize", "template", "alias", "clone"):
+        sample = linked_call(kind)
+        text = query(sample, "--explain=entry")["lines"][0]["text"]
+        assert "[edi=25]" in text and "add_tax(25)" not in text, (kind, text)
+        assert "DWARF u32 add_tax" in query(sample)["scope"]
     slot = with_elf(metadata(va, issue="union"))
     assert "return bits16(order->line->tax)" in str(query(slot))
-    assert "order->line->tax +0x6 read16 union" in str(query(slot, "--fields=1020"))
+    assert "order->line->tax +0x6 read16 union? value|amount" in str(query(slot, "--fields=1020"))
+    for mode in ("explain", "decompile", "function-asm"):
+        assert "union?" not in str(query(slot, f"--{mode}=1020"))
+    for issue in ("union_many", "union_long", "union_invalid", "union_duplicate", "union_offset"):
+        raw = with_elf(metadata(va, issue=issue))
+        text = str(query(raw, "--fields=1020"))
+        assert "tax +0x6 read16 union" in text and "union?" not in text, text
+    repeat = with_elf(metadata(va, indexed=True, issue="union_repeat"))
+    repeat[0x220:0x229] = bytes.fromhex("0f b7 47 0e 0f b7 57 10 c3")
+    both = query(repeat, "--fields=1020")["lines"]
+    assert len(both) == 2 and "union? value|amount" in both[0]["text"]
+    assert both[1]["text"].endswith("read16 union")
+    assert query(repeat, "--fields=1020", "--native-skip=1")["lines"] == both[1:]
     smaller = query(with_elf(metadata(va, issue="union_width")))
     assert "mem16[&order->line->tax]" in str(smaller) and "bits32" not in str(smaller), smaller
     pointer = with_elf(metadata(va, issue="union_pointer"))
@@ -504,6 +669,9 @@ def check(exe, root):
     pair = with_elf(metadata(va, issue="union_pair"))
     pair[0x224:0x228] = bytes.fromhex("48 8b 40 10")
     assert "mem64[&order->line->tax + 8]" in str(query(pair))
+    assert "union? parts.second" in str(query(pair, "--fields=1020"))
+    pair[0x227] = 8
+    assert "union? value|parts.first" in str(query(pair, "--fields=1020"))
     pair[0x227] = 20  # the eight-byte load would cross the end of the union
     assert "->tax" not in str(query(pair))
     opaque = query(with_elf(metadata(va, issue="opaque")))

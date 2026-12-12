@@ -91,7 +91,8 @@ std::unique_ptr<Project> Project::automatic(const Image &image,U32 entry) {
     // Qualified names are permitted only for a matched local PDB.
     // Text project declarations keep their original identifier grammar.
     auto valid=identifier;
-    if (!info && !image.symbols && image.input_path) {
+    const bool use_pdb=!info && !image.symbols && image.input_path;
+    if (use_pdb) {
         if (!image.pdb) image.pdb=std::make_unique<PdbTypes>(image,*image.input_path);
         info=image.pdb->lookup(image,entry);
         origin="PDB ";
@@ -101,6 +102,8 @@ std::unique_ptr<Project> Project::automatic(const Image &image,U32 entry) {
         (!width(info->result.type,false,valid) && info->result.type!="void") || info->parameters.size()>64) return {};
     auto result=std::make_unique<Project>();
     auto &item=result->items[entry];
+    result->pdb_signature=use_pdb;
+    result->debug_linkage=std::move(info->linkage);
     item.label=info->result.name;
     item.result={info->result.type,item.label,width(info->result.type,false,valid)};
     item.declaration=item.result.type+" "+item.label+"(";
@@ -128,7 +131,7 @@ std::unique_ptr<Project> Project::automatic(const Image &image,U32 entry) {
         if (!valid(field.record) || !member_path(v.name) || !bits) return {};
         // Keep an entire fixed array in one interval. Never allocate one
         // layout node per element, even for multi-megabyte inline tables.
-        Variable member{v.type,v.name,bits,field.array_count};
+        Variable member{v.type,v.name,bits,field.array_count,field.union_id};
         if (field.array_count && (!field.record_bytes || member.storage() || !member.record().empty())) return {};
         const auto end=field.offset+member.bytes();
         if (end>UINT32_MAX) return {};

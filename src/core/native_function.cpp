@@ -1105,8 +1105,12 @@ std::optional<BodyRowKind> folded_copy(const BodyRow &previous, OpIterator it, O
     if (first.ops[0].size == 64 && first.ops[1].type != ZYDIS_OPERAND_TYPE_IMMEDIATE &&
         dst.type == ZYDIS_OPERAND_TYPE_REGISTER && dst.size >= 32 && full_register(dst.reg.value) == full &&
         src.type == ZYDIS_OPERAND_TYPE_MEMORY && op.ins.address_width == 64 && src.mem.base == tmp &&
-        full_register(src.mem.index) != full)
+        full_register(src.mem.index) != full) {
+        // A combined address would discard the named field or the
+        // preceding load. Keep both instructions independently visible.
+        if (op.names && !op.names->field.empty()) return {};
         return BodyRowKind::PointerLoad;
+    }
 
     if (src.type != ZYDIS_OPERAND_TYPE_REGISTER || src.reg.value != tmp || uses_address(dst, full) ||
         (dst.type == ZYDIS_OPERAND_TYPE_REGISTER && full_register(dst.reg.value) == full))
@@ -1462,11 +1466,16 @@ FunctionBody plan_body(const Image &image,FunctionCode &code,std::uint32_t entry
     // A cold fragment can sort before the actual function entry.
     if (code.ops.begin()->first>=entry) structure_regions(image,code,body);
     fold_call_sites(image,code,body,entry);
+    identify_results(image,code,body,entry);
     index_compact_rows(code, body);
     if (!meaningful && body.compact_rows.empty())
         body.prefer_assembly = true;
     if (!code.switches.empty()) body.prefer_assembly = false;
     return body;
+}
+
+const char *result_register(unsigned bits) {
+    return bits==8 ? "al" : bits==16 ? "ax" : bits==32 ? "eax" : "rax";
 }
 
 // Build branch text only for the sampled or requested rows. All operands use
@@ -1529,17 +1538,19 @@ std::string render_condition(const Image &image, const FunctionCode &code, const
         append_transfer(code.transfers,it->first,result);
         return result;
     }
+    if (compact && row.result_bits) return result+"return "+result_register(row.result_bits);
     return result + (guard ? "{" : transfer(op, compact));
 }
 
 std::string render_select(const Image &image,const FunctionCode &code,const BodyRow &row,bool compact) {
-    const auto cmp=code.ops.find(row.rva);
+    const auto cmp=std::next(code.ops.find(row.rva),row.count-1);
     const auto &writer=cmp->second;
     const auto &select=*row.op;
-    const auto ip=row.rva+writer.ins.length;
+    const auto ip=cmp->first+writer.ins.length;
     const auto branch=branch_for_select(select.ins.mnemonic);
     const auto dst=value(image,ip,select,select.ops[0]);
-    const auto assignment=dst+(compact ? "=" : " = "), end=std::string(compact ? "" : ";");
+    const auto assignment=row.result_bits ? "return " : dst+(compact ? "=" : " = ");
+    const std::string end=compact ? "" : ";";
     if (select.ins.meta.category==ZYDIS_CATEGORY_SETCC)
         return assignment+"("+predicate(image,cmp,branch,false)+")"+end;
     const auto src=reg(select.ops[1].reg.value);
@@ -1550,6 +1561,34 @@ std::string render_select(const Image &image,const FunctionCode &code,const Body
         if (bound) return assignment+*bound+end;
     }
     return assignment+"("+predicate(image,cmp,branch,compact,select.ops[0].size)+" ? "+src+" : "+dst+")"+end;
+}
+
+std::string render_result(const Image &image,const BodyRow &row,bool compact) {
+    const auto &op=*row.op;
+    const auto bits=row.result_bits;
+    const auto m=op.ins.mnemonic;
+    std::string expr;
+    if (m==ZYDIS_MNEMONIC_RET || m==ZYDIS_MNEMONIC_JMP)
+        expr=result_register(bits);
+    else if (m==ZYDIS_MNEMONIC_XOR || m==ZYDIS_MNEMONIC_SUB) expr="0";
+    else {
+        const auto &src=op.ops[1];
+        const auto dest=op.ops[0].size;
+        const bool extending=m==ZYDIS_MNEMONIC_MOVSX || m==ZYDIS_MNEMONIC_MOVSXD || m==ZYDIS_MNEMONIC_MOVZX;
+        if (m==ZYDIS_MNEMONIC_LEA) expr=location(image,row.rva,op,src,false);
+        else expr=value(image,row.rva,op,src);
+        if (extending && bits>src.size)
+            expr=std::string(m==ZYDIS_MNEMONIC_MOVZX ? "u" : "i")+std::to_string(src.size)+"("+expr+")";
+        // Preserve the width of the actual read. A narrow return can
+        // truncate a wider load. An EAX write zero-extends even MOVSX.
+        const auto keep=std::min<unsigned>(dest,bits);
+        const bool literal=src.type==ZYDIS_OPERAND_TYPE_IMMEDIATE && keep<64 &&
+                           src.imm.value.u<(std::uint64_t{1}<<keep);
+        if (!literal && ((bits<dest && (!extending || bits<src.size)) || (bits==64 && dest==32) ||
+                         (m==ZYDIS_MNEMONIC_LEA && op.ins.address_width>keep)))
+            expr="u"+std::to_string(keep)+"("+expr+")";
+    }
+    return "return "+expr+(compact ? "" : ";");
 }
 
 const std::string &render_row(const Image &image, const FunctionCode &code, BodyRow &row, bool compact) {
@@ -1618,6 +1657,8 @@ const std::string &render_row(const Image &image, const FunctionCode &code, Body
             row.text = value(image, ip, op, dst, lhs_width) + (compact ? "=" : " = ") + rhs + (compact ? "" : ";");
         } else if (row.kind==BodyRowKind::CallSetup) {
             row.text=render_call_site(image,code,row,compact,statement);
+        } else if (row.kind==BodyRowKind::ReturnValue || (compact && row.kind==BodyRowKind::Statement && row.result_bits)) {
+            row.text=render_result(image,row,compact);
         } else if (row.kind == BodyRowKind::Update) {
             const auto &move = code.ops.find(row.rva)->second;
             const auto &op = *row.op;
@@ -1686,6 +1727,7 @@ NativeAnswer body_page(const Image &image, const FunctionCode &code, FunctionBod
                        NativeMode mode, std::size_t limit, std::size_t skip,bool overview=false) {
     NativeAnswer answer;
     answer.scope = "pseudo-C" + scope;
+    if (body.candidate_bits) answer.scope+=body.candidate_bits==32 ? "; EAX result?" : "; RAX result?";
     if (body.inline_assembly || (mode == NativeMode::Explain && body.has_short_assembly))
         answer.scope += "; inline assembly";
     const bool grouped = mode == NativeMode::Explain && !body.compact_rows.empty();
@@ -1918,6 +1960,7 @@ void forwarded_fields(const Image &image,const Project &types,FunctionCode &pare
         }
         out.resize(n);
     }
+    Project::compact_unions(out);
 }
 } // namespace
 
@@ -2049,7 +2092,7 @@ NativeAnswer explain_function(const Image &image, std::uint32_t start, std::opti
         leaf = pointer_return.empty() ? leaf_return(code, start, image.sysv_abi(), fields,&image,width) : std::optional{pointer_return};
         if (leaf && pointer_return.empty() && (width==8 || width==16)) narrow_result=width;
         if (!leaf) leaf = float_leaf(image, code, start, float_result);
-        if (!leaf) fields = field_stores(code, start, image.sysv_abi());
+        if (!leaf && !width) fields = field_stores(code, start, image.sysv_abi());
         if (!leaf && fields.empty() && width!=8 && width!=16) leaf=call_result(image,code,start,fields);
         if (leaf && types && types->typed(start) && !width) {
             // A void routine can leave a scratch value in the return register.
