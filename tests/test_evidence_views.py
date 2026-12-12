@@ -593,6 +593,35 @@ def check(exe, root):
         z.writestr("calls.exe",grouped)
     assert query("--zip-member=0","--calls=entry",source=archive)["lines"]==rows
 
+    # Without unwind or export records, only the selected row tells us which
+    # walk reached this call. A different walk can reach the very same site.
+    data=image()
+    data[0x200:0x300]=b"\xcc"*256
+    data[0x200]=data[0x242]=data[0x2a0]=data[0x2b0]=0xc3
+    data[0x220:0x235]=bytes.fromhex("85 d2 7e 1e 89 d1 e8 75 00 00 00 85 c0 74 13 e8 7c 00 00 00 c3")
+    data[0x260:0x26c]=bytes.fromhex("89 d0 85 c0 74 05 e8 35 00 00 00 c3")
+    path.write_bytes(data)
+    for mode in ("--session","--session-compact"):
+        pages=run(mode,commands="calls 0x1020 1\nguards @1\ncalls 0x1020 1\nnext\nasm @1 1\nguards @1\n"
+                  "calls 0x1020 2\nguards @2 4 0 0x102b\ncalls 0x1020 1\norigin @1,ecx\n")
+        _,first,_,_,_,second,_,explicit,_,origin=map(json.loads,pages.stdout.splitlines())
+        assert [r["rva"] for r in first["lines"]]==[0x1022]
+        assert {r["rva"] for r in second["lines"]}=={0x1022,0x102d}
+        assert [r["rva"] for r in explicit["lines"]]==[0x102d]
+        assert "starting instruction boundary unverified" in first["scope"] and "Win64 arg" not in str(origin)
+        assert origin["lines"][0]["rva"]==0x1024
+        mixed=run(mode,commands="calls 0x1060\nguards @1\nbranch @1\norigin @2,eax\n"
+                  "calls 0x1024 1\nguards @1\ncalls 0x1020 1\nexplain @1 4\nfunction-asm 0x1020 4\nguards @4\nguards 0x1026\n")
+        _,other,branch,source,_,short,_,body,_,again,raw=map(json.loads,mixed.stdout.splitlines())
+        assert [r["rva"] for r in other["lines"]]==[0x1064]
+        assert [r["rva"] for r in branch["lines"]]==[0x1064,0x1062] and source["lines"][0]["rva"]==0x1060
+        assert body["lines"][0]["rva"]==0x1020 and first["lines"]==again["lines"]
+        assert not short["lines"] and not raw["lines"]
+        pages=run(mode,commands="calls 0x1020 2\nfunction-asm @1,@2 1\nnext\n")
+        _,batch,more=map(json.loads,pages.stdout.splitlines())
+        assert [fn["answer"]["lines"][0]["rva"] for fn in batch["functions"]]==[0x1026,0x102f]
+        assert [fn["answer"]["lines"][0]["rva"] for fn in more["functions"]]==[0x102b,0x1034]
+
     # The loader may replace both CFG slots even in a read-only PE section.
     # An unrelated pointer beside them retains its independently known target.
     guarded=image()

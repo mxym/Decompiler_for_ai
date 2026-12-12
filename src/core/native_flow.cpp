@@ -1566,6 +1566,9 @@ NativeAnswer FlowSession::calls(FlowRange range,unsigned limit,unsigned skip) {
     if (!range.end) out.scope+="; inferred extent";
     if (!fn.code.partial.empty()) out.scope+="; partial: "+fn.code.partial;
     out.lines.reserve(last-first);
+    // A call site can be far from any export or unwind row. Keep the
+    // containing walk with this row only, not in the global reader index.
+    const auto context=!range.end && !fn.code.overlapping ? range.start : UINT32_MAX;
     for (auto i=first;i<last;++i) {
         const auto &group=groups[i];
         const auto &op=ops[group.index];
@@ -1579,7 +1582,7 @@ NativeAnswer FlowSession::calls(FlowRange range,unsigned limit,unsigned skip) {
             text=format_flow_instruction(state->image,op.ip,op.length,{});
             append_transfer(fn.code.transfers,op.ip,text);
         }
-        out.lines.push_back({op.ip,std::move(text)});
+        out.lines.push_back({op.ip,std::move(text),context});
     }
     return out;
 }
@@ -1786,9 +1789,14 @@ NativeAnswer FlowSession::local(FlowRange range, std::uint32_t target, NativeMod
     const auto &b=g.blocks[block];
     auto pos=static_cast<unsigned>(std::lower_bound(ops.begin()+b.first,ops.begin()+b.last+1,target,
         [](const Op &op,std::uint32_t ip){return op.ip<ip;})-ops.begin());
+    const auto annotate=[&](NativeAnswer &result) {
+        if (!g.code.partial.empty()) result.scope+="; partial: "+g.code.partial;
+        if (!range.end && !g.code.overlapping)
+            for (auto &line:result.lines) line.reader_entry=range.start;
+    };
     if (mode==NativeMode::Branch) {
         auto result=branch_writers(g,state->image,block,pos,range.start,limit);
-        if (!g.code.partial.empty()) result.scope+="; partial: "+g.code.partial;
+        annotate(result);
         return result;
     }
     std::array<std::uint32_t,128> history;
@@ -1849,7 +1857,7 @@ NativeAnswer FlowSession::local(FlowRange range, std::uint32_t target, NativeMod
         for (auto &row:result.lines) if (row.rva==run.last)
             row.text+=" ("+std::to_string(run.count)+" consecutive, first +0x"+hex_rva(run.first)+")";
     }
-    if (!g.code.partial.empty()) result.scope+="; partial: "+g.code.partial;
+    annotate(result);
     return result;
 }
 
@@ -1875,6 +1883,7 @@ NativeAnswer FlowSession::guards(FlowRange range, std::uint32_t target, unsigned
     s.trim();
     out.limited = last < choices.size();
     out.lines.reserve(last-first);
+    const auto context=!range.end && !g.code.overlapping ? range.start : UINT32_MAX;
     for (auto i = first; i < last; ++i) {
         const auto &c = choices[i];
         const auto &b = g.blocks[c.block];
@@ -1888,7 +1897,7 @@ NativeAnswer FlowSession::guards(FlowRange range, std::uint32_t target, unsigned
         if (evidence.limited) text+=" ; more flag sources";
         if (evidence.lines.size()>1 && (evidence.scope.find("unresolved")!=evidence.scope.npos ||
                                        evidence.scope.find("budget")!=evidence.scope.npos)) text+=" ; other flag sources unknown";
-        out.lines.push_back({op.ip, std::move(text)});
+        out.lines.push_back({op.ip, std::move(text),context});
     }
     return out;
 }

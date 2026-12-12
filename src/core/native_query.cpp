@@ -634,7 +634,11 @@ NativeAnswer query_image(const native::Image &image, const std::filesystem::path
         if (recent) {
             // A caller may select an unverified starting byte. Only fragments
             // rooted at an established boundary can certify later requests.
-            if (verified && !external_default && result.error.empty()) slot->verified_owner=*selected;
+            if (verified && !external_default && result.error.empty()) {
+                slot->verified_owner=*selected;
+                if (!end && slot->code && !slot->code->overlap)
+                    for (auto &line:result.lines) line.reader_entry=entry;
+            }
             recent->splice(recent->begin(),*recent,slot);
         }
         return result;
@@ -689,7 +693,7 @@ NativeAnswer visit_native_session(const std::filesystem::path &path, std::option
                 result.scope += member_scope;
             }
         };
-        return visitor([&](const NativeRequest &request) {
+        return visitor([&](NativeRequest request) {
             if (request.mode == NativeMode::Bytes) return raw_bytes(image, request.location, request.limit);
             if (request.mode == NativeMode::Search || request.mode == NativeMode::SearchNext) {
                 if (request.mode == NativeMode::Search) {
@@ -727,6 +731,23 @@ NativeAnswer visit_native_session(const std::filesystem::path &path, std::option
                 result.error = "native query requires an x86-64 PE image";
                 return result;
             }
+            const bool evidence=request.mode==NativeMode::Branch || request.mode==NativeMode::Origin;
+            const bool batch=request.mode==NativeMode::FunctionAssembly &&
+                (request.function_batch || request.location.find(',')!=std::string_view::npos);
+            // A walk attached to @N is not a verified xref reader. For data
+            // flow, use the same boundary and ABI checks as an explicit FROM.
+            // A batch has no per-item context to carry over to the next page.
+            std::string inferred_from;
+            if (request.selected_reader && (batch || evidence || request.mode==NativeMode::Guards) &&
+                !std::binary_search(request.reader_entries.begin(),request.reader_entries.end(),request.selected_reader)) {
+                const auto at=static_cast<std::uint32_t>(request.selected_reader>>32);
+                const auto start=static_cast<std::uint32_t>(request.selected_reader);
+                if (!batch && request.from.empty() && !image.runtime_piece(at) && image.preceding_export(at)!=start) {
+                    inferred_from="0x"+native::hex_rva(start);
+                    request.from=inferred_from;
+                }
+                request.selected_reader=0;
+            }
             auto resolve_range = [&](std::string_view text,std::uint32_t &handler) -> std::optional<native::FlowRange> {
                 const auto at = image.resolve(text);
                 if (!at || image.at(*at, true).empty())
@@ -740,8 +761,7 @@ NativeAnswer visit_native_session(const std::filesystem::path &path, std::option
                     return FunctionLocations{image,flow,gpu,&recent,&index,request.reader_entries,request.selected_reader}.select(*at,owner);
                 return native::FlowRange{*at, {}};
             };
-            if (request.mode == NativeMode::FunctionAssembly &&
-                (request.function_batch || request.location.find(',') != std::string_view::npos)) {
+            if (batch) {
                 if (!flow)
                     flow.emplace(image, gpu);
                 auto list = request.location;
@@ -828,7 +848,6 @@ NativeAnswer visit_native_session(const std::filesystem::path &path, std::option
                 annotate(result);
                 return result;
             }
-            const bool evidence=request.mode==NativeMode::Branch || request.mode==NativeMode::Origin;
             std::uint32_t handler=0;
             auto result = query_image(image,selected,request,evidence ? UINT32_MAX : request.limit,mode==NativeMode::Session ? &recent : nullptr,
                                       flow,gpu,handler,exceptions,index);
