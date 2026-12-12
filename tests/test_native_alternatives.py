@@ -43,7 +43,7 @@ def check(exe, root):
     outside, joined, returned, both = [row["text"] for row in rows[-4:]]
     assert "{" not in outside and f"goto L{side+9:x}" in outside, outside
     assert "else" not in joined and f"goto L{shared+23:x}" in joined and f"L{shared+23:x}:" in joined, joined
-    assert "  ret\n}\nmem32[rdx]=2" in returned, returned
+    assert "\n ret\n}\nmem32[rdx]=2" in returned, returned
     assert "if (edx && ecx) {" in both and "} else {" in both, both
 
     # A final INT3 has no local fall-through within this recorded extent.
@@ -94,10 +94,11 @@ def check_regions(exe, root):
     assert len(answers) == len(commands) and all("error" not in x for x in answers), answers
     rows = [answer["lines"][0] for answer in answers]
     text = [r["text"] for r in rows]
-    assert text[0] == "if (ecx) {\n  [rdx]=eax\n  if (r8d) [rdx+4]=eax\n  [rdx+8]=eax\n}\nret", text[0]
-    assert text[1] == text[0].replace("  [rdx+8]=eax\n", ""), text[1]
-    assert text[2].startswith("do {\n") and "  ecx--\n} while (ecx)\nret" in text[2], text[2]
-    assert text[3] == text[0].replace("}\nret", "} else {\n  [rdx+12]=eax\n}\nret"), text[3]
+    assert text[0] == "if (ecx) {\n [rdx]=eax\n if (r8d) [rdx+4]=eax\n [rdx+8]=eax\n}\nret", text[0]
+    assert text[1] == text[0].replace(" [rdx+8]=eax\n", ""), text[1]
+    assert text[2].startswith("do {\n") and "\n ecx--\n} while (ecx)\nret" in text[2], text[2]
+    assert text[3] == text[0].replace("}\nret", "} else {\n [rdx+12]=eax\n}\nret"), text[3]
+    assert "\n  if (r8d != 0) mem32[rdx+4] = eax;" in text[len(sites)], text[len(sites)]
     for mode in range(2):
         base = mode * len(sites)
         assert all("goto" not in line for line in text[base:base+4]), text[base:base+4]

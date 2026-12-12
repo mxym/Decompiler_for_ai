@@ -26,6 +26,7 @@ struct Image {
     mutable std::unique_ptr<DebugTypes> debug;
     mutable std::unique_ptr<PdbTypes> pdb;
     bool is_elf() const { return symbols && symbols->format==NativeSymbols::Format::Elf; }
+    bool is_macho() const { return symbols && symbols->format==NativeSymbols::Format::MachO; }
     bool sysv_abi() const { return symbols!=nullptr; }
     bool has_entry() const { return symbols ? symbols->has_entry : pe.entry_rva!=0; }
 
@@ -79,11 +80,12 @@ struct Image {
     mutable std::once_flag export_names_once;
     mutable std::vector<std::pair<std::uint32_t,std::uint32_t>> names_by_rva;
     std::span<const std::pair<std::uint32_t,std::uint32_t>> export_aliases(std::uint32_t rva) const;
-    std::string export_label(std::uint32_t rva) const;
+    std::string export_label(std::uint32_t rva,std::size_t limit=96) const;
+    std::string compact_callee(std::uint32_t rva,bool repeated=false) const;
     std::string data_operand(std::uint32_t rva) const;
-    std::string display_name(std::uint32_t rva) const {
+    std::string display_name(std::uint32_t rva,std::size_t limit=96) const {
         if (project) if (auto name=project->label(rva);!name.empty()) return std::string(name);
-        return export_label(rva);
+        return export_label(rva,limit);
     }
     bool vectorcall_entry(std::uint32_t rva) const;
     mutable std::once_flag exits_once;

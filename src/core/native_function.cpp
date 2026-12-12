@@ -601,7 +601,8 @@ bool can_lift(const FunctionOp &op) {
     }
 }
 
-std::string statement(const Image &image, std::uint32_t ip, const FunctionOp &op, bool compact = false) {
+std::string statement(const Image &image, std::uint32_t ip, const FunctionOp &op,
+                      bool compact = false,bool repeated_call = false) {
     const auto &ins = op.ins;
     const auto m = ins.mnemonic;
     const char *assign = compact ? "=" : " = ";
@@ -653,14 +654,14 @@ std::string statement(const Image &image, std::uint32_t ip, const FunctionOp &op
     if (ins.meta.category == ZYDIS_CATEGORY_COND_BR)
         return std::string("if (") + flags_test(m) + ") " + transfer(op, compact);
     if ((m==ZYDIS_MNEMONIC_CALL || (m==ZYDIS_MNEMONIC_JMP && !op.destination)) && op.direct) {
-        const auto name=image.display_name(*op.direct);
+        if (compact) return std::string(m==ZYDIS_MNEMONIC_CALL ? "call " : "jmp ")+
+                            image.compact_callee(*op.direct,repeated_call);
+        const auto name=image.display_name(*op.direct,256);
         if (!name.empty()) {
-            if (compact) return std::string(m==ZYDIS_MNEMONIC_CALL ? "call " : "jmp ")+name;
             return std::string(m==ZYDIS_MNEMONIC_CALL ? "call(" : "jump_to(")+name+");";
         }
         if (const auto symbol=import_thunk_name(image,*op.direct); !symbol.empty()) {
             const auto dest="+0x"+hex_rva(*op.direct);
-            if (compact) return std::string(m==ZYDIS_MNEMONIC_CALL ? "call " : "jmp ")+dest+" -> "+symbol;
             return std::string(m==ZYDIS_MNEMONIC_CALL ? "call(image" : "jump_to(image")+dest+"); /* "+symbol+" */";
         }
     }
@@ -964,13 +965,13 @@ const ZydisFormatter &explain_formatter(const ZydisDecodedInstruction &ins) {
 }
 
 std::string instruction_text(const ZydisFormatter &fmt, const Image &image, std::uint32_t ip, const FunctionOp &op,
-                             bool compact = false) {
+                             bool compact = false,bool repeated_call = false) {
     constexpr auto hints = ZYDIS_ATTRIB_HAS_BND | ZYDIS_ATTRIB_HAS_NOTRACK |
                            ZYDIS_ATTRIB_HAS_BRANCH_TAKEN | ZYDIS_ATTRIB_HAS_BRANCH_NOT_TAKEN;
     if (op.direct && op.ins.operand_count_visible == 1 && op.ins.raw.imm[0].is_relative && !(op.ins.attributes & hints)) {
         if (compact && (op.ins.mnemonic==ZYDIS_MNEMONIC_CALL || (op.ins.mnemonic==ZYDIS_MNEMONIC_JMP && !op.destination))) {
-            const auto name=image.display_name(*op.direct);
-            if (!name.empty()) return std::string(ZydisMnemonicGetString(op.ins.mnemonic))+" "+name;
+            return std::string(ZydisMnemonicGetString(op.ins.mnemonic))+" "+
+                   image.compact_callee(*op.direct,repeated_call);
         }
         auto text=std::string(ZydisMnemonicGetString(op.ins.mnemonic)) + " +0x" + hex_rva(*op.direct);
         if (op.ins.mnemonic==ZYDIS_MNEMONIC_CALL || op.ins.mnemonic==ZYDIS_MNEMONIC_JMP)
@@ -1261,8 +1262,17 @@ std::size_t update_run(std::span<const BodyRow> rows) {
 }
 
 void index_compact_rows(const FunctionCode &code, FunctionBody &body) {
+    // Compute repetition before pagination. A collision just prints the
+    // full name again. No dependence on the order of session queries.
+    std::array<std::uint32_t,64> targets{};
     for (std::size_t i = 0; i < body.rows.size();) {
         auto &row = body.rows[i];
+        if (row.op && row.op->ins.mnemonic==ZYDIS_MNEMONIC_CALL && row.op->direct) {
+            const auto target=*row.op->direct;
+            auto &seen=targets[(target>>3)%targets.size()];
+            row.repeated_call=target && seen==target;
+            seen=target;
+        }
         if (i + 1 < body.rows.size() && disposable_source(code, row, body.rows[i + 1]))
             row.compact_count = 2;
         else if (const int m = range_operand(row); m >= 0)
@@ -1616,7 +1626,7 @@ const std::string &render_row(const Image &image, const FunctionCode &code, Body
                 compound_operator(op.ins.mnemonic) + " " + value(image, row.rva + move.ins.length, op, op.ops[1]) + (compact ? "" : ";");
         } else if (row.kind == BodyRowKind::Assembly ||
                    (compact && row.kind == BodyRowKind::ShortAssembly && !row.op->names)) {
-            row.text = instruction_text(intel_decoder().formatter, image, row.rva, *row.op, compact);
+            row.text = instruction_text(intel_decoder().formatter, image, row.rva, *row.op, compact,row.repeated_call);
         } else {
             row.text = statement(image, row.rva, *row.op, compact);
         }
@@ -1702,7 +1712,7 @@ NativeAnswer body_page(const Image &image, const FunctionCode &code, FunctionBod
         if (i != first)
             line.text += '\n';
         if (row.indented)
-            line.text.append(2u*row.indented,' ');
+            line.text.append((mode==NativeMode::Explain ? 1u : 2u)*row.indented,' ');
         const auto &text = render_row(image, code, row, mode == NativeMode::Explain);
         if (mode == NativeMode::Decompile && row.kind == BodyRowKind::Assembly)
             line.text.append("asm { ").append(text).append(" }");

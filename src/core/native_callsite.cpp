@@ -249,7 +249,7 @@ std::string render_call_site(const Image &image,const FunctionCode &code,const B
         const auto &[at,op]=*begin;
         const bool omit=known!=code.known_calls.end() && (known->second.omit&bit(op.ops[0].reg.value));
         const bool brief=compact && !omit;
-        auto input=statement(image,at,op,brief);
+        auto input=statement(image,at,op,brief,false);
         if (!brief) input.pop_back();
         auto index=i;
         if (known!=code.known_calls.end()) {
@@ -290,7 +290,7 @@ std::string render_call_site(const Image &image,const FunctionCode &code,const B
     std::string text;
     if (known!=code.known_calls.end()) text=known->second.name+"("+joined+(compact ? ")" : ");");
     else {
-        text=statement(image,ip,*row.op,compact);
+        text=statement(image,ip,*row.op,compact,row.repeated_call);
         if (compact) text+=" ["+joined+"]";
         else {
             // A named import thunk has a trailing symbol comment.

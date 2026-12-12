@@ -709,10 +709,10 @@ struct Builder {
         require((!source.type || source.type==declaration.type) && (!die.type || die.type==declaration.type));
         return declaration;
     }
-    DebugTypes::Variable variable(const Die &die) {
+    DebugTypes::Variable variable(const Die &die,bool allow_unnamed=false) {
         const auto &source=origin(die);
         const auto name=unit.name(die.name.form ? die : source);
-        require(identifier(name));
+        require(identifier(name) || (allow_unnamed && !die.name.form && !source.name.form));
         const auto ref=die.type ? die.type : source.type;
         if (!ref && die.tag==Subprogram) return {"void",std::string(name)};
         const auto value=type(ref,0,die.tag==Parameter);
@@ -895,13 +895,14 @@ struct Builder {
             abstract_object=abstract.object;
         }
         std::array<U32,16> origins{};
+        unsigned unnamed=0;
         auto arguments=[&](const Die &owner) {
             unit.children(owner,[&](const Die &child) {
                 require(child.tag!=Variadic);
                 if (child.tag!=Parameter) return;
                 require(result.parameters.size()<origins.size());
                 origins[result.parameters.size()]=child.origin;
-                auto arg=variable(child);
+                auto arg=variable(child,&owner==&function);
                 // A hidden ABI slot is usable only as the explicitly named
                 // C++ object pointer. Require the concrete parameter DIE and
                 // its entry register, even if there is a class declaration.
@@ -918,11 +919,17 @@ struct Builder {
                     });
                     require(known!=records.end() && result.result.name!=known->name);
                 }
-                if (object || arg.type.ends_with('&')) {
+                if (object || arg.type.ends_with('&') || arg.name.empty()) {
                     const auto index=result.parameters.size();
                     const auto slots=argument_registers(sysv);
                     const auto live=Locations{unit,fn}.ranges(child);
                     require(index<slots.size() && !live.empty() && live[0].begin==fn.start && live[0].reg==slots[index]);
+                    if (arg.name.empty()) {
+                        // This is an ABI slot, not a recovered source name.
+                        require(!child.declaration && !arg.type.ends_with('&'));
+                        arg.name="arg"+std::to_string(index+1);
+                        unnamed|=1u<<index;
+                    }
                 }
                 for (const auto &previous:result.parameters) require(arg.name!=previous.name);
                 result.parameters.push_back(std::move(arg));
@@ -950,6 +957,29 @@ struct Builder {
                 };
                 validate(direct);
                 if (&direct!=&source) validate(source);
+            }
+        }
+        if (unnamed) {
+            // Include nested lexical scopes and the corresponding abstract
+            // instance. An unresolved name cannot disprove a collision.
+            const auto check_names=[&](const Die &owner) {
+                for (auto i=static_cast<U32>(&owner-unit.dies.data())+1;i<owner.after;++i) {
+                    require(++examined<=4096);
+                    const auto &local=unit.dies[i];
+                    if (local.tag!=Local && local.tag!=Parameter) continue;
+                    const auto &decl=origin(local);
+                    if (!local.name.form && !decl.name.form) continue;
+                    const auto name=unit.name(local.name.form ? local : decl);
+                    require(name.data());
+                    for (unsigned j=0;j<result.parameters.size();++j)
+                        if (unnamed&(1u<<j)) require(name!=result.parameters[j].name);
+                }
+            };
+            check_names(function);
+            if (function.origin) {
+                const auto &direct=unit.get(function.origin);
+                check_names(direct);
+                if (&direct!=&source) check_names(source);
             }
         }
         // Limit traversal to the prototype and one nested record pointer.

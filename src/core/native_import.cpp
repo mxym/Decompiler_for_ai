@@ -434,18 +434,18 @@ std::string Image::data_operand(std::uint32_t target) const {
     return (symbols ? "&sym:" : "&export:")+std::string(name);
 }
 
-std::string Image::export_label(std::uint32_t target) const {
+std::string Image::export_label(std::uint32_t target,std::size_t limit) const {
     std::string_view name;
     if (symbols) {
         if (at(target,true).empty()) return {};
         name=symbols->load(*this).label(target);
-        if (name.size()>96 || !std::all_of(name.begin(),name.end(),identifier_character)) return {};
+        if (name.size()>limit || !std::all_of(name.begin(),name.end(),identifier_character)) return {};
     } else {
         const auto aliases=export_aliases(target);
         if (aliases.size()!=1 || at(target,true).empty()) return {};
         name=identifier(at(aliases.front().second));
     }
-    if (name.empty() || name.size()>96 || export_rva(name)!=target) return {};
+    if (name.empty() || name.size()>limit || export_rva(name)!=target) return {};
     // Names such as "face", "entry" or "sub_1000" also parse as addresses.
     const bool reserved=name=="entry" || name=="-" || name=="L" || name.starts_with('@') || number(name) || name.starts_with("sub_") || name.starts_with("fn_") ||
                         (name.starts_with('L') && number(name.substr(1)));

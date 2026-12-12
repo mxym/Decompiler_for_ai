@@ -15,7 +15,7 @@ def u32(n):
     return struct.pack("<I", n)
 
 
-def metadata(va, indexed=False, issue=None, coverage=None):
+def metadata(va, indexed=False, issue=None, coverage=None, unnamed=None):
     # All abbreviation codes, forms and attributes below fit in one ULEB byte.
     # DWARF 4 uses inline strings and addresses. DWARF 5 exercises Clang's
     # indexed spellings plus GCC's implicit_const for the pointer size.
@@ -73,6 +73,12 @@ def metadata(va, indexed=False, issue=None, coverage=None):
         encoding = [] if issue == "enum_clang" else [0x3e, 11]
         code(14, 4, 0, 3, spelling, 0x0b, 11, *underlying, *encoding, 0x3c, 12)
         code(15, 0x16, 0, 0x49, 19)
+    if unnamed:
+        code(16, 5, 0, 0x49, 19, 2, 24)                 # unnamed, with location
+        code(17, 0x34, 0, 3, spelling)                   # local
+        code(18, 0x0b, 1)                                # lexical block
+        code(19, 0x10, 0, 0x49, 19)                      # reference
+        code(20, 5, 0, 0x49, 19)                         # no location
     abbrev.append(0)
 
     info = bytearray(4)
@@ -119,7 +125,7 @@ def metadata(va, indexed=False, issue=None, coverage=None):
         info += b"\x03" + name("Order") + b"\x18\x05"
         info += b"\x04" + name("line") + u32(unit if issue == "inline" else unit_ptr) + b"\x08\0"
     order_ptr = len(info)
-    info += b"\x05" + u32(order + (issue == "bad_ref"))
+    info += bytes([19 if unnamed == "reference" else 5]) + u32(order + (issue == "bad_ref"))
     extra_params = issue in ("inline", "double", "too_deep", "callback")
     if extra_params:
         char = len(info)
@@ -136,7 +142,27 @@ def metadata(va, indexed=False, issue=None, coverage=None):
     address = bytes([1 if issue == "addr_index" else 0]) if indexed else struct.pack("<Q", va)
     function = b"\x06" + name("add_tax") + u32(scalar) + address + u32(10 if issue == "range" else 9)
     function += bytes([3 if issue == "calling" else 1])
-    function += b"\x07" + name("order" if issue != "name" else "bad name") + u32(order_ptr)
+    if unnamed:
+        win = va > 0xffffffff
+        registers = (0x52, 0x51) if win else (0x55, 0x54)
+        if unnamed == "integer":
+            function += b"\x07" + name("order") + u32(order_ptr)
+        if unnamed == "stack":
+            for i in range(4 if win else 6):
+                function += b"\x07" + name(f"slot{i}") + u32(scalar)
+        if unnamed == "missing":
+            function += b"\x14" + u32(order_ptr)
+        elif unnamed == "empty":
+            function += b"\x07" + name("") + u32(order_ptr)
+        else:
+            function += b"\x10" + u32(scalar if unnamed == "integer" else order_ptr)
+            function += bytes([1, registers[unnamed in ("integer", "register")]])
+        if unnamed == "parameter":
+            function += b"\x07" + name("arg1") + u32(order_ptr)
+        if unnamed == "local":
+            function += b"\x12\x11" + name("arg1") + b"\0"
+    else:
+        function += b"\x07" + name("order" if issue != "name" else "bad name") + u32(order_ptr)
     if extra_params:
         function += b"\x07" + name("source") + u32(source) + b"\x07" + name("state") + u32(state)
     function += b"\x09\0" if issue == "variadic" else b"\0"
@@ -496,6 +522,13 @@ def check(exe, root):
         assert "order->line->tax +0x6 read16" in str(answer["lines"]), answer
     for kind in ("enum_missing", "enum_size", "enum_disagree", "enum_float", "enum_forward"):
         assert "DWARF" not in str(query(with_elf(metadata(va, issue=kind)))), kind
+    for make, address in ((with_elf, va), (with_pe, 0x140001020)):
+        answer = query(make(metadata(address, unnamed="pointer")))
+        assert "Order* arg1" in answer["scope"] and "arg1->line->tax" in str(answer["lines"]), answer
+        second = query(make(metadata(address, unnamed="integer")))
+        assert "Order* order, u16 arg2" in second["scope"], second
+        for kind in ("missing", "empty", "reference", "register", "stack", "parameter", "local"):
+            assert "DWARF" not in str(query(make(metadata(address, unnamed=kind)))), kind
     for legacy in (False, True):
         data = array_record(legacy=legacy)
         answer = query(data)

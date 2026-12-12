@@ -8,7 +8,7 @@ import subprocess
 import sys
 import tempfile
 
-from test_native_query import program
+from test_native_query import image as pe_image, program
 from test_native_elf import image as elf
 
 
@@ -114,7 +114,79 @@ def check(exe, root):
     assert "add_tax(9, 7);" in text(a) and "mov esi" in text(b) and "mov edi" in text(b), (a, b)
 
 
+def check_names(exe, root):
+    path = root/"sale.so"
+    data = elf()
+    for label, compact in (
+        ("_ZNK4Sale3taxEi", "Sale::tax"),
+        ("_ZN4Sale3taxE" + "i"*89, "Sale::tax"),
+        ("_ZN5TableIiE5totalEv", "Table<...>::total"),
+        ("_ZN4SaleB3newC1Ev", "Sale[abi:new]::Sale"),
+        ("_ZN4SaleB3newB2v2D2Ev", "Sale[abi:new][abi:v2]::~Sale"),
+        ("_ZdlPvy", "operator delete"),
+        ("_Z3fooi.isra.0", ""),
+        ("_Z3foo@@V1", ""),
+        ("_ZTV4Sale", ""),
+        ("_ZThn8_N4Sale3taxEi", ""),
+        ("_Z9999999999999999999bad", ""),
+    ):
+        name = label.encode()+b"\0"
+        data[0x660:0x660+len(name)] = name
+        for off in (0x430, 0x530):
+            struct.pack_into("<I", data, off, 0x60)
+        struct.pack_into("<Q", data, 0x700+5*64+32, 0x60+len(name))
+        path.write_bytes(data)
+        small, full, calls, again = run(exe, path, ["explain invoice", "decompile invoice",
+                                                  "calls invoice", "explain invoice"])
+        assert small == again and label in text(full) and label in text(calls), (small, full, calls)
+        if compact:
+            assert "call +0x1020 -> " + compact in text(small) and label not in text(small), small
+        else:
+            assert label in text(small), small
+    # Never reinterpret explicit project labels as mangled names.
+    override, = run(exe, path, ["explain invoice"], "1020 _ZNK4Sale3taxEi\n")
+    assert "call _ZNK4Sale3taxEi" in text(override), override
+
+    # Both occurrences of this import must retain the exact same address.
+    # An arbitrary page, even when requested first, uses the same spelling.
+    path = root/"total.dll"
+    data = pe_image()
+    data[0x200:0x20b] = bytes.fromhex("e8 3b000000 e8 36000000 c3")
+    data[0x240:0x246] = b"\xff\x25"+struct.pack("<i", 0x2080-0x1046)
+    struct.pack_into("<II", data, 0x98+120, 0x2020, 40)
+    struct.pack_into("<IIIII", data, 0x420, 0x2070, 0, 0, 0x2050, 0x2080)
+    data[0x450:0x45a] = b"rates.dll\0"
+    for pos in (0x470, 0x480):
+        struct.pack_into("<Q", data, pos, 0x2090)
+    symbol = b"_ZN4Sale3taxEi\0"
+    data[0x492:0x492+len(symbol)] = symbol
+    path.write_bytes(data)
+    second, both, full, raw = run(exe, path, ["explain entry 1 1", "explain entry",
+                                            "decompile entry", "function-asm entry"])
+    assert text(both).splitlines()[:2] == ["call +0x1040 -> rates.dll!Sale::tax",
+                                         "call +0x1040 -> Sale::tax"], both
+    assert text(second) == text(both).splitlines()[1] and second["lines"][0]["rva"] == 0x1005, second
+    assert all(text(r).count("rates.dll!_ZN4Sale3taxEi") == 2 for r in (full, raw)), (full, raw)
+    for symbol, name in (
+        ("?tax@Sale@cart@@QEBAHH@Z", "cart::Sale::tax"),
+        ("??0Sale@cart@@QEAA@XZ", "cart::Sale::Sale"),
+        ("??1Sale@cart@@QEAA@XZ", "cart::Sale::~Sale"),
+        ("??4Sale@cart@@QEAAAEAV01@AEBV01@@Z", "cart::Sale::operator="),
+        ("?total@cart@@YAHH@Z", "cart::total"),
+        ("?limit@Sale@@2HA", ""),          # data
+        ("?tax@Sale@0@@QEBAHH@Z", ""),     # scope back-reference
+        ("?tax@?$Sale@I@@QEBAHH@Z", ""),   # template
+        ("?tax@Sale@@QEBAHH", ""),         # incomplete
+    ):
+        data[0x492:0x492+len(symbol)+1] = symbol.encode()+bytes(1)
+        path.write_bytes(data)
+        small, full = run(exe, path, ["explain entry", "decompile entry"])
+        assert "rates.dll!" + (name or symbol) + "\n" in text(small), small
+        assert text(full).count("rates.dll!" + symbol) == 2, full
+
+
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as tmp:
         check(Path(sys.argv[1]).resolve(), Path(tmp))
+        check_names(Path(sys.argv[1]).resolve(), Path(tmp))
     print("[PASS] native call setup and typed arguments")

@@ -1641,7 +1641,7 @@ NativeAnswer FlowSession::calls(FlowRange range,unsigned limit,unsigned skip) {
         const auto &op=ops[group.index];
         std::string text;
         if (op.target!=missing) {
-            text=state->image.display_name(op.target);
+            text=state->image.display_name(op.target,256);
             if (text.empty()) text="+0x"+hex_rva(op.target);
             if (const auto name=import_thunk_name(state->image,op.target);!name.empty()) text+=" -> "+name;
             if (group.sites>1) text+=" x"+std::to_string(group.sites);

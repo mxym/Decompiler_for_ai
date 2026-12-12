@@ -17,6 +17,7 @@ if(WIN32)
 endif()
 
 add_library(dfa_vendors STATIC
+    third_party/abseil/demangle.cc
     third_party/zydis/Zydis.c
     third_party/miniz/miniz.c
     third_party/miniz/miniz_tdef.c
@@ -25,7 +26,7 @@ add_library(dfa_vendors STATIC
     src/core/zip_crc.cpp)
 set_source_files_properties(third_party/miniz/miniz.c PROPERTIES COMPILE_DEFINITIONS USE_EXTERNAL_MZCRC)
 target_compile_definitions(dfa_vendors PUBLIC ZYDIS_STATIC_BUILD=1 ZYAN_STATIC_BUILD=1)
-target_include_directories(dfa_vendors SYSTEM PUBLIC third_party/zydis third_party/miniz)
+target_include_directories(dfa_vendors SYSTEM PUBLIC third_party/zydis third_party/miniz third_party/abseil)
 
 set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS src/core/analysis.cl)
 file(READ "${CMAKE_CURRENT_SOURCE_DIR}/src/core/analysis.cl" DFA_CL_SOURCE)
@@ -40,6 +41,7 @@ add_library(dfa_core STATIC
     src/core/native_cache.cpp
     src/core/native_call.cpp
     src/core/native_callsite.cpp
+    src/core/native_cppname.cpp
     src/core/native_frame.cpp
     src/core/native_decompile.cpp
     src/core/native_debug.cpp

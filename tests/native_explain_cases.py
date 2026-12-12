@@ -666,13 +666,13 @@ def check_explain_cases(exe, directory, program):
     assert "r15, r14, r13, r12" in full["stack"] and "r12, r13, r14, r15" in full["stack"]
     assert "if (ecx != 0 && mem32[rdx] != 0) mem32[rcx] = eax;" in full["and"]
     assert "if (ecx && edx && mem32[rdx]) [rcx]=eax" in auto["three"]
-    assert "if (ecx) {\n  [rcx]=eax\n  [rcx+4]=edx\n}" in auto["block"]
+    assert "if (ecx) {\n [rcx]=eax\n [rcx+4]=edx\n}" in auto["block"]
     assert f"if (ecx) [image+0x{addr['guard_rip'] + 30:x}]=eax" in auto["guard_rip"]
     target = addr["long_chain"] + 30
     assert f"!ebx) goto L{target:x}\nif (esi && edi) [rcx]=eax\nL{target:x}:" in auto["long_chain"]
     assert "flags = cmp32(ecx, edx);\nif (SF) goto L" in full["cmp_sign"]
     assert "flags = test32(ecx, ecx);\nif (!PF) goto L" in full["parity"]
-    assert "if (ecx) {\n  rol ecx, 1\n}" in auto["guard_asm"]
+    assert "if (ecx) {\n rol ecx, 1\n}" in auto["guard_asm"]
     target = addr["or"] + 13
     assert f"if (!ecx || !edx) goto L{target:x}\nret\nL{target:x}:" in auto["or"]
     assert " && " not in auto["cmp_entry"] and f"L{addr['cmp_entry'] + 10:x}:" in auto["cmp_entry"]

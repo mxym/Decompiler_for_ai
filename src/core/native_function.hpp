@@ -125,6 +125,7 @@ struct BodyRow {
     bool compact = false;
     std::uint8_t indented = 0;
     RegionForm region = RegionForm::None;
+    bool repeated_call = false;
     std::uint32_t first_case = 0;
     const FunctionOp *op;
     std::string text;
