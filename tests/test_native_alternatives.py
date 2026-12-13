@@ -248,6 +248,54 @@ def check_float_pairs(exe, root):
     assert all("ucomiss" in body for body in kept), kept
 
 
+def check_bit_conditions(exe, root):
+    from test_native_callsite import run, text
+
+    path = root/"bits.dll"
+    guard = "73 02 89 02 c3"
+    samples = ("66 0f a3 c8 "+guard, "83 e1 07 0f a3 c8 "+guard,
+               "48 0f a3 c8 72 02 89 02 c3",  # inverse guard
+               "66 0f ba e0 21 "+guard, "48 0f ba e0 ff "+guard,
+               "39 f7 0f a3 c8 73 02 89 02 0f 94 c0 c3",  # SETZ sees the earlier CMP
+               "0f a3 08 "+guard,  # a memory bit string can cross a word boundary
+               "0f a3 c8 76 02 89 02 c3",  # JBE also consumes ZF
+               "0f a3 c8 73 02 89 02 11 d0 c3",  # ADC still consumes CF
+               "0f a3 c8 73 02 89 02 9f c3",  # LAHF observes additional flags
+               "45 85 c0 74 03 0f a3 c8 "+guard)  # another entry at JNB
+    image, ips = program(list(map(bytes.fromhex, samples)))
+    path.write_bytes(image)
+    replies = run(exe, path, [f"decompile {ip:x} 30" for ip in ips])
+    narrow, ordinary, inverse, low, high, preserved, *raw = map(text, replies)
+    assert "((u16(ax) >> (cx & 15)) & 1) != 0" in narrow, narrow
+    assert "((u32(eax) >> (ecx & 31)) & 1) != 0" in ordinary and "ecx &= 7" in ordinary, ordinary
+    assert "((u64(rax) >> (rcx & 63)) & 1) == 0" in inverse, inverse
+    assert "(ax & 2) != 0" in low and "(rax & 0x8000000000000000) != 0" in high, (low, high)
+    assert "cmp32(edi, esi)" in preserved and "setz" in preserved, preserved
+    assert all("bt " in body for body in raw), raw
+    brief, evidence = run(exe, path, [f"explain {ips[3]:x} 30", "function-asm 1000 30"])
+    assert "if (ax & 2)" in text(brief) and "bt ax, cx" in text(evidence), (brief, evidence)
+
+
+def check_float_back_edges(exe, root):
+    from test_native_callsite import run, text
+
+    path = root/"scan.dll"
+    # Jump back for unequal or unordered inputs, or skip the back edge
+    # for unordered inputs and repeat only for equality.
+    first = "89 02 89 0a 0f 2e 01 7a f7 75 f5 "
+    second = "89 02 89 0a 66 0f 2e 01 7a 02 74 f4 "
+    samples = (first+"c3", second+"c3", first+"11 d0 c3", second+"11 d0 c3",
+               "45 85 c0 74 09 "+first+"c3")  # another entry at JNE
+    image, ips = program(list(map(bytes.fromhex, samples)))
+    path.write_bytes(image)
+    for mode in ("decompile", "explain"):
+        replies = run(exe, path, [f"{mode} {ip:x} 30" for ip in ips])
+        either, bypass, *raw = map(text, replies)
+        assert "} while (xmm0.f32 != f32[rcx])" in either and either.count("[rcx]")==1, either
+        assert "} while (xmm0.f64 == f64[rcx])" in bypass and bypass.count("[rcx]")==1, bypass
+        assert all("ucomis" in body and body.count("[rcx]")==1 for body in raw), raw
+
+
 def check_compact_label(exe, root):
     from test_native_callsite import run, text
 
@@ -373,7 +421,17 @@ def check_conditional_entry(exe, root):
     assert two.startswith("while (true) {\n if (!r8d) break\n if (!edx) break\n"), two
     assert "goto" not in two and two.count("[rcx]=")==2, two
     assert direct.startswith("if (!edx) goto ") and "while (" in direct, direct
-    assert all("while (" not in s for s in extra[:3]), extra
+    # An entry at the test is valid. An entry at the update must
+    # still bypass the test and keep its separate destination.
+    bypass, update, store = extra[:3]
+    a,b,c=sites[3:6]
+    assert bypass == (f"if (!r8d) goto L{a+9:x}\nif (edx) goto L{a+13:x}\n"
+                      f"L{a+9:x}: goto L{a+18:x}\nL{a+13:x}: while (mem32[rdx] != 3) {{\n"
+                      f" edx=[rdx]\n}}\nL{a+18:x}: ret"), bypass
+    assert "while (" not in update and f"L{b+11:x}: edx=[rdx]" in update, update
+    assert store == ("if (r8d) {\n [rcx]=eax\n"
+                     f" if (!edx) goto L{c+20:x}\n}}\nwhile (mem32[rdx] != 3) {{\n"
+                     f" edx=[rdx]\n}}\nL{c+20:x}: ret"), store
     assert extra[3].startswith("if (r8d && !edx) goto ") and "while (" in extra[3], extra
     full, first, second, ins, again = map(text,replies[len(rows):])
     assert "goto L100c" in full and "goto L1006" in full and walk==again, full
@@ -632,8 +690,54 @@ def check_joined_paths(exe, root):
     assert text(branch).count("[rcx+4]=ebx")==1 and "if (edx) goto L1000" in text(branch)
 
 
+def check_shared_update(exe, root):
+    from test_native_callsite import run, text
+
+    # Initial entry jumps past both the alternate arm and the common
+    # update. Each store is a distinct event, including both exits.
+    code = bytes.fromhex(
+        "c7 01 65000000 e9 2c000000 "
+        "c7 01 66000000 41 81 f8 2e010000 0f 84 3f000000 "
+        "c7 01 67000000 41 81 f8 2f010000 0f 84 33000000 "
+        "c7 01 68000000 "
+        "c7 01 69000000 41 81 f8 31010000 0f 84 c1ffffff "
+        "c7 01 6a000000 41 81 f8 32010000 0f 85 c1ffffff "
+        "c7 01 6b000000 c3 c7 01 6c000000 c3")
+    path = root/"updates.dll"
+    path.write_bytes(program([code])[0])
+    queries = ["function-asm 1000 64","decompile 1000 64","explain 1000 64"]
+    raw, full, compact, again, expanded = run(exe, path, queries+queries[:2])
+    assert raw == again and full == expanded
+    expected = """mem32[rcx]=101
+while (true) {
+ mem32[rcx]=105
+ if (r8d != 305) {
+  mem32[rcx]=106
+  if (r8d == 306) break
+ } else {
+  mem32[rcx]=102
+  if (r8d == 302) break
+ }
+ mem32[rcx]=103
+ if (r8d == 303) {
+  mem32[rcx]=108
+  ret
+ }
+ mem32[rcx]=104
+}
+mem32[rcx]=107
+ret"""
+    assert text(compact) == expected, text(compact)
+    pages = run(exe, path, ["explain 1000 1"] + ["next"]*(len(expected.splitlines())-1))
+    assert "\n".join(map(text, pages)) == expected
+    stores = {text(q).strip(): q["lines"][0]["rva"] for q in pages if "mem32" in text(q)}
+    for value in range(101,109):
+        assert stores[f"mem32[rcx]={value}"] == 0x1000+code.index(bytes((0xc7,1,value)))
+
+
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as folder:
+        check_shared_update(Path(sys.argv[1]).resolve(), Path(folder))
         check_joined_paths(Path(sys.argv[1]).resolve(), Path(folder))
         check(Path(sys.argv[1]).resolve(), Path(folder))
         check_regions(Path(sys.argv[1]).resolve(), Path(folder))
@@ -645,6 +749,8 @@ if __name__ == "__main__":
         check_status_reads(Path(sys.argv[1]).resolve(), Path(folder))
         check_flag_paths(Path(sys.argv[1]).resolve(), Path(folder))
         check_float_pairs(Path(sys.argv[1]).resolve(), Path(folder))
+        check_float_back_edges(Path(sys.argv[1]).resolve(), Path(folder))
+        check_bit_conditions(Path(sys.argv[1]).resolve(), Path(folder))
         check_compact_label(Path(sys.argv[1]).resolve(), Path(folder))
         check_rotated_loops(Path(sys.argv[1]).resolve(), Path(folder))
         check_conditional_entry(Path(sys.argv[1]).resolve(), Path(folder))

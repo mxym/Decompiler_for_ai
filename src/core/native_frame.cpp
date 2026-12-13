@@ -446,7 +446,12 @@ std::vector<U32> frame_rows(const Image &image,const FunctionCode &code,Callees 
                 }
             }
             if (hide) {
-                if (op.folded || op.loop_head || op.loop_latch || marked(image,ip) ||
+                // A function signature names the entry even when its
+                // first instruction is a save. Keep instruction comments,
+                // stand-alone labels and all secondary entries anchored.
+                const bool signature=it==code.ops.begin() && !op.incoming && image.project &&
+                    image.project->return_width(ip) && image.project->comment(ip).empty();
+                if (op.folded || op.loop_head || op.loop_latch || (!signature && marked(image,ip)) ||
                     (ins.attributes&(ZYDIS_ATTRIB_HAS_LOCK | ZYDIS_ATTRIB_HAS_BND))) return {};
                 hidden.push_back(ip);
             }
@@ -581,8 +586,10 @@ void copy_rows(const Image &image,const FunctionCode &code,const FunctionBody &b
 // A jump into a partly restored frame is not an ordinary early return.
 bool plain_leaf(const Image &image,const FunctionCode &code,const FunctionBody &body) {
     if (!code.has_targets || std::none_of(body.rows.begin(),body.rows.end(),[](const BodyRow &row) {
-        return (row.kind==BodyRowKind::ReturnValue || row.kind==BodyRowKind::Statement) &&
-               row.op->ins.mnemonic==ZYDIS_MNEMONIC_RET && row.op->incoming;
+        // A return can include the assignment at its landing address.
+        return (row.kind==BodyRowKind::ReturnValue ||
+                (row.kind==BodyRowKind::Statement && row.op->ins.mnemonic==ZYDIS_MNEMONIC_RET)) &&
+               row.op->incoming;
     })) return false;
     for (const auto &[ip,op]:code.ops) {
         if (op.ins.mnemonic==ZYDIS_MNEMONIC_RET && op.ins.meta.branch_type==ZYDIS_BRANCH_TYPE_NEAR &&

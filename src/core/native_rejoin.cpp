@@ -22,7 +22,7 @@ struct Block {
     std::vector<Line> lines;
     Index label=none,prev=none,next=none;
     unsigned incoming=0;
-    bool pinned=false,removed=false;
+    bool pinned=false,removed=false,external=false;
 };
 struct Edge {
     Index to=none;
@@ -56,11 +56,11 @@ class Joins {
         l.id=add(std::move(r));
         return l;
     }
-    void indent(Line &l) {
+    void indent(Line &l,unsigned amount=1) {
         auto r=at(l);
-        ++r.indented;
+        l.depth+=amount;
+        r.indented=static_cast<std::uint8_t>(l.depth);
         l.id=add(std::move(r));
-        ++l.depth;
     }
     static bool label(const Row &r) {
         return r.kind==Kind::Text && r.text.starts_with('L') && r.text.ends_with(':');
@@ -101,6 +101,7 @@ class Joins {
                     auto &b=blocks.back();
                     b.label=id;
                     b.incoming=it->second.incoming;
+                    b.external=it->second.non_branch_entry;
                     if (!labels.emplace(r.rva,blocks.size()-1).second) return false;
                     continue;
                 }
@@ -115,6 +116,7 @@ class Joins {
         const auto &r=at(b.lines.back());
         if (!r.op || r.conditional()) return false;
         return r.compact_exit() || r.op->no_return || r.op->ins.meta.category==ZYDIS_CATEGORY_UNCOND_BR ||
+               (r.kind==Kind::Text && r.text.starts_with("goto L")) ||
                terminal_instruction(r.op->ins,image.pe.subsystem);
     }
     Index target(const Line &l) const {
@@ -421,8 +423,7 @@ class Joins {
                     line=condition(line,to==leave ? Form::BreakIf : Form::ContinueIf);
                 }
             }
-            indent(line);
-            if (nested) indent(line);
+            indent(line,1u+nested);
             output.push_back(line);
         };
         auto update=[&](bool nested) {
@@ -456,12 +457,711 @@ class Joins {
         return true;
     }
 
+    // Split the remaining layout at exposed decisions, including implicit
+    // fall-through edges. An edge with no transfer row is mandatory in the
+    // final order. No new jumps to inferred addresses are manufactured.
+    struct Link {
+        Index to=none,via=none;
+    };
+    struct Node {
+        std::vector<Line> lines;
+        Link next,taken;
+        Index label=none;
+        unsigned entries=0,unclaimed=0;
+        bool interior=false,removed=false,keep=false;
+        bool plain() const { return taken.to==none; }
+        bool unique() const { return entries==1 && !interior && !removed; }
+    };
+    std::vector<Node> nodes;
+    static constexpr unsigned max_depth=5;
+    static constexpr Index max_arm=240;
+
+    // Earlier structured guards may still be counted on a physical
+    // destination. Recount only at the end of layout, never in code.ops.
+    // A direct call into the body, unlike a structured test, is an entry.
+    void entries() {
+        for (auto &b:blocks) b.incoming=b.external;
+        auto account=[&](const FunctionOp &op,unsigned count) {
+            if (!op.destination || !op.direct) return;
+            const auto it=labels.find(*op.direct);
+            if (it!=labels.end()) blocks[it->second].incoming+=count;
+        };
+        for (const auto &b:blocks) {
+            if (b.removed) continue;
+            for (auto l:b.lines) {
+                const auto &r=at(l);
+                const auto &edge=r.has_action() ? row(r.inline_action-1) : r;
+                if (!edge.op || !edge.op->destination || edge.compact_exit() ||
+                    edge.region!=Form::None || edge.op->guard || edge.op->loop_latch) continue;
+                const auto kind=edge.op->ins.meta.category;
+                if (kind==ZYDIS_CATEGORY_COND_BR || kind==ZYDIS_CATEGORY_UNCOND_BR)
+                    account(*edge.op,edge.op->branch_edges());
+            }
+        }
+    }
+
+    // An if arm ending immediately before a common continuation can
+    // reach that continuation just by closing its braces. Walk complete
+    // scopes backwards, treating each else as a separate arm. A loop
+    // close never implies fall-through, even when its indentation fits.
+    bool finish(Block &b,Index lo,Index end,unsigned level,Index dest,Index &fuel) {
+        auto &lines=b.lines;
+        auto &join=blocks[dest];
+        if (level>max_depth || lo>=end || !join.incoming) return false;
+        for (auto j=end;j>lo && fuel;) {
+            const auto l=lines[--j];
+            --fuel;
+            if (l.depth!=level) continue;
+            const auto &r=at(l);
+            if (r.kind==Kind::Text && r.text=="}" && j+1==end) {
+                // Find the opener before visiting either arm. Closing a
+                // while with a break has different semantics from an if.
+                auto i=j;
+                Index pivot=none;
+                while (i>lo && fuel) {
+                    --fuel;
+                    const auto &prev=lines[--i];
+                    if (prev.depth>level) continue;
+                    if (prev.depth!=level || at(prev).region==Form::ElseIf) break;
+                    if (at(prev).text=="} else {") { pivot=i; continue; }
+                    const auto &test=at(prev);
+                    if (opens(test) && test.conditional() &&
+                        test.region!=Form::While && test.region!=Form::WhileTaken) {
+                        if (pivot!=none && finish(b,pivot+1,j,level+1,dest,fuel)) return true;
+                        if (finish(b,i+1,pivot==none ? j : pivot,level+1,dest,fuel)) return true;
+                    }
+                    break;
+                }
+            }
+            if (target(l)!=dest) continue;
+            const auto edges=r.op->branch_edges();
+            if (join.incoming<edges) continue;
+            if (!r.conditional()) {
+                if (!level || j+1!=end || j==lo) continue;
+                lines.erase(lines.begin()+j);
+            } else {
+                if (j+1==end || end-j>112 || level>=max_depth) continue;
+                auto tail=std::span(lines).subspan(j+1,end-j-1);
+                if (tail.size()==1 && at(tail.front()).conditional()) continue;
+                if (std::any_of(tail.begin(),tail.end(),[](Line x){return x.depth>=max_depth;})) continue;
+                lines[j]=condition(l,Form::If);
+                for (auto &inner:tail) indent(inner);
+                lines.insert(lines.begin()+end,literal(row(join.label).rva,level,"}"));
+            }
+            join.incoming-=edges;
+            return true;
+        }
+        return false;
+    }
+    void endings(Index size) {
+        Index fuel=size*12;
+        for (auto i=blocks.size();i-- && fuel;) {
+            auto &b=blocks[i];
+            if (b.removed || b.pinned) continue;
+            for (unsigned pass=0;pass<8 && fuel;++pass) {
+                const auto edge=exit(b);
+                if (edge.to==none || edge.to==i || !blocks[edge.to].incoming ||
+                    !finish(b,0,b.lines.size()-edge.jump,0,edge.to,fuel)) break;
+                changed=true;
+            }
+        }
+    }
+
+    // Move a whole one-entry interval, including local labels, under
+    // its sole test. Secondary exits remain explicit. The first block
+    // has no implicit predecessor and the last one cannot fall through.
+    // A label inside must have every incoming edge in this interval.
+    bool island(Index id,Index &fuel) {
+        auto &b=blocks[id];
+        if (b.removed) return false;
+        for (Index k=0;k<b.lines.size() && fuel;++k) {
+            --fuel;
+            const auto test=b.lines[k];
+            const auto first=target(test);
+            if (first==none || first==id || test.depth>=max_depth) continue;
+            const auto &r=at(test);
+            const bool branch=r.conditional();
+            const auto &side=blocks[first];
+            if (!detached(side,r.op->branch_edges()) || (!branch && !test.depth) ||
+                (!test.depth && stops(side))) continue;
+            const auto depth=test.depth+unsigned(branch);
+            std::vector<Index> pieces;
+            std::vector<Index> internal;
+            Index take=0,total=0;
+            for (auto j=first;j!=none && j!=id && pieces.size()<16;j=blocks[j].next) {
+                const auto &part=blocks[j];
+                if (part.pinned || part.lines.size()+1>=fuel || part.lines.size()+total>128) break;
+                fuel-=part.lines.size()+1;
+                if (std::any_of(part.lines.begin(),part.lines.end(),
+                                [&](Line l){return l.depth+depth>max_depth;})) break;
+                total+=part.lines.size()+1;
+                pieces.push_back(j);
+                internal.push_back(j==first ? r.op->branch_edges() : 0);
+                if (!stops(part) || part.lines.empty()) continue;
+                // A single terminal path is sufficient. For a longer
+                // interval wait until every local back edge is known.
+                auto incoming=internal;
+                for (auto owner:pieces) {
+                    for (auto l:blocks[owner].lines) {
+                        const auto to=target(l);
+                        if (to==none) continue;
+                        const auto pos=std::lower_bound(pieces.begin(),pieces.end(),to);
+                        if (pos!=pieces.end() && *pos==to) incoming[pos-pieces.begin()]+=at(l).op->branch_edges();
+                    }
+                }
+                bool exact=true;
+                for (Index n=0;n<pieces.size();++n)
+                    if (incoming[n]!=blocks[pieces[n]].incoming) exact=false;
+                if (exact) { take=j; break; }
+            }
+            if (!take) continue;
+            const auto &end=blocks[take].lines.back();
+            const auto ip=at(end).rva;
+            // The normal reducer handles adjacent top-level diamonds.
+            if (!test.depth && pieces.size()==1) continue;
+            if (branch && pieces.size()==1 && side.lines.size()==1 && target(end)!=none) continue;
+            std::vector<Line> arm;
+            arm.reserve(total+2);
+            if (branch) arm.push_back(condition(test,Form::Taken));
+            for (auto j:pieces) {
+                if (j!=first && blocks[j].incoming) arm.push_back({blocks[j].label,depth});
+                for (auto l:blocks[j].lines) {
+                    indent(l,depth);
+                    arm.push_back(l);
+                }
+                unlink(j);
+            }
+            b.pinned|=pieces.size()>1;
+            if (branch) arm.push_back(literal(ip,test.depth,"}"));
+            b.lines.erase(b.lines.begin()+k);
+            b.lines.insert(b.lines.begin()+k,arm.begin(),arm.end());
+            return true;
+        }
+        return false;
+    }
+
+    bool graph() {
+        std::vector<Index> first(blocks.size(),none);
+        nodes.reserve(blocks.size()*2);
+        for (Index i=0;i<blocks.size();++i) {
+            const auto &b=blocks[i];
+            if (b.removed) continue;
+            first[i]=nodes.size();
+            auto &root=nodes.emplace_back();
+            root.label=b.label;
+            root.unclaimed=b.incoming;
+            root.interior=b.pinned;
+            Index start=0;
+            for (Index j=0;j<b.lines.size();++j) {
+                const auto &line=b.lines[j];
+                if (line.depth || b.pinned) continue;
+                const auto to=target(line);
+                if (to==none || !at(line).conditional()) continue;
+                auto &n=nodes.back();
+                n.lines.assign(b.lines.begin()+start,b.lines.begin()+j);
+                n.taken={to,line.id};
+                n.next={nodes.size(),none};
+                nodes.emplace_back();
+                start=j+1;
+            }
+            auto &tail=nodes.back();
+            const auto out=exit(b);
+            tail.lines.assign(b.lines.begin()+start,b.lines.end()-out.jump);
+            if (out.jump) tail.next={out.to,b.lines.back().id};
+            else if (out.to!=none) tail.next={nodes.size(),none};
+            else if (!stops(b)) return false;
+        }
+        // Leading entry, calls, jumps in opaque nested statements and
+        // references not represented by a graph arc all keep their owner.
+        ++nodes.front().entries;
+        for (auto &n:nodes) {
+            for (auto *edge:{&n.next,&n.taken}) {
+                if (edge->to==none) continue;
+                if (edge->via!=none) {
+                    edge->to=first[edge->to];
+                    if (edge->to==none) return false;
+                    auto &left=nodes[edge->to].unclaimed;
+                    const auto count=row(edge->via).op->branch_edges();
+                    if (left<count) return false;
+                    left-=count;
+                }
+                ++nodes[edge->to].entries;
+            }
+        }
+        for (auto &n:nodes) if (n.unclaimed) {
+            n.keep=true;
+            ++n.entries;
+        }
+        return true;
+    }
+
+    static bool room(const Node &n) {
+        return n.lines.size()<=max_arm &&
+               std::none_of(n.lines.begin(),n.lines.end(),[](Line l){return l.depth>=max_depth;});
+    }
+    static void append(Node &dst,Node &src,bool nested) {
+        for (auto line:src.lines) {
+            line.depth+=nested;
+            dst.lines.push_back(line);
+        }
+        src.removed=true;
+    }
+    std::uint32_t anchor(const Node &n) const {
+        if (n.next.via!=none) return row(n.next.via).rva;
+        if (n.next.to!=none && nodes[n.next.to].label!=none) return row(nodes[n.next.to].label).rva;
+        return at(n.lines.back()).rva;
+    }
+    bool sequence(Index id) {
+        auto &n=nodes[id];
+        if (n.next.to==none || n.next.to==id) return false;
+        auto &tail=nodes[n.next.to];
+        if (!tail.unique() || tail.lines.size()>512) return false;
+        if (!n.plain() && (!tail.plain() || !tail.lines.empty() || tail.next.to==none)) return false;
+        append(n,tail,false);
+        n.next=tail.next;
+        if (n.plain()) n.taken=tail.taken;
+        return true;
+    }
+
+    // For a diamond, consume only the private arms. Either edge into
+    // the common continuation can be a fall-through. Prefer that edge
+    // so the original mandatory fall-through chain remains contiguous.
+    bool diamond(Index id) {
+        auto &n=nodes[id];
+        if (n.plain() || n.next.to==none || n.next.to==n.taken.to ||
+            n.next.to==id || n.taken.to==id) return false;
+        auto &a=nodes[n.taken.to],&b=nodes[n.next.to];
+        const bool left=a.unique() && a.plain() && room(a);
+        const bool right=b.unique() && b.plain() && room(b);
+        if (!left && !right) return false;
+        const auto test=Line{n.taken.via,0};
+        const bool two=left && right && !a.lines.empty() && !b.lines.empty() &&
+                       a.next.to==b.next.to && a.next.to!=none;
+        if (two) {
+            n.lines.push_back(condition(test,Form::If));
+            append(n,b,true);
+            n.lines.push_back(literal(anchor(b),0,"} else {"));
+            append(n,a,true);
+            n.lines.push_back(literal(anchor(a),0,"}"));
+            n.next=b.next.via==none ? b.next : a.next;
+            --nodes[n.next.to].entries;
+        } else {
+            const bool x=left && !a.lines.empty() && (a.next.to==n.next.to ||
+                         (a.next.to==none && a.lines.size()<=24));
+            const bool y=right && !b.lines.empty() && (b.next.to==n.taken.to ||
+                         (b.next.to==none && b.lines.size()<=24));
+            if (!x && !y) return false;
+            const bool take=x && (!y || a.lines.size()<=b.lines.size());
+            auto &side=take ? a : b;
+            const auto other=take ? n.next : n.taken;
+            // When the fall arm returns, the taken path has to follow
+            // the closing brace. A conditional cannot stand in for JMP.
+            n.lines.push_back(condition(test,take ? Form::Taken : Form::If));
+            append(n,side,true);
+            n.lines.push_back(literal(anchor(side),0,"}"));
+            if (side.next.to!=none) --nodes[other.to].entries;
+            if (!take) n.next=side.next.to==none ? other : side.next;
+            else if (side.next.to!=none && side.next.via==none) n.next=side.next;
+        }
+        n.taken={};
+        return true;
+    }
+    // The header may be preceded by an entry jump from a distant block.
+    // Consume a back edge only after all other entries into its body have
+    // disappeared. The header itself may still be shared by other paths.
+    bool cycle(Index id) {
+        auto &n=nodes[id];
+        if (n.label==none || n.plain() || n.interior || n.next.to==none || n.next.to==n.taken.to || !room(n)) return false;
+        const auto test=Line{n.taken.via,0};
+        const auto ip=at(test).rva;
+        const bool self=n.taken.to==id || n.next.to==id;
+        auto repeats=[&](Index dest) {
+            const auto &side=nodes[dest];
+            return side.unique() && side.plain() && side.next.to==id && room(side);
+        };
+        const bool take=self ? n.taken.to==id : repeats(n.taken.to);
+        if (!self && !take && !repeats(n.next.to)) return false;
+        if (self && n.lines.empty()) return false;
+        auto &side=nodes[take ? n.taken.to : n.next.to];
+        if (!self && side.lines.empty()) return false;
+        const auto start=row(n.label).rva;
+        if (self && take) {
+            for (auto &l:n.lines) ++l.depth;
+            n.lines.insert(n.lines.begin(),literal(start,0,"do {"));
+            n.lines.push_back(condition(test,Form::Latch));
+        } else {
+            if (n.lines.empty()) {
+                n.lines.push_back(condition(test,take ? Form::WhileTaken : Form::While));
+            } else {
+                for (auto &l:n.lines) ++l.depth;
+                n.lines.insert(n.lines.begin(),literal(start,0,"while (true) {"));
+                n.lines.push_back(condition({test.id,1},take ? Form::BreakUnless : Form::BreakIf));
+            }
+            if (!self) append(n,side,true);
+            n.lines.push_back(literal(self ? ip : anchor(side),0,"}"));
+        }
+        if (!take) n.next=n.taken;
+        n.taken={};
+        --n.entries;
+        return true;
+    }
+
+    Line bridge(Index via,unsigned depth) {
+        const auto &r=row(via);
+        // A conditional whose other arm now exits has become the
+        // unconditional transfer at the end of the surviving path.
+        if (r.conditional()) {
+            const auto *source=r.op;
+            auto line=literal(r.rva,depth,"goto L"+hex_rva(*source->direct));
+            body.compact_at(line.id).op=source;
+            return line;
+        }
+        return {via,depth};
+    }
+
+    // Bring a private out-of-line arm back to its test even if it ends
+    // at another shared continuation. Its outgoing jump remains visible.
+    bool attach(Index id) {
+        auto &n=nodes[id];
+        if (n.plain() || n.taken.to==id || n.next.to==id) return false;
+        auto &a=nodes[n.taken.to];
+        if (!a.unique() || !a.plain() || !room(a) || a.lines.empty() ||
+            a.next.via==none || a.next.to==id || a.next.to==n.next.to ||
+            nodes[a.next.to].entries<2 || a.lines.size()>64) return false;
+        n.lines.push_back(condition({n.taken.via,0},Form::Taken));
+        append(n,a,true);
+        n.lines.push_back(bridge(a.next.via,1));
+        n.lines.push_back(literal(anchor(a),0,"}"));
+        nodes[a.next.to].keep=true;
+        n.taken={};
+        return true;
+    }
+
+    // An irreducible or shared side exit can stay explicit. Keep its
+    // destination anchored, then resume reducing the fall-through arm.
+    bool side_exit(Index id) {
+        auto &n=nodes[id];
+        if (n.plain() || n.next.to==none || n.next.to==id || n.taken.to==id ||
+            n.taken.to==n.next.to) return false;
+        auto &a=nodes[n.taken.to],&b=nodes[n.next.to];
+        if (a.entries<2 || (!n.unique() && (!b.unique() || b.lines.size()>512))) return false;
+        n.lines.push_back({n.taken.via,0});
+        a.keep=true;
+        n.taken={};
+        // Both successors may be shared. Keeping the branch in its
+        // original position can still expose a diamond in our parent.
+        sequence(id);
+        return true;
+    }
+
+    // Linearize the reduced graph without ever manufacturing a jump.
+    // Reserve adjacency for all implicit edges first. Reject conflicting
+    // requirements and cycles. A residual branch always has its original
+    // destination row. Commit the new order only when it saves transfers.
+    bool layout(Index before) {
+        std::vector<Index> pred(nodes.size(),none),order;
+        for (Index i=0;i<nodes.size();++i) {
+            const auto &n=nodes[i];
+            if (n.removed) continue;
+            if (!n.plain()) nodes[n.taken.to].keep=true;
+            const auto edge=n.next;
+            if (edge.to==none || edge.via!=none) continue;
+            if (!edge.to || pred[edge.to]!=none || nodes[edge.to].removed) return false;
+            pred[edge.to]=i;
+        }
+        // Follow explicit bridges as well, provided they do not split
+        // a required chain or move an earlier entry in front of the root.
+        std::vector<bool> placed(nodes.size());
+        Index live=0;
+        for (Index i=0;i<nodes.size();++i) {
+            if (nodes[i].removed) continue;
+            ++live;
+            if (pred[i]!=none || placed[i]) continue;
+            for (auto j=i;j!=none;) {
+                if (placed[j] || nodes[j].removed) return false;
+                placed[j]=true;
+                order.push_back(j);
+                const auto edge=nodes[j].next;
+                if (edge.via!=none && (placed[edge.to] || pred[edge.to]!=none)) break;
+                j=edge.to;
+            }
+        }
+        if (order.size()!=live) return false;
+        Index after=0;
+        for (Index k=0;k<order.size();++k) {
+            auto &n=nodes[order[k]];
+            const auto next=k+1<order.size() ? order[k+1] : none;
+            if (!n.plain()) {
+                n.lines.push_back({n.taken.via,0});
+                ++after;
+            }
+            if (n.next.to!=none && n.next.to!=next) {
+                if (n.next.via==none || nodes[n.next.to].removed) return false;
+                nodes[n.next.to].keep=true;
+                n.lines.push_back(bridge(n.next.via,0));
+                ++after;
+            }
+        }
+        if (after>=before) return false;
+        for (auto j:order) if (nodes[j].keep && nodes[j].label==none) return false;
+        auto &out=body.compact_rows;
+        out.clear();
+        for (auto j:order) {
+            const auto &n=nodes[j];
+            if (n.keep) out.push_back(n.label);
+            for (const auto &l:n.lines) {
+                if (at(l).indented==l.depth) out.push_back(l.id);
+                else {
+                    auto r=at(l);
+                    r.indented=static_cast<std::uint8_t>(l.depth);
+                    out.push_back(add(std::move(r)));
+                }
+            }
+        }
+        return true;
+    }
+    // Form a natural loop by walking predecessors from a back edge to
+    // its header. Every interior entry must come from this set. An extra
+    // predecessor from an opaque statement, a call or the entry is fatal.
+    struct Arc { Index from,prev; };
+    bool ring(Index head,Index last,const std::vector<Index> &parents,
+              const std::vector<Arc> &arcs,std::vector<Index> &local,Index &fuel) {
+        if (nodes[head].label==none) return false;
+        std::vector<Index> names{head,last};
+        local[head]=0;
+        local[last]=1;
+        struct Reset {
+            std::vector<Index> &map,&keys;
+            ~Reset() { for (auto i:keys) map[i]=none; }
+        } reset{local,names};
+        Index length=0;
+        for (Index k=0;k<names.size();++k) {
+            const auto i=names[k];
+            const auto &n=nodes[i];
+            const auto cost=n.lines.size()+1;
+            if (cost>=fuel) { fuel=0; return false; }
+            fuel-=cost;
+            length+=cost;
+            if (n.interior || n.removed || names.size()>96 || length>512 || !room(n)) return false;
+            if (!k) continue;
+            unsigned incoming=0;
+            for (Index p=parents[i];p!=none;p=arcs[p].prev) {
+                const auto v=arcs[p].from;
+                ++incoming;
+                if (local[v]!=none) continue;
+                if (!v || names.size()>=96) return false;
+                local[v]=names.size();
+                names.push_back(v);
+            }
+            if (incoming!=n.entries) return false;
+        }
+
+        // The only implicit exit must remain the fall-through after the
+        // loop. Otherwise choose the most common exit. Keep secondary
+        // exits as their exact, original jumps.
+        Link leave;
+        unsigned backs=0,exits=0;
+        std::vector<std::pair<Link,unsigned>> outside;
+        for (auto i:names) {
+            const auto &n=nodes[i];
+            for (auto edge:{n.next,n.taken}) {
+                if (edge.to==none) continue;
+                if (edge.to==head) ++backs;
+                if (local[edge.to]!=none) continue;
+                if (edge.via==none) {
+                    if (leave.to!=none && leave.to!=edge.to) return false;
+                    leave=edge;
+                }
+                auto it=std::find_if(outside.begin(),outside.end(),
+                                     [&](auto &item){return item.first.to==edge.to;});
+                if (it==outside.end()) outside.emplace_back(edge,1u);
+                else ++it->second;
+            }
+        }
+        if (outside.empty() || nodes[head].entries<=backs) return false;
+        const bool required=leave.to!=none;
+        for (auto [edge,count]:outside) {
+            if (required ? edge.to!=leave.to : count<=exits) continue;
+            if (!required) leave=edge;
+            exits=count;
+        }
+        if (!exits) return false;
+
+        // Work on a small unpublished graph. Only a complete reduction
+        // is a proof that no transfer can enter the middle of this loop.
+        const auto base=nodes.size();
+        const auto saved=body.alternatives.size();
+        nodes.reserve(base+names.size());
+        for (auto i:names) {
+            Node copy=nodes[i];
+            copy.entries=0;
+            nodes.push_back(std::move(copy));
+        }
+        auto internal=[&](Link edge) {
+            return edge.to!=none && edge.to!=head && local[edge.to]!=none;
+        };
+        auto action=[&](Link edge,std::uint32_t ip) -> Line {
+            if (edge.to==head) return literal(ip,0,"continue");
+            if (edge.to==leave.to) return literal(ip,0,"break");
+            return bridge(edge.via,0);
+        };
+        for (auto i=base;i<nodes.size();++i) {
+            auto &n=nodes[i];
+            if (!n.plain() && (!internal(n.taken) || !internal(n.next))) {
+                const bool take=!internal(n.taken);
+                const auto edge=take ? n.taken : n.next;
+                const auto test=Line{n.taken.via,0};
+                if (edge.to==leave.to || (take && edge.to==head)) {
+                    const auto form=edge.to==head ? Form::ContinueIf : take ? Form::BreakIf : Form::BreakUnless;
+                    n.lines.push_back(condition(test,form));
+                } else if (take) {
+                    n.lines.push_back(test);
+                } else {
+                    const auto ip=at(test).rva;
+                    const auto value=action(edge,ip);
+                    const auto guard=condition(test,Form::If);
+                    body.compact_at(guard.id).inline_action=static_cast<std::uint32_t>(value.id+1);
+                    n.lines.push_back(guard);
+                }
+                if (!take) n.next=n.taken;
+                n.taken={};
+            }
+            if (n.next.to!=none && !internal(n.next)) {
+                const auto ip=n.next.via==none ? anchor(n) : row(n.next.via).rva;
+                n.lines.push_back(action(n.next,ip));
+                n.next={};
+            }
+            for (auto *edge:{&n.next,&n.taken}) {
+                if (edge->to==none) continue;
+                edge->to=base+local[edge->to];
+                ++nodes[edge->to].entries;
+            }
+        }
+        const auto unfinished=[&] {
+            return std::any_of(nodes.begin()+base+1,nodes.end(),[](const Node &n){return !n.removed;});
+        };
+        for (unsigned pass=0;pass<12 && unfinished();++pass) {
+            bool progress=false;
+            for (auto i=nodes.size();i-->base;) {
+                if (!nodes[i].removed && (sequence(i) || diamond(i))) progress=true;
+            }
+            if (!progress) break;
+        }
+        auto &first=nodes[base];
+        if (unfinished() || !first.plain() || first.next.to!=none || first.removed ||
+            !room(first) || first.lines.empty()) {
+            nodes.resize(base);
+            body.alternatives.resize(saved);
+            return false;
+        }
+        auto &header=nodes[head];
+        const auto ip=header.label!=none ? row(header.label).rva : at(first.lines.front()).rva;
+        auto &last_line=first.lines.back();
+        const auto end=at(last_line).rva;
+        if (!last_line.depth && at(last_line).kind==Kind::Text && at(last_line).text=="continue")
+            first.lines.pop_back();
+        header.lines.clear();
+        header.lines.push_back(literal(ip,0,"while (true) {"));
+        append(header,first,true);
+        header.lines.push_back(literal(end,0,"}"));
+        header.taken={};
+        header.next=leave;
+        header.entries-=backs;
+        nodes.resize(base);
+        nodes[leave.to].entries-=exits-1;
+        for (auto [edge,count]:outside) if (edge.to!=leave.to) nodes[edge.to].keep=true;
+        for (Index k=1;k<names.size();++k) nodes[names[k]].removed=true;
+        return true;
+    }
+
+    bool loops(Index &fuel) {
+        bool backwards=false;
+        for (Index i=1;i<nodes.size();++i) {
+            const auto &n=nodes[i];
+            if (!n.removed && (n.next.to<i || n.taken.to<i)) { backwards=true; break; }
+        }
+        if (!backwards) return false;
+        std::vector<Index> parents(nodes.size(),none),local(nodes.size(),none);
+        std::vector<Arc> arcs;
+        for (Index i=0;i<nodes.size();++i) {
+            const auto &n=nodes[i];
+            if (n.removed) continue;
+            for (auto edge:{n.next,n.taken}) if (edge.to!=none) {
+                arcs.push_back({i,parents[edge.to]});
+                parents[edge.to]=arcs.size()-1;
+            }
+        }
+        // DFS is iterative so deeply branched inputs do not consume the
+        // process stack. Rebuild predecessor lists only after a reduction.
+        std::vector<unsigned char> seen(nodes.size());
+        std::vector<Index> path;
+        for (Index i=0;i<nodes.size() && fuel;++i) {
+            if (nodes[i].removed || seen[i]) continue;
+            path.push_back(i);
+            while (!path.empty() && fuel) {
+                const auto v=path.back();
+                if (seen[v]==2) {
+                    seen[v]=3;
+                    path.pop_back();
+                    continue;
+                }
+                const auto next=seen[v]++ ? nodes[v].taken.to : nodes[v].next.to;
+                if (next==none || next==v || seen[next]==3) continue;
+                if (!seen[next]) path.push_back(next);
+                else if (ring(next,v,parents,arcs,local,fuel)) return true;
+            }
+        }
+        return false;
+    }
+
+    bool chains(Index size) {
+        unsigned exposed=0;
+        for (const auto &b:blocks) {
+            if (b.removed) continue;
+            if (!b.pinned) for (auto l:b.lines) {
+                if (!l.depth && at(l).conditional() && target(l)!=none && ++exposed>=2) break;
+            }
+            if (exposed>=2 || (exit(b).jump && ++exposed>=2)) break;
+        }
+        if (exposed<2) return false;
+        if (!graph()) return false;
+        Index before=0;
+        for (const auto &n:nodes) before+=!n.plain()+(n.next.via!=none);
+        if (before<2) return false;
+        Index fuel=size*24,loop_fuel=size*10;
+        for (unsigned round=0;round<16 && fuel;++round) {
+            bool progress=false;
+            for (auto i=nodes.size();i-- && fuel;) {
+                auto &n=nodes[i];
+                if (n.removed) continue;
+                const auto cost=1+n.lines.size();
+                fuel-=std::min(fuel,cost);
+                if (sequence(i) || diamond(i) || cycle(i)) progress=true;
+            }
+            if (progress || (code.back_edge && loop_fuel && loops(loop_fuel))) continue;
+            for (auto i=nodes.size();i--;) {
+                if (nodes[i].removed || !attach(i)) continue;
+                --before;
+                progress=true;
+            }
+            if (progress) continue;
+            for (auto i=nodes.size();i--;) {
+                if (nodes[i].removed || !side_exit(i)) continue;
+                --before;
+                progress=true;
+            }
+            if (!progress) break;
+        }
+        return layout(before);
+    }
+
 public:
     Joins(const Image &im,const FunctionCode &fn,FunctionBody &view)
         : image(im),code(fn),body(view),budget(0) {}
 
-    void run(Index size) {
+    void run(Index size,bool cleanup=false) {
         if (!split(size)) return;
+        if (cleanup) entries();
         // A bounded number of sweeps over the live blocks also handles
         // nested arms in reverse layout. A missed reduction costs a goto.
         budget=12*size;
@@ -477,6 +1177,23 @@ public:
             }
             if (!progress) break;
             changed=true;
+        }
+        if (blocks.size()>2) {
+            if (!cleanup) entries();
+            Index fuel=12*size;
+            for (auto i=blocks.size();i-- && fuel;) {
+                for (unsigned pass=0;pass<4 && fuel;++pass)
+                    if (!island(i,fuel)) break;
+            }
+            endings(size);
+            const auto saved=body.alternatives.size();
+            if (!cleanup && chains(size)) {
+                // A moved arm can expose a new common suffix. Run the
+                // local rules once on this order, without another graph.
+                if (nodes.size()>=6) Joins(image,code,body).run(body.compact_rows.size(),true);
+                return;
+            }
+            body.alternatives.resize(saved);
         }
         if (!changed) return;
         auto &order=body.compact_rows;

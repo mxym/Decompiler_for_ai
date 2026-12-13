@@ -191,6 +191,42 @@ def check_restored_results(exe, root):
     assert "result?" not in marked["scope"] and text(marked).count("// restore")==1, marked
 
 
+def check_shared_values(exe, root):
+    path = root/"shared-values.dll"
+
+    def views(value="31 c0", result="u32", note="", frame=True, pop="5b"):
+        # Two checks branch back to the same failure result. Both physical
+        # exits restore the frame, and only the successful path stores data.
+        opening = bytes.fromhex("53 48 83 ec 20") if frame else b""
+        closing = bytes.fromhex("48 83 c4 20 "+pop+" c3") if frame else b"\xc3"
+        failure = bytes.fromhex(value)+closing
+        target = len(opening)+2
+        code = opening+bytes((0xeb, len(failure)))+failure
+        for check in ("48 85 c9", "89 11 85 d2"):
+            code += bytes.fromhex(check)
+            code += bytes((0x74, (target-len(code)-2) % 256))
+        path.write_bytes(program([code+bytes.fromhex("89 d0")+closing])[0])
+        signature = "1000 "+result+" post(Item* item, u32 count, u32 fallback)\n"
+        full, short, raw, again = run(exe, path, ["decompile 1000 64", "explain 1000 64",
+                                                "function-asm 1000 64", "decompile 1000 64"], signature+note)
+        assert full == again and text(raw).count("jz ") == 2, (full, raw, again)
+        return text(short), text(full)
+
+    brief, full = views()
+    assert brief.count(") return 0")==2 and "goto " not in brief, brief
+    assert full.count("goto L1007")==2 and full.count("pop(rbx);")==2, full
+    reg, _ = views("44 89 c0")
+    assert reg.count(") return fallback")==2, reg
+    narrow, _ = views("44 89 c0", result="u8", frame=False)
+    assert narrow.count(") return u8(fallback)")==2 and "goto " not in narrow, narrow
+    entry, _ = views(note="1000 ; entry save\n")
+    assert "push rbx" in entry and entry.count("// entry save")==1, entry
+    for options in (dict(value="8b 41 04"), dict(value="b0 01"), dict(result="void"),
+                    dict(pop="5e"), dict(note="1007 ; failure result\n")):
+        kept, _ = views(**options)
+        assert ") return " not in kept and "L1007" in kept, (options, kept)
+
+
 def check_vector_temporaries(exe, root):
     path = root/"buffers.dll"
     clear = "66 0f ef c0 "
@@ -346,6 +382,7 @@ if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as tmp:
         check(Path(sys.argv[1]).resolve(), Path(tmp))
         check_restored_results(Path(sys.argv[1]).resolve(), Path(tmp))
+        check_shared_values(Path(sys.argv[1]).resolve(), Path(tmp))
         check_common_exits(Path(sys.argv[1]).resolve(), Path(tmp))
         check_guarded_results(Path(sys.argv[1]).resolve(), Path(tmp))
         check_computed_results(Path(sys.argv[1]).resolve(), Path(tmp))

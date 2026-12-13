@@ -237,6 +237,8 @@ void link_targets(FunctionCode &code) {
         if (target != code.ops.end()) {
             op.destination = &target->second;
             ++op.destination->incoming;
+            if (op.ins.meta.category!=ZYDIS_CATEGORY_COND_BR && op.ins.meta.category!=ZYDIS_CATEGORY_UNCOND_BR)
+                op.destination->non_branch_entry=true;
             if (op.ins.meta.category != ZYDIS_CATEGORY_CALL && *op.direct <= ip)
                 code.back_edge = true;
         }
@@ -442,7 +444,7 @@ FlagAccess flag_access(const ZydisDecodedInstruction &ins,const ZydisDecodedOper
     case ZYDIS_MNEMONIC_SHL: case ZYDIS_MNEMONIC_SHR: case ZYDIS_MNEMONIC_SAR:
         if (!ops || !result_sets_zero_sign(ins,ops)) return {read,0};
         [[fallthrough]];
-    case ZYDIS_MNEMONIC_IMUL: case ZYDIS_MNEMONIC_MUL:
+    case ZYDIS_MNEMONIC_IMUL: case ZYDIS_MNEMONIC_MUL: case ZYDIS_MNEMONIC_BT:
     case ZYDIS_MNEMONIC_AND: case ZYDIS_MNEMONIC_OR: case ZYDIS_MNEMONIC_XOR: case ZYDIS_MNEMONIC_TEST:
         return {read,defined|(f.undefined&arithmetic_flags)};
     case ZYDIS_MNEMONIC_ADC: case ZYDIS_MNEMONIC_ADD: case ZYDIS_MNEMONIC_SBB: case ZYDIS_MNEMONIC_SUB:
@@ -1124,6 +1126,17 @@ struct ConditionInput {
     std::string text;
 };
 
+// BT selects a bit modulo the register width. Its memory form can
+// address a different word, and JBE would also read an older ZF.
+bool register_bit_test(const FunctionOp &op,ZydisMnemonic branch) {
+    if (op.ins.mnemonic!=ZYDIS_MNEMONIC_BT || op.ins.operand_count_visible!=2 ||
+        (branch!=ZYDIS_MNEMONIC_JB && branch!=ZYDIS_MNEMONIC_JNB)) return false;
+    const auto &word=op.ops[0],&index=op.ops[1];
+    return word.type==ZYDIS_OPERAND_TYPE_REGISTER && (word.size==16 || word.size==32 || word.size==64) &&
+           (index.type==ZYDIS_OPERAND_TYPE_IMMEDIATE ||
+            (index.type==ZYDIS_OPERAND_TYPE_REGISTER && index.size==word.size));
+}
+
 // A branch testing a read-modify-write must consume the value of the
 // write itself. Comparing the destination afterwards would reread memory.
 // Keep a lock, a separately observed flag, or an alternate Jcc entry raw.
@@ -1176,6 +1189,14 @@ std::string predicate(const Image &image, decltype(FunctionCode::ops)::const_ite
         return value(image,ip,op,v,imply_width && other.type==ZYDIS_OPERAND_TYPE_REGISTER ? other.size : 0);
     };
     auto left=operand(lhs,rhs),right=operand(rhs,lhs);
+    if (op.ins.mnemonic==ZYDIS_MNEMONIC_BT) {
+        const auto mask=lhs.size-1u;
+        const auto bit=rhs.type==ZYDIS_OPERAND_TYPE_IMMEDIATE ?
+            left+" & "+integer(std::uint64_t{1}<<(rhs.imm.value.u&mask)) :
+            "(u"+std::to_string(lhs.size)+"("+left+") >> ("+right+" & "+std::to_string(mask)+")) & 1";
+        if (compact) return branch==ZYDIS_MNEMONIC_JB ? bit : "!("+bit+")";
+        return "("+bit+")"+(branch==ZYDIS_MNEMONIC_JB ? " != 0" : " == 0");
+    }
     if (compact && (branch == ZYDIS_MNEMONIC_JZ || branch == ZYDIS_MNEMONIC_JNZ)) {
         if (op.ins.mnemonic == ZYDIS_MNEMONIC_TEST) {
             if (left != right) {
@@ -1236,7 +1257,7 @@ void pair_float_branches(FunctionCode &code,OpIterator first,OpIterator second) 
     auto &a=first->second,&b=second->second;
     const auto after=std::uint64_t(second->first)+b.ins.length;
     if (first==code.ops.begin() || !a.direct || !a.destination || !b.destination ||
-        *b.direct<=after || a.incoming || a.folded || a.loop_latch || a.guard ||
+        *b.direct==after || a.incoming || a.folded || a.guard ||
         (a.ins.attributes&special_prefix) || first->first+a.ins.length!=second->first ||
         code.overlap || code.fragment || !code.local_branches_known()) return;
     const auto x=float_outcomes(a.ins.mnemonic), y=float_outcomes(b.ins.mnemonic);
@@ -1251,6 +1272,13 @@ void pair_float_branches(FunctionCode &code,OpIterator first,OpIterator second) 
     const auto outcomes=combined_outcomes(x,y,pair);
     if (!outcomes || outcomes==15) return;
     c.folded=a.folded=true;
+    // A shared backward target may already have made the first jump
+    // a loop latch. The complete comparison now ends at the second.
+    if (a.loop_latch) {
+        a.loop_latch=false;
+        b.loop_latch=true;
+        if (b.destination->incoming==2) b.destination->hide_label=true;
+    }
     b.comparisons=1;
     b.pair=pair;
     if (pair==FunctionOp::Bypass && a.destination->incoming==1) a.destination->hide_label=true;
@@ -1350,7 +1378,8 @@ void shape_branches(const Image &image,FunctionCode &code) {
                 !(op.live_flags_after & written_flags(*cmp.ins.cpu_flags))) {
                 if (fp || integer_cmp || (!cmp.folded && op.linked() && !code.overlap && !code.fragment &&
                     code.local_branches_known() &&
-                    memory_test(cmp,op.ins.mnemonic) && !code.transfers.contains(prev) &&
+                    (memory_test(cmp,op.ins.mnemonic) || register_bit_test(cmp,op.ins.mnemonic)) &&
+                    !code.transfers.contains(prev) &&
                     (!image.project || (image.project->label(ip).empty() && !image.project->has_comments())))) {
                     cmp.folded = true;
                     op.comparisons = 1;
