@@ -251,6 +251,7 @@ bool frame_flags_used(const Image &image,const FunctionCode &code,std::uint32_t 
 void structure_regions(const Image &image,const FunctionCode &code,FunctionBody &body);
 void compact_alternatives(const Image &image,const FunctionCode &code,FunctionBody &body);
 void compact_loops(const Image &image,const FunctionCode &code,FunctionBody &body);
+void compact_joins(const Image &image,const FunctionCode &code,FunctionBody &body);
 std::optional<unsigned> go_retry_inputs(const Image &image,const FunctionCode &code);
 void compact_go_stack(const Image &image,const FunctionCode &code,FunctionBody &body);
 void identify_results(const Image &image,const FunctionCode &code,FunctionBody &body,std::uint32_t entry);

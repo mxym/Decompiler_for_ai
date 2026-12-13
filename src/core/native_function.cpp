@@ -399,15 +399,15 @@ const char *flags_test(ZydisMnemonic m) {
 constexpr ZyanU32 arithmetic_flags = ZYDIS_CPUFLAG_CF | ZYDIS_CPUFLAG_PF | ZYDIS_CPUFLAG_AF |
                                      ZYDIS_CPUFLAG_ZF | ZYDIS_CPUFLAG_SF | ZYDIS_CPUFLAG_OF;
 
-// Unknown exits may consume any defined flag. Additionally track an
-// actual AF reader (e.g. LAHF or PUSHF) through undefined AF writes.
-// An intervening TEST ends the old defined value but is not proof of
-// which bit such a reader will see on a particular processor.
-constexpr ZyanU32 observed_af=ZyanU32{1}<<31;
-constexpr ZyanU32 tracked_flags=arithmetic_flags|observed_af;
+// Unknown exits may consume any defined flag. The high half tracks
+// explicit readers separately. An undefined write ends the previous
+// defined value, but cannot prove what an actual reader will see (e.g.
+// LAHF after TEST, or SETZ after IMUL). Only a defined write kills both.
 constexpr ZyanU32 with_observer(ZyanU32 flags) {
-    return flags&ZYDIS_CPUFLAG_AF ? flags|observed_af : flags;
+    flags&=arithmetic_flags;
+    return flags|(flags<<16);
 }
+constexpr ZyanU32 tracked_flags=with_observer(arithmetic_flags);
 ZyanU32 written_flags(const ZydisAccessedFlags &f) {
     return with_observer(f.modified | f.set_0 | f.set_1 | f.undefined);
 }
@@ -416,7 +416,7 @@ struct FlagAccess {
     ZyanU32 read = 0, overwritten = 0;
 };
 
-FlagAccess flag_access(const ZydisDecodedInstruction &ins) {
+FlagAccess flag_access(const ZydisDecodedInstruction &ins,const ZydisDecodedOperand *ops=nullptr) {
     switch (ins.meta.category) {
     case ZYDIS_CATEGORY_CALL:
     case ZYDIS_CATEGORY_INTERRUPT:
@@ -439,11 +439,15 @@ FlagAccess flag_access(const ZydisDecodedInstruction &ins) {
     // Only unconditional writes qualify. For example, a zero effective
     // shift count preserves the entire prior state.
     switch (ins.mnemonic) {
+    case ZYDIS_MNEMONIC_SHL: case ZYDIS_MNEMONIC_SHR: case ZYDIS_MNEMONIC_SAR:
+        if (!ops || !result_sets_zero_sign(ins,ops)) return {read,0};
+        [[fallthrough]];
+    case ZYDIS_MNEMONIC_IMUL: case ZYDIS_MNEMONIC_MUL:
     case ZYDIS_MNEMONIC_AND: case ZYDIS_MNEMONIC_OR: case ZYDIS_MNEMONIC_XOR: case ZYDIS_MNEMONIC_TEST:
-        return {read,defined|(f.undefined&ZyanU32{ZYDIS_CPUFLAG_AF})};
+        return {read,defined|(f.undefined&arithmetic_flags)};
     case ZYDIS_MNEMONIC_ADC: case ZYDIS_MNEMONIC_ADD: case ZYDIS_MNEMONIC_SBB: case ZYDIS_MNEMONIC_SUB:
     case ZYDIS_MNEMONIC_CMP: case ZYDIS_MNEMONIC_NEG: case ZYDIS_MNEMONIC_INC: case ZYDIS_MNEMONIC_DEC:
-    case ZYDIS_MNEMONIC_IMUL: case ZYDIS_MNEMONIC_MUL: case ZYDIS_MNEMONIC_CLC: case ZYDIS_MNEMONIC_STC:
+    case ZYDIS_MNEMONIC_CLC: case ZYDIS_MNEMONIC_STC:
     case ZYDIS_MNEMONIC_CMC: case ZYDIS_MNEMONIC_SAHF:
         return {read,defined};
     default:
@@ -512,7 +516,7 @@ struct CallFlags {
     }
     FlagAccess access(const FunctionOp &op) {
         if (!op.direct || op.ins.mnemonic!=ZYDIS_MNEMONIC_CALL ||
-            op.ins.meta.branch_type!=ZYDIS_BRANCH_TYPE_NEAR) return flag_access(op.ins);
+            op.ins.meta.branch_type!=ZYDIS_BRANCH_TYPE_NEAR) return flag_access(op.ins,op.ops);
         if (auto it=cache.find(*op.direct);it!=cache.end()) return it->second;
         if (!remaining) return {arithmetic_flags,0};
         return cache.emplace(*op.direct,inspect(*op.direct)).first->second;
@@ -1291,9 +1295,14 @@ void delayed_comparison(const Image &image,FunctionCode &code,OpIterator branch,
             test.compare_back=static_cast<std::uint8_t>(n+1);
             return;
         }
-        if (op.incoming || n==changed.size() || (m!=ZYDIS_MNEMONIC_MOV && m!=ZYDIS_MNEMONIC_LEA &&
-            m!=ZYDIS_MNEMONIC_MOVZX && m!=ZYDIS_MNEMONIC_MOVSX && m!=ZYDIS_MNEMONIC_MOVSXD) ||
-            !integer_operand(dst) || !integer_operand(src)) return;
+        if (op.incoming || n==changed.size()) return;
+        // A scalar spill or reload may be scheduled here too. Require
+        // explicit XMM operands for MOVSD and include GPR destinations
+        // of MOVD/MOVQ in the ordinary alias check.
+        const bool move=(m==ZYDIS_MNEMONIC_MOV || m==ZYDIS_MNEMONIC_LEA || extending_move(m)) &&
+                        integer_operand(dst) && integer_operand(src);
+        if (!move && !vector_transfer(op) &&
+            !((m==ZYDIS_MNEMONIC_MOVSS || m==ZYDIS_MNEMONIC_MOVSD) && scalar_transfer(op))) return;
         changed[n]=dst.type==ZYDIS_OPERAND_TYPE_REGISTER ? full_register(dst.reg.value) : ZYDIS_REGISTER_NONE;
     }
 }
@@ -1946,7 +1955,7 @@ bool flags_escape(const FunctionCode &code,decltype(FunctionCode::ops)::const_it
             }
             if (op.no_return) return true;
         } else {
-            const auto flags=flag_access(ins);
+            const auto flags=flag_access(ins,op.ops);
             if (flags.read&bits) return false;
             bits&=~flags.overwritten;
             if (ins.meta.category==ZYDIS_CATEGORY_COND_BR || terminal(op)) return false;
@@ -2270,16 +2279,17 @@ FunctionBody plan_body(const Image &image,FunctionCode &code,std::uint32_t entry
     shape_branches(image,code);
     FunctionBody body;
     body.rows.reserve(code.ops.size());
-    bool new_block = true, meaningful = false, in_guard = false;
+    bool new_block = true, meaningful = false, in_guard = false, in_loop = false;
     std::size_t instruction_index=0;
     unsigned loaded_budget=128;
     ZydisMnemonic stack_run = ZYDIS_MNEMONIC_INVALID;
     auto append = [&](std::uint32_t ip, BodyRowKind kind, const FunctionOp *op, std::string text = {}) {
-        body.rows.push_back({.rva = ip, .kind = kind, .indented = in_guard, .op = op, .text = std::move(text)});
+        body.rows.push_back({.rva = ip, .kind = kind, .indented = static_cast<std::uint8_t>(in_guard+in_loop),
+                             .op = op, .text = std::move(text)});
     };
     auto literal = [&](std::uint32_t ip, std::string text) { append(ip, BodyRowKind::Text, nullptr, std::move(text)); };
     auto choice=[&](std::uint32_t ip,const FunctionOp &select,const FunctionOp *cmp) {
-        if (!body.rows.empty() && body.rows.back().indented==static_cast<unsigned>(in_guard) &&
+        if (!body.rows.empty() && body.rows.back().indented==static_cast<unsigned>(in_guard+in_loop) &&
             select_default(image,body.rows.back(),select,ip,cmp)) {
             auto &row=body.rows.back();
             row.kind=BodyRowKind::Select;
@@ -2321,8 +2331,11 @@ FunctionBody plan_body(const Image &image,FunctionCode &code,std::uint32_t entry
         }
         if (label && !op.hide_label)
             literal(ip, "L" + hex_rva(ip) + ":");
-        if (op.loop_head)
+        if (op.loop_head) {
             literal(ip, "do {");
+            in_loop=true;
+        }
+        if (op.loop_latch) in_loop=false;
         if (op.folded) {
             stack_run = ZYDIS_MNEMONIC_INVALID;
             continue;
@@ -2353,6 +2366,7 @@ FunctionBody plan_body(const Image &image,FunctionCode &code,std::uint32_t entry
                 loaded_condition(image,code,body.rows.back(),first,loaded_budget)) {
                 auto &row=body.rows.back();
                 row.kind=BodyRowKind::LoadedCondition;
+                if (op.loop_latch) row.indented=in_guard;
                 row.op=&op;
             } else append(first->first, BodyRowKind::Condition, &op);
             in_guard = op.guard && !op.inline_guard;
@@ -3533,6 +3547,7 @@ NativeAnswer explain_function(const Image &image, std::uint32_t start, std::opti
         if (code.ops.begin()->first==start) {
             compact_alternatives(image,code,*body);
             compact_loops(image,code,*body);
+            if (!go) compact_joins(image,code,*body);
             if (go) compact_go_stack(image,code,*body);
             if (!body->alternatives.empty()) {
                 RepeatedCalls calls;

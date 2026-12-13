@@ -124,18 +124,23 @@ def check_status_reads(exe, root):
 
     path = root/"status-bits.dll"
     before = "83 f9 04 74 02 89 01 "
-    # The logical operation supplies all defined arithmetic status to
-    # the opaque call. The first CMP is still needed if AF is inspected.
-    cases = [before+op+" ff d6 c3" for op in ("85 d2", "21 da", "09 da", "31 da")]
+    # The opaque call can only depend on defined arithmetic status.
+    # Typical array indexing uses IMUL or a fixed shift before the call.
+    writers = ("85 d2", "21 da", "09 da", "31 da", "6b d2 1c", "f7 e2",
+               "c1 e2 04", "48 c1 ea 03", "c1 fa 02")
+    cases = [before+op+" ff d6 c3" for op in writers]
+    # An explicit consumer of a bit left undefined keeps the comparison.
     cases += [before+"85 d2 "+read+" c3" for read in ("9f", "9c 58", "75 02 9f c3")]
+    cases += [before+"6b d2 1c "+read+" c3" for read in ("0f 94 c0", "0f 9a c0", "0f 98 c0", "9f")]
+    cases += [before+"c1 e2 04 0f 90 c0 c3", before+"c1 fa 02 9f c3"]
     cases += [before+"d3 e2 ff d6 c3", before+"c1 e2 20 ff d6 c3"]
     cases += [before+"85 d2 9f 75 f4 c3"]  # an AF reader on the back edge
     image, ips = program([bytes.fromhex(code) for code in cases])
     path.write_bytes(image)
     replies = run(exe, path, [f"decompile {ip:x} 40" for ip in ips])
-    for q in replies[:4]:
+    for q in replies[:len(writers)]:
         assert "if (ecx != 4) mem32[rcx] = eax;" in text(q) and "flags = cmp32" not in text(q), q
-    for q in replies[4:]:
+    for q in replies[len(writers):]:
         assert "flags = cmp32(ecx, 4);" in text(q), q
 
     # A plain callee with a logical prefix can read undefined AF before
@@ -170,6 +175,8 @@ def check_flag_paths(exe, root):
     # partial alias, a memory read, a live AF or a second path into a gap.
     samples = ("39 d0 89 01 74 05 89 02 89 51 04 c3",
                "45 85 c0 89 01 44 8d 4a 02 74 02 89 02 c3",
+               "39 d0 f3 0f 10 01 0f 28 c8 74 02 89 02 c3",  # independent XMM reload and copy
+               "39 d0 66 0f 7e c0 74 02 89 02 c3",  # MOVD overwrites EAX
                "39 d0 b4 01 74 02 89 02 c3", "39 d0 66 89 ca 74 02 89 02 c3",
                "39 10 89 01 74 02 89 02 c3", "39 d0 89 01 74 02 89 02 9f c3",
                "72 02 39 d0 89 01 74 02 89 02 c3")
@@ -179,9 +186,11 @@ def check_flag_paths(exe, root):
     first, second = map(text, replies[:2])
     assert "if (eax != edx) {" in first and "flags =" not in first, first
     assert "if (r8d != 0) mem32[rdx] = eax;" in second and "test32" not in second, second
+    reload = text(replies[2])
+    assert "xmm0" in reload and "xmm1" in reload and "if (eax != edx)" in reload and "flags =" not in reload, reload
     pages = run(exe, path, [f"decompile {ips[0]:x} 1", "next"])
     assert [page["lines"][0]["rva"]-ips[0] for page in pages] == [2, 4], pages
-    for item in replies[2:]:
+    for item in replies[3:]:
         assert "flags = cmp32" in text(item) and "ZF" in text(item), item
 
 
@@ -531,7 +540,8 @@ def check_detached_exits(exe, root):
     # The existing local if can already express the inner branch. The
     # alternative at +19 must remain reachable, with both paths intact.
     assert f"if (r8d) {{\n [rdx]=eax\n goto L{ips[1]+6:x}\n}}\n[rdx]=ecx\nret" in child, child
-    assert f"if (!r8d) {{\n [rdx]=ecx\n}}\n[rdx]=eax\ngoto L{ips[2]+6:x}" in shared, shared
+    assert shared == ("if (ecx) {\n [rcx]=eax\n} else {\n if (!r8d) {\n  [rdx]=ecx\n }\n"
+                      " [rdx]=eax\n}\n[rcx+4]=edx\nret"), shared
     assert shared.count("[rdx]=eax")==shared.count("[rdx]=ecx")==1, shared
     for note in ("1009 ; end of item\n", "1009 done\n"):
         page, = run(exe, path, ["explain 1000 40"], note)
@@ -580,8 +590,51 @@ def check_shared_closes(exe, root):
         assert [r["rva"]-sites[0] for r in pages] == [0,4,6,10,13,21,24,24,24,27], pages
 
 
+def check_joined_paths(exe, root):
+    from test_native_callsite import run, text
+
+    # Each arm either repeats the same test or leaves the loop. The update
+    # on the taken arm belongs there, never on the initial entry path.
+    loop = "85 c9 75 08 eb 12 89 02 85 c9 74 0c 45 85 c0 74 f5 89 42 08 ff c9 75 f4 89 42 0c c3"
+    samples = [loop, loop.replace("85 c9 74", "85 d2 74"), loop.replace("85 c9 75", "85 d2 75"),
+               loop.replace("85 c9 74", "84 c9 74"), loop.replace("85 c9 74", "85 c9 75"),
+               "85 c9 74 06 89 02 89 42 04 c3 45 85 c0 74 05 89 42 08 eb f2 89 42 0c eb ed"]
+    data, addresses = program([bytes.fromhex(s) for s in samples])
+    path = root/"joined.dll"
+    path.write_bytes(data)
+    commands = [f"explain {ip:x} 60" for ip in addresses]
+    results = run(exe, path, ["decompile 1000 60", "function-asm 1000 60"] + commands +
+                  ["decompile 1000 60", "function-asm 1000 60", "explain 1000 60"])
+    assert results[:2] == results[-3:-1] and results[2] == results[-1]
+    assert "goto L100c" in text(results[0]) and "jnz +0x100c" in text(results[1])
+    walk, side, entry, width, polarity, split = map(text, results[2:-3])
+    assert walk.startswith("while (ecx) {") and "goto" not in walk, walk
+    assert "if (!r8d) {\n  [rdx]=eax\n  continue\n }" in walk, walk
+    assert walk.endswith(" [rdx+8]=eax\n ecx--\n}\n[rdx+12]=eax\nret"), walk
+    for s in (side, entry, width, polarity):
+        assert not s.startswith("while (ecx)") and s.count("[rdx]=")==s.count("[rdx+8]=")==1, s
+    assert "if (ecx)" in split and "if (r8d)" in split and "goto" not in split, split
+    assert split.count("[rdx+4]=eax")==1 and split.count("} else {")==2, split
+    pages = run(exe, path, ["explain 1000 1"]+["next"]*(len(walk.splitlines())-1))
+    assert "\n".join(map(text,pages)) == walk
+    anchors = {text(r).strip():r["lines"][0]["rva"] for r in pages}
+    assert [anchors[k] for k in ("while (ecx) {","[rdx]=eax","[rdx+8]=eax","[rdx+12]=eax")] == [
+        0x1000, 0x1006, 0x1011, 0x1018]
+    annotated, = run(exe, path, ["explain 1000 60"], "1006 ; update only\n")
+    assert text(annotated).count("// update only")==1 and "goto L1006" in text(annotated)
+
+    # A branch at the end of the first arm targets the shared store.
+    # Neither outcome can enter the other arm, even on a second lap.
+    crossing = bytes.fromhex("85 c9 74 0f 89 01 45 85 c0 75 00 89 59 04 85 d2 75 ee c3 89 51 08 eb f3")
+    path.write_bytes(program([crossing])[0])
+    branch, = run(exe, path, ["explain 1000 60"])
+    assert "if (ecx) {\n [rcx]=eax\n if (r8d) goto L100b\n} else {\n [rcx+8]=edx\n}" in text(branch), branch
+    assert text(branch).count("[rcx+4]=ebx")==1 and "if (edx) goto L1000" in text(branch)
+
+
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as folder:
+        check_joined_paths(Path(sys.argv[1]).resolve(), Path(folder))
         check(Path(sys.argv[1]).resolve(), Path(folder))
         check_regions(Path(sys.argv[1]).resolve(), Path(folder))
         check_shared_closes(Path(sys.argv[1]).resolve(), Path(folder))
