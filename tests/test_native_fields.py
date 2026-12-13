@@ -185,8 +185,68 @@ def check(exe, root):
     assert [x["text"] for x in replies[4]["lines"]]==accesses,replies
     assert replies[3]["lines"][0]["rva"]==0x1008,replies
 
+    # Direct loads show the extension *use*, not a guessed field type or
+    # the size of the enclosing GPR. Each line stays anchored to its load.
+    pe("66 0f be 01 0f b6 51 01 48 0f bf 41 02 0f b7 41 04 48 63 41 08 8b 41 0c c3")
+    expected=[
+        (0x1000, "arg1+0x0 read8 sign-extended to 16"),
+        (0x1004, "arg1+0x1 read8 zero-extended to 32"),
+        (0x1008, "arg1+0x2 read16 sign-extended to 64"),
+        (0x100d, "arg1+0x4 read16 zero-extended to 32"),
+        (0x1011, "arg1+0x8 read32 sign-extended to 64"),
+        (0x1015, "arg1+0xc read32"),
+    ]
+    rows=query("--fields=entry")["lines"]
+    assert [(r["rva"],r["text"]) for r in rows]==expected,rows
+    pe("0f be 01 48 0f b6 11 8a 01 0f be 01 c3")
+    assert fields()==["arg1+0x0 read8 sign-extended to 32; zero-extended to 64 @+1003; other read @+1007"]
+    pe("88 01 0f b6 11 c3")
+    assert fields()==["arg1+0x0 read/write8 read@+1002 zero-extended to 32"]
+    # Direct tests and updates are evidence at their own addresses.
+    # Distinct masks on the same location must not replace one another.
+    pe("f6 41 04 80 80 49 04 10 80 61 04 f7 80 71 04 20 f6 41 04 01 c3")
+    assert query("--fields=entry")["lines"]==[{
+        "rva":0x1000, "text":"arg1+0x4 read/write8 write@+1004 test mask 0x80; "
+        "rmw or mask 0x10 @+1004; rmw and mask 0xf7 @+1008; "
+        "rmw xor mask 0x20 @+100c; test mask 0x1 @+1010"}]
+    # The TEST immediate and both short and long AND encodings extend
+    # to 64 bits. Do not widen an actual byte access to a presumed word.
+    pe("48 f7 41 08 00000080 48 81 61 10 f7ffffff 48 83 61 18 f7 c3")
+    assert fields()==["arg1+0x8 read64 test mask 0xffffffff80000000",
+                      "arg1+0x10 read/write64 rmw and mask 0xfffffffffffffff7",
+                      "arg1+0x18 read/write64 rmw and mask 0xfffffffffffffff7"]
+    pe("83 61 04 f7 66 83 61 08 f7 80 61 0a f7 c3")
+    assert fields()==["arg1+0x4 read/write32 rmw and mask 0xfffffff7",
+                      "arg1+0x8 read/write16 rmw and mask 0xfff7",
+                      "arg1+0xa read/write8 rmw and mask 0xf7"]
+    pe("80 49 04 01 80 72 04 02 c3")
+    assert fields()==["arg1+0x4 read/write8 rmw or mask 0x1","arg2+0x4 read/write8 rmw xor mask 0x2"]
+    pe("48 89 c8 45 85 c0 74 03 48 89 d0 80 48 04 0f c3")
+    assert not fields()  # uncertain pointer at a join
+    pe("f0 83 71 04 08 8b 41 08 83 e0 3f 09 51 0c c3")
+    # LOCK, a separate register use and a nonconstant mask stay plain.
+    assert fields()==["arg1+0x4 read/write32","arg1+0x8 read32","arg1+0xc read/write32"]
+    pe("8b 01 80 61 01 f7 c3")
+    assert fields()==["arg1+0x0 read32 overlap","arg1+0x1 read/write8 overlap"]
+    pe("48 8b 01 80 48 04 0f c3")
+    assert fields()==["arg1+0x0 read64 ptr","*(arg1+0x0)+0x4 read/write8"]
+    pe("0f b6 01 f6 01 01 80 09 02 c3")
+    assert fields()==["arg1+0x0 read/write8 write@+1006 zero-extended to 32; "
+                      "test mask 0x1 @+1003; rmw or mask 0x2 @+1006"]
+    # A register-only extension following an ordinary load, a same-size
+    # MOVSXD and a forwarded callee observation are not direct evidence.
+    pe("8a 01 0f be c0 63 51 04 c3")
+    assert fields()==["arg1+0x0 read8", "arg1+0x4 read32"]
+    _,at=pe("0f be 01 c3","e9 ebffffff")
+    assert fields(at)==["arg1+0x0 read8"]
+    assert "possible callee accesses via +0x1000 at +0x1010" in query(f"--fields={at:x}")["scope"]
     pe("48 8b 01 0f b7 40 04 c3")
+    assert fields()==["arg1+0x0 read64 ptr","*(arg1+0x0)+0x4 read16"]
     labels=root/"layout.dfa"
+    pe("80 49 04 01 c3")
+    labels.write_text("1000 void pack(Invoice* bill)\nInvoice+4 u8 state\n")
+    assert fields(0x1000,"--project="+str(labels))==["bill->state +0x4 read/write8"]
+    pe("48 8b 01 0f b7 40 04 c3")
     labels.write_text("1000 u32 tier(Invoice* bill)\nInvoice+0 Customer* buyer\nCustomer+4 u16 grade\n")
     assert fields(0x1000,"--project="+str(labels))==["bill->buyer +0x0 read64 ptr",
                                                     "bill->buyer->grade +0x4 read16"]
@@ -226,6 +286,119 @@ def check(exe, root):
     assert fields()==["arg1+0x4 read32"]
     pe("55 48 89 e5 48 89 7d f8 48 89 4d f0 48 8b 45 f0 8b 40 10 5d c3")
     assert fields()==["arg1+0x10 read32"]
+    # Clang Win64 -O0: a frame may be anchored partway up a fixed
+    # allocation. The scalar reload overwrites the original argument.
+    allocation="55 48 83 ec 10 "
+    prologue=allocation+"48 8d 6c 24 10 "
+    save="48 89 4d f8 "
+    end="48 83 c4 10 5d c3"
+    _,at=pe("c3",prologue+save+"66 89 55 f6 66 8b 4d f6 48 8b 45 f8 66 89 48 02 "+end)
+    assert fields(at)==["arg1+0x2 write16"]
+    labels.write_text("1010 void set(Order* bill, u16 units)\nOrder+2 u16 quantity\n")
+    assert fields(at,project)==["bill->quantity +0x2 write16"]
+    labels.write_text("1010 void set(Order* bill, u16 units)\nOrder+2 u8 wrongQuantity\n")
+    assert fields(at,project)==["bill+0x2 write16"]
+    # A later reload also survives an input-field store, but only for
+    # a private, unescaped slot of the exact pointer width.
+    _,at=pe("c3",prologue+save+"89 55 f4 8b 4d f4 48 8b 45 f8 03 48 0c 89 48 0c "
+            "48 8b 45 f8 8b 40 10 "+end)
+    assert fields(at)==["arg1+0xc read/write32 write@+102b","arg1+0x10 read32"]
+    reload="48 8b 45 f8 8b 40 04 "
+    _,at=pe("c3",prologue.replace("ec 10","ec 18")+save+reload+end.replace("c4 10","c4 18"))
+    assert fields(at)==["arg1+0x4 read32"]
+    _,at=pe("c3",prologue+save+"48 89 55 f8 "+reload+end)
+    assert fields(at)==["arg2+0x4 read32"]
+    for slot,restore in (
+            ("48 89 4d 00 ","48 8b 45 00 "), # matching slot above the allocation
+            (save,"48 8b 45 f9 "),            # different displacement
+            (save,"8b 45 f8 "),               # 32-bit reload
+            (save,"66 8b 45 f8 ")):           # partial reload
+        _,at=pe("c3",prologue+slot+restore+"8b 40 04 "+end)
+        assert not fields(at),restore
+    for setup,spill,extra in (
+            (prologue,save,"c6 45 ff 00 "),             # one byte overlaps
+            (prologue,save,"66 c7 45 f7 00 00 "),       # straddles lower boundary
+            (prologue,save,"89 55 fa "),                # partial overwrite
+            (prologue,save,"89 54 24 08 "),             # aliases via RSP
+            (prologue,save,"48 8d 55 f8 "),             # address taken
+            (prologue,save,"48 83 ec 08 48 83 c4 08 "), # changed RSP
+            (prologue,save,"48 31 ed "),                # changed RBP
+            (prologue,"89 4d f8 ",""),                  # narrow spill
+            (allocation+"48 8d 6f 10 ",save,""),       # different base
+            (allocation+"48 8d 6c 04 10 ",save,""),    # indexed
+            (allocation+"67 48 8d 6c 24 10 ",save,""), # 32-bit address
+            (allocation+"48 8d 6c 24 20 ",save,"")):   # outside allocation
+        _,at=pe("c3",setup+spill+extra+reload+end)
+        assert not fields(at),(setup,spill,extra,fields(at))
+    # A confirmed root remains useful in ordinary explain even if an
+    # explicit project is missing this member or gives the wrong width.
+    # Check the instruction positions and the unmodified assembly too.
+    signature="1010 void adjust(Order* bill, u32 delta, u64 other)\n"
+    update="48 8b 45 f8 03 50 0c 89 50 0c "
+    _,at=pe("c3",prologue+save+update+end)
+    for member in ("","Order+12 u8 wrongTax\n"):
+        labels.write_text(signature+member)
+        text=query("--explain=adjust",project)["lines"][0]["text"]
+        assert "edx+=[bill+12]" in text and "[bill+12]=edx" in text and "wrongTax" not in text,text
+        assert query("--fields=adjust",project)["lines"]==[
+            {"rva":0x1022,"text":"bill+0xc read/write32 write@+1025"}]
+        assert query("--function-asm=1010",project)["lines"]==query("--function-asm=1010")["lines"]
+    # Do not invent the original base through a changed frame, an
+    # overwritten spill, a branch, a nested pointer or a derived address.
+    for code,raw in (
+            (prologue+save+"48 83 ec 08 48 83 c4 08 "+update+end,"[rax+12]"),
+            (prologue+save+"89 55 fa "+update+end,"[rax+12]"),
+            ("45 85 c0 74 03 4c 89 c1 03 51 0c 89 51 0c c3","[rcx+12]"),
+            ("48 8b 01 03 50 0c 89 50 0c c3","[rax+12]"),
+            ("48 8d 41 08 03 50 04 89 50 04 c3","[rax+4]"),
+            ("42 03 54 81 0c 42 89 54 81 0c c3","[rcx+r8*4+12]")):
+        pe("c3",code)
+        text=query("--explain=adjust",project,"--native-limit=40")["lines"][0]["text"]
+        assert raw in text and "[bill+" not in text and "wrongTax" not in text,text
+    # Only a proven write at the same root, byte offset and width can
+    # name a matching read. Overlapping accesses stay in registers.
+    labels.write_text("1010 void adjust(Order* bill, u32 delta, Order* dest)\n")
+    for code,write in (
+            ("03 51 0c c3","ret"),                  # read only
+            ("03 51 0c 66 89 51 0c c3","[rcx+12]=dx"),
+            ("03 51 0c 66 89 51 0e c3","[rcx+14]=dx"),
+            ("03 51 0c 89 51 10 c3","[bill+16]=edx"),
+            ("03 51 0c 41 89 50 0c c3","[dest+12]=edx")):
+        pe("c3",code)
+        text=query("--explain=adjust",project)["lines"][0]["text"]
+        assert "edx+=[rcx+12]" in text and "[bill+12]" not in text and write in text,text
+    # Numeric interpretation comes from the instruction consuming this
+    # memory operand. It does not assign a source type to the field.
+    pe("f3 0f 59 01 f2 0f 58 41 08 0f 2e 41 04 66 0f 2f 41 10 c3")
+    numeric=query("--fields=entry")["lines"]
+    assert [(r["rva"],r["text"]) for r in numeric]==[
+        (0x1000,"arg1+0x0 read32 f32 input to mulss"),
+        (0x1004,"arg1+0x8 read64 f64 input to addsd"),
+        (0x1009,"arg1+0x4 read32 f32 input to ucomiss"),
+        (0x100d,"arg1+0x10 read64 f64 input to comisd")],numeric
+    commands=b"fields entry 2\nnext\nasm @1 1\n"
+    first,rest,raw=map(json.loads,subprocess.check_output(
+        [exe,path,"--session-compact"],input=commands,env=env).splitlines())
+    assert first["lines"]+rest["lines"]==numeric
+    assert raw["lines"][0]["rva"]==0x1009 and "ucomiss" in raw["lines"][0]["text"]
+    # Conversions report the source width, not that of the result.
+    pe("f3 0f 5a 01 f2 0f 5a 49 08 f2 0f 2c 41 10 f3 48 0f 2c 41 18 c3")
+    assert fields()==["arg1+0x0 read32 f32 input to cvtss2sd","arg1+0x8 read64 f64 input to cvtsd2ss",
+                      "arg1+0x10 read64 f64 input to cvttsd2si","arg1+0x18 read32 f32 input to cvttss2si"]
+    pe("c5 f2 59 01 c5 f3 58 41 08 c3")
+    assert fields()==["arg1+0x0 read32 f32 input to vmulss","arg1+0x8 read64 f64 input to vaddsd"]
+    pe("8b 01 f3 0f 59 01 48 63 01 c3")
+    assert fields()==["arg1+0x0 read32 sign-extended to 64 @+1006; f32 input to mulss @+1002; other read"]
+    # Plain transfers, integer inputs, packed vectors and overlapping
+    # views are not scalar FP evidence. A project label takes precedence.
+    pe("f3 0f 10 01 f2 0f 10 49 08 f2 0f 2a 51 10 f3 48 0f 2a 59 18 0f 58 61 20 c3")
+    assert fields()==["arg1+0x0 read32","arg1+0x8 read64","arg1+0x10 read32",
+                      "arg1+0x18 read64","arg1+0x20 read128"]
+    pe("f3 0f 59 01 8b 41 02 c3")
+    assert fields()==["arg1+0x0 read32 overlap","arg1+0x2 read32 overlap"]
+    pe("f3 0f 59 01 c3")
+    labels.write_text("1000 void check(Measure* sample)\nMeasure+0 u32 rawBits\n")
+    assert fields(0x1000,project)==["sample->rawBits +0x0 read32"]
     pe("48 8b 41 10 48 89 51 10 c3")
     assert fields()==["arg1+0x10 read/write64 write@+1004"]
     pe("8b 44 91 08 c3")
@@ -362,6 +535,9 @@ def check(exe, root):
         data[offset:offset+4]=bytes.fromhex("8b 47 08 c3")
         path.write_bytes(data)
         assert fields(rva)==["arg1+0x8 read32"]
+        data[offset:offset+4]=bytes.fromhex("0f be 07 c3")
+        path.write_bytes(data)
+        assert fields(rva)==["arg1+0x0 read8 sign-extended to 32"]
 
 
 if __name__=="__main__":

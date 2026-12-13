@@ -734,6 +734,120 @@ def check_narrow_arguments(exe, root):
         assert "post(" not in full, (setup, callee, full)
 
 
+def check_project_inputs(exe, root):
+    from test_native_pdb import image, pdb
+
+    path = root/"unit.dll"
+    project = "1000 u32 unit(u8 cents)\n"
+    byte = "0f b6 c1 c3"  # movzx eax,cl; ret
+
+    def pe(setup="b1 07", target=byte, note=project, at=0x1000, call="", subsystem=3):
+        head = bytes.fromhex("48 83 ec 28 "+setup)
+        dest = bytes.fromhex(target)
+        begin = 0x1000 + (len(dest)+15)//16*16
+        transfer = bytes.fromhex(call) if call else b"\xe8"+struct.pack("<i", at-begin-len(head)-5)
+        data, ips = program([dest, head+transfer+bytes.fromhex("48 83 c4 28 c3")])
+        assert ips == [0x1000, begin]
+        struct.pack_into("<H", data, 0x98+68, subsystem)
+        path.write_bytes(data)
+        return run(exe, path, [f"explain {begin:x} 1", "asm @1 2",
+                               f"decompile {begin:x} 50", f"calls {begin:x}"], note)
+
+    brief, raw, full, calls = pe()
+    assert text(brief) == "unit(cl=7)" and "unit(cl = 7);" in text(full), (brief, full)
+    assert brief["lines"][0]["rva"] == 0x1014
+    assert [line["rva"] for line in raw["lines"]] == [0x1014, 0x1016]
+    assert "mov cl" in text(raw) and "call " in text(raw) and "1000 ; unit" in text(raw)
+    assert calls["lines"][0]["rva"] == 0x1016
+    assert text(pe("66 b9 2c01", "0f b7 c1 c3", project.replace("u8", "u16"))[0]) == "unit(cx=300)"
+    assert text(pe("0f be c8", "0f be c1 c3", project.replace("u8", "i8"))[0]) == "unit(ecx=i8(al))"
+    assert text(pe("b9 07000000")[0]) == "unit(ecx=7)"
+    two = "1000 u32 unit(u32 price, u8 cents)\n"
+    total = "1010 u32 invoice(u32 total)\n"
+    body = "0f b6 c2 01 c8 c3"
+    assert text(pe("b2 03", body, two+total)[0]) == "unit(total,dl=3)"
+    assert "unit(" not in text(pe("b2 03", body, two)[2])  # no evidence for slot 1
+    assert "unit(" not in text(pe("b2 03", body, two+total.replace("u32 total", "u64 total"))[2])
+    for setup, target in (("", byte),                          # no setter
+                          ("b5 07", byte),                     # CH, not CL
+                          ("66 b9 0700", byte),                # wrong width
+                          ("0f b6 cc", byte),                  # high-byte source
+                          ("b9 ff000000", byte),               # outside common signed range
+                          ("b1 07", "0f b6 c5 c3"),            # high-byte read
+                          ("b1 07", "31 c9 "+byte),            # overwritten before use
+                          ("b1 07", "0f b6 c1 01 c8 c3"),     # later reads ECX
+                          ("b1 07", "0f b6 c1 8b 09 c3"),     # also used as address
+                          ("b1 07", "0f b6 c1 01 d0 c3"),     # undeclared input
+                          ("b1 07", "0f b6 c1 75 01 90 c3"),  # unproved successor
+                          ("b1 07", "0f b6 c1 "+"90 "*16+"c3"),
+                          ("b1 07", "81 e1 ff000000 89 c8 c3")):  # masked wide read
+        answer = pe(setup, target)[2]
+        assert "unit(" not in text(answer), (setup, target, answer)
+    assert "unit(" not in text(pe(note=project+"1016 ; order\n")[2])
+    assert "unit(" not in text(pe(subsystem=10)[2])
+    assert "unit(" not in text(pe(target="90 "+byte, at=0x1001, note=project.replace("1000", "1001"))[2])
+    assert "cl = 7;" in text(pe(call="ff d0")[2])
+
+    # The same bytes have a conflicting PDB signature. A declaration
+    # with the right low register alone cannot override that conflict.
+    symbols = root/"price.pdb"
+    data = image(symbols)
+    data[512:520] = bytes.fromhex("b1 07 e8 19000000 c3")
+    data[544:548] = bytes.fromhex(byte)
+    path = symbols.with_suffix(".dll")
+    path.write_bytes(data)
+    note = "1020 u32 post(u8 cents)\n"
+    assert "post(cl = 7);" in text(run(exe, path, ["decompile 1000"], note)[0])
+    symbols.write_bytes(pdb())
+    assert "post(" not in text(run(exe, path, ["decompile 1000"], note)[0])
+
+    # SysV uses DIL, not CL. Preserve the caller's actual extension.
+    path = root/"unit.so"
+    data = elf()
+    data[0x220:0x224] = bytes.fromhex("40 0f b6 c7")  # adjusted to five bytes below
+    data[0x224] = 0xc3
+    for off in (0x440, 0x540):
+        struct.pack_into("<Q", data, off, 5)
+    for reg, good in (("40 0f b6 ff", True), ("0f b6 c9", False)):
+        head = bytes.fromhex(reg)
+        body = head+b"\xe8"+struct.pack("<i", 0x20-len(head)-5)+b"\xc3"
+        data[0x200:0x200+len(body)] = body
+        path.write_bytes(data)
+        answer = run(exe, path, ["decompile 1000"], "1020 u32 add_tax(u8 cents)\n")[0]
+        assert ("add_tax(edi = u8(dil));" in text(answer)) == good, answer
+
+    # A declaration on the caller's first instruction is not an
+    # interior label. Anchor the group at that same instruction.
+    def invoice(note="1000 u32 invoice()\n", prefix="", alias=0, setup="bf 1b000000",
+                target="40 0f b6 c7 c3", arg="u8", tail="c3"):
+        data = elf()
+        head = bytes.fromhex(prefix+setup)
+        body = head+b"\xe8"+struct.pack("<i", 0x20-len(head)-5)+bytes.fromhex(tail)
+        data[0x200:0x200+len(body)] = body
+        callee = bytes.fromhex(target)
+        data[0x220:0x220+len(callee)] = callee
+        for table in (0x400, 0x500):
+            struct.pack_into("<Q", data, table+40, len(body))
+            struct.pack_into("<Q", data, table+64, len(callee))
+        if alias:
+            struct.pack_into("<QQ", data, 0x450, 0x400000+alias, len(body)-(alias-0x1000))
+        path.write_bytes(data)
+        return run(exe, path, ["explain 1000 1", "asm @1 2", "decompile 1000"],
+                   f"1020 u32 add_tax({arg} cents)\n"+note)
+
+    brief, raw, full = invoice()
+    assert text(brief) == "add_tax(edi=27)" and "add_tax(edi = 27);" in text(full), (brief, full)
+    assert [line["rva"] for line in raw["lines"]] == [0x1000, 0x1005]
+    for labels in ("1000 u32 invoice() ; origin\n", "1000 u32 quote()\n", "1000 invoice\n",
+                   "1000 u32 invoice()\n1005 ; keep call\n", "1000 u32 invoice()\n1005 discount_call\n"):
+        assert "add_tax(" not in text(invoice(labels)[2]), labels
+    assert "add_tax(" not in text(invoice("1001 rate\n", prefix="90 ")[2])
+    assert "add_tax(" not in text(invoice(alias=0x1000)[2])
+    assert "add_tax(" not in text(invoice(alias=0x1005)[2])
+    assert "add_tax(" not in text(invoice(tail="85 c0 75 f2 c3")[2])  # back edge to entry
+    assert "add_tax(" not in text(invoice(target="89 f8 c3", arg="u32")[2])
+
+
 def check_call_setup_extras(exe, root):
     # A stack store keeps its address and width. It might be a local.
     path = root/"totals.dll"
@@ -1270,6 +1384,7 @@ if __name__ == "__main__":
         check_local_retry(Path(sys.argv[1]).resolve(), Path(tmp))
         check_call_bytes(Path(sys.argv[1]).resolve(), Path(tmp))
         check_bound_results(Path(sys.argv[1]).resolve(), Path(tmp))
+        check_project_inputs(Path(sys.argv[1]).resolve(), Path(tmp))
         check_narrow_arguments(Path(sys.argv[1]).resolve(), Path(tmp))
         check_member_addresses(Path(sys.argv[1]).resolve(), Path(tmp))
         check_pointer_bases(Path(sys.argv[1]).resolve(), Path(tmp))
