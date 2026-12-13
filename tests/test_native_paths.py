@@ -39,7 +39,7 @@ def generate(seed):
     return result + ["ret"]
 
 
-def encode(graph, omitted):
+def encode(graph, omitted, indirect=False):
     data = bytearray()
     address, fixups = [], []
     for i, edge in enumerate(graph):
@@ -51,7 +51,9 @@ def encode(graph, omitted):
         elif edge != "next":
             if isinstance(edge, tuple):
                 equal, edge = edge
-                data += b"\x41\x81\xf8" + struct.pack("<I", 301+i)
+                # Distinct memory observations must retain both physical edges.
+                cmp = b"\x41\x81\x38" if indirect else b"\x41\x81\xf8"
+                data += cmp + struct.pack("<I", 301+i)
                 data += bytes((15, 132 if equal else 133))
             else:
                 data.append(0xe9)
@@ -85,7 +87,7 @@ def expected(graph, omitted):
     return reachable
 
 
-def reconstruct(text):
+def reconstruct(text, tags=None):
     # Parse the small subset used by the generator. Unknown syntax must
     # fail the check instead of silently removing the corresponding path.
     rows, scopes, labels, targets, sites = [], [], {}, {}, {}
@@ -98,11 +100,26 @@ def reconstruct(text):
         atoms = []
 
         def atom(match):
-            atoms.append((~(int(match[2])-301), match[1] == "=="))
+            tag = int(match[2])-301
+            key = ~tag
+            if tags is not None:
+                key = ~len(tags)
+                tags[key] = tag
+            atoms.append((key, match[1] == "=="))
             return str(len(atoms))
 
+        def membership(match):
+            values = []
+            for piece in match[2].split(","):
+                bounds = [int(v) for v in piece.split("..")]
+                assert len(bounds)<=2 and 0<=bounds[-1]-bounds[0]<=128
+                values.extend(range(bounds[0], bounds[-1]+1))
+            op, join = ("!=", " && ") if match[1] else ("==", " || ")
+            return "("+join.join(f"r8d {op} {v}" for v in values)+")"
+
         # Use the language parser for precedence, never evaluate the text.
-        source = re.sub(r"(?:u32\((?:r8d|arg3)\)|r8d|arg3) (==|!=) (\d+)", atom, expr)
+        expr = re.sub(r"r8d (not )?in \{([0-9.,]+)\}", membership, expr)
+        source = re.sub(r"(?:u32\((?:r8d|arg3)\)|r8d|arg3|mem32\[(?:r8|arg3)\]) (==|!=) (\d+)", atom, expr)
         tree = ast.parse(source.replace("&&", "and").replace("||", "or"), mode="eval").body
         key = atoms[0][0]
         assert key not in sites
@@ -157,6 +174,14 @@ def reconstruct(text):
             assert kind == "if"
             scopes.append(("else", emit("skip"), []))
             targets[start] = len(rows)
+        elif match := re.fullmatch(r"(mem32\[(?:rcx|arg1)\])=\((.+) \? (\d+) : (\d+)\)", line):
+            # Keep the selected store as a distinct observable event.
+            start = emit("if", predicate(match[2]))
+            parse(match[1]+"="+match[3])
+            join = emit("skip")
+            targets[start] = len(rows)
+            parse(match[1]+"="+match[4])
+            targets[join] = len(rows)
         elif match := re.fullmatch(r"if \((.+)\) (.*)", line):
             start = emit("if", predicate(match[1]))
             if match[2] == "{":
@@ -223,6 +248,89 @@ def reconstruct(text):
     return edges
 
 
+def same_register_paths(actual, wanted):
+    # A register is unchanged between stores. For this generator every
+    # possible input is either a comparison constant or an unlisted value.
+    # Check all such classes after every store, including infinite test loops.
+    if actual == wanted:
+        return True
+    stores = {key for key in wanted if key>=0}
+    if stores!={key for key in actual if key>=0} or not actual.keys()<=wanted.keys():
+        return False
+
+    def advance(edges, site, value):
+        a, b = edges[site]
+        assert a==b
+        seen = set()
+        while a is not None and a<0:
+            if a in seen:
+                return "loop"
+            seen.add(a)
+            a = edges[a][a!=value]
+        return a
+
+    values = {key for key in wanted if key<0} | {None}
+    return all(advance(actual, k, x)==advance(wanted, k, x) for k in stores for x in values)
+
+
+def duplicate_graph(seed):
+    # Each gate follows a unique store. Compilers may copy the same
+    # comparison onto several incoming paths, sometimes reversing the Jcc.
+    rng = random.Random(seed)
+    n = rng.randrange(7, 24)
+    graphs = [(0, 1, 2), (1, 3, 4), (1, 3, 4)]
+    for i in range(3, n-1):
+        if rng.randrange(4):
+            yes, no = rng.sample(range(n), 2)
+            graphs.append((i, yes, no))
+        else:
+            tag, yes, no = rng.choice(graphs)
+            graphs.append((tag if rng.randrange(3) else i, yes, no))
+    return graphs + [None]
+
+
+def encode_duplicates(graph, seed):
+    data, address, jumps = bytearray(), [], []
+    for i, edge in enumerate(graph):
+        address.append(len(data))
+        data += b"\xc7\x01" + struct.pack("<I", 101+i)
+        if edge is None:
+            data.append(0xc3)
+            continue
+        tag, yes, no = edge
+        invert = (i + seed) % 3 == 1
+        data += b"\x41\x81\xf8" + struct.pack("<I", 301+tag)
+        data += b"\x0f\x85" if invert else b"\x0f\x84"
+        jumps.append((len(data), no if invert else yes))
+        data += bytes(4) + b"\xe9"
+        jumps.append((len(data), yes if invert else no))
+        data += bytes(4)
+    for pos, dest in jumps:
+        struct.pack_into("<i", data, pos, address[dest]-pos-4)
+    return data
+
+
+def check_duplicates(graph, text):
+    tags = {}
+    edges = reconstruct(text, tags)
+    pending, visited = [0], set()
+    while pending:
+        site = pending.pop()
+        if site in visited:
+            continue
+        visited.add(site)
+        a, b = edges[site]
+        assert a == b
+        if graph[site] is None:
+            assert a is None
+        else:
+            tag, yes, no = graph[site]
+            assert tags[a] == tag and edges[a] == (yes, no)
+            pending.extend((yes, no))
+    assert visited == {k for k in edges if k >= 0}
+    return len(tags)
+
+
 def check(exe, path):
     graphs = [generate(seed) for seed in range(1024)]
     # Multiple entries, a shared exit and a chain of three comparisons.
@@ -231,22 +339,78 @@ def check(exe, path):
     omit = [set() if seed < 512 else {i for i, edge in enumerate(graph)
             if i and isinstance(edge, tuple) and (31*i+edge[1]) % 7 < 4}
             for seed, graph in enumerate(graphs)]
-    image, addresses = program([encode(g, o) for g, o in zip(graphs, omit)])
+    # Test 4 has a second entry through the store in block 1.
+    graphs.append([(True, 4), (False, 4), "next", "ret", (False, 1), "next", "ret"])
+    omit.append({4})
+    # The latch follows a private test at +0x27. Its edge to the shared
+    # return at +0x20 must not transfer the private label to that return.
+    loop = len(graphs)
+    graphs.append([(True, 2), (True, 3), "ret", (True, 2), (False, 0), "ret"])
+    omit.append({1, 3, 4})
+    choice = len(graphs)
+    graphs.append([(True, 2), 3, "next", "ret"])
+    omit.append(set())
+    # Private tests can be reached in either address order. In the last
+    # case the two inner tests must combine before the first can join them.
+    first_chain = len(graphs)
+    for graph, hidden in [
+        ([(True, 4), (True, 5), "next", "ret", (True, 1), "ret"], {1, 4}),
+        ([(True, 2), (False, 5), (True, 4), (False, 5), "next", "ret"], {1, 2, 3}),
+        ([(True, 3), "next", "ret", (True, 5), (False, 1), "next", "ret"], {3, 4}),
+    ]:
+        graphs.append(graph)
+        omit.append(hidden)
+    copies = [duplicate_graph(seed) for seed in range(128)]
+    programs = [encode(g, o) for g, o in zip(graphs, omit)]
+    # Keep the original strict edge-by-edge check for every topology.
+    # Using memory instead of a constant register prevents set folding.
+    repeated = len(programs)
+    programs.extend(encode(g, o, True) for g, o in zip(graphs, omit))
+    duplicates = len(programs)
+    programs.extend(encode_duplicates(g, seed) for seed, g in enumerate(copies))
+    image, addresses = program(programs)
     path.write_bytes(image)
     commands = [f"{mode} rva:{addr:x} 4096" for addr in addresses for mode in ("explain", "decompile")]
     output = subprocess.check_output([exe, path, "--session", "--gpu=off"],
                                      input=("\n".join(commands)+"\n").encode(), timeout=60)
     replies = output.splitlines()
     assert len(replies) == len(commands)
+    folded = plain = 0
     for i, line in enumerate(replies):
         seed = i//2
         answer = json.loads(line)
         assert not answer.get("error") and not answer.get("limited"), answer
         text = "\n".join(x["text"] for x in answer["lines"])
+        if seed >= duplicates:
+            graph = copies[seed-duplicates]
+            try:
+                count = check_duplicates(graph, text)
+            except Exception as error:
+                raise AssertionError((seed, commands[i], graph, text)) from error
+            if i % 2:
+                plain += count
+            else:
+                folded += count
+            continue
+        indirect = seed>=repeated
+        seed %= repeated
         try:
-            assert reconstruct(text) == expected(graphs[seed], omit[seed])
+            seen = reconstruct(text)
+            want = expected(graphs[seed], omit[seed])
+            if indirect or i % 2 or not omit[seed]:
+                assert seen==want
+            else:
+                assert same_register_paths(seen, want)
+            if seed == loop and i % 2 == 0:
+                assert f"L{addresses[seed]+0x27:x}" not in text
+            if seed == choice:
+                assert (" ? " in text) == (i % 2 == 0)
+            if seed >= first_chain and i % 2 == 0 and indirect:
+                terms = {str(301+j) for j in omit[seed] | {0}}
+                assert any(terms <= set(re.findall(r"\b\d+\b", row)) for row in text.splitlines())
         except Exception as error:
             raise AssertionError((seed, commands[i], graphs[seed], text)) from error
+    assert 0 < folded < plain, (folded, plain)
 
 
 if __name__ == "__main__":

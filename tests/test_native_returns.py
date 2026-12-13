@@ -1,5 +1,6 @@
 """Check value widths, joins and return-site evidence in functions with effects."""
 from pathlib import Path
+import struct
 import sys
 import tempfile
 
@@ -250,16 +251,16 @@ def check_untyped_cleanup(exe, root):
 
     for op, reg in (("31 c0", "eax"), ("48 29 c0", "rax"), ("b8 00000000", "eax")):
         brief = views(op)
-        assert brief.count(") { "+reg+"=0; ret }")==2 and "goto " not in brief, brief
+        assert brief.count(") ret ["+reg+"=0]")==2 and "goto " not in brief, brief
         assert brief.count("[rcx]=edx")==1 and brief.count("[rcx+4]=edx")==1, brief
     mixed = views(mixed=True)
-    assert mixed.count(") { eax=0; ret }")==2 and mixed.endswith(
-        "if (r8d) {\n [rcx+4]=edx\n ret\n}\neax=0\nret"), mixed
+    assert mixed.count(") ret [eax=0]")==2 and mixed.endswith(
+        "if (r8d) {\n [rcx+4]=edx\n ret\n}\nret [eax=0]"), mixed
     for options in (dict(value="30 c0"), dict(value="31 d0"), dict(value="8b 01"),
                     dict(value="31 c0 89 41 08"), dict(ending="48 83 c4 20 5e c3"),
                     dict(ending="48 83 c4 20 5b c2 0800"), dict(note="1007 ; check failure\n")):
         kept = views(**options)
-        assert "=0; ret }" not in kept, (options, kept)
+        assert "ret [" not in kept, (options, kept)
 
     # The entry jumps over the link update. The common failure exit
     # must not execute the successful store after the loop.
@@ -270,8 +271,179 @@ def check_untyped_cleanup(exe, root):
     before, brief, after = run(exe, path, ["decompile 1000 64", "explain 1000 64", "decompile 1000 64"])
     assert before == after and "goto L101b" in text(before), before
     assert text(brief) == ("rbx=rcx\nwhile (true) {\n rcx=rbx\n if (mem8[rbx+8] == 6) break\n"
-                           " rax=[rbx+32]\n if (!rax || rax == rbx) { eax=0; ret }\n"
+                           " rax=[rbx+32]\n if (!rax || rax == rbx) ret [eax=0]\n"
                            " rbx=rax\n}\n[rdx]=rcx\nret"), brief
+
+
+def check_split_cleanup(exe, root):
+    path = root/"split.dll"
+
+    def views(value="31 c0", leaf=False, bridge=False, bypass=0, note="", normal=""):
+        # The two failed checks enter the assignment. Success bypasses it
+        # and enters the first restore (or the plain RET in a leaf).
+        saved = b"" if leaf else bytes.fromhex("53 48 83 ec 20")
+        end = b"\xc3" if leaf else bytes.fromhex("48 83 c4 20 5b c3")
+        fallback = bytes.fromhex(value)
+        failed = len(saved)+2
+        common = failed+len(fallback)
+        checks = common+(2 if bridge else len(end))
+        code = saved+bytes((0xeb, checks-failed))+fallback
+        code += b"\xeb\x00" if bridge else end
+        for check in ("48 85 c9", "89 11 85 d2"):
+            code += bytes.fromhex(check)
+            code += bytes((0x74, (failed-len(code)-2) % 256))
+        code += bytes.fromhex("89 51 04 "+normal)
+        if bridge:
+            code = code[:common+1]+bytes((len(code)-checks,))+code[checks:]+end
+        else:
+            code += bytes((0xeb, (common+bypass-len(code)-2) % 256))
+        path.write_bytes(program([code])[0])
+        full, brief, raw, again = run(exe, path, ["decompile 1000 48", "explain 1000 48",
+                                                 "function-asm 1000 48", "decompile 1000 48"], note)
+        assert full == again and text(raw).count("ret")==1, (full, raw, again)
+        return brief
+
+    for leaf, bridge in ((False, False), (True, False), (False, True)):
+        for op, write in (("31 c0", "eax=0"), ("b8 02000000", "eax=2"), ("4c 89 c0", "rax=r8")):
+            q = views(op, leaf, bridge)
+            brief = text(q)
+            assert "result?" not in q["scope"] and "return " not in brief, q
+            assert brief.count(") ret ["+write+"]")==2 and "goto " not in brief, q
+            assert brief.count("[rcx]=edx")==1 and brief.endswith("[rcx+4]=edx\nret"), q
+
+    typed = views("44 89 c0", note="1000 u8 post(Item* item, u32 count, u32 fallback)\n",
+                  normal="89 d0")
+    assert text(typed).count(") return u8(fallback)")==2 and "goto " not in text(typed), typed
+    assert text(typed).endswith("return u8(count)"), typed
+
+    for issue in (dict(bypass=4), dict(bypass=5), dict(value="89 e0"), dict(value="8b 01"),
+                  dict(value="31 c0 11 41 08"), dict(value="b0 01"), dict(value="31 c0 89 41 08"),
+                  dict(note="1007 ; failure path\n"), dict(note="1009 ; shared restore\n")):
+        result = views(**issue)
+        assert "ret [" not in text(result), (issue, result)
+        if "note" in issue:
+            assert text(result).count(issue["note"].split("; ")[1].strip())==1, result
+
+    # The outer condition already skips the whole body. Keep its fallback
+    # even though the immediately preceding instruction is an unconditional
+    # jump to RET. Only the nested check gets a new conditional exit.
+    guarded = bytes.fromhex("48 85 c9 74 10 85 d2 75 07 89 11 45 85 c0 74 05 89 51 04 eb 02 31 c0 c3")
+    path.write_bytes(program([guarded])[0])
+    first, brief, again, page, raw = run(exe, path, ["decompile 1000", "explain 1000", "decompile 1000",
+                                                   "explain 1000 1 3", "asm @1 2"])
+    assert first==again and text(first).count("goto L1015")==1, first
+    assert text(brief)==("if (rcx) {\n if (!edx) {\n  [rcx]=edx\n  if (!r8d) ret [eax=0]\n"
+                         " }\n [rcx+4]=edx\n ret\n}\neax=0\nret"), brief
+    assert page["lines"]==[{"rva":0x100b,"text":"  if (!r8d) ret [eax=0]"}], page
+    assert [row["rva"] for row in raw["lines"]]==[0x100b, 0x100e], raw
+
+
+def check_shared_jumps(exe, root):
+    path = root/"jumps.dll"
+
+    def views(value="44 89 c0", note="", prefix=b""):
+        # A short and a near jump reach the same register assignment.
+        # The write of 42 is not the value returned on either path.
+        action = bytes.fromhex(value+" 48 83 c4 20 5b c3")
+        code = bytes.fromhex("53 48 83 ec 20 eb")+bytes([len(action)])+action
+        code += bytes.fromhex("85 d2 74 07 b8 2a000000 eb")
+        code += (7-len(code)-1).to_bytes(1, "little", signed=True)
+        code += bytes.fromhex("89 11")+prefix+b"\xe9"
+        code += (7-len(code)-4).to_bytes(4, "little", signed=True)
+        path.write_bytes(program([code])[0])
+        first, brief, again, raw = run(exe, path, ["decompile 1000", "explain 1000", "decompile 1000",
+                                                 "function-asm 1000"], note)
+        assert first==again and text(raw).count("ret")==1, raw
+        return text(brief)
+
+    # A single post-dominating return is shorter if both arm bodies fit
+    # an if/else. The original write is visible in either layout.
+    untyped = views()
+    assert "goto " not in untyped and "eax=42" in untyped and untyped.endswith("return r8d"), untyped
+    signature = "1000 u8 post(Item* item, u32 n, u32 fallback)\n"
+    typed = views(note=signature)
+    assert typed.count("return u8(fallback)")==2 and "eax=42" in typed, typed
+    for row, ip in ((2, 0x1019), (5, 0x101d)):
+        page, raw = run(exe, path, [f"explain 1000 1 {row}", "asm @1 1"], signature)
+        assert page["lines"][0]["rva"]==raw["lines"][0]["rva"]==ip, (page, raw)
+        assert text(raw).startswith("jmp ") and text(raw).endswith("1007"), raw
+
+    assert views("48 8d 04 11", note="1000 u64 post()\n").count("return rcx+rdx")==2
+    assert views("48 8b 04 11").count("mem64[rcx+rdx]")==1
+    marked = views(note="1019 ; original jump\n")
+    assert marked.count("original jump")==1 and marked.count("goto L1007")==2, marked
+    prefixed = views(prefix=b"\xf2")
+    assert "bnd jmp" in prefixed and prefixed.count("return r8d")==1, prefixed
+
+
+def check_switch_exits(exe, root):
+    path = root/"choices.dll"
+
+    def views(start="", end="c3", cases=(0x18, 0x20, 0x18, 0x30), default=0x30,
+              first="b8 0b000000", work="", note="", callee=""):
+        # Repeated selectors can enter the same arm. Its final JMP crosses
+        # unreachable padding to the next decoded instruction at +0x40.
+        code = bytearray(b"\xcc"*0x70)
+        code[:0x0e] = bytes.fromhex("4c 8d 05 59 00 00 00 0f b6 02 83 f8 03 77")
+        code[0x0e] = default-15
+        code[0x0f:0x18] = bytes.fromhex("49 63 04 80 4c 01 c0 ff e0")
+        for ip, action in ((0x18, first), (0x20, "b8 16000000"), (0x30, "b8 21000000")):
+            arm = bytes.fromhex(action+" eb")
+            code[ip:ip+len(arm)+1] = arm+bytes([0x40-ip-len(arm)-1])
+        tail = bytes.fromhex(work+" "+end)
+        code[0x40:0x40+len(tail)] = tail
+        struct.pack_into("<4i", code, 0x60, *(ip-0x60 for ip in cases))
+        if callee:
+            # This case restores RBX and jumps to the next function.
+            code[0x18:0x20] = bytes.fromhex("89 11 5b e9 5f000000")
+        functions = [bytes.fromhex(start)+code]
+        if callee:
+            functions.append(bytes.fromhex(callee))
+        path.write_bytes(program(functions)[0])
+        full, brief, raw, again = run(exe, path, ["decompile 1000 64", "explain 1000 64",
+                                                 "function-asm 1000 64", "decompile 1000 64"], note)
+        assert full==again and "jmp rax" in text(raw) and text(raw).count("ret")==1, (full, raw)
+        t = text(brief)
+        entry = 0x1000+len(bytes.fromhex(start))
+        assert "switch (" in t and f"default:+0x{entry+default:x}" in t, t
+        for ip in set(cases+(default,)):
+            assert f":+0x{entry+ip:x}" in t and t.count(f"L{entry+ip:x}:")==1, t
+        return t
+
+    for start, end in (("", "c3"), ("53", "5b c3"), ("53 48 83 ec 20", "48 83 c4 20 5b c3")):
+        t = views(start, end)
+        assert "push" not in t and "pop" not in t and "goto " not in t and t.count("ret")==3, t
+        assert all(t.count("eax="+n)==1 for n in ("11", "22", "33")), t
+
+    # The default and two selectors reach the assignment itself. It must
+    # remain there, even when other arms can spell out the same short exit.
+    direct = (0x18, 0x20, 0x40, 0x40)
+    t = views(cases=direct, default=0x40, work="31 c0")
+    assert "L1040: eax=0" in t and "return " not in t and "eax=11" in t and "eax=22" in t, t
+    for start, end, address, op in (("53", "5b c3", 0x1041, "pop rbx"),
+                                    ("53 48 83 ec 20", "48 83 c4 20 5b c3", 0x1045, "add rsp")):
+        t = views(start, end, cases=direct, default=0x40)
+        marker = f"L{address:x}: ret"
+        assert marker in t and "pop" not in t, t
+        row = next(i for i, line in enumerate(t.splitlines()) if marker in line)
+        page, raw = run(exe, path, [f"explain 1000 1 {row}", "asm @1 1"])
+        assert page["lines"][0]["rva"]==raw["lines"][0]["rva"]==address, (page, raw)
+        assert text(raw).startswith(op), raw
+    load = views(work="48 8b 00")
+    assert load.count("rax=[rax]")==1 and "L1040:" in load, load
+    fifth = views(first="48 8b 44 24 28")
+    assert fifth.count("rax=[rsp+40]")==1 and "goto " not in fifth, fifth
+    assert "goto L1040" in views(first="48 8b 44 24 20")
+    marked = views(note="101d ; marked branch\n")
+    assert marked.count("marked branch")==1 and "goto L1040" in marked, marked
+    for callee, saved in (("03 c1 c3", False), ("11 c1 c3", True)):
+        tail = views("53", "5b c3", callee=callee)
+        assert tail.count("jmp +0x1080")==1 and ("push rbx" in tail)==saved, tail
+    for bad in (views("53", "5e c3"), views("53", "5b c3", first="48 8b 44 24 28"),
+                views("53", "5b 83 c0 01 c3", cases=direct, default=0x40),
+                views("53 48 83 ec 20 11 c9", "48 83 c4 20 5b c3"),  # ADC needs SUB flags
+                views("53 48 83 ec 20", "48 83 c4 20 5b c3", cases=(0x18, 0x20, 0x44, 0x44), default=0x40)):
+        assert "push rbx" in bad and "pop" in bad, bad
 
 
 def check_vector_temporaries(exe, root):
@@ -431,6 +603,9 @@ if __name__ == "__main__":
         check_restored_results(Path(sys.argv[1]).resolve(), Path(tmp))
         check_shared_values(Path(sys.argv[1]).resolve(), Path(tmp))
         check_untyped_cleanup(Path(sys.argv[1]).resolve(), Path(tmp))
+        check_split_cleanup(Path(sys.argv[1]).resolve(), Path(tmp))
+        check_shared_jumps(Path(sys.argv[1]).resolve(), Path(tmp))
+        check_switch_exits(Path(sys.argv[1]).resolve(), Path(tmp))
         check_common_exits(Path(sys.argv[1]).resolve(), Path(tmp))
         check_guarded_results(Path(sys.argv[1]).resolve(), Path(tmp))
         check_computed_results(Path(sys.argv[1]).resolve(), Path(tmp))

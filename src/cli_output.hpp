@@ -513,6 +513,7 @@ inline dfa::NativeAnswer read_native_addresses(const dfa::SessionLookup &lookup,
                     catch (const std::exception &e) { result.error=e.what(); }
                 } else {
                     request.reader_entries=previous.reader_entries;
+                    request.terse_blocks=compact;
                     result=lookup(request);
                 }
                 if (mode == dfa::NativeMode::Session && result.error.empty())

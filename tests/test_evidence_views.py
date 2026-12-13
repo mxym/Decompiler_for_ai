@@ -983,7 +983,8 @@ def check(exe, root):
     assert query("--xref=108c")["lines"]==[{"rva":0x1000+len(prefix)-2,"text":"indirect-jump"}]
     _,after_outline=session("explain entry\nnext\n")
     assert after_outline==query("--explain=entry",f"--native-skip={overview['next_skip']}")
-    assert "0:+0x1084" not in str(overview["lines"]) and "0:+0x1084" in str(after_outline["lines"])
+    assert "[0,2,4,6]:+0x1084" not in str(overview["lines"])
+    assert "[0,2,4,6]:+0x1084" in str(after_outline["lines"])
     full=query("--decompile=entry","--native-limit=4096")["lines"]
     page=query("--decompile=entry","--native-skip=7","--native-limit=12")
     def logical_rows(lines):

@@ -1800,14 +1800,14 @@ bool FlowSession::switch_default(FlowRange range,std::uint32_t target) {
     return false;
 }
 
-NativeAnswer FlowSession::body(FlowRange range, NativeMode mode, unsigned limit, unsigned skip,bool overview) {
+NativeAnswer FlowSession::body(FlowRange range, NativeMode mode, unsigned limit, unsigned skip,BodyFormat format) {
     auto &fn=state->function_for(range);
     const auto &code=fn.code;
-    const bool show=overview && mode==NativeMode::Explain && !skip && limit>=default_native_limit;
+    const bool show=format.overview && mode==NativeMode::Explain && !skip && limit>=default_native_limit;
     if (show && !fn.outline) fn.outline=function_outline(state->image,code);
     const unsigned count=show ? static_cast<unsigned>(fn.outline->size()) : 0;
     auto result=state->body_pages.page(state->image,range,fn.offsets,code.ops,code.switches,code.transfers,
-                                       code.labels,code.incoming,code.partial,mode,limit-count,skip,count!=0);
+                                       code.labels,code.incoming,code.partial,mode,limit-count,skip,{count!=0,format.terse});
     if (count && result.error.empty()) {
         result.lines.insert(result.lines.begin(),fn.outline->begin(),fn.outline->end());
         result.outline_rows=count;

@@ -623,7 +623,7 @@ NativeAnswer query_image(const native::Image &image, const std::filesystem::path
             if (prepare && !flow) flow.emplace(image,gpu);
             if (flow) listing=flow->body_listing(range,prepare);
             if (listing && listing->ops.size()>4096)
-                return flow->body(range,mode,limit,skip,request.overview);
+                return flow->body(range,mode,limit,skip,{request.overview,request.terse_blocks});
         }
         std::list<native::RecentFunction>::iterator slot;
         if (recent) {
@@ -638,7 +638,7 @@ NativeAnswer query_image(const native::Image &image, const std::filesystem::path
         bool large=false;
         auto result=native::explain_function(image,start,end,mode,limit,skip,recent ? &*slot : nullptr,start!=entry,
                                               whole && mode!=NativeMode::Fields ? &large : nullptr,
-                                              request.overview && from.empty() && !case_index,listing);
+                                              {request.overview && from.empty() && !case_index,request.terse_blocks},listing);
         if (large) {
             if (recent) {
                 // A full-function listing replaces this 4096-instruction probe.
@@ -648,7 +648,7 @@ NativeAnswer query_image(const native::Image &image, const std::filesystem::path
                 recent->splice(recent->end(),*recent,slot);
             }
             if (!flow) flow.emplace(image,gpu);
-            return mode==NativeMode::FunctionAssembly ? flow->assembly(range,limit,skip) : flow->body(range,mode,limit,skip,request.overview);
+            return mode==NativeMode::FunctionAssembly ? flow->assembly(range,limit,skip) : flow->body(range,mode,limit,skip,{request.overview,request.terse_blocks});
         }
         locations.qualify(result,verified);
         if (external_default && result.error.empty()) result.scope+="; switch default in separate runtime function";

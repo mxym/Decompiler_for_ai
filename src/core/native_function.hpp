@@ -194,8 +194,8 @@ struct BodyRow {
     RegionForm region = RegionForm::None;
     std::uint8_t result_bits = 0;
     union {
-        // Conditional rows only. A one-based row id, never a pointer
-        // into a vector that another layout pass could reallocate.
+        // Conditional rows and compact JMP exits. A one-based row id,
+        // never a pointer into a vector a layout pass could reallocate.
         std::uint32_t inline_action = 0;
         std::uint32_t first_case;
         // CallSetup only. One-based entry register per move (three bits).
@@ -222,10 +222,10 @@ struct BodyRow {
 };
 struct FunctionBody {
     std::vector<BodyRow> rows;
-    // A verified register clear and RET can be shared or written out at
-    // conditional exits. Decide only after seeing the loop layout.
+    // A verified register write and RET can be shared or written out at
+    // individual exits. Decide only after seeing the loop layout.
     struct Cleanup {
-        std::size_t label,clear,ret;
+        std::size_t label,write,ret; // write==ret for a single proven return expression
         bool fall,keep_label;
         std::vector<std::size_t> sites;
     };
@@ -253,10 +253,14 @@ struct FunctionBody {
 };
 void compact_results(const Image &image,const FunctionCode &code,FunctionBody &body,
                      std::span<const std::uint32_t> hidden);
+std::string status_return(const BodyRow &write);
 void inline_cleanups(const Image &image,const FunctionCode &code,FunctionBody &body,
                      std::span<const FunctionBody::Cleanup> cleanups);
 void bind_stack_inputs(const Image &image,const Project &types,FunctionCode &code);
 void compact_frame(const Image &image,const FunctionCode &code,FunctionBody &body);
+std::optional<std::uint32_t> shared_epilogue(const Image &image,const FunctionCode &code,
+                                             std::uint32_t first,std::uint32_t last);
+std::string compact_operation(const Image &image,const FunctionCode &code,FunctionBody &body,BodyRow row);
 bool frame_tail(const Image &image,const FunctionCode &code,std::uint32_t ip,const FunctionOp &op);
 bool frame_flags_used(const Image &image,const FunctionCode &code,std::uint32_t ip,const FunctionOp &op);
 void structure_regions(const Image &image,const FunctionCode &code,FunctionBody &body);
@@ -264,8 +268,10 @@ void compact_alternatives(const Image &image,const FunctionCode &code,FunctionBo
 void compact_loops(const Image &image,const FunctionCode &code,FunctionBody &body);
 void compact_joins(const Image &image,const FunctionCode &code,FunctionBody &body);
 void layout_branches(const Image &image,const FunctionCode &code,FunctionBody &body,bool go);
+std::string register_choice(const Image &image,const FunctionCode &code,const BodyRow &head,
+                            const BodyRow &left,const BodyRow &right,bool taken,const std::string *pair);
 std::string branch_expression(const Image &image,const FunctionCode &code,const BodyRow &test,
-                              bool taken,const BodyRow *call);
+                              bool taken,const BodyRow *input);
 std::optional<unsigned> go_retry_inputs(const Image &image,const FunctionCode &code);
 void compact_go_stack(const Image &image,const FunctionCode &code,FunctionBody &body);
 void identify_results(const Image &image,const FunctionCode &code,FunctionBody &body,std::uint32_t entry);
@@ -332,7 +338,7 @@ std::vector<NativeLine> switch_outline(const std::map<std::uint32_t,SwitchTable>
                                        const std::function<bool(std::uint32_t)> &reached);
 NativeAnswer explain_function(const Image &image, std::uint32_t start, std::optional<std::uint32_t> end,
                               NativeMode mode, std::uint32_t limit, std::uint32_t skip, RecentFunction *recent = nullptr,
-                              bool fragment = false, bool *large = nullptr,bool overview=false,
+                              bool fragment = false, bool *large = nullptr,BodyFormat format={},
                               const FlowListing *listing=nullptr);
 
 // Each function keeps its row offsets. All large functions in the session
@@ -349,6 +355,6 @@ struct LargeBodyPages {
                       const std::map<std::uint32_t,SwitchTable> &switches, const TransferNotes &transfers,
                       std::span<const std::uint32_t> labels,
                       std::span<const std::uint32_t> incoming, const std::string &partial,
-                      NativeMode mode, std::uint32_t limit, std::uint32_t skip,bool overview=false);
+                      NativeMode mode, std::uint32_t limit, std::uint32_t skip,BodyFormat format={});
 };
 } // namespace dfa::native

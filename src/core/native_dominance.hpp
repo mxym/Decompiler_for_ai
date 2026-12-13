@@ -18,7 +18,10 @@ class ReverseDominators {
 public:
     template<class Successors>
     ReverseDominators(unsigned target, std::span<const unsigned> offsets, std::span<const unsigned> parents,
-                      Successors successors) : rank(offsets.size() - 1) {
+                      Successors successors, std::vector<unsigned> *postorder = nullptr) : rank(offsets.size() - 1) {
+        // A layout over a whole function also needs the finishing order.
+        // Produce it during numbering instead of traversing every edge twice.
+        if (postorder) nodes.reserve(offsets.size());
         // Number the reverse DFS without using the host call stack. The edge
         // cursor uses a field that is free until we build semidominator buckets.
         auto enter = [&](unsigned block, unsigned parent) {
@@ -31,6 +34,7 @@ public:
         for (auto v = enter(target, 0); v;) {
             auto &node = nodes[v];
             if (node.next == offsets[node.block + 1]) {
+                if (postorder) postorder->push_back(node.block);
                 node.next = 0;
                 v = node.parent;
             } else {

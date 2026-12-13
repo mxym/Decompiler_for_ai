@@ -1,0 +1,303 @@
+"""Static x86-64 comparisons with scheduled moves. The fixtures are never executed."""
+from pathlib import Path
+import re
+import sys
+import tempfile
+
+from test_native_callsite import run, text
+from test_native_query import program
+
+
+def views(exe, path, bodies):
+    data, ips = program([bytes.fromhex(body) for body in bodies])
+    path.write_bytes(data)
+    replies = run(exe, path, [f"explain {ip:x} 40" for ip in ips])
+    return [text(reply) for reply in replies]
+
+
+def check_loop_steps(exe, root):
+    # Conditional transfers can re-enter the comparison without taking
+    # the increment. Such updates cannot become part of the latch.
+    def loop(step, compare, jump="75", prefix=""):
+        body = bytes.fromhex(f"89 01 {step} {compare} {jump}")
+        return bytes.fromhex(prefix)+body+bytes([255-len(body), 0xc3])
+
+    cases = [
+        loop("48 83 c0 01", "48 83 f8 7a"), loop("48 83 e8 01", "48 39 d0"),
+        loop("48 83 c0 08", "48 39 c2"), loop("83 c0 ff", "39 d0", "7f"),
+        loop("48 ff c0", "48 39 d0", "72"), loop("48 ff c8", "48 39 10"),
+        loop("48 83 c0 08", "48 39 d0", prefix="45 85 c0 74 06"),
+        loop("48 83 c0 08", "39 d0"), loop("48 83 c0 08", "48 39 c0"),
+    ]
+    data, ips = program(cases)
+    path = root/"increments.dll"
+    path.write_bytes(data)
+    pages = run(exe, path, [f"explain {ip:x} 40" for ip in ips] +
+                ["explain 1000 1 2", "asm @1 1", "decompile 1000 40", "explain 1000 40"])
+    rows = list(map(text, pages[:len(ips)]))
+    for i, predicate in enumerate(("++rax != 122", "--rax != rdx", "rdx != (rax+=8)",
+                                   "i32(--eax) > i32(edx)", "u64(++rax) < u64(rdx)")):
+        assert rows[i]=="do {\n [rcx]=eax\n} while ("+predicate+")\nret", rows[i]
+    assert "rax--\n} while ([rax] != rdx)" in rows[5], rows[5]
+    assert "rax+=8\nL" in rows[6] and "goto " in rows[6], rows[6]
+    assert "rax+=8\n} while (eax != edx)" in rows[7], rows[7]
+    assert "rax+=8\n} while (rax != rax)" in rows[8], rows[8]
+    step, asm, full, again = pages[-4:]
+    assert step["lines"][0]["rva"]==asm["lines"][0]["rva"]==0x1002
+    assert text(asm).startswith("add rax") and "++rax" not in text(full)
+    assert text(step)==rows[0].splitlines()[2] and text(again)==rows[0]
+
+
+def check_choices(exe, root):
+    # A chain of comparisons with a shared pair of exits. In each triple
+    # the last element is the selected result when the jump is taken.
+    def body(tests, prefix="", result=False):
+        code = bytearray.fromhex(prefix)
+        fixes = []
+        for op, jump, side in tests:
+            code += bytes.fromhex(op+" "+jump)
+            fixes.append((len(code), side))
+            code.append(0)
+        targets = {}
+        for value in (1-side, side):
+            targets[value] = len(code)
+            if result:
+                code += bytes.fromhex("b8")+value.to_bytes(4, "little")
+                code += bytes.fromhex("eb 05" if value!=side else "5d c3")
+            else:
+                code += bytes.fromhex("c7 02")+(100+value).to_bytes(4, "little")+b"\xc3"
+        for pos, value in fixes:
+            code[pos] = targets[value]-pos-1
+        return bytes(code)
+
+    def equals(op, *values):
+        return [(op+" "+v, "74", 1) for v in values]
+
+    group = [("83 f8 08", "74", 1), ("83 f8 04", "7f", 0), ("83 f8 01", "7d", 1)]
+    codes = [
+        body(group), body(group, "55 48 89 e5 89 11 8b 01", True),
+        body(equals("3c", "09", "0d", "0a")), body(equals("80 fc", "09", "20")),
+        body(equals("48 83 f8", "ff", "00", "01")), body(equals("66 83 f8", "ff", "00", "01")),
+        body([("83 f8 00", "7c", 0), ("83 f8 03", "72", 1)]),
+        body([("3c fe", "72", 0), ("3c ff", "76", 1)]),
+        body(equals("80 39", "09", "0d", "0a")),  # three actual memory reads
+        body([("83 f8 09", "74", 1), ("83 c0 01 83 f8 0a", "74", 1)]),
+        body([("83 f8 09", "74", 1), ("80 fc 11", "74", 1)]),  # high byte
+        body([("83 f8 09", "74", 1), ("83 f9 0a", "74", 1)]),  # other register
+        body(group, "45 85 c0 74 05"),  # independent entry after the first comparison
+        # Signed split, then unsigned bounds in both subtrees.
+        bytes.fromhex("3c 00 7c 0a 3c 08 74 11 3c 03 76 0d eb 04 3c fe 73 07 "
+                      "c7 02 64 00 00 00 c3 c7 02 65 00 00 00 c3"),
+    ]
+    data, ips = program(codes)
+    path = root/"choices.dll"
+    path.write_bytes(data)
+    replies = run(exe, path, [f"{cmd} {ip:x} 48" for ip in ips
+                              for cmd in ("decompile", "explain", "decompile")])
+    assert replies[::3] == replies[2::3]
+    rows = [text(reply) for reply in replies[1::3]]
+    for i, expr in ((0, "eax not in {1..4,8}"), (2, "al not in {9,10,13}"), (3, "ah not in {9,32}"),
+                    (4, "i64(rax) not in {-1..1}"), (5, "i16(ax) not in {-1..1}")):
+        assert rows[i]==f"if ({expr}) {{\n mem32[rdx]=100\n ret\n}}\nmem32[rdx]=101\nret", rows[i]
+    assert "eax=bool(eax in {1..4,8})\npop rbp\nreturn eax" in rows[1], rows[1]
+    assert rows[6].startswith("if (u32(eax) <= 2) {\n mem32[rdx]=101"), rows[6]
+    assert rows[7].startswith("if (u8(al) > 253) {\n mem32[rdx]=101"), rows[7]
+    assert rows[8].count("mem8[rcx]")==3, rows[8]
+    assert "eax+=1" in rows[9] and "eax != 10" in rows[9], rows[9]
+    assert "ah != 17" in rows[10] and "ecx != 10" in rows[11], rows[10:12]
+    assert all(" in {" not in r for r in rows[8:12])
+    assert "r8d && eax == 8" in rows[12] and "eax in {1..4}" in rows[12], rows[12]
+    assert rows[13]=="if (i8(al) not in {-2..3,8}) {\n mem32[rdx]=100\n ret\n}\nmem32[rdx]=101\nret", rows[13]
+
+
+def check_sparse(exe, root):
+    # A single set cannot fit. Each cut must leave the next comparison
+    # reachable on a miss and the same store reachable on every hit.
+    values = list(range(1, 256, 4))
+    code = bytearray()
+    for i, value in enumerate(values):
+        code += b"\x3d"+value.to_bytes(4, "little")+b"\x0f\x84"
+        code += (11*(len(values)-i-1)+7).to_bytes(4, "little")
+    code += bytes.fromhex("c7 02 64 00 00 00 c3 c7 02 65 00 00 00 c3")
+    path = root/"sparse.dll"
+    path.write_bytes(program([code])[0])
+    a, b, c = run(exe, path, ["explain 1000 40", "function-asm 1000 256", "explain 1000 40"])
+    assert a==c and text(b).count("cmp eax,")==len(values)
+    rows = [line.strip() for line in text(a).splitlines()]
+    groups = (len(rows)-4)//2
+    assert 1<groups<=4 and rows[groups:]==["mem32[rdx]=100", "ret"]+["}"]*groups+["mem32[rdx]=101", "ret"], rows
+    actual = []
+    for row in rows[:groups]:
+        match = re.fullmatch(r"if \(eax not in \{([0-9,]+)\}\) \{", row)
+        assert match, row
+        actual.extend(map(int, match[1].split(",")))
+    assert actual==values, actual
+
+
+def check_float(exe, root):
+    # The store is the fallthrough of Jcc. Unordered sets all three
+    # tested flags, even for quiet NaNs accepted by UCOMIS[SD].
+    jumps = (0x72, 0x73, 0x76, 0x77, 0x7a, 0x7b, 0x74, 0x75)
+    inputs = [(-1., 0.), (0., -0.), (1., 0.), (float("nan"), 0.), (0., float("nan"))]
+
+    def store(j, x, y):
+        pf = x != x or y != y
+        cf, zf = pf or x < y, pf or x == y
+        return not dict(zip(jumps, (cf, not cf, cf or zf, not (cf or zf), pf, not pf, zf, not zf)))[j]
+
+    forms = [
+        ("0f 2e 01 0f 28 d0", "xmm0.f32", "f32[rcx]", False),
+        ("66 0f 2f c1 8d 42 01", "xmm0.f64", "xmm1.f64", False),
+        ("c5 f8 2e c1 89 c8", "xmm0.f32", "xmm1.f32", False),
+        ("0f 2f c1 89 42 04", "xmm0.f32", "xmm1.f32", True),
+        ("66 0f 2e 01 0f 28 c2", "xmm0.f64", "f64[rcx]", True),
+    ]
+    cases = [(form, j) for form in forms for j in jumps]
+    rows = views(exe, root/"ordered.dll", [f"{form[0]} {j:x} 02 89 02 c3" for form, j in cases])
+    for ((_, a, b, saved), j), body in zip(cases, rows):
+        exprs = {}
+        for term, test in [(f"{a} >= {b}", float.__ge__), (f"{a} > {b}", float.__gt__),
+                           (f"isunordered({a}, {b})", lambda x, y: x != x or y != y),
+                           (f"islessgreater({a}, {b})", lambda x, y: x < y or x > y)]:
+            values = [test(*pair) for pair in inputs]
+            exprs[term] = values
+            negated = "!"+term if term.startswith("is") else "!("+term+")"
+            exprs[negated] = [not v for v in values]
+        lines = body.splitlines()
+        assert lines[-2].startswith("if (") and lines[-2].endswith(") [rdx]=eax"), body
+        expr = lines[-2][4:-len(") [rdx]=eax")]
+        if saved:
+            assert lines[0].startswith("cond=") and expr in ("cond", "!cond"), body
+            outcomes = [v != (expr == "!cond") for v in exprs[lines[0][5:]]]
+        else:
+            assert "cond=" not in body, body
+            outcomes = exprs[expr]
+        assert outcomes == [store(j, *pair) for pair in inputs], (hex(j), body)
+        if "[rcx]" in b:
+            assert body.count("[rcx]") == 1, body
+
+
+def check_order(exe, root):
+    cases = [
+        "3b 05 42000000 8d 72 01 75 02 89 02 c3",   # RIP from the original comparison
+        "44 3b 8f e8020000 48 8d 34 c5 00000000 7f 02 89 02 c3",
+        "3b 41 04 89 51 04 74 02 89 02 c3",         # overwrite the compared cell
+        "3b 44 91 04 b6 07 75 02 89 02 c3",         # partial write to the index
+        "3b 41 04 b1 07 74 02 89 02 c3",            # partial write to the base
+        "84 c0 f3 0f 10 11 48 8b 01 74 02 89 02 c3",  # RAX overwrites AL
+        "0f 2f c1 89 02 8b 42 04 77 02 89 01 c3",
+        "0f 2e c1 0f 28 ca 72 02 89 02 c3",         # right FP operand overwritten
+        "0f 2e c9 8d 42 01 7a 02 89 02 c3",
+        "74 02 89 02 0f 2f c1 89 02 77 02 89 01 c3",  # entry at the comparison
+    ]
+    rows = views(exe, root/"measurements.dll", cases)
+    assert "esi=rdx+1\nif (eax == [image+0x1048])" in rows[0], rows[0]
+    assert "rsi=rax*8\nif (i32(r9d) <= i32([rdi+744]))" in rows[1], rows[1]
+    assert "cond=eax != [rcx+4]\n[rcx+4]=edx\nif (cond)" in rows[2] and rows[2].count("[rcx+4]")==2, rows[2]
+    assert "cond=eax != [rcx+rdx*4+4]\ndh=7\nif (!cond)" in rows[3], rows[3]
+    assert "cond=eax != [rcx+4]\ncl=7\nif (cond)" in rows[4], rows[4]
+    assert "cond=al\nxmm2={f32[rcx]}\nrax=[rcx]\nif (cond)" in rows[5], rows[5]
+    assert "cond=xmm0.f32 > xmm1.f32\n[rdx]=eax\neax=[rdx+4]\nif (!cond)" in rows[6], rows[6]
+    assert "cond=xmm0.f32 >= xmm1.f32\nxmm1=xmm2\nif (cond)" in rows[7], rows[7]
+    assert "if (!isnan(xmm1.f32))" in rows[8], rows[8]
+    label = rows[9].splitlines()[0].split()[-1]
+    assert label.startswith("L") and label+": cond=" in rows[9], rows[9]
+
+    # Independent assignments can reuse the temporary. An edge skipping
+    # the second assignment must not reuse the earlier decision.
+    pair = "0f 2f c1 89 02 77 {} 89 01 0f 2e c2 89 01 72 02 89 02 c3"
+    separate, shared = views(exe, root/"decisions.dll", [pair.format(d) for d in ("02", "07")])
+    uses = [line for line in separate.splitlines() if "cond" in line]
+    assert uses == ["cond=xmm0.f32 > xmm1.f32", "if (!cond) [rcx]=eax",
+                    "cond=xmm0.f32 >= xmm2.f32", "if (cond) [rdx]=eax"], separate
+    assert "cond" not in shared and "ucomiss" in shared and "CF" in shared, shared
+
+
+def check_results(exe, root):
+    cases = [
+        "83 e8 01 89 02 74 03 89 42 04 c3",
+        "80 e3 04 f3 0f 10 11 79 02 89 02 c3",
+        "66 41 ff c8 89 02 78 02 89 01 c3",
+        "d1 e0 89 02 75 02 89 01 c3",
+        "83 e8 01 b4 03 74 02 89 02 c3",                # AH
+        "83 e8 01 66 0f 7e c0 74 02 89 02 c3",          # MOVD to EAX
+        "83 e8 01 f3 0f 2c c6 74 02 89 02 c3",          # CVTTSS2SI to EAX
+        "83 e8 01 89 02 74 03 89 42 04 11 d0 c3",       # carry remains live
+        "83 e8 01 89 02 74 03 89 42 04 9f c3",          # LAHF
+        "ff c0 89 02 76 03 89 42 04 c3",                # INC preserves CF
+        "ff c0 89 02 74 03 89 42 04 11 d0 c3",
+        "d3 e0 89 02 75 02 89 01 c3",                   # shift count may be zero
+        "c1 e0 20 89 02 75 02 89 01 c3",
+    ]
+    dec, mask, narrow, shift, *raw = views(exe, root/"counters.dll", cases)
+    assert "eax-=1\n[rdx]=eax\nif (eax) [rdx+4]=eax" in dec, dec
+    assert "bl&=4\nxmm2={f32[rcx]}\nif (i8(bl) < 0)" in mask, mask
+    assert "r8w--\n[rdx]=eax\nif (i16(r8w) >= 0)" in narrow, narrow
+    assert "eax<<=1\n[rdx]=eax\nif (!eax)" in shift, shift
+    for body in raw:
+        assert "ZF" in body and body.startswith(("sub ", "inc ", "shl ")), body
+
+
+def check_latches(exe, root):
+    # The condition refers to the old counter, before the next iteration's
+    # value was copied into EDX. A bypass of the comparison invalidates it.
+    loop = "8d 42 ff 83 fa 09 89 c2 88 49 01 77 f3 "
+    count, fp, *raw = views(exe, root/"iterations.dll", [
+        loop+"c3", "89 02 0f 2f c1 0f 28 c2 76 f6 c3",
+        loop+"11 c8 c3", "74 06 "+loop+"c3", "74 0b "+loop+"c3"])
+    assert "cond=u32(edx) > 9\n edx=eax\n [rcx+1]=cl\n} while (cond)" in count, count
+    assert "cond=xmm0.f32 > xmm1.f32\n xmm0=xmm2\n} while (!cond)" in fp, fp
+    for body in raw:
+        assert "cmp edx, 9" in body and "cond=" not in body, body
+
+
+def check_observers(exe, root):
+    cases = [
+        "0f 2e c1 c5 fc 28 c2 72 02 89 02 c3",         # YMM alias
+        "0f 2e c1 0f 93 c0 72 02 89 02 c3",            # SETNB
+        "0f 2e c1 ff c0 76 02 89 02 c3",               # mixed provenance for CF and ZF
+        "0f 2e c1 0f 28 d0 7a 04 75 02 89 02 c3",      # shared with another branch
+        "74 03 0f 2e c1 0f 28 d0 72 02 89 02 c3",      # alternate entry at MOVAPS
+        "74 06 0f 2e c1 0f 28 d0 72 02 89 02 c3",      # alternate entry at JB
+    ]
+    cases += ["0f 2e 01 0f 28 d0 72 02 89 02 "+reader+" c3" for reader in ("11 d0", "9f", "9c 58")]
+    for body in views(exe, root/"observers.dll", cases):
+        assert "ucomiss" in body and "cond=" not in body and ".f32" not in body, body
+
+    # Only re-express stable register inputs after a second flags user.
+    # Neither flags producer nor the conditional write can disappear.
+    stable = ["39 d0 "+op+" 74 02 89 02 c3" for op in ("0f 95 01", "0f 45 d9", "0f 95 c4", "0f 45 c1")]
+    store, move, high_byte, register = views(exe, root/"shared.dll", stable)
+    assert "cmp eax, edx\nsetnz [rcx]\nif (eax != edx)" in store, store
+    assert "cmp eax, edx\ncmovnz ebx, ecx\nif (eax != edx)" in move, move
+    for body in (high_byte, register):
+        assert "cmp eax, edx" in body and "if (!ZF)" in body, body
+
+    # The two adjacent comparisons have identical branches. The second
+    # helper can still observe carry, so its caller must retain UCOMISS.
+    head = "0f 2e c1 72 02 89 02 e9 04000000"
+    dead, _, live, _ = views(exe, root/"totals.dll", [head, "03 c1 c3", head, "11 c8 c3"])
+    assert "if (xmm0.f32 >= xmm1.f32)" in dead and "ucomiss" not in dead, dead
+    assert "ucomiss" in live and "CF" in live, live
+
+
+def check_views(exe, root):
+    path = root/"samples.dll"
+    path.write_bytes(program([bytes.fromhex("0f 2e 01 0f 28 d0 72 02 89 02 c3")])[0])
+    full, move, gate, raw, brief, again, asm = run(exe, path, [
+        "decompile 1000 40", "explain 1000 1", "next", "asm @1 2",
+        "explain 1000 40", "decompile 1000 40", "function-asm 1000 40"])
+    assert full == again and "ucomiss" in text(full) and "CF" in text(full), full
+    assert move["lines"][0]["rva"]==0x1003 and gate["lines"][0]["rva"]==0x1006
+    assert text(raw).startswith("jb ") and text(brief)==text(move)+"\n"+text(gate)+"\nret"
+    assert "inline assembly" not in brief["scope"]
+    assert [r["text"].split()[0] for r in asm["lines"]] == ["ucomiss", "movaps", "jb", "mov", "ret"]
+
+
+if __name__ == "__main__":
+    exe = Path(sys.argv[1]).resolve()
+    with tempfile.TemporaryDirectory() as folder:
+        for check in (check_choices, check_sparse, check_loop_steps, check_float, check_order,
+                      check_results, check_latches, check_observers, check_views):
+            check(exe, Path(folder))
+    print("[PASS] scheduled comparisons, unordered outcomes, aliasing and status users")

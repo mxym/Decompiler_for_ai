@@ -6,6 +6,7 @@ import tempfile
 
 from test_native_callsite import run, text
 from test_native_debug import metadata, with_elf
+from test_native_elf_exits import invoice, wrapper
 from test_native_query import program
 
 
@@ -100,7 +101,141 @@ def check(exe, root):
     assert "original invoice copy" in result and "rbx=order" in result, result
 
 
+def check_terminal_path(exe, root):
+    path = root / "invoice.so"
+
+    def views(data, note=""):
+        path.write_bytes(data)
+        brief, full, raw = run(exe, path, ["explain 1000 64", "decompile 1000 64", "function-asm 1000 64"], note)
+        assert "push(rbx)" in text(full) and "push rbx" in text(raw), (full, raw)
+        return text(brief)
+
+    # The terminal import retains its setup and call. Only the ordinary
+    # returning path must have a balanced frame.
+    for direct in (True, False):
+        q = views(invoice(indirect=not direct))
+        assert "push" not in q and "pop" not in q and q.count("abort")==1 and q.count("call")==1, q
+        assert "rbx=rdi" in q and "eax=[rbx+24]" in q and "ret" in q, q
+    wrong_pop = invoice()
+    wrong_pop[0x20f] = 0x5d
+    for data in (wrong_pop, wrapper(), invoice(extra=True), invoice(name="invoice_stop"), invoice(register=True)):
+        q = views(data)
+        assert "push rbx" in q and "pop" in q, q
+    q = views(invoice(), "100f ; keep restore\n")
+    assert "push rbx" in q and q.count("keep restore")==1, q
+
+
+def check_fixed_exits(exe, root):
+    path = root/"saved.dll"
+
+    def views(code, records, project=""):
+        image, _ = program([code])
+        if records:
+            info = bytes.fromhex(records)
+            pdata = struct.unpack_from("<I", image, 0x98+136)[0]
+            struct.pack_into("<I", image, len(image)-4, pdata+12)
+            for off in (48, 56):
+                struct.pack_into("<I", image, 0x98+240+off, 12+len(info))
+            image += info
+        path.write_bytes(image)
+        full, brief, raw, again = run(exe, path, ["decompile 1000 64", "explain 1000 64",
+                                                 "function-asm 1000 64", "decompile 1000 64"], project)
+        assert full == again and "push" in text(full) and "pop rbx" in text(raw), (full, raw)
+        return brief
+
+    # The unknown call might have additional stack arguments. Its XMM
+    # save and reload must still appear exactly once, around all the work.
+    setup = "53 48 83 ec 40 0f 29 74 24 30 "
+    work = "48 89 cb 0f 28 f1 0f 11 44 24 20 48 85 c9 74 05 ff d2 48 89 19 "
+    tail = "0f 28 74 24 30 48 89 d8 48 83 c4 40 5b c3"
+    code = setup+work+tail
+    proof = "01 0a 04 00 0a 68 03 00 05 72 01 30"
+    q = views(bytes.fromhex(code), proof)
+    body = text(q)
+    assert "rsp=entry.rsp-72" in q["scope"] and "push" not in body and "pop" not in body, q
+    terms = ("aligned128[rsp+48]=xmm6", "[rsp+32]=xmm0", "call rdx", "[rcx]=rbx",
+             "xmm6=aligned128[rsp+48]", "return rbx")
+    assert all(body.count(s)==1 for s in terms), q
+    assert list(map(body.index, terms))==sorted(map(body.index, terms)), q
+    for bad in (code.replace("44 24 20", "44 24 28"),    # crosses the XMM save
+                code.replace("44 24 20", "44 24 40"),    # overwrites pushed RBX
+                code.replace("48 89 cb", "48 8d 5c 24 20"),  # stack address escapes
+                code.replace("74 05", "74 0a"),          # skips the reload
+                code.replace("48 85 c9", "48 11 c9")):   # ADC reads allocation flags
+        q = views(bytes.fromhex(bad), proof)
+        assert "push" in text(q) and "entry.rsp" not in q["scope"], q
+    for records in ("", proof.replace("68 03", "68 02")):
+        assert "push" in text(views(bytes.fromhex(code), records))
+    marked = views(bytes.fromhex(code), proof, "1005 ; save vector\n")
+    assert "push" in text(marked) and text(marked).count("save vector")==1, marked
+
+    # Ten independent checks share exactly one normal epilogue. The
+    # escaped local prevents hiding the frame. Keep the actions visible
+    # once, in the order in which every normal return executes them.
+    def checks(end="0f 28 74 24 30 48 83 c4 40 5b c3", step=0, extra=""):
+        body = b""
+        for i in range(10):
+            test = bytes.fromhex("45 85 c0" if i%2 else "85 c9")
+            store = bytes.fromhex("89 43")+bytes([4*(i%3)])
+            skip = len(store)+len(body)+(step if i==0 else 0)
+            body = test+b"\x74"+bytes([skip])+store+body
+        return bytes.fromhex(setup+"48 8d 5c 24 20 "+extra)+body+bytes.fromhex(end)
+
+    code = checks()
+    brief = views(code, proof)
+    rule = "before ret { xmm6=aligned128[rsp+48]; rsp+=64; pop rbx }"
+    t = text(brief)
+    assert t.count(rule)==1 and "goto" not in t and t.count(") ret")==9, brief
+    assert t.count("]=eax")==10 and t.endswith("ret"), brief
+    row = t.splitlines().index(rule)
+    page, raw = run(exe, path, [f"explain 1000 1 {row}", "asm @1 1"])
+    ip = 0x1000+len(code)-11
+    assert page["lines"]==[{"rva":ip, "text":rule}], page
+    assert raw["lines"][0]["rva"]==ip and text(raw).startswith("movaps xmm6,"), raw
+    for bad in (checks(step=5),  # one path skips the XMM reload
+                checks(extra="85 c9 75 01 c3"),  # distinct return
+                checks("0f 28 74 24 20 48 83 c4 40 5b c3"),  # mismatched spill
+                checks("0f 28 74 24 30 89 03 48 83 c4 40 5b c3"),  # observable store
+                checks("0f 28 74 24 30 48 83 c4 38 5b c3")):  # mismatched allocation
+        kept = text(views(bad, proof))
+        assert "before ret" not in kept and "pop rbx" in kept, kept
+    for records in ("", proof.replace("68 03", "68 02")):
+        assert "before ret" not in text(views(code, records))
+    assert "before ret" not in text(views(code, proof, "1005 ; keep save\n"))
+
+    # A recursive function passes a pointer to one private qword. Follow
+    # the live alias from the entry, the LEA, and the return from the call.
+    def recursive(reg=0, read="", before="", after="", slot="20", other="", offset=0, store=None):
+        load = read or ("48 8b 01", "48 8b 02", "49 8b 00")[reg]
+        head = bytes.fromhex("53 48 83 ec 30 "+load+" 48 85 c0 74")
+        lea = (" 48 8d 4c 24 ", " 48 8d 54 24 ", " 4c 8d 44 24 ")[reg]
+        store = "48 89 44 24 "+slot if store is None else store
+        send = bytes.fromhex(before+lea+slot+" "+store+" "+other+" e8")
+        arm = send+struct.pack("<i", offset-len(head)-1-len(send)-4)+bytes.fromhex(after+" eb 02")
+        return head+bytes([len(arm)])+arm+bytes.fromhex("31 c0 48 83 c4 30 5b c3")
+
+    proof = "01 05 02 00 05 52 01 30"
+    for reg, name in enumerate(("rcx", "rdx", "r8")):
+        q = views(recursive(reg), proof)
+        assert "rsp=entry.rsp-56" in q["scope"] and "push" not in text(q), q
+        for term in ("rax=["+name+"]", name+"=rsp+32", "[rsp+32]=rax", "call +0x1000"):
+            assert text(q).count(term)==1, q
+    killed = views(recursive(slot="28", after="89 d1 48 89 cb"), proof)
+    assert "push" not in text(killed) and "ecx=edx" in text(killed), killed
+    for issue in (dict(read="48 8b 41 08"), dict(read="48 89 11 48 8b 01"),
+                  dict(read="67 48 8b 01"), dict(before="48 89 cb"), dict(before="b1 00"),
+                  dict(before="48 8b 44 24 60"), dict(after="48 89 cb"), dict(other="48 89 cb"),
+                  dict(store="89 44 24 20"), dict(store="48 89 44 24 28"), dict(store=""),
+                  dict(store="74 05 48 89 44 24 20"),
+                  dict(slot="18"), dict(slot="30"), dict(offset=5)):
+        q = views(recursive(**issue), proof)
+        assert "push" in text(q) and "entry.rsp" not in q["scope"], (issue, q)
+    assert "push" in text(views(recursive(), proof.replace("52", "42")))
+
+
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as tmp:
         check(Path(sys.argv[1]).resolve(), Path(tmp))
+        check_terminal_path(Path(sys.argv[1]).resolve(), Path(tmp))
+        check_fixed_exits(Path(sys.argv[1]).resolve(), Path(tmp))
     print("[PASS] balanced branch frames and saved parameters")

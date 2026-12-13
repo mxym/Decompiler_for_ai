@@ -65,6 +65,7 @@ struct NativeRequest {
     std::uint64_t selected_reader = 0;
     // A compact continuation can have just one unfinished batch member.
     bool function_batch = false;
+    bool terse_blocks = false;
 };
 // Reference lookups may run alongside a foreground query within the visitor's
 // lifetime. Other queries share interactive state and must be serialized.

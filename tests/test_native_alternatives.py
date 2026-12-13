@@ -42,12 +42,12 @@ def check(exe, root):
         assert other["rva"] == entry + 12 and last["rva"] == entry + 18
     outside, joined, returned, both = [row["text"] for row in rows[-4:]]
     assert "{" not in outside and f"goto L{side+9:x}" in outside, outside
-    assert joined=="if (!r8d) ret\nif (ecx) {\n mem32[rdx]=1\n ret\n}\nmem32[rdx]=2\nret", joined
+    assert joined=="if (!r8d) ret\nif ecx {\n mem32[rdx]=1\n ret\n}\nmem32[rdx]=2\nret", joined
     physical = subprocess.check_output([exe, path, "--session"], input=f"decompile {shared:x} 40\n".encode())
     shared_text = "\n".join(row["text"] for row in json.loads(physical)["lines"])
     assert f"goto L{shared+23:x}" in shared_text and f"L{shared+23:x}:" in shared_text, shared_text
     assert "\n ret\n}\nmem32[rdx]=2" in returned, returned
-    assert "if (edx && ecx) {" in both and "} else {" in both, both
+    assert "if edx && ecx {" in both and "} else {" in both, both
 
     # A final INT3 has no local fall-through within this recorded extent.
     # It still carries an explicit interruption warning. An earlier INT3 or
@@ -97,9 +97,9 @@ def check_regions(exe, root):
     assert len(answers) == len(commands) and all("error" not in x for x in answers), answers
     rows = [answer["lines"][0] for answer in answers]
     text = [r["text"] for r in rows]
-    assert text[0] == "if (ecx) {\n [rdx]=eax\n if (r8d) [rdx+4]=eax\n [rdx+8]=eax\n}\nret", text[0]
+    assert text[0] == "if ecx {\n [rdx]=eax\n if (r8d) [rdx+4]=eax\n [rdx+8]=eax\n}\nret", text[0]
     assert text[1] == text[0].replace(" [rdx+8]=eax\n", ""), text[1]
-    assert text[2].startswith("do {\n") and "\n ecx--\n} while (ecx)\nret" in text[2], text[2]
+    assert text[2].startswith("do {\n") and "\n ecx--\n} while ecx\nret" in text[2], text[2]
     assert text[3] == text[0].replace("}\nret", "} else {\n [rdx+12]=eax\n}\nret"), text[3]
     assert "\n  if (r8d != 0) mem32[rdx+4] = eax;" in text[len(sites)], text[len(sites)]
     for mode in range(2):
@@ -117,6 +117,50 @@ def check_regions(exe, root):
         for i, offset in enumerate(offsets):
             j = start + len(offsets) + 2*i
             assert rows[j] == pages[i] and rows[j+1]["rva"] == pages[i]["rva"] == sites[3]+offset, rows[j:j+2]
+
+
+def check_assignment_choices(exe, root):
+    from test_native_callsite import run, text
+
+    def arms(left, right, end="c3", test="85 c9"):
+        a, b = bytes.fromhex(left), bytes.fromhex(right)
+        return (bytes.fromhex(test+" 74")+bytes([len(a)+2])+a+
+                bytes([0xeb, len(b)])+b+bytes.fromhex(end))
+
+    yes = [
+        (arms("89 02", "44 89 02"), "mem32[rdx]=(ecx ? eax : r8d)"),
+        (arms("8b 42 04 89 02", "c7 02 01000000", "31 c0 c3"), "mem32[rdx]=(ecx ? [rdx+4] : 1)"),
+        (arms("8b 02 83 e8 01", "41 8b 00", "89 01 c3"), "eax=(ecx ? [rdx] - 1 : [r8])"),
+        (arms("f3 0f 10 02", "f3 41 0f 10 00"), "xmm0={(ecx ? f32[rdx] : f32[r8])}"),
+        (arms("f2 0f 10 02", "f2 41 0f 10 00"), "xmm0={(ecx ? f64[rdx] : f64[r8])}"),
+        (arms("f3 0f 10 c1", "f3 0f 10 c2"), "xmm0.f32=(ecx ? xmm1.f32 : xmm2.f32)"),
+        # The PCs of the two stores differ by nine bytes.
+        (arms("89 05 40000000", "44 89 05 37000000"), "mem32[image+0x{:x}]=(ecx ? eax : r8d)"),
+    ]
+    no = [
+        arms("89 02", "66 89 02"),                     # width
+        arms("89 02", "41 89 00"),                     # base
+        arms("89 02", "44 89 42 04"),                  # displacement
+        arms("89 04 4a", "44 89 04 8a"),               # scale
+        arms("89 05 40000000", "44 89 05 40000000"),   # distinct RIP-relative cells
+        arms("f3 0f 10 02", "f3 0f 10 c2"),           # clear vs preserve high lanes
+        arms("f3 0f 10 02", "f2 0f 10 02"),
+        arms("f3 0f 10 02", "f3 0f 10 0a"),
+        arms("8b 02 83 e8 01", "41 8b 00", "11 c8 c3"),  # carry read at the join
+        arms("89 02", "44 89 02", test="ff 0a"),          # update of the same cell
+        bytes.fromhex("45 85 c0 74 04")+yes[0][0],         # second entry to the store
+    ]
+    image, ips = program([body for body, _ in yes]+no)
+    path = root/"choices.dll"
+    path.write_bytes(image)
+    replies = run(exe, path, [f"{mode} {ip:x} 40" for ip in ips for mode in ("explain", "decompile")])
+    for ip, (_, expected), small, full in zip(ips, yes, replies[::2], replies[1::2]):
+        if "{:x}" in expected:
+            expected = expected.format(ip+0x4a)
+        assert text(small).splitlines()[0] == expected and small["lines"][0]["rva"] == ip, small
+        assert "} else {" in text(full), full
+    for small in replies[2*len(yes)::2]:
+        assert " ? " not in text(small), small
 
 
 def check_status_reads(exe, root):
@@ -149,6 +193,202 @@ def check_status_reads(exe, root):
                               bytes.fromhex("85 d2 9f c3")])[0])
     q, = run(exe, path, ["decompile 1000 40"])
     assert "flags = cmp32(ecx, 4);" in text(q), q
+
+    # Each transfer targets the following aligned function. INC supplies
+    # ZF to another branch but the original carry reaches both of its arms.
+    tail = "e9 04000000"
+    call = "e8 04000000 "
+    split = before+"ff c2 74 02 "
+    pairs = [
+        (before+tail, "03 c1 c3", True),
+        (before+tail, "11 c8 c3", False),                 # ADC
+        (before+tail, "85 d2 9f c3", False),              # TEST leaves AF undefined
+        (before+tail, "85 d2 74 02 9f c3 c3", False),     # unknown path to LAHF
+        (before+call+"c3", "f3 0f 59 c0 c3", True),       # MULSS preserves flags
+        (before+call+"11 c8 c3", "f3 0f 59 c0 c3", False),
+        (before+call+"c3", "f3 0f 59 c0 0f 45 c3 c3", False),
+        (split+"89 12 e9 0e000000", "03 c1 c3", True),
+        (split+"eb 02 89 12 e9 0c000000", "03 c1 c3", True),
+        (split+"11 c8 e9 0e000000", "03 c1 c3", False),
+        (split+"eb 02 11 c8 e9 0c000000", "03 c1 c3", False),
+        ("83 39 04 74 02 89 01 "+tail, "03 c1 c3", True),
+        ("83 39 04 89 01 74 02 89 02 e9 02000000", "03 c1 c3", False),
+        ("83 f9 04 89 c1 74 02 89 02 e9 02000000", "03 c1 c3", False),
+    ]
+    image, ips = program([bytes.fromhex(body) for a, b, _ in pairs for body in (a, b)])
+    path.write_bytes(image)
+    replies = run(exe, path, [f"{mode} {ip:x} 40" for ip in ips[::2] for mode in ("explain", "decompile")])
+    for (_, _, fold), small, full in zip(pairs, replies[::2], replies[1::2]):
+        assert "flags = cmp32(" in text(full), full
+        assert text(small).startswith("if (" if fold else "cmp "), small
+    # Never re-read the operand after the store or register assignment.
+    assert text(replies[-6]).count("mem32[rcx] != 4") == 1
+    for q in (replies[-4], replies[-2]):
+        assert "if (!ZF)" in text(q), q
+
+    # One path reaches a flag-killing ADD. The other passes through a
+    # local TEST before a distinct helper observes undefined AF via LAHF.
+    path.write_bytes(program([bytes.fromhex(code) for code in (
+        "83 f9 04 74 07 85 d2 e9 14000000 e9 1f000000", "9f c3", "03 c1 c3")])[0])
+    q, = run(exe, path, ["explain 1000 40"])
+    assert text(q).startswith("cmp ecx, 4\n"), q
+
+
+def check_shared_comparisons(exe, root):
+    from test_native_callsite import run, text
+
+    # Both conditional jumps read the same flags. ADC keeps the carry
+    # live on one path, so only the MOV variants may elide the CMP.
+    comparisons = {"7c":"i32(edx) >= 4", "72":"u32(edx) >= 4", "73":"u32(edx) < 4",
+                   "7e":"i32(edx) > 4", "7f":"i32(edx) <= 4"}
+    cases = ["83 fa 04 74 0a "+jump+" 04 "+store+" 01 c3 cc 89 51 04 c3 44 89 41 08 c3"
+             for store in ("89", "11") for jump in comparisons]
+    # Independent MOV and LEA preserve the operands. A partial write to
+    # either byte of DX, an aliasing LEA, or another entry invalidates them.
+    cases += [prefix+" 7c 04 89 01 c3 cc 89 51 04 c3" for prefix in
+              ("83 fa 04 89 d0", "83 fa 04 8d 42 02", "83 fa 04 b2 03", "83 fa 04 b6 03",
+               "83 fa 04 8d 52 02", "74 05 83 fa 04 89 d0")]
+    image, ips = program([bytes.fromhex(code) for code in cases])
+    path = root/"two-branches.dll"
+    path.write_bytes(image)
+    rows = [text(r) for r in run(exe, path, [f"explain {ip:x} 40" for ip in ips])]
+    count = len(comparisons)
+    for i, expr in enumerate(comparisons.values()):
+        for t in (rows[i], rows[i+count]):
+            assert "edx != 4" in t and expr in t, t
+            assert all(t.count(store)==1 for store in ("[rcx]", "[rcx+4]", "[rcx+8]")), t
+        assert "cmp edx" not in rows[i], rows[i]
+        assert "cmp edx, 4" in rows[i+count] and "adc " in rows[i+count], rows[i+count]
+    for t in rows[2*count:2*count+2]:
+        assert "i32(edx) >= 4" in t and "cmp edx" not in t, t
+    for t in rows[2*count+2:]:
+        assert "cmp edx, 4" in t and "i32(edx)" not in t, t
+
+
+def check_lazy_inputs(exe, root):
+    from test_native_callsite import run, text
+
+    # No explicit jumps are left by the first layout. Fold the nested
+    # checks only when the next comparison consumes the exact load.
+    cases = (
+        ("8b 01", "85 c0", "74", "(eax=[rcx])"),
+        ("0f b6 01", "83 f8 3c", "74", "(eax=u8([rcx])) != 60"),
+        ("48 0f bf 01", "66 83 f8 ff", "74", "(rax=i16([rcx])) != -1"),
+        ("0f b6 01", "84 c0", "78", "i8((eax=u8([rcx]))) >= 0"),
+        ("8b 01", "83 f8 07", "72", "u32((eax=[rcx])) >= 7"),
+        ("8b 01", "0f ba e0 04", "72", "!((eax=[rcx]) & 16)"),
+        ("8b 01", "39 c2", "7c", "i32(edx) >= i32((eax=[rcx]))"),
+        ("0f b7 01", "66 a9 06 00", "74", "(eax=u16([rcx])) & 6"),
+        ("8b 01", "84 c0", "74", None),       # partial comparison
+        ("8a 01", "85 c0", "74", None),       # partial write
+        ("0f b6 01", "38 e0", "74", None),    # two aliases
+        ("0f b6 01", "84 e4", "75", None),    # high byte
+        ("8b 01", "39 c0", "74", None),       # would repeat the assignment
+        ("8b 01", "39 00", "77", None),       # address uses the new value
+    )
+    codes = []
+    for load, test, branch, _ in cases:
+        body = bytes.fromhex(f"{load} {test} {branch} 04 89 02 c3 cc 89 4a 04 c3")
+        codes.append(bytes.fromhex("48 85 c9 74")+bytes([len(body)-4])+body)
+    image, ips = program(codes)
+    path = root/"lazy-inputs.dll"
+    path.write_bytes(image)
+    replies = run(exe, path, [f"{cmd} {ip:x} 40" for ip in ips
+                              for cmd in ("decompile", "explain", "decompile")])
+    for i, (_, _, _, term) in enumerate(cases):
+        full, brief, again = replies[3*i:3*i+3]
+        assert full==again, (full, again)
+        t = text(brief)
+        assert t.count("[rcx]")==1 and t.count("[rdx]=eax")==1, brief
+        if term:
+            assert t.startswith("if (rcx && "+term+") {"), brief
+        else:
+            assert t.startswith("if (rcx) {") and t.count("if (")==2, brief
+
+
+def check_shared_assignments(exe, root):
+    from test_native_callsite import run, text
+
+    # Each branch makes a different write before the common read.
+    # A common opcode is insufficient if the base, displacement, width,
+    # destination or continuation differs.
+    def arms(last):
+        data = bytearray()
+        pending = []
+        for i, op in enumerate(("8b 42 18", "8b 42 18", last)):
+            if i!=2:
+                data += bytes.fromhex("41 83 f8")+bytes([i+1, 0x75, 8])
+            data += bytes.fromhex("89 4a")+bytes([4*i])+bytes.fromhex(op)
+            if i!=2:
+                data += b"\xeb\x00"
+                pending.append(len(data)-1)
+        for pos in pending:
+            data[pos] = len(data)-1-pos
+        return bytes(data)+bytes.fromhex("89 42 20 c3")
+
+    variants = ("8b 42 18", "8b 42 19", "8b 41 18", "8b 4a 18", "0f b7 42 18", "8b 42 18 c3")
+    image, ips = program([arms(op) for op in variants])
+    path = root/"shared-assignments.dll"
+    path.write_bytes(image)
+    rows = run(exe, path, [f"{cmd} {ip:x} 40" for ip in ips
+                           for cmd in ("function-asm", "explain", "function-asm")])
+    for i, ip in enumerate(ips):
+        assembly, brief, again = rows[3*i:3*i+3]
+        assert assembly==again and text(assembly).count("mov eax, [rdx+0x18]")>=2, assembly
+        t = text(brief)
+        assert all(t.count(write)==1 for write in ("[rdx]=ecx", "[rdx+4]=ecx", "[rdx+8]=ecx")), t
+        if not i:
+            assert t.count("eax=[rdx+24]")==1 and t.endswith("}\neax=[rdx+24]\n[rdx+32]=eax\nret"), t
+            assert "else if" in t and "goto" not in t, t
+        elif i==5:
+            assert t.count("eax=[rdx+24]")==2 and "eax=[rdx+24]\n  ret" in t, t
+            assert t.endswith("eax=[rdx+24]\n[rdx+32]=eax\nret"), t
+        else:
+            assert ("eax=[rdx+25]", "eax=[rcx+24]", "ecx=[rdx+24]", "eax=u16([rdx+24])")[i-1] in t, t
+
+
+def check_shared_flag_tails(exe, root):
+    from test_native_callsite import run, text
+
+    # Each arm writes a different field and then branches to the same
+    # two exits. Both ADCs observe the comparison's carry.
+    def pair(left="", right="", compare="39 f9", branch="74", first_test="39 f9"):
+        first = bytes.fromhex(f"89 42 10 {left} {first_test} 75")
+        second = bytes.fromhex(f"89 4a 14 {right} {compare} {branch}")
+        yes = bytes.fromhex("11 02 c3")
+        return (bytes.fromhex("45 85 c0 74")+bytes([len(first)+1+len(yes)])+
+                first+bytes([len(yes)+len(second)+1])+yes+
+                second+bytes([255-len(yes)-len(second)])+bytes.fromhex("11 42 04 c3"))
+
+    # For RIP-relative loads equal bytes mean *different* addresses.
+    load = "8b 05 00 01 00 00"
+    cases = [pair(), pair("0f b6 01", "0f b6 01"), pair(load, "8b 05 f0 00 00 00"),
+             pair(load, load), pair(compare="39 f1"), pair(branch="75"),
+             # Same RIP-relative location, incompatible transfer or operand.
+             pair(first_test="3b 0d 00 01 00 00", compare="3b 0d f2 00 00 00", branch="75"),
+             pair(first_test="3b 0d 00 01 00 00", compare="3b 35 f2 00 00 00")]
+    image, ips = program(cases)
+    path = root/"shared-flag-tails.dll"
+    path.write_bytes(image)
+    replies = run(exe, path, [f"{cmd} {ip:x} 40" for ip in ips
+                              for cmd in ("function-asm", "explain", "function-asm")])
+    for i, ip in enumerate(ips):
+        asm, brief, again = replies[3*i:3*i+3]
+        assert asm==again and text(asm).count("cmp ")==2, asm
+        t = text(brief)
+        assert t.count("[rdx+16]=eax")==t.count("[rdx+20]=ecx")==1 and t.count("adc ")==2, brief
+        if i>=6:
+            assert t.count("cmp ")==2 and t.count(f"[0x{0x140000000+ip+0x10e:x}]")==2, t
+        elif i<4:
+            assert t.count("cmp ecx, edi")==1 and "goto" not in t and "if (ecx == edi)" in t, t
+        else:
+            assert t.count("cmp ecx,")==2, t
+        if i==1:
+            assert t.count("eax=u8([rcx])")==1, t
+        if i in (2, 3):
+            assert t.count("eax=[image+")==i-1 and f"eax=[image+0x{ip+0x10e:x}]" in t, t
+        if i==3:
+            assert f"eax=[image+0x{ip+0x11e:x}]" in t, t
 
 
 def check_flag_paths(exe, root):
@@ -416,11 +656,10 @@ def check_conditional_entry(exe, root):
     commands += ["decompile 1000 50", "explain 1000 1", "next", "asm @1 1", "explain 1000 50"]
     replies = run(exe,path,commands)
     walk, two, direct, *extra = map(text,replies[:len(rows)])
-    assert walk.startswith("if (!edx) goto L1014\nwhile (mem32[rdx] != 3) {\n edx=[rdx]\n"), walk
-    assert walk.endswith(" if (!edx) return 0\n}\nreturn mem32[rdx]\nL1014:\nreturn 0"), walk
-    assert two.startswith("while (true) {\n if (!r8d) break\n if (!edx) break\n"), two
-    assert "goto" not in two and two.count("[rcx]=")==2, two
-    assert direct.startswith("if (!edx) goto ") and "while (" in direct, direct
+    assert walk == ("if (!edx) return 0\nwhile (mem32[rdx] != 3) {\n edx=[rdx]\n"
+                    " if (!edx) return 0\n}\nreturn mem32[rdx]"), walk
+    assert two == "while (r8d && edx) {\n [rcx]=eax\n edx--\n}\n[rcx]=edx\nret", two
+    assert direct == "if (edx) {\n while (mem32[rdx] != 3) {\n  edx=[rdx]\n }\n}\nret", direct
     # An entry at the test is valid. An entry at the update must
     # still bypass the test and keep its separate destination.
     bypass, update, store = extra[:3]
@@ -431,7 +670,7 @@ def check_conditional_entry(exe, root):
     assert store == ("if (r8d) {\n [rcx]=eax\n"
                      f" if (!edx) goto L{c+20:x}\n}}\nwhile (mem32[rdx] != 3) {{\n"
                      f" edx=[rdx]\n}}\nL{c+20:x}: ret"), store
-    assert extra[3].startswith("if (r8d && !edx) goto ") and "while (" in extra[3], extra
+    assert extra[3] == direct.replace("if (edx)", "if (!r8d || edx)"), extra
     full, first, second, ins, again = map(text,replies[len(rows):])
     assert "goto L100c" in full and "goto L1006" in full and walk==again, full
     assert walk.startswith(first+"\n"+second+"\n") and ins.startswith("cmp "), ins
@@ -458,8 +697,9 @@ def check_guarded_loops(exe, root):
     answers = run(exe, path, commands)
     header, load, merged, two, shared = map(text, answers[:len(rows)])
     assert header == "while (edx) {\n [rcx]=eax\n edx--\n if (!r8d) break\n}\nret", header
-    assert load.startswith("while (true) {\n eax=[rcx]\n if (!eax) break") and "goto" not in load, load
-    assert "if (!eax || !edx) break" in merged and "if (!r8d) break" in merged, merged
+    assert load == "while ((eax=[rcx])) {\n [rdx]=eax\n rcx+=4\n}\nret", load
+    assert merged == ("while ((eax=[rcx]) && edx) {\n [rdx]=eax\n rcx+=4\n"
+                      " if (!r8d) break\n}\nret"), merged
     assert two.count("if (!edx) break")==2 and "if (!r8d) continue" in two and "goto" not in two, two
     assert "while" not in shared and f"L{sites[4]+9:x}:" in shared, shared
     full, page, raw, again, full2 = answers[len(rows):]
@@ -481,8 +721,8 @@ def check_detached(exe, root):
     path = root/"prices.dll"
     path.write_bytes(image)
     commands = ["decompile 1000 30", "explain 1000 30", "decompile 1000 30", "explain 1000 30"]
-    commands += ["explain 1000 1"] + ["next"]*4
-    commands += ["explain 1000 1 1", "asm @1 1"]
+    commands += ["explain 1000 1", "next", "next"]
+    commands += ["explain 1000 1 0", "asm @1 2", "decompile 1000 1 5", "asm @1 1"]
     commands += [f"explain {ip:x} 40" for ip in sites[1:]]
 
     def query(args, project=None):
@@ -494,13 +734,16 @@ def check_detached(exe, root):
     rows = query(commands)
     physical, logical = rows[:2]
     assert rows[2:4] == rows[:2] and "goto L1008" in physical["text"], rows[:4]
-    assert logical["text"] == "if (!ecx) {\n [rdx]=eax\n}\n[rdx+8]=eax\nret", logical
-    assert "\n".join(row["text"] for row in rows[4:9]) == logical["text"]
-    assert [r["rva"] for r in rows[4:9]] == [0x1000,0x1008,0x100a,0x1004,0x1007]
-    assert rows[9] == rows[5] and rows[10] == {"rva":0x1008, "text":"mov [rdx], eax"}
+    assert logical["text"] == "if (!ecx) [rdx]=eax\n[rdx+8]=eax\nret", logical
+    assert "\n".join(row["text"] for row in rows[4:7]) == logical["text"]
+    assert [r["rva"] for r in rows[4:7]] == [0x1000,0x1004,0x1007]
+    # The guard stays at the test. Its detached write keeps its own
+    # anchor in the physical view, including across a change of mode.
+    assert rows[7] == rows[4] and rows[8] == {"rva":0x1000, "text":"test ecx, ecx"}
+    assert rows[9]["rva"] == 0x1008 and rows[10] == {"rva":0x1008, "text":"mov [rdx], eax"}
     both, tests, other = [r["text"] for r in rows[-3:]]
-    assert both == "if (ecx) {\n [rdx]=eax\n} else {\n [rdx+4]=eax\n}\n[rdx+8]=eax\nret", both
-    assert "if (!r8d || !ecx) {" in tests and "goto" not in tests, tests
+    assert both == "if ecx {\n [rdx]=eax\n} else {\n [rdx+4]=eax\n}\n[rdx+8]=eax\nret", both
+    assert tests == "if (!r8d || !ecx) [rdx]=eax\n[rdx+8]=eax\nret", tests
     assert f"L{sites[3]+13:x}:" in other, other
     note = root/"prices.dfa"
     note.write_text("1008 ; supplement\n")
@@ -525,12 +768,12 @@ def check_nested_arms(exe, root):
                                       input=("\n".join(commands)+"\n").encode(), timeout=30)
         return [json.loads(l)["lines"][0] for l in out.splitlines()]
 
-    inner = " if (r8d) {\n  [rdx+12]=eax\n  [rdx+16]=eax\n }\n"
+    inner = " if r8d {\n  [rdx+12]=eax\n  [rdx+16]=eax\n }\n"
     for i, ip in enumerate(sites[:2]):
         commands = [f"decompile {ip:x}", f"explain {ip:x} 30", f"decompile {ip:x}"]
         full, brief, again = run(commands)
         assert full == again and "goto" in full["text"], full
-        expected = ("if (ecx) {\n" + (inner if i else "") + " [rdx]=eax\n} else {\n" +
+        expected = ("if ecx {\n" + (inner if i else "") + " [rdx]=eax\n} else {\n" +
                     ("" if i else inner) + " [rdx+4]=eax\n}\n[rdx+8]=eax\nret")
         assert brief["text"] == expected, brief
         pages = run([f"explain {ip:x} 1"]+["next"]*(len(expected.splitlines())-1))
@@ -550,10 +793,10 @@ def check_detached_chain(exe, root):
     image, sites = program([bytes.fromhex(prefix+code) for prefix in ("", "85 c0 74 21 ", "85 c0 74 13 ")])
     path = root / "rates.dll"
     path.write_bytes(image)
-    offsets = [0,4,33,10,38,41,16,19,23,23,43,46,28,31,31,19,22]
+    offsets = [0,23,28,23,43,23,4,33,10,16,10,38,0,19,22]
     commands = ["decompile 1000 48", "explain 1000 48", "decompile 1000 48"]
     commands += ["explain 1000 1"] + ["next"]*(len(offsets)-1)
-    commands += ["explain 1000 1 3", "asm @1 1", "explain 1000 1 10", "asm @1 1"]
+    commands += ["explain 1000 1 8", "asm @1 1", "explain 1000 1 4", "asm @1 1"]
     commands += [f"explain {addr:x} 48" for addr in sites[1:]]
     raw = subprocess.check_output([exe,path,"--session-compact"], timeout=30,
                                   input=("\n".join(commands)+"\n").encode())
@@ -564,14 +807,15 @@ def check_detached_chain(exe, root):
     assert [row["rva"]-sites[0] for row in pages] == offsets, pages
     text = brief["text"]
     assert "\n".join(row["text"] for row in pages) == text and "goto" not in text, text
-    assert "if (r8d == 1) {\n  [rdx+12]=eax\n } else if (r8d == 2) {\n  [rdx+16]=eax" in text, text
-    assert "if (!r9d) {\n  [rdx+24]=eax\n } else {\n  [rdx+8]=eax" in text, text
+    assert text == ("if !ecx {\n if r9d {\n  [rdx+8]=eax\n } else {\n  [rdx+24]=eax\n }\n"
+                    "} else if r8d == 1 {\n [rdx+12]=eax\n} else if r8d != 2 {\n [rdx+4]=eax\n"
+                    "} else {\n [rdx+16]=eax\n}\n[rdx+20]=ecx\nret"), text
     assert rows[-5]["rva"]==0x100a and rows[-5]["text"].startswith("cmp r8d"), rows[-5]
     assert rows[-3]["rva"]==0x102b and rows[-3]["text"].startswith("mov "), rows[-3]
     side, join = rows[-2]["text"], rows[-1]["text"]
     assert side.count(f"goto L{sites[1]+37:x}")==2 and f"L{sites[1]+37:x}:" in side, side
-    assert join.startswith("if (eax) {") and join.endswith("}\n[rdx+20]=ecx\nret"), join
-    assert "goto" not in join and "} else if (r8d == 1) {" in join, join
+    assert join.startswith("if eax {") and join.endswith("}\n[rdx+20]=ecx\nret"), join
+    assert "goto" not in join and "} else if r8d == 1 {" in join, join
     for offset in (4, 8, 12, 16, 20, 24):
         assert join.count(f"[rdx+{offset}]=") == 1, join
 
@@ -600,7 +844,7 @@ def check_detached_exits(exe, root):
     # Only the returning alternative bypasses the common store.
     assert child == ("if (ecx) {\n [rcx]=eax\n} else {\n if (!r8d) {\n  [rdx]=ecx\n  ret\n }\n"
                      " [rdx]=eax\n}\n[rcx+4]=edx\nret"), child
-    assert shared == ("if (ecx) {\n [rcx]=eax\n} else {\n if (!r8d) {\n  [rdx]=ecx\n }\n"
+    assert shared == ("if (ecx) {\n [rcx]=eax\n} else {\n if (!r8d) [rdx]=ecx\n"
                       " [rdx]=eax\n}\n[rcx+4]=edx\nret"), shared
     assert shared.count("[rdx]=eax")==shared.count("[rdx]=ecx")==1, shared
     for note in ("1009 ; end of item\n", "1009 done\n"):
@@ -636,10 +880,14 @@ def check_shared_closes(exe, root):
         rows = [json.loads(x)["lines"][0] for x in raw.splitlines()]
         nested, joined, top, side, masked, signed, carry, shift = [r["text"] for r in rows[:len(sites)]]
         indent = " " if mode == "explain" else "  "
-        assert nested.count(") {") == 2 and "goto" not in nested, nested
+        def branches(s):
+            start = "if " if mode == "explain" else "if ("
+            return sum(line.lstrip().startswith(start) and line.endswith(" {") for line in s.splitlines())
+
+        assert branches(nested) == 2 and "goto" not in nested, nested
         assert "\n"+indent+"}\n}\n" in nested, nested
-        assert f"L{sites[1]+24:x}:" in joined and joined.count(") {") == 2, joined
-        assert top.startswith("while (") and "goto" not in top and "ecx--" in top, top
+        assert f"L{sites[1]+24:x}:" in joined and branches(joined) == 2, joined
+        assert top.startswith("while ecx {" if mode == "explain" else "while (") and "goto" not in top and "ecx--" in top, top
         assert "while" not in side and f"L{sites[3]+8:x}:" in side, side
         assert "if (ecx" in masked and "jz " not in masked, masked
         assert "if (i32(ecx) >= 0)" in signed, signed
@@ -674,7 +922,8 @@ def check_joined_paths(exe, root):
     for s in (side, entry, width, polarity):
         assert not s.startswith("while (ecx)") and s.count("[rdx]=")==s.count("[rdx+8]=")==1, s
     assert "if (ecx)" in split and "if (r8d)" in split and "goto" not in split, split
-    assert split.count("[rdx+4]=eax")==1 and split.count("} else {")==2, split
+    assert split == ("if (ecx) {\n [rdx]=eax\n} else if (r8d) {\n [rdx+8]=eax\n"
+                     "} else {\n [rdx+12]=eax\n}\n[rdx+4]=eax\nret"), split
     pages = run(exe, path, ["explain 1000 1"]+["next"]*(len(walk.splitlines())-1))
     assert "\n".join(map(text,pages)) == walk
     anchors = {text(r).strip():r["lines"][0]["rva"] for r in pages}
@@ -756,7 +1005,12 @@ if __name__ == "__main__":
         check_nested_arms(Path(sys.argv[1]).resolve(), Path(folder))
         check_detached_chain(Path(sys.argv[1]).resolve(), Path(folder))
         check_detached_exits(Path(sys.argv[1]).resolve(), Path(folder))
+        check_assignment_choices(Path(sys.argv[1]).resolve(), Path(folder))
         check_status_reads(Path(sys.argv[1]).resolve(), Path(folder))
+        check_shared_comparisons(Path(sys.argv[1]).resolve(), Path(folder))
+        check_lazy_inputs(Path(sys.argv[1]).resolve(), Path(folder))
+        check_shared_flag_tails(Path(sys.argv[1]).resolve(), Path(folder))
+        check_shared_assignments(Path(sys.argv[1]).resolve(), Path(folder))
         check_flag_paths(Path(sys.argv[1]).resolve(), Path(folder))
         check_float_pairs(Path(sys.argv[1]).resolve(), Path(folder))
         check_float_back_edges(Path(sys.argv[1]).resolve(), Path(folder))

@@ -26,6 +26,9 @@ struct BatchFunction {
     std::optional<FlowRange> range;
     std::uint32_t handler = 0;
 };
+struct BodyFormat {
+    bool overview=false,terse=false;
+};
 struct FlowListing;
 class FlowSession {
 public:
@@ -36,7 +39,7 @@ public:
     const FlowListing *body_listing(FlowRange range,bool prepare);
     InstructionPosition position(FlowRange range,std::uint32_t address,std::uint32_t *interior_start=nullptr);
     NativeAnswer calls(FlowRange range,unsigned limit,unsigned skip);
-    NativeAnswer body(FlowRange range, NativeMode mode, unsigned limit, unsigned skip, bool overview);
+    NativeAnswer body(FlowRange range, NativeMode mode, unsigned limit, unsigned skip, BodyFormat format);
     struct CaseTarget { std::uint32_t ip; bool alternate_entry; };
     std::optional<CaseTarget> case_target(FlowRange range,std::uint32_t at,std::uint32_t index);
     bool switch_default(FlowRange range,std::uint32_t target);
