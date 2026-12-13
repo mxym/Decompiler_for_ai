@@ -1,0 +1,358 @@
+"""Private scalar slots in small x64 billing functions; static fixtures only."""
+from ctypes import c_int32
+import struct
+
+from test_native_callsite import run, text
+from test_native_elf import image as elf_image
+from test_native_query import program
+
+
+def check(exe, root):
+    path = root/"leaf.dll"
+    decl = "1010 u32 price(u32 nItems, u32 unitCost, u32 tax)\n"
+    # Win64: RBP at the top of a fixed 16-byte allocation, not entry RSP.
+    start = "55 48 83 ec 10 48 8d 6c 24 10 "
+    end = " 48 83 c4 10 5d c3"
+
+    def pe(body, signature=decl, prefix=start, tail=end):
+        data, ips = program([b"\xc3", bytes.fromhex(prefix + body + tail)])
+        assert ips == [0x1000, 0x1010]
+        path.write_bytes(data)
+        return text(run(exe, path, ["explain 1010 80"], signature)[0])
+
+    # subtotal = nItems * unitCost; fee = subtotal > 1800 ? tax + 4 : tax ^ 8
+    # The arms overwrite EAX but both define the same new 32-bit local.
+    band = ("89 4d fc 89 55 f8 8b 45 fc 0f af 45 f8 89 45 f4 "
+            "81 7d f4 08 07 00 00 76 0b "
+            "44 89 c0 83 c0 04 89 45 f0 eb 09 "
+            "44 89 c0 83 f0 08 89 45 f0 "
+            "8b 45 f4 03 45 f0 6b c0 03")
+    expected = ["local1 = u32(nItems * unitCost)",
+                "local2 = local1 > 0x708 ? u32(tax + 4) : u32(tax ^ 8)",
+                "return u32((local1 + local2) * 3)"]
+    assert pe(band).splitlines() == expected
+    full, raw, row, anchor, next_row, branch = run(
+        exe, path, ["decompile 1010 80", "function-asm 1010 80",
+                    "explain 1010 1", "asm @1 1", "explain 1010 1 1", "asm @1 1"], decl)
+    assert text(full).splitlines() == [s+";" for s in expected]
+    assert "rbp" in text(raw) and not any(s in text(raw) for s in ("local1", "nItems"))
+    for part, asm, i, mnemonic in ((row, anchor, 0, "mov"), (next_row, branch, 1, "jbe")):
+        assert part["limited"] and text(part) == expected[i]
+        assert part["lines"][0]["rva"] == asm["lines"][0]["rva"]
+        assert text(asm).startswith(mnemonic), asm
+
+    signed = pe(band.replace("76 0b", "7e 0b"))
+    assert signed == "\n".join(expected).replace("local1 > 0x708", "i32(local1) > i32(0x708)")
+    # Same low bits, different signed comparison after the product wraps.
+    for value, outcomes in ((1800, (False, False)), (1801, (True, True)),
+                            (0x80000000, (True, False)), (0xffffffff, (True, False))):
+        assert (value > 1800, c_int32(value).value > 1800) == outcomes
+
+    for width, spill, sx, zx in ((8, "88 4d fe ", "be", "b6"), (16, "66 89 4d fe ", "bf", "b7")):
+        sig = f"1010 u32 adjust(i{width} delta)\n"
+        assert pe(spill+"0f "+sx+" 45 fe", sig) == f"return u32(i{width}(delta))"
+        assert pe(spill+"0f "+zx+" 45 fe", sig) == f"return u{width}(delta)"
+
+    # Negative differences: CWDE stops at EAX, CDQE propagates through
+    # RAX. For a low word of 0xffff that is 0xffffffff vs 0xffffffffffffffff.
+    byte = "88 4d f8 8a 45 f8 "
+    word = "66 89 4d f8 66 8b 45 f8 "
+    dword = "89 4d f8 8b 45 f8 "
+    wide = "1010 u64 adjust(u16 delta)\n"
+    assert pe(byte+"66 98", "1010 u16 adjust(u8 delta)\n") == "return u16(i8(delta))"
+    assert pe(word+"98", wide) == "return u64(u32(i16(delta)))"
+    assert pe(word+"98 48 98", wide) == "return u64(i32(u32(i16(delta))))"
+    assert pe(dword+"48 98", wide.replace("u16", "u32")) == "return u64(i32(delta))"
+    # A prior low write cannot establish the rest of AX/EAX. Even with
+    # a full EAX input, CBW alone cannot justify replacing the whole result.
+    for bad in (byte+"98", word+"48 98", byte+"66 98 48 98", dword+"66 98",
+                dword+"66 99", dword+"99", dword+"48 99"):
+        assert "[rbp" in pe(bad)
+
+    # A negative reciprocal occurs in leap-year arithmetic. The SHR must
+    # extract the product sign, not the sign of the original year.
+    year = "1010 u32 adjust(i32 year)\n"
+    load_year = "89 4d f8 48 63 45 f8 "
+
+    def reciprocal(m, shift):
+        return (load_year+"48 69 c0 "+struct.pack("<i", -m).hex()+
+                f" 48 89 c2 48 c1 ea 3f 48 c1 f8 {shift:02x} 01 d0")
+
+    for d, shift in ((641, 32), (10, 34), (100, 37), (400, 39), (1000000, 50)):
+        m = ((1 << shift) + d - 1) // d
+        assert 0 < ((m*d - (1 << shift)) << 31) < 1 << shift
+        code = reciprocal(m, shift)
+        assert pe(code, year) == f"return u32(i32(year) / -{d})"
+        if shift == 32:  # Logical and arithmetic shifts have identical low dwords here.
+            assert pe(code.replace("f8 20", "e8 20"), year) == f"return u32(i32(year) / -{d})"
+        for y in (-(1 << 31), -d-1, -d, -d+1, -1, 0, 1, d-1, d, d+1, (1 << 31)-1):
+            p = -m*y
+            assert -(1 << 63) <= p < (1 << 63)
+            assert (p >> shift) + (p < 0) == (1 if y < 0 else -1) * (abs(y) // d)
+
+    m = 0x51eb851f
+    code = reciprocal(m, 37)
+    assert pe(code.replace("01 d0", "01 c2 89 d0"), year) == "return u32(i32(year) / -100)"
+    for bad in (reciprocal(1 << 30, 32),       # exact: 4*(-2^30) >> 32 plus one gives 0
+                reciprocal(0x55555556, 32),    # INT_MIN: 715827883, not 715827882
+                reciprocal(m+1, 37),           # insufficient error bound
+                reciprocal(m, 31), reciprocal(m, 63),
+                code.removesuffix(" 01 d0"),   # no correction
+                code.replace("ea 3f", "ea 3e"),
+                code.replace("f8 25", "e8 25"),  # logical high shift
+                code.replace("01 d0", "c1 f9 1f 29 c8"),  # input sign mask
+                code.replace("48 89 c2", "48 63 d1"),     # input sign bit
+                code.replace("48 89 c2", "48 63 d1 48 69 d2 1f 85 eb 51"),  # opposite product
+                code.replace("48 89 c2", "48 63 d1 48 69 d2 99 99 99 99"),  # different product
+                code.replace("48 89 c2", "ff c1 48 63 d1 48 69 d2 e1 7a 14 ae"),  # changed input
+                code.replace("48 63 45 f8", "8b 45 f8"),  # no sign extension
+                code.replace("48 69 c0 e17a14ae", "ba e1 7a 14 ae 48 0f af c2")):  # positive u32
+        assert bad != code and " / " not in pe(bad, year), bad
+
+    # The result byte does not determine the comparison width or its sign.
+    # Clang sometimes masks its already-boolean result before MOVZX.
+    for bits, cmp in ((8, "88 4d f8 38 55 f8 "), (16, "66 89 4d f8 66 39 55 f8 "),
+                      (32, "89 4d f8 39 55 f8 "), (64, "48 89 4d f8 48 39 55 f8 ")):
+        sig = f"1010 u32 below(u{bits} lhs, u{bits} rhs)\n"
+        assert pe(cmp+"0f 9c c0 0f b6 c0", sig) == f"return (i{bits}(lhs) < i{bits}(rhs))"
+        assert pe(cmp+"0f 92 c0 24 01 0f b6 c0", sig) == "return (lhs < rhs)"
+    assert pe("48 89 4d f8 48 83 7d f8 ff 0f 94 c0 0f b6 c0", "1010 u32 same(i64 lhs)\n") == (
+        "return (u64(lhs) == 0xffffffffffffffff)")
+    mask = "89 4d fc f7 45 fc 08 00 00 00 0f 95 c1 80 e1 01 0f b6 c1"
+    assert pe(mask) == "return ((nItems & 8) != 0)"
+    row, anchor = run(exe, path, ["explain 1010 1", "asm @1 1"], decl)
+    assert text(anchor) == "setnz cl" and row["lines"][0]["rva"] == anchor["lines"][0]["rva"]
+    for tail in ("0f 92 c4 0f b6 c4",                # high byte
+                 "0f 92 c0 0f b6 c4",                # observes stale AH
+                 "0f 92 c0 0f b6 c1",                # different register
+                 "0f 92 c0 24 02 0f b6 c0",          # not identity
+                 "0f 92 c0 34 01 0f b6 c0",          # inverted
+                 "0f 92 c0 24 01 11 c2 0f b6 c0",    # AND flags consumed
+                 "0f 92 c0 24 01 0f b6 c0 83 d0 00", # still live after MOVZX
+                 "0f 92 c0",                         # stale high bits
+                 "0f 90 c0 0f b6 c0",                # overflow, not order
+                 "0f 92 c0 0f be c0",                # not MOVZX
+                 "0f 92 c0 0f b6 c8",                # not a return register
+                 "0f 92 45 f8 0f b6 45 f8"):         # writes memory
+        out = pe("89 4d f8 39 55 f8 "+tail)
+        assert "[rbp" in out and "local1" not in out, (tail, out)
+
+    arg = "1010 u64 total(u64 a, u64 b, u64 c, u64 d, u64 fee)\n"
+    add = "48 89 4d f8 48 8b 45 f8 48 03 45 30"
+    assert pe(add, arg) == "local1 = fee\nreturn u64(a + local1)"
+    assert "mem64[entry_rsp + 40]" in pe(add, arg.replace("u64 fee", "u32 fee"))
+    assert "mem64[entry_rsp + 40]" in pe(add, "")
+    # Every incoming load has its own row even if the first copy is dead.
+    twice = "89 4d fc 8b 45 30 8b 45 30 03 45 fc"
+    assert pe(twice, arg.replace("u64", "u32")) == "local1 = fee\nlocal2 = fee\nreturn u32(local2 + a)"
+
+    # A read/modify/write consumes the previous version. EAX snapshots the
+    # first sum before the second update; reading it as local2 would be wrong.
+    update = "89 4d fc 01 55 fc 8b 45 fc 83 45 fc 03 03 45 fc"
+    assert pe(update).splitlines() == ["local1 = u32(nItems + unitCost)",
+                                       "local2 = u32(local1 + 3)", "return u32(local1 + local2)"]
+    assert pe("89 4d fc 8b 45 fc 89 55 fc 03 45 fc") == (
+        "local1 = unitCost\nreturn u32(nItems + local1)")  # full redefinition, not +=
+    # The increment wraps in the slot *before* sign or zero extension.
+    for bits, op, sx, zx in ((8, "88 4d fe 80 45 fe 01", "be", "b6"),
+                             (16, "66 89 4d fe 66 83 45 fe 01", "bf", "b7")):
+        value = f"local1 = u{bits}(nItems + 1)\nreturn "
+        assert pe(op+" 0f "+sx+" 45 fe") == value+f"u32(i{bits}(local1))"
+        assert pe(op+" 0f "+zx+" 45 fe") == value+"local1"
+    for bad in ("89 4d fc 8b 45 fc 01 54 24 0c 03 45 fc",    # same address, different base
+                "89 4d fc 8b 45 fc 66 01 55 fc 03 45 fc",    # partial RMW
+                "89 4d fc 8b 45 fc f0 01 55 fc 03 45 fc",    # atomic operation
+                "89 4d fc 8b 45 fc 01 55 fc 13 45 fc",       # carry is consumed
+                "01 55 fc 8b 45 fc",                         # no prior value
+                band.replace("76 0b", "83 45 f4 01 76 0b")): # flags changed after CMP
+        out = pe(bad)
+        assert "[rbp" in out and "local1" not in out, out
+
+    # A rejected leaf must not publish a prefix of its recovered locals.
+    for extra in ("88 55 fd",                 # partial overwrite
+                  "89 54 24 0c",              # same address through RSP
+                  "48 8d 55 fc",              # address taken
+                  "48 89 e2",                 # alias of RSP
+                  "ff d2",                    # unknown callee
+                  "48 83 ec 08 48 83 c4 08",  # dynamic stack
+                  "8b 54 85 fc",              # indexed read
+                  "8b 55 f8",                 # uninitialized
+                  "0f b7 55 fc",              # overlapping narrow read
+                  "8b 12",                    # unrelated pointer
+                  "89 55 f8",                 # unread store
+                  "89 55 00",                 # saved frame pointer
+                  "67 8b 55 fc",              # wrong address width
+                  "89 c8 13 c2"):             # ADC consumes flags
+        out = pe("89 4d fc "+extra+" 8b 45 fc")
+        assert "[rbp-4]" in out and "local1" not in out, (extra, out)
+    for bad in (band.replace("89 45 f0 eb", "89 45 ec eb"),  # distinct arm locations
+                band.replace("76 0b", "70 0b"),              # JO not an ordering relation
+                band.replace("8b 45 f4 03", "90 90 90 03")): # EAX differs at join
+        out = pe(bad)
+        assert "[rbp" in out and "local1" not in out, out
+    assert "[rbp" in pe(band, tail=" 48 83 c4 08 5d c3")
+    assert "[rbp" in pe(band, decl.replace("tax", "local1"))
+
+    # A skipped update keeps the latest definition, not the entry spill.
+    guard = "89 4d fc 83 45 fc 02 83 7d fc 03 76 03 29 55 fc 8b 45 fc"
+    assert pe(guard).splitlines() == ["local1 = u32(nItems + 2)",
+                                      "local2 = local1 > 3 ? u32(local1 - unitCost) : local1",
+                                      "return local2"]
+    # Both arms supply EAX directly and join at the first restore.
+    terminal = "89 4d fc 3b 55 fc 73 07 8b 45 fc 03 c2 eb 05 8b 45 fc 2b c2"
+    assert pe(terminal) == "return (unitCost < nItems ? u32(nItems + unitCost) : u32(nItems - unitCost))"
+    for bad in (
+            guard.replace("76 03 29 55 fc", "76 06 8b 45 30 29 45 fc"),    # conditional input load
+            guard.replace("76 03 29 55 fc 8b", "76 05 89 c8 29 45 fc 03"), # EAX live on one arm
+            "83 f9 03 76 03 89 55 fc 8b 45 fc",                            # missing definition
+            terminal.replace("eb 05", "eb 09"),                            # skips stack restore
+            terminal.replace("8b 45 fc 2b c2", "8b 55 fc 2b d1"),         # no EAX on second arm
+            terminal.replace("8b 45 fc 2b c2", "8a 45 fc 2a c2")):        # AL only
+        out = pe(bad)
+        assert "[rbp" in out and "local1" not in out, out
+
+    # PUSH RAX as private space, with explicit ADD RSP,8 release. Its
+    # initial contents are unknown, even for the bytes not overwritten.
+    reserve, release = "55 50 48 89 e5 ", " 48 83 c4 08 5d c3"
+    pair = "89 4d 04 89 55 00 8b 45 04 03 45 00"
+    assert pe(pair, decl, reserve, release) == "return u32(nItems + unitCost)"
+    for bad in ("89 4d 04 8b 45 00",           # uninitialized half
+                "89 4d 04 48 8b 45 00",        # includes old bytes
+                "8b 45 04 89 4d 04 03 45 04", # read before definition
+                "89 4d 04 48 8d 55 04 8b 45 04",
+                "89 4d 04 ff d2 8b 45 04",    # call
+                "89 4d 04 cc 8b 45 04",       # trap
+                "89 4d 04 c3 8b 45 04"):      # early RET
+        assert "[rbp" in pe(bad, decl, reserve, release)
+    assert "[rbp" in pe(pair, decl, reserve, " 48 83 c4 10 5d c3")
+    assert "pop rcx" in pe(pair, decl, reserve, " 59 5d c3")
+    assert "pop rcx" in pe("89 4c 24 04 8b 44 24 04", decl, "50 ", " 59 c3")
+
+    # Optimized Win64: saving a second register moves both stack inputs.
+    # A 32-bit LEA observes only the low 32 bits of its base and index.
+    saved = "55 56 48 89 e5 "
+    restore = " 5e 5d c3"
+    order = "1010 u32 sale(u32 nItems, u32 b, u32 c, u32 d, u32 delivery, u32 tax)\n"
+    subtotal = "8b 75 38 8b 45 40 8d 04 70 03 c1"
+    assert pe(subtotal, order, saved, restore) == (
+        "local1 = delivery\nlocal2 = tax\nreturn u32(local2 + local1 * 2 + nItems)")
+    assert pe("8b 75 38 8d 04 71", order, saved, restore) == (
+        "local1 = delivery\nreturn u32(nItems + local1 * 2)")
+    for code, prefix, tail, signature in (
+            (subtotal, saved, " 5f 5d c3", order),                    # wrong restore
+            (subtotal, "55 48 89 e5 ", " 5d c3", order),            # unsaved RSI
+            ("03 75 38 8d 04 71", saved, restore, order),           # old RSI is not an argument
+            ("8b 75 38 48 8d 04 71", saved, restore, order),        # unknown high input
+            (subtotal, saved, restore, order.replace("u32 tax", "u8 tax"))):
+        out = pe(code, signature, prefix, tail)
+        assert "[rbp" in out and "local1" not in out, out
+
+    # ELF SysV permits a red-zone spill below entry RSP, not below -128.
+    target = root/"leaf.so"
+
+    def elf(body):
+        data, body = elf_image(), bytes.fromhex(body)
+        assert len(body) <= 16
+        data[0x220:0x220+len(body)] = body
+        for offset in (0x440, 0x540):
+            struct.pack_into("<Q", data, offset, len(body))
+        target.write_bytes(data)
+        signature = "add_tax u32 price(u32 cost, u32 b, u32 c, u32 d, u32 e, u32 f, u32 tax)\n"
+        return text(run(exe, target, ["explain add_tax 50"], signature)[0])
+
+    assert elf("89 7c 24 80 8b 44 24 80 03 44 24 08 c3") == "local1 = tax\nreturn u32(cost + local1)"
+    assert "[rsp" in elf("89 bc 24 7cffffff 8b 84 24 7cffffff c3")
+    assert elf("55 48 89 e5 8b 45 10 8d 04 47 5d c3") == "local1 = tax\nreturn u32(cost + local1 * 2)"
+    check_named(exe, root)
+
+
+def named_charge(version=5, issue="", intervals=None):
+    # A scalar formula with an indexed CFA and a source variable in [rsp].
+    # Use separate location ranges rather than inferring liveness across gaps.
+    from test_native_debug import indexed_frame, u32, with_elf
+    abbrev = bytes([
+        1, 0x11, 1, 0, 0,
+        2, 0x24, 0, 0x0b, 11, 0x3e, 11, 0, 0,
+        3, 0x2e, 1, 3, 8, 0x49, 19, 0x11, 1, 0x12, 6, 0x40, 24, 0, 0,
+        4, 5, 0, 3, 8, 0x49, 19, 0, 0,
+        5, 0x34, 0, 3, 8, 0x49, 19, 2, 24, 0, 0,
+        6, 0x34, 0, 3, 8, 0x49, 19, 2, 23, 0, 0,
+        7, 0x0b, 1, 0, 0, 0])
+    # sub rsp,24; fee = units * 3; return fee + units
+    prefix = "48 83 ec 18 8d 04 7f 89 04 24 "
+    body = {"rewrite": "8b 04 24 89 3c 24 03 04 24",
+            "narrow": "0f b7 04 24",
+            "call": "ff d7 8b 04 24",
+            "escape": "48 8d 14 24 8b 04 24"}.get(issue, "8b 04 24")
+    code = bytes.fromhex(prefix + body + " 01 f8 48 83 c4 18 c3")
+    va = 0x401020
+    header = struct.pack("<HBBI", 5, 1, 8, 0) if version == 5 else struct.pack("<HIB", 4, 0, 8)
+    info = bytearray(4) + header
+    info += b"\x01"
+    scalar = u32(len(info))
+    info += b"\x02\x04\x07\x03add_tax\0" + scalar + struct.pack("<QI", va, len(code)) + b"\x01\x9c"
+    info += b"\x04units\0" + scalar
+    loc = b"\x02\x91\x60"  # DW_OP_fbreg -32
+    label = {"collision": b"arg1", "register": b"eax"}.get(issue, b"fee")
+    sections = {}
+    if intervals is None:
+        info += b"\x05" + label + b"\0" + scalar + loc
+    else:
+        info += b"\x06fee\0" + scalar + u32(12)
+        rows = b"".join(struct.pack("<BQB", 8, va+start, size) + loc for start, size in intervals) + b"\0"
+        sections[".debug_loclists"] = struct.pack("<IHBBI", len(rows)+8, 5, 8, 0, 0) + rows
+    if issue == "duplicate":
+        info += b"\x05fee\0" + scalar + b"\x02\x91\x64"
+    if issue == "nested":
+        info += b"\x07\x05fee\0" + scalar + loc + b"\0"
+    if issue == "overlap":
+        info += b"\x05other\0" + scalar + b"\x02\x91\x62"
+    info += b"\0\0"
+    info[:4] = u32(len(info)-4)
+    data = with_elf({".debug_info": info, ".debug_abbrev": abbrev, **sections})
+    data[0x448:0x460] = bytes(24)  # Remove the sample's next symbol at 0x1030.
+    data[0x220:0x220+len(code)] = code
+    for off in (0x440, 0x540):
+        struct.pack_into("<Q", data, off, len(code))
+    rules = bytes([0x44, 0x0e, 24 if issue == "cfa" else 32, 0x40+len(code)-5, 0x0e, 8])
+    return indexed_frame(data, len(code), rules)
+
+
+def check_named(exe, root):
+    path = root/"charge.so"
+    expected = ["fee = u32(units * 3)", "return u32(fee + units)"]
+    for version, spans in ((4, None), (5, None), (5, [(7, 13)])):
+        path.write_bytes(named_charge(version, intervals=spans))
+        row, asm, full, raw, tail = run(
+            exe, path, ["explain 1020 1", "asm @1 1", "decompile 1020 40",
+                        "function-asm 1020 40", "explain 1020 1 1"])
+        assert "DWARF u32 add_tax(u32 units)" in row["scope"]
+        assert row["limited"] and text(row) == expected[0] and text(tail) == expected[1]
+        assert row["lines"][0]["rva"] == asm["lines"][0]["rva"] == 0x1027
+        assert text(asm) == "mov [rsp], eax"
+        assert text(full).splitlines() == [s+";" for s in expected]
+        assert "fee" not in text(raw) and "units" not in text(raw)
+
+    def brief(**options):
+        path.write_bytes(named_charge(**options))
+        return text(run(exe, path, ["explain 1020 40"])[0])
+
+    # A failed expression proof must not affect ordinary per-instruction
+    # names, including the case where only one access is in scope.
+    store_only = brief(intervals=[(7, 3)])
+    read_only = brief(intervals=[(10, 10)])
+    assert "mem32[&fee]=" in store_only and "eax=[rsp] + units" in store_only
+    assert "mem32[rsp]=" in read_only and "eax=fee + units" in read_only
+    for spans in ([(7, 6)], [(7, 3), (10, 10)]):
+        out = brief(intervals=spans)
+        assert "mem32[&fee]=" in out and "eax=fee + units" in out, out
+    for spans in ([], [(7, 10), (9, 8)], [(4, 23)]):
+        assert "fee" not in brief(intervals=spans)
+    for issue in ("collision", "register", "duplicate", "nested", "overlap", "cfa",
+                  "rewrite", "narrow", "call", "escape"):
+        out = brief(issue=issue)
+        assert "rsp" in out and "fee = " not in out and "local1" not in out, (issue, out)
+        if issue in ("nested", "overlap", "cfa"):
+            assert "fee" not in out, out
+    assert "fee=units" in brief(issue="rewrite")
+    assert "rdx=&fee" in brief(issue="escape")
