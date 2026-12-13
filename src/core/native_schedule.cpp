@@ -19,12 +19,12 @@ enum class StepKind { Skip, Action, Stop, Jump, Test };
 struct Step {
     StepKind kind=StepKind::Action;
     unsigned yes=none,no=none,block=none,incoming=0,compound=none;
-    bool leader=false,shared=false,case_entry=false,redirected=false;
+    bool leader=false,shared=false,case_entry=false,redirected=false,aligned=false;
 };
 struct Block {
     unsigned first=0,end=0,tail=0,yes=none,no=none,ip=0;
     unsigned loop=none,forward=0,weight=0;
-    unsigned table=none,parent=none;
+    unsigned table=none,parent=none,shortcut=none;
     bool header=false,shared=false,case_entry=false;
     bool own_yes=false,own_no=false;
     std::span<unsigned> pred;
@@ -43,6 +43,27 @@ struct Graph {
     std::vector<Block> blocks;
     std::vector<unsigned> offsets,edges,parents,order;
     std::optional<ReverseDominators> dom;
+    // Each test has at most one projectable input, the row immediately
+    // preceding it. Key by that choice, never by a vector element address.
+    struct Expressions {
+        struct Pair { bool projected; std::string text[2]; };
+        std::vector<unsigned> by_step;
+        std::vector<Pair> pairs;
+    };
+    Expressions *expressions=nullptr;
+    std::string expression(unsigned i,bool take,const BodyRow *input) const {
+        if (!expressions) return branch_expression(image,code,row(i),take,input);
+        auto &[slots,pairs]=*expressions;
+        if (slots.empty()) slots.resize(steps.size(),none);
+        auto &slot=slots[i];
+        if (slot==none || pairs[slot].projected!=(input!=nullptr)) {
+            slot=static_cast<unsigned>(pairs.size());
+            pairs.push_back({input!=nullptr,{}});
+        }
+        auto &text=pairs[slot].text[take];
+        if (text.empty()) text=branch_expression(image,code,row(i),take,input);
+        return text;
+    }
     struct Compound { std::string expr[2]; bool saved=false; };
     std::vector<Compound> predicates;
     struct Dispatch {
@@ -95,8 +116,10 @@ struct Graph {
                     }
                     steps[open].yes=(pivot==none ? i : pivot)+1;
                     if (loop) s.yes=open;
-                } else if (r.text=="nop" || r.text.find(" NOPs, ")!=std::string::npos)
-                    s.kind=StepKind::Action;
+                } else if (r.text=="nop" || r.text.find(" NOPs, ")!=std::string::npos) {
+                    if (i+1>=steps.size() || !alignment_before_join(code,r,row(i+1))) s.kind=StepKind::Action;
+                    else if (i) steps[i-1].aligned=true;
+                }
                 else return false;
                 continue;
             }
@@ -296,7 +319,7 @@ struct Graph {
         // unordered FP). Negating a compound exchanges AND and OR.
         auto term=[&](unsigned i,bool take,bool conjunction,const BodyRow *input) {
             const auto p=steps[i].compound;
-            auto text=p==none ? branch_expression(image,code,row(i),take,input) : predicates[p].expr[take];
+            auto text=p==none ? expression(i,take,input) : predicates[p].expr[take];
             const bool inner_and=take ? state[i].conjunction : !state[i].conjunction;
             if (p==none ? text.find(conjunction ? " || " : " && ")!=text.npos : inner_and!=conjunction)
                 return "("+text+")";
@@ -403,6 +426,37 @@ struct Graph {
         return true;
     }
 
+    // A register calculation may already occupy a single display row.
+    // Compare every physical instruction, including the flag dependencies
+    // and register names used to render it, before sharing that row.
+    bool same_update(const BodyRow &l,const BodyRow &r,bool *extended) const {
+        if (!extended || l.kind!=r.kind || l.saved_input!=r.saved_input ||
+            l.compact_count!=1 || r.compact_count!=1 || l.count!=r.count ||
+            l.compact_exit() || r.compact_exit() ||
+            (l.kind!=Kind::Statement && l.kind!=Kind::Update && l.kind!=Kind::PointerLoad)) return false;
+        auto a=code.ops.find(l.rva),b=code.ops.find(r.rva);
+        const unsigned n=l.kind==Kind::PointerLoad ? 2u : l.count;
+        for (unsigned k=0;k<n;++k,++a,++b) {
+            if (a==code.ops.end() || b==code.ops.end()) return false;
+            const auto &x=a->second,&y=b->second;
+            if ((k && (x.incoming || y.incoming)) || x.live_flags_after!=y.live_flags_after ||
+                !x.ins.operand_count_visible || x.ops[0].type!=ZYDIS_OPERAND_TYPE_REGISTER ||
+                !same_op(a->first,x,b->first,y,extended)) return false;
+            switch (x.ins.mnemonic) {
+            case ZYDIS_MNEMONIC_MOV: case ZYDIS_MNEMONIC_LEA:
+            case ZYDIS_MNEMONIC_MOVZX: case ZYDIS_MNEMONIC_MOVSX: case ZYDIS_MNEMONIC_MOVSXD:
+            case ZYDIS_MNEMONIC_ADD: case ZYDIS_MNEMONIC_SUB: case ZYDIS_MNEMONIC_INC: case ZYDIS_MNEMONIC_DEC:
+            case ZYDIS_MNEMONIC_OR: case ZYDIS_MNEMONIC_AND: case ZYDIS_MNEMONIC_XOR:
+            case ZYDIS_MNEMONIC_SHL: case ZYDIS_MNEMONIC_SHR: case ZYDIS_MNEMONIC_SAR: break;
+            default: return false;
+            }
+            if (k+1==n) return &x==l.op && &y==r.op;
+            if (std::next(a)==code.ops.end() || std::next(b)==code.ops.end() ||
+                a->first+x.ins.length!=std::next(a)->first || b->first+y.ins.length!=std::next(b)->first) return false;
+        }
+        return false;
+    }
+
     bool same_test(unsigned i,unsigned j,bool separate,bool *extended) const {
         const auto &a=row(i),&b=row(j);
         if (a.saved_input!=b.saved_input || a.kind!=b.kind || a.count!=b.count ||
@@ -436,11 +490,13 @@ struct Graph {
         ++right;
         if (left==end || right==end || &left->second!=a.op || &right->second!=b.op) return false;
         const bool straight=steps[i].yes==steps[j].yes;
-        return branch_expression(image,code,a,true,nullptr)==branch_expression(image,code,b,straight,nullptr) &&
-               branch_expression(image,code,a,false,nullptr)==branch_expression(image,code,b,!straight,nullptr);
+        return expression(i,true,nullptr)==expression(j,straight,nullptr) &&
+               expression(i,false,nullptr)==expression(j,!straight,nullptr);
     }
 
-    Graph *share_tests(unsigned root,std::optional<Graph> &original,bool extend) {
+    bool merged_aligned=false;
+    Graph *share_tests(unsigned root,std::optional<Graph> &original,bool extend,bool *updates=nullptr,
+                       bool separate_aligned=false) {
         bool expanded=false;
         const auto n=static_cast<unsigned>(steps.size());
         // Each candidate needs two already shared successors. Use the
@@ -448,6 +504,7 @@ struct Graph {
         std::vector<unsigned> matches(n,none),live;
         for (auto i=root+1;i<n;++i) {
             auto &test=steps[i];
+            if (separate_aligned && test.aligned) continue;
             if (test.kind!=StepKind::Test || test.case_entry || test.no==test.yes || test.yes==i || test.no==i ||
                 steps[test.yes].incoming<2 || steps[test.no].incoming<2) continue;
             const auto &r=row(i);
@@ -463,6 +520,7 @@ struct Graph {
             if (j==none || std::max(test.no,test.yes)!=std::max(steps[j].no,steps[j].yes) ||
                 !same_test(i,j,separate,extended)) { slot=i; continue; }
             if (!original) original.emplace(*this);
+            merged_aligned|=test.aligned || steps[j].aligned;
             expanded|=separate;
             auto a=i,b=j;
             while (true) {
@@ -482,18 +540,19 @@ struct Graph {
                 if (before.kind!=StepKind::Action || other.kind!=StepKind::Action ||
                     before.case_entry || other.case_entry ||
                     before.yes!=a || other.yes!=b) break;
-                // Include a short run of private register copies only.
-                // An independently targeted test must never acquire a load.
                 const auto &l=row(a-1),&r=row(b-1);
-                if (l.kind!=Kind::Statement || r.kind!=Kind::Statement || l.saved_input!=r.saved_input ||
-                    l.compact_count!=1 || r.compact_count!=1 || l.count!=1 || r.count!=1 ||
-                    l.op->ops[0].type!=ZYDIS_OPERAND_TYPE_REGISTER || !same_op(l.rva,*l.op,r.rva,*r.op,extended)) break;
-                const auto m=l.op->ins.mnemonic;
-                if (m!=ZYDIS_MNEMONIC_MOV) {
-                    if (!extend || (m!=ZYDIS_MNEMONIC_LEA && m!=ZYDIS_MNEMONIC_MOVZX &&
-                        m!=ZYDIS_MNEMONIC_MOVSX && m!=ZYDIS_MNEMONIC_MOVSXD)) break;
+                const auto m=l.op ? l.op->ins.mnemonic : ZYDIS_MNEMONIC_INVALID;
+                if (l.kind==Kind::Statement && r.kind==Kind::Statement &&
+                    l.saved_input==r.saved_input && l.compact_count==1 && r.compact_count==1 &&
+                    l.count==1 && r.count==1 &&
+                    (m==ZYDIS_MNEMONIC_MOV || (extend && (m==ZYDIS_MNEMONIC_LEA || m==ZYDIS_MNEMONIC_MOVZX ||
+                     m==ZYDIS_MNEMONIC_MOVSX || m==ZYDIS_MNEMONIC_MOVSXD))) &&
+                    l.op->ops[0].type==ZYDIS_OPERAND_TYPE_REGISTER && same_op(l.rva,*l.op,r.rva,*r.op,extended)) {
+                    expanded|=m!=ZYDIS_MNEMONIC_MOV;
+                } else if (updates && same_update(l,r,extended)) {
+                    *updates=true;
                     expanded=true;
-                }
+                } else break;
                 --a;
                 --b;
             }
@@ -713,44 +772,133 @@ struct Graph {
         else b.joins.push_back(v);
     }
 
-    // This is a description of the one physical return, not a call.
-    // Keep its original operations and only redirect edges to its start.
-    unsigned epilogue=none,after_prologue=0;
+    // A shortcut is valid only after matching every visible RET to its
+    // decoded restore sequence. Other instructions stay in their blocks.
+    struct RestoreSite {
+        unsigned block,first;
+        std::string action;
+    };
+    std::vector<RestoreSite> restores;
+    unsigned after_prologue=0;
     std::string on_ret;
+    ZydisRegister result_source=ZYDIS_REGISTER_NONE;
+    bool shortcut(unsigned v) const { return v!=none && blocks[v].shortcut!=none; }
+
+    // A declared or machine-proven scalar width permits a literal return.
+    // A register read could instead refer to a value restored before RET.
+    // Keep the write explicit in that case, or if a move overwrites EAX.
+    std::string status(const BodyRow &write,const BodyRow &ret,ZydisRegister source=ZYDIS_REGISTER_NONE) const {
+        if (write.kind!=Kind::Statement || write.saved_input || write.compact_exit() ||
+            write.count!=1 || write.compact_count!=1 || !write.op) return {};
+        auto text=status_return(write,source);
+        if (!ret.result_bits || text.empty()) return text;
+        if (source!=ZYDIS_REGISTER_NONE || (write.op->ins.mnemonic==ZYDIS_MNEMONIC_MOV &&
+            write.op->ops[1].type!=ZYDIS_OPERAND_TYPE_IMMEDIATE)) return {};
+        auto result=write;
+        result.text.clear();
+        result.result_bits=ret.result_bits;
+        return compact_operation(image,code,body,std::move(result));
+    }
+    std::string status(const Block &b) const {
+        const auto &write=row(b.first);
+        if (!write.op || std::uint64_t(write.rva)+write.op->ins.length!=row(b.first+1).rva) return {};
+        return status(write,row(b.tail));
+    }
+
     void find_epilogue() {
         if (!tables.empty() || image.sysv_abi() || !code.bound || code.inferred) return;
-        for (unsigned v=1;v<blocks.size();++v) {
+        const auto entry=[&](const Block &b) {
+            return b.pred.size()>=2 && !b.case_entry && b.ip==row(b.first).rva;
+        };
+        auto is_return=[&](const Block &b) {
+            const auto &r=row(b.tail);
+            return b.yes==none && r.op && r.op->ins.mnemonic==ZYDIS_MNEMONIC_RET;
+        };
+        // Infer a length from a block with a shared entry. On some
+        // paths this is the entire block, on others only its suffix.
+        unsigned count=0,length=none,single=none;
+        for (unsigned v=0;v<blocks.size();++v) {
             const auto &b=blocks[v];
-            if (b.yes!=none || b.pred.size()<3 || b.first>=b.tail || b.tail-b.first>6 ||
-                b.ip!=row(b.first).rva || b.case_entry) continue;
+            if (!is_return(b)) continue;
+            ++count;
+            if (b.first==b.tail) return;
+            if (v && entry(b) && b.tail-b.first<=7) {
+                const auto start=b.first+(b.first+1<b.tail && !status(b).empty());
+                single=v;
+                length=std::min(length,row(b.tail).rva-row(start).rva);
+            }
+        }
+        if (!length || length==none) return;
+        if (count==1) {
+            const auto &b=blocks[single];
+            if (b.pred.size()<3) return;
+            const auto op=row(b.first).op;
+            if (op && op->ins.mnemonic==ZYDIS_MNEMONIC_MOV && op->ins.operand_count_visible==2 &&
+                op->ops[1].type==ZYDIS_OPERAND_TYPE_REGISTER)
+                length=row(b.tail).rva-b.ip;
+        }
+        std::vector<RestoreRange> ranges;
+        std::vector<RestoreSite> sites;
+        bool useful=false;
+        for (unsigned v=0;v<blocks.size();++v) {
+            const auto &b=blocks[v];
+            if (!is_return(b)) continue;
             const auto &ret=row(b.tail);
-            if (ret.kind!=Kind::Statement || ret.compact_exit() || !ret.op ||
-                ret.op->ins.mnemonic!=ZYDIS_MNEMONIC_RET) continue;
-            const auto resume=shared_epilogue(image,code,b.ip,ret.rva);
-            if (!resume) return;
-            // Check the displayed rows as well as the decoded instructions.
-            // Require every operation to still be visible in this view.
-            auto op=code.ops.find(b.ip);
-            std::string text="before ret { ";
-            for (auto j=b.first;j<b.tail;++j) {
+            if ((ret.kind!=Kind::Statement && ret.kind!=Kind::ReturnValue) ||
+                ret.bare_exit || ret.saved_input || ret.count!=1 || ret.compact_count!=1 ||
+                ret.rva<length) return;
+            auto first=b.tail;
+            while (first>b.first && b.tail-first<7 && row(first).rva>ret.rva-length) --first;
+            if (row(first).rva!=ret.rva-length) return;
+            RestoreSite site{v,first,{}};
+            if (v && entry(b)) {
+                if (first==b.first)
+                    site.action=ret.result_bits ? compact_operation(image,code,body,ret) : "ret";
+                else if (first==b.first+1) site.action=status(b);
+                useful|=!site.action.empty();
+            }
+            ranges.push_back({row(first).rva,ret.rva});
+            sites.push_back(std::move(site));
+        }
+        if (!useful) return;
+        const auto resume=shared_epilogue(image,code,ranges);
+        if (!resume) return;
+        std::string text="before ret { ";
+        for (const auto &site:sites) {
+            const auto &b=blocks[site.block];
+            auto op=code.ops.find(row(site.first).rva);
+            for (auto j=site.first;j<b.tail;++j) {
                 const auto &r=row(j);
-                if (op==code.ops.end() || r.op!=&op->second || r.rva!=op->first ||
-                    r.compact_exit() || r.saved_input ||
+                if (op==code.ops.end() || r.op!=&op->second || r.rva!=op->first || r.compact_exit() ||
+                    r.saved_input || r.has_action() ||
                     (r.kind!=Kind::Stack && r.kind!=Kind::Vector && r.kind!=Kind::Statement)) return;
-                const auto count=r.kind==Kind::Stack ? r.count : r.compact_count;
-                for (unsigned n=0;n<count;++n) {
+                const auto width=r.kind==Kind::Stack ? r.count : r.compact_count;
+                for (unsigned n=0;n<width;++n) {
                     if (op==code.ops.end()) return;
                     ++op;
                 }
-                if (j!=b.first) text+="; ";
+                if (&site!=&sites.front()) continue;
+                // shared_epilogue has checked the one optional register
+                // move into (E)AX. Record where it gets its result.
+                if (r.op->ins.mnemonic==ZYDIS_MNEMONIC_MOV) result_source=r.op->ops[1].reg.value;
+                if (j!=site.first) text+="; ";
                 text+=compact_operation(image,code,body,r);
             }
-            if (op==code.ops.end() || op->first!=ret.rva || text.size()>158) return;
-            epilogue=v;
-            after_prologue=*resume;
-            on_ret=std::move(text)+" }";
-            return;
+            if (op==code.ops.end() || op->first!=row(b.tail).rva || text.size()>158) return;
         }
+        if (result_source!=ZYDIS_REGISTER_NONE) {
+            for (const auto &site:sites) {
+                const auto &b=blocks[site.block];
+                if (!site.action.empty() && site.first!=b.first && row(b.tail).result_bits) return;
+            }
+        }
+        restores=std::move(sites);
+        for (unsigned i=0;i<restores.size();++i) {
+            const auto &site=restores[i];
+            if (!site.action.empty()) blocks[site.block].shortcut=i;
+        }
+        after_prologue=*resume;
+        on_ret=std::move(text)+" }";
     }
 
     // Use the same dominator engine as the path queries, here on forward
@@ -858,11 +1006,12 @@ struct Graph {
     // after it. Try a second layout where only the shared continuation
     // and the code following it stay there. A private exit can instead
     // sit under the test that owns it and end in break or return.
-    bool local_exits() {
+    bool local_exits(std::vector<unsigned> &late) {
         if (std::none_of(blocks.begin(),blocks.end(),[](const Block &b){return !b.after.empty();}))
             return false;
         std::vector<unsigned> outside(blocks.size(),none);
-        bool changed=false;
+        late.resize(blocks.size(),none);
+        bool changed=false,different=false;
         for (auto v:order) {
             const auto &b=blocks[v];
             if (b.after.empty()) continue;
@@ -875,14 +1024,23 @@ struct Graph {
                 const auto price=pretest ? 64u : 32*(std::max(c.forward,1u)-1)+std::min(32u,c.weight/12);
                 if (price>score) { score=price; main=u; }
             }
-            bool keep=false;
+            unsigned landing=main;
+            if (main!=none) for (auto u:b.after) if (blocks[u].forward>=2) landing=u;
+            different|=landing!=main;
+            bool keep=false,second=false;
             for (auto u:b.after) {
+                second|=u==landing;
+                if (second) late[u]=v;
                 keep|=u==main;
                 if (keep) outside[u]=v;
                 else changed=true;
             }
         }
-        if (!changed) return false;
+        if (!different) late.clear();
+        if (changed) place_exits(outside);
+        return changed;
+    }
+    void place_exits(const std::vector<unsigned> &outside) {
         // Dominators precede their children. Recompute lexical loop
         // membership including any tail moved into a surrounding loop.
         for (auto v:order) {
@@ -901,30 +1059,74 @@ struct Graph {
             }
         }
         measure();
-        return true;
     }
 
     // Competing continuations live in a common dominator's scope.
     // A fallthrough to a block is more valuable when several paths in
     // the previous subtree can use it. Only reorder unrelated subtrees.
-    bool prioritize() {
+    bool large_joins=false;
+    bool prioritize(bool greedy=false) {
         using U=unsigned;
         constexpr U limit=9;
         U budget=32*static_cast<U>(blocks.size());
         U work=8192+256*static_cast<U>(blocks.size());
         std::vector<U> index;
+        // For wide fan-out use a dependency count and outgoing lists.
+        // A successor is eligible only after its last predecessor. Prefer
+        // a direct fallthrough; keep the old order unless the gain is real.
+        struct Source { U first=none,degree=0; bool used=false; };
+        struct Edge { U to,weight,prev; };
+        std::vector<Source> nodes;
+        std::vector<Edge> links;
+        std::vector<U> ready,path;
+        auto wide=[&](U n) {
+            ready.clear();
+            path.clear();
+            for (U v=n;v;--v) if (!nodes[v].degree) ready.push_back(v);
+            U score=0,original=0,from=0;
+            for (U step=0;step<n;++step) {
+                U best=0,points=0;
+                for (auto k=nodes[from].first;k!=none;k=links[k].prev) {
+                    const auto &e=links[k];
+                    if (e.to==from+1) original+=e.weight;
+                    if (--nodes[e.to].degree) continue;
+                    ready.push_back(e.to);
+                    if (e.weight>points || (points && e.weight==points && e.to<best)) {
+                        best=e.to;
+                        points=e.weight;
+                    }
+                }
+                if (!best) {
+                    while (!ready.empty() && nodes[ready.back()].used) ready.pop_back();
+                    if (ready.empty()) return false;
+                    best=ready.back();
+                    ready.pop_back();
+                }
+                path.push_back(best);
+                nodes[best].used=true;
+                score+=points;
+                from=best;
+            }
+            return score>original;
+        };
         auto plan=[&](U parent,std::vector<U> &list) {
             const auto n=static_cast<U>(list.size());
-            if (n<2 || n>limit) return false;
-            if (index.empty()) index.resize(blocks.size());
-            U node[limit+1]{};
-            for (U i=1;i<=n;++i) {
-                node[i]=list[i-1];
-                index[node[i]]=i;
+            if (n<2 || n>budget) return false;
+            const auto effort=n>limit ? none : (1u<<n)*(n+1)*n;
+            const bool large=effort>work;
+            if (large!=greedy) {
+                large_joins|=large;
+                return false;
             }
+            if (large) {
+                nodes.assign(n+1,{});
+                links.clear();
+            }
+            if (index.empty()) index.resize(blocks.size());
+            for (U i=1;i<=n;++i) index[list[i-1]]=i;
             U need[limit+1]{},weight[limit+1][limit+1]{};
             for (U i=1;i<=n;++i) {
-                for (auto from:blocks[node[i]].pred) {
+                for (auto from:blocks[list[i-1]].pred) {
                     if (!budget) return false;
                     --budget;
                     U v=from;
@@ -933,21 +1135,36 @@ struct Graph {
                         --budget;
                         v=blocks[v].parent;
                     }
-                    const U j=v==parent || index[v]>n || node[index[v]]!=v ? 0u : index[v];
+                    const U j=v==parent || !index[v] || index[v]>n || list[index[v]-1]!=v ? 0u : index[v];
                     // Keep the existing order in a cycle with multiple entries.
                     if (j>i) return false;
                     if (j==i) continue;
-                    if (j) need[i]|=1u<<(j-1);
-                    if (blocks[from].table==none) weight[j][i]+=blocks[from].no==none ? 5 : 4;
+                    const U w=blocks[from].table!=none ? 0u : blocks[from].no==none ? 5u : 4u;
+                    if (!large) {
+                        if (j) need[i]|=1u<<(j-1);
+                        weight[j][i]+=w;
+                    } else {
+                        auto &slot=nodes[j].first;
+                        if (slot==none || links[slot].to!=i) {
+                            ++nodes[i].degree;
+                            links.push_back({i,0,slot});
+                            slot=static_cast<U>(links.size()-1);
+                        }
+                        links[slot].weight+=w;
+                    }
                 }
+            }
+            if (large) {
+                if (!wide(n)) return false;
+                for (auto &v:path) v=list[v-1];
+                list.swap(path);
+                return true;
             }
             bool forced=true;
             for (U i=2;i<=n;++i) forced&=weight[i-1][i]!=0;
             if (forced) return false;
             struct State { U gain,prev; };
             const U all=(1u<<n)-1;
-            const auto effort=(all+1)*(n+1)*n;
-            if (effort>work) return false;
             work-=effort;
             std::vector<State> paths((all+1)*(n+1));
             auto at=[&](U set,U last)->State & { return paths[set*(n+1)+last]; };
@@ -971,6 +1188,8 @@ struct Graph {
             }
             if (score>=at(all,v).gain) return false;
             U set=all;
+            U node[limit+1]{};
+            for (U i=1;i<=n;++i) node[i]=list[i-1];
             for (U i=n;i;--i) {
                 list[i-1]=node[v];
                 const auto prior=at(set,v).prev;
@@ -1050,8 +1269,8 @@ struct Planner {
     // A line gets more expensive below three levels. Long sequences
     // should still be able to use a short guard and stay at the margin.
     static unsigned line(unsigned depth) {
-        const auto extra=depth>3 ? depth-3 : 0u;
-        return 8+2*depth+extra*extra;
+        constexpr unsigned weight[levels]{8,10,12,14,17,22,29,38};
+        return weight[depth];
     }
     const State *build(unsigned v,unsigned next,unsigned exit,unsigned nest=0) {
         if (!valid || nest>160) {
@@ -1071,6 +1290,13 @@ struct Planner {
         s.prev=head[v];
         head[v]=static_cast<unsigned>(table.size()-1);
         s.cost[levels]=inf;
+        if (b.no==none && !b.header && b.joins.empty() && b.after.empty() && !b.own_yes) {
+            const bool transfer=b.yes!=none && b.yes!=next;
+            const auto count=b.end-b.first+transfer;
+            const auto cost=!transfer || g.shortcut(b.yes) ? 0u : b.yes==exit || b.yes==b.loop ? 3u : 160u;
+            for (unsigned level=0;level<levels;++level) s.cost[level]=count*line(level)+cost;
+            return &s;
+        }
         auto continuation=[&](const std::vector<unsigned> &children,unsigned &tail,unsigned out) {
             Score sum{};
             for (auto it=children.rbegin();it!=children.rend();++it) {
@@ -1105,7 +1331,7 @@ struct Planner {
         }
         if (!valid) return nullptr;
         auto jump=[&](unsigned to) {
-            if (to==g.epilogue) return 0u;
+            if (g.shortcut(to)) return 0u;
             return to==loop.exit || to==loop.head ? 3u : 160u;
         };
         const auto count=b.end-b.first;
@@ -1166,9 +1392,10 @@ struct Layout {
     std::vector<std::uint8_t> marked,seen;
     Cost cost;
     unsigned returns=0;
-    bool valid=true,widen=false;
+    std::vector<unsigned> paid;
+    bool valid=true,widen=false,inlined=false;
     unsigned budget;
-    unsigned span;
+    unsigned span,limit=none;
     const Planner *plans=nullptr;
 
     Layout(const Graph &graph,unsigned length):g(graph),marked(g.blocks.size()),seen(g.blocks.size()),
@@ -1190,7 +1417,8 @@ struct Layout {
             // a jump that originally reached another copy.
             if (g.blocks[to].shared && g.steps[pos].redirected) { valid=false; return; }
             ++cost.jumps;
-            if (to==g.epilogue) ++returns;
+            if (g.shortcut(to)) ++returns;
+            else if (cost.jumps-returns>limit) valid=false;
             marked[to]=true;
         } else ++cost.transfers;
         put(kind,pos,depth,test,to);
@@ -1260,9 +1488,9 @@ struct Layout {
             const auto arm=left ? yes : no,other=left ? no : yes;
             const auto weight=g.blocks[arm].weight;
             const bool flat=plans ? hint!=Planner::Nested :
-                            other==g.epilogue || depth>=5 || weight>span || (weight>8 && (other==loop.head || other==loop.exit));
+                            g.shortcut(other) || depth>=5 || weight>span || (weight>8 && (other==loop.head || other==loop.exit));
             if (!plans && other==follow && depth<5 && weight>span && weight<=384 &&
-                other!=g.epilogue && other!=loop.head && other!=loop.exit) widen=true;
+                !g.shortcut(other) && other!=loop.head && other!=loop.exit) widen=true;
             if (other==follow && !flat) {
                 put(Item::Test,b.tail,depth,left ? Form::Taken : Form::If);
                 emit(arm,follow,depth+1,loop,nest+1);
@@ -1374,6 +1602,7 @@ struct Layout {
         for (const auto &l:lines) if (l.item!=Item::Omit) cost.line(l.level);
     }
     bool improve(Cost old,unsigned max_jumps=none) {
+        if (plans || span>96) limit=std::min(max_jumps,old.jumps ? old.jumps-1 : 0u);
         emit(0,none,0,{},0);
         // The shared operations are printed once, just after the saves.
         // A landing RET is needed only if an edge still falls through.
@@ -1382,8 +1611,19 @@ struct Layout {
             std::find(seen.begin(),seen.end(),std::uint8_t{0})!=seen.end()) return false;
         simplify();
         if (returns) {
-            const auto &ep=g.blocks[g.epilogue];
-            cost.lines-=ep.tail-ep.first+(returns==ep.pred.size());
+            paid.resize(g.restores.size());
+            for (const auto &l:lines) if (l.item==Item::Goto && g.shortcut(l.target))
+                ++paid[g.blocks[l.target].shortcut];
+            ++cost.lines;
+            for (unsigned i=0;i<paid.size();++i) {
+                const auto &site=g.restores[i];
+                const auto &b=g.blocks[site.block];
+                if (paid[i]>b.pred.size()) return false;
+                cost.lines-=b.tail-site.first;
+                if (!paid[i]) continue;
+                --cost.lines; // the branch label
+                if (paid[i]==b.pred.size()) cost.lines-=1+site.first-b.first;
+            }
         }
         // Even without jumps there may be nested alternatives or
         // repeated assignments. Demand a shorter, no deeper body.
@@ -1391,24 +1631,71 @@ struct Layout {
         return cost.score()<old.score();
     }
 
+    // A test merged into a compound expression can have fewer graph
+    // edges than original branches. Check a private, contiguous terminal
+    // directly when the earlier address-ordered pass left it in place.
+    bool local_return(const Block &b) const {
+        if (!g.code.bound || g.code.inferred || !g.tables.empty() || b.shared ||
+            b.case_entry || b.first+1<b.tail || b.end!=b.tail+1) return false;
+        const auto &ret=g.row(b.tail);
+        if ((ret.kind!=Kind::Statement && ret.kind!=Kind::ReturnValue) ||
+            ret.bare_exit || ret.saved_input || ret.count!=1 || ret.compact_count!=1 || !ret.op) return false;
+        const auto &ins=ret.op->ins;
+        if (ins.mnemonic!=ZYDIS_MNEMONIC_RET || ins.operand_width!=64 ||
+            ins.meta.branch_type!=ZYDIS_BRANCH_TYPE_NEAR || ins.operand_count_visible ||
+            ins.raw.prefix_count || ret.op->names) return false;
+        return b.first==b.tail || (!ret.op->incoming && !g.status(b).empty());
+    }
+
+    // A private assignment can fall through to (or jump to) the
+    // verified restore. Show that write before the shared actions.
+    bool forwarded(const Block &b) const {
+        if (!returns || b.no!=none || b.first+1!=b.end || b.case_entry || b.shared ||
+            !g.shortcut(b.yes)) return false;
+        const auto &ret=g.blocks[b.yes];
+        return ret.first==g.restores[ret.shortcut].first &&
+               !g.status(g.row(b.first),g.row(ret.tail),g.result_source).empty();
+    }
+
     // Keep the decision graph intact while recovering short-circuit
     // expressions. Once the layout is settled, an explicit transfer to
     // a proven write/return pair can carry that status directly. Retain
     // a shared landing site if a case or a fallthrough still enters it.
     void inline_status(std::span<const FunctionBody::Cleanup> exits) {
-        if (exits.empty() || !cost.jumps) return;
-        std::vector<unsigned> terminal(g.body.rows.size(),none),jumps(g.blocks.size());
+        if (inlined || !cost.jumps) return;
+        inlined=true;
+        std::vector<unsigned> terminal(exits.empty() ? 0 : g.body.rows.size(),none),jumps(g.blocks.size());
+        std::vector<std::uint8_t> dead;
         for (const auto &exit:exits)
-            if (exit.write!=exit.ret) terminal[exit.write]=static_cast<unsigned>(exit.ret);
+            terminal[exit.write]=static_cast<unsigned>(exit.ret);
         for (const auto &l:lines) if (l.item==Item::Goto) ++jumps[l.target];
+        bool found=false;
         for (unsigned v=0;v<jumps.size();++v) {
             if (!jumps[v]) continue;
             const auto &b=g.blocks[v];
-            if (b.yes!=none || b.end!=b.first+2 || g.id(b.first)>=terminal.size() ||
-                terminal[g.id(b.first)]!=g.id(b.first+1) ||
-                (!b.case_entry && jumps[v]>=b.pred.size())) jumps[v]=0;
+            const auto id=g.id(b.first);
+            const bool last=b.end==b.first+1 || b.end==b.first+2;
+            const bool cleanup=last && id<terminal.size() && terminal[id]==g.id(b.end-1);
+            if (!v || g.shortcut(v) || !last || (!b.case_entry && jumps[v]>b.pred.size()) ||
+                (b.yes==none ? !cleanup && !local_return(b) : !forwarded(b))) {
+                jumps[v]=0;
+                continue;
+            }
+            found=true;
+            if (!b.case_entry && jumps[v]==b.pred.size()) {
+                if (dead.empty()) dead.resize(g.steps.size());
+                dead[b.first]=dead[b.tail]=1;
+            }
         }
+        if (!found) return;
         for (auto &l:lines) {
+            if (!dead.empty() && dead[l.pos] && (l.item==Item::Copy ||
+                ((l.item==Item::Goto || l.item==Item::Break) && l.form==Form::None && g.shortcut(l.target)))) {
+                if (l.item==Item::Break) --cost.transfers;
+                l.item=Item::Omit;
+                --cost.lines;
+                cost.indent-=l.level;
+            }
             if ((l.item!=Item::Goto && l.item!=Item::Label) || !jumps[l.target]) continue;
             const auto &b=g.blocks[l.target];
             if (l.item==Item::Label) {
@@ -1442,17 +1729,26 @@ struct Layout {
             body.alternatives.push_back(std::move(r));
             return id;
         };
-        const auto *tail=returns ? &g.blocks[g.epilogue] : nullptr;
+        std::vector<std::uint8_t> skip;
+        if (returns) {
+            skip.resize(g.steps.size());
+            for (unsigned i=0;i<paid.size();++i) {
+                const auto &site=g.restores[i];
+                const auto &b=g.blocks[site.block];
+                const bool all=paid[i] && paid[i]==b.pred.size();
+                std::fill(skip.begin()+(all ? b.first : site.first),skip.begin()+b.tail+all,1);
+            }
+        }
         bool inserted=false;
         for (std::size_t i=0;i<lines.size();++i) {
             const auto &l=lines[i];
-            if (tail) {
-                if (l.item==Item::Label && l.target==g.epilogue) continue;
-                if (l.item==Item::Copy && l.pos>=tail->first &&
-                    (l.pos<tail->tail || (l.pos==tail->tail && returns==tail->pred.size()))) continue;
+            if (returns) {
+                if (l.item==Item::Label && g.shortcut(l.target)) continue;
+                if (l.item==Item::Copy && skip[l.pos]) continue;
                 if (!inserted && l.item!=Item::Omit && g.row(l.pos).rva>=g.after_prologue) {
                     inserted=true;
-                    body.compact_rows.push_back(add({.rva=tail->ip,.kind=Kind::Text,.op=nullptr,.text=g.on_ret}));
+                    const auto ip=g.row(g.restores.front().first).rva;
+                    body.compact_rows.push_back(add({.rva=ip,.kind=Kind::Text,.op=nullptr,.text=g.on_ret}));
                 }
             }
             const auto level=static_cast<std::uint8_t>(l.level);
@@ -1470,11 +1766,15 @@ struct Layout {
                 r.text="L"+hex_rva(r.rva)+":";
                 break;
             case Item::Goto:
-                r.text=tail && l.target==g.epilogue ? "ret" : "goto L"+hex_rva(g.blocks[l.target].ip);
+                r.text=g.shortcut(l.target) ? g.restores[g.blocks[l.target].shortcut].action :
+                    "goto L"+hex_rva(g.blocks[l.target].ip);
                 break;
             case Item::Status: {
-                const auto &write=g.row(g.blocks[l.target].first);
-                r.text=status_return(write);
+                const auto &exit=g.blocks[l.target];
+                const auto &write=g.row(exit.first);
+                if (exit.yes==none && exit.end==exit.first+1) r.text=compact_operation(g.image,g.code,body,write);
+                else if (exit.yes==none) r.text=g.row(exit.tail).result_bits ? g.status(exit) : status_return(write);
+                else r.text=g.status(write,g.row(g.blocks[exit.yes].tail),g.result_source);
                 r.saved_input=write.saved_input;
                 break;
             }
@@ -1514,6 +1814,9 @@ struct Layout {
                 const bool positive=l.form==Form::Taken || l.form==Form::WhileTaken || l.form==Form::Latch;
                 const bool latch=l.form==Form::Latch || l.form==Form::LatchUnless;
                 const bool loop=l.form==Form::While || l.form==Form::WhileTaken;
+                // Retain the generated guard form for single-action
+                // compaction without parsing an expression as text.
+                if (!latch && !loop && l.item==Item::Test) r.region=Form::If;
                 r.saved_input|=cond.saved;
                 r.text=(latch ? "} while (" : loop ? "while (" : "if (")+cond.expr[positive]+
                     (latch ? ")" : l.item==Item::Test ? ") {" : ") "+r.text);
@@ -1529,13 +1832,14 @@ struct Layout {
         }
     }
 };
-std::optional<Layout> choose(Graph &graph,unsigned root,Cost old) {
+template<class Accept>
+std::optional<Layout> choose(Graph &graph,unsigned root,Cost &old,Accept accept) {
     if (!graph.partition(root) || !graph.organize()) return {};
     const auto &code=graph.code;
     if (old.jumps || old.depth>=3) graph.find_epilogue();
     Layout best(graph,96);
     best.marked[0]=code.ops.begin()->second.non_branch_entry;
-    bool changed=best.improve(old);
+    bool changed=best.improve(old) && accept(best);
     bool widen=best.widen;
     auto consider=[&](unsigned span) {
         std::optional<Planner> planner;
@@ -1552,7 +1856,7 @@ std::optional<Layout> choose(Graph &graph,unsigned root,Cost old) {
         const auto limit=changed && (!span || best.returns) ? best.cost.jumps : none;
         const bool better=other.improve(old,limit);
         widen=other.widen;
-        if (!better) return;
+        if (!better || !accept(other)) return;
         // Keep a compact, fully structured function if at most one
         // extra level eliminates the last explicit jump.
         const auto structured=[](Cost a,Cost b) {
@@ -1563,6 +1867,8 @@ std::optional<Layout> choose(Graph &graph,unsigned root,Cost old) {
              ((!span || best.returns || other.returns) && best.cost.jumps<other.cost.jumps))) return;
         best.lines.swap(other.lines);
         best.returns=other.returns;
+        best.inlined=other.inlined;
+        best.paid.swap(other.paid);
         best.cost=other.cost;
         changed=true;
     };
@@ -1577,14 +1883,75 @@ std::optional<Layout> choose(Graph &graph,unsigned root,Cost old) {
     if (old.jumps && (!changed || best.cost.jumps)) {
         graph.prioritize();
         consider(0);
-        if ((!changed || best.cost.jumps) && graph.local_exits()) {
+        std::vector<unsigned> late;
+        if ((!changed || best.cost.jumps) && graph.local_exits(late)) {
             graph.prioritize();
             consider(0);
         }
+        if ((!changed || best.cost.jumps) && !late.empty()) {
+            graph.place_exits(late);
+            graph.prioritize();
+            consider(0);
+        }
+        if ((!changed || best.cost.jumps) && graph.large_joins && graph.prioritize(true)) consider(0);
     }
     if (!changed) return {};
     return best;
 }
+
+// Layouts reference their input graph until the selected view is
+// committed. Keep only alternatives that actually transform a path.
+struct Layouts {
+    std::optional<Graph> simple,plain,loads,unmerged,distinct,direct[6];
+    template<class Accept>
+    void try_graph(Graph &graph,unsigned root,Cost &old,std::span<const FunctionBody::Cleanup> exits,
+                   std::optional<Layout> &best,Accept accept,std::optional<Graph> *alternate=nullptr) {
+        // A shared tail can create an awkward join. Retain the original
+        // graph only when there is an actual match and compare the layouts
+        // before writing any output.
+        bool updates=false;
+        // A fallthrough across alignment can make two tests look alike.
+        // If that match changes the graph, keep a second candidate with
+        // just those tests separate. Both reuse the same resolved edges.
+        const bool separate=!alternate;
+        auto *before=graph.share_tests(root,simple,true,&updates,separate);
+        if (alternate && graph.merged_aligned) alternate->emplace(*simple);
+        if (before) {
+            if (!updates) before->share_tests(root,plain,false,nullptr,separate);
+            else if (auto *base=before->share_tests(root,loads,true,nullptr,separate))
+                base->share_tests(root,plain,false,nullptr,separate);
+        }
+        // The last snapshot precedes every test merge. The first pass
+        // has already measured it, including its direct-load variant.
+        const bool skip_first=separate && !simple;
+        if (separate && simple) {
+            auto &original=plain ? plain : loads ? loads : simple;
+            original.reset();
+        }
+
+        graph.group_choices(root,unmerged);
+        graph.share_ends(root,distinct);
+        auto consider=[&](Graph &candidate) {
+            auto trial=choose(candidate,root,old,accept);
+            if (!trial) return;
+            trial->inline_status(exits);
+            if (!best || trial->cost.jumps<best->cost.jumps ||
+                (trial->cost.jumps==best->cost.jumps && trial->cost.score()<=best->cost.score()))
+                best.emplace(std::move(*trial));
+        };
+        auto &before_ends=distinct ? *distinct : graph;
+        auto &before_groups=unmerged ? *unmerged : before_ends;
+        Graph *options[]={&before_groups,simple ? &*simple : nullptr,plain ? &*plain : nullptr,
+                          loads ? &*loads : nullptr,unmerged ? &before_ends : nullptr,distinct ? &graph : nullptr};
+        static_assert(std::size(options)==std::extent_v<decltype(direct)>);
+        for (unsigned i=skip_first;i<std::size(options);++i) {
+            if (!options[i]) continue;
+            options[i]->combine(root,direct[i]);
+            consider(*options[i]);
+            if (direct[i]) consider(*direct[i]);
+        }
+    }
+};
 
 void schedule(const Image &image,const FunctionCode &code,FunctionBody &body,bool go,Cost *result=nullptr,
               std::span<const FunctionBody::Cleanup> exits={}) {
@@ -1592,58 +1959,67 @@ void schedule(const Image &image,const FunctionCode &code,FunctionBody &body,boo
     const bool candidate=!go && code.has_targets && !image.project && !code.fragment && !code.windowed &&
         !code.overlap && code.partial.empty() && code.jumps.empty() &&
         code.transfers.empty() && size>=8 && size<=16384;
-    const auto original=candidate ? body.compact_rows : std::vector<std::size_t>{};
-    const auto keep=body.alternatives.size();
-    compact_alternatives(image,code,body);
-    compact_loops(image,code,body);
-    if (!go) compact_joins(image,code,body);
-    if (!candidate && !result) return;
-    const auto old=current(body);
-    if (result) *result=old;
-    if (!candidate) return;
-    if ((!old.jumps && old.depth<2) || std::any_of(std::next(code.ops.begin()),code.ops.end(),
-        [](const auto &op){return op.second.non_branch_entry;})) return;
-    Graph graph{image,code,body,original,std::vector<Step>(size)};
-    if (!graph.parse()) return;
-    const auto root=graph.link();
-    if (root==none) return;
-
-    // A shared tail can create an awkward join. Retain the original
-    // graph only when there is an actual match and compare the layouts
-    // before writing any output.
-    std::optional<Graph> simple,plain,unmerged;
-    if (auto *before=graph.share_tests(root,simple,true)) before->share_tests(root,plain,false);
-    graph.group_choices(root,unmerged);
-    std::optional<Graph> distinct;
-    graph.share_ends(root,distinct);
-    std::optional<Layout> best;
-    auto consider=[&](Graph &candidate) {
-        auto trial=choose(candidate,root,old);
-        if (!trial) return;
-        trial->inline_status(exits);
-        if (!best || trial->cost.jumps<best->cost.jumps ||
-            (trial->cost.jumps==best->cost.jumps && trial->cost.score()<=best->cost.score()))
-            best.emplace(std::move(*trial));
+    auto local=[&]() {
+        compact_alternatives(image,code,body);
+        compact_loops(image,code,body);
+        if (!go) compact_joins(image,code,body);
     };
-    auto &before_ends=distinct ? *distinct : graph;
-    auto &before_groups=unmerged ? *unmerged : before_ends;
-    Graph *options[]={&before_groups,simple ? &*simple : nullptr,plain ? &*plain : nullptr,
-                      unmerged ? &before_ends : nullptr,distinct ? &graph : nullptr};
-    std::optional<Graph> direct[std::size(options)];
-    for (unsigned i=0;i<std::size(options);++i) {
-        if (!options[i]) continue;
-        options[i]->combine(root,direct[i]);
-        consider(*options[i]);
-        if (direct[i]) consider(*direct[i]);
+    if (!candidate) {
+        local();
+        if (result) *result=current(body);
+        return;
     }
-    if (best) {
-        best->commit(keep);
-        if (result) *result=best->cost;
-    }
-}
-} // namespace
+    const auto original=body.compact_rows;
+    const auto keep=body.alternatives.size();
+    auto old=current(body);
+    bool pending=true;
+    auto fallback=[&]() {
+        if (!pending) return;
+        pending=false;
+        local();
+        old=current(body);
+        if (result) *result=old;
+    };
+    if (old.jumps<4) fallback();
+    if ((!old.jumps && old.depth<2) || std::any_of(std::next(code.ops.begin()),code.ops.end(),
+        [](const auto &op){return op.second.non_branch_entry;})) return fallback();
+    Graph graph{image,code,body,original,std::vector<Step>(size)};
+    if (!graph.parse()) return fallback();
+    Graph::Expressions expressions;
+    graph.expressions=&expressions;
+    const auto root=graph.link();
+    if (root==none) return fallback();
 
-void layout_branches(const Image &image,const FunctionCode &code,FunctionBody &body,bool go) {
+    // Skip a second layout when the first viable plan eliminates at least
+    // four jumps, halves the remainder and adds at most one level per
+    // original line on average. For deep or marginal plans, compute the
+    // local layout now and use its tighter bound for the remaining trials.
+    auto accept=[&](Layout &trial) {
+        if (!pending) return true;
+        const auto &c=trial.cost;
+        if (old.jumps>=2*c.jumps+4 && c.depth<=5 && c.indent<=old.indent+old.lines) {
+            pending=false;
+            return true;
+        }
+        fallback();
+        // A pending jump to a plain return may disappear entirely. Charge
+        // the visible transfer count when comparing against a tighter bound.
+        if (exits.empty() && c.jumps && (c.jumps>=old.jumps || c.score()>=old.score()))
+            trial.inline_status(exits);
+        if (!old.jumps && (c.lines+2>old.lines || c.depth>old.depth)) return false;
+        return (!c.jumps || c.jumps<old.jumps) && c.score()<old.score();
+    };
+    std::optional<Graph> alternate;
+    Layouts main,extra;
+    std::optional<Layout> best;
+    main.try_graph(graph,root,old,exits,best,accept,&alternate);
+    if (alternate && (!best || best->cost.jumps)) extra.try_graph(*alternate,root,old,exits,best,accept);
+    if (!best) return fallback();
+    best->commit(keep);
+    if (result) *result=best->cost;
+}
+
+void select_layout(const Image &image,const FunctionCode &code,FunctionBody &body,bool go) {
     if (body.cleanups.empty()) return schedule(image,code,body,go);
     auto cleanups=std::move(body.cleanups);
     if (std::none_of(cleanups.begin(),cleanups.end(),[](const auto &c){return !c.sites.empty();}))
@@ -1657,6 +2033,14 @@ void layout_branches(const Image &image,const FunctionCode &code,FunctionBody &b
     Cost before,after;
     schedule(image,code,body,go,&before,cleanups);
     schedule(image,code,flat,go,&after,cleanups);
-    if (after.jumps<=before.jumps && after.score()<before.score()) body=std::move(flat);
+    if ((after.jumps<=before.jumps && after.score()<before.score()) ||
+        (!after.jumps && before.jumps && after.depth<=before.depth+1 && after.lines<=before.lines+2))
+        body=std::move(flat);
+}
+} // namespace
+
+void layout_branches(const Image &image,const FunctionCode &code,FunctionBody &body,bool go) {
+    select_layout(image,code,body,go);
+    if (!go) compact_guards(image,code,body);
 }
 } // namespace dfa::native

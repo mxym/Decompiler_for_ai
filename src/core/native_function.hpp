@@ -253,19 +253,22 @@ struct FunctionBody {
 };
 void compact_results(const Image &image,const FunctionCode &code,FunctionBody &body,
                      std::span<const std::uint32_t> hidden);
-std::string status_return(const BodyRow &write);
+std::string status_return(const BodyRow &write,ZydisRegister forwarded=ZYDIS_REGISTER_NONE);
 void inline_cleanups(const Image &image,const FunctionCode &code,FunctionBody &body,
                      std::span<const FunctionBody::Cleanup> cleanups);
 void bind_stack_inputs(const Image &image,const Project &types,FunctionCode &code);
 void compact_frame(const Image &image,const FunctionCode &code,FunctionBody &body);
+struct RestoreRange { std::uint32_t first,last; };
 std::optional<std::uint32_t> shared_epilogue(const Image &image,const FunctionCode &code,
-                                             std::uint32_t first,std::uint32_t last);
+                                              std::span<const RestoreRange> restores);
 std::string compact_operation(const Image &image,const FunctionCode &code,FunctionBody &body,BodyRow row);
 bool frame_tail(const Image &image,const FunctionCode &code,std::uint32_t ip,const FunctionOp &op);
 bool frame_flags_used(const Image &image,const FunctionCode &code,std::uint32_t ip,const FunctionOp &op);
 void structure_regions(const Image &image,const FunctionCode &code,FunctionBody &body);
 void compact_alternatives(const Image &image,const FunctionCode &code,FunctionBody &body);
 void compact_loops(const Image &image,const FunctionCode &code,FunctionBody &body);
+bool alignment_before_join(const FunctionCode &code,const BodyRow &row,const BodyRow &next);
+void compact_guards(const Image &image,const FunctionCode &code,FunctionBody &body);
 void compact_joins(const Image &image,const FunctionCode &code,FunctionBody &body);
 void layout_branches(const Image &image,const FunctionCode &code,FunctionBody &body,bool go);
 std::string register_choice(const Image &image,const FunctionCode &code,const BodyRow &head,

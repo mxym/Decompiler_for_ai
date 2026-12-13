@@ -215,8 +215,12 @@ std::unique_ptr<Project> Project::automatic(const Image &image,U32 entry,DebugTy
     }
     if (!info->result_member.empty()) result->source+=", ."+info->result_member+" in RAX";
     if (!info->packed_result.empty()) result->source+=", RAX="+info->packed_result;
-    for (const auto &field:info->members) {
-        const auto &v=field.field;
+    // Adjacent fields usually belong to the same record. Keep the
+    // validated owner while still checking the extent of every field.
+    auto record=result->records.end();
+    U32 record_bytes=0;
+    for (auto &field:info->members) {
+        auto &v=field.field;
         // Debug metadata may describe the storage of a named union without
         // telling us which alternative is active. Preserve the access size.
         auto bits=width(v.type,false,valid);
@@ -228,20 +232,26 @@ std::unique_ptr<Project> Project::automatic(const Image &image,U32 entry,DebugTy
             bits=number(View(v.type).substr(4)).value_or(0);
             if (bits%8 || bits>8u*1024*1024) return {};
         }
-        if ((!valid(field.record) && (owner.empty() || field.record!=owner)) || !member_path(v.name) || !bits)
-            return {};
+        if (record==result->records.end() || record->first!=field.record) {
+            if (!valid(field.record) && (owner.empty() || field.record!=owner)) return {};
+            record=result->records.try_emplace(field.record).first;
+            record_bytes=0;
+        }
+        if (!member_path(v.name) || !bits) return {};
         // Keep an entire fixed array in one interval. Never allocate one
         // layout node per element, even for multi-megabyte inline tables.
-        Variable member{v.type,v.name,bits,field.array_count,field.union_id,field.address_length};
+        Variable member{std::move(v.type),std::move(v.name),bits,field.array_count,field.union_id,field.address_length};
         if (field.array_count && (!field.record_bytes || member.storage() || !member.record().empty())) return {};
         const auto end=field.offset+member.bytes();
         if (end>UINT32_MAX) return {};
         if (field.record_bytes) {
-            const auto [size,fresh]=result->record_sizes.try_emplace(field.record,field.record_bytes);
-            if ((!fresh && size->second!=field.record_bytes) || end>field.record_bytes) return {};
+            if (!record_bytes)
+                record_bytes=result->record_sizes.try_emplace(field.record,field.record_bytes).first->second;
+            if (record_bytes!=field.record_bytes || end>record_bytes) return {};
         }
-        auto &fields=result->records[field.record];
-        auto after=fields.lower_bound(field.offset);
+        auto &fields=record->second;
+        auto after=fields.empty() || fields.rbegin()->first<field.offset ?
+            fields.end() : fields.lower_bound(field.offset);
         if ((after!=fields.end() && after->first<end) ||
             (after!=fields.begin() && std::prev(after)->first+std::prev(after)->second.bytes()>field.offset))
             return {};

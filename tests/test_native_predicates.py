@@ -1,4 +1,4 @@
-"""Static x86-64 comparisons with scheduled moves. The fixtures are never executed."""
+"""Static x86-64 predicates and vector expressions. The fixtures are never executed."""
 from pathlib import Path
 import re
 import sys
@@ -113,14 +113,18 @@ def check_choices(exe, root):
 def check_sparse(exe, root):
     # A single set cannot fit. Each cut must leave the next comparison
     # reachable on a miss and the same store reachable on every hit.
+    def chain(values, opcode="3d", width=4):
+        head = bytes.fromhex(opcode)
+        step = len(head)+width+6
+        code = bytearray()
+        for i, value in enumerate(values):
+            code += head+(value%(1<<(8*width))).to_bytes(width, "little")+b"\x0f\x84"
+            code += (step*(len(values)-i-1)+7).to_bytes(4, "little")
+        return code+bytes.fromhex("c7 02 64 00 00 00 c3 c7 02 65 00 00 00 c3")
+
     values = list(range(1, 256, 4))
-    code = bytearray()
-    for i, value in enumerate(values):
-        code += b"\x3d"+value.to_bytes(4, "little")+b"\x0f\x84"
-        code += (11*(len(values)-i-1)+7).to_bytes(4, "little")
-    code += bytes.fromhex("c7 02 64 00 00 00 c3 c7 02 65 00 00 00 c3")
     path = root/"sparse.dll"
-    path.write_bytes(program([code])[0])
+    path.write_bytes(program([chain(values)])[0])
     a, b, c = run(exe, path, ["explain 1000 40", "function-asm 1000 256", "explain 1000 40"])
     assert a==c and text(b).count("cmp eax,")==len(values)
     rows = [line.strip() for line in text(a).splitlines()]
@@ -132,6 +136,27 @@ def check_sparse(exe, root):
         assert match, row
         actual.extend(map(int, match[1].split(",")))
     assert actual==values, actual
+
+    # Repeated literals, adjacent runs spanning the sign bit and runs
+    # crossing zero in signed order. The 64-bit CMP sign-extends imm32.
+    wide = [(i*0x1234567+0x80000000)&0xffffffff for i in range(192)]
+    data, ips = program([
+        chain([129, 127, 126, 128, 128, 126, 127, 129], "3c", 1),
+        chain([255, 1, 0, 255, 0, 1, 2, 0], "80 fc", 1),
+        chain([-2147483648, 999, -1, 0, 1, 1000, 2147483647, 998, -1, 0, 999], "48 3d"),
+        chain([0, 1, 1, 2, 0, 3, 4, 0, 2]), chain([128]*10, "3c", 1), chain(wide),
+    ])
+    path.write_bytes(data)
+    result = run(exe, path, [f"explain {ip:x} 512" for ip in ips])
+    for row, expr in zip(result, (
+        "u8(al) not in {126..129}", "i8(ah) not in {-1..2}",
+        "i64(rax) not in {-0x80000000,-1..1,998..0x3e8,0x7fffffff}", "u32(eax) > 4", "u8(al) != 128",
+    )):
+        assert text(row).startswith("if ("+expr+") {\n mem32[rdx]=100"), row
+    lists = re.findall(r"\bin \{([^}]+)\}", text(result[-1]))
+    assert len(lists)>1 and all(len(s)<=110 for s in lists), lists
+    recovered = [int(number, 0)&0xffffffff for s in lists for number in s.split(",")]
+    assert sorted(recovered)==sorted(wide), recovered
 
 
 def check_float(exe, root):
@@ -281,6 +306,126 @@ def check_observers(exe, root):
     assert "ucomiss" in live and "CF" in live, live
 
 
+def guarded(op):
+    # Keep the compact function view even for tiny expressions.
+    return f"48 85 c9 74 {len(bytes.fromhex(op))+2:02x} {op} 89 02 c3"
+
+
+def check_selections(exe, root):
+    cases = [
+        "0f 2e c1 0f 97 c4", "66 0f 2e 01 0f 9a 02", "66 0f 2e c1 0f 45 c2",
+        "0f 2e 01 89 01 0f 9b 02",             # write the compared address
+        "f6 01 80 8b 01 0f 95 42 01",          # normalize the mask to zero or one
+        "83 f9 01 b9 99020000 48 0f 45 ca",    # compare the old ECX
+        "83 f9 01 b9 ffffffff 48 0f 45 ca",    # zero-extend the new ECX
+        "83 f9 01 66 b9 ff00 48 0f 45 ca",     # CX leaves upper bits intact
+        "83 f9 01 8b 08 48 0f 45 ca",          # load the default on both outcomes
+        "0f 2e c1 0f 45 02",                   # memory CMOV always reads
+        "0f 2e c1 0f 97 c0 11 d2", "0f 2e c1 0f 45 c2 9f", "0f 2e c1 0f 45 c2 0f 95 c2",
+        "74 03 0f 2e c1 0f 97 c0",             # independent entry at SETcc
+    ]
+    rows = views(exe, root/"selections.dll", map(guarded, cases))
+    expected = [
+        "ah=(xmm0.f32 > xmm1.f32)",
+        "mem8[rdx]=(isunordered(xmm0.f64, f64[rcx]))",
+        "eax=(islessgreater(xmm0.f64, xmm1.f64) ? edx : eax)",
+        "cond=!isunordered(xmm0.f32, f32[rcx])\n [rcx]=eax\n mem8[rdx]=cond",
+        "cond=(mem8[rcx] & u8(-128)) != 0\n eax=[rcx]\n mem8[rdx+1]=cond",
+        "rcx=(ecx != 1 ? rdx : 665)", "rcx=(ecx != 1 ? rdx : u32(-1))",
+        "cond=ecx != 1\n cx=255\n rcx=(cond ? rdx : rcx)",
+        "cond=ecx != 1\n ecx=[rax]\n rcx=(cond ? rdx : rcx)",
+    ]
+    for row, expr in zip(rows, expected):
+        assert row=="if (rcx) {\n "+expr+"\n [rdx]=eax\n}\nret", row
+    assert "cmovnz eax, [rdx]" in rows[9], rows[9]
+    for raw in rows[len(expected):]:
+        assert "ucomiss" in raw and "cond=" not in raw and "?" not in raw, raw
+
+    # Compare only the low dword across a widening move. Neither a wider
+    # input nor a high byte is preserved by the same operation.
+    good, full, high = views(exe, root/"widths.dll", [case+" 76 02 89 02 c3" for case in
+        ("83 f9 01 48 63 c9", "48 83 f9 01 48 63 c9", "80 fd 01 0f b6 cd")])
+    assert good.startswith("rcx=i32(ecx)\nif (u32(ecx) > 1)"), good
+    assert full.startswith("cmp rcx, 1") and high.startswith("cmp ch, 1"), (full, high)
+
+
+def check_scales(exe, root):
+    # Each guarded call lands at the next aligned function. Only the
+    # first helper overwrites all flags before any possible observation.
+    cases = []
+    for helper in ("f3 0f 59 c0 03 c1 c3", "11 c8 c3", "85 d2 9f c3", "f3 0f 59 c0 9c 58 c3"):
+        for op in ("8b c1 c1 e0 03", "6b c1 07", "d3 e0", "c1 e0 20"):
+            size = len(bytes.fromhex(op))
+            cases.extend((f"48 85 c9 74 {size+5:02x} {op} e8 {6-size:02x}000000 c3", helper))
+    rows = views(exe, root/"scales.dll", cases)[::2]
+    assert "eax=u32(ecx)<<3" in rows[0] and "eax=ecx*7" in rows[1], rows[:2]
+    for i, raw in enumerate(rows[2:], 2):
+        assert ("shl eax, 3", "imul eax, ecx, 7", "shl eax, cl", "shl eax, 32")[i%4] in raw, raw
+
+    branch = "0f 2e c1 0f 28 d0 72 02 89 02 e9 01000000"
+    selected = "48 85 c9 74 0b 0f 2e c1 0f 97 c0 e8 10000000 c3"
+    helpers = ("f3 0f 59 c0 03 c1 c3", "11 c8 c3", "85 d2 9f c3")
+    rows = views(exe, root/"fp_calls.dll", [body for helper in helpers
+                 for body in (branch, helper, selected, helper)])[::2]
+    assert "if (xmm0.f32 >= xmm1.f32)" in rows[0] and "al=(xmm0.f32 > xmm1.f32)" in rows[1], rows[:2]
+    for raw in rows[2:]:
+        assert "ucomiss" in raw and ".f32" not in raw, raw
+
+
+def check_masks(exe, root):
+    # CMPSS/CMPSD have eight distinct comparison masks, including four
+    # that are true for unordered inputs. Keep the other lanes unchanged.
+    for prefix, bits in (("f3", 32), ("f2", 64)):
+        source = f"xmm0.f{bits}"
+        other = f"f{bits}[rcx]"
+        unordered = f"isunordered({source}, {other})"
+        expected = (f"{source} == {other}", f"{source} < {other}", f"{source} <= {other}",
+                    unordered, f"{source} != {other}", f"!({source} < {other})",
+                    f"!({source} <= {other})", "!"+unordered)
+        rows = views(exe, root/f"masks{bits}.dll",
+                     [guarded(f"{prefix} 0f c2 01 {i:02x}") for i in range(8)])
+        for row, test in zip(rows, expected):
+            assert f"xmm0.lo{bits}=-({test})" in row and row.count(other)==1, row
+    merged, alias, explicit, wide = views(exe, root/"logic.dll", map(guarded, [
+        "66 0f df c1 66 0f eb c2", "0f 55 c1 0f 56 c0", "f3 0f c2 c1 09", "0f 54 01"]))
+    assert "xmm0=(~xmm0&xmm1)|xmm2" in merged, merged
+    assert "xmm0=~xmm0&xmm1\n xmm0|=xmm0" in alias, alias
+    assert "cmpss" in explicit and "andps" in wide, (explicit, wide)
+
+
+def check_lanes(exe, root):
+    masks = [guarded(f"0f c6 c1 {mask:02x}") for mask in range(256)]
+    for mask, row in enumerate(views(exe, root/"order.dll", masks)):
+        order = "".join("xyzw"[mask//scale%4] for scale in (1, 4, 16, 64))
+        assert "xmm0={xmm0."+order[:2]+",xmm1."+order[2:]+"}" in row, (mask, row)
+
+    cases = [
+        ("0f 28 c1 0f c6 c0 e5", "xmm0=xmm1.yyzw"),
+        ("0f c6 c0 e0 f3 0f 7e c0", "xmm0={xmm0.x,xmm0.x,0,0}"),
+        ("0f 14 c1 0f 16 c0", "xmm0={xmm0.x,xmm1.x,xmm0.x,xmm1.x}"),
+        ("66 0f 62 c1 0f 16 c2", "xmm0={xmm0.x,xmm1.x,xmm2.xy}"),
+        ("0f 12 01 0f 16 c2 0f 12 d0 0f 13 02",
+         "xmm0.lo64=[rcx]\n xmm0.hi64=xmm2.lo64\n xmm2.lo64=xmm0.hi64\n [rdx]=xmm0.lo64"),
+        ("66 0f ef c0 f3 0f 2a c2", "xmm0={cvtsi2ss(edx)}"),
+        ("0f 57 c0 f3 0f 5a c0", "xmm0=0\n cvtss2sd xmm0, xmm0"),
+        ("0f 28 c1 f3 0f 58 c2", "xmm0={xmm1.f32+xmm2.f32,xmm1.yzw}"),
+        ("0f 28 c1 f2 0f 5e c2", "xmm0={xmm1.f64/xmm2.f64,xmm1.hi64}"),
+        ("f3 0f 10 c1 f3 0f 5c c0", "xmm0.f32=xmm1.f32-xmm1.f32"),
+        ("f3 0f 10 01 f3 0f 5e c2", "xmm0={f32[rcx]/xmm2.f32}"),
+        ("f3 0f 10 01 f3 0f 5c c0", "xmm0={f32[rcx]}\n xmm0.f32-=xmm0.f32"),
+        ("f3 0f 10 01 f3 0f 5c 02", "xmm0={f32[rcx]}\n xmm0.f32-=f32[rdx]"),
+        ("0f 28 c1 0f 5e c0", "xmm0.f32x4=xmm1/xmm1"),
+        ("66 0f 5c c1", "xmm0.f64x2-=xmm1"),
+        ("74 03 0f 28 c1 f3 0f 58 c2", "xmm0=xmm1\n xmm0.f32+=xmm2.f32"),
+        ("0f 14 01 0f 16 c2", "unpcklps xmm0, [rcx]"),
+        ("0f 6f c1 0f 62 c2", "punpckldq mm0, mm2"),
+        ("c5 f8 c6 c1 e4", "vshufps xmm0, xmm0, xmm1"),
+    ]
+    rows = views(exe, root/"lanes.dll", [guarded(op) for op, _ in cases])
+    for row, (_, expected) in zip(rows, cases):
+        assert expected in row, row
+
+
 def check_views(exe, root):
     path = root/"samples.dll"
     path.write_bytes(program([bytes.fromhex("0f 2e 01 0f 28 d0 72 02 89 02 c3")])[0])
@@ -293,11 +438,23 @@ def check_views(exe, root):
     assert "inline assembly" not in brief["scope"]
     assert [r["text"].split()[0] for r in asm["lines"]] == ["ucomiss", "movaps", "jb", "mov", "ret"]
 
+    path.write_bytes(program([bytes.fromhex(guarded("0f 28 c1 f3 0f 58 c2 83 f9 01 b9 99020000 48 0f 45 ca"))])[0])
+    full, vector, ops, choice, select, brief, again, repeat = run(exe, path, [
+        "decompile 1000 40", "explain 1000 1 1", "asm @1 2",
+        "explain 1000 1 2", "asm @1 3", "explain 1000 40", "decompile 1000 40", "explain 1000 40"])
+    assert full==again and brief==repeat and "cmovnz" in text(full)
+    assert "inline assembly" not in brief["scope"] and text(vector)+"\n"+text(choice) in text(brief)
+    for page, assembly, ip, expected in ((vector, ops, 0x1005, ["movaps", "addss"]),
+                                          (choice, select, 0x100c, ["cmp", "mov", "cmovnz"])):
+        assert page["lines"][0]["rva"]==assembly["lines"][0]["rva"]==ip
+        assert [line["text"].split()[0] for line in assembly["lines"]]==expected, assembly
+
 
 if __name__ == "__main__":
     exe = Path(sys.argv[1]).resolve()
     with tempfile.TemporaryDirectory() as folder:
         for check in (check_choices, check_sparse, check_loop_steps, check_float, check_order,
-                      check_results, check_latches, check_observers, check_views):
+                      check_results, check_latches, check_observers, check_selections,
+                      check_scales, check_masks, check_lanes, check_views):
             check(exe, Path(folder))
-    print("[PASS] scheduled comparisons, unordered outcomes, aliasing and status users")
+    print("[PASS] scheduled comparisons, vector lanes, unordered outcomes, aliasing and status users")

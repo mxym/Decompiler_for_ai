@@ -727,17 +727,24 @@ void copy_rows(const Image &image,const FunctionCode &code,const FunctionBody &b
 // Without a proved frame, rewrite a shared RET only in a plain leaf.
 // A jump into a partly restored frame is not an ordinary early return.
 bool plain_leaf(const Image &image,const FunctionCode &code,const FunctionBody &body) {
-    if (!code.has_targets || std::none_of(body.rows.begin(),body.rows.end(),[](const BodyRow &row) {
-        // An untyped fallback can start one instruction before RET.
-        // compact_results checks the exact operands and physical adjacency.
-        if (!row.op || !row.op->incoming) return false;
-        if (row.kind==BodyRowKind::ReturnValue) return true;
-        if (row.kind!=BodyRowKind::Statement) return false;
+    if (!code.has_targets) return false;
+    bool target=false;
+    for (std::size_t i=0;i<body.rows.size();++i) {
+        const auto &row=body.rows[i];
+        if (!row.op || !row.op->incoming) continue;
         const auto m=row.op->ins.mnemonic;
-        return m==ZYDIS_MNEMONIC_RET || ((m==ZYDIS_MNEMONIC_MOV || m==ZYDIS_MNEMONIC_XOR ||
-               m==ZYDIS_MNEMONIC_SUB) && row.op->ops[0].type==ZYDIS_OPERAND_TYPE_REGISTER &&
-               full(row.op->ops[0].reg.value)==ZYDIS_REGISTER_RAX);
-    })) return false;
+        if (row.kind==BodyRowKind::ReturnValue) target=true;
+        else if (row.kind==BodyRowKind::Statement) {
+            // A targeted write can set EAX directly or pass a literal
+            // through a private MOV. compact_results checks both operands.
+            target=m==ZYDIS_MNEMONIC_RET || ((m==ZYDIS_MNEMONIC_MOV || m==ZYDIS_MNEMONIC_XOR ||
+                   m==ZYDIS_MNEMONIC_SUB) && row.op->ops[0].type==ZYDIS_OPERAND_TYPE_REGISTER &&
+                   (full(row.op->ops[0].reg.value)==ZYDIS_REGISTER_RAX ||
+                    (i+1<body.rows.size() && body.rows[i+1].result_bits>=32)));
+        }
+        if (target) break;
+    }
+    if (!target) return false;
     for (const auto &[ip,op]:code.ops) {
         if (op.ins.mnemonic==ZYDIS_MNEMONIC_RET && op.ins.meta.branch_type==ZYDIS_BRANCH_TYPE_NEAR &&
             op.ins.operand_width==64 && !op.ins.operand_count_visible) continue;
@@ -1017,15 +1024,15 @@ void bind_stack_inputs(const Image &image,const Project &types,FunctionCode &cod
 // The ordinary frame pass may have to show a stack address or a live
 // spill. A single, shared epilogue can still be written once as a rule
 // for normal returns. Every operation remains visible, in machine order.
-std::optional<U32> shared_epilogue(const Image &image,const FunctionCode &code,U32 first,U32 last) {
-    if (image.sysv_abi() || image.project || !code.bound || code.inferred || code.windowed ||
+std::optional<U32> shared_epilogue(const Image &image,const FunctionCode &code,std::span<const RestoreRange> restores) {
+    if (restores.empty() || image.sysv_abi() || image.project || !code.bound || code.inferred || code.windowed ||
         !code.switches.empty() || !code.transfers.empty()) return {};
     const auto entry=code.ops.begin()->first;
     unsigned count=0,allocation=0,saved=0,spills=0;
     std::array<Reg,8> pushes{};
     U32 resume=entry;
     for (const auto &[ip,op]:code.ops) {
-        if (ip>=first || ip-entry>=255 || op.incoming ||
+        if (ip>=restores.front().first || ip-entry>=255 || op.incoming ||
             op.ins.meta.category==ZYDIS_CATEGORY_CALL || op.ins.meta.category==ZYDIS_CATEGORY_COND_BR ||
             op.ins.meta.category==ZYDIS_CATEGORY_UNCOND_BR) break;
         if (op.ins.mnemonic==ZYDIS_MNEMONIC_PUSH) {
@@ -1044,39 +1051,62 @@ std::optional<U32> shared_epilogue(const Image &image,const FunctionCode &code,U
     }
     Offsets offsets{};
     if (!allocation || !checked_slots(image,code,saved|spills,true,offsets)) return {};
-    for (const auto &[ip,op]:code.ops)
-        if ((op.ins.meta.category==ZYDIS_CATEGORY_RET && ip!=last) || op.non_branch_entry) return {};
-    auto it=code.ops.find(first);
-    bool result=false;
-    for (auto ip=first;;) {
-        if (it==code.ops.end() || it->first!=ip) return {};
-        const auto &op=it->second;
-        const auto &ins=op.ins;
-        if ((ip!=first && op.incoming) || op.folded || op.loop_head || op.loop_latch || op.names ||
-            (ins.attributes&(ZYDIS_ATTRIB_HAS_LOCK | ZYDIS_ATTRIB_HAS_BND))) return {};
-        if (ip==last) {
-            if (ins.mnemonic!=ZYDIS_MNEMONIC_RET || ins.operand_width!=64 ||
-                ins.meta.branch_type!=ZYDIS_BRANCH_TYPE_NEAR || ins.operand_count_visible ||
-                ins.raw.prefix_count || count || allocation || spills) return {};
-            return resume;
-        }
-        if (ins.mnemonic==ZYDIS_MNEMONIC_POP) {
-            if (allocation || !count || saved_register(op)!=pushes[--count]) return {};
-        } else if (const auto add=adjust(op,ZYDIS_MNEMONIC_ADD)) {
-            if (add!=allocation || spills) return {};
-            allocation=0;
-        } else if (const auto move=slot_move(op); move && move->vector() && move->load) {
-            if (!(spills&move->bit()) || offsets[move->id]!=move->disp) return {};
-            spills^=move->bit();
-        } else if (!result && ins.mnemonic==ZYDIS_MNEMONIC_MOV && ins.operand_count_visible==2 &&
-                   op.ops[0].type==ZYDIS_OPERAND_TYPE_REGISTER &&
-                   (op.ops[0].reg.value==ZYDIS_REGISTER_EAX || op.ops[0].reg.value==ZYDIS_REGISTER_RAX) &&
-                   op.ops[1].type==ZYDIS_OPERAND_TYPE_REGISTER) {
-            result=true;
-        } else return {};
-        ip+=ins.length;
-        ++it;
+    // No plain return can bypass the common actions. An independent
+    // entry or an unrepresented RET keeps all restores at their sites.
+    std::size_t found=0;
+    for (const auto &[ip,op]:code.ops) {
+        if (op.non_branch_entry) return {};
+        if (op.ins.meta.category==ZYDIS_CATEGORY_RET &&
+            (found==restores.size() || restores[found++].last!=ip)) return {};
     }
+    if (found!=restores.size()) return {};
+
+    auto check=[&](U32 first,U32 last,unsigned count,unsigned allocation,unsigned spills) {
+        auto it=code.ops.find(first);
+        bool result=false;
+        for (auto ip=first;;) {
+            if (it==code.ops.end() || it->first!=ip) return false;
+            const auto &op=it->second;
+            const auto &ins=op.ins;
+            if ((ip!=first && op.incoming) || op.folded || op.loop_head || op.loop_latch || op.names ||
+                (ins.attributes&(ZYDIS_ATTRIB_HAS_LOCK | ZYDIS_ATTRIB_HAS_BND))) return false;
+            if (ip==last) {
+                if (ins.mnemonic!=ZYDIS_MNEMONIC_RET || ins.operand_width!=64 ||
+                    ins.meta.branch_type!=ZYDIS_BRANCH_TYPE_NEAR || ins.operand_count_visible ||
+                    ins.raw.prefix_count || count || allocation || spills) return false;
+                return true;
+            }
+            if (ins.mnemonic==ZYDIS_MNEMONIC_POP) {
+                if (allocation || !count || saved_register(op)!=pushes[--count]) return false;
+            } else if (const auto add=adjust(op,ZYDIS_MNEMONIC_ADD)) {
+                if (add!=allocation || spills) return false;
+                allocation=0;
+            } else if (const auto move=slot_move(op); move && move->vector() && move->load) {
+                if (!(spills&move->bit()) || offsets[move->id]!=move->disp) return false;
+                spills^=move->bit();
+            } else if (!result && ins.mnemonic==ZYDIS_MNEMONIC_MOV && ins.operand_count_visible==2 &&
+                       op.ops[0].type==ZYDIS_OPERAND_TYPE_REGISTER &&
+                       (op.ops[0].reg.value==ZYDIS_REGISTER_EAX || op.ops[0].reg.value==ZYDIS_REGISTER_RAX) &&
+                       op.ops[1].type==ZYDIS_OPERAND_TYPE_REGISTER) {
+                result=true;
+            } else return false;
+            ip+=ins.length;
+            ++it;
+        }
+    };
+    // Equal byte sequences are also checked at each location. The allowed
+    // restores address only RSP slots and registers, never relative operands.
+    const auto &base=restores.front();
+    const auto length=base.last-base.first;
+    const auto ref=image.at(base.first,true);
+    if (length>ref.size()) return {};
+    for (const auto &[first,last]:restores) {
+        if (last-first!=length || !check(first,last,count,allocation,spills)) return {};
+        if (first==base.first) continue;
+        const auto bytes=image.at(first,true);
+        if (bytes.size()<length || !std::equal(ref.begin(),ref.begin()+length,bytes.begin())) return {};
+    }
+    return resume;
 }
 
 // Keep the original body, assembly addresses and labels intact. Only

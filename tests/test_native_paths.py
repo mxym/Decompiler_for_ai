@@ -39,10 +39,12 @@ def generate(seed):
     return result + ["ret"]
 
 
-def encode(graph, omitted, indirect=False):
+def encode(graph, omitted, indirect=False, align=()):
     data = bytearray()
     address, fixups = [], []
     for i, edge in enumerate(graph):
+        if i in align:
+            data += b"\x90" * (-len(data)%16)
         address.append(len(data))
         if i not in omitted:
             data += b"\xc7\x01" + struct.pack("<I", 101+i)
@@ -413,6 +415,61 @@ def check(exe, path):
     assert 0 < folded < plain, (folded, plain)
 
 
+def check_alignment(exe, path):
+    # Three early tests, two loop exits. The first target is aligned.
+    graph = [(True, 3), (True, 4), (False, 0), "next", "ret"]
+    code = encode(graph, set(), align={3})
+    targeted = bytearray(code)
+    targeted[15] -= 7  # the first JZ now lands on the first NOP
+    image, ips = program([code, targeted])
+    path.write_bytes(image)
+    commands = [f"explain {i:x} 128" for i in ips]+["function-asm 1000 128", "decompile 1000 128"]
+    out = subprocess.check_output([exe, path, "--session", "--gpu=off"],
+                                  input=("\n".join(commands)+"\n").encode(), timeout=30)
+    clean, anchored, raw, full = ["\n".join(x["text"] for x in json.loads(l)["lines"]) for l in out.splitlines()]
+    assert reconstruct(clean)==expected(graph, set()), clean
+    assert "goto" not in clean and "NOPs" not in clean and "continue" in clean, clean
+    assert "7 NOPs" in full and "7 NOPs" in anchored, (full, anchored)
+    assert raw.count("nop")==7 and "jz +0x1040" in raw, raw
+
+
+def check_shared_calculation(exe, path):
+    def duplicated(mult=4,base="4c 01 c8",location=1,enter=False):
+        # Both arms compute a scaled address, branch on a field and
+        # choose one of two writes. Their physical jump senses differ.
+        left = bytes.fromhex("48 89 11 48 c1 e0 04 4c 01 c8 80 78 01 00")
+        right = bytes.fromhex(f"4c 89 01 48 c1 e0 {mult:02x} {base} 80 78 {location:02x} 00")
+        save = bytes.fromhex("48 89 01 c3")
+        a = left+bytes([0x74,len(save)+len(right)+2])
+        b = right+bytes([0x75,256-len(right)-2-len(save)])
+        body = bytes.fromhex("85 d2 74")+bytes([len(a)+len(save)])+a+save+b+bytes.fromhex("48 89 41 08 c3")
+        if enter:
+            body = bytes.fromhex("45 85 c9 74")+bytes([4+len(a)+len(save)+7])+body
+        return body
+    bodies = [duplicated(), duplicated(3), duplicated(base="4c 01 d0"),
+              duplicated(location=2), duplicated(enter=True)]
+    image, addresses = program(bodies)
+    path.write_bytes(image)
+    commands = [f"explain {ip:x} 64" for ip in addresses]
+    commands += ["decompile 1000 64", "explain 1000 1 1", "asm @1 1", "function-asm 1000 64"]
+    raw = subprocess.check_output([exe, path, "--session", "--gpu=off"],
+                                  input=("\n".join(commands)+"\n").encode(), timeout=30)
+    replies = list(map(json.loads, raw.splitlines()))
+    common, shift, base, field, enter, full, single, assembly, original = [
+        "\n".join(x["text"] for x in answer["lines"]) for answer in replies]
+    assert common.count("rax=(rax<<4)+r9")==1 and common.count("mem8[rax+1]")==1, common
+    assert "goto " not in common and "edx ? rdx : r8" in common, common
+    assert "<<4" in shift and "<<3" in shift, shift
+    assert ")+r10" in base and ")+r9" in base, base
+    assert "mem8[rax+1]" in field and "mem8[rax+2]" in field, field
+    assert "if (r9d)" in enter and "rax+=r9" in enter and "rax<<=4" in enter, enter
+    assert full.count("<< 4")==2 and original.count("shl rax")==2, (full, original)
+    assert single=="rax=(rax<<4)+r9" and assembly.startswith("shl rax"), (single, assembly)
+    assert replies[-3]["lines"][0]["rva"]==replies[-2]["lines"][0]["rva"]==0x1007
+
+
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as folder:
         check(Path(sys.argv[1]).resolve(), Path(folder)/"branches.dll")
+        check_alignment(Path(sys.argv[1]).resolve(), Path(folder)/"aligned.dll")
+        check_shared_calculation(Path(sys.argv[1]).resolve(), Path(folder)/"pairs.dll")

@@ -68,11 +68,15 @@ class Joins {
         // A structured condition no longer jumps to its old label.
         return {add(std::move(r)),l.depth};
     }
-    void indent(Line &l,unsigned amount=1) {
+    // A line may move through several nested arms before the order
+    // settles. Keep the provisional depth on Line and copy a row only
+    // when publishing that order, leaving the source view untouched.
+    static void indent(Line &l,unsigned amount=1) { l.depth+=amount; }
+    Index materialize(const Line &l) {
+        if (at(l).indented==l.depth) return l.id;
         auto r=at(l);
-        l.depth+=amount;
         r.indented=static_cast<std::uint8_t>(l.depth);
-        l.id=add(std::move(r));
+        return add(std::move(r));
     }
     static bool label(const Row &r) {
         return r.kind==Kind::Text && r.text.starts_with('L') && r.text.ends_with(':');
@@ -303,11 +307,13 @@ class Joins {
         return false;
     }
 
-    // The jump after an inverted guard becomes its single action. Keep
-    // that jump's target and count, including any shared destination.
+    // A jump, return or other terminal after an inverted guard becomes
+    // its single action. Keep the complete row, including its target.
     bool invert(Index id,Edge out) {
         auto &b=blocks[id];
-        if (b.next==none || b.lines.size()<2 || !out.jump) return false;
+        if (b.next==none || b.lines.size()<2 || b.lines.back().id>=UINT32_MAX) return false;
+        if (!out.jump && (!stops(b) || at(b.lines.back()).op->non_branch_entry ||
+            blocks[b.next].lines.size()!=1 || !stops(blocks[b.next]))) return false;
         auto &test=b.lines[b.lines.size()-2];
         if (test.depth || !at(test).conditional() || target(test)!=b.next) return false;
         const auto edges=at(test).op->branch_edges();
@@ -948,14 +954,7 @@ class Joins {
         for (auto j:order) {
             const auto &n=nodes[j];
             if (n.keep) out.push_back(n.label);
-            for (const auto &l:n.lines) {
-                if (at(l).indented==l.depth) out.push_back(l.id);
-                else {
-                    auto r=at(l);
-                    r.indented=static_cast<std::uint8_t>(l.depth);
-                    out.push_back(add(std::move(r)));
-                }
-            }
+            for (const auto &l:n.lines) out.push_back(materialize(l));
         }
         return true;
     }
@@ -1245,27 +1244,206 @@ public:
         for (const auto &b:blocks) {
             if (b.removed) continue;
             if (b.label!=none && b.incoming) order.push_back(b.label);
-            for (auto l:b.lines) order.push_back(l.id);
+            for (const auto &l:b.lines) order.push_back(materialize(l));
         }
     }
 };
+
+// Work on the chosen layout. Flattening a guard on just one candidate
+// can change which loop or shared exit the graph planner would select.
+struct Guards {
+    const Image &image;
+    const FunctionCode &code;
+    FunctionBody &body;
+    std::vector<Index> &order=body.compact_rows;
+    const Index size=order.empty() ? body.rows.size() : order.size();
+
+    const Row &at(Index i) const { return body.compact_at(order.empty() ? i : order[i]); }
+    void ensure_order() {
+        if (!order.empty()) return;
+        order.reserve(size);
+        for (Index k=0;k<size;++k) order.push_back(k);
+    }
+    // Inline actions and the address-ordered view still use the old rows.
+    Row &copy(Index i) {
+        auto r=at(i);
+        order[i]=body.rows.size()+body.alternatives.size();
+        return body.alternatives.emplace_back(std::move(r));
+    }
+    static bool pinned(const Row &r) {
+        return r.compact_label || (r.op && r.op->non_branch_entry) ||
+               (r.kind==Kind::Text && r.text.starts_with('L'));
+    }
+    static bool guard(const Row &r) {
+        return r.op && r.conditional() && !r.has_action() && !r.compact_exit() && !r.op->inline_guard &&
+               (r.region==Form::If || r.region==Form::Taken ||
+                (r.region==Form::None && r.op->guard && !r.op->loop_latch));
+    }
+    bool stops(const Row &r) const {
+        if (r.kind==Kind::Text)
+            return r.text=="break" || r.text=="continue" || r.text=="ret" || r.text.starts_with("goto L");
+        return r.op && !r.conditional() && (r.compact_exit() || r.kind==Kind::ReturnValue ||
+            r.kind==Kind::FloatReturn || r.op->no_return || r.op->ins.meta.category==ZYDIS_CATEGORY_UNCOND_BR ||
+            terminal_instruction(r.op->ins,image.pe.subsystem));
+    }
+
+    // Both arms must end in unconditional transfers at their own depth.
+    // The short suffix must also be straight-line. Neither arm may have
+    // an alternate entry. Keep every action with its original predicate.
+    void flatten() {
+        for (Index i=4;i+1<size;++i) {
+            const auto &close=at(i);
+            if (close.kind!=Kind::Text || close.text!="}" || close.indented>=5 ||
+                at(i-1).indented!=close.indented+1 || !stops(at(i-1))) continue;
+            const auto level=close.indented;
+            auto end=none;
+            for (auto k=i+1;k<size && k<=i+3;++k) {
+                const auto &r=at(k);
+                if (r.indented!=level || pinned(r)) break;
+                if (stops(r)) { end=k+1; break; }
+                if (r.kind==Kind::Text || !r.op || r.conditional() ||
+                    r.op->ins.meta.category==ZYDIS_CATEGORY_COND_BR) break;
+            }
+            if (end==none) continue;
+            auto first=i;
+            while (first && i-first<96 && at(first-1).indented>level && !pinned(at(first-1))) --first;
+            if (!first) continue;
+            const auto &head=at(first-1);
+            if (head.indented!=level || !guard(head)) continue;
+            // Prefer one-line checks and no-return calls. Otherwise
+            // invert only when the main path is substantially longer.
+            const auto width=end-i-1;
+            const auto *exit=at(end-1).op;
+            const bool single=width==1 && (head.op->comparisons==1 || (exit && exit->no_return));
+            if (i-first<(single ? 3 : 4*width)) continue;
+            const auto form=head.region==Form::Taken ? Form::If : Form::Taken;
+            ensure_order();
+            auto &gate=copy(first-1);
+            gate.structure(form);
+            gate.text.clear();
+            const auto join=at(first).rva;
+            copy(i).rva=join;
+            for (Index k=first;k<i;++k) --copy(k).indented;
+            for (Index k=i+1;k<end;++k) ++copy(k).indented;
+            std::rotate(order.begin()+i,order.begin()+i+1,order.begin()+end);
+            std::rotate(order.begin()+first,order.begin()+i,order.begin()+end);
+            i=end-1;
+        }
+    }
+
+    // Recognize both an existing conditional RET and the one-statement
+    // block exposed by flatten(). A status write, a result expression or
+    // a RET with stack adjustment must keep its own action.
+    Index past_return(Index i) const {
+        const auto &r=at(i);
+        if (r.kind!=Kind::Condition || !r.op || pinned(r) || !r.op->comparisons || r.compact_count!=1 ||
+            r.has_action() || r.result_bits || r.op->inline_guard || r.op->loop_latch || r.op->compare_back ||
+            r.op->live_flags_after) return i;
+        if (r.bare_exit) return i+1;
+        if (i+2>=size || !guard(r)) return i;
+        const auto &ret=at(i+1),&end=at(i+2);
+        if (ret.kind!=Kind::Statement || !ret.op || pinned(ret) || ret.indented!=r.indented+1 ||
+            ret.saved_input || ret.compact_count!=1 || ret.compact_exit() ||
+            ret.op->ins.mnemonic!=ZYDIS_MNEMONIC_RET || ret.op->ins.raw.prefix_count ||
+            ret.op->ins.operand_count_visible || ret.op->ins.meta.branch_type!=ZYDIS_BRANCH_TYPE_NEAR ||
+            ret.op->ins.operand_width!=64 || end.kind!=Kind::Text || end.text!="}" ||
+            end.indented!=r.indented) return i;
+        return i+3;
+    }
+    std::string expr(Index i,const Row *input=nullptr) const {
+        const auto &r=at(i);
+        const bool taken=r.region==Form::Taken || (r.region==Form::None && !r.op->guard);
+        return branch_expression(image,code,r,taken,input);
+    }
+
+    // OR preserves the order of the tests and stops at the first exit.
+    // Use the same single-evaluation checks as the loop expression pass
+    // for any load or call between two such tests.
+    void combine() {
+        Index kept=0;
+        for (Index i=0;i<size;++i) {
+            const auto end=past_return(i);
+            if (end==i) {
+                if (kept!=i) order[kept]=order[i];
+                ++kept;
+                continue;
+            }
+            std::string text;
+            bool saved=at(i).saved_input;
+            auto j=end;
+            for (unsigned n=1;n<4 && j<size && at(j).indented==at(i).indented;++n) {
+                const auto *input=at(j).conditional() ? nullptr : &at(j);
+                if (input && (pinned(*input) || !input->op || input->compact_exit() ||
+                              input->region!=Form::None)) break;
+                const auto test=j+(input ? 1 : 0);
+                if (test>=size || at(test).indented!=at(i).indented) break;
+                const auto next=past_return(test);
+                if (next==test) break;
+                auto term=expr(test,input);
+                if (term.empty()) break;
+                if (text.empty()) text=expr(i);
+                if (text.empty() || text.size()+4+term.size()>104) break;
+                text+=" || "+term;
+                saved|=at(test).saved_input || (input && input->saved_input);
+                j=next;
+            }
+            if (j>end) {
+                ensure_order();
+                Row r{.rva=at(i).rva,.kind=Kind::Text,.saved_input=saved,
+                      .indented=at(i).indented,.op=nullptr,.text="if ("+text+") ret"};
+                order[kept]=body.rows.size()+body.alternatives.size();
+                body.alternatives.push_back(std::move(r));
+            } else {
+                // A plain conditional return can still consume a call's
+                // result during compact rendering.
+                if (end==i+3) {
+                    ensure_order();
+                    auto &gate=copy(i);
+                    gate.bare_exit=true;
+                    gate.text.clear();
+                }
+                if (kept!=i) order[kept]=order[i];
+            }
+            ++kept;
+            i=j-1;
+        }
+        if (kept<size) order.resize(kept);
+    }
+};
+
+bool eligible(const Image &image,const FunctionCode &code) {
+    return code.has_targets && !code.overlap && !code.fragment && !code.windowed && code.partial.empty() &&
+           code.jumps.empty() && code.switches.empty() && code.transfers.empty() && !image.project;
+}
 } // namespace
 
 void compact_joins(const Image &image,const FunctionCode &code,FunctionBody &body) {
-    if (!code.has_targets || code.overlap || code.fragment || code.windowed || !code.partial.empty() ||
-        !code.jumps.empty() || !code.switches.empty() || !code.transfers.empty() || image.project) return;
+    if (!eligible(image,code)) return;
     const auto size=body.compact_rows.empty() ? body.rows.size() : body.compact_rows.size();
-    if (size<5) return;
+    if (size<4) return;
+    const auto at=[&](Index i) -> const Row & {
+        return body.compact_at(body.compact_rows.empty() ? i : body.compact_rows[i]);
+    };
     unsigned transfers=0;
     for (Index i=0;i<size;++i) {
-        const auto &r=body.compact_at(body.compact_rows.empty() ? i : body.compact_rows[i]);
-        if (r.op && r.op->destination && !r.op->guard && !r.op->loop_latch && !r.compact_exit() &&
-            !r.has_action() && r.region==Form::None &&
-            (r.conditional() || (r.kind==Kind::Statement && r.op->ins.mnemonic==ZYDIS_MNEMONIC_JMP)) &&
-            ++transfers==2) {
+        const auto &r=at(i);
+        if (!r.op || !r.op->destination || r.op->guard || r.op->loop_latch || r.compact_exit() ||
+            r.has_action() || r.region!=Form::None ||
+            (!r.conditional() && !(r.kind==Kind::Statement && r.op->ins.mnemonic==ZYDIS_MNEMONIC_JMP))) continue;
+        // A short wrapper may have just one local edge, over a return
+        // to its final tail call. invert() checks both terminal rows.
+        if (++transfers==2 || (i+4==size && r.conditional() && at(i+2).kind==Kind::Text &&
+            at(i+2).text.starts_with('L') && r.op->direct==at(i+2).rva)) {
             Joins(image,code,body).run(size);
-            break;
+            return;
         }
     }
+}
+
+void compact_guards(const Image &image,const FunctionCode &code,FunctionBody &body) {
+    if (!eligible(image,code)) return;
+    Guards view{image,code,body};
+    view.flatten();
+    view.combine();
 }
 } // namespace dfa::native

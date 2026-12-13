@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(Decompiler_for_AI VERSION 0.1.0 LANGUAGES C CXX)
+project(Decompiler_for_AI VERSION 0.2.0 LANGUAGES C CXX)
 if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR AND NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
     set(CMAKE_BUILD_TYPE Release CACHE STRING "Build type" FORCE)
 endif()
@@ -157,7 +157,7 @@ if(BUILD_TESTING AND CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
     if(Python3_Interpreter_FOUND)
         foreach(suite native_query evidence_views search_ranges zip_list standalone native_elf native_elf_exits native_macho
                       native_project native_debug native_fields native_pdb native_coff native_go native_callsite native_stride
-                      native_alternatives native_paths native_dispatch native_predicates
+                      native_alternatives native_paths native_rejoin native_dispatch native_predicates
                       native_frame native_spills native_returns native_exit native_notes
                       native_slots native_stack_inputs)
             add_test(NAME ${suite} COMMAND "${Python3_EXECUTABLE}" -B -X utf8

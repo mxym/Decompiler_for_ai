@@ -806,8 +806,33 @@ struct Builder {
         U32 bytes=0,embedded=0,array_count=0,union_id=0;
         bool floating() const { return spelling=="f32" || spelling=="f64"; }
     };
-    struct Record { std::string name; U32 offset,bytes; bool nested; };
+    struct Record {
+        std::string name;
+        U32 offset,bytes;
+        bool nested;
+        bool operator==(const Record &) const=default;
+    };
+    struct Layout {
+        const std::uint8_t *unit=nullptr;
+        std::size_t roots=0;
+        U32 examined=0,floating=0;
+        std::vector<Record> records;
+        std::vector<DebugTypes::Member> members;
+    };
+    struct LocalLayout {
+        const std::uint8_t *unit=nullptr;
+        Record root{};
+        std::vector<DebugTypes::Locals::Field> fields;
+    };
+    // Per image, keyed by the CU bytes in the immutable debug section.
+    // Parsed units can be evicted. Slots own all strings and keep at most
+    // 24 records and 256+128 members, or 256 non-floating local fields.
+    struct Layouts {
+        std::array<Layout,16> prototypes;
+        std::array<LocalLayout,16> locals;
+    };
     const Unit &unit;
+    Layouts &layouts;
     std::vector<Record> records;
     DebugTypes::Function result;
     std::array<U32,4> enclosing{};
@@ -815,6 +840,7 @@ struct Builder {
     // Additional scalar leaves must not displace later pointer fields
     // from a large record or stop traversal of the next record early.
     U32 floating_members=0;
+    std::size_t member_start=0;
     bool register_inputs=false,win64_inputs=false,packed_float=false;
     bool checked_win64=false,sysv_stack=false;
     std::size_t lifetime=std::string_view::npos;
@@ -1249,6 +1275,12 @@ struct Builder {
         U64 end_bit=0;
         bool had_base=false;
         const auto first=result.members.size();
+        // Base classes and embedded objects append to the same record.
+        // Find its first field once for all the path comparisons.
+        if (!depth) {
+            member_start=first;
+            while (member_start && result.members[member_start-1].record==record.name) --member_start;
+        }
         auto inherited=first;
         unit.children(die,[&](const Die &child) {
             require(++examined<=4096);
@@ -1323,8 +1355,8 @@ struct Builder {
                 }
                 return;
             }
-            for (auto it=result.members.rbegin();it!=result.members.rend() && it->record==record.name;++it)
-                require(it->field.name!=path);
+            for (auto i=member_start;i<result.members.size();++i)
+                require(result.members[i].field.name!=path);
             if (!value.spelling.empty()) {
                 if (value.floating()) ++floating_members;
                 result.members.push_back({record.name,base+child.location,{value.spelling,path},record.bytes,
@@ -1404,6 +1436,17 @@ struct Builder {
             }
         });
     }
+    // A fresh probe has either one named pointer root or one anonymous
+    // stack object. Cache only the field list, never a variable or its range.
+    void local_fields(Record root,std::vector<DebugTypes::Locals::Field> &fields) {
+        auto &slot=layouts.locals[root.offset%layouts.locals.size()];
+        if (slot.unit==unit.data.data() && slot.root==root) {
+            fields=slot.fields;
+            return;
+        }
+        members(root,unit.get(root.offset),0,0,{},&fields);
+        slot={unit.data.data(),std::move(root),fields};
+    }
     // Only direct children have the function's scope. A parameter or an
     // unnamed variable in the same register blocks a local substitution.
     DebugTypes::Locals local_pointers(const Unit::Function &fn,const DebugTypes::Function &prototype) const {
@@ -1446,11 +1489,10 @@ struct Builder {
             if (!fresh) continue;
             auto &fields=it->second;
             try {
-                Builder probe{unit,{},{}};
+                Builder probe{unit,layouts,{},{}};
                 const auto t=probe.type(range.type);
                 if (probe.records.size()!=1 || t.spelling!=probe.records[0].name+"*") continue;
-                const auto record=probe.records[0];
-                probe.members(record,unit.get(record.offset),0,0,{},&fields);
+                probe.local_fields(probe.records[0],fields);
                 if (fields.size()>remaining) fields.clear();
                 remaining-=fields.size();
             } catch (const Unavailable &) { fields.clear(); }
@@ -1481,7 +1523,7 @@ struct Builder {
             });
             if (live.empty()) return;
             const auto &source=origin(d);
-            Builder probe{unit,{},{}};
+            Builder probe{unit,layouts,{},{}};
             const auto value=probe.type(d.type ? d.type : source.type,1);
             require(value.bytes && value.bytes<=4096);
             std::string_view name;
@@ -1496,7 +1538,7 @@ struct Builder {
                 named=true;
                 if (value.embedded) {
                     const Record record{{},value.embedded,value.bytes,false};
-                    try { probe.members(record,unit.get(value.embedded),0,0,{},&fields); }
+                    try { probe.local_fields(record,fields); }
                     catch (const Unavailable &) { fields.clear(); }
                 } else if (!value.union_id && !value.floating()) {
                     fields.push_back({{},0,value.bytes,value.array_count});
@@ -1572,6 +1614,34 @@ struct Builder {
             gpr|=!fp;
         });
         require(gpr && i==result.parameters.size());
+    }
+    void expand(std::size_t first) {
+        for (auto i=first;i<records.size() && !members_full();++i) {
+            const auto record=records[i]; // traversal can append to records
+            members(record,unit.get(record.offset),0,0,{});
+        }
+    }
+    void prototype_fields() {
+        if (records.empty()) return;
+        // Member types use level >= 1, independent of ABI and argument
+        // locations. Match every root in order, including typedef names.
+        U32 key=0;
+        for (const auto &r:records) key=key*31+r.offset;
+        auto &slot=layouts.prototypes[key%layouts.prototypes.size()];
+        if (slot.unit==unit.data.data() && slot.roots==records.size() &&
+            std::equal(records.begin(),records.end(),slot.records.begin())) {
+            // Charge the same traversal budget before checking aliases.
+            examined+=slot.examined;
+            require(examined<=4096);
+            records=slot.records;
+            result.members=slot.members;
+            floating_members=slot.floating;
+            return;
+        }
+        const auto roots=records.size();
+        const auto before=examined;
+        expand(0);
+        slot={unit.data.data(),roots,examined-before,floating_members,records,result.members};
     }
     DebugTypes::Function build(const Unit::Function &fn,U32 entry,bool sysv) {
         const auto &function=unit.dies[fn.index];
@@ -1754,13 +1824,7 @@ struct Builder {
         }
         // Limit traversal to the prototype and one nested record pointer.
         // Self-references reuse an existing record without walking it again.
-        auto expand=[&](std::size_t first) {
-            for (auto i=first;i<records.size() && !members_full();++i) {
-                const auto record=records[i]; // traversal can append to records
-                members(record,unit.get(record.offset),0,0,{});
-            }
-        };
-        expand(0);
+        prototype_fields();
         if (result.hidden_result) {
             // The size of a record alone does not rule out a register
             // vector. Require ordinary fields in the first eightbyte
@@ -2058,6 +2122,7 @@ bool packed_leaf(Bytes code,bool pointer,bool floating) {
 } // namespace
 
 struct DebugTypes::State {
+    Builder::Layouts layouts;
     Sections sections;
     std::optional<std::vector<AddressRange>> ranges;
     bool roots_checked=false;
@@ -2214,7 +2279,7 @@ std::optional<DebugTypes::Function> DebugTypes::lookup(const Image &image,std::u
         const auto range=image.function_range(entry);
         if (range)
             require(range->first==entry && function->size<=range->second-entry);
-        Builder builder{*selected,{},{}};
+        Builder builder{*selected,state->layouts,{},{}};
         builder.register_inputs=register_inputs && image.is_elf();
         // Require the PE runtime extent and DWARF body to agree exactly.
         builder.win64_inputs=hint && locals && !image.symbols && image.pe.pe64 && image.pe.machine==0x8664 &&

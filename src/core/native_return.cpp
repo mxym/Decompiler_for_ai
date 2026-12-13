@@ -711,10 +711,16 @@ bool simple_return(const BodyRow &row) {
 // A fallback can set a status register even when the other paths give no
 // evidence for a return type. Keep both the write (including its width)
 // and RET. Limit duplication to short literals and plain register copies.
-bool fallback_write(const FunctionOp &op) {
+bool fallback_write(const FunctionOp &op,ZydisRegister forwarded=ZYDIS_REGISTER_NONE) {
     if (op.names || op.object_inputs[1] || op.live_flags_after || op.ins.operand_count_visible!=2 ||
-        op.ops[0].type!=ZYDIS_OPERAND_TYPE_REGISTER ||
-        (op.ops[0].reg.value!=ZYDIS_REGISTER_EAX && op.ops[0].reg.value!=ZYDIS_REGISTER_RAX)) return false;
+        op.ops[0].type!=ZYDIS_OPERAND_TYPE_REGISTER) return false;
+    const auto dst=op.ops[0].reg.value;
+    if (forwarded==ZYDIS_REGISTER_NONE) {
+        if (dst!=ZYDIS_REGISTER_EAX && dst!=ZYDIS_REGISTER_RAX) return false;
+    } else if ((op.ops[0].size!=32 && op.ops[0].size!=64) ||
+               ZydisRegisterGetLargestEnclosing(ZYDIS_MACHINE_MODE_LONG_64,dst)!=
+               ZydisRegisterGetLargestEnclosing(ZYDIS_MACHINE_MODE_LONG_64,forwarded) ||
+               dst==ZYDIS_REGISTER_RSP || dst==ZYDIS_REGISTER_ESP) return false;
     const auto &src=op.ops[1];
     if (op.ins.mnemonic==ZYDIS_MNEMONIC_MOV) {
         if (src.type==ZYDIS_OPERAND_TYPE_IMMEDIATE)
@@ -725,6 +731,54 @@ bool fallback_write(const FunctionOp &op) {
     }
     return (op.ins.mnemonic==ZYDIS_MNEMONIC_XOR || op.ins.mnemonic==ZYDIS_MNEMONIC_SUB) &&
            src.type==ZYDIS_OPERAND_TYPE_REGISTER && src.reg.value==op.ops[0].reg.value;
+}
+
+// A private literal in a volatile register may be copied to (E)AX
+// immediately before RET. Fold only a value represented identically at
+// all three widths. The original register writes remain in decompile.
+bool literal_copy(const Image &image,const BodyRow &write,const BodyRow &result) {
+    if (!write.op || write.kind!=Kind::Statement || write.saved_input || write.count!=1 ||
+        write.compact_count!=1 || write.op->non_branch_entry || write.compact_exit() || write.indented!=result.indented ||
+        std::uint64_t(write.rva)+write.op->ins.length!=result.rva || result.count!=1 ||
+        result.compact_count!=1 || result.saved_input || result.bare_exit ||
+        (result.kind!=Kind::ReturnValue && result.kind!=Kind::Statement)) return false;
+    const auto &move=*result.op;
+    if (move.ins.mnemonic!=ZYDIS_MNEMONIC_MOV || move.ins.operand_count_visible!=2 ||
+        move.ops[0].type!=ZYDIS_OPERAND_TYPE_REGISTER || move.ops[1].type!=ZYDIS_OPERAND_TYPE_REGISTER ||
+        (move.ops[0].reg.value!=ZYDIS_REGISTER_RAX && move.ops[0].reg.value!=ZYDIS_REGISTER_EAX) ||
+        move.incoming || move.non_branch_entry || move.names || move.object_inputs[1]) return false;
+    const auto src=move.ops[1].reg.value;
+    const auto reg=ZydisRegisterGetLargestEnclosing(ZYDIS_MACHINE_MODE_LONG_64,src);
+    // RDX can carry the second half of a SysV integer return.
+    if (reg==ZYDIS_REGISTER_RAX || nonvolatile_gpr(reg,image.sysv_abi()) ||
+        (image.sysv_abi() && reg==ZYDIS_REGISTER_RDX) || !fallback_write(*write.op,src)) return false;
+    if (write.op->ins.mnemonic!=ZYDIS_MNEMONIC_MOV) return true;
+    const auto &value=write.op->ops[1];
+    return value.type==ZYDIS_OPERAND_TYPE_IMMEDIATE && value.imm.value.u<1000;
+}
+
+void compact_literals(const Image &image,const FunctionCode &code,FunctionBody &body) {
+    if (!code.bound || code.inferred || code.windowed || image.project || !code.switches.empty() ||
+        !code.transfers.empty() || code.fragment || code.overlap || !code.partial.empty()) return;
+    auto &index=body.compact_rows;
+    const auto n=index.empty() ? body.rows.size() : index.size();
+    auto id=[&](std::size_t i){return index.empty() ? i : index[i];};
+    std::size_t kept=0;
+    for (std::size_t i=0;i<n;++i) {
+        const auto current=id(i);
+        const auto &r=body.rows[current];
+        if (kept && r.result_bits>=32 && r.op && literal_copy(image,body.rows[id(kept-1)],r)) {
+            if (index.empty()) {
+                index.resize(n);
+                for (std::size_t j=0;j<n;++j) index[j]=j;
+            }
+            body.rows[index[kept-1]].result_bits=r.result_bits;
+            continue;
+        }
+        if (!index.empty()) index[kept]=current;
+        ++kept;
+    }
+    if (!index.empty()) index.resize(kept);
 }
 
 // The first pass accounts for all branches *past* the assignment. A
@@ -872,7 +926,13 @@ void share_results(const Image &image,const FunctionCode &code,FunctionBody &bod
     }
     std::vector<std::size_t> skip;
     for (const auto &[ip,exit]:targets) {
-        if (exit.seen!=exit.expected || (exit.branches.empty() && !exit.late)) continue;
+        if (exit.seen!=exit.expected || (exit.branches.empty() && !exit.late)) {
+            // Keep a proven terminal pair available to the final graph
+            // layout. With no sites here it cannot inline an early edge.
+            if (exit.separate && structured && code.switches.empty())
+                body.cleanups.push_back({at(exit.marker),at(exit.marker+1),at(exit.marker+2),true,true,{}});
+            continue;
+        }
         const auto &ret=rows[at(exit.marker+1)];
         const auto action=at(exit.marker+1);
         if (value && action>=UINT32_MAX) continue;
@@ -961,6 +1021,7 @@ void compact_results(const Image &image,const FunctionCode &code,FunctionBody &b
         // Resolve branches to the common restore first. The assignment
         // at the end of the fallback then has its own verified exit.
         std::vector<U32> shared;
+        compact_literals(image,code,body);
         share_results(image,code,body,hidden,false,shared);
         trim_jumps(image,code,body);
         share_results(image,code,body,hidden,true,shared);
@@ -1027,7 +1088,8 @@ void trim_jumps(const Image &image,const FunctionCode &code,FunctionBody &body) 
 } // namespace
 
 // Keep the exact register write explicit when no return type is known.
-std::string status_return(const BodyRow &write) {
+std::string status_return(const BodyRow &write,ZydisRegister forwarded) {
+    if (!write.op || !fallback_write(*write.op,forwarded)) return {};
     const auto &op=*write.op;
     std::string value="0";
     if (op.ins.mnemonic==ZYDIS_MNEMONIC_MOV) {
@@ -1035,7 +1097,7 @@ std::string status_return(const BodyRow &write) {
         value=src.type==ZYDIS_OPERAND_TYPE_REGISTER ? ZydisRegisterGetString(src.reg.value) :
               std::to_string(src.imm.value.s);
     }
-    return std::string(op.ops[0].size==32 ? "ret [eax=" : "ret [rax=")+value+"]";
+    return std::string("ret [")+ZydisRegisterGetString(op.ops[0].reg.value)+"="+value+"]";
 }
 
 void inline_cleanups(const Image &image,const FunctionCode &code,FunctionBody &body,

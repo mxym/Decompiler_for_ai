@@ -203,6 +203,75 @@ def check_fixed_exits(exe, root):
         assert "before ret" not in text(views(code, records))
     assert "before ret" not in text(views(code, proof, "1005 ; keep save\n"))
 
+    # A separately emitted early return and a shared return have
+    # byte-identical restores. Neither path can lose its own writes.
+    restore = "0f 28 74 24 30 48 83 c4 40 5b c3"
+
+    def split(first=restore, status="", step=0):
+        branch = bytes.fromhex("89 d0 "+first)
+        extra = "85 d2 75 "+format(len(branch), "02x")+" "+branch.hex()
+        return checks(status+restore, step, extra)
+
+    for status, action in (("", "ret"), ("31 c0 ", "ret [eax=0]"), ("b8 02 00 00 00 ", "ret [eax=2]")):
+        body = text(views(split(status=status), proof))
+        assert body.count(rule)==1 and "goto" not in body and sum(s.endswith(") "+action) for s in body.splitlines())==9, body
+        assert "if (!edx) ret [eax=edx]" in body and body.count("]=eax")==10, body
+        page, raw = run(exe, path, [f"explain 1000 1 {body.splitlines().index(rule)}", "asm @1 1"])
+        assert page["lines"]==[{"rva":0x1015, "text":rule}], page
+        assert raw["lines"][0]["rva"]==0x1015 and text(raw).startswith("movaps xmm6,"), raw
+
+    # A side effect before the common sequence stays in that path.
+    early = text(views(split("89 03 "+restore), proof))
+    assert early.count(rule)==1 and "[rbx]=eax=edx\n ret" in early, early
+    for variant in (split(restore.replace("24 30", "24 20")),
+                    split(restore.replace("c4 40", "c4 30")),
+                    split(restore.replace("c4 40", "c4 40 89 d0")),
+                    split(step=5)):
+        kept = text(views(variant, proof))
+        assert "before ret" not in kept and "pop rbx" in kept, kept
+
+    # The live XMM0 prevents inferring a scalar result. Show an explicit
+    # status write before applying the shared restores, including the
+    # optional move into EAX. Never substitute a load or an unrelated GPR.
+    def relay(copy="89 d8", write="31 db"):
+        # An outer branch enters the status write. An inner branch
+        # bypasses that write and goes straight to the reloads.
+        reset = bytes.fromhex(write)
+        body = b""
+        for i in range(17):
+            store = bytes.fromhex("89 43")+bytes([4*(i%3)])
+            skip = len(store)+len(body)+(len(reset) if i%2 else 0)
+            body = bytes.fromhex("85 c9 74")+bytes([skip])+store+body
+        end = "0f 28 74 24 30 "+copy+" 48 83 c4 40 5b c3"
+        return bytes.fromhex(setup+"48 8d 5c 24 20 0f 57 c0")+body+reset+bytes.fromhex(end)
+    for code, status in ((relay(), "ebx=0"), (relay("", "31 c0"), "eax=0"),
+                         (relay("89 d8", "89 c3"), "ebx=eax")):
+        body = text(views(code, proof))
+        assert body.count("before ret")==1 and "goto" not in body and body.count("]=eax")==17, body
+        assert "if (!ecx) ret ["+status+"]" in body, body
+        assert ("; eax=ebx;" in body)==status.startswith("ebx"), body
+    for code in (relay(""), relay("8b 03"), relay("", "8b 03"), relay("89 d8", "31 d2")):
+        body = text(views(code, proof))
+        assert "ret [" not in body and "goto" in body, body
+
+    # With the result width known, a constant can stand for EAX. An
+    # intervening MOV into EAX changes the result and blocks this fold.
+    def scalar_exit(write, copy=""):
+        body = b""
+        for i in range(17):
+            skip = len(body)+(len(write) if i%2 else 0)
+            body = bytes.fromhex("89 d0 85 c9 74")+bytes([skip])+body
+        prologue = bytes.fromhex("53 48 83 ec 40 48 8d 5c 24 20")
+        code = prologue+body+write+bytes.fromhex(copy+" 48 83 c4 40 5b c3")
+        return text(views(code, "01 05 02 00 05 72 01 30"))
+
+    for write, result in (("31 c0", "0"), ("b8 01 00 00 00", "1")):
+        body = scalar_exit(bytes.fromhex(write))
+        assert "before ret { rsp+=64; pop rbx }" in body and "goto" not in body, body
+        assert "if (!ecx) return "+result in body, body
+        replaced = scalar_exit(bytes.fromhex(write), "89 d8")
+        assert "before ret { eax=ebx;" in replaced and "return "+result not in replaced, replaced
+
     # A recursive function passes a pointer to one private qword. Follow
     # the live alias from the entry, the LEA, and the return from the call.
     def recursive(reg=0, read="", before="", after="", slot="20", other="", offset=0, store=None):

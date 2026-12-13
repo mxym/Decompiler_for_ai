@@ -668,8 +668,10 @@ def check_conditional_entry(exe, root):
                       "  edx=[rdx]\n }\n}\nret"), bypass
     assert "while (" not in update and f"L{b+11:x}: edx=[rdx]" in update, update
     assert store == ("if (r8d) {\n [rcx]=eax\n"
-                     f" if (!edx) goto L{c+20:x}\n}}\nwhile (mem32[rdx] != 3) {{\n"
-                     f" edx=[rdx]\n}}\nL{c+20:x}: ret"), store
+                     " if (!edx) ret\n}\nwhile (mem32[rdx] != 3) {\n"
+                     " edx=[rdx]\n}\nret"), store
+    page, source, end = run(exe, path, [f"explain {c:x} 1 2", "asm @1 1", f"asm {c+20:x} 1"])
+    assert text(page)==" if (!edx) ret" and text(source)=="test edx, edx" and text(end)=="ret", source
     assert extra[3] == direct.replace("if (edx)", "if (!r8d || edx)"), extra
     full, first, second, ins, again = map(text,replies[len(rows):])
     assert "goto L100c" in full and "goto L1006" in full and walk==again, full
@@ -808,14 +810,14 @@ def check_detached_chain(exe, root):
     text = brief["text"]
     assert "\n".join(row["text"] for row in pages) == text and "goto" not in text, text
     assert text == ("if !ecx {\n if r9d {\n  [rdx+8]=eax\n } else {\n  [rdx+24]=eax\n }\n"
-                    "} else if r8d == 1 {\n [rdx+12]=eax\n} else if r8d != 2 {\n [rdx+4]=eax\n"
+                    "} else if r8d==1 {\n [rdx+12]=eax\n} else if r8d!=2 {\n [rdx+4]=eax\n"
                     "} else {\n [rdx+16]=eax\n}\n[rdx+20]=ecx\nret"), text
     assert rows[-5]["rva"]==0x100a and rows[-5]["text"].startswith("cmp r8d"), rows[-5]
     assert rows[-3]["rva"]==0x102b and rows[-3]["text"].startswith("mov "), rows[-3]
     side, join = rows[-2]["text"], rows[-1]["text"]
     assert side.count(f"goto L{sites[1]+37:x}")==2 and f"L{sites[1]+37:x}:" in side, side
     assert join.startswith("if eax {") and join.endswith("}\n[rdx+20]=ecx\nret"), join
-    assert "goto" not in join and "} else if r8d == 1 {" in join, join
+    assert "goto" not in join and "} else if r8d==1 {" in join, join
     for offset in (4, 8, 12, 16, 20, 24):
         assert join.count(f"[rdx+{offset}]=") == 1, join
 
@@ -890,7 +892,8 @@ def check_shared_closes(exe, root):
         assert top.startswith("while ecx {" if mode == "explain" else "while (") and "goto" not in top and "ecx--" in top, top
         assert "while" not in side and f"L{sites[3]+8:x}:" in side, side
         assert "if (ecx" in masked and "jz " not in masked, masked
-        assert "if (i32(ecx) >= 0)" in signed, signed
+        comparison = "i32(ecx)>=0" if mode=="explain" else "i32(ecx) >= 0"
+        assert "if ("+comparison+")" in signed, signed
         assert "add ecx, edx" in carry and "adc eax, edx" in carry, carry
         assert "shl eax, cl" in shift and "if (!ZF)" in shift and "if (eax)" not in shift, shift
         pages = rows[len(sites):]

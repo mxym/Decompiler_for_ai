@@ -24,10 +24,11 @@ std::uint64_t upper_sum(std::uint64_t a,std::uint64_t b) {
 std::uint64_t upper_product(std::uint64_t a,std::uint64_t b) {
     return a && b>UINT64_MAX/a ? UINT64_MAX : a*b;
 }
-// Keep the ordinary expression until every step of a reciprocal division
+// Keep the ordinary expression until every step of a division
 // is proved. In particular the signed high half still needs a correction.
 struct Division {
-    enum Step { SignExtended, SignMask, SignBit, UnsignedProduct, SignedProduct, SignedHigh, PreShift, ScaledInput } step;
+    enum Step { SignExtended, SignMask, SignBit, UnsignedProduct, SignedProduct, SignedHigh,
+                PreShift, ScaledInput, HalfSign, BiasedHalf } step;
     unsigned shift;
     std::string dividend;
     std::uint64_t maximum=0, multiplier=0;
@@ -205,6 +206,7 @@ struct State {
     // SysV numbers integer/pointer slots independently of the SSE inputs.
     // Stack offsets alone cannot determine a source argument ordinal.
     bool sysv;
+    unsigned stack_reads=0; // Win64 stack arguments do not carry individual read markers.
     std::array<Value, 9> regs;
     std::optional<Comparison> cmp;
     std::vector<NativeLine> reads;
@@ -627,7 +629,10 @@ std::string read_marker(std::size_t i) { return "@read@"+std::to_string(i); }
 std::optional<Value> read_value(State &s,const FunctionOp &op,unsigned index,unsigned width,std::uint32_t ip) {
     const auto &v=op.ops[index];
     if (v.type!=ZYDIS_OPERAND_TYPE_MEMORY) return operand(s,v,width);
-    if (auto arg=operand(s,v,width)) return arg;
+    if (auto arg=operand(s,v,width)) {
+        ++s.stack_reads;
+        return arg;
+    }
     if (s.reads.size()>=8 || v.mem.type!=ZYDIS_MEMOP_TYPE_MEM ||
         (v.size!=8 && v.size!=16 && v.size!=32 && v.size!=64) ||
         v.mem.segment==ZYDIS_REGISTER_FS || v.mem.segment==ZYDIS_REGISTER_GS) return {};
@@ -880,8 +885,15 @@ std::optional<Value> compute(const FunctionOp &op, State &s,std::uint32_t ip=0) 
             // fits in 64 bits, so the product has the input's sign.
             if (width==64 && a->division && a->division->step==Division::SignedProduct)
                 result.division=Division{Division::SignBit,0,a->division->dividend};
+            else result.division=Division{Division::HalfSign,shift,a->text};
             return result;
         }
+        // A bias of one on negative inputs changes the arithmetic shift
+        // to signed division rounded toward zero. Retain the unsigned
+        // result width so subsequent additions still wrap.
+        if (m==ZYDIS_MNEMONIC_SAR && shift==1 && a->division &&
+            a->division->step==Division::BiasedHalf && a->division->shift==width-1u)
+            return Value{cast(width,a->division->dividend+" / 2"),width};
         if (m==ZYDIS_MNEMONIC_SHR && shift && a->division && a->division->step==Division::UnsignedProduct) {
             if (auto value=quotient(*a->division,width,shift)) return value;
         }
@@ -912,6 +924,15 @@ std::optional<Value> compute(const FunctionOp &op, State &s,std::uint32_t ip=0) 
         m==ZYDIS_MNEMONIC_AND ? std::min(a->maximum,b->maximum) : UINT64_MAX;
     auto result=modular(width,low_term(*a,width,precedence)+symbol+
         low_term(*b,width,precedence+unsigned(m==ZYDIS_MNEMONIC_SUB)),precedence,maximum);
+    if (m==ZYDIS_MNEMONIC_ADD && width>=32 && s.stack_reads<2 && op.ops[1].type==ZYDIS_OPERAND_TYPE_REGISTER) {
+        // Accept either operand order. Exact value identity retains the
+        // distinct read markers even for two loads from the same address.
+        const bool left=a->division && a->division->step==Division::HalfSign;
+        const auto &sign=left ? a->division : b->division;
+        const auto &x=left ? *b : *a;
+        if (sign && sign->step==Division::HalfSign && sign->shift==width-1u && sign->dividend==x.text)
+            result.division=Division{Division::BiasedHalf,sign->shift,signed_term(x)};
+    }
     if (m==ZYDIS_MNEMONIC_IMUL && width>=32)
         result.division=a->literal ? wide_product(*b,*a,width) : wide_product(*a,*b,width);
     return result;

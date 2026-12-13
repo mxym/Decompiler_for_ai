@@ -2,6 +2,7 @@
 
 #include "native_function.hpp"
 #include <algorithm>
+#include <charconv>
 
 namespace dfa::native {
 
@@ -101,48 +102,105 @@ struct IntegerChoices {
         return id-first_exit;
     }
 
+    using Cuts=std::array<U,2*Limit+2>;
+    using Outcomes=std::array<unsigned,2*Limit+2>;
+
+    // When every equality goes to the same exit and each miss falls
+    // through to the next node, the accepted values are exactly the union
+    // of the literals. Form its intervals in O(count log count) instead of
+    // walking the entire chain at every gap. Other trees use outcome().
+    unsigned equality_chain(Cuts &cuts,Outcomes &outcomes) const {
+        if (!size) return 0;
+        for (unsigned i=0;i<size;++i) {
+            const auto &node=nodes[i];
+            const auto next=i+1==size ? first_exit+1 : i+1;
+            if (node.yes!=first_exit || node.no!=next) return 0;
+        }
+        std::array<U,Limit> values;
+        for (unsigned i=0;i<count;++i) {
+            if (tests[i].relation!=Equal || tests[i].invert) return 0;
+            values[i]=tests[i].value;
+        }
+        std::sort(values.begin(),values.begin()+count);
+        unsigned n=0;
+        auto span=[&](U lo,U hi,unsigned result) {
+            cuts[n]=lo;
+            outcomes[n++]=result;
+            // Keep the signed rotation point even inside a single run.
+            if (lo<sign && hi>=sign) {
+                cuts[n]=sign;
+                outcomes[n++]=result;
+            }
+        };
+        U next=0;
+        for (unsigned i=0;i<count;) {
+            const auto lo=values[i++];
+            while (i<count && values[i]-values[i-1]<=1) ++i;
+            const auto hi=values[i-1];
+            if (next<lo) span(next,lo-1,1);
+            span(lo,hi,0);
+            if (hi==mask) return n;
+            next=hi+1;
+        }
+        span(next,mask,1);
+        return n;
+    }
+
     bool render(std::string (&expr)[2]) const {
         // Every outcome is constant between successive cut points.
         // Include equality, signed wrap and both ends of a 64-bit
         // domain without ever computing UINT64_MAX+1.
-        std::array<U,2*Limit+2> cuts;
-        unsigned n=0;
-        cuts[n++]=0;
-        cuts[n++]=sign;
-        for (unsigned i=0;i<count;++i) {
-            const auto v=tests[i].value;
-            cuts[n++]=v;
-            if (v!=mask) cuts[n++]=v+1;
+        Cuts cuts;
+        Outcomes outcomes;
+        auto n=equality_chain(cuts,outcomes);
+        if (!n) {
+            cuts[n++]=0;
+            cuts[n++]=sign;
+            for (unsigned i=0;i<count;++i) {
+                const auto v=tests[i].value;
+                cuts[n++]=v;
+                if (v!=mask) cuts[n++]=v+1;
+            }
+            std::sort(cuts.begin(),cuts.begin()+n);
+            n=static_cast<unsigned>(std::unique(cuts.begin(),cuts.begin()+n)-cuts.begin());
+            for (unsigned i=0;i<n;++i) outcomes[i]=outcome(cuts[i]);
         }
-        std::sort(cuts.begin(),cuts.begin()+n);
-        n=static_cast<unsigned>(std::unique(cuts.begin(),cuts.begin()+n)-cuts.begin());
-        std::array<unsigned,2*Limit+2> outcomes;
-        unsigned pivot=0;
-        for (unsigned i=0;i<n;++i) {
-            outcomes[i]=outcome(cuts[i]);
-            if (cuts[i]==sign) pivot=i;
-        }
+        const auto pivot=static_cast<unsigned>(std::lower_bound(cuts.begin(),cuts.begin()+n,sign)-cuts.begin());
+        constexpr std::size_t text_limit=110;
         const std::string reg_name=ZydisRegisterGetString(reg);
         unsigned best=~0u;
         const auto choose=[&](unsigned k,const std::string &name,std::string_view yes,
-                              std::string_view no,const std::string &value) {
+                              std::string_view no,std::string_view value) {
             const auto length=2*(name.size()+value.size())+yes.size()+no.size();
-            if (length>=best || name.size()+value.size()>110) return;
+            if (length>=best || name.size()+value.size()>text_limit) return;
             best=static_cast<unsigned>(length);
-            expr[1-k]=name+std::string(yes)+value;
-            expr[k]=name+std::string(no)+value;
+            expr[1-k].assign(name).append(yes).append(value);
+            expr[k].assign(name).append(no).append(value);
         };
         // Rotate the same partition at the sign bit. A short range
         // crossing zero can then be written as -1..1, even at 64 bits.
         for (const auto flip:{U{},sign}) {
-            auto number=[&](U v) {
+            // Sign, hexadecimal prefix and at most two digits per byte.
+            // Each view is copied to its destination before the next number.
+            char digits[3+2*sizeof(U)];
+            auto number=[&](U v) -> std::string_view {
+                auto *out=digits;
                 const auto magnitude=!flip ? v : v<sign ? sign-v : v-sign;
-                auto name=magnitude<1000 ? std::to_string(magnitude) : "0x"+hex_rva(magnitude);
-                return flip && v<sign ? "-"+name : name;
+                if (flip && v<sign) *out++='-';
+                if (magnitude>=1000) { *out++='0'; *out++='x'; }
+                const auto end=std::to_chars(out,digits+sizeof(digits),magnitude,magnitude<1000 ? 10 : 16);
+                return {digits,static_cast<std::size_t>(end.ptr-digits)};
             };
-            auto at=[&](unsigned i) { return flip ? (i+pivot)%n : i; };
+            const auto start=flip ? pivot : 0;
+            auto at=[&](unsigned i) {
+                const auto pos=start+i;
+                return pos<n ? pos : pos-n;
+            };
             const auto typed=(flip ? "i" : "u")+std::to_string(bits)+"("+reg_name+")";
             std::string sets[2];
+            // Long lists may cross the limit by one comma and one range.
+            // Let short lists keep their small-string storage.
+            if (n>12) for (auto &s:sets) s.reserve(text_limit+3+2*sizeof(digits));
             bool cast[2]{};
             unsigned runs=0;
             for (unsigned i=0;i<n;) {
@@ -156,15 +214,25 @@ struct IntegerChoices {
                     choose(1-k,typed," <= "," > ",number(lo-1));
                     choose(k,typed," >= "," < ",number(lo));
                 }
+                // One polarity can still fit when the other is too long.
+                // A truncated candidate is always larger than text_limit.
+                if (sets[k].size()>text_limit) {
+                    if (sets[1-k].size()>text_limit) break;
+                    continue;
+                }
                 cast[k]|=flip ? lo<sign : hi>=sign;
                 auto &s=sets[k];
                 if (!s.empty()) s+=',';
                 s+=number(lo);
-                if (lo!=hi) s+=(hi-lo==1 ? "," : "..")+number(hi);
+                if (lo!=hi) {
+                    s+=(hi-lo==1 ? "," : "..");
+                    s+=number(hi);
+                }
             }
             if (runs<2) return false;
             for (unsigned k=0;k<2;++k) {
                 const auto &name=cast[k] ? typed : reg_name;
+                if (sets[k].size()+name.size()>text_limit) continue;
                 if (sets[k].find_first_of(",.")==std::string::npos)
                     choose(k,name," == "," != ",sets[k]);
                 else choose(k,name," in "," not in ","{"+sets[k]+"}");

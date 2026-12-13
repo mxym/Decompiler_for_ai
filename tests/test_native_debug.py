@@ -133,10 +133,10 @@ def metadata(va, indexed=False, issue=None, coverage=None, unnamed=None):
     info += b"\0"
     unit_ptr = len(info)
     info += b"\x05" + u32(field_type if issue == "union_pointer" else unit)
-    if issue in ("shadow", "arg_collision"):
+    if issue in ("shadow", "arg_collision", "layouts"):
         other = len(info)
         info += b"\x03" + name("Unit") + b"\x0c\x05"
-        info += b"\x04" + name("discount") + u32(scalar) + b"\x06\0"
+        info += b"\x04" + name("discountDue" if issue == "layouts" else "discount") + u32(scalar) + b"\x06\0"
         other_ptr = len(info)
         info += b"\x05" + u32(other)
     order = len(info)
@@ -146,7 +146,7 @@ def metadata(va, indexed=False, issue=None, coverage=None, unnamed=None):
         info += b"\x03" + name("Order") + b"\x18\x05"
         inline = issue in ("inline", "union_repeat")
         info += b"\x04" + name("line") + u32(unit if inline else unit_ptr) + b"\x08"
-        if issue == "shadow":
+        if issue in ("shadow", "layouts"):
             info += b"\x04" + name("another") + u32(other_ptr) + b"\x10"
         info += b"\0"
     order_ptr = len(info)
@@ -196,6 +196,14 @@ def metadata(va, indexed=False, issue=None, coverage=None, unnamed=None):
         function += b"\x07" + name("order" if issue != "name" else "bad name") + u32(order_ptr)
     if extra_params:
         function += b"\x07" + name("source") + u32(source) + b"\x07" + name("state") + u32(state)
+    if issue == "layouts":
+        def sibling(label, delta):
+            return function.replace(b"add_tax\0", name(label)).replace(address, struct.pack("<Q", va+delta))
+
+        first = b"\x07" + name("item") + u32(unit_ptr)
+        second = b"\x07" + name("part") + u32(other_ptr)
+        function = b"\0".join((function+first, sibling("refund", 16)+second,
+                               sibling("discount", 32)+first+second))
     function += b"\x09\0" if issue == "variadic" else b"\0"
     info += function * (2 if issue == "duplicate" else 1) + b"\0"
     info[:4] = u32(len(info) if issue == "length" else len(info) - 4)
@@ -1615,6 +1623,21 @@ def check(exe, root):
     shadow[0x223] = 16
     other = query(shadow)
     assert "DWARF " in other["scope"] and "->tax" not in str(other)
+    # Same CU, same source names and first root. A different second
+    # root selects another Unit layout. Both together remain ambiguous.
+    shared = with_elf(metadata(va, issue="layouts"))
+    for start, size_field in ((0x230, 0x458), (0x240, 0x488)):
+        shared[start:start+9] = shared[0x220:0x229]
+        struct.pack_into("<Q", shared, size_field, 9)
+    shared[0x233] = 16
+    path.write_bytes(shared)
+    order = (0x1020, 0x1030, 0x1040, 0x1030, 0x1020)
+    cmds = "".join(f"explain {ip:x}\n" for ip in order)
+    output = subprocess.check_output([exe, path, "--session"], env=env, input=cmds.encode(), timeout=30)
+    a, b, conflict, again_b, again_a = map(json.loads, output.splitlines())
+    assert "order->line->tax" in str(a["lines"]) and a == again_a, a
+    assert "order->another->discountDue" in str(b["lines"]) and b == again_b, b
+    assert "DWARF " not in conflict["scope"] and "order->" not in str(conflict["lines"]), conflict
     for issue in ("arg_collision", "fp80"):
         assert "DWARF " not in query(with_elf(metadata(va, issue=issue)))["scope"]
     for issue, spelling in (("double", "Order**"), ("callback", "fn*"), ("fp32", "f32*"), ("fp64", "f64*")):

@@ -597,6 +597,37 @@ def check_live_copies(exe, root):
     assert "=rax=" not in text(noted) and "copy result" in text(noted), noted
 
 
+def check_literal_returns(exe, root):
+    path = root/"literal.dll"
+    # The same result in either arm, with a visible store before the split.
+    start = "89 0a 85 c9 "
+    other = "48 89 d0 c3"
+    values = ["45 31 c0", "41 b8 07 00 00 00", "41 b8 ff ff ff ff",
+              "66 41 b8 07 00", "45 31 c9"]
+    rows = [start+"74 04 "+other+" "+write+" 4c 89 c0 c3" for write in values]
+    rows += [start+"75 0a "+values[1]+" 4c 89 c0 c3 "+other,  # other order
+             start+"74 03 45 31 c0 4c 89 c0 c3",             # edge to the copy
+             start+"74 04 "+other+" 31 db 48 89 d8 c3"]       # callee-saved
+    data, sites = program([bytes.fromhex(code) for code in rows])
+    path.write_bytes(data)
+    answers = run(exe, path, [f"explain {ip:x}" for ip in sites])
+    bodies = [text(reply) for reply in answers]
+    for i, value in enumerate(("0", "7")):
+        assert bodies[i] == "[rdx]=ecx\nif (ecx) return rdx\nreturn "+value, bodies[i]
+    assert bodies[5] == "[rdx]=ecx\nif (!ecx) return 7\nreturn rdx", bodies[5]
+    for i, expected in ((2, "r8d=-1"), (3, "r8w=7"), (4, "r9d=0"), (6, "if (ecx) r8d=0")):
+        assert expected in bodies[i] and bodies[i].endswith("return r8"), bodies[i]
+    assert bodies[7].endswith("ebx=0\nreturn rbx"), bodies[7]
+    site = sites[1]
+    full, page, raw, again = run(exe, path, [
+        f"decompile {site:x}", f"explain {site:x} 1 2", "asm @1 3", f"decompile {site:x}"])
+    assert full == again and "r8d = 7;" in text(full) and "return r8;" in text(full), full
+    assert text(page) == "return 7" and [r["rva"] for r in raw["lines"]] == [
+        site+10, site+16, site+19], (page, raw)
+    noted, = run(exe, path, [f"explain {site:x}"], f"{site+16:x} ; copy result\n")
+    assert "r8d=7" in text(noted) and "return r8 // copy result" in text(noted), noted
+
+
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as tmp:
         check(Path(sys.argv[1]).resolve(), Path(tmp))
@@ -610,5 +641,6 @@ if __name__ == "__main__":
         check_guarded_results(Path(sys.argv[1]).resolve(), Path(tmp))
         check_computed_results(Path(sys.argv[1]).resolve(), Path(tmp))
         check_live_copies(Path(sys.argv[1]).resolve(), Path(tmp))
+        check_literal_returns(Path(sys.argv[1]).resolve(), Path(tmp))
         check_vector_temporaries(Path(sys.argv[1]).resolve(), Path(tmp))
     print("[PASS] typed terminal results and preserved return addresses")
