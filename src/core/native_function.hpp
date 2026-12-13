@@ -178,7 +178,7 @@ enum class BodyRowKind : std::uint8_t {
     Text, Statement, CallSetup, ForwardCall, ReturnValue, FloatReturn, Assembly, ShortAssembly, Vector,
     Update, PointerLoad, Copy, Stack, Condition, LoadedCondition, FlagCondition, Select, SwitchPage
 };
-enum class RegionForm : std::uint8_t { None, If, Latch, While, Taken, ElseIf, WhileTaken, BreakIf, BreakUnless, ContinueIf };
+enum class RegionForm : std::uint8_t { None, If, Latch, While, Taken, ElseIf, WhileTaken, BreakIf, BreakUnless, ContinueIf, LatchUnless };
 struct BodyRow {
     std::uint32_t rva;
     BodyRowKind kind;
@@ -222,6 +222,14 @@ struct BodyRow {
 };
 struct FunctionBody {
     std::vector<BodyRow> rows;
+    // A verified register clear and RET can be shared or written out at
+    // conditional exits. Decide only after seeing the loop layout.
+    struct Cleanup {
+        std::size_t label,clear,ret;
+        bool fall,keep_label;
+        std::vector<std::size_t> sites;
+    };
+    std::vector<Cleanup> cleanups;
     // Indirection for compact groups and elided frame bookkeeping.
     std::vector<std::size_t> compact_rows;
     // Rows moved into a conditional keep their physical RVA and a
@@ -245,6 +253,8 @@ struct FunctionBody {
 };
 void compact_results(const Image &image,const FunctionCode &code,FunctionBody &body,
                      std::span<const std::uint32_t> hidden);
+void inline_cleanups(const Image &image,const FunctionCode &code,FunctionBody &body,
+                     std::span<const FunctionBody::Cleanup> cleanups);
 void bind_stack_inputs(const Image &image,const Project &types,FunctionCode &code);
 void compact_frame(const Image &image,const FunctionCode &code,FunctionBody &body);
 bool frame_tail(const Image &image,const FunctionCode &code,std::uint32_t ip,const FunctionOp &op);
@@ -253,6 +263,9 @@ void structure_regions(const Image &image,const FunctionCode &code,FunctionBody 
 void compact_alternatives(const Image &image,const FunctionCode &code,FunctionBody &body);
 void compact_loops(const Image &image,const FunctionCode &code,FunctionBody &body);
 void compact_joins(const Image &image,const FunctionCode &code,FunctionBody &body);
+void layout_branches(const Image &image,const FunctionCode &code,FunctionBody &body,bool go);
+std::string branch_expression(const Image &image,const FunctionCode &code,const BodyRow &test,
+                              bool taken,const BodyRow *call);
 std::optional<unsigned> go_retry_inputs(const Image &image,const FunctionCode &code);
 void compact_go_stack(const Image &image,const FunctionCode &code,FunctionBody &body);
 void identify_results(const Image &image,const FunctionCode &code,FunctionBody &body,std::uint32_t entry);

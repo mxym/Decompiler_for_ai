@@ -2200,7 +2200,8 @@ void compact_labels(const Image &image,const FunctionCode &code,FunctionBody &bo
         if (i+2<size && !label.has_action() &&
             (label.kind==BodyRowKind::Condition || label.kind==BodyRowKind::LoadedCondition ||
              label.kind==BodyRowKind::FlagCondition) &&
-            (label.region==RegionForm::If || (label.op->guard && !label.op->inline_guard))) {
+            (label.region==RegionForm::If ||
+             (label.region==RegionForm::None && label.op->guard && !label.op->inline_guard))) {
             const auto action=id_at(i+1);
             const auto &mid=body.compact_at(action),&close=body.compact_at(id_at(i+2));
             if (close.kind==BodyRowKind::Text && close.text=="}" && close.indented==label.indented &&
@@ -2497,7 +2498,7 @@ std::string flag_predicate(const Image &image,const FunctionCode &code,decltype(
 }
 
 std::string render_condition(const Image &image, const FunctionCode &code, const BodyRow &row, bool compact,
-                             ConditionInput input={}) {
+                             ConditionInput input={},bool expression=false) {
     const auto &op = *row.op;
     auto it = code.ops.find(row.rva);
     if (row.kind==BodyRowKind::LoadedCondition) {
@@ -2505,12 +2506,13 @@ std::string render_condition(const Image &image, const FunctionCode &code, const
         input.reg=load.ops[0].reg.value;
         input.text=move_input(image,row.rva,load,compact);
     }
-    const bool latch=op.loop_latch || row.region==RegionForm::Latch;
+    const bool latch=(op.loop_latch && row.region==RegionForm::None) ||
+                     row.region==RegionForm::Latch || row.region==RegionForm::LatchUnless;
     const bool loop=row.region==RegionForm::While || row.region==RegionForm::WhileTaken;
-    const bool guard=(op.guard && row.region!=RegionForm::BreakIf) ||
+    const bool guard=(op.guard && row.region==RegionForm::None) ||
                      row.region==RegionForm::If || row.region==RegionForm::While ||
-                     row.region==RegionForm::BreakUnless;
-    std::string result = latch ? "} while (" : loop ? "while (" :
+                     row.region==RegionForm::BreakUnless || row.region==RegionForm::LatchUnless;
+    std::string result = expression ? "" : latch ? "} while (" : loop ? "while (" :
                          row.region==RegionForm::ElseIf ? "} else if (" : "if (";
     if (row.kind==BodyRowKind::FlagCondition) {
         const auto j=guard ? opposite(op.ins.mnemonic) : op.ins.mnemonic;
@@ -2540,6 +2542,7 @@ std::string render_condition(const Image &image, const FunctionCode &code, const
         result += predicate(image, cmp, guard ? opposite(branch) : branch, compact,0,
                             !i && input.reg!=ZYDIS_REGISTER_NONE ? &input : nullptr);
     }
+    if (expression) return result;
     if (latch)
         return result + (compact ? ")" : ");");
     result += ") ";
@@ -2737,7 +2740,8 @@ const std::string &render_row(const Image &image, const FunctionCode &code, Func
 // call. A known automatic signature also permits a direct value when
 // the caller reads exactly the declared width.
 // Accept only a plain copy or a test that evaluates the call exactly once.
-std::string projected_call(const Image &image,const FunctionCode &code,const BodyRow &call,const BodyRow &use) {
+std::string projected_call(const Image &image,const FunctionCode &code,const BodyRow &call,const BodyRow &use,
+                           bool expression=false) {
     using Kind=BodyRowKind;
     const auto &op=*call.op;
     if ((call.kind!=Kind::Statement && call.kind!=Kind::ShortAssembly &&
@@ -2807,7 +2811,7 @@ std::string projected_call(const Image &image,const FunctionCode &code,const Bod
         }
     } else value+="."+reg(source.reg.value);
     if (copy) return reg(a.reg.value)+"="+value;
-    return render_condition(image,code,use,true,{source.reg.value,std::move(value)});
+    return render_condition(image,code,use,true,{source.reg.value,std::move(value)},expression);
 }
 
 // Work on the final compact order. Keep the original rows available for
@@ -3007,6 +3011,16 @@ NativeAnswer body_page(const Image &image, const FunctionCode &code, FunctionBod
     return answer;
 }
 } // namespace
+
+std::string branch_expression(const Image &image,const FunctionCode &code,const BodyRow &test,
+                              bool taken,const BodyRow *call) {
+    auto gate=test;
+    gate.structure(taken ? RegionForm::Taken : RegionForm::If);
+    if (!call) return render_condition(image,code,gate,true,{},true);
+    auto site=*call;
+    site.repeated_call=false;
+    return projected_call(image,code,site,gate,true);
+}
 
 // Keep the actual transfer in the body. A jump to cold code, another
 // window or a helper with private flag inputs is not a proven exit.
@@ -3574,9 +3588,7 @@ NativeAnswer explain_function(const Image &image, std::uint32_t start, std::opti
     const bool first_explain=mode==NativeMode::Explain && !body->alternatives_checked;
     if (first_explain) {
         if (code.ops.begin()->first==start) {
-            compact_alternatives(image,code,*body);
-            compact_loops(image,code,*body);
-            if (!go) compact_joins(image,code,*body);
+            layout_branches(image,code,*body,go);
             if (go) compact_go_stack(image,code,*body);
             if (!body->alternatives.empty()) {
                 RepeatedCalls calls;

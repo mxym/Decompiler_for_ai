@@ -94,6 +94,8 @@ public:
     }
 
     bool reachable(unsigned block) const { return rank[block] != 0; }
+    // For a reachable block other than the root.
+    unsigned immediate(unsigned block) const { return nodes[nodes[rank[block]].idom].block; }
     bool dominates(unsigned branch, unsigned successor) const {
         const auto &b = nodes[rank[branch]], &s = nodes[rank[successor]];
         return rank[branch] && rank[successor] && s.ancestor - b.ancestor < b.semi;

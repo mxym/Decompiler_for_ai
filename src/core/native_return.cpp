@@ -700,6 +700,28 @@ bool simple_return(const BodyRow &row) {
            src.type==ZYDIS_OPERAND_TYPE_REGISTER && src.reg.value==op.ops[0].reg.value;
 }
 
+// A failure path may clear the accumulator even when other exits give
+// no evidence for a result type. Keep both the register write and RET.
+// Only traverse restores already checked on every path by frame_rows.
+bool clears_before_ret(const Image &image,const FunctionCode &code,std::span<const U32> hidden,
+                       const BodyRow &clear,const BodyRow &ret) {
+    if (image.project || code.automatic_types || code.return_hint.known() || !code.bound || code.inferred ||
+        clear.kind!=Kind::Statement || clear.result_bits || clear.compact_count!=1 || clear.count!=1 ||
+        ret.kind!=Kind::Statement || ret.indented!=clear.indented || ret.op->ins.mnemonic!=ZYDIS_MNEMONIC_RET ||
+        ret.op->ins.meta.branch_type!=ZYDIS_BRANCH_TYPE_NEAR || ret.op->ins.operand_width!=64 ||
+        ret.op->ins.operand_count_visible || ret.op->incoming || anchored(image,code,ret.rva)) return false;
+    const auto &op=*clear.op;
+    if (op.names || op.live_flags_after || op.ins.operand_count_visible!=2 ||
+        op.ops[0].type!=ZYDIS_OPERAND_TYPE_REGISTER ||
+        (op.ops[0].reg.value!=ZYDIS_REGISTER_EAX && op.ops[0].reg.value!=ZYDIS_REGISTER_RAX)) return false;
+    const auto &src=op.ops[1];
+    if (op.ins.mnemonic==ZYDIS_MNEMONIC_MOV) {
+        if (src.type!=ZYDIS_OPERAND_TYPE_IMMEDIATE || src.imm.value.u) return false;
+    } else if ((op.ins.mnemonic!=ZYDIS_MNEMONIC_XOR && op.ins.mnemonic!=ZYDIS_MNEMONIC_SUB) ||
+               src.type!=ZYDIS_OPERAND_TYPE_REGISTER || src.reg.value!=op.ops[0].reg.value) return false;
+    return restores(code,hidden,std::uint64_t(clear.rva)+op.ins.length,ret.rva);
+}
+
 // A branch may replace a jump to RET only when *every* incoming edge at
 // the label is represented by an ordinary visible transfer. A merged
 // short-circuit predicate contributes one edge per physical comparison.
@@ -713,7 +735,7 @@ void share_results(const Image &image,const FunctionCode &code,FunctionBody &bod
     struct Exit {
         std::size_t marker;
         unsigned expected,seen=0;
-        bool fall;
+        bool fall,clear,keep_label=false;
         std::vector<BodyRow*> branches;
     };
     std::map<U32,Exit> targets;
@@ -723,10 +745,15 @@ void share_results(const Image &image,const FunctionCode &code,FunctionBody &bod
             label.kind!=Kind::Text || label.text!="L"+hex_rva(label.rva)+":" ||
             label.rva>ret.rva || label.indented!=ret.indented || anchored(image,code,ret.rva) ||
             anchored(image,code,label.rva)) continue;
+        bool clear=false;
         if (ret.op->ins.mnemonic==ZYDIS_MNEMONIC_RET) {
             if (ret.op->ins.operand_width!=64 || ret.op->ins.meta.branch_type!=ZYDIS_BRANCH_TYPE_NEAR ||
                 ret.op->ins.operand_count_visible) continue;
-        } else if (label.rva!=ret.rva || !simple_return(ret)) continue;
+        } else {
+            if (label.rva!=ret.rva) continue;
+            clear=i+1<size && clears_before_ret(image,code,hidden,ret,rows[at(i+1)]);
+            if (!clear && !simple_return(ret)) continue;
+        }
         const auto start=code.ops.find(label.rva);
         if (start==code.ops.end() || start==code.ops.begin() || !start->second.incoming ||
             start->second.hide_label || start->second.loop_head || start->second.guard_end) continue;
@@ -734,12 +761,12 @@ void share_results(const Image &image,const FunctionCode &code,FunctionBody &bod
         const auto &[ip,prev]=*std::prev(start);
         const bool contiguous=std::uint64_t(ip)+prev.ins.length==label.rva;
         // Leave a loop exit to the rotated-loop pass. It may use break.
-        if (!ret.result_bits && contiguous && prev.ins.meta.category==ZYDIS_CATEGORY_COND_BR &&
+        if (!ret.result_bits && !clear && contiguous && prev.ins.meta.category==ZYDIS_CATEGORY_COND_BR &&
             prev.direct && *prev.direct<ip) continue;
         if (contiguous && restore_op(prev) && std::binary_search(hidden.begin(),hidden.end(),ip)) continue;
         const bool fall=contiguous && !prev.no_return &&
             prev.ins.meta.category!=ZYDIS_CATEGORY_UNCOND_BR && !terminal_instruction(prev.ins,image.pe.subsystem);
-        targets.emplace(label.rva,Exit{i-1,start->second.incoming,0,fall,{}});
+        targets.emplace(label.rva,Exit{i-1,start->second.incoming,0,fall,clear,false,{}});
     }
     if (targets.empty()) return;
     for (std::size_t i=0;i<size;++i) {
@@ -750,14 +777,17 @@ void share_results(const Image &image,const FunctionCode &code,FunctionBody &bod
         if (found==targets.end()) continue;
         const bool jump=row.kind==Kind::Statement && row.op->ins.mnemonic==ZYDIS_MNEMONIC_JMP;
         if (!jump && !row.conditional()) continue;
-        if (rows[at(found->second.marker+1)].op->ins.mnemonic!=ZYDIS_MNEMONIC_RET &&
-            (jump || row.kind==Kind::ShortAssembly || row.has_action())) continue;
+        const bool value=rows[at(found->second.marker+1)].op->ins.mnemonic!=ZYDIS_MNEMONIC_RET;
+        if (value && (row.kind==Kind::ShortAssembly || row.has_action())) continue;
         auto it=code.ops.find(row.rva);
         unsigned left=2u*row.op->comparisons+1;
         while (it!=code.ops.end() && left && !anchored(image,code,it->first)) {
             if (&it->second==row.op) {
                 auto &exit=found->second;
-                exit.branches.push_back(&row);
+                // A JMP has no conditional action slot. Retain that edge
+                // and the original target while simplifying the Jcc paths.
+                if (value && jump) exit.keep_label=true;
+                else exit.branches.push_back(&row);
                 exit.seen+=row.op->branch_edges();
                 break;
             }
@@ -767,16 +797,24 @@ void share_results(const Image &image,const FunctionCode &code,FunctionBody &bod
     }
     std::vector<std::size_t> skip;
     for (const auto &[ip,exit]:targets) {
-        if (exit.seen!=exit.expected) continue;
+        if (exit.seen!=exit.expected || exit.branches.empty()) continue;
         const auto &ret=rows[at(exit.marker+1)];
         const bool value=ret.op->ins.mnemonic!=ZYDIS_MNEMONIC_RET;
+        const auto action=at(exit.marker+1);
+        if (exit.clear) {
+            auto &pending=body.cleanups.emplace_back(FunctionBody::Cleanup{
+                at(exit.marker),action,at(exit.marker+2),exit.fall,exit.keep_label,{}});
+            for (auto branch:exit.branches) pending.sites.push_back(branch-rows.data());
+            continue;
+        }
         for (auto branch:exit.branches) {
             branch->result_bits=ret.result_bits;
-            if (value) branch->inline_action=static_cast<U32>(at(exit.marker+1)+1);
+            if (value) branch->inline_action=static_cast<U32>(action+1);
             // 'ret' describes only the machine transfer. Do not infer
             // a void return type or consume a preceding assignment.
             branch->bare_exit=!ret.result_bits;
         }
+        if (exit.keep_label) continue;
         skip.push_back(at(exit.marker));
         bool keep=exit.fall;
         if (keep && !value && exit.marker && ret.result_bits) {
@@ -794,6 +832,7 @@ void share_results(const Image &image,const FunctionCode &code,FunctionBody &bod
     if (index.empty()) for (std::size_t i=0;i<size;++i) index.push_back(i);
     std::erase_if(index,[&](std::size_t i){return std::binary_search(skip.begin(),skip.end(),i);});
 }
+void trim_jumps(const Image &image,const FunctionCode &code,FunctionBody &body);
 } // namespace
 
 // Compact-only. Keep the assignment's RVA and the unmodified rows for
@@ -820,8 +859,14 @@ void compact_results(const Image &image,const FunctionCode &code,FunctionBody &b
     }
     index.resize(count);
     share_results(image,code,body,hidden);
+    trim_jumps(image,code,body);
+}
+
+namespace {
+void trim_jumps(const Image &image,const FunctionCode &code,FunctionBody &body) {
+    auto &index=body.compact_rows;
     if (!index.empty()) body.has_short_assembly=false;
-    count=0;
+    std::size_t count=0;
     for (auto current:index) {
         const auto &ret=body.rows[current];
         // Sharing a detached failure return can leave a jump directly
@@ -854,5 +899,32 @@ void compact_results(const Image &image,const FunctionCode &code,FunctionBody &b
         index[count++]=current;
     }
     index.resize(count);
+}
+} // namespace
+
+void inline_cleanups(const Image &image,const FunctionCode &code,FunctionBody &body,
+                     std::span<const FunctionBody::Cleanup> cleanups) {
+    std::vector<std::size_t> skip;
+    for (const auto &exit:cleanups) {
+        const auto &clear=body.rows[exit.clear];
+        const auto action=body.rows.size()+body.alternatives.size();
+        body.alternatives.push_back({.rva=clear.rva,.kind=Kind::Text,.op=nullptr,
+            .text=clear.op->ops[0].size==32 ? "{ eax=0; ret }" : "{ rax=0; ret }"});
+        for (auto site:exit.sites) {
+            auto &branch=body.rows[site];
+            branch.inline_action=static_cast<U32>(action+1);
+            branch.bare_exit=true;
+        }
+        if (exit.keep_label) continue;
+        skip.push_back(exit.label);
+        if (!exit.fall) {
+            skip.push_back(exit.clear);
+            skip.push_back(exit.ret);
+        }
+    }
+    if (skip.empty()) return;
+    std::sort(skip.begin(),skip.end());
+    std::erase_if(body.compact_rows,[&](std::size_t i){return std::binary_search(skip.begin(),skip.end(),i);});
+    trim_jumps(image,code,body);
 }
 } // namespace dfa::native

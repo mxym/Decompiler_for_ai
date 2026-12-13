@@ -417,17 +417,16 @@ def check_conditional_entry(exe, root):
     replies = run(exe,path,commands)
     walk, two, direct, *extra = map(text,replies[:len(rows)])
     assert walk.startswith("if (!edx) goto L1014\nwhile (mem32[rdx] != 3) {\n edx=[rdx]\n"), walk
-    assert walk.count("if (!edx) goto L1014")==2 and walk.count("L1014:")==1, walk
+    assert walk.endswith(" if (!edx) return 0\n}\nreturn mem32[rdx]\nL1014:\nreturn 0"), walk
     assert two.startswith("while (true) {\n if (!r8d) break\n if (!edx) break\n"), two
     assert "goto" not in two and two.count("[rcx]=")==2, two
     assert direct.startswith("if (!edx) goto ") and "while (" in direct, direct
     # An entry at the test is valid. An entry at the update must
     # still bypass the test and keep its separate destination.
     bypass, update, store = extra[:3]
-    a,b,c=sites[3:6]
-    assert bypass == (f"if (!r8d) goto L{a+9:x}\nif (edx) goto L{a+13:x}\n"
-                      f"L{a+9:x}: goto L{a+18:x}\nL{a+13:x}: while (mem32[rdx] != 3) {{\n"
-                      f" edx=[rdx]\n}}\nL{a+18:x}: ret"), bypass
+    b,c=sites[4:6]
+    assert bypass == ("if (r8d && edx) {\n while (mem32[rdx] != 3) {\n"
+                      "  edx=[rdx]\n }\n}\nret"), bypass
     assert "while (" not in update and f"L{b+11:x}: edx=[rdx]" in update, update
     assert store == ("if (r8d) {\n [rcx]=eax\n"
                      f" if (!edx) goto L{c+20:x}\n}}\nwhile (mem32[rdx] != 3) {{\n"
@@ -571,7 +570,10 @@ def check_detached_chain(exe, root):
     assert rows[-3]["rva"]==0x102b and rows[-3]["text"].startswith("mov "), rows[-3]
     side, join = rows[-2]["text"], rows[-1]["text"]
     assert side.count(f"goto L{sites[1]+37:x}")==2 and f"L{sites[1]+37:x}:" in side, side
-    assert f"goto L{sites[2]+23:x}" in join and f"L{sites[2]+23:x}:" in join, join
+    assert join.startswith("if (eax) {") and join.endswith("}\n[rdx+20]=ecx\nret"), join
+    assert "goto" not in join and "} else if (r8d == 1) {" in join, join
+    for offset in (4, 8, 12, 16, 20, 24):
+        assert join.count(f"[rdx+{offset}]=") == 1, join
 
 
 def check_detached_exits(exe, root):
@@ -595,9 +597,9 @@ def check_detached_exits(exe, root):
     assert "\n".join(map(text,results[4:-1])) == first == text(results[-1])
     assert [r["lines"][0]["rva"]-0x1000 for r in results[4:-1]]==[0,4,10,10,15,17,6,9]
     assert child.count("[rdx]=eax")==child.count("[rdx]=ecx")==1, child
-    # The existing local if can already express the inner branch. The
-    # alternative at +19 must remain reachable, with both paths intact.
-    assert f"if (r8d) {{\n [rdx]=eax\n goto L{ips[1]+6:x}\n}}\n[rdx]=ecx\nret" in child, child
+    # Only the returning alternative bypasses the common store.
+    assert child == ("if (ecx) {\n [rcx]=eax\n} else {\n if (!r8d) {\n  [rdx]=ecx\n  ret\n }\n"
+                     " [rdx]=eax\n}\n[rcx+4]=edx\nret"), child
     assert shared == ("if (ecx) {\n [rcx]=eax\n} else {\n if (!r8d) {\n  [rdx]=ecx\n }\n"
                       " [rdx]=eax\n}\n[rcx+4]=edx\nret"), shared
     assert shared.count("[rdx]=eax")==shared.count("[rdx]=ecx")==1, shared
@@ -686,8 +688,16 @@ def check_joined_paths(exe, root):
     crossing = bytes.fromhex("85 c9 74 0f 89 01 45 85 c0 75 00 89 59 04 85 d2 75 ee c3 89 51 08 eb f3")
     path.write_bytes(program([crossing])[0])
     branch, = run(exe, path, ["explain 1000 60"])
-    assert "if (ecx) {\n [rcx]=eax\n if (r8d) goto L100b\n} else {\n [rcx+8]=edx\n}" in text(branch), branch
-    assert text(branch).count("[rcx+4]=ebx")==1 and "if (edx) goto L1000" in text(branch)
+    assert text(branch) == """do {
+ if (ecx) {
+  [rcx]=eax
+  if (r8d) goto L100b
+ } else {
+  [rcx+8]=edx
+ }
+ L100b: [rcx+4]=ebx
+} while (edx)
+ret""", branch
 
 
 def check_shared_update(exe, root):

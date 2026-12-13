@@ -227,6 +227,53 @@ def check_shared_values(exe, root):
         assert ") return " not in kept and "L1007" in kept, (options, kept)
 
 
+def check_untyped_cleanup(exe, root):
+    path = root/"cleanup.dll"
+
+    def views(value="31 c0", ending="48 83 c4 20 5b c3", note="", mixed=False):
+        # The normal exit ends with a memory write. The detached failure
+        # path clears a register but does not prove an integer signature.
+        failure = bytes.fromhex(value+" "+ending)
+        code = bytes.fromhex("53 48 83 ec 20")+bytes((0xeb, len(failure)))+failure
+        for check in ("48 85 c9", "89 11 85 d2"):
+            code += bytes.fromhex(check)
+            code += bytes((0x74, (7-len(code)-2) % 256))
+        if mixed:
+            code += bytes((0x45, 0x85, 0xc0, 0x75, 2, 0xeb, (7-len(code)-7) % 256))
+        code += bytes.fromhex("89 51 04 48 83 c4 20 5b c3")
+        path.write_bytes(program([code])[0])
+        first, brief, raw, again = run(exe, path, ["decompile 1000 64", "explain 1000 64",
+                                                 "function-asm 1000 64", "decompile 1000 64"], note)
+        assert first==again and "result?" not in brief["scope"] and "return " not in text(brief), brief
+        assert "L1007" in text(first) and "push rbx" in text(raw), (first, raw)
+        return text(brief)
+
+    for op, reg in (("31 c0", "eax"), ("48 29 c0", "rax"), ("b8 00000000", "eax")):
+        brief = views(op)
+        assert brief.count(") { "+reg+"=0; ret }")==2 and "goto " not in brief, brief
+        assert brief.count("[rcx]=edx")==1 and brief.count("[rcx+4]=edx")==1, brief
+    mixed = views(mixed=True)
+    assert mixed.count(") { eax=0; ret }")==2 and mixed.endswith(
+        "if (r8d) {\n [rcx+4]=edx\n ret\n}\neax=0\nret"), mixed
+    for options in (dict(value="30 c0"), dict(value="31 d0"), dict(value="8b 01"),
+                    dict(value="31 c0 89 41 08"), dict(ending="48 83 c4 20 5e c3"),
+                    dict(ending="48 83 c4 20 5b c2 0800"), dict(note="1007 ; check failure\n")):
+        kept = views(**options)
+        assert "=0; ret }" not in kept, (options, kept)
+
+    # The entry jumps over the link update. The common failure exit
+    # must not execute the successful store after the loop.
+    walk = bytes.fromhex(
+        "53 48 83 ec 20 48 89 cb eb 11 48 8b 43 20 48 85 c0 74 1a 48 39 d8 74 15 48 89 c3 "
+        "48 89 d9 80 7b 08 06 75 e6 48 89 0a 48 83 c4 20 5b c3 31 c0 48 83 c4 20 5b c3")
+    path.write_bytes(program([walk])[0])
+    before, brief, after = run(exe, path, ["decompile 1000 64", "explain 1000 64", "decompile 1000 64"])
+    assert before == after and "goto L101b" in text(before), before
+    assert text(brief) == ("rbx=rcx\nwhile (true) {\n rcx=rbx\n if (mem8[rbx+8] == 6) break\n"
+                           " rax=[rbx+32]\n if (!rax || rax == rbx) { eax=0; ret }\n"
+                           " rbx=rax\n}\n[rdx]=rcx\nret"), brief
+
+
 def check_vector_temporaries(exe, root):
     path = root/"buffers.dll"
     clear = "66 0f ef c0 "
@@ -383,6 +430,7 @@ if __name__ == "__main__":
         check(Path(sys.argv[1]).resolve(), Path(tmp))
         check_restored_results(Path(sys.argv[1]).resolve(), Path(tmp))
         check_shared_values(Path(sys.argv[1]).resolve(), Path(tmp))
+        check_untyped_cleanup(Path(sys.argv[1]).resolve(), Path(tmp))
         check_common_exits(Path(sys.argv[1]).resolve(), Path(tmp))
         check_guarded_results(Path(sys.argv[1]).resolve(), Path(tmp))
         check_computed_results(Path(sys.argv[1]).resolve(), Path(tmp))

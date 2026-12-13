@@ -5,6 +5,7 @@ each test are checked independently. This catches misplaced else arms and
 wrong loop updates without running the sample or comparing to a text snapshot.
 """
 from pathlib import Path
+import ast
 import json
 import random
 import re
@@ -38,12 +39,13 @@ def generate(seed):
     return result + ["ret"]
 
 
-def encode(graph):
+def encode(graph, omitted):
     data = bytearray()
     address, fixups = [], []
     for i, edge in enumerate(graph):
         address.append(len(data))
-        data += b"\xc7\x01" + struct.pack("<I", 101+i)
+        if i not in omitted:
+            data += b"\xc7\x01" + struct.pack("<I", 101+i)
         if edge == "ret":
             data.append(0xc3)
         elif edge != "next":
@@ -62,7 +64,7 @@ def encode(graph):
 
 # Positive event i is the store at block i. Negative event ~i is its
 # comparison. Each pair lists the successors for equal and unequal inputs.
-def expected(graph):
+def expected(graph, omitted):
     work, reachable = [0], {}
     while work:
         i = work.pop()
@@ -77,6 +79,7 @@ def expected(graph):
         else:
             dest = None if edge == "ret" else i+1 if edge == "next" else edge
             pair = (dest, dest)
+        pair = tuple(~x if x in omitted else x for x in pair)
         reachable[i] = pair
         work.extend(x for x in pair if x is not None)
     return reachable
@@ -92,12 +95,19 @@ def reconstruct(text):
         return len(rows)-1
 
     def predicate(expr):
-        match = re.fullmatch(r"(?:u32\()?(?:r8d|arg3)\)? (==|!=) (\d+)", expr)
-        assert match, expr
-        key = ~(int(match[2])-301)
+        atoms = []
+
+        def atom(match):
+            atoms.append((~(int(match[2])-301), match[1] == "=="))
+            return str(len(atoms))
+
+        # Use the language parser for precedence, never evaluate the text.
+        source = re.sub(r"(?:u32\((?:r8d|arg3)\)|r8d|arg3) (==|!=) (\d+)", atom, expr)
+        tree = ast.parse(source.replace("&&", "and").replace("||", "or"), mode="eval").body
+        key = atoms[0][0]
         assert key not in sites
         sites[key] = len(rows)
-        return key, match[1] == "=="
+        return key, tree, atoms
 
     def parse(line):
         line = line.strip().removesuffix(";")
@@ -134,12 +144,20 @@ def reconstruct(text):
                 for end in exits:
                     targets[end] = len(rows)
             targets[start] = len(rows)
+            while scopes and scopes[-1][0] == "chain":
+                targets[scopes.pop()[1]] = len(rows)
+        elif line.startswith("} else if ("):
+            kind, start, _ = scopes.pop()
+            assert kind == "if"
+            scopes.append(("chain", emit("skip"), []))
+            targets[start] = len(rows)
+            parse(line[7:])
         elif line == "} else {":
             kind, start, _ = scopes.pop()
             assert kind == "if"
             scopes.append(("else", emit("skip"), []))
             targets[start] = len(rows)
-        elif match := re.fullmatch(r"if \((.*?)\) (.*)", line):
+        elif match := re.fullmatch(r"if \((.+)\) (.*)", line):
             start = emit("if", predicate(match[1]))
             if match[2] == "{":
                 scopes.append(("if", start, []))
@@ -176,6 +194,22 @@ def reconstruct(text):
         parse(line)
     assert not scopes and follow(0) == 0
     edges = {}
+
+    def connect(node, atoms, yes, no):
+        if isinstance(node, ast.Constant):
+            key, equal = atoms[node.value-1]
+            assert key not in edges
+            edges[key] = (yes, no) if equal else (no, yes)
+            return key
+        assert isinstance(node, ast.BoolOp)
+        for child in reversed(node.values):
+            entry = connect(child, atoms, yes, no)
+            if isinstance(node.op, ast.And):
+                yes = entry
+            else:
+                no = entry
+        return entry
+
     for key, pc in sites.items():
         kind, value = rows[pc]
         if kind == "store":
@@ -183,13 +217,21 @@ def reconstruct(text):
         else:
             # A true if enters its body. A true latch goes back to the head.
             yes, no = follow(pc+1), follow(targets[pc])
-            edges[key] = (yes, no) if value[1] == (kind == "if") else (no, yes)
+            if kind == "repeat":
+                yes, no = no, yes
+            assert connect(value[1], value[2], yes, no) == key
     return edges
 
 
 def check(exe, path):
-    graphs = [generate(seed) for seed in range(512)]
-    image, addresses = program([encode(graph) for graph in graphs])
+    graphs = [generate(seed) for seed in range(1024)]
+    # Multiple entries, a shared exit and a chain of three comparisons.
+    graphs.append([(False, 6), (False, 3), "next", (False, 6), (True, 9), (False, 9),
+                   (False, 1), "next", (True, 2), "ret"])
+    omit = [set() if seed < 512 else {i for i, edge in enumerate(graph)
+            if i and isinstance(edge, tuple) and (31*i+edge[1]) % 7 < 4}
+            for seed, graph in enumerate(graphs)]
+    image, addresses = program([encode(g, o) for g, o in zip(graphs, omit)])
     path.write_bytes(image)
     commands = [f"{mode} rva:{addr:x} 4096" for addr in addresses for mode in ("explain", "decompile")]
     output = subprocess.check_output([exe, path, "--session", "--gpu=off"],
@@ -202,7 +244,7 @@ def check(exe, path):
         assert not answer.get("error") and not answer.get("limited"), answer
         text = "\n".join(x["text"] for x in answer["lines"])
         try:
-            assert reconstruct(text) == expected(graphs[seed])
+            assert reconstruct(text) == expected(graphs[seed], omit[seed])
         except Exception as error:
             raise AssertionError((seed, commands[i], graphs[seed], text)) from error
 

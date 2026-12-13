@@ -831,7 +831,8 @@ def check_explain_cases(exe, directory, program):
     assert "if (edx & u8([rcx+8]))" in auto["cmp_loaded_test"]
     assert "if (u32(rcx-1) <= 3)" in auto["cmp_lea"]
     assert "if (u64(rdx) >= u64(rcx+4))" in auto["cmp_address"]
-    assert "if (edx) {\n if (u32(rcx-7) <= 1)" in auto["cmp_loaded_nested"]
+    assert ("if (edx && u32(rcx-7) <= 1) {\n [rdx]=ecx\n} else {\n [rcx]=edx\n}"
+            in auto["cmp_loaded_nested"]), auto["cmp_loaded_nested"]
     assert "i32(u16([rcx+10])) && mem32[rcx+8]" in auto["cmp_loaded_chain"], auto["cmp_loaded_chain"]
     for suffix in ("live", "partial", "memory", "duplicate", "alt"):
         case = auto["cmp_loaded_"+suffix]
@@ -934,7 +935,9 @@ def check_explain_cases(exe, directory, program):
     target = addr["or"] + 13
     assert "if (!ecx || !edx) {\n [rcx]=eax\n pop rdi,rsi,rbp,rbx\n ret\n}\nret" in auto["or"]
     assert f"if (ecx == 0 || edx == 0) goto L{target:x};\nret();\nL{target:x}:" in full["or"]
-    assert " && " not in auto["cmp_entry"] and f"L{addr['cmp_entry'] + 10:x}:" in auto["cmp_entry"]
+    # The outside entry bypasses the ECX test. Only the true arm may read [rdx].
+    assert "if (!ZF || ecx) {\n if (mem32[rdx]) [rcx]=eax\n}" in auto["cmp_entry"], auto["cmp_entry"]
+    assert f"L{addr['cmp_entry'] + 10:x}:" in full["cmp_entry"]
     assert f"if (ZF) {{\n if (!ecx) goto L{addr['block_entry']+15:x}\n [rcx]=eax\n}}\n[rcx+4]=edx" in auto["block_entry"]
     assert "test ecx, ecx\nif (ecx) {\n cmp dword ptr [rdx], 0\n if (!ZF) [rcx]=eax\n}\nadc eax, eax" in auto["flags"]
     assert "add rax, -8" in auto["numbers"] and "and ecx, 0xfff00000" in auto["numbers"]
