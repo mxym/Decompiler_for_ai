@@ -129,6 +129,13 @@ if(BUILD_TESTING AND CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
         target_link_options(dfa_decode_unit PRIVATE -static)
     endif()
     add_test(NAME decode_unit COMMAND dfa_decode_unit)
+    add_executable(dfa_rich_cycle_unit tests/native_rich_cycle_unit.cpp)
+    target_include_directories(dfa_rich_cycle_unit PRIVATE src/core)
+    target_link_libraries(dfa_rich_cycle_unit PRIVATE dfa_core dfa_vendors)
+    if(MINGW)
+        target_link_options(dfa_rich_cycle_unit PRIVATE -static)
+    endif()
+    add_test(NAME rich_cycle_unit COMMAND dfa_rich_cycle_unit)
     add_executable(dfa_gpu_decode_unit tests/gpu_decode_unit.cpp)
     target_include_directories(dfa_gpu_decode_unit PRIVATE src/core third_party/opencl)
     target_link_libraries(dfa_gpu_decode_unit PRIVATE dfa_core dfa_vendors)
@@ -159,7 +166,7 @@ if(BUILD_TESTING AND CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
                       native_project native_debug native_fields native_pdb native_coff native_go native_callsite native_stride
                       native_alternatives native_paths native_rejoin native_dispatch native_predicates
                       native_frame native_spills native_returns native_exit native_notes
-                      native_slots native_stack_inputs)
+                      native_slots native_stack_inputs native_outline)
             add_test(NAME ${suite} COMMAND "${Python3_EXECUTABLE}" -B -X utf8
                      "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_${suite}.py" $<TARGET_FILE:dfa>)
         endforeach()
