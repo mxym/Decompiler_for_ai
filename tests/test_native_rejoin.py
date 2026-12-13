@@ -265,6 +265,32 @@ def check_labelled_actions(exe, root):
             assert "L1019: rbx=rax" in text(brief), brief
 
 
+def check_shared_prefix(exe, root):
+    # Both arms load RAX from R8. The longer one also advances R9.
+    # If the condition reads memory or an alias of RAX, capture it first.
+    arms = " 74 05 49 8b 00 eb 06 49 8b 00 4d 8b 09"
+    bodies = ["85 c9"+arms, "85 c9 74 08 49 8b 00 4d 8b 09 eb 03 49 8b 00",
+              "83 39 04"+arms, "85 c0"+arms, "85 c9"+arms.replace("00 4d", "01 4d")]
+    image, sites = program([bytes.fromhex("89 0a "+s+" 48 89 02 c3") for s in bodies])
+    path = root/"shared-prefix.dll"
+    path.write_bytes(image)
+    replies = run(exe, path, [f"explain {ip:x} 20" for ip in sites])
+    for answer, middle in zip(replies, (
+            "rax=[r8]\nif (!ecx) r9=[r9]", "rax=[r8]\nif (ecx) r9=[r9]",
+            "cond=mem32[rcx] == 4\nrax=[r8]\nif (cond) r9=[r9]",
+            "cond=!eax\nrax=[r8]\nif (cond) r9=[r9]")):
+        assert text(answer) == "[rdx]=ecx\n"+middle+"\n[rdx]=rax\nret", answer
+    assert "rax=[r8]" in text(replies[-1]) and "rax=[r9]" in text(replies[-1]), replies[-1]
+    ip = sites[2]
+    full, = run(exe, path, [f"decompile {ip:x} 20"])
+    assert text(full).count("rax = mem64[r8];") == 2, full
+    for skip, offset in enumerate((2, 7, 15), 1):
+        page, raw = run(exe, path, [f"explain {ip:x} 1 {skip}", "asm @1 1"])
+        assert page["lines"][0]["rva"] == raw["lines"][0]["rva"] == ip+offset, (page, raw)
+    note, = run(exe, path, [f"explain {ip:x}"], f"{ip+12:x} ; second load\n")
+    assert "second load" in text(note) and text(note).count("rax=[r8]") == 2, note
+
+
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as tmp:
         exe = Path(sys.argv[1]).resolve()
@@ -275,5 +301,6 @@ if __name__ == "__main__":
         check_two_exits(exe, Path(tmp))
         check_assignments(exe, Path(tmp))
         check_labelled_actions(exe, Path(tmp))
+        check_shared_prefix(exe, Path(tmp))
         check_half_leaves(exe, Path(tmp))
     print("[PASS] terminal guards, short-circuit exits, conditional assignments and signed halves")

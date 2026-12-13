@@ -2664,6 +2664,75 @@ std::string guard_status(const BodyRow &write,const BodyRow &ret) {
     return status_return(write);
 }
 
+// Two arms can start with the same register load and differ by only one
+// more operation. Preserve the comparison before the load if it reads
+// memory or depends on the overwritten register. Never move a read from
+// one arm to a path on which it was not executed.
+struct SharedPrefix {
+    BodyRow common,guard;
+    std::string capture;
+};
+std::optional<SharedPrefix> shared_prefix(const Image &image,const FunctionCode &code,
+                                        FunctionBody &body,std::size_t pos) {
+    using Kind=BodyRowKind;
+    const auto at=[&](unsigned n) -> const BodyRow & {
+        return body.compact_at(body.compact_rows.empty() ? pos+n : body.compact_rows[pos+n]);
+    };
+    const auto &head=at(0),&end=at(5);
+    const bool taken=head.region==RegionForm::Taken;
+    if ((!taken && head.region!=RegionForm::If) || head.compact_label || head.compact_exit() ||
+        head.has_action() || end.kind!=Kind::Text || end.text!="}" || end.indented!=head.indented ||
+        head.op->comparisons!=1 || head.op->compare_back || head.op->pair!=FunctionOp::Single ||
+        head.op->inline_guard || head.op->loop_latch || !head.op->destination ||
+        head.op->destination->incoming!=1 || head.op->destination->non_branch_entry) return {};
+    const bool longer=at(2).kind!=Kind::Text;
+    const auto &pivot=at(longer ? 3 : 2),&a=at(1),&b=at(longer ? 4 : 3),&last=at(longer ? 2 : 4);
+    if (pivot.kind!=Kind::Text || pivot.text!="} else {" || pivot.indented!=head.indented) return {};
+    const auto simple=[&](const BodyRow &r) {
+        if (r.kind!=Kind::Statement || r.region!=RegionForm::None || r.compact_label || r.compact_exit() ||
+            r.indented!=head.indented+1 || r.compact_count!=1 || r.count!=1 || !r.op ||
+            r.op->non_branch_entry || r.op->ins.operand_count_visible!=2 ||
+            (r.op->ins.attributes&special_prefix)) return false;
+        const auto m=r.op->ins.mnemonic;
+        const auto &dst=r.op->ops[0];
+        return (m==ZYDIS_MNEMONIC_MOV || m==ZYDIS_MNEMONIC_LEA || extending_move(m)) &&
+               dst.type==ZYDIS_OPERAND_TYPE_REGISTER && dst.size>=32 && integer_operand(dst) &&
+               full_register(dst.reg.value)!=ZYDIS_REGISTER_RSP;
+    };
+    if (!simple(a) || !simple(b) || !simple(last) || a.saved_input!=b.saved_input ||
+        a.op->names || b.op->names || a.op->object_inputs!=b.op->object_inputs ||
+        a.op->ins.length!=b.op->ins.length || (a.op->ins.attributes&ZYDIS_ATTRIB_IS_RELATIVE)) return {};
+    const auto &near=taken ? b : a,&far=taken ? a : b,&first=longer ? a : b;
+    const auto cmp=code.ops.find(head.rva);
+    if (cmp==code.ops.end() || (cmp->second.ins.mnemonic!=ZYDIS_MNEMONIC_CMP &&
+        cmp->second.ins.mnemonic!=ZYDIS_MNEMONIC_TEST) || std::next(cmp)==code.ops.end() ||
+        &std::next(cmp)->second!=head.op || head.op->incoming || head.op->non_branch_entry ||
+        cmp->second.incoming || cmp->second.non_branch_entry || near.op->incoming || last.op->incoming ||
+        std::uint64_t(head.rva)+cmp->second.ins.length+head.op->ins.length!=near.rva ||
+        head.op->destination!=far.op || head.op->direct!=far.rva ||
+        std::uint64_t(first.rva)+first.op->ins.length!=last.rva) return {};
+    const auto x=image.at(a.rva,true),y=image.at(b.rva,true);
+    const auto length=a.op->ins.length;
+    if (x.size()<length || y.size()<length || !std::equal(x.begin(),x.begin()+length,y.begin())) return {};
+    auto test=branch_expression(image,code,head,taken==longer,nullptr);
+    if (test.empty()) return {};
+    bool capture=false;
+    for (unsigned i=0;i<2;++i) {
+        const auto &src=cmp->second.ops[i];
+        capture|=src.type==ZYDIS_OPERAND_TYPE_MEMORY || (src.type==ZYDIS_OPERAND_TYPE_REGISTER &&
+                 full_register(src.reg.value)==full_register(a.op->ops[0].reg.value));
+    }
+    if (capture && !condition_name_available(code)) return {};
+    auto action=compact_operation(image,code,body,last);
+    if (action.empty()) return {};
+    auto common=near;
+    common.indented=head.indented;
+    BodyRow guard{.rva=capture ? last.rva : head.rva,.kind=Kind::Text,
+        .saved_input=bool(head.saved_input || last.saved_input),.indented=head.indented,
+        .op=nullptr,.text="if ("+(capture ? "cond" : test)+") "+action};
+    return SharedPrefix{std::move(common),std::move(guard),capture ? std::move(test) : std::string{}};
+}
+
 void compact_labels(const Image &image,const FunctionCode &code,FunctionBody &body,CallFlags &proof) {
     if (image.project && image.project->has_comments()) return;
     if (!code.has_targets && !body.inline_assembly &&
@@ -2715,6 +2784,18 @@ void compact_labels(const Image &image,const FunctionCode &code,FunctionBody &bo
             (label.kind==BodyRowKind::Condition || label.kind==BodyRowKind::LoadedCondition ||
              label.kind==BodyRowKind::FlagCondition ||
              (label.kind==BodyRowKind::Statement && body.compact_at(id_at(i+1)).kind==BodyRowKind::Condition))) {
+            if (label.kind==BodyRowKind::Condition && size-i>=6 && !code.windowed) {
+                if (auto shared=shared_prefix(image,code,body,i)) {
+                    ensure_index();
+                    if (!shared->capture.empty()) save_condition(label,std::move(shared->capture));
+                    index[kept++]=body.rows.size()+body.alternatives.size();
+                    body.alternatives.push_back(std::move(shared->common));
+                    index[kept++]=body.rows.size()+body.alternatives.size();
+                    body.alternatives.push_back(std::move(shared->guard));
+                    i+=5;
+                    continue;
+                }
+            }
             unsigned used=0;
             auto choice=branch_select(image,code,body,i,size,used);
             if (!choice && label.conditional())

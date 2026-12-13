@@ -726,7 +726,9 @@ Bytes elf_frame(const Image &image,U32 entry,U32 end) {
 void fixed_cfa(DebugTypes::Locals &out,Bytes program,U32 entry,U32 end,bool pe) {
     std::vector<DebugTypes::Locals::Cfa> rows{{entry,8}};
     Cursor rules{program};
-    std::array<U32,8> saved{};
+    // All valid CFA offsets are positive. Slot zero represents the
+    // empty stack, so even a failed restore reads an in-range slot.
+    std::array<U32,9> saved{};
     U32 depth=0,ip=entry,cfa=8;
     while (!rules.data.empty()) {
         const auto op=rules.read(1);
@@ -744,12 +746,13 @@ void fixed_cfa(DebugTypes::Locals &out,Bytes program,U32 entry,U32 end,bool pe) 
         } else if (pe && (op&0xc0)==0xc0) {
             require((op&63)<16 && (op&63)!=7); // restore a GPR
         } else if (op==0x0a) {
-            require(depth<saved.size());
-            saved[depth++]=cfa;
+            require(depth+1<saved.size());
+            saved[++depth]=cfa;
         } else if (op==0x0b || op==0x0e) {
             if (op==0x0b) {
-                require(depth);
-                cfa=saved[--depth];
+                cfa=saved[depth];
+                require(cfa!=0);
+                --depth;
             } else {
                 const auto value=rules.leb();
                 require(value && value<=8192 && !(value%8));
@@ -1303,8 +1306,10 @@ struct Builder {
             if (inherited!=first && child.name.form) {
                 const auto name=unit.name(child);
                 for (auto i=first;i<inherited;++i) {
-                    auto path=std::string_view(result.members[i].field.name).substr(prefix.size());
-                    require(path.substr(0,path.find('.'))!=name);
+                    auto path=std::string_view(result.members[i].field.name);
+                    require(path.starts_with(prefix));
+                    path.remove_prefix(prefix.size());
+                    if (path.starts_with(name)) require(path.size()>name.size() && path[name.size()]!='.');
                 }
             }
             if (child.tag!=Member || child.declaration) return;
