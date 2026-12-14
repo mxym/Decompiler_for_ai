@@ -95,7 +95,8 @@ struct ReadUses {
     std::array<U32,3> sign{Missing,Missing,Missing},zero{Missing,Missing,Missing};
     U32 other=Missing,floating=Missing;
     ZydisMnemonic operation=ZYDIS_MNEMONIC_INVALID;
-    struct Mask { std::uint64_t value; U32 ip; ZydisMnemonic op; };
+    struct Mask { std::uint64_t value; U32 ip; ZydisMnemonic op; unsigned sites=1; };
+    unsigned omitted_masks=0;
     std::unique_ptr<std::vector<Mask>> masks;
 
     void observe(U32 ip,const FunctionOp &op,unsigned operand) {
@@ -116,7 +117,22 @@ struct ReadUses {
             }
         } else if (const auto value=operand==0 ? memory_mask(op) : std::nullopt) {
             if (!masks) masks=std::make_unique<std::vector<Mask>>();
-            masks->push_back({*value,ip,m});
+            // The page limit counts fields, not sites. Keep one address
+            // per operation/value pair and count repeated static uses.
+            // After eight pairs still admit the first of each remaining
+            // operation, so a later write cannot disappear behind tests.
+            bool seen=false;
+            for (auto &mask:*masks) {
+                if (mask.op!=m) continue;
+                seen=true;
+                if (mask.value==*value) {
+                    mask.ip=std::min(mask.ip,ip);
+                    ++mask.sites;
+                    return;
+                }
+            }
+            if (seen && masks->size()>=8) ++omitted_masks;
+            else masks->push_back({*value,ip,m});
         } else other=std::min(other,ip);
     }
 
@@ -136,10 +152,12 @@ struct ReadUses {
         }
         if (floating!=Missing)
             use(floating,"f"+std::to_string(float_source(operation))+" input to "+ZydisMnemonicGetString(operation),0);
-        if (masks) for (const auto &[value,ip,m]:*masks) {
+        if (masks) for (const auto &[value,ip,m,sites]:*masks) {
             const std::string prefix=m==ZYDIS_MNEMONIC_TEST ? "" : "rmw ";
             use(ip,prefix+ZydisMnemonicGetString(m)+" mask 0x"+hex_rva(value),0);
+            if (sites>1) text+=" x"+std::to_string(sites);
         }
+        if (omitted_masks) text+="; "+std::to_string(omitted_masks)+" more mask sites";
         if (annotated) use(other,"other read",0);
     }
 };

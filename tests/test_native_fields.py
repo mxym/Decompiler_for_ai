@@ -291,6 +291,18 @@ def check(exe, root):
         "rva":0x1000, "text":"arg1+0x4 read/write8 write@+1004 test mask 0x80; "
         "rmw or mask 0x10 @+1004; rmw and mask 0xf7 @+1008; "
         "rmw xor mask 0x20 @+100c; test mask 0x1 @+1010"}]
+    # One fields row must stay bounded even for a long sequence of
+    # repeated flags. Do not hide later writes or merge unlike operations.
+    pe("80 49 04 04 "*64+"c3")
+    assert fields()==["arg1+0x4 read/write8 rmw or mask 0x4 x64"]
+    pe("".join(f"f6 41 04 {v:02x} " for v in range(1, 33))
+       +"80 49 04 01 80 61 04 fe 80 71 04 01 f6 41 04 01 c3")
+    flags=query("--fields=entry", "--native-limit=1")["lines"]
+    assert len(flags)==1 and flags[0]["rva"]==0x1000,flags
+    detail=flags[0]["text"]
+    assert detail.count("test mask")==8 and "test mask 0x1 x2" in detail,detail
+    assert "24 more mask sites" in detail and "rmw or mask 0x1 @+1080" in detail,detail
+    assert "rmw and mask 0xfe @+1084" in detail and "rmw xor mask 0x1 @+1088" in detail,detail
     # The TEST immediate and both short and long AND encodings extend
     # to 64 bits. Do not widen an actual byte access to a presumed word.
     pe("48 f7 41 08 00000080 48 81 61 10 f7ffffff 48 83 61 18 f7 c3")
