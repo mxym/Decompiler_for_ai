@@ -19,16 +19,246 @@ unsigned slot(Reg r) {
     return full>=ZYDIS_REGISTER_RAX && full<=ZYDIS_REGISTER_R15 ? unsigned(full-ZYDIS_REGISTER_RAX) : 16;
 }
 
+// A numeric scalar operation is evidence about the memory operand,
+// not its declared type. A move may copy bits, a packed operation may
+// broadcast, and a conversion from an integer has a non-FP source.
+unsigned float_source(ZydisMnemonic m) {
+    switch (m) {
+#define BOTH(name) case ZYDIS_MNEMONIC_##name: case ZYDIS_MNEMONIC_V##name:
+    BOTH(ADDSS) BOTH(SUBSS) BOTH(MULSS) BOTH(DIVSS)
+    BOTH(MINSS) BOTH(MAXSS) BOTH(SQRTSS)
+    BOTH(CVTSS2SD) BOTH(CVTSS2SI) BOTH(CVTTSS2SI) return 32;
+    BOTH(ADDSD) BOTH(SUBSD) BOTH(MULSD) BOTH(DIVSD)
+    BOTH(MINSD) BOTH(MAXSD) BOTH(SQRTSD)
+    BOTH(CVTSD2SS) BOTH(CVTSD2SI) BOTH(CVTTSD2SI) return 64;
+#undef BOTH
+    default: return scalar_compare_width(m);
+    }
+}
+
+// Only a direct memory operation witnesses a mask on this storage.
+// Do not follow a register value, infer a bit-field or widen a partial
+// access. The encoded immediate may be shorter than the memory operand.
+std::optional<std::uint64_t> memory_mask(const FunctionOp &op) {
+    const auto &ins=op.ins;
+    const auto m=ins.mnemonic;
+    const bool test=m==ZYDIS_MNEMONIC_TEST;
+    if (!test && m!=ZYDIS_MNEMONIC_AND && m!=ZYDIS_MNEMONIC_OR && m!=ZYDIS_MNEMONIC_XOR) return {};
+    const auto &dst=op.ops[0];
+    if (ins.operand_count_visible!=2 || ins.encoding!=ZYDIS_INSTRUCTION_ENCODING_LEGACY ||
+        op.ops[1].type!=ZYDIS_OPERAND_TYPE_IMMEDIATE || dst.type!=ZYDIS_OPERAND_TYPE_MEMORY ||
+        dst.mem.type!=ZYDIS_MEMOP_TYPE_MEM ||
+        dst.mem.index!=ZYDIS_REGISTER_NONE ||
+        dst.actions!=(test ? ZYDIS_OPERAND_ACTION_READ : ZYDIS_OPERAND_ACTION_READWRITE)) return {};
+    for (unsigned i=0;i<ins.raw.prefix_count;++i) {
+        const auto p=ins.raw.prefixes[i].value;
+        if (p!=0x66 && (p<0x40 || p>0x4f)) return {}; // e.g. LOCK, segment overrides
+    }
+    const auto &imm=ins.raw.imm[0];
+    const unsigned bits=dst.size,from=imm.size;
+    if ((bits!=8 && bits!=16 && bits!=32 && bits!=64) ||
+        (from!=(bits==64 ? 32 : bits) && (test || from!=8))) return {};
+    const auto encoded=UINT64_MAX>>(64-from);
+    auto mask=(imm.is_signed ? static_cast<std::uint64_t>(imm.value.s) : imm.value.u) & encoded;
+    // Group-1 imm8 and all r/m64 imm32 forms sign-extend, including TEST.
+    if (from<bits && mask>>(from-1)) mask|=~encoded;
+    return mask & (UINT64_MAX>>(64-bits));
+}
+
+// Only C6/C7 MOV memory destinations. Report the actual written bits,
+// including the sign extension of imm32 on a 64-bit destination.
+std::optional<std::uint64_t> immediate_store(const FunctionOp &op) {
+    const auto &ins=op.ins;
+    if (ins.mnemonic!=ZYDIS_MNEMONIC_MOV || ins.encoding!=ZYDIS_INSTRUCTION_ENCODING_LEGACY ||
+        ins.operand_count_visible!=2 || ins.opcode_map!=ZYDIS_OPCODE_MAP_DEFAULT ||
+        op.ops[1].type!=ZYDIS_OPERAND_TYPE_IMMEDIATE) return {};
+    const auto &dst=op.ops[0];
+    const unsigned bits=dst.size;
+    if (dst.type!=ZYDIS_OPERAND_TYPE_MEMORY || dst.mem.type!=ZYDIS_MEMOP_TYPE_MEM ||
+        dst.mem.index!=ZYDIS_REGISTER_NONE || dst.actions!=ZYDIS_OPERAND_ACTION_WRITE ||
+        (bits!=8 && bits!=16 && bits!=32 && bits!=64) || ins.opcode!=(bits==8 ? 0xc6 : 0xc7)) return {};
+    for (unsigned i=0;i<ins.raw.prefix_count;++i) {
+        const auto p=ins.raw.prefixes[i].value;
+        if ((p!=0x66 || bits!=16) && (p<0x40 || p>0x4f)) return {};
+    }
+    const auto &imm=ins.raw.imm[0];
+    if (imm.size!=(bits==64 ? 32 : bits)) return {};
+    auto value=imm.is_signed ? static_cast<std::uint64_t>(imm.value.s) : imm.value.u;
+    value&=UINT64_MAX>>(64-imm.size);
+    if (bits==64 && (value>>31)) value|=UINT64_MAX<<32;
+    return value;
+}
+
+// Record uses of a value, not the signedness of its storage. In particular,
+// MOVSX into EAX extends to 32 bits, not to the width of the enclosing RAX.
+struct ReadUses {
+    std::array<U32,3> sign{Missing,Missing,Missing},zero{Missing,Missing,Missing};
+    U32 other=Missing,floating=Missing;
+    ZydisMnemonic operation=ZYDIS_MNEMONIC_INVALID;
+    struct Mask { std::uint64_t value; U32 ip; ZydisMnemonic op; unsigned sites=1; };
+    unsigned omitted_masks=0;
+    std::unique_ptr<std::vector<Mask>> masks;
+
+    void observe(U32 ip,const FunctionOp &op,unsigned operand) {
+        const auto m=op.ins.mnemonic;
+        const auto &dst=op.ops[0];
+        if (operand==1 && dst.type==ZYDIS_OPERAND_TYPE_REGISTER && dst.size>op.ops[1].size &&
+            (m==ZYDIS_MNEMONIC_MOVSX || m==ZYDIS_MNEMONIC_MOVSXD || m==ZYDIS_MNEMONIC_MOVZX) &&
+            (dst.size==16 || dst.size==32 || dst.size==64)) {
+            auto &sites=m==ZYDIS_MNEMONIC_MOVZX ? zero : sign;
+            auto &first=sites[dst.size==16 ? 0 : dst.size==32 ? 1 : 2];
+            first=std::min(first,ip);
+        } else if (operand && (op.ops[operand].size==32 || op.ops[operand].size==64) &&
+                   (op.ins.encoding==ZYDIS_INSTRUCTION_ENCODING_LEGACY || op.ins.encoding==ZYDIS_INSTRUCTION_ENCODING_VEX) &&
+                   op.ops[operand].size==float_source(m)) {
+            if (ip<floating) {
+                floating=ip;
+                operation=m;
+            }
+        } else if (const auto value=operand==0 ? memory_mask(op) : std::nullopt) {
+            if (!masks) masks=std::make_unique<std::vector<Mask>>();
+            // The page limit counts fields, not sites. Keep one address
+            // per operation/value pair and count repeated static uses.
+            // After eight pairs still admit the first of each remaining
+            // operation, so a later write cannot disappear behind tests.
+            bool seen=false;
+            for (auto &mask:*masks) {
+                if (mask.op!=m) continue;
+                seen=true;
+                if (mask.value==*value) {
+                    mask.ip=std::min(mask.ip,ip);
+                    ++mask.sites;
+                    return;
+                }
+            }
+            if (seen && masks->size()>=8) ++omitted_masks;
+            else masks->push_back({*value,ip,m});
+        } else other=std::min(other,ip);
+    }
+
+    void append(std::string &text,U32 first) const {
+        bool annotated=false;
+        auto use=[&](U32 site,View label,unsigned bits) {
+            if (site==Missing) return;
+            text+=annotated ? "; " : " ";
+            text+=label;
+            if (bits) text+=std::to_string(bits);
+            if (site!=first) text+=" @+"+hex_rva(site);
+            annotated=true;
+        };
+        for (unsigned i=0;i<sign.size();++i) {
+            use(sign[i],"sign-extended to ",16u<<i);
+            use(zero[i],"zero-extended to ",16u<<i);
+        }
+        if (floating!=Missing)
+            use(floating,"f"+std::to_string(float_source(operation))+" input to "+ZydisMnemonicGetString(operation),0);
+        if (masks) for (const auto &[value,ip,m,sites]:*masks) {
+            const std::string prefix=m==ZYDIS_MNEMONIC_TEST ? "" : "rmw ";
+            use(ip,prefix+ZydisMnemonicGetString(m)+" mask 0x"+hex_rva(value),0);
+            if (sites>1) text+=" x"+std::to_string(sites);
+        }
+        if (omitted_masks) text+="; "+std::to_string(omitted_masks)+" more mask sites";
+        if (annotated) use(other,"other read",0);
+    }
+};
+
 struct Field {
     U32 ip;
     unsigned path,bits;
     std::int64_t delta;
     std::string label;
     unsigned read=0,write=0;
-    bool pointer=false,overlap=false,storage=false;
+    bool pointer=false,overlap=false,storage=false,project_store=false;
     U32 first_read=Missing,first_write=Missing;
+    Reg compress_mask=ZYDIS_REGISTER_NONE;
     View choices{};
+    ReadUses uses{};
 };
+// Keys are existing fields (root, displacement and width), not printed
+// register names. Keep one physical example per distinct immediate. These
+// are observed sites, not the possible or final values of a field.
+struct Stores {
+    using Site=std::pair<U32,std::uint64_t>;
+    std::map<unsigned,std::vector<Site>> observations;
+    static constexpr unsigned limit=12;
+    void add(unsigned id,U32 ip,const FunctionOp &op) {
+        if (const auto v=immediate_store(op)) {
+            auto &sites=observations[id];
+            if (sites.size()<limit) sites.emplace_back(ip,*v);
+        }
+    }
+    void append(std::string &text,unsigned id,const Field &f) {
+        if (f.write<2 || f.write>limit || f.pointer || f.overlap || f.storage || !f.label.empty()) return;
+        auto it=observations.find(id);
+        if (it==observations.end() || it->second.size()!=f.write) return;
+        auto &sites=it->second;
+        std::sort(sites.begin(),sites.end());
+        if (std::all_of(sites.begin(),sites.end(),[&](auto p){return p.second==sites.front().second;})) return;
+        std::string evidence;
+        for (auto s=sites.begin();s!=sites.end();++s) {
+            if (std::any_of(sites.begin(),s,[&](auto p){return p.second==s->second;})) continue;
+            evidence+=" 0x"+hex_rva(s->second)+"@+"+hex_rva(s->first);
+            if (evidence.size()>160) return;
+        }
+        text+="; static imm-store sites"+evidence;
+    }
+};
+
+// A masked VMOVDQU has a nominal memory width, not a known count of
+// accessed bytes. Keep its K register and lane size tied to a single
+// instruction. Merge/zero describes the load destination, not a store.
+struct MaskedMoves {
+    struct Site { U32 ip; unsigned bits; Reg mask; bool write,zero; };
+    struct Group {
+        std::array<Site,6> sites{};
+        unsigned used=0,merge=0,zero=0,writes=0;
+    };
+    std::map<unsigned,Group> observations;
+
+    void add(unsigned id,U32 ip,const FunctionOp &op,unsigned operand) {
+        const auto &ins=op.ins;
+        if (ins.encoding!=ZYDIS_INSTRUCTION_ENCODING_EVEX || ins.operand_count_visible!=3) return;
+        const auto mask=ins.avx.mask;
+        if (mask.reg<ZYDIS_REGISTER_K1 || mask.reg>ZYDIS_REGISTER_K7 ||
+            (mask.mode!=ZYDIS_MASK_MODE_MERGING && mask.mode!=ZYDIS_MASK_MODE_ZEROING)) return;
+        switch (ins.mnemonic) {
+        case ZYDIS_MNEMONIC_VMOVDQU8: case ZYDIS_MNEMONIC_VMOVDQU16:
+        case ZYDIS_MNEMONIC_VMOVDQU32: case ZYDIS_MNEMONIC_VMOVDQU64: break;
+        default: return;
+        }
+        const auto &mem=op.ops[operand];
+        const bool write=operand==0,zero=mask.mode==ZYDIS_MASK_MODE_ZEROING;
+        if ((!write && operand!=2) || (write && zero) ||
+            !(mem.actions&(write ? ZYDIS_OPERAND_ACTION_MASK_WRITE : ZYDIS_OPERAND_ACTION_MASK_READ)) ||
+            mem.size!=ins.avx.vector_length || !mem.element_size ||
+            mem.element_size*mem.element_count!=mem.size) return;
+        auto &group=observations[id];
+        // Bound each mode separately so repeated merge loads cannot hide
+        // a zeroing load or a store in the same (path, offset, width) row.
+        auto &count=write ? group.writes : zero ? group.zero : group.merge;
+        if (++count<=2) group.sites[group.used++]={ip,mem.element_size,mask.reg,write,zero};
+    }
+
+    void append(std::string &text,unsigned id,const Field &f) const {
+        const auto it=observations.find(id);
+        if (it==observations.end()) return;
+        const auto &g=it->second;
+        text+=f.overlap ? "; nominal width/overlap" : "; nominal width";
+        for (unsigned i=0;i<g.used;++i) {
+            const auto &s=g.sites[i];
+            text+=s.write ? "; masked write " : "; masked read ";
+            text+=std::to_string(f.bits/s.bits)+"x"+std::to_string(s.bits)+" {";
+            text+=ZydisRegisterGetString(s.mask);
+            text+="}";
+            if (!s.write) text+=s.zero ? " dst-zero" : " dst-merge";
+            text+=" @+"+hex_rva(s.ip);
+        }
+        if (g.merge+g.zero+g.writes>g.used) text+="; more masked sites";
+        if (g.merge+g.zero<f.read) text+="; other read";
+        if (g.writes<f.write) text+="; other write";
+    }
+};
+
 struct Path {
     std::string text;
     View record;
@@ -86,6 +316,14 @@ std::string note(const Field &f,const Path &p) {
     if (f.storage) text+=" union";
     if (!f.choices.empty()) text.append("? ").append(f.choices);
     if (f.overlap) text+=" overlap";
+    if (!f.pointer && !f.overlap && !f.storage && f.label.empty()) f.uses.append(text,f.first_read);
+    if (f.compress_mask!=ZYDIS_REGISTER_NONE && f.write==1 && !f.read && !f.overlap && f.first_write==f.ip) {
+        // Selected source lanes pack into a contiguous destination prefix.
+        // The K register is a site witness, not a known value or lane count.
+        text+="; nominal width; compress-store prefix 0..8x64 {";
+        text+=ZydisRegisterGetString(f.compress_mask);
+        text+="} @+"+hex_rva(f.ip);
+    }
     return text;
 }
 
@@ -175,6 +413,70 @@ bool unknown_effect(const ZydisDecodedInstruction &ins) {
     }
 }
 
+
+// A later opaque instruction may disqualify the whole-function loop proof.
+// Recover only a static access within the first closed retry, never a
+// register state at the latch or at any following instruction.
+struct RetryWrite {
+    U32 head,ip;
+    unsigned path,bits;
+    std::int64_t delta;
+};
+std::optional<RetryWrite> retry_write(const Image &image,const FunctionCode &code,U32 head,const State &entry) {
+    if (!code.back_edge || !code.transfers.empty() || code.ops.size()>128) return {};
+    const auto first=code.ops.find(head),end=code.ops.end();
+    const auto latch=std::find_if(first,end,[head](const auto &row) {return row.second.direct==head;});
+    if (latch==end || latch==first || latch->second.ins.mnemonic!=ZYDIS_MNEMONIC_JNZ ||
+        latch->second.incoming || !latch->second.destination) return {};
+    const auto &[ip,op]=*std::prev(latch);
+    const auto &ins=op.ins;
+    if (ip+ins.length!=latch->first || ins.mnemonic!=ZYDIS_MNEMONIC_CMPXCHG ||
+        !(ins.attributes&ZYDIS_ATTRIB_HAS_LOCK) || ins.address_width!=64 || ins.operand_count_visible!=2) return {};
+    const auto &v=op.ops[0];
+    if (v.type!=ZYDIS_OPERAND_TYPE_MEMORY || v.mem.type!=ZYDIS_MEMOP_TYPE_MEM ||
+        v.mem.index!=ZYDIS_REGISTER_NONE || v.actions!=ZYDIS_OPERAND_ACTION_READ_CONDWRITE ||
+        v.mem.segment!=ZYDIS_REGISTER_DS || slot(v.mem.base)>=16 ||
+        op.ops[1].type!=ZYDIS_OPERAND_TYPE_REGISTER || op.ops[1].size!=v.size) return {};
+    for (unsigned i=0;i<ins.raw.prefix_count;++i) {
+        const auto p=ins.raw.prefixes[i].value;
+        if (p!=0xf0 && p!=0x66 && (p<0x40 || p>0x4f)) return {};
+    }
+    const auto base=slot(v.mem.base);
+    const auto ptr=entry[base];
+    if (!ptr.path || ptr.load) return {};
+    // No alternate entry into the prefix/body, including paths returning
+    // from an opaque suffix. Internal forward paths may join only because
+    // even a partial or implicit write to this base anywhere rejects it.
+    for (auto it=code.ops.begin();it!=end;++it) {
+        const auto &[at,q]=*it;
+        const auto kind=q.ins.meta.category;
+        const bool branch=kind==ZYDIS_CATEGORY_COND_BR || kind==ZYDIS_CATEGORY_UNCOND_BR;
+        if (kind==ZYDIS_CATEGORY_CALL && (at<=ip || !q.direct || q.destination)) return {};
+        if (branch && it!=latch && (!q.direct || !q.destination ||
+            (*q.direct<=latch->first && (at<head || *q.direct<=at)))) return {};
+        if (at>ip) continue;
+        if (q.non_branch_entry || unknown_effect(q.ins) ||
+            (falls(image,q) ? at+q.ins.length!=std::next(it)->first : kind!=ZYDIS_CATEGORY_UNCOND_BR))
+            return {};
+        if (at<head) {
+            const auto m=q.ins.mnemonic;
+            if (m==ZYDIS_MNEMONIC_NOP || m==ZYDIS_MNEMONIC_ENDBR64) continue;
+            if (m==ZYDIS_MNEMONIC_PUSH && q.ops[0].type==ZYDIS_OPERAND_TYPE_REGISTER &&
+                q.ops[0].size==64 && slot(q.ops[0].reg.value)<16) continue;
+            if ((m!=ZYDIS_MNEMONIC_MOV && m!=ZYDIS_MNEMONIC_MOVZX && m!=ZYDIS_MNEMONIC_LEA) ||
+                q.ops[0].type!=ZYDIS_OPERAND_TYPE_REGISTER || slot(q.ops[0].reg.value)>=16) return {};
+            continue;
+        }
+        ZydisDecodedOperand args[ZYDIS_MAX_OPERAND_COUNT];
+        const auto operands=data_operands(image,at,q,args);
+        if (!operands.data()) return {};
+        for (const auto &arg:operands) if (arg.actions&ZYDIS_OPERAND_ACTION_MASK_WRITE) {
+            if (arg.type==ZYDIS_OPERAND_TYPE_REGISTER && slot(arg.reg.value)==base) return {};
+            if (arg.type==ZYDIS_OPERAND_TYPE_MEMORY && at!=ip) return {};
+        }
+    }
+    return RetryWrite{head,ip,ptr.path,v.size,ptr.offset+v.mem.disp.value};
+}
 
 // At the first unresolved back edge all transfers from the earlier
 // prefix are known. Keep a pointer at each later join only if every
@@ -283,19 +585,23 @@ State stable_inputs(const Image &image,const FunctionCode &code,U32 head,const S
 // activation. Require a fixed frame, no address escape and a normal ABI.
 // The SysV red zone below RSP is private only for a call-free function.
 struct LocalArea {
-    std::int64_t size=0,pushed=0;
+    // RBP relative to the high end of the allocation: positive for
+    // registers pushed after MOV RBP,RSP, nonpositive for LEA after SUB.
+    std::int64_t size=0,frame_bias=0;
+    U32 anchor=Missing;
     bool frame=false,red_zone=false;
     bool contains(Reg base,std::int64_t at) const {
         if (base==ZYDIS_REGISTER_RSP)
             return red_zone ? at>=-size && at+8<=0 : at>=0 && at+8<=size;
-        return frame && base==ZYDIS_REGISTER_RBP && at+pushed>=-size && at+pushed+8<=0;
+        return frame && base==ZYDIS_REGISTER_RBP && at+frame_bias>=-size && at+frame_bias+8<=0;
     }
-    static LocalArea find(const Image &image,const FunctionCode &code,U32 entry) {
+    static LocalArea find(const Image &image,const FunctionCode &code,U32 entry,U32 lea=Missing) {
         const auto f=image.function_home(entry);
         if (!f || f->first!=entry || (image.has_entry() && entry==image.pe.entry_rva) ||
             (!image.sysv_abi() && (!windows_user_subsystem(image.pe.subsystem) || image.vectorcall_entry(entry)))) return {};
         LocalArea out;
         bool setup=true,teardown=false;
+        U32 after_sub=Missing;
         for (const auto &[ip,op]:code.ops) {
             const auto &ins=op.ins;
             const auto m=ins.mnemonic;
@@ -305,7 +611,7 @@ struct LocalArea {
                 a[0].type==ZYDIS_OPERAND_TYPE_REGISTER && a[0].reg.value!=ZYDIS_REGISTER_RSP) {
                 if (out.frame) {
                     if (a[0].reg.value==ZYDIS_REGISTER_RBP) return {};
-                    out.pushed+=8;
+                    out.frame_bias+=8;
                 }
                 continue;
             }
@@ -319,10 +625,25 @@ struct LocalArea {
                 a[0].reg.value==ZYDIS_REGISTER_RSP && a[1].type==ZYDIS_OPERAND_TYPE_IMMEDIATE &&
                 a[1].imm.value.s>0 && a[1].imm.value.s<0x100000) {
                 out.size=a[1].imm.value.s;
+                after_sub=ip+ins.length;
                 setup=false;
                 continue;
             }
+            if (lea!=Missing && ip==lea && ip==after_sub && !out.frame &&
+                m==ZYDIS_MNEMONIC_LEA && ins.address_width==64 &&
+                a[0].type==ZYDIS_OPERAND_TYPE_REGISTER && a[0].reg.value==ZYDIS_REGISTER_RBP &&
+                a[1].type==ZYDIS_OPERAND_TYPE_MEMORY && a[1].mem.base==ZYDIS_REGISTER_RSP &&
+                a[1].mem.index==ZYDIS_REGISTER_NONE && a[1].mem.disp.value>=0 &&
+                a[1].mem.disp.value<=out.size && a[1].mem.disp.value%16==0) {
+                out.anchor=ip;
+                out.frame=true;
+                out.frame_bias=a[1].mem.disp.value-out.size;
+                continue;
+            }
             setup=false;
+            if (lea!=Missing && (ins.meta.category==ZYDIS_CATEGORY_CALL ||
+                ins.meta.category==ZYDIS_CATEGORY_UNCOND_BR || ins.meta.category==ZYDIS_CATEGORY_COND_BR ||
+                unknown_effect(ins))) return {};
             if (!out.size) {
                 if (!image.is_elf() || (image.bytes[7]!=0 && image.bytes[7]!=3)) return {};
                 out.red_zone=true;
@@ -495,12 +816,21 @@ void Project::bind(const Image &image,U32 entry,FunctionCode &code,const FieldCa
     // Own the declaration until all paths have been rendered. Keep
     // failures as well, so a repeated call never repeats a debug lookup.
     std::map<U32,std::unique_ptr<Project>> results;
-    bool track_results=!via && fn && !source.empty() && !image.project && code.bound && !code.inferred &&
-        code.partial.empty() && code.jumps.empty() && code.switches.empty() && code.ops.begin()->first==entry;
+    const bool complete=!via && fn && code.bound && !code.inferred && code.partial.empty() &&
+        code.jumps.empty() && code.switches.empty() && code.ops.begin()->first==entry;
+    bool track_results=complete && !source.empty() && !image.project;
+    bool project_bases=complete && !go && image.project.get()==this;
     const auto returned=[&](const Path &path) {return !via && path.layout && path.layout!=this;};
     unsigned input_fields=0;
     std::vector<Field> fields;
+    MaskedMoves masked;
+    Stores stores;
+    const bool untyped_body=!via && !go && !image.project && !fn && source.empty() && code.bound &&
+        !code.inferred && !code.windowed && !code.resume_rva && code.partial.empty() &&
+        code.jumps.empty() && code.switches.empty() && code.ops.begin()->first==entry;
     std::map<std::tuple<std::uint64_t,unsigned,unsigned,unsigned>,std::string> alternatives;
+    bool show_stores=untyped_body;
+    std::optional<RetryWrite> cas;
     std::vector<Path> paths(1);
     std::map<std::tuple<unsigned,std::int64_t,unsigned>,unsigned> locations;
     std::map<unsigned,unsigned> children;
@@ -521,10 +851,18 @@ void Project::bind(const Image &image,U32 entry,FunctionCode &code,const FieldCa
         state[i].path=static_cast<unsigned>(paths.size());
         paths.push_back({"entry."+std::string(ZydisRegisterGetString(reg)),{},Missing,0,true});
     }
+    struct BaseSite { Iter op; unsigned operand,field; };
+    std::vector<BaseSite> updates;
+    auto name_base=[&](Iter it,unsigned i,const Path &root,bool direct) {
+        auto &names=code.operand_names[it->first];
+        names.inputs[i]=root.reference && direct ? "&"+root.text : root.address();
+        names.address_base=true;
+        it->second.names=&names;
+    };
     unsigned pointer_bases=0;
     for (unsigned i=0;i<inputs.size();++i) {
         const auto *arg=fn ? fn->input(i) : nullptr;
-        if (track_results && arg && arg->bits==64 && !arg->record().empty() &&
+        if ((track_results || project_bases) && arg && arg->bits==64 && !arg->record().empty() &&
             pointer_name(arg->name,fn->label)) pointer_bases|=1u<<(i+1);
         paths.push_back({arg ? arg->name : "arg"+std::to_string(i+1),arg ? arg->record() : View{},Missing,0,true,
                          arg && arg->reference(),arg ? arg->bits : 0u});
@@ -560,14 +898,26 @@ void Project::bind(const Image &image,U32 entry,FunctionCode &code,const FieldCa
     // Count edges independently of any folded comparison labels in a cached
     // body. An unknown switch input or back-edge discards ambiguous values.
     std::map<U32,Edge> forward;
+    U32 fallthrough=entry;
     for (const auto &[ip,op]:code.ops) {
+        if (show_stores) {
+            const auto kind=op.ins.meta.category;
+            const bool branch=kind==ZYDIS_CATEGORY_COND_BR || kind==ZYDIS_CATEGORY_UNCOND_BR;
+            if ((fallthrough!=Missing && fallthrough!=ip) || (branch && !op.destination))
+                show_stores=false;
+            fallthrough=falls(image,op) ? ip+op.ins.length : Missing;
+        }
         // The stack check can only retry with the validated input spills.
         // All other backward edges still use the usual loop analysis.
         if (retry && ip==code.ops.rbegin()->first) continue;
         if (op.destination && op.direct && op.ins.meta.category!=ZYDIS_CATEGORY_CALL) ++forward[*op.direct].expected;
         if (track_results && (unknown_effect(op.ins) ||
             (op.ins.meta.category==ZYDIS_CATEGORY_CALL && op.destination))) track_results=false;
+        if (project_bases && (unknown_effect(op.ins) || op.ins.meta.category==ZYDIS_CATEGORY_CALL ||
+            op.ins.meta.category==ZYDIS_CATEGORY_COND_BR || op.ins.meta.category==ZYDIS_CATEGORY_UNCOND_BR))
+            project_bases=false;
     }
+    if (fallthrough!=Missing) show_stores=false;
     for (const auto &[ip,table]:code.switches)
         table.each_transfer([&](U32 target,unsigned){++forward[target].expected;});
     for (const auto &[ip,targets]:code.jumps) for (auto target:targets) ++forward[target].expected;
@@ -619,7 +969,7 @@ void Project::bind(const Image &image,U32 entry,FunctionCode &code,const FieldCa
     Handoff child_call{};
     bool wrapper=!go && !via && !code.inferred && code.ops.size()<=48 && !code.back_edge &&
                  code.partial.empty() && code.jumps.empty() && code.switches.empty();
-    bool frame=false;
+    bool frame=false,tried_anchor=false;
     unsigned call_budget=64;
     std::optional<State> fixed;
     auto cursor=code.ops.begin();
@@ -658,8 +1008,11 @@ void Project::bind(const Image &image,U32 entry,FunctionCode &code,const FieldCa
             saved.clear();
             frame=false;
             if (edge.arrivals!=edge.expected) {
-                if (!fixed && order.empty() && code.ops.begin()->first==entry)
+                if (!fixed && order.empty() && code.ops.begin()->first==entry) {
                     fixed.emplace(stable_inputs(image,code,ip,next==ip ? &state : nullptr,forward,paths));
+                    if (untyped_body && !edge.changed && next==ip && edge.expected==1 && !edge.arrivals)
+                        cas=retry_write(image,code,ip,state);
+                }
                 unsigned candidates=0;
                 if (next==ip && !edge.arrivals)
                     for (unsigned i=0;i<state.size();++i) if (state[i].path) candidates|=1u<<i;
@@ -809,6 +1162,19 @@ void Project::bind(const Image &image,U32 entry,FunctionCode &code,const FieldCa
                 if (!result) ++input_fields;
             }
             auto &field=fields[pos->second];
+            // Only the dedicated per-instruction live-index path above:
+            // origin is cleared for recognized arrays. Do not qualify a
+            // fixed-offset aggregate or identify two printed indices.
+            if (added && !via && !go && !named && !i && m==ZYDIS_MNEMONIC_VPCOMPRESSQ &&
+                origin && origin<=inputs.size() && paths[origin].root && !ptr.load &&
+                v.mem.index!=ZYDIS_REGISTER_NONE && ptr.path>inputs.size() &&
+                ins.encoding==ZYDIS_INSTRUCTION_ENCODING_EVEX && ins.operand_count_visible==3 &&
+                ins.avx.vector_length==512 && v.size==512 && v.element_size==64 && v.element_count==8 &&
+                v.actions==ZYDIS_OPERAND_ACTION_CONDWRITE && ins.avx.mask.mode==ZYDIS_MASK_MODE_MERGING &&
+                ins.avx.mask.reg>=ZYDIS_REGISTER_K1 && ins.avx.mask.reg<=ZYDIS_REGISTER_K7 &&
+                op.ops[1].type==ZYDIS_OPERAND_TYPE_REGISTER && op.ops[1].reg.value==ins.avx.mask.reg &&
+                op.ops[2].type==ZYDIS_OPERAND_TYPE_REGISTER && op.ops[2].size==512)
+                field.compress_mask=ins.avx.mask.reg;
             field.storage=named && named->storage();
             // This label belongs only to the explicit fields view. Keep
             // expression, pointer, and operand naming tied to storage.
@@ -828,11 +1194,22 @@ void Project::bind(const Image &image,U32 entry,FunctionCode &code,const FieldCa
             }
             if (added && named && named->array_count) field.label+=named->subscript(within);
             else if (added && within) field.label+="["+displacement(within)+"]";
+            if (!via && !go && !named && path.root && ptr.path<=inputs.size() && v.size>=128)
+                masked.add(pos->second,ip,op,i);
             field.ip=std::min(field.ip,ip);
             field.read+=reads;
             field.write+=writes;
-            if (reads) field.first_read=std::min(field.first_read,ip);
-            if (writes) field.first_write=std::min(field.first_write,ip);
+            if (reads) {
+                field.first_read=std::min(field.first_read,ip);
+                if (!via && !named && ptr.path<=inputs.size() && path.root)
+                    field.uses.observe(ip,op,i);
+            }
+            if (writes) {
+                field.first_write=std::min(field.first_write,ip);
+                if (show_stores && !i && !named && ptr.path<=inputs.size() && path.root &&
+                    !ptr.load && !ptr.offset && v.mem.base!=ZYDIS_REGISTER_RBP && v.mem.base!=ZYDIS_REGISTER_RSP)
+                    stores.add(pos->second,ip,op);
+            }
             // A live local can name the register itself and takes
             // precedence over a field spelled through a raw register.
             const bool local_result=result && std::ranges::any_of(debug_locals.registers,[&](const auto &r) {
@@ -856,17 +1233,17 @@ void Project::bind(const Image &image,U32 entry,FunctionCode &code,const FieldCa
                     if (named->array_count) names.field+=named->subscript(within);
                 } else names.field=named->access(expr,v.size,within);
                 op.names=&names;
-            } else if (!named && track_results && origin<=inputs.size() && (pointer_bases&(1u<<origin)) &&
+            } else if (!named && origin<=inputs.size() && (pointer_bases&(1u<<origin)) &&
                        !ptr.offset && !ptr.load && i<2 && v.size<=64 && pointer_use(m)) {
                 // Supply only the proven base. The fields view has its own
                 // path for indexed accesses. value() keeps the live index,
                 // scale, byte displacement and physical access width.
-                auto &names=code.operand_names[ip];
-                const auto &root=paths[origin];
-                const bool direct=!offset && v.mem.index==ZYDIS_REGISTER_NONE;
-                names.inputs[i]=root.reference && direct ? "&"+root.text : root.address();
-                names.address_base=true;
-                op.names=&names;
+                if (track_results)
+                    name_base(current,i,paths[origin],!offset && v.mem.index==ZYDIS_REGISTER_NONE);
+                else if (project_bases && path.root && v.mem.index==ZYDIS_REGISTER_NONE) {
+                    field.project_store|=writes;
+                    updates.push_back({current,i,pos->second});
+                }
             }
             if (m==ZYDIS_MNEMONIC_MOV && i==1 && v.size==64 && path.depth<4 &&
                 op.ops[0].type==ZYDIS_OPERAND_TYPE_REGISTER && op.ops[0].size==64) {
@@ -1023,9 +1400,22 @@ void Project::bind(const Image &image,U32 entry,FunctionCode &code,const FieldCa
                     state[r]={};
                     if (r==slot(ZYDIS_REGISTER_RBP) || r==slot(ZYDIS_REGISTER_RSP)) {
                         saved.clear();
-                        if (r==slot(ZYDIS_REGISTER_RBP))
+                        if (r==slot(ZYDIS_REGISTER_RBP)) {
                             frame=m==ZYDIS_MNEMONIC_MOV && v.reg.value==ZYDIS_REGISTER_RBP &&
                                 op.ops[1].type==ZYDIS_OPERAND_TYPE_REGISTER && op.ops[1].reg.value==ZYDIS_REGISTER_RSP;
+                            // Clang Win64 also establishes a frame inside a
+                            // fixed allocation. Only local, call-free functions
+                            // with no escape of either stack base qualify.
+                            if (!via && !go && !sysv && m==ZYDIS_MNEMONIC_LEA && !spills.area && !tried_anchor &&
+                                code.ops.size()<=8192 && code.ops.begin()->first==entry && code.partial.empty()) {
+                                tried_anchor=true;
+                                const auto area=LocalArea::find(image,code,entry,ip);
+                                if (area.anchor==ip) {
+                                    spills.area=area;
+                                    frame=true;
+                                }
+                            }
+                        }
                     }
                 } else if (v.type==ZYDIS_OPERAND_TYPE_MEMORY) {
                     if (!stack_slot(v) || !v.size || v.size%8 || bit_string_index(ins,op.ops)) {
@@ -1038,7 +1428,9 @@ void Project::bind(const Image &image,U32 entry,FunctionCode &code,const FieldCa
                     const auto first=saved.lower_bound({v.mem.base,offset-7});
                     saved.erase(first,saved.lower_bound({v.mem.base,offset+v.size/8}));
                     if (!i && m==ZYDIS_MNEMONIC_MOV && v.size==64 && op.ops[1].type==ZYDIS_OPERAND_TYPE_REGISTER &&
-                        slot(op.ops[1].reg.value)<16 && saved.size()<64) {
+                        slot(op.ops[1].reg.value)<16 && saved.size()<64 &&
+                        (v.mem.base!=ZYDIS_REGISTER_RBP || !spills.area || spills.area->anchor==Missing ||
+                         spills.area->contains(v.mem.base,offset))) {
                         const auto ptr=state[slot(op.ops[1].reg.value)];
                         if (ptr.path) saved[{v.mem.base,offset}]=ptr;
                         const auto &path=paths[ptr.path];
@@ -1083,8 +1475,31 @@ void Project::bind(const Image &image,U32 entry,FunctionCode &code,const FieldCa
         }
         furthest=it;
     }
-    for (const auto &field:fields)
-        output.push_back({field.ip,note(field,paths[field.path])});
+    // Partial project layouts can still identify a direct update. Use
+    // the same (root, offset, width) key for its reads and stores. Leave
+    // read-only, overlapping and nested accesses to the usual renderer.
+    for (const auto &site:updates) {
+        const auto &field=fields[site.field];
+        if (field.project_store && !field.overlap && !field.pointer)
+            name_base(site.op,site.operand,paths[field.path],!field.delta);
+    }
+    for (unsigned id=0;id<fields.size();++id) {
+        auto &field=fields[id];
+        const bool retry_site=cas && field.read==1 && !field.write && !field.overlap && !field.pointer &&
+            !field.storage && field.label.empty() && field.path<=inputs.size() && paths[field.path].root &&
+            field.path==cas->path && field.bits==cas->bits && field.delta==cas->delta && field.first_read<cas->head;
+        if (retry_site) {
+            field.first_write=cas->ip;
+            ++field.write;
+            ++field.read;
+            field.uses.observe(cas->ip,code.ops.at(cas->ip),0);
+        }
+        auto text=note(field,paths[field.path]);
+        if (retry_site) text+=" (lock cmpxchg: stores source if equal, old otherwise)";
+        if (field.bits>=128) masked.append(text,id,field);
+        if (show_stores) stores.append(text,id,field);
+        output.push_back({field.ip,std::move(text)});
+    }
     if (!order.empty())
         std::stable_sort(output.begin(),output.end(),[](const auto &a,const auto &b){return a.rva<b.rva;});
     if (!output.empty()) {

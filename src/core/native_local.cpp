@@ -2225,6 +2225,21 @@ NativeAnswer local_query(const Image &image, NativeMode mode, std::uint32_t begi
             if ((arithmetic || shift) && item.op[1].type==ZYDIS_OPERAND_TYPE_IMMEDIATE) {
                 const auto mask=op.size==64 ? UINT64_MAX : (UINT64_C(1)<<op.size)-1;
                 const auto value=item.op[1].imm.value.u & mask;
+                // SHL clears [0,count). A definition of a narrower
+                // slice can therefore be independent of the old register,
+                // even though the rest of the destination is still live.
+                // Require an entry-rooted history for the current definition,
+                // both for a direct slice and for a nested operand query.
+                if (m==ZYDIS_MNEMONIC_SHL && width<op.size && history.front()==begin && previous<use) {
+                    const unsigned end=width+(wanted>=ZYDIS_REGISTER_AH && wanted<=ZYDIS_REGISTER_BH ? 8u : 0u);
+                    const auto count=shift_count(item).masked;
+                    if (end<=count && count<op.size) {
+                        if (const auto fn=image.function_range(use); fn && fn->first==begin && previous>=begin) {
+                            out.lines.back().text+=" ("+std::string(ZydisRegisterGetString(wanted))+" zeroed)";
+                            return out;
+                        }
+                    }
+                }
                 if ((m==ZYDIS_MNEMONIC_AND && !value) || (m==ZYDIS_MNEMONIC_OR && value==mask) ||
                     ((m==ZYDIS_MNEMONIC_SHL || m==ZYDIS_MNEMONIC_SHR) && (value & (op.size==64 ? 63 : 31))>=op.size))
                     return out;
