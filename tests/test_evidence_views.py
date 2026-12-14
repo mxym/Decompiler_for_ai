@@ -1297,6 +1297,31 @@ def check(exe, root):
         assert "Win64 arg" not in str(at_return(code, "eax")), code
     shifted = at_return("89 d0 d3 e0", "eax")
     assert "value: mov eax, edx" in str(shifted) and "count: entry cl (Win64 arg1)" in str(shifted), shifted
+
+    # Masked counts 0x60 & 63 = 32 and 0x28 & 31 = 8 clear EAX and AL,
+    # respectively, but leave old bits in RAX and AH. Keep the SHL anchor.
+    path.write_bytes(program([bytes.fromhex("48 8b 01 48 c1 e0 60 c3")])[0])
+    low, shift_raw, wide, interior = session(
+        "origin 1007,eax\nasm @1 1\norigin 1007,rax\norigin 1007,eax 12 0 1003\n")
+    assert low["lines"] == [{"rva": 0x1003, "text": "shl rax, 0x60 (eax zeroed)"}], low
+    assert shift_raw["lines"] == [{"rva": 0x1003, "text": "shl rax, 0x60"}], shift_raw
+    assert interior["lines"] == shift_raw["lines"] and "unresolved" in interior["scope"], interior
+    path.write_bytes(program([bytes.fromhex("48 8b 01 c1 e0 28 c3")])[0])
+    al, ah = session("origin 1006,al\norigin 1006,ah\n")
+    assert al["lines"] == [{"rva": 0x1003, "text": "shl eax, 0x28 (al zeroed)"}], al
+    for live in (wide, ah, at_return("48 8b 01 48 c1 e0 1f", "eax")):
+        assert [r["rva"] for r in live["lines"]] == [0x1003, 0x1000] and "zeroed" not in str(live), live
+    assert [r["rva"] for r in at_return("48 8b 01 48 c1 e0 40", "eax")["lines"]] == [0x1000]
+    partial = at_return("48 8b 01 48 c1 e0 20 b0 01", "eax")
+    assert "partial register write" in str(partial) and "unresolved" in partial["scope"], partial
+    path.write_bytes(program([bytes.fromhex("48 8b 01 48 c1 e0 60 90 66")])[0])
+    tail = query("--origin=1007,eax")
+    assert tail["lines"] == low["lines"] and "partial:" in tail["scope"], tail
+    # The same EDX request inside OR keeps the live left operand.
+    joined = at_return("8b 01 48 8b 51 08 48 c1 e2 20 09 d0", "eax")
+    assert [r["rva"] for r in joined["lines"]] == [0x100a, 0x1000, 0x1006], joined
+    assert joined["lines"][-1]["text"] == "rhs: shl rdx, 0x20 (edx zeroed)", joined
+
     carry = at_return("89 d0 83 f9 04 83 d0 07", "eax")
     assert "carry from +0x1002 cmp ecx" in str(carry) and "entry edx (Win64 arg2)" in str(carry), carry
     mask = at_return("83 f9 04 19 c0", "eax")
