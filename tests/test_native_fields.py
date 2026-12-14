@@ -200,6 +200,20 @@ def check(exe, root):
     pe("62 f1 fe 28 6f 01 62 f1 fe 28 7f 01 c3")  # EVEX without a writemask
     assert fields()==["arg1+0x0 read/write256 write@+1006"]
 
+    # Indexed VPCompressQ packs a static maximum of eight qwords, not
+    # eight independent destination lanes. Keep equal live indices separate.
+    pe("62 f2 fd 49 8b 04 d1 62 f1 fe 48 7f 04 d1 62 f2 fd 4f 8b 04 d1 c3")
+    rows=query("--fields=entry")["lines"]
+    ordinary="arg1[rdx*8]+0x0 write512"
+    prefix=ordinary+"; nominal width; compress-store prefix 0..8x64"
+    assert [(r["rva"],r["text"]) for r in rows]==[
+        (0x1000,prefix+" {k1} @+1000"),(0x1007,ordinary),(0x100e,prefix+" {k7} @+100e")],rows
+    pe("62 f1 fe 48 7f 01 62 f2 fd 49 8b 01 c3")  # aggregate at a fixed address
+    assert fields()==["arg1+0x0 write512"]
+    for code in ("62 f2 7d 49 8b 04 d1","62 f2 fd 48 8b 04 d1","62 f2 fd 49 8b c2 62 f1 fe 48 7f 04 d1"):
+        pe(code+" c3")  # dwords, unmasked, or register destination followed by an ordinary store
+        assert fields()==[ordinary]
+
     # Direct loads show the extension *use*, not a guessed field type or
     # the size of the enclosing GPR. Each line stays anchored to its load.
     pe("66 0f be 01 0f b6 51 01 48 0f bf 41 02 0f b7 41 04 48 63 41 08 8b 41 0c c3")

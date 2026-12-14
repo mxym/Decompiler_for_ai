@@ -152,6 +152,7 @@ struct Field {
     unsigned read=0,write=0;
     bool pointer=false,overlap=false,storage=false,project_store=false;
     U32 first_read=Missing,first_write=Missing;
+    Reg compress_mask=ZYDIS_REGISTER_NONE;
     View choices{};
     ReadUses uses{};
 };
@@ -298,6 +299,13 @@ std::string note(const Field &f,const Path &p) {
     if (!f.choices.empty()) text.append("? ").append(f.choices);
     if (f.overlap) text+=" overlap";
     if (!f.pointer && !f.overlap && !f.storage && f.label.empty()) f.uses.append(text,f.first_read);
+    if (f.compress_mask!=ZYDIS_REGISTER_NONE && f.write==1 && !f.read && !f.overlap && f.first_write==f.ip) {
+        // Selected source lanes pack into a contiguous destination prefix.
+        // The K register is a site witness, not a known value or lane count.
+        text+="; nominal width; compress-store prefix 0..8x64 {";
+        text+=ZydisRegisterGetString(f.compress_mask);
+        text+="} @+"+hex_rva(f.ip);
+    }
     return text;
 }
 
@@ -1067,6 +1075,19 @@ void Project::bind(const Image &image,U32 entry,FunctionCode &code,const FieldCa
                 if (!result) ++input_fields;
             }
             auto &field=fields[pos->second];
+            // Only the dedicated per-instruction live-index path above:
+            // origin is cleared for recognized arrays. Do not qualify a
+            // fixed-offset aggregate or identify two printed indices.
+            if (added && !via && !go && !named && !i && m==ZYDIS_MNEMONIC_VPCOMPRESSQ &&
+                origin && origin<=inputs.size() && paths[origin].root && !ptr.load &&
+                v.mem.index!=ZYDIS_REGISTER_NONE && ptr.path>inputs.size() &&
+                ins.encoding==ZYDIS_INSTRUCTION_ENCODING_EVEX && ins.operand_count_visible==3 &&
+                ins.avx.vector_length==512 && v.size==512 && v.element_size==64 && v.element_count==8 &&
+                v.actions==ZYDIS_OPERAND_ACTION_CONDWRITE && ins.avx.mask.mode==ZYDIS_MASK_MODE_MERGING &&
+                ins.avx.mask.reg>=ZYDIS_REGISTER_K1 && ins.avx.mask.reg<=ZYDIS_REGISTER_K7 &&
+                op.ops[1].type==ZYDIS_OPERAND_TYPE_REGISTER && op.ops[1].reg.value==ins.avx.mask.reg &&
+                op.ops[2].type==ZYDIS_OPERAND_TYPE_REGISTER && op.ops[2].size==512)
+                field.compress_mask=ins.avx.mask.reg;
             field.storage=named && named->storage();
             // This label belongs only to the explicit fields view. Keep
             // expression, pointer, and operand naming tied to storage.
