@@ -231,6 +231,35 @@ def check(exe, root):
     assert fields()==["arg1+0x0 read8 sign-extended to 32; zero-extended to 64 @+1003; other read @+1007"]
     pe("88 01 0f b6 11 c3")
     assert fields()==["arg1+0x0 read/write8 read@+1002 zero-extended to 32"]
+    # The RDTSC *after* a closed retry blocks the whole-body proof, not
+    # the write within the retry. CMPXCHG writes the old value on failure.
+    seed="8b 41 1c 4c 8d 41 1c "  # load [rcx+28], then take its address in r8
+    step="41 89 c2 89 c2 41 83 ca 04 "
+    cas="f0 45 0f b1 10 "          # lock cmpxchg [r8], r10d
+    def retry(inner=step+cas, start=seed, tail="0f 31 c3"):
+        back=(-len(bytes.fromhex(inner))-2) & 255
+        pe(start+inner+f"75 {back:02x} "+tail)
+        return fields()
+    write="arg1+0x1c read/write32 write@+1010"
+    why=" (lock cmpxchg: stores source if equal, old otherwise)"
+    assert retry()==[write+why]
+    assert query("--fields=entry")["lines"][0]["rva"]==0x1000
+    assert retry("84 d2 74 05 bb 01 00 00 00 "+step+cas)==[write.replace("1010","1019")+why]
+    assert retry(tail="c3")==[write]  # no missing access
+    read=["arg1+0x1c read32"]
+    for edit in ("41 88 c8 ",                    # r8b partial write
+                 "85 d2 74 03 41 fe c0 ",        # partial on one predecessor
+                 "e8 ff 7f 00 00 ",              # unknown call
+                 "0f 31 ",                       # RDTSC inside the retry
+                 "41 c7 01 01 00 00 00 "):       # other memory write
+        assert retry(edit+step+cas)==read
+    assert retry(step+cas+"41 89 d0 ")==read     # base overwritten before JNZ
+    assert retry(step+"66 "+cas)==read           # narrower than the read
+    assert retry(start=seed+"85 d2 74 03 49 89 d0 ")==read  # second entry
+    assert retry(tail="0f 31 84 d2 74 f3 c3")==read        # back into CAS
+    # If the address is in RAX the failed CMPXCHG itself can change it.
+    assert retry(step+"f0 44 0f b1 10 ", "8b 41 1c 48 8d 41 1c ")==read
+
     # Static store sites, not a value set: CMP EDX,EDX skips the second
     # instruction even though the conditional branch has both CFG edges.
     zero="c7 41 04 00000000 "

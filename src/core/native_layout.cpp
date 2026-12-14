@@ -396,6 +396,70 @@ bool unknown_effect(const ZydisDecodedInstruction &ins) {
 }
 
 
+// A later opaque instruction may disqualify the whole-function loop proof.
+// Recover only a static access within the first closed retry, never a
+// register state at the latch or at any following instruction.
+struct RetryWrite {
+    U32 head,ip;
+    unsigned path,bits;
+    std::int64_t delta;
+};
+std::optional<RetryWrite> retry_write(const Image &image,const FunctionCode &code,U32 head,const State &entry) {
+    if (!code.back_edge || !code.transfers.empty() || code.ops.size()>128) return {};
+    const auto first=code.ops.find(head),end=code.ops.end();
+    const auto latch=std::find_if(first,end,[head](const auto &row) {return row.second.direct==head;});
+    if (latch==end || latch==first || latch->second.ins.mnemonic!=ZYDIS_MNEMONIC_JNZ ||
+        latch->second.incoming || !latch->second.destination) return {};
+    const auto &[ip,op]=*std::prev(latch);
+    const auto &ins=op.ins;
+    if (ip+ins.length!=latch->first || ins.mnemonic!=ZYDIS_MNEMONIC_CMPXCHG ||
+        !(ins.attributes&ZYDIS_ATTRIB_HAS_LOCK) || ins.address_width!=64 || ins.operand_count_visible!=2) return {};
+    const auto &v=op.ops[0];
+    if (v.type!=ZYDIS_OPERAND_TYPE_MEMORY || v.mem.type!=ZYDIS_MEMOP_TYPE_MEM ||
+        v.mem.index!=ZYDIS_REGISTER_NONE || v.actions!=ZYDIS_OPERAND_ACTION_READ_CONDWRITE ||
+        v.mem.segment!=ZYDIS_REGISTER_DS || slot(v.mem.base)>=16 ||
+        op.ops[1].type!=ZYDIS_OPERAND_TYPE_REGISTER || op.ops[1].size!=v.size) return {};
+    for (unsigned i=0;i<ins.raw.prefix_count;++i) {
+        const auto p=ins.raw.prefixes[i].value;
+        if (p!=0xf0 && p!=0x66 && (p<0x40 || p>0x4f)) return {};
+    }
+    const auto base=slot(v.mem.base);
+    const auto ptr=entry[base];
+    if (!ptr.path || ptr.load) return {};
+    // No alternate entry into the prefix/body, including paths returning
+    // from an opaque suffix. Internal forward paths may join only because
+    // even a partial or implicit write to this base anywhere rejects it.
+    for (auto it=code.ops.begin();it!=end;++it) {
+        const auto &[at,q]=*it;
+        const auto kind=q.ins.meta.category;
+        const bool branch=kind==ZYDIS_CATEGORY_COND_BR || kind==ZYDIS_CATEGORY_UNCOND_BR;
+        if (kind==ZYDIS_CATEGORY_CALL && (at<=ip || !q.direct || q.destination)) return {};
+        if (branch && it!=latch && (!q.direct || !q.destination ||
+            (*q.direct<=latch->first && (at<head || *q.direct<=at)))) return {};
+        if (at>ip) continue;
+        if (q.non_branch_entry || unknown_effect(q.ins) ||
+            (falls(image,q) ? at+q.ins.length!=std::next(it)->first : kind!=ZYDIS_CATEGORY_UNCOND_BR))
+            return {};
+        if (at<head) {
+            const auto m=q.ins.mnemonic;
+            if (m==ZYDIS_MNEMONIC_NOP || m==ZYDIS_MNEMONIC_ENDBR64) continue;
+            if (m==ZYDIS_MNEMONIC_PUSH && q.ops[0].type==ZYDIS_OPERAND_TYPE_REGISTER &&
+                q.ops[0].size==64 && slot(q.ops[0].reg.value)<16) continue;
+            if ((m!=ZYDIS_MNEMONIC_MOV && m!=ZYDIS_MNEMONIC_MOVZX && m!=ZYDIS_MNEMONIC_LEA) ||
+                q.ops[0].type!=ZYDIS_OPERAND_TYPE_REGISTER || slot(q.ops[0].reg.value)>=16) return {};
+            continue;
+        }
+        ZydisDecodedOperand args[ZYDIS_MAX_OPERAND_COUNT];
+        const auto operands=data_operands(image,at,q,args);
+        if (!operands.data()) return {};
+        for (const auto &arg:operands) if (arg.actions&ZYDIS_OPERAND_ACTION_MASK_WRITE) {
+            if (arg.type==ZYDIS_OPERAND_TYPE_REGISTER && slot(arg.reg.value)==base) return {};
+            if (arg.type==ZYDIS_OPERAND_TYPE_MEMORY && at!=ip) return {};
+        }
+    }
+    return RetryWrite{head,ip,ptr.path,v.size,ptr.offset+v.mem.disp.value};
+}
+
 // At the first unresolved back edge all transfers from the earlier
 // prefix are known. Keep a pointer at each later join only if every
 // path starts with the same origin and leaves the register untouched.
@@ -743,10 +807,12 @@ void Project::bind(const Image &image,U32 entry,FunctionCode &code,const FieldCa
     std::vector<Field> fields;
     MaskedMoves masked;
     Stores stores;
-    bool show_stores=!via && !go && !image.project && !fn && source.empty() && code.bound &&
+    const bool untyped_body=!via && !go && !image.project && !fn && source.empty() && code.bound &&
         !code.inferred && !code.windowed && !code.resume_rva && code.partial.empty() &&
         code.jumps.empty() && code.switches.empty() && code.ops.begin()->first==entry;
     std::map<std::tuple<std::uint64_t,unsigned,unsigned,unsigned>,std::string> alternatives;
+    bool show_stores=untyped_body;
+    std::optional<RetryWrite> cas;
     std::vector<Path> paths(1);
     std::map<std::tuple<unsigned,std::int64_t,unsigned>,unsigned> locations;
     std::map<unsigned,unsigned> children;
@@ -924,8 +990,11 @@ void Project::bind(const Image &image,U32 entry,FunctionCode &code,const FieldCa
             saved.clear();
             frame=false;
             if (edge.arrivals!=edge.expected) {
-                if (!fixed && order.empty() && code.ops.begin()->first==entry)
+                if (!fixed && order.empty() && code.ops.begin()->first==entry) {
                     fixed.emplace(stable_inputs(image,code,ip,next==ip ? &state : nullptr,forward,paths));
+                    if (untyped_body && !edge.changed && next==ip && edge.expected==1 && !edge.arrivals)
+                        cas=retry_write(image,code,ip,state);
+                }
                 unsigned candidates=0;
                 if (next==ip && !edge.arrivals)
                     for (unsigned i=0;i<state.size();++i) if (state[i].path) candidates|=1u<<i;
@@ -1397,8 +1466,18 @@ void Project::bind(const Image &image,U32 entry,FunctionCode &code,const FieldCa
             name_base(site.op,site.operand,paths[field.path],!field.delta);
     }
     for (unsigned id=0;id<fields.size();++id) {
-        const auto &field=fields[id];
+        auto &field=fields[id];
+        const bool retry_site=cas && field.read==1 && !field.write && !field.overlap && !field.pointer &&
+            !field.storage && field.label.empty() && field.path<=inputs.size() && paths[field.path].root &&
+            field.path==cas->path && field.bits==cas->bits && field.delta==cas->delta && field.first_read<cas->head;
+        if (retry_site) {
+            field.first_write=cas->ip;
+            ++field.write;
+            ++field.read;
+            field.uses.observe(cas->ip,code.ops.at(cas->ip),0);
+        }
         auto text=note(field,paths[field.path]);
+        if (retry_site) text+=" (lock cmpxchg: stores source if equal, old otherwise)";
         if (field.bits>=128) masked.append(text,id,field);
         if (show_stores) stores.append(text,id,field);
         output.push_back({field.ip,std::move(text)});
