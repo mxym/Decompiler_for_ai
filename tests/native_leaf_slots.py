@@ -8,6 +8,7 @@ from test_native_query import program
 
 
 def check(exe, root):
+    check_spilled_read(exe, root)
     path = root/"leaf.dll"
     decl = "1010 u32 price(u32 nItems, u32 unitCost, u32 tax)\n"
     # Win64: RBP at the top of a fixed 16-byte allocation, not entry RSP.
@@ -264,6 +265,56 @@ def check(exe, root):
     assert "[rsp" in elf("89 bc 24 7cffffff 8b 84 24 7cffffff c3")
     assert elf("55 48 89 e5 8b 45 10 8d 04 47 5d c3") == "local1 = tax\nreturn u32(cost + local1 * 2)"
     check_named(exe, root)
+    check_split_exits(exe, root)
+
+
+def check_split_exits(exe, root):
+    path = root/"exits.so"
+    decl = "add_tax u32 share(u32 value, u32 rate)\n"
+    head = "55 48 89 e5 "
+    arms = "39 f7 76 05 8d 47 01 5d c3 8d 46 01 5d c3"
+
+    def show(code, commands=("explain 1020 60",)):
+        data, body = elf_image(), bytes.fromhex(code)
+        assert len(body) <= 32
+        data[0x448:0x460] = bytes(24)  # Remove the next symbol at 0x1030.
+        data[0x220:0x220+len(body)] = body
+        for offset in (0x440, 0x540):
+            struct.pack_into("<Q", data, offset, len(body))
+        path.write_bytes(data)
+        return run(exe, path, commands, decl)
+
+    expected = "return (value <= rate ? u32(rate + 1) : u32(value + 1))"
+    row, full, asm, first, last = show(head+arms, [
+        "explain 1020 60", "decompile 1020 60", "function-asm 1020 60",
+        "asm 102c 1", "asm 1031 1"])
+    assert text(row) == expected and expected+";" in text(full)
+    assert [s["rva"] for s in asm["lines"] if s["text"] == "ret"] == [0x102c, 0x1031]
+    assert [s["rva"] for s in asm["lines"] if s["text"] == "pop rbp"] == [0x102b, 0x1030]
+    assert text(first) == text(last) == "ret"
+    # A conditional edge may land on a complete POP; RET, not bypass the POP.
+    early = "89 f8 85 ff 74 04 ff c0 5d c3 "
+    assert text(show(head+early+"5d c3")[0]) == "return (value == 0 ? 0 : u32(value + 1))"
+    for code in (arms.replace("5d", "5b", 1),    # other register
+                 arms.replace("5d", "90", 1),    # missing first restore
+                 arms[:-5]+"90 c3",               # missing last restore
+                 arms.replace("76 05", "76 06"),  # jumps into LEA
+                 arms.replace("8d 46 01", "8d 45 01"),  # uses RBP
+                 arms.replace("8d 46 01", "8b 46 01"),  # reads memory
+                 early+"85 f6 74 01 5d c3",       # conditional jump straight to RET
+                 early+"eb 00 5d c3",             # direct JMP into the restore
+                 early+"53 5b 5d c3",             # extra pair of stack operations
+                 early+"53 50 5b 58 5d c3",       # crossed saves and restores
+                 early+"89 fb 5d c3",             # clobbers a callee-saved register
+                 early+"5b 5d c3",                # wrong restore order
+                 early+"5d 90 c3",                # not an adjacent pair
+                 early+"5d cb",                   # far return
+                 early+"5d",                      # incomplete tail
+                 early+"cc 5d c3",                # exception
+                 early+"ff d7 5d c3",             # call
+                 early+"5d c3 90"):               # unvisited trailing byte
+        out = text(show(head+code)[0])
+        assert not out.startswith("return "), (code, out)
 
 
 def named_charge(version=5, issue="", intervals=None):
@@ -356,3 +407,103 @@ def check_named(exe, root):
             assert "fee" not in out, out
     assert "fee=units" in brief(issue="rewrite")
     assert "rdx=&fee" in brief(issue="escape")
+
+
+def mixed_getter(win):
+    # DWARF 5, (double, u32*, float). The pointer is in RDI on SysV,
+    # RDX on Win64. Neither FP argument occupies a GPR in the expression.
+    from test_native_debug import exported_pe, named_function, u32, with_elf
+    abbrev = bytes([
+        1, 0x11, 1, 0, 0,
+        2, 0x24, 0, 0x0b, 11, 0x3e, 11, 0, 0,
+        3, 0x0f, 0, 0x49, 19, 0, 0,
+        4, 0x2e, 1, 3, 8, 0x49, 19, 0x11, 1, 0x12, 6, *([0x6e, 8] if win else []), 0, 0,
+        5, 5, 0, 3, 8, 0x49, 19, 2, 24, 0, 0, 0])
+    op = "14" if win else "3c"
+    body = bytes.fromhex(f"48 83 ec 08 48 89 {op} 24 48 8b 04 24 8b 00 48 83 c4 08 c3")
+    va = 0x140001020 if win else 0x401020
+    info = bytearray(struct.pack("<IHBBIB", 0, 5, 1, 8, 0, 1))
+    scalar = u32(len(info))
+    info += b"\x02\x04\x07"
+    wide = u32(len(info))
+    info += b"\x02\x08\x04"
+    single = u32(len(info))
+    info += b"\x02\x04\x04"
+    ptr = u32(len(info))
+    info += b"\x03" + scalar
+    info += b"\x04total\0" + scalar + struct.pack("<QI", va, len(body))
+    name = b"_Z5totaldPjf\0"
+    if win:
+        info += name
+    info += b"\x05local1\0" + wide + b"\x01\x61"
+    info += b"\x05order\0" + ptr + (b"\x01\x51" if win else b"\x01\x55")
+    info += b"\x05local2\0" + single + (b"\x01\x63" if win else b"\x01\x62")
+    info += b"\0\0"
+    info[:4] = u32(len(info)-4)
+    if win:
+        return exported_pe(info, abbrev, body, name)
+    data = with_elf({".debug_info": info, ".debug_abbrev": abbrev})
+    data[0x448:0x460] = bytes(24)
+    data[0x220:0x220+len(body)] = body
+    return named_function(data, b"total\0", len(body))
+
+
+def check_spilled_read(exe, root):
+    # Only matching whole-word spills are candidates.  A return-slot
+    # diamond must prove the read occurs solely on the non-null path.
+    path = root/"spilled.dll"
+    entry = "55 48 83 ec 10 48 8d 6c 24 10 "
+    leave = " 48 83 c4 10 5d c3"
+    put = "48 89 4d f8 "
+    load = "48 8b 45 f8 8b 40 24 "
+    test = put+"48 83 7d f8 00 "
+    join = test+"74 0c "+load+"89 45 f4 eb 07 31 c0 89 45 f4 eb 00 8b 45 f4"
+    decl = "1010 u32 value(Page* p)\nPage+36 u32 cost\n"
+
+    def pe(body, signature="", suffix=leave):
+        data, ips = program([b"\xc3", bytes.fromhex(entry+body+suffix)])
+        assert ips == [0x1000, 0x1010]
+        path.write_bytes(data)
+        return text(run(exe, path, ["explain 1010 80"], signature)[0])
+
+    expected = "if (!arg1) return 0\nlocal1 = mem32[arg1 + 36]\nreturn u32(local1)"
+    assert pe(put+load+"83 e0 3f") == expected.split("\n", 1)[1]+" & 63"
+    assert pe(test+"74 09 "+load+"eb 02 31 c0") == expected
+    assert pe(test+"75 04 31 c0 eb 07 "+load) == expected
+    assert pe(join, decl) == "if (!p) return 0\nlocal1 = p->cost\nreturn u32(local1)"
+    assert pe(join) == expected
+    pages = run(exe, path, [command for i in range(3)
+                            for command in (f"explain 1010 1 {i}", "asm @1 1")])
+    for i, (ip, op) in enumerate(((0x1023, "jz"), (0x1029, "mov eax, [rax+0x24]"), (0x1040, "ret"))):
+        part, raw = pages[2*i:2*i+2]
+        assert part["lines"][0]["rva"] == raw["lines"][0]["rva"] == ip
+        assert text(raw).startswith(op) and text(part) == expected.splitlines()[i]
+
+    for bad in (join.replace("74 0c", "75 0c"),                # polarity reversed
+                join.replace("7d f8", "7d f0"),                # unproven guard
+                join.replace("31 c0 89 45", "31 c0 89 55"),    # other value in null arm
+                join.replace("31 c0 89 45", "31 c0 88 45"),    # low byte only
+                join.replace("f4", "f9"),                      # overlapping slots
+                put+"45 85 c0 74 04 48 89 55 f8 "+load,         # two reaching inputs
+                put+"48 8d 45 f8 48 89 02 "+load,               # address escapes
+                put+"88 55 fc "+load, put+"89 11 "+load):       # partial / external write
+        assert "local1 = " not in pe(bad)
+    assert "local1 = " not in pe(join, decl.replace("Page*", "u32"))
+    assert "local1 = " not in pe(join, suffix=leave.replace("c4 10", "c4 08"))
+
+    # A label-only project keeps the mixed DWARF declaration. An explicit
+    # integer prototype replaces it and must check *all* declared names.
+    for win in (False, True):
+        path = root/("mixed.dll" if win else "mixed.so")
+        path.write_bytes(mixed_getter(win))
+        row = run(exe, path, ["explain 1020"], "1020 stocked\n")[0]
+        assert "project stocked" in row["scope"]
+        assert f"DWARF u32 total(f64 local1@xmm0, u32* order, f32 local2@xmm{2 if win else 1})" in row["scope"]
+        assert "[rsp]=order" in text(row) and "local1 =" not in text(row)
+        args = "u64 tag, u32* order" if win else "u32* order"
+        sig = f"u32 stocked({args}, u32 extra)"
+        for name in ("local1", "local2", "count"):
+            decl = sig.replace("extra", name)
+            row = run(exe, path, ["explain 1020"], f"1020 {decl}\n")[0]
+            assert "project "+decl in row["scope"] and "DWARF" not in row["scope"]
+            assert ("local1 = mem32[order]" in text(row)) == (name == "count")

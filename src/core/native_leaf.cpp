@@ -161,8 +161,56 @@ struct LeafFrame {
     std::uint32_t body;
     std::size_t count;
     const FunctionOp *restore=nullptr;
+    const FunctionOp *early_restore=nullptr;
 };
-LeafFrame leaf_frame(const FunctionCode &code,std::uint32_t entry) {
+
+// A second POP RBP; RET requires a complete forward graph. The caller
+// verifies the unique prologue, both adjacent pairs and every visible
+// RBP/RSP use. No body instruction may change the saved word or the
+// stack pointer. Thus each reachable RET restores the same entry RBP
+// and reaches the same entry RSP, never skipping or repeating a POP.
+bool split_exits(const Image &image,const FunctionCode &code,std::uint32_t entry,const LeafFrame &frame) {
+    if (!image.is_elf() || !image.sysv_abi() || (image.bytes[7]!=0 && image.bytes[7]!=3) ||
+        (image.has_entry() && image.pe.entry_rva==entry) || code.inferred || code.fragment || code.windowed ||
+        !code.bound || !code.partial.empty() || !code.switches.empty() || !code.jumps.empty()) return false;
+    const auto home=image.function_home(entry);
+    if (!home || home->first!=entry || home->second!=*code.bound) return false;
+    auto next=std::uint64_t{entry};
+    bool fall=true;
+    for (const auto &[ip,op]:code.ops) {
+        const auto &ins=op.ins;
+        const auto m=ins.mnemonic;
+        if (ip!=next || (!fall && !op.incoming) || op.non_branch_entry || op.no_return ||
+            ins.address_width!=64 || ins.encoding!=ZYDIS_INSTRUCTION_ENCODING_LEGACY ||
+            (ins.attributes & (ZYDIS_ATTRIB_HAS_LOCK | ZYDIS_ATTRIB_HAS_BND | ZYDIS_ATTRIB_HAS_NOTRACK |
+                               ZYDIS_ATTRIB_HAS_SEGMENT | ZYDIS_ATTRIB_HAS_BRANCH_TAKEN |
+                               ZYDIS_ATTRIB_HAS_BRANCH_NOT_TAKEN))) return false;
+        next+=ins.length;
+        if (ip<frame.body || &op==frame.early_restore || &op==frame.restore) {
+            fall=true;
+            continue;
+        }
+        fall=m!=ZYDIS_MNEMONIC_RET && m!=ZYDIS_MNEMONIC_JMP;
+        if (m==ZYDIS_MNEMONIC_RET) {
+            if (op.incoming || ins.length!=1 || ins.operand_count_visible ||
+                ins.meta.branch_type!=ZYDIS_BRANCH_TYPE_NEAR) return false;
+            continue;
+        }
+        if (ins.meta.category==ZYDIS_CATEGORY_COND_BR || m==ZYDIS_MNEMONIC_JMP) {
+            if (!visible_data(ins) || !op.direct || *op.direct<next) return false;
+            const auto target=code.ops.find(*op.direct);
+            if (target==code.ops.end() || op.destination!=&target->second ||
+                (m==ZYDIS_MNEMONIC_JMP && target->second.ins.mnemonic==ZYDIS_MNEMONIC_POP)) return false;
+        } else if (!visible_data(ins) && !((m==ZYDIS_MNEMONIC_SHL || m==ZYDIS_MNEMONIC_SHR ||
+                                            m==ZYDIS_MNEMONIC_SAR) && ins.operand_count_visible==2 &&
+                                           op.ops[1].type==ZYDIS_OPERAND_TYPE_IMMEDIATE)) return false;
+        for (unsigned i=0;i<ins.operand_count_visible;++i)
+            if (op.ops[i].type==ZYDIS_OPERAND_TYPE_MEMORY && m!=ZYDIS_MNEMONIC_LEA) return false;
+    }
+    return next==*code.bound;
+}
+
+LeafFrame leaf_frame(const FunctionCode &code,std::uint32_t entry,const Image *integer_image=nullptr) {
     LeafFrame plain{entry,code.ops.size()};
     if (!plain.count || code.overlap || code.back_edge) return plain;
     auto head=code.ops.begin();
@@ -192,8 +240,15 @@ LeafFrame leaf_frame(const FunctionCode &code,std::uint32_t entry) {
         const auto full=ZydisRegisterGetLargestEnclosing(ZYDIS_MACHINE_MODE_LONG_64,r);
         return full==ZYDIS_REGISTER_RSP || full==ZYDIS_REGISTER_RBP;
     };
+    const FunctionOp *early=nullptr;
     for (auto it=body;it!=pop;++it) {
         const auto &op=it->second;
+        if (integer_image && !early && op.ins.mnemonic==ZYDIS_MNEMONIC_POP && op.ins.length==1 &&
+            reg(op.ops[0],ZYDIS_REGISTER_RBP)) {
+            early=&op;
+            if (++it==pop || it->second.ins.mnemonic!=ZYDIS_MNEMONIC_RET) return plain;
+            continue;
+        }
         if (op.ins.meta.category==ZYDIS_CATEGORY_RET) return plain;
         for (unsigned i=0;i<op.ins.operand_count_visible;++i) {
             const auto &v=op.ops[i];
@@ -201,7 +256,9 @@ LeafFrame leaf_frame(const FunctionCode &code,std::uint32_t entry) {
                 (v.type==ZYDIS_OPERAND_TYPE_MEMORY && (stack(v.mem.base) || stack(v.mem.index)))) return plain;
         }
     }
-    return {body->first,plain.count-3,&pop->second};
+    LeafFrame frame{body->first,plain.count-3-(early!=nullptr),&pop->second,early};
+    if (early && !split_exits(*integer_image,code,entry,frame)) return plain;
+    return frame;
 }
 
 struct State {
@@ -217,6 +274,7 @@ struct State {
     std::array<std::uint32_t,6> backward{};
     unsigned backward_count=0;
     const FunctionOp *restore=nullptr;
+    const FunctionOp *early_restore=nullptr;
     const CallFrame *call=nullptr;
     const Image *image=nullptr;
     const Project *sysv_inputs=nullptr;
@@ -1264,6 +1322,142 @@ struct ScalarSlots {
         return true;
     }
 
+    // The only non-private operation is one scalar read through the
+    // unmodified, full-width input. In particular no frame address can
+    // escape, and no store or call can clobber the pointee. An optional
+    // null arm never performs the read, even speculatively in the output.
+    std::optional<std::string> spilled_read(const FunctionCode &code,unsigned width,
+                                            std::vector<NativeLine> &fields) const {
+        // Only explicit projects expose the complete set of parameter names.
+        // The automatic GPR map may omit e.g. a float named local1.
+        if (code.automatic_types || !source_names.empty() || frame.body->second.incoming) return {};
+        const auto two=[](const FunctionOp &op,ZydisMnemonic m) {
+            return op.ins.mnemonic==m && op.ins.operand_count_visible==2;
+        };
+        const auto reg=[](const auto &v,ZydisRegister r) {
+            return v.type==ZYDIS_OPERAND_TYPE_REGISTER && v.reg.value==r;
+        };
+        const auto zero=[](const auto &v) {
+            return v.type==ZYDIS_OPERAND_TYPE_IMMEDIATE && !v.imm.value.u;
+        };
+        const auto local=[&](const auto &v) -> std::optional<std::int64_t> {
+            auto at=frame.offset(v);
+            if (!at || *at<frame.bottom || *at+v.size/8>frame.top) return {};
+            return at;
+        };
+        auto start=frame.body,end=frame.restore;
+        const auto &store=start->second;
+        if (!two(store,ZYDIS_MNEMONIC_MOV) || store.ops[0].size!=64 ||
+            store.ops[1].type!=ZYDIS_OPERAND_TYPE_REGISTER || store.ops[1].size!=64) return {};
+        const auto arg=read_reg(state,store.ops[1].reg.value);
+        const auto input=local(store.ops[0]);
+        if (!arg || !input || ++start==end || start->second.incoming) return {};
+        // No prefixes beyond an ordinary optional REX in the body.
+        for (auto it=frame.body;it!=end;++it) {
+            const auto &ins=it->second.ins;
+            if (ins.raw.prefix_count!=((ins.attributes&ZYDIS_ATTRIB_HAS_REX) ? 1u : 0u)) return {};
+        }
+        const auto copy=[&](const auto &v) {
+            return same_frame_slot(store.ops[0],v,64);
+        };
+
+        std::optional<std::uint32_t> guard;
+        std::optional<std::int64_t> result;
+        unsigned bits=0;
+        const auto saved=[&](const auto &v) {
+            return result && v.size==bits && frame.offset(v)==result && v.mem.base==store.ops[0].mem.base;
+        };
+        if (two(start->second,ZYDIS_MNEMONIC_CMP)) {
+            if (!copy(start->second.ops[0]) || !zero(start->second.ops[1]) || ++start==end) return {};
+            const auto &jump=start->second;
+            const bool on_null=jump.ins.mnemonic==ZYDIS_MNEMONIC_JZ;
+            if ((!on_null && jump.ins.mnemonic!=ZYDIS_MNEMONIC_JNZ) || !jump.direct ||
+                jump.incoming || *jump.direct<=start->first || *jump.direct>=end->first) return {};
+            guard=start->first;
+            auto taken=code.ops.find(*jump.direct);
+            if (taken==code.ops.end() || taken->second.incoming!=1 || ++start==taken) return {};
+            const auto split=std::prev(taken);
+            const auto direct=[](const FunctionOp &op) {
+                return op.ins.mnemonic==ZYDIS_MNEMONIC_JMP && op.direct && !op.incoming &&
+                       op.ins.meta.branch_type!=ZYDIS_BRANCH_TYPE_FAR;
+            };
+            if (split==start || !direct(split->second)) return {};
+            const auto join=code.ops.find(*split->second.direct);
+            if (join==code.ops.end() || join->first<=taken->first || join->first>end->first) return {};
+            // Either both arms supply RAX/EAX directly, or both write one
+            // separate, exact-width result slot reloaded at the join.
+            if (join!=end) {
+                const auto &reload=join->second;
+                if (std::next(join)!=end || !two(reload,ZYDIS_MNEMONIC_MOV) ||
+                    !(result=local(reload.ops[1]))) return {};
+                bits=reload.ops[1].size;
+                if ((bits!=32 && bits!=64) || !reg(reload.ops[0],bits==32 ? ZYDIS_REGISTER_EAX : ZYDIS_REGISTER_RAX) ||
+                    !saved(reload.ops[1]) || (*result<*input+8 && *input<*result+bits/8)) return {};
+            }
+            auto second_end=join;
+            if (direct(std::prev(join)->second)) {
+                --second_end;
+                if (*second_end->second.direct!=join->first || join->second.incoming!=2) return {};
+            } else if (join->second.incoming!=1) return {};
+            auto nil=on_null ? taken : start;
+            const auto stop=on_null ? second_end : split;
+            if (nil==stop) return {};
+            const auto &clear=nil->second;
+            if (two(clear,ZYDIS_MNEMONIC_MOV) && saved(clear.ops[0]) && zero(clear.ops[1])) {
+                if (++nil!=stop) return {};
+            } else {
+                // A write of zero to EAX also proves the entire RAX.
+                if (!reg(clear.ops[0],ZYDIS_REGISTER_EAX)) return {};
+                if (!(two(clear,ZYDIS_MNEMONIC_XOR) && reg(clear.ops[1],ZYDIS_REGISTER_EAX)) &&
+                    !(two(clear,ZYDIS_MNEMONIC_MOV) && zero(clear.ops[1]))) return {};
+                ++nil;
+                if (result) {
+                    if (nil==stop || !two(nil->second,ZYDIS_MNEMONIC_MOV) || !saved(nil->second.ops[0]) ||
+                        !reg(nil->second.ops[1],bits==32 ? ZYDIS_REGISTER_EAX : ZYDIS_REGISTER_RAX)) return {};
+                    ++nil;
+                }
+                if (nil!=stop) return {};
+            }
+            if (!on_null) start=taken;
+            end=on_null ? split : second_end;
+        }
+
+        if (start==end || !two(start->second,ZYDIS_MNEMONIC_MOV) ||
+            !copy(start->second.ops[1]) || !reg(start->second.ops[0],ZYDIS_REGISTER_RAX) ||
+            ++start==end || start->second.incoming) return {};
+        const auto read_ip=start->first;
+        const auto &read=start->second;
+        if (!two(read,ZYDIS_MNEMONIC_MOV)) return {};
+        const auto &v=read.ops[1];
+        if (v.type!=ZYDIS_OPERAND_TYPE_MEMORY || v.mem.type!=ZYDIS_MEMOP_TYPE_MEM ||
+            v.mem.segment!=ZYDIS_REGISTER_DS || v.mem.base!=ZYDIS_REGISTER_RAX ||
+            v.mem.index!=ZYDIS_REGISTER_NONE || v.mem.disp.value<0 || (v.size!=32 && v.size!=64) ||
+            (bits && bits!=v.size) || (width && width!=v.size)) return {};
+        bits=v.size;
+        const auto accumulator=bits==32 ? ZYDIS_REGISTER_EAX : ZYDIS_REGISTER_RAX;
+        if (!reg(read.ops[0],accumulator)) return {};
+        std::string answer=cast(bits,"local1");
+        if (++start!=end && two(start->second,ZYDIS_MNEMONIC_AND)) {
+            const auto &mask=start->second;
+            if (mask.incoming || !reg(mask.ops[0],accumulator) ||
+                mask.ops[1].type!=ZYDIS_OPERAND_TYPE_IMMEDIATE) return {};
+            answer+=" & "+number(mask.ops[1].imm.value.u&width_mask(bits));
+            ++start;
+        }
+        if (result) {
+            if (start==end || start->second.incoming || !two(start->second,ZYDIS_MNEMONIC_MOV) ||
+                !saved(start->second.ops[0]) || !reg(start->second.ops[1],accumulator)) return {};
+            ++start;
+        }
+        if (start!=end) return {};
+        auto addr=arg->text;
+        if (v.mem.disp.value) addr+=" + "+std::to_string(v.mem.disp.value);
+        if (guard) fields.push_back({*guard,"if (!"+arg->text+") return 0"});
+        fields.push_back({read_ip,"local1 = mem"+std::to_string(bits)+"["+addr+"]"});
+        fields.push_back({code.ops.rbegin()->first,"return "+answer});
+        return answer;
+    }
+
     std::optional<std::string> run(const Image &image,const FunctionCode &code,unsigned width,std::vector<NativeLine> &fields) {
         if (types) {
             const auto &locals=types->local_variables();
@@ -1281,6 +1475,7 @@ struct ScalarSlots {
                 }
             }
         }
+        if (auto answer=spilled_read(code,width,fields)) return answer;
         const auto reg=width==8 ? ZYDIS_REGISTER_AL : width==16 ? ZYDIS_REGISTER_AX :
                        width==32 ? ZYDIS_REGISTER_EAX : ZYDIS_REGISTER_RAX;
         bool merged=false, joined_exit=false;
@@ -1472,7 +1667,7 @@ std::optional<std::string> evaluate(const FunctionCode &code, std::uint32_t ip, 
         const auto &ins = op.ins;
         const auto m = ins.mnemonic;
         const auto next = ip + ins.length;
-        if (&op==s.restore) {
+        if (&op==s.restore || &op==s.early_restore) {
             ip=next;
             continue;
         }
@@ -2065,9 +2260,10 @@ std::optional<std::string> leaf_return(const FunctionCode &code, std::uint32_t e
         }
     }
     unsigned fuel = 128;
-    const auto frame=leaf_frame(code,entry);
+    const auto frame=leaf_frame(code,entry,image);
     State state(sysv);
     state.restore=frame.restore;
+    state.early_restore=frame.early_restore;
     state.image=image;
     // Limit stack parameter names to complete, unframed integer leaves.
     // The evaluator rejects calls, stores and writes to RSP. Its use
@@ -2081,11 +2277,73 @@ std::optional<std::string> leaf_return(const FunctionCode &code, std::uint32_t e
     return evaluate(code,frame.body,std::move(state),fuel,0,&fields);
 }
 
+namespace {
+// [MOV reg,[p];] BSWAP reg; MOV [p],reg; RET.  Keep the physical
+// destination visible: it may be EAX/RAX, but it need not be a return
+// value. A byte permutation proves neither an integer nor a float type.
+std::vector<NativeLine> swapped_store(const FunctionCode &code,std::uint32_t entry,bool sysv) {
+    if (code.ops.size()<3 || code.ops.size()>5 || code.inferred || code.fragment || code.windowed ||
+        code.overlap || !code.bound || code.back_edge || !code.jumps.empty() || !code.switches.empty()) return {};
+    const auto ret=std::prev(code.ops.end()),store=std::prev(ret),swap=std::prev(store);
+    const auto &op=swap->second;
+    if (op.ins.mnemonic!=ZYDIS_MNEMONIC_BSWAP || op.ins.operand_count_visible!=1 ||
+        ret->second.ins.length!=1 || ret->second.ins.meta.branch_type!=ZYDIS_BRANCH_TYPE_NEAR) return {};
+    auto first=code.ops.begin();
+    if (first->second.ins.mnemonic==ZYDIS_MNEMONIC_ENDBR64 && first->second.ins.length==4) ++first;
+    const bool load=first!=swap;
+    if (load && std::next(first)!=swap) return {};
+    std::uint64_t next=entry;
+    for (const auto &[ip,row]:code.ops) {
+        const auto &ins=row.ins;
+        if (ip!=next || row.incoming || row.non_branch_entry || row.no_return || row.names ||
+            ins.address_width!=64 || ins.encoding!=ZYDIS_INSTRUCTION_ENCODING_LEGACY) return {};
+        next+=ins.length;
+        // Apart from the entry marker allow at most one REX prefix.
+        if (ip>=first->first && ins.raw.prefix_count &&
+            (ins.raw.prefix_count!=1 || (ins.raw.prefixes[0].value&0xf0)!=0x40)) return {};
+    }
+    if (next!=*code.bound) return {};
+    const auto &word=op.ops[0];
+    if (word.type!=ZYDIS_OPERAND_TYPE_REGISTER || word.actions!=ZYDIS_OPERAND_ACTION_READWRITE ||
+        (word.size!=32 && word.size!=64)) return {};
+    const auto io=[&](const FunctionOp &mov,unsigned memory) {
+        if (mov.ins.mnemonic!=ZYDIS_MNEMONIC_MOV || mov.ins.operand_count_visible!=2) return false;
+        const auto &v=mov.ops[memory],&r=mov.ops[1-memory];
+        return v.type==ZYDIS_OPERAND_TYPE_MEMORY && v.mem.type==ZYDIS_MEMOP_TYPE_MEM &&
+               v.mem.segment==ZYDIS_REGISTER_DS && !v.mem.disp.has_displacement &&
+               v.mem.index==ZYDIS_REGISTER_NONE && v.size==word.size &&
+               v.actions==(memory ? ZYDIS_OPERAND_ACTION_READ : ZYDIS_OPERAND_ACTION_WRITE) &&
+               r.type==ZYDIS_OPERAND_TYPE_REGISTER && r.reg.value==word.reg.value;
+    };
+    if (!io(store->second,0)) return {};
+    const auto base=store->second.ops[0].mem.base;
+    if (load && (!io(first->second,1) || first->second.ops[1].mem.base!=base)) return {};
+    State s(sysv);
+    const auto pointer=slot(base),value=slot(word.reg.value);
+    if (!pointer || !value || pointer==value || !s.writable(*value) ||
+        s.regs[*pointer].text.empty() || (!load && s.regs[*value].text.empty())) return {};
+    // This path has no declaration width or name proof. Project::name_values
+    // could otherwise replace the old address with the name of a register
+    // just overwritten here (e.g. an input called "eax").
+    const std::string reg=ZydisRegisterGetString(word.reg.value);
+    const auto bits=std::to_string(word.size);
+    const auto mem="mem"+bits+"[entry."+ZydisRegisterGetString(base)+"]";
+    const auto input=load ? reg : "entry."+reg;
+    std::vector<NativeLine> rows;
+    if (load) rows.push_back({first->first,reg+" = "+mem});
+    rows.push_back({swap->first,reg+" = bswap"+bits+"("+input+")"});
+    rows.push_back({store->first,mem+" = "+reg});
+    rows.push_back({ret->first,"ret"});
+    return rows;
+}
+} // namespace
+
 // Straight-line writes through argument registers. A single pointer load
 // may be folded into its only use. Each independent write keeps its own RVA.
 std::vector<NativeLine> field_stores(const FunctionCode &code,std::uint32_t entry,bool sysv) {
     if (!code.partial.empty() || code.has_targets || code.ops.size()<2 || code.ops.size()>14 ||
         code.ops.rbegin()->second.ins.mnemonic!=ZYDIS_MNEMONIC_RET) return {};
+    if (auto rows=swapped_store(code,entry,sysv); !rows.empty()) return rows;
     const auto frame=leaf_frame(code,entry);
     if (frame.count>10) return {};
     State s(sysv);
