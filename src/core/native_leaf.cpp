@@ -278,6 +278,7 @@ struct State {
     const CallFrame *call=nullptr;
     const Image *image=nullptr;
     const Project *sysv_inputs=nullptr;
+    const Project *explicit_inputs=nullptr;
     std::uint32_t entry=0;
     unsigned narrow_result=0;
     explicit State(bool sysv_abi) : sysv(sysv_abi) {
@@ -734,12 +735,34 @@ std::optional<Value> read_value(State &s,const FunctionOp &op,unsigned index,uns
 // from its parent keep their identities until that parent is emitted.
 bool bind_prefix(const State &s,std::size_t first,std::size_t count,std::vector<NativeLine> &rows) {
     if (first==count) return true;
+    // Project::name_values will rewrite argN after the reads are bound.
+    // Explicit signatures have a contiguous list of named integer/pointer
+    // inputs; an automatic GPR map can omit names from other ABI classes.
+    std::vector<std::string_view> reserved;
+    if (s.explicit_inputs) {
+        for (unsigned i=0;;++i) {
+            const auto name=s.explicit_inputs->parameter(s.entry,i).name;
+            if (name.empty()) break;
+            if (name.starts_with('v')) reserved.push_back(name);
+        }
+    }
+    // Use the absolute read ordinal: a guarded body can be materialized
+    // before the prefix that dominates it.
+    const auto local=[&](std::size_t index) {
+        if (reserved.empty()) return "v"+std::to_string(index+1);
+        for (unsigned n=1;;++n) {
+            auto name="v"+std::to_string(n);
+            if (std::find(reserved.begin(),reserved.end(),name)!=reserved.end()) continue;
+            if (!index) return name;
+            --index;
+        }
+    };
     rows.insert(rows.begin(),count-first,NativeLine{});
     for (auto i=first;i<count;++i)
-        rows[i-first]={s.reads[i].rva,"v"+std::to_string(i+1)+" = "+s.reads[i].text};
+        rows[i-first]={s.reads[i].rva,local(i)+" = "+s.reads[i].text};
     for (auto i=first;i<count;++i) {
         const auto key=read_marker(i);
-        const auto name="v"+std::to_string(i+1);
+        const auto name=local(i);
         bool used=false;
         for (auto j=i-first+1;j<rows.size();++j) {
             auto &text=rows[j].text;
@@ -2271,8 +2294,10 @@ std::optional<std::string> leaf_return(const FunctionCode &code, std::uint32_t e
     if (sysv && image && declared_width && !frame.restore && !code.fragment &&
         !code.overlap && !code.has_targets && !code.ops.empty() && code.ops.begin()->first==entry) {
         state.sysv_inputs=code.automatic_types ? code.automatic_types.get() : image->project.get();
-        state.entry=entry;
     }
+    state.entry=entry;
+    if (!code.automatic_types && image && image->project && image->project->typed(entry))
+        state.explicit_inputs=image->project.get();
     if (declared_width<64) state.narrow_result=declared_width;
     return evaluate(code,frame.body,std::move(state),fuel,0,&fields);
 }

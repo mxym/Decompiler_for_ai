@@ -369,7 +369,40 @@ def named_charge(version=5, issue="", intervals=None):
     return indexed_frame(data, len(code), rules)
 
 
+def check_read_names(exe, root):
+    path = root/"read_names.dll"
+    # The first load uses the second pointer. It must not shadow the
+    # address used by the comparison, even with a declared v1, v2 pair.
+    for bits, rex in ((32, ""), (64, "48 ")):
+        code = rex+"8b 02 "+rex+"39 01 0f 94 c0 0f b6 c0 c3"
+        path.write_bytes(program([bytes.fromhex(code)])[0])
+        decl = "1000 i32 equal(void* v1, void* v2)\n"
+        brief, full, first, second, asm = run(exe, path, [
+            "explain 1000", "decompile 1000", "explain 1000 1", "next", "asm @1 1"], decl)
+        expect = [f"v3 = mem{bits}[v2]", f"return (mem{bits}[v1] == v3)"]
+        assert text(brief).splitlines() == expect
+        assert text(full).splitlines() == [s+";" for s in expect]
+        assert [text(first), text(second)] == expect
+        ip = 0x1002 if bits == 32 else 0x1003
+        assert second["lines"][0]["rva"] == asm["lines"][0]["rva"] == ip
+        assert text(asm).startswith("cmp ") and "[rcx]" in text(asm)
+
+    # The second load is bound inside the nonempty arm. It has two
+    # consumers. Both accesses must still resolve to fields of that pointer.
+    code = "44 8b 41 08 31 c0 41 39 d0 76 0a 4c 8b 09 41 8b 41 04 41 03 01 c3"
+    path.write_bytes(program([bytes.fromhex(code)])[0])
+    fields = "Map+0 Cell* cells\nMap+8 u32 length\nCell+0 u32 low\nCell+4 u32 high\n"
+    for base, pos, size, ptr in (("v1", "v2", "v3", "v4"), ("v1", "v3", "v2", "v4"),
+                                 ("v3", "v2", "v1", "v4"), ("v01", "v0", "v1", "v2")):
+        project = fields+f"1000 u32 test(Map* {base}, u32 {pos})\n"
+        result = run(exe, path, ["explain 1000"], project)[0]
+        assert text(result).splitlines() == [
+            f"{size} = {base}->length", f"if ({size} <= {pos}) return 0",
+            f"{ptr} = {base}->cells", f"return u32({ptr}->high + {ptr}->low)"]
+
+
 def check_named(exe, root):
+    check_read_names(exe, root)
     path = root/"charge.so"
     expected = ["fee = u32(units * 3)", "return u32(fee + units)"]
     for version, spans in ((4, None), (5, None), (5, [(7, 13)])):
