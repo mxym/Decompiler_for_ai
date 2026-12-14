@@ -15,6 +15,35 @@ def views(exe, path, bodies):
     return [text(reply) for reply in replies]
 
 
+def check_paired_tests(exe, root):
+    path = root/"order-pairs.dll"
+    prefix = "31 c0 45 31 c0 39 d1 "
+
+    def pair(lhs, rhs, operation="44 29 c0", between=""):
+        return bytes.fromhex(prefix+f"0f {lhs} c0 {between} 41 0f {rhs} c0 {operation} c3")
+
+    cases = [
+        pair("9f", "9c"), pair("9e", "9d"), pair("97", "92"), pair("97", "96"),
+        pair("9c", "94", "44 09 c0"), pair("9f", "9c", "44 31 c0"),
+        pair("93", "95", "44 21 c0"), bytes.fromhex("31 c0 39 d1 0f 97 c0 83 d8 00 c3"),
+        pair("9f", "92"), pair("9f", "9c", between="39 d1"),
+        pair("9f", "9c", between="83 fa 02"), pair("9f", "9c")[4:],
+    ]
+    data, ips = program(cases)
+    path.write_bytes(data)
+    rows = [text(row) for row in run(exe, path, [f"decompile {ip:x} 30" for ip in ips])]
+    assert "u32(i32(arg1) <=> i32(arg2))" in rows[0], rows[0]
+    assert "u32(i32(arg2) <=> i32(arg1))" in rows[1], rows[1]
+    assert all("return u32(u32(arg1) <=> u32(arg2));" in rows[i] for i in (2, 7)), rows
+    assert "u32(arg1) > u32(arg2) ? 1 : -1" in rows[3], rows[3]
+    assert "i32(arg1) <= i32(arg2)" in rows[4] and " || " not in rows[4], rows[4]
+    assert "u32(arg1) != u32(arg2)" in rows[5] and " ^ " not in rows[5], rows[5]
+    assert "u32(arg1) > u32(arg2)" in rows[6] and " && " not in rows[6], rows[6]
+    # Mixed signedness, a fresh CMP (even with identical text), or
+    # unknown bits above SETcc's low byte invalidate the transformation.
+    assert all("<=>" not in row for row in rows[8:]), rows
+
+
 def check_loop_steps(exe, root):
     # Conditional transfers can re-enter the comparison without taking
     # the increment. Such updates cannot become part of the latch.
@@ -453,7 +482,7 @@ def check_views(exe, root):
 if __name__ == "__main__":
     exe = Path(sys.argv[1]).resolve()
     with tempfile.TemporaryDirectory() as folder:
-        for check in (check_choices, check_sparse, check_loop_steps, check_float, check_order,
+        for check in (check_choices, check_sparse, check_loop_steps, check_float, check_order, check_paired_tests,
                       check_results, check_latches, check_observers, check_selections,
                       check_scales, check_masks, check_lanes, check_views):
             check(exe, Path(folder))

@@ -176,6 +176,128 @@ def check_flow(exe, path):
     assert "push rbp" in text(rows[5]) and "imul" in text(rows[5]) and text(rows[6]) == d
 
 
+def check_indexed(exe, path):
+    # Unoptimized array reduction, index and accumulator in stack slots.
+    code = (start+"89 55 18 48 89 4d 10 c7 45 fc 00 00 00 00 c7 45 f8 00 00 00 00 eb 1b "
+            "8b 45 f8 48 8d 14 85 00 00 00 00 48 8b 45 10 48 01 d0 8b 00 01 45 fc 83 45 f8 01 "
+            "8b 45 f8 3b 45 18 72 dd 8b 45 fc"+finish)
+    ip, = install(path, [bytes.fromhex(code)])
+    brief, full, first, top, back, again = query(exe, path, [
+        f"explain {ip:x} 32", f"decompile {ip:x} 32", f"explain {ip:x} 1", "next", "asm @1 1",
+        f"explain {ip:x} 32"])
+    assert text(brief).splitlines() == ["u32 v1=0", "for (u32 v2=0; v2<u32(arg2); v2++) {",
+        " v1+=mem32[arg1 + u64(v2) * 4]", "}", "return v1"], brief
+    assert "while (u32(v2) < u32(arg2))" in text(full) and "v2++" in text(full), full
+    assert text(brief) == text(again) and text(first)+"\n"+text(top) == "\n".join(text(brief).splitlines()[:2])
+    assert text(back).startswith("jb ") and back["lines"][0]["rva"] == top["lines"][0]["rva"], back
+    for bad in bodies(exe, path, [code.replace("72 dd", "76 dd"), code.replace("72 dd", "7c dd"),
+            code.replace("83 45 f8 01", "83 45 f8 02"), code.replace("8b 45 fc", "8b 45 f8")]):
+        assert "for (" not in bad and "repeat " not in bad, bad
+
+
+def check_wide_indices(exe, path):
+    # A 64-bit subscript, but only the low half is compared with n.
+    wide = ("48 85 c9 74 19 85 d2 74 15 31 c0 45 31 c0 44 03 04 81 "
+            "48 83 c0 01 39 c2 77 f4 44 89 c0 c3 45 31 c0 44 89 c0 c3")
+    normal, flipped = bodies(exe, path, [wide, wide.replace("39 c2 77", "39 d0 72")])
+    assert normal == flipped and "for (u64 v1=0; v1<u32(arg2); v1++)" in normal, normal
+    assert "if (arg1==0) return 0" in normal and "v2+=mem32[arg1 + v1 * 4]" in normal, normal
+    for row in bodies(exe, path, [wide.replace("77 f4", op+" f4") for op in ("73", "7f", "72")] +
+                     [wide.replace("c0 01", "c0 02"), wide.replace("39 c2", "39 c1")]):
+        assert "for (" not in row and "repeat " not in row, row
+
+    # The element is checked first. Testing the limit after the increment
+    # is equivalent only with an empty path and the right exhausted result.
+    scan = ("89 d0 85 d2 74 1c 41 89 d0 45 31 c9 eb 09 49 83 c1 01 4d 39 c1 74 0c "
+            "42 8b 14 89 85 d2 74 ef 44 89 c8 c3 c3")
+    nonzero, zero = bodies(exe, path, [scan, scan.replace("74 ef", "75 ef")])
+    assert nonzero.splitlines() == ["for (u64 v1=0; v1<u32(arg2); v1++) {",
+        " if (mem32[arg1+v1*4]!=0) return u32(v1)", "}", "return u32(arg2)"], nonzero
+    assert zero == nonzero.replace("!=0", "==0"), zero
+    ip, = install(path, [bytes.fromhex(scan)])
+    full, = query(exe, path, [f"decompile {ip:x} 48"])
+    assert "while (mem32[" in text(full) and text(full).count("mem32[") == 1, full
+    # A fresh read at exactly the same address after the scan still runs.
+    reload = scan.replace("74 1c", "74 1d").replace("74 0c", "74 0d").replace("44 89 c8", "42 8b 04 89")
+    body, = bodies(exe, path, [reload])
+    assert "while (mem32[" in body and body.count("mem32[") == 2, body
+    for row in bodies(exe, path, [scan.replace("74 1c", "75 1c"), scan.replace("74 0c", "75 0c"),
+                                  scan.replace("c1 01", "c1 02"), scan.replace("41 89 d0", "41 89 c8"),
+                                  scan.replace("c3 c3", "c3 31 c0 c3")]):
+        assert "for (" not in row, row
+
+
+def check_unrolled(exe, path):
+    # First element, optional second element, then consecutive pairs.
+    # Compare polarity, access order, odd/even test and both short exits.
+    pairs = ("48 85 c9 74 6b 85 d2 74 67 8b 01 83 fa 01 74 58 44 8d 42 fe 48 8d 51 04 "
+             "4e 8d 44 81 08 4d 89 c1 49 29 d1 41 83 e1 04 74 27 8b 12 39 d0 0f 47 c2 "
+             "48 8d 51 08 4c 39 c2 74 2f "+"90 "*23+
+             "8b 0a 39 c8 0f 47 c1 8b 4a 04 39 c8 0f 47 c1 48 83 c2 08 4c 39 c2 75 e8 "
+             "c3 0f 1f 80 00 00 00 00 31 c0 c3")
+    for op, expr in (("47", "min(v1, mem32[arg1+i*4])"), ("42", "max(v1, mem32[arg1+i*4])"),
+                     ("4c", "max(i32(v1), i32(mem32[arg1+i*4]))")):
+        ip, = install(path, [bytes.fromhex(pairs.replace("0f 47", "0f "+op))])
+        full, brief, body, back, again = query(exe, path, [f"decompile {ip:x} 80",
+            f"explain {ip:x} 80", f"explain {ip:x} 1 3", "asm @1 1", f"decompile {ip:x} 80"])
+        assert text(full) == text(again) and text(full).count("mem32[") == 4, full
+        assert text(brief).count("mem32[") == 2 and "for (u64 i=1; i<u32(arg2); i++)" in text(brief), brief
+        assert expr in text(body) and back["lines"][0]["rva"] == ip+0x50, (body, back)
+    changes = [("85 d2", "85 c9"), ("74 58", "75 58"), ("e1 04", "e1 08"),
+               ("74 27", "75 27"), ("74 2f", "75 2f"), ("4a 04", "4a 08"),
+               ("0f 47 c1", "0f 42 c1"), ("c2 08", "c2 04"), ("75 e8", "74 e8")]
+    for row in bodies(exe, path, [pairs.replace(a,b,1) for a,b in changes]):
+        assert "for (u64 i=1" not in row, row
+
+
+def check_multiple_latches(exe, path):
+    # The odd and even arms advance the same index, then use opposite
+    # fallthroughs for the same test. The two raw branches must survive.
+    split = ("31 c0 81 f9 e8 03 00 00 77 29 85 c9 74 26 31 d2 b8 02 00 00 00 eb 09 "
+             "01 d0 83 c2 01 39 d1 74 13 f6 c2 01 75 f2 "
+             "44 8d 04 52 83 c2 01 44 01 c0 39 d1 75 ed c3 b8 02 00 00 00 c3")
+    ip, = install(path, [bytes.fromhex(split)])
+    view, raw, full, again = query(exe, path, [f"explain {ip:x} 48", f"function-asm {ip:x} 64",
+        f"decompile {ip:x} 48", f"explain {ip:x} 48"])
+    body = text(view)
+    assert text(again) == body and "repeat u32(arg1)" in body and "return 0" in body, view
+    assert "v1 + v2" in body and "v2 * 3" in body and " & 1" in body, view
+    assert text(raw).count("cmp ecx, edx") == 2 and text(full).count("} while ") == 1, (raw, full)
+    for changed in bodies(exe, path, [split.replace("39 d1", "39 c1", 1),
+            split.replace("74 13", "75 13"), split.replace("83 c2 01", "83 c2 02", 1)]):
+        assert "repeat " not in changed, changed
+    # Two distinct continues in a top-tested loop. One arm contributes
+    # nothing to the result, so its merge must retain the old sum.
+    simple, = bodies(exe, path, ["31 c0 31 d2 39 ca 73 0c 83 c2 01 f6 c2 01 74 f4 01 d0 eb f0 c3"])
+    assert "while " in simple and " ? " in simple and " & 1" in simple and "return v1" in simple, simple
+
+
+def check_reductions(exe, path):
+    # The first element seeds the accumulator. The remaining count is
+    # only valid behind BOTH the n==0 and n==1 bypasses.
+    minimum = ("85 d2 74 25 8b 01 83 fa 01 74 1d 44 8d 42 fe 48 8d 51 04 4e 8d 44 81 08 "
+               "8b 0a 39 c8 0f 47 c1 48 83 c2 04 4c 39 c2 75 f0 c3 31 c0 c3")
+    rows = bodies(exe, path, [minimum, minimum.replace("0f 47", "0f 42"),
+        minimum.replace("0f 47", "0f 4f"), minimum.replace("0f 47", "0f 4c")])
+    for row, name in zip(rows, ("min", "max", "min", "max")):
+        assert "repeat (u32(arg2)-1)" in row and name+"(" in row, row
+        assert row.count("mem32[") == 2 and row.index("return 0") < row.index("mem32["), row
+    assert all("i32(" in row for row in rows[2:]), rows
+    for row in bodies(exe, path, [minimum.replace("85 d2", "85 c9"),
+            minimum.replace("42 fe", "42 fd"), minimum.replace("51 04", "51 08"),
+            minimum.replace("81 08", "81 04")]):
+        assert "repeat " not in row, row
+
+    # EAX starts at zero but the induction and returned index are 64-bit.
+    # The in-loop exit sees the old index, the exhausted path returns n.
+    search = "31 c0 48 39 d0 73 0b 83 3c 81 00 74 08 48 ff c0 eb f0 48 89 d0 c3"
+    found, changed = bodies(exe, path, [search, search.replace("74 08", "75 08")])
+    for row in (found, changed):
+        assert "while " in row and row.endswith("return arg2") and "mem32[" in row, row
+        assert row.index("return v1") < row.index("u64(v1 + 1)"), row
+    assert " == 0" in found and " != 0" in changed, (found, changed)
+
+
 # Multiple returns with unreachable alignment, a shared early exit, and
 # ordered effects on the other path. Only static queries inspect these bytes.
 marked = ("c7 02 00 00 00 00 48 89 c8 80 39 05 75 06 80 79 01 06 74 04 c3 0f 1f 00 "
@@ -208,6 +330,74 @@ def check_multiple_exits(exe, path):
     step, read = bodies(exe, path, [dependent, array])
     assert step.index("v3+=v2") < step.index("v2+=arg2") and step.endswith("return v3"), step
     assert read.count("mem32") == 1 and read.index("v1+=mem32[v2]") < read.index("v2+=4"), read
+    assert "repeat u32(arg1) {" in step and "v1" not in step, step
+    assert "repeat u32(arg2) {" in read and "while" not in read, read
+    # Null and length checks share one return and one displayed line.
+    # The repeat covers zero length only. Keep the rest in source order.
+    guarded_sum = "48 85 c9 74 20 "+array
+    guarded_limit = "83 fa 40 77 25 "+guarded_sum
+    ips = install(path, [bytes.fromhex(c) for c in (guarded_sum, guarded_limit)])
+    for ip in ips:
+        brief, full, first, original = query(exe, path, [
+            f"explain {ip:x} 64", f"decompile {ip:x} 64", f"explain {ip:x} 1", "asm @1 1"])
+        assert text(brief).endswith("\n"+read) and "arg1==0" in text(first), brief
+        assert "arg1==0 || u32(arg2)==0" in text(full), full
+        assert first["lines"][0]["rva"] == original["lines"][0]["rva"] == ip+3
+        if ip == ips[1]:
+            assert "64 || arg1==0" in text(first) and "arg2" in text(first), first
+    # GCC can also compute one past the last item as base + (n-1)*4 + 4.
+    past = array.replace("89 d2 31 c0 48 8d 14 91 0f 1f 40 00", "8d 52 ff 31 c0 48 8d 54 91 04 66 90")
+    for variant in bodies(exe, path, [past, array.replace("48 39 d1", "48 39 ca")]):
+        assert variant == read, variant
+    # Sharing the final RET does not change a reduction. A live index
+    # remains in the body even when it also controls the iteration count.
+    common = "31 c0 85 d2 74 15 89 d2 48 8d 14 91 0f 1f 40 00 03 01 48 83 c1 04 48 39 d1 75 f5 c3"
+    ops = {"03": "+=", "2b": "-=", "33": "^=", "0b": "|=", "23": "&="}
+    reductions = bodies(exe, path, [common.replace("03 01", op+" 01") for op in ops])
+    for variant, op in zip(reductions, ops.values()):
+        assert variant == read.replace("+=mem", op+"mem"), variant
+    count = ("31 c0 85 d2 74 20 89 d2 48 8d 14 91 0f 1f 40 00 "
+             "45 31 c0 83 39 05 41 0f 94 c0 44 01 c0 48 83 c1 04 48 39 d1 75 ea c3")
+    hits, misses, partial = bodies(exe, path, [
+        count, count.replace("94 c0", "95 c0"), count.replace("45 31 c0", "45 30 c0")])
+    assert "repeat u32(arg2)" in hits and " == 5" in hits and hits.count("mem32[") == 1, hits
+    assert misses == hits.replace(" == ", " != "), misses
+    assert "repeat " not in partial, partial  # upper 24 bits remain unknown
+    carry = ("31 c0 85 d2 74 19 89 d2 48 8d 14 91 0f 1f 40 00 "
+             "83 39 01 83 d0 00 48 83 c1 04 48 39 d1 75 f1 c3")
+    forms = [("d0 00", "+=", " == "), ("d8 ff", "+=", " != "),
+             ("d8 00", "-=", " == "), ("d0 ff", "-=", " != ")]
+    variants = [carry.replace("d0 00", op) for op, _, _ in forms]
+    for row, (_, update, relation) in zip(bodies(exe, path, variants), forms):
+        assert "repeat u32(arg2)" in row and f"v1{update}(mem32[v2]{relation}0)" in row, row
+    for row in bodies(exe, path, [carry.replace("83 39 01", "83 01 01"),
+                                  carry.replace("d0 00", "d0 01")]):
+        assert "repeat " not in row, row
+    index, = bodies(exe, path, ["31 c0 85 d2 74 0a 31 c9 01 c8 ff c1 39 d1 75 f8 c3"])
+    assert "repeat u32(arg2)" in index and "v1+=v2\n v2++" in index, index
+    # A similar latch alone is insufficient. Check stride, extension,
+    # bypass value, count identity, side effects, polarity and displacement.
+    for variant in bodies(exe, path, [
+            array.replace("48 83 c1 04", "48 83 c1 08"),
+            array.replace("89 d2 31 c0 48 8d 14 91 0f 1f 40 00", "48 63 d2 31 c0 48 8d 14 91 0f 1f 00"),
+            array.replace("31 c0 c3", "b8 07 00 00 00 c3"),
+            array.replace("85 d2", "85 c9"),
+            array.replace("0f 1f 40 00", "89 01 66 90", 1),
+            array.replace("75 f5", "74 f5"),
+            common.replace("48 83 c1 04", "48 83 c1 02"),
+            past.replace("91 04", "91 08"),
+            past.replace("52 ff", "52 fe"),
+            dependent.replace("83 c0 01", "83 c0 02")]):
+        assert "repeat " not in variant, variant
+    # Either view can populate the cache. A page anchored at the repeat
+    # still maps back to the first instruction in the loop.
+    ip, = install(path, [bytes.fromhex(array)])
+    full, head, tail, asm, brief, again = query(exe, path, [
+        f"decompile {ip:x} 64", f"explain {ip:x} 2", "next", "asm @1 1",
+        f"explain {ip:x} 64", f"decompile {ip:x} 64"])
+    assert text(full) == text(again) and "do {" in text(full) and "} while " in text(full), full
+    assert text(brief) == read and text(head)+"\n"+text(tail) == "\n".join(read.splitlines()[:4])
+    assert tail["lines"][0]["rva"] == asm["lines"][0]["rva"] == ip+16 and "add " in text(asm), asm
     # No sequential order works for mutually dependent updates.
     cyclic = ("85 c9 74 18 41 89 c8 31 c0 ba 01 00 00 00 41 89 c1 01 d0 44 01 ca "
               "41 ff c8 75 f3 c3 31 c0 c3")
@@ -241,4 +431,9 @@ if __name__ == "__main__":
         exe, path = Path(sys.argv[1]).resolve(), Path(folder)/"ssa.dll"
         check_division(exe, path)
         check_flow(exe, path)
+        check_indexed(exe, path)
+        check_wide_indices(exe, path)
+        check_unrolled(exe, path)
+        check_multiple_latches(exe, path)
+        check_reductions(exe, path)
         check_multiple_exits(exe, path)

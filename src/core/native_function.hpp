@@ -361,6 +361,7 @@ struct RecentFunction {
     std::optional<FlowRange> verified_owner;
     std::optional<std::string> leaf;
     std::vector<NativeLine> fields;
+    std::vector<NativeLine> compact_fields;
     FloatResult float_result;
     unsigned narrow_result=0;
     bool checked_leaf = false;
@@ -378,6 +379,7 @@ struct RecentFunction {
         narrow_result=0;
         leaf.reset();
         fields.clear();
+        compact_fields.clear();
     }
 };
 std::vector<NativeLine> switch_outline(const std::map<std::uint32_t,SwitchTable> &tables,bool wide_only,

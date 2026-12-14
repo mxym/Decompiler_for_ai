@@ -404,7 +404,8 @@ def check_explain_cases(exe, directory, program):
     assert "return i32(arg2) > 0 && i32(arg1) > 0;" in text["stock_signed"]
     assert "return i32(arg1) > 17 && u32(arg3) != 0 && i32(arg2) > 4;" in text["eligible"]
     assert "return u32(arg3) >= u32(arg1) && u32(arg1) >= u32(arg2);" in text["range_check"]
-    assert "return u32((i32(arg1) > i32(arg2)) - (i32(arg1) < i32(arg2)));" in text["compare_signed"]
+    # Two SETcc instructions use the same CMP, and MOVZX preserves its 0/1 result.
+    assert "return u32(i32(arg1) <=> i32(arg2));" in text["compare_signed"]
     assert "return (u32(arg1) != 0 || u32(arg2) != 0) && i32(arg3) > 0;" in text["mixed_bool"]
     assert "return u32(arg1) != 0 || u32(arg2) != 0;" in text["or_byte"]
     # Unwritten high bits can affect both a wider result and its zero flag.

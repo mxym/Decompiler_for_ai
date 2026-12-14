@@ -183,5 +183,6 @@ struct ScalarFrame {
 // Build a local SSA graph only for a fully decoded, balanced frame.
 // Failure never publishes a prefix of a partially translated function.
 std::optional<std::string> scalar_flow(const Image &,const FunctionCode &,std::uint32_t entry,
-                                       unsigned result_width,std::vector<NativeLine> &rows);
+                                       unsigned result_width,std::vector<NativeLine> &rows,
+                                       std::vector<NativeLine> &compact);
 } // namespace dfa::native

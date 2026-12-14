@@ -1202,6 +1202,18 @@ def check_names(exe, root):
                                          "call +0x1040 -> tax"], both
     assert text(second) == text(both).splitlines()[1] and second["lines"][0]["rva"] == 0x1005, second
     assert all(text(r).count("rates.dll!_ZN4Sale3taxEi") == 2 for r in (full, raw)), (full, raw)
+    # Collapse identical annotations only within the requested page. The
+    # first short spelling, each address and each argument remain visible.
+    repeated = data.copy()
+    repeated[0x20a:0x21f] = bytes.fromhex("b9 03000000 e8 2c000000 b9 04000000 e8 22000000 c3")
+    path.write_bytes(repeated)
+    third, brief, full, page, again = run(exe, path, [
+        "explain entry 1 2", "explain entry", "decompile entry", "explain entry 2 2", "explain entry"])
+    assert text(brief).splitlines()[:4] == text(both).splitlines()[:2]+[
+        "call +0x1040 [ecx=3]", "call +0x1040 [ecx=4]"], brief
+    assert text(third) == "call +0x1040 -> tax [ecx=3]" and text(brief) == text(again), (third, brief, again)
+    assert text(page) == text(third)+"\ncall +0x1040 [ecx=4]", page
+    assert text(full).count("rates.dll!_ZN4Sale3taxEi") == 4, full
     nested = "H"
     for _ in range(5):
         nested = "U?$Layer@"+nested+"@@"

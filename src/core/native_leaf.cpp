@@ -29,10 +29,13 @@ std::uint64_t upper_product(std::uint64_t a,std::uint64_t b) {
 // is proved. In particular the signed high half still needs a correction.
 struct Division {
     enum Step { SignExtended, SignMask, SignBit, UnsignedProduct, SignedProduct, SignedHigh,
-                PreShift, ScaledInput, HalfSign, BiasedHalf, SignedMultiple } step;
+                PreShift, ScaledInput, HalfSign, BiasedHalf, SignedMultiple, ModularProduct,
+                UnsignedPre, UnsignedHigh, UnsignedGap, UnsignedHalf, UnsignedAverage, UnsignedMultiple } step;
     unsigned shift;
     std::string dividend;
     std::uint64_t maximum=0, multiplier=0;
+    // ModularProduct represents rotr(dividend * multiplier + maximum, shift).
+    // Here maximum holds a modular offset, never an inferred value bound.
     bool negative=false; // sign of a signed product's scale, separate from its magnitude
 };
 enum class Predicate : unsigned char { None, Comparison, And, Or, Bitwise };
@@ -65,6 +68,10 @@ struct Value {
     }
     std::optional<Division> division;
     std::optional<Choice> choice;
+    // Comparisons within one leaf are numbered in execution order. Two
+    // SETcc operations can share flags even across a register copy.
+    unsigned comparison=0;
+    ZydisMnemonic branch=ZYDIS_MNEMONIC_INVALID;
 };
 
 std::string cast(unsigned bits, const std::string &v, bool sign = false) {
@@ -106,7 +113,9 @@ Value narrow(Value v, unsigned bits) {
     if (v.width > bits) {
         if (v.maximum<=width_mask(bits)) {
             v.width=bits;
-            if (bits!=32 || !v.division || v.division->step!=Division::SignBit) v.division.reset();
+            if (bits!=32 || !v.division || (v.division->step!=Division::SignBit &&
+                v.division->step!=Division::UnsignedMultiple && v.division->step!=Division::UnsignedHigh))
+                v.division.reset();
             return v;
         }
         if (v.choice) return choice(bits,std::move(v.choice->condition),v.choice->yes,v.choice->no);
@@ -124,8 +133,13 @@ Value narrow(Value v, unsigned bits) {
         // If a narrower cast stays inside v.text it already makes the
         // input unsigned, so a later shift need not repeat it.
         const auto input=unwrap || !v.low_width ? v.input_bits : static_cast<unsigned char>(0);
-        return {cast(bits,v.text),bits,unwrap ? std::move(v.low_expression) : std::move(v.text),
+        Value wide{cast(bits,v.text),bits,unwrap ? std::move(v.low_expression) : std::move(v.text),
                 v.width,unwrap ? v.precedence : Atom,v.maximum,false,64,v.literal,v.predicate,input};
+        if (v.width==32 && v.division && v.division->step==Division::UnsignedPre)
+            wide.division=std::move(v.division);
+        wide.comparison=v.comparison;
+        wide.branch=v.branch;
+        return wide;
     }
     v.width = bits;
     return v;
@@ -166,6 +180,7 @@ struct Comparison {
     std::optional<Value> difference;
     // For ADD, left is the truncated sum and right is one original addend.
     bool sum=false;
+    unsigned id=0;
 };
 
 // A balanced frame with no stack references is bookkeeping. Check the
@@ -368,6 +383,7 @@ struct State {
     unsigned stack_reads=0; // Win64 stack arguments do not carry individual read markers.
     std::array<Value, 9> regs;
     std::optional<Comparison> cmp;
+    unsigned comparisons=0;
     bool guarded_bytes=false; // whole-leaf proof: unsigned guard and optional byte fallback
     std::vector<NativeLine> reads;
     std::size_t bound_reads=0; // reads that dominate both arms of a branch
@@ -497,6 +513,23 @@ Relation relation(bool test, ZydisMnemonic branch) {
     default: return {};
     }
 }
+std::optional<std::string> remainder_condition(const Comparison &c,ZydisMnemonic branch,bool inverse) {
+    const bool swapped=c.left.literal;
+    const auto &x=swapped ? c.right : c.left;
+    const auto &limit=swapped ? c.left : c.right;
+    if (!limit.literal || !x.division || x.division->step!=Division::ModularProduct ||
+        x.width!=limit.width) return {};
+    const bool lt=branch==ZYDIS_MNEMONIC_JB || branch==ZYDIS_MNEMONIC_JNB;
+    if (!lt && branch!=ZYDIS_MNEMONIC_JBE && branch!=ZYDIS_MNEMONIC_JNBE) return {};
+    const bool strict=lt!=swapped;
+    if (strict && !limit.maximum) return {};
+    const auto &p=*x.division;
+    const auto proof=remainder_class(x.width,p.multiplier,p.maximum,p.shift,limit.maximum-strict);
+    if (!proof) return {};
+    const bool negate=(branch==ZYDIS_MNEMONIC_JNB || branch==ZYDIS_MNEMONIC_JNBE)^swapped^inverse;
+    return cast(x.width,p.dividend,proof->signed_input)+" % "+std::to_string(proof->divisor)+
+        (negate ? " != " : " == ")+(proof->negative ? "-" : "")+std::to_string(proof->residue);
+}
 std::optional<std::string> condition(const Comparison &c, ZydisMnemonic branch,bool raw_operands=false,
                                      bool inverse=false) {
     if (c.difference && (branch==ZYDIS_MNEMONIC_JS || branch==ZYDIS_MNEMONIC_JNS))
@@ -505,6 +538,8 @@ std::optional<std::string> condition(const Comparison &c, ZydisMnemonic branch,b
         return condition({c.left,c.right,false},branch,raw_operands,inverse);
     if (c.result_flags && branch!=ZYDIS_MNEMONIC_JZ && branch!=ZYDIS_MNEMONIC_JNZ &&
         branch!=ZYDIS_MNEMONIC_JS && branch!=ZYDIS_MNEMONIC_JNS) return {};
+    if (!c.test && !c.sum && !raw_operands && (c.left.division || c.right.division))
+        if (auto pred=remainder_condition(c,branch,inverse)) return pred;
     // SF alone gives the sign of a subtraction, not signed ordering when
     // overflow is possible. Subtracting the literal zero cannot overflow.
     auto rel = relation(c.test || (c.right.literal && !c.right.maximum), branch);
@@ -657,16 +692,17 @@ ZydisMnemonic branch_for_select(ZydisMnemonic m) {
 }
 
 namespace {
-// A signed quotient stays available to the remainder proof through
-// register copies and modular products. For this step, maximum is the
+// Keep a quotient available to the remainder proof through register
+// copies and modular products. For this step, maximum is the
 // positive divisor and multiplier is the coefficient of trunc(x / d).
 const Division *multiple(const Value &v) {
-    return v.width==32 && v.division && v.division->step==Division::SignedMultiple ? &*v.division : nullptr;
+    return v.division && ((v.width==32 && v.division->step==Division::SignedMultiple) ||
+        (v.width>=32 && v.division->step==Division::UnsignedMultiple)) ? &*v.division : nullptr;
 }
 std::optional<Division> linear_multiple(const Value *a,const Value *b,unsigned scale) {
     const auto *x=a ? multiple(*a) : nullptr, *y=b ? multiple(*b) : nullptr;
     if ((a && !x) || (b && !y) || (!x && !y)) return {};
-    if (x && y && (x->maximum!=y->maximum || x->dividend!=y->dividend)) return {};
+    if (x && y && (x->step!=y->step || x->maximum!=y->maximum || x->dividend!=y->dividend)) return {};
     auto r=x ? *x : *y;
     r.multiplier=static_cast<std::uint32_t>((x ? x->multiplier : 0)+(y ? y->multiplier*scale : 0));
     return r;
@@ -774,7 +810,14 @@ std::optional<Division> wide_product(const Value &x,const Value &multiplier,unsi
         if (m<=INT32_MAX)
             return Division{Division::SignedProduct,0,x.division->dividend,UINT64_C(1)<<31,m,negative};
     }
-    if (multiplier.maximum>width_mask(bits) || x.maximum>width_mask(bits)) return {};
+    if (multiplier.maximum>width_mask(bits) || x.maximum>width_mask(bits)) {
+        if ((multiplier.maximum&1) && !x.literal)
+            return Division{Division::ModularProduct,0,low_term(x,width,0),0,multiplier.maximum};
+        return {};
+    }
+    if (bits==32 && x.division && x.division->step==Division::UnsignedPre)
+        return Division{Division::UnsignedProduct,x.division->shift,x.division->dividend,
+                        x.maximum,multiplier.maximum};
     return Division{Division::UnsignedProduct,0,cast(bits,low_term(x,bits,0)),x.maximum,multiplier.maximum};
 }
 std::optional<Value> quotient(const Division &v,unsigned width,unsigned shift,bool reverse=false) {
@@ -786,17 +829,18 @@ std::optional<Value> quotient(const Division &v,unsigned width,unsigned shift,bo
         result.division=Division{Division::SignedMultiple,0,v.dividend,*d,neg ? UINT32_MAX : 1u};
         return result;
     }
-    const auto scale=UINT64_C(1)<<shift;
-    const auto divisor=(scale+v.multiplier-1)/v.multiplier;
-    if (divisor<2 || divisor>v.maximum) return {};
-    // x*m/S = x/d + x*(d*m-S)/(d*S). Error below 1/d cannot carry
-    // across an integer boundary for any x in the proven input range.
-    const auto error=divisor*v.multiplier-scale;
-    const auto limit=v.maximum*error;
-    if (limit>=scale) return {};
-    auto expr=v.dividend+" / "+std::to_string(divisor);
+    const bool average=v.step==Division::UnsignedAverage;
+    const auto divisor=unsigned_divisor(v.multiplier,shift,v.maximum,average);
+    if (!divisor) return {};
+    // floor(floor(x/2^p)/d) = floor(x/(d*2^p)). The reduced input
+    // bound above also proves that d*2^p still fits the original type.
+    const auto d=std::uint64_t(*divisor)<<v.shift;
+    auto expr=v.dividend+" / "+std::to_string(d);
     // Retain the widened type before subsequent wide shifts and products.
-    return Value{cast(width,expr),width,std::move(expr),width/2,Quotient,v.maximum/divisor,true};
+    Value q{cast(width,expr),width,std::move(expr),average ? 32u : width/2,Quotient,v.maximum/(*divisor),true};
+    if (width==64 || average)
+        q.division=Division{Division::UnsignedMultiple,0,v.dividend,d,1};
+    return q;
 }
 
 Value predicate_value(std::string expression,unsigned width,unsigned available,Predicate form) {
@@ -805,6 +849,52 @@ Value predicate_value(std::string expression,unsigned width,unsigned available,P
     value.available=available;
     value.predicate=form;
     return value;
+}
+
+// Truth tables over the three possible outcomes of a single integer
+// CMP. A mixed signed/unsigned ordering cannot share this domain.
+unsigned outcomes(ZydisMnemonic cc) {
+    switch (cc) {
+    case ZYDIS_MNEMONIC_JB:case ZYDIS_MNEMONIC_JL:return 1;
+    case ZYDIS_MNEMONIC_JZ:return 2;
+    case ZYDIS_MNEMONIC_JBE:case ZYDIS_MNEMONIC_JLE:return 3;
+    case ZYDIS_MNEMONIC_JNBE:case ZYDIS_MNEMONIC_JNLE:return 4;
+    case ZYDIS_MNEMONIC_JNZ:return 5;
+    case ZYDIS_MNEMONIC_JNB:case ZYDIS_MNEMONIC_JNL:return 6;
+    default:return 0;
+    }
+}
+std::optional<Value> paired_test(const Comparison &c,ZydisMnemonic a,ZydisMnemonic b,
+                                 ZydisMnemonic op,unsigned width) {
+    const auto x=outcomes(a),y=outcomes(b);
+    if (!x || !y || !c.id || width<32 || c.left.width!=c.right.width) return {};
+    const auto ordered=[](unsigned mask){return mask!=2 && mask!=5;};
+    const bool sa=relation(false,a).signed_operands,sb=relation(false,b).signed_operands;
+    if (ordered(x) && ordered(y) && sa!=sb) return {};
+    const bool sign=sa || sb;
+    if (op==ZYDIS_MNEMONIC_SUB) {
+        if (!ordered(x) || !ordered(y) || ((x^y)&5)!=5) return {};
+        if (x==(y^7)) {
+            if (auto pred=condition(c,a)) return Value{cast(width,*pred+" ? 1 : -1"),width};
+            return {};
+        }
+        const auto arg=[&](const Value &v) {
+            return sign ? signed_term(v) : cast(v.width,low_term(v,v.width,0));
+        };
+        const bool reverse=x&1;
+        return Value{cast(width,arg(reverse ? c.right : c.left)+" <=> "+arg(reverse ? c.left : c.right)),width};
+    }
+    const auto mask=op==ZYDIS_MNEMONIC_AND ? x&y : op==ZYDIS_MNEMONIC_OR ? x|y : x^y;
+    // Keep both reads represented if the result is independent of them.
+    if (!mask || mask==7) return {};
+    constexpr ZydisMnemonic cc[][7]={
+        {ZYDIS_MNEMONIC_INVALID,ZYDIS_MNEMONIC_JB,ZYDIS_MNEMONIC_JZ,ZYDIS_MNEMONIC_JBE,
+         ZYDIS_MNEMONIC_JNBE,ZYDIS_MNEMONIC_JNZ,ZYDIS_MNEMONIC_JNB},
+        {ZYDIS_MNEMONIC_INVALID,ZYDIS_MNEMONIC_JL,ZYDIS_MNEMONIC_JZ,ZYDIS_MNEMONIC_JLE,
+         ZYDIS_MNEMONIC_JNLE,ZYDIS_MNEMONIC_JNZ,ZYDIS_MNEMONIC_JNL}};
+    if (auto pred=condition(c,cc[sign][mask]))
+        return predicate_value(*pred,width,64,Predicate::Comparison);
+    return {};
 }
 
 // A shared SETcc tail can test a different constant in each predecessor.
@@ -1073,6 +1163,43 @@ Value sign_mask(const Value &v) {
     result.division=Division{Division::SignMask,0,term};
     return result;
 }
+// Lower both implicit results together. An unknown high word, zero or
+// signed -1 can fault and must keep the original divide visible. IDIV
+// needs an adjacent matching CDQ/CQO, DIV a proved zero high word.
+bool constant_division(State &s,const FunctionOp &op,unsigned extension=0) {
+    const auto &ins=op.ins;
+    const bool sign=ins.mnemonic==ZYDIS_MNEMONIC_IDIV;
+    const auto bits=ins.operand_width;
+    if ((!sign && ins.mnemonic!=ZYDIS_MNEMONIC_DIV) || (bits!=32 && bits!=64) ||
+        (sign ? extension!=bits : extension!=0) || ins.operand_count_visible!=1 ||
+        op.ops[0].type!=ZYDIS_OPERAND_TYPE_REGISTER || op.ops[0].size!=bits ||
+        (ins.attributes&(ZYDIS_ATTRIB_HAS_LOCK|ZYDIS_ATTRIB_HAS_BND|ZYDIS_ATTRIB_HAS_NOTRACK)) ||
+        slot(op.ops[0].reg.value)==2 || s.call) return false;
+    const auto x=read_reg(s,bits==32 ? ZYDIS_REGISTER_EAX : ZYDIS_REGISTER_RAX);
+    const auto divisor=read_reg(s,op.ops[0].reg.value);
+    if (!x || !divisor || !divisor->literal) return false;
+    const auto proof=safe_divisor(bits,divisor->maximum,sign);
+    if (!proof) return false;
+    if (!sign) {
+        const auto hi=read_reg(s,bits==32 ? ZYDIS_REGISTER_EDX : ZYDIS_REGISTER_RDX);
+        if (!hi || hi->maximum) return false;
+    }
+    const auto arg=sign ? signed_term(*x) : cast(bits,low_term(*x,bits,0));
+    const auto [magnitude,negative]=*proof;
+    const auto d=(negative ? "-" : "")+std::to_string(magnitude);
+    if (arg.size()+d.size()>220) return false;
+    const auto result=[&](bool rem) {
+        auto expr=arg+(rem ? " % " : " / ")+d;
+        if (sign) return modular(bits,std::move(expr),Quotient);
+        const auto bound=rem ? magnitude-1 : width_mask(bits)/magnitude;
+        return Value{cast(bits,expr),bits,std::move(expr),bits,Quotient,bound,true};
+    };
+    s.regs[0]=result(false);
+    s.regs[2]=result(true);
+    s.cmp.reset();
+    return true;
+}
+
 // CDQ also occurs outside division and destroys the previous pointer in
 // RDX. Accept it here only with a matching, already proved high product.
 bool division_cdq(State &s) {
@@ -1147,6 +1274,11 @@ std::optional<Value> compute(const FunctionOp &op, State &s,std::uint32_t ip=0,c
         }
         if (op.ops[1].type!=ZYDIS_OPERAND_TYPE_IMMEDIATE) return {};
         const auto imm=op.ops[1].imm.value.u&width_mask(width);
+        if (previous.id && a->comparison==previous.id &&
+            ((subtract && !imm) || (!subtract && imm==width_mask(width)))) {
+            const auto rhs=subtract ? ZYDIS_MNEMONIC_JB : ZYDIS_MNEMONIC_JNB;
+            if (auto result=paired_test(previous,a->branch,rhs,ZYDIS_MNEMONIC_SUB,width)) return result;
+        }
         if (a->literal) {
             const auto n=subtract ? a->maximum-imm : a->maximum+imm;
             return choice(width,std::move(*carry),subtract ? n-1 : n+1,n);
@@ -1159,6 +1291,22 @@ std::optional<Value> compute(const FunctionOp &op, State &s,std::uint32_t ip=0,c
         if (complement) carry=condition(previous,ZYDIS_MNEMONIC_JNB);
         if (!carry) return {};
         return modular(width,lhs+(subtract!=complement ? " - (" : " + (")+*carry+")",Sum);
+    }
+    if (s.cmp && s.cmp->id && width>=32 && op.ins.operand_count_visible==2 &&
+        (m==ZYDIS_MNEMONIC_SUB || m==ZYDIS_MNEMONIC_AND || m==ZYDIS_MNEMONIC_OR || m==ZYDIS_MNEMONIC_XOR) &&
+        op.ops[0].type==ZYDIS_OPERAND_TYPE_REGISTER && op.ops[1].type==ZYDIS_OPERAND_TYPE_REGISTER) {
+        const auto x=slot(op.ops[0].reg.value),y=slot(op.ops[1].reg.value);
+        if (x && y && s.regs[*x].comparison==s.cmp->id && s.regs[*y].comparison==s.cmp->id &&
+            s.regs[*x].available>=width && s.regs[*y].available>=width) {
+            if (auto value=paired_test(*s.cmp,s.regs[*x].branch,s.regs[*y].branch,m,width)) {
+                if (m==ZYDIS_MNEMONIC_SUB) {
+                    auto a=source(0),b=source(1);
+                    if (!a || !b) return {};
+                    s.cmp=Comparison{*a,*b,false};
+                } else s.cmp.reset();
+                return value;
+            }
+        }
     }
     // A write to flags invalidates the saved comparison for subsequent Jcc.
     if (m != ZYDIS_MNEMONIC_NOT)
@@ -1227,7 +1375,13 @@ std::optional<Value> compute(const FunctionOp &op, State &s,std::uint32_t ip=0,c
             const auto rhs = low_term(*shifted_in, width, 0);
             args = m == ZYDIS_MNEMONIC_SHLD ? lhs + ", " + rhs : rhs + ", " + lhs;
         }
-        return Value{std::string(name) + std::to_string(width) + "(" + args + ", " + amount + ")", width};
+        Value result{std::string(name) + std::to_string(width) + "(" + args + ", " + amount + ")", width};
+        if (rotate && fixed && a->division && a->division->step==Division::ModularProduct) {
+            result.division=std::move(a->division);
+            auto &r=result.division->shift;
+            r=(r+(m==ZYDIS_MNEMONIC_ROR ? masked : width-masked))%width;
+        }
+        return result;
     }
     const char *symbol;
     Precedence precedence;
@@ -1247,9 +1401,12 @@ std::optional<Value> compute(const FunctionOp &op, State &s,std::uint32_t ip=0,c
         break;
     case ZYDIS_MNEMONIC_SUB:
         s.cmp=Comparison{*a,*b,false};
-        if (const auto *q=multiple(*b); width==32 && q && q->multiplier==q->maximum &&
-            signed_term(*a)==q->dividend)
-            return modular(32,q->dividend+" % "+std::to_string(q->maximum),Quotient);
+        if (const auto *q=multiple(*b); width==32 && q && q->multiplier==q->maximum) {
+            if (q->step==Division::SignedMultiple && signed_term(*a)==q->dividend)
+                return modular(32,q->dividend+" % "+std::to_string(q->maximum),Quotient);
+            if (q->step==Division::UnsignedMultiple && cast(32,low_term(*a,32,0))==q->dividend)
+                return modular(32,q->dividend+" % "+std::to_string(q->maximum),Quotient,q->maximum-1);
+        }
         if (width==32 && a->division && b->division && a->division->dividend==b->division->dividend) {
             const bool reverse=a->division->step==Division::SignMask;
             const auto &high=reverse ? *b->division : *a->division;
@@ -1296,7 +1453,8 @@ std::optional<Value> compute(const FunctionOp &op, State &s,std::uint32_t ip=0,c
             auto result=predicate_value(term+" < 0",width,64,Predicate::Comparison);
             // The correction uses the product's sign, not necessarily
             // the input's. Retain its scale through the low dword read.
-            if (width==64 && a->division && a->division->step==Division::SignedProduct)
+            if (a->division && ((width==64 && a->division->step==Division::SignedProduct) ||
+                (width==32 && a->division->step==Division::SignedHigh && !a->division->negative)))
                 result.division=Division{Division::SignBit,0,a->division->dividend,0,
                                          a->division->multiplier,a->division->negative};
             else result.division=Division{Division::HalfSign,shift,signed_term(*a)};
@@ -1308,7 +1466,8 @@ std::optional<Value> compute(const FunctionOp &op, State &s,std::uint32_t ip=0,c
         if (m==ZYDIS_MNEMONIC_SAR && shift==1 && a->division &&
             a->division->step==Division::BiasedHalf && a->division->shift==width-1u)
             return Value{cast(width,a->division->dividend+" / 2"),width};
-        if (m==ZYDIS_MNEMONIC_SHR && shift && a->division && a->division->step==Division::UnsignedProduct) {
+        if (m==ZYDIS_MNEMONIC_SHR && shift && a->division && (a->division->step==Division::UnsignedProduct ||
+            (width==32 && a->division->step==Division::UnsignedAverage))) {
             if (auto value=quotient(*a->division,width,shift)) return value;
         }
         if (m!=ZYDIS_MNEMONIC_SAR && width==64 && a->input_bits && a->input_bits<64)
@@ -1329,7 +1488,19 @@ std::optional<Value> compute(const FunctionOp &op, State &s,std::uint32_t ip=0,c
         }
         // SHR and SAR by 32 have identical low halves. A larger shift
         // needs sign fill, and only the low 32 bits may consume this proof.
-        if (width==64 && a->division && a->division->step==Division::SignedProduct &&
+        if (width==64 && a->division && a->division->step==Division::UnsignedProduct && !a->division->shift &&
+            m==ZYDIS_MNEMONIC_SHR && shift==32) {
+            result.division=std::move(a->division);
+            result.division->step=Division::UnsignedHigh;
+            result.maximum=UINT32_MAX;
+        } else if (width==32 && m==ZYDIS_MNEMONIC_SHR && shift==1 &&
+                   a->division && a->division->step==Division::UnsignedGap) {
+            result.division=std::move(a->division);
+            result.division->step=Division::UnsignedHalf;
+        } else if (width==32 && m==ZYDIS_MNEMONIC_SHR && shift) {
+            result.maximum=UINT32_MAX>>shift;
+            result.division=Division{Division::UnsignedPre,shift,cast(32,low_term(*a,32,0))};
+        } else if (width==64 && a->division && a->division->step==Division::SignedProduct &&
             ((m==ZYDIS_MNEMONIC_SAR && shift>=32) || (m==ZYDIS_MNEMONIC_SHR && shift==32))) {
             result.division=std::move(a->division);
             result.division->step=Division::SignedHigh;
@@ -1358,7 +1529,17 @@ std::optional<Value> compute(const FunctionOp &op, State &s,std::uint32_t ip=0,c
     if (m==ZYDIS_MNEMONIC_IMUL && width>=32)
         result.division=a->literal ? wide_product(*b,*a,width) : wide_product(*a,*b,width);
     if (width==32 && (m==ZYDIS_MNEMONIC_ADD || m==ZYDIS_MNEMONIC_SUB)) {
-        if (auto q=linear_multiple(&*a,&*b,m==ZYDIS_MNEMONIC_ADD ? 1u : UINT32_MAX))
+        if (m==ZYDIS_MNEMONIC_SUB && b->division && b->division->step==Division::UnsignedHigh &&
+            b->division->dividend==cast(32,low_term(*a,32,0))) {
+            result.division=b->division;
+            result.division->step=Division::UnsignedGap;
+        } else if (m==ZYDIS_MNEMONIC_ADD && a->division && b->division &&
+            a->division->dividend==b->division->dividend && a->division->multiplier==b->division->multiplier &&
+            ((a->division->step==Division::UnsignedHigh && b->division->step==Division::UnsignedHalf) ||
+             (b->division->step==Division::UnsignedHigh && a->division->step==Division::UnsignedHalf))) {
+            result.division=a->division;
+            result.division->step=Division::UnsignedAverage;
+        } else if (auto q=linear_multiple(&*a,&*b,m==ZYDIS_MNEMONIC_ADD ? 1u : UINT32_MAX))
             result.division=std::move(q);
         else if (m==ZYDIS_MNEMONIC_ADD && (a->division || b->division)) {
             if (auto high=adjusted_high(*a,*b)) result.division=std::move(high);
@@ -1367,6 +1548,16 @@ std::optional<Value> compute(const FunctionOp &op, State &s,std::uint32_t ip=0,c
     }
     if (m==ZYDIS_MNEMONIC_IMUL && width==32 && b->literal && multiple(*a))
         result.division=linear_multiple(nullptr,&*a,static_cast<unsigned>(b->maximum));
+    if ((m==ZYDIS_MNEMONIC_ADD || m==ZYDIS_MNEMONIC_SUB) && width>=32) {
+        const auto &x=a->literal ? *b : *a;
+        const auto &amount=a->literal ? *a : *b;
+        if (amount.literal && x.division && x.division->step==Division::ModularProduct &&
+            !x.division->shift && (m==ZYDIS_MNEMONIC_ADD || b->literal)) {
+            result.division=x.division;
+            auto &offset=result.division->maximum;
+            offset=(offset+(m==ZYDIS_MNEMONIC_ADD ? amount.maximum : 0-amount.maximum))&width_mask(width);
+        }
+    }
     return result;
 }
 
@@ -1856,6 +2047,17 @@ struct ScalarSlots {
         for (auto it=frame.body;it!=frame.restore;++it) {
             if (it->second.incoming) return {};
             const auto m=it->second.ins.mnemonic;
+            const auto following=std::next(it);
+            if (m==ZYDIS_MNEMONIC_DIV ||
+                ((m==ZYDIS_MNEMONIC_CDQ || m==ZYDIS_MNEMONIC_CQO) && following!=frame.restore &&
+                 following->second.ins.mnemonic==ZYDIS_MNEMONIC_IDIV && !following->second.incoming)) {
+                const auto ext=m==ZYDIS_MNEMONIC_DIV ? 0u : m==ZYDIS_MNEMONIC_CDQ ? 32u : 64u;
+                if (ext) it=following;
+                if (!constant_division(state,it->second,ext)) return {};
+                written|=5u;
+                arithmetic=true;
+                continue;
+            }
             if (m==ZYDIS_MNEMONIC_CMP || m==ZYDIS_MNEMONIC_TEST) {
                 const auto next=std::next(it);
                 if (!merged && next!=frame.restore && next->second.ins.meta.category==ZYDIS_CATEGORY_SETCC) {
@@ -2202,6 +2404,21 @@ std::optional<std::string> evaluate(const FunctionCode &code, std::uint32_t ip, 
             if (!division_tail(code,op,s,ip,fuel)) return {};
             continue;
         }
+        if (m==ZYDIS_MNEMONIC_DIV) {
+            if (!constant_division(s,op)) return {};
+            ip=next;
+            continue;
+        }
+        if (m==ZYDIS_MNEMONIC_CDQ || m==ZYDIS_MNEMONIC_CQO) {
+            const auto div=code.ops.find(next);
+            if (div!=code.ops.end() && div->second.ins.mnemonic==ZYDIS_MNEMONIC_IDIV) {
+                if (!fuel || div->second.incoming ||
+                    !constant_division(s,div->second,m==ZYDIS_MNEMONIC_CDQ ? 32u : 64u)) return {};
+                --fuel;
+                ip=next+div->second.ins.length;
+                continue;
+            }
+        }
         if (m == ZYDIS_MNEMONIC_CMP || m == ZYDIS_MNEMONIC_TEST) {
             auto a=read_value(s,op,0,op.ops[0].size,ip);
             auto b=read_value(s,op,1,op.ops[0].size,ip);
@@ -2219,6 +2436,7 @@ std::optional<std::string> evaluate(const FunctionCode &code, std::uint32_t ip, 
                     }
             }
             s.cmp = Comparison{*a, *b, m == ZYDIS_MNEMONIC_TEST};
+            if (m==ZYDIS_MNEMONIC_CMP) s.cmp->id=++s.comparisons;
         } else if (const auto cc = branch_for_select(m); cc != ZYDIS_MNEMONIC_INVALID) {
             if (!s.cmp || op.ops[0].type != ZYDIS_OPERAND_TYPE_REGISTER ||
                 high_byte(op.ops[0].reg.value))
@@ -2250,7 +2468,11 @@ std::optional<std::string> evaluate(const FunctionCode &code, std::uint32_t ip, 
                 const auto &prior=s.regs[*id];
                 const auto available=prior.maximum<=UINT8_MAX ? prior.available : 8u;
                 if (auto literal=constant_set(*s.cmp,cc,available)) s.regs[*id]=std::move(*literal);
-                else s.regs[*id]=predicate_value(*pred,8,available,Predicate::Comparison);
+                else {
+                    s.regs[*id]=predicate_value(*pred,8,available,Predicate::Comparison);
+                    s.regs[*id].comparison=s.cmp->id;
+                    s.regs[*id].branch=cc;
+                }
             }
             if (s.regs[*id].text.size() > 240)
                 return {};
@@ -2673,6 +2895,10 @@ bool independent_result(const FunctionCode &code,bool include_jumps,bool include
             const auto category=op.ins.meta.category;
             if (category==ZYDIS_CATEGORY_RET || category==ZYDIS_CATEGORY_CALL ||
                 category==ZYDIS_CATEGORY_COND_BR || category==ZYDIS_CATEGORY_UNCOND_BR) break;
+            // A full-width divide consumes EDX/RDX as the upper half
+            // of the dividend. Its preparation is not a second result.
+            if ((op.ins.mnemonic==ZYDIS_MNEMONIC_DIV || op.ins.mnemonic==ZYDIS_MNEMONIC_IDIV) &&
+                op.ins.operand_width>=32) break;
             bool read=false;
             for (unsigned i=0;i<op.ins.operand_count_visible;++i) {
                 const auto &v=op.ops[i];

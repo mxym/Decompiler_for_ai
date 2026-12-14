@@ -1,9 +1,93 @@
 #pragma once
 #include <bit>
 #include <cstdint>
+#include <initializer_list>
 #include <optional>
 
 namespace dfa::native {
+struct ConstantDivisor {
+    std::uint64_t magnitude;
+    bool negative;
+};
+// With a proved zero/sign high word, these are the only remaining
+// divide errors: a zero divisor or INT_MIN divided by negative one.
+constexpr std::optional<ConstantDivisor> safe_divisor(unsigned bits,std::uint64_t value,bool sign) {
+    if ((bits!=32 && bits!=64) || !value) return {};
+    const auto mask=UINT64_MAX>>(64-bits);
+    if (value>mask || (sign && value==mask)) return {};
+    const bool negative=sign && value>(mask>>1);
+    return ConstantDivisor{negative ? mask-value+1 : value,negative};
+}
+
+struct RemainderClass {
+    std::uint64_t divisor,residue;
+    bool signed_input,negative=false;
+};
+
+// Invert rotr(x*m + bias, r) <= t as a *set* of inputs. For odd m
+// multiplication is a permutation modulo B=2^width. Since t<<r fits,
+// the inverse image is exactly t+1 equally spaced words, starting at
+// -bias/m with step 2^r/m (all arithmetic modulo B). Require the first
+// AND last member of a complete residue class in the input domain.
+constexpr std::optional<RemainderClass> remainder_class(unsigned width,std::uint64_t m,
+        std::uint64_t bias,unsigned r,std::uint64_t t) {
+    using U64=std::uint64_t;
+    if ((width!=32 && width!=64) || r>=width || !(m&1) || !t) return {};
+    const U64 mask=UINT64_MAX>>(64-width),half=U64{1}<<(width-1);
+    if (t>(mask>>r)) return {};
+    // Newton lifting doubles the number of correct low bits per step.
+    U64 inv=1;
+    for (unsigned n=1;n<width;n*=2) inv*=2-m*inv;
+    const auto step=(inv<<r)&mask;
+    const auto base=((0-bias)*inv)&mask;
+    for (const bool descending:{false,true}) {
+        const auto d=descending ? (0-step)&mask : step;
+        const auto first=descending ? (base+t*step)&mask : base;
+        if (d<2) continue;
+        if (first<d && t==(mask-first)/d)
+            return RemainderClass{d,first,false};
+        if (d>=half) continue;
+        // Signed remainder has the dividend's sign. Only zero spans
+        // both halves. Work with magnitudes, including |INT_MIN|.
+        const auto below=half/d;
+        if (first==((0-below*d)&mask) && t==below+(half-1)/d)
+            return RemainderClass{d,0,true};
+        if (first && first<d && t==(half-1-first)/d)
+            return RemainderClass{d,first,true};
+        if (first>=half) {
+            const auto a=(0-first)&mask;
+            if (a>half-d && a%d && t==a/d)
+                return RemainderClass{d,a%d,true,true};
+        }
+    }
+    return {};
+}
+
+// floor(x*m / 2^shift), with a full 32-by-32 product. For a corrected
+// high word, h + ((x-h)>>1) = floor(x*(2^32+m) / 2^33).
+// Write d*m = scale + excess, 0 <= excess < m. The last input just
+// before a quotient change is n*d-1. Its product must be < n*scale,
+// i.e. n*excess < m. Earlier boundaries have smaller n. The trailing
+// partial interval ends at most at (n+1)*d-2, which is safe since
+// (n+1)*excess < 2*m. This also admits large divisors where a bound
+// based solely on maximum*excess would discard an exact quotient.
+constexpr std::optional<std::uint32_t> unsigned_divisor(std::uint64_t m,unsigned shift,
+        std::uint64_t maximum=UINT32_MAX,bool average=false) {
+    if (!m || m>UINT32_MAX || maximum>UINT32_MAX || shift>63 || (average && shift>31)) return {};
+    if (average) {
+        m+=UINT64_C(1)<<32;
+        shift+=33;
+    }
+    // scale_minus_one also handles an effective shift of exactly 64.
+    const auto scale_minus_one=shift==64 ? UINT64_MAX : (UINT64_C(1)<<shift)-1;
+    const auto d=scale_minus_one/m+1;
+    if (d<2 || d>maximum) return {};
+    const auto excess=m-1-scale_minus_one%m;
+    // At most 2^31 boundaries and less than 2^33 excess per boundary.
+    if (((maximum+1)/d)*excess>=m) return {};
+    return static_cast<std::uint32_t>(d);
+}
+
 // The sign correction turns floor(x*m/S) into trunc(x/d) only when
 // 0 < x*(d*m-S)/(d*S) < 1/d for positive magnitudes. A positive
 // reciprocal can reach equality at INT_MIN: 1-ceil(|x|*m/S) still
@@ -46,7 +130,23 @@ constexpr std::optional<std::uint64_t> high_divisor(std::uint64_t m,unsigned shi
     // u < B/2^pre. If e <= 2^(pre+k), then u*e < B*2^k and the
     // excess over u/d is strictly less than 1/d, too small to carry.
     const unsigned bits=pre+k;
-    if (bits<64 ? hi || lo>(UINT64_C(1)<<bits) : bits==64 && hi && lo) return {};
+    if (bits<64 ? hi || lo>(UINT64_C(1)<<bits) : bits==64 && hi && lo) {
+        // Use the exact boundary criterion above only when the cheap
+        // bound fails. Form floor((maximum+1)/d) without wrapping.
+        const auto maximum=UINT64_MAX>>pre;
+        const auto n=maximum/d+unsigned(maximum%d==d-1);
+        if (hi) {
+            // M and the excess are both 65-bit, with excess < M.
+            if (!average || n>1) return {};
+        } else if (!average) {
+            if (n>(m-1)/lo) return {};
+        } else {
+            // n*lo <= (2^64-1)+m. Divide both summands separately
+            // and carry at most one from the two remainders.
+            const auto q=UINT64_MAX/lo;
+            if (n>q && n-q>m/lo+unsigned(m%lo>=lo-UINT64_MAX%lo)) return {};
+        }
+    }
     return d<<pre;
 }
 

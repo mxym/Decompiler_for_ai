@@ -4256,6 +4256,32 @@ void append_block(std::string &out,std::string_view text,bool compact) {
     if (block) out+=" {";
 }
 
+// Keep one copy of each direct call annotation on this page. Store
+// offsets into the growing answer, never mutate the cached row. A name
+// change or a hash collision just prints the annotation again.
+struct PageCalls {
+    struct Seen {
+        std::size_t offset=0,length=0;
+    };
+    std::array<Seen,32> names{};
+    void append(std::string &out,std::string_view text,std::uint32_t target) {
+        const auto arrow=text.find(' ',8);
+        if (arrow!=text.npos && text.substr(arrow).starts_with(" -> ")) {
+            const auto prefix=text.substr(0,text.find(" [",arrow+4));
+            auto &seen=names[(target>>3)%names.size()];
+            // The prefix includes the full RVA. Preserve argument setup
+            // and noreturn markers, including when the arguments differ.
+            if (seen.length==prefix.size() && std::string_view(out).substr(seen.offset,seen.length)==prefix) {
+                out+=text.substr(0,arrow);
+                out+=text.substr(prefix.size());
+                return;
+            }
+            seen={out.size(),prefix.size()};
+        }
+        out+=text;
+    }
+};
+
 NativeAnswer body_page(const Image &image, const FunctionCode &code, FunctionBody &body, std::string scope,
                        NativeMode mode, std::size_t limit, std::size_t skip,BodyFormat format) {
     NativeAnswer answer;
@@ -4289,6 +4315,8 @@ NativeAnswer body_page(const Image &image, const FunctionCode &code, FunctionBod
         return answer;
     const auto *notes=comments(image);
     auto &line = answer.lines.emplace_back(NativeLine{row_at(first).rva, {}});
+    PageCalls calls;
+    const bool brief_calls=mode==NativeMode::Explain && !image.project && code.transfers.empty();
     bool saved_input=code.saved_bases;
     if (saved_input) answer.scope+=image.sysv_abi() ? "; assumes SysV callee-save" : "; assumes Win64 callee-save";
     for (auto i = first; i < end; ++i) {
@@ -4303,12 +4331,23 @@ NativeAnswer body_page(const Image &image, const FunctionCode &code, FunctionBod
         if (row.indented)
             line.text.append(mode==NativeMode::Explain ? row.indented-unsigned(body.dedent) : 2u*row.indented,' ');
         const auto &text = render_row(image, code, body, row, mode == NativeMode::Explain);
+        const auto append=[&](std::string_view part) {
+            if (format.terse && mode==NativeMode::Explain && (row.kind==BodyRowKind::Text || row.conditional()))
+                append_block(line.text,part,!image.project);
+            else line.text+=part;
+        };
+        auto &action=brief_calls && row.has_action() ? body.compact_at(row.inline_action-1) : row;
         if (mode == NativeMode::Decompile && row.kind == BodyRowKind::Assembly)
             line.text.append("asm { ").append(text).append(" }");
-        else if (format.terse && mode==NativeMode::Explain && (row.kind==BodyRowKind::Text || row.conditional()))
-            append_block(line.text,text,!image.project);
-        else
-            line.text += text;
+        else if (brief_calls && action.op && action.op->direct && action.op->ins.mnemonic==ZYDIS_MNEMONIC_CALL) {
+            // An inline guard and its action can have different cache
+            // histories. Use the actual action, never parse the condition.
+            const auto &call=(&action==&row) ? text : render_row(image,code,body,action,true);
+            if (call.starts_with("call +0x") && text.ends_with(call)) {
+                if (text.size()>call.size()) append(std::string_view(text).substr(0,text.size()-call.size()));
+                calls.append(line.text,call,*action.op->direct);
+            } else append(text);
+        } else append(text);
         if (notes) row_comments(*notes,code,line,i,size,[&](std::size_t j){return row_at(j).rva;});
     }
     return answer;
@@ -4831,14 +4870,16 @@ NativeAnswer explain_function(const Image &image, std::uint32_t start, std::opti
     }
 
     std::optional<std::string> local_leaf;
-    std::vector<NativeLine> local_fields;
+    std::vector<NativeLine> local_fields,local_compact;
     FloatResult local_float;
     unsigned local_narrow=0;
     auto &narrow_result = recent ? recent->narrow_result : local_narrow;
     auto &float_result = recent ? recent->float_result : local_float;
     auto &leaf = recent ? recent->leaf : local_leaf;
-    auto &fields = recent ? recent->fields : local_fields;
+    auto &detailed = recent ? recent->fields : local_fields;
+    auto &compact_fields = recent ? recent->compact_fields : local_compact;
     if (!go && !fragment && (!recent || !recent->checked_leaf)) {
+        auto &fields=detailed;
         // A known result selects the corresponding register class only.
         // For void functions a surviving scratch value is not a result.
         if (!no_result && !fp_width) {
@@ -4857,12 +4898,13 @@ NativeAnswer explain_function(const Image &image, std::uint32_t start, std::opti
         if (!no_result && !fp_width && !leaf && fields.empty())
             leaf=call_result(image,code,start,fields,width);
         if (!no_result && !fp_width && !leaf && fields.empty())
-            leaf=scalar_flow(image,code,start,width,fields);
+            leaf=scalar_flow(image,code,start,width,fields,compact_fields);
         if (leaf && width<64) narrow_result=width;
         if (!image.sysv_abi() && (!fields.empty() || (leaf && (float_result.bits || leaf->find("arg")!=leaf->npos))) &&
             image.vectorcall_entry(start)) {
             leaf.reset();
             fields.clear();
+            compact_fields.clear();
             float_result={};
         }
         if (types && pointer_return.empty() && !float_result.bits)
@@ -4870,6 +4912,7 @@ NativeAnswer explain_function(const Image &image, std::uint32_t start, std::opti
         if (recent)
             recent->checked_leaf = true;
     }
+    const auto &fields=mode==NativeMode::Explain && !compact_fields.empty() ? compact_fields : detailed;
     const char *abi = image.sysv_abi() ? "assumes SysV integer arguments" : "assumes Win64 arguments";
     const char *result_scope=narrow_result==8 ? "; AL result" : narrow_result==16 ? "; AX result" :
                              narrow_result==32 ? "; EAX result" : "; RAX result";
