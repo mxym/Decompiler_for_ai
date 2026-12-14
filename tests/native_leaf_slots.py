@@ -254,6 +254,21 @@ def check(exe, root):
     assert pe(word+high+" 8d 04 40", sample, "", " c3") == expected+" * 3"
     below = word+"80 fc 80 0f 92 c0 0f b6 c0"
     assert pe(below, sample, "", " c3") == "return ((u16(item->sample) >> 8) < 128)"
+    # A word such as 0xc800 has AH=200, not -56. SETA leaves that
+    # high byte intact; only a byte result is wholly defined by AL.
+    status = "1010 u8 exited(Sample* item)\nSample+4 i16 sample\n"
+    above = word+"80 fc c7 0f 97 c0"
+    for kind in ("bool", "i8", "u8"):
+        assert pe(above, status.replace("u8", kind), "", " c3") == "return ((u16(item->sample) >> 8) > 199)"
+    assert pe(above, status.replace("i16", "u16"), "", " c3") == "return ((item->sample >> 8) > 199)"
+    for kind, reg in (("i16", "ax"), ("i32", "eax"), ("i64", "rax")):
+        assert pe(above, status.replace("u8", kind), "", " c3").endswith("return "+reg)
+    for kind in ("i8", "i32"):
+        assert "mem16[item + 4]" in pe(above, status.replace("i16", kind), "", " c3")
+    assert "sample" not in pe(above, "", "", " c3")
+    for other in (above.replace("fc", "f8"), above.replace("97 c0", "97 c2"),
+                  above.replace("80 fc", "b4 00 80 fc"), above.replace("80 fc", "40 80 fc")):
+        assert "u16(item->sample) >> 8" not in pe(other, status, "", " c3")
     assert pe(word+high, sample.replace("i16", "u16"), "", " c3") == "return (item->sample >> 8)"
     assert pe(word+high, sample.replace("i16", "i8"), "", " c3") == "return (mem16[item + 4] >> 8)"
     assert pe(word+"0f b6 c0", sample, "", " c3") == "return u8(item->sample)"

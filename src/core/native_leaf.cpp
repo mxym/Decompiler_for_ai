@@ -225,7 +225,8 @@ bool split_exits(const Image &image,const FunctionCode &code,std::uint32_t entry
 
 // One named word, immediately consumed through its actual high-byte
 // alias. Leave partial updates and values used on other paths alone.
-bool high_word_result(const FunctionCode &code,const LeafFrame &frame,std::uint32_t entry,unsigned bits) {
+bool high_word_result(const FunctionCode &code,const LeafFrame &frame,std::uint32_t entry,unsigned bits,
+                      const Project &types,bool sysv) {
     if (!bits || frame.count<3 || frame.count>5 || frame.early_restore || !code.bound ||
         code.inferred || code.fragment || code.windowed || code.overlap || code.has_targets ||
         code.back_edge || !code.jumps.empty() || !code.switches.empty()) return false;
@@ -260,10 +261,27 @@ bool high_word_result(const FunctionCode &code,const LeafFrame &frame,std::uint3
     if (high.type!=ZYDIS_OPERAND_TYPE_REGISTER || !high_byte(high.reg.value) ||
         !slot(high.reg.value) || slot(high.reg.value)!=slot(load.ops[0].reg.value)) return false;
     if (cmp) {
-        if (n!=5 || use.ops[1].type!=ZYDIS_OPERAND_TYPE_IMMEDIATE ||
-            ops[2]->ins.operand_count_visible!=1 || ops[3]->ins.operand_count_visible!=2 ||
-            !reg(ops[2]->ops[0],ZYDIS_REGISTER_AL) || ops[3]->ins.mnemonic!=ZYDIS_MNEMONIC_MOVZX ||
-            !reg(ops[3]->ops[0],ZYDIS_REGISTER_EAX) || !reg(ops[3]->ops[1],ZYDIS_REGISTER_AL)) return false;
+        if (use.ops[1].type!=ZYDIS_OPERAND_TYPE_IMMEDIATE || ops[2]->ins.operand_count_visible!=1 ||
+            !reg(ops[2]->ops[0],ZYDIS_REGISTER_AL)) return false;
+        if (n==4) {
+            // SETcc writes only AL. The compared byte remains in AH,
+            // so without MOVZX EAX,AL this proves only a byte return.
+            if (bits!=8 || !types.typed(entry) || types.return_width(entry)!=8 ||
+                load.ins.mnemonic!=ZYDIS_MNEMONIC_MOVZX || load.ins.raw.prefix_count ||
+                !reg(load.ops[0],ZYDIS_REGISTER_EAX) || !code.field_casts.empty() ||
+                load.names->floating_bits || types.mixed_read_names()) return false;
+            const auto arg=types.parameter(entry,0);
+            const auto &v=load.ops[1];
+            const std::string_view field=load.names->field;
+            if (arg.bits!=64 || arg.reference || arg.name.empty() || arg.name=="u16" ||
+                !types.parameter(entry,1).name.empty() || !field.starts_with(arg.name) ||
+                !field.substr(arg.name.size()).starts_with("->") || field.find_first_of("[]().")!=field.npos ||
+                v.actions!=ZYDIS_OPERAND_ACTION_READ || v.mem.type!=ZYDIS_MEMOP_TYPE_MEM ||
+                v.mem.segment!=ZYDIS_REGISTER_DS || v.mem.base!=(sysv ? ZYDIS_REGISTER_RDI : ZYDIS_REGISTER_RCX) ||
+                v.mem.index!=ZYDIS_REGISTER_NONE || v.mem.disp.value<0) return false;
+        } else if (n!=5 || ops[3]->ins.operand_count_visible!=2 ||
+                   ops[3]->ins.mnemonic!=ZYDIS_MNEMONIC_MOVZX || !reg(ops[3]->ops[0],ZYDIS_REGISTER_EAX) ||
+                   !reg(ops[3]->ops[1],ZYDIS_REGISTER_AL)) return false;
         const auto m=ops[2]->ins.mnemonic;
         return m==ZYDIS_MNEMONIC_SETB || m==ZYDIS_MNEMONIC_SETNB ||
                m==ZYDIS_MNEMONIC_SETBE || m==ZYDIS_MNEMONIC_SETNBE;
@@ -2684,7 +2702,7 @@ std::optional<std::string> leaf_return(const FunctionCode &code, std::uint32_t e
     state.restore=frame.restore;
     state.early_restore=frame.early_restore;
     state.image=image;
-    state.high_word=types && high_word_result(code,frame,entry,declared_width);
+    state.high_word=types && high_word_result(code,frame,entry,declared_width,*types,sysv);
     // Limit stack parameter names to complete, unframed integer leaves.
     // The evaluator rejects calls, stores and writes to RSP. Its use
     // after a call or for an untyped leaf must keep raw stack addresses.
