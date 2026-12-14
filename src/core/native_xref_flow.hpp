@@ -6,17 +6,43 @@
 #include <functional>
 #include <future>
 
+namespace dfa::native { struct CallCases; }
 namespace dfa::native::xref {
+struct ReturnedPointer;
+struct StoreDefinition;
 struct PointerSource {
     int reg=-1;
     bool stack=false, low=false;
     std::int64_t offset=0;
     bool table=false;
+    static PointerSource global(std::uint32_t slot) { return {-1,false,false,slot}; }
     bool operator==(const PointerSource &) const = default;
+};
+// Extra evidence is local to a displayed transfer. Never publish a candidate
+// based on an object type or a mutable initializer as an unconditional edge.
+struct DispatchInput {
+    int receiver=-1;
+    std::int64_t adjustment=0,slot=0;
+    std::uint32_t global=0,excluded=0,relative=0;
+    int index=-1;
+    bool compared=false,abi_exclusion=false;
+    std::uint32_t getter=0,constructor=0,load=0;
+    bool conditional_base=false;
+    std::uint64_t guarded_indices=0,abi_indices=0;
+    std::uint32_t site=0,instance=0;
+    bool nested=false,loop_base=false,spill=false;
+    std::array<std::uint16_t,3> descriptor{};
+    std::uint32_t guard=0,equal_arm=0;
 };
 struct TransferTargets {
     std::vector<std::uint32_t> values;
+    // Import slot RVAs denote external symbols. Never visit them as code.
+    std::vector<std::uint32_t> imports;
+    std::optional<std::int64_t> stack_base;
     bool complete=true;
+    std::optional<std::uint32_t> byte_table;
+    std::string first_if;
+    std::vector<std::pair<std::uint32_t,std::uint32_t>> selected;
     std::uint32_t first_page=UINT32_MAX,last_page=0;
     void depends_on(std::uint32_t ip) {
         first_page=std::min(first_page,ip>>16);
@@ -32,17 +58,52 @@ struct TransferPaths {
     Previous previous;
     std::function<bool(std::uint32_t)> root;
     std::function<bool(std::uint32_t,const Visit &)> predecessors;
-    TransferTargets resolve(const Image &image,FilePointers &slots,std::uint32_t site,PointerSource input) const;
+    // A local graph may establish immutable argument copies for the
+    // duration of the function body. Indexed by the destination GPR.
+    struct SavedInput {std::uint32_t from=0; int reg=-1;};
+    std::array<SavedInput,16> saved_inputs{};
+    // Only the on-demand closure record query can assume Win64 preserved
+    // registers and ask for an argument's stack base. Never set for xrefs.
+    bool capture_record=false;
+    TransferTargets resolve(const Image &image,FilePointers &slots,std::uint32_t site,PointerSource input,
+                            std::string *origin=nullptr,std::uint32_t entry=UINT32_MAX,DispatchInput *dispatch=nullptr,
+                            const ReturnedPointer *expression=nullptr,bool group_offsets=true) const;
+    std::uint64_t successor_rows(const Image &image,std::uint32_t entry,std::uint32_t load,
+                                 std::uint32_t base,ZydisRegister table,ZydisRegister selector) const;
+    std::string callback(const Image &image,FilePointers &slots,std::uint32_t site,bool conditional_only=false,
+                         CallCases *cases=nullptr) const;
 private:
+    std::optional<ZydisDecodedOperand> outgoing_store(const Image &image,std::uint32_t &site,
+        std::int64_t offset,unsigned width,TransferTargets &out) const;
+    std::string guarded_callback(const Image &image,FilePointers &slots,std::uint32_t site,const ReturnedPointer &selector,
+                                 std::uint32_t base,std::uint32_t jump,CallCases *cases) const;
+    std::optional<std::uint64_t> argument(const Image &image,std::uint32_t site,const ReturnedPointer &base,unsigned width,
+                                          TransferTargets &out) const;
+    template<class Edge>
+    bool paths_to(const Image &image,std::uint32_t ip,TransferTargets &out,unsigned &fuel,Edge &&visit) const;
+    std::array<std::int64_t,16> stack_inputs(const Image &image,std::uint32_t ip,TransferTargets &out) const;
+    bool same_receiver(const Image &image,std::uint32_t ip,ZydisRegister saved,TransferTargets &out) const;
+    bool stores(const Image &image,FilePointers &slots,std::uint32_t slot,std::uint32_t ip,std::uint32_t flags,
+                TransferTargets &out,std::vector<StoreDefinition> &definitions) const;
+    void compared_target(const Image &image,std::uint32_t site,int reg,TransferTargets &out,DispatchInput *info) const;
     bool incoming(const Image &image,std::uint32_t &ip,bool &taken,ZydisDecodedInstruction &ins,
                   ZydisDecodedOperand *ops,TransferTargets &out,bool one_path=false) const;
+    struct RelativeInputs {
+        std::vector<std::pair<std::uint64_t,std::uint64_t>> pairs;
+        std::optional<std::uint64_t> base;
+        bool closed=true,base_known=true,distinct=false;
+        std::uint64_t guarded_indices=0,abi_indices=0;
+    };
+    RelativeInputs relative_inputs(const Image &image,std::uint32_t ip,ZydisRegister address,ZydisRegister index,
+                                   TransferTargets &out,bool local,std::uint32_t arm=UINT32_MAX,
+                                   std::uint32_t arm_base=0) const;
     bool pointer_table(const Image &image,FilePointers &slots,std::uint32_t ip,const ZydisDecodedOperand &memory,
                        TransferTargets &out) const;
     std::uint32_t flag_states(const Image &image,std::uint32_t ip,std::uint32_t predicate,TransferTargets &out) const;
     std::uint32_t written_flags(const Image &image,std::uint32_t ip,const ZydisDecodedInstruction &ins,
                                 const ZydisDecodedOperand *operands,ZyanU32 live,TransferTargets &out) const;
     std::optional<std::uint64_t> constant(const Image &image,std::uint32_t ip,const ZydisDecodedOperand &operand,
-                                          TransferTargets &out) const;
+                                          TransferTargets &out,std::uint64_t *possible_bits=nullptr) const;
 };
 
 // Only explicit branches need reverse records. Fall-through is read from the

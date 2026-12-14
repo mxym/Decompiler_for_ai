@@ -58,6 +58,7 @@ void metadata_roots(const Image &image, Stats &s, Seed seed) {
     const auto rows = image.at(pdata.rva);
     s.table_rows = pdata.size / 12;
     const auto count = std::min(std::size_t(s.table_rows), rows.size() / 12);
+    ExceptionRootScan scan{image};
     std::unordered_set<std::uint32_t> gnu_handlers;
     std::vector<Image::RuntimePiece> pending_cleanups;
     if (pdata.size % 12 || (pdata.rva && !pdata.size)) s.issues |= BadPdata;
@@ -66,21 +67,25 @@ void metadata_roots(const Image &image, Stats &s, Seed seed) {
         const auto start = read32(row), end = read32(row + 4);
         if (!start || start >= end || end > image.pe.image_size || !seed(start)) {
             s.issues |= BadPdata;
-        } else if (auto fn=image.gnu_unwind_record(start,end,read32(row+8))) {
-            // GCC can put a landing pad inside its parent .pdata entry. It is
-            // a metadata root, never an ordinary call or direct branch edge.
+        } else if (auto fn=image.handler_record(start,end,read32(row+8))) {
+            // A handler or continuation can lie inside its owner's .pdata row.
+            // Seed it separately without inventing an ordinary control-flow edge.
             const bool known=gnu_handlers.contains(fn->handler);
-            const auto paths=exception_paths(image,*fn,known);
-            if (paths.gnu_roots) {
-                gnu_handlers.insert(fn->handler);
-                for (const auto &p:paths.paths) seed(p.entry);
-            } else if (!known && image.at(fn->handler_data)[1]==0xff) pending_cleanups.push_back(*fn);
+            const auto paths=scan.get(*fn,known);
+            if (paths.gnu_roots || paths.seh_roots || paths.msvc_roots) {
+                if (paths.gnu_roots) gnu_handlers.insert(fn->handler);
+                for (const auto &p:paths.paths) {
+                    seed(p.entry);
+                    for (auto target:p.continuations) if (target) seed(target);
+                }
+            } else if (!known && image.at(fn->handler_data)[0]==0xff &&
+                       image.at(fn->handler_data)[1]==0xff) pending_cleanups.push_back(*fn);
         }
     }
     // A static personality can acquire a typed witness later in the table.
     for (const auto &fn:pending_cleanups)
         if (gnu_handlers.contains(fn.handler)) {
-            const auto paths=exception_paths(image,fn,true);
+            const auto paths=scan.get(fn,true);
             if (paths.gnu_roots) for (const auto &p:paths.paths) seed(p.entry);
         }
 
@@ -409,12 +414,23 @@ std::uint32_t trace(const Image &image, EncodedIndex &index, std::vector<Bucket>
         }
         return distance <= 15 && distance <= end - path_start ? distance : 0;
     };
+    // A second dispatch may be reachable only via a case of the first.
+    // Keep the deduplicated destinations for recent runtime rows, with
+    // an independent budget per row. A miss simply leaves a path unknown.
+    struct LocalTables {
+        std::pair<std::uint32_t,std::uint32_t> range{};
+        std::map<std::uint32_t,SwitchTable> tables;
+        std::size_t bytes=0;
+    };
+    std::array<LocalTables,64> recent_tables;
     auto follow_switch = [&](std::uint32_t jump, std::uint32_t path_start,bool retry=false) {
         const auto fn=image.function_range(jump);
         const auto start=fn ? fn->first : 0u;
         const auto end=fn ? fn->second : image.pe.image_size;
+        auto &group=recent_tables[(start*UINT32_C(2654435761))>>26];
+        const auto *known=fn && group.range==*fn ? &group.tables : nullptr;
         auto table=switch_at(image,jump,start,end,[&](auto ip){return previous_start(ip,path_start);},
-                             SwitchView::Destinations);
+                             SwitchView::Destinations,known);
         if (!table) return false;
         switch_proofs.push_back({table->proof_start,jump,table->partial_paths});
         table_sites.insert(jump);
@@ -423,6 +439,19 @@ std::uint32_t trace(const Image &image, EncodedIndex &index, std::vector<Bucket>
             add(dest,jump,IndirectJump);
             flow.branch(jump,dest);
             enqueue(dest);
+        }
+        if (fn) {
+            const auto cost=sizeof(SwitchTable)+8*sizeof(void *)+table->selector.capacity()+
+                            table->targets.capacity()*sizeof(std::uint32_t);
+            if (!known) {
+                group.range=*fn;
+                group.tables.clear();
+                group.bytes=0;
+            }
+            if (group.bytes+cost<=64u*1024) {
+                group.bytes+=cost;
+                group.tables.emplace(jump,std::move(*table));
+            }
         }
         return true;
     };
@@ -526,6 +555,7 @@ std::uint32_t trace(const Image &image, EncodedIndex &index, std::vector<Bucket>
                     ++stats.instructions;
                     std::optional<std::uint32_t> dest;
                     std::uint32_t producer=ip;
+                    bool imported=false;
                     if (tr.reg < 0) {
                         const auto displacement = xref::detail::signed32(bytes.data() + tr.length - 4);
                         const auto slot = std::int64_t(ip) + tr.length + displacement;
@@ -533,11 +563,14 @@ std::uint32_t trace(const Image &image, EncodedIndex &index, std::vector<Bucket>
                             const auto addr = static_cast<std::uint32_t>(slot);
                             add(addr, ip, Memory);
                             dest = slots.get(addr);
+                            imported=!dest && ordinary_import_slot(image,addr);
+                            if (!dest && !imported && slots.writable(addr))
+                                sites.push_back({ip,UINT32_MAX,ip,xref::PointerSource::global(addr),tr.call,true});
                         }
                     } else {
                         dest=xref::register_target(tr.reg,ip,bytes.data(),image,slots,previous,producer);
                     }
-                    const bool followed=follow(dest,ip,tr.call);
+                    const bool followed=imported || follow(dest,ip,tr.call);
                     if (!followed && (tr.call || tr.reg<0 || !follow_switch(ip,path_start))) {
                         ++(tr.call ? stats.unresolved_calls : stats.unresolved_jumps);
                         if (tr.reg>=0 && !tr.call) deferred_switches.push_back({ip,sites.size()});
@@ -564,13 +597,16 @@ std::uint32_t trace(const Image &image, EncodedIndex &index, std::vector<Bucket>
                 if (decoded.unresolved==IndirectCall || decoded.unresolved==IndirectJump) {
                     const bool call=decoded.unresolved==IndirectCall;
                     if (decoded.slot) callee=slots.get(*decoded.slot);
-                    if (!follow(callee,ip,call) && (call || !follow_switch(ip,path_start))) {
+                    const bool imported=decoded.slot && !callee && ordinary_import_slot(image,*decoded.slot);
+                    if (!imported && !follow(callee,ip,call) && (call || !follow_switch(ip,path_start))) {
                         ++(call ? stats.unresolved_calls : stats.unresolved_jumps);
-                        const bool track=decoded.reg>=0 || decoded.frame>=0 || decoded.indexed;
+                        const bool global=decoded.slot && slots.writable(*decoded.slot);
+                        const bool track=decoded.reg>=0 || decoded.frame>=0 || decoded.indexed || global;
                         if (!call) deferred_switches.push_back({ip,track ? sites.size() : SIZE_MAX});
                         if (track)
                             sites.push_back({ip,UINT32_MAX,ip,
-                                {decoded.frame>=0 ? decoded.frame : decoded.reg,decoded.frame>=0,false,decoded.displacement,decoded.indexed},call,true});
+                                global ? xref::PointerSource::global(*decoded.slot) : xref::PointerSource{
+                                    decoded.frame>=0 ? decoded.frame : decoded.reg,decoded.frame>=0,false,decoded.displacement,decoded.indexed},call,true});
                     }
                 }
                 if (decoded.terminal || decoded.length > UINT32_MAX - ip) break;
@@ -635,6 +671,10 @@ std::uint32_t trace(const Image &image, EncodedIndex &index, std::vector<Bucket>
                 for (auto dest:proof.values) {
                     const auto key=(std::uint64_t(s.ip)<<32)|dest;
                     if (dest!=s.primary && extra_edges.insert(key).second) found.push_back({s.ip,dest,s.call});
+                }
+                for (auto slot:proof.imports) {
+                    const auto key=(std::uint64_t(s.ip)<<32)|slot;
+                    if (extra_edges.insert(key).second) add(slot,s.ip,ImportUse);
                 }
                 auto &unresolved=s.call ? stats.unresolved_calls : stats.unresolved_jumps;
                 if (s.unresolved && proof.complete) --unresolved;

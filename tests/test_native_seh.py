@@ -1,0 +1,899 @@
+"""Win64 invoice settlement. Inspect the generated PE bytes without executing them."""
+import os
+from pathlib import Path
+import struct
+import sys
+import tempfile
+
+from test_native_callsite import run, text
+from test_native_query import image
+
+
+INNER = (0x100d, 0x1018, 0x1080, 0x1018)
+OUTER = (0x100d, 0x1032, 1, 0x1032)
+FINALLY = (0x100d, 0x1018, 0x1050, 0)
+
+
+def invoice(scopes=(INNER, OUTER), name=b"__C_specific_handler", flags=3):
+    """A payment attempt with a filtered fallback, receipt and shared return."""
+    data = image()
+    data[0x200:] = bytes(0x400)
+    struct.pack_into("<I", data, 0x98+240+40+8, 0x200)
+
+    def code(ip, assembly):
+        raw = bytes.fromhex(assembly)
+        start = ip-0x1000+0x200
+        data[start:start+len(raw)] = raw
+
+    # MSVC /O2 layout. The normal path skips both fallbacks. Only the
+    # inner handler calls receipt(), so an xref needs a separate root.
+    code(0x1000, "48 89 4c 24 08 53 48 83 ec 30 48 8b d9 "
+                 "e8 8e 00 00 00 89 44 24 20 eb 16 "
+                 "48 8b 5c 24 40 48 8b cb e8 8b 00 00 00 "
+                 "b8 fe ff ff ff 89 44 24 20 01 03 eb 09 "
+                 "b8 ff ff ff ff 89 44 24 20 48 83 c4 30 5b c3")
+    code(0x1050, "40 55 48 83 ec 20 48 8b ea 48 8b 4d 40 "
+                 "e8 5e 00 00 00 90 48 83 c4 20 5d c3")
+    # A leaf filter can legitimately have no .pdata entry.
+    code(0x1080, "48 8b 01 81 38 94 00 00 c0 0f 94 c0 0f b6 c0 c3")
+    code(0x10a0, "8b 41 04 44 8b c2 0f af 01 99 41 f7 f8 c3")
+    code(0x10b0, "ff 41 10 c3")
+    code(0x10c0, "ff 41 10 c3")
+    code(0x10d0, "f3 0f 1e fa eb 0a")
+    code(0x10e0, "ff 25 5a 10 00 00" if name else "c3")
+
+    struct.pack_into("<II", data, 0x98+136, 0x2000, 24)
+    struct.pack_into("<6I", data, 0x400, 0x1000, 0x1041, 0x2040, 0x1050, 0x1069, 0x20c0)
+    struct.pack_into("<4B4BII", data, 0x440, 1+flags*8, 10, 2, 0,
+                     10, 0x52, 6, 0x30, 0x10d0, len(scopes))
+    for i, record in enumerate(scopes):
+        struct.pack_into("<4I", data, 0x450+i*16, *record)
+    data[0x4c0:0x4c8] = bytes.fromhex("01 06 02 00 06 32 02 50")
+    if name:
+        struct.pack_into("<II", data, 0x98+120, 0x2100, 40)
+        struct.pack_into("<5I", data, 0x500, 0x2130, 0, 0, 0x2150, 0x2140)
+        for pos in (0x530, 0x540):
+            struct.pack_into("<Q", data, pos, 0x2170)
+        data[0x550:0x560] = b"VCRUNTIME140.dll"
+        data[0x572:0x572+len(name)] = name
+    return data
+
+
+def cpp_invoice(version):
+    data = invoice((), f"__CxxFrameHandler{version}".encode())
+    struct.pack_into("<I", data, 0x44c, 0x2050)
+    # State 0 covers the two calls but not the code between them.
+    changes = [(0x1000, -1), (0x100d, 0), (0x1013, -1), (0x1020, 0), (0x1026, -1)]
+    if version == 3:
+        struct.pack_into("<7I", data, 0x450, 0x19930522, 2, 0x2070, 1, 0x2080, len(changes), 0x20d0)
+        struct.pack_into("<4I", data, 0x470, 0xffffffff, 0, 0xffffffff, 0)
+        struct.pack_into("<5I", data, 0x480, 0, 0, 1, 1, 0x2098)
+        struct.pack_into("<5I", data, 0x498, 0x40, 0, 0, 0x1050, 0)
+        for i, (ip, state) in enumerate(changes):
+            struct.pack_into("<Ii", data, 0x4d0+i*8, ip, state)
+    else:
+        struct.pack_into("<BII", data, 0x450, 0x10, 0x2080, 0x20d0)
+        struct.pack_into("<4BI", data, 0x480, 2, 0, 0, 2, 0x2098)
+        struct.pack_into("<BBIBB", data, 0x498, 2, 0x20, 0x1050, 2*0x2e, 2*0x3b)
+        data[0x4d0] = len(changes)*2
+        previous = 0x1000
+        for i, (ip, state) in enumerate(changes):
+            struct.pack_into("<BB", data, 0x4d1+i*2, 2*(ip-previous), 2*(state+1))
+            previous = ip
+    return data
+
+
+def split_cpp():
+    """Two parts of one business function with one common catch."""
+    data = cpp_invoice(4)
+    struct.pack_into("<I", data, 0x98+140, 36)
+    struct.pack_into("<III", data, 0x418, 0x10e8, 0x10fe, 0x21a0)
+    struct.pack_into("<IIII", data, 0x5a0, 0x21, 0x1000, 0x1041, 0x2040)
+    # Normal cold path jumps to the hot epilogue. Only the resume at
+    # 10f4 makes the receipt call, before returning to the same epilogue.
+    data[0x2e8:0x2fe] = bytes.fromhex(
+        "90 90 e8 b1 ff ff ff e9 47 ff ff ff e8 b7 ff ff ff e9 3d ff ff ff")
+    struct.pack_into("<BII", data, 0x450, 0x12, 0x2080, 0x21b0)
+    struct.pack_into("<BBII", data, 0x498, 2, 0x18, 0x1050, 0x10f4)
+    # Leave the primary's last state open to its end. In the other row
+    # state 0 begins at +2 from that row's start and ends after the call.
+    struct.pack_into("<BIIII", data, 0x5b0, 4, 0x1000, 0x20d0, 0x10e8, 0x21d0)
+    data[0x4d0:0x4d3] = bytes([2, 2*0x0d, 2])
+    data[0x5d0:0x5d5] = bytes([4, 2*2, 2, 2*5, 0])
+    return data
+
+
+def nested_cpp(version):
+    """Three live objects, sibling catches and a try nested in a catch."""
+    data = cpp_invoice(version)
+    data.extend(bytes(0x200))
+    struct.pack_into("<III", data, 0x98+240+40+8, 0x400, 0x2000, 0x400)
+    # The first catch either returns or rethrows. Move the lookup table to
+    # leave room for a second IAT slot and its null terminator.
+    struct.pack_into("<5I", data, 0x500, 0x21d0, 0, 0, 0x21b0, 0x2140)
+    for pos in (0x540, 0x5d0):
+        struct.pack_into("<3Q", data, pos, 0x2170, 0x2190, 0)
+    data[0x5b0:0x5c0] = b"VCRUNTIME140.dll"
+    struct.pack_into("19s", data, 0x592, b"_CxxThrowException")
+    data[0x259:0x268] = bytes.fromhex("85 c0 74 0a 33 d2 33 c9 ff 15 e1 10 00 00 c3")
+    data[0x2b8] = data[0x2c8] = 0xc3
+    # State 3 has no action, but still unwinds via 2, 1 and 0.
+    unwind = [(-1, 0x10b0), (0, 0), (1, 0x10c0), (2, 0), (3, 0x10a0),
+              (2, 0), (5, 0), (5, 0), (0, 0)]
+    changes = [(0x1000, -1), (0x100d, 4), (0x1013, 1), (0x1018, 6), (0x1020, 3), (0x1026, -1)]
+    blocks = [(3, 4, 7, 0x22d0, (0x1050, 0x1080)), (6, 6, 7, 0x2300, (0x10b8,)),
+              (1, 7, 8, 0x2320, (0x10c8,))]
+    if version == 3:
+        struct.pack_into("<7I", data, 0x450, 0x19930522, len(unwind), 0x2200, len(blocks),
+                         0x2290, len(changes), 0x2250)
+        for i, record in enumerate(unwind):
+            struct.pack_into("<iI", data, 0x600+i*8, *record)
+        for i, record in enumerate(changes):
+            struct.pack_into("<Ii", data, 0x650+i*8, *record)
+        for i, (lo, hi, last, addr, handlers) in enumerate(blocks):
+            struct.pack_into("<5I", data, 0x690+i*20, lo, hi, last, len(handlers), addr)
+            for j, dest in enumerate(handlers):
+                struct.pack_into("<5I", data, addr-0x1c00+j*20, 0x40, 0, 0, dest, 0)
+    else:
+        def enc(n):
+            return bytes([n*2]) if n < 128 else struct.pack("<H", n*4+1)
+
+        struct.pack_into("<BIII", data, 0x450, 0x18, 0x2200, 0x2290, 0x2250)
+        encoded = bytearray(enc(len(unwind)))
+        starts = {-1: 0}
+        for state, (previous, dest) in enumerate(unwind):
+            starts[state] = len(encoded)
+            encoded += enc(4*(len(encoded)-starts[previous]) + int(bool(dest)))
+            if dest:
+                encoded += struct.pack("<I", dest) + enc(0x128+state*4)
+        data[0x600:0x600+len(encoded)] = encoded
+        data[0x650] = 2*len(changes)
+        previous = 0x1000
+        for i, (ip, state) in enumerate(changes):
+            struct.pack_into("<BB", data, 0x651+i*2, 2*(ip-previous), 2*(state+1))
+            previous = ip
+        data[0x690] = len(blocks)*2
+        for i, (lo, hi, last, addr, handlers) in enumerate(blocks):
+            struct.pack_into("<3BI", data, 0x691+i*7, lo*2, hi*2, last*2, addr)
+            data[addr-0x1c00] = len(handlers)*2
+            for j, dest in enumerate(handlers):
+                struct.pack_into("<BI", data, addr-0x1c00+1+j*5, 0, dest)
+    return data
+
+
+def delegate(data, gate="b8 01 00 00 00 85 43 04"):
+    """A local language wrapper forwards all four parameters to the CRT."""
+    data = data.copy()
+    struct.pack_into("<I", data, 0x98+240+8, 0x200)
+    struct.pack_into("<I", data, 0x98+140, 36)
+    # HandlerData contains the FuncInfo RVA *and* a separate gate word.
+    data[0x5c0:0x5d0] = data[0x440:0x450]
+    struct.pack_into("<I", data, 0x408, 0x21c0)
+    struct.pack_into("<I", data, 0x5c8, 0x1100)
+    struct.pack_into("<I", data, 0x5d0, 3)
+    data[0x2c0] = 0xc3
+    code = bytearray.fromhex(
+        "53 55 56 57 41 56 48 83 ec 20 49 8b 59 38 48 89 d6 4d 89 c6 "
+        "48 89 cd 4c 89 ca 48 89 f1 4c 89 cf 4c 8d 43 04 e8")
+    code += struct.pack("<i", 0x10c0 - (0x1100 + len(code) + 4))
+    code += bytes.fromhex(gate)
+    code += bytes.fromhex("74 11 49 89 f9 4d 89 f0 48 89 f2 48 89 e9 e8")
+    code += struct.pack("<i", 0x10e0 - (0x1100 + len(code) + 4))
+    code += bytes.fromhex("48 83 c4 20 41 5e 5f 5e 5d 5b c3")
+    data[0x300:0x300+len(code)] = code
+    struct.pack_into("<III", data, 0x418, 0x1100, 0x1100 + len(code), 0x21e0)
+    data[0x5e0:0x5f0] = bytes.fromhex("01 0a 06 00 0a 32 06 e0 04 70 03 60 02 50 01 30")
+    return data
+
+
+def gnu_invoice():
+    data = invoice((), b"__gxx_personality_seh0")
+    data.extend(bytes(0x200))
+    struct.pack_into("<III", data, 0x98+240+40+8, 0x400, 0x2000, 0x400)
+    struct.pack_into("<II", data, 0x98+120, 0x2200, 60)
+    struct.pack_into("<5I", data, 0x600, 0x2250, 0, 0, 0x2290, 0x2140)
+    struct.pack_into("<5I", data, 0x614, 0x2270, 0, 0, 0x22a0, 0x22c0)
+    for pos in (0x540, 0x650):
+        struct.pack_into("<4Q", data, pos, 0x2170, 0x22e0, 0x2300, 0)
+    for pos in (0x670, 0x6c0):
+        struct.pack_into("<2Q", data, pos, 0x2320, 0)
+    struct.pack_into("16s20s", data, 0x690, b"libstdc++-6.dll", b"libgcc_s_seh-1.dll")
+    for pos, symbol in ((0x6e2, b"__cxa_rethrow"), (0x702, b"_ZTIi"), (0x722, b"_Unwind_Resume")):
+        data[pos:pos+len(symbol)] = symbol
+    # PC-relative indirect type_info, followed through a MinGW import cell.
+    struct.pack_into("<Q", data, 0x740, 0x140002150)
+    data[0x44c:0x45c] = bytes.fromhex("ff 9b 11 01 08 0d 05 18 01 18 06 20 00 01 00 00")
+    struct.pack_into("<i", data, 0x45c, 0x2340-0x205c)
+    data[0x218:0x21e] = bytes.fromhex("ff 15 2a 11 00 00")
+    data[0x220:0x226] = bytes.fromhex("ff 15 9a 12 00 00")
+    return data
+
+
+def gnu_dispatch():
+    """Two MinGW selectors with shared normal and exceptional exits."""
+    data = gnu_invoice()
+    struct.pack_into("<I", data, 0x600, 0x23a0)
+    for pos, symbol in ((0x762, b"__cxa_begin_catch"), (0x782, b"__cxa_end_catch"),
+                        (0x7da, b"_ZTId"), (0x7e2, b"__gxx_personality_seh0")):
+        data[pos:pos+len(symbol)] = symbol
+    for pos in (0x540, 0x7a0):
+        struct.pack_into("<7Q", data, pos, 0x23e0, 0x22e0, 0x2300, 0x2360, 0x2380, 0x23d8, 0)
+    struct.pack_into("<Q", data, 0x748, 0x140002168)
+    data[0x44c:0x459] = bytes.fromhex("ff 9b 15 01 04 0d 05 18 01 01 01 02 00")
+    struct.pack_into("<ii", data, 0x45c, 0x2348-0x205c, 0x2340-0x2060)
+    # Pass the exception object in RCX and the selector in RDX to a
+    # separate cold row. Each protected callback maps to the same cleanup.
+    data[0x218:0x220] = bytes.fromhex("48 89 c1 e9 30 00 00 00")
+    struct.pack_into("<I", data, 0x410, 0x1090)
+    data[0x4c0] = 0x19
+    struct.pack_into("<I", data, 0x4c8, 0x10d0)
+    data[0x4cc:0x4d8] = bytes.fromhex("ff ff 01 08 18 02 33 00 26 02 33 00")
+    data[0x250:0x25c] = bytes.fromhex("48 83 fa 01 74 0c 48 83 fa 02 74 14")
+    data[0x268:0x270] = bytes.fromhex("ff d6 eb 0c 90 90 90 90")
+    data[0x276:0x278] = bytes.fromhex("ff d7")
+    struct.pack_into("<Bi", data, 0x27e, 0xe9, 0x1012-0x1083)
+    for ip, slot in ((0x105c, 0x22c0), (0x1062, 0x2158), (0x1070, 0x2158), (0x1078, 0x2160),
+                     (0x1083, 0x2160), (0x1089, 0x22c0)):
+        struct.pack_into("<BBi", data, ip-0x0e00, 0xff, 0x15, slot-ip-6)
+    data[0x28f] = 0xcc
+    return data
+
+
+def check(exe, root):
+    path = root/"invoice.dll"
+
+    def query(data, *commands):
+        path.write_bytes(data)
+        return run(exe, path, commands or ["handlers entry"])
+
+    def targets(answer):
+        return [item["rva"] for item in answer["lines"]]
+
+    rows, first, second, raw, fragment, refs, outer, done = query(invoice(flags=1),
+        "handlers entry", "handlers 100d 2", "next", "asm @1 1", "explain 1018", "xref 10b0",
+        "handlers 1018", "handlers 1032")
+    assert "__C_specific_handler" in rows["scope"], rows
+    assert [item["rva"] for item in rows["lines"]] == [0x1080, 0x1018, 0x1032], rows
+    assert "filter for [+0x100d, +0x1018); scope #1 in #2; except +0x1018" in text(rows), rows
+    assert "except for [+0x100d, +0x1018); scope #1 in #2; filter +0x1080" in text(rows)
+    assert "EXCEPTION_EXECUTE_HANDLER" in text(rows) and first["lines"]+second["lines"] == rows["lines"]
+    assert raw["lines"][0]["rva"] == 0x1032 and fragment["lines"][0]["rva"] == 0x1018
+    assert [line["rva"] for line in refs["lines"]] == [0x1020], refs
+    assert outer["lines"] == rows["lines"][-1:] and not done["lines"], (outer, done)
+    normal, fallback, asm, both, origin = query(invoice(flags=1),
+        "calls entry", "calls 1020", "function-asm 1020 40", "function-asm entry,1020 40", "origin 1020,rcx")
+    assert [item["rva"] for item in normal["lines"]] == [0x100d], normal
+    assert [item["rva"] for item in fallback["lines"]] == [0x1020], fallback
+    assert asm["lines"][0]["rva"] == 0x1018 and 0x1020 in [r["rva"] for r in asm["lines"]], asm
+    entry, handler = (row["answer"]["lines"] for row in both["functions"])
+    assert 0x1020 not in [item["rva"] for item in entry] and handler == asm["lines"], both
+    assert [item["rva"] for item in origin["lines"][:2]] == [0x101d, 0x1018], origin
+    assert "Win64 arg8" not in text(origin), origin
+
+    # Clang emits equal-range nested records, a split outer scope and
+    # one-past-return-PC endpoints inside the instruction after each call.
+    split = [(0x100d, 0x1013, 0x1050, 0), (0x100d, 0x1013, 0x1080, 0x1032),
+             (0x1018, 0x1026, 0x1080, 0x1032)]
+    rows, = query(invoice(split))
+    assert [r["rva"] for r in rows["lines"]] == [0x1050, 0x1080, 0x1032, 0x1080, 0x1032], rows
+    assert "finally for [+0x100d, +0x1013); scope #1 in #2" in text(rows)
+    assert "except for [+0x1018, +0x1026); scope #3" in text(rows)
+    rows, = query(invoice([FINALLY], flags=2))
+    assert text(rows) == "finally for [+0x100d, +0x1018)", rows
+    rows, = query(invoice([OUTER], b"__GSHandlerCheck_SEH"))
+    assert "__GSHandlerCheck_SEH" in rows["scope"] and len(rows["lines"]) == 1, rows
+    private, refs = query(invoice(name=None), "handlers entry", "xref 10b0")
+    assert "unverified" in private["scope"] and len(private["lines"]) == 3
+    assert not refs["lines"], refs
+
+    # Two owners use the same personality. Only its identity can be cached.
+    shared = invoice()
+    shared[0x2c8] = 0xc3
+    shared[0x2e8:0x2f5] = bytes.fromhex("e8 b3 ff ff ff eb 05 e8 d4 ff ff ff c3")
+    struct.pack_into("<I", shared, 0x98+140, 36)
+    struct.pack_into("<III", shared, 0x418, 0x10e8, 0x10f5, 0x20d0)
+    for jump in (0x10ef, 0x10f0):
+        struct.pack_into("<7I", shared, 0x4d0, 9, 0x10d0, 1, 0x10e8, 0x10ef, 1, jump)
+        one, two = query(shared, "xref 10b0", "xref 10c8")
+        assert [r["rva"] for r in one["lines"]] == [0x1020], one
+        assert [r["rva"] for r in two["lines"]] == ([0x10ef] if jump == 0x10ef else []), two
+
+    # A cold handler is valid only when the chain names its exact owner.
+    cold = invoice([(0x100d, 0x1018, 1, 0x10f0)])
+    cold[0x2f0:0x2f6] = bytes.fromhex("b8 ff ff ff ff c3")
+    struct.pack_into("<I", cold, 0x98+140, 36)
+    struct.pack_into("<III", cold, 0x418, 0x10f0, 0x10f6, 0x20d0)
+    struct.pack_into("<IIII", cold, 0x4d0, 0x21, 0x1000, 0x1041, 0x2040)
+    rows, = query(cold)
+    assert rows["lines"][0]["rva"] == 0x10f0, rows
+    cold[0x4dc] = 0x44
+
+    # No partial results when a later record is malformed.
+    bad = [cold, invoice([INNER, INNER]), invoice([OUTER, INNER]), invoice([FINALLY], flags=1),
+           invoice([INNER], flags=2), invoice([OUTER], None), invoice(name=b"unrelated")]
+    for record in ((0x100e, 0x1032, 1, 0x1032), (0x1012, 0x1032, 1, 0x1032),
+                   (0x100d, 0x100d, 1, 0x1032), (0x100d, 0x10ff, 1, 0x1032),
+                   (0x100d, 0x1032, 0, 0x1032), (0x100d, 0x1032, 1, 0),
+                   (0x100d, 0x1032, 0x1051, 0), (0x100d, 0x1032, 0x2100, 0x1032),
+                   (0x100d, 0x1032, 1, 0x1018), (0x100d, 0x1032, 1, 0x1033),
+                   (0x100d, 0x1032, 1, 0x1050), (0x100d, 0x1032, 1, 0xffffffff)):
+        bad.append(invoice([INNER, record]))
+    for position, value in ((0x44c, 0xffffffff), (0x44c, 40), (0x98+240+40+36, 0xc0000040)):
+        sample = invoice()
+        struct.pack_into("<I", sample, position, value)
+        bad.append(sample)
+    for index, sample in enumerate(bad):
+        rows, = query(sample)
+        assert not rows["lines"] and "unresolved" in rows["scope"], (index, rows)
+
+    for version in (3, 4):
+        sample = cpp_invoice(version)
+        interior = bytearray(sample)
+        rows, left, gap, right, end = query(sample, "handlers entry", "handlers 100d", "handlers 1018",
+                                            "handlers 1020", "handlers 1026")
+        assert "state PCs [+0x100d, +0x1013), [+0x1020, +0x1026)" in text(rows), rows
+        assert left["lines"] == rows["lines"] == right["lines"], (left, gap, right)
+        assert not gap["lines"] and not end["lines"], (gap, end)
+        if version == 4:
+            assert "continues +0x102e, +0x103b" in text(rows), rows
+            interior[0x49e] = 2*0x19  # Continuation inside MOV.
+            sample[0x4d9] = 0xfe  # Last delta extends beyond the current function.
+        else:
+            struct.pack_into("<I", interior, 0x474, 0x100e)  # Cleanup inside CALL.
+            struct.pack_into("<I", sample, 0x4e0, 0x1001)  # Decreasing absolute IP.
+        for invalid in (sample, interior):
+            rows, = query(invalid)
+            assert not rows["lines"] and "unresolved" in rows["scope"], rows
+
+        sample = nested_cpp(version)
+        rows, deep, shallow, nested, idle, gap = query(sample, "handlers entry", "handlers 100d",
+            "handlers 1013", "handlers 1018", "handlers 1020", "handlers 1026")
+        assert "try #1 in try #3 (try state 1..7); clause 1/2" in text(rows), rows
+        assert "try #2 in catch of #1 (states 5..7)" in text(rows), rows
+        assert "rethrow at +0x1061; enclosing try #3" in text(rows), rows
+        assert "unwind state 4 -> 3; next cleanup state 2 at +0x10c0" in text(rows), rows
+        assert "unwind state 2 -> 1; next cleanup state 0 at +0x10b0" in text(rows), rows
+        assert targets(deep) == [0x1050, 0x1080, 0x10c8, 0x10b0, 0x10c0, 0x10a0], deep
+        assert targets(shallow) == [0x10c8, 0x10b0], shallow
+        assert targets(nested) == [0x10b8, 0x10c8, 0x10b0, 0x10c0], nested
+        assert targets(idle) == targets(deep)[:-1] and not gap["lines"], (idle, gap)
+
+        # Two predecessors reach the same call. Keep the null arguments
+        # together only when a single path actually prepared both.
+        joined = sample.copy()
+        struct.pack_into("<I", joined, 0x410, 0x1072)
+        joined[0x259:0x26f] = bytes.fromhex(
+            "85 c0 74 05 48 89 d1 eb 06 33 d2 33 c9 eb 00 ff 15 da 10 00 00 c3")
+        rows, = query(joined)
+        assert "possible rethrow at +0x1068; enclosing try #3" in text(rows), rows
+        joined[0x25d:0x260] = bytes.fromhex("33 d2 90")
+        joined[0x262:0x264] = bytes.fromhex("90 90")
+        rows, = query(joined)
+        assert "rethrow" not in text(rows), rows
+        joined[0x259:0x272] = bytes.fromhex(
+            "85 c0 74 0a 33 d2 33 c9 ff 15 e1 10 00 00 33 d2 33 c9 ff 15 d7 10 00 00 c3")
+        rows, = query(joined)
+        for site in ("1061", "106b"):
+            assert f"rethrow at +0x{site}; enclosing try #3" in text(rows), rows
+        sample[0x25e] = 0xc0  # XOR EAX,EAX leaves RDX unknown.
+        rows, = query(sample)
+        assert "rethrow" not in text(rows) and targets(rows) == [0x1050, 0x1080, 0x10b8, 0x10c8,
+                                                               0x10b0, 0x10c0, 0x10a0], rows
+        if version == 3:
+            struct.pack_into("<I", sample, 0x610, 2)  # State 2 points to itself.
+        else:
+            sample[0x608] = 8  # Backlink points inside the encoded object offset.
+        rows, = query(sample)
+        assert not rows["lines"] and "unresolved" in rows["scope"], rows
+
+    # Each separated IP map starts from its own .pdata row. A cold query
+    # first must yield the same ranges as one starting at the owner.
+    split = split_cpp()
+    cold, hot, gap, end, resume, refs = query(split, "handlers 10ea", "handlers 100d",
+        "handlers 10e8", "handlers 10ef", "function-asm 10f4 8", "xref 10b0")
+    assert cold["lines"] == hot["lines"] and "state PCs [+0x100d, +0x1041), [+0x10ea, +0x10ef)" in text(cold)
+    assert not gap["lines"] and not end["lines"], (gap, end)
+    assert targets(resume)[:2] == [0x10f4, 0x10f9] and targets(refs) == [0x10f4], (resume, refs)
+    # No state changes in the cold epilogue. Its chain still verifies
+    # the owner and both image-relative slots belong to the same function.
+    two = split.copy()
+    two[0x5b0], two[0x499] = 2, 0x28
+    struct.pack_into("<I", two, 0x4a2, 0x1032)
+    cold, hot, rows = query(two, "function-asm 10f4 4", "function-asm 1032 4", "handlers 10ea")
+    assert targets(cold)[0] == 0x10f4 and targets(hot)[0] == 0x1032 and not rows["lines"], (cold, hot, rows)
+    foreign, same_handler, relative = two.copy(), split.copy(), split.copy()
+    struct.pack_into("<I", foreign, 0x4a2, 0x1080)  # A second, unrelated PC.
+    struct.pack_into("<I", same_handler, 0x420, 0x2040)  # Same data, separate owner.
+    struct.pack_into("<H", relative, 0x49e, (0xf4 << 2) | 1)
+    relative[0x499] = 0x10  # Ambiguous continuation base.
+    cases = [foreign, same_handler, relative]
+    # Wrong chain, interior segment base, runaway state delta, interior
+    # continuation and a valid map that never witnesses the try.
+    for pos, val in ((0x5ac, 0x44), (0x5b9, 0xe9), (0x5d1, 0x60), (0x49e, 0xf5), (0x4d2, 0)):
+        bad = split.copy()
+        bad[pos] = val
+        if pos == 0x4d2:
+            bad[0x5d2] = 0
+        cases.append(bad)
+    for i, bad in enumerate(cases):
+        rows, refs = query(bad, "handlers entry", "xref 10b0")
+        assert ("unverified" in rows["scope"] or "unresolved" in rows["scope"]) and not refs["lines"], (i, rows, refs)
+
+    # Some optimized funclets omit all IP ranges. The sole explicit
+    # resume slot still needs an independently verified catch returning 0.
+    empty = split.copy()
+    empty[0x5b0] = 0
+    empty[0x4c0] = 0x19
+    struct.pack_into("<II", empty, 0x4c8, 0x10d0, 0x2060)
+    struct.pack_into("<BIB", empty, 0x460, 1, 0, 0x70)
+    empty[0x259:0x269] = bytes.fromhex("b8 00 00 00 00 48 83 c4 20 5d c3 cc cc cc cc cc")
+    rows, resume, refs = query(empty, "handlers entry", "function-asm 10f4 4", "xref 10b0")
+    assert "catch returns slot 0; protected PCs unknown" in rows["scope"] and "state PCs" not in text(rows), rows
+    assert targets(resume)[0] == 0x10f4 and targets(refs) == [0x10f4], (resume, refs)
+    # A leaf catch may have an ordinary unwind record with no FuncInfo.
+    # Both PUSH and SUB must then match the actual unwind operations.
+    leaf = empty.copy()
+    leaf[0x4c0] = 1
+    rows, refs = query(leaf, "handlers entry", "xref 10b0")
+    assert "protected PCs unknown" in rows["scope"] and targets(refs) == [0x10f4], (rows, refs)
+
+    # Two independent clauses each return their own slot zero. They
+    # write the same parent-frame result, one from a constant and the
+    # other from the exception object. Their two resume thunks converge
+    # on a load and a receipt call in a separate chained fragment.
+    siblings = leaf.copy()
+    struct.pack_into("<I", siblings, 0x98+240+8, 0x120)
+    struct.pack_into("<I", siblings, 0x98+140, 48)
+    struct.pack_into("<6I", siblings, 0x418, 0x1080, 0x109b, 0x20c0, 0x10e8, 0x1102, 0x21a0)
+    siblings[0x5f0:0x5f3] = b".H\0"
+    struct.pack_into("<BBIIIBII", siblings, 0x498, 4, 0x1a, 0x21e0, 0x1050, 0x1018, 0x18, 0x1080, 0x1032)
+    siblings[0x259:0x269] = bytes.fromhex("c7 45 48 ff ff ff ff 33 c0 48 83 c4 20 5d c3 cc")
+    siblings[0x280:0x289] = siblings[0x250:0x259]
+    siblings[0x289:0x29b] = bytes.fromhex("48 8b 45 20 8b 48 08 89 4d 48 33 c0 48 83 c4 20 5d c3")
+    siblings[0x218:0x21d] = bytes.fromhex("e9 d7 00 00 00")
+    siblings[0x232:0x237] = bytes.fromhex("e9 bd 00 00 00")
+    siblings[0x2f4:0x302] = bytes.fromhex("8b 5c 24 48 e8 b3 ff ff ff e9 39 ff ff ff")
+    rows, first, second, refs = query(siblings, "handlers entry", "function-asm 1018 8",
+                                      "function-asm 1032 8", "xref 10b0")
+    assert "each catch returns slot 0; protected PCs unknown" in rows["scope"], rows
+    for start, route in ((0x1018, first), (0x1032, second)):
+        assert targets(route)[0] == start and {0x10f4, 0x10f8, 0x103b} <= set(targets(route)), route
+    assert targets(refs) == [0x10f8], refs
+    # Neither clause may promote a shared exit with a damaged unwind
+    # proof, an unrelated write/read, wrong width, call or foreign hop.
+    for pos, val in ((0x4c4, 5), (0x4c5, 0x42), (0x4c7, 0x30), (0x291, 0x4b),
+                     (0x292, 0x50), (0x294, 0xc9), (0x2f7, 0x50), (0x2f4, 0x8a), (0x218, 0xe8), (0x5ac, 0x44)):
+        bad = siblings.copy()
+        bad[pos] = val
+        rows, refs = query(bad, "handlers entry", "xref 10b0")
+        assert "unverified" in rows["scope"] and not refs["lines"], (pos, rows, refs)
+
+    # Wrong slot, unbalanced restore, overwritten RAX, interrupt, absent
+    # catch metadata, ambiguous slots, and an explicitly inactive map.
+    for pos, val in ((0x25a, 1), (0x261, 0x28), (0x262, 0x58), (0x263, 0xcc),
+                     (0x460, 0), (0x499, 0x28), (0x5b0, 4)):
+        bad = empty.copy()
+        struct.pack_into("<I", bad, 0x4a2, 0x1032)
+        bad[pos] = val
+        bad[0x4d2] = bad[0x5d2] = 0
+        rows, refs = query(bad, "handlers entry", "xref 10b0")
+        assert "unverified" in rows["scope"] and not refs["lines"], (pos, rows, refs)
+
+    # A returning FH3 catch gives the runtime a continuation PC in RAX.
+    # The normal entry skips the receipt call at 1020.
+    returning = cpp_invoice(3)
+    returning[0x4c0] = 0x19
+    struct.pack_into("<II", returning, 0x4c8, 0x10d0, 0x2050)
+    returning[0x259:0x266] = bytes.fromhex("48 8d 05 c0 ff ff ff 48 83 c4 20 5d c3")
+    for version, data in ((3, returning), (4, cpp_invoice(4))):
+        wrapped = delegate(data)
+        rows, refs = query(wrapped, "handlers entry", "xref 10b0")
+        assert f"MSVC FH{version}" in rows["scope"] and "continues" in text(rows), rows
+        if version == 3:
+            assert targets(refs) == [0x1020], refs
+        # A direct IAT call delegates to the same CRT. Check the wrapper's
+        # skip target after the extra byte in CALL [RIP+disp32].
+        indirect = wrapped.copy()
+        indirect[0x345:0x350] = indirect[0x344:0x34f]
+        indirect[0x33f:0x345] = bytes.fromhex("ff 15 fb 0f 00 00")
+        indirect[0x332] += 1
+        indirect[0x41c] += 1
+        rows, = query(indirect)
+        assert f"MSVC FH{version}" in rows["scope"] and "continues" in text(rows), rows
+        # A constant mask of one cannot delegate if only bit two is set.
+        wrapped[0x5d0] = 2
+        rows, refs = query(wrapped, "handlers entry", "xref 10b0")
+        assert "unresolved" in rows["scope"] and not refs["lines"], (rows, refs)
+        wrapped[0x5d0] = 3
+        # Wrong dispatcher field, value instead of address, empty mask,
+        # interior target, or the wrong fourth argument at the final call.
+        for pos, byte in ((0x30d, 0x30), (0x321, 0x8b), (0x32a, 0), (0x332, 0x10), (0x335, 0xf1)):
+            damaged = wrapped.copy()
+            damaged[pos] = byte
+            rows, refs = query(damaged, "handlers entry", "xref 10b0")
+            assert not refs["lines"], (pos, rows, refs)
+            if version == 3:
+                assert "continues" not in text(rows), rows
+            else:
+                assert "unverified" in rows["scope"], rows
+    # Identical wrapper and FuncInfo, different per-row gate words.
+    shared_gate = delegate(returning)
+    shared_gate[0x5a0:0x5b0] = shared_gate[0x4c0:0x4d0]
+    struct.pack_into("<I", shared_gate, 0x414, 0x21a0)
+    struct.pack_into("<I", shared_gate, 0x5a8, 0x1100)
+    for mask in (1, 2):
+        shared_gate[0x5b0] = mask
+        rows, refs = query(shared_gate, "handlers entry", "xref 10b0")
+        assert ("continues +0x1020" in text(rows)) == (mask == 1), rows
+        assert targets(refs) == ([0x1020] if mask == 1 else []), refs
+
+    # Two compiler spellings of the phase selection. Both read the
+    # exception flags through RBP and the gate through HandlerData.
+    for gate in ("8b 45 04 24 66 f6 d8 b8 01 00 00 00 45 1b c9 41 f7 d9 44 03 c8 44 85 4b 04",
+                 "44 8b 5b 04 41 b8 01 00 00 00 44 8b 55 04 41 8b c3 41 23 c0 41 83 e3 02 "
+                 "41 80 e2 66 44 0f 44 d8 45 85 db"):
+        guarded = delegate(returning, gate)
+        guarded[0x5d0] = 2
+        rows, refs = query(guarded, "handlers entry", "xref 10b0")
+        assert "continues +0x1020" in text(rows) and targets(refs) == [0x1020], (gate, rows, refs)
+        guarded[0x5d0] = 0
+        for bad in (delegate(returning, gate.replace(" 66 ", " 00 ")), guarded):
+            rows, refs = query(bad, "handlers entry", "xref 10b0")
+            assert "continues" not in text(rows) and not refs["lines"], (gate, rows, refs)
+
+    rows, refs = query(returning, "handlers entry", "xref 10b0")
+    assert "continues +0x1020" in text(rows) and targets(refs) == [0x1020], (rows, refs)
+    for pos, value in ((0x25c, 0xc1), (0x25b, 0x0d), (0x4c0, 1), (0x4cc, 0x60)):
+        invalid = bytearray(returning)
+        invalid[pos] = value  # Interior PC, wrong register, absent or unrelated FuncInfo.
+        rows, refs = query(invalid, "handlers entry", "xref 10b0")
+        assert "continues" not in text(rows) and targets(rows) == [0x1050] and not refs["lines"], (rows, refs)
+
+    # Two FH3 return PCs share ADD RSP / POP / RET. The first path
+    # explicitly jumps over breakpoint padding. A jump *into* that
+    # padding must never be treated as a return through the other path.
+    shared = returning.copy()
+    struct.pack_into("<I", shared, 0x410, 0x1079)
+    shared[0x259:0x279] = bytes.fromhex(
+        "85 c0 74 0c 48 8d 05 bc ff ff ff eb 0d cc cc cc "
+        "48 8d 05 c2 ff ff ff 90 90 90 48 83 c4 20 5d c3")
+    rows, refs = query(shared, "handlers entry", "xref 10b0")
+    assert "continues +0x1020, +0x1032" in text(rows) and targets(refs) == [0x1020], (rows, refs)
+    for pos, valid_pc, calls in ((0x260, "1032", []), (0x26c, "1020", [0x1020])):
+        interior = shared.copy()
+        interior[pos] += 1
+        rows, refs = query(interior, "handlers entry", "xref 10b0")
+        assert text(rows).endswith(f"continues +0x{valid_pc}") and targets(refs) == calls, (rows, refs)
+    for displacement in (0, 0x13, 0xfe):  # INT3, foreign RET, or a local cycle.
+        blocked = shared.copy()
+        blocked[0x265], blocked[0x279] = displacement, 0xc3
+        rows, refs = query(blocked, "handlers entry", "xref 10b0")
+        assert "continues +0x1032" in text(rows) and "continues +0x1020" not in text(rows) and not refs["lines"], (rows, refs)
+    shared[0x271:0x273] = bytes.fromhex("31 c0")
+    shared[0x265] = 0x0b
+    rows, refs = query(shared, "handlers entry", "xref 10b0")
+    assert "continues" not in text(rows) and not refs["lines"], (rows, refs)
+
+    # Three FH3 exits share one epilogue. This count is independent of
+    # the two continuation slots in an FH4 metadata record.
+    triple = returning.copy()
+    struct.pack_into("<I", triple, 0x410, 0x1080)
+    triple[0x259:0x280] = bytes.fromhex(
+        "85 c0 74 0d 78 14 48 8d 05 ba ff ff ff eb 12 cc cc "
+        "48 8d 05 c1 ff ff ff eb 07 48 8d 05 9e ff ff ff 48 83 c4 20 5d c3")
+    rows, last = query(triple, "handlers entry", "function-asm 1032 8")
+    assert "continues +0x1020, +0x1018, +0x1032" in text(rows), rows
+    assert "resume after catch" in last["scope"] and targets(last)[0] == 0x1032, last
+
+    # FH4 catch funclets own a separate state space. Their inner catches
+    # can be reached through the parent descriptor, but protect different PCs.
+    child = cpp_invoice(4)
+    child[0x4c0] = 0x19
+    struct.pack_into("<II", child, 0x4c8, 0x10d0, 0x2060)
+    struct.pack_into("<BIIB", child, 0x460, 0x11, 0x20a8, 0x20b0, 0x70)
+    struct.pack_into("<4BI", child, 0x4a8, 2, 0, 0, 2, 0x20b5)
+    child[0x4b0:0x4b5] = bytes([4, 0x1a, 2, 12, 0])
+    struct.pack_into("<BBI", child, 0x4b5, 2, 0, 0x1080)
+    parent, inner = query(child, "handlers 100d", "handlers 105d")
+    assert "nested catch +0x1080" in text(parent) and targets(parent) == [0x1050], parent
+    assert targets(inner) == [0x1080] and "state PCs [+0x105d, +0x1063)" in text(inner), inner
+    # The handler returns directly on the normal path. A nested throw
+    # resumes at +105b and reaches a call not visited from either parent.
+    resumed = child.copy()
+    resumed[0x259:0x25d] = bytes.fromhex("eb 08 90 90")
+    struct.pack_into("<BBIB", resumed, 0x4b5, 2, 0x10, 0x1080, 2*0x0b)
+    entry, inner, refs = query(resumed, "function-asm 1050 20", "function-asm 105b 8", "xref 10c0")
+    assert 0x105d not in targets(entry) and targets(inner)[0] == 0x105b, (entry, inner)
+    assert "resume after catch" in inner["scope"] and targets(refs) == [0x105d], (inner, refs)
+    for pos, value in ((0x4b2, 4), (0x4bb, 2*0x0e), (0x4b6, 0x20)):
+        # Absent protected state, interior PC, or a second, foreign PC.
+        bad = resumed.copy()
+        bad[pos] = value
+        bad[0x4bc] = 2*0x60
+        inner, refs = query(bad, "function-asm 105b 8", "xref 10c0")
+        assert targets(inner)[0] == 0x1050 and not refs["lines"], (pos, inner, refs)
+
+    # No explicit parent slots. Two LEA instructions feed the same RET,
+    # one reachable only from the child catch's own verified continuation.
+    combined = resumed.copy()
+    combined[0x499] = 0
+    combined[0x4b1] = combined[0x4b3] = 2*9
+    combined[0x4bb] = 2*0x12
+    struct.pack_into("<I", combined, 0x410, 0x106f)
+    combined[0x259:0x26f] = bytes.fromhex(
+        "48 8d 05 d2 ff ff ff eb 07 48 8d 05 b7 ff ff ff 48 83 c4 20 5d c3")
+    rows, outer, inner, refs = query(combined, "handlers entry", "function-asm 1020 8",
+                                      "function-asm 1062 8", "xref 10b0")
+    assert "continues +0x1032, +0x1020" in text(rows) and "continues +0x1062" in text(rows), rows
+    assert targets(outer)[0] == 0x1020 and targets(inner)[0] == 0x1062 and targets(refs) == [0x1020]
+    for pos, value in ((0x265, 0xb8), (0x264, 0x0d), (0x4b2, 4), (0x460, 0x10), (0x499, 0x10)):
+        # Interior return PC, wrong register, missing child evidence or an
+        # explicit parent continuation array (RAX is then an index).
+        bad = combined.copy()
+        bad[pos] = value
+        rows, refs = query(bad, "handlers entry", "xref 10b0")
+        resumes = text(rows).partition("continues ")[2].partition(";")[0]
+        assert "+0x1020" not in resumes and not refs["lines"], (pos, rows, refs)
+        if pos in (0x264, 0x265):
+            assert "continues +0x1032" in text(rows), rows
+        if pos == 0x499:
+            assert "continues +0x102e" in text(rows), rows
+    combined[0x269:0x271] = bytes.fromhex("33 c0 48 83 c4 20 5d c3")
+    struct.pack_into("<I", combined, 0x410, 0x1071)
+    rows, refs = query(combined, "handlers entry", "xref 10b0")
+    assert "continues" not in text(rows).partition("nested")[0] and not refs["lines"], (rows, refs)
+    child[0x460] = 0x10
+    parent, = query(child)
+    assert "nested" not in text(parent) and targets(parent) == [0x1050], parent
+
+    gnu = gnu_invoice()
+    inner, outer = query(gnu, "handlers 100d", "handlers 1018")
+    assert targets(inner) == [0x1018] and "catch type#1 (int)" in text(inner), inner
+    assert "rethrow at +0x1018 -> landing pad +0x1020" in text(inner), inner
+    assert targets(outer) == [0x1020] and "resumes unwind at +0x1020" in text(outer), outer
+    assert "rethrow" not in text(outer), outer
+    cold = bytearray(gnu)
+    cold[0x218:0x21d] = bytes.fromhex("e9 33 00 00 00")
+    cold[0x250:0x25e] = bytes.fromhex("ff 15 f2 10 00 00 cc cc ff 15 62 12 00 00")
+    cold[0x4c0] = 0x19
+    struct.pack_into("<I", cold, 0x4c8, 0x10d0)
+    cold[0x4cc:0x4d4] = bytes.fromhex("ff ff 01 04 00 06 08 00")
+    edge, = query(cold, "handlers 100d")
+    assert "jumps +0x1050; rethrow at +0x1050 -> landing pad +0x1058" in text(edge), edge
+    struct.pack_into("<I", cold, 0x4c8, 0x10b0)
+    edge, = query(cold, "handlers 100d")
+    assert "jumps +0x1050" in text(edge) and "rethrow" not in text(edge), edge
+    gnu[0x740] += 1  # Not the start of the import slot.
+    gnu[0x690] = ord("x")  # Same helper name in an unrelated DLL.
+    rows, = query(gnu)
+    assert "catch type#1;" in text(rows) and "rethrow" not in text(rows), rows
+
+    dispatch = gnu_dispatch()
+    hot, cold, shared = query(dispatch, "handlers entry", "handlers 1068", "function-asm 1012 8")
+    assert "catch type#1 (int), catch type#2 (double)" in text(hot), hot
+    for selector, begin, call in ((1, "1062", "1068"), (2, "1070", "1076")):
+        assert (f"selector {selector} -> begin_catch +0x{begin}; if +0x{call} throws -> landing pad +0x1083; "
+                "on return end_catch +0x1078 -> +0x1012") in text(hot), hot
+    assert "end_catch at +0x1083; resumes unwind at +0x1089" in text(cold), cold
+    assert targets(shared)[0] == 0x1000, shared  # A normal JMP does not become another EH root.
+    # Computing the result after a protected call does not terminate
+    # the catch. An unverified split or an altered SP still does.
+    for body, normal in (("8d 58 02 eb 09 90", True), ("f2 0f 2c c0 eb 08", True),
+                         ("83 e8 03 eb 09 90", True), ("48 83 c4 20 eb 08", False),
+                         ("85 c0 74 04 eb 08", False), ("ff d7 01 d8 eb 08", False)):
+        adjusted = dispatch.copy()
+        adjusted[0x26a:0x270] = bytes.fromhex(body)
+        rows, = query(adjusted)
+        first, second = text(rows).split("selector 2")
+        assert ("on return end_catch +0x1078 -> +0x1012" in first) == normal, rows
+        assert "on return end_catch +0x1078 -> +0x1012" in second, rows
+    repeated = dispatch.copy()
+    repeated[0x26a:0x270] = bytes.fromhex("ff d7 01 d8 eb 08")
+    repeated[0x4d1] = 4  # Both calls in the first LSDA interval.
+    rows, = query(repeated)
+    assert ("if +0x1068 or +0x106a throws -> landing pad +0x1083; "
+            "on return end_catch +0x1078 -> +0x1012") in text(rows), rows
+
+    # TEST ECX,ECX selects a rethrow on the taken side. The callback
+    # on the other side and the rethrow share the cold cleanup pad.
+    guarded = dispatch.copy()
+    struct.pack_into("<I", guarded, 0x410, 0x1097)
+    guarded[0x268:0x270] = bytes.fromhex("85 c9 78 24 ff d6 eb 08")
+    guarded[0x290:0x297] = bytes.fromhex("ff 15 b2 10 00 00 cc")
+    guarded[0x4cf:0x4dc] = bytes.fromhex("0c 1c 02 33 00 26 02 33 00 40 06 33 00")
+    rows, = query(guarded)
+    first, second = text(rows).split("selector 2")
+    assert "js at +0x106a (ecx < 0) taken [rethrow +0x1090 -> landing pad +0x1083]" in first, rows
+    assert "if +0x106c throws -> landing pad +0x1083; on return end_catch +0x1078 -> +0x1012" in first, rows
+    assert "rethrow" not in second and "end_catch +0x1078 -> +0x1012" in second, rows
+    # Inverted decision, with a short jump from the fallthrough to the
+    # rethrow. Never infer the throwing arm from address order.
+    inverted = guarded.copy()
+    inverted[0x268:0x270] = bytes.fromhex("83 fb 25 75 09 eb 21 90")
+    inverted[0x4cf:0x4d8] = bytes.fromhex("08 26 02 33 00 40 06 33 00")
+    rows, = query(inverted)
+    assert "jnz at +0x106b (ebx != 0x25) taken" in text(rows), rows
+    branch = text(rows).split("jnz at +0x106b")[-1].partition("selector 2")[0]
+    assert "end_catch +0x1078 -> +0x1012" in branch.partition("fallthrough")[0], rows
+    assert "rethrow +0x1090 -> landing pad +0x1083" in branch.partition("fallthrough")[2], rows
+    # Two protected operations may instead rejoin one end_catch.
+    merged = guarded.copy()
+    merged[0x290:0x297] = bytes.fromhex("f7 d9 ff d7 eb e2 cc")
+    merged[0x4d8:0x4dc] = bytes.fromhex("42 02 33 00")
+    rows, = query(merged)
+    first = text(rows).partition("selector 2")[0]
+    assert "if +0x1092 throws" in first and "if +0x106c throws" in first, rows
+    assert "shared end_catch +0x1078 -> +0x1012" in first, rows
+    # Unsupported flag dependency, loop, interior target, wrong helper,
+    # clipped throw site, interrupt, or a resume inside another instruction.
+    for pos, val in ((0x26a, 0x72), (0x26b, 0xfc), (0x26b, 0x25), (0x292, 0xba),
+                     (0x4d9, 5), (0x290, 0xcc), (0x27f, guarded[0x27f]+1)):
+        bad = guarded.copy()
+        bad[pos] = val
+        rows, = query(bad)
+        first = text(rows).split("selector 1")[-1].partition("selector 2")[0]
+        assert "begin_catch +0x1062" in first and "fallthrough" not in first and "end_catch" not in first, (pos, rows)
+    # A negative value rethrows. Otherwise CMP selects one of two
+    # callbacks that converge on the same end_catch. Validate every leaf.
+    tree = guarded.copy()
+    tree[0x20e] = 0xae
+    struct.pack_into("<I", tree, 0x410, 0x10a8)
+    tree[0x268:0x270] = bytes.fromhex("85 c9 79 2c eb 22 90 90")
+    tree[0x297:0x2a8] = bytes.fromhex("90 83 f9 14 7f 07 ff d6 eb d7 90 90 90 ff d7 eb d0")
+    tree[0x4cf:0x4e0] = bytes.fromhex("10 26 02 33 00 40 06 33 00 4d 02 33 00 54 02 33 00")
+    rows, = query(tree)
+    first = text(rows).partition("selector 1")[2].partition("selector 2")[0]
+    assert "jns at +0x106a (ecx >= 0) taken [jnle at +0x109b (ecx > 0x14)" in first, rows
+    assert "if +0x10a4 throws" in first and "if +0x109d throws" in first, rows
+    assert "shared end_catch +0x1078 -> +0x1012" in first and "rethrow +0x1090" in first, rows
+    for pos, val in ((0x29c, 0xfb), (0x29c, 8), (0x2a4, 0xcc), (0x4dd, 1)):
+        bad = tree.copy()
+        bad[pos] = val
+        rows, = query(bad)
+        first = text(rows).partition("selector 1")[2].partition("selector 2")[0]
+        assert "begin_catch +0x1062" in first and "taken" not in first and "end_catch" not in first, (pos, rows)
+
+    # Two nested catches release their state before an enclosing
+    # handler runs. The cold fragment has its own empty, valid LSDA.
+    linked = dispatch.copy()
+    linked[0x218:0x220] = bytes.fromhex("e9 33 00 00 00 90 90 90")
+    linked[0x455:0x459] = bytes.fromhex("00 01 01 00")  # cleanup followed by catch int
+    linked[0x4cc:0x4d0] = bytes.fromhex("ff ff 01 00")
+    step = bytes.fromhex("48 89 44 24 28 ff 15 05 11 00 00 48 8b 44 24 28")
+    linked[0x250:0x270] = step * 2
+    struct.pack_into("<i", linked, 0x267, 0x2160-0x106b)
+    linked[0x270:0x284] = bytes.fromhex("48 89 c1 ff 15 df 10 00 00 ff 15 e1 10 00 00 e9 8e ff ff ff")
+    rows, = query(linked)
+    assert ("selector 1 -> end_catch +0x1055 -> end_catch +0x1065 -> begin_catch +0x1073; "
+            "end_catch +0x1079 -> +0x1012") in text(rows), rows
+    for pos, val in ((0x25f, 0x30), (0x254, 0x18), (0x257, 0x0d), (0x25b, 0x40),
+                     (0x25d, 0x4c), (0x455, 1), (0x272, 0xc2)):
+        bad = linked.copy()
+        bad[pos] = val
+        rows, = query(bad)
+        assert "begin_catch +0x1073" not in text(rows), (pos, rows)
+
+    # MinGW -O2 can invoke destructors before selecting the catch.
+    # Both the exception and the selector cross an unknown callback.
+    # Dispatch depends on the original values remaining in their slots.
+    saved = linked.copy()
+    saved[0x455:0x459] = dispatch[0x455:0x459]
+    saved[0x250:0x290] = b"\x90"*64
+    saved[0x250:0x271] = bytes.fromhex(
+        "48 89 54 24 28 89 e9 48 89 44 24 20 ff d7 48 8b 54 24 28 "
+        "4c 8b 44 24 20 48 83 fa 01 74 0c 4c 89 c1")
+    saved[0x277:0x27d] = bytes.fromhex("eb 0a 90 4c 89 c1")
+    for ip, slot in ((0x1071, 0x2158), (0x107d, 0x2158), (0x1083, 0x2160)):
+        struct.pack_into("<BBi", saved, ip-0xe00, 0xff, 0x15, slot-ip-6)
+    struct.pack_into("<Bi", saved, 0x289, 0xe9, 0x1012-0x108e)
+    rows, normal = query(saved, "handlers entry", "function-asm 1012 8")
+    assert ("if +0x105c returns preserving [rsp+0x20] and [rsp+0x28] "
+            "[selector 1 -> begin_catch +0x107d; end_catch +0x1083 -> +0x1012; "
+            "selector 2 -> begin_catch +0x1071; end_catch +0x1083 -> +0x1012]") in text(rows), rows
+    assert targets(normal)[0] == 0x1000 and targets(rows) == [0x1018], rows
+    # Off-frame, overlapping, home-area, misaligned or partial stores,
+    # unknown stack base, swapped loads, wrong frame size or stale RDX.
+    for pos, val in ((0x254, 0x30), (0x25b, 0x28), (0x25b, 0x18), (0x25b, 0x24),
+                     (0x257, 0x40), (0x25a, 0x25), (0x262, 0x20), (0x267, 0x28),
+                     (0x209, 0x28), (0x260, 0x4c), (0x25d, 0xd0), (0x4c8, 0xb0)):
+        bad = saved.copy()
+        bad[pos] = val
+        rows, = query(bad)
+        assert "returns preserving" not in text(rows) and "selector " not in text(rows), (pos, rows)
+    bad = saved.copy()
+    bad[0x279] = 0x66  # A prefix makes the first branch enter an instruction interior.
+    rows, = query(bad)
+    assert "selector 1" not in text(rows) and "selector 2 -> begin_catch +0x1071" in text(rows), rows
+
+    # Two callbacks, with the object in a nonvolatile register and
+    # the selector compared in its original slot. Only a typed handler
+    # with an explicit cleanup has an unmatched-selector unwind route.
+    pair = linked.copy()
+    pair[0x218:0x220] = bytes.fromhex("48 89 c3 e9 30 00 00 00")
+    pair[0x250:0x290] = b"\x90"*64
+    pair[0x250:0x26e] = bytes.fromhex(
+        "48 89 54 24 28 b9 0b 00 00 00 ff d7 b9 0a 00 00 00 ff d6 "
+        "48 89 d9 48 83 7c 24 28 01 75 14")
+    pair[0x274:0x276] = bytes.fromhex("8b 18")
+    for ip, slot in ((0x106e, 0x2158), (0x1076, 0x2160), (0x1082, 0x22c0)):
+        struct.pack_into("<BBi", pair, ip-0xe00, 0xff, 0x15, slot-ip-6)
+    struct.pack_into("<Bi", pair, 0x27d, 0xe9, 0x1012-0x1082)
+    rows, = query(pair)
+    assert ("if +0x105a and +0x1061 return preserving rbx and [rsp+0x28] "
+            "[selector 1 -> begin_catch +0x106e; end_catch +0x1076 -> +0x1012; "
+            "cleanup path -> resume unwind +0x1082]") in text(rows), rows
+    # Volatile save, partial copy, call via the exception register,
+    # overwrite between calls, changed SP, or a different selector slot.
+    for pos, val in ((0x21a, 0xc1), (0x218, 0x40), (0x25b, 0xd3),
+                     (0x25c, 0xbb), (0x25c, 0xbc), (0x26a, 0x20)):
+        bad = pair.copy()
+        bad[pos] = val
+        rows, = query(bad)
+        assert "return preserving" not in text(rows) and "selector " not in text(rows), (pos, rows)
+    catch_all = pair.copy()
+    struct.pack_into("<I", catch_all, 0x460, 0)
+    catch_all[0x250:0x255] = b"\x90"*5
+    catch_all[0x266:0x26e] = bytes.fromhex("bb ff ff ff ff 90 90 90")  # EBX killed after copy to RCX.
+    rows, = query(catch_all)
+    assert "return preserving rbx [selector 1 -> begin_catch +0x106e" in text(rows), rows
+    assert "cleanup path" not in text(rows), rows
+    catch_all[0x266] = 0xb9
+    rows, = query(catch_all)
+    assert "return preserving" not in text(rows), rows
+    pair[0x454] = 0
+    rows, = query(pair)
+    assert "return preserving rbx and [rsp+0x28] [cleanup path -> resume unwind +0x1082]" in text(rows), rows
+
+    pure = linked.copy()
+    pure[0x454] = 0
+    struct.pack_into("<i", pure, 0x275, 0x22c0-0x1079)
+    rows, = query(pure)
+    assert "end_catch at +0x1055; next end_catch at +0x1065; resumes unwind at +0x1073" in text(rows), rows
+    pure[0x260:0x265] = bytes.fromhex("74 0e 90 90 90")
+    rows, = query(pure)
+    assert "next end_catch" not in text(rows), rows
+
+    # An explicit cleanup with no matching type unwinds instead. A
+    # catch-all leaves no unmatched selector to which this could apply.
+    mixed = linked.copy()
+    mixed[0x250:0x270] = bytes.fromhex(
+        "48 83 fa 01 74 1a 48 89 44 24 28 ff 15 ff 10 00 00 "
+        "48 8b 4c 24 28 ff 15 54 12 00 00 90 90 90 90")
+    rows, = query(mixed)
+    assert "selector 1 -> begin_catch +0x1073" in text(rows), rows
+    assert "cleanup path -> end_catch +0x105b -> resume unwind +0x1066" in text(rows), rows
+    struct.pack_into("<I", mixed, 0x460, 0)
+    rows, = query(mixed)
+    assert "cleanup path" not in text(rows), rows
+    for pos, value in ((0x21a, 0xc2), (0x252, 0xfb), (0x4c8, 0xb0), (0x690, ord("x"))):
+        # Lost selector, different compare, unrelated cold frame or wrong CRT.
+        bad = dispatch.copy()
+        bad[pos] = value
+        rows, = query(bad)
+        assert "selector " not in text(rows), (pos, rows)
+    for pos, delta in ((0x27f, 1), (0x27a, 8)):  # Interior resume or unrelated end helper.
+        bad = dispatch.copy()
+        bad[pos] += delta
+        rows, = query(bad)
+        assert "begin_catch +0x1062" in text(rows) and " -> +0x1012" not in text(rows), rows
+    compact = dispatch.copy()
+    compact[0x250:0x254] = bytes.fromhex("48 ff ca 90")  # DEC RDX defines ZF, but preserves CF.
+    rows, = query(compact)
+    assert "selector 1 -> begin_catch +0x1062" in text(rows) and "selector 2" not in text(rows), rows
+    compact[0x254] = 0x72
+    rows, = query(compact)
+    assert "selector " not in text(rows), rows
+    release = dispatch.copy()
+    struct.pack_into("22s", release, 0x782, b"__cxa_free_exception")
+    rows, = query(release, "handlers 1068")
+    assert "free_exception at +0x1083; resumes unwind at +0x1089" in text(rows), rows
+    dispatch[0x4d1] = 1  # An LSDA range covering only the first byte of CALL.
+    rows, = query(dispatch)
+    assert "if +0x1068 throws" not in text(rows) and "if +0x1076 throws" in text(rows), rows
+
+
+if __name__ == "__main__":
+    with tempfile.TemporaryDirectory() as tmp:
+        os.environ['DFA_CACHE'] = str(Path(tmp) / 'cache')
+        check(Path(sys.argv[1]).resolve(), Path(tmp))
+    print("[PASS] Win64 SEH scopes and C++ state ranges")

@@ -1,0 +1,671 @@
+"""Instruction-level regressions for x64 switches. The PE fixtures are data only."""
+import json
+import os
+from pathlib import Path
+import struct
+import subprocess
+import sys
+import tempfile
+
+from test_native_query import image
+from test_native_elf import image as elf_image
+
+
+def fixture(code):
+    data = image()
+    data[0x200:0x300] = b"\xcc" * 256
+    data[0x200:0x200 + len(code)] = code
+    for offset in (0x40, 0x48, 0x50, 0x58, 0x60):
+        data[0x200 + offset:0x206 + offset] = b"\xb8" + struct.pack("<I", offset) + b"\xc3"
+    struct.pack_into("<II", data, 0x98 + 136, 0x20e0, 12)
+    struct.pack_into("<III", data, 0x4e0, 0x1000, 0x1080, 0)
+    return data
+
+
+def run(exe, root):
+    os.environ['DFA_CACHE'] = str(root / 'cache')
+    path = root / "price.exe"
+
+    def check(data, jump, valid=True, cases=(), partial=False):
+        path.write_bytes(data)
+        commands = ["explain entry 128", "decompile entry 128", "function-asm entry 128",
+                    "xref 1050", "xref 1058"]
+        if cases:
+            commands.append(f"explain {jump:x}[*] 128")
+            commands += ["next" for i in range(128, len(cases), 128)]
+        commands += [f"explain {jump:x}[{i}] 3" for i in range(len(cases))]
+        result = subprocess.check_output([exe, path, "--session", "--gpu=off"],
+                                         input=("\n".join(commands) + "\n").encode(), timeout=20)
+        text, body, listing, refs, unused, *arms = map(json.loads, result.splitlines())
+        for view in (text, body):
+            assert ("switch (" in str(view["lines"])) == (valid and not partial), view
+            assert ("unresolved indirect jump" in view["scope"]) == (not valid or partial), view
+            assert ("alternate entry" in view["scope"]) == partial, view
+            if partial:
+                assert f"jump +0x{jump:x}," in view["scope"] and "known targets" in view["scope"], view
+        addresses = {line["rva"] for line in listing["lines"]}
+        assert (0x1050 in addresses) == valid and 0x1058 not in addresses, listing
+        edges = [(line["rva"], line["text"]) for line in refs["lines"]]
+        assert edges == ([(jump, "indirect-jump")] if valid else []), refs
+        assert not unused["lines"], unused
+        for start in range(0, len(cases), 128):
+            page = arms.pop(0)
+            assert [r["rva"] for r in page["lines"]] == list(cases[start:start+128]), page
+            assert page["limited"] == (start+128 < len(cases)), page
+        assert [arm["lines"][0]["rva"] for arm in arms] == list(cases), arms
+        return str(text["lines"])
+
+    def incomplete(data):
+        # Individual targets can still be proven on the first visit.
+        # An open back edge must prevent publication of a complete table.
+        path.write_bytes(data)
+        page = json.loads(subprocess.check_output([exe, path, "--session", "--gpu=off"],
+                                                  input=b"explain entry 128\n", timeout=20))
+        assert "unresolved indirect jump" in page["scope"] and "switch (" not in str(page["lines"]), page
+
+    # MSVC /O2 lowers a sparse classification to two tables rooted at
+    # __ImageBase. Slot 2 is a plausible code address but has no selector.
+    targets = (0x1048, 0x1050, 0x1058, 0x1060)
+    mapping = (1, 3, 0, 0, 1, 3)
+    cases = tuple(targets[i] for i in mapping)
+
+    def compressed(lookup="41 0f b6 84 00", width=1, base=0x2040, copy="8b c1", extra="",
+                   guard="83 f9 05 77 3b", slots=mapping):
+        code = bytearray.fromhex(guard + " " + copy + " 4c 8d 05")
+        code += struct.pack("<i", -(0x1000 + len(code) + 4))
+        code += bytes.fromhex(lookup) + struct.pack("<I", base) + bytes.fromhex(extra)
+        code += bytes.fromhex("41 8b 8c 80 00 20 00 00 49 03 c8 ff e1")
+        data = fixture(code)
+        struct.pack_into("<4I", data, 0x400, *targets)
+        if base == 0x2040:
+            struct.pack_into(f"<{len(slots)}" + ("B" if width == 1 else "H"), data, 0x440, *slots)
+        return data, 0x1000 + len(code) - 2
+
+    for lookup, width in (("41 0f b6 84 00", 1), ("42 0f b6 84 00", 1), ("41 0f b7 84 40", 2)):
+        data, jump = compressed(lookup, width)
+        view = check(data, jump, cases=cases)
+        assert "ecx at +0x1000" in view and "default:+0x1040" in view, view
+    # A masked selector also occurs without a default check. Repeated
+    # targets cross the case pagination and alias-grouping thresholds.
+    slots = (mapping * 6)[:32]
+    data, jump = compressed("41 0f b6 84 08", guard="83 e1 1f", copy="", slots=slots)
+    view = check(data, jump, cases=tuple(targets[i] for i in slots))
+    assert "rcx at +0x100a" in view and "default:" not in view, view
+    check(*compressed("41 0f b6 84 08", guard="80 e1 1f", copy="", slots=slots), valid=False)
+    for mutation in (dict(copy="8b c2"), dict(copy="48 8b c1"), dict(extra="89 d0"),
+                     dict(lookup="41 0f b6 84 40"), dict(lookup="41 0f be 84 00"),
+                     dict(base=0x20fe), dict(base=0x2000)):
+        check(*compressed(**mutation), valid=False)
+    data, jump = compressed()
+    data[0x441] = 6
+    struct.pack_into("<I", data, 0x418, 0x1048)
+    check(data, jump, valid=False)
+    data, jump = compressed(base=0x1070)
+    data[0x270:0x276] = bytes(mapping)
+    check(data, jump, cases=cases)
+    # Independently reject writable selector and destination tables.
+    for section in (0, 1):
+        damaged = data.copy()
+        struct.pack_into("<I", damaged, 0x98 + 240 + 40 * section + 36,
+                         0xe0000020 if not section else 0xc0000040)
+        check(damaged, jump, valid=False)
+    struct.pack_into("<I", data, 0x404, 0x1070)
+    check(data, jump, valid=False)
+
+    # GCC-style signed offsets. The copy and LEA may be scheduled before
+    # the conditional branch. An arithmetic operation would replace flags.
+    def relative(before="", after="89 c9", combine="4c 01 c0 ff e0", limit=1, prefix="", bias=0,
+                 compare="83 f9", load="49 63 04 88"):
+        code = bytearray.fromhex(prefix + " " + compare) + bytes([limit]) + bytes.fromhex(before)
+        code += bytes([0x77, 0x40 - len(code) - 2]) + bytes.fromhex(after + " 4c 8d 05")
+        code += struct.pack("<i", 0x1000 - len(code) - 4)
+        code += bytes.fromhex(load + " " + combine)
+        data = fixture(code)
+        struct.pack_into("<ii", data, 0x400, 0x1048 - 0x2000 - bias, 0x1050 - 0x2000 - bias)
+        return data, 0x1000 + len(code) - (3 if combine.endswith("41 ff e0") else 2)
+
+    for args in (dict(before="4c 8d 52 08 89 c9 90", after=""), dict(after="0f b6 c9"),
+                 dict(before="0f b7 c9", after=""), dict(combine="49 01 c0 41 ff e0"),
+                 dict(combine="49 8d 54 00 04 ff e2", bias=4),
+                 dict(combine="48 89 c2 49 8d 04 10 48 89 c1 ff e1")):
+        check(*relative(**args), cases=targets[:2])
+    for args in (dict(before="83 c2 01"), dict(before="89 d1"), dict(after="0f b6 ca"),
+                 dict(after=""), dict(combine="49 8d 14 40 ff e2"),
+                 dict(combine="49 8d 14 00 89 d2 ff e2"), dict(combine="49 89 c0 49 01 c0 41 ff e0")):
+        check(*relative(**args), valid=False)
+
+    # Clang can check the loop input and switch with consecutive JA
+    # instructions. Only the first JA supplies the default, even when
+    # the second targets a different continuation.
+    view = check(*relative(after="77 59 89 c9"), cases=targets[:2])
+    assert "default:+0x1040" in view and "default:+0x1060" not in view, view
+    check(*relative(after="77 59 89 d1"), valid=False)
+    data, jump = relative(after="73 59 89 c9", limit=2)
+    data[0x203] = 0x73
+    assert "default:+0x1040" in check(data, jump, cases=targets[:2])
+    # JA then JAE are different. The second still excludes equality.
+    data, jump = relative(after="73 59 89 c9")
+    path.write_bytes(data)
+    result = subprocess.check_output([exe, path, "--session", "--gpu=off"],
+                                     input=b"function-asm entry 128\nxref 1050\n", timeout=20)
+    listing, refs = map(json.loads, result.splitlines())
+    assert 0x1050 not in {line["rva"] for line in listing["lines"]} and not refs["lines"], (listing, refs)
+
+    # GCC labels-as-values use a code label as the origin, independent
+    # of the read-only table. GCC folds a 64-bit load into ADD.
+    def label_offsets(load, fmt, origin=0x1060, table=0x2000):
+        add = "48 01 d0" if load else "49 03 14 c8"
+        combine = "48 8d 15 00 00 00 00 " + add + (" ff e0" if load else " ff e2")
+        data, jump = relative(load=load, combine=combine)
+        after_lea = jump - len(bytes.fromhex(add))
+        struct.pack_into("<i", data, after_lea - 0x1000 + 0x200 - 4, origin - after_lea)
+        struct.pack_into("<i", data, 0x20a, table - 0x100e)
+        struct.pack_into("<3" + fmt, data, 0x400 + table - 0x2000, *(ip - origin for ip in targets[:3]))
+        return data, jump
+
+    for load, fmt in (("49 0f be 04 08", "b"), ("4a 0f be 04 01", "b"),
+                      ("49 0f bf 04 48", "h"), ("49 8b 04 c8", "q"), ("", "q")):
+        check(*label_offsets(load, fmt), cases=targets[:2])
+    for load, fmt in (("41 0f b6 04 08", "B"), ("49 0f b7 04 48", "H")):
+        check(*label_offsets(load, fmt, 0x1048), cases=targets[:2])
+    # Mismatched scale, zeroed upper bits, and unsigned interpretation
+    # of negative offsets must never produce the signed destinations.
+    for load, fmt in (("49 0f bf 04 08", "h"), ("41 0f be 04 08", "b"),
+                      ("41 0f b6 04 08", "b"), ("41 0f b7 04 48", "h")):
+        check(*label_offsets(load, fmt), valid=False)
+    for invalid in (2**63 - 1, -(2**63), 0x1000 - 0x1060, 0x2000 - 0x1060):
+        data, jump = label_offsets("", "q")
+        struct.pack_into("<q", data, 0x400, invalid)
+        check(data, jump, valid=False)
+    # Both slots must fit inside the mapped section, even when the raw
+    # file has alignment padding that contains another plausible offset.
+    for load, fmt in (("49 0f be 04 08", "b"), ("49 0f bf 04 48", "h"), ("", "q")):
+        size = struct.calcsize("<" + fmt)
+        check(*label_offsets(load, fmt, table=0x2100 - 2 * size), cases=targets[:2])
+        check(*label_offsets(load, fmt, table=0x2100 - size), valid=False)
+    data, jump = label_offsets("49 0f be 04 08", "b")
+    data[0x200:0x205] = bytes.fromhex("0f b6 c9 90 90")
+    check(data, jump, valid=False)
+
+    # Scheduling across JA may update independent integer or XMM values.
+    # A write to the selector invalidates its proof. The implicit string
+    # MOVSD cannot be treated as the scalar move with an XMM destination.
+    for op in ("49 ff cf", "48 c1 e5 04", "f2 4c 0f 2c e8", "f3 0f 10 02 f2 0f 10 0a"):
+        check(*relative(after="89 c9 " + op), cases=targets[:2])
+    for op in ("48 ff c9", "48 c1 e1 04", "f2 48 0f 2c c8"):
+        check(*relative(after="89 c9 " + op), valid=False)
+    check(*relative(after="89 ce a5", load="49 63 04 b0"), valid=False)
+    check(*relative(after="89 c9 f3 a5"), valid=False)
+    # The high bit in a byte guard is part of the unsigned upper limit.
+    # The same imm8 encoding sign-extends for a 32-bit operand.
+    data = fixture(bytes.fromhex("80 f9 cf 77 3b 0f b6 c9 4c 8d 05 f1 11 00 00 "
+                                 "49 63 04 88 4c 01 c0 ff e0"))
+    data.extend(bytes(0x400))
+    struct.pack_into("<III", data, 0x98 + 240 + 40 + 8, 0x600, 0x2000, 0x600)
+    arms = (0x1048,) * 207 + (0x1050,)
+    struct.pack_into("<209i", data, 0x600, *(ip - 0x2200 for ip in (*arms, 0x1058)))
+    check(data, 0x1016, cases=arms)
+    data[0x200] = 0x83
+    check(data, 0x1016, valid=False)
+
+    # Two range checks separated by an early zero exit share the same
+    # 32-bit producer. A partial-width mask cannot prove the address.
+    for mask, valid in (("83 e1 03", True), ("80 e1 03", False)):
+        check(*relative(prefix=mask+" 83 f9 01 77 38 85 c9 74 34", after=""), valid=valid)
+
+    # The guard's default goes to a cold fragment in a distinct unwind
+    # range. Only the direct edge or its exact runtime entry qualifies.
+    data, jump = relative()
+    data[0x240:0x245] = bytes.fromhex("e9 53 00 00 00")
+    data[0x290:0x299] = bytes.fromhex("90 90 90 90 90 90 90 90 c3")
+    struct.pack_into("<II", data, 0x98 + 136, 0x20e0, 24)
+    struct.pack_into("<III", data, 0x4ec, 0x1090, 0x10a0, 0)
+    for dest in (0x1098, 0x1090, 0x1091, 0x108f):
+        struct.pack_into("<i", data, 0x400, dest - 0x2000)
+        valid = dest in (0x1098, 0x1090)
+        check(data, jump, valid=valid, cases=(dest, 0x1050) if valid else ())
+    # The same default may end in UD2 without a separate unwind record.
+    struct.pack_into("<II", data, 0x98 + 136, 0x20e0, 12)
+    struct.pack_into("<i", data, 0x400, 0x1098 - 0x2000)
+    data[0x298:0x29a] = bytes.fromhex("0f 0b")
+    check(data, jump, cases=(0x1098, 0x1050))
+
+    # GCC uses JBE to jump over the default epilogue. The detached block
+    # can contain just LEA, MOVSXD, ADD and JMP. No bytes in the gap are
+    # part of the bound. Also cover the byte guard with a post-branch MOVZX.
+    def detached(prefix, extend=""):
+        code = bytearray.fromhex(prefix)
+        code += bytes([0x76, 0x10 - len(code) - 2, 0xc3])
+        code += b"\xcc" * (0x10 - len(code))
+        code += bytes.fromhex("4c 8d 05 e9 0f 00 00 " + extend + " 49 63 04 88 4c 01 c0 ff e0")
+        data = fixture(code)
+        struct.pack_into("<ii", data, 0x400, 0x1048 - 0x2000, 0x1050 - 0x2000)
+        return data, 0x1000 + len(code) - 2
+
+    for prefix, extend in (("89 c9 83 f9 01", ""), ("80 f9 01", "0f b6 c9")):
+        check(*detached(prefix, extend), cases=targets[:2])
+    for prefix, extend in (("83 f9 01", ""), ("75 0e 89 c9 83 f9 01", ""),
+                           ("80 f9 01", "0f b6 ca"), ("89 c9 83 f9 01 85 d2", "")):
+        check(*detached(prefix, extend), valid=False)
+
+    # Clang -Os may split JBE and JA over a loop continuation. No local
+    # CMP is available at the second branch. Check every predecessor,
+    # including an unguarded bypass and a back edge that changes R8.
+    def split_guard(prefix="80 f9 01", extend="0f b6 c9"):
+        code = bytearray.fromhex("4c 8d 05 f9 0f 00 00 " + prefix)
+        code += bytes([0x76, 0x10 - len(code) - 2, 0xc3])
+        code += b"\xcc" * (0x10 - len(code))
+        code += bytes.fromhex("77 2e " + extend + " 49 63 04 88 4c 01 c0 ff e0")
+        data = fixture(code)
+        struct.pack_into("<3i", data, 0x400, *(ip - 0x2000 for ip in targets[:3]))
+        return data, 0x1000 + len(code) - 2
+
+    assert "default:" not in check(*split_guard(), cases=targets[:2])
+    check(*split_guard("83 f9 01", "89 c9"), cases=targets[:2])
+    data, jump = split_guard("80 f9 02")
+    data[0x20a], data[0x210] = 0x72, 0x73  # JB followed by a detached JAE
+    check(data, jump, cases=targets[:2])
+    for args in (dict(prefix="80 fa 01"), dict(prefix="74 07 80 f9 01"), dict(extend="89 c9")):
+        check(*split_guard(**args), valid=False)
+    data, jump = split_guard()
+    data[0x248:0x24d] = bytes.fromhex("45 31 c0 eb c3")
+    incomplete(data)
+
+    # GCC -O2 may place both lookups beyond a default RET. The first
+    # MOVZX overwrites ECX and the second LEA reuses RDX. Preserve the
+    # original selector and do not enumerate the unused offset at slot 2.
+    def zones(lookup="0f b6 0c 0a", width=1, extend="89 c9", prefix="90 90", compare="83 f9"):
+        def address(op, target):
+            code.extend(bytes.fromhex(op))
+            code.extend(struct.pack("<i", target - 0x1000 - len(code) - 4))
+
+        limit = len(mapping) - 1 if lookup else 1
+        code = bytearray.fromhex(prefix + " " + compare) + bytes([limit, 0x76, 9, 0xc3]) + b"\xcc" * 8
+        if lookup:
+            address("48 8d 15", 0x2040)
+            code += bytes.fromhex(extend + " " + lookup)
+        address("48 8d 15", 0x2000)
+        if not lookup:
+            code += bytes.fromhex(extend)
+        code += bytes.fromhex("48 63 14 8a")
+        address("48 8d 0d", 0x1060)
+        code += bytes.fromhex("48 01 ca ff e2")
+        data = fixture(code)
+        struct.pack_into("<4i", data, 0x400, *(ip - 0x1060 for ip in targets))
+        struct.pack_into("<6" + ("B" if width == 1 else "H"), data, 0x440, *mapping)
+        return data, 0x1000 + len(code) - 2
+
+    check(*zones(""), cases=targets[:2])
+    check(*zones(compare="80 f9", extend="0f b6 c9"), cases=cases)
+    check(*zones(compare="80 f9"), valid=False)
+    for lookup, width in (("0f b6 0c 0a", 1), ("0f b6 0c 11", 1), ("0f b7 0c 4a", 2)):
+        view = check(*zones(lookup, width), cases=cases)
+        assert "rcx at +0x1019" in view and "default:" not in view, view
+    for args in (dict(prefix="75 0e"), dict(extend="89 d1"), dict(extend="48 89 c9"),
+                 dict(lookup="0f b6 0c 4a"), dict(lookup="0f b6 0c 02")):
+        check(*zones(**args), valid=False)
+    # A case back edge must establish the original index on every visit.
+    for update, valid in (("31 c9", True), ("89 d1", False)):
+        data, jump = zones()
+        data[0x260:0x264] = bytes.fromhex(update + " eb ac")
+        check(data, jump, valid=valid)
+
+    # A hoisted LEA lies outside the straight-line instruction window.
+    # A second entry bypassing it must not inherit the table address.
+    for branch, valid in (("90 90", True), ("75 0e", False)):
+        data = fixture(bytes.fromhex(branch + " 4c 8d 05 f7 0f 00 00 eb 05 cc cc cc cc cc "
+                                     "83 3a 01 77 2b 8b 0a 49 63 04 88 4c 01 c0 ff e0"))
+        struct.pack_into("<ii", data, 0x400, 0x1048 - 0x2000, 0x1050 - 0x2000)
+        check(data, 0x101e, valid=valid)
+
+    # The only path to the second guard passes through the first switch.
+    # Its table base comes from a predecessor, beyond a direct JMP. Both
+    # function discovery and whole-image xrefs need the earlier case edge.
+    data = fixture(bytes.fromhex("83 f9 01 77 3b 89 c9 4c 8d 05 32 10 00 00 49 63 04 88 4c 01 c0 ff e0"))
+    data[0x220:0x229] = bytes.fromhex("4c 8d 0d d9 0f 00 00 eb 07")
+    data[0x230:0x240] = bytes.fromhex("83 3a 01 77 0b 8b 0a 49 63 04 89 4c 01 c8 ff e0")
+    struct.pack_into("<ii", data, 0x440, 0x1020 - 0x2040, 0x1060 - 0x2040)
+    struct.pack_into("<ii", data, 0x400, 0x1048 - 0x2000, 0x1050 - 0x2000)
+    check(data, 0x103e, cases=targets[:2])
+
+    # Two dispatch blocks use the same masked field. A different field
+    # chooses the block, so its JZ is not the switch default. Slot 4 of
+    # either table would be a plausible target but is outside the mask.
+    def split_mask(mask):
+        code = bytearray.fromhex("89 d1 c1 e9 16 " + mask +
+                                 " 41 83 f9 01 74 1a 45 85 c9 75 2d")
+        jumps = []
+        for table in (0x2020, 0x2000):
+            code += bytes.fromhex("89 c9 4c 8d 05")
+            code += struct.pack("<i", table - (0x1000 + len(code) + 4))
+            code += bytes.fromhex("49 63 04 88 4c 01 c0 ff e0")
+            jumps.append(0x1000 + len(code) - 2)
+            if len(jumps) == 1:
+                code += b"\xcc" * (0x28 - len(code))
+        data = fixture(code)
+        for offset, arm in ((0x400, 0x1050), (0x420, 0x1060)):
+            table = 0x2000 + offset - 0x400
+            struct.pack_into("<5i", data, offset,
+                             *(ip - table for ip in (0x1048, arm, 0x1048, 0x1060, 0x1058)))
+        return data, jumps
+
+    data, (near, far) = split_mask("83 e1 03")
+    view = check(data, far, cases=(0x1048, 0x1050, 0x1048, 0x1060))
+    assert view.count("switch (") == 2 and "default:" not in view, view
+    # The same mask on CL preserves bits 8 and 9 after the shift.
+    data, (_, far) = split_mask("80 e1 03")
+    check(data, far, valid=False)
+
+    # A state machine starts at slot 0. Only after following 0 -> 1 is
+    # the transition from 1 to 2 visible. Slot 3 must stay unreferenced.
+    data = fixture(bytes.fromhex("4c 8d 05 f9 0f 00 00 31 c9 eb 05 cc cc cc cc cc "
+                                 "89 c8 49 63 04 80 4c 01 c0 ff e0"))
+    data[0x248:0x24f] = bytes.fromhex("b9 01 00 00 00 eb c1")
+    data[0x260:0x267] = bytes.fromhex("b9 02 00 00 00 eb a9")
+    states = (0x1048, 0x1060, 0x1050)
+    struct.pack_into("<4i", data, 0x400, *(ip - 0x2000 for ip in (*states, 0x1058)))
+    check(data, 0x1019, cases=states)
+    for update in ("89 d1 90 90 90", "49 89 d0 90 90", "b9 00 01 00 00"):
+        damaged = data.copy()
+        damaged[0x260:0x265] = bytes.fromhex(update)
+        check(damaged, 0x1019, valid=False)
+
+    # Clang turns a Boolean state transition into ADD, scaled LEA,
+    # ADC or OR. Each new arm reveals only the following state. The
+    # eighth state must close before a complete switch can be published.
+    data = fixture(bytes.fromhex("4c 8d 05 f9 0f 00 00 31 c9 eb 05 cc cc cc cc cc "
+                                 "89 c8 49 63 04 80 4c 01 c0 ff e0"))
+    struct.pack_into("<I", data, 0x4e4, 0x10a0)
+    states = (0x1020, 0x1030, 0x1040, 0x1060, 0x1070, 0x1080, 0x1090, 0x1050)
+    struct.pack_into("<9i", data, 0x400, *(ip - 0x2000 for ip in (*states, 0x1058)))
+    flag = "31 c9 85 d2 0f 95 c1"
+    transitions = (flag, flag + " 01 c9", flag + " 8d 0c 49",
+                   "b9 03 00 00 00 83 fa 07 83 d1 00", flag + " 83 c9 04",
+                   "b9 06 00 00 00", "b9 07 00 00 00")
+    for ip, transition in zip(states, transitions):
+        raw = bytes.fromhex(transition) + b"\xe9"
+        raw += struct.pack("<i", 0x1010 - ip - len(raw) - 4)
+        pos = ip - 0x1000 + 0x200
+        data[pos:pos + len(raw)] = raw
+    check(data, 0x1019, cases=states)
+    subtract = data.copy()
+    subtract[0x278] = 0xf1  # XOR ecx,4 after SETNE
+    subtract[0x280:0x290] = bytes.fromhex("83 e2 01 b9 06 00 00 00 29 d1 90 e9 80 ff ff ff")
+    subtract[0x290:0x2a0] = bytes.fromhex("b9 07 00 00 00 83 fb 07 83 d9 00 e9 70 ff ff ff")
+    check(subtract, 0x1019, cases=states)
+    # A late transition can expose two new states in a single visit.
+    # Reaching the seventh case does not impose a bound of seven.
+    extra = subtract.copy()
+    extra[0x299] = 0xd1  # ADC ecx,0 yields 7 or 8
+    struct.pack_into("<2i", extra, 0x420, 0x1060 - 0x2000, 0x1058 - 0x2000)
+    check(extra, 0x1019, cases=states + (0x1060,))
+    struct.pack_into("<i", extra, 0x420, 0x1015 - 0x2000)
+    incomplete(extra)
+
+    # OR after a two-bit field yields 4..7. A non-mask upper bound
+    # cannot be used this way, since x <= 4 still permits x | 4 == 7.
+    flags = data.copy()
+    flags[0x290:0x29d] = bytes.fromhex("89 d1 83 e1 03 83 c9 04 e9 73 ff ff ff")
+    check(flags, 0x1019, cases=states)
+    unsafe = fixture(bytes.fromhex("4c 8d 05 f9 0f 00 00 83 f9 04 77 34 83 c9 04 90 "
+                                   "89 c8 49 63 04 80 4c 01 c0 ff e0"))
+    struct.pack_into("<5i", unsafe, 0x400, *(0x1050 - 0x2000 for _ in range(5)))
+    incomplete(unsafe)
+
+    subtract[0x282] = 7  # 6 - 7 can wrap
+    incomplete(subtract)
+    for at, replacement in ((0x237, "01 d1"), (0x247, "8d 0c 51"), (0x277, "09 d1 90"),
+                            (0x290, "89 d1 90 90 90"), (0x290, "45 31 c0 90 90")):
+        damaged = data.copy()
+        raw = bytes.fromhex(replacement)
+        damaged[at:at + len(raw)] = raw
+        check(damaged, 0x1019, valid=False)
+
+    # Clang hoists the base over an unconditional jump. The mask alone
+    # does not establish the base on a case back edge that clobbers R8.
+    for selector in ("83 e1 01", "c1 e9 07 83 f1 01"):
+        code = bytearray.fromhex("4c 8d 05 f9 0f 00 00 eb 07") + b"\xcc" * 7
+        code += bytes.fromhex("0f b6 0a " + selector + " 49 63 04 88 4c 01 c0 ff e0")
+        data = fixture(code)
+        data[0x248:0x24d] = bytes.fromhex("48 ff c2 eb c3")
+        struct.pack_into("<3i", data, 0x400, *(ip - 0x2000 for ip in targets[:3]))
+        check(data, 0x1000 + len(code) - 2, cases=targets[:2])
+        data[0x248:0x24b] = bytes.fromhex("45 31 c0")
+        incomplete(data)
+
+    # GCC -O2 for 'if (category > 15) return ...; switch (category >> 3)'.
+    # A 32-bit check constrains the low half only. Replacing SHR ecx by
+    # SHR rcx or bypassing the check invalidates the table bound.
+    for shift in ("c1 e9 03", "89 c9 c1 e9 03", "48 89 ca 89 d1 c1 e9 03"):
+        check(*relative(after=shift, limit=15), cases=targets[:2])
+    for args in (dict(after="48 c1 e9 03"), dict(after="89 d1 c1 e9 03"),
+                 dict(after="c1 e9 03", prefix="75 05"), dict(after="c1 e9 03", before="83 c2 01")):
+        check(*relative(limit=15, **args), valid=False)
+
+    # GCC and Clang x86-64 PIE, with one symbol covering all case labels.
+    # Keep the eighth entry live and place another valid label just past it.
+    def elf_switch(prefix, branch=0x77, sib=0x82):
+        code = bytearray.fromhex("f3 0f 1e fa " + prefix)
+        if branch:
+            code += bytes([branch, 0x40 - len(code) - 2])
+        code += bytes.fromhex("48 8d 15")
+        code += struct.pack("<i", 0x1000 - len(code) - 4)
+        code += bytes([0x48, 0x63, 0x04, sib]) + bytes.fromhex("48 01 d0 3e ff e0")
+        data = elf_image(0)
+        data[0x200:0x280] = fixture(code)[0x200:0x280]
+        for offset in (0x400, 0x500):
+            struct.pack_into("<Q", data, offset + 24 + 16, 0x80)
+        for section, size in enumerate((0x80, 0x40, 48, 48), 1):
+            struct.pack_into("<Q", data, 0x700 + section * 64 + 32, size)
+        struct.pack_into("<9i", data, 0x300, *(ip - 0x2000 for ip in (*buckets, 0x1058)))
+        return data, 0x1000 + len(code) - 3
+
+    # GCC compares the original input after shifting its copy. A large
+    # source interval can still address just eight complete buckets.
+    buckets = targets[:2] * 4
+    view = check(*elf_switch("48 89 f8 48 d1 e8 48 83 ff 0f"), cases=buckets)
+    assert "u64(rdi)>>1 at" in view, view
+    for prefix, branch, shift in (("89 f8 d1 e8 83 ff 0f", 0x77, 1),
+                                  ("0f b6 3e 89 f8 d1 e8 83 ff 0f", 0x77, 1),
+                                  ("89 f8 d1 e8 83 ff 10", 0x73, 1),
+                                  ("89 f8 c1 e8 0f 81 ff ff ff 03 00", 0x77, 15)):
+        view = check(*elf_switch(prefix, branch), cases=buckets)
+        assert f"u32(edi)>>{shift} at" in view and "default:+0x1040" in view, view
+    for prefix in ("89 d0 d1 e8 83 ff 0f", "89 f8 d1 e8 89 d7 83 ff 0f", "48 89 f8 48 d1 e8 83 ff 0f",
+                   "89 f8 d1 e8 40 80 ff 0f", "89 f8 d1 e8 83 ff 0e"):
+        check(*elf_switch(prefix), valid=False)
+    # Clang narrows a comparison when SHR has cleared all remaining
+    # high bits. Shorter, arithmetic and count-masked shifts do not.
+    for prefix in ("89 f8 c1 e8 10 66 83 f8 07", "89 f8 c1 e8 18 3c 07",
+                   "48 89 f8 48 c1 e8 30 66 83 f8 07"):
+        view = check(*elf_switch(prefix), cases=buckets)
+        assert "default:+0x1040" in view and "possible targets" not in view, view
+    for prefix in ("89 f8 c1 e8 0f 66 83 f8 07", "89 f8 c1 f8 10 66 83 f8 07",
+                   "89 f8 c1 e8 20 66 83 f8 07", "48 89 f8 48 c1 e8 10 66 83 f8 07",
+                   "89 f8 c1 e8 10 66 83 ff 07"):
+        check(*elf_switch(prefix), valid=False)
+    # Clang divides an unsigned byte by three via (x * 171) >> 9.
+    # The same byte comparison is inadequate for a word input.
+    for load, valid in (("0f b6 07", True), ("0f b7 07", False)):
+        check(*elf_switch(load + " 69 c0 ab 00 00 00 c1 e8 09 3c 07"), valid=valid)
+    # A low-bit XOR permutes a masked field. A bit outside the field
+    # would index a different set of slots.
+    check(*elf_switch("83 e7 07 83 f7 05", 0, 0xba), cases=buckets)
+    check(*elf_switch("83 e7 07 83 f7 08", 0, 0xba), valid=False)
+    check(*elf_switch("83 e7 07 31 f7", 0, 0xba), valid=False)
+
+    # GCC extracts a narrow unsigned field before extending it. Both
+    # compilers also flip selected bits after an unsigned high-bit shift.
+    for prefix in ("40 c0 ef 05 40 0f b6 c7", "66 c1 ef 0d 0f b7 c7",
+                   "c1 ef 1d 83 f7 05 89 f8", "48 c1 ef 3d 48 83 f7 05 48 89 f8"):
+        check(*elf_switch(prefix, 0), cases=buckets)
+    for prefix in ("40 c0 ef 05 89 f8", "66 c1 ef 0d 0f b7 c6", "c1 ef 1d 83 f7 08 89 f8"):
+        check(*elf_switch(prefix, 0), valid=False)
+
+    # Two-bit category plus a one-bit flag, combined by OR or scaled
+    # LEA. The final two forms use separate fields of the same argument.
+    for prefix in ("89 f0 83 e7 03 83 e0 01 8d 04 87",
+                   "89 f0 c1 e8 1f 0f ac c7 1e 89 f8",
+                   "89 f0 c1 ef 1e c1 e8 1f 8d 04 87",
+                   "89 f0 c1 ef 1e c1 e8 1f c1 e0 02 09 f8",
+                   "89 f8 83 e0 01 c1 ef 1e 8d 04 78",
+                   "89 f8 83 e0 01 c1 ef 18 83 e7 06 09 f8"):
+        check(*elf_switch(prefix, 0), cases=buckets)
+    # Reusing one input bit twice, overlapping output positions or a
+    # gap in the destination bits cannot prove eight independent slots.
+    for prefix in ("89 f8 83 e0 01 83 e7 03 8d 04 78",
+                   "89 f0 c1 e8 1e 0f ac c7 1e 89 f8",
+                   "89 f0 c1 e8 1f 0f ad c7 89 f8",
+                   "8b 06 8b 3e 83 e0 01 83 e7 03 8d 04 78",
+                   "89 f0 83 e7 03 83 e0 03 8d 04 47",
+                   "89 f0 83 e7 03 83 e0 01 8d 04 c7",
+                   "89 f0 c1 ef 1e c1 e8 1f c1 e0 03 09 f8"):
+        check(*elf_switch(prefix, 0), valid=False)
+
+    # Independent unsigned guards constrain the original value to 8..9.
+    # A dword copy can precede the guards, but a partial overwrite cannot
+    # retain the equality. Keep an excluded endpoint across a later CMP.
+    for bias in ("83 e9 08", "83 c1 f8", "8d 49 f8"):
+        check(*relative(prefix="83 f9 08 72 3b", limit=9, after=bias), cases=targets[:2])
+        check(*relative(limit=9, after=bias), valid=False)
+    for copy, valid in (("89 d1", True), ("89 c1", False), ("89 d1 88 d9", False)):
+        prefix = copy + (" 83 fa 08 72 37" if len(copy) > 5 else " 83 fa 08 72 39")
+        check(*relative(prefix=prefix, limit=9, compare="83 fa", after="83 e9 08"), valid=valid)
+    check(*relative(prefix="83 f9 08 72 3b 83 f9 0a 74 36", limit=10, after="83 e9 08"), cases=targets[:2])
+    # Preserve the original CMP through a scheduled copy and a reuse of
+    # EDX. The second comparison tests EAX, the surviving copy.
+    for copy, valid in (("89 d0", True), ("89 c8", False)):
+        check(*relative(prefix=f"83 fa 08 {copy} 89 da 72 37", compare="83 f8", limit=9,
+                        after="8d 48 f8"), valid=valid)
+    for prefix in ("ba 08 00 00 00 39 d1 72 37", "80 f9 08 72 3b 0f b6 c9"):
+        check(*relative(prefix=prefix, limit=9, after="83 e9 08"), cases=targets[:2])
+    # Signed bounds on either side of the interval. The upper test
+    # alone admits negative values and cannot license the subtraction.
+    signed, jump = relative(prefix="83 f9 08 7c 3b", limit=9, after="83 e9 08")
+    signed[0x208] = 0x7f
+    check(signed, jump, cases=targets[:2])
+    signed[0x203:0x205] = b"\x90\x90"
+    check(signed, jump, valid=False)
+
+    # Neither 8 nor 10 can reach the unknown-index path at +0x1038.
+    # Merely merging their endpoints would invent the intermediate 9.
+    sparse = fixture(bytes.fromhex(
+        "4c 8d 05 f9 0f 00 00 85 d2 74 07 b9 08 00 00 00 eb 05 b9 0a 00 00 00 "
+        "83 f9 09 74 1c 83 e1 02 c1 e9 01 eb 04"))
+    sparse[0x228:0x233] = bytes.fromhex("89 c8 49 63 04 80 4c 01 c0 ff e0")
+    sparse[0x238:0x23c] = bytes.fromhex("89 d9 eb ec")
+    struct.pack_into("<ii", sparse, 0x400, 0x1048 - 0x2000, 0x1050 - 0x2000)
+    check(sparse, 0x1031, cases=targets[:2])
+    parity = sparse.copy()
+    parity[0x217:0x21b] = bytes.fromhex("f6 c1 01 75")
+    check(parity, 0x1031, cases=targets[:2])
+    parity[0x213] = 9
+    check(parity, 0x1031, valid=False)
+    sparse[0x213] = 9
+    check(sparse, 0x1031, valid=False)
+
+    # A second JE using the first JE's unchanged flags is unreachable.
+    # A fresh TEST makes it possible again, even with the same register.
+    repeated = sparse.copy()
+    repeated[0x207:0x218] = bytes.fromhex("89 d9 83 e1 01 83 fa 09 74 06 89 da 74 23 eb 01 90")
+    repeated[0x218:0x21a] = bytes.fromhex("eb 0e")
+    check(repeated, 0x1031, cases=targets[:2])
+    repeated[0x211:0x213] = bytes.fromhex("85 d2")
+    check(repeated, 0x1031, valid=False)
+
+    # The index copy in ECX survives MOVSXD. Each transition checks its
+    # own state. Address order and case order deliberately disagree.
+    guarded = fixture(bytes.fromhex("4c 8d 05 f9 0f 00 00 31 c9 eb 05 cc cc cc cc cc "
+                                    "89 c8 49 63 04 80 4c 01 c0 ff e0"))
+    guarded[0x238:0x23c] = bytes.fromhex("89 d9 eb d4")
+    guarded[0x240:0x24c] = bytes.fromhex("83 f9 00 75 f3 b9 01 00 00 00 eb c4")
+    guarded[0x260:0x26c] = bytes.fromhex("83 f9 01 75 d3 b9 02 00 00 00 eb a4")
+    arms = (0x1040, 0x1060, 0x1050)
+    struct.pack_into("<iii", guarded, 0x400, *(ip - 0x2000 for ip in arms))
+    check(guarded, 0x1019, cases=arms)
+    guarded[0x262] = 2
+    incomplete(guarded)
+
+    # A prior branch can enter at CMP without skipping any part of the
+    # proof. Only cross that branch if the zero-extension is needed.
+    check(*relative(prefix="89 d1 85 d2 74 01 90"), cases=targets[:2])
+    check(*relative(prefix="74 02 89 d1"), cases=targets[:2])
+    check(*relative(prefix="8b 0a 85 c9 74 3a", after=""), cases=targets[:2])
+    check(*relative(prefix="48 8b 0a 85 c9 74 39", after=""), valid=False)
+    for producer in ("ff c9", "ff c1", "31 d1", "c1 c1 1e"):
+        check(*relative(prefix=producer, after=""), cases=targets[:2])
+    for producer in ("66 ff c9", "66 c1 c1 0e", "ff c8"):
+        check(*relative(prefix=producer, after=""), valid=False)
+
+    # MOV eax,[rax+disp] reuses the old base only after the checked read.
+    for reload, valid in (("8b 40 40", True), ("8b 40 44", False), ("89 48 40 8b 40 40", False)):
+        check(*relative(compare="83 78 40", after=reload, load="49 63 04 80"), valid=valid)
+    for sib in ("8a", "4a", "82", "8b"):
+        view = check(*relative(compare="83 7c 8a 08", after=f"8b 4c {sib} 08"), valid=sib == "8a")
+        if sib == "8a":
+            assert "mem32[rdx+rcx*4+8]" in view, view
+
+    # PugiXML-style packed selectors. Neither a hole in the mask nor
+    # partially cleared high bits can prove the full set of eight slots.
+    packed = (0x1048, 0x1050, 0x1048, 0x1060) * 2
+    for high in ("83 e1 04", "83 e1 08", "83 e1 05", "80 e1 04"):
+        code = bytes.fromhex("83 e2 03 " + high + " 09 d1 4c 8d 05 f1 0f 00 00 49 63 04 88 4c 01 c0 ff e0")
+        data = fixture(code)
+        struct.pack_into("<8i", data, 0x400, *(ip - 0x2000 for ip in packed))
+        valid = high == "83 e1 04"
+        check(data, 0x1016, valid=valid, cases=packed if valid else ())
+
+    # A Win64 call preserves RSI, including any proven zero upper half.
+    # A 64-bit source or a volatile register cannot carry that proof.
+    for copy, cmp, load, valid in (
+            ("41 8b f0", "83 fe", "49 63 04 b0", True),
+            ("49 8b f0", "83 fe", "49 63 04 b0", False),
+            ("41 8b c0", "83 f8", "49 63 04 80", False)):
+        data, jump = relative(prefix=copy + " e8 88 00 00 00", compare=cmp, after="", load=load)
+        data[0x290] = 0xc3
+        check(data, jump, valid=valid)
+
+    # A back edge skips the LEA, but reloads the selector and checks AL
+    # before extending it. Require every exit to be independently verified.
+    loop = fixture(bytes.fromhex(
+        "53 48 83 ec 20 4c 8d 05 f4 0f 00 00 85 d2 74 56 0f b6 02 3c 01 77 29 "
+        "0f b6 c0 49 63 04 80 4c 01 c0 ff e0"))
+    loop[0x248:0x24d] = bytes.fromhex("48 ff c2 eb bf")
+    loop[0x266:0x270] = bytes.fromhex("48 83 c4 20 5b e9 20 00 00 00")
+    loop[0x290] = 0xc3
+    struct.pack_into("<ii", loop, 0x400, 0x1048 - 0x2000, 0x1050 - 0x2000)
+    loop[0x4c0:0x4c8] = bytes.fromhex("01 05 02 00 05 32 01 30")
+    struct.pack_into("<II", loop, 0x98 + 136, 0x20e0, 24)
+    struct.pack_into("<4I", loop, 0x4e8, 0x20c0, 0x1090, 0x10a0, 0)
+    check(loop, 0x1021)
+    for offset, replacement in ((0x269, 0x28), (0x26a, 0x5e), (0x26c, 0x21), (0x24c, 0xca)):
+        damaged = loop.copy()
+        damaged[offset] = replacement
+        check(damaged, 0x1021, partial=True)
+
+    # GCC can load the frame size before saving RBX, then probe and
+    # subtract RAX. The size must still agree with UWOP_ALLOC_LARGE.
+    probe = loop.copy()
+    probe[0x200:0x20e] = bytes.fromhex("b8 20 10 00 00 53 e8 b5 00 00 00 48 29 c4")
+    probe[0x20e:0x22c] = loop[0x205:0x223]
+    probe[0x211], probe[0x218], probe[0x21f], probe[0x24c] = 0xeb, 0x4d, 0x20, 0xc8
+    probe[0x266:0x273] = bytes.fromhex("48 81 c4 20 10 00 00 5b e9 1d 00 00 00")
+    probe[0x2c0] = 0xc3
+    probe[0x4c0:0x4cc] = bytes.fromhex("01 0e 03 00 0e 01 04 02 06 30 00 00")
+    check(probe, 0x102a)
+    for offset, replacement in ((0x201, 0x28), (0x205, 0x50), (0x4c6, 0x06)):
+        damaged = probe.copy()
+        damaged[offset] = replacement
+        check(damaged, 0x102a, partial=True)
+
+    loop[0x266:0x26b] = bytes.fromhex("e9 25 00 00 00")
+    loop[0x290:0x29c] = bytes.fromhex("48 8d 0d 69 0f 00 00 e8 14 00 00 00")
+    loop[0x2b0:0x2b7] = bytes.fromhex("b9 05 00 00 00 cd 29")
+    check(loop, 0x1021)
+    loop[0x2b0] = 0xc3
+    check(loop, 0x1021, partial=True)
+
+
+if __name__ == "__main__":
+    with tempfile.TemporaryDirectory() as directory:
+        run(Path(sys.argv[1]).resolve(), Path(directory))

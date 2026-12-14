@@ -3,6 +3,7 @@
 #include "native_image.hpp"
 #include "native_xref_step.hpp"
 #include <cstring>
+#include <memory>
 
 namespace dfa::native::xref {
 template<class T> inline T load_word(const std::uint8_t *p) {
@@ -16,46 +17,17 @@ template<class T> inline T load_word(const std::uint8_t *p) {
 class FilePointers {
     const Image &image;
     bool executable_target;
-    struct Range { std::uint32_t begin; std::uint64_t end; };
-    std::vector<Range> loader_slots;
-    bool checked_imports = false, valid_imports = false;
     std::uint32_t last_slot = UINT32_MAX;
     std::optional<std::uint32_t> last_target;
 
-    bool import_slots(const PeDirectoryInfo &dir, bool delay, std::size_t &budget) {
-        if (!dir.rva && !dir.size) return true;
-        auto bytes = image.at(dir.rva);
-        bytes = bytes.first(std::min<std::size_t>(dir.size, bytes.size()));
-        const unsigned width = delay ? 32 : 20;
-        for (; bytes.size() >= width && loader_slots.size() < 8192; bytes = bytes.subspan(width)) {
-            const auto *p = bytes.data();
-            if (std::all_of(p, p + width, [](auto b) { return b == 0; })) return true;
-            if (delay && load_word<std::uint32_t>(p) != 1) return false;
-            const auto iat = load_word<std::uint32_t>(p + (delay ? 12 : 16));
-            const auto names = load_word<std::uint32_t>(p + (delay ? 16 : 0));
-            if (!iat) return false;
-            const auto thunks = image.at(names ? names : iat);
-            const auto bound = std::min(budget, thunks.size() / 8);
-            std::size_t n = 0;
-            while (n < bound && load_word<std::uint64_t>(thunks.data() + n * 8)) ++n;
-            if (n == bound) return false;
-            budget -= n + 1;
-            loader_slots.push_back({iat, iat + (n + 1) * UINT64_C(8)});
-        }
-        return false;
-    }
+    struct ByteTable {
+        std::array<std::uint32_t,256> entries, sorted;
+        std::uint32_t address;
+        unsigned distinct;
+    };
+    std::unique_ptr<ByteTable> last_table;
 
-    bool collect_loader_slots() {
-        std::size_t budget = 262144;
-        if (!import_slots(image.import_directory, false, budget) ||
-            !import_slots(image.xref_dirs.delay_imports, true, budget)) return false;
-        std::sort(loader_slots.begin(), loader_slots.end(), [](auto a, auto b) { return a.begin < b.begin; });
-        for (std::size_t i = 1; i < loader_slots.size(); ++i)
-            if (loader_slots[i - 1].end > loader_slots[i].begin) return false;
-        return true;
-    }
-
-    std::optional<std::uint32_t> read(std::uint32_t slot) {
+    std::optional<std::uint32_t> read(std::uint32_t slot,bool code_only,bool writable=false,bool location=false) {
         const auto &iat = image.xref_dirs.iat;
         if (iat.present && std::uint64_t(slot) < std::uint64_t(iat.rva) + iat.size &&
              std::uint64_t(slot) + 8 > iat.rva) return {};
@@ -64,32 +36,59 @@ class FilePointers {
             const auto end = std::uint64_t(s.rva) + (s.vsize ? s.vsize : s.raw_size);
             if (slot >= end || std::uint64_t(slot) + 8 <= s.rva) continue;
             if (found || slot < s.rva || std::uint64_t(slot) + 8 > end ||
-                (s.characteristics & 0xe0000000u) != 0x40000000u) return {};
+                (s.characteristics & 0xe0000000u) != (writable ? 0xc0000000u : 0x40000000u)) return {};
             found = &s;
         }
-        if (!found) return {};
+        if (!found || std::uint64_t(slot)+8>image.pe.image_size) return {};
+        // A proven store can define a pointer in zero-filled virtual data.
+        // Only reads of the original bytes require file-backed storage.
+        if (location) return image.loader_unchanged(slot,8) ? std::optional<std::uint32_t>{slot} : std::nullopt;
         const auto bytes = image.at(slot);
         if (bytes.size() < 8) return {};
         const auto target = image.from_va(load_word<std::uint64_t>(bytes.data()));
-        if (!target || !*target || image.at(*target, executable_target).empty()) return {};
-        if (image.guard_slots().overlaps(slot)) return {};
-        if (!checked_imports) {
-            valid_imports = collect_loader_slots();
-            checked_imports = true;
-        }
-        if (!valid_imports) return {};
-        const auto it = std::lower_bound(loader_slots.begin(), loader_slots.end(), slot,
-                                         [](const Range &r, auto begin) { return r.end <= begin; });
-        if (it != loader_slots.end() && std::uint64_t(slot) + 8 > it->begin) return {};
+        if (!target || !*target || image.at(*target, code_only).empty()) return {};
+        if (!image.loader_unchanged(slot,8)) return {};
         return target;
     }
 
 public:
+    // Narrow signed offsets and selector remaps share the loader-written
+    // exclusions of pointer slots. These reads must fit in one data mapping.
+    bool fixed_word(std::uint32_t slot,unsigned width) {
+        return image.readonly_section(slot,width) && image.at(slot).size()>=width && image.loader_unchanged(slot,width);
+    }
+    bool writable(std::uint32_t slot) { return read(slot,false,true,true).has_value(); }
     explicit FilePointers(const Image &input, bool code_only = true) : image(input), executable_target(code_only) {}
+    // Threaded interpreters dispatch through the same immutable table at
+    // many sites. Cache one fully validated table per image walk, separate
+    // from each site's guards and control-flow proof.
+    const ByteTable *byte_table(std::uint32_t base) {
+        if (last_table && last_table->address==base) return last_table.get();
+        if (std::uint64_t(base)+256*8>image.pe.image_size || !image.readonly_section(base,256*8)) return nullptr;
+        ByteTable result;
+        result.address=base;
+        for (unsigned i=0;i<result.entries.size();++i) {
+            const auto target=get(base+i*8);
+            if (!target) return nullptr;
+            result.entries[i]=*target;
+        }
+        result.sorted=result.entries;
+        auto &a=result.sorted;
+        std::sort(a.begin(),a.end());
+        result.distinct=static_cast<unsigned>(std::unique(a.begin(),a.end())-a.begin());
+        if (last_table) *last_table=result;
+        else last_table=std::make_unique<ByteTable>(result);
+        return last_table.get();
+    }
+    // Intermediate object and table pointers may name data. Retain all
+    // loader, section and overlap checks without polluting the code cache.
+    // The on-disk value of a mutable slot is display evidence only.
+    std::optional<std::uint32_t> initial(std::uint32_t slot,bool code_only=true) { return read(slot,code_only,true); }
+    std::optional<std::uint32_t> mapped(std::uint32_t slot) { return read(slot,false); }
     std::optional<std::uint32_t> get(std::uint32_t slot) {
         if (slot != last_slot) {
             last_slot = slot;
-            last_target = read(slot);
+            last_target = read(slot,executable_target);
         }
         return last_target;
     }

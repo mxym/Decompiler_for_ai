@@ -10,9 +10,12 @@
 #include <limits>
 #include <mutex>
 #include <optional>
+#include <string>
 #include <string_view>
 
 namespace dfa::native {
+std::string hex_rva(std::uint64_t value);
+std::string msvc_class_name(std::string_view raw);
 struct NoReturnImports {
     std::vector<std::uint32_t> exits, unwinds;
     // An optional setup operation in a C++ cleanup, never a stop itself.
@@ -58,6 +61,14 @@ struct Image {
     mutable std::once_flag guard_once;
     mutable GuardSlots guards;
 
+    // All consumers of raw tables share the same loader-write checks.
+    // This index also covers unnamed and delay-loaded slots.
+    struct LoaderRange { std::uint32_t begin; std::uint64_t end; };
+    mutable std::once_flag loader_once;
+    mutable std::vector<LoaderRange> loader_slots;
+    mutable bool loader_valid=false;
+    bool loader_unchanged(std::uint32_t slot,unsigned width) const;
+
     // Built on the first RIP-relative indirect call/jump in the session.
     struct ImportRange {
         std::uint32_t first, lookup, name, count;
@@ -68,7 +79,7 @@ struct Image {
     mutable std::once_flag import_once;
     std::string import_slot_name(std::uint32_t slot) const;
     std::optional<std::uint32_t> import_slot(std::string_view qualified) const;
-    struct RuntimePiece { std::uint32_t entry, entry_end, begin, end, handler = 0, handler_data = 0; };
+    struct RuntimePiece { std::uint32_t entry, entry_end, begin, end, handler = 0, handler_data = 0; unsigned handler_flags = 0; };
     std::optional<RuntimePiece> runtime_piece(std::uint32_t rva) const;
     struct StackAllocation { std::uint32_t begin, body, end, bytes; };
     std::optional<StackAllocation> fixed_stack_allocation(std::uint32_t call) const;
@@ -77,7 +88,7 @@ struct Image {
         unsigned end, reg, value; // Instruction end, register id, byte count or slot relative to the final RSP.
     };
     bool matches_frame(std::uint32_t begin,std::uint32_t end,std::span<const FrameOp> proof) const;
-    std::optional<RuntimePiece> gnu_unwind_record(std::uint32_t begin,std::uint32_t end,std::uint32_t unwind) const;
+    std::optional<RuntimePiece> handler_record(std::uint32_t begin,std::uint32_t end,std::uint32_t unwind) const;
     std::vector<RuntimePiece> nearby_typed_records(const RuntimePiece &owner) const;
     std::optional<std::pair<std::uint32_t,std::uint32_t>> function_range(std::uint32_t rva) const {
         if (auto p=runtime_piece(rva)) return std::pair{p->begin,p->end};
@@ -113,6 +124,12 @@ struct Image {
     bool vectorcall_entry(std::uint32_t rva) const;
     mutable std::once_flag exits_once;
     mutable NoReturnImports exit_slots;
+    struct CallbackWrites;
+    mutable std::once_flag callback_writes_once;
+    mutable std::shared_ptr<const CallbackWrites> callback_writes;
+    struct DispatchCatalog;
+    mutable std::once_flag dispatch_once;
+    mutable std::shared_ptr<const DispatchCatalog> dispatch_catalog;
     const NoReturnImports &nonreturning_imports() const;
 
     explicit Image(std::span<const std::uint8_t> data) : bytes(data) {

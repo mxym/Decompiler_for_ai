@@ -13,7 +13,8 @@
 
 namespace dfa::native::xref {
 namespace {
-constexpr std::array labels{"call", "jump", "branch", "address", "memory", "indirect-call", "indirect-jump"};
+constexpr std::array labels{"call", "jump", "branch", "address", "memory", "indirect-call", "indirect-jump", "via-iat"};
+static_assert(labels.size()==Linear && Linear==8);
 std::uint32_t read32(const std::uint8_t *p) {
     std::uint32_t value;
     std::memcpy(&value, p, sizeof(value));

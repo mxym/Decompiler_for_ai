@@ -1,110 +1,534 @@
 #include "native_function.hpp"
+#include "native_dispatch_targets.hpp"
 #include "native_xref_decode.hpp"
 #include "native_xref_flow.hpp"
+#include "native_pointer_returns.hpp"
 
 namespace dfa::native {
+namespace {
+struct LocalPredecessors {
+    std::vector<std::uint64_t> edges;
+    std::vector<std::uint32_t> entries;
+    struct Incoming {
+        std::uint32_t first=0;
+        std::uint8_t count=0,previous=0;
+        mutable std::uint8_t root=0;
+    };
+    std::uint32_t base=0;
+    std::vector<Incoming> incoming;
+
+    // Many sites in one compact body walk the same joins. Materialize
+    // their incoming edges and lazy root checks once, rather than doing
+    // three binary searches per state. Sparse fragments keep the sorted
+    // path and do not allocate a table spanning the gaps.
+    void cache_edges(std::span<const FlowInstruction> ops) {
+        base=ops.front().ip;
+        const auto length=std::uint64_t(ops.back().ip)-base+1;
+        if (length>ops.size()*8 || length>4*1024*1024 || edges.size()>UINT32_MAX) return;
+        incoming.resize(static_cast<std::size_t>(length));
+        for (std::size_t i=1;i<ops.size();++i) {
+            const auto &prev=ops[i-1];
+            if (!prev.stops() && ops[i].ip-prev.ip>=prev.length)
+                incoming[prev.ip-base+prev.length].previous=prev.length;
+        }
+        for (std::size_t i=0;i<edges.size();++i) {
+            const auto offset=static_cast<std::uint32_t>(edges[i]>>32)-base;
+            if (offset>=incoming.size()) continue;
+            auto &record=incoming[offset];
+            if (!record.count) record.first=static_cast<std::uint32_t>(i);
+            if (record.count<=64) ++record.count;
+        }
+    }
+    LocalPredecessors(std::uint32_t entry,std::span<const FlowInstruction> ops,
+                      const std::map<std::uint32_t,SwitchTable> &switches,const JumpEdges &jumps,
+                      std::span<const std::uint32_t> indirect_calls={})
+        :entries{entry} {
+        entries.insert(entries.end(),indirect_calls.begin(),indirect_calls.end());
+        for (const auto &op:ops) {
+            if (op.target==UINT32_MAX) continue;
+            if (op.flow==Flow::Call) entries.push_back(op.target);
+            else if (op.flow==Flow::Jump || op.flow==Flow::Conditional)
+                edges.push_back((std::uint64_t(op.target)<<32)|op.ip);
+        }
+        for (const auto &[ip,table]:switches)
+            table.each_transfer([&](auto target,unsigned){edges.push_back((std::uint64_t(target)<<32)|ip);});
+        for (const auto &[ip,targets]:jumps)
+            for (auto target:targets) edges.push_back((std::uint64_t(target)<<32)|ip);
+        std::sort(entries.begin(),entries.end());
+        std::sort(edges.begin(),edges.end());
+        edges.erase(std::unique(edges.begin(),edges.end()),edges.end());
+    }
+    // Save a long walk per call in generated visitors. Only accept an
+    // unconditional copy in a straight-line prologue, with no redefinition
+    // in the body. POP is harmless only in an uninterrupted exit sequence.
+    void saved_inputs(const Image &image,std::span<const FlowInstruction> ops,xref::TransferPaths &paths) const {
+        if (ops.empty() || image.symbols || !std::binary_search(entries.begin(),entries.end(),ops.front().ip) ||
+            image.go_code(ops.front().ip)) return;
+        const auto fn=image.function_range(ops.front().ip);
+        if (!fn || fn->first!=ops.front().ip || ops.back().ip>=fn->second ||
+            (image.pe.entry_rva>fn->first && image.pe.entry_rva<fn->second)) return;
+        const auto extra=std::upper_bound(entries.begin(),entries.end(),fn->first);
+        if (extra!=entries.end() && *extra<fn->second) return;
+        const auto edge=std::lower_bound(edges.begin(),edges.end(),std::uint64_t(fn->first)<<32);
+        const auto first_target=edge==edges.end() ? UINT32_MAX : static_cast<std::uint32_t>(*edge>>32);
+        decltype(paths.saved_inputs) inputs{};
+        unsigned clean=(1u<<1)|(1u<<2)|(1u<<8)|(1u<<9);
+        bool prologue=true;
+        unsigned active=0;
+        auto next=fn->first;
+        for (std::size_t i=0;i<ops.size();++i) {
+            const auto &op=ops[i];
+            prologue &= op.ip==next && op.ip<first_target && op.flow==Flow::Next;
+            if (!prologue && !active) return;
+            next=op.ip+op.length;
+            ZydisDecodedInstruction ins;
+            ZydisDecodedOperand v[ZYDIS_MAX_OPERAND_COUNT];
+            if (!intel_decoder().read_data(image.at(op.ip,true),ins,v) || ins.length!=op.length) return;
+            for (unsigned j=0;j<ins.operand_count;++j) {
+                if (v[j].type!=ZYDIS_OPERAND_TYPE_REGISTER || !(v[j].actions&ZYDIS_OPERAND_ACTION_MASK_WRITE)) continue;
+                const auto r=ZydisRegisterGetLargestEnclosing(ZYDIS_MACHINE_MODE_LONG_64,v[j].reg.value);
+                if (ZydisRegisterGetClass(r)!=ZYDIS_REGCLASS_GPR64) continue;
+                const auto dst=ZydisRegisterGetId(r);
+                clean&=~(1u<<dst);
+                if (!win64_nonvolatile_gpr(r)) continue;
+                if (prologue && !j && ins.mnemonic==ZYDIS_MNEMONIC_MOV && v[0].size==64 &&
+                    v[1].type==ZYDIS_OPERAND_TYPE_REGISTER && ZydisRegisterGetClass(v[1].reg.value)==ZYDIS_REGCLASS_GPR64) {
+                    const auto src=ZydisRegisterGetId(v[1].reg.value);
+                    if (src<16 && (clean&(1u<<src))) {
+                        inputs[dst]={next,src};
+                        active|=1u<<dst;
+                        continue;
+                    }
+                }
+                if (!(active&(1u<<dst))) continue;
+                if (!j && ins.mnemonic==ZYDIS_MNEMONIC_POP) {
+                    auto n=i+1;
+                    while (n<ops.size() && ops[n].ip==ops[n-1].ip+ops[n-1].length && n-i<=16 &&
+                           ops[n].flow==Flow::Next) ++n;
+                    if (n<ops.size() && ops[n].ip==ops[n-1].ip+ops[n-1].length && ops[n].flow==Flow::Stop) continue;
+                }
+                active&=~(1u<<dst);
+                inputs[dst]={};
+            }
+        }
+        paths.saved_inputs=inputs;
+    }
+    xref::TransferPaths paths(const Image &image,std::span<const FlowInstruction> ops) const {
+        return {
+            [this,ops](std::uint32_t ip)->unsigned {
+                if (ip-base<incoming.size()) return incoming[ip-base].previous;
+                const auto it=std::lower_bound(ops.begin(),ops.end(),ip,[](const auto &op,auto key){return op.ip<key;});
+                if (it==ops.begin() || it[-1].stops() || ip-it[-1].ip!=it[-1].length) return 0;
+                return it[-1].length;
+            },
+            [this,&image](std::uint32_t ip) {
+                const auto *memo=ip-base<incoming.size() ? &incoming[ip-base] : nullptr;
+                if (memo && memo->root) return memo->root==1;
+                bool root=std::binary_search(entries.begin(),entries.end(),ip) || ip==image.pe.entry_rva;
+                if (!root) {
+                    const auto piece=image.function_range(ip);
+                    root=piece && piece->first==ip;
+                }
+                if (memo) memo->root=root ? 1 : 2;
+                return root;
+            },
+            [this](std::uint32_t ip,const auto &visit) {
+                if (ip-base<incoming.size()) {
+                    const auto &record=incoming[ip-base];
+                    for (unsigned i=0;i<record.count && i<64;++i)
+                        visit(static_cast<std::uint32_t>(edges[record.first+i]));
+                    return record.count<=64;
+                }
+                auto it=std::lower_bound(edges.begin(),edges.end(),std::uint64_t(ip)<<32);
+                for (unsigned n=0;it!=edges.end() && (*it>>32)==ip;++it) {
+                    if (++n>64) return false;
+                    visit(static_cast<std::uint32_t>(*it));
+                }
+                return true;
+            }
+        };
+    }
+};
+} // namespace
+
+std::uint64_t conditional_successor_rows(const Image &image,std::span<const FlowInstruction> arm,
+        std::uint32_t entry,std::uint32_t load,std::uint32_t base,ZydisRegister table,ZydisRegister selector) {
+    const LocalPredecessors index(entry,arm,{},{});
+    return index.paths(image,arm).successor_rows(image,entry,load,base,table,selector);
+}
+
+TransferNotes callback_notes(const Image &image,std::uint32_t entry,const FlowListing &code,
+                             std::span<const std::uint32_t> sites,CallCases *cases) {
+    TransferNotes notes;
+    const bool conditional_only=code.partial=="interrupt transfer";
+    if (sites.empty() || code.overlapping || (!code.partial.empty() && !conditional_only) || code.resume) return notes;
+    xref::FilePointers slots(image);
+    // Large functions can have millions of edges. Limit the index to a
+    // basic block there, keeping a page of calls independent of graph size.
+    auto collect=[&](const xref::TransferPaths &paths) {
+        for (auto site:sites) {
+            auto note=paths.callback(image,slots,site,conditional_only,cases);
+            if (!note.empty()) notes.emplace(site,std::move(note));
+        }
+    };
+    if (code.ops.size()<=16384) {
+        const LocalPredecessors index(entry,code.ops,code.switches,code.jumps,code.call_entries);
+        collect(index.paths(image,code.ops));
+    } else {
+        auto boundary=[&](std::uint32_t ip) {
+            if (std::binary_search(code.labels.begin(),code.labels.end(),ip) || ip==image.pe.entry_rva) return true;
+            const auto piece=image.function_range(ip);
+            return piece && piece->first==ip;
+        };
+        collect({[&](std::uint32_t ip)->unsigned {
+                     const auto it=std::lower_bound(code.ops.begin(),code.ops.end(),ip,
+                         [](const auto &op,auto at){return op.ip<at;});
+                     if (it==code.ops.begin() || it[-1].stops() || ip-it[-1].ip!=it[-1].length || boundary(ip)) return 0;
+                     return it[-1].length;
+                 },boundary,[](std::uint32_t,const auto &){return true;}});
+    }
+    return notes;
+}
+
+// Some C++ wrappers keep a callable in the first two words of a small
+// object, followed by a manager and an invoker. Require the receiving
+// code to read the callable and both control words from that argument.
+// This is layout evidence only. It never creates an edge in the CFG.
+bool consumes_record(const Image &image,std::uint32_t ip,ZydisRegister input,unsigned field) {
+    const auto region=image.function_range(ip);
+    if (!region || region->first!=ip) return false;
+    auto bit=[](ZydisRegister reg)->unsigned {
+        const auto full=ZydisRegisterGetLargestEnclosing(ZYDIS_MACHINE_MODE_LONG_64,reg);
+        return full>=ZYDIS_REGISTER_RAX && full<=ZYDIS_REGISTER_R15 ? 1u<<(full-ZYDIS_REGISTER_RAX) : 0;
+    };
+    unsigned aliases=bit(input),reads=0;
+    for (unsigned step=0;step<80 && aliases && ip<region->second;++step) {
+        ZydisDecodedInstruction ins;
+        ZydisDecodedOperand v[ZYDIS_MAX_OPERAND_COUNT];
+        if (!intel_decoder().read_data(image.at(ip,true),ins,v) || ins.length>region->second-ip ||
+            terminal_instruction(ins,image.pe.subsystem) || ins.meta.category==ZYDIS_CATEGORY_UNCOND_BR ||
+            ins.meta.category==ZYDIS_CATEGORY_INTERRUPT || ins.meta.category==ZYDIS_CATEGORY_SYSCALL) return false;
+        ip+=ins.length;
+        if (ins.meta.category==ZYDIS_CATEGORY_CALL) {
+            if (!ins.raw.imm[0].is_relative) return false;
+            for (unsigned i=0;i<16;++i)
+                if (!win64_nonvolatile_gpr(static_cast<ZydisRegister>(ZYDIS_REGISTER_RAX+i))) aliases&=~(1u<<i);
+            continue;
+        }
+        unsigned copy=0,clobber=0;
+        if (ins.mnemonic==ZYDIS_MNEMONIC_MOV && v[0].size==64 && v[0].type==ZYDIS_OPERAND_TYPE_REGISTER &&
+            v[1].type==ZYDIS_OPERAND_TYPE_REGISTER && (bit(v[1].reg.value)&aliases)) copy=bit(v[0].reg.value);
+        for (unsigned i=0;i<ins.operand_count;++i) {
+            const auto &a=v[i];
+            if (a.type==ZYDIS_OPERAND_TYPE_REGISTER && (a.actions&ZYDIS_OPERAND_ACTION_MASK_WRITE))
+                clobber|=bit(a.reg.value);
+            if (a.type!=ZYDIS_OPERAND_TYPE_MEMORY || a.mem.type!=ZYDIS_MEMOP_TYPE_MEM ||
+                !(aliases&bit(a.mem.base)) || a.mem.segment==ZYDIS_REGISTER_FS || a.mem.segment==ZYDIS_REGISTER_GS)
+                continue;
+            if (a.actions&ZYDIS_OPERAND_ACTION_MASK_WRITE) return false;
+            if (ins.address_width!=64 || a.mem.index!=ZYDIS_REGISTER_NONE || !(a.actions&ZYDIS_OPERAND_ACTION_READ) ||
+                (a.size!=64 && a.size!=128)) continue;
+            const auto off=a.mem.disp.value;
+            if (off<0 || off>24 || off%8) continue;
+            reads|=(a.size==64 ? 1u : 3u)<<(off/8);
+        }
+        if ((reads&12)==12 && (reads&(1u<<(field/8)))) return true;
+        aliases=(aliases&~clobber)|copy;
+    }
+    return false;
+}
+
+namespace {
+void captured_callback(const Image &image,xref::FilePointers &slots,const FlowListing &code,
+        std::uint32_t home,std::uint32_t producer,std::uint32_t entry,unsigned field,
+        std::vector<CallbackBinding> &bindings) {
+    if (code.overlapping || code.resume || !code.partial.empty() || code.ops.size()>16384) return;
+    const auto end=code.ops.end();
+    auto op=std::lower_bound(code.ops.begin(),end,producer,[](const auto &item,auto ip){return item.ip<ip;});
+    if (op==end || op->ip!=producer) return;
+    unsigned fuel=64;
+    while (op!=end && op->flow==Flow::Next && fuel) {
+        --fuel;
+        const auto next=op->ip+op->length;
+        if (++op==end || op->ip!=next) return;
+    }
+    if (op==end || op->flow!=Flow::Call || op->target==UINT32_MAX) return;
+    LocalPredecessors index(home,code.ops,code.switches,code.jumps,code.call_entries);
+    index.cache_edges(code.ops);
+    auto paths=index.paths(image,code.ops);
+    paths.capture_record=true;
+    auto value=[&](std::int64_t offset)->std::uint32_t {
+        auto proof=paths.resolve(image,slots,op->ip,{4,true,false,offset});
+        return proof.complete && proof.imports.empty() && proof.values.size()==1 ? proof.values.front() : 0;
+    };
+    // Re-read from the call point so later stores and intervening aliases
+    // invalidate the association, including packed XMM overwrites.
+    for (unsigned arg:{1u,2u,8u,9u}) {
+        auto input=paths.resolve(image,slots,op->ip,{static_cast<int>(arg)});
+        if (!input.complete || !input.stack_base) continue;
+        const auto base=*input.stack_base;
+        if (base<32 || base>INT32_MAX-32 || (base&7) || value(base+24)!=entry) continue;
+        const auto manager=value(base+16),target=value(base+field);
+        if (!manager || !target || manager==entry || target==entry || target==manager) continue;
+        const auto reg=static_cast<ZydisRegister>(ZYDIS_REGISTER_RAX+arg);
+        if (consumes_record(image,op->target,reg,field)) bindings.push_back({target,op->ip,reg});
+    }
+}
+} // namespace
+
+// An explicit reverse selection may use the existing reachable xref
+// index. Ordinary function rendering never triggers a whole-image walk.
+std::vector<CallbackBinding> callback_bindings(const Image &image,FlowSession &flow,FlowRange range,
+                                               std::uint32_t site,const CallerLookup &lookup) {
+    std::vector<CallbackBinding> bindings;
+    ZydisDecodedInstruction ins;
+    if (!intel_decoder().read(image.at(site,true),ins,nullptr) || ins.raw.imm[0].is_relative ||
+        (ins.meta.category!=ZYDIS_CATEGORY_UNCOND_BR && ins.meta.category!=ZYDIS_CATEGORY_CALL)) return bindings;
+    xref::FilePointers slots(image);
+    xref::PointerReturns inputs;
+    if (!xref::callback_inputs(image,slots,range.start,site,inputs)) return bindings;
+    const auto &v=inputs.values[0];
+    const bool capture=inputs.count==1 && !inputs.optional && v.base==xref::ReturnedPointer::Base::Input &&
+        v.reg==1 && (v.offset[0]==0 || v.offset[0]==8) && !image.symbols && !image.go_code(range.start);
+    const bool record=capture && v.depth==1 && !v.offset[1];
+    const bool nested=capture && (v.depth==3 || v.depth==4) && !v.offset[v.depth] &&
+        !v.offset[v.depth-2] && v.offset[v.depth-1]>=0 && v.offset[v.depth-1]<32768 &&
+        !(v.offset[v.depth-1]&7);
+    const auto refs=lookup(range.start);
+    std::uint32_t fuel=512*1024;
+    for (const auto &row:refs.lines) {
+        if (row.text!="call" && (!(record || nested) || row.text!="address")) continue;
+        const auto home=image.function_home(row.rva);
+        if (!home || home->first==range.start || home->second<=home->first) continue;
+        const auto length=home->second-home->first;
+        if (length>65536 || length>fuel) continue;
+        fuel-=length;
+        const FlowRange caller{home->first,home->second};
+        if (row.text=="call") {
+            const auto calls=flow.call_cases(caller,row.rva,{});
+            if (!calls.callback || calls.jump!=site) continue;
+            for (const auto &choice:calls.rows) bindings.push_back({choice.target,row.rva,ZYDIS_REGISTER_NONE,calls.optional});
+        } else if (const auto *code=flow.body_listing(caller,true)) {
+            if (nested) nested_callbacks(image,*code,home->first,row.rva,range.start,
+                                         std::span(v.offset).first(v.depth),bindings);
+            else captured_callback(image,slots,*code,home->first,row.rva,range.start,
+                              static_cast<unsigned>(v.offset[0]),bindings);
+        }
+    }
+    return bindings;
+}
+
 // Construct predecessor records only for the function being read. Indirect
 // exits do not require opening the whole-file reverse-reference index.
 bool function_transfer_notes(const Image &image,FunctionRegions &regions,std::span<const FlowInstruction> ops,
                              const std::map<std::uint32_t,SwitchTable> &switches,JumpEdges &jumps,
-                             TransferNotes &notes,std::vector<std::uint32_t> &destinations) {
+                             TransferNotes &notes,std::vector<std::uint32_t> &destinations,ByteTables *bytes,
+                             ConditionalTables *conditional,std::vector<std::uint32_t> *call_entries) {
     auto candidate=[&](const FlowInstruction &op) {
         return (op.flow==Flow::IndirectJump && !switches.contains(op.ip)) ||
                (op.flow==Flow::Call && op.target==UINT32_MAX);
     };
     if (std::none_of(ops.begin(),ops.end(),candidate)) return true;
-    std::vector<std::uint64_t> edges;
-    std::vector<std::uint32_t> entries{regions.initial.first};
-    for (const auto &op:ops) {
-        if (op.target==UINT32_MAX) continue;
-        if (op.flow==Flow::Call) entries.push_back(op.target);
-        else if (op.flow==Flow::Jump || op.flow==Flow::Conditional)
-            edges.push_back((std::uint64_t(op.target)<<32)|op.ip);
+    const std::span<const std::uint32_t> extra=call_entries ? std::span(*call_entries) : std::span<std::uint32_t>{};
+    LocalPredecessors index(regions.initial.first,ops,switches,jumps,extra);
+    auto paths=index.paths(image,ops);
+    // Amortize a single register-write pass across many transfers.
+    if (ops.size()>192 && std::count_if(ops.begin(),ops.end(),candidate)>=8) {
+        index.cache_edges(ops);
+        index.saved_inputs(image,ops,paths);
     }
-    for (const auto &[ip,table]:switches)
-        table.each_transfer([&](auto target,unsigned){edges.push_back((std::uint64_t(target)<<32)|ip);});
-    for (const auto &[ip,targets]:jumps)
-        for (auto target:targets) edges.push_back((std::uint64_t(target)<<32)|ip);
-    std::sort(entries.begin(),entries.end());
-    std::sort(edges.begin(),edges.end());
-    edges.erase(std::unique(edges.begin(),edges.end()),edges.end());
-    const xref::TransferPaths paths{
-        [&](std::uint32_t ip)->unsigned {
-            const auto it=std::lower_bound(ops.begin(),ops.end(),ip,[](const auto &op,auto key){return op.ip<key;});
-            if (it==ops.begin() || it[-1].stops() || ip-it[-1].ip!=it[-1].length) return 0;
-            return it[-1].length;
-        },
-        [&](std::uint32_t ip) {
-            if (std::binary_search(entries.begin(),entries.end(),ip) || ip==image.pe.entry_rva) return true;
-            const auto piece=image.function_range(ip);
-            return piece && piece->first==ip;
-        },
-        [&](std::uint32_t ip,const auto &visit) {
-            auto it=std::lower_bound(edges.begin(),edges.end(),std::uint64_t(ip)<<32);
-            for (unsigned n=0;it!=edges.end() && (*it>>32)==ip;++it) {
-                if (++n>64) return false;
-                visit(static_cast<std::uint32_t>(*it));
-            }
-            return true;
-        }
-    };
     xref::FilePointers slots(image);
-    bool all_exits=true;
-    notes.clear();
-    for (const auto &op:ops) {
-        if (!candidate(op)) continue;
-        const bool jump=op.flow==Flow::IndirectJump;
-        ZydisDecodedInstruction ins;
-        ZydisDecodedOperand args[ZYDIS_MAX_OPERAND_COUNT_VISIBLE];
-        xref::TransferTargets result;
-        if (intel_decoder().read(image.at(op.ip,true),ins,args) && ins.operand_count_visible==1 &&
-            ins.meta.branch_type==ZYDIS_BRANCH_TYPE_NEAR && args[0].size==64) {
-            const auto &v=args[0];
-            xref::PointerSource source;
-            if (v.type==ZYDIS_OPERAND_TYPE_REGISTER && ZydisRegisterGetClass(v.reg.value)==ZYDIS_REGCLASS_GPR64)
-                source.reg=ZydisRegisterGetId(v.reg.value);
-            else if (frame_slot(v,ins.address_width))
-                source={ZydisRegisterGetId(v.mem.base),true,false,v.mem.disp.value};
-            else if (xref::indexed_pointer(ins,v)) source.table=true;
-            else if (auto slot=xref::static_address(image,op.ip,ins,v)) {
-                const auto &guards=image.guard_slots();
-                if (*slot && *slot==guards.dispatch && *slot!=guards.check)
-                    notes[op.ip]=" ; CFG dispatch via rax";
-                else if (*slot && *slot==guards.check && *slot!=guards.dispatch)
-                    notes[op.ip]=" ; CFG check";
-                // A named IAT tail transfer leaves this function. There
-                // is no local destination to recover from the file bytes.
-                else if (jump && ordinary_import_transfer(image,op.ip,ins,v)) continue;
-                else if (auto target=slots.get(*slot)) result.values.push_back(*target);
-            }
-            if (source.table || source.reg>=0) result=paths.resolve(image,slots,op.ip,source);
-        }
-        if (result.values.empty()) {
-            if (jump) all_exits=false;
-            continue;
-        }
-        if (jump) {
-            all_exits &= result.complete;
-            for (auto target:result.values) {
-                if (!regions.locate(target).second) continue;
-                auto &known=jumps[op.ip];
-                if (std::find(known.begin(),known.end(),target)==known.end()) {
-                    known.push_back(target);
-                    destinations.push_back(target);
+    auto analyze=[&] {
+        bool all_exits=true;
+        notes.clear();
+        if (bytes) bytes->clear();
+        if (conditional) conditional->clear();
+        for (const auto &op:ops) {
+            if (!candidate(op)) continue;
+            const bool jump=op.flow==Flow::IndirectJump;
+            ZydisDecodedInstruction ins;
+            ZydisDecodedOperand args[ZYDIS_MAX_OPERAND_COUNT_VISIBLE];
+            xref::TransferTargets result;
+            std::string origin;
+            xref::DispatchInput info;
+            bool field_candidate=false;
+            if (intel_decoder().read(image.at(op.ip,true),ins,args) && ins.operand_count_visible==1 &&
+                ins.meta.branch_type==ZYDIS_BRANCH_TYPE_NEAR && args[0].size==64) {
+                const auto &v=args[0];
+                xref::PointerSource source;
+                if (v.type==ZYDIS_OPERAND_TYPE_REGISTER && ZydisRegisterGetClass(v.reg.value)==ZYDIS_REGCLASS_GPR64)
+                    source.reg=ZydisRegisterGetId(v.reg.value);
+                else if (frame_slot(v,ins.address_width))
+                    source={ZydisRegisterGetId(v.mem.base),true,false,v.mem.disp.value};
+                else if (xref::indexed_pointer(ins,v)) source.table=true;
+                else if (auto slot=xref::static_address(image,op.ip,ins,v)) {
+                    const auto &guards=image.guard_slots();
+                    if (*slot && *slot==guards.dispatch && *slot!=guards.check) {
+                        // The dispatch slot is loader-owned. Only the value
+                        // presented by this caller identifies the callee.
+                        notes[op.ip]=" ; CFG dispatch via rax";
+                        source.reg=0;
+                    }
+                    else if (*slot && *slot==guards.check && *slot!=guards.dispatch)
+                        notes[op.ip]=" ; CFG check";
+                    // A named IAT tail transfer leaves this function. There
+                    // is no local destination to recover from the file bytes.
+                    else if (jump && ordinary_import_transfer(image,op.ip,ins,v)) continue;
+                    else if (auto target=slots.get(*slot)) result.values.push_back(*target);
+                    else {
+                        if (slots.writable(*slot))
+                            result=paths.resolve(image,slots,op.ip,xref::PointerSource::global(*slot),nullptr,regions.initial.first);
+                        if ((jump || (!image.symbols && image.xref_dirs.exports.present && slots.writable(*slot))) &&
+                            result.values.empty()) {
+                            origin="[image+0x"+hex_rva(*slot)+"]";
+                            info.global=*slot;
+                        }
+                    }
+                }
+                if (source.table || source.reg>=0) {
+                    const bool evidence=jump || (!image.symbols && (image.xref_dirs.relocations.present ||
+                        image.xref_dirs.exports.present || image.import_directory.present));
+                    field_candidate=!jump && evidence && image.xref_dirs.exports.present && ops.size()<=512;
+                    result=paths.resolve(image,slots,op.ip,source,evidence ? &origin : nullptr,
+                                         regions.initial.first,evidence ? &info : nullptr);
                 }
             }
+            info.site=op.ip;
+            DispatchPreview preview;
+            constexpr std::string_view abi_tag=" (ABI)";
+            const bool abi=origin.ends_with(abi_tag);
+            auto share_abi=[&](std::string_view note) {
+                if (abi && !info.spill && note.ends_with(" (Win64 ABI)")) origin.resize(origin.size()-abi_tag.size());
+            };
+            constexpr auto spill_condition=" if saved stack slot unchanged";
+            if (info.spill && !origin.empty()) origin+=spill_condition;
+            if (!jump && (!origin.empty() || field_candidate)) {
+                // For an ordinary call, suppress the raw register expression.
+                // Keep only conditional destinations backed by a known type
+                // or construction. These are not new control-flow edges.
+                if (abi && info.global && ordinary_import_slot(image,info.global) &&
+                    origin.find(" or ")==std::string::npos) {
+                    notes[op.ip]+=" ; import "+image.import_slot_name(info.global)+" (ABI)";
+                    if (info.spill) notes[op.ip]+=spill_condition;
+                } else if (result.values.empty() && result.imports.empty() && (info.receiver>=0 || info.getter || info.constructor || info.nested || info.descriptor[0] ||
+                    info.instance || (info.global && image.xref_dirs.exports.present) ||
+                    (field_candidate && !info.global && !info.compared && !info.relative)) &&
+                    origin.find(" or ")==std::string::npos) {
+                    auto evidence=info.global ? xref::callback_writes(image,slots,info,&preview) :
+                        xref::dispatch_evidence(image,slots,regions.initial,info,ops,&preview,paths);
+                    if (!preview.mappings.rows.empty()) {
+                        share_abi(evidence);
+                        if ((preview.mappings.descriptors || preview.mappings.writers) && !origin.empty()) notes[op.ip]+=" ; via "+origin;
+                        if (!preview.mappings.descriptors && !preview.mappings.writers) {
+                            if (abi && !info.abi_exclusion && !evidence.ends_with(" (Win64 ABI)") && !evidence.ends_with(" (ABI)")) evidence+=" (ABI)";
+                            if (info.spill) evidence+=spill_condition;
+                        }
+                        notes[op.ip]+=evidence;
+                    } else if (evidence.find(" => ")!=std::string::npos) {
+                        if (info.spill) evidence+=spill_condition;
+                        if (abi && !info.abi_exclusion && !evidence.ends_with(" (Win64 ABI)") && !evidence.ends_with(" (ABI)")) evidence+=" (ABI)";
+                        notes[op.ip]+=evidence;
+                    }
+                }
+                origin.clear();
+            }
+            if (jump) {
+                if (info.abi_indices)
+                    for (const auto &choice:result.selected)
+                        if (choice.first<64) info.abi_indices&=~(UINT64_C(1)<<choice.first);
+                if (!origin.empty()) {
+                    auto evidence=xref::dispatch_evidence(image,slots,regions.initial,info,ops,&preview,paths);
+                    share_abi(evidence);
+                    if (abi && info.abi_exclusion && !info.spill && origin.ends_with(abi_tag))
+                        origin.resize(origin.size()-abi_tag.size());
+                    origin+=evidence;
+                }
+            }
+            if (conditional && (!preview.mappings.rows.empty() || (jump && (preview.count || !result.selected.empty())))) {
+                auto &selected=result.selected;
+                std::sort(selected.begin(),selected.end());
+                selected.erase(std::unique(selected.begin(),selected.end()),selected.end());
+                preview.mappings.abi|=abi;
+                preview.mappings.spill|=info.spill;
+                conditional->emplace(op.ip,ConditionalTable{info.relative,preview,regions.initial,
+                                                         info.conditional_base,std::move(selected),info.guarded_indices,info.abi_indices,
+                                                         info.loop_base ? info.load : 0,{}});
+            }
+            // Keep the proven first transition visible when following
+            // its body uncovers a second, data-dependent route back.
+            if (jump && !result.complete) {
+                if (const auto known=jumps.find(op.ip);known!=jumps.end())
+                    for (auto target:known->second)
+                        if (std::find(result.values.begin(),result.values.end(),target)==result.values.end())
+                            result.values.push_back(target);
+            }
+            if (result.values.empty() && result.imports.empty()) {
+                if (!origin.empty() && (origin!="entry.rax" || !notes.contains(op.ip))) notes[op.ip]+=" ; via "+origin;
+                if (jump) all_exits=false;
+                continue;
+            }
+            if (!jump && call_entries) {
+                for (auto target:result.values) {
+                    if (target<ops.front().ip || target>ops.back().ip) continue;
+                    const auto it=std::lower_bound(ops.begin(),ops.end(),target,
+                        [](const auto &item,auto ip){return item.ip<ip;});
+                    if (it!=ops.end() && it->ip==target) call_entries->push_back(target);
+                }
+            }
+            if (jump) {
+                all_exits &= result.complete;
+                for (auto target:result.values) {
+                    if (!regions.locate(target).second) continue;
+                    auto &known=jumps[op.ip];
+                    if (std::find(known.begin(),known.end(),target)==known.end()) {
+                        known.push_back(target);
+                        destinations.push_back(target);
+                    }
+                }
+            }
+            auto &text=notes[op.ip];
+            if (result.byte_table && result.complete) {
+                if (bytes && jump) (*bytes)[op.ip]=*result.byte_table;
+                if (result.values.size()>8) {
+                    text+=" -> table +0x"+hex_rva(*result.byte_table)+"[0..255], "+std::to_string(result.values.size())+" targets";
+                    continue;
+                }
+            }
+            text+=" -> ";
+            std::sort(result.values.begin(),result.values.end());
+            std::sort(result.imports.begin(),result.imports.end());
+            const auto total=result.values.size()+result.imports.size();
+            const auto count=std::min<std::size_t>(8,total);
+            for (std::size_t i=0;i<count;++i) {
+                if (i) text+=", ";
+                if (i<result.values.size()) text+="+0x"+hex_rva(result.values[i]);
+                else text+=image.import_slot_name(result.imports[i-result.values.size()]);
+            }
+            if (count<total) text+=", +"+std::to_string(total-count)+" more";
+            if (!result.complete) text+=", ?";
+            else if (!result.first_if.empty()) text+=" ; first if "+result.first_if;
+            if (!origin.empty()) text+=" ; via "+origin;
         }
-        auto &text=notes[op.ip];
-        text=" -> ";
-        std::sort(result.values.begin(),result.values.end());
-        const auto count=std::min<std::size_t>(8,result.values.size());
-        for (std::size_t i=0;i<count;++i) {
-            if (i) text+=", ";
-            text+="+0x"+hex_rva(result.values[i]);
-        }
-        if (count<result.values.size()) text+=", +"+std::to_string(result.values.size()-count)+" more";
-        if (!result.complete) text+=", ?";
+        return all_exits;
+    };
+    // An indirect call into already-decoded code contributes a new root.
+    // Repeat only when an earlier proof could have crossed such a root.
+    // Keep discoveries monotone, even when the second pass is incomplete.
+    for (unsigned pass=0;;++pass) {
+        const auto old=call_entries ? call_entries->size() : 0;
+        const auto complete=analyze();
+        if (!call_entries || call_entries->size()==old) return complete;
+        auto &entries=*call_entries;
+        std::sort(entries.begin(),entries.end());
+        entries.erase(std::unique(entries.begin(),entries.end()),entries.end());
+        if (entries.size()==old) return complete;
+        if (pass==3) return false;
+        paths.saved_inputs={};
+        for (auto ip:entries)
+            if (ip-index.base<index.incoming.size()) index.incoming[ip-index.base].root=1;
+        index.entries.insert(index.entries.end(),entries.begin(),entries.end());
+        std::sort(index.entries.begin(),index.entries.end());
+        index.entries.erase(std::unique(index.entries.begin(),index.entries.end()),index.entries.end());
     }
-    return all_exits;
 }
 } // namespace dfa::native

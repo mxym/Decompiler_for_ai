@@ -8,6 +8,7 @@
 extern "C" {
 #include "Zydis.h"
 }
+#include <functional>
 #include <map>
 #include <array>
 #include <list>
@@ -15,8 +16,28 @@ extern "C" {
 #include <tuple>
 
 namespace dfa::native {
+// The first exceptional exit must not hide an independent missing edge
+// discovered later. A reason is emitted at most once per function.
+inline void note_incomplete(std::string &partial,std::string_view reason) {
+    if (partial.empty()) partial=reason;
+    else if (partial.find(reason)==std::string::npos) partial.append(", ").append(reason);
+}
 using TransferNotes=std::map<std::uint32_t,std::string>;
+using ByteTables=std::map<std::uint32_t,std::uint32_t>; // jump RVA -> 256 immutable pointer slots
 using JumpEdges=std::map<std::uint32_t,std::vector<std::uint32_t>>;
+struct ConditionalTable {
+    std::uint32_t base;
+    DispatchPreview preview;
+    FunctionRegions::Span function;
+    bool conditional_base;
+    std::vector<std::pair<std::uint32_t,std::uint32_t>> selected;
+    std::uint64_t guarded_indices=0,abi_indices=0;
+    std::uint32_t loop_load=0;
+    std::vector<std::pair<std::uint8_t,std::uint8_t>> transitions;
+};
+std::uint64_t conditional_successor_rows(const Image &image,std::span<const FlowInstruction> arm,
+    std::uint32_t entry,std::uint32_t load,std::uint32_t base,ZydisRegister table,ZydisRegister selector);
+using ConditionalTables=std::map<std::uint32_t,ConditionalTable>;
 struct AssemblyListing {
     std::vector<FlowInstruction> ops;
     TransferNotes transfers;
@@ -28,13 +49,33 @@ struct FlowListing : AssemblyListing {
     std::vector<std::uint32_t> labels, incoming;
     std::map<std::uint32_t, SwitchTable> switches;
     JumpEdges jumps;
+    ByteTables byte_tables;
+    std::vector<std::uint32_t> call_entries; // resolved indirect calls into this listing
+    ConditionalTables conditional_tables; // exact selections plus an optional conditional preview
 };
 inline void append_transfer(const TransferNotes &notes,std::uint32_t ip,std::string &text) {
     if (const auto it=notes.find(ip); it!=notes.end()) text+=it->second;
 }
+using CallerLookup=std::function<NativeAnswer(std::uint32_t)>;
+struct CallbackBinding {
+    std::uint32_t target,caller;
+    ZydisRegister record_arg=ZYDIS_REGISTER_NONE;
+    bool optional=false;
+    std::uint32_t table=0,factory=0;
+    unsigned item=0;
+};
+bool consumes_record(const Image &image,std::uint32_t ip,ZydisRegister input,unsigned field);
+void nested_callbacks(const Image &image,const FlowListing &code,std::uint32_t home,
+                      std::uint32_t producer,std::uint32_t entry,std::span<const std::int64_t> offsets,
+                      std::vector<CallbackBinding> &bindings);
+std::vector<CallbackBinding> callback_bindings(const Image &image,FlowSession &flow,FlowRange range,
+                                               std::uint32_t site,const CallerLookup &lookup);
+TransferNotes callback_notes(const Image &image,std::uint32_t entry,const FlowListing &code,
+                             std::span<const std::uint32_t> sites,CallCases *cases=nullptr);
 bool function_transfer_notes(const Image &image,FunctionRegions &regions,std::span<const FlowInstruction> ops,
                              const std::map<std::uint32_t,SwitchTable> &switches,JumpEdges &jumps,
-                             TransferNotes &notes,std::vector<std::uint32_t> &destinations);
+                             TransferNotes &notes,std::vector<std::uint32_t> &destinations,ByteTables *bytes=nullptr,
+                             ConditionalTables *conditional=nullptr,std::vector<std::uint32_t> *call_entries=nullptr);
 inline bool register_name(std::string_view name) {
     if (name.size()>5) return false;
     for (int i=ZYDIS_REGISTER_AL;i<=ZYDIS_REGISTER_R15;++i)
@@ -154,7 +195,6 @@ struct FunctionCode {
     }
 };
 
-std::string hex_rva(std::uint64_t value);
 std::string format_flow_instruction(const Image &image, std::uint32_t rva, unsigned length,
                                     std::optional<std::uint32_t> direct);
 bool comparison_supported(const FunctionOp &op,ZydisMnemonic branch);

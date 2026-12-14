@@ -1,0 +1,283 @@
+"""Read-only PE fixtures for shared x64 dispatch and back edges."""
+import json
+import os
+from pathlib import Path
+import struct
+import subprocess
+import sys
+import tempfile
+
+from test_native_query import image, program
+
+
+def fixture():
+    data = image()
+    data[0x200:0x300] = b"\xcc" * 256
+    data[0x27f] = 0xc3
+    struct.pack_into("<II", data, 0x98 + 136, 0x20e0, 12)
+    struct.pack_into("<III", data, 0x4e0, 0x1000, 0x1080, 0)
+    return data
+
+
+def emit(data, at, code):
+    raw = bytes.fromhex(code)
+    data[0x200 + at:0x200 + at + len(raw)] = raw
+
+
+def run(exe, root):
+    path = root / "loops.exe"
+
+    def check(data, valid=True, interrupt=False):
+        path.write_bytes(data)
+        result = subprocess.check_output(
+            [exe, path, "--session", "--gpu=off"],
+            input=b"function-asm entry 128\nexplain entry 128\ndecompile entry 128\ncalls entry 128\n",
+            env=dict(os.environ, DFA_CACHE=str(root / "cache")), timeout=20)
+        listing, explain, body, calls = map(json.loads, result.splitlines())
+        for view in (listing, explain, body, calls):
+            scope = view["scope"]
+            assert ("alternate entry" in scope) != valid, view
+            assert ("interrupt transfer" in scope) == interrupt, view
+            if valid and not interrupt:
+                assert "partial" not in scope, view
+        if valid:
+            for view in (explain, body):
+                assert "switch (" in str(view["lines"]), view
+        return {line["rva"] for line in listing["lines"]}
+
+    # A full dispatch proof does not imply that the computation is dead.
+    # Protect aliases, implicit flag inputs and results at any case exit.
+    for end, hide in (("b8 04 00 00 00 c3", True), ("4c 89 c0 c3", False),
+                      ("0f 92 c2 b8 04 00 00 00 c3", False), ("8b 00 c3", False),
+                      ("c3", False), ("89 c8 c3", False)):
+        data = fixture()
+        emit(data, 0, "83 f9 01 77 3b 89 c9 4c 8d 05 f2 0f 00 00 49 63 04 88 4c 01 c0 ff e0")
+        emit(data, 0x20, "b8 03 00 00 00 c3")
+        emit(data, 0x30, end)
+        emit(data, 0x40, "31 c0 c3")
+        struct.pack_into("<ii", data, 0x400, 0x1020-0x2000, 0x1030-0x2000)
+        path.write_bytes(data)
+        result = subprocess.check_output(
+            [exe, path, "--session", "--gpu=off"],
+            input=b"decompile entry 64\nexplain entry 64\nfunction-asm entry 64\ndecompile entry 64\nexplain entry 64\n",
+            env=dict(os.environ, DFA_CACHE=str(root / "cache")), timeout=20)
+        full, brief, listing, full2, brief2 = map(json.loads, result.splitlines())
+        assert full == full2 and brief == brief2
+        assert "add rax, r8" in str(listing["lines"]) and "image+0x2000" in str(full["lines"])
+        text = brief["lines"][0]["text"]
+        assert "switch (ecx at +0x1000)" in text and "default:+0x1040" in text, brief
+        assert ("image+0x2000" not in text) == hide, (end, brief)
+        assert ("add rax, r8" not in text) == hide, (end, brief)
+
+    # A and B each load a table address once. B can loop locally or
+    # return to A at its guard, while A also loops at its MOVZX.
+    shared = fixture()
+    emit(shared, 0x00, "4c 8d 05 f9 0f 00 00 0f b6 02 3c 01 77 71 "
+                       "0f b6 c0 49 63 04 80 4c 01 c0 ff e0")
+    emit(shared, 0x30, "48 ff c2 eb d2")
+    emit(shared, 0x40, "4c 8d 0d d9 0f 00 00 0f b6 02 3c 01 77 31 "
+                       "0f b6 c0 49 63 04 81 4c 01 c8 ff e0")
+    emit(shared, 0x60, "48 ff c2 eb a5")
+    emit(shared, 0x70, "48 ff c2 eb d2")
+    struct.pack_into("<ii", shared, 0x400, 0x1030 - 0x2000, 0x1040 - 0x2000)
+    struct.pack_into("<ii", shared, 0x420, 0x1060 - 0x2020, 0x1070 - 0x2020)
+    assert {0x1018, 0x1058, 0x1060, 0x1070} <= check(shared)
+    for at, code in ((0x60, "45 31 c0"), (0x70, "45 31 c9"), (0x64, "a9"), (0x74, "d9")):
+        damaged = shared.copy()
+        emit(damaged, at, code)
+        check(damaged, valid=False)
+
+    # Widen a growing unrelated counter before the instruction budget
+    # runs out. The new selector is read afresh on every iteration.
+    counted = fixture()
+    emit(counted, 0, "31 c9 4c 8d 05 f7 0f 00 00 0f b6 02 3c 01 77 6f "
+                     "0f b6 c0 49 63 04 80 4c 01 c0 ff e0")
+    emit(counted, 0x80, "83 c1 01")
+    counted[0x283:0x2df] = b"\x90" * 92
+    emit(counted, 0xdf, "e9 25 ff ff ff")
+    struct.pack_into("<I", counted, 0x4e4, 0x10e4)
+    struct.pack_into("<ii", counted, 0x400, 0x1080 - 0x2000, 0x107f - 0x2000)
+    check(counted)
+    emit(counted, 0x80, "45 31 c0")
+    check(counted, valid=False)
+
+    # Two separate comparisons may select the same LEA. The second
+    # path must constrain the whole address index to the same table.
+    split = fixture()
+    emit(split, 0x00, "75 2e 48 83 f8 01 77 77 4c 8d 05 f1 0f 00 00 "
+                      "49 63 04 80 4c 01 c0 ff e0")
+    emit(split, 0x30, "48 83 f8 01 76 d2 c3")
+    emit(split, 0x40, "c3")
+    emit(split, 0x50, "c3")
+    struct.pack_into("<ii", split, 0x400, 0x1040 - 0x2000, 0x1050 - 0x2000)
+    assert {0x1040, 0x1050} <= check(split)
+    for at, code in ((0x30, "90"), (0x33, "02"), (0x32, "f9"), (0x35, "dd")):
+        damaged = split.copy()
+        emit(damaged, at, code)
+        check(damaged, valid=False)
+    split[0x27f] = 0xcc
+    check(split, interrupt=True)
+
+    # A mid-function INT3 can precede a recovered case. Keep the interrupt
+    # diagnostic and verify that resuming with unknown registers is safe.
+    split[0x207] = 0x37  # default goes to INT3 immediately before case 0
+    check(split, interrupt=True)
+    split[0x207] = 0x36  # the next byte is not reachable by another path
+    check(split, valid=False, interrupt=True)
+    resume = shared.copy()
+    resume[0x20d] = 0x21  # the known case at +0x1030 still needs R8
+    check(resume, valid=False, interrupt=True)
+
+    # An out-of-row branch to a cold trap has no normal successor.
+    # A returning block without an established tail exit stays partial.
+    cold = shared.copy()
+    emit(cold, 0x7f, "eb 0f")
+    struct.pack_into("<I", cold, 0x4e4, 0x1081)
+    emit(cold, 0x90, "48 8b 02 0f 0b")
+    check(cold)
+    emit(cold, 0x93, "c3")
+    check(cold, valid=False)
+
+    # A small separate runtime row can set constants and return to an
+    # existing continuation. No facts may be imported across that edge.
+    emit(cold, 0x70, "75 06 eb d3")
+    emit(cold, 0x78, "c3")
+    emit(cold, 0x90, "bb 01 00 00 00 eb e1")
+    struct.pack_into("<I", cold, 0x98 + 140, 24)
+    struct.pack_into("<III", cold, 0x4ec, 0x1090, 0x1097, 0)
+    check(cold)
+    # Re-entry past the guard, down a path requiring the old R8, or
+    # at an unvisited address invalidates the joint proof.
+    for back in (0xb7, 0xc9, 0xe0):
+        damaged = cold.copy()
+        damaged[0x296] = back
+        check(damaged, valid=False)
+
+    # State 0 stores 8 or 9 to the same slot via two different frame
+    # registers. A direct read-only helper precedes the reload and SUB 7.
+    # The merged [8,9] must yield both states 1 and 2, but never state 3.
+    spills = fixture()
+    emit(spills, 0x00, "55 41 56 48 83 ec 48 48 8d 6c 24 40 "
+                       "4c 8d 35 ed 0f 00 00 31 c9 eb 01")
+    emit(spills, 0x18, "89 c8 49 63 04 86 4c 01 f0 ff e0")
+    emit(spills, 0x28, "85 d2 74 0c c7 44 24 30 08 00 00 00 eb 12")
+    emit(spills, 0x38, "c7 45 f0 09 00 00 00 eb 07")
+    emit(spills, 0x48, "e8 43 00 00 00 8b 4c 24 30 83 e9 07 eb c2")
+    for at in (0x60, 0x68, 0x70):
+        emit(spills, at, "48 83 c4 48 41 5e 5d c3")
+    emit(spills, 0x90, "31 c0 c3")
+    struct.pack_into("<4i", spills, 0x400, *(rva - 0x2000 for rva in (0x1028, 0x1060, 0x1068, 0x1070)))
+    assert check(spills) & {0x1060, 0x1068, 0x1070} == {0x1060, 0x1068}
+
+    def unresolved(damaged):
+        path.write_bytes(damaged)
+        view = json.loads(subprocess.check_output(
+            [exe, path, "--session", "--gpu=off"], input=b"function-asm entry 128\n",
+            env=dict(os.environ, DFA_CACHE=str(root / "cache")), timeout=20))
+        assert "unresolved indirect jump" in view["scope"], view
+
+    # The unchecked fall-through calls a helper whose final direct
+    # callee reaches UD2 even if its internal breakpoint resumes.
+    trap = fixture()
+    emit(trap, 0, "48 83 f8 01 76 05 e8 75 00 00 00 4c 8d 05 ee 0f 00 00 "
+                  "49 63 04 80 4c 01 c0 ff e0")
+    emit(trap, 0x40, "c3")
+    emit(trap, 0x50, "c3")
+    emit(trap, 0x80, "48 83 ec 28 85 c9 74 01 90 e8 12 00 00 00 cc")
+    emit(trap, 0xa0, "48 83 ec 28 85 d2 74 01 cc 0f 0b cc")
+    struct.pack_into("<ii", trap, 0x400, 0x1040 - 0x2000, 0x1050 - 0x2000)
+    struct.pack_into("<II", trap, 0x98+136, 0x20c0, 36)
+    struct.pack_into("<9I", trap, 0x4c0, 0x1000, 0x1080, 0, 0x1080, 0x108f, 0x2080,
+                     0x10a0, 0x10ac, 0x2080)
+    trap[0x480:0x488] = bytes.fromhex("01 04 01 00 04 42 00 00")
+    assert {0x1040, 0x1050} <= check(trap)
+    def exit_views(data):
+        path.write_bytes(data)
+        result = subprocess.check_output(
+            [exe, path, "--session", "--gpu=off"],
+            input=b"function-asm entry 128\nexplain entry 128\ndecompile entry 128\ncalls entry 128\n",
+            env=dict(os.environ, DFA_CACHE=str(root / "cache")), timeout=20)
+        return list(map(json.loads, result.splitlines()))
+    for view in exit_views(trap):
+        assert str(view["lines"]).count("noreturn")==1, view
+    nested = json.loads(subprocess.check_output(
+        [exe, path, "--session", "--gpu=off"], input=b"function-asm 10a0 32\n",
+        env=dict(os.environ, DFA_CACHE=str(root / "cache")), timeout=20))
+    assert "interrupt transfer" in nested["scope"], nested
+    for at, code in ((0xa8, "c3"), (0xa6, "90 cc c3"), (0xa6, "ff e0"), (0xa7, "03"), (0xa7, "fe"),
+                     (0xa9, "cc cc"), (0x8a, "f2 ff ff ff")):
+        damaged = trap.copy()
+        emit(damaged, at, code)
+        unresolved(damaged)
+        if at==0xa8:
+            for view in exit_views(damaged):
+                assert "noreturn" not in str(view["lines"]), view
+
+    # An unregistered leaf after the caller's exact stack restoration
+    # only sets volatile arguments and jumps to a separate runtime entry.
+    tail = shared.copy()
+    emit(tail, 0, "53 48 83 ec 20 4c 8d 05 f4 0f 00 00 0f b6 02 3c 01 77 6c "
+                  "0f b6 c0 49 63 04 80 4c 01 c0 ff e0")
+    emit(tail, 0x34, "d7")
+    emit(tail, 0x64, "aa")
+    emit(tail, 0x7f, "48 83 c4 20 5b eb 1a")
+    emit(tail, 0xa0, "85 d2 74 03 45 31 c9 41 b8 01 00 00 00 eb 11")
+    emit(tail, 0xc0, "c3")
+    struct.pack_into("<II", tail, 0x98+136, 0x20c0, 24)
+    struct.pack_into("<6I", tail, 0x4c0, 0x1000, 0x1086, 0x2080, 0x10c0, 0x10c1, 0x2090)
+    tail[0x480:0x488] = bytes.fromhex("01 05 02 00 05 32 01 30")
+    tail[0x490:0x494] = bytes.fromhex("01 00 00 00")
+    check(tail)
+    for at, code in ((0xa3, "04"), (0xa4, "45 31 e4"), (0xad, "ff e0"), (0xae, "93")):
+        damaged = tail.copy()
+        emit(damaged, at, code)
+        check(damaged, valid=False)
+
+    # The first path through table A reaches B with RDX <= 1. A later
+    # path extends that bound to 2. Read all three slots after convergence,
+    # and reject the same graph when only EDX is checked on the later edge.
+    delayed, _ = program([b"\xcc" * 0x1100])
+    emit(delayed, 0, "83 f9 01 77 6b 89 c9 4c 8d 05 f2 01 00 00 49 63 04 88 4c 01 c0 ff e0")
+    emit(delayed, 0x20, "48 83 fa 01 76 2a c3")
+    emit(delayed, 0x30, "90 90 90 90 48 83 fa 02 76 16 c3")
+    emit(delayed, 0x50, "4c 8d 05 e9 01 00 00 49 63 04 90 4c 01 c0 ff e0")
+    for at in range(0x70, 0xc0, 0x10):
+        emit(delayed, at, "c3")
+    struct.pack_into("<ii", delayed, 0x400, 0x20 - 0x200, 0x30 - 0x200)
+    struct.pack_into("<4i", delayed, 0x440, *(at - 0x240 for at in (0x80, 0x90, 0xa0, 0xb0)))
+    assert check(delayed) & {0x1080, 0x1090, 0x10a0, 0x10b0} == {0x1080, 0x1090, 0x10a0}
+    emit(delayed, 0x34, "90")
+    unresolved(delayed)
+
+    for at, code in ((0x3a, "ec"), (0x3b, "06"), (0x3f, "c6 44 24 31 00 eb 02"),
+                     (0x3f, "89 02 eb 05"), (0x3f, "48 8d 4c 24 30 eb 02"),
+                     (0x90, "89 44 24 38 c3"), (0x90, "89 01 c3")):
+        damaged = spills.copy()
+        emit(damaged, at, code)
+        unresolved(damaged)
+    home = spills.copy()
+    home[0x22f], home[0x23a], home[0x250] = 0x10, 0xd0, 0x10
+    unresolved(home)
+    # Both unsigned guards are needed to establish the stored interval.
+    guards = spills.copy()
+    emit(guards, 0x28, "83 fa 08 72 33 83 fa 09 77 2e 89 54 24 30 eb 10")
+    check(guards)
+    emit(guards, 0x2b, "90 90")
+    unresolved(guards)
+
+    # A direct stack reload can itself precede MOVSXD. Discover each
+    # additional state on the previous state's back edge.
+    for width, store, load in ((1, "c6", "0f b6"), (2, "66 c7", "0f b7"), (4, "c7", "8b")):
+        data = spills.copy()
+        emit(data, 0x07, "4c 8d 35 f2 0f 00 00")
+        for state, at in enumerate((0x0e, 0x28, 0x40)):
+            op = bytes.fromhex(store + " 44 24 30") + state.to_bytes(width, "little")
+            emit(data, at, op.hex() + " eb %02x" % ((0x18 - at - len(op) - 2) & 255))
+        emit(data, 0x18, load + " 44 24 30 49 63 04 86 4c 01 f0 ff e0")
+        struct.pack_into("<i", data, 0x404, 0x1040 - 0x2000)
+        assert check(data) & {0x1040, 0x1068, 0x1070} == {0x1040, 0x1068}
+
+
+if __name__ == "__main__":
+    with tempfile.TemporaryDirectory() as directory:
+        run(Path(sys.argv[1]).resolve(), Path(directory))

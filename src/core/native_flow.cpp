@@ -2,11 +2,13 @@
 #include "gpu_device.hpp"
 #include "native_decode.hpp"
 #include "native_dominance.hpp"
+#include "native_dispatch_targets.hpp"
 #include "native_function.hpp"
 #include "native_local.hpp"
 #include "native_noreturn.hpp"
 #include "native_outline.hpp"
 #include "native_xref_step.hpp"
+#include "native_xref_indirect.hpp"
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -249,8 +251,7 @@ Code discover(const Image &image, FlowRange r, std::span<const std::uint8_t> byt
     std::vector<std::uint32_t> todo{r.start};
     code.labels.push_back(r.start);
     auto issue = [&](const char *s) {
-        if (code.partial.empty())
-            code.partial = s;
+        note_incomplete(code.partial,s);
     };
     bool ordered = true;
     auto &overlap=code.overlapping;
@@ -269,7 +270,7 @@ Code discover(const Image &image, FlowRange r, std::span<const std::uint8_t> byt
             for (unsigned n=1;n<=std::min(ip-span.first,15u);++n)
                 if ((local ? visited.status(ip-r.start-n) : remote.status(ip-n))==1) return n;
             return 0u;
-        });
+        },SwitchView::Cases,&code.switches);
         if (!table) return false;
         table->each_transfer([&](auto target,unsigned) {
             code.labels.push_back(target);
@@ -350,7 +351,8 @@ Code discover(const Image &image, FlowRange r, std::span<const std::uint8_t> byt
                 break;
             }
             proof_work+=code.ops.size();
-            const bool complete=function_transfer_notes(image,regions,code.ops,code.switches,code.jumps,code.transfers,todo);
+            const bool complete=function_transfer_notes(image,regions,code.ops,code.switches,code.jumps,code.transfers,todo,
+                                                        &code.byte_tables,&code.conditional_tables,&code.call_entries);
             code.labels.insert(code.labels.end(),todo.begin(),todo.end());
             if (todo.empty() && !complete) issue("unresolved indirect jump");
         }
@@ -358,8 +360,10 @@ Code discover(const Image &image, FlowRange r, std::span<const std::uint8_t> byt
     order();
     if ((!code.switches.empty() || !code.jumps.empty()) && overlap)
         return discover(image,r,bytes,hints,budget,contiguous,false,listing_only);
+    code.labels.insert(code.labels.end(),code.call_entries.begin(),code.call_entries.end());
     if (!code.switches.empty()) {
         for (const auto dest : code.labels) note_switch_entry(code.switches,dest);
+        for (const auto dest : code.call_entries) note_switch_entry(code.switches,dest,true);
         switch_coverage(image,code.switches,code.partial,code.ops.front().ip,code.ops.back().ip);
     }
     // A fall-through at the inferred boundary must not stop discovery of
@@ -406,9 +410,11 @@ NativeAnswer assembly_page(const Image &image, FlowRange r, unsigned limit, unsi
     const auto last = first + std::min<std::size_t>(limit, count - first);
     out.limited = last < count;
     out.lines.reserve(last - first);
-    if (first < last) visit(first, last, [&](std::uint32_t ip, unsigned length, std::optional<std::uint32_t> target) {
+    if (first < last) visit(first, last, [&](std::uint32_t ip, unsigned length,
+            std::optional<std::uint32_t> target,bool no_return) {
         auto text=format_flow_instruction(image,ip,length,target);
         append_transfer(transfers,ip,text);
+        if (no_return) text+=" ; noreturn";
         out.lines.push_back({ip,std::move(text)});
     });
     return out;
@@ -417,7 +423,7 @@ NativeAnswer assembly_page(const Image &image, const AssemblyListing &code, Flow
     return assembly_page(image,r,limit,skip,code.ops.size(),code.partial,code.transfers,code.resume,[&](auto first, auto last, auto emit) {
         for (auto i=first; i<last; ++i) {
             const auto &op=code.ops[i];
-            emit(op.ip,op.length,direct(op));
+            emit(op.ip,op.length,direct(op),op.no_return && op.flow==Flow::Call);
         }
     });
 }
@@ -463,7 +469,9 @@ struct CachedAssembly {
             unsigned n=0;
             auto ip=head.ip;
             do {
-                const auto len=listing.ops[first+n].length;
+                const auto &op=listing.ops[first+n];
+                if (op.no_return && op.flow==Flow::Call) transfers[op.ip]+=" ; noreturn";
+                const auto len=op.length;
                 same &= len==head.length;
                 if (n & 1) packed[n/2] |= static_cast<std::uint8_t>(len << 4);
                 else packed[n/2] = len;
@@ -509,7 +517,7 @@ struct CachedAssembly {
                     ip=run->ip;
                 }
                 const auto size=length(*run,row-run->row);
-                emit(ip,size,std::nullopt);
+                emit(ip,size,std::nullopt,false);
                 ip+=size;
             }
         });
@@ -881,8 +889,14 @@ struct FunctionView {
     bool revisited;
     LargeBodyPages::Offsets offsets;
     std::unique_ptr<Graph> graph;
-    struct CallGroup { std::uint32_t index, sites; };
+    struct CallGroup {
+        std::uint32_t index,sites;
+        std::array<std::uint32_t,2> other_sites{};
+        bool expanded=false,no_return=false;
+        unsigned preview() const { return std::min(sites,3u); }
+    };
     std::optional<std::vector<CallGroup>> calls;
+    TransferNotes callbacks;
     std::optional<std::vector<NativeLine>> outline;
 
     std::size_t storage_bytes() const {
@@ -892,7 +906,11 @@ struct FunctionView {
 
 std::size_t listing_bytes(const Code &code) {
     auto size=sizeof(FunctionView)+code.ops.capacity()*sizeof(Op)+code.partial.capacity()+
-              (code.labels.capacity()+code.incoming.capacity())*sizeof(std::uint32_t);
+              (code.labels.capacity()+code.incoming.capacity()+code.call_entries.capacity())*sizeof(std::uint32_t);
+    size+=code.conditional_tables.size()*(sizeof(ConditionalTables::value_type)+4*sizeof(void *));
+    for (const auto &[ip,table]:code.conditional_tables)
+        size+=table.selected.capacity()*sizeof(decltype(table.selected)::value_type);
+    size+=code.byte_tables.size()*(sizeof(ByteTables::value_type)+4*sizeof(void *));
     for (const auto &[ip,text]:code.transfers)
         size+=sizeof(TransferNotes::value_type)+4*sizeof(void *)+text.capacity();
     for (const auto &[ip,targets]:code.jumps)
@@ -1616,19 +1634,22 @@ NativeAnswer FlowSession::calls(FlowRange range,unsigned limit,unsigned skip) {
             if (op.target!=missing) {
                 const auto [it,inserted]=direct_groups.try_emplace(op.target,groups.size());
                 if (!inserted) {
-                    ++groups[it->second].sites;
+                    auto &group=groups[it->second];
+                    if (group.sites<=group.other_sites.size()) group.other_sites[group.sites-1]=op.ip;
+                    group.no_return&=op.no_return;
+                    ++group.sites;
                     continue;
                 }
             }
             // Two indirect sites with the same operand can call different functions.
-            groups.push_back({i,1});
+            groups.push_back({i,1,{},false,op.no_return});
         }
         const auto cost=groups.capacity()*sizeof(FunctionView::CallGroup);
         fn.calls.emplace(std::move(groups));
         fn.bytes+=cost;
         state->trim();
     }
-    const auto &groups=*fn.calls;
+    auto &groups=*fn.calls;
     const auto first=std::min<std::size_t>(skip,groups.size());
     const auto last=first+std::min<std::size_t>(limit,groups.size()-first);
     out.limited=last<groups.size();
@@ -1639,6 +1660,25 @@ NativeAnswer FlowSession::calls(FlowRange range,unsigned limit,unsigned skip) {
     // A call site can be far from any export or unwind row. Keep the
     // containing walk with this row only, not in the global reader index.
     const auto context=!range.end && !fn.code.overlapping ? range.start : UINT32_MAX;
+    std::vector<std::uint32_t> sites;
+    for (auto i=first;i<last;++i) {
+        auto &group=groups[i];
+        const auto &op=ops[group.index];
+        if (op.target==missing || group.expanded) continue;
+        group.expanded=true;
+        sites.push_back(op.ip);
+        for (unsigned j=1;j<group.preview();++j) sites.push_back(group.other_sites[j-1]);
+    }
+    if (!sites.empty()) {
+        auto added=callback_notes(state->image,range.start,fn.code,sites);
+        if (!added.empty()) {
+            for (const auto &[ip,note]:added)
+                fn.bytes+=sizeof(TransferNotes::value_type)+4*sizeof(void *)+note.capacity();
+            fn.callbacks.merge(added);
+            state->trim();
+        }
+    }
+    const auto &callbacks=fn.callbacks;
     for (auto i=first;i<last;++i) {
         const auto &group=groups[i];
         const auto &op=ops[group.index];
@@ -1648,10 +1688,36 @@ NativeAnswer FlowSession::calls(FlowRange range,unsigned limit,unsigned skip) {
             if (text.empty()) text="+0x"+hex_rva(op.target);
             if (const auto name=import_thunk_name(state->image,op.target);!name.empty()) text+=" -> "+name;
             if (group.sites>1) text+=" x"+std::to_string(group.sites);
+            if (!callbacks.empty()) {
+                const auto before=text.size();
+                // Shared implementations often have the same cases at
+                // several callers. Preserve each site for input selection.
+                const std::array sites{op.ip,group.other_sites[0],group.other_sites[1]};
+                unsigned listed=0;
+                for (unsigned j=0;j<group.preview();++j) {
+                    if (listed&(1u<<j)) continue;
+                    const auto it=callbacks.find(sites[j]);
+                    if (it==callbacks.end()) continue;
+                    text+=" ; ";
+                    if (group.sites>1) {
+                        text+="at +0x"+hex_rva(sites[j]);
+                        for (auto k=j+1;k<group.preview();++k) {
+                            const auto other=callbacks.find(sites[k]);
+                            if (other==callbacks.end() || other->second!=it->second) continue;
+                            text+=", +0x"+hex_rva(sites[k]);
+                            listed|=1u<<k;
+                        }
+                        text+=" ";
+                    }
+                    text+=it->second;
+                }
+                if (text.size()!=before && group.sites>group.preview()) text+=" ; ...";
+            }
         } else {
             text=format_flow_instruction(state->image,op.ip,op.length,{});
             append_transfer(fn.code.transfers,op.ip,text);
         }
+        if (group.no_return) text+=" ; noreturn";
         out.lines.push_back({op.ip,std::move(text),context});
     }
     return out;
@@ -1734,6 +1800,26 @@ std::vector<NativeLine> function_outline(const Image &image,const Code &code) {
             std::none_of(rows.begin(),rows.end(),[&](const auto &line){return line.rva==ip;}))
             rows.push_back({ip,std::move(text)});
     };
+    // Sparse state machines may have many proven branches even though
+    // there is no dense switch. Put their actual dispatch on the first
+    // page and sample only entries reached by this function walk.
+    if (!code.jumps.empty() && rows.size()<max_rows) {
+        const auto best=std::max_element(code.jumps.begin(),code.jumps.end(),
+            [](const auto &a,const auto &b){return a.second.size()<b.second.size();});
+        const auto &[site,targets]=*best;
+        if (targets.size()>=4) {
+            append(site,"dispatch +0x"+hex_rva(site)+", "+std::to_string(targets.size())+" known targets");
+            const auto found=code.conditional_tables.find(site);
+            if (found!=code.conditional_tables.end() && !found->second.selected.empty()) {
+                const auto &known=found->second.selected;
+                for (auto i:std::array<std::size_t,3>{0,known.size()/2,known.size()-1}) {
+                    const auto [index,target]=known[i];
+                    if ((i && known[i-1].first==index) || (i+1<known.size() && known[i+1].first==index)) continue;
+                    append(target,"+0x"+hex_rva(site)+"["+std::to_string(index)+"]");
+                }
+            }
+        }
+    }
     const bool has_switch=!rows.empty();
     struct Edge { const Op *op=nullptr; std::uint32_t distance=0; };
     std::array<const Op *,3> entry{};
@@ -1784,12 +1870,209 @@ std::vector<NativeLine> function_outline(const Image &image,const Code &code) {
 }
 }
 
-std::optional<FlowSession::CaseTarget> FlowSession::case_target(FlowRange range,std::uint32_t at,std::uint32_t index) {
+// Explore a conditional arm only when a reader asks for a case whose
+// selector is still unknown. Keep this temporary graph out of the function's
+// verified listing, even when it rejoins a verified block before the load.
+static void conditional_transitions(const Image &image,xref::FilePointers &pointers,
+                                    ConditionalTable &slots,std::span<const Op> known) {
+    const auto load=slots.loop_load;
+    slots.loop_load=0; // one bounded search per cached table
+    ZydisDecodedInstruction ins;
+    ZydisDecodedOperand args[ZYDIS_MAX_OPERAND_COUNT_VISIBLE];
+    if (!intel_decoder().read(image.at(load,true),ins,args) || ins.mnemonic!=ZYDIS_MNEMONIC_MOVSXD ||
+        args[1].type!=ZYDIS_OPERAND_TYPE_MEMORY) return;
+    const auto &mem=args[1].mem;
+    std::uint64_t confirmed=0;
+    for (const auto &[index,target]:slots.selected)
+        if (index<64) confirmed|=UINT64_C(1)<<index;
+    auto pending=slots.abi_indices&~confirmed;
+    auto seen=confirmed|pending;
+    unsigned fuel=1024;
+    std::vector<Op> arm;
+    std::vector<std::uint32_t> todo;
+    auto locate=[](auto &ops,std::uint32_t ip) {
+        return std::lower_bound(ops.begin(),ops.end(),ip,[](const Op &op,auto at){return op.ip<at;});
+    };
+    auto overlaps=[](auto &ops,auto it,const Op &op) {
+        return (it!=ops.begin() && op.ip-it[-1].ip<it[-1].length) ||
+               (it!=ops.end() && (it->ip==op.ip ? it->length!=op.length : it->ip-op.ip<op.length));
+    };
+    while (pending && fuel) {
+        const auto from=std::countr_zero(pending);
+        pending&=pending-1;
+        const auto entry=xref::conditional_target(image,pointers,slots.function,slots.base,known,from);
+        if (!entry || *entry==load) continue;
+        arm.clear();
+        todo.assign(1,*entry);
+        bool returns=false;
+        for (std::size_t cursor=0;cursor<todo.size() && fuel && arm.size()<192;++cursor) {
+            const auto ip=todo[cursor];
+            if (ip==load) {returns=true;continue;}
+            if (ip<slots.function.first || ip>=slots.function.second) continue;
+            const auto it=locate(arm,ip);
+            if (it!=arm.end() && it->ip==ip) continue;
+            --fuel;
+            const auto op=decode(image,ip,image.at(ip,true),-1);
+            if (!op.length || op.length>slots.function.second-ip || op.interrupt || op.flow==Flow::Call ||
+                op.flow==Flow::IndirectJump || op.flow==Flow::Stop || overlaps(arm,it,op) ||
+                overlaps(known,locate(known,ip),op)) continue;
+            arm.insert(it,op);
+            if (!op.stops()) todo.push_back(ip+op.length);
+            if (op.target!=UINT32_MAX) todo.push_back(op.target);
+        }
+        if (!returns) continue;
+        const auto next=conditional_successor_rows(image,arm,*entry,load,slots.base,mem.base,mem.index);
+        for (auto rows=next&~seen;rows;rows&=rows-1) {
+            const auto to=std::countr_zero(rows);
+            if ((unsigned(to)>=slots.preview.count && slots.preview.count<xref::relative_preview) ||
+                !xref::conditional_target(image,pointers,slots.function,slots.base,known,to)) continue;
+            slots.transitions.emplace_back(static_cast<std::uint8_t>(to),static_cast<std::uint8_t>(from));
+            seen|=UINT64_C(1)<<to;
+            pending|=UINT64_C(1)<<to;
+        }
+    }
+}
+
+DispatchMappings FlowSession::dispatch_mappings(FlowRange range,std::uint32_t at) {
+    const auto &tables=state->function_for(range).code.conditional_tables;
+    const auto it=tables.find(at);
+    return it!=tables.end() ? it->second.preview.mappings : DispatchMappings{};
+}
+
+CallCases FlowSession::call_cases(FlowRange range,std::uint32_t at,std::optional<std::uint64_t> input) {
+    const auto &code=state->function_for(range).code;
+    const auto it=std::lower_bound(code.ops.begin(),code.ops.end(),at,[](auto &op,auto key){return op.ip<key;});
+    if (it==code.ops.end() || it->ip!=at || it->flow!=Flow::Call || it->target==missing) return {};
+    CallCases cases;
+    cases.requested=input;
+    callback_notes(state->image,range.start,code,std::span(&at,1),&cases);
+    if (cases.rows.empty()) return {};
+    // The pointer walk already checked each forwarded target for executable
+    // bytes. A callback belongs to its own function, not the wrapper's CFG.
+    if (cases.callback) return cases;
+    // Validate against the callee's own instruction boundaries. Loading a
+    // different view may evict the caller, so do not use code past here.
+    const auto home=state->image.function_home(cases.jump);
+    if (!home) return {};
+    const auto &callee=state->function_for({home->first,home->second}).code;
+    const auto fn=state->image.function_range(cases.jump);
+    if (!fn || callee.overlapping || !reached(callee,cases.jump)) return {};
+    // A guarded input may select an entry after a reserved or invalid
+    // row. Requiring a contiguous preview from index zero loses it.
+    std::erase_if(cases.rows,[&](const auto &row){
+        if (xref::valid_arm(state->image,*fn,callee.ops,row.target)) return false;
+        cases.partial=true;
+        return true;
+    });
+    return cases;
+}
+
+// Enumerate raw indices on request. Keep the ordinary view compact and
+// never turn a conditional table prefix into verified successors.
+std::optional<NativeAnswer> FlowSession::table_cases(FlowRange range,std::uint32_t at,unsigned limit,unsigned skip) {
     const auto &code=state->function_for(range).code;
     const auto *table=switch_by_address(code.switches,at);
-    if (!table || index>=table->targets.size()) return {};
+    const auto conditional=code.conditional_tables.find(at);
+    const auto *slots=conditional==code.conditional_tables.end() ? nullptr : &conditional->second;
+    const auto bytes=code.byte_tables.find(at);
+    NativeAnswer out;
+    std::size_t count;
+    if (table) {
+        count=table->targets.size();
+        out.scope=table->possible() ? "possible switch, other paths unresolved" : "switch";
+    } else if (slots && slots->preview.count) {
+        count=slots->preview.count;
+        out.scope="conditional table, selector range unproven";
+        if (count==xref::relative_preview) out.scope+="; preview";
+        if (slots->conditional_base) out.scope+="; assumes table base +0x"+hex_rva(slots->base);
+    } else if (bytes!=code.byte_tables.end()) {
+        count=256;
+        out.scope="byte dispatch";
+    } else if (slots && !slots->selected.empty()) {
+        count=slots->selected.size();
+        out.scope="known indices, other paths unresolved";
+    } else return {};
+    out.scope+="; "+std::to_string(count)+" slots";
+    const auto first=std::min<std::size_t>(count,skip);
+    const auto end=first+std::min<std::size_t>(limit,count-first);
+    out.limited=end<count;
+    xref::FilePointers pointers(state->image);
+    for (auto i=first;i<end;++i) {
+        auto index=static_cast<std::uint32_t>(i);
+        std::optional<std::uint32_t> dest;
+        std::string detail;
+        if (table) dest=table->targets[i];
+        else if (slots && slots->preview.count) {
+            dest=xref::conditional_target(state->image,pointers,slots->function,slots->base,code.ops,index);
+            if (slots->preview.input)
+                detail=" ; "+std::string(slots->preview.input)+"=0x"+hex_rva(slots->preview.bias+i);
+            if (slots->preview.remapped==static_cast<int>(index))
+                detail+=" ; input remapped to index "+std::to_string(slots->preview.replacement);
+        } else if (bytes!=code.byte_tables.end()) dest=pointers.get(bytes->second+index*8);
+        else if (slots) {
+            index=slots->selected[i].first;
+            dest=slots->selected[i].second;
+        }
+        if (dest) out.lines.push_back({*dest,"["+std::to_string(index)+"]"+detail});
+    }
+    return out;
+}
+
+std::optional<FlowSession::CaseTarget> FlowSession::case_target(FlowRange range,std::uint32_t at,std::uint32_t index) {
+    auto &code=state->function_for(range).code;
+    const auto *table=switch_by_address(code.switches,at);
+    if (!table) {
+        const auto conditional=code.conditional_tables.find(at);
+        if (conditional!=code.conditional_tables.end()) {
+            auto &slots=conditional->second;
+            const auto &known=slots.selected;
+            const auto it=std::lower_bound(known.begin(),known.end(),index,
+                                          [](auto choice,auto key){return choice.first<key;});
+            if (it!=known.end() && it->first==index) {
+                // The same index can select different tables on two paths.
+                if (it+1!=known.end() && it[1].first==index) return {};
+                if (reached(code,it->second)) return CaseTarget{it->second,slots.preview.count!=0};
+                if (range.end && (it->second<range.start || it->second>=*range.end)) {
+                    const auto piece=state->image.runtime_piece(it->second);
+                    if ((!piece || piece->entry!=range.start) && !state->image.at(it->second,true).empty())
+                        return CaseTarget{it->second,slots.preview.count!=0,false,true};
+                }
+            }
+            if (index>=slots.preview.count && slots.preview.count<xref::relative_preview) return {};
+            xref::FilePointers pointers(state->image);
+            if (auto dest=xref::conditional_target(state->image,pointers,slots.function,slots.base,code.ops,index)) {
+                const bool guarded=index<64 && (slots.guarded_indices&(UINT64_C(1)<<index));
+                const bool abi=index<64 && (slots.abi_indices&(UINT64_C(1)<<index));
+                int parent=-1;
+                if (!abi && !guarded && index<64 && slots.abi_indices) {
+                    if (slots.loop_load) conditional_transitions(state->image,pointers,slots,code.ops);
+                    for (auto [to,from]:slots.transitions) if (index==to) {parent=from;break;}
+                }
+                return CaseTarget{*dest,false,true,false,slots.conditional_base ? slots.base : 0,guarded,abi,parent,
+                                  slots.preview.remapped>=0 && index==unsigned(slots.preview.remapped)
+                                      ? slots.preview.replacement : -1};
+            }
+            return {};
+        }
+        const auto direct=code.byte_tables.find(at);
+        if (direct==code.byte_tables.end() || index>=256) return {};
+        // Retain just the verified base, even for hundreds of dispatch sites
+        // sharing a table. Re-read the requested slot on explicit selection.
+        const auto target=xref::FilePointers(state->image).get(direct->second+index*8);
+        if (!target || !reached(code,*target)) return {};
+        return CaseTarget{*target,false};
+    }
+    if (index>=table->targets.size()) return {};
     const auto target=table->targets[index];
-    return reached(code,target) ? std::optional{CaseTarget{target,table->possible()}} : std::nullopt;
+    if (reached(code,target)) return CaseTarget{target,table->possible()};
+    if (range.end && (target<range.start || target>=*range.end)) {
+        const auto piece=state->image.runtime_piece(target);
+        // read_switch already validated the exact remote destination. A
+        // shared cold label need not begin its own unwind record.
+        if ((!piece || piece->entry!=range.start) && !state->image.at(target,true).empty())
+            return CaseTarget{target,table->possible(),false,true};
+    }
+    return {};
 }
 
 bool FlowSession::switch_default(FlowRange range,std::uint32_t target) {

@@ -30,6 +30,47 @@ struct BodyFormat {
     bool overview=false,terse=false;
 };
 struct FlowListing;
+struct DispatchMappings {
+    // Most rows live in the image catalog. Once its cache is full,
+    // a selection owns just the rows needed for that query.
+    using Rows=std::vector<std::pair<std::uint32_t,std::uint32_t>>;
+    std::span<const Rows::value_type> rows;
+    bool descriptors=false,abi=false,spill=false,writers=false;
+    struct Storage {
+        Rows targets;
+        // Sorted (vptr, store RVA) pairs for observed field bindings.
+        Rows stores;
+        // The selected vptr took the matching branch before the indirect
+        // transfer. Its destination is a fragment of the current function.
+        std::vector<std::uint32_t> matches;
+        std::uint32_t guard;
+    };
+    std::shared_ptr<const Storage> storage{};
+    void own(Rows &&data,Rows &&stores={},std::vector<std::uint32_t> matches={},std::uint32_t guard=0) {
+        storage=std::make_shared<const Storage>(Storage{std::move(data),std::move(stores),std::move(matches),guard});
+        rows=storage->targets;
+    }
+};
+// These values belong to one call site. Neither a callee reached from
+// elsewhere nor the global reverse-reference index can reuse its guards.
+struct CallCases {
+    struct Row { std::uint64_t value; std::uint32_t index,target; };
+    std::vector<Row> rows;
+    std::optional<std::uint64_t> requested;
+    std::string selector;
+    std::uint32_t jump=0;
+    bool partial=false;
+    // Forwarded callbacks are selected by destination RVA, not by a
+    // switch input. The wrapper may return before reaching the transfer.
+    bool callback=false,optional=false;
+};
+struct DispatchPreview {
+    std::uint32_t count=0;
+    int remapped=-1,replacement=-1;
+    std::uint64_t bias=0;
+    const char *input=nullptr; // static Zydis register name
+    DispatchMappings mappings;
+};
 class FlowSession {
 public:
     FlowSession(const Image &image, GpuMode mode);
@@ -40,7 +81,16 @@ public:
     InstructionPosition position(FlowRange range,std::uint32_t address,std::uint32_t *interior_start=nullptr);
     NativeAnswer calls(FlowRange range,unsigned limit,unsigned skip);
     NativeAnswer body(FlowRange range, NativeMode mode, unsigned limit, unsigned skip, BodyFormat format);
-    struct CaseTarget { std::uint32_t ip; bool alternate_entry; };
+    struct CaseTarget {
+        std::uint32_t ip;
+        bool alternate_entry,conditional=false,separate=false;
+        std::uint32_t conditional_base=0;
+        bool guarded_index=false,abi_index=false;
+        int abi_from=-1,replacement=-1;
+    };
+    DispatchMappings dispatch_mappings(FlowRange range,std::uint32_t at);
+    CallCases call_cases(FlowRange range,std::uint32_t at,std::optional<std::uint64_t> input);
+    std::optional<NativeAnswer> table_cases(FlowRange range,std::uint32_t at,unsigned limit,unsigned skip);
     std::optional<CaseTarget> case_target(FlowRange range,std::uint32_t at,std::uint32_t index);
     bool switch_default(FlowRange range,std::uint32_t target);
     NativeAnswer assembly_batch(const std::vector<BatchFunction> &functions, unsigned limit, unsigned skip);

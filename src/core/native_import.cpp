@@ -96,6 +96,7 @@ struct UnwindInfo {
     std::optional<RuntimeRow> parent;
     std::uint32_t handler = 0;
     std::uint32_t data = 0;
+    unsigned flags = 0;
 };
 UnwindInfo unwind_info(const Image &image, const RuntimeRow &row) {
     if (!row.unwind || (row.unwind & 3)) return {};
@@ -105,7 +106,7 @@ UnwindInfo unwind_info(const Image &image, const RuntimeRow &row) {
     const unsigned tail = 4 + 2 * ((unsigned(bytes[2]) + 1) & ~1u);
     if (flags <= 3) {
         if (bytes.size() < tail + (flags ? 4 : 0)) return {};
-        return {true, {}, flags ? integer<std::uint32_t>(bytes.data()+tail) : 0,flags ? row.unwind+tail+4 : 0};
+        return {true, {}, flags ? integer<std::uint32_t>(bytes.data()+tail) : 0,flags ? row.unwind+tail+4 : 0,static_cast<unsigned>(flags)};
     }
     if (flags != 4 || bytes.size() < tail + sizeof(RuntimeRow)) return {};
     return {true, integer<RuntimeRow>(bytes.data() + tail)};
@@ -222,9 +223,12 @@ std::optional<Image::StackAllocation> Image::fixed_stack_allocation(std::uint32_
                 ops[1].reg.value<ZYDIS_REGISTER_XMM6 || ops[1].reg.value>ZYDIS_REGISTER_XMM15 ||
                 dst.mem.disp.value<0 || std::uint64_t(dst.mem.disp.value)+16>bytes) return {};
         } else if (!probe && ins.mnemonic!=ZYDIS_MNEMONIC_ENDBR64 && ins.mnemonic!=ZYDIS_MNEMONIC_NOP) return {};
-        loaded_size=ins.mnemonic==ZYDIS_MNEMONIC_MOV && ops[0].type==ZYDIS_OPERAND_TYPE_REGISTER &&
-            (ops[0].reg.value==ZYDIS_REGISTER_EAX || ops[0].reg.value==ZYDIS_REGISTER_RAX) &&
-            ops[1].type==ZYDIS_OPERAND_TYPE_IMMEDIATE && ops[1].imm.value.u==bytes;
+        // GCC can interleave the size load with saves of nonvolatile
+        // registers. The PUSH form validated above leaves RAX untouched.
+        if (ins.mnemonic!=ZYDIS_MNEMONIC_PUSH)
+            loaded_size=ins.mnemonic==ZYDIS_MNEMONIC_MOV && ops[0].type==ZYDIS_OPERAND_TYPE_REGISTER &&
+                (ops[0].reg.value==ZYDIS_REGISTER_EAX || ops[0].reg.value==ZYDIS_REGISTER_RAX) &&
+                ops[1].type==ZYDIS_OPERAND_TYPE_IMMEDIATE && ops[1].imm.value.u==bytes;
         if (probed && off!=alloc_end) return {};
         probed=probe;
     }
@@ -232,13 +236,13 @@ std::optional<Image::StackAllocation> Image::fixed_stack_allocation(std::uint32_
     return StackAllocation{row.begin,row.begin+prologue,row.end,bytes};
 }
 
-std::optional<Image::RuntimePiece> Image::gnu_unwind_record(std::uint32_t begin,std::uint32_t end,std::uint32_t unwind) const {
+std::optional<Image::RuntimePiece> Image::handler_record(std::uint32_t begin,std::uint32_t end,std::uint32_t unwind) const {
     if (!begin || begin>=end || end>pe.image_size) return {};
     const auto info=unwind_info(*this,{begin,end,unwind});
     if (!info.handler || !info.data) return {};
     const auto header=at(info.data);
-    if (header.size()<4 || header[0]!=0xff || at(begin,true).empty()) return {};
-    return RuntimePiece{begin,end,begin,end,info.handler,info.data};
+    if (header.size()<4 || at(begin,true).empty()) return {};
+    return RuntimePiece{begin,end,begin,end,info.handler,info.data,info.flags};
 }
 
 std::vector<Image::RuntimePiece> Image::nearby_typed_records(const RuntimePiece &owner) const {
@@ -251,8 +255,8 @@ std::vector<Image::RuntimePiece> Image::nearby_typed_records(const RuntimePiece 
     auto consider=[&](std::size_t i) {
         const auto row=integer<RuntimeRow>(table.data()+12*i);
         if (row.begin==owner.entry) return;
-        auto peer=gnu_unwind_record(row.begin,row.end,row.unwind);
-        if (peer && peer->handler==owner.handler && at(peer->handler_data)[1]!=0xff)
+        auto peer=handler_record(row.begin,row.end,row.unwind);
+        if (peer && peer->handler==owner.handler && at(peer->handler_data)[0]==0xff && at(peer->handler_data)[1]!=0xff)
             candidates.push_back(*peer);
     };
     for (std::size_t d=1;d<=256 && candidates.size()<8;++d) {
@@ -333,8 +337,8 @@ std::optional<Image::RuntimePiece> Image::runtime_piece(std::uint32_t rva) const
         end = child.end;
     }
     // Never absorb an intervening unrelated function or raw section gap.
-    if (rva >= primary.begin && rva < end) return RuntimePiece{primary.begin,end,primary.begin,end,owner.handler,owner.data};
-    return RuntimePiece{primary.begin,end,selected.begin,selected.end,owner.handler,owner.data};
+    if (rva >= primary.begin && rva < end) return RuntimePiece{primary.begin,end,primary.begin,end,owner.handler,owner.data,owner.flags};
+    return RuntimePiece{primary.begin,end,selected.begin,selected.end,owner.handler,owner.data,owner.flags};
 }
 
 const Image::GuardSlots &Image::guard_slots() const {
@@ -592,6 +596,9 @@ std::string slot_label(const Image &image,std::uint32_t slot,ImportView view,boo
         name=import_symbol(image,item,ordinal,compact);
         if (name.empty()) return {};
     }
+    // Exit checks only consume a boolean. Avoid formatting a full module
+    // name for each import in the whole-image scan.
+    if (view==ImportView::Exit) return "1";
     if (compact && (name.starts_with('?') || name.starts_with("_Z") || name.starts_with("__Z"))) {
         auto label=compact_cpp_symbol(image,name,repeated);
         if (!label.empty() && label.size()<=96) {
@@ -712,6 +719,11 @@ std::string import_thunk_name(const Image &image,std::uint32_t ip,bool compact,b
     return thunk_label(image,ip,compact ? ImportView::Thunk : ImportView::Raw,repeated);
 }
 
+bool ordinary_import_slot(const Image &image,std::uint32_t slot) {
+    return image.import_directory.present && image.readonly_section(slot,8) &&
+           !slot_label(image,slot,ImportView::Exit,false).empty();
+}
+
 bool ordinary_import_transfer(const Image &image,std::uint32_t ip,const ZydisDecodedInstruction &ins,
                               const ZydisDecodedOperand &operand) {
     return image.import_directory.present &&
@@ -721,4 +733,51 @@ bool ordinary_import_transfer(const Image &image,std::uint32_t ip,const ZydisDec
 bool ordinary_import_thunk(const Image &image,std::uint32_t target) {
     return image.import_directory.present && !thunk_label(image,target,ImportView::Exit,false).empty();
 }
+bool Image::loader_unchanged(std::uint32_t slot,unsigned width) const {
+    const auto &directory=xref_dirs.iat;
+    if (directory.present && std::uint64_t(slot)<std::uint64_t(directory.rva)+directory.size &&
+        std::uint64_t(slot)+width>directory.rva) return false;
+    const auto &security=guard_slots();
+    for (auto address:{security.check,security.dispatch})
+        if (address && std::uint64_t(slot)<std::uint64_t(address)+8 &&
+            std::uint64_t(address)<std::uint64_t(slot)+width) return false;
+    if (!import_directory.rva && !import_directory.size &&
+        !xref_dirs.delay_imports.rva && !xref_dirs.delay_imports.size) return true;
+    std::call_once(loader_once,[&] {
+        auto import_slots=[&](const PeDirectoryInfo &dir, bool delay, std::size_t &budget) {
+            if (!dir.rva && !dir.size) return true;
+            auto bytes = at(dir.rva);
+            bytes = bytes.first(std::min<std::size_t>(dir.size, bytes.size()));
+            const unsigned stride = delay ? 32 : 20;
+            for (; bytes.size() >= stride && loader_slots.size() < 8192; bytes = bytes.subspan(stride)) {
+                const auto *p = bytes.data();
+                if (std::all_of(p, p + stride, [](auto b) { return b == 0; })) return true;
+                if (delay && integer<std::uint32_t>(p) != 1) return false;
+                const auto iat = integer<std::uint32_t>(p + (delay ? 12 : 16));
+                const auto names = integer<std::uint32_t>(p + (delay ? 16 : 0));
+                if (!iat) return false;
+                const auto thunks = at(names ? names : iat);
+                const auto bound = std::min(budget, thunks.size() / 8);
+                std::size_t n = 0;
+                while (n < bound && integer<std::uint64_t>(thunks.data() + n * 8)) ++n;
+                if (n == bound) return false;
+                budget -= n + 1;
+                loader_slots.push_back({iat, iat + (n + 1) * UINT64_C(8)});
+            }
+            return false;
+        };
+        std::size_t budget = 262144;
+        if (!import_slots(import_directory, false, budget) ||
+            !import_slots(xref_dirs.delay_imports, true, budget)) return;
+        std::sort(loader_slots.begin(),loader_slots.end(),[](auto a,auto b){return a.begin<b.begin;});
+        for (std::size_t i=1;i<loader_slots.size();++i)
+            if (loader_slots[i-1].end>loader_slots[i].begin) return;
+        loader_valid=true;
+    });
+    if (!loader_valid) return false;
+    const auto it=std::lower_bound(loader_slots.begin(),loader_slots.end(),slot,
+                                   [](const auto &r,auto begin){return r.end<=begin;});
+    return it==loader_slots.end() || std::uint64_t(slot)+width<=it->begin;
+}
+
 } // namespace dfa::native

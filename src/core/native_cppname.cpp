@@ -306,6 +306,20 @@ std::string lifetime_alias(const Image &image,std::uint32_t target) {
 }
 } // namespace
 
+std::string msvc_class_name(std::string_view raw) {
+    if (raw.size()>256 || (!raw.starts_with(".?AV") && !raw.starts_with(".?AU"))) return {};
+    MsFunction type;
+    TemplatePath path{raw.substr(4),type};
+    if (!path.path() || !path.rest.empty()) return {};
+    std::string result;
+    while (type.count) {
+        if (!result.empty()) result+="::";
+        result+=type.names[--type.count];
+        if (type.templates&(1u<<type.count)) result+="<...>";
+    }
+    return result;
+}
+
 DebugTypes::ReturnHint DebugTypes::ReturnHint::msvc_export(const Image &image,std::uint32_t entry) {
     if (image.symbols || !image.pe.valid || !image.pe.pe64 || image.pe.machine!=0x8664) return {};
     const auto raw=image.export_label(entry,256);

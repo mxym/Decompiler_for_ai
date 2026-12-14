@@ -58,7 +58,7 @@ def multiway(seed):
     return body, edges, address, dests
 
 
-def check_table(case, ip, text):
+def check_table(case, ip, text, compact):
     _, edges, address, dests = case
     # Treat dispatch as a terminator and check every label as a separate
     # entry. A table with aliases must retain every original selector.
@@ -85,11 +85,20 @@ def check_table(case, ip, text):
         assert re.search(rf"(?m)^ *L{ip+address[k]:x}:\s*(?:(?:do|while \(true\)) \{{\s*)*mem32\[rcx\] *= *{101+k}\b", text), k
     # A marker at each dispatch instruction makes their order and
     # execution on the in-range path testable with the same parser.
-    part = text[:table.start()]+"mem32[rcx]=205\nret"+text[table.end():]
+    # Only a closed loop of cases can discard the computed RAX here.
+    # A reachable return could expose it. Compute this from the generated
+    # graph, independently of the decompiler, excluding the default edge.
+    folded = compact and "image+" not in text
+    prefix = ""
+    if folded:
+        for dest in set(dests):
+            assert (None, None) not in expected([dest]+edges[1:], set()).values()
+        prefix = "".join(f"mem32[rcx]={i}\n" for i in range(201, 205))
+    part = text[:table.start()]+prefix+"mem32[rcx]=205\nret"+text[table.end():]
     for i, pattern in enumerate((r"r9 *= *image\+0x[0-9a-f]+;?", r"rdx *= *u32\(edx\);?",
             r"rax *= *i32\((?:mem32)?\[r9\+rdx\*4\]\);?", r"(?:asm \{ )?add rax, r9(?: \})?")):
         part, count = re.subn(pattern, f"mem32[rcx]={201+i}", part)
-        assert count == 1, pattern
+        assert count == (0 if folded else 1), pattern
     guard = f"u32(edx) > {len(dests)-1}"
     part = part.replace(guard, "r8d != 301").replace(guard.replace(">", "<="), "r8d == 301")
     want = {0: (~0, ~0), ~0: (100, 1), 104: (None, None)}
@@ -118,7 +127,7 @@ def check(exe, path):
         text = "\n".join(x["text"] for x in reply["lines"])
         jumps[i % 2] += text.count("goto ")
         try:
-            check_table(cases[i//2], addresses[i//2], text)
+            check_table(cases[i//2], addresses[i//2], text, i % 2 == 0)
         except Exception as error:
             raise AssertionError((i//2, commands[i], text)) from error
     assert jumps[0] < jumps[1], jumps

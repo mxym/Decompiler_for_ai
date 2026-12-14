@@ -68,7 +68,9 @@ bool balanced(const std::vector<Row> &rows,std::span<const std::uint8_t> closes,
         if (i==b) break;
         const auto &row=rows[i];
         if (!row.count) continue;
-        if (row.indented>=nesting_limit) return false;
+        // Do not wrap a dispatch or move its table header into another
+        // region. Incoming counts still protect every case and re-entry.
+        if (row.indented>=nesting_limit || row.kind==Kind::SwitchPage) return false;
         if (row.kind==Kind::Text) {
             if (row.text=="}") {
                 if (!depth) return false;
@@ -305,8 +307,7 @@ void guarded_loops(const Image &image,const FunctionCode &code,FunctionBody &bod
 // Enclose innermost regions first. No edge deletion, condition duplication
 // or code movement is needed for a nested forward guard or a do/while.
 void structure_regions(const Image &image,const FunctionCode &code,FunctionBody &body) {
-    if (!code.has_targets || code.fragment || code.overlap || !code.local_branches_known() ||
-        !code.jumps.empty() || !code.switches.empty()) return;
+    if (!code.has_targets || code.fragment || code.overlap || !code.local_branches_known()) return;
     auto &rows=body.rows;
     const auto end=code.ops.end();
     std::vector<Region> candidates;

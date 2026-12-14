@@ -1,6 +1,7 @@
 """Exercise compact conditions and their source addresses without running the fixtures."""
 from pathlib import Path
 import json
+import struct
 import subprocess
 import sys
 import tempfile
@@ -291,6 +292,64 @@ def check_shared_prefix(exe, root):
     assert "second load" in text(note) and text(note).count("rax=[r8]") == 2, note
 
 
+def check_dispatch(exe, root):
+    from test_native_transfer_paths import BASE, program as dispatch
+
+    path = root / "local-cases.dll"
+    modes = ["decompile entry 64", "explain entry 64", "decompile entry 64"]
+    body = bytes.fromhex("39 d1 44 89 c0 75 03 44 89 0b 89 03 c3")
+
+    def views(data):
+        path.write_bytes(data)
+        full, brief, again = run(exe, path, modes)
+        assert full == again
+        replay = run(exe, path, ["function-asm entry 64", *modes])
+        assert replay[1:] == [full, brief, again], replay
+        return text(full), text(brief)
+
+    # A case can legally enter at CMP. A second case entering at MOV
+    # or Jcc carries independent flags and must retain its exact label.
+    data = dispatch(bytes.fromhex("83 fa 01 77 3b 89 d2 4c 8d 05 32 10 00 00 "
+                                  "49 63 04 90 4c 01 c0 ff e0"))
+    data[0x220:0x220+len(body)] = body
+    data[0x230] = data[0x240] = 0xc3
+    for entry in (0x1030, 0x1022, 0x1025):
+        struct.pack_into("<ii", data, 0x440, 0x1020 - 0x2040, entry - 0x2040)
+        for view in views(data):
+            assert "switch (" in view and "L1020:" in view, view
+            assert ("ecx == edx" in view) == (entry == 0x1030), view
+            if entry != 0x1030:
+                assert f"L{entry:x}:" in view, view
+
+    # A resolved indirect jump enters the same comparison. Retain the
+    # annotation while simplifying only the private path following it.
+    data = dispatch(bytes.fromhex("ff 25 3a 10 00 00"))
+    struct.pack_into("<Q", data, 0x440, BASE + 0x1020)
+    data[0x220:0x220+len(body)] = body
+    for view in views(data):
+        assert view.count(" -> +0x1020") == 1 and "ecx == edx" in view, view
+
+    # An annotated call cannot consume the following conditional choice.
+    # A local indirect call into the middle of a comparison is a new root.
+    prefix = bytes.fromhex("ff 15 3a 10 00 00")
+    choice = bytes.fromhex("b8 01 00 00 00 85 c9 74 05 b8 02 00 00 00 89 03 c3")
+    data = dispatch(prefix + choice)
+    struct.pack_into("<Q", data, 0x440, BASE + 0x1080)
+    full, brief = views(data)
+    assert "ecx ? 2 : 1" in brief and full.count(" -> +0x1080") == brief.count(" -> +0x1080") == 1, brief
+    marked, = run(exe, path, [modes[1]], "1006 ; initial price\n")
+    assert text(marked).count("initial price") == 1, marked
+    # The transfer note may belong to an action inside an earlier guard.
+    guarded = dispatch(bytes.fromhex("85 d2 74 06 ff 15 36 10 00 00 89 53 08") + choice)
+    struct.pack_into("<Q", guarded, 0x440, BASE + 0x1080)
+    full, brief = views(guarded)
+    assert "ecx ? 2 : 1" in brief and full.count(" -> +0x1080") == brief.count(" -> +0x1080") == 1, brief
+    data = dispatch(prefix + body)
+    struct.pack_into("<Q", data, 0x440, BASE + 0x1008)
+    for view in views(data):
+        assert "L1008:" in view and "ecx == edx" not in view and " -> +0x1008" in view, view
+
+
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as tmp:
         exe = Path(sys.argv[1]).resolve()
@@ -303,4 +362,5 @@ if __name__ == "__main__":
         check_labelled_actions(exe, Path(tmp))
         check_shared_prefix(exe, Path(tmp))
         check_half_leaves(exe, Path(tmp))
+        check_dispatch(exe, Path(tmp))
     print("[PASS] terminal guards, short-circuit exits, conditional assignments and signed halves")

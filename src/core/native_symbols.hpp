@@ -1,7 +1,9 @@
 #pragma once
 
 #include "dfa/pe.hpp"
+#include <algorithm>
 #include <atomic>
+#include <span>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -39,6 +41,17 @@ struct NativeSymbols {
     const std::vector<std::uint32_t> &entries() const { return starts; }
     std::optional<std::pair<std::uint32_t,std::uint32_t>> function(std::uint32_t rva) const;
     std::optional<std::uint32_t> resolve(std::string_view name) const;
+    // Include aliases and ambiguous spellings. Callers interpreting a
+    // particular name as a unique address must still use resolve().
+    std::span<const std::pair<std::string_view,std::uint32_t>> prefix(std::string_view needle) const {
+        if (needle.empty()) return {};
+        const auto first=std::lower_bound(names.begin(),names.end(),needle,
+                                          [](const auto &row,auto s){return row.first<s;});
+        const auto last=std::partition_point(first,names.end(),[needle](const auto &row){
+            return row.first.starts_with(needle);
+        });
+        return {first,last};
+    }
     std::string_view label(std::uint32_t rva) const;
     std::pair<std::string_view,std::string_view> alias_pair(std::uint32_t rva) const;
     std::string_view slot_name(std::uint32_t rva) const;

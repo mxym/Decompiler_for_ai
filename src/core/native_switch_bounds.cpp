@@ -1,7 +1,11 @@
 #include "native_switch.hpp"
 #include "native_decode.hpp"
+#include "native_noreturn.hpp"
+#include "native_xmm.hpp"
 #include <algorithm>
 #include <array>
+#include <bitset>
+#include <type_traits>
 
 namespace dfa::native {
 namespace {
@@ -9,31 +13,55 @@ constexpr auto unknown_rva=UINT32_MAX;
 struct Value {
     std::uint64_t maximum=UINT64_MAX;
     std::uint32_t rva=unknown_rva;
+    // CMP ecx,N constrains only ECX. Keep that bound separate until an
+    // instruction such as SHR ecx,k or MOV eax,ecx clears the high half.
+    std::uint32_t low_maximum=UINT32_MAX;
+    std::uint64_t upper(unsigned width) const {
+        return width<=32 ? low_maximum : maximum;
+    }
+    void constrain(std::uint64_t limit,unsigned width) {
+        if (width==64 || maximum<=UINT32_MAX) maximum=std::min(maximum,limit);
+        if (limit<low_maximum) low_maximum=static_cast<std::uint32_t>(limit);
+    }
     bool operator==(const Value &) const = default;
 };
 struct Compare {
     int reg=-1;
     unsigned width=0;
     std::uint64_t limit=0;
+    // A narrow guard proves only the checked subregister until a MOVZX
+    // materializes it. Invalidate this fact together with the comparison.
+    std::uint32_t narrow=UINT32_MAX;
     bool operator==(const Compare &) const = default;
 };
+// An ordered case can expose several new states beyond the current
+// prefix. Keep actual byte-sized maxima for one revisit per existing
+// row. Neither the current prefix nor this budget is a selector bound.
+bool widen(unsigned back_edges,std::uint64_t value,unsigned rows) {
+    if (rows<=32 && value<=UINT8_MAX && back_edges<rows) return false;
+    return back_edges>=6 || (back_edges>=4 && value>UINT8_MAX);
+}
 struct State {
     std::array<Value,16> regs{};
     Compare compare;
-    bool merge(const State &other, bool loop_header) {
+    unsigned restoring=0;
+    bool merge(const State &other,unsigned back_edges,unsigned rows) {
         bool changed=false;
         for (unsigned i=0;i<regs.size();++i) {
             auto &old=regs[i];
             const auto &added=other.regs[i];
             if (old.maximum<added.maximum) {
-                // Widen growing loop counters at the header. A selector still
-                // needs its own fresh upper bound before the table load.
-                old.maximum=loop_header ? UINT64_MAX : added.maximum;
+                old.maximum=widen(back_edges,added.maximum,rows) ? UINT64_MAX : added.maximum;
+                changed=true;
+            }
+            if (old.low_maximum<added.low_maximum) {
+                old.low_maximum=widen(back_edges,added.low_maximum,rows) ? UINT32_MAX : added.low_maximum;
                 changed=true;
             }
             if (old.rva!=unknown_rva && old.rva!=added.rva) { old.rva=unknown_rva; changed=true; }
         }
         if (compare.reg>=0 && compare!=other.compare) { compare={}; changed=true; }
+        if (restoring && restoring!=other.restoring) { restoring=0; changed=true; }
         return changed;
     }
 };
@@ -44,13 +72,299 @@ int number(ZydisRegister r) {
 int number(const ZydisDecodedOperand &v) {
     return v.type==ZYDIS_OPERAND_TYPE_REGISTER ? number(v.reg.value) : -1;
 }
+bool high_byte(ZydisRegister r) { return r>=ZYDIS_REGISTER_AH && r<=ZYDIS_REGISTER_BH; }
 std::uint64_t mask(unsigned width) { return width==64 ? UINT64_MAX : (UINT64_C(1)<<width)-1; }
+
+// The register-only walk is sufficient for most tables. On demand, add
+// unsigned lower bounds for the low dwords and a small set of exact stack
+// locations. Coordinates are relative to RSP on entry, never to the last
+// store. A missing definition on just one incoming edge kills the spill.
+struct Spill {
+    std::int32_t at=0; // Only negative offsets within the current frame.
+    unsigned width=0;
+    std::uint32_t minimum=0,maximum=UINT32_MAX,rva=unknown_rva;
+};
+
+// Small disjunctions survive joins without building a path tree. A
+// negative count represents exclusions (e.g. the fallthrough of JE).
+// Dropping the set always leaves the independent interval as a safe hull.
+struct Values {
+    std::array<std::uint32_t,4> items{};
+    int count=0;
+    bool operator==(const Values &) const = default;
+    unsigned size() const { return static_cast<unsigned>(count<0 ? -count : count); }
+    bool allows(std::uint32_t x) const {
+        if (!count) return true;
+        const auto end=items.begin()+size();
+        return (std::find(items.begin(),end,x)!=end)==(count>0);
+    }
+    bool insert(std::uint32_t x,bool exclude=false) {
+        const auto end=items.begin()+size();
+        auto at=std::lower_bound(items.begin(),end,x);
+        if (at!=end && *at==x) return true;
+        if (end==items.end()) return false;
+        std::move_backward(at,end,end+1);
+        *at=x;
+        count+=exclude ? -1 : 1;
+        return true;
+    }
+    Values join(const Values &other) const {
+        if (count>0 && other.count>0) {
+            auto both=*this;
+            for (unsigned i=0;i<other.size();++i) if (!both.insert(other.items[i])) return {};
+            return both;
+        }
+        Values common;
+        const auto &excluded=count<0 ? *this : other;
+        if (excluded.count<0) for (unsigned i=0;i<excluded.size();++i) {
+            const auto x=excluded.items[i];
+            if (!allows(x) && !other.allows(x)) common.insert(x,true);
+        }
+        return common;
+    }
+};
+
+struct ExtendedState : State {
+    static constexpr auto unknown=INT32_MIN;
+    std::array<std::uint32_t,16> lower{};
+    std::array<Values,16> values{};
+    // Low dword identity is preserved by either a 32- or 64-bit copy.
+    // It says nothing about an uncleared upper half at an address use.
+    std::array<std::uint16_t,16> copies{};
+    std::uint16_t selector=0;
+    // Bit (CF*2 + ZF) denotes one possible combination of the flags.
+    unsigned outcomes=15;
+    std::array<Spill,4> slots{};
+    std::int32_t sp=unknown,bp=unknown;
+    bool exposed=true;
+
+    unsigned aliases(unsigned reg) const { return copies[reg] | (1u<<reg); }
+    void forget(unsigned reg) {
+        // MOV and SETcc preserve flags. A surviving dword copy can
+        // still witness a comparison against the overwritten register.
+        if (compare.reg==static_cast<int>(reg)) {
+            if (compare.width<=32 && copies[reg]) {
+                for (unsigned i=0;i<copies.size();++i)
+                    if (copies[reg]&(1u<<i)) { compare.reg=static_cast<int>(i); break; }
+            } else compare={};
+        }
+        const auto keep=static_cast<std::uint16_t>(~(1u<<reg));
+        if (copies[reg]) for (auto &group:copies) group&=keep;
+        copies[reg]=0;
+        selector&=keep;
+        values[reg]={};
+        lower[reg]=0;
+    }
+    void copy(unsigned dst,unsigned src) {
+        if (dst==src) return;
+        const unsigned group=aliases(src)|(1u<<dst);
+        for (unsigned i=0;i<copies.size();++i)
+            if (group&(1u<<i)) copies[i]=static_cast<std::uint16_t>(group & ~(1u<<i));
+        if (selector&(1u<<src)) selector|=static_cast<std::uint16_t>(1u<<dst);
+    }
+    Values domain(unsigned reg) const {
+        if (lower[reg]==regs[reg].low_maximum) return {{lower[reg]},1};
+        return values[reg];
+    }
+    bool contains(unsigned reg,std::uint32_t x) const {
+        return x>=lower[reg] && x<=regs[reg].low_maximum && values[reg].allows(x);
+    }
+    // Refine a copy only in its low dword. Value::constrain can also
+    // narrow a complete address when its high bits were already zero.
+    bool select(unsigned group,std::uint32_t x) {
+        for (unsigned i=0;i<regs.size();++i) if (group&(1u<<i)) {
+            if (!contains(i,x)) return false;
+            lower[i]=x;
+            regs[i].constrain(x,32);
+            values[i]={};
+        }
+        return true;
+    }
+
+    const Spill *find(std::int32_t at,unsigned width) const {
+        for (const auto &slot:slots) if (slot.at && slot.at==at && slot.width==width) return &slot;
+        return nullptr;
+    }
+    const Spill *reload(const ZydisDecodedOperand &op,unsigned address_width) const {
+        const auto at=location(op,address_width);
+        for (const auto &slot:slots) {
+            if (!slot.at || slot.at!=at || slot.width<op.size) continue;
+            // A low byte/word of a wider little-endian store is sufficient
+            // only when the discarded bits are already known to be zero.
+            if (slot.width==op.size || (slot.rva==unknown_rva && slot.maximum<=mask(op.size))) return &slot;
+        }
+        return nullptr;
+    }
+    bool merge(const ExtendedState &other,unsigned back_edges,unsigned rows) {
+        bool changed=false;
+        if ((outcomes|other.outcomes)!=outcomes) { outcomes|=other.outcomes; changed=true; }
+        if ((selector&other.selector)!=selector) { selector&=other.selector; changed=true; }
+        for (unsigned i=0;i<regs.size();++i) {
+            if ((copies[i]&other.copies[i])!=copies[i]) { copies[i]&=other.copies[i]; changed=true; }
+            if (!values[i].count && lower[i]!=regs[i].low_maximum) continue;
+            const auto a=domain(i),b=other.domain(i);
+            if (a==b) continue;
+            const auto both=back_edges>=6 ? Values{} : a.join(b);
+            if (values[i]!=both) { values[i]=both; changed=true; }
+        }
+        changed|=State::merge(other,back_edges,rows);
+        auto combine=[&](auto &minimum,auto added) {
+            if (added>=minimum) return;
+            minimum=back_edges>=4 ? 0 : added;
+            changed=true;
+        };
+        for (unsigned i=0;i<lower.size();++i) combine(lower[i],other.lower[i]);
+        if (sp!=unknown && sp!=other.sp) { sp=unknown; slots={}; changed=true; }
+        if (bp!=unknown && bp!=other.bp) { bp=unknown; changed=true; }
+        if (!exposed && other.exposed) { exposed=true; changed=true; }
+        for (auto &slot:slots) if (slot.at) {
+            const auto *added=other.find(slot.at,slot.width);
+            if (!added || slot.rva!=added->rva) { slot={}; changed=true; continue; }
+            combine(slot.minimum,added->minimum);
+            if (added->maximum>slot.maximum) {
+                if (widen(back_edges,added->maximum,rows)) slot={};
+                else slot.maximum=added->maximum;
+                changed=true;
+            }
+        }
+        return changed;
+    }
+    std::int32_t coordinate(ZydisRegister base,std::int64_t displacement=0) const {
+        const auto pos=base==ZYDIS_REGISTER_RSP ? sp : base==ZYDIS_REGISTER_RBP ? bp : unknown;
+        if (pos==unknown || displacement<INT32_MIN || displacement>INT32_MAX) return unknown;
+        const auto result=pos+displacement;
+        return result>unknown && result<=INT32_MAX ? static_cast<std::int32_t>(result) : unknown;
+    }
+    std::int32_t location(const ZydisDecodedOperand &v,unsigned width) const {
+        if (!frame_slot(v,width)) return unknown;
+        return coordinate(v.mem.base,v.mem.disp.value);
+    }
+    void store(const ZydisDecodedInstruction &ins,const ZydisDecodedOperand *v,unsigned i) {
+        const auto at=location(v[i],ins.address_width);
+        const auto bits=v[i].size;
+        // Reject unknown aliases, implicit writes and instructions whose
+        // effective range may be larger than the decoded memory operand.
+        const auto cat=ins.meta.category;
+        const bool simple=ins.mnemonic==ZYDIS_MNEMONIC_MOV || cat==ZYDIS_CATEGORY_BINARY ||
+            cat==ZYDIS_CATEGORY_LOGICAL || cat==ZYDIS_CATEGORY_SETCC || xmm_store_copy(ins,v);
+        if (at==unknown || !bits || bits%8 || i || !simple || bit_string_index(ins,v)) {
+            slots={}; return;
+        }
+        const auto end=std::int64_t(at)+bits/8;
+        for (auto &slot:slots)
+            if (slot.at && at<std::int64_t(slot.at)+slot.width/8 && slot.at<end) slot={};
+        if (sp==unknown || at<sp || end>0 || bits>64 || !(v[0].actions & ZYDIS_OPERAND_ACTION_WRITE)) return;
+        Spill next{at,bits};
+        if (cat==ZYDIS_CATEGORY_SETCC) next.maximum=1;
+        else if (ins.mnemonic!=ZYDIS_MNEMONIC_MOV || ins.operand_count_visible!=2) return;
+        else if (v[1].type==ZYDIS_OPERAND_TYPE_IMMEDIATE) {
+            const auto literal=v[1].imm.value.u & mask(bits);
+            if (literal>UINT32_MAX) return;
+            next.maximum=next.minimum=static_cast<std::uint32_t>(literal);
+        } else if (const auto src=number(v[1]);src>=0 && !high_byte(v[1].reg.value)) {
+            const auto &value=regs[src];
+            if (bits==64 && value.rva!=unknown_rva) next.rva=value.rva;
+            else {
+                auto limit=value.upper(bits);
+                if (bits<32 && compare.reg==src && compare.width==bits)
+                    limit=std::min<std::uint64_t>(limit,compare.narrow);
+                if (limit>UINT32_MAX || limit>mask(bits)) return;
+                next.maximum=static_cast<std::uint32_t>(limit);
+                if (value.upper(bits)<=mask(bits)) next.minimum=lower[src];
+                if (!next.minimum && next.maximum==mask(bits)) return;
+            }
+        } else return;
+        for (auto &slot:slots) if (!slot.at) { slot=next; break; }
+    }
+};
+
+// This query asks the direct leaf checker about *memory* (no register
+// and no ABI fallback). An RSP change or a write outside fixed image
+// data, including through an argument pointer, fails that check.
+struct CallProofs {
+    struct Preserved { bool slots=false,base=false; };
+    std::map<std::uint32_t,Preserved> sites;
+    Preserved check(const Image &image,std::uint32_t ip,const ZydisDecodedInstruction &ins) {
+        if (!ins.raw.imm[0].is_relative || !ins.raw.imm[0].value.s) return {};
+        if (const auto it=sites.find(ip);it!=sites.end()) return it->second;
+        if (sites.size()>=32) return {};
+        auto &proof=sites[ip];
+        proof.slots=direct_call_preserves(image,ip,ins,ZYDIS_REGISTER_NONE,false);
+        proof.base=proof.slots && direct_call_preserves(image,ip,ins,ZYDIS_REGISTER_RBP,false);
+        return proof;
+    }
+};
+
+void stack_effect(ExtendedState &s,const Image &image,std::uint32_t ip,const ZydisDecodedInstruction &ins,
+                  const ZydisDecodedOperand *v,CallProofs &calls) {
+    const auto m=ins.mnemonic;
+    const auto unknown=ExtendedState::unknown;
+    if (ins.meta.category==ZYDIS_CATEGORY_CALL) {
+        const bool normal=ins.meta.branch_type==ZYDIS_BRANCH_TYPE_NEAR && ins.operand_width==64 &&
+            !(ins.raw.imm[0].is_relative && !ins.raw.imm[0].value.s);
+        if (!normal || image.go_code(ip)) { s.sp=s.bp=unknown; s.slots={}; return; }
+        const auto reserved=image.sysv_abi() ? 0 : 32;
+        // No red zone or Win64 home space value is kept across a call.
+        for (auto &slot:s.slots) if (slot.at && slot.at<s.sp+reserved) slot={};
+        const bool live=std::any_of(s.slots.begin(),s.slots.end(),[](auto &slot) {return slot.at;});
+        const auto kept=s.bp!=unknown || (live && !s.exposed) ? calls.check(image,ip,ins) : CallProofs::Preserved{};
+        if (s.exposed || s.sp%16!=-8 || !kept.slots) s.slots={};
+        if (!kept.base) s.bp=unknown;
+        return;
+    }
+    const bool push=m==ZYDIS_MNEMONIC_PUSH && ins.operand_width==64;
+    const bool pop=m==ZYDIS_MNEMONIC_POP && ins.operand_width==64 &&
+        number(v[0])>=0 && v[0].reg.value!=ZYDIS_REGISTER_RSP;
+    const auto dst=ins.operand_count_visible ? number(v[0]) : -1;
+    const bool frame_dst=(dst==number(ZYDIS_REGISTER_RSP) || dst==number(ZYDIS_REGISTER_RBP)) && v[0].size==64;
+    auto next_sp=s.sp,next_bp=s.bp;
+    for (unsigned i=0;i<ins.operand_count;++i) {
+        const auto &op=v[i];
+        if (op.type==ZYDIS_OPERAND_TYPE_MEMORY) {
+            if (op.actions & ZYDIS_OPERAND_ACTION_MASK_WRITE) {
+                if (!push) s.store(ins,v,i);
+            } else if (m==ZYDIS_MNEMONIC_LEA && !frame_dst &&
+                       (s.coordinate(op.mem.base)!=unknown || s.coordinate(op.mem.index)!=unknown)) s.exposed=true;
+            continue;
+        }
+        if (op.type!=ZYDIS_OPERAND_TYPE_REGISTER) continue;
+        const auto r=number(op);
+        if (r!=number(ZYDIS_REGISTER_RSP) && r!=number(ZYDIS_REGISTER_RBP)) continue;
+        const auto base=r==number(ZYDIS_REGISTER_RSP) ? ZYDIS_REGISTER_RSP : ZYDIS_REGISTER_RBP;
+        if (i<ins.operand_count_visible && (op.actions & ZYDIS_OPERAND_ACTION_MASK_READ) &&
+            !frame_dst && s.coordinate(base)!=unknown) s.exposed=true;
+        if (!(op.actions & ZYDIS_OPERAND_ACTION_MASK_WRITE)) continue;
+        auto &next=base==ZYDIS_REGISTER_RSP ? next_sp : next_bp;
+        next=unknown;
+        if ((push || pop) && base==ZYDIS_REGISTER_RSP) next=s.coordinate(base,push ? -8 : 8);
+        else if (i==0 && frame_dst && ins.operand_count_visible==2) {
+            if (m==ZYDIS_MNEMONIC_MOV && number(v[1])>=0) next=s.coordinate(v[1].reg.value);
+            if (m==ZYDIS_MNEMONIC_LEA && ins.address_width==64 && v[1].mem.index==ZYDIS_REGISTER_NONE)
+                next=s.coordinate(v[1].mem.base,v[1].mem.disp.value);
+            if ((m==ZYDIS_MNEMONIC_SUB || m==ZYDIS_MNEMONIC_ADD) && v[1].type==ZYDIS_OPERAND_TYPE_IMMEDIATE)
+                next=s.coordinate(base,m==ZYDIS_MNEMONIC_SUB ? -v[1].imm.value.s : v[1].imm.value.s);
+        }
+    }
+    s.bp=next_bp;
+    s.sp=next_sp>0 ? unknown : next_sp;
+    for (auto &slot:s.slots) if (s.sp==unknown || slot.at<s.sp) slot={};
+}
+
 Value assigned(const State &s,const Image &image,std::uint32_t ip,const ZydisDecodedInstruction &ins,
                const ZydisDecodedOperand *v) {
     const auto width=v[0].size;
     if (width!=32 && width!=64) return {};
     const auto bits=mask(width);
     const auto dest=number(v[0]),src=number(v[1]);
+    if (ins.meta.category==ZYDIS_CATEGORY_CMOV) {
+        if (src<0) return {};
+        // The condition is arbitrary. Both the old value and the copy
+        // must satisfy the bound, including any possibly live high bits.
+        const auto &old=s.regs[dest],&added=s.regs[src];
+        return {std::max(old.maximum,added.upper(width)),
+                width==64 && old.rva==added.rva ? old.rva : unknown_rva,
+                std::max(old.low_maximum,added.low_maximum)};
+    }
     Value value{bits};
     const bool imm=v[1].type==ZYDIS_OPERAND_TYPE_IMMEDIATE;
     const auto literal=imm ? v[1].imm.value.u & bits : 0;
@@ -59,126 +373,666 @@ Value assigned(const State &s,const Image &image,std::uint32_t ip,const ZydisDec
     case ZYDIS_MNEMONIC_MOVZX:
         if (imm) value.maximum=literal;
         else {
-            if (src>=0) value=s.regs[src];
-            // A high-byte read does not carry the low-byte source's value.
+            if (src>=0 && high_byte(v[1].reg.value)) {
+                value.maximum=s.regs[src].upper(32)>>8;
+            } else if (src>=0) {
+                value=s.regs[src];
+                value.maximum=value.upper(v[1].size);
+                if (s.compare.reg==src && s.compare.width==v[1].size && v[1].size<32)
+                    value.maximum=std::min<std::uint64_t>(value.maximum,s.compare.narrow);
+            }
             if (v[1].size<width) value.maximum=std::min(value.maximum,mask(v[1].size));
         }
         break;
     case ZYDIS_MNEMONIC_MOVSX:
     case ZYDIS_MNEMONIC_MOVSXD:
-        if (src>=0 && v[1].size<64 && s.regs[src].maximum<(UINT64_C(1)<<(v[1].size-1)))
-            value.maximum=s.regs[src].maximum;
+        if (src>=0 && v[1].size<64 && s.regs[src].upper(v[1].size)<(UINT64_C(1)<<(v[1].size-1)))
+            value.maximum=s.regs[src].upper(v[1].size);
         break;
     case ZYDIS_MNEMONIC_LEA: {
         const auto &m=v[1].mem;
-        if (v[1].type!=ZYDIS_OPERAND_TYPE_MEMORY || ins.address_width!=64 || m.index!=ZYDIS_REGISTER_NONE) break;
+        if (v[1].type!=ZYDIS_OPERAND_TYPE_MEMORY || ins.address_width!=64) break;
+        if (m.index!=ZYDIS_REGISTER_NONE) {
+            const auto r=number(m.index);
+            if (r>=0 && (m.base==ZYDIS_REGISTER_NONE || m.base==m.index) && m.scale && m.disp.value>=0) {
+                // LEA ecx,[rcx+rcx*4] is a common way of selecting
+                // state zero or five after SETcc. Both inputs are the
+                // same register value, including its remaining high bits.
+                const unsigned factor=m.scale+(m.base==m.index);
+                const auto d=static_cast<std::uint64_t>(m.disp.value);
+                if (d<=bits && s.regs[r].upper(width)<=(bits-d)/factor)
+                    value.maximum=s.regs[r].upper(width)*factor+d;
+            }
+            break;
+        }
         if (m.base==ZYDIS_REGISTER_RIP) {
             const auto at=std::int64_t(ip)+ins.length+m.disp.value;
             if (width==64 && at>=0 && at<image.pe.image_size) value.rva=static_cast<std::uint32_t>(at);
         } else if (const auto base=number(m.base);base>=0 && m.disp.value>=0) {
             const auto d=static_cast<std::uint64_t>(m.disp.value);
-            if (d<=bits && s.regs[base].maximum<=bits-d) value.maximum=s.regs[base].maximum+d;
+            if (d<=bits && s.regs[base].upper(width)<=bits-d) value.maximum=s.regs[base].upper(width)+d;
         }
         break;
     }
     case ZYDIS_MNEMONIC_AND:
-        if (imm) value.maximum=std::min(s.regs[dest].maximum,literal);
+        if (imm) value.maximum=std::min(s.regs[dest].upper(width),literal);
         break;
     case ZYDIS_MNEMONIC_SHR:
-        if (imm) value.maximum=std::min(s.regs[dest].maximum,bits)>>(literal&(width-1));
+        if (imm) value.maximum=s.regs[dest].upper(width)>>(literal&(width-1));
+        break;
+    case ZYDIS_MNEMONIC_IMUL:
+        // Clang uses IMUL by a reciprocal and SHR for constant division
+        // of a byte or word. For the low product signedness is immaterial
+        // when the nonnegative operands fit without modular wraparound.
+        if (src>=0 && ins.operand_count_visible==3 && v[2].type==ZYDIS_OPERAND_TYPE_IMMEDIATE &&
+            v[2].imm.value.s>0) {
+            const auto factor=v[2].imm.value.u;
+            if (s.regs[src].upper(width)<=bits/factor) value.maximum=s.regs[src].upper(width)*factor;
+        }
+        break;
+    case ZYDIS_MNEMONIC_SHL:
+        if (imm) {
+            const auto shift=literal&(width-1);
+            if (!shift) return {};
+            if (s.regs[dest].upper(width)<=(bits>>shift)) value.maximum=s.regs[dest].upper(width)<<shift;
+        }
         break;
     case ZYDIS_MNEMONIC_ADD:
-        if (imm && s.regs[dest].maximum<=bits-literal) value.maximum=s.regs[dest].maximum+literal;
+        if (imm && s.regs[dest].upper(width)<=bits-literal) value.maximum=s.regs[dest].upper(width)+literal;
+        else if (src==dest && s.regs[dest].upper(width)<=bits/2) value.maximum=s.regs[dest].upper(width)*2;
         break;
-    case ZYDIS_MNEMONIC_XOR:
+    case ZYDIS_MNEMONIC_ADC:
+        // Include both carry values. Reject the upper endpoint if the
+        // extra one could wrap, even when the plain sum would fit.
+        if (imm && s.regs[dest].upper(width)<bits-literal) value.maximum=s.regs[dest].upper(width)+literal+1;
+        break;
+    case ZYDIS_MNEMONIC_OR:
+    case ZYDIS_MNEMONIC_XOR: {
+        const auto upper=s.regs[dest].upper(width);
+        if (ins.mnemonic==ZYDIS_MNEMONIC_XOR && src==dest) value.maximum=0;
+        // Below an all-ones upper bound, OR and XOR can set only low
+        // bits or bits in the literal. An arbitrary upper endpoint
+        // cannot be used as a mask (e.g. x <= 4 permits 3 | 4 == 7).
+        else if (imm && !(upper&(upper+1))) value.maximum=upper|literal;
+        break;
+    }
     case ZYDIS_MNEMONIC_SUB:
         if (src==dest && v[1].size==width) value.maximum=0;
         break;
     default: break;
     }
-    value.maximum=std::min(value.maximum,bits);
+    value.constrain(std::min(value.maximum,bits),64);
     if (width!=64 || (ins.mnemonic==ZYDIS_MNEMONIC_MOVZX && v[1].size<64)) value.rva=unknown_rva;
     return value;
 }
-void update(State &s,const Image &image,std::uint32_t ip,const ZydisDecodedInstruction &ins,const ZydisDecodedOperand *v) {
+// A biased case number can be normalized by SUB or by LEA with a
+// negative displacement. Keep both endpoints only when the translated
+// interval stays contiguous in the destination's unsigned domain.
+std::uint32_t interval(const ExtendedState &s,const ZydisDecodedInstruction &ins,
+                       const ZydisDecodedOperand *v,Value &value) {
+    const auto width=v[0].size;
+    if (width!=32 && width!=64) return 0;
+    const auto bits=mask(width);
+    const auto m=ins.mnemonic;
+    const auto dst=number(v[0]);
+    const auto src=ins.operand_count_visible>=2 ? number(v[1]) : -1;
+    if (m==ZYDIS_MNEMONIC_MOV || m==ZYDIS_MNEMONIC_MOVZX ||
+        m==ZYDIS_MNEMONIC_MOVSX || m==ZYDIS_MNEMONIC_MOVSXD) {
+        if (src>=0 && !high_byte(v[1].reg.value) && s.regs[src].upper(v[1].size)<=mask(v[1].size))
+            return s.lower[src];
+        if (m==ZYDIS_MNEMONIC_MOVZX && src>=0 && !high_byte(v[1].reg.value) &&
+            s.compare.reg==src && s.compare.width==v[1].size && !(s.outcomes&4))
+            return static_cast<std::uint32_t>(s.compare.limit)+!(s.outcomes&2);
+        if (v[1].type==ZYDIS_OPERAND_TYPE_IMMEDIATE && value.maximum<=UINT32_MAX)
+            return static_cast<std::uint32_t>(value.maximum);
+        const auto *slot=s.reload(v[1],ins.address_width);
+        if (!slot) return 0;
+        if ((m==ZYDIS_MNEMONIC_MOVSX || m==ZYDIS_MNEMONIC_MOVSXD) &&
+            slot->maximum>=(UINT64_C(1)<<(v[1].size-1))) return 0;
+        if (slot->rva!=unknown_rva) value.rva=slot->rva;
+        else value.constrain(slot->maximum,64);
+        return slot->minimum;
+    }
+    if (ins.meta.category==ZYDIS_CATEGORY_CMOV && src>=0) return std::min(s.lower[dst],s.lower[src]);
+    // A transition can subtract a flag from a fixed state number.
+    // Use both endpoints and include a possible borrow. Merely taking
+    // the old maximum would be unsound on any path through zero.
+    if ((m==ZYDIS_MNEMONIC_SUB && src>=0) ||
+        (m==ZYDIS_MNEMONIC_SBB && (src>=0 || v[1].type==ZYDIS_OPERAND_TYPE_IMMEDIATE))) {
+        const auto high=src>=0 ? s.regs[src].upper(width) : v[1].imm.value.u&bits;
+        const auto low=src>=0 ? s.lower[src] : high;
+        const auto borrow=m==ZYDIS_MNEMONIC_SBB;
+        if (s.lower[dst]<high || (borrow && s.lower[dst]==high)) return 0;
+        const auto upper=s.regs[dst].upper(width)-low;
+        value.constrain(upper,64);
+        return upper<=UINT32_MAX ? static_cast<std::uint32_t>(s.lower[dst]-high-borrow) : 0;
+    }
+    int base=dst;
+    std::uint64_t delta;
+    if ((m==ZYDIS_MNEMONIC_SUB || m==ZYDIS_MNEMONIC_ADD) && v[1].type==ZYDIS_OPERAND_TYPE_IMMEDIATE) {
+        delta=m==ZYDIS_MNEMONIC_ADD ? v[1].imm.value.u : 0-v[1].imm.value.u;
+    } else if (m==ZYDIS_MNEMONIC_LEA && ins.address_width==64 && v[1].mem.index==ZYDIS_REGISTER_NONE &&
+               (base=number(v[1].mem.base))>=0) delta=static_cast<std::uint64_t>(v[1].mem.disp.value);
+    else if (m==ZYDIS_MNEMONIC_DEC || m==ZYDIS_MNEMONIC_INC) delta=m==ZYDIS_MNEMONIC_INC ? 1 : bits;
+    else return 0;
+    const auto lo=(s.lower[base]+delta)&bits,hi=(s.regs[base].upper(width)+delta)&bits;
+    if (lo>hi) return 0;
+    value.constrain(hi,64);
+    return hi<=UINT32_MAX ? static_cast<std::uint32_t>(lo) : 0;
+}
+
+// Apply low-dword arithmetic pointwise when a convex interval would
+// wrap or include intermediate values that no predecessor produced.
+Values translated(const ExtendedState &s,const ZydisDecodedInstruction &ins,
+                  const ZydisDecodedOperand *v,unsigned dst) {
+    const auto width=v[0].size;
+    if (width!=32 && width!=64) return {};
+    const auto m=ins.mnemonic;
+    if (ins.meta.category==ZYDIS_CATEGORY_CMOV) {
+        const auto src=number(v[1]);
+        return src<0 ? Values{} : s.domain(dst).join(s.domain(src));
+    }
+    int src=static_cast<int>(dst);
+    std::uint32_t add=0,keep=UINT32_MAX;
+    if (m==ZYDIS_MNEMONIC_MOV || m==ZYDIS_MNEMONIC_MOVZX) {
+        src=number(v[1]);
+        if (src<0 || high_byte(v[1].reg.value)) return {};
+        if (v[1].size<32) keep=static_cast<std::uint32_t>(mask(v[1].size));
+    } else if (m==ZYDIS_MNEMONIC_LEA && ins.address_width==64 && v[1].mem.index==ZYDIS_REGISTER_NONE) {
+        src=number(v[1].mem.base);
+        if (src<0) return {};
+        add=static_cast<std::uint32_t>(v[1].mem.disp.value);
+    } else if (m==ZYDIS_MNEMONIC_INC) add=1;
+    else if (m==ZYDIS_MNEMONIC_DEC) add=UINT32_MAX;
+    else if (ins.operand_count_visible==2 && v[1].type==ZYDIS_OPERAND_TYPE_IMMEDIATE) {
+        const auto literal=static_cast<std::uint32_t>(v[1].imm.value.u);
+        if (m==ZYDIS_MNEMONIC_SUB) add=0u-literal;
+        else if (m==ZYDIS_MNEMONIC_ADD) add=literal;
+        else if (m==ZYDIS_MNEMONIC_AND) keep=literal;
+        else return {};
+    } else return {};
+    const auto input=s.domain(src);
+    // A non-injective mask can reintroduce an excluded value.
+    if (!input.count || (input.count<0 && keep!=UINT32_MAX)) return {};
+    Values result;
+    for (unsigned i=0;i<input.size();++i)
+        result.insert((input.items[i]+add)&keep,input.count<0);
+    return result;
+}
+
+void compare_inputs(ExtendedState &s,const ZydisDecodedInstruction &ins,const ZydisDecodedOperand *v) {
+    const bool test=ins.mnemonic==ZYDIS_MNEMONIC_TEST;
+    s.outcomes=test ? 3 : 7;
+    s.compare={};
+    if (ins.operand_count_visible!=2 || number(v[0])<0 || high_byte(v[0].reg.value)) return;
+    const auto reg=number(v[0]),other=number(v[1]);
+    const auto width=v[0].size;
+    const auto bits=mask(width);
+    std::uint64_t literal;
+    if (v[1].type==ZYDIS_OPERAND_TYPE_IMMEDIATE) literal=v[1].imm.value.u & bits;
+    else if (other==reg && v[1].reg.value==v[0].reg.value) {
+        if (!test) { s.outcomes=2; return; }
+        literal=bits;
+    } else if (other>=0 && width<=32 && !high_byte(v[1].reg.value) &&
+               s.lower[other]==s.regs[other].low_maximum) literal=s.lower[other]&bits;
+    else return;
+    if (!test || literal==bits) s.compare={reg,width,test ? 0 : literal};
+    // A finite set may agree on flags even when it disagrees on every
+    // concrete value. Keep those flags independently of later MOVs.
+    if (width>32) return;
+    const auto domain=s.domain(reg);
+    if (domain.count<=0) return;
+    s.outcomes=0;
+    for (unsigned i=0;i<domain.size();++i) {
+        const auto x=domain.items[i]&bits;
+        if (test) s.outcomes|=(x&literal) ? 1 : 2;
+        else s.outcomes|=x<literal ? 4 : x==literal ? 2 : 1;
+    }
+}
+
+template<class S>
+void update(S &s,const Image &image,std::uint32_t ip,const ZydisDecodedInstruction &ins,
+            const ZydisDecodedOperand *v,CallProofs &calls) {
+    constexpr bool extended=std::is_same_v<S,ExtendedState>;
+    const bool writes_flags=ins.cpu_flags && (ins.cpu_flags->modified|ins.cpu_flags->set_0|
+                                              ins.cpu_flags->set_1|ins.cpu_flags->undefined);
+    if constexpr (extended) {
+        if (ins.mnemonic==ZYDIS_MNEMONIC_CMP || ins.mnemonic==ZYDIS_MNEMONIC_TEST)
+            return compare_inputs(s,ins,v);
+        if (writes_flags || ins.meta.category==ZYDIS_CATEGORY_CALL) s.outcomes=15;
+    }
     if (ins.mnemonic==ZYDIS_MNEMONIC_CMP && ins.operand_count_visible==2 && number(v[0])>=0 &&
-        (v[0].size==32 || v[0].size==64) && v[1].type==ZYDIS_OPERAND_TYPE_IMMEDIATE) {
+        !high_byte(v[0].reg.value) && v[1].type==ZYDIS_OPERAND_TYPE_IMMEDIATE) {
         s.compare={number(v[0]),v[0].size,v[1].imm.value.u & mask(v[0].size)};
         return;
     }
-    if (ins.cpu_flags && (ins.cpu_flags->modified|ins.cpu_flags->set_0|ins.cpu_flags->set_1|ins.cpu_flags->undefined))
-        s.compare={};
+    if (writes_flags) s.compare={};
+    if constexpr (extended) stack_effect(s,image,ip,ins,v,calls);
     if (ins.meta.category==ZYDIS_CATEGORY_CALL) {
         s.compare={};
-        if (image.go_code(ip)) { s.regs={}; return; }
-        for (unsigned i=0;i<s.regs.size();++i)
-            if (!nonvolatile_gpr(ZydisRegisterEncode(ZYDIS_REGCLASS_GPR64,i),image.sysv_abi())) s.regs[i]={};
+        const bool all=image.go_code(ip);
+        for (unsigned i=0;i<s.regs.size();++i) {
+            if (!all && nonvolatile_gpr(ZydisRegisterEncode(ZYDIS_REGCLASS_GPR64,i),image.sysv_abi())) continue;
+            s.regs[i]={};
+            if constexpr (extended) s.forget(i);
+        }
+        if (all) return;
     }
-    const auto dst=ins.operand_count_visible>=2 && (v[0].actions & ZYDIS_OPERAND_ACTION_WRITE) ? number(v[0]) : -1;
-    const auto value=dst>=0 ? assigned(s,image,ip,ins,v) : Value{};
+    if (ins.meta.category==ZYDIS_CATEGORY_SETCC && number(v[0])>=0 && !high_byte(v[0].reg.value)) {
+        // SETcc changes only the low byte. Retain the preceding upper
+        // bytes, so only a zeroed parent yields a full Boolean value.
+        const auto reg=number(v[0]);
+        auto &value=s.regs[reg];
+        value.maximum=(value.maximum&~UINT64_C(255))+1;
+        value.low_maximum=(value.low_maximum&~255u)+1;
+        value.rva=unknown_rva;
+        if constexpr (extended) s.forget(reg);
+        if (s.compare.reg==reg) s.compare={};
+        return;
+    }
+    const auto dst=ins.operand_count_visible>=2 && ((v[0].actions & ZYDIS_OPERAND_ACTION_WRITE) ||
+        ins.meta.category==ZYDIS_CATEGORY_CMOV) ? number(v[0]) : -1;
+    auto value=dst>=0 ? assigned(s,image,ip,ins,v) : Value{};
+    auto result=dst;
+    unsigned minimum=0;
+    Values values;
+    int copy=-1;
+    if constexpr (extended) {
+        if (ins.mnemonic==ZYDIS_MNEMONIC_DEC || ins.mnemonic==ZYDIS_MNEMONIC_INC) {
+            result=number(v[0]);
+            if (v[0].size==32) value.constrain(UINT32_MAX,64);
+        }
+        if (result>=0) {
+            minimum=interval(s,ins,v,value);
+            values=translated(s,ins,v,result);
+            if (ins.mnemonic==ZYDIS_MNEMONIC_MOV && v[0].size>=32 && v[1].size==v[0].size)
+                copy=number(v[1]);
+            if (values.count>0) {
+                minimum=std::max(minimum,values.items[0]);
+                value.constrain(values.items[values.size()-1],32);
+                if (values.count==1) values={};
+            }
+        }
+    }
     for (unsigned i=0;i<ins.operand_count;++i) {
         const auto reg=number(v[i]);
         if (reg<0 || !(v[i].actions & ZYDIS_OPERAND_ACTION_MASK_WRITE)) continue;
-        if (s.compare.reg==reg) s.compare={};
-        s.regs[reg]=i==0 && reg==dst ? value : Value{};
+        const bool written=i==0 && reg==result;
+        s.regs[reg]=written ? value : Value{};
+        if constexpr (extended) {
+            if (!written || copy!=reg) s.forget(reg);
+            else if (s.compare.reg==reg && s.compare.width>v[0].size) s.compare={};
+            if (written) {
+                s.lower[reg]=minimum;
+                s.values[reg]=values;
+                if (copy>=0) s.copy(reg,copy);
+            }
+        } else if (s.compare.reg==reg) s.compare={};
     }
 }
+// The four flag combinations are kept separately from register facts.
+// A MOV can overwrite the compared input without changing the flags used
+// by the next Jcc. A subsequent flag writer invalidates both constraints.
+unsigned branch_mask(ZydisMnemonic branch) {
+    switch (branch) {
+    case ZYDIS_MNEMONIC_JZ:   return 10;
+    case ZYDIS_MNEMONIC_JNZ:  return 5;
+    case ZYDIS_MNEMONIC_JB:   return 12;
+    case ZYDIS_MNEMONIC_JNB:  return 3;
+    case ZYDIS_MNEMONIC_JBE:  return 14;
+    case ZYDIS_MNEMONIC_JNBE: return 1;
+    default: return 0;
+    }
+}
+
+ZydisMnemonic signed_order(ZydisMnemonic branch) {
+    switch (branch) {
+    case ZYDIS_MNEMONIC_JL:   return ZYDIS_MNEMONIC_JB;
+    case ZYDIS_MNEMONIC_JNL:  return ZYDIS_MNEMONIC_JNB;
+    case ZYDIS_MNEMONIC_JLE:  return ZYDIS_MNEMONIC_JBE;
+    case ZYDIS_MNEMONIC_JNLE: return ZYDIS_MNEMONIC_JNBE;
+    default: return ZYDIS_MNEMONIC_INVALID;
+    }
+}
+
+bool refine(ExtendedState &s,ZydisMnemonic branch,bool taken) {
+    auto &cmp=s.compare;
+    // A signed lower guard against a nonnegative constant excludes the
+    // entire negative half. An upper guard alone cannot do that.
+    if (const auto order=signed_order(branch);order!=ZYDIS_MNEMONIC_INVALID) {
+        if (cmp.reg<0 || cmp.width!=32 || cmp.limit>INT32_MAX) return true;
+        const bool lower=taken==(order==ZYDIS_MNEMONIC_JNB || order==ZYDIS_MNEMONIC_JNBE);
+        if (!lower && s.regs[cmp.reg].low_maximum>INT32_MAX) return true;
+        s.regs[cmp.reg].constrain(INT32_MAX,32);
+        branch=order;
+    }
+    const auto accept=branch_mask(branch);
+    if (!accept) return true;
+    s.outcomes&=taken ? accept : ~accept;
+    if (!s.outcomes) return false;
+    if (cmp.reg<0) return true;
+    const bool below=s.outcomes&4,equal=s.outcomes&2,above=s.outcomes&1;
+    const auto bits=mask(cmp.width);
+    auto &operand=s.regs[cmp.reg];
+    if ((!below && !equal && cmp.limit==bits) || (!above && !equal && !cmp.limit)) return false;
+    const auto low=below ? UINT64_C(0) : cmp.limit+!equal;
+    const auto high=above ? bits : cmp.limit-!equal;
+    if (low>operand.upper(cmp.width)) return false;
+    if (cmp.width<32) cmp.narrow=std::min(cmp.narrow,static_cast<std::uint32_t>(high));
+    if (cmp.width==64) {
+        operand.constrain(high,64);
+        // Only equality gives an exact low half when high bits remain.
+        if (!above && !below) return s.select(s.aliases(cmp.reg),static_cast<std::uint32_t>(cmp.limit));
+        if (operand.maximum>UINT32_MAX) return true;
+    }
+    const auto group=s.aliases(cmp.reg);
+    for (unsigned i=0;i<s.regs.size();++i) if (group&(1u<<i)) {
+        auto &lo=s.lower[i];
+        auto &value=s.regs[i];
+        auto &set=s.values[i];
+        const bool whole=cmp.width>=32 || value.low_maximum<=bits;
+        if (set.count>0) {
+            Values filtered;
+            for (unsigned k=0;k<set.size();++k) {
+                const auto x=set.items[k];
+                const auto checked=x&bits;
+                if (x>=lo && x<=value.low_maximum && checked>=low && checked<=high &&
+                    (equal || checked!=cmp.limit)) filtered.insert(x);
+            }
+            if (!filtered.count) return false;
+            lo=filtered.items[0];
+            value.constrain(filtered.items[filtered.size()-1],32);
+            set=filtered.count==1 ? Values{} : filtered;
+            continue;
+        }
+        // A lower bound on a byte also bounds its parent, but an upper
+        // bound cannot discard the parent's untested high bits.
+        if (low>value.low_maximum) return false;
+        lo=std::max(lo,static_cast<std::uint32_t>(low));
+        if (!whole) continue;
+        value.constrain(high,32);
+        if (!equal && below && above && cmp.limit>=lo && cmp.limit<=value.low_maximum)
+            set.insert(static_cast<std::uint32_t>(cmp.limit),true);
+        while (!set.allows(lo)) {
+            if (lo>=value.low_maximum) return false;
+            ++lo;
+        }
+        while (!set.allows(value.low_maximum)) {
+            if (lo>=value.low_maximum) return false;
+            value.constrain(value.low_maximum-1,32);
+        }
+        if (lo>value.low_maximum) return false;
+    }
+    return true;
+}
+
 bool refine(State &s,ZydisMnemonic branch,bool taken) {
-    const auto &cmp=s.compare;
+    auto &cmp=s.compare;
     if (cmp.reg<0) return true;
     const bool below=branch==ZYDIS_MNEMONIC_JB || branch==ZYDIS_MNEMONIC_JBE;
     if (!below && branch!=ZYDIS_MNEMONIC_JNB && branch!=ZYDIS_MNEMONIC_JNBE) return true;
-    auto &high=s.regs[cmp.reg].maximum;
-    if (high>mask(cmp.width)) return true;
+    auto &operand=s.regs[cmp.reg];
+    const auto high=operand.upper(cmp.width);
     const bool inclusive=branch==ZYDIS_MNEMONIC_JBE || branch==ZYDIS_MNEMONIC_JNBE;
     if (taken!=below) return inclusive ? high>cmp.limit : high>=cmp.limit;
     if (!inclusive && !cmp.limit) return false;
-    high=std::min(high,cmp.limit-!inclusive);
+    if (cmp.width<32) {
+        cmp.narrow=static_cast<std::uint32_t>(cmp.limit-!inclusive);
+        // A narrow comparison also bounds the entire index if its upper
+        // bits are already zero (e.g. MOVZX eax,byte ptr [...]; CMP al,N).
+        if (operand.maximum<=mask(cmp.width)) operand.constrain(cmp.narrow,64);
+    } else operand.constrain(cmp.limit-!inclusive,cmp.width);
     return true;
 }
+
+// Some large Win64 routines end in multiple tail jumps. Only admit a
+// transfer to another runtime entry after the matching stack adjustment
+// and the exact reverse of all prologue pushes, on every incoming path.
+struct Frame {
+    std::array<ZydisRegister,8> saved;
+    unsigned count=0,bytes=0;
+    static Frame read(const Image &image,std::uint32_t start,std::uint32_t end,std::uint32_t jump) {
+        Frame f{};
+        if (image.sysv_abi() || image.go_code(start)) return {};
+        const auto layout=image.fixed_stack_allocation(jump);
+        if (!layout || layout->begin!=start || layout->end!=end) return {};
+        for (auto ip=start;ip<layout->body;) {
+            ZydisDecodedInstruction ins;
+            ZydisDecodedOperand v[ZYDIS_MAX_OPERAND_COUNT_VISIBLE];
+            if (!intel_decoder().read(image.at(ip,true),ins,v) || ins.length>layout->body-ip) return {};
+            ip+=ins.length;
+            if (ins.mnemonic==ZYDIS_MNEMONIC_PUSH) {
+                if (f.count==f.saved.size()) return {};
+                f.saved[f.count++]=v[0].reg.value;
+            }
+        }
+        f.bytes=layout->bytes;
+        if (!f.count || (f.bytes+8*f.count)%16!=8) return {};
+        return f;
+    }
+    unsigned advance(unsigned n,const ZydisDecodedInstruction &ins,const ZydisDecodedOperand *v) const {
+        if (ins.mnemonic==ZYDIS_MNEMONIC_ADD && number(v[0])>=0 && v[0].reg.value==ZYDIS_REGISTER_RSP &&
+            v[1].type==ZYDIS_OPERAND_TYPE_IMMEDIATE && v[1].imm.value.u==bytes) return 1;
+        if (n && n<=count && ins.mnemonic==ZYDIS_MNEMONIC_POP && number(v[0])>=0 &&
+            v[0].reg.value==saved[count-n]) return n+1;
+        return 0;
+    }
+};
+
+// A Win64 leaf that only prepares arguments before a tail jump can
+// legitimately lack an unwind record. Require forward branches to rejoin
+// on decoded boundaries and the final jump to enter a distinct function.
+bool tail_adapter(const Image &im,std::uint32_t ip,std::uint32_t caller) {
+    const auto bytes=im.at(ip,true);
+    const auto code=bytes.first(std::min<std::size_t>(bytes.size(),128));
+    std::bitset<128> pending;
+    unsigned off=0;
+    for (unsigned i=0;i<24 && off<code.size();++i) {
+        pending.reset(off);
+        ZydisDecodedInstruction ins;
+        ZydisDecodedOperand ops[ZYDIS_MAX_OPERAND_COUNT];
+        if (!intel_decoder().read_data(code.subspan(off),ins,ops) || im.runtime_piece(ip+off)) return false;
+        const auto after=off+ins.length;
+        if (ins.length>1 && im.runtime_piece(ip+after-1)) return false;
+        if (ins.mnemonic==ZYDIS_MNEMONIC_JMP || ins.meta.category==ZYDIS_CATEGORY_COND_BR) {
+            if (!ins.raw.imm[0].is_relative || ins.meta.branch_type==ZYDIS_BRANCH_TYPE_FAR ||
+                !visible_data(ins)) return false;
+            const auto dest=std::int64_t(ip)+after+ins.raw.imm[0].value.s;
+            if (dest<0 || dest>=im.pe.image_size) return false;
+            if (ins.mnemonic==ZYDIS_MNEMONIC_JMP) {
+                const auto fn=im.runtime_piece(static_cast<std::uint32_t>(dest));
+                return pending.none() && fn && fn->entry==dest && fn->begin==dest && fn->entry!=caller &&
+                    !im.at(fn->entry,true).empty() && im.contiguous_code(ip,after);
+            }
+            if (dest<ip+after || dest-ip>=static_cast<std::int64_t>(code.size())) return false;
+            pending.set(static_cast<unsigned>(dest-ip));
+        } else {
+            switch (ins.mnemonic) {
+            case ZYDIS_MNEMONIC_MOV: case ZYDIS_MNEMONIC_MOVZX: case ZYDIS_MNEMONIC_LEA:
+            case ZYDIS_MNEMONIC_AND: case ZYDIS_MNEMONIC_XOR: case ZYDIS_MNEMONIC_OR:
+            case ZYDIS_MNEMONIC_SHL: case ZYDIS_MNEMONIC_SHR: case ZYDIS_MNEMONIC_DEC:
+            case ZYDIS_MNEMONIC_INC: case ZYDIS_MNEMONIC_CMP: case ZYDIS_MNEMONIC_TEST:
+            case ZYDIS_MNEMONIC_NOP: break;
+            default: return false;
+            }
+            for (unsigned j=0;j<ins.operand_count;++j) if (ops[j].actions&ZYDIS_OPERAND_ACTION_MASK_WRITE) {
+                if (ops[j].type==ZYDIS_OPERAND_TYPE_REGISTER && ops[j].reg.value==ZYDIS_REGISTER_RFLAGS) continue;
+                const auto reg=number(ops[j]);
+                if (reg<0 || reg==number(ZYDIS_REGISTER_RSP) ||
+                    win64_nonvolatile_gpr(ZydisRegisterEncode(ZYDIS_REGCLASS_GPR64,reg))) return false;
+            }
+        }
+        off=after;
+    }
+    return false;
 }
 
-// Query only a small runtime function with a computed table subscript. Each
-// reachable predecessor contributes to the upper bound and the exact image-
-// relative base. A second pass includes the recovered case destinations.
-std::optional<SwitchBound> switch_bound(const Image &image,std::uint32_t start,std::uint32_t end,
-    std::uint32_t load,std::uint32_t jump,unsigned index,unsigned base,std::span<const std::uint32_t> targets,
-    std::optional<std::uint32_t> loop_header) {
+// Cold rows can end in a trap, a proven non-returning helper, or a few
+// immediate assignments and a direct jump to a shared local continuation.
+bool cold_path(const Image &image,NoReturnCalls &exits,std::int64_t target,bool restored,
+               std::optional<std::uint32_t> &join,std::uint32_t caller) {
+    if (target<0 || target>=image.pe.image_size) return false;
+    auto ip=static_cast<std::uint32_t>(target);
+    const auto owner=image.runtime_piece(ip);
+    if (image.at(ip,true).empty()) return false;
+    if (restored && owner && ip==owner->entry && ip==owner->begin) return true;
+    if (restored && !owner && tail_adapter(image,ip,caller)) return true;
+    const auto end=owner ? owner->end : image.pe.image_size;
+    bool constants=true;
+    for (unsigned n=0;n<4 && ip<end;++n) {
+        ZydisDecodedInstruction ins;
+        ZydisDecodedOperand v[ZYDIS_MAX_OPERAND_COUNT_VISIBLE];
+        if (!intel_decoder().read(image.at(ip,true),ins,v) || ins.length>end-ip) return false;
+        // A trap-only GCC cold arm may have no unwind row at all. Do not
+        // cross into another function or infer a call contract in that case.
+        if (!owner && (image.runtime_piece(ip) || image.runtime_piece(ip+ins.length-1))) return false;
+        if (undefined_opcode(ins.mnemonic)) return true;
+        if (owner && ins.mnemonic==ZYDIS_MNEMONIC_CALL && ins.raw.imm[0].is_relative) {
+            const auto dest=std::int64_t(ip)+ins.length+ins.raw.imm[0].value.s;
+            return dest>=0 && dest<image.pe.image_size && exits.stops(ip,static_cast<std::uint32_t>(dest));
+        }
+        if (n && constants && owner && ins.mnemonic==ZYDIS_MNEMONIC_JMP && ins.raw.imm[0].is_relative) {
+            const auto dest=std::int64_t(ip)+ins.length+ins.raw.imm[0].value.s;
+            if (dest<0 || dest>=image.pe.image_size) return false;
+            join=static_cast<std::uint32_t>(dest);
+            return true;
+        }
+        constants&=ins.mnemonic==ZYDIS_MNEMONIC_MOV && number(v[0])>=0 && v[0].size>=32 &&
+                  number(v[0])!=number(ZYDIS_REGISTER_RSP) && v[1].type==ZYDIS_OPERAND_TYPE_IMMEDIATE;
+        if (ins.mnemonic!=ZYDIS_MNEMONIC_LEA && ins.mnemonic!=ZYDIS_MNEMONIC_MOV &&
+            ins.mnemonic!=ZYDIS_MNEMONIC_NOP) return false;
+        ip+=ins.length;
+    }
+    return false;
+}
+
+using Tables = std::map<std::uint32_t,SwitchTable>;
+enum class Goal { Base, Probe, Bound, Closure };
+struct Query {
+    Goal goal;
+    std::uint32_t load,jump;
+    unsigned index,base;
+    std::span<const std::uint32_t> targets;
+    bool ordered=true;
+};
+
+// The first pass can use a path through a previously decoded table to
+// locate another one. All tentative tables are then checked together:
+// every reachable case contributes to the state at every dispatch load.
+// Never promote a subset when another tentative edge fails its proof.
+template<class S>
+std::optional<SwitchBound> walk_once(const Image &image,std::uint32_t start,std::uint32_t end,
+                                    const Tables *known,const Query &query,bool &retry) {
+    const auto [goal,load,jump,index,base,targets,ordered]=query;
+    const bool closing=goal==Goal::Closure;
+    const bool probing=goal==Goal::Base || goal==Goal::Probe;
+    if (end<=start || end-start>192*1024 || index>=16 || base>=16 ||
+        load<start || load>=end || jump<start || jump>=end) return {};
     const auto owner=image.function_range(jump);
-    if (!owner || owner->first!=start || owner->second!=end || end<=start || end-start>16384 ||
-        index>=16 || base>=16 || load<start || load>=end) return {};
-    struct Point { State state; bool queued; };
+    if (!owner || owner->first!=start || owner->second!=end) return {};
+    struct Point { S state; bool queued; unsigned revisits=0; };
     std::vector<int> positions(end-start,-1);
     std::vector<Point> points;
+    // Even a probe can traverse thousands of predecessors in a large
+    // function. Reserve a fraction of the likely graph to avoid moving
+    // all accumulated register states on each growth of the worklist.
+    points.reserve((end-start)/(probing ? 12 : 4)+1);
+    const auto code=image.contiguous_code(start,end-start) ? image.at(start,true) : std::span<const std::uint8_t>{};
     std::vector<std::uint32_t> work;
+    work.reserve(points.capacity());
     std::vector<std::uint8_t> boundaries(end-start);
-    auto enqueue=[&](std::uint32_t ip,const State &state) {
+    bool partial=false,rejoined=false;
+    auto enqueue=[&](std::uint32_t ip,const S &state,bool backward=false) {
         auto &id=positions[ip-start];
         if (id<0) {
+            if (rejoined || points.size()>=65536) { partial=true; return; }
             id=static_cast<int>(points.size());
             points.push_back({state,true});
             work.push_back(ip);
-        } else if (points[id].state.merge(state,loop_header && ip==*loop_header) && !points[id].queued) {
-            points[id].queued=true;
-            work.push_back(ip);
+        } else {
+            auto &p=points[id];
+            const unsigned rows=ordered ? static_cast<unsigned>(targets.size()) : 0;
+            if (!p.state.merge(state,backward ? p.revisits : 0,rows)) return;
+            p.revisits+=backward;
+            if (!p.queued) {
+                p.queued=true;
+                work.push_back(ip);
+            }
         }
     };
-    enqueue(start,{});
-    bool partial=false;
-    bool back_edge=false;
-    unsigned steps=0;
-    while (!work.empty()) {
-        if (++steps>16384) return {};
-        const auto ip=work.back();
-        work.pop_back();
+    S entry;
+    if constexpr (std::is_same_v<S,ExtendedState>) { entry.sp=0; entry.exposed=false; }
+    enqueue(start,entry);
+    CallProofs calls;
+    bool candidate=false,conditional=false;
+    const auto frame=closing ? Frame::read(image,start,end,jump) : Frame{};
+    NoReturnCalls exits(image);
+    std::vector<std::uint32_t> joins;
+    auto require_join=[&](std::uint32_t join) {
+        if (!closing || join<start || join>=end) { partial=true; return; }
+        if (std::find(joins.begin(),joins.end(),join)!=joins.end()) return;
+        if (rejoined || joins.size()>=64) { partial=true; return; }
+        joins.push_back(join);
+    };
+    auto external=[&](std::int64_t target,bool restored) {
+        if (probing || partial) return;
+        std::optional<std::uint32_t> join;
+        if (!cold_path(image,exits,target,restored,join,start)) { partial=true; return; }
+        if (join) require_join(*join);
+    };
+    unsigned fuel=std::clamp(2u*(end-start),16384u,192u*1024);
+    // Visit converging branches together. Depth first traversal can spend
+    // the whole budget on a growing counter before reaching its other input.
+    for (std::size_t cursor=0;;++cursor) {
+        if (cursor==work.size()) {
+            if (rejoined || joins.empty()) break;
+            // Cold returns and breakpoint continuations may only rejoin a
+            // previously reachable boundary outside any table proof. Forget
+            // all registers and stay on the same set of instruction starts.
+            rejoined=true;
+            for (const auto join:joins) {
+                if (positions[join-start]<0) return {};
+                for (auto it=known->lower_bound(join);it!=known->end() && it->first-join<=switch_entry_window;++it)
+                    if (join>it->second.proof_start) return {};
+                enqueue(join,{});
+            }
+            if (cursor==work.size()) break;
+        }
+        if (!fuel--) return {};
+        if (closing && partial) { retry=conditional; return {}; }
+        const auto ip=work[cursor];
         auto &point=points[positions[ip-start]];
         point.queued=false;
         auto s=point.state;
-        const auto bytes=image.at(ip,true);
+        if (!closing && ip==load) {
+            // Merging may lose the base or weaken a bound, never recover it.
+            if (s.regs[base].rva==unknown_rva) { retry=candidate; return {}; }
+            if (goal==Goal::Base) return SwitchBound{s.regs[base].rva,0,true};
+            if (s.regs[index].maximum>=65536) { retry=candidate; return {}; }
+            if (goal==Goal::Probe) return SwitchBound{s.regs[base].rva,static_cast<std::uint32_t>(s.regs[index].maximum),true};
+        }
+        const auto bytes=code.size()>=end-start ? code.subspan(ip-start) : image.at(ip,true);
         ZydisDecodedInstruction ins;
         ZydisDecodedOperand ops[ZYDIS_MAX_OPERAND_COUNT];
-        if (!ZYAN_SUCCESS(ZydisDecoderDecodeFull(&intel_decoder().decoder,bytes.data(),
-            std::min<std::size_t>(end-ip,bytes.size()),&ins,ops))) return {};
+        if (!intel_decoder().read_data(bytes.first(std::min<std::size_t>(end-ip,bytes.size())),ins,ops)) return {};
+        if constexpr (std::is_same_v<S,State>) {
+            if (ins.meta.category==ZYDIS_CATEGORY_COND_BR &&
+                (branch_mask(ins.mnemonic) || signed_order(ins.mnemonic)!=ZYDIS_MNEMONIC_INVALID)) {
+                candidate=true;
+                conditional=true;
+            }
+            if (!candidate && ins.operand_count_visible && ops[0].type==ZYDIS_OPERAND_TYPE_REGISTER &&
+                ops[0].reg.value!=ZYDIS_REGISTER_RSP) {
+                const auto m=ins.mnemonic;
+                candidate=m==ZYDIS_MNEMONIC_DEC || m==ZYDIS_MNEMONIC_INC ||
+                    m==ZYDIS_MNEMONIC_SBB || (m==ZYDIS_MNEMONIC_SUB && number(ops[1])>=0 &&
+                                              number(ops[0])!=number(ops[1])) ||
+                    (ins.operand_count_visible==2 && (frame_slot(ops[1],ins.address_width) ||
+                     (m==ZYDIS_MNEMONIC_LEA && ops[1].mem.disp.value<0) ||
+                     ((m==ZYDIS_MNEMONIC_SUB || m==ZYDIS_MNEMONIC_ADD) &&
+                       ops[1].type==ZYDIS_OPERAND_TYPE_IMMEDIATE)));
+            }
+        }
         auto *marks=boundaries.data()+(ip-start);
         if (*marks==255) return {};
         if (!*marks) {
@@ -188,45 +1042,200 @@ std::optional<SwitchBound> switch_bound(const Image &image,std::uint32_t start,s
         }
         const auto after=ip+ins.length;
         const auto cat=ins.meta.category;
+        if constexpr (std::is_same_v<S,ExtendedState>) {
+            // Snapshot copies of the checked index *before* MOVSXD can
+            // replace it. Only the straight-line dispatch may use them.
+            if (!closing && ip==load && ordered && !targets.empty())
+                s.selector=static_cast<std::uint16_t>(s.aliases(index));
+            else if (closing && ins.mnemonic==ZYDIS_MNEMONIC_MOVSXD) {
+                const auto table=known->lower_bound(ip);
+                if (table!=known->end() && table->second.loop && table->second.loop->load==ip &&
+                    table->second.loop->index<16 && table->second.targets.size()<=256)
+                    s.selector=static_cast<std::uint16_t>(s.aliases(table->second.loop->index));
+            }
+            if (cat==ZYDIS_CATEGORY_COND_BR || cat==ZYDIS_CATEGORY_CALL ||
+                (cat==ZYDIS_CATEGORY_UNCOND_BR && ins.raw.imm[0].is_relative)) s.selector=0;
+        }
+        const bool restored=frame.bytes && s.restoring==frame.count+1 && cat==ZYDIS_CATEGORY_UNCOND_BR;
+        if (frame.bytes) s.restoring=frame.advance(s.restoring,ins,ops);
         if (cat==ZYDIS_CATEGORY_RET || cat==ZYDIS_CATEGORY_SYSRET || ins.mnemonic==ZYDIS_MNEMONIC_HLT ||
             undefined_opcode(ins.mnemonic)) continue;
-        if (ip==jump) {
-            if (loop_header) {
-                if (targets.size()>16384-steps) return {};
-                steps+=static_cast<unsigned>(targets.size());
-            }
-            for (auto target:targets) {
-                if (target<start || target>=end) { partial=true; continue; }
-                enqueue(target,s);
-            }
-            continue;
-        }
         if (cat==ZYDIS_CATEGORY_UNCOND_BR || cat==ZYDIS_CATEGORY_COND_BR) {
-            if (!ins.raw.imm[0].is_relative) { partial=true; continue; }
+            if (!ins.raw.imm[0].is_relative) {
+                if constexpr (std::is_same_v<S,ExtendedState>) {
+                    // Constrain a surviving selector separately on every
+                    // slot. enqueue unions values at shared destinations.
+                    std::span<const std::uint32_t> rows;
+                    if (!closing && ip==jump && ordered) rows=targets;
+                    else if (closing) {
+                        const auto table=known->find(ip);
+                        if (table!=known->end() && table->second.loop) rows=table->second.targets;
+                    }
+                    const auto group=s.selector;
+                    s.selector=0;
+                    if (group && !rows.empty() && rows.size()<=256) {
+                        if (rows.size()>fuel) return {};
+                        fuel-=static_cast<unsigned>(rows.size());
+                        for (unsigned i=0;i<rows.size();++i) {
+                            auto arm=s;
+                            if (!arm.select(group,i)) continue;
+                            if (rows[i]>=start && rows[i]<end) enqueue(rows[i],arm,rows[i]<=ip);
+                            else external(rows[i],false);
+                        }
+                        continue;
+                    }
+                }
+                auto arm=[&](std::uint32_t target,unsigned) {
+                    if (target>=start && target<end) enqueue(target,s,target<=ip);
+                    else external(target,false);
+                };
+                if (!closing && ip==jump) {
+                    if (targets.size()>fuel) return {};
+                    fuel-=static_cast<unsigned>(targets.size());
+                    for (auto dest:targets) arm(dest,1);
+                } else if (known) {
+                    const auto it=known->find(ip);
+                    if (it==known->end()) { partial=true; continue; }
+                    const auto &table=it->second;
+                    if (!closing && table.possible()) partial=true;
+                    const auto edges=table.aliases.empty() ? table.targets.size() : table.aliases.size();
+                    if (edges>fuel) return {};
+                    fuel-=static_cast<unsigned>(edges);
+                    table.each_transfer(arm);
+                } else partial=true;
+                continue;
+            }
             const auto dest=std::int64_t(after)+ins.raw.imm[0].value.s;
             if (dest>=start && dest<end) {
                 auto taken=s;
-                update(taken,image,ip,ins,ops);
-                if (refine(taken,ins.mnemonic,true)) {
-                    if (loop_header && dest==*loop_header && ip>jump) back_edge=true;
-                    enqueue(static_cast<std::uint32_t>(dest),taken);
-                }
-            } else if (loop_header) partial=true;
+                update(taken,image,ip,ins,ops,calls);
+                if (refine(taken,ins.mnemonic,true))
+                    enqueue(static_cast<std::uint32_t>(dest),taken,dest<=ip);
+            } else {
+                auto taken=s;
+                if (refine(taken,ins.mnemonic,true)) external(dest,restored);
+            }
             if (cat==ZYDIS_CATEGORY_UNCOND_BR || !refine(s,ins.mnemonic,false)) continue;
         }
-        if (cat==ZYDIS_CATEGORY_CALL && ins.raw.imm[0].is_relative) {
-            const auto dest=std::int64_t(after)+ins.raw.imm[0].value.s;
-            if (dest>=start && dest<end) enqueue(static_cast<std::uint32_t>(dest),{});
+        if (cat==ZYDIS_CATEGORY_CALL) {
+            std::optional<std::uint32_t> target;
+            if (ins.raw.imm[0].is_relative) {
+                const auto dest=std::int64_t(after)+ins.raw.imm[0].value.s;
+                if (dest>=0 && dest<image.pe.image_size) target=static_cast<std::uint32_t>(dest);
+                if (dest>=start && dest<end) enqueue(static_cast<std::uint32_t>(dest),{});
+            }
+            if (exits.stops(ip,target)) continue;
+        }
+        // The interrupt remains a separate diagnostic. A possible resume
+        // inside this runtime row must also preserve the dispatch proof.
+        if (ins.mnemonic==ZYDIS_MNEMONIC_INT3) {
+            if (after<end) require_join(after);
+            continue;
         }
         if (cat==ZYDIS_CATEGORY_INTERRUPT || cat==ZYDIS_CATEGORY_SYSCALL || cat==ZYDIS_CATEGORY_SYSTEM) return {};
-        update(s,image,ip,ins,ops);
+        update(s,image,ip,ins,ops,calls);
         if (after<end) enqueue(after,s);
+        else if (closing) return {};
     }
-    if (loop_header && !back_edge) return {};
+    if (closing) {
+        if (partial) { retry=conditional; return {}; }
+        for (const auto &[ip,table]:*known) {
+            if (!table.possible()) continue;
+            const auto &loop=*table.loop;
+            if (loop.load<start || loop.load>=end || ip<start || ip>=end || loop.base>=16 || loop.index>=16 ||
+                positions[loop.load-start]<0 || positions[ip-start]<0) return {};
+            const auto &regs=points[positions[loop.load-start]].state.regs;
+            if (regs[loop.base].rva!=loop.address) { retry=candidate; return {}; }
+            // For entries before the local guard, read_switch has already
+            // checked the selector (including guarded memory reloads).
+            if (loop.header==loop.load && regs[loop.index].maximum>=table.targets.size()) {
+                retry=candidate; return {};
+            }
+        }
+        return SwitchBound{};
+    }
     const auto id=positions[load-start];
     if (id<0 || positions[jump-start]<0) return {};
     const auto &regs=points[id].state.regs;
-    if (regs[index].maximum>=65536 || regs[base].rva==unknown_rva) return {};
+    if (regs[index].maximum>=65536 || regs[base].rva==unknown_rva) { retry=candidate; return {}; }
+    retry=candidate && (regs[index].maximum>=UINT8_MAX || (conditional && (partial ||
+        (end-start<=4096 && regs[index].maximum))));
     return SwitchBound{regs[base].rva,static_cast<std::uint32_t>(regs[index].maximum),partial};
 }
+
+std::optional<SwitchBound> walk(const Image &image,std::uint32_t start,std::uint32_t end,
+                                const Tables *known,const Query &query) {
+    // The common walk still sees each destination once in address order.
+    // Use the ordered rows only for bounded, path-sensitive retries.
+    std::vector<std::uint32_t> unique;
+    auto fast=query;
+    if (query.targets.size()>1) {
+        unique.assign(query.targets.begin(),query.targets.end());
+        std::sort(unique.begin(),unique.end());
+        unique.erase(std::unique(unique.begin(),unique.end()),unique.end());
+        fast.targets=unique;
+        fast.ordered=false;
+    }
+    bool retry=false;
+    auto result=walk_once<State>(image,start,end,known,fast,retry);
+    if (retry) {
+        const auto extra=walk_once<ExtendedState>(image,start,end,known,query.targets.size()<=256 ? query : fast,retry);
+        if (extra && (!result || (extra->base==result->base && (!extra->partial || result->partial) &&
+            (extra->maximum<result->maximum || (extra->maximum==result->maximum && result->partial)))))
+            return extra;
+    }
+    return result;
 }
+
+bool closed_tables(const Image &image,const Tables &tables,std::uint32_t first,std::uint32_t last) {
+    std::uint32_t jump=0;
+    for (const auto &[ip,table]:tables) {
+        if (!table.possible()) continue;
+        if (!table.loop) return false;
+        jump=ip;
+    }
+    if (!jump) return false;
+    const auto fn=image.function_range(jump);
+    return fn && first==fn->first && last<fn->second &&
+        walk(image,first,fn->second,&tables,{Goal::Closure,first,jump,0,0,{}});
+}
+} // namespace
+
+std::optional<std::uint32_t> switch_base(const Image &image,std::uint32_t start,std::uint32_t end,
+                                        std::uint32_t load,unsigned base,const Tables *known) {
+    if (const auto probe=walk(image,start,end,known,{Goal::Base,load,load,0,base,{}}))
+        return probe->base;
+    return {};
+}
+
+std::optional<SwitchBound> switch_bound(const Image &image,std::uint32_t start,std::uint32_t end,
+    std::uint32_t load,std::uint32_t jump,unsigned index,unsigned base,std::span<const std::uint32_t> targets,
+    const Tables *known,bool probe) {
+    return walk(image,start,end,known,{probe ? Goal::Probe : Goal::Bound,load,jump,index,base,targets});
+}
+
+void switch_coverage(const Image &image,Tables &tables,std::string &partial,
+                     std::uint32_t first,std::uint32_t last) {
+    if ((partial.empty() || partial=="interrupt transfer") && closed_tables(image,tables,first,last)) {
+        for (auto &[ip,table]:tables) {
+            table.alternate_entry=0;
+            table.partial_paths=false;
+        }
+        return;
+    }
+    bool unknown=false;
+    for (const auto &[ip,table]:tables) {
+        if (table.alternate_entry) {
+            if (!partial.empty()) partial+=", ";
+            partial+="unresolved indirect jump on alternate entry +0x"+hex_rva(table.alternate_entry)+
+                     " (jump +0x"+hex_rva(ip)+", "+std::to_string(table.distinct_targets)+" known targets)";
+            return;
+        }
+        unknown|=table.partial_paths;
+    }
+    if (unknown) {
+        if (!partial.empty()) partial+=", ";
+        partial+="table bounds proven on known paths only";
+    }
+}
+} // namespace dfa::native

@@ -133,7 +133,10 @@ struct Graph {
                 table.tail=i;
                 jump.each_transfer([&](auto ip,unsigned) {
                     const auto found=labels.find(ip);
-                    table.targets.push_back(found==labels.end() ? none : found->second);
+                    // read_switch validated cold destinations in other
+                    // runtime ranges. The printed table keeps those exits.
+                    if (found!=labels.end()) table.targets.push_back(found->second);
+                    else if (code.ops.contains(ip)) table.targets.push_back(none);
                 });
                 if (jump.otherwise) {
                     const auto found=labels.find(*jump.otherwise);
@@ -148,6 +151,23 @@ struct Graph {
             }
             if (!r.op) return false;
             const auto &op=*r.op;
+            if (op.ins.meta.category==ZYDIS_CATEGORY_UNCOND_BR && !op.direct) {
+                // A resolved register jump has the same graph shape as a
+                // table. Keep the actual instruction and every local entry.
+                if (auto edges=code.jumps.find(r.rva);edges!=code.jumps.end()) {
+                    if (r.compact_count!=1 || r.has_action()) return false;
+                    auto &table=tables.emplace_back();
+                    table.tail=i;
+                    for (auto target:edges->second) {
+                        const auto found=labels.find(target);
+                        if (found==labels.end()) return false;
+                        table.targets.push_back(found->second);
+                    }
+                }
+                s.kind=StepKind::Stop;
+                s.yes=none;
+                continue;
+            }
             if (r.conditional()) {
                 if (r.has_action() || r.compact_exit() || op.inline_guard) continue;
                 s.kind=StepKind::Test;
@@ -1716,6 +1736,23 @@ struct Layout {
         }
     }
 
+    bool keeps_transfers() const {
+        if (g.code.transfers.empty()) return true;
+        // A cheaper layout must not delete, combine or duplicate an
+        // annotated indirect instruction. Check only the winning layout.
+        std::vector<std::uint32_t> retained;
+        retained.reserve(g.code.transfers.size());
+        for (const auto &line:lines) {
+            if (line.item!=Item::Copy) continue;
+            const auto &r=g.row(line.pos);
+            if (r.op && g.code.transfers.contains(r.rva)) retained.push_back(r.rva);
+        }
+        if (retained.size()!=g.code.transfers.size()) return false;
+        std::sort(retained.begin(),retained.end());
+        return std::equal(retained.begin(),retained.end(),g.code.transfers.begin(),
+                          [](auto ip,const auto &note){return ip==note.first;});
+    }
+
     void commit(std::size_t keep) const {
         auto &body=g.body;
         // The structured layout has already beaten a branch-heavy view.
@@ -1957,8 +1994,7 @@ void schedule(const Image &image,const FunctionCode &code,FunctionBody &body,boo
               std::span<const FunctionBody::Cleanup> exits={}) {
     const auto size=body.compact_rows.empty() ? body.rows.size() : body.compact_rows.size();
     const bool candidate=!go && code.has_targets && !image.project && !code.fragment && !code.windowed &&
-        !code.overlap && code.partial.empty() && code.jumps.empty() &&
-        code.transfers.empty() && size>=8 && size<=16384;
+        !code.overlap && code.local_branches_known() && size>=8 && size<=16384;
     auto local=[&]() {
         compact_alternatives(image,code,body);
         compact_loops(image,code,body);
@@ -2014,7 +2050,7 @@ void schedule(const Image &image,const FunctionCode &code,FunctionBody &body,boo
     std::optional<Layout> best;
     main.try_graph(graph,root,old,exits,best,accept,&alternate);
     if (alternate && (!best || best->cost.jumps)) extra.try_graph(*alternate,root,old,exits,best,accept);
-    if (!best) return fallback();
+    if (!best || !best->keeps_transfers()) return fallback();
     best->commit(keep);
     if (result) *result=best->cost;
 }

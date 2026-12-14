@@ -37,6 +37,15 @@ std::string_view libstdcpp_throw_abi(std::string_view name) {
 namespace {
 constexpr unsigned wrapper_extent=512;
 
+// A tail match selects candidates only. No trap is accepted without a
+// separate walk starting at the runtime entry and decoding every edge.
+unsigned trap_tail(std::span<const std::uint8_t> code) {
+    auto n=static_cast<unsigned>(code.size());
+    while (n && code.size()-n<8 && (code[n-1]==0xcc || code[n-1]==0x90)) --n;
+    if (n>=2 && code[n-2]==0x0f && code[n-1]==0x0b) return n;
+    return n>=5 && n<code.size() && code[n-5]==0xe8 && code[n]==0xcc ? n : 0;
+}
+
 struct ControlStep {
     unsigned length=0;
     xref::Kind kind=xref::Linear;
@@ -125,7 +134,9 @@ NoReturnCalls::NoReturnCalls(const Image &input,bool whole_image) : image(input)
                 if ((s.characteristics&0x20000000u) && s.rva>start && s.rva-start<code.size())
                     code=code.first(s.rva-start);
         }
-        if (end-base>code.size() || !candidate_tail(start,code.subspan(start-base,end-start))) continue;
+        if (end-base>code.size()) continue;
+        const auto body=code.subspan(start-base,end-start);
+        if (!candidate_tail(start,body) && !trap_tail(body)) continue;
         auto &page=pages[start>>16];
         if (!page) page=std::make_unique<Page>();
         page->possible_branching.set((start&65535)>>4);
@@ -421,13 +432,110 @@ bool NoReturnCalls::wrapper(std::uint32_t entry, unsigned depth) const {
     return false;
 }
 
-bool NoReturnCalls::prove(std::uint32_t target) const {
-    if (!slots->empty() && thunk(target)!=Stop::None) return true;
-    if (slots->exits.empty()) {
-        const auto bytes=code_at(target);
-        if (!has_fastfail_bytes(bytes.first(std::min<std::size_t>(bytes.size(),wrapper_extent)))) return false;
+namespace {
+// A byte pattern only selects a candidate. The decoded walk below must
+// reach UD2 on every path, including the instruction after each INT3.
+bool trap_candidate(std::span<const std::uint8_t> code) {
+    const auto *p=code.data();
+    for (unsigned opcode:{0x0bu,0xe8u}) {
+        unsigned off=opcode==0x0b ? 1 : 0;
+        const auto end=opcode==0x0b ? code.size() : code.size()>5 ? code.size()-5 : 0;
+        while (off<end) {
+            const auto *q=static_cast<const std::uint8_t *>(std::memchr(p+off,opcode,end-off));
+            if (!q) break;
+            if (opcode==0x0b ? q[-1]==0x0f : q[5]==0xcc) return true;
+            off=static_cast<unsigned>(q-p)+1;
+        }
     }
-    return wrapper(target,3);
+    return false;
+}
+
+bool trap_chain(const Image &image,std::uint32_t entry) {
+    std::array<std::uint32_t,3> chain;
+    for (unsigned level=0;level<chain.size();++level) {
+        chain[level]=entry;
+        const auto row=image.runtime_piece(entry);
+        if (!row || row->entry!=entry || row->begin!=entry || row->entry_end!=row->end ||
+            row->handler_data || row->end-entry>wrapper_extent) return false;
+        const auto size=row->end-entry;
+        const auto bytes=image.at(entry,true);
+        if (bytes.size()<size) return false;
+        const auto code=bytes.first(size);
+        const auto n=trap_tail(code);
+        if (!n) return false;
+        const bool child=n>=5 && n<size && code[n-5]==0xe8 && code[n]==0xcc;
+        const auto frame=image.fixed_stack_allocation(row->end-1);
+        if (!frame || frame->begin!=entry || frame->end!=row->end ||
+            !image.contiguous_code(entry,size)) return false;
+
+        std::bitset<wrapper_extent> starts,occupied;
+        std::array<unsigned,96> pending;
+        unsigned top=1,fuel=96;
+        pending[0]=0;
+        std::optional<std::uint32_t> next;
+        while (top) {
+            auto off=pending[--top];
+            for (;;) {
+                if (off>=size) return false;
+                if (starts[off]) break;
+                if (!fuel--) return false;
+                ZydisDecodedInstruction ins;
+                if (!intel_decoder().read(code.subspan(off),ins,nullptr)) return false;
+                const auto after=off+ins.length;
+                starts.set(off);
+                for (auto k=off;k<after;++k) {
+                    if (occupied[k]) return false;
+                    occupied.set(k);
+                }
+                if (ins.mnemonic==ZYDIS_MNEMONIC_UD2) break;
+                const auto cat=ins.meta.category;
+                if (cat==ZYDIS_CATEGORY_RET || cat==ZYDIS_CATEGORY_SYSRET || cat==ZYDIS_CATEGORY_SYSTEM ||
+                    cat==ZYDIS_CATEGORY_SYSCALL || cat==ZYDIS_CATEGORY_UINTR || cat==ZYDIS_CATEGORY_VTX ||
+                    (cat==ZYDIS_CATEGORY_INTERRUPT && ins.mnemonic!=ZYDIS_MNEMONIC_INT3) ||
+                    undefined_opcode(ins.mnemonic) || ins.mnemonic==ZYDIS_MNEMONIC_HLT ||
+                    ins.meta.branch_type==ZYDIS_BRANCH_TYPE_FAR) return false;
+                if (cat==ZYDIS_CATEGORY_COND_BR || cat==ZYDIS_CATEGORY_UNCOND_BR) {
+                    if (!ins.raw.imm[0].is_relative) return false;
+                    const auto dest=std::int64_t(after)+ins.raw.imm[0].value.s;
+                    if (dest<after || dest>=size) return false;
+                    if (cat==ZYDIS_CATEGORY_UNCOND_BR) { off=static_cast<unsigned>(dest); continue; }
+                    if (top==pending.size()) return false;
+                    pending[top++]=static_cast<unsigned>(dest);
+                }
+                // Ordinary calls, including opaque callbacks, can return.
+                // Only a final direct CALL can delegate the remaining proof.
+                if (cat==ZYDIS_CATEGORY_CALL && ins.raw.imm[0].is_relative) {
+                    const auto dest=std::int64_t(entry)+after+ins.raw.imm[0].value.s;
+                    if (dest<0 || dest>=image.pe.image_size || (dest>=entry && dest<row->end) ||
+                        image.at(static_cast<std::uint32_t>(dest),true).empty()) return false;
+                    if (child && after==n && ins.length==5) {
+                        next=static_cast<std::uint32_t>(dest);
+                        if (std::find(chain.begin(),chain.begin()+level+1,*next)!=chain.begin()+level+1) return false;
+                        break;
+                    }
+                }
+                off=after;
+            }
+        }
+        if (!next) return true;
+        entry=*next;
+    }
+    return false;
+}
+} // namespace
+
+bool NoReturnCalls::prove(std::uint32_t target) const {
+    if (target>=image.pe.image_size) return false;
+    if (!slots->empty() && thunk(target)!=Stop::None) return true;
+    const auto bytes=code_at(target);
+    const auto code=bytes.first(std::min<std::size_t>(bytes.size(),wrapper_extent));
+    if ((!slots->exits.empty() || has_fastfail_bytes(code)) && wrapper(target,3)) return true;
+    if (!windows_user_subsystem(image.pe.subsystem)) return false;
+    if (!slots->exits.empty() && !pages.empty() && !(target&15)) {
+        const auto &page=pages[target>>16];
+        if (!page || !page->possible_branching[(target&65535)>>4]) return false;
+    } else if (!trap_candidate(code)) return false;
+    return trap_chain(image,target);
 }
 
 bool NoReturnCalls::cached(std::uint8_t &states, unsigned shift, std::uint32_t target) const {

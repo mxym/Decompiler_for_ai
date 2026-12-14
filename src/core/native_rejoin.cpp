@@ -12,6 +12,18 @@ using Form=RegionForm;
 using Index=std::size_t;
 constexpr Index none=SIZE_MAX;
 
+// Transfer annotations are attached to the source RVA. A call already
+// folded into a guard has no independent row, so keep that guard intact.
+bool annotated(const FunctionCode &code,const Row &r) {
+    if (code.transfers.empty()) return false;
+    if (code.transfers.contains(r.rva)) return true;
+    if (!r.op || !r.op->inline_guard) return false;
+    // guarded_span proved exactly one action before the join.
+    if (!r.op->direct) return true;
+    const auto join=code.ops.find(*r.op->direct);
+    return join==code.ops.end() || join==code.ops.begin() || code.transfers.contains(std::prev(join)->first);
+}
+
 // A display block starts at an exposed label and continues through any
 // existing balanced statements. A nested label pins its block in place.
 // A removed jump consumes its physical edges, including short-circuit
@@ -141,6 +153,7 @@ class Joins {
                     continue;
                 }
             }
+            if (annotated(code,r)) blocks[block].pinned=true;
             blocks[block].lines.push_back(resolve(id,depth,r));
             if (pivot || opens(r)) ++depth;
         }
@@ -311,7 +324,8 @@ class Joins {
     // its single action. Keep the complete row, including its target.
     bool invert(Index id,Edge out) {
         auto &b=blocks[id];
-        if (b.next==none || b.lines.size()<2 || b.lines.back().id>=UINT32_MAX) return false;
+        if (b.next==none || b.lines.size()<2 || b.lines.back().id>=UINT32_MAX ||
+            annotated(code,at(b.lines.back()))) return false;
         if (!out.jump && (!stops(b) || at(b.lines.back()).op->non_branch_entry ||
             blocks[b.next].lines.size()!=1 || !stops(blocks[b.next]))) return false;
         auto &test=b.lines[b.lines.size()-2];
@@ -1270,8 +1284,9 @@ struct Guards {
         order[i]=body.rows.size()+body.alternatives.size();
         return body.alternatives.emplace_back(std::move(r));
     }
-    static bool pinned(const Row &r) {
-        return r.compact_label || (r.op && r.op->non_branch_entry) ||
+    bool pinned(const Row &r) const {
+        return r.kind==Kind::SwitchPage || annotated(code,r) || code.jumps.contains(r.rva) ||
+               r.compact_label || (r.op && r.op->non_branch_entry) ||
                (r.kind==Kind::Text && r.text.starts_with('L'));
     }
     static bool guard(const Row &r) {
@@ -1412,13 +1427,14 @@ struct Guards {
 };
 
 bool eligible(const Image &image,const FunctionCode &code) {
-    return code.has_targets && !code.overlap && !code.fragment && !code.windowed && code.partial.empty() &&
-           code.jumps.empty() && code.switches.empty() && code.transfers.empty() && !image.project;
+    return code.has_targets && !code.overlap && !code.fragment && !code.windowed && code.partial.empty() && !image.project;
 }
 } // namespace
 
 void compact_joins(const Image &image,const FunctionCode &code,FunctionBody &body) {
-    if (!eligible(image,code)) return;
+    // The join planner recounts direct edges and cannot reconstruct
+    // the extra entries of an indirect jump. Guard folding is local.
+    if (!eligible(image,code) || !code.jumps.empty() || !code.switches.empty()) return;
     const auto size=body.compact_rows.empty() ? body.rows.size() : body.compact_rows.size();
     if (size<4) return;
     const auto at=[&](Index i) -> const Row & {

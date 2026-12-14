@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <span>
 #include <memory>
+#include <optional>
 #include <new>
 extern "C" {
 #include "dfa_visible.h"
@@ -58,6 +59,9 @@ inline bool bit_string_index(const ZydisDecodedInstruction &ins,const ZydisDecod
 // ABI fallback requires a separately established function boundary.
 bool direct_call_preserves(const Image &image,std::uint32_t ip,const ZydisDecodedInstruction &call,ZydisRegister reg,
                            bool allow_abi=false);
+// A leaf that defines RAX once without changing any input registers.
+std::optional<std::uint32_t> direct_pointer_getter(const Image &image,std::uint32_t ip,const ZydisDecodedInstruction &call,
+                                                   ZydisDecodedInstruction &definition,ZydisDecodedOperand &value);
 struct AccumulatorExtension {
     ZydisRegister source = ZYDIS_REGISTER_NONE, destination = ZYDIS_REGISTER_NONE;
     bool high = false;
@@ -151,6 +155,7 @@ std::string import_target(const Image &image, std::uint32_t ip, const ZydisDecod
                           const ZydisDecodedOperand &operand,bool compact=false,bool repeated=false);
 std::string import_thunk_name(const Image &image,std::uint32_t ip,bool compact=false,bool repeated=false);
 // Ordinary PE import slots exclude delayed helper stubs and CFG dispatch.
+bool ordinary_import_slot(const Image &image,std::uint32_t slot);
 bool ordinary_import_transfer(const Image &image,std::uint32_t ip,const ZydisDecodedInstruction &ins,
                               const ZydisDecodedOperand &operand);
 bool ordinary_import_thunk(const Image &image,std::uint32_t target);
@@ -174,6 +179,16 @@ struct IntelDecoder {
         };
         static thread_local const std::unique_ptr<Cache> cache(new (std::nothrow) Cache);
         return ZYAN_SUCCESS(ZydisDecoderDecodeVisible(&decoder, cache.get(), bytes.data(), bytes.size(), &ins, visible));
+    }
+    // These consumers use cpu_flags directly, never the flags/IP operands.
+    // Keep the full decoder for every implicit register or memory effect.
+    bool read_data(std::span<const std::uint8_t> bytes,ZydisDecodedInstruction &ins,
+                   ZydisDecodedOperand (&ops)[ZYDIS_MAX_OPERAND_COUNT]) const {
+        if (!read(bytes,ins,ops)) return false;
+        if (!visible_data(ins))
+            return ZYAN_SUCCESS(ZydisDecoderDecodeFull(&decoder,bytes.data(),bytes.size(),&ins,ops));
+        ins.operand_count=ins.operand_count_visible;
+        return true;
     }
 };
 inline const IntelDecoder &intel_decoder() {

@@ -6,8 +6,8 @@
 #include <span>
 
 namespace dfa::native::xref {
-// The first seven values are part of the on-disk index format.
-enum Kind : std::uint8_t { Call, Jump, Conditional, Address, Memory, IndirectCall, IndirectJump, Linear, Return, Trap };
+// The first eight values are part of the on-disk index format.
+enum Kind : std::uint8_t { Call, Jump, Conditional, Address, Memory, IndirectCall, IndirectJump, ImportUse, Linear, Return, Trap };
 struct Step {
     std::uint8_t length = 0;
     Kind kind = Linear;

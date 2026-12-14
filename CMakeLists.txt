@@ -54,6 +54,9 @@ add_library(dfa_core STATIC
     src/core/native_data.cpp
     src/core/native_function.cpp
     src/core/native_function_transfers.cpp
+    src/core/native_callback_writes.cpp
+    src/core/native_dispatch_targets.cpp
+    src/core/native_factory.cpp
     src/core/native_regions.cpp
     src/core/native_cold.cpp
     src/core/native_rejoin.cpp
@@ -77,6 +80,7 @@ add_library(dfa_core STATIC
     src/core/native_switch_bounds.cpp
     src/core/native_xmm.cpp
     src/core/native_xref_index.cpp
+    src/core/native_pointer_returns.cpp
     src/core/native_xref_flow.cpp
     src/core/native_xref_replay.cpp
     src/core/native_xref_sources.cpp
@@ -166,7 +170,7 @@ if(BUILD_TESTING AND CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
                       native_project native_debug native_fields native_pdb native_coff native_go native_callsite native_stride
                       native_alternatives native_paths native_rejoin native_dispatch native_predicates
                       native_frame native_spills native_returns native_exit native_notes
-                      native_slots native_stack_inputs native_outline)
+                      native_slots native_stack_inputs native_outline native_switch_forms native_switch_closure native_seh native_transfer_paths native_dispatch_targets)
             add_test(NAME ${suite} COMMAND "${Python3_EXECUTABLE}" -B -X utf8
                      "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_${suite}.py" $<TARGET_FILE:dfa>)
         endforeach()

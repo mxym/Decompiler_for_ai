@@ -2,6 +2,7 @@
 #include "native_cache.hpp"
 #include "native_decode.hpp"
 #include "native_decompile.hpp"
+#include "native_dispatch_targets.hpp"
 #include "native_exception.hpp"
 #include "native_function.hpp"
 #include "native_flow.hpp"
@@ -337,14 +338,15 @@ NativeAnswer reference_query(const native::Image &image, native::ReferenceIndex 
     auto result = index.find(image, cache, *rva, limit, skip, detail);
     if (!result.limited && result.error.empty() && !address.starts_with("off:"))
         index.slot_uses(image,cache,*rva,limit,skip,result);
-    if (std::any_of(result.lines.begin(),result.lines.end(),[](const auto &l){ return l.text == "memory"; }) &&
+    if (std::any_of(result.lines.begin(),result.lines.end(),[](const auto &l){ return l.text == "memory" || l.text == "via-iat"; }) &&
         (describe_memory || !image.import_slot_name(*rva).empty())) {
         ZydisDecodedInstruction ins;
         ZydisDecodedOperand operands[ZYDIS_MAX_OPERAND_COUNT_VISIBLE];
         for (auto &line : result.lines) {
-            if (line.text != "memory" || !native::intel_decoder().read(image.at(line.rva,true),ins,operands) ||
+            const bool via=line.text=="via-iat";
+            if ((!via && line.text!="memory") || !native::intel_decoder().read(image.at(line.rva,true),ins,operands) ||
                 !ins.operand_count_visible) continue;
-            auto name = native::import_target(image,line.rva,ins,operands[0]);
+            auto name = via ? image.import_slot_name(*rva) : native::import_target(image,line.rva,ins,operands[0]);
             if (!name.empty()) line.text = (ins.mnemonic == ZYDIS_MNEMONIC_CALL ? "call " : "jmp ") + name;
             else if (describe_memory) {
                 auto action=memory_access(image,line.rva,*rva,ins,operands);
@@ -352,6 +354,65 @@ NativeAnswer reference_query(const native::Image &image, native::ReferenceIndex 
             }
         }
     }
+    return result;
+}
+
+using ExceptionPath=native::ExceptionPaths::Path;
+bool trusted_entries(const native::ExceptionPaths &paths) {
+    return paths.gnu_roots || paths.seh_roots || paths.msvc_roots;
+}
+bool protects(const ExceptionPath &p,std::uint32_t at) {
+    if (p.begin<=at && at<p.end) return true;
+    return std::any_of(p.ranges.begin(),p.ranges.end(),[&](auto r){return r.first<=at && at<r.second;});
+}
+bool resumes_at(const ExceptionPath &p,std::uint32_t at) {
+    return at && std::find(p.continuations.begin(),p.continuations.end(),at)!=p.continuations.end();
+}
+// Only narrow the list where the metadata actually maps PCs. A cleanup
+// action without its own PC map remains available through the owner.
+NativeAnswer handler_page(const native::ExceptionPaths &paths,std::uint32_t at,std::uint32_t entry,
+                          unsigned limit,unsigned skip) {
+    if (at==entry || std::none_of(paths.paths.begin(),paths.paths.end(),[](const auto &p){
+        return p.end || !p.ranges.empty();
+    })) return paths.page(limit,skip);
+    NativeAnswer answer;
+    answer.scope=paths.format+"; protected ranges at +0x"+native::hex_rva(at);
+    bool unmapped=false;
+    for (const auto &p:paths.paths) {
+        if (!p.end && p.ranges.empty()) unmapped=true;
+        if (!protects(p,at)) continue;
+        if (skip) {--skip;continue;}
+        if (answer.lines.size()==limit) {answer.limited=true;break;}
+        answer.lines.push_back({p.entry,p.kind+(p.detail.empty() ? "" : " "+p.detail)});
+    }
+    if (unmapped) answer.scope+="; actions without PC ranges omitted";
+    return answer;
+}
+std::string exception_label(const native::ExceptionPaths &paths,std::uint32_t at,std::uint32_t entry) {
+    const auto &items=paths.paths;
+    if (items.empty()) return {};
+    const auto specific=at!=entry && std::any_of(items.begin(),items.end(),[&](const auto &p){
+        return p.entry==at || resumes_at(p,at);
+    });
+    const auto scoped=!specific && at!=entry && std::any_of(items.begin(),items.end(),[&](const auto &p){
+        return protects(p,at);
+    });
+    std::string result=specific ? "exception entry" : "normal flow; EH";
+    unsigned matches=0;
+    for (const auto &p:items) {
+        const bool resume=specific && resumes_at(p,at);
+        if ((specific && p.entry!=at && !resume) || (scoped && !protects(p,at))) continue;
+        if (++matches>2) continue;
+        result+=matches==1 ? " " : ", ";
+        if (resume) result+="resume after ";
+        result+=p.kind+" +0x"+native::hex_rva(p.entry);
+        if (p.filter) result+=" via +0x"+native::hex_rva(p.filter);
+        if (p.end) result+=" for [+0x"+native::hex_rva(p.begin)+",+0x"+native::hex_rva(p.end)+")";
+        else if (!p.ranges.empty()) result+=" ("+std::to_string(p.ranges.size())+" ranges)";
+    }
+    if (matches>2) result+=" and "+std::to_string(matches-2)+" more";
+    if (!trusted_entries(paths)) result+=" (layout only)";
+    else if (paths.format.find("unverified")!=std::string::npos) result+=" (personality unverified)";
     return result;
 }
 
@@ -386,6 +447,40 @@ struct FunctionLocations {
     }
     static bool known(native::InstructionPosition position) {
         return position==native::InstructionPosition::Start || position==native::InstructionPosition::Fallthrough;
+    }
+    // An exception transfer starts a different data-flow context. Never
+    // merge its incoming registers or flags into the ordinary function.
+    std::optional<std::uint32_t> exception_root(const native::Image::RuntimePiece &owner,
+            const native::ExceptionPaths &paths,std::uint32_t at) const {
+        if (at==owner.entry || !trusted_entries(paths)) return {};
+        std::vector<std::uint32_t> roots;
+        for (const auto &p:paths.paths) {
+            if (p.entry==at || resumes_at(p,at)) return at;
+            auto add=[&](auto dest) {
+                if (dest>=owner.begin && dest<at && dest!=owner.entry) roots.push_back(dest);
+            };
+            add(p.entry);
+            for (auto dest:p.continuations) add(dest);
+        }
+        if (roots.empty()) return {};
+        // A saved fragment establishes instruction boundaries, not reachability
+        // from the normal entry. Consult the graph of each root independently.
+        if (!session) session.emplace(image,gpu);
+        if (session->position({owner.entry,owner.entry_end},at)!=native::InstructionPosition::Unreached) return {};
+        std::sort(roots.begin(),roots.end());
+        roots.erase(std::unique(roots.begin(),roots.end()),roots.end());
+        // Exact entry lookup above has no such limit. Bound speculative
+        // walks when a function has a large number of cleanup funclets.
+        unsigned probes=0;
+        std::optional<std::uint32_t> found;
+        for (auto root:roots) {
+            if (++probes>8) return {};
+            const auto pos=session->position({root,owner.end},at);
+            if (pos==native::InstructionPosition::Unreached) continue;
+            if (found || !known(pos)) return {};
+            found=root;
+        }
+        return found;
     }
     static void qualify(NativeAnswer &answer,bool verified) {
         if (verified || !answer.error.empty()) return;
@@ -445,7 +540,8 @@ struct FunctionLocations {
 NativeAnswer query_image(const native::Image &image, const std::filesystem::path &path,
                          const NativeRequest &request,std::uint32_t limit,std::list<native::RecentFunction> *recent,
                          std::optional<native::FlowSession> &flow, GpuMode gpu,
-                         std::uint32_t &handler,native::ExceptionCache &exceptions,const native::ReferenceIndex &index) {
+                         std::uint32_t &handler,native::ExceptionCache &exceptions,const native::ReferenceIndex &index,
+                         const native::CallerLookup &lookup) {
     NativeAnswer answer;
     const auto mode=request.mode;
     const auto location=request.location,from=request.from;
@@ -468,30 +564,46 @@ NativeAnswer query_image(const native::Image &image, const std::filesystem::path
     const bool search_asm=mode==NativeMode::Assembly && (address.starts_with("str:") || address.starts_with("wstr:"));
     auto rva=search_asm ? image.resolve("off:"+std::string(address.substr(address.find(':')+1))) : image.resolve(address);
     std::optional<std::uint32_t> case_index;
+    bool list_mappings=false,select_mapping=false;
+    std::optional<std::uint64_t> caller_value;
     const bool body=mode==NativeMode::Explain || mode==NativeMode::Decompile;
     if (!rva && body && address.ends_with(']')) {
         const auto open=address.rfind('[');
         if (open==address.npos || open+1>=address.size()-1)
             return selection_error("expected SWITCH[decimal case index]");
         const auto number=address.substr(open+1,address.size()-open-2);
-        std::uint32_t value=0;
+        std::uint64_t value=0;
         const auto end=number.data()+number.size();
-        const auto parsed=std::from_chars(number.data(),end,value);
-        if (parsed.ec!=std::errc{} || parsed.ptr!=end) return selection_error("expected SWITCH[decimal case index]");
+        list_mappings=number=="*";
+        select_mapping=number.starts_with("0x");
+        if (!list_mappings) {
+            const auto parsed=std::from_chars(number.data()+(select_mapping ? 2 : 0),end,value,select_mapping ? 16 : 10);
+            if (parsed.ec!=std::errc{} || parsed.ptr!=end || (!select_mapping && value>UINT32_MAX))
+                return selection_error(select_mapping ? "expected transfer[0xVALUE]" : "expected SWITCH[decimal case index]");
+            if (select_mapping) caller_value=value;
+        }
         if (!from.empty()) return selection_error("case selection already specifies a fragment");
-        case_index=value;
+        if (value<=UINT32_MAX) case_index=static_cast<std::uint32_t>(value);
         rva=image.resolve(address.substr(0,open));
     }
     if (!rva) return selection_error("invalid or unmapped address (entry, hex RVA, va:HEX or off:HEX)");
     FunctionLocations locations{image,flow,gpu,recent,&index,request.reader_entries,request.selected_reader};
     if (mode==NativeMode::Handlers) {
         if (image.at(*rva,true).empty()) return selection_error("address has no executable file bytes");
-        if (auto fn=image.runtime_piece(*rva)) return exceptions.get(image,*fn).page(limit,skip);
+        if (auto fn=image.runtime_piece(*rva)) return handler_page(exceptions.get(image,*fn),*rva,fn->entry,limit,skip);
         answer.scope="no PE unwind entry";
         return answer;
     }
     if (mode == NativeMode::Branch || mode == NativeMode::Origin) {
-        const auto containing = image.function_home(*rva,&handler);
+        auto containing = image.function_home(*rva,&handler);
+        bool abnormal=false;
+        if (handler && from.empty()) {
+            const auto owner=*image.runtime_piece(*rva);
+            if (auto ip=locations.exception_root(owner,exceptions.get(image,owner),*rva)) {
+                containing=std::pair{*ip,owner.end};
+                abnormal=true;
+            }
+        }
         const auto reader=containing ? std::nullopt : index.reader_entry(*rva,request.reader_entries,request.selected_reader);
         const auto named=containing || reader ? reader : image.preceding_export(*rva);
         const auto root=containing ? std::optional{containing->first} : named ? named : locations.nearby_image_entry(*rva);
@@ -513,7 +625,7 @@ NativeAnswer query_image(const native::Image &image, const std::filesystem::path
             if (*at>*rva && (!source || source!=containing)) return selection_error("invalid --from code address");
             start = *at;
         }
-        const bool entry = (containing && containing->first == start) || named==start;
+        const bool entry = !abnormal && ((containing && containing->first == start) || named==start);
         const auto region = from.empty() ? containing : image.function_range(start);
         const auto range = native::FlowRange{start,region ? std::optional{region->second} : std::nullopt};
         if (!from.empty() || root) {
@@ -565,23 +677,190 @@ NativeAnswer query_image(const native::Image &image, const std::filesystem::path
         const auto owner=image.runtime_piece(*rva);
         const auto selected=locations.select(*rva,owner);
         if (!selected) return selection_error("address inside a decoded instruction");
+        if (list_mappings || select_mapping) {
+            if (!flow) flow.emplace(image,gpu);
+            const auto map=flow->dispatch_mappings(*selected,*rva);
+            const auto entries=map.rows;
+            if (entries.empty()) {
+                if (list_mappings) {
+                    if (auto page=flow->table_cases(*selected,*rva,limit,skip)) return std::move(*page);
+                }
+                const auto cases=flow->call_cases(*selected,*rva,caller_value);
+                if (cases.rows.empty()) {
+                    const auto rows=native::callback_bindings(image,*flow,*selected,*rva,lookup);
+                    if (rows.empty()) return selection_error("no conditional mappings at this transfer");
+                    auto describe=[&](const native::CallbackBinding &row,bool selected_target=false) {
+                        if (row.table) {
+                            auto items=std::to_string(row.item);
+                            if (selected_target) {
+                                for (const auto &other:rows)
+                                    if (other.caller==row.caller && other.target==row.target && other.table==row.table &&
+                                        other.factory==row.factory && other.record_arg==row.record_arg && other.item>row.item)
+                                        items+=","+std::to_string(other.item);
+                            }
+                            return "if record passed at +0x"+native::hex_rva(row.caller)+" via "+ZydisRegisterGetString(row.record_arg)+
+                                (items.find(',')==std::string::npos ? ", item " : ", any of items ")+items+
+                                " reached, factory +0x"+native::hex_rva(row.factory)+
+                                " vptr=+0x"+native::hex_rva(row.table)+" retained (Win64 ABI)";
+                        }
+                        if (row.record_arg!=ZYDIS_REGISTER_NONE)
+                            return "if entry.rcx uses the record passed at +0x"+native::hex_rva(row.caller)+
+                                   " via "+ZydisRegisterGetString(row.record_arg)+", fields retained (Win64 ABI)";
+                        return "call +0x"+native::hex_rva(row.caller)+(row.optional ? " if reached" : "");
+                    };
+                    if (list_mappings) {
+                        answer.scope="observed callback bindings at +0x"+native::hex_rva(*rva)+"; partial caller coverage";
+                        for (const auto &row:std::span(rows).subspan(std::min<std::size_t>(skip,rows.size()))) {
+                            if (answer.lines.size()==limit) {answer.limited=true;break;}
+                            answer.lines.push_back({row.target,describe(row)});
+                        }
+                        return answer;
+                    }
+                    const auto found=std::find_if(rows.begin(),rows.end(),[&](const auto &row){
+                        return row.target==caller_value;
+                    });
+                    if (found==rows.end()) return selection_error("no matching callback target at this transfer");
+                    const auto target=native::hex_rva(found->target);
+                    auto child=request;
+                    child.location=target;
+                    child.reader_entries={};
+                    child.selected_reader=0;
+                    auto result=query_image(image,path,child,limit,recent,flow,gpu,handler,exceptions,index,lookup);
+                    if (result.error.empty()) result.scope+="; callback at +0x"+native::hex_rva(*rva)+"; "+describe(*found,true);
+                    return result;
+                }
+                const auto jump=native::hex_rva(cases.jump);
+                if (cases.callback) {
+                    const auto context="call +0x"+native::hex_rva(*rva)+" via +0x"+jump+
+                        (cases.optional ? " if reached" : "");
+                    if (list_mappings) {
+                        answer.scope="callback targets for "+context;
+                        for (const auto &row:std::span(cases.rows).subspan(std::min<std::size_t>(skip,cases.rows.size()))) {
+                            if (answer.lines.size()==limit) {answer.limited=true;break;}
+                            answer.lines.push_back({row.target,"callback"});
+                        }
+                        return answer;
+                    }
+                    const auto target=native::hex_rva(cases.rows.front().target);
+                    auto child=request;
+                    child.location=target;
+                    child.reader_entries={};
+                    child.selected_reader=0;
+                    auto result=query_image(image,path,child,limit,recent,flow,gpu,handler,exceptions,index,lookup);
+                    if (result.error.empty()) result.scope+="; callback for "+context;
+                    return result;
+                }
+                if (list_mappings) {
+                    answer.scope="conditional inputs at +0x"+native::hex_rva(*rva)+" for jump +0x"+jump;
+                    if (cases.partial) answer.scope+="; partial input domain";
+                    const auto first=std::min<std::size_t>(skip,cases.rows.size());
+                    const auto last=first+std::min<std::size_t>(limit,cases.rows.size()-first);
+                    for (auto i=first;i<last;++i) {
+                        const auto &row=cases.rows[i];
+                        answer.lines.push_back({row.target,cases.selector+"=0x"+native::hex_rva(row.value)+
+                                               " ["+std::to_string(row.index)+"]"});
+                    }
+                    answer.limited=last<cases.rows.size();
+                    return answer;
+                }
+                const auto &choice=cases.rows.front();
+                const auto target=native::hex_rva(choice.target);
+                auto child=request;
+                child.location=jump;
+                child.from=target;
+                child.reader_entries={};
+                child.selected_reader=0;
+                auto result=query_image(image,path,child,limit,recent,flow,gpu,handler,exceptions,index,lookup);
+                if (result.error.empty())
+                    result.scope+="; if "+cases.selector+"=0x"+native::hex_rva(choice.value)+
+                                  " at call +0x"+native::hex_rva(*rva);
+                return result;
+            }
+            if (!case_index) return selection_error("mapping RVA outside image");
+            auto matching_arm=[&](std::uint32_t vptr) {
+                return map.storage && std::binary_search(map.storage->matches.begin(),map.storage->matches.end(),vptr);
+            };
+            auto append_binding=[&](std::string &label,std::uint32_t vptr) {
+                if (map.writers || map.descriptors) return;
+                const auto name=native::xref::vptr_name(image,vptr);
+                if (!name.empty()) label+=" "+name;
+                if (matching_arm(vptr)) label+=" ; match at +0x"+native::hex_rva(map.storage->guard);
+                if (!map.storage || map.storage->stores.empty()) return;
+                const auto &stores=map.storage->stores;
+                auto it=std::lower_bound(stores.begin(),stores.end(),std::pair{vptr,std::uint32_t{0}});
+                unsigned count=0;
+                while (it!=stores.end() && it->first==vptr) {
+                    if (count==3) {label+=", ...";break;}
+                    label+=count++ ? ", +0x" : " ; field set +0x";
+                    label+=native::hex_rva(it++->second);
+                }
+            };
+            if (list_mappings) {
+                answer.scope=map.writers ? "conditional targets by write RVA if retained, " :
+                             map.descriptors ? "conditional targets by descriptor RVA if slots unchanged, " :
+                             map.storage && !map.storage->matches.empty() ? "conditional paths by vptr RVA, " :
+                                             "conditional targets by vptr RVA, ";
+                answer.scope+=std::to_string(entries.size())+(entries.size()==1 ? " mapping" : " mappings");
+                if (map.abi) answer.scope+="; assumes ABI register preservation";
+                if (map.spill) answer.scope+="; if saved stack slot unchanged";
+                for (auto [vptr,dest]:entries.subspan(std::min<std::size_t>(skip,entries.size()))) {
+                    if (answer.lines.size()==limit) {answer.limited=true;break;}
+                    auto label=std::string(map.writers ? "write +0x" : map.descriptors ? "descriptor +0x" : "vptr +0x")+native::hex_rva(vptr);
+                    if (map.descriptors) {
+                        const auto name=image.data_operand(vptr);
+                        if (name.starts_with("&export:")) label+=" "+name.substr(8);
+                    }
+                    append_binding(label,vptr);
+                    answer.lines.push_back({dest,std::move(label)});
+                }
+                return answer;
+            }
+            const auto it=std::lower_bound(entries.begin(),entries.end(),*case_index,
+                                           [](auto row,auto key){return row.first<key;});
+            if (it==entries.end() || it->first!=*case_index)
+                return selection_error(map.writers ? "no matching write at this transfer" :
+                                       map.descriptors ? "no matching descriptor at this transfer" :
+                                                        "no matching vptr at this transfer");
+            // A match selects the inlined arm in this function. Only a
+            // genuine dispatched method has a separate owner and extent.
+            const auto target=native::hex_rva(it->second);
+            const auto site=native::hex_rva(*rva);
+            auto child=request;
+            if (matching_arm(*case_index)) {
+                child.location=site;
+                child.from=target;
+            } else child.location=target;
+            child.reader_entries={};
+            child.selected_reader=0;
+            auto result=query_image(image,path,child,limit,recent,flow,gpu,handler,exceptions,index,lookup);
+            if (result.error.empty()) {
+                if (map.writers) result.scope+="; if write +0x"+native::hex_rva(*case_index)+" retained";
+                else result.scope+=std::string(map.descriptors ? "; if descriptor=+0x" : "; if vptr=+0x")+native::hex_rva(*case_index);
+                append_binding(result.scope,*case_index);
+                if (map.descriptors) result.scope+=" and slots unchanged";
+                if (map.abi) result.scope+="; assumes ABI register preservation";
+                if (map.spill) result.scope+="; if saved stack slot unchanged";
+            }
+            return result;
+        }
         if (owner && mode!=NativeMode::Ghidra && owner->handler && !image.at(owner->handler,true).empty())
             handler=owner->handler;
-        if (mode==NativeMode::Calls || (mode==NativeMode::FunctionAssembly && selected->large_assembly())) {
-            if (!flow) flow.emplace(image,gpu);
-            return mode==NativeMode::Calls ? flow->calls(*selected,limit,skip) : flow->assembly(*selected,limit,skip);
-        }
         const auto entry=selected->start;
         auto start = entry;
         auto end=selected->end;
         bool verified=true;
-        bool alternate_case=false, external_default=false;
-        if (body && handler && !case_index) {
-            const auto &paths=exceptions.get(image,*owner).paths;
-            if (from.empty() && std::any_of(paths.begin(),paths.end(),[&](const auto &p){return p.entry==*rva;})) {
-                start=*rva;
+        bool alternate_case=false, external_default=false, separate_case=false, conditional=false, guarded_index=false, abi_index=false;
+        std::uint32_t conditional_base=0;
+        int abi_from=-1,replacement=-1;
+        if (handler && !case_index && from.empty() && *rva!=entry) {
+            if (auto ip=locations.exception_root(*owner,exceptions.get(image,*owner),*rva)) {
+                start=*ip;
                 end=owner->end;
             }
+        }
+        if (mode==NativeMode::Calls || (mode==NativeMode::FunctionAssembly && selected->large_assembly())) {
+            if (!flow) flow.emplace(image,gpu);
+            return mode==NativeMode::Calls ? flow->calls({start,end},limit,skip) : flow->assembly({start,end},limit,skip);
         }
         if (body && (case_index || !from.empty())) {
             std::optional<std::uint32_t> at;
@@ -591,6 +870,13 @@ NativeAnswer query_image(const native::Image &image, const std::filesystem::path
                 if (!dest) return selection_error("case index outside a recovered switch table");
                 at=dest->ip;
                 alternate_case=dest->alternate_entry;
+                separate_case=dest->separate;
+                conditional=dest->conditional;
+                guarded_index=dest->guarded_index;
+                abi_index=dest->abi_index;
+                abi_from=dest->abi_from;
+                replacement=dest->replacement;
+                conditional_base=dest->conditional_base;
             } else at=image.resolve(from);
             if (!at || image.at(*at,true).empty())
                 return selection_error("--from must point to executable bytes within the selected function range");
@@ -601,11 +887,17 @@ NativeAnswer query_image(const native::Image &image, const std::filesystem::path
                 if (!flow) flow.emplace(image,gpu);
                 external_default=flow->switch_default(*selected,*at);
             }
-            if (external_default) {
-                handler=piece->handler && !image.at(piece->handler,true).empty() ? piece->handler : 0;
+            if (external_default || separate_case) {
+                end.reset();
+                handler=piece && piece->handler && !image.at(piece->handler,true).empty() ? piece->handler : 0;
                 if (handler) exceptions.get(image,*piece);
             } else if (const auto error=locations.fragment_error(*selected,*at,piece,verified)) {
                 return selection_error(error);
+            }
+            if (!verified && piece && handler) {
+                const auto &paths=exceptions.get(image,*piece);
+                verified=trusted_entries(paths) && std::any_of(paths.paths.begin(),paths.paths.end(),
+                    [&](const auto &p){return p.entry==*at || resumes_at(p,*at);});
             }
             start = *at;
             if (piece) end = piece->end;
@@ -651,13 +943,21 @@ NativeAnswer query_image(const native::Image &image, const std::filesystem::path
             return mode==NativeMode::FunctionAssembly ? flow->assembly(range,limit,skip) : flow->body(range,mode,limit,skip,{request.overview,request.terse_blocks});
         }
         locations.qualify(result,verified);
+        if (conditional && result.error.empty())
+            result.scope+=replacement>=0 ? "; raw slot "+std::to_string(*case_index)+", input remapped to index "+std::to_string(replacement)+" on decoded path" :
+                          abi_from>=0 ? "; possible after index "+std::to_string(abi_from)+", assuming ABI register preservation" :
+                          abi_index ? "; index recovered assuming ABI register preservation, other paths unresolved" :
+                          guarded_index ? "; index within a guarded range, other paths unresolved" :
+                                         "; conditional table evaluation, selector range unproven";
+        if (conditional_base && result.error.empty()) result.scope+="; assumes table base +0x"+native::hex_rva(conditional_base);
+        if (separate_case && result.error.empty()) result.scope+="; switch case outside primary range";
         if (external_default && result.error.empty()) result.scope+="; switch default in separate runtime function";
         if (alternate_case && result.error.empty()) result.scope+="; table target on verified path, other dispatch paths unresolved";
         if (recent) {
             // A caller may select an unverified starting byte. Only fragments
             // rooted at an established boundary can certify later requests.
-            if (verified && !external_default && result.error.empty()) {
-                slot->verified_owner=*selected;
+            if (verified && !external_default && !separate_case && !conditional && result.error.empty()) {
+                slot->verified_owner=handler && start!=entry ? range : *selected;
                 if (!end && slot->code && !slot->code->overlap)
                     for (auto &line:result.lines) line.reader_entry=entry;
             }
@@ -710,6 +1010,27 @@ NativeAnswer visit_native_session(const std::filesystem::path &path, std::option
         // Stored members are views of the archive. An inflated member has its
         // own materialized file and a CRC-qualified archive cache key.
         const auto *cache_source = selected == path ? mapping : nullptr;
+        // Both entry points hold reference_mutex. Resolve the cache key
+        // only on an explicit request for references or caller bindings.
+        auto reference_cache=[&]() -> const std::filesystem::path & {
+            if (!cache) {
+                // Unwind extents and known runtime exits change both
+                // the roots and the set of reachable references.
+                std::string purpose=image.is_elf() && image.symbols->has_go_section ? "refs-v18-elf-go-switch" :
+                                    image.is_elf() ? "refs-v17-elf-switch" :
+                                    image.coff && image.coff->has_go_section ? "refs-v41-pe-go-branches" :
+                                    image.symbols ? "refs-v17-native-branches" : "refs-v41-branches";
+                if (member) purpose+=":zip:"+std::to_string(*member)+":"+std::to_string(crc);
+                std::error_code ec;
+                const auto size=cache_source ? cache_source->size() : member ? std::filesystem::file_size(path,ec) : bytes.size();
+                cache=ec ? std::filesystem::path{} : native::cache_path(path,size,purpose,native::CacheStamp::FileIdentity,cache_source);
+            }
+            return *cache;
+        };
+        const native::CallerLookup lookup=[&](std::uint32_t entry) {
+            std::lock_guard lock(reference_mutex);
+            return index.find(image,reference_cache(),entry,128,0);
+        };
         std::string member_scope;
         if (member) {
             member_scope = "RVA within ZIP member " + std::to_string(*member);
@@ -726,7 +1047,15 @@ NativeAnswer visit_native_session(const std::filesystem::path &path, std::option
             }
             if (handler) {
                 if (!result.scope.empty()) result.scope += "; ";
-                result.scope += "exception paths not traversed (handler +0x"+native::hex_rva(handler)+")";
+                std::string label;
+                if (const auto at=image.resolve(subject)) {
+                    if (const auto owner=image.runtime_piece(*at); owner && owner->handler==handler) {
+                        const auto &paths=exceptions.get(image,*owner);
+                        const auto root=FunctionLocations{image,flow,gpu}.exception_root(*owner,paths,*at);
+                        label=exception_label(paths,root.value_or(*at),owner->entry);
+                    }
+                }
+                result.scope+=label.empty() ? "exception paths not traversed (handler +0x"+native::hex_rva(handler)+")" : label;
             }
             if (!member_scope.empty()) {
                 if (!result.scope.empty())
@@ -795,7 +1124,12 @@ NativeAnswer visit_native_session(const std::filesystem::path &path, std::option
                     return {};
                 const auto owner=image.runtime_piece(*at);
                 if (owner) {
-                    if (owner->handler && !image.at(owner->handler,true).empty()) handler=owner->handler;
+                    if (owner->handler && !image.at(owner->handler,true).empty()) {
+                        handler=owner->handler;
+                        FunctionLocations locations{image,flow,gpu,&recent,&index,request.reader_entries,request.selected_reader};
+                        if (auto ip=locations.exception_root(*owner,exceptions.get(image,*owner),*at))
+                            return native::FlowRange{*ip,owner->end};
+                    }
                     return native::FlowRange{owner->entry,owner->entry_end};
                 }
                 if (request.mode==NativeMode::FunctionAssembly)
@@ -849,7 +1183,8 @@ NativeAnswer visit_native_session(const std::filesystem::path &path, std::option
                         verified=locations.known(boundary);
                     }
                     const auto dest = range->end ? image.function_home(*target) : std::nullopt;
-                    if (range->end ? !dest || dest->first != range->start : *target < at) {
+                    const auto source=range->end ? image.function_home(at) : std::nullopt;
+                    if (range->end ? !dest || dest!=source : *target < at) {
                         NativeAnswer error;
                         error.error = "target outside the requested function range";
                         return error;
@@ -872,31 +1207,19 @@ NativeAnswer visit_native_session(const std::filesystem::path &path, std::option
                     flow.emplace(image, gpu);
                 auto result = flow->guards(*range, *target, request.limit, request.skip);
                 FunctionLocations::qualify(result,verified);
-                annotate(result,handler);
+                annotate(result,handler,request.location);
                 return result;
             }
             if (request.mode == NativeMode::References) {
                 std::lock_guard lock(reference_mutex);
-                if (!cache) {
-                    // Unwind extents and known runtime exits change both
-                    // the roots and the set of reachable references.
-                    std::string purpose=image.is_elf() && image.symbols->has_go_section ? "refs-v5-elf-go-switch" :
-                                        image.is_elf() ? "refs-v4-elf-switch" :
-                                        image.coff && image.coff->has_go_section ? "refs-v26-pe-go-branches" :
-                                        image.symbols ? "refs-v3-native-branches" : "refs-v26-branches";
-                    if (member) purpose+=":zip:"+std::to_string(*member)+":"+std::to_string(crc);
-                    std::error_code ec;
-                    const auto size=cache_source ? cache_source->size() : member ? std::filesystem::file_size(path,ec) : bytes.size();
-                    cache=ec ? std::filesystem::path{} : native::cache_path(path,size,purpose,native::CacheStamp::FileIdentity,cache_source);
-                }
-                auto result=reference_query(image,index,*cache,request,mode==NativeMode::Session && request.describe_memory);
+                auto result=reference_query(image,index,reference_cache(),request,mode==NativeMode::Session && request.describe_memory);
                 index.publish_readers(result.reader_entries);
                 annotate(result,0,request.location);
                 return result;
             }
             std::uint32_t handler=0;
             auto result = query_image(image,selected,request,evidence ? UINT32_MAX : request.limit,mode==NativeMode::Session ? &recent : nullptr,
-                                      flow,gpu,handler,exceptions,index);
+                                      flow,gpu,handler,exceptions,index,lookup);
             if (evidence) {
                 const auto total=result.lines.size();
                 const auto first=std::min<std::size_t>(request.skip,total);
@@ -905,15 +1228,10 @@ NativeAnswer visit_native_session(const std::filesystem::path &path, std::option
                 result.lines.resize(last);
                 result.lines.erase(result.lines.begin(),result.lines.begin()+first);
             }
-            annotate(result,handler,request.location.substr(0,request.location.find(',')));
-            if (handler && result.error.empty() && (request.mode==NativeMode::Explain || request.mode==NativeMode::Decompile) &&
-                !exceptions.paths.paths.empty()) {
-                const auto &paths=exceptions.paths;
-                const auto &first=paths.paths.front();
-                result.scope+="; "+first.kind+" +0x"+native::hex_rva(first.entry);
-                if (paths.format.find("unverified")!=std::string::npos) result.scope+=" (layout only)";
-                if (paths.paths.size()>1) result.scope+=" and "+std::to_string(paths.paths.size()-1)+" more";
-            }
+            auto subject=request.location.substr(0,request.location.find(','));
+            if (handler && !request.from.empty()) subject=request.from;
+            else if (handler && subject.ends_with(']')) subject=subject.substr(0,subject.rfind('['));
+            annotate(result,handler,subject);
             return result;
         });
     };

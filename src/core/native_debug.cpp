@@ -941,9 +941,9 @@ struct Builder {
                 break;
             }
             case Reference:
-                // A C++ lvalue record reference is a single address slot.
-                // Require the matching physical argument register below.
-                if (!parameter || reference || pointers || (die.size && die.size!=8)) return {};
+                // A record reference occupies one address slot. For a
+                // member, require a concrete position in its record layout.
+                if ((!parameter && !level) || reference || pointers || (die.size && die.size!=8)) return {};
                 reference=true;
                 alias={};
                 break;
@@ -1014,7 +1014,7 @@ struct Builder {
                     // Templated owners can declare distinct nested records
                     // with the same short name. Never bind this pointer to
                     // another DIE's layout. Its extent is still known.
-                    require(level && pointers);
+                    require(level && (pointers || reference));
                     return {{},8};
                 }
                 return reference ? FieldType{std::string(name)+"&",8} : pointer(name);

@@ -1067,10 +1067,10 @@ def check(exe, root):
     data[0x492:0x497]=b"exit\0"
     path.write_bytes(data)
     single=query("--function-asm=entry")
-    assert single["lines"]==[{"rva":0x1000,"text":"call +0x1020"}],single
+    assert single["lines"]==[{"rva":0x1000,"text":"call +0x1020 ; noreturn"}],single
     assert all(x["answer"]==single for x in query("--function-asm=entry,entry")["functions"])
-    assert query("--calls=1020")["lines"]==[{"rva":0x1025,"text":"+0x1040 -> ucrtbase.dll!exit"}]
-    assert query("--calls=entry")["lines"]==[{"rva":0x1000,"text":"+0x1020"}]
+    assert query("--calls=1020")["lines"]==[{"rva":0x1025,"text":"+0x1040 -> ucrtbase.dll!exit ; noreturn"}]
+    assert query("--calls=entry")["lines"]==[{"rva":0x1000,"text":"+0x1020 ; noreturn"}]
     assert len(query("--linear-asm=1000..100b")["lines"])==3
     # An import through a direct tail jump retains both the thunk and name.
     # Tail jumps do not enter the reachable-call list.
@@ -1107,7 +1107,9 @@ def check(exe, root):
         path.write_bytes(throw)
         assert len(query("--function-asm=entry")["lines"])==3
         assert (len(query("--calls=1020")["lines"])==1)==stops
-        assert (len(query("--function-asm=1060")["lines"])==1)==stops
+        direct_exit=query("--function-asm=1060")["lines"]
+        assert (len(direct_exit)==1)==stops
+        assert ("noreturn" in direct_exit[0]["text"])==stops, (dll, name, direct_exit)
         assert (not query("--xref=1080")["lines"])==stops
     # Qualified ordinary and delay imports, including C++ runtime and ordinal
     # names. One unprintable module must not hide another valid descriptor.
@@ -1164,7 +1166,7 @@ def check(exe, root):
         if change=="foreign import": variant[0x450]=ord("x")
         else: variant[0x220:0x225]=bytes.fromhex("74 09 90 90 90")
         path.write_bytes(variant)
-        assert "ret" in str(query("--function-asm=entry")["lines"])
+        assert {"rva":0x100a,"text":"ret"} in query("--function-asm=entry")["lines"]
 
     branching=bytearray(data)
     branching[0x205:0x20a]=bytes.fromhex("e8 66 00 00 00")
@@ -1181,7 +1183,8 @@ def check(exe, root):
         path.write_bytes(sample)
         body=query("--function-asm=entry")
         callers=query("--xref=1070")
-        assert ("ret" in str(body["lines"]))==falls_through
+        assert ({"rva":0x100a,"text":"ret"} in body["lines"])==falls_through, body
+        assert ("noreturn" in body["lines"][0]["text"])!=falls_through, body
         assert ([r["rva"] for r in callers["lines"]]==[0x1005])==falls_through
 
     # One arm is a separate cold extent. A direct call through a thunk
@@ -1220,7 +1223,8 @@ def check(exe, root):
         sample[pos:pos+len(edit)]=edit
         path.write_bytes(sample)
         body=query("--function-asm=entry")
-        assert ("ret" in str(body["lines"]))==bool(edit), (pos,body)
+        assert ({"rva":0x100a,"text":"ret"} in body["lines"])==bool(edit), (pos,body)
+        assert ("noreturn" in body["lines"][0]["text"])!=bool(edit), (pos,body)
         callers=query("--xref=1070")
         assert bool(callers["lines"])==bool(edit), (pos,callers)
 
