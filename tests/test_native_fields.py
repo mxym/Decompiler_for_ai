@@ -185,6 +185,21 @@ def check(exe, root):
     assert [x["text"] for x in replies[4]["lines"]]==accesses,replies
     assert replies[3]["lines"][0]["rva"]==0x1008,replies
 
+    # Masked VMOVDQU is a nominal span, not proof every lane is touched.
+    # Keep the ordinary anchor, both destination modes and the store's own mask.
+    pe("c5 fe 6f 01 62 f1 fe 29 6f 01 62 f1 fe aa 6f 01 62 f1 fe 2b 7f 01 c5 fe 7f 01 c3")
+    rows=query("--fields=entry")["lines"]
+    assert [(r["rva"],r["text"]) for r in rows]==[(0x1000,
+        "arg1+0x0 read/write256 write@+1010; nominal width"
+        "; masked read 4x64 {k1} dst-merge @+1004; masked read 4x64 {k2} dst-zero @+100a"
+        "; masked write 4x64 {k3} @+1010; other read; other write")],rows
+    pe("62 f1 ff 09 6f 01 62 f1 7e 2a 7f 01 c3")
+    assert fields()==[
+        "arg1+0x0 read128 overlap; nominal width/overlap; masked read 8x16 {k1} dst-merge @+1000",
+        "arg1+0x0 write256 overlap; nominal width/overlap; masked write 8x32 {k2} @+1006"]
+    pe("62 f1 fe 28 6f 01 62 f1 fe 28 7f 01 c3")  # EVEX without a writemask
+    assert fields()==["arg1+0x0 read/write256 write@+1006"]
+
     # Direct loads show the extension *use*, not a guessed field type or
     # the size of the enclosing GPR. Each line stays anchored to its load.
     pe("66 0f be 01 0f b6 51 01 48 0f bf 41 02 0f b7 41 04 48 63 41 08 8b 41 0c c3")

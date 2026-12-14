@@ -185,6 +185,61 @@ struct Stores {
     }
 };
 
+// A masked VMOVDQU has a nominal memory width, not a known count of
+// accessed bytes. Keep its K register and lane size tied to a single
+// instruction. Merge/zero describes the load destination, not a store.
+struct MaskedMoves {
+    struct Site { U32 ip; unsigned bits; Reg mask; bool write,zero; };
+    struct Group {
+        std::array<Site,6> sites{};
+        unsigned used=0,merge=0,zero=0,writes=0;
+    };
+    std::map<unsigned,Group> observations;
+
+    void add(unsigned id,U32 ip,const FunctionOp &op,unsigned operand) {
+        const auto &ins=op.ins;
+        if (ins.encoding!=ZYDIS_INSTRUCTION_ENCODING_EVEX || ins.operand_count_visible!=3) return;
+        const auto mask=ins.avx.mask;
+        if (mask.reg<ZYDIS_REGISTER_K1 || mask.reg>ZYDIS_REGISTER_K7 ||
+            (mask.mode!=ZYDIS_MASK_MODE_MERGING && mask.mode!=ZYDIS_MASK_MODE_ZEROING)) return;
+        switch (ins.mnemonic) {
+        case ZYDIS_MNEMONIC_VMOVDQU8: case ZYDIS_MNEMONIC_VMOVDQU16:
+        case ZYDIS_MNEMONIC_VMOVDQU32: case ZYDIS_MNEMONIC_VMOVDQU64: break;
+        default: return;
+        }
+        const auto &mem=op.ops[operand];
+        const bool write=operand==0,zero=mask.mode==ZYDIS_MASK_MODE_ZEROING;
+        if ((!write && operand!=2) || (write && zero) ||
+            !(mem.actions&(write ? ZYDIS_OPERAND_ACTION_MASK_WRITE : ZYDIS_OPERAND_ACTION_MASK_READ)) ||
+            mem.size!=ins.avx.vector_length || !mem.element_size ||
+            mem.element_size*mem.element_count!=mem.size) return;
+        auto &group=observations[id];
+        // Bound each mode separately so repeated merge loads cannot hide
+        // a zeroing load or a store in the same (path, offset, width) row.
+        auto &count=write ? group.writes : zero ? group.zero : group.merge;
+        if (++count<=2) group.sites[group.used++]={ip,mem.element_size,mask.reg,write,zero};
+    }
+
+    void append(std::string &text,unsigned id,const Field &f) const {
+        const auto it=observations.find(id);
+        if (it==observations.end()) return;
+        const auto &g=it->second;
+        text+=f.overlap ? "; nominal width/overlap" : "; nominal width";
+        for (unsigned i=0;i<g.used;++i) {
+            const auto &s=g.sites[i];
+            text+=s.write ? "; masked write " : "; masked read ";
+            text+=std::to_string(f.bits/s.bits)+"x"+std::to_string(s.bits)+" {";
+            text+=ZydisRegisterGetString(s.mask);
+            text+="}";
+            if (!s.write) text+=s.zero ? " dst-zero" : " dst-merge";
+            text+=" @+"+hex_rva(s.ip);
+        }
+        if (g.merge+g.zero+g.writes>g.used) text+="; more masked sites";
+        if (g.merge+g.zero<f.read) text+="; other read";
+        if (g.writes<f.write) text+="; other write";
+    }
+};
+
 struct Path {
     std::string text;
     View record;
@@ -678,6 +733,7 @@ void Project::bind(const Image &image,U32 entry,FunctionCode &code,const FieldCa
     const auto returned=[&](const Path &path) {return !via && path.layout && path.layout!=this;};
     unsigned input_fields=0;
     std::vector<Field> fields;
+    MaskedMoves masked;
     Stores stores;
     bool show_stores=!via && !go && !image.project && !fn && source.empty() && code.bound &&
         !code.inferred && !code.windowed && !code.resume_rva && code.partial.empty() &&
@@ -1030,6 +1086,8 @@ void Project::bind(const Image &image,U32 entry,FunctionCode &code,const FieldCa
             }
             if (added && named && named->array_count) field.label+=named->subscript(within);
             else if (added && within) field.label+="["+displacement(within)+"]";
+            if (!via && !go && !named && path.root && ptr.path<=inputs.size() && v.size>=128)
+                masked.add(pos->second,ip,op,i);
             field.ip=std::min(field.ip,ip);
             field.read+=reads;
             field.write+=writes;
@@ -1320,6 +1378,7 @@ void Project::bind(const Image &image,U32 entry,FunctionCode &code,const FieldCa
     for (unsigned id=0;id<fields.size();++id) {
         const auto &field=fields[id];
         auto text=note(field,paths[field.path]);
+        if (field.bits>=128) masked.append(text,id,field);
         if (show_stores) stores.append(text,id,field);
         output.push_back({field.ip,std::move(text)});
     }
