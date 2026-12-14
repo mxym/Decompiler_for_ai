@@ -54,6 +54,37 @@ def check(exe, root):
         assert pe(spill+"0f "+sx+" 45 fe", sig) == f"return u32(i{width}(delta))"
         assert pe(spill+"0f "+zx+" 45 fe", sig) == f"return u{width}(delta)"
 
+    # A signed character -1 returned through MOVZX is 255 at wider
+    # widths, not -1. Reading AL itself observes no extension.
+    for src, load, signed in ((8, "0f b6 01", "0f be 01"), (16, "0f b7 01", "0f bf 01")):
+        decl_zx = f"1010 i32 unpack(Word* w)\nWord+0 i{src} letter\n"
+        result = f"u{src}(w->letter)"
+        assert pe(load, decl_zx, "", " c3") == "return "+result
+        brief, full, fields, asm = run(exe, path, ["explain 1010", "decompile 1010",
+                                                  "fields 1010", "asm @1 2"], decl_zx)
+        assert text(brief) == "return "+result and f"return {result};" in text(full)
+        assert text(fields) == f"w->letter +0x0 read{src}"
+        assert fields["lines"][0]["rva"] == asm["lines"][0]["rva"] == 0x1010
+        assert text(asm).startswith("movzx eax, ") and text(asm).endswith("ret")
+        assert pe("48 "+load, decl_zx.replace("i32", "u64"), "", " c3") == f"return u64({result})"
+        assert pe(load, decl_zx.replace("i32", f"i{src}"), "", " c3") == "return w->letter"
+        assert pe(load, decl_zx.replace(f"i{src} letter", f"u{src} letter"), "", " c3") == "return w->letter"
+        assert pe(load, decl_zx.replace(f"i{src} letter", "i32 letter"), "", " c3") == f"return mem{src}[w]"
+        assert pe(signed, decl_zx, "", " c3") == f"return u32(i{src}(w->letter))"
+        assert pe(load+" b8 2a 00 00 00", decl_zx, "", " c3").endswith("\nreturn 42")
+        if src == 16:
+            assert pe(load, decl_zx.replace("i32", "i8"), "", " c3") == "return u8(w->letter)"
+
+    # Both arms read the same byte. A NOP on one arm or a shared RET
+    # must not manufacture a dependency on alt through a one-sided cast.
+    letter = "1010 i32 unit(Word* w, i32 alt)\nWord+0 i8 letter\n"
+    for arms in ("85 d2 74 04 0f b6 01 c3 0f b6 01 90", "85 d2 74 05 0f b6 01 eb 03 0f b6 01"):
+        out = pe(arms, letter, "", " c3")
+        assert "w->letter" in out and "alt" not in out and "?" not in out
+    assert pe("0f b6 01", letter, "55 48 89 e5 ", " 5d c3") == "return u8(w->letter)"
+    assert pe("0f b6 01", letter, "", " c3 90") == "return w->letter"  # incomplete extent
+
+
     # Negative differences: CWDE stops at EAX, CDQE propagates through
     # RAX. For a low word of 0xffff that is 0xffffffff vs 0xffffffffffffffff.
     byte = "88 4d f8 8a 45 f8 "

@@ -274,6 +274,36 @@ LeafFrame leaf_frame(const FunctionCode &code,std::uint32_t entry,const Image *i
     return frame;
 }
 
+// Only a whole scalar getter, not one arm or a substring of a larger
+// routine. leaf_frame accounts for the entry marker and balanced RBP
+// bookkeeping; the two remaining instructions must be the load and RET.
+bool direct_zero_extension(const FunctionCode &code,const LeafFrame &frame,
+                           std::uint32_t entry,unsigned result_bits) {
+    if (result_bits<=8 || frame.count!=2 || frame.early_restore || code.inferred ||
+        code.fragment || code.windowed || code.overlap || !code.bound || code.has_targets ||
+        code.back_edge || !code.jumps.empty() || !code.switches.empty()) return false;
+    std::uint64_t next=entry;
+    for (const auto &[ip,op]:code.ops) {
+        const auto &ins=op.ins;
+        if (ip!=next || op.incoming || op.non_branch_entry || op.no_return ||
+            ins.address_width!=64 || ins.encoding!=ZYDIS_INSTRUCTION_ENCODING_LEGACY) return false;
+        next+=ins.length;
+        if (ip<frame.body || &op==frame.restore) continue;
+        if (ip!=frame.body) {
+            if (ins.mnemonic!=ZYDIS_MNEMONIC_RET || ins.length!=1 ||
+                ins.meta.branch_type!=ZYDIS_BRANCH_TYPE_NEAR) return false;
+            continue;
+        }
+        if (ins.mnemonic!=ZYDIS_MNEMONIC_MOVZX || ins.operand_count_visible!=2 ||
+            !op.names || op.names->field.empty() || op.ops[0].type!=ZYDIS_OPERAND_TYPE_REGISTER ||
+            (op.ops[0].reg.value!=ZYDIS_REGISTER_EAX && op.ops[0].reg.value!=ZYDIS_REGISTER_RAX) ||
+            op.ops[1].type!=ZYDIS_OPERAND_TYPE_MEMORY || op.ops[1].size>=result_bits ||
+            (ins.raw.prefix_count && (ins.raw.prefix_count!=1 ||
+                                     (ins.raw.prefixes[0].value&0xf0)!=0x40))) return false;
+    }
+    return next==*code.bound;
+}
+
 struct State {
     // SysV numbers integer/pointer slots independently of the SSE inputs.
     // Stack offsets alone cannot determine a source argument ordinal.
@@ -295,6 +325,7 @@ struct State {
     const Project *shift_names=nullptr;
     std::uint32_t entry=0;
     unsigned narrow_result=0;
+    bool direct_zx=false;
     explicit State(bool sysv_abi,const Project *types=nullptr,std::uint32_t start=0)
         : sysv(sysv_abi),shift_names(types),entry(start) {
         static constexpr unsigned sysv_slots[]={7,8,2,1,3,4};
@@ -863,6 +894,9 @@ std::optional<Value> compute(const FunctionOp &op, State &s,std::uint32_t ip=0,c
             return {};
         if (m == ZYDIS_MNEMONIC_MOVSX || m == ZYDIS_MNEMONIC_MOVSXD)
             return sign_extend(*v,width);
+        // A signed field name must not sign-extend a returned byte or word.
+        if (s.direct_zx && m==ZYDIS_MNEMONIC_MOVZX)
+            return narrow(modular(v->width,std::move(v->text),Atom),width);
         return narrow(*v, width);
     }
     // CMP/SUB/NEG establish unsigned borrow. ADD carries when its truncated
@@ -2352,6 +2386,7 @@ std::optional<std::string> leaf_return(const FunctionCode &code, std::uint32_t e
     if (!state.input_names && image && image->project && image->project->typed(entry))
         state.input_names=image->project.get();
     if (declared_width<64) state.narrow_result=declared_width;
+    state.direct_zx=state.input_names && direct_zero_extension(code,frame,entry,declared_width);
     return evaluate(code,frame.body,std::move(state),fuel,0,&fields);
 }
 
