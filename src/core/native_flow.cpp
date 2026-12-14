@@ -5,6 +5,7 @@
 #include "native_function.hpp"
 #include "native_local.hpp"
 #include "native_noreturn.hpp"
+#include "native_outline.hpp"
 #include "native_xref_step.hpp"
 #include <algorithm>
 #include <array>
@@ -1756,7 +1757,8 @@ std::vector<NativeLine> function_outline(const Image &image,const Code &code) {
     }
     constexpr auto long_edge=256u;
     if (rows.empty() && backward.distance<long_edge &&
-        std::none_of(forward.begin(),forward.end(),[&](const Edge &edge){return edge.distance>=long_edge;})) return rows;
+        std::none_of(forward.begin(),forward.end(),[&](const Edge &edge){return edge.distance>=long_edge;}))
+        return local_outline(image,code,switch_by_address);
     auto add_edge=[&](const Op *op) {
         if (!op || rows.size()==max_rows) return;
         ZydisDecodedInstruction ins;
@@ -1776,6 +1778,8 @@ std::vector<NativeLine> function_outline(const Image &image,const Code &code) {
     if (!has_switch) for (auto op:entry) add_edge(op);
     if (backward.distance>=long_edge) add_edge(backward.op);
     for (const auto &edge:forward) if (edge.distance>=long_edge) add_edge(edge.op);
+    if (!rows.empty() && rows.size()<max_rows)
+        return local_outline(image,code,switch_by_address,std::move(rows));
     return rows;
 }
 }

@@ -4,6 +4,7 @@
 #include "native_callsite.hpp"
 #include "native_decode.hpp"
 #include "native_noreturn.hpp"
+#include "native_rich_cycle.hpp"
 #include "native_use.hpp"
 #include "native_xref_decode.hpp"
 #include <algorithm>
@@ -4908,12 +4909,17 @@ NativeAnswer explain_function(const Image &image, std::uint32_t start, std::opti
         compact_labels(image,code,*body,proof.emplace(image));
         body->alternatives_checked=true;
     }
-    std::vector<NativeLine> outline;
-    if (format.overview && mode==NativeMode::Explain && !fragment && !skip && limit>=default_native_limit && !code.switches.empty())
-        outline=switch_outline(code.switches,true,[&](auto ip){return code.ops.contains(ip);});
-    const auto count=static_cast<unsigned>(outline.size());
     const bool assembly=mode==NativeMode::Explain && code.operand_names.empty() && prefer_assembly(image,code,*body);
     if (first_explain && !assembly && !go) compact_first_uses(image,code,*body,*proof);
+    std::vector<NativeLine> outline;
+    if (format.overview && mode==NativeMode::Explain && !fragment && !skip && limit>=default_native_limit) {
+        if (!code.switches.empty())
+            outline=switch_outline(code.switches,true,[&](auto ip){return code.ops.contains(ip);});
+        else if (!assembly && limit==default_native_limit) {
+            if (auto row=rich_cycle(code,*body)) outline.push_back(std::move(*row));
+        }
+    }
+    const auto count=static_cast<unsigned>(outline.size());
     auto answer = assembly ? assembly_page(fmt, image, code, std::move(scope), limit-count, skip, true, recent, true)
         : body_page(image, code, *body, std::move(scope), mode, limit-count, skip,{count!=0,format.terse});
     if (count) {

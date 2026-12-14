@@ -250,6 +250,9 @@ struct FunctionBody {
     bool alternatives_checked = false;
     bool dedent = false;
     std::optional<bool> prefer_assembly;
+    // Final compact layout only: {head, latch}, {0,0} for no evidence.
+    // Invalidated with the body, not shared across images or fragments.
+    std::optional<std::array<std::uint32_t,2>> preview_cycle;
 };
 void compact_results(const Image &image,const FunctionCode &code,FunctionBody &body,
                      std::span<const std::uint32_t> hidden);
