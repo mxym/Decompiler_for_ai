@@ -85,6 +85,26 @@ def check(exe, root):
     assert pe("0f b6 01", letter, "", " c3 90") == "return w->letter"  # incomplete extent
 
 
+    # A signed duration field interpreted as unsigned seconds, then
+    # scaled to milliseconds: -1 encodes 65535 seconds, not -1.
+    watch = "1010 i32 total(Timer* t)\nTimer+4 i16 ticks\n"
+    word_read, imm = "0f b7 41 04 ", "69 c0 e8 03 00 00"
+    scale = word_read + imm
+    assert pe(scale, watch, "", " c3") == "return u16(t->ticks) * 0x3e8"
+    assert pe(word_read+"48 "+imm, watch.replace("i32", "i64"), "", " c3") == \
+        "return u64(u16(t->ticks)) * 0x3e8"
+    assert pe(word_read+"6b c0 3c", watch, "", " c3") == "return u16(t->ticks) * 60"
+    assert pe(scale, watch.replace("i16", "u16"), "", " c3") == "return t->ticks * 0x3e8"
+    assert pe(scale, watch.replace("i16", "i32"), "", " c3") == "return mem16[t + 4] * 0x3e8"
+    assert "i16(t->ticks)" in pe(scale.replace("b7", "bf"), watch, "", " c3")
+    # Positive scale, product representable for every word, exact
+    # accumulator width and no additional instructions in the body.
+    assert "u16(t->ticks)" in pe(word_read+"69 c0 00 80 00 00", watch, "", " c3")
+    for other in ("69 c0 01 80 00 00", "6b c0 ff", "0f af c2", imm+" 90"):
+        assert "u16(t->ticks)" not in pe(word_read+other, watch, "", " c3")
+    assert pe(scale+" 31 c0", watch, "", " c3").splitlines()[-1] == "return 0"
+    assert "u16(t->ticks)" not in pe(scale, watch.replace("i32", "i64"), "", " c3")
+
     # Negative differences: CWDE stops at EAX, CDQE propagates through
     # RAX. For a low word of 0xffff that is 0xffffffff vs 0xffffffffffffffff.
     byte = "88 4d f8 8a 45 f8 "

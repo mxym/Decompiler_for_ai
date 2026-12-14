@@ -2607,6 +2607,54 @@ static bool returns_order(const FunctionCode &code,const LeafFrame &frame,std::u
     return step==Done && next==*code.bound;
 }
 
+// Zero-extension survives a single exact scale before RET. Even if
+// IMUL uses RAX, it consumes the low unsigned word, not u64(i16).
+static bool scaled_word_result(const FunctionCode &code,const LeafFrame &frame,const State &s,unsigned width) {
+    if (frame.count!=3 || frame.early_restore || (width!=32 && width!=64) || !code.bound ||
+        code.inferred || code.fragment || code.windowed || code.overlap || code.has_targets ||
+        code.back_edge || !code.jumps.empty() || !code.switches.empty() || !code.field_casts.empty()) return false;
+    std::array<const FunctionOp*,3> ops{};
+    unsigned n=0;
+    std::uint64_t next=s.entry;
+    for (const auto &[ip,op]:code.ops) {
+        const auto &ins=op.ins;
+        if (ip!=next || op.incoming || op.non_branch_entry || op.no_return || ins.address_width!=64 ||
+            ins.encoding!=ZYDIS_INSTRUCTION_ENCODING_LEGACY) return false;
+        next+=ins.length;
+        if (ip<frame.body || &op==frame.restore) continue;
+        if (n>=ops.size()) return false;
+        ops[n++]=&op;
+    }
+    if (n!=ops.size() || next!=*code.bound) return false;
+    const auto &load=*ops[0], &mul=*ops[1];
+    const auto &ret=ops[2]->ins;
+    if (load.ins.mnemonic!=ZYDIS_MNEMONIC_MOVZX || load.ins.operand_count_visible!=2 ||
+        load.ins.raw.prefix_count || !load.names || load.names->floating_bits ||
+        load.ops[0].type!=ZYDIS_OPERAND_TYPE_REGISTER || load.ops[0].reg.value!=ZYDIS_REGISTER_EAX ||
+        mul.ins.mnemonic!=ZYDIS_MNEMONIC_IMUL || mul.ins.operand_count_visible!=3 ||
+        mul.ins.raw.prefix_count!=unsigned(width==64) || (width==64 && mul.ins.raw.prefixes[0].value!=0x48) ||
+        ret.mnemonic!=ZYDIS_MNEMONIC_RET || ret.length!=1 ||
+        ret.meta.branch_type!=ZYDIS_BRANCH_TYPE_NEAR) return false;
+    const auto reg=width==64 ? ZYDIS_REGISTER_RAX : ZYDIS_REGISTER_EAX;
+    for (unsigned i=0;i<2;++i)
+        if (mul.ops[i].type!=ZYDIS_OPERAND_TYPE_REGISTER || mul.ops[i].reg.value!=reg) return false;
+    // A positive scale and every possible input fit even the signed
+    // int used for C promotions. Do not change wrapping products.
+    const auto &k=mul.ops[2];
+    if (k.type!=ZYDIS_OPERAND_TYPE_IMMEDIATE || (k.size!=8 && k.size!=32) || !k.imm.value.u ||
+        (k.size==8 && k.imm.value.u>INT8_MAX) || k.imm.value.u>INT32_MAX/UINT16_MAX) return false;
+    const auto arg=s.input_names->parameter(s.entry,0);
+    if (arg.bits!=64 || arg.reference || arg.name.empty() || arg.name=="u16" || arg.name=="u64" ||
+        s.input_names->mixed_read_names() || !s.input_names->parameter(s.entry,1).name.empty()) return false;
+    const std::string_view field=load.names->field;
+    const auto &v=load.ops[1];
+    return field.starts_with(arg.name) && field.substr(arg.name.size()).starts_with("->") &&
+           field.find_first_of("[]().")==field.npos && v.type==ZYDIS_OPERAND_TYPE_MEMORY &&
+           v.size==16 && v.actions==ZYDIS_OPERAND_ACTION_READ && v.mem.type==ZYDIS_MEMOP_TYPE_MEM &&
+           v.mem.segment==ZYDIS_REGISTER_DS && v.mem.base==(s.sysv ? ZYDIS_REGISTER_RDI : ZYDIS_REGISTER_RCX) &&
+           v.mem.index==ZYDIS_REGISTER_NONE && v.mem.disp.value>=0;
+}
+
 std::optional<std::string> leaf_return(const FunctionCode &code, std::uint32_t entry,bool sysv,
                                        std::vector<NativeLine> &fields,const Image *image,unsigned declared_width) {
     if (!code.partial.empty() || code.ops.size()>64 || independent_result(code)) return {};
@@ -2650,7 +2698,8 @@ std::optional<std::string> leaf_return(const FunctionCode &code, std::uint32_t e
     if (!state.input_names && image && image->project && image->project->typed(entry))
         state.input_names=image->project.get();
     if (declared_width<64) state.narrow_result=declared_width;
-    state.direct_zx=state.input_names && direct_zero_extension(code,frame,entry,declared_width);
+    state.direct_zx=state.input_names && (direct_zero_extension(code,frame,entry,declared_width) ||
+                                          scaled_word_result(code,frame,state,declared_width));
     return evaluate(code,frame.body,std::move(state),fuel,0,&fields);
 }
 
