@@ -5,6 +5,8 @@ import sys
 import tempfile
 
 from test_native_callsite import run, text
+from native_leaf_slots import check as check_leaf_slots
+from native_leaf_swaps import check as check_leaf_swaps
 from test_native_elf import image as elf_image
 from test_native_query import program
 
@@ -82,4 +84,6 @@ def check(exe, root):
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as tmp:
         check(Path(sys.argv[1]).resolve(), Path(tmp))
+        check_leaf_slots(Path(sys.argv[1]).resolve(), Path(tmp))
+        check_leaf_swaps(Path(sys.argv[1]).resolve(), Path(tmp))
     print("[PASS] Win64 and SysV typed stack inputs")

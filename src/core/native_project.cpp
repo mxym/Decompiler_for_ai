@@ -2,6 +2,7 @@
 #include "native_function.hpp"
 #include "dfa/zip_name.hpp"
 #include <fstream>
+#include <limits>
 #include <stdexcept>
 
 namespace dfa::native {
@@ -198,6 +199,16 @@ std::unique_ptr<Project> Project::automatic(const Image &image,U32 entry,DebugTy
         // The declaration retains source order. Integer operands, field
         // paths and argN expressions are indexed by physical GPR slot.
         if (!info->aliases.empty()) return {};
+        // The SysV erase and the Win64 holes can both hide source names
+        // from parameter(). Reserve them before either projection.
+        result->mixed=true;
+        for (const auto &p:item.parameters) {
+            const View name=p.name;
+            if (name.size()<2 || name[0]!='v' || name[1]=='0') continue;
+            const auto n=number(name.substr(1));
+            if (n && *n && *n<=std::numeric_limits<U32>::digits)
+                result->read_names|=U32{1}<<(*n-1);
+        }
         if (!win64) std::erase_if(item.parameters,[](const auto &p){return p.floating();});
     }
     result->source=origin+item.declaration;

@@ -1,5 +1,6 @@
 #include "native_function.hpp"
 #include "native_decode.hpp"
+#include "native_leaf_slots.hpp"
 #include <algorithm>
 #include <array>
 #include <set>
@@ -825,7 +826,8 @@ void bind_local_registers(const Locals &locals,FunctionCode &code) {
 // Every path through a fixed x64 frame must run its one prologue.
 // The only transitions back to the caller's RSP are contiguous epilogues
 // ending in RET, with no edge into the middle of a restore sequence.
-void bind_fixed_locals(const Image &image,const Locals &locals,FunctionCode &code,bool pdb) {
+template<class Code,class Emit>
+void visit_fixed_locals(const Image &image,const Locals &locals,Code &code,bool pdb,Emit emit) {
     if (locals.slots.empty() || !code.jumps.empty() || !code.switches.empty()) return;
     const auto shadow=image.sysv_abi() ? 0u : 32u;
     unsigned saved=0,allocation=0,remaining=0;
@@ -950,15 +952,31 @@ void bind_fixed_locals(const Image &image,const Locals &locals,FunctionCode &cod
             if (!match || match->name.empty()) continue;
             auto name=local_access(match->name,match->fields,within,bytes,false);
             if (name.empty()) continue;
-            auto &names=code.operand_names[ip];
-            names.address_base=false;
-            names.inputs[i]=std::move(name);
-            op.names=&names;
+            emit(ip,op,i,match,std::move(name));
         }
     }
 }
 
+void bind_fixed_locals(const Image &image,const Locals &locals,FunctionCode &code,bool pdb) {
+    visit_fixed_locals(image,locals,code,pdb,
+        [&](U32 ip,FunctionOp &op,unsigned i,const Locals::Slot *,std::string name) {
+            auto &names=code.operand_names[ip];
+            names.address_base=false;
+            names.inputs[i]=std::move(name);
+            op.names=&names;
+        });
+}
+
 } // namespace
+
+FixedLocals fixed_local_operands(const Image &image,const FunctionCode &code,const Project &types) {
+    FixedLocals result;
+    visit_fixed_locals(image,types.local_variables(),code,types.from_pdb(),
+        [&](U32 ip,const FunctionOp &,unsigned i,const Locals::Slot *s,const std::string &) {
+            result.emplace(std::pair{ip,i},s);
+        });
+    return result;
+}
 
 // Only integer and pointer declarations have a complete sequence of
 // eight-byte argument slots in both supported ABIs. Name intact reads
