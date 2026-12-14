@@ -254,6 +254,24 @@ def check(exe, root):
         assert pe(cmp+"0f 92 c0 24 01 0f b6 c0", sig) == "return (lhs < rhs)"
     assert pe("48 89 4d f8 48 83 7d f8 ff 0f 94 c0 0f b6 c0", "1010 u32 same(i64 lhs)\n") == (
         "return (u64(lhs) == 0xffffffffffffffff)")
+
+    # A year stored as a signed short can equal -44, not the promoted
+    # positive literal 0xffd4. The encoded imm8 is sign-extended by CMP.
+    date = "1010 i32 check(Entry* rec)\nEntry+4 i16 stamp\n"
+    early = "31 c0 66 83 79 04 d4 0f 94 c0"
+    valid = "66 81 79 04 00 80 0f 95 c0"
+    assert pe(early, date, "", " c3") == "return (u16(rec->stamp) == 0xffd4)"
+    assert pe(valid, date.replace("i32", "bool"), "", " c3") == (
+        "return (u16(rec->stamp) != 0x8000)")
+    assert pe(early, date.replace("i16", "u16"), "", " c3") == "return (rec->stamp == 0xffd4)"
+    assert pe(early, date.replace("i16", "i32"), "", " c3") == "return (mem16[rec + 4] == 0xffd4)"
+    assert pe(early.replace(" d4 ", " 7f "), date, "", " c3") == "return (rec->stamp == 127)"
+    # No change to other flag producers, mixed return registers or a
+    # following use of AH. A partial SETZ does not define a full EAX.
+    for body in (early.replace("0f 94", "85 d2 0f 94"), early[:-2]+"c2 0f b6 c2",
+                 early+" 0f b6 c4", early[6:]):
+        assert "u16(rec->stamp)" not in pe(body, date, "", " c3")
+
     mask = "89 4d fc f7 45 fc 08 00 00 00 0f 95 c1 80 e1 01 0f b6 c1"
     assert pe(mask) == "return ((nItems & 8) != 0)"
     row, anchor = run(exe, path, ["explain 1010 1", "asm @1 1"], decl)

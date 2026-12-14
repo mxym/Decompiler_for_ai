@@ -1908,6 +1908,57 @@ struct BranchResult {
     }
 };
 
+// [xor eax,eax;] cmp word [arg1+off],imm; setz/setnz al; ret.
+// CMP consumes 16 bits even for an encoded sign-extended imm8. A
+// signed short promoted by C cannot equal the high unsigned literal.
+bool word_equality_result(const FunctionCode &code,const State &s,const FunctionOp &set) {
+    const auto &c=*s.cmp;
+    if (c.test || c.left.width!=16 || !c.right.literal || c.right.width!=16 ||
+        c.right.maximum<=INT16_MAX || !s.input_names || s.call ||
+        (s.narrow_result!=8 && s.narrow_result!=32) || !code.bound || code.inferred ||
+        code.fragment || code.windowed || code.overlap || code.has_targets || code.back_edge ||
+        !code.jumps.empty() || !code.switches.empty() || !code.field_casts.empty()) return false;
+    const auto frame=leaf_frame(code,s.entry);
+    if (frame.count!=(s.narrow_result==8 ? 3u : 4u) || frame.restore!=s.restore) return false;
+    const auto arg=s.input_names->parameter(s.entry,0);
+    if (arg.bits!=64 || arg.reference || arg.name.empty() || arg.name=="u16" ||
+        s.input_names->mixed_read_names() || !s.input_names->parameter(s.entry,1).name.empty()) return false;
+    std::array<const FunctionOp*,4> body{};
+    std::size_t n=0;
+    std::uint64_t next=s.entry;
+    for (const auto &[ip,op]:code.ops) {
+        const auto &ins=op.ins;
+        if (ip!=next || op.incoming || op.non_branch_entry || op.no_return ||
+            ins.address_width!=64 || ins.encoding!=ZYDIS_INSTRUCTION_ENCODING_LEGACY) return false;
+        next+=ins.length;
+        if (ip<frame.body || &op==frame.restore) continue;
+        if (n>=frame.count || (ins.raw.prefix_count && (ins.mnemonic!=ZYDIS_MNEMONIC_CMP ||
+            ins.raw.prefix_count!=1 || ins.raw.prefixes[0].value!=0x66))) return false;
+        body[n++]=&op;
+    }
+    if (n!=frame.count || next!=*code.bound || body[n-2]!=&set ||
+        set.ops[0].reg.value!=ZYDIS_REGISTER_AL || body[n-1]->ins.mnemonic!=ZYDIS_MNEMONIC_RET ||
+        body[n-1]->ins.length!=1 || body[n-1]->ins.meta.branch_type!=ZYDIS_BRANCH_TYPE_NEAR) return false;
+    if (n==4 && (body[0]->ins.mnemonic!=ZYDIS_MNEMONIC_XOR ||
+        body[0]->ops[0].type!=ZYDIS_OPERAND_TYPE_REGISTER || body[0]->ops[0].reg.value!=ZYDIS_REGISTER_EAX ||
+        body[0]->ops[1].type!=ZYDIS_OPERAND_TYPE_REGISTER || body[0]->ops[1].reg.value!=ZYDIS_REGISTER_EAX))
+        return false;
+    const auto &cmp=*body[n-3];
+    if (cmp.ins.mnemonic!=ZYDIS_MNEMONIC_CMP || cmp.ins.operand_count_visible!=2 ||
+        cmp.ops[1].type!=ZYDIS_OPERAND_TYPE_IMMEDIATE ||
+        (cmp.ops[1].imm.value.u & UINT16_MAX)!=c.right.maximum || !cmp.names) return false;
+    // A directly bound scalar member of exactly this width is i16 or
+    // u16. Project::name_values elides an exact u16 cast on u16.
+    const auto &v=cmp.ops[0];
+    const std::string_view field=cmp.names->field;
+    return field.starts_with(arg.name) && field.substr(arg.name.size()).starts_with("->") &&
+           field.find_first_of("[]().")==field.npos && !cmp.names->floating_bits &&
+           v.type==ZYDIS_OPERAND_TYPE_MEMORY && v.size==16 && v.actions==ZYDIS_OPERAND_ACTION_READ &&
+           v.mem.type==ZYDIS_MEMOP_TYPE_MEM && v.mem.segment==ZYDIS_REGISTER_DS &&
+           v.mem.base==(s.sysv ? ZYDIS_REGISTER_RDI : ZYDIS_REGISTER_RCX) &&
+           v.mem.index==ZYDIS_REGISTER_NONE && v.mem.disp.value>=0;
+}
+
 std::optional<std::string> evaluate(const FunctionCode &code, std::uint32_t ip, State s, unsigned &fuel,
                                     unsigned depth,std::vector<NativeLine> *fields=nullptr,BranchResult *proof=nullptr) {
     if (depth > 6)
@@ -2050,6 +2101,8 @@ std::optional<std::string> evaluate(const FunctionCode &code, std::uint32_t ip, 
                 high_byte(op.ops[0].reg.value))
                 return {};
             const auto id = slot(op.ops[0].reg.value);
+            if ((m==ZYDIS_MNEMONIC_SETZ || m==ZYDIS_MNEMONIC_SETNZ) && word_equality_result(code,s,op))
+                s.cmp->left.text=cast(16,s.cmp->left.text);
             const auto pred = condition(*s.cmp, cc);
             if (!id || !s.writable(*id) || !pred)
                 return {};
