@@ -401,7 +401,71 @@ def check_read_names(exe, root):
             f"{ptr} = {base}->cells", f"return u32({ptr}->high + {ptr}->low)"]
 
 
+def mixed_rate(names, wrong=False):
+    # GCC 14 -O2 integer leaf. Recreate its two record types and the five
+    # entry locations, not a compiler-dependent ELF or a .debug_str dump.
+    from test_native_debug import named_function, u32, with_elf
+    code = bytes.fromhex("31 c0 3b 37 73 11 48 8b 4f 08 01 d6 8b 41 04 03 01 0f af 47 04 01 f0 c3")
+    abbrev = bytes([
+        1, 0x11, 1, 0, 0,
+        2, 0x24, 0, 0x0b, 11, 0x3e, 11, 0, 0,
+        3, 0x13, 1, 3, 8, 0x0b, 11, 0, 0,
+        4, 0x0d, 0, 3, 8, 0x49, 19, 0x38, 11, 0, 0,
+        5, 0x0f, 0, 0x49, 19, 0, 0,
+        6, 0x2e, 1, 3, 8, 0x49, 19, 0x11, 1, 0x12, 6, 0, 0,
+        7, 5, 0, 3, 8, 0x49, 19, 2, 24, 0, 0, 0])
+    info = bytearray(struct.pack("<IHBBIB", 0, 5, 1, 8, 0, 1))
+    integer, single, wide = (u32(len(info)+i) for i in (0, 3, 6))
+    info += bytes.fromhex("02 04 07 02 04 04 02 08 04")
+
+    def pointer(tag, size, fields):
+        record = u32(len(info))
+        info.extend(b"\x03"+tag+bytes([0, size]))
+        for name, target, offset in fields:
+            info.extend(b"\x04"+name+b"\0"+target+bytes([offset]))
+        result = u32(len(info)+1)
+        info.extend(b"\0\x05"+record)
+        return result
+
+    rate = pointer(b"Rate", 8, [(b"online", integer, 0), (b"counter", integer, 4)])
+    lot = pointer(b"Lot", 16, [(b"seats", integer, 0), (b"trips", integer, 4), (b"rate", rate, 8)])
+    info += b"\x06bill\0" + integer + struct.pack("<QI", 0x401020, len(code))
+    for name, target, reg in zip(names.split(), [single, lot, wide, integer, integer],
+                                 [0x61, 0x55, 0x61 if wrong else 0x62, 0x54, 0x51]):
+        info += b"\x07"+name.encode()+b"\0"+target+bytes([1, reg])
+    info += b"\0\0"
+    info[:4] = u32(len(info)-4)
+    data = with_elf({".debug_info": info, ".debug_abbrev": abbrev})
+    data[0x448:0x460] = bytes(24)
+    data[0x220:0x220+len(code)] = code
+    return named_function(data, b"bill\0", len(code))
+
+
+def check_mixed_rate(exe, root):
+    path = root/"bill.so"
+    for names, size, rate in (("v1 v2 v3 v4 bonus", "v5", "v6"),
+                              ("v01 v0 V1 v1raw bonus", "v1", "v2"),
+                              ("v32 v33 v4294967297 v1 bonus", "v2", "v3")):
+        path.write_bytes(mixed_rate(names))
+        fp, lot, wide, index, _ = names.split()
+        brief, full, page, anchor, raw = run(exe, path, [
+            "explain 1020", "decompile 1020", "explain 1020 1 2", "asm @1 1", "function-asm 1020"],
+            "1020 receipt\n")
+        assert f"DWARF u32 bill(f32 {fp}@xmm0, Lot* {lot}, f64 {wide}@xmm1, u32 {index}," in brief["scope"]
+        expect = [f"{size} = {lot}->seats", f"if ({index} >= {size}) return 0", f"{rate} = {lot}->rate",
+                  f"return u32(({rate}->counter + {rate}->online) * {lot}->trips + {index} + bonus)"]
+        assert text(brief).splitlines() == expect, brief
+        assert text(full).splitlines() == [s+";" for s in expect]
+        assert text(page) == expect[2] and page["lines"][0]["rva"] == anchor["lines"][0]["rva"] == 0x1026
+        # The child is loaded into RCX. The final factor still comes from RDI.
+        assert text(anchor) == "mov rcx, [rdi+0x08]" and "imul eax, [rdi+0x04]" in text(raw)
+    path.write_bytes(mixed_rate("v1 v2 v3 v4 bonus", wrong=True))
+    raw = run(exe, path, ["explain 1020"])[0]
+    assert "DWARF" not in raw["scope"] and "v1 = mem32[arg1]" in text(raw) and "v2 = mem64[arg1 + 8]" in text(raw)
+
+
 def check_named(exe, root):
+    check_mixed_rate(exe, root)
     check_read_names(exe, root)
     path = root/"charge.so"
     expected = ["fee = u32(units * 3)", "return u32(fee + units)"]

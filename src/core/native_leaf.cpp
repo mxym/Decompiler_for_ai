@@ -278,7 +278,7 @@ struct State {
     const CallFrame *call=nullptr;
     const Image *image=nullptr;
     const Project *sysv_inputs=nullptr;
-    const Project *explicit_inputs=nullptr;
+    const Project *input_names=nullptr;
     std::uint32_t entry=0;
     unsigned narrow_result=0;
     explicit State(bool sysv_abi) : sysv(sysv_abi) {
@@ -736,12 +736,15 @@ std::optional<Value> read_value(State &s,const FunctionOp &op,unsigned index,uns
 bool bind_prefix(const State &s,std::size_t first,std::size_t count,std::vector<NativeLine> &rows) {
     if (first==count) return true;
     // Project::name_values will rewrite argN after the reads are bound.
-    // Explicit signatures have a contiguous list of named integer/pointer
-    // inputs; an automatic GPR map can omit names from other ABI classes.
+    // Only mixed signatures need a pre-projection mask. Keep the full
+    // contiguous list for explicit and automatic integer signatures.
+    const auto mixed=s.input_names ? s.input_names->mixed_read_names() : std::nullopt;
+    // An unrepresented name cannot collide: never allocate past the mask.
+    if (mixed && count>static_cast<unsigned>(std::popcount(~*mixed))) return false;
     std::vector<std::string_view> reserved;
-    if (s.explicit_inputs) {
+    if (!mixed && s.input_names) {
         for (unsigned i=0;;++i) {
-            const auto name=s.explicit_inputs->parameter(s.entry,i).name;
+            const auto name=s.input_names->parameter(s.entry,i).name;
             if (name.empty()) break;
             if (name.starts_with('v')) reserved.push_back(name);
         }
@@ -749,6 +752,11 @@ bool bind_prefix(const State &s,std::size_t first,std::size_t count,std::vector<
     // Use the absolute read ordinal: a guarded body can be materialized
     // before the prefix that dominates it.
     const auto local=[&](std::size_t index) {
+        if (mixed) {
+            auto available=~*mixed;
+            for (std::size_t i=0;i<index;++i) available&=available-1;
+            return "v"+std::to_string(std::countr_zero(available)+1);
+        }
         if (reserved.empty()) return "v"+std::to_string(index+1);
         for (unsigned n=1;;++n) {
             auto name="v"+std::to_string(n);
@@ -2296,8 +2304,9 @@ std::optional<std::string> leaf_return(const FunctionCode &code, std::uint32_t e
         state.sysv_inputs=code.automatic_types ? code.automatic_types.get() : image->project.get();
     }
     state.entry=entry;
-    if (!code.automatic_types && image && image->project && image->project->typed(entry))
-        state.explicit_inputs=image->project.get();
+    state.input_names=code.automatic_types.get();
+    if (!state.input_names && image && image->project && image->project->typed(entry))
+        state.input_names=image->project.get();
     if (declared_width<64) state.narrow_result=declared_width;
     return evaluate(code,frame.body,std::move(state),fuel,0,&fields);
 }
