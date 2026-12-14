@@ -176,8 +176,69 @@ def check_flow(exe, path):
     assert "push rbp" in text(rows[5]) and "imul" in text(rows[5]) and text(rows[6]) == d
 
 
+# Multiple returns with unreachable alignment, a shared early exit, and
+# ordered effects on the other path. Only static queries inspect these bytes.
+marked = ("c7 02 00 00 00 00 48 89 c8 80 39 05 75 06 80 79 01 06 74 04 c3 0f 1f 00 "
+          "80 79 02 07 75 f6 48 83 c0 03 c7 02 03 00 00 00 c3")
+copyout = ("45 85 c0 75 0b c7 01 0b 00 00 00 31 c0 c3 66 90 41 83 f8 01 74 0c "
+           "41 83 f8 02 75 ef 8b 42 04 89 41 04 8b 02 89 01 31 c0 c3")
+countdown = "85 c9 74 0e 41 89 c8 31 c0 01 d0 41 ff c8 75 f9 c3 90 31 c0 c3"
+previous = "85 c9 74 0e 41 89 c8 44 89 c0 41 ff c8 75 f8 89 02 c3 31 c0 c3"
+framed = (start+"89 4d 10 8b 45 10 85 c0 74 0d 83 c0 01 89 02"+finish+" 66 90 31 c0"+finish)
+one_exit = ("b8 0a 00 00 00 85 c9 74 25 b8 14 00 00 00 81 f9 e7 03 00 00 77 18 "
+            "45 31 c0 b8 0d 00 00 00 66 90 8d 04 40 41 83 c0 01 01 d0 44 39 c1 75 f2 c3")
+
+
+def check_multiple_exits(exe, path):
+    checks = [marked, copyout, countdown, previous, framed, one_exit]
+    mark, copy, count, old, balanced, shared = bodies(exe, path, checks)
+    assert mark.splitlines() == ["mem32[arg2]=0",
+        "if (mem8[arg1]!=5 || mem8[arg1+1]!=6 || mem8[arg1+2]!=7) return arg1",
+        "mem32[arg2]=3", "return u64(arg1 + 3)"], mark
+    # The load/store order matters when input and output overlap.
+    assert copy.count("else if") == 2 and copy.endswith("return 0"), copy
+    assert copy.index("mem32[arg1+4]=mem32[arg2+4]") < copy.rindex("mem32[arg1]=mem32[arg2]"), copy
+    assert count.startswith("if (u32(arg1)==0) return 0") and "do {" in count, count
+    assert "u32 v1=0" in count and "v1+=arg2" in count and "v2--\n} while (v2!=0)" in count, count
+    # Dependent updates must read the original step, not the incremented one.
+    dependent = ("85 c9 74 24 45 31 c0 31 c0 41 b9 03 00 00 00 90 83 c0 01 45 01 c1 41 01 d0 "
+                 "39 c1 75 f3 44 89 c8 c3 0f 1f 80 00 00 00 00 41 b9 03 00 00 00 44 89 c8 c3")
+    array = ("85 d2 74 1c 89 d2 31 c0 48 8d 14 91 0f 1f 40 00 03 01 48 83 c1 04 48 39 d1 "
+             "75 f5 c3 0f 1f 40 00 31 c0 c3")
+    step, read = bodies(exe, path, [dependent, array])
+    assert step.index("v3+=v2") < step.index("v2+=arg2") and step.endswith("return v3"), step
+    assert read.count("mem32") == 1 and read.index("v1+=mem32[v2]") < read.index("v2+=4"), read
+    # No sequential order works for mutually dependent updates.
+    cyclic = ("85 c9 74 18 41 89 c8 31 c0 ba 01 00 00 00 41 89 c1 01 d0 44 01 ca "
+              "41 ff c8 75 f3 c3 31 c0 c3")
+    simultaneous, = bodies(exe, path, [cyclic])
+    assert "(v1, v2, v3) = (u32(v1 + v2), u32(v2 + v1), u32(v3 - 1))" in simultaneous, simultaneous
+    assert "v2=v1\n v1 = u32(v1 - 1)" in old and old.endswith("mem32[arg2]=v2\nreturn v2"), old
+    assert "rbp" not in balanced and "return 0" in balanced and "mem32[arg2]=v1" in balanced, balanced
+    assert shared.index("return 10") < shared.index("return 20") < shared.index("do {"), shared
+    assert "u32(v1 * 3 + arg2)" in shared and shared.endswith("return v1"), shared
+    # One invalid exit must keep the entire frame visible. DEC does not
+    # define carry and a partial result does not determine RAX.
+    broken = [framed.replace("5d", "5b", 1), framed.replace("c4 10", "c4 20", 1),
+              framed.replace("74 0d", "74 13"), framed.replace("5d c3", "5d 90", 1)]
+    for bad in bodies(exe, path, broken):
+        assert "rbp" in bad and "mem32[arg2]=v1" not in bad, bad
+    carry, partial = bodies(exe, path, [countdown.replace("75 f9", "72 f9"),
+                                       countdown.replace("31 c0 c3", "b0 00 c3")])
+    assert "CF" in carry and "arg1" not in partial, (carry, partial)
+
+    sites = install(path, [bytes.fromhex(s) for s in checks])
+    first, guard, asm, raw, output, again = query(exe, path, [f"explain {sites[0]:x} 1", "next", "asm @1 1",
+        f"function-asm {sites[0]:x} 64", f"decompile {sites[2]:x} 64", f"explain {sites[0]:x} 64"])
+    assert text(first)+"\n"+text(guard) == "\n".join(mark.splitlines()[:2])
+    assert guard["lines"][0]["rva"] == asm["lines"][0]["rva"] and text(asm).startswith("jnz ")
+    assert text(raw).count("ret") == 2 and text(again) == mark
+    assert "} while (v2!=0);" in text(output) and "do {;" not in text(output)
+
+
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as folder:
         exe, path = Path(sys.argv[1]).resolve(), Path(folder)/"ssa.dll"
         check_division(exe, path)
         check_flow(exe, path)
+        check_multiple_exits(exe, path)

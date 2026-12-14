@@ -20,8 +20,8 @@ struct ScalarFrame {
     bool pushed_word=false;
 
     static std::optional<ScalarFrame> find(const FunctionCode &code, const Image &image, std::uint32_t entry,
-                                           bool allow_cycles=false) {
-        if (code.inferred || code.fragment || code.windowed || code.overlap || (code.back_edge && !allow_cycles) ||
+                                           bool allow_cfg=false) {
+        if (code.inferred || code.fragment || code.windowed || code.overlap || (code.back_edge && !allow_cfg) ||
             !code.bound || code.ops.size()<3 || !code.partial.empty() ||
             (image.has_entry() && image.pe.entry_rva==entry)) return {};
         if (image.sysv_abi()) {
@@ -30,14 +30,19 @@ struct ScalarFrame {
         const auto home=image.function_home(entry);
         if (!home || home->first!=entry) return {};
         std::uint64_t next=entry;
+        bool terminal=false;
         for (const auto &[ip,op]:code.ops) {
             const auto &ins=op.ins;
-            if (ip!=next || op.no_return || op.non_branch_entry || ins.address_width!=64 ||
+            // Only the graph evaluator verifies all edges. An unreachable
+            // gap after a return or jump is fine there, never on fallthrough.
+            if (ip!=next && !(allow_cfg && ip>next && terminal && op.incoming)) return {};
+            if (op.no_return || op.non_branch_entry || ins.address_width!=64 ||
                 ins.encoding!=ZYDIS_INSTRUCTION_ENCODING_LEGACY ||
                 (ins.attributes & (ZYDIS_ATTRIB_HAS_LOCK | ZYDIS_ATTRIB_HAS_BND | ZYDIS_ATTRIB_HAS_NOTRACK |
                                    ZYDIS_ATTRIB_HAS_SEGMENT | ZYDIS_ATTRIB_HAS_BRANCH_TAKEN |
                                    ZYDIS_ATTRIB_HAS_BRANCH_NOT_TAKEN))) return {};
-            next+=ins.length;
+            next=std::uint64_t(ip)+ins.length;
+            terminal=ins.mnemonic==ZYDIS_MNEMONIC_RET || ins.mnemonic==ZYDIS_MNEMONIC_JMP;
         }
         if (next>home->second || next>*code.bound) return {};
         ScalarFrame f{code.ops.begin(),std::prev(code.ops.end())};
