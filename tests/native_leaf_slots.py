@@ -137,6 +137,48 @@ def check(exe, root):
     assert shift("0f b7 01 c1 e0 1e", word_field) == "return u32(u32(u16(a->units)) << 30)"
     assert shift("0f b7 c1 c1 e0 1e", "1010 u32 band(i16 n)\n") == "return u32(u32(u16(n)) << 30)"
 
+    # Unsigned CMP conditions are about bits even when the field has a
+    # signed name. A stored -1 is outside [0,24), not below the bound.
+    day = "1010 i32 valid(Day* data)\n"
+    for bits, cmp in ((8, "80"), (16, "66 83"), (32, "83")):
+        sig = day+f"Day+0 i{bits} hour\n"
+        body = f"31 c0 {cmp} 39 18 0f 92 c0"  # CMP [rcx],24; SETB AL
+        expected = f"return (u{bits}(data->hour) < 24)"
+        assert pe(body, sig, "", " c3") == expected
+        brief, full, reads, asm = run(exe, path, ["explain 1010", "decompile 1010",
+                                                 "fields 1010", "asm @1 2"], sig)
+        assert text(brief) == expected and expected+";" in text(full)
+        assert text(reads) == f"data->hour +0x0 read{bits}"
+        assert reads["lines"][0]["rva"] == asm["lines"][0]["rva"] == 0x1012
+        assert text(asm).startswith("cmp ") and text(asm).endswith("setb al")
+        assert pe(body, sig.replace(f"i{bits} hour", f"u{bits} hour"), "", " c3") == "return (data->hour < 24)"
+        assert pe(body, day+"Day+0 i64 hour\n", "", " c3") == f"return (mem{bits}[data] < 24)"
+        assert pe(body.replace("92", "9c"), sig, "", " c3") == f"return (i{bits}(data->hour) < 24)"
+        assert pe(body.replace("92", "94"), sig, "", " c3") == "return (data->hour == 24)"
+    # Both magnitudes need independent widths. MOVZX into RAX can
+    # leave a wide expression on AL. u8(-1) < u64(-127) would be true,
+    # unlike the actual 255 < 129. Likewise 129 > 130 must be false
+    # even when the RHS becomes unsigned in a dword comparison.
+    pair = "1010 i32 unpack(Word* w, Word* u)\nWord+0 i8 letter\nWord+4 i32 label\n"
+    for prefix in ("", "48 "):
+        short = prefix+"0f b6 01 38 02 0f 92 c0 0f b6 c0"
+        assert pe(short, pair, "", " c3") == "v1 = w->letter\nreturn (u8(u->letter) < u8(v1))"
+        wide = prefix+"0f b6 01 3b 41 04 0f 97 c0 0f b6 c0"
+        assert pe(wide, pair, "", " c3") == "return (u8(w->letter) > u32(w->label))"
+    flipped = "0f b6 09 31 c0 39 4a 04 0f 92 c0"
+    assert pe(flipped, pair, "", " c3") == "v1 = w->letter\nreturn (u32(u->label) < u8(v1))"
+    copied = "0f b6 01 48 89 c1 31 c0 38 0a 0f 92 c0"
+    assert pe(copied, pair, "", " c3") == "v1 = w->letter\nreturn (u8(u->letter) < u8(v1))"
+    # Do not retype one side in isolation or change a selection/arithmetic tail.
+    unknown = "0f b7 01 38 02 0f 92 c0 0f b6 c0"
+    assert "u8(u->letter)" not in pe(unknown, pair, "", " c3")
+    post = "48 0f b6 01 38 02 0f 92 c0 0f b6 c0 83 c0 02"
+    assert "u8(u->letter)" not in pe(post, pair, "", " c3")
+    select = "8b 41 04 ba 18 00 00 00 39 d0 0f 47 c2"
+    assert pe(select, pair, "", " c3") == "return min(w->label, 24)"
+    reverse = day.replace("data)", "data, i32 n)")+"Day+0 i32 hour\n"
+    assert pe("31 c0 3b 11 0f 92 c0", reverse, "", " c3") == "return (u32(n) < u32(data->hour))"
+
     # A negative reciprocal occurs in leap-year arithmetic. The SHR must
     # extract the product sign, not the sign of the original year.
     year = "1010 u32 adjust(i32 year)\n"
@@ -331,6 +373,10 @@ def check(exe, root):
     assert elf("89 7c 24 80 8b 44 24 80 03 44 24 08 c3") == "local1 = tax\nreturn u32(cost + local1)"
     assert "[rsp" in elf("89 bc 24 7cffffff 8b 84 24 7cffffff c3")
     assert elf("55 48 89 e5 8b 45 10 8d 04 47 5d c3") == "local1 = tax\nreturn u32(cost + local1 * 2)"
+    # A verified SysV stack argument also starts as a read marker.
+    assert elf("31 c0 83 7c 24 08 07 0f 92 c0 c3") == "return (tax < 7)"
+    week = "add_tax i32 active(i32 a, i32 b, i32 c, i32 d, i32 e, i32 f, i32 delta)\n"
+    assert text(run(exe, target, ["explain add_tax"], week)[0]) == "return (u32(delta) < 7)"
     check_named(exe, root)
     check_split_exits(exe, root)
 

@@ -308,6 +308,7 @@ struct State {
     // SysV numbers integer/pointer slots independently of the SSE inputs.
     // Stack offsets alone cannot determine a source argument ordinal.
     bool sysv;
+    bool return_order=false;
     unsigned stack_reads=0; // Win64 stack arguments do not carry individual read markers.
     std::array<Value, 9> regs;
     std::optional<Comparison> cmp;
@@ -1885,6 +1886,17 @@ std::optional<std::string> evaluate(const FunctionCode &code, std::uint32_t ip, 
             auto b=read_value(s,op,1,op.ops[0].size,ip);
             if (!a || !b)
                 return {};
+            // Both operands must be proven together. A cast on only one
+            // side can flip C promotions. MOVZX EAX,byte; CMP EAX,... and
+            // MOVZX RAX,byte; CMP AL,... both observe the unsigned byte.
+            if (s.return_order && m==ZYDIS_MNEMONIC_CMP && !s.reads.empty() && a->width==b->width &&
+                (a->input_bits || a->literal) && (b->input_bits || b->literal)) {
+                for (auto *v:{&*a,&*b})
+                    if (v->input_bits) {
+                        const auto bits=std::min<unsigned>(v->input_bits,v->width);
+                        v->text=cast(bits,low_term(*v,bits,0));
+                    }
+            }
             s.cmp = Comparison{*a, *b, m == ZYDIS_MNEMONIC_TEST};
         } else if (const auto cc = branch_for_select(m); cc != ZYDIS_MNEMONIC_INVALID) {
             if (!s.cmp || op.ops[0].type != ZYDIS_OPERAND_TYPE_REGISTER ||
@@ -2350,6 +2362,51 @@ bool independent_result(const FunctionCode &code,bool include_jumps,bool include
     return false;
 }
 
+// Require a single straight-line CMP and a boolean result. Do not
+// change one branch or the condition of a selection whose selected
+// values might separately depend on missing extensions.
+static bool returns_order(const FunctionCode &code,const LeafFrame &frame,std::uint32_t entry) {
+    if (frame.count<3 || frame.early_restore || code.inferred || code.fragment || code.windowed ||
+        code.overlap || !code.bound || code.has_targets || code.back_edge ||
+        !code.jumps.empty() || !code.switches.empty()) return false;
+    enum Step { Inputs, Compare, Set, Extend, Done } step=Inputs;
+    std::uint64_t next=entry;
+    for (const auto &[ip,op]:code.ops) {
+        const auto &ins=op.ins;
+        if (ip!=next || op.incoming || op.non_branch_entry || op.no_return ||
+            ins.encoding!=ZYDIS_INSTRUCTION_ENCODING_LEGACY || ins.address_width!=64) return false;
+        next+=ins.length;
+        if (ip<frame.body || &op==frame.restore) continue;
+        // Permit an operand-size prefix for a word and a final REX.
+        for (unsigned i=0;i<ins.raw.prefix_count;++i) {
+            const auto p=ins.raw.prefixes[i].value;
+            if (!i && p==0x66 && ins.operand_count_visible && op.ops[0].size==16) continue;
+            if (i+1!=ins.raw.prefix_count || (p&0xf0)!=0x40) return false;
+        }
+        const auto m=ins.mnemonic;
+        if (step==Inputs) {
+            if (m==ZYDIS_MNEMONIC_CMP) step=Compare;
+            else if (m!=ZYDIS_MNEMONIC_MOV && m!=ZYDIS_MNEMONIC_MOVZX &&
+                     !(m==ZYDIS_MNEMONIC_XOR && op.ops[0].type==ZYDIS_OPERAND_TYPE_REGISTER &&
+                       op.ops[1].type==ZYDIS_OPERAND_TYPE_REGISTER &&
+                       op.ops[0].reg.value==op.ops[1].reg.value)) return false;
+        } else if (step==Compare) {
+            if ((m!=ZYDIS_MNEMONIC_SETB && m!=ZYDIS_MNEMONIC_SETNB &&
+                 m!=ZYDIS_MNEMONIC_SETBE && m!=ZYDIS_MNEMONIC_SETNBE) ||
+                op.ops[0].type!=ZYDIS_OPERAND_TYPE_REGISTER || op.ops[0].reg.value!=ZYDIS_REGISTER_AL)
+                return false;
+            step=Set;
+        } else if (step==Set && m==ZYDIS_MNEMONIC_MOVZX &&
+                   op.ops[0].type==ZYDIS_OPERAND_TYPE_REGISTER && op.ops[0].reg.value==ZYDIS_REGISTER_EAX &&
+                   op.ops[1].type==ZYDIS_OPERAND_TYPE_REGISTER && op.ops[1].reg.value==ZYDIS_REGISTER_AL)
+            step=Extend;
+        else if ((step==Set || step==Extend) && m==ZYDIS_MNEMONIC_RET && ins.length==1)
+            step=Done;
+        else return false;
+    }
+    return step==Done && next==*code.bound;
+}
+
 std::optional<std::string> leaf_return(const FunctionCode &code, std::uint32_t entry,bool sysv,
                                        std::vector<NativeLine> &fields,const Image *image,unsigned declared_width) {
     if (!code.partial.empty() || code.ops.size()>64 || independent_result(code)) return {};
@@ -2371,7 +2428,11 @@ std::optional<std::string> leaf_return(const FunctionCode &code, std::uint32_t e
     }
     unsigned fuel = 128;
     const auto frame=leaf_frame(code,entry,image);
-    State state(sysv,named,entry);
+    // This straight-line form has no shifts. Reuse the scalar input
+    // widths already tracked for shifts without enabling new consumers.
+    const bool order_result=declared_width && types && types->typed(entry) && returns_order(code,frame,entry);
+    State state(sysv,order_result ? types : named,entry);
+    state.return_order=order_result;
     state.restore=frame.restore;
     state.early_restore=frame.early_restore;
     state.image=image;
