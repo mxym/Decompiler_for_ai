@@ -202,6 +202,30 @@ def check(exe, root):
     assert fields()==["arg1+0x0 read8 sign-extended to 32; zero-extended to 64 @+1003; other read @+1007"]
     pe("88 01 0f b6 11 c3")
     assert fields()==["arg1+0x0 read/write8 read@+1002 zero-extended to 32"]
+    # Static store sites, not a value set: CMP EDX,EDX skips the second
+    # instruction even though the conditional branch has both CFG edges.
+    zero="c7 41 04 00000000 "
+    one="c7 41 04 01000000 "
+    pe(zero+"39 d2 74 07 "+one+"c3")
+    assert fields()==["arg1+0x4 write32; static imm-store sites 0x0@+1000 0x1@+100b"]
+    # One representative per immediate. Neither a duplicate nor the added
+    # site text changes the original access anchor, here a read, not a store.
+    pe("8b 41 04 "+zero+zero+one+zero+"8b 41 08 c3")
+    first=query("--fields=entry","--native-limit=1")
+    assert first["lines"]==[{"rva":0x1000, "text":"arg1+0x4 read/write32 write@+1003; "
+                              "static imm-store sites 0x0@+1003 0x1@+1011"}]
+    assert first["next_skip"]==1 and fields()[1]=="arg1+0x8 read32"
+    pe("48 c7 41 08 00000080 48 c7 41 08 00000000 c3")
+    assert fields()==["arg1+0x8 write64; static imm-store sites 0xffffffff80000000@+1000 0x0@+1008"]
+    # Same literal, a register write, or a base reassigned at a merge.
+    for middle,tail in (("",zero), ("89 41 04 ",one), ("85 c0 74 03 48 89 d1 ",one)):
+        pe(zero+middle+tail+"c3")
+        assert fields()==["arg1+0x4 write32"]
+    pe(zero+"48 89 d1 "+one+"c3")
+    assert fields()==["arg1+0x4 write32","arg2+0x4 write32"]
+    pe(zero+"66 c7 41 04 0200 "+one+"c3")
+    assert fields()==["arg1+0x4 write32 overlap","arg1+0x4 write16 overlap"]
+
     # Direct tests and updates are evidence at their own addresses.
     # Distinct masks on the same location must not replace one another.
     pe("f6 41 04 80 80 49 04 10 80 61 04 f7 80 71 04 20 f6 41 04 01 c3")

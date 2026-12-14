@@ -65,6 +65,30 @@ std::optional<std::uint64_t> memory_mask(const FunctionOp &op) {
     return mask & (UINT64_MAX>>(64-bits));
 }
 
+// Only C6/C7 MOV memory destinations. Report the actual written bits,
+// including the sign extension of imm32 on a 64-bit destination.
+std::optional<std::uint64_t> immediate_store(const FunctionOp &op) {
+    const auto &ins=op.ins;
+    if (ins.mnemonic!=ZYDIS_MNEMONIC_MOV || ins.encoding!=ZYDIS_INSTRUCTION_ENCODING_LEGACY ||
+        ins.operand_count_visible!=2 || ins.opcode_map!=ZYDIS_OPCODE_MAP_DEFAULT ||
+        op.ops[1].type!=ZYDIS_OPERAND_TYPE_IMMEDIATE) return {};
+    const auto &dst=op.ops[0];
+    const unsigned bits=dst.size;
+    if (dst.type!=ZYDIS_OPERAND_TYPE_MEMORY || dst.mem.type!=ZYDIS_MEMOP_TYPE_MEM ||
+        dst.mem.index!=ZYDIS_REGISTER_NONE || dst.actions!=ZYDIS_OPERAND_ACTION_WRITE ||
+        (bits!=8 && bits!=16 && bits!=32 && bits!=64) || ins.opcode!=(bits==8 ? 0xc6 : 0xc7)) return {};
+    for (unsigned i=0;i<ins.raw.prefix_count;++i) {
+        const auto p=ins.raw.prefixes[i].value;
+        if ((p!=0x66 || bits!=16) && (p<0x40 || p>0x4f)) return {};
+    }
+    const auto &imm=ins.raw.imm[0];
+    if (imm.size!=(bits==64 ? 32 : bits)) return {};
+    auto value=imm.is_signed ? static_cast<std::uint64_t>(imm.value.s) : imm.value.u;
+    value&=UINT64_MAX>>(64-imm.size);
+    if (bits==64 && (value>>31)) value|=UINT64_MAX<<32;
+    return value;
+}
+
 // Record uses of a value, not the signedness of its storage. In particular,
 // MOVSX into EAX extends to 32 bits, not to the width of the enclosing RAX.
 struct ReadUses {
@@ -131,6 +155,36 @@ struct Field {
     View choices{};
     ReadUses uses{};
 };
+// Keys are existing fields (root, displacement and width), not printed
+// register names. Keep one physical example per distinct immediate. These
+// are observed sites, not the possible or final values of a field.
+struct Stores {
+    using Site=std::pair<U32,std::uint64_t>;
+    std::map<unsigned,std::vector<Site>> observations;
+    static constexpr unsigned limit=12;
+    void add(unsigned id,U32 ip,const FunctionOp &op) {
+        if (const auto v=immediate_store(op)) {
+            auto &sites=observations[id];
+            if (sites.size()<limit) sites.emplace_back(ip,*v);
+        }
+    }
+    void append(std::string &text,unsigned id,const Field &f) {
+        if (f.write<2 || f.write>limit || f.pointer || f.overlap || f.storage || !f.label.empty()) return;
+        auto it=observations.find(id);
+        if (it==observations.end() || it->second.size()!=f.write) return;
+        auto &sites=it->second;
+        std::sort(sites.begin(),sites.end());
+        if (std::all_of(sites.begin(),sites.end(),[&](auto p){return p.second==sites.front().second;})) return;
+        std::string evidence;
+        for (auto s=sites.begin();s!=sites.end();++s) {
+            if (std::any_of(sites.begin(),s,[&](auto p){return p.second==s->second;})) continue;
+            evidence+=" 0x"+hex_rva(s->second)+"@+"+hex_rva(s->first);
+            if (evidence.size()>160) return;
+        }
+        text+="; static imm-store sites"+evidence;
+    }
+};
+
 struct Path {
     std::string text;
     View record;
@@ -624,6 +678,10 @@ void Project::bind(const Image &image,U32 entry,FunctionCode &code,const FieldCa
     const auto returned=[&](const Path &path) {return !via && path.layout && path.layout!=this;};
     unsigned input_fields=0;
     std::vector<Field> fields;
+    Stores stores;
+    bool show_stores=!via && !go && !image.project && !fn && source.empty() && code.bound &&
+        !code.inferred && !code.windowed && !code.resume_rva && code.partial.empty() &&
+        code.jumps.empty() && code.switches.empty() && code.ops.begin()->first==entry;
     std::map<std::tuple<std::uint64_t,unsigned,unsigned,unsigned>,std::string> alternatives;
     std::vector<Path> paths(1);
     std::map<std::tuple<unsigned,std::int64_t,unsigned>,unsigned> locations;
@@ -692,7 +750,15 @@ void Project::bind(const Image &image,U32 entry,FunctionCode &code,const FieldCa
     // Count edges independently of any folded comparison labels in a cached
     // body. An unknown switch input or back-edge discards ambiguous values.
     std::map<U32,Edge> forward;
+    U32 fallthrough=entry;
     for (const auto &[ip,op]:code.ops) {
+        if (show_stores) {
+            const auto kind=op.ins.meta.category;
+            const bool branch=kind==ZYDIS_CATEGORY_COND_BR || kind==ZYDIS_CATEGORY_UNCOND_BR;
+            if ((fallthrough!=Missing && fallthrough!=ip) || (branch && !op.destination))
+                show_stores=false;
+            fallthrough=falls(image,op) ? ip+op.ins.length : Missing;
+        }
         // The stack check can only retry with the validated input spills.
         // All other backward edges still use the usual loop analysis.
         if (retry && ip==code.ops.rbegin()->first) continue;
@@ -703,6 +769,7 @@ void Project::bind(const Image &image,U32 entry,FunctionCode &code,const FieldCa
             op.ins.meta.category==ZYDIS_CATEGORY_COND_BR || op.ins.meta.category==ZYDIS_CATEGORY_UNCOND_BR))
             project_bases=false;
     }
+    if (fallthrough!=Missing) show_stores=false;
     for (const auto &[ip,table]:code.switches)
         table.each_transfer([&](U32 target,unsigned){++forward[target].expected;});
     for (const auto &[ip,targets]:code.jumps) for (auto target:targets) ++forward[target].expected;
@@ -971,7 +1038,12 @@ void Project::bind(const Image &image,U32 entry,FunctionCode &code,const FieldCa
                 if (!via && !named && ptr.path<=inputs.size() && path.root)
                     field.uses.observe(ip,op,i);
             }
-            if (writes) field.first_write=std::min(field.first_write,ip);
+            if (writes) {
+                field.first_write=std::min(field.first_write,ip);
+                if (show_stores && !i && !named && ptr.path<=inputs.size() && path.root &&
+                    !ptr.load && !ptr.offset && v.mem.base!=ZYDIS_REGISTER_RBP && v.mem.base!=ZYDIS_REGISTER_RSP)
+                    stores.add(pos->second,ip,op);
+            }
             // A live local can name the register itself and takes
             // precedence over a field spelled through a raw register.
             const bool local_result=result && std::ranges::any_of(debug_locals.registers,[&](const auto &r) {
@@ -1245,8 +1317,12 @@ void Project::bind(const Image &image,U32 entry,FunctionCode &code,const FieldCa
         if (field.project_store && !field.overlap && !field.pointer)
             name_base(site.op,site.operand,paths[field.path],!field.delta);
     }
-    for (const auto &field:fields)
-        output.push_back({field.ip,note(field,paths[field.path])});
+    for (unsigned id=0;id<fields.size();++id) {
+        const auto &field=fields[id];
+        auto text=note(field,paths[field.path]);
+        if (show_stores) stores.append(text,id,field);
+        output.push_back({field.ip,std::move(text)});
+    }
     if (!order.empty())
         std::stable_sort(output.begin(),output.end(),[](const auto &a,const auto &b){return a.rva<b.rva;});
     if (!output.empty()) {
