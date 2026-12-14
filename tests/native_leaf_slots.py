@@ -219,6 +219,32 @@ def check(exe, root):
                 code.replace("48 69 c0 e17a14ae", "ba e1 7a 14 ae 48 0f af c2")):  # positive u32
         assert bad != code and " / " not in pe(bad, year), bad
 
+    # A negative signed word still has a nonnegative high byte. With
+    # sample=-256 the result is 255, not -1, and AH < 128 is false.
+    sample = "1010 i32 high(Sample* item, i32 spare)\nSample+4 i16 sample\nSample+6 i8 code\n"
+    word = "0f b7 41 04 "
+    high = "0f b6 c4"
+    expected = "return (u16(item->sample) >> 8)"
+    for body in (word+high, "66 8b 41 04 "+high, "0f b7 49 04 0f b6 c5", "0f b7 51 04 0f b6 c6"):
+        assert pe(body, sample, "", " c3") == expected
+        full, read, asm = run(exe, path, ["decompile 1010", "fields 1010", "asm @1 2"], sample)
+        assert expected+";" in text(full) and text(read) == "item->sample +0x4 read16"
+        assert read["lines"][0]["rva"] == asm["lines"][0]["rva"] == 0x1010
+        assert asm["lines"][1]["rva"] == 0x1014
+    assert pe(word+high+" 8d 04 40", sample, "", " c3") == expected+" * 3"
+    below = word+"80 fc 80 0f 92 c0 0f b6 c0"
+    assert pe(below, sample, "", " c3") == "return ((u16(item->sample) >> 8) < 128)"
+    assert pe(word+high, sample.replace("i16", "u16"), "", " c3") == "return (item->sample >> 8)"
+    assert pe(word+high, sample.replace("i16", "i8"), "", " c3") == "return (mem16[item + 4] >> 8)"
+    assert pe(word+"0f b6 c0", sample, "", " c3") == "return u8(item->sample)"
+    assert pe(word+high+" 25 ff 00 00 00", sample, "", " c3").endswith(" & 255")
+    # A REX selects SPL, not AH. A partial AL write cannot supply AH;
+    # updating either half is outside this single-use word proof.
+    assert "spl" in pe(word+"40 "+high, sample, "", " c3")
+    assert "ah" in pe("8a 41 06 "+high, sample, "", " c3")
+    for update in ("8a 61 06 ", "8a 41 06 "):
+        assert "item->code" in pe(word+update+high, sample, "", " c3")
+
     # The result byte does not determine the comparison width or its sign.
     # Clang sometimes masks its already-boolean result before MOVZX.
     for bits, cmp in ((8, "88 4d f8 38 55 f8 "), (16, "66 89 4d f8 66 39 55 f8 "),

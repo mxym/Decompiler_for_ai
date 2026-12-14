@@ -223,6 +223,62 @@ bool split_exits(const Image &image,const FunctionCode &code,std::uint32_t entry
     return next==*code.bound;
 }
 
+// One named word, immediately consumed through its actual high-byte
+// alias. Leave partial updates and values used on other paths alone.
+bool high_word_result(const FunctionCode &code,const LeafFrame &frame,std::uint32_t entry,unsigned bits) {
+    if (!bits || frame.count<3 || frame.count>5 || frame.early_restore || !code.bound ||
+        code.inferred || code.fragment || code.windowed || code.overlap || code.has_targets ||
+        code.back_edge || !code.jumps.empty() || !code.switches.empty()) return false;
+    std::array<const FunctionOp*,5> ops{};
+    std::size_t n=0;
+    std::uint64_t next=entry;
+    for (const auto &[ip,op]:code.ops) {
+        const auto &ins=op.ins;
+        if (ip!=next || op.incoming || op.non_branch_entry || op.no_return || ins.address_width!=64 ||
+            ins.encoding!=ZYDIS_INSTRUCTION_ENCODING_LEGACY) return false;
+        next+=ins.length;
+        if (ip<frame.body || &op==frame.restore) continue;
+        if (n>=ops.size() || ins.raw.prefix_count>1) return false;
+        if (ins.raw.prefix_count) {
+            const auto p=ins.raw.prefixes[0].value;
+            if (n || ((p&0xf0)!=0x40 && !(p==0x66 && ins.mnemonic==ZYDIS_MNEMONIC_MOV))) return false;
+        }
+        ops[n++]=&op;
+    }
+    if (next!=*code.bound || n!=frame.count || ops[n-1]->ins.mnemonic!=ZYDIS_MNEMONIC_RET ||
+        ops[n-1]->ins.length!=1 || ops[n-1]->ins.meta.branch_type!=ZYDIS_BRANCH_TYPE_NEAR) return false;
+    const auto &load=*ops[0], &use=*ops[1];
+    if (load.ins.operand_count_visible!=2 || use.ins.operand_count_visible!=2 ||
+        (load.ins.mnemonic!=ZYDIS_MNEMONIC_MOV && load.ins.mnemonic!=ZYDIS_MNEMONIC_MOVZX) ||
+        !load.names || load.names->field.empty() || load.ops[0].type!=ZYDIS_OPERAND_TYPE_REGISTER ||
+        load.ops[1].type!=ZYDIS_OPERAND_TYPE_MEMORY || load.ops[1].size!=16) return false;
+    const auto reg=[](const auto &v,ZydisRegister r) {
+        return v.type==ZYDIS_OPERAND_TYPE_REGISTER && v.reg.value==r;
+    };
+    const bool cmp=use.ins.mnemonic==ZYDIS_MNEMONIC_CMP;
+    const auto &high=use.ops[cmp ? 0 : 1];
+    if (high.type!=ZYDIS_OPERAND_TYPE_REGISTER || !high_byte(high.reg.value) ||
+        !slot(high.reg.value) || slot(high.reg.value)!=slot(load.ops[0].reg.value)) return false;
+    if (cmp) {
+        if (n!=5 || use.ops[1].type!=ZYDIS_OPERAND_TYPE_IMMEDIATE ||
+            ops[2]->ins.operand_count_visible!=1 || ops[3]->ins.operand_count_visible!=2 ||
+            !reg(ops[2]->ops[0],ZYDIS_REGISTER_AL) || ops[3]->ins.mnemonic!=ZYDIS_MNEMONIC_MOVZX ||
+            !reg(ops[3]->ops[0],ZYDIS_REGISTER_EAX) || !reg(ops[3]->ops[1],ZYDIS_REGISTER_AL)) return false;
+        const auto m=ops[2]->ins.mnemonic;
+        return m==ZYDIS_MNEMONIC_SETB || m==ZYDIS_MNEMONIC_SETNB ||
+               m==ZYDIS_MNEMONIC_SETBE || m==ZYDIS_MNEMONIC_SETNBE;
+    }
+    if (bits<=8 || use.ins.mnemonic!=ZYDIS_MNEMONIC_MOVZX || !reg(use.ops[0],ZYDIS_REGISTER_EAX))
+        return false;
+    // A scale of the extracted byte (at most 9 * 255) is exact.
+    if (n==3) return true;
+    const auto &scale=*ops[2];
+    return n==4 && scale.ins.mnemonic==ZYDIS_MNEMONIC_LEA && scale.ins.operand_count_visible==2 &&
+           reg(scale.ops[0],ZYDIS_REGISTER_EAX) &&
+           scale.ops[1].type==ZYDIS_OPERAND_TYPE_MEMORY && scale.ops[1].mem.base==ZYDIS_REGISTER_RAX &&
+           scale.ops[1].mem.index==ZYDIS_REGISTER_RAX && !scale.ops[1].mem.disp.value;
+}
+
 LeafFrame leaf_frame(const FunctionCode &code,std::uint32_t entry,const Image *integer_image=nullptr) {
     LeafFrame plain{entry,code.ops.size()};
     if (!plain.count || code.overlap || code.back_edge) return plain;
@@ -317,6 +373,7 @@ struct State {
     std::size_t eager_reads=0; // CMOV's source is read even when not selected
     std::array<std::uint32_t,6> backward{};
     unsigned backward_count=0;
+    bool high_word=false;
     const FunctionOp *restore=nullptr;
     const FunctionOp *early_restore=nullptr;
     const CallFrame *call=nullptr;
@@ -359,7 +416,10 @@ std::optional<Value> read_reg(const State &s, ZydisRegister reg) {
             const auto n=(src.maximum>>8)&255;
             return Value{number(n),8,{},0,Atom,n,false,64,true};
         }
-        const auto word=narrow(src,16);
+        auto word=narrow(src,16);
+        // AH, CH and DH extract bits 15:8, not a signed right shift.
+        // The name replacing a single read can denote a signed short.
+        if (s.high_word) word.text=cast(16,low_term(word,16,0));
         return Value{"("+word.text+" >> 8)",8,{},0,Atom,word.maximum>>8};
     }
     auto value = narrow(s.regs[*id], bits);
@@ -2436,6 +2496,7 @@ std::optional<std::string> leaf_return(const FunctionCode &code, std::uint32_t e
     state.restore=frame.restore;
     state.early_restore=frame.early_restore;
     state.image=image;
+    state.high_word=types && high_word_result(code,frame,entry,declared_width);
     // Limit stack parameter names to complete, unframed integer leaves.
     // The evaluator rejects calls, stores and writes to RSP. Its use
     // after a call or for an untyped leaf must keep raw stack addresses.
