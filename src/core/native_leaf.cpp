@@ -54,6 +54,15 @@ struct Value {
     unsigned available = 64;
     bool literal = false; // maximum is the immediate itself, not just a bound
     Predicate predicate = Predicate::None; // 0 or 1 within the known low slice
+    // Original width of an input that may acquire a signed name.
+    // Only copies/zero extensions keep this; arithmetic builds a new Value.
+    unsigned char input_bits=0, pending_bits=0;
+    // A narrower declaration says nothing about the other bits in an
+    // ABI slot. Wait for the machine to select a covered slice.
+    void mark_input(unsigned bits) {
+        if (width<=bits) input_bits=static_cast<unsigned char>(width);
+        else pending_bits=static_cast<unsigned char>(bits);
+    }
     std::optional<Division> division;
     std::optional<Choice> choice;
 };
@@ -103,6 +112,7 @@ Value narrow(Value v, unsigned bits) {
         if (v.choice) return choice(bits,std::move(v.choice->condition),v.choice->yes,v.choice->no);
         const auto precedence=bits<=v.low_width ? v.precedence : Atom;
         auto low=modular(bits,low_term(v,bits,0),precedence);
+        if (v.input_bits || v.pending_bits) low.mark_input(v.input_bits ? v.input_bits : v.pending_bits);
         if (bits==32 && v.division && v.division->step==Division::SignedHigh)
             low.division=std::move(v.division);
         return low;
@@ -111,8 +121,11 @@ Value narrow(Value v, unsigned bits) {
     // Preserve a zero-extended input before a wider machine operation.
     if (bits == 64 && v.width < bits) {
         const bool unwrap=v.low_width>=v.width;
+        // If a narrower cast stays inside v.text it already makes the
+        // input unsigned, so a later shift need not repeat it.
+        const auto input=unwrap || !v.low_width ? v.input_bits : static_cast<unsigned char>(0);
         return {cast(bits,v.text),bits,unwrap ? std::move(v.low_expression) : std::move(v.text),
-                v.width,unwrap ? v.precedence : Atom,v.maximum,false,64,v.literal,v.predicate};
+                v.width,unwrap ? v.precedence : Atom,v.maximum,false,64,v.literal,v.predicate,input};
     }
     v.width = bits;
     return v;
@@ -279,12 +292,17 @@ struct State {
     const Image *image=nullptr;
     const Project *sysv_inputs=nullptr;
     const Project *input_names=nullptr;
+    const Project *shift_names=nullptr;
     std::uint32_t entry=0;
     unsigned narrow_result=0;
-    explicit State(bool sysv_abi) : sysv(sysv_abi) {
+    explicit State(bool sysv_abi,const Project *types=nullptr,std::uint32_t start=0)
+        : sysv(sysv_abi),shift_names(types),entry(start) {
         static constexpr unsigned sysv_slots[]={7,8,2,1,3,4};
-        for (unsigned i=0;i<(sysv ? 6u : 4u);++i)
-            regs[sysv ? sysv_slots[i] : i+1].text="arg"+std::to_string(i+1);
+        for (unsigned i=0;i<(sysv ? 6u : 4u);++i) {
+            auto &arg=regs[sysv ? sysv_slots[i] : i+1];
+            arg.text="arg"+std::to_string(i+1);
+            if (types) arg.mark_input(types->parameter(entry,i).bits);
+        }
     }
     bool writable(unsigned id) const { return sysv || id<7; }
 };
@@ -351,7 +369,11 @@ std::optional<Value> operand(const State &s, const ZydisDecodedOperand &op, unsi
         op.mem.base == ZYDIS_REGISTER_RSP && op.mem.index == ZYDIS_REGISTER_NONE &&
         op.mem.segment == ZYDIS_REGISTER_SS && op.mem.disp.value >= 40 && !(op.mem.disp.value % 8) &&
         op.size && op.size <= 64) {
-        return narrow({"arg" + std::to_string(op.mem.disp.value / 8),64}, op.size);
+        const auto index=op.mem.disp.value/8;
+        Value arg{"arg"+std::to_string(index),64};
+        if (s.shift_names && index<=UINT32_MAX)
+            arg.mark_input(s.shift_names->parameter(s.entry,static_cast<unsigned>(index-1)).bits);
+        return narrow(std::move(arg),op.size);
     }
     if (op.type == ZYDIS_OPERAND_TYPE_IMMEDIATE) {
         auto n = op.imm.value.u;
@@ -721,14 +743,18 @@ std::optional<Value> read_value(State &s,const FunctionOp &op,unsigned index,uns
         if (s.sysv_inputs->parameter(s.entry,arg-1).bits==v.size) {
             auto token=read_marker(s.reads.size());
             s.reads.push_back({ip,"arg"+std::to_string(arg)});
-            return Value{std::move(token),v.size};
+            Value value{std::move(token),v.size};
+            if (s.shift_names) value.mark_input(v.size);
+            return value;
         }
     }
     auto addr=address(s,op,true,index,ip);
     if (!addr || addr->text.size()>200) return {};
     auto token=read_marker(s.reads.size());
     s.reads.push_back({ip,"mem"+std::to_string(v.size)+"["+addr->text+"]"});
-    return Value{std::move(token),v.size};
+    Value value{std::move(token),v.size};
+    if (s.shift_names && op.names && !op.names->field.empty()) value.mark_input(v.size);
+    return value;
 }
 
 // Materialize only the prefix belonging to this guard. Reads inherited
@@ -982,16 +1008,26 @@ std::optional<Value> compute(const FunctionOp &op, State &s,std::uint32_t ip=0,c
     case ZYDIS_MNEMONIC_SHL:
     case ZYDIS_MNEMONIC_SHR:
     case ZYDIS_MNEMONIC_SAR: {
-        // A byte or word would otherwise promote to signed int before a
-        // left shift, which can overflow before the result is truncated.
-        const auto source = m == ZYDIS_MNEMONIC_SAR ? signed_term(*a) :
-                            m == ZYDIS_MNEMONIC_SHL && width < 32 ? cast(32, a->text) : a->text;
+        // Project::name_values can turn a raw register or read into a
+        // signed argument/field. SHR and SHL consume its unsigned bits
+        // *before* shifting. Keep any preceding MOVZX/EAX zero extension.
+        // Exact unsigned atoms lose the redundant inner cast at naming.
+        auto source=m==ZYDIS_MNEMONIC_SAR ? signed_term(*a) : a->text;
+        if (m!=ZYDIS_MNEMONIC_SAR) {
+            if (a->input_bits) {
+                source=cast(a->input_bits,low_term(*a,a->input_bits,0));
+            }
+            // Byte/word left shifts would otherwise promote to signed int.
+            if (m==ZYDIS_MNEMONIC_SHL && (width<32 || (width==32 && a->input_bits && a->input_bits<32)))
+                source=cast(32,source);
+        }
         const auto &count=op.ops[1];
         const unsigned mask=width==64 ? 63 : 31;
         const bool fixed=count.type==ZYDIS_OPERAND_TYPE_IMMEDIATE;
         const unsigned shift=fixed ? count.imm.value.u & mask : 0;
         if (m==ZYDIS_MNEMONIC_SHR && width>=32 && shift==width-1u) {
-            auto result=predicate_value(signed_term(*a)+" < 0",width,64,Predicate::Comparison);
+            const auto term=a->input_bits && a->input_bits<width ? cast(width,source,true) : signed_term(*a);
+            auto result=predicate_value(term+" < 0",width,64,Predicate::Comparison);
             // The correction uses the product's sign, not necessarily
             // the input's. Retain its scale through the low dword read.
             if (width==64 && a->division && a->division->step==Division::SignedProduct)
@@ -1009,6 +1045,8 @@ std::optional<Value> compute(const FunctionOp &op, State &s,std::uint32_t ip=0,c
         if (m==ZYDIS_MNEMONIC_SHR && shift && a->division && a->division->step==Division::UnsignedProduct) {
             if (auto value=quotient(*a->division,width,shift)) return value;
         }
+        if (m!=ZYDIS_MNEMONIC_SAR && width==64 && a->input_bits && a->input_bits<64)
+            source=cast(64,source);
         const auto amount=fixed ? std::to_string(shift) :
             "("+b->text+" & "+std::to_string(mask)+")";
         auto expr=source+(m==ZYDIS_MNEMONIC_SHL ? " << " : " >> ")+amount;
@@ -1091,14 +1129,14 @@ struct ScalarSlots {
         const auto first=state.sysv ? 8 : 40;
         if (*at<first || *at-first>=64*8 || *at%8) return {};
         const unsigned arg=(state.sysv ? 7u : 5u)+static_cast<unsigned>((*at-first)/8);
-        std::string text;
-        if (types && types->parameter(entry,arg-1).bits==v.size)
-            text=narrow({"arg"+std::to_string(arg),64},v.size).text;
-        else {
-            unnamed_input=true;
-            text="mem"+std::to_string(v.size)+"[entry_rsp + "+std::to_string(*at)+"]";
+        if (types && types->parameter(entry,arg-1).bits==v.size) {
+            auto text=narrow({"arg"+std::to_string(arg),64},v.size).text;
+            Value value{bind(ip,std::move(text)),v.size};
+            if (state.shift_names && v.size==64) value.input_bits=64;
+            return value;
         }
-        return Value{bind(ip,std::move(text)),v.size};
+        unnamed_input=true;
+        return Value{bind(ip,"mem"+std::to_string(v.size)+"[entry_rsp + "+std::to_string(*at)+"]"),v.size};
     }
 
     bool store(const FunctionOp &op,std::uint32_t ip,bool branch) {
@@ -1133,8 +1171,11 @@ struct ScalarSlots {
         if (!value || value->width!=v.size || value->text.size()>240) return false;
         // On a diamond the two right-hand sides stay values until we can
         // bind the *joined* definition, never a definition from one arm.
-        if (!branch && (!spill || source_names.contains(ip)))
+        if (!branch && (!spill || source_names.contains(ip))) {
+            const bool input=value->input_bits==64;
             *value=Value{bind(ip,expression(*value)),v.size};
+            if (input) value->input_bits=64;
+        }
         slots.push_back({*at,v.size,v.mem.base,std::move(*value)});
         return true;
     }
@@ -2278,6 +2319,11 @@ bool independent_result(const FunctionCode &code,bool include_jumps,bool include
 std::optional<std::string> leaf_return(const FunctionCode &code, std::uint32_t entry,bool sysv,
                                        std::vector<NativeLine> &fields,const Image *image,unsigned declared_width) {
     if (!code.partial.empty() || code.ops.size()>64 || independent_result(code)) return {};
+    const auto *types=code.automatic_types ? code.automatic_types.get() : (image ? image->project.get() : nullptr);
+    const auto *named=types && std::any_of(code.ops.begin(),code.ops.end(),[](const auto &row) {
+        const auto m=row.second.ins.mnemonic;
+        return m==ZYDIS_MNEMONIC_SHR || m==ZYDIS_MNEMONIC_SHL;
+    }) && types->typed(entry) ? types : nullptr;
     if (image && std::any_of(code.ops.begin(),code.ops.end(),[](const auto &row) {
             const auto &op=row.second;
             return (op.ins.mnemonic==ZYDIS_MNEMONIC_MOV && frame_slot(op.ops[0],op.ins.address_width)) ||
@@ -2285,14 +2331,13 @@ std::optional<std::string> leaf_return(const FunctionCode &code, std::uint32_t e
                     op.ops[1].mem.base==ZYDIS_REGISTER_RBP);
         })) {
         if (const auto frame=ScalarFrame::find(code,*image,entry)) {
-            const auto *types=code.automatic_types ? code.automatic_types.get() : image->project.get();
-            ScalarSlots locals{*frame,types,entry,State(sysv)};
+            ScalarSlots locals{*frame,types,entry,State(sysv,named,entry)};
             if (auto result=locals.run(*image,code,declared_width,fields)) return result;
         }
     }
     unsigned fuel = 128;
     const auto frame=leaf_frame(code,entry,image);
-    State state(sysv);
+    State state(sysv,named,entry);
     state.restore=frame.restore;
     state.early_restore=frame.early_restore;
     state.image=image;
@@ -2301,9 +2346,8 @@ std::optional<std::string> leaf_return(const FunctionCode &code, std::uint32_t e
     // after a call or for an untyped leaf must keep raw stack addresses.
     if (sysv && image && declared_width && !frame.restore && !code.fragment &&
         !code.overlap && !code.has_targets && !code.ops.empty() && code.ops.begin()->first==entry) {
-        state.sysv_inputs=code.automatic_types ? code.automatic_types.get() : image->project.get();
+        state.sysv_inputs=types;
     }
-    state.entry=entry;
     state.input_names=code.automatic_types.get();
     if (!state.input_names && image && image->project && image->project->typed(entry))
         state.input_names=image->project.get();

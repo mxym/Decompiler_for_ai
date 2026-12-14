@@ -70,6 +70,42 @@ def check(exe, root):
                 dword+"66 99", dword+"99", dword+"48 99"):
         assert "[rbp" in pe(bad)
 
+    # The unsigned operation is on the input bits, not just the result.
+    # For ticks=-1, SHR yields 2**63-1 while SAR keeps all 64 bits set.
+    def shift(code, sig):
+        return pe(code, sig, "", " c3")
+
+    ticks = "1010 u64 half(i64 ticks)\n"
+    half = "48 89 c8 48 d1 e8"
+    assert shift(half, ticks) == "return (u64(ticks) >> 1)"
+    assert shift(half, ticks.replace("i64", "u64")) == "return (ticks >> 1)"
+    assert shift(half, "1010 u64 half()\n") == "return (arg1 >> 1)"
+    assert shift(half, ticks.replace("i64", "i16")) == "return (ticks >> 1)"
+    assert shift("48 89 c8 48 d1 f8", ticks) == "return u64(i64(ticks) >> 1)"
+    assert shift("48 89 c8 48 c1 e0 3f", ticks) == "return u64(u64(ticks) << 63)"
+    assert shift("48 89 c8 48 c1 e8 41", ticks) == "return (u64(ticks) >> 1)"
+    variable = "1010 u64 total(i64 n, i64 x)\n"
+    assert shift("48 89 d0 48 d3 e8", variable) == "return (u64(x) >> (u8(n) & 63))"
+    assert pe("48 89 4d f8 48 c1 6d f8 09 48 8b 45 f8", ticks).splitlines() == [
+        "local1 = (u64(ticks) >> 9)", "return local1"]
+    fifth = "1010 u64 total(u64 a, u64 b, u64 c, u64 d, i64 ticks)\n"
+    assert shift("55 48 89 e5 48 8b 45 30 48 c1 e8 21 5d", fifth).splitlines() == [
+        "local1 = ticks", "return (u64(local1) >> 33)"]
+
+    # A negative dword from a named field is zero-extended by EAX before
+    # RAX shifts. MOVSXD has a different bit pattern; MOV AL lacks high bits.
+    meter = "1010 u64 band(Meter* a)\n"
+    field = meter+"Meter+0 i32 units\n"
+    assert shift("8b 01 48 c1 e8 0c", field) == "return (u64(u32(a->units)) >> 12)"
+    assert shift("8b 01 48 c1 e8 0c", meter) == "return (u64(mem32[a]) >> 12)"
+    assert shift("8b 01 c1 e8 21", field) == "return (u32(a->units) >> 1)"
+    assert shift("48 63 01 48 d1 e8", field) == "return (u64(i32(a->units)) >> 1)"
+    assert "return" not in shift("8a 01 48 d1 e8", field.replace("i32", "i8"))
+    word_field = field.replace("i32", "i16")
+    assert shift("0f b7 01 c1 e8 1f", word_field) == "return (i32(u16(a->units)) < 0)"
+    assert shift("0f b7 01 c1 e0 1e", word_field) == "return u32(u32(u16(a->units)) << 30)"
+    assert shift("0f b7 c1 c1 e0 1e", "1010 u32 band(i16 n)\n") == "return u32(u32(u16(n)) << 30)"
+
     # A negative reciprocal occurs in leap-year arithmetic. The SHR must
     # extract the product sign, not the sign of the original year.
     year = "1010 u32 adjust(i32 year)\n"
