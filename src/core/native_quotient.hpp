@@ -4,6 +4,21 @@
 #include <optional>
 
 namespace dfa::native {
+// The sign correction turns floor(x*m/S) into trunc(x/d) only when
+// 0 < x*(d*m-S)/(d*S) < 1/d for positive magnitudes. A positive
+// reciprocal can reach equality at INT_MIN: 1-ceil(|x|*m/S) still
+// gives the right result there. A negative reciprocal cannot.
+constexpr std::optional<std::uint32_t> signed_high_divisor(std::uint64_t m,unsigned shift,bool negative) {
+    if (!m || m>UINT32_MAX || shift<32 || shift>=64) return {};
+    const auto scale=UINT64_C(1)<<shift;
+    const auto d=(scale+m-1)/m;
+    if (d<2 || d>INT32_MAX) return {};
+    const auto error=d*m-scale;
+    const auto limit=scale>>31;
+    if (!error || error>limit || (negative && error==limit)) return {};
+    return static_cast<std::uint32_t>(d);
+}
+
 // u = x >> pre, h = high64(u * m). The only admitted numerators are
 // h and h + ((u-h) >> 1), with full-width unsigned operands throughout.
 constexpr std::optional<std::uint64_t> high_divisor(std::uint64_t m,unsigned shift,

@@ -5,6 +5,7 @@
 #include "native_decode.hpp"
 #include "native_noreturn.hpp"
 #include "native_rich_cycle.hpp"
+#include "native_leaf_slots.hpp"
 #include "native_use.hpp"
 #include "native_xref_decode.hpp"
 #include <algorithm>
@@ -4855,6 +4856,8 @@ NativeAnswer explain_function(const Image &image, std::uint32_t start, std::opti
         if (!leaf && !width && !fp_width) fields=field_stores(code,start,image.sysv_abi());
         if (!no_result && !fp_width && !leaf && fields.empty())
             leaf=call_result(image,code,start,fields,width);
+        if (!no_result && !fp_width && !leaf && fields.empty())
+            leaf=scalar_flow(image,code,start,width,fields);
         if (leaf && width<64) narrow_result=width;
         if (!image.sysv_abi() && (!fields.empty() || (leaf && (float_result.bits || leaf->find("arg")!=leaf->npos))) &&
             image.vectorcall_entry(start)) {
@@ -4900,7 +4903,8 @@ NativeAnswer explain_function(const Image &image, std::uint32_t start, std::opti
                 const auto &text = fields[i].text;
                 if (i > first) line.text += '\n';
                 line.text += text;
-                if (mode == NativeMode::Decompile) line.text += text == "ret" ? "();" : ";";
+                if (mode == NativeMode::Decompile && !text.ends_with('{') && !text.ends_with('}'))
+                    line.text += text == "ret" ? "();" : ";";
                 if (notes) {
                     const auto index=order.empty() ? i : std::size_t(std::find(order.begin(),order.end(),i)-order.begin());
                     row_comments(*notes,code,line,index,fields.size(),[&](std::size_t j){

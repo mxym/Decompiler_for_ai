@@ -19,8 +19,9 @@ struct ScalarFrame {
     ZydisRegister scratch=ZYDIS_REGISTER_NONE;
     bool pushed_word=false;
 
-    static std::optional<ScalarFrame> find(const FunctionCode &code, const Image &image, std::uint32_t entry) {
-        if (code.inferred || code.fragment || code.windowed || code.overlap || code.back_edge ||
+    static std::optional<ScalarFrame> find(const FunctionCode &code, const Image &image, std::uint32_t entry,
+                                           bool allow_cycles=false) {
+        if (code.inferred || code.fragment || code.windowed || code.overlap || (code.back_edge && !allow_cycles) ||
             !code.bound || code.ops.size()<3 || !code.partial.empty() ||
             (image.has_entry() && image.pe.entry_rva==entry)) return {};
         if (image.sysv_abi()) {
@@ -173,4 +174,9 @@ struct ScalarFrame {
         return !out.empty();
     }
 };
+
+// Build a local SSA graph only for a fully decoded, balanced frame.
+// Failure never publishes a prefix of a partially translated function.
+std::optional<std::string> scalar_flow(const Image &,const FunctionCode &,std::uint32_t entry,
+                                       unsigned result_width,std::vector<NativeLine> &rows);
 } // namespace dfa::native
