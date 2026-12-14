@@ -368,6 +368,7 @@ struct State {
     unsigned stack_reads=0; // Win64 stack arguments do not carry individual read markers.
     std::array<Value, 9> regs;
     std::optional<Comparison> cmp;
+    bool guarded_bytes=false; // whole-leaf proof: unsigned guard and optional byte fallback
     std::vector<NativeLine> reads;
     std::size_t bound_reads=0; // reads that dominate both arms of a branch
     std::size_t eager_reads=0; // CMOV's source is read even when not selected
@@ -811,6 +812,89 @@ std::optional<Value> combine_predicates(const FunctionOp &op,const State &s) {
     return predicate_value(term(a)+symbol+term(b),width,complete ? 64u : 8u,form);
 }
 
+// Recover the byte interpretation only as a unit. Correcting MOVZX on
+// its own can expose a wrong signed guard (and an unexecuted load).
+//   [constant] CMP [constant] JA tail; load; tail: [POP RBP;] RET
+//   CMP JA taken; load; RET; [padding]; taken: constant; RET
+// A constant is a full MOV EAX,imm32; it preserves both CF and ZF.
+bool guarded_byte_return(const FunctionCode &code,const Image &image,const Project &types,
+                         const LeafFrame &frame,std::uint32_t entry) {
+    const bool split=frame.count==6;
+    if ((!split && frame.count!=5) || frame.early_restore || (split && frame.restore) ||
+        !code.has_targets || code.inferred || code.fragment || code.windowed || code.back_edge ||
+        code.overlap || !code.bound || *code.bound<=entry || !code.jumps.empty() ||
+        !code.switches.empty() || !code.field_casts.empty() || types.mixed_read_names()) return false;
+    // Avoid an ambiguous cast spelling; keep the established local
+    // allocator for parameter names such as v1.
+    const auto arg=types.parameter(entry,0);
+    if (arg.bits!=64 || arg.reference || arg.name.empty() || arg.name=="u8" ||
+        !types.parameter(entry,1).name.empty()) return false;
+    const auto home=image.function_home(entry);
+    if (!home || home->first!=entry || home->second!=*code.bound ||
+        !image.contiguous_code(entry,*code.bound-entry)) return false;
+
+    std::array<const FunctionOp *,6> body{};
+    std::size_t n=0;
+    auto next=std::uint64_t{entry};
+    for (const auto &[ip,op]:code.ops) {
+        const auto &ins=op.ins;
+        if (op.non_branch_entry || op.no_return || ins.address_width!=64 ||
+            ins.encoding!=ZYDIS_INSTRUCTION_ENCODING_LEGACY) return false;
+        if (ip!=next) {
+            // Discovery omits unreachable alignment after the first RET.
+            // Prove a single padding instruction, not an arbitrary gap.
+            if (!split || n!=4 || ip<next || ip-next>ZYDIS_MAX_INSTRUCTION_LENGTH) return false;
+            ZydisDecodedInstruction pad;
+            if (!intel_decoder().read(image.at(static_cast<std::uint32_t>(next),true),pad,nullptr) ||
+                pad.mnemonic!=ZYDIS_MNEMONIC_NOP || pad.raw.prefix_count || pad.length!=ip-next) return false;
+        }
+        next=std::uint64_t{ip}+ins.length;
+        if (ip<frame.body || &op==frame.restore) continue;
+        if (n>=frame.count || ins.raw.prefix_count) return false;
+        body[n++]=&op;
+    }
+    if (n!=frame.count || next!=*code.bound) return false;
+
+    auto *cmp=body[0], *constant=body[split ? 4 : 1];
+    if (!split && cmp->ins.mnemonic==ZYDIS_MNEMONIC_MOV) std::swap(cmp,constant);
+    const auto &jump=*body[split ? 1 : 2], &load=*body[split ? 2 : 3];
+    const auto *target=split ? constant : (frame.restore ? frame.restore : body[n-1]);
+    if (jump.ins.mnemonic!=ZYDIS_MNEMONIC_JNBE || !jump.direct || jump.destination!=target ||
+        target->incoming!=1) return false;
+    for (const auto &[ip,op]:code.ops)
+        if (op.incoming && (&op!=target || ip!=*jump.direct)) return false;
+    const auto ret=[](const FunctionOp *op) {
+        return op->ins.mnemonic==ZYDIS_MNEMONIC_RET && op->ins.length==1 &&
+               !op->ins.operand_count_visible && op->ins.meta.branch_type==ZYDIS_BRANCH_TYPE_NEAR;
+    };
+    const auto eax=[](const FunctionOp &op) {
+        return op.ins.operand_count_visible==2 && op.ops[0].type==ZYDIS_OPERAND_TYPE_REGISTER &&
+               op.ops[0].reg.value==ZYDIS_REGISTER_EAX;
+    };
+    if (!ret(body[n-1]) || (split && !ret(body[3])) ||
+        constant->ins.mnemonic!=ZYDIS_MNEMONIC_MOV || !eax(*constant) ||
+        constant->ops[1].type!=ZYDIS_OPERAND_TYPE_IMMEDIATE || constant->ops[1].size!=32 ||
+        cmp->ins.mnemonic!=ZYDIS_MNEMONIC_CMP || cmp->ins.operand_count_visible!=2 ||
+        cmp->ops[1].type!=ZYDIS_OPERAND_TYPE_IMMEDIATE || cmp->ops[1].size!=8 || !eax(load)) return false;
+
+    // Two distinct named fields, respectively read once before and once
+    // strictly below the guard. No intervening operation redefines arg1.
+    const auto base=image.sysv_abi() ? ZYDIS_REGISTER_RDI : ZYDIS_REGISTER_RCX;
+    const auto member=[&](const FunctionOp &op,unsigned i,unsigned width) {
+        const auto &v=op.ops[i];
+        return op.names && !op.names->floating_bits && op.names->field.starts_with(arg.name) &&
+               std::string_view(op.names->field).substr(arg.name.size()).starts_with("->") &&
+               v.type==ZYDIS_OPERAND_TYPE_MEMORY && v.size==width && v.actions==ZYDIS_OPERAND_ACTION_READ &&
+               v.mem.type==ZYDIS_MEMOP_TYPE_MEM && v.mem.base==base && v.mem.index==ZYDIS_REGISTER_NONE &&
+               v.mem.segment==ZYDIS_REGISTER_DS && v.mem.disp.value>=0;
+    };
+    if (!member(*cmp,0,8) ||
+        !((load.ins.mnemonic==ZYDIS_MNEMONIC_MOVZX && member(load,1,8)) ||
+          (load.ins.mnemonic==ZYDIS_MNEMONIC_MOV && member(load,1,32)))) return false;
+    const auto g=cmp->ops[0].mem.disp.value, h=load.ops[1].mem.disp.value;
+    return g<h || g-h>=load.ops[1].size/8;
+}
+
 // Each load has its own identity, even when two operands use the same address.
 // Keep the marker short until the final expression and its ordering are known.
 std::string read_marker(std::size_t i) { return "@read@"+std::to_string(i); }
@@ -844,6 +928,9 @@ std::optional<Value> read_value(State &s,const FunctionOp &op,unsigned index,uns
     if (!addr || addr->text.size()>200) return {};
     auto token=read_marker(s.reads.size());
     s.reads.push_back({ip,"mem"+std::to_string(v.size)+"["+addr->text+"]"});
+    // Keep the exact read marker. Only the first is bound eagerly;
+    // the second remains inside the lazy arm through name substitution.
+    if (s.guarded_bytes && v.size==8) token=cast(8,token);
     Value value{std::move(token),v.size};
     if (s.shift_names && op.names && !op.names->field.empty()) value.mark_input(v.size);
     return value;
@@ -2504,6 +2591,8 @@ std::optional<std::string> leaf_return(const FunctionCode &code, std::uint32_t e
         !code.overlap && !code.has_targets && !code.ops.empty() && code.ops.begin()->first==entry) {
         state.sysv_inputs=types;
     }
+    state.guarded_bytes=declared_width==32 && image && types && types->typed(entry) &&
+                        guarded_byte_return(code,*image,*types,frame,entry);
     state.input_names=code.automatic_types.get();
     if (!state.input_names && image && image->project && image->project->typed(entry))
         state.input_names=image->project.get();

@@ -278,6 +278,42 @@ def check(exe, root):
     assert pe(add, arg) == "local1 = fee\nreturn u64(a + local1)"
     assert "mem64[entry_rsp + 40]" in pe(add, arg.replace("u64 fee", "u32 fee"))
     assert "mem64[entry_rsp + 40]" in pe(add, "")
+    # The guard and the returned byte must agree. A signed -125
+    # represents 131: read code for 131, but not for 132. A code of -1
+    # on the first path returns 255, distinct from the other path's -1.
+    gate = "1010 i32 detour(Stop* fare)\nStop+0 i8 zone\nStop+4 i8 code\nStop+8 u32 due\n"
+    compare, preset = "80 39 83 ", "b8 ff ff ff ff "
+    read = "0f b6 41 04 "
+    guarded = preset+compare+"77 04 "+read
+    correct = "v1 = fare->zone\nreturn (u8(v1) > 131 ? 0xffffffff : u8(fare->code))"
+    assert pe(guarded, gate, "", "c3") == correct
+    assert pe(guarded, gate, "55 48 89 e5 ", "5d c3") == correct
+    assert pe(guarded, gate.replace("i8", "u8"), "", "c3") == (
+        "v1 = fare->zone\nreturn (v1 > 131 ? 0xffffffff : fare->code)")
+    # MOV between CMP and JA preserves both CF and ZF; the dword load
+    # on fallthrough needs no extension of its own.
+    assert pe(compare+preset+"77 03 8b 41 08 ", gate, "", "c3") == (
+        "v1 = fare->zone\nreturn (u8(v1) > 131 ? 0xffffffff : fare->due)")
+    gap = "0f 1f 44 00 00 "
+    split = compare+"77 0a "+read+"c3 "+gap+preset
+    assert pe(split, gate, "", "c3") == correct
+    full, first, cmp_row, second, branch_row, fields, value_row = run(
+        exe, path, ["decompile 1010", "explain 1010 1", "asm @1 1",
+                    "explain 1010 1 1", "asm @1 1", "fields 1010", "asm @2 1"], gate)
+    assert text(full).splitlines() == [s+";" for s in correct.splitlines()]
+    assert [text(first), text(second)] == correct.splitlines()
+    assert [x["lines"][0]["rva"] for x in (first, cmp_row, second, branch_row, value_row)] == [
+        0x1010, 0x1010, 0x1013, 0x1013, 0x1015]
+    assert [x["rva"] for x in fields["lines"]] == [0x1010, 0x1015]
+    # Reject a non-padding gap, uncertain load width or different sink
+    # as a unit. Neither cast should appear without the whole proof.
+    for code, sig in ((split.replace(gap, "b8 01 00 00 00 "), gate),
+                      (guarded, gate.replace("i8 code", "i16 code")),
+                      (guarded, gate.replace("i32", "i16")),
+                      (guarded.replace("0f b6", "0f be"), gate)):
+        assert "u8(" not in pe(code, sig, "", "c3")
+    assert "u8(v1)" not in pe(compare+"31 c0 77 04 "+read, gate, "", "c3")
+
     # Every incoming load has its own row even if the first copy is dead.
     twice = "89 4d fc 8b 45 30 8b 45 30 03 45 fc"
     assert pe(twice, arg.replace("u64", "u32")) == "local1 = fee\nlocal2 = fee\nreturn u32(local2 + a)"
