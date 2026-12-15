@@ -12,7 +12,84 @@
 #include <cstring>
 #include <fstream>
 #include <future>
+#include <initializer_list>
 #include <random>
+
+bool check_local_transfers() {
+    using namespace dfa::native;
+    // Check a freshly assigned callback and direction-specific guards
+    // in one immutable graph, including a separate dependency page.
+    std::vector<std::uint8_t> bytes(0x12000),previous(bytes.size());
+    auto add=[&](unsigned at,std::initializer_list<std::uint8_t> data) {
+        std::copy(data.begin(),data.end(),bytes.begin()+at);
+        const auto size=static_cast<unsigned>(data.size());
+        previous[at+size]=static_cast<std::uint8_t>(size);
+        return at+size;
+    };
+    auto address=[&](unsigned at,std::uint8_t reg,unsigned target) {
+        const auto end=add(at,{0x48,0x8d,reg,0,0,0,0});
+        const auto disp=target-end;
+        std::memcpy(bytes.data()+at+3,&disp,4);
+        return end;
+    };
+    auto ip=address(0x1000,0x1d,0x11000); // rbx = &slot
+    for (unsigned i=0;i<192;++i) ip=add(ip,{0x8b,0x0e}); // mov ecx,[rsi]
+    ip=address(ip,0x05,0x1800); // rax = &handler
+    const auto site=add(ip,{0x48,0x89,0x03}); // mov [rbx],rax
+    add(site,{0xff,0x13});
+    add(0xfff8,{0x31,0xc9}); // xor ecx,ecx
+    add(0xfffa,{0x0f,0x85,7,0,0,0}); // jne 10007
+    const auto join=address(0x10000,0x1d,0x1900);
+    add(join,{0xff,0xd3});
+    const auto set=address(0x10400,0x1d,0x1800);
+    const auto branch=add(set,{0x31,0xc9});
+    const auto next=add(branch,{0x74,0x00}); // Taken edge and fall-through share an address.
+    add(next,{0xff,0xd3});
+    bytes[0x1800]=bytes[0x1900]=0xc3;
+    Image image(bytes);
+    image.pe.image_size=0x12000;
+    image.pe.image_base=0x400000;
+    image.pe.sections.push_back({".text",0x1000,0x10000,0x1000,0x10000,0x60000020});
+    image.pe.sections.push_back({".data",0x11000,0x1000,0x11000,0x1000,0xc0000040});
+    xref::FilePointers slots(image);
+    xref::TransferDecode decoded;
+    bool extra_root=false;
+    xref::TransferPaths paths{
+        [&](std::uint32_t at) {return at<previous.size() ? unsigned(previous[at]) : 0u;},
+        [&](std::uint32_t at) {return at==0x1000 || (extra_root && at==site);},
+        [&](std::uint32_t at,const auto &visit) {
+            if (at==join) visit(0xfffa);
+            if (at==next) visit(branch);
+            return true;
+        }
+    };
+    paths.decoded=&decoded;
+    auto resolve=[&](unsigned at,xref::PointerSource src) {
+        decoded.next_site();
+        return paths.resolve(image,slots,at,src);
+    };
+    // A store can leave RBX unchanged but define [RBX]. The same LEA
+    // can leave RBX unchanged while defining RAX.
+    for (unsigned n=0;n<3;++n)
+        if (!resolve(site,{3}).values.empty()) return false;
+    xref::PointerSource memory;
+    memory.table=true;
+    for (auto source:{memory,xref::PointerSource{0}}) {
+        const auto result=resolve(site,source);
+        if (!result.complete || result.values!=std::vector<std::uint32_t>{0x1800}) return false;
+    }
+    for (unsigned n=0;n<2;++n) {
+        const auto result=resolve(join,{3});
+        if (!result.complete || result.values!=std::vector<std::uint32_t>{0x1900} ||
+            result.first_page!=0 || result.last_page!=1) return false;
+        const auto taken=resolve(next,{3});
+        if (!taken.complete || taken.values!=std::vector<std::uint32_t>{0x1800}) return false;
+    }
+    // A newly discovered local call entry invalidates earlier proofs.
+    decoded={};
+    extra_root=true;
+    return !resolve(site,{0}).complete;
+}
 
 bool check_transfer_cache() {
     using namespace dfa::native;
@@ -37,6 +114,7 @@ bool check_transfer_cache() {
         for (unsigned pass=0;pass<2;++pass) {
             const auto *v=cache.read(at,mov,scratch);
             if (!v || v->ins.mnemonic!=ZYDIS_MNEMONIC_MOV || v->ops[1].imm.value.u!=i) return false;
+            if (v!=&scratch) v->written={0,1,2,true,true};
         }
         if (i==128) {
             held=cache.read(0x8000,push,scratch);
@@ -46,6 +124,14 @@ bool check_transfer_cache() {
     }
     if (!held || held->ins.mnemonic!=ZYDIS_MNEMONIC_PUSH || held->ops[0].reg.value!=ZYDIS_REGISTER_RBX)
         return false;
+    // Only the next independent site may reuse this storage. Neither
+    // a failed read nor a new instruction may inherit old flag facts.
+    if (cache.read(0x24000,push,scratch)!=&scratch) return false;
+    cache.next_site();
+    if (cache.read(0x24000,incomplete,scratch)) return false;
+    const auto *fresh=cache.read(0x24000,push,scratch);
+    if (!fresh || fresh==&scratch || fresh->written.ready || fresh->ip!=0x24000 ||
+        fresh->ins.mnemonic!=ZYDIS_MNEMONIC_PUSH || !check_local_transfers()) return false;
 
     // Compare every cached entry decision with a full lookup. Include
     // disordered rows, gaps, repeated starts and a chained unwind record.

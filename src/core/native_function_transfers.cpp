@@ -205,6 +205,7 @@ TransferNotes callback_page(const Image &image,std::uint32_t entry,const FlowLis
     // basic block there, keeping a page of calls independent of graph size.
     auto collect=[&](const xref::TransferPaths &paths) {
         for (auto site:sites) {
+            if (paths.decoded) paths.decoded->next_site();
             auto note=paths.callback(image,slots,site,conditional_only,cases);
             if (!note.empty()) notes.emplace(site,std::move(note));
         }
@@ -396,6 +397,7 @@ bool function_transfer_notes(const Image &image,FunctionRegions &regions,std::sp
         if (conditional) conditional->clear();
         for (const auto &op:ops) {
             if (!candidate(op)) continue;
+            decoded.next_site();
             const bool jump=op.flow==Flow::IndirectJump;
             ZydisDecodedInstruction ins;
             ZydisDecodedOperand args[ZYDIS_MAX_OPERAND_COUNT_VISIBLE];

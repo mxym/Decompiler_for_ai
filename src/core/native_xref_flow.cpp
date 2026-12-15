@@ -162,8 +162,8 @@ struct AddressPath {
 };
 struct State {
     std::uint32_t ip;
-    PointerSource source;
     std::uint32_t flags=UINT32_MAX; // Feasible assignments to the five Jcc flags.
+    PointerSource source;
     AddressPath path;
     std::uint16_t link;
 };
@@ -177,7 +177,10 @@ class TraceQueue {
     union Slot { State state; Slot() {} };
     std::array<Slot,block_size> first;
     std::array<std::unique_ptr<Slot[]>,15> extra;
-    std::array<std::uint16_t,512> heads{};
+    std::array<std::uint16_t,512> small;
+    using LargeHeads=std::array<std::uint16_t,4096>;
+    std::unique_ptr<LargeHeads> large;
+    std::span<std::uint16_t> heads{small};
     // A trace can start grouping offsets and later switch to exact
     // comparison. All its earlier states must still be findable.
     const bool hash_delta;
@@ -189,7 +192,14 @@ public:
     static constexpr unsigned limit=16*block_size;
     unsigned size=0;
     bool exact=false,grouped=false;
-    explicit TraceQueue(bool precise):hash_delta(precise),exact(precise) {}
+    TraceQueue(bool precise,bool many):hash_delta(precise),exact(precise) {
+        // A deep trace can otherwise scan several unrelated states per
+        // insertion. Only the bucket count changes, never the visit order.
+        if (many) {
+            large=std::make_unique<LargeHeads>();
+            heads=*large;
+        } else small.fill(0);
+    }
     const State &operator[](unsigned i) { return slot(i).state; }
     bool push(std::uint32_t ip,PointerSource source,std::uint32_t flags,const AddressPath &path) {
         // Loops revisit one IP with many different pointer expressions.
@@ -219,7 +229,7 @@ public:
         if (size==limit) return false;
         if (size && !(size%block_size))
             extra[size/block_size-1]=std::make_unique_for_overwrite<Slot[]>(block_size);
-        std::construct_at(&slot(size).state,State{ip,source,flags,path,head});
+        std::construct_at(&slot(size).state,State{ip,flags,source,path,head});
         head=static_cast<std::uint16_t>(++size);
         return true;
     }
@@ -1172,28 +1182,46 @@ bool TransferPaths::paths_to(const Image &image,std::uint32_t ip,TransferTargets
     const bool complete=predecessors(ip,[&](auto from){if (n<edges.size()) edges[n]=from; ++n;}) &&
                         n<=edges.size();
     if (!complete) {
-        if (length) visit(ip-length,true);
-        for (unsigned i=0;i<std::min<std::size_t>(n,edges.size());++i) visit(edges[i],false);
+        if (length) visit(ip-length,true,false);
+        for (unsigned i=0;i<std::min<std::size_t>(n,edges.size());++i) visit(edges[i],false,false);
         return false;
     }
-    auto possible=[&](std::uint32_t at,bool taken) {
-        if (n+unsigned(length!=0)<2 || !fuel) return true;
-        --fuel;
+    auto inspect=[&](std::uint32_t at,bool taken,TransferTargets &effects) {
         ZydisDecodedInstruction ins;
-        out.depends_on(at);
+        effects.depends_on(at);
         if (!intel_decoder().read(image.at(at,true),ins,nullptr)) return true;
         for (unsigned steps=0;steps<16;++steps) {
             if (flag_branch(ins)) {
                 const auto mask=condition_set(ins.opcode^unsigned(!taken));
-                return (flag_states(image,at,mask,out)&mask)!=0;
+                return (flag_states(image,at,mask,effects)&mask)!=0;
             }
-            if (!incoming(image,at,taken,ins,nullptr,out)) break;
+            if (!incoming(image,at,taken,ins,nullptr,effects)) break;
         }
         return true;
     };
-    if (length && possible(ip-length,false)) visit(ip-length,true);
+    auto possible=[&](std::uint32_t at,bool taken) {
+        if (n+unsigned(length!=0)<2 || !fuel) return true;
+        --fuel;
+        if (!decoded || !decoded->reuse) return inspect(at,taken,out);
+        // This guard uses only the immutable incoming instructions and
+        // the edge direction. Replay its coverage and charge every check.
+        auto &guards=decoded->reuse->guards;
+        auto &g=guards[(at^(at>>10)^unsigned(taken))&(guards.size()-1)];
+        if (!g.ready || g.ip!=at || g.taken!=taken) {
+            TransferTargets effects;
+            const auto feasible=inspect(at,taken,effects);
+            g={at,effects.first_page,effects.last_page,taken,feasible,effects.complete,true};
+        }
+        out.first_page=std::min(out.first_page,g.first_page);
+        out.last_page=std::max(out.last_page,g.last_page);
+        out.complete&=g.complete;
+        return g.possible;
+    };
+    // Only a sole physical fall-through can pass an unchanged register
+    // to another walk. An infeasible sibling still makes this a join.
+    if (length && possible(ip-length,false)) visit(ip-length,true,!n);
     for (unsigned i=0;i<n;++i)
-        if (possible(edges[i],true)) visit(edges[i],false);
+        if (possible(edges[i],true)) visit(edges[i],false,false);
     return true;
 }
 
@@ -1225,7 +1253,7 @@ bool TransferPaths::stores(const Image &image,FilePointers &slots,std::uint32_t 
         out.depends_on(point.ip);
         if (root(point.ip)) return false;
         bool found=false;
-        auto visit=[&](std::uint32_t before,bool fallthrough) {
+        auto visit=[&](std::uint32_t before,bool fallthrough,bool) {
             if (failed) return;
             out.depends_on(before);
             ZydisDecodedInstruction ins;
@@ -1966,6 +1994,16 @@ static std::string choice_text(const Image &image,PointerChoice choice) {
     return expr ? *expr+" @+0x"+hex_rva(choice.test) : "";
 }
 
+void TransferDecode::next_site() {
+    if (!index) return;
+    if (!reuse && index->count>=128) reuse=std::make_unique<Reuse>();
+    // A full index would make later sites decode every new address into
+    // scratch. Retain the backing storage and start a fresh set of tags.
+    if (index->count<capacity) return;
+    index->tags.fill(0);
+    index->count=0;
+}
+
 const TransferDecode::Data *TransferDecode::read(std::uint32_t ip,std::span<const std::uint8_t> bytes,Data &scratch) {
     // Straight-line proofs rarely revisit a node. Allocate only on a
     // longer walk, in small stable pages. No eviction can invalidate an
@@ -1988,6 +2026,7 @@ const TransferDecode::Data *TransferDecode::read(std::uint32_t ip,std::span<cons
                 auto &rec=page[n%block];
                 if (!intel_decoder().read_data(bytes,rec.ins,rec.ops)) return nullptr;
                 rec.ip=ip;
+                rec.written.ready=false;
                 tag=static_cast<std::uint16_t>(++cache.count);
                 return &rec;
             }
@@ -2040,7 +2079,7 @@ TransferTargets TransferPaths::resolve(const Image &image,FilePointers &slots,st
     }
     // Only the whole-image pass can ignore purely symbolic offsets.
     // A user-visible path or a concrete evaluation needs exact offsets.
-    TraceQueue queue(!group_offsets || origin || dispatch || expression || capture_record);
+    TraceQueue queue(!group_offsets || origin || dispatch || expression || capture_record,decoded && decoded->reuse);
     const auto &size=queue.size;
     auto enqueue=[&](std::uint32_t ip,PointerSource source,std::uint32_t flags,const AddressPath &path) {
         if (!queue.push(ip,source,flags,path)) out.complete=false;
@@ -2212,7 +2251,7 @@ TransferTargets TransferPaths::resolve(const Image &image,FilePointers &slots,st
     bool unique=true;
     unsigned next_proof=0;
     for (unsigned cursor=0;cursor<size;++cursor) {
-        const auto &[at,wanted,required,current,link]=queue[cursor];
+        const auto &[at,required,wanted,current,link]=queue[cursor];
         // The ABI qualifier persists through every load and copy.
         // Such a path can explain an origin, never prove an address
         // or import. Drain all other paths in their original order,
@@ -2267,7 +2306,19 @@ TransferTargets TransferPaths::resolve(const Image &image,FilePointers &slots,st
         if (origin && unique && !wanted.low && !wanted.stack && wanted.reg<16 && current.depth &&
             (suffix==budget || current.depth>queue[suffix].path.depth)) suffix=cursor;
         out.depends_on(at);
-        if (root(at)) {
+        TransferDecode::Straight *straight=nullptr;
+        if (decoded && decoded->reuse && !frame_address && !wanted.stack && wanted.reg<16 && required==UINT32_MAX) {
+            auto &steps=decoded->reuse->steps;
+            straight=&steps[(at^(at>>12))&(steps.size()-1)];
+            if (straight->ip==at && (straight->unchanged&(1u<<wanted.reg)) &&
+                (!current.depth || current.store_barrier || !straight->store)) {
+                enqueue(at-straight->length,wanted,required,current);
+                unique &= size<=cursor+2;
+                continue;
+            }
+        }
+        const bool starts=root(at);
+        if (starts) {
             unique=false;
             out.complete=false;
             if (origin && at==entry && !wanted.low && wanted.reg>=0 && wanted.reg<16) {
@@ -2283,7 +2334,7 @@ TransferTargets TransferPaths::resolve(const Image &image,FilePointers &slots,st
             }
         }
         bool found=false;
-        auto step=[&](std::uint32_t ip,bool fallthrough) {
+        auto step=[&](std::uint32_t ip,bool fallthrough,bool sole) {
             const auto bytes=image.at(ip,true);
             if (fallthrough && !frame_address && !wanted.stack && at-ip<=bytes.size()) {
                 auto src=wanted;
@@ -2837,6 +2888,17 @@ TransferTargets TransferPaths::resolve(const Image &image,FilePointers &slots,st
                 } else if (m==ZYDIS_MNEMONIC_LEA) accept(static_address(image,ip,ins,ops[1]),low);
                 else out.complete=false;
                 return;
+            }
+            // All explicit and implicit GPR writes have been checked.
+            // A pending load must still test any possible intervening store.
+            if (sole && straight && !starts && !flag_branch(ins)) {
+                if (straight->ip!=at) {
+                    *straight={at,0,ins.length,false};
+                    for (unsigned j=0;j<ins.operand_count;++j)
+                        if (ops[j].type==ZYDIS_OPERAND_TYPE_MEMORY &&
+                            (ops[j].actions&ZYDIS_OPERAND_ACTION_MASK_WRITE)) straight->store=true;
+                }
+                straight->unchanged|=1u<<wanted.reg;
             }
             push(ip,wanted);
         };

@@ -25,7 +25,28 @@ struct TransferDecode {
         mutable Written written;
     };
     const Data *read(std::uint32_t ip,std::span<const std::uint8_t> bytes,Data &scratch);
+    // Call only between independent outer walks. A nested proof may
+    // still be holding a reference to an earlier decoded instruction.
+    void next_site();
 private:
+    friend struct TransferPaths;
+    struct Straight {
+        std::uint32_t ip;
+        std::uint16_t unchanged;
+        std::uint8_t length;
+        bool store;
+    };
+    struct Guard {
+        std::uint32_t ip,first_page,last_page;
+        bool taken,possible,complete,ready;
+    };
+    // Instruction and edge facts live only until the graph gains another
+    // entry. No caller-specific register values or memory contents.
+    struct Reuse {
+        std::array<Straight,4096> steps{};
+        std::array<Guard,1024> guards{};
+    };
+    std::unique_ptr<Reuse> reuse;
     static constexpr unsigned capacity=4096,block=32;
     struct Index {
         std::array<std::uint16_t,2*capacity> tags{};
