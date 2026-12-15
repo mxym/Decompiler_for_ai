@@ -348,6 +348,10 @@ struct FunctionBody {
     // Final compact layout only: {head, latch}, {0,0} for no evidence.
     // Invalidated with the body, not shared across images or fragments.
     std::optional<std::array<std::uint32_t,2>> preview_cycle;
+    // Most requests can share one plan. When explain has proved a
+    // comparison dead across calls, keep the explicit flag writes in
+    // decompile on an independent entry of the same bounded LRU.
+    bool separate_views = false;
 };
 void compact_results(const Image &image,const FunctionCode &code,FunctionBody &body,
                      std::span<const std::uint32_t> hidden);
@@ -421,6 +425,11 @@ struct RecentFunction {
     unsigned narrow_result=0;
     bool checked_leaf = false;
     std::optional<FunctionBody> body;
+    bool matches(std::uint32_t start,std::optional<std::uint32_t> end,bool fragment,NativeMode mode) const {
+        if (!code || entry!=start || code->bound!=end || code->fragment!=fragment) return false;
+        if (!body || !body->separate_views) return true;
+        return mode!=(body->alternatives_checked ? NativeMode::Decompile : NativeMode::Explain);
+    }
     void reset(std::uint32_t start) {
         body.reset();
         assembly_checkpoints.clear();

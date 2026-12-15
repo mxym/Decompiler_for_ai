@@ -1487,7 +1487,29 @@ void delayed_comparison(const Image &image,FunctionCode &code,OpIterator branch,
     }
 }
 
-void shape_branches(const Image &image,FunctionCode &code,std::uint32_t entry) {
+bool comparison_dies(const FunctionCode &code,OpIterator branch,CallFlags &proof);
+
+// A more precise live-out can expose an entire short-circuit expression.
+// Decide this before shaping guards or scheduling loops. Report whether
+// the compact and detailed plans have to be cached separately.
+bool shape_branches(const Image &image,FunctionCode &code,std::uint32_t entry,bool compact) {
+    std::optional<CallFlags> proof;
+    bool separate=false;
+    const auto consumed=[&](OpIterator branch,const FunctionOp &writer) {
+        const auto live=branch->second.live_flags_after & written_flags(*writer.ins.cpu_flags);
+        if (!live) return true;
+        if ((!compact && separate) || (live&~arithmetic_flags) || image.project || code.windowed ||
+            code.fragment || code.overlap || !code.guard_entries_known() ||
+            (writer.ins.mnemonic!=ZYDIS_MNEMONIC_CMP && writer.ins.mnemonic!=ZYDIS_MNEMONIC_TEST)) return false;
+        if (!proof) {
+            // Linear allowance for repeated guards, capped for long or
+            // branching paths. Exhaustion leaves the original pair intact.
+            proof.emplace(image).remaining+=static_cast<unsigned>(std::min<std::size_t>(code.ops.size()*4,4096));
+        }
+        if (!comparison_dies(code,branch,*proof)) return false;
+        separate=true;
+        return compact;
+    };
     for (auto it = code.ops.begin(); it != code.ops.end(); ++it) {
         auto &[ip, op] = *it;
         const auto kind=op.ins.meta.category;
@@ -1529,7 +1551,7 @@ void shape_branches(const Image &image,FunctionCode &code,std::uint32_t entry) {
             if (cmp.ins.meta.category==ZYDIS_CATEGORY_COND_BR) {
                 pair_float_branches(code,std::prev(it),it);
             } else if (prev + cmp.ins.length == ip && cmp.ins.cpu_flags && !(cmp.ins.attributes & special_prefix) &&
-                !(op.live_flags_after & written_flags(*cmp.ins.cpu_flags))) {
+                consumed(it,cmp)) {
                 if (branch_comparison(cmp,op.ins.mnemonic) || (!cmp.folded && op.linked() && !code.overlap && !code.fragment &&
                     code.guard_entries_known() &&
                     (memory_test(cmp,op.ins.mnemonic) || register_bit_test(cmp,op.ins.mnemonic)) &&
@@ -1589,6 +1611,7 @@ void shape_branches(const Image &image,FunctionCode &code,std::uint32_t entry) {
                 op.destination->hide_label = true;
         }
     }
+    return separate;
 }
 
 std::size_t estimate(std::string_view text) {
@@ -2189,6 +2212,25 @@ bool flags_escape(const FunctionCode &code,decltype(FunctionCode::ops)::const_it
         if (it==code.ops.end() || it->first!=std::uint64_t(ip)+ins.length) return false;
     }
     return false;
+}
+
+// A private helper can read flags or pass them back to the caller.
+// Both paths must account for every bit, including an observer of AF
+// after a logical operation. Never elide a memory comparison and repeat
+// its load on another path.
+bool comparison_dies(const FunctionCode &code,OpIterator branch,CallFlags &proof) {
+    const auto &[ip,test]=*branch;
+    const auto &[before,writer]=*std::prev(branch);
+    if (!proof.remaining || test.non_branch_entry || (!test.destination && !test.exit_import) ||
+        writer.folded || code.transfers.contains(before) || code.transfers.contains(ip) ||
+        !branch_comparison(writer,test.ins.mnemonic)) return false;
+    const auto next=std::next(branch);
+    if (next==code.ops.end() || ip+test.ins.length!=next->first) return false;
+    const auto bits=written_flags(*writer.ins.cpu_flags);
+    const auto safe=[&](auto it) {
+        return flags_escape(code,it,bits,proof.remaining,&proof.image,&proof,48);
+    };
+    return safe(next) && (test.exit_import || safe(code.ops.find(*test.direct)));
 }
 
 // A call or tail transfer can make a flag look live. Follow only its
@@ -3182,7 +3224,7 @@ bool loaded_condition(const Image &image,const FunctionCode &code,const BodyRow 
     return dead_after_branch(image,code,branch->first,reg);
 }
 
-FunctionBody plan_body(const Image &image,FunctionCode &code,std::uint32_t entry,
+FunctionBody plan_body(const Image &image,FunctionCode &code,std::uint32_t entry,bool explain,
                        std::optional<std::uint32_t> continuation = {}) {
     FunctionBody body;
     bool wrap_edge=false;
@@ -3200,7 +3242,7 @@ FunctionBody plan_body(const Image &image,FunctionCode &code,std::uint32_t entry
         }
     }
     analyze_flags(image,code);
-    shape_branches(image,code,entry);
+    body.separate_views=shape_branches(image,code,entry,explain);
     body.rows.reserve(code.ops.size());
     bool new_block = true, meaningful = false, in_guard = false, in_loop = false;
     std::size_t instruction_index=0;
@@ -5286,7 +5328,7 @@ NativeAnswer LargeBodyPages::page(const Image &image, FlowRange range, Offsets &
                     if (auto op=code.ops.find(*it);op!=code.ops.end())
                         op->second.incoming=std::max(op->second.incoming,incoming[it-labels.begin()]);
             const auto next=(n+1)*width;
-            window.body.emplace(plan_body(image,code,range.start,next<ops.size() ? std::optional{ops[next].ip} : std::nullopt));
+            window.body.emplace(plan_body(image,code,range.start,false,next<ops.size() ? std::optional{ops[next].ip} : std::nullopt));
             CallFlags proof{image,{}};
             compact_labels(image,code,*window.body,proof);
             if (!image.go_code(range.start)) compact_first_uses(image,code,*window.body,proof);
@@ -5591,8 +5633,7 @@ NativeAnswer explain_function(const Image &image, std::uint32_t start, std::opti
     std::array<std::byte, 4096> buffer;
     std::pmr::monotonic_buffer_resource storage(buffer.data(), buffer.size());
     FunctionCode local(&storage);
-    const bool fresh = !recent || !recent->code || recent->entry != start || recent->code->bound != end ||
-                       recent->code->fragment != fragment;
+    const bool fresh=!recent || !recent->matches(start,end,fragment,mode);
     if (fresh && recent)
         recent->reset(start);
     auto &code = recent ? *recent->code : local;
@@ -5875,7 +5916,7 @@ NativeAnswer explain_function(const Image &image, std::uint32_t start, std::opti
     if (!body) {
         const bool complete=!code.fragment && !code.overlap && code.partial.empty() && code.ops.begin()->first==start;
         if (complete && types) bind_stack_inputs(image,*types,code);
-        body.emplace(plan_body(image,code,start));
+        body.emplace(plan_body(image,code,start,mode==NativeMode::Explain && !go));
         if (complete && !go) compact_frame(image,code,*body);
     }
     const bool first_explain=mode==NativeMode::Explain && !body->alternatives_checked;

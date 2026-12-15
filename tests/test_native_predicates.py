@@ -378,6 +378,35 @@ def check_selections(exe, root):
     assert full.startswith("cmp rcx, 1") and high.startswith("cmp ch, 1"), (full, high)
 
 
+def check_compact_guards(exe, root):
+    # The second operand is a potentially faulting read. Preserve the
+    # first guard, and let only the compact view join the two checks.
+    path = root/"compact-guards.dll"
+    guard = "83 f9 04 74 07 83 3a 06 74 02 89 01 e9 0f000000"
+    helpers = ["03 c1 c3", "11 c8 c3", "85 d2 9f c3", "9c 58 c3", "0f 45 c1 c3"]
+    image, ips = program([bytes.fromhex(body) for helper in helpers for body in (guard, helper)])
+    path.write_bytes(image)
+    first = "if (ecx != 4 && mem32[rdx] != 6) [rcx]=eax"
+    for order in (("decompile", "explain"), ("explain", "decompile")):
+        replies = run(exe, path, [f"{mode} 1000 40" for mode in (*order, "fields", "function-asm",
+                                                                 "explain", "decompile")])
+        brief, full = replies[4:]
+        assert brief == replies[order.index("explain")] and full == replies[order.index("decompile")]
+        assert text(brief).splitlines() == [first, "jmp +0x1020"], brief
+        assert text(full).count("flags = cmp32(") == 2 and text(full).count("mem32[rdx]") == 1, full
+        assert [line["text"].split()[0] for line in replies[3]["lines"]] == ["cmp", "jz", "cmp", "jz", "mov", "jmp"]
+    # ADC, an undefined AF observer, PUSHF and CMOV keep the flags live.
+    for row in run(exe, path, [f"explain {ip:x} 40" for ip in ips[2::2]]):
+        assert text(row).count("cmp ") == 2 and "&&" not in text(row), row
+    # Evict the first plan, then alternate single-row pages in both views.
+    commands = [f"decompile {ip:x} 1" for ip in ips[1:]]
+    commands.extend(["explain 1000 1", "decompile 1000 1", "explain 1000 1 1", "decompile 1000 1 2"])
+    a, b, c, d = run(exe, path, commands)[-4:]
+    for row, expected, address in ((a, first, 0x1000), (b, "flags = cmp32(ecx, 4);", 0x1000),
+                                   (c, "jmp +0x1020", 0x100c), (d, "flags = cmp32(mem32[rdx], 6);", 0x1005)):
+        assert text(row).strip() == expected and row["lines"][0]["rva"] == address, row
+
+
 def check_scales(exe, root):
     # Each guarded call lands at the next aligned function. Only the
     # first helper overwrites all flags before any possible observation.
@@ -484,6 +513,6 @@ if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as folder:
         for check in (check_choices, check_sparse, check_loop_steps, check_float, check_order, check_paired_tests,
                       check_results, check_latches, check_observers, check_selections,
-                      check_scales, check_masks, check_lanes, check_views):
+                      check_compact_guards, check_scales, check_masks, check_lanes, check_views):
             check(exe, Path(folder))
     print("[PASS] scheduled comparisons, vector lanes, unordered outcomes, aliasing and status users")

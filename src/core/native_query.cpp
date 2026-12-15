@@ -1037,7 +1037,7 @@ NativeAnswer query_image(const native::Image &image, const std::filesystem::path
         std::list<native::RecentFunction>::iterator slot;
         if (recent) {
             slot=std::find_if(recent->begin(),recent->end(),[&](const auto &fn){
-                return fn.code && fn.entry==start && fn.code->bound==end && fn.code->fragment==(start!=entry);
+                return fn.matches(start,end,start!=entry,mode);
             });
             if (slot==recent->end()) {
                 if (recent->empty() || (recent->size()<8 && recent->back().code)) recent->emplace_back();
