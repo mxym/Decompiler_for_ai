@@ -8,7 +8,102 @@ from test_native_callsite import run, text
 from native_leaf_slots import check as check_leaf_slots
 from native_leaf_swaps import check as check_leaf_swaps
 from test_native_elf import image as elf_image
-from test_native_query import program
+from test_native_query import image, program
+
+
+def check_pointer_fields(exe, root):
+    """A declared pointer beyond the four register inputs can name its fields."""
+    path = root / "stack_orders.dll"
+    signature = "u32 key, Order* previous, u32 tax, u32 fee, Order* item, Order& other"
+    layout = "Order+4 u32 units\nOrder+8 u32 code\n"
+    fifth = "48 8b 44 24 28 "
+    sixth = "48 8b 44 24 30 "
+    use = "8b 40 04 "
+    name = "item->units +0x4 read32"
+    ref = "other.units +0x4 read32"
+    replace = "48 8b 54 24 30 48 89 54 24 28 "
+    branch = "85 c9 74 02 31 d2 "
+    frame = "55 48 83 ec 30 48 8d 6c 24 30 "
+    restore = "48 8b 45 30 "+use+"48 83 c4 30 5d c3"
+    cases = [
+        (fifth+use+"c3", [name]),
+        (branch+fifth+use+"c3", [name]),
+        (branch+sixth+use+"c3", [ref]),
+        ("c6 44 24 2f 00 "+sixth+use+"c3", [ref]),
+        ("c6 44 24 30 00 "+fifth+use+"c3", [name]),
+        (frame+branch+restore, [name]),
+        (frame+"c6 44 24 60 00 "+restore, []),  # same byte through RSP
+        ("48 89 54 24 28 "+fifth+use+"c3", ["previous->units +0x4 read32"]),
+        (replace+fifth+use+"c3", [ref]),
+        (replace+"c6 44 24 2f 00 "+fifth+use+"c3", []),
+        (replace+"89 4a 08 "+fifth+use+"c3", ["other.code +0x8 write32"]),
+        ("85 c9 74 0a "+replace+fifth+use+"c3", []),
+        (fifth+"89 48 04 "+sixth+use+"c3", ["item->units +0x4 write32"]),
+        (fifth+use+"ff c9 75 f4 c3", [name]),
+        (fifth+use+"c6 44 24 2f 00 ff c9 75 ef c3", []),
+        ("48 83 ec 28 ff d0 48 8b 44 24 50 "+use+"48 83 c4 28 c3", []),
+    ]
+    for stop in ("c6 44 24 2f 00 ", "66 c7 44 24 27 00 00 ", "f3 0f 7f 44 24 20 ",
+                 "85 c9 74 05 c6 44 24 28 00 ", "48 8d 4c 24 28 ", "41 89 12 ",
+                 "48 83 e4 f0 ", "48 89 0c cc ", "65 ", "67 "):
+        cases.append((stop+fifth+use+"c3", []))
+
+    # The caller's fifth argument is at [rsp+0x58] inside these helpers.
+    pure = "8d 41 01 c3"
+    addr = "48 8b 54 24 58 48 8d 4c 24 50 "
+    for helper, setup, wanted in (
+            (pure, "", [name]),
+            (pure, "48 8b 44 24 50 48 89 44 24 50 ", [name]),
+            (pure, "48 8b 54 24 58 48 89 54 24 50 ", [ref]),
+            ("89 44 24 58 c3", "", []),
+            ("48 89 11 c3", addr, [ref]),
+            ("48 89 11 c6 41 07 00 c3", addr, [])):
+        lead = "48 83 ec 28 "+setup+"e8 "
+        displacement = struct.pack("<i", -16-len(bytes.fromhex(lead))-4).hex()
+        caller = bytes.fromhex(lead+displacement+" 48 8b 44 24 50 "+use+"48 83 c4 28 c3")
+        data, (_, _, ip) = program([b"\xc3", bytes.fromhex(helper), caller])
+        path.write_bytes(data)
+        result, = run(exe, path, [f"fields {ip:x}"], layout+f"{ip:x} u32 after({signature})\n")
+        assert [x["text"] for x in result["lines"]] == wanted, (helper, setup, result)
+
+    data, addresses = program([b"\xc3"]+[bytes.fromhex(code) for code, _ in cases])
+    path.write_bytes(data)
+    addresses = addresses[1:]
+    decl = layout+"".join(f"{ip:x} u32 get{i}({signature})\n" for i, ip in enumerate(addresses))
+    answers = run(exe, path, [f"fields {ip:x}" for ip in addresses], decl)
+    for (code, expected), row in zip(cases, answers):
+        assert [x["text"] for x in row["lines"]] == expected, (code, row)
+    ip = addresses[1]
+    body, full, raw, query = run(exe, path, [f"explain {ip:x} 40", f"decompile {ip:x} 40",
+                                            f"function-asm {ip:x} 40", f"fields {ip:x}"], decl)
+    assert all("item->units" in text(row) for row in (body, full, query)), (body, full, query)
+    assert "item->units" not in text(raw) and query["lines"][0]["rva"] == ip+len(bytes.fromhex(branch+fifth))
+    for unknown in ("", decl.replace("Order* item", "u64 amount")):
+        assert not run(exe, path, [f"fields {ip:x}"], unknown)[0]["lines"]
+
+    # Highest supported position, checking each side of the last byte.
+    take = "48 8b 84 24 00 02 00 00 "+use+"c3"
+    sig = ", ".join([f"u32 x{i}" for i in range(63)]+["Order* item"])
+    for byte in (0x207, 0x208):
+        body = bytes.fromhex("c6 84 24")+struct.pack("<i", byte)+bytes.fromhex("00 "+take)
+        path.write_bytes(program([b"\xc3", body])[0])
+        row, = run(exe, path, ["fields 1010"], layout+f"1010 u32 last({sig})\n")
+        assert [v["text"] for v in row["lines"]] == ([name] if byte == 0x208 else []), row
+
+    # An exported, stack-neutral leaf may legitimately have no unwind
+    # entry. A typed address alone does not establish this boundary.
+    for exported, adjust in ((True, False), (False, False), (True, True)):
+        data = image()
+        if exported:
+            struct.pack_into("<II", data, 0x98+112, 0x2000, 0x80)
+            struct.pack_into("<5I", data, 0x400+20, 1, 1, 0x2030, 0x2034, 0x2038)
+            struct.pack_into("<IIH", data, 0x430, 0x1020, 0x2040, 0)
+            struct.pack_into("16s", data, 0x440, b"leaf")
+        body = bytes.fromhex("53 48 8b 44 24 30 "+use+"5b c3" if adjust else branch+fifth+use+"c3")
+        data[0x220:0x220+len(body)] = body
+        path.write_bytes(data)
+        row, = run(exe, path, ["fields 1020"], layout+f"1020 u32 leaf({signature})\n")
+        assert [x["text"] for x in row["lines"]] == ([name] if exported and not adjust else []), row
 
 
 def check(exe, root):
@@ -84,6 +179,7 @@ def check(exe, root):
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as tmp:
         check(Path(sys.argv[1]).resolve(), Path(tmp))
+        check_pointer_fields(Path(sys.argv[1]).resolve(), Path(tmp))
         check_leaf_slots(Path(sys.argv[1]).resolve(), Path(tmp))
         check_leaf_swaps(Path(sys.argv[1]).resolve(), Path(tmp))
     print("[PASS] Win64 and SysV typed stack inputs")

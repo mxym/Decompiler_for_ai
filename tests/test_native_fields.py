@@ -304,6 +304,208 @@ def check_home_inputs(exe, root):
         "arg2+0x28 read64", "arg1+0x10 read32", "*(arg2+0x28)+0x18 read32 via +0x1030"], fields
 
 
+def check_slot_writes(exe, root):
+    """A saved address and the pointer later written through it have distinct origins."""
+    path = root / "slot_writes.dll"
+    env = dict(os.environ, DFA_CACHE=str(root/"cache"))
+    sub, add = "48 83 ec 48 ", "48 83 c4 48 c3"
+    save, out = "48 89 4c 24 20 ", "48 8d 4c 24 20 "
+    load, use = "48 8b 44 24 20 ", "8b 40 34 "
+    put = "48 89 11 "
+    read = "arg2+0x34 read32"
+    cases = []
+
+    def case(helper=put+"c3", lead=sub+save+out, tail=load+use+add, expected=read):
+        cases.append((bytes.fromhex(helper), bytes.fromhex(lead), bytes.fromhex(tail), expected))
+
+    # Stores to an output argument need no old contents. The caller may
+    # have saved the old pointer in a home, a private copy, or nowhere.
+    case()
+    case(lead=sub+out)
+    case(lead=sub+out+"48 89 54 24 20 ")
+    case(lead=sub+save+out+"4c 89 c2 ", expected="arg3+0x34 read32")
+    case(lead=sub+"48 89 4c 24 50 48 8d 44 24 50 48 89 c1 ", tail="48 8b 44 24 50 "+use+add)
+    case(lead="56 48 83 ec 30 48 8d 74 24 28 48 89 0e 48 89 f1 ",
+         tail="48 8b 06 "+use+"48 83 c4 30 5e c3")
+    case(lead="55 56 48 83 ec 28 48 8d 6c 24 20 48 89 ee 48 89 0e 48 89 f1 ",
+         tail="48 8b 06 "+use+"48 83 c4 28 5e 5d c3")
+    case("55 48 83 ec 10 48 8d 6c 24 10 48 89 4d f8 48 89 55 f0 "
+         "48 8b 4d f0 48 8b 45 f8 48 89 08 48 83 c4 10 5d c3")
+    spills = "48 89 4c 24 08 48 89 54 24 10 "
+    finish = "48 8b 44 24 08 48 8b 4c 24 10 48 89 08 c3"
+    case(spills+finish)
+    case(spills+"c6 44 24 17 00 "+finish, expected=None)  # last byte of source
+    case(spills+"c6 44 24 0f 00 "+finish, expected=None)  # last byte of address
+
+    # Apply byte intervals in execution order, including multiple output
+    # arguments that denote the very same address.
+    case(put+"c6 41 08 00 c3")
+    case("c6 41 07 00 "+put+"c3")
+    case(put+"4c 89 01 c3", expected="arg3+0x34 read32")
+    case(put+"4d 89 08 c3", lead=sub+out+"4c 8d 44 24 20 ", expected="arg4+0x34 read32")
+    case(put+"4c 89 41 08 c3", tail="48 8b 44 24 28 "+use+add, expected="arg3+0x34 read32")
+    for bad in ("c6 41 07 00 ", "66 c7 41 ff 00 00 ", "4c 89 41 04 ", "48 89 01 ",
+                "48 89 11 48 89 0a ", "48 89 0c 24 ", "48 89 4c 24 28 ", "f3 48 ab ",
+                "48 83 ec 08 ", "48 89 e5 ", "48 31 f6 ", "ff d0 "):
+        case(put+bad+"c3", expected=None)
+    for helper in ("c3", "89 11 c3", "48 89 09 c3", "85 c0 74 03 "+put+"c3",
+                   "48 89 d0 88 c8 48 89 01 c3", "65 "+put+"c3", "67 "+put+"c3",
+                   put+"c2 08 00", put+"ff e0", put, "90 "*32+put+"c3"):
+        case(helper, expected=None)
+
+    # Use each predecessor, including the loop edge. Loss of an exact
+    # identity still permits a fresh, independently proved full write.
+    case(tail="85 c0 74 05 c6 44 24 28 00 "+load+use+add)
+    case(tail="85 c0 74 05 c6 44 24 27 00 "+load+use+add, expected=None)
+    case(tail=load+use+"ff ca 75 f4 "+add)
+    case(tail=load+use+"c6 44 24 27 00 ff ca 75 ef "+add, expected=None)
+    case(lead=sub+"85 c0 74 07 "+out+"eb 05 "+out)
+    case(lead=sub+"85 c0 74 07 "+out+"eb 05 48 8d 4c 24 28 ", expected=None)
+    case(lead=sub+"85 c0 74 03 4c 89 c2 "+out, expected=None)
+    case(lead=sub+"85 c0 74 03 4c 89 c2 4c 89 ca "+out, expected="arg4+0x34 read32")
+    for prefix in (save+out+"88 ca ", save+"99 "+out, save+out+"48 89 4c 24 38 ",
+                   save+"48 8d 4c 24 18 ", save+"48 8d 4c 24 44 ", save+"67 "+out):
+        case(lead=sub+prefix, expected=None)
+    for stop in ("41 89 12 ", "ff d0 ", "48 83 ec 08 48 83 c4 08 ", "c6 44 24 20 00 "):
+        case(tail=stop+load+use+add, expected=None)
+
+    # Even without an output argument, a later save can cross the call
+    # when the leaf is checked and both incoming copies agree.
+    branch = "85 c0 74 05 "
+    spill = "48 89 54 24 20 "
+    case("31 d2 c3", lead=sub+"31 c0 "+spill+branch+spill)
+    case("31 d2 c3", lead=sub+save+branch+spill, expected=None)
+    case("31 d2 c3", lead=sub+branch+spill, expected=None)
+    case("31 d2 c3", lead=sub+"48 89 d1 45 85 c0 48 0f 45 d1 "+spill)
+    case("31 d2 c3", lead=sub+"45 85 c0 48 0f 45 d1 "+spill, expected=None)
+    case("89 44 24 28 c3", lead=sub+"31 c0 "+spill, expected=None)
+
+    # Model the last defining store independently for each of eight bytes.
+    # RCX and R8 hold output addresses. RDX and R9 supply the stored bits.
+    rng = random.Random(48247)
+    cells = range(32, 64, 8)
+    for _ in range(512):
+        target = rng.choice(cells)
+        bases = rng.choices(cells, k=2)
+        pre = bytes.fromhex(sub+"48 89 4c 24")+bytes([target])
+        pre += bytes.fromhex("48 8d 4c 24")+bytes([bases[0]])+bytes.fromhex("4c 8d 44 24")+bytes([bases[1]])
+        helper = bytearray()
+        definitions = [0]*8
+        sources = [1]
+        for j in range(1, rng.randint(2, 9)):
+            size = rng.choice([1, 2, 4, 8, 8, 8])
+            source, base = rng.choice([2, 4]), rng.randrange(2)
+            at = rng.choice(cells) if size == 8 and rng.randrange(2) else rng.randint(32, 64-size)
+            if size == 2:
+                helper.append(0x66)
+            rex = 0x40 | base | (4 if source == 4 else 0) | (8 if size == 8 else 0)
+            modrm = (0x51 if source == 2 else 0x49) - base
+            helper.extend([rex, 0x88 if size == 1 else 0x89, modrm, (at-bases[base]) % 256])
+            sources.append(source)
+            for byte in range(at, at+size):
+                if target <= byte < target+8:
+                    definitions[byte-target] = j
+        want = f"arg{sources[definitions[0]]}+0x34 read32" if len(set(definitions)) == 1 else None
+        tail = bytes.fromhex("48 8b 44 24")+bytes([target])+bytes.fromhex(use+add)
+        cases.append((helper+b"\xc3", pre, tail, want))
+
+    bodies = [b"\xc3"]
+    for helper, lead, tail, _ in cases:
+        offset = (len(helper)+15) & ~15
+        caller = lead+b"\xe8"+struct.pack("<i", -offset-len(lead)-5)+tail
+        bodies.extend((helper, caller))
+    data, entries = program(bodies)
+    path.write_bytes(data)
+    entries = entries[2::2]
+
+    def run(commands, *args):
+        raw = subprocess.check_output([exe, path, "--session", "--gpu=off", *args], env=env,
+                                      input=("\n".join(commands)+"\n").encode(), timeout=30)
+        return list(map(json.loads, raw.splitlines()))
+
+    answers = run([f"fields {address:x}" for address in entries])
+    assert len(answers) == len(cases)
+    for i, ((_, _, _, expected), row) in enumerate(zip(cases, answers)):
+        assert "error" not in row, (i, row)
+        actual = [v["text"] for v in row["lines"] if "+0x34 read" in v["text"]]
+        assert actual == ([expected] if expected else []), (i, cases[i], row)
+
+    project = root / "updated_pointer.dfa"
+    decl = "u32 update(Item* old, Item* replacement)\n"
+    project.write_text(f"{entries[0]:x} {decl}Item+52 u32 count\n", encoding="ascii")
+    ip = entries[0]
+    small, full, raw, fields = run([f"explain {ip:x} 40", f"decompile {ip:x} 40",
+                                   f"function-asm {ip:x} 40", f"fields {ip:x}"], "--project="+str(project))
+    for answer in (small, full, fields):
+        assert "replacement->count" in str(answer) and "old->count" not in str(answer), answer
+    assert "replacement->count" not in str(raw)
+    assert fields["lines"][0]["rva"] == ip + len(cases[0][1]) + 5 + len(bytes.fromhex(load))
+
+
+def check_pointer_choices(exe, root):
+    """A conditional move samples the flags before any later address calculation."""
+    path = root / "pointer_choices.dll"
+    env = dict(os.environ, DFA_CACHE=str(root/"cache"))
+    select = "45 85 c0 48 0f 45 ca "
+    use = "8b 41 10 c3"
+    one = "arg1+0x10 read32"
+    either = "(cmovnz@+0x{site:x} ? arg2+0x10 : arg1+0x10) "
+    read = either+"read32"
+    cases = [
+        (select+use, [read]),
+        ("48 89 ca "+select+use, [one]),
+        ("48 8d 51 08 48 83 c1 08 "+select+use, ["arg1+0x18 read32"]),
+        ("31 d2 "+select+use, [read.replace("arg2+0x10", "unknown")]),
+        (select+"48 89 c8 48 83 c0 0c 48 8d 50 08 89 42 fc c3", [either+"write32"]),
+        (select+"48 83 41 10 01 c3", [either+"read/write64"]),
+        (select+"42 8b 44 81 10 c3", [read.replace("+0x10", "[r8*4]+0x10")]),
+        (select+"48 8b 41 10 8b 40 04 c3", [either+"read64"]),
+        ("48 8b 51 08 "+select+use, ["arg1+0x8 read64", read.replace("arg2", "*(arg1+0x8)")]),
+        ("48 8b 51 08 48 89 d1 "+select+use, ["arg1+0x8 read64 ptr", "*(arg1+0x8)+0x10 read32"]),
+        ("48 8b 51 08 48 8b 49 08 "+select+use,
+         ["arg1+0x8 read64", "(cmovnz@+0x{site:x} ? *(arg1+0x8)+0x10 load@+0x{a:x} : "
+                             "*(arg1+0x8)+0x10 load@+0x{b:x}) read32"]),
+        (select+"8b 41 10 8b 42 08 c3", ["arg2+0x8 read32", read]),
+        (select.replace("48 0f", "0f")+use, []),   # 32-bit result
+        (select.replace("45 ca", "45 d1")+"99 8b 42 10 c3", []),  # CDQ clobbers EDX
+        ("45 85 c9 74 07 "+select+use, []),        # another edge enters the load
+        ("45 85 c0 48 0f 45 51 08 8b 42 10 c3", ["arg1+0x8 read64"]),
+    ]
+    for stop in ("b1 01 ", "89 d1 ", "ff d0 ", "85 c0 74 00 ", "65 ", "67 ", "90 "*16):
+        cases.append((select+stop+use, []))
+    cases.append((select+"41 b8 03 00 00 00 42 8b 44 81 04 c3", [read]))  # [rcx+3*4+4]
+    cases.append((select+"41 b8 03 00 00 00 4a 8d 44 81 04 8b 00 c3", [read]))
+    for op, condition in enumerate("o no b nb z nz be nbe s ns p np l nl le nle".split(), 0x40):
+        cases.append((f"45 39 c8 48 0f {op:02x} ca "+use, [read.replace("cmovnz", "cmov"+condition)]))
+    bodies = [bytes.fromhex(code) for code, _ in cases]
+    data, addresses = program([b"\xc3", *bodies])
+    addresses = addresses[1:]
+    path.write_bytes(data)
+
+    def run(commands, *args):
+        raw = subprocess.check_output([exe, path, "--session", "--gpu=off", *args], env=env,
+                                      input=("\n".join(commands)+"\n").encode(), timeout=30)
+        return list(map(json.loads, raw.splitlines()))
+
+    results = run([f"fields {ip:x}" for ip in addresses])
+    assert len(results) == len(cases)
+    for (_, expected), body, ip, row in zip(cases, bodies, addresses, results):
+        at = ip+body.find(bytes.fromhex("48 0f"))
+        want = [s.format(site=at, a=ip, b=ip+4) for s in expected]
+        assert [v["text"] for v in row["lines"]] == want, (body.hex(), want, row)
+    assert "conditional field accesses" in results[0]["scope"], results[0]
+    assert results[0]["lines"][0]["rva"] == addresses[0]+len(bytes.fromhex(select))
+    ip = addresses[11]
+    body, first, rest, same, again = run([f"explain {ip:x}", f"fields {ip:x} 1", "next",
+                                         f"explain {ip:x}", f"fields {ip:x}"])
+    assert body == same and first["lines"] + rest["lines"] == again["lines"] == results[11]["lines"]
+    types = root / "choices.dfa"
+    types.write_text("Item+16 u32 count\n"+"".join(
+        f"{ip:x} u32 inspect{i}(Item* a, Item* b, u32 key)\n" for i, ip in enumerate(addresses[:2])))
+    conditional, exact = run([f"fields {ip:x}" for ip in addresses[:2]], "--project="+str(types))
+    assert not conditional["lines"] and [v["text"] for v in exact["lines"]] == ["a->count +0x10 read32"]
+
+
 def check_bound_helpers(exe, root):
     path = root / "delegates64.dll"
     env = dict(os.environ, DFA_CACHE=str(root/"cache"))
@@ -363,6 +565,17 @@ def check_bound_helpers(exe, root):
         write(bodies[:2], [1], info=info)
         row, = query(f"fields {addr:x}")
         assert [v["text"] for v in row["lines"]] == [write4], row
+
+    # An exact helper output can still be invalidated before its second
+    # use. The ordinary pass must never reuse the old argument in this slot.
+    lead = bytes.fromhex("53 48 83 ec 20 48 89 4c 24 30 48 8d 4c 24 30")
+    tail = bytes.fromhex("48 8b 44 24 30 89 48 04 48 8b 44 24 30 8b 40 10 48 83 c4 20 5b c3")
+    caller = lead + b"\xe8" + struct.pack("<i", -16-len(lead)-5) + tail
+    addr = write([b"\xc3", bytes.fromhex("48 89 11 c3"), caller], [1], framed=True)[-1]
+    rows, first, rest = query(f"fields {addr:x}", f"fields {addr:x} 1", "next")
+    assert [v["text"] for v in rows["lines"]] == [
+        "arg2+0x4 write32", "arg2+0x10 read32 (if saved args intact)"], rows
+    assert first["lines"] + rest["lines"] == rows["lines"]
 
     # Warming a callee summary must not promote a speculative row ahead
     # of another helper's unconditional access, even for a new caller.
@@ -620,6 +833,8 @@ def check(exe, root):
     check_index_arithmetic(exe, root)
     check_bound_helpers(exe, root)
     check_home_inputs(exe, root)
+    check_slot_writes(exe, root)
+    check_pointer_choices(exe, root)
     check_object_inputs(exe, root)
     path=root/"billing.dll"
     env=dict(os.environ,DFA_CACHE=str(root/"cache"))
