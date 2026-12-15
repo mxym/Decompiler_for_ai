@@ -294,6 +294,61 @@ def check_accessors(exe, path):
         assert text(row) == expected and "SysV" in row["scope"], row
 
 
+def check_load_comparisons(exe, path):
+    from test_native_callsite import run
+
+    # Clang spills two pointers, promotes both bytes to int, does
+    # a signed comparison and finally extracts a zero or one.
+    path = path.with_suffix(".so")
+    head = "55 48 89 e5 48 89 7d f8 48 89 75 f0 48 8b 45 f8 "
+    tail = "0f b6 40 05 48 8b 4d f0 0f b6 49 01 39 c8 0f 9c c0 24 01 0f b6 c0 5d c3"
+    sig = "1020 i32 check(Meter* m, Filter* f)\nMeter+5 i8 code\nFilter+1 i8 limit\n"
+
+    def check(body=tail, project=sig, start=head):
+        data = elf_image()
+        code = bytes.fromhex(start+body)
+        data[0x220:0x220+len(code)] = code
+        # Keep only invoice and add_tax. The new function spans the
+        # former refund and discount symbols.
+        struct.pack_into("<Q", data, 0x700+3*64+32, 3*24)
+        struct.pack_into("<Q", data, 0x700+64+32, 0x80)
+        for pos in (0x440, 0x540):
+            struct.pack_into("<Q", data, pos, len(code))
+        path.write_bytes(data)
+        return text(run(exe, path, ["explain 1020 64"], project)[0])
+
+    expected = "return (u8(m->code) < u8(f->limit))"
+    assert check() == expected
+    full, second, b, short, a, ids = run(exe, path, [
+        "decompile 1020", "decompile 1020 1 1", "asm @1 1",
+        "explain 1020 1", "asm @1 1", "fields 1020"], sig)
+    assert text(full) == "v1 = m->code;\nv2 = f->limit;\nreturn (u8(v1) < u8(v2));", full
+    assert text(short) == expected and not short["limited"], short
+    assert short["lines"][0]["rva"] == a["lines"][0]["rva"] == 0x1030, a
+    assert second["lines"][0]["rva"] == b["lines"][0]["rva"] == 0x1038, b
+    assert [r["rva"] for r in ids["lines"]] == [0x1030, 0x1038], ids
+    assert check(tail.replace("39 c8 0f 9c", "39 c1 0f 9d")) == expected.replace("<", "<=")
+    signed = tail.replace("b6 40", "be 40").replace("b6 49", "be 49")
+    assert check(signed.replace("39 c8 0f 9c", "39 c1 0f 9e")) == "return (i8(m->code) >= i8(f->limit))"
+    assert check(tail.replace("0f 9c", "0f 95"), sig.replace("1 i8", "1 u8")) == \
+        "return (u8(m->code) != f->limit)"
+    assert check(project="") == "return (u8(mem8[arg1+5]) < u8(mem8[arg2+1]))"
+    assert check(project=sig+"1000 ; other routine\n") == expected
+    note = check(project=sig+"1038 ; read filter\n")
+    assert note.splitlines()[1] == "v2 = f->limit // read filter", note
+    # Two reads of the very same address still have distinct definitions.
+    same = tail.replace("4d f0", "4d f8").replace("49 01", "49 05")
+    assert check(same, start=head.replace("48 89 75 f0 ", "")) == expected.replace("f->limit", "m->code")
+    mixed = check(tail.replace("b6 49", "be 49"))
+    assert "u8(v1)" in mixed and "i8(v2)" in mixed, mixed
+    byte = tail.replace("24 01 0f b6 c0 ", "")
+    assert check(byte, sig.replace("i32", "u8")) == expected
+    assert "al=" in check(byte, "") and "return (" not in check(byte)
+    assert "edx=42" in check(tail.replace("5d c3", "ba 2a000000 5d c3"))
+    assert "[rcx+1]=al" in check(tail.replace("39 c8", "88 41 01 39 c8"))
+    assert "[rbp-7]" in check(tail.replace("4d f0", "4d f9"), start=head.replace("75 f0", "75 f9"))
+
+
 def check_mask_stores(exe, path):
     mask = start+"48 89 4d f8 48 8b 45 f8 0f b6 48 10 83 e1 f3 83 c9 08 88 48 10 31 c0"+finish
     word = mask.replace("0f b6", "0f b7")
@@ -817,6 +872,7 @@ if __name__ == "__main__":
         check_masks(exe, path)
         check_flow(exe, path)
         check_accessors(exe, path)
+        check_load_comparisons(exe, path)
         check_mask_stores(exe, path)
         check_read_uses(exe, path)
         check_join_values(exe, path)

@@ -355,6 +355,7 @@ struct Builder {
     bool has_store=false,single_store_join=false,reduced_join=false,accessor=false;
     bool byte_predicate=false;
     const FunctionOp *prior_accumulator=nullptr;
+    Id paired=0; // returned comparison of two ordered loads
     bool physical_return() const {return byte_predicate || prior_accumulator;}
     unsigned splits=0,merges=0,cmovs=0,effects=0,visits=0,return_width=0;
     std::array<Id,6> low_args{};
@@ -387,7 +388,11 @@ struct Builder {
     // them several times before reaching the actual object. Each
     // private definition must be consumed before the next overwrite.
     bool simple_accessor(bool set_byte,unsigned width) {
-        if (types || image.project || has_call || graph.exit!=1 || code.has_targets ||
+        // Let a declaration supply the result width. The normal slot
+        // and alias checks must still prove that spills are private.
+        const bool declared=types && types->typed(entry) && width && types->return_width(entry)==width &&
+                            !cells.empty() && !has_store;
+        if (((types || image.project) && !declared) || has_call || graph.exit!=1 || code.has_targets ||
             !graph.blocks.front().observes || code.ops.size()>64 ||
             (cells.empty() && !has_store && !frame.sp && !set_byte)) return false;
         Mask defined=0,pending=0;
@@ -445,7 +450,7 @@ struct Builder {
             if (accumulator) result=full_write;
         }
         if (pending) return false;
-        if (!set_byte && read_object && result) return true;
+        if (!set_byte && read_object && (result || (declared && width==8))) return true;
         // A byte predicate can leave unknown upper bits. For a setter
         // require a proven final scratch assignment, never a guessed
         // return value from the last address or store operand.
@@ -1420,6 +1425,53 @@ struct Builder {
         return true;
     }
 
+    // Drop extensions of a returned truth value. If both inputs were
+    // widened in the same way, recover the relation at the load width.
+    // Signed order on two zero extensions is unsigned order there.
+    Id ordered_result(Id result) {
+        if (physical_return() || cells.empty() || code.back_edge ||
+            graph.exit!=1 || has_call || has_store || effects!=2 || code.has_targets) return result;
+        auto id=result;
+        while (nodes[id].kind==Kind::Extend) id=nodes[id].a;
+        auto pred=nodes[id];
+        if (pred.conditional || pred.kind!=Kind::Compare || pred.value!=ZYDIS_MNEMONIC_CMP) return result;
+        const auto &left=nodes[pred.a],&right=nodes[pred.b];
+        if (left.width!=right.width) return result;
+        const bool widen=left.kind==right.kind && (left.kind==Kind::Extend || left.kind==Kind::Sign) &&
+                         nodes[left.a].width==nodes[right.a].width && nodes[left.a].width>=8;
+        const bool zero=widen && left.kind==Kind::Extend;
+        if (widen) {
+            pred.a=left.a;
+            pred.b=right.a;
+        }
+        const auto &a=nodes[pred.a],&b=nodes[pred.b];
+        if (a.kind!=Kind::Load || b.kind!=Kind::Load || a.ip==b.ip ||
+            a.conditional || b.conditional) return result;
+        const bool reverse=b.ip<a.ip;
+        // Always write the first read on the left. Swapping operands
+        // exchanges < and >, without negating an equality boundary.
+        Mn lt=ZYDIS_MNEMONIC_JB,le=ZYDIS_MNEMONIC_JBE;
+        Mn gt=ZYDIS_MNEMONIC_JNBE,ge=ZYDIS_MNEMONIC_JNB;
+        if (!zero && (pred.op==ZYDIS_MNEMONIC_JL || pred.op==ZYDIS_MNEMONIC_JNL ||
+                      pred.op==ZYDIS_MNEMONIC_JLE || pred.op==ZYDIS_MNEMONIC_JNLE)) {
+            lt=ZYDIS_MNEMONIC_JL;
+            le=ZYDIS_MNEMONIC_JLE;
+            gt=ZYDIS_MNEMONIC_JNLE;
+            ge=ZYDIS_MNEMONIC_JNL;
+        }
+        switch (pred.op) {
+        case ZYDIS_MNEMONIC_JL: case ZYDIS_MNEMONIC_JB: pred.op=reverse ? gt : lt; break;
+        case ZYDIS_MNEMONIC_JNL: case ZYDIS_MNEMONIC_JNB: pred.op=reverse ? le : ge; break;
+        case ZYDIS_MNEMONIC_JLE: case ZYDIS_MNEMONIC_JBE: pred.op=reverse ? ge : le; break;
+        case ZYDIS_MNEMONIC_JNLE: case ZYDIS_MNEMONIC_JNBE: pred.op=reverse ? lt : gt; break;
+        case ZYDIS_MNEMONIC_JZ: case ZYDIS_MNEMONIC_JNZ: break;
+        default: return result;
+        }
+        if (reverse) std::swap(pred.a,pred.b);
+        paired=add(pred);
+        return paired;
+    }
+
     bool build(unsigned width) {
         return_width=width;
         State s;
@@ -1433,7 +1485,7 @@ struct Builder {
         pc=code.ops.rbegin()->first;
         const auto result=returned(s);
         if (!result || (single_store_join && !reduced_join)) return false;
-        add({Kind::Return,0,pc,result});
+        add({Kind::Return,0,pc,ordered_result(result)});
         return nodes.size()<=2048;
     }
 
@@ -2079,6 +2131,12 @@ struct Renderer {
             return a->substr(0,a->size()-1)+(flip ? " && " : " || ")+b->substr(1);
         }
         const auto &right=g.nodes[n.b];
+        if (g.paired && &n==&g.nodes[g.paired] && g.types &&
+            (n.op==ZYDIS_MNEMONIC_JZ || n.op==ZYDIS_MNEMONIC_JNZ)) {
+            // Equal storage bits can have different field declarations.
+            const bool equal=(n.op==ZYDIS_MNEMONIC_JZ)!=(inverse!=n.inverted);
+            return "("+wrap(right.width,text[n.a])+(equal ? " == " : " != ")+wrap(right.width,text[n.b])+")";
+        }
         if (g.graph.multi_exit && (n.op==ZYDIS_MNEMONIC_JZ || n.op==ZYDIS_MNEMONIC_JNZ) &&
             ((n.value==ZYDIS_MNEMONIC_CMP && right.kind==Kind::Constant) ||
              (n.value==ZYDIS_MNEMONIC_TEST && n.a==n.b))) {
@@ -2412,6 +2470,18 @@ struct Renderer {
         if (v[load].uses==2u+(c.a==load)+(c.b==load)+(ret==load)) plan_read(load,phi);
     }
     void compact_reads(std::vector<NativeLine> &out) {
+        if (g.paired && rows.size()==3 && out.empty()) {
+            const auto *project=g.image.project.get();
+            if (project && project->has_comments() && std::any_of(g.code.ops.begin(),g.code.ops.end(),
+                    [&](const auto &op){return !project->comment(op.first).empty();})) return;
+            const auto &pred=g.nodes[g.paired];
+            const auto &a=g.nodes[pred.a],&b=g.nodes[pred.b];
+            if (pred.uses==1 && a.uses==2 && b.uses==2 && a.ip==rows[0].rva && b.ip==rows[1].rva) {
+                const auto sink=static_cast<Id>(g.nodes.size()-1);
+                plan_read(pred.a,sink);
+                plan_read(pred.b,sink);
+            }
+        }
         if (read_plan.empty() || rows.size()<2 || (!out.empty() && !terminal.phi)) return;
         // Break long pointer walks into groups of three reads. Keep
         // the intermediate pointer at its own load and RVA.
@@ -2505,7 +2575,9 @@ struct Renderer {
                     src=inner.a;
                 }
                 const auto bits=g.nodes[src].width;
-                t=sign ? wrap(n.width,wrap(bits,low(src,bits),true)) : wrap(n.width,text[src]);
+                if (!sign && g.types && g.nodes[src].kind==Kind::Load)
+                    t=wrap(n.width,wrap(bits,text[src]));
+                else t=sign ? wrap(n.width,wrap(bits,low(src,bits),true)) : wrap(n.width,text[src]);
                 break;
             }
             case Kind::Binary: {
@@ -2568,7 +2640,8 @@ struct Renderer {
                     t=text[target];
                     line(n.ip,t+" = "+read);
                 } else if (target) {
-                    last_read=i;
+                    // A pair of reads belongs to the first instruction in execution order.
+                    if (!last_read || placement[last_read]!=target) last_read=i;
                     t=std::move(read);
                 } else if (named || (direct && i==ret) || (!deferred_read.empty() && deferred_read[i]) ||
                     ((g.graph.multi_exit || g.loop_return) && inline_read(i))) t=std::move(read);

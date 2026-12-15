@@ -5937,6 +5937,8 @@ NativeAnswer explain_function(const Image &image, std::uint32_t start, std::opti
         }
         if (types && pointer_return.empty() && !float_result.bits)
             types->name_values(start,code,fields,leaf ? &*leaf : nullptr);
+        if (types && !compact_fields.empty())
+            types->name_values(start,code,compact_fields,nullptr);
         if (recent)
             recent->checked_leaf = true;
     }
