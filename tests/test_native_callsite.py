@@ -2,14 +2,16 @@
 The fixtures contain simple invoice arithmetic and are inspected only.
 """
 import json
-from pathlib import Path
 import struct
 import subprocess
 import sys
 import tempfile
+from pathlib import Path
 
-from test_native_query import image as pe_image, program
-from test_native_elf import image as elf, linked
+from test_native_elf import image as elf
+from test_native_elf import linked
+from test_native_query import image as pe_image
+from test_native_query import program
 
 
 def run(exe, path, commands, project=""):
@@ -495,8 +497,8 @@ def check_member_addresses(exe, root):
 
 
 def check_pointer_bases(exe, root):
-    from test_native_pdb import image, pdb
     from test_native_debug import metadata, with_elf
+    from test_native_pdb import image, pdb
 
     path = root/"receiver.dll"
     symbols = path.with_suffix(".pdb")
@@ -953,9 +955,99 @@ def check_call_setup_extras(exe, root):
     assert "edi = 0, esi = 0, edx = 0, ecx = 0, r8d = 0, r9d = 0, eax = 0);" in wide, wide
 
 
+def check_ordered_inputs(exe, root):
+    path = root/"ledger.dll"
+    # Read the unit price and quantity in instruction order. Reading the
+    # same address twice must also retain both observations.
+    pair = "8b 0b 8b 53 04"
+    cases = {
+        "fields": "48 8b 13 4c 8b 43 08 48 89 e9",
+        "repeat": "8b 0b 8b 13",
+        "extend": "48 8b 4b 08 0f b6 53 10",
+        "slots": "4c 8d 44 24 20 48 8d 53 08 48 89 74 24 20 48 89 c1 48 89 7c 24 28",
+        "seven": "41 b9 02000000 41 b8 03000000 ba 04000000 b9 05000000 "
+                 "c7 44 24 30 07000000 48 89 5c 24 28 89 74 24 20",
+        "address": "48 8b 4b 08 48 8b 51 10",
+        "reused": "8b 0a 8b 53 04",
+        "mixed": "8b 0b 89 54 24 20",
+        "gap": "48 89 5c 24 20 48 89 74 24 30 48 89 c1",
+        "overlap": "48 89 5c 24 20 89 74 24 24 48 89 c1",
+        "spill": "48 89 c1 48 89 74 24 28 48 89 5c 24 20",
+        "fill": "48 c7 44 24 38 01000000 48 c7 44 24 30 01000000 "
+                "48 c7 44 24 28 01000000 48 c7 44 24 20 01000000 89 f9",
+        "bypass": "85 c0 74 02 "+pair,
+        "guard": "85 c0 74 0a "+pair,
+        "target": pair,
+        "indirect": pair,
+        "register": pair,
+        "result": pair,
+    }
+    calls = {"target": "ff d1", "indirect": "ff 10", "register": "ff d3"}
+    tails = {"result": "89 c3 ", "spill": "48 8b 5c 24 20 48 8b 74 24 28 "}
+    bodies = [bytes.fromhex("8d 04 11 c3")]
+    for name, setup in cases.items():
+        end = tails.get(name, "")
+        bodies.append(bytes.fromhex("48 83 ec 58 "+setup+" "+calls.get(name, "e8 00000000")+" "+end+"48 83 c4 58 c3"))
+    data, starts = program(bodies)
+    entries = dict(zip(cases, starts[1:]))
+    commands = []
+    for name, entry in entries.items():
+        if name not in calls:
+            call = entry+4+len(bytes.fromhex(cases[name]))
+            struct.pack_into("<i", data, 0x200+call-0x1000+1, starts[0]-call-5)
+        commands.extend((f"decompile {entry:x} 40", f"explain {entry:x} 40"))
+    path.write_bytes(data)
+    results = iter(run(exe, path, commands))
+    full, brief = {}, {}
+    for name in cases:
+        full[name], brief[name] = text(next(results)), text(next(results))
+    assert "call +0x1000 [rdx=[rbx],r8=[rbx+8],rcx=rbp]" in brief["fields"]
+    assert "(rdx = mem64[rbx], call(sub_1000, r8 = mem64[rbx+8], rcx = rbp));" in full["fields"]
+    assert "call +0x1000 [ecx=[rbx],edx=[rbx]]" in brief["repeat"]
+    assert full["repeat"].count("mem32[rbx]") == 2
+    assert "call +0x1000 [rcx=[rbx+8],edx=u8([rbx+16])]" in brief["extend"]
+    assert "call +0x1000 [r8=rsp+32,rdx=rbx+8,[rsp+32]=rsi,rcx=rax,[rsp+40]=rdi]" in brief["slots"]
+    assert "call +0x1000 [r9d=2,r8d=3,edx=4,ecx=5,mem32[rsp+48]=7,[rsp+40]=rbx,[rsp+32]=esi]" in brief["seven"]
+    assert "mem32[rsp+48] = 7, mem64[rsp+40] = rbx, mem32[rsp+32] = esi, call(sub_1000)" in full["seven"]
+    assert "rcx=[rbx+8]\ncall +0x1000 [rdx=[rcx+16]]" in brief["address"]
+    assert "ecx=[rdx]\ncall +0x1000 [edx=[rbx+4]]" in brief["reused"]
+    assert "call(sub_1000);" in full["mixed"]
+    for name in ("gap", "overlap"):
+        assert "call +0x1000 [rcx=rax]" in brief[name], brief[name]
+    assert "call(sub_1000);" in full["spill"], full["spill"]
+    assert "call +0x1000 [mem64[rsp+32]=1,ecx=edi]" in brief["fill"], brief["fill"]
+    assert "if (eax) ecx=[rbx]\ncall +0x1000 [edx=[rbx+4]]" in brief["bypass"]
+    assert "call +0x1000 [ecx=[rbx],edx=[rbx+4]]" in brief["guard"] and "if (eax) call" not in brief["guard"]
+    assert "call rcx [edx=[rbx+4]]" in brief["target"]
+    assert "edx=[rbx+4]\ncall mem64[rax]" in brief["indirect"]
+    assert "call rbx [ecx=[rbx],edx=[rbx+4]]" in brief["register"]
+    assert "ebx=call(+0x1000,edx=[rbx+4]).eax" in brief["result"]
+
+    for name, count in (("fields", 3), ("seven", 7), ("guard", 2)):
+        entry = entries[name]
+        row = next(i for i, line in enumerate(brief[name].splitlines()) if "call " in line)
+        page, raw = run(exe, path, [f"explain {entry:x} 1 {row}", f"asm @1 {count+1}"])
+        assert page["lines"][0]["rva"] == raw["lines"][0]["rva"]
+        assert raw["lines"][-1]["rva"] == entry+4+len(bytes.fromhex(cases[name])), raw
+        assert text(raw).splitlines()[-1].startswith("call ")
+
+    # Full SysV output uses the same evaluation order with different ABI slots.
+    path = root/"ledger.so"
+    data = elf()
+    head = bytes.fromhex("50 8b 3b 8b 73 04")
+    code = head+b"\xe8"+struct.pack("<i", 0x20-len(head)-5)+b"\x59\xc3"
+    data[0x200:0x200+len(code)] = code
+    for off in (0x428, 0x528):
+        struct.pack_into("<Q", data, off, len(code))
+    path.write_bytes(data)
+    full, brief = run(exe, path, ["decompile invoice", "explain invoice"])
+    assert "(edi = mem32[rbx], call(add_tax, esi = mem32[rbx+4]));" in text(full)
+    assert "call add_tax [edi=[rbx],esi=[rbx+4]]" in text(brief)
+
+
 def check_automatic_call_extras(exe, root):
-    from test_native_pdb import image, pdb
     from test_native_debug import metadata, with_elf
+    from test_native_pdb import image, pdb
 
     path = root/"automatic.dll"
     symbols = path.with_suffix(".pdb")
@@ -1451,6 +1543,7 @@ if __name__ == "__main__":
         check_prepared_inputs(Path(sys.argv[1]).resolve(), Path(tmp))
         check_guarded_signature(Path(sys.argv[1]).resolve(), Path(tmp))
         check_call_setup_extras(Path(sys.argv[1]).resolve(), Path(tmp))
+        check_ordered_inputs(Path(sys.argv[1]).resolve(), Path(tmp))
         check_automatic_call_extras(Path(sys.argv[1]).resolve(), Path(tmp))
         check_repeated_imports(Path(sys.argv[1]).resolve(), Path(tmp))
         check_cpp_imports(Path(sys.argv[1]).resolve(), Path(tmp))

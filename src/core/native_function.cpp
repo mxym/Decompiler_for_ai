@@ -3093,7 +3093,7 @@ void compact_labels(const Image &image,const FunctionCode &code,FunctionBody &bo
             };
             if (mid.indented==label.indented+1 && mid.kind!=BodyRowKind::Text && mid.kind!=BodyRowKind::SwitchPage &&
                 !mid.conditional() && mid.region==RegionForm::None && !mid.compact_label) {
-                if (!compound && closes(end) && (!image.project ||
+                if (!compound && closes(end) && !ordered_call_setup(mid) && (!image.project ||
                     (image.project->label(mid.rva).empty() && image.project->label(end.rva).empty()))) {
                     ensure_index();
                     label.inline_action=static_cast<std::uint32_t>(action+1);

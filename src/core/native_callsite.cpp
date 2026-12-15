@@ -37,9 +37,11 @@ bool zero(const FunctionOp &op) {
 }
 
 // CallSetup stores three bits per contributing instruction in entry_inputs.
-// Six register slots, one extra statement and two steps of a leading
-// arithmetic expression leave the top five bits available for its length.
+// Up to seven assignments and two extra steps of a leading update.
+// The top five bits hold the update length and the number of statements
+// to sequence before the call in the full view, respectively.
 constexpr unsigned update_shift=3*(6+1+2);
+constexpr unsigned prefix_shift=update_shift+2;
 
 bool arithmetic(const BodyRow &row) {
     if (row.kind==BodyRowKind::Update) return true;
@@ -82,6 +84,7 @@ bool leading_update(const FunctionCode &code,const BodyRow &row,U32 after,unsign
 }
 
 enum class PriorCopy { None, Named, Pending };
+enum class Setup { Ordinary, Project, AcrossUpdate, Ordered };
 bool register_copy(const FunctionOp &op);
 
 // A snapshot lists only the adjacent setup instructions. No arity, return
@@ -89,7 +92,7 @@ bool register_copy(const FunctionOp &op);
 // call target, an address calculation, or any other grouped assignment.
 unsigned setup(const Image &image,const FunctionCode &code,std::span<const BodyRow> rows,
                const BodyRow &call,unsigned possible,bool untyped,unsigned &leading,
-               PriorCopy &copy,bool cross_update=false,bool project_low=false) {
+               PriorCopy &copy,Setup mode=Setup::Ordinary) {
     if (call.op->incoming || call.op->ins.operand_count_visible!=1 ||
         call.op->ins.meta.branch_type!=ZYDIS_BRANCH_TYPE_NEAR ||
         (call.op->direct && (*call.op->direct==call.rva+call.op->ins.length || call.op->linked()))) return 0;
@@ -101,6 +104,9 @@ unsigned setup(const Image &image,const FunctionCode &code,std::span<const BodyR
     unsigned reads=inputs(call.op->ops[0]),writes=0,count=0;
     bool load=call.op->ops[0].type==ZYDIS_OPERAND_TYPE_MEMORY;
     bool extra=untyped;
+    const bool project_low=mode==Setup::Project,ordered=mode==Setup::Ordered;
+    bool cross_update=mode==Setup::AcrossUpdate;
+    unsigned stack_slots=0;
     for (auto it=rows.rbegin();it!=rows.rend();++it) {
         const auto &row=*it;
         if (row.region!=RegionForm::None || row.indented!=call.indented) break;
@@ -110,7 +116,7 @@ unsigned setup(const Image &image,const FunctionCode &code,std::span<const BodyR
             row.count==1 && row.rva==code.ops.begin()->first &&
             image.is_elf() && image.project->typed(row.rva) && image.project->comment(row.rva).empty() &&
             !row.op->non_branch_entry && !call.op->non_branch_entry)) break;
-        if (arithmetic(row) && leading_update(code,row,ip,possible,reads,writes,load)) {
+        if (!ordered && arithmetic(row) && leading_update(code,row,ip,possible,reads,writes,load)) {
             if (!cross_update || row.kind!=BodyRowKind::Statement || row.count!=1 || row.op->incoming) {
                 leading=row.count;
                 return count+1;
@@ -136,16 +142,24 @@ unsigned setup(const Image &image,const FunctionCode &code,std::span<const BodyR
         // Keep its actual destination even when its source is a constant.
         if (dst.size<32 && ((image.project && (!project_low || count)) ||
             m!=ZYDIS_MNEMONIC_MOV || !low_register(dst))) break;
-        // One explicit stack write may accompany independent register
-        // assignments. Keep the actual address and width. Do not label it
-        // as a parameter or group it with any other memory access.
+        // A stack write may be a spill. Keep the physical address and
+        // width, never mix stores with loads or infer parameters. Win64
+        // has room here for four registers and up to three disjoint slots.
         if (dst.type==ZYDIS_OPERAND_TYPE_MEMORY) {
-            if (!extra || load || op.names || m!=ZYDIS_MNEMONIC_MOV ||
+            const bool multiple=ordered && !image.sysv_abi();
+            if ((!extra || load) && (!multiple || !stack_slots)) break;
+            if (op.names || m!=ZYDIS_MNEMONIC_MOV ||
                 !frame_slot(dst,op.ins.address_width) || dst.mem.base!=ZYDIS_REGISTER_RSP ||
-                dst.mem.disp.value!=(image.sysv_abi() ? 0 : 32) || (dst.size!=32 && dst.size!=64) ||
+                (dst.size!=32 && dst.size!=64) ||
                 (src.type!=ZYDIS_OPERAND_TYPE_IMMEDIATE &&
                  (src.type!=ZYDIS_OPERAND_TYPE_REGISTER || !bit(src.reg.value) || src.size!=dst.size)) ||
                 (inputs(src)&writes)) break;
+            const auto off=dst.mem.disp.value;
+            const auto first=image.sysv_abi() ? 0 : 32;
+            if (off<first || off>first+(multiple ? 16 : 0) || off%8) break;
+            const auto slot=1u<<((off-first)/8);
+            if (stack_slots&slot) break;
+            stack_slots|=slot;
             reads|=inputs(src)|inputs(dst);
             load=true;
             extra=false;
@@ -160,8 +174,9 @@ unsigned setup(const Image &image,const FunctionCode &code,std::span<const BodyR
             m!=ZYDIS_MNEMONIC_MOVSXD && m!=ZYDIS_MNEMONIC_LEA) break;
         const auto dest=bit(op.ops[0].reg.value),used=zero(op) ? 0u : inputs(src);
         const bool memory=m!=ZYDIS_MNEMONIC_LEA && src.type==ZYDIS_OPERAND_TYPE_MEMORY;
-        if ((dest&(reads|writes)) || (load && memory)) break;
+        if ((dest&(reads|writes)) || (load && memory && (!ordered || stack_slots))) break;
         if (used&writes) {
+            if (ordered) break;
             // An earlier copy must not appear to read the new value of
             // its source. A named input already identifies the old value.
             // For a raw register defer the decision until all paths agree.
@@ -189,12 +204,49 @@ unsigned setup(const Image &image,const FunctionCode &code,std::span<const BodyR
         ++count;
         if (op.incoming || (!untyped && dst.size<32)) break;
     }
+    // Do not annex isolated locals beyond the first stack slot.
+    if (stack_slots&(stack_slots+1)) return 0;
     return writes&possible ? count : 0;
 }
 
 bool result_copy(const BodyRow &row) {
     return row.kind==BodyRowKind::Statement && register_copy(*row.op) &&
            full(row.op->ops[1].reg.value)==ZYDIS_REGISTER_RAX;
+}
+
+// A physical snapshot can retain multiple reads in instruction order.
+// Retry only at a memory boundary. Keep the original setup when a result
+// test or copy could still be rendered together with the call.
+unsigned ordered_setup(const Image &image,const FunctionCode &code,std::span<const BodyRow> rows,
+                       const BodyRow &call,unsigned possible,unsigned count,const BodyRow *next) {
+    if (rows.size()<=count || call.op->incoming || call.op->ins.operand_count_visible!=1 ||
+        call.op->ops[0].type==ZYDIS_OPERAND_TYPE_MEMORY ||
+        (call.op->direct && next && (next->conditional() || result_copy(*next)))) return count;
+    const auto &prev=rows[rows.size()-count-1];
+    if (prev.kind!=BodyRowKind::Statement || prev.op->ins.operand_count_visible!=2) return count;
+    const auto &op=*prev.op;
+    if (op.ops[0].type!=ZYDIS_OPERAND_TYPE_MEMORY &&
+        (op.ops[1].type!=ZYDIS_OPERAND_TYPE_MEMORY || op.ins.mnemonic==ZYDIS_MNEMONIC_LEA)) return count;
+    unsigned leading=0;
+    PriorCopy copy=PriorCopy::None;
+    const auto more=setup(image,code,rows,call,possible,true,leading,copy,Setup::Ordered);
+    if (more<=count || more>7) return count;
+    if (op.ops[0].type==ZYDIS_OPERAND_TYPE_MEMORY) {
+        // Leave an immediate spill/reload pair and a longer sequence of
+        // local stack initializers visible independently of the call.
+        auto stack_move=[](const BodyRow &row,unsigned index) {
+            if (row.kind!=BodyRowKind::Statement || row.op->ins.mnemonic!=ZYDIS_MNEMONIC_MOV) return false;
+            const auto &v=row.op->ops[index];
+            return frame_slot(v,row.op->ins.address_width) && v.mem.base==ZYDIS_REGISTER_RSP;
+        };
+        const auto start=rows.size()-more;
+        if (start && stack_move(rows[start],0) && stack_move(rows[start-1],0)) return count;
+        if (next && stack_move(*next,1)) {
+            const auto off=next->op->ops[1].mem.disp.value;
+            if (off>=32 && off<56) return count;
+        }
+    }
+    return more;
 }
 
 // Give conventional arguments first choice. Otherwise a snapshot can
@@ -223,7 +275,8 @@ unsigned extra_setup(const Image &image,const FunctionCode &code,std::span<const
     if (call.op->direct && next && (next->conditional() || result_copy(*next))) return count;
     unsigned leading=0;
     PriorCopy copy=PriorCopy::None;
-    const auto more=setup(image,code,rows,call,possible,!update,leading,copy,update);
+    const auto more=setup(image,code,rows,call,possible,!update,leading,copy,
+                          update ? Setup::AcrossUpdate : Setup::Ordinary);
     if (more<=count || leading || copy!=PriorCopy::None || result_copy(rows[rows.size()-more])) return count;
     return more;
 }
@@ -1144,7 +1197,15 @@ void fold_call_sites(const Image &image,FunctionCode &code,FunctionBody &body,U3
             const bool extend=!jump && !untyped && !image.project;
             const bool project=!jump && image.project && row.op->direct && project_probes &&
                                code.ops.begin()->first==entry;
-            auto count=setup(image,code,prior,row,possible,untyped && !jump,leading,copy,false,project);
+            auto count=setup(image,code,prior,row,possible,untyped && !jump,leading,copy,
+                             project ? Setup::Project : Setup::Ordinary);
+            unsigned prefix=0;
+            if (untyped && !jump && !debug_targets && !leading && copy==PriorCopy::None) {
+                const auto next=i+1<rows.size() ? &rows[i+1] : nullptr;
+                const auto more=ordered_setup(image,code,prior,row,possible,count,next);
+                prefix=more-count;
+                count=more;
+            }
             const bool projected=project && count==1 && !leading &&
                                  projected_input(image,code,entry,prior.back(),row,possible,project_probes);
             // Restore separate statements for any failed tentative probe.
@@ -1209,11 +1270,15 @@ void fold_call_sites(const Image &image,FunctionCode &code,FunctionBody &body,U3
                     // The signature check can trim the leading assignment.
                     // Keep previews indexed by the final physical writes,
                     // before any argument reordering in the renderer.
-                    if (!jump && !image.project) previews.select(image,assigned,row);
+                    if (!jump && !image.project) {
+                        // Wider snapshots must not displace existing previews.
+                        previews.select(image,assigned.subspan(prefix),row);
+                        if (row.preview_input) row.preview_input+=prefix;
+                    }
                     out-=assigned.size();
                     row.rva=rows[out].rva;
                     row.kind=BodyRowKind::CallSetup;
-                    row.entry_inputs=leading<<update_shift;
+                    row.entry_inputs=(leading<<update_shift)|(prefix<<prefix_shift);
                     row.count=static_cast<std::uint8_t>(assigned.size()+(leading ? leading-1 : 0));
                 }
             }
@@ -1224,6 +1289,10 @@ void fold_call_sites(const Image &image,FunctionCode &code,FunctionBody &body,U3
     rows.resize(out);
     if (last_copy || objects) entry_copies(image,code,body,entry,last_copy,objects,pending);
     if (!untyped || debug_targets) forward_calls(image,code,body,entry,known,debug_targets);
+}
+
+bool ordered_call_setup(const BodyRow &row) {
+    return row.kind==BodyRowKind::CallSetup && (row.entry_inputs>>prefix_shift)!=0;
 }
 
 const FunctionOp *call_input_copy(const FunctionCode &code,const FunctionOp &producer,const BodyRow &call) {
@@ -1252,7 +1321,9 @@ const FunctionOp *call_input_copy(const FunctionCode &code,const FunctionOp &pro
 
 std::string render_call_site(const Image &image,const FunctionCode &code,const BodyRow &row,
                              bool compact,RenderStatement statement,RenderUpdate update,bool expression) {
-    const auto leading=row.kind==BodyRowKind::CallSetup ? row.entry_inputs>>update_shift : 0u;
+    const auto leading=row.kind==BodyRowKind::CallSetup ? (row.entry_inputs>>update_shift)&3u : 0u;
+    const auto prefix=row.kind==BodyRowKind::CallSetup ? row.entry_inputs>>prefix_shift : 0u;
+    if (prefix && expression) return {};
     const bool chain=row.kind==BodyRowKind::CallSetup && row.compact_count==2;
     const auto extra=leading ? leading-1 : unsigned(chain);
     auto begin=std::next(code.ops.find(row.rva),extra);
@@ -1266,7 +1337,7 @@ std::string render_call_site(const Image &image,const FunctionCode &code,const B
         const auto &[at,op]=*begin;
         const bool omit=known!=code.known_calls.end() && (known->second.omit&bit(op.ops[0].reg.value));
         const bool stack=op.ops[0].type==ZYDIS_OPERAND_TYPE_MEMORY;
-        const bool brief=compact && !omit && !stack;
+        const bool brief=compact && !omit && (!stack || prefix);
         std::string input;
         if (!i && chain) {
             input=ZydisRegisterGetString(op.ops[0].reg.value);
@@ -1317,10 +1388,16 @@ std::string render_call_site(const Image &image,const FunctionCode &code,const B
         }
         values[index]=std::move(input);
     }
-    std::string joined;
+    std::string joined,sequence;
     const unsigned count=known==code.known_calls.end() ? setup_count : known->second.count;
     for (unsigned i=0;i<count;++i) {
-        if (i) joined+=compact ? "," : ", ";
+        if (!compact && i<prefix) {
+            // In pseudo-C use the comma operator to preserve the order of
+            // every memory observation, even two reads at the same address.
+            sequence+=values[i]+", ";
+            continue;
+        }
+        if (i!=(compact ? 0u : prefix)) joined+=compact ? "," : ", ";
         if (known!=code.known_calls.end() && values[i].empty()) {
             const auto &site=known->second;
             const bool wide=site.wide&(1u<<i);
@@ -1366,7 +1443,9 @@ std::string render_call_site(const Image &image,const FunctionCode &code,const B
         else {
             // A named import thunk has a trailing symbol comment.
             const auto suffix=text.ends_with(");") ? text.size()-2 : text.find("); /* ");
-            text.insert(suffix,", "+joined);
+            if (!sequence.empty()) text.insert(suffix+1,")");
+            if (!joined.empty()) text.insert(suffix,", "+joined);
+            if (!sequence.empty()) text.insert(0,"("+sequence);
         }
     }
     append_transfer(code.transfers,ip,text);
