@@ -2412,8 +2412,21 @@ bool low_byte_order(const FunctionCode &code,const State &s,const FunctionOp &cm
     };
     if (!s.sysv && r==ZYDIS_REGISTER_DL) return false;
     const auto owner=s.image->function_home(s.entry);
-    return owner && owner->first==s.entry && owner->second==*code.bound &&
-           member(load,1,0) && member(cmp,1-i,1);
+    if (!owner || owner->first!=s.entry || owner->second!=*code.bound) return false;
+    if (member(load,1,0) && member(cmp,1-i,1)) return true;
+
+    // The reverse source order is verified only for this frameless SysV
+    // form. CL cannot modify either argument register. On Win64 it can
+    // modify RCX before the second read, so keep the old forward rule.
+    if (!s.sysv || r!=ZYDIS_REGISTER_CL || i!=0 || frame.body!=s.entry || frame.restore ||
+        code.ops.size()!=5 || code.resume_rva || !code.transfers.empty()) return false;
+    const auto &set=std::next(it,3)->second, &ret=std::next(it,4)->second;
+    return load.ins.opcode_map==ZYDIS_OPCODE_MAP_DEFAULT && load.ins.opcode==0x8a &&
+           zero.ins.opcode_map==ZYDIS_OPCODE_MAP_DEFAULT && zero.ins.opcode==0x31 &&
+           cmp.ins.opcode_map==ZYDIS_OPCODE_MAP_DEFAULT && cmp.ins.opcode==0x3a &&
+           set.ins.mnemonic==ZYDIS_MNEMONIC_SETB &&
+           ret.ins.meta.branch_type==ZYDIS_BRANCH_TYPE_NEAR &&
+           member(load,1,1) && member(cmp,1,0);
 }
 
 std::optional<std::string> evaluate(const FunctionCode &code, std::uint32_t ip, State s, unsigned &fuel,

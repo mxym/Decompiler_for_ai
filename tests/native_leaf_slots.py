@@ -640,8 +640,38 @@ def check(exe, root):
     assert elf("31 c0 83 7c 24 08 07 0f 92 c0 c3") == "return (tax < 7)"
     week = "add_tax i32 active(i32 a, i32 b, i32 c, i32 d, i32 e, i32 f, i32 delta)\n"
     assert text(run(exe, target, ["explain add_tax"], week)[0]) == "return (u32(delta) < 7)"
+    check_reverse_byte_order(exe, root)
     check_named(exe, root)
     check_split_exits(exe, root)
+
+
+def check_reverse_byte_order(exe, root):
+    # The same ordinary C predicate was compiled as these two sequences.
+    # Clang loads via RSI first; GCC loads via RDI and uses MOVZX, not XOR.
+    target = root/"reverse_byte.so"
+    signature = "1020 i32 above_limit(Meter* m, Filter* f)\nMeter+5 i8 code\nFilter+1 i8 limit\n"
+
+    def show(body, commands):
+        data, code = elf_image(), bytes.fromhex(body)
+        data[0x220:0x220+len(code)] = code
+        for offset in (0x440, 0x540):
+            struct.pack_into("<Q", data, offset, len(code))
+        target.write_bytes(data)
+        return run(exe, target, commands, signature)
+
+    leaf, fields, asm, origin = show("8a 4e 01 31 c0 3a 4f 05 0f 92 c0 c3", [
+        "explain 1020", "fields 1020", "function-asm 1020 16", "origin rva:1025,cl"])
+    assert text(leaf) == "return (u8(f->limit) < u8(m->code))"
+    assert [r["rva"] for r in asm["lines"]] == [0x1020, 0x1023, 0x1025, 0x1028, 0x102b]
+    assert [(r["rva"],r["text"]) for r in fields["lines"]] == [
+        (0x1020, "f->limit +0x1 read8"), (0x1025, "m->code +0x5 read8")]
+    assert origin["lines"][0]["rva"] == 0x1020 and text(origin).startswith("mov cl, [rsi")
+
+    fields, asm = show("0f b6 47 05 38 46 01 0f 92 c0 0f b6 c0 c3", [
+        "fields 1020", "function-asm 1020 16"])
+    assert [(r["rva"],r["text"]) for r in fields["lines"]] == [
+        (0x1020, "m->code +0x5 read8"), (0x1024, "f->limit +0x1 read8")]
+    assert [r["rva"] for r in asm["lines"]] == [0x1020, 0x1024, 0x1027, 0x102a, 0x102d]
 
 
 def check_split_exits(exe, root):
