@@ -171,7 +171,7 @@ struct FieldCall {
     };
     std::uint32_t caller,ip,target;
     std::array<Input,6> inputs{};
-    unsigned sites=1,depth=0;
+    unsigned sites=1,depth=0,object_input=0; // 1-based callee position of the loaded object
     std::string object{},record{};
 };
 // Session-local summaries of one bounded PE helper. Never cache a

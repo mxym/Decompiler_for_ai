@@ -1515,6 +1515,151 @@ public:
     bool may_use_home() const { return possible; }
 };
 
+// A nested argument must follow actual, unambiguous pointer loads. For
+// nontrivial callers require the entire chain to have been sampled in a
+// store-free part of the setup block immediately preceding the transfer.
+bool loaded_object(unsigned path,std::size_t roots,std::span<const Path> paths,std::span<const Field> fields,
+                   const std::map<unsigned,unsigned> &children,U32 first=0,U32 before=Missing) {
+    while (path>roots) {
+        const auto id=paths[path].parent;
+        const auto child=children.find(id);
+        if (child==children.end() || child->second!=path) return false;
+        const auto &f=fields[id];
+        if (f.read!=1 || f.write || f.storage || f.overlap ||
+            (!f.label.empty() && paths[path].record.empty())) return false;
+        if (before!=Missing) {
+            if (f.first_read<first || f.first_read>=before) return false;
+            before=f.first_read;
+        }
+        path=f.path;
+    }
+    return true;
+}
+
+// A PE caller can access local fields and still explicitly pass a whole
+// object, the address of a member, or a freshly loaded child to a helper.
+// Keep the register proof from the main walk. Defer all lookups until we
+// know that the caller has no existing delegation and needs this evidence.
+class WinObjectTransfers {
+    static constexpr auto &args=WinInputSlots::arguments;
+    struct Site {
+        Iter op;
+        std::array<FieldCall::Input,4> values{};
+    };
+    std::vector<Site> sites;
+    bool overflow=false;
+    struct Setup { unsigned assigned=0; U32 first=Missing; };
+    static Setup setup(const Image &image,Iter begin,Iter it) {
+        Setup out;
+        unsigned written=0;
+        bool clean=true;
+        for (unsigned n=0;n<6 && it!=begin;++n) {
+            if (it->second.incoming || it->second.non_branch_entry || it->second.remote_label) break;
+            const auto next=it->first;
+            const auto &[ip,op]=*--it;
+            const auto &ins=op.ins;
+            if (ip+ins.length!=next || ins.meta.branch_type!=ZYDIS_BRANCH_TYPE_NONE ||
+                ins.meta.category==ZYDIS_CATEGORY_CALL || op.non_branch_entry || op.remote_label ||
+                unknown_effect(ins) || !falls(image,op)) break;
+            ZydisDecodedOperand tmp[ZYDIS_MAX_OPERAND_COUNT];
+            const auto all=data_operands(image,ip,op,tmp);
+            if (!all.data()) break;
+            for (unsigned i=0;i<all.size();++i) {
+                const auto &v=all[i];
+                if (!(v.actions&ZYDIS_OPERAND_ACTION_MASK_WRITE)) continue;
+                if (v.type==ZYDIS_OPERAND_TYPE_MEMORY) clean=false;
+                if (v.type!=ZYDIS_OPERAND_TYPE_REGISTER || slot(v.reg.value)>=16) continue;
+                const auto bit=1u<<slot(v.reg.value);
+                if (written&bit) continue;
+                written|=bit;
+                if (i || v.size!=64 || ins.operand_count_visible!=2) continue;
+                const auto &src=op.ops[1];
+                const auto m=ins.mnemonic;
+                if ((m==ZYDIS_MNEMONIC_MOV && (src.type!=ZYDIS_OPERAND_TYPE_REGISTER || src.reg.value!=v.reg.value)) ||
+                    (m==ZYDIS_MNEMONIC_LEA && src.type==ZYDIS_OPERAND_TYPE_MEMORY &&
+                     (src.mem.base!=v.reg.value || src.mem.index!=ZYDIS_REGISTER_NONE || src.mem.disp.value)) ||
+                    ((m==ZYDIS_MNEMONIC_ADD || m==ZYDIS_MNEMONIC_SUB) &&
+                     src.type==ZYDIS_OPERAND_TYPE_IMMEDIATE && src.imm.value.u))
+                    out.assigned|=bit;
+            }
+            if (clean) out.first=ip;
+        }
+        return out;
+    }
+public:
+    void observe(Iter it,const State &state) {
+        const auto &op=it->second;
+        if (!op.direct || op.destination || op.no_return || op.ins.operand_width!=64 ||
+            op.ins.meta.branch_type!=ZYDIS_BRANCH_TYPE_NEAR || !op.ins.raw.imm[0].is_relative) return;
+        Site site{it};
+        bool any=false;
+        for (unsigned i=0;i<site.values.size();++i) {
+            const auto value=state[slot(args[i])];
+            if (!value.path || (value.path>site.values.size() && !value.load)) continue;
+            site.values[i]={value.path,static_cast<std::int32_t>(value.offset)};
+            any=true;
+        }
+        if (!any) return;
+        if (sites.size()==32) overflow=true;
+        else sites.push_back(site);
+    }
+    void append(const Image &image,U32 entry,FunctionCode &code,std::span<const Path> paths,
+                std::span<const Field> fields,const std::map<unsigned,unsigned> &children) const {
+        if (sites.empty() || !code.field_calls.empty() || !code.bound ||
+            (image.has_entry() && entry==image.pe.entry_rva) || !windows_user_subsystem(image.pe.subsystem)) return;
+        const auto owner=image.runtime_piece(entry);
+        if (!owner || !owner->win64_unwind || owner->entry!=entry || owner->begin!=entry ||
+            owner->entry_end!=*code.bound) return;
+        for (const auto &s:sites) {
+            const auto ip=s.op->first,target=*s.op->second.direct;
+            if ((target>=entry && target<*code.bound) || (image.has_entry() && target==image.pe.entry_rva)) continue;
+            const auto def=setup(image,code.ops.begin(),s.op);
+            if (!def.assigned) continue;
+            FieldCall call{entry,ip,target};
+            unsigned child=0;
+            bool any=false;
+            for (unsigned i=0;i<s.values.size();++i) {
+                const auto input=s.values[i];
+                if (!input.argument) continue;
+                if (input.argument>s.values.size()) {
+                    child=child ? Missing : i+1;
+                } else if (def.assigned&(1u<<slot(args[i]))) {
+                    call.inputs[i]=input;
+                    any=true;
+                }
+            }
+            // The child needs its own path, even when its register has the
+            // same number as a caller input passed in a different register.
+            if (child && child!=Missing && (def.assigned&(1u<<slot(args[child-1])))) {
+                const auto input=s.values[child-1];
+                if (loaded_object(input.argument,s.values.size(),paths,fields,children,def.first,ip)) {
+                    const auto &path=paths[input.argument];
+                    call.object=path.text;
+                    call.depth=path.depth;
+                    call.object_input=child;
+                    call.inputs[child-1].offset=input.offset;
+                }
+            }
+            if (!any && !call.object_input) continue;
+            const auto piece=image.runtime_piece(target);
+            if (!piece || !piece->win64_unwind || piece->entry!=target || piece->begin!=target ||
+                piece->entry_end<=target || piece->entry_end-target>384 ||
+                !image.contiguous_code(target,piece->entry_end-target) || image.go_code(target) ||
+                image.vectorcall_entry(target)) continue;
+            const auto prior=std::ranges::find_if(code.field_calls,[&](const FieldCall &other) {
+                return other.target==target && other.inputs==call.inputs &&
+                       other.object_input==call.object_input && other.object==call.object;
+            });
+            if (prior!=code.field_calls.end()) {
+                ++prior->sites;
+                prior->ip=std::min(prior->ip,ip);
+            } else if (code.field_calls.size()<8) code.field_calls.push_back(std::move(call));
+            else { code.field_limit=true; break; }
+        }
+        if (overflow && !code.field_calls.empty()) code.field_limit=true;
+    }
+};
+
 // An incoming pointer cannot refer to a private allocation in this
 // activation. Require a fixed frame, no address escape and a normal ABI.
 // The SysV red zone below RSP is private only for a call-free function.
@@ -1895,7 +2040,9 @@ std::size_t Project::bind(const Image &image,U32 entry,FunctionCode &code,const 
     // Keep ordinary bodies and typed rendering on the normal single pass.
     ConditionalFields extra;
     extra.homes=!image.sysv_abi();
-    const bool check=(!via || !via->depth) && code.bound && !code.inferred && !code.resume_rva &&
+    const bool roots=!via || !via->depth ||
+        std::ranges::any_of(via->inputs,[](const FieldCall::Input &v) {return v.argument!=0;});
+    const bool check=roots && code.bound && !code.inferred && !code.resume_rva &&
         !code.overlap && !code.windowed && !code.fragment &&
         (extra.homes ? code.ops.size()<=8192 && code.partial.empty() :
                        code.back_edge && image.is_elf() && code.ops.size()<=12288 &&
@@ -1987,6 +2134,13 @@ void Project::bind_fields(const Image &image,U32 entry,FunctionCode &code,const 
         names.address_base=true;
         it->second.names=&names;
     };
+    // Input roots retain their original indices. A loaded object is
+    // distinct from all of them, including the root of its own chain.
+    const auto forwarded=[&](unsigned i) {
+        auto input=via->inputs[i];
+        if (via->object_input==i+1) input.argument=static_cast<unsigned>(inputs.size()+1);
+        return input;
+    };
     unsigned pointer_bases=0;
     for (unsigned i=0;i<inputs.size();++i) {
         const auto *arg=fn ? fn->input(i) : nullptr;
@@ -1995,10 +2149,10 @@ void Project::bind_fields(const Image &image,U32 entry,FunctionCode &code,const 
         paths.push_back({arg ? arg->name : "arg"+std::to_string(i+1),arg ? arg->record() : View{},Missing,0,true,
                          arg && arg->reference(),arg ? arg->bits : 0u});
         if (via) {
-            const auto &src=via->inputs[i];
+            const auto src=forwarded(i);
             const auto *target=target_fn ? target_fn->input(i) : nullptr;
             if (target_fn && (!target || target->bits!=64)) continue;
-            if (via->depth && src.argument) {
+            if (via->object_input==i+1) {
                 // Use the single child expression captured in the caller.
                 // An incompatible declaration defeats this optional expansion.
                 const auto *decl=target_fn ? target_fn : find(entry);
@@ -2008,13 +2162,14 @@ void Project::bind_fields(const Image &image,U32 entry,FunctionCode &code,const 
                     const auto type=input->record();
                     if (type.empty() || (!via->record.empty() && type!=via->record)) continue;
                 }
-                paths.back()={via->object,via->record,Missing,via->depth,true,false,64};
             }
             state[slot(inputs[i])]={src.argument,src.offset};
         } else if (arg || !fn || fn->result.type.empty()) state[slot(inputs[i])].path=i+1;
     }
+    if (via && via->object_input)
+        paths.push_back({via->object,via->record,Missing,via->depth,true,false,64});
     if (target_fn) for (unsigned i=0;i<std::min(inputs.size(),target_fn->parameters.size());++i) {
-        const auto &arg=via->inputs[i];
+        const auto arg=forwarded(i);
         if (!arg.argument || arg.offset) continue;
         auto &root=paths[arg.argument];
         const auto *input=target_fn->input(i);
@@ -2109,6 +2264,7 @@ void Project::bind_fields(const Image &image,U32 entry,FunctionCode &code,const 
     // Save register provenance only. Discovery runs for fields queries.
     struct Handoff { U32 ip,target; unsigned input,prior_fields; Pointer value; };
     Handoff child_call{};
+    WinObjectTransfers objects;
     bool wrapper=!go && !via && !code.inferred && code.ops.size()<=48 && !code.back_edge &&
                  code.partial.empty() && code.jumps.empty() && code.switches.empty();
     bool frame=false,tried_anchor=false;
@@ -2324,7 +2480,7 @@ void Project::bind_fields(const Image &image,U32 entry,FunctionCode &code,const 
                 if (!ptr.offset) for (const auto &alias:local->aliases) {
                     if (alias.argument>=inputs.size()) continue;
                     if (via) {
-                        const auto &src=via->inputs[alias.argument];
+                        const auto src=forwarded(alias.argument);
                         if (src.argument!=ptr.path || src.offset) continue;
                     } else if (alias.argument+1!=ptr.path) continue;
                     if (ip<alias.begin || std::uint64_t(ip)+ins.length>alias.end ||
@@ -2489,6 +2645,8 @@ void Project::bind_fields(const Image &image,U32 entry,FunctionCode &code,const 
                 }
             }
         }
+        if (untyped_body && !sysv && !replay &&
+            (m==ZYDIS_MNEMONIC_CALL || m==ZYDIS_MNEMONIC_JMP)) objects.observe(current,state);
         // Wrappers often pass a pointer on without touching it. Save just
         // the live input registers at a direct transfer. Discovery of the
         // callee is deferred to an explicit fields query. Return-object
@@ -2754,9 +2912,10 @@ void Project::bind_fields(const Image &image,U32 entry,FunctionCode &code,const 
             code.field_calls.clear();
             code.field_limit=false;
         }
-        if (!wrapper || !child_call.input) {
+        if (!wrapper || !child_call.input || paths[child_call.value.path].depth!=child_call.prior_fields) {
             if (!input_slots.recovered() && branch_call && !ambiguous_call)
                 code.field_calls.push_back(std::move(*branch_call));
+            else objects.append(image,entry,code,paths,fields,children);
             return;
         }
         const auto ptr=child_call.value;
@@ -2765,22 +2924,13 @@ void Project::bind_fields(const Image &image,U32 entry,FunctionCode &code,const 
         // Reading a different field after it returns cannot alter the
         // transferred pointer. Still reject any repeated or overlapping use
         // of a link in the chain, even on the continuation.
-        if (path.depth!=child_call.prior_fields) return;
-        auto p=ptr.path;
-        while (p>inputs.size()) {
-            const auto id=paths[p].parent;
-            const auto child=children.find(id);
-            if (child==children.end() || child->second!=p) return;
-            const auto &f=fields[id];
-            if (f.read!=1 || f.write || f.storage || f.overlap ||
-                (!f.label.empty() && paths[p].record.empty())) return;
-            p=f.path;
-        }
+        if (!loaded_object(ptr.path,inputs.size(),paths,fields,children)) return;
         auto &call=code.field_calls.emplace_back(entry,child_call.ip,child_call.target);
         call.object=path.text;
         call.record=path.record;
         call.depth=path.depth;
-        call.inputs[child_call.input-1]={child_call.input,static_cast<std::int32_t>(ptr.offset)};
+        call.object_input=child_call.input;
+        call.inputs[child_call.input-1].offset=static_cast<std::int32_t>(ptr.offset);
     }
 }
 } // namespace dfa::native
