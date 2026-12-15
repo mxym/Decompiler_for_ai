@@ -518,6 +518,35 @@ def run(exe, root):
     struct.pack_into("<256Q", data, 0x1000, *(0x400000+ip for ip in (*absolute_cases, *([0x1058]*252))))
     check(data, jump, cases=absolute_cases)
 
+    # A global array can use a SIB with just an index, or an absolute
+    # address. The load may overwrite the index after reading the slot.
+    for sib, terms in (("8d", "rcx*4+6144"), ("85", "rax*4+6144"), ("25", "6144")):
+        address = f"{sib} 00 18 00 00"
+        data, jump = absolute(prefix=f"83 3c {address} 03", after=f"8b 04 {address}")
+        assert f"mem32[{terms}]" in check(data, jump, cases=absolute_cases)
+    for change, valid in (("89 14 8d fc 17 00 00", True), ("48 89 14 8d fc 17 00 00", False),
+                          ("89 14 4d fc 17 00 00", False), ("89 d1", False), ("b5 01", False)):
+        check(*absolute(prefix=f"83 3c 8d 00 18 00 00 03 {change}",
+                        after="8b 04 8d 00 18 00 00"), valid=valid)
+    # A RIP-relative reload needs a different displacement. Using the
+    # same displacement twice actually reads a different location.
+    for displacement in ("19 10", "21 10", "18 10"):
+        check(*absolute(prefix="83 3d 21 10 00 00 03", after=f"8b 05 {displacement} 00 00"),
+              valid=displacement == "19 10")
+    for load, valid in (("8a 47 04 0f b6 c0", True), ("8a 67 04 0f b6 c0", False),
+                        ("0f be 47 04", True), ("66 0f be 47 04", False), ("64 0f b6 47 04", False)):
+        check(*absolute(prefix="80 7f 04 03", after=load), valid=valid)
+    for change, valid in (("", True), ("89 57 08", True), ("89 57 05", False), ("89 d7", False)):
+        check(*absolute(prefix=f"8b 47 04 {change} 83 7f 04 03"), valid=valid)
+    check(*absolute(prefix="8b 40 04 83 78 04 03"), valid=False)
+    check(*absolute(prefix="83 7f 04 03", after="48 63 47 04"), cases=absolute_cases)
+    # A flag writer is harmless only after the conditional branch. A
+    # write to the actual subscript still invalidates the register proof.
+    for operation in ("0f ba e0 0b", "0f a3 c8"):
+        check(*absolute(after=operation), cases=absolute_cases)
+        check(*absolute(prefix=f"0f b6 47 04 3c 03 {operation}"), valid=False)
+    check(*absolute(after="31 c8"), valid=False)
+
     # A byte selector with no explicit check may index the slots between
     # two guarded tables. Keep the verified mappings available without
     # borrowing the next table's entries or claiming a proven upper bound.
@@ -785,6 +814,15 @@ def run(exe, root):
     # MOV eax,[rax+disp] reuses the old base only after the checked read.
     for reload, valid in (("8b 40 40", True), ("8b 40 44", False), ("89 48 40 8b 40 40", False)):
         check(*relative(compare="83 78 40", after=reload, load="49 63 04 80"), valid=valid)
+    # The store can be scheduled on either side of JA. Keep the guard
+    # only when every byte written is outside the four-byte selector.
+    for store, valid in (("c7 40 30 00 00 00 00", True), ("48 89 48 38", True),
+                         ("89 48 44", True), ("88 48 3f", True), ("88 48 43", False),
+                         ("48 89 48 39", False), ("66 89 48 3f", False), ("89 4a 44", False),
+                         ("67 89 48 44", False), ("65 89 48 44", False), ("89 c8", False)):
+        for before, after in ((store, ""), ("", store)):
+            check(*relative(compare="83 78 40", before=before, after=after+" 8b 40 40",
+                            load="49 63 04 80"), valid=valid)
     for sib in ("8a", "4a", "82", "8b"):
         view = check(*relative(compare="83 7c 8a 08", after=f"8b 4c {sib} 08"), valid=sib == "8a")
         if sib == "8a":
