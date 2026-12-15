@@ -61,9 +61,9 @@ def reader(exe, path, session):
     with subprocess.Popen([exe, path, session], stdin=subprocess.PIPE, stdout=subprocess.PIPE) as proc:
         scope = None
 
-        def read(ip, mode, limit=None, skip=0):
+        def read(ip, mode, limit=None, skip=0, *, suffix=""):
             nonlocal scope
-            command = f"{mode} rva:{ip:x}"
+            command = f"{mode} rva:{ip:x}{suffix}"
             if limit is not None:
                 command += f" {limit} {skip}"
             proc.stdin.write((command + "\n").encode("ascii"))

@@ -282,6 +282,9 @@ struct FunctionRegions {
     bool fragment = false;
     std::optional<std::uint32_t> owner;
     std::vector<Span> pieces;
+    std::vector<std::uint32_t> unrelated;
+
+    bool linked_elf_frame(Span other);
 
     // Probe one byte past a fall-through to distinguish a known entry from
     // the end of the file-backed span or the caller's scan window.
@@ -291,7 +294,7 @@ struct FunctionRegions {
         return size<image.at(initial.first,true).size() && image.inferred_length(initial.first,size+1)==size;
     }
 
-    Span locate(std::uint32_t ip) {
+    Span locate(std::uint32_t ip,bool branch=false) {
         if (ip >= initial.first && ip < initial.second) return initial;
         if (!bounded || (fragment && ip < initial.first)) return {};
         for (const auto &span : pieces)
@@ -301,7 +304,9 @@ struct FunctionRegions {
             owner = p ? p->entry : UINT32_MAX;
         }
         const auto p = image.runtime_piece(ip);
-        if (!p || p->entry != *owner || (p->begin <= initial.first && initial.first < p->end)) return {};
+        if (!p || (p->begin <= initial.first && initial.first < p->end)) return {};
+        if (p->entry!=*owner && (!branch || fragment || !image.is_elf() || *owner!=initial.first ||
+            !linked_elf_frame({p->begin,p->end}))) return {};
         pieces.emplace_back(p->begin, p->end);
         return pieces.back();
     }

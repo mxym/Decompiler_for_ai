@@ -11,6 +11,7 @@
 #include "native_local.hpp"
 #include "native_member.hpp"
 #include "native_refs.hpp"
+#include "native_unwind.hpp"
 #include "native_xref_decode.hpp"
 #include "dfa/mapped_file.hpp"
 #include <algorithm>
@@ -541,7 +542,16 @@ struct FunctionLocations {
         if (auto named=image.preceding_export(at)) return named;
         return nearby_image_entry(at);
     }
-    std::optional<native::FlowRange> select(std::uint32_t at,const std::optional<native::Image::RuntimePiece> &owner) const {
+    std::optional<native::FlowRange> select(std::uint32_t at,const std::optional<native::Image::RuntimePiece> &owner,
+                                            bool indexed=false) const {
+        if (owner && image.is_elf() && (indexed || at!=owner->entry)) {
+            if (const auto primary=native::primary_elf_frame(image,owner->begin,owner->end)) {
+                const native::FlowRange range{primary->first,primary->second};
+                const auto boundary=position(range,at);
+                if (boundary==native::InstructionPosition::Start) return range;
+                if (boundary==native::InstructionPosition::Interior) return {};
+            }
+        }
         if (owner) return native::FlowRange{owner->entry,owner->entry_end};
         if (const auto start=candidate(at); start && *start!=at) {
             const native::FlowRange inferred{*start,{}};
@@ -554,7 +564,9 @@ struct FunctionLocations {
     const char *fragment_error(native::FlowRange range,std::uint32_t at,
                                const std::optional<native::Image::RuntimePiece> &piece,bool &verified) const {
         constexpr auto outside="--from must point to executable bytes within the selected function range";
-        if (range.end && (!piece || piece->entry!=range.start)) return outside;
+        const bool split=range.end && piece && piece->entry!=range.start && image.is_elf() &&
+            native::primary_elf_frame(image,piece->begin,piece->end)==std::pair{range.start,*range.end};
+        if (range.end && (!piece || (piece->entry!=range.start && !split))) return outside;
         if (at==range.start) return nullptr;
         std::size_t delta=0, span=0;
         if (!range.end) {
@@ -566,6 +578,7 @@ struct FunctionLocations {
         }
         const auto boundary=position(range,at);
         if (boundary==native::InstructionPosition::Interior) return "--from points inside a decoded instruction";
+        if (split && boundary!=native::InstructionPosition::Start) return outside;
         verified=known(boundary) || (piece && piece->begin==at);
         // A leaf can fall directly into an unwind-covered continuation. An
         // adjacent entry after a return has no such edge.
@@ -715,7 +728,7 @@ NativeAnswer query_image(const native::Image &image, const std::filesystem::path
     if (mode == NativeMode::Explain || mode == NativeMode::Decompile || mode == NativeMode::FunctionAssembly ||
         mode == NativeMode::Calls || mode == NativeMode::Fields || mode == NativeMode::Ghidra) {
         const auto owner=image.runtime_piece(*rva);
-        const auto selected=locations.select(*rva,owner);
+        const auto selected=locations.select(*rva,owner,list_mappings || case_index.has_value() || select_mapping);
         if (!selected) return selection_error("address inside a decoded instruction");
         if (list_mappings || select_mapping) {
             if (!flow) flow.emplace(image,gpu);
@@ -956,6 +969,8 @@ NativeAnswer query_image(const native::Image &image, const std::filesystem::path
         const native::FlowRange range{start,end};
         const bool whole=selected->end && start==entry && from.empty() && !case_index;
         const native::FlowListing *listing=nullptr;
+        if (whole && mode==NativeMode::Fields && flow && image.is_elf())
+            listing=flow->body_listing(range,false);
         if (whole && mode!=NativeMode::FunctionAssembly && mode!=NativeMode::Fields) {
             // A full rich probe would throw away the first 4096 operand
             // records on overflow. For likely multi-window bodies, build
@@ -1065,8 +1080,8 @@ NativeAnswer visit_native_session(const std::filesystem::path &path, std::option
             if (!cache) {
                 // Unwind extents and known runtime exits change both
                 // the roots and the set of reachable references.
-                std::string purpose=image.is_elf() && image.symbols->has_go_section ? "refs-v23-elf-go-slots" :
-                                    image.is_elf() ? "refs-v22-elf-slots" :
+                std::string purpose=image.is_elf() && image.symbols->has_go_section ? "refs-v24-elf-go-split" :
+                                    image.is_elf() ? "refs-v23-elf-split" :
                                     image.coff && image.coff->has_go_section ? "refs-v44-pe-go-slots" :
                                     image.symbols ? "refs-v20-native-slots" : "refs-v44-slots";
                 if (member) purpose+=":zip:"+std::to_string(*member)+":"+std::to_string(crc);

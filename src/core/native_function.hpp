@@ -46,6 +46,9 @@ struct AssemblyListing {
 };
 struct FlowListing : AssemblyListing {
     bool overlapping=false;
+    // Discovery itself was complete. Only the switch selector domain
+    // is uncertain. Display and replay must retain that qualification.
+    bool switch_limited=false;
     std::vector<std::uint32_t> labels, incoming;
     std::map<std::uint32_t, SwitchTable> switches;
     JumpEdges jumps;
@@ -196,6 +199,7 @@ struct FunctionCode {
     bool has_targets = false, back_edge = false;
     bool overlap = false;
     bool final_breakpoint = false;
+    bool switch_limited = false;
     bool switch_edges_closed = false;
     // INT3 at the recorded end leaves interrupt handling unknown. It
     // cannot add a normal predecessor to the earlier local guard spans.
@@ -396,7 +400,7 @@ struct RecentFunction {
     }
 };
 std::vector<NativeLine> switch_outline(const std::map<std::uint32_t,SwitchTable> &tables,bool wide_only,
-                                       const std::function<bool(std::uint32_t)> &reached);
+                                       const std::function<bool(std::uint32_t)> &reached,FlowRange primary={});
 NativeAnswer explain_function(const Image &image, std::uint32_t start, std::optional<std::uint32_t> end,
                               NativeMode mode, std::uint32_t limit, std::uint32_t skip, RecentFunction *recent = nullptr,
                               bool fragment = false, bool *large = nullptr,BodyFormat format={},

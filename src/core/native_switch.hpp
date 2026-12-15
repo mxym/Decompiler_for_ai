@@ -48,7 +48,9 @@ struct SwitchTable {
     // immutable table data. Other loads in the block remain observable.
     std::uint32_t table_load=0,remap_load=0;
 };
-void switch_coverage(const Image &image,std::map<std::uint32_t,SwitchTable> &tables,std::string &partial,
+// True only if an unproved selector domain is the sole reason for a
+// partial listing. An alternate entry or a missing edge forbids replay.
+bool switch_coverage(const Image &image,std::map<std::uint32_t,SwitchTable> &tables,std::string &partial,
                      std::uint32_t first,std::uint32_t last);
 
 struct SwitchBound {

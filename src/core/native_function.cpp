@@ -43,7 +43,7 @@ void local_call_entries(FunctionCode &code,std::span<const std::uint32_t> entrie
 }
 
 void discover(const Image &image, std::uint32_t start, std::optional<std::uint32_t> end, bool operands,
-              FunctionCode &code, bool recover_switches = true, unsigned budget=4096) {
+              FunctionCode &code, bool recover_switches = true, unsigned budget=4096,unsigned split_budget=0) {
     code.bound = end;
     code.inferred = !end.has_value();
     const auto region = image.at(start, true);
@@ -83,7 +83,7 @@ void discover(const Image &image, std::uint32_t start, std::optional<std::uint32
         auto ip = pending.back();
         pending.pop_back();
         auto next = code.ops.lower_bound(ip);
-        const auto span = regions.locate(ip);
+        const auto span = regions.locate(ip,true);
         while (ip >= span.first && ip < span.second) {
             if (next != code.ops.end() && next->first == ip)
                 break;
@@ -94,6 +94,12 @@ void discover(const Image &image, std::uint32_t start, std::optional<std::uint32
                     issue("overlapping instruction streams");
                     break;
                 }
+            }
+            // A recovered partition should not displace instructions that
+            // already fit in the primary field analysis.
+            if (split_budget && span!=regions.initial) {
+                --split_budget;
+                ++budget;
             }
             if (code.ops.size() >= budget) {
                 if (!code.partial.empty())
@@ -126,7 +132,7 @@ void discover(const Image &image, std::uint32_t start, std::optional<std::uint32
                 const auto target = std::int64_t(after) + op.ins.raw.imm[0].value.s;
                 if (target >= 0 && target < image.pe.image_size) {
                     op.direct = static_cast<std::uint32_t>(target);
-                    if ((target >= span.first && target < span.second) || (branch && regions.locate(*op.direct).second)) {
+                    if ((target >= span.first && target < span.second) || (branch && regions.locate(*op.direct,true).second)) {
                         code.has_targets = true;
                         if (branch && !(code.inferred && !code.fragment && ip == start && cat == ZYDIS_CATEGORY_UNCOND_BR))
                             pending.push_back(*op.direct);
@@ -183,9 +189,12 @@ void discover(const Image &image, std::uint32_t start, std::optional<std::uint32
 // records can place cold code on either side of the entry's extent.
 // Abandon the whole replay if a boundary or transfer disagrees.
 bool replay_listing(const Image &image,std::uint32_t start,std::uint32_t end,
-                    const FlowListing &source,FunctionCode &code) {
-    if (source.ops.empty() || source.ops.size()>4096 || !source.partial.empty() ||
+                    const FlowListing &source,FunctionCode &code,unsigned split_budget) {
+    if (source.ops.empty() || source.ops.size()>4096+split_budget ||
+        (!source.partial.empty() && !source.switch_limited) ||
         source.resume || source.overlapping || source.ops.front().ip>start) return false;
+    if (source.ops.size()>4096 && std::count_if(source.ops.begin(),source.ops.end(),
+        [&](const auto &op){return op.ip>=start && op.ip<end;})>4096) return false;
     const auto bytes=image.at(start,true);
     if (bytes.size()<end-start || !image.contiguous_code(start,end-start)) return false;
     const auto &decoder=intel_decoder();
@@ -196,7 +205,7 @@ bool replay_listing(const Image &image,std::uint32_t start,std::uint32_t end,
     auto abandon=[&] {code.ops.clear();return false;};
     for (const auto &item:source.ops) {
         entry|=item.ip==start;
-        if (item.ip<span.first || item.ip>=span.second) span=regions.locate(item.ip);
+        if (item.ip<span.first || item.ip>=span.second) span=regions.locate(item.ip,true);
         if (item.ip>=span.second || item.length>span.second-item.ip) return abandon();
         const auto window=span==regions.initial ? bytes.subspan(item.ip-start) : image.at(item.ip,true);
         auto &op=code.ops.try_emplace(code.ops.end(),item.ip)->second;
@@ -218,6 +227,8 @@ bool replay_listing(const Image &image,std::uint32_t start,std::uint32_t end,
     }
     if (!entry) return abandon();
     code.bound=end;
+    code.partial=source.partial;
+    code.switch_limited=source.switch_limited;
     code.has_targets=targets;
     code.switches=source.switches;
     code.jumps=source.jumps;
@@ -4868,7 +4879,10 @@ void forwarded_fields(const Image &image,const Project &types,FunctionCode &pare
     auto &out=*parent.observations;
     auto calls=std::move(parent.field_calls);
     parent.field_calls.clear();
-    std::sort(calls.begin(),calls.end(),[](const auto &a,const auto &b){return a.ip<b.ip;});
+    // Spend the callee budget on the primary body before earlier ELF partitions.
+    std::sort(calls.begin(),calls.end(),[elf=image.is_elf()](const auto &a,const auto &b) {
+        return std::pair{elf && a.ip<a.caller,a.ip}<std::pair{elf && b.ip<b.caller,b.ip};
+    });
     unsigned budget=1024;
     struct Group { std::size_t first; std::uint32_t site,target; unsigned sites; };
     std::vector<Group> groups;
@@ -4895,7 +4909,8 @@ void forwarded_fields(const Image &image,const Project &types,FunctionCode &pare
             if (!std::binary_search(entries.begin(),entries.end(),call.target)) continue;
         }
         FunctionCode code(&storage);
-        discover(image,call.target,end,true,code,false,std::min(budget,384u));
+        const unsigned primary=std::min(budget,384u);
+        discover(image,call.target,end,true,code,false,primary,image.is_elf() ? budget-primary : 0);
         budget-=static_cast<unsigned>(code.ops.size());
         if (code.ops.empty() || code.overlap || !code.partial.empty()) {
             if (code.resume_rva && !call.depth) parent.field_limit=true;
@@ -4972,8 +4987,9 @@ NativeAnswer explain_function(const Image &image, std::uint32_t start, std::opti
     auto &code = recent ? *recent->code : local;
     if (fresh) {
         code.fragment = fragment;
-        const bool replayed=listing && end && !fragment && replay_listing(image,start,*end,*listing,code);
-        if (!replayed) discover(image, start, end, recent || mode != NativeMode::FunctionAssembly, code);
+        const auto split_budget=mode==NativeMode::Fields && end && !fragment && image.is_elf() ? 8192u : 0u;
+        const bool replayed=listing && end && !fragment && replay_listing(image,start,*end,*listing,code,split_budget);
+        if (!replayed) discover(image,start,end,recent || mode!=NativeMode::FunctionAssembly,code,true,4096,split_budget);
         if ((!code.switches.empty() || !code.jumps.empty()) && code.overlap) {
             code.ops.clear();
             code.switches.clear();
@@ -4982,8 +4998,9 @@ NativeAnswer explain_function(const Image &image, std::uint32_t start, std::opti
             code.partial.clear();
             code.resume_rva.reset();
             code.has_targets = false;
-            discover(image, start, end, recent || mode != NativeMode::FunctionAssembly, code, false);
+            discover(image,start,end,recent || mode!=NativeMode::FunctionAssembly,code,false,4096,split_budget);
         }
+        const bool clean=(code.partial.empty() || code.switch_limited) && !code.overlap && !fragment;
         if (!replayed && !code.switches.empty()) {
             for (const auto &[ip,op] : code.ops)
                 if (op.direct) note_switch_entry(code.switches,*op.direct);
@@ -4995,8 +5012,10 @@ NativeAnswer explain_function(const Image &image, std::uint32_t start, std::opti
                 for (auto target:targets) note_switch_entry(code.switches,target);
             // A partial selector domain can still have a complete set of
             // local successors. Only use this fact for field propagation.
-            const bool clean=code.partial.empty() && !code.overlap && !fragment;
-            switch_coverage(image,code.switches,code.partial,code.ops.begin()->first,code.ops.rbegin()->first);
+            code.switch_limited=switch_coverage(image,code.switches,code.partial,
+                image.is_elf() ? start : code.ops.begin()->first,code.ops.rbegin()->first) && image.is_elf();
+        }
+        if (!code.switches.empty()) {
             code.switch_edges_closed=clean &&
                 std::all_of(code.switches.begin(),code.switches.end(),[&](const auto &item) {
                     const auto &table=item.second;
@@ -5006,7 +5025,7 @@ NativeAnswer explain_function(const Image &image, std::uint32_t start, std::opti
         }
         link_targets(code);
     }
-    if (large && code.resume_rva && code.ops.size()==4096) {
+    if (large && (code.ops.size()>4096 || (code.resume_rva && code.ops.size()==4096))) {
         *large=true;
         return {};
     }
@@ -5294,7 +5313,8 @@ NativeAnswer explain_function(const Image &image, std::uint32_t start, std::opti
     const bool overview=format.overview && mode==NativeMode::Explain && !fragment && !skip && limit>=default_native_limit;
     if (overview) {
         if (!code.switches.empty())
-            outline=switch_outline(code.switches,true,[&](auto ip){return code.ops.contains(ip);});
+            outline=switch_outline(code.switches,true,[&](auto ip){return code.ops.contains(ip);},
+                                   image.is_elf() ? FlowRange{start,end} : FlowRange{});
         else if (!assembly && limit==default_native_limit) {
             if (auto row=rich_cycle(code,*body)) outline.push_back(std::move(*row));
         }

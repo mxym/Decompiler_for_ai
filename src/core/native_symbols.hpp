@@ -2,6 +2,7 @@
 
 #include "dfa/pe.hpp"
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <span>
 #include <memory>
@@ -26,6 +27,11 @@ struct NativeSymbols {
     std::vector<Section> sections;
     // Oversized GNU unwind indices stay mapped. Published by load().
     std::shared_ptr<const ElfFrames> large_frames;
+    // Positive proofs for pairs of indexed ELF frames. Each atomic key
+    // contains both entries, so concurrent decoders may only evict one.
+    mutable std::array<std::atomic<std::uint64_t>,64> split_frames{};
+    // Cold frame -> unique entry, computed from its outgoing branches.
+    mutable std::array<std::atomic<std::uint64_t>,64> split_parents{};
 
     NativeSymbols(Format format,Reader reader,Reader slot_reader=nullptr)
         : format(format), reader(reader), slot_reader(slot_reader) {}

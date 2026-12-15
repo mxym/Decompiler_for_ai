@@ -5,6 +5,7 @@ nor any of its code is run. Counts describe this selection, not all calls.
 """
 import argparse
 from collections import Counter
+from contextlib import contextmanager
 import json
 import mmap
 from pathlib import Path
@@ -16,7 +17,8 @@ import subprocess
 from bench_native_context import reader
 
 
-def candidates(path, readelf):
+@contextmanager
+def frame_image(path, readelf):
     # Use virtual addresses until the last step. LOAD offsets need not
     # equal either the VA or its distance from the lowest segment.
     with path.open("rb") as stream, mmap.mmap(stream.fileno(), 0, access=mmap.ACCESS_READ) as data:
@@ -31,8 +33,9 @@ def candidates(path, readelf):
             kind, flags, offset, va, _, size, capacity = struct.unpack_from("<II5Q", data, ph+i*stride)
             if kind == 1 and capacity:
                 loads.append((va, va+size, offset, flags))
+        if not loads:
+            raise ValueError(f"no loadable segments in {path}")
         base = min(start for start, *_ in loads)
-        code = [(lo, hi, raw) for lo, hi, raw, flags in loads if flags & 1 and raw+hi-lo <= len(data)]
         frames = set()
         pattern = re.compile(rb"\bFDE\b.*\bpc=([0-9a-fA-F]+)\.\.([0-9a-fA-F]+)")
         # Some Windows binutils builds cannot parse non-ASCII parent paths.
@@ -44,6 +47,12 @@ def candidates(path, readelf):
                     frames.add((int(m[1], 16), int(m[2], 16)))
             if proc.wait():
                 raise RuntimeError(f"readelf failed for {path}")
+        yield data, base, loads, frames
+
+
+def candidates(path, readelf):
+    with frame_image(path, readelf) as (data, base, loads, frames):
+        code = [(lo, hi, raw) for lo, hi, raw, flags in loads if flags & 1 and raw+hi-lo <= len(data)]
         entries = {lo for lo, _ in frames}
         for start, end in sorted(frames):
             if end-start < 5:
@@ -56,10 +65,10 @@ def candidates(path, readelf):
                 yield start-base, end-5-base, end+rel-base
 
 
-def view(read, ip, mode):
+def view(read, ip, mode, *, suffix=""):
     skip, lines = 0, []
     while True:
-        _, page = read(ip, mode, 4096, skip)
+        _, page = read(ip, mode, 4096, skip, suffix=suffix)
         lines.extend((line["rva"], line["text"]) for line in page["lines"])
         if not page.get("limited"):
             return lines, page.get("scope", "")

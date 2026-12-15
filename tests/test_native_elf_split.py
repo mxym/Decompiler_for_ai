@@ -1,0 +1,336 @@
+"""A single SysV function in two non-contiguous, independently indexed FDEs."""
+import json
+import os
+from pathlib import Path
+import struct
+import subprocess
+import sys
+import tempfile
+
+from test_native_elf import image
+
+
+def framed(rows, writable=False):
+    data = image(0)
+    struct.pack_into("<QQQ", data, 24, 0, 64, 0)
+    struct.pack_into("<HHHH", data, 56, 4, 0, 0, 0)
+    if writable:
+        struct.pack_into("<I", data, 64+56+4, 7)
+    frame = 12+8*len(rows)
+    struct.pack_into("<IIQQQQQQ", data, 64+2*56, 1, 4, 0x300, 0x2000, 0, 0x200, 0x200, 4)
+    struct.pack_into("<IIQQQQQQ", data, 64+3*56, 0x6474e550, 4, 0x300, 0x2000, 0, frame, frame, 4)
+    struct.pack_into("<IiI", data, 0x300, 0x3b031b01, frame-4, len(rows))
+    cie = bytes.fromhex("01 7a5200 01 78 10 01 1b 0c0708 9001 0000")
+    struct.pack_into("<II", data, 0x300+frame, len(cie)+4, 0)
+    data[0x308+frame:0x308+frame+len(cie)] = cie
+    cursor = frame+8+len(cie)
+    for i, (ip, code, cfi) in enumerate(sorted(rows)):
+        offset = 0x200+ip-0x1000
+        data[offset:offset+len(code)] = code
+        program = b"\0"+bytes.fromhex(cfi)
+        program += bytes(-len(program) % 4)
+        struct.pack_into("<ii", data, 0x30c+i*8, ip-0x2000, cursor)
+        struct.pack_into("<IIii", data, 0x300+cursor, 12+len(program), cursor+4-frame,
+                         ip-(0x2000+cursor+8), len(code))
+        data[0x310+cursor:0x310+cursor+len(program)] = program
+        cursor += 16+len(program)
+    return data
+
+
+def pair(reverse=False, change=""):
+    hot, cold = (0x1040, 0x1000) if reverse else (0x1000, 0x1040)
+    # Save the invoice in RBX. Only a rare arm reads its status and calls
+    # the helper. Both paths rejoin at the amount load in the primary FDE.
+    head = bytearray.fromhex("53 48 89 fb 85 f6")
+    tail = bytearray.fromhex("8b 43 18 85 c0 74 05 e8")
+    tail += struct.pack("<i", 0x1070-(cold+12))
+    prologue = "41 0e10 8302"
+    inherited = "0e10 8302"
+    if change == "rbp":
+        head[0] = 0x55
+        head[1:4] = bytes.fromhex("48 89 e5")
+        prologue = "41 0e10 8602 43 0d06"
+        inherited = "0c0610 8602"
+    if change == "call":
+        head += b"\x90\xe8"
+    else:
+        head += b"\x0f\x84"
+    head += struct.pack("<i", cold+(change == "middle")-hot-12)
+    if change == "calls":
+        head += jump(b"\xe8", hot+12, 0x1020)
+        head += jump(b"\xe8", hot+17, 0x1070)
+    head += bytes.fromhex("8b 47 14 5d c3" if change == "rbp" else "8b 43 14 5b c3")
+    tail += b"\xe9"+struct.pack("<i", hot+12+(change == "bad-join")-cold-17)
+    if change == "unreachable":
+        tail[:2] = b"\x0f\x0b"
+    if change == "opaque":
+        tail[7:12] = bytes.fromhex("ff e2 90 90 90")
+    if change == "clobber":
+        tail[:3] = bytes.fromhex("48 89 f3")
+    if change == "stack":
+        inherited = "0e18 8302"
+    if change == "saved":
+        inherited = "0e10 8602"
+    if change == "join-cfa":
+        inherited += " 4c 0e18"
+    if change == "restore":
+        tail[3:5] = b"\x50\x58"
+        inherited += " 0a 44 0e18 41 0b"
+    if change == "malformed":
+        inherited = "0e 80808080"
+    if change == "restore-underflow":
+        inherited += " 0b"
+    if change == "ordinary":
+        inherited = ""
+    if change == "cfi-middle":
+        prologue = "42 0e10 8302"
+    return hot, cold, framed([(hot, head, prologue), (cold, tail, inherited),
+                              (0x1020, b"\xc3", ""), (0x1070, b"\xc3", "")], change == "writable")
+
+
+def jump(op, at, target):
+    return op+struct.pack("<i", target-at-len(op)-4)
+
+
+def switched(reverse):
+    hot, cold = (0x1040, 0x1000) if reverse else (0x1000, 0x1040)
+    # The FDE's first arm terminates before the indexed jump and is
+    # unreachable from the main routine. A standalone lookup must find
+    # the actual owning function without using an earlier session query.
+    head = bytes.fromhex("53 48 89 fb 85 f6")+jump(b"\x0f\x84", hot+6, cold+4)
+    head += bytes.fromhex("8b 43 14 5b c3")
+    tail = bytes.fromhex("0f 0b 90 90 8b 43 18 83 f8 03")+jump(b"\x0f\x87", cold+10, hot+12)
+    tail += bytes.fromhex("ff 24 c5 00 21 00 00 90")
+    for disp in (0x1c, 0x20, 0x24):
+        tail += bytes([0x8b, 0x43, disp])
+        tail += jump(b"\xe9", cold+len(tail), hot+15)
+    data = framed([(hot, head, "41 0e10 8302"), (cold, tail, "0e10 8302")])
+    cases = [cold+24, cold+32, cold+24, cold+40]
+    struct.pack_into("<4Q", data, 0x400, *cases)
+    return hot, cold, data, cases
+
+
+def guarded(reverse, change):
+    # Check in the main function, materialize the selector in a different
+    # register in the cold part. A second arm proves the shared continuation
+    # without assuming that any of the table's entries are valid.
+    hot, cold = (0x1040, 0x1000) if reverse else (0x1000, 0x1040)
+    head = bytes.fromhex("53 48 89 fb 85 d2")+jump(b"\x0f\x84", hot+6, cold+48)
+    helper = []
+    if change == "bypass":
+        head += jump(b"\x0f\x88", hot+len(head), cold+4)
+    if change in ("closed", "returns", "closed-copy", "returns-copy"):
+        # Only the separately checked branch can reach this dispatch when
+        # the other predecessor ends in a closed callee. Keep the listing
+        # of the call and both incoming branches in either case.
+        head += jump(b"\x0f\x88", hot+len(head), cold+4)
+        copy = jump(b"\xe8", cold+4, 0x1078)
+        if change.endswith("-copy"):
+            head += bytes.fromhex("66 83 fe 03 77 05")
+            head += jump(b"\xe9", hot+len(head), cold+9)
+            copy += bytes.fromhex("0f b7 c6")
+        else:
+            head += bytes.fromhex("89 f0 83 f8 03")
+            head += jump(b"\x0f\x86", hot+len(head), cold+9)
+        helper = [(0x1078, b"\xeb\xfe" if change.startswith("closed") else b"\xc3", "")]
+    elif change == "relay":
+        head += bytes.fromhex("83 fe 03 77 05")
+        head += jump(b"\xe9", hot+len(head), cold+4)
+        copy = bytes.fromhex("89 f0")
+    else:
+        head += bytes.fromhex("66 83 fe 03")
+        head += jump(b"\x0f\x86", hot+len(head), cold+4)
+        copy = bytes.fromhex("0f b7 c7" if change == "wrong" else "0f b7 c6")
+    join = hot+len(head)
+    head += bytes.fromhex("8b 43 14 5b c3")
+    tail = bytes.fromhex("0f 0b 90 90")+copy
+    site = cold+len(tail)
+    tail += bytes.fromhex("ff 24 c5 00 21 00 00")
+    tail = tail.ljust(24, b"\x90")
+    for disp in (0x1c, 0x20, 0x24):
+        tail += bytes([0x8b, 0x43, disp])
+        tail += jump(b"\xe9", cold+len(tail), join+3)
+    tail += jump(b"\xe9", cold+len(tail), join)
+    data = framed([(hot, head, "41 0e10 8302"), (cold, tail, "0e10 8302"), *helper])
+    cases = [cold+24, cold+32, cold+24, cold+40]
+    if change == "main":
+        cases = [join, join+3, join, join+3]
+    struct.pack_into("<4Q", data, 0x400, *cases)
+    return hot, site, data, cases
+
+
+def tail_switch(change):
+    # The selected case passes two stack arguments. Its tail jump must
+    # discard them and the local slot, then restore both saved registers.
+    # A recursive call starts a separate invocation at the main prologue.
+    hot, cold = 0x1040, 0x1000
+    head = bytes.fromhex("53 31 c0 55 48 89 fd 48 83 ec 08 85 d2")
+    head += jump(b"\x0f\x84", hot+len(head), cold+56)
+    head += bytes.fromhex("83 fe 03")
+    head += jump(b"\x0f\x86", hot+len(head), cold+4)
+    join = hot+len(head)
+    head += bytes.fromhex("31 c0 48 83 c4 08 5d 5b c3")
+    prologue = "41 0e10 8302 43 0e18 8603 47 0e20 57 0e18 41 0e10 c6 41 0e08 c3"
+    tail = bytes.fromhex("0f 0b 90 90 89 f0 ff 24 c5 00 21 00 00 90 90 90")
+    events = []
+    def emit(code, cfi=""):
+        nonlocal tail
+        tail += bytes.fromhex(code)
+        if cfi:
+            events.append((len(tail), cfi))
+    emit("6a 00", "0e28")
+    emit("56", "0e30")
+    tail += jump(b"\xe8", cold+len(tail), hot if change == "recursive" else 0x1070)
+    if change == "skip":
+        emit("74 01")
+    if change == "add":
+        emit("48 83 c4 10", "0e20")
+    else:
+        emit("5a", "0e28")
+        if change != "short":
+            emit("59", "0e20")
+    emit("41 5a" if change == "discard" else "48 83 c4 08", "0e18")
+    emit("ba 01 00 00 00")
+    emit("5b" if change == "swapped" else "5d", "0e10 c6")
+    if change == "args":
+        emit("0f b6 f2 83 e6 07 8d 74 36 10 83 c7 11")
+    else:
+        emit("31 ed" if change == "overwrite" else "31 c0")
+    emit("5d" if change == "swapped" else "5b", "0e08 c3")
+    tail += jump(b"\xe9", cold+len(tail), 0x1078)
+    tail = tail.ljust(56, b"\x90")+jump(b"\xe9", cold+56, join)
+    inherited = "0e20 8302 8603 0a"
+    prev = 0
+    for off, rule in events+[(56, "0b")]:
+        inherited += f" {0x40+off-prev:02x} {rule}"
+        prev = off
+    data = framed([(hot, head, prologue), (cold, tail, inherited),
+                   (0x1070, b"\xc3", ""), (0x1078, b"\xc3", "")])
+    cases = [cold+16, join, cold+16, join]
+    struct.pack_into("<4Q", data, 0x400, *cases)
+    return hot, cold+6, data, cases
+
+
+def loop(change, helper=None, reverse=True):
+    # The back edge can retain RBX, copy it through RCX, or switch to
+    # another object. Reading it before the first update does not prove
+    # its provenance on subsequent iterations.
+    hot, cold = (0x1040, 0x1000) if reverse else (0x1000, 0x1040)
+    head = bytes.fromhex("53 48 89 fb 8b 43 14 85 c0")+jump(b"\x0f\x84", hot+9, cold)+b"\x5b\xc3"
+    tail = bytes.fromhex("8b 43 18 "+change)
+    rows = []
+    if helper:
+        tail += jump(b"\xe8", cold+len(tail), 0x1070)
+        rows.append((0x1070, bytes.fromhex(helper), ""))
+    tail += jump(b"\xe9", cold+len(tail), hot+4)
+    return hot, framed([(hot, head, "41 0e10 8302"), (cold, tail, "0e10 8302"), *rows])
+
+
+def run(exe, directory):
+    path = directory/"invoice"
+    os.environ["DFA_CACHE"] = str(directory/"cache")
+
+    def query(data, *commands):
+        path.write_bytes(data)
+        result = subprocess.check_output([exe, path, "--session", "--gpu=off"],
+            input=("\n".join(commands)+"\n").encode(), timeout=20)
+        answers = list(map(json.loads, result.splitlines()))
+        assert len(answers) == len(commands)
+        return answers
+
+    for reverse in (False, True):
+        for change in ("", "rbp", "restore", "clobber", "opaque", "call", "unreachable", "middle",
+                       "bad-join", "stack", "saved", "join-cfa", "ordinary", "malformed",
+                       "restore-underflow", "cfi-middle", "writable"):
+            hot, cold, data = pair(reverse, change)
+            body, asm, calls, fields = query(data, *(f"{cmd} rva:{hot:x} 64"
+                for cmd in ("explain", "function-asm", "calls", "fields")))
+            accepted = change in ("", "rbp", "restore", "clobber", "opaque")
+            addresses = {row["rva"] for row in asm["lines"]}
+            assert (cold in addresses) == accepted, (change, asm)
+            assert hot in addresses and 0x1020 not in addresses and 0x1070 not in addresses, asm
+            assert (cold+7 in [r["rva"] for r in calls["lines"]]) == (accepted and change != "opaque"), calls
+            assert ("unresolved indirect jump" in asm["scope"]) == (change == "opaque"), asm
+            if accepted:
+                assert hot <= body["lines"][0]["rva"] < hot+17, body
+            if change in ("", "restore"):
+                assert {r["text"] for r in fields["lines"]} == {"arg1+0x14 read32", "arg1+0x18 read32"}, fields
+            elif change == "clobber":
+                assert "arg1+0x14" not in str(fields), fields
+
+        hot, cold, data = pair(reverse, "calls")
+        first, second, raw, both = query(data, f"calls rva:{hot:x} 1", "next",
+            f"function-asm rva:{hot:x} 64", f"calls rva:{hot:x} 64")
+        assert first["lines"]+second["lines"] == both["lines"], (first, second, both)
+        assert [v["rva"] for v in both["lines"]] == [hot+12, hot+17], both
+        assert "x2" in both["lines"][1]["text"], both
+        assert {v["rva"] for v in raw["lines"] if v["text"].startswith("call ")} == {hot+12, hot+17, cold+7}
+        _, after = query(data, f"explain rva:{hot:x}", f"calls rva:{hot:x} 64")
+        assert after == both, (after, both)
+
+        hot, cold, data, cases = switched(reverse)
+        site = cold+16
+        cmd = f"explain rva:{site:x}"
+        page, arm, asm, refs, fields, again = query(data, cmd+"[*] 8", cmd+"[3] 8",
+            f"function-asm rva:{hot:x} 64", f"xref {cases[0]:x}", f"fields rva:{hot:x} 32", cmd+"[*] 8")
+        assert [r["rva"] for r in page["lines"]] == cases and again == page, (page, again)
+        assert arm["lines"][0]["rva"] == cases[3], arm
+        addresses = [r["rva"] for r in asm["lines"]]
+        assert set(cases) <= set(addresses) and cold not in addresses and len(addresses) == len(set(addresses)), asm
+        assert [r["rva"] for r in refs["lines"]] == [site], refs
+        assert "arg1+0x24 read32" in str(fields), fields
+        single, = query(data, cmd+"[1] 8")
+        assert single["lines"][0]["rva"] == cases[1], single
+        for at, valid in ((cold+4, True), (cases[1], True), (cold, False), (cold+5, False)):
+            fragment = subprocess.run([exe, path, f"--explain={hot:x}", f"--from={at:x}",
+                "--native-limit=4", "--gpu=off"], capture_output=True, timeout=20)
+            if valid:
+                assert fragment.returncode == 0 and f"+0x{at:x}".encode() in fragment.stdout, fragment
+            else:
+                assert fragment.returncode == 3 and b"--from" in fragment.stderr, fragment
+
+        for change in ("", "relay", "main", "wrong", "bypass", "closed", "returns", "closed-copy", "returns-copy"):
+            hot, site, data, cases = guarded(reverse, change)
+            cmd = f"explain rva:{site:x}[*] 8"
+            page, asm, again, xref = query(data, cmd, f"function-asm rva:{hot:x} 64", cmd, f"xref {cases[0]:x}")
+            assert page == again, (change, page, again)
+            assert site in [r["rva"] for r in asm["lines"]], (change, asm)
+            confirmed = change not in ("wrong", "bypass", "returns", "returns-copy")
+            assert (site in [v["rva"] for v in xref["lines"]]) == confirmed, xref
+            if change in ("closed", "returns", "closed-copy", "returns-copy"):
+                expected = site-(8 if change.endswith("-copy") else 5)
+                assert any(r["rva"] == expected and r["text"].startswith("call ") for r in asm["lines"]), asm
+            if not confirmed:
+                assert not page.get("lines"), (change, page)
+            else:
+                assert [r["rva"] for r in page.get("lines", [])] == cases, (change, page, asm)
+
+        for change, helper, stable in [
+            ("", "", True), ("48 89 d9 48 89 cb", "", True), ("", "90 c3", True),
+            ("48 89 f3", "", False), ("b3 00", "", False), ("48 8b 5b 08", "", False),
+            ("48 0f 44 de", "", False), ("ff d0", "", False), ("", "48 89 f3 c3", False),
+        ]:
+            hot, data = loop(change, helper, reverse)
+            fields, = query(data, f"fields rva:{hot:x} 64")
+            for offset in (0x14, 0x18):
+                assert any(r["text"] == f"arg1+0x{offset:x} read32"
+                           for r in fields["lines"]) == stable, (change, helper, fields)
+
+
+    for change in ("", "add", "discard", "recursive", "args", "skip", "short", "swapped", "overwrite"):
+        hot, site, data, cases = tail_switch(change)
+        body, calls, asm, fields, slots = query(data, *(f"{cmd} rva:{hot:x} 64"
+            for cmd in ("explain", "calls", "function-asm", "fields")), f"explain rva:{site:x}[*] 8")
+        confident = change in ("", "add", "discard", "recursive", "args")
+        assert [x["rva"] for x in slots["lines"]] == cases, (change, slots)
+        assert slots["scope"].startswith("switch;") == confident, (change, slots)
+        for page in (body, calls, asm, fields):
+            assert ("partial:" not in page["scope"]) == confident, (change, page)
+        raw, first, again = query(data, f"calls rva:{hot:x} 64", f"fields rva:{hot:x} 64",
+                                  f"explain rva:{hot:x} 64")
+        assert (raw, first, again) == (calls, fields, body), change
+
+
+if __name__ == "__main__":
+    with tempfile.TemporaryDirectory() as tmp:
+        run(Path(sys.argv[1]).resolve(), Path(tmp))

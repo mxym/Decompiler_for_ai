@@ -512,6 +512,210 @@ std::optional<RetryWrite> retry_write(const Image &image,const FunctionCode &cod
     return RetryWrite{head,ip,ptr.path,v.size,ptr.offset+v.mem.disp.value};
 }
 
+// When an earlier cold piece can jump back into a loop, address order
+// gives neither the incoming arguments nor the definitions at its joins.
+// Solve reaching definitions on basic blocks before assigning field names.
+// 1..16 are input registers, larger IDs are individual instruction results.
+// A full register copy retains its source ID. A join retains only identical
+// IDs on all edges. In particular a second load at the same displacement
+// does not imply the same pointer.
+class LoopInputs {
+    using Ids=std::array<unsigned,16>;
+    struct Block {
+        Iter begin;
+        unsigned count=0;
+        Ids effect{},input{};
+        std::vector<unsigned> out,in;
+        bool reached=false,queued=false;
+    };
+    std::vector<Block> blocks;
+    std::vector<unsigned> schedule;
+    std::vector<Pointer> values;
+    std::size_t block=0,after=0;
+
+    // Compute strongly connected components in reverse postorder on
+    // the transposed graph. A call that can carry a pointer into the next
+    // iteration needs the same preservation check as stable_inputs().
+    void check_loop_calls(const Image &image) {
+        std::vector<bool> marked(blocks.size());
+        std::vector<unsigned> group;
+        std::map<U32,unsigned> preserved;
+        unsigned mask=0,probes=384;
+        for (unsigned r=0;r<16;++r) {
+            const auto reg=static_cast<Reg>(ZYDIS_REGISTER_RAX+r);
+            if (reg!=ZYDIS_REGISTER_RSP && nonvolatile_gpr(reg,image.sysv_abi())) mask|=1u<<r;
+        }
+        for (auto first:schedule) {
+            if (marked[first]) continue;
+            marked[first]=true;
+            group.assign(1,first);
+            for (std::size_t i=0;i<group.size();++i) {
+                for (auto pred:blocks[group[i]].in) if (!marked[pred]) {
+                    marked[pred]=true;
+                    group.push_back(pred);
+                }
+            }
+            // Each call ends its block, so a one-block loop has no call.
+            if (group.size()==1) continue;
+            for (auto id:group) {
+                auto &b=blocks[id];
+                const auto &[ip,op]=*std::next(b.begin,b.count-1);
+                if (op.ins.meta.category!=ZYDIS_CATEGORY_CALL) continue;
+                unsigned keep=0;
+                if (op.direct && !op.destination && op.ins.mnemonic==ZYDIS_MNEMONIC_CALL &&
+                    op.ins.meta.branch_type==ZYDIS_BRANCH_TYPE_NEAR && op.ins.operand_width==64) {
+                    auto [it,fresh]=preserved.try_emplace(*op.direct);
+                    if (fresh) it->second=preserved_call_registers(image,ip,op,mask,probes);
+                    keep=it->second;
+                }
+                for (unsigned r=0;r<16;++r)
+                    if ((mask&~keep)&(1u<<r)) b.effect[r]=0;
+            }
+        }
+    }
+
+public:
+    bool active() const { return !values.empty(); }
+
+    void prepare(const Image &image,FunctionCode &code,U32 entry,const std::map<U32,Edge> &labels,
+                 const State &inputs,std::vector<Iter> &order) {
+        if (!code.back_edge || code.ops.size()>12288 || code.overlap || code.fragment ||
+            (!code.partial.empty() && !code.switch_edges_closed) || !order.empty()) return;
+        std::map<U32,unsigned> index;
+        Ids identity;
+        for (unsigned r=0;r<identity.size();++r) identity[r]=r+1;
+        unsigned fresh=17;
+        bool head=true;
+        for (auto it=code.ops.begin();it!=code.ops.end();++it) {
+            const auto &[ip,op]=*it;
+            const auto &ins=op.ins;
+            const auto kind=ins.meta.category;
+            if (head || ip==entry || labels.contains(ip)) {
+                index.emplace(ip,static_cast<unsigned>(blocks.size()));
+                blocks.push_back({it,0,identity});
+            }
+            auto &b=blocks.back();
+            ++b.count;
+            head=!falls(image,op) || kind==ZYDIS_CATEGORY_COND_BR;
+            if (unknown_effect(ins)) return;
+            if (kind==ZYDIS_CATEGORY_CALL) {
+                if (op.destination && op.direct!=entry) return;
+                head=true;
+                // Each volatile result belongs to this call. The ordinary
+                // argument pass decides if the result has a known origin.
+                for (unsigned r=0;r<16;++r)
+                    if (!nonvolatile_gpr(static_cast<Reg>(ZYDIS_REGISTER_RAX+r),image.sysv_abi()))
+                        b.effect[r]=fresh++;
+                continue;
+            }
+            ZydisDecodedOperand args[ZYDIS_MAX_OPERAND_COUNT];
+            const auto all=data_operands(image,ip,op,args);
+            if (!all.data()) return;
+            const bool copy=ins.mnemonic==ZYDIS_MNEMONIC_MOV && op.ops[0].size==64 &&
+                op.ops[0].type==ZYDIS_OPERAND_TYPE_REGISTER && slot(op.ops[0].reg.value)<16 &&
+                op.ops[1].type==ZYDIS_OPERAND_TYPE_REGISTER && slot(op.ops[1].reg.value)<16;
+            const auto from=copy ? b.effect[slot(op.ops[1].reg.value)] : 0;
+            for (const auto &v:all) {
+                if (v.type!=ZYDIS_OPERAND_TYPE_REGISTER || !(v.actions&ZYDIS_OPERAND_ACTION_MASK_WRITE)) continue;
+                const auto r=slot(v.reg.value);
+                if (r<16) b.effect[r]=fresh++;
+            }
+            if (copy) b.effect[slot(op.ops[0].reg.value)]=from;
+        }
+        const auto first=index.find(entry);
+        if (first==index.end()) return;
+        for (auto &b:blocks) {
+            const auto last=std::next(b.begin,b.count-1);
+            const auto &[ip,op]=*last;
+            const auto kind=op.ins.meta.category;
+            bool valid=true;
+            const auto add=[&](U32 dest) {
+                const auto found=index.find(dest);
+                if (found==index.end()) valid=false;
+                else {
+                    b.out.push_back(found->second);
+                    blocks[found->second].in.push_back(static_cast<unsigned>(&b-blocks.data()));
+                }
+            };
+            if (op.direct && op.destination && kind!=ZYDIS_CATEGORY_CALL) add(*op.direct);
+            else if (!op.direct && kind==ZYDIS_CATEGORY_UNCOND_BR && !indirect_edges(code,ip,add)) return;
+            if (falls(image,op)) add(ip+op.ins.length);
+            if (!valid) return;
+        }
+
+        // Reverse postorder puts a dominating definition before its uses,
+        // independent of which segment has the lower virtual address.
+        std::vector<std::pair<unsigned,std::size_t>> stack{{first->second,0}};
+        blocks[first->second].queued=true;
+        while (!stack.empty()) {
+            auto &[id,pos]=stack.back();
+            auto &b=blocks[id];
+            if (pos==b.out.size()) {
+                schedule.push_back(id);
+                stack.pop_back();
+                continue;
+            }
+            const auto dest=b.out[pos++];
+            if (!blocks[dest].queued) {
+                blocks[dest].queued=true;
+                stack.emplace_back(dest,0);
+            }
+        }
+        if (schedule.size()!=blocks.size()) return;
+        std::reverse(schedule.begin(),schedule.end());
+        check_loop_calls(image);
+        auto &root=blocks[first->second];
+        root.reached=true;
+        for (unsigned i=0;i<16;++i) if (inputs[i].path) root.input[i]=i+1;
+        auto work=schedule;
+        unsigned fuel=262144;
+        for (std::size_t pos=0;pos<work.size();++pos) {
+            const auto id=work[pos];
+            auto &b=blocks[id];
+            b.queued=false;
+            if (!b.reached || b.out.size()>fuel) return;
+            fuel-=static_cast<unsigned>(b.out.size());
+            auto out=b.effect;
+            for (auto &v:out) if (v && v<=16) v=b.input[v-1];
+            for (auto dest:b.out) {
+                auto &next=blocks[dest];
+                bool changed=!next.reached;
+                if (next.reached) {
+                    for (unsigned i=0;i<16;++i) if (next.input[i] && next.input[i]!=out[i]) {
+                        next.input[i]=0;
+                        changed=true;
+                    }
+                } else {
+                    next.reached=true;
+                    next.input=out;
+                }
+                if (changed && !next.queued) {
+                    next.queued=true;
+                    work.push_back(dest);
+                }
+            }
+        }
+        values.resize(fresh);
+        std::copy(inputs.begin(),inputs.end(),values.begin()+1);
+        order.reserve(code.ops.size());
+        for (auto id:schedule) {
+            auto it=blocks[id].begin;
+            for (unsigned i=0;i<blocks[id].count;++i) order.push_back(it++);
+        }
+    }
+
+    void enter(std::size_t n,State &state) {
+        if (n!=after) return;
+        if (block) {
+            const auto &effect=blocks[schedule[block-1]].effect;
+            for (unsigned i=0;i<16;++i) if (effect[i]>16) values[effect[i]]=state[i];
+        }
+        const auto &b=blocks[schedule[block++]];
+        after+=b.count;
+        for (unsigned i=0;i<16;++i) state[i]=values[b.input[i]];
+    }
+};
+
 // At the first unresolved back edge all transfers from the earlier
 // prefix are known. Keep a pointer at each later join only if every
 // path starts with the same origin and leaves the register untouched.
@@ -975,7 +1179,7 @@ void Project::bind(const Image &image,U32 entry,FunctionCode &code,const FieldCa
             project_bases=false;
     }
     if (fallthrough!=Missing) show_stores=false;
-    const auto order=retry ? std::vector<Iter>{} : forward_order(image,code,entry,forward);
+    auto order=retry ? std::vector<Iter>{} : forward_order(image,code,entry,forward);
 
     struct Array { Reg base,index; unsigned path,stride; };
     std::vector<Array> arrays;
@@ -1026,6 +1230,10 @@ void Project::bind(const Image &image,U32 entry,FunctionCode &code,const FieldCa
     bool frame=false,tried_anchor=false;
     unsigned call_budget=64;
     std::optional<State> fixed;
+    LoopInputs loops;
+    if (!go && image.is_elf() && (code.ops.begin()->first!=entry ||
+        (code.bound && code.ops.rbegin()->first>=*code.bound)))
+        loops.prepare(image,code,entry,forward,state,order);
     if (order.empty() && code.ops.begin()->first!=entry && code.ops.contains(entry)) {
         // A split loop has no topological order. Seed the real entry with
         // the external input, then prove invariants over the entire graph.
@@ -1044,7 +1252,13 @@ void Project::bind(const Image &image,U32 entry,FunctionCode &code,const FieldCa
         auto &[ip,op]=*current;
         const auto &ins=op.ins;
         const auto m=ins.mnemonic;
-        if (!order.empty() && next && *next!=ip) {
+        if (loops.active()) {
+            loops.enter(n,state);
+            if (next!=ip || forward.contains(ip)) {
+                saved.clear();
+                frame=false;
+            }
+        } else if (!order.empty() && next && *next!=ip) {
             // A physical fall-through was deferred until its other input
             // arrived. Save it as one more predecessor of that join.
             if (auto dest=forward.find(*next);dest!=forward.end()) {
@@ -1053,7 +1267,7 @@ void Project::bind(const Image &image,U32 entry,FunctionCode &code,const FieldCa
             }
             next.reset();
         }
-        if (auto found=forward.find(ip);found!=forward.end()) {
+        if (auto found=forward.find(ip);!loops.active() && found!=forward.end()) {
             const auto &edge=found->second;
             if (edge.expected==1 && (edge.arrivals || next==ip)) {
                 // For a rotated loop the fall-through path is the back edge.
@@ -1090,7 +1304,7 @@ void Project::bind(const Image &image,U32 entry,FunctionCode &code,const FieldCa
             } else if (next==ip) merge(state,edge.state);
             else state=edge.state;
             forward.erase(found);
-        } else if (next!=ip) {
+        } else if (!loops.active() && next!=ip) {
             state={};
             saved.clear();
             frame=false;
@@ -1520,10 +1734,10 @@ void Project::bind(const Image &image,U32 entry,FunctionCode &code,const FieldCa
         }
         if (assign && moved.path) state[slot(op.ops[0].reg.value)]=moved;
         const auto kind=ins.meta.category;
-        if ((kind==ZYDIS_CATEGORY_COND_BR || kind==ZYDIS_CATEGORY_UNCOND_BR) &&
+        if (!loops.active() && (kind==ZYDIS_CATEGORY_COND_BR || kind==ZYDIS_CATEGORY_UNCOND_BR) &&
             op.direct && (*op.direct>ip || !order.empty()) && op.destination) {
             arrive(forward[*op.direct],state);
-        } else if (kind==ZYDIS_CATEGORY_UNCOND_BR && !op.direct) {
+        } else if (!loops.active() && kind==ZYDIS_CATEGORY_UNCOND_BR && !op.direct) {
             indirect_edges(code,ip,[&](U32 dest) {
                 if (dest>ip || !order.empty()) arrive(forward.at(dest),state);
             });
@@ -1572,7 +1786,9 @@ void Project::bind(const Image &image,U32 entry,FunctionCode &code,const FieldCa
         output.push_back({field.ip,std::move(text)});
     }
     if (!order.empty())
-        std::stable_sort(output.begin(),output.end(),[](const auto &a,const auto &b){return a.rva<b.rva;});
+        std::stable_sort(output.begin(),output.end(),[primary=image.is_elf() ? entry : 0](const auto &a,const auto &b) {
+            return std::pair{a.rva<primary,a.rva}<std::pair{b.rva<primary,b.rva};
+        });
     if (!output.empty()) {
         if (!via && !alternatives.empty()) compact_unions(output);
         if (!input_fields) return;

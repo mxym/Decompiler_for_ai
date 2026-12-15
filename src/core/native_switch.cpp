@@ -1,6 +1,7 @@
 #include "native_switch.hpp"
 #include "native_decode.hpp"
 #include "native_noreturn.hpp"
+#include "native_unwind.hpp"
 #include "native_xref_flow.hpp"
 #include <bitset>
 #include <cstring>
@@ -752,7 +753,7 @@ std::optional<SwitchTable> adjacent_table(const Image &image,Window w,std::span<
                 out.proof_start=first;
                 for (unsigned i=0;i<all->distinct;++i) {
                     const auto ip=all->sorted[i];
-                    if (!std::binary_search(labels.begin(),last,ip) && regions.locate(ip).second)
+                    if (!std::binary_search(labels.begin(),last,ip) && regions.locate(ip,true).second)
                         out.other_local.push_back(ip);
                 }
             }
@@ -1210,6 +1211,9 @@ std::optional<SwitchTable> resolve(const Image &image, Window w, std::uint32_t s
         if (!std::is_sorted(starts.begin(),starts.end())) std::sort(starts.begin(),starts.end());
         starts.erase(std::unique(starts.begin(),starts.end()),starts.end());
         out.distinct_targets=static_cast<unsigned>(starts.size());
+        if (image.is_elf() && !round && !starts.empty() && (starts.front()<start || starts.back()>=end)) {
+            if (const auto main=primary_elf_frame(image,start,end)) regions.pieces.push_back(*main);
+        }
         // A local default can be a single JMP to the shared cold block.
         // Record only that explicit edge, never a range of nearby labels.
         auto cold=otherwise;
@@ -1226,7 +1230,7 @@ std::optional<SwitchTable> resolve(const Image &image, Window w, std::uint32_t s
         std::uint64_t last_end=0;
         for (auto ip:starts) {
             if (ip<last_end) return {};
-            auto span=regions.locate(ip);
+            auto span=regions.locate(ip,true);
             if (!span.second) {
                 // GCC can split a default or a cold case into an independent
                 // unwind range. Keep the exact outgoing edge. Do not merge the

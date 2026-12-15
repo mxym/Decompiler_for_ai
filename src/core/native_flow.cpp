@@ -282,7 +282,7 @@ Code discover(const Image &image, FlowRange r, std::span<const std::uint8_t> byt
     while (!todo.empty()) {
         auto ip = todo.back();
         todo.pop_back();
-        const auto span = regions.locate(ip);
+        const auto span = regions.locate(ip,true);
         const bool local = span == regions.initial;
         auto &marks = local ? visited : remote;
         while (ip >= span.first && ip < span.second) {
@@ -321,7 +321,7 @@ Code discover(const Image &image, FlowRange r, std::span<const std::uint8_t> byt
             code.ops.push_back(op);
             if (op.flow==Flow::IndirectJump || (op.flow==Flow::Call && op.target==missing)) indirect=true;
             if (op.target != missing && ((op.target >= span.first && op.target < span.second) ||
-                (op.flow != Flow::Call && regions.locate(op.target).second))) {
+                (op.flow != Flow::Call && regions.locate(op.target,true).second))) {
                 code.labels.push_back(op.target);
                 if (op.flow != Flow::Call && (r.end || at || op.flow != Flow::Jump))
                     todo.push_back(op.target);
@@ -366,7 +366,8 @@ Code discover(const Image &image, FlowRange r, std::span<const std::uint8_t> byt
         for (const auto dest : code.call_entries) note_switch_entry(code.switches,dest,true);
         for (const auto &[ip,table] : code.switches)
             for (auto target:table.other_local) note_switch_entry(code.switches,target);
-        switch_coverage(image,code.switches,code.partial,code.ops.front().ip,code.ops.back().ip);
+        code.switch_limited=switch_coverage(image,code.switches,code.partial,
+            image.is_elf() ? r.start : code.ops.front().ip,code.ops.back().ip) && image.is_elf();
     }
     // A fall-through at the inferred boundary must not stop discovery of
     // other edges or replace a continuation inside the instruction budget.
@@ -1572,13 +1573,15 @@ FunctionView &FlowSession::State::display_for(FlowRange range,const FunctionCode
     if (display && display->range==range) return *display;
     const auto &src=*recent;
     if (!range.end || src.bound!=range.end || src.inferred || src.windowed || src.fragment ||
-        src.overlap || !src.partial.empty() || src.resume_rva || src.ops.empty() || src.ops.size()>4096 ||
+        src.overlap || (!src.partial.empty() && !src.switch_limited) || src.resume_rva ||
+        src.ops.empty() || src.ops.size()>4096 ||
         !src.ops.contains(range.start) ||
         !image.contiguous_code(range.start,*range.end-range.start))
         return function_for(range);
     // The verified owner was checked by the caller. Keep every reachable
     // piece, including cold code before or after the primary unwind row.
     Code code;
+    code.partial=src.partial;
     code.ops.reserve(src.ops.size());
     for (const auto &[ip,op]:src.ops) {
         const auto item=op.as_flow(ip,image.pe.subsystem);
@@ -1687,7 +1690,15 @@ NativeAnswer FlowSession::calls(FlowRange range,unsigned limit,unsigned skip,con
     if (!fn.calls) {
         std::vector<FunctionView::CallGroup> groups;
         std::unordered_map<std::uint32_t,std::size_t> direct_groups;
-        for (std::uint32_t i=0;i<ops.size();++i) {
+        // Keep the primary call site as the representative of a group.
+        // A split ELF routine can have hundreds of rare calls at lower
+        // addresses. All of them remain available through pagination.
+        std::uint32_t first=0;
+        if (state->image.is_elf() && range.end && ops.front().ip<range.start)
+            first=static_cast<std::uint32_t>(std::lower_bound(ops.begin(),ops.end(),range.start,
+                [](const auto &op,auto ip){return op.ip<ip;})-ops.begin());
+        for (std::uint32_t n=0,i=first;n<ops.size();++n,++i) {
+            if (i==ops.size()) i=0;
             const auto &op=ops[i];
             if (op.flow!=Flow::Call) continue;
             if (op.target!=missing) {
@@ -1814,15 +1825,19 @@ const SwitchTable *switch_by_address(const std::map<std::uint32_t,SwitchTable> &
 }
 
 std::vector<NativeLine> switch_outline(const std::map<std::uint32_t,SwitchTable> &tables,bool wide_only,
-                                       const std::function<bool(std::uint32_t)> &reached) {
+                                       const std::function<bool(std::uint32_t)> &reached,FlowRange primary) {
     std::vector<NativeLine> rows;
     using Table=std::map<std::uint32_t,SwitchTable>::value_type;
     std::array<const Table *,2> largest{};
+    auto rank=[&](const Table &t) {
+        const auto main=primary.end && t.first>=primary.start && t.first<*primary.end;
+        return std::pair{main,t.second.targets.size()};
+    };
     for (const auto &item:tables) {
         if (item.second.targets.size()<4 || (wide_only && item.second.case_pages.size()<default_native_limit)) continue;
-        if (!largest[0] || item.second.targets.size()>largest[0]->second.targets.size()) {
+        if (!largest[0] || rank(item)>rank(*largest[0])) {
             largest[1]=largest[0]; largest[0]=&item;
-        } else if (!largest[1] || item.second.targets.size()>largest[1]->second.targets.size()) largest[1]=&item;
+        } else if (!largest[1] || rank(item)>rank(*largest[1])) largest[1]=&item;
     }
     for (auto item:largest) {
         if (!item) break;
@@ -1861,9 +1876,11 @@ namespace {
 // Select a few real destinations from the discovered listing. Ranking edges
 // never establishes a loop or a branch condition; the source instruction is
 // retained so that either fact can be checked independently.
-std::vector<NativeLine> function_outline(const Image &image,const Code &code) {
+std::vector<NativeLine> function_outline(const Image &image,const Code &code,FlowRange range) {
     if (code.ops.size()<=4096 || (code.labels.size()<2 && code.switches.empty())) return {};
-    auto rows=switch_outline(code.switches,false,[&](auto ip){return reached(code,ip);});
+    const auto split=image.is_elf() && range.end &&
+        (code.ops.front().ip<range.start || code.ops.back().ip>=*range.end);
+    auto rows=switch_outline(code.switches,false,[&](auto ip){return reached(code,ip);},split ? range : FlowRange{});
     constexpr unsigned max_rows=8;
     auto append=[&](std::uint32_t ip,std::string text) {
         if (rows.size()<max_rows && reached(code,ip) &&
@@ -1896,18 +1913,25 @@ std::vector<NativeLine> function_outline(const Image &image,const Code &code) {
     std::array<Edge,3> forward{};
     Edge backward;
     unsigned heads=0;
+    // A cold fragment can be millions of bytes away. The size of the
+    // address gap must not outrank branches within the primary body.
+    const auto main=[&](auto ip){return ip>=range.start && ip<*range.end;};
+    std::size_t first=0;
+    if (split) first=std::lower_bound(code.ops.begin(),code.ops.end(),range.start,
+        [](const auto &op,auto at){return op.ip<at;})-code.ops.begin();
     for (std::size_t i=0;i<code.ops.size();++i) {
         const auto &op=code.ops[i];
         if (op.target==missing || op.target==op.ip+op.length) continue;
+        if (split && (!main(op.ip) || !main(op.target))) continue;
         const bool conditional=op.flow==Flow::Conditional;
         if (!conditional && op.flow!=Flow::Jump) continue;
         if (op.target<=op.ip) {
             const auto distance=op.ip-op.target;
             if (distance>backward.distance) backward={&op,distance};
         } else if (conditional) {
-            if (i<48 && heads<entry.size()) entry[heads++]=&op;
+            if (i-first<48 && heads<entry.size()) entry[heads++]=&op;
             const auto distance=op.target-op.ip;
-            auto &candidate=forward[i*forward.size()/code.ops.size()];
+            auto &candidate=forward[(i-first)*forward.size()/(code.ops.size()-first)];
             if (distance>candidate.distance) candidate={&op,distance};
         }
     }
@@ -2162,7 +2186,7 @@ NativeAnswer FlowSession::body(FlowRange range, NativeMode mode, unsigned limit,
     auto &fn=state->function_for(range);
     const auto &code=fn.code;
     const bool show=format.overview && mode==NativeMode::Explain && !skip && limit>=default_native_limit;
-    if (show && !fn.outline) fn.outline=function_outline(state->image,code);
+    if (show && !fn.outline) fn.outline=function_outline(state->image,code,range);
     const unsigned count=show ? static_cast<unsigned>(fn.outline->size()) : 0;
     auto result=state->body_pages.page(state->image,range,fn.offsets,code.ops,code.switches,code.transfers,
                                        code.labels,code.incoming,code.partial,mode,limit-count,skip,{count!=0,format.terse});
