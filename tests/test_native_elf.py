@@ -459,6 +459,37 @@ def check(exe, root):
     path.write_bytes(data)
     assert "unmapped" in query("--asm=add_tax", error=True)
     assert query("--calls=invoice")["lines"][0]["text"] == "+0x1020"
+    expected = "ambiguous ELF symbol (rva:1020, rva:1030)"
+    assert query("--function-asm=sym:add_tax", error=True) == expected
+    assert query("--explain=export:add_tax", error=True) == expected
+    assert "unmapped" in query("--asm=sym:add", error=True)  # no prefix matches
+    # A failed explicit lookup keeps both the paging cursor and @N anchors.
+    commands = (b"function-asm entry 1\nfunction-asm sym:add_tax 1\nnext\n"
+                b"explain sym:add_tax[1]\nasm @1 1\n"
+                b"function-asm rva:1020,sym:add_tax,rva:1030 1\n")
+    for mode in ("--session", "--session-compact"):
+        replies = subprocess.check_output([exe, path, mode], env=env, input=commands, timeout=30)
+        first, error, following, selector, anchor, batch = map(json.loads, replies.splitlines())
+        assert first["lines"][0]["rva"] == 0x1000
+        assert error["error"] == selector["error"] == expected
+        assert following["lines"][0]["rva"] == anchor["lines"][0]["rva"] == 0x1005
+        left, middle, right = [item["answer"] for item in batch["functions"]]
+        assert middle["error"] == expected
+        assert [item["lines"][0]["rva"] for item in (left, right)] == [0x1020, 0x1030]
+
+    # A data symbol and a zero-sized function without unwind evidence do
+    # not count towards the three-entry display limit or its ellipsis.
+    data[0x460:0x464] = data[0x478:0x47c] = data[0x430:0x434]
+    struct.pack_into("<Q", data, 0x488, 0)
+    path.write_bytes(data)
+    assert query("--function-asm=sym:add_tax", error=True) == expected
+    struct.pack_into("<Q", data, 0x488, 11)
+    path.write_bytes(data)
+    assert query("--fields=sym:add_tax", error=True) == "ambiguous ELF symbol (rva:1020, rva:1030, rva:1040)"
+    data[0x418:0x41c] = data[0x430:0x434]
+    path.write_bytes(data)
+    assert query("--xref=sym:add_tax", error=True) == "ambiguous ELF symbol (rva:1000, rva:1020, rva:1030, ...)"
+
     # Skip an excessive optional section index, but retain mapped code.
     data = image()
     struct.pack_into("<H", data, 60, 0)

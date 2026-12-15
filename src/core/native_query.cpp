@@ -167,6 +167,45 @@ NativeAnswer selection_error(std::string message) {
     return answer;
 }
 
+// An ELF spelling may denote several versions of a function. Reuse the
+// sorted name table on lookup failure. Never choose a version for the caller.
+std::string ambiguous_entries(const native::Image &image,std::string_view address) {
+    if (!image.is_elf()) return {};
+    if (address.starts_with("sym:")) address.remove_prefix(4);
+    else if (address.starts_with("export:")) address.remove_prefix(7);
+    else return {};
+    const auto &symbols=image.symbols->load(image);
+    const auto matches=symbols.prefix(address);
+    if (matches.size()<2 || matches[1].first!=address) return {};
+    std::array<std::uint32_t,3> entries;
+    std::size_t count=0,checked=0;
+    bool more=false;
+    for (const auto &[name,rva]:matches) {
+        if (name!=address || checked==128) break;
+        ++checked;
+        const auto range=image.runtime_piece(rva);
+        if (!range || range->entry!=rva || image.at(rva,true).empty()) continue;
+        if (count==entries.size()) { more=true; break; }
+        entries[count++]=rva;
+    }
+    if (count<2) return {};
+    std::string error="ambiguous ELF symbol (";
+    for (std::size_t i=0;i<count;++i) {
+        if (i) error+=", ";
+        error+="rva:"+native::hex_rva(entries[i]);
+    }
+    if (more) error+=", ...";
+    else if (symbols.limited() || (checked<matches.size() && matches[checked].first==address))
+        error+=", partial";
+    return error+")";
+}
+
+NativeAnswer address_error(const native::Image &image,std::string_view address,std::string_view fallback) {
+    auto message=ambiguous_entries(image,address);
+    if (message.empty()) message=fallback;
+    return selection_error(std::move(message));
+}
+
 bool unique_mapping(const native::Image &image, std::uint32_t start, std::uint64_t end) {
     return std::count_if(image.pe.sections.begin(), image.pe.sections.end(), [&](const auto &s) {
         return s.rva < end && std::uint64_t(s.rva) + (s.vsize ? s.vsize : s.raw_size) > start;
@@ -224,7 +263,7 @@ NativeAnswer linear_assembly(const native::Image &image, std::string_view select
     if (!all && !named) {
         const auto split = selection.find("..");
         const auto start = image.resolve(selection.substr(0, split));
-        if (!start) return selection_error("invalid linear assembly start");
+        if (!start) return address_error(image,selection.substr(0,split),"invalid linear assembly start");
         const auto bytes = image.at(*start);
         if (bytes.empty()) return selection_error("no file-backed bytes at start");
         auto end = *start + static_cast<std::uint32_t>(bytes.size());
@@ -269,7 +308,7 @@ NativeAnswer raw_bytes(const native::Image &image, std::string_view selection, s
     const bool file = head.starts_with("off:") || head.starts_with("str:") || head.starts_with("wstr:");
     const auto start = file ? native::Image::number(head.substr(head.find(':') + 1))
                             : std::optional<std::uint64_t>{image.resolve(head)};
-    if (!start || (file && *start >= image.bytes.size())) return selection_error("unmapped byte address");
+    if (!start || (file && *start >= image.bytes.size())) return address_error(image,head,"unmapped byte address");
     auto bytes = file ? image.bytes.subspan(static_cast<std::size_t>(*start))
                       : image.at(static_cast<std::uint32_t>(*start));
     if (bytes.empty()) return selection_error("no file-backed bytes at address");
@@ -330,7 +369,7 @@ NativeAnswer reference_query(const native::Image &image, native::ReferenceIndex 
     const bool wide=address.starts_with("wstr:");
     const bool string_hit=wide || address.starts_with("str:");
     const auto rva=string_hit ? image.resolve("off:"+std::string(address.substr(wide ? 5 : 4))) : image.resolve(address);
-    if (!rva) return selection_error("invalid xref address (entry, hex RVA, dec:DECIMAL_RVA, va:HEX or off:HEX)");
+    if (!rva) return address_error(image,address,"invalid xref address (entry, hex RVA, dec:DECIMAL_RVA, va:HEX or off:HEX)");
     const auto limit=request.limit, skip=request.skip;
     const bool describe_memory=request.describe_memory;
     const auto detail=compact ? native::xref::Detail::Compact : native::xref::Detail::Full;
@@ -584,9 +623,10 @@ NativeAnswer query_image(const native::Image &image, const std::filesystem::path
         }
         if (!from.empty()) return selection_error("case selection already specifies a fragment");
         if (value<=UINT32_MAX) case_index=static_cast<std::uint32_t>(value);
-        rva=image.resolve(address.substr(0,open));
+        address=address.substr(0,open);
+        rva=image.resolve(address);
     }
-    if (!rva) return selection_error("invalid or unmapped address (entry, hex RVA, va:HEX or off:HEX)");
+    if (!rva) return address_error(image,address,"invalid or unmapped address (entry, hex RVA, va:HEX or off:HEX)");
     FunctionLocations locations{image,flow,gpu,recent,&index,request.reader_entries,request.selected_reader};
     if (mode==NativeMode::Handlers) {
         if (image.at(*rva,true).empty()) return selection_error("address has no executable file bytes");
@@ -612,7 +652,7 @@ NativeAnswer query_image(const native::Image &image, const std::filesystem::path
         if (!from.empty()) {
             const auto at = image.resolve(from);
             const auto source = at ? image.function_home(*at) : std::nullopt;
-            if (!at || image.at(*at,true).empty()) return selection_error("invalid --from code address");
+            if (!at || image.at(*at,true).empty()) return address_error(image,from,"invalid --from code address");
             const auto anchor=source ? std::optional{source->first} : locations.candidate(*at);
             verified=anchor==*at;
             if (anchor && *at!=*anchor) {
@@ -888,7 +928,7 @@ NativeAnswer query_image(const native::Image &image, const std::filesystem::path
                 conditional_base=dest->conditional_base;
             } else at=image.resolve(from);
             if (!at || image.at(*at,true).empty())
-                return selection_error("--from must point to executable bytes within the selected function range");
+                return address_error(image,from,"--from must point to executable bytes within the selected function range");
             const auto piece=image.runtime_piece(*at);
             // MinGW may put a switch default in a separate unwind entry.
             // Open only the advertised branch destination as a fragment.
@@ -1166,8 +1206,14 @@ NativeAnswer visit_native_session(const std::filesystem::path &path, std::option
                     list.remove_prefix(comma + 1);
                 }
                 auto result = flow->assembly_batch(functions, request.limit, request.skip);
-                for (std::size_t i=0;i<result.functions.size();++i)
-                    annotate(result.functions[i],functions[i].handler,result.functions[i].requested_address);
+                for (std::size_t i=0;i<result.functions.size();++i) {
+                    auto &item=result.functions[i];
+                    if (!functions[i].range && !item.error.empty()) {
+                        auto message=ambiguous_entries(image,item.requested_address);
+                        if (!message.empty()) item.error=std::move(message);
+                    }
+                    annotate(item,functions[i].handler,item.requested_address);
+                }
                 return result;
             }
             if (request.mode == NativeMode::Guards) {
@@ -1176,9 +1222,8 @@ NativeAnswer visit_native_session(const std::filesystem::path &path, std::option
                 bool verified=true;
                 auto range = resolve_range(request.from.empty() ? request.location : request.from,handler);
                 if (!target || !range || image.at(*target, true).empty()) {
-                    NativeAnswer error;
-                    error.error = "invalid guards target or function start";
-                    return error;
+                    return address_error(image,!target || request.from.empty() ? request.location : request.from,
+                                         "invalid guards target or function start");
                 }
                 if (!request.from.empty()) {
                     const auto at = *image.resolve(request.from);
