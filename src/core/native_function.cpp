@@ -1332,6 +1332,11 @@ std::string predicate(const Image &image, decltype(FunctionCode::ops)::const_ite
         return value(image,ip,op,v,imply_width && other.type==ZYDIS_OPERAND_TYPE_REGISTER ? other.size : 0);
     };
     auto left=operand(lhs,rhs),right=operand(rhs,lhs);
+    if (op.names && op.ins.mnemonic==ZYDIS_MNEMONIC_CMP && lhs.type==ZYDIS_OPERAND_TYPE_MEMORY &&
+        lhs.size==8 && rhs.type==ZYDIS_OPERAND_TYPE_IMMEDIATE &&
+        (branch==ZYDIS_MNEMONIC_JZ || branch==ZYDIS_MNEMONIC_JNZ) &&
+        raw_byte_equality(op.names->byte,rhs.imm.value.u&UINT8_MAX))
+        return "bits8("+left+")"+(branch==ZYDIS_MNEMONIC_JZ ? " == 0x" : " != 0x")+hex_rva(rhs.imm.value.u&UINT8_MAX);
     if (op.ins.mnemonic==ZYDIS_MNEMONIC_BT) {
         const auto mask=lhs.size-1u;
         const auto bit=rhs.type==ZYDIS_OPERAND_TYPE_IMMEDIATE ?

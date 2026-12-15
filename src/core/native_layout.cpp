@@ -2580,6 +2580,10 @@ void Project::bind_fields(const Image &image,U32 entry,FunctionCode &code,const 
                     names.field=expr;
                     if (named->array_count) names.field+=named->subscript(within);
                 } else names.field=named->access(expr,v.size,within);
+                if (named->bits==8 && v.size==8 && !named->storage() && reads)
+                    names.byte=named->type=="bool" ? ByteStorage::Boolean :
+                               named->type=="u8" ? ByteStorage::Unsigned :
+                               named->type=="i8" ? ByteStorage::Signed : ByteStorage::Character;
                 op.names=&names;
             } else if (!named && origin<=inputs.size() && (pointer_bases&(1u<<origin)) &&
                        !ptr.offset && !ptr.load && i<2 && v.size<=64 && pointer_use(m)) {

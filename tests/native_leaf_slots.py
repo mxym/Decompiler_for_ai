@@ -422,15 +422,36 @@ def check(exe, root):
     assert [r["rva"] for r in raw["lines"]] == [0x1010, 0x1014, 0x1017]
     assert pe(byte_ff.replace("ff", "00").replace("94", "95"), byte_decl, "", " c3") == (
         "return (rec->tag != 0)")
+    # The return shape does not decide how a byte comparison promotes.
+    # All of these have one real byte read and compare the very same bits.
+    for body in ("80 79 04 e6 0f 94 c0", "40 80 79 04 e6 0f 94 c0",
+                 "55 48 89 e5 80 79 04 e6 0f 94 c0 5d",
+                 "8a 41 04 3c e6 0f 94 c0", "0f b6 41 04 3c e6 0f 94 c0",
+                 "0f b6 51 04 89 d0 3d e6000000 0f 94 c0"):
+        assert pe(body, byte_decl, "", " c3") == "return (bits8(rec->tag) == 0xe6)"
+    assert pe("31 c0 "+byte_ff, byte_decl.replace("bool byte_", "u32 byte_"), "", " c3") == (
+        "return (bits8(rec->tag) == 0xff)")
+    assert pe("0f b6 41 04 83 f8 e6 0f 94 c0", byte_decl, "", " c3") == (
+        "return (bits8(rec->tag) == 0xffffffe6)")
+    assert pe("0f be 41 04 83 f8 e6 0f 94 c0", byte_decl, "", " c3") == (
+        "return (u32(i8(rec->tag)) == 0xffffffe6)")
+    assert pe("80 79 04 e6 75 03 b0 01 c3 30 c0", byte_decl, "", " c3") == (
+        "v1 = rec->tag\nreturn bits8(v1) == 0xe6")
+    assert pe("80 79 04 e6 75 02 89 11", byte_decl, "", " c3") == (
+        "if (bits8(rec->tag) == 0xe6) [rcx]=edx\nret")
+    for ty, expr in (("i8", "rec->tag == 1"), ("bool", "bits8(rec->tag) == 0x1")):
+        assert pe(byte_ff.replace("ff", "01"), byte_decl.replace("i8 tag", ty+" tag"), "", " c3") == (
+            "return ("+expr+")")
+    overwritten = pe("0f b6 41 04 8b 41 08 3c e6 0f 94 c0", byte_decl+"Entry+8 u32 code\n", "", " c3")
+    assert "bits8" not in overwritten and "rec->code" in overwritten, overwritten
+    for body in ("8a 41 04 3a 41 05 0f 94 c0", "0f b6 41 04 0f b6 51 05 39 d0 0f 94 c0"):
+        assert pe(body, byte_decl+"Entry+5 u8 spare\n", "", " c3") == (
+            "return (bits8(rec->tag) == bits8(rec->spare))")
+        assert pe(body, byte_decl+"Entry+5 i8 spare\n", "", " c3") == "return (rec->tag == rec->spare)"
     for body, sig in (
         (byte_ff, ""),
         (byte_ff, byte_decl.replace("i8 tag", "i16 tag")),
         (byte_ff.replace("94", "9c"), byte_decl),
-        (byte_ff.replace("ff", "e6"), byte_decl),
-        ("40 "+byte_ff, byte_decl),
-        ("55 48 89 e5 "+byte_ff+" 5d", byte_decl),
-        ("31 c0 "+byte_ff, byte_decl.replace("bool byte_", "u32 byte_")),
-        (byte_ff.replace("0f 94 c0", "75 03 b0 01 c3 30 c0"), byte_decl),
     ):
         assert "bits8(" not in pe(body, sig, "", " c3")
 

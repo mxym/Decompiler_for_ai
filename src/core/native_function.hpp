@@ -88,12 +88,20 @@ inline bool register_name(std::string_view name) {
     return name.starts_with("xmm") || name.starts_with("ymm") || name.starts_with("zmm");
 }
 
+// A declaration can change the interpretation of an exact byte read.
+// Keep bool separate: a truth conversion also loses nonzero patterns.
+enum class ByteStorage : std::uint8_t { None, Signed, Unsigned, Boolean, Character };
+inline bool raw_byte_equality(ByteStorage storage,std::uint64_t value) {
+    return storage!=ByteStorage::None && (value>INT8_MAX || (value && storage==ByteStorage::Boolean));
+}
+
 struct OperandNames {
     std::string field;
     std::array<std::string,2> inputs;
     std::uint8_t floating_bits=0;
     // The named memory input gives its address base, not a local value.
     bool address_base=false;
+    ByteStorage byte=ByteStorage::None;
 };
 struct FunctionOp {
     // Zydis initializes the instruction and every decoded visible operand.

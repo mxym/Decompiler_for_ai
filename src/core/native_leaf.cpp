@@ -74,6 +74,7 @@ struct Value {
     // SETcc operations can share flags even across a register copy.
     unsigned comparison=0;
     ZydisMnemonic branch=ZYDIS_MNEMONIC_INVALID;
+    ByteStorage byte=ByteStorage::None;
 };
 
 std::string cast(unsigned bits, const std::string &v, bool sign = false) {
@@ -149,6 +150,7 @@ Value narrow(Value v, unsigned bits) {
             wide.division=std::move(v.division);
         wide.comparison=v.comparison;
         wide.branch=v.branch;
+        wide.byte=v.byte;
         return wide;
     }
     v.width = bits;
@@ -578,6 +580,21 @@ std::optional<std::string> condition(const Comparison &c, ZydisMnemonic branch,b
     if (!rel.op)
         return {};
     auto left = c.left.text, right = c.right.text;
+    // A copy or MOVZX of a named byte retains its storage pattern.
+    // The immediate still has the width of CMP, which can be wider.
+    if (c.id && (branch==ZYDIS_MNEMONIC_JZ || branch==ZYDIS_MNEMONIC_JNZ)) {
+        const auto a=c.left.byte,b=c.right.byte;
+        if (c.left.maximum<=UINT8_MAX && c.right.literal && raw_byte_equality(a,c.right.maximum)) {
+            left="bits8("+left+")";
+            right="0x"+hex_rva(c.right.maximum);
+        } else if (!c.left.literal && !c.right.literal && c.left.maximum<=UINT8_MAX &&
+                   c.right.maximum<=UINT8_MAX && (a!=b || a==ByteStorage::Boolean)) {
+            // Mixed declarations can promote the very same stored 0xff
+            // to -1 on one side and 255 on the other. Keep both reads.
+            left="bits8("+left+")";
+            right="bits8("+right+")";
+        }
+    }
     const bool masked=c.test && !c.result_flags && left!=right;
     if (c.test) {
         if (masked && !rel.signed_operands)
@@ -1105,6 +1122,7 @@ std::optional<Value> read_value(State &s,const FunctionOp &op,unsigned index,uns
     if (s.guarded_bytes && v.size==8) token=cast(8,token);
     Value value{std::move(token),v.size};
     if (s.shift_names && op.names && !op.names->field.empty()) value.mark_input(v.size);
+    if (op.names && v.size==8) value.byte=op.names->byte;
     return value;
 }
 
@@ -2302,54 +2320,6 @@ struct BranchResult {
     }
 };
 
-// A byte equality consumes the stored bits, not the promoted signed or
-// boolean value of its named member. Keep the read marker until rendering.
-bool byte_sentinel_result(const FunctionCode &code,const State &s,const FunctionOp &set) {
-    const auto &c=*s.cmp;
-    if (s.narrow_result!=8 || !s.image || !s.input_names || s.call || s.restore || s.early_restore ||
-        c.test || c.left.width!=8 || c.left.text!=read_marker(0) || !c.right.literal ||
-        c.right.width!=8 || c.right.maximum!=UINT8_MAX || s.reads.size()!=1 ||
-        !code.bound || code.inferred || code.fragment || code.windowed || code.overlap ||
-        code.has_targets || code.back_edge || !code.jumps.empty() || !code.switches.empty() ||
-        !code.field_casts.empty() || code.ops.size()!=3) return false;
-    const auto first=code.ops.begin();
-    const auto &cmp=first->second, &ret=std::prev(code.ops.end())->second;
-    if (first->first!=s.entry || s.reads.front().rva!=first->first ||
-        &std::next(first)->second!=&set) return false;
-    std::uint64_t next=s.entry;
-    for (const auto &[ip,op]:code.ops) {
-        const auto &ins=op.ins;
-        if (ip!=next || op.incoming || op.non_branch_entry || op.no_return ||
-            ins.encoding!=ZYDIS_INSTRUCTION_ENCODING_LEGACY || ins.address_width!=64 ||
-            ins.raw.prefix_count) return false;
-        next+=ins.length;
-    }
-    if (next!=*code.bound || cmp.ins.mnemonic!=ZYDIS_MNEMONIC_CMP ||
-        cmp.ins.opcode_map!=ZYDIS_OPCODE_MAP_DEFAULT || cmp.ins.opcode!=0x80 ||
-        cmp.ins.operand_count_visible!=2 || !cmp.names || cmp.names->floating_bits ||
-        cmp.ops[1].type!=ZYDIS_OPERAND_TYPE_IMMEDIATE || cmp.ops[1].size!=8 ||
-        (cmp.ops[1].imm.value.u&UINT8_MAX)!=UINT8_MAX ||
-        set.ins.operand_count_visible!=1 || set.ops[0].type!=ZYDIS_OPERAND_TYPE_REGISTER ||
-        set.ops[0].reg.value!=ZYDIS_REGISTER_AL || ret.ins.mnemonic!=ZYDIS_MNEMONIC_RET ||
-        ret.ins.meta.branch_type!=ZYDIS_BRANCH_TYPE_NEAR || ret.ins.length!=1) return false;
-    const auto &v=cmp.ops[0];
-    const auto arg=s.input_names->parameter(s.entry,0);
-    const std::string_view field=cmp.names->field;
-    if (arg.bits!=64 || arg.reference || arg.name.empty() || arg.name=="bits8" ||
-        s.input_names->mixed_read_names() || !s.input_names->parameter(s.entry,1).name.empty() ||
-        v.type!=ZYDIS_OPERAND_TYPE_MEMORY || v.size!=8 || v.actions!=ZYDIS_OPERAND_ACTION_READ ||
-        v.mem.type!=ZYDIS_MEMOP_TYPE_MEM || v.mem.segment!=ZYDIS_REGISTER_DS ||
-        v.mem.base!=(s.sysv ? ZYDIS_REGISTER_RDI : ZYDIS_REGISTER_RCX) ||
-        v.mem.index!=ZYDIS_REGISTER_NONE || v.mem.disp.value<0 ||
-        !field.starts_with(arg.name)) return false;
-    const auto suffix=field.substr(arg.name.size());
-    if (!suffix.starts_with("->") || suffix.size()==2 ||
-        suffix.substr(2).find_first_not_of("_abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789")!=suffix.npos)
-        return false;
-    const auto owner=s.image->function_home(s.entry);
-    return owner && owner->first==s.entry && owner->second==*code.bound;
-}
-
 // [xor eax,eax;] cmp word [arg1+off],imm; setz/setnz al; ret.
 // CMP consumes 16 bits even for an encoded sign-extended imm8. A
 // signed short promoted by C cannot equal the high unsigned literal.
@@ -2609,10 +2579,7 @@ std::optional<std::string> evaluate(const FunctionCode &code, std::uint32_t ip, 
                 high_byte(op.ops[0].reg.value))
                 return {};
             const auto id = slot(op.ops[0].reg.value);
-            if ((m==ZYDIS_MNEMONIC_SETZ || m==ZYDIS_MNEMONIC_SETNZ) && byte_sentinel_result(code,s,op)) {
-                s.cmp->left.text="bits8("+s.cmp->left.text+")";
-                s.cmp->right.text="0xff";
-            } else if ((m==ZYDIS_MNEMONIC_SETZ || m==ZYDIS_MNEMONIC_SETNZ) && word_equality_result(code,s,op))
+            if ((m==ZYDIS_MNEMONIC_SETZ || m==ZYDIS_MNEMONIC_SETNZ) && word_equality_result(code,s,op))
                 s.cmp->left.text=cast(16,s.cmp->left.text);
             const auto pred = condition(*s.cmp, cc);
             if (!id || !s.writable(*id) || !pred)
