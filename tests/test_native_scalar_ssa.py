@@ -1,13 +1,15 @@
 """Value recovery across integer branches and loops. No fixture is executed."""
-from pathlib import Path
+import ast
 import json
+import operator
 import random
 import struct
 import subprocess
 import sys
 import tempfile
+from pathlib import Path
 
-from test_native_query import program
+from test_native_query import eval_u32, program
 
 
 def query(exe, path, commands):
@@ -203,6 +205,159 @@ def check_flow(exe, path):
     assert rows[2]["lines"][0]["rva"] == rows[3]["lines"][0]["rva"] and text(rows[3]).startswith("jb ")
     assert "};" not in text(rows[4]) and "{;" not in text(rows[4]) and "return v1;" in text(rows[4])
     assert "push rbp" in text(rows[5]) and "imul" in text(rows[5]) and text(rows[6]) == d
+
+
+def diamond(test, fall, taken):
+    return (f"{test} {len(bytes.fromhex(fall))+2:02x} {fall} "
+            f"eb {len(bytes.fromhex(taken)):02x} {taken} ")
+
+
+def check_join_values(exe, path):
+    # Different observable stores make each arm necessary, even when
+    # two independently computed results turn out to be interchangeable.
+    def mark(a, b, test="85 c9 74", tail="", frame=True):
+        code = diamond(test, "41 c7 00 0b 00 00 00 "+a, "41 c7 00 0f 00 00 00 "+b)+tail
+        return start+"89 4d 10 "+code+finish if frame else code+" c3"
+
+    lea, add = "8d 42 03 6b c0 05", "89 d0 83 c0 03 6b c0 05"
+    folded, bare, other, plus, minus = bodies(exe, path, [
+        mark(lea, add), mark(lea, add, frame=False), mark(lea, add.replace("05", "06")),
+        mark("89 d0 01 c8 6b c0 05", "89 c8 01 d0 6b c0 05"),
+        mark("89 d0 29 c8 6b c0 05", "89 c8 29 d0 6b c0 05")])
+    assert folded == bare and folded.count(" * 5") == 1, (folded, bare)
+    assert folded.endswith("return u32(u32(arg2 + 3) * 5)") and folded.count("mem32[arg3]") == 2
+    assert " * 5" in other and " * 6" in other and other.endswith("return v1"), other
+    assert plus.count(" * 5") == 1 and minus.count(" * 5") == 2, (plus, minus)
+
+    # The equality edge constrains only the compared bits. Reversing
+    # the jump can turn a redundant constant into the sole result.
+    exact, byte, equal, unequal = bodies(exe, path, [
+        mark("89 d0", "89 c8", "39 d1 74"), mark("89 d0", "89 c8", "38 d1 74"),
+        mark("89 c8", "b8 05 00 00 00", "83 f9 05 74"), mark("89 c8", "b8 05 00 00 00", "83 f9 05 75")])
+    assert exact.endswith("return u32(arg2)") and "v1 =" not in exact, exact
+    assert byte.count("v1 = ") == 2 and byte.endswith("return v1"), byte
+    assert equal.endswith("return u32(arg1)") and unequal.endswith("return 5"), (equal, unequal)
+
+    # A dword use can ignore different upper halves. A qword use and
+    # shifts that bring high bits down into the low half cannot.
+    low, full, offset, shifted = bodies(exe, path, [
+        mark("48 89 d0", "89 d0", tail="83 c0 01"), mark("48 89 d0", "89 d0", tail="48 83 c0 01"),
+        mark("48 8d 42 03", "8d 42 03", tail="83 c0 01"),
+        mark("48 89 d0 48 d1 e8", "89 d0 d1 e8", tail="83 c0 01")])
+    assert low.endswith("return u32(arg2 + 1)") and "v1 =" not in low, low
+    assert "v1 = u64(u32(arg2))" in full and "v1 = arg2" in full and full.endswith("return u64(v1 + 1)"), full
+    assert offset.count(" + 3") == 1 and "v1 =" not in offset, offset
+    assert "u32(arg2) >> 1" in shifted and "u64(arg2) >> 1" in shifted, shifted
+    left, large, partial = bodies(exe, path, [
+        mark("48 89 d0 48 c1 e0 03", "89 d0 c1 e0 03", tail="83 c0 01"),
+        mark("48 89 d0 48 c1 e0 21", "89 d0 c1 e0 21", tail="83 c0 01"),
+        mark("48 89 d0", "88 d0", tail="83 c0 01")])
+    assert left.count(" << 3") == 1 and "v1 =" not in left, left
+    assert " << 1" in large and " << 33" in large and "rbp" in partial, (large, partial)
+
+    # Mix qword and dword operations, then keep just the low half.
+    # Independently evaluate the emitted expression. Toggling the last
+    # XOR bit forces different results on the two incoming edges.
+    rng = random.Random(62501)
+    ops = [("83 c0", operator.add), ("83 e8", operator.sub), ("83 e0", operator.and_),
+           ("83 f0", operator.xor), ("6b c0", operator.mul)]
+    chains, variants = [], []
+    for _ in range(128):
+        chain = [(*rng.choice(ops), rng.randrange(2, 128)) for _ in range(rng.randrange(1, 4))]
+        k = rng.randrange(2, 128)
+        chains.append((chain, k))
+        narrow = "89 d0"+"".join(f" {op} {n:02x}" for op, _, n in chain)
+        wide = "48 89 d0"+"".join(f" 48 {op} {n:02x}" for op, _, n in chain)
+        variants.extend(mark(wide+f" 48 83 f0 {k:02x}", narrow+f" 83 f0 {k^flip:02x}", tail="83 c0 01")
+                        for flip in (0, 1))
+    rows = bodies(exe, path, variants)
+    for (chain, k), good, bad in zip(chains, rows[::2], rows[1::2]):
+        assert "v1 =" not in good and bad.count("v1 = ") == 2, (chain, k, good, bad)
+        expr = ast.parse(good.splitlines()[-1].removeprefix("return ").replace("arg2", "arg1"), mode="eval").body
+        for x in (0, 1, 2**31-1, 2**32-1, 2**32, 2**64-1, rng.getrandbits(64)):
+            y = x
+            for _, op, n in chain:
+                y = op(y, n) & 0xffffffff
+            assert eval_u32(expr, x) == ((y ^ k)+1) & 0xffffffff, (good, x, chain)
+
+    # p and q may alias. Each arm still evaluates its load AFTER its
+    # own store. Direct assignment to the phi keeps the load's RVA.
+    copies = mark("8b 02", "8b 02")
+    repeated, = bodies(exe, path, [mark("8b 02 6b c0 05", "8b 02 6b c0 05")])
+    assert repeated.count("mem32[arg2]") == repeated.count(" * 5") == 2, repeated
+    ip, = install(path, [bytes.fromhex(copies)])
+    brief, first, asm, again = query(exe, path, [
+        f"explain {ip:x} 32", f"explain {ip:x} 1 2", "asm @1 1", f"explain {ip:x} 32"])
+    body = text(brief)
+    assert body == text(again) and body.count("v1 = mem32[arg2]") == 2, brief
+    assert body.index("= 15") < body.index("mem32[arg2]") < body.index("= 11") < body.rindex("mem32[arg2]")
+    assert text(first).strip() == "v1 = mem32[arg2]" and text(asm).startswith("mov eax,"), (first, asm)
+    assert first["lines"][0]["rva"] == asm["lines"][0]["rva"]
+
+
+def check_join_copies(exe, path):
+    # Nested diamonds can assign one destination. Keep a separate
+    # destination when the inner result is also used by a store.
+    inner = diamond("85 d2 74", "41 8b 00", "41 8b 40 04")
+    simple, shared = bodies(exe, path, [start+"89 4d 10 "+diamond("85 c9 74", inner+use, "41 8b 40 08")+finish
+                                       for use in ("", "41 89 01")])
+    assert simple.count("v1 = mem32[") == 3 and "v2" not in simple and simple.endswith("return v1"), simple
+    assert "mem32[arg4] = v2" in shared and shared.index("mem32[arg4]") < shared.index("v1 = v2"), shared
+
+    # A repeated result local to one arm can bind directly to the phi.
+    # A result exported by collapsing that phi cannot use a local name.
+    stored = "8d 42 03 6b c0 05 41 89 00"
+    exported, bound = bodies(exe, path, [start+"89 4d 10 "+diamond("85 c9 74", stored, arm)+finish
+                                        for arm in (stored, stored.replace("05", "06"))])
+    assert exported.endswith("return u32(u32(arg2 + 3) * 5)"), exported
+    assert bound.count(" * 5") == bound.count(" * 6") == 1 and bound.count("mem32[arg3] = v1") == 2, bound
+
+    # A terminal merge is a set of direct returns only when each
+    # assignment is last. The detailed page retains the original merge.
+    exits = "85 c9 74 0b 85 d2 74 0c 41 89 11 41 8b 00 c3 41 8b 40 04 c3 41 8b 40 08 c3"
+    late = exits.replace("41 89 11 41 8b 00", "41 8b 00 41 89 11")
+    first, second = install(path, [bytes.fromhex(code) for code in (exits, late)])
+    full, brief, page, asm, again, delayed = query(exe, path, [
+        f"decompile {first:x} 80", f"explain {first:x} 80", f"explain {first:x} 1 3",
+        "asm @1 1", f"decompile {first:x} 80", f"explain {second:x} 80"])
+    assert text(full) == text(again) and text(full).endswith("return v1;"), full
+    assert text(brief).count("return mem32[") == 3 and text(brief).count("mem32[arg4]") == 1, brief
+    assert text(page).strip() == "return mem32[arg3+8]" and text(asm).startswith("mov eax,"), (page, asm)
+    assert text(delayed).endswith("v1 = mem32[arg3]\n mem32[arg4]=u32(arg2)\n}\nreturn v1"), delayed
+
+    # A cursor can take over the initial load after its guard. Keep the
+    # original pointer when it participates in the result after the loop.
+    scan = ("48 85 c9 74 18 48 8b 01 48 85 c0 74 0f 48 39 50 10 74 09 "
+            "48 8b 40 08 48 85 c0 75 f1 c3 31 c0 c3")
+    live = scan.replace("74 18", "74 1e").replace("48 8b 01", "48 8b 01 49 89 c0").replace("f1 c3", "f1 4c 31 c0 c3")
+    cursor, saved = bodies(exe, path, [scan, live])
+    assert "while (mem64[v1+16] != arg2)" in cursor and cursor.count("return 0") == 3, cursor
+    assert cursor.count("mem64[") == 3 and cursor.endswith("return v1"), cursor
+    assert "v2=v1" in saved and saved.endswith("return u64(v2 ^ v1)"), saved
+
+
+def check_shared_guards(exe, path):
+    # Two register comparisons lead to a single store. A second
+    # comparison that reads memory or an intervening update must stay
+    # guarded, even when both branches still have the same target.
+    pair = "80 f9 27 74 05 80 f9 22 75 05 88 0a 31 c0 c3 b8 07 00 00 00 c3"
+    either, opposite, read, update = bodies(exe, path, [
+        pair, pair.replace("74 05 80 f9 22 75", "75 06 41 80 f8 22 74"),
+        pair.replace("74 05 80 f9", "74 06 41 80 38"), pair.replace("74 05 80", "74 08 83 c1 01 80")])
+    assert either.splitlines() == ["if (u8(arg1)!=39 && u8(arg1)!=34) return 7", "mem8[arg2]=u8(arg1)", "return 0"], either
+    assert "if (u8(arg1)==39 && u8(arg3)==34) return 7" in opposite and opposite.count("mem8[") == 1, opposite
+    probe = "mem8[arg3]" if "arg3" in read else "mem8[r8]"
+    assert read.count(probe) == 1 and read.index("if ") < read.index(probe), read
+    assert "ecx+=1" in update and update.index("if ") < update.index("ecx+=1"), update
+
+    # Arithmetic flags only. A surviving mask result must not be
+    # recomputed by moving a second read into the guard.
+    flags, retained = bodies(exe, path, [
+        "48 85 c9 74 0d 8b 01 83 e0 10 74 06 8b 41 04 89 02 c3 31 c0 c3",
+        "48 85 c9 74 0a 8b 01 83 e0 10 74 03 89 02 c3 31 c0 c3"])
+    assert flags.startswith("if (arg1==0 || (mem32[arg1] & 16) == 0) return 0\n"), flags
+    assert flags.index("mem32[arg1+4]") < flags.index("mem32[arg2]") and flags.count("mem32[") == 3
+    assert retained.count("mem32[arg1]") == 1 and retained.endswith("mem32[arg2]=v2\nreturn v2"), retained
 
 
 def check_indexed(exe, path):
@@ -461,6 +616,9 @@ if __name__ == "__main__":
         check_division(exe, path)
         check_masks(exe, path)
         check_flow(exe, path)
+        check_join_values(exe, path)
+        check_join_copies(exe, path)
+        check_shared_guards(exe, path)
         check_indexed(exe, path)
         check_wide_indices(exe, path)
         check_unrolled(exe, path)
