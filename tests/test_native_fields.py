@@ -451,6 +451,8 @@ def check_pointer_choices(exe, root):
     one = "arg1+0x10 read32"
     either = "(cmovnz@+0x{site:x} ? arg2+0x10 : arg1+0x10) "
     read = either+"read32"
+    from_order = "45 85 c0 48 0f 45 51 08 8b 42 10 c3"
+    from_stack = "45 85 c0 48 0f 45 4c 24 08 "+use
     cases = [
         (select+use, [read]),
         ("48 89 ca "+select+use, [one]),
@@ -469,7 +471,19 @@ def check_pointer_choices(exe, root):
         (select.replace("48 0f", "0f")+use, []),   # 32-bit result
         (select.replace("45 ca", "45 d1")+"99 8b 42 10 c3", []),  # CDQ clobbers EDX
         ("45 85 c9 74 07 "+select+use, []),        # another edge enters the load
-        ("45 85 c0 48 0f 45 51 08 8b 42 10 c3", ["arg1+0x8 read64"]),
+        (from_order, ["arg1+0x8 read64", "(cmovnz@+0x{site:x} ? *(arg1+0x8)+0x10 : arg2+0x10) read32"]),
+        ("48 8b 51 08 "+from_order, ["arg1+0x8 read64", "(cmovnz@+0x{site:x} ? "
+         "*(arg1+0x8)+0x10 load@+0x{site:x} : *(arg1+0x8)+0x10 load@+0x{a:x}) read32"]),
+        (from_order.replace("8b 42", "4c 89 41 08 8b 42"),
+         ["arg1+0x8 read/write64 write@+{write:x}", "(cmovnz@+0x{site:x} ? *(arg1+0x8)+0x10 : arg2+0x10) read32"]),
+        ("31 d2 "+from_order, ["arg1+0x8 read64", "(cmovnz@+0x{site:x} ? *(arg1+0x8)+0x10 : unknown) read32"]),
+        ("48 89 4c 24 08 "+from_stack, [one]),
+        ("48 89 54 24 08 "+from_stack, [read]),
+        ("48 89 54 24 08 85 c0 74 02 31 d2 "+from_stack, [read]),
+        ("48 89 54 24 08 c6 44 24 0f 00 "+from_stack, [read.replace("arg2+0x10", "unknown")]),
+        (from_order.replace("48 0f", "65 48 0f"), []),  # GS base
+        (from_order.replace("48 0f", "67 48 0f"), []),  # 32-bit address
+        (from_order.replace("48 0f", "0f"), ["arg1+0x8 read32"]),
     ]
     for stop in ("b1 01 ", "89 d1 ", "ff d0 ", "85 c0 74 00 ", "65 ", "67 ", "90 "*16):
         cases.append((select+stop+use, []))
@@ -477,6 +491,8 @@ def check_pointer_choices(exe, root):
     cases.append((select+"41 b8 03 00 00 00 4a 8d 44 81 04 8b 00 c3", [read]))
     for op, condition in enumerate("o no b nb z nz be nbe s ns p np l nl le nle".split(), 0x40):
         cases.append((f"45 39 c8 48 0f {op:02x} ca "+use, [read.replace("cmovnz", "cmov"+condition)]))
+        cases.append(("48 89 54 24 08 "+from_stack.replace("45 4c", f"{op:02x} 4c"),
+                      [read.replace("cmovnz", "cmov"+condition)]))
     bodies = [bytes.fromhex(code) for code, _ in cases]
     data, addresses = program([b"\xc3", *bodies])
     addresses = addresses[1:]
@@ -491,7 +507,7 @@ def check_pointer_choices(exe, root):
     assert len(results) == len(cases)
     for (_, expected), body, ip, row in zip(cases, bodies, addresses, results):
         at = ip+body.find(bytes.fromhex("48 0f"))
-        want = [s.format(site=at, a=ip, b=ip+4) for s in expected]
+        want = [s.format(site=at, a=ip, b=ip+4, write=ip+8) for s in expected]
         assert [v["text"] for v in row["lines"]] == want, (body.hex(), want, row)
     assert "conditional field accesses" in results[0]["scope"], results[0]
     assert results[0]["lines"][0]["rva"] == addresses[0]+len(bytes.fromhex(select))
@@ -504,6 +520,27 @@ def check_pointer_choices(exe, root):
         f"{ip:x} u32 inspect{i}(Item* a, Item* b, u32 key)\n" for i, ip in enumerate(addresses[:2])))
     conditional, exact = run([f"fields {ip:x}" for ip in addresses[:2]], "--project="+str(types))
     assert not conditional["lines"] and [v["text"] for v in exact["lines"]] == ["a->count +0x10 read32"]
+
+    # The RIP-relative alternative is a value loaded at the CMOV. Vary
+    # both the bytes and the mapping and never promote it to an address.
+    for target, value, mode in ((0x2018, 0, "mapped"), (0x2018, 0x140001000, "mapped"),
+                                (0x2018, None, "mapped"), (0x2018, 1, "overlap"),
+                                (0x2018, 2, "unreadable"), (0x2019, 1, "short"), (0x3000, 0, "outside")):
+        load = bytes.fromhex("45 85 c0 48 0f 45 0d")+struct.pack("<i", target-0x101b)
+        data, _ = program([b"\xc3", load+bytes.fromhex(use)])
+        section = 0x98+240+40
+        struct.pack_into("<I", data, section+8, 32)
+        if value is not None:
+            data.extend(struct.pack("<Q", value))
+            struct.pack_into("<I", data, section+16, 32)
+        struct.pack_into("<I", data, section+36, 0x80000040 if mode == "unreadable" else 0xc0000040)
+        if mode == "overlap":
+            struct.pack_into("<H", data, 0x86, 3)
+            struct.pack_into("<8sII20xI", data, section+40, b".bss", 8, target, 0xc0000080)
+        path.write_bytes(data)
+        row, = run(["fields 1010"])
+        source = "*(image+0x2018)+0x10" if mode == "mapped" else "unknown"
+        assert [v["text"] for v in row["lines"]] == [read.format(site=0x1013).replace("arg2+0x10", source)], (mode, row)
 
 
 def check_bound_helpers(exe, root):
