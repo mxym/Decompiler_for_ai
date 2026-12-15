@@ -6,7 +6,7 @@ namespace {
 using U32=std::uint32_t;
 using Reg=ZydisRegister;
 constexpr unsigned id(Reg r) {return r-ZYDIS_REGISTER_RAX;}
-Reg full(Reg r) {return ZydisRegisterGetLargestEnclosing(ZYDIS_MACHINE_MODE_LONG_64,r);}
+Reg full(Reg r) {return enclosing64(r);}
 bool gpr(Reg r) {return r>=ZYDIS_REGISTER_RAX && r<=ZYDIS_REGISTER_R15;}
 constexpr Reg windows[]={ZYDIS_REGISTER_RCX,ZYDIS_REGISTER_RDX,ZYDIS_REGISTER_R8,ZYDIS_REGISTER_R9};
 constexpr Reg unix_args[]={ZYDIS_REGISTER_RDI,ZYDIS_REGISTER_RSI,ZYDIS_REGISTER_RDX,

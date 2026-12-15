@@ -1,5 +1,6 @@
 #pragma once
 #include <algorithm>
+#include <array>
 #include <string>
 #include <string_view>
 #include <cstdint>
@@ -13,6 +14,28 @@ extern "C" {
 
 namespace dfa::native {
 struct Image;
+// The same register is inspected at every step of several backwards
+// walks. Normalize its physical id once, including high-byte aliases.
+// The operand still supplies the exact width and byte position.
+inline int gpr_number(ZydisRegister r) {
+    static constexpr auto numbers=[] {
+        std::array<std::int8_t,ZYDIS_REGISTER_R15+1> ids;
+        ids.fill(-1);
+        for (int i=0;i<16;++i) {
+            if (i<4) ids[ZYDIS_REGISTER_AL+i]=static_cast<std::int8_t>(i);
+            // AH..BH alias AL..BL, then SPL..R15B continue with index 4.
+            ids[ZYDIS_REGISTER_AH+i]=static_cast<std::int8_t>(i);
+            ids[ZYDIS_REGISTER_AX+i]=ids[ZYDIS_REGISTER_EAX+i]=ids[ZYDIS_REGISTER_RAX+i]=static_cast<std::int8_t>(i);
+        }
+        return ids;
+    }();
+    return static_cast<unsigned>(r)<numbers.size() ? numbers[r] : -1;
+}
+inline ZydisRegister enclosing64(ZydisRegister r) {
+    const auto id=gpr_number(r);
+    return id>=0 ? static_cast<ZydisRegister>(ZYDIS_REGISTER_RAX+id) :
+        r==ZYDIS_REGISTER_NONE ? r : ZydisRegisterGetLargestEnclosing(ZYDIS_MACHINE_MODE_LONG_64,r);
+}
 // The visible operands completely describe data dependencies for these
 // forms. Hidden flags and IP are handled separately by the flow analysis.
 // Keep LOOP, JCXZ, string ops, implicit multiply/divide and CL shifts on

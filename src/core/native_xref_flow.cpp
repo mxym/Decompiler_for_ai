@@ -93,8 +93,7 @@ bool TransferFlow::predecessors(std::uint32_t ip,const std::function<void(std::u
 }
 namespace {
 int gpr(ZydisRegister reg) {
-    const auto full=ZydisRegisterGetLargestEnclosing(ZYDIS_MACHINE_MODE_LONG_64,reg);
-    return ZydisRegisterGetClass(full)==ZYDIS_REGCLASS_GPR64 ? ZydisRegisterGetId(full) : -1;
+    return gpr_number(reg);
 }
 // Internal source ids 16..47 name qwords of the sixteen x64 XMM
 // registers. A wider alias invalidates both lanes on an unknown write.
@@ -127,7 +126,12 @@ struct AddressPath {
     unsigned depth=0;
     bool abi=false,store_barrier=false,spill=false;
     PointerChoice choice;
-    bool operator==(const AddressPath &) const = default;
+    bool same_loads(const AddressPath &other) const {
+        if (depth!=other.depth || abi!=other.abi || store_barrier!=other.store_barrier ||
+            spill!=other.spill || choice!=other.choice) return false;
+        for (unsigned i=0;i<after.size();++i) if (after[i]!=other.after[i]) return false;
+        return true;
+    }
     bool load(std::int64_t displacement) {
         if (depth==after.size()) return false;
         after[depth++]=delta;
@@ -173,7 +177,10 @@ class TraceQueue {
     union Slot { State state; Slot() {} };
     std::array<Slot,block_size> first;
     std::array<std::unique_ptr<Slot[]>,15> extra;
-    std::array<std::uint16_t,256> heads{};
+    std::array<std::uint16_t,512> heads{};
+    // A trace can start grouping offsets and later switch to exact
+    // comparison. All its earlier states must still be findable.
+    const bool hash_delta;
     Slot &slot(unsigned n) {
         if (n<block_size) return first[n];
         return extra[n/block_size-1][n%block_size];
@@ -182,26 +189,32 @@ public:
     static constexpr unsigned limit=16*block_size;
     unsigned size=0;
     bool exact=false,grouped=false;
+    explicit TraceQueue(bool precise):hash_delta(precise),exact(precise) {}
     const State &operator[](unsigned i) { return slot(i).state; }
     bool push(std::uint32_t ip,PointerSource source,std::uint32_t flags,const AddressPath &path) {
-        auto &head=heads[static_cast<std::uint8_t>(ip^(ip>>8))];
+        // Loops revisit one IP with many different pointer expressions.
+        // Mix cheap discriminators before comparing the full path.
+        auto key=ip^(ip>>10)^(static_cast<unsigned>(source.reg)*0x9e37u)^
+                 (static_cast<unsigned>(source.offset)>>3)^(path.depth<<4);
+        if (hash_delta) key^=(static_cast<unsigned>(path.delta)>>2)*0x45d9u;
+        auto &head=heads[key&(heads.size()-1)];
         for (auto n=head;n;) {
             const auto &s=slot(n-1).state;
+            n=s.link;
             if (s.ip==ip && s.source==source) {
-                if (s.path==path) {
+                if (s.path.delta==path.delta) {
+                    if (!s.path.same_loads(path)) continue;
                     flags&=~s.flags;
                     if (!flags) return true;
                 } else if (!exact && size>=64 && path.depth && !source.stack &&
-                           source.reg>=0 && !(flags&~s.flags) && s.path.delta!=path.delta) {
+                           source.reg>=0 && !(flags&~s.flags) && s.path.same_loads(path)) {
                     // A loop walking an unknown array visits the same load
                     // at successively displaced addresses. Share the search
                     // for a base, never the result of evaluating a slot.
-                    auto previous=s.path;
-                    previous.delta=path.delta;
-                    if (previous==path) {grouped=true; return true;}
+                    grouped=true;
+                    return true;
                 }
             }
-            n=s.link;
         }
         if (size==limit) return false;
         if (size && !(size%block_size))
@@ -1932,6 +1945,39 @@ static std::string choice_text(const Image &image,PointerChoice choice) {
     return expr ? *expr+" @+0x"+hex_rva(choice.test) : "";
 }
 
+const TransferDecode::Data *TransferDecode::read(std::uint32_t ip,std::span<const std::uint8_t> bytes,Data &scratch) {
+    // Straight-line proofs rarely revisit a node. Allocate only on a
+    // longer walk, in small stable pages. No eviction can invalidate an
+    // operand while a nested proof is still using it.
+    if (cold) {
+        --cold;
+    } else {
+        if (!index) index=std::make_unique<Index>();
+        auto &cache=*index;
+        const auto bucket=ip^(ip>>13);
+        // Adjacent addresses in distinct cold sections can hash to the
+        // same slot. Never replace an existing (and possibly live) record.
+        for (unsigned probe=0;probe<4;++probe) {
+            auto &tag=cache.tags[(bucket+probe)&(cache.tags.size()-1)];
+            if (!tag) {
+                if (cache.count==capacity) break;
+                const auto n=cache.count;
+                auto &page=cache.pages[n/block];
+                if (!page) page=std::make_unique_for_overwrite<Data[]>(block);
+                auto &rec=page[n%block];
+                if (!intel_decoder().read_data(bytes,rec.ins,rec.ops)) return nullptr;
+                rec.ip=ip;
+                tag=static_cast<std::uint16_t>(++cache.count);
+                return &rec;
+            }
+            const auto n=tag-1u;
+            const auto &hit=cache.pages[n/block][n%block];
+            if (hit.ip==ip) return &hit;
+        }
+    }
+    return intel_decoder().read_data(bytes,scratch.ins,scratch.ops) ? &scratch : nullptr;
+}
+
 TransferTargets TransferPaths::resolve(const Image &image,FilePointers &slots,std::uint32_t site,PointerSource input,
                                        std::string *origin,std::uint32_t entry,DispatchInput *dispatch,
                                        const ReturnedPointer *expression,bool group_offsets) const {
@@ -1971,21 +2017,30 @@ TransferTargets TransferPaths::resolve(const Image &image,FilePointers &slots,st
         }
         input={gpr(mem.base)};
     }
-    TraceQueue queue;
     // Only the whole-image pass can ignore purely symbolic offsets.
     // A user-visible path or a concrete evaluation needs exact offsets.
-    queue.exact=!group_offsets || origin || dispatch || expression || capture_record;
+    TraceQueue queue(!group_offsets || origin || dispatch || expression || capture_record);
     const auto &size=queue.size;
     auto enqueue=[&](std::uint32_t ip,PointerSource source,std::uint32_t flags,const AddressPath &path) {
         if (!queue.push(ip,source,flags,path)) out.complete=false;
     };
     enqueue(site,input,UINT32_MAX,initial);
     std::string alternate;
-    bool ambiguous=false;
+    bool ambiguous=false,plain_first=false,plain_second=false;
+    // A direct path and a path across a call can describe the same
+    // value. Spend a single display slot on it, retaining the ABI caveat.
+    const auto unqualified=[](std::string_view value) {
+        constexpr std::string_view tag=" (ABI)";
+        return value.ends_with(tag) ? value.substr(0,value.size()-tag.size()) : value;
+    };
     std::uint32_t constructor=0;
     std::int64_t member=0;
-    auto describe=[&](const AddressPath &path,std::string base,DispatchInput info={},bool object=false) {
-        if (!origin || ambiguous) return;
+    enum class Base { Address, Input, Result, Snapshot };
+    auto describe=[&](const AddressPath &path,std::string base,DispatchInput info={},Base kind=Base::Address) {
+        if (!origin) return;
+        const bool object=kind==Base::Input || kind==Base::Result;
+        const bool plain=kind==Base::Snapshot || (kind==Base::Input && path.empty());
+        if (ambiguous && !path.abi && (plain || (!plain_first && !plain_second))) return;
         info.nested=path.depth>=3 && !info.global && !info.relative;
         // A descriptor can contain a method directly, or point to an
         // operation table. Keep the two layouts distinct even at slot zero.
@@ -2003,11 +2058,27 @@ TransferTargets TransferPaths::resolve(const Image &image,FilePointers &slots,st
         if (dispatch && !origin->empty()) dispatch->spill|=path.spill;
         if (origin->empty()) {
             *origin=std::move(expression);
+            plain_first=plain;
             if (dispatch) *dispatch=info;
-        }
-        else if (*origin!=expression && alternate!=expression) {
-            if (alternate.empty()) alternate=std::move(expression);
-            else ambiguous=true;
+        } else if (unqualified(*origin)==unqualified(expression)) {
+            if (origin->size()<expression.size()) *origin=std::move(expression);
+        } else if (alternate.empty()) {
+            alternate=std::move(expression);
+            plain_second=plain;
+        } else if (unqualified(alternate)==unqualified(expression)) {
+            if (alternate.size()<expression.size()) alternate=std::move(expression);
+        } else {
+            // Prefer a traced load or offset to a bare register or an
+            // intermediate snapshot. Neither alternative becomes a proof.
+            ambiguous=true;
+            if (!plain && (plain_first || plain_second)) {
+                if (!plain_second) {
+                    *origin=std::move(alternate);
+                    plain_first=false;
+                }
+                alternate=std::move(expression);
+                plain_second=false;
+            }
         }
     };
     auto global=[&](const AddressPath &path,std::uint32_t slot) {
@@ -2154,7 +2225,7 @@ TransferTargets TransferPaths::resolve(const Image &image,FilePointers &slots,st
                     auto p=current;
                     p.abi=true;
                     const auto src=ZydisRegisterEncode(ZYDIS_REGCLASS_GPR64,static_cast<ZyanU8>(copy.reg));
-                    describe(p,"entry."+std::string(ZydisRegisterGetString(src)),{},true);
+                    describe(p,"entry."+std::string(ZydisRegisterGetString(src)),{},Base::Input);
                 }
                 continue;
             }
@@ -2174,15 +2245,14 @@ TransferTargets TransferPaths::resolve(const Image &image,FilePointers &slots,st
                     DispatchInput info;
                     if (expression.depth==2 && !expression.after[0] && !wanted.stack)
                         info={wanted.reg,expression.delta,expression.after[1]};
-                    describe(expression,"entry."+std::string(ZydisRegisterGetString(reg)),info,!wanted.stack);
+                    describe(expression,"entry."+std::string(ZydisRegisterGetString(reg)),info,
+                             wanted.stack ? Base::Address : Base::Input);
                 }
             }
         }
         bool found=false;
         auto step=[&](std::uint32_t ip,bool fallthrough) {
             const auto bytes=image.at(ip,true);
-            ZydisDecodedInstruction ins;
-            ZydisDecodedOperand ops[ZYDIS_MAX_OPERAND_COUNT];
             if (fallthrough && !frame_address && !wanted.stack && at-ip<=bytes.size()) {
                 auto src=wanted;
                 auto transparent=[&](std::span<const std::uint8_t> code) {
@@ -2197,10 +2267,11 @@ TransferTargets TransferPaths::resolve(const Image &image,FilePointers &slots,st
                 };
                 if (transparent(bytes.first(at-ip))) {
                     found=true;
-                    // Repeated visits through the same straight-line block
-                    // must leave room for later array elements. Stop at any
-                    // join, flag dependence, entry or unclassified operation.
-                    if (!unique && link) for (unsigned n=1;n<32;++n) {
+                    // After a fork, count straight-line runs as one step to
+                    // leave room for every arm. Hash collisions must never
+                    // decide which source gets visited first. Stop at joins,
+                    // flag dependencies, entries or unclassified operations.
+                    if (!unique) for (unsigned n=1;n<32;++n) {
                         const auto len=previous(ip);
                         if (!len || len>ip || root(ip)) break;
                         bool branch=false;
@@ -2213,9 +2284,12 @@ TransferTargets TransferPaths::resolve(const Image &image,FilePointers &slots,st
                     return;
                 }
             }
-            if (bytes.empty() || !intel_decoder().read_data(bytes,ins,ops)) {
-                out.complete=false; return;
-            }
+            TransferDecode::Data local;
+            const auto *data=decoded ? decoded->read(ip,bytes,local) :
+                intel_decoder().read_data(bytes,local.ins,local.ops) ? &local : nullptr;
+            if (!data) {out.complete=false;return;}
+            const auto &ins=data->ins;
+            const auto &ops=data->ops;
             const auto m=ins.mnemonic;
             const auto cat=ins.meta.category;
             if (fallthrough && (ip+ins.length!=at || cat==ZYDIS_CATEGORY_UNCOND_BR ||
@@ -2232,7 +2306,21 @@ TransferTargets TransferPaths::resolve(const Image &image,FilePointers &slots,st
                 const auto &f=*ins.cpu_flags;
                 const auto changed=f.modified|f.set_0|f.set_1|f.undefined;
                 if (changed) {
-                    flags &= written_flags(image,ip,ins,ops,changed,out);
+                    // Only the full write mask is invariant. Consumers
+                    // still intersect it with their own incoming states.
+                    if (data==&local) flags&=written_flags(image,ip,ins,ops,changed,out);
+                    else {
+                        auto &fact=data->written;
+                        if (!fact.ready) {
+                            TransferTargets dependencies;
+                            const auto possible=written_flags(image,ip,ins,ops,changed,dependencies);
+                            fact={possible,dependencies.first_page,dependencies.last_page,dependencies.complete,true};
+                        }
+                        flags&=fact.possible;
+                        out.first_page=std::min(out.first_page,fact.first_page);
+                        out.last_page=std::max(out.last_page,fact.last_page);
+                        out.complete&=fact.complete;
+                    }
                     if (!flags) return;
                     flags=forget(flags,changed);
                 }
@@ -2451,13 +2539,13 @@ TransferTargets TransferPaths::resolve(const Image &image,FilePointers &slots,st
                             info.getter=static_cast<std::uint32_t>(callee);
                             info.slot=path.after[1];
                         }
-                        describe(path,"result(+0x"+hex_rva(ip)+")",info,true);
+                        describe(path,"result(+0x"+hex_rva(ip)+")",info,Base::Result);
                     }
                     else if (!wanted.stack && nonvolatile_gpr(reg,image.sysv_abi()) && !image.go_code(ip)) {
                         next.abi=true;
                         enqueue(ip,wanted,flags,next);
                     } else if (!wanted.stack || next.load(wanted.offset)) {
-                        describe(next,std::string(ZydisRegisterGetString(reg))+"@+0x"+hex_rva(at));
+                        describe(next,std::string(ZydisRegisterGetString(reg))+"@+0x"+hex_rva(at),{},Base::Snapshot);
                     }
                 }
                 out.complete=false; return;
@@ -2730,18 +2818,6 @@ TransferTargets TransferPaths::resolve(const Image &image,FilePointers &slots,st
         if (queue.exact || !out.values.empty())
             return resolve(image,slots,site,original,origin,entry,dispatch,expression,false);
         out.complete=false;
-    }
-    // The same value can arrive both directly and across a call. Keep
-    // the ABI qualification once instead of inventing a second expression.
-    if (origin && !alternate.empty() && !ambiguous) {
-        constexpr std::string_view tag=" (ABI)";
-        auto plain=[&](std::string_view value) {
-            return value.ends_with(tag) ? value.substr(0,value.size()-tag.size()) : value;
-        };
-        if (plain(*origin)==plain(alternate)) {
-            if (origin->size()<alternate.size()) *origin=std::move(alternate);
-            alternate.clear();
-        }
     }
     if (dispatch && !alternate.empty()) *dispatch={};
     if (dispatch && constructor && !dispatch->global && !dispatch->instance && !dispatch->relative && dispatch->receiver<=0 &&

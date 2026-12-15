@@ -30,6 +30,7 @@ struct BodyFormat {
     bool overview=false,terse=false;
 };
 struct FlowListing;
+struct FunctionCode;
 struct DispatchMappings {
     // Most rows live in the image catalog. Once its cache is full,
     // a selection owns just the rows needed for that query.
@@ -75,11 +76,11 @@ class FlowSession {
 public:
     FlowSession(const Image &image, GpuMode mode);
     ~FlowSession();
-    NativeAnswer assembly(FlowRange range, unsigned limit, unsigned skip);
+    NativeAnswer assembly(FlowRange range, unsigned limit, unsigned skip,const FunctionCode *recent=nullptr);
     // The view remains valid until the next flow query in this session.
     const FlowListing *body_listing(FlowRange range,bool prepare);
     InstructionPosition position(FlowRange range,std::uint32_t address,std::uint32_t *interior_start=nullptr);
-    NativeAnswer calls(FlowRange range,unsigned limit,unsigned skip);
+    NativeAnswer calls(FlowRange range,unsigned limit,unsigned skip,const FunctionCode *recent=nullptr);
     NativeAnswer body(FlowRange range, NativeMode mode, unsigned limit, unsigned skip, BodyFormat format);
     struct CaseTarget {
         std::uint32_t ip;

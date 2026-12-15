@@ -4,7 +4,10 @@ Only this benchmark imports tiktoken. The product and the static query tests
 run offline without it. Sampling includes large functions and partial views.
 """
 import argparse
+from contextlib import contextmanager
+from functools import partial
 import json
+import math
 import mmap
 from pathlib import Path
 import random
@@ -50,17 +53,53 @@ def page(exe, path, ip, mode, limit=None, skip=0):
     return raw, json.loads(raw)
 
 
-def view(exe, path, ip, mode, encoding):
+@contextmanager
+def reader(exe, path, session):
+    if not session:
+        yield partial(page, exe, path)
+        return
+    with subprocess.Popen([exe, path, session], stdin=subprocess.PIPE, stdout=subprocess.PIPE) as proc:
+        scope = None
+
+        def read(ip, mode, limit=None, skip=0):
+            nonlocal scope
+            command = f"{mode} rva:{ip:x}"
+            if limit is not None:
+                command += f" {limit} {skip}"
+            proc.stdin.write((command + "\n").encode("ascii"))
+            proc.stdin.flush()
+            raw = proc.stdout.readline().decode("utf8").rstrip("\r\n")
+            if not raw:
+                raise RuntimeError(f"session ended while reading {command}")
+            answer = json.loads(raw)
+            if "error" in answer:
+                raise RuntimeError(f"{command} failed: {answer['error']}")
+            if answer.get("scope_ref") == "prev" and scope is not None:
+                answer["scope"] = scope
+            scope = answer.get("scope")
+            return raw, answer
+
+        try:
+            yield read
+        finally:
+            proc.stdin.close()
+        if proc.wait(timeout=30):
+            raise RuntimeError("query session failed")
+
+
+def view(read, ip, mode, encoding):
     start = perf_counter()
     skip = 0
     text, replies = [], []
     while True:
-        raw, result = page(exe, path, ip, mode, 4096, skip)
+        raw, result = read(ip, mode, 4096, skip)
         if mode == "explain":
             replies.append(raw)
         text.extend(f"+0x{r['rva']:x}  {r['text']}" for r in result["lines"])
         if not result["limited"]:
             break
+        if result["next_skip"] <= skip:
+            raise RuntimeError(f"non-advancing page for {mode} at {ip:x}")
         skip = result["next_skip"]
     elapsed = (perf_counter() - start) * 1000
     tokens = sum(len(encoding.encode_ordinary(reply)) for reply in replies)
@@ -72,6 +111,10 @@ def main():
     parser.add_argument("executable", type=Path)
     parser.add_argument("input", type=Path)
     parser.add_argument("--per-range", type=int, default=24)
+    group = parser.add_mutually_exclusive_group()
+    for flag in ("--session", "--session-compact"):
+        group.add_argument(flag, action="store_const", const=flag, dest="session",
+                           help=f"measure explain and follow-up calls together using {flag}")
     parser.add_argument("--output", type=Path)
     args = parser.parse_args()
     if args.per_range < 1:
@@ -80,19 +123,35 @@ def main():
     encoding = tiktoken.get_encoding("o200k_base")
     rows = []
     modes = ["function-asm", "decompile", "explain"]
-    for ip in functions(args.input, args.per_range):
-        row = {"rva": ip}
-        for mode in modes:
-            text, scope, elapsed, explored = view(args.executable.resolve(), args.input.resolve(), ip, mode, encoding)
-            row[mode] = len(encoding.encode_ordinary(text))
-            if mode == "explain":
-                first, _ = page(args.executable.resolve(), args.input.resolve(), ip, mode)
-                row["first_page_tokens"] = len(encoding.encode_ordinary(first))
-                row["explored_tokens"] = explored
-                row["representation"] = scope.split(";")[0]
-                row["partial"] = "partial:" in scope
-                row["latency_ms"] = round(elapsed, 2)
-        rows.append(row)
+    addresses = functions(args.input, args.per_range)
+    if args.session:
+        random.Random(7107).shuffle(addresses)
+    with reader(args.executable.resolve(), args.input.resolve(), args.session) as read:
+        for ip in addresses:
+            row = {"rva": ip}
+            if args.session:
+                # Query this address before any full view can prime a cache.
+                # Count the original JSON, including compact scope references.
+                start = perf_counter()
+                first, answer = read(ip, "explain")
+                middle = perf_counter()
+                calls, _ = read(ip, "calls")
+                end = perf_counter()
+                row.update(explain_ms=(middle-start)*1000, calls_ms=(end-middle)*1000,
+                           pair_ms=(end-start)*1000, first_limited=answer["limited"],
+                           calls_tokens=len(encoding.encode_ordinary(calls)))
+            for mode in modes:
+                text, scope, elapsed, explored = view(read, ip, mode, encoding)
+                row[mode] = len(encoding.encode_ordinary(text))
+                if mode == "explain":
+                    if not args.session:
+                        first, _ = read(ip, mode)
+                    row["first_page_tokens"] = len(encoding.encode_ordinary(first))
+                    row["explored_tokens"] = explored
+                    row["representation"] = scope.split(";")[0]
+                    row["partial"] = "partial:" in scope
+                    row["latency_ms"] = round(elapsed, 3)
+            rows.append(row)
     if not rows:
         raise ValueError("no eligible functions")
     complete = [row for row in rows if not row["partial"]]
@@ -102,8 +161,17 @@ def main():
                    explored_tokens=sum(r["explored_tokens"] for r in rows),
                    tokens=total, reduction_pct=round(100*(1-total["explain"]/total["function-asm"]),2) if complete else None,
                    selected_assembly=sum(r["representation"]=="assembly" for r in complete),
-                   longer_than_assembly=sum(r["explain"]>r["function-asm"] for r in complete),
-                   median_cli_ms=round(median(r["latency_ms"] for r in rows),2))
+                   longer_than_assembly=sum(r["explain"]>r["function-asm"] for r in complete))
+    if args.session:
+        summary.update(session=args.session, first_limited=sum(r["first_limited"] for r in rows),
+                       calls_tokens=sum(r["calls_tokens"] for r in rows))
+        for key in ("explain_ms", "calls_ms", "pair_ms"):
+            values = sorted(row[key] for row in rows)
+            summary[key] = dict(total=round(sum(values), 3), median=round(median(values), 3),
+                                p95=round(values[math.ceil(len(values)*.95)-1], 3),
+                                p99=round(values[math.ceil(len(values)*.99)-1], 3))
+    else:
+        summary["median_cli_ms"] = round(median(r["latency_ms"] for r in rows), 2)
     print(json.dumps(summary))
     if args.output:
         args.output.write_text(json.dumps(dict(summary=summary,functions=rows),indent=2)+"\n", encoding="utf-8")

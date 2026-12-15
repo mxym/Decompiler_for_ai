@@ -125,6 +125,15 @@ struct FunctionOp {
     // An intact integer input, used either as a memory base or as an
     // exact-width register read. A zero slot keeps the physical register.
     std::array<std::uint8_t,2> object_inputs{};
+
+    FlowInstruction as_flow(std::uint32_t ip,std::uint16_t subsystem) const {
+        const auto cat=ins.meta.category;
+        const auto flow=cat==ZYDIS_CATEGORY_CALL ? Flow::Call :
+            cat==ZYDIS_CATEGORY_COND_BR ? Flow::Conditional :
+            cat==ZYDIS_CATEGORY_UNCOND_BR ? (ins.raw.imm[0].is_relative ? Flow::Jump : Flow::IndirectJump) :
+            terminal_instruction(ins,subsystem) ? Flow::Stop : Flow::Next;
+        return {ip,direct.value_or(UINT32_MAX),ins.length,flow,false,no_return};
+    }
 };
 
 // An empty span with null data denotes a failed full decode. An instruction
@@ -216,7 +225,7 @@ std::optional<std::string> float_leaf(const Image &image, const FunctionCode &co
 // Rows refer to decoded instructions owned by this function's arena.
 enum class BodyRowKind : std::uint8_t {
     Text, Statement, CallSetup, ForwardCall, ReturnValue, FloatReturn, Assembly, ShortAssembly, Vector,
-    Update, PointerLoad, Copy, Stack, Condition, LoadedCondition, FlagCondition, Select, SwitchPage
+    Update, PointerLoad, Copy, Stack, MoveList, Condition, LoadedCondition, FlagCondition, Select, SwitchPage
 };
 enum class RegionForm : std::uint8_t { None, If, Latch, While, Taken, ElseIf, WhileTaken, BreakIf, BreakUnless, ContinueIf, LatchUnless };
 struct BodyRow {

@@ -9,7 +9,7 @@ namespace dfa::native {
 namespace {
 using U32=std::uint32_t;
 using Reg=ZydisRegister;
-Reg full(Reg r) { return ZydisRegisterGetLargestEnclosing(ZYDIS_MACHINE_MODE_LONG_64,r); }
+Reg full(Reg r) { return enclosing64(r); }
 unsigned mask(Reg r) {
     r=full(r);
     if (r>=ZYDIS_REGISTER_RAX && r<=ZYDIS_REGISTER_R15) return 1u<<(r-ZYDIS_REGISTER_RAX);

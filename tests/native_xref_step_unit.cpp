@@ -93,6 +93,7 @@ bool check_xref_offsets();
 bool check_xref_recovery();
 bool check_xref_cache_batch();
 bool check_xref_source_sets();
+bool check_transfer_cache();
 
 int main() {
     if (!check_visited_pages()) { std::fputs("visited page mismatch\n", stderr); return 1; }
@@ -101,6 +102,7 @@ int main() {
     if (!check_xref_recovery()) { std::fputs("xref recovery mismatch\n", stderr); return 1; }
     if (!check_xref_cache_batch()) { std::fputs("xref cache admission mismatch\n", stderr); return 1; }
     if (!check_xref_source_sets()) { std::fputs("xref source replay mismatch\n", stderr); return 1; }
+    if (!check_transfer_cache()) { std::fputs("local transfer cache mismatch\n", stderr); return 1; }
     ZydisDecoder decoder;
     ZydisDecoderInit(&decoder, ZYDIS_MACHINE_MODE_LONG_64, ZYDIS_STACK_WIDTH_64);
     std::array<std::uint8_t, 15> bytes{};

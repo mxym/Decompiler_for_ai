@@ -1,5 +1,6 @@
 """Function pointer and callback table proofs. PE fixtures are never executed."""
 import json
+from itertools import permutations
 import os
 from pathlib import Path
 import struct
@@ -7,7 +8,7 @@ import subprocess
 import sys
 import tempfile
 
-from test_native_query import image
+from test_native_query import image, program as pe_functions
 
 BASE = 0x140000000
 
@@ -29,6 +30,54 @@ def program(code, base=BASE):
 
 
 def run(exe, root):
+    # Equal-length copies of the same two-path callback selector used to
+    # change their origin order when two distinct RVAs shared a hash bucket.
+    def selector(width, gap):
+        left = bytes.fromhex("48 89 c8") + b"\x90" * width
+        right = bytes.fromhex("48 89 d0") + b"\x90" * (width + 1)
+        return (bytes.fromhex("45 85 c0 0f 84") + struct.pack("<i", len(left) + 5 + gap) +
+                left + b"\xe9" + struct.pack("<i", gap + len(right)) + b"\xcc" * gap + right + b"\xff\xe0")
+
+    code = selector(6, 487)
+    data, starts = pe_functions([code] * 8)
+    path = root / "relocated-callback.exe"
+    path.write_bytes(data)
+    queries = "".join(f"function-asm rva:{ip:x} 40\n" for ip in starts)
+    out = subprocess.check_output([exe, path, "--session", "--gpu=off"], input=queries.encode(), timeout=20)
+    answers = list(map(json.loads, out.splitlines()))
+    assert len(answers) == len(starts)
+    assert all("unresolved indirect jump" in item["scope"] for item in answers)
+    origins = {item["lines"][-1]["text"] for item in answers}
+    choices = {"jmp rax ; via entry.rcx or entry.rdx", "jmp rax ; via entry.rdx or entry.rcx"}
+    assert len(origins) == 1 and origins <= choices, origins
+
+    # Two distinct arms exceed the state budget if transparent runs
+    # consume a slot for every instruction. Preserve both sources.
+    path.write_bytes(pe_functions([selector(1216, 0)])[0])
+    out = subprocess.check_output([exe, path, "--session", "--gpu=off"],
+                                  input=b"function-asm entry 4096\n", timeout=20)
+    answer = json.loads(out)
+    assert "unresolved indirect jump" in answer["scope"]
+    assert answer["lines"][-1]["text"] in choices, answer["lines"][-1]
+
+    # A three-way selector has one bare incoming register, a field and an
+    # offset. Keep both informative expressions whichever arm arrives first.
+    variants = []
+    for a, b, c in permutations(map(bytes.fromhex, ("48 8d 41 30", "48 89 e8", "48 8b 42 18"))):
+        variants.append(bytes.fromhex("45 85 c0 74") + bytes([len(a)+2]) + a +
+                        b"\xeb" + bytes([7+len(b)+len(c)]) +
+                        bytes.fromhex("45 85 c9 74") + bytes([len(b)+2]) + b +
+                        b"\xeb" + bytes([len(c)]) + c + b"\xff\xe0")
+    data, starts = pe_functions(variants)
+    path.write_bytes(data)
+    queries = "".join(f"function-asm rva:{ip:x} 32\n" for ip in starts)
+    out = subprocess.check_output([exe, path, "--session", "--gpu=off"], input=queries.encode(), timeout=20)
+    assert len(out.splitlines()) == len(variants)
+    for answer in map(json.loads, out.splitlines()):
+        last = answer["lines"][-1]["text"]
+        assert "unresolved indirect jump" in answer["scope"]
+        assert "entry.rcx+0x30" in last and "[entry.rdx+0x18]" in last and last.endswith(", ..."), last
+
     def check(name, data, site, expected, *, call=False, via=None, partial=False, condition=None):
         path = root / f"{name}.exe"
         path.write_bytes(data)

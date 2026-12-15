@@ -45,6 +45,40 @@ def check(exe, root):
         a, b = run(exe, path, ["decompile 1010 40", "explain 1010 40"], note)
         return text(a), text(b)
 
+    # Keep the scratch write as well as the first argument. The setup
+    # and a following independent input share the load's evidence address.
+    prefix="48 8b 43 18 48 89 c1 "
+    full, brief=pe(prefix+"ba 07000000",note="")
+    call="call +0x1000 [rcx=rax=[rbx+24],edx=7]"
+    assert call in brief and "rcx=rax=" not in full, (full,brief)
+    at=brief.splitlines().index(call)
+    page, raw, expanded, again=run(exe,path,[f"explain 1010 1 {at}", "asm @1 4",
+                                            "decompile 1010 40","explain 1010 40"])
+    assert text(page)==call and [x["rva"] for x in raw["lines"]]==[0x1014,0x1018,0x101b,0x1020], raw
+    assert text(expanded)==full and text(again)==brief
+    for setup in (prefix+"48 89 c2",       # second input also reads RAX
+                  prefix+"48 8b 53 20",    # separate memory observation
+                  "8b 43 18 48 89 c1",     # EAX -> RAX changes width
+                  "48 8b 40 18 48 89 c1"): # address uses the old RAX
+        small=pe(setup,note="")[1]
+        assert "rcx=rax=" not in small,small
+
+    # Only contiguous, independent transfers of the same width form a
+    # list. It lists offsets in execution order, even for descending runs.
+    for setup, want in (("48 89 7b 10 48 89 73 18 4c 89 63 20", "[rbx+16..32]=rdi,rsi,r12"),
+                        ("8b 73 14 8b 7b 10 44 8b 63 0c", "esi,edi,r12d=[rbx+20..12]")):
+        full,brief=pe(setup, note="")
+        assert want in brief and ".." not in full,(full,brief)
+        at=brief.splitlines().index(want)
+        one,raw,again=run(exe,path,[f"explain 1010 1 {at}", "asm @1 2", "explain 1010 40"])
+        assert text(one)==want and raw["lines"][0]["rva"]==0x1014 and text(again)==brief
+    for setup in ("48 89 7b 10 48 89 73 18", "48 89 7b 10 48 89 73 20 4c 89 63 28",
+                  "48 89 7b 10 89 73 18 4c 89 63 20", "8b 5b 14 8b 7b 10 44 8b 63 0c",
+                  "8b 73 14 8b 73 10 44 8b 63 0c", "48 89 7b 10 48 89 71 18 4c 89 63 20",
+                  "48 89 7b 10 48 89 74 43 18 4c 89 63 20"):
+        small=pe(setup,note="")[1]
+        assert ".." not in small,small
+
     # A callee can overwrite the incoming flags after some ordinary data
     # operations. TEST defines CF even when the caller uses ADC afterwards.
     for prefix in ("41 f7 d1", "66 0f ef c0", "f2 0f 10 c1", "66 0f 6e c3 66 0f 70 c0 00"):

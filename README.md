@@ -68,6 +68,8 @@ python tests/test_native_xref_oversize.py build/dfa
 
 要测自己的 PE，可运行 `python tools/bench_native_xref.py build/dfa program.exe --rounds 5`，分别查看首次建索引和新进程复用索引的时间。`python tools/bench_native_context.py build/dfa program.exe` 使用 `o200k_base` 统计 `explain` 默认 12 行首屏以及已探索正文所有页的 JSON token，包含地址和覆盖说明。
 
+给 `bench_native_context.py` 加 `--session` 或 `--session-compact`，可在一个会话中按固定随机顺序逐个查询函数。每次先查 `explain` 首屏，再查 `calls` 首屏，分别统计两次查询及合计的耗时中位数、P95 和 P99。`first_limited` 记录首屏需翻页的函数数，便于区分内容变短和一页容纳更多内容。
+
 ## 覆盖范围
 
 没有项目文件也能直接查询。若程序内有可用的 DWARF，或 PE 同目录有匹配的 PDB，dfa 会尝试恢复函数签名、参数名和字段名。缺少字段名时仍可显示已经核实的对象基址、字节偏移和读写宽度。见[项目文件和类型来源](docs/CLI.md#项目文件)。

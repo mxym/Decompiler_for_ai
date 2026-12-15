@@ -81,6 +81,7 @@ struct Image {
     std::optional<std::uint32_t> import_slot(std::string_view qualified) const;
     struct RuntimePiece { std::uint32_t entry, entry_end, begin, end, handler = 0, handler_data = 0; unsigned handler_flags = 0; };
     std::optional<RuntimePiece> runtime_piece(std::uint32_t rva) const;
+    bool runtime_start(std::uint32_t rva,std::pair<std::uint32_t,std::uint32_t> &interior) const;
     struct StackAllocation { std::uint32_t begin, body, end, bytes; };
     std::optional<StackAllocation> fixed_stack_allocation(std::uint32_t call) const;
     struct FrameOp {

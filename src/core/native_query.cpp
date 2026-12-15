@@ -860,7 +860,16 @@ NativeAnswer query_image(const native::Image &image, const std::filesystem::path
         }
         if (mode==NativeMode::Calls || (mode==NativeMode::FunctionAssembly && selected->large_assembly())) {
             if (!flow) flow.emplace(image,gpu);
-            return mode==NativeMode::Calls ? flow->calls({start,end},limit,skip) : flow->assembly({start,end},limit,skip);
+            const native::FunctionCode *saved=nullptr;
+            if (recent && start==entry && end) for (const auto &fn:*recent) {
+                if (fn.code && fn.verified_owner==*selected && fn.entry==entry &&
+                    fn.code->bound==end && !fn.code->fragment) {
+                    saved=&*fn.code;
+                    break;
+                }
+            }
+            return mode==NativeMode::Calls ? flow->calls({start,end},limit,skip,saved)
+                                           : flow->assembly({start,end},limit,skip,saved);
         }
         if (body && (case_index || !from.empty())) {
             std::optional<std::uint32_t> at;

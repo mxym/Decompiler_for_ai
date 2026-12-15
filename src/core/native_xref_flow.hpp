@@ -5,11 +5,36 @@
 #include "native_xref_visited.hpp"
 #include <functional>
 #include <future>
+#include <memory>
 
 namespace dfa::native { struct CallCases; }
 namespace dfa::native::xref {
 struct ReturnedPointer;
 struct StoreDefinition;
+// Shared only by the transfer sites of one immutable local graph. Cache
+// instruction facts, never the caller's path, live flags or target decision.
+struct TransferDecode {
+    struct Written {
+        std::uint32_t possible,first_page,last_page;
+        bool complete,ready=false;
+    };
+    struct Data {
+        ZydisDecodedInstruction ins;
+        ZydisDecodedOperand ops[ZYDIS_MAX_OPERAND_COUNT];
+        std::uint32_t ip;
+        mutable Written written;
+    };
+    const Data *read(std::uint32_t ip,std::span<const std::uint8_t> bytes,Data &scratch);
+private:
+    static constexpr unsigned capacity=4096,block=32;
+    struct Index {
+        std::array<std::uint16_t,2*capacity> tags{};
+        std::array<std::unique_ptr<Data[]>,capacity/block> pages;
+        unsigned count=0;
+    };
+    unsigned cold=32;
+    std::unique_ptr<Index> index;
+};
 struct PointerSource {
     int reg=-1;
     bool stack=false, low=false;
@@ -65,6 +90,7 @@ struct TransferPaths {
     // Only the on-demand closure record query can assume Win64 preserved
     // registers and ask for an argument's stack base. Never set for xrefs.
     bool capture_record=false;
+    TransferDecode *decoded=nullptr;
     TransferTargets resolve(const Image &image,FilePointers &slots,std::uint32_t site,PointerSource input,
                             std::string *origin=nullptr,std::uint32_t entry=UINT32_MAX,DispatchInput *dispatch=nullptr,
                             const ReturnedPointer *expression=nullptr,bool group_offsets=true) const;

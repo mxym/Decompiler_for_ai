@@ -14,29 +14,59 @@ struct LocalPredecessors {
         std::uint8_t count=0,previous=0;
         mutable std::uint8_t root=0;
     };
-    std::uint32_t base=0;
-    std::vector<Incoming> incoming;
+    struct Run {
+        std::uint32_t base=0,length=0,offset=0;
+    };
+    mutable Run hot;
+    mutable std::vector<Run> runs;
+    mutable std::vector<Incoming> incoming;
+    mutable std::pair<std::uint32_t,std::uint32_t> interior{};
+    mutable unsigned probes=0;
 
-    // Many sites in one compact body walk the same joins. Materialize
-    // their incoming edges and lazy root checks once, rather than doing
-    // three binary searches per state. Sparse fragments keep the sorted
-    // path and do not allocate a table spanning the gaps.
-    void cache_edges(std::span<const FlowInstruction> ops) {
-        base=ops.front().ip;
-        const auto length=std::uint64_t(ops.back().ip)-base+1;
-        if (length>ops.size()*8 || length>4*1024*1024 || edges.size()>UINT32_MAX) return;
+    Incoming *record_at(std::uint32_t ip) const {
+        if (ip-hot.base>=hot.length) {
+            if (runs.empty()) return nullptr;
+            const auto it=std::upper_bound(runs.begin(),runs.end(),ip,
+                [](auto key,const Run &run) { return key<run.base; });
+            if (it==runs.begin() || ip-it[-1].base>=it[-1].length) return nullptr;
+            hot=it[-1];
+        }
+        return &incoming[hot.offset+(ip-hot.base)];
+    }
+
+    // A compiler can put a cold arm into a distant section. Keep direct
+    // lookups inside each piece, without allocating a table over the gap.
+    void cache_edges(std::span<const FlowInstruction> ops) const {
+        if (ops.empty() || edges.size()>UINT32_MAX) return;
+        const auto base=ops.front().ip;
+        auto length=std::uint64_t(ops.back().ip)-base+1;
+        const auto limit=std::min<std::size_t>(ops.size()*8,4*1024*1024);
+        if (length>limit) {
+            std::vector<Run> pieces;
+            length=0;
+            auto first=base;
+            for (std::size_t i=1;i<=ops.size();++i) {
+                if (i<ops.size() && ops[i].ip-ops[i-1].ip<=64) continue;
+                const auto size=std::uint64_t(ops[i-1].ip)-first+1;
+                if (size>limit-length || pieces.size()==256) return;
+                pieces.push_back({first,static_cast<std::uint32_t>(size),static_cast<std::uint32_t>(length)});
+                length+=size;
+                if (i<ops.size()) first=ops[i].ip;
+            }
+            runs=std::move(pieces);
+            hot=runs.front();
+        } else hot={base,static_cast<std::uint32_t>(length),0};
         incoming.resize(static_cast<std::size_t>(length));
         for (std::size_t i=1;i<ops.size();++i) {
             const auto &prev=ops[i-1];
             if (!prev.stops() && ops[i].ip-prev.ip>=prev.length)
-                incoming[prev.ip-base+prev.length].previous=prev.length;
+                if (auto *rec=record_at(prev.ip+prev.length)) rec->previous=prev.length;
         }
         for (std::size_t i=0;i<edges.size();++i) {
-            const auto offset=static_cast<std::uint32_t>(edges[i]>>32)-base;
-            if (offset>=incoming.size()) continue;
-            auto &record=incoming[offset];
-            if (!record.count) record.first=static_cast<std::uint32_t>(i);
-            if (record.count<=64) ++record.count;
+            auto *rec=record_at(static_cast<std::uint32_t>(edges[i]>>32));
+            if (!rec) continue;
+            if (!rec->count) rec->first=static_cast<std::uint32_t>(i);
+            if (rec->count<=64) ++rec->count;
         }
     }
     LocalPredecessors(std::uint32_t entry,std::span<const FlowInstruction> ops,
@@ -86,11 +116,10 @@ struct LocalPredecessors {
             if (!intel_decoder().read_data(image.at(op.ip,true),ins,v) || ins.length!=op.length) return;
             for (unsigned j=0;j<ins.operand_count;++j) {
                 if (v[j].type!=ZYDIS_OPERAND_TYPE_REGISTER || !(v[j].actions&ZYDIS_OPERAND_ACTION_MASK_WRITE)) continue;
-                const auto r=ZydisRegisterGetLargestEnclosing(ZYDIS_MACHINE_MODE_LONG_64,v[j].reg.value);
-                if (ZydisRegisterGetClass(r)!=ZYDIS_REGCLASS_GPR64) continue;
-                const auto dst=ZydisRegisterGetId(r);
+                const auto dst=gpr_number(v[j].reg.value);
+                if (dst<0) continue;
                 clean&=~(1u<<dst);
-                if (!win64_nonvolatile_gpr(r)) continue;
+                if (!win64_nonvolatile_gpr(static_cast<ZydisRegister>(ZYDIS_REGISTER_RAX+dst))) continue;
                 if (prologue && !j && ins.mnemonic==ZYDIS_MNEMONIC_MOV && v[0].size==64 &&
                     v[1].type==ZYDIS_OPERAND_TYPE_REGISTER && ZydisRegisterGetClass(v[1].reg.value)==ZYDIS_REGCLASS_GPR64) {
                     const auto src=ZydisRegisterGetId(v[1].reg.value);
@@ -116,28 +145,29 @@ struct LocalPredecessors {
     xref::TransferPaths paths(const Image &image,std::span<const FlowInstruction> ops) const {
         return {
             [this,ops](std::uint32_t ip)->unsigned {
-                if (ip-base<incoming.size()) return incoming[ip-base].previous;
+                // A single site can traverse a large loop. Pay for the
+                // dense predecessor map only when the walk lasts, and
+                // never expand a large listing just for a single probe.
+                if (incoming.empty() && ops.size()>=32 && ops.size()<=4096 && ++probes==64)
+                    cache_edges(ops);
+                if (const auto *rec=record_at(ip)) return rec->previous;
                 const auto it=std::lower_bound(ops.begin(),ops.end(),ip,[](const auto &op,auto key){return op.ip<key;});
                 if (it==ops.begin() || it[-1].stops() || ip-it[-1].ip!=it[-1].length) return 0;
                 return it[-1].length;
             },
             [this,&image](std::uint32_t ip) {
-                const auto *memo=ip-base<incoming.size() ? &incoming[ip-base] : nullptr;
+                const auto *memo=record_at(ip);
                 if (memo && memo->root) return memo->root==1;
                 bool root=std::binary_search(entries.begin(),entries.end(),ip) || ip==image.pe.entry_rva;
-                if (!root) {
-                    const auto piece=image.function_range(ip);
-                    root=piece && piece->first==ip;
-                }
+                if (!root) root=image.runtime_start(ip,interior);
                 if (memo) memo->root=root ? 1 : 2;
                 return root;
             },
             [this](std::uint32_t ip,const auto &visit) {
-                if (ip-base<incoming.size()) {
-                    const auto &record=incoming[ip-base];
-                    for (unsigned i=0;i<record.count && i<64;++i)
-                        visit(static_cast<std::uint32_t>(edges[record.first+i]));
-                    return record.count<=64;
+                if (const auto *rec=record_at(ip)) {
+                    for (unsigned i=0;i<rec->count && i<64;++i)
+                        visit(static_cast<std::uint32_t>(edges[rec->first+i]));
+                    return rec->count<=64;
                 }
                 auto it=std::lower_bound(edges.begin(),edges.end(),std::uint64_t(ip)<<32);
                 for (unsigned n=0;it!=edges.end() && (*it>>32)==ip;++it) {
@@ -173,7 +203,10 @@ TransferNotes callback_notes(const Image &image,std::uint32_t entry,const FlowLi
     };
     if (code.ops.size()<=16384) {
         const LocalPredecessors index(entry,code.ops,code.switches,code.jumps,code.call_entries);
-        collect(index.paths(image,code.ops));
+        auto paths=index.paths(image,code.ops);
+        xref::TransferDecode decoded;
+        paths.decoded=&decoded;
+        collect(paths);
     } else {
         auto boundary=[&](std::uint32_t ip) {
             if (std::binary_search(code.labels.begin(),code.labels.end(),ip) || ip==image.pe.entry_rva) return true;
@@ -198,8 +231,8 @@ bool consumes_record(const Image &image,std::uint32_t ip,ZydisRegister input,uns
     const auto region=image.function_range(ip);
     if (!region || region->first!=ip) return false;
     auto bit=[](ZydisRegister reg)->unsigned {
-        const auto full=ZydisRegisterGetLargestEnclosing(ZYDIS_MACHINE_MODE_LONG_64,reg);
-        return full>=ZYDIS_REGISTER_RAX && full<=ZYDIS_REGISTER_R15 ? 1u<<(full-ZYDIS_REGISTER_RAX) : 0;
+        const auto id=gpr_number(reg);
+        return id>=0 ? 1u<<id : 0;
     };
     unsigned aliases=bit(input),reads=0;
     for (unsigned step=0;step<80 && aliases && ip<region->second;++step) {
@@ -332,6 +365,8 @@ bool function_transfer_notes(const Image &image,FunctionRegions &regions,std::sp
     const std::span<const std::uint32_t> extra=call_entries ? std::span(*call_entries) : std::span<std::uint32_t>{};
     LocalPredecessors index(regions.initial.first,ops,switches,jumps,extra);
     auto paths=index.paths(image,ops);
+    xref::TransferDecode decoded;
+    paths.decoded=&decoded;
     // Amortize a single register-write pass across many transfers.
     if (ops.size()>192 && std::count_if(ops.begin(),ops.end(),candidate)>=8) {
         index.cache_edges(ops);
@@ -524,8 +559,10 @@ bool function_transfer_notes(const Image &image,FunctionRegions &regions,std::sp
         if (entries.size()==old) return complete;
         if (pass==3) return false;
         paths.saved_inputs={};
+        // A new root can invalidate a prior constant-operand proof.
+        decoded={};
         for (auto ip:entries)
-            if (ip-index.base<index.incoming.size()) index.incoming[ip-index.base].root=1;
+            if (auto *rec=index.record_at(ip)) rec->root=1;
         index.entries.insert(index.entries.end(),entries.begin(),entries.end());
         std::sort(index.entries.begin(),index.entries.end());
         index.entries.erase(std::unique(index.entries.begin(),index.entries.end()),index.entries.end());

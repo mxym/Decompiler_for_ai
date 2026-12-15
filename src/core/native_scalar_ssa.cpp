@@ -23,10 +23,9 @@ constexpr unsigned none=UINT32_MAX;
 constexpr unsigned reg_count=16, locations=64, max_blocks=63;
 constexpr Mask mask(unsigned width) { return UINT64_MAX>>(64-width); }
 unsigned reg_id(Reg r) {
-    const auto full=ZydisRegisterGetLargestEnclosing(ZYDIS_MACHINE_MODE_LONG_64,r);
-    if (full<ZYDIS_REGISTER_RAX || full>ZYDIS_REGISTER_R15 ||
-        (r>=ZYDIS_REGISTER_AH && r<=ZYDIS_REGISTER_BH)) return none;
-    return full-ZYDIS_REGISTER_RAX;
+    if (r>=ZYDIS_REGISTER_AH && r<=ZYDIS_REGISTER_BH) return none;
+    const auto id=gpr_number(r);
+    return id<0 ? none : static_cast<unsigned>(id);
 }
 constexpr unsigned win_args[]={1,2,8,9},sysv_args[]={7,6,2,1,8,9};
 

@@ -15,7 +15,7 @@ struct Instruction {
 bool reg(const ZydisDecodedOperand &op, unsigned width = 0) {
     return op.type == ZYDIS_OPERAND_TYPE_REGISTER && (!width || op.size == width);
 }
-ZydisRegister parent(ZydisRegister r) { return ZydisRegisterGetLargestEnclosing(ZYDIS_MACHINE_MODE_LONG_64,r); }
+ZydisRegister parent(ZydisRegister r) { return enclosing64(r); }
 bool high_byte(ZydisRegister r) { return r >= ZYDIS_REGISTER_AH && r <= ZYDIS_REGISTER_BH; }
 std::uint64_t low(unsigned width) { return width >= 64 ? UINT64_MAX : (UINT64_C(1) << width)-1; }
 bool upper_guard(ZydisMnemonic m) { return m==ZYDIS_MNEMONIC_JNBE || m==ZYDIS_MNEMONIC_JNB; }

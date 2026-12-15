@@ -66,8 +66,7 @@ struct State {
     }
 };
 int number(ZydisRegister r) {
-    const auto parent=ZydisRegisterGetLargestEnclosing(ZYDIS_MACHINE_MODE_LONG_64,r);
-    return parent>=ZYDIS_REGISTER_RAX && parent<=ZYDIS_REGISTER_R15 ? ZydisRegisterGetId(parent) : -1;
+    return gpr_number(r);
 }
 int number(const ZydisDecodedOperand &v) {
     return v.type==ZYDIS_OPERAND_TYPE_REGISTER ? number(v.reg.value) : -1;

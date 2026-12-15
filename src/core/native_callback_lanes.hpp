@@ -4,11 +4,11 @@
 namespace dfa::native::xref {
 // GPRs take one slot, XMM registers take two. 48 denotes an unsupported register.
 inline unsigned callback_register(ZydisRegister reg) {
+    if (const auto n=gpr_number(reg);n>=0) return static_cast<unsigned>(n);
     const auto full=ZydisRegisterGetLargestEnclosing(ZYDIS_MACHINE_MODE_LONG_64,reg);
     const auto id=static_cast<unsigned>(ZydisRegisterGetId(full));
     if (id>=16) return 48;
     switch (ZydisRegisterGetClass(full)) {
-    case ZYDIS_REGCLASS_GPR64: return id;
     case ZYDIS_REGCLASS_XMM: case ZYDIS_REGCLASS_YMM: case ZYDIS_REGCLASS_ZMM: return 16+2*id;
     default: return 48;
     }

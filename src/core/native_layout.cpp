@@ -15,8 +15,8 @@ using View=std::string_view;
 constexpr U32 Missing=UINT32_MAX;
 
 unsigned slot(Reg r) {
-    const auto full=ZydisRegisterGetLargestEnclosing(ZYDIS_MACHINE_MODE_LONG_64,r);
-    return full>=ZYDIS_REGISTER_RAX && full<=ZYDIS_REGISTER_R15 ? unsigned(full-ZYDIS_REGISTER_RAX) : 16;
+    const auto id=gpr_number(r);
+    return id>=0 ? unsigned(id) : 16;
 }
 
 // A numeric scalar operation is evidence about the memory operand,

@@ -46,6 +46,61 @@ def image():
     return data
 
 
+def check_display_pages(exe, tmp, large):
+    # A large extent with a small reachable body. Explain, calls and
+    # raw instruction pages must agree in either session order.
+    views=bytearray(large)
+    struct.pack_into("<II",views,0x98+136,0x2f00,12)
+    struct.pack_into("<III",views,0x2100,0x1000,0x2200,0)
+    code=bytes.fromhex("48 8d 05 f9 13 00 00 ff d0 e8 f2 13 00 00 e8 ed 13 00 00 c3")
+    views[0x200:0x200+len(code)]=code
+    views[0x1600]=0xc3
+    path=Path(tmp)/"call-pages.exe"
+    path.write_bytes(views)
+    def listing(commands):
+        raw=subprocess.check_output([exe,path,"--session","--gpu=off"],
+                                    input=("\n".join(commands)+"\n").encode(),timeout=30)
+        return list(map(json.loads,raw.splitlines()))
+    pages=["calls entry 1","calls entry 1 1","function-asm entry 3","function-asm entry 3 3"]
+    first=listing(pages)
+    warm=listing(["explain entry 3",*pages,"decompile entry 8",*pages])
+    assert first==warm[1:5]==warm[6:],(first,warm)
+    assert first[0]["lines"][0]["rva"]==0x1007 and "0x2400" in first[0]["lines"][0]["text"]
+    assert "x2" in first[1]["lines"][0]["text"]
+    assert [v["rva"] for r in first[2:] for v in r["lines"]]==[0x1000,0x1007,0x1009,0x100e,0x1013]
+
+    # Separated hot/cold pieces in either address order. Every indirect
+    # call has its own target. The cold branch rejoins the hot epilogue.
+    for hot,cold in ((0x1000,0x2700),(0x1800,0x1000)):
+        data=bytearray(large)
+        head=bytes.fromhex("85 c9 0f 85")+struct.pack("<i",cold-hot-8)
+        head+=b"\xe8"+struct.pack("<i",0x2a00-hot-13)+b"\xc3"
+        tail=bytearray(b"\x90"*192)
+        sites=[]
+        for i in range(10):
+            sites.append(cold+len(tail)+7)
+            tail+=bytes.fromhex("48 8d 05")+struct.pack("<i",0x2b00+i-sites[-1])+b"\xff\xd0"
+        tail+=b"\xe9"+struct.pack("<i",hot+8-cold-len(tail)-5)
+        for at,block in ((hot,head),(cold,tail),(0x2a00,b"\xc3"),(0x2b00,b"\xc3"*10)):
+            data[at-0xe00:at-0xe00+len(block)]=block
+        struct.pack_into("<I",data,0x98+16,hot)
+        struct.pack_into("<II",data,0x98+136,0x2f00,24)
+        primary=(hot,hot+0x1100,0x2f40)
+        for i,row in enumerate(sorted((primary,(cold,cold+len(tail),0x2f48)))):
+            struct.pack_into("<III",data,0x2100+12*i,*row)
+        struct.pack_into("<I",data,0x2140,1)
+        struct.pack_into("<IIII",data,0x2148,0x21,*primary)
+        path=Path(tmp)/f"split-{hot:x}.exe"
+        path.write_bytes(data)
+        cmds=["explain entry 512",f"calls rva:{cold:x} 32","function-asm entry 512"]
+        body,calls,raw=listing(cmds)
+        assert [calls,raw,body]==listing([*cmds[1:],cmds[0]])
+        assert len(raw["lines"])==4+192+2*len(sites)+1
+        targets={line["rva"]:line["text"] for line in calls["lines"]}
+        assert set(targets)=={hot+8,*sites},targets
+        assert all(f"0x{0x2b00+i:x}" in targets[ip] for i,ip in enumerate(sites)),targets
+
+
 def program(bodies):
     """An x64 PE with exact runtime-function extents and independently known entry RVAs."""
     offsets, text, table = [], bytearray(), bytearray()
@@ -404,6 +459,8 @@ def main():
         assert len(answers) == len(pages)
         for (addr, skip), answer in zip(pages, answers):
             assert answer == query(f"--function-asm={addr}", "--native-limit=3", f"--native-skip={skip}")
+        check_display_pages(exe, tmp, large)
+
         # Exercise independent index blocks and resume exactly at a block boundary.
         many = bytearray(image()) + bytearray(0x1400)
         struct.pack_into("<H", many, 0x86, 1)

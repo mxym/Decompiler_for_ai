@@ -6,7 +6,7 @@
 namespace dfa::native {
 namespace {
 using Reg=ZydisRegister;
-Reg full(Reg r) { return ZydisRegisterGetLargestEnclosing(ZYDIS_MACHINE_MODE_LONG_64,r); }
+Reg full(Reg r) { return enclosing64(r); }
 
 bool ordinary(const ZydisDecodedInstruction &ins) {
     switch (ins.meta.category) {

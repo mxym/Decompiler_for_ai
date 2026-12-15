@@ -38,6 +38,19 @@ def check(exe, root):
         compact, full, raw = run(exe, path, ["explain 1000 40", "decompile 1000 40", "function-asm 1000 40"], note)
         return text(compact), text(full), text(raw)
 
+    # A frame shorthand retains both original boundaries. ADC reads
+    # the borrow from SUB, so it must not acquire an ENTER spelling.
+    prologue="55 48 89 e5 48 83 ec 40 "
+    epilogue=" 48 83 c4 40 5d c3"
+    frame=prologue+"31 c0 48 89 4d 10 8b 45 10 01 d0"+epilogue
+    compact,full,raw=pe(frame)
+    assert compact.startswith("enter 64\n") and "push(rbp)" in full and "push rbp" in raw,(compact,full,raw)
+    page,asm,nxt=run(exe,path,["explain 1000 1","asm @1 3","explain 1000 1 1"])
+    assert text(page)=="enter 64" and [r["rva"] for r in asm["lines"]]==[0x1000,0x1001,0x1004]
+    assert nxt["lines"][0]["rva"]==0x1008,nxt
+    assert "enter " not in pe(prologue+"11 d0 48 89 4d 10"+epilogue)[0]
+    assert "enter " not in pe(frame,"1001 ; frame base\n")[0]
+
     begin = "53 48 83 ec 20 "
     end = "48 83 c4 20 5b "
     # Both exits perform useful calculations *after* the last pop.

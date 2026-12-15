@@ -16,7 +16,7 @@ constexpr Reg sysv[]={ZYDIS_REGISTER_RDI,ZYDIS_REGISTER_RSI,ZYDIS_REGISTER_RDX,
 std::span<const Reg> slots(const Image &image) {
     return image.sysv_abi() ? std::span<const Reg>(sysv) : std::span<const Reg>(win);
 }
-Reg full(Reg r) {return ZydisRegisterGetLargestEnclosing(ZYDIS_MACHINE_MODE_LONG_64,r);}
+Reg full(Reg r) {return enclosing64(r);}
 unsigned bit(Reg r) {
     r=full(r);
     return r>=ZYDIS_REGISTER_RAX && r<=ZYDIS_REGISTER_R15 ? 1u<<(r-ZYDIS_REGISTER_RAX) : 0;
@@ -1219,10 +1219,35 @@ void fold_call_sites(const Image &image,FunctionCode &code,FunctionBody &body,U3
     if (!untyped || debug_targets) forward_calls(image,code,body,entry,known,debug_targets);
 }
 
+const FunctionOp *call_input_copy(const FunctionCode &code,const FunctionOp &producer,const BodyRow &call) {
+    if (call.entry_inputs || call.preview_input || !call.op->direct || call.op->linked() ||
+        call.region!=RegionForm::None || call.compact_exit() ||
+        !call.count || call.count>7 || call.op->ins.mnemonic!=ZYDIS_MNEMONIC_CALL) return nullptr;
+    auto it=code.ops.find(call.rva);
+    if (it==code.ops.end() || !register_copy(it->second)) return nullptr;
+    const auto &copy=it->second;
+    const auto tmp=copy.ops[1].reg.value;
+    if (producer.ops[0].type!=ZYDIS_OPERAND_TYPE_REGISTER || producer.ops[0].reg.value!=tmp) return nullptr;
+    const auto modified=bit(tmp),read=inputs(producer.ops[1]);
+    const bool load=producer.ins.mnemonic!=ZYDIS_MNEMONIC_LEA &&
+                    producer.ops[1].type==ZYDIS_OPERAND_TYPE_MEMORY;
+    for (unsigned i=1;i<call.count;++i) {
+        if (++it==code.ops.end() || it->second.ins.operand_count_visible!=2) return nullptr;
+        const auto &op=it->second;
+        const auto &src=op.ops[1],&dst=op.ops[0];
+        if (dst.type!=ZYDIS_OPERAND_TYPE_REGISTER || (inputs(dst)&(modified|read)) ||
+            (inputs(src)&modified) || (load && op.ins.mnemonic!=ZYDIS_MNEMONIC_LEA &&
+            src.type==ZYDIS_OPERAND_TYPE_MEMORY)) return nullptr;
+    }
+    if (++it==code.ops.end() || &it->second!=call.op || code.known_calls.contains(it->first)) return nullptr;
+    return &copy;
+}
+
 std::string render_call_site(const Image &image,const FunctionCode &code,const BodyRow &row,
                              bool compact,RenderStatement statement,RenderUpdate update,bool expression) {
     const auto leading=row.kind==BodyRowKind::CallSetup ? row.entry_inputs>>update_shift : 0u;
-    const auto extra=leading ? leading-1 : 0;
+    const bool chain=row.kind==BodyRowKind::CallSetup && row.compact_count==2;
+    const auto extra=leading ? leading-1 : unsigned(chain);
     auto begin=std::next(code.ops.find(row.rva),extra);
     const auto setup_count=row.kind==BodyRowKind::CallSetup ? row.count-extra : 0u;
     const auto ip=std::next(begin,setup_count)->first;
@@ -1236,7 +1261,11 @@ std::string render_call_site(const Image &image,const FunctionCode &code,const B
         const bool stack=op.ops[0].type==ZYDIS_OPERAND_TYPE_MEMORY;
         const bool brief=compact && !omit && !stack;
         std::string input;
-        if (const auto origin=(row.entry_inputs>>(3*(i+extra)))&Copies::slot) {
+        if (!i && chain) {
+            input=ZydisRegisterGetString(op.ops[0].reg.value);
+            input+="=";
+            input+=statement(image,row.rva,std::prev(begin)->second,true,false);
+        } else if (const auto origin=(row.entry_inputs>>(3*(i+extra)))&Copies::slot) {
             // Keep the proven input, then perform the same argument
             // reordering and destination liveness check as other copies.
             input=std::string(ZydisRegisterGetString(op.ops[0].reg.value))+(brief ? "=" : " = ");

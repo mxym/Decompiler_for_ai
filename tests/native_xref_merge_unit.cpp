@@ -4,6 +4,7 @@
 #include "native_image.hpp"
 #include "native_xref_step.hpp"
 #include "native_xref_sources.hpp"
+#include "native_xref_flow.hpp"
 #include "dfa/mapped_file.hpp"
 #include <algorithm>
 #include <array>
@@ -12,6 +13,69 @@
 #include <fstream>
 #include <future>
 #include <random>
+
+bool check_transfer_cache() {
+    using namespace dfa::native;
+    using Decode=xref::TransferDecode;
+    for (unsigned n=0;n<=ZYDIS_REGISTER_MAX_VALUE;++n) {
+        const auto reg=static_cast<ZydisRegister>(n);
+        const auto full=ZydisRegisterGetLargestEnclosing(ZYDIS_MACHINE_MODE_LONG_64,reg);
+        const int number=ZydisRegisterGetClass(full)==ZYDIS_REGCLASS_GPR64 ? ZydisRegisterGetId(full) : -1;
+        if (enclosing64(reg)!=full || gpr_number(reg)!=number) return false;
+    }
+    Decode cache;
+    Decode::Data scratch;
+    // Alternate colliding tags, exhaust the storage, then revisit an
+    // old entry. Preserve implicit operands as well as immediates.
+    const std::array<std::uint8_t,1> push{0x53};
+    const std::array<std::uint8_t,1> incomplete{0x0f};
+    const Decode::Data *held=nullptr;
+    for (unsigned i=0;i<9216;++i) {
+        const auto at=(i%2 ? 0x4000 : 0)+(i/2);
+        const std::array<std::uint8_t,5> mov{0xb8,static_cast<std::uint8_t>(i),
+                                            static_cast<std::uint8_t>(i>>8),0,0};
+        for (unsigned pass=0;pass<2;++pass) {
+            const auto *v=cache.read(at,mov,scratch);
+            if (!v || v->ins.mnemonic!=ZYDIS_MNEMONIC_MOV || v->ops[1].imm.value.u!=i) return false;
+        }
+        if (i==128) {
+            held=cache.read(0x8000,push,scratch);
+            if (!held || held==&scratch || held->ins.operand_count<=held->ins.operand_count_visible) return false;
+        }
+        if (!(i%32) && cache.read(0x16000+i,incomplete,scratch)) return false;
+    }
+    if (!held || held->ins.mnemonic!=ZYDIS_MNEMONIC_PUSH || held->ops[0].reg.value!=ZYDIS_REGISTER_RBX)
+        return false;
+
+    // Compare every cached entry decision with a full lookup. Include
+    // disordered rows, gaps, repeated starts and a chained unwind record.
+    std::vector<std::uint8_t> bytes(0x4000);
+    Image image(bytes);
+    image.pe.image_size=0x4000;
+    image.pe.sections.push_back({".text",0x1000,0x3000,0x1000,0x3000,0x60000020});
+    image.pe.exception={true,0x3000,12*24};
+    auto put=[&](unsigned addr,std::uint32_t x){std::memcpy(bytes.data()+addr,&x,4);};
+    std::mt19937 rng(329);
+    for (unsigned sample=0;sample<24;++sample) {
+        for (unsigned j=0;j<24;++j) {
+            const auto row=0x3000+12*j;
+            const auto start=0x1000+32*(sample && j>2 ? rng()%24 : j);
+            put(row,start);
+            put(row+4,start+(j==0 ? 32 : 24));
+            put(row+8,j==1 ? 0x3300 : 0x3320);
+        }
+        put(0x3300,1+4*8);
+        std::memcpy(bytes.data()+0x3304,bytes.data()+0x3000,12);
+        put(0x3320,1);
+        std::pair<std::uint32_t,std::uint32_t> interval{};
+        for (unsigned i=0;i<3*0x300;++i) {
+            const auto ip=0x1000+(i<0x300 ? i : i<0x600 ? 0x5ff-i : rng()%0x300);
+            const auto piece=image.runtime_piece(ip);
+            if (image.runtime_start(ip,interval)!=bool(piece && piece->begin==ip)) return false;
+        }
+    }
+    return true;
+}
 
 bool check_xref_source_sets() {
     using namespace dfa::native::xref;

@@ -1270,21 +1270,27 @@ struct Planner {
         unsigned next=none,exit=none,prev=none;
         Score cost{};
         std::array<Decision,levels> choice{};
+        unsigned through=0;
     };
     const Graph &g;
+    const unsigned jump_price;
     std::vector<unsigned> head;
     std::vector<State> table;
     bool valid=true;
 
-    explicit Planner(const Graph &graph):g(graph),head(g.blocks.size(),none) {
+    explicit Planner(const Graph &graph,unsigned price=160):g(graph),jump_price(price),head(g.blocks.size(),none) {
         table.reserve(4*g.blocks.size());
     }
-    const State *get(unsigned v,unsigned next,unsigned exit) const {
+    unsigned lookup(unsigned v,unsigned next,unsigned exit) const {
         for (auto i=head[v];i!=none;i=table[i].prev) {
             const auto &s=table[i];
-            if (s.next==next && s.exit==exit) return &s;
+            if (s.next==next && s.exit==exit) return i;
         }
-        return nullptr;
+        return none;
+    }
+    const State *get(unsigned v,unsigned next,unsigned exit,unsigned depth) const {
+        const auto i=lookup(v,next,exit);
+        return i!=none && depth<=table[i].through ? &table[i] : nullptr;
     }
     // A line gets more expensive below three levels. Long sequences
     // should still be able to use a short guard and stay at the margin.
@@ -1292,43 +1298,55 @@ struct Planner {
         constexpr unsigned weight[levels]{8,10,12,14,17,22,29,38};
         return weight[depth];
     }
-    const State *build(unsigned v,unsigned next,unsigned exit,unsigned nest=0) {
+    // A continuation stays at its parent's level. A loop body or
+    // conditional arm adds at most one. Score only reachable depths,
+    // extending a memoized interval if a second path needs more of it.
+    const State *build(unsigned v,unsigned next,unsigned exit,unsigned nest=0,unsigned through=0) {
         if (!valid || nest>160) {
             valid=false;
             return nullptr;
         }
-        if (auto s=get(v,next,exit)) return s;
-        // The cap also keeps references into the reserved table stable.
-        if (table.size()>=4*g.blocks.size()) {
-            valid=false;
-            return nullptr;
+        auto index=lookup(v,next,exit);
+        unsigned begin=0;
+        if (index!=none) {
+            if (table[index].through>=through) return &table[index];
+            begin=table[index].through+1;
+        } else {
+            // The cap also keeps references into the reserved table stable.
+            if (table.size()>=4*g.blocks.size()) {
+                valid=false;
+                return nullptr;
+            }
+            index=static_cast<unsigned>(table.size());
+            auto &created=table.emplace_back();
+            created.next=next;
+            created.exit=exit;
+            created.prev=head[v];
+            head[v]=index;
+            created.cost[levels]=inf;
         }
         const auto &b=g.blocks[v];
-        auto &s=table.emplace_back();
-        s.next=next;
-        s.exit=exit;
-        s.prev=head[v];
-        head[v]=static_cast<unsigned>(table.size()-1);
-        s.cost[levels]=inf;
+        auto &s=table[index];
+        s.through=through;
         if (b.no==none && !b.header && b.joins.empty() && b.after.empty() && !b.own_yes) {
             const bool transfer=b.yes!=none && b.yes!=next;
             const auto count=b.end-b.first+transfer;
-            const auto cost=!transfer || g.shortcut(b.yes) ? 0u : b.yes==exit || b.yes==b.loop ? 3u : 160u;
-            for (unsigned level=0;level<levels;++level) s.cost[level]=count*line(level)+cost;
+            const auto cost=!transfer || g.shortcut(b.yes) ? 0u : b.yes==exit || b.yes==b.loop ? 3u : jump_price;
+            for (unsigned level=begin;level<=through;++level) s.cost[level]=count*line(level)+cost;
             return &s;
         }
-        auto continuation=[&](const std::vector<unsigned> &children,unsigned &tail,unsigned out) {
+        auto continuation=[&](const std::vector<unsigned> &children,unsigned &tail,unsigned out,unsigned top) {
             Score sum{};
             for (auto it=children.rbegin();it!=children.rend();++it) {
                 const auto u=*it;
-                const auto *piece=build(u,tail,out,nest+1);
+                const auto *piece=build(u,tail,out,nest+1,top);
                 if (!piece) break;
-                for (unsigned d=0;d<levels;++d) sum[d]=std::min(inf,sum[d]+piece->cost[d]);
+                for (unsigned d=begin;d<=top;++d) sum[d]=std::min(inf,sum[d]+piece->cost[d]);
                 tail=u;
             }
             return sum;
         };
-        auto after=continuation(b.after,next,exit);
+        auto after=continuation(b.after,next,exit,through);
         auto loop=Loop{b.loop,exit};
         auto yes=b.yes,no=b.no;
         bool pretest=false;
@@ -1341,21 +1359,23 @@ struct Planner {
                 no=none;
             }
         }
-        const auto joins=continuation(b.joins,next,loop.exit);
+        const auto top=std::min(levels-1,through+unsigned(b.header));
+        const auto arm_top=std::min(levels-1,top+unsigned(no!=none));
+        const auto joins=continuation(b.joins,next,loop.exit,top);
         const State *arm[2]{},*cut[2]{};
-        if (b.owns(yes)) arm[0]=build(yes,next,loop.exit,nest+1);
-        if (b.owns(no)) arm[1]=build(no,next,loop.exit,nest+1);
+        if (b.owns(yes)) arm[0]=build(yes,next,loop.exit,nest+1,arm_top);
+        if (b.owns(no)) arm[1]=build(no,next,loop.exit,nest+1,arm_top);
         if (arm[0] && arm[1]) {
-            cut[0]=build(yes,none,loop.exit,nest+1);
-            cut[1]=build(no,none,loop.exit,nest+1);
+            cut[0]=build(yes,none,loop.exit,nest+1,arm_top);
+            cut[1]=build(no,none,loop.exit,nest+1,arm_top);
         }
         if (!valid) return nullptr;
         auto jump=[&](unsigned to) {
             if (g.shortcut(to)) return 0u;
-            return to==loop.exit || to==loop.head ? 3u : 160u;
+            return to==loop.exit || to==loop.head ? 3u : jump_price;
         };
         const auto count=b.end-b.first;
-        for (unsigned level=0;level<levels;++level) {
+        for (unsigned level=begin;level<=through;++level) {
             const auto d=level+b.header;
             if (d==levels) { s.cost[level]=inf;continue; }
             const auto unit=line(d);
@@ -1533,7 +1553,7 @@ struct Layout {
         if (!valid || depth>7 || nest>160 || seen[v]) { valid=false; return; }
         seen[v]=true;
         const auto &b=g.blocks[v];
-        const auto *state=plans ? plans->get(v,next,loop.exit) : nullptr;
+        const auto *state=plans ? plans->get(v,next,loop.exit,depth) : nullptr;
         if (plans && !state) { valid=false; return; }
         const auto hint=state ? state->choice[depth] : Planner::Nested;
         if (b.case_entry) marked[v]=true;
@@ -1753,6 +1773,29 @@ struct Layout {
                           [](auto ip,const auto &note){return ip==note.first;});
     }
 
+    // One last alternative on the winning graph only. A stronger bias
+    // against explicit jumps can expose a shared continuation, but also
+    // generate a deeply nested ladder. Require an actual improvement
+    // after simplifying both layouts, with no extra depth or lines.
+    void refine(Cost old,std::span<const FunctionBody::Cleanup> exits) {
+        if (!cost.jumps || !old.jumps || !cost.depth) return;
+        Planner planner(g,256);
+        const auto *state=planner.build(0,none,none);
+        if (!state || state->cost[0]>=Planner::inf) return;
+        Layout other(g,0);
+        other.plans=&planner;
+        other.marked[0]=g.code.ops.begin()->second.non_branch_entry;
+        if (!other.improve(old,cost.jumps)) return;
+        other.inline_status(exits);
+        const auto c=other.cost;
+        if (c.jumps>cost.jumps || c.depth>cost.depth || c.lines>cost.lines ||
+            c.indent>cost.indent || c.score()>=cost.score() || !other.keeps_transfers()) return;
+        lines.swap(other.lines);
+        paid.swap(other.paid);
+        returns=other.returns;
+        inlined=other.inlined;
+        cost=c;
+    }
     void commit(std::size_t keep) const {
         auto &body=g.body;
         // The structured layout has already beaten a branch-heavy view.
@@ -2051,6 +2094,7 @@ void schedule(const Image &image,const FunctionCode &code,FunctionBody &body,boo
     main.try_graph(graph,root,old,exits,best,accept,&alternate);
     if (alternate && (!best || best->cost.jumps)) extra.try_graph(*alternate,root,old,exits,best,accept);
     if (!best || !best->keeps_transfers()) return fallback();
+    best->refine(old,exits);
     best->commit(keep);
     if (result) *result=best->cost;
 }

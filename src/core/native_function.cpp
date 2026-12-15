@@ -168,15 +168,7 @@ void discover(const Image &image, std::uint32_t start, std::optional<std::uint32
         proof_work+=code.ops.size();
         std::vector<FlowInstruction> flow;
         flow.reserve(code.ops.size());
-        for (const auto &[ip,op]:code.ops) {
-            const auto category=op.ins.meta.category;
-            auto kind=Flow::Next;
-            if (category==ZYDIS_CATEGORY_CALL) kind=Flow::Call;
-            else if (category==ZYDIS_CATEGORY_COND_BR) kind=Flow::Conditional;
-            else if (category==ZYDIS_CATEGORY_UNCOND_BR) kind=op.ins.raw.imm[0].is_relative ? Flow::Jump : Flow::IndirectJump;
-            else if (terminal(op)) kind=Flow::Stop;
-            flow.push_back({ip,op.direct.value_or(UINT32_MAX),op.ins.length,kind,false,op.no_return});
-        }
+        for (const auto &[ip,op]:code.ops) flow.push_back(op.as_flow(ip,image.pe.subsystem));
         const bool complete=function_transfer_notes(image,regions,flow,code.switches,code.jumps,code.transfers,pending,
                                                     nullptr,nullptr,&call_entries);
         if (!pending.empty()) code.has_targets=true;
@@ -186,21 +178,28 @@ void discover(const Image &image, std::uint32_t start, std::optional<std::uint32
 }
 
 // A previous flow query already walked every edge and resolved the indirect
-// transfers. Inflate a complete, single-extent listing in address order.
+// transfers. Inflate a complete listing in address order. Chained unwind
+// records can place cold code on either side of the entry's extent.
 // Abandon the whole replay if a boundary or transfer disagrees.
 bool replay_listing(const Image &image,std::uint32_t start,std::uint32_t end,
                     const FlowListing &source,FunctionCode &code) {
     if (source.ops.empty() || source.ops.size()>4096 || !source.partial.empty() ||
-        source.resume || source.overlapping || source.ops.front().ip!=start ||
-        std::uint64_t(source.ops.back().ip)+source.ops.back().length>end) return false;
+        source.resume || source.overlapping || source.ops.front().ip>start) return false;
     const auto bytes=image.at(start,true);
     if (bytes.size()<end-start || !image.contiguous_code(start,end-start)) return false;
     const auto &decoder=intel_decoder();
     bool targets=!source.switches.empty() || !source.jumps.empty();
+    bool entry=false;
+    FunctionRegions regions{image,{start,end},true};
+    auto span=regions.initial;
     auto abandon=[&] {code.ops.clear();return false;};
     for (const auto &item:source.ops) {
+        entry|=item.ip==start;
+        if (item.ip<span.first || item.ip>=span.second) span=regions.locate(item.ip);
+        if (item.ip>=span.second || item.length>span.second-item.ip) return abandon();
+        const auto window=span==regions.initial ? bytes.subspan(item.ip-start) : image.at(item.ip,true);
         auto &op=code.ops.try_emplace(code.ops.end(),item.ip)->second;
-        if (!decoder.read(bytes.subspan(item.ip-start,end-item.ip),op.ins,op.ops) ||
+        if (window.size()<item.length || !decoder.read(window.first(item.length),op.ins,op.ops) ||
             op.ins.length!=item.length) return abandon();
         const auto cat=op.ins.meta.category;
         const bool direct=op.ins.raw.imm[0].is_relative &&
@@ -209,16 +208,14 @@ bool replay_listing(const Image &image,std::uint32_t start,std::uint32_t end,
             const auto target=std::int64_t(item.ip)+item.length+op.ins.raw.imm[0].value.s;
             if (target>=0 && target<image.pe.image_size) {
                 op.direct=static_cast<std::uint32_t>(target);
-                targets|=target>=start && target<end;
+                targets|=(target>=start && target<end) || (cat!=ZYDIS_CATEGORY_CALL && regions.locate(*op.direct).second);
             }
         }
         op.no_return=item.no_return;
-        const auto flow=cat==ZYDIS_CATEGORY_CALL ? Flow::Call :
-            cat==ZYDIS_CATEGORY_COND_BR ? Flow::Conditional :
-            cat==ZYDIS_CATEGORY_UNCOND_BR ? (direct ? Flow::Jump : Flow::IndirectJump) :
-            terminal(op) ? Flow::Stop : Flow::Next;
-        if (flow!=item.flow || item.target!=op.direct.value_or(UINT32_MAX)) return abandon();
+        if (op.as_flow(item.ip,image.pe.subsystem).flow!=item.flow || item.target!=op.direct.value_or(UINT32_MAX))
+            return abandon();
     }
+    if (!entry) return abandon();
     code.bound=end;
     code.has_targets=targets;
     code.switches=source.switches;
@@ -1326,7 +1323,7 @@ void pair_float_branches(FunctionCode &code,OpIterator first,OpIterator second) 
 }
 
 ZydisRegister full_register(ZydisRegister reg) {
-    return ZydisRegisterGetLargestEnclosing(ZYDIS_MACHINE_MODE_LONG_64, reg);
+    return enclosing64(reg);
 }
 
 // These transfers preserve flags and change only operand zero. MOVSD
@@ -1477,15 +1474,17 @@ void shape_branches(const Image &image,FunctionCode &code) {
 std::size_t estimate(std::string_view text) {
     // Decimal groups (including the digits inside hex literals), register
     // names and punctuation runs have different token boundaries in code.
-    auto kind = [](char ch) {
-        if (ch >= '0' && ch <= '9')
-            return 0;
-        if ((ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z') || ch == '_')
-            return 1;
-        if (ch == ' ' || ch == '\t')
-            return 2;
-        return 3;
-    };
+    static constexpr auto classes=[] {
+        std::array<std::uint8_t,256> table;
+        table.fill(3);
+        for (unsigned i='0';i<='9';++i) table[i]=0;
+        for (unsigned i='A';i<='Z';++i) table[i]=1;
+        for (unsigned i='a';i<='z';++i) table[i]=1;
+        table['_']=1;
+        table[' ']=table['\t']=2;
+        return table;
+    }();
+    const auto kind=[](char ch){return classes[static_cast<unsigned char>(ch)];};
     std::size_t cost = 0;
     for (std::size_t i = 0; i < text.size();) {
         const auto k = kind(text[i]);
@@ -1498,13 +1497,17 @@ std::size_t estimate(std::string_view text) {
             cost += (n + 2) / 3 + space;
         else if (k == 1) {
             const auto word = text.substr(first, n);
-            if (word=="ebx" || word=="ecx" || word=="edx" || word=="ebp" || word=="rbx" ||
-                word=="rcx" || word=="rdx" || word=="rdi" || word=="rsi" || word=="rbp" ||
-                word=="qword" || word=="movzx" || word=="movsx" || word=="shl" || word=="XMM" ||
-                word=="RAX" || (word=="rax" && space)) cost+=2;
+            if (n<3) ++cost;
+            else if (n==3) {
+                const bool pair=word=="ebx" || word=="ecx" || word=="edx" || word=="ebp" || word=="rbx" ||
+                    word=="rcx" || word=="rdx" || word=="rdi" || word=="rsi" || word=="rbp" ||
+                    word=="shl" || word=="XMM" || word=="RAX" || (word=="rax" && space);
+                cost+=1+pair;
+            }
+            else if (n==5 && (word=="qword" || word=="movzx" || word=="movsx")) cost+=2;
             else if (word.starts_with("cmov") || word=="movsxd") cost+=3;
-            else if (n>3 && word.starts_with("set")) cost+=2;
-            else if (n>3 && (word.ends_with("ss") || word.ends_with("sd"))) cost+=word.front()=='v' ? 3 : 2;
+            else if (word.starts_with("set")) cost+=2;
+            else if (word.ends_with("ss") || word.ends_with("sd")) cost+=word.front()=='v' ? 3 : 2;
             else if (word=="arguments" || word=="assumes" || word=="assembly" || word=="constants") ++cost;
             else cost+=(n+5)/6;
         } else if (k == 3) {
@@ -3495,6 +3498,22 @@ std::string vector_expression(const Image &image,const FunctionCode &code,const 
     return symbol=='~' ? a+"=~"+a+"&"+b : a+symbol+"="+b;
 }
 
+// A list gives starting offsets in execution order. Register widths
+// supply the stride, including implicit zero extension of 32-bit loads.
+std::string move_list(const FunctionCode &code,const BodyRow &row) {
+    auto it=code.ops.find(row.rva);
+    const unsigned m=row.op->ops[0].type==ZYDIS_OPERAND_TYPE_MEMORY ? 0 : 1;
+    const auto &mem=row.op->ops[m].mem;
+    std::string regs;
+    for (unsigned i=0;i<row.count;++i) {
+        if (i) { ++it; regs+=','; }
+        regs+=ZydisRegisterGetString(it->second.ops[1-m].reg.value);
+    }
+    auto slots="["+reg(mem.base)+(mem.disp.value<0 ? "" : "+")+std::to_string(mem.disp.value)+
+               ".."+std::to_string(it->second.ops[m].mem.disp.value)+"]";
+    return m ? regs+"="+slots : slots+"="+regs;
+}
+
 const std::string &render_row(const Image &image, const FunctionCode &code, FunctionBody &body, BodyRow &row, bool compact) {
     if (row.kind==BodyRowKind::SwitchPage) {
         const auto &table=code.switches.at(row.rva);
@@ -3544,7 +3563,7 @@ const std::string &render_row(const Image &image, const FunctionCode &code, Func
     }
     if (row.kind != BodyRowKind::Text && (row.text.empty() || row.compact != compact)) {
         row.compact = compact;
-        if (compact && row.compact_count > 1) {
+        if (compact && row.compact_count > 1 && row.kind!=BodyRowKind::CallSetup) {
             const auto first = code.ops.find(row.rva);
             const auto &[ip, last] = *std::next(first, row.compact_count - 1);
             const auto &op = *row.op;
@@ -3616,6 +3635,8 @@ const std::string &render_row(const Image &image, const FunctionCode &code, Func
                 }
             }
             row.text=(row.result_bits ? "return " : lhs+(compact ? "=" : " = "))+rhs+(compact ? "" : ";");
+        } else if (row.kind==BodyRowKind::MoveList) {
+            row.text=move_list(code,row);
         } else if (row.kind==BodyRowKind::CallSetup || row.kind==BodyRowKind::ForwardCall) {
             row.text=render_call_site(image,code,row,compact,statement,update_expression);
         } else if (row.kind==BodyRowKind::FloatReturn) {
@@ -4035,6 +4056,112 @@ std::uint32_t switch_setup(const Image &image,const FunctionCode &code,std::uint
     return safe ? start : jump;
 }
 
+// A conventional frame-pointer prologue has a short, lossless spelling.
+// SUB sets flags while ENTER does not, so the size alone is insufficient.
+unsigned enter_size(const FunctionCode &code,const BodyRow &save,const BodyRow &set,const BodyRow &alloc) {
+    if (save.rva!=code.ops.begin()->first || code.fragment || code.windowed || !code.partial.empty() ||
+        !code.bound || code.inferred || save.kind!=BodyRowKind::Stack ||
+        set.kind!=BodyRowKind::Statement || alloc.kind!=BodyRowKind::Statement ||
+        save.count!=1 || save.op->ins.mnemonic!=ZYDIS_MNEMONIC_PUSH ||
+        save.op->ops[0].type!=ZYDIS_OPERAND_TYPE_REGISTER || save.op->ops[0].reg.value!=ZYDIS_REGISTER_RBP ||
+        set.op->ins.mnemonic!=ZYDIS_MNEMONIC_MOV || alloc.op->ins.mnemonic!=ZYDIS_MNEMONIC_SUB ||
+        save.rva+save.op->ins.length!=set.rva || set.rva+set.op->ins.length!=alloc.rva ||
+        alloc.op->live_flags_after) return 0;
+    for (const auto *row:{&save,&set,&alloc}) {
+        const auto &op=*row->op;
+        if (row->count!=1 || row->compact_count!=1 || row->region!=RegionForm::None ||
+            row->indented || row->compact_label || row->saved_input || row->compact_exit() ||
+            op.incoming || op.loop_head || op.non_branch_entry || op.guard_end || op.names ||
+            op.ins.operand_width!=64 || (op.ins.attributes&special_prefix)) return 0;
+    }
+    const auto &a=*set.op,&b=*alloc.op;
+    if (a.ops[0].type!=ZYDIS_OPERAND_TYPE_REGISTER || a.ops[0].reg.value!=ZYDIS_REGISTER_RBP ||
+        a.ops[1].type!=ZYDIS_OPERAND_TYPE_REGISTER || a.ops[1].reg.value!=ZYDIS_REGISTER_RSP ||
+        b.ops[0].type!=ZYDIS_OPERAND_TYPE_REGISTER || b.ops[0].reg.value!=ZYDIS_REGISTER_RSP ||
+        b.ops[1].type!=ZYDIS_OPERAND_TYPE_IMMEDIATE) return 0;
+    const auto size=b.ops[1].imm.value.u;
+    return size<=UINT16_MAX && !(size%8) ? static_cast<unsigned>(size) : 0;
+}
+
+// Do this after frame verification, call binding and structuring. A
+// register save can be hidden while an adjacent spill must still print.
+// Keep the original rows for decompile and the first MOV as the anchor.
+void group_moves(const Image &image,const FunctionCode &code,FunctionBody &body) {
+    if (image.project || code.overlap) return;
+    auto &index=body.compact_rows;
+    const auto size=index.empty() ? body.rows.size() : index.size();
+    auto id_at=[&](std::size_t i){return index.empty() ? i : index[i];};
+    auto plain=[&](const BodyRow &r) {
+        return r.kind==BodyRowKind::Statement && r.count==1 && r.compact_count==1 &&
+               !r.compact_exit() && r.region==RegionForm::None && r.op->ins.mnemonic==ZYDIS_MNEMONIC_MOV &&
+               !r.op->names && !r.op->object_inputs[0] && !r.op->object_inputs[1] &&
+               !r.op->folded && r.op->ins.operand_count_visible==2 && r.op->ins.address_width==64 &&
+               !(r.op->ins.attributes&special_prefix) && !code.transfers.contains(r.rva);
+    };
+    std::size_t kept=0;
+    for (std::size_t i=0;i<size;) {
+        auto id=id_at(i);
+        const auto &first=body.compact_at(id);
+        unsigned n=1;
+        if (!i && size>=3 && first.kind==BodyRowKind::Stack) {
+            if (const auto bytes=enter_size(code,first,body.compact_at(id_at(1)),body.compact_at(id_at(2)))) {
+                id=body.rows.size()+body.alternatives.size();
+                body.alternatives.push_back({.rva=first.rva,.kind=BodyRowKind::Text,
+                    .op=nullptr,.text="enter "+std::to_string(bytes)});
+                n=3;
+            }
+        } else if (i+1<size && plain(first)) {
+            const unsigned m=first.op->ops[0].type==ZYDIS_OPERAND_TYPE_MEMORY ? 0 : 1;
+            const auto &mem=first.op->ops[m];
+            const auto base=mem.type==ZYDIS_OPERAND_TYPE_MEMORY ? mem.mem.base : ZYDIS_REGISTER_NONE;
+            if (base>=ZYDIS_REGISTER_RAX && base<=ZYDIS_REGISTER_R15 && (mem.size==32 || mem.size==64)) {
+                unsigned used=0;
+                bool saved=false;
+                const auto stride=static_cast<int>(mem.size/8);
+                int step=0;
+                for (unsigned j=0;j<12 && i+j<size;++j) {
+                    const auto &next=body.compact_at(id_at(i+j));
+                    if (j && (!plain(next) || !follows(body.compact_at(id_at(i+j-1)),next) ||
+                        next.compact_label || next.op->guard_end || next.op->loop_head || next.op->non_branch_entry)) break;
+                    const auto &v=next.op->ops[m],&r=next.op->ops[1-m];
+                    if (v.type!=ZYDIS_OPERAND_TYPE_MEMORY || v.mem.type!=ZYDIS_MEMOP_TYPE_MEM ||
+                        v.mem.base!=base || v.mem.index!=ZYDIS_REGISTER_NONE || v.size!=mem.size ||
+                        (v.mem.segment!=ZYDIS_REGISTER_SS && v.mem.segment!=ZYDIS_REGISTER_DS) ||
+                        r.type!=ZYDIS_OPERAND_TYPE_REGISTER || r.size!=v.size) break;
+                    const auto full=full_register(r.reg.value);
+                    if (full<ZYDIS_REGISTER_RAX || full>ZYDIS_REGISTER_R15 || full==ZYDIS_REGISTER_RSP ||
+                        (m && full==base)) break;
+                    const auto bit=1u<<(full-ZYDIS_REGISTER_RAX);
+                    if (used&bit) break;
+                    used|=bit;
+                    const auto delta=v.mem.disp.value-mem.mem.disp.value;
+                    if (j==1) step=delta<0 ? -stride : stride;
+                    if (delta!=static_cast<int>(j)*step) break;
+                    saved|=next.saved_input;
+                    n=j+1;
+                }
+                // For a pair, retaining both address expressions makes
+                // the offset and its own evidence row directly searchable.
+                if (n<3) n=1;
+                else {
+                    id=body.rows.size()+body.alternatives.size();
+                    body.alternatives.push_back({.rva=first.rva,.kind=BodyRowKind::MoveList,
+                        .count=static_cast<std::uint8_t>(n),.compact_label=first.compact_label,
+                        .saved_input=saved,.indented=first.indented,.op=first.op,.text={}});
+                }
+            }
+        }
+        if (n>1 && index.empty()) {
+            index.resize(size);
+            for (std::size_t j=0;j<size;++j) index[j]=j;
+        }
+        if (!index.empty() && (kept!=i || n>1)) index[kept]=id;
+        ++kept;
+        i+=n;
+    }
+    if (kept<size) index.resize(kept);
+}
+
 void compact_first_uses(const Image &image,const FunctionCode &code,FunctionBody &body,CallFlags &proof) {
     if (image.project || code.fragment || code.overlap || !code.partial.empty() ||
         (code.windowed && (!code.transfers.empty() || !code.jumps.empty() || !code.switches.empty()))) return;
@@ -4084,10 +4211,35 @@ void compact_first_uses(const Image &image,const FunctionCode &code,FunctionBody
                 body.alternatives.push_back(std::move(*latch));
                 ++i;
             }
-        } else if (i+1<size && budget && first.op && first.op->ins.mnemonic==ZYDIS_MNEMONIC_CALL) {
-            const auto &call=first;
-            --budget;
-            auto text=projected_call(image,code,call,body.compact_at(id_at(i+1)));
+        } else if (first.op && first.op->ins.mnemonic==ZYDIS_MNEMONIC_CALL) {
+            // Fold only in final display order. Preserve both writes, even
+            // when the callee can read the temporary as a private input.
+            if (kept && first.kind==BodyRowKind::CallSetup && !first.compact_label && first.compact_count==1) {
+                const auto &prior=body.compact_at(id_at(kept-1));
+                if (prior.kind==BodyRowKind::Statement && prior.op->ins.operand_count_visible==2 &&
+                    !code.transfers.contains(prior.rva) && !code.transfers.contains(first.rva)) {
+                    if (const auto *copy=call_input_copy(code,*prior.op,first);
+                        copy && chained_move(prior,{.rva=first.rva,.kind=BodyRowKind::Statement,
+                                                   .indented=first.indented,.op=copy,.text={}})) {
+                        auto chain=first;
+                        chain.rva=prior.rva;
+                        chain.compact_label=prior.compact_label;
+                        chain.saved_input|=prior.saved_input;
+                        chain.compact_count=2;
+                        ++chain.count;
+                        chain.text.clear();
+                        --kept;
+                        id=body.rows.size()+body.alternatives.size();
+                        body.alternatives.push_back(std::move(chain));
+                    }
+                }
+            }
+            const auto &call=body.compact_at(id);
+            std::string text;
+            if (i+1<size && budget) {
+                --budget;
+                text=projected_call(image,code,call,body.compact_at(id_at(i+1)));
+            }
             if (!text.empty() && text.size()<=80) {
                 if (call.compact_label) text.insert(0,"L"+hex_rva(call.rva)+": ");
                 id=body.rows.size()+body.alternatives.size();
@@ -4138,7 +4290,11 @@ void compact_first_uses(const Image &image,const FunctionCode &code,FunctionBody
 // disjoint interval; the estimate weights all intervals by their actual size.
 // Sampling chooses the display form only. It never limits discovery or output.
 template <class Iterator, class Cost>
-std::size_t sampled_cost(Iterator it, std::size_t size, std::size_t budget, Cost cost) {
+std::size_t sampled_cost(Iterator it, std::size_t size, std::size_t budget, Cost cost,
+                         std::size_t stop=SIZE_MAX) {
+    // Every displayed row costs at least its separator. Stop formatting
+    // as soon as even that lower bound decides the representation.
+    if (size>=stop) return stop;
     const auto samples = std::min(size,budget);
     std::size_t previous = 0, total = 0;
     for (std::size_t i = 0; i < samples; ++i) {
@@ -4147,6 +4303,7 @@ std::size_t sampled_cost(Iterator it, std::size_t size, std::size_t budget, Cost
         std::advance(it, middle - previous);
         previous = middle;
         total += (end - begin) * cost(*it);
+        if (total+(size-end)>=stop) return stop;
     }
     return total;
 }
@@ -4163,19 +4320,26 @@ bool prefer_assembly(const Image &image, const FunctionCode &code, FunctionBody 
         const auto rows=body.compact_rows.empty() ? body.rows.size() : body.compact_rows.size();
         // A new page carries its own address, cursor and scope reference.
         const auto pages=[](std::size_t n){return n ? 28*((n-1)/default_native_limit) : 0;};
-        auto costs=[&](std::size_t budget) {
+        const bool refine=std::max(rows,code.ops.size())>32;
+        auto costs=[&](std::size_t budget,bool final) {
             auto pseudo=body.compact_rows.empty() ? sampled_cost(body.rows.begin(),rows,budget,row_cost) :
                 sampled_cost(body.compact_rows.begin(),rows,budget,[&](auto i){return row_cost(body.compact_at(i));});
             if (body.uses_assembly(true)) pseudo+=estimate("; inline assembly");
-            const auto assembly=sampled_cost(code.ops.begin(),code.ops.size(),budget,assembly_cost);
-            return std::pair{pseudo+pages(rows),assembly+body.assembly_anchor_cost+pages(code.ops.size())};
+            pseudo+=pages(rows);
+            const auto fixed=body.assembly_anchor_cost+pages(code.ops.size());
+            // The first sample may still trigger a second pass while the
+            // two costs are within a quarter of the larger one.
+            const auto stop=final ? pseudo : 4*pseudo/3+1;
+            const auto assembly=sampled_cost(code.ops.begin(),code.ops.size(),budget,assembly_cost,
+                                             stop>fixed ? stop-fixed : 0);
+            return std::pair{pseudo,assembly+fixed};
         };
-        auto [pseudo,assembly]=costs(32);
+        auto [pseudo,assembly]=costs(32,!refine);
         const auto largest=std::max(pseudo,assembly);
-        if (std::max(rows,code.ops.size())>32 && largest-std::min(pseudo,assembly)<=largest/4) {
+        if (refine && largest-std::min(pseudo,assembly)<=largest/4) {
             // Prologues, cold paths and register saves can skew a small
             // sample in either direction. Resolve close calls more precisely.
-            std::tie(pseudo,assembly)=costs(512);
+            std::tie(pseudo,assembly)=costs(512,true);
         }
         body.prefer_assembly = assembly<pseudo;
     }
@@ -5063,7 +5227,10 @@ NativeAnswer explain_function(const Image &image, std::uint32_t start, std::opti
         body->alternatives_checked=true;
     }
     const bool assembly=mode==NativeMode::Explain && code.operand_names.empty() && prefer_assembly(image,code,*body);
-    if (first_explain && !assembly && !go) compact_first_uses(image,code,*body,*proof);
+    if (first_explain && !assembly && !go) {
+        compact_first_uses(image,code,*body,*proof);
+        group_moves(image,code,*body);
+    }
     std::vector<NativeLine> outline;
     if (format.overview && mode==NativeMode::Explain && !fragment && !skip && limit>=default_native_limit) {
         if (!code.switches.empty())

@@ -75,12 +75,19 @@ std::span<const std::uint8_t> runtime_table(const Image &image) {
     const auto table=image.at(image.pe.exception.rva);
     return table.first(std::min<std::size_t>(image.pe.exception.size,table.size()));
 }
-std::size_t next_runtime(std::span<const std::uint8_t> table,std::uint32_t rva) {
+std::size_t next_runtime(std::span<const std::uint8_t> table,std::uint32_t rva,
+                         std::pair<std::uint32_t,std::uint32_t> *window=nullptr) {
     std::size_t lo=0, hi=table.size()/12;
     while (lo < hi) {
         const auto mid = lo + (hi-lo)/2;
-        if (integer<std::uint32_t>(table.data()+mid*12) <= rva) lo=mid+1;
-        else hi=mid;
+        const auto begin=integer<std::uint32_t>(table.data()+mid*12);
+        if (begin<=rva) {
+            lo=mid+1;
+            if (window) window->first=std::max(window->first,begin);
+        } else {
+            hi=mid;
+            if (window) window->second=std::min(window->second,begin);
+        }
     }
     return lo;
 }
@@ -265,6 +272,29 @@ std::vector<Image::RuntimePiece> Image::nearby_typed_records(const RuntimePiece 
         if (index<d && index+d>=table.size()/12) break;
     }
     return candidates;
+}
+
+// A backward walk asks whether each instruction starts a new function.
+// Cache only the interior of a simple PE row. Intersect every comparison
+// along the lookup so even a non-monotone table takes exactly the same
+// search path. A chained row can have another owner, a gap can hold Go
+// entries, and a symbol-backed image uses its own lookup.
+bool Image::runtime_start(std::uint32_t rva,std::pair<std::uint32_t,std::uint32_t> &interior) const {
+    if (rva>=interior.first && rva<interior.second) return false;
+    if (!symbols) {
+        const auto table=runtime_table(*this);
+        std::pair<std::uint32_t,std::uint32_t> window{0,UINT32_MAX};
+        const auto pos=next_runtime(table,rva,&window);
+        if (pos) {
+            const auto row=integer<RuntimeRow>(table.data()+(pos-1)*12);
+            if (row.begin<=rva && rva<row.end && !unwind_info(*this,row).parent) {
+                interior={std::max(window.first,row.begin+1),std::min(window.second,row.end)};
+                return rva==row.begin && row.end<=pe.image_size && !at(row.begin,true).empty();
+            }
+        }
+    }
+    const auto piece=runtime_piece(rva);
+    return piece && piece->begin==rva;
 }
 
 std::optional<Image::RuntimePiece> Image::runtime_piece(std::uint32_t rva) const {
