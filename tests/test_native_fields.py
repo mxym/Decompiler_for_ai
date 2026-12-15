@@ -1037,6 +1037,7 @@ def check_indexed_objects(exe, root):
          [(0, "arg1[rdx*8]+0x8 read64"), (8, "*(arg1[rdx*8]+0x8)[rdx]+0x10 read32 load@+0x{site:x}")]),
         ("89 d0 "+load, []), ("88 d0 "+load, []), ("b8 01 00 00 00 "+load, []),
         (narrow+"8b 44 48 10 c3", []),             # scale 2
+        (narrow+"62 f1 ff 09 6f 04 08 c3", []),    # masked lanes
         ("0f b6 ea 8b 44 0d 10 c3", []),          # RBP
         (narrow+"8d 44 08 10 8b 00 c3", []),      # LEA
         (narrow+"64 "+load, []), (narrow+"ff d2 "+load, []),
@@ -1075,6 +1076,87 @@ def check_indexed_objects(exe, root):
     whole, asm = index_views(exe, path, "fields 1030", "asm @1 1")
     assert whole["lines"] == [{"rva": 0x1038, "text": "arg1[rax]-0x40 read32 (offset in {-0x40, -0x20})"}]
     assert "rax+rdi*1" in str(asm), asm
+
+
+def check_computed_addresses(exe, root):
+    """LEA captures the index. Only a later memory operand witnesses a field."""
+    path = root/"addressed_records.dll"
+    address = "48 8d 44 d1 10 "
+    load = "8b 40 04 c3"
+    read = "arg1[rdx*8]+0x14 read32 lea@+0x{lea:x}"
+    pair = " (offset in {{+0x14, +0x1c}})"
+    cases = [
+        (address+load, 0, [(5, read)]),
+        ("48 8d 4c d1 10 8b 41 04 c3", 0, [(5, read)]),  # replace base
+        ("48 8d 54 d1 10 8b 42 fc c3", 0, [(5, "arg1[rdx*8]+0xc read32 lea@+0x{lea:x}")]),
+        (address+"31 d2 "+load, 0, [(7, read)]),         # replace index after capture
+        (address+"48 83 c0 08 49 89 c2 49 83 ea 04 49 8d 52 08 8b 42 ff c3", 0,
+         [(20, "arg1[rdx*8]+0x1b read32 lea@+0x{lea:x}")]),
+        (address+"49 89 c2 41 89 52 04 ff 40 04 c3", 0,
+         [(8, "arg1[rdx*8]+0x14 write32 lea@+0x{lea:x}"), (12, "arg1[rdx*8]+0x14 read/write32 lea@+0x{lea:x}")]),
+        ("83 e2 01 "+address+load, 3, [(8, read+pair)]),
+        ("31 d2 45 85 c0 0f 94 c2 "+address+load, 8, [(13, read+pair)]),
+        ("83 e2 01 48 8d 84 d1 f0 ff ff 7f 48 83 c0 08 "+load, 3,
+         [(15, "arg1[rdx*8]+0x7ffffffc read32 lea@+0x{lea:x}")]),  # one offset exceeds INT32_MAX
+        ("48 8b 49 08 "+address+load, 4, [(0, "arg1+0x8 read64"), (9, "*(arg1+0x8)[rdx*8]+0x14 read32 lea@+0x{lea:x}")]),
+        ("4c 8b 41 08 48 8b 49 08 "+address+load, 8,
+         [(0, "arg1+0x8 read64"), (13, "*(arg1+0x8)[rdx*8]+0x14 read32 load@+0x{second:x} lea@+0x{lea:x}")]),
+        (address+"48 8b 00 "+load, 0, [(5, "arg1[rdx*8]+0x10 read64 lea@+0x{lea:x}")]),
+        ("ba 02 00 00 00 "+address+load, 5, [(10, "arg1+0x24 read32")]),  # constant remains folded
+        (address+"0f 11 10 c3", 0, [(5, "arg1[rdx*8]+0x10 write128 lea@+0x{lea:x}")]),
+        (address+"62 f1 fe 28 6f 00 c3", 0, [(5, "arg1[rdx*8]+0x10 read256 lea@+0x{lea:x}")]),
+        (address+"90 "*15+load, 0, [(20, read)]),
+        ("44 8b 41 08 "+address+"8b 50 04 8b 41 14 c3", 4,
+         [(0, "arg1+0x8 read32"), (9, read), (12, "arg1+0x14 read32")]),
+    ]
+    keep = [
+        address+"c3", address+"0f 18 08 c3",           # no data access
+        address+"85 d2 75 01 c3 "+load, "85 d2 74 05 "+address+load,
+        address+"ff d2 "+load, "48 8d 54 d1 10 99 8b 42 fc c3",  # call and implicit CDQ write
+        address+"88 d0 "+load, address+"89 c0 "+load,
+        "8d 44 d1 10 "+load, "67 "+address+load,       # truncated result or address
+        address+"42 8b 44 40 04 c3", address+"64 "+load, address+"48 0f a3 10 c3",
+        "48 8d 44 49 08 "+load, "48 8d 64 d1 10 8b 44 24 04 c3",
+        address+"62 f1 ff 09 6f 00 c3", address+"62 f1 fe 2b 7f 00 c3",
+        address+"c4 e2 71 2c 00 c3", address+"c4 e2 71 8c 00 c3",
+        address+"90 "*16+load,                        # exceeds local walk
+    ]
+    group = bytes.fromhex(address+"90 "*15+"8b 40 04")
+    data, entries = program([b"\xc3"]+[bytes.fromhex(code) for code, _, _ in cases]
+                            +[bytes.fromhex(code) for code in keep]+[group*17+b"\xc3"])
+    path.write_bytes(data)
+    fields = [f"fields {ip:x} 32" for ip in entries[1:]]
+    cold = index_views(exe, path, *fields)
+    warm = index_views(exe, path, *(cmd for ip in entries[1:] for cmd in (f"explain {ip:x}", f"fields {ip:x} 32")))
+    assert cold == warm[1::2]
+    for (code, step, expected), ip, reply in zip(cases, entries[1:], cold):
+        assert reply["lines"] == [{"rva": ip+d, "text": t.format(lea=ip+step, second=ip+4)}
+                                  for d, t in expected], (code, reply)
+    for code, reply in zip(keep, cold[len(cases):-1], strict=True):
+        assert not reply["lines"], (code, reply)
+    # Sixteen 16-step uses exhaust the independent per-function budget.
+    assert [line["rva"] for line in cold[-1]["lines"]] == [entries[-1]+i*len(group)+20 for i in range(16)]
+    ip = entries[len(cases)]
+    _, page, asm = index_views(exe, path, f"fields {ip:x} 1", "next", "asm @1 1")
+    assert page["lines"] == cold[len(cases)-1]["lines"][1:2] and asm["lines"][0]["rva"] == ip+9
+    assert "mov edx, [rax+0x04]" in str(asm), asm
+
+    caller = bytes.fromhex(address+"8b 50 04 e9 e3 ff ff ff")
+    data, _ = program([b"\xc3", b"\x8b\x41\x08\xc3", caller])
+    path.write_bytes(data)
+    whole, = index_views(exe, path, "fields 1020")
+    assert whole["lines"] == [{"rva": 0x1025, "text": read.format(lea=0x1020)},
+                             {"rva": 0x1010, "text": "arg1+0x8 read32 via +0x1028"}], whole
+
+    path = root/"addressed_records.elf"
+    code = bytes.fromhex("48 8d 04 f7 8b 50 04 66 89 50 08 c3")
+    data = framed()
+    data[0x230:0x230+len(code)] = code
+    struct.pack_into("<I", data, 0x334, len(code))
+    path.write_bytes(data)
+    whole, = index_views(exe, path, "fields 1030")
+    assert whole["lines"] == [{"rva": 0x1034, "text": "arg1[rsi*8]+0x4 read32 lea@+0x1030"},
+                             {"rva": 0x1037, "text": "arg1[rsi*8]+0x8 write16 lea@+0x1030"}]
 
 
 def check_literal_indices(exe, root):
@@ -1164,6 +1246,7 @@ def check(exe, root):
     check_literal_indices(exe, root)
     check_index_choices(exe, root)
     check_indexed_objects(exe, root)
+    check_computed_addresses(exe, root)
     check_index_arithmetic(exe, root)
     check_bound_helpers(exe, root)
     check_home_inputs(exe, root)
