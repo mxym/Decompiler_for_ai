@@ -740,10 +740,12 @@ def run(exe, root):
             path.write_bytes(data)
             fields = json.loads(subprocess.check_output([exe, path, "--session", "--gpu=off"],
                                 input=b"fields 1000 128\n", timeout=20))
-            text = str(fields["lines"])
-            assert ("arg1+0x18 read32" in text) == (not loop or not clobber), fields
-            assert ("arg1+0x28 read32" in text) == (not loop and not clobber), fields
-            assert "arg2+0x" not in text, fields
+            suffix = " (first pass)" if loop and clobber else ""
+            expected = [(0x1003, "arg1+0x4 read8 zero-extended to 32"+suffix),
+                        (0x1048, "arg1+0x18 read32"+suffix)]
+            if not loop and not clobber:
+                expected.append((0x1070, "arg1+0x28 read32"))
+            assert [(v["rva"], v["text"]) for v in fields["lines"]] == expected, fields
 
     # A recursive arm that returns directly cannot change the inputs at a
     # loop header. Routing its return back to the header kills volatile R8.
@@ -755,7 +757,10 @@ def run(exe, root):
         path.write_bytes(data)
         fields = json.loads(subprocess.check_output([exe, path, "--session", "--gpu=off"],
                             input=b"fields 1000 128\n", timeout=20))
-        assert ("arg1+0x18 read32" in str(fields["lines"])) == (not back), fields
+        suffix = " (first pass)" if back else ""
+        assert [(v["rva"], v["text"]) for v in fields["lines"]] == [
+            (0x1003, "arg1+0x4 read8 zero-extended to 32"+suffix),
+            (0x1048, "arg1+0x18 read32"+suffix)], fields
 
     # GCC and Clang x86-64 PIE, with one symbol covering all case labels.
     # Keep the eighth entry live and place another valid label just past it.

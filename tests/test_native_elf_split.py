@@ -226,6 +226,59 @@ def loop(change, helper=None, reverse=True):
     return hot, framed([(hot, head, "41 0e10 8302"), (cold, tail, "0e10 8302"), *rows])
 
 
+def first_visit(prefix="48 89 fb", test="8b 43 14 85 c0", step="48 8b 5b 18", after="5b c3"):
+    # Save RBX, enter the loop, and follow the next pointer until a match.
+    start = b"\x53"+bytes.fromhex(prefix)
+    body, update = bytes.fromhex(test), bytes.fromhex(step)
+    skip = bytes([0x74, len(update)+2])
+    again = bytes([0xeb, 256-len(body)-len(update)-4])
+    code = start+body+skip+update+again+bytes.fromhex(after)
+    return framed([(0x1000, code, "41 0e10 8302")])
+
+
+def check_first_visit(query):
+    commands = [f"{name} rva:1000 64" for name in ("explain", "decompile", "calls", "function-asm")]
+    fields = "fields rva:1000 64"
+    data = first_visit()
+    page, *after = query(data, fields, *commands)
+    *before, last = query(data, *commands, fields)
+    assert before == after and page == last, (page, last)
+    assert [(v["rva"], v["text"]) for v in page["lines"]] == [
+        (0x1004, "arg1+0x14 read32 (first pass)"), (0x100b, "arg1+0x18 read64 (first pass)")], page
+    small, more, raw = query(data, "fields rva:1000 1", "next", "asm @1 1")
+    assert small["lines"]+more["lines"] == page["lines"] and raw["lines"][0]["rva"] == 0x100b, raw
+
+    def rows(data):
+        result, = query(data, fields)
+        return [v["text"] for v in result["lines"]]
+
+    # The same read is already unconditional on the loop-carried pointer.
+    assert rows(first_visit(step="90")) == ["arg1+0x14 read32"]
+    assert rows(first_visit(test="f6 43 0c 80", step="48 89 f3")) == [
+        "arg1+0xc read8 test mask 0x80 (first pass)"]
+    assert rows(first_visit(prefix="0f b6 47 14 48 89 fb", test="80 43 14 01")) == [
+        "arg1+0x14 read8 zero-extended to 32", "arg1+0x14 write8 (first pass)",
+        "arg1+0x18 read64 (first pass)"]
+    # The function entry itself can be a natural loop header.
+    data = bytes.fromhex("4c 8b 4f 10 41 8b 41 04 85 c0 74 06 48 8b 7f 08 eb ee c3")
+    assert rows(framed([(0x1000, data, "")])) == [
+        "arg1+0x10 read64 ptr (first pass)", "*(arg1+0x10)+0x4 read32 (first pass)",
+        "arg1+0x8 read64 (first pass)"]
+
+    for data in [
+        first_visit(prefix="48 89 fb 85 d2 74 03 48 89 f3"),  # conflicting inputs before the loop
+        first_visit(prefix="48 89 fb 85 d2 74 07"),  # second entry into the loop
+        first_visit(test="ff d0 8b 43 14 85 c0"),  # unknown callee in the loop
+        first_visit(after="5b ff e1"),  # open transfer
+    ]:
+        assert not any("first pass" in s for s in rows(data)), rows(data)
+
+    # A second entry into a separate cycle must keep both incoming states
+    # there, without losing a provable first visit in the earlier loop.
+    data = first_visit(after="48 89 f3 85 d2 74 07 8b 43 34 85 c0 74 06 48 8b 5b 38 eb f3 5b c3")
+    assert rows(data) == [v["text"] for v in page["lines"]], rows(data)
+
+
 def run(exe, directory):
     path = directory/"invoice"
     os.environ["DFA_CACHE"] = str(directory/"cache")
@@ -238,6 +291,7 @@ def run(exe, directory):
         assert len(answers) == len(commands)
         return answers
 
+    check_first_visit(query)
     for reverse in (False, True):
         for change in ("", "rbp", "restore", "clobber", "opaque", "call", "unreachable", "middle",
                        "bad-join", "stack", "saved", "join-cfa", "ordinary", "malformed",
@@ -315,7 +369,10 @@ def run(exe, directory):
             for offset in (0x14, 0x18):
                 assert any(r["text"] == f"arg1+0x{offset:x} read32"
                            for r in fields["lines"]) == stable, (change, helper, fields)
-
+            if change == "48 89 f3" and not helper:
+                assert [(r["rva"], r["text"]) for r in fields["lines"]] == [
+                    (hot+4, "arg1+0x14 read32 (first pass)"),
+                    (0x1000 if reverse else 0x1040, "arg1+0x18 read32 (first pass)")], fields
 
     for change in ("", "add", "discard", "recursive", "args", "skip", "short", "swapped", "overwrite"):
         hot, site, data, cases = tail_switch(change)

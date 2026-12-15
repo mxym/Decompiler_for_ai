@@ -60,6 +60,9 @@ public:
         return item ? item->result.bits : 0;
     }
 private:
+    struct LoopObservations;
+    void bind_fields(const Image &image,std::uint32_t entry,FunctionCode &code,const FieldCall *via,
+                     LoopObservations *loop) const;
     struct Variable {
         std::string type, name;
         unsigned bits=0;

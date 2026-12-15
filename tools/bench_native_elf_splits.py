@@ -14,9 +14,9 @@ import re
 import shutil
 import struct
 
-from capstone import Cs, CS_ARCH_X86, CS_MODE_64
+from capstone import Cs, CS_ARCH_X86, CS_MODE_64, CS_OP_MEM
 from bench_native_context import reader
-from bench_native_elf_exits import frame_image, view
+from bench_native_elf_exits import fields, frame_image, view
 
 
 class Image:
@@ -119,9 +119,39 @@ def walk(image, decoder, read, entry, rows, remote):
     return stats, visited
 
 
+def check_fields(image, decoder, rows, current, previous):
+    stats = Counter(field_rows=len(current))
+    if previous is not None:
+        old, new = fields(previous), fields(current)
+        stats.update(old_rows=len(previous), gained_roles=len(new-old), lost_roles=len(old-new),
+                     newly_nonempty=bool(current and not previous))
+    for ip, text in current:
+        if not text.endswith(" (first pass)"):
+            continue
+        stats["first_rows"] += 1
+        access = re.search(r" (?:read/write|read|write)(\d+)\b", text)
+        if not access:
+            raise ValueError(f"unrecognized field at {ip:x}")
+        # A combined read/write can refer to two different instructions.
+        sites = [ip]+[int(v, 16) for v in re.findall(r" (?:read|write)@\+([0-9a-f]+)", text)]
+        for site in sites:
+            off = image.offset(site, 1, True)
+            if off is None or site not in rows:
+                raise ValueError(f"missing field site at {site:x}")
+            ins = next(decoder.disasm(image.data[off:off+15], site, 1), None)
+            if not ins or not any(o.type == CS_OP_MEM and o.size*8 == int(access[1]) for o in ins.operands):
+                raise ValueError(f"field width mismatch at {site:x}")
+            stats["first_sites"] += 1
+    stats["first_functions"] = int(bool(stats["first_rows"]))
+    return stats
+
+
 def measure(args, path):
     counts = Counter()
     decoder = Cs(CS_ARCH_X86, CS_MODE_64)
+    if args.fields:
+        operands = Cs(CS_ARCH_X86, CS_MODE_64)
+        operands.detail = True
     prior = reader(args.before, path, "--session") if args.before else nullcontext()
     with frame_image(path, args.readelf) as frame, reader(args.dfa, path, "--session") as read, prior as old:
         image = Image(*frame)
@@ -147,7 +177,15 @@ def measure(args, path):
                 except (RuntimeError, ValueError) as exc:
                     print(path.name, hex(entry), str(exc))
                     stats["errors"] += 1
-            if args.details and (remote or stats["lost"]):
+            if args.fields:
+                try:
+                    current, _ = view(read, entry, "fields")
+                    before = view(old, entry, "fields")[0] if old else None
+                    stats.update(check_fields(image, operands, rows, current, before))
+                except (RuntimeError, ValueError) as exc:
+                    print(path.name, hex(entry), str(exc))
+                    stats["errors"] += 1
+            if args.details and (remote or stats["lost"] or stats["first_rows"]):
                 print(json.dumps(dict(file=path.name, entry=hex(entry), **stats)))
             counts.update(stats)
     print(json.dumps(dict(file=path.name, **counts)), flush=True)
@@ -160,6 +198,7 @@ def main():
     parser.add_argument("elf", type=Path, nargs="+")
     parser.add_argument("--before", type=Path, help="also compare address coverage to a previous dfa")
     parser.add_argument("--readelf", default="readelf")
+    parser.add_argument("--fields", action="store_true", help="compare field roles and check first-pass site widths")
     parser.add_argument("--details", action="store_true", help="include per-function JSON")
     args = parser.parse_args()
     args.readelf = shutil.which(args.readelf)

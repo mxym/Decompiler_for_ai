@@ -175,9 +175,10 @@ def check(exe, root):
     rows = session([f"fields {ip:x}" for ip in starts[::2]])
     assert rows[:2] == [[(ip+8, "arg1+0x18 read32")] for ip in starts[:4:2]] and not any(rows[2:]), rows
 
-    # SysV preserves RBX, but RSI is volatile even across this tiny call.
+    # SysV preserves RBX. RSI is only known before the first call.
     for start, read, finish, expected in (("53 48 89 fb", "8b 43 18", "5b c3", [(0x1004, "arg1+0x18 read32")]),
-                                          ("56 48 89 fe", "8b 46 18", "5e c3", [])):
+                                          ("56 48 89 fe", "8b 46 18", "5e c3",
+                                           [(0x1004, "arg1+0x18 read32 (first pass)")])):
         data = elf(0)
         struct.pack_into("<Q", data, 24, 0)
         caller = loop(start, read, "e8 14000000", "85 c0", finish)
@@ -234,7 +235,10 @@ def check(exe, root):
             struct.pack_into("<Q",data,0x4a0,0x30e8)
         path.write_bytes(data)
         rows=session(["fields 1000"])
-        assert rows==([[(0x1008,"arg1+0x18 read32")]] if known else [[]]),rows
+        # The load precedes the call. An uncertain stub only invalidates
+        # the pointer on the way back to that load.
+        suffix = "" if known else " (first pass)"
+        assert rows == [[(0x1008, "arg1+0x18 read32"+suffix)]], rows
 
     # The same instruction visits quantity on one iteration and state on
     # the next. A byte step alone cannot justify naming every read quantity.
