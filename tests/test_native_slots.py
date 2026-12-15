@@ -1,8 +1,8 @@
 """Compact explanations for Win64 saves backed by PE unwind records."""
-from pathlib import Path
 import struct
 import sys
 import tempfile
+from pathlib import Path
 
 from test_native_callsite import run, text
 from test_native_query import program
@@ -43,6 +43,35 @@ def check(exe, root):
     for note in ("1005 ; saved RSI\n", "1016 ; original RSI\n", "101b ; original RBX\n"):
         result = view(code, records, note)[0]
         assert "rsp" in result and note.split("; ")[1].strip() in result, result
+
+    # Three independent copies share the first row and preserve each
+    # operand's exact width. The simple pair above keeps both anchors.
+    copies = "48 89 cb 48 89 d6 44 89 c7 "
+    lines = "rbx=rcx,rsi=rdx,edi=r8d"
+    result, detail, asm = view(copies+"44 89 c8 c3", "")
+    assert result == lines+"\nreturn r9d", result
+    assert "rsi = rdx;\nedi = r8d;" in detail and "mov edi, r8d" in asm
+    a, b, c, d = run(exe, path, ["explain 1000 1", "next", "explain 1000 1", "asm @1 3"])
+    assert text(a) == lines and text(c) == lines and a["next_skip"] == 1
+    assert b["lines"][0]["rva"] == 0x1009 and text(b) == "return r9d"
+    assert [item["rva"] for item in d["lines"]] == [0x1000, 0x1003, 0x1006]
+    # Keep prior constant substitution across a group and preserve notes.
+    small = view("31 c0 "+copies+"66 89 03 89 d8 c3", "")[0]
+    assert small.startswith(lines+"\nmem16[rbx]=0\n"), small
+    annotated = view(copies+"44 89 c8 c3", "", "1003 ; second input\n")[0]
+    assert "second input" in annotated and lines not in annotated, annotated
+    # A read or write of the earlier destination, an SP copy, a partial
+    # write and a control-flow join each break the sequence.
+    for third in ("41 89 db", "44 89 c3", "48 89 e7", "66 44 89 c7"):
+        small = view("48 89 cb 48 89 d6 "+third+" 44 89 c8 c3", "")[0]
+        assert small.startswith("rbx=rcx\nrsi=rdx\n"), small
+    joined = view("85 c9 74 03 "+copies+"44 89 c8 c3", "")[0]
+    assert lines not in joined and "\nrsi=rdx\nedi=r8d" in joined, joined
+    # Count the old entry rows against the default preview budget. The
+    # next page continues immediately after the last displayed row.
+    small = view(copies+"ff c1 ff c2 ff c3 ff c7 ff c6 "*3+"89 d8 c3", "")[0]
+    a, b = run(exe, path, ["explain entry", "next"])
+    assert a["next_skip"] == 10 and text(a)+"\n"+text(b) == small
 
     # Keep all adjustments when their carry is consumed.
     result = view(home + "89 cb 11 d3 89 d8" + restore, records)[0]

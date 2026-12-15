@@ -1,10 +1,10 @@
 """Static PE64 fixtures: opening each outline row must reach its actual code."""
 import json
-from pathlib import Path
 import struct
 import subprocess
 import sys
 import tempfile
+from pathlib import Path
 
 from test_native_query import program
 
@@ -180,6 +180,16 @@ def rich_cycle(exe, path):
         direct = json.loads(subprocess.check_output(
             [exe, path, "--explain=entry", "--gpu=off", "--json", opt], timeout=30))
         assert "outline_rows" not in direct and direct["lines"] == warm["lines"]
+    # A cycle anchor uses one row of its own. The body then charges
+    # independent entry copies against the same budget as a plain page.
+    copies = bytes.fromhex("48 89 cb 48 89 d6 44 89 c7")
+    path.write_bytes(program([copies + prefix + LOOP + b"\x89\x02\xc3"])[0])
+    for compact in (False, True):
+        page, after, body, second, _, anchor = query(
+            exe, path, ask, "next", ask + " 9", ask + " 12 9", ask, "asm @1 1", compact=compact)
+        assert page["outline_rows"] == 1 and page["next_skip"] == 9, page
+        assert page["lines"][1:] == body["lines"] and after["lines"] == second["lines"]
+        assert anchor["lines"][0]["rva"] == head + len(copies)
     for code, scope in (
         (prefix + LOOP + b"\xff\xe0", "partial: unresolved indirect jump"),
         (prefix + LOOP, "partial: extent ends at fall-through"),

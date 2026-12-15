@@ -3753,6 +3753,18 @@ std::string stored_literal(const Image &image,const FunctionCode &code,const Bod
 // supply the stride, including implicit zero extension of 32-bit loads.
 std::string move_list(const Image &image,const FunctionCode &code,const BodyRow &row) {
     auto it=code.ops.find(row.rva);
+    // Keep the operand widths and execution order on a shared row.
+    if (row.op->ops[0].type==ZYDIS_OPERAND_TYPE_REGISTER && row.op->ops[1].type==ZYDIS_OPERAND_TYPE_REGISTER) {
+        std::string text;
+        text.reserve(9*row.count);
+        for (unsigned i=0;i<row.count;++i,++it) {
+            if (i) text+=',';
+            text+=ZydisRegisterGetString(it->second.ops[0].reg.value);
+            text+='=';
+            text+=ZydisRegisterGetString(it->second.ops[1].reg.value);
+        }
+        return text;
+    }
     const unsigned m=row.op->ops[0].type==ZYDIS_OPERAND_TYPE_MEMORY ? 0 : 1;
     const auto &mem=row.op->ops[m].mem;
     std::string values;
@@ -4531,6 +4543,12 @@ void group_moves(const Image &image,const FunctionCode &code,FunctionBody &body)
                !r.op->folded && r.op->ins.operand_count_visible==2 && r.op->ins.address_width==64 &&
                !(r.op->ins.attributes&special_prefix) && !code.transfers.contains(r.rva);
     };
+    auto ensure_index=[&](std::size_t length) {
+        if (!index.empty()) return;
+        index.resize(length);
+        for (std::size_t i=0;i<length;++i) index[i]=i;
+    };
+    unsigned copies=0;
     std::size_t kept=0;
     for (std::size_t i=0;i<size;) {
         auto id=id_at(i);
@@ -4590,6 +4608,7 @@ void group_moves(const Image &image,const FunctionCode &code,FunctionBody &body)
                         .saved_input=saved,.indented=first.indented,.op=first.op,.text={}});
                 }
             }
+            if (mem.type==ZYDIS_OPERAND_TYPE_REGISTER && first.op->ops[0].type==ZYDIS_OPERAND_TYPE_REGISTER) ++copies;
         }
         // Preserve any existing move list. A literal substitution must
         // never split a run of adjacent stores into separate lines.
@@ -4597,15 +4616,53 @@ void group_moves(const Image &image,const FunctionCode &code,FunctionBody &body)
             first.op && first.op->ins.mnemonic==ZYDIS_MNEMONIC_MOV &&
             first.op->ops[0].type==ZYDIS_OPERAND_TYPE_MEMORY)
             compact_store(image,code,body,size,id,kept,stores);
-        if (n>1 && index.empty()) {
-            index.resize(size);
-            for (std::size_t j=0;j<size;++j) index[j]=j;
-        }
+        if (n>1) ensure_index(size);
         if (!index.empty() && (kept!=i || n>1)) index[kept]=id;
         ++kept;
         i+=n;
     }
     if (kept<size) index.resize(kept);
+    // Literal stores can look back across independent copies. Leave
+    // those rows intact until every store has inspected its inputs.
+    if (copies<3 || !code.partial.empty() || code.windowed || code.fragment) return;
+    std::size_t out=0;
+    for (std::size_t i=0;i<kept;) {
+        auto id=id_at(i);
+        const auto &first=body.compact_at(id);
+        unsigned n=1;
+        if (i+2<kept && plain(first) && first.op->ops[1].type==ZYDIS_OPERAND_TYPE_REGISTER) {
+            // Multiple reads of one source are fine. Never combine
+            // assignments with a dependency on an earlier write, even
+            // through an alias of another width.
+            unsigned used=0,written=0;
+            for (unsigned j=0;j<5 && i+j<kept;++j) {
+                const auto &next=body.compact_at(id_at(i+j));
+                if (j && (!plain(next) || !follows(body.compact_at(id_at(i+j-1)),next) ||
+                    next.compact_label || next.op->guard_end || next.op->loop_head || next.op->non_branch_entry)) break;
+                const auto &d=next.op->ops[0],&s=next.op->ops[1];
+                if (d.type!=ZYDIS_OPERAND_TYPE_REGISTER || s.type!=ZYDIS_OPERAND_TYPE_REGISTER ||
+                    d.size<32 || d.size!=s.size || next.saved_input || next.result_bits || next.has_action()) break;
+                const int dst=gpr_number(d.reg.value),src=gpr_number(s.reg.value);
+                if (dst<0 || src<0 || dst==4 || src==4 || dst==src ||
+                    (used&(1u<<dst)) || (written&(1u<<src))) break;
+                used|=(1u<<dst)|(1u<<src);
+                written|=1u<<dst;
+                n=j+1;
+            }
+            if (n<3) n=1;
+            else {
+                id=body.rows.size()+body.alternatives.size();
+                body.alternatives.push_back({.rva=first.rva,.kind=BodyRowKind::MoveList,
+                    .count=static_cast<std::uint8_t>(n),.compact_label=first.compact_label,
+                    .indented=first.indented,.op=first.op,.text={}});
+            }
+        }
+        if (n>1) ensure_index(kept);
+        if (out!=i || n>1) index[out]=id;
+        ++out;
+        i+=n;
+    }
+    if (out<kept) index.resize(out);
 }
 
 // Remove a whole literal setup only when the rendered load overwrites
@@ -5012,8 +5069,20 @@ NativeAnswer body_page(const Image &image, const FunctionCode &code, FunctionBod
     };
     const auto first = std::min(skip, size);
     auto end = first + std::min(limit, size - first);
-    const auto ordinary=end-std::min<std::size_t>(end-first,body.entry_savings);
-    if (preview && end<size && body.entry_savings && end>first) {
+    auto ordinary=end;
+    if (preview && end<size) {
+        // An outline already has its own budget for the original entry.
+        // Only charge copies that fit in the remaining preview. A group
+        // straddling its end still displays every assignment.
+        if (!format.overview) ordinary-=std::min<std::size_t>(end-first,body.entry_savings);
+        if (grouped) for (auto i=first;i<ordinary;++i) {
+            const auto &row=row_at(i);
+            if (row.kind==BodyRowKind::MoveList && row.op->ops[0].type==ZYDIS_OPERAND_TYPE_REGISTER &&
+                row.op->ops[1].type==ZYDIS_OPERAND_TYPE_REGISTER)
+                ordinary-=std::min<std::size_t>(ordinary-i-1,row.count-1);
+        }
+    }
+    if (ordinary<end && end>first) {
         auto stop=std::max(ordinary,first+1);
         for (auto i=first;i<end;++i) {
             const auto &row=row_at(i);
@@ -5963,7 +6032,7 @@ NativeAnswer explain_function(const Image &image, std::uint32_t start, std::opti
     const auto count=static_cast<unsigned>(outline.size());
     auto answer = assembly ? assembly_page(fmt, image, code, std::move(scope), limit-count, skip, true, recent, true)
         : body_page(image,code,*body,std::move(scope),mode,limit-count,skip,{count!=0,format.terse},
-                    overview && !count && limit==default_native_limit && (body->entry_savings || !code.switches.empty()));
+                    overview && limit==default_native_limit && (!count || code.switches.empty()));
     if (count) {
         answer.lines.insert(answer.lines.begin(),std::make_move_iterator(outline.begin()),std::make_move_iterator(outline.end()));
         answer.outline_rows=count;
