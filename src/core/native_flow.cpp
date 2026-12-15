@@ -2,6 +2,7 @@
 #include "gpu_device.hpp"
 #include "native_decode.hpp"
 #include "native_dominance.hpp"
+#include "native_field_listing.hpp"
 #include "native_dispatch_targets.hpp"
 #include "native_function.hpp"
 #include "native_local.hpp"
@@ -239,7 +240,8 @@ std::span<const std::uint8_t> extent(const Image &image, FlowRange r, unsigned i
     return bytes.first(std::min<std::size_t>(bytes.size(), count));
 }
 Code discover(const Image &image, FlowRange r, std::span<const std::uint8_t> bytes, std::span<const std::uint8_t> hints,
-              std::size_t budget, bool contiguous, bool recover_switches = true, bool listing_only = false) {
+              std::size_t budget, bool contiguous, bool recover_switches = true, bool listing_only = false,
+              TransferView view=TransferView::Full) {
     Code code;
     if (bytes.empty())
         return code;
@@ -352,14 +354,14 @@ Code discover(const Image &image, FlowRange r, std::span<const std::uint8_t> byt
             }
             proof_work+=code.ops.size();
             const bool complete=function_transfer_notes(image,regions,code.ops,code.switches,code.jumps,code.transfers,todo,
-                                                        &code.byte_tables,&code.conditional_tables,&code.call_entries);
+                                                        &code.byte_tables,&code.conditional_tables,&code.call_entries,view);
             code.labels.insert(code.labels.end(),todo.begin(),todo.end());
             if (todo.empty() && !complete) issue("unresolved indirect jump");
         }
     }
     order();
     if ((!code.switches.empty() || !code.jumps.empty()) && overlap)
-        return discover(image,r,bytes,hints,budget,contiguous,false,listing_only);
+        return discover(image,r,bytes,hints,budget,contiguous,false,listing_only,view);
     code.labels.insert(code.labels.end(),code.call_entries.begin(),code.call_entries.end());
     if (!code.switches.empty()) {
         for (const auto dest : code.labels) note_switch_entry(code.switches,dest);
@@ -2662,5 +2664,11 @@ NativeAnswer FlowSession::guards(FlowRange range, std::uint32_t target, unsigned
         out.lines.push_back({op.ip, std::move(text),context});
     }
     return out;
+}
+
+FlowListing field_listing(const Image &image,FlowRange range) {
+    const auto bytes=extent(image,range,0);
+    return discover(image,range,bytes,{},field_listing_limit,image.contiguous_code(range.start,bytes.size()),
+                    true,false,TransferView::Edges);
 }
 } // namespace dfa::native

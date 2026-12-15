@@ -2,6 +2,7 @@
 #include "native_callsite.hpp"
 #include "native_function.hpp"
 #include "native_decode.hpp"
+#include "native_field_listing.hpp"
 #include "native_slot_writes.hpp"
 #include "native_stride.hpp"
 #include "native_xref_decode.hpp"
@@ -589,6 +590,75 @@ std::optional<RetryWrite> retry_write(const Image &image,const FunctionCode &cod
     return RetryWrite{head,ip,ptr.path,v.size,ptr.offset+v.mem.disp.value};
 }
 
+// A depth-first operand cache can end in the middle of one arm, before
+// another predecessor close to the entry. Reuse its decoded operands,
+// and borrow a single instruction slot for the rest of a closed listing.
+// A borrowed instruction never supplies operand names to other queries.
+struct FieldListing {
+    const Image &image;
+    const FlowListing &source;
+    Iter missing;
+    std::span<const std::uint8_t> bytes;
+    std::vector<Iter> cached;
+    std::vector<unsigned> order;
+    std::optional<FunctionOp> scratch;
+    bool complete=false,may_loop=false;
+
+    FieldListing(const Image &image,const FlowListing &source,Iter end)
+        : image(image),source(source),missing(end) {}
+
+    bool index(FunctionCode &code,U32 entry) {
+        const auto &ops=source.ops;
+        if (source.resume || source.overlapping || !source.partial.empty() || !source.call_entries.empty() ||
+            ops.size()<=code.ops.size() || ops.size()>field_listing_limit || ops.front().ip!=entry ||
+            ops.back().ip>=*code.bound || !std::ranges::binary_search(ops,*code.resume_rva,{},&FlowInstruction::ip))
+            return false;
+        bytes=image.at(entry,true);
+        const auto length=*code.bound-entry;
+        if (bytes.size()<length || !image.contiguous_code(entry,length)) return false;
+        bytes=bytes.first(length);
+        cached.reserve(ops.size());
+        order.reserve(ops.size());
+        auto it=code.ops.begin();
+        for (const auto &item:ops) {
+            if (it!=missing && it->first<item.ip) return false;
+            if (item.flow==Flow::Call && item.target>=entry && item.target<*code.bound) return false;
+            if ((item.flow==Flow::Jump || item.flow==Flow::Conditional) && item.target==Missing) return false;
+            may_loop|=item.flow==Flow::IndirectJump || (item.target>=entry && item.target<=item.ip);
+            const auto saved=it!=missing && it->first==item.ip ? it++ : missing;
+            if (saved!=missing && !matches_listing(image,item,saved->second)) return false;
+            cached.push_back(saved);
+        }
+        return it==missing;
+    }
+
+    struct Site { U32 ip; FunctionOp *op; };
+    Site at(unsigned n) {
+        const auto &item=source.ops[n];
+        const auto ip=item.ip;
+        const auto saved=cached[n];
+        if (saved!=missing) return {ip,&saved->second};
+        auto &op=scratch.emplace();
+        const auto window=bytes.subspan(ip-source.ops.front().ip);
+        return {ip,decode_listed(image,item,window,op,intel_decoder()) ? &op : nullptr};
+    }
+
+    template<class Visit>
+    bool indirect(U32 ip,Visit visit) const {
+        if (const auto it=source.switches.find(ip);it!=source.switches.end()) {
+            if (it->second.possible()) return false;
+            it->second.each_transfer([&](U32 target,unsigned){visit(target);});
+            for (auto target:it->second.other_local) visit(target);
+            return true;
+        }
+        if (const auto it=source.jumps.find(ip);it!=source.jumps.end()) {
+            for (auto target:it->second) visit(target);
+            return true;
+        }
+        return false;
+    }
+};
+
 // When an earlier cold piece can jump back into a loop, address order
 // gives neither the incoming arguments nor the definitions at its joins.
 // Solve reaching definitions on basic blocks before assigning field names.
@@ -604,11 +674,19 @@ class LoopInputs {
         Ids effect{},input{};
         std::vector<unsigned> out,in;
         bool reached=false,queued=false,branch_target=false;
+        unsigned offset=0;
     };
     std::vector<Block> blocks;
     std::vector<unsigned> schedule;
     std::vector<Pointer> values;
     std::size_t block=0,after=0;
+    FieldListing *listing=nullptr;
+
+    FieldListing::Site last(const Block &b) {
+        if (listing) return listing->at(b.offset+b.count-1);
+        const auto it=std::next(b.begin,b.count-1);
+        return {it->first,&it->second};
+    }
 
     // An edge to a dominator necessarily returns to a block already
     // visited in this invocation. Omit just those edges for initial
@@ -665,7 +743,7 @@ class LoopInputs {
     // Compute strongly connected components in reverse postorder on
     // the transposed graph. A call that can carry a pointer into the next
     // iteration needs the same preservation check as stable_inputs().
-    void check_loop_calls(const Image &image) {
+    bool check_loop_calls(const Image &image) {
         std::vector<bool> marked(blocks.size());
         std::vector<unsigned> group;
         std::map<U32,unsigned> preserved;
@@ -688,7 +766,10 @@ class LoopInputs {
             if (group.size()==1) continue;
             for (auto id:group) {
                 auto &b=blocks[id];
-                const auto &[ip,op]=*std::next(b.begin,b.count-1);
+                if (listing && listing->source.ops[b.offset+b.count-1].flow!=Flow::Call) continue;
+                const auto [ip,at]=last(b);
+                if (!at) return false;
+                const auto &op=*at;
                 if (op.ins.meta.category!=ZYDIS_CATEGORY_CALL) continue;
                 unsigned keep=0;
                 if (op.direct && !op.destination && op.ins.mnemonic==ZYDIS_MNEMONIC_CALL &&
@@ -701,16 +782,20 @@ class LoopInputs {
                     if ((mask&~keep)&(1u<<r)) b.effect[r]=0;
             }
         }
+        return true;
     }
 
 public:
     bool active() const { return !values.empty(); }
+    std::size_t next_block() const { return after; }
 
     void prepare(const Image &image,FunctionCode &code,U32 entry,std::span<const U32> labels,
-                 const State &inputs,std::vector<Iter> &order,bool initial=false) {
-        if (!code.back_edge || code.ops.size()>12288 || code.overlap || code.fragment ||
-            (!code.partial.empty() && !code.switch_edges_closed) || !order.empty()) return;
-        order.reserve(code.ops.size());
+                 const State &inputs,std::vector<Iter> &order,bool initial=false,FieldListing *full=nullptr) {
+        if (!full && (!code.back_edge || code.ops.size()>12288 || code.overlap || code.fragment ||
+            (!code.partial.empty() && !code.switch_edges_closed) || !order.empty())) return;
+        listing=full;
+        const auto count=listing ? listing->cached.size() : code.ops.size();
+        if (!listing) order.reserve(count);
         if (initial && active()) {
             // Reuse the split function's ordered blocks and effects. Their
             // pointer values and joins belong only to the previous pass.
@@ -726,15 +811,19 @@ public:
             return;
         }
         std::vector<U32> index;
-        const auto estimate=std::min(code.ops.size(),labels.size()*2+8);
+        const auto estimate=std::min(count,labels.size()*2+8);
         index.reserve(estimate);
         blocks.reserve(estimate);
         Ids identity;
         for (unsigned r=0;r<identity.size();++r) identity[r]=r+1;
         unsigned fresh=17;
         bool head=true;
-        for (auto it=code.ops.begin();it!=code.ops.end();++it) {
-            const auto &[ip,op]=*it;
+        auto cursor=code.ops.begin();
+        for (unsigned n=0;n<count;++n) {
+            const auto it=listing ? listing->cached[n] : cursor++;
+            const auto [ip,at]=listing ? listing->at(n) : FieldListing::Site{it->first,&it->second};
+            if (!at) return;
+            const auto &op=*at;
             const auto &ins=op.ins;
             const auto kind=ins.meta.category;
             const bool target=!labels.empty() && ip==labels.front();
@@ -743,6 +832,7 @@ public:
                 index.push_back(ip);
                 blocks.push_back({it,0,identity});
                 blocks.back().branch_target=target;
+                blocks.back().offset=n;
             }
             auto &b=blocks.back();
             ++b.count;
@@ -776,9 +866,6 @@ public:
         const auto first=std::lower_bound(index.begin(),index.end(),entry);
         if (first==index.end() || *first!=entry) return;
         for (auto &b:blocks) {
-            const auto last=std::next(b.begin,b.count-1);
-            const auto &[ip,op]=*last;
-            const auto kind=op.ins.meta.category;
             bool valid=true;
             const auto add=[&](U32 dest) {
                 const auto found=std::lower_bound(index.begin(),index.end(),dest);
@@ -789,9 +876,18 @@ public:
                     blocks[to].in.push_back(static_cast<unsigned>(&b-blocks.data()));
                 }
             };
-            if (op.direct && op.destination && kind!=ZYDIS_CATEGORY_CALL) add(*op.direct);
-            else if (!op.direct && kind==ZYDIS_CATEGORY_UNCOND_BR && !indirect_edges(code,ip,add)) return;
-            if (falls(image,op)) add(ip+op.ins.length);
+            if (listing) {
+                const auto &item=listing->source.ops[b.offset+b.count-1];
+                if (item.target>=entry && item.target<*code.bound) add(item.target);
+                else if (item.flow==Flow::IndirectJump && !listing->indirect(item.ip,add)) return;
+                if (!item.stops()) add(item.ip+item.length);
+            } else {
+                const auto &[ip,op]=*std::next(b.begin,b.count-1);
+                const auto kind=op.ins.meta.category;
+                if (op.direct && op.destination && kind!=ZYDIS_CATEGORY_CALL) add(*op.direct);
+                else if (!op.direct && kind==ZYDIS_CATEGORY_UNCOND_BR && !indirect_edges(code,ip,add)) return;
+                if (falls(image,op)) add(ip+op.ins.length);
+            }
             if (!valid) return;
         }
 
@@ -816,7 +912,7 @@ public:
         }
         if (schedule.size()!=blocks.size()) return;
         std::reverse(schedule.begin(),schedule.end());
-        check_loop_calls(image);
+        if (!check_loop_calls(image)) return;
         solve(inputs,order,fresh,initial);
     }
 
@@ -857,8 +953,13 @@ private:
         values.resize(fresh);
         std::copy(inputs.begin(),inputs.end(),values.begin()+1);
         for (auto id:schedule) {
-            auto it=blocks[id].begin;
-            for (unsigned i=0;i<blocks[id].count;++i) order.push_back(it++);
+            const auto &b=blocks[id];
+            if (listing) {
+                for (unsigned i=0;i<b.count;++i) listing->order.push_back(b.offset+i);
+            } else {
+                auto it=b.begin;
+                for (unsigned i=0;i<b.count;++i) order.push_back(it++);
+            }
         }
     }
 
@@ -1887,6 +1988,7 @@ struct Project::ConditionalFields {
     std::vector<ArrayWalk> walks;
     LoopInputs graph;
     std::vector<NativeLine> rows;
+    FieldListing *listing=nullptr;
     bool homes=false,replay=false,unresolved=false;
     unsigned select_budget=512;
 
@@ -2035,6 +2137,32 @@ struct Project::ConditionalFields {
     }
 };
 
+std::size_t Project::query_fields(const Image &image,U32 entry,FunctionCode &code,const FlowListing *listing) const {
+    // An incomplete operand walk is still useful for straight-line fields.
+    // Replace it only after proving every edge of one bounded primary range.
+    if (!code.resume_rva || code.ops.size()!=4096 || !code.bound || *code.resume_rva<entry ||
+        *code.resume_rva>=*code.bound || *code.bound-entry>65536 || code.ops.begin()->first!=entry ||
+        code.fragment || code.windowed || code.overlap || code.inferred || code.automatic_types ||
+        image.project || image.go_code(entry)) return bind(image,entry,code);
+    std::optional<FlowListing> local;
+    if (!listing) listing=&local.emplace(field_listing(image,{entry,code.bound}));
+    FieldListing full{image,*listing,code.ops.end()};
+    if (!full.index(code,entry)) return bind(image,entry,code);
+
+    ConditionalFields extra;
+    extra.listing=&full;
+    bind_fields(image,entry,code,nullptr,&extra);
+    if (!full.complete) return bind(image,entry,code);
+    auto &rows=*code.observations;
+    const auto ordinary=rows.size();
+    if (extra.unresolved) {
+        extra.replay=true;
+        bind_fields(image,entry,code,nullptr,&extra);
+        rows.insert(rows.end(),std::make_move_iterator(extra.rows.begin()),std::make_move_iterator(extra.rows.end()));
+    }
+    return ordinary;
+}
+
 std::size_t Project::bind(const Image &image,U32 entry,FunctionCode &code,const FieldCall *via) const {
     // An untyped project is only bound on an explicit fields query.
     // Keep ordinary bodies and typed rendering on the normal single pass.
@@ -2066,7 +2194,8 @@ std::size_t Project::bind(const Image &image,U32 entry,FunctionCode &code,const 
 void Project::bind_fields(const Image &image,U32 entry,FunctionCode &code,const FieldCall *via,
                           ConditionalFields *extra) const {
     const bool replay=extra && extra->replay;
-    auto *loop=extra && !extra->homes ? extra : nullptr;
+    auto *listing=extra ? extra->listing : nullptr;
+    auto *loop=extra && !extra->homes && (!listing || listing->may_loop) ? extra : nullptr;
     const bool initial=loop && replay;
     auto &output=replay ? extra->rows : code.observations.emplace();
     if (code.fragment || code.overlap || code.ops.empty()) return;
@@ -2191,7 +2320,7 @@ void Project::bind_fields(const Image &image,U32 entry,FunctionCode &code,const 
     // body. An unknown switch input or back-edge discards ambiguous values.
     std::map<U32,Edge> forward;
     U32 fallthrough=entry;
-    if (!initial) for (const auto &[ip,op]:code.ops) {
+    if (!initial && !listing) for (const auto &[ip,op]:code.ops) {
         if (!sysv && !go) input_slots.observe(op);
         if (show_stores) {
             const auto kind=op.ins.meta.category;
@@ -2213,7 +2342,7 @@ void Project::bind_fields(const Image &image,U32 entry,FunctionCode &code,const 
             project_bases=false;
     }
     if (fallthrough!=Missing) show_stores=false;
-    auto order=initial || retry ? std::vector<Iter>{} : forward_order(image,code,entry,forward);
+    auto order=initial || listing || retry ? std::vector<Iter>{} : forward_order(image,code,entry,forward);
     // An acyclic graph can still contain backwards jumps to shared code.
     if (!order.empty()) loop=nullptr;
 
@@ -2233,7 +2362,7 @@ void Project::bind_fields(const Image &image,U32 entry,FunctionCode &code,const 
     };
     std::vector<ArrayWalk> local_walks;
     auto &walks=loop ? loop->walks : local_walks;
-    if (!initial && !go && code.back_edge && order.empty()) walks=array_walks(image,code);
+    if (!initial && !listing && !go && code.back_edge && order.empty()) walks=array_walks(image,code);
     for (const auto &walk:walks) {
         if (walk.argument>(sysv ? 6u : 4u) || slot(walk.base)>=16) continue;
         const auto id=static_cast<unsigned>(arrays.size());
@@ -2280,7 +2409,11 @@ void Project::bind_fields(const Image &image,U32 entry,FunctionCode &code,const 
         labels.reserve(forward.size());
         for (const auto &e:forward) labels.push_back(e.first);
     }
-    if (initial || split) {
+    if (listing) {
+        listing->order.clear();
+        loops.prepare(image,code,entry,listing->source.labels,state,order,initial,listing);
+        if (!loops.active()) return;
+    } else if (initial || split) {
         loops.prepare(image,code,entry,labels,state,order,initial);
         if (!loops.active()) {
             if (initial) return;
@@ -2300,16 +2433,25 @@ void Project::bind_fields(const Image &image,U32 entry,FunctionCode &code,const 
         next.reset();
     }
     auto cursor=code.ops.begin();
-    for (std::size_t n=0;n<code.ops.size();++n) {
-        auto current=order.empty() ? cursor++ : order[n];
-        auto &[ip,op]=*current;
-        const auto &ins=op.ins;
-        const auto m=ins.mnemonic;
+    const auto count=listing ? listing->order.size() : code.ops.size();
+    for (std::size_t n=0;n<count;++n) {
+        const auto current=listing ? listing->cached[listing->order[n]] : order.empty() ? cursor++ : order[n];
+        const auto ip=listing ? listing->source.ops[listing->order[n]].ip : current->first;
         if (loops.active()) {
+            const bool start=n==loops.next_block();
             const bool target=loops.enter(n,state);
             if (next!=ip || target) {
                 saved.clear();
                 frame=false;
+            }
+            // No typed or cross-block spill recovery is available in this
+            // view. Without a live input the rest of this block cannot
+            // create one. A first pass may still supply a loop argument.
+            if (listing && start && saved.empty() && std::ranges::none_of(state,[](auto p){return p.path;})) {
+                if (loop && !initial) loop->unresolved=true;
+                n=loops.next_block()-1;
+                next.reset();
+                continue;
             }
         } else if (!order.empty() && next && *next!=ip) {
             // A physical fall-through was deferred until its other input
@@ -2320,6 +2462,11 @@ void Project::bind_fields(const Image &image,U32 entry,FunctionCode &code,const 
             }
             next.reset();
         }
+        auto *at=listing ? listing->at(listing->order[n]).op : &current->second;
+        if (!at) return;
+        auto &op=*at;
+        const auto &ins=op.ins;
+        const auto m=ins.mnemonic;
         if (auto found=loops.active() ? forward.end() : forward.find(ip);found!=forward.end()) {
             const auto &edge=found->second;
             if (edge.expected==1 && (edge.arrivals || next==ip)) {
@@ -2423,7 +2570,7 @@ void Project::bind_fields(const Image &image,U32 entry,FunctionCode &code,const 
                 ptr={array.path};
             } else if (v.mem.index!=ZYDIS_REGISTER_NONE) {
                 if (!ptr.path || slot(v.mem.index)>=16 || v.mem.index==v.mem.base) continue;
-                if (!op.index_checked && code.ops.begin()->first==entry) resolve_index(image,code,current);
+                if (!listing && !op.index_checked && code.ops.begin()->first==entry) resolve_index(image,code,current);
                 if (op.fixed_index) displacement_bytes=op.index_displacement;
                 else {
                     // A dynamic scale is not a record size. Keep separate sites.
@@ -2764,7 +2911,7 @@ void Project::bind_fields(const Image &image,U32 entry,FunctionCode &code,const 
                 const auto no=state[slot(op.ops[0].reg.value)];
                 // Independent executions of one load in a loop can still
                 // produce different pointers even at the same static site.
-                if (yes==no && (!yes.load || !code.back_edge ||
+                if (yes==no && (!yes.load || !(listing ? listing->may_loop : code.back_edge) ||
                     (src.type==ZYDIS_OPERAND_TYPE_REGISTER && src.reg.value==op.ops[0].reg.value))) moved=yes;
                 else if (yes!=no && extra && extra->homes && !replay && code.ops.begin()->first==entry)
                     extra->selected(image,code,current,yes,no,paths);
@@ -2859,6 +3006,7 @@ void Project::bind_fields(const Image &image,U32 entry,FunctionCode &code,const 
         if (!falls(image,op)) next.reset();
     }
 
+    if (listing) listing->complete=true;
     // Report overlaps instead of selecting a union member or extending a
     // field to cover a wider vectorized load. Each width remains auditable.
     auto furthest=locations.end();
@@ -2902,7 +3050,7 @@ void Project::bind_fields(const Image &image,U32 entry,FunctionCode &code,const 
         if (show_stores) stores.append(text,id,field);
         output.push_back({field.ip,std::move(text)});
     }
-    if (!order.empty())
+    if (listing || !order.empty())
         std::stable_sort(output.begin(),output.end(),[primary=image.is_elf() ? entry : 0](const auto &a,const auto &b) {
             return std::pair{a.rva<primary,a.rva}<std::pair{b.rva<primary,b.rva};
         });

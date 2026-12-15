@@ -1,4 +1,5 @@
 #include "native_function.hpp"
+#include "native_field_listing.hpp"
 #include "native_stored_bytes.hpp"
 #include "native_choices.hpp"
 #include "native_call.hpp"
@@ -234,21 +235,10 @@ bool replay_listing(const Image &image,std::uint32_t start,std::uint32_t end,
         if (item.ip>=span.second || item.length>span.second-item.ip) return abandon();
         const auto window=span==regions.initial ? bytes.subspan(item.ip-start) : image.at(item.ip,true);
         auto &op=code.ops.try_emplace(code.ops.end(),item.ip)->second;
-        if (window.size()<item.length || !decoder.read(window.first(item.length),op.ins,op.ops) ||
-            op.ins.length!=item.length) return abandon();
-        const auto cat=op.ins.meta.category;
-        const bool direct=op.ins.raw.imm[0].is_relative &&
-            (cat==ZYDIS_CATEGORY_COND_BR || cat==ZYDIS_CATEGORY_UNCOND_BR || cat==ZYDIS_CATEGORY_CALL);
-        if (direct) {
-            const auto target=std::int64_t(item.ip)+item.length+op.ins.raw.imm[0].value.s;
-            if (target>=0 && target<image.pe.image_size) {
-                op.direct=static_cast<std::uint32_t>(target);
-                targets|=(target>=start && target<end) || (cat!=ZYDIS_CATEGORY_CALL && regions.locate(*op.direct).second);
-            }
-        }
-        op.no_return=item.no_return;
-        if (op.as_flow(item.ip,image.pe.subsystem).flow!=item.flow || item.target!=op.direct.value_or(UINT32_MAX))
-            return abandon();
+        if (!decode_listed(image,item,window,op,decoder)) return abandon();
+        if (op.direct)
+            targets|=(*op.direct>=start && *op.direct<end) ||
+                     (op.ins.meta.category!=ZYDIS_CATEGORY_CALL && regions.locate(*op.direct).second);
     }
     if (!entry) return abandon();
     code.bound=end;
@@ -5761,7 +5751,7 @@ NativeAnswer explain_function(const Image &image, std::uint32_t start, std::opti
         scope.append("; ").append(types->description());
     } else if (code.return_hint.known() && mode!=NativeMode::Fields) scope+="; "+code.return_hint.description();
     if (mode==NativeMode::Fields) {
-        const auto ordinary=code.observations ? code.observations->size() : Project{}.bind(image,start,code);
+        const auto ordinary=code.observations ? code.observations->size() : Project{}.query_fields(image,start,code,listing);
         if (!code.field_calls.empty()) {
             auto &all=*code.observations;
             const auto local=all.size();

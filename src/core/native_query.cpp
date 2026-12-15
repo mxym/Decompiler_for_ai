@@ -1022,8 +1022,12 @@ NativeAnswer query_image(const native::Image &image, const std::filesystem::path
         const native::FlowRange range{start,end};
         const bool whole=selected->end && start==entry && from.empty() && !case_index;
         const native::FlowListing *listing=nullptr;
-        if (whole && mode==NativeMode::Fields && flow && image.is_elf())
+        if (whole && mode==NativeMode::Fields && flow && (image.is_elf() || range.large_assembly())) {
             listing=flow->body_listing(range,false);
+            // Smaller PE bodies keep their existing operand walk. Only
+            // borrow the graph when the field cache cannot hold the body.
+            if (listing && !image.is_elf() && listing->ops.size()<=4096) listing=nullptr;
+        }
         if (whole && mode!=NativeMode::FunctionAssembly && mode!=NativeMode::Fields) {
             // A full rich probe would throw away the first 4096 operand
             // records on overflow. For likely multi-window bodies, build

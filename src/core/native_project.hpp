@@ -9,6 +9,7 @@ namespace dfa::native {
 struct Image;
 struct FunctionCode;
 struct FieldCall;
+struct FlowListing;
 
 // User declarations influence presentation only. The loader, function roots,
 // xref index, boundary checks and no-return decisions use the original image.
@@ -30,6 +31,7 @@ public:
     void annotate(NativeAnswer &answer,std::optional<std::uint32_t> subject) const;
     // Number of local observations preceding any conditional rows.
     std::size_t bind(const Image &image,std::uint32_t entry,FunctionCode &code,const FieldCall *via=nullptr) const;
+    std::size_t query_fields(const Image &image,std::uint32_t entry,FunctionCode &code,const FlowListing *listing) const;
     void name_values(std::uint32_t entry,const FunctionCode &code,std::span<NativeLine> fields,std::string *leaf) const;
     bool typed(std::uint32_t entry) const;
     // Only for a verified mixed signature, before ABI slot projection.
