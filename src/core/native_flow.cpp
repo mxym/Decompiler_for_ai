@@ -1306,11 +1306,18 @@ Definitions reaching_definitions(const Graph &g,const Image &image,unsigned head
     return out;
 }
 
+struct DeferredLoad {
+    OriginScan::StackRead read;
+    OriginAssumptions assumptions;
+    std::string reference;
+    std::vector<NativeLine> links;
+};
+
 // A saved argument can dominate many branches. Follow each candidate at
 // its own read, never at the later join. Show a chain only when each link
 // has a unique reaching definition all the way to a known function input.
 std::vector<NativeLine> joined_inputs(const Graph &g,const Image &image,std::uint32_t entry,std::string_view reg,
-                                     Definitions &defs,unsigned remaining) {
+                                     Definitions &defs,unsigned remaining,std::vector<DeferredLoad> &loads,unsigned offset) {
     struct Link {
         NativeLine row;
         std::string_view reg;
@@ -1351,8 +1358,22 @@ std::vector<NativeLine> joined_inputs(const Graph &g,const Image &image,std::uin
             scan.expand_operands=false;
             auto one=local_query(image,NativeMode::Origin,entry,row.rva,wanted,1,path,false,&scan);
             --remaining;
-            if (scan.pending.empty() || scan.uncertain || scan.needs_operand_paths ||
-                one.lines.size()!=1 || one.lines.front().text!=row.text) break;
+            if (one.lines.size()!=1 || one.lines.front().text!=row.text) break;
+            if (scan.stack_read && loads.size()<4) {
+                // A stack reload may itself supply the base of the selected
+                // load. Only publish its links after proving the stack source.
+                auto &load=loads.emplace_back();
+                load.read=*scan.stack_read;
+                load.read.row=offset+static_cast<unsigned>(&writer-defs.lines.data());
+                load.assumptions=assumptions;
+                if (count) load.reference=links[0].reference();
+                for (unsigned i=0;i<count;++i) {
+                    auto &link=load.links.emplace_back(links[i].row);
+                    link.text.insert(0,"input: ");
+                    if (i+1<count) link.text+=links[i+1].reference();
+                }
+            }
+            if (scan.pending.empty() || scan.uncertain || scan.needs_operand_paths) break;
             wanted=scan.pending;
             const auto &ops=g.code.ops;
             const auto pos=std::lower_bound(ops.begin(),ops.end(),row.rva,
@@ -1378,14 +1399,14 @@ std::vector<NativeLine> joined_inputs(const Graph &g,const Image &image,std::uin
 }
 
 NativeAnswer join_origin(const Graph &g,const Image &image,unsigned header,std::uint32_t entry,
-                         std::string_view reg,bool known_entry,bool base) {
+                         std::string_view reg,bool known_entry,bool base,std::vector<DeferredLoad> &loads,unsigned offset) {
     NativeAnswer out;
     std::vector<NativeLine> inputs;
     if (auto loop=loop_origin(g,image,header,entry,reg,known_entry)) out=std::move(*loop);
     else {
         unsigned remaining=512;
         auto defs=reaching_definitions(g,image,header,g.blocks[header].first,entry,reg,known_entry,remaining);
-        if (known_entry && !defs.bounded && remaining) inputs=joined_inputs(g,image,entry,reg,defs,remaining);
+        if (known_entry && !defs.bounded && remaining) inputs=joined_inputs(g,image,entry,reg,defs,remaining,loads,offset);
         out.lines=std::move(defs.lines);
         out.scope="reaching definitions at control-flow join";
         if (defs.bounded) out.scope+="; partial: predecessor search budget";
@@ -1398,6 +1419,183 @@ NativeAnswer join_origin(const Graph &g,const Image &image,unsigned header,std::
         out.lines.push_back(std::move(row));
     }
     return out;
+}
+
+// Number just the predecessors of the load. Keep the whole first block
+// only if a previous iteration can contribute writes from after the load.
+std::optional<StackOrigin> stack_predecessors(const Graph &g,const Image &image,std::uint32_t entry,
+                                             std::uint32_t ip,const OriginScan::StackRead &read,unsigned &remaining) {
+    std::array<unsigned,64> ids;
+    std::array<StackBlock,64> blocks;
+    ids[0]=g.block_at(ip);
+    if (ids[0]==missing) return {};
+    unsigned size=1,edges=256;
+    bool cycle=false;
+    for (unsigned i=0;i<size;++i) {
+        const auto &b=g.blocks[ids[i]];
+        blocks[i].code=std::span(g.code.ops).subspan(b.first,b.last-b.first+1);
+        for (const auto pred:g.predecessors(ids[i])) {
+            if (!edges) return {};
+            --edges;
+            const auto id=std::find(ids.begin(),ids.begin()+size,pred)-ids.begin();
+            if (id==size) {
+                if (size==ids.size()) return {};
+                ids[size++]=pred;
+            }
+            cycle|=!id;
+            blocks[i].parents|=UINT64_C(1)<<id;
+        }
+    }
+    auto &code=blocks[0].code;
+    const auto load=static_cast<unsigned>(std::lower_bound(code.begin(),code.end(),ip,
+        [](const Op &op,std::uint32_t at) {return op.ip<at;})-code.begin());
+    if (!cycle) code=code.first(load+1);
+    return stack_origin(image,entry,std::span(blocks).first(size),load,read,remaining);
+}
+
+// Resolve the register at the store. The prefix may itself end in a
+// stack load, e.g. a copy from an argument home into a local variable.
+bool store_input(const Graph &g,const Image &image,std::uint32_t entry,StackOrigin::Store &store,
+                 unsigned &remaining,OriginAssumptions &assumptions,std::vector<NativeLine> &inputs,bool nested=false) {
+    if (store.immediate) return true;
+    if (store.reg==ZYDIS_REGISTER_NONE || !remaining) return false;
+    const auto ip=store.line.rva;
+    const auto reg=ZydisRegisterGetString(store.reg);
+    const auto &ops=g.code.ops;
+    auto pos=static_cast<unsigned>(std::lower_bound(ops.begin(),ops.end(),ip,
+        [](const Op &op,std::uint32_t at) {return op.ip<at;})-ops.begin());
+    auto id=g.owner[pos];
+    std::array<std::uint32_t,128> history;
+    auto begin=history.size();
+    bool reached=false;
+    while (begin && remaining) {
+        const auto first=g.blocks[id].first;
+        while (pos>first && begin && remaining) {
+            history[--begin]=ops[--pos].ip;
+            --remaining;
+        }
+        if (pos!=first) break;
+        const auto pred=g.predecessors(id);
+        if (ops[first].ip==entry) {reached=pred.empty(); break;}
+        if (pred.size()!=1) break;
+        id=pred.front();
+        pos=g.blocks[id].last+1;
+    }
+    OriginScan scan;
+    scan.expand_select=false;
+    scan.expand_operands=false;
+    scan.join_call_inputs=false;
+    auto source=local_query(image,NativeMode::Origin,entry,ip,reg,3,std::span(history).subspan(begin),reached,&scan);
+    if (source.limited || !source.error.empty() || scan.needs_operand_paths) return false;
+    auto &rows=source.lines;
+    if (scan.possible_return) {
+        if (rows.size()!=1) return false;
+        // The call precedes this save, but it need not define the register.
+        store.line.text+=" ; after +0x"+hex_rva(rows.front().rva);
+        rows.front().text.insert(0,"prior: ");
+        inputs.push_back(std::move(rows.front()));
+        assumptions.merge(scan.assumptions);
+        return false;
+    }
+    if (!scan.stack_read && !scan.uncertain && !scan.pending.empty() && !reached && remaining && begin) {
+        auto defs=reaching_definitions(g,image,id,pos,entry,scan.pending,true,remaining);
+        if (defs.incoming && !defs.unknown && !defs.bounded && defs.lines.size()==1) {
+            auto &line=rows.empty() ? store.line : rows.back();
+            line.text+=(scan.pending_base ? " ; base: " : " ; ")+defs.lines.front().text;
+            assumptions.merge(defs.assumptions);
+            scan.pending={};
+            if (rows.empty()) {assumptions.merge(scan.assumptions); return true;}
+        }
+    }
+    if (rows.empty() || (scan.uncertain && !scan.stack_read)) return false;
+    assumptions.merge(scan.assumptions);
+    if (rows.size()==1 && rows.front().text.starts_with("entry ")) {
+        store.line.text+=" ; "+rows.front().text;
+        return true;
+    }
+    bool complete=!scan.uncertain && scan.pending.empty() && !scan.needs_stack_path;
+    std::vector<NativeLine> earlier;
+    if (!nested && scan.stack_read && scan.stack_read->row+1==rows.size() && remaining) {
+        auto prior=stack_predecessors(g,image,entry,rows.back().rva,*scan.stack_read,remaining);
+        if (prior && !prior->incoming.empty()) {
+            rows.back().text+=prior->incoming;
+            assumptions.call_frame|=prior->assumes_call_frame;
+            complete=true;
+        } else if (prior && prior->stores.size()==1 && prior->stores.front().line.rva!=ip) {
+            auto &copy=prior->stores.front();
+            rows.back().text+=" ; stack from +0x"+hex_rva(copy.line.rva);
+            assumptions.call_frame|=prior->assumes_call_frame;
+            complete=store_input(g,image,entry,copy,remaining,assumptions,earlier,true);
+            earlier.insert(earlier.begin(),std::move(copy.line));
+        }
+    }
+    store.line.text+=" ; from +0x"+hex_rva(rows.front().rva);
+    for (auto &row:rows) {
+        if (!row.text.starts_with("stack store: "))
+            row.text.insert(0,row.text.starts_with("base: ") ? "input " : "input: ");
+        inputs.push_back(std::move(row));
+    }
+    for (auto &row:earlier) inputs.push_back(std::move(row));
+    return complete;
+}
+
+void joined_stack(const Graph &g,const Image &image,std::uint32_t entry,std::span<DeferredLoad> loads,
+                  NativeAnswer &out,unsigned limit) {
+    unsigned remaining=768,room=8;
+    bool unresolved=false;
+    for (auto &load:loads) {
+        const auto &read=load.read;
+        if (read.row>=out.lines.size() || !remaining) break;
+        const auto ip=load.links.empty() ? out.lines[read.row].rva : load.links.back().rva;
+        auto source=stack_predecessors(g,image,entry,ip,read,remaining);
+        if (!source) continue;
+        std::vector<NativeLine> extra;
+        auto add=[&](NativeLine &row) {
+            // A loop can feed a value back into the same slot. Reuse the
+            // instruction already shown, retaining different byte labels.
+            auto same=[&](const NativeLine &line) {
+                if (row.rva!=line.rva || row.reader_entry!=line.reader_entry) return false;
+                std::string_view text=row.text;
+                if (text.starts_with("input: ")) text.remove_prefix(7);
+                else if (text.starts_with("input base: ")) text.remove_prefix(6);
+                return line.text==row.text || line.text==text;
+            };
+            if (std::ranges::none_of(extra,same) && std::ranges::none_of(out.lines,same))
+                extra.push_back(std::move(row));
+        };
+        auto note=std::move(source->incoming);
+        for (const auto &store:source->stores) {
+            note+=note.empty() ? (source->stores.size()==1 ? " ; stack from " : " ; possible stores ") : ", ";
+            note+="+0x"+hex_rva(store.line.rva);
+        }
+        if (!load.links.empty()) {
+            load.links.back().text+=note;
+            note=std::move(load.reference);
+            for (auto &row:load.links) add(row);
+        }
+        auto assumptions=load.assumptions;
+        assumptions.call_frame|=source->assumes_call_frame;
+        bool unknown=false;
+        for (auto &store:source->stores) {
+            std::vector<NativeLine> inputs;
+            if (!store_input(g,image,entry,store,remaining,assumptions,inputs)) unknown=true;
+            add(store.line);
+            for (auto &input:inputs) add(input);
+        }
+        if (extra.size()>room || out.lines.size()+extra.size()>limit) continue;
+        room-=static_cast<unsigned>(extra.size());
+        out.lines[read.row].text+=note;
+        for (auto &row:extra) out.lines.push_back(std::move(row));
+        constexpr std::string_view missing_stack="; stack value unresolved";
+        if (out.scope.ends_with(missing_stack)) {
+            out.scope.resize(out.scope.size()-missing_stack.size());
+            constexpr std::string_view local="known predecessor path";
+            if (out.scope.starts_with(local)) out.scope.replace(0,local.size(),"stack definitions at control-flow join");
+        }
+        assumptions.note(out,image);
+        unresolved|=unknown;
+    }
+    if (unresolved && out.scope.find("sources unresolved")==out.scope.npos) out.scope+="; earlier source unresolved";
 }
 } // namespace
 struct FlowSession::State {
@@ -2389,6 +2587,7 @@ NativeAnswer FlowSession::local(FlowRange range, std::uint32_t target, NativeMod
             result=std::move(*paths);
             source.pending={};
             source.xmm_pending.clear();
+            source.stack_read.reset();
         }
     }
     if (!source.xmm_pending.empty()) {
@@ -2396,8 +2595,11 @@ NativeAnswer FlowSession::local(FlowRange range, std::uint32_t target, NativeMod
             xmm_predecessors(g,state->image,block,range.start,source.xmm_pending,function_entry,result);
         else if (!begin) result.scope+=repeats.empty() ? "; partial: 128-instruction history" : "; partial: local history budget";
     }
+    std::vector<DeferredLoad> loads;
+    if (join && source.stack_read) loads.emplace_back().read=*source.stack_read;
     if (join && !source.pending.empty() && g.code.partial.empty()) {
-        auto extra=join_origin(g,state->image,block,range.start,source.pending,function_entry,source.pending_base);
+        auto extra=join_origin(g,state->image,block,range.start,source.pending,function_entry,source.pending_base,
+                               loads,static_cast<unsigned>(result.lines.size()));
         result.scope=std::move(extra.scope);
         source.assumptions.note(result,state->image);
         for (auto &row : extra.lines) {
@@ -2405,6 +2607,8 @@ NativeAnswer FlowSession::local(FlowRange range, std::uint32_t target, NativeMod
             result.lines.push_back(std::move(row));
         }
     }
+    if (!loads.empty() && function_entry && g.code.partial.empty() && !g.code.overlapping && !state->image.go_code(range.start))
+        joined_stack(g,state->image,range.start,loads,result,limit);
     for (const auto &run:repeats) {
         for (auto &row:result.lines) if (row.rva==run.last)
             row.text+=" ("+std::to_string(run.count)+" consecutive, first +0x"+hex_rva(run.first)+")";

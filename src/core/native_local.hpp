@@ -32,6 +32,10 @@ struct OriginAssumptions {
 };
 struct ReturnPaths;
 struct OriginScan {
+    // The exact byte slice of a load whose full frame was outside the
+    // linear history. A query for AH can need just byte 1 of a MOV.
+    struct StackRead {unsigned row,bits,byte;};
+    std::optional<StackRead> stack_read;
     struct StackInput {
         std::int64_t offset;
         unsigned bits;
@@ -55,6 +59,7 @@ struct OriginScan {
     unsigned xmm_lanes=0;
     bool pending_base = false;
     bool first_write_only = false;
+    bool possible_return = false;
     bool expand_select = true;
     bool expand_operands = true;
     bool join_call_inputs = true;
@@ -66,6 +71,25 @@ struct OriginScan {
     OriginAssumptions assumptions;
     bool uncertain = false;
 };
+
+struct FlowInstruction;
+struct StackBlock {
+    std::span<const FlowInstruction> code;
+    std::uint64_t parents=0;
+};
+struct StackOrigin {
+    struct Store {
+        NativeLine line;
+        ZydisRegister reg;
+        bool immediate;
+    };
+    std::vector<Store> stores;
+    std::string incoming;
+    bool assumes_call_frame=false;
+};
+// Block 0 contains the read. The other blocks form its predecessor closure.
+std::optional<StackOrigin> stack_origin(const Image &image,std::uint32_t entry,std::span<const StackBlock> blocks,
+                                        unsigned load,const OriginScan::StackRead &read,unsigned &remaining);
 
 struct LoopEffect {
     bool proved = false;

@@ -1,0 +1,167 @@
+"""Static stack provenance across joins and loops. The fixtures never execute."""
+import struct
+import sys
+import tempfile
+from pathlib import Path
+
+from test_native_elf import image as elf_image
+from test_native_origin_joins import session, text
+from test_native_query import program
+
+
+def check_joins(exe, path):
+    save = "48 89 4c 24 08 "
+    load = "48 8b 44 24 08 "
+    gate = "45 85 c0 74 01 90 "
+    both = gate + "45 85 c9 74 01 90 "
+    frame = "55 48 89 e5 48 83 ec 30 "
+    finish = "48 83 c4 30 5d "
+    cases = {
+        "home": save+both+load,
+        "untouched": both+load,
+        "argument": both+"48 8b 44 24 28",
+        "mixed": gate+"85 d2 74 05 48 89 4c 24 28 48 8b 44 24 28",
+        # A save through RSP and a reload through RBP designate the same home.
+        "frame": save+frame+both+"48 8b 45 10 "+finish,
+        "nested": frame+"48 89 4d 10 "+both+"48 8b 45 10 48 89 45 f8 "+both+"48 8b 45 f8 "+finish,
+        "reused": frame+"48 89 4d f8 "+both+"48 89 55 f8 "+both+"48 8b 45 f8 "+finish,
+        "after_call": frame+"ff d0 48 89 45 f8 "+both+"48 8b 45 f8 "+finish,
+        "unknown_call": save+frame+gate+"85 d2 74 02 ff d0 48 8b 45 10 "+finish,
+        "frame_changed": save+frame+gate+"45 85 c9 74 03 48 89 d5 48 8b 45 10 "+finish,
+        "sp_changed": save+gate+"45 85 c9 74 04 48 83 ec 08 "+load,
+        # The optional second store uses a different RSP displacement.
+        "two": save+gate+"85 d2 74 0d 48 83 ec 08 4c 89 44 24 10 48 83 c4 08 "+load,
+        "partial": save+gate+"85 d2 74 04 88 54 24 09 "+load,
+        "other": save+gate+"85 d2 74 04 88 54 24 10 "+load,
+        "unknown": save+gate+"85 d2 74 02 89 02 "+load,
+        "unknown_index": save+both+"89 54 c4 10 "+load,
+        "bounded_index": save+both+"83 e0 03 89 54 c4 10 "+load,
+        "possible_index": save+both+"83 e0 03 89 54 c4 08 "+load,
+        "byte": save+both+"0f b6 44 24 08",
+        "signed": save+both+"0f be 44 24 08",
+        # Both loads share one save. The reads precede the join.
+        "shared": save+"85 d2 74 07 "+load+"eb 05 "+load,
+        "pointer": save+load+"48 8b 40 20 "+gate,
+        "shared_pointer": save+"4c 8b 54 24 08 85 d2 74 06 49 8b 42 08 eb 04 49 8b 42 18",
+        "earlier_unknown": save+"85 d2 74 04 b0 01 eb 05 "+load,
+        # The load runs before the next store, even in the block containing
+        # the loop latch. A missing initial save must not become a proof.
+        "loop": save+load+"48 89 54 24 08 41 ff c8 75 f1",
+        "uninitialized": load+"48 89 54 24 08 41 ff c8 75 f1",
+        "invariant": save+load+"41 ff c8 75 f6",
+        "late_byte": save+load+"88 54 24 09 41 ff c8 75 f2",
+        "loop_copy": frame+"48 89 4d f8 48 8b 45 f8 48 8d 50 04 48 89 55 f8 41 ff c8 75 ef "+finish,
+        # R10 starts disjoint, then aliases the read slot on a later lap.
+        "late_alias": "4c 8d 54 24 10 "+save+load+"49 89 12 4c 8d 54 24 08 41 ff c8 75 ee",
+        "stable_alias": "4c 8d 54 24 10 "+save+load+"49 89 12 4c 8d 54 24 10 41 ff c8 75 ee",
+        "too_many": save+gate*35+load,
+        "too_many_stores": save+"85 c9 74 05 48 89 54 24 08 "*4+load,
+    }
+    bodies = [bytes.fromhex(code+" c3") for code in cases.values()]
+    data, starts = program(bodies)
+    path.write_bytes(data)
+    start = dict(zip(cases, starts))
+    end = {name: start[name]+len(body)-1 for name, body in zip(cases, bodies)}
+
+    def command(name, reg="rax"):
+        return f"origin {end[name]:x},{reg}"
+
+    results = dict(zip(cases, session(exe, path, *(command(k) for k in cases))))
+    for name in ("home", "frame", "nested", "other", "bounded_index", "shared", "pointer", "shared_pointer",
+                 "earlier_unknown", "invariant", "stable_alias"):
+        answer = results[name]
+        assert str(answer).count("entry rcx (Win64 arg1)") == 1, (name, answer)
+    for name in ("untouched", "mixed", "frame_changed", "sp_changed", "partial", "unknown",
+                 "unknown_index", "unknown_call", "possible_index", "uninitialized", "late_byte", "late_alias",
+                 "too_many", "too_many_stores"):
+        answer = results[name]
+        assert "stack store:" not in str(answer) and "entry rcx" not in str(answer), (name, answer)
+    assert "Win64 arg5 slot" in str(results["argument"])
+    assert "arg5 slot" not in str(results["mixed"])
+    assert "additional sources unresolved" in results["earlier_unknown"]["scope"]
+    assert "stack value unresolved" not in results["home"]["scope"]
+    assert "entry rcx" not in str(results["reused"]) and "entry rdx" in str(results["reused"])
+    assert str(results["nested"]).count("stack store:") == 2
+    after_call = results["after_call"]
+    assert " ; after +0x" in str(after_call) and "unresolved" in after_call["scope"], after_call
+    assert "entry " not in str(after_call) and "assumes Win64 call frame" in after_call["scope"]
+    for name, other in (("two", "r8"), ("loop", "rdx")):
+        answer = results[name]
+        assert "possible stores " in str(answer) and str(answer).count("stack store:") == 2, answer
+        assert "entry rcx" in str(answer) and f"entry {other} " in str(answer), answer
+    for name in ("shared", "shared_pointer"):
+        assert str(results[name]).count("stack store:") == 1 and len(results[name]["lines"]) >= 3
+    assert str(results["shared_pointer"]).count("base from ") == 2
+    assert str(results["shared_pointer"]).count("input: mov r10, [rsp") == 1
+    high, low, overwritten, zero, signed = session(exe, path, command("home", "ah"), command("partial", "al"),
+                                                    command("partial", "ah"), command("byte", "ah"), command("signed", "ah"))
+    assert "entry ch" in str(high) and "entry cl" in str(low)
+    # A byte store can fully define AH on one arm while being too narrow
+    # for RAX. Both reaching bytes are known, and AL only sees the first.
+    assert "possible stores " in str(overwritten) and "entry ch" in str(overwritten) and "entry dl" in str(overwritten)
+    assert "zero-extended bits" in str(zero) and "entry cl" not in str(zero) and "entry cl" in str(signed)
+
+    loop, interior = session(exe, path, command("loop_copy", "rdx"), command("home")+f" 64 0 {start['home']+5:x}")
+    assert "possible stores " in str(loop) and "entry rcx" in str(loop)
+    assert len({line["rva"] for line in loop["lines"]}) == len(loop["lines"]), loop
+    assert "stack store:" not in str(interior) and "entry rcx" not in str(interior)
+
+    # A later page should open the real store even if two loads share it.
+    for compact in (False, True):
+        first, second, last, raw, again = session(exe, path, command("shared")+" 1", "next", "next",
+                                                  "asm @1 1", command("shared"), compact=compact)
+        assert first["lines"]+second["lines"]+last["lines"] == again["lines"] == results["shared"]["lines"]
+        assert raw["lines"][0]["rva"] == start["shared"] and text(raw) == ["mov [rsp+0x08], rcx"]
+
+
+def check_helpers(exe, path):
+    frame = "55 48 89 e5 "
+    end = " 5d c3"
+    helpers = {
+        "home": frame+"48 89 55 10"+end,
+        "local": frame+"48 83 ec 10 48 89 55 f8 48 83 c4 10"+end,
+        "alias": frame+"4c 8d 55 10 49 89 12"+end,
+        "caller": frame+"48 89 55 30"+end,
+        "alias_caller": frame+"4c 8d 55 30 49 89 12"+end,
+        "unknown": frame+"48 89 02"+end,
+        "bad_restore": frame+"88 55 00"+end,
+        "pop_bytes": frame+"5d c2 08 00",
+        "shadow": frame+"48 89 55 10"+end,
+    }
+    for name, code in helpers.items():
+        # A home in the helper begins at the caller's current RSP.
+        off = "00" if name == "shadow" else "20"
+        caller = bytes.fromhex(f"48 83 ec 38 48 89 4c 24 {off} e8 00 00 00 00 "
+                               f"48 8b 44 24 {off} 48 83 c4 38 c3")
+        data, starts = program([caller, bytes.fromhex(code)])
+        struct.pack_into("<i", data, 0x20a, starts[1]-0x100e)
+        path.write_bytes(data)
+        answer, = session(exe, path, "origin 1017,rax")
+        known = name in ("home", "local", "alias")
+        assert ("entry rcx (Win64 arg1)" in str(answer)) == known, (name, answer)
+        assert ("stack store:" in str(answer)) == known, (name, answer)
+
+    # A SysV leaf may use bytes below RSP. Its write and the pushed return
+    # address both overlap the caller's red zone, but not its allocated spill.
+    for off, known in (("08", True), ("e8", False), ("f8", False)):
+        data = elf_image()
+        caller = bytes.fromhex(f"48 83 ec 18 48 89 7c 24 {off} e8 12 00 00 00 "
+                               f"48 8b 44 24 {off} 48 83 c4 18 c3")
+        helper = bytes.fromhex(frame+"48 89 7d f8"+end)
+        data[0x200:0x200+len(caller)] = caller
+        data[0x220:0x220+len(helper)] = helper
+        struct.pack_into("<Q", data, 24, 0)
+        for table in (0x400, 0x500):
+            struct.pack_into("<Q", data, table+24+16, len(caller))
+            struct.pack_into("<Q", data, table+48+16, len(helper))
+        path.write_bytes(data)
+        answer, = session(exe, path, "origin 1017,rax")
+        assert ("entry rdi (SysV integer arg1)" in str(answer)) == known, (off, answer)
+
+
+if __name__ == "__main__":
+    with tempfile.TemporaryDirectory() as tmp:
+        exe = Path(sys.argv[1]).resolve()
+        check_joins(exe, Path(tmp)/"joins.dll")
+        check_helpers(exe, Path(tmp)/"helper.bin")
+    print("[PASS] cross-block stack origins, loop stores and helper frame effects")
