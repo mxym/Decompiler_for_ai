@@ -21,6 +21,8 @@
 | `--handlers=RVA` | 在函数入口列出异常表。在函数内指定一条指令时，按已恢复的保护区间筛选。会话中可用 `handlers 函数` → `explain @1` 或 `function-asm @1` |
 | `--function-asm=A,B,C` | 按输入顺序返回各函数的汇编页。每个地址独立使用行数、分页和覆盖说明 |
 
+在 `explain` 中，`mem32[rcx]=b"TEST"` 表示从 `rcx` 开始依次写入 `54 45 53 54` 四个字节。`b"…"` 按实际内存顺序显示，不附加结尾的零字节。`decompile` 和 `function-asm` 保留对应的数值或原指令。
+
 会话中输入 `calls entry` 可直接查看被调用方。把行中的导出名或 `+0x…` 传给 `explain` 可打开目标，`asm @1` 可核对首行的调用指令。Windows CFG 分派槽显示 `CFG dispatch via rax`。能追到调用时传入的函数地址时，箭头指向该地址。加载器维护的槽仍按原位置查询引用。`noreturn` 表示调用后没有正常返回到下一条指令的路径。异常处理和中断续行单独判断。
 
 遇到跳出当前函数范围的条件分支，`explain` 会从跳转落点确认短路径末端的调用。例如 `if (ecx) __throw_length_error via +0x1044` 表示条件成立时跳到 `+0x1044`，那里准备参数并调用该导入函数。`asm +0x1044` 可直接查看这段代码。抛异常会结束当前正常路径，调用方仍可能捕获异常。`if (mem8[rcx]) int3` 表示条件断点，覆盖说明仍保留 `partial: interrupt transfer`。

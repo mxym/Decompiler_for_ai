@@ -257,7 +257,8 @@ bool independent_result(const FunctionCode &code,bool include_jumps=false,bool i
 std::optional<std::string> leaf_return(FunctionCode &code, std::uint32_t entry, bool sysv,
                                        std::vector<NativeLine> &fields,const Image *image=nullptr,
                                        unsigned declared_width=0);
-std::vector<NativeLine> field_stores(const FunctionCode &code,std::uint32_t entry,bool sysv);
+std::vector<NativeLine> field_stores(const FunctionCode &code,std::uint32_t entry,bool sysv,
+                                     std::vector<NativeLine> *compact);
 struct FloatResult { unsigned bits=0; bool file_constants=false; };
 unsigned floating_written(const FunctionOp &op,unsigned prior,unsigned width);
 std::optional<std::string> float_leaf(const Image &image, const FunctionCode &code, std::uint32_t entry,

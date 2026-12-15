@@ -1,4 +1,5 @@
 #include "native_function.hpp"
+#include "native_stored_bytes.hpp"
 #include "native_choices.hpp"
 #include "native_call.hpp"
 #include "native_callsite.hpp"
@@ -3655,6 +3656,52 @@ std::string vector_expression(const Image &image,const FunctionCode &code,const 
     return symbol=='~' ? a+"=~"+a+"&"+b : a+symbol+"="+b;
 }
 
+// A printable number could be a mask or an arithmetic constant. Change
+// the spelling of a register definition only if the first use actually
+// writes every byte to memory, with no alternative entry on the way.
+bool stored_verbatim(const Image &image,const FunctionCode &code,std::uint32_t ip,const FunctionOp &seed) {
+    auto it=code.ops.find(ip);
+    if (it==code.ops.end() || &it->second!=&seed) return false;
+    const auto &dst=seed.ops[0];
+    const auto reg=full_register(dst.reg.value);
+    if (reg<ZYDIS_REGISTER_RAX || reg>ZYDIS_REGISTER_R15 || reg==ZYDIS_REGISTER_RSP) return false;
+    auto next=ip+seed.ins.length;
+    ZydisDecodedOperand scratch[ZYDIS_MAX_OPERAND_COUNT];
+    for (unsigned n=0;n<16 && ++it!=code.ops.end();++n) {
+        const auto &[at,op]=*it;
+        const auto &ins=op.ins;
+        if (at!=next || op.incoming || op.non_branch_entry || op.remote_label || op.no_return ||
+            ins.meta.branch_type!=ZYDIS_BRANCH_TYPE_NONE || terminal_instruction(ins,image.pe.subsystem)) break;
+        next+=ins.length;
+        if (ins.mnemonic==ZYDIS_MNEMONIC_NOP) continue;
+        if (ins.mnemonic==ZYDIS_MNEMONIC_MOV && ins.operand_count_visible==2 &&
+            op.ops[0].type==ZYDIS_OPERAND_TYPE_MEMORY && op.ops[0].size==dst.size &&
+            op.ops[1].type==ZYDIS_OPERAND_TYPE_REGISTER && op.ops[1].reg.value==dst.reg.value &&
+            !uses_address(op.ops[0],reg)) return true;
+        const auto args=data_operands(image,at,op,scratch);
+        if (!args.data()) break;
+        for (const auto &a:args)
+            if ((a.type==ZYDIS_OPERAND_TYPE_REGISTER && full_register(a.reg.value)==reg) ||
+                uses_address(a,reg)) return false;
+    }
+    return false;
+}
+
+std::string stored_literal(const Image &image,const FunctionCode &code,const BodyRow &row) {
+    const auto &op=*row.op;
+    if (op.ins.mnemonic!=ZYDIS_MNEMONIC_MOV || op.ins.operand_count_visible!=2 ||
+        op.ops[1].type!=ZYDIS_OPERAND_TYPE_IMMEDIATE || op.ops[1].imm.is_relative ||
+        op.names || image.project || row.result_bits) return {};
+    const auto &dst=op.ops[0];
+    auto text=byte_literal(op.ops[1].imm.value.u,dst.size);
+    if (text.empty()) return {};
+    if (dst.type!=ZYDIS_OPERAND_TYPE_MEMORY && (dst.type!=ZYDIS_OPERAND_TYPE_REGISTER ||
+        !stored_verbatim(image,code,row.rva,op))) return {};
+    const auto lhs=value(image,row.rva,op,dst);
+    if (lhs.empty()) return {};
+    return lhs+'='+text;
+}
+
 // A list gives starting offsets in execution order. Register widths
 // supply the stride, including implicit zero extension of 32-bit loads.
 std::string move_list(const Image &image,const FunctionCode &code,const BodyRow &row) {
@@ -3668,7 +3715,8 @@ std::string move_list(const Image &image,const FunctionCode &code,const BodyRow 
         const auto &v=it->second.ops[1-m];
         if (v.type==ZYDIS_OPERAND_TYPE_IMMEDIATE) {
             literals=true;
-            values+=value(image,it->first,it->second,v);
+            auto bytes=byte_literal(v.imm.value.u,row.op->ops[m].size);
+            values+=bytes.empty() ? value(image,it->first,it->second,v) : bytes;
         } else values+=ZydisRegisterGetString(v.reg.value);
     }
     auto slots="["+reg(mem.base)+(mem.disp.value<0 ? "" : "+")+std::to_string(mem.disp.value)+
@@ -3734,7 +3782,9 @@ const std::string &render_row(const Image &image, const FunctionCode &code, Func
                 row.text=vector_lanes(image,row.rva,op,ip,last);
             } else if (row.kind==BodyRowKind::Statement && row.compact_count==2 &&
                        last.ins.mnemonic==ZYDIS_MNEMONIC_MOV && op.ops[0].type==ZYDIS_OPERAND_TYPE_REGISTER) {
-                row.text=value(image,ip,last,last.ops[0],last.ops[1].size)+"="+statement(image,row.rva,op,true);
+                auto source=stored_literal(image,code,row);
+                if (source.empty()) source=statement(image,row.rva,op,true);
+                row.text=value(image,ip,last,last.ops[0],last.ops[1].size)+"="+source;
             } else if (row.kind==BodyRowKind::Statement && op.ops[0].type==ZYDIS_OPERAND_TYPE_MEMORY) {
                 row.text=value(image,row.rva,op,op.ops[0])+".."+value(image,ip,last,last.ops[0],last.ops[0].size)+
                          "="+value(image,row.rva,op,op.ops[1]);
@@ -3794,6 +3844,11 @@ const std::string &render_row(const Image &image, const FunctionCode &code, Func
                     const bool named=op.names && !op.names->field.empty();
                     const unsigned implied=compact && !row.result_bits && (cast || !named) ? bits : 0;
                     rhs=pointer ? value(image,ip,op,input,implied,base) : value(image,row.rva,first,input,implied);
+                    if (compact && !pointer && !image.project && m==ZYDIS_MNEMONIC_MOV &&
+                        dst.type==ZYDIS_OPERAND_TYPE_MEMORY && input.type==ZYDIS_OPERAND_TYPE_IMMEDIATE) {
+                        auto bytes=byte_literal(input.imm.value.u,dst.size);
+                        if (!bytes.empty()) rhs=std::move(bytes);
+                    }
                     if (cast) rhs=std::string(m==ZYDIS_MNEMONIC_MOVZX ? "u" : "i")+std::to_string(bits)+"("+rhs+")";
                 }
             }
@@ -3824,7 +3879,9 @@ const std::string &render_row(const Image &image, const FunctionCode &code, Func
                    (compact && row.kind == BodyRowKind::ShortAssembly && !row.op->names)) {
             row.text = instruction_text(intel_decoder().formatter, image, row.rva, *row.op, compact,row.repeated_call);
         } else {
-            row.text = statement(image, row.rva, *row.op, compact,row.repeated_call);
+            if (compact && row.kind==BodyRowKind::Statement) row.text=stored_literal(image,code,row);
+            else row.text.clear();
+            if (row.text.empty()) row.text=statement(image,row.rva,*row.op,compact,row.repeated_call);
         }
         append_transfer(code.transfers,row.rva,row.text);
         if (row.op && row.op->no_return && row.op->ins.meta.category==ZYDIS_CATEGORY_CALL)
@@ -4395,7 +4452,8 @@ void compact_store(const Image &image,const FunctionCode &code,FunctionBody &bod
         if (!literal || !dead_from(image,code,row.rva+op.ins.length,reg)) return;
         auto address=value(image,row.rva,op,op.ops[0]);
         if (address.empty()) return;
-        auto text=std::move(address)+"="+integer(*literal);
+        auto bytes=byte_literal(*literal,src.size);
+        auto text=std::move(address)+"="+(bytes.empty() ? integer(*literal) : bytes);
         if (index.empty()) {
             index.resize(size);
             for (std::size_t i=0;i<size;++i) index[i]=i;
@@ -5672,7 +5730,8 @@ NativeAnswer explain_function(const Image &image, std::uint32_t start, std::opti
                 float_result={};
             }
         }
-        if (!leaf && !width && !fp_width) fields=field_stores(code,start,image.sysv_abi());
+        if (!leaf && !width && !fp_width)
+            fields=field_stores(code,start,image.sysv_abi(),image.project ? nullptr : &compact_fields);
         if (!no_result && !fp_width && !leaf && fields.empty())
             leaf=call_result(image,code,start,fields,width);
         if (!no_result && !fp_width && !leaf && fields.empty())

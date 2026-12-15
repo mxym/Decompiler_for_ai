@@ -1,4 +1,5 @@
 #include "native_function.hpp"
+#include "native_stored_bytes.hpp"
 #include "native_leaf_slots.hpp"
 #include "native_call.hpp"
 #include "native_decode.hpp"
@@ -3290,14 +3291,15 @@ std::vector<NativeLine> swapped_store(const FunctionCode &code,std::uint32_t ent
 
 // Straight-line writes through argument registers. A single pointer load
 // may be folded into its only use. Each independent write keeps its own RVA.
-std::vector<NativeLine> field_stores(const FunctionCode &code,std::uint32_t entry,bool sysv) {
+std::vector<NativeLine> field_stores(const FunctionCode &code,std::uint32_t entry,bool sysv,
+                                     std::vector<NativeLine> *compact) {
     if (!code.partial.empty() || code.has_targets || code.ops.size()<2 || code.ops.size()>14 ||
         code.ops.rbegin()->second.ins.mnemonic!=ZYDIS_MNEMONIC_RET) return {};
     if (auto rows=swapped_store(code,entry,sysv); !rows.empty()) return rows;
     const auto frame=leaf_frame(code,entry);
     if (frame.count>10) return {};
     State s(sysv);
-    std::vector<NativeLine> rows;
+    std::vector<NativeLine> rows,brief;
     const auto start=frame.body;
     bool indirect=false;
     for (const auto &[ip,op]:code.ops) {
@@ -3312,6 +3314,10 @@ std::vector<NativeLine> field_stores(const FunctionCode &code,std::uint32_t entr
             if (count || ins.meta.branch_type!=ZYDIS_BRANCH_TYPE_NEAR || rows.empty() ||
                 ip!=code.ops.rbegin()->first) return {};
             rows.push_back({ip,"ret"});
+            if (!brief.empty()) {
+                brief.insert(brief.end(),rows.begin()+brief.size(),rows.end());
+                *compact=std::move(brief);
+            }
             return rows;
         }
         if (!count || count>2 || ins.address_width!=64) return {};
@@ -3359,7 +3365,17 @@ std::vector<NativeLine> field_stores(const FunctionCode &code,std::uint32_t entr
             if (!value) return {};
             source=std::move(value->text);
         } else if (m!=ZYDIS_MNEMONIC_INC && m!=ZYDIS_MNEMONIC_DEC) return {};
-        rows.push_back({indirect ? start : ip,field+symbol+source});
+        const auto at=indirect ? start : ip;
+        if (compact && m==ZYDIS_MNEMONIC_MOV && op.ops[1].type==ZYDIS_OPERAND_TYPE_IMMEDIATE) {
+            const auto bytes=byte_literal(op.ops[1].imm.value.u,v.size);
+            if (!bytes.empty()) {
+                // Publish the compact alternative only on a successful
+                // return. A later unsupported instruction abandons both.
+                brief.insert(brief.end(),rows.begin()+brief.size(),rows.end());
+                brief.push_back({at,field+symbol+bytes});
+            }
+        }
+        rows.push_back({at,field+symbol+source});
     }
     return {};
 }

@@ -1,6 +1,8 @@
 """Prove index projections across branches. Analyze PE bytes without running them."""
+import ast
 import json
 import random
+import re
 import subprocess
 import sys
 import tempfile
@@ -118,6 +120,47 @@ def check_stores(exe, path):
         assert want in result, (code, result)
 
 
+def check_byte_literals(exe, path):
+    value = "48 b8 41 42 43 44 45 46 47 48 "
+    store = "48 89 01 c3"
+    show = [
+        (value+store, [b"ABCDEFGH"]),
+        (value+"48 89 11 48 89 41 08 c3", [b"ABCDEFGH"]),
+        (value+"89 01 8b 41 08 c3", [b"ABCD"]),  # only the bytes actually written
+        ("c7 01 54 45 53 54 c3", [b"TEST"]),
+        ("c7 01 61 5c 22 64 c3", [b'a\\"d']),
+        ("c7 01 41 42 43 44 89 51 04 c7 41 08 45 46 47 48 c3", [b"ABCD", b"EFGH"]),
+        ("c7 01 69 6e 63 6c c7 41 03 6c 75 64 65 c6 41 07 00 c3", [b"incl", b"lude"]),
+        ("48 8b 01 c7 00 61 62 63 64 c3", [b"abcd"]),
+    ]
+    keep = [
+        value+"48 01 d0 c3",          # arithmetic
+        value+"89 01 c3",             # full register survives a narrow store
+        value+"48 89 04 01 c3",       # address calculation
+        value+"48 0f c8 "+store,      # byte swap
+        value+"b4 01 "+store,         # partial overwrite
+        value+"48 85 c0 "+store,      # other use first
+        value+"85 d2 75 03 "+store,   # conditional
+        "85 d2 74 0a "+value+store,   # bypassed assignment
+        "81 01 54 45 53 54 c3",       # read-modify-write
+        "c7 01 61 0a 22 64 c3",       # control character
+        "c7 01 61 62 63 00 c3",       # no guessed terminator
+        "c7 01 31 32 33 34 c3",       # digit pattern
+    ]
+    items = show+[(raw, []) for raw in keep]
+    data, ips = program([b"\xc3"]+[bytes.fromhex(code) for code, _ in items])
+    path.write_bytes(data)
+    replies = session(exe, path, [f"{cmd} {ip:x} 128" for ip in ips[1:]
+                                  for cmd in ("decompile", "explain", "function-asm", "decompile", "explain")])
+    for i, (raw, want) in enumerate(items):
+        detail, body, listing, again, repeat = replies[5*i:5*i+5]
+        assert body == repeat and detail == again and 'b"' not in detail+listing, (raw, body, detail)
+        actual = [ast.literal_eval(x) for x in re.findall(r'b"(?:[^"\\]|\\[\\"])*"', body)]
+        assert actual == want, (raw, body)
+        if want == [b"incl", b"lude"]:
+            assert 'mem32[arg1 + 3] = b"lude"' in body and "mem8[arg1 + 7] = 0" in body
+
+
 def check_all_bytes(exe, path):
     # Independently enumerate every possible input byte. Look for false
     # uniqueness across signed comparisons, masked tests and low-bit uses.
@@ -167,4 +210,5 @@ if __name__ == "__main__":
         image = Path(tmp)/"values.dll"
         check_edges(sys.argv[1], image)
         check_stores(sys.argv[1], image)
+        check_byte_literals(sys.argv[1], image)
         check_all_bytes(sys.argv[1], image)
