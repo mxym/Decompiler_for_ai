@@ -84,7 +84,12 @@ struct Image {
     mutable std::once_flag import_once;
     std::string import_slot_name(std::uint32_t slot) const;
     std::optional<std::uint32_t> import_slot(std::string_view qualified) const;
-    struct RuntimePiece { std::uint32_t entry, entry_end, begin, end, handler = 0, handler_data = 0; unsigned handler_flags = 0; };
+    struct RuntimePiece {
+        std::uint32_t entry, entry_end, begin, end, handler = 0, handler_data = 0;
+        unsigned handler_flags = 0;
+        // A PE extent can exist without a readable UNWIND_INFO record.
+        bool win64_unwind = false;
+    };
     std::optional<RuntimePiece> runtime_piece(std::uint32_t rva) const;
     bool runtime_start(std::uint32_t rva,std::pair<std::uint32_t,std::uint32_t> &interior) const;
     struct StackAllocation { std::uint32_t begin, body, end, bytes; };

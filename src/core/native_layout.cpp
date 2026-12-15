@@ -1641,7 +1641,7 @@ void Project::bind_fields(const Image &image,U32 entry,FunctionCode &code,const 
     bool wrapper=!go && !via && !code.inferred && code.ops.size()<=48 && !code.back_edge &&
                  code.partial.empty() && code.jumps.empty() && code.switches.empty();
     bool frame=false,tried_anchor=false;
-    unsigned call_budget=64;
+    unsigned call_budget=64,transfer_limit=8;
     std::optional<State> fixed;
     const bool split=!go && image.is_elf() && (code.ops.begin()->first!=entry ||
         (code.bound && code.ops.rbegin()->first>=*code.bound));
@@ -2032,8 +2032,17 @@ void Project::bind_fields(const Image &image,U32 entry,FunctionCode &code,const 
                 if (prior!=code.field_calls.end()) {
                     ++prior->sites;
                     prior->ip=std::min(prior->ip,ip);
-                } else if (code.field_calls.size()<8) code.field_calls.push_back(call);
-                else code.field_limit=true;
+                } else {
+                    // Keep the fast path free of metadata lookups. Only a
+                    // bounded primary Win64 caller can supply more sites.
+                    if (code.field_calls.size()==8 && !code.field_limit && !sysv && code.bound) {
+                        const auto owner=image.runtime_piece(entry);
+                        if (owner && owner->win64_unwind && owner->entry==entry && owner->entry_end==*code.bound)
+                            transfer_limit=32;
+                    }
+                    if (code.field_calls.size()<transfer_limit) code.field_calls.push_back(call);
+                    else code.field_limit=true;
+                }
             }
         }
         if (m==ZYDIS_MNEMONIC_CALL) {

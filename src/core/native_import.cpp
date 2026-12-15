@@ -249,7 +249,7 @@ std::optional<Image::RuntimePiece> Image::handler_record(std::uint32_t begin,std
     if (!info.handler || !info.data) return {};
     const auto header=at(info.data);
     if (header.size()<4 || at(begin,true).empty()) return {};
-    return RuntimePiece{begin,end,begin,end,info.handler,info.data,info.flags};
+    return RuntimePiece{begin,end,begin,end,info.handler,info.data,info.flags,true};
 }
 
 std::vector<Image::RuntimePiece> Image::nearby_typed_records(const RuntimePiece &owner) const {
@@ -367,8 +367,8 @@ std::optional<Image::RuntimePiece> Image::runtime_piece(std::uint32_t rva) const
         end = child.end;
     }
     // Never absorb an intervening unrelated function or raw section gap.
-    if (rva >= primary.begin && rva < end) return RuntimePiece{primary.begin,end,primary.begin,end,owner.handler,owner.data,owner.flags};
-    return RuntimePiece{primary.begin,end,selected.begin,selected.end,owner.handler,owner.data,owner.flags};
+    if (rva >= primary.begin && rva < end) return RuntimePiece{primary.begin,end,primary.begin,end,owner.handler,owner.data,owner.flags,true};
+    return RuntimePiece{primary.begin,end,selected.begin,selected.end,owner.handler,owner.data,owner.flags,true};
 }
 
 const Image::GuardSlots &Image::guard_slots() const {

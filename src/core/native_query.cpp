@@ -626,12 +626,18 @@ struct FunctionLocations {
     }
 };
 
+struct FunctionHistory {
+    std::list<native::RecentFunction> functions;
+    native::FieldCache helpers;
+};
+
 NativeAnswer query_image(const native::Image &image, const std::filesystem::path &path,
-                         const NativeRequest &request,std::uint32_t limit,std::list<native::RecentFunction> *recent,
+                         const NativeRequest &request,std::uint32_t limit,FunctionHistory *history,
                          std::optional<native::FlowSession> &flow, GpuMode gpu,
                          HandlerSite &eh,native::ExceptionCache &exceptions,const native::ReferenceIndex &index,
                          const native::CallerLookup &lookup) {
     NativeAnswer answer;
+    auto *recent=history ? &history->functions : nullptr;
     auto &handler=eh.handler;
     const auto mode=request.mode;
     const auto location=request.location,from=request.from;
@@ -819,7 +825,7 @@ NativeAnswer query_image(const native::Image &image, const std::filesystem::path
                     child.location=target;
                     child.reader_entries={};
                     child.selected_reader=0;
-                    auto result=query_image(image,path,child,limit,recent,flow,gpu,eh,exceptions,index,lookup);
+                    auto result=query_image(image,path,child,limit,history,flow,gpu,eh,exceptions,index,lookup);
                     if (result.error.empty()) result.scope+="; callback at +0x"+native::hex_rva(*rva)+"; "+describe(*found,true);
                     return result;
                 }
@@ -840,7 +846,7 @@ NativeAnswer query_image(const native::Image &image, const std::filesystem::path
                     child.location=target;
                     child.reader_entries={};
                     child.selected_reader=0;
-                    auto result=query_image(image,path,child,limit,recent,flow,gpu,eh,exceptions,index,lookup);
+                    auto result=query_image(image,path,child,limit,history,flow,gpu,eh,exceptions,index,lookup);
                     if (result.error.empty()) result.scope+="; callback for "+context;
                     return result;
                 }
@@ -864,7 +870,7 @@ NativeAnswer query_image(const native::Image &image, const std::filesystem::path
                 child.from=target;
                 child.reader_entries={};
                 child.selected_reader=0;
-                auto result=query_image(image,path,child,limit,recent,flow,gpu,eh,exceptions,index,lookup);
+                auto result=query_image(image,path,child,limit,history,flow,gpu,eh,exceptions,index,lookup);
                 if (result.error.empty())
                     result.scope+="; if "+cases.selector+"=0x"+native::hex_rva(choice.value)+
                                   " at call +0x"+native::hex_rva(*rva);
@@ -926,7 +932,7 @@ NativeAnswer query_image(const native::Image &image, const std::filesystem::path
             } else child.location=target;
             child.reader_entries={};
             child.selected_reader=0;
-            auto result=query_image(image,path,child,limit,recent,flow,gpu,eh,exceptions,index,lookup);
+            auto result=query_image(image,path,child,limit,history,flow,gpu,eh,exceptions,index,lookup);
             if (result.error.empty()) {
                 if (map.writers) result.scope+="; if write +0x"+native::hex_rva(*case_index)+" retained";
                 else result.scope+=std::string(map.descriptors ? "; if descriptor=+0x" : "; if vptr=+0x")+native::hex_rva(*case_index);
@@ -1041,7 +1047,8 @@ NativeAnswer query_image(const native::Image &image, const std::filesystem::path
         bool large=false;
         auto result=native::explain_function(image,start,end,mode,limit,skip,recent ? &*slot : nullptr,start!=entry,
                                               whole && mode!=NativeMode::Fields ? &large : nullptr,
-                                              {request.overview && from.empty() && !case_index,request.terse_blocks},listing);
+                                              {request.overview && from.empty() && !case_index,request.terse_blocks},listing,
+                                              history ? &history->helpers : nullptr);
         if (large) {
             if (recent) {
                 // A full-function listing replaces this 4096-instruction probe.
@@ -1115,7 +1122,8 @@ NativeAnswer visit_native_session(const std::filesystem::path &path, std::option
         std::optional<SessionSearch> strings;
         std::pair<std::size_t,std::size_t> selected_bytes{};
         std::optional<native::FlowSession> flow;
-        std::list<native::RecentFunction> recent;
+        FunctionHistory history;
+        auto &recent=history.functions;
         std::optional<std::filesystem::path> cache;
         std::mutex reference_mutex;
         // Stored members are views of the archive. An inflated member has its
@@ -1334,7 +1342,7 @@ NativeAnswer visit_native_session(const std::filesystem::path &path, std::option
                 return result;
             }
             HandlerSite eh;
-            auto result = query_image(image,selected,request,evidence ? UINT32_MAX : request.limit,mode==NativeMode::Session ? &recent : nullptr,
+            auto result = query_image(image,selected,request,evidence ? UINT32_MAX : request.limit,mode==NativeMode::Session ? &history : nullptr,
                                       flow,gpu,eh,exceptions,index,lookup);
             if (evidence) {
                 const auto total=result.lines.size();

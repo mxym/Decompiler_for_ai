@@ -248,7 +248,118 @@ def check_home_inputs(exe, root):
         "arg2+0x28 read64", "arg1+0x10 read32", "*(arg2+0x28)+0x18 read32 via +0x1030"], fields
 
 
+def check_bound_helpers(exe, root):
+    path = root / "delegates64.dll"
+    env = dict(os.environ, DFA_CACHE=str(root/"cache"))
+
+    def write(bodies, leaves, framed=False, info=1):
+        data, addresses = program(bodies)
+        pdata, length = struct.unpack_from("<II", data, 0x98+136)
+        raw = len(data)-length
+        # Leaf metadata and an optional caller with PUSH/ALLOC.
+        data.extend(bytes((info, 0, 0, 0, 1, 5, 2, 0, 5, 0x32, 1, 0x30)))
+        section = 0x98+240+40
+        for off in (8, 16):
+            struct.pack_into("<I", data, section+off, length+12)
+        for i in leaves:
+            struct.pack_into("<I", data, raw+12*i+8, pdata+length)
+        if framed:
+            struct.pack_into("<I", data, raw+length-4, pdata+length+4)
+        path.write_bytes(data)
+        return addresses
+
+    def check(sizes, caller_info=True, callee_info=1):
+        bodies = [b"\xc3"]
+        for i, size in enumerate(sizes):
+            bodies.append(b"\x90"*size + bytes((0x8b, 0x41, 4*i, 0xc3)))
+        _, sites = program(bodies+[b"\xc3"])
+        entry = sites[-1]
+        caller = bytearray.fromhex("53 48 83 ec 20 48 89 cb")
+        for dest in sites[1:-1]:
+            caller.extend(bytes.fromhex("48 89 d9 e8"))
+            caller.extend(struct.pack("<i", dest-entry-len(caller)-4))
+        caller.extend(bytes.fromhex("48 83 c4 20 5b c3"))
+        write(bodies+[caller], range(1, len(sites)-1), caller_info, callee_info)
+        commands = f"fields {entry:x} 128\nfields {entry:x} 128\n"
+        raw = subprocess.check_output([exe, path, "--session", "--gpu=off"], input=commands.encode(),
+                                      env=env, timeout=30)
+        first, second = map(json.loads, raw.splitlines())
+        assert first == second and "error" not in first and not first["limited"], first
+        return [line["rva"] for line in first["lines"]], "callee budget" in first["scope"], sites[1:-1]
+
+    for sizes in ([500], [700, 500, 10], [0]*12):
+        rows, limited, sites = check(sizes)
+        assert not limited and rows == [a+n for a, n in zip(sites, sizes)], (rows, sites)
+    rows, limited, sites = check([5000, 12])
+    assert limited and rows == [sites[1]+12], rows
+    rows, limited, sites = check([500, 12], callee_info=7)
+    assert limited and rows == [sites[1]+12], rows
+    rows, limited, sites = check([0]*12, caller_info=False)
+    assert limited and rows == sites[:8], rows
+
+    # An earlier query may have reached the budget for a given target.
+    # A later one can have more room, or forward a different object.
+    def install(order):
+        long_helper = b"\x90"*3800 + bytes.fromhex("8b 41 04 c3")
+        bodies = [b"\xc3", long_helper, bytes.fromhex("8b 41 08 c3"), bytes.fromhex("ff e0")]
+        _, (_, long_ip, short_ip, unknown_ip, entry) = program(bodies+[b"\xc3"])
+        for kind in order:
+            caller = bytearray()
+            if kind in ("pair", "missing"):
+                caller.extend(bytes.fromhex("53 48 83 ec 20 48 89 cb"))
+                for dest in (long_ip if kind == "pair" else unknown_ip, short_ip):
+                    caller.extend(bytes.fromhex("48 89 d9 e8"))
+                    caller.extend(struct.pack("<i", dest-entry-len(caller)-4))
+                caller.extend(bytes.fromhex("48 83 c4 20 5b c3"))
+            else:
+                if kind == "copy":
+                    caller.extend(bytes.fromhex("48 8d 4a 10"))
+                caller.extend(b"\xe9")
+                caller.extend(struct.pack("<i", long_ip-entry-len(caller)-4))
+            bodies.append(caller)
+            entry += (len(caller)+15) & ~15
+        return write(bodies, range(1, 4))[4:]
+
+    order = ["pair", "read", "same", "copy", "again", "pair", "missing"]
+    entries = install(order)
+    for indices in (list(range(len(entries))), list(reversed(range(len(entries))))):
+        commands = "".join(f"fields {entries[i]:x} 100\n" for i in indices)
+        replies = subprocess.check_output([exe, path, "--session", "--gpu=off"], env=env,
+                                          input=commands.encode(), timeout=30).splitlines()
+        assert len(replies) == len(order)
+        for i, reply in zip(indices, replies):
+            row = json.loads(reply)
+            text = [v["text"] for v in row["lines"]]
+            if order[i] in ("pair", "missing"):
+                assert text == ["arg1+0x8 read32"], row
+                if order[i] == "pair":
+                    assert "callee budget" in row["scope"], row
+                else:
+                    assert "unresolved indirect jump" in row["scope"], row
+            else:
+                assert text == ["arg2+0x14 read32" if order[i] == "copy" else "arg1+0x4 read32"], row
+                assert "partial" not in row["scope"] and f"at +0x{entries[i]+4*(order[i]=='copy'):x}" in row["scope"], row
+
+    # A known stop can follow a diamond. An unknown local successor
+    # permits observations only on the guaranteed straight-line prefix.
+    for raw, expected, reason in [
+        ("8b 41 04", [4], "extent ends at fall-through"),
+        ("8b 41 04 85 d2 74 03 8b 41 08 cc", [4, 8], "interrupt transfer"),
+        ("8b 41 04 85 d2 74 03 8b 41 08 ff e0", [4], "unresolved indirect jump"),
+        ("8b 41 04 cd 03 8b 41 08 c3", [4], "interrupt transfer"),
+    ]:
+        helpers = [b"\xc3", bytes.fromhex(raw)]
+        _, (_, target, entry) = program(helpers + [b"\xc3"])
+        jump = b"\xe9" + struct.pack("<i", target-entry-5)
+        write(helpers + [jump], [1])
+        row = json.loads(subprocess.check_output([exe, path, "--session", "--gpu=off"], env=env,
+                                                input=f"fields {entry:x}\n".encode(), timeout=30))
+        assert [x["text"] for x in row["lines"]] == [f"arg1+0x{k:x} read32" for k in expected], row
+        assert "partial: callee" in row["scope"] and reason in row["scope"], row
+
+
 def check(exe, root):
+    check_bound_helpers(exe, root)
     check_home_inputs(exe, root)
     check_object_inputs(exe, root)
     path=root/"billing.dll"

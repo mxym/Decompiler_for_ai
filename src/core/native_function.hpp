@@ -164,6 +164,22 @@ struct FieldCall {
     unsigned sites=1,depth=0;
     std::string object{},record{};
 };
+// Session-local summaries of one bounded PE helper. Never cache a
+// caller's transfer address, labels, typed operands or nested objects.
+struct FieldCache {
+    struct Item {
+        std::uint32_t target=0;
+        unsigned visited=0;
+        bool limited=false;
+        std::array<FieldCall::Input,6> inputs{};
+        std::vector<NativeLine> rows;
+    };
+    std::vector<Item> slots;
+    Item &at(std::uint32_t target) {
+        if (slots.empty()) slots.resize(512);
+        return slots[(target*0x9e3779b1u)>>23];
+    }
+};
 struct FunctionCode {
     explicit FunctionCode(std::pmr::memory_resource *storage) : ops(storage) {}
     std::pmr::map<std::uint32_t, FunctionOp> ops;
@@ -406,7 +422,7 @@ std::vector<NativeLine> switch_outline(const std::map<std::uint32_t,SwitchTable>
 NativeAnswer explain_function(const Image &image, std::uint32_t start, std::optional<std::uint32_t> end,
                               NativeMode mode, std::uint32_t limit, std::uint32_t skip, RecentFunction *recent = nullptr,
                               bool fragment = false, bool *large = nullptr,BodyFormat format={},
-                              const FlowListing *listing=nullptr);
+                              const FlowListing *listing=nullptr,FieldCache *cache=nullptr);
 
 // Each function keeps its row offsets. All large functions in the session
 // share the heavier decoded windows, including their reusable operand pools.

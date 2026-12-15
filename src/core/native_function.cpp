@@ -42,7 +42,10 @@ void local_call_entries(FunctionCode &code,std::span<const std::uint32_t> entrie
     }
 }
 
-void discover(const Image &image, std::uint32_t start, std::optional<std::uint32_t> end, bool operands,
+// A boundary or interrupt ends a path. An unknown jump can also
+// introduce local predecessors. A budget stop can be retried.
+enum class WalkEnd { Complete, Stopped, Incomplete, Budget };
+WalkEnd discover(const Image &image, std::uint32_t start, std::optional<std::uint32_t> end, bool operands,
               FunctionCode &code, bool recover_switches = true, unsigned budget=4096,unsigned split_budget=0) {
     code.bound = end;
     code.inferred = !end.has_value();
@@ -58,7 +61,9 @@ void discover(const Image &image, std::uint32_t start, std::optional<std::uint32
     NoReturnCalls exit_calls(image);
     std::vector<std::uint32_t> pending{start};
     code.final_breakpoint=false;
-    auto issue = [&](const char *reason,bool final_breakpoint=false) {
+    auto status=WalkEnd::Complete;
+    auto issue = [&](const char *reason,WalkEnd kind=WalkEnd::Incomplete,bool final_breakpoint=false) {
+        if (kind==WalkEnd::Incomplete || status==WalkEnd::Complete) status=kind;
         code.final_breakpoint=final_breakpoint && (code.partial.empty() || code.final_breakpoint);
         note_incomplete(code.partial,reason);
     };
@@ -106,7 +111,7 @@ void discover(const Image &image, std::uint32_t start, std::optional<std::uint32
                     code.partial += ", ";
                 code.partial += std::to_string(budget)+"-instruction budget";
                 code.resume_rva = ip;
-                return;
+                return WalkEnd::Budget;
             }
             const auto inserted = code.ops.try_emplace(next, ip);
             auto &op = inserted->second;
@@ -147,7 +152,8 @@ void discover(const Image &image, std::uint32_t start, std::optional<std::uint32
             if (cat == ZYDIS_CATEGORY_INTERRUPT) {
                 op.no_return=windows_fastfail(op.ins,image.pe.subsystem);
                 if (!op.no_return)
-                    issue("interrupt transfer",op.ins.mnemonic==ZYDIS_MNEMONIC_INT3 && end && after==*end);
+                    issue("interrupt transfer",terminal(op) ? WalkEnd::Stopped : WalkEnd::Incomplete,
+                          op.ins.mnemonic==ZYDIS_MNEMONIC_INT3 && end && after==*end);
             }
             if (cat==ZYDIS_CATEGORY_CALL)
                 op.no_return=exit_calls.stops(ip,op.direct);
@@ -159,9 +165,9 @@ void discover(const Image &image, std::uint32_t start, std::optional<std::uint32
                     break;
                 }
                 if (regions.ends_at_entry()) {
-                    issue("fall-through reaches another function entry");
+                    issue("fall-through reaches another function entry",WalkEnd::Stopped);
                     code.resume_rva=static_cast<std::uint32_t>(after);
-                } else issue("extent ends at fall-through");
+                } else issue("extent ends at fall-through",WalkEnd::Stopped);
                 break;
             }
             ip = static_cast<std::uint32_t>(after);
@@ -182,6 +188,7 @@ void discover(const Image &image, std::uint32_t start, std::optional<std::uint32
         else if (!complete) issue("unresolved indirect jump");
     }
     local_call_entries(code,call_entries);
+    return status;
 }
 
 // A previous flow query already walked every edge and resolved the indirect
@@ -5033,23 +5040,54 @@ void finish_transfers(const Image &image,std::uint32_t start,FunctionCode &code,
     if (!replayed && code.bound && image.is_elf()) mark_closed_joins(image,start,code);
 }
 
+// A missing successor can change a join anywhere in the helper. Keep
+// only the straight-line operations executed on first entry, before a
+// call or branch. The caller still reports why the rest was omitted.
+bool retain_entry_prefix(std::uint32_t entry,FunctionCode &code) {
+    auto next=entry;
+    auto stop=code.ops.begin();
+    for (;stop!=code.ops.end();++stop) {
+        const auto &[ip,op]=*stop;
+        const auto kind=op.ins.meta.category;
+        if (ip!=next || kind==ZYDIS_CATEGORY_CALL || kind==ZYDIS_CATEGORY_INTERRUPT ||
+            kind==ZYDIS_CATEGORY_SYSCALL || kind==ZYDIS_CATEGORY_SYSTEM ||
+            kind==ZYDIS_CATEGORY_COND_BR || kind==ZYDIS_CATEGORY_UNCOND_BR || terminal(op)) break;
+        next+=op.ins.length;
+    }
+    if (stop==code.ops.begin()) return false;
+    code.ops.erase(stop,code.ops.end());
+    code.switches.clear();
+    code.jumps.clear();
+    code.has_targets=code.back_edge=false;
+    return true;
+}
+
 // Walk at most one direct hop for wrappers, a single loaded object or
 // an explicit copy on one side of the first branch.
 // A callee row stays anchored to the actual access.
 // The transfer site is separate, so it cannot be mistaken for a local load.
-void forwarded_fields(const Image &image,const Project &types,FunctionCode &parent) {
+void forwarded_fields(const Image &image,const Project &types,FunctionCode &parent,FieldCache *cache=nullptr) {
     auto &out=*parent.observations;
     auto calls=std::move(parent.field_calls);
     parent.field_calls.clear();
     // Spend the callee budget on the primary body before earlier ELF partitions.
-    std::sort(calls.begin(),calls.end(),[elf=image.is_elf()](const auto &a,const auto &b) {
+    const auto earlier=[elf=image.is_elf()](const auto &a,const auto &b) {
         return std::pair{elf && a.ip<a.caller,a.ip}<std::pair{elf && b.ip<b.caller,b.ip};
-    });
-    unsigned budget=1024;
+    };
+    // Reserve one ordinary walk for each of the original eight
+    // transfers. A large dispatch can consume more than before, but
+    // cannot displace an already reachable small helper later on.
+    const unsigned protected_count=image.sysv_abi() ? 0u : std::min<unsigned>(8,static_cast<unsigned>(calls.size()));
+    const auto split=calls.begin()+protected_count;
+    std::sort(calls.begin(),split,earlier);
+    std::sort(split,calls.end(),earlier);
+    unsigned ordinary_budget=1024,budget=image.sysv_abi() ? ordinary_budget : 4096u;
     struct Group { std::size_t first,ordinary_end; std::uint32_t site,target; unsigned sites; };
     std::vector<Group> groups;
+    std::string incomplete;
     std::pmr::unsynchronized_pool_resource storage;
-    for (const auto &call:calls) {
+    for (unsigned i=0;i<calls.size();++i) {
+        const auto &call=calls[i];
         if (!budget) { parent.field_limit=true; break; }
         if (image.at(call.target,true).empty() || parent.ops.contains(call.target) ||
             (parent.bound && call.target>=call.caller && call.target<*parent.bound)) continue;
@@ -5060,42 +5098,90 @@ void forwarded_fields(const Image &image,const Project &types,FunctionCode &pare
         }
         std::optional<std::uint32_t> end;
         if (call.depth && image.has_entry() && call.target==image.pe.entry_rva) continue;
-        const auto range=call.depth ? image.function_home(call.target) : image.function_range(call.target);
-        if (range) {
-            if (range->first!=call.target || range->second<=call.target) continue;
-            end=range->second;
+        bool bounded_pe=false;
+        if (const auto piece=image.runtime_piece(call.target)) {
+            const auto begin=call.depth ? piece->entry : piece->begin;
+            end=call.depth ? piece->entry_end : piece->end;
+            if (begin!=call.target || *end<=call.target) continue;
+            bounded_pe=piece->win64_unwind && piece->entry==call.target &&
+                       image.contiguous_code(call.target,*end-call.target);
         } else if (call.depth) continue;
         else if (parent.ops.at(call.ip).ins.meta.branch_type==ZYDIS_BRANCH_TYPE_SHORT) {
             // A short jump over padding may still be inside the caller.
             const auto &entries=image.executable_exports();
             if (!std::binary_search(entries.begin(),entries.end(),call.target)) continue;
         }
-        FunctionCode code(&storage);
-        // Only one explicitly bounded ELF target gets the same instruction
-        // limit as a normal function. Multiple targets share the smaller
-        // secondary budget, regardless of the number of split ranges.
-        const bool single=end && image.is_elf() && calls.size()==1;
-        if (single) {
-            discover(image,call.target,end,true,code);
-        } else {
-            const auto primary=std::min(budget,384u);
-            discover(image,call.target,end,true,code,false,primary,image.is_elf() ? budget-primary : 0);
-            budget-=static_cast<unsigned>(code.ops.size());
+        const unsigned reserve=i+1<protected_count ? 384u*(protected_count-i-1) : 0u;
+        const auto available=budget-reserve;
+        const auto allowance=bounded_pe ? available : std::min({available,ordinary_budget,384u});
+        if (!allowance) { parent.field_limit=true; continue; }
+        // Only untyped, non-nested calls share field names. Discovery
+        // itself depends on the target, not on which input is forwarded.
+        auto *memo=cache && bounded_pe && !call.depth ? &cache->at(call.target) : nullptr;
+        if (memo && memo->target==call.target && memo->visited) {
+            if (memo->visited>allowance || (memo->limited && memo->visited==allowance)) {
+                parent.field_limit=true;
+                budget-=allowance;
+                continue;
+            }
+            if (!memo->limited && memo->inputs==call.inputs) {
+                budget-=memo->visited;
+                if (!memo->rows.empty()) {
+                    groups.push_back({out.size(),out.size()+memo->rows.size(),call.ip,call.target,call.sites});
+                    out.insert(out.end(),memo->rows.begin(),memo->rows.end());
+                }
+                continue;
+            }
         }
-        if (!code.ops.empty() && !code.overlap && code.partial.empty()) finish_transfers(image,call.target,code);
+        FunctionCode code(&storage);
+        // ELF split targets share the ordinary pool, except for a
+        // single bounded callee which gets a normal function walk.
+        const bool single=end && image.is_elf() && calls.size()==1;
+        WalkEnd status;
+        if (single) status=discover(image,call.target,end,true,code);
+        else {
+            status=discover(image,call.target,end,true,code,bounded_pe,allowance,image.is_elf() ? budget-allowance : 0);
+            const auto used=static_cast<unsigned>(code.ops.size());
+            budget-=used;
+            if (!bounded_pe) ordinary_budget-=used;
+            if (memo && status==WalkEnd::Budget) *memo={call.target,used,true,{},{}};
+        }
+        const bool stops=bounded_pe && !call.depth && status==WalkEnd::Stopped &&
+                         code.jumps.empty() && code.switches.empty();
+        if (!code.ops.empty() && !code.overlap && (code.partial.empty() || stops))
+            finish_transfers(image,call.target,code);
         if (code.ops.empty() || code.overlap || !code.partial.empty()) {
-            if (code.resume_rva && !call.depth) parent.field_limit=true;
+            if (status==WalkEnd::Budget && !call.depth) parent.field_limit=true;
             else if (single && !call.depth && out.empty() && !code.partial.empty())
                 parent.field_scope="no confirmed argument fields; partial: callee "+code.partial;
-            continue;
+            else if (bounded_pe && !call.depth && incomplete.empty()) {
+                incomplete="; partial: callee +0x"+hex_rva(call.target)+" ";
+                incomplete+=!code.partial.empty() ? code.partial :
+                    (code.overlap ? "overlap" : "no decoded instructions");
+            }
+            if (!bounded_pe || call.depth || code.ops.empty() || code.overlap || status==WalkEnd::Budget)
+                continue;
+            if (!stops && !code.switch_edges_closed && !retain_entry_prefix(call.target,code)) continue;
+            // A truncated answer must not satisfy a later complete walk.
+            memo=nullptr;
         }
         const auto ordinary=types.bind(image,call.target,code,&call);
         auto &rows=*code.observations;
+        if (memo && rows.size()<=24) {
+            std::size_t bytes=0;
+            for (const auto &row:rows) bytes+=row.text.size();
+            if (bytes<=2048)
+                *memo={call.target,static_cast<unsigned>(code.ops.size()),false,call.inputs,rows};
+        }
         if (rows.empty()) continue;
         groups.push_back({out.size(),out.size()+ordinary,call.ip,call.target,call.sites});
         out.insert(out.end(),std::make_move_iterator(rows.begin()),std::make_move_iterator(rows.end()));
     }
-    if (groups.empty()) return;
+    if (groups.empty()) {
+        if (!incomplete.empty()) parent.field_scope=
+            (out.empty() ? "no confirmed argument fields" : "observed field accesses")+incomplete;
+        return;
+    }
     const auto first=groups.front().first;
     parent.field_scope="possible callee accesses";
     if (first) parent.field_scope.insert(0,"observed field accesses; ");
@@ -5147,13 +5233,14 @@ void forwarded_fields(const Image &image,const Project &types,FunctionCode &pare
         out.resize(n);
         out.insert(out.end(),std::make_move_iterator(later.begin()),std::make_move_iterator(later.end()));
     }
+    parent.field_scope+=incomplete;
     Project::compact_unions(out);
 }
 } // namespace
 
 NativeAnswer explain_function(const Image &image, std::uint32_t start, std::optional<std::uint32_t> end,
                               NativeMode mode, std::uint32_t limit, std::uint32_t skip, RecentFunction *recent, bool fragment,
-                              bool *large,BodyFormat format,const FlowListing *listing) {
+                              bool *large,BodyFormat format,const FlowListing *listing,FieldCache *cache) {
     NativeAnswer error;
     if (image.at(start, true).empty()) {
         error.error = "address has no executable file bytes";
@@ -5220,7 +5307,7 @@ NativeAnswer explain_function(const Image &image, std::uint32_t start, std::opti
         if (!code.observations) Project{}.bind(image,start,code);
         if (!code.field_calls.empty()) {
             if (types) forwarded_fields(image,*types,code);
-            else forwarded_fields(image,Project{},code);
+            else forwarded_fields(image,Project{},code,cache);
         }
         const auto &rows=*code.observations;
         NativeAnswer answer;
