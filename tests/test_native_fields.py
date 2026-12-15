@@ -2,15 +2,16 @@
 import json
 import os
 import random
-from pathlib import Path
 import struct
 import subprocess
 import sys
 import tempfile
+from pathlib import Path
 
-from test_native_query import program, image
+from test_native_elf import framed
 from test_native_elf import image as elf
 from test_native_macho import image as macho
+from test_native_query import image, program
 
 
 def check_loaded_object(exe, root):
@@ -440,6 +441,113 @@ def check_slot_writes(exe, root):
         assert "replacement->count" in str(answer) and "old->count" not in str(answer), answer
     assert "replacement->count" not in str(raw)
     assert fields["lines"][0]["rva"] == ip + len(cases[0][1]) + 5 + len(bytes.fromhex(load))
+
+
+def check_joined_bases(exe, root):
+    """Keep each shared access conditional without inventing a definite base."""
+    path = root / "shared.bin"
+    env = dict(os.environ, DFA_CACHE=str(root / "cache"))
+
+    def ask(*commands, args=()):
+        raw = subprocess.check_output([exe, path, "--session", "--gpu=off", *args], env=env,
+                                      input=("\n".join(commands)+"\n").encode(), timeout=30)
+        return list(map(json.loads, raw.splitlines()))
+
+    select = "48 89 c8 45 85 c0 74 03 48 89 d0 "
+    use = "8b 40 10 c3"
+    either = "one of {arg1, arg2}"
+    read = either+"+0x10 read32"
+    third = "45 85 c9 74 03 4c 89 c0 "
+    fourth = "85 c9 74 03 4c 89 c8 "
+    index = "42 8b 44 88 10 c3"
+    cases = [
+        (select+use, [read]),
+        (select+"48 89 c1 48 83 c1 08 48 8d 41 0c 89 50 fc c3", [either+"+0x10 write32"]),
+        (select+index, [either+"[r9*4]+0x10 read32"]),
+        (select+"41 b9 03 00 00 00 "+index, [either+"+0x1c read32"]),
+        (select+third+use, ["one of {arg1, arg2, arg3}+0x10 read32"]),
+        (select+third+fourth+use, ["one of {arg1, arg2, arg3, arg4}+0x10 read32"]),
+        (select+third+fourth+"85 d2 74 04 48 8d 41 20 "+use, []),  # no truncated set
+        (select.replace("89 d0", "89 c8")+use, ["arg1+0x10 read32"]),
+        (select.replace("89 d0", "89 c8")+third+use, ["one of {arg1, arg3}+0x10 read32"]),
+        (select+third.replace("89 c0", "89 c8")+fourth+use, ["one of {arg1, arg2, arg4}+0x10 read32"]),
+        ("48 89 c8 45 85 c0 74 04 48 8d 41 08 "+use, ["one of {arg1+0x10, arg1+0x18} read32"]),
+        ("48 89 c8 45 85 c0 74 07 48 8d 82 ff ff ff 7f "+use, []),  # overflow on just one side
+        ("48 89 c8 45 85 c0 74 02 89 d0 "+use, []),  # one 32-bit predecessor
+        (select+"48 89 c2 99 8b 42 10 c3", []),  # implicit write
+        (select+"48 89 c3 ff d0 8b 43 10 c3", []),  # no delegation or assumption across a call
+        (select+"48 89 44 24 08 31 c0 48 8b 44 24 08 "+use, []),  # no spill inference
+        (select+"48 8b 40 08 8b 40 10 c3", [either+"+0x8 read64"]),  # no derived path
+        (select+"85 d2 74 02 31 c0 "+use, []),  # another predecessor is unknown
+        (select+"ff ca 75 fc "+use, []),  # real cycle
+        ("e8 0b 00 00 00 "+select+use, []),  # another entry at the shared load
+        (select+"0f 18 48 10 0f a3 50 10 c3", []),  # hints and a bit-string access
+        (select+"62 f1 ff 09 6f 00 c3", []),  # masked read has no certain width
+        (select+"48 8d 40 10 c3", []),
+        (select+"48 89 c8 48 89 d0 8b 40 10 c3", ["arg2+0x10 read32"]),
+    ]
+    for stop in ("b4 01 ", "89 c0 ", "66 89 c8 ", "ff d3 ", "65 ", "67 ", "0f 05 "):
+        cases.append((select+stop+use, []))
+    data, entries = program([bytes.fromhex(body) for body, _ in cases])
+    path.write_bytes(data)
+    answers = ask(*(f"fields {ip:x}" for ip in entries))
+    assert len(answers) == len(cases)
+    for (body, want), answer in zip(cases, answers):
+        assert [v["text"] for v in answer["lines"]] == want, (body, want, answer)
+    assert answers[0]["lines"][0]["rva"] == 0x100b and "conditional field accesses" in answers[0]["scope"]
+
+    # A later write to the original slot separates the loaded values,
+    # even though their paths and the eventual displacement are identical.
+    same = "48 8b 41 08 45 85 c0 74 08 48 89 51 08 48 8b 41 08 8b 40 04 c3"
+    other = "45 85 c0 74 06 48 8b 41 08 eb 04 48 8b 42 10 8b 40 04 c3"
+    cases = [
+        (same, [(0x1000, "arg1+0x8 read/write64 write@+1009"),
+                (0x1011, "one of {load@+0x1000, load@+0x100d} *(arg1+0x8)+0x4 read32")]),
+        (other, [(0x1005, "arg1+0x8 read64"), (0x100b, "arg2+0x10 read64"),
+                 (0x100f, "one of {*(arg1+0x8) load@+0x1005, *(arg2+0x10) load@+0x100b}+0x4 read32")]),
+    ]
+    for body, expected in cases:
+        path.write_bytes(program([bytes.fromhex(body)])[0])
+        before, full, page, tail, asm, after = ask("explain entry", "fields entry", f"fields entry {len(expected)-1}",
+                                                   "next", "asm @1 1", "explain entry")
+        assert full["lines"] == page["lines"] + tail["lines"]
+        assert [(v["rva"], v["text"]) for v in full["lines"]] == expected, full
+        assert asm["lines"][0]["rva"] == expected[-1][0]
+        assert before == after and "one of" not in str(after)
+        assert ask("fields entry", "explain entry") == [full, before]
+
+    # Keep the typed expression's two receivers. The new fields view
+    # must not turn one of them into a definite typed field.
+    layout = root / "branch.dfa"
+    layout.write_text("1000 u32 inspect(Item* a, Item* b, u32 k)\nItem+16 u32 count\n", encoding="ascii")
+    path.write_bytes(program([bytes.fromhex(select+use)])[0])
+    before, fields, after = ask("explain entry", "fields entry", "explain entry", args=("--project="+str(layout),))
+    assert before == after and not fields["lines"], (before, fields, after)
+    assert "k == 0 ? a->count : b->count" in str(before), before
+
+    # SysV origins use RDI/RSI. A CMOV samples the flags and memory at
+    # its own address. A conditional branch names only the possible set.
+    for body, expected in [
+            ("85 d2 74 03 48 89 f7 8b 47 10 c3", [(0x1037, read)]),
+            ("85 d2 75 04 8b 47 10 c3 48 89 f7 eb f7", [(0x1034, read)]),
+            ("85 d2 48 0f 45 fe 8b 47 10 c3", [(0x1036, "(cmovnz@+0x1032 ? arg2+0x10 : arg1+0x10) read32")]),
+            ("85 d2 48 0f 45 7e 18 8b 47 10 c3", [(0x1032, "arg2+0x18 read64"),
+                (0x1037, "(cmovnz@+0x1032 ? *(arg2+0x18)+0x10 : arg1+0x10) read32")]),
+            ("31 f6 85 d2 48 0f 45 fe 8b 47 10 c3", [(0x1038, "(cmovnz@+0x1034 ? unknown : arg1+0x10) read32")]),
+            ("85 d2 48 0f 45 fe 89 ff 8b 47 10 c3", []),
+            ("85 d2 74 02 89 f7 8b 47 10 c3", []),
+            ("85 d2 74 03 48 89 f7 ff d0 8b 47 10 c3", [])]:
+        data = framed()
+        code = bytes.fromhex(body)
+        data[0x230:0x230+len(code)] = code
+        struct.pack_into("<I", data, 0x334, len(code))
+        path.write_bytes(data)
+        whole, = ask("fields 1030")
+        body, warm, again = ask("explain 1030", "fields 1030", "explain 1030")
+        assert whole == warm and body == again, (body, whole, warm)
+        assert [(v["rva"], v["text"]) for v in whole["lines"]] == expected, (body, whole)
+        if len(expected) == 1:
+            assert "conditional field accesses" in whole["scope"], whole
 
 
 def check_pointer_choices(exe, root):
@@ -872,6 +980,7 @@ def check(exe, root):
     check_home_inputs(exe, root)
     check_slot_writes(exe, root)
     check_pointer_choices(exe, root)
+    check_joined_bases(exe, root)
     check_object_inputs(exe, root)
     path=root/"billing.dll"
     env=dict(os.environ,DFA_CACHE=str(root/"cache"))
@@ -994,10 +1103,13 @@ def check(exe, root):
     assert first["next_skip"]==1 and fields()[1]=="arg1+0x8 read32"
     pe("48 c7 41 08 00000080 48 c7 41 08 00000000 c3")
     assert fields()==["arg1+0x8 write64; static imm-store sites 0xffffffff80000000@+1000 0x0@+1008"]
-    # Same literal, a register write, or a base reassigned at a merge.
-    for middle,tail in (("",zero), ("89 41 04 ",one), ("85 c0 74 03 48 89 d1 ",one)):
+    # Same literal or a register write does not establish two literals.
+    for middle,tail in (("",zero), ("89 41 04 ",one)):
         pe(zero+middle+tail+"c3")
         assert fields()==["arg1+0x4 write32"]
+    # The shared write remains separate from the definite first one.
+    pe(zero+"85 c0 74 03 48 89 d1 "+one+"c3")
+    assert fields()==["arg1+0x4 write32","one of {arg1, arg2}+0x4 write32"]
     pe(zero+"48 89 d1 "+one+"c3")
     assert fields()==["arg1+0x4 write32","arg2+0x4 write32"]
     pe(zero+"66 c7 41 04 0200 "+one+"c3")
@@ -1035,7 +1147,7 @@ def check(exe, root):
     pe("80 49 04 01 80 72 04 02 c3")
     assert fields()==["arg1+0x4 read/write8 rmw or mask 0x1","arg2+0x4 read/write8 rmw xor mask 0x2"]
     pe("48 89 c8 45 85 c0 74 03 48 89 d0 80 48 04 0f c3")
-    assert not fields()  # uncertain pointer at a join
+    assert fields()==["one of {arg1, arg2}+0x4 read/write8"]  # no mask attributed to either base
     pe("f0 83 71 04 08 8b 41 08 83 e0 3f 09 51 0c c3")
     # LOCK, a separate register use and a nonconstant mask stay plain.
     assert fields()==["arg1+0x4 read/write32","arg1+0x8 read32","arg1+0xc read/write32"]
@@ -1072,7 +1184,7 @@ def check(exe, root):
     pe("85 d2 75 04 8b 41 08 c3 8b 41 10 eb f7")
     assert fields()==["arg1+0x8 read32","arg1+0x10 read32"]
     pe("85 d2 75 04 8b 41 08 c3 48 89 d1 eb f7")
-    assert not fields()
+    assert fields()==["one of {arg1, arg2}+0x8 read32"]
     pe("85 d2 75 04 8b 41 08 c3 89 51 08 eb f7")
     assert fields()==["arg1+0x8 read/write32 write@+1008"]
     pe("0f b6 41 01 c3")
@@ -1216,7 +1328,9 @@ def check(exe, root):
     assert fields()==["arg1+0x10 read/write64 write@+1004"]
     pe("8b 44 91 08 c3")
     assert fields()==["arg1[rdx*4]+0x8 read32"]
-    for code in ("48 85 d2 74 03 48 89 d1 8b 41 08 c3", # two possible bases
+    pe("48 85 d2 74 03 48 89 d1 8b 41 08 c3")
+    assert fields()==["one of {arg1, arg2}+0x8 read32"]
+    for code in ("48 85 d2 74 02 89 d1 8b 41 08 c3",    # one unproven base
                  "0f 1f 41 08 c3",                        # NOP with a memory encoding
                  "0f 18 49 08 0f ae 79 10 c3",            # PREFETCHT0 / CLFLUSH
                  "0f a3 51 08 c3",                        # signed BT index can select another word

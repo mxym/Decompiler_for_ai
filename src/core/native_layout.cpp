@@ -298,6 +298,10 @@ struct Pointer {
     unsigned path=0;
     std::int64_t offset=0;
     U32 load=0;
+    // A join is never a definite path. Only the untyped fields query
+    // consumes this index, never names, stack slots or call arguments.
+    unsigned joined=0;
+    bool tracked() const { return path || joined; }
     bool operator==(const Pointer &) const =default;
 };
 bool pointer_select(const FunctionOp &op) {
@@ -339,13 +343,89 @@ std::string note(const Field &f,const Path &p) {
     return text;
 }
 
-void merge(State &a,const State &b) {
-    for (unsigned i=0;i<a.size();++i) if (a[i]!=b[i]) a[i]={};
+// Keep exact alternatives only when every incoming pointer has a source.
+// An unknown predecessor, a fifth value or an exhausted budget discards
+// the whole set. Distinct loads of one path keep their physical sites.
+struct JoinedBases {
+    struct Set {
+        std::array<Pointer,4> items;
+        unsigned used=0;
+        bool add(Pointer p) {
+            if (!p.path || p.offset<INT32_MIN || p.offset>INT32_MAX) return false;
+            for (unsigned i=0;i<used;++i) if (items[i]==p) return true;
+            if (used==items.size()) return false;
+            items[used++]=p;
+            return true;
+        }
+    };
+    std::vector<Set> sets;
+
+    Pointer combine(Pointer a,Pointer b) {
+        if (sets.size()>=256 || !a.tracked() || !b.tracked()) return {};
+        Set result;
+        const auto include=[&](Pointer p) {
+            if (!p.joined) return result.add(p);
+            const auto &group=sets[p.joined-1];
+            for (unsigned i=0;i<group.used;++i) {
+                auto item=group.items[i];
+                item.offset+=p.offset;
+                if (!result.add(item)) return false;
+            }
+            return true;
+        };
+        if (!include(a) || !include(b)) return {};
+        // Stable presentation independent of which arm was visited first.
+        for (unsigned i=1;i<result.used;++i) for (unsigned j=i;j;--j) {
+            auto &x=result.items[j-1],&y=result.items[j];
+            if (std::tie(x.path,x.offset,x.load)<=std::tie(y.path,y.offset,y.load)) break;
+            std::swap(x,y);
+        }
+        sets.push_back(result);
+        return {0,0,0,static_cast<unsigned>(sets.size())};
+    }
+
+    void observe(std::vector<NativeLine> &rows,U32 ip,Pointer base,std::int64_t delta,
+                 const ZydisDecodedOperand &v,View index,std::span<const Path> paths) const {
+        const bool read=v.actions&ZYDIS_OPERAND_ACTION_MASK_READ;
+        const bool write=v.actions&ZYDIS_OPERAND_ACTION_MASK_WRITE;
+        if ((!read && !write) || !v.size || v.size>512 || v.size%8 || v.mem.type!=ZYDIS_MEMOP_TYPE_MEM)
+            return;
+        const auto &set=sets[base.joined-1];
+        const auto items=std::span(set.items).first(set.used);
+        const auto &first=items.front();
+        const bool common=std::ranges::all_of(items,[&](auto p){return p.offset==first.offset;});
+        const bool loads=common && first.load &&
+            std::ranges::all_of(items,[&](auto p){return p.path==first.path && p.load;});
+        const auto suffix=[&](Pointer p){return std::string(index)+displacement(p.offset+delta);};
+        std::string text="one of {";
+        for (const auto &p:items) {
+            const auto &path=paths[p.path];
+            if (!path.addressable() || (!path.root && !p.load) ||
+                p.offset+delta<INT32_MIN || p.offset+delta>INT32_MAX) return;
+            if (&p!=&first) text+=", ";
+            if (loads) text+="load@+0x"+hex_rva(p.load);
+            else {
+                text+=path.address();
+                if (!common) text+=suffix(p);
+                if (p.load) text+=" load@+0x"+hex_rva(p.load);
+            }
+        }
+        text+='}';
+        if (loads) text+=" "+paths[first.path].address();
+        if (common) text+=suffix(first);
+        text+=read && write ? " read/write" : read ? " read" : " write";
+        rows.push_back({ip,text+std::to_string(v.size)});
+    }
+};
+
+void merge(State &a,const State &b,JoinedBases *bases) {
+    for (unsigned i=0;i<a.size();++i)
+        if (a[i]!=b[i]) a[i]=bases ? bases->combine(a[i],b[i]) : Pointer{};
 }
 
-void arrive(Edge &e,const State &state) {
+void arrive(Edge &e,const State &state,JoinedBases *bases=nullptr) {
     if (!e.arrivals++) e.state=state;
-    else merge(e.state,state);
+    else merge(e.state,state,bases);
 }
 
 using Iter=decltype(FunctionCode::ops)::iterator;
@@ -673,7 +753,7 @@ class LoopInputs {
         unsigned count=0;
         Ids effect{},input{};
         std::vector<unsigned> out,in;
-        bool reached=false,queued=false,branch_target=false;
+        bool reached=false,queued=false,branch_target=false,finished=false;
         unsigned offset=0;
     };
     std::vector<Block> blocks;
@@ -681,6 +761,7 @@ class LoopInputs {
     std::vector<Pointer> values;
     std::size_t block=0,after=0;
     FieldListing *listing=nullptr;
+    bool cyclic=false;
 
     FieldListing::Site last(const Block &b) {
         if (listing) return listing->at(b.offset+b.count-1);
@@ -900,6 +981,7 @@ public:
             auto &[id,pos]=stack.back();
             auto &b=blocks[id];
             if (pos==b.out.size()) {
+                b.finished=true;
                 schedule.push_back(id);
                 stack.pop_back();
                 continue;
@@ -908,7 +990,7 @@ public:
             if (!blocks[dest].queued) {
                 blocks[dest].queued=true;
                 stack.emplace_back(dest,0);
-            }
+            } else if (!blocks[dest].finished) cyclic=true;
         }
         if (schedule.size()!=blocks.size()) return;
         std::reverse(schedule.begin(),schedule.end());
@@ -964,15 +1046,37 @@ private:
     }
 
 public:
-    bool enter(std::size_t n,State &state) {
+    bool enter(std::size_t n,State &state,JoinedBases *bases) {
         if (n!=after) return false;
         if (block) {
             const auto &effect=blocks[schedule[block-1]].effect;
-            for (unsigned i=0;i<16;++i) if (effect[i]>16) values[effect[i]]=state[i];
+            // The definition table carries only exact values. This also
+            // prevents a conditional base from outliving a later call.
+            for (unsigned i=0;i<16;++i)
+                if (effect[i]>16) values[effect[i]]=state[i].joined ? Pointer{} : state[i];
         }
         const auto &b=blocks[schedule[block++]];
         after+=b.count;
         for (unsigned i=0;i<16;++i) state[i]=values[b.input[i]];
+        // Only an acyclic listing has every predecessor available in
+        // this pass. Never use a first-iteration value as a loop invariant.
+        if (bases && !cyclic && b.in.size()>1) for (unsigned i=0;i<16;++i) {
+            if (b.input[i]) continue;
+            Pointer value{};
+            for (auto src:b.in) {
+                const auto &pred=blocks[src];
+                auto id=pred.effect[i];
+                if (id && id<=16) id=pred.input[id-1];
+                const auto p=values[id];
+                if (!p.path) {value={}; break;}
+                if (!value.tracked()) value=p;
+                else if (value!=p) {
+                    value=bases->combine(value,p);
+                    if (!value.joined) break;
+                }
+            }
+            if (value.joined) state[i]=value;
+        }
         return b.branch_target;
     }
 };
@@ -2135,6 +2239,22 @@ struct Project::ConditionalFields {
         f.ip=std::min(f.first_read,f.first_write);
         rows.push_back({f.ip,note(f,path)+(homes ? " (if saved args intact)" : " (first pass)")});
     }
+
+    // Definite observations retain their order and count. Only a home
+    // or loop probe may replay the function, never a branch choice.
+    std::size_t append(const Project &project,const Image &image,U32 entry,FunctionCode &code,const FieldCall *via) {
+        auto &all=*code.observations;
+        const auto ordinary=all.size();
+        const bool selected=!rows.empty();
+        if (unresolved) {
+            replay=true;
+            project.bind_fields(image,entry,code,via,this);
+        }
+        if (rows.empty()) return ordinary;
+        if ((homes || selected) && !via && !ordinary) code.field_scope="conditional field accesses";
+        all.insert(all.end(),std::make_move_iterator(rows.begin()),std::make_move_iterator(rows.end()));
+        return ordinary;
+    }
 };
 
 std::size_t Project::query_fields(const Image &image,U32 entry,FunctionCode &code,const FlowListing *listing) const {
@@ -2153,14 +2273,7 @@ std::size_t Project::query_fields(const Image &image,U32 entry,FunctionCode &cod
     extra.listing=&full;
     bind_fields(image,entry,code,nullptr,&extra);
     if (!full.complete) return bind(image,entry,code);
-    auto &rows=*code.observations;
-    const auto ordinary=rows.size();
-    if (extra.unresolved) {
-        extra.replay=true;
-        bind_fields(image,entry,code,nullptr,&extra);
-        rows.insert(rows.end(),std::make_move_iterator(extra.rows.begin()),std::make_move_iterator(extra.rows.end()));
-    }
-    return ordinary;
+    return extra.append(*this,image,entry,code,nullptr);
 }
 
 std::size_t Project::bind(const Image &image,U32 entry,FunctionCode &code,const FieldCall *via) const {
@@ -2173,29 +2286,18 @@ std::size_t Project::bind(const Image &image,U32 entry,FunctionCode &code,const 
     const bool check=roots && code.bound && !code.inferred && !code.resume_rva &&
         !code.overlap && !code.windowed && !code.fragment &&
         (extra.homes ? code.ops.size()<=8192 && code.partial.empty() :
-                       code.back_edge && image.is_elf() && code.ops.size()<=12288 &&
+                       image.is_elf() && code.ops.size()<=12288 &&
                        (code.partial.empty() || code.switch_edges_closed)) &&
         !image.project && !code.automatic_types && source.empty() && !find(entry) && !image.go_code(entry);
     bind_fields(image,entry,code,via,check ? &extra : nullptr);
-    auto &rows=*code.observations;
-    const auto ordinary=rows.size();
-    if (extra.unresolved) {
-        extra.replay=true;
-        bind_fields(image,entry,code,via,&extra);
-    }
-    if (!extra.rows.empty()) {
-        if (extra.homes && !via && !ordinary)
-            code.field_scope="conditional field accesses";
-        rows.insert(rows.end(),std::make_move_iterator(extra.rows.begin()),std::make_move_iterator(extra.rows.end()));
-    }
-    return ordinary;
+    return extra.append(*this,image,entry,code,via);
 }
 
 void Project::bind_fields(const Image &image,U32 entry,FunctionCode &code,const FieldCall *via,
                           ConditionalFields *extra) const {
     const bool replay=extra && extra->replay;
     auto *listing=extra ? extra->listing : nullptr;
-    auto *loop=extra && !extra->homes && (!listing || listing->may_loop) ? extra : nullptr;
+    auto *loop=extra && !extra->homes && (listing ? listing->may_loop : code.back_edge) ? extra : nullptr;
     const bool initial=loop && replay;
     auto &output=replay ? extra->rows : code.observations.emplace();
     if (code.fragment || code.overlap || code.ops.empty()) return;
@@ -2319,8 +2421,10 @@ void Project::bind_fields(const Image &image,U32 entry,FunctionCode &code,const 
     // Count edges independently of any folded comparison labels in a cached
     // body. An unknown switch input or back-edge discards ambiguous values.
     std::map<U32,Edge> forward;
+    bool choices=extra && !replay && (listing || (untyped_body && code.ops.rbegin()->first<*code.bound));
     U32 fallthrough=entry;
     if (!initial && !listing) for (const auto &[ip,op]:code.ops) {
+        if (choices && (op.non_branch_entry || op.remote_label || unknown_effect(op.ins))) choices=false;
         if (!sysv && !go) input_slots.observe(op);
         if (show_stores) {
             const auto kind=op.ins.meta.category;
@@ -2345,6 +2449,10 @@ void Project::bind_fields(const Image &image,U32 entry,FunctionCode &code,const 
     auto order=initial || listing || retry ? std::vector<Iter>{} : forward_order(image,code,entry,forward);
     // An acyclic graph can still contain backwards jumps to shared code.
     if (!order.empty()) loop=nullptr;
+    else if (!listing && code.back_edge) choices=false;
+    JoinedBases joined;
+    auto *bases=choices ? &joined : nullptr;
+    const bool select_fields=extra && !replay && !listing && (extra->homes || choices);
 
     struct Array { Reg base,index; unsigned path,stride; };
     std::vector<Array> arrays;
@@ -2439,7 +2547,7 @@ void Project::bind_fields(const Image &image,U32 entry,FunctionCode &code,const 
         const auto ip=listing ? listing->source.ops[listing->order[n]].ip : current->first;
         if (loops.active()) {
             const bool start=n==loops.next_block();
-            const bool target=loops.enter(n,state);
+            const bool target=loops.enter(n,state,bases);
             if (next!=ip || target) {
                 saved.clear();
                 frame=false;
@@ -2447,7 +2555,7 @@ void Project::bind_fields(const Image &image,U32 entry,FunctionCode &code,const 
             // No typed or cross-block spill recovery is available in this
             // view. Without a live input the rest of this block cannot
             // create one. A first pass may still supply a loop argument.
-            if (listing && start && saved.empty() && std::ranges::none_of(state,[](auto p){return p.path;})) {
+            if (listing && start && saved.empty() && std::ranges::none_of(state,&Pointer::tracked)) {
                 if (loop && !initial) loop->unresolved=true;
                 n=loops.next_block()-1;
                 next.reset();
@@ -2458,7 +2566,7 @@ void Project::bind_fields(const Image &image,U32 entry,FunctionCode &code,const 
             // arrived. Save it as one more predecessor of that join.
             if (auto dest=forward.find(*next);dest!=forward.end()) {
                 ++dest->second.expected;
-                arrive(dest->second,state);
+                arrive(dest->second,state,bases);
             }
             next.reset();
         }
@@ -2501,7 +2609,7 @@ void Project::bind_fields(const Image &image,U32 entry,FunctionCode &code,const 
                     const bool intact=fixed && edge.changed && !(edge.changed&(1u<<i));
                     state[i]=intact ? (*fixed)[i] : Pointer{};
                 }
-            } else if (next==ip) merge(state,edge.state);
+            } else if (next==ip) merge(state,edge.state,bases);
             else state=edge.state;
             forward.erase(found);
         } else if (!loops.active() && next!=ip) {
@@ -2556,11 +2664,14 @@ void Project::bind_fields(const Image &image,U32 entry,FunctionCode &code,const 
             if (ptr.path && !paths[ptr.path].addressable()) ptr={};
             // Only revisit functions with an unbound memory base.
             // A proven array already accounts for every iteration.
-            if (loop && !initial && !ptr.path && v.mem.type==ZYDIS_MEMOP_TYPE_MEM &&
+            if (loop && !initial && !ptr.path && !ptr.joined && v.mem.type==ZYDIS_MEMOP_TYPE_MEM &&
                 !elements.contains(ip) && v.size && v.size<=512 && v.size%8==0)
                 loop->unresolved=true;
             auto origin=ptr.path;
             auto displacement_bytes=v.mem.disp.value;
+            if (ptr.joined && (v.mem.base==ZYDIS_REGISTER_RSP ||
+                (ins.encoding==ZYDIS_INSTRUCTION_ENCODING_EVEX && ins.avx.mask.reg>=ZYDIS_REGISTER_K1 &&
+                 ins.avx.mask.reg<=ZYDIS_REGISTER_K7))) continue;
             if (auto a=elements.find(ip);a!=elements.end() && a->second!=Missing) {
                 origin=0;
                 const auto &array=arrays[a->second];
@@ -2569,7 +2680,7 @@ void Project::bind_fields(const Image &image,U32 entry,FunctionCode &code,const 
                     (v.mem.disp.value<0 || v.mem.disp.value+std::int64_t(v.size/8)>array.stride)) continue;
                 ptr={array.path};
             } else if (v.mem.index!=ZYDIS_REGISTER_NONE) {
-                if (!ptr.path || slot(v.mem.index)>=16 || v.mem.index==v.mem.base) continue;
+                if (!ptr.tracked() || slot(v.mem.index)>=16 || v.mem.index==v.mem.base) continue;
                 if (!listing && !op.index_checked && code.ops.begin()->first==entry) resolve_index(image,code,current);
                 if (op.fixed_index) displacement_bytes=op.index_displacement;
                 else {
@@ -2579,13 +2690,24 @@ void Project::bind_fields(const Image &image,U32 entry,FunctionCode &code,const 
                     if (returned(path)) continue;
                     std::string index=ZydisRegisterGetString(v.mem.index);
                     if (v.mem.scale>1) index+="*"+std::to_string(v.mem.scale);
+                    if (ptr.joined) {
+                        if (!state[slot(v.mem.index)].joined)
+                            joined.observe(extra->rows,ip,ptr,ptr.offset+displacement_bytes,v,"["+index+"]",paths);
+                        continue;
+                    }
                     ptr.path=static_cast<unsigned>(paths.size());
                     paths.push_back({path.address()+"["+index+"]",{},path.parent,path.depth});
                 }
             }
-            if (!ptr.path) continue;
+            if (!ptr.tracked()) continue;
             const auto offset=ptr.offset+displacement_bytes;
             if (offset<INT32_MIN || offset>INT32_MAX) continue;
+            if (ptr.joined) {
+                if (m==ZYDIS_MNEMONIC_LEA && i==1 && op.ops[0].size==64)
+                    loaded={0,offset,0,ptr.joined};
+                else joined.observe(extra->rows,ip,ptr,offset,v,{},paths);
+                continue;
+            }
             if (m==ZYDIS_MNEMONIC_LEA && i==1 && op.ops[0].size==64) {
                 loaded={ptr.path,offset,ptr.load};
                 // LEA names a location, never a load. Leave the propagated
@@ -2746,7 +2868,7 @@ void Project::bind_fields(const Image &image,U32 entry,FunctionCode &code,const 
             }
             // CMOV reads the address now. Its selected value is conditional
             // and distinct from any earlier observation of the same field.
-            if ((m==ZYDIS_MNEMONIC_MOV || (select && extra && extra->homes && !replay)) &&
+            if ((m==ZYDIS_MNEMONIC_MOV || (select && select_fields)) &&
                 i==1 && v.size==64 && path.depth<4 &&
                 op.ops[0].type==ZYDIS_OPERAND_TYPE_REGISTER && op.ops[0].size==64) {
                 auto [child,fresh]=children.emplace(pos->second,static_cast<unsigned>(paths.size()));
@@ -2858,6 +2980,7 @@ void Project::bind_fields(const Image &image,U32 entry,FunctionCode &code,const 
             }
             saved.clear();
             for (unsigned i=0;i<state.size();++i) {
+                if (state[i].joined) state[i]={};
                 auto reg=static_cast<Reg>(ZYDIS_REGISTER_RAX+i);
                 if (!state[i].path || nonvolatile_gpr(reg,sysv)) continue;
                 if (op.direct && call_budget) {
@@ -2913,7 +3036,7 @@ void Project::bind_fields(const Image &image,U32 entry,FunctionCode &code,const 
                 // produce different pointers even at the same static site.
                 if (yes==no && (!yes.load || !(listing ? listing->may_loop : code.back_edge) ||
                     (src.type==ZYDIS_OPERAND_TYPE_REGISTER && src.reg.value==op.ops[0].reg.value))) moved=yes;
-                else if (yes!=no && extra && extra->homes && !replay && code.ops.begin()->first==entry)
+                else if (yes!=no && select_fields && code.ops.begin()->first==entry)
                     extra->selected(image,code,current,yes,no,paths);
             }
             else if ((m==ZYDIS_MNEMONIC_ADD || m==ZYDIS_MNEMONIC_SUB) && src.type==ZYDIS_OPERAND_TYPE_IMMEDIATE) {
@@ -2925,7 +3048,7 @@ void Project::bind_fields(const Image &image,U32 entry,FunctionCode &code,const 
         }
         // Inspect implicit writes as well. For example CDQ overwrites RDX
         // without mentioning it among the visible operands.
-        if (!saved.empty() || std::any_of(state.begin(),state.end(),[](auto p){return p.path!=0;})) {
+        if (!saved.empty() || std::ranges::any_of(state,&Pointer::tracked)) {
             ZydisDecodedOperand args[ZYDIS_MAX_OPERAND_COUNT];
             const auto operands=data_operands(image,ip,op,args);
             if (!operands.data()) {
@@ -2993,14 +3116,14 @@ void Project::bind_fields(const Image &image,U32 entry,FunctionCode &code,const 
                        !stack_slot(v);
             })) wrapper=false;
         }
-        if (assign && moved.path) state[slot(op.ops[0].reg.value)]=moved;
+        if (assign && moved.tracked()) state[slot(op.ops[0].reg.value)]=moved;
         const auto kind=ins.meta.category;
         if (!loops.active() && (kind==ZYDIS_CATEGORY_COND_BR || kind==ZYDIS_CATEGORY_UNCOND_BR) &&
             op.direct && (*op.direct>ip || !order.empty()) && op.destination) {
-            arrive(forward[*op.direct],state);
+            arrive(forward[*op.direct],state,bases);
         } else if (!loops.active() && kind==ZYDIS_CATEGORY_UNCOND_BR && !op.direct) {
             indirect_edges(code,ip,[&](U32 dest) {
-                if (dest>ip || !order.empty()) arrive(forward.at(dest),state);
+                if (dest>ip || !order.empty()) arrive(forward.at(dest),state,bases);
             });
         }
         if (!falls(image,op)) next.reset();

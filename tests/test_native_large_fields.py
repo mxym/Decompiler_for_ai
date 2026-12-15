@@ -83,10 +83,27 @@ def run(exe, root):
     # An early join gets another predecessor only after the deferred arm
     # has been followed. The register can be changed even by a byte write.
     head = bytes.fromhex("48 89 cb 45 85 c0 75 04 8b 43 20 c3") + pad
-    for assignment, intact in (("48 89 cb", True), ("48 89 d3", False), ("b3 01", False)):
+    for assignment, want in (("48 89 cb", ["arg1+0x20 read32"]),
+                             ("48 89 d3", ["one of {arg1, arg2}+0x20 read32"]),
+                             ("b3 01", [])):
         arm = head + bytes.fromhex(assignment)
         body = arm + b"\xe9" + struct.pack("<i", 8 - len(arm) - 5)
-        assert fields(body) == (["arg1+0x20 read32"] if intact else []), assignment
+        assert fields(body) == want, assignment
+
+    # Two arms of an unrolled copy share the last store. Keep the single
+    # physical site and both possible output arguments, including after
+    # the ordinary operand cache is exhausted.
+    for fixture, entry, branch, store in ((pe, 0x1000, "45 85 c0 74 03 48 89 d1", "89 41 18 c3"),
+                                          (elf, 0x3000, "85 d2 74 03 48 89 f7", "89 47 18 c3")):
+        prefix = pad + bytes.fromhex(branch)
+        data = fixture(prefix + bytes.fromhex(store))
+        cmd = f"fields {entry:x}"
+        first, page, again = ask(data, cmd, f"function-asm {entry:x} 2 4099", cmd)
+        assert first == again and "conditional field accesses" in first["scope"], first
+        assert "4096-instruction budget" in first["scope"]
+        assert [(v["rva"], v["text"]) for v in first["lines"]] == [
+            (entry+len(prefix), "one of {arg1, arg2}+0x18 write32")], first
+        assert page["lines"][0]["rva"] == entry+len(prefix), page
 
     # Re-entering the loop changes the object. Both accesses are only
     # observations for the initial argument on the first visit.
