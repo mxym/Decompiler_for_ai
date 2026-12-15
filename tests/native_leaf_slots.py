@@ -85,6 +85,26 @@ def check(exe, root):
     assert pe("0f b6 01", letter, "", " c3 90") == "return w->letter"  # incomplete extent
 
 
+    # A signed duration field interpreted as unsigned seconds, then
+    # scaled to milliseconds: -1 encodes 65535 seconds, not -1.
+    watch = "1010 i32 total(Timer* t)\nTimer+4 i16 ticks\n"
+    word_read, imm = "0f b7 41 04 ", "69 c0 e8 03 00 00"
+    scale = word_read + imm
+    assert pe(scale, watch, "", " c3") == "return u16(t->ticks) * 0x3e8"
+    assert pe(word_read+"48 "+imm, watch.replace("i32", "i64"), "", " c3") == \
+        "return u64(u16(t->ticks)) * 0x3e8"
+    assert pe(word_read+"6b c0 3c", watch, "", " c3") == "return u16(t->ticks) * 60"
+    assert pe(scale, watch.replace("i16", "u16"), "", " c3") == "return t->ticks * 0x3e8"
+    assert pe(scale, watch.replace("i16", "i32"), "", " c3") == "return mem16[t + 4] * 0x3e8"
+    assert "i16(t->ticks)" in pe(scale.replace("b7", "bf"), watch, "", " c3")
+    # Positive scale, product representable for every word, exact
+    # accumulator width and no additional instructions in the body.
+    assert "u16(t->ticks)" in pe(word_read+"69 c0 00 80 00 00", watch, "", " c3")
+    for other in ("69 c0 01 80 00 00", "6b c0 ff", "0f af c2", imm+" 90"):
+        assert "u16(t->ticks)" not in pe(word_read+other, watch, "", " c3")
+    assert pe(scale+" 31 c0", watch, "", " c3").splitlines()[-1] == "return 0"
+    assert "u16(t->ticks)" not in pe(scale, watch.replace("i32", "i64"), "", " c3")
+
     # Negative differences: CWDE stops at EAX, CDQE propagates through
     # RAX. For a low word of 0xffff that is 0xffffffff vs 0xffffffffffffffff.
     byte = "88 4d f8 8a 45 f8 "
@@ -234,6 +254,21 @@ def check(exe, root):
     assert pe(word+high+" 8d 04 40", sample, "", " c3") == expected+" * 3"
     below = word+"80 fc 80 0f 92 c0 0f b6 c0"
     assert pe(below, sample, "", " c3") == "return ((u16(item->sample) >> 8) < 128)"
+    # A word such as 0xc800 has AH=200, not -56. SETA leaves that
+    # high byte intact; only a byte result is wholly defined by AL.
+    status = "1010 u8 exited(Sample* item)\nSample+4 i16 sample\n"
+    above = word+"80 fc c7 0f 97 c0"
+    for kind in ("bool", "i8", "u8"):
+        assert pe(above, status.replace("u8", kind), "", " c3") == "return ((u16(item->sample) >> 8) > 199)"
+    assert pe(above, status.replace("i16", "u16"), "", " c3") == "return ((item->sample >> 8) > 199)"
+    for kind, reg in (("i16", "ax"), ("i32", "eax"), ("i64", "rax")):
+        assert pe(above, status.replace("u8", kind), "", " c3").endswith("return "+reg)
+    for kind in ("i8", "i32"):
+        assert "mem16[item + 4]" in pe(above, status.replace("i16", kind), "", " c3")
+    assert "sample" not in pe(above, "", "", " c3")
+    for other in (above.replace("fc", "f8"), above.replace("97 c0", "97 c2"),
+                  above.replace("80 fc", "b4 00 80 fc"), above.replace("80 fc", "40 80 fc")):
+        assert "u16(item->sample) >> 8" not in pe(other, status, "", " c3")
     assert pe(word+high, sample.replace("i16", "u16"), "", " c3") == "return (item->sample >> 8)"
     assert pe(word+high, sample.replace("i16", "i8"), "", " c3") == "return (mem16[item + 4] >> 8)"
     assert pe(word+"0f b6 c0", sample, "", " c3") == "return u8(item->sample)"
