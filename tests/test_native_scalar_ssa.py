@@ -178,7 +178,15 @@ def check_flow(exe, path):
     assert "v1 = 3\nv2 = 0\nwhile (u32(v2) < u32(arg1)) {" in d, d
     assert "(v1, v2) = (u32(v1 + u32(v2 * arg2)), u32(v2 + 1))" in d and d.endswith("return v1")
     assert guard.count("mem") == 2 and guard.index("mem8") < guard.index("if ") < guard.index("mem16")
-    assert "if (v2 == 0) {" in guard and guard.count("v3 = ") == 2 and guard.endswith("return v3"), guard
+    assert guard.startswith("v1 = u32(mem8[arg1 + 4] & 17)\nif (v1 == 0) {"), guard
+    assert guard.count("v2 = ") == 2 and guard.endswith("return v2"), guard
+    ip, = install(path, [bytes.fromhex(guarded)])
+    full, edge, asm, again = query(exe, path, [
+        f"decompile {ip:x} 80", f"explain {ip:x} 1 1", "asm @1 1", f"explain {ip:x} 80"])
+    assert text(full).startswith("v1 = mem8[arg1 + 4];\nv2 = u32(v1 & 17);\nif (v2 == 0) {"), full
+    assert "v4 = mem16[arg1 + 6];" in text(full) and text(full).endswith("return v3;"), full
+    assert text(edge) == guard.splitlines()[1] and text(asm).startswith("jz ") and text(again) == guard
+    assert edge["lines"][0]["rva"] == asm["lines"][0]["rva"] == ip+24
 
     # The second load is a separate observation even at the same address.
     pair = guarded.replace("0f b7 40 06", "0f b7 40 04")
@@ -205,6 +213,87 @@ def check_flow(exe, path):
     assert rows[2]["lines"][0]["rva"] == rows[3]["lines"][0]["rva"] and text(rows[3]).startswith("jb ")
     assert "};" not in text(rows[4]) and "{;" not in text(rows[4]) and "return v1;" in text(rows[4])
     assert "push rbp" in text(rows[5]) and "imul" in text(rows[5]) and text(rows[6]) == d
+
+
+def check_read_uses(exe, path):
+    frame = start+"48 89 4d 10 "
+    read = frame+"48 8b 41 08 0f b7 40 04 83 c0 07"+finish
+    narrow = frame+"48 8b 41 08 89 02 48 89 c8"+finish
+    a, b = install(path, [bytes.fromhex(code) for code in (read, narrow)])
+    result, load, detail, again, store, write, tail = query(exe, path, [
+        f"explain {a:x} 1", "asm @1 1", f"decompile {a:x} 80", f"explain {a:x} 80",
+        f"explain {b:x} 1", "asm @1 1", f"explain {b:x} 1 1"])
+    assert text(result) == text(again) == "return u32(mem16[mem64[arg1 + 8] + 4] + 7)"
+    assert text(detail).splitlines() == ["v1 = mem64[arg1 + 8];", "v2 = mem16[v1 + 4];", "return u32(v2 + 7);"]
+    assert load["lines"][0]["rva"] == a+16 and text(load).startswith("movzx eax, word ptr "), load
+    # Truncating the value must not turn the original qword read into
+    # a dword read. The assignment remains anchored at the store.
+    assert text(store) == "mem32[arg2] = u32(mem64[arg1 + 8])" and text(tail) == "return arg1"
+    assert write["lines"][0]["rva"] == b+16 and text(write) == "mov [rdx], eax", write
+
+    # With input 0xff, sign extending a byte before an EAX write
+    # produces 0xffffffff. A second sign extension yields all 64 bits.
+    zero, positive, mixed, signed, low = bodies(exe, path, [frame+code+" 48 83 c0 01"+finish for code in (
+        "0f b6 41 08", "0f b6 41 08 48 63 c0", "0f be 41 08", "0f be 41 08 48 63 c0",
+        "48 8b 41 08 0f b6 c0")])
+    assert zero == positive == "return u64(u64(mem8[arg1 + 8]) + 1)", (zero, positive)
+    assert mixed == "return u64(u64(u32(i8(mem8[arg1 + 8]))) + 1)", mixed
+    assert signed == "return u64(u64(i8(mem8[arg1 + 8])) + 1)", signed
+    assert low == "return u64(u64(u8(mem64[arg1 + 8])) + 1)", low
+
+    # A long pointer walk still exposes intermediate pointers, each
+    # with the address of its own load.
+    walk = frame+"48 8b 01 "+"48 8b 40 08 "*9+"0f b6 40 08 83 c0 04"+finish
+    ip, = install(path, [bytes.fromhex(walk)])
+    page, asm, all_rows = query(exe, path, [f"explain {ip:x} 1", "asm @1 1", f"explain {ip:x} 80"])
+    assert [line.count("mem") for line in text(all_rows).splitlines()] == [3, 3, 3, 2], all_rows
+    assert text(all_rows).endswith("return u32(mem8[mem64[v3 + 8] + 8] + 4)"), all_rows
+    assert page["lines"][0]["rva"] == asm["lines"][0]["rva"] == ip+19
+
+    # Two reads at the same address are distinct observations. Preserve
+    # both before any possible aliasing store, even for a block copy.
+    twice, copy, alias, unused = bodies(exe, path, [frame+code+finish for code in (
+        "44 8b 01 8b 01 89 02 44 89 42 08 48 89 c8",
+        "44 8b 01 8b 41 04 44 89 02 89 42 04 48 89 c8",
+        "44 8b 01 89 11 44 89 c0",
+        "8b 01 8b 41 04 83 c0 01")])
+    assert twice.splitlines() == ["v1 = mem32[arg1]", "mem32[arg2] = mem32[arg1]",
+                                  "mem32[arg2 + 8] = v1", "return arg1"], twice
+    assert copy.splitlines() == ["v1 = mem32[arg1]", "v2 = mem32[arg1 + 4]", "mem32[arg2] = v1",
+                                 "mem32[arg2 + 4] = v2", "return arg1"], copy
+    assert alias == "v1 = mem32[arg1]\nmem32[arg1] = u32(arg2)\nreturn v1", alias
+    assert unused == "v1 = mem32[arg1]\nreturn u32(mem32[arg1 + 4] + 1)", unused
+
+    # TEST x,x prints x once. A CMP or a conditional move with a
+    # memory source must not duplicate the read or skip it on one arm.
+    flags, same, eager, choice = bodies(exe, path, [frame+code+finish for code in (
+        "44 8b 01 45 85 c0 b8 00 00 00 00 0f 94 c0",
+        "44 8b 01 45 39 c0 b8 00 00 00 00 0f 94 c0",
+        "8b 01 85 d2 41 0f 44 00",
+        "8b 01 85 c0 b8 00 00 00 00 41 0f 44 c0")])
+    assert flags == "return u32((mem32[arg1] == 0))", flags
+    assert same == "v1 = mem32[arg1]\nreturn u32((v1 == v1))", same
+    assert eager.startswith("v1 = mem32[arg1]\nv2 = mem32[arg3]\nreturn ") and " ? v2 : v1" in eager
+    assert choice == "return ((mem32[arg1] == 0) ? u32(arg3) : 0)", choice
+
+    # A known direct call may consume the read in an argument. A value
+    # surviving that same call must stay on the earlier side.
+    begin = frame.replace("ec 10", "ec 30")
+    end = finish.replace("c4 10", "c4 30")
+    passed = call_body(exe, path, begin+"8b 09 e8 00 00 00 00"+end, callee)
+    saved = call_body(exe, path, begin+"8b 01 89 45 fc b9 03 00 00 00 e8 00 00 00 00 8b 45 fc"+end, callee)
+    assert passed.startswith("return call(") and passed.endswith("ecx=mem32[arg1]).rax"), passed
+    assert saved.startswith("v1 = mem32[arg1]\ncall(") and saved.endswith("ecx=3)\nreturn v1"), saved
+
+    # The three final assignments can become direct returns. Moving
+    # the store after the load keeps the last arm's snapshot alive.
+    exits = ("85 c9 74 0e 85 d2 74 12 41 89 11 41 8b 00 83 c0 07 c3 "
+             "41 8b 40 04 83 c0 05 c3 41 8b 40 08 83 c0 03 c3")
+    late = exits.replace("41 89 11 41 8b 00 83 c0 07", "41 8b 00 83 c0 07 41 89 11")
+    direct, held = bodies(exe, path, [exits, late])
+    assert direct.count("return u32(mem32[") == 3 and direct.count("mem32[arg4]=") == 1, direct
+    assert held.count("return u32(mem32[") == 2 and "v2=mem32[arg3]\n mem32[arg4]=" in held, held
+    assert held.endswith("return u32(v2 + 7)\n}"), held
 
 
 def diamond(test, fall, taken):
@@ -334,6 +423,22 @@ def check_join_copies(exe, path):
     assert "while (mem64[v1+16] != arg2)" in cursor and cursor.count("return 0") == 3, cursor
     assert cursor.count("mem64[") == 3 and cursor.endswith("return v1"), cursor
     assert "v2=v1" in saved and saved.endswith("return u64(v2 ^ v1)"), saved
+    assert "v1 = mem64[v1+8]\n if (v1==0) return 0" in cursor, cursor
+    # The previous cursor remains live when the guard tests it or its
+    # early return exposes it. A plain update keeps the load's RVA.
+    old = ("48 85 c9 74 1b 48 8b 01 48 85 c0 74 12 48 39 50 10 74 0c "
+           "49 89 c0 48 8b 40 08 4c 39 c0 75 ee c3 31 c0 c3")
+    prior = ("48 85 c9 74 1e 48 8b 01 48 85 c0 74 15 48 39 50 10 74 0f "
+             "49 89 c0 48 8b 40 08 48 85 c0 75 ee 4c 89 c0 c3 31 c0 c3")
+    check, keep = bodies(exe, path, [old, prior])
+    assert "if (v2 == v1) return v2\n v1 = v2" in check, check
+    assert "if (v2==0) return v1\n v1 = v2" in keep, keep
+    simple = "48 89 c8 48 85 c0 74 0d f6 40 05 10 75 06 48 8b 40 10 eb ef c3 31 c0 c3"
+    ip, = install(path, [bytes.fromhex(simple)])
+    step, asm, full = query(exe, path, [f"explain {ip:x} 1 3", "asm @1 1", f"decompile {ip:x} 40"])
+    assert text(step).strip() == "v1 = mem64[v1+16]" and text(asm).startswith("mov rax,"), step
+    assert step["lines"][0]["rva"] == asm["lines"][0]["rva"] == ip+14
+    assert "v2=mem64[v1+16];\n v1 = v2;" in text(full), full
 
 
 def check_shared_guards(exe, path):
@@ -357,7 +462,8 @@ def check_shared_guards(exe, path):
         "48 85 c9 74 0a 8b 01 83 e0 10 74 03 89 02 c3 31 c0 c3"])
     assert flags.startswith("if (arg1==0 || (mem32[arg1] & 16) == 0) return 0\n"), flags
     assert flags.index("mem32[arg1+4]") < flags.index("mem32[arg2]") and flags.count("mem32[") == 3
-    assert retained.count("mem32[arg1]") == 1 and retained.endswith("mem32[arg2]=v2\nreturn v2"), retained
+    assert retained.splitlines() == ["if (arg1==0) return 0", "v1=u32(mem32[arg1] & 16)",
+                                     "if (v1==0) return 0", "mem32[arg2]=v1", "return v1"], retained
 
 
 def check_indexed(exe, path):
@@ -616,6 +722,7 @@ if __name__ == "__main__":
         check_division(exe, path)
         check_masks(exe, path)
         check_flow(exe, path)
+        check_read_uses(exe, path)
         check_join_values(exe, path)
         check_join_copies(exe, path)
         check_shared_guards(exe, path)

@@ -2183,8 +2183,147 @@ struct Renderer {
         }
         return false;
     }
-    bool render() {
-        g.live_values();
+    // Follow a read through a short chain of single-use values. The
+    // consumer must evaluate it exactly once before any other effect
+    // or control boundary. Loads have an extra use as an effect root.
+    Id read_sink(Id source) const {
+        const auto &nodes=g.nodes;
+        auto current=source;
+        auto uses=nodes[current].uses-1;
+        if (!uses || uses>2) return 0;
+        for (auto i=source+1;i<nodes.size() && i-source<=16;++i) {
+            const auto &v=nodes[i];
+            if (v.kind==Kind::Begin) return 0;
+            if (v.kind==Kind::Else || v.kind==Kind::Join) {
+                // The arm ends here. A phi copy emitted in this arm
+                // is eager, a value used after the join is not.
+                const auto &region=g.branches[v.value];
+                if (!region.effects) continue;
+                if (uses!=1) return 0;
+                for (auto p:region.phis) {
+                    const auto &phi=nodes[p];
+                    if (phi.uses && (v.kind==Kind::Else ? phi.b : phi.c)==current &&
+                        forwarded[current]!=p) return i;
+                }
+                return 0;
+            }
+            if (v.kind==Kind::Branch) {
+                if (v.a!=current || nodes[current].kind!=Kind::Compare) return 0;
+                // An effect-free branch has no header. The predicate
+                // must still reach a single, eager select below.
+                if (!v.uses) continue;
+                // Each forwarded phi also references the predicate,
+                // but the actual if header evaluates it only once.
+                unsigned refs=1;
+                for (auto p:g.branches[v.value].phis)
+                    if (nodes[p].uses && nodes[p].a==current && forwarded[p]) ++refs;
+                return uses==refs ? i : 0;
+            }
+            if (v.kind==Kind::End) {
+                const auto &loop=g.loops[v.value];
+                return uses==1 && std::any_of(loop.phis.begin(),loop.phis.end(),[&](Id p){
+                    return nodes[p].uses && nodes[p].b==current;
+                }) ? i : 0;
+            }
+            if (!v.uses) continue;
+            const bool use=v.a==current || v.b==current;
+            // TEST x,x has two edges but prints x once. Keep a CMP
+            // or a second, independent use in a materialized variable.
+            if (use && uses!=1 && !(uses==2 && v.kind==Kind::Compare &&
+                v.value==ZYDIS_MNEMONIC_TEST && v.a==v.b)) return 0;
+            switch (v.kind) {
+            case Kind::Constant: case Kind::Address: case Kind::Input:continue;
+            case Kind::Binary: case Kind::Truncate: case Kind::Extend: case Kind::Sign:
+            case Kind::Compare: case Kind::Divide: case Kind::Remainder:
+                if (!use) continue;
+                if (v.uses>1 && (v.kind==Kind::Binary || v.kind==Kind::Divide || v.kind==Kind::Remainder) &&
+                    (!v.conditional || (!local.empty() && local[i]))) return i;
+                break;
+            case Kind::Select:
+                // CMOV reads its memory operand unconditionally. Only
+                // the predicate is eager in the rendered ternary.
+                if (v.a!=current || (!forwarded.empty() && forwarded[i])) return 0;
+                if (v.uses>1 && !v.conditional) return i;
+                break;
+            case Kind::Load: case Kind::Return: case Kind::Guard: case Kind::Early:
+                return v.a==current ? i : 0;
+            case Kind::Store:return use ? i : 0;
+            case Kind::Call: {
+                const auto &args=g.calls[v.value].regs;
+                return uses==1 && std::find(args.begin(),args.end(),current)!=args.end() ? i : 0;
+            }
+            default:return 0;
+            }
+            current=i;
+            uses=v.uses;
+        }
+        return 0;
+    }
+
+    // An ordinary target follows the load. A loop phi precedes it
+    // and means "write this variable here" instead of deferring it.
+    std::vector<Id> read_plan;
+    void plan_read(Id load,Id target) {
+        if (!target) return;
+        if (read_plan.empty()) read_plan.resize(g.nodes.size());
+        read_plan[load]=target;
+    }
+    void plan_cursor(Id end) {
+        // A guarded advance can write the cursor at the load itself
+        // if neither the test nor its early return needs the old one.
+        // Reject parallel updates, post-tests and any intervening work.
+        const auto &v=g.nodes;
+        if (v[end].a) return;
+        Id phi=0;
+        for (auto p:g.loops[v[end].value].phis) if (v[p].uses && v[p].b!=p) {
+            if (phi) return;
+            phi=p;
+        }
+        if (!phi) return;
+        const auto load=v[phi].b;
+        if (load<=phi || load>=end || v[load].kind!=Kind::Load || v[load].conditional) return;
+        Id test=0,guard=0;
+        for (auto i=load+1;i<end;++i) {
+            const auto &n=v[i];
+            if (n.kind==Kind::Constant) continue;
+            if (n.kind==Kind::Compare && !test && n.uses==1) test=i;
+            else if (n.kind==Kind::Early && !guard && test && n.a==test) guard=i;
+            else return;
+        }
+        if (!guard) return;
+        const auto stable=[&](Id i){return i==load || i<phi || v[i].kind==Kind::Constant;};
+        const auto &c=v[test];
+        const auto ret=v[guard].b;
+        if ((c.a!=load && c.b!=load) || !stable(c.a) || !stable(c.b) || !stable(ret)) return;
+        if (v[load].uses==2u+(c.a==load)+(c.b==load)+(ret==load)) plan_read(load,phi);
+    }
+    void compact_reads(std::vector<NativeLine> &out) {
+        if (read_plan.empty() || rows.size()<2 || (!out.empty() && !terminal.phi)) return;
+        // Break long pointer walks into groups of three reads. Keep
+        // the intermediate pointer at its own load and RVA.
+        Id next_load=0;
+        unsigned depth=0;
+        for (Id i=1;i<read_plan.size();++i) {
+            auto &sink=read_plan[i];
+            if (!sink || g.nodes[sink].kind!=Kind::Load) continue;
+            if (i!=next_load) depth=0;
+            if (++depth==3) sink=0;
+            next_load=sink;
+        }
+        Renderer shorter{g};
+        if (!shorter.render(read_plan) || shorter.rows.size()>=rows.size()) return;
+        if (std::any_of(shorter.rows.begin(),shorter.rows.end(),[](const auto &r){return r.text.size()>136;}))
+            return;
+        if (out.empty()) out=std::move(shorter.rows);
+        else if (shorter.terminal.phi) {
+            // Re-prove direct returns against the new arm boundaries.
+            std::vector<NativeLine> reduced;
+            shorter.compact(reduced);
+            if (!reduced.empty() && reduced.size()<out.size()) out=std::move(reduced);
+        }
+    }
+
+    bool render(const std::vector<Id> &placement={}) {
         text.resize(g.nodes.size());
         layout.resize(g.branches.size());
         plan_copies();
@@ -2206,6 +2345,15 @@ struct Renderer {
                 return n.uses || n.kind==Kind::Begin || n.kind==Kind::End;
             });
         Id previous_guard=0;
+        const bool plan_reads=placement.empty() && !g.types && !g.image.project &&
+            std::none_of(g.loops.begin(),g.loops.end(),[](const auto &l){return !l.order.empty();});
+        Id last_read=0;
+        // A return or a single cursor update may have no instruction
+        // other than the folded read. Stores, calls and guards keep
+        // their own instruction addresses.
+        const auto read_ip=[&](Id i) {
+            return last_read && placement[last_read]==i ? g.nodes[last_read].ip : g.nodes[i].ip;
+        };
         std::size_t guard_row=0;
         std::string guard_test;
         for (Id i=1;i<g.nodes.size();++i) {
@@ -2225,8 +2373,23 @@ struct Renderer {
                 if (n.uses>1) bind(i,t);
                 else if (!t.starts_with('&')) t="("+t+")";
                 continue;
-            case Kind::Truncate:case Kind::Extend:t=wrap(n.width,x);break;
-            case Kind::Sign:t=wrap(n.width,wrap(g.nodes[n.a].width,low(n.a,g.nodes[n.a].width),true));break;
+            case Kind::Truncate:t=wrap(n.width,x);break;
+            case Kind::Extend: case Kind::Sign: {
+                // A zero extension leaves its sign bit clear. Two sign
+                // extensions also compose. Keep a sign extension under
+                // a zero extension, every truncation and any binding.
+                auto src=n.a;
+                bool sign=n.kind==Kind::Sign;
+                if (!placement.empty()) while (g.nodes[src].uses==1 && text[src].starts_with('u')) {
+                    const auto &inner=g.nodes[src];
+                    if (inner.kind==Kind::Extend) sign=false;
+                    else if (!sign || inner.kind!=Kind::Sign) break;
+                    src=inner.a;
+                }
+                const auto bits=g.nodes[src].width;
+                t=sign ? wrap(n.width,wrap(bits,low(src,bits),true)) : wrap(n.width,text[src]);
+                break;
+            }
             case Kind::Binary: {
                 if (!increments.empty() && increments[n.a] && g.nodes[n.a].b==i) continue;
                 if (n.op==ZYDIS_MNEMONIC_ADD || n.op==ZYDIS_MNEMONIC_SUB) {
@@ -2274,12 +2437,22 @@ struct Renderer {
                 break;
             case Kind::Load: {
                 auto read="mem"+std::to_string(n.width)+"["+address(n.a)+"]";
+                const auto target=placement.empty() ? 0 : placement[i];
                 if (!forwarded.empty() && forwarded[i]) {
                     t=text[forwarded[i]];
                     assign(i,n.ip,read);
+                } else if (target && target<i) {
+                    t=text[target];
+                    line(n.ip,t+" = "+read);
+                } else if (target) {
+                    last_read=i;
+                    t=std::move(read);
                 } else if ((direct && i==ret) || (!deferred_read.empty() && deferred_read[i]) ||
                     ((g.graph.multi_exit || g.loop_return) && inline_read(i))) t=std::move(read);
-                else bind(i,std::move(read));
+                else {
+                    if (plan_reads) plan_read(i,read_sink(i));
+                    bind(i,std::move(read));
+                }
                 continue;
             }
             case Kind::Store: {
@@ -2358,17 +2531,18 @@ struct Renderer {
             }
             case Kind::End: {
                 const auto &loop=g.loops[n.value];
+                if (plan_reads) plan_cursor(i);
                 // Parallel assignment preserves a swap and updates that
                 // still depend on an induction variable's previous value.
                 std::string left,right;
                 unsigned updated=0;
                 for (auto v:loop.phis) {
                     const auto &p=g.nodes[v];
-                    if (increments[v] || !p.uses || p.b==v) continue;
+                    if (increments[v] || !p.uses || p.b==v || (!placement.empty() && placement[p.b]==v)) continue;
                     if (updated++) {left+=", ";right+=", ";}
                     left+=text[v];right+=text[p.b];
                 }
-                if (updated==1) line(n.ip,left+" = "+right);
+                if (updated==1) line(read_ip(i),left+" = "+right);
                 else if (updated) line(n.ip,"("+left+") = ("+right+")");
                 for (auto p:loop.order) {
                     const auto &op=g.nodes[g.nodes[p].b];
@@ -2391,11 +2565,14 @@ struct Renderer {
             }
             case Kind::Return:
                 result=x;
-                line(direct ? value.ip : n.ip,"return "+x);
+                line(direct ? value.ip : read_ip(i),"return "+x);
                 continue;
             default:return false;
             }
-            if (t.size()>320) return false;
+            // The long-expression fallback can introduce another
+            // binding in the middle of a planned chain. Keep the
+            // original view if that would invalidate the plan.
+            if (t.size()>320 || (t.size()>96 && last_read && i<placement[last_read])) return false;
             if (!local.empty() && local[i]) {
                 if (!forwarded[i]) bind(i,t);
                 else {
@@ -2432,10 +2609,12 @@ std::optional<std::string> scalar_flow(const Image &image,const FunctionCode &co
     if (!frame || independent_result(code)) return {};
     Builder s{image,code,*frame,types,entry,image.sysv_abi()};
     if (!s.prepare() || !s.build(result_width)) return {};
+    s.live_values();
     Renderer render{s};
     if (!render.render()) return {};
     render.compact(compact);
     if (s.counted_only && compact.empty() && !s.loop_return) return {};
+    render.compact_reads(compact);
     rows=std::move(render.rows);
     return std::move(render.result);
 }
