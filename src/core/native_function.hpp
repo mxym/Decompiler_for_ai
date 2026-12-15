@@ -241,6 +241,8 @@ struct FunctionCode {
     }
 };
 
+std::optional<std::uint64_t> register_literal(const Image &image,const FunctionCode &code,std::uint32_t ip,
+                                               const ZydisDecodedOperand &src);
 void resolve_index(const Image &image,FunctionCode &code,decltype(FunctionCode::ops)::iterator it);
 std::string format_flow_instruction(const Image &image, std::uint32_t rva, unsigned length,
                                     std::optional<std::uint32_t> direct);

@@ -4348,12 +4348,74 @@ void compact_saves(const Image &image,const FunctionCode &code,FunctionBody &bod
     index.erase(std::remove_if(start,end,[&](auto i){return body.compact_at(i).kind==BodyRowKind::Stack;}),end);
 }
 
+// A literal store can replace a distant temporary write without moving
+// the memory access. Scan just a few adjacent display rows. Do not cross
+// labels, implicit uses, memory-dependent definitions or grouped actions.
+// Keep the original rows for the detailed view and paging.
+void compact_store(const Image &image,const FunctionCode &code,FunctionBody &body,std::size_t size,
+                   std::size_t &id,std::size_t &kept,unsigned &budget) {
+    const auto &row=body.compact_at(id);
+    const auto &op=*row.op;
+    const auto &src=op.ops[1];
+    const auto simple=[&](const BodyRow &r) {
+        return r.kind==BodyRowKind::Statement && r.count==1 && r.compact_count==1 &&
+               !r.compact_label && !r.saved_input && !r.result_bits && !r.compact_exit() && r.region==RegionForm::None &&
+               r.op && !r.op->names && !r.op->folded && r.op->ins.operand_count_visible==2 &&
+               r.op->ins.encoding==ZYDIS_INSTRUCTION_ENCODING_LEGACY && !(r.op->ins.attributes&special_prefix) &&
+               !r.op->incoming && !r.op->non_branch_entry && !r.op->remote_label &&
+               !code.transfers.contains(r.rva);
+    };
+    if (src.type!=ZYDIS_OPERAND_TYPE_REGISTER || !simple(row) || op.object_inputs[1] ||
+        op.ops[0].size!=src.size || op.ins.address_width!=64) return;
+    const auto reg=full_register(src.reg.value);
+    if (reg<ZYDIS_REGISTER_RAX || reg>ZYDIS_REGISTER_R15 || reg==ZYDIS_REGISTER_RSP ||
+        uses_address(op.ops[0],reg)) return;
+    auto &index=body.compact_rows;
+    auto next=row.rva;
+    for (auto k=kept;k && kept-k<12;) {
+        --k;
+        const auto &step=body.compact_at(index.empty() ? k : index[k]);
+        if (!simple(step) || step.indented!=row.indented || step.rva+step.op->ins.length!=next) return;
+        const auto &ins=step.op->ins;
+        const auto &d=step.op->ops[0],&s=step.op->ops[1];
+        const auto m=ins.mnemonic;
+        if (m!=ZYDIS_MNEMONIC_MOV && m!=ZYDIS_MNEMONIC_LEA && m!=ZYDIS_MNEMONIC_MOVSX &&
+            m!=ZYDIS_MNEMONIC_MOVZX && m!=ZYDIS_MNEMONIC_MOVSXD &&
+            m!=ZYDIS_MNEMONIC_XOR && m!=ZYDIS_MNEMONIC_SUB) return;
+        if (d.type!=ZYDIS_OPERAND_TYPE_REGISTER || full_register(d.reg.value)!=reg) {
+            if (uses_address(d,reg) || uses_address(s,reg) ||
+                (s.type==ZYDIS_OPERAND_TYPE_REGISTER && full_register(s.reg.value)==reg)) return;
+            next=step.rva;
+            continue;
+        }
+        if (d.size<32 || (s.type==ZYDIS_OPERAND_TYPE_MEMORY && m!=ZYDIS_MNEMONIC_LEA) ||
+            ((m==ZYDIS_MNEMONIC_XOR || m==ZYDIS_MNEMONIC_SUB) && !choice_zero(*step.op))) return;
+        --budget;
+        const auto literal=register_literal(image,code,row.rva,src);
+        if (!literal || !dead_from(image,code,row.rva+op.ins.length,reg)) return;
+        auto address=value(image,row.rva,op,op.ops[0]);
+        if (address.empty()) return;
+        auto text=std::move(address)+"="+integer(*literal);
+        if (index.empty()) {
+            index.resize(size);
+            for (std::size_t i=0;i<size;++i) index[i]=i;
+        }
+        for (auto j=k+1;j<kept;++j) index[j-1]=index[j];
+        --kept;
+        id=body.rows.size()+body.alternatives.size();
+        body.alternatives.push_back({.rva=row.rva,.kind=BodyRowKind::Text,.indented=row.indented,
+                                     .op=nullptr,.text=std::move(text)});
+        return;
+    }
+}
+
 // Do this after frame verification, call binding and structuring. A
 // register save can be hidden while an adjacent spill must still print.
 // Keep the original rows for decompile and the first MOV as the anchor.
 void group_moves(const Image &image,const FunctionCode &code,FunctionBody &body) {
     if (image.project || code.overlap) return;
     compact_saves(image,code,body);
+    unsigned stores=code.fragment || code.windowed || !code.partial.empty() ? 0 : 32;
     auto &index=body.compact_rows;
     const auto size=index.empty() ? body.rows.size() : index.size();
     auto id_at=[&](std::size_t i){return index.empty() ? i : index[i];};
@@ -4424,6 +4486,12 @@ void group_moves(const Image &image,const FunctionCode &code,FunctionBody &body)
                 }
             }
         }
+        // Preserve any existing move list. A literal substitution must
+        // never split a run of adjacent stores into separate lines.
+        if (n==1 && stores && kept && first.kind==BodyRowKind::Statement &&
+            first.op && first.op->ins.mnemonic==ZYDIS_MNEMONIC_MOV &&
+            first.op->ops[0].type==ZYDIS_OPERAND_TYPE_MEMORY)
+            compact_store(image,code,body,size,id,kept,stores);
         if (n>1 && index.empty()) {
             index.resize(size);
             for (std::size_t j=0;j<size;++j) index[j]=j;

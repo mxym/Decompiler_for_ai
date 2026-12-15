@@ -422,7 +422,7 @@ struct State {
     const FunctionOp *early_restore=nullptr;
     const CallFrame *call=nullptr;
     const Image *image=nullptr;
-    FunctionCode *branch_facts=nullptr;
+    FunctionCode *address_facts=nullptr;
     const Project *sysv_inputs=nullptr;
     const Project *input_names=nullptr;
     const Project *shift_names=nullptr;
@@ -778,16 +778,16 @@ std::optional<Value> address(const State &s, const FunctionOp &op, bool load = f
         const auto idx = read_reg(s, mem.index);
         if (!idx)
             return {};
-        // A branch may restrict an otherwise symbolic argument to a
-        // single value at this instruction. Keep the original condition.
-        if (!idx->literal && width==64 && s.branch_facts && !op.index_checked) {
-            auto &code=*s.branch_facts;
+        // Masks and edge conditions can fix an otherwise symbolic
+        // index here. Keep the original branch and all observable reads.
+        if (!idx->literal && width==64 && s.address_facts && !op.index_checked) {
+            auto &code=*s.address_facts;
             const auto it=code.ops.find(ip);
             if (it!=code.ops.end() && &it->second==&op) resolve_index(*s.image,code,it);
         }
         const auto offset=std::bit_cast<std::int64_t>(idx->maximum*mem.scale+std::uint64_t(d));
         if (idx->literal && expr.empty()) return literal_value(width,std::uint64_t(offset));
-        const bool fixed=!idx->literal && s.branch_facts && op.fixed_index;
+        const bool fixed=!idx->literal && s.address_facts && op.fixed_index;
         if (width==64 && (fixed || (idx->literal && offset>=INT32_MIN && offset<=INT32_MAX))) {
             d=fixed ? op.index_displacement : offset;
             scaled.reset();
@@ -3202,7 +3202,7 @@ std::optional<std::string> leaf_return(FunctionCode &code, std::uint32_t entry,b
     // widths already tracked for shifts without enabling new consumers.
     const bool order_result=declared_width && types && types->typed(entry) && returns_order(code,frame,entry);
     State state(sysv,order_result ? types : named,entry);
-    if (image && code.has_targets && code.ops.begin()->first==entry) state.branch_facts=&code;
+    if (image && !code.ops.empty() && code.ops.begin()->first==entry) state.address_facts=&code;
     state.return_order=order_result;
     state.restore=frame.restore;
     state.early_restore=frame.early_restore;
