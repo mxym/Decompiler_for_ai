@@ -350,6 +350,8 @@ struct JoinedBases {
     struct Set {
         std::array<Pointer,4> items;
         unsigned used=0;
+        U32 selected=Missing;
+        ZydisMnemonic condition=ZYDIS_MNEMONIC_INVALID;
         bool add(Pointer p) {
             if (!p.path || p.offset<INT32_MIN || p.offset>INT32_MAX) return false;
             for (unsigned i=0;i<used;++i) if (items[i]==p) return true;
@@ -360,7 +362,7 @@ struct JoinedBases {
     };
     std::vector<Set> sets;
 
-    Pointer combine(Pointer a,Pointer b) {
+    Pointer combine(Pointer a,Pointer b,U32 selected=Missing,ZydisMnemonic condition=ZYDIS_MNEMONIC_INVALID) {
         if (sets.size()>=256 || !a.tracked() || !b.tracked()) return {};
         Set result;
         const auto include=[&](Pointer p) {
@@ -374,8 +376,11 @@ struct JoinedBases {
             return true;
         };
         if (!include(a) || !include(b)) return {};
-        // Stable presentation independent of which arm was visited first.
-        for (unsigned i=1;i<result.used;++i) for (unsigned j=i;j;--j) {
+        // Keep the yes/no order for two exact inputs to a CMOV. Other
+        // joins have no single predicate. Sort those by access path.
+        result.selected=selected;
+        if (selected!=Missing && a.path && b.path) result.condition=condition;
+        else for (unsigned i=1;i<result.used;++i) for (unsigned j=i;j;--j) {
             auto &x=result.items[j-1],&y=result.items[j];
             if (std::tie(x.path,x.offset,x.load)<=std::tie(y.path,y.offset,y.load)) break;
             std::swap(x,y);
@@ -384,25 +389,26 @@ struct JoinedBases {
         return {0,0,0,static_cast<unsigned>(sets.size())};
     }
 
-    void observe(std::vector<NativeLine> &rows,U32 ip,Pointer base,std::int64_t delta,
-                 const ZydisDecodedOperand &v,View index,std::span<const Path> paths) const {
-        const bool read=v.actions&ZYDIS_OPERAND_ACTION_MASK_READ;
-        const bool write=v.actions&ZYDIS_OPERAND_ACTION_MASK_WRITE;
-        if ((!read && !write) || !v.size || v.size>512 || v.size%8 || v.mem.type!=ZYDIS_MEMOP_TYPE_MEM)
-            return;
+    // A CMOV has a more precise row of its own. Keep the alternatives
+    // for another join or select, without emitting a second access.
+    std::string address(Pointer base,std::int64_t delta,View index,
+                        std::span<const Path> paths,bool arm=false) const {
         const auto &set=sets[base.joined-1];
+        if (set.selected!=Missing && !arm) return {};
+        const bool conditional=set.condition!=ZYDIS_MNEMONIC_INVALID;
         const auto items=std::span(set.items).first(set.used);
         const auto &first=items.front();
-        const bool common=std::ranges::all_of(items,[&](auto p){return p.offset==first.offset;});
+        const bool common=!conditional && std::ranges::all_of(items,[&](auto p){return p.offset==first.offset;});
         const bool loads=common && first.load &&
             std::ranges::all_of(items,[&](auto p){return p.path==first.path && p.load;});
         const auto suffix=[&](Pointer p){return std::string(index)+displacement(p.offset+delta);};
-        std::string text="one of {";
+        std::string text=conditional ? "("+std::string(ZydisMnemonicGetString(set.condition))+"@+0x"+
+                                      hex_rva(set.selected)+" ? " : "one of {";
         for (const auto &p:items) {
             const auto &path=paths[p.path];
             if (!path.addressable() || (!path.root && !p.load) ||
-                p.offset+delta<INT32_MIN || p.offset+delta>INT32_MAX) return;
-            if (&p!=&first) text+=", ";
+                p.offset+delta<INT32_MIN || p.offset+delta>INT32_MAX) return {};
+            if (&p!=&first) text+=conditional ? " : " : ", ";
             if (loads) text+="load@+0x"+hex_rva(p.load);
             else {
                 text+=path.address();
@@ -410,11 +416,10 @@ struct JoinedBases {
                 if (p.load) text+=" load@+0x"+hex_rva(p.load);
             }
         }
-        text+='}';
+        text+=conditional ? ')' : '}';
         if (loads) text+=" "+paths[first.path].address();
         if (common) text+=suffix(first);
-        text+=read && write ? " read/write" : read ? " read" : " write";
-        rows.push_back({ip,text+std::to_string(v.size)});
+        return text;
     }
 };
 
@@ -2094,7 +2099,7 @@ struct Project::ConditionalFields {
     std::vector<NativeLine> rows;
     FieldListing *listing=nullptr;
     bool homes=false,replay=false,unresolved=false;
-    unsigned select_budget=512;
+    unsigned select_budget=512,child_budget=256;
 
     // Check only the location of an eight-byte read. The virtual range
     // may include zero-filled storage and need not have any file bytes.
@@ -2111,30 +2116,17 @@ struct Project::ConditionalFields {
         return found;
     }
 
-    // A CMOV samples its flags here, not at the later dereference. Keep
-    // the two alternatives out of the primary register and stack states.
-    // Follow exact copies and byte adjustments in this basic block only.
-    void selected(const Image &image,FunctionCode &code,Iter first,Pointer yes,Pointer no,
-                  std::span<const Path> paths) {
-        const auto known=[&](const Pointer &p) {
-            return p.path && paths[p.path].addressable() && (paths[p.path].root || p.load);
-        };
-        if (!select_budget || first->second.non_branch_entry || first->second.remote_label ||
-            (!known(yes) && !known(no))) return;
-        const auto &select=first->second;
-        // Keep an image-relative fallback as a load at the CMOV, even if
-        // it happens to point into writable or dynamically relocated data.
-        std::optional<U32> fallback;
-        const auto &from=select.ops[1];
-        if (from.type==ZYDIS_OPERAND_TYPE_MEMORY && from.mem.base==ZYDIS_REGISTER_RIP)
-            fallback=xref::static_address(image,first->first,select.ins,from);
-        const auto result=slot(select.ops[0].reg.value);
+    // A selected pointer and a value read through it have the same
+    // register-copy rules. Inspect only an uninterrupted local suffix.
+    template<class Visit>
+    void follow(const Image &image,FunctionCode &code,Iter first,unsigned &budget,Visit visit) {
+        const auto result=slot(first->second.ops[0].reg.value);
         unsigned active=1u<<result;
         std::array<std::int64_t,16> offsets{};
-        auto next=first->first+select.ins.length;
+        auto next=first->first+first->second.ins.length;
         auto it=std::next(first);
-        for (unsigned n=0;n<16 && active && select_budget && it!=code.ops.end();++n,++it) {
-            --select_budget;
+        for (unsigned n=0;n<16 && active && budget && it!=code.ops.end();++n,++it) {
+            --budget;
             const auto &[ip,op]=*it;
             const auto &ins=op.ins;
             if (ip!=next || op.incoming || op.non_branch_entry || op.remote_label || unknown_effect(ins) ||
@@ -2189,24 +2181,7 @@ struct Project::ConditionalFields {
                     index+="]";
                 }
                 const auto delta=offsets[slot(v.mem.base)]+(op.fixed_index ? op.index_displacement : v.mem.disp.value);
-                const auto arm=[&](const Pointer &p)->std::string {
-                    const auto at=p.offset+delta;
-                    if (!known(p) || at<INT32_MIN || at>INT32_MAX) return {};
-                    auto text=paths[p.path].address()+index+displacement(at);
-                    if (p.load && yes.path==no.path && yes.load!=no.load)
-                        text+=" load@+0x"+hex_rva(p.load);
-                    return text;
-                };
-                auto a=arm(yes),b=arm(no);
-                if (fallback && delta>=INT32_MIN && delta<=INT32_MAX && mapped_slot(image,*fallback))
-                    a="*(image+0x"+hex_rva(*fallback)+")"+index+displacement(delta);
-                if (a.empty() && b.empty()) continue;
-                if (a.empty()) a="unknown";
-                if (b.empty()) b="unknown";
-                auto text="("+std::string(ZydisMnemonicGetString(select.ins.mnemonic))+"@+0x"+
-                          hex_rva(first->first)+" ? "+a+" : "+b+") ";
-                text+=read && write ? "read/write" : read ? "read" : "write";
-                rows.push_back({ip,text+std::to_string(v.size)});
+                visit(it,v,index,delta);
             }
             const bool moved=active&(1u<<copy);
             active&=~clear;
@@ -2218,6 +2193,83 @@ struct Project::ConditionalFields {
                 active|=1u<<r;
             }
         }
+    }
+
+    void add(U32 ip,std::string text,const ZydisDecodedOperand &v,U32 load=Missing) {
+        const bool read=v.actions&ZYDIS_OPERAND_ACTION_MASK_READ;
+        const bool write=v.actions&ZYDIS_OPERAND_ACTION_MASK_WRITE;
+        text+=read && write ? " read/write" : read ? " read" : " write";
+        text+=std::to_string(v.size);
+        if (load!=Missing) text+=" load@+0x"+hex_rva(load);
+        rows.push_back({ip,std::move(text)});
+    }
+
+    // A full MOV gives a second physical witness, distinct from all
+    // possible sources. Never feed it back into definite pointer state.
+    void child(const Image &image,FunctionCode &code,Iter load,View address) {
+        const auto &op=load->second;
+        if (!child_budget || op.ins.mnemonic!=ZYDIS_MNEMONIC_MOV || op.ins.operand_count_visible!=2 ||
+            op.ops[0].type!=ZYDIS_OPERAND_TYPE_REGISTER || op.ops[0].size!=64 ||
+            slot(op.ops[0].reg.value)>=16 || op.ops[0].reg.value==ZYDIS_REGISTER_RSP ||
+            op.ops[1].type!=ZYDIS_OPERAND_TYPE_MEMORY || op.ops[1].size!=64 ||
+            op.non_branch_entry || op.remote_label) return;
+        follow(image,code,load,child_budget,[&](Iter it,const auto &v,const std::string &index,std::int64_t delta) {
+            const auto &ins=it->second.ins;
+            if (delta<INT32_MIN || delta>INT32_MAX || (ins.encoding==ZYDIS_INSTRUCTION_ENCODING_EVEX &&
+                ins.avx.mask.reg>=ZYDIS_REGISTER_K1 && ins.avx.mask.reg<=ZYDIS_REGISTER_K7)) return;
+            std::string text=address.starts_with("(") ? "*"+std::string(address) : "*("+std::string(address)+")";
+            add(it->first,text+index+displacement(delta),v,load->first);
+        });
+    }
+
+    void shared(const Image &image,FunctionCode &code,Iter it,U32 ip,const JoinedBases &bases,
+                Pointer ptr,std::int64_t delta,const ZydisDecodedOperand &v,View index,std::span<const Path> paths) {
+        if (!(v.actions&(ZYDIS_OPERAND_ACTION_MASK_READ|ZYDIS_OPERAND_ACTION_MASK_WRITE)) ||
+            !v.size || v.size>512 || v.size%8 || v.mem.type!=ZYDIS_MEMOP_TYPE_MEM) return;
+        auto address=bases.address(ptr,delta,index,paths);
+        if (address.empty()) return;
+        add(ip,address,v);
+        if (!listing) child(image,code,it,address);
+    }
+
+    // A CMOV samples its flags here, not at the later dereference. Keep
+    // these alternatives separate from definite field and stack names.
+    void selected(const Image &image,FunctionCode &code,Iter first,Pointer yes,Pointer no,
+                  std::span<const Path> paths,const JoinedBases *bases) {
+        const auto known=[&](const Pointer &p) {
+            return p.joined || (p.path && paths[p.path].addressable() && (paths[p.path].root || p.load));
+        };
+        if (!select_budget || first->second.non_branch_entry || first->second.remote_label ||
+            (!known(yes) && !known(no))) return;
+        const auto &select=first->second;
+        // Keep an image-relative fallback as a load at the CMOV, even if
+        // it happens to point into writable or dynamically relocated data.
+        std::optional<U32> fallback;
+        const auto &from=select.ops[1];
+        if (from.type==ZYDIS_OPERAND_TYPE_MEMORY && from.mem.base==ZYDIS_REGISTER_RIP)
+            fallback=xref::static_address(image,first->first,select.ins,from);
+        follow(image,code,first,select_budget,[&](Iter it,const auto &v,const std::string &index,std::int64_t delta) {
+            const auto arm=[&](const Pointer &p)->std::string {
+                const auto at=p.offset+delta;
+                if (!known(p) || at<INT32_MIN || at>INT32_MAX) return {};
+                if (p.joined) return bases->address(p,at,index,paths,true);
+                auto text=paths[p.path].address()+index+displacement(at);
+                if (p.load && yes.path==no.path && yes.load!=no.load)
+                    text+=" load@+0x"+hex_rva(p.load);
+                return text;
+            };
+            auto a=arm(yes),b=arm(no);
+            if (fallback && delta>=INT32_MIN && delta<=INT32_MAX && mapped_slot(image,*fallback))
+                a="*(image+0x"+hex_rva(*fallback)+")"+index+displacement(delta);
+            if (a.empty() && b.empty()) return;
+            const bool complete=bases && !a.empty() && !b.empty() && known(yes) && known(no);
+            if (a.empty()) a="unknown";
+            if (b.empty()) b="unknown";
+            auto text="("+std::string(ZydisMnemonicGetString(select.ins.mnemonic))+"@+0x"+
+                      hex_rva(first->first)+" ? "+a+" : "+b+")";
+            add(it->first,text,v);
+            if (complete) child(image,code,it,text);
+        });
     }
 
     void collect(Field &f,const Path &path) {
@@ -2692,7 +2744,8 @@ void Project::bind_fields(const Image &image,U32 entry,FunctionCode &code,const 
                     if (v.mem.scale>1) index+="*"+std::to_string(v.mem.scale);
                     if (ptr.joined) {
                         if (!state[slot(v.mem.index)].joined)
-                            joined.observe(extra->rows,ip,ptr,ptr.offset+displacement_bytes,v,"["+index+"]",paths);
+                            extra->shared(image,code,current,ip,joined,ptr,ptr.offset+displacement_bytes,
+                                          v,"["+index+"]",paths);
                         continue;
                     }
                     ptr.path=static_cast<unsigned>(paths.size());
@@ -2705,7 +2758,7 @@ void Project::bind_fields(const Image &image,U32 entry,FunctionCode &code,const 
             if (ptr.joined) {
                 if (m==ZYDIS_MNEMONIC_LEA && i==1 && op.ops[0].size==64)
                     loaded={0,offset,0,ptr.joined};
-                else joined.observe(extra->rows,ip,ptr,offset,v,{},paths);
+                else extra->shared(image,code,current,ip,joined,ptr,offset,v,{},paths);
                 continue;
             }
             if (m==ZYDIS_MNEMONIC_LEA && i==1 && op.ops[0].size==64) {
@@ -3036,8 +3089,10 @@ void Project::bind_fields(const Image &image,U32 entry,FunctionCode &code,const 
                 // produce different pointers even at the same static site.
                 if (yes==no && (!yes.load || !(listing ? listing->may_loop : code.back_edge) ||
                     (src.type==ZYDIS_OPERAND_TYPE_REGISTER && src.reg.value==op.ops[0].reg.value))) moved=yes;
-                else if (yes!=no && select_fields && code.ops.begin()->first==entry)
-                    extra->selected(image,code,current,yes,no,paths);
+                else if (yes!=no && select_fields && code.ops.begin()->first==entry) {
+                    extra->selected(image,code,current,yes,no,paths,bases);
+                    if (bases) moved=bases->combine(yes,no,ip,m);
+                }
             }
             else if ((m==ZYDIS_MNEMONIC_ADD || m==ZYDIS_MNEMONIC_SUB) && src.type==ZYDIS_OPERAND_TYPE_IMMEDIATE) {
                 moved=state[slot(op.ops[0].reg.value)];

@@ -477,7 +477,7 @@ def check_joined_bases(exe, root):
         (select+"48 89 c2 99 8b 42 10 c3", []),  # implicit write
         (select+"48 89 c3 ff d0 8b 43 10 c3", []),  # no delegation or assumption across a call
         (select+"48 89 44 24 08 31 c0 48 8b 44 24 08 "+use, []),  # no spill inference
-        (select+"48 8b 40 08 8b 40 10 c3", [either+"+0x8 read64"]),  # no derived path
+        (select+"8b 40 08 8b 40 10 c3", [either+"+0x8 read32"]),  # no 32-bit child
         (select+"85 d2 74 02 31 c0 "+use, []),  # another predecessor is unknown
         (select+"ff ca 75 fc "+use, []),  # real cycle
         ("e8 0b 00 00 00 "+select+use, []),  # another entry at the shared load
@@ -488,6 +488,14 @@ def check_joined_bases(exe, root):
     ]
     for stop in ("b4 01 ", "89 c0 ", "66 89 c8 ", "ff d3 ", "65 ", "67 ", "0f 05 "):
         cases.append((select+stop+use, []))
+    link = select+"48 8b 40 08 "
+    root_read = either+"+0x8 read64"
+    for stop in ("b0 01 ", "89 c0 ", "ff d3 ", "65 ", "67 ",
+                 "85 c9 74 00 ", "90 "*16):
+        cases.append((link+stop+use, [root_read]))
+    cases.append((link+"48 89 c2 99 8b 42 10 c3", [root_read]))  # implicit CDQ overwrite
+    cases.append((link+"62 f1 ff 09 6f 00 c3", [root_read]))  # masked child
+    cases.append(("45 85 c9 74 0f "+link+use, [root_read]))  # an edge bypasses the pointer load
     data, entries = program([bytes.fromhex(body) for body, _ in cases])
     path.write_bytes(data)
     answers = ask(*(f"fields {ip:x}" for ip in entries))
@@ -505,6 +513,13 @@ def check_joined_bases(exe, root):
                 (0x1011, "one of {load@+0x1000, load@+0x100d} *(arg1+0x8)+0x4 read32")]),
         (other, [(0x1005, "arg1+0x8 read64"), (0x100b, "arg2+0x10 read64"),
                  (0x100f, "one of {*(arg1+0x8) load@+0x1005, *(arg2+0x10) load@+0x100b}+0x4 read32")]),
+        (link+use, [(0x100b, root_read), (0x100f, "*(one of {arg1, arg2}+0x8)+0x10 read32 load@+0x100b")]),
+        (link+"48 89 c1 48 8d 51 08 42 89 44 8a 04 c3", [(0x100b, root_read),
+            (0x1016, "*(one of {arg1, arg2}+0x8)[r9*4]+0xc write32 load@+0x100b")]),
+        (link+"48 8b 40 04 "+use, [(0x100b, root_read),
+            (0x100f, "*(one of {arg1, arg2}+0x8)+0x4 read64 load@+0x100b")]),  # only one more level
+        (link+"83 48 04 01 c3", [(0x100b, root_read),
+            (0x100f, "*(one of {arg1, arg2}+0x8)+0x4 read/write32 load@+0x100b")]),
     ]
     for body, expected in cases:
         path.write_bytes(program([bytes.fromhex(body)])[0])
@@ -515,6 +530,18 @@ def check_joined_bases(exe, root):
         assert asm["lines"][0]["rva"] == expected[-1][0]
         assert before == after and "one of" not in str(after)
         assert ask("fields entry", "explain entry") == [full, before]
+
+    # Both paths load the old pointer into RBX before overwriting its
+    # slot. The child read belongs to that earlier load, even on its own page.
+    replace = select+"48 8b 58 08 48 89 50 08 8b 43 10 c3"
+    path.write_bytes(program([bytes.fromhex(replace)])[0])
+    full, before, child, raw, again = ask("fields entry", "explain entry", "fields entry 1 1",
+                                         "asm @1 1", "explain entry")
+    assert sorted((v["rva"], v["text"]) for v in full["lines"]) == [
+        (0x100b, root_read), (0x100f, either+"+0x8 write64"),
+        (0x1013, "*(one of {arg1, arg2}+0x8)+0x10 read32 load@+0x100b")], full
+    assert child["lines"] == full["lines"][1:2] and raw["lines"][0]["rva"] == 0x1013
+    assert before == again and "[rax+8]=rdx" in str(before)
 
     # Keep the typed expression's two receivers. The new fields view
     # must not turn one of them into a definite typed field.
@@ -531,6 +558,16 @@ def check_joined_bases(exe, root):
             ("85 d2 74 03 48 89 f7 8b 47 10 c3", [(0x1037, read)]),
             ("85 d2 75 04 8b 47 10 c3 48 89 f7 eb f7", [(0x1034, read)]),
             ("85 d2 48 0f 45 fe 8b 47 10 c3", [(0x1036, "(cmovnz@+0x1032 ? arg2+0x10 : arg1+0x10) read32")]),
+            # GCC and Clang use either a jump over the inner selection
+            # or two CMOVs. Each condition belongs to its own instruction.
+            ("85 c9 74 0a 83 f9 01 48 0f 44 d6 48 89 d7 8b 47 10 c3",
+             [(0x103e, "one of {arg1, arg2, arg3}+0x10 read32")]),
+            ("83 f9 01 48 0f 45 f2 85 c9 48 0f 44 f7 8b 46 10 c3",
+             [(0x103d, "(cmovz@+0x1039 ? arg1+0x10 : (cmovnz@+0x1033 ? arg3+0x10 : arg2+0x10)) read32")]),
+            ("83 f9 01 48 0f 45 f2 89 f6 85 c9 48 0f 44 f7 8b 46 10 c3",
+             [(0x103f, "(cmovz@+0x103b ? arg1+0x10 : unknown) read32")]),
+            ("85 d2 48 0f 44 fe 48 8b 47 08 8b 40 10 c3", [(0x1036, "(cmovz@+0x1032 ? arg2+0x8 : arg1+0x8) read64"),
+                (0x103a, "*(cmovz@+0x1032 ? arg2+0x8 : arg1+0x8)+0x10 read32 load@+0x1036")]),
             ("85 d2 48 0f 45 7e 18 8b 47 10 c3", [(0x1032, "arg2+0x18 read64"),
                 (0x1037, "(cmovnz@+0x1032 ? *(arg2+0x18)+0x10 : arg1+0x10) read32")]),
             ("31 f6 85 d2 48 0f 45 fe 8b 47 10 c3", [(0x1038, "(cmovnz@+0x1034 ? unknown : arg1+0x10) read32")]),
@@ -569,7 +606,7 @@ def check_pointer_choices(exe, root):
         (select+"48 89 c8 48 83 c0 0c 48 8d 50 08 89 42 fc c3", [either+"write32"]),
         (select+"48 83 41 10 01 c3", [either+"read/write64"]),
         (select+"42 8b 44 81 10 c3", [read.replace("+0x10", "[r8*4]+0x10")]),
-        (select+"48 8b 41 10 8b 40 04 c3", [either+"read64"]),
+        (select+"48 8b 41 10 8b 40 04 c3", [either+"read64", "*"+either.rstrip()+"+0x4 read32 load@+0x{load:x}"]),
         ("48 8b 51 08 "+select+use, ["arg1+0x8 read64", read.replace("arg2", "*(arg1+0x8)")]),
         ("48 8b 51 08 48 89 d1 "+select+use, ["arg1+0x8 read64 ptr", "*(arg1+0x8)+0x10 read32"]),
         ("48 8b 51 08 48 8b 49 08 "+select+use,
@@ -578,7 +615,7 @@ def check_pointer_choices(exe, root):
         (select+"8b 41 10 8b 42 08 c3", ["arg2+0x8 read32", read]),
         (select.replace("48 0f", "0f")+use, []),   # 32-bit result
         (select.replace("45 ca", "45 d1")+"99 8b 42 10 c3", []),  # CDQ clobbers EDX
-        ("45 85 c9 74 07 "+select+use, []),        # another edge enters the load
+        ("45 85 c9 74 07 "+select+use, ["one of {{arg1, arg2}}+0x10 read32"]),  # CMOV can be bypassed
         (from_order, ["arg1+0x8 read64", "(cmovnz@+0x{site:x} ? *(arg1+0x8)+0x10 : arg2+0x10) read32"]),
         ("48 8b 51 08 "+from_order, ["arg1+0x8 read64", "(cmovnz@+0x{site:x} ? "
          "*(arg1+0x8)+0x10 load@+0x{site:x} : *(arg1+0x8)+0x10 load@+0x{a:x}) read32"]),
@@ -595,6 +632,8 @@ def check_pointer_choices(exe, root):
     ]
     for stop in ("b1 01 ", "89 d1 ", "ff d0 ", "85 c0 74 00 ", "65 ", "67 ", "90 "*16):
         cases.append((select+stop+use, []))
+    cases.append(("89 c9 45 85 c9 74 0a 48 89 d1 "+select+use, []))  # unknown on the bypass
+    cases.append(("31 d2 "+select+"48 8b 41 10 8b 40 04 c3", [either.replace("arg2+0x10", "unknown")+"read64"]))
     cases.append((select+"41 b8 03 00 00 00 42 8b 44 81 04 c3", [read]))  # [rcx+3*4+4]
     cases.append((select+"41 b8 03 00 00 00 4a 8d 44 81 04 8b 00 c3", [read]))
     for op, condition in enumerate("o no b nb z nz be nbe s ns p np l nl le nle".split(), 0x40):
@@ -615,7 +654,7 @@ def check_pointer_choices(exe, root):
     assert len(results) == len(cases)
     for (_, expected), body, ip, row in zip(cases, bodies, addresses, results):
         at = ip+body.find(bytes.fromhex("48 0f"))
-        want = [s.format(site=at, a=ip, b=ip+4, write=ip+8) for s in expected]
+        want = [s.format(site=at, a=ip, b=ip+4, write=ip+8, load=at+4) for s in expected]
         assert [v["text"] for v in row["lines"]] == want, (body.hex(), want, row)
     assert "conditional field accesses" in results[0]["scope"], results[0]
     assert results[0]["lines"][0]["rva"] == addresses[0]+len(bytes.fromhex(select))
