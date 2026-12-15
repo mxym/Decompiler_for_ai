@@ -1133,12 +1133,12 @@ NativeAnswer visit_native_session(const std::filesystem::path &path, std::option
         // only on an explicit request for references or caller bindings.
         auto reference_cache=[&]() -> const std::filesystem::path & {
             if (!cache) {
-                // Unwind extents and known runtime exits change both
-                // the roots and the set of reachable references.
-                std::string purpose=image.is_elf() && image.symbols->has_go_section ? "refs-v24-elf-go-split" :
-                                    image.is_elf() ? "refs-v23-elf-split" :
-                                    image.coff && image.coff->has_go_section ? "refs-v45-pe-go-unwind" :
-                                    image.symbols ? "refs-v21-native-unwind" : "refs-v45-unwind";
+                // Recovering more switch arms changes both the jump
+                // references and the instructions reachable from them.
+                std::string purpose=image.is_elf() && image.symbols->has_go_section ? "refs-v25-elf-go-switch" :
+                                    image.is_elf() ? "refs-v24-elf-switch" :
+                                    image.coff && image.coff->has_go_section ? "refs-v46-pe-go-switch" :
+                                    image.symbols ? "refs-v22-native-switch" : "refs-v46-switch";
                 if (member) purpose+=":zip:"+std::to_string(*member)+":"+std::to_string(crc);
                 std::error_code ec;
                 const auto size=cache_source ? cache_source->size() : member ? std::filesystem::file_size(path,ec) : bytes.size();

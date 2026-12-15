@@ -764,7 +764,7 @@ std::optional<SwitchTable> adjacent_table(const Image &image,Window w,std::span<
 
 std::optional<SwitchTable> resolve(const Image &image, Window w, std::uint32_t start, std::uint32_t end,
                                    SwitchView view,const std::map<std::uint32_t,SwitchTable> *known,
-                                   std::vector<BoundQuery> &queries,bool *proposed) {
+                                   std::vector<BoundQuery> &queries,bool *proposed,bool scheduled_clear) {
     if (w.empty() || (w.size()<=2 && !pointer_load(w.back().address_width,w.back().a))) return {};
     const int jump=static_cast<int>(w.size())-1;
     const auto form=dispatch(w,jump);
@@ -889,6 +889,12 @@ std::optional<SwitchTable> resolve(const Image &image, Window w, std::uint32_t s
     // actual incoming edges, including earlier switches, without treating
     // the bytes preceding the LEA as part of the local instruction proof.
     const auto base_write=writer(w,selector_load,selector_base);
+    // A register clear may be scheduled anywhere after a local upper
+    // bound. Keep the clear in the window so writer() still invalidates
+    // a clobbered selector, table base, offset or final destination.
+    // A hoisted base still needs the independent predecessor proof below.
+    if (scheduled_clear && (!relative32 || !same_base || remap || guard<0 || guard>=load ||
+        !upper_guard(w[guard].m) || (base_write>=0 && !table_address(w[base_write])))) return {};
     const bool detached=relative32 && guard<0 && index.definition<0 &&
         w.front().ip>start && base_write>=0 && table_address(w[base_write]) &&
         (base_write==0 || index.mask==UINT32_MAX);
@@ -1094,6 +1100,9 @@ std::optional<SwitchTable> resolve(const Image &image, Window w, std::uint32_t s
         count=static_cast<unsigned>(index.mask)+1;
         selector=ZydisRegisterGetString(selector_reg);
     }
+    // Require the explicit comparison to prove the complete index.
+    // Detached and inferred bounds retain their original proof windows.
+    if (scheduled_clear && (!otherwise || computed)) return {};
     const auto selector_begin=first;
     std::optional<std::int64_t> table_base;
     if (fixed) {
@@ -1317,14 +1326,14 @@ std::optional<SwitchTable> read_switch(const Image &image, std::span<const std::
     std::array<Instruction,std::tuple_size_v<SwitchSequence>> decoded;
     if (ips.empty() || ips.size()>decoded.size()) return {};
     unsigned first=static_cast<unsigned>(ips.size());
-    bool guard=false,extended=false;
+    bool guard=false,extended=false,scheduled_clear=false;
     unsigned independent=0;
     std::optional<SwitchTable> provisional;
     std::vector<BoundQuery> queries;
     auto prove=[&](Window window) {
         bool proposed=false;
-        auto result=resolve(image,window,start,end,view,known,queries,&proposed);
-        if (!result && proposed) result=resolve(image,window,start,end,view,known,queries,nullptr);
+        auto result=resolve(image,window,start,end,view,known,queries,&proposed,scheduled_clear);
+        if (!result && proposed) result=resolve(image,window,start,end,view,known,queries,nullptr,scheduled_clear);
         return result;
     };
     while (first) {
@@ -1351,13 +1360,24 @@ std::optional<SwitchTable> read_switch(const Image &image, std::span<const std::
             // Retain conditional selector writes in the proof window.
             // Truncating it at a CMOV makes the next LEA look detached
             // and a mere upper bound look like a dense set of cases.
-            const bool scheduled=!guard && (scheduled_write(m,ops) || ins.meta.category==ZYDIS_CATEGORY_CMOV);
+            const bool clear=!guard && m==ZYDIS_MNEMONIC_XOR && reg(decoded[ips.size()-1].a,64) &&
+                reg(ops[0]) && ops[0].size>=32 && reg(ops[1]) && ops[0].reg.value==ops[1].reg.value;
+            const bool scheduled=clear || (!guard && (scheduled_write(m,ops) || ins.meta.category==ZYDIS_CATEGORY_CMOV));
             const bool packed=!guard && reg(ops[0]) && ops[0].size>=32 &&
                 (double_shift || (m==ZYDIS_MNEMONIC_OR && reg(ops[1])) ||
                  (m==ZYDIS_MNEMONIC_XOR && ops[1].type==ZYDIS_OPERAND_TYPE_IMMEDIATE));
             const bool pushed=m==ZYDIS_MNEMONIC_PUSH && reg(ops[0],64) &&
                               decoded[ips.size()-1].a.type==ZYDIS_OPERAND_TYPE_MEMORY;
             if (ip+ins.length!=ips[i+1] || (!modeled(m) && !earlier && !packed && !scheduled && !split && !pushed)) break;
+            if (clear && !scheduled_clear) {
+                // An independent mask or incoming edge in the suffix
+                // may already supply a table. Never replace it with a
+                // smaller table from an unrelated preceding comparison.
+                auto prior=prove(Window{decoded.data()+first,ips.size()-first});
+                if (provisional && (!prior || prior->partial_paths)) return provisional;
+                if (prior) return prior;
+                scheduled_clear=true;
+            }
             // Prefer the shorter proof. Pulling unrelated producers past a
             // prior branch can otherwise create a spurious alternate entry.
             // A suffix starting at the second JA would appear to be a

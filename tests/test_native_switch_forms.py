@@ -134,6 +134,50 @@ def run(exe, root):
                  dict(combine="49 8d 14 00 89 d2 ff e2"), dict(combine="49 89 c0 49 01 c0 41 ff e0")):
         check(*relative(**args), valid=False)
 
+    # A register can be cleared after its final use in the dispatch,
+    # even between the offset load and the ADD or after copying the sum.
+    view = check(*relative(compare="80 f9", after="31 d2 0f b6 c9",
+                           combine="4c 01 c0 45 31 c0 ff e0"), cases=targets[:2])
+    assert "cl at +0x1000" in view and "default:+0x1040" in view, view
+    assert "edx=0" in view and "xor r8d, r8d" in view, view
+    for combine in ("31 d2 4c 01 c0 ff e0", "4c 01 c0 48 31 c9 ff e0",
+                    "4c 01 c0 48 89 c2 31 c0 ff e2", "49 01 c0 31 c0 41 ff e0"):
+        check(*relative(combine=combine), cases=targets[:2])
+    # These writes replace the compare flags, base, offset or destination.
+    check(*relative(before="31 d2"), valid=False)
+    for combine in ("45 31 c0 4c 01 c0 ff e0", "31 c0 4c 01 c0 ff e0",
+                    "4c 01 c0 31 c0 ff e0", "4c 01 c0 31 d2 31 c0 ff e0"):
+        check(*relative(combine=combine), valid=False)
+    # Comparing ECX leaves the high half of RCX unknown. A bypass of
+    # the compare can only justify a partial switch at this entry.
+    tail = "4c 01 c0 31 d2 ff e0"
+    check(*relative(after="", combine=tail), valid=False)
+    check(*relative(prefix="85 d2 75 05", combine=tail), cases=targets[:2], partial=True)
+
+    # Preserve an existing suffix proof. A clear of the index means slot
+    # zero alone. An independently masked table must keep all four slots.
+    data, jump = relative(after="89 c9 31 c9")
+    path.write_bytes(data)
+    commands = f"explain {jump:x}[*] 8\nexplain {jump:x}[1] 1\nxref 1050\n"
+    out = subprocess.check_output([exe, path, "--session", "--gpu=off"], input=commands.encode(), timeout=20)
+    first, miss, refs = map(json.loads, out.splitlines())
+    assert [line["rva"] for line in first["lines"]] == [0x1048], first
+    assert "error" in miss and not refs["lines"], (miss, refs)
+    data, jump = relative(after="31 d2 83 e1 03")
+    struct.pack_into("<ii", data, 0x408, 0x1060-0x2000, 0x1048-0x2000)
+    view = check(data, jump, cases=(0x1048, 0x1050, 0x1060, 0x1048))
+    assert "default:" not in view, view
+
+    # Slot zero leads to a second table stored immediately after the first.
+    # Using the first base for both would invent a valid target at 0x1058.
+    data, jump = relative(combine="4c 01 c0 31 c9 ff e0")
+    nested = bytes.fromhex("83 fa 01 77 1b 89 d2 4c 8d 05 da 0f 00 00 49 63 04 90 4c 01 c0 ff e0")
+    data[0x220:0x220+len(nested)] = nested
+    struct.pack_into("<i", data, 0x400, 0x1020 - 0x2000)
+    struct.pack_into("<ii", data, 0x408, 0x1060 - 0x2008, 0x1040 - 0x2008)
+    view = check(data, jump, cases=(0x1020, 0x1050))
+    assert view.count("switch (") == 2 and "+0x1060" in view, view
+
     # Clang can check the loop input and switch with consecutive JA
     # instructions. Only the first JA supplies the default, even when
     # the second targets a different continuation.
