@@ -1,0 +1,174 @@
+"""Static GPR provenance across branches. The PE and ELF fixtures are not executed."""
+import json
+import os
+import struct
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+from test_native_elf import image as elf_image
+from test_native_query import image, program
+from test_native_throw_flow import fixture as throw_image
+
+
+def session(exe, path, *commands, compact=False):
+    mode = "--session-compact" if compact else "--session"
+    raw = subprocess.check_output([exe, path, mode, "--gpu=off"],
+                                  input=("\n".join(commands)+"\n").encode(), timeout=30,
+                                  env=dict(os.environ, DFA_CACHE=str(path.parent/"cache")))
+    answers = list(map(json.loads, raw.splitlines()))
+    assert len(answers) == len(commands) and all("error" not in a for a in answers), answers
+    return answers
+
+
+def text(answer):
+    return [row["text"] for row in answer["lines"]]
+
+
+def check_inputs(exe, path):
+    join = " 45 85 c9 74 01 90 "  # Either skip the NOP or fall through.
+    save = "53 48 89 cb "  # push rbx, mov rbx,rcx
+    cases = {
+        "saved": save+join+"48 89 d8 5b",
+        # Each arm reassigns its input after copying it to RAX.
+        "split": "85 c9 74 08 48 89 c8 48 89 d1 eb 06 48 89 d0 48 89 ca",
+        "nested": save+"4c 8b 53 20 49 8b 42 08"+join+"5b",
+        "base": save+"4c 8b 53 20"+join+"49 8b 42 08 5b",
+        "shared": save+"85 d2 74 06 48 8b 43 08 eb 04 48 8b 43 18 5b",
+        "also_writer": "48 89 c8 85 d2 74 04 48 8b 40 08",
+        # The former RCX can be proved through a branch that changes RCX,
+        # but a branch that changes RBX defeats this particular proof.
+        "late": save+"85 d2 74 03 48 89 d1 48 8b 43 08"+join+"5b",
+        "early": save+"85 d2 74 03 48 89 d3 48 8b 43 08"+join+"5b",
+        "call": "53 48 83 ec 20 48 89 cb ff d0 48 8b 43 08"+join+"48 83 c4 20 5b",
+        "volatile": "48 83 ec 28 ff d0 48 8b 41 08"+join+"48 83 c4 28",
+        "implicit": "99 48 89 d0"+join,  # CDQ changes EDX.
+        "select": "0f 45 ca 48 89 c8"+join,
+        "indexed": "48 8d 04 d1"+join,
+        "pointer": "55 48 89 cd 48 8b 45 08"+join+"5d",
+        "frame": "55 48 89 e5 48 8b 45 10"+join+"5d",
+        "cycle": "48 89 c8 85 d2 74 05 48 8b 40 08 90 ff ca 75 f7",
+        "byte": "48 89 c8"+join,
+        "partial": "48 89 c8 85 d2 74 02 b4 05",
+        "unknown": "85 c9 74 03 48 89 c8",
+        "budget": save+"90 "*134+"48 8b 43 08"+join+"5b",
+    }
+    parts = [bytes.fromhex(code+" c3") for code in cases.values()]
+    data, starts = program(parts)
+    path.write_bytes(data)
+    start = dict(zip(cases, starts))
+    end = {name: start[name]+len(part)-1 for name, part in zip(cases, parts)}
+    commands = [f"origin {pc:x},rax" for pc in end.values()]
+    answers = dict(zip(cases, session(exe, path, *commands)))
+
+    assert text(answers["saved"]) == ["mov rax, rbx", "mov rbx, rcx ; entry rcx (Win64 arg1)"]
+    assert text(answers["split"]) == ["mov rax, rcx ; entry rcx (Win64 arg1)",
+                                      "mov rax, rdx ; entry rdx (Win64 arg2)"]
+    ip = start["nested"]
+    assert text(answers["nested"]) == [f"mov rax, [r10+0x08] ; base from +0x{ip+4:x}",
+                                       f"input: mov r10, [rbx+0x20] ; base from +0x{ip+1:x}",
+                                       "input: mov rbx, rcx ; entry rcx (Win64 arg1)"]
+    assert text(answers["base"])[1].startswith("base: mov r10, [rbx+0x20] ; base from")
+    assert text(answers["base"])[2].startswith("input: mov rbx, rcx")
+    assert text(answers["also_writer"]) == ["mov rax, rcx ; entry rcx (Win64 arg1)",
+                                            f"mov rax, [rax+0x08] ; base from +0x{start['also_writer']:x}"]
+    for name in ("late", "pointer", "call"):
+        assert "entry rcx (Win64 arg1)" in str(answers[name]), answers[name]
+    assert "assumes Win64 callee-save" in answers["call"]["scope"]
+    for name in ("early", "volatile", "implicit", "select", "indexed", "frame", "budget"):
+        rows = text(answers[name])
+        assert len(rows) == 1 and "entry " not in rows[0] and " from " not in rows[0], answers[name]
+    # Only the first iteration takes RAX from RCX. A load on another
+    # iteration has two possible bases, including its own previous result.
+    assert text(answers["cycle"]) == ["mov rax, rcx ; entry rcx (Win64 arg1)", "mov rax, [rax+0x08]"]
+    for name in ("partial", "unknown"):
+        answer = answers[name]
+        assert "additional sources unresolved" in answer["scope"] and "entry rcx" in str(answer), answer
+    high, low, interior = session(exe, path, f"origin {end['byte']:x},ah",
+                                  f"origin {end['partial']:x},al", commands[0]+" 64 0 1001")
+    assert "entry ch (Win64 arg1)" in str(high) and "entry cl (Win64 arg1)" in str(low)
+    assert "entry " not in str(interior) and len(interior["lines"]) == 2, interior
+
+    # Two consumers share one input. Page through the evidence and open
+    # the actual assignment. Changing page size must not change the proof.
+    answer = answers["shared"]
+    source = start["shared"]+1
+    assert [x["rva"] for x in answer["lines"]] == [source+7, source+13, source]
+    assert all(f"base from +0x{source:x}" in s for s in text(answer)[:2])
+    query = f"origin {end['shared']:x},rax"
+    for compact in (False, True):
+        first, second, last, raw, again = session(exe, path, query+" 1", "next", "next", "asm @1 1",
+                                                   query, compact=compact)
+        assert first["next_skip"] == 1 and second["next_skip"] == 2 and not last["limited"]
+        assert first["lines"]+second["lines"]+last["lines"] == again["lines"] == answer["lines"]
+        assert raw["lines"][0]["rva"] == source and text(raw) == ["mov rbx, rcx"]
+
+
+def check_edges(exe, path):
+    # Three relative switch slots read different members of one saved object.
+    data = image()
+    code = bytes.fromhex("49 89 ca 83 fa 02 77 30 89 d2 4c 8d 1d")+struct.pack("<i", 0x2000-0x1011)
+    code += bytes.fromhex("49 63 04 93 4c 01 d8 ff e0")
+    data[0x200:0x300] = b"\xcc"*256
+    data[0x200:0x200+len(code)] = code
+    for i in range(3):
+        p = 0x220+i*8
+        data[p:p+6] = bytes([0x49, 0x8b, 0x42, 8+i*8, 0xeb, 0x240-p-6])
+        struct.pack_into("<i", data, 0x400+4*i, p+0xe00-0x2000)
+    data[0x238:0x23c] = bytes.fromhex("31 c0 eb 04")
+    data[0x240] = 0xc3
+    struct.pack_into("<II", data, 0x98+136, 0x2080, 12)
+    struct.pack_into("<III", data, 0x480, 0x1000, 0x1041, 0)
+    path.write_bytes(data)
+    full, = session(exe, path, "origin 1040,rax")
+    assert [x["rva"] for x in full["lines"]] == [0x1020, 0x1028, 0x1030, 0x1038, 0x1000]
+    assert str(full).count("base from +0x1000") == 3 and str(full).count("entry rcx") == 1
+    data[0x206] = 0x72  # The guard no longer bounds the table.
+    path.write_bytes(data)
+    partial, = session(exe, path, "origin 1040,rax")
+    assert "partial: unresolved indirect jump" in partial["scope"] and "entry rcx" not in str(partial)
+
+    # The saved input precedes the second runtime-function fragment.
+    data = image()
+    data[0x200:0x20e] = bytes.fromhex("53 48 89 cb 85 d2 74 01 90 48 89 d8 5b c3")
+    struct.pack_into("<II", data, 0x98+136, 0x2020, 24)
+    owner = (0x1000, 0x1004, 0x2060)
+    struct.pack_into("<III", data, 0x420, *owner)
+    struct.pack_into("<III", data, 0x42c, 0x1004, 0x100e, 0x2068)
+    data[0x460:0x46c] = bytes.fromhex("01 01 01 00 01 30 00 00 21 00 00 00")
+    struct.pack_into("<III", data, 0x46c, *owner)
+    for valid in (True, False):
+        if not valid:
+            data[0x474] = 0x68  # The parent no longer matches.
+        path.write_bytes(data)
+        answer, = session(exe, path, "origin 100d,rax")
+        assert ("entry rcx" in str(answer)) == valid, answer
+
+    # The branch can also replace RCX if the call can return.
+    body = bytes.fromhex("48 83 ec 28 85 d2 74 08 48 89 d1 e8 80 00 00 00 48 89 c8 "
+                         "45 85 c0 74 01 90 48 83 c4 28 c3")
+    for name in ("_CxxThrowException", "lookup"):
+        path.write_bytes(throw_image(body, name=name))
+        answer, = session(exe, path, "origin 105d,rax")
+        assert ("entry rcx" in str(answer)) == (name == "_CxxThrowException"), answer
+
+    # A normal SysV function and the ELF process entry use different labels.
+    data = elf_image()
+    data[0x200:0x20e] = bytes.fromhex("53 48 89 fb 85 f6 74 01 90 48 89 d8 5b c3")
+    for p in (0x400, 0x500):
+        struct.pack_into("<Q", data, p+24+16, 14)
+    for startup in (True, False):
+        if not startup:
+            struct.pack_into("<Q", data, 24, 0)
+        path.write_bytes(data)
+        answer, = session(exe, path, "origin 100d,rax")
+        assert "entry rdi" in str(answer) and ("SysV integer arg1" in str(answer)) != startup, answer
+
+
+if __name__ == "__main__":
+    with tempfile.TemporaryDirectory() as tmp:
+        exe = Path(sys.argv[1]).resolve()
+        check_inputs(exe, Path(tmp)/"inputs.dll")
+        check_edges(exe, Path(tmp)/"transfers.bin")
+    print("[PASS] saved inputs and shared evidence across origin joins")
