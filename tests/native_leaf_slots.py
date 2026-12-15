@@ -347,6 +347,28 @@ def check(exe, root):
     for other in (above.replace("fc", "f8"), above.replace("97 c0", "97 c2"),
                   above.replace("80 fc", "b4 00 80 fc"), above.replace("80 fc", "40 80 fc")):
         assert "u16(item->sample) >> 8" not in pe(other, status, "", " c3")
+    # MOV AX changes neither the already-proven high byte nor the byte ABI.
+    above_ax = "66 8b 41 04 80 fc c7 0f 97 c0"
+    expect_ax = "return ((u16(item->sample) >> 8) > 199)"
+    for kind in ("u8", "i8", "bool"):
+        assert pe(above_ax, status.replace("u8", kind), "", " c3") == expect_ax
+    assert pe(above_ax, status.replace("i16", "u16"), "", " c3") == "return ((item->sample >> 8) > 199)"
+    full, read, raw = run(exe, path, ["decompile 1010", "fields 1010", "asm @1 4"], status)
+    assert expect_ax+";" in text(full)
+    assert text(read) == "item->sample +0x4 read16"
+    assert [r["rva"] for r in read["lines"]] == [0x1010]
+    assert [r["rva"] for r in raw["lines"]] == [0x1010, 0x1014, 0x1017, 0x101a]
+    for kind in ("i16", "i32", "i64"):
+        wide = pe(above_ax, status.replace("u8", kind), "", " c3")
+        assert "al=" in wide and expect_ax not in wide
+    for kind in ("i8", "i32"):
+        assert "mem16[item + 4]" in pe(above_ax, status.replace("i16", kind), "", " c3")
+    assert "sample" not in pe(above_ax, "", "", " c3")
+    for other in (above_ax.replace("97 c0", "9f c0"),     # signed SETG
+                  above_ax.replace("80 fc", "b4 00 80 fc"),  # AH redefined
+                  above_ax.replace("66 8b", "67 66 8b"),   # noncanonical address size
+                  above_ax.replace("80 fc", "40 80 fc")):  # REX does not select AH
+        assert "u16(item->sample) >> 8" not in pe(other, status, "", " c3")
     assert pe(word+high, sample.replace("i16", "u16"), "", " c3") == "return (item->sample >> 8)"
     assert pe(word+high, sample.replace("i16", "i8"), "", " c3") == "return (mem16[item + 4] >> 8)"
     assert pe(word+"0f b6 c0", sample, "", " c3") == "return u8(item->sample)"
@@ -384,6 +406,33 @@ def check(exe, root):
     for body in (early.replace("0f 94", "85 d2 0f 94"), early[:-2]+"c2 0f b6 c2",
                  early+" 0f b6 c4", early[6:]):
         assert "u16(rec->stamp)" not in pe(body, date, "", " c3")
+
+    # A complete byte predicate tests the actual stored pattern, including
+    # metadata that spells the slot signed, unsigned, or bool.
+    byte_decl = "1010 bool byte_sentinel(Entry* rec)\nEntry+4 i8 tag\n"
+    byte_ff = "80 79 04 ff 0f 94 c0"
+    for ty in ("i8", "u8", "bool"):
+        sig = byte_decl.replace("i8 tag", ty+" tag")
+        assert pe(byte_ff, sig, "", " c3") == "return (bits8(rec->tag) == 0xff)"
+        assert pe(byte_ff.replace("94", "95"), sig, "", " c3") == "return (bits8(rec->tag) != 0xff)"
+    fields, anchor, raw = run(exe, path, [
+        "fields 1010", "asm @1 1", "function-asm 1010 8"], byte_decl)
+    assert text(fields) == "rec->tag +0x4 read8" and fields["lines"][0]["rva"] == 0x1010
+    assert text(anchor) == "cmp byte ptr [rcx+0x04], 0xFF"
+    assert [r["rva"] for r in raw["lines"]] == [0x1010, 0x1014, 0x1017]
+    assert pe(byte_ff.replace("ff", "00").replace("94", "95"), byte_decl, "", " c3") == (
+        "return (rec->tag != 0)")
+    for body, sig in (
+        (byte_ff, ""),
+        (byte_ff, byte_decl.replace("i8 tag", "i16 tag")),
+        (byte_ff.replace("94", "9c"), byte_decl),
+        (byte_ff.replace("ff", "e6"), byte_decl),
+        ("40 "+byte_ff, byte_decl),
+        ("55 48 89 e5 "+byte_ff+" 5d", byte_decl),
+        ("31 c0 "+byte_ff, byte_decl.replace("bool byte_", "u32 byte_")),
+        (byte_ff.replace("0f 94 c0", "75 03 b0 01 c3 30 c0"), byte_decl),
+    ):
+        assert "bits8(" not in pe(body, sig, "", " c3")
 
     mask = "89 4d fc f7 45 fc 08 00 00 00 0f 95 c1 80 e1 01 0f b6 c1"
     assert pe(mask) == "return ((nItems & 8) != 0)"
