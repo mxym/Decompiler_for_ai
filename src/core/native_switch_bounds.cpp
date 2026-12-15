@@ -982,6 +982,24 @@ struct Query {
     bool ordered=true;
 };
 
+// A taken edge can land on MOVZX esi,ax immediately before JMP [rsi*8+...].
+// The edge narrows AX, not RSI. Tie that narrowing to the actual source
+// and width of the copy. The walk must still prove the bound on all paths.
+bool copied_bound(const Image &image,std::uint32_t dest,std::uint32_t load,unsigned index,
+                  const State &before,const State &after) {
+    const auto &cmp=after.compare;
+    if (cmp.reg<0 || load<=dest || load-dest>15) return false;
+    if (cmp.width==32) {
+        if (after.regs[cmp.reg].low_maximum>=before.regs[cmp.reg].low_maximum) return false;
+    } else if (cmp.width>=32 || cmp.narrow>=before.compare.narrow) return false;
+    ZydisDecodedInstruction ins;
+    ZydisDecodedOperand v[ZYDIS_MAX_OPERAND_COUNT_VISIBLE];
+    return intel_decoder().read(image.at(dest,true),ins,v) && ins.length==load-dest &&
+        ins.mnemonic==(cmp.width==32 ? ZYDIS_MNEMONIC_MOV : ZYDIS_MNEMONIC_MOVZX) &&
+        v[0].size>=32 && number(v[0])==static_cast<int>(index) && v[1].size==cmp.width &&
+        number(v[1])==cmp.reg && !high_byte(v[1].reg.value);
+}
+
 // The first pass can use a path through a previously decoded table to
 // locate another one. All tentative tables are then checked together:
 // every reachable case contributes to the state at every dispatch load.
@@ -1175,10 +1193,15 @@ std::optional<SwitchBound> walk_once(const Image &image,std::uint32_t start,std:
                     if (it==known->end()) { partial=true; continue; }
                     const auto &table=it->second;
                     if (!closing && table.possible()) partial=true;
-                    const auto edges=table.aliases.empty() ? table.targets.size() : table.aliases.size();
+                    // For a byte-indexed prefix, also propagate through
+                    // every remaining local edge. Those slots need not be
+                    // members of this switch to affect a later bound.
+                    const auto edges=(table.aliases.empty() ? table.targets.size() : table.aliases.size())+
+                                      table.other_local.size();
                     if (edges>fuel) return {};
                     fuel-=static_cast<unsigned>(edges);
                     table.each_transfer(arm);
+                    for (auto target:table.other_local) arm(target,1);
                 } else partial=true;
                 continue;
             }
@@ -1187,7 +1210,8 @@ std::optional<SwitchBound> walk_once(const Image &image,std::uint32_t start,std:
                 auto taken=s;
                 update(taken,image,ip,ins,ops,calls);
                 if (refine(taken,ins.mnemonic,true)) {
-                    if (!closing && dest<=load && taken.regs[index].maximum<s.regs[index].maximum)
+                    if (!closing && dest<=load && (taken.regs[index].maximum<s.regs[index].maximum ||
+                        (base==fixed_switch_base && copied_bound(image,static_cast<std::uint32_t>(dest),load,index,s,taken))))
                         taken_entry=std::max(taken_entry,static_cast<std::uint32_t>(dest));
                     enqueue(static_cast<std::uint32_t>(dest),taken,dest<=ip);
                 }
@@ -1221,6 +1245,11 @@ std::optional<SwitchBound> walk_once(const Image &image,std::uint32_t start,std:
         if (partial) { retry=conditional; return {}; }
         for (const auto &[ip,table]:*known) {
             if (!table.possible()) continue;
+            if (table.checked_local_domain()) {
+                if (ip<start || ip>=end || positions[ip-start]<0) return {};
+                continue;
+            }
+            if (!table.loop) return {};
             const auto &loop=*table.loop;
             if (loop.load<start || loop.load>=end || ip<start || ip>=end || loop.base>fixed_switch_base || loop.index>=16 ||
                 positions[loop.load-start]<0 || positions[ip-start]<0) return {};
@@ -1271,7 +1300,7 @@ std::optional<SwitchBound> walk(const Image &image,std::uint32_t start,std::uint
 bool closed_tables(const Image &image,const Tables &tables,std::uint32_t first,std::uint32_t last) {
     std::uint32_t jump=0;
     for (const auto &[ip,table]:tables) {
-        if (!table.possible()) continue;
+        if (!table.possible() || table.checked_local_domain()) continue;
         if (!table.loop) return false;
         jump=ip;
     }
@@ -1299,10 +1328,10 @@ void switch_coverage(const Image &image,Tables &tables,std::string &partial,
                      std::uint32_t first,std::uint32_t last) {
     if ((partial.empty() || partial=="interrupt transfer") && closed_tables(image,tables,first,last)) {
         for (auto &[ip,table]:tables) {
+            if (table.prefix) continue;
             table.alternate_entry=0;
             table.partial_paths=false;
         }
-        return;
     }
     bool unknown=false,prefix=false;
     for (const auto &[ip,table]:tables) {

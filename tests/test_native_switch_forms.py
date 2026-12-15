@@ -487,6 +487,26 @@ def run(exe, root):
     for prefix in ("0f b7 47 04 89 cb eb 02 cc cc 66 83 fb 03", "48 89 f8 89 c3 eb 02 cc cc 66 83 fb 03"):
         check(*absolute(prefix=prefix), valid=False)
     check(*absolute(prefix="83 f8 03 76 02 c3 cc", branch=None), valid=False)
+    # A taken edge can narrow the source of a zero extension or a
+    # dword copy, even when the checked register is not the index.
+    for test, move in (("66 83 fa 03", "0f b7 c2"), ("80 fa 03", "0f b6 c2"), ("83 fa 03", "89 d0")):
+        check(*absolute(prefix=test+" 76 02 c3 cc "+move, branch=None), cases=absolute_cases)
+    for test, move in (("66 83 fa 03", "0f b7 c1"), ("80 fa 03", "0f b7 c2"),
+                       ("80 fe 03", "0f b6 c2"), ("83 fa 03", "48 89 d0")):
+        check(*absolute(prefix=test+" 76 02 c3 cc "+move, branch=None), valid=False)
+    # A top-of-domain interval becomes [0,3] only when the addition
+    # wraps at exactly the width of the comparison.
+    for prefix, suffix, bits in (("8d 47 04 40 80 ff fc", "0f b6 c0", 8),
+                                 ("8d 47 04 66 83 ff fc", "0f b7 c0", 16),
+                                 ("8d 47 04 83 ff fc", "", 32),
+                                 ("83 ff fc 8d 47 04", "", 32),
+                                 ("48 83 ff fc", "48 8d 47 04", 64)):
+        text = check(*absolute(prefix=prefix, branch=0x72, after=suffix), cases=absolute_cases)
+        assert f"u{bits}(" in text and "+4)" in text, text
+    for prefix, suffix in (("8d 47 03 83 ff fc", ""), ("48 8d 47 04 83 ff fc", ""),
+                           ("8d 47 04 40 80 ff fc", "0f b7 c0"), ("8d 47 04 89 f7 83 ff fc", ""),
+                           ("8d 50 04 80 fc fc", "0f b6 c2")):
+        check(*absolute(prefix=prefix, branch=0x72, after=suffix), valid=False)
     for options in (dict(prefix="48 83 f8 03"), dict(prefix="83 fe 03", after="89 f0"),
                     dict(prefix="8d 47 f8 83 f8 04", branch=0x73),
                     dict(prefix="89 ca c0 ea 02 80 f9 0f", after="0f b6 c2"),
@@ -572,6 +592,87 @@ def run(exe, root):
             assert "selector range unproven" in first["scope"] and first["limited"], first
             assert [r["rva"] for r in first["lines"]+second["lines"]] == list(slots[2:4]), second
         assert "error" in beyond, beyond
+
+    # Adjacent tables can be full of valid *code* pointers. The second
+    # dispatch belongs to a separate function with its own exact extent.
+    # All indices in the first table can even have the same destination.
+    def neighbors(prefix="0f b6 47 04", full=False, shared=False, change=""):
+        data, jump = absolute(prefix=prefix, branch=None)
+        struct.pack_into("<Q", data, 24, 0)  # plain SysV function, not the process entry
+        for offset in (0x400, 0x500):
+            struct.pack_into("<Q", data, offset+24+16, 0x50)
+            struct.pack_into("<QQ", data, offset+48+8, 0x401050, 0x30)
+        for section in (3, 4):
+            struct.pack_into("<Q", data, 0x700+section*64+32, 72)
+        data[0x218:0x21c] = bytes.fromhex("8b 47 10 c3")
+        data[0x230:0x234] = bytes.fromhex("8b 47 14 c3")
+        data[0x250:0x25f] = bytes.fromhex("0f b6 47 08 3c 01 77 14 ff 24 c5 20 20 40 00")
+        data[0x268] = data[0x26c] = 0xc3
+        first = (0x1018,)*4 if shared else (0x1018, 0x1030, 0x1018, 0x1048)
+        slots = list(first)+(126 if full else 1)*[0x1060, 0x1068]
+        if change == "unreachable":
+            data[0x250:0x254] = bytes.fromhex("c3 90 90 90")
+        elif change == "middle":
+            slots[1] += 1
+        elif change == "foreign-middle":
+            slots[4] += 1
+        elif change == "different-base":
+            data[0x25b] += 8
+        elif change == "misaligned":
+            data[0x25b] -= 1
+        elif change == "hole":
+            slots[2] = 0x2000
+        elif change == "extra-local":
+            slots[180] = 0x1040
+        elif change == "bypass":
+            # A branch from the function entry skips the only MOVZX.
+            data[0x200:0x204] = bytes.fromhex("85 f6 74 04")
+            data[0x204:0x208] = bytes.fromhex("0f b6 47 04")
+            data[0x208:0x20f] = bytes.fromhex("ff 24 c5 00 20 40 00")
+            jump = 0x1008
+        if full:
+            data.extend(bytes(0x1800-len(data)))
+            struct.pack_into("<Q", data, 64+2*56+8, 0x1000)
+            struct.pack_into("<QQ", data, 64+2*56+32, 0x800, 0x800)
+            struct.pack_into("<QQ", data, 0x700+2*64+24, 0x1000, 0x800)
+        struct.pack_into(f"<{len(slots)}Q", data, 0x1000 if full else 0x300,
+                         *(0x400000+ip for ip in slots))
+        path.write_bytes(data)
+        commands = (f"function-asm rva:1000 128\nexplain {jump:x}[*] 2\nnext\nexplain {jump:x}[4] 3\n"
+                    f"fields rva:1000 128\nxref 1018\nxref 1068\n")
+        output = subprocess.check_output([exe, path, "--session", "--gpu=off"],
+                                         input=commands.encode(), timeout=20)
+        return jump, first, list(map(json.loads, output.splitlines()))
+
+    for prefix, full, shared in (
+            ("0f b6 47 04", False, False), ("0f b6 47 04", True, False), ("0f b6 47 04", True, True),
+            ("0f b7 47 04", False, False), ("8b 47 04", False, False), ("89 f0", False, False)):
+        jump, slots, (asm, one, two, beyond, fields, local, remote) = neighbors(prefix, full, shared)
+        assert "selector range unproven" in asm["scope"] and "256" not in str(asm["lines"]), asm
+        assert one["limited"] and not two["limited"] and "error" in beyond, (one, two, beyond)
+        assert [r["rva"] for r in one["lines"]+two["lines"]] == list(slots)
+        assert [r["rva"] for r in local["lines"]] == [jump], local
+        assert [r["rva"] for r in remote["lines"]] == [0x1058], remote
+        accesses = [r["text"] for r in fields["lines"] if r["rva"] >= 0x1018]
+        assert accesses == (["arg1+0x10 read32", "arg1+0x14 read32"][:1 if shared else 2] if full else [])
+    for change in ("unreachable", "middle", "foreign-middle", "different-base", "misaligned", "hole"):
+        _, _, (asm, one, _, _, _, local, _) = neighbors(change=change)
+        assert "error" in one and "unresolved indirect jump" in asm["scope"] and not local["lines"], change
+    for change in ("extra-local", "bypass"):
+        _, _, (_, one, _, _, fields, _, _) = neighbors(full=True, change=change)
+        assert "selector range unproven" in one["scope"], one
+        assert not any(r["rva"] >= 0x1018 for r in fields["lines"]), fields
+    # Stronger evidence still owns the transfer.
+    _, _, (_, one, _, _, _, _, _) = neighbors(prefix="83 e0 01")
+    assert [r["rva"] for r in one["lines"]] == [0x1018, 0x1030] and not one["limited"], one
+    for literal in ("31 c0", "31 c0 0f b6 c0", "31 d2 0f b6 c2", "31 c9 88 c8 0f b6 c0",
+                    "29 c0 0f b6 c0", "31 c0 0f b7 c0", "b8 01 00 01 00 0f b7 c0", "b8 01 00 00 00"):
+        jump, _, (asm, one, _, _, _, local, _) = neighbors(prefix=literal)
+        assert "error" in one, one
+        target = 0x1030 if literal.startswith("b8") else 0x1018
+        transfer = next(row for row in asm["lines"] if row["rva"] == jump)
+        assert transfer["text"].endswith(f" -> +0x{target:x}"), transfer
+        assert [r["rva"] for r in local["lines"]] == ([jump] if target == 0x1018 else []), local
 
     # A direct branch connects cold labels in a second unwind/symbol
     # range. Do not pull that whole range into the caller. A CALL alone

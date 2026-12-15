@@ -334,6 +334,24 @@ bool TransferPaths::incoming(const Image &image,std::uint32_t &ip,bool &taken,Zy
     return true;
 }
 
+bool TransferPaths::literal_index(const Image &image,std::span<const std::uint32_t> sequence,ZydisRegister index) {
+    if (sequence.size()<2) return false;
+    TransferPaths path;
+    path.previous=[sequence](std::uint32_t ip) {
+        auto it=std::lower_bound(sequence.begin(),sequence.end(),ip);
+        if (it==sequence.begin() || it==sequence.end() || *it!=ip || ip-it[-1]>15) return 0u;
+        return ip-it[-1];
+    };
+    path.root=[first=sequence.front()](auto ip){return ip==first;};
+    path.predecessors=[](auto,const Visit &){return true;};
+    TransferTargets result;
+    ZydisDecodedOperand op{};
+    op.type=ZYDIS_OPERAND_TYPE_REGISTER;
+    op.size=64;
+    op.reg.value=index;
+    return path.constant(image,sequence.back(),op,result).has_value();
+}
+
 // Recover literal scalar operands on a unique incoming path. Partial writes,
 // implicit clobbers and independent entries stop the proof.
 std::optional<std::uint64_t> TransferPaths::constant(const Image &image,std::uint32_t ip,
@@ -914,10 +932,13 @@ bool TransferPaths::pointer_table(const Image &image,FilePointers &slots,std::ui
         // of this register once the defining operation has been reached.
         if (!defined && dst==index && ops[0].size>=32 && stride>=8 && (table || base!=index)) {
             const auto &src=ops[1];
-            if (!count && m==ZYDIS_MNEMONIC_MOVZX && src.size==8 && stride==8) {
+            if (!count && m==ZYDIS_MNEMONIC_MOVZX && (src.size==8 || src.size==16) && stride==8) {
                 // A byte interpreter often omits the compare entirely. Do
                 // not infer the end of such a table by scanning for a null.
                 selected=constant(image,ip,src,out);
+                // A word can select one known slot too. Its width alone
+                // never authorizes a scan of 65,536 adjacent pointers.
+                if (src.size==16 && !selected) return false;
                 byte_domain=!selected;
                 // A guard immediately before zero extension constrains
                 // the original byte, even when the destination is renamed.
@@ -932,10 +953,10 @@ bool TransferPaths::pointer_table(const Image &image,FilePointers &slots,std::ui
                         if (incoming(image,before,branch,check,v,out) && check.mnemonic==ZYDIS_MNEMONIC_CMP &&
                             v[0].type==ZYDIS_OPERAND_TYPE_REGISTER && v[0].reg.value==src.reg.value &&
                             v[1].type==ZYDIS_OPERAND_TYPE_IMMEDIATE)
-                            guards[filters++]={v[1].imm.value.u,test,8,8,false,false};
+                            guards[filters++]={v[1].imm.value.u,test,src.size,8,false,false};
                     }
                 }
-                count=256;
+                count=1u<<src.size;
                 defined=true;
                 continue;
             }

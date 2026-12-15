@@ -4987,11 +4987,22 @@ NativeAnswer explain_function(const Image &image, std::uint32_t start, std::opti
         if (!replayed && !code.switches.empty()) {
             for (const auto &[ip,op] : code.ops)
                 if (op.direct) note_switch_entry(code.switches,*op.direct);
-            for (const auto &[ip,table] : code.switches)
+            for (const auto &[ip,table] : code.switches) {
                 table.each_transfer([&](auto target,unsigned){note_switch_entry(code.switches,target);});
+                for (auto target:table.other_local) note_switch_entry(code.switches,target);
+            }
             for (const auto &[ip,targets]:code.jumps)
                 for (auto target:targets) note_switch_entry(code.switches,target);
+            // A partial selector domain can still have a complete set of
+            // local successors. Only use this fact for field propagation.
+            const bool clean=code.partial.empty() && !code.overlap && !fragment;
             switch_coverage(image,code.switches,code.partial,code.ops.begin()->first,code.ops.rbegin()->first);
+            code.switch_edges_closed=clean &&
+                std::all_of(code.switches.begin(),code.switches.end(),[&](const auto &item) {
+                    const auto &table=item.second;
+                    return !table.possible() || (table.checked_local_domain() &&
+                        std::all_of(table.other_local.begin(),table.other_local.end(),[&](auto ip){return code.ops.contains(ip);}));
+                });
         }
         link_targets(code);
     }

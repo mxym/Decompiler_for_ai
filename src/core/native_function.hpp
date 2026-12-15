@@ -196,6 +196,7 @@ struct FunctionCode {
     bool has_targets = false, back_edge = false;
     bool overlap = false;
     bool final_breakpoint = false;
+    bool switch_edges_closed = false;
     // INT3 at the recorded end leaves interrupt handling unknown. It
     // cannot add a normal predecessor to the earlier local guard spans.
     bool local_branches_known() const {

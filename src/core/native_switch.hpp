@@ -16,6 +16,10 @@ struct SwitchTable {
     std::uint32_t alternate_entry = 0; // An actual entry beyond proof_start, if present.
     bool partial_paths = false;
     bool prefix = false;
+    bool local_complete = false; // Checked the entire byte domain.
+    // Local alternatives beyond the displayed prefix can invalidate
+    // argument aliases. They are not additional cases or xref evidence.
+    std::vector<std::uint32_t> other_local;
     // Physical extent stays independent of selector aliases and of the
     // deduplicated destination view used by the reverse index.
     std::uint32_t pointer_base=0, pointer_slots=0;
@@ -38,6 +42,7 @@ struct SwitchTable {
         }
     }
     bool possible() const { return alternate_entry || partial_paths; }
+    bool checked_local_domain() const { return prefix && local_complete && !alternate_entry; }
     void append_pointer_targets(std::string &out) const;
     // Exact instructions whose memory operands were proven to read
     // immutable table data. Other loads in the block remain observable.

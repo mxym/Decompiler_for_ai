@@ -1065,10 +1065,10 @@ NativeAnswer visit_native_session(const std::filesystem::path &path, std::option
             if (!cache) {
                 // Unwind extents and known runtime exits change both
                 // the roots and the set of reachable references.
-                std::string purpose=image.is_elf() && image.symbols->has_go_section ? "refs-v22-elf-go-guard" :
-                                    image.is_elf() ? "refs-v21-elf-guard" :
-                                    image.coff && image.coff->has_go_section ? "refs-v43-pe-go-guard" :
-                                    image.symbols ? "refs-v19-native-guard" : "refs-v43-guard";
+                std::string purpose=image.is_elf() && image.symbols->has_go_section ? "refs-v23-elf-go-slots" :
+                                    image.is_elf() ? "refs-v22-elf-slots" :
+                                    image.coff && image.coff->has_go_section ? "refs-v44-pe-go-slots" :
+                                    image.symbols ? "refs-v20-native-slots" : "refs-v44-slots";
                 if (member) purpose+=":zip:"+std::to_string(*member)+":"+std::to_string(crc);
                 std::error_code ec;
                 const auto size=cache_source ? cache_source->size() : member ? std::filesystem::file_size(path,ec) : bytes.size();

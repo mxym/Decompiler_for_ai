@@ -370,11 +370,13 @@ template<class Visit>
 bool indirect_edges(const FunctionCode &code,U32 ip,Visit visit,bool count_only=false) {
     const auto local=[&](U32 dest) { if (code.ops.contains(dest)) visit(dest); };
     if (const auto it=code.switches.find(ip);it!=code.switches.end()) {
-        if (!count_only && it->second.possible()) return false;
+        if (!count_only && it->second.possible() && !code.switch_edges_closed) return false;
         it->second.each_transfer([&](U32 target,unsigned){local(target);});
+        for (auto target:it->second.other_local) local(target);
         return true;
     }
-    if (const auto it=code.jumps.find(ip);it!=code.jumps.end() && (count_only || code.partial.empty())) {
+    if (const auto it=code.jumps.find(ip);it!=code.jumps.end() &&
+        (count_only || code.partial.empty() || code.switch_edges_closed)) {
         for (auto target:it->second) local(target);
         return true;
     }
@@ -386,7 +388,7 @@ bool indirect_edges(const FunctionCode &code,U32 ip,Visit visit,bool count_only=
 // Schedule it after all predecessors. True cycles retain the loop analysis.
 std::vector<Iter> forward_order(const Image &image,FunctionCode &code,U32 start,
                                 const std::map<U32,Edge> &branches) {
-    if (!code.back_edge || !code.partial.empty() || branches.contains(start)) return {};
+    if (!code.back_edge || (!code.partial.empty() && !code.switch_edges_closed) || branches.contains(start)) return {};
     const auto entry=code.ops.begin()->first==start ? code.ops.begin() : code.ops.find(start);
     if (entry==code.ops.end()) return {};
     const auto from_previous=[&](Iter it) {
@@ -515,7 +517,7 @@ std::optional<RetryWrite> retry_write(const Image &image,const FunctionCode &cod
 // path starts with the same origin and leaves the register untouched.
 State stable_inputs(const Image &image,const FunctionCode &code,U32 root,U32 head,const State *entry,
                     std::map<U32,Edge> &forward,std::span<const Path> paths) {
-    if (!code.back_edge || code.ops.size()>8192 || !code.partial.empty()) return {};
+    if (!code.back_edge || code.ops.size()>8192 || (!code.partial.empty() && !code.switch_edges_closed)) return {};
     const auto first=code.ops.find(head);
     for (auto it=code.ops.begin();it!=first;++it)
         if (it->second.ins.meta.category==ZYDIS_CATEGORY_CALL && it->second.destination &&
@@ -1345,7 +1347,8 @@ void Project::bind(const Image &image,U32 entry,FunctionCode &code,const FieldCa
         // the live input registers at a direct transfer. Discovery of the
         // callee is deferred to an explicit fields query. Return-object
         // accesses in the caller say nothing about the forwarded inputs.
-        if (!go && !via && !input_fields && code.partial.empty() && op.direct && !op.destination &&
+        if (!go && !via && !input_fields && (code.partial.empty() || code.switch_edges_closed) &&
+            op.direct && !op.destination &&
             (m==ZYDIS_MNEMONIC_CALL || m==ZYDIS_MNEMONIC_JMP) &&
             (ins.meta.branch_type==ZYDIS_BRANCH_TYPE_NEAR ||
              (m==ZYDIS_MNEMONIC_JMP && ins.meta.branch_type==ZYDIS_BRANCH_TYPE_SHORT))) {

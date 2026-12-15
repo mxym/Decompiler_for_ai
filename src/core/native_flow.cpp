@@ -364,6 +364,8 @@ Code discover(const Image &image, FlowRange r, std::span<const std::uint8_t> byt
     if (!code.switches.empty()) {
         for (const auto dest : code.labels) note_switch_entry(code.switches,dest);
         for (const auto dest : code.call_entries) note_switch_entry(code.switches,dest,true);
+        for (const auto &[ip,table] : code.switches)
+            for (auto target:table.other_local) note_switch_entry(code.switches,target);
         switch_coverage(image,code.switches,code.partial,code.ops.front().ip,code.ops.back().ip);
     }
     // A fall-through at the inferred boundary must not stop discovery of
@@ -932,7 +934,7 @@ std::size_t listing_bytes(const Code &code) {
         size+=sizeof(JumpEdges::value_type)+4*sizeof(void *)+targets.capacity()*sizeof(std::uint32_t);
     for (const auto &[ip,table]:code.switches)
         size+=sizeof(decltype(code.switches)::value_type)+4*sizeof(void *)+table.selector.capacity()+
-              (table.targets.capacity()+table.case_pages.capacity())*sizeof(std::uint32_t)+
+              (table.targets.capacity()+table.case_pages.capacity()+table.other_local.capacity())*sizeof(std::uint32_t)+
               table.aliases.capacity()*sizeof(SwitchTable::Destination);
     return size;
 }
