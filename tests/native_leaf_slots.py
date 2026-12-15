@@ -242,16 +242,35 @@ def check(exe, root):
     assert text(first).startswith("mov cl, ") and text(second).startswith("cmp cl, ")
     assert pe(low, names.replace("i8", "u8"), "", " c3") == "return (a->rank < b->key)"
     assert pe(low.replace("92", "9c"), names, "", " c3") == "return (i8(a->rank) < i8(b->key))"
-    for sig in ("", names.replace("i32", "u8"), names.replace("i8 rank", "i16 rank"),
-                names.replace("i8 key", "i32 key")):
-        assert "u8(b->key)" not in pe(low, sig, "", " c3")
+    # SETcc compares the same low bits for both result declarations.
+    exact = "return (u8(a->rank) < u8(b->key))"
+    assert pe(low, names.replace("i32", "u8"), "", " c3") == exact
+    assert pe(low.replace("3a", "40 3a"), names, "", " c3") == exact  # redundant REX
+    assert "b->key" not in pe(low, "", "", " c3")
+    # A mismatched field stays a raw read. The other field retains its
+    # own unsigned comparison width.
+    assert pe(low, names.replace("i8 rank", "i16 rank"), "", " c3") == (
+        "return (u8(mem8[a + 4]) < u8(b->key))")
+    assert pe(low, names.replace("i8 key", "i32 key"), "", " c3") == (
+        "return (u8(a->rank) < u8(mem8[b + 5]))")
     repeated = pe(low.replace("49 04", "4a 05"), names, "", " c3")
     assert repeated.count("b->key") == 2     # neither read may be dropped
-    for bad in (low.replace("3a 4a", "3a 6a"),   # CH, not CL
-                low.replace("3a", "3b"),         # full register consumed
-                low.replace("3a", "40 3a"),      # extra prefix
-                low.replace("0f", "31 c0 0f")):  # CMP flags overwritten
-        assert "u8(b->key)" not in pe(bad, names, "", " c3")
+    high = pe(low.replace("3a 4a", "3a 6a"), names, "", " c3")
+    assert ">> 8" in high and "u8(a->rank)" in high and " < u8(b->key)" in high, high
+    wide = pe(low.replace("3a", "3b"), names, "", " c3")
+    assert "0xffffffffffffff00" in wide and "mem32[b + 5]" in wide and "b->key" not in wide, wide
+    assert "u8(b->key)" not in pe(low.replace("0f", "31 c0 0f"), names, "", " c3")  # flags overwritten
+
+    # R8W on Win64. A copy through CX would change the second address.
+    word = names.replace("i8", "i16")
+    source = "66 44 8b 42 05 31 c0 66 44 3b 41 04 0f 96 c0"
+    assert pe(source, word, "", " c3") == "return (u16(b->key) <= u16(a->rank))"
+    assert pe(source.replace("3b", "39").replace("96", "97"), word, "", " c3") == (
+        "v1 = b->key\nreturn (u16(a->rank) > u16(v1))")
+    assert pe(source.replace("96", "9c"), word, "", " c3") == "return (i16(b->key) < i16(a->rank))"
+    overlaps = "66 8b 4a 05 31 c0 66 3b 49 04 0f 92 c0"
+    mixed = pe(overlaps, word, "", " c3")
+    assert "a->rank" not in mixed and "mem16[" in mixed and mixed.count("b->key") == 1, mixed
 
     # Both magnitudes need independent widths. MOVZX into RAX can
     # leave a wide expression on AL. u8(-1) < u64(-127) would be true,
@@ -267,9 +286,10 @@ def check(exe, root):
     assert pe(flipped, pair, "", " c3") == "v1 = w->letter\nreturn (u32(u->label) < u8(v1))"
     copied = "0f b6 01 48 89 c1 31 c0 38 0a 0f 92 c0"
     assert pe(copied, pair, "", " c3") == "v1 = w->letter\nreturn (u8(u->letter) < u8(v1))"
-    # Do not retype one side in isolation or change a selection/arithmetic tail.
+    # Extract AL only after the full raw word read. Keep arithmetic
+    # and selection tails outside comparison-result recovery.
     unknown = "0f b7 01 38 02 0f 92 c0 0f b6 c0"
-    assert "u8(u->letter)" not in pe(unknown, pair, "", " c3")
+    assert pe(unknown, pair, "", " c3") == "v1 = mem16[w]\nreturn (u8(u->letter) < u8(v1))"
     post = "48 0f b6 01 38 02 0f 92 c0 0f b6 c0 83 c0 02"
     assert "u8(u->letter)" not in pe(post, pair, "", " c3")
     select = "8b 41 04 ba 18 00 00 00 39 d0 0f 47 c2"
@@ -667,8 +687,18 @@ def check_reverse_byte_order(exe, root):
         (0x1020, "f->limit +0x1 read8"), (0x1025, "m->code +0x5 read8")]
     assert origin["lines"][0]["rva"] == 0x1020 and text(origin).startswith("mov cl, [rsi")
 
-    fields, asm = show("0f b6 47 05 38 46 01 0f 92 c0 0f b6 c0 c3", [
-        "fields 1020", "function-asm 1020 16"])
+    for reg, cmp in (("4e", "4f"), ("56", "57")):
+        for cc, op in (("92", "<"), ("93", ">="), ("96", "<="), ("97", ">")):
+            body = f"8a {reg} 01 31 c0 3a {cmp} 05 0f {cc} c0 c3"
+            direct, full = show(body, ["explain 1020", "decompile 1020"])
+            expected = f"return (u8(f->limit) {op} u8(m->code))"
+            assert text(direct) == expected and expected+";" in text(full), (body, direct, full)
+            swapped = show(body.replace("3a", "38"), ["explain 1020"])[0]
+            assert text(swapped) == f"v1 = f->limit\nreturn (u8(m->code) {op} u8(v1))", swapped
+
+    leaf, fields, asm = show("0f b6 47 05 38 46 01 0f 92 c0 0f b6 c0 c3", [
+        "explain 1020", "fields 1020", "function-asm 1020 16"])
+    assert text(leaf) == "v1 = m->code\nreturn (u8(f->limit) < u8(v1))"
     assert [(r["rva"],r["text"]) for r in fields["lines"]] == [
         (0x1020, "m->code +0x5 read8"), (0x1024, "f->limit +0x1 read8")]
     assert [r["rva"] for r in asm["lines"]] == [0x1020, 0x1024, 0x1027, 0x102a, 0x102d]

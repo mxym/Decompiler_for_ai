@@ -500,10 +500,15 @@ void write_reg(Value &old, Value value, unsigned bits) {
             // the low byte/word is used it can use its own expression directly.
             const auto keep = width_mask(old.width) & ~width_mask(bits);
             const auto maximum = (old.maximum & keep) | value.maximum;
-            auto text = "(" + old.text + " & 0x" + hex_rva(keep) + " | " + value.text + ")";
+            const auto low=value.input_bits ? cast(value.input_bits,low_term(value,value.input_bits,0)) : value.text;
+            auto text = "(" + old.text + " & 0x" + hex_rva(keep) + " | " + low + ")";
             const auto precedence = bits <= value.low_width ? value.precedence : Atom;
+            // A partial copy owns only its low slice. Retain the input
+            // width as pending until a later read actually selects it.
+            const unsigned source=value.input_bits ? value.input_bits : value.pending_bits;
             value = {std::move(text), old.width, low_term(value, bits, 0), bits,
                      precedence, maximum, false, old.available};
+            if (source) value.mark_input(std::min(bits,source));
         }
     }
     old = std::move(value);
@@ -2371,64 +2376,6 @@ bool word_equality_result(const FunctionCode &code,const State &s,const Function
            v.mem.index==ZYDIS_REGISTER_NONE && v.mem.disp.value>=0;
 }
 
-// MOV low,[a]; XOR EAX,EAX; CMP low,[b] (or reversed); SETcc AL; RET.
-// write_reg preserves unknown upper bits on a partial write. Recover the
-// input width here only for that exact low-byte use, not for its parent
-// register. returns_order already proved a contiguous whole leaf, the
-// next unsigned SETcc AL, and no other entries in this decoded CFG.
-bool low_byte_order(const FunctionCode &code,const State &s,const FunctionOp &cmp) {
-    if (s.narrow_result!=32 || !s.image || !s.input_names || s.reads.size()!=2 ||
-        !code.field_casts.empty() || s.input_names->mixed_read_names() ||
-        !s.input_names->parameter(s.entry,2).name.empty()) return false;
-    const auto frame=leaf_frame(code,s.entry);
-    if (frame.count!=5 || frame.restore!=s.restore) return false;
-    const auto it=code.ops.find(frame.body);
-    const auto &load=it->second, &zero=std::next(it)->second;
-    if (&std::next(it,2)->second!=&cmp || load.ins.raw.prefix_count || zero.ins.raw.prefix_count ||
-        cmp.ins.raw.prefix_count || std::next(it,3)->second.ins.raw.prefix_count ||
-        load.ins.mnemonic!=ZYDIS_MNEMONIC_MOV || load.ops[0].type!=ZYDIS_OPERAND_TYPE_REGISTER ||
-        zero.ins.mnemonic!=ZYDIS_MNEMONIC_XOR || zero.ops[0].reg.value!=ZYDIS_REGISTER_EAX ||
-        zero.ops[1].reg.value!=ZYDIS_REGISTER_EAX)
-        return false;
-    const auto r=load.ops[0].reg.value;
-    const auto i=cmp.ops[0].type==ZYDIS_OPERAND_TYPE_REGISTER ? 0u : 1u;
-    if ((r!=ZYDIS_REGISTER_CL && r!=ZYDIS_REGISTER_DL) ||
-        cmp.ops[i].type!=ZYDIS_OPERAND_TYPE_REGISTER || cmp.ops[i].reg.value!=r) return false;
-    // Two direct reads in their actual order. Pointer values may alias,
-    // but the first write cannot change the second address register.
-    const auto member=[&](const FunctionOp &op,unsigned index,unsigned argument) {
-        if (!op.names || op.names->floating_bits) return false;
-        const auto arg=s.input_names->parameter(s.entry,argument);
-        const std::string_view field=op.names->field;
-        const auto &v=op.ops[index];
-        const auto base=s.sysv ? (argument ? ZYDIS_REGISTER_RSI : ZYDIS_REGISTER_RDI)
-                               : (argument ? ZYDIS_REGISTER_RDX : ZYDIS_REGISTER_RCX);
-        return arg.bits==64 && !arg.reference && !arg.name.empty() && arg.name!="u8" &&
-               field.starts_with(arg.name) && field.substr(arg.name.size()).starts_with("->") &&
-               field.find_first_of("[]().")==field.npos && v.type==ZYDIS_OPERAND_TYPE_MEMORY &&
-               v.actions==ZYDIS_OPERAND_ACTION_READ && v.size==8 && v.mem.type==ZYDIS_MEMOP_TYPE_MEM &&
-               v.mem.base==base && v.mem.index==ZYDIS_REGISTER_NONE && v.mem.disp.value>=0 &&
-               v.mem.segment==ZYDIS_REGISTER_DS;
-    };
-    if (!s.sysv && r==ZYDIS_REGISTER_DL) return false;
-    const auto owner=s.image->function_home(s.entry);
-    if (!owner || owner->first!=s.entry || owner->second!=*code.bound) return false;
-    if (member(load,1,0) && member(cmp,1-i,1)) return true;
-
-    // The reverse source order is verified only for this frameless SysV
-    // form. CL cannot modify either argument register. On Win64 it can
-    // modify RCX before the second read, so keep the old forward rule.
-    if (!s.sysv || r!=ZYDIS_REGISTER_CL || i!=0 || frame.body!=s.entry || frame.restore ||
-        code.ops.size()!=5 || code.resume_rva || !code.transfers.empty()) return false;
-    const auto &set=std::next(it,3)->second, &ret=std::next(it,4)->second;
-    return load.ins.opcode_map==ZYDIS_OPCODE_MAP_DEFAULT && load.ins.opcode==0x8a &&
-           zero.ins.opcode_map==ZYDIS_OPCODE_MAP_DEFAULT && zero.ins.opcode==0x31 &&
-           cmp.ins.opcode_map==ZYDIS_OPCODE_MAP_DEFAULT && cmp.ins.opcode==0x3a &&
-           set.ins.mnemonic==ZYDIS_MNEMONIC_SETB &&
-           ret.ins.meta.branch_type==ZYDIS_BRANCH_TYPE_NEAR &&
-           member(load,1,1) && member(cmp,1,0);
-}
-
 std::optional<std::string> evaluate(const FunctionCode &code, std::uint32_t ip, State s, unsigned &fuel,
                                     unsigned depth,std::vector<NativeLine> *fields=nullptr,BranchResult *proof=nullptr) {
     if (depth > 6)
@@ -2569,21 +2516,16 @@ std::optional<std::string> evaluate(const FunctionCode &code, std::uint32_t ip, 
             auto b=read_value(s,op,1,op.ops[0].size,ip);
             if (!a || !b)
                 return {};
-            if (s.return_order && m==ZYDIS_MNEMONIC_CMP && a->width==8 && b->width==8 &&
-                (!a->input_bits || !b->input_bits) && low_byte_order(code,s,op)) {
-                a->mark_input(8);
-                b->mark_input(8);
-            }
-            // Both operands must be proven together. A cast on only one
-            // side can flip C promotions. MOVZX EAX,byte; CMP EAX,... and
-            // MOVZX RAX,byte; CMP AL,... both observe the unsigned byte.
+            // Unsigned SETcc compares the two physical bit patterns.
+            // A copied input can be narrower after a zero extension. A
+            // raw read or extracted high byte still uses the CMP width.
             if (s.return_order && m==ZYDIS_MNEMONIC_CMP && !s.reads.empty() && a->width==b->width &&
-                (a->input_bits || a->literal) && (b->input_bits || b->literal)) {
-                for (auto *v:{&*a,&*b})
-                    if (v->input_bits) {
-                        const auto bits=std::min<unsigned>(v->input_bits,v->width);
-                        v->text=cast(bits,low_term(*v,bits,0));
-                    }
+                (a->input_bits || b->input_bits) && !a->pending_bits && !b->pending_bits) {
+                for (auto *v:{&*a,&*b}) {
+                    if (v->literal) continue;
+                    const auto bits=v->input_bits ? std::min<unsigned>(v->input_bits,v->width) : v->width;
+                    v->text=cast(bits,low_term(*v,bits,0));
+                }
             }
             s.cmp = Comparison{*a, *b, m == ZYDIS_MNEMONIC_TEST};
             if (m==ZYDIS_MNEMONIC_CMP) s.cmp->id=++s.comparisons;
