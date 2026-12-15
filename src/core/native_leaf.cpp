@@ -2302,6 +2302,51 @@ bool word_equality_result(const FunctionCode &code,const State &s,const Function
            v.mem.index==ZYDIS_REGISTER_NONE && v.mem.disp.value>=0;
 }
 
+// MOV low,[a]; XOR EAX,EAX; CMP low,[b] (or reversed); SETcc AL; RET.
+// write_reg preserves unknown upper bits on a partial write. Recover the
+// input width here only for that exact low-byte use, not for its parent
+// register. returns_order already proved a contiguous whole leaf, the
+// next unsigned SETcc AL, and no other entries in this decoded CFG.
+bool low_byte_order(const FunctionCode &code,const State &s,const FunctionOp &cmp) {
+    if (s.narrow_result!=32 || !s.image || !s.input_names || s.reads.size()!=2 ||
+        !code.field_casts.empty() || s.input_names->mixed_read_names() ||
+        !s.input_names->parameter(s.entry,2).name.empty()) return false;
+    const auto frame=leaf_frame(code,s.entry);
+    if (frame.count!=5 || frame.restore!=s.restore) return false;
+    const auto it=code.ops.find(frame.body);
+    const auto &load=it->second, &zero=std::next(it)->second;
+    if (&std::next(it,2)->second!=&cmp || load.ins.raw.prefix_count || zero.ins.raw.prefix_count ||
+        cmp.ins.raw.prefix_count || std::next(it,3)->second.ins.raw.prefix_count ||
+        load.ins.mnemonic!=ZYDIS_MNEMONIC_MOV || load.ops[0].type!=ZYDIS_OPERAND_TYPE_REGISTER ||
+        zero.ins.mnemonic!=ZYDIS_MNEMONIC_XOR || zero.ops[0].reg.value!=ZYDIS_REGISTER_EAX ||
+        zero.ops[1].reg.value!=ZYDIS_REGISTER_EAX)
+        return false;
+    const auto r=load.ops[0].reg.value;
+    const auto i=cmp.ops[0].type==ZYDIS_OPERAND_TYPE_REGISTER ? 0u : 1u;
+    if ((r!=ZYDIS_REGISTER_CL && r!=ZYDIS_REGISTER_DL) ||
+        cmp.ops[i].type!=ZYDIS_OPERAND_TYPE_REGISTER || cmp.ops[i].reg.value!=r) return false;
+    // Two direct reads in their actual order. Pointer values may alias,
+    // but the first write cannot change the second address register.
+    const auto member=[&](const FunctionOp &op,unsigned index,unsigned argument) {
+        if (!op.names || op.names->floating_bits) return false;
+        const auto arg=s.input_names->parameter(s.entry,argument);
+        const std::string_view field=op.names->field;
+        const auto &v=op.ops[index];
+        const auto base=s.sysv ? (argument ? ZYDIS_REGISTER_RSI : ZYDIS_REGISTER_RDI)
+                               : (argument ? ZYDIS_REGISTER_RDX : ZYDIS_REGISTER_RCX);
+        return arg.bits==64 && !arg.reference && !arg.name.empty() && arg.name!="u8" &&
+               field.starts_with(arg.name) && field.substr(arg.name.size()).starts_with("->") &&
+               field.find_first_of("[]().")==field.npos && v.type==ZYDIS_OPERAND_TYPE_MEMORY &&
+               v.actions==ZYDIS_OPERAND_ACTION_READ && v.size==8 && v.mem.type==ZYDIS_MEMOP_TYPE_MEM &&
+               v.mem.base==base && v.mem.index==ZYDIS_REGISTER_NONE && v.mem.disp.value>=0 &&
+               v.mem.segment==ZYDIS_REGISTER_DS;
+    };
+    if (!s.sysv && r==ZYDIS_REGISTER_DL) return false;
+    const auto owner=s.image->function_home(s.entry);
+    return owner && owner->first==s.entry && owner->second==*code.bound &&
+           member(load,1,0) && member(cmp,1-i,1);
+}
+
 std::optional<std::string> evaluate(const FunctionCode &code, std::uint32_t ip, State s, unsigned &fuel,
                                     unsigned depth,std::vector<NativeLine> *fields=nullptr,BranchResult *proof=nullptr) {
     if (depth > 6)
@@ -2442,6 +2487,11 @@ std::optional<std::string> evaluate(const FunctionCode &code, std::uint32_t ip, 
             auto b=read_value(s,op,1,op.ops[0].size,ip);
             if (!a || !b)
                 return {};
+            if (s.return_order && m==ZYDIS_MNEMONIC_CMP && a->width==8 && b->width==8 &&
+                (!a->input_bits || !b->input_bits) && low_byte_order(code,s,op)) {
+                a->mark_input(8);
+                b->mark_input(8);
+            }
             // Both operands must be proven together. A cast on only one
             // side can flip C promotions. MOVZX EAX,byte; CMP EAX,... and
             // MOVZX RAX,byte; CMP AL,... both observe the unsigned byte.
@@ -3025,6 +3075,66 @@ static bool scaled_word_result(const FunctionCode &code,const LeafFrame &frame,c
            v.mem.index==ZYDIS_REGISTER_NONE && v.mem.disp.value>=0;
 }
 
+// A one-byte comparison (e.g. memcmp(..., 1)) can compile to two
+// zero-extended reads followed by a dword difference. Preserve both
+// extensions: ff - 01 gives 254, not 0xfffffffe from signed bytes.
+// Keep the two read markers distinct; the pointers need not be disjoint.
+static bool byte_difference(const FunctionCode &code,const LeafFrame &frame,const State &s) {
+    if (s.narrow_result!=32 || frame.count!=4 || frame.early_restore || !code.bound || !s.image ||
+        code.inferred || code.fragment || code.windowed || code.overlap || code.has_targets ||
+        code.back_edge || !code.jumps.empty() || !code.switches.empty() || !code.field_casts.empty() ||
+        code.ops.size()!=(frame.restore ? 7u : 4u) || s.input_names->mixed_read_names() ||
+        !s.input_names->parameter(s.entry,2).name.empty()) return false;
+    std::array<const FunctionOp*,4> body{};
+    unsigned n=0;
+    std::uint64_t next=s.entry;
+    for (const auto &[ip,op]:code.ops) {
+        const auto &ins=op.ins;
+        if (ip!=next || op.incoming || op.non_branch_entry || op.no_return || ins.address_width!=64 ||
+            ins.encoding!=ZYDIS_INSTRUCTION_ENCODING_LEGACY) return false;
+        next+=ins.length;
+        if (ip<frame.body || &op==frame.restore) continue;
+        if (n>=body.size() || ins.raw.prefix_count) return false;
+        body[n++]=&op;
+    }
+    if (next!=*code.bound || n!=body.size() || body[3]->ins.mnemonic!=ZYDIS_MNEMONIC_RET ||
+        body[3]->ins.length!=1 || body[3]->ins.meta.branch_type!=ZYDIS_BRANCH_TYPE_NEAR) return false;
+    const auto &sub=*body[2];
+    if (sub.ins.mnemonic!=ZYDIS_MNEMONIC_SUB || sub.ins.operand_count_visible!=2 ||
+        sub.ops[0].type!=ZYDIS_OPERAND_TYPE_REGISTER || sub.ops[0].reg.value!=ZYDIS_REGISTER_EAX ||
+        sub.ops[1].type!=ZYDIS_OPERAND_TYPE_REGISTER ||
+        (sub.ops[1].reg.value!=ZYDIS_REGISTER_ECX && sub.ops[1].reg.value!=ZYDIS_REGISTER_EDX)) return false;
+    // The first load writes only the accumulator. Thus both address
+    // registers still carry their entry values when used, even if the
+    // second load itself overwrites one of those registers.
+    // Map those reads to the ABI pointers in either order; neither
+    // the reads nor the noncommutative SUB are reordered.
+    const auto first=s.sysv ? ZYDIS_REGISTER_RDI : ZYDIS_REGISTER_RCX;
+    const auto second=s.sysv ? ZYDIS_REGISTER_RSI : ZYDIS_REGISTER_RDX;
+    if (body[0]->ins.operand_count_visible!=2 || body[0]->ops[1].type!=ZYDIS_OPERAND_TYPE_MEMORY)
+        return false;
+    const bool reversed=body[0]->ops[1].mem.base==second;
+    for (unsigned i=0;i<2;++i) {
+        const auto &load=*body[i];
+        if (load.ins.mnemonic!=ZYDIS_MNEMONIC_MOVZX || load.ins.operand_count_visible!=2 ||
+            load.ops[0].type!=ZYDIS_OPERAND_TYPE_REGISTER || load.ops[0].reg.value!=sub.ops[i].reg.value ||
+            !load.names || load.names->floating_bits) return false;
+        const auto index=reversed ? 1-i : i;
+        const auto arg=s.input_names->parameter(s.entry,index);
+        const std::string_view field=load.names->field;
+        const auto base=index ? second : first;
+        const auto &v=load.ops[1];
+        if (arg.bits!=64 || arg.reference || arg.name.empty() || arg.name=="u8" || arg.name=="u32" ||
+            !field.starts_with(arg.name) || !field.substr(arg.name.size()).starts_with("->") ||
+            field.find_first_of("[]().")!=field.npos || v.type!=ZYDIS_OPERAND_TYPE_MEMORY || v.size!=8 ||
+            v.actions!=ZYDIS_OPERAND_ACTION_READ || v.mem.type!=ZYDIS_MEMOP_TYPE_MEM ||
+            v.mem.segment!=ZYDIS_REGISTER_DS || v.mem.base!=base || v.mem.index!=ZYDIS_REGISTER_NONE ||
+            v.mem.disp.value<0) return false;
+    }
+    const auto owner=s.image->function_home(s.entry);
+    return owner && owner->first==s.entry && owner->second==*code.bound;
+}
+
 std::optional<std::string> leaf_return(const FunctionCode &code, std::uint32_t entry,bool sysv,
                                        std::vector<NativeLine> &fields,const Image *image,unsigned declared_width) {
     if (!code.partial.empty() || code.ops.size()>64 || independent_result(code)) return {};
@@ -3069,7 +3179,8 @@ std::optional<std::string> leaf_return(const FunctionCode &code, std::uint32_t e
         state.input_names=image->project.get();
     if (declared_width<64) state.narrow_result=declared_width;
     state.direct_zx=state.input_names && (direct_zero_extension(code,frame,entry,declared_width) ||
-                                          scaled_word_result(code,frame,state,declared_width));
+                                          scaled_word_result(code,frame,state,declared_width) ||
+                                          byte_difference(code,frame,state));
     return evaluate(code,frame.body,std::move(state),fuel,0,&fields);
 }
 

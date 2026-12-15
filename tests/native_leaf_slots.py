@@ -75,6 +75,56 @@ def check(exe, root):
         if src == 16:
             assert pe(load, decl_zx.replace("i32", "i8"), "", " c3") == "return u8(w->letter)"
 
+    # A one-byte lexical difference is not a difference of signed chars.
+    # FF vs 01 gives EAX=254; masked after sign-extension it gives FFFFFFFE.
+    pair = "1010 i32 rank(A* lhs, B* rhs)\nA+4 i8 lead\nB+5 i8 key\n"
+    delta = "0f b6 41 04 0f b6 4a 05 29 c8"
+    fixed = "return u32(u8(lhs->lead) - u8(rhs->key))"
+    assert pe(delta, pair, "", " c3") == fixed
+    full, reads, left, _, right = run(exe, path, ["decompile 1010", "fields 1010", "asm @1 1",
+                                                  "fields 1010", "asm @2 1"], pair)
+    assert fixed+";" in text(full)
+    assert [r["rva"] for r in reads["lines"]] == [0x1010, 0x1014]
+    assert text(reads).splitlines() == ["lhs->lead +0x4 read8", "rhs->key +0x5 read8"]
+    assert text(left).startswith("movzx eax, ") and text(right).startswith("movzx ecx, ")
+    # The second read can consume RDX and define EDX in the same instruction.
+    assert pe(delta.replace("4a", "52").replace("c8", "d0"), pair, "55 48 89 e5 ", " 5d c3") == fixed
+    assert pe(delta, pair.replace("i8", "u8"), "", " c3") == "return u32(lhs->lead - rhs->key)"
+    assert pe(delta, pair.replace("i8 key", "u8 key"), "", " c3") == "return u32(u8(lhs->lead) - rhs->key)"
+    # Reverse the two arguments, not the machine subtraction. RDX
+    # supplies the minuend; RCX is read before ECX overwrites it.
+    reverse_delta = "0f b6 42 05 0f b6 49 04 29 c8"
+    reverse_form = "return u32(u8(rhs->key) - u8(lhs->lead))"
+    assert pe(reverse_delta, pair, "", " c3") == reverse_form
+    full, reads, left, _, right = run(exe, path, ["decompile 1010", "fields 1010", "asm @1 1",
+                                                  "fields 1010", "asm @2 1"], pair)
+    assert reverse_form+";" in text(full)
+    assert text(reads).splitlines() == ["rhs->key +0x5 read8", "lhs->lead +0x4 read8"]
+    assert [r["rva"] for r in reads["lines"]] == [0x1010, 0x1014]
+    assert text(left).startswith("movzx eax, ") and text(right).startswith("movzx ecx, ")
+    assert pe(reverse_delta, pair.replace("i8 lead", "u8 lead"), "", " c3") == (
+        "return u32(u8(rhs->key) - lhs->lead)")
+    for bad in (reverse_delta.replace("49 04", "4a 05"),   # two reads from RDX
+                reverse_delta.replace("42 05", "43 05"),   # not an entry pointer
+                reverse_delta.replace("29 c8", "29 d0")):  # other subtrahend
+        assert reverse_form not in pe(bad, pair, "", " c3")
+    for sig in (pair.replace("i8 lead", "i16 lead"), pair.replace("i8 key", "i32 key")):
+        assert "u8(lhs->lead)" not in pe(reverse_delta, sig, "", " c3")
+        assert "u8(rhs->key)" not in pe(reverse_delta, sig, "", " c3")
+    # Do not recast just one input on incomplete evidence.
+    for sig in ("", pair.replace("i8 key", "i16 key"), pair.replace("i8 lead", "i32 lead"),
+                pair.replace("i32", "u16"), pair.replace("i32", "u64"), pair.replace("lhs", "u8")):
+        out = pe(delta, sig, "", " c3")
+        assert "u8(lhs->lead)" not in out and "u8(rhs->key)" not in out
+    for other in (delta.replace("4a 05", "49 04"),    # two reads of the same member
+                  delta.replace("b6 4a", "be 4a"),    # MOVSX
+                  delta.replace("0f b6 4a", "8a 4a"), # only CL written
+                  delta.replace("29 c8", "28 c8"),    # only AL observed by SUB
+                  "48 89 ca "+delta):                 # second input redefined
+        assert "u8(lhs->lead)" not in pe(other, pair, "", " c3")
+    flags = pe(delta+" 0f 92 c0", pair, "", " c3")
+    assert "setb al" in flags and fixed not in flags
+
     # Both arms read the same byte. A NOP on one arm or a shared RET
     # must not manufacture a dependency on alt through a one-sided cast.
     letter = "1010 i32 unit(Word* w, i32 alt)\nWord+0 i8 letter\n"
@@ -175,6 +225,34 @@ def check(exe, root):
         assert pe(body, day+"Day+0 i64 hour\n", "", " c3") == f"return (mem{bits}[data] < 24)"
         assert pe(body.replace("92", "9c"), sig, "", " c3") == f"return (i{bits}(data->hour) < 24)"
         assert pe(body.replace("92", "94"), sig, "", " c3") == "return (data->hour == 24)"
+    # Preserve the width of a byte used through CL. Its upper register
+    # still carries pointer bits, but CMP only observes the byte.
+    names = "1010 i32 ahead(A* a, B* b)\nA+4 i8 rank\nB+5 i8 key\n"
+    low = "8a 49 04 31 c0 3a 4a 05 0f 92 c0"
+    for cc, op in (("92", "<"), ("93", ">="), ("96", "<="), ("97", ">")):
+        code = low.replace("92", cc)
+        assert pe(code, names, "", " c3") == f"return (u8(a->rank) {op} u8(b->key))"
+        assert pe(code.replace("3a", "38"), names, "", " c3") == (
+            f"v1 = a->rank\nreturn (u8(b->key) {op} u8(v1))")
+    assert pe(low, names, "55 48 89 e5 ", " 5d c3") == "return (u8(a->rank) < u8(b->key))"
+    full, reads, first, _, second = run(exe, path, [
+        "decompile 1010", "fields 1010", "asm @1 1", "fields 1010", "asm @2 1"], names)
+    assert "return (u8(a->rank) < u8(b->key));" in text(full)
+    assert [r["rva"] for r in reads["lines"]] == [0x1014, 0x1019]
+    assert text(first).startswith("mov cl, ") and text(second).startswith("cmp cl, ")
+    assert pe(low, names.replace("i8", "u8"), "", " c3") == "return (a->rank < b->key)"
+    assert pe(low.replace("92", "9c"), names, "", " c3") == "return (i8(a->rank) < i8(b->key))"
+    for sig in ("", names.replace("i32", "u8"), names.replace("i8 rank", "i16 rank"),
+                names.replace("i8 key", "i32 key")):
+        assert "u8(b->key)" not in pe(low, sig, "", " c3")
+    repeated = pe(low.replace("49 04", "4a 05"), names, "", " c3")
+    assert repeated.count("b->key") == 2     # neither read may be dropped
+    for bad in (low.replace("3a 4a", "3a 6a"),   # CH, not CL
+                low.replace("3a", "3b"),         # full register consumed
+                low.replace("3a", "40 3a"),      # extra prefix
+                low.replace("0f", "31 c0 0f")):  # CMP flags overwritten
+        assert "u8(b->key)" not in pe(bad, names, "", " c3")
+
     # Both magnitudes need independent widths. MOVZX into RAX can
     # leave a wide expression on AL. u8(-1) < u64(-127) would be true,
     # unlike the actual 255 < 129. Likewise 129 > 130 must be false
