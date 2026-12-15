@@ -1787,23 +1787,23 @@ ExceptionPaths lsda(const Image &im,const Image::RuntimePiece &fn,bool named,boo
                 const auto next=a.leb(true);
                 if (!detail.empty()) detail+=", ";
                 if (!filter) {
-                    detail+="cleanup";
-                    if (!roots_only) actions.back().cleanup=true;
-                }
-                else {
+                    if (!roots_only) {
+                        detail+="cleanup";
+                        actions.back().cleanup=true;
+                    }
+                } else {
                     require(filter>0 && type_width && std::uint64_t(filter)*type_width<=types_end-a.pos);
                     auto slot=data(im,types_end-static_cast<unsigned>(filter)*type_width);
                     require(slot.bytes.size()>=type_width);
-                    const auto span=slot.bytes.first(type_width);
                     typed_catch=true;
-                    if (!roots_only) actions.back().selectors.push_back(static_cast<unsigned>(filter));
-                    if (std::all_of(span.begin(),span.end(),[](auto b){return b==0;})) {
-                        detail+="catch (...)";
-                        if (!roots_only) actions.back().all=true;
-                    }
-                    else {
-                        detail+="catch type#"+std::to_string(filter);
-                        if (!roots_only) {
+                    if (!roots_only) {
+                        actions.back().selectors.push_back(static_cast<unsigned>(filter));
+                        const auto span=slot.bytes.first(type_width);
+                        if (std::all_of(span.begin(),span.end(),[](auto b){return b==0;})) {
+                            detail+="catch (...)";
+                            actions.back().all=true;
+                        } else {
+                            detail+="catch type#"+std::to_string(filter);
                             const auto type=gnu_type(im,slot,types);
                             if (!type.empty()) detail+=" ("+type+")";
                         }
@@ -1814,7 +1814,7 @@ ExceptionPaths lsda(const Image &im,const Image::RuntimePiece &fn,bool named,boo
                 require(to>=action_table && to<types_end);
                 addr=static_cast<std::uint32_t>(to);
             }
-        } else detail="cleanup";
+        } else if (!roots_only) detail="cleanup";
         if (!roots_only) detail+="; for "+at(lo)+".."+at(hi);
         out.paths.push_back({dest,"landing pad",std::move(detail),lo,hi});
     }
@@ -1879,18 +1879,23 @@ bool same_gnu_layout(const Image &im,const Image::RuntimePiece &fn) {
     }
     return false;
 }
-ExceptionPaths read_paths(const Image &im,const Image::RuntimePiece &fn,Language lang,bool known_gnu,bool roots_only) {
+enum class PathMode { Roots, Summary, Details };
+ExceptionPaths read_paths(const Image &im,const Image::RuntimePiece &fn,Language lang,bool known_gnu,PathMode mode) {
+    const bool roots_only=mode==PathMode::Roots;
+    // GNU auxiliary decoding adds descriptions. MSVC catch analysis can
+    // discover actual continuations, so retain it even for body queries.
+    const bool brief=mode!=PathMode::Details;
     try {
         require(lang!=Language::Other);
         auto header=data(im,fn.handler_data);
         if (lang==Language::Seh || lang==Language::GsSeh) return seh(im,fn,header,lang);
-        if (lang==Language::Gnu) return lsda(im,fn,true,false,roots_only);
+        if (lang==Language::Gnu) return lsda(im,fn,true,false,brief);
         if (lang==Language::Unknown && header.bytes.size()>=4 && header.bytes.front()==0xff) {
             // The full scan already defers cleanups until a typed record
             // verifies this personality. No need for a local .pdata search.
             if (roots_only) return lsda(im,fn,false,known_gnu,true);
             try {
-                return lsda(im,fn,false,known_gnu || (header.bytes[1]==0xff && same_gnu_layout(im,fn)));
+                return lsda(im,fn,false,known_gnu || (header.bytes[1]==0xff && same_gnu_layout(im,fn)),brief);
             }
             catch (const InvalidMetadata &) {} // A private FH4 data RVA can also end in 0xff.
         }
@@ -1908,12 +1913,7 @@ ExceptionPaths read_paths(const Image &im,const Image::RuntimePiece &fn,Language
 }
 } // namespace
 
-ExceptionPaths exception_paths(const Image &im,const Image::RuntimePiece &fn,bool known_gnu) {
-    if (!fn.handler || !fn.handler_data || im.at(fn.handler,true).empty()) return {"no language handler in PE unwind metadata"};
-    return read_paths(im,fn,owner_language(im,fn,personality(im,fn.handler)),known_gnu,false);
-}
-ExceptionPaths ExceptionRootScan::get(const Image::RuntimePiece &fn,bool known_gnu) {
-    if (!fn.handler || !fn.handler_data) return {};
+ExceptionRootScan::Language ExceptionRootScan::identify(const Image::RuntimePiece &fn) {
     const auto it=std::find_if(handlers.begin(),handlers.end(),[&](auto p){return p.first==fn.handler;});
     Personality identity;
     if (it!=handlers.end()) identity=it->second;
@@ -1922,7 +1922,16 @@ ExceptionPaths ExceptionRootScan::get(const Image::RuntimePiece &fn,bool known_g
         handlers[next]={fn.handler,identity};
         next=(next+1)%handlers.size();
     }
-    const auto lang=owner_language(image,fn,identity);
+    return owner_language(image,fn,identity);
+}
+ExceptionPaths ExceptionRootScan::describe(const Image::RuntimePiece &fn,bool details) {
+    if (!fn.handler || !fn.handler_data || image.at(fn.handler,true).empty())
+        return {"no language handler in PE unwind metadata"};
+    return read_paths(image,fn,identify(fn),false,details ? PathMode::Details : PathMode::Summary);
+}
+ExceptionPaths ExceptionRootScan::get(const Image::RuntimePiece &fn,bool known_gnu) {
+    if (!fn.handler || !fn.handler_data) return {};
+    const auto lang=identify(fn);
     if (lang==Language::Other) return {};
     if (lang==Language::Unknown) {
         // Private FH and SEH layouts are descriptive only. A stripped GNU
@@ -1930,7 +1939,7 @@ ExceptionPaths ExceptionRootScan::get(const Image::RuntimePiece &fn,bool known_g
         const auto header=image.at(fn.handler_data);
         if (header.size()<4 || header[0]!=0xff || (!known_gnu && header[1]==0xff)) return {};
     }
-    return read_paths(image,fn,lang,known_gnu,true);
+    return read_paths(image,fn,lang,known_gnu,PathMode::Roots);
 }
 NativeAnswer ExceptionPaths::page(unsigned limit,unsigned skip) const {
     NativeAnswer answer;

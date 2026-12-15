@@ -239,6 +239,24 @@ def gnu_dispatch():
     return data
 
 
+def protected_switch():
+    data = invoice(((0x1010, 0x1017, 1, 0x1028), (0x1020, 0x1027, 1, 0x1030)))
+    data[0x200:0x210] = bytes.fromhex("48 83 f9 02 77 33 48 8d 15 73 10 00 00 ff 24 ca")
+    struct.pack_into("<3Q", data, 0x480, 0x140001010, 0x140001018, 0x140001020)
+    for i, off in enumerate(range(0x210, 0x238, 8)):
+        data[off:off+8] = bytes((0xb8, i+1, 0, 0, 0, 0xc3, 0xcc, 0xcc))
+    data[0x239:0x23c] = bytes.fromhex("31 c0 c3")
+    return data
+
+
+def shared_pads(count):
+    data = gnu_invoice()
+    regions = bytes.fromhex("0d 05 18 00 12 04 18 00 18 06 20 00 20 06 32 00")[:4*count]
+    data[0x44c:0x450] = bytes((0xff, 0xff, 1, len(regions)))
+    data[0x450:0x450+len(regions)] = regions
+    return data
+
+
 def check(exe, root):
     path = root/"invoice.dll"
 
@@ -248,6 +266,57 @@ def check(exe, root):
 
     def targets(answer):
         return [item["rva"] for item in answer["lines"]]
+
+    # The query address can be the dispatch instruction, while the body
+    # starts in a different protected interval (or outside every interval).
+    data = protected_switch()
+    for mode in ("explain", "decompile"):
+        for i, (pc, pad) in enumerate(((0x1010, 0x1028), (0x1018, 0), (0x1020, 0x1030))):
+            case, direct, rows = query(data, f"{mode} 100d[{i}]", f"{mode} 1000 12 0 {pc:x}", f"handlers {pc:x}")
+            assert case == direct and targets(case)[0] == pc, (case, direct)
+            assert targets(rows) == ([pad] if pad else [])
+            for dest in (0x1028, 0x1030):
+                assert (f"except +0x{dest:x}" in case["scope"]) == (pad == dest), case
+            assert ("outside listed EH ranges" in case["scope"]) == (not pad), case
+    for pc in (0x1005, 0x103b):
+        plain, asm, batch, rows = query(invoice(), f"explain {pc:x}", f"function-asm {pc:x}",
+                                         f"function-asm entry,{pc:x}", f"handlers {pc:x}")
+        assert not rows["lines"]
+        for answer in (plain, asm, batch["functions"][1]["answer"]):
+            assert f"+0x{pc:x} outside listed EH ranges" in answer["scope"], answer
+            assert "except +" not in answer["scope"]
+        assert "filter +0x1080" in batch["functions"][0]["answer"]["scope"], batch
+
+    # A summary projected from the metadata cannot substitute for a
+    # requested handler analysis. Switching views in either order must
+    # keep every interval, including aliases of the same landing pad.
+    for count, label in [
+        (1, "landing pad +0x1018 for [+0x100d,+0x1012)"),
+        (2, "2 ranges, landing pad +0x1018"),
+        (3, "3 ranges, landing pads +0x1018, +0x1020"),
+        (4, "4 ranges, landing pads +0x1018, +0x1020, ..."),
+    ]:
+        data = shared_pads(count)
+        first, rows, again, detail = query(data, "explain entry", "handlers entry", "explain entry", "handlers 100d")
+        early, second = query(data, "handlers entry", "explain entry")
+        assert first == again == second and first["scope"].endswith(label), (first, again, second)
+        assert rows == early and targets(rows) == [0x1018, 0x1018, 0x1020, 0x1032][:count], rows
+        assert detail["lines"] == rows["lines"][:1] and "cleanup" in text(detail), detail
+    for count in (0, 1):
+        data = shared_pads(count)
+        data[0x452] = 0
+        start, rows, later = query(data, "explain entry", "handlers entry", "calls entry")
+        assert not rows["lines"] and rows["scope"] == "GCC LSDA"
+        assert all("LSDA lists no landing pads" in r["scope"] for r in (start, later))
+    data[0x453] = 1  # A nonzero action needs a landing pad.
+    start, rows = query(data, "explain entry", "handlers entry")
+    assert "not traversed" in start["scope"] and "records unresolved" in rows["scope"]
+
+    data = gnu_invoice()
+    before, pad, detail, after, same = query(data, "explain entry", "explain 1018", "handlers entry",
+                                            "explain entry", "explain 1018")
+    assert before == after and pad == same and "exception entry landing pad" in pad["scope"]
+    assert "catch type#1 (int)" in text(detail) and "rethrow at +0x1018" in text(detail), detail
 
     rows, first, second, raw, fragment, refs, outer, done = query(invoice(flags=1),
         "handlers entry", "handlers 100d 2", "next", "asm @1 1", "explain 1018", "xref 10b0",

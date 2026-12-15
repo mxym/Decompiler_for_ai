@@ -23,7 +23,6 @@ struct ExceptionPaths {
     bool msvc_roots = false;
     NativeAnswer page(unsigned limit,unsigned skip) const;
 };
-ExceptionPaths exception_paths(const Image &image,const Image::RuntimePiece &piece,bool known_gnu=false);
 // One pass over one image's .pdata. Only cache personality identities:
 // protected ranges, filters, and targets must validate for each owner.
 struct ExceptionRootScan {
@@ -35,17 +34,31 @@ struct ExceptionRootScan {
     };
     explicit ExceptionRootScan(const Image &im) : image(im) {}
     ExceptionPaths get(const Image::RuntimePiece &piece,bool known_gnu);
+    ExceptionPaths describe(const Image::RuntimePiece &piece,bool details);
 private:
+    Language identify(const Image::RuntimePiece &piece);
     const Image &image;
     std::array<std::pair<std::uint32_t,Personality>,8> handlers{};
     std::size_t next=0;
 };
 struct ExceptionCache {
-    std::optional<std::uint32_t> entry;
-    ExceptionPaths paths;
-    const ExceptionPaths &get(const Image &image,const Image::RuntimePiece &piece) {
-        if (entry!=piece.entry) { paths=exception_paths(image,piece); entry=piece.entry; }
+    explicit ExceptionCache(const Image &image) : scan(image) {}
+    // Body views consume only roots and protected intervals on MinGW.
+    // A later handlers request upgrades the same entry to the full view.
+    const ExceptionPaths &get(const Image::RuntimePiece &piece,bool details=false) {
+        if (entry!=piece.entry || data!=piece.handler_data || (details && deferred)) {
+            paths=scan.describe(piece,details);
+            entry=piece.entry;
+            data=piece.handler_data;
+            deferred=!details && paths.gnu_roots;
+        }
         return paths;
     }
+private:
+    ExceptionRootScan scan;
+    std::optional<std::uint32_t> entry;
+    std::uint32_t data=0;
+    bool deferred=false;
+    ExceptionPaths paths;
 };
 } // namespace dfa::native
