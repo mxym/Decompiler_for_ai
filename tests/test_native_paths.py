@@ -4,7 +4,6 @@ Each block has a unique store and at most one test. The two outcomes of
 each test are checked independently. This catches misplaced else arms and
 wrong loop updates without running the sample or comparing to a text snapshot.
 """
-from pathlib import Path
 import ast
 import json
 import random
@@ -13,6 +12,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+from pathlib import Path
 
 from test_native_query import program
 
@@ -141,17 +141,19 @@ def reconstruct(text, tags=None):
             emit("goto", line[5:])
         elif line in ("continue", "break"):
             kind, start, exits = next(x for x in reversed(scopes) if x[0] in ("while", "do"))
-            assert kind == "while"
             if line == "continue":
+                assert kind == "while"
                 emit("next", start)
             else:
                 exits.append(emit("skip"))
         elif line == "do {":
             scopes.append(("do", len(rows), []))
         elif line.startswith("} while ("):
-            kind, start, _ = scopes.pop()
+            kind, start, exits = scopes.pop()
             assert kind == "do"
             targets[emit("repeat", predicate(line[9:-1]))] = start
+            for end in exits:
+                targets[end] = len(rows)
         elif line.startswith("while ("):
             start = emit("pass") if line == "while (true) {" else emit("if", predicate(line[7:-3]))
             scopes.append(("while", start, []))
@@ -352,6 +354,13 @@ def check(exe, path):
     choice = len(graphs)
     graphs.append([(True, 2), 3, "next", "ret"])
     omit.append(set())
+    # An exit in the middle can skip the latch. A continue can also
+    # bypass it, so only the first variant admits a post-test.
+    post = len(graphs)
+    for middle in ("next", (True, 0)):
+        graphs.append(["next", (True, 4), middle, (False, 0),
+                       (True, 7), (True, 8), (False, 4), "next", "ret"])
+        omit.append(set())
     # Private tests can be reached in either address order. In the last
     # case the two inner tests must combine before the first can join them.
     first_chain = len(graphs)
@@ -407,6 +416,8 @@ def check(exe, path):
                 assert f"L{addresses[seed]+0x27:x}" not in text
             if seed == choice:
                 assert (" ? " in text) == (i % 2 == 0)
+            if seed in (post, post+1) and i % 2 == 0:
+                assert text.startswith("do {") == (seed == post), text
             if seed >= first_chain and i % 2 == 0 and indirect:
                 terms = {str(301+j) for j in omit[seed] | {0}}
                 assert any(terms <= set(re.findall(r"\b\d+\b", row)) for row in text.splitlines())
@@ -431,6 +442,66 @@ def check_alignment(exe, path):
     assert "goto" not in clean and "NOPs" not in clean and "continue" in clean, clean
     assert "7 NOPs" in full and "7 NOPs" in anchored, (full, anchored)
     assert raw.count("nop")==7 and "jz +0x1040" in raw, raw
+
+
+def check_grouped_call(exe, path):
+    # The transfer note belongs to CALL, several instructions after the
+    # display anchor. The second variant branches into the argument setup.
+    graph = [(True, 3), (True, 4), (False, 0), "next", "ret"]
+    for gate in (b"", bytes.fromhex("85 d2 74 06")):
+        args = gate + bytes.fromhex("41 b8 03000000 ba 2a000000 ff d0")
+        body = args + encode(graph, set())
+        target = (7+len(body)+15) & ~15
+        prefix = bytes.fromhex("48 8d 05") + struct.pack("<i", target-7)
+        image, (entry, callback) = program([prefix+body, bytes.fromhex("31 c0 c3")])
+        path.write_bytes(image)
+        page = 3 if gate else 1
+        commands = ["explain 1000 128", f"explain 1000 1 {page}", "asm @1 3",
+                    "calls 1000", "function-asm 1000 128", "decompile 1000 128"]
+        raw = subprocess.check_output([exe, path, "--session", "--gpu=off"],
+                                      input=("\n".join(commands)+"\n").encode(), timeout=30)
+        replies = list(map(json.loads, raw.splitlines()))
+        view, call, assembly, calls, listing, full = [
+            "\n".join(x["text"] for x in r["lines"]) for r in replies]
+        note = f" -> +0x{callback:x}"
+        assert all(text.count(note)==1 for text in (view, call, calls, listing, full)), replies
+        assert "goto " not in view and "continue" in view, view
+        assert reconstruct(view.split(call+"\n")[1])==expected(graph, set()), view
+        if gate:
+            assert "if (edx) r8d=3" in view and call=="call rax [edx=42]"+note, view
+        else:
+            assert call=="call rax [r8d=3,edx=42]"+note, view
+        anchor = entry+len(prefix)+(len(gate)+6 if gate else 0)
+        assert replies[1]["lines"][0]["rva"]==replies[2]["lines"][0]["rva"]==anchor
+        assert replies[1]["next_skip"]==page+1 and "call rax" in assembly
+        assert replies[3]["lines"][0]["rva"]==entry+len(prefix)+len(args)-2
+
+
+def check_deep_loops(exe, path):
+    def nest(count, base=0):
+        # Each test can skip its child loop. All latches also have
+        # distinct memory tests, including the outer explicit jumps.
+        return ([(False, base+2*count-i) for i in range(count)] + ["next"] +
+                [(True, base+i) for i in reversed(range(count))])
+
+    tree = nest(9)
+    side = tree.copy()
+    side[9] = (False, 17)  # leave several loops for the second outer latch
+    graphs = [tree+["ret"], side+["ret"], tree+nest(5, len(tree))+["ret"]]
+    image, addresses = program([encode(g, set(), True) for g in graphs])
+    path.write_bytes(image)
+    commands = [f"{mode} {ip:x} 256" for ip in addresses for mode in ("explain", "decompile")]
+    raw = subprocess.check_output([exe, path, "--session", "--gpu=off"],
+                                  input=("\n".join(commands)+"\n").encode(), timeout=30)
+    replies = list(map(json.loads, raw.splitlines()))
+    assert len(replies)==len(commands)
+    for i, reply in enumerate(replies):
+        text = "\n".join(x["text"] for x in reply["lines"])
+        assert not reply.get("limited") and reconstruct(text)==expected(graphs[i//2], set()), text
+        if not i%2:
+            # An independent shallower nest still fits in its entirety.
+            assert text.count("while (")>=(9 if i//2==2 else 4), text
+            assert max(len(l)-len(l.lstrip()) for l in text.splitlines())<=7, text
 
 
 def check_shared_calculation(exe, path):
@@ -472,4 +543,6 @@ if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as folder:
         check(Path(sys.argv[1]).resolve(), Path(folder)/"branches.dll")
         check_alignment(Path(sys.argv[1]).resolve(), Path(folder)/"aligned.dll")
+        check_grouped_call(Path(sys.argv[1]).resolve(), Path(folder)/"callback.dll")
+        check_deep_loops(Path(sys.argv[1]).resolve(), Path(folder)/"deep.dll")
         check_shared_calculation(Path(sys.argv[1]).resolve(), Path(folder)/"pairs.dll")

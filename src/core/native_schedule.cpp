@@ -3,6 +3,7 @@
 #include "native_dominance.hpp"
 #include <algorithm>
 #include <array>
+#include <iterator>
 #include <memory_resource>
 #include <unordered_map>
 
@@ -11,6 +12,7 @@ namespace {
 using Kind=BodyRowKind;
 using Form=RegionForm;
 constexpr unsigned none=~0u;
+constexpr unsigned layout_levels=8;
 
 // Reconstruct edges between whole display operations. A folded comparison,
 // call or return is indivisible. This preserves the input and flag semantics
@@ -892,7 +894,7 @@ struct Graph {
                 if (op==code.ops.end() || r.op!=&op->second || r.rva!=op->first || r.compact_exit() ||
                     r.saved_input || r.has_action() ||
                     (r.kind!=Kind::Stack && r.kind!=Kind::Vector && r.kind!=Kind::Statement)) return;
-                const auto width=r.kind==Kind::Stack ? r.count : r.compact_count;
+                const unsigned width=r.kind==Kind::Stack ? r.count : r.compact_count;
                 for (unsigned n=0;n<width;++n) {
                     if (op==code.ops.end()) return;
                     ++op;
@@ -921,6 +923,33 @@ struct Graph {
         on_ret=std::move(text)+" }";
     }
 
+    // Each nested natural loop needs at least one indentation level.
+    // In an oversized nest, keep the inner loops and leave room for
+    // their guards. Outer back edges remain explicit jumps to real RVAs.
+    // Use weight as scratch until measure() computes the lexical sizes.
+    void limit_nesting() {
+        for (auto it=order.rbegin();it!=order.rend();++it) {
+            auto &b=blocks[*it];
+            if (!b.header) continue;
+            ++b.weight;
+            if (b.loop!=none) {
+                auto &outer=blocks[b.loop];
+                outer.weight=std::max(outer.weight,b.weight);
+            }
+        }
+        // Parents precede their children. Only continue shortening a
+        // nest if its enclosing loop already exceeded the depth budget.
+        for (auto v:order) {
+            auto &b=blocks[v];
+            const bool lifted=b.loop!=none && !blocks[b.loop].header;
+            if (lifted) b.loop=blocks[b.loop].loop;
+            if (b.header && (b.weight>=layout_levels || (lifted && b.weight>layout_levels/2))) {
+                b.header=false;
+                b.forward=static_cast<unsigned>(b.pred.size());
+            }
+        }
+    }
+
     // Use the same dominator engine as the path queries, here on forward
     // edges from the function entry. Cross edges in an irreducible cycle
     // remain explicit. Only dominated back edges define structured loops.
@@ -935,7 +964,7 @@ struct Graph {
         std::vector<unsigned> stack;
         // Visit outer headers first. The predecessor closure of all latches
         // defines one natural loop. Each node remembers only its nearest loop.
-        unsigned budget=32*size;
+        unsigned budget=32*size,headers=0;
         for (auto v:order) {
             auto &b=blocks[v];
             for (auto u:b.pred) {
@@ -944,6 +973,7 @@ struct Graph {
                 b.header=true;
                 stack.push_back(u);
             }
+            if (b.header) ++headers;
             while (!stack.empty()) {
                 const auto u=stack.back();
                 stack.pop_back();
@@ -953,6 +983,7 @@ struct Graph {
                 for (auto p:blocks[u].pred) stack.push_back(p);
             }
         }
+        if (headers>=layout_levels) limit_nesting();
         // A loop exit can be dominated by a test deep inside the loop.
         // Schedule its continuation after the outermost loop it leaves.
         for (auto v:order) {
@@ -1264,7 +1295,7 @@ struct Loop { unsigned head=none,exit=none; };
 // transfer. Cache those cases; do not enumerate whole-function layouts.
 struct Planner {
     enum Decision : unsigned char { Nested=0, GuardNo=2, GuardYes=3 };
-    static constexpr unsigned levels=8,inf=1u<<26;
+    static constexpr unsigned levels=layout_levels,inf=1u<<26;
     using Score=std::array<unsigned,levels+1>;
     struct State {
         unsigned next=none,exit=none,prev=none;
@@ -1444,7 +1475,7 @@ struct Layout {
     }
     void put(Item item,unsigned pos,unsigned depth,Form form=Form::None,unsigned target=none) {
         lines.push_back({item,pos,depth,form,target});
-        if (depth>7) valid=false;
+        if (depth>=layout_levels) valid=false;
     }
     // Only the innermost loop has a C break/continue destination. All other
     // non-adjacent edges keep an explicit jump with a real instruction RVA.
@@ -1549,8 +1580,28 @@ struct Layout {
         sequence(b.joins,next,depth,loop,nest);
     }
 
+    bool post_test(std::size_t start,unsigned head,unsigned exit) const {
+        const auto tail=lines.back().pos;
+        // A separate flag producer and branch need equal indentation
+        // for the later flag pass to fold them into a single test.
+        const bool separate=g.steps[tail].compound==none && !g.row(tail).op->comparisons;
+        unsigned prefix=0;
+        for (auto i=start+1;i+1<lines.size();++i) {
+            const auto &line=lines[i];
+            if (line.item==Item::Label) continue;
+            // A continue in a do loop would start evaluating the latch.
+            // An earlier break still leaves without evaluating it. Keep
+            // the first test (possibly with one preceding input) available
+            // to loop_test for recovering a while condition.
+            if (line.item==Item::Continue && line.target==head) return false;
+            if (line.item==Item::Break && line.target==exit && (prefix<2 || separate)) return false;
+            ++prefix;
+        }
+        return true;
+    }
+
     void emit(unsigned v,unsigned next,unsigned depth,Loop loop,unsigned nest) {
-        if (!valid || depth>7 || nest>160 || seen[v]) { valid=false; return; }
+        if (!valid || depth>=layout_levels || nest>160 || seen[v]) { valid=false; return; }
         seen[v]=true;
         const auto &b=g.blocks[v];
         const auto *state=plans ? plans->get(v,next,loop.exit,depth) : nullptr;
@@ -1576,9 +1627,7 @@ struct Layout {
             // continue can bypass the test. Never move an action past it.
             if (valid && !pretest && lines.size()>start+2 && lines.back().item==Item::Break &&
                 lines.back().level==depth+1 && lines.back().form!=Form::None &&
-                std::none_of(lines.begin()+start+1,lines.end()-1,[&](const Line &l) {
-                    return (l.item==Item::Continue && l.target==v) || (l.item==Item::Break && l.target==exit);
-                })) {
+                post_test(start,v,exit)) {
                 lines[start].item=Item::Do;
                 auto &last=lines.back();
                 last.item=Item::Test;
@@ -1613,7 +1662,7 @@ struct Layout {
         if (chain || omitted) {
             // An else needs only the close of its immediately nested if.
             // Record it in the unused target field before changing levels.
-            unsigned ends[9]{};
+            unsigned ends[layout_levels+1]{};
             for (unsigned i=n;i--;) {
                 auto &l=lines[i];
                 if (l.item==Item::Close) ends[l.level]=i;
@@ -1765,7 +1814,18 @@ struct Layout {
         for (const auto &line:lines) {
             if (line.item!=Item::Copy) continue;
             const auto &r=g.row(line.pos);
-            if (r.op && g.code.transfers.contains(r.rva)) retained.push_back(r.rva);
+            if (!r.op) continue;
+            auto ip=r.rva;
+            if (r.kind==Kind::CallSetup) {
+                // The row starts at the first argument write. render_call_site
+                // appends the note at the actual transfer, after all writes.
+                // Do not credit any other note in the intervening range.
+                const auto &ops=g.code.ops;
+                const auto call=std::ranges::next(ops.find(ip),r.count,ops.end());
+                if (call==ops.end() || &call->second!=r.op) return false;
+                ip=call->first;
+            }
+            if (g.code.transfers.contains(ip)) retained.push_back(ip);
         }
         if (retained.size()!=g.code.transfers.size()) return false;
         std::sort(retained.begin(),retained.end());
