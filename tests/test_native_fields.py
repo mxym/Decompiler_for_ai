@@ -323,6 +323,65 @@ def check_bound_helpers(exe, root):
         path.write_bytes(data)
         return addresses
 
+    # After an incoming object store, reloading a saved argument from
+    # a home slot has an alias condition. Keep it out of unconditional
+    # reads, names and calls. Real overlap and address escape still win.
+    save = "48 89 4c 24 08 "
+    reload = "48 8b 44 24 08 "
+    store = reload + "89 50 04 "
+    use = reload + "8b 40 10 c3"
+    write4, read16 = "arg1+0x4 write32", "arg1+0x10 read32 (if saved args intact)"
+    cases = [
+        (save + store + use, [write4, read16]),
+        (save + store + reload + "8b 40 04 c3", [write4, "arg1+0x4 read32 (if saved args intact)"]),
+        (save + "85 d2 74 08 " + store + use, [write4, read16]),
+        (save + store + "c6 44 24 10 00 " + use, [write4, read16]),
+        (save + store + "ff ca 75 f4 c3", [write4 + " (if saved args intact)"]),
+    ]
+    for stop in ("c6 44 24 0f 00 ", "85 d2 74 05 c6 44 24 08 00 ", "48 8d 54 24 08 ",
+                 "45 89 13 ", "48 83 ec 08 48 83 c4 08 "):
+        cases.append((save + store + stop + use, [write4]))
+    bodies = [b"\xc3"] + [bytes.fromhex(b) for b, _ in cases]
+    addresses = write(bodies, range(1, len(bodies)))[1:]
+
+    def query(*commands):
+        raw = subprocess.check_output([exe, path, "--session", "--gpu=off"], env=env,
+                                      input=("\n".join(commands)+"\n").encode(), timeout=30)
+        return list(map(json.loads, raw.splitlines()))
+
+    answers = query(*(f"fields {address:x}" for address in addresses))
+    assert len(answers) == len(cases)
+    for (_, expected), row in zip(cases, answers):
+        assert [v["text"] for v in row["lines"]] == expected, (expected, row)
+    assert "conditional field accesses" in answers[4]["scope"], answers[4]
+    addr = addresses[0]
+    body, first, rest, again = query(f"explain {addr:x}", f"fields {addr:x} 1", "next", f"explain {addr:x}")
+    assert first["lines"] + rest["lines"] == answers[0]["lines"] and body == again, (body, first, rest, again)
+    assert "if saved" not in str(body)
+    for info in (0, 7):
+        write(bodies[:2], [1], info=info)
+        row, = query(f"fields {addr:x}")
+        assert [v["text"] for v in row["lines"]] == [write4], row
+
+    # Warming a callee summary must not promote a speculative row ahead
+    # of another helper's unconditional access, even for a new caller.
+    helpers = bodies[:2] + [bytes.fromhex("8b 41 18 c3")]
+    _, (_, a, b, pc) = program(helpers + [b"\xc3"])
+    for _ in range(2):
+        caller = bytearray.fromhex("53 48 83 ec 20 48 89 cb")
+        for dest in (a, b):
+            caller.extend(bytes.fromhex("48 89 d9 e8"))
+            caller.extend(struct.pack("<i", dest-pc-len(caller)-4))
+        caller.extend(bytes.fromhex("48 83 c4 20 5b c3"))
+        pc += (len(caller)+15) & ~15
+        helpers.append(caller)
+    callers = write(helpers, (1, 2))[-2:]
+    results = query(*(f"fields {address:x}" for address in callers))
+    assert len(results) == 2
+    for row in results:
+        assert [v["text"].split(" via ")[0] for v in row["lines"]] == [
+            write4, "arg1+0x18 read32", read16], row
+
     def check(sizes, caller_info=True, callee_info=1):
         bodies = [b"\xc3"]
         for i, size in enumerate(sizes):

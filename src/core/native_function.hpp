@@ -175,6 +175,7 @@ struct FieldCache {
         bool limited=false;
         std::array<FieldCall::Input,6> inputs{};
         std::vector<NativeLine> rows;
+        std::size_t ordinary=0;
     };
     std::vector<Item> slots;
     Item &at(std::uint32_t target) {

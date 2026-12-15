@@ -1015,7 +1015,9 @@ class WinInputSlots {
     std::vector<Site> sites;
     I64 sp=0,bp=absent;
     unsigned allocation=0;
-    bool tried=false,used=false;
+    bool tried=false,used=false,with_unwind=false,possible=false;
+    unsigned aliased=0;
+    const bool assume_homes;
 
     I64 coordinate(const ZydisDecodedOperand &v,unsigned width) const {
         if (!frame_slot(v,width)) return absent;
@@ -1147,11 +1149,14 @@ class WinInputSlots {
                 // Only an unescaped private allocation is disjoint
                 // from an incoming object. Its address could overlap
                 // the caller's home area, even on just one arm.
-                next&=~home_mask;
                 if (!(live&reg_bit(v.mem.base)) || ins.address_width!=64 ||
                     v.mem.type!=ZYDIS_MEMOP_TYPE_MEM || v.mem.index!=ZYDIS_REGISTER_NONE ||
                     v.mem.disp.value<0 || v.mem.disp.value>INT32_MAX ||
                     (v.mem.segment!=ZYDIS_REGISTER_DS && v.mem.segment!=ZYDIS_REGISTER_SS)) return 0;
+                if (!assume_homes) {
+                    aliased|=next&home_mask;
+                    next&=~home_mask;
+                }
             }
         }
         if (ins.mnemonic==ZYDIS_MNEMONIC_MOV && ins.operand_count_visible==2 &&
@@ -1182,6 +1187,8 @@ class WinInputSlots {
         if (!live || it==code.ops.end() || it->first!=next) return false;
         const auto owner=image.runtime_piece(entry);
         if (!owner || owner->entry!=entry || owner->begin!=entry || owner->end!=*code.bound) return false;
+        with_unwind=owner->win64_unwind;
+        if (assume_homes && !with_unwind) return false;
         sites.reserve(code.ops.size());
         for (;it!=code.ops.end();++it) {
             if (it->second.remote_label) return false;
@@ -1230,7 +1237,7 @@ class WinInputSlots {
     }
 public:
     static constexpr Reg arguments[]={ZYDIS_REGISTER_RCX,ZYDIS_REGISTER_RDX,ZYDIS_REGISTER_R8,ZYDIS_REGISTER_R9};
-    explicit WinInputSlots(const State &entry) {
+    WinInputSlots(const State &entry,bool assume) : assume_homes(assume) {
         for (unsigned i=0;i<4;++i) {
             const auto reg=slot(arguments[i]);
             inputs[i]=entry[reg];
@@ -1246,12 +1253,18 @@ public:
         const auto n=index(coordinate(v,64));
         if (n>=capacity) return {};
         const auto it=std::ranges::lower_bound(sites,ip,{},&Site::ip);
-        if (it==sites.end() || it->ip!=ip || it->op->non_branch_entry || it->live==unseen ||
-            !(it->live&(1u<<n))) return {};
+        if (it==sites.end() || it->ip!=ip || it->op->non_branch_entry || it->live==unseen) return {};
+        if (!(it->live&(1u<<n))) {
+            // This is only a cost filter. The replay checks every path
+            // again, including actual overwrites and address escapes.
+            if (with_unwind && (aliased&(1u<<n))) possible=true;
+            return {};
+        }
         used=true;
         return values[n];
     }
     bool recovered() const { return used; }
+    bool may_use_home() const { return possible; }
 };
 
 // An incoming pointer cannot refer to a private allocation in this
@@ -1471,17 +1484,17 @@ void Project::compact_unions(std::span<NativeLine> fields) {
     }
 }
 
-// A different object can reach the same instruction on a later
-// iteration. Keep first-pass accesses out of operand names, forwarded
-// calls and type inference. Compare access identity, not formatted text.
-struct Project::LoopObservations {
+// A later loop iteration can see another object. A Win64 object store
+// can alias an incoming home. Keep these conditional rows out of operand
+// names, forwarded calls and type inference. Compare semantic access keys.
+struct Project::ConditionalFields {
     using Key=std::tuple<std::string,std::int64_t,unsigned>;
     std::map<Key,unsigned> known;
     std::vector<U32> labels;
     std::vector<ArrayWalk> walks;
     LoopInputs graph;
     std::vector<NativeLine> rows;
-    bool initial=false,unresolved=false;
+    bool homes=false,replay=false,unresolved=false;
 
     void collect(Field &f,const Path &path) {
         if (!f.label.empty() || f.storage || f.compress_mask!=ZYDIS_REGISTER_NONE) return;
@@ -1489,10 +1502,10 @@ struct Project::LoopObservations {
         const unsigned observed=unsigned(f.read!=0)+2u*unsigned(f.write!=0);
         const auto added=observed&~seen;
         seen|=observed;
-        if (!initial || !added) return;
+        if (!replay || !added) return;
         if (!(added&1)) {
             // A stable read can already have supplied the type and uses.
-            // Do not attach its mask or extension to a first-pass store.
+            // Do not attach its mask or extension to a conditional store.
             f.read=0;
             f.first_read=Missing;
             f.uses={};
@@ -1500,33 +1513,40 @@ struct Project::LoopObservations {
         }
         if (!(added&2)) { f.write=0; f.first_write=Missing; }
         f.ip=std::min(f.first_read,f.first_write);
-        rows.push_back({f.ip,note(f,path)+" (first pass)"});
+        rows.push_back({f.ip,note(f,path)+(homes ? " (if saved args intact)" : " (first pass)")});
     }
 };
 
 std::size_t Project::bind(const Image &image,U32 entry,FunctionCode &code,const FieldCall *via) const {
     // An untyped project is only bound on an explicit fields query.
     // Keep ordinary bodies and typed rendering on the normal single pass.
-    const bool check=(!via || !via->depth) && code.back_edge && code.bound && !code.inferred && !code.resume_rva &&
-        !code.overlap && !code.windowed && !code.fragment && code.ops.size()<=12288 &&
-        (code.partial.empty() || code.switch_edges_closed) && image.is_elf() && !image.go_code(entry) &&
-        !image.project && !code.automatic_types && source.empty() && !find(entry);
-    LoopObservations loop;
-    bind_fields(image,entry,code,via,check ? &loop : nullptr);
+    ConditionalFields extra;
+    extra.homes=!image.sysv_abi();
+    const bool check=(!via || !via->depth) && code.bound && !code.inferred && !code.resume_rva &&
+        !code.overlap && !code.windowed && !code.fragment &&
+        (extra.homes ? code.ops.size()<=8192 && code.partial.empty() :
+                       code.back_edge && image.is_elf() && code.ops.size()<=12288 &&
+                       (code.partial.empty() || code.switch_edges_closed)) &&
+        !image.project && !code.automatic_types && source.empty() && !find(entry) && !image.go_code(entry);
+    bind_fields(image,entry,code,via,check ? &extra : nullptr);
     auto &rows=*code.observations;
     const auto ordinary=rows.size();
-    if (loop.unresolved) {
-        loop.initial=true;
-        bind_fields(image,entry,code,via,&loop);
-        rows.insert(rows.end(),std::make_move_iterator(loop.rows.begin()),std::make_move_iterator(loop.rows.end()));
+    if (extra.unresolved) {
+        extra.replay=true;
+        bind_fields(image,entry,code,via,&extra);
+        if (extra.homes && !via && !ordinary && !extra.rows.empty())
+            code.field_scope="conditional field accesses";
+        rows.insert(rows.end(),std::make_move_iterator(extra.rows.begin()),std::make_move_iterator(extra.rows.end()));
     }
     return ordinary;
 }
 
 void Project::bind_fields(const Image &image,U32 entry,FunctionCode &code,const FieldCall *via,
-                          LoopObservations *loop) const {
-    const bool initial=loop && loop->initial;
-    auto &output=initial ? loop->rows : code.observations.emplace();
+                          ConditionalFields *extra) const {
+    const bool replay=extra && extra->replay;
+    auto *loop=extra && !extra->homes ? extra : nullptr;
+    const bool initial=loop && replay;
+    auto &output=replay ? extra->rows : code.observations.emplace();
     if (code.fragment || code.overlap || code.ops.empty()) return;
     const bool go=image.go_code(entry);
     if (go && via) return;
@@ -1556,7 +1576,7 @@ void Project::bind_fields(const Image &image,U32 entry,FunctionCode &code,const 
         !code.inferred && !code.windowed && !code.resume_rva && code.partial.empty() &&
         code.jumps.empty() && code.switches.empty() && code.ops.begin()->first==entry;
     std::map<std::tuple<std::uint64_t,unsigned,unsigned,unsigned>,std::string> alternatives;
-    bool show_stores=untyped_body && !initial;
+    bool show_stores=untyped_body && !replay;
     std::optional<RetryWrite> cas;
     std::vector<Path> paths(1);
     std::map<std::tuple<unsigned,std::int64_t,unsigned>,unsigned> locations;
@@ -1628,7 +1648,7 @@ void Project::bind_fields(const Image &image,U32 entry,FunctionCode &code,const 
             root.layout=child_types.get();
     }
 
-    WinInputSlots input_slots(state);
+    WinInputSlots input_slots(state,replay && extra->homes);
     // Count edges independently of any folded comparison labels in a cached
     // body. An unknown switch input or back-edge discards ambiguous values.
     std::map<U32,Edge> forward;
@@ -1974,7 +1994,7 @@ void Project::bind_fields(const Image &image,U32 entry,FunctionCode &code,const 
             }
             if (added && named && named->array_count) field.label+=named->subscript(within);
             else if (added && within) field.label+="["+displacement(within)+"]";
-            if (!initial && !via && !go && !named && path.root && ptr.path<=inputs.size() && v.size>=128)
+            if (!replay && !via && !go && !named && path.root && ptr.path<=inputs.size() && v.size>=128)
                 masked.add(pos->second,ip,op,i);
             field.ip=std::min(field.ip,ip);
             field.read+=reads;
@@ -2078,7 +2098,7 @@ void Project::bind_fields(const Image &image,U32 entry,FunctionCode &code,const 
         // the live input registers at a direct transfer. Discovery of the
         // callee is deferred to an explicit fields query. Return-object
         // accesses in the caller say nothing about the forwarded inputs.
-        if (!initial && !go && !via && (!input_fields || input_slots.recovered()) &&
+        if (!replay && !go && !via && (!input_fields || input_slots.recovered()) &&
             (code.partial.empty() || code.switch_edges_closed) &&
             op.direct && !op.destination &&
             (m==ZYDIS_MNEMONIC_CALL || m==ZYDIS_MNEMONIC_JMP) &&
@@ -2295,6 +2315,7 @@ void Project::bind_fields(const Image &image,U32 entry,FunctionCode &code,const 
         if (field.project_store && !field.overlap && !field.pointer)
             name_base(site.op,site.operand,paths[field.path],!field.delta);
     }
+    if (extra && extra->homes && !replay) extra->unresolved=input_slots.may_use_home();
     for (unsigned id=0;id<fields.size();++id) {
         auto &field=fields[id];
         const bool retry_site=cas && field.read==1 && !field.write && !field.overlap && !field.pointer &&
@@ -2306,8 +2327,8 @@ void Project::bind_fields(const Image &image,U32 entry,FunctionCode &code,const 
             ++field.read;
             field.uses.observe(cas->ip,code.ops.at(cas->ip),0);
         }
-        if (loop) loop->collect(field,paths[field.path]);
-        if (initial) continue;
+        if (loop || (extra && extra->homes && extra->unresolved)) extra->collect(field,paths[field.path]);
+        if (replay) continue;
         auto text=note(field,paths[field.path]);
         if (retry_site) text+=" (lock cmpxchg: stores source if equal, old otherwise)";
         if (field.bits>=128) masked.append(text,id,field);
@@ -2318,7 +2339,7 @@ void Project::bind_fields(const Image &image,U32 entry,FunctionCode &code,const 
         std::stable_sort(output.begin(),output.end(),[primary=image.is_elf() ? entry : 0](const auto &a,const auto &b) {
             return std::pair{a.rva<primary,a.rva}<std::pair{b.rva<primary,b.rva};
         });
-    if (initial) return;
+    if (replay) return;
     if (!output.empty()) {
         if (!via && !alternatives.empty()) compact_unions(output);
         if (!input_fields) return;

@@ -2,6 +2,7 @@
 
 Build ledger.c and adjust.c as separate translation units, without LTO, and
 link them into a DLL. No sample is executed. See docs/devlog for build flags.
+Count Win64 home-alias assumptions separately from unqualified matches.
 """
 import argparse
 from collections import Counter
@@ -82,7 +83,7 @@ def measure(exe, image, details):
         row = json.loads(response)
         if "error" in row or row["limited"]:
             raise RuntimeError((image, name, row))
-        found = set()
+        found, conditional = set(), set()
         other = []
         for line in row["lines"]:
             match = FIXED.match(line["text"])
@@ -90,14 +91,18 @@ def measure(exe, image, details):
                 other.append(line["text"])
                 continue
             arg, offset, action, width = match.groups()
+            dest = conditional if "(if saved args intact)" in line["text"] else found
             for part in action.split("/"):
-                found.add((int(arg), int(offset, 16), int(width), part))
-        missing = expected - found
-        extra = found - expected
+                dest.add((int(arg), int(offset, 16), int(width), part))
+        conditional -= found
+        missing = expected - found - conditional
+        extra = (found | conditional) - expected
         total.update(functions=1, expected=len(expected), matched=len(found & expected),
-                     missing=len(missing), unexpected=len(extra), other_rows=len(other))
-        if details and (missing or extra or other):
-            print(image.name, name, "missing", sorted(missing), "unexpected", sorted(extra), "other", other)
+                     conditional=len(conditional & expected), missing=len(missing),
+                     unexpected=len(extra), other_rows=len(other))
+        if details and (missing or extra or other or conditional):
+            print(image.name, name, "conditional", sorted(conditional), "missing", sorted(missing),
+                  "unexpected", sorted(extra), "other", other)
     print(image.name, dict(total))
     return total
 

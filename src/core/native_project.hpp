@@ -28,7 +28,7 @@ public:
     void append_comments(NativeLine &line,const FunctionCode &code,std::uint32_t anchor,
                          std::uint64_t first,std::uint64_t after) const;
     void annotate(NativeAnswer &answer,std::optional<std::uint32_t> subject) const;
-    // Number of local observations preceding any first-pass-only rows.
+    // Number of local observations preceding any conditional rows.
     std::size_t bind(const Image &image,std::uint32_t entry,FunctionCode &code,const FieldCall *via=nullptr) const;
     void name_values(std::uint32_t entry,const FunctionCode &code,std::span<NativeLine> fields,std::string *leaf) const;
     bool typed(std::uint32_t entry) const;
@@ -61,9 +61,9 @@ public:
         return item ? item->result.bits : 0;
     }
 private:
-    struct LoopObservations;
+    struct ConditionalFields;
     void bind_fields(const Image &image,std::uint32_t entry,FunctionCode &code,const FieldCall *via,
-                     LoopObservations *loop) const;
+                     ConditionalFields *extra) const;
     struct Variable {
         std::string type, name;
         unsigned bits=0;

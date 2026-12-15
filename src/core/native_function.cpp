@@ -5128,7 +5128,7 @@ void forwarded_fields(const Image &image,const Project &types,FunctionCode &pare
             if (!memo->limited && memo->inputs==call.inputs) {
                 budget-=memo->visited;
                 if (!memo->rows.empty()) {
-                    groups.push_back({out.size(),out.size()+memo->rows.size(),call.ip,call.target,call.sites});
+                    groups.push_back({out.size(),out.size()+memo->ordinary,call.ip,call.target,call.sites});
                     out.insert(out.end(),memo->rows.begin(),memo->rows.end());
                 }
                 continue;
@@ -5173,20 +5173,26 @@ void forwarded_fields(const Image &image,const Project &types,FunctionCode &pare
             std::size_t bytes=0;
             for (const auto &row:rows) bytes+=row.text.size();
             if (bytes<=2048)
-                *memo={call.target,static_cast<unsigned>(code.ops.size()),false,call.inputs,rows};
+                *memo={call.target,static_cast<unsigned>(code.ops.size()),false,call.inputs,rows,ordinary};
         }
         if (rows.empty()) continue;
         groups.push_back({out.size(),out.size()+ordinary,call.ip,call.target,call.sites});
         out.insert(out.end(),std::make_move_iterator(rows.begin()),std::make_move_iterator(rows.end()));
     }
     if (groups.empty()) {
-        if (!incomplete.empty()) parent.field_scope=
-            (out.empty() ? "no confirmed argument fields" : "observed field accesses")+incomplete;
+        if (!incomplete.empty()) {
+            if (parent.field_scope.empty())
+                parent.field_scope=out.empty() ? "no confirmed argument fields" : "observed field accesses";
+            parent.field_scope+=incomplete;
+        }
         return;
     }
     const auto first=groups.front().first;
-    parent.field_scope="possible callee accesses";
-    if (first) parent.field_scope.insert(0,"observed field accesses; ");
+    if (first) {
+        if (parent.field_scope.empty()) parent.field_scope="observed field accesses";
+        parent.field_scope+="; ";
+    } else parent.field_scope.clear();
+    parent.field_scope+="possible callee accesses";
     if (groups.size()==1) {
         const auto &g=groups.front();
         auto name=image.display_name(g.target);
@@ -5200,7 +5206,7 @@ void forwarded_fields(const Image &image,const Project &types,FunctionCode &pare
     } else {
         // Repeated calls often touch exactly the same header fields. Preserve
         // the first access and transfer, and count distinct contributing sites.
-        struct Sites { std::uint32_t first=0,last=0,count=0; bool initial=false; };
+        struct Sites { std::uint32_t first=0,last=0,count=0; bool conditional=false; };
         std::vector<Sites> sites(out.size());
         {
             std::map<std::string_view,std::size_t> seen;
@@ -5212,7 +5218,7 @@ void forwarded_fields(const Image &image,const Project &types,FunctionCode &pare
                 auto &item=sites[it->second];
                 if (fresh) {
                     item.first=site;
-                    item.initial=i>=groups[group].ordinary_end;
+                    item.conditional=i>=groups[group].ordinary_end;
                 }
                 if (fresh || item.last!=site) item.count+=groups[group].sites;
                 item.last=site;
@@ -5226,7 +5232,7 @@ void forwarded_fields(const Image &image,const Project &types,FunctionCode &pare
             auto &row=out[i];
             row.text+=" via +0x"+hex_rva(sites[i].first);
             if (sites[i].count>1) row.text+=" x"+std::to_string(sites[i].count);
-            if (sites[i].initial) later.push_back(std::move(row));
+            if (sites[i].conditional) later.push_back(std::move(row));
             else {
                 if (n!=i) out[n]=std::move(row);
                 ++n;
@@ -5306,10 +5312,16 @@ NativeAnswer explain_function(const Image &image, std::uint32_t start, std::opti
         scope.append("; ").append(types->description());
     } else if (code.return_hint.known() && mode!=NativeMode::Fields) scope+="; "+code.return_hint.description();
     if (mode==NativeMode::Fields) {
-        if (!code.observations) Project{}.bind(image,start,code);
+        const auto ordinary=code.observations ? code.observations->size() : Project{}.bind(image,start,code);
         if (!code.field_calls.empty()) {
+            auto &all=*code.observations;
+            const auto local=all.size();
             if (types) forwarded_fields(image,*types,code);
             else forwarded_fields(image,Project{},code,cache);
+            // Local alias assumptions must not displace independently
+            // verified calls on the first page.
+            if (!image.sysv_abi() && ordinary<local && local<all.size())
+                std::rotate(all.begin()+ordinary,all.begin()+local,all.end());
         }
         const auto &rows=*code.observations;
         NativeAnswer answer;
