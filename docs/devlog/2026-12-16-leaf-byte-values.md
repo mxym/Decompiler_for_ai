@@ -62,4 +62,14 @@ grep -F 'assert pe(delta, pair, "", " c3") == fixed' "$OUT/base-with-new-tests.l
 
 ## 还缺什么
 
-未扩展到相反的物理读序比较、宽读、有符号条件、后续按字节回绕或分段入口；不推断运行时路径。没有 Windows 执行结果或性能结论。回滚时撤销本 PR 的代码／测试提交即可，日志可以单独撤销。
+此次变更未扩展到相反的物理读序比较、宽读、有符号条件、后续按字节回绕或分段入口，也不推断运行时路径。提交 PR 时只有 Linux 测试结果。回滚时撤销本 PR 的代码和测试提交即可，日志可以单独撤销。
+
+## 主线合并验收
+
+在 [5e76a24](https://github.com/mxym/Decompiler_for_ai/commit/5e76a2423352b10c51b4a3ce7b5b4401b14b04d2) 上合并 [PR #6](https://github.com/mxym/Decompiler_for_ai/pull/6) 的 `5872e68`，实际测试的 Git 树为 `c4984f62ea2fbd14a7a65759a714b175cb5ee76c`。分别在 Windows x64 MSVC Release 和 Linux x86-64 Release 重新构建。Windows 45/45、Linux 44/44 通过，均包含 GPU 测试。
+
+另用 `tests/native_leaf_slots.py` 中的 PE 指令形态做独立静态检查。两个字段分别声明为 `i8` 或 `u8`，共有四种组合。每种检查两个读取顺序的减法，以及 `SETB`、`SETNB`、`SETBE`、`SETNBE` 和有符号对照 `SETL`。比较交换 CMP 左右操作数，保持实际内存读取顺序。共 48 个表达式，每个遍历 256 × 256 种字节输入。按声明读字段，计算 `explain` 输出里的显式转换、临时值和运算。减法对照两个零扩展值之差的低 32 位，比较按对应的有符号性和操作数顺序求值。
+
+- 每版共 3,145,728 次求值。合并前有 22 个表达式出现差异，共 589,824 次。合并后这批用例的差异为 0。
+- `SETL` 对照输出未变。每个样本还核对了 `fields` 两处地址、`asm @1`、`asm @2`、`decompile` 返回行和再次查询的一致性。
+- 这些数值衡量生成表达式的语义。未执行 PE 样本，没有测量速度。
