@@ -534,6 +534,10 @@ struct Graph {
             if ((r.kind!=Kind::Condition && r.kind!=Kind::LoadedCondition && r.kind!=Kind::ShortAssembly) ||
                 r.op->comparisons>1 || r.op->compare_back || r.op->pair!=FunctionOp::Single ||
                 r.op->tests_result || (separate && (!extend || i<=root+1))) continue;
+            // A locally proven comparison may look live to the initial
+            // flag pass. Keep the option to share the other tests without
+            // pulling this pair into a shared exit or loop.
+            if (!extend && r.op->live_flags_after) continue;
             if (separate && live.empty()) live.resize(n,none);
             auto &slot=(separate ? live : matches)[std::min(test.no,test.yes)];
             const unsigned j=slot;
@@ -543,7 +547,7 @@ struct Graph {
                 !same_test(i,j,separate,extended)) { slot=i; continue; }
             if (!original) original.emplace(*this);
             merged_aligned|=test.aligned || steps[j].aligned;
-            expanded|=separate;
+            expanded|=separate || r.op->live_flags_after || row(j).op->live_flags_after;
             auto a=i,b=j;
             while (true) {
                 auto &x=steps[a];
@@ -1057,7 +1061,7 @@ struct Graph {
     // after it. Try a second layout where only the shared continuation
     // and the code following it stay there. A private exit can instead
     // sit under the test that owns it and end in break or return.
-    bool local_exits(std::vector<unsigned> &late) {
+    bool local_exits(std::vector<unsigned> &late,std::vector<unsigned> &inner) {
         if (std::none_of(blocks.begin(),blocks.end(),[](const Block &b){return !b.after.empty();}))
             return false;
         std::vector<unsigned> outside(blocks.size(),none);
@@ -1075,6 +1079,16 @@ struct Graph {
                 const auto price=pretest ? 64u : 32*(std::max(c.forward,1u)-1)+std::min(32u,c.weight/12);
                 if (price>score) { score=price; main=u; }
             }
+            // A loop's pre-test can lead to a short private assignment
+            // rather than the common exit. Try putting that assignment
+            // and the other private arms back under their own guards.
+            if (main!=none && b.first==b.end && (b.yes==main || b.no==main)) {
+                for (auto it=std::find(b.after.begin(),b.after.end(),main);it!=b.after.end();++it) {
+                    const auto &c=blocks[*it];
+                    if (c.forward!=1 || c.yes==none || c.no!=none || c.weight>=12) break;
+                    inner.push_back(*it);
+                }
+            }
             unsigned landing=main;
             if (main!=none) for (auto u:b.after) if (blocks[u].forward>=2) landing=u;
             different|=landing!=main;
@@ -1088,6 +1102,12 @@ struct Graph {
             }
         }
         if (!different) late.clear();
+        if (!inner.empty()) {
+            auto arms=std::move(inner);
+            inner=outside;
+            for (auto u:arms) inner[u]=none;
+            if (inner==late) inner.clear();
+        }
         if (changed) place_exits(outside);
         return changed;
     }
@@ -1973,7 +1993,8 @@ struct Layout {
     }
 };
 template<class Accept>
-std::optional<Layout> choose(Graph &graph,unsigned root,Cost &old,Accept accept) {
+std::optional<Layout> choose(Graph &graph,unsigned root,Cost &old,Accept accept,
+                             std::span<const FunctionBody::Cleanup> exits) {
     if (!graph.partition(root) || !graph.organize()) return {};
     const auto &code=graph.code;
     if (old.jumps || old.depth>=3) graph.find_epilogue();
@@ -1981,7 +2002,7 @@ std::optional<Layout> choose(Graph &graph,unsigned root,Cost &old,Accept accept)
     best.marked[0]=code.ops.begin()->second.non_branch_entry;
     bool changed=best.improve(old) && accept(best);
     bool widen=best.widen;
-    auto consider=[&](unsigned span) {
+    auto consider=[&](unsigned span,bool private_arms=false) {
         std::optional<Planner> planner;
         Layout other(graph,span);
         if (!span) {
@@ -1997,6 +2018,15 @@ std::optional<Layout> choose(Graph &graph,unsigned root,Cost &old,Accept accept)
         const bool better=other.improve(old,limit);
         widen=other.widen;
         if (!better || !accept(other)) return;
+        if (private_arms && changed) {
+            other.inline_status(exits);
+            const auto &a=other.cost,&b=best.cost;
+            if (a.jumps>b.jumps) return;
+            // One guard and its close per saved jump. Avoid burying a
+            // long suffix under new levels to remove a short transfer.
+            const auto saved=b.jumps-a.jumps;
+            if (a.depth>b.depth+1 || a.lines>b.lines+2*saved || a.indent>b.indent+8*saved) return;
+        }
         // Keep a compact, fully structured function if at most one
         // extra level eliminates the last explicit jump.
         const auto structured=[](Cost a,Cost b) {
@@ -2023,8 +2053,8 @@ std::optional<Layout> choose(Graph &graph,unsigned root,Cost &old,Accept accept)
     if (old.jumps && (!changed || best.cost.jumps)) {
         graph.prioritize();
         consider(0);
-        std::vector<unsigned> late;
-        if ((!changed || best.cost.jumps) && graph.local_exits(late)) {
+        std::vector<unsigned> late,inner;
+        if ((!changed || best.cost.jumps) && graph.local_exits(late,inner)) {
             graph.prioritize();
             consider(0);
         }
@@ -2034,6 +2064,19 @@ std::optional<Layout> choose(Graph &graph,unsigned root,Cost &old,Accept accept)
             consider(0);
         }
         if ((!changed || best.cost.jumps) && graph.large_joins && graph.prioritize(true)) consider(0);
+        if (!inner.empty() && (!changed || best.cost.jumps)) {
+            // Refinement uses the current loop membership. Preserve its
+            // best result before moving any exit across the loop boundary.
+            if (changed) {
+                best.inline_status(exits);
+                best.refine(old,exits);
+            }
+            if (!changed || best.cost.jumps) {
+                graph.place_exits(inner);
+                graph.prioritize();
+                consider(0,true);
+            }
+        }
     }
     if (!changed) return {};
     return best;
@@ -2072,7 +2115,7 @@ struct Layouts {
         graph.group_choices(root,unmerged);
         graph.share_ends(root,distinct);
         auto consider=[&](Graph &candidate) {
-            auto trial=choose(candidate,root,old,accept);
+            auto trial=choose(candidate,root,old,accept,exits);
             if (!trial) return;
             trial->inline_status(exits);
             if (!best || trial->cost.jumps<best->cost.jumps ||

@@ -426,6 +426,43 @@ def check(exe, path):
     assert 0 < folded < plain, (folded, plain)
 
 
+def check_exit_tests(exe, path):
+    # The two copies of test 302 lead to a tail call. The two copies
+    # of 304 have different predecessors and feed an inner cycle. The
+    # best plan can share the latter independently of the former.
+    graph = [(0, 1, 2), (1, 7, 5), (1, 7, 5), (3, 2, 6), (3, 2, 6),
+             (5, 3, 4), (6, 2, 4), None]
+    bodies = []
+    for seed in (1, 2):
+        data = encode_duplicates(graph, seed)
+        data[-1:] = b"\xe9" + struct.pack("<i", (-len(data)-4) % 16)
+        bodies.extend((data, bytes.fromhex("03 c1 c3")))
+    image, addresses = program(bodies)
+    path.write_bytes(image)
+    commands = [f"explain {ip:x} 128" for ip in addresses[::2]]
+    raw = subprocess.check_output([exe, path, "--session", "--gpu=off"],
+                                  input=("\n".join(commands)+"\n").encode(), timeout=30)
+    for helper, line in zip(addresses[1::2], raw.splitlines(), strict=True):
+        text = "\n".join(x["text"] for x in json.loads(line)["lines"])
+        tail = f"jmp +0x{helper:x}"
+        assert text.count(tail) == 1 and text.count("goto ") <= 5, text
+        assert check_duplicates(graph, text.replace(tail, "ret")) == 6, text
+
+
+def check_private_exits(exe, path):
+    # Entry may bypass the entire loop. Each of the three ways out
+    # must write its own value exactly once before reaching the join.
+    graph = [(True, 9), (True, 6), (True, 7), (True, 8), "next", 1, 9, 9, 9, "ret"]
+    omitted = {1, 2, 3}
+    image, _ = program([encode(graph, omitted)])
+    path.write_bytes(image)
+    raw = subprocess.check_output([exe, path, "--session", "--gpu=off"],
+                                  input=b"explain 1000 128\ndecompile 1000 128\n", timeout=30)
+    brief, full = ("\n".join(x["text"] for x in json.loads(row)["lines"]) for row in raw.splitlines())
+    assert reconstruct(brief) == reconstruct(full) == expected(graph, omitted), brief
+    assert "goto " not in brief and brief.count("break") == 3, brief
+
+
 def check_alignment(exe, path):
     # Three early tests, two loop exits. The first target is aligned.
     graph = [(True, 3), (True, 4), (False, 0), "next", "ret"]
@@ -542,6 +579,8 @@ def check_shared_calculation(exe, path):
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as folder:
         check(Path(sys.argv[1]).resolve(), Path(folder)/"branches.dll")
+        check_exit_tests(Path(sys.argv[1]).resolve(), Path(folder)/"exits.dll")
+        check_private_exits(Path(sys.argv[1]).resolve(), Path(folder)/"multi-exit.dll")
         check_alignment(Path(sys.argv[1]).resolve(), Path(folder)/"aligned.dll")
         check_grouped_call(Path(sys.argv[1]).resolve(), Path(folder)/"callback.dll")
         check_deep_loops(Path(sys.argv[1]).resolve(), Path(folder)/"deep.dll")
