@@ -213,7 +213,40 @@ def rich_cycle(exe, path):
     assert "outline_rows" not in page
 
 
+def table_preview(exe, path):
+    # More than one row of mappings, but well below a full page of them.
+    # A summary must not consume any mapping or change explicit pages.
+    code = dispatch(8)
+    struct.pack_into("<I", code, 5, 24)
+    code[0x100:] = b"".join(struct.pack("<i", 0x40+8*(i%8)-0x100) for i in range(25))
+    path.write_bytes(program([code])[0])
+    for compact in (False, True):
+        head, following, again, arm, _, table, _, body = query(
+            exe, path, "explain entry", "next", "explain entry", "explain @1[23]",
+            "explain entry", "explain @1[*] 128", "explain entry", "decompile entry 128", compact=compact)
+        expected = head.copy()
+        if compact:
+            del expected["scope"]
+            expected["scope_ref"] = "prev"
+        assert again == expected, (head, again)
+        assert head["outline_rows"] == 1 and head["limited"], head
+        top = head["lines"][0]
+        assert top["rva"] == 0x1028 and "ecx[0..24]" in top["text"], top
+        assert "8 targets" in top["text"] and "default +0x1080" in top["text"], top
+        assert "0:+0x1040" not in str(head) and "0:+0x1040" in str(following), following
+        used = head["next_skip"]
+        assert 0 < used < 12
+        first, explicit, full = query(exe, path, f"explain entry {used}", f"explain entry 12 {used}",
+                                      "explain entry 128", compact=compact)
+        assert head["lines"][1:] == first["lines"] and explicit == following, (head, explicit)
+        assert "outline_rows" not in full and "outline_rows" not in body
+        assert "24:+0x1040" in str(full) and "24:+0x1040" in str(body), (full, body)
+        assert arm["lines"][0]["rva"] == 0x1078, arm
+        assert [x["rva"] for x in table["lines"]] == [0x1040+8*(i%8) for i in range(25)], table
+
+
 def run(exe, path):
+    table_preview(exe, path)
     edge_return(exe, path)
     rich_cycle(exe, path)
     supplement(exe, path)
