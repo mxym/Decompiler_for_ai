@@ -55,7 +55,8 @@ class NoReturnCalls {
 public:
     explicit NoReturnCalls(const Image &input, bool whole_image=false);
     bool stops(std::uint32_t ip, std::optional<std::uint32_t> direct);
-    std::uint32_t branch_exit(std::uint32_t target,unsigned &budget);
+    struct BranchExit {std::uint32_t slot=0; bool stack=false;};
+    BranchExit branch_exit(std::uint32_t target,unsigned &budget);
     bool ends_cold_arm(std::uint32_t ip, std::uint32_t direct);
 };
 

@@ -491,11 +491,12 @@ NoReturnCalls::Stop NoReturnCalls::thunk(std::uint32_t target) const {
 // Read from the exact destination, not from that row's entry. Only admit
 // straight-line argument setup followed by a known nonreturning import.
 // No instruction before the call may consume incoming arithmetic flags.
-std::uint32_t NoReturnCalls::branch_exit(std::uint32_t target,unsigned &budget) {
-    if (!budget || !image.has_imports()) return 0;
+NoReturnCalls::BranchExit NoReturnCalls::branch_exit(std::uint32_t target,unsigned &budget) {
+    if (!budget || !image.has_imports()) return {};
     if (!slots) slots=&image.nonreturning_imports();
-    if (slots->empty()) return 0;
+    if (slots->empty()) return {};
     const auto block=code_at(target);
+    bool stack=false;
     unsigned off=0;
     for (unsigned n=0;n<8 && budget && off<block.size();++n) {
         --budget;
@@ -503,36 +504,43 @@ std::uint32_t NoReturnCalls::branch_exit(std::uint32_t target,unsigned &budget) 
         ZydisDecodedOperand ops[ZYDIS_MAX_OPERAND_COUNT_VISIBLE];
         if (!intel_decoder().read(block.subspan(off),ins,ops) ||
             (ins.attributes&(ZYDIS_ATTRIB_HAS_LOCK|ZYDIS_ATTRIB_HAS_NOTRACK|ZYDIS_ATTRIB_HAS_BND)) ||
-            (ins.cpu_flags && ins.cpu_flags->tested)) return 0;
+            (ins.cpu_flags && ins.cpu_flags->tested)) return {};
         const auto m=ins.mnemonic;
         const auto ip=target+off;
         off+=ins.length;
         if (m==ZYDIS_MNEMONIC_CALL && ins.meta.branch_type==ZYDIS_BRANCH_TYPE_NEAR) {
-            if (!image.contiguous_code(target,off)) return 0;
+            if (!image.contiguous_code(target,off)) return {};
             std::optional<std::uint32_t> direct;
             if (ins.raw.imm[0].is_relative) {
                 const auto dest=std::int64_t(target)+off+ins.raw.imm[0].value.s;
-                if (dest<0 || dest>=image.pe.image_size) return 0;
+                if (dest<0 || dest>=image.pe.image_size) return {};
                 direct=static_cast<std::uint32_t>(dest);
             }
             const auto slot=image.is_elf() ? elf_slot(ip,direct) : direct ? thunk_slot(*direct) : transfer_slot(ip,false);
-            return classify(slot)==Stop::None ? 0 : static_cast<std::uint32_t>(slot);
+            if (classify(slot)==Stop::None) return {};
+            return {static_cast<std::uint32_t>(slot),stack};
         }
         if (m==ZYDIS_MNEMONIC_ENDBR64 || m==ZYDIS_MNEMONIC_NOP) continue;
         if (ins.operand_count_visible!=2 || ops[0].type!=ZYDIS_OPERAND_TYPE_REGISTER ||
-            (ops[0].size!=32 && ops[0].size!=64)) return 0;
+            (ops[0].size!=32 && ops[0].size!=64)) return {};
         const auto reg=ZydisRegisterGetLargestEnclosing(ZYDIS_MACHINE_MODE_LONG_64,ops[0].reg.value);
         if (reg!=ZYDIS_REGISTER_RAX && reg!=ZYDIS_REGISTER_RCX && reg!=ZYDIS_REGISTER_RDX &&
             reg!=ZYDIS_REGISTER_R8 && reg!=ZYDIS_REGISTER_R9 &&
-            !(image.sysv_abi() && (reg==ZYDIS_REGISTER_RDI || reg==ZYDIS_REGISTER_RSI))) return 0;
-        if (m==ZYDIS_MNEMONIC_LEA && ops[1].type==ZYDIS_OPERAND_TYPE_MEMORY) continue;
+            !(image.sysv_abi() && (reg==ZYDIS_REGISTER_RDI || reg==ZYDIS_REGISTER_RSI))) return {};
+        // The exit itself stays known even if argument setup uses the
+        // caller's stack. Only a frame-elision proof needs this fact.
+        if (m==ZYDIS_MNEMONIC_LEA && ops[1].type==ZYDIS_OPERAND_TYPE_MEMORY) {
+            stack|=gpr_number(ops[1].mem.base)==4 || gpr_number(ops[1].mem.index)==4;
+            continue;
+        }
+        if (ops[1].type==ZYDIS_OPERAND_TYPE_REGISTER) stack|=gpr_number(ops[1].reg.value)==4;
         if (m==ZYDIS_MNEMONIC_MOV && (ops[1].type==ZYDIS_OPERAND_TYPE_REGISTER ||
                                      ops[1].type==ZYDIS_OPERAND_TYPE_IMMEDIATE)) continue;
         if (m==ZYDIS_MNEMONIC_XOR && ops[1].type==ZYDIS_OPERAND_TYPE_REGISTER &&
             ops[0].reg.value==ops[1].reg.value) continue;
-        return 0;
+        return {};
     }
-    return 0;
+    return {};
 }
 
 // A branching wrapper may converge on an exit or a closed loop. Follow both

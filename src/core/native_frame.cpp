@@ -409,7 +409,7 @@ bool fixed_access(const Image &image,U32 ip,const FunctionOp &op,const Frame &st
 std::vector<U32> frame_rows(const Image &image,const FunctionCode &code,Callees &checks,unsigned &depth) {
     const bool sysv=image.sysv_abi();
     unsigned all=0,slots=0;
-    bool call=false,allocated=false,padding=false,initial=true,keep_stack=false;
+    bool call=false,allocated=false,padding=false,initial=true,keep_stack=false,detached=false;
     for (const auto &[ip,op]:code.ops) {
         if (op.ins.mnemonic==ZYDIS_MNEMONIC_PUSH) {
             const auto reg=saved_register(op);
@@ -585,7 +585,15 @@ std::vector<U32> frame_rows(const Image &image,const FunctionCode &code,Callees 
                     }
                     if (op.no_return) break;
                 }
-                if (ins.meta.category==ZYDIS_CATEGORY_COND_BR || ins.meta.category==ZYDIS_CATEGORY_UNCOND_BR) {
+                if (op.exit_import) {
+                    // An external throw arm has no normal successor. Only
+                    // fall through with a complete Win64 call frame. Never
+                    // hide stack state passed to the exit as an argument.
+                    if (!fixed || slots || state.closing || state.padding || op.exit_stack ||
+                        state.active!=all || state.allocation<32 || (state.count*8+state.allocation)%16!=8)
+                        return {};
+                    detached=true;
+                } else if (ins.meta.category==ZYDIS_CATEGORY_COND_BR || ins.meta.category==ZYDIS_CATEGORY_UNCOND_BR) {
                     if (!op.direct && !code.switches.empty()) {
                         const auto table=code.switches.find(ip);
                         if (table!=code.switches.end()) {
@@ -635,7 +643,7 @@ std::vector<U32> frame_rows(const Image &image,const FunctionCode &code,Callees 
     }
     if (!exited || visited!=code.ops.size()) return {};
     if (recursive.plain && (recursive.available==UINT32_MAX || recursive.needed>recursive.available)) return {};
-    if ((depth || recursive.plain) && !slots && !checked_slots(image,code,all,call,offsets,true,bool(recursive))) return {};
+    if ((depth || recursive.plain || detached) && !slots && !checked_slots(image,code,all,call,offsets,true,bool(recursive))) return {};
     if (keep_vectors) {
         if (keep_stack || !vector_depth || (depth && depth!=vector_depth)) return {};
         depth=vector_depth;

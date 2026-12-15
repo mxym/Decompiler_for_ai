@@ -630,7 +630,9 @@ void analyze_flags(const Image &image,FunctionCode &code) {
             code.guard_entries_known() && !image.project &&
             (*op.direct<code.ops.begin()->first || *op.direct>=*code.bound) &&
             flags_test(op.ins.mnemonic) && !(op.ins.attributes&special_prefix)) {
-            op.exit_import=exits.branch_exit(*op.direct,exit_budget);
+            const auto exit=exits.branch_exit(*op.direct,exit_budget);
+            op.exit_import=exit.slot;
+            op.exit_stack=exit.stack;
             if (op.exit_import) {
                 code.has_targets=true;
                 return 0;

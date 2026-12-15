@@ -117,6 +117,39 @@ def detached_exits(exe, root):
     s = inspect("target-carry", fall="11 d0 c3")
     assert "test ecx" in s and "adc eax" in s, s
 
+    # A detached throw still needs a valid Win64 call frame. Its setup
+    # can also use an address derived from RSP even though the import
+    # itself is known and does not return normally.
+    def frame_view(setup, info="01 05 02 00 05 32 01 30", change="", project=""):
+        pre = bytes.fromhex(setup)
+        data = fixture(bytes.fromhex("c3 90 90 90") + pre + branch(0xe8, 0x1044+len(pre), 0x10d0),
+                       dll="libstdc++-6.dll", name="_ZSt20__throw_length_errorPKc")
+        start = bytes.fromhex("53 48 83 ec 20 " + change + "85 c9 0f 85")
+        body = start + struct.pack("<i", 0x44-len(start)-4) + bytes.fromhex("89 d0 48 83 c4 20 5b c3")
+        data[0x200:0x200+len(body)] = body
+        struct.pack_into("<III", data, 0x500, 0x1000, 0x1000+len(body), 0x21c0)
+        record = bytes.fromhex(info)
+        data[0x5c0:0x5c0+len(record)] = record
+        path = root/"frame-exit.exe"
+        path.write_bytes(data)
+        brief, raw, full, repeat = run(exe, path, [
+            "explain entry", "function-asm entry", "decompile entry", "explain entry"], project)
+        assert brief == repeat and "jnz +0x1044" in text(raw)
+        assert "push rbx" in text(raw) and "pop rbx" in text(raw)
+        assert "push(rbx)" in text(full) and "pop(rbx)" in text(full)
+        return text(brief)
+
+    for setup in ("", "48 89 d1", "48 8d 0d 35 10 00 00", "31 c9"):
+        s = frame_view(setup)
+        assert "__throw_length_error via +0x1044" in s and "rsp" not in s and "push" not in s, s
+    for setup in ("48 89 e1", "89 e1", "48 8d 4c 24 20", "67 8d 4c 24 20", "48 89 e0 48 8d 48 10"):
+        s = frame_view(setup)
+        assert "__throw_length_error via +0x1044" in s and "push" in s and "pop" in s, s
+    for s in (frame_view("", ""), frame_view("", "01 05 02 00 05 42 01 30"),
+              frame_view("", "09 05 02 00 05 32 01 30"), frame_view("", change="48 89 e2 "),
+              frame_view("11 d0"), frame_view("", project="1000 ; keep original save\n")):
+        assert "push" in s and "pop" in s, s
+
     # A versioned ELF import uses its own contract, even when a symbol
     # from a different library has the same visible label.
     for indirect, call in ((True, "ff 15 b7 22 00 00"), (False, "e8 28 00 00 00")):

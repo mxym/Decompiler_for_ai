@@ -140,6 +140,7 @@ struct FunctionOp {
     bool non_branch_entry : 1 = false;
     bool index_checked : 1 = false;
     bool fixed_index : 1 = false;
+    bool exit_stack : 1 = false;
     // An intact integer input, used either as a memory base or as an
     // exact-width register read. A zero slot keeps the physical register.
     std::array<std::uint8_t,2> object_inputs{};
