@@ -66,7 +66,11 @@ def check(exe, root):
     # Only contiguous, independent transfers of the same width form a
     # list. It lists offsets in execution order, even for descending runs.
     for setup, want in (("48 89 7b 10 48 89 73 18 4c 89 63 20", "[rbx+16..32]=rdi,rsi,r12"),
-                        ("8b 73 14 8b 7b 10 44 8b 63 0c", "esi,edi,r12d=[rbx+20..12]")):
+                        ("8b 73 14 8b 7b 10 44 8b 63 0c", "esi,edi,r12d=[rbx+20..12]"),
+                        ("89 73 14 89 7b 10 89 73 0c", "[rbx+20..12]=esi,edi,esi"),
+                        ("c7 43 10 00 00 00 00 89 73 14 c7 43 18 ff ff ff ff", "mem32[rbx+16..24]=0,esi,-1"),
+                        ("48 c7 03 ff ff ff ff 48 c7 43 08 00 00 00 00 48 89 73 10",
+                         "mem64[rbx+0..16]=-1,0,rsi")):
         full,brief=pe(setup, note="")
         assert want in brief and ".." not in full,(full,brief)
         at=brief.splitlines().index(want)
@@ -75,7 +79,9 @@ def check(exe, root):
     for setup in ("48 89 7b 10 48 89 73 18", "48 89 7b 10 48 89 73 20 4c 89 63 28",
                   "48 89 7b 10 89 73 18 4c 89 63 20", "8b 5b 14 8b 7b 10 44 8b 63 0c",
                   "8b 73 14 8b 73 10 44 8b 63 0c", "48 89 7b 10 48 89 71 18 4c 89 63 20",
-                  "48 89 7b 10 48 89 74 43 18 4c 89 63 20"):
+                  "48 89 7b 10 48 89 74 43 18 4c 89 63 20",
+                  "c7 43 10 00 00 00 00 89 73 14 c7 43 1c ff ff ff ff",
+                  "48 c7 03 ff ff ff ff c7 43 08 00 00 00 00 48 89 73 10"):
         small=pe(setup,note="")[1]
         assert ".." not in small,small
 
@@ -410,8 +416,14 @@ def check_call_bytes(exe, root):
     second, full, raw = install(b"total %u")
     assert text(full).count('/* "total %u" */') == 1 and text(full).count("image+0x2000") == 2, full
     assert text(second) == text(full).splitlines()[1] and "total %u" not in text(raw), (second, raw)
+    for label in (b"long output label", b"complete " + b"q"*39):
+        second, full, raw = install(label)
+        preview = '/* "' + label.decode() + '" */'
+        assert text(full).count(preview) == 1 and preview not in text(second) and preview not in text(raw)
     for args in ((b"total %u", True), (b"total %u", False, "48 8b 15"),
-                 (b"cost */ today",), (b"long output label",), (b"@@@",)):
+                 (b"cost */ today",), (b"complete " + b"q"*40,), (b"@@@",),
+                 (b"paths with spaces/src/accounts.c",), (b"lib\\billing docs\\entry.c",),
+                 (b"long_internal_build_tag",)):
         assert '/* "' not in text(install(*args)[1])
 
     # A caller can have a complete PDB signature even when the callee

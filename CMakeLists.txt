@@ -41,6 +41,7 @@ add_library(dfa_core STATIC
     src/core/native_cache.cpp
     src/core/native_call.cpp
     src/core/native_callsite.cpp
+    src/core/native_constant.cpp
     src/core/native_cppname.cpp
     src/core/native_frame.cpp
     src/core/native_decompile.cpp

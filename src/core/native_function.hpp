@@ -103,6 +103,9 @@ struct FunctionOp {
     ZydisDecodedOperand ops[ZYDIS_MAX_OPERAND_COUNT_VISIBLE];
     std::optional<std::uint32_t> direct;
     ZyanU32 live_flags_after = 0;
+    // Additional address fact only. Keep the encoded operands for asm,
+    // register liveness and source queries in the same session.
+    std::int32_t index_displacement = 0;
     FunctionOp *destination = nullptr;
     const OperandNames *names = nullptr;
     std::uint32_t incoming = 0;
@@ -127,6 +130,8 @@ struct FunctionOp {
     bool inline_guard : 1 = false;
     bool no_return : 1 = false;
     bool non_branch_entry : 1 = false;
+    bool index_checked : 1 = false;
+    bool fixed_index : 1 = false;
     // An intact integer input, used either as a memory base or as an
     // exact-width register read. A zero slot keeps the physical register.
     std::array<std::uint8_t,2> object_inputs{};
@@ -228,6 +233,7 @@ struct FunctionCode {
     }
 };
 
+void resolve_index(const Image &image,FunctionCode &code,decltype(FunctionCode::ops)::iterator it);
 std::string format_flow_instruction(const Image &image, std::uint32_t rva, unsigned length,
                                     std::optional<std::uint32_t> direct);
 bool comparison_supported(const FunctionOp &op,ZydisMnemonic branch);
@@ -238,7 +244,7 @@ std::optional<std::string> comparison_condition(ZydisMnemonic operation, ZydisMn
                                                 std::string left, std::string right,
                                                 std::optional<std::uint64_t> immediate={},bool inverse=false);
 bool independent_result(const FunctionCode &code,bool include_jumps=false,bool include_conditions=false);
-std::optional<std::string> leaf_return(const FunctionCode &code, std::uint32_t entry, bool sysv,
+std::optional<std::string> leaf_return(FunctionCode &code, std::uint32_t entry, bool sysv,
                                        std::vector<NativeLine> &fields,const Image *image=nullptr,
                                        unsigned declared_width=0);
 std::vector<NativeLine> field_stores(const FunctionCode &code,std::uint32_t entry,bool sysv);

@@ -896,7 +896,10 @@ def check_explain_cases(exe, directory, program):
     assert full["vector_raw"].count("asm { ")==3
     assert "mem64[rcx]..[rcx+24]=rdx" in auto["fill"] and full["fill"].count(" = rdx;")==4
     assert "mem32[rcx+8]..[rcx]=0" in auto["zero"]
-    assert all(".." not in auto[name] for name in ("different","side_entry"))
+    # A list must spell out the different final value. An interior entry
+    # makes even an identical-value range unsafe to combine.
+    assert "[rcx+0..8]=edx,edx,r8d" in auto["different"] and full["different"].count("mem32") == 3
+    assert "mem32[rcx]..[rcx+8]=edx" not in auto["different"] and ".." not in auto["side_entry"]
     assert "repeat 320 { eax+=3 }" in auto["update_run"]
     assert "repeat 12 { xmm0.f64+=xmm1.f64 }" in auto["fp_run"]
     assert "repeat" not in auto["changed"] and "repeat" not in auto["read_run"]

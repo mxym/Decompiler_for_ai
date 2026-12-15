@@ -119,6 +119,35 @@ def check_division(exe, path):
         assert " / " not in row and " % " not in row, row
 
 
+def check_masks(exe, path):
+    # The same proof applies after a control-flow join and on the leaf path.
+    # An arithmetic right shift can fill the high bits with ones.
+    expressions = [
+        "8b 45 fc c1 e8 18 25 ff 00 00 00",
+        "8b 45 fc 25 ff ff ff 00 c1 e0 08",
+        "8b 45 fc c1 f8 18 25 ff 00 00 00",
+        "8b 45 fc 25 fb ff ff 00 c1 e0 08",
+        "8b 45 fc 25 07 00 00 00 25 0f 00 00 00",
+        "b8 00 00 00 80 c1 e8 1f",
+        "b8 00 00 00 80 c1 f8 1f",
+    ]
+    variants = [cost.replace("8b 45 fc 01 c0", code) for code in expressions]
+    right, left, sign, hole, pair, one, minus = [s.splitlines()[-1] for s in bodies(exe, path, variants)]
+    assert ">> 24" in right and "&" not in right, right
+    assert "<< 8" in left and "&" not in left, left
+    assert ">> 24" in sign and "& 255" in sign, sign
+    assert "& 0xfffffb" in hole, hole
+    assert "& 7" in pair and "& 15" not in pair, pair
+    assert (one, minus) == ("return 1", "return 0xffffffff"), (one, minus)
+    zero, signed, reduced, exact, hole, flags = bodies(exe, path, [
+        "0f b6 01 25 ff 00 00 00 c3", "0f be 01 25 ff 00 00 00 c3",
+        "8b 01 c1 e8 18 25 ff 00 00 00 c3", "8b 01 c1 f8 18 25 ff 00 00 00 c3",
+        "8b 01 c1 e8 18 25 fd 00 00 00 c3", "8b 01 83 e0 07 83 e0 06 c3"])
+    assert zero == "return mem8[arg1]" and "& 255" in signed, (zero, signed)
+    assert reduced.count("mem32") == 1 and ">> 24" in reduced and "&" not in reduced, reduced
+    assert "& 255" in exact and "& 253" in hole and "& 6" in flags, (exact, hole, flags)
+
+
 def check_flow(exe, path):
     # Each right hand side must see the previous iteration's values.
     fib = (start+"89 4d 10 c7 45 fc 03 00 00 00 c7 45 f4 01 00 00 00 c7 45 f8 00 00 00 00 eb 10 "
@@ -430,6 +459,7 @@ if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as folder:
         exe, path = Path(sys.argv[1]).resolve(), Path(folder)/"ssa.dll"
         check_division(exe, path)
+        check_masks(exe, path)
         check_flow(exe, path)
         check_indexed(exe, path)
         check_wide_indices(exe, path)

@@ -1,6 +1,7 @@
 """Proven access paths, call results and table expressions from x86-64 code."""
 import json
 import os
+import random
 from pathlib import Path
 import struct
 import subprocess
@@ -486,7 +487,137 @@ def check_bound_helpers(exe, root):
         assert "partial: callee" in row["scope"] and reason in row["scope"], row
 
 
+def check_index_arithmetic(exe, root):
+    # Independent bit-vector oracle. Keep a small final displacement so
+    # every computed address also has an exact, printable field offset.
+    rng = random.Random(91871)
+
+    def step(w, x):
+        mask = (1 << w) - 1
+        sign = 1 << (w - 1)
+        x &= mask
+        imm = rng.getrandbits(8)
+        value = imm if imm < 128 else imm - 256
+        n = imm & (w - 1)
+        opcode, out = rng.choice([
+            ("6b c0", x * value), ("83 c0", x + value), ("83 e8", x - value),
+            ("83 e0", x & value), ("83 c8", x | value), ("83 f0", x ^ value),
+            ("c1 e0", x << n), ("c1 e8", x >> n), ("c1 f8", ((x ^ sign) - sign) >> n),
+        ])
+        return bytes.fromhex(("48 " if w == 64 else "") + opcode) + bytes([imm]), out & mask
+
+    def sample():
+        x = rng.getrandbits(64)
+        code = b"\x48\xb8" + struct.pack("<Q", x)
+        for _ in range(rng.randrange(1, 10)):
+            op, x = step(rng.choice([32, 64]), x)
+            code += op
+        disp, shift = rng.randrange(97), rng.randrange(4)
+        code += b"\x25\xff\x00\x00\x00\x8b\x44" + bytes([shift * 64 + 1, disp, 195])
+        return code, ((x & 255) << shift) + disp
+
+    cases = [sample() for _ in range(4096)]
+    data, ips = program([b"\xc3"] + [code for code, _ in cases])
+    path = root/"arithmetic.dll"
+    path.write_bytes(data)
+    commands = "".join(f"fields {ip:x}\nexplain {ip:x}\n" for ip in ips[1:])
+    raw = subprocess.check_output([exe, path, "--session-compact", "--gpu=off"],
+                                  input=commands.encode(), timeout=60)
+    lines = raw.splitlines()
+    assert len(lines) == 2 * len(cases)
+    for i, (code, d) in enumerate(cases):
+        field, body = (json.loads(r)["lines"] for r in lines[2*i:2*i+2])
+        expect = f"return mem32[arg1 + {d}]" if d else "return mem32[arg1]"
+        assert [r["text"] for r in field] == [f"arg1+0x{d:x} read32"], (code.hex(), d, field)
+        assert [r["text"] for r in body] == [expect], (code.hex(), d, body)
+
+
+def check_literal_indices(exe, root):
+    path = root/"offsets.dll"
+    seed, product = "b8 04 00 00 00 ", "48 6b c0 05 "
+    load, scaled = "8b 04 01 c3", "8b 44 81 08 c3"
+    fixed = [
+        (seed + product + load, 20),
+        ("31 c0 " + scaled, 8),
+        ("b8 ff ff ff ff 48 63 c0 " + scaled, 4),  # MOVSXD, not a 32-bit move
+        ("48 c7 c0 fe ff ff ff 48 6b c0 fd " + load, 6),
+        ("b8 ff ff ff ff 83 c0 03 " + scaled, 16),  # 32-bit wrap
+        (seed + "c1 e0 23 " + scaled, 136),          # masked shift count
+        ("48 c7 c0 f8 ff ff ff 48 c1 f8 02 " + scaled, 0),
+        ("48 c7 c0 ff ff ff ff 48 c1 e0 3f 8b 04 41 c3", 0),  # scale wraps
+        ("b8 01 05 00 00 0f b6 c4 " + scaled, 28),  # AH
+        (seed + "48 8d 44 40 fc " + load, 8),
+        (seed + "ba 05 00 00 00 48 01 d0 " + scaled, 44),
+        ("45 85 c0 74 09 b8 03 00 00 00 ff c0 eb 05 " + seed + scaled, 24),  # 3+1 vs 4
+        ("48 83 fa 05 75 05 8b 44 91 08 c3 31 c0 c3", 28),  # fall-through equality
+        ("48 83 fa 05 74 03 31 c0 c3 8b 44 91 08 c3", 28),  # taken equality
+        ("48 85 d2 75 05 8b 44 91 08 c3 31 c0 c3", 8),
+        ("83 fa 05 75 08 48 63 c2 8b 44 81 08 c3 31 c0 c3", 28),  # explicit extension
+        ("48 83 fa ff 75 05 8b 44 91 08 c3 31 c0 c3", 4),
+    ]
+    dynamic = [
+        ("85 d2 74 05 " + seed + load, "rax"),       # bypassed definition
+        (seed + "85 d2 74 02 ff c0 " + load, "rax"), # different definitions
+        (seed + "b4 01 " + load, "rax"),             # partial overwrite
+        ("ba 04 00 00 00 99 8b 04 11 c3", "rdx"),   # implicit CDQ output
+        (seed + "0f 45 c2 " + scaled, "rax*4"),      # conditional write
+        ("b8 ff ff ff ff " + scaled, "rax*4"),      # unsigned offset too large
+        (seed + "90 "*16 + load, "rax"),             # outside the local budget
+        ("83 fa 05 75 05 8b 44 91 08 c3 31 c0 c3", "rdx*4"),    # cmp edx does not write RDX
+        ("48 83 fa 05 74 05 8b 44 91 08 c3 31 c0 c3", "rdx*4"), # inequality
+        ("45 85 c0 74 04 48 83 fa 05 75 05 8b 44 91 08 c3 31 c0 c3", "rdx*4"), # skipped CMP
+        ("48 83 fa 07 74 06 48 83 fa 05 75 05 8b 44 91 08 c3 31 c0 c3", "rdx*4"),
+        ("b8 03 00 00 00 8b 14 81 ff c0 75 f9 c3", "rax*4"),  # loop-carried value
+    ]
+    extra = [seed + product + tail for tail in (
+        "8b 04 01 0f 90 c2 c3",                       # IMUL sets OF for SETO
+        "48 8b 4c 24 08 " + load,                     # independent base reload
+        "8b 14 01 89 51 14 c3",                       # same field at a literal address
+        "8b 14 01 01 d0 c3",                          # live index after the load
+    )]
+    data, ips = program([b"\xc3"] + [bytes.fromhex(x) for x, _ in fixed+dynamic]
+                        + [bytes.fromhex(x) for x in extra])
+    path.write_bytes(data)
+    at = ips[1]
+    def ask(commands, *options):
+        raw = subprocess.check_output([exe, path, "--session-compact", *options],
+                                      input=("\n".join(commands)+"\n").encode(), timeout=30)
+        result = list(map(json.loads, raw.splitlines()))
+        assert len(commands) == len(result) and all("lines" in r for r in result), result
+        return ["\n".join(x["text"] for x in r["lines"]) for r in result]
+
+    results = ask([f"fields {ip:x}" for ip in ips[1:]])
+    for (code, offset), field in zip(fixed, results):
+        assert field == f"arg1+0x{offset:x} read32", (code, field)
+    for (code, reg), field in zip(dynamic, results[len(fixed):]):
+        assert field.startswith(f"arg1[{reg}]"), (code, field)
+    assert results[-2].startswith("arg1+0x14 read/write32 write@"), results[-2]
+    guarded = ips[1+next(i for i,(code,_) in enumerate(fixed) if code.startswith("48 83 fa 05 75"))]
+    brief, field, assembly = ask([f"{name} {guarded:x}" for name in ("explain", "fields", "function-asm")])
+    assert "arg2 != 5" in brief and "mem32[arg1 + 28]" in brief and field == "arg1+0x1c read32", (brief, field)
+    assert "rdx*4" in assembly and "cmp rdx" in assembly, assembly
+    flags, reload, _, reuse = ask([f"explain {ip:x}" for ip in ips[-4:]])
+    assert "imul" in flags and "seto" in flags, flags
+    assert "[rsp+8]" in reload and "[rcx+20]" in reload and "rax*=" not in reload, reload
+    assert "20 + mem32[arg1 + 20]" in reuse, reuse
+
+    # Reordering queries must not change the machine operands or lose a
+    # declared field. The constant belongs to the use, never to the SIB.
+    cmds = [f"{name} {at:x}" for name in ("function-asm", "fields", "explain", "decompile", "function-asm")]
+    raw, field, brief, full, again = ask(cmds)
+    assert raw == again and "imul" in raw and "rcx+rax" in raw, raw
+    assert field == results[0] and brief == "return mem32[arg1 + 20]" and brief in full, (brief, full)
+    project = root/"layout.dfa"
+    project.write_text(f"{at:x} u32 invoice(Bill* p)\nBill+20 u32 rate\n")
+    for order in (cmds, cmds[::-1]):
+        views = dict(zip(order, ask(order, f"--project={project}")))
+        assert views[cmds[1]] == "p->rate +0x14 read32" and views[cmds[2]] == "return p->rate", views
+        assert views[cmds[0]] == raw, views
+
+
 def check(exe, root):
+    check_literal_indices(exe, root)
+    check_index_arithmetic(exe, root)
     check_bound_helpers(exe, root)
     check_home_inputs(exe, root)
     check_object_inputs(exe, root)

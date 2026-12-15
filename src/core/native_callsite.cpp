@@ -1049,7 +1049,9 @@ bool external_jump(const Image &image,const FunctionCode &code,U32 entry,const B
 // first occurrence once for the whole function, independently of paging.
 struct Previews {
     std::array<U32,8> used{};
-    unsigned count=0,probes=16;
+    // Spend the same per-function byte allowance on fewer, clearer
+    // labels when calls carry descriptions longer than a short name.
+    unsigned count=0,probes=16,remaining=18*8;
     void select(const Image &image,std::span<const BodyRow> assigned,BodyRow &row) {
         for (unsigned i=0;i<assigned.size() && count<used.size() && probes;++i) {
             const auto &op=*assigned[i].op;
@@ -1060,11 +1062,16 @@ struct Previews {
             const auto addr=xref::static_address(image,assigned[i].rva,op.ins,op.ops[1]);
             if (!addr || std::find(used.begin(),used.begin()+count,*addr)!=used.begin()+count) continue;
             const auto literal=image.literal(*addr);
-            if (literal.empty() || literal.size()>18 ||
+            // Long pathnames and symbol names obscure the actual arguments.
+            // Reserve the larger allowance for readable phrases.
+            if (literal.empty() || literal.size()>50 || literal.size()>remaining ||
+                (literal.size()>18 && (literal.find(' ')==literal.npos ||
+                 literal.find('/')!=literal.npos || literal.find("\\\\")!=literal.npos)) ||
                 std::none_of(literal.begin(),literal.end(),[](unsigned char c) {
                     return (c>='a' && c<='z') || (c>='A' && c<='Z') || (c>='0' && c<='9') || c>=128;
                 })) continue;
             used[count++]=*addr;
+            remaining-=static_cast<unsigned>(literal.size());
             row.preview_input=i+1;
             break;
         }

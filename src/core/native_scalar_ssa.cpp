@@ -1,6 +1,7 @@
 #include "native_leaf_slots.hpp"
 #include "native_project.hpp"
 #include "native_quotient.hpp"
+#include "native_integer.hpp"
 #include "native_xref_decode.hpp"
 #include <bit>
 #include <algorithm>
@@ -21,7 +22,7 @@ using It=ScalarFrame::Iterator;
 constexpr Mask bit(unsigned i) { return Mask{1}<<i; }
 constexpr unsigned none=UINT32_MAX;
 constexpr unsigned reg_count=16, locations=64, max_blocks=63;
-constexpr Mask mask(unsigned width) { return UINT64_MAX>>(64-width); }
+constexpr Mask mask(unsigned width) { return fixed_width::low(width); }
 unsigned reg_id(Reg r) {
     if (r>=ZYDIS_REGISTER_AH && r<=ZYDIS_REGISTER_BH) return none;
     const auto id=gpr_number(r);
@@ -454,8 +455,12 @@ struct Builder {
             if (sign && (value&bit(v.width-1))) value|=~mask(v.width);
             return literal(bits,value);
         }
-        if (bits<v.width && (v.kind==Kind::Extend || v.kind==Kind::Sign) && nodes[v.a].width>=bits)
-            return convert(v.a,bits);
+        if (bits<v.width) {
+            if (v.kind==Kind::Extend || v.kind==Kind::Sign)
+                return convert(v.a,bits,v.kind==Kind::Sign);
+            if (v.kind==Kind::Binary && v.op==ZYDIS_MNEMONIC_AND && nodes[v.b].kind==Kind::Constant &&
+                !(mask(bits)&~nodes[v.b].value)) return convert(v.a,bits);
+        }
         return add({bits<v.width ? Kind::Truncate : sign ? Kind::Sign : Kind::Extend,bits,pc,id});
     }
     Id read(Id id,unsigned width) {
@@ -601,15 +606,17 @@ struct Builder {
         if (!a || !b) return 0;
         const auto &x=nodes[a],&y=nodes[b];
         if (x.kind==Kind::Constant && y.kind==Kind::Constant) {
-            const auto l=x.value,r=y.value;
-            switch (op) {
-            case ZYDIS_MNEMONIC_ADD:return literal(width,l+r);
-            case ZYDIS_MNEMONIC_SUB:return literal(width,l-r);
-            case ZYDIS_MNEMONIC_IMUL:return literal(width,l*r);
-            case ZYDIS_MNEMONIC_AND:return literal(width,l&r);
-            case ZYDIS_MNEMONIC_OR:return literal(width,l|r);
-            case ZYDIS_MNEMONIC_XOR:return literal(width,l^r);
-            default:break;
+            if (auto value=fixed_width::fold(op,width,x.value,y.value)) return literal(width,*value);
+        }
+        if (x.width==width && y.kind==Kind::Constant) {
+            if (op==ZYDIS_MNEMONIC_AND && x.kind==Kind::Extend &&
+                !(mask(nodes[x.a].width)&~y.value)) return a;
+            if (x.kind==Kind::Binary && nodes[x.b].kind==Kind::Constant) {
+                const auto n=nodes[x.b].value;
+                if (op==ZYDIS_MNEMONIC_AND && ((x.op==ZYDIS_MNEMONIC_AND && !(n&~y.value)) ||
+                    fixed_width::redundant_mask(x.op,width,n,y.value,false))) return a;
+                if (x.op==ZYDIS_MNEMONIC_AND && fixed_width::redundant_mask(op,width,y.value,n,true))
+                    return add({Kind::Binary,width,pc,x.a,b,0,op});
             }
         }
         if (constant(b,0) && (op==ZYDIS_MNEMONIC_ADD || op==ZYDIS_MNEMONIC_SUB || op==ZYDIS_MNEMONIC_OR ||
@@ -917,13 +924,14 @@ struct Builder {
                 v[0].type==ZYDIS_OPERAND_TYPE_REGISTER && v[1].type==ZYDIS_OPERAND_TYPE_REGISTER &&
                 v[0].reg.value==v[1].reg.value) result=literal(w,0);
             else {
-                auto a=src(i-1),b=src(i);
+                const auto a=src(i-1);
+                Id b;
                 if (m==ZYDIS_MNEMONIC_SHL || m==ZYDIS_MNEMONIC_SHR || m==ZYDIS_MNEMONIC_SAR) {
                     if (v[i].type!=ZYDIS_OPERAND_TYPE_IMMEDIATE) return false;
                     const auto n=v[i].imm.value.u&(w==64 ? 63 : 31);
                     if (n>=w) return false;
                     b=literal(w,n);
-                }
+                } else b=src(i);
                 result=binary(m,w,a,b);
             }
             s.left=s.right=0;

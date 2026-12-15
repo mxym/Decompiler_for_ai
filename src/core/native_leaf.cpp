@@ -2,6 +2,7 @@
 #include "native_leaf_slots.hpp"
 #include "native_call.hpp"
 #include "native_decode.hpp"
+#include "native_integer.hpp"
 #include "native_project.hpp"
 #include "native_quotient.hpp"
 #include "native_xmm.hpp"
@@ -78,6 +79,10 @@ std::string cast(unsigned bits, const std::string &v, bool sign = false) {
     return (sign ? "i" : "u") + std::to_string(bits) + "(" + v + ")";
 }
 std::string number(std::uint64_t n) { return n<1000 ? std::to_string(n) : "0x"+hex_rva(n); }
+Value literal_value(unsigned bits,std::uint64_t n) {
+    n&=width_mask(bits);
+    return Value{number(n),bits,{},0,Atom,n,false,64,true};
+}
 Value choice(unsigned bits,std::string condition,std::uint64_t yes,std::uint64_t no) {
     yes&=width_mask(bits);
     no&=width_mask(bits);
@@ -111,10 +116,14 @@ const std::string &expression(const Value &v) {
 }
 Value narrow(Value v, unsigned bits) {
     if (v.width > bits) {
+        if (v.literal) return literal_value(bits,v.maximum);
         if (v.maximum<=width_mask(bits)) {
             v.width=bits;
+            // A logical high-half shift can also fit in a dword. The
+            // following signed correction still needs its product proof.
             if (bits!=32 || !v.division || (v.division->step!=Division::SignBit &&
-                v.division->step!=Division::UnsignedMultiple && v.division->step!=Division::UnsignedHigh))
+                v.division->step!=Division::SignedHigh && v.division->step!=Division::UnsignedMultiple &&
+                v.division->step!=Division::UnsignedHigh))
                 v.division.reset();
             return v;
         }
@@ -413,6 +422,7 @@ struct State {
     const FunctionOp *early_restore=nullptr;
     const CallFrame *call=nullptr;
     const Image *image=nullptr;
+    FunctionCode *branch_facts=nullptr;
     const Project *sysv_inputs=nullptr;
     const Project *input_names=nullptr;
     const Project *shift_names=nullptr;
@@ -502,12 +512,7 @@ std::optional<Value> operand(const State &s, const ZydisDecodedOperand &op, unsi
             arg.mark_input(s.shift_names->parameter(s.entry,static_cast<unsigned>(index-1)).bits);
         return narrow(std::move(arg),op.size);
     }
-    if (op.type == ZYDIS_OPERAND_TYPE_IMMEDIATE) {
-        auto n = op.imm.value.u;
-        if (bits < 64)
-            n &= (UINT64_C(1) << bits) - 1;
-        return Value{number(n),bits,{},0,Atom,n,false,64,true};
-    }
+    if (op.type == ZYDIS_OPERAND_TYPE_IMMEDIATE) return literal_value(bits,op.imm.value.u);
     return {};
 }
 struct Relation {
@@ -752,10 +757,13 @@ std::optional<Value> address(const State &s, const FunctionOp &op, bool load = f
     std::uint64_t maximum=0;
     std::optional<Division> scaled;
     const bool shared=mem.base!=ZYDIS_REGISTER_NONE && mem.base==mem.index;
+    auto d=mem.disp.value;
     if (mem.base != ZYDIS_REGISTER_NONE) {
         const auto base = load && s.sysv && mem.base==ZYDIS_REGISTER_RSP ? Value{"rsp",64} : read_reg(s, mem.base);
         if (!base)
             return {};
+        if (base->literal && (shared || mem.index==ZYDIS_REGISTER_NONE))
+            return literal_value(width,base->maximum*(shared ? 1+mem.scale : 1)+std::uint64_t(d));
         if (shared) {
             expr=low_term(*base,width,Product)+" * "+std::to_string(1+mem.scale);
             maximum=upper_product(base->maximum,1+mem.scale);
@@ -770,23 +778,35 @@ std::optional<Value> address(const State &s, const FunctionOp &op, bool load = f
         const auto idx = read_reg(s, mem.index);
         if (!idx)
             return {};
-        if (!expr.empty())
-            expr += " + ";
-        expr += low_term(*idx,width,mem.scale>1 ? Product : Sum);
-        if (mem.scale > 1)
-            expr += " * " + std::to_string(mem.scale);
-        maximum=upper_sum(maximum,upper_product(idx->maximum,mem.scale));
-        if (scaled) {
-            auto other=scaled_input(*idx,width,mem.scale);
-            if (other.dividend!=scaled->dividend) scaled.reset();
-            else scaled->multiplier=(scaled->multiplier+other.multiplier)&width_mask(width);
+        // A branch may restrict an otherwise symbolic argument to a
+        // single value at this instruction. Keep the original condition.
+        if (!idx->literal && width==64 && s.branch_facts && !op.index_checked) {
+            auto &code=*s.branch_facts;
+            const auto it=code.ops.find(ip);
+            if (it!=code.ops.end() && &it->second==&op) resolve_index(*s.image,code,it);
+        }
+        const auto offset=std::bit_cast<std::int64_t>(idx->maximum*mem.scale+std::uint64_t(d));
+        if (idx->literal && expr.empty()) return literal_value(width,std::uint64_t(offset));
+        const bool fixed=!idx->literal && s.branch_facts && op.fixed_index;
+        if (width==64 && (fixed || (idx->literal && offset>=INT32_MIN && offset<=INT32_MAX))) {
+            d=fixed ? op.index_displacement : offset;
+            scaled.reset();
+        } else {
+            if (!expr.empty()) expr += " + ";
+            expr += low_term(*idx,width,mem.scale>1 ? Product : Sum);
+            if (mem.scale > 1) expr += " * " + std::to_string(mem.scale);
+            maximum=upper_sum(maximum,upper_product(idx->maximum,mem.scale));
+            if (scaled) {
+                auto other=scaled_input(*idx,width,mem.scale);
+                if (other.dividend!=scaled->dividend) scaled.reset();
+                else scaled->multiplier=(scaled->multiplier+other.multiplier)&width_mask(width);
+            }
         }
     }
     if (scaled && scaled->multiplier>1 && scaled->multiplier<=INT32_MAX) {
         auto compact=scaled->dividend+" * "+std::to_string(scaled->multiplier);
         if (compact.size()<expr.size()) expr=std::move(compact);
     }
-    const auto d = mem.disp.value;
     if (d && !expr.empty()) {
         const auto magnitude = d < 0 ? 0 - static_cast<std::uint64_t>(d) : static_cast<std::uint64_t>(d);
         expr += (d < 0 ? " - " : " + ") + std::to_string(magnitude);
@@ -1235,6 +1255,10 @@ bool division_cdq(State &s) {
     return false;
 }
 Value sign_extend(const Value &v,unsigned width) {
+    if (v.literal) {
+        const auto sign=UINT64_C(1)<<(v.width-1);
+        return literal_value(width,(v.maximum^sign)-sign);
+    }
     auto input=signed_term(v);
     Value result{cast(width,input),width};
     // Reading EAX after MOVSXD sees the original dword. Keep the signed
@@ -1332,7 +1356,7 @@ std::optional<Value> compute(const FunctionOp &op, State &s,std::uint32_t ip=0,c
     const bool reg_dst=op.ops[0].type==ZYDIS_OPERAND_TYPE_REGISTER;
     if (reg_dst && (m == ZYDIS_MNEMONIC_XOR || m == ZYDIS_MNEMONIC_SUB) && op.ops[1].type == ZYDIS_OPERAND_TYPE_REGISTER &&
         op.ops[0].reg.value == op.ops[1].reg.value)
-        return Value{"0",width,{},0,Atom,0};
+        return literal_value(width,0);
     if (reg_dst && (m==ZYDIS_MNEMONIC_AND || m==ZYDIS_MNEMONIC_OR || m==ZYDIS_MNEMONIC_XOR)) {
         if (auto value=combine_predicates(op,s)) return value;
     }
@@ -1341,18 +1365,36 @@ std::optional<Value> compute(const FunctionOp &op, State &s,std::uint32_t ip=0,c
         a = source(1);
     if (!a)
         return {};
+    if (a->literal && (m==ZYDIS_MNEMONIC_INC || m==ZYDIS_MNEMONIC_DEC))
+        return literal_value(width,m==ZYDIS_MNEMONIC_INC ? a->maximum+1 : a->maximum-1);
     if (m==ZYDIS_MNEMONIC_INC || m==ZYDIS_MNEMONIC_DEC)
         return modular(width,low_term(*a,width,Sum)+(m==ZYDIS_MNEMONIC_INC ? " + 1" : " - 1"),Sum,
                        m==ZYDIS_MNEMONIC_INC ? upper_sum(a->maximum,1) : UINT64_MAX);
     if (m==ZYDIS_MNEMONIC_NEG)
         s.cmp=Comparison{{"0",width,{},0,Atom,0,false,64,true},*a,false};
-    if (m==ZYDIS_MNEMONIC_NEG || m==ZYDIS_MNEMONIC_NOT)
+    if (m==ZYDIS_MNEMONIC_NEG || m==ZYDIS_MNEMONIC_NOT) {
+        if (a->literal) return literal_value(width,m==ZYDIS_MNEMONIC_NEG ? 0-a->maximum : ~a->maximum);
         return Value{cast(width,(m==ZYDIS_MNEMONIC_NEG ? "-" : "~")+a->text),width};
+    }
     if (op.ins.operand_count_visible < 2)
         return {};
     const auto b=source(op.ins.operand_count_visible-1);
     if (!b)
         return {};
+    if (a->literal && b->literal) {
+        if (const auto result=fixed_width::fold(m,width,a->maximum,b->maximum)) {
+            if (m==ZYDIS_MNEMONIC_SUB) s.cmp=Comparison{*a,*b,false};
+            return literal_value(width,*result);
+        }
+    }
+    // maximum is an upper bound, not a bit mask. Every bit up to
+    // the highest possible bit must survive. A later field-name
+    // substitution can introduce a signed C type, even after MOVZX.
+    // Keep the mask unless the expression is free of such substitutions.
+    if (m==ZYDIS_MNEMONIC_AND && b->literal && !a->pending_bits &&
+        !s.shift_names && !s.input_names && !(s.image && s.image->project) &&
+        std::bit_width(a->maximum)<=static_cast<unsigned>(std::countr_one(b->maximum)))
+        return a;
     // Compilers often construct a fee or status by masking a borrow
     // and adding a base. Compute both alternatives at each written width.
     if (a->choice && b->literal && (m==ZYDIS_MNEMONIC_ADD || m==ZYDIS_MNEMONIC_SUB ||
@@ -1494,6 +1536,7 @@ std::optional<Value> compute(const FunctionOp &op, State &s,std::uint32_t ip=0,c
             "("+b->text+" & "+std::to_string(mask)+")";
         auto expr=source+(m==ZYDIS_MNEMONIC_SHL ? " << " : " >> ")+amount;
         auto result=m==ZYDIS_MNEMONIC_SHR ? Value{"("+expr+")",width} : modular(width,std::move(expr),Shift);
+        if (m==ZYDIS_MNEMONIC_SHR && shift) result.maximum=a->maximum>>shift;
         if (m==ZYDIS_MNEMONIC_SHL && width==32 && shift && multiple(*a))
             result.division=linear_multiple(nullptr,&*a,1u<<shift);
         else if (m==ZYDIS_MNEMONIC_SHL && width>=32 && shift)
@@ -1516,7 +1559,6 @@ std::optional<Value> compute(const FunctionOp &op, State &s,std::uint32_t ip=0,c
             result.division=std::move(a->division);
             result.division->step=Division::UnsignedHalf;
         } else if (width==32 && m==ZYDIS_MNEMONIC_SHR && shift) {
-            result.maximum=UINT32_MAX>>shift;
             result.division=Division{Division::UnsignedPre,shift,cast(32,low_term(*a,32,0))};
         } else if (width==64 && a->division && a->division->step==Division::SignedProduct &&
             ((m==ZYDIS_MNEMONIC_SAR && shift>=32) || (m==ZYDIS_MNEMONIC_SHR && shift==32))) {
@@ -3135,7 +3177,7 @@ static bool byte_difference(const FunctionCode &code,const LeafFrame &frame,cons
     return owner && owner->first==s.entry && owner->second==*code.bound;
 }
 
-std::optional<std::string> leaf_return(const FunctionCode &code, std::uint32_t entry,bool sysv,
+std::optional<std::string> leaf_return(FunctionCode &code, std::uint32_t entry,bool sysv,
                                        std::vector<NativeLine> &fields,const Image *image,unsigned declared_width) {
     if (!code.partial.empty() || code.ops.size()>64 || independent_result(code)) return {};
     const auto *types=code.automatic_types ? code.automatic_types.get() : (image ? image->project.get() : nullptr);
@@ -3160,6 +3202,7 @@ std::optional<std::string> leaf_return(const FunctionCode &code, std::uint32_t e
     // widths already tracked for shifts without enabling new consumers.
     const bool order_result=declared_width && types && types->typed(entry) && returns_order(code,frame,entry);
     State state(sysv,order_result ? types : named,entry);
+    if (image && code.has_targets && code.ops.begin()->first==entry) state.branch_facts=&code;
     state.return_order=order_result;
     state.restore=frame.restore;
     state.early_restore=frame.early_restore;

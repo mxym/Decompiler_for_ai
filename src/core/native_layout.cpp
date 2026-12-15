@@ -1111,7 +1111,7 @@ class WinInputSlots {
         leaves[leaf_count++]={*target,safe};
         return safe;
     }
-    unsigned after(const Image &image,const Site &site) {
+    unsigned after(const Image &image,FunctionCode &code,const Site &site) {
         const auto &op=*site.op;
         const auto &ins=op.ins;
         const auto live=site.live;
@@ -1150,9 +1150,12 @@ class WinInputSlots {
                 // from an incoming object. Its address could overlap
                 // the caller's home area, even on just one arm.
                 if (!(live&reg_bit(v.mem.base)) || ins.address_width!=64 ||
-                    v.mem.type!=ZYDIS_MEMOP_TYPE_MEM || v.mem.index!=ZYDIS_REGISTER_NONE ||
-                    v.mem.disp.value<0 || v.mem.disp.value>INT32_MAX ||
+                    v.mem.type!=ZYDIS_MEMOP_TYPE_MEM ||
                     (v.mem.segment!=ZYDIS_REGISTER_DS && v.mem.segment!=ZYDIS_REGISTER_SS)) return 0;
+                if (v.mem.index!=ZYDIS_REGISTER_NONE) {
+                    if (!op.index_checked) resolve_index(image,code,code.ops.find(site.ip));
+                    if (!op.fixed_index || op.index_displacement<0) return 0;
+                } else if (v.mem.disp.value<0 || v.mem.disp.value>INT32_MAX) return 0;
                 if (!assume_homes) {
                     aliased|=next&home_mask;
                     next&=~home_mask;
@@ -1169,7 +1172,7 @@ class WinInputSlots {
         }
         return next;
     }
-    bool analyze(const Image &image,U32 entry,const FunctionCode &code) {
+    bool analyze(const Image &image,U32 entry,FunctionCode &code) {
         if (code.ops.size()>8192 || !code.bound || !code.partial.empty() || code.inferred ||
             code.windowed || code.resume_rva || code.ops.begin()->first!=entry ||
             code.ops.rbegin()->first>=*code.bound || (image.has_entry() && image.pe.entry_rva==entry) ||
@@ -1208,7 +1211,7 @@ class WinInputSlots {
             const auto &site=sites[n];
             const auto &op=*site.op;
             const auto kind=op.ins.meta.category;
-            const auto out=after(image,site);
+            const auto out=after(image,code,site);
             const auto arrive=[&](std::size_t i) {
                 auto &state=sites[i].live;
                 const unsigned value=state==unseen ? out : state&out;
@@ -1244,7 +1247,7 @@ public:
             if (inputs[i].path) source[reg]=static_cast<unsigned char>(i+1);
         }
     }
-    Pointer reload(const Image &image,U32 entry,const FunctionCode &code,U32 ip,const ZydisDecodedOperand &v) {
+    Pointer reload(const Image &image,U32 entry,FunctionCode &code,U32 ip,const ZydisDecodedOperand &v) {
         if (!tried) {
             tried=true;
             if (!analyze(image,entry,code)) sites.clear();
@@ -1869,6 +1872,7 @@ void Project::bind_fields(const Image &image,U32 entry,FunctionCode &code,const 
                 !elements.contains(ip) && v.size && v.size<=512 && v.size%8==0)
                 loop->unresolved=true;
             auto origin=ptr.path;
+            auto displacement_bytes=v.mem.disp.value;
             if (auto a=elements.find(ip);a!=elements.end() && a->second!=Missing) {
                 origin=0;
                 const auto &array=arrays[a->second];
@@ -1877,19 +1881,22 @@ void Project::bind_fields(const Image &image,U32 entry,FunctionCode &code,const 
                     (v.mem.disp.value<0 || v.mem.disp.value+std::int64_t(v.size/8)>array.stride)) continue;
                 ptr={array.path};
             } else if (v.mem.index!=ZYDIS_REGISTER_NONE) {
-                // A scale alone is not a record size. Show the live index
-                // register for this instruction without merging other sites.
-                if (!ptr.path || slot(v.mem.index)>=16 || v.mem.index==v.mem.base ||
-                    v.mem.type!=ZYDIS_MEMOP_TYPE_MEM || m==ZYDIS_MNEMONIC_LEA) continue;
-                const auto &path=paths[ptr.path];
-                if (returned(path)) continue;
-                std::string index=ZydisRegisterGetString(v.mem.index);
-                if (v.mem.scale>1) index+="*"+std::to_string(v.mem.scale);
-                ptr.path=static_cast<unsigned>(paths.size());
-                paths.push_back({path.address()+"["+index+"]",{},path.parent,path.depth});
+                if (!ptr.path || slot(v.mem.index)>=16 || v.mem.index==v.mem.base) continue;
+                if (!op.index_checked && code.ops.begin()->first==entry) resolve_index(image,code,current);
+                if (op.fixed_index) displacement_bytes=op.index_displacement;
+                else {
+                    // A dynamic scale is not a record size. Keep separate sites.
+                    if (v.mem.type!=ZYDIS_MEMOP_TYPE_MEM || m==ZYDIS_MNEMONIC_LEA) continue;
+                    const auto &path=paths[ptr.path];
+                    if (returned(path)) continue;
+                    std::string index=ZydisRegisterGetString(v.mem.index);
+                    if (v.mem.scale>1) index+="*"+std::to_string(v.mem.scale);
+                    ptr.path=static_cast<unsigned>(paths.size());
+                    paths.push_back({path.address()+"["+index+"]",{},path.parent,path.depth});
+                }
             }
             if (!ptr.path) continue;
-            const auto offset=ptr.offset+v.mem.disp.value;
+            const auto offset=ptr.offset+displacement_bytes;
             if (offset<INT32_MIN || offset>INT32_MAX) continue;
             if (m==ZYDIS_MNEMONIC_LEA && i==1 && op.ops[0].size==64) {
                 loaded={ptr.path,offset,ptr.load};
