@@ -4872,7 +4872,38 @@ std::string format_flow_instruction(const Image &image, std::uint32_t rva, unsig
 }
 
 namespace {
-// Walk at most one direct hop for empty wrappers or a single loaded object.
+// Direct queries and a bounded, single-hop delegate need the same local
+// targets. Never infer a field from a jump table before checking coverage.
+void finish_transfers(const Image &image,std::uint32_t start,FunctionCode &code,bool replayed=false) {
+    const bool clean=(code.partial.empty() || code.switch_limited) && !code.overlap && !code.fragment;
+    if (!replayed && !code.switches.empty()) {
+        for (const auto &[ip,op] : code.ops)
+            if (op.direct) note_switch_entry(code.switches,*op.direct);
+        for (const auto &[ip,table] : code.switches) {
+            table.each_transfer([&](auto target,unsigned){note_switch_entry(code.switches,target);});
+            for (auto target:table.other_local) note_switch_entry(code.switches,target);
+        }
+        for (const auto &[ip,targets]:code.jumps)
+            for (auto target:targets) note_switch_entry(code.switches,target);
+        // A partial selector domain can still have a complete set of
+        // local successors. Only use this fact for field propagation.
+        code.switch_limited=switch_coverage(image,code.switches,code.partial,
+            image.is_elf() ? start : code.ops.begin()->first,code.ops.rbegin()->first) && image.is_elf();
+    }
+    if (!code.switches.empty()) {
+        code.switch_edges_closed=clean &&
+            std::all_of(code.switches.begin(),code.switches.end(),[&](const auto &item) {
+                const auto &table=item.second;
+                return !table.possible() || (table.checked_local_domain() &&
+                    std::all_of(table.other_local.begin(),table.other_local.end(),[&](auto ip){return code.ops.contains(ip);}));
+            });
+    }
+    link_targets(code);
+    if (!replayed && code.bound && image.is_elf()) mark_closed_joins(image,start,code);
+}
+
+// Walk at most one direct hop for wrappers, a single loaded object or
+// an explicit copy on one side of the first branch.
 // A callee row stays anchored to the actual access.
 // The transfer site is separate, so it cannot be mistaken for a local load.
 void forwarded_fields(const Image &image,const Project &types,FunctionCode &parent) {
@@ -4884,7 +4915,7 @@ void forwarded_fields(const Image &image,const Project &types,FunctionCode &pare
         return std::pair{elf && a.ip<a.caller,a.ip}<std::pair{elf && b.ip<b.caller,b.ip};
     });
     unsigned budget=1024;
-    struct Group { std::size_t first; std::uint32_t site,target; unsigned sites; };
+    struct Group { std::size_t first,ordinary_end; std::uint32_t site,target; unsigned sites; };
     std::vector<Group> groups;
     std::pmr::unsynchronized_pool_resource storage;
     for (const auto &call:calls) {
@@ -4909,18 +4940,28 @@ void forwarded_fields(const Image &image,const Project &types,FunctionCode &pare
             if (!std::binary_search(entries.begin(),entries.end(),call.target)) continue;
         }
         FunctionCode code(&storage);
-        const unsigned primary=std::min(budget,384u);
-        discover(image,call.target,end,true,code,false,primary,image.is_elf() ? budget-primary : 0);
-        budget-=static_cast<unsigned>(code.ops.size());
+        // Only one explicitly bounded ELF target gets the same instruction
+        // limit as a normal function. Multiple targets share the smaller
+        // secondary budget, regardless of the number of split ranges.
+        const bool single=end && image.is_elf() && calls.size()==1;
+        if (single) {
+            discover(image,call.target,end,true,code);
+        } else {
+            const auto primary=std::min(budget,384u);
+            discover(image,call.target,end,true,code,false,primary,image.is_elf() ? budget-primary : 0);
+            budget-=static_cast<unsigned>(code.ops.size());
+        }
+        if (!code.ops.empty() && !code.overlap && code.partial.empty()) finish_transfers(image,call.target,code);
         if (code.ops.empty() || code.overlap || !code.partial.empty()) {
             if (code.resume_rva && !call.depth) parent.field_limit=true;
+            else if (single && !call.depth && out.empty() && !code.partial.empty())
+                parent.field_scope="no confirmed argument fields; partial: callee "+code.partial;
             continue;
         }
-        link_targets(code);
-        types.bind(image,call.target,code,&call);
+        const auto ordinary=types.bind(image,call.target,code,&call);
         auto &rows=*code.observations;
         if (rows.empty()) continue;
-        groups.push_back({out.size(),call.ip,call.target,call.sites});
+        groups.push_back({out.size(),out.size()+ordinary,call.ip,call.target,call.sites});
         out.insert(out.end(),std::make_move_iterator(rows.begin()),std::make_move_iterator(rows.end()));
     }
     if (groups.empty()) return;
@@ -4940,7 +4981,7 @@ void forwarded_fields(const Image &image,const Project &types,FunctionCode &pare
     } else {
         // Repeated calls often touch exactly the same header fields. Preserve
         // the first access and transfer, and count distinct contributing sites.
-        struct Sites { std::uint32_t first=0,last=0,count=0; };
+        struct Sites { std::uint32_t first=0,last=0,count=0; bool initial=false; };
         std::vector<Sites> sites(out.size());
         {
             std::map<std::string_view,std::size_t> seen;
@@ -4950,20 +4991,30 @@ void forwarded_fields(const Image &image,const Project &types,FunctionCode &pare
                 const auto site=groups[group].site;
                 auto [it,fresh]=seen.try_emplace(out[i].text,i);
                 auto &item=sites[it->second];
-                if (fresh) item.first=site;
+                if (fresh) {
+                    item.first=site;
+                    item.initial=i>=groups[group].ordinary_end;
+                }
                 if (fresh || item.last!=site) item.count+=groups[group].sites;
                 item.last=site;
             }
         }
+        // Keep ordinary accesses from later helpers on the first page
+        // ahead of conditional evidence from an earlier helper.
+        std::vector<NativeLine> later;
         std::size_t n=first;
         for (std::size_t i=first;i<out.size();++i) if (sites[i].count) {
             auto &row=out[i];
             row.text+=" via +0x"+hex_rva(sites[i].first);
             if (sites[i].count>1) row.text+=" x"+std::to_string(sites[i].count);
-            if (n!=i) out[n]=std::move(row);
-            ++n;
+            if (sites[i].initial) later.push_back(std::move(row));
+            else {
+                if (n!=i) out[n]=std::move(row);
+                ++n;
+            }
         }
         out.resize(n);
+        out.insert(out.end(),std::make_move_iterator(later.begin()),std::make_move_iterator(later.end()));
     }
     Project::compact_unions(out);
 }
@@ -5000,30 +5051,7 @@ NativeAnswer explain_function(const Image &image, std::uint32_t start, std::opti
             code.has_targets = false;
             discover(image,start,end,recent || mode!=NativeMode::FunctionAssembly,code,false,4096,split_budget);
         }
-        const bool clean=(code.partial.empty() || code.switch_limited) && !code.overlap && !fragment;
-        if (!replayed && !code.switches.empty()) {
-            for (const auto &[ip,op] : code.ops)
-                if (op.direct) note_switch_entry(code.switches,*op.direct);
-            for (const auto &[ip,table] : code.switches) {
-                table.each_transfer([&](auto target,unsigned){note_switch_entry(code.switches,target);});
-                for (auto target:table.other_local) note_switch_entry(code.switches,target);
-            }
-            for (const auto &[ip,targets]:code.jumps)
-                for (auto target:targets) note_switch_entry(code.switches,target);
-            // A partial selector domain can still have a complete set of
-            // local successors. Only use this fact for field propagation.
-            code.switch_limited=switch_coverage(image,code.switches,code.partial,
-                image.is_elf() ? start : code.ops.begin()->first,code.ops.rbegin()->first) && image.is_elf();
-        }
-        if (!code.switches.empty()) {
-            code.switch_edges_closed=clean &&
-                std::all_of(code.switches.begin(),code.switches.end(),[&](const auto &item) {
-                    const auto &table=item.second;
-                    return !table.possible() || (table.checked_local_domain() &&
-                        std::all_of(table.other_local.begin(),table.other_local.end(),[&](auto ip){return code.ops.contains(ip);}));
-                });
-        }
-        link_targets(code);
+        finish_transfers(image,start,code,replayed);
     }
     if (large && (code.ops.size()>4096 || (code.resume_rva && code.ops.size()==4096))) {
         *large=true;

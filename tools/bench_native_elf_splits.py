@@ -119,16 +119,27 @@ def walk(image, decoder, read, entry, rows, remote):
     return stats, visited
 
 
-def check_fields(image, decoder, rows, current, previous):
+def check_fields(image, decoder, rows, current, previous, scope):
     stats = Counter(field_rows=len(current))
     if previous is not None:
         old, new = fields(previous), fields(current)
         stats.update(old_rows=len(previous), gained_roles=len(new-old), lost_roles=len(old-new),
                      newly_nonempty=bool(current and not previous))
     for ip, text in current:
-        if not text.endswith(" (first pass)"):
+        if " (first pass)" not in text:
             continue
         stats["first_rows"] += 1
+        # Helper rows point to the access in the callee. A single helper
+        # without local rows puts the caller's transfer in the scope.
+        via = re.search(r" via \+0x([0-9a-f]+)(?: x\d+)?$", text)
+        if not via and scope.startswith("possible callee accesses via "):
+            via = re.search(r" at \+0x([0-9a-f]+)(?: x\d+)?(?:;|$)", scope)
+            if not via:
+                raise ValueError(f"missing caller at {ip:x}")
+        if via:
+            if not rows.get(int(via[1], 16), "").startswith(("call ", "jmp ")):
+                raise ValueError(f"missing transfer at {via[1]}")
+            stats["helper_first_rows"] += 1
         access = re.search(r" (?:read/write|read|write)(\d+)\b", text)
         if not access:
             raise ValueError(f"unrecognized field at {ip:x}")
@@ -136,7 +147,7 @@ def check_fields(image, decoder, rows, current, previous):
         sites = [ip]+[int(v, 16) for v in re.findall(r" (?:read|write)@\+([0-9a-f]+)", text)]
         for site in sites:
             off = image.offset(site, 1, True)
-            if off is None or site not in rows:
+            if off is None or (not via and site not in rows):
                 raise ValueError(f"missing field site at {site:x}")
             ins = next(decoder.disasm(image.data[off:off+15], site, 1), None)
             if not ins or not any(o.type == CS_OP_MEM and o.size*8 == int(access[1]) for o in ins.operands):
@@ -166,6 +177,9 @@ def measure(args, path):
                 previous = dict(previous)
                 stats["gained"] = len(rows.keys()-previous.keys())
                 stats["lost"] = len(previous.keys()-rows.keys())
+                added = sum(" ; noreturn" in text and " ; noreturn" not in previous.get(ip, "")
+                            for ip, text in rows.items())
+                stats.update(new_terminal=added, terminal_functions=bool(added))
             if remote:
                 try:
                     checked, seen = walk(image, decoder, read, entry, rows, remote)
@@ -179,9 +193,9 @@ def measure(args, path):
                     stats["errors"] += 1
             if args.fields:
                 try:
-                    current, _ = view(read, entry, "fields")
+                    current, field_scope = view(read, entry, "fields")
                     before = view(old, entry, "fields")[0] if old else None
-                    stats.update(check_fields(image, operands, rows, current, before))
+                    stats.update(check_fields(image, operands, rows, current, before, field_scope))
                 except (RuntimeError, ValueError) as exc:
                     print(path.name, hex(entry), str(exc))
                     stats["errors"] += 1

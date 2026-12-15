@@ -10,15 +10,15 @@ import tempfile
 from test_native_elf import image
 
 
-def framed(rows, writable=False):
+def framed(rows, writable=False, frame_address=0x2000):
     data = image(0)
     struct.pack_into("<QQQ", data, 24, 0, 64, 0)
     struct.pack_into("<HHHH", data, 56, 4, 0, 0, 0)
     if writable:
         struct.pack_into("<I", data, 64+56+4, 7)
     frame = 12+8*len(rows)
-    struct.pack_into("<IIQQQQQQ", data, 64+2*56, 1, 4, 0x300, 0x2000, 0, 0x200, 0x200, 4)
-    struct.pack_into("<IIQQQQQQ", data, 64+3*56, 0x6474e550, 4, 0x300, 0x2000, 0, frame, frame, 4)
+    struct.pack_into("<IIQQQQQQ", data, 64+2*56, 1, 4, 0x300, frame_address, 0, 0x200, 0x200, 4)
+    struct.pack_into("<IIQQQQQQ", data, 64+3*56, 0x6474e550, 4, 0x300, frame_address, 0, frame, frame, 4)
     struct.pack_into("<IiI", data, 0x300, 0x3b031b01, frame-4, len(rows))
     cie = bytes.fromhex("01 7a5200 01 78 10 01 1b 0c0708 9001 0000")
     struct.pack_into("<II", data, 0x300+frame, len(cie)+4, 0)
@@ -29,9 +29,9 @@ def framed(rows, writable=False):
         data[offset:offset+len(code)] = code
         program = b"\0"+bytes.fromhex(cfi)
         program += bytes(-len(program) % 4)
-        struct.pack_into("<ii", data, 0x30c+i*8, ip-0x2000, cursor)
+        struct.pack_into("<ii", data, 0x30c+i*8, ip-frame_address, cursor)
         struct.pack_into("<IIii", data, 0x300+cursor, 12+len(program), cursor+4-frame,
-                         ip-(0x2000+cursor+8), len(code))
+                         ip-(frame_address+cursor+8), len(code))
         data[0x310+cursor:0x310+cursor+len(program)] = program
         cursor += 16+len(program)
     return data
@@ -236,6 +236,116 @@ def first_visit(prefix="48 89 fb", test="8b 43 14 85 c0", step="48 8b 5b 18", af
     return framed([(0x1000, code, "41 0e10 8302")])
 
 
+def delegated(version):
+    # The direct helper dereferences RDI and also reads its second input.
+    # Only the first is explicitly set up for this call.
+    hot = bytes.fromhex("50 85 d2 74 05 8b 47 0c 59 c3")
+    copy = bytes.fromhex({
+        "copy": "48 89 f7", "partial": "89 f7", "clobber": "48 89 f7 40 b7 00",
+        "none": "90", "biased": "48 89 f7 48 83 c7 08", "nested": "48 8b 7e 08",
+        "second-test": "48 89 f7 85 d2 75 05", "rejoin": "48 89 f7", "fallthrough": "48 89 f7",
+        "shared": "48 89 f7", "restore": "4c 89 c7", "replaced": "48 89 f7 48 8d 3a"
+    }[version])
+    if version == "shared":
+        hot = bytes.fromhex("50 85 d2 74 03 8b 47 0c")
+    if version == "restore":
+        hot = bytes.fromhex("50 49 89 f8 85 d2 74 05 8b 47 0c 59 c3")
+    if version == "rejoin":
+        hot = bytes.fromhex("50 85 d2 74 05 8b 47 0c eb 03")
+    if version == "fallthrough":
+        hot = bytes.fromhex("50 85 d2 74 0a")
+    data = hot+copy+b"\xe8"+struct.pack("<i", 0x20-len(hot)-len(copy)-5)+b"\x59\xc3"
+    if version == "fallthrough":
+        data += bytes.fromhex("8b 47 0c 59 c3")
+    return framed([(0x1000, data, "41 0e10"),
+                   (0x1020, bytes.fromhex("8b 47 14 03 46 18 c3"), "")], frame_address=0x4000)
+
+
+def through_helper(version):
+    # The caller passes an interior address from its second argument.
+    # The helper's RDI and all of its displacements must be remapped.
+    root = bytes.fromhex("48 89 f7 48 83 c7 10")
+    caller = root+jump(b"\xe9", 0x1000+len(root), 0x1020)
+    if version == "loop":
+        child = bytes.fromhex("8b 47 14 85 c0 74 06 48 8b 7f 18 eb f3 c3")
+    elif version == "open":
+        child = bytes.fromhex("ff e1")
+    elif version == "empty":
+        child = b"\xc3"
+    else:
+        child = bytes.fromhex("8b 47 14 83 f8 02 77 13 ff 24 c5 00 21 00 00")
+        child += bytes.fromhex("8b 47 18 c3 8b 47 1c c3 8b 47 20 c3 31 c0 c3")
+    data = framed([(0x1000, caller, ""), (0x1020, child, "")])
+    struct.pack_into("<3Q", data, 0x400, 0x102f, 0x1033, 0x1037)
+    return data
+
+
+def check_delegated(query):
+    for name, expected in [
+        ("loop", [(0x1020, "arg2+0x24 read32 (first pass)"),
+                  (0x1027, "arg2+0x28 read64 (first pass)")]),
+        ("switch", [(0x1020, "arg2+0x24 read32"), (0x102f, "arg2+0x28 read32"),
+                    (0x1033, "arg2+0x2c read32"), (0x1037, "arg2+0x30 read32")]),
+        ("open", []), ("empty", []),
+    ]:
+        data = through_helper(name)
+        result, local, again = query(data, "fields 1000", "fields 1020", "fields 1000")
+        assert [(r["rva"], r["text"]) for r in result["lines"]] == expected, result
+        assert ("partial: callee unresolved indirect jump" in result["scope"]) == (name == "open"), result
+        assert result == again and [v["rva"] for v in local["lines"]] == [k for k, _ in expected]
+        if expected:
+            assert "via +0x1020 at +0x1007" in result["scope"]
+            assert all(v["text"].startswith("arg1+") for v in local["lines"])
+
+    # A helper with first-visit evidence must not push the ordinary
+    # accesses in a later helper off the first page.
+    caller = bytes.fromhex("85 d2 74 05")+jump(b"\xe9", 0x1004, 0x1020)+jump(b"\xe9", 0x1009, 0x1040)
+    data = framed([(0x1000, caller, ""),
+                   (0x1020, bytes.fromhex("8b 47 14 85 c0 74 06 48 8b 7f 18 eb f3 c3"), ""),
+                   (0x1040, bytes.fromhex("8b 47 28 c3"), "")])
+    *pages, full = query(data, "fields 1000 1", "next", "next", "fields 1000 32")
+    assert [(r["rva"], r["text"]) for r in full["lines"]] == [
+        (0x1040, "arg1+0x28 read32 via +0x1009"),
+        (0x1020, "arg1+0x14 read32 (first pass) via +0x1004"),
+        (0x1027, "arg1+0x18 read64 (first pass) via +0x1004")], full
+    assert [r for page in pages for r in page["lines"]] == full["lines"], pages
+
+    for version, site in (("copy", 0x100d), ("fallthrough", 0x1008)):
+        data = delegated(version)
+        result, raw, again = query(data, "fields 1000", "asm @2 1", "fields 1000")
+        assert [v["text"] for v in result["lines"]] == [
+            "arg1+0xc read32", f"arg2+0x14 read32 via +0x{site:x}"], result
+        assert "possible callee accesses" in result["scope"] and result == again
+        assert result["lines"][1]["rva"] == raw["lines"][0]["rva"] == 0x1020, raw
+
+    result, = query(delegated("restore"), "fields 1000")
+    assert [v["text"] for v in result["lines"]] == [
+        "arg1+0xc read32", "arg1+0x14 read32 via +0x1010"], result
+
+    for change in ("none", "partial", "biased", "nested", "clobber", "second-test", "rejoin",
+                   "shared", "replaced"):
+        result, = query(delegated(change), "fields 1000")
+        assert "arg1+0xc read32" in str(result) and "via" not in str(result), (change, result)
+
+    # A single bounded helper can spend the whole current budget. Once
+    # the total is exhausted, keep the local access and qualify coverage.
+    for count, fits in ((400, True), (1023, True), (4094, True), (4095, False)):
+        data = delegated("copy")
+        helper = b"\x90"*count+bytes.fromhex("8b 47 14 c3")
+        text = data[0x200:0x220]+helper
+        struct.pack_into("<Q", data, 64+56+8, len(data))
+        struct.pack_into("<QQ", data, 64+56+32, len(text), len(text))
+        second, = struct.unpack_from("<i", data, 0x318)
+        struct.pack_into("<I", data, 0x300+second+12, len(helper))
+        data.extend(text)
+        result, = query(data, "fields 1000")
+        assert result["lines"][0]["text"] == "arg1+0xc read32", result
+        assert ("callee budget" in result["scope"]) != fits, result
+        assert (len(result["lines"]) == 2) == fits, result
+        if fits:
+            assert result["lines"][1]["rva"] == 0x1020+count, result
+
+
 def check_first_visit(query):
     commands = [f"{name} rva:1000 64" for name in ("explain", "decompile", "calls", "function-asm")]
     fields = "fields rva:1000 64"
@@ -292,6 +402,7 @@ def run(exe, directory):
         return answers
 
     check_first_visit(query)
+    check_delegated(query)
     for reverse in (False, True):
         for change in ("", "rbp", "restore", "clobber", "opaque", "call", "unreachable", "middle",
                        "bad-join", "stack", "saved", "join-cfa", "ordinary", "malformed",

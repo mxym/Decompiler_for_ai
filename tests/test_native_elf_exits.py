@@ -115,7 +115,7 @@ def check_wrappers(query):
     assert "42" in str(body) or "0x2a" in str(body), body
 
 
-def closed_frames(*helpers, trailer="", personality=False, writable=False, imports=None):
+def closed_frames(*helpers, trailer="", personality=False, writable=False, imports=None, caller=None):
     # An indexed FDE per body. The first function calls 1020 after a push.
     data = image(0) if imports is None else invoice(**imports)
     ph = 3 if imports is None else 5
@@ -123,7 +123,7 @@ def closed_frames(*helpers, trailer="", personality=False, writable=False, impor
     struct.pack_into("<HHHH", data, 56, ph+1, 0, 0, 0)
     if writable:
         struct.pack_into("<I", data, 64+56+4, 7)
-    rows = ["50 e8 1a000000 "+trailer, *helpers]
+    rows = [caller or "50 e8 1a000000 "+trailer, *helpers]
     if imports is not None:
         struct.pack_into("<Q", data, 0x528, len(bytes.fromhex(rows[0])))
     header = 12 + 8*len(rows)
@@ -197,6 +197,45 @@ def check_closed_frames(query):
     raw, = query(data, b"function-asm 1000\n")
     assert [x["rva"] for x in raw["lines"]] == [0x1000, 0x1001, 0x1006, 0x100b]
     assert "noreturn" not in str(raw)
+
+
+def check_closed_joins(query):
+    # Both the entry branch and the instruction after CALL reach the same
+    # load. A closed callee cannot contribute a different RDI to that join.
+    prefix = "50 85 f6 75 05 e8 16000000 "
+    ordinary = prefix+"8b 47 14 59 c3"
+    repeated = prefix+"8b 47 14 85 c0 75 f0 59 c3"
+    direct = "31 ff eb fe"
+    cycle = ("50 e8 1a000000", "50 e8 daffffff")
+    for caller in (ordinary, repeated):
+        for helpers, options, closed in [
+            ((direct,), {}, True), (cycle, {}, True),
+            (("31 ff c3",), {}, False),  # returning path writes RDI
+            ((cycle[0], "50 85 ff 74 01 c3 eb f9"), {}, False),
+            ((direct,), dict(personality=True), False), ((direct,), dict(writable=True), False),
+            (("50 e8 2a000000",), dict(imports={}), False),  # dynamically resolved abort
+        ]:
+            data = closed_frames(*helpers, caller=caller, **options)
+            struct.pack_into("<Q", data, 24, 0)
+            commands = [b"function-asm 1000", b"calls 1000", b"fields 1000", b"explain 1000 80"]
+            raw, calls, fields, body = query(data, b"\n".join(commands)+b"\n")
+            reverse = query(data, b"\n".join(reversed(commands))+b"\n")
+            assert reverse == [body, fields, calls, raw], (helpers, options, reverse)
+            assert 0x100a in [r["rva"] for r in raw["lines"]], raw
+            for page in (raw, calls, body):
+                assert ("noreturn" in str(page)) == closed, (helpers, options, page)
+            if closed:
+                assert fields["lines"] == [{"rva": 0x100a, "text": "arg1+0x14 read32"}], fields
+            if helpers == ("31 ff c3",):
+                assert not fields["lines"], fields
+
+    # Counting incoming edges alone would allow a self-loop, or two
+    # continuations that would lose their only outside inputs together.
+    for caller in ("50 e8 1a000000 85 c0 75 fc 59 c3",
+                   "50 85 f6 75 07 e8 16000000 eb 05 e8 0f000000 eb f7"):
+        data = closed_frames(direct, caller=caller)
+        raw, calls = query(data, b"function-asm 1000\ncalls 1000\n")
+        assert "noreturn" not in str((raw, calls)), (raw, calls)
 
 
 def check_call_groups(query):
@@ -381,6 +420,7 @@ def check(exe, root):
     check_wrappers(query)
     check_call_groups(query)
     check_closed_frames(query)
+    check_closed_joins(query)
     check_version_lists(query)
     check_packed_relocations(query)
     check_large_relocations(query)

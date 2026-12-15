@@ -28,7 +28,8 @@ public:
     void append_comments(NativeLine &line,const FunctionCode &code,std::uint32_t anchor,
                          std::uint64_t first,std::uint64_t after) const;
     void annotate(NativeAnswer &answer,std::optional<std::uint32_t> subject) const;
-    void bind(const Image &image,std::uint32_t entry,FunctionCode &code,const FieldCall *via=nullptr) const;
+    // Number of local observations preceding any first-pass-only rows.
+    std::size_t bind(const Image &image,std::uint32_t entry,FunctionCode &code,const FieldCall *via=nullptr) const;
     void name_values(std::uint32_t entry,const FunctionCode &code,std::span<NativeLine> fields,std::string *leaf) const;
     bool typed(std::uint32_t entry) const;
     // Only for a verified mixed signature, before ABI slot projection.

@@ -55,4 +55,11 @@ public:
     bool stops(std::uint32_t ip, std::optional<std::uint32_t> direct);
     bool ends_cold_arm(std::uint32_t ip, std::uint32_t direct);
 };
+
+// An in-body call may end an arm immediately before a separate branch
+// target. Keep the target and every other decoded instruction reachable.
+struct FunctionCode;
+struct FlowListing;
+void mark_closed_joins(const Image &image,std::uint32_t entry,FunctionCode &code);
+void mark_closed_joins(const Image &image,std::uint32_t entry,FlowListing &code);
 }

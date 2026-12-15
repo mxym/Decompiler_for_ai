@@ -1,6 +1,7 @@
 #include "native_noreturn.hpp"
 #include "native_decode.hpp"
 #include "native_unwind.hpp"
+#include "native_function.hpp"
 #include "native_xref_step.hpp"
 #include <bitset>
 #include <cstring>
@@ -749,7 +750,7 @@ bool NoReturnCalls::cached(std::uint8_t &states, unsigned shift, std::uint32_t t
 bool NoReturnCalls::ends_cold_arm(std::uint32_t ip,std::uint32_t direct) {
     if (stops(ip,direct)) return true;
     // A split cold arm can share an FDE with unrelated code. For the
-    // switch re-entry check only, an entirely closed local graph proves
+    // re-entry check, an entirely closed local graph proves
     // that the arm cannot rejoin. A dynamic import alone cannot do this.
     if (!image.is_elf() || ip<elf_caller.first || ip>=elf_caller.second) return false;
     if (!slots) slots=&image.nonreturning_imports();
@@ -802,5 +803,99 @@ bool NoReturnCalls::stops(std::uint32_t ip, std::optional<std::uint32_t> direct)
     auto &saved=recent[key>>24];
     if (saved.target!=*direct) saved={*direct,prove(*direct)};
     return saved.stops;
+}
+
+namespace {
+// A separate branch into the continuation is only a candidate. A self
+// loop there, or a cycle formed by several continuations, is insufficient.
+// Rewalk the existing listing after removing *all* candidate fall-throughs.
+// Never change the set of instructions or start decoding a new range.
+class ClosedJoins {
+    NoReturnCalls calls;
+    std::vector<unsigned> sites;
+    unsigned budget=256;
+public:
+    explicit ClosedJoins(const Image &image) : calls(image) {}
+    bool empty() const { return sites.empty(); }
+    void consider(unsigned index,std::uint32_t ip,std::uint32_t target) {
+        if (!budget) return;
+        --budget;
+        if (calls.ends_cold_arm(ip,target)) sites.push_back(index);
+    }
+
+    template<class Code>
+    bool apply(std::uint32_t entry,const Code &code,std::span<FlowInstruction> ops) const {
+        if (sites.empty()) return false;
+        for (auto i:sites) ops[i].no_return=true;
+        std::vector<bool> seen(ops.size());
+        std::vector<unsigned> ready;
+        auto queue=[&](std::uint32_t target) {
+            const auto it=std::lower_bound(ops.begin(),ops.end(),target,
+                [](const auto &op,auto at){return op.ip<at;});
+            if (it==ops.end() || it->ip!=target) return;
+            const auto id=static_cast<unsigned>(it-ops.begin());
+            if (!seen[id]) {
+                seen[id]=true;
+                ready.push_back(id);
+            }
+        };
+        queue(entry);
+        for (std::size_t n=0;n<ready.size();++n) {
+            const auto i=ready[n];
+            const auto &op=ops[i];
+            if (op.flow==Flow::Conditional || op.flow==Flow::Jump) queue(op.target);
+            if (op.flow==Flow::IndirectJump) {
+                if (const auto t=code.switches.find(op.ip);t!=code.switches.end() &&
+                    (!t->second.possible() || t->second.checked_local_domain()))
+                    t->second.each_transfer([&](auto dest,unsigned){queue(dest);});
+                if (const auto j=code.jumps.find(op.ip);j!=code.jumps.end())
+                    for (auto dest:j->second) queue(dest);
+            }
+            if (!op.stops() && i+1<ops.size() && ops[i+1].ip-op.ip==op.length && !seen[i+1]) {
+                seen[i+1]=true;
+                ready.push_back(i+1);
+            }
+        }
+        if (ready.size()==ops.size()) return true;
+        for (auto i:sites) ops[i].no_return=false;
+        return false;
+    }
+};
+}
+
+void mark_closed_joins(const Image &image,std::uint32_t entry,FlowListing &code) {
+    if (!image.is_elf() || code.labels.size()<2 || code.ops.size()>12288 || code.overlapping ||
+        code.resume || (!code.partial.empty() && !code.switch_limited)) return;
+    ClosedJoins joins(image);
+    for (unsigned i=0;i+1<code.ops.size();++i) {
+        const auto &op=code.ops[i];
+        if (op.flow!=Flow::Call || op.no_return || op.length!=5 || op.target==UINT32_MAX) continue;
+        const auto next=code.ops[i+1].ip;
+        if (next!=entry && next-op.ip==5 && std::binary_search(code.labels.begin(),code.labels.end(),next))
+            joins.consider(i,op.ip,op.target);
+    }
+    joins.apply(entry,code,code.ops);
+}
+
+void mark_closed_joins(const Image &image,std::uint32_t entry,FunctionCode &code) {
+    if (!image.is_elf() || !code.has_targets || code.ops.size()>12288 || code.overlap || code.resume_rva ||
+        code.fragment || (!code.partial.empty() && !code.switch_limited)) return;
+    ClosedJoins joins(image);
+    unsigned i=0;
+    for (auto it=code.ops.begin();it!=code.ops.end();++it,++i) {
+        const auto &[ip,op]=*it;
+        if (op.ins.meta.category!=ZYDIS_CATEGORY_CALL || op.no_return || op.ins.length!=5 || !op.direct)
+            continue;
+        const auto next=std::next(it);
+        if (next!=code.ops.end() && next->first!=entry && next->first-ip==5 && next->second.incoming)
+            joins.consider(i,ip,*op.direct);
+    }
+    if (joins.empty()) return;
+    std::vector<FlowInstruction> ops;
+    ops.reserve(code.ops.size());
+    for (const auto &[ip,op]:code.ops) ops.push_back(op.as_flow(ip,image.pe.subsystem));
+    if (!joins.apply(entry,code,ops)) return;
+    i=0;
+    for (auto &[ip,op]:code.ops) op.no_return=ops[i++].no_return;
 }
 } // namespace dfa::native

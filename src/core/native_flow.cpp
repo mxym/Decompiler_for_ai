@@ -372,13 +372,14 @@ Code discover(const Image &image, FlowRange r, std::span<const std::uint8_t> byt
     // A fall-through at the inferred boundary must not stop discovery of
     // other edges or replace a continuation inside the instruction budget.
     if (reached_entry && !code.resume) code.resume=regions.initial.second;
+    if (!listing_only || (r.end && image.is_elf())) std::sort(code.labels.begin(),code.labels.end());
+    if (r.end && image.is_elf()) mark_closed_joins(image,r.start,code);
     if (listing_only) {
         // The packed assembly cache retains transfer notes, not the table.
         for (const auto &[ip,table]:code.switches)
             if (table.pointer_slots) table.append_pointer_targets(code.transfers[ip]);
         return code;
     }
-    std::sort(code.labels.begin(), code.labels.end());
     if (code.ops.size()>4096) {
         for (auto it=code.labels.begin(); it!=code.labels.end();) {
             const auto first=it;

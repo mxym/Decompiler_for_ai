@@ -448,6 +448,72 @@ bool unknown_effect(const ZydisDecodedInstruction &ins) {
 }
 
 
+// One side of an entry test can pass an input to a helper while the
+// other reads the object locally. Keep explicit argument copies in the
+// two straight-line arms separate from registers just left live at CALL.
+struct InputArms {
+    struct Arm { U32 site=Missing; unsigned copied=0; };
+    Arm taken,fallthrough;
+
+    void find(const Image &image,const FunctionCode &code,U32 entry) {
+        auto scan=[&](U32 at,unsigned incoming) -> Arm {
+            unsigned copies=0;
+            auto it=code.ops.find(at);
+            // Incoming counts exclude ordinary fall-through. The branch
+            // target can be a common suffix after an optional operation.
+            if (incoming && it!=code.ops.begin()) {
+                const auto &[ip,prev]=*std::prev(it);
+                if (std::uint64_t(ip)+prev.ins.length==at && falls(image,prev)) return {};
+            }
+            for (unsigned n=0;n<24 && it!=code.ops.end();++n,++it) {
+                const auto &[ip,op]=*it;
+                const auto &ins=op.ins;
+                if (ip!=at || op.incoming!=incoming || op.non_branch_entry || op.no_return) break;
+                if (ins.meta.category==ZYDIS_CATEGORY_CALL) {
+                    if (copies && op.direct && !op.destination && ins.meta.branch_type==ZYDIS_BRANCH_TYPE_NEAR)
+                        return {ip,copies};
+                    break;
+                }
+                if (ins.meta.category==ZYDIS_CATEGORY_COND_BR || ins.meta.category==ZYDIS_CATEGORY_UNCOND_BR ||
+                    unknown_effect(ins)) break;
+                if (copies) {
+                    ZydisDecodedOperand args[ZYDIS_MAX_OPERAND_COUNT];
+                    const auto all=data_operands(image,ip,op,args);
+                    if (!all.data()) return {};
+                    for (const auto &v:all)
+                        if (v.type==ZYDIS_OPERAND_TYPE_REGISTER && (v.actions&ZYDIS_OPERAND_ACTION_MASK_WRITE))
+                            copies&=~(1u<<slot(v.reg.value));
+                }
+                if (ins.mnemonic==ZYDIS_MNEMONIC_MOV && op.ops[0].size==64 &&
+                    op.ops[0].type==ZYDIS_OPERAND_TYPE_REGISTER && op.ops[1].type==ZYDIS_OPERAND_TYPE_REGISTER &&
+                    slot(op.ops[0].reg.value)<16 && op.ops[0].reg.value!=op.ops[1].reg.value)
+                    copies|=1u<<slot(op.ops[0].reg.value);
+                incoming=0;
+                at+=ins.length;
+            }
+            return {};
+        };
+        auto it=code.ops.find(entry);
+        for (unsigned n=0;n<48 && it!=code.ops.end();++n,++it) {
+            const auto &[ip,op]=*it;
+            const auto &ins=op.ins;
+            if (ip!=entry || (n && (op.incoming || op.non_branch_entry)) || op.no_return ||
+                ins.meta.category==ZYDIS_CATEGORY_CALL || ins.meta.category==ZYDIS_CATEGORY_UNCOND_BR ||
+                unknown_effect(ins)) return;
+            entry+=ins.length;
+            if (ins.meta.category!=ZYDIS_CATEGORY_COND_BR) continue;
+            if (op.direct && op.destination && *op.direct!=entry) {
+                taken=scan(*op.direct,1);
+                fallthrough=scan(entry,0);
+            }
+            return;
+        }
+    }
+    unsigned copies(U32 ip) const {
+        return ip==taken.site ? taken.copied : ip==fallthrough.site ? fallthrough.copied : 0;
+    }
+};
+
 // A later opaque instruction may disqualify the whole-function loop proof.
 // Recover only a static access within the first closed retry, never a
 // register state at the latch or at any following instruction.
@@ -1173,20 +1239,23 @@ struct Project::LoopObservations {
     }
 };
 
-void Project::bind(const Image &image,U32 entry,FunctionCode &code,const FieldCall *via) const {
+std::size_t Project::bind(const Image &image,U32 entry,FunctionCode &code,const FieldCall *via) const {
     // An untyped project is only bound on an explicit fields query.
     // Keep ordinary bodies and typed rendering on the normal single pass.
-    const bool check=!via && code.back_edge && code.bound && !code.inferred && !code.resume_rva &&
+    const bool check=(!via || !via->depth) && code.back_edge && code.bound && !code.inferred && !code.resume_rva &&
         !code.overlap && !code.windowed && !code.fragment && code.ops.size()<=12288 &&
         (code.partial.empty() || code.switch_edges_closed) && image.is_elf() && !image.go_code(entry) &&
         !image.project && !code.automatic_types && source.empty() && !find(entry);
     LoopObservations loop;
     bind_fields(image,entry,code,via,check ? &loop : nullptr);
-    if (!loop.unresolved) return;
-    loop.initial=true;
-    bind_fields(image,entry,code,nullptr,&loop);
     auto &rows=*code.observations;
-    rows.insert(rows.end(),std::make_move_iterator(loop.rows.begin()),std::make_move_iterator(loop.rows.end()));
+    const auto ordinary=rows.size();
+    if (loop.unresolved) {
+        loop.initial=true;
+        bind_fields(image,entry,code,via,&loop);
+        rows.insert(rows.end(),std::make_move_iterator(loop.rows.begin()),std::make_move_iterator(loop.rows.end()));
+    }
+    return ordinary;
 }
 
 void Project::bind_fields(const Image &image,U32 entry,FunctionCode &code,const FieldCall *via,
@@ -1244,6 +1313,12 @@ void Project::bind_fields(const Image &image,U32 entry,FunctionCode &code,const 
         state[i].path=static_cast<unsigned>(paths.size());
         paths.push_back({"entry."+std::string(ZydisRegisterGetString(reg)),{},Missing,0,true});
     }
+    InputArms arms;
+    std::optional<FieldCall> branch_call;
+    bool ambiguous_call=false;
+    if (!initial && !go && !via && !fn && !image.project && !code.automatic_types &&
+        image.is_elf() && code.bound && !code.inferred && !code.resume_rva && !code.windowed &&
+        code.partial.empty() && code.has_targets) arms.find(image,code,entry);
     struct BaseSite { Iter op; unsigned operand,field; };
     std::vector<BaseSite> updates;
     auto name_base=[&](Iter it,unsigned i,const Path &root,bool direct) {
@@ -1714,6 +1789,23 @@ void Project::bind_fields(const Image &image,U32 entry,FunctionCode &code,const 
                 if (!child_call.input) wrapper=false;
             }
         }
+        if (m==ZYDIS_MNEMONIC_CALL && op.direct) {
+            if (const auto copied=arms.copies(ip)) {
+                FieldCall call{entry,ip,*op.direct};
+                bool any=false;
+                for (unsigned i=0;i<inputs.size();++i) {
+                    if (!(copied&(1u<<slot(inputs[i])))) continue;
+                    const auto arg=state[slot(inputs[i])];
+                    if (!arg.path || arg.path>inputs.size() || arg.load || arg.offset) continue;
+                    call.inputs[i]={arg.path,0};
+                    any=true;
+                }
+                if (any) {
+                    if (branch_call) ambiguous_call=true;
+                    else branch_call=std::move(call);
+                }
+            }
+        }
         // Wrappers often pass a pointer on without touching it. Save just
         // the live input registers at a direct transfer. Discovery of the
         // callee is deferred to an explicit fields query. Return-object
@@ -1954,7 +2046,10 @@ void Project::bind_fields(const Image &image,U32 entry,FunctionCode &code,const 
         if (!input_fields) return;
         code.field_calls.clear();
         code.field_limit=false;
-        if (!wrapper || !child_call.input) return;
+        if (!wrapper || !child_call.input) {
+            if (branch_call && !ambiguous_call) code.field_calls.push_back(std::move(*branch_call));
+            return;
+        }
         const auto ptr=child_call.value;
         const auto &path=paths[ptr.path];
         if (path.depth!=input_fields) return;
