@@ -37,12 +37,13 @@ bool touches(const Image &image,U32 ip,const FunctionOp &op,unsigned forbidden) 
     for (unsigned i=0;i<ins.operand_count_visible;++i) if (operands(op.ops[i])&forbidden) return true;
     return implicit_touches(image,ip,op,forbidden);
 }
+constexpr unsigned allocation_limit=4096;
 unsigned adjust(const FunctionOp &op,ZydisMnemonic m) {
     if (op.ins.mnemonic!=m || op.ins.operand_count_visible!=2 ||
         op.ops[0].type!=ZYDIS_OPERAND_TYPE_REGISTER || op.ops[0].reg.value!=ZYDIS_REGISTER_RSP ||
         op.ops[1].type!=ZYDIS_OPERAND_TYPE_IMMEDIATE) return 0;
     const auto n=op.ops[1].imm.value.u;
-    return n<=4096 && !(n%8) ? static_cast<unsigned>(n) : 0;
+    return n<=allocation_limit && !(n%8) ? static_cast<unsigned>(n) : 0;
 }
 Reg saved_register(const FunctionOp &op) {
     return op.ins.operand_width==64 && op.ins.operand_count_visible==1 &&
@@ -300,6 +301,30 @@ unsigned recursive_input(const Image &image,const FunctionCode &code) {
     return pointer;
 }
 
+// A recursive call starts a fresh frame. A jump to the prologue
+// would instead repeat the saves in the current invocation.
+// Account for every entry and exclude calls into the middle of the frame.
+bool plain_recursion(const FunctionCode &code) {
+    const auto &[start,entry]=*code.ops.begin();
+    if (!entry.non_branch_entry || !code.switches.empty()) return false;
+    unsigned calls=0;
+    for (const auto &[ip,op]:code.ops) {
+        if (ip!=start && op.non_branch_entry) return false;
+        if (op.ins.mnemonic==ZYDIS_MNEMONIC_LEA && op.ops[1].mem.base==ZYDIS_REGISTER_RSP) return false;
+        if (op.ins.meta.category!=ZYDIS_CATEGORY_CALL || !op.destination) continue;
+        if (op.destination!=&entry || op.direct!=start || op.ins.mnemonic!=ZYDIS_MNEMONIC_CALL ||
+            op.no_return || op.ins.raw.prefix_count || !op.ins.raw.imm[0].is_relative) return false;
+        ++calls;
+    }
+    return calls && calls==entry.incoming;
+}
+
+struct RecursiveFrame {
+    bool plain=false;
+    unsigned pointer=0,needed=0,available=UINT32_MAX;
+    explicit operator bool() const {return plain || pointer;}
+};
+
 // Preserve the exact RSP coordinate system for ordinary data moves.
 // An incoming stack argument starts beyond the return address and all
 // four home slots. Private scalar slots are disjoint from those homes,
@@ -324,14 +349,14 @@ bool separate_data(const FunctionOp &op,const Frame &state,unsigned slots) {
 // each access, including outgoing stack arguments. Exclude the saves,
 // the return address and any escape of the stack pointer.
 bool fixed_access(const Image &image,U32 ip,const FunctionOp &op,const Frame &state,unsigned &depth,
-                  unsigned slots,const Offsets &offsets,unsigned recursive) {
+                  unsigned slots,const Offsets &offsets,RecursiveFrame &recursive) {
     if (!state.allocation || state.closing || state.padding || image.project) return false;
     const auto &ins=op.ins;
     const unsigned here=state.count*8+state.allocation;
     if (depth && here!=depth) return false;
-    if (recursive && ins.mnemonic==ZYDIS_MNEMONIC_LEA) {
+    if (recursive.pointer && ins.mnemonic==ZYDIS_MNEMONIC_LEA) {
         const auto &src=op.ops[1].mem;
-        if (ins.address_width!=64 || mask(op.ops[0].reg.value)!=recursive ||
+        if (ins.address_width!=64 || mask(op.ops[0].reg.value)!=recursive.pointer ||
             src.base!=ZYDIS_REGISTER_RSP || src.index!=ZYDIS_REGISTER_NONE ||
             src.disp.value<32 || src.disp.value%8 || src.disp.value>state.allocation-8) return false;
         depth=here;
@@ -362,8 +387,14 @@ bool fixed_access(const Image &image,U32 ip,const FunctionOp &op,const Frame &st
     const auto &mem=*slot;
     const auto d=static_cast<std::uint64_t>(mem.mem.disp.value);
     if (d+mem.size/8>state.allocation && d<here+8) return false;
-    // Recursive callees may address their own four home slots only.
-    if (recursive && d+mem.size/8>here+40) return false;
+    // An incoming argument accesses the previous invocation's allocation.
+    // A passed slot must stay separate from those accesses. Otherwise
+    // check the entire byte interval against every recursive call site.
+    if (recursive.pointer && d+mem.size/8>here+40) return false;
+    if (recursive.plain && d>=here+8) {
+        if (d+mem.size/8>here+8+allocation_limit) return false;
+        recursive.needed=std::max(recursive.needed,static_cast<unsigned>(d+mem.size/8-here-8));
+    }
     // Check the full interval, including a spill beginning below a save.
     if (slots) for (unsigned i=22;i<offsets.size();++i)
         if ((slots&(1u<<i)) && d<offsets[i]+16 && d+mem.size/8>offsets[i]) return false;
@@ -428,7 +459,11 @@ std::vector<U32> frame_rows(const Image &image,const FunctionCode &code,Callees 
     // every vector transfer explicit while verifying the GPR frame.
     const bool fixed=!sysv && code.bound && !code.inferred && !code.windowed &&
                      !image.project && !(slots&~vectors);
-    const unsigned recursive=fixed && !slots && allocated ? recursive_input(image,code) : 0;
+    RecursiveFrame recursive;
+    if (fixed && !slots && allocated) {
+        recursive.plain=plain_recursion(code);
+        if (!recursive.plain) recursive.pointer=recursive_input(image,code);
+    }
     unsigned vector_depth=0;
     bool keep_vectors=false;
     using Iterator=decltype(code.ops)::const_iterator;
@@ -540,6 +575,8 @@ std::vector<U32> frame_rows(const Image &image,const FunctionCode &code,Callees 
                     if (state.closing || m!=ZYDIS_MNEMONIC_CALL || (op.destination && !recursive) ||
                         ins.meta.branch_type!=ZYDIS_BRANCH_TYPE_NEAR || (state.allocation+state.count*8)%16!=8 ||
                         (!sysv && state.allocation<32)) return {};
+                    if (recursive.plain && op.destination)
+                        recursive.available=std::min(recursive.available,state.allocation);
                     // Even beyond the shadow area a private slot might
                     // overlap a fifth or later argument to an unknown call.
                     if ((state.padding || (slots&vectors)) && (!op.direct || !checks.ordinary(*op.direct))) {
@@ -597,7 +634,8 @@ std::vector<U32> frame_rows(const Image &image,const FunctionCode &code,Callees 
         }
     }
     if (!exited || visited!=code.ops.size()) return {};
-    if (depth && !slots && !checked_slots(image,code,all,call,offsets,true,recursive!=0)) return {};
+    if (recursive.plain && (recursive.available==UINT32_MAX || recursive.needed>recursive.available)) return {};
+    if ((depth || recursive.plain) && !slots && !checked_slots(image,code,all,call,offsets,true,bool(recursive))) return {};
     if (keep_vectors) {
         if (keep_stack || !vector_depth || (depth && depth!=vector_depth)) return {};
         depth=vector_depth;

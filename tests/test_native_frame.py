@@ -357,6 +357,37 @@ def check_fixed_exits(exe, root):
         assert "push" in text(q) and "entry.rsp" not in q["scope"], (issue, q)
     assert "push" in text(views(recursive(), proof.replace("52", "42")))
 
+    # Each self call starts at the real entry. Its input area begins
+    # above its own return address and must fit in the caller's allocation.
+    # With 56 bytes of saves and locals, the last qword starts at 104.
+    def self_calls(read="48 8b 44 24 68", targets=(0,), prefix="", before=""):
+        start = bytes.fromhex("53 48 83 ec 30 "+read+" 85 c9 74")
+        arm = bytearray.fromhex("ff c9 "+before)
+        for target in targets:
+            arm += bytes.fromhex(prefix+" e8")
+            arm += struct.pack("<i", target-len(start)-1-len(arm)-4)
+        return start+bytes([len(arm)])+arm+bytes.fromhex("48 83 c4 30 5b c3")
+
+    for load in ("48 8b 44 24 40", "48 8b 44 24 60", "48 8b 44 24 68", "0f b6 44 24 6f"):
+        for targets in ((0,), (0, 0)):
+            q = views(self_calls(load, targets), proof)
+            assert "rsp=entry.rsp-56" in q["scope"] and "push" not in text(q) and "pop" not in text(q), q
+            assert text(q).count("call +0x1000") == len(targets) and "[rsp+" in text(q), q
+    for code in (
+        self_calls("48 8b 44 24 69"),  # one byte of the caller's saved RBX
+        self_calls("0f b6 44 24 70"),
+        self_calls("48 8b 44 24 30"),  # own save
+        self_calls("48 8b 44 24 38"),  # return address
+        self_calls(targets=(0, 1)),     # also enters after PUSH
+        self_calls(prefix="3e"),
+        self_calls(before="48 89 e2"),  # takes the current RSP
+        self_calls(before="48 8d 54 24 20"),
+        self_calls(before="85 d2 75 ec"),  # conditional edge to entry
+    ):
+        q = views(code, proof)
+        assert "push" in text(q) and "entry.rsp" not in q["scope"], (code.hex(), q)
+    assert "push" in text(views(self_calls(), proof.replace("52", "42")))
+
 
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as tmp:
