@@ -929,6 +929,18 @@ def check_index_arithmetic(exe, root):
         assert [r["text"] for r in body] == [expect], (code.hex(), d, body)
 
 
+def index_views(exe, path, *commands):
+    raw = subprocess.check_output([exe, path, "--session-compact", "--gpu=off"],
+                                  input=("\n".join(commands)+"\n").encode(), timeout=30)
+    result = list(map(json.loads, raw.splitlines()))
+    assert len(result) == len(commands)
+    for i, row in enumerate(result):
+        if (ref := row.pop("scope_ref", None)) is not None:
+            assert i and ref == "prev"
+            row["scope"] = result[i-1]["scope"]
+    return result
+
+
 def check_index_choices(exe, root):
     """An offset set qualifies one observation, including after a cached explain."""
     path = root/"index_choices.dll"
@@ -971,26 +983,15 @@ def check_index_choices(exe, root):
     data, entries = program([b"\xc3"]+[bytes.fromhex(code) for code, _, _ in cases]+[bytes.fromhex(child)])
     path.write_bytes(data)
 
-    def ask(*commands):
-        raw = subprocess.check_output([exe, path, "--session-compact", "--gpu=off"],
-                                      input=("\n".join(commands)+"\n").encode(), timeout=30)
-        result = list(map(json.loads, raw.splitlines()))
-        assert len(result) == len(commands)
-        for i, row in enumerate(result):
-            if (ref := row.pop("scope_ref", None)) is not None:
-                assert i and ref == "prev"
-                row["scope"] = result[i-1]["scope"]
-        return result
-
     fields = [f"fields {ip:x}" for ip in entries[1:]]
-    cold = ask(*fields)
-    warm = ask(*(cmd for ip in entries[1:] for cmd in (f"explain {ip:x}", f"fields {ip:x}")))
+    cold = index_views(exe, path, *fields)
+    warm = index_views(exe, path, *(cmd for ip in entries[1:] for cmd in (f"explain {ip:x}", f"fields {ip:x}")))
     assert cold == warm[1::2]
     assert "mem32[arg1 + 44]" not in str(warm[0]) and "? 3 : 1" in str(warm[0]), warm[0]
     for (code, offset, expected), ip, row in zip(cases, entries[1:-1], cold[:-1], strict=True):
         assert row["lines"] == [{"rva": ip+offset, "text": expected}], (code, row)
     ip = entries[-1]
-    page, more, asm = ask(fields[-1]+" 1", "next", "asm @1 1")
+    page, more, asm = index_views(exe, path, fields[-1]+" 1", "next", "asm @1 1")
     assert cold[-1]["lines"] == page["lines"]+more["lines"] == [
         {"rva": ip+7, "text": "arg1[rax*8]+0x8 read64 ptr (offset in {+0x8, +0x10})"},
         {"rva": ip+12, "text": "*(arg1[rax*8]+0x8)+0x14 read32"}]
@@ -1002,9 +1003,78 @@ def check_index_choices(exe, root):
     data[0x230:0x230+len(code)] = code
     struct.pack_into("<I", data, 0x334, len(code))
     path.write_bytes(data)
-    whole, _, repeat, raw = ask("fields 1030", "explain 1030", "fields 1030", "function-asm 1030")
+    whole, _, repeat, raw = index_views(exe, path, "fields 1030", "explain 1030", "fields 1030", "function-asm 1030")
     assert whole == repeat and whole["lines"] == [{"rva": 0x1037, "text": dynamic+pair}], whole
     assert "rdi+rax*8" in str(raw), raw
+
+
+def check_indexed_objects(exe, root):
+    path = root/"indexed_objects.dll"
+    narrow = "0f b6 c2 "
+    mask = "89 d0 83 e0 01 c1 e0 05 "
+    load = "8b 44 08 10 c3"
+    parent = "4c 8b 41 08 "
+    child = "42 8b 44 00 10 c3"
+    read = "arg1[rax]+0x10 read32"
+    slots = read+" (offset in {+0x10, +0x30})"
+    indirect = "*(arg1+0x8)[rax]+0x10 read32 load@+0x{site:x}"
+    cases = [
+        (mask+load, [(8, slots)]),                 # RAX + RCX
+        (mask+"8b 44 01 10 c3", [(8, slots)]),    # RCX + RAX
+        ("48 83 c1 18 "+mask+load, [(12, "arg1[rax]+0x28 read32 (offset in {+0x28, +0x48})")]),
+        (narrow+load, [(3, read)]),
+        (narrow+"89 54 08 10 c3", [(3, "arg1[rax]+0x10 write32")]),
+        (narrow+"ff 44 08 10 c3", [(3, "arg1[rax]+0x10 read/write32")]),
+        (narrow+"48 8b 44 08 10 8b 40 04 c3", [(3, "arg1[rax]+0x10 read64")]),
+        (parent+narrow+child, [(0, "arg1+0x8 read64"), (7, indirect)]),
+        # A dword needs independent evidence for the other addend.
+        (parent+"89 d0 "+child, [(0, "arg1+0x8 read64")]),
+        (parent+"41 8b 40 04 89 d0 "+child,
+         [(0, "arg1+0x8 read64 ptr"), (4, "*(arg1+0x8)+0x4 read32"), (10, indirect)]),
+        (parent+narrow+"42 8b 54 00 10 89 d0 "+child, [(0, "arg1+0x8 read64"), (7, indirect)]),
+        # RDX at the parent read and RDX at the child read differ.
+        ("4c 8b 44 d1 08 0f b6 d2 42 8b 44 02 10 c3",
+         [(0, "arg1[rdx*8]+0x8 read64"), (8, "*(arg1[rdx*8]+0x8)[rdx]+0x10 read32 load@+0x{site:x}")]),
+        ("89 d0 "+load, []), ("88 d0 "+load, []), ("b8 01 00 00 00 "+load, []),
+        (narrow+"8b 44 48 10 c3", []),             # scale 2
+        ("0f b6 ea 8b 44 0d 10 c3", []),          # RBP
+        (narrow+"8d 44 08 10 8b 00 c3", []),      # LEA
+        (narrow+"64 "+load, []), (narrow+"ff d2 "+load, []),
+        ("48 83 f9 05 77 08 "+narrow+load+" 31 c0 c3", []),
+        ("48 83 f9 05 75 08 "+narrow+load+" 31 c0 c3", []),
+        ("85 d2 74 03 "+narrow+load, []),          # bypassed extension
+        ("8b 51 14 "+narrow+"8b 54 08 10 8b 41 18 c3",
+         [(0, "arg1+0x14 read32"), (6, read), (10, "arg1+0x18 read32")]),
+    ]
+    data, entries = program([b"\xc3"]+[bytes.fromhex(code) for code, _ in cases])
+    path.write_bytes(data)
+    cold = index_views(exe, path, *(f"fields {ip:x}" for ip in entries[1:]))
+    warm = index_views(exe, path, *(cmd for ip in entries[1:] for cmd in (f"explain {ip:x}", f"fields {ip:x}")))
+    assert cold == warm[1::2]
+    for (code, expected), ip, reply in zip(cases, entries[1:], cold, strict=True):
+        assert reply["lines"] == [{"rva": ip+d, "text": t.replace("{site:x}", f"{ip:x}")}
+                                  for d, t in expected], (code, reply)
+    _, middle, asm = index_views(exe, path, f"fields {entries[-1]:x} 1", "next", "asm @1 1")
+    assert middle["lines"] == cold[-1]["lines"][1:2] and asm["lines"][0]["rva"] == entries[-1]+6
+    assert "rax+rcx*1" in str(asm), asm
+
+    # An extra local observation must preserve the caller's forwarded argument.
+    caller = bytes.fromhex(narrow+"8b 54 08 10 e9 e4 ff ff ff")
+    data, entries = program([b"\xc3", b"\x8b\x41\x08\xc3", caller])
+    path.write_bytes(data)
+    whole, = index_views(exe, path, "fields 1020")
+    assert whole["lines"] == [{"rva": 0x1023, "text": read},
+                             {"rva": 0x1010, "text": "arg1+0x8 read32 via +0x1027"}], whole
+
+    path = root/"indexed_objects.elf"
+    code = bytes.fromhex("89 f0 83 e0 01 c1 e0 05 8b 44 38 c0 c3")
+    data = framed()
+    data[0x230:0x230+len(code)] = code
+    struct.pack_into("<I", data, 0x334, len(code))
+    path.write_bytes(data)
+    whole, asm = index_views(exe, path, "fields 1030", "asm @1 1")
+    assert whole["lines"] == [{"rva": 0x1038, "text": "arg1[rax]-0x40 read32 (offset in {-0x40, -0x20})"}]
+    assert "rax+rdi*1" in str(asm), asm
 
 
 def check_literal_indices(exe, root):
@@ -1093,6 +1163,7 @@ def check_literal_indices(exe, root):
 def check(exe, root):
     check_literal_indices(exe, root)
     check_index_choices(exe, root)
+    check_indexed_objects(exe, root)
     check_index_arithmetic(exe, root)
     check_bound_helpers(exe, root)
     check_home_inputs(exe, root)

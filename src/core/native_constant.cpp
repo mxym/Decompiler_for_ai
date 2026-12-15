@@ -397,4 +397,19 @@ FieldOffsets resolve_field_index(const Image &image,FunctionCode &code,decltype(
     index_fact(image,code,it,&out,base_offset);
     return out;
 }
+
+std::optional<FieldOffsets> scalar_base_offsets(const Image &image,const FunctionCode &code,Iter it,
+        const ZydisDecodedOperand &memory,std::int64_t displacement,bool known_pointer) {
+    const auto &mem=memory.mem;
+    if (mem.scale!=1 || mem.base==ZYDIS_REGISTER_RSP || mem.base==ZYDIS_REGISTER_RBP ||
+        it->second.fixed_index) return {};
+    // A zero-extended dword alone is weak evidence. Require an independent
+    // pointer use of the other addend unless the scalar fits in 16 bits.
+    const auto scalar=Constants{image,code.ops.begin()}.before(it,mem.base);
+    if (scalar.full() || scalar.hi>(known_pointer ? UINT32_MAX : UINT16_MAX)) return {};
+    // Two constrained scalars cannot establish an object by position.
+    if (!Constants{image,code.ops.begin()}.before(it,mem.index).empty()) return {};
+    return offsets(scalar,1,U64(displacement));
+}
+
 } // namespace dfa::native

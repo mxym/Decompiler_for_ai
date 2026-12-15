@@ -2063,6 +2063,47 @@ struct InputSpills {
     }
 };
 
+NativeLine access_line(U32 ip,std::string text,const ZydisDecodedOperand &v,U32 load=Missing) {
+    const bool read=v.actions&ZYDIS_OPERAND_ACTION_MASK_READ;
+    const bool write=v.actions&ZYDIS_OPERAND_ACTION_MASK_WRITE;
+    text+=read && write ? " read/write" : read ? " read" : " write";
+    text+=std::to_string(v.size);
+    if (load!=Missing) text+=" load@+0x"+hex_rva(load);
+    return {ip,std::move(text)};
+}
+
+void append_offsets(std::string &text,const FieldOffsets &bounds) {
+    if (!bounds.count) return;
+    text+=" (offset in {";
+    for (unsigned n=0;n<bounds.count;++n) {
+        if (n) text+=", ";
+        text+=displacement(bounds.offsets[n]);
+    }
+    text+="})";
+}
+
+// A unit-scale SIB can put a pointer in the index position. Record the
+// observed address only. Do not infer a pointer type, track the value
+// loaded here, or change the inputs eligible for callee expansion.
+std::optional<NativeLine> indexed_object(const Image &image,const FunctionCode &code,Iter it,
+        const ZydisDecodedOperand &v,Pointer object,std::span<const Path> paths,std::span<const Field> fields) {
+    if (!object.path || v.mem.scale!=1 || !v.size || v.size>512 || v.size%8 ||
+        (v.actions!=ZYDIS_OPERAND_ACTION_READ && v.actions!=ZYDIS_OPERAND_ACTION_WRITE &&
+         v.actions!=ZYDIS_OPERAND_ACTION_READWRITE)) return {};
+    const auto &path=paths[object.path];
+    const auto delta=object.offset+v.mem.disp.value;
+    if ((!path.root && !object.load) || path.layout || !path.addressable() ||
+        delta<INT32_MIN || delta>INT32_MAX) return {};
+    const bool pointer=path.parent!=Missing && fields[path.parent].pointer;
+    const auto bounds=scalar_base_offsets(image,code,it,v,delta,pointer);
+    if (!bounds) return {};
+    // A register in the parent expression may have been redefined.
+    // Keep the loading instruction as a witness to its earlier value.
+    auto text=path.address()+"["+ZydisRegisterGetString(v.mem.base)+"]"+displacement(delta);
+    auto line=access_line(it->first,std::move(text),v,object.load ? object.load : Missing);
+    append_offsets(line.text,*bounds);
+    return line;
+}
 } // namespace
 
 // The same access paths drive both typed operands in the body and the
@@ -2196,15 +2237,6 @@ struct Project::ConditionalFields {
         }
     }
 
-    void add(U32 ip,std::string text,const ZydisDecodedOperand &v,U32 load=Missing) {
-        const bool read=v.actions&ZYDIS_OPERAND_ACTION_MASK_READ;
-        const bool write=v.actions&ZYDIS_OPERAND_ACTION_MASK_WRITE;
-        text+=read && write ? " read/write" : read ? " read" : " write";
-        text+=std::to_string(v.size);
-        if (load!=Missing) text+=" load@+0x"+hex_rva(load);
-        rows.push_back({ip,std::move(text)});
-    }
-
     // A full MOV gives a second physical witness, distinct from all
     // possible sources. Never feed it back into definite pointer state.
     void child(const Image &image,FunctionCode &code,Iter load,View address) {
@@ -2219,7 +2251,7 @@ struct Project::ConditionalFields {
             if (delta<INT32_MIN || delta>INT32_MAX || (ins.encoding==ZYDIS_INSTRUCTION_ENCODING_EVEX &&
                 ins.avx.mask.reg>=ZYDIS_REGISTER_K1 && ins.avx.mask.reg<=ZYDIS_REGISTER_K7)) return;
             std::string text=address.starts_with("(") ? "*"+std::string(address) : "*("+std::string(address)+")";
-            add(it->first,text+index+displacement(delta),v,load->first);
+            rows.push_back(access_line(it->first,text+index+displacement(delta),v,load->first));
         });
     }
 
@@ -2229,7 +2261,7 @@ struct Project::ConditionalFields {
             !v.size || v.size>512 || v.size%8 || v.mem.type!=ZYDIS_MEMOP_TYPE_MEM) return;
         auto address=bases.address(ptr,delta,index,paths);
         if (address.empty()) return;
-        add(ip,address,v);
+        rows.push_back(access_line(ip,address,v));
         if (!listing) child(image,code,it,address);
     }
 
@@ -2268,7 +2300,7 @@ struct Project::ConditionalFields {
             if (b.empty()) b="unknown";
             auto text="("+std::string(ZydisMnemonicGetString(select.ins.mnemonic))+"@+0x"+
                       hex_rva(first->first)+" ? "+a+" : "+b+")";
-            add(it->first,text,v);
+            rows.push_back(access_line(it->first,text,v));
             if (complete) child(image,code,it,text);
         });
     }
@@ -2734,13 +2766,20 @@ void Project::bind_fields(const Image &image,U32 entry,FunctionCode &code,const 
                     (v.mem.disp.value<0 || v.mem.disp.value+std::int64_t(v.size/8)>array.stride)) continue;
                 ptr={array.path};
             } else if (v.mem.index!=ZYDIS_REGISTER_NONE) {
-                if (!ptr.tracked() || slot(v.mem.index)>=16 || v.mem.index==v.mem.base) continue;
+                const auto index_slot=slot(v.mem.index);
+                if (index_slot>=16 || v.mem.index==v.mem.base) continue;
+                const bool qualify=extra && !listing && !replay && untyped_body && !ptr.joined && !op.fixed_index &&
+                    m!=ZYDIS_MNEMONIC_LEA && v.mem.type==ZYDIS_MEMOP_TYPE_MEM;
+                if (!ptr.tracked()) {
+                    if (!qualify || a!=elements.end()) continue;
+                    if (auto line=indexed_object(image,code,current,v,state[index_slot],paths,fields))
+                        output.push_back(std::move(*line));
+                    continue;
+                }
                 FieldOffsets options;
                 // Explain can already have checked this index. Its cached
                 // singleton flag does not carry an interval or bit mask.
-                if (extra && !listing && !replay && untyped_body && !ptr.joined && !op.fixed_index &&
-                    m!=ZYDIS_MNEMONIC_LEA && v.mem.type==ZYDIS_MEMOP_TYPE_MEM)
-                    options=resolve_field_index(image,code,current,ptr.offset);
+                if (qualify) options=resolve_field_index(image,code,current,ptr.offset);
                 else if (!listing && !op.index_checked && code.ops.begin()->first==entry)
                     resolve_index(image,code,current);
                 if (op.fixed_index) displacement_bytes=op.index_displacement;
@@ -3219,6 +3258,8 @@ void Project::bind_fields(const Image &image,U32 entry,FunctionCode &code,const 
             name_base(site.op,site.operand,paths[field.path],!field.delta);
     }
     if (extra && extra->homes && !replay) extra->unresolved=input_slots.may_use_home();
+    // Reinsert stand-alone address observations in instruction order.
+    const bool indexed_rows=!replay && !output.empty();
     for (unsigned id=0;id<fields.size();++id) {
         auto &field=fields[id];
         const bool retry_site=cas && field.read==1 && !field.write && !field.overlap && !field.pointer &&
@@ -3233,20 +3274,13 @@ void Project::bind_fields(const Image &image,U32 entry,FunctionCode &code,const 
         if (loop || (extra && extra->homes && extra->unresolved)) extra->collect(field,paths[field.path]);
         if (replay) continue;
         auto text=note(field,paths[field.path]);
-        if (const auto it=bounds.find(field.path);it!=bounds.end()) {
-            text+=" (offset in {";
-            for (unsigned n=0;n<it->second.count;++n) {
-                if (n) text+=", ";
-                text+=displacement(it->second.offsets[n]);
-            }
-            text+="})";
-        }
+        if (const auto it=bounds.find(field.path);it!=bounds.end()) append_offsets(text,it->second);
         if (retry_site) text+=" (lock cmpxchg: stores source if equal, old otherwise)";
         if (field.bits>=128) masked.append(text,id,field);
         if (show_stores) stores.append(text,id,field);
         output.push_back({field.ip,std::move(text)});
     }
-    if (listing || !order.empty())
+    if (indexed_rows || listing || !order.empty())
         std::stable_sort(output.begin(),output.end(),[primary=image.is_elf() ? entry : 0](const auto &a,const auto &b) {
             return std::pair{a.rva<primary,a.rva}<std::pair{b.rva<primary,b.rva};
         });
