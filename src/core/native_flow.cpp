@@ -622,6 +622,7 @@ struct GuardResult {
 };
 struct Graph {
     const Code &code;
+    OriginCache &origin;
     std::vector<Block> blocks;
     std::vector<unsigned> owner, offsets, parents, distances;
     std::vector<std::array<cl_uint, 4>> branches;
@@ -638,7 +639,7 @@ struct Graph {
         return size+gpu_offsets.size+gpu_parents.size+depth.size+front.size+next.size+count.size+
                gpu_branches.size+gpu_choices.size;
     }
-    explicit Graph(const Code &c) : code(c), owner(c.ops.size()) {
+    Graph(const Code &c,OriginCache &cache) : code(c), origin(cache), owner(c.ops.size()) {
         auto label = code.labels.begin();
         for (unsigned i = 0; i < code.ops.size(); ++i) {
             const auto &op = code.ops[i];
@@ -1093,7 +1094,7 @@ std::optional<NativeAnswer> loop_origin(const Graph &g,const Image &image,unsign
         }
         auto effect=loop_register_effect(image,cycle,reg);
         if (!effect.proved) return {};
-        OriginScan source;
+        OriginScan source(g.origin);
         auto out=local_query(image,NativeMode::Origin,entry,use,reg,UINT32_MAX,initial,known_entry,&source);
         const bool initial_unknown=source.uncertain || !source.pending.empty();
         if (!effect.update && out.lines.empty()) return {};
@@ -1126,7 +1127,10 @@ std::optional<NativeAnswer> joined_paths(const Graph &g,const Image &image,unsig
     for (auto id : pred) {
         if (!single_path(g,id,entry_block,true,code) || code.size()+tail.size()>128) return {};
         code.insert(code.end(),tail.begin(),tail.end());
-        OriginScan scan;
+        OriginScan scan(g.origin);
+        // Compare the original roles on every path. Combining two operands
+        // beforehand can hide the only row identifying a predecessor.
+        scan.context.separate_inputs=true;
         auto source=local_query(image,NativeMode::Origin,entry,use,reg,UINT32_MAX,code,known_entry,&scan);
         if (!source.error.empty()) return {};
         unresolved|=scan.uncertain || !scan.pending.empty() || !scan.xmm_pending.empty();
@@ -1184,7 +1188,7 @@ void xmm_predecessors(const Graph &g,const Image &image,unsigned header,std::uin
     OriginAssumptions assumptions;
     std::vector<NativeLine> found;
     auto scan=[&](XmmPart part,std::span<const std::uint32_t> path,bool at_entry) {
-        OriginScan source;
+        OriginScan source(g.origin);
         source.xmm_lanes=part.lanes;
         const auto reg=static_cast<ZydisRegister>(ZYDIS_REGISTER_XMM0+part.id);
         auto rows=local_query(image,NativeMode::Origin,entry,use,ZydisRegisterGetString(reg),UINT32_MAX,path,
@@ -1254,7 +1258,8 @@ Definitions reaching_definitions(const Graph &g,const Image &image,unsigned head
     const auto use=g.code.ops[before].ip;
     auto add_entry=[&] {
         if (!known_entry) { out.unknown=true; return; }
-        auto root=local_query(image,NativeMode::Origin,entry,use,reg,1,std::span<const std::uint32_t>{},true);
+        OriginScan scan(g.origin);
+        auto root=local_query(image,NativeMode::Origin,entry,use,reg,1,std::span<const std::uint32_t>{},true,&scan);
         if (root.lines.empty()) out.unknown=true;
         else {
             out.incoming=true;
@@ -1274,7 +1279,7 @@ Definitions reaching_definitions(const Graph &g,const Image &image,unsigned head
             if (!size) { out.bounded=true; return; }
             for (unsigned j=0;j<size;++j) path[j]=g.code.ops[end-size+j].ip;
             remaining-=size;
-            OriginScan scan;
+            OriginScan scan(g.origin);
             scan.first_write_only=true;
             auto source=local_query(image,NativeMode::Origin,entry,use,reg,1,std::span(path).first(size),false,&scan);
             if (!source.lines.empty()) out.lines.push_back(std::move(source.lines.front()));
@@ -1354,7 +1359,7 @@ std::vector<NativeLine> joined_inputs(const Graph &g,const Image &image,std::uin
                  ins.mnemonic!=ZYDIS_MNEMONIC_LEA)) break;
             // Use the same subregister and address rules as a linear trace.
             const std::array path{row.rva};
-            OriginScan scan;
+            OriginScan scan(g.origin);
             scan.expand_operands=false;
             auto one=local_query(image,NativeMode::Origin,entry,row.rva,wanted,1,path,false,&scan);
             --remaining;
@@ -1450,7 +1455,7 @@ std::optional<StackOrigin> stack_predecessors(const Graph &g,const Image &image,
     const auto load=static_cast<unsigned>(std::lower_bound(code.begin(),code.end(),ip,
         [](const Op &op,std::uint32_t at) {return op.ip<at;})-code.begin());
     if (!cycle) code=code.first(load+1);
-    return stack_origin(image,entry,std::span(blocks).first(size),load,read,remaining);
+    return stack_origin(image,entry,std::span(blocks).first(size),load,read,remaining,g.origin);
 }
 
 // Resolve the register at the store. The prefix may itself end in a
@@ -1481,7 +1486,7 @@ bool store_input(const Graph &g,const Image &image,std::uint32_t entry,StackOrig
         id=pred.front();
         pos=g.blocks[id].last+1;
     }
-    OriginScan scan;
+    OriginScan scan(g.origin);
     scan.expand_select=false;
     scan.expand_operands=false;
     scan.join_call_inputs=false;
@@ -1603,6 +1608,7 @@ struct FlowSession::State {
     GpuMode mode;
     Predecoder predecoder;
     BatchListings listings;
+    OriginCache origin;
     std::list<FunctionView> functions;
     // Only the last calls/assembly projection. It lacks selection tables
     // and must never certify a boundary or satisfy a graph query.
@@ -1617,7 +1623,7 @@ struct FlowSession::State {
     Graph &control_flow(FlowRange range) {
         auto &fn=function_for(range);
         if (!fn.graph) {
-            fn.graph=std::make_unique<Graph>(fn.code);
+            fn.graph=std::make_unique<Graph>(fn.code,origin);
             trim();
         }
         return *fn.graph;
@@ -2577,7 +2583,7 @@ NativeAnswer FlowSession::local(FlowRange range, std::uint32_t target, NativeMod
         block=pred.front();
         pos=g.blocks[block].last+1;
     }
-    OriginScan source;
+    OriginScan source(g.origin);
     source.expand_returns=true;
     auto result=local_query(state->image,mode,range.start,target,reg,limit,
                             std::span(history).subspan(begin),function_entry && reached,&source);

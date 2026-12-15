@@ -3,6 +3,7 @@
 #include "native_decode.hpp"
 #include "native_xmm.hpp"
 #include "dfa/native_query.hpp"
+#include <memory>
 
 namespace dfa::native {
 // Each writer records only the flags it established for the queried branch.
@@ -31,7 +32,22 @@ struct OriginAssumptions {
     }
 };
 struct ReturnPaths;
+// One bounded cache per flow session. Its entries describe instructions
+// and direct call effects, never the values flowing through a caller.
+struct OriginCache {
+    struct Data;
+    std::unique_ptr<Data> data;
+    OriginCache();
+    ~OriginCache();
+};
 struct OriginScan {
+    struct Context {
+        OriginCache *cache=nullptr;
+        bool separate_inputs=false;
+    } context;
+    OriginScan()=default;
+    explicit OriginScan(OriginCache &owner) : context{&owner} {}
+    explicit OriginScan(const OriginScan *outer) : context(outer ? outer->context : Context{}) {}
     // The exact byte slice of a load whose full frame was outside the
     // linear history. A query for AH can need just byte 1 of a MOV.
     struct StackRead {unsigned row,bits,byte;};
@@ -89,7 +105,7 @@ struct StackOrigin {
 };
 // Block 0 contains the read. The other blocks form its predecessor closure.
 std::optional<StackOrigin> stack_origin(const Image &image,std::uint32_t entry,std::span<const StackBlock> blocks,
-                                        unsigned load,const OriginScan::StackRead &read,unsigned &remaining);
+                                        unsigned load,const OriginScan::StackRead &read,unsigned &remaining,OriginCache &cache);
 
 struct LoopEffect {
     bool proved = false;

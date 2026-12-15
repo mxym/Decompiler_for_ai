@@ -159,9 +159,79 @@ def check_helpers(exe, path):
         assert ("entry rdi (SysV integer arg1)" in str(answer)) == known, (off, answer)
 
 
+def check_reuse(exe, path):
+    # The first helper writes at caller RSP+8. Reusing its footprint after
+    # changing FROM must rebase it, including when the prologue is skipped.
+    def caller(save):
+        return bytes.fromhex(f"48 83 ec 38 {save} 48 89 54 24 08 e8 00 00 00 00 "
+                             "48 8b 44 24 20 4c 8b 44 24 08 48 83 c4 38 c3")
+
+    first = caller("48 89 4c 24 20")
+    second = caller("4c 89 4c 24 20")
+    # These sites currently share both direct-mapped cache indices. They
+    # have different save instructions and different call effects.
+    data, starts = program([first.ljust(0x1430, b"\xcc"), second, bytes.fromhex("48 89 4c 24 10 c3"), b"\xc3"])
+    for start, helper in zip(starts[:2], starts[2:]):
+        struct.pack_into("<i", data, 0x200+start-0x1000+0x0f, helper-start-0x13)
+    path.write_bytes(data)
+    a, b = (addr+len(first)-1 for addr in starts[:2])
+    queries = [f"origin {a:x},rax", f"origin {a:x},r8 64 0 1004", f"origin {b:x},r8", f"origin {b:x},rax",
+               f"origin {a:x},rax 64 0 1004", f"origin {a:x},r8"]
+    answers = session(exe, path, *queries)
+    assert answers == session(exe, path, *reversed(queries))[::-1], answers
+    saved, shadow, retained, other, interior, again = answers
+    assert "entry rcx (Win64 arg1)" in str(saved) and "entry r9 (Win64 arg4)" in str(other)
+    assert "entry rdx (Win64 arg2)" in str(retained)
+    for unknown in (shadow, again):
+        assert "stack value unresolved" in unknown["scope"] and "stack store:" not in str(unknown), unknown
+    assert "stack store:" in str(interior) and "entry rcx" not in str(interior), interior
+
+
+def check_operand_rows(exe, path):
+    cases = {
+        "shared": "53 48 89 cb 48 8b 43 08 48 8b 53 18 48 29 d0 5b",
+        "distinct": "53 48 89 cb 48 8b 43 08 48 89 cb 48 8b 53 18 48 29 d0 5b",
+        "index": "48 89 d3 48 89 d9 48 c1 e9 03 48 8d 04 0b",
+        "unknown": "90 4b 8b 04 da",
+        "cmov": "90 85 c9 49 0f 45 c2",
+        "cmp": "90 4d 39 da 0f 94 c0",
+        # Both ADD operands use the same load. Only one predecessor
+        # wrote the slot. The other must retain its own via address.
+        "join": "85 c9 74 07 48 89 54 24 08 eb 01 90 48 8b 54 24 08 48 89 d0 48 c1 e0 02 48 01 d0",
+    }
+    bodies = [bytes.fromhex(code+" c3") for code in cases.values()]
+    data, starts = program(bodies)
+    path.write_bytes(data)
+    commands = []
+    for name, entry, body in zip(cases, starts, bodies):
+        reg = "al" if name == "cmp" else "rax"
+        suffix = f" 64 0 {entry+1:x}" if name in ("unknown", "cmov", "cmp") else ""
+        commands.append(f"origin {entry+len(body)-1:x},{reg}"+suffix)
+    shared, distinct, index, unknown, cmov, cmp, join = session(exe, path, *commands)
+    assert len(shared["lines"]) == 4 and "lhs/rhs: base: mov rbx, rcx" in text(shared)[2], shared
+    assert text(distinct)[2].startswith("lhs: base:") and text(distinct)[4].startswith("rhs: base:"), distinct
+    assert distinct["lines"][2]["rva"] != distinct["lines"][4]["rva"]
+    assert "base/index: mov rbx, rdx" in text(index)[1], index
+    assert len(unknown["lines"]) == 1 and "base: r10 (source unresolved)" in text(unknown)[0]
+    assert "index: r11 (source unresolved)" in text(unknown)[0] and "unresolved" in unknown["scope"]
+    assert "if true: r10 (source unresolved)" in text(cmov)[0] and "if false: rax (source unresolved)" in text(cmov)[0]
+    assert "flags: test" in text(cmov)[1] and "unresolved" in cmov["scope"]
+    assert "flags: cmp" in text(cmp)[1] and text(cmp)[1].count("(source unresolved)") == 2
+    assert "comparison inputs partial" in cmp["scope"]
+    assert "unresolved" in join["scope"] and "lhs/rhs:" not in str(join)
+    for edge in (starts[-1]+4, starts[-1]+11):
+        assert f"via +0x{edge:x}: rhs: mov rdx" in str(join), join
+    for compact in (False, True):
+        page, last, raw = session(exe, path, commands[0]+" 2", "next", "asm @1 1", compact=compact)
+        assert page["lines"]+last["lines"] == shared["lines"] and not last["limited"]
+        assert raw["lines"][0]["rva"] == starts[0]+1 and text(raw) == ["mov rbx, rcx"]
+
+
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as tmp:
         exe = Path(sys.argv[1]).resolve()
         check_joins(exe, Path(tmp)/"joins.dll")
         check_helpers(exe, Path(tmp)/"helper.bin")
+        check_reuse(exe, Path(tmp)/"reuse.dll")
+        check_operand_rows(exe, Path(tmp)/"operands.dll")
     print("[PASS] cross-block stack origins, loop stores and helper frame effects")
