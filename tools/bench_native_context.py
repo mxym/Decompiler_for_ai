@@ -11,10 +11,20 @@ import math
 import mmap
 from pathlib import Path
 import random
+import re
 from statistics import median
 import struct
 import subprocess
 from time import perf_counter
+
+
+# A textual visibility metric. It says nothing about branch correctness.
+_FLOW = re.compile(
+    r"\b(?:if|while|loop|for|switch|goto|call|tail|j(?:mp|n?[abgl]e?|n?[ceopsz]|p[eo]|[er]?cxz))(?=[ (])")
+
+
+def first_flow(answer):
+    return any(_FLOW.search(line["text"]) for line in answer["lines"])
 
 
 def functions(path, per_range):
@@ -145,7 +155,8 @@ def main():
                 row[mode] = len(encoding.encode_ordinary(text))
                 if mode == "explain":
                     if not args.session:
-                        first, _ = read(ip, mode)
+                        first, answer = read(ip, mode)
+                    row["first_page_flow"] = first_flow(answer)
                     row["first_page_tokens"] = len(encoding.encode_ordinary(first))
                     row["explored_tokens"] = explored
                     row["representation"] = scope.split(";")[0]
@@ -158,6 +169,7 @@ def main():
     total = {m:sum(row[m] for row in complete) for m in modes}
     summary = dict(input=args.input.name, tokenizer=encoding.name, functions=len(rows), complete=len(complete),
                    first_page_tokens=sum(r["first_page_tokens"] for r in rows),
+                   first_page_flow=sum(r["first_page_flow"] for r in rows),
                    explored_tokens=sum(r["explored_tokens"] for r in rows),
                    tokens=total, reduction_pct=round(100*(1-total["explain"]/total["function-asm"]),2) if complete else None,
                    selected_assembly=sum(r["representation"]=="assembly" for r in complete),

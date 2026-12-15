@@ -114,6 +114,49 @@ def check(exe, root):
     assert "original invoice copy" in result and "rbx=order" in result, result
 
 
+def check_interleaved_saves(exe, root):
+    path = root/"registers.dll"
+    prefix = "55 48 89 e5 41 57 49 89 cf 41 56 49 89 d6 41 55 4d 89 c5 41 54 4d 89 cc 53 48 83 ec 20 "
+    work = "8b 41 04 85 c0 74 0a 03 42 0c 83 c0 08 83 f0 2a 90 83 c0 01 83 e0 7f 83 c8 20 2b 42 10 "
+    suffix = "48 83 c4 20 5b 41 5c 41 5d 41 5e 41 5f 5d c3"
+
+    def write(move="49 89 cf"):
+        code = bytes.fromhex(prefix.replace("49 89 cf", move)+work+suffix)
+        path.write_bytes(program([code])[0])
+
+    write()
+    raw, full, page, following, explicit, whole, after, again, brief = run(exe, path, [
+        "function-asm 1000 64", "decompile 1000 64", "explain 1000", "next",
+        "explain 1000 12", "explain 1000 64", "function-asm 1000 64",
+        "decompile 1000 64", "explain 1000"])
+    assert page == brief and raw == after and full == again
+    assert text(page).startswith("enter 0\npush r15..r12,rbx\nr15=rcx\nr14=rdx\nr13=r8\nr12=r9\nrsp-=32\n")
+    assert "if (eax) {" in text(page) and "[rdx+12]" in text(page), page
+    assert text(raw).index("push r15") < text(raw).index("mov r15") < text(raw).index("push r14")
+    assert text(full).index("push(r15)") < text(full).index("r15 =") < text(full).index("push(r14)")
+    assert "enter " not in text(full) and "enter " not in text(raw)
+    assert page["next_skip"] < explicit["next_skip"] == 12
+    assert text(explicit).splitlines() == text(whole).splitlines()[:12]
+    assert text(page)+"\n"+text(following) == text(whole), (page, following, whole)
+    pushes, original, move = run(exe, path, ["explain 1000 1 1", "asm @1 3", "explain 1000 1 2"])
+    assert pushes["lines"][0]["rva"] == 0x1004 and move["lines"][0]["rva"] == 0x1006
+    assert [r["rva"] for r in original["lines"]] == [0x1004, 0x1006, 0x1009], original
+
+    noted, = run(exe, path, ["explain 1000 32"], "1009 ; saved r14\n")
+    assert "push r14 // saved r14" in text(noted) and "enter 0" not in text(noted), noted
+
+    # An address computed from RBP is independent of the next pushes.
+    # A memory read, a use of RSP, or a write to any part of R14 is not.
+    write("4c 8d 7d f0")
+    page, = run(exe, path, ["explain 1000"])
+    assert "push r15..r12,rbx\nr15=rbp-16" in text(page), page
+    for move in ("49 89 ce", "41 b6 ff", "4c 8b 3c 24", "4c 8d 7c 24 18",
+                 "48 89 e2", "89 e2", "75 03 49 89 cf"):
+        write(move)
+        page, = run(exe, path, ["explain 1000 64"])
+        assert "push r15\n" in text(page) and "push r14" in text(page), (move, page)
+
+
 def check_terminal_path(exe, root):
     path = root / "invoice.so"
 
@@ -318,6 +361,7 @@ def check_fixed_exits(exe, root):
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as tmp:
         check(Path(sys.argv[1]).resolve(), Path(tmp))
+        check_interleaved_saves(Path(sys.argv[1]).resolve(), Path(tmp))
         check_terminal_path(Path(sys.argv[1]).resolve(), Path(tmp))
         check_fixed_exits(Path(sys.argv[1]).resolve(), Path(tmp))
     print("[PASS] balanced branch frames and saved parameters")

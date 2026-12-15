@@ -298,6 +298,8 @@ struct FunctionBody {
     std::uint32_t split_entry = 0;
     std::uint16_t stack_depth = 0;
     std::uint8_t candidate_bits = 0;
+    // Rows saved at the beginning of a default explain page.
+    std::uint8_t entry_savings = 0;
     bool inline_assembly = false;
     bool has_short_assembly = false;
     std::optional<bool> compact_assembly;
