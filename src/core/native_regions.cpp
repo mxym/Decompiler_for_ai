@@ -307,7 +307,9 @@ void guarded_loops(const Image &image,const FunctionCode &code,FunctionBody &bod
 // Enclose innermost regions first. No edge deletion, condition duplication
 // or code movement is needed for a nested forward guard or a do/while.
 void structure_regions(const Image &image,const FunctionCode &code,FunctionBody &body) {
-    if (!code.has_targets || code.fragment || code.overlap || !code.local_branches_known()) return;
+    // This pass keeps instructions in address order. A resumed INT3 can
+    // only reach the already decoded instruction immediately after it.
+    if (!code.has_targets || code.fragment || code.overlap || !code.guard_entries_known()) return;
     auto &rows=body.rows;
     const auto end=code.ops.end();
     std::vector<Region> candidates;

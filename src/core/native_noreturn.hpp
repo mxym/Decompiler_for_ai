@@ -7,6 +7,9 @@
 namespace dfa::native {
 // An empty result means the import has no known throw-only contract.
 std::string_view libstdcpp_throw_abi(std::string_view name);
+// Require a complete, independent Win64 unwind record without a handler.
+bool throw_leaves_frame(const Image &image,std::uint32_t begin,std::uint32_t end);
+std::string exit_import_label(const Image &image,std::uint32_t slot);
 
 // Ordinary function walks share target proofs within an image. Whole-image
 // PE walks keep their own page filters and two result bits per target.
@@ -43,14 +46,16 @@ class NoReturnCalls {
     bool elf_cold_exit(std::uint32_t entry) const;
     ElfEnd elf_chain(std::uint32_t entry) const;
     ElfEnd elf_end(std::uint32_t entry) const;
+    std::int64_t thunk_slot(std::uint32_t target) const;
     Stop thunk(std::uint32_t target) const;
     bool candidate_tail(std::uint32_t entry,std::span<const std::uint8_t> code) const;
-    bool closed_wrapper(std::uint32_t entry) const;
-    bool closed_member(std::uint32_t entry,bool nested,std::optional<std::uint32_t> &next,bool &exits) const;
-    bool wrapper(std::uint32_t entry, unsigned depth) const;
+    Stop closed_wrapper(std::uint32_t entry) const;
+    bool closed_member(std::uint32_t entry,bool nested,std::optional<std::uint32_t> &next,Stop &effect) const;
+    Stop wrapper(std::uint32_t entry, unsigned depth) const;
 public:
     explicit NoReturnCalls(const Image &input, bool whole_image=false);
     bool stops(std::uint32_t ip, std::optional<std::uint32_t> direct);
+    std::uint32_t branch_exit(std::uint32_t target,unsigned &budget);
     bool ends_cold_arm(std::uint32_t ip, std::uint32_t direct);
 };
 

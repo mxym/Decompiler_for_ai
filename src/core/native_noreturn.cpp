@@ -89,16 +89,32 @@ bool NoReturnCalls::candidate_tail(std::uint32_t entry,std::span<const std::uint
         auto closes=[&](std::int32_t disp,bool jump) {
             const auto dest=after+disp;
             return dest>=0 && dest<image.pe.image_size && ((jump && dest>=entry && std::size_t(dest-entry)<code.size()) ||
-                thunk(static_cast<std::uint32_t>(dest))==Stop::Exit);
+                thunk(static_cast<std::uint32_t>(dest))!=Stop::None);
         };
         if (n>=2 && code[n-2]==0xeb && closes(static_cast<std::int8_t>(code[n-1]),true)) return true;
         if (n>=5 && (code[n-5]==0xe8 || code[n-5]==0xe9) &&
             closes(xref::detail::signed32(code.data()+n-4),code[n-5]==0xe9)) return true;
         if (n>=6 && code[n-6]==0xff && (code[n-5]==0x15 || code[n-5]==0x25)) {
             const auto slot=after+xref::detail::signed32(code.data()+n-4);
-            if (classify(slot)==Stop::Exit) return true;
+            if (classify(slot)!=Stop::None) return true;
         }
         if (code[n-1]!=0x90 && code[n-1]!=0xcc) break;
+    }
+    // MSVC can leave restore instructions after a throwing call. Filter
+    // by an exact import in the suffix. Only the walk can prove reachability.
+    if (slots->unwinds.empty() || code.size()<5 || code.back()==0xc3) return false;
+    const auto suffix=code.last(std::min<std::size_t>(48,code.size()));
+    for (std::size_t i=0;i+5<=suffix.size();++i) {
+        if (suffix[i]==0xe8) {
+            const auto target=std::int64_t(entry)+std::int64_t(code.size()-suffix.size()+i+5)+
+                              xref::detail::signed32(suffix.data()+i+1);
+            if (target>=0 && target<image.pe.image_size && thunk(static_cast<std::uint32_t>(target))==Stop::Unwind)
+                return true;
+        } else if (suffix[i]==0xff && i+6<=suffix.size() && suffix[i+1]==0x15) {
+            const auto slot=std::int64_t(entry)+std::int64_t(code.size()-suffix.size()+i+6)+
+                            xref::detail::signed32(suffix.data()+i+2);
+            if (classify(slot)==Stop::Unwind) return true;
+        }
     }
     return false;
 }
@@ -449,51 +465,103 @@ NoReturnCalls::ElfEnd NoReturnCalls::elf_end(std::uint32_t entry) const {
     return result;
 }
 
-NoReturnCalls::Stop NoReturnCalls::thunk(std::uint32_t target) const {
+std::int64_t NoReturnCalls::thunk_slot(std::uint32_t target) const {
     for (unsigned i=0;i<5;++i) {
         const auto bytes=code_at(target);
-        if (bytes.empty()) return Stop::None;
+        if (bytes.empty()) return -1;
         if (bytes[0]==0xff || (bytes.size()>=2 && (bytes[0]&0xf0)==0x40 && bytes[1]==0xff))
-            return through_slot(target,true);
+            return transfer_slot(target,true);
         if (bytes.size()>=4 && std::memcmp(bytes.data(),"\xf3\x0f\x1e\xfa",4)==0) { target+=4; continue; }
-        if (bytes[0]!=0xeb && bytes[0]!=0xe9) return Stop::None;
+        if (bytes[0]!=0xeb && bytes[0]!=0xe9) return -1;
         const unsigned length=bytes[0]==0xeb ? 2 : 5;
-        if (bytes.size()<length) return Stop::None;
+        if (bytes.size()<length) return -1;
         const auto disp=length==2 ? static_cast<std::int8_t>(bytes[1]) : xref::detail::signed32(bytes.data()+1);
         const auto next=std::int64_t(target)+length+disp;
-        if (next<0 || next>=image.pe.image_size) return Stop::None;
+        if (next<0 || next>=image.pe.image_size) return -1;
         target=static_cast<std::uint32_t>(next);
     }
-    return Stop::None;
+    return -1;
+}
+
+NoReturnCalls::Stop NoReturnCalls::thunk(std::uint32_t target) const {
+    return classify(thunk_slot(target));
+}
+
+// A conditional jump can land in the middle of a different unwind row.
+// Read from the exact destination, not from that row's entry. Only admit
+// straight-line argument setup followed by a known nonreturning import.
+// No instruction before the call may consume incoming arithmetic flags.
+std::uint32_t NoReturnCalls::branch_exit(std::uint32_t target,unsigned &budget) {
+    if (!budget || !image.has_imports()) return 0;
+    if (!slots) slots=&image.nonreturning_imports();
+    if (slots->empty()) return 0;
+    const auto block=code_at(target);
+    unsigned off=0;
+    for (unsigned n=0;n<8 && budget && off<block.size();++n) {
+        --budget;
+        ZydisDecodedInstruction ins;
+        ZydisDecodedOperand ops[ZYDIS_MAX_OPERAND_COUNT_VISIBLE];
+        if (!intel_decoder().read(block.subspan(off),ins,ops) ||
+            (ins.attributes&(ZYDIS_ATTRIB_HAS_LOCK|ZYDIS_ATTRIB_HAS_NOTRACK|ZYDIS_ATTRIB_HAS_BND)) ||
+            (ins.cpu_flags && ins.cpu_flags->tested)) return 0;
+        const auto m=ins.mnemonic;
+        const auto ip=target+off;
+        off+=ins.length;
+        if (m==ZYDIS_MNEMONIC_CALL && ins.meta.branch_type==ZYDIS_BRANCH_TYPE_NEAR) {
+            if (!image.contiguous_code(target,off)) return 0;
+            std::optional<std::uint32_t> direct;
+            if (ins.raw.imm[0].is_relative) {
+                const auto dest=std::int64_t(target)+off+ins.raw.imm[0].value.s;
+                if (dest<0 || dest>=image.pe.image_size) return 0;
+                direct=static_cast<std::uint32_t>(dest);
+            }
+            const auto slot=image.is_elf() ? elf_slot(ip,direct) : direct ? thunk_slot(*direct) : transfer_slot(ip,false);
+            return classify(slot)==Stop::None ? 0 : static_cast<std::uint32_t>(slot);
+        }
+        if (m==ZYDIS_MNEMONIC_ENDBR64 || m==ZYDIS_MNEMONIC_NOP) continue;
+        if (ins.operand_count_visible!=2 || ops[0].type!=ZYDIS_OPERAND_TYPE_REGISTER ||
+            (ops[0].size!=32 && ops[0].size!=64)) return 0;
+        const auto reg=ZydisRegisterGetLargestEnclosing(ZYDIS_MACHINE_MODE_LONG_64,ops[0].reg.value);
+        if (reg!=ZYDIS_REGISTER_RAX && reg!=ZYDIS_REGISTER_RCX && reg!=ZYDIS_REGISTER_RDX &&
+            reg!=ZYDIS_REGISTER_R8 && reg!=ZYDIS_REGISTER_R9 &&
+            !(image.sysv_abi() && (reg==ZYDIS_REGISTER_RDI || reg==ZYDIS_REGISTER_RSI))) return 0;
+        if (m==ZYDIS_MNEMONIC_LEA && ops[1].type==ZYDIS_OPERAND_TYPE_MEMORY) continue;
+        if (m==ZYDIS_MNEMONIC_MOV && (ops[1].type==ZYDIS_OPERAND_TYPE_REGISTER ||
+                                     ops[1].type==ZYDIS_OPERAND_TYPE_IMMEDIATE)) continue;
+        if (m==ZYDIS_MNEMONIC_XOR && ops[1].type==ZYDIS_OPERAND_TYPE_REGISTER &&
+            ops[0].reg.value==ops[1].reg.value) continue;
+        return 0;
+    }
+    return 0;
 }
 
 // A branching wrapper may converge on an exit or a closed loop. Follow both
 // successors. Ordinary calls may return. Any reachable RET, unknown tail,
 // overlap, undecodable instruction or fall-through out of the range defeats
 // the proof. The cheap tail check only selects candidates for this extra walk.
-bool NoReturnCalls::closed_wrapper(std::uint32_t entry) const {
+NoReturnCalls::Stop NoReturnCalls::closed_wrapper(std::uint32_t entry) const {
     if (!slots->exits.empty() && !pages.empty() && !(entry&15)) {
         const auto &page=pages[entry>>16];
-        if (!page || !page->possible_branching[(entry&65535)>>4]) return false;
+        if (!page || !page->possible_branching[(entry&65535)>>4]) return Stop::None;
     }
     // Each body can have at most one pending final call. A back edge
     // closes the group only after *all* local successors in every member
     // have been checked. At least one real terminal path must exist.
     std::array<std::uint32_t,4> chain;
-    bool exits=false;
+    Stop effect=Stop::None;
     for (unsigned i=0;i<chain.size();++i) {
         chain[i]=entry;
         std::optional<std::uint32_t> next;
-        if (!closed_member(entry,i!=0,next,exits)) return false;
-        if (!next) return !i || exits;
-        for (unsigned j=0;j<=i;++j) if (chain[j]==*next) return exits;
+        if (!closed_member(entry,i!=0,next,effect)) return Stop::None;
+        if (!next) return !i && effect==Stop::None ? Stop::Exit : effect;
+        for (unsigned j=0;j<=i;++j) if (chain[j]==*next) return effect;
         entry=*next;
     }
-    return false;
+    return Stop::None;
 }
 
 bool NoReturnCalls::closed_member(std::uint32_t entry,bool nested,
-                                  std::optional<std::uint32_t> &next,bool &exits) const {
+                                  std::optional<std::uint32_t> &next,Stop &effect) const {
     const auto range=image.runtime_piece(entry);
     if (!range || range->begin!=entry || range->end-entry>wrapper_extent) return false;
     const auto size=range->end-entry;
@@ -518,6 +586,10 @@ bool NoReturnCalls::closed_member(std::uint32_t entry,bool nested,
         const auto dest=std::int64_t(target)+len+xref::detail::signed32(bytes.data()+1);
         return dest>=0 && dest<image.pe.image_size && thunk(static_cast<std::uint32_t>(dest))==Stop::Exit;
     };
+    bool resumed=false;
+    const auto record=[&](Stop stop) {
+        if (stop==Stop::Unwind || effect==Stop::None) effect=stop;
+    };
     std::bitset<wrapper_extent> starts, occupied;
     std::array<unsigned,96> pending;
     unsigned top=1, fuel=96;
@@ -529,7 +601,11 @@ bool NoReturnCalls::closed_member(std::uint32_t entry,bool nested,
             if (starts[off]) break;
             if (!fuel || occupied[off]) return false;
             --fuel;
-            const auto step=control_step(code.subspan(off),true,image.pe.subsystem);
+            // A breakpoint can resume. Require its continuation to close
+            // as well, and reject any local handler or ambiguous record.
+            const bool breakpoint=code[off]==0xcc;
+            resumed|=breakpoint;
+            const auto step=breakpoint ? ControlStep{1} : control_step(code.subspan(off),true,image.pe.subsystem);
             if (!step.length || step.length>size-off) return false;
             starts.set(off);
             for (unsigned i=0;i<step.length;++i) {
@@ -537,7 +613,7 @@ bool NoReturnCalls::closed_member(std::uint32_t entry,bool nested,
                 occupied.set(off+i);
             }
             const auto after=off+step.length;
-            if (step.kind==xref::Trap) { exits=true; break; }
+            if (step.kind==xref::Trap) { record(Stop::Exit); break; }
             const bool call=step.kind==xref::Call, jump=step.kind==xref::Jump, cond=step.kind==xref::Conditional;
             if (call || jump || cond) {
                 if (step.relative) {
@@ -550,9 +626,8 @@ bool NoReturnCalls::closed_member(std::uint32_t entry,bool nested,
                         pending[top++]=target-entry;
                     } else {
                         const auto stop=thunk(target);
-                        if (stop==Stop::Unwind) return false;
-                        if (stop==Stop::Exit || (!call && exit_block(target))) {
-                            exits=true;
+                        if (stop!=Stop::None || (!call && exit_block(target))) {
+                            record(stop==Stop::None ? Stop::Exit : stop);
                             if (!cond) break;
                         } else if (!call) return false;
                         if (call && step.length==5 && code[off]==0xe8 && size>after && size-after<=8 &&
@@ -565,14 +640,14 @@ bool NoReturnCalls::closed_member(std::uint32_t entry,bool nested,
                 } else {
                     if (cond) return false;
                     const auto stop=through_slot(entry+off,jump);
-                    if (stop==Stop::Unwind) return false;
-                    if (stop==Stop::Exit) { exits=true; break; }
+                    if (stop!=Stop::None) { record(stop); break; }
                     if (jump) return false;
                 }
             }
             off=after;
         }
     }
+    if ((resumed || effect==Stop::Unwind) && !throw_leaves_frame(image,entry,range->end)) return false;
     if (nested || next) {
         // Never carry a proof across a possible local catch, a chained
         // unwind row, an inferred boundary or inconsistent stack data.
@@ -583,10 +658,10 @@ bool NoReturnCalls::closed_member(std::uint32_t entry,bool nested,
     return true;
 }
 
-bool NoReturnCalls::wrapper(std::uint32_t entry, unsigned depth) const {
+NoReturnCalls::Stop NoReturnCalls::wrapper(std::uint32_t entry, unsigned depth) const {
     auto bytes=code_at(entry);
     bytes=bytes.first(std::min<std::size_t>(bytes.size(),512));
-    if (!(entry>=text_rva && entry-text_rva<text.size()) && !image.contiguous_code(entry,bytes.size())) return false;
+    if (!(entry>=text_rva && entry-text_rva<text.size()) && !image.contiguous_code(entry,bytes.size())) return Stop::None;
     // Ordinary returning functions usually end the probe in their first
     // basic block. Consult .pdata only when there is a possible exit to prove.
     bool checked=false;
@@ -595,11 +670,18 @@ bool NoReturnCalls::wrapper(std::uint32_t entry, unsigned depth) const {
         if (!checked) { range=image.function_range(entry); checked=true; }
         return !range || (range->first==entry && after<=range->second);
     };
+    // A throw stops this call, but an enclosing handler can return.
+    // Carry its distinct effect through every wrapper in the chain.
+    const auto closes=[&](Stop stop,std::uint32_t after) {
+        if (!fits(after)) return Stop::None;
+        if (stop==Stop::Unwind && (!range || !throw_leaves_frame(image,entry,range->second))) return Stop::None;
+        return stop;
+    };
     auto ip=entry;
     for (unsigned i=0; i<96 && !bytes.empty(); ++i) {
         const auto step=control_step(bytes,false,image.pe.subsystem);
-        if (!step.length) return false;
-        if (step.kind==xref::Trap) return fits(ip+step.length);
+        if (!step.length) return Stop::None;
+        if (step.kind==xref::Trap) return closes(Stop::Exit,ip+step.length);
         if (step.kind==xref::Conditional) return closed_wrapper(entry);
         const bool jump=step.kind==xref::Jump, call=step.kind==xref::Call;
         const auto after=ip+step.length;
@@ -607,29 +689,32 @@ bool NoReturnCalls::wrapper(std::uint32_t entry, unsigned depth) const {
         if (call || jump) {
             if (!step.relative) {
                 const auto stop=through_slot(ip,jump);
-                if (stop!=Stop::None) return stop==Stop::Exit && fits(after);
+                if (stop!=Stop::None) return closes(stop,after);
             } else {
                 const auto dest=std::int64_t(after)+step.displacement;
                 if (dest>=0 && dest<image.pe.image_size) {
                     const auto target=static_cast<std::uint32_t>(dest);
                     const auto stop=thunk(target);
-                    if (stop!=Stop::None) return stop==Stop::Exit && fits(after);
+                    if (stop!=Stop::None) return closes(stop,after);
                     bool tail=jump;
                     if (!tail && (bytes.empty() || bytes[0]==0x90 || bytes[0]==0xcc)) {
-                        if (!fits(after)) return false;
+                        if (!fits(after)) return Stop::None;
                         if (range && range->second-after<=bytes.size() && range->second-after<=8) {
                             const auto padding=bytes.first(range->second-after);
                             tail=std::all_of(padding.begin(),padding.end(),[](auto b){return b==0x90 || b==0xcc;});
                         }
                     }
-                    if (tail && depth && target!=entry && wrapper(target,depth-1)) return fits(after);
+                    if (tail && depth && target!=entry) {
+                        const auto child=wrapper(target,depth-1);
+                        if (child!=Stop::None) return closes(child,after);
+                    }
                 }
             }
-            if (jump) return false;
+            if (jump) return Stop::None;
         }
         ip=after;
     }
-    return false;
+    return Stop::None;
 }
 
 namespace {
@@ -729,7 +814,7 @@ bool NoReturnCalls::prove(std::uint32_t target) const {
     if (!slots->empty() && thunk(target)!=Stop::None) return true;
     const auto bytes=code_at(target);
     const auto code=bytes.first(std::min<std::size_t>(bytes.size(),wrapper_extent));
-    if ((!slots->exits.empty() || has_fastfail_bytes(code)) && wrapper(target,3)) return true;
+    if ((!slots->empty() || has_fastfail_bytes(code)) && wrapper(target,3)!=Stop::None) return true;
     if (!windows_user_subsystem(image.pe.subsystem)) return false;
     if (!slots->exits.empty() && !pages.empty() && !(target&15)) {
         const auto &page=pages[target>>16];

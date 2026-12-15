@@ -62,11 +62,10 @@ WalkEnd discover(const Image &image, std::uint32_t start, std::optional<std::uin
     const auto &decoder = intel_decoder();
     NoReturnCalls exit_calls(image);
     std::vector<std::uint32_t> pending{start};
-    code.final_breakpoint=false;
+    code.breakpoints=FunctionCode::Breakpoints::Unknown;
     auto status=WalkEnd::Complete;
-    auto issue = [&](const char *reason,WalkEnd kind=WalkEnd::Incomplete,bool final_breakpoint=false) {
+    auto issue = [&](const char *reason,WalkEnd kind=WalkEnd::Incomplete) {
         if (kind==WalkEnd::Incomplete || status==WalkEnd::Complete) status=kind;
-        code.final_breakpoint=final_breakpoint && (code.partial.empty() || code.final_breakpoint);
         note_incomplete(code.partial,reason);
     };
     using Iterator=decltype(code.ops)::iterator;
@@ -154,8 +153,7 @@ WalkEnd discover(const Image &image, std::uint32_t start, std::optional<std::uin
             if (cat == ZYDIS_CATEGORY_INTERRUPT) {
                 op.no_return=windows_fastfail(op.ins,image.pe.subsystem);
                 if (!op.no_return)
-                    issue("interrupt transfer",terminal(op) ? WalkEnd::Stopped : WalkEnd::Incomplete,
-                          op.ins.mnemonic==ZYDIS_MNEMONIC_INT3 && end && after==*end);
+                    issue("interrupt transfer",terminal(op) ? WalkEnd::Stopped : WalkEnd::Incomplete);
             }
             if (cat==ZYDIS_CATEGORY_CALL)
                 op.no_return=exit_calls.stops(ip,op.direct);
@@ -190,6 +188,23 @@ WalkEnd discover(const Image &image, std::uint32_t start, std::optional<std::uin
         else if (!complete) issue("unresolved indirect jump");
     }
     local_call_entries(code,call_entries);
+    if (status==WalkEnd::Stopped && end && !code.fragment && code.partial=="interrupt transfer") {
+        // Keep the coverage warning and the breakpoint. Only admit the
+        // resume edge if it cannot introduce a previously unseen path.
+        using Coverage=FunctionCode::Breakpoints;
+        auto coverage=Coverage::Final;
+        for (auto it=code.ops.begin();it!=code.ops.end();++it) {
+            const auto &ins=it->second.ins;
+            if (ins.mnemonic!=ZYDIS_MNEMONIC_INT3) continue;
+            if (ins.length!=1) { coverage=Coverage::Unknown; break; }
+            const auto ip=it->first+1;
+            if (ip==*end) continue;
+            const auto next=std::next(it);
+            if (next==code.ops.end() || next->first!=ip) { coverage=Coverage::Unknown; break; }
+            coverage=Coverage::Rejoined;
+        }
+        code.breakpoints=coverage;
+    }
     return status;
 }
 
@@ -506,6 +521,9 @@ ZyanU32 successor_flags(const FunctionOp &op, ZyanU32 fall, ZyanU32 target) {
     return fall;
 }
 
+constexpr auto special_prefix = ZYDIS_ATTRIB_HAS_LOCK | ZYDIS_ATTRIB_HAS_BND | ZYDIS_ATTRIB_HAS_NOTRACK |
+                                ZYDIS_ATTRIB_HAS_BRANCH_TAKEN | ZYDIS_ATTRIB_HAS_BRANCH_NOT_TAKEN;
+
 // Calls need not consume every flag. Look only at the straight-line entry
 // sequence of a direct callee. A near return can pass unmodified flags back
 // to the caller. A branch or an unmodelled instruction may observe them all.
@@ -520,6 +538,8 @@ struct CallFlags {
         // A compact predicate can discard the writer entirely. At an
         // unknown exit even an explicit read of an undefined bit matters.
         const auto unknown=precise ? tracked_flags : arithmetic_flags;
+        unsigned hops=0;
+        auto start=ip;
         for (unsigned n=0;n<(precise ? 32u : 16u) && remaining;++n) {
             --remaining;
             if (!landing.empty() && (n==landing.size() || landing[n].ip!=ip)) break;
@@ -528,8 +548,33 @@ struct CallFlags {
             ZydisDecodedOperand visible[ZYDIS_MAX_OPERAND_COUNT_VISIBLE];
             auto *ops=precise ? visible : nullptr;
             if (bytes.empty() || !intel_decoder().read(bytes,ins,ops) ||
-                std::uint64_t(ip)+ins.length>limit) break;
+                (limit && std::uint64_t(ip)+ins.length>limit)) break;
             if (!landing.empty() && landing[n].length!=ins.length) break;
+            // Follow an exact forwarding sequence without assuming a new
+            // ABI at every jump. Outside an established extent (limit=0),
+            // admit only entry markers and jumps. A returning import may
+            // preserve the bits, so its caller's observers still matter.
+            if (precise && ins.mnemonic==ZYDIS_MNEMONIC_JMP) {
+                if (hops++==4 || ins.operand_count_visible!=1 || (ins.attributes&special_prefix) ||
+                    (ins.meta.branch_type!=ZYDIS_BRANCH_TYPE_NEAR && ins.meta.branch_type!=ZYDIS_BRANCH_TYPE_SHORT) ||
+                    !image.contiguous_code(ip,ins.length)) break;
+                if (!ins.raw.imm[0].is_relative) {
+                    if (image.sysv_abi() ? !import_target(image,ip,ins,ops[0],false,false).empty() :
+                                           ordinary_import_transfer(image,ip,ins,ops[0])) return result;
+                    break;
+                }
+                const auto target=std::int64_t(ip)+ins.length+ins.raw.imm[0].value.s;
+                if (target<0 || target>=image.pe.image_size) break;
+                ip=static_cast<std::uint32_t>(target);
+                if (ip<start || ip>=limit) {
+                    const auto home=image.function_home(ip);
+                    if (home && home->first!=ip) break;
+                    start=ip;
+                    limit=home ? home->second : 0;
+                }
+                continue;
+            }
+            if (!limit && ins.mnemonic!=ZYDIS_MNEMONIC_ENDBR64) break;
             if (ins.mnemonic==ZYDIS_MNEMONIC_RET && ins.meta.branch_type==ZYDIS_BRANCH_TYPE_NEAR)
                 return result;
             const auto step=flag_access(ins,ops);
@@ -585,6 +630,23 @@ struct CallFlags {
 // jumps into it share one linked list. An unknown exit can observe every bit.
 void analyze_flags(const Image &image,FunctionCode &code) {
     CallFlags flags{image,{}};
+    NoReturnCalls exits(image);
+    unsigned exit_budget=512;
+    const auto outside=[&](FunctionOp &op) -> ZyanU32 {
+        if (op.remote_label) return op.live_flags_after;
+        if (op.ins.meta.category==ZYDIS_CATEGORY_COND_BR && op.direct && !op.destination &&
+            code.bound && !code.inferred && !code.windowed && !code.fragment && !code.overlap &&
+            code.guard_entries_known() && !image.project &&
+            (*op.direct<code.ops.begin()->first || *op.direct>=*code.bound) &&
+            flags_test(op.ins.mnemonic) && !(op.ins.attributes&special_prefix)) {
+            op.exit_import=exits.branch_exit(*op.direct,exit_budget);
+            if (op.exit_import) {
+                code.has_targets=true;
+                return 0;
+            }
+        }
+        return arithmetic_flags;
+    };
     if (!code.back_edge) {
         // Reverse address order is a topological order when all internal
         // branches go forward. No graph allocation or worklist is needed.
@@ -593,7 +655,7 @@ void analyze_flags(const Image &image,FunctionCode &code) {
         for (auto i = code.ops.rbegin(); i != code.ops.rend(); ++i) {
             auto &[ip, op] = *i;
             const auto target = op.destination && op.ins.meta.category != ZYDIS_CATEGORY_CALL
-                ? flags.before(*op.destination) : op.remote_label ? op.live_flags_after : arithmetic_flags;
+                ? flags.before(*op.destination) : outside(op);
             op.live_flags_after = successor_flags(op, ip + op.ins.length == next_ip ? next_flags : arithmetic_flags, target);
             next_flags = flags.before(op);
             next_ip = ip;
@@ -621,7 +683,7 @@ void analyze_flags(const Image &image,FunctionCode &code) {
         auto &n = nodes[i];
         const auto &ins = n.op.ins;
         const auto cat = ins.meta.category;
-        ZyanU32 target_flags = n.op.remote_label ? n.op.live_flags_after : arithmetic_flags;
+        ZyanU32 target_flags = outside(n.op);
         if ((cat == ZYDIS_CATEGORY_COND_BR || cat == ZYDIS_CATEGORY_UNCOND_BR) && n.op.destination) {
             auto &target = nodes[n.op.destination->flow_index];
             n.next_jump = target.first_jump;
@@ -666,9 +728,6 @@ std::string transfer(const FunctionOp &op, bool compact) {
         return "goto L" + hex_rva(*op.direct) + (compact ? "" : ";");
     return compact ? "jmp +0x" + hex_rva(*op.direct) : "jump_to(image+0x" + hex_rva(*op.direct) + ");";
 }
-
-constexpr auto special_prefix = ZYDIS_ATTRIB_HAS_LOCK | ZYDIS_ATTRIB_HAS_BND | ZYDIS_ATTRIB_HAS_NOTRACK |
-                                ZYDIS_ATTRIB_HAS_BRANCH_TAKEN | ZYDIS_ATTRIB_HAS_BRANCH_NOT_TAKEN;
 
 bool integer_operand(const ZydisDecodedOperand &operand) {
     if (operand.type == ZYDIS_OPERAND_TYPE_MEMORY || operand.type == ZYDIS_OPERAND_TYPE_IMMEDIATE)
@@ -1303,11 +1362,13 @@ unsigned guarded_span(const FunctionCode &code, OpIterator branch) {
     const auto &op = branch->second;
     auto expected = branch->first + op.ins.length;
     const auto end = *op.direct;
-    if (!code.local_branches_known() || end <= expected || !op.destination)
+    if (!code.guard_entries_known() || end <= expected || !op.destination)
         return 0;
     unsigned count = 0;
     for (auto it = std::next(branch); it != code.ops.end() && it->first == expected && expected < end; ++it) {
         const auto bypass=op.pair==FunctionOp::Bypass && !count;
+        if (!count && !bypass && !it->second.incoming && it->second.ins.mnemonic==ZYDIS_MNEMONIC_INT3 &&
+            it->second.ins.length==1 && end==expected+1) return 1;
         if (it->second.incoming!=unsigned(bypass) || terminal(it->second) ||
             it->second.ins.meta.category == ZYDIS_CATEGORY_COND_BR)
             return 0;
@@ -1342,7 +1403,7 @@ void pair_float_branches(FunctionCode &code,OpIterator first,OpIterator second) 
     if (first==code.ops.begin() || !a.direct || !a.destination || !b.destination ||
         *b.direct==after || a.incoming || a.folded || a.guard ||
         (a.ins.attributes&special_prefix) || first->first+a.ins.length!=second->first ||
-        code.overlap || code.fragment || !code.local_branches_known()) return;
+        code.overlap || code.fragment || !code.guard_entries_known()) return;
     const auto x=float_outcomes(a.ins.mnemonic), y=float_outcomes(b.ins.mnemonic);
     if (!x || !y) return;
     const auto cmp=std::prev(first);
@@ -1388,7 +1449,7 @@ void delayed_comparison(const Image &image,FunctionCode &code,OpIterator branch,
     auto &test=branch->second;
     // link_targets counts switch cases and recovered jumps alongside
     // direct edges. Only an entry inside this span can bypass its CMP.
-    if (code.fragment || code.overlap || !code.partial.empty() || test.incoming || test.non_branch_entry ||
+    if (code.fragment || code.overlap || !code.guard_entries_known() || test.incoming || test.non_branch_entry ||
         code.transfers.contains(branch->first) || (code.windowed && (!code.switches.empty() || !code.jumps.empty()))) return;
     std::array<ZydisRegister,6> changed;
     auto it=branch;
@@ -1469,14 +1530,14 @@ void shape_branches(const Image &image,FunctionCode &code,std::uint32_t entry) {
             } else if (prev + cmp.ins.length == ip && cmp.ins.cpu_flags && !(cmp.ins.attributes & special_prefix) &&
                 !(op.live_flags_after & written_flags(*cmp.ins.cpu_flags))) {
                 if (branch_comparison(cmp,op.ins.mnemonic) || (!cmp.folded && op.linked() && !code.overlap && !code.fragment &&
-                    code.local_branches_known() &&
+                    code.guard_entries_known() &&
                     (memory_test(cmp,op.ins.mnemonic) || register_bit_test(cmp,op.ins.mnemonic)) &&
                     !code.transfers.contains(prev) &&
                     (!image.project || (image.project->label(ip).empty() && !image.project->has_comments())))) {
                     cmp.folded = true;
                     op.comparisons = 1;
                     join_previous(code, std::prev(it), it);
-                } else if (op.linked() && code.local_branches_known() && !code.fragment &&
+                } else if (op.linked() && code.guard_entries_known() && !code.fragment &&
                            (op.ins.mnemonic==ZYDIS_MNEMONIC_JZ || op.ins.mnemonic==ZYDIS_MNEMONIC_JNZ ||
                             op.ins.mnemonic==ZYDIS_MNEMONIC_JS || op.ins.mnemonic==ZYDIS_MNEMONIC_JNS) &&
                            result_sets_zero_sign(cmp.ins,cmp.ops)) {
@@ -1485,14 +1546,20 @@ void shape_branches(const Image &image,FunctionCode &code,std::uint32_t entry) {
                     op.tests_result=true;
                 }
             }
-            if (op.destination && !op.comparisons && !op.tests_result && !op.folded)
+            if ((op.destination || op.exit_import) && !op.comparisons && !op.tests_result && !op.folded)
                 delayed_comparison(image,code,it,op.ins.mnemonic);
+            // For a partial listing keep a live flag branch targeting a
+            // terminal instruction explicit. A one-byte skip over INT3 can
+            // still describe the breakpoint itself.
+            const bool skips_breakpoint=following!=code.ops.end() &&
+                following->second.ins.mnemonic==ZYDIS_MNEMONIC_INT3;
             if (op.comparisons || op.tests_result || op.compare_back ||
-                (code.partial.empty() && !code.overlap && !code.fragment &&
-                 (!code.windowed || (code.jumps.empty() && code.switches.empty())))) {
+                ((code.partial.empty() || skips_breakpoint || (op.destination && !terminal(*op.destination))) &&
+                 !code.overlap && !code.fragment && (!code.windowed || (code.jumps.empty() && code.switches.empty())))) {
                 if (const auto count = guarded_span(code, it)) {
+                    if (skips_breakpoint && image.project) continue;
                     op.guard = true;
-                    if (count == 1 && can_lift(following->second)) {
+                    if (count == 1 && (skips_breakpoint || can_lift(following->second))) {
                         op.inline_guard = true;
                         following->second.folded = true;
                     } else op.destination->guard_end = true;
@@ -1616,6 +1683,12 @@ std::string instruction_text(const ZydisFormatter &fmt, const Image &image, std:
                    image.compact_callee(*op.direct,repeated_call);
         }
         auto text=std::string(ZydisMnemonicGetString(op.ins.mnemonic)) + " +0x" + hex_rva(*op.direct);
+        // Compare the two compact representations with the same exit
+        // evidence. The instruction-only view keeps the original branch.
+        if (compact && op.exit_import) {
+            const auto name=exit_import_label(image,op.exit_import);
+            if (!name.empty()) text+=" -> "+name;
+        }
         if (op.ins.mnemonic==ZYDIS_MNEMONIC_CALL || op.ins.mnemonic==ZYDIS_MNEMONIC_JMP)
             if (const auto name=import_thunk_name(image,*op.direct); !name.empty()) text+=" -> "+name;
         return text;
@@ -2057,8 +2130,8 @@ bool helper_flags(CallFlags &proof,const FunctionCode &code,const FunctionOp &op
     auto [it,fresh]=proof.cache.try_emplace(*op.direct,FlagAccess{tracked_flags,0});
     if (fresh && proof.remaining) {
         const auto home=proof.image.function_home(*op.direct);
-        if (home && home->first==*op.direct)
-            it->second=proof.inspect(*op.direct,{},home->second,true);
+        if (!home || home->first==*op.direct)
+            it->second=proof.inspect(*op.direct,{},home ? home->second : 0,true);
     }
     const auto effect=it->second;
     if (effect.read&bits) return false;
@@ -2109,7 +2182,7 @@ bool flags_escape(const FunctionCode &code,decltype(FunctionCode::ops)::const_it
         if (proof ? !bits : !(op.live_flags_after&bits)) return true;
         // A partial writer may supply the next branch's predicate while
         // preserving carry. Check both continuations for a later reader.
-        if (ins.meta.category==ZYDIS_CATEGORY_COND_BR && (!op.direct || !op.destination ||
+        if (ins.meta.category==ZYDIS_CATEGORY_COND_BR && !op.exit_import && (!op.direct || !op.destination ||
             !flags_escape(code,code.ops.find(*op.direct),bits,budget,imports,proof,span-n-1))) return false;
         ++it;
         if (it==code.ops.end() || it->first!=std::uint64_t(ip)+ins.length) return false;
@@ -2145,7 +2218,7 @@ bool preserves_comparison(const FunctionOp &op) {
 // second memory read would observe a potentially different value.
 std::string earlier_comparison(const Image &image,const FunctionCode &code,
                                decltype(FunctionCode::ops)::const_iterator branch,ZydisMnemonic j) {
-    if (image.project || code.fragment || code.overlap || code.windowed || !code.partial.empty()) return {};
+    if (image.project || code.fragment || code.overlap || code.windowed || !code.guard_entries_known()) return {};
     ZydisRegister changed[6];
     unsigned count=0;
     for (unsigned n=0;n<=std::size(changed) && branch!=code.ops.begin();++n) {
@@ -2178,16 +2251,16 @@ std::string earlier_comparison(const Image &image,const FunctionCode &code,
 }
 
 bool compact_flag_test(const Image &image,const FunctionCode &code,const BodyRow &store,
-                       const BodyRow &test,const BodyRow *second,CallFlags &proof,bool delayed) {
+                       const BodyRow &test,const BodyRow *second,CallFlags &proof,bool delayed,bool capture) {
     auto &budget=proof.remaining;
-    if (!test.conditional() || test.op->incoming || !test.op->direct || !test.op->destination ||
+    if (!test.conditional() || test.op->incoming || !test.op->direct || (!test.op->destination && !test.op->exit_import) ||
         test.op->comparisons || test.op->compare_back || (test.op->ins.attributes&special_prefix) ||
         test.op->pair!=FunctionOp::Single ||
         test.region==RegionForm::While || test.region==RegionForm::WhileTaken ||
         (!delayed && (store.indented!=test.indented || store.rva+store.op->ins.length!=test.rva)) ||
         !store.op->ins.cpu_flags ||
         code.overlap || code.fragment || code.windowed ||
-        !code.partial.empty() ||
+        !code.guard_entries_known() ||
         code.transfers.contains(store.rva) || code.transfers.contains(test.rva) ||
         (image.project && !image.project->label(test.rva).empty())) return false;
     const auto &writer=*store.op;
@@ -2206,9 +2279,11 @@ bool compact_flag_test(const Image &image,const FunctionCode &code,const BodyRow
     } else if (delayed || !memory_test(writer,j)) return false;
     const auto written=written_flags(*writer.ins.cpu_flags);
     const auto live=test.op->live_flags_after & written;
-    // A delayed scalar FP comparison defines every arithmetic flag. For
-    // other delayed tests require a single proven use inside the function.
-    if (delayed && (!fp || !live)) return !live;
+    if (delayed && !live) return true;
+    // When the flag proof crosses a helper, sink only a pure register
+    // comparison with stable inputs. Keep memory snapshots in place.
+    if (delayed && !fp && (capture || writer.ops[0].type!=ZYDIS_OPERAND_TYPE_REGISTER ||
+                           writer.ops[1].type==ZYDIS_OPERAND_TYPE_MEMORY)) return false;
     if (!live || !budget) return false;
     const auto branch=code.ops.find(test.rva);
     if (branch==code.ops.end() || &branch->second!=test.op) return false;
@@ -2220,6 +2295,12 @@ bool compact_flag_test(const Image &image,const FunctionCode &code,const BodyRow
     const auto imports=compare ? &image : nullptr;
     auto *helpers=compare ? &proof : nullptr;
     if (next==code.ops.end() || test.rva+test.op->ins.length!=next->first) return false;
+    // A one-byte inline breakpoint and the untaken arm rejoin at
+    // the same instruction on resumption. Keep every possible later
+    // flag reader visible and never move code across the breakpoint.
+    if (compare && test.op->inline_guard && next->second.ins.mnemonic==ZYDIS_MNEMONIC_INT3 &&
+        next->first+1==*test.op->direct)
+        return flags_escape(code,code.ops.find(*test.op->direct),bits,budget,imports,helpers);
     auto fall=next;
     if (compare && !fp && second && second->kind==BodyRowKind::Condition && second->op==&next->second &&
         second->rva==next->first && !second->compact_label && !second->op->comparisons &&
@@ -2235,7 +2316,7 @@ bool compact_flag_test(const Image &image,const FunctionCode &code,const BodyRow
             !flags_escape(code,code.ops.find(*second->op->direct),bits,budget,imports,helpers)) return false;
     }
     return flags_escape(code,fall,bits,budget,imports,helpers) &&
-           flags_escape(code,code.ops.find(*test.op->direct),bits,budget,imports,helpers);
+           (test.op->exit_import || flags_escape(code,code.ops.find(*test.op->direct),bits,budget,imports,helpers));
 }
 
 // Each assignment to cond has exactly one use on the same straight-line
@@ -2292,7 +2373,7 @@ FlagSpan flag_span(const Image &image,const FunctionCode &code,FunctionBody &bod
     const auto &ins=writer.ins;
     if (!ins.cpu_flags || (ins.attributes&special_prefix) || writer.loop_head ||
         writer.non_branch_entry || image.project || code.windowed || code.fragment ||
-        code.overlap || !code.partial.empty() ||
+        code.overlap || !code.guard_entries_known() ||
         first.count!=1 || first.compact_count!=1 || code.transfers.contains(first.rva)) return {};
     const bool result=result_sets_zero_sign(ins,writer.ops);
     if (!result && !scalar_compare_width(ins.mnemonic) &&
@@ -2918,7 +2999,7 @@ void compact_labels(const Image &image,const FunctionCode &code,FunctionBody &bo
             }
             if (distance && (!capture || *condition_name) &&
                 compact_flag_test(image,code,label,body.compact_at(id_at(i+distance)),
-                    distance==1 && i+2<size ? &body.compact_at(id_at(i+2)) : nullptr,proof,distance!=1)) {
+                    distance==1 && i+2<size ? &body.compact_at(id_at(i+2)) : nullptr,proof,distance!=1,capture)) {
                 auto row=body.compact_at(id_at(i+distance));
                 row.kind=BodyRowKind::FlagCondition;
                 row.count=static_cast<std::uint8_t>(distance+1);
@@ -3199,7 +3280,7 @@ FunctionBody plan_body(const Image &image,FunctionCode &code,std::uint32_t entry
         } else if (op.compare_back && op.ins.meta.category!=ZYDIS_CATEGORY_COND_BR) {
             choice(ip,op,nullptr);
             meaningful=true;
-        } else if (op.comparisons || op.tests_result || op.loop_latch || op.guard || op.compare_back) {
+        } else if (op.comparisons || op.tests_result || op.loop_latch || op.guard || op.compare_back || op.exit_import) {
             // Each comparison is immediately followed by its branch. The
             // first one is the evidence address for the whole condition.
             const auto first = op.pair!=FunctionOp::Single ? std::prev(it,2) :
@@ -3397,11 +3478,16 @@ std::string render_condition(const Image &image, const FunctionCode &code, const
     result += ") ";
     if (compact && row.has_action()) return result;
     if (op.inline_guard) {
+        if (it->second.ins.mnemonic==ZYDIS_MNEMONIC_INT3) return result+(compact ? "int3" : "int3;");
         result += statement(image,it->first,it->second,compact);
         append_transfer(code.transfers,it->first,result);
         if (it->second.no_return && it->second.ins.meta.category==ZYDIS_CATEGORY_CALL)
             result+=compact ? " [noreturn]" : " /* noreturn */";
         return result;
+    }
+    if (compact && op.exit_import) {
+        const auto name=exit_import_label(image,op.exit_import);
+        if (!name.empty()) return result+name+" via +0x"+hex_rva(*op.direct);
     }
     if (compact && row.bare_exit) return result+"ret";
     if (compact && row.result_bits) return result+"return "+result_register(row.result_bits);

@@ -135,6 +135,9 @@ struct FunctionOp {
     // An intact integer input, used either as a memory base or as an
     // exact-width register read. A zero slot keeps the physical register.
     std::array<std::uint8_t,2> object_inputs{};
+    // Import reached on the taken edge of a detached conditional branch.
+    // The instruction itself still targets the original block, not the IAT.
+    std::uint32_t exit_import=0;
 
     FlowInstruction as_flow(std::uint32_t ip,std::uint16_t subsystem) const {
         const auto cat=ins.meta.category;
@@ -222,14 +225,19 @@ struct FunctionCode {
     bool windowed = false;
     bool has_targets = false, back_edge = false;
     bool overlap = false;
-    bool final_breakpoint = false;
+    enum class Breakpoints : std::uint8_t { Unknown, Final, Rejoined };
+    Breakpoints breakpoints = Breakpoints::Unknown;
     bool switch_limited = false;
     bool switch_edges_closed = false;
-    // INT3 at the recorded end leaves interrupt handling unknown. It
-    // cannot add a normal predecessor to the earlier local guard spans.
+    // A one-byte breakpoint may resume at the following instruction.
+    // If it is already decoded, local comparisons have known inputs.
+    // Scheduling and call grouping require stronger control-flow facts.
+    bool guard_entries_known() const {
+        return partial.empty() || (breakpoints!=Breakpoints::Unknown && !overlap && !fragment &&
+                                   !resume_rva && switches.empty() && jumps.empty() && partial=="interrupt transfer");
+    }
     bool local_branches_known() const {
-        return partial.empty() || (final_breakpoint && !overlap && !fragment && !resume_rva &&
-                                   switches.empty() && jumps.empty());
+        return breakpoints!=Breakpoints::Rejoined && guard_entries_known();
     }
 };
 

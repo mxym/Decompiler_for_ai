@@ -1137,8 +1137,8 @@ NativeAnswer visit_native_session(const std::filesystem::path &path, std::option
                 // the roots and the set of reachable references.
                 std::string purpose=image.is_elf() && image.symbols->has_go_section ? "refs-v24-elf-go-split" :
                                     image.is_elf() ? "refs-v23-elf-split" :
-                                    image.coff && image.coff->has_go_section ? "refs-v44-pe-go-slots" :
-                                    image.symbols ? "refs-v20-native-slots" : "refs-v44-slots";
+                                    image.coff && image.coff->has_go_section ? "refs-v45-pe-go-unwind" :
+                                    image.symbols ? "refs-v21-native-unwind" : "refs-v45-unwind";
                 if (member) purpose+=":zip:"+std::to_string(*member)+":"+std::to_string(crc);
                 std::error_code ec;
                 const auto size=cache_source ? cache_source->size() : member ? std::filesystem::file_size(path,ec) : bytes.size();

@@ -123,7 +123,8 @@ struct FixedLayout {
     RuntimeRow row;
     unsigned prologue,alloc_end,bytes;
 };
-std::optional<FixedLayout> fixed_layout(const Image &image,std::uint32_t site,std::span<const Image::FrameOp> proof) {
+std::optional<FixedLayout> fixed_layout(const Image &image,std::uint32_t site,std::span<const Image::FrameOp> proof,
+                                        bool standalone=false) {
     using Op=Image::FrameOp;
     const auto table=runtime_table(image);
     const auto next=next_runtime(table,site);
@@ -137,7 +138,7 @@ std::optional<FixedLayout> fixed_layout(const Image &image,std::uint32_t site,st
     if (info.size()<4 || (info[0]&7)!=1 || (info[0]>>3)>3 || info[3] || !info[1] ||
         !unwind_info(image,row).valid) return {};
     if (proof.empty()) {
-        if (site-row.begin<info[1]) return {};
+        if (site-row.begin<info[1] || (standalone && info[0]!=1)) return {};
     } else if (row.begin!=site || info[0]!=1 || info[1]>row.end-row.begin || proof.size()>19) return {};
     // A Win64 prologue saves at most eight integer and ten vector registers
     // and makes one allocation. Match each decoded operation exactly once.
@@ -157,16 +158,23 @@ std::optional<FixedLayout> fixed_layout(const Image &image,std::uint32_t site,st
         return false;
     };
     unsigned alloc_end=0,bytes=0,previous=info[1]+1;
+    bool previous_save=false;
     for (unsigned i=0;i<info[2];) {
         const auto *entry=info.data()+4+2*i++;
         const unsigned end=entry[0], op=entry[1]&15, arg=entry[1]>>4;
-        if (!end || end>previous || (end==previous && proof.empty())) return {};
+        // Save records can share the end of SUB in an MSVC prologue.
+        // For an exception exit we need only the handler and allocation,
+        // never stack coordinates derived from such a coalesced record.
+        const bool save=op==4 || op==5 || op==8 || op==9;
+        const bool coalesced=standalone && previous_save && (save || op==1 || op==2);
+        if (!end || end>previous || (end==previous && proof.empty() && !coalesced)) return {};
         previous=end;
+        previous_save=save;
         if (op==0) { // PUSH_NONVOL
             if (!match(Op::Push,end,arg,0)) return {};
             continue;
         }
-        if (op==4 || op==5 || op==8 || op==9) { // SAVE_NONVOL or SAVE_XMM128
+        if (save) { // SAVE_NONVOL or SAVE_XMM128
             const bool wide=op==5 || op==9, vector=op>=8;
             i+=wide ? 2 : 1;
             if (i>info[2]) return {};
@@ -188,6 +196,29 @@ std::optional<FixedLayout> fixed_layout(const Image &image,std::uint32_t site,st
     return FixedLayout{row,info[1],alloc_end,bytes};
 }
 } // namespace
+
+bool throw_leaves_frame(const Image &image,std::uint32_t begin,std::uint32_t end) {
+    if (begin>=end || image.pe.exception.size%12 || runtime_table(image).size()!=image.pe.exception.size) return false;
+    const auto frame=fixed_layout(image,end-1,{},true);
+    if (!frame || frame->row.begin!=begin || frame->row.end!=end || !image.contiguous_code(begin,end-begin)) return false;
+    // Shrink-wrapped saves can extend the prologue across a branch or a
+    // call. Verify the frame allocation itself at an instruction boundary.
+    auto code=image.at(begin,true);
+    if (code.size()<end-begin) return false;
+    code=code.first(frame->alloc_end);
+    while (!code.empty()) {
+        ZydisDecodedInstruction ins;
+        ZydisDecodedOperand ops[ZYDIS_MAX_OPERAND_COUNT_VISIBLE];
+        if (!intel_decoder().read(code,ins,ops)) return false;
+        code=code.subspan(ins.length);
+        if (code.empty())
+            return ins.mnemonic==ZYDIS_MNEMONIC_SUB && ops[0].type==ZYDIS_OPERAND_TYPE_REGISTER &&
+                   ops[0].reg.value==ZYDIS_REGISTER_RSP && ops[1].type==ZYDIS_OPERAND_TYPE_IMMEDIATE &&
+                   ops[1].imm.value.u==frame->bytes;
+        if (ins.meta.category==ZYDIS_CATEGORY_RET || ins.meta.category==ZYDIS_CATEGORY_UNCOND_BR) return false;
+    }
+    return false;
+}
 
 bool Image::matches_frame(std::uint32_t begin,std::uint32_t end,std::span<const FrameOp> proof) const {
     if (proof.empty()) return false;
@@ -647,6 +678,10 @@ std::string slot_label(const Image &image,std::uint32_t slot,ImportView view,boo
 }
 } // namespace
 
+std::string exit_import_label(const Image &image,std::uint32_t slot) {
+    return slot_label(image,slot,ImportView::Thunk,true);
+}
+
 std::string Image::import_slot_name(std::uint32_t slot) const {
     return slot_label(*this,slot,ImportView::Raw,false);
 }
@@ -690,7 +725,8 @@ const NoReturnImports &Image::nonreturning_imports() const {
             const bool cxx=dll=="libstdc++-6.dll";
             const bool gcc=dll=="libgcc_s_seh-1.dll";
             const bool vc=dll=="vcruntime140.dll" || dll=="vcruntime140d.dll";
-            if (!crt && !win && !rtl && !cxx && !gcc && !vc) continue;
+            const bool stl=dll=="msvcp140.dll" || dll=="msvcp140d.dll";
+            if (!crt && !win && !rtl && !cxx && !gcc && !vc && !stl) continue;
             const auto lookup=at(range.lookup);
             for (std::uint32_t i=0;i<range.count;++i) {
                 const auto item=integer<std::uint64_t>(lookup.data()+8ull*i);
@@ -698,13 +734,18 @@ const NoReturnImports &Image::nonreturning_imports() const {
                 const auto record=at(static_cast<std::uint32_t>(item));
                 if (record.size()<3) continue;
                 const auto name=identifier(record.subspan(2));
-                if ((crt && (name=="exit" || name=="_exit" || name=="_Exit" || name=="abort" || name=="quick_exit")) ||
+                if ((crt && (name=="exit" || name=="_exit" || name=="_Exit" || name=="abort" || name=="quick_exit" ||
+                             name=="_invoke_watson" || name=="_invalid_parameter_noinfo_noreturn")) ||
                     (win && (name=="ExitProcess" || name=="ExitThread")) ||
                     (rtl && (name=="RtlExitUserProcess" || name=="RtlExitUserThread")))
                     exit_slots.exits.push_back(range.first+8*i);
                 else if ((cxx && (name=="__cxa_throw" || name=="__cxa_rethrow" ||
                                   !libstdcpp_throw_abi(name).empty())) ||
-                         (gcc && name=="_Unwind_Resume") || (vc && name=="_CxxThrowException"))
+                         (gcc && name=="_Unwind_Resume") || (vc && name=="_CxxThrowException") ||
+                         (stl && (name=="?_Xbad_alloc@std@@YAXXZ" || name=="?_Xbad_function_call@std@@YAXXZ" ||
+                                  name=="?_Xinvalid_argument@std@@YAXPEBD@Z" || name=="?_Xlength_error@std@@YAXPEBD@Z" ||
+                                  name=="?_Xout_of_range@std@@YAXPEBD@Z" || name=="?_Xoverflow_error@std@@YAXPEBD@Z" ||
+                                  name=="?_Xruntime_error@std@@YAXPEBD@Z")))
                     exit_slots.unwinds.push_back(range.first+8*i);
             }
         }
