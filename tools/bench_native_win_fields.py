@@ -1,0 +1,132 @@
+"""Generate small Win64 C programs and check fixed offsets reported by fields.
+
+Build ledger.c and adjust.c as separate translation units, without LTO, and
+link them into a DLL. No sample is executed. See docs/devlog for build flags.
+"""
+import argparse
+from collections import Counter
+import json
+from pathlib import Path
+import re
+import subprocess
+
+
+HEADER = """typedef unsigned int U;
+typedef unsigned long long Q;
+typedef struct { volatile U item[12]; volatile Q total[4]; } Bill;
+#define FN __declspec(dllexport) __declspec(noinline) U
+"""
+PROTOTYPES = """U adjust(U n);
+void replace(Bill **p, Bill *other);
+Bill *choose(Bill *a, Bill *b, U key);
+"""
+HELPERS = """U adjust(U n) { return n * 13u + 1u; }
+void replace(Bill **p, Bill *other) { *p = other; }
+Bill *choose(Bill *a, Bill *b, U key) { return (key & 4) ? a : b; }
+"""
+
+
+def cases():
+    for j in range(4):
+        for k in range(4):
+            if j == k:
+                continue
+            args = [f"U u{i}" for i in range(4)]
+            args[j], args[k] = "Bill *a", "Bill *b"
+            key, num = (f"u{i}" for i in range(4) if i not in (j, k))
+            for bits in (32, 64):
+                index = j + k*2 + 1
+                offset = 4*index if bits == 32 else 48 + 8*(index % 4)
+                x = f"a->item[{index}]" if bits == 32 else f"a->total[{index % 4}]"
+                before = f"U r = adjust({key}); "
+                read = (j+1, offset, bits, "read")
+                put = (j+1, offset, bits, "write")
+                second = (k+1, 20, 32, "read")
+                other = (k+1, 32, 32, "write")
+
+                def case(kind, code, *effects):
+                    name = f"{kind}_a{j+1}b{k+1}_{bits}"
+                    return name, f"FN {name}({', '.join(args)}) {{ {code} }}", set(effects)
+
+                yield case("simple", f"return (U){x};", read)
+                yield case("call", before + f"return (U){x} + r;", read)
+                yield case("two", before + f"if (r & 1) return b->item[5]; return (U){x};", second, read)
+                yield case("loop", before + f"while (r > 2) {{ {x} += r; r -= 2; }} return r;", read, put)
+                yield case("store", before + f"{x} = r; b->item[8] = {num}; return r;", put, other)
+                yield case("local", f"if (!{key}) return 0; {x} = b->item[5] + {num}; return (U){x};",
+                           put, read, second)
+                yield case("again", before + f"{x} = r; return a->item[11];", put, (j+1, 44, 32, "read"))
+                yield case("early", f"U v = b->item[5]; if ({key}) return adjust(v); return (U){x}+v;", second, read)
+                yield case("exchange", f"replace(&a,b); return (U){x};", (k+1, offset, bits, "read"))
+                # No unique argument can explain an opaque conditional return.
+                yield case("unknown", f"a=choose(a,b,{key}); return (U){x};")
+                yield case("guard", f"if (!a || !b) return 0; if ({key}) {{b->item[8]=1; return 1;}} "
+                           f"{x} += 2; return 0;", read, put, other)
+                yield case("rotate", f"while ({key}) {{ b->item[8]={key}--; if ({x}) break; }} return {num};",
+                           other, read)
+
+
+FIXED = re.compile(r"arg([1-4])\+0x([0-9a-f]+) (read/write|read|write)(\d+)\b")
+
+
+def measure(exe, image, details):
+    samples = list(cases())
+    commands = "".join(f"fields {name} 4096\n" for name, _, _ in samples)
+    raw = subprocess.check_output([exe, image, "--session", "--gpu=off"],
+                                  input=commands.encode("ascii"), timeout=90)
+    replies = raw.splitlines()
+    if len(replies) != len(samples):
+        raise RuntimeError(f"{image} returned {len(replies)} replies for {len(samples)} requests")
+    total = Counter()
+    for (name, _, expected), response in zip(samples, replies):
+        row = json.loads(response)
+        if "error" in row or row["limited"]:
+            raise RuntimeError((image, name, row))
+        found = set()
+        other = []
+        for line in row["lines"]:
+            match = FIXED.match(line["text"])
+            if not match:
+                other.append(line["text"])
+                continue
+            arg, offset, action, width = match.groups()
+            for part in action.split("/"):
+                found.add((int(arg), int(offset, 16), int(width), part))
+        missing = expected - found
+        extra = found - expected
+        total.update(functions=1, expected=len(expected), matched=len(found & expected),
+                     missing=len(missing), unexpected=len(extra), other_rows=len(other))
+        if details and (missing or extra or other):
+            print(image.name, name, "missing", sorted(missing), "unexpected", sorted(extra), "other", other)
+    print(image.name, dict(total))
+    return total
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    commands = parser.add_subparsers(dest="action", required=True)
+    gen = commands.add_parser("generate", help="write two C sources into a new or empty directory")
+    gen.add_argument("directory", type=Path)
+    check = commands.add_parser("check", help="measure one or more compiled DLLs")
+    check.add_argument("exe", type=Path)
+    check.add_argument("images", type=Path, nargs="+")
+    check.add_argument("--details", action="store_true")
+    args = parser.parse_args()
+    if args.action == "generate":
+        args.directory.mkdir(parents=True, exist_ok=True)
+        if any(args.directory.iterdir()):
+            parser.error("generate needs a new or empty output directory")
+        functions = "\n".join(s for _, s, _ in cases()) + "\n"
+        (args.directory / "ledger.c").write_text(HEADER + PROTOTYPES + functions, encoding="ascii")
+        (args.directory / "adjust.c").write_text(HEADER + HELPERS, encoding="ascii")
+        return
+    total = Counter()
+    for image in args.images:
+        total.update(measure(args.exe.resolve(), image, args.details))
+    print("total", dict(total))
+    if total["unexpected"]:
+        raise SystemExit(1)
+
+
+if __name__ == "__main__":
+    main()

@@ -152,7 +152,104 @@ def check_object_inputs(exe, root):
     assert "SysV integer inputs" in answer["scope"] and "[arg1+8]" in str(answer["lines"]), answer
 
 
+def check_home_inputs(exe, root):
+    """Track actual Win64 argument stores through calls, joins and loops."""
+    path = root / "home_inputs.dll"
+    env = dict(os.environ, DFA_CACHE=str(root/"cache"))
+    # Entry RSP - 72 after the allocation. RBP is entry RSP - 24.
+    setup = "55 53 48 83 ec 38 48 8d 6c 24 30 "
+    finish = "48 83 c4 38 5b 5d c3"
+    save = "48 89 55 28 "
+    restore = "48 8b 45 28 "
+    other = "48 8b 44 24 58 "
+    use = "8b 40 0c "
+    branch = "85 c0 74 02 31 d2 "
+    read = ["arg2+0xc read32"]
+    cases = []
+
+    def example(pre=save, post=branch, load=restore, expect=None, prefix=setup, suffix=finish):
+        cases.append((prefix + pre, post + load + use + suffix, read if expect is None else expect))
+
+    example()
+    example(load=other)
+    example(pre="48 89 54 24 58 ")
+    example(pre="48 89 55 20 ", load="48 8b 45 20 ")  # source matters, not the slot number
+    example(pre="48 89 55 28 48 89 4d 28 ", expect=["arg1+0xc read32"])
+    example(post="c6 44 24 60 00 ")  # adjacent write
+    example(prefix="55 48 89 e5 48 83 ec 20 ", pre="48 89 55 18 ",
+            load="48 8b 44 24 38 ", suffix="48 83 c4 20 5d c3")
+    example(prefix="48 89 54 24 10 48 83 ec 28 ", pre="",
+            load="48 8b 44 24 38 ", suffix="48 83 c4 28 c3")
+    example(post="85 c0 74 02 31 d2 eb 02 31 d2 ")
+    example(post="", suffix="ff c9 75 f5 " + finish)  # back edge to reload
+    example(post="", suffix="c6 45 2f 00 ff c9 75 f1 " + finish, expect=[])
+    for post in (
+            "c6 44 24 5f 01 ",               # last byte via RSP
+            "66 c7 45 27 01 00 ",            # first byte via RBP
+            "85 c0 74 04 c6 45 2f 00 ",      # one incoming edge clobbers the saved input
+            "48 8d 55 28 ",                  # slot address escapes
+            "49 89 e8 ",                     # frame base escapes
+            "48 31 ed ",                     # changed RBP
+            "48 83 ec 08 48 83 c4 08 ",      # dynamic stack
+            "89 08 ",                        # unknown store
+            "48 89 4c cd 28 "):              # indexed stack write
+        example(post=post, expect=[])
+    for load in ("48 8b 45 29 ", "8b 45 28 ", "48 8b 44 45 28 ", "67 48 8b 45 28 "):
+        example(load=load, expect=[])
+    for pre in ("", "89 55 28 ", "48 8d 4d 28 " + save, save + "66 89 4d 2c "):
+        example(pre=pre, expect=[])
+    example(prefix=setup.replace("ec 38", "ec 30"), expect=[])  # changed coordinates
+    example(prefix="48 83 ec 18 ", pre="48 89 54 24 28 ", load="48 8b 44 24 28 ",
+            suffix="48 83 c4 18 c3", expect=[])  # no outgoing shadow space
+
+    def install(callee, items):
+        bodies = [b"\xc3", bytes.fromhex(callee)]
+        start = 0x1010
+        for lead, tail, _ in items:
+            start += (len(bodies[-1])+15) & ~15
+            pre = bytes.fromhex(lead)
+            disp = 0x1010 - start - len(pre) - 5
+            bodies.append(pre + b"\xe8" + struct.pack("<i", disp) + bytes.fromhex(tail))
+        blob, addresses = program(bodies)
+        path.write_bytes(blob)
+        return addresses[2:]
+
+    def session(commands, *args):
+        out = subprocess.check_output([exe, path, "--session", "--gpu=off", *args], env=env,
+                                      input=("\n".join(commands)+"\n").encode(), timeout=30)
+        return list(map(json.loads, out.splitlines()))
+
+    addresses = install("31 c9 31 d2 c3", cases)
+    answers = session([f"fields {address:x} 32" for address in addresses])
+    assert len(answers) == len(cases)
+    for (pre, tail, expected), row in zip(cases, answers):
+        assert [x["text"] for x in row["lines"]] == expected, (pre, tail, row)
+    labels = root / "homes.dfa"
+    labels.write_text(f"{addresses[0]:x} u32 units(u32 code, Item* item)\nItem+12 u32 units\n")
+    named, raw = session([f"fields {addresses[0]:x}", f"function-asm {addresses[0]:x}"], "--project="+str(labels))
+    assert [x["text"] for x in named["lines"]] == ["item->units +0xc read32"], named
+    assert "item->units" not in str(raw)
+
+    # A call can update one object and the caller can read another. Keep
+    # local and forwarded evidence separate, including across pagination.
+    address, = install("89 01 c3", [(setup+save, branch+restore+use+finish, None)])
+    body, fields, first, second, again = session(
+        [f"explain {address:x}", f"fields {address:x}", f"fields {address:x} 1", "next", f"explain {address:x}"])
+    assert fields["lines"] == first["lines"] + second["lines"] and body == again
+    assert [x["text"] for x in fields["lines"]] == read + ["arg1+0x0 write32 via +0x102f"], fields
+
+    # A different field read after a call cannot affect which object the
+    # helper received. Preserve both even if the latter read needs a reload.
+    lead = "55 48 89 e5 48 83 ec 20 48 89 4d 10 48 8b 4a 28 "
+    tail = "48 8b 45 10 8b 40 10 48 83 c4 20 5d c3"
+    address, = install("8b 41 18 c3", [(lead, tail, None)])
+    fields, = session([f"fields {address:x}"])
+    assert [x["text"] for x in fields["lines"]] == [
+        "arg2+0x28 read64", "arg1+0x10 read32", "*(arg2+0x28)+0x18 read32 via +0x1030"], fields
+
+
 def check(exe, root):
+    check_home_inputs(exe, root)
     check_object_inputs(exe, root)
     path=root/"billing.dll"
     env=dict(os.environ,DFA_CACHE=str(root/"cache"))
