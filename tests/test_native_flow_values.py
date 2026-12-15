@@ -195,14 +195,21 @@ def check_all_bytes(exe, path):
     data, ips = program([b"\xc3"]+[code for code, _ in cases])
     path.write_bytes(data)
     results = session(exe, path, [f"fields {ip:x}" for ip in ips[1:]])
-    precise = dynamic = 0
+    precise = dynamic = bounded = 0
     for (code, outputs), field in zip(cases, results):
         if "rdx*4" in field:
             dynamic += len(outputs) > 1
+            if "offset in" in field:
+                offsets = re.search(r"\(offset in \{([^}]+)\}\)", field)
+                assert offsets, field
+                values = {int(x, 0) for x in offsets[1].split(", ")}
+                assert outputs <= values and 2 <= len(values) <= 4, (code.hex(), outputs, field)
+                bounded += 1
             continue
         assert len(outputs) == 1 and field == f"arg1+0x{next(iter(outputs)):x} read32", (code.hex(), outputs, field)
         precise += 1
     assert precise and dynamic and precise + dynamic == len(cases), (precise, dynamic, len(cases))
+    assert bounded
 
 
 if __name__ == "__main__":

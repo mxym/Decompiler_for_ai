@@ -929,6 +929,84 @@ def check_index_arithmetic(exe, root):
         assert [r["text"] for r in body] == [expect], (code.hex(), d, body)
 
 
+def check_index_choices(exe, root):
+    """An offset set qualifies one observation, including after a cached explain."""
+    path = root/"index_choices.dll"
+    flag = "31 c0 85 d2 0f 94 c0 "
+    load = "8b 44 c1 14 c3"
+    dynamic = "arg1[rax*8]+0x14 read32"
+    pair = " (offset in {+0x14, +0x1c})"
+    bounded = "arg1[rdx*4]+0x8 read32"
+    tail = "8b 44 91 08 c3 31 c0 c3"
+    # The old RAX holds 0x100000001. A false CMOVNZ EAX,EDX still
+    # clears its high half, so both 1 and 3 pass the following check.
+    cmov = "48 b8 01 00 00 00 01 00 00 00 ba 03 00 00 00 45 85 c0 0f 45 c2 "
+    cases = [
+        (cmov+"48 83 f8 03 77 05 "+load+" 31 c0 c3", 27, dynamic+" (offset in {+0x1c, +0x2c})"),
+        (flag+load, 7, dynamic+pair),
+        ("0f 95 c0 0f b6 c0 "+load, 6, dynamic+pair),
+        ("31 c0 85 d2 0f 95 c4 "+load, 7, dynamic+" (offset in {+0x14, +0x814})"),  # AH
+        ("b8 00 01 00 00 85 d2 0f 95 c0 "+load, 10, dynamic+" (offset in {+0x814, +0x81c})"),
+        ("8b c2 83 e0 05 "+load, 5, dynamic+" (offset in {+0x14, +0x1c, +0x34, +0x3c})"),
+        ("85 d2 74 07 b8 02 00 00 00 eb 05 b8 03 00 00 00 "+load, 16, dynamic+" (offset in {+0x24, +0x2c})"),
+        ("85 d2 74 09 48 c7 c0 fe ff ff ff eb 07 48 c7 c0 ff ff ff ff 8b 04 81 c3", 20,
+         "arg1[rax*4]+0x0 read32 (offset in {-0x8, -0x4})"),
+        ("48 83 c1 18 "+flag+load, 11, "arg1[rax*8]+0x2c read32 (offset in {+0x2c, +0x34})"),
+        (flag+"89 54 c1 14 c3", 7, "arg1[rax*8]+0x14 write32"+pair),
+        (flag+"01 54 c1 14 c3", 7, "arg1[rax*8]+0x14 read/write32"+pair),
+        ("48 83 fa 02 77 05 "+tail, 6, bounded+" (offset in {+0x8, +0xc, +0x10})"),
+        ("89 d2 83 fa 02 77 05 "+tail, 7, bounded+" (offset in {+0x8, +0xc, +0x10})"),
+        # Short copy. EDX < 8, bit 2 clear, bit 1 set, followed by MOV EDX,EDX.
+        ("83 fa 08 73 11 f6 c2 04 75 0c f6 c2 02 74 07 89 d2 0f b7 44 11 fe c3", 17,
+         "arg1[rdx]-0x2 read16 (offset in {+0x0, +0x1})"),
+        (flag+"83 e0 fe "+load, 10, "arg1+0x14 read32"),  # fixed index
+        ("0f 95 c0 "+load, 3, dynamic),                    # unknown upper bits
+        ("83 fa 02 77 05 "+tail, 5, bounded),             # CMP EDX preserves high RDX
+        ("31 d2 0f 94 c2 99 8b 44 91 08 c3", 6, bounded),  # implicit CDQ clobber
+        ("48 89 cb "+flag+"ff d2 8b 44 c3 14 c3", 12, dynamic),
+        ("8b c2 83 e0 07 "+load, 5, dynamic),             # too many possibilities
+        (flag+"8b 84 c1 ff ff ff 7f c3", 7, "arg1[rax*8]+0x7fffffff read32"),
+    ]
+    child = flag+"48 8b 44 c1 08 8b 40 14 c3"
+    data, entries = program([b"\xc3"]+[bytes.fromhex(code) for code, _, _ in cases]+[bytes.fromhex(child)])
+    path.write_bytes(data)
+
+    def ask(*commands):
+        raw = subprocess.check_output([exe, path, "--session-compact", "--gpu=off"],
+                                      input=("\n".join(commands)+"\n").encode(), timeout=30)
+        result = list(map(json.loads, raw.splitlines()))
+        assert len(result) == len(commands)
+        for i, row in enumerate(result):
+            if (ref := row.pop("scope_ref", None)) is not None:
+                assert i and ref == "prev"
+                row["scope"] = result[i-1]["scope"]
+        return result
+
+    fields = [f"fields {ip:x}" for ip in entries[1:]]
+    cold = ask(*fields)
+    warm = ask(*(cmd for ip in entries[1:] for cmd in (f"explain {ip:x}", f"fields {ip:x}")))
+    assert cold == warm[1::2]
+    assert "mem32[arg1 + 44]" not in str(warm[0]) and "? 3 : 1" in str(warm[0]), warm[0]
+    for (code, offset, expected), ip, row in zip(cases, entries[1:-1], cold[:-1], strict=True):
+        assert row["lines"] == [{"rva": ip+offset, "text": expected}], (code, row)
+    ip = entries[-1]
+    page, more, asm = ask(fields[-1]+" 1", "next", "asm @1 1")
+    assert cold[-1]["lines"] == page["lines"]+more["lines"] == [
+        {"rva": ip+7, "text": "arg1[rax*8]+0x8 read64 ptr (offset in {+0x8, +0x10})"},
+        {"rva": ip+12, "text": "*(arg1[rax*8]+0x8)+0x14 read32"}]
+    assert asm["lines"][0]["rva"] == ip+12, asm
+
+    path = root/"index_choices.elf"
+    code = bytes.fromhex("31 c0 85 f6 0f 94 c0 8b 44 c7 14 c3")
+    data = framed()
+    data[0x230:0x230+len(code)] = code
+    struct.pack_into("<I", data, 0x334, len(code))
+    path.write_bytes(data)
+    whole, _, repeat, raw = ask("fields 1030", "explain 1030", "fields 1030", "function-asm 1030")
+    assert whole == repeat and whole["lines"] == [{"rva": 0x1037, "text": dynamic+pair}], whole
+    assert "rdi+rax*8" in str(raw), raw
+
+
 def check_literal_indices(exe, root):
     path = root/"offsets.dll"
     seed, product = "b8 04 00 00 00 ", "48 6b c0 05 "
@@ -1014,6 +1092,7 @@ def check_literal_indices(exe, root):
 
 def check(exe, root):
     check_literal_indices(exe, root)
+    check_index_choices(exe, root)
     check_index_arithmetic(exe, root)
     check_bound_helpers(exe, root)
     check_home_inputs(exe, root)

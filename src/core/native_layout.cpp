@@ -2,6 +2,7 @@
 #include "native_callsite.hpp"
 #include "native_function.hpp"
 #include "native_decode.hpp"
+#include "native_field_index.hpp"
 #include "native_field_listing.hpp"
 #include "native_slot_writes.hpp"
 #include "native_stride.hpp"
@@ -2386,6 +2387,7 @@ void Project::bind_fields(const Image &image,U32 entry,FunctionCode &code,const 
     std::vector<Path> paths(1);
     std::map<std::tuple<unsigned,std::int64_t,unsigned>,unsigned> locations;
     std::map<unsigned,unsigned> children;
+    std::map<unsigned,FieldOffsets> bounds;
     std::map<std::pair<unsigned,View>,unsigned> casts;
     State state{};
     constexpr auto &win=WinInputSlots::arguments;
@@ -2733,7 +2735,14 @@ void Project::bind_fields(const Image &image,U32 entry,FunctionCode &code,const 
                 ptr={array.path};
             } else if (v.mem.index!=ZYDIS_REGISTER_NONE) {
                 if (!ptr.tracked() || slot(v.mem.index)>=16 || v.mem.index==v.mem.base) continue;
-                if (!listing && !op.index_checked && code.ops.begin()->first==entry) resolve_index(image,code,current);
+                FieldOffsets options;
+                // Explain can already have checked this index. Its cached
+                // singleton flag does not carry an interval or bit mask.
+                if (extra && !listing && !replay && untyped_body && !ptr.joined && !op.fixed_index &&
+                    m!=ZYDIS_MNEMONIC_LEA && v.mem.type==ZYDIS_MEMOP_TYPE_MEM)
+                    options=resolve_field_index(image,code,current,ptr.offset);
+                else if (!listing && !op.index_checked && code.ops.begin()->first==entry)
+                    resolve_index(image,code,current);
                 if (op.fixed_index) displacement_bytes=op.index_displacement;
                 else {
                     // A dynamic scale is not a record size. Keep separate sites.
@@ -2750,6 +2759,7 @@ void Project::bind_fields(const Image &image,U32 entry,FunctionCode &code,const 
                     }
                     ptr.path=static_cast<unsigned>(paths.size());
                     paths.push_back({path.address()+"["+index+"]",{},path.parent,path.depth});
+                    if (options.count) bounds.emplace(ptr.path,options);
                 }
             }
             if (!ptr.tracked()) continue;
@@ -3223,6 +3233,14 @@ void Project::bind_fields(const Image &image,U32 entry,FunctionCode &code,const 
         if (loop || (extra && extra->homes && extra->unresolved)) extra->collect(field,paths[field.path]);
         if (replay) continue;
         auto text=note(field,paths[field.path]);
+        if (const auto it=bounds.find(field.path);it!=bounds.end()) {
+            text+=" (offset in {";
+            for (unsigned n=0;n<it->second.count;++n) {
+                if (n) text+=", ";
+                text+=displacement(it->second.offsets[n]);
+            }
+            text+="})";
+        }
         if (retry_site) text+=" (lock cmpxchg: stores source if equal, old otherwise)";
         if (field.bits>=128) masked.append(text,id,field);
         if (show_stores) stores.append(text,id,field);

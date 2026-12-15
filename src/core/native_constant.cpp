@@ -1,4 +1,4 @@
-#include "native_function.hpp"
+#include "native_field_index.hpp"
 #include "native_value_bits.hpp"
 
 namespace dfa::native {
@@ -237,15 +237,26 @@ struct Constants {
             for (const auto &v:args) {
                 if (v.type!=ZYDIS_OPERAND_TYPE_REGISTER || !(v.actions&ZYDIS_OPERAND_ACTION_MASK_WRITE) ||
                     gpr_number(v.reg.value)!=id) continue;
+                // SETcc writes either 0 or 1 to just one byte. Only the
+                // reaching definition can establish the remaining bits.
+                if (&v==args.data() && ins.operand_count_visible==1 && v.size==8 &&
+                    ins.encoding==ZYDIS_INSTRUCTION_ENCODING_LEGACY && ins.opcode_map==ZYDIS_OPCODE_MAP_0F &&
+                    (ins.opcode&0xf0)==0x90 && ins.meta.category==ZYDIS_CATEGORY_SETCC &&
+                    !(ins.attributes&ZYDIS_ATTRIB_HAS_LOCK)) {
+                    const auto shift=byte_shift(v.reg.value);
+                    const auto mask=U64(0xff)<<shift;
+                    const auto old=before(it,r);
+                    return Value::bits((old.known&~mask)|(U64(0xfe)<<shift),old.value&~mask);
+                }
                 if (&v!=args.data() || !ins.operand_count_visible || v.size<32) return {};
                 if (v.actions&ZYDIS_OPERAND_ACTION_CONDWRITE) {
-                    // A CMOV may leave its old destination in place.
-                    // Learn only what both alternatives guarantee.
+                    // A 32-bit CMOV clears the upper half on both paths.
+                    // Project the old value before joining its range.
                     if (ins.meta.category!=ZYDIS_CATEGORY_CMOV || ins.operand_count_visible!=2 ||
                         op.ops[1].type!=ZYDIS_OPERAND_TYPE_REGISTER) return {};
                     const auto left=before(it,r);
                     const auto right=before(it,op.ops[1].reg.value);
-                    return left.join(right.slice(op.ops[0].size));
+                    return left.slice(op.ops[0].size).join(right.slice(op.ops[0].size));
                 }
                 return definition(it);
             }
@@ -329,7 +340,25 @@ std::optional<std::uint64_t> register_literal(const Image &image,const FunctionC
     return {};
 }
 
-void resolve_index(const Image &image,FunctionCode &code,decltype(FunctionCode::ops)::iterator it) {
+namespace {
+// Enumerate the facts in the scaled index's address width. Range and
+// known bits must both agree. A fifth value invalidates the entire set.
+FieldOffsets offsets(Value value,unsigned scale,U64 displacement) {
+    FieldOffsets result;
+    auto first=value.lo;
+    while (true) {
+        if (first>value.hi || (first&value.known)!=value.value || result.count==result.offsets.size()) return {};
+        const auto delta=std::bit_cast<std::int64_t>(first*scale+displacement);
+        if (delta<INT32_MIN || delta>INT32_MAX) return {};
+        result.offsets[result.count++]=static_cast<std::int32_t>(delta);
+        if (first==value.hi) break;
+        first=Value::next(first+1,value.known,value.value);
+    }
+    return result.count>=2 ? result : FieldOffsets{};
+}
+
+void index_fact(const Image &image,FunctionCode &code,decltype(FunctionCode::ops)::iterator it,
+                FieldOffsets *choices=nullptr,std::int64_t base_offset=0) {
     auto &op=it->second;
     op.index_checked=true;
     const auto &ins=op.ins;
@@ -344,11 +373,28 @@ void resolve_index(const Image &image,FunctionCode &code,decltype(FunctionCode::
     const auto value=constants.before(it,v.mem.index);
     if (!v.mem.scale || !std::has_single_bit(v.mem.scale)) return;
     // High unknown bits can be harmless when the scale shifts them out.
-    if (~value.known & (UINT64_MAX >> std::countr_zero(v.mem.scale))) return;
+    const auto shift=std::countr_zero(v.mem.scale);
+    if (~value.known & (UINT64_MAX >> shift)) {
+        if (choices && !value.empty())
+            *choices=offsets(value.slice(64-shift),v.mem.scale,U64(base_offset)+U64(v.mem.disp.value));
+        return;
+    }
     // x64 address arithmetic wraps before displacement qualification.
     const auto delta=std::bit_cast<std::int64_t>(value.value*v.mem.scale+U64(v.mem.disp.value));
     if (delta<INT32_MIN || delta>INT32_MAX) return;
     op.index_displacement=static_cast<std::int32_t>(delta);
     op.fixed_index=true;
+}
+} // namespace
+
+void resolve_index(const Image &image,FunctionCode &code,decltype(FunctionCode::ops)::iterator it) {
+    index_fact(image,code,it);
+}
+
+FieldOffsets resolve_field_index(const Image &image,FunctionCode &code,decltype(FunctionCode::ops)::iterator it,
+                                 std::int64_t base_offset) {
+    FieldOffsets out;
+    index_fact(image,code,it,&out,base_offset);
+    return out;
 }
 } // namespace dfa::native
