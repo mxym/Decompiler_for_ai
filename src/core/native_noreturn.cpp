@@ -547,9 +547,8 @@ bool NoReturnCalls::cached(std::uint8_t &states, unsigned shift, std::uint32_t t
 }
 
 bool NoReturnCalls::stops(std::uint32_t ip, std::optional<std::uint32_t> direct) {
-    if (!slots) slots=&image.nonreturning_imports();
-    if (slots->empty() && (!direct || !windows_user_subsystem(image.pe.subsystem))) return false;
     if (image.is_elf()) {
+        if (slots && slots->empty()) return false;
         // A versioned ELF binding is still dynamically resolved. Use it
         // only at the exact end of a known function. Never remove a
         // possible in-body continuation. Cache the range for nearby calls.
@@ -564,10 +563,16 @@ bool NoReturnCalls::stops(std::uint32_t ip, std::optional<std::uint32_t> direct)
             ins.meta.branch_type!=ZYDIS_BRANCH_TYPE_NEAR || ins.operand_width!=64 ||
             elf_caller.second-ip!=ins.length || (direct && (!ins.raw.imm[0].is_relative ||
                 std::int64_t(ip)+ins.length+ins.raw.imm[0].value.s!=*direct))) return false;
+        // Most calls have a local continuation. Only a verified last
+        // instruction can require a scan of the dynamic relocations.
         const auto slot=elf_slot(ip,direct);
+        if (slot<0 && !direct) return false;
+        if (!slots) slots=&image.nonreturning_imports();
         if (slot>=0) return classify(slot)!=Stop::None;
         return direct && elf_wrapper(*direct);
     }
+    if (!slots) slots=&image.nonreturning_imports();
+    if (slots->empty() && (!direct || !windows_user_subsystem(image.pe.subsystem))) return false;
     if (!direct) return through_slot(ip,false)!=Stop::None;
     if (!pages.empty() && *direct < image.pe.image_size) {
         if ((*direct & 15) == 0) {

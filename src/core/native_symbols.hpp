@@ -27,10 +27,13 @@ struct NativeSymbols {
     // Oversized GNU unwind indices stay mapped. Published by load().
     std::shared_ptr<const ElfFrames> large_frames;
 
-    NativeSymbols(Format format,Reader reader) : format(format), reader(reader) {}
+    NativeSymbols(Format format,Reader reader,Reader slot_reader=nullptr)
+        : format(format), reader(reader), slot_reader(slot_reader) {}
     void add_function(std::uint32_t rva,std::uint32_t size,std::string_view name);
     void add_name(std::uint32_t rva,std::string_view name);
     void add_slot(std::uint32_t rva,std::string_view name);
+    // An unread suffix could contain a second binding for any earlier slot.
+    void discard_slots() { decltype(slots){}.swap(slots); mark_limited(); }
     void read_go(const Image &image);
     static bool pe_go_header(std::span<const std::uint8_t> data,const PeInfo &layout);
     static bool go_name(std::string_view name);
@@ -54,11 +57,12 @@ struct NativeSymbols {
     }
     std::string_view label(std::uint32_t rva) const;
     std::pair<std::string_view,std::string_view> alias_pair(std::uint32_t rva) const;
-    std::string_view slot_name(std::uint32_t rva) const;
-    std::optional<std::uint32_t> slot(std::string_view name) const;
+    std::string_view slot_name(const Image &image,std::uint32_t rva);
+    std::optional<std::uint32_t> slot(const Image &image,std::string_view name);
 
 private:
-    Reader reader;
+    Reader reader,slot_reader;
+    void load_slots(const Image &image);
     std::atomic_bool truncated=false;
     std::once_flag once;
     std::vector<std::pair<std::uint32_t,std::uint32_t>> ranges;
@@ -68,8 +72,8 @@ private:
     std::vector<std::uint32_t> by_address;
     std::vector<std::uint32_t> ambiguous_names;
     std::vector<std::pair<std::uint32_t,std::string_view>> slots;
-    mutable std::once_flag slot_once;
-    mutable std::vector<std::uint32_t> slots_by_name;
+    std::once_flag slot_once,slot_names_once;
+    std::vector<std::uint32_t> slots_by_name;
 };
 
 // PE keeps the Win64 image model. COFF is an optional source of names.

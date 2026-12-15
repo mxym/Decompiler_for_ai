@@ -115,14 +115,141 @@ def check_wrappers(query):
     assert "42" in str(body) or "0x2a" in str(body), body
 
 
+def check_call_groups(query):
+    # Only the last call has a proven terminal position. The other sites
+    # must keep their continuation, even past the callback preview limit.
+    for count in (2, 5):
+        data = invoice()
+        code = bytearray([0x85, 0xf6, 0x74, (count-1)*5+1])
+        for i in range(count):
+            if i+1 == count:
+                code.append(0xc3)
+            site = 0x1000+len(code)
+            code += b"\xe8"+struct.pack("<i", 0x1050-site-5)
+        data[0x200:0x200+len(code)] = code
+        struct.pack_into("<Q", data, 0x528, len(code))
+        first, raw, again = query(data, b"calls 1000\nfunction-asm 1000\ncalls 1000\n")
+        assert first == again and len(first["lines"]) == 1, (first, again)
+        assert first["lines"][0]["text"].endswith(f" x{count} ; at +0x{site:x} noreturn"), first
+        assert [r["rva"] for r in raw["lines"] if "noreturn" in r["text"]] == [site], raw
+        assert any(r["text"] == "ret" for r in raw["lines"]), raw
+
+
+def check_version_lists(query):
+    # LLD may place the two Verneed headers first and their auxiliary
+    # lists afterwards. Exercise non-contiguous records in both lists.
+    data = invoice()
+    old_size = struct.unpack_from("<Q", data, 0x428)[0]
+    other = b"libm.so.6\0"
+    data[0x600+old_size:0x600+old_size+len(other)] = other
+    struct.pack_into("<Q", data, 0x428, old_size+len(other))
+    struct.pack_into("<Q", data, 0x478, 0x3180)
+    struct.pack_into("<Q", data, 0x488, 2)
+    struct.pack_into("<QQ", data, 0x4c0, 1, old_size)
+    struct.pack_into("<QQ", data, 64+4*56+32, 224, 224)
+    struct.pack_into("<HHIII", data, 0x580, 1, 1, old_size, 32, 16)
+    libc = data.index(b"libc.so.6")-0x600
+    struct.pack_into("<HHIII", data, 0x590, 1, 2, libc, 32, 0)
+    data[0x5a0:0x5b0] = data[0x6a8:0x6b8]
+    struct.pack_into("<H", data, 0x5a6, 3)
+    data[0x5b0:0x5c0] = data[0x6a8:0x6b8]
+    struct.pack_into("<HHI", data, 0x5b4, 0, 4, 1)
+    struct.pack_into("<I", data, 0x5bc, 32)
+    data[0x5d0:0x5e0] = data[0x6a8:0x6b8]
+    fields, body = query(data)
+    assert "partial:" not in fields["scope"] and "[noreturn]" in str(body), (fields, body)
+    for offset, fmt, value in [(0x58c, "I", 4), (0x58c, "I", 0xfffffff0), (0x598, "I", 31),
+                               (0x598, "I", 16), (0x59c, "I", 16), (0x5bc, "I", 0),
+                               (0x5bc, "I", 0xfffffff0), (0x5dc, "I", 16), (0x5d6, "H", 3),
+                               (0x694, "H", 3), (0x584, "I", libc)]:
+        broken = data.copy()
+        struct.pack_into("<"+fmt, broken, offset, value)
+        fields, body = query(broken)
+        assert "extent ends at fall-through" in fields["scope"] and not fields["lines"], (offset, fields, body)
+
+
+def check_packed_relocations(query):
+    def packed(*words, indirect=False, va=0x3180, size=None, stride=8):
+        data = invoice(indirect=indirect)
+        struct.pack_into("<QQ", data, 64+4*56+32, 256, 256)
+        struct.pack_into("<QQQQQQQQ", data, 0x4c0, 36, va, 35, 8*len(words) if size is None else size,
+                         37, stride, 0, 0)
+        struct.pack_into("<"+"Q"*len(words), data, 0x580, *words)
+        return data
+
+    # A direct RELR address, the low/high bits of a bitmap and two
+    # consecutive bitmaps can all reach the same loader slot at 0x32e0.
+    for data in (packed(0x32d8, 5), packed(0x30e8, 1 << 62 | 1, indirect=True),
+                 packed(0x30e0, 1, 5), packed(0x32e8, 0x32d8)):
+        fields, body = query(data)
+        assert "partial:" not in fields["scope"] and "[noreturn]" in str(body), (fields, body)
+    for data in (packed(0x32e0), packed(0x32de), packed(0x32d8, 3, indirect=True),
+                 packed(0x30e8, 1 << 63 | 1), packed(0x30e0, 1, 3), packed(0x32da, 3),
+                 packed(3), packed(0x32d8, 1 << 63 | 1), packed(0xfffffffffffffffe),
+                 packed(0x32d8, size=7), packed(0x32d8, stride=4), packed(0x32d8, va=0x32fc)):
+        fields, body = query(data)
+        assert "extent ends at fall-through" in fields["scope"] and not fields["lines"], (fields, body)
+    # The write may start more than seven bytes below the target.
+    for address, info in [(0x32d8, 36), (0x32d0, (1 << 32) | 5)]:
+        data = invoice(duplicate=True)
+        struct.pack_into("<QQQ", data, 0x6d0, address, info, 0)
+        fields, _ = query(data)
+        assert "extent ends at fall-through" in fields["scope"], fields
+
+
+def check_large_relocations(query):
+    # The RELATIVE prefix of a large PIE needs no symbol lookups. Exercise
+    # the direct PLT and indirect GOT paths without relying on section names.
+    for indirect in (False, True):
+        data = invoice(indirect=indirect)
+        count = (1 << 20) if indirect else 64
+        extra = 1 if indirect else 33
+        begin = len(data)
+        row_bytes = (count+extra)*24
+        ph = 64+3*56
+        offset, va = struct.unpack_from("<QQ", data, ph+8)
+        table = va+begin-offset
+        size = begin+row_bytes-offset
+        struct.pack_into("<QQ", data, ph+32, size, size+count*8)
+        if indirect:
+            struct.pack_into("<QQQQ", data, 0x490, 7, table, 8, row_bytes)
+        else:
+            struct.pack_into("<QQQQQQQQ", data, 0x4c0, 7, table, 8, row_bytes, 9, 24, 0, 0)
+            struct.pack_into("<QQ", data, 64+4*56+32, 256, 256)
+        data.extend(bytes(row_bytes))
+        for i in range(count):
+            struct.pack_into("<QQQ", data, begin+i*24, va+size+i*8, 8, 0x1020)
+        for i in range(extra):
+            slot = 0x32e0 if indirect else 0x3300+i*8
+            struct.pack_into("<QQQ", data, begin+(count+i)*24, slot, (2 << 32) | 6, 0)
+        fields, body = query(data)
+        assert "partial:" not in fields["scope"] and "partial:" not in body["scope"], (fields, body)
+        assert fields["lines"] == [{"rva": 0x1008, "text": "arg1+0x18 read32"}], fields
+        assert "abort" in str(body) and "[noreturn]" in str(body), body
+        # An overlapping relocation in the prefix must invalidate the
+        # binding, including when the call uses a separate DT_JMPREL table.
+        struct.pack_into("<Q", data, begin, 0x32e1 if indirect else 0x32de)
+        fields, body = query(data)
+        assert "extent ends at fall-through" in fields["scope"] and not fields["lines"], fields
+        assert "[noreturn]" not in str(body), body
+        if indirect:
+            # Import work remains bounded. An unread last entry could
+            # alias the first binding, so don't publish that prefix.
+            row = struct.pack("<QQQ", 0x32e0, (2 << 32) | 6, 0)
+            data[begin:begin+24] = row
+            data[begin+24:] = struct.pack("<QQQ", 0, (2 << 32) | 6, 0)*count
+            fields, body = query(data)
+            assert not fields["lines"] and "abort" not in str(body), (fields, body)
+
+
 def check(exe, root):
     path = root / "invoice.so"
     env = dict(os.environ, DFA_CACHE=str(root / "cache"))
 
-    def query(data):
+    def query(data, commands=b"fields 1000\nexplain 1000 80\n"):
         path.write_bytes(data)
         result = subprocess.check_output([exe, path, "--session-compact", "--gpu=off"],
-                                         input=b"fields 1000\nexplain 1000 80\n", env=env, timeout=20)
+                                         input=commands, env=env, timeout=20)
         return list(map(json.loads, result.splitlines()))
 
     resume = dict(name="_Unwind_Resume", soname="libgcc_s.so.1", version="GCC_3.0")
@@ -168,6 +295,10 @@ def check(exe, root):
     fields, _ = query(data)
     assert "extent ends at fall-through" in fields["scope"], fields
     check_wrappers(query)
+    check_call_groups(query)
+    check_version_lists(query)
+    check_packed_relocations(query)
+    check_large_relocations(query)
     # A local jump on its own cannot certify a wrapper.
     data = invoice()
     data[0x240:0x242] = bytes.fromhex("eb 0e")

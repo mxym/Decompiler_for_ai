@@ -18,8 +18,6 @@ void NativeSymbols::add_function(std::uint32_t rva,std::uint32_t size,std::strin
 const NativeSymbols &NativeSymbols::load(const Image &image) {
     std::call_once(once,[&] {
         reader(image,*this);
-        std::sort(slots.begin(),slots.end());
-        slots.erase(std::unique(slots.begin(),slots.end()),slots.end());
         // Dynamic and static tables often describe the same routine. Keep
         // aliases as roots but never infer a size from the next symbol.
         std::sort(ranges.begin(),ranges.end());
@@ -101,15 +99,29 @@ std::pair<std::string_view,std::string_view> NativeSymbols::alias_pair(std::uint
     return {names[*it].first,names[it[1]].first};
 }
 
-std::string_view NativeSymbols::slot_name(std::uint32_t rva) const {
+void NativeSymbols::load_slots(const Image &image) {
+    std::call_once(slot_once,[&] {
+        // ELF relocation tables can dwarf the names and unwind index.
+        // Other formats populate their slots alongside ordinary symbols.
+        if (slot_reader) slot_reader(image,*this);
+        else load(image);
+        std::sort(slots.begin(),slots.end());
+        slots.erase(std::unique(slots.begin(),slots.end()),slots.end());
+    });
+}
+
+std::string_view NativeSymbols::slot_name(const Image &image,std::uint32_t rva) {
+    load_slots(image);
     const auto it=std::lower_bound(slots.begin(),slots.end(),rva,[](const auto &row,auto address){return row.first<address;});
     if (it==slots.end() || it->first!=rva || (it+1!=slots.end() && (it+1)->first==rva)) return {};
     return it->second;
 }
 
-std::optional<std::uint32_t> NativeSymbols::slot(std::string_view name) const {
-    if (slots.empty() || name.empty()) return {};
-    std::call_once(slot_once,[&] {
+std::optional<std::uint32_t> NativeSymbols::slot(const Image &image,std::string_view name) {
+    if (name.empty()) return {};
+    load_slots(image);
+    if (slots.empty()) return {};
+    std::call_once(slot_names_once,[&] {
         slots_by_name.resize(slots.size());
         std::iota(slots_by_name.begin(),slots_by_name.end(),0u);
         std::sort(slots_by_name.begin(),slots_by_name.end(),[&](auto a,auto b){return slots[a].second<slots[b].second;});
@@ -119,6 +131,6 @@ std::optional<std::uint32_t> NativeSymbols::slot(std::string_view name) const {
     if (it==slots_by_name.end() || slots[*it].second!=name ||
         (it+1!=slots_by_name.end() && slots[*(it+1)].second==name)) return {};
     const auto rva=slots[*it].first;
-    return slot_name(rva)==name ? std::optional{rva} : std::nullopt;
+    return slot_name(image,rva)==name ? std::optional{rva} : std::nullopt;
 }
 } // namespace dfa::native

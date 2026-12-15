@@ -96,17 +96,30 @@ void named_sections(Bytes file,const PeInfo &layout,NativeSymbols &table) {
     }
 }
 
+// Bound scanning by file-backed input and symbol work by actual import
+// records. A long sequence of RELATIVE entries consumes no symbol slots.
+struct SlotBudget {
+    std::size_t bytes;
+    U32 imports=MaxSymbols;
+    void stop(NativeSymbols &table) {
+        bytes=0;
+        table.discard_slots();
+    }
+};
+
 // Record the loader's slot and symbol separately from local function names.
 // A PLT trampoline can bind to another image even when this one defines a
 // function of the same name, so never manufacture a direct call to its body.
-void read_slots(const Image &image,NativeSymbols &table,Bytes rows,Bytes symbols,Bytes strings,U32 &budget) {
+void read_slots(const Image &image,NativeSymbols &table,Bytes rows,Bytes symbols,Bytes strings,SlotBudget &budget) {
     if (strings.empty() || symbols.size()%24 || rows.size()%24) return;
-    if (rows.size()/24>budget) { table.mark_limited(); return; }
-    budget-=static_cast<U32>(rows.size()/24);
+    if (rows.size()>budget.bytes) return budget.stop(table);
+    budget.bytes-=rows.size();
     for (std::size_t pos=0;pos<rows.size();pos+=24) {
         const auto row=rows.subspan(pos,24);
         const auto type=field<U32>(row,8),index=field<U32>(row,12);
         if ((type!=6 && type!=7) || field<U64>(row,16) || !index || index>=symbols.size()/24) continue;
+        if (!budget.imports) return budget.stop(table);
+        --budget.imports;
         const auto slot=image.from_va(field<U64>(row,0));
         if (!slot || (*slot&7) || image.at(*slot).size()<8 || !image.at(*slot,true).empty()) continue;
         const auto symbol=symbols.subspan(std::size_t(index)*24,24);
@@ -117,7 +130,7 @@ void read_slots(const Image &image,NativeSymbols &table,Bytes rows,Bytes symbols
 }
 
 void relocation_slots(const Image &image,NativeSymbols &table,const Sections &sections) {
-    U32 budget=MaxSymbols;
+    SlotBudget budget{image.bytes.size()};
     for (U32 i=1;i<sections.rows.size()/64;++i) {
         const auto sh=sections.row(i);
         if (field<U32>(sh,4)!=4 || field<U64>(sh,56)!=24 || !allocated(image.pe,sh)) continue; // SHT_RELA
@@ -365,15 +378,15 @@ U32 dynamic_count(Bytes hash,bool gnu,NativeSymbols *table) {
     return 0;
 }
 
-// A symbol spelling is not a contract. Match only the ordinary packed
-// ELF64 version-need layout, with an explicit dependency on this provider.
+// A symbol spelling is not a contract. Require version-need records and
+// an explicit dependency on the corresponding provider.
 struct RuntimeVersions {
     enum Provider { Unknown, Libc, Libgcc, Libstdcpp, ProviderCount };
     enum Version : std::uint8_t { Absent, Other, V225, V24, V224, Gcc30, Cxx13, Std };
     enum Binding { None, Exit, Unwind, BeginCatch };
     std::array<Version,512> version{};
     std::array<U32,512> std_names{};
-    Bytes indices;
+    Bytes indices,packed;
 
     static Provider provider(std::string_view name) {
         if (name=="libc.so.6") return Libc;
@@ -384,12 +397,18 @@ struct RuntimeVersions {
 
     bool read(const Image &image,Bytes tags,Bytes strings,U32 symbols) {
         U64 versions=0,needs=0,files=0;
+        std::array<std::optional<U64>,3> relr{}; // DT_RELRSZ, DT_RELR, DT_RELRENT
         std::array<unsigned,ProviderCount> dependencies{};
         for (;!tags.empty();tags=tags.subspan(16)) {
             const auto key=field<U64>(tags,0),value=field<U64>(tags,8);
             if (!key) break;
             // Other relocation tables could alias an otherwise unique GOT slot.
-            if ((key>=17 && key<=19) || (key>=35 && key<=37)) return false; // REL, RELR
+            if (key>=17 && key<=19) return false; // REL
+            if (key>=35 && key<=37) {
+                auto &entry=relr[key-35];
+                if (entry) return false;
+                entry=value;
+            }
             if (key==1 && value<=UINT32_MAX)
                 ++dependencies[provider(string_at(strings,static_cast<U32>(value)))];
             U64 *slot=key==0x6ffffff0 ? &versions : key==0x6ffffffe ? &needs : key==0x6fffffff ? &files : nullptr;
@@ -399,27 +418,49 @@ struct RuntimeVersions {
             }
         }
         if (!files || files>128 || !versions || !needs) return false;
+        if (relr[0] || relr[1] || relr[2]) {
+            if (!relr[0] || !relr[1] || relr[2]!=8 || *relr[0]%8) return false;
+            const auto start=image.from_va(*relr[1]);
+            if (!start) return false;
+            packed=slice(image.at(*start),0,*relr[0]);
+            if (packed.size()!=*relr[0]) return false;
+        }
         if (dependencies[Libc]!=1 && dependencies[Libgcc]!=1 && dependencies[Libstdcpp]!=1) return false;
         const auto ids=image.from_va(versions),base=image.from_va(needs);
         if (!ids || !base) return false;
         indices=slice(image.at(*ids),0,2*symbols);
         if (indices.empty()) return false;
-        auto records=image.at(*base);
+        // GNU ld interleaves each Verneed with its Vernaux records. LLD
+        // can put all headers first. Both lists use record-relative links.
+        const auto records=image.at(*base);
+        std::array<U32,128+512> offsets;
+        unsigned used=0;
+        const auto record=[&](U64 pos) -> Bytes {
+            if ((pos&3) || pos+16>records.size() || used==offsets.size()) return {};
+            offsets[used++]=static_cast<U32>(pos);
+            return records.subspan(static_cast<std::size_t>(pos),16);
+        };
         std::array<bool,ProviderCount> listed{};
         bool supported=false;
+        U64 pos=0;
         for (U32 i=0;i<files;++i) {
-            if (records.size()<16 || field<U16>(records,0)!=1 || field<U32>(records,8)!=16) return false;
-            const auto count=field<U16>(records,2);
-            const auto bytes=16u+16u*count;
-            if (!count || bytes>records.size() || field<U32>(records,12)!=(i+1<files ? bytes : 0)) return false;
-            const auto library=provider(string_at(strings,field<U32>(records,4)));
+            const auto need=record(pos);
+            if (need.empty() || field<U16>(need,0)!=1) return false;
+            const auto count=field<U16>(need,2);
+            const auto aux=field<U32>(need,8),next=field<U32>(need,12);
+            if (!count || count>version.size()-2 || aux<16 || (i+1<files ? next<16 : next!=0)) return false;
+            const auto library=provider(string_at(strings,field<U32>(need,4)));
             if (library!=Unknown && listed[library]) return false;
             listed[library]=true;
+            auto at=pos+aux;
             for (unsigned j=0;j<count;++j) {
-                const auto row=records.subspan(16+16*j,16);
+                const auto row=record(at);
+                if (row.empty()) return false;
                 const auto id=field<U16>(row,6);
+                const auto step=field<U32>(row,12);
                 if (id<2 || id>=version.size() || version[id]!=Absent ||
-                    field<U32>(row,12)!=(j+1<count ? 16u : 0u)) return false;
+                    (j+1<count ? step<16 : step!=0)) return false;
+                at+=step;
                 version[id]=Other;
                 if (library==Unknown || dependencies[library]!=1 || field<U16>(row,4)) continue;
                 const auto name=string_at(strings,field<U32>(row,8));
@@ -441,8 +482,10 @@ struct RuntimeVersions {
                 }
                 supported|=version[id]!=Other;
             }
-            records=records.subspan(bytes);
+            pos+=next;
         }
+        std::sort(offsets.begin(),offsets.begin()+used);
+        for (unsigned i=1;i<used;++i) if (offsets[i]-offsets[i-1]<16) return false;
         return supported;
     }
 
@@ -477,16 +520,46 @@ struct RuntimeVersions {
     }
 };
 
+// ELF64 RELR encodes an address followed by zero or more 63-word bitmaps.
+// Keep the cursor relative and wide so a bitmap may straddle the end of
+// the image, but no selected word may cross it. Skip wholly unrelated
+// bitmaps without expanding their individual entries.
+template<class Visit>
+bool packed_slots(const Image &image,Bytes rows,U32 first,U32 last,Visit visit) {
+    U64 next=0;
+    for (;!rows.empty();rows=rows.subspan(8)) {
+        const auto word=field<U64>(rows,0);
+        if (!(word&1)) {
+            const auto slot=image.from_va(word);
+            if (!slot || image.pe.image_size-*slot<8 || !visit(word,8)) return false;
+            next=U64(*slot)+8;
+            continue;
+        }
+        if (!next) return false;
+        auto bits=word>>1;
+        if (bits && next+8*std::bit_width(bits)>image.pe.image_size) return false;
+        if (next<=U64(last)+7 && next+63*8>first) {
+            for (;bits;bits&=bits-1)
+                if (!visit(image.pe.image_base+next+8*std::countr_zero(bits),8)) return false;
+        }
+        next+=63*8;
+    }
+    return true;
+}
+
 void terminal_slots(const Image &image,Bytes tags,Bytes strings,Bytes symbols,Bytes data,Bytes jumps,
                     NoReturnImports &out) {
-    if (data.size()%24 || jumps.size()%24 || data.size()/24+jumps.size()/24>262144) return;
+    if (data.size()%24 || jumps.size()%24) return;
     RuntimeVersions versions;
     if (!versions.read(image,tags,strings,static_cast<U32>(symbols.size()/24))) return;
     using Candidate=std::pair<U32,RuntimeVersions::Binding>;
     std::vector<Candidate> candidates;
+    U32 imports=MaxSymbols;
     for (bool plt:{false,true}) for (auto rows=plt ? jumps : data;!rows.empty();rows=rows.subspan(24)) {
         const auto type=field<U32>(rows,8),index=field<U32>(rows,12);
         if (type!=(plt ? 7u : 6u) || field<U64>(rows,16)) continue;
+        if (!imports) return;
+        --imports;
         const auto binding=versions.binding(strings,symbols,index);
         if (binding==RuntimeVersions::None) continue;
         const auto slot=image.from_va(field<U64>(rows,0));
@@ -494,22 +567,40 @@ void terminal_slots(const Image &image,Bytes tags,Bytes strings,Bytes symbols,By
         const auto it=std::upper_bound(image.pe.sections.begin(),image.pe.sections.end(),*slot,
                                       [](U32 addr,const auto &s){return addr<s.rva;});
         if (it==image.pe.sections.begin() || (std::prev(it)->characteristics&0xe0000000u)!=0xc0000000u) continue;
-        if (candidates.size()>=32) return;
         candidates.emplace_back(*slot,binding);
     }
     // A second relocation may change what the same slot denotes.
     if (candidates.empty()) return;
     std::sort(candidates.begin(),candidates.end());
-    std::array<unsigned,32> hits{};
-    for (auto rows:{data,jumps}) for (;!rows.empty();rows=rows.subspan(24)) {
-        const auto slot=image.from_va(field<U64>(rows,0));
-        if (!slot) continue;
-        const auto it=std::lower_bound(candidates.begin(),candidates.end(),*slot>7 ? *slot-7 : 0u,
+    // The prefix can contain millions of unrelated relative relocations.
+    // Reject partial writes, and count exact matches across all tables.
+    const auto first=image.pe.image_base+candidates.front().first;
+    const auto last=image.pe.image_base+candidates.back().first+7;
+    std::vector<U32> hits(candidates.size());
+    const auto visit=[&](U64 va,U64 width) {
+        if (va>last || (va<first && first-va>=width)) return true;
+        const auto start=va>image.pe.image_base+7 ? U32(va-image.pe.image_base-7) : 0u;
+        const auto it=std::lower_bound(candidates.begin(),candidates.end(),start,
                                        [](const Candidate &c,U32 value) { return c.first<value; });
-        if (it==candidates.end() || U64(it->first)>=U64(*slot)+8) continue;
-        if (it->first!=*slot) return;
+        if (it==candidates.end()) return true;
+        const auto target=image.pe.image_base+it->first;
+        if (target>=va && target-va>=width) return true;
+        if (target!=va || width!=8) return false;
         ++hits[it-candidates.begin()];
+        return true;
+    };
+    for (auto rows:{data,jumps}) for (;!rows.empty();rows=rows.subspan(24)) {
+        const auto type=field<U32>(rows,8);
+        U64 width=8;
+        if (type==36) width=16; // R_X86_64_TLSDESC
+        if (type==5) { // R_X86_64_COPY can span multiple GOT words.
+            const auto index=field<U32>(rows,12);
+            if (!index || index>=symbols.size()/24) return;
+            width=std::max<U64>(width,field<U64>(symbols,std::size_t(index)*24+16));
+        }
+        if (!visit(field<U64>(rows,0),width)) return;
     }
+    if (!packed_slots(image,versions.packed,candidates.front().first,candidates.back().first,visit)) return;
     unsigned catches=0;
     for (unsigned i=0;i<candidates.size();++i) {
         const auto [slot,kind]=candidates[i];
@@ -611,15 +702,25 @@ void dynamic_symbols(const Image &image,NativeSymbols &table,NoReturnImports *ex
         terminal_slots(image,all_tags,names,symbols,data,jumps,*exits);
         return;
     }
-    definitions(image,table,symbols,names,nullptr);
-    U32 budget=MaxSymbols;
+    if (resolver) {
+        definitions(image,table,symbols,names,nullptr);
+        if (values[JumpRel] && values[PltType]==Rela)
+            *resolver=lazy_resolver(image,values[PltGot],slice(mapped(values[JumpRel]),0,values[PltSize]),symbols);
+        return;
+    }
+    SlotBudget budget{image.bytes.size()};
     if (values[Rela] && values[RelaEntry]==24)
         read_slots(image,table,slice(mapped(values[Rela]),0,values[RelaSize]),symbols,names,budget);
     if (values[JumpRel] && values[PltType]==Rela) {
         const auto jumps=slice(mapped(values[JumpRel]),0,values[PltSize]);
-        if (resolver) *resolver=lazy_resolver(image,values[PltGot],jumps,symbols);
         read_slots(image,table,jumps,symbols,names,budget);
     }
+}
+
+void read_elf_slots(const Image &image,NativeSymbols &table) {
+    const Sections sections(image.bytes);
+    if (sections.rows.empty()) dynamic_symbols(image,table);
+    else relocation_slots(image,table,sections);
 }
 
 void read_symbols(const Image &image,NativeSymbols &table) {
@@ -630,7 +731,6 @@ void read_symbols(const Image &image,NativeSymbols &table) {
         return frame_ranges(image,table,sections,resolver);
     }
     frame_ranges(image,table,sections);
-    relocation_slots(image,table,sections);
     // Cap work across all tables. An oversized debug table must not force a
     // large allocation or a full-file read just to inspect a single function.
     std::size_t budget=MaxSymbols;
@@ -761,7 +861,7 @@ std::unique_ptr<NativeSymbols> load_elf(Bytes file,PeInfo &layout) {
         const auto &prior=layout.sections[i-1];
         if (prior.rva+prior.vsize>layout.sections[i].rva) return fail("overlapping ELF load segments");
     }
-    auto symbols=std::make_unique<NativeSymbols>(NativeSymbols::Format::Elf,read_symbols);
+    auto symbols=std::make_unique<NativeSymbols>(NativeSymbols::Format::Elf,read_symbols,read_elf_slots);
     if (const auto entry=field<U64>(file,24)) {
         if (entry<base || entry>=end) return fail("ELF entry outside image");
         layout.entry_rva=static_cast<U32>(entry-base);

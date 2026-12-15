@@ -892,7 +892,8 @@ struct FunctionView {
     struct CallGroup {
         std::uint32_t index,sites;
         std::array<std::uint32_t,2> other_sites{};
-        bool expanded=false,no_return=false;
+        std::uint32_t terminal=missing;
+        bool expanded=false,no_return=false,more_terminal=false;
         unsigned preview() const { return std::min(sites,3u); }
     };
     std::optional<std::vector<CallGroup>> calls;
@@ -1677,13 +1678,20 @@ NativeAnswer FlowSession::calls(FlowRange range,unsigned limit,unsigned skip,con
                 if (!inserted) {
                     auto &group=groups[it->second];
                     if (group.sites<=group.other_sites.size()) group.other_sites[group.sites-1]=op.ip;
+                    // ELF may prove the final call only, even if it shares
+                    // a PLT entry with earlier calls. Keep that site when
+                    // grouping, including beyond the callback preview.
+                    if (op.no_return) {
+                        if (group.terminal==missing) group.terminal=op.ip;
+                        else group.more_terminal=true;
+                    }
                     group.no_return&=op.no_return;
                     ++group.sites;
                     continue;
                 }
             }
             // Two indirect sites with the same operand can call different functions.
-            groups.push_back({i,1,{},false,op.no_return});
+            groups.push_back({i,1,{},op.no_return ? op.ip : missing,false,op.no_return});
         }
         const auto cost=groups.capacity()*sizeof(FunctionView::CallGroup);
         fn.calls.emplace(std::move(groups));
@@ -1759,6 +1767,10 @@ NativeAnswer FlowSession::calls(FlowRange range,unsigned limit,unsigned skip,con
             append_transfer(fn.code.transfers,op.ip,text);
         }
         if (group.no_return) text+=" ; noreturn";
+        else if (group.terminal!=missing) {
+            text+=" ; at +0x"+hex_rva(group.terminal)+" noreturn";
+            if (group.more_terminal) text+=" ; ...";
+        }
         out.lines.push_back({op.ip,std::move(text),context});
     }
     return out;

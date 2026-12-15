@@ -606,7 +606,7 @@ std::string slot_label(const Image &image,std::uint32_t slot,ImportView view,boo
     std::string_view module,name;
     std::array<char,8> ordinal;
     if (image.symbols) {
-        name=image.symbols->load(image).slot_name(slot);
+        name=image.symbols->slot_name(image,slot);
         if (name.empty() || name.size()>(compact ? 256u : 96u) ||
             !std::all_of(name.begin(),name.end(),identifier_character)) return {};
     } else {

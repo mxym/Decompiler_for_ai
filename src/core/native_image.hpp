@@ -219,9 +219,9 @@ struct Image {
         if (project) if (auto address=project->resolve(value)) return address;
         const auto original = value;
         if (value.starts_with("sym:")) return symbols ? export_rva(value.substr(4)) : coff_rva(value.substr(4));
-        if (symbols && value.starts_with("got:")) return symbols->load(*this).slot(value.substr(4));
+        if (symbols && value.starts_with("got:")) return symbols->slot(*this,value.substr(4));
         if (symbols && value.starts_with("got[") && value.ends_with(']'))
-            return symbols->load(*this).slot(value.substr(4,value.size()-5));
+            return symbols->slot(*this,value.substr(4,value.size()-5));
         if (value.starts_with("export:")) return export_rva(value.substr(7));
         if (value.starts_with("iat[") && value.ends_with(']'))
             return import_slot(value.substr(4, value.size() - 5));
