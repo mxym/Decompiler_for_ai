@@ -356,6 +356,12 @@ struct StackHistory {
         if (!decoder.read(image,ip,op) || opaque(op.ins)) {
             frame={Frame::unknown,Frame::unknown,false}; regs={}; w.bytes=-1; return w;
         }
+        return apply(decoder,image,ip,op,state,allow_abi,vector_stores,operand_slot,verified_calls);
+    }
+    static Write apply(const Decoder &decoder,const Image &image,std::uint32_t ip,const Instruction &op,State &state,
+                       bool allow_abi,bool vector_stores,std::int64_t *operand_slot,bool verified_calls) {
+        auto &[frame,regs]=state;
+        Write w;
         const auto m=op.ins.mnemonic;
         if (op.ins.meta.category==ZYDIS_CATEGORY_CALL) {
             if (call_to_next(op.ins)) {
@@ -1775,6 +1781,56 @@ std::optional<std::uint32_t> direct_pointer_getter(const Image &image,std::uint3
         value=op.op[1];
     }
     return {};
+}
+
+// A saved pointer above Win64 shadow space could still overlap a
+// fifth (or later) argument. Prove that a straight-line helper confines
+// its stack writes to its own frame and four homes and restores both bases.
+bool win64_private_inputs_safe(const Image &image,std::uint32_t ip,const ZydisDecodedInstruction &call) {
+    if (image.sysv_abi() || call.mnemonic!=ZYDIS_MNEMONIC_CALL ||
+        call.meta.branch_type!=ZYDIS_BRANCH_TYPE_NEAR || call.operand_width!=64 || opaque(call)) return false;
+    const auto body=direct_body(image,ip,call);
+    if (!body || image.go_code(body->start)) return false;
+    static const Decoder decoder;
+    StackHistory::State state;
+    auto &sp=state.frame.sp;
+    auto saved_bp=Frame::unknown;
+    for (unsigned off=0,steps=0;off<body->size && steps<64;++steps) {
+        const auto at=body->start+off;
+        Instruction op;
+        const auto &ins=op.ins;
+        if (!decoder.read(image,at,op) || (off+=ins.length)>body->size || opaque(ins)) return false;
+        const auto m=ins.mnemonic;
+        if (m==ZYDIS_MNEMONIC_RET)
+            return !sp && saved_bp==Frame::unknown && ins.meta.branch_type==ZYDIS_BRANCH_TYPE_NEAR &&
+                   !ins.operand_count_visible && ins.operand_width==64;
+        if (ins.meta.branch_type!=ZYDIS_BRANCH_TYPE_NONE || ins.meta.category==ZYDIS_CATEGORY_CALL ||
+            ins.meta.category==ZYDIS_CATEGORY_RET || ins.meta.category==ZYDIS_CATEGORY_COND_BR ||
+            ins.meta.category==ZYDIS_CATEGORY_UNCOND_BR || terminal_instruction(ins,image.pe.subsystem)) return false;
+        const bool bp=ins.operand_count_visible && op.op[0].type==ZYDIS_OPERAND_TYPE_REGISTER &&
+                      op.op[0].reg.value==ZYDIS_REGISTER_RBP;
+        const bool restoring=bp && m==ZYDIS_MNEMONIC_POP;
+        if (restoring && (sp!=saved_bp || ins.operand_width!=64)) return false;
+        if (saved_bp==Frame::unknown) {
+            for (unsigned i=0;i<ins.operand_count;++i) if (writes(op.op[i],ZYDIS_REGISTER_RBP)) return false;
+        }
+        const auto before=sp;
+        const auto w=StackHistory::apply(decoder,image,at,op,state,false,false,nullptr,false);
+        if (sp==Frame::unknown || sp>0 || w.bytes<0) return false;
+        if (w.bytes) {
+            const auto end=w.address+w.bytes;
+            const bool own=w.address>=std::min(before,sp) && end<=0;
+            if (!own && (w.address<8 || end>40)) return false;
+            if (saved_bp!=Frame::unknown && w.overlaps(saved_bp,saved_bp+8)) return false;
+        }
+        if (restoring) saved_bp=Frame::unknown;
+        if (bp && m==ZYDIS_MNEMONIC_PUSH) {
+            if (saved_bp!=Frame::unknown || ins.operand_width!=64) return false;
+            saved_bp=sp;
+        }
+        if (saved_bp!=Frame::unknown && sp>saved_bp) return false;
+    }
+    return false;
 }
 
 bool direct_call_preserves(const Image &image,std::uint32_t ip,const ZydisDecodedInstruction &call,ZydisRegister reg,

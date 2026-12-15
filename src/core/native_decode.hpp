@@ -82,6 +82,8 @@ inline bool bit_string_index(const ZydisDecodedInstruction &ins,const ZydisDecod
 // ABI fallback requires a separately established function boundary.
 bool direct_call_preserves(const Image &image,std::uint32_t ip,const ZydisDecodedInstruction &call,ZydisRegister reg,
                            bool allow_abi=false);
+// A Win64 leaf whose stores cannot reach private caller slots above shadow space.
+bool win64_private_inputs_safe(const Image &image,std::uint32_t ip,const ZydisDecodedInstruction &call);
 // A leaf that defines RAX once without changing any input registers.
 std::optional<std::uint32_t> direct_pointer_getter(const Image &image,std::uint32_t ip,const ZydisDecodedInstruction &call,
                                                    ZydisDecodedInstruction &definition,ZydisDecodedOperand &value);

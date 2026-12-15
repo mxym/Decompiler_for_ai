@@ -989,16 +989,24 @@ State stable_inputs(const Image &image,const FunctionCode &code,U32 root,U32 hea
     return {};
 }
 
-// On Win64 the caller reserves space for four register arguments. That
-// space has no initial value. Record actual full-width input stores in
-// the straight-line prologue and prove which survive at each reload.
-// Coordinates are relative to the incoming RSP, even when the store is
-// above the pushes and a later read uses an interior frame pointer.
-class HomeInputs {
+// Normalize stores of incoming Win64 arguments to the entry RSP.
+// Four homes are available, but start uninitialized. Keep up to four
+// additional, disjoint private copies in an actual fixed allocation.
+// An address outside both areas (including a pushed register) is not
+// evidence of a spill, even if a later load has the same displacement.
+class WinInputSlots {
     using I64=std::int64_t;
     static constexpr I64 absent=INT64_MIN;
-    static constexpr unsigned unseen=16;
-    std::array<Pointer,4> inputs{},homes{};
+    static constexpr unsigned unseen=UINT32_MAX,capacity=8;
+    static constexpr unsigned home_mask=15,slot_mask=(1u<<capacity)-1;
+    std::array<Pointer,4> inputs{};
+    std::array<unsigned char,16> source{};
+    std::array<Pointer,capacity> values{};
+    std::array<I64,capacity> offsets{8,16,24,32};
+    unsigned count=4;
+    struct Leaf { U32 target; bool safe; };
+    std::array<Leaf,16> leaves;
+    unsigned leaf_count=0;
     struct Site {
         U32 ip;
         const FunctionOp *op;
@@ -1014,15 +1022,21 @@ class HomeInputs {
         const auto base=v.mem.base==ZYDIS_REGISTER_RSP ? sp : bp;
         return base==absent ? absent : base+v.mem.disp.value;
     }
-    static unsigned index(I64 at) {
-        return at>=8 && at<=32 && at%8==0 ? static_cast<unsigned>(at/8-1) : 4;
+    unsigned index(I64 at) const {
+        if (at>0 && at<=32 && at%8==0) return static_cast<unsigned>(at/8-1);
+        if (at<0) for (unsigned n=4;n<count;++n) if (offsets[n]==at) return n;
+        return capacity;
     }
-    static unsigned overwritten(I64 at,unsigned bits) {
-        if (at==absent || !bits || bits%8 || bits>512) return 15;
+    unsigned overwritten(I64 at,unsigned bits) const {
+        if (at==absent || !bits || bits%8 || bits>512) return slot_mask;
         unsigned mask=0;
-        for (unsigned i=0;i<4;++i)
-            if (at<16+8*i && at+bits/8>8+8*i) mask|=1u<<i;
+        for (unsigned i=0;i<count;++i)
+            if (at<offsets[i]+8 && at+bits/8>offsets[i]) mask|=1u<<i;
         return mask;
+    }
+    static unsigned reg_bit(Reg r) {
+        const auto id=slot(r);
+        return id<16 ? 1u<<(capacity+id) : 0;
     }
     bool setup(const FunctionOp &op,bool &saved_bp,unsigned &live) {
         const auto &ins=op.ins;
@@ -1056,51 +1070,99 @@ class HomeInputs {
                 return true;
             }
         }
-        if (m!=ZYDIS_MNEMONIC_MOV || v[1].type!=ZYDIS_OPERAND_TYPE_REGISTER ||
-            slot(v[1].reg.value)==slot(ZYDIS_REGISTER_RSP) ||
-            (bp!=absent && slot(v[1].reg.value)==slot(ZYDIS_REGISTER_RBP))) return false;
+        if (m!=ZYDIS_MNEMONIC_MOV || v[1].type!=ZYDIS_OPERAND_TYPE_REGISTER) return false;
+        const auto src=slot(v[1].reg.value);
+        if (src>=source.size() || src==slot(ZYDIS_REGISTER_RSP) ||
+            (bp!=absent && src==slot(ZYDIS_REGISTER_RBP))) return false;
+        // Argument setup can be interleaved with the saves. A narrow
+        // move consumes the original destination, including high bytes.
+        if (v[0].type==ZYDIS_OPERAND_TYPE_REGISTER) {
+            const auto dst=slot(v[0].reg.value);
+            if (dst>=source.size() || dst==slot(ZYDIS_REGISTER_RSP) || dst==slot(ZYDIS_REGISTER_RBP))
+                return false;
+            source[dst]=v[0].size==64 ? source[src] : 0;
+            return true;
+        }
         const auto at=coordinate(v[0],ins.address_width);
         if (at==absent) return false;
         live&=~overwritten(at,v[0].size);
-        const auto n=index(at);
-        if (n<4 && v[0].size==64) for (unsigned i=0;i<4;++i) {
-            if (v[1].reg.value!=arguments[i] || !inputs[i].path) continue;
-            homes[n]=inputs[i];
-            live|=1u<<n;
+        if (v[0].size==64 && source[src]) {
+            auto n=index(at);
+            if (n==capacity && count<capacity && at%8==0 && at>=sp && at+8<=sp+allocation) {
+                n=count++;
+                offsets[n]=at;
+            }
+            if (n<capacity) {
+                values[n]=inputs[source[src]-1];
+                live|=1u<<n;
+            }
         }
         return true;
     }
-    unsigned changed(const Image &image,const Site &site) const {
+    bool safe_leaf(const Image &image,const Site &site) {
+        const auto target=site.op->direct;
+        if (!target) return false;
+        for (unsigned i=0;i<leaf_count;++i)
+            if (leaves[i].target==*target) return leaves[i].safe;
+        if (leaf_count==leaves.size()) return false;
+        const bool safe=win64_private_inputs_safe(image,site.ip,site.op->ins);
+        leaves[leaf_count++]={*target,safe};
+        return safe;
+    }
+    unsigned after(const Image &image,const Site &site) {
         const auto &op=*site.op;
         const auto &ins=op.ins;
-        if (unknown_effect(ins)) return 15;
+        const auto live=site.live;
+        if (!(live&slot_mask) || op.non_branch_entry || unknown_effect(ins)) return 0;
         if (ins.meta.category==ZYDIS_CATEGORY_CALL) {
-            // Outgoing shadow space must be disjoint from incoming homes.
             if (ins.mnemonic!=ZYDIS_MNEMONIC_CALL || ins.meta.branch_type!=ZYDIS_BRANCH_TYPE_NEAR ||
-                allocation<32 || (-sp)%16!=8 || (op.direct && image.go_code(*op.direct))) return 15;
-            return 0;
+                allocation<32 || (-sp)%16!=8 || (op.direct && image.go_code(*op.direct))) return 0;
+            // Invalidate outgoing shadow space, including slots that
+            // the current implementation of a leaf happens not to use.
+            auto kept=live&slot_mask;
+            for (unsigned i=4;i<count;++i) if (offsets[i]<sp+32) kept&=~(1u<<i);
+            if ((kept&~home_mask) && !safe_leaf(image,site)) kept&=home_mask;
+            return kept;
         }
-        if (ins.mnemonic==ZYDIS_MNEMONIC_NOP) return 0;
+        if (ins.mnemonic==ZYDIS_MNEMONIC_NOP) return live;
         const auto stack=[&](Reg r) {
             return slot(r)==slot(ZYDIS_REGISTER_RSP) || (bp!=absent && slot(r)==slot(ZYDIS_REGISTER_RBP));
         };
         ZydisDecodedOperand args[ZYDIS_MAX_OPERAND_COUNT];
         const auto operands=data_operands(image,site.ip,op,args);
-        if (!operands.data()) return 15;
-        unsigned kill=0;
+        if (!operands.data()) return 0;
+        auto next=live;
         for (const auto &v:operands) {
-            // Any copy, address escape or change to the frame disqualifies
-            // later loads. A narrow store kills every slot it overlaps.
-            if (v.type==ZYDIS_OPERAND_TYPE_REGISTER && stack(v.reg.value)) return 15;
+            if (v.type==ZYDIS_OPERAND_TYPE_REGISTER) {
+                if (stack(v.reg.value)) return 0;
+                if (v.actions&ZYDIS_OPERAND_ACTION_MASK_WRITE) next&=~reg_bit(v.reg.value);
+            }
             if (v.type!=ZYDIS_OPERAND_TYPE_MEMORY) continue;
             const auto at=coordinate(v,ins.address_width);
-            if (at==absent && (stack(v.mem.base) || stack(v.mem.index))) return 15;
-            if (v.actions&ZYDIS_OPERAND_ACTION_MASK_WRITE) {
-                if (bit_string_index(ins,op.ops)) return 15;
-                kill|=overwritten(at,v.size);
+            if (at==absent && (stack(v.mem.base) || stack(v.mem.index))) return 0;
+            if (!(v.actions&ZYDIS_OPERAND_ACTION_MASK_WRITE)) continue;
+            if (bit_string_index(ins,op.ops)) return 0;
+            if (at!=absent) next&=~overwritten(at,v.size);
+            else {
+                // Only an unescaped private allocation is disjoint
+                // from an incoming object. Its address could overlap
+                // the caller's home area, even on just one arm.
+                next&=~home_mask;
+                if (!(live&reg_bit(v.mem.base)) || ins.address_width!=64 ||
+                    v.mem.type!=ZYDIS_MEMOP_TYPE_MEM || v.mem.index!=ZYDIS_REGISTER_NONE ||
+                    v.mem.disp.value<0 || v.mem.disp.value>INT32_MAX ||
+                    (v.mem.segment!=ZYDIS_REGISTER_DS && v.mem.segment!=ZYDIS_REGISTER_SS)) return 0;
             }
         }
-        return kill;
+        if (ins.mnemonic==ZYDIS_MNEMONIC_MOV && ins.operand_count_visible==2 &&
+            op.ops[0].type==ZYDIS_OPERAND_TYPE_REGISTER && op.ops[0].size==64) {
+            const auto &src=op.ops[1];
+            const auto n=index(coordinate(src,ins.address_width));
+            if ((n<capacity && (live&(1u<<n))) ||
+                (src.type==ZYDIS_OPERAND_TYPE_REGISTER && (live&reg_bit(src.reg.value))))
+                next|=reg_bit(op.ops[0].reg.value);
+        }
+        return next;
     }
     bool analyze(const Image &image,U32 entry,const FunctionCode &code) {
         if (code.ops.size()>8192 || !code.bound || !code.partial.empty() || code.inferred ||
@@ -1130,6 +1192,7 @@ class HomeInputs {
         // including back edges. A loop can only remove a bit, never
         // justify its own reload or reinstate a value lost on another arm.
         std::vector<std::size_t> pending{0};
+        for (unsigned i=0;i<source.size();++i) if (source[i]) live|=1u<<(i+capacity);
         sites.front().live=live;
         bool closed=true;
         while (!pending.empty() && closed) {
@@ -1138,7 +1201,7 @@ class HomeInputs {
             const auto &site=sites[n];
             const auto &op=*site.op;
             const auto kind=op.ins.meta.category;
-            const auto out=site.op->non_branch_entry ? 0 : site.live&~changed(image,site);
+            const auto out=after(image,site);
             const auto arrive=[&](std::size_t i) {
                 auto &state=sites[i].live;
                 const unsigned value=state==unseen ? out : state&out;
@@ -1167,22 +1230,26 @@ class HomeInputs {
     }
 public:
     static constexpr Reg arguments[]={ZYDIS_REGISTER_RCX,ZYDIS_REGISTER_RDX,ZYDIS_REGISTER_R8,ZYDIS_REGISTER_R9};
-    explicit HomeInputs(const State &entry) {
-        for (unsigned i=0;i<4;++i) inputs[i]=entry[slot(arguments[i])];
+    explicit WinInputSlots(const State &entry) {
+        for (unsigned i=0;i<4;++i) {
+            const auto reg=slot(arguments[i]);
+            inputs[i]=entry[reg];
+            if (inputs[i].path) source[reg]=static_cast<unsigned char>(i+1);
+        }
     }
     Pointer reload(const Image &image,U32 entry,const FunctionCode &code,U32 ip,const ZydisDecodedOperand &v) {
-        if (v.mem.disp.value<8) return {};
         if (!tried) {
             tried=true;
             if (!analyze(image,entry,code)) sites.clear();
         }
         if (sites.empty()) return {};
         const auto n=index(coordinate(v,64));
-        if (n>=4) return {};
+        if (n>=capacity) return {};
         const auto it=std::ranges::lower_bound(sites,ip,{},&Site::ip);
-        if (it==sites.end() || it->ip!=ip || it->op->non_branch_entry || !(it->live&(1u<<n))) return {};
+        if (it==sites.end() || it->ip!=ip || it->op->non_branch_entry || it->live==unseen ||
+            !(it->live&(1u<<n))) return {};
         used=true;
-        return homes[n];
+        return values[n];
     }
     bool recovered() const { return used; }
 };
@@ -1496,7 +1563,7 @@ void Project::bind_fields(const Image &image,U32 entry,FunctionCode &code,const 
     std::map<unsigned,unsigned> children;
     std::map<std::pair<unsigned,View>,unsigned> casts;
     State state{};
-    constexpr auto &win=HomeInputs::arguments;
+    constexpr auto &win=WinInputSlots::arguments;
     constexpr Reg unix_regs[]={ZYDIS_REGISTER_RDI,ZYDIS_REGISTER_RSI,ZYDIS_REGISTER_RDX,
                               ZYDIS_REGISTER_RCX,ZYDIS_REGISTER_R8,ZYDIS_REGISTER_R9};
     const auto inputs=go ? std::span<const Reg>{} :
@@ -1561,7 +1628,7 @@ void Project::bind_fields(const Image &image,U32 entry,FunctionCode &code,const 
             root.layout=child_types.get();
     }
 
-    HomeInputs homes(state);
+    WinInputSlots input_slots(state);
     // Count edges independently of any folded comparison labels in a cached
     // body. An unknown switch input or back-edge discards ambiguous values.
     std::map<U32,Edge> forward;
@@ -1764,7 +1831,7 @@ void Project::bind_fields(const Image &image,U32 entry,FunctionCode &code,const 
             if (it!=saved.end()) loaded=it->second;
             else if (!go && op.ops[0].reg.value!=ZYDIS_REGISTER_RSP) {
                 loaded=spills.reload(image,code,entry,ip,mem.base,mem.disp.value);
-                if (!loaded.path && !sysv) loaded=homes.reload(image,entry,code,ip,op.ops[1]);
+                if (!loaded.path && !sysv) loaded=input_slots.reload(image,entry,code,ip,op.ops[1]);
             }
         }
         if (ins.address_width==64 && !address_hint(ins) && !bit_string_index(ins,op.ops))
@@ -2011,7 +2078,7 @@ void Project::bind_fields(const Image &image,U32 entry,FunctionCode &code,const 
         // the live input registers at a direct transfer. Discovery of the
         // callee is deferred to an explicit fields query. Return-object
         // accesses in the caller say nothing about the forwarded inputs.
-        if (!initial && !go && !via && (!input_fields || homes.recovered()) &&
+        if (!initial && !go && !via && (!input_fields || input_slots.recovered()) &&
             (code.partial.empty() || code.switch_edges_closed) &&
             op.direct && !op.destination &&
             (m==ZYDIS_MNEMONIC_CALL || m==ZYDIS_MNEMONIC_JMP) &&
@@ -2257,12 +2324,12 @@ void Project::bind_fields(const Image &image,U32 entry,FunctionCode &code,const 
         if (!input_fields) return;
         // A reload can reveal local accesses on either side of a real
         // delegation. Keep that transfer and its site as separate evidence.
-        if (!homes.recovered()) {
+        if (!input_slots.recovered()) {
             code.field_calls.clear();
             code.field_limit=false;
         }
         if (!wrapper || !child_call.input) {
-            if (!homes.recovered() && branch_call && !ambiguous_call)
+            if (!input_slots.recovered() && branch_call && !ambiguous_call)
                 code.field_calls.push_back(std::move(*branch_call));
             return;
         }

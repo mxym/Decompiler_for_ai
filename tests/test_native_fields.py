@@ -176,6 +176,9 @@ def check_home_inputs(exe, root):
     example(pre="48 89 55 20 ", load="48 8b 45 20 ")  # source matters, not the slot number
     example(pre="48 89 55 28 48 89 4d 28 ", expect=["arg1+0xc read32"])
     example(post="c6 44 24 60 00 ")  # adjacent write
+    # A saved entry pointer does not prove its object is disjoint from
+    # incoming home storage. Use only the access before this write.
+    example(post=restore + "89 48 04 ", expect=["arg2+0x4 write32"])
     example(prefix="55 48 89 e5 48 83 ec 20 ", pre="48 89 55 18 ",
             load="48 8b 44 24 38 ", suffix="48 83 c4 20 5d c3")
     example(prefix="48 89 54 24 10 48 83 ec 28 ", pre="",
@@ -229,6 +232,58 @@ def check_home_inputs(exe, root):
     named, raw = session([f"fields {addresses[0]:x}", f"function-asm {addresses[0]:x}"], "--project="+str(labels))
     assert [x["text"] for x in named["lines"]] == ["item->units +0xc read32"], named
     assert "item->units" not in str(raw)
+
+    # Private input copies can occupy space above the four outgoing
+    # homes. The fifth argument can overlap the copy, so require a
+    # checked leaf, including stores through a copy of its stack base.
+    sub, add = "48 83 ec 48 ", "48 83 c4 48 c3"
+    spill, load = "48 89 54 24 20 ", "48 8b 44 24 20 "
+    bp_sub = "55 48 83 ec 50 48 8d 6c 24 50 "
+    bp_add = "48 83 c4 50 5d c3"
+    frame = bp_sub + "48 89 55 f0 "
+    private = [
+        (sub + spill, branch + load + use + add, read),
+        (sub + spill + "89 d1 4c 89 44 24 28 ", branch + "48 8b 44 24 28 " + use + add, ["arg3+0xc read32"]),
+        (sub + "49 89 d2 4c 89 54 24 20 ", branch + load + use + add, read),
+        (sub + "48 89 ca " + spill, branch + load + use + add, ["arg1+0xc read32"]),
+        (sub + "89 ca " + spill, branch + load + use + add, []),
+        (sub + "b2 01 " + spill, branch + load + use + add, []),
+        (frame, branch + "48 8b 45 f0 " + use + bp_add, read),
+        (frame, "48 8b 44 24 40 " + use + bp_add, read),
+        (bp_sub + "48 89 54 24 40 ", "48 8b 45 f0 " + use + bp_add, read),
+        (sub + spill, "c6 44 24 28 01 " + load + use + add, read),
+        (sub + spill, load + "49 89 c2 41 89 52 04 " + load + use + add, ["arg2+0x4 write32", *read]),
+        (sub + spill, load + "89 50 04 ff c9 75 f4 " + load + use + add, ["arg2+0x4 write32", *read]),
+        # The indexed write remains visible. It invalidates the subsequent reload.
+        (sub + spill, load + "89 14 48 " + load + use + add, ["arg2[rcx*2]+0x0 write32"]),
+        (sub + "48 89 54 24 18 ", "48 8b 44 24 18 " + use + add, []),
+        (sub + "48 89 54 24 21 ", "48 8b 44 24 21 " + use + add, []),
+        (frame, "c6 44 24 47 01 48 8b 45 f0 " + use + bp_add, []),
+    ]
+    for broken in (
+            "85 c0 74 05 c6 44 24 27 00 ",  # one arm changes the final byte
+            "48 8d 4c 24 20 ",             # address exposed
+            load + "b0 01 89 10 ",         # partial pointer rewrite
+            "48 8b 54 24 20 99 89 02 ",    # CDQ implicitly writes EDX
+            load + "85 c9 74 02 31 c0 89 10 ",  # incoming values disagree
+            load + "c6 44 24 20 01 ff c9 75 f2 "):  # loop changes the spill
+        private.append((sub + spill, broken + load + use + add, []))
+    for callee in ("89 4c 24 08 c3", "50 89 4c 24 04 6b 44 24 04 0d 59 c3",
+                   "55 50 48 89 e5 89 4d 04 6b 45 04 0d 48 83 c4 08 5d c3"):
+        addresses = install(callee, private)
+        results = session([f"fields {at:x}" for at in addresses])
+        assert len(results) == len(private)
+        for (_, tail, want), result in zip(private, results):
+            assert [v["text"] for v in result["lines"]] == want, (callee, tail, result)
+    for callee in (
+            "89 44 24 28 c3", "48 8d 44 24 28 89 08 c3", "c2 08 00",
+            "85 c9 74 04 89 44 24 28 c3", "48 83 c4 08 c3", "ff e0", "48 89 cd c3",
+            "55 48 89 0c 24 5d c3"):
+        addresses = install(callee, private[:2])
+        results = session([f"fields {at:x}" for at in addresses])
+        assert len(results) == len(addresses)
+        for result in results:
+            assert not result["lines"], (callee, result)
 
     # A call can update one object and the caller can read another. Keep
     # local and forwarded evidence separate, including across pagination.
