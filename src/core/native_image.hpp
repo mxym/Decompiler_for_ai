@@ -6,6 +6,8 @@
 #include "native_pdb.hpp"
 #include "native_project.hpp"
 #include <algorithm>
+#include <array>
+#include <atomic>
 #include <charconv>
 #include <limits>
 #include <mutex>
@@ -20,6 +22,9 @@ struct NoReturnImports {
     std::vector<std::uint32_t> exits, unwinds;
     // An optional setup operation in a C++ cleanup, never a stop itself.
     std::optional<std::uint32_t> begin_catch;
+    // Shared by independent query and batch decoders. Each atomic holds
+    // the complete ELF target and its proof, so collisions only evict.
+    mutable std::array<std::atomic<std::uint64_t>,256> elf_ends{};
     bool empty() const { return exits.empty() && unwinds.empty(); }
 };
 

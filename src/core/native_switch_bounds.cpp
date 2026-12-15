@@ -954,7 +954,8 @@ bool cold_path(const Image &image,NoReturnCalls &exits,std::int64_t target,bool 
         if (undefined_opcode(ins.mnemonic)) return true;
         if (owner && ins.mnemonic==ZYDIS_MNEMONIC_CALL && ins.raw.imm[0].is_relative) {
             const auto dest=std::int64_t(ip)+ins.length+ins.raw.imm[0].value.s;
-            return dest>=0 && dest<image.pe.image_size && exits.stops(ip,static_cast<std::uint32_t>(dest));
+            return dest>=0 && dest<image.pe.image_size && ins.meta.branch_type==ZYDIS_BRANCH_TYPE_NEAR &&
+                   ins.operand_width==64 && exits.ends_cold_arm(ip,static_cast<std::uint32_t>(dest));
         }
         if (n && constants && owner && ins.mnemonic==ZYDIS_MNEMONIC_JMP && ins.raw.imm[0].is_relative) {
             const auto dest=std::int64_t(ip)+ins.length+ins.raw.imm[0].value.s;

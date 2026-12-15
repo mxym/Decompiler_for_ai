@@ -41,6 +41,10 @@ class NoReturnCalls {
     Stop through_slot(std::uint32_t ip, bool jump) const;
     std::int64_t elf_slot(std::uint32_t ip, std::optional<std::uint32_t> direct) const;
     bool elf_wrapper(std::uint32_t entry) const;
+    enum class ElfEnd : std::uint8_t { Unknown=1, Imported, Closed };
+    bool elf_cold_exit(std::uint32_t entry) const;
+    ElfEnd elf_chain(std::uint32_t entry) const;
+    ElfEnd elf_end(std::uint32_t entry) const;
     Stop thunk(std::uint32_t target) const;
     bool candidate_tail(std::uint32_t entry,std::span<const std::uint8_t> code) const;
     bool closed_wrapper(std::uint32_t entry) const;
@@ -49,5 +53,6 @@ class NoReturnCalls {
 public:
     explicit NoReturnCalls(const Image &input, bool whole_image=false);
     bool stops(std::uint32_t ip, std::optional<std::uint32_t> direct);
+    bool ends_cold_arm(std::uint32_t ip, std::uint32_t direct);
 };
 }

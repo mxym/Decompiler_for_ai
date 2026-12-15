@@ -1,5 +1,6 @@
 #include "native_noreturn.hpp"
 #include "native_decode.hpp"
+#include "native_unwind.hpp"
 #include "native_xref_step.hpp"
 #include <bitset>
 #include <cstring>
@@ -102,9 +103,9 @@ bool NoReturnCalls::candidate_tail(std::uint32_t entry,std::span<const std::uint
 }
 
 NoReturnCalls::NoReturnCalls(const Image &input,bool whole_image) : image(input) {
-    if (!whole_image) return;
+    if (!whole_image || image.is_elf()) return;
     slots=&image.nonreturning_imports();
-    if (image.is_elf() || (slots->empty() && !windows_user_subsystem(image.pe.subsystem))) return;
+    if (slots->empty() && !windows_user_subsystem(image.pe.subsystem)) return;
     pages.resize((std::uint64_t(image.pe.image_size)+65535)/65536);
     for (const auto &section : image.pe.sections) {
         if (!(section.characteristics & 0x20000000u)) continue;
@@ -247,6 +248,205 @@ bool NoReturnCalls::elf_wrapper(std::uint32_t entry) const {
         return false;
     }
     return false;
+}
+
+namespace {
+constexpr unsigned elf_extent=1024;
+using Boundaries=std::bitset<elf_extent>;
+
+// A linker can resolve an optional weak reference to a null address.
+// A literal assignment, its zero test and the immediately following Jcc
+// must prove that execution skips the call. Forbid any later branch
+// entering halfway through this sequence when checking all targets.
+bool skipped_call(std::span<const std::uint8_t> code,Boundaries &starts,unsigned call,unsigned after) {
+    ZydisDecodedInstruction ins;
+    ZydisDecodedOperand ops[ZYDIS_MAX_OPERAND_COUNT_VISIBLE];
+    unsigned begin=call;
+    const auto previous=[&] {
+        const auto end=begin;
+        if (!begin) return false;
+        do { --begin; } while (begin && !starts[begin]);
+        return starts[begin] && intel_decoder().read(code.subspan(begin,end-begin),ins,ops) &&
+               ins.length==end-begin;
+    };
+    if (!previous() || (ins.mnemonic!=ZYDIS_MNEMONIC_JZ && ins.mnemonic!=ZYDIS_MNEMONIC_JNZ) ||
+        !ins.raw.imm[0].is_relative || ins.raw.imm[0].value.s!=after-call) return false;
+    const auto branch=begin;
+    const bool zero=ins.mnemonic==ZYDIS_MNEMONIC_JZ;
+    if (!previous() || ins.mnemonic!=ZYDIS_MNEMONIC_TEST || ops[0].type!=ZYDIS_OPERAND_TYPE_REGISTER ||
+        ops[1].type!=ZYDIS_OPERAND_TYPE_REGISTER || ops[0].reg.value!=ops[1].reg.value ||
+        ops[0].size<32) return false;
+    const auto test=begin;
+    const auto reg=ops[0].reg.value;
+    if (!previous() || ins.operand_count_visible!=2 || ops[0].type!=ZYDIS_OPERAND_TYPE_REGISTER ||
+        (ops[0].reg.value!=reg && !(ops[0].size==32 &&
+            ZydisRegisterGetLargestEnclosing(ZYDIS_MACHINE_MODE_LONG_64,ops[0].reg.value)==reg))) return false;
+    if (ins.mnemonic==ZYDIS_MNEMONIC_MOV && ops[1].type==ZYDIS_OPERAND_TYPE_IMMEDIATE) {
+        if ((ops[1].imm.value.u==0)!=zero) return false;
+    } else if (ins.mnemonic!=ZYDIS_MNEMONIC_XOR || !zero || ops[1].type!=ZYDIS_OPERAND_TYPE_REGISTER ||
+               ops[1].reg.value!=ops[0].reg.value) return false;
+    starts.reset(test).reset(branch).reset(call);
+    return true;
+}
+}
+
+// A separate cold frame may consist entirely of one terminal import
+// call. Its initial CFA can still describe the surrounding function.
+bool NoReturnCalls::elf_cold_exit(std::uint32_t entry) const {
+    const auto arm=image.function_range(entry);
+    if (!arm || arm->first!=entry || arm->second-entry>15 ||
+        !image.readonly_section(entry,arm->second-entry,true) || !plain_elf_frame(image,entry,arm->second))
+        return false;
+    ZydisDecodedInstruction last;
+    if (!intel_decoder().read(code_at(entry),last,nullptr) || last.length!=arm->second-entry ||
+        last.mnemonic!=ZYDIS_MNEMONIC_CALL || last.meta.branch_type!=ZYDIS_BRANCH_TYPE_NEAR ||
+        last.operand_width!=64) return false;
+    std::optional<std::uint32_t> dest;
+    if (last.raw.imm[0].is_relative) {
+        const auto target=std::int64_t(arm->second)+last.raw.imm[0].value.s;
+        if (target<0 || target>=image.pe.image_size) return false;
+        dest=static_cast<std::uint32_t>(target);
+    }
+    return classify(elf_slot(entry,dest))==Stop::Exit;
+}
+
+// An indexed frame without a personality has no local exceptional return
+// edge. Check every byte, even after a jump or a call to a known exit. All
+// ordinary calls may return. Every branch must stay on a decoded boundary.
+// This leaves at most one obligation per frame, its final direct call.
+NoReturnCalls::ElfEnd NoReturnCalls::elf_chain(std::uint32_t entry) const {
+    std::array<std::uint32_t,8> chain;
+    for (unsigned index=0;index<chain.size();++index) {
+        chain[index]=entry;
+        const auto range=image.function_range(entry);
+        if (!range || range->first!=entry) return ElfEnd::Unknown;
+        const auto end=range->second,size=end-entry;
+        if (!size || size>elf_extent || !image.readonly_section(entry,size,true)) return ElfEnd::Unknown;
+        const auto code=code_at(entry);
+        if (code.size()<size) return ElfEnd::Unknown;
+        // Only a filter. Never infer instruction boundaries from a suffix.
+        if (!(size>=2 && code[size-2]==0xeb) &&
+            !(size>=5 && (code[size-5]==0xe8 || code[size-5]==0xe9)) &&
+            !(size>=6 && code[size-6]==0xff && code[size-5]==0x15)) return ElfEnd::Unknown;
+        const auto frame=plain_elf_frame(image,entry,end);
+        if (!frame || !frame->standard_cfa) return ElfEnd::Unknown;
+        // Reject a cold fragment whose FDE changes CFA rules at offset
+        // zero. It cannot be treated as a normal ABI call entry.
+        const auto rules=frame->program;
+        const auto first=std::find_if(rules.begin(),rules.end(),[](auto op){return op!=0;});
+        if (first!=rules.end() && (*first<0x41 || *first>=0x80)) return ElfEnd::Unknown;
+
+        Boundaries starts,targets;
+        unsigned depth=0,body=0,forward=0;
+        bool loop=false,resuming=false;
+        std::optional<std::uint32_t> next;
+        for (unsigned off=0;off<size;) {
+            starts.set(off);
+            const auto ip=entry+off;
+            ZydisDecodedInstruction ins;
+            ZydisDecodedOperand ops[ZYDIS_MAX_OPERAND_COUNT_VISIBLE];
+            if (!intel_decoder().read(code.subspan(off,size-off),ins,ops)) return ElfEnd::Unknown;
+            off+=ins.length;
+            const auto m=ins.mnemonic;
+            const auto cat=ins.meta.category;
+            // A trap may stop or resume. Only cross a trap sequence when
+            // the following instruction also has a separate incoming edge.
+            if (m==ZYDIS_MNEMONIC_INT3 || m==ZYDIS_MNEMONIC_UD2) {
+                resuming=true;
+                continue;
+            }
+            if (resuming && !targets[ip-entry]) return ElfEnd::Unknown;
+            resuming=false;
+            if (cat==ZYDIS_CATEGORY_COND_BR || m==ZYDIS_MNEMONIC_JMP) {
+                if (!ins.raw.imm[0].is_relative || ins.meta.branch_type==ZYDIS_BRANCH_TYPE_FAR ||
+                    m==ZYDIS_MNEMONIC_XBEGIN) return ElfEnd::Unknown;
+                const auto to=std::int64_t(off)+ins.raw.imm[0].value.s;
+                if (to<0 || to>=size) {
+                    const auto target=std::int64_t(entry)+to;
+                    if (off!=size || m!=ZYDIS_MNEMONIC_JMP || depth%16!=8 ||
+                        target<0 || target>=image.pe.image_size || (targets & ~starts).any())
+                        return ElfEnd::Unknown;
+                    return elf_cold_exit(static_cast<std::uint32_t>(target)) ? ElfEnd::Imported : ElfEnd::Unknown;
+                }
+                if (to<body) return ElfEnd::Unknown;
+                targets.set(static_cast<unsigned>(to));
+                forward=std::max(forward,static_cast<unsigned>(to));
+                if (off==size) loop=m==ZYDIS_MNEMONIC_JMP;
+                continue;
+            }
+            if (m==ZYDIS_MNEMONIC_CALL) {
+                if (ins.meta.branch_type!=ZYDIS_BRANCH_TYPE_NEAR || ins.operand_width!=64 ||
+                    depth%16!=8) return ElfEnd::Unknown;
+                std::optional<std::uint32_t> dest;
+                if (ins.raw.imm[0].is_relative) {
+                    const auto to=std::int64_t(entry)+off+ins.raw.imm[0].value.s;
+                    if (to<0 || to>=image.pe.image_size || code_at(static_cast<std::uint32_t>(to)).empty()) {
+                        if (off<size && skipped_call(code,starts,ip-entry,off)) continue;
+                        return ElfEnd::Unknown;
+                    }
+                    if (to>entry && to<end) return ElfEnd::Unknown;
+                    dest=static_cast<std::uint32_t>(to);
+                }
+                if (off<size) continue;
+                if ((targets & ~starts).any()) return ElfEnd::Unknown;
+                const auto slot=elf_slot(ip,dest);
+                // Every member so far has a plain zR frame. There is no
+                // local landing pad to convert unwinding into a return.
+                if (slot>=0) return classify(slot)!=Stop::None ? ElfEnd::Imported : ElfEnd::Unknown;
+                next=dest;
+                continue;
+            }
+            if (off==size) return ElfEnd::Unknown;
+            // A forward branch must not skip a stack adjustment. After
+            // adjusting the stack, reject a back edge that repeats it.
+            if (m==ZYDIS_MNEMONIC_PUSH || m==ZYDIS_MNEMONIC_POP) {
+                if (ip-entry<forward || ops[0].type!=ZYDIS_OPERAND_TYPE_REGISTER || ops[0].size!=64 ||
+                    ops[0].reg.value==ZYDIS_REGISTER_RSP) return ElfEnd::Unknown;
+                if (m==ZYDIS_MNEMONIC_PUSH) depth+=8;
+                else if (depth>=8) depth-=8;
+                else return ElfEnd::Unknown;
+                body=off;
+                continue;
+            }
+            if (m==ZYDIS_MNEMONIC_SUB && ops[0].type==ZYDIS_OPERAND_TYPE_REGISTER &&
+                ops[0].reg.value==ZYDIS_REGISTER_RSP && ops[1].type==ZYDIS_OPERAND_TYPE_IMMEDIATE) {
+                if (ip-entry<forward || ops[1].imm.value.u>65536) return ElfEnd::Unknown;
+                depth+=static_cast<unsigned>(ops[1].imm.value.u);
+                body=off;
+                continue;
+            }
+            if (m==ZYDIS_MNEMONIC_ENDBR64 || m==ZYDIS_MNEMONIC_NOP) continue;
+            switch (cat) {
+            case ZYDIS_CATEGORY_BINARY: case ZYDIS_CATEGORY_BITBYTE: case ZYDIS_CATEGORY_CMOV:
+            case ZYDIS_CATEGORY_DATAXFER: case ZYDIS_CATEGORY_LOGICAL: case ZYDIS_CATEGORY_LOGICAL_FP:
+            case ZYDIS_CATEGORY_SETCC: case ZYDIS_CATEGORY_SHIFT: case ZYDIS_CATEGORY_STRINGOP:
+            case ZYDIS_CATEGORY_SSE: case ZYDIS_CATEGORY_AVX: case ZYDIS_CATEGORY_MMX: break;
+            default: if (m!=ZYDIS_MNEMONIC_LEA) return ElfEnd::Unknown;
+            }
+            for (unsigned i=0;i<ins.operand_count_visible;++i) {
+                const auto &op=ops[i];
+                if (op.type==ZYDIS_OPERAND_TYPE_REGISTER && (op.actions&ZYDIS_OPERAND_ACTION_MASK_WRITE) &&
+                    ZydisRegisterGetLargestEnclosing(ZYDIS_MACHINE_MODE_LONG_64,op.reg.value)==ZYDIS_REGISTER_RSP)
+                    return ElfEnd::Unknown;
+            }
+        }
+        if ((targets & ~starts).any()) return ElfEnd::Unknown;
+        if (loop) return ElfEnd::Closed;
+        if (!next) return ElfEnd::Unknown;
+        for (unsigned i=0;i<=index;++i) if (chain[i]==*next) return ElfEnd::Closed;
+        entry=*next;
+    }
+    return ElfEnd::Unknown;
+}
+
+NoReturnCalls::ElfEnd NoReturnCalls::elf_end(std::uint32_t entry) const {
+    const auto key=(entry^(entry>>12))*2654435761u;
+    auto &cache=slots->elf_ends[key>>24];
+    const auto value=cache.load(std::memory_order_relaxed);
+    if (value && (value>>8)==entry) return static_cast<ElfEnd>(value&255);
+    const auto result=elf_chain(entry);
+    cache.store((std::uint64_t(entry)<<8)|static_cast<unsigned>(result),std::memory_order_relaxed);
+    return result;
 }
 
 NoReturnCalls::Stop NoReturnCalls::thunk(std::uint32_t target) const {
@@ -546,9 +746,18 @@ bool NoReturnCalls::cached(std::uint8_t &states, unsigned shift, std::uint32_t t
     return result;
 }
 
+bool NoReturnCalls::ends_cold_arm(std::uint32_t ip,std::uint32_t direct) {
+    if (stops(ip,direct)) return true;
+    // A split cold arm can share an FDE with unrelated code. For the
+    // switch re-entry check only, an entirely closed local graph proves
+    // that the arm cannot rejoin. A dynamic import alone cannot do this.
+    if (!image.is_elf() || ip<elf_caller.first || ip>=elf_caller.second) return false;
+    if (!slots) slots=&image.nonreturning_imports();
+    return elf_end(direct)==ElfEnd::Closed && plain_elf_frame(image,elf_caller.first,elf_caller.second).has_value();
+}
+
 bool NoReturnCalls::stops(std::uint32_t ip, std::optional<std::uint32_t> direct) {
     if (image.is_elf()) {
-        if (slots && slots->empty()) return false;
         // A versioned ELF binding is still dynamically resolved. Use it
         // only at the exact end of a known function. Never remove a
         // possible in-body continuation. Cache the range for nearby calls.
@@ -569,7 +778,7 @@ bool NoReturnCalls::stops(std::uint32_t ip, std::optional<std::uint32_t> direct)
         if (slot<0 && !direct) return false;
         if (!slots) slots=&image.nonreturning_imports();
         if (slot>=0) return classify(slot)!=Stop::None;
-        return direct && elf_wrapper(*direct);
+        return direct && (elf_wrapper(*direct) || elf_end(*direct)!=ElfEnd::Unknown);
     }
     if (!slots) slots=&image.nonreturning_imports();
     if (slots->empty() && (!direct || !windows_user_subsystem(image.pe.subsystem))) return false;

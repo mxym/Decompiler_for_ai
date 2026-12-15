@@ -702,25 +702,9 @@ struct Locations {
 // A changed base register, an expression, or an unsupported rule cancels
 // the entire mapping. The body checks every decoded instruction below.
 Bytes elf_frame(const Image &image,U32 entry,U32 end) {
-    const auto index=indexed_elf_fde(image,entry);
-    require(index.has_value());
-    const auto [frame,offset]=*index;
-    const auto data=image.at(frame);
-    const auto span=frame_range(image,data,frame,offset);
-    require(span && span->first==entry && span->second==end);
-    const auto size=field<U32>(data,offset);
-    require(size>=13 && size<=4096);
-    const auto fde=slice(data,offset,4+size);
-    const auto back=field<U32>(fde,4);
-    const auto base=U64(offset)+4-back;
-    const auto length=field<U32>(data,base);
-    require(length>=18 && length<=32 && fde[16]==0);
-    const auto cie=slice(data,base+8,length-4);
-    constexpr std::uint8_t initial[]{1,'z','R',0,1,0x78,16,1,0x1b,0x0c,7,8,0x90,1};
-    require(std::equal(std::begin(initial),std::end(initial),cie.begin()) &&
-            std::all_of(cie.begin()+sizeof(initial),cie.end(),[](auto b){return b==0;}));
-
-    return fde.subspan(17);
+    const auto frame=plain_elf_frame(image,entry,end);
+    require(frame && frame->standard_cfa);
+    return frame->program;
 }
 
 void fixed_cfa(DebugTypes::Locals &out,Bytes program,U32 entry,U32 end,bool pe) {

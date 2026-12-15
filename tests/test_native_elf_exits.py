@@ -7,7 +7,7 @@ import subprocess
 import sys
 import tempfile
 
-from test_native_elf import sectionless
+from test_native_elf import image, sectionless
 
 
 def version_hash(version):
@@ -113,6 +113,90 @@ def check_wrappers(query):
         assert "extent ends at fall-through" in body["scope"] and not fields["lines"], (fields, body)
     _, body = query(wrapper(trailer=bytes.fromhex("b8 2a000000 c3")))
     assert "42" in str(body) or "0x2a" in str(body), body
+
+
+def closed_frames(*helpers, trailer="", personality=False, writable=False, imports=None):
+    # An indexed FDE per body. The first function calls 1020 after a push.
+    data = image(0) if imports is None else invoice(**imports)
+    ph = 3 if imports is None else 5
+    struct.pack_into("<Q", data, 40, 0)
+    struct.pack_into("<HHHH", data, 56, ph+1, 0, 0, 0)
+    if writable:
+        struct.pack_into("<I", data, 64+56+4, 7)
+    rows = ["50 e8 1a000000 "+trailer, *helpers]
+    if imports is not None:
+        struct.pack_into("<Q", data, 0x528, len(bytes.fromhex(rows[0])))
+    header = 12 + 8*len(rows)
+    struct.pack_into("<IIQQQQQQ", data, 64+2*56, 1, 4, 0x300, 0x2000, 0x2000, 0x100, 0x100, 4)
+    struct.pack_into("<IIQQQQQQ", data, 64+ph*56, 0x6474e550, 4, 0x300, 0x2000, 0x2000, header, header, 4)
+    struct.pack_into("<IiI", data, 0x300, 0x3b031b01, header-4, len(rows))
+    if personality:
+        cie = (bytes.fromhex("01 7a504c5200 01 78 10 07 9b") + struct.pack("<i", 0xf8-header-19)
+               + bytes.fromhex("1b 1b 0c0708 9001 0000"))
+        struct.pack_into("<Q", data, 0x3f8, 0x1000)
+    else:
+        cie = bytes.fromhex("01 7a5200 01 78 10 01 1b 0c0708 9001 0000")
+    struct.pack_into("<II", data, 0x300+header, len(cie)+4, 0)
+    data[0x308+header:0x308+header+len(cie)] = cie
+    for i, text in enumerate(rows):
+        code = bytes.fromhex(text)
+        off = header + 8 + len(cie) + i*24
+        rva = 0x1000 + 32*i
+        data[0x200+i*32:0x200+i*32+len(code)] = code
+        struct.pack_into("<ii", data, 0x30c+i*8, rva-0x2000, off)
+        rules = b"\x04"+struct.pack("<i", 0xec-off-17) if personality else b"\x00"
+        if code[0] in (0x50, 0x55):
+            rules += b"\x41\x0e\x10"
+        struct.pack_into("<IIii8s", data, 0x300+off, 20, off+4-header, rva-(0x2000+off+8), len(code), rules)
+    return data
+
+
+def check_closed_frames(query):
+    loop = "55 48 89 e5 85 ff 74 02 ff d0 eb f8"
+    forward, back = "50 e8 1a000000", "50 e8 daffffff"
+    cases = [(closed_frames(*bodies), True) for bodies in (
+        (loop,), ("50 b8 c3000000 eb f9",), (forward, back), (forward, loop), ("eb fe",))]
+    cases += [(closed_frames(*bodies), False) for bodies in (
+        (forward, "50 85 ff 74 01 c3 eb f9"),  # one path returns
+        (forward, "50 e8 1a000000", "c3"),    # a returning third routine
+        ("50 85 ff 74 02 90 eb fd",),          # branch inside the final JMP
+        ("50 ff e0 eb fc",), ("50 74 03 90 eb fb",),  # unknown tail or escaped edge
+        ("50 eb fd",), ("50 48 89 c4 eb fb",),        # repeated push or changed RSP
+        ("50 58 ff d0 eb fc",), ("50 0f 0b eb fc",),  # misaligned call or trap
+        ("50 74 00",), ("50 74 02 ff d0 eb f9",))]
+    cases += [(closed_frames(loop, writable=True), False), (closed_frames(loop, personality=True), False)]
+    # Every alternate entry into a constant guard defeats the proof.
+    guard = "50 b8 00000000 48 85 c0 74 05 e8 00ffffff"
+    cases += [(closed_frames(guard+" eb fe"), True),
+              (closed_frames(guard.replace("74 05", "75 05")+" eb fe"), False),
+              (closed_frames(guard.replace("b8 00", "b8 01")+" eb fe"), False)]
+    for target in (6, 9, 11):
+        cases.append((closed_frames(guard+f" eb {256+target-18:02x}"), False))
+    # The trap arm can resume into a separately reached terminal call.
+    # Changing the cold callee or adding a continuation invalidates it.
+    cold = "50 85 ff 75 03 cc 0f0b e9 13000000"
+    arm = "e8 0b000000"
+    cases += [(closed_frames(cold, arm, imports={}), True),
+              (closed_frames(cold, arm+" c3", imports={}), False),
+              (closed_frames(cold, arm, imports=dict(name="ordinary")), False)]
+    throwing = dict(name="__cxa_throw", soname="libstdc++.so.6", version="CXXABI_1.3")
+    end = "50 e8 2a000000"
+    cases += [(closed_frames(end, imports=throwing), True),
+              (closed_frames(end, imports=throwing, personality=True), False),
+              (closed_frames(end, imports=dict(throwing, info=0x22)), False)]
+    for data, expected in cases:
+        assembly, body, batch, calls, fields = query(data, (
+            b"function-asm 1000\nexplain 1000\nfunction-asm 1000,1020\ncalls 1000\nfields 1000\n"))
+        assert "inferred extent" not in assembly["scope"]
+        first = batch["functions"][0]["answer"]
+        for result in (assembly, body, first, calls):
+            assert ("noreturn" in str(result)) == expected, (expected, result)
+        assert ("extent ends at fall-through" in fields["scope"]) != expected, fields
+    # A proven closed callee never removes an in-body continuation.
+    data = closed_frames(loop, trailer="b8 2a000000 c3")
+    raw, = query(data, b"function-asm 1000\n")
+    assert [x["rva"] for x in raw["lines"]] == [0x1000, 0x1001, 0x1006, 0x100b]
+    assert "noreturn" not in str(raw)
 
 
 def check_call_groups(query):
@@ -296,6 +380,7 @@ def check(exe, root):
     assert "extent ends at fall-through" in fields["scope"], fields
     check_wrappers(query)
     check_call_groups(query)
+    check_closed_frames(query)
     check_version_lists(query)
     check_packed_relocations(query)
     check_large_relocations(query)

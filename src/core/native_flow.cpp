@@ -1413,7 +1413,7 @@ NativeAnswer FlowSession::assembly_batch(const std::vector<BatchFunction> &funct
                     ranges[i - first] = {static_cast<cl_uint>(slice.offset), static_cast<cl_uint>(part.size()),
                                          static_cast<cl_uint>(slice.bytes.size()),
                                          unsigned(!r->end) | (windows_user_subsystem(s.image.pe.subsystem) ||
-                                             !s.image.nonreturning_imports().empty() ? 2u : 0u)};
+                                             s.image.is_elf() || !s.image.nonreturning_imports().empty() ? 2u : 0u)};
                 }
             if (compact_page) {
                 NoReturnCalls exits(s.image);

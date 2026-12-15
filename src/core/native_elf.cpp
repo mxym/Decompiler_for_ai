@@ -785,7 +785,7 @@ std::optional<U32> next_elf_frame(const Image &image,U32 rva) {
     return {};
 }
 
-std::optional<std::pair<U32,U32>> indexed_elf_fde(const Image &image,U32 entry) {
+std::optional<PlainElfFrame> plain_elf_frame(const Image &image,U32 entry,U32 end) {
     if (!image.is_elf()) return {};
     const auto index=frame_index(image,nullptr);
     if (!index || !index->count) return {};
@@ -800,8 +800,22 @@ std::optional<std::pair<U32,U32>> indexed_elf_fde(const Image &image,U32 entry) 
     const auto offset=index->offset(lo);
     if (!offset) return {};
     const auto range=frame_range(image,index->records,index->frame,*offset);
-    if (!range || range->first!=entry || (lo+1<index->count && range->second>index->start(lo+1))) return {};
-    return std::pair{index->frame,*offset};
+    if (!range || range->first!=entry || range->second!=end ||
+        (lo+1<index->count && end>index->start(lo+1))) return {};
+    // frame_range verified both physical records. Retain the distinction
+    // between an ordinary call entry and additional initial unwind rules.
+    const auto data=index->records;
+    const auto size=field<U32>(data,*offset);
+    if (size<13 || size>4096) return {};
+    const auto fde=data.subspan(*offset,4+size);
+    const auto base=U64(*offset)+4-field<U32>(fde,4);
+    const auto length=field<U32>(data,base);
+    if (length<18 || length>32 || fde[16]) return {};
+    const auto cie=data.subspan(base+8,length-4);
+    constexpr std::uint8_t initial[]{1,'z','R',0,1,0x78,16,1,0x1b,0x0c,7,8,0x90,1};
+    if (!std::equal(std::begin(initial),std::end(initial),cie.begin())) return {};
+    const bool standard=std::all_of(cie.begin()+sizeof(initial),cie.end(),[](auto b){return b==0;});
+    return PlainElfFrame{fde.subspan(17),standard};
 }
 
 void elf_exit_slots(const Image &image,NoReturnImports &out) {
