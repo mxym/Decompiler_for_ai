@@ -94,7 +94,7 @@ struct Layout {
     }
     bool fallthrough(const Row &head,U32 join) const {
         auto it=code.ops.find(head.rva);
-        for (unsigned j=0;j<2u*head.op->comparisons && it!=code.ops.end() && &it->second!=head.op;++j) ++it;
+        for (unsigned j=0;j<head.branch_lookahead() && it!=code.ops.end() && &it->second!=head.op;++j) ++it;
         if (it==code.ops.end() || &it->second!=head.op) return false;
         std::uint64_t ip=std::uint64_t(it->first)+it->second.ins.length;
         const auto start=std::next(it);

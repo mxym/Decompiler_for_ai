@@ -307,6 +307,11 @@ struct BodyRow {
         return kind==BodyRowKind::Condition || kind==BodyRowKind::LoadedCondition || kind==BodyRowKind::FlagCondition ||
                (kind==BodyRowKind::ShortAssembly && op->ins.meta.category==ZYDIS_CATEGORY_COND_BR);
     }
+    // A condition starts at its first piece of evidence. The transfer
+    // can be preceded by the comparison pairs and a two-load prefix.
+    unsigned branch_lookahead() const {
+        return 2u*op->comparisons+(kind==BodyRowKind::LoadedCondition && count>1 ? count-1u : 0u);
+    }
     bool compact_exit() const { return bare_exit || result_bits; }
     bool has_action() const {
         return (kind==BodyRowKind::Condition || kind==BodyRowKind::LoadedCondition ||

@@ -905,7 +905,7 @@ void share_results(const Image &image,const FunctionCode &code,FunctionBody &bod
         } else if (row.region!=RegionForm::None || row.op->inline_guard) continue;
         if (value && row.kind==Kind::ShortAssembly) continue;
         auto it=code.ops.find(row.rva);
-        unsigned left=2u*row.op->comparisons+1;
+        unsigned left=row.branch_lookahead()+1;
         while (it!=code.ops.end() && left && !anchored(image,code,it->first)) {
             if (&it->second==row.op) {
                 auto &exit=found->second;

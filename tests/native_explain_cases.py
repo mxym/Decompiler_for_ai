@@ -673,6 +673,7 @@ def check_explain_cases(exe, directory, program):
         "cmp_address": "4c 8d 41 04 4c 39 c2 72 03 89 51 04",
         "cmp_loaded_live": "44 0f b7 41 0a 44 39 c2 7f 03 89 51 04 44 89 01",
         "cmp_loaded_partial": "44 0f b7 41 0a 66 44 39 c2 7f 03 89 51 04",
+        "cmp_loaded_partial_live": "44 0f b7 41 0a 66 44 39 c2 7f 03 89 51 04 44 89 01",
         "cmp_loaded_memory": "44 0f b7 41 0a 44 39 02 7f 03 89 51 04",
         "cmp_loaded_duplicate": "44 0f b7 41 0a 45 39 c0 75 03 89 51 04",
         "cmp_loaded_alt": "75 05 44 0f b7 41 0a 44 39 c2 7f 03 89 51 04",
@@ -835,7 +836,11 @@ def check_explain_cases(exe, directory, program):
     assert ("if (edx && u32(rcx-7) <= 1) {\n [rdx]=ecx\n} else {\n [rcx]=edx\n}"
             in auto["cmp_loaded_nested"]), auto["cmp_loaded_nested"]
     assert "i32(u16([rcx+10])) && mem32[rcx+8]" in auto["cmp_loaded_chain"], auto["cmp_loaded_chain"]
-    for suffix in ("live", "partial", "memory", "duplicate", "alt"):
+    # DX consumes the entire original word after MOVZX. Only the live
+    # variant still needs the upper half of R8D after this comparison.
+    case = auto["cmp_loaded_partial"]
+    assert "i16(dx) <= i16(mem16[rcx+10])" in case and case.count("[rcx+10]") == 1, case
+    for suffix in ("live", "partial_live", "memory", "duplicate", "alt"):
         case = auto["cmp_loaded_"+suffix]
         assert "r8d=u16([rcx+10])" in case and case.count("[rcx+10]") == 1, case
     assert "edx<<=4" in auto["scale_shl"] and "edx>>=4" in auto["scale_shr"]

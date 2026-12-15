@@ -938,12 +938,12 @@ std::size_t estimate(std::string_view text);
 
 // Only terms that reached can_lift can enter an arithmetic expression.
 // An earlier LEA uses its own PC and narrows before the comparison or update.
-std::string move_input(const Image &image,std::uint32_t ip,const FunctionOp &op,bool compact,bool infer=false) {
+std::string move_input(const Image &image,std::uint32_t ip,const FunctionOp &op,bool compact,bool infer=false,std::string_view base={}) {
     const auto m=op.ins.mnemonic;
     const auto &src=op.ops[1];
     if (m==ZYDIS_MNEMONIC_LEA)
         return "u"+std::to_string(op.ops[0].size)+"("+location(image,ip,op,src,false)+")";
-    auto input=value(image,ip,op,src,compact && (infer || extending_move(m)) ? src.size : 0);
+    auto input=value(image,ip,op,src,compact && (infer || extending_move(m)) ? src.size : 0,base);
     if (!extending_move(m)) return input;
     return std::string(m==ZYDIS_MNEMONIC_MOVZX ? "u" : "i")+std::to_string(src.size)+"("+input+")";
 }
@@ -1260,6 +1260,8 @@ std::string float_condition(const Image &image, std::uint32_t ip, const Function
 struct ConditionInput {
     ZydisRegister reg=ZYDIS_REGISTER_NONE;
     std::string text;
+    ByteStorage byte=ByteStorage::None;
+    bool base=false;
 };
 
 // BT selects a bit modulo the register width. Its memory form can
@@ -1322,14 +1324,21 @@ std::string predicate(const Image &image, decltype(FunctionCode::ops)::const_ite
     const bool imply_width=compact && (!result_width || result_width==lhs.size);
     auto operand=[&](const auto &v,const auto &other) {
         if (loaded && v.type==ZYDIS_OPERAND_TYPE_REGISTER && v.reg.value==loaded->reg) return loaded->text;
-        return value(image,ip,op,v,imply_width && other.type==ZYDIS_OPERAND_TYPE_REGISTER ? other.size : 0);
+        const auto width=imply_width && other.type==ZYDIS_OPERAND_TYPE_REGISTER ? other.size : 0;
+        if (loaded && loaded->base && v.type==ZYDIS_OPERAND_TYPE_MEMORY)
+            return value(image,ip,op,v,width,loaded->text);
+        return value(image,ip,op,v,width);
     };
     auto left=operand(lhs,rhs),right=operand(rhs,lhs);
-    if (op.names && op.ins.mnemonic==ZYDIS_MNEMONIC_CMP && lhs.type==ZYDIS_OPERAND_TYPE_MEMORY &&
-        lhs.size==8 && rhs.type==ZYDIS_OPERAND_TYPE_IMMEDIATE &&
-        (branch==ZYDIS_MNEMONIC_JZ || branch==ZYDIS_MNEMONIC_JNZ) &&
-        raw_byte_equality(op.names->byte,rhs.imm.value.u&UINT8_MAX))
-        return "bits8("+left+")"+(branch==ZYDIS_MNEMONIC_JZ ? " == 0x" : " != 0x")+hex_rva(rhs.imm.value.u&UINT8_MAX);
+    if (op.ins.mnemonic==ZYDIS_MNEMONIC_CMP && lhs.size==8 && rhs.type==ZYDIS_OPERAND_TYPE_IMMEDIATE &&
+        (branch==ZYDIS_MNEMONIC_JZ || branch==ZYDIS_MNEMONIC_JNZ)) {
+        const auto byte=lhs.type==ZYDIS_OPERAND_TYPE_MEMORY && op.names ? op.names->byte :
+                        loaded && lhs.type==ZYDIS_OPERAND_TYPE_REGISTER && lhs.reg.value==loaded->reg ?
+                        loaded->byte : ByteStorage::None;
+        const auto n=rhs.imm.value.u&UINT8_MAX;
+        if (raw_byte_equality(byte,n))
+            return "bits8("+left+")"+(branch==ZYDIS_MNEMONIC_JZ ? " == 0x" : " != 0x")+hex_rva(n);
+    }
     if (op.ins.mnemonic==ZYDIS_MNEMONIC_BT) {
         const auto mask=lhs.size-1u;
         const auto bit=rhs.type==ZYDIS_OPERAND_TYPE_IMMEDIATE ?
@@ -3193,27 +3202,75 @@ unsigned anchor_cost(std::uint32_t ip) {
 // The first comparison in a short-circuit chain always runs. Its temporary
 // can be replaced by a single load or LEA only if every continuation
 // loses that value before reading it. Keep the original instruction PC.
+// Select the physical input of CMP/TEST/BT. A low slice of an extension
+// is the original memory value only at the source width. Reject other
+// slices, especially AH, and never drop a second use of the destination.
+ZydisRegister compared_input(const FunctionOp &load,const FunctionOp &test) {
+    const auto reg=load.ops[0].reg.value;
+    auto used=ZYDIS_REGISTER_NONE;
+    for (unsigned i=0;i<2;++i) {
+        const auto &v=test.ops[i];
+        if (v.type==ZYDIS_OPERAND_TYPE_IMMEDIATE) continue;
+        if (v.type!=ZYDIS_OPERAND_TYPE_REGISTER) return ZYDIS_REGISTER_NONE;
+        if (full_register(v.reg.value)!=full_register(reg)) continue;
+        if (used!=ZYDIS_REGISTER_NONE && (test.ins.mnemonic!=ZYDIS_MNEMONIC_TEST || used!=v.reg.value))
+            return ZYDIS_REGISTER_NONE;
+        used=v.reg.value;
+        if (used!=reg && (!extending_move(load.ins.mnemonic) || v.size!=load.ops[1].size ||
+            (used>=ZYDIS_REGISTER_AH && used<=ZYDIS_REGISTER_BH))) return ZYDIS_REGISTER_NONE;
+    }
+    return used;
+}
+
+// One indirection in the comparison, distinct from the data register
+// case. Keep both memory reads in order and the original width of each.
+bool compared_pointer(const FunctionOp &load,const FunctionOp &test) {
+    if (load.ins.mnemonic!=ZYDIS_MNEMONIC_MOV || load.ops[0].size!=64 ||
+        test.ins.address_width!=64 || test.ins.mnemonic==ZYDIS_MNEMONIC_BT || test.names ||
+        (test.ins.attributes&special_prefix)) return false;
+    const auto reg=load.ops[0].reg.value;
+    const unsigned index=test.ops[0].type==ZYDIS_OPERAND_TYPE_MEMORY ? 0u : 1u;
+    const auto &mem=test.ops[index],&other=test.ops[1-index];
+    return mem.type==ZYDIS_OPERAND_TYPE_MEMORY && mem.mem.type==ZYDIS_MEMOP_TYPE_MEM &&
+           mem.mem.base==reg && full_register(mem.mem.index)!=reg &&
+           (other.type==ZYDIS_OPERAND_TYPE_IMMEDIATE ||
+            (other.type==ZYDIS_OPERAND_TYPE_REGISTER && full_register(other.reg.value)!=reg));
+}
+
+// Fold the pointer preceding an extension under the same restrictions
+// as an ordinary double load. The second write must kill the base.
+bool predicate_base(const BodyRow &base,const BodyRow &last) {
+    if (base.kind!=BodyRowKind::Statement || last.kind!=BodyRowKind::Statement ||
+        base.indented!=last.indented || base.rva+base.op->ins.length!=last.rva) return false;
+    const auto &first=*base.op,&read=*last.op;
+    if (read.incoming || read.names || !extending_move(read.ins.mnemonic) ||
+        first.ins.mnemonic!=ZYDIS_MNEMONIC_MOV || first.ops[0].type!=ZYDIS_OPERAND_TYPE_REGISTER ||
+        first.ops[0].size!=64 || first.ops[1].type!=ZYDIS_OPERAND_TYPE_MEMORY ||
+        read.ops[0].size<32 || read.ins.address_width!=64) return false;
+    const auto base_reg=first.ops[0].reg.value;
+    return full_register(read.ops[0].reg.value)==base_reg &&
+           read.ops[1].mem.base==base_reg && full_register(read.ops[1].mem.index)!=base_reg;
+}
+
 bool loaded_condition(const Image &image,const FunctionCode &code,const BodyRow &previous,
                       OpIterator cmp,unsigned &budget) {
-    if (!budget || previous.kind!=BodyRowKind::Statement || cmp->second.incoming ||
-        previous.rva+previous.op->ins.length!=cmp->first) return false;
+    const bool nested=previous.kind==BodyRowKind::PointerLoad;
+    if (!budget || (previous.kind!=BodyRowKind::Statement && !nested) || cmp->second.incoming ||
+        cmp==code.ops.begin() || (nested && image.project)) return false;
+    const auto last=std::prev(cmp);
+    if (&last->second!=previous.op || last->first+last->second.ins.length!=cmp->first) return false;
     const auto &load=*previous.op;
     const auto m=load.ins.mnemonic;
     const bool address=m==ZYDIS_MNEMONIC_LEA;
     if ((!address && m!=ZYDIS_MNEMONIC_MOV && !extending_move(m)) ||
-        load.ops[0].type!=ZYDIS_OPERAND_TYPE_REGISTER || load.ops[0].size<32 ||
+        load.ops[0].type!=ZYDIS_OPERAND_TYPE_REGISTER || (address && load.ops[0].size<32) ||
         load.ops[1].type!=ZYDIS_OPERAND_TYPE_MEMORY || (load.ins.attributes&special_prefix) ||
         (address ? load.ins.address_width!=64 : load.ops[1].mem.type!=ZYDIS_MEMOP_TYPE_MEM)) return false;
     const auto &test=cmp->second;
     const auto reg=load.ops[0].reg.value;
-    const auto &lhs=test.ops[0],&rhs=test.ops[1];
-    if ((test.ins.mnemonic!=ZYDIS_MNEMONIC_TEST && test.ins.mnemonic!=ZYDIS_MNEMONIC_CMP) ||
-        lhs.type!=ZYDIS_OPERAND_TYPE_REGISTER ||
-        (rhs.type!=ZYDIS_OPERAND_TYPE_REGISTER && rhs.type!=ZYDIS_OPERAND_TYPE_IMMEDIATE)) return false;
-    // Match the exact register width, preserving operand order. TEST r,r
-    // becomes one zero test. CMP r,r would duplicate a read.
-    const bool left=lhs.reg.value==reg,right=rhs.type==ZYDIS_OPERAND_TYPE_REGISTER && rhs.reg.value==reg;
-    if ((!left && !right) || (left && right && test.ins.mnemonic!=ZYDIS_MNEMONIC_TEST)) return false;
+    if ((test.ins.mnemonic!=ZYDIS_MNEMONIC_TEST && test.ins.mnemonic!=ZYDIS_MNEMONIC_CMP &&
+         test.ins.mnemonic!=ZYDIS_MNEMONIC_BT) || test.ins.operand_count_visible!=2 ||
+        (compared_input(load,test)==ZYDIS_REGISTER_NONE && (nested || !compared_pointer(load,test)))) return false;
     const auto branch=std::next(cmp);
     if (branch==code.ops.end() || branch->second.incoming ||
         (image.project && (!image.project->comment(cmp->first).empty() || !image.project->label(cmp->first).empty())))
@@ -3328,7 +3385,13 @@ FunctionBody plan_body(const Image &image,FunctionCode &code,std::uint32_t entry
                                op.comparisons ? std::prev(it, 2 * op.comparisons - 1) : it;
             if (op.comparisons && op.pair==FunctionOp::Single && !body.rows.empty() &&
                 loaded_condition(image,code,body.rows.back(),first,loaded_budget)) {
-                auto &row=body.rows.back();
+                auto &rows=body.rows;
+                if (rows.size()>=2 && !image.project && predicate_base(rows[rows.size()-2],rows.back())) {
+                    rows.pop_back();
+                    rows.back().kind=BodyRowKind::PointerLoad;
+                }
+                auto &row=rows.back();
+                row.count=row.kind==BodyRowKind::PointerLoad ? 2 : 1;
                 row.kind=BodyRowKind::LoadedCondition;
                 if (op.loop_latch) row.indented=in_guard;
                 row.op=&op;
@@ -3454,9 +3517,23 @@ std::string render_condition(const Image &image, const FunctionCode &code, const
     const auto &op = *row.op;
     auto it = code.ops.find(row.rva);
     if (row.kind==BodyRowKind::LoadedCondition) {
+        std::string base;
+        if (row.count==2) {
+            const auto &pointer=(it++)->second;
+            base=value(image,row.rva,pointer,pointer.ops[1],compact ? 64 : 0);
+        }
+        const auto ip=it->first;
         const auto &load=(it++)->second;
-        input.reg=load.ops[0].reg.value;
-        input.text=move_input(image,row.rva,load,compact);
+        input.reg=compared_input(load,it->second);
+        if (input.reg==ZYDIS_REGISTER_NONE) {
+            input.reg=load.ops[0].reg.value;
+            input.base=true;
+            input.text=value(image,row.rva,load,load.ops[1],compact ? 64 : 0);
+        } else {
+            input.text=input.reg==load.ops[0].reg.value ? move_input(image,ip,load,compact,false,base) :
+                       value(image,ip,load,load.ops[1],0,base);
+            if (load.names) input.byte=load.names->byte;
+        }
     }
     const bool latch=(op.loop_latch && row.region==RegionForm::None) ||
                      row.region==RegionForm::Latch || row.region==RegionForm::LatchUnless;
@@ -3955,7 +4032,7 @@ std::string projected_call(const Image &image,const FunctionCode &code,const Bod
          call.kind!=Kind::CallSetup && call.kind!=Kind::ForwardCall) ||
         !op.direct || op.linked() || op.no_return || op.ins.length!=5 || !op.ins.raw.imm[0].is_relative ||
         op.ins.meta.branch_type!=ZYDIS_BRANCH_TYPE_NEAR || call.region!=RegionForm::None ||
-        (call.preview_input && !code.automatic_types) ||
+        (call.preview_input && (!code.automatic_types || !code.operand_names.empty())) ||
         (call.compact_label && expression) || call.count>3 || (!expression && call.indented!=use.indented) ||
         use.compact_label ||
         use.compact_count!=1 || (use.kind!=Kind::Statement && use.kind!=Kind::Condition)) return {};
@@ -5199,17 +5276,7 @@ std::string branch_expression(const Image &image,const FunctionCode &code,const 
     // Keep the load before any other memory access, and reject aliases
     // that would observe either the old or the new value depending on
     // operand evaluation order.
-    auto reg=ZYDIS_REGISTER_NONE;
-    for (unsigned i=0;i<2;++i) {
-        const auto &v=read.ops[i];
-        if (v.type==ZYDIS_OPERAND_TYPE_IMMEDIATE) continue;
-        if (v.type!=ZYDIS_OPERAND_TYPE_REGISTER) return {};
-        if (full_register(v.reg.value)!=full_register(dst)) continue;
-        if (reg!=ZYDIS_REGISTER_NONE && (comparison!=ZYDIS_MNEMONIC_TEST || reg!=v.reg.value)) return {};
-        reg=v.reg.value;
-        if (reg!=dst && (!extending_move(m) || v.size!=op.ops[1].size ||
-            (reg>=ZYDIS_REGISTER_AH && reg<=ZYDIS_REGISTER_BH))) return {};
-    }
+    const auto reg=compared_input(op,read);
     if (reg==ZYDIS_REGISTER_NONE) return {};
     auto assign="("+statement(image,input->rva,op,true)+")";
     if (reg!=dst && m!=ZYDIS_MNEMONIC_MOVZX) {

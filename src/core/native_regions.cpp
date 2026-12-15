@@ -229,7 +229,7 @@ void guarded_loops(const Image &image,const FunctionCode &code,FunctionBody &bod
         // Locate the actual transfer. A condition can start with a folded
         // load and include several comparisons sharing this destination.
         auto last=code.ops.find(latch.rva);
-        for (unsigned n=0;n<=2u*latch.op->comparisons && last!=code.ops.end() &&
+        for (unsigned n=0;n<=latch.branch_lookahead() && last!=code.ops.end() &&
              &last->second!=latch.op;++n) ++last;
         if (last==code.ops.end() || &last->second!=latch.op ||
             code.ops.at(latch.rva).incoming || code.transfers.contains(last->first)) continue;
@@ -330,7 +330,7 @@ void structure_regions(const Image &image,const FunctionCode &code,FunctionBody 
                           op.destination->incoming==op.branch_edges();
         if (last-first>row_limit || (first+2>=last && !nested)) continue;
         auto branch=code.ops.find(row.rva);
-        for (unsigned j=0;j<2u*op.comparisons && branch!=end && &branch->second!=&op;++j) ++branch;
+        for (unsigned j=0;j<row.branch_lookahead() && branch!=end && &branch->second!=&op;++j) ++branch;
         if (branch==end || &branch->second!=&op) continue;
         candidates.push_back({first,last,branch,label<i});
     }
@@ -505,7 +505,7 @@ void compact_loops(const Image &image,const FunctionCode &code,FunctionBody &bod
         if (!branch(head) || head.indented!=depth || head.op->direct!=start.rva ||
             first->second.incoming!=head.op->branch_edges()) continue;
         auto last=code.ops.find(head.rva);
-        for (unsigned n=0;n<head.op->comparisons*2u && last!=code.ops.end() &&
+        for (unsigned n=0;n<head.branch_lookahead() && last!=code.ops.end() &&
              &last->second!=head.op;++n) ++last;
         if (last==code.ops.end() || &last->second!=head.op || code.transfers.contains(last->first)) continue;
         const auto after=std::uint64_t(last->first)+last->second.ins.length;
