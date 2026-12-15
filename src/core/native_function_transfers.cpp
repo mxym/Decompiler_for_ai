@@ -356,7 +356,11 @@ std::vector<CallbackBinding> callback_bindings(const Image &image,FlowSession &f
 bool function_transfer_notes(const Image &image,FunctionRegions &regions,std::span<const FlowInstruction> ops,
                              const std::map<std::uint32_t,SwitchTable> &switches,JumpEdges &jumps,
                              TransferNotes &notes,std::vector<std::uint32_t> &destinations,ByteTables *bytes,
-                             ConditionalTables *conditional,std::vector<std::uint32_t> *call_entries) {
+                             ConditionalTables *conditional,std::vector<std::uint32_t> *call_entries,TransferView view) {
+    // A one-hop field query consumes control-flow edges, including
+    // indirect calls into the same function. Dispatch previews are
+    // presentation only and can require a separate scan of the image.
+    const bool render=view==TransferView::Full;
     auto candidate=[&](const FlowInstruction &op) {
         return (op.flow==Flow::IndirectJump && !switches.contains(op.ip)) ||
                (op.flow==Flow::Call && op.target==UINT32_MAX);
@@ -367,6 +371,7 @@ bool function_transfer_notes(const Image &image,FunctionRegions &regions,std::sp
     auto paths=index.paths(image,ops);
     xref::TransferDecode decoded;
     paths.decoded=&decoded;
+    paths.edges_only=!render;
     // Amortize a single register-write pass across many transfers.
     if (ops.size()>192 && std::count_if(ops.begin(),ops.end(),candidate)>=8) {
         index.cache_edges(ops);
@@ -401,11 +406,12 @@ bool function_transfer_notes(const Image &image,FunctionRegions &regions,std::sp
                     if (*slot && *slot==guards.dispatch && *slot!=guards.check) {
                         // The dispatch slot is loader-owned. Only the value
                         // presented by this caller identifies the callee.
-                        notes[op.ip]=" ; CFG dispatch via rax";
+                        if (render) notes[op.ip]=" ; CFG dispatch via rax";
                         source.reg=0;
                     }
-                    else if (*slot && *slot==guards.check && *slot!=guards.dispatch)
-                        notes[op.ip]=" ; CFG check";
+                    else if (*slot && *slot==guards.check && *slot!=guards.dispatch) {
+                        if (render) notes[op.ip]=" ; CFG check";
+                    }
                     // A named IAT tail transfer leaves this function. There
                     // is no local destination to recover from the file bytes.
                     else if (jump && ordinary_import_transfer(image,op.ip,ins,v)) continue;
@@ -437,7 +443,7 @@ bool function_transfer_notes(const Image &image,FunctionRegions &regions,std::sp
             };
             constexpr auto spill_condition=" if saved stack slot unchanged";
             if (info.spill && !origin.empty()) origin+=spill_condition;
-            if (!jump && (!origin.empty() || field_candidate)) {
+            if (render && !jump && (!origin.empty() || field_candidate)) {
                 // For an ordinary call, suppress the raw register expression.
                 // Keep only conditional destinations backed by a known type
                 // or construction. These are not new control-flow edges.
@@ -467,7 +473,7 @@ bool function_transfer_notes(const Image &image,FunctionRegions &regions,std::sp
                 }
                 origin.clear();
             }
-            if (jump) {
+            if (render && jump) {
                 if (info.abi_indices)
                     for (const auto &choice:result.selected)
                         if (choice.first<64) info.abi_indices&=~(UINT64_C(1)<<choice.first);
@@ -498,7 +504,7 @@ bool function_transfer_notes(const Image &image,FunctionRegions &regions,std::sp
                             result.values.push_back(target);
             }
             if (result.values.empty() && result.imports.empty()) {
-                if (!origin.empty() && (origin!="entry.rax" || !notes.contains(op.ip))) notes[op.ip]+=" ; via "+origin;
+                if (render && !origin.empty() && (origin!="entry.rax" || !notes.contains(op.ip))) notes[op.ip]+=" ; via "+origin;
                 if (jump) all_exits=false;
                 continue;
             }
@@ -521,6 +527,7 @@ bool function_transfer_notes(const Image &image,FunctionRegions &regions,std::sp
                     }
                 }
             }
+            if (!render) continue;
             auto &text=notes[op.ip];
             if (result.byte_table && result.complete) {
                 if (bytes && jump) (*bytes)[op.ip]=*result.byte_table;

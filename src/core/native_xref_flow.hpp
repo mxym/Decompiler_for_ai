@@ -91,6 +91,7 @@ struct TransferPaths {
     // registers and ask for an argument's stack base. Never set for xrefs.
     bool capture_record=false;
     TransferDecode *decoded=nullptr;
+    bool edges_only=false;
     // A literal on even one incoming path is reason to defer to the
     // ordinary transfer resolver, before inferring a table from storage.
     static bool literal_index(const Image &image,std::span<const std::uint32_t> sequence,ZydisRegister index);

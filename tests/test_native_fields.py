@@ -340,6 +340,20 @@ def check_bound_helpers(exe, root):
                 assert text == ["arg2+0x14 read32" if order[i] == "copy" else "arg1+0x4 read32"], row
                 assert "partial" not in row["scope"] and f"at +0x{entries[i]+4*(order[i]=='copy'):x}" in row["scope"], row
 
+    # Collect indirect successors even when skipping a helper's
+    # dispatch preview. A later detailed query still needs the target.
+    helpers = [b"\xc3", bytes.fromhex("48 8d 05 03 00 00 00 ff e0 cc 8b 41 0c c3")]
+    _, (_, target, entry) = program(helpers + [b"\xc3"])
+    jump = b"\xe9" + struct.pack("<i", target-entry-5)
+    write(helpers + [jump], [1])
+    commands = f"fields {entry:x}\nfunction-asm {target:x}\nfields {target:x}\nfields {entry:x}\n"
+    raw = subprocess.check_output([exe, path, "--session", "--gpu=off"], env=env,
+                                  input=commands.encode(), timeout=30)
+    via, listing, direct, repeated = map(json.loads, raw.splitlines())
+    assert via == repeated and via["lines"] == direct["lines"], via
+    assert [v["text"] for v in via["lines"]] == ["arg1+0xc read32"], via
+    assert f"-> +0x{target+10:x}" in listing["lines"][1]["text"], listing
+
     # A known stop can follow a diamond. An unknown local successor
     # permits observations only on the guaranteed straight-line prefix.
     for raw, expected, reason in [

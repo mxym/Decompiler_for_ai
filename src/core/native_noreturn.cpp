@@ -441,8 +441,7 @@ NoReturnCalls::ElfEnd NoReturnCalls::elf_chain(std::uint32_t entry) const {
 }
 
 NoReturnCalls::ElfEnd NoReturnCalls::elf_end(std::uint32_t entry) const {
-    const auto key=(entry^(entry>>12))*2654435761u;
-    auto &cache=slots->elf_ends[key>>24];
+    auto &cache=slots->proof(entry);
     const auto value=cache.load(std::memory_order_relaxed);
     if (value && (value>>8)==entry) return static_cast<ElfEnd>(value&255);
     const auto result=elf_chain(entry);
@@ -799,10 +798,15 @@ bool NoReturnCalls::stops(std::uint32_t ip, std::optional<std::uint32_t> direct)
         }
         if (page) return cached((*page)[(*direct & 4095) >> 2], (*direct & 3) * 2, *direct);
     }
-    const auto key=(*direct ^ (*direct >> 12))*2654435761u;
-    auto &saved=recent[key>>24];
-    if (saved.target!=*direct) saved={*direct,prove(*direct)};
-    return saved.stops;
+    // Whole-image workers may have exhausted their sparse page limit.
+    // Do not share results obtained under a different branch filter.
+    if (!pages.empty()) return prove(*direct);
+    auto &cache=slots->proof(*direct);
+    const auto value=cache.load(std::memory_order_relaxed);
+    if (value && (value>>8)==*direct) return (value&255)==2;
+    const bool result=prove(*direct);
+    cache.store((std::uint64_t(*direct)<<8)|(1u+unsigned(result)),std::memory_order_relaxed);
+    return result;
 }
 
 namespace {

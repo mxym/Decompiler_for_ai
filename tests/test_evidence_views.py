@@ -367,6 +367,26 @@ def check(exe, root):
     assert bytes(chunks) == raw.read_bytes()[1:]
     assert run("--bytes=off:30",source=raw).returncode
 
+    # These two targets collide in the image-local return-proof cache.
+    # Use a fresh caller for each request to force another target lookup.
+    targets = [0x1000, 0x3ac0] * 3
+    bodies = [bytes.fromhex("b9 05 00 00 00 cd 29"), b"\xcc"*0x2ab0, b"\xc3"]
+    for j, target in enumerate(targets):
+        displacement = target - (0x3ad0 + 16*j) - 5
+        bodies.append(b"\xe8" + struct.pack("<i", displacement) + bytes.fromhex("b8 02 00 00 00 c3"))
+    collision, addresses = program(bodies)
+    assert addresses[2] == 0x3ac0
+    path.write_bytes(collision)
+    commands = [f"function-asm {ip:x}\n" for ip in addresses[3:]]
+    for order in (range(6), reversed(range(6))):
+        indices = list(order)
+        replies = session("".join(commands[j] for j in indices), "--gpu=off")
+        assert len(replies) == len(indices)
+        for j, reply in zip(indices, replies):
+            stops = targets[j] == 0x1000
+            assert len(reply["lines"]) == (1 if stops else 3), reply
+            assert ("noreturn" in reply["lines"][0]["text"]) == stops, reply
+
     # Windows fast-fail has no normal successor. A separate branch reaches
     # the live CALL. Both call instructions remain visible in a linear view.
     fail=bytearray.fromhex("85 c9 74 0d b9 05 00 00 00 cd 29 e8 00 00 00 00 c3 e8 00 00 00 00 c3")

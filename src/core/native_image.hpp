@@ -22,9 +22,15 @@ struct NoReturnImports {
     std::vector<std::uint32_t> exits, unwinds;
     // An optional setup operation in a C++ cleanup, never a stop itself.
     std::optional<std::uint32_t> begin_catch;
-    // Shared by independent query and batch decoders. Each atomic holds
-    // the complete ELF target and its proof, so collisions only evict.
-    mutable std::array<std::atomic<std::uint64_t>,256> elf_ends{};
+    // One image, one ABI. Cache a target and its proof in the same
+    // atomic word. Concurrent collisions can evict, never mix results.
+    static constexpr unsigned proof_bits=13;
+    using Proofs=std::array<std::atomic<std::uint64_t>,1u<<proof_bits>;
+    std::unique_ptr<Proofs> proofs;
+    std::atomic<std::uint64_t> &proof(std::uint32_t target) const {
+        const auto hash=(target^(target>>12))*2654435761u;
+        return (*proofs)[hash>>(32-proof_bits)];
+    }
     bool empty() const { return exits.empty() && unwinds.empty(); }
 };
 

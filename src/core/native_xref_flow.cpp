@@ -2210,8 +2210,19 @@ TransferTargets TransferPaths::resolve(const Image &image,FilePointers &slots,st
     };
     unsigned suffix=budget,global_queries=0,object_queries=0,guards=32;
     bool unique=true;
+    unsigned next_proof=0;
     for (unsigned cursor=0;cursor<size;++cursor) {
         const auto &[at,wanted,required,current,link]=queue[cursor];
+        // The ABI qualifier persists through every load and copy.
+        // Such a path can explain an origin, never prove an address
+        // or import. Drain all other paths in their original order,
+        // without giving them extra fuel by pruning earlier states.
+        // The independent comparison proof below still runs.
+        if (edges_only && current.abi && !out.complete && cursor>=next_proof) {
+            next_proof=cursor+1;
+            while (next_proof<size && queue[next_proof].path.abi) ++next_proof;
+            if (next_proof==size) break;
+        }
         if (wanted.reg<0) {
             const auto slot=static_cast<std::uint32_t>(wanted.offset);
             std::vector<StoreDefinition> definitions;

@@ -75,10 +75,12 @@ std::vector<CallbackBinding> callback_bindings(const Image &image,FlowSession &f
                                                std::uint32_t site,const CallerLookup &lookup);
 TransferNotes callback_notes(const Image &image,std::uint32_t entry,const FlowListing &code,
                              std::span<const std::uint32_t> sites,CallCases *cases=nullptr);
+enum class TransferView { Full, Edges };
 bool function_transfer_notes(const Image &image,FunctionRegions &regions,std::span<const FlowInstruction> ops,
                              const std::map<std::uint32_t,SwitchTable> &switches,JumpEdges &jumps,
                              TransferNotes &notes,std::vector<std::uint32_t> &destinations,ByteTables *bytes=nullptr,
-                             ConditionalTables *conditional=nullptr,std::vector<std::uint32_t> *call_entries=nullptr);
+                             ConditionalTables *conditional=nullptr,std::vector<std::uint32_t> *call_entries=nullptr,
+                             TransferView view=TransferView::Full);
 inline bool register_name(std::string_view name) {
     if (name.size()>5) return false;
     for (int i=ZYDIS_REGISTER_AL;i<=ZYDIS_REGISTER_R15;++i)

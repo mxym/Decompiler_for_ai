@@ -46,7 +46,8 @@ void local_call_entries(FunctionCode &code,std::span<const std::uint32_t> entrie
 // introduce local predecessors. A budget stop can be retried.
 enum class WalkEnd { Complete, Stopped, Incomplete, Budget };
 WalkEnd discover(const Image &image, std::uint32_t start, std::optional<std::uint32_t> end, bool operands,
-              FunctionCode &code, bool recover_switches = true, unsigned budget=4096,unsigned split_budget=0) {
+              FunctionCode &code, bool recover_switches = true, unsigned budget=4096,unsigned split_budget=0,
+              TransferView view=TransferView::Full) {
     code.bound = end;
     code.inferred = !end.has_value();
     const auto region = image.at(start, true);
@@ -183,7 +184,7 @@ WalkEnd discover(const Image &image, std::uint32_t start, std::optional<std::uin
         flow.reserve(code.ops.size());
         for (const auto &[ip,op]:code.ops) flow.push_back(op.as_flow(ip,image.pe.subsystem));
         const bool complete=function_transfer_notes(image,regions,flow,code.switches,code.jumps,code.transfers,pending,
-                                                    nullptr,nullptr,&call_entries);
+                                                    nullptr,nullptr,&call_entries,view);
         if (!pending.empty()) code.has_targets=true;
         else if (!complete) issue("unresolved indirect jump");
     }
@@ -5138,9 +5139,10 @@ void forwarded_fields(const Image &image,const Project &types,FunctionCode &pare
         // single bounded callee which gets a normal function walk.
         const bool single=end && image.is_elf() && calls.size()==1;
         WalkEnd status;
-        if (single) status=discover(image,call.target,end,true,code);
+        if (single) status=discover(image,call.target,end,true,code,true,4096,0,TransferView::Edges);
         else {
-            status=discover(image,call.target,end,true,code,bounded_pe,allowance,image.is_elf() ? budget-allowance : 0);
+            status=discover(image,call.target,end,true,code,bounded_pe,allowance,image.is_elf() ? budget-allowance : 0,
+                            TransferView::Edges);
             const auto used=static_cast<unsigned>(code.ops.size());
             budget-=used;
             if (!bounded_pe) ordinary_budget-=used;

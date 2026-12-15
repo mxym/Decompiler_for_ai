@@ -8,14 +8,12 @@ namespace dfa::native {
 // An empty result means the import has no known throw-only contract.
 std::string_view libstdcpp_throw_abi(std::string_view name);
 
-// Batch workers share only the immutable PE import slots. Whole-image walks
-// keep two result bits per aligned call target in touched 64 KiB pages.
+// Ordinary function walks share target proofs within an image. Whole-image
+// PE walks keep their own page filters and two result bits per target.
 class NoReturnCalls {
     const Image &image;
     const NoReturnImports *slots=nullptr;
     std::pair<std::uint32_t,std::uint32_t> elf_caller{};
-    struct Entry { std::uint32_t target=UINT32_MAX; bool stops=false; };
-    std::array<Entry,256> recent;
     struct Page {
         std::array<std::uint8_t,1024> results{};
         std::bitset<4096> possible_branching;

@@ -674,9 +674,10 @@ std::optional<std::uint32_t> Image::import_slot(std::string_view qualified) cons
 }
 
 const NoReturnImports &Image::nonreturning_imports() const {
-    if (!import_directory.present && !is_elf()) return exit_slots;
     std::call_once(exits_once,[&] {
+        exit_slots.proofs=std::make_unique<NoReturnImports::Proofs>();
         if (is_elf()) return elf_exit_slots(*this,exit_slots);
+        if (!import_directory.present) return;
         std::call_once(import_once,[&] { imports.emplace(import_ranges(*this)); });
         for (const auto &range : *imports) {
             if (range.delayed) continue;
