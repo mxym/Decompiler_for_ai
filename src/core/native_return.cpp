@@ -65,13 +65,13 @@ bool near_return(const FunctionCode &code,Iter it,unsigned width,unsigned fp) {
 // Intersect at all control-flow joins. Each block's input can decrease
 // only three times, even in a loop. Keep straight-line code allocation-free
 // until an exit or a branch, and never assume unmodelled predecessors.
-std::map<U32,unsigned> exits(const Image &image,const FunctionCode &code,unsigned width,bool floating=false) {
+std::map<U32,unsigned> exits(const Image &image,const FunctionCode &code,Iter entry,unsigned width,bool floating=false) {
     const auto fp=floating ? width : 0u;
     std::vector<std::pair<Iter,unsigned>> pending;
     std::map<U32,unsigned> joins,returns,results;
     if (!code.jumps.empty()) return {};
     std::size_t dispatch_budget=code.ops.size()*8+256;
-    pending.emplace_back(code.ops.begin(),0);
+    pending.emplace_back(entry,0);
     while (!pending.empty()) {
         auto [it,bits]=pending.back();
         pending.pop_back();
@@ -560,7 +560,7 @@ unsigned candidate(const Image &image,const FunctionCode &code,const FunctionBod
     unsigned found=0;
     auto bits=local_candidate(image,code,body,found);
     bool joined=false,guarded=false;
-    if (!bits && code.bound && !code.inferred) {
+    if (!bits && code.bound && !code.inferred && !body.split_entry) {
         ExitValues values{image,code,{}};
         bits=values.collect(body,found);
         joined=values.count!=0;
@@ -570,7 +570,7 @@ unsigned candidate(const Image &image,const FunctionCode &code,const FunctionBod
     const auto first=code.ops.begin()->first;
     const auto &[last,tail]=*code.ops.rbegin();
     if (!image.contiguous_code(first,std::size_t(last-first)+tail.ins.length) ||
-        (!image.sysv_abi() && image.vectorcall_entry(first))) return 0;
+        (!image.sysv_abi() && image.vectorcall_entry(body.split_entry ? body.split_entry : first))) return 0;
     VectorSpills vector;
     for (const auto &[ip,op]:code.ops) {
         const auto kind=op.ins.meta.category;
@@ -597,14 +597,19 @@ void identify_results(const Image &image,const FunctionCode &code,FunctionBody &
     const auto *types=code.automatic_types ? code.automatic_types.get() : image.project.get();
     // A display window may contain the entry and one local RET, yet omit
     // later exits or predecessors. It cannot prove the function result.
-    if (code.windowed || code.fragment || code.overlap || !code.partial.empty() || code.ops.empty() ||
-        code.ops.begin()->first!=entry) return;
+    if (code.windowed || code.fragment || code.overlap || !code.partial.empty() || code.ops.empty()) return;
+    auto start=code.ops.begin();
+    if (start->first!=entry) {
+        if (!body.split_entry) return;
+        start=code.ops.find(entry);
+        if (start==code.ops.end()) return;
+    }
     const bool declared=types && types->typed(entry) &&
                         !(code.automatic_types && code.return_hint.floating_bits());
     if (const auto fp=code.return_hint.floating_bits();fp && !declared) {
         for (const auto &[ip,op]:code.ops)
             if (op.ins.meta.category==ZYDIS_CATEGORY_CALL && op.destination) return;
-        const auto available=exits(image,code,fp,true);
+        const auto available=exits(image,code,start,fp,true);
         for (auto &row:body.rows) {
             if (row.kind!=Kind::Statement || row.op->ins.mnemonic!=ZYDIS_MNEMONIC_RET ||
                 row.op->ins.operand_width!=64 || row.op->ins.meta.branch_type!=ZYDIS_BRANCH_TYPE_NEAR ||
@@ -624,7 +629,7 @@ void identify_results(const Image &image,const FunctionCode &code,FunctionBody &
         for (const auto &[ip,op]:code.ops)
             if (op.ins.meta.category==ZYDIS_CATEGORY_CALL && op.destination) return;
     } else body.candidate_bits=static_cast<std::uint8_t>(width);
-    const auto available=typed ? exits(image,code,width) : std::map<U32,unsigned>{};
+    const auto available=typed ? exits(image,code,start,width) : std::map<U32,unsigned>{};
     bool erased=false;
     auto &rows=body.rows;
     for (std::size_t i=0;i<rows.size();++i) {

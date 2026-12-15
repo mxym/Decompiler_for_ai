@@ -57,8 +57,8 @@ def check_display_pages(exe, tmp, large):
     views[0x1600]=0xc3
     path=Path(tmp)/"call-pages.exe"
     path.write_bytes(views)
-    def listing(commands):
-        raw=subprocess.check_output([exe,path,"--session","--gpu=off"],
+    def listing(commands,*options):
+        raw=subprocess.check_output([exe,path,"--session","--gpu=off",*options],
                                     input=("\n".join(commands)+"\n").encode(),timeout=30)
         return list(map(json.loads,raw.splitlines()))
     pages=["calls entry 1","calls entry 1 1","function-asm entry 3","function-asm entry 3 3"]
@@ -69,10 +69,23 @@ def check_display_pages(exe, tmp, large):
     assert "x2" in first[1]["lines"][0]["text"]
     assert [v["rva"] for r in first[2:] for v in r["lines"]]==[0x1000,0x1007,0x1009,0x100e,0x1013]
 
+    def split(hot,cold,head,tail,extent=None):
+        data=bytearray(large)
+        for at,block in ((hot,head),(cold,tail),(0x2a00,b"\xc3"),(0x2b00,b"\xc3"*10)):
+            data[at-0xe00:at-0xe00+len(block)]=block
+        struct.pack_into("<I",data,0x98+16,hot)
+        struct.pack_into("<II",data,0x98+136,0x2f00,24)
+        primary=(hot,hot+(extent or len(head)),0x2f40)
+        for i,row in enumerate(sorted((primary,(cold,cold+len(tail),0x2f48)))):
+            struct.pack_into("<III",data,0x2100+12*i,*row)
+        struct.pack_into("<I",data,0x2140,1)
+        struct.pack_into("<IIII",data,0x2148,0x21,*primary)
+        path.write_bytes(data)
+
     # Separated hot/cold pieces in either address order. Every indirect
     # call has its own target. The cold branch rejoins the hot epilogue.
     for hot,cold in ((0x1000,0x2700),(0x1800,0x1000)):
-        data=bytearray(large)
+        path=Path(tmp)/f"split-{hot:x}.exe"
         head=bytes.fromhex("85 c9 0f 85")+struct.pack("<i",cold-hot-8)
         head+=b"\xe8"+struct.pack("<i",0x2a00-hot-13)+b"\xc3"
         tail=bytearray(b"\x90"*192)
@@ -81,17 +94,7 @@ def check_display_pages(exe, tmp, large):
             sites.append(cold+len(tail)+7)
             tail+=bytes.fromhex("48 8d 05")+struct.pack("<i",0x2b00+i-sites[-1])+b"\xff\xd0"
         tail+=b"\xe9"+struct.pack("<i",hot+8-cold-len(tail)-5)
-        for at,block in ((hot,head),(cold,tail),(0x2a00,b"\xc3"),(0x2b00,b"\xc3"*10)):
-            data[at-0xe00:at-0xe00+len(block)]=block
-        struct.pack_into("<I",data,0x98+16,hot)
-        struct.pack_into("<II",data,0x98+136,0x2f00,24)
-        primary=(hot,hot+0x1100,0x2f40)
-        for i,row in enumerate(sorted((primary,(cold,cold+len(tail),0x2f48)))):
-            struct.pack_into("<III",data,0x2100+12*i,*row)
-        struct.pack_into("<I",data,0x2140,1)
-        struct.pack_into("<IIII",data,0x2148,0x21,*primary)
-        path=Path(tmp)/f"split-{hot:x}.exe"
-        path.write_bytes(data)
+        split(hot,cold,head,tail,0x1100)
         cmds=["explain entry 512",f"calls rva:{cold:x} 32","function-asm entry 512"]
         body,calls,raw=listing(cmds)
         assert [calls,raw,body]==listing([*cmds[1:],cmds[0]])
@@ -99,6 +102,52 @@ def check_display_pages(exe, tmp, large):
         targets={line["rva"]:line["text"] for line in calls["lines"]}
         assert set(targets)=={hot+8,*sites},targets
         assert all(f"0x{0x2b00+i:x}" in targets[ip] for i,ip in enumerate(sites)),targets
+        assert body["lines"][0]["rva"]==hot and raw["lines"][0]["rva"]==min(cold,hot)
+
+        # Both branches write through arg1. A load after they meet can
+        # still use it unless a branch replaced the base register.
+        branch=bytes.fromhex("85 d2 0f 84")+struct.pack("<i",cold-hot-8)
+        main=branch+bytes.fromhex("89 51 04 8b 41 08 c3")
+        for rebase in (False,True):
+            cold_op=bytes.fromhex("48 89 d1" if rebase else "c7 01 2a 00 00 00")
+            jump=b"\xe9"+struct.pack("<i",hot+11-cold-len(cold_op)-5)
+            split(hot,cold,main,cold_op+jump)
+            cmds=["fields entry",f"explain rva:{cold:x} 32","decompile entry 32"]
+            fields,body,detail=listing(cmds)
+            assert [detail,body,fields]==listing(cmds[::-1])
+            assert body["lines"][0]["rva"]==detail["lines"][0]["rva"]==hot
+            seen={r["text"] for r in fields["lines"]}
+            wanted={"arg1+0x4 write32"}
+            if not rebase:
+                wanted.update(("arg1+0x0 write32","arg1+0x8 read32"))
+            assert seen==wanted,fields
+            assert "else" in body["lines"][0]["text"],body
+
+    # A fall-through across the split is a real back edge. Entering at
+    # the increment would execute it unconditionally on the first visit.
+    split(0x1800,0x17fe,bytes.fromhex("85 d2 0f 84 f6 ff ff ff 89 11 31 c0 c3"),bytes.fromhex("ff c2"))
+    body,detail,fields=listing(["explain entry 32","decompile entry 32","fields entry"])
+    for page in (body,detail):
+        line=page["lines"][0]
+        assert line["rva"]==0x1800 and line["text"].index("if")<line["text"].index("edx++")
+        assert "goto L1800" in line["text"],line
+    assert fields["lines"][0]["text"]=="arg1+0x0 write32",fields
+
+    # The two physical address ranges own their own folded notes, even on
+    # separate display pages. No annotation can leak across the wrap.
+    head=bytes.fromhex("85 d2 0f 84 f8 f7 ff ff 89 11 8d 42 01 c3")
+    split(0x1800,0x1000,head,bytes.fromhex("c7 01 2a 00 00 00 31 c0 c3"))
+    project=Path(tmp)/"split.dfa"
+    project.write_text("1800 u32 set_value(u64 p, u32 value)\n1802 ; check zero\n"
+                       "1808 ; primary store\n1000 ; other store\n1006 ; clear result\n",encoding="utf-8")
+    for cmd in ("decompile","explain"):
+        full,one,rest=listing([cmd+" entry 32",cmd+" entry 3",cmd+" entry 32 3"],"--project="+str(project))
+        text=full["lines"][0]["text"]
+        assert text==one["lines"][0]["text"]+"\n"+rest["lines"][0]["text"]
+        for marker in ("check zero","primary store","other store","clear result"):
+            assert text.count(marker)==1,text
+        assert "primary store" in one["lines"][0]["text"] and "other store" in rest["lines"][0]["text"]
+        assert "return 0" in text,text
 
 
 def program(bodies):

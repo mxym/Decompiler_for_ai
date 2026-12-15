@@ -370,16 +370,24 @@ bool falls(const Image &image,const FunctionOp &op) {
 std::vector<Iter> forward_order(const Image &image,FunctionCode &code,U32 start,
                                 const std::map<U32,Edge> &branches) {
     if (!code.back_edge || !code.jumps.empty() || !code.switches.empty() || !code.partial.empty() ||
-        code.ops.begin()->first!=start || branches.contains(start)) return {};
+        branches.contains(start)) return {};
+    const auto entry=code.ops.begin()->first==start ? code.ops.begin() : code.ops.find(start);
+    if (entry==code.ops.end()) return {};
+    const auto from_previous=[&](Iter it) {
+        if (it==code.ops.begin()) return false;
+        const auto &[prev,op]=*std::prev(it);
+        return std::uint64_t(prev)+op.ins.length==it->first && falls(image,op);
+    };
+    // A chained piece may sort first. The implicit input enters the
+    // primary piece. A physical fall-through back to it is a real cycle.
+    if (from_previous(entry)) return {};
     std::map<U32,unsigned> blocked;
     for (const auto &[ip,edge]:branches) {
         auto it=code.ops.find(ip);
-        if (it==code.ops.end() || it==code.ops.begin()) return {};
-        const auto &[prev,op]=*std::prev(it);
-        const bool adjacent=std::uint64_t(prev)+op.ins.length==ip && falls(image,op);
-        blocked.emplace(ip,edge.expected+adjacent);
+        if (it==code.ops.end()) return {};
+        blocked.emplace(ip,edge.expected+from_previous(it));
     }
-    std::vector<Iter> order,ready{code.ops.begin()};
+    std::vector<Iter> order,ready{entry};
     order.reserve(code.ops.size());
     while (!ready.empty()) {
         auto it=ready.back();
@@ -972,6 +980,18 @@ void Project::bind(const Image &image,U32 entry,FunctionCode &code,const FieldCa
     bool frame=false,tried_anchor=false;
     unsigned call_budget=64;
     std::optional<State> fixed;
+    if (order.empty() && code.ops.begin()->first!=entry && code.ops.contains(entry)) {
+        // A split loop has no topological order. Seed the real entry with
+        // the external input, then prove invariants over the entire graph.
+        // Walking addresses from the first cold block with live arguments
+        // would invent origins there and lose them at the actual entry.
+        auto &root=forward[entry];
+        ++root.expected;
+        arrive(root,state);
+        fixed.emplace(stable_inputs(image,code,code.ops.begin()->first,nullptr,forward,paths));
+        state={};
+        next.reset();
+    }
     auto cursor=code.ops.begin();
     for (std::size_t n=0;n<code.ops.size();++n) {
         auto current=order.empty() ? cursor++ : order[n];

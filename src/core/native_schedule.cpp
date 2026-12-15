@@ -2037,8 +2037,11 @@ void schedule(const Image &image,const FunctionCode &code,FunctionBody &body,boo
               std::span<const FunctionBody::Cleanup> exits={}) {
     const auto size=body.compact_rows.empty() ? body.rows.size() : body.compact_rows.size();
     const bool candidate=!go && code.has_targets && !image.project && !code.fragment && !code.windowed &&
-        !code.overlap && code.local_branches_known() && size>=8 && size<=16384;
+        !code.overlap && code.local_branches_known() && size>=(body.split_entry ? 5u : 8u) && size<=16384;
     auto local=[&]() {
+        // The local passes search contiguous address-ordered ranges.
+        // A rotated function can still use the explicit successor graph.
+        if (body.split_entry) return;
         compact_alternatives(image,code,body);
         compact_loops(image,code,body);
         if (!go) compact_joins(image,code,body);
@@ -2060,7 +2063,8 @@ void schedule(const Image &image,const FunctionCode &code,FunctionBody &body,boo
         if (result) *result=old;
     };
     if (old.jumps<4) fallback();
-    if ((!old.jumps && old.depth<2) || std::any_of(std::next(code.ops.begin()),code.ops.end(),
+    const auto check=body.split_entry ? code.ops.begin() : std::next(code.ops.begin());
+    if ((!old.jumps && old.depth<2) || std::any_of(check,code.ops.end(),
         [](const auto &op){return op.second.non_branch_entry;})) return fallback();
     Graph graph{image,code,body,original,std::vector<Step>(size)};
     if (!graph.parse()) return fallback();
@@ -2121,6 +2125,6 @@ void select_layout(const Image &image,const FunctionCode &code,FunctionBody &bod
 
 void layout_branches(const Image &image,const FunctionCode &code,FunctionBody &body,bool go) {
     select_layout(image,code,body,go);
-    if (!go) compact_guards(image,code,body);
+    if (!go && !body.split_entry) compact_guards(image,code,body);
 }
 } // namespace dfa::native

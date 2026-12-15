@@ -288,6 +288,9 @@ struct FunctionBody {
         return index<rows.size() ? rows[index] : alternatives[index-rows.size()];
     }
     std::size_t assembly_anchor_cost = 0;
+    // Nonzero only when the body wraps from the primary region to a
+    // lower-addressed fragment. The instruction map stays address ordered.
+    std::uint32_t split_entry = 0;
     std::uint16_t stack_depth = 0;
     std::uint8_t candidate_bits = 0;
     bool inline_assembly = false;

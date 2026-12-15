@@ -1380,7 +1380,7 @@ void delayed_comparison(const Image &image,FunctionCode &code,OpIterator branch,
     }
 }
 
-void shape_branches(const Image &image,FunctionCode &code) {
+void shape_branches(const Image &image,FunctionCode &code,std::uint32_t entry) {
     for (auto it = code.ops.begin(); it != code.ops.end(); ++it) {
         auto &[ip, op] = *it;
         const auto kind=op.ins.meta.category;
@@ -1400,7 +1400,7 @@ void shape_branches(const Image &image,FunctionCode &code) {
         // The next displayed instruction already is this jump's destination.
         // Keep landing labels that another known transfer can use.
         if (op.ins.mnemonic == ZYDIS_MNEMONIC_JMP && op.direct && following != code.ops.end() &&
-            following->first == *op.direct && !(op.ins.attributes & special_prefix) &&
+            following->first == *op.direct && following->first!=entry && !(op.ins.attributes & special_prefix) &&
             op.ins.meta.branch_type != ZYDIS_BRANCH_TYPE_FAR) {
             op.folded = true;
             if (following->second.incoming == 1)
@@ -3054,9 +3054,23 @@ bool loaded_condition(const Image &image,const FunctionCode &code,const BodyRow 
 
 FunctionBody plan_body(const Image &image,FunctionCode &code,std::uint32_t entry,
                        std::optional<std::uint32_t> continuation = {}) {
-    analyze_flags(image,code);
-    shape_branches(image,code);
     FunctionBody body;
+    bool wrap_edge=false;
+    std::uint32_t before_entry=0;
+    if (code.ops.begin()->first<entry) {
+        const auto first=code.ops.find(entry);
+        if (first!=code.ops.end()) {
+            body.split_entry=entry;
+            const auto &[prev,op]=*std::prev(first);
+            before_entry=prev;
+            wrap_edge=std::uint64_t(prev)+op.ins.length==entry && !terminal(op);
+            // A fall-through into the primary entry becomes a jump after
+            // rotation. Keep its landing label and separate incoming state.
+            if (wrap_edge) ++first->second.incoming;
+        }
+    }
+    analyze_flags(image,code);
+    shape_branches(image,code,entry);
     body.rows.reserve(code.ops.size());
     bool new_block = true, meaningful = false, in_guard = false, in_loop = false;
     std::size_t instruction_index=0;
@@ -3106,8 +3120,9 @@ FunctionBody plan_body(const Image &image,FunctionCode &code,std::uint32_t entry
         instruction_index+=nops;
         if (op.guard_end) {
             in_guard = false;
-            literal(ip, "}");
+            literal(wrap_edge && ip==entry ? before_entry : ip, "}");
         }
+        if (wrap_edge && ip==entry) literal(before_entry,"goto L"+hex_rva(ip));
         if (label && !op.hide_label)
             literal(ip, "L" + hex_rva(ip) + ":");
         if (op.loop_head) {
@@ -3207,6 +3222,14 @@ FunctionBody plan_body(const Image &image,FunctionCode &code,std::uint32_t entry
         fold_call_sites(image,code,body,entry);
         identify_results(image,code,body,entry);
         fold_transfers(image,code,body);
+    }
+    if (body.split_entry) {
+        // Keep contiguous pieces intact. Existing folds use physical RVAs,
+        // while explanation and pagination start at the primary entry.
+        const auto pivot=std::find_if(body.rows.begin(),body.rows.end(),
+                                      [&](const BodyRow &r){return r.rva>=entry;});
+        std::rotate(body.rows.begin(),pivot,body.rows.end());
+        body.prefer_assembly=false;
     }
     index_compact_rows(image,code,body);
     if (!meaningful && body.compact_rows.empty() && !body.prefer_assembly.has_value())
@@ -4351,11 +4374,14 @@ bool prefer_assembly(const Image &image, const FunctionCode &code, FunctionBody 
 // note, the last owns the following folded instructions.
 template<class Anchor>
 void row_comments(const Project &notes,const FunctionCode &code,NativeLine &line,
-                  std::size_t i,std::size_t size,Anchor anchor) {
+                  std::size_t i,std::size_t size,Anchor anchor,std::uint32_t split=0) {
     const auto ip=anchor(i);
-    const auto first=i ? std::uint64_t(ip)+(anchor(i-1)==ip) : code.ops.begin()->first;
-    const auto after=i+1<size ? std::uint64_t(anchor(i+1))+(anchor(i+1)==ip) :
-                               std::uint64_t(code.ops.rbegin()->first)+1;
+    const bool earlier=ip<split;
+    const auto first=i && (!split || (anchor(i-1)<split)==earlier) ? std::uint64_t(ip)+(anchor(i-1)==ip) :
+                     !split || earlier ? code.ops.begin()->first : split;
+    const auto after=i+1<size && (!split || (anchor(i+1)<split)==earlier) ?
+                     std::uint64_t(anchor(i+1))+(anchor(i+1)==ip) :
+                     earlier ? split : std::uint64_t(code.ops.rbegin()->first)+1;
     notes.append_comments(line,code,ip,first,after);
 }
 
@@ -4512,7 +4538,7 @@ NativeAnswer body_page(const Image &image, const FunctionCode &code, FunctionBod
                 calls.append(line.text,call,*action.op->direct);
             } else append(text);
         } else append(text);
-        if (notes) row_comments(*notes,code,line,i,size,[&](std::size_t j){return row_at(j).rva;});
+        if (notes) row_comments(*notes,code,line,i,size,[&](std::size_t j){return row_at(j).rva;},body.split_entry);
     }
     return answer;
 }
@@ -5025,7 +5051,7 @@ NativeAnswer explain_function(const Image &image, std::uint32_t start, std::opti
             }
         }
     }
-    if (pointer_return.empty() && mode == NativeMode::Explain && code.ops.size() <= 2 &&
+    if (pointer_return.empty() && mode == NativeMode::Explain && code.ops.size() <= 2 && code.ops.begin()->first==start &&
         !result_known && terminal(code.ops.rbegin()->second)) {
         const auto &head = code.ops.begin()->second;
         if (std::none_of(head.ops, head.ops + head.ins.operand_count_visible,
@@ -5210,7 +5236,7 @@ NativeAnswer explain_function(const Image &image, std::uint32_t start, std::opti
     // compact passes, without allocating them on later pages.
     std::optional<CallFlags> proof;
     if (first_explain) {
-        if (code.ops.begin()->first==start) {
+        if (code.ops.begin()->first==start || (body->split_entry && !go)) {
             layout_branches(image,code,*body,go);
             if (go) compact_go_stack(image,code,*body);
             if (!body->alternatives.empty()) {
