@@ -407,6 +407,37 @@ def check_compact_guards(exe, root):
         assert text(row).strip() == expected and row["lines"][0]["rva"] == address, row
 
 
+def check_view_ownership(exe, root):
+    # A local indirect call enters the second comparison, so a compact
+    # layout must leave its label and cannot combine the two conditions.
+    path = root/"guard-entry.dll"
+    entry = bytes.fromhex("48 8d 05 07000000 ff d0 83 f9 04 74 07 83 3a 06 74 02 89 01 e9 06000000")
+    others = [bytes.fromhex(f"89 c8 83 c0 {i:02x} c3") for i in range(1, 8)]
+    data, ips = program([entry, bytes.fromhex("03 c1 c3"), *others])
+    path.write_bytes(data)
+    modes = ("explain", "decompile")
+    cold = {m: run(exe, path, [f"{m} entry 40"])[0] for m in modes}
+    for reply in cold.values():
+        body = text(reply)
+        assert "-> +0x100e" in body and "L100e:" in body and "goto L1015" in body, reply
+    assert "&&" not in text(cold["explain"]) and text(cold["decompile"]).count("flags = cmp32(") == 2
+
+    fill = [f"explain {ip:x} 1" for ip in ips[2:]]
+    for source, other in (modes, modes[::-1]):
+        # With eight entries the seventh unrelated function replaces
+        # the source's arena while its alternative is still in use.
+        first, second = f"{source} entry 40", f"{other} entry 40"
+        skip = 2 if other == "explain" else 3
+        rows = run(exe, path, [first, second, *fill, second, f"{other} entry 1 {skip}",
+                               "next", "asm @1 1", "function-asm entry 20", first])
+        assert rows[0] == rows[-1] == cold[source] and rows[1] == rows[-6] == cold[other], rows
+        label, raw, assembly = rows[-4:-1]
+        assert text(label).startswith("L100e:") and label["lines"][0]["rva"] == 0x100e, label
+        assert text(raw).startswith("cmp ") and raw["lines"][0] == assembly["lines"][4], raw
+        # If the source is itself the next victim, rebuild the other view.
+        assert run(exe, path, [first, *fill, second])[-1] == cold[other]
+
+
 def check_scales(exe, root):
     # Each guarded call lands at the next aligned function. Only the
     # first helper overwrites all flags before any possible observation.
@@ -513,6 +544,6 @@ if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as folder:
         for check in (check_choices, check_sparse, check_loop_steps, check_float, check_order, check_paired_tests,
                       check_results, check_latches, check_observers, check_selections,
-                      check_compact_guards, check_scales, check_masks, check_lanes, check_views):
+                      check_compact_guards, check_view_ownership, check_scales, check_masks, check_lanes, check_views):
             check(exe, Path(folder))
     print("[PASS] scheduled comparisons, vector lanes, unordered outcomes, aliasing and status users")

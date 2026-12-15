@@ -629,6 +629,62 @@ struct FunctionLocations {
 struct FunctionHistory {
     std::list<native::RecentFunction> functions;
     native::FieldCache helpers;
+
+    // Explain may hide a flag write that decompile must show. Start the
+    // other plan with only the decoded instructions and discovery facts.
+    // The two entries own their nodes and can be evicted independently.
+    void prepare_other_view(native::FlowRange range,native::RecentFunction &slot) const {
+        const auto prior=std::find_if(functions.begin(),functions.end(),[&](const auto &fn){
+            return fn.entry==range.start && fn.verified_owner==range && fn.body && fn.body->separate_views;
+        });
+        if (prior==functions.end() || &*prior==&slot || !prior->code || !range.end) return;
+        const auto &src=*prior->code;
+        // A split body may already count a wraparound edge added during
+        // layout. Leave it and all incomplete or unverified graphs alone.
+        if (src.bound!=range.end || src.inferred || src.fragment || src.windowed || src.resume_rva ||
+            src.overlap || !src.partial.empty() || src.ops.empty() || src.ops.size()>4096 ||
+            src.ops.begin()->first!=range.start ||
+            std::uint64_t(src.ops.rbegin()->first)+src.ops.rbegin()->second.ins.length>*range.end) return;
+
+        slot.reset(range.start);
+        auto &code=*slot.code;
+        code.bound=range.end;
+        // A later flag pass can also set has_targets for a detached
+        // conditional exit. Only seed the original in-function edges.
+        code.has_targets=!src.switches.empty() || !src.jumps.empty();
+        code.back_edge=src.back_edge;
+        code.switch_edges_closed=src.switch_edges_closed;
+        code.switches=src.switches;
+        code.transfers=src.transfers;
+        code.jumps=src.jumps;
+        for (const auto &[ip,old]:src.ops) {
+            auto &op=code.ops.try_emplace(code.ops.end(),ip)->second;
+            op.ins=old.ins;
+            // FunctionOp holds visible operands only. data_operands
+            // re-reads implicit register and memory effects on demand.
+            std::copy_n(old.ops,old.ins.operand_count_visible,op.ops);
+            op.direct=old.direct;
+            op.incoming=old.incoming;
+            op.no_return=old.no_return;
+            op.non_branch_entry=old.non_branch_entry;
+            if (!code.has_targets)
+                code.has_targets=op.non_branch_entry || (op.direct && *op.direct>=range.start && *op.direct<*range.end);
+        }
+        // Counted edges include indirect call entries and switch aliases.
+        // Rebuild only the links, without counting any target twice.
+        auto next=code.ops.begin();
+        for (const auto &[ip,old]:src.ops) {
+            if (old.destination) {
+                const auto target=old.direct ? code.ops.find(*old.direct) : code.ops.end();
+                if (target==code.ops.end()) {
+                    slot.code.reset(); // Fall back to ordinary discovery.
+                    return;
+                }
+                next->second.destination=&target->second;
+            }
+            ++next;
+        }
+    }
 };
 
 NativeAnswer query_image(const native::Image &image, const std::filesystem::path &path,
@@ -1046,6 +1102,7 @@ NativeAnswer query_image(const native::Image &image, const std::filesystem::path
             if (slot==recent->end()) {
                 if (recent->empty() || (recent->size()<8 && recent->back().code)) recent->emplace_back();
                 slot=std::prev(recent->end());
+                if (whole && body && !listing) history->prepare_other_view(range,*slot);
             }
         }
         bool large=false;
