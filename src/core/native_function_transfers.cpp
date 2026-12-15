@@ -1,4 +1,5 @@
 #include "native_function.hpp"
+#include "native_call_predecessors.hpp"
 #include "native_dispatch_targets.hpp"
 #include "native_xref_decode.hpp"
 #include "native_xref_flow.hpp"
@@ -6,9 +7,7 @@
 
 namespace dfa::native {
 namespace {
-struct LocalPredecessors {
-    std::vector<std::uint64_t> edges;
-    std::vector<std::uint32_t> entries;
+struct LocalPredecessors : CallPredecessors {
     struct Incoming {
         std::uint32_t first=0;
         std::uint8_t count=0,previous=0;
@@ -71,8 +70,10 @@ struct LocalPredecessors {
     }
     LocalPredecessors(std::uint32_t entry,std::span<const FlowInstruction> ops,
                       const std::map<std::uint32_t,SwitchTable> &switches,const JumpEdges &jumps,
-                      std::span<const std::uint32_t> indirect_calls={})
-        :entries{entry} {
+                      std::span<const std::uint32_t> indirect_calls={},CallPredecessors saved={})
+        :CallPredecessors(std::move(saved)) {
+        if (!entries.empty()) return;
+        entries.push_back(entry);
         entries.insert(entries.end(),indirect_calls.begin(),indirect_calls.end());
         for (const auto &op:ops) {
             if (op.target==UINT32_MAX) continue;
@@ -189,6 +190,13 @@ std::uint64_t conditional_successor_rows(const Image &image,std::span<const Flow
 
 TransferNotes callback_notes(const Image &image,std::uint32_t entry,const FlowListing &code,
                              std::span<const std::uint32_t> sites,CallCases *cases) {
+    CallPredecessors scratch;
+    return callback_page(image,entry,code,sites,scratch,false,cases);
+}
+
+TransferNotes callback_page(const Image &image,std::uint32_t entry,const FlowListing &code,
+                            std::span<const std::uint32_t> sites,CallPredecessors &saved,bool more,
+                            CallCases *cases) {
     TransferNotes notes;
     const bool conditional_only=code.partial=="interrupt transfer";
     if (sites.empty() || code.overlapping || (!code.partial.empty() && !conditional_only) || code.resume) return notes;
@@ -202,11 +210,14 @@ TransferNotes callback_notes(const Image &image,std::uint32_t entry,const FlowLi
         }
     };
     if (code.ops.size()<=16384) {
-        const LocalPredecessors index(entry,code.ops,code.switches,code.jumps,code.call_entries);
+        LocalPredecessors index(entry,code.ops,code.switches,code.jumps,code.call_entries,std::move(saved));
         auto paths=index.paths(image,code.ops);
         xref::TransferDecode decoded;
         paths.decoded=&decoded;
         collect(paths);
+        // Bound even a single view with a switch containing many aliases.
+        if (more && index.storage_bytes()<=512u*1024u) saved=std::move(index);
+        else saved={};
     } else {
         auto boundary=[&](std::uint32_t ip) {
             if (std::binary_search(code.labels.begin(),code.labels.end(),ip) || ip==image.pe.entry_rva) return true;

@@ -592,6 +592,33 @@ def run(exe, root):
             input=("\n".join(cmds)+"\n").encode(), timeout=20)
         return list(map(json.loads, result.splitlines()))
 
+    # Visit the last group first and cross an indirect call with next.
+    # A branch bypasses the second setup. Its caller must stay unresolved
+    # even after resolving the other two wrappers via the same register.
+    code = bytearray()
+    for i, (wrapper, target) in enumerate(((0x1060, 0x1080), (0x1064, 0x1090),
+                                           (0x1068, 0x10a0), (0x1060, 0x1090))):
+        if i == 1:
+            code += raw("ff d3 85 c9 74 07")
+        code += rip_ref("48 8d 15", 0x1000+len(code), target)
+        code += rip_ref("e8", 0x1000+len(code), wrapper)
+    data = program(code+b"\xc3")
+    for offset in (0x260, 0x264, 0x268):
+        data[offset:offset+2] = raw("ff e2")
+    (root / "callback-pages.exe").write_bytes(data)
+    whole, = bindings("pages", "calls entry")
+    assert [r["text"] for r in whole["lines"]] == [
+        "+0x1060 x2 ; at +0x1007 +0x1060 -> +0x1080 ; at +0x1031 +0x1060 -> +0x1090",
+        "call rbx", "+0x1064", "+0x1068 ; +0x1068 -> +0x10a0",
+    ], whole
+    for prefix in ([], ["explain entry"]):
+        *_, last, first, indirect, skipped, again, missing, known = bindings("pages", *prefix,
+            "calls entry 1 3", "calls entry 1", "next", "next", "calls entry",
+            "explain 1019[*]", "explain 1025[*]")
+        assert whole == again and not last["limited"]
+        assert [p["lines"][0] for p in (first, indirect, skipped, last)] == whole["lines"]
+        assert missing.get("error") and known["lines"] == [{"rva": 0x10a0, "text": "callback"}]
+
     first, one, second, two, wrong1, wrong2, bare = bindings("two",
         "explain 1007[*]", "explain 1007[0x1080]", "explain 1013[*]", "decompile 1013[0x1090]",
         "explain 1007[0x1090]", "explain 1013[0x1080]", "explain 1060[*]")

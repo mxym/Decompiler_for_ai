@@ -5,6 +5,7 @@
 #include "native_field_listing.hpp"
 #include "native_dispatch_targets.hpp"
 #include "native_function.hpp"
+#include "native_call_predecessors.hpp"
 #include "native_local.hpp"
 #include "native_noreturn.hpp"
 #include "native_outline.hpp"
@@ -919,10 +920,12 @@ struct FunctionView {
     };
     std::optional<std::vector<CallGroup>> calls;
     TransferNotes callbacks;
+    CallPredecessors predecessors;
+    std::size_t pending_calls=0;
     std::optional<std::vector<NativeLine>> outline;
 
     std::size_t storage_bytes() const {
-        return bytes+(graph ? graph->storage_bytes() : 0);
+        return bytes+predecessors.storage_bytes()+(graph ? graph->storage_bytes() : 0);
     }
 };
 
@@ -2028,6 +2031,7 @@ NativeAnswer FlowSession::calls(FlowRange range,unsigned limit,unsigned skip,con
             groups.push_back({i,1,{},op.no_return ? op.ip : missing,false,op.no_return});
         }
         const auto cost=groups.capacity()*sizeof(FunctionView::CallGroup);
+        fn.pending_calls=direct_groups.size();
         fn.calls.emplace(std::move(groups));
         fn.bytes+=cost;
         state->trim();
@@ -2049,17 +2053,19 @@ NativeAnswer FlowSession::calls(FlowRange range,unsigned limit,unsigned skip,con
         const auto &op=ops[group.index];
         if (op.target==missing || group.expanded) continue;
         group.expanded=true;
+        --fn.pending_calls;
         sites.push_back(op.ip);
         for (unsigned j=1;j<group.preview();++j) sites.push_back(group.other_sites[j-1]);
     }
     if (!sites.empty()) {
-        auto added=callback_notes(state->image,range.start,fn.code,sites);
+        const auto before=fn.predecessors.storage_bytes();
+        auto added=callback_page(state->image,range.start,fn.code,sites,fn.predecessors,fn.pending_calls!=0);
         if (!added.empty()) {
             for (const auto &[ip,note]:added)
                 fn.bytes+=sizeof(TransferNotes::value_type)+4*sizeof(void *)+note.capacity();
             fn.callbacks.merge(added);
             state->trim();
-        }
+        } else if (fn.predecessors.storage_bytes()>before) state->trim();
     }
     const auto &callbacks=fn.callbacks;
     for (auto i=first;i<last;++i) {
