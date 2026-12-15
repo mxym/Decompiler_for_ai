@@ -9,6 +9,7 @@ import sys
 import tempfile
 from pathlib import Path
 
+from test_native_elf import image as elf_image
 from test_native_query import eval_u32, program
 
 
@@ -213,6 +214,99 @@ def check_flow(exe, path):
     assert rows[2]["lines"][0]["rva"] == rows[3]["lines"][0]["rva"] and text(rows[3]).startswith("jb ")
     assert "};" not in text(rows[4]) and "{;" not in text(rows[4]) and "return v1;" in text(rows[4])
     assert "push rbp" in text(rows[5]) and "imul" in text(rows[5]) and text(rows[6]) == d
+
+
+def check_accessors(exe, path):
+    save = start+"48 89 4d f8 "
+    reload = save+"48 8b 45 f8 "
+    score = reload+"48 8b 00 0f b7 40 10 83 c0 07"+finish
+    copy = reload+"8b 00 89 02"+finish
+    setter = reload+"89 50 08"+finish
+    again = save+"48 89 55 f0 48 8b 45 f8 8b 08 48 8b 45 f0 89 08 48 8b 45 f8 8b 00"+finish
+    read, moved, field, reread = bodies(exe, path, [score, copy, setter, again])
+    assert read == "return u32(mem16[mem64[arg1]+16] + 7)", read
+    # A scratch value used by the store is no evidence of a C return.
+    assert moved == "eax=mem32[arg1]\nmem32[arg2]=eax\nret", moved
+    assert field == "rax=arg1\nmem32[rax+8]=u32(arg2)\nret", field
+    assert reread == "mem32[arg2]=mem32[arg1]\nreturn mem32[arg1]", reread
+
+    # SETcc changes AL only. Preserve the preceding full assignment
+    # and the PC of each instruction, even in a one-line page.
+    order = save+"48 89 55 f0 48 8b 45 f8 48 8b 10 48 8b 45 f0 48 8b 00 48 39 c2 0f 92 c0"+finish
+    narrow = order.replace("48 8b 10", "8b 10").replace("48 8b 00 48 39", "8b 00 39")
+    tests = [
+        (order, "v1=mem64[arg1]\nrax=mem64[arg2]\nal=(u64(v1) < u64(rax))\nret", (20, 27, 33, 41)),
+        (narrow, "v1=mem32[arg1]\neax=mem32[arg2]\nal=(u32(v1) < u32(eax))\nret", (20, 26, 30, 38)),
+        (setter, field, (12, 16, 24)),
+    ]
+    ips = install(path, [bytes.fromhex(code) for code, _, _ in tests])
+    for ip, (_, brief, offsets) in zip(ips, tests):
+        commands = [f"decompile {ip:x} 80", f"explain {ip:x} 80"]
+        for i in range(len(offsets)):
+            commands.extend((f"explain {ip:x} 1 {i}", "asm @1 1"))
+        detail, result, *pages = query(exe, path, commands)
+        assert text(result) == brief and "RAX result" not in result["scope"], result
+        assert text(detail).splitlines() == [s+";" for s in brief.splitlines()[:-1]]+["ret();"], detail
+        for i, (line, offset) in enumerate(zip(brief.splitlines(), offsets)):
+            page, asm = pages[2*i:2*i+2]
+            assert text(page) == line and page["limited"] == (i+1 < len(offsets)), page
+            assert page["lines"][0]["rva"] == asm["lines"][0]["rva"] == ip+offset, (page, asm)
+            if line.startswith("al="):
+                assert text(asm) == "setb al", asm
+
+    # A MOV after the comparison preserves flags. Only a full zero
+    # already in the accumulator proves a zero-extended boolean.
+    test = save+"48 8b 4d f8 83 39 00 0f 94 c0"+finish
+    untouched, one, zero = bodies(exe, path, [test, test.replace("0f 94", "b8 01 00 00 00 0f 94"),
+                                              test.replace("0f 94", "b8 00 00 00 00 0f 94")])
+    assert untouched == "al=(mem32[arg1] == 0)\nret", untouched
+    assert one == "v1=mem32[arg1]\neax=1\nal=(v1 == 0)\nret", one
+    assert zero == "return u32((mem32[arg1] == 0))", zero
+    for row in bodies(exe, path, [
+            score.replace("48 89 4d f8 ", ""),                  # uninitialized
+            score.replace(save, save+"48 89 55 f8 "),           # overwritten before first read
+            score.replace(save, save+"48 89 55 f0 "),           # unused private store
+            score.replace("48 8b 45 f8", "48 8d 45 f8"),       # address taken
+            score.replace("48 8b 45 f8", "8b 45 f8"),          # overlapping widths
+            score.replace("c4 10", "c4 18"),                  # mismatched epilogue
+            score.replace("83 c0 07", "83 c0 07 ba 01 00 00 00"),
+            order.replace("0f 92", "b0 02 0f 92"),             # earlier low byte
+            order.replace("0f 92", "0f 47 c1 0f 92"),          # conditional accumulator
+            setter.replace("89 50 08", "89 50 08 66 b8 01 00"),
+            copy.replace("89 02", "89 02 48 98")]):           # implicit CDQE
+        assert "rbp" in row and "arg1" not in row, row
+    cold = (save+"e8 00 00 00 00 48 8b 45 f8 8b 00"+finish).replace("ec 10", "ec 30").replace("c4 10", "c4 30")
+    unknown = call_body(exe, path, cold, "44 89 d0 c3")
+    assert "call " in unknown and "rbp" in unknown and "mem32[arg1]" not in unknown, unknown
+    run, = bodies(exe, path, [reload+"c7 00 00 00 00 00 c7 40 04 00 00 00 00 c7 40 08 00 00 00 00"+finish])
+    assert "mem32[rax]..[rax+8]=0" in run, run
+
+    # SysV leaf red zone. The same getter and setter use RDI and ESI.
+    for suffix, expected in [("48 8b 00 0f b7 40 10 83 c0 07", read), ("89 70 08", field)]:
+        code = bytes.fromhex("55 48 89 e5 48 89 7d f8 48 8b 45 f8 "+suffix+" 5d c3")
+        data = elf_image()
+        data[0x448:0x460] = bytes(24)  # Remove the following symbol at 0x1030.
+        data[0x220:0x220+len(code)] = code
+        for offset in (0x440, 0x540):
+            struct.pack_into("<Q", data, offset, len(code))
+        path.write_bytes(data)
+        row, = query(exe, path, ["explain 1020 80"])
+        assert text(row) == expected and "SysV" in row["scope"], row
+
+
+def check_mask_stores(exe, path):
+    mask = start+"48 89 4d f8 48 8b 45 f8 0f b6 48 10 83 e1 f3 83 c9 08 88 48 10 31 c0"+finish
+    word = mask.replace("0f b6", "0f b7")
+    unsigned, signed, wide, low, clear, shift, shared = bodies(exe, path, [
+        mask, mask.replace("0f b6", "0f be"), word.replace("88 48", "66 89 48").replace("83 c9", "83 f1"),
+        word, mask.replace("83 e1 f3", "81 e1 00 ff ff ff"), mask.replace("83 e1 f3", "c1 e9 03"),
+        mask.replace("88 48 10", "88 48 10 89 48 14")])
+    assert unsigned == signed == "mem8[arg1+16]=(mem8[arg1+16] & 243) | 8\nreturn 0"
+    assert wide == "mem16[arg1+16]=(mem16[arg1+16] & 0xfff3) ^ 8\nreturn 0", wide
+    assert "mem8[arg1+16]=u8(" in low and "mem16[arg1+16]" in low, low
+    assert "mem8[arg1+16]=(mem8[arg1+16] & 0) | 8" in clear, clear
+    assert "mem8[arg1+16]=u8(" in shift and " >> 3" in shift, shift
+    assert shared.count("mem8[") == 2 and "0xfffffff3" in shared and "mem32[arg1+20]=v1" in shared, shared
 
 
 def check_read_uses(exe, path):
@@ -722,6 +816,8 @@ if __name__ == "__main__":
         check_division(exe, path)
         check_masks(exe, path)
         check_flow(exe, path)
+        check_accessors(exe, path)
+        check_mask_stores(exe, path)
         check_read_uses(exe, path)
         check_join_values(exe, path)
         check_join_copies(exe, path)

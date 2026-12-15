@@ -299,7 +299,7 @@ struct Graph {
 // reaching definition". Integer instructions create immutable values.
 // External reads are ordered effects, never interned or speculated.
 enum class Kind { Input,Constant,Truncate,Extend,Sign,Binary,Divide,Remainder,Compare,Either,Select,Minimum,Maximum,
-                  Address,Load,Store,Call,LoopPhi,Snapshot,Begin,Guard,End,Branch,Else,Join,Early,Return };
+                  Address,Load,Store,Call,Accumulator,LoopPhi,Snapshot,Begin,Guard,End,Branch,Else,Join,Early,Return };
 struct Node {
     Kind kind;
     unsigned width;
@@ -352,7 +352,10 @@ struct Builder {
     U32 pc=0;
     unsigned conditional=0;
     bool homes=false,has_call=false,counted_only=false,loop_return=false;
-    bool has_store=false,single_store_join=false,reduced_join=false;
+    bool has_store=false,single_store_join=false,reduced_join=false,accessor=false;
+    bool byte_predicate=false;
+    const FunctionOp *prior_accumulator=nullptr;
+    bool physical_return() const {return byte_predicate || prior_accumulator;}
     unsigned splits=0,merges=0,cmovs=0,effects=0,visits=0,return_width=0;
     std::array<Id,6> low_args{};
     const unsigned *arg_regs() const {return sysv ? sysv_args : win_args;}
@@ -380,7 +383,78 @@ struct Builder {
         cells.push_back({*at,v.size,v.mem.base});
         return end()-1;
     }
-    bool prepare() {
+    // A straight-line accessor can spill its arguments and reload
+    // them several times before reaching the actual object. Each
+    // private definition must be consumed before the next overwrite.
+    bool simple_accessor(bool set_byte,unsigned width) {
+        if (types || image.project || has_call || graph.exit!=1 || code.has_targets ||
+            !graph.blocks.front().observes || code.ops.size()>64 ||
+            (cells.empty() && !has_store && !frame.sp && !set_byte)) return false;
+        Mask defined=0,pending=0;
+        bool read_object=false,result=false;
+        const bool preserve=set_byte || (!width && has_store && !cells.empty());
+        const FunctionOp *prior=nullptr;
+        Reg store_base=ZYDIS_REGISTER_NONE;
+        unsigned run=0;
+        for (auto it=frame.body;it!=frame.restore;++it) {
+            const auto &op=it->second;
+            const auto m=op.ins.mnemonic;
+            if (op.incoming || m==ZYDIS_MNEMONIC_DIV || m==ZYDIS_MNEMONIC_IDIV) return false;
+            // Leave runs of initialization stores to the existing
+            // interval renderer, which can show three or more at once.
+            if (m==ZYDIS_MNEMONIC_MOV && op.ops[0].type==ZYDIS_OPERAND_TYPE_MEMORY &&
+                op.ops[0].mem.segment==ZYDIS_REGISTER_DS && op.ops[1].type==ZYDIS_OPERAND_TYPE_IMMEDIATE) {
+                if (op.ops[0].mem.base!=store_base) run=0;
+                store_base=op.ops[0].mem.base;
+                if (++run>=3) return false;
+            } else run=0;
+            if (m==ZYDIS_MNEMONIC_NOP) continue;
+            if (set_byte && std::next(it)==frame.restore) break;
+            if (preserve && accumulator_extension(m).source!=ZYDIS_REGISTER_NONE) return false;
+            bool accumulator=false,full_write=false;
+            for (unsigned i=0;i<op.ins.operand_count_visible;++i) {
+                const auto &v=op.ops[i];
+                if (v.type==ZYDIS_OPERAND_TYPE_REGISTER && reg_id(v.reg.value)==0) {
+                    accumulator=true;
+                    full_write|=v.size>=32 && (v.actions&ZYDIS_OPERAND_ACTION_WRITE);
+                    if (preserve && (v.actions&ZYDIS_OPERAND_ACTION_MASK_WRITE)) {
+                        if (!full_write) return false;
+                        prior=&op;
+                    }
+                }
+                if (v.type!=ZYDIS_OPERAND_TYPE_MEMORY) continue;
+                accumulator|=reg_id(v.mem.base)==0 || reg_id(v.mem.index)==0;
+                if (m==ZYDIS_MNEMONIC_LEA) continue;
+                const auto pos=location(v);
+                if (pos==none) {
+                    read_object|=(v.actions&ZYDIS_OPERAND_ACTION_MASK_READ)!=0;
+                    continue;
+                }
+                if (v.actions&ZYDIS_OPERAND_ACTION_MASK_READ) {
+                    if (!(defined&bit(pos))) return false;
+                    pending&=~bit(pos);
+                }
+                if (v.actions&ZYDIS_OPERAND_ACTION_MASK_WRITE) {
+                    if (pending&bit(pos)) return false;
+                    defined|=bit(pos);
+                    pending|=bit(pos);
+                }
+            }
+            // A constructor may leave its scratch pointer in RAX.
+            // Require a full definition after the last other use.
+            if (accumulator) result=full_write;
+        }
+        if (pending) return false;
+        if (!set_byte && read_object && result) return true;
+        // A byte predicate can leave unknown upper bits. For a setter
+        // require a proven final scratch assignment, never a guessed
+        // return value from the last address or store operand.
+        if (set_byte ? !read_object : !prior) return false;
+        byte_predicate=set_byte;
+        prior_accumulator=prior;
+        return true;
+    }
+    bool prepare(unsigned width) {
         if (!graph.build(image,frame,std::prev(code.ops.end()))) return false;
         for (auto &block:graph.blocks) {
             splits+=block.split();
@@ -428,6 +502,15 @@ struct Builder {
         if (has_call) {
             if ((!sysv && frame.sp>-32) || (frame.sp+8)%16) return false;
             for (const auto &cell:cells) if (cell.offset<frame.sp+(sysv ? 0 : 32)) return false;
+        }
+        if (!splits && cmovs<2 && !code.back_edge) {
+            const auto &last=std::prev(frame.restore)->second;
+            const bool set_byte=!width && !has_store && last.ins.meta.category==ZYDIS_CATEGORY_SETCC &&
+                last.ops[0].type==ZYDIS_OPERAND_TYPE_REGISTER && last.ops[0].reg.value==ZYDIS_REGISTER_AL;
+            if (!homes || set_byte) {
+                accessor=simple_accessor(set_byte,width);
+                if (!homes || accessor) return accessor;
+            }
         }
         // Keep the existing register-only predicate/set folding unless
         // the graph also has distinct returns or a chain of selects.
@@ -1030,6 +1113,17 @@ struct Builder {
             else if (ins.meta.category==ZYDIS_CATEGORY_CMOV && w>=32) result=select(pred,src(1),src(0));
             else return false;
         }}
+        // Keep the last full-width write at its actual instruction.
+        // SETcc AL preserves the other bytes. A prior zero already
+        // proves a full boolean.
+        if (&op==prior_accumulator) {
+            if (!result || dest!=0 || nodes[result].width!=w) return false;
+            if (byte_predicate && constant(result,0)) {
+                prior_accumulator=nullptr;
+                byte_predicate=false;
+                if (homes) accessor=false;
+            } else result=add({Kind::Accumulator,w,pc,result});
+        }
         if (m==ZYDIS_MNEMONIC_INC || m==ZYDIS_MNEMONIC_DEC || m==ZYDIS_MNEMONIC_ADD ||
             m==ZYDIS_MNEMONIC_SUB || m==ZYDIS_MNEMONIC_AND || m==ZYDIS_MNEMONIC_OR ||
             m==ZYDIS_MNEMONIC_XOR) {
@@ -1180,6 +1274,8 @@ struct Builder {
     }
 
     Id returned(const State &s) {
+        if (byte_predicate) return read(s.id[0],8);
+        if (prior_accumulator) return nodes[s.id[0]].kind==Kind::Accumulator ? s.id[0] : 0;
         // A full EAX definition already supplies the zero-extended result.
         return read(s.id[0],return_width ? return_width : (nodes[s.id[0]].width==32 ? 32u : 64u));
     }
@@ -1354,7 +1450,8 @@ struct Builder {
             case Kind::End:
                 if (nodes[i].a) mark(i);
                 break;
-            case Kind::Store: case Kind::Load: case Kind::Call: case Kind::Return: case Kind::Guard: case Kind::Early:
+            case Kind::Store: case Kind::Load: case Kind::Call: case Kind::Accumulator:
+            case Kind::Return: case Kind::Guard: case Kind::Early:
                 mark(i);
                 break;
             default:break;
@@ -1893,10 +1990,12 @@ struct Renderer {
         }
     }
     void line(U32 ip,std::string s) {rows.push_back({ip,std::string(indent,' ')+std::move(s)});}
+    bool tight() const {return (g.graph.multi_exit || g.accessor) && !g.types;}
+    static std::string constant_text(Mask k) {return k<1000 ? std::to_string(k) : "0x"+hex_rva(k);}
     void bind(Id id,std::string value) {
         const auto &n=g.nodes[id];
         text[id]="v"+std::to_string(++next);
-        line(n.ip,text[id]+(g.graph.multi_exit && !g.types ? "=" : " = ")+value);
+        line(n.ip,text[id]+(tight() ? "=" : " = ")+value);
     }
     std::string call(const Node &n) const {
         const auto &call=g.calls[n.value];
@@ -1950,12 +2049,27 @@ struct Renderer {
     std::string address(Id i) const {
         const auto &v=g.nodes[i];
         if (v.kind==Kind::Binary && v.width==64 && text[i].starts_with("u64(")) {
-            if (g.graph.multi_exit && !g.types && g.nodes[v.b].kind==Kind::Constant &&
+            if (tight() && g.nodes[v.b].kind==Kind::Constant &&
                 (v.op==ZYDIS_MNEMONIC_ADD || v.op==ZYDIS_MNEMONIC_SUB))
                 return text[v.a]+(v.op==ZYDIS_MNEMONIC_ADD ? "+" : "-")+text[v.b];
             return text[i].substr(4,text[i].size()-5);
         }
         return text[i];
+    }
+    // In a byte/word store only the low bits of a constant mask
+    // matter. Stop at a binding, a non-bitwise operation or a load
+    // of any other width. Even a zero mask must keep its source read.
+    std::string masked_store(Id i,unsigned bits,unsigned depth=0) const {
+        const auto &v=g.nodes[i];
+        if (v.width==bits) return text[i];
+        if (depth>=4 || v.width<bits || v.uses!=1 || !text[i].starts_with('u')) return {};
+        if (v.kind==Kind::Extend || v.kind==Kind::Sign) return masked_store(v.a,bits,depth+1);
+        if (v.kind!=Kind::Binary || g.nodes[v.b].kind!=Kind::Constant ||
+            (v.op!=ZYDIS_MNEMONIC_AND && v.op!=ZYDIS_MNEMONIC_OR && v.op!=ZYDIS_MNEMONIC_XOR)) return {};
+        auto src=masked_store(v.a,bits,depth+1);
+        if (src.empty()) return {};
+        src+=symbol(v.op)+constant_text(g.nodes[v.b].value&mask(bits));
+        return depth ? "("+src+")" : src;
     }
     std::optional<std::string> comparison(const Node &n,bool inverse=false) const {
         if (n.kind==Kind::Either) {
@@ -2245,7 +2359,7 @@ struct Renderer {
                 if (v.a!=current || (!forwarded.empty() && forwarded[i])) return 0;
                 if (v.uses>1 && !v.conditional) return i;
                 break;
-            case Kind::Load: case Kind::Return: case Kind::Guard: case Kind::Early:
+            case Kind::Load: case Kind::Accumulator: case Kind::Return: case Kind::Guard: case Kind::Early:
                 return v.a==current ? i : 0;
             case Kind::Store:return use ? i : 0;
             case Kind::Call: {
@@ -2367,7 +2481,7 @@ struct Renderer {
             auto &t=text[i];
             switch (n.kind) {
             case Kind::Input:t="arg"+std::to_string(n.value);break;
-            case Kind::Constant:t=n.value<1000 ? std::to_string(n.value) : "0x"+hex_rva(n.value);break;
+            case Kind::Constant:t=constant_text(n.value);break;
             case Kind::Address:
                 t=g.image.data_operand(static_cast<U32>(n.value));
                 if (n.uses>1) bind(i,t);
@@ -2375,6 +2489,10 @@ struct Renderer {
                 continue;
             case Kind::Truncate:t=wrap(n.width,x);break;
             case Kind::Extend: case Kind::Sign: {
+                if (g.byte_predicate && i==ret && n.width==8 && g.nodes[n.a].kind==Kind::Compare) {
+                    t=x;
+                    break;
+                }
                 // A zero extension leaves its sign bit clear. Two sign
                 // extensions also compose. Keep a sign extension under
                 // a zero extension, every truncation and any binding.
@@ -2438,6 +2556,11 @@ struct Renderer {
             case Kind::Load: {
                 auto read="mem"+std::to_string(n.width)+"["+address(n.a)+"]";
                 const auto target=placement.empty() ? 0 : placement[i];
+                // The next node can name this very load EAX or RAX.
+                // It needs no second temporary even in detailed output.
+                const auto &next_node=g.nodes[i+1];
+                const bool named=n.uses==2 && next_node.kind==Kind::Accumulator &&
+                    next_node.a==i && next_node.ip==n.ip;
                 if (!forwarded.empty() && forwarded[i]) {
                     t=text[forwarded[i]];
                     assign(i,n.ip,read);
@@ -2447,7 +2570,7 @@ struct Renderer {
                 } else if (target) {
                     last_read=i;
                     t=std::move(read);
-                } else if ((direct && i==ret) || (!deferred_read.empty() && deferred_read[i]) ||
+                } else if (named || (direct && i==ret) || (!deferred_read.empty() && deferred_read[i]) ||
                     ((g.graph.multi_exit || g.loop_return) && inline_read(i))) t=std::move(read);
                 else {
                     if (plan_reads) plan_read(i,read_sink(i));
@@ -2456,10 +2579,15 @@ struct Renderer {
                 continue;
             }
             case Kind::Store: {
-                const auto rhs=g.nodes[n.b].kind==Kind::Address && y.starts_with('(') ?
-                    y.substr(1,y.size()-2) : y;
+                const auto &src=g.nodes[n.b];
+                auto rhs=src.kind==Kind::Address && y.starts_with('(') ? y.substr(1,y.size()-2) : y;
+                if (g.accessor && n.width<=16 && src.kind==Kind::Truncate && src.uses==1 &&
+                    y.starts_with('u') && g.nodes[src.a].kind==Kind::Binary) {
+                    auto low=masked_store(src.a,n.width);
+                    if (!low.empty()) rhs=std::move(low);
+                }
                 line(n.ip,"mem"+std::to_string(n.width)+"["+address(n.a)+
-                    (g.graph.multi_exit && !g.types ? "]=" : "] = ")+rhs);
+                    (tight() ? "]=" : "] = ")+rhs);
                 continue;
             }
             case Kind::Early: {
@@ -2506,6 +2634,10 @@ struct Renderer {
                 continue;
             case Kind::Snapshot:
                 bind(i,x);
+                continue;
+            case Kind::Accumulator:
+                t=n.width==64 ? "rax" : "eax";
+                line(n.ip,t+"="+x);
                 continue;
             case Kind::Begin:
                 repeat.open=rows.size();
@@ -2565,7 +2697,10 @@ struct Renderer {
             }
             case Kind::Return:
                 result=x;
-                line(direct ? value.ip : read_ip(i),"return "+x);
+                if (g.physical_return()) {
+                    if (g.byte_predicate) line(value.ip,"al="+x);
+                    line(n.ip,"ret");
+                } else line(direct ? value.ip : read_ip(i),"return "+x);
                 continue;
             default:return false;
             }
@@ -2608,14 +2743,19 @@ std::optional<std::string> scalar_flow(const Image &image,const FunctionCode &co
     auto frame=ScalarFrame::find(code,image,entry,true);
     if (!frame || independent_result(code)) return {};
     Builder s{image,code,*frame,types,entry,image.sysv_abi()};
-    if (!s.prepare() || !s.build(result_width)) return {};
+    if (!s.prepare(result_width) || !s.build(result_width)) return {};
     s.live_values();
     Renderer render{s};
     if (!render.render()) return {};
     render.compact(compact);
     if (s.counted_only && compact.empty() && !s.loop_return) return {};
     render.compact_reads(compact);
+    if (s.accessor && s.cells.empty() && compact.empty() &&
+        (!s.byte_predicate || render.rows.size()+1>=code.ops.size())) return {};
     rows=std::move(render.rows);
+    // Like field_stores, publish physical assignments without claiming
+    // a C result type or the contents of the entire return register.
+    if (s.physical_return()) return {};
     return std::move(render.result);
 }
 } // namespace dfa::native
