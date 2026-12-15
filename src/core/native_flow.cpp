@@ -369,7 +369,12 @@ Code discover(const Image &image, FlowRange r, std::span<const std::uint8_t> byt
     // A fall-through at the inferred boundary must not stop discovery of
     // other edges or replace a continuation inside the instruction budget.
     if (reached_entry && !code.resume) code.resume=regions.initial.second;
-    if (listing_only) return code;
+    if (listing_only) {
+        // The packed assembly cache retains transfer notes, not the table.
+        for (const auto &[ip,table]:code.switches)
+            if (table.pointer_slots) table.append_pointer_targets(code.transfers[ip]);
+        return code;
+    }
     std::sort(code.labels.begin(), code.labels.end());
     if (code.ops.size()>4096) {
         for (auto it=code.labels.begin(); it!=code.labels.end();) {
@@ -411,19 +416,28 @@ NativeAnswer assembly_page(const Image &image, FlowRange r, unsigned limit, unsi
     out.limited = last < count;
     out.lines.reserve(last - first);
     if (first < last) visit(first, last, [&](std::uint32_t ip, unsigned length,
-            std::optional<std::uint32_t> target,bool no_return) {
+            std::optional<std::uint32_t> target,bool no_return,const SwitchTable *table=nullptr) {
         auto text=format_flow_instruction(image,ip,length,target);
         append_transfer(transfers,ip,text);
+        if (table) table->append_pointer_targets(text);
         if (no_return) text+=" ; noreturn";
         out.lines.push_back({ip,std::move(text)});
     });
     return out;
 }
-NativeAnswer assembly_page(const Image &image, const AssemblyListing &code, FlowRange r, unsigned limit, unsigned skip) {
+template<class Listing>
+NativeAnswer assembly_page(const Image &image, const Listing &code, FlowRange r, unsigned limit, unsigned skip) {
     return assembly_page(image,r,limit,skip,code.ops.size(),code.partial,code.transfers,code.resume,[&](auto first, auto last, auto emit) {
         for (auto i=first; i<last; ++i) {
             const auto &op=code.ops[i];
-            emit(op.ip,op.length,direct(op),op.no_return && op.flow==Flow::Call);
+            const SwitchTable *table=nullptr;
+            if constexpr (requires { code.switches; }) {
+                if (op.flow==Flow::IndirectJump) {
+                    const auto t=code.switches.find(op.ip);
+                    if (t!=code.switches.end()) table=&t->second;
+                }
+            }
+            emit(op.ip,op.length,direct(op),op.no_return && op.flow==Flow::Call,table);
         }
     });
 }
@@ -1579,11 +1593,12 @@ FunctionView &FlowSession::State::display_for(FlowRange range,const FunctionCode
         edges+=table.aliases.empty() ? table.targets.size() : table.aliases.size();
     if (edges>65536) return function_for(range);
     code.jumps=src.jumps;
+    code.transfers=src.transfers;
     for (const auto &[ip,table]:src.switches) {
         auto &targets=code.jumps[ip];
         table.each_transfer([&](auto target,unsigned){targets.push_back(target);});
+        if (table.pointer_slots) table.append_pointer_targets(code.transfers[ip]);
     }
-    code.transfers=src.transfers;
     return display.emplace(range,std::move(code),0,false);
 }
 
@@ -2032,7 +2047,8 @@ std::optional<NativeAnswer> FlowSession::table_cases(FlowRange range,std::uint32
     std::size_t count;
     if (table) {
         count=table->targets.size();
-        out.scope=table->possible() ? "possible switch, other paths unresolved" : "switch";
+        out.scope=table->prefix ? "known slots, selector range unproven" :
+            table->possible() ? "possible switch, other paths unresolved" : "switch";
     } else if (slots && slots->preview.count) {
         count=slots->preview.count;
         out.scope="conditional table, selector range unproven";

@@ -133,7 +133,8 @@ void discover(const Image &image, std::uint32_t start, std::optional<std::uint32
                     }
                 }
             } else if (cat == ZYDIS_CATEGORY_UNCOND_BR) {
-                if (recover_switches && op.ins.raw.modrm.mod==3) {
+                if (recover_switches && (op.ins.raw.modrm.mod==3 ||
+                    (op.ins.raw.modrm.rm==4 && op.ins.raw.sib.scale==3))) {
                     if (!resolve_switch(inserted)) deferred.push_back(inserted);
                 } else if (!recover_switches) issue("unresolved indirect jump");
             }
@@ -234,7 +235,10 @@ void link_targets(FunctionCode &code) {
         const auto &table = item.second;
         table.each_transfer([&](auto target,auto count) {
             const auto it=code.ops.find(target);
-            if (it!=code.ops.end()) it->second.incoming+=count;
+            if (it!=code.ops.end()) {
+                it->second.incoming+=count;
+                if (target<=item.first) code.back_edge=true;
+            }
         });
     }
     for (const auto &[source,targets]:code.jumps)
@@ -1617,6 +1621,9 @@ NativeAnswer assembly_page(const ZydisFormatter &fmt, const Image &image, const 
                                                                          : "(unformatted instruction)";
         }
         append_transfer(code.transfers,ip,text);
+        if (!op.direct && op.ins.mnemonic==ZYDIS_MNEMONIC_JMP)
+            if (const auto it=code.switches.find(ip);it!=code.switches.end())
+                it->second.append_pointer_targets(text);
         if (op.no_return && op.ins.meta.category==ZYDIS_CATEGORY_CALL) text+=" ; noreturn";
         if (!compact || block || ip != after || op.incoming)
             answer.lines.push_back({ip, std::move(text)});

@@ -1,4 +1,4 @@
-"""Instruction-level regressions for x64 switches. The PE fixtures are data only."""
+"""Instruction-level regressions for x64 switches. The PE and ELF fixtures are data only."""
 import json
 import os
 from pathlib import Path
@@ -442,6 +442,191 @@ def run(exe, root):
                  dict(after="c1 e9 03", prefix="75 05"), dict(after="c1 e9 03", before="83 c2 01")):
         check(*relative(limit=15, **args), valid=False)
 
+    # Non-PIE absolute pointers. Slot 2 aliases slot 0 and the pointer just
+    # past the bound looks like a real case in the same function.
+    absolute_cases = (0x1048, 0x1050, 0x1048, 0x1060)
+
+    def absolute(prefix="0f b6 47 04 3c 03", after="", form="mem", branch=0x77,
+                 base=0x400000, cases=absolute_cases, writable=False):
+        code = bytearray.fromhex(prefix)
+        if branch:
+            code += bytes([branch, 0x40-len(code)-2])
+        code += bytes.fromhex(after)
+        address = struct.pack("<I", base+0x2000)
+        if form == "load":
+            code += bytes.fromhex("48 8b 14 c5") + address
+            tail = bytes.fromhex("ff e2")
+        elif form in ("rip", "imm"):
+            if form == "rip":
+                code += bytes.fromhex("48 8d 15")
+                code += struct.pack("<i", 0x1000-len(code)-4)
+            else:
+                code += b"\xba"+address
+            tail = bytes.fromhex("ff 24 c2")
+        else:
+            tail = bytes.fromhex("ff 24 c5") + address
+        jump = 0x1000+len(code)
+        data = elf_image(base)
+        data[0x200:0x280] = fixture(code+tail)[0x200:0x280]
+        for offset in (0x400, 0x500):
+            struct.pack_into("<Q", data, offset+24+16, 0x80)
+        for section, size in enumerate((0x80, 0x40, 48, 48), 1):
+            struct.pack_into("<Q", data, 0x700+section*64+32, size)
+        if writable:
+            struct.pack_into("<I", data, 64+2*56+4, 6)
+        struct.pack_into("<5Q", data, 0x300, *(base+ip for ip in (*cases, 0x1058)))
+        return data, jump
+
+    for form in ("mem", "load", "rip", "imm"):
+        check(*absolute(form=form), cases=absolute_cases)
+    check(*absolute(prefix="85 f6 74 08 0f b6 47 04 3c 03"), cases=absolute_cases, partial=True)
+    # An earlier basic block either copied the selector to the checked
+    # register or took the edge directly to the indexed jump.
+    check(*absolute(prefix="0f b7 47 04 89 c3 eb 02 cc cc 66 83 fb 03"), cases=absolute_cases)
+    check(*absolute(prefix="48 83 f8 03 76 02 c3 cc", branch=None), cases=absolute_cases)
+    for prefix in ("0f b7 47 04 89 cb eb 02 cc cc 66 83 fb 03", "48 89 f8 89 c3 eb 02 cc cc 66 83 fb 03"):
+        check(*absolute(prefix=prefix), valid=False)
+    check(*absolute(prefix="83 f8 03 76 02 c3 cc", branch=None), valid=False)
+    for options in (dict(prefix="48 83 f8 03"), dict(prefix="83 fe 03", after="89 f0"),
+                    dict(prefix="8d 47 f8 83 f8 04", branch=0x73),
+                    dict(prefix="89 ca c0 ea 02 80 f9 0f", after="0f b6 c2"),
+                    dict(prefix="83 e0 03 53 48 83 ec 08", branch=None),
+                    dict(prefix="83 e0 03", branch=None),
+                    dict(prefix="80 7f 04 03", after="0f b6 47 04"),
+                    dict(prefix="66 83 7f 04 03 89 d6", after="0f b7 47 04"),
+                    dict(prefix="83 7f 04 03 89 d6", after="48 8d 12 8b 47 04"),
+                    dict(prefix="0f b7 47 04 66 83 f8 03", base=0x120000)):
+        check(*absolute(**options), cases=absolute_cases)
+    for options in (dict(prefix="3c 03"), dict(prefix="83 f8 03"),
+                    dict(prefix="89 ca c0 ea 02 80 f9 0f", after="89 d0"),
+                    dict(prefix="89 ca c0 ee 02 80 f9 0f", after="0f b6 c2"),
+                    dict(prefix="80 e0 03", branch=None),
+                    dict(prefix="66 83 7f 04 03 89 d7", after="0f b7 47 04"),
+                    dict(prefix="83 7f 04 03 89 0e", after="8b 47 04"),
+                    dict(prefix="83 7f 04 03", after="40 b7 06 8b 47 04"),
+                    dict(after="ff c0"), dict(after="89 d8"), dict(writable=True),
+                    dict(cases=(0x1048, 0x2000, 0x1048, 0x1060))):
+        check(*absolute(**options), valid=False)
+
+    # A memory guard followed by a byte reload must take precedence over
+    # the generic 256-byte interpreter, even if every adjacent word is code.
+    data, jump = absolute(prefix="80 7f 04 03", after="0f b6 47 04")
+    data.extend(bytes(0x1800-len(data)))
+    struct.pack_into("<Q", data, 64+2*56+8, 0x1000)
+    struct.pack_into("<QQ", data, 64+2*56+32, 0x800, 0x800)
+    struct.pack_into("<QQ", data, 0x700+2*64+24, 0x1000, 0x800)
+    struct.pack_into("<256Q", data, 0x1000, *(0x400000+ip for ip in (*absolute_cases, *([0x1058]*252))))
+    check(data, jump, cases=absolute_cases)
+
+    # A byte selector with no explicit check may index the slots between
+    # two guarded tables. Keep the verified mappings available without
+    # borrowing the next table's entries or claiming a proven upper bound.
+    for adjacent, intact in ((True, True), (False, True), (True, False)):
+        data, _ = absolute(prefix="0f b6 47 04 3c 01")
+        data[0x210:0x21b] = bytes.fromhex("0f b6 57 05 ff 24 d5 10 20 40 00")
+        data[0x220:0x22f] = bytes.fromhex("0f b6 47 06 3c 01 77 18 ff 24 c5 20 20 40 00")
+        if not adjacent:
+            data[0x220] = 0xc3
+        slots = (0x1010, 0x1020, 0x1048 if intact else 0x2000, 0x1050, 0x1058, 0x1060)
+        struct.pack_into("<6Q", data, 0x300, *(0x400000+ip for ip in slots))
+        path.write_bytes(data)
+        replies = subprocess.check_output([exe, path, "--session", "--gpu=off"],
+            input=b"function-asm entry 128\nexplain 1014[*] 1\nnext\nexplain 1014[2] 3\nxref 1050\nxref 1058\n",
+            timeout=20)
+        listing, first, second, beyond, refs, next_table = map(json.loads, replies.splitlines())
+        found = adjacent and intact
+        assert ("selector range unproven" in listing["scope"]) == found, listing
+        assert (0x1050 in {r["rva"] for r in listing["lines"]}) == found, listing
+        assert [r["rva"] for r in refs["lines"]] == ([0x1014] if found else []), refs
+        assert [r["rva"] for r in next_table["lines"]] == ([0x1028] if adjacent else []), next_table
+        if found:
+            assert "selector range unproven" in first["scope"] and first["limited"], first
+            assert [r["rva"] for r in first["lines"]+second["lines"]] == list(slots[2:4]), second
+        assert "error" in beyond, beyond
+
+    # A direct branch connects cold labels in a second unwind/symbol
+    # range. Do not pull that whole range into the caller. A CALL alone
+    # does not establish that connection.
+    for branch in (True, False):
+        data, jump = absolute()
+        for offset in (0x400, 0x500):
+            struct.pack_into("<Q", data, offset+24+16, 0x50)
+            struct.pack_into("<QQ", data, offset+48+8, 0x401050, 0x30)
+        for section in (3, 4):
+            struct.pack_into("<Q", data, 0x700+section*64+32, 72)
+        data[0x240:0x246] = bytes([0xe9 if branch else 0xe8])+struct.pack("<i", 0x23)+b"\xc3"
+        data[0x268] = 0xc3
+        path.write_bytes(data)
+        result = subprocess.check_output([exe, path, "--session", "--gpu=off"],
+            input=f"function-asm entry 128\nexplain {jump:x}[*] 128\nxref 1050\n".encode(), timeout=20)
+        listing, table, refs = map(json.loads, result.splitlines())
+        assert all(r["rva"] < 0x1050 for r in listing["lines"]), listing
+        if branch:
+            assert [r["rva"] for r in table.get("lines", [])] == list(absolute_cases), table
+        else:
+            assert "no conditional mappings" in table.get("error", ""), table
+        assert [r["rva"] for r in refs["lines"]] == ([jump] if branch else []), refs
+
+    # One path restores the whole frame and jumps to another function.
+    # A different restoration order, an extra stack write or a branch
+    # into the prologue cannot close a provisional selector proof.
+    for saved, extra, restore, exact in (
+        ("53 55", "", "48 83 c4 08 5d 5b", True),
+        ("53 55", "", "48 83 c4 08 5b 5d", False),
+        ("53 55", "50", "48 83 c4 08 5d 5b", False),
+        ("53 55", "", "48 83 c4 18 5d 5b", False),
+        ("53 55", "75 f9", "48 83 c4 08 5d 5b", False),
+    ):
+        data, jump = absolute(prefix=saved+" 48 83 ec 08 "+extra+" 0f b7 47 04 eb 02 cc cc 66 83 f8 03")
+        for offset in (0x400, 0x500):
+            struct.pack_into("<Q", data, offset+24+16, 0x70)
+            struct.pack_into("<QQ", data, offset+48+8, 0x401070, 0x10)
+        for section in (3, 4):
+            struct.pack_into("<Q", data, 0x700+section*64+32, 72)
+        data[0x230:0x238] = bytes.fromhex(restore+" eb 38")
+        for offset in (0x40, 0x48, 0x50, 0x60):
+            data[0x200+offset:0x202+offset] = bytes([0xeb, (0x30-offset-2)&255])
+        data[0x270] = 0xc3
+        path.write_bytes(data)
+        listing, table = map(json.loads, subprocess.check_output([exe, path, "--session", "--gpu=off"],
+            input=f"function-asm entry 128\nexplain {jump:x}[*] 8\n".encode(), timeout=20).splitlines())
+        assert ("partial" not in listing["scope"]) == exact, listing
+        assert [r["rva"] for r in table.get("lines", [])] == list(absolute_cases), table
+        assert ("possible" not in table["scope"]) == exact, table
+
+    # Preserve pointers through all arms and loops. A write on just one
+    # arm must invalidate the merged input, including on the next iteration.
+    for loop in (False, True):
+        for clobber in (False, True):
+            data, jump = absolute(prefix="49 89 f8 41 0f b6 40 04 3c 03")
+            struct.pack_into("<Q", data, 24, 0)
+            for case in (0x48, 0x50, 0x60):
+                code = bytes.fromhex("41 8b 40 18")
+                if clobber and case == 0x50:
+                    code += bytes.fromhex("49 89 f0")
+                code += bytes([0xeb, ((3 if loop else 0x70)-case-len(code)-2) & 255])
+                data[0x200+case:0x200+case+len(code)] = code
+            data[0x270:0x275] = bytes.fromhex("41 8b 40 28 c3")
+            path.write_bytes(data)
+            fields = json.loads(subprocess.check_output([exe, path, "--session", "--gpu=off"],
+                                input=b"fields 1000 128\n", timeout=20))
+            text = str(fields["lines"])
+            assert ("arg1+0x18 read32" in text) == (not loop or not clobber), fields
+            assert ("arg1+0x28 read32" in text) == (not loop and not clobber), fields
+            assert "arg2+0x" not in text, fields
+
+    # A recursive arm that returns directly cannot change the inputs at a
+    # loop header. Routing its return back to the header kills volatile R8.
+    for back in (False, True):
+        data, jump = absolute(prefix="49 89 f8 41 0f b6 40 04 3c 03")
+        struct.pack_into("<Q", data, 24, 0)
+        data[0x248:0x24e] = bytes.fromhex("41 8b 40 18 eb b5")
+        data[0x250:0x257] = bytes.fromhex("e8 ab ff ff ff " + ("eb ac" if back else "c3 cc"))
+        path.write_bytes(data)
+        fields = json.loads(subprocess.check_output([exe, path, "--session", "--gpu=off"],
+                            input=b"fields 1000 128\n", timeout=20))
+        assert ("arg1+0x18 read32" in str(fields["lines"])) == (not back), fields
+
     # GCC and Clang x86-64 PIE, with one symbol covering all case labels.
     # Keep the eighth entry live and place another valid label just past it.
     def elf_switch(prefix, branch=0x77, sib=0x82):
@@ -638,6 +823,13 @@ def run(exe, root):
     struct.pack_into("<II", loop, 0x98 + 136, 0x20e0, 24)
     struct.pack_into("<4I", loop, 0x4e8, 0x20c0, 0x1090, 0x10a0, 0)
     check(loop, 0x1021)
+    # R8 is volatile. A direct leaf may preserve the hoisted table base,
+    # while even a byte write to R8B must invalidate that proof.
+    for leaf, partial in (("8d 41 0c c3", False), ("41 b0 01 c3", True)):
+        called = loop.copy()
+        called[0x248:0x24f] = bytes.fromhex("e8 43 00 00 00 eb c1")
+        called[0x290:0x294] = bytes.fromhex(leaf)
+        check(called, 0x1021, partial=partial)
     for offset, replacement in ((0x269, 0x28), (0x26a, 0x5e), (0x26c, 0x21), (0x24c, 0xca)):
         damaged = loop.copy()
         damaged[offset] = replacement

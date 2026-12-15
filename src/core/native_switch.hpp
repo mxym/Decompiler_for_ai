@@ -5,6 +5,8 @@
 
 namespace dfa::native {
 enum class SwitchView { Cases, Destinations };
+// A disp32-only table has no base register to prove or carry around a loop.
+inline constexpr unsigned fixed_switch_base=16;
 struct SwitchTable {
     std::uint32_t compare;
     std::optional<std::uint32_t> otherwise;
@@ -13,6 +15,10 @@ struct SwitchTable {
     std::vector<std::uint32_t> targets;
     std::uint32_t alternate_entry = 0; // An actual entry beyond proof_start, if present.
     bool partial_paths = false;
+    bool prefix = false;
+    // Physical extent stays independent of selector aliases and of the
+    // deduplicated destination view used by the reverse index.
+    std::uint32_t pointer_base=0, pointer_slots=0;
     unsigned distinct_targets = 0;
     // First subscript of each subsequent eight-group output row.
     std::vector<std::uint32_t> case_pages;
@@ -32,6 +38,7 @@ struct SwitchTable {
         }
     }
     bool possible() const { return alternate_entry || partial_paths; }
+    void append_pointer_targets(std::string &out) const;
     // Exact instructions whose memory operands were proven to read
     // immutable table data. Other loads in the block remain observable.
     std::uint32_t table_load=0,remap_load=0;
@@ -39,7 +46,11 @@ struct SwitchTable {
 void switch_coverage(const Image &image,std::map<std::uint32_t,SwitchTable> &tables,std::string &partial,
                      std::uint32_t first,std::uint32_t last);
 
-struct SwitchBound { std::uint32_t base, maximum; bool partial; };
+struct SwitchBound {
+    std::uint32_t base, maximum;
+    bool partial;
+    std::uint32_t taken_entry=0;
+};
 // Only a candidate until switch_coverage checks the entire recovered graph.
 std::optional<std::uint32_t> switch_base(const Image &image,std::uint32_t start,std::uint32_t end,
     std::uint32_t load,unsigned base,const std::map<std::uint32_t,SwitchTable> *known=nullptr);
