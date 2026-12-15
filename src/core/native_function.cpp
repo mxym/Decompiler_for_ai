@@ -1,5 +1,6 @@
 #include "native_function.hpp"
 #include "native_field_listing.hpp"
+#include "native_exception.hpp"
 #include "native_stored_bytes.hpp"
 #include "native_choices.hpp"
 #include "native_call.hpp"
@@ -5688,9 +5689,25 @@ void forwarded_fields(const Image &image,const Project &types,FunctionCode &pare
 }
 } // namespace
 
+// A cleanup entry must be separate from every decoded normal instruction,
+// including the interior of an instruction. Reject resumable paths and
+// unrecognized handler layouts, even if their unwind offsets look familiar.
+static bool separate_cleanup(const FunctionCode &code,const ExceptionPaths &paths) {
+    if (!paths.cleanup_only || paths.paths.empty() || (!paths.msvc_roots && !paths.gnu_roots)) return false;
+    for (const auto &path:paths.paths) {
+        if (!path.entry || !path.continuations.empty() || path.filter) return false;
+        const auto next=code.ops.upper_bound(path.entry);
+        if (next==code.ops.begin()) continue;
+        const auto &[ip,op]=*std::prev(next);
+        if (path.entry-ip<op.ins.length) return false;
+    }
+    return true;
+}
+
 NativeAnswer explain_function(const Image &image, std::uint32_t start, std::optional<std::uint32_t> end,
                               NativeMode mode, std::uint32_t limit, std::uint32_t skip, RecentFunction *recent, bool fragment,
-                              bool *large,BodyFormat format,const FlowListing *listing,FieldCache *cache) {
+                              bool *large,BodyFormat format,const FlowListing *listing,FieldCache *cache,
+                              const ExceptionPaths *exception_paths) {
     NativeAnswer error;
     if (image.at(start, true).empty()) {
         error.error = "address has no executable file bytes";
@@ -5983,7 +6000,11 @@ NativeAnswer explain_function(const Image &image, std::uint32_t start, std::opti
         const bool complete=!code.fragment && !code.overlap && code.partial.empty() && code.ops.begin()->first==start;
         if (complete && types) bind_stack_inputs(image,*types,code);
         body.emplace(plan_body(image,code,start,mode==NativeMode::Explain && !go));
-        if (complete && !go) compact_frame(image,code,*body);
+        if (complete && !go) {
+            if (exception_paths && !image.project && !code.inferred && !code.windowed && code.bound)
+                code.separate_cleanup=separate_cleanup(code,*exception_paths);
+            compact_frame(image,code,*body);
+        }
     }
     const bool first_explain=mode==NativeMode::Explain && !body->alternatives_checked;
     // Share the helper cache and one instruction budget across both

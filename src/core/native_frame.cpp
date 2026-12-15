@@ -214,6 +214,8 @@ bool checked_slots(const Image &image,const FunctionCode &code,unsigned all,bool
     if (!allocated || seen!=all) return false;
     for (auto &op:proof) if (op.kind==Op::Save) op.value+=pushed+allocated;
     const auto &[last,op]=*code.ops.rbegin();
+    if (code.separate_cleanup)
+        return code.bound && std::uint64_t(last)+op.ins.length<=*code.bound && image.matches_cleanup_frame(start,*code.bound,proof);
     return image.matches_frame(start,last+op.ins.length,proof);
 }
 
@@ -589,7 +591,7 @@ std::vector<U32> frame_rows(const Image &image,const FunctionCode &code,Callees 
                     // An external throw arm has no normal successor. Only
                     // fall through with a complete Win64 call frame. Never
                     // hide stack state passed to the exit as an argument.
-                    if (!fixed || slots || state.closing || state.padding || op.exit_stack ||
+                    if (!fixed || slots || code.separate_cleanup || state.closing || state.padding || op.exit_stack ||
                         state.active!=all || state.allocation<32 || (state.count*8+state.allocation)%16!=8)
                         return {};
                     detached=true;

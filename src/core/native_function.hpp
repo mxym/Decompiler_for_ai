@@ -238,6 +238,7 @@ struct FunctionCode {
     Breakpoints breakpoints = Breakpoints::Unknown;
     bool switch_limited = false;
     bool switch_edges_closed = false;
+    bool separate_cleanup = false;
     // A one-byte breakpoint may resume at the following instruction.
     // If it is already decoded, local comparisons have known inputs.
     // Scheduling and call grouping require stronger control-flow facts.
@@ -457,10 +458,12 @@ struct RecentFunction {
 };
 std::vector<NativeLine> switch_outline(const std::map<std::uint32_t,SwitchTable> &tables,bool wide_only,
                                        const std::function<bool(std::uint32_t)> &reached,FlowRange primary={});
+struct ExceptionPaths;
 NativeAnswer explain_function(const Image &image, std::uint32_t start, std::optional<std::uint32_t> end,
                               NativeMode mode, std::uint32_t limit, std::uint32_t skip, RecentFunction *recent = nullptr,
                               bool fragment = false, bool *large = nullptr,BodyFormat format={},
-                              const FlowListing *listing=nullptr,FieldCache *cache=nullptr);
+                              const FlowListing *listing=nullptr,FieldCache *cache=nullptr,
+                              const ExceptionPaths *exception_paths=nullptr);
 
 // Each function keeps its row offsets. All large functions in the session
 // share the heavier decoded windows, including their reusable operand pools.

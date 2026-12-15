@@ -21,6 +21,8 @@ struct ExceptionPaths {
     bool gnu_roots = false;
     bool seh_roots = false;
     bool msvc_roots = false;
+    // Actual handler actions, independent of the amount of text requested.
+    bool cleanup_only = false;
     NativeAnswer page(unsigned limit,unsigned skip) const;
 };
 // One pass over one image's .pdata. Only cache personality identities:

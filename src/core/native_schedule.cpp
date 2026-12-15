@@ -6,6 +6,7 @@
 #include <iterator>
 #include <memory_resource>
 #include <unordered_map>
+#include <utility>
 
 namespace dfa::native {
 namespace {
@@ -2079,6 +2080,23 @@ std::optional<Layout> choose(Graph &graph,unsigned root,Cost &old,Accept accept,
         }
     }
     if (!changed) return {};
+    // One physical epilogue saves no repeated restores. Its shared rule
+    // belongs near the top, so price that text before displacing useful
+    // rows. Reuse the partition, expression cache and successor order.
+    if (best.returns && graph.restores.size()==1) {
+        auto &shortcut=graph.blocks[graph.restores.front().block].shortcut;
+        const auto saved=std::exchange(shortcut,none);
+        Layout ordinary(graph,96);
+        ordinary.marked[0]=code.ops.begin()->second.non_branch_entry;
+        if (ordinary.improve(old,best.cost.jumps)) {
+            ordinary.inline_status(exits);
+            ordinary.refine(old,exits);
+            const auto &a=ordinary.cost,&b=best.cost;
+            const auto cost=b.score()+graph.on_ret.size()/2;
+            if (a.jumps<=b.jumps && a.score()<=cost && ordinary.keeps_transfers()) return ordinary;
+        }
+        shortcut=saved;
+    }
     return best;
 }
 

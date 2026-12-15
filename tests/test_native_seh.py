@@ -1,13 +1,12 @@
 """Win64 invoice settlement. Inspect the generated PE bytes without executing them."""
 import os
-from pathlib import Path
 import struct
 import sys
 import tempfile
+from pathlib import Path
 
 from test_native_callsite import run, text
 from test_native_query import image
-
 
 INNER = (0x100d, 0x1018, 0x1080, 0x1018)
 OUTER = (0x100d, 0x1032, 1, 0x1032)
@@ -266,6 +265,52 @@ def check(exe, root):
 
     def targets(answer):
         return [item["rva"] for item in answer["lines"]]
+
+    # Keep the normal frame and the exception entry in different graphs.
+    # The cleanup follows RET in the same PE extent for GNU and has a
+    # separate funclet in the MSVC case. Both can describe the same RSP.
+    def isolated_cleanup(msvc=False):
+        data = cpp_invoice(3) if msvc else gnu_invoice()
+        data[0x200:0x220] = bytes.fromhex(
+            "53 48 83 ec 30 8b 49 04 89 4c 24 20 e8 8f 00 00 00 "
+            "8b 44 24 20 48 83 c4 30 5b c3").ljust(32, b"\xcc")
+        data[0x440:0x448] = bytes.fromhex("19 05 02 00 05 52 01 30")
+        if msvc:
+            struct.pack_into("<7I", data, 0x450, 0x19930522, 1, 0x2070, 0, 0, 3, 0x20d0)
+            struct.pack_into("<II", data, 0x470, 0xffffffff, 0x1050)
+            for i, (at, state) in enumerate([(0x1000, -1), (0x100c, 0), (0x1011, -1)]):
+                struct.pack_into("<Ii", data, 0x4d0+i*8, at, state)
+        else:
+            data[0x44c:0x454] = bytes.fromhex("ff ff 01 04 0c 05 20 00")
+        return data
+
+    for msvc, cleanup in ((False, 0x1020), (True, 0x1050)):
+        data = isolated_cleanup(msvc)
+        expected, paths, raw, full = query(
+            data, "explain entry", "handlers entry", "function-asm entry", "decompile entry")
+        assert targets(paths) == [cleanup] and "cleanup" in text(paths)
+        assert "normal flow" in expected["scope"] and "rsp=entry.rsp-56" in expected["scope"], expected
+        assert "[rsp+32]" in text(expected) and "push" not in text(expected)
+        assert all("push" in text(view) and "pop" in text(view) for view in (raw, full))
+        for primer in ("explain entry 50 0 1000", "decompile entry 50 0 1000", "handlers entry", "fields entry"):
+            _, again, first, follow, direct = query(
+                data, primer, "explain entry", "explain entry 1", "next", "explain entry 1 1")
+            assert again == expected and targets(first) == [0x1005] and follow == direct, (primer, again)
+        wrong = data.copy()
+        wrong[0x445] = 0x62
+        assert "push" in text(query(wrong, "explain entry")[0])
+
+    # The same stack layout is insufficient if the landing pad overlaps
+    # a normal instruction, inside or at its first byte, or a catch exists.
+    for pos in (0x01, 0x05, 0x07, 0x0c, 0x0d, 0x11, 0x1a):
+        data = isolated_cleanup()
+        data[0x452] = pos
+        assert "push" in text(query(data, "explain entry")[0]), pos
+    data = isolated_cleanup()
+    data[0x44c:0x45c] = bytes.fromhex("ff 9b 11 01 08 0c 05 20 01 20 06 28 00 01 00 00")
+    data[0x228:0x22e] = bytes.fromhex("ff 15 92 12 00 00")
+    paths, normal = query(data, "handlers entry", "explain entry")
+    assert "catch" in text(paths) and "push" in text(normal), (paths, normal)
 
     # The query address can be the dispatch instruction, while the body
     # starts in a different protected interval (or outside every interval).
@@ -599,8 +644,8 @@ def check(exe, root):
     # Two compiler spellings of the phase selection. Both read the
     # exception flags through RBP and the gate through HandlerData.
     for gate in ("8b 45 04 24 66 f6 d8 b8 01 00 00 00 45 1b c9 41 f7 d9 44 03 c8 44 85 4b 04",
-                 "44 8b 5b 04 41 b8 01 00 00 00 44 8b 55 04 41 8b c3 41 23 c0 41 83 e3 02 "
-                 "41 80 e2 66 44 0f 44 d8 45 85 db"):
+                 ("44 8b 5b 04 41 b8 01 00 00 00 44 8b 55 04 41 8b c3 41 23 c0 41 83 e3 02 "
+                  "41 80 e2 66 44 0f 44 d8 45 85 db")):
         guarded = delegate(returning, gate)
         guarded[0x5d0] = 2
         rows, refs = query(guarded, "handlers entry", "xref 10b0")

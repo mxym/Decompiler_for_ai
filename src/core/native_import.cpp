@@ -123,8 +123,10 @@ struct FixedLayout {
     RuntimeRow row;
     unsigned prologue,alloc_end,bytes;
 };
+enum class FrameCheck { Ordinary, Standalone, Cleanup };
 std::optional<FixedLayout> fixed_layout(const Image &image,std::uint32_t site,std::span<const Image::FrameOp> proof,
-                                        bool standalone=false) {
+                                        FrameCheck check=FrameCheck::Ordinary) {
+    const bool standalone=check==FrameCheck::Standalone;
     using Op=Image::FrameOp;
     const auto table=runtime_table(image);
     const auto next=next_runtime(table,site);
@@ -139,7 +141,11 @@ std::optional<FixedLayout> fixed_layout(const Image &image,std::uint32_t site,st
         !unwind_info(image,row).valid) return {};
     if (proof.empty()) {
         if (site-row.begin<info[1] || (standalone && info[0]!=1)) return {};
-    } else if (row.begin!=site || info[0]!=1 || info[1]>row.end-row.begin || proof.size()>19) return {};
+    } else {
+        if (row.begin!=site || info[1]>row.end-row.begin || proof.size()>19) return {};
+        const bool handler=(info[0]>>3)!=0;
+        if (handler!=(check==FrameCheck::Cleanup)) return {};
+    }
     // A Win64 prologue saves at most eight integer and ten vector registers
     // and makes one allocation. Match each decoded operation exactly once.
     unsigned used=0,sub=0;
@@ -199,7 +205,7 @@ std::optional<FixedLayout> fixed_layout(const Image &image,std::uint32_t site,st
 
 bool throw_leaves_frame(const Image &image,std::uint32_t begin,std::uint32_t end) {
     if (begin>=end || image.pe.exception.size%12 || runtime_table(image).size()!=image.pe.exception.size) return false;
-    const auto frame=fixed_layout(image,end-1,{},true);
+    const auto frame=fixed_layout(image,end-1,{},FrameCheck::Standalone);
     if (!frame || frame->row.begin!=begin || frame->row.end!=end || !image.contiguous_code(begin,end-begin)) return false;
     // Shrink-wrapped saves can extend the prologue across a branch or a
     // call. Verify the frame allocation itself at an instruction boundary.
@@ -223,6 +229,12 @@ bool throw_leaves_frame(const Image &image,std::uint32_t begin,std::uint32_t end
 bool Image::matches_frame(std::uint32_t begin,std::uint32_t end,std::span<const FrameOp> proof) const {
     if (proof.empty()) return false;
     const auto layout=fixed_layout(*this,begin,proof);
+    return layout && layout->row.end==end && contiguous_code(begin,layout->prologue);
+}
+
+bool Image::matches_cleanup_frame(std::uint32_t begin,std::uint32_t end,std::span<const FrameOp> proof) const {
+    if (proof.empty()) return false;
+    const auto layout=fixed_layout(*this,begin,proof,FrameCheck::Cleanup);
     return layout && layout->row.end==end && contiguous_code(begin,layout->prologue);
 }
 

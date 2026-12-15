@@ -958,6 +958,7 @@ ExceptionPaths fh4(const Image &im,const Image::RuntimePiece &fn,std::uint32_t i
     // borrow ranges or a continuation base from the parent. A separated
     // function requires a matching chain and explicit image-relative PCs.
     out.msvc_roots=named && !(flags&3);
+    out.cleanup_only=out.msvc_roots && !tb;
     const bool parent=out.msvc_roots && located_state && tb && fn.entry==fn.begin && fn.entry_end==fn.end;
     bool no_slots=false;
     const bool separated=split!=SplitMap::Unverified;
@@ -1155,6 +1156,7 @@ ExceptionPaths fh3(const Image &im,const Image::RuntimePiece &fn,std::uint32_t i
     }
     ExceptionPaths out{"MSVC FH3"};
     out.msvc_roots=named;
+    out.cleanup_only=named && !count;
     if (count) {
         std::vector<TryBlock> blocks;
         auto tries=data(im,tb);
@@ -1820,6 +1822,7 @@ ExceptionPaths lsda(const Image &im,const Image::RuntimePiece &fn,bool named,boo
     }
     require(named || peer || typed_catch);
     out.gnu_roots=named || peer || typed_catch;
+    out.cleanup_only=out.gnu_roots && !typed_catch;
     if (!roots_only) {
         HandlerExits exits{im,4096,&out.paths};
         GnuRoutes routes{im,fn};

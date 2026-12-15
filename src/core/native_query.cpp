@@ -1052,7 +1052,10 @@ NativeAnswer query_image(const native::Image &image, const std::filesystem::path
         auto result=native::explain_function(image,start,end,mode,limit,skip,recent ? &*slot : nullptr,start!=entry,
                                               whole && mode!=NativeMode::Fields ? &large : nullptr,
                                               {request.overview && from.empty() && !case_index,request.terse_blocks},listing,
-                                              history ? &history->helpers : nullptr);
+                                              history ? &history->helpers : nullptr,
+                                              handler && owner && owner->entry==start && owner->begin==start &&
+                                              owner->end==end && owner->entry_end==end && mode!=NativeMode::Fields
+                                                  ? &exceptions.get(*owner) : nullptr);
         if (large) {
             if (recent) {
                 // A full-function listing replaces this 4096-instruction probe.
