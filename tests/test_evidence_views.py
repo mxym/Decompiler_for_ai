@@ -507,6 +507,28 @@ def check(exe, root):
     assert len(explicit["functions"])==2,explicit
     assert session("asm entry 2\ncalls entry\nasm 4097 1\n")[-1]==hex_page
 
+    # A 4097-row compact batch has anchors but does not enter the bounded
+    # history. Its very last address (8208) also names real code as hex.
+    data, entries = program([b"\x90"*4096+b"\xc3", b"\xc3", b"\xcc"*(0x8200-0x2020), b"\x90"*8+b"\xc3"])
+    assert entries == [0x1000, 8208, 0x2020, 0x8200]
+    path.write_bytes(data)
+    wide = "function-asm entry,0x2010 4096\n"
+    commands = (wide+"function-asm @1,8208,4096 1\nasm 0x1000..8208 1\n"
+                "function-asm @1,0x1000,8208,8208 1\nexplain 8208[0]\n"
+                "function-asm @4097,dec:8208,0x8208,8209 1\n")
+    wide_page, later, endpoint, repeated, selector, explicit = map(
+        json.loads, run("--session-compact", commands=commands).stdout.splitlines())
+    assert sum(len(x["answer"]["lines"]) for x in wide_page["functions"]) == 4097
+    for error in (later, endpoint, repeated, selector):
+        assert "dec:8208" in error["error"] and "0x8208" in error["error"], error
+    assert [x["answer"]["lines"][0]["rva"] for x in explicit["functions"][:3]] == [8208, 8208, 0x8200]
+    assert len(explicit["functions"]) == 4
+    _, error, tail, fresh = map(json.loads, run("--session-compact", commands=
+        wide+"function-asm @1,8208 1\nnext\nasm 8208 1\n").stdout.splitlines())
+    assert "dec:8208" in error["error"]
+    assert tail["functions"][0]["answer"]["lines"][0]["rva"] == 0x2000
+    assert fresh["lines"][0]["rva"] == 0x8208
+
     # GCC can hoist a jump table LEA before a loop. The back edge skips the
     # LEA but executes both the selector load and the unsigned guard again.
     # Clobbering the base on just one case or skipping the guard must keep

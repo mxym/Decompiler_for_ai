@@ -9,6 +9,7 @@
 #include <iomanip>
 #include <iostream>
 #include <limits>
+#include <optional>
 #include <string_view>
 #include <unordered_set>
 
@@ -291,6 +292,7 @@ struct SessionAddresses {
     unsigned outline_rows = 0;
     bool offsets = false;
     struct Page { std::vector<std::uint64_t> numbers; bool offsets = false; };
+    static constexpr std::size_t compact_history_limit=4096;
     std::array<Page,8> recent;
     std::size_t next_page = 0;
 
@@ -310,7 +312,7 @@ struct SessionAddresses {
             for (const auto &line : function.lines) rows.push_back({line.rva, {}});
         // Compact instruction pages expose decimal RVAs too. Remember them
         // across mode changes without retaining arbitrarily large batches.
-        if (!rows.empty() && (offsets || site_rows(mode) || (compact && rows.size()<=4096))) {
+        if (!rows.empty() && (offsets || site_rows(mode) || (compact && rows.size()<=compact_history_limit))) {
             auto &page=recent[next_page++ % recent.size()];
             page.numbers.clear();
             page.offsets=offsets;
@@ -362,37 +364,58 @@ struct SessionAddresses {
         out=storage;
         return {};
     }
-    std::string ambiguous_number(std::string_view token,bool check_rows) const {
-        const bool offset=token.starts_with("off:");
-        if (offset) token.remove_prefix(4);
+    static std::string_view take_address(std::string_view &input,bool compact) {
+        const auto end=separator(input);
+        const auto token=input.substr(0,end);
+        if (!compact || end==input.npos) input={};
+        else input.remove_prefix(end+(input[end]==',' ? 1u : 2u));
+        return compact ? token.substr(0,token.find('[')) : token;
+    }
+    static std::optional<std::uint64_t> bare_decimal(std::string_view token) {
         if (token.size()<2 || token.front()<'1' || token.front()>'9') return {};
         std::uint64_t decimal;
         const auto r=std::from_chars(token.data(),token.data()+token.size(),decimal,10);
         if (r.ec!=std::errc{} || r.ptr!=token.data()+token.size()) return {};
-        bool file=offsets;
-        if (!check_rows || (offset && !offsets) ||
-            std::none_of(rows.begin(),rows.end(),[&](const Address &a){return a.n==decimal;})) {
-            const auto page=std::find_if(recent.begin(), recent.end(), [&](const Page &p) {
-                return (!offset || p.offsets) && std::binary_search(p.numbers.begin(),p.numbers.end(),decimal);
-            });
-            if (page==recent.end()) return {};
-            file=page->offsets;
-        }
-        return "ambiguous address: previous JSON "+std::string(file ? "off:dec:" : "dec:")+std::string(token)+
-               " or hexadecimal "+(offset ? "off:0x" : "0x")+std::string(token);
+        return decimal;
     }
     std::string ambiguity(std::string_view input,bool compact) const {
-        // Check subsequent list elements against the bounded, sorted pages.
-        // Re-scanning every previous instruction for every argument is quadratic.
+        // Oversized batches have @N anchors but no sorted history page. For
+        // a list or range, check just the requested numbers in one pass.
+        // Keep input order for diagnostics and keep offsets separate from RVAs.
+        std::optional<std::unordered_set<std::uint64_t>> absent;
+        if (compact && !offsets && rows.size()>compact_history_limit && separator(input)!=input.npos) {
+            for (auto rest=input;!rest.empty();) {
+                if (const auto n=bare_decimal(take_address(rest,true))) {
+                    if (!absent) absent.emplace();
+                    absent->insert(*n);
+                }
+            }
+            if (absent) for (const auto &row:rows) {
+                absent->erase(row.n);
+                if (absent->empty()) break;
+            }
+        }
         bool first=true;
         while (!input.empty()) {
-            const auto end=separator(input);
-            auto token=input.substr(0,end);
-            if (compact) token=token.substr(0,token.find('['));
-            auto error=ambiguous_number(token,first);
-            if (!error.empty() || !compact || end==input.npos) return error;
-            input.remove_prefix(end+(input[end]==',' ? 1u : 2u));
+            auto token=take_address(input,compact);
+            const bool offset=token.starts_with("off:");
+            if (offset) token.remove_prefix(4);
+            const auto decimal=bare_decimal(token);
+            const bool scan=first;
             first=false;
+            if (!decimal) continue;
+            const bool current=(!offset || offsets) && (absent ? !absent->contains(*decimal) :
+                scan && std::any_of(rows.begin(),rows.end(),[&](const Address &a){return a.n==*decimal;}));
+            bool file=offsets;
+            if (!current) {
+                const auto page=std::find_if(recent.begin(),recent.end(),[&](const Page &p) {
+                    return (!offset || p.offsets) && std::binary_search(p.numbers.begin(),p.numbers.end(),*decimal);
+                });
+                if (page==recent.end()) continue;
+                file=page->offsets;
+            }
+            return "ambiguous address: previous JSON "+std::string(file ? "off:dec:" : "dec:")+std::string(token)+
+                   " or hexadecimal "+(offset ? "off:0x" : "0x")+std::string(token);
         }
         return {};
     }
