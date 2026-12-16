@@ -1102,6 +1102,29 @@ void forward_calls(const Image &image,FunctionCode &code,FunctionBody &body,U32 
     }
 }
 
+constexpr unsigned preparation_budget=24;
+struct RemainingCallRows {
+    using Iter=std::vector<BodyRow>::const_iterator;
+    Iter current,end,counted_from;
+    std::optional<unsigned> remaining;
+
+    static bool may_call(const BodyRow &row) {
+        // This upper bound uses properties that stay stable when an
+        // observed call changes the kind of its row.
+        return row.op && row.op->direct && !row.op->linked() && row.op->ins.mnemonic==ZYDIS_MNEMONIC_CALL &&
+            row.op->ins.length==5 && row.region==RegionForm::None;
+    }
+
+    unsigned reserved() {
+        const auto after=std::next(current);
+        if (remaining)
+            *remaining-=static_cast<unsigned>(std::count_if(counted_from,after,may_call));
+        else remaining=static_cast<unsigned>(std::count_if(after,end,may_call));
+        counted_from=after;
+        return *remaining*preparation_budget;
+    }
+};
+
 // A symbol may encode a slot the callee never reads. Require fresh
 // preparation on every incoming path before using such a slot. This is
 // separate from the callee's direct evidence of a physical register read.
@@ -1261,14 +1284,14 @@ public:
     }
 
     bool other_preparation(Iter at,const CallInputs &inputs,std::span<const Reg> args,unsigned &budget,
-                           bool padded_extent=false);
+                           bool padded_extent=false,RemainingCallRows *later=nullptr);
 };
 
 // A fresh write to another ABI register or the first outgoing stack
 // slot can establish a layout conflict. Retain the physical sequence
 // when a stack store initializes a temporary passed through a register.
 bool CallDefinitions::other_preparation(Iter at,const CallInputs &layout,std::span<const Reg> args,unsigned &budget,
-                                        bool padded_extent) {
+                                        bool padded_extent,RemainingCallRows *later) {
     const bool sysv=image.sysv_abi();
     const auto al=sysv && !layout.encoded ? bit(ZYDIS_REGISTER_RAX) : 0u;
     unsigned extra=al,pointers=0;
@@ -1293,9 +1316,16 @@ bool CallDefinitions::other_preparation(Iter at,const CallInputs &layout,std::sp
         bool stack_read=false,stack_write=false,stack_address=false;
     };
     const auto first=sysv ? 0 : 32;
-    unsigned work=24;
+    unsigned work=preparation_budget;
     const auto scan=[&](auto &self,Iter pos,unsigned left,Preparation flow) -> bool {
         while (left && pos!=code.ops.begin()) {
+            // Continue this same proof only after setting aside the
+            // ordinary allowance for every later candidate in the body.
+            if (!work && budget && later) {
+                const auto reserve=later->reserved();
+                later=nullptr;
+                if (budget>reserve) work=std::min(budget-reserve,40u);
+            }
             if (!budget || !work) return true;
             --left;
             --work;
@@ -1518,8 +1548,10 @@ void observed_calls(const Image &image,FunctionCode &code,FunctionBody &body,U32
         // physical input display even if its result is unused or unknown.
         return !declaration->name.empty() && declaration->count==input.count && declaration->widths==input.bits;
     };
-    for (auto &row:body.rows) {
+    RemainingCallRows later{body.rows.cbegin(),body.rows.cend(),body.rows.cend(),{}};
+    for (auto row_at=body.rows.begin();row_at!=body.rows.end();++row_at) {
         if (!sites) break;
+        auto &row=*row_at;
         const bool setup=row.kind==BodyRowKind::CallSetup;
         if (row.region!=RegionForm::None ||
             (!setup && row.kind!=BodyRowKind::Statement && row.kind!=BodyRowKind::ShortAssembly) ||
@@ -1570,8 +1602,11 @@ void observed_calls(const Image &image,FunctionCode &code,FunctionBody &body,U32
                         (open_caller && !local_inputs) ||
                         (input.bounded_body && !bounded_call_preparation(image,code,entry,call));
         if (open_caller) site.forwarded={};
-        if (!site.incomplete && (!input.encoded || input.corroborate))
-            site.incomplete=definitions.other_preparation(call,input,args,other_budget,tail);
+        if (!site.incomplete && (!input.encoded || input.corroborate)) {
+            const bool use_remaining=code.partial.empty() && input.encoded && input.count<args.size();
+            if (use_remaining) later.current=row_at;
+            site.incomplete=definitions.other_preparation(call,input,args,other_budget,tail,use_remaining ? &later : nullptr);
+        }
         if (!site.inputs && (site.incomplete || setup)) continue;
         const auto leading=setup ? (row.entry_inputs>>update_shift)&3u : 0u;
         site.sequence_setup=setup && (row.entry_inputs>>prefix_shift);
@@ -1781,7 +1816,7 @@ bool accepts_call_projection(const Image &image,const FunctionCode &code,U32 ent
     CallInputs physical;
     physical.bits=widths;
     physical.count=count;
-    unsigned budget=24;
+    unsigned budget=preparation_budget;
     return !CallDefinitions(image,code,entry).other_preparation(at,physical,args,budget);
 }
 

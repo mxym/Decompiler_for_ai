@@ -949,6 +949,58 @@ def check_padded_call_extent(exe, root):
         assert "edx=39" in text(brief) and line in text(brief), (extra,brief)
 
 
+def check_predecessor_preparation_budget(exe, root):
+    path = root/"branch-preparation.dll"
+    target,caller = 0x1010,0x1020
+
+    def fixture(extra="", stack=False, following=0):
+        label = b"_ZN4Bill8subtotalEiiii" if stack else b"_ZN4Bill8subtotalEPi"
+        callee = bytes.fromhex("8d 04 11 44 01 c0 44 01 c8 c3" if stack else "31 d2 8b 01 c3")
+        body = bytearray.fromhex("48 83 ec 38")
+        for i,condition in enumerate(bytes.fromhex("c0 db f6")):
+            first = bytes.fromhex("41 bb 13000000")
+            second = bytes.fromhex("41 bb 29000000" + (" "+extra if i==2 else ""))
+            body += bytes([0x85,condition,0x74,len(first)+2])+first+bytes([0xeb,len(second)])+second
+        body += bytes.fromhex("48 8b 4b 08 89 43 0c")
+        call = caller+len(body)
+        body += b"\xe8"+struct.pack("<i",target-call-5)
+        for _ in range(following):
+            body += bytes.fromhex("48 89 d9")
+            body += b"\xe8"+struct.pack("<i",target-caller-len(body)-5)
+        body += bytes.fromhex("48 83 c4 38 c3")
+        data,entries = program([b"\xc3",callee,body,b"\xc3"])
+        assert entries[:3]==[0x1000,target,caller]
+        struct.pack_into("<II",data,0x8c,len(data),1)
+        data += struct.pack("<IIIhHBBI",0,4,0x10,1,0x20,2,0,5+len(label))+label+b"\0"
+        path.write_bytes(data)
+        return call
+
+    line = "Bill::subtotal(rcx) /* +0x1010 */"
+    for extra in ("","49 89 f8"):  # R8 is outside the alternative two-slot layout
+        call = fixture(extra)
+        brief,expanded,transfers = run(exe,path,["explain 1020 40","decompile 1020 40","calls 1020"])
+        assert line in text(brief) and "mem32[rbx+12] = eax;" in text(expanded), (brief,expanded)
+        assert "call(_ZN4Bill8subtotalEPi);" in text(expanded) and transfers["lines"][0]["rva"]==call, transfers
+        offset = text(brief).splitlines().index(line)
+        cold,raw,again = run(exe,path,[f"explain 1020 1 {offset}","asm @1 1","explain 1020 40"])
+        assert text(cold)==line and text(again)==text(brief), (cold,again)
+        assert cold["lines"][0]["rva"]==raw["lines"][0]["rva"]==call and text(raw).startswith("call "), raw
+
+    # Keeping the width of an extra write and the true outgoing stack
+    # store prevents independent predecessor paths from closing the call.
+    for extra,stack in (("48 89 fa",False),("ba 37000000",False),("b2 37",False),("c7 44 24 20 37000000",True)):
+        fixture(extra,stack)
+        brief, = run(exe,path,["explain 1020 40"])
+        assert "call +0x1010 -> Bill::subtotal" in text(brief) and "subtotal(" not in text(brief), brief
+
+    # Forty-two later candidates consume the remainder of the original
+    # allowance in the worst case. Their ordinary proof stays available.
+    fixture(following=42)
+    brief, = run(exe,path,["explain 1020 256"])
+    assert "call +0x1010 -> Bill::subtotal" in text(brief) and line not in text(brief), brief
+    assert text(brief).count("subtotal(rbx) /* +0x1010 */")==42, brief
+
+
 def check_indexed_call_evidence(exe, root):
     from test_native_debug import metadata, with_pe
 
@@ -2013,6 +2065,7 @@ if __name__ == "__main__":
         check_prepared_inputs(Path(sys.argv[1]).resolve(), Path(tmp))
         check_observed_inputs(Path(sys.argv[1]).resolve(), Path(tmp))
         check_padded_call_extent(Path(sys.argv[1]).resolve(), Path(tmp))
+        check_predecessor_preparation_budget(Path(sys.argv[1]).resolve(), Path(tmp))
         check_indexed_call_evidence(Path(sys.argv[1]).resolve(), Path(tmp))
         check_guarded_signature(Path(sys.argv[1]).resolve(), Path(tmp))
         check_call_setup_extras(Path(sys.argv[1]).resolve(), Path(tmp))
