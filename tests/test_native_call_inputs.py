@@ -562,6 +562,90 @@ def check_return_storage_display(exe, path):
     assert cold_call == {"rva": call_at, "text": call_line}, cold_call
 
 
+def check_win64_homes(exe, path):
+    setup = bytes.fromhex("48 83 ec 48 48 8d 4c 24 28 48 8d 54 24 38")
+    call_bytes = b"\xe8" + bytes(4)
+    epilogue = bytes.fromhex("48 83 c4 48 c3")
+
+    def check(body, name, arguments="", children=()):
+        prefix = setup + bytes.fromhex(arguments)
+        code = prefix + call_bytes + epilogue
+        data, (entry, target, *rest) = program([code, body, *children])
+        site = entry + len(prefix)
+        transfers = [(site, target)]
+        next_call = 0
+        for dest in rest:
+            offset = body.index(call_bytes, next_call)
+            transfers.append((target + offset, dest))
+            next_call = offset + len(call_bytes)
+        for ip, dest in transfers:
+            offset = 0x200 + ip - 0x1000
+            data[offset:offset + 5] = direct(0xe8, ip, dest)
+
+        spelling = name.encode() + b"\0"
+        struct.pack_into("<II", data, 0x8c, len(data), 1)
+        data.extend(struct.pack("<IIIhHBB", 0, 4, target - 0x1000, 1, 0x20, 2, 0))
+        data.extend(struct.pack("<I", len(spelling) + 4) + spelling)
+        path.write_bytes(data)
+
+        query = f"explain rva:{entry:x} 32"
+        visible, assembly, calls, repeat = run(exe, path, [query, f"function-asm rva:{entry:x} 32",
+                                                         f"calls rva:{entry:x} 32", query])
+        assert visible == repeat
+        assert calls["lines"][0]["rva"] == site
+        raw_index = next(i for i, row in enumerate(assembly["lines"]) if row["rva"] == site)
+        cold_asm, = run(exe, path, [f"function-asm rva:{entry:x} 1 {raw_index}"])
+        assert cold_asm["lines"] == [assembly["lines"][raw_index]]
+        return text(visible)
+
+    # Win64 R9's own home is a spill. Only a later use can consume it.
+    spill = "4c 89 4c 24 20 "
+    first_three = "8b 01 03 02 44 01 c0 "
+    arguments = "41 b8 11000000 " + "90 " * 14
+    for tail, expected in (
+        ("c3", "home_check(rcx,rdx,17)"),
+        ("45 31 c9 4c 8b 4c 24 20 c3", "home_check(rcx,rdx,17)"),
+        ("45 31 c9 4c 8b 4c 24 20 41 03 01 c3", "home_check(rcx,rdx,17,r9)"),
+        ("48 c7 44 24 20 19000000 44 8b 4c 24 20 44 01 c8 c3", "home_check(rcx,rdx,17)"),
+        ("c7 44 24 24 00000000 44 8b 4c 24 20 44 01 c8 c3", "home_check(rcx,rdx,17,r9d)"),
+        ("c7 44 24 20 19000000 44 8b 4c 24 20 44 01 c8 c3", "home_check(rcx,rdx,17)"),
+        ("48 8d 44 24 20 c3", "call home_check [in r8d=17]"),
+    ):
+        visible = check(bytes.fromhex(spill + first_three + tail), "home_check", arguments)
+        assert expected in visible, visible
+
+    # The error logger reads its format and passes the va_list address to
+    # opaque code. The normal path gives its four-slot helper its own R9.
+    save_stack = bytes.fromhex("48 83 ec 28")
+    restore_stack = bytes.fromhex("48 83 c4 28 c3")
+    normal = save_stack + bytes.fromhex("49 89 c9") + call_bytes + restore_stack
+    error = save_stack + call_bytes + restore_stack
+    handler = bytes.fromhex("8b 01 03 02 45 85 c0") + bytes((0x74, len(normal))) + normal + error
+    logger = bytes.fromhex("4c 89 44 24 18 4c 89 4c 24 20 0f b6 02 48 8d 44 24 18")
+    helper = bytes.fromhex("8b 01 03 02 44 01 c0 41 03 01 c3")
+    logger += save_stack + bytes.fromhex("49 89 c0 ff 15 00010000") + restore_stack
+    visible = check(handler, "handle_request", arguments, children=(helper, logger))
+    assert "call handle_request [in r8d=17]" in visible, visible
+
+    # Reload RCX's home through a pushed and allocated frame after writing
+    # all 24 result bytes. An unknown-Itanium result stays in physical form.
+    writer = "53 48 83 ec 20 48 89 4c 24 30 48 8b 1a 48 89 19 48 89 59 08 48 89 59 10 "
+    reload = "48 8b 44 24 30 "
+    finish = "48 83 c4 20 5b c3"
+    for tail, expected in (
+        (reload, "-> Box::build [rcx=rsp+40,rdx=rsp+56]"),
+        ("8b 02 ", "Box::build(rsp+40,rdx=rsp+56)"),
+        ("48 c7 44 24 30 19000000 " + reload, "Box::build(rsp+40,rdx=rsp+56)"),
+    ):
+        visible = check(bytes.fromhex(writer + tail + finish), "_ZN3Box5buildEPKj")
+        assert expected in visible, visible
+
+    # A negative frame address can still alias the home via a callee write.
+    visible = check(bytes.fromhex(writer + "48 8d 4c 24 10 ") + call_bytes + bytes.fromhex(reload + finish),
+                    "_ZN3Box5buildEPKj", children=(bytes.fromhex("48 c7 41 20 19000000 c3"),))
+    assert "-> Box::build [rcx=rsp+40,rdx=rsp+56]" in visible, visible
+
+
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as tmp:
         exe = Path(sys.argv[1]).resolve()
@@ -574,4 +658,5 @@ if __name__ == "__main__":
         check_crt_transfer(exe, root / "receipt.dll")
         check_return_storage(exe, root / "result.dll")
         check_return_storage_display(exe, root / "result-display.dll")
+        check_win64_homes(exe, root / "win64-home.dll")
     print("[PASS] native call input boundaries, registers, and linkage evidence")

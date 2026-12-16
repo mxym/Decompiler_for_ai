@@ -545,6 +545,7 @@ struct InputProbe {
     unsigned stored=0;
     unsigned returned=0;
     bool throws=false;
+    bool frame_only=false;
 };
 
 struct Budget {
@@ -600,6 +601,9 @@ struct Probe {
         std::array<Spill,8> saved{};
         unsigned saved_count=0;
         std::uint32_t home=0;
+        std::uint32_t home_origins=0;
+        std::uint32_t home_exposed=0;
+        bool frame_escaped=false;
         unsigned vector=0;
         unsigned flags=ZYDIS_CPUFLAG_DF;
         unsigned stored=0;
@@ -657,15 +661,33 @@ struct Probe {
         entry.vector=unix_abi ? 0xffu : 0x0fu;
     }
 
+    bool frame_only=true;
+
+    static unsigned homed_arguments(const State &s) {
+        unsigned inputs=0;
+        const auto stored=s.home_origins|s.home_exposed;
+        if (!stored) return inputs;
+        for (unsigned i=0;i<std::size(win);++i)
+            if ((stored>>(i*8))&255) inputs|=1u<<win[i];
+        return inputs;
+    }
+
+    static void expose_home(State &s) {
+        s.home_exposed|=s.home_origins;
+        s.home_origins=0;
+    }
+
     void retain_alternatives(const State &s) {
         if (!layout || !layout->optional_object) return;
         for (const auto &v:s.values) if (v.origin && v.bytes) surviving_inputs|=1u<<(v.origin-1);
         for (auto alias:s.aliases) surviving_inputs|=alias;
         for (const auto &saved:s.saved) surviving_inputs|=saved.inputs;
+        surviving_inputs|=homed_arguments(s);
     }
 
     void defer(const State &s) {
         retain_alternatives(s);
+        frontier|=homed_arguments(s);
         for (auto reg:slots) {
             const auto &v=s.values[reg];
             if (v.origin && v.bytes) frontier|=1u<<(v.origin-1);
@@ -675,6 +697,7 @@ struct Probe {
     }
     void undecoded(const State &s,bool bounded=false) {
         retain_alternatives(s);
+        frontier|=homed_arguments(s);
         for (const auto &v:s.values)
             if (v.origin && v.bytes) frontier|=1u<<(v.origin-1);
         deferred_vectors|=s.vector!=0;
@@ -793,11 +816,26 @@ struct Probe {
         return origins;
     }
 
-    bool memory(State &s,const Operand &op,unsigned width,bool address,unsigned stored=0) {
+    struct HomeMove {
+        Value source{};
+        Value reload{};
+        bool homed=false;
+    };
+
+    bool memory(State &s,const Operand &op,unsigned width,bool address,unsigned stored=0,HomeMove *move=nullptr) {
         if (!read(s,op.mem.base,width) || !read(s,op.mem.index,width)) return false;
         const auto frame=stack_base(s,op.mem.base);
+        const auto index=stack_base(s,op.mem.index);
+        if (!unix_abi && index!=no_stack && index>=8) {
+            input_conflict=true;
+            return false;
+        }
         if (frame==no_stack) {
             const auto reg=gpr_number(op.mem.base);
+            if (!address && (op.actions&ZYDIS_OPERAND_ACTION_MASK_WRITE)) {
+                frame_only=false;
+                if (s.frame_escaped) expose_home(s);
+            }
             if (!address && reg>=0 && op.actions&ZYDIS_OPERAND_ACTION_MASK_WRITE) {
                 const auto value=s.values[reg];
                 const auto direct=value.origin && value.bytes==255 ? 1u<<(value.origin-1) : 0;
@@ -812,8 +850,9 @@ struct Probe {
             op.mem.disp.value > int(stack_limit)) return false;
         const auto at=frame+op.mem.disp.value;
         if (address) {
-            if (at>=8) input_conflict=true;
-            return at<8;
+            const bool known=at<8 || (!unix_abi && width==64 && at<=40);
+            input_conflict|=!known;
+            return known;
         }
         const auto end=at+op.size/8;
         if (end<=0) {
@@ -825,11 +864,49 @@ struct Probe {
             return false;
         }
         const auto bits=static_cast<U32>(((std::uint64_t{1}<<(end-at))-1)<<(at-8));
-        if ((op.actions&ZYDIS_OPERAND_ACTION_MASK_READ) && (s.home&bits)!=bits) {
+        const auto offset=static_cast<unsigned>(at-8);
+        const auto slot=offset/8;
+        const bool aligned_home=offset%8==0 && op.size<=64;
+        if (op.actions&ZYDIS_OPERAND_ACTION_MASK_READ) {
+            if ((s.home&bits)!=bits) {
+                input_conflict=true;
+                return false;
+            }
+            if (s.home_exposed&bits) {
+                defer(s);
+                input_conflict=true;
+            }
+            const auto carried=s.home_origins&bits;
+            if (carried && move) {
+                // An aligned reload is a transfer of entry bytes, like
+                // a register copy. Keep other home aliases unresolved.
+                if (!aligned_home) {
+                    input_conflict=true;
+                    return false;
+                }
+                move->reload={static_cast<unsigned char>(win[slot]+1),static_cast<unsigned char>(carried>>offset)};
+            } else if (carried) {
+                for (unsigned i=0;i<std::size(win);++i) {
+                    const auto bytes=static_cast<unsigned char>(carried>>(i*8));
+                    if (bytes && !observe({static_cast<unsigned char>(win[i]+1),bytes},bytes)) return false;
+                }
+            }
+        }
+        if ((op.actions&ZYDIS_OPERAND_ACTION_CONDWRITE) && (s.home_origins&bits)) {
             input_conflict=true;
             return false;
         }
-        if (op.actions&ZYDIS_OPERAND_ACTION_WRITE) s.home|=bits;
+        if (op.actions&ZYDIS_OPERAND_ACTION_WRITE) {
+            s.home|=bits;
+            s.home_origins&=~bits;
+            s.home_exposed&=~bits;
+            // The conventional copy to an argument's own Win64 home
+            // transports the value. The store alone cannot prove use.
+            if (move && aligned_home && move->source.origin==win[slot]+1) {
+                s.home_origins|=(U32(move->source.bytes)<<offset)&bits;
+                move->homed=move->source.bytes!=0;
+            }
+        }
         return true;
     }
 
@@ -973,22 +1050,55 @@ struct Probe {
         if (m==ZYDIS_MNEMONIC_PUSH && ins.operand_width==64) {
             const auto origins=ops[0].type==ZYDIS_OPERAND_TYPE_REGISTER ?
                 pointer_origins(s,gpr_number(ops[0].reg.value)) : 0;
+            if (!unix_abi && ops[0].type==ZYDIS_OPERAND_TYPE_REGISTER && stack_base(s,ops[0].reg.value)!=no_stack)
+                s.frame_escaped=true;
             write_saved(s,s.stack[4]-8,s.stack[4],origins);
         }
+        const bool move_to_home=!unix_abi && m==ZYDIS_MNEMONIC_MOV && ins.operand_count_visible==2 &&
+            ops[0].type==ZYDIS_OPERAND_TYPE_MEMORY && ops[1].type==ZYDIS_OPERAND_TYPE_REGISTER;
+        HomeMove home_move;
+        if (move_to_home) {
+            const auto address=stack_base(s,ops[1].reg.value);
+            if (address!=no_stack) {
+                // A stored frame pointer can reappear in an untracked alias.
+                s.frame_escaped=true;
+                if (address>=8) {
+                    defer(s);
+                    input_conflict=true;
+                    expose_home(s);
+                }
+            }
+            const auto reg=gpr_number(ops[1].reg.value);
+            const auto bytes=register_bytes(ops[1].reg.value,ops[1].size);
+            if (reg>=0 && bytes!=2) {
+                home_move.source=s.values[reg];
+                home_move.source.bytes&=bytes;
+            }
+        }
         const auto copy_alias=copy ? s.aliases[copy_src] : 0;
+        const bool move_from_home=!unix_abi && ins.operand_count_visible==2 && dst>=0 &&
+            (m==ZYDIS_MNEMONIC_MOV || m==ZYDIS_MNEMONIC_MOVZX) && ops[1].type==ZYDIS_OPERAND_TYPE_MEMORY;
         unsigned vector_kill=0;
         for (unsigned i=0;i<ins.operand_count;++i) {
             const auto &op=ops[i];
-            if (copy && i==1) continue;
+            if ((copy || home_move.homed) && i==1) continue;
             if (op.type==ZYDIS_OPERAND_TYPE_MEMORY) {
                 if (i>=ins.operand_count_visible && (m==ZYDIS_MNEMONIC_PUSH || m==ZYDIS_MNEMONIC_POP))
                     continue;
                 const unsigned width=m==ZYDIS_MNEMONIC_LEA ? std::min(ops[0].size,static_cast<ZyanU16>(ins.address_width)) :
                     ins.address_width;
-                if (!memory(s,op,width,m==ZYDIS_MNEMONIC_LEA,!i ? saved : 0)) return false;
+                auto *home=(i==0 && move_to_home) || (i==1 && move_from_home) ? &home_move : nullptr;
+                if (!memory(s,op,width,m==ZYDIS_MNEMONIC_LEA,!i ? saved : 0,home)) return false;
             } else if (!clear && op.type==ZYDIS_OPERAND_TYPE_REGISTER &&
                        (op.actions&ZYDIS_OPERAND_ACTION_MASK_READ)) {
                 const auto reg=gpr_number(op.reg.value);
+                if (!unix_abi && reg>=0 && s.stack[reg]!=no_stack && s.stack[reg]>=8 &&
+                    m!=ZYDIS_MNEMONIC_CMP && m!=ZYDIS_MNEMONIC_TEST && !(move_to_home && i==1) &&
+                    !(i==0 && op.size==64 && (m==ZYDIS_MNEMONIC_ADD || m==ZYDIS_MNEMONIC_SUB) &&
+                      ops[1].type==ZYDIS_OPERAND_TYPE_IMMEDIATE)) {
+                    input_conflict=true;
+                    return false;
+                }
                 // A conventional save of an untouched nonvolatile register
                 // does not make it a function input.
                 if (reg>=0 && op.size==64 && (nonvolatile&(1u<<reg)) && s.values[reg].origin==reg+1 &&
@@ -1047,6 +1157,15 @@ struct Probe {
                     if (prior_return&(1u<<copy_src)) s.return_values|=1u<<id;
                     if (prior_narrow&(1u<<copy_src)) s.narrow_values|=1u<<id;
                 }
+            } else if (!i && home_move.reload.origin) {
+                auto &current=s.values[id];
+                const auto preserved=op.size>=32 ? 0 : current.bytes&~written;
+                if (home_move.reload.bytes&~written || (preserved && current.origin!=home_move.reload.origin)) {
+                    input_conflict=true;
+                    return false;
+                }
+                current=home_move.reload;
+                current.bytes|=preserved;
             } else {
                 if (op.size>=32) s.values[id]={};
                 else s.values[id].bytes &= ~written;
@@ -1056,6 +1175,11 @@ struct Probe {
                     if (base_id>=0 && prior_stack[base_id]!=no_stack &&
                         displacement>=-int(stack_limit) && displacement<=int(stack_limit))
                         s.stack[id]=prior_stack[base_id]+static_cast<int>(displacement);
+                } else if (!unix_abi && !i && op.size==64 && prior_stack[id]!=no_stack &&
+                           (m==ZYDIS_MNEMONIC_ADD || m==ZYDIS_MNEMONIC_SUB) && ops[1].type==ZYDIS_OPERAND_TYPE_IMMEDIATE) {
+                    const auto amount=ops[1].imm.value.s;
+                    if (amount>=-int(stack_limit) && amount<=int(stack_limit))
+                        s.stack[id]=prior_stack[id]+static_cast<int>(m==ZYDIS_MNEMONIC_ADD ? amount : -amount);
                 }
             }
         }
@@ -1086,6 +1210,27 @@ struct Probe {
                 if (budget.cycles!=previous_cycles) uncertain_flow=rejected_flow=true;
             }
         }
+        if (!unix_abi) {
+            bool passes_frame=false,passes_home=false;
+            for (auto reg:slots) {
+                const auto address=s.stack[reg];
+                if (address==no_stack) continue;
+                passes_frame=true;
+                passes_home|=address>=8;
+            }
+            if (passes_home) {
+                defer(s);
+                input_conflict=true;
+            }
+            // The child's shadow area lies below our incoming home. If a
+            // frame address crosses the call, the call can reach our home
+            // through it unless the child's full probe rules out outside writes.
+            if (!child.frame_only && (s.frame_escaped || passes_frame)) {
+                s.frame_escaped=true;
+                expose_home(s);
+            }
+        }
+        frame_only&=child.frame_only;
         const auto child_stores=mapped_origins(s,child.stored);
         const auto child_return=mapped_origins(s,child.returned);
         s.forwarded_stores|=child_stores;
@@ -1172,6 +1317,10 @@ struct Probe {
                 if (ins.mnemonic!=ZYDIS_MNEMONIC_RET || ins.operand_count_visible ||
                     ins.operand_width!=64 || s.stack[4]) return false;
                 retain_alternatives(s);
+                if (!unix_abi && s.stack[0]!=no_stack && s.stack[0]>=8) {
+                    defer(s);
+                    input_conflict=true;
+                }
                 const auto v=s.values[0];
                 if (v.origin>1 && !observe(v,255)) return false;
                 const auto returned=pointer_origins(s,0);
@@ -1302,7 +1451,9 @@ struct Probe {
     }
 
     InputProbe run() {
-        const auto summary=[&](CallInputs inputs={}) {return InputProbe{inputs,stored_inputs,returned_inputs};};
+        const auto summary=[&](CallInputs inputs={}) {
+            return InputProbe{inputs,stored_inputs,returned_inputs,false,frame_only && !incomplete && exit_seen};
+        };
         for (unsigned i=0;i<queued;++i) if (!walk(paths[i])) {
             if (inconsistent_decode) return {};
             incomplete=uncertain_flow=rejected_flow=true;
