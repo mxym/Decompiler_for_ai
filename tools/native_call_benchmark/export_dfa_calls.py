@@ -1,0 +1,335 @@
+"""Read the regular explain view and associate its visible calls with instructions."""
+
+import argparse
+from bisect import bisect_right
+from collections import Counter, defaultdict
+import json
+from pathlib import Path
+import re
+import subprocess
+
+import capstone
+from capstone.x86 import X86_INS_JMP, X86_OP_IMM
+import pefile
+
+from ground_truth import call_target
+from score import C_COMMENTS, DFA_PHYSICAL_INPUTS, LABEL, expression_args, visible_forms
+
+
+PAGE_TARGET_NAME = re.compile(rf"(\+0x[0-9a-fA-F]+)\s*->\s*{LABEL}")
+EXPORT_IDENTIFIER = r"[A-Za-z_][A-Za-z0-9_]*"
+NAMED_RAW = re.compile(rf"\bcall(?P<separator>\s*\(\s*|\s+)(?P<name>{EXPORT_IDENTIFIER})"
+                       r"(?![\w:$~!.<>@-])")
+NAMED_INVOCATION = re.compile(rf"(?<![\w:$~.<>@-])(?P<name>{EXPORT_IDENTIFIER})\s*\(")
+
+
+def unique_export_targets(pairs):
+    by_name = defaultdict(list)
+    by_address = defaultdict(list)
+    for name, address in pairs:
+        by_name[name].append(address)
+        by_address[address].append(name)
+    return {name: addresses[0] for name, addresses in by_name.items()
+            if len(addresses) == len(by_address[addresses[0]]) == 1
+            and re.fullmatch(EXPORT_IDENTIFIER, name)}
+
+
+def named_export_forms(line, names):
+    """Read a single exact exported identifier when the body omits its numeric address."""
+    if not names or "\n" in line or "\r" in line:
+        return [], []
+    scan = C_COMMENTS.sub(lambda match: " " * len(match[0]), line)
+    if any(marker in scan for marker in ("/*", "*/", '"', "'")):
+        return [], []
+    raw = list(NAMED_RAW.finditer(scan))
+    starts = {match.start("name") for match in raw}
+    invocations = []
+    for match in NAMED_INVOCATION.finditer(scan):
+        name = match["name"]
+        start = match.start("name")
+        if start in starts or name not in names:
+            continue
+        if start > 1 and scan[start - 1] == "!" and re.match(r"[\w.-]", scan[start - 2]):
+            continue
+        invocation = expression_args(line, match.end() - 1)
+        if invocation is not None:
+            args, end = invocation
+            invocations.append((names[name], len(args), line[match.start():end]))
+    if len(raw) + len(invocations) != 1:
+        return [], []
+    if invocations:
+        return [], invocations
+    match = raw[0]
+    target = names.get(match["name"])
+    if target is None:
+        return [], []
+    if DFA_PHYSICAL_INPUTS.search(line, match.end()):
+        kind = "physical_evidence"
+    elif "[" in scan[match.end():] or "(" in match["separator"]:
+        kind = "snapshot"
+    else:
+        kind = "raw"
+    return [(target, kind)], []
+
+
+def same_row(before, after):
+    # Each page can expand a symbol that the full body abbreviated by RVA.
+    # Permit only the optional name to differ, preserving target and arguments.
+    return PAGE_TARGET_NAME.sub(r"\1", before).strip() == PAGE_TARGET_NAME.sub(r"\1", after).strip()
+
+
+class CallAnchors:
+    def __init__(self, binary, unique_names=False):
+        self.pe = pefile.PE(str(binary), fast_load=True)
+        self.pe.parse_data_directories([0, 3] if unique_names else [3])
+        self.ranges = {item.struct.BeginAddress: item.struct.EndAddress
+                       for item in getattr(self.pe, "DIRECTORY_ENTRY_EXCEPTION", [])}
+        text = next(s for s in self.pe.sections if s.Name.rstrip(b"\0") == b".text")
+        self.start = text.VirtualAddress
+        self.end = self.start + text.Misc_VirtualSize
+        self.disassembler = capstone.Cs(capstone.CS_ARCH_X86, capstone.CS_MODE_64)
+        self.disassembler.detail = True
+        exports = getattr(getattr(self.pe, "DIRECTORY_ENTRY_EXPORT", None), "symbols", [])
+        self.export_names = unique_export_targets(
+            (entry.name.decode("ascii", errors="replace"), entry.address)
+            for entry in exports if entry.name and not entry.forwarder and self.start <= entry.address < self.end)
+
+    def direct_call(self, insn):
+        if (insn.operands and insn.operands[0].type == X86_OP_IMM
+                and call_target(self.pe, insn.address) == insn.operands[0].imm):
+            return insn.address
+        return None
+
+    def call(self, anchor, next_anchor):
+        """Find a direct call before another transfer or claimed display row."""
+        if not self.start <= anchor < self.end:
+            return None
+        stop = min(next_anchor, self.end, anchor + 256)
+        code = self.pe.get_data(anchor, stop - anchor)
+        for insn in self.disassembler.disasm(code, anchor):
+            if insn.group(capstone.CS_GRP_CALL):
+                return self.direct_call(insn)
+            if (insn.group(capstone.CS_GRP_JUMP) or insn.group(capstone.CS_GRP_BRANCH_RELATIVE)
+                    or insn.group(capstone.CS_GRP_RET) or insn.group(capstone.CS_GRP_INT)
+                    or insn.group(capstone.CS_GRP_IRET) or insn.mnemonic in ("ud2", "hlt", "syscall")):
+                return None
+        return None
+
+    def unique_linear_call(self, anchor, next_anchor, entry):
+        end = self.ranges.get(entry)
+        if end is None or not entry <= anchor < end:
+            return None
+        stop = min(next_anchor, end, anchor + 256)
+        code = self.pe.get_data(anchor, stop - anchor)
+        first = None
+        for insn in self.disassembler.disasm(code, anchor):
+            if insn.group(capstone.CS_GRP_CALL):
+                if first is not None:
+                    return None
+                first = self.direct_call(insn)
+                if first is None:
+                    return None
+            elif (insn.group(capstone.CS_GRP_JUMP) or insn.group(capstone.CS_GRP_BRANCH_RELATIVE)
+                  or insn.group(capstone.CS_GRP_RET) or insn.group(capstone.CS_GRP_INT)
+                  or insn.group(capstone.CS_GRP_IRET) or insn.mnemonic in ("ud2", "hlt", "syscall")):
+                break
+        return first
+
+    def folded_call(self, anchor, entry, other_rows, follow_call=False):
+        """Follow the folded row's edges until another displayed row or transfer."""
+        end = self.ranges.get(entry)
+        if end is None:
+            return None
+        seen = set()
+        calls = set()
+        pending = [anchor]
+        while pending:
+            address = pending.pop()
+            if address in seen or (address != anchor and address in other_rows):
+                continue
+            if not entry <= address < end or len(seen) == 64:
+                return None
+            seen.add(address)
+            code = self.pe.get_data(address, min(15, end - address))
+            insn = next(self.disassembler.disasm(code, address, count=1), None)
+            if insn is None:
+                return None
+            if insn.group(capstone.CS_GRP_CALL):
+                call = self.direct_call(insn)
+                if call is None:
+                    return None
+                calls.add(call)
+                if len(calls) > 1:
+                    return None
+                if follow_call:
+                    pending.append(address + insn.size)
+                continue
+            if insn.group(capstone.CS_GRP_JUMP):
+                if not insn.operands or insn.operands[0].type != X86_OP_IMM:
+                    return None
+                pending.append(insn.operands[0].imm)
+                if insn.id == X86_INS_JMP:
+                    continue
+            elif (insn.group(capstone.CS_GRP_RET) or insn.group(capstone.CS_GRP_INT)
+                    or insn.group(capstone.CS_GRP_IRET) or insn.mnemonic in ("ud2", "hlt", "syscall")):
+                continue
+            pending.append(address + insn.size)
+        return next(iter(calls)) if len(calls) == 1 else None
+
+
+class Session:
+    def __init__(self, executable, binary, error_log):
+        self.process = subprocess.Popen([str(executable), str(binary), "--session", "--gpu=off"],
+                                        stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=error_log)
+
+    def query(self, entry, limit, skip):
+        command = f"explain rva:{entry:x} {limit} {skip}"
+        self.process.stdin.write((command + "\n").encode("ascii"))
+        self.process.stdin.flush()
+        return json.loads(self.process.stdout.readline())
+
+    def close(self):
+        self.process.stdin.close()
+        self.process.stdout.close()
+        if self.process.wait(timeout=30):
+            raise RuntimeError("DFA session returned an error")
+
+
+def body(response):
+    return [line for item in response.get("lines", []) for line in item["text"].splitlines()]
+
+
+def get_function(session, anchors, entry, diagnostics):
+    rendered = []
+    raw = []
+    text = []
+    all_claims = []
+    source_pages = []
+    error_seen = False
+    start = 0
+    while True:
+        page = session.query(entry, 4096, start)
+        if page.get("error"):
+            error_seen = True
+            diagnostics["page_errors"] += 1
+            break
+        lines = body(page)
+        text.extend(lines)
+        candidates = {}
+        row_addresses = {}
+        for i, line in enumerate(lines):
+            forms = visible_forms(line)
+            named = False
+            if not any(forms):
+                forms = named_export_forms(line, anchors.export_names)
+                named = any(forms)
+            if any(forms):
+                candidates[i] = (*forms, named)
+        # Multi-line responses use a single source address for the page. Query
+        # the line and its neighboring source rows using the public pagination.
+        for i in sorted({j for i in candidates for j in (i, i + 1) if j < len(lines)}):
+            single = session.query(entry, 1, start + i)
+            items = single.get("lines", [])
+            if len(items) != 1 or not same_row(items[0]["text"], lines[i]):
+                diagnostics["page_row_disagreement"] += 1
+                continue
+            row_addresses[i] = items[0]["rva"]
+        for i, (machine, complete, named) in candidates.items():
+            anchor = row_addresses.get(i)
+            if not isinstance(anchor, int):
+                diagnostics["unmapped_no_display_anchor"] += 1
+                continue
+            next_rva = row_addresses.get(i + 1)
+            all_claims.append((anchor, next_rva, machine, complete, lines[i], named))
+        source_pages.append((start, lines, row_addresses))
+        if not page.get("limited"):
+            break
+        next_skip = page.get("next_skip", start + len(lines))
+        if not lines or next_skip <= start or next_skip > 100_000:
+            diagnostics["unread_page"] += 1
+            error_seen = True
+            break
+        diagnostics["continued_pages"] += 1
+        start = next_skip
+
+    displayed = sorted({a for anchor, next_rva, _, _, _, _ in all_claims
+                        for a in (anchor, next_rva) if isinstance(a, int)})
+    legacy_displayed = sorted({a for anchor, next_rva, _, _, _, named in all_claims if not named
+                               for a in (anchor, next_rva) if isinstance(a, int)})
+    fully_paged = None
+    for anchor, next_row, machine, complete, line, named in all_claims:
+        boundaries = displayed if named else legacy_displayed
+        index = bisect_right(boundaries, anchor)
+        next_source = boundaries[index] if index < len(boundaries) else anchors.end
+        if named:
+            call = anchors.unique_linear_call(anchor, min(next_row or anchors.end, next_source), entry)
+        else:
+            call = anchors.call(anchor, next_source)
+        targets = {item[0] for item in complete} if complete else {item[0] for item in machine}
+        if call is None and len(targets) == 1 and re.match(r"\s*(?:L[0-9a-f]+:\s*)?if\b", line):
+            if fully_paged is None:
+                fully_paged = set()
+                for start, lines, row_addresses in source_pages:
+                    for i, source in enumerate(lines):
+                        if i not in row_addresses:
+                            items = session.query(entry, 1, start + i).get("lines", [])
+                            if len(items) == 1 and same_row(items[0]["text"], source):
+                                row_addresses[i] = items[0]["rva"]
+                        if isinstance(row_addresses.get(i), int):
+                            fully_paged.add(row_addresses[i])
+            candidate = anchors.folded_call(anchor, entry, fully_paged, follow_call=named)
+            if candidate is not None and call_target(anchors.pe, candidate) in targets:
+                call = candidate
+                key = "folded_conditional_call" if complete else "folded_conditional_raw"
+                diagnostics[key] += 1
+        if named and (call is None or call_target(anchors.pe, call) not in targets):
+            diagnostics["unverified_named_export_attribution"] += 1
+            continue
+        if named:
+            diagnostics["named_export_attribution"] += 1
+        if call is None:
+            diagnostics["unmapped_machine_call"] += len(machine)
+            diagnostics["unmapped_complete_call"] += len(complete)
+            continue
+        if call != anchor:
+            diagnostics["folded_complete_call"] += len(complete)
+        raw.extend((call, target, kind) for target, kind in machine)
+        rendered.extend((call, target, count, expr) for target, count, expr in complete)
+    # Keep a usable first page even if a later attempt could not be read.
+    state = "failed" if error_seen and not text else "ok"
+    return [entry, state, raw, "\n".join(text), rendered]
+
+
+def export(executable, binary, entries, output, unique_export_names=False):
+    anchors = CallAnchors(binary, unique_names=unique_export_names)
+    diagnostics = Counter()
+    temporary = output.with_suffix(output.suffix + ".tmp")
+    with output.with_suffix(".stderr.log").open("wb") as error_log:
+        session = Session(executable, binary, error_log)
+        try:
+            with temporary.open("w", encoding="utf-8") as result:
+                for entry in entries:
+                    print(json.dumps(get_function(session, anchors, entry, diagnostics),
+                                     ensure_ascii=False), file=result)
+        finally:
+            session.close()
+    temporary.replace(output)
+    output.with_suffix(".summary.json").write_text(json.dumps(diagnostics), encoding="utf-8")
+    print(binary.stem, json.dumps(diagnostics), flush=True)
+
+
+def main():
+    cli = argparse.ArgumentParser(description=__doc__)
+    cli.add_argument("executable", type=Path)
+    cli.add_argument("binary", type=Path)
+    cli.add_argument("entries", type=Path)
+    cli.add_argument("output", type=Path)
+    cli.add_argument("--unique-export-names", action="store_true",
+                     help="Attribute exact public PE export names to their independently decoded E8 targets")
+    args = cli.parse_args()
+    export(args.executable.resolve(strict=True), args.binary.resolve(strict=True),
+           json.loads(args.entries.read_text(encoding="utf-8")), args.output, args.unique_export_names)
+
+
+if __name__ == "__main__":
+    main()

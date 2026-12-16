@@ -1,0 +1,52 @@
+# Win64 调用实参比较 / Win64 call argument comparison
+
+这些工具比较用户实际能读到的调用目标、实参数量和已知常量所在位置。它们独立于 DFA 的构建和运行。额外依赖为 Python 3.10+、pyelftools、pefile 和 Capstone。如需与商业版或开源反编译器比较，还需要带 Hex-Rays x64 的 IDA 或 Ghidra。
+
+These tools compare visible call targets, argument counts, and the positions of independently known constants. They run independently of the DFA build and CLI. The optional dependencies are Python 3.10+, pyelftools, pefile, and Capstone. To collect a reference result, install IDA with the x64 Hex-Rays decompiler or Ghidra.
+
+## 生成和测量 / Build and measure
+
+以下 PowerShell 命令使用本机 x64 MinGW GCC。示例的源文件来自 TinyXML-2 10.0.0。pugixml 1.14 可用 `src/pugixml.cpp`，Dear ImGui 1.90.9 可用 `imgui.cpp`、`imgui_draw.cpp`、`imgui_tables.cpp` 和 `imgui_widgets.cpp`。保留编译器和 binutils 版本，以及源码提交和构建参数。发布分数时也记录各工具版本。
+
+The PowerShell example uses MinGW x64 GCC and TinyXML-2 10.0.0. For pugixml 1.14 use `src/pugixml.cpp`. For Dear ImGui 1.90.9 include `imgui.cpp`, `imgui_draw.cpp`, `imgui_tables.cpp`, and `imgui_widgets.cpp`. Record the compiler and binutils versions, source revisions, build flags, and decompiler versions. [TinyXML-2](https://github.com/leethomason/tinyxml2/tree/321ea883b7190d4e85cae5512a12e5eaa8f8731f) · [pugixml](https://github.com/zeux/pugixml/tree/db78afc2b7d8f043b4bc6b185635d949ea2ed2a8) · [Dear ImGui](https://github.com/ocornut/imgui/tree/cb16be3a3fc1f9cd146ae24d52b615f8a05fa93d)
+
+```powershell
+# From the DFA repository root.
+python -m pip install pyelftools==0.32 pefile==2024.8.26 capstone==5.0.6
+$bench = 'tools/native_call_benchmark'
+$out = 'out/call-benchmark'
+New-Item -ItemType Directory -Force "$out/truth"
+g++ -O2 -g -gdwarf-5 -std=c++17 -shared '-Wl,--export-all-symbols' path/to/tinyxml2.cpp -o "$out/truth/tinyxml2-g.dll"
+objcopy --strip-all "$out/truth/tinyxml2-g.dll" "$out/tinyxml2.dll"
+objcopy -O elf64-x86-64 "$out/truth/tinyxml2-g.dll" "$out/truth/tinyxml2.debug"
+python "$bench/ground_truth.py" "$out/tinyxml2.dll" "$out/truth/tinyxml2.debug" "$out"
+python "$bench/export_dfa_calls.py" path/to/dfa.exe "$out/tinyxml2.dll" "$out/tinyxml2.entries" "$out/tinyxml2.dfa.jsonl"
+python "$bench/run_reference.py" ida path/to/idat.exe "$out" "$out/tinyxml2.dll"
+python "$bench/run_reference.py" ghidra path/to/analyzeHeadless.bat "$out" "$out/tinyxml2.dll"
+python "$bench/score.py" "$out/tinyxml2.truth.json" "$out/tinyxml2.dfa.jsonl" dfa
+python "$bench/score.py" "$out/tinyxml2.truth.json" "$out/tinyxml2.ida.jsonl" ida
+python "$bench/score.py" "$out/tinyxml2.truth.json" "$out/tinyxml2.ghidra.jsonl" ghidra
+python -m unittest discover -s "$bench"
+```
+
+`ground_truth.py` 按 PE 导出和 `.pdata` 生成排序后的入口清单，并比较剥离前后同一虚拟地址的全部 `.text` 字节。工具输入是剥离后的 DLL 和从它自身即可生成的入口清单。DWARF 仅在评分阶段核对 E8 指令、调用方、目标声明、参数类型及调用点位置。以独立目录和数据库开始每次引用工具运行。IDA x64 显式选择微软调用约定，Ghidra 使用 x86-64 的 windows compiler spec。
+
+`ground_truth.py` orders the union of PE exports and unwind entries by address. It checks the entire mapped `.text` against the DWARF carrier at the same virtual address. The tools receive the stripped DLL and the entry list that can be regenerated from it. DWARF supplies independent evidence for matching E8 instructions, callers, callee declarations, parameter types, and call-site locations. Start reference runs in fresh directories and databases. Use Microsoft's x64 convention for IDA and the x86-64 windows compiler spec for Ghidra.
+
+如需把普通正文中只显示导出名的 `call` 或有序调用计入，给 `export_dfa_calls.py` 添加 `--unique-export-names`，并输出到单独的新 JSONL。该选项从分析输入 PE 的导出表取精确名称，要求名称和地址均唯一，由分页和机器 E8 重新验证归属。使用同一规则重新提取两个被比较版本。发布修订后的数字时，保留原提取规则和原始结果。
+
+Pass `--unique-export-names` to `export_dfa_calls.py` and save a separate JSONL to attribute calls whose ordinary display identifies a target by export name alone. This option takes exact names from the analyzed PE, requires both the name and its address to be unique, and verifies attribution using the paged body and the machine E8. Apply the same extraction rule to both versions of a comparison. Keep the original extraction rules and results when publishing a revised score.
+
+## 评分口径 / Scoring
+
+- `historical_strict` 限于 1–4 个整数或指针参数，调用点 DWARF 给出所有预期寄存器位置。`historical_integer` 允许位置证据缺失，但要求已有证据一致。脚本另报告所有类型分组、冲突、无法确认的签名和未覆盖的候选。
+- 完整伪调用必须显示可核对的目标和有序参数。寄存器快照、标明物理输入的位置和裸调用计入各自的覆盖量。DFA 依据普通 `explain` 输出和公开分页的行 RVA。融合行仅在该行范围内能核对唯一机器调用时得分。IDA 和 Ghidra 的内部调用位置用于定位实际伪 C，参数以显示为准。
+- 常量指标只使用 DWARF 独立给出字面整数的参数槽，在参数宽度内比较原顺序。脚本分开计数相符、确实错误、无法判定及未展示。复杂表达式和以寄存器名代替实际值的项可能无法判定。
+- `targets` 先按实际目标 RVA 计算各个命中比例，再对目标等权求平均。同一目标的重复调用不会增加它在均值里的权重。
+- 按剥离后二进制的 SHA-256 和结果 JSONL 保留实验记录。源文件位置和纯文本的参考工具输出可以仅在本地保存。公开报告可以使用聚合计数。代码冻结后的留出测试固定使用相同提取和评分规则。
+
+- `historical_strict` covers one to four integer or pointer parameters with all expected register locations recorded in call-site DWARF. `historical_integer` permits missing locations when recorded evidence agrees. The script also reports other signatures, conflicts, and cases without enough independent evidence.
+- A complete invocation shows an identifiable target and ordered arguments. Register snapshots, physical input annotations, and raw calls have separate coverage counts. DFA uses normal `explain` output and the source RVA from public pagination. A folded row receives credit only when the matching machine call can be attributed uniquely. The reference tools' internal call locations identify expressions in the actual pseudocode. Argument counts come from the display.
+- The constant metric compares literal integers independently supplied by DWARF in their original slots, modulo each argument's width. Counters distinguish matches, provable errors, unresolved expressions, and absent operands. A register expression can be too little evidence to decide literal equality.
+- `targets` averages each actual target RVA's match rate with equal weights. Repeated call sites for one callee do not increase its weight in this mean.
+- Keep the SHA-256 of stripped inputs and the raw JSONL as experiment records. Source paths and reference pseudocode may remain local while aggregate counts can be published. Holdout evaluation keeps the extraction and scoring rules fixed after the code freezes.
