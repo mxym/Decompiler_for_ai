@@ -1,6 +1,7 @@
 #include "native_call_inputs.hpp"
 #include "native_image.hpp"
 #include "native_noreturn.hpp"
+#include "native_value_bits.hpp"
 #include "native_decode.hpp"
 #include "native_xref_decode.hpp"
 #include "demangle.hpp"
@@ -863,7 +864,64 @@ struct Probe {
         return {};
     }
 
-    bool update(State &s,const Ins &ins,const Operand *ops) {
+    // Facts are local to a linear walk, so a branch target or an unknown
+    // call never obtains its predecessor's zero bits without proof.
+    struct ZeroBits {
+        using Bits=std::uint64_t;
+        std::array<Bits,16> registers{};
+
+        static unsigned offset(Reg r) {
+            return r>=ZYDIS_REGISTER_AH && r<=ZYDIS_REGISTER_BH ? 8 : 0;
+        }
+        Bits operand(const Operand &value) const {
+            if (value.type==ZYDIS_OPERAND_TYPE_IMMEDIATE) return ~value.imm.value.u;
+            if (value.type!=ZYDIS_OPERAND_TYPE_REGISTER) return 0;
+            const auto id=gpr_number(value.reg.value);
+            if (id<0) return 0;
+            return (registers[id]>>offset(value.reg.value))&fixed_width::low(value.size);
+        }
+        Bits result(const Ins &ins,const Operand *ops,bool clear) const {
+            if (clear) return UINT64_MAX;
+            if (ins.encoding!=ZYDIS_INSTRUCTION_ENCODING_LEGACY) return 0;
+            if (ins.operand_count_visible==1 && ins.meta.category==ZYDIS_CATEGORY_SETCC) return ~Bits{1};
+            if (ins.operand_count_visible!=2) return 0;
+            switch (ins.mnemonic) {
+            case ZYDIS_MNEMONIC_MOV: return operand(ops[1]);
+            case ZYDIS_MNEMONIC_MOVZX: return operand(ops[1])|~fixed_width::low(ops[1].size);
+            case ZYDIS_MNEMONIC_AND: return operand(ops[0])|operand(ops[1]);
+            case ZYDIS_MNEMONIC_OR: case ZYDIS_MNEMONIC_XOR: return operand(ops[0])&operand(ops[1]);
+            default: return 0;
+            }
+        }
+        void write(const Operand &value,int id,Bits result) {
+            if (value.size>=32) {
+                registers[id]=result|~fixed_width::low(value.size);
+                return;
+            }
+            const auto shift=offset(value.reg.value);
+            const auto lane=fixed_width::low(value.size)<<shift;
+            registers[id]=(registers[id]&~lane)|((result<<shift)&lane);
+        }
+        bool masks_origins(const State &s,const Operand &input,Bits other) const {
+            if (!other) return false;
+            const auto id=gpr_number(input.reg.value);
+            if (id<0 || !s.values[id].origin) return false;
+            auto live=s.values[id].bytes&register_bytes(input.reg.value,input.size);
+            int position=-int(offset(input.reg.value));
+            // Every overlapping originating byte must be irrelevant. A
+            // partly masked byte still carries its original evidence.
+            while (live) {
+                if (live&1u) {
+                    if (position<0 || ((other>>position)&255u)!=255u) return false;
+                }
+                live>>=1;
+                position+=8;
+            }
+            return true;
+        }
+    };
+
+    bool update(State &s,const Ins &ins,const Operand *ops,ZeroBits &zeros) {
         const auto m=ins.mnemonic;
         if (!flags(s,ins)) return false;
         if (m==ZYDIS_MNEMONIC_VZEROUPPER) return true;
@@ -874,6 +932,7 @@ struct Probe {
         if (m==ZYDIS_MNEMONIC_LEAVE) {
             if (ins.operand_width!=64 || s.stack[5]==no_stack || s.stack[5]>-8) return false;
             s.stack[4]=s.stack[5]+8;
+            zeros.registers[4]=zeros.registers[5]=0;
             s.stack[5]=no_stack;
             s.values[5]={};
             s.aliases[5]=0;
@@ -883,6 +942,10 @@ struct Probe {
         }
 
         const bool clear=zero(ins,ops);
+        // AND and TEST determine both their data result and their flags
+        // from the same bits. Memory addresses are still read normally.
+        const bool mask_reads=ins.encoding==ZYDIS_INSTRUCTION_ENCODING_LEGACY && ins.operand_count_visible==2 &&
+            (m==ZYDIS_MNEMONIC_AND || m==ZYDIS_MNEMONIC_TEST);
         const int dst=ins.operand_count_visible && ops[0].type==ZYDIS_OPERAND_TYPE_REGISTER ?
             gpr_number(ops[0].reg.value) : -1;
         int copy_src=-1;
@@ -936,10 +999,12 @@ struct Probe {
                     input_conflict=true;
                     return false;
                 }
+                if (mask_reads && i<2 && zeros.masks_origins(s,op,zeros.operand(ops[1-i]))) continue;
                 if (!read(s,op.reg.value,op.size)) return false;
             }
         }
 
+        const auto result_zeros=dst>=0 && (ops[0].actions&ZYDIS_OPERAND_ACTION_WRITE) ? zeros.result(ins,ops,clear) : 0;
         const auto prior=s.values;
         const auto prior_stack=s.stack;
         const auto prior_return=s.return_values;
@@ -949,6 +1014,7 @@ struct Probe {
             if (op.type!=ZYDIS_OPERAND_TYPE_REGISTER || !(op.actions&ZYDIS_OPERAND_ACTION_MASK_WRITE)) continue;
             const auto id=gpr_number(op.reg.value);
             if (op.actions&ZYDIS_OPERAND_ACTION_CONDWRITE) {
+                if (id>=0) zeros.registers[id]=0;
                 // One arm retains the entry bytes. A conditional stack
                 // replacement cannot be represented by one coordinate.
                 if (id>=0 && s.stack[id]!=no_stack) return false;
@@ -957,12 +1023,14 @@ struct Probe {
             vector_kill|=vector_lane(op.reg.value);
             if (id<0) continue;
             if (id==4) {
+                zeros.registers[id]=0;
                 if (leaf_only || op.reg.value!=ZYDIS_REGISTER_RSP) return false;
                 const auto frame=new_stack(s,ins,ops,i);
                 if (!frame || *frame>0 || *frame < -int(stack_limit)) return false;
                 s.stack[4]=*frame;
                 continue;
             }
+            zeros.write(op,id,!i ? result_zeros : 0);
             s.stack[id]=no_stack;
             s.aliases[id]=!i && op.size==64 ? (copy ? copy_alias : restored) : 0;
             if (op.size>=32) {
@@ -1081,6 +1149,7 @@ struct Probe {
     }
 
     bool walk(State s) {
+        ZeroBits zeros;
         while (s.off<bytes.size()) {
             if (!remaining || !budget.instructions) {
                 undecoded(s,true);
@@ -1126,7 +1195,7 @@ struct Probe {
                     (category==ZYDIS_CATEGORY_UNCOND_BR && ins.mnemonic!=ZYDIS_MNEMONIC_JMP)) return false;
                 if (conditional) {
                     if (counter_branch(ins)) {
-                        if (!update(s,ins,ops)) return false;
+                        if (!update(s,ins,ops,zeros)) return false;
                     } else if (!visible_data(ins) || !flags(s,ins)) return false;
                 }
                 const auto &dest=ops[0];
@@ -1156,12 +1225,13 @@ struct Probe {
                 bool normal_stop=false;
                 if (!transfer(s,ins,ops,tail,&normal_stop)) return false;
                 if (tail || normal_stop) return true;
+                zeros={};
                 continue;
             }
             if (category==ZYDIS_CATEGORY_INTERRUPT || category==ZYDIS_CATEGORY_SYSCALL ||
                 category==ZYDIS_CATEGORY_SYSRET || category==ZYDIS_CATEGORY_SYSTEM || category==ZYDIS_CATEGORY_SGX ||
                 category==ZYDIS_CATEGORY_VTX || terminal_instruction(ins,image.pe.subsystem)) return false;
-            if (!address_hint(ins) && !update(s,ins,ops)) return false;
+            if (!address_hint(ins) && !update(s,ins,ops,zeros)) return false;
         }
         if (bytes.size()==extent) return false;
         undecoded(s,true);

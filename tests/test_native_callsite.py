@@ -2222,6 +2222,60 @@ def check_physical_literal_budget(exe, root):
         assert f"[in {wrong}]" not in text(brief), brief
 
 
+def check_masked_entry_bits(exe, root):
+    path = root / "masked-entry-bits.dll"
+
+    def caller(start, target, result):
+        return bytes.fromhex("48 83 ec 28") + relative_call(start+4, target) + bytes.fromhex(result+" 48 83 c4 28 c3")
+
+    def sample(body, forwarded):
+        function = bytes.fromhex(body).ljust(0x12, b"\xcc")
+        functions = [function]
+        if forwarded:
+            functions.append(caller(0x1020, 0x1000, "83 c0 02"))
+        target, entry = (0x1020, 0x1040) if forwarded else (0x1000, 0x1020)
+        functions.append(caller(entry, target, "83 c0 09"))
+        data, starts = program(functions)
+        assert starts[-1] == entry
+        struct.pack_into("<I", data, 0x98+16, entry)
+        path.write_bytes(data)
+        return target, entry+4
+
+    # The third register is only read in a position already masked away
+    # in these first cases. Registers, flags and the CALL remain queryable.
+    masked = (
+        ("0f b6 01 83 f0 01 85 d2 41 0f 94 c0 44 21 c0 c3", 2),
+        ("0f b6 01 83 f0 01 85 d2 41 0f 94 c0 41 21 c0 44 89 c0 c3", 2),
+        ("0f b6 01 83 f0 01 85 d2 41 0f 94 c0 44 85 c0 0f 95 c0 0f b6 c0 c3", 2),
+        ("0f b6 01 85 d2 41 0f 94 c0 41 81 e0 ff000000 44 01 c0 c3", 2),
+        ("0f b7 01 85 d2 66 41 b8 0100 4c 21 c0 c3", 2),
+        ("0f b6 01 b2 07 84 f4 0f 95 c0 c3", 1),  # TEST AH,DH after MOVZX EAX
+    )
+    # A sign extension, conditional overwrite, implicit MUL, a reachable
+    # unknown path or a loop can make the old bits significant again.
+    retained = (
+        ("0f b6 01 b2 07 80 cc 80 84 f4 0f 95 c0 c3", 0),
+        ("8b 01 85 d2 75 03 0f b6 01 41 0f 94 c0 44 21 c0 c3", 3),
+        ("0f be 01 83 f0 01 85 d2 41 0f 94 c0 44 21 c0 c3", 3),
+        ("0f b6 01 83 f0 01 85 d2 41 0f 94 c0 44 09 c0 c3", 3),
+        ("0f b6 01 85 d2 9f 41 0f 94 c0 44 21 c0 c3", 0),
+        ("0f b6 01 85 d2 41 0f 94 c0 f7 21 44 21 c0 c3", 3),
+        ("0f b6 01 85 d2 0f 45 01 41 0f 94 c0 44 21 c0 c3", 3),
+        ("8b 01 85 d2 41 0f 94 c0 44 85 c0 0f 95 c0 0f b6 c0 c3", 3),
+        ("0f b6 01 85 d2 41 0f 94 c0 44 21 c0 85 d2 74 06 8b 01 31 d2 eb f3 c3", 3),
+    )
+    for body, count in masked + retained:
+        for forwarded in (False, True):
+            target, at = sample(body, forwarded)
+            brief, raw = run(exe, path, ["explain entry 18", f"asm rva:{at:x} 1"])
+            line = next((line for line in text(brief).splitlines() if line.startswith(f"sub_{target:x}(")), "")
+            assert (line.count(",")+1 if line else 0) == count, (body, forwarded, brief)
+            assert raw["lines"][0]["rva"] == at and "call " in text(raw), raw
+            if count and (body, count) in masked:
+                page, previous = run(exe, path, ["explain entry 1", "asm @1 1"])
+                assert page["lines"] == [{"rva": at, "text": line}] and previous == raw, (page, previous)
+
+
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as tmp:
         check(Path(sys.argv[1]).resolve(), Path(tmp))
@@ -2249,6 +2303,7 @@ if __name__ == "__main__":
         check_cpp_imports(Path(sys.argv[1]).resolve(), Path(tmp))
         check_gnu_unwind_inputs(Path(sys.argv[1]).resolve(), Path(tmp))
         check_physical_literal_budget(Path(sys.argv[1]).resolve(), Path(tmp))
+        check_masked_entry_bits(Path(sys.argv[1]).resolve(), Path(tmp))
         check_lifetime_aliases(Path(sys.argv[1]).resolve(), Path(tmp))
         check_repeated_destructors(Path(sys.argv[1]).resolve(), Path(tmp))
         check_names(Path(sys.argv[1]).resolve(), Path(tmp))
