@@ -1,4 +1,5 @@
 #include "native_call.hpp"
+#include "native_callsite.hpp"
 #include "native_decode.hpp"
 
 namespace dfa::native {
@@ -268,7 +269,7 @@ std::optional<std::string> call_result(const Image &image,const FunctionCode &co
     }
     if (!closing || !updates_result || frame.first>=frame.end || !saved.empty() || allocated) return {};
     const auto effects=register_leaf(image,target);
-    if (!effects) return {};
+    if (!effects || !accepts_call_projection(image,code,start,call->first,target,effects->widths)) return {};
     frame.result_bits=effects->result;
     frame.caller_bits=caller_bits;
     for (unsigned i=0;i<frame.surviving.size();++i)

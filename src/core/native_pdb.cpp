@@ -411,7 +411,7 @@ struct Modules {
         check(covers(pos) && (lo==1 || !covers(pos-stride)));
         return dbi.u16(pos+16);
     }
-    Procedure find(const Msf &msf,unsigned section,U32 offset) const {
+    Procedure find(const Msf &msf,unsigned section,U32 offset,DebugTypes::EntryEvidence *evidence=nullptr) const {
         unsigned index=owner(section,offset);
         std::size_t module=64;
         for (unsigned i=0;i<index;++i) {
@@ -424,7 +424,8 @@ struct Modules {
         check(bytes>=4 && bytes<=symbols.size && symbols.u32(0)==4);
         bool assembler=false;
         unsigned budget=131072;
-        for (std::size_t p=4;p<bytes && budget--;) {
+        std::size_t p=4;
+        for (;p<bytes && budget--;) {
             const auto n=symbols.record_size(p,bytes);
             const auto kind=symbols.u16(p+2);
             // The low byte of S_COMPILE2(_ST) / S_COMPILE3 flags is
@@ -438,7 +439,9 @@ struct Modules {
                 check(n>=40);
                 const std::size_t finish=symbols.u32(p+8);
                 check(finish>=p+n && finish+4<=bytes && symbols.u16(finish+2)==6); // S_END
-                if (symbols.u16(p+36)==section && symbols.u32(p+32)==offset && symbols.u32(p+16)) {
+                const bool entry=symbols.u16(p+36)==section && symbols.u32(p+32)==offset;
+                if (entry && evidence) *evidence=DebugTypes::EntryEvidence::Declared;
+                if (entry && symbols.u32(p+16)) {
                     const auto record=symbols.copy(p,n);
                     const auto name=string_at(record,39);
                     check(PdbTypes::valid_name(name) || plain_destructor(name) || PdbTypes::member_operator(name).inputs ||
@@ -449,6 +452,8 @@ struct Modules {
                 p=finish+4;
             } else p+=n;
         }
+        if (p==bytes && evidence && *evidence==DebugTypes::EntryEvidence::Uncertain)
+            *evidence=DebugTypes::EntryEvidence::Absent;
         throw InvalidPdb{};
     }
 };
@@ -1418,16 +1423,18 @@ std::string PdbTypes::alternatives(std::uint32_t list,unsigned bytes,unsigned wi
 }
 
 std::optional<DebugTypes::Function> PdbTypes::lookup(const Image &image,std::uint32_t entry,
-                                                    DebugTypes::ReturnHint *hint,Locals *locals) {
+                                                    DebugTypes::ReturnHint *hint,Locals *locals,
+                                                    DebugTypes::EntryEvidence *evidence) {
     if (hint) *hint={};
     if (locals) *locals={};
+    if (evidence) *evidence=state ? DebugTypes::EntryEvidence::Uncertain : DebugTypes::EntryEvidence::Unavailable;
     if (!state || image.at(entry,true).empty()) return {};
     try {
         for (unsigned i=0;i<image.pe.sections.size();++i) {
             const auto &s=image.pe.sections[i];
             const auto extent=s.vsize ? std::min(s.vsize,s.raw_size) : s.raw_size;
             if (!(s.characteristics&0x20000000) || entry<s.rva || entry-s.rva>=extent) continue;
-            const auto proc=state->modules.find(state->msf,i+1,entry-s.rva);
+            const auto proc=state->modules.find(state->msf,i+1,entry-s.rva,evidence);
             std::lock_guard lock(state->mutex);
             Reader reader{state->types,state->layouts};
             try {

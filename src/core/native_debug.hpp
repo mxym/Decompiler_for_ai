@@ -12,6 +12,7 @@ struct Image;
 
 class DebugTypes {
 public:
+    enum class EntryEvidence : std::uint8_t { Unavailable, Absent, Uncertain, Declared };
     // A result alone does not establish parameter count, hidden arguments
     // or their physical slots. It must never become a callable prototype.
     struct ReturnHint {
@@ -119,7 +120,7 @@ public:
     bool available() const {return state!=nullptr;}
     ~DebugTypes();
     std::optional<Function> lookup(const Image &image,std::uint32_t entry,ReturnHint *hint=nullptr,
-                                   Locals *locals=nullptr,bool register_inputs=false);
+                                   Locals *locals=nullptr,bool register_inputs=false,EntryEvidence *evidence=nullptr);
     std::string alternatives(std::uint64_t id,unsigned within,unsigned bits) const;
     struct Choices {
         std::string names;

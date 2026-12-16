@@ -1,0 +1,1386 @@
+#include "native_call_inputs.hpp"
+#include "native_image.hpp"
+#include "native_decode.hpp"
+#include "native_xref_decode.hpp"
+#include "demangle.hpp"
+#include <bit>
+#include <charconv>
+#include <cstring>
+
+namespace dfa::native {
+namespace {
+using U32=std::uint32_t;
+using Reg=ZydisRegister;
+using Operand=ZydisDecodedOperand;
+using View=std::string_view;
+using Ins=ZydisDecodedInstruction;
+
+CallInputs crt_inputs(View linkage) {
+    const auto split=linkage.find('!');
+    if (split==linkage.npos) return {};
+    const auto module=linkage.substr(0,split);
+    const auto same_module=[module](View expected) {
+        return module.size()==expected.size() && std::equal(module.begin(),module.end(),expected.begin(),
+            [](char c,char d){return (c>='A' && c<='Z' ? char(c+'a'-'A') : c)==d;});
+    };
+    if (!same_module("msvcrt.dll") && !same_module("ucrtbase.dll") &&
+        !same_module("api-ms-win-crt-heap-l1-1-0.dll") && !same_module("api-ms-win-crt-string-l1-1-0.dll") &&
+        !same_module("api-ms-win-crt-private-l1-1-0.dll")) return {};
+
+    // Fixed Win64 C runtime prototypes. The first operand is a pointer or
+    // size_t. The third, when present, is a size_t. The table describes
+    // input locations only and supplies no memory or return-value effects.
+    struct Contract {View name; unsigned count,second=64;};
+    static constexpr Contract contracts[]={
+        {"malloc",1},{"calloc",2},{"realloc",2},{"free",1},
+        {"memcpy",3},{"memmove",3},{"memcmp",3},{"memchr",3,32},{"memset",3,32},
+        {"wmemcpy",3},{"wmemmove",3},{"wmemcmp",3},{"wmemchr",3,16},{"wmemset",3,16},
+        {"strlen",1},{"wcslen",1},{"strnlen",2},{"wcsnlen",2},
+        {"strcpy",2},{"wcscpy",2},{"strncpy",3},{"wcsncpy",3},
+        {"strcat",2},{"wcscat",2},{"strncat",3},{"wcsncat",3},
+        {"strcmp",2},{"wcscmp",2},{"strncmp",3},{"wcsncmp",3},
+        {"strstr",2},{"wcsstr",2},{"strchr",2,32},{"strrchr",2,32},{"wcschr",2,16},{"wcsrchr",2,16},
+    };
+    const auto symbol=linkage.substr(split+1);
+    const auto it=std::find_if(std::begin(contracts),std::end(contracts),[symbol](const auto &contract) {
+        return contract.name==symbol;
+    });
+    if (it==std::end(contracts)) return {};
+    CallInputs result;
+    result.count=it->count;
+    result.bits[0]=64;
+    if (it->count>=2) result.bits[1]=it->second;
+    if (it->count==3) result.bits[2]=64;
+    result.resolved=result.encoded=true;
+    return result;
+}
+
+struct LinkageName {
+    View primary{};
+    View alternate{};
+
+    bool contains(View name) const { return primary==name || alternate==name; }
+};
+
+std::optional<LinkageName> lifetime_pair(View a,View b,bool macho) {
+    const auto complete=complete_lifetime_alias(a,b,macho);
+    if (complete.empty()) return {};
+    return LinkageName{complete,complete==a ? b : a};
+}
+
+std::optional<LinkageName> symbol_linkage(const Image &image,NativeSymbols &table,U32 target) {
+    const auto &symbols=table.load(image);
+    if (const auto name=symbols.evidence_name(target)) return LinkageName{*name};
+    const auto [a,b]=symbols.alias_pair(target);
+    return lifetime_pair(a,b,image.is_macho());
+}
+
+std::optional<LinkageName> linkage_name(const Image &image,U32 target) {
+    if (image.symbols) return symbol_linkage(image,*image.symbols,target);
+    const auto coff=image.coff ? symbol_linkage(image,*image.coff,target) :
+        std::optional<LinkageName>(LinkageName{});
+    if (!coff) return {};
+    const auto exports=image.export_aliases(target);
+    if (exports.empty()) return coff;
+    if (exports.size()>2) return {};
+    std::array<View,2> names{};
+    for (std::size_t i=0;i<exports.size();++i) {
+        const auto bytes=image.at(exports[i].second);
+        if (bytes.empty()) return {};
+        const auto *start=reinterpret_cast<const char *>(bytes.data());
+        const auto *end=static_cast<const char *>(std::memchr(start,0,std::min(bytes.size(),std::size_t{4096})));
+        if (!end || end==start) return {};
+        names[i]=View(start,end);
+        if (image.export_rva(names[i])!=target) return {};
+    }
+    const auto exported=exports.size()==2 ? lifetime_pair(names[0],names[1],false) :
+        std::optional<LinkageName>(LinkageName{names[0]});
+    if (!exported || coff->primary.empty()) return exported;
+    if (coff->alternate.empty()) return exported->contains(coff->primary) ? exported : std::nullopt;
+    if (!coff->contains(exported->primary) ||
+        (!exported->alternate.empty() && !coff->contains(exported->alternate))) return {};
+    return coff;
+}
+
+unsigned itanium_width(View type,bool sysv) {
+    if (type.starts_with('P') || type.starts_with('R') || type.starts_with('O') || type=="Dn") return 64;
+    if (type.size()!=1) return 0;
+    switch (type[0]) {
+    case 'b':case 'a':case 'c':case 'h':return 8;
+    case 's':case 't':return 16;
+    case 'i':case 'j':return 32;
+    case 'w':return sysv ? 32u : 16u;
+    case 'l':case 'm':return sysv ? 64u : 32u;
+    case 'x':case 'y':return 64;
+    default:return 0;
+    }
+}
+
+std::optional<unsigned> template_parameter(View type);
+
+struct ItaniumSubstitutions {
+    // A key identifies the type after expanding earlier substitutions.
+    // Substitution numbering follows inner types and scope prefixes first.
+    static constexpr std::size_t key_limit=512;
+    struct Type {
+        std::string key;
+        unsigned width=0;
+        bool record=false;
+        View argument;
+    };
+    std::array<Type,48> entries;
+    std::array<View,32> arguments{};
+    std::size_t count=0;
+
+    bool add(const Type &type) {
+        for (std::size_t i=0;i<count;++i) if (entries[i].key==type.key) return true;
+        if (count==entries.size()) return false;
+        entries[count++]=type;
+        return true;
+    }
+
+    static View component(View &tail) {
+        unsigned length=0;
+        const auto end=tail.data()+tail.size();
+        const auto number=std::from_chars(tail.data(),end,length);
+        if (number.ec!=std::errc{} || !length || length>static_cast<std::size_t>(end-number.ptr)) return {};
+        const auto piece=tail.substr(0,number.ptr-tail.data()+length);
+        tail.remove_prefix(piece.size());
+        return piece;
+    }
+
+    bool substitution(View &tail,Type &type) const {
+        const auto stop=tail.find('_');
+        if (stop==tail.npos || stop>3) return false;
+        unsigned index=0;
+        if (stop>1) {
+            const auto encoded=tail.substr(1,stop-1);
+            if (encoded.size()>1 && encoded.front()=='0') return false;
+            if (encoded.find_first_not_of("0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ")!=encoded.npos) return false;
+            const auto seq=std::from_chars(encoded.data(),encoded.data()+encoded.size(),index,36);
+            if (seq.ec!=std::errc{} || seq.ptr!=encoded.data()+encoded.size()) return false;
+            ++index;
+        }
+        if (index>=count) return false;
+        type=entries[index];
+        tail.remove_prefix(stop+1);
+        return true;
+    }
+
+    bool template_list(View &tail,Type &type,bool sysv,unsigned level) {
+        if (level>=16 || tail.empty()) return false;
+        const char *positions[33];
+        std::size_t size=0;
+        if (!itanium::TemplateArgumentTypes(tail.data(),positions,std::size(positions),size) ||
+            positions[size]>=tail.data()+tail.size() || *positions[size]!='E') return false;
+        type.key+=tail.front();
+        for (std::size_t i=0;i<size;++i) {
+            const View argument(positions[i],positions[i+1]);
+            auto part=argument;
+            Type parsed;
+            if (part.starts_with('J')) {
+                if (!template_list(part,parsed,sysv,level+1)) return false;
+            } else if (part.size()>=4 && part.starts_with('L') && part.ends_with('E') &&
+                       View("bcahstijlmxy").find(part[1])!=View::npos &&
+                       part.substr(2,part.size()-3).find_first_not_of("n0123456789")==part.npos) {
+                parsed.key=part;
+                part={};
+            } else if (!read(part,parsed,sysv,level+1)) return false;
+            if (!part.empty() || type.key.size()+parsed.key.size()+1>key_limit) return false;
+            type.key+=parsed.key;
+        }
+        type.key+='E';
+        tail.remove_prefix(positions[size]+1-tail.data());
+        return true;
+    }
+
+    bool read(View &tail,Type &type,bool sysv,unsigned level=0) {
+        if (level>=16 || tail.empty()) return false;
+        const auto c=tail.front();
+        if (c=='T') {
+            const auto end=tail.find('_');
+            if (end==tail.npos) return false;
+            const auto token=tail.substr(0,end+1);
+            const auto param=template_parameter(token);
+            if (!param || *param>=arguments.size() || arguments[*param].empty()) return false;
+            type={std::string(token),0,false,arguments[*param]};
+            tail.remove_prefix(token.size());
+            return add(type);
+        }
+        if (c=='S') {
+            if (tail.size()>=2 && View("absiod").find(tail[1])!=View::npos) {
+                type={"t"+std::string(tail.substr(0,2)),0,true};
+                tail.remove_prefix(2);
+            } else if (!substitution(tail,type)) return false;
+            if (!tail.starts_with('I')) return true;
+            return type.record && template_list(tail,type,sysv,level+1) && add(type);
+        }
+        if (View("PROKVr").find(c)!=View::npos) {
+            const bool pointer=c=='P' || c=='R' || c=='O';
+            const auto size=pointer ? 1u : tail.find_first_not_of("KVr");
+            if (size==tail.npos) return false;
+            const auto prefix=tail.substr(0,size);
+            tail.remove_prefix(size);
+            if (!pointer && tail.starts_with('F')) return false;
+            if (!read(tail,type,sysv,level+1)) return false;
+            if (prefix.size()+type.key.size()>key_limit) return false;
+            type.key.insert(0,prefix);
+            if (pointer) {
+                type.width=64;
+                type.record=false;
+            }
+            return add(type);
+        }
+        if (c=='N' || (c>='1' && c<='9')) {
+            const bool nested=c=='N';
+            if (nested) tail.remove_prefix(1);
+            type={"t",0,true};
+            do {
+                if (tail.starts_with('S')) {
+                    if (type.key!="t" || !substitution(tail,type) || !type.key.starts_with('t')) return false;
+                } else {
+                    const auto part=component(tail);
+                    if (part.empty() || type.key.size()+part.size()>key_limit) return false;
+                    type.key.append(part);
+                    if (!add(type)) return false;
+                }
+                if (tail.starts_with('I') && (!template_list(tail,type,sysv,level+1) || !add(type))) return false;
+            } while (nested && !tail.empty() && !tail.starts_with('E'));
+            if (nested) {
+                if (!tail.starts_with('E')) return false;
+                tail.remove_prefix(1);
+            }
+            return true;
+        }
+        if (c=='F') {
+            tail.remove_prefix(1);
+            type.key="F";
+            if (tail.starts_with('Y')) {
+                type.key+='Y';
+                tail.remove_prefix(1);
+            }
+            for (unsigned i=0;i<16;++i) {
+                if (tail.starts_with('E')) {
+                    if (!i) return false;
+                    tail.remove_prefix(1);
+                    type.key+='E';
+                    return add(type);
+                }
+                Type part;
+                if (!read(tail,part,sysv,level+1)) return false;
+                if (type.key.size()+part.key.size()>=key_limit) return false;
+                type.key+=part.key;
+            }
+            return false;
+        }
+        const auto atom=tail.substr(0,c=='D' ? 2 : 1);
+        unsigned width=itanium_width(atom,sysv);
+        if (!width && (atom.size()==1 ? View("vdefgnoz").find(c)==View::npos :
+                                       (atom!="Ds" && atom!="Di" && atom!="Du"))) return false;
+        if (atom=="Ds") width=16;
+        if (atom=="Di") width=32;
+        if (atom=="Du") width=8;
+        type={std::string(atom),width,false,atom};
+        tail.remove_prefix(atom.size());
+        return true;
+    }
+};
+
+enum class ItaniumType { Unknown, Integer, Record, Floating, Variadic, Void };
+
+struct ItaniumSlot {
+    ItaniumType type=ItaniumType::Unknown;
+    unsigned bits=0;
+};
+
+ItaniumSlot itanium_slot(View type,bool sysv) {
+    const auto cv=type.find_first_not_of("KVr");
+    if (cv==type.npos) return {};
+    type.remove_prefix(cv);
+    if (const auto width=itanium_width(type,sysv)) return {ItaniumType::Integer,width};
+    if (type=="Ds") return {ItaniumType::Integer,16};
+    if (type=="Di") return {ItaniumType::Integer,32};
+    if (type=="Du") return {ItaniumType::Integer,8};
+    if (type=="z") return {ItaniumType::Variadic};
+    if (type=="v") return {ItaniumType::Void};
+    if (type=="f" || type=="d") return {ItaniumType::Floating,type=="f" ? 32u : 64u};
+    if (type=="e" || type=="g" || type.starts_with("Dv") ||
+        type.starts_with("DF") || type.starts_with('C') || type.starts_with('G'))
+        return {ItaniumType::Floating};
+    if (type.starts_with('N') || type.starts_with("St") || type.starts_with("Sa") ||
+        type=="Sb" || type=="Ss" || type=="Si" || type=="So" || type=="Sd" ||
+        (type.front()>='1' && type.front()<='9')) return {ItaniumType::Record};
+    return {};
+}
+
+std::optional<unsigned> template_parameter(View type) {
+    if (type=="T_") return 0;
+    if (type.size()<3 || !type.starts_with('T') || !type.ends_with('_')) return {};
+    unsigned index=0;
+    const auto end=type.data()+type.size()-1;
+    const auto parsed=std::from_chars(type.data()+1,end,index);
+    if (parsed.ec!=std::errc{} || parsed.ptr!=end || index==UINT32_MAX) return {};
+    return index+1;
+}
+
+// Use the demangler to locate the outer components and template lists. A
+// template of an enclosing class does not encode the function's return type.
+InputEncoding itanium_inputs(View raw,bool sysv,unsigned capacity) {
+    if (raw.size()>1024 || raw.find_first_of(".@$")!=raw.npos) return {};
+    char name[1025];
+    std::copy(raw.begin(),raw.end(),name);
+    name[raw.size()]='\0';
+    const char *positions[65];
+    const auto count=itanium::FunctionTypes(name,positions,std::size(positions));
+    if (!count) return {};
+    for (std::size_t i=0;i<count;++i)
+        if (View(positions[i],positions[i+1])=="z") return {{},true};
+
+    View path(name+2,positions[0]);
+    const bool nested=path.starts_with('N');
+    if (path.starts_with('Z')) return {}; // Local names can use an internal convention.
+    bool object=false;
+    if (nested) {
+        if (!path.ends_with('E')) return {};
+        path.remove_prefix(1);
+        path.remove_suffix(1);
+        const auto first=path.find_first_not_of("KVrRO");
+        if (first==path.npos) return {};
+        object=first!=0;
+        path.remove_prefix(first);
+    } else if (path.starts_with("St")) path.remove_prefix(2);
+
+    // Record substitutions as each component completes. A template prefix
+    // precedes its argument types and the enclosing instantiated scope.
+    // Keep using independently classified types if the table loses its order.
+    bool simple=true;
+    bool ordered=true;
+    bool wants_substitutions=false;
+    for (std::size_t i=0;i<count;++i) wants_substitutions|=*positions[i]=='S';
+    std::optional<ItaniumSubstitutions> substitutions;
+    if (wants_substitutions) substitutions.emplace();
+    std::string prefix="t";
+    View component;
+    const char *template_args=nullptr;
+    unsigned parts=0;
+    while (!path.empty()) {
+        const auto start=path.data();
+        auto explicit_path=path;
+        const auto explicit_component=ItaniumSubstitutions::component(explicit_path);
+        const auto *end=itanium::NameComponent(start);
+        if (!end || end<=start || end>start+path.size() || ++parts>24) return {};
+        component=View(start,end);
+        simple&=explicit_component==component;
+        path.remove_prefix(component.size());
+        if (substitutions && ordered && !path.empty()) {
+            prefix.append(component);
+            ordered=explicit_component==component && substitutions->add({prefix,0,true});
+        }
+        template_args=nullptr;
+        if (path.starts_with('I')) {
+            simple=false;
+            template_args=path.data();
+            const auto *end=itanium::TemplateArguments(template_args);
+            if (!end || end>path.data()+path.size()) return {};
+            if (substitutions && ordered) {
+                auto pending=View(template_args,end);
+                ItaniumSubstitutions::Type scope{prefix,0,true};
+                ordered=substitutions->template_list(pending,scope,sysv,0) && pending.empty();
+                if (ordered && end!=path.data()+path.size()) {
+                    ordered=substitutions->add(scope);
+                    prefix=scope.key;
+                }
+            }
+            path.remove_prefix(end-path.data());
+        }
+    }
+    const bool lifetime=component=="C1" || component=="D1";
+    const bool other_lifetime=component.starts_with('C') || component.starts_with('D');
+    if ((nested ? parts<2 : parts!=1) || (other_lifetime && !lifetime)) return {};
+    const bool conversion=component.starts_with("cv");
+    object|=lifetime || conversion;
+    const bool template_result=template_args && !lifetime && !conversion;
+    if (template_result && count<2) return {};
+
+    const char *arguments[33];
+    std::size_t arguments_count=0;
+    if (template_args && !itanium::TemplateArgumentTypes(template_args,arguments,std::size(arguments),arguments_count))
+        return {};
+    if (substitutions) for (std::size_t i=0;i<arguments_count;++i)
+        substitutions->arguments[i]=View(arguments[i],arguments[i+1]);
+    const auto resolve=[&](View type) {
+        if (ordered && substitutions) {
+            auto pending=type;
+            ItaniumSubstitutions::Type resolved;
+            if (substitutions->read(pending,resolved,sysv) && pending.empty()) {
+                if (resolved.width) return ItaniumSlot{ItaniumType::Integer,resolved.width};
+                if (resolved.record) return ItaniumSlot{ItaniumType::Record};
+                if (!resolved.argument.empty()) return itanium_slot(resolved.argument,sysv);
+            } else ordered=false;
+        }
+        if (const auto index=template_parameter(type);index && *index<arguments_count)
+            return itanium_slot(View(arguments[*index],arguments[*index+1]),sysv);
+        return itanium_slot(type,sysv);
+    };
+
+    EncodedInputs layout;
+    layout.optional_object=nested && !object;
+    layout.unknown_return=!lifetime;
+    bool missing=false, incompatible=false;
+    if (template_result) {
+        const View result(positions[0],positions[1]);
+        const auto slot=resolve(result);
+        layout.unknown_return=slot.type!=ItaniumType::Integer && slot.type!=ItaniumType::Void &&
+            !(slot.type==ItaniumType::Floating && slot.bits);
+        missing=layout.unknown_return;
+    }
+    if (object) layout.bits[layout.count++]=64;
+    const auto first=std::size_t(template_result);
+    if (count==first+1 && View(positions[first],positions[count])=="v")
+        return missing ? InputEncoding{} : InputEncoding{layout};
+
+    // An unexpanded template argument pack does not count as one slot.
+    // Resolve an outer expansion only when the actual argument pack and the
+    // repeated type are both known. Other forms still have machine evidence.
+    const auto append=[&](ItaniumSlot slot) {
+        if (slot.type==ItaniumType::Floating || slot.type==ItaniumType::Variadic) incompatible=true;
+        if (layout.count>=capacity) {
+            incompatible=true;
+            return;
+        }
+        if (slot.type!=ItaniumType::Integer && (slot.type!=ItaniumType::Record || sysv)) missing=true;
+        layout.bits[layout.count++]=slot.bits;
+    };
+    for (auto i=first;i<count;++i) {
+        const View type(positions[i],positions[i+1]);
+        if (!type.starts_with("Dp")) {
+            const auto slot=resolve(type);
+            if (type.starts_with('S') && simple && substitutions && slot.type==ItaniumType::Unknown)
+                return {{},true}; // A simple, fully ordered substitution could not bind.
+            append(slot);
+            continue;
+        }
+        ordered=false;
+        auto repeated=type.substr(2);
+        const bool reference=repeated.starts_with('P') || repeated.starts_with('R') || repeated.starts_with('O');
+        if (reference) repeated.remove_prefix(1);
+        const auto index=template_parameter(repeated);
+        if (!index || *index>=arguments_count || *arguments[*index]!='J') {
+            missing=true;
+            continue;
+        }
+        const char *pack[17];
+        std::size_t size=0;
+        if (!itanium::TemplateArgumentTypes(arguments[*index],pack,std::size(pack),size) ||
+            pack[size]+1!=arguments[*index+1]) {
+            missing=true;
+            continue;
+        }
+        for (std::size_t j=0;j<size;++j) {
+            const auto element=itanium_slot(View(pack[j],pack[j+1]),sysv);
+            append(reference ? ItaniumSlot{ItaniumType::Integer,64} : element);
+        }
+    }
+    if (incompatible) return {{},true};
+    if (missing) return {};
+    return {layout};
+}
+
+InputEncoding input_encoding(const Image &image,U32 target,View name) {
+    if (!image.sysv_abi() && image.vectorcall_entry(target)) return {{},true};
+    if (image.is_macho() && name.starts_with("__Z")) name.remove_prefix(1);
+    if (name.starts_with("_Z"))
+        return itanium_inputs(name,image.sysv_abi(),image.sysv_abi() ? 6u : 4u);
+    if (name.starts_with('?') && !image.sysv_abi()) return msvc_integer_inputs(name);
+    return {};
+}
+
+// Transient effects for callers examined by this probe. The masks refer to
+// entry GPRs whose addresses may be written through or returned in RAX.
+struct InputProbe {
+    CallInputs inputs;
+    unsigned stored=0;
+    unsigned returned=0;
+};
+
+struct Budget {
+    static constexpr unsigned depth=6;
+    struct Summary {U32 target; InputProbe probe;};
+    std::array<U32,depth> active{};
+    std::array<Summary,7> closed{};
+    unsigned count=0;
+    unsigned instructions=1536;
+    unsigned targets=7;
+    unsigned cycles=0;
+};
+InputProbe inspect(const Image &image,U32 target,Budget &budget,unsigned depth);
+
+struct Probe {
+    static constexpr unsigned win[]={1,2,8,9},sysv[]={7,6,2,1,8,9};
+    static constexpr unsigned limit=2048;
+    static constexpr int no_stack=INT32_MIN;
+    static constexpr unsigned stack_limit=1<<20;
+
+    const Image &image;
+    const bool unix_abi;
+    const std::span<const unsigned> slots;
+    const std::span<const std::uint8_t> bytes;
+    const U32 base;
+    const unsigned extent;
+    Budget &budget;
+    const unsigned depth;
+    const EncodedInputs *layout;
+    const bool leaf_only;
+    const bool shared_lifetime;
+
+    // A value records which bytes still come from one entry register.
+    // Only copies and zero extension preserve this identity.
+    struct Value {
+        unsigned char origin=0;
+        unsigned char bytes=0;
+        bool operator==(const Value &) const=default;
+    };
+    struct Spill {
+        int at=0;
+        std::uint16_t inputs=0;
+        bool operator==(const Spill &) const=default;
+    };
+    struct State {
+        unsigned off=0;
+        std::array<Value,16> values{};
+        std::array<int,16> stack;
+        // Keep pointer candidates recovered from a helper or a local spill
+        // separate from proven entry bytes used for the input widths.
+        std::array<std::uint16_t,16> aliases{};
+        std::array<Spill,8> saved{};
+        unsigned saved_count=0;
+        std::uint32_t home=0;
+        unsigned vector=0;
+        unsigned flags=ZYDIS_CPUFLAG_DF;
+        unsigned stored=0;
+        // These writes count only when a return alias can be traced.
+        unsigned forwarded_stores=0;
+        unsigned passed_addresses=0;
+        unsigned return_values=0;
+        unsigned narrow_values=0;
+        bool operator==(const State &) const=default;
+    };
+
+    std::array<unsigned,16> reads{};
+    unsigned initial_args=0;
+    unsigned nonvolatile=0;
+    unsigned frontier=0;
+    unsigned surviving_inputs=0;
+    unsigned remaining=480;
+    bool incomplete=false;
+    bool uncertain_flow=false;
+    bool rejected_flow=false;
+    bool exit_seen=false;
+    bool normal_exit=false;
+    unsigned stored_inputs=0;
+    unsigned returned_inputs=0;
+    bool return_storage=false;
+    bool uncertain_return=false;
+    bool return_entry_pointer=false;
+    bool indirect_return_storage=false;
+    bool narrow_exit=false;
+    bool input_conflict=false;
+    unsigned high_reads=0;
+    unsigned low_reads=0;
+    bool deferred_vectors=false;
+    bool inconsistent_decode=false;
+
+    std::array<State,40> paths{};
+    unsigned queued=0;
+    std::array<std::uint64_t,limit/64> starts{},covered{};
+    std::array<int,limit> stack_at;
+
+    Probe(const Image &im,std::span<const std::uint8_t> data,U32 target,unsigned length,Budget &work,
+          unsigned level,const EncodedInputs *prototype,bool inferred_leaf,bool lifetime_alias) :
+        image(im),unix_abi(im.sysv_abi()),slots(unix_abi ? std::span<const unsigned>(sysv) : std::span<const unsigned>(win)),
+        bytes(data),base(target),extent(length),budget(work),depth(level),layout(prototype),leaf_only(inferred_leaf),shared_lifetime(lifetime_alias) {
+        auto &entry=paths[queued++];
+        for (auto reg:slots) initial_args|=1u<<reg;
+        nonvolatile=(1u<<3)|(1u<<5)|(0xfu<<12);
+        if (!unix_abi) nonvolatile|=3u<<6;
+        // RAX, R10 and R11 can carry nonstandard live inputs. SysV AL
+        // also carries the vector-register count at a variadic boundary.
+        for (unsigned reg=0;reg<16;++reg) if ((initial_args|nonvolatile|1u|(3u<<10))&(1u<<reg))
+            entry.values[reg]={static_cast<unsigned char>(reg+1),255};
+        entry.stack.fill(no_stack);
+        entry.stack[4]=0;
+        entry.vector=unix_abi ? 0xffu : 0x0fu;
+    }
+
+    void retain_alternatives(const State &s) {
+        if (!layout || !layout->optional_object) return;
+        for (const auto &v:s.values) if (v.origin && v.bytes) surviving_inputs|=1u<<(v.origin-1);
+        for (auto alias:s.aliases) surviving_inputs|=alias;
+        for (const auto &saved:s.saved) surviving_inputs|=saved.inputs;
+    }
+
+    void defer(const State &s) {
+        retain_alternatives(s);
+        for (auto reg:slots) {
+            const auto &v=s.values[reg];
+            if (v.origin && v.bytes) frontier|=1u<<(v.origin-1);
+        }
+        deferred_vectors|=s.vector!=0;
+        incomplete=true;
+    }
+    void undecoded(const State &s,bool bounded=false) {
+        retain_alternatives(s);
+        for (const auto &v:s.values)
+            if (v.origin && v.bytes) frontier|=1u<<(v.origin-1);
+        deferred_vectors|=s.vector!=0;
+        incomplete=true;
+        uncertain_flow=true;
+        rejected_flow|=!bounded;
+    }
+    bool schedule(const State &s) {
+        for (unsigned i=0;i<queued;++i) {
+            if (paths[i].off!=s.off) continue;
+            if (paths[i].stack[4]!=s.stack[4]) return false;
+            if (paths[i]==s) return true;
+        }
+        if (queued==paths.size()) undecoded(s,true);
+        else paths[queued++]=s;
+        return true;
+    }
+    bool mark(unsigned off,unsigned size,int stack) {
+        const auto index=off/64,shift=off%64;
+        const auto bit=std::uint64_t{1}<<shift;
+        if (starts[index]&bit) return stack_at[off]==stack;
+        const auto mask=(std::uint64_t{1}<<size)-1;
+        if (covered[index]&(mask<<shift)) return false;
+        if (shift+size>64) {
+            if (covered[index+1]&(mask>>(64-shift))) return false;
+            covered[index+1]|=mask>>(64-shift);
+        }
+        starts[index]|=bit;
+        covered[index]|=mask<<shift;
+        stack_at[off]=stack;
+        return true;
+    }
+
+    static unsigned register_bytes(Reg reg,unsigned width) {
+        if (reg>=ZYDIS_REGISTER_AH && reg<=ZYDIS_REGISTER_BH) return 2;
+        return width>0 && width<=64 && width%8==0 ? (1u<<(width/8))-1 : 0;
+    }
+    static unsigned vector_lane(Reg r) {
+        if (r>=ZYDIS_REGISTER_XMM0 && r<=ZYDIS_REGISTER_XMM7) return 1u<<(r-ZYDIS_REGISTER_XMM0);
+        if (r>=ZYDIS_REGISTER_YMM0 && r<=ZYDIS_REGISTER_YMM7) return 1u<<(r-ZYDIS_REGISTER_YMM0);
+        if (r>=ZYDIS_REGISTER_ZMM0 && r<=ZYDIS_REGISTER_ZMM7) return 1u<<(r-ZYDIS_REGISTER_ZMM0);
+        return 0;
+    }
+    static bool zero(const Ins &ins,const Operand *ops) {
+        if (ins.encoding==ZYDIS_INSTRUCTION_ENCODING_EVEX) return false; // May merge masked lanes.
+        switch (ins.mnemonic) {
+        case ZYDIS_MNEMONIC_XOR:case ZYDIS_MNEMONIC_SUB:case ZYDIS_MNEMONIC_XORPS:
+        case ZYDIS_MNEMONIC_XORPD:case ZYDIS_MNEMONIC_PXOR:
+        case ZYDIS_MNEMONIC_VXORPS:case ZYDIS_MNEMONIC_VXORPD:case ZYDIS_MNEMONIC_VPXOR:break;
+        default:return false;
+        }
+        const auto n=ins.operand_count_visible;
+        return n>=2 && ops[n-1].type==ZYDIS_OPERAND_TYPE_REGISTER &&
+            ops[n-2].type==ZYDIS_OPERAND_TYPE_REGISTER && ops[n-1].reg.value==ops[n-2].reg.value;
+    }
+    static bool counter_branch(const Ins &ins) {
+        switch (ins.mnemonic) {
+        case ZYDIS_MNEMONIC_JRCXZ:case ZYDIS_MNEMONIC_JECXZ:
+        case ZYDIS_MNEMONIC_LOOP:case ZYDIS_MNEMONIC_LOOPE:case ZYDIS_MNEMONIC_LOOPNE:return true;
+        default:return false;
+        }
+    }
+    bool observe(Value v,unsigned mask) {
+        const auto live=v.bytes&mask;
+        if (!v.origin || !live) return true;
+        const auto id=v.origin-1;
+        if (!(initial_args&(1u<<id))) {
+            input_conflict=true;
+            return false;
+        }
+        if (mask==2) high_reads|=1u<<id;
+        if (live&1) low_reads|=1u<<id;
+        const auto width=8u*std::bit_ceil(static_cast<unsigned>(std::bit_width(live)));
+        reads[id]=std::max(reads[id],width);
+        return true;
+    }
+    bool read(const State &s,Reg reg,unsigned width) {
+        const auto id=gpr_number(reg);
+        return id<0 || observe(s.values[id],register_bytes(reg,width));
+    }
+    static int stack_base(const State &s,Reg reg) {
+        const auto id=gpr_number(reg);
+        return id<0 ? no_stack : s.stack[id];
+    }
+
+    unsigned pointer_origins(const State &s,int id) const {
+        if (id<0) return 0;
+        const auto value=s.values[id];
+        const auto origin=value.origin && value.bytes==255 ? 1u<<(value.origin-1) : 0;
+        return (origin|s.aliases[id])&initial_args;
+    }
+    static unsigned saved_at(const State &s,int at) {
+        if (!s.saved_count) return 0;
+        for (const auto &slot:s.saved) if (slot.inputs && slot.at==at) return slot.inputs;
+        return 0;
+    }
+    static void write_saved(State &s,int at,int end,unsigned origins) {
+        if (!origins && !s.saved_count) return;
+        Spill *available=nullptr;
+        for (auto &slot:s.saved) {
+            if (slot.inputs && slot.at<end && at<slot.at+8) {
+                slot={};
+                --s.saved_count;
+            }
+            if (!slot.inputs && !available) available=&slot;
+        }
+        if (origins && available) {
+            *available={at,static_cast<std::uint16_t>(origins)};
+            ++s.saved_count;
+        }
+    }
+    unsigned mapped_origins(const State &s,unsigned inputs) const {
+        if (!inputs) return 0;
+        unsigned origins=0;
+        for (auto reg:slots) if (inputs&(1u<<reg)) origins|=pointer_origins(s,reg);
+        return origins;
+    }
+
+    bool memory(State &s,const Operand &op,unsigned width,bool address,unsigned stored=0) {
+        if (!read(s,op.mem.base,width) || !read(s,op.mem.index,width)) return false;
+        const auto frame=stack_base(s,op.mem.base);
+        if (frame==no_stack) {
+            const auto reg=gpr_number(op.mem.base);
+            if (!address && reg>=0 && op.actions&ZYDIS_OPERAND_ACTION_MASK_WRITE) {
+                const auto value=s.values[reg];
+                const auto direct=value.origin && value.bytes==255 ? 1u<<(value.origin-1) : 0;
+                const auto observed=pointer_origins(s,reg);
+                s.stored|=observed&direct;
+                s.forwarded_stores|=observed&~direct;
+                stored_inputs|=observed;
+            }
+            return true;
+        }
+        if (op.mem.index!=ZYDIS_REGISTER_NONE || op.mem.disp.value < -int(stack_limit) ||
+            op.mem.disp.value > int(stack_limit)) return false;
+        const auto at=frame+op.mem.disp.value;
+        if (address) {
+            if (at>=8) input_conflict=true;
+            return at<8;
+        }
+        const auto end=at+op.size/8;
+        if (end<=0) {
+            if (op.actions&ZYDIS_OPERAND_ACTION_WRITE) write_saved(s,at,end,stored);
+            return true;
+        }
+        if (at<8 || end>(unix_abi ? 8 : 40) || !op.size || op.size%8) {
+            input_conflict=true;
+            return false;
+        }
+        const auto bits=static_cast<U32>(((std::uint64_t{1}<<(end-at))-1)<<(at-8));
+        if ((op.actions&ZYDIS_OPERAND_ACTION_MASK_READ) && (s.home&bits)!=bits) {
+            input_conflict=true;
+            return false;
+        }
+        if (op.actions&ZYDIS_OPERAND_ACTION_WRITE) s.home|=bits;
+        return true;
+    }
+
+    bool flags(State &s,const Ins &ins) {
+        const auto *f=ins.cpu_flags;
+        if (!f) return true;
+        if (f->tested&~s.flags) return false;
+        s.flags=(s.flags&~f->undefined)|f->modified|f->set_0|f->set_1;
+        return true;
+    }
+
+    std::optional<int> new_stack(const State &s,const Ins &ins,const Operand *ops,unsigned operand) const {
+        const auto old=s.stack[4];
+        const auto m=ins.mnemonic;
+        if (m==ZYDIS_MNEMONIC_PUSH && ins.operand_width==64) return old-8;
+        if (m==ZYDIS_MNEMONIC_POP && ins.operand_width==64 && operand) return old+8;
+        if (operand) return {};
+        if (m==ZYDIS_MNEMONIC_MOV && ops[1].type==ZYDIS_OPERAND_TYPE_REGISTER) {
+            const auto frame=stack_base(s,ops[1].reg.value);
+            if (frame!=no_stack) return frame;
+        }
+        if (m==ZYDIS_MNEMONIC_LEA && ops[1].type==ZYDIS_OPERAND_TYPE_MEMORY &&
+            ops[1].mem.index==ZYDIS_REGISTER_NONE && ops[1].mem.disp.value>=-int(stack_limit) &&
+            ops[1].mem.disp.value<=int(stack_limit)) {
+            const auto frame=stack_base(s,ops[1].mem.base);
+            if (frame!=no_stack) return frame+static_cast<int>(ops[1].mem.disp.value);
+        }
+        if ((m==ZYDIS_MNEMONIC_ADD || m==ZYDIS_MNEMONIC_SUB) &&
+            ops[1].type==ZYDIS_OPERAND_TYPE_IMMEDIATE && ops[1].imm.value.s>=-int(stack_limit) &&
+            ops[1].imm.value.s<=int(stack_limit))
+            return old+(m==ZYDIS_MNEMONIC_ADD ? 1 : -1)*static_cast<int>(ops[1].imm.value.s);
+        return {};
+    }
+
+    bool update(State &s,const Ins &ins,const Operand *ops) {
+        const auto m=ins.mnemonic;
+        if (!flags(s,ins)) return false;
+        if (m==ZYDIS_MNEMONIC_VZEROUPPER) return true;
+        if (m==ZYDIS_MNEMONIC_VZEROALL) {
+            s.vector=0;
+            return true;
+        }
+        if (m==ZYDIS_MNEMONIC_LEAVE) {
+            if (ins.operand_width!=64 || s.stack[5]==no_stack || s.stack[5]>-8) return false;
+            s.stack[4]=s.stack[5]+8;
+            s.stack[5]=no_stack;
+            s.values[5]={};
+            s.aliases[5]=0;
+            s.return_values&=~(1u<<5);
+            s.narrow_values&=~(1u<<5);
+            return true;
+        }
+
+        const bool clear=zero(ins,ops);
+        const int dst=ins.operand_count_visible && ops[0].type==ZYDIS_OPERAND_TYPE_REGISTER ?
+            gpr_number(ops[0].reg.value) : -1;
+        int copy_src=-1;
+        if (dst>=0 && ins.operand_count_visible>=2 && ops[0].size>=32) {
+            if (m==ZYDIS_MNEMONIC_MOV && ops[1].type==ZYDIS_OPERAND_TYPE_REGISTER)
+                copy_src=gpr_number(ops[1].reg.value);
+            if (m==ZYDIS_MNEMONIC_LEA && ops[1].type==ZYDIS_OPERAND_TYPE_MEMORY &&
+                ops[1].mem.index==ZYDIS_REGISTER_NONE && !ops[1].mem.disp.value)
+                copy_src=gpr_number(ops[1].mem.base);
+        }
+        const bool copy=copy_src>=0;
+        unsigned restored=0;
+        if (dst>=0 && ops[0].size==64) {
+            if (m==ZYDIS_MNEMONIC_POP) restored=saved_at(s,s.stack[4]);
+            if (m==ZYDIS_MNEMONIC_MOV && ops[1].type==ZYDIS_OPERAND_TYPE_MEMORY &&
+                ops[1].mem.index==ZYDIS_REGISTER_NONE) {
+                const auto frame=stack_base(s,ops[1].mem.base);
+                const auto offset=ops[1].mem.disp.value;
+                if (frame!=no_stack && offset>=-int(stack_limit) && offset<=int(stack_limit))
+                    restored=saved_at(s,frame+static_cast<int>(offset));
+            }
+        }
+        const auto saved=m==ZYDIS_MNEMONIC_MOV && ops[0].type==ZYDIS_OPERAND_TYPE_MEMORY && ops[0].size==64 &&
+            ops[1].type==ZYDIS_OPERAND_TYPE_REGISTER ? pointer_origins(s,gpr_number(ops[1].reg.value)) : 0;
+        if (m==ZYDIS_MNEMONIC_PUSH && ins.operand_width==64) {
+            const auto origins=ops[0].type==ZYDIS_OPERAND_TYPE_REGISTER ?
+                pointer_origins(s,gpr_number(ops[0].reg.value)) : 0;
+            write_saved(s,s.stack[4]-8,s.stack[4],origins);
+        }
+        const auto copy_alias=copy ? s.aliases[copy_src] : 0;
+        unsigned vector_kill=0;
+        for (unsigned i=0;i<ins.operand_count;++i) {
+            const auto &op=ops[i];
+            if (copy && i==1) continue;
+            if (op.type==ZYDIS_OPERAND_TYPE_MEMORY) {
+                if (i>=ins.operand_count_visible && (m==ZYDIS_MNEMONIC_PUSH || m==ZYDIS_MNEMONIC_POP))
+                    continue;
+                const unsigned width=m==ZYDIS_MNEMONIC_LEA ? std::min(ops[0].size,static_cast<ZyanU16>(ins.address_width)) :
+                    ins.address_width;
+                if (!memory(s,op,width,m==ZYDIS_MNEMONIC_LEA,!i ? saved : 0)) return false;
+            } else if (!clear && op.type==ZYDIS_OPERAND_TYPE_REGISTER &&
+                       (op.actions&ZYDIS_OPERAND_ACTION_MASK_READ)) {
+                const auto reg=gpr_number(op.reg.value);
+                // A conventional save of an untouched nonvolatile register
+                // does not make it a function input.
+                if (reg>=0 && op.size==64 && (nonvolatile&(1u<<reg)) && s.values[reg].origin==reg+1 &&
+                    ((!i && m==ZYDIS_MNEMONIC_PUSH) || (i==1 && m==ZYDIS_MNEMONIC_MOV &&
+                        ops[0].type==ZYDIS_OPERAND_TYPE_MEMORY && stack_base(s,ops[0].mem.base)!=no_stack)))
+                    continue;
+                if (s.vector&vector_lane(op.reg.value)) {
+                    input_conflict=true;
+                    return false;
+                }
+                if (!read(s,op.reg.value,op.size)) return false;
+            }
+        }
+
+        const auto prior=s.values;
+        const auto prior_stack=s.stack;
+        const auto prior_return=s.return_values;
+        const auto prior_narrow=s.narrow_values;
+        for (unsigned i=0;i<ins.operand_count;++i) {
+            const auto &op=ops[i];
+            if (op.type!=ZYDIS_OPERAND_TYPE_REGISTER || !(op.actions&ZYDIS_OPERAND_ACTION_MASK_WRITE)) continue;
+            const auto id=gpr_number(op.reg.value);
+            if (op.actions&ZYDIS_OPERAND_ACTION_CONDWRITE) {
+                // One arm retains the entry bytes. A conditional stack
+                // replacement cannot be represented by one coordinate.
+                if (id>=0 && s.stack[id]!=no_stack) return false;
+                continue;
+            }
+            vector_kill|=vector_lane(op.reg.value);
+            if (id<0) continue;
+            if (id==4) {
+                if (leaf_only || op.reg.value!=ZYDIS_REGISTER_RSP) return false;
+                const auto frame=new_stack(s,ins,ops,i);
+                if (!frame || *frame>0 || *frame < -int(stack_limit)) return false;
+                s.stack[4]=*frame;
+                continue;
+            }
+            s.stack[id]=no_stack;
+            s.aliases[id]=!i && op.size==64 ? (copy ? copy_alias : restored) : 0;
+            if (op.size>=32) {
+                s.return_values&=~(1u<<id);
+                s.narrow_values&=~(1u<<id);
+                if (op.size==32 || clear) s.narrow_values|=1u<<id;
+            }
+            const auto written=register_bytes(op.reg.value,op.size);
+            if (copy && i==0) {
+                s.values[id]=prior[copy_src];
+                s.values[id].bytes &= written;
+                if (op.size==64) {
+                    s.stack[id]=prior_stack[copy_src];
+                    if (prior_return&(1u<<copy_src)) s.return_values|=1u<<id;
+                    if (prior_narrow&(1u<<copy_src)) s.narrow_values|=1u<<id;
+                }
+            } else {
+                if (op.size>=32) s.values[id]={};
+                else s.values[id].bytes &= ~written;
+                if (!i && m==ZYDIS_MNEMONIC_LEA && op.size==64 && ops[1].mem.index==ZYDIS_REGISTER_NONE) {
+                    const auto base_id=gpr_number(ops[1].mem.base);
+                    const auto displacement=ops[1].mem.disp.value;
+                    if (base_id>=0 && prior_stack[base_id]!=no_stack &&
+                        displacement>=-int(stack_limit) && displacement<=int(stack_limit))
+                        s.stack[id]=prior_stack[base_id]+static_cast<int>(displacement);
+                }
+            }
+        }
+        s.vector&=~vector_kill;
+        return true;
+    }
+
+    bool transfer(State &s,const Ins &ins,Operand *ops,bool tail) {
+        const auto &dest=ops[0];
+        if (tail && s.stack[4]) return false;
+        if (!tail && ((s.stack[4]+8)%16 || (!unix_abi && s.stack[4]>-32))) return false;
+        if (dest.type==ZYDIS_OPERAND_TYPE_REGISTER && !read(s,dest.reg.value,64)) return false;
+        if (dest.type==ZYDIS_OPERAND_TYPE_MEMORY && !memory(s,dest,64,false)) return false;
+        InputProbe child;
+        if (!unix_abi && dest.type==ZYDIS_OPERAND_TYPE_MEMORY)
+            child.inputs=crt_inputs(ordinary_import_target_name(image,base+s.off-ins.length,ins,dest));
+        if (dest.type==ZYDIS_OPERAND_TYPE_IMMEDIATE && dest.imm.is_relative) {
+            const auto destination=std::int64_t(base)+s.off+dest.imm.value.s;
+            if (destination>=base && destination<std::int64_t(base)+extent && !tail) return false;
+            // Permit a longer chain of short, straight tail forwarders.
+            // Ordinary calls still share the fixed shallow depth budget.
+            if (destination>0 && destination<=UINT32_MAX && (depth<2 || (tail && queued==1 && s.off<=32))) {
+                const auto at=static_cast<U32>(destination);
+                const auto end=budget.active.begin()+depth+1;
+                const auto previous_cycles=budget.cycles;
+                if (std::find(budget.active.begin(),end,at)!=end) ++budget.cycles;
+                else child=inspect(image,at,budget,depth+1);
+                if (budget.cycles!=previous_cycles) uncertain_flow=rejected_flow=true;
+            }
+        }
+        const auto child_stores=mapped_origins(s,child.stored);
+        const auto child_return=mapped_origins(s,child.returned);
+        s.forwarded_stores|=child_stores;
+        stored_inputs|=child_stores;
+        const auto &child_inputs=child.inputs;
+        // A nested transfer has no call-site proof for a bounded layout.
+        // Keep its positive reads while recording the possible extra inputs.
+        if (!child_inputs.resolved || child_inputs.bounded_body) {
+            if (child_inputs.bounded_body) uncertain_flow=rejected_flow=true;
+            defer(s);
+        }
+        else if (child_inputs.corroborate) retain_alternatives(s);
+        for (unsigned i=0;i<slots.size();++i) {
+            const auto v=s.values[slots[i]];
+            if (v.origin && v.bytes==255 && (!child_inputs.resolved || child_inputs.bits[i]==64))
+                s.passed_addresses|=1u<<(v.origin-1);
+        }
+        for (unsigned i=0;i<child_inputs.count;++i) {
+            const auto v=s.values[slots[i]];
+            if (!v.origin || !v.bytes) continue;
+            if ((child_inputs.required|child_inputs.unresolved)&(1u<<i)) {
+                frontier|=1u<<(v.origin-1);
+                incomplete=true;
+            } else if (child_inputs.bits[i] && !observe(v,register_bytes(ZYDIS_REGISTER_NONE,child_inputs.bits[i])))
+                return false;
+        }
+        if (tail) {
+            retain_alternatives(s);
+            returned_inputs|=child_return;
+            if ((s.stored|s.forwarded_stores)&child_return) return_storage=true;
+            exit_seen=true;
+            if (!child_inputs.resolved) uncertain_return=true;
+            if (s.stored&s.passed_addresses) indirect_return_storage=true;
+            return true;
+        }
+        // An ABI call can clobber every volatile register, XMM lane and
+        // status flag. Keep entry origins in the nonvolatile registers.
+        for (unsigned reg=0;reg<16;++reg) if ((initial_args|1u|(3u<<10))&(1u<<reg)) {
+            s.values[reg]={};
+            s.aliases[reg]=0;
+            s.stack[reg]=no_stack;
+            s.return_values&=~(1u<<reg);
+            s.narrow_values&=~(1u<<reg);
+        }
+        s.vector=0;
+        s.flags=ZYDIS_CPUFLAG_DF;
+        s.return_values|=1u;
+        s.aliases[0]=static_cast<std::uint16_t>(child_return);
+        return true;
+    }
+
+    bool walk(State s) {
+        while (s.off<bytes.size()) {
+            if (!remaining || !budget.instructions) {
+                undecoded(s,true);
+                return true;
+            }
+            --remaining;
+            --budget.instructions;
+            Ins ins;
+            Operand ops[ZYDIS_MAX_OPERAND_COUNT];
+            if (!intel_decoder().read_data(bytes.subspan(s.off),ins,ops)) return false;
+            if (!mark(s.off,ins.length,s.stack[4])) {
+                inconsistent_decode=true;
+                return false;
+            }
+            if ((ins.address_width!=64 && !counter_branch(ins)) ||
+                (ins.attributes&(ZYDIS_ATTRIB_HAS_SEGMENT|ZYDIS_ATTRIB_HAS_LOCK))) return false;
+            s.off+=ins.length;
+            const auto category=ins.meta.category;
+            if (category==ZYDIS_CATEGORY_RET) {
+                if (ins.mnemonic!=ZYDIS_MNEMONIC_RET || ins.operand_count_visible ||
+                    ins.operand_width!=64 || s.stack[4]) return false;
+                retain_alternatives(s);
+                const auto v=s.values[0];
+                if (v.origin>1 && !observe(v,255)) return false;
+                const auto returned=pointer_origins(s,0);
+                returned_inputs|=returned;
+                if ((s.stored|s.forwarded_stores)&returned) return_storage=true;
+                if (s.return_values&1u) {
+                    uncertain_return=true;
+                    if (s.stored&s.passed_addresses) indirect_return_storage=true;
+                }
+                if (s.narrow_values&1u) narrow_exit=true;
+                if (v.origin>1 && v.bytes==255) {
+                    return_entry_pointer=true;
+                    if (s.passed_addresses&(1u<<(v.origin-1))) indirect_return_storage=true;
+                }
+                exit_seen=normal_exit=true;
+                return true;
+            }
+            if (category==ZYDIS_CATEGORY_COND_BR || category==ZYDIS_CATEGORY_UNCOND_BR || category==ZYDIS_CATEGORY_CALL) {
+                const bool conditional=category==ZYDIS_CATEGORY_COND_BR;
+                if (ins.operand_count_visible!=1 ||
+                    (category==ZYDIS_CATEGORY_UNCOND_BR && ins.mnemonic!=ZYDIS_MNEMONIC_JMP)) return false;
+                if (conditional) {
+                    if (counter_branch(ins)) {
+                        if (!update(s,ins,ops)) return false;
+                    } else if (!visible_data(ins) || !flags(s,ins)) return false;
+                }
+                const auto &dest=ops[0];
+                if (category!=ZYDIS_CATEGORY_CALL && dest.type==ZYDIS_OPERAND_TYPE_IMMEDIATE && dest.imm.is_relative) {
+                    const auto at=std::int64_t(s.off)+dest.imm.value.s;
+                    if (at>=0 && static_cast<std::uint64_t>(at)<bytes.size()) {
+                        auto branch=s;
+                        branch.off=static_cast<unsigned>(at);
+                        if (!schedule(branch)) return false;
+                        if (!conditional) return true;
+                        continue;
+                    }
+                    if (at>=0 && static_cast<std::uint64_t>(at)<extent) {
+                        undecoded(s,true);
+                        if (!conditional) return true;
+                        continue;
+                    }
+                }
+                if (conditional) {
+                    auto branch=s;
+                    if ((leaf_only && dest.type!=ZYDIS_OPERAND_TYPE_IMMEDIATE) || branch.stack[4] ||
+                        !transfer(branch,ins,ops,true)) undecoded(branch);
+                    continue;
+                }
+                const bool tail=category==ZYDIS_CATEGORY_UNCOND_BR;
+                if (leaf_only && (!tail || dest.type!=ZYDIS_OPERAND_TYPE_IMMEDIATE)) return false;
+                if (!transfer(s,ins,ops,tail)) return false;
+                if (tail) return true;
+                continue;
+            }
+            if (category==ZYDIS_CATEGORY_INTERRUPT || category==ZYDIS_CATEGORY_SYSCALL ||
+                category==ZYDIS_CATEGORY_SYSRET || category==ZYDIS_CATEGORY_SYSTEM || category==ZYDIS_CATEGORY_SGX ||
+                category==ZYDIS_CATEGORY_VTX || terminal_instruction(ins,image.pe.subsystem)) return false;
+            if (!address_hint(ins) && !update(s,ins,ops)) return false;
+        }
+        if (bytes.size()==extent) return false;
+        undecoded(s,true);
+        return true;
+    }
+
+    bool reconcile(CallInputs &result) const {
+        if (!layout) return true;
+        unsigned match=0;
+        CallInputs chosen;
+        std::optional<CallInputs> exact_prefix;
+        std::optional<CallInputs> shortest;
+        for (unsigned object=0;object<=unsigned(layout->optional_object);++object) {
+            auto candidate=result;
+            const auto count=layout->count+object;
+            if (count>slots.size() || count<result.count) continue;
+            unsigned i=0;
+            for (;i<count;++i) {
+                const auto width=object && !i ? 64 : layout->bits[i-object];
+                const auto observed=result.bits[i];
+                const auto reg=1u<<slots[i];
+                const bool promoted=width && width<32 && observed==32;
+                if (width && width<16 && (high_reads&reg)) break;
+                if (width ? (observed>width && !promoted) : !observed) break;
+                if (width && observed!=width) candidate.required|=1u<<i;
+                candidate.bits[i]=std::max(observed,width);
+                if ((high_reads&~low_reads)&reg) {
+                    // A high-byte read can use an encoded word or larger
+                    // value only when the caller supplies that whole value.
+                    if (width<16) break;
+                    candidate.required|=1u<<i;
+                }
+            }
+            if (i!=count) continue;
+            ++match;
+            candidate.count=count;
+            candidate.unresolved=0;
+            candidate.encoded=true;
+            chosen=candidate;
+            if (!shortest) shortest=candidate;
+            if (count && count==result.count && std::all_of(result.bits.begin(),result.bits.begin()+count,
+                                                            [](auto width){return width!=0;})) exact_prefix=candidate;
+        }
+        if (!match) return false;
+        if (match==1) {
+            result=chosen;
+            // An optional receiver can put the last explicit argument in
+            // the stack even though all the nonmember inputs fit in GPRs.
+            if (layout->optional_object && layout->count==slots.size()) result.corroborate=true;
+        } else if (exact_prefix || (result.resolved && result.count)) {
+            // A closed body may leave trailing declared arguments unread.
+            // The call still has to define those positions and rule out the
+            // extra position of the other candidate.
+            result=exact_prefix ? *exact_prefix : *shortest;
+            result.corroborate=true;
+            // The wider candidate remains relevant if any unobserved entry
+            // bytes survive a return or an opaque part of the body.
+            const auto extra=1u<<slots[result.count];
+            result.alternatives=((surviving_inputs|frontier)&extra)!=0;
+        }
+        else {
+            // The enclosing name can be a namespace, a static class member,
+            // or an instance method. Keep both layouts possible.
+            for (unsigned i=result.count;i<layout->count+1 && i<slots.size();++i) result.unresolved|=1u<<i;
+            result.resolved=false;
+        }
+        return true;
+    }
+
+    InputProbe run() {
+        const auto summary=[&](CallInputs inputs={}) {return InputProbe{inputs,stored_inputs,returned_inputs};};
+        for (unsigned i=0;i<queued;++i) if (!walk(paths[i])) {
+            if (inconsistent_decode) return {};
+            incomplete=uncertain_flow=rejected_flow=true;
+            frontier|=initial_args;
+        }
+        if (return_storage && (!layout || layout->unknown_return)) return summary();
+        CallInputs result;
+        unsigned observed=0;
+        for (unsigned i=0;i<slots.size();++i) {
+            const auto reg=slots[i];
+            if (reads[reg]) {
+                result.bits[i]=reads[reg];
+                result.count=i+1;
+                observed|=1u<<i;
+            } else if (frontier&(1u<<reg)) result.unresolved|=1u<<i;
+        }
+        const bool high_only=(high_reads&~low_reads)!=0;
+        const bool contiguous=observed==(1u<<result.count)-1;
+        const bool closed_body=!incomplete && exit_seen && contiguous && (!high_only || layout);
+        result.resolved=closed_body;
+        if (shared_lifetime) {
+            // A base variant can receive a VTT argument. The complete
+            // variant is a check on observed positions, not a prototype
+            // that can manufacture an unread slot for this shared entry.
+            if (result.bits[0] && result.bits[0]!=64) return summary();
+            auto compatible=result;
+            result.resolved=closed_body && !high_only && result.bits[0]==64 &&
+                result.count==layout->count && reconcile(compatible);
+            if (result.resolved) {
+                result.bits=compatible.bits;
+                result.required=compatible.required;
+                result.corroborate=true;
+            }
+            return summary(result);
+        }
+        if (!reconcile(result)) return summary();
+        const bool storage_risk=indirect_return_storage && (!layout || layout->unknown_return);
+        if (storage_risk) result.resolved=false;
+        if (result.encoded && !storage_risk && !input_conflict) {
+            // Report a contiguous, observed physical layout compatible with
+            // the encoding even if the body later transfers to opaque code.
+            const bool observed_prefix=result.count && observed==(1u<<result.count)-1;
+            // A normal exit with zero-extended EAX rules out echoing an
+            // arbitrary return-storage pointer omitted by an Itanium name.
+            const bool return_corroborated=!layout->unknown_return || narrow_exit ||
+                (exit_seen && !uncertain_flow && !uncertain_return && !return_entry_pointer);
+            result.resolved=closed_body || observed_prefix || ((observed || exit_seen) && return_corroborated);
+            if (result.resolved && !closed_body) result.corroborate=true;
+        }
+        const bool bounded_prefix=!unix_abi && uncertain_flow && !rejected_flow && normal_exit && narrow_exit &&
+            !deferred_vectors;
+        if (!layout && !result.resolved && !storage_risk && !input_conflict && !high_only &&
+            (!uncertain_flow || bounded_prefix) && exit_seen &&
+            result.count && observed==(1u<<result.count)-1 && !result.unresolved &&
+            (!unix_abi || !deferred_vectors)) {
+            // A known transfer boundary can leave the already consumed
+            // integer prefix intact. Other Win64 argument classes share
+            // those ordinal slots and still need a call-site check.
+            result.resolved=result.corroborate=true;
+            result.bounded_body=bounded_prefix;
+        }
+        if (leaf_only && !closed_body) return {};
+        return summary(result);
+    }
+};
+
+bool leaf_entry(const Image &image,U32 target,const PeSection &section) {
+    if (target==section.rva) return true;
+    if (target%8 || target-section.rva<3 || !image.contiguous_code(target-3,4)) return false;
+    const auto preceding=image.at(target-3,true);
+    if (preceding.size()>=3 && std::all_of(preceding.begin(),preceding.begin()+3,[](auto b){return b==0xcc;}))
+        return true;
+
+    // Architectural NOPs may pad the gap after a known function. Requiring
+    // its verified end avoids treating an aligned internal label as an entry.
+    for (unsigned n=0;n<=15 && target-section.rva>n;++n) {
+        const auto start=target-n;
+        const auto earlier=image.runtime_piece(start-1);
+        if (!earlier || earlier->end!=start) continue;
+        if (!n) return true;
+        if (!image.contiguous_code(start,n+1)) return false;
+        auto padding=image.at(start,true);
+        if (padding.size()<n) return false;
+        padding=padding.first(n);
+        while (!padding.empty()) {
+            Ins ins;
+            Operand ops[ZYDIS_MAX_OPERAND_COUNT_VISIBLE];
+            if (!intel_decoder().read(padding,ins,ops) || ins.mnemonic!=ZYDIS_MNEMONIC_NOP) return false;
+            padding=padding.subspan(ins.length);
+        }
+        return true;
+    }
+    return false;
+}
+
+InputProbe inspect(const Image &image,U32 target,Budget &budget,unsigned depth) {
+    if (depth>=budget.active.size() ||
+        std::find(budget.active.begin(),budget.active.begin()+depth,target)!=budget.active.begin()+depth ||
+        (image.has_entry() && target==image.pe.entry_rva) || image.go_code(target) ||
+        (!image.sysv_abi() && (!image.pe.pe64 || image.pe.machine!=0x8664 ||
+                               !windows_user_subsystem(image.pe.subsystem)))) return {};
+    for (unsigned i=0;i<budget.count;++i) if (budget.closed[i].target==target) return budget.closed[i].probe;
+    if (!budget.targets || !budget.instructions) return {};
+    if (!image.sysv_abi()) {
+        const auto imported=crt_inputs(ordinary_import_thunk_name(image,target));
+        if (imported.resolved) return {imported};
+    }
+    const auto raw=linkage_name(image,target);
+    if (!raw) return {};
+    const auto encoding=input_encoding(image,target,raw->primary);
+    if (encoding.incompatible) return {};
+    const auto &layout=encoding.layout;
+    const bool shared=!raw->alternate.empty();
+    if (shared && !layout) return {};
+
+    const auto bytes=image.at(target,true);
+    auto piece=image.runtime_piece(target);
+    unsigned extent=0;
+    bool inferred_leaf=false;
+    if (piece) {
+        if (piece->entry!=target || piece->begin!=target || piece->end<=target) return {};
+        extent=piece->end-target;
+    } else if (!image.symbols && !shared) {
+        // A PE leaf may have a named entry and no unwind row. Bound the
+        // search with mapped text and the next known entry. Every path must
+        // close before the search boundary; it is not a function extent.
+        inferred_leaf=raw->primary.empty();
+        const auto limit=inferred_leaf ? std::size_t{96} : std::size_t(Probe::limit);
+        auto window=image.inferred_length(target,std::min(bytes.size(),limit));
+        if (image.coff) if (auto next=image.coff->load(image).next_named_address(target))
+            window=std::min(window,std::size_t(*next-target));
+        const auto *section=image.readonly_section(target,window,true);
+        if (!section) return {};
+        if (inferred_leaf && !leaf_entry(image,target,*section)) return {};
+        extent=static_cast<unsigned>(window);
+    }
+    const auto n=std::min(extent,Probe::limit);
+    if (!n || bytes.size()<n || !image.contiguous_code(target,n)) return {};
+    --budget.targets;
+    budget.active[depth]=target;
+    const auto previous_cycles=budget.cycles;
+    const auto result=Probe(image,bytes.first(n),target,extent,budget,depth,layout ? &*layout : nullptr,inferred_leaf,shared).run();
+    if (depth && result.inputs.resolved && budget.cycles==previous_cycles && budget.count<budget.closed.size())
+        budget.closed[budget.count++]={target,result};
+    return result;
+}
+} // namespace
+
+InputEncoding call_input_encoding(const Image &image,U32 target) {
+    const auto name=linkage_name(image,target);
+    return name ? input_encoding(image,target,name->primary) : InputEncoding{{},true};
+}
+
+struct Image::InputSummaries {
+    static constexpr unsigned bits=13;
+    std::array<std::atomic<std::uint64_t>,1u<<bits> cells{};
+};
+
+CallInputs call_inputs(const Image &image,U32 target) {
+    if (!target) return {};
+    std::call_once(image.inputs_once,[&]{image.input_summaries=std::make_shared<Image::InputSummaries>();});
+    const unsigned index=((target^(target>>12))*2654435761u)>>(32-Image::InputSummaries::bits);
+    auto &word=image.input_summaries->cells[index];
+    const auto memo=word.load(std::memory_order_relaxed);
+    // An observed argument leaves at least one bit clear in the unresolved mask.
+    constexpr unsigned bounded_marker=63;
+    if ((memo>>32)==target) {
+        CallInputs result;
+        result.count=memo&7;
+        result.required=(memo>>17)&63;
+        result.unresolved=(memo>>23)&63;
+        result.resolved=(memo>>29)&1;
+        result.encoded=(memo>>30)&1;
+        result.corroborate=(memo>>31)&1;
+        if (result.encoded) {
+            result.alternatives=result.unresolved&1;
+            result.unresolved=0;
+        } else if (result.count && result.unresolved==bounded_marker) {
+            result.bounded_body=true;
+            result.unresolved=0;
+        }
+        auto widths=(memo>>3)&0x3fff;
+        for (unsigned i=0;i<result.count;++i) {
+            const auto width=widths%5;
+            result.bits[i]=width ? 4u<<width : 0;
+            widths/=5;
+        }
+        return result;
+    }
+    Budget budget;
+    auto result=inspect(image,target,budget,0).inputs;
+    // Six base-five digits encode a gap or one of four physical widths.
+    // Keep the target and the result in a single atomic cache entry.
+    unsigned widths=0;
+    for (unsigned i=result.count;i;--i)
+        widths=5*widths+(result.bits[i-1] ? std::countr_zero(result.bits[i-1])-2 : 0);
+    // An encoded layout has no unresolved integer slots. Share that field
+    // with its alternative-layout flag.
+    const auto missing=result.encoded ? unsigned(result.alternatives) :
+        result.bounded_body ? bounded_marker : result.unresolved;
+    const auto value=(std::uint64_t(target)<<32)|result.count|(widths<<3)|(result.required<<17)|
+        (missing<<23)|(unsigned(result.resolved)<<29)|(unsigned(result.encoded)<<30)|
+        (unsigned(result.corroborate)<<31);
+    word.store(value,std::memory_order_relaxed);
+    return result;
+}
+} // namespace dfa::native

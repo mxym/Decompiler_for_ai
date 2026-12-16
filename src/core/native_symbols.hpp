@@ -37,6 +37,7 @@ struct NativeSymbols {
         : format(format), reader(reader), slot_reader(slot_reader) {}
     void add_function(std::uint32_t rva,std::uint32_t size,std::string_view name);
     void add_name(std::uint32_t rva,std::string_view name);
+    void ambiguous_name(std::uint32_t rva) { ambiguous_names.push_back(rva); }
     void add_slot(std::uint32_t rva,std::string_view name);
     // An unread suffix could contain a second binding for any earlier slot.
     void discard_slots() { decltype(slots){}.swap(slots); mark_limited(); }
@@ -62,6 +63,9 @@ struct NativeSymbols {
         return {first,last};
     }
     std::string_view label(std::uint32_t rva) const;
+    // Empty string means anonymous. No value means ambiguous identity.
+    std::optional<std::string_view> evidence_name(std::uint32_t rva) const;
+    std::optional<std::uint32_t> next_named_address(std::uint32_t rva) const;
     std::pair<std::string_view,std::string_view> alias_pair(std::uint32_t rva) const;
     std::string_view slot_name(const Image &image,std::uint32_t rva);
     std::optional<std::uint32_t> slot(const Image &image,std::string_view name);

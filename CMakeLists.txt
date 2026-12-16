@@ -40,6 +40,7 @@ add_library(dfa_core STATIC
     src/core/mapped_file.cpp
     src/core/native_cache.cpp
     src/core/native_call.cpp
+    src/core/native_call_inputs.cpp
     src/core/native_callsite.cpp
     src/core/native_constant.cpp
     src/core/native_cppname.cpp
@@ -170,7 +171,7 @@ if(BUILD_TESTING AND CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
     find_package(Python3 3.10 QUIET COMPONENTS Interpreter)
     if(Python3_Interpreter_FOUND)
         foreach(suite native_query evidence_views search_ranges zip_list standalone native_elf native_elf_exits native_elf_split native_macho
-                      native_project native_debug native_fields native_large_fields native_pdb native_coff native_go native_callsite native_stride
+                      native_project native_debug native_fields native_large_fields native_pdb native_coff native_go native_callsite native_call_inputs native_stride
                       native_alternatives native_paths native_rejoin native_dispatch native_predicates native_loaded_conditions
                       native_frame native_spills native_returns native_exit native_notes
                       native_slots native_stack_inputs native_object_transfers native_scalar_ssa native_integer_division native_outline native_switch_forms native_switch_matrix native_switch_closure native_export_loop native_export_xref native_seh native_throw_flow native_flow_values native_origin_joins native_origin_slots native_transfer_paths native_dispatch_targets)

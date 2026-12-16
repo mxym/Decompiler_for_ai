@@ -1897,20 +1897,29 @@ struct UnionNames {
 
 struct AddressRange { U64 begin,end,unit; };
 
+const AddressRange *covering(std::span<const AddressRange> ranges,U64 va) {
+    const auto it=std::upper_bound(ranges.begin(),ranges.end(),va,[](U64 pc,const auto &r){return pc<r.begin;});
+    return it!=ranges.begin() && va<it[-1].end ? &it[-1] : nullptr;
+}
+
 // Large Clang builds frequently omit .debug_aranges. Read just the initial
 // compile-unit DIE, skip the body by its declared length, and use its exact
 // low/high PC or range list. No partial index is published on failure.
-void index_roots(const Sections &sections,std::vector<AddressRange> &result,std::span<const U64> known) {
+void index_roots(const Sections &sections,std::vector<AddressRange> &result,std::span<const AddressRange> indexed,
+                 std::span<const U64> known,std::span<const U64> empty) {
+    std::size_t seen_known=0,seen_empty=0;
     U32 root_bytes=1u<<20,abbrev_bytes=1u<<20,range_ops=max_dies,units=0;
+    std::vector<bool> verified(indexed.size());
     Lists lists;
     lists.headers=4096;
     for (U64 offset=0;offset<sections.info.size();) {
         require(++units<=4096);
         const Header header(sections,offset,UINT32_MAX);
-        if (std::binary_search(known.begin(),known.end(),offset)) {
-            offset+=header.bytes.size();
-            continue;
-        }
+        const bool no_ranges=std::binary_search(empty.begin(),empty.end(),offset);
+        const bool indexed_unit=std::binary_search(known.begin(),known.end(),offset);
+        require(!no_ranges || !indexed_unit);
+        seen_empty+=no_ranges;
+        seen_known+=indexed_unit;
         const auto data=header.entries().first(std::min<U64>({header.entries().size(),root_bytes,8192}));
         Cursor entries{data};
         const auto wanted=entries.leb();
@@ -1951,7 +1960,21 @@ void index_roots(const Sections &sections,std::vector<AddressRange> &result,std:
         auto add=[&](U64 begin,U64 end) {
             require(begin<=end && end!=absent);
             if (begin==end) return;
-            require(result.size()<max_dies);
+            if (indexed_unit) {
+                auto it=std::upper_bound(indexed.begin(),indexed.end(),begin,
+                                         [](U64 pc,const auto &range){return pc<range.end;});
+                // Check that the explicit row is compatible with this
+                // compilation unit, even when its root covers a wider area.
+                for (;it!=indexed.end() && it->begin<end;++it) {
+                    require(range_ops);
+                    --range_ops;
+                    if (it->unit==offset && it->begin>=begin && it->end<=end)
+                        verified[static_cast<std::size_t>(it-indexed.begin())]=true;
+                }
+            }
+            const auto *range=covering(indexed,begin);
+            if (range && range->unit==offset && range->end>=end) return;
+            require(result.size()<max_dies-indexed.size());
             result.push_back({begin,end,offset});
         };
         const auto pc=address_of(addresses,low);
@@ -1962,17 +1985,20 @@ void index_roots(const Sections &sections,std::vector<AddressRange> &result,std:
             ListCursor list{{body},addresses,pc,header.legacy};
             U64 begin,end;
             while (list.next(begin,end,range_ops,false)) add(begin,end);
-        } else if (root.children) {
+        } else if (low.form || high.form || (root.children && !no_ranges)) {
             require(pc!=absent && high.form);
             add(pc,high.constant() ? ListCursor::plus(pc,high.value) : address_of(addresses,high));
         }
         offset+=header.bytes.size();
     }
+    require(seen_known==known.size() && seen_empty==empty.size() &&
+            std::ranges::all_of(verified,[](bool covered){return covered;}));
 }
 
-void read_aranges(const Sections &sections,std::vector<AddressRange> &result) {
+bool read_aranges(const Sections &sections,std::vector<AddressRange> &result,std::vector<U64> &empty) {
     auto data=sections.aranges;
-    if (data.size()>max_info) data={};
+    if (data.size()>max_info) return false;
+    bool coherent=true;
     while (!data.empty()) {
         const auto length=field<U32>(data,0);
         if (!length) {
@@ -1988,13 +2014,23 @@ void read_aranges(const Sections &sections,std::vector<AddressRange> &result) {
         for (U32 pos=16;pos<rows.size();pos+=16) {
             const auto va=field<U64>(rows,pos),size=field<U64>(rows,pos+8);
             if (!va && !size) { terminated=pos+16==rows.size(); break; }
-            if (!size || va>UINT64_MAX-size) continue;
+            if (!size || va>UINT64_MAX-size) {
+                coherent=false;
+                continue;
+            }
             require(result.size()<max_dies);
             result.push_back({va,va+size,unit});
         }
         require(terminated);
+        // An empty set explicitly covers no addresses for this unit.
+        // Keep it distinct from a compilation unit omitted by the index.
+        if (length==28) {
+            if (empty.size()<4096) empty.push_back(unit);
+            else coherent=false;
+        }
         data=data.subspan(rows.size());
     }
+    return coherent;
 }
 
 void normalize(std::vector<AddressRange> &result) {
@@ -2009,10 +2045,6 @@ void normalize(std::vector<AddressRange> &result) {
     result.resize(used);
 }
 
-const AddressRange *covering(std::span<const AddressRange> ranges,U64 va) {
-    const auto it=std::upper_bound(ranges.begin(),ranges.end(),va,[](U64 pc,const auto &r){return pc<r.begin;});
-    return it!=ranges.begin() && va<it[-1].end ? &it[-1] : nullptr;
-}
 // With only this in RCX, an after-this result buffer could still occupy
 // RDX. Follow each path until return or the first full definition of RDX.
 // A read before that point, a call, or an unknown edge leaves it ambiguous.
@@ -2114,7 +2146,9 @@ struct DebugTypes::State {
     Builder::Layouts layouts;
     Sections sections;
     std::optional<std::vector<AddressRange>> ranges;
-    bool roots_checked=false;
+    std::vector<AddressRange> root_ranges;
+    std::vector<U64> empty_ranges;
+    bool roots_checked=false,range_rows_valid=false,coverage_complete=false,index_unreadable=false;
 
     // Caller, callee and forwarded field lookups often alternate between
     // translation units. Charge retained allocations, not on-disk lengths.
@@ -2175,39 +2209,44 @@ struct DebugTypes::State {
         return recent.front().units;
     }
 
-    U64 select(U64 va) {
+    std::optional<U64> select(U64 va) {
         if (!ranges) {
             std::vector<AddressRange> initial;
-            read_aranges(sections,initial);
+            range_rows_valid=read_aranges(sections,initial,empty_ranges);
             normalize(initial);
             ranges=std::move(initial);
         }
         const auto *match=covering(*ranges,va);
-        if (!match && !roots_checked && (!ranges->empty() || sections.info.size()>max_info)) {
-            // Mixed GCC/Clang links can have .debug_aranges for only part of
-            // the image. Never enlarge the ranges of an already indexed CU.
+        if (!match && !roots_checked && (!ranges->empty() || !empty_ranges.empty() || sections.info.size()>max_info)) {
+            // A CU may have no .debug_aranges record or an incomplete one.
+            // Its root ranges can locate a missing entry. Keep explicit
+            // ranges authoritative and publish the fallback only if verified.
             roots_checked=true;
             std::vector<U64> known;
             known.reserve(ranges->size());
             for (auto range:*ranges) known.push_back(range.unit);
             std::sort(known.begin(),known.end());
-            std::vector<AddressRange> merged;
-            index_roots(sections,merged,known);
-            if (!merged.empty()) {
-                require(merged.size()<=max_dies-ranges->size());
-                merged.insert(merged.end(),ranges->begin(),ranges->end());
-                normalize(merged);
-                ranges=std::move(merged);
-                match=covering(*ranges,va);
-            }
+            known.erase(std::unique(known.begin(),known.end()),known.end());
+            auto empty=std::move(empty_ranges);
+            std::sort(empty.begin(),empty.end());
+            empty.erase(std::unique(empty.begin(),empty.end()),empty.end());
+            std::vector<AddressRange> fallback;
+            index_roots(sections,fallback,*ranges,known,empty);
+            normalize(fallback);
+            root_ranges=std::move(fallback);
+            coverage_complete=range_rows_valid;
+        }
+        if (!match && roots_checked) {
+            require(coverage_complete);
+            match=covering(root_ranges,va);
+            if (!match) return {};
         }
         U64 target=absent;
         U64 limit=absent;
-        if (!ranges->empty()) {
-            require(match!=nullptr);
+        if (match) {
             target=match->unit;
             limit=match->end;
-        }
+        } else require(range_rows_valid);
         load(target);
         return limit;
     }
@@ -2241,15 +2280,22 @@ std::string DebugTypes::ReturnHint::description() const {
     }
 }
 std::optional<DebugTypes::Function> DebugTypes::lookup(const Image &image,std::uint32_t entry,ReturnHint *hint,
-                                                        Locals *locals,bool register_inputs) {
+                                                        Locals *locals,bool register_inputs,EntryEvidence *evidence) {
     if (hint) *hint={};
     if (locals) *locals={};
-    if (!state) return {};
+    if (evidence) *evidence=state ? EntryEvidence::Uncertain : EntryEvidence::Unavailable;
+    if (!state || state->index_unreadable) return {};
     const auto code=image.at(entry,true);
     if (code.empty() || image.pe.image_base>UINT64_MAX-entry) return {};
     const auto va=image.pe.image_base+entry;
     try {
-        auto limit=state->select(va);
+        const auto covered=state->select(va);
+        if (!covered) {
+            if (evidence) *evidence=EntryEvidence::Absent;
+            return {};
+        }
+        auto limit=*covered;
+        if (state->recent.front().units.empty()) return {};
         const Unit *selected=nullptr;
         const Unit::Function *function=nullptr;
         for (const auto &unit:state->recent.front().units) {
@@ -2258,13 +2304,18 @@ std::optional<DebugTypes::Function> DebugTypes::lookup(const Image &image,std::u
                                      [](const auto &fn,U64 key){return fn.start<key;});
             require(it==functions.begin() || it[-1].furthest<=va);
             if (it!=functions.end() && it->start==va) {
+                if (evidence) *evidence=EntryEvidence::Declared;
                 require(!selected && it->size && it->size<=code.size());
                 selected=&unit;
                 function=&*it++;
             }
             if (it!=functions.end()) limit=std::min(limit,it->start);
         }
-        if (!selected || function->size>limit-va) return {};
+        if (!selected) {
+            if (evidence) *evidence=EntryEvidence::Absent;
+            return {};
+        }
+        if (function->size>limit-va) return {};
         const auto range=image.function_range(entry);
         if (range)
             require(range->first==entry && function->size<=range->second-entry);
@@ -2330,7 +2381,9 @@ std::optional<DebugTypes::Function> DebugTypes::lookup(const Image &image,std::u
             return {};
         }
     } catch (const Unavailable &) {
-        if (!state->ranges) state.reset(); // keep a malformed address index from being read again
+        // Retain the distinction between a missing source and a failed
+        // index while avoiding repeated attempts to read malformed data.
+        if (!state->ranges) state->index_unreadable=true;
         return {};
     }
 }

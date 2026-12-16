@@ -1,5 +1,6 @@
 #include "native_leaf_slots.hpp"
 #include "native_call.hpp"
+#include "native_callsite.hpp"
 #include "native_project.hpp"
 #include "native_quotient.hpp"
 #include "native_guard_range.hpp"
@@ -1150,6 +1151,7 @@ struct Builder {
                 result_bits=effect->result;
             } else if (!homes || !register_callee(*op.direct,widths)) return false;
         } else if (!register_callee(*op.direct,widths)) return false;
+        if (!accepts_call_projection(image,code,entry,pc,*op.direct,widths)) return false;
         auto &args=calls.emplace_back(Arguments{*op.direct});
         for (unsigned i=0;i<arg_count() && widths[i];++i) {
             args.regs[i]=read(s.id[arg_regs()[i]],widths[i]);

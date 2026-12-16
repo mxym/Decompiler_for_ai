@@ -1,4 +1,5 @@
 #include "native_function.hpp"
+#include "native_call_inputs.hpp"
 #include "native_decode.hpp"
 #include "demangle.hpp"
 #include <algorithm>
@@ -20,7 +21,8 @@ struct MsFunction {
     std::array<View,16> names;
     unsigned count=0,templates=0;
     char special=0;
-    bool global=false;
+    char convention=0;
+    bool global=false,method=false;
     View signature;
 };
 
@@ -81,7 +83,7 @@ struct TemplatePath {
 // Read only the scoped name at the front of a conventional x64 MSVC
 // function symbol. A name component must be explicit. Back references,
 // local scopes, conversion operators and adjustor thunks stay decorated.
-std::optional<MsFunction> ms_function(View raw,bool display=false) {
+std::optional<MsFunction> ms_function(View raw,bool display=false,bool inputs=false) {
     if (raw.size()<8 || raw.size()>(display ? 1024u : 256u) || !raw.starts_with('?') || raw.back()!='Z') return {};
     raw.remove_prefix(1);
     char special=0;
@@ -111,19 +113,20 @@ std::optional<MsFunction> ms_function(View raw,bool display=false) {
     if (type.size()<5 || !(type.ends_with("@Z") || type.ends_with("XZ") || type.ends_with("ZZ"))) return {};
     fn.global=type.front()=='Y';
     // Non-static methods carry the pointer width and this qualifiers.
-    const bool method=View("AEIMQU").find(type.front())!=View::npos;
-    if (method) {
+    fn.method=View("AEIMQU").find(type.front())!=View::npos;
+    if (fn.method) {
         if (type.size()<7 || type[1]!='E' || type[2]<'A' || type[2]>'D') return {};
         type.remove_prefix(3);
     } else if (View("CKSY").find(type.front())!=View::npos) type.remove_prefix(1);
     else return {};
-    if (type.front()!='A' || type.find_first_of(".-+")!=View::npos) return {};
+    fn.convention=type.front();
+    if ((!inputs && fn.convention!='A') || type.find_first_of(".-+")!=View::npos) return {};
     const bool lifetime=special=='0' || special=='1';
-    if ((lifetime && !method) || lifetime!=(type[1]=='@')) return {};
+    if ((lifetime && !fn.method) || lifetime!=(type[1]=='@')) return {};
 
     fn.special=special;
     fn.signature=type.substr(1);
-    if (!special && method && fn.count<2) return {};
+    if (!special && fn.method && fn.count<2) return {};
     return fn;
 }
 
@@ -193,7 +196,7 @@ struct MsTypes {
         return false;
     }
 
-    bool type(Hint *result=nullptr) {
+    bool type(Hint *result=nullptr,bool integer_abi=false) {
         // Only a plain pointer or an lvalue reference with an explicit
         // 64-bit pointee address. Reject member and function pointers.
         unsigned depth=0;
@@ -220,6 +223,8 @@ struct MsTypes {
         else if (token=="I" || token=="K") scalar={Kind::Unsigned,32};
         else if (token=="_J" || token=="_K") scalar={token=="_J" ? Kind::Signed : Kind::Unsigned,64};
         else if (token=="M" || token=="N") scalar={Kind::Float,token=="M" ? 32u : 64u};
+        else if (integer_abi && (token=="D" || token=="_Q" || token=="_W" || token=="_S" || token=="_U"))
+            scalar={Kind::Unsigned,token=="D" || token=="_Q" ? 8u : token=="_U" ? 32u : 16u};
         else return (depth || !result) && (token=="D" || token=="O" || token=="_W" ||
                                           token=="_Q" || token=="_S" || token=="_U");
         if (!depth && result) *result=scalar;
@@ -277,27 +282,12 @@ std::string cpp_function(const Image &image,View raw) {
 }
 
 // ELF often aliases the complete-object and base-object constructor
-// or destructor. Show only the common source spelling. Neither entry
-// point is selected for symbol resolution or signature matching.
+// or destructor. Their common spelling accompanies the shared address.
 std::string lifetime_alias(const Image &image,std::uint32_t target) {
     auto [a,b]=image.symbols->load(image).alias_pair(target);
-    if (a.size()!=b.size() || a.size()>256 || !a.starts_with("_ZN")) return {};
-    if (b<a) std::swap(a,b);
-    // Walk explicit length-coded scopes. A C1 or D1 in the middle of
-    // an identifier, a template argument or a type is not the marker.
-    auto path=a.substr(3);
-    unsigned depth=0;
-    while (!path.empty() && path.front()>='1' && path.front()<='9') {
-        unsigned length;
-        const auto parsed=std::from_chars(path.data(),path.data()+path.size(),length);
-        if (parsed.ec!=std::errc{} || ++depth>16) return {};
-        path.remove_prefix(parsed.ptr-path.data());
-        if (path.size()<length || !explicit_name(path.substr(0,length))) return {};
-        path.remove_prefix(length);
-    }
-    if (!depth || path.size()<=3 || !(path.starts_with("C1E") || path.starts_with("D1E"))) return {};
-    const auto pos=a.size()-path.size()+1;
-    if (b[pos]!='2' || b.substr(0,pos)!=a.substr(0,pos) || b.substr(pos+1)!=a.substr(pos+1)) return {};
+    if (auto complete=complete_lifetime_alias(a,b,image.is_macho());!complete.empty()) {
+        if (complete==b) std::swap(a,b);
+    } else return {};
     const auto bounds=image.function_range(target);
     if (!bounds || bounds->first!=target) return {};
     auto name=cpp_function(image,a);
@@ -305,6 +295,84 @@ std::string lifetime_alias(const Image &image,std::uint32_t target) {
     return name;
 }
 } // namespace
+
+std::string_view complete_lifetime_alias(View a,View b,bool macho) {
+    if (a.empty() || a.size()!=b.size() || a.size()>1024) return {};
+    if (b<a) std::swap(a,b);
+    const auto first=a;
+    const unsigned extra=macho && a.starts_with("__Z") && b.starts_with("__Z") ? 1 : 0;
+    a.remove_prefix(extra);
+    if (!a.starts_with("_ZN")) return {};
+
+    char name[1025];
+    std::copy(a.begin(),a.end(),name);
+    name[a.size()]='\0';
+    const char *positions[65];
+    if (!itanium::FunctionTypes(name,positions,std::size(positions)) ||
+        positions[0]<name+6 || positions[0][-1]!='E') return {};
+    View path(name+3,positions[0]-1);
+    View component;
+    unsigned parts=0;
+    while (!path.empty()) {
+        const auto *end=itanium::NameComponent(path.data());
+        if (!end || end<=path.data() || end>path.data()+path.size() || ++parts>24) return {};
+        component=View(path.data(),end);
+        path.remove_prefix(component.size());
+        if (path.starts_with('I')) {
+            const auto *after=itanium::TemplateArguments(path.data());
+            if (!after || after>path.data()+path.size()) return {};
+            path.remove_prefix(after-path.data());
+        }
+    }
+    if (parts<2 || !(component.starts_with("C1") || component.starts_with("D1")) ||
+        (component.size()!=2 && component[2]!='B')) return {};
+    const auto marker=static_cast<std::size_t>(component.data()-name)+extra+1;
+    if (b[marker]!='2' || b.substr(0,marker)!=first.substr(0,marker) ||
+        b.substr(marker+1)!=first.substr(marker+1)) return {};
+    return first;
+}
+
+InputEncoding msvc_integer_inputs(View raw) {
+    const auto fn=ms_function(raw,true,true);
+    if (!fn) return {};
+    if (fn->signature.ends_with("ZZ") || View("CDEFGHIJMNOPQSW").find(fn->convention)!=View::npos)
+        return {{},true};
+    if (fn->convention!='A' && fn->convention!='B') return {};
+    if (fn->special && fn->special!='0' && fn->special!='1') return {};
+    MsTypes types{fn->signature};
+    for (unsigned i=0;i<fn->count;++i) types.remember(fn->names[i]);
+    if (fn->special) types.tail.remove_prefix(1); // Lifetime functions encode no return type.
+    else {
+        Hint result;
+        // A by-value aggregate return may use a separate storage pointer.
+        if (!types.type(&result,true) || result.kind==Hint::Kind::Unknown) return {};
+    }
+    EncodedInputs layout;
+    if (fn->method) layout.bits[layout.count++]=64;
+    if (types.tail=="XZ") return {layout};
+    std::array<unsigned,4> backrefs{};
+    unsigned remembered=0;
+    while (layout.count<4 && !types.tail.empty()) {
+        const char c=types.tail.front();
+        unsigned width=0;
+        if (c>='0' && c<='9') {
+            const unsigned index=c-'0';
+            if (index>=remembered) return {};
+            width=backrefs[index];
+            types.tail.remove_prefix(1);
+        } else {
+            const auto size=types.tail.size();
+            Hint hint;
+            if (!types.type(&hint,true) || !hint.bits) return {};
+            if (hint.kind==Hint::Kind::Float) return {{},true};
+            width=hint.bits;
+            if (size-types.tail.size()>1) backrefs[remembered++]=width;
+        }
+        layout.bits[layout.count++]=width;
+        if (types.tail=="@Z") return {layout};
+    }
+    return {{},true}; // Additional parameters occupy incoming stack slots.
+}
 
 std::string msvc_class_name(std::string_view raw) {
     if (raw.size()>256 || (!raw.starts_with(".?AV") && !raw.starts_with(".?AU"))) return {};

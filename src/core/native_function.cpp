@@ -4030,7 +4030,7 @@ const std::string &render_row(const Image &image, const FunctionCode &code, Func
 // the caller reads exactly the declared width.
 // Accept only a plain copy or a test that evaluates the call exactly once.
 std::string projected_call(const Image &image,const FunctionCode &code,const BodyRow &call,const BodyRow &use,
-                           bool expression=false) {
+                           bool expression=false,std::span<const std::string> inputs={}) {
     using Kind=BodyRowKind;
     const auto &op=*call.op;
     if ((call.kind!=Kind::Statement && call.kind!=Kind::ShortAssembly &&
@@ -4038,7 +4038,7 @@ std::string projected_call(const Image &image,const FunctionCode &code,const Bod
         !op.direct || op.linked() || op.no_return || op.ins.length!=5 || !op.ins.raw.imm[0].is_relative ||
         op.ins.meta.branch_type!=ZYDIS_BRANCH_TYPE_NEAR || call.region!=RegionForm::None ||
         (call.preview_input && (!code.automatic_types || !code.operand_names.empty())) ||
-        (call.compact_label && expression) || call.count>3 || (!expression && call.indented!=use.indented) ||
+        (call.compact_label && expression) || (!expression && call.indented!=use.indented) ||
         use.compact_label ||
         use.compact_count!=1 || (use.kind!=Kind::Statement && use.kind!=Kind::Condition)) return {};
     const auto it=code.ops.find(use.rva);
@@ -4074,15 +4074,39 @@ std::string projected_call(const Image &image,const FunctionCode &code,const Bod
         } else if (read.ins.mnemonic!=ZYDIS_MNEMONIC_CMP || b.type!=ZYDIS_OPERAND_TYPE_IMMEDIATE) return {};
     }
     const auto site=code.known_calls.find(std::prev(it)->first);
-    const bool bound=site!=code.known_calls.end() && site->second.count;
-    if (bound && (site->second.result_bits!=source.size ||
+    const bool bound=site!=code.known_calls.end() && (site->second.count || site->second.observed);
+    const bool inferred=bound && site->second.observed;
+    if ((!inferred && call.count>3) || (inferred && !site->second.incomplete && !code.partial.empty())) return {};
+    if (bound && ((!inferred && site->second.result_bits!=source.size) ||
         (call.kind!=Kind::CallSetup && call.kind!=Kind::ForwardCall))) return {};
-    auto value=render_call_site(image,code,call,true,statement,update_expression,true);
+    auto value=render_call_site(image,code,call,true,statement,update_expression,true,inputs);
+    std::string evidence;
+    if (inferred && value.ends_with(" */")) {
+        const auto comment=value.rfind(site->second.incomplete ? " /* in " : " /* +0x");
+        if (comment!=value.npos) {
+            evidence=value.substr(comment);
+            value.resize(comment);
+        }
+    }
     const auto open=bound ? value.find('(') : 4;
-    if (open==value.npos || value.size()>(expression ? 88u : 56u) ||
+    if (open==value.npos || value.size()+evidence.size()>(expression ? 88u : 56u) ||
         !value.ends_with(')') || (!bound && !value.starts_with("call(")) ||
-        value.find_first_of("();{}",open+1)!=value.size()-1) return {};
-    if (bound) {
+        (!inferred && value.find_first_of("();{}",open+1)!=value.size()-1)) return {};
+    if (inferred) {
+        // Nested widths and arithmetic are part of the observed arguments.
+        // A second statement or invocation must remain outside the result.
+        unsigned depth=1;
+        for (std::size_t i=open+1;i<value.size();++i) {
+            const auto c=value[i];
+            if (c=='(') ++depth;
+            else if (c==')') {
+                --depth;
+                if (!depth && i+1!=value.size()) return {};
+            } else if (c==';' || c=='{' || c=='}') return {};
+        }
+        if (depth) return {};
+    }
+    if (bound && !inferred) {
         // A declared result is usable as a value only at the exact read
         // width. In particular testing EAX is not a test of a bool in AL.
         if (value.find('=')!=value.npos || (!copy && read.ins.mnemonic==ZYDIS_MNEMONIC_CMP &&
@@ -4101,7 +4125,15 @@ std::string projected_call(const Image &image,const FunctionCode &code,const Bod
             if (!copy || source.size!=64) return {};
             value="rax="+value;
         }
-    } else value+="."+reg(source.reg.value);
+    } else {
+        value+="."+reg(source.reg.value)+evidence;
+        // Keep a DLL separator inside the operand when the predicate
+        // prefixes a logical negation. The address stays beside the call.
+        if (!copy && value.find('!')<open) {
+            value.insert(0,1,'(');
+            value+=')';
+        }
+    }
     if (copy) return reg(a.reg.value)+"="+value;
     return render_condition(image,code,use,true,{source.reg.value,std::move(value)},expression);
 }
@@ -4874,7 +4906,7 @@ void compact_first_uses(const Image &image,const FunctionCode &code,FunctionBody
     const auto size=index.empty() ? body.rows.size() : index.size();
     auto id_at=[&](std::size_t i) {return index.empty() ? i : index[i];};
     std::size_t kept=0;
-    unsigned budget=32,switch_budget=512;
+    unsigned budget=32,switch_budget=512,input_budget=96;
     bool replaced=false;
     std::size_t raw=0;
     const auto trim_switch=[&](const BodyRow &row) {
@@ -4964,17 +4996,41 @@ void compact_first_uses(const Image &image,const FunctionCode &code,FunctionBody
                 }
             }
             const auto &call=body.compact_at(id);
+            std::array<const BodyRow *,6> preceding{};
+            const auto n=std::min(kept,preceding.size());
+            CallArgumentValues prepared;
+            if (n && input_budget && call.kind==BodyRowKind::ForwardCall) {
+                for (std::size_t j=0;j<n;++j) preceding[j]=&body.compact_at(id_at(kept-1-j));
+                prepared=nearby_call_values(image,code,call,std::span(preceding).first(n),statement,input_budget);
+            }
             std::string text;
             if (i+1<size && budget) {
                 --budget;
-                text=projected_call(image,code,call,body.compact_at(id_at(i+1)));
+                text=projected_call(image,code,call,body.compact_at(id_at(i+1)),false,prepared.values);
             }
-            if (!text.empty() && text.size()<=80) {
+            const bool result_used=!text.empty() && text.size()<=80;
+            if (!result_used && prepared.remove_rows)
+                text=render_call_site(image,code,call,true,statement,update_expression,false,prepared.values);
+            if (result_used || (prepared.remove_rows && !text.empty())) {
                 if (call.compact_label) text.insert(0,"L"+hex_rva(call.rva)+": ");
+                bool saved=call.saved_input;
+                if (prepared.remove_rows) {
+                    if (index.empty()) {
+                        index.resize(size);
+                        for (std::size_t j=0;j<size;++j) index[j]=j;
+                    }
+                    auto next=kept-n;
+                    for (auto j=kept-n;j<kept;++j) {
+                        const auto back=kept-1-j;
+                        if (prepared.remove_rows&(1u<<back)) saved|=preceding[back]->saved_input;
+                        else index[next++]=index[j];
+                    }
+                    kept=next;
+                }
                 id=body.rows.size()+body.alternatives.size();
-                body.alternatives.push_back({.rva=call.rva,.kind=BodyRowKind::Text,.saved_input=call.saved_input,
+                body.alternatives.push_back({.rva=call.rva,.kind=BodyRowKind::Text,.saved_input=saved,
                     .indented=call.indented,.op=nullptr,.text=std::move(text)});
-                ++i;
+                if (result_used) ++i;
             }
         }
         const auto &row=body.compact_at(id);
@@ -5023,13 +5079,22 @@ std::size_t sampled_cost(Iterator it, std::size_t size, std::size_t budget, Cost
 bool prefer_assembly(const Image &image, const FunctionCode &code, FunctionBody &body) {
     if (!body.prefer_assembly.has_value()) {
         const auto row_cost = [&](BodyRow &row) {
-            // Optional labels are extra evidence unique to the structured
-            // view. Do not let their length select raw assembly instead.
-            if (row.preview_input && row.kind==BodyRowKind::CallSetup) {
+            if (row.kind==BodyRowKind::CallSetup || row.kind==BodyRowKind::ForwardCall) {
+                // Score a structured call with the same evidence as its
+                // physical snapshot. Extra inputs and previews can enrich
+                // that row without deciding the view of the entire body.
                 auto plain=row;
                 plain.preview_input=0;
                 plain.text.clear();
-                return 1+estimate(render_row(image,code,body,plain,true));
+                const auto ip=plain.kind==BodyRowKind::CallSetup ?
+                    std::next(code.ops.find(plain.rva),plain.count)->first : plain.rva;
+                const auto call=code.known_calls.find(ip);
+                if (call!=code.known_calls.end() && call->second.observed) {
+                    const auto baseline=render_call_site(image,code,plain,true,statement,update_expression,false,{},false);
+                    const auto with_inputs=render_row(image,code,body,plain,true);
+                    return 1+std::min(estimate(baseline),estimate(with_inputs));
+                }
+                if (row.preview_input) return 1+estimate(render_row(image,code,body,plain,true));
             }
             return 1+estimate(render_row(image,code,body,row,true));
         };
@@ -5046,7 +5111,8 @@ bool prefer_assembly(const Image &image, const FunctionCode &code, FunctionBody 
         auto costs=[&](std::size_t budget,bool final) {
             auto pseudo=body.compact_rows.empty() ? sampled_cost(body.rows.begin(),rows,budget,row_cost) :
                 sampled_cost(body.compact_rows.begin(),rows,budget,[&](auto i){return row_cost(body.compact_at(i));});
-            if (body.uses_assembly(true)) pseudo+=estimate("; inline assembly");
+            // Scope metadata describes the listing. Compare the two
+            // bodies without charging an extra instruction for it.
             pseudo+=pages(rows);
             const auto fixed=body.assembly_anchor_cost+pages(code.ops.size());
             // The first sample may still trigger a second pass while the
@@ -5343,11 +5409,7 @@ std::string branch_expression(const Image &image,const FunctionCode &code,const 
     if (!input) return render_condition(image,code,gate,true,{},true);
     const auto &op=*input->op;
     const auto m=op.ins.mnemonic;
-    if (m==ZYDIS_MNEMONIC_CALL) {
-        auto site=*input;
-        site.repeated_call=false;
-        return projected_call(image,code,site,gate,true);
-    }
+    if (m==ZYDIS_MNEMONIC_CALL) return projected_call(image,code,*input,gate,true);
     // A private load on a short-circuit arm can be part of its predicate.
     // Keep the assignment: subsequent blocks can still read the destination.
     // Use only comparisons where the text evaluates it exactly once.

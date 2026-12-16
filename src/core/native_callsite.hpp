@@ -6,6 +6,10 @@ namespace dfa::native {
 // registers and a full-width return. The layout remains callee-owned.
 std::unique_ptr<Project> call_result_layout(const Image &image,std::uint32_t target);
 unsigned call_result_width(const Image &image,std::uint32_t target,bool floating);
+// A scalar projection may only use the integer inputs its machine proof
+// actually follows. Check declarations and the physical caller context.
+bool accepts_call_projection(const Image &image,const FunctionCode &code,std::uint32_t entry,
+                             std::uint32_t call,std::uint32_t target,const std::array<unsigned,6> &widths);
 // A grouped call retains the first contributing instruction as its anchor.
 void fold_call_sites(const Image &image,FunctionCode &code,FunctionBody &body,std::uint32_t entry);
 // A multi-access setup needs its own anchor for an assembly lookup.
@@ -15,6 +19,14 @@ bool ordered_call_setup(const BodyRow &row);
 const FunctionOp *call_input_copy(const FunctionCode &code,const FunctionOp &producer,const BodyRow &call);
 using RenderStatement=std::string(*)(const Image &,std::uint32_t,const FunctionOp &,bool,bool);
 using RenderUpdate=std::string(*)(const Image &,const FunctionCode &,const BodyRow &,bool);
+struct CallArgumentValues {
+    std::array<std::string,6> values;
+    unsigned remove_rows=0;
+};
+CallArgumentValues nearby_call_values(const Image &image,const FunctionCode &code,const BodyRow &call,
+                                      std::span<const BodyRow *const> preceding,RenderStatement statement,
+                                      unsigned &remaining);
 std::string render_call_site(const Image &image,const FunctionCode &code,const BodyRow &row,
-                             bool compact,RenderStatement statement,RenderUpdate update,bool expression=false);
+                             bool compact,RenderStatement statement,RenderUpdate update,bool expression=false,
+                             std::span<const std::string> inputs={},bool show_inferred_inputs=true);
 } // namespace dfa::native

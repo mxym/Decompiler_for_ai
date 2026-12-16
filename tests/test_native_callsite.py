@@ -658,8 +658,370 @@ def check_prepared_inputs(exe, root):
                 "48 89 d9 89 fa b1 01 89 07",                    # CL overwritten
                 "48 89 d9 75 02 89 fa 89 07"):                   # second entry
         assert "call(sub_1020);" in text(call(bad)[1]), bad
-    assert "ebx=call(+0x1020).eax" in text(call(setup, "89 c3")[0])
+    brief, full = call(setup, "89 c3")
+    assert "ebx=sub_1020(rcx,edx).eax" in text(brief), brief
+    assert "call(sub_1020);\nebx = eax;" in text(full), full
     assert "keep amount\ncall(sub_1020);" in text(call(setup, note="11b5 ; keep amount\n")[1])
+
+
+def check_observed_inputs(exe, root):
+    path = root/"observed-inputs.dll"
+
+    def inspect(setup, body="89 c8 c3", name="_Z3feeii", result="", before="", after=""):
+        # 1000 is the image entry. The ordinary callee at 1010 has a
+        # distinct routine extent and an optional exact COFF symbol.
+        prefix = bytearray.fromhex("48 83 ec 28 " + before)
+        if before:
+            prefix += b"\xe8" + struct.pack("<i", 0x1060-0x1020-len(prefix)-5)
+        prefix += bytes.fromhex(setup)
+        prefix += b"\xe8" + struct.pack("<i", 0x1010-0x1020-len(prefix)-5)
+        if after:
+            prefix += bytes.fromhex(after)
+            prefix += b"\xe8" + struct.pack("<i", 0x1010-0x1020-len(prefix)-5)
+        caller = prefix + bytes.fromhex(result + " 31 d2 48 83 c4 28 c3")
+        assert len(caller) <= 64
+        data, locations = program([b"\xc3", bytes.fromhex(body), caller.ljust(64, b"\xcc"),
+                                   bytes.fromhex("ba 29000000 b8 03000000 c3")])
+        assert locations == [0x1000, 0x1010, 0x1020, 0x1060]
+        if name:
+            struct.pack_into("<II", data, 0x8c, len(data), 1)
+            encoded = name.encode()
+            spelling = b""
+            if len(encoded) > 8:
+                spelling = encoded + b"\0"
+                encoded = struct.pack("<II", 0, 4)
+            data += struct.pack("<8sIhHBBI", encoded, 16, 1, 0x20, 2, 0, 4 + len(spelling)) + spelling
+        path.write_bytes(data)
+        return tuple(map(text, run(exe, path, ["explain 1020 40", "decompile 1020 40"])))
+
+    # The second encoded slot is unused in the callee. Both arms must
+    # explicitly prepare it, even if only one arm is rendered as a row.
+    test = "85 c0 74 07 ba 07000000 eb 05 "
+    good, full = inspect(test + "ba 08000000 b9 09000000")
+    assert "fee(9,edx) /* +0x1010 */" in good and "edx=(eax ? 7 : 8)" in good, good
+    assert "edx = 7;" in full and "edx = 8;" in full and "call(_Z3feeii, ecx = 9);" in full, full
+    bad, _ = inspect(test + "0f 1f 44 00 00 b9 09000000")
+    assert "call +0x1010 -> fee [ecx=9]" in bad and "fee(" not in bad, bad
+    same, _ = inspect(test + "ba 07000000 b9 09000000")
+    assert "fee(9,7)" in same, same
+
+    narrow, _ = inspect("b2 07 b9 09000000", name="_Z3feeia")
+    assert "fee(9,dl=7)" in narrow, narrow
+    high, _ = inspect("b6 07 b9 09000000", name="_Z3feeia")
+    assert "dh=7" in high and "fee(" not in high, high
+
+    # RDX set before the other call or implicitly overwritten by CDQ
+    # cannot establish preparation. MOV from its result is new evidence.
+    for args in (dict(setup="b9 09000000", before="ba 07000000"),
+                 dict(setup="ba 07000000 99 b9 09000000")):
+        brief, _ = inspect(**args)
+        assert "call +0x1010 -> fee" in brief and "fee(" not in brief, brief
+    fresh, _ = inspect("89 c2 b9 09000000", before="90")
+    assert "fee(9,eax)" in fresh, fresh
+    tested, _ = inspect("ba 07000000 85 d2 b9 09000000")
+    assert "fee(9,7)" in tested, tested
+    repeat, _ = inspect("ba 07000000 b9 09000000", after="b9 0a000000")
+    assert repeat.count("fee(") == 1 and "call +0x1010 -> fee" in repeat, repeat
+
+    # A nested name can describe a static function or an instance method.
+    # RDX may be an unread argument even when it supplied RCX's address.
+    receiver = "_ZN4Bill8subtotalEPi"
+    deref = "8b 01 c3"
+    joined_pointers = "48 8d 54 24 10 48 8d 4a 08"
+    ambiguous, _ = inspect(joined_pointers, body=deref, name=receiver)
+    assert "rdx=rsp+16" in ambiguous and "rcx=rdx+8" in ambiguous and "subtotal(" not in ambiguous, ambiguous
+    independent, _ = inspect(joined_pointers, body=deref, name="_Z8subtotalPi")
+    assert "subtotal(" in independent, independent
+    for earlier in ("", joined_pointers):
+        one_slot, _ = inspect("48 8d 4c 24 18", body=deref, name=receiver, before=earlier)
+        assert "Bill::subtotal(" in one_slot, one_slot
+
+    # The three physical reads match only one layout. A subsequent
+    # indirect tail transfer does not create an alternative receiver.
+    indirect_tail = "8b 01 03 02 44 01 c0 48 8b 41 08 ff e0"
+    scratch = "4d 89 d9 49 8d 49 08 48 89 da 45 89 d0"
+    for name in ("?subtotal@Bill@@QEAAHPEAHH@Z", "_ZN4Bill8subtotalEPii"):
+        encoded, _ = inspect(scratch, body=indirect_tail, name=name)
+        assert "r9=r11" in encoded and "Bill::subtotal(r9+8," in encoded, encoded
+
+    # Gaps in positive target observations do not create prefix slots.
+    gap, _ = inspect("b9 09000000", body="89 d0 c3", name="")
+    assert "call +0x1010 [ecx=9]" in gap and "[in edx]" not in gap and "sub_1010(" not in gap, gap
+    narrow_gap, _ = inspect("b9 09000000", body="0f b6 c2 c3", name="")
+    assert "[in dl]" in narrow_gap and "sub_1010(" not in narrow_gap, narrow_gap
+    wider_read, _ = inspect("41 b0 01", body="44 89 c0 c3", name="")
+    assert "[r8b=1] [in r8d]" in wider_read, wider_read
+    # Dword assignments already establish the enclosing register, even
+    # when the target reads its full width. A partial word does not.
+    for setup, value in (("31 d2", 0), ("ba 07000000", 7)):
+        wide, _ = inspect(setup + " b9 09000000", body="48 89 d0 c3", name="")
+        assert f"call +0x1010 [edx={value},ecx=9]" in wide and "[in rdx" not in wide, wide
+    word_only, _ = inspect("66 ba 0700 b9 09000000", body="48 89 d0 c3", name="")
+    assert "dx=7" in word_only and "[in rdx" in word_only, word_only
+    for extra in ("f3 0f 10 4b 08", "c7 44 24 20 07000000", "41 b8 07000000",
+                  "85 c0 74 05 f3 0f 10 4b 08"):
+        unmatched, _ = inspect(extra + " b9 09000000", name="")
+        assert "call +0x1010" in unmatched and "sub_1010(" not in unmatched, unmatched
+    for disp in ("20", "28"):
+        stack = f"48 8d 4c 24 {disp} 48 89 44 24 {disp} ba 03000000"
+        local, full = inspect(stack, body="8b 01 01 d0 c3", name="")
+        assert "sub_1010(" in local and "rax" in local and "mem64[rsp+" in full, (local, full)
+
+    # A constant can span a store or pass through a copy. Keep unrelated
+    # stores, live physical writes, low-half truncation and other reads.
+    late, full = inspect("ba 07000000 89 43 08 b9 09000000", body="8d 04 11 c3")
+    assert "[rbx+8]=eax" in late and "fee(9,7)" in late and "edx = 7;" in full, (late, full)
+    live, _ = inspect("41 ba 07000000 44 89 d2 b9 09000000", body="8d 04 11 c3", result="89 d6")
+    assert "fee(9,edx=7)" in live and "esi=edx" in live, live
+    truncated, _ = inspect("49 ba 1122334455667788 44 89 d2 b9 09000000", body="8d 04 11 c3")
+    assert "fee(9,0x44332211)" in truncated, truncated
+    unknown, _ = inspect("8b 53 08 83 e2 00 b9 09000000", body="8d 04 11 c3")
+    assert "[rbx+8]" in unknown, unknown
+    clobbered, _ = inspect("b9 09000000", before="ba 07000000", body="8d 04 11 c3")
+    assert "fee(9,edx)" in clobbered, clobbered
+
+    word = "0f b7 c2 01 c8 c3"
+    for name in ("_Z3feeii", ""):
+        # Reading only DX is compatible with a complete EDX argument.
+        # Its high bits are still part of the original submitted value.
+        for source, value in (("ffffffff", "-1"), ("00000080", "0x80000000")):
+            early, _ = inspect(f"ba {source} b9 09000000", body=word, name=name)
+            late, full = inspect(f"ba {source} b9 09000000 89 43 08", body=word, name=name)
+            title = "fee" if name else "sub_1010"
+            early_bits = set((value, "0xffffffff")) if value=="-1" else {value, "-0x80000000"}
+            assert any(f"{title}(9,{n})" in early for n in early_bits), early
+            assert f"{title}(9,0x{'ffffffff' if value=='-1' else '80000000'})" in late, late
+            assert "mem32[rbx+8] = eax;" in full, full
+    partial, _ = inspect("66 ba ffff b9 09000000", body=word)
+    assert "call +0x1010 -> fee [dx=-1,ecx=9]" in partial and "fee(" not in partial, partial
+    for extension, value in (("be", "i8(r10b)"), ("b6", "u8(r10b)")):
+        converted, _ = inspect(f"41 b2 80 41 0f {extension} d2 b9 09000000", body=word)
+        assert "r10b=-128" in converted and f"fee(9,{value})" in converted, converted
+    for name in ("_Z3feeis", "_Z3feeit"):
+        # The encoding declares a word input. Display the same low bits
+        # without borrowing signedness from the way the body reads it.
+        retained, _ = inspect("ba ffffffff b9 09000000", body=word, name=name, result="89 d6")
+        assert "edx=-1" in retained and "fee(9,0xffff)" in retained, retained
+
+    # Both memory observations stay in execution order even though the
+    # target reads them in the opposite ABI position order.
+    brief, full = inspect("8b 53 08 8b 4b 04", body="8d 04 11 c3", name="")
+    assert "edx=[rbx+8]; ecx=[rbx+4]; sub_1010(ecx,edx)" in brief, brief
+    assert full.index("mem32[rbx+8]") < full.index("mem32[rbx+4]"), full
+
+    # An integer result test uses the exact post-call register width.
+    # Page the compact row in a cold lookup and reopen the physical data.
+    prog = "89 fa 6b d2 03 83 c2 05 b9 09000000"
+    named, _ = inspect(prog, body="8d 04 11 c3", result="89 c6")
+    short, full = inspect(prog, body="8d 04 11 c3", name="", result="89 c6")
+    assert "esi=fee(9,u32((edi * 3) + 5)).eax /* +0x1010 */" in named, named
+    line = "esi=sub_1010(9,u32((edi * 3) + 5)).eax"
+    assert line in short and "esi = eax;" in full, (short, full)
+    at = short.splitlines().index(line)
+    page, assembly, again, wide = run(exe, path, [f"explain 1020 1 {at}", "asm @1 5",
+                                                  "explain 1020 40", "decompile 1020 40"])
+    assert text(page) == line and text(again) == short and text(wide) == full
+    assert [a["text"].split()[0] for a in assembly["lines"]] == ["mov", "imul", "add", "mov", "call"], assembly
+
+    # Pure transfers can supply a call across an independent store. The
+    # original statements are still present in the expanded view.
+    pair = "48 8d 04 11 c3"
+    moves = "48 89 fa 48 8d 4b 18"
+    short, full = inspect(moves+" 89 43 08", body=pair, name="")
+    invocation = "sub_1010(rbx+24,rdi)"
+    assert "[rbx+8]=eax\n" + invocation in short and "rdx=rdi" not in short, short
+    assert "rdx = rdi;\nrcx = rbx+24;\nmem32[rbx+8] = eax;" in full, full
+    at = short.splitlines().index(invocation)
+    page, assembly, again = run(exe, path, [f"explain 1020 1 {at}", "asm @1 1", "explain 1020 40"])
+    assert text(page) == invocation and text(again) == short
+    assert page["lines"][0]["rva"] == assembly["lines"][0]["rva"] == 0x102e and text(assembly).startswith("call ")
+    for sequence, result in ((moves+" 48 89 53 08", ""), (moves+" bf 07000000 89 43 08", ""),
+                             (moves+" 8b 43 08 89 43 10", ""), (moves+" 89 43 08", "48 89 d6"),
+                             ("85 c0 74 03 " + moves+" 89 43 08", "")):
+        blocked, _ = inspect(sequence, body=pair, name="", result=result)
+        assert "rdx=rdi" in blocked and invocation not in blocked, blocked
+
+    def unfinished(name=True, distance=10, inner="8d 04 11 c3", other="ff e0", before_test=""):
+        prefix = bytes.fromhex("48 83 ec 28 " + before_test + " 85 c0 75") + bytes([distance])
+        caller = prefix+b"\xe8"+struct.pack("<i", 0x1010-0x1020-len(prefix)-5)
+        caller += bytes.fromhex("48 83 c4 28 c3 48 83 c4 28 " + other)
+        data, _ = program([b"\xc3", bytes.fromhex(inner), caller])
+        if name:
+            struct.pack_into("<II", data, 0x8c, len(data), 1)
+            data += struct.pack("<8sIhHBBI", b"_Z3feeii", 16, 1, 0x20, 2, 0, 4)
+        path.write_bytes(data)
+        return run(exe, path, ["explain 1020 40", "decompile 1020 40", "function-asm 1020 40"])
+
+    # An opaque exit on the other arm leaves the caller incomplete, but
+    # this direct CALL still has the callee's exact observed layout.
+    brief, full, raw = unfinished()
+    line = "fee(ecx,edx) /* +0x1010 */"
+    assert line in text(brief) and "partial" in brief["scope"], brief
+    assert "call(_Z3feeii);" in text(full) and any(item["rva"]==0x1028 for item in raw["lines"]), (full, raw)
+    offset = next(i for i, row in enumerate(text(brief).splitlines()) if line in row)
+    page, again = run(exe, path, [f"explain 1020 1 {offset}", "explain 1020 40"])
+    assert line in text(page) and text(again)==text(brief), (page, again)
+    anonymous, full, raw = unfinished(False)
+    assert "sub_1010(ecx,edx)" in text(anonymous) and "partial" in anonymous["scope"], anonymous
+    assert "call(sub_1010);" in text(full) and any(row["rva"]==0x1028 for row in raw["lines"]), (full, raw)
+    for first, _, _ in (unfinished(False, distance=1), unfinished(distance=1),
+                         unfinished(inner="89 c8 c3"), unfinished(False, inner="8d 04 11 ff e0"),
+                         unfinished(False, before_test="41 b8 07000000")):
+        assert "fee(" not in text(first) and "sub_1010(" not in text(first), first
+
+    # A final breakpoint leaves the function partial but has no unseen
+    # path back into the call. The physical inputs can still be checked.
+    terminal, full, raw = unfinished(False, other="cc")
+    assert "sub_1010(ecx,edx)" in text(terminal) and "interrupt transfer" in terminal["scope"], terminal
+    assert "call(sub_1010);" in text(full) and "int3" in text(raw), (full, raw)
+    # A breakpoint whose continuation was not decoded, and an extra
+    # prepared slot before a known breakpoint, both keep physical evidence.
+    for first, _, _ in (unfinished(False, other="cc c3"), unfinished(False, other="cc", before_test="41 b8 07000000")):
+        assert "call +0x1010" in text(first) and "sub_1010(" not in text(first), first
+
+
+def check_padded_call_extent(exe, root):
+    path = root/"padded-call-extent.dll"
+    name = b"_ZN4Bill8subtotalEiiii"
+    caller, target = 0x1020, 0x1010
+
+    def fixture(gap="", neighbor="89 d0 c3", extra="", entry=False, cut=False, last="66 90", intervening=False):
+        body = bytearray.fromhex("48 83 ec 38 85 c0 75 00 " + extra)
+        if intervening:
+            body += b"\xe8"+struct.pack("<i",0x1000-caller-len(body)-5)
+        if entry:
+            body += bytes.fromhex("85 db 74 03")
+        body += bytes.fromhex("89 43 08")
+        call = caller+len(body)
+        body += b"\xe8"+struct.pack("<i",target-call-5)
+        body += bytes.fromhex("48 83 c4 38 c3")
+        body[7] = len(body)-8
+        body += b"\xe8"+struct.pack("<i",0x1000-caller-len(body)-5)
+        body += bytes.fromhex(last)
+        data, entries = program([b"\xc3",bytes.fromhex("8d 04 11 44 01 c0 44 01 c8 c3"),
+                                 body,bytes.fromhex(neighbor)])
+        assert entries[:3] == [0x1000,target,caller]
+        end = caller+len(body)
+        room = entries[3]-end
+        fill = bytes.fromhex(gap)
+        assert len(fill) <= room
+        start = 0x200+end-0x1000
+        data[start:start+room] = fill.ljust(room,b"\x90")
+        if cut:
+            struct.pack_into("<I",data,0x98+240+8,end-0x1000)
+        struct.pack_into("<II",data,0x8c,len(data),1)
+        data += struct.pack("<IIIhHBBI",0,4,target-0x1000,1,0x20,2,0,5+len(name))+name+b"\0"
+        path.write_bytes(data)
+        return call,end
+
+    line = "Bill::subtotal(ecx,edx,r8d,r9d) /* +0x1010 */"
+    for gap,last in (("","66 90"),("0f 1f 00","90")):
+        call,end = fixture(gap=gap,last=last)
+        brief,full = run(exe,path,["explain 1020 40","decompile 1020 40"])
+        assert "extent ends at fall-through" in brief["scope"] and line in text(brief), brief
+        assert f"falls through to +0x{end:x}" in text(brief) and "eax=edx" not in text(brief), brief
+        assert "mem32[rbx+8] = eax;" in text(full) and "call(_ZN4Bill8subtotalEiiii);" in text(full), full
+        offset = text(brief).splitlines().index(line)
+        cold,raw,again = run(exe,path,[f"explain 1020 1 {offset}","asm @1 1","explain 1020 40"])
+        assert text(cold)==line and text(again)==text(brief), (cold,again)
+        assert raw["lines"][0]["rva"]==cold["lines"][0]["rva"]==call and text(raw).startswith("call "), raw
+
+    for options in (dict(gap="eb e5"),dict(gap="ff e0"),dict(neighbor="eb f0"),dict(entry=True),dict(cut=True),
+                    dict(extra="48 83 c4 20"),dict(extra="c6 44 24 21 07")):
+        call,_ = fixture(**options)
+        brief,raw = run(exe,path,["explain 1020 40","function-asm 1020 40"])
+        assert "partial" in brief["scope"] and line not in text(brief), (options,brief)
+        assert any(row["rva"]==call and row["text"].startswith("call ") for row in raw["lines"]), (options,raw)
+
+    memory = "48 8b 43 18 48 8b 7b 20 4c 8b 63 28 48 89 73 10 48 89 7b 18 4c 89 63 20 "
+    fixture(extra=memory+"ba 27000000 45 31 c0 41 b9 ffffffff")
+    brief,full = run(exe,path,["explain 1020 40","decompile 1020 40"])
+    assert all(value in text(brief) for value in ("edx=39","r8d=0","r9d=-1")), brief
+    assert "Bill::subtotal(ecx,39,0,0xffffffff)" in text(brief), brief
+    assert "edx = 39;" in text(full) and "r9d = -1;" in text(full), full
+
+    for extra,intervening in (("85 db 74 03 89 4b 04",False),  # two entries into the local sequence
+                              ("b2 28",False),                # narrower replacement
+                              ("99",False),                   # implicit EDX replacement
+                              ("",True)):                     # intervening call
+        fixture(extra=memory+"ba 27000000 "+extra,intervening=intervening)
+        brief, = run(exe,path,["explain 1020 40"])
+        assert "edx=39" in text(brief) and line in text(brief), (extra,brief)
+
+
+def check_indexed_call_evidence(exe, root):
+    from test_native_debug import metadata, with_pe
+
+    path = root/"indexed-call.dll"
+    base, caller, target, startup = 0x140000000, 0x1000, 0x1020, 0x1040
+    original = metadata(base + startup, coverage="pc")
+    original[".debug_abbrev"] = original[".debug_abbrev"][:-1] + bytes.fromhex(
+        "1f 11 01 00 00 20 11 00 11 01 12 06 00 00 00")
+    startup_unit = original[".debug_info"]
+    assembly_unit = struct.pack("<HIBBQI",4,0,8,32,base+startup,9)
+    assembly_unit = struct.pack("<I",len(assembly_unit)) + assembly_unit
+    type_unit = struct.pack("<HIB", 4, 0, 8) + bytes.fromhex("1f 02 04 07 00")
+    type_unit = struct.pack("<I", len(type_unit)) + type_unit
+    target_unit = metadata(base + target, coverage="pc")[".debug_info"]
+    partial_unit = bytearray(target_unit)
+    struct.pack_into("<I",partial_unit,20,16)  # root range [target,target+16)
+
+    def coverage(offset, entry):
+        return struct.pack("<IHIBB4xQQQQ", 44, 2, offset, 8, 0, base + entry, 9, 0, 0)
+
+    indexed_startup = coverage(0, startup)
+    indexed_target = coverage(len(startup_unit), target)
+    empty = struct.pack("<IHIBB4xQQ", 28, 2, len(startup_unit), 8, 0, 0, 0)
+    before = bytes.fromhex("48 83 ec 28 ba 27000000")
+    ip = caller + len(before)
+    code = before + b"\xe8" + struct.pack("<i", target - ip - 5) + bytes.fromhex("83 c0 13 48 83 c4 28 c3")
+    leaf = bytes.fromhex("8d 41 07 c3")
+
+    def explain(info, ranges, typed=False):
+        sections = {**original, ".debug_info": info}
+        if ranges is not None:
+            sections[".debug_aranges"] = ranges
+        data = with_pe(sections)
+        callee = bytes.fromhex("48 8b 41 08 0f b7 40 06 c3") if typed else leaf
+        data[0x400:0x400+len(code)] = code
+        data[0x420:0x420+len(callee)] = callee
+        data[0x440:0x449] = b"\x90"*8 + b"\xc3"
+        struct.pack_into("<II", data, 0x98 + 136, 0x2040, 36)
+        for i, (start, size) in enumerate(((caller, len(code)), (target, len(callee)), (startup, 9))):
+            struct.pack_into("<III", data, 0x640 + i*12, start, start + size, 0)
+        table, = struct.unpack_from("<I", data, 0x8c)
+        data[table:table] = struct.pack("<8sIhHBB", b"_Z3feeii", 0x20, 1, 0x20, 2, 0)
+        struct.pack_into("<I", data, 0x90, 1)
+        path.write_bytes(data)
+        brief, raw, warm = run(exe, path, ["explain entry", "function-asm entry 30", "explain entry"])
+        assert brief == warm and any(line["rva"] == ip and line["text"].startswith("call ") for line in raw["lines"])
+        if typed:
+            callee_view, = run(exe,path,[f"explain {target:x}"])
+            assert "order->line->tax" in text(callee_view) and "DWARF" in callee_view["scope"], callee_view
+        return text(brief)
+
+    startup_only = explain(startup_unit, indexed_startup)
+    assert "fee(ecx,edx=39) /* +0x1020 */" in startup_only, startup_only
+    assert explain(assembly_unit,indexed_startup) == startup_only
+    with_empty = explain(startup_unit + type_unit, indexed_startup + empty)
+    assert with_empty == startup_only, with_empty
+    assert explain(startup_unit + type_unit, None) == startup_only
+    partial_index = indexed_startup + coverage(len(startup_unit), target+4)
+    explain(startup_unit + partial_unit,partial_index,typed=True)
+    for info, index in (
+        (startup_unit + type_unit, indexed_startup),                   # missing coverage
+        (startup_unit + type_unit, (indexed_startup + empty)[:-1]),    # truncated index
+        (startup_unit + type_unit[:-1], indexed_startup + empty),      # truncated unit
+        (startup_unit + target_unit, indexed_startup + indexed_target),  # actual conflicting declaration
+        (startup_unit + partial_unit, partial_index),                 # incomplete CU index
+        (startup_unit + target_unit, indexed_startup + coverage(len(startup_unit), startup+0x10)),  # mismatched CU index
+        (startup_unit + target_unit, indexed_startup + empty),       # explicit empty set with real root coverage
+        (startup_unit, indexed_startup + struct.pack("<IHIBB4xQQ", 28, 2, 0, 8, 0, 0, 0)),  # contradictory records
+        (startup_unit + target_unit*2, indexed_startup + indexed_target +
+         coverage(len(startup_unit) + len(target_unit), target)),      # overlapping indexed units
+    ):
+        blocked = explain(info, index)
+        assert "fee(" not in blocked and "call" in blocked, blocked
 
 
 def check_guarded_signature(exe, root):
@@ -713,8 +1075,12 @@ def check_bound_results(exe, root):
     symbols = path.with_suffix(".pdb")
     symbols.write_bytes(pdb())
 
-    def caller(target, tail, setup="48 89 d9"):
+    def caller(target, tail, setup="48 89 d9", target_body=None):
         data = image(symbols)
+        if target_body is not None:
+            body = bytes.fromhex(target_body)
+            start = 512+target-0x1000
+            data[start:start+len(body)] = body
         head = bytes.fromhex(setup)
         code = head+b"\xe8"+struct.pack("<i", target-0x11b0-len(head)-5)+bytes.fromhex(tail)
         at = 512+0x1b0
@@ -737,8 +1103,25 @@ def check_bound_results(exe, root):
     assert "ready(bill)\nif (eax)" in caller(0x1100, "85 c0"+tail, "")[1]
     assert "ready(rbx)\nedx=eax" in caller(0x1100, "89 c2 31 c0 90 90 c3")[1]
     assert "ready(bill)\nif (al)" in caller(0x1100, "84 c0 74 02 89 ca 89 c2 90 c3", "")[1]
-    # Caller metadata alone cannot make the target typed.
-    assert "if (call(+0x1040).eax)" in caller(0x1040, "85 c0"+tail, "")[1]
+    # The target reads RCX and can forward the caller's name for that
+    # value. The output still refers to EAX, without a declared result.
+    full, short = caller(0x1040, "85 c0"+tail, "")
+    assert "if (sub_1040(bill).eax)" in short and "call(sub_1040);" in full, (short, full)
+    page, assembly, again = run(exe, path, ["explain 11b0 1 0", "asm @1 2", "explain 11b0"])
+    assert page["lines"][0]["rva"] == 0x11b0 and text(page) == short.splitlines()[0]
+    assert text(assembly).splitlines()[0].startswith("call ") and text(again) == short, (assembly, again)
+    _, narrow = caller(0x1040, "85 c0"+tail, "", target_body="89 c8 c3")
+    assert "if (sub_1040(ecx).eax)" in narrow and "bill" not in narrow, narrow
+    codeview = pdb()
+    old = struct.pack("<IIHB", 0x2009, 0x30, 1, 0)+b"narrow\0"
+    assert codeview.count(old) == 1
+    for type_id in (0x200b, 0xfffffff0):
+        # The target remains unnamed. Its conflicting two-input
+        # procedure or damaged type must block heuristic rebinding.
+        new = struct.pack("<IIHB", type_id, 0x40, 1, 0)+b"narrow\0"
+        symbols.write_bytes(codeview.replace(old,new))
+        _, blocked = caller(0x1040, "85 c0"+tail, "", target_body="89 c8 c3")
+        assert "call(+0x1040).eax" in blocked and "sub_1040(" not in blocked, blocked
 
 
 def check_narrow_arguments(exe, root):
@@ -1171,6 +1554,49 @@ def check_repeated_imports(exe, root):
     unresolved(True)
 
 
+def check_imported_conditions(exe, root):
+    # Two distinct import thunks may expose the same symbol name. Only
+    # a repeated call to the same thunk may shorten the DLL qualifier.
+    modules = ("api-ms-win-crt-string-l1-1-0.dll", "ucrtbase.dll")
+    targets, slots, caller = (0x1000, 0x1010), (0x2160, 0x2170), 0x1020
+    code = bytearray.fromhex("48 83 ec 28")
+    for target in (targets[0], targets[0], targets[1]):
+        code += bytes.fromhex("4d 85 c0 74 09")
+        code += b"\xe8" + struct.pack("<i", target - caller - len(code) - 5)
+        code += bytes.fromhex("85 c0 75 03 83 03 01")
+    code += bytes.fromhex("48 83 c4 28 31 c0 c3")
+    thunks = [b"\xff\x25" + struct.pack("<i", slot - at - 6)
+              for at, slot in zip(targets, slots, strict=True)]
+    data, entries = program([*thunks, code])
+    assert entries == [*targets, caller]
+    section = 0x98 + 240 + 40
+    _, rva, _, file = struct.unpack_from("<IIII", data, section + 8)
+    data.extend(bytes(file + 512 - len(data)))
+    struct.pack_into("<IIII", data, section + 8, 512, rva, 512, file)
+    struct.pack_into("<I", data, 0x98 + 16, caller)
+    struct.pack_into("<II", data, 0x98 + 120, 0x2100, 60)
+    for i, (module, slot) in enumerate(zip(modules, slots, strict=True)):
+        lookup, name, symbol = 0x2140 + 16*i, 0x2180 + 40*i, 0x21e0 + 16*i
+        struct.pack_into("<5I", data, file + 0x100 + 20*i, lookup, 0, 0, name, slot)
+        for address in (lookup, slot):
+            struct.pack_into("<Q", data, file + address - rva, symbol)
+        struct.pack_into("<40s", data, file + name - rva, module.encode())
+        struct.pack_into("<12s", data, file + symbol - rva + 2, b"memcmp")
+    path = root/"conditions-import.dll"
+    path.write_bytes(data)
+
+    page, evidence, brief, calls, raw = run(exe, path, ["explain entry 1 1", "asm @1 2",
+        "explain entry", "calls entry", "function-asm entry 40"])
+    first, again, other, *_ = text(brief).splitlines()
+    assert f"!({modules[0]}!memcmp(rcx,rdx,r8).eax /* +0x1000 */)" in first, first
+    assert "!memcmp(rcx,rdx,r8).eax /* +0x1000 */" in again, again
+    assert f"!({modules[1]}!memcmp(rcx,rdx,r8).eax /* +0x1010 */)" in other, other
+    assert text(page) == again and page["lines"][0]["rva"] == evidence["lines"][0]["rva"] == 0x1035
+    for module, at in zip(modules, targets, strict=True):
+        assert f"+0x{at:x} -> {module}!memcmp" in text(calls), calls
+        assert f"call +0x{at:x} -> {module}!memcmp" in text(raw), raw
+
+
 def check_cpp_imports(exe, root):
     path = root/"shop.dll"
     def install(symbols, sequence):
@@ -1248,7 +1674,7 @@ def check_cpp_imports(exe, root):
 def check_lifetime_aliases(exe, root):
     path = root/"orders.so"
 
-    def fixture(first, second):
+    def fixture(first, second, body=b""):
         data = elf(0)
         data[0x200:0x20b] = bytes.fromhex("e8 1b000000 e8 16000000 c3")
         names = first.encode()+b"\0"+second.encode()+b"\0"
@@ -1256,12 +1682,18 @@ def check_lifetime_aliases(exe, root):
         struct.pack_into("<I", data, 0x430, 0x60)
         struct.pack_into("<I", data, 0x530, 0x61+len(first))
         struct.pack_into("<Q", data, 0x700+5*64+32, 0x60+len(names))
+        if body:
+            data[0x220:0x220+len(body)] = body
+            for row in (0x430,0x530):
+                struct.pack_into("<Q",data,row+16,len(body))
         return data
 
-    for first, second, label in (
-        ("_ZN4SaleC1Ev", "_ZN4SaleC2Ev", "Sale::Sale"),
-        ("_ZN4cart4SaleD2Ev", "_ZN4cart4SaleD1Ev", "cart::Sale::~Sale"),
+    for first, second, label, object_write in (
+        ("_ZN4SaleC1Ev", "_ZN4SaleC2Ev", "Sale::Sale", "c6 07 00 c3"),
+        ("_ZN4cart4SaleD2Ev", "_ZN4cart4SaleD1Ev", "cart::Sale::~Sale", "fe 0f c3"),
     ):
+        # These alias labels alone do not turn a low-width arithmetic
+        # body into a function that consumes an object pointer.
         path.write_bytes(fixture(first, second))
         page, body, calls, raw, a, b = run(exe, path, [
             "explain invoice 1 1", "explain invoice", "calls invoice", "function-asm invoice",
@@ -1271,6 +1703,13 @@ def check_lifetime_aliases(exe, root):
         assert text(calls) == "+0x1020 x2" and text(raw).count("+0x1020") == 2 and label not in text(raw)
         override, = run(exe, path, ["explain invoice"], "1020 bill_item\n")
         assert "call bill_item" in text(override) and label not in text(override)
+
+        path.write_bytes(fixture(first,second,bytes.fromhex(object_write)))
+        page,raw,body,expanded = run(exe,path,["explain invoice 1 1","asm @1 1",
+                                               "explain invoice","decompile invoice"])
+        assert text(body).splitlines()[:2]==[f"{label}(rdi) /* +0x1020 */","sub_1020(rdi)"], body
+        assert text(page)=="sub_1020(rdi)" and page["lines"][0]["rva"]==raw["lines"][0]["rva"]==0x1005
+        assert text(raw).startswith("call ") and text(expanded).count("call(sub_1020);")==2, (raw,expanded)
 
     collision = fixture("_ZN4SaleC1Ev", "_ZN4SaleC2Ev")
     struct.pack_into("<Q", collision, 0x540, 3)  # conflicting sizes
@@ -1285,6 +1724,35 @@ def check_lifetime_aliases(exe, root):
         path.write_bytes(data)
         body, = run(exe, path, ["explain invoice"])
         assert text(body).splitlines()[0] == "call +0x1020", body
+
+
+def check_repeated_destructors(exe, root):
+    path = root/"destructors.dll"
+    targets, caller = (0x1010, 0x1020), 0x1030
+    body = bytearray.fromhex("48 83 ec 28")
+    for target, offset in ((targets[0], 8), (targets[0], 16), (targets[1], 24), (targets[1], 32), (targets[0], 40)):
+        body += bytes([0x48, 0x8d, 0x4b, offset])
+        body += b"\xe8" + struct.pack("<i", target - caller - len(body) - 5)
+    body += bytes.fromhex("48 83 c4 28 c3")
+    leaf = bytes.fromhex("8b 01 c3")
+    data, entries = program([b"\xc3", leaf, leaf, body])
+    assert entries == [0x1000, *targets, caller]
+    names = (b"_ZN4cart4SaleD1Ev\0", b"_ZN4shop4SaleD1Ev\0")
+    struct.pack_into("<II", data, 0x8c, len(data), len(names))
+    name_offset = 4
+    for name, target in zip(names, targets, strict=True):
+        data += struct.pack("<IIIhHBB", 0, name_offset, target - 0x1000, 1, 0x20, 2, 0)
+        name_offset += len(name)
+    data += struct.pack("<I", name_offset) + b"".join(names)
+    path.write_bytes(data)
+
+    page, raw, brief = run(exe, path, ["explain 1030 1 1", "asm @1 2", "explain 1030 30"])
+    assert text(brief).splitlines()[:5] == [
+        "cart::Sale::~Sale(rbx+8) /* +0x1010 */", "~Sale(rbx+16) /* +0x1010 */",
+        "shop::Sale::~Sale(rbx+24) /* +0x1020 */", "~Sale(rbx+32) /* +0x1020 */",
+        "~Sale(rbx+40) /* +0x1010 */"], brief
+    assert text(page) == text(brief).splitlines()[1] and page["lines"][0]["rva"] == raw["lines"][0]["rva"]
+    assert "[rbx+0x10]" in raw["lines"][0]["text"] and raw["lines"][-1]["text"].startswith("call "), raw
 
 
 def check_names(exe, root):
@@ -1313,7 +1781,9 @@ def check_names(exe, root):
                                                   "calls invoice", "explain invoice"])
         assert small == again and label in text(full) and label in text(calls), (small, full, calls)
         if compact:
-            assert "call +0x1020 -> " + compact in text(small) and label not in text(small), small
+            first = text(small).splitlines()[0]
+            assert first in ("call +0x1020 -> " + compact, f"{compact}(edi) /* +0x1020 */"), small
+            assert label not in text(small), small
         else:
             assert label in text(small), small
     # Never reinterpret explicit project labels as mangled names.
@@ -1541,13 +2011,18 @@ if __name__ == "__main__":
         check_untyped_wrapper(Path(sys.argv[1]).resolve(), Path(tmp))
         check_jump_setup(Path(sys.argv[1]).resolve(), Path(tmp))
         check_prepared_inputs(Path(sys.argv[1]).resolve(), Path(tmp))
+        check_observed_inputs(Path(sys.argv[1]).resolve(), Path(tmp))
+        check_padded_call_extent(Path(sys.argv[1]).resolve(), Path(tmp))
+        check_indexed_call_evidence(Path(sys.argv[1]).resolve(), Path(tmp))
         check_guarded_signature(Path(sys.argv[1]).resolve(), Path(tmp))
         check_call_setup_extras(Path(sys.argv[1]).resolve(), Path(tmp))
         check_ordered_inputs(Path(sys.argv[1]).resolve(), Path(tmp))
         check_automatic_call_extras(Path(sys.argv[1]).resolve(), Path(tmp))
         check_repeated_imports(Path(sys.argv[1]).resolve(), Path(tmp))
+        check_imported_conditions(Path(sys.argv[1]).resolve(), Path(tmp))
         check_cpp_imports(Path(sys.argv[1]).resolve(), Path(tmp))
         check_lifetime_aliases(Path(sys.argv[1]).resolve(), Path(tmp))
+        check_repeated_destructors(Path(sys.argv[1]).resolve(), Path(tmp))
         check_names(Path(sys.argv[1]).resolve(), Path(tmp))
         check_msvc_returns(Path(sys.argv[1]).resolve(), Path(tmp))
         check_switch_returns(Path(sys.argv[1]).resolve(), Path(tmp))

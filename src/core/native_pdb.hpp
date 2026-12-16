@@ -14,7 +14,8 @@ public:
     ~PdbTypes();
     using Locals=DebugTypes::Locals;
     std::optional<DebugTypes::Function> lookup(const Image &image,std::uint32_t entry,
-                                               DebugTypes::ReturnHint *hint=nullptr,Locals *locals=nullptr);
+                                               DebugTypes::ReturnHint *hint=nullptr,Locals *locals=nullptr,
+                                               DebugTypes::EntryEvidence *evidence=nullptr);
     static bool valid_name(std::string_view name);
     static DebugTypes::MemberOperator member_operator(std::string_view name);
     static std::string_view template_owner(std::string_view method);

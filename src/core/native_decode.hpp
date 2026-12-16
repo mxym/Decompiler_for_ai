@@ -184,6 +184,10 @@ bool ordinary_import_slot(const Image &image,std::uint32_t slot);
 bool ordinary_import_transfer(const Image &image,std::uint32_t ip,const ZydisDecodedInstruction &ins,
                               const ZydisDecodedOperand &operand);
 bool ordinary_import_thunk(const Image &image,std::uint32_t target);
+// Raw linkage for a regular PE import in read-only storage.
+std::string ordinary_import_target_name(const Image &image,std::uint32_t ip,const ZydisDecodedInstruction &ins,
+                                        const ZydisDecodedOperand &operand);
+std::string ordinary_import_thunk_name(const Image &image,std::uint32_t target);
 std::string compact_cpp_symbol(const Image &image,std::string_view raw,bool repeated);
 struct IntelDecoder {
     ZydisDecoder decoder;

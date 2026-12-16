@@ -17,7 +17,8 @@ class Project {
 public:
     static std::unique_ptr<Project> read(const std::filesystem::path &path,const Image &image);
     static std::unique_ptr<Project> automatic(const Image &image,std::uint32_t entry,
-                                               DebugTypes::ReturnHint *hint=nullptr,bool read_locals=true);
+                                               DebugTypes::ReturnHint *hint=nullptr,bool read_locals=true,
+                                               DebugTypes::EntryEvidence *evidence=nullptr);
     std::string_view description() const {return source;}
     bool from_pdb() const {return pdb_signature;}
     const DebugTypes::Locals &local_variables() const {return debug_locals;}

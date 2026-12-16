@@ -151,6 +151,9 @@ struct Image {
     struct CallbackWrites;
     mutable std::once_flag callback_writes_once;
     mutable std::shared_ptr<const CallbackWrites> callback_writes;
+    struct InputSummaries;
+    mutable std::once_flag inputs_once;
+    mutable std::shared_ptr<InputSummaries> input_summaries;
     struct DispatchCatalog;
     mutable std::once_flag dispatch_once;
     mutable std::shared_ptr<const DispatchCatalog> dispatch_catalog;

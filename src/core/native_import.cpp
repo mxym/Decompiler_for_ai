@@ -658,10 +658,12 @@ std::string_view import_symbol(const Image &image, std::uint64_t thunk, std::arr
     return identifier(record.subspan(2),compact && record[2]=='?' ? 1024 : 256);
 }
 
-enum class ImportView { Raw, Slot, Thunk, Exit };
+enum class ImportView { Raw, Slot, Thunk, Exit, Contract };
 std::string slot_label(const Image &image,std::uint32_t slot,ImportView view,bool repeated) {
     const bool compact=view==ImportView::Slot || view==ImportView::Thunk;
-    if (view==ImportView::Exit && (image.symbols || image.guard_slots().overlaps(slot))) return {};
+    const bool ordinary=view==ImportView::Exit || view==ImportView::Contract;
+    if (ordinary && (image.symbols || image.guard_slots().overlaps(slot))) return {};
+    if (view==ImportView::Contract && !image.readonly_section(slot,8)) return {};
     std::string_view module,name;
     std::array<char,8> ordinal;
     if (image.symbols) {
@@ -676,7 +678,7 @@ std::string slot_label(const Image &image,std::uint32_t slot,ImportView view,boo
                                         [](auto value,const auto &r){return value<r.first;});
         if (end==ranges.begin()) return {};
         const auto &range=*std::prev(end);
-        if (view==ImportView::Exit && range.delayed) return {};
+        if (ordinary && range.delayed) return {};
         const auto delta=slot-range.first;
         if (delta%8 || delta/8>=range.count) return {};
         const auto item=integer<std::uint64_t>(image.at(range.lookup+delta).data());
@@ -802,6 +804,7 @@ std::string import_target(const Image &image,std::uint32_t ip,const ZydisDecoded
 
 static std::string thunk_label(const Image &image,std::uint32_t ip,ImportView view,bool repeated) {
     if (!image.has_imports()) return {};
+    const auto entry=ip;
     auto bytes=image.at(ip,true);
     if (bytes.size()>=4 && !std::memcmp(bytes.data(),"\xf3\x0f\x1e\xfa",4)) {
         ip+=4;
@@ -812,6 +815,7 @@ static std::string thunk_label(const Image &image,std::uint32_t ip,ImportView vi
     ZydisDecodedOperand ops[ZYDIS_MAX_OPERAND_COUNT_VISIBLE];
     if (!intel_decoder().read(bytes,ins,ops) || ins.mnemonic!=ZYDIS_MNEMONIC_JMP ||
         ins.meta.branch_type!=ZYDIS_BRANCH_TYPE_NEAR || ins.operand_count_visible!=1) return {};
+    if (view==ImportView::Contract && !image.readonly_section(entry,ip-entry+ins.length,true)) return {};
     return target_label(image,ip,ins,ops[0],view,repeated);
 }
 
@@ -832,6 +836,18 @@ bool ordinary_import_transfer(const Image &image,std::uint32_t ip,const ZydisDec
 
 bool ordinary_import_thunk(const Image &image,std::uint32_t target) {
     return image.import_directory.present && !thunk_label(image,target,ImportView::Exit,false).empty();
+}
+
+std::string ordinary_import_target_name(const Image &image,std::uint32_t ip,const ZydisDecodedInstruction &ins,
+                                        const ZydisDecodedOperand &operand) {
+    if (!image.import_directory.present) return {};
+    if (!image.readonly_section(ip,ins.length,true)) return {};
+    return target_label(image,ip,ins,operand,ImportView::Contract,false);
+}
+
+std::string ordinary_import_thunk_name(const Image &image,std::uint32_t target) {
+    if (!image.import_directory.present) return {};
+    return thunk_label(image,target,ImportView::Contract,false);
 }
 bool Image::loader_unchanged(std::uint32_t slot,unsigned width) const {
     const auto &directory=xref_dirs.iat;

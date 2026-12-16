@@ -2919,6 +2919,84 @@ static bool Overflowed(const State *state) {
   return state->parse_state.out_cur_idx >= state->out_end_idx;
 }
 
+// DFA needs parameter boundaries, including substitutions, without
+// interpreting the abbreviated printed name. Parse the top-level name
+// and each type once. Leave template return types and slot decisions
+// to the caller. Failure never exposes a partial parameter count.
+size_t FunctionTypes(const char* mangled, const char** positions, size_t capacity) {
+  State state;
+  char name[1025];
+  InitState(&state, mangled, name, sizeof(name));
+  if (!ParseTwoCharToken(&state, "_Z") || !ParseName(&state) ||
+      Overflowed(&state) || state.parse_state.out_cur_idx == 0) return 0;
+  DisableAppend(&state);
+  size_t count = 0;
+  const char* end = nullptr;
+  while (*RemainingInput(&state)) {
+    if (count + 1 >= capacity) return 0;
+    const char* start = RemainingInput(&state);
+    if (!ParseType(&state) || RemainingInput(&state) <= start) return 0;
+    positions[count++] = start;
+    end = RemainingInput(&state);
+    if (*end == 'Q') {
+      if (!ParseQRequiresClauseExpr(&state) || *RemainingInput(&state) != '\0')
+        return 0;
+      break;
+    }
+  }
+  if (count) positions[count] = end;
+  return count;
+}
+
+const char* TemplateArguments(const char* mangled) {
+  State state;
+  char unused[1];
+  InitState(&state, mangled, unused, sizeof(unused));
+  DisableAppend(&state);
+  return ParseTemplateArgs(&state) ? RemainingInput(&state) : nullptr;
+}
+
+bool TemplateArgumentTypes(const char* mangled, const char** positions,
+                           size_t capacity, size_t& count) {
+  State state;
+  char unused[1];
+  InitState(&state, mangled, unused, sizeof(unused));
+  DisableAppend(&state);
+  const bool pack = ParseOneCharToken(&state, 'J');
+  if (!pack && !ParseOneCharToken(&state, 'I')) return false;
+  size_t parsed = 0;
+  const char* end = nullptr;
+  while (*RemainingInput(&state) != 'E') {
+    const char* start = RemainingInput(&state);
+    if (!pack && *start == 'Q' && ParseQRequiresClauseExpr(&state)) {
+      end = start;
+      break;
+    }
+    if (parsed + 1 >= capacity) return false;
+    if (!ParseTemplateArg(&state) || RemainingInput(&state) <= start)
+      return false;
+    positions[parsed++] = start;
+  }
+  if ((!parsed && !pack) || parsed >= capacity ||
+      *RemainingInput(&state) != 'E') return false;
+  positions[parsed] = end ? end : RemainingInput(&state);
+  count = parsed;
+  return true;
+}
+
+const char* NameComponent(const char* mangled) {
+  State state;
+  char unused[1];
+  InitState(&state, mangled, unused, sizeof(unused));
+  DisableAppend(&state);
+  if (ParseTemplateParam(&state) || ParseDecltype(&state) ||
+      ParseSubstitution(&state, /*accept_std=*/true) ||
+      ParseVendorExtendedType(&state) || ParseUnscopedName(&state) ||
+      (ParseOneCharToken(&state, 'M') && ParseUnnamedTypeName(&state)))
+    return RemainingInput(&state);
+  return nullptr;
+}
+
 // The demangler entry point.
 bool Demangle(const char* mangled, char* out, size_t out_size) {
   State state;

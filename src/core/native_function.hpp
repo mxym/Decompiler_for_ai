@@ -217,12 +217,22 @@ struct FunctionCode {
     bool object_bases = false, saved_bases = false;
     std::map<std::uint32_t, SwitchTable> switches;
     struct KnownCall {
+        struct Literals {
+            std::array<std::uint64_t,6> values{};
+            unsigned mask=0;
+        };
         std::string name;
         unsigned omit=0,count=0,wide=0;
         std::uint32_t caller=0;
         std::array<std::uint8_t,6> forwarded{};
         std::uint8_t result_bits=0;
         bool show_target=false;
+        // Physical inputs inferred from the target, for explain only.
+        bool observed=false;
+        bool incomplete=false,sequence_setup=false;
+        std::uint8_t inputs=0,prepared=0;
+        std::uint8_t bytes=0,words=0;
+        std::shared_ptr<const Literals> literals;
     };
     std::map<std::uint32_t,KnownCall> known_calls;
     TransferNotes transfers;
@@ -252,7 +262,7 @@ struct FunctionCode {
 };
 
 std::optional<std::uint64_t> register_literal(const Image &image,const FunctionCode &code,std::uint32_t ip,
-                                               const ZydisDecodedOperand &src);
+                                               const ZydisDecodedOperand &src,bool straight_line=false);
 void resolve_index(const Image &image,FunctionCode &code,decltype(FunctionCode::ops)::iterator it);
 std::string format_flow_instruction(const Image &image, std::uint32_t rva, unsigned length,
                                     std::optional<std::uint32_t> direct);

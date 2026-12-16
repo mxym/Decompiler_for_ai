@@ -25,7 +25,7 @@ Rows rows(Bytes data,const PeInfo &layout) {
     return {tail.first(count*18),tail.subspan(count*18)};
 }
 
-std::string_view spelling(Bytes symbol,Bytes strings) {
+std::string_view spelling(Bytes symbol,Bytes strings,std::size_t &long_names) {
     std::string_view name;
     if (field<U32>(symbol,0)) {
         const auto raw=symbol.first(8);
@@ -36,7 +36,14 @@ std::string_view spelling(Bytes symbol,Bytes strings) {
         const auto at=field<U32>(symbol,4);
         if (at<4 || at>=strings.size()) return {};
         const auto *start=reinterpret_cast<const char *>(strings.data()+at);
-        const auto *end=static_cast<const char *>(std::memchr(start,0,std::min<std::size_t>(257,strings.size()-at)));
+        const auto first=std::min<std::size_t>(257,strings.size()-at);
+        const auto *end=static_cast<const char *>(std::memchr(start,0,first));
+        if (!end) {
+            const auto count=std::min({long_names,std::size_t{4096}-first,strings.size()-at-first});
+            if (!count) return {};
+            end=static_cast<const char *>(std::memchr(start+first,0,count));
+            long_names-=end ? static_cast<std::size_t>(end-(start+first))+1 : count;
+        }
         if (!end) return {};
         name={start,end};
     }
@@ -66,6 +73,7 @@ void read_names(const Image &image,NativeSymbols &table) {
         if (stride>data.size() || (function(data) && ++count>(1u<<17))) return;
         data=data.subspan(stride);
     }
+    std::size_t long_names=1u<<20;
     for (auto data=symbols;!data.empty();data=data.subspan(18u*(1+data[17]))) {
         if (!function(data)) continue;
         const auto index=field<std::int16_t>(data,12);
@@ -79,7 +87,9 @@ void read_names(const Image &image,NativeSymbols &table) {
         const auto mapped=image.at(rva,true);
         if (mapped.empty() || static_cast<std::size_t>(mapped.data()-image.bytes.data())!=
                               std::uint64_t(section.raw_offset)+value) continue;
-        table.add_name(rva,spelling(data,strings));
+        const auto name=spelling(data,strings,long_names);
+        if (name.empty()) table.ambiguous_name(rva);
+        else table.add_name(rva,name);
     }
 }
 
@@ -111,7 +121,7 @@ std::optional<U32> Image::coff_rva(std::string_view name) const {
 std::string Image::coff_label(U32 target,std::size_t limit) const {
     if (!coff || !export_aliases(target).empty()) return {};
     const auto name=coff->load(*this).label(target);
-    if (name.empty() || name.size()>limit || !entry(*this,target)) return {};
+    if (name.empty() || name.size()>std::min<std::size_t>(limit,256) || !entry(*this,target)) return {};
     return (resolve(name)==target ? "" : "sym:")+std::string(name);
 }
 } // namespace dfa::native

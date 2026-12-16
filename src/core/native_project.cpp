@@ -85,7 +85,9 @@ std::unique_ptr<Project> Project::read(const std::filesystem::path &path,const I
     return result;
 }
 
-std::unique_ptr<Project> Project::automatic(const Image &image,U32 entry,DebugTypes::ReturnHint *hint,bool read_locals) {
+std::unique_ptr<Project> Project::automatic(const Image &image,U32 entry,DebugTypes::ReturnHint *hint,bool read_locals,
+                                            DebugTypes::EntryEvidence *evidence) {
+    if (evidence) *evidence=DebugTypes::EntryEvidence::Unavailable;
     if (image.go_code(entry)) return {};
     if (!image.debug) image.debug=std::make_unique<DebugTypes>(image);
     DebugTypes::Locals locals;
@@ -94,7 +96,7 @@ std::unique_ptr<Project> Project::automatic(const Image &image,U32 entry,DebugTy
     // record results. Never export these as call hints.
     const bool registers=local_data && image.is_elf() && image.sysv_abi();
     const bool win64=local_data && !image.symbols;
-    auto info=image.debug->lookup(image,entry,hint,local_data,registers);
+    auto info=image.debug->lookup(image,entry,hint,local_data,registers,evidence);
     const char *origin="DWARF ";
     // Qualified names are permitted only for a matched local PDB.
     // Text project declarations keep their original identifier grammar.
@@ -103,8 +105,10 @@ std::unique_ptr<Project> Project::automatic(const Image &image,U32 entry,DebugTy
     if (use_pdb) {
         if (!image.pdb) image.pdb=std::make_unique<PdbTypes>(image,*image.input_path);
         DebugTypes::ReturnHint other;
+        auto pdb_evidence=DebugTypes::EntryEvidence::Unavailable;
         // A prototype used only to label a call needs no local records.
-        info=image.pdb->lookup(image,entry,hint ? &other : nullptr,local_data);
+        info=image.pdb->lookup(image,entry,hint ? &other : nullptr,local_data,evidence ? &pdb_evidence : nullptr);
+        if (evidence) *evidence=std::max(*evidence,pdb_evidence);
         if (hint) {
             if (info || (hint->known() && other.known() && (hint->bits!=other.bits || hint->kind!=other.kind)))
                 *hint={};

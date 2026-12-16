@@ -104,7 +104,18 @@ def check_callees(exe, path):
         body = text(reply)
         first = "if (mem64[rdx])" if folded else f"{reg}=[rdx]"
         assert body.startswith(first) and body.count("[rdx]") == 1, (hex(ip), body)
-        assert target == ip + 32 and f"call +0x{target:x}" in body, body
+        assert target == ip + 32 and (f"call +0x{target:x}" in body or f"sub_{target:x}(" in body), body
+
+    ip, target = pairs[1]
+    body = text(replies[1])
+    invocation = f"sub_{target:x}(rcx)"
+    offset = next(i for i, line in enumerate(body.splitlines()) if invocation in line)
+    page, raw, again = run(exe, path, [f"explain {ip:x} 1 {offset}", "asm @1 1", f"explain {ip:x} 24"])
+    assert invocation in text(page) and page["lines"][0]["rva"] == raw["lines"][0]["rva"] == ip+8
+    mnemonic, operand = text(raw).split()
+    assert mnemonic == "call" and int(operand, 16) == 0x140000000 + target and text(again) == body, (raw, again)
+    private_ip, private_target = pairs[4]  # The callee consumes old RAX as its only pointer.
+    assert f"call +0x{private_target:x}" in text(replies[4]), (private_ip, replies[4])
 
 
 if __name__ == "__main__":

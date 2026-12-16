@@ -47,7 +47,7 @@ const NativeSymbols &NativeSymbols::load(const Image &image) {
                 (i+1<names.size() && names[i+1].first==names[i].first)) {
                 // Such a spelling still counts as an extra alias when
                 // checking whether a pair is the entire set at this RVA.
-                if (format==Format::Elf) ambiguous_names.push_back(names[i].second);
+                ambiguous_names.push_back(names[i].second);
                 continue;
             }
             by_address.push_back(static_cast<std::uint32_t>(i));
@@ -88,6 +88,27 @@ std::string_view NativeSymbols::label(std::uint32_t rva) const {
     if (it==by_address.end() || names[*it].second!=rva ||
         (it+1!=by_address.end() && names[*(it+1)].second==rva)) return {};
     return names[*it].first;
+}
+
+std::optional<std::string_view> NativeSymbols::evidence_name(std::uint32_t rva) const {
+    const auto it=std::lower_bound(by_address.begin(),by_address.end(),rva,
+                                  [&](auto i,auto address){return names[i].second<address;});
+    if (std::binary_search(ambiguous_names.begin(),ambiguous_names.end(),rva)) return {};
+    if (it==by_address.end() || names[*it].second!=rva) return std::string_view{};
+    if (it+1!=by_address.end() && names[*(it+1)].second==rva) return {};
+    return names[*it].first;
+}
+
+std::optional<std::uint32_t> NativeSymbols::next_named_address(std::uint32_t rva) const {
+    const auto named=std::upper_bound(by_address.begin(),by_address.end(),rva,
+                                      [&](auto address,auto i){return address<names[i].second;});
+    const auto ambiguous=std::upper_bound(ambiguous_names.begin(),ambiguous_names.end(),rva);
+    if (named==by_address.end()) {
+        if (ambiguous!=ambiguous_names.end()) return *ambiguous;
+        return {};
+    }
+    const auto address=names[*named].second;
+    return ambiguous==ambiguous_names.end() ? address : std::min(address,*ambiguous);
 }
 
 std::pair<std::string_view,std::string_view> NativeSymbols::alias_pair(std::uint32_t rva) const {

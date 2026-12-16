@@ -257,11 +257,21 @@ def check_call_values(exe, path):
     row = call_body(exe, path, begin+"87 d1"+call+add+end, pair)
     assert "u32(arg2)" in row and "u32(arg1)" in row, row
     row = call_body(exe, path, begin+"48 87 11"+call+add+end, pair)
-    assert "xchg" in row and "sub_" not in row, row
-    for inner, what in (("8d 04 51 c3", "(u32(arg2),u32(arg1))"),
-                        ("0f b6 c5 c3", "(u16(arg2))")):  # CH, not CL
-        row = call_body(exe, path, swap, inner)
-        assert what in row, row
+    assert row.splitlines()[:3] == ["xchg [rcx], rdx", "sub_1030(rcx,rdx)", "rax++"], row
+    raw, leaf = query(exe, path, ["function-asm 1010 12", "function-asm 1030 2"])
+    assert [(item["rva"], item["text"].split()[0]) for item in raw["lines"] if 0x1014 <= item["rva"] <= 0x1017] == [
+        (0x1014, "xchg"), (0x1017, "call")], raw
+    assert "rcx+rdx*2" in text(leaf), leaf
+    row = call_body(exe, path, begin+"ba 09000000 48 87 11"+call+add+end, pair)
+    assert row.count("xchg") == 1 and row.index("edx=9") < row.index("xchg") < row.index("sub_1030(rcx,rdx)"), row
+    row = call_body(exe, path, swap, "8d 04 51 c3")
+    assert "(u32(arg2),u32(arg1))" in row, row
+    # CH is distinct from CL. Preserve the physical snapshot if the
+    # caller also prepares a second slot that this helper never reads.
+    row = call_body(exe, path, begin+"48 89 d1"+call+add+end, "0f b6 c5 c3")
+    assert "(u16(arg2))" in row, row
+    row = call_body(exe, path, swap, "0f b6 c5 c3")
+    assert "call +0x" in row and "rdx=" in row, row
     # R10 survives only one of these callees. A helper can read memory,
     # but two equal-looking caller loads separated by a store stay apart.
     temp = begin+"49 89 d2 48 8b 09"+call+"4c 01 d0"+end
@@ -276,19 +286,68 @@ def check_call_values(exe, path):
     row = call_body(exe, path, guarded, pair)
     assert row.startswith("v1=mem64[arg1]\nif ") and row.count("return ") == 2, row
     assert row.count("sub_") == 1 and "else" in row and "(v1,arg2)" in row, row
-    for outer, inner in ((temp, "45 31 d2 "+pair),                  # R10 clobbered
-                         (swap, "48 89 d0 c3"),                     # gap before RDX
+    for outer, inner in ((swap, "48 89 d0 c3"),                     # gap before RDX
                          (swap, "48 89 c8 4c 01 d0 c3"),            # private input
                          (swap, "48 8b 44 24 28 c3"),               # stack argument
                          (swap, "48 89 11 48 89 c8 c3"),            # externally visible write
-                         (swap, home.replace("24 10 c3", "24 11 c3")),
-                         (swap, home.replace("48 89 4c", "48 89 e5 48 89 4c")),
-                         (saved.replace("24 30", "24 38"), pair),    # wrong restore
-                         (saved.replace(end, " 48 01 d8"+end), pair),
-                         (saved.replace("48 01 d8", "48 85 c0 74 05"), pair),
-                         (temp.replace("ec 28", "ec 18").replace("c4 28", "c4 18"), pair)):
+                         (swap, home.replace("24 10 c3", "24 11 c3"))):
         row = call_body(exe, path, outer, inner)
         assert "sub_" not in row and "call" in row, row
+    # Physical calls may list the observed inputs while still keeping
+    # scratch reads, frame mutations and the exact restore in place.
+    for outer, inner, evidence in (
+        (temp, "45 31 d2 "+pair, "r10=rdx\nsub_1030(mem64[rcx],rdx)\nrax+=r10"),
+        (swap, home.replace("48 89 4c", "48 89 e5 48 89 4c"), "rax=rcx\nsub_1030(entry.rdx,rdx=entry.rcx)\nrax++"),
+        (saved.replace("24 30", "24 38"), pair, "rax+=rbx\nrbx=[rsp+56]"),
+        (saved.replace(end, " 48 01 d8"+end), pair, "rax+=rbx\nrbx=[rsp+48]\nrax+=rbx"),
+        (saved.replace("48 01 d8", "48 85 c0 74 05"), pair, "if (sub_1040(mem64[rcx],rdx).rax) rbx=[rsp+48]"),
+        (temp.replace("ec 28", "ec 18").replace("c4 28", "c4 18"), pair, "rsp-=24\nr10=rdx"),
+    ):
+        row = call_body(exe, path, outer, inner)
+        assert evidence in row and "return " not in row, row
+
+
+def check_call_declarations(exe, path):
+    from test_native_callsite import run
+
+    def install_call(linkage="", setup=""):
+        # The same helper reads only ECX in every case. The second
+        # formal integer or vector is deliberately absent from its body.
+        leaf = bytes.fromhex("89 c8 c3")
+        before = bytes.fromhex("48 83 ec 28 " + setup)
+        after = bytes.fromhex("ff c0 48 83 c4 28 c3")
+        caller = before + b"\xe8\0\0\0\0" + after
+        data, (_, entry, target) = program([b"\xc3", caller, leaf])
+        call = entry + len(before)
+        struct.pack_into("<i", data, 0x201 + call - 0x1000, target - call - 5)
+        if linkage:
+            struct.pack_into("<II", data, 0x8c, len(data), 1)
+            name = linkage.encode() + b"\0"
+            data += struct.pack("<II I h H B B I", 0, 4, target - 0x1000, 1, 0x20, 2, 0, 4 + len(name)) + name
+        path.write_bytes(data)
+        return entry, target, call
+
+    for setup in ("", "89 d1"):
+        expected = "arg1" if not setup else "u32(arg2)"
+        for good in ("", "_Z3feei"):
+            entry, _, _ = install_call(good, setup)
+            brief, = run(exe, path, [f"explain {entry:x}"])
+            assert f"({expected})" in text(brief), brief
+        for bad in ("_Z3feeii", "_Z3feeid", "_Z3feeiz", "_ZN10arithmetic8floatingIdEEjjT_"):
+            entry, target, call = install_call(bad, setup)
+            brief, full, raw = run(exe, path, [f"explain {entry:x}", f"decompile {entry:x}", f"function-asm {entry:x}"])
+            assert "v0 = " not in text(brief) and f"({expected})" not in text(brief), brief
+            assert "call" in text(brief) and "call" in text(full), (brief, full)
+            expected_raw = [row["text"] for row in raw["lines"] if row["rva"] == call]
+            assert len(expected_raw) == 1 and expected_raw[0].startswith("call "), raw
+            offset = next(i for i, line in enumerate(text(brief).splitlines()) if "call" in line)
+            page, = run(exe, path, [f"explain {entry:x} 1 {offset}"])
+            assert text(page) == text(brief).splitlines()[offset] and page["lines"][0]["rva"] <= call, page
+
+    entry, target, _ = install_call()
+    project = f"{target:x} u32 assigned(u32 operand, u32 flags)\n"
+    explicit, = run(exe, path, [f"explain {entry:x}"], project)
+    assert "assigned(arg1)" not in text(explicit) and "call" in text(explicit), explicit
 
 
 def check_accessors(exe, path):
@@ -1006,6 +1065,7 @@ if __name__ == "__main__":
         check_masks(exe, path)
         check_flow(exe, path)
         check_call_values(exe, path)
+        check_call_declarations(exe, path)
         check_accessors(exe, path)
         check_load_comparisons(exe, path)
         check_mask_stores(exe, path)

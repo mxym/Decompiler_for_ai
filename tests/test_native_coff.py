@@ -57,10 +57,16 @@ def check(exe, root):
         return "\n".join(line["text"] for line in row["lines"])
 
     data = fixture([("invoice_total", 0), ("taxValue", 32, 1, 0x20, 3, 1), ("aux", 64)])
+    first, anchor = run(data, "explain invoice_total 1", "asm @1 1")
+    assert first["lines"] == [{"rva": 0x1000, "text": "taxValue(rcx)"}], first
+    assert anchor["lines"] == [{"rva": 0x1000, "text": "call 0x0000000140001020 ; taxValue"}], anchor
+    assert anchor["next_rva"] == 0x1005 and data[0x200:0x205] == bytes.fromhex("e8 1b000000"), anchor
     one, two, asm, calls, body, leaf, aux = run(data, "asm sym:taxValue 1", "asm taxValue 1",
         "asm invoice_total 1", "calls entry", "explain invoice_total", "explain taxValue", "asm sym:aux")
     assert one == two and one["lines"][0]["rva"] == 0x1020 and "error" in aux
-    assert "; taxValue" in text(asm) and text(calls) == "taxValue" and "call taxValue" in text(body)
+    assert text(one) == "mov eax, [rcx+0x04]", one
+    assert "; taxValue" in text(asm) and text(calls) == "taxValue"
+    assert text(body).splitlines()[0] == "taxValue(rcx)", body
     assert "arg1" in text(leaf) and "Win64" in leaf["scope"]
     override, = run(data, "explain entry", note="1020 local_tax\n")
     assert "call local_tax" in text(override)

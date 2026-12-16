@@ -88,8 +88,9 @@ struct Bound {
 struct Constants {
     const Image &image;
     Iter begin;
+    bool straight_line;
     unsigned remaining=16,probes=32;
-    Constants(const Image &img,Iter start) : image(img),begin(start) {}
+    Constants(const Image &img,Iter start,bool local=false) : image(img),begin(start),straight_line(local) {}
     ZydisDecodedOperand scratch[ZYDIS_MAX_OPERAND_COUNT];
 
     // Only cross straight-line flag-preserving instructions. A second
@@ -217,13 +218,13 @@ struct Constants {
         while (remaining && it!=begin) {
             const auto &use=it->second;
             if (use.non_branch_entry || use.remote_label) return {};
-            if (use.incoming && !fallthrough) return join(it,r,pending);
+            if (use.incoming && !fallthrough) return straight_line ? Value{} : join(it,r,pending);
             fallthrough=false;
             const auto next=it->first;
             const auto &[ip,op]=*--it;
             const auto &ins=op.ins;
             if (ip+ins.length!=next) return {};
-            if (ins.meta.category==ZYDIS_CATEGORY_COND_BR) return edge(it,r,false,pending);
+            if (ins.meta.category==ZYDIS_CATEGORY_COND_BR) return straight_line ? Value{} : edge(it,r,false,pending);
             --remaining;
             if (ins.meta.branch_type!=ZYDIS_BRANCH_TYPE_NONE ||
                 ins.meta.category==ZYDIS_CATEGORY_CALL || ins.meta.category==ZYDIS_CATEGORY_INTERRUPT ||
@@ -252,7 +253,7 @@ struct Constants {
                 if (v.actions&ZYDIS_OPERAND_ACTION_CONDWRITE) {
                     // A 32-bit CMOV clears the upper half on both paths.
                     // Project the old value before joining its range.
-                    if (ins.meta.category!=ZYDIS_CATEGORY_CMOV || ins.operand_count_visible!=2 ||
+                    if (straight_line || ins.meta.category!=ZYDIS_CATEGORY_CMOV || ins.operand_count_visible!=2 ||
                         op.ops[1].type!=ZYDIS_OPERAND_TYPE_REGISTER) return {};
                     const auto left=before(it,r);
                     const auto right=before(it,op.ops[1].reg.value);
@@ -329,12 +330,12 @@ struct Constants {
 } // namespace
 
 std::optional<std::uint64_t> register_literal(const Image &image,const FunctionCode &code,std::uint32_t ip,
-                                               const ZydisDecodedOperand &src) {
-    if (code.overlap || code.fragment || code.windowed || code.resume_rva || !code.partial.empty() ||
+                                               const ZydisDecodedOperand &src,bool straight_line) {
+    if (code.overlap || code.fragment || code.windowed || code.resume_rva || (!straight_line && !code.partial.empty()) ||
         src.type!=ZYDIS_OPERAND_TYPE_REGISTER || gpr_number(src.reg.value)<0) return {};
     const auto it=code.ops.find(ip);
     if (it==code.ops.end()) return {};
-    Constants constants{image,code.ops.begin()};
+    Constants constants{image,code.ops.begin(),straight_line};
     const auto value=constants.before(it,src.reg.value).slice(src.size,byte_shift(src.reg.value));
     if (value.full()) return value.value;
     return {};
