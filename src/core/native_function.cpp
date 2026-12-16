@@ -5995,6 +5995,12 @@ NativeAnswer explain_function(const Image &image, std::uint32_t start, std::opti
         if (const auto *info=code.automatic_types ? code.automatic_types.get() : types) info->bind(image,start,code);
         code.types_checked=true;
     }
+    // Dropping only the names would still number the registers as SysV
+    // arguments, despite direct evidence against that order.
+    if ((mode==NativeMode::Explain || mode==NativeMode::Decompile) && code.automatic_types &&
+        code.automatic_types->local_variables().input_conflict)
+        return assembly_page(fmt,image,code,scope+"; DWARF input locations conflict with SysV",
+                             limit,skip,recent!=nullptr,recent);
     if (code.automatic_types) {
         types=code.automatic_types.get();
         scope.append("; ").append(types->description());

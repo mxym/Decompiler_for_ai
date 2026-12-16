@@ -7,7 +7,91 @@ from test_native_elf import image as elf_image
 from test_native_query import program
 
 
+def check_unused_stack_read(exe, root):
+    # First m32 [entry RSP+40] is an observation, even though LEA kills EAX.
+    # The ADD reads the same slot again and only its value reaches RET.
+    initial = bytes.fromhex("8b 44 24 28")
+    body = bytes.fromhex("31 d1 45 31 c8 41 8d 04 08 03 44 24 28 c3")
+    path = root/"incoming_stack_read.dll"
+    decl = "1010 u32 blend5(u32 a, u32 b, u32 c, u32 d, u32 tail)\n"
+    marked = "v1 = mem32[entry_rsp + 40]"
+    result = "return u32((c ^ d) + (a ^ b) + tail)"
+
+    def pe(code, signature=decl, commands=("explain 1010",)):
+        data, ips = program([b"\xc3", code])
+        assert ips == [0x1000, 0x1010]
+        path.write_bytes(data)
+        return run(exe, path, commands, signature)
+
+    # Keep the original cast of a signed input when that read is returned.
+    signed = decl.replace("u32 tail", "i32 tail")
+    assert text(pe(initial+b"\xc3", signed)[0]) == "return u32(tail)"
+    twice = initial*2+b"\xc3"
+    direct = text(pe(twice, signed)[0]).splitlines()
+    assert direct[-1] == "return u32(tail)", direct
+    assert text(pe(body)[0]) == result
+    for label in ("a,", "tail)"):
+        signature = decl.replace(label, "entry_rsp"+label[-1])
+        named = text(pe(initial+body, signature)[0])
+        assert "entry_rsp" in named and "mem32[entry_rsp +" not in named, named
+    # A native subsystem or the image loader entry is not an ordinary function.
+    # Removing .pdata also leaves no independently known entry for the declaration.
+    for fmt, field, value in (("<H", 68, 1), ("<I", 16, 0x1010), ("<Q", 136, 0)):
+        data = program([b"\xc3", initial+body])[0]
+        struct.pack_into(fmt, data, 0x98+field, value)
+        path.write_bytes(data)
+        assert "mem32[entry_rsp +" not in text(run(exe, path, ["explain 1010"], decl)[0])
+
+    for code, signature in (
+            (initial+body, ""),
+            (initial+body, decl.replace("u32 tail", "u64 tail")),
+            (initial+body.replace(b"\x28", b"\x30"), decl.replace("tail)", "tail, u32 next)")),
+            (initial.replace(b"\x28", b"\x20")+body.replace(b"\x28", b"\x20"), decl),
+            (bytes.fromhex("48 83 ec 08")+initial.replace(b"\x28", b"\x30")+
+                body[:-1].replace(b"\x28", b"\x30")+bytes.fromhex("48 83 c4 08 c3"), decl),
+            (initial+bytes.fromhex("4c 8d 14 24")+body[:-5]+bytes.fromhex("41 03 42 28 c3"), decl),
+            (initial+bytes.fromhex("01 c1")+body, decl)):
+        assert "mem32[entry_rsp +" not in text(pe(code, signature)[0]), (code.hex(), signature)
+
+    # The same two MOVs fit before the next ELF symbol at +1030.
+    # SysV RSP+40 is the eleventh integer input, not Win64's fifth.
+    elf_path = root/"incoming_stack_read.so"
+    elf = elf_image()
+    elf[0x220:0x220+len(twice)] = twice
+    for offset in (0x440, 0x540):
+        struct.pack_into("<Q", elf, offset, len(twice))
+    elf_path.write_bytes(elf)
+    sig = "add_tax u32 existing(" + ", ".join(f"u32 x{i}" for i in range(10)) + ", i32 tail)\n"
+    other, asm = run(exe, elf_path, ["explain add_tax", "function-asm add_tax 8"], sig)
+    assert "mem32[entry_rsp +" not in text(other), other
+    assert [(r["rva"], r["text"]) for r in asm["lines"]] == [
+        (0x1020, "mov eax, [rsp+0x28]"), (0x1024, "mov eax, [rsp+0x28]"), (0x1028, "ret")], asm
+
+    ordinary, raw, full = pe(initial+body, commands=(
+        "explain 1010", "function-asm 1010 16", "decompile 1010"))
+    assert text(ordinary).splitlines()[-1] == result, ordinary
+    assert text(ordinary).splitlines() == [marked, result] and not ordinary["limited"], ordinary
+    assert text(full).splitlines() == [marked+";", result+";"] and not full["limited"], full
+    assert [row["rva"] for row in raw["lines"]] == [0x1010, 0x1014, 0x1016, 0x1019, 0x101d, 0x1021], raw
+    first, first_asm, second, second_asm = pe(initial+body, commands=(
+        "explain 1010 1", "asm @1 1", "explain 1010 1 1", "asm @1 1"))
+    assert first["limited"] and not second["limited"], (first, second)
+    for evidence, asm, row, statement, access in (
+            (first, first_asm, 0, marked, "mov eax, [rsp+0x28]"),
+            (second, second_asm, 4, result, "add eax, [rsp+0x28]")):
+        assert text(evidence) == statement, evidence
+        assert raw["lines"][row] == asm["lines"][0] == {"rva": evidence["lines"][0]["rva"], "text": access}
+
+    assert direct == [marked, "return u32(tail)"], direct
+    sixth = (initial+body).replace(b"\x28", b"\x30")
+    six = decl.replace("tail)", "tail, u32 extra)")
+    assert text(pe(sixth, six)[0]).splitlines() == [marked.replace("40", "48"), result.replace("tail", "extra")]
+    assert text(pe(initial+body, decl.replace("tail", "v1"))[0]).splitlines() == [
+        marked.replace("v1", "v2"), result.replace("tail", "v1")]
+
+
 def check(exe, root):
+    check_unused_stack_read(exe, root)
     check_spilled_read(exe, root)
     path = root/"leaf.dll"
     decl = "1010 u32 price(u32 nItems, u32 unitCost, u32 tax)\n"

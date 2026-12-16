@@ -830,6 +830,7 @@ struct Builder {
     std::size_t member_start=0;
     bool register_inputs=false,win64_inputs=false,packed_float=false;
     bool checked_win64=false,sysv_stack=false;
+    bool input_conflict=false;
     std::size_t lifetime=std::string_view::npos;
     bool generic_lifetime=false;
     U32 template_parameter=0;
@@ -1695,6 +1696,15 @@ struct Builder {
                         arg.name="arg"+std::to_string(index+1);
                         unnamed|=1u<<result.parameters.size();
                     }
+                } else if (register_inputs && !method && !result.hidden_result && !xmm &&
+                           &owner==&function && !function.scoped && !child.declaration &&
+                           !child.scoped && child.storage_form==Exprloc) {
+                    // A named integer can occupy a different GPR even when
+                    // DW_AT_calling_convention is absent. Only a single
+                    // DW_OP_regN covers entry; fragments are not evidence.
+                    const auto slots=argument_registers(sysv);
+                    if (index<slots.size() && child.storage!=0x50+slots[index] &&
+                        !Locations{unit,fn}.ranges(child).empty()) input_conflict=true;
                 }
                 for (const auto &previous:result.parameters) require(arg.name!=previous.name);
                 result.parameters.push_back(std::move(arg));
@@ -2369,6 +2379,10 @@ std::optional<DebugTypes::Function> DebugTypes::lookup(const Image &image,std::u
                 catch (const Unavailable &) {} // optional variable locations
                 try { builder.stack_slots(image,*function,result,*locals,state->sections.frames); }
                 catch (const Unavailable &) { locals->slots.clear(); }
+                // Keep the conflict even if no named local survived.
+                if (builder.input_conflict)
+                    locals->input_conflict=std::none_of(result.parameters.begin(),result.parameters.end(),
+                        [](const auto &p){return p.type.ends_with('*') || p.type.ends_with('&');});
             }
             // Store both the CU start and the relative DIE. A nested lookup
             // may have switched or evicted the owning unit before fields().
