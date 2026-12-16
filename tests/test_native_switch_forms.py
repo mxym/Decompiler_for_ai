@@ -1195,6 +1195,80 @@ def run(exe, root):
     struct.pack_into("<II", loop, 0x98 + 136, 0x20e0, 24)
     struct.pack_into("<4I", loop, 0x4e8, 0x20c0, 0x1090, 0x10a0, 0)
     check(loop, 0x1021)
+    # The selector uses the incoming RDX on the first iteration. When
+    # the back edge changes RDX, never call it invariant. An unproved
+    # switch can still show that load but cannot reach the case field.
+    def check_loop_fields(data, expected, partial=False):
+        path.write_bytes(data)
+        commands = b"fields entry 128\nexplain entry 128\nfields entry 128\nfields entry 1\n"
+        if len(expected) > 1:
+            commands += b"next\n"
+        out = subprocess.check_output([exe, path, "--session", "--gpu=off"], input=commands, timeout=20)
+        first, view, again, *pages = map(json.loads, out.splitlines())
+        assert first == again and ("partial:" in first["scope"]) == partial, first
+        assert ("partial:" in view["scope"]) == partial and "first pass" not in str(view), view
+        assert [row for page in pages for row in page["lines"]] == first["lines"], pages
+        assert [(r["rva"], r["text"]) for r in first["lines"]] == expected, first
+
+    selector = "arg2+0x0 read8 zero-extended to 32"
+    initial = " (first pass)"
+    for update in ("90 90 90", "48 ff c2", "48 89 ca"):
+        data = loop.copy()
+        data[0x248:0x24b] = bytes.fromhex(update)
+        data[0x250:0x254] = bytes.fromhex("8b 42 10 c3")
+        suffix = "" if update.startswith("90") else initial
+        check_loop_fields(data, [(0x1010, selector + suffix), (0x1050, "arg2+0x10 read32" + suffix)])
+        data[0x269] = 0x28  # restoration no longer matches the allocation
+        check_loop_fields(data, [(0x1010, selector + initial)], partial=True)
+
+    # Move the table LEA inside the loop and keep the pointer in RBX.
+    # Only the exact import or its actual thunk supplies a convention.
+    for call, imported in (("ff 15 02 10 00 00", True), ("e8 53 00 00 00", True),
+                           ("ff 15 0a 10 00 00", False), ("ff d0", False)):
+        data = loop.copy()
+        data[0x205:0x210] = bytes.fromhex("48 89 d3 90 4c 8d 05 f0 0f 00 00")
+        data[0x212] = 3  # movzx eax, byte [rbx]
+        arm = bytes.fromhex(call + " 8b 43 0c 48 ff c3")
+        arm += bytes([0xeb, (0x09 - 0x48 - len(arm) - 2) & 255])
+        data[0x248:0x248+len(arm)] = arm
+        struct.pack_into("<ii", data, 0x400, 0x1048 - 0x2000, 0x1060 - 0x2000)
+        struct.pack_into("<II", data, 0x98 + 120, 0x2010, 60)
+        struct.pack_into("<IIIII", data, 0x410, 0x2070, 0, 0, 0x2080, 0x2050)
+        for offset in (0x450, 0x470):
+            struct.pack_into("<Q", data, offset, 0x2090)
+        data[0x480:0x488] = b"Demo.dll"
+        data[0x492:0x499] = b"GetTime"
+        data[0x2a0:0x2a6] = bytes.fromhex("ff 25 aa 0f 00 00")
+        expected = [(0x1010, selector + initial)]
+        if imported:
+            expected.append((0x1048 + len(bytes.fromhex(call)), "arg2+0xc read32" + initial))
+        check_loop_fields(data, expected)
+
+    # Three wrappers share one callee. Their arguments are distinct,
+    # including a zero input that must not inherit a cached access.
+    wrapped = loop.copy()
+    wrapped[0x250:0x254] = bytes.fromhex("8b 42 10 c3")
+    wrapped[0x480:0x498] = wrapped[0x4e0:0x4f8]
+    struct.pack_into("<II", wrapped, 0x98+136, 0x2080, 5*12)
+    wrapped[0x4c8:0x4d0] = bytes.fromhex("01 04 01 00 04 42 00 00")
+    for i, setup in enumerate(("48 8d 51 20", "48 89 d2 90", "31 d2 90 90")):
+        offset = 0xb0 + 0x18*i
+        caller = bytes.fromhex("48 83 ec 28 " + setup + " e8") + struct.pack("<i", -offset-13)
+        caller += bytes.fromhex("48 83 c4 28 c3")
+        wrapped[0x200+offset:0x200+offset+len(caller)] = caller
+        struct.pack_into("<III", wrapped, 0x498+12*i, 0x1000+offset, 0x1000+offset+len(caller), 0x20c8)
+    path.write_bytes(wrapped)
+    commands = b"fields 10b0\nfields 10c8\nfields 10e0\nfields 10b0\nfields entry\n"
+    out = subprocess.check_output([exe, path, "--session", "--gpu=off"], input=commands, timeout=20)
+    one, two, zero, again, callee = map(json.loads, out.splitlines())
+    assert one == again and not zero["lines"], (one, again, zero)
+    for rows, arg, offset, call in ((one, 1, 32, 0x10b8), (two, 2, 0, 0x10d0)):
+        assert f"possible callee accesses via +0x1000 at +0x{call:x}" in rows["scope"], rows
+        assert [(r["rva"], r["text"]) for r in rows["lines"]] == [
+            (0x1010, f"arg{arg}+0x{offset:x} read8" + initial),
+            (0x1050, f"arg{arg}+0x{offset+16:x} read32" + initial)], rows
+    assert callee["lines"][0]["text"] == selector + initial, callee
+
     # R8 is volatile. A direct leaf may preserve the hoisted table base,
     # while even a byte write to R8B must invalidate that proof.
     for leaf, partial in (("8d 41 0c c3", False), ("41 b0 01 c3", True)):

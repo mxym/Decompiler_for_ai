@@ -2,7 +2,8 @@
 
 Build ledger.c and adjust.c as separate translation units, without LTO, and
 link them into a DLL. No sample is executed. See docs/devlog for build flags.
-Count Win64 home-alias assumptions separately from unqualified matches.
+Count saved-home and first-iteration assumptions separately from unqualified
+matches. Pass --dispatch to both commands to use linked-list switches.
 """
 import argparse
 from collections import Counter
@@ -16,6 +17,11 @@ HEADER = """typedef unsigned int U;
 typedef unsigned long long Q;
 typedef struct { volatile U item[12]; volatile Q total[4]; } Bill;
 #define FN __declspec(dllexport) __declspec(noinline) U
+"""
+NODE = """typedef struct Node {
+    volatile U tag, value[16];
+    struct Node * volatile next;
+} Node;
 """
 PROTOTYPES = """U adjust(U n);
 void replace(Bill **p, Bill *other);
@@ -67,11 +73,29 @@ def cases():
                            other, read)
 
 
+def dispatch_cases():
+    """Read one payload per node and then replace the only object pointer."""
+    for j in range(4):
+        for size in (8, 12, 16):
+            args = [f"U u{i}" for i in range(4)]
+            args[j] = "Node *p"
+            name = f"walk_a{j+1}_{size}"
+            want = {(j+1, 0, 32, "read"), (j+1, 72, 64, "read")}
+            lines = [f"FN {name}({', '.join(args)}) {{", "    U sum = 0;",
+                     "    while (p) {", "        switch (p->tag) {"]
+            for i in range(size):
+                operation = ("+", "^", "-")[i % 3]
+                lines.append(f"        case {i}: sum {operation}= p->value[{i}]; break;")
+                want.add((j+1, 4 + 4*i, 32, "read"))
+            lines += ["        }", "        p = p->next;", "    }", "    return sum;", "}"]
+            yield name, "\n".join(lines), want
+
+
 FIXED = re.compile(r"arg([1-4])\+0x([0-9a-f]+) (read/write|read|write)(\d+)\b")
 
 
-def measure(exe, image, details):
-    samples = list(cases())
+def measure(exe, image, details, dispatch=False):
+    samples = list(dispatch_cases() if dispatch else cases())
     commands = "".join(f"fields {name} 4096\n" for name, _, _ in samples)
     raw = subprocess.check_output([exe, image, "--session", "--gpu=off"],
                                   input=commands.encode("ascii"), timeout=90)
@@ -91,7 +115,8 @@ def measure(exe, image, details):
                 other.append(line["text"])
                 continue
             arg, offset, action, width = match.groups()
-            dest = conditional if "(if saved args intact)" in line["text"] else found
+            qualified = "(if saved args intact)" in line["text"] or "(first pass)" in line["text"]
+            dest = conditional if qualified else found
             for part in action.split("/"):
                 dest.add((int(arg), int(offset, 16), int(width), part))
         conditional -= found
@@ -116,18 +141,22 @@ def main():
     check.add_argument("exe", type=Path)
     check.add_argument("images", type=Path, nargs="+")
     check.add_argument("--details", action="store_true")
+    for cmd in (gen, check):
+        cmd.add_argument("--dispatch", action="store_true", help="use linked-list switch cases")
     args = parser.parse_args()
     if args.action == "generate":
         args.directory.mkdir(parents=True, exist_ok=True)
         if any(args.directory.iterdir()):
             parser.error("generate needs a new or empty output directory")
-        functions = "\n".join(s for _, s, _ in cases()) + "\n"
-        (args.directory / "ledger.c").write_text(HEADER + PROTOTYPES + functions, encoding="ascii")
+        source = dispatch_cases() if args.dispatch else cases()
+        functions = "\n".join(s for _, s, _ in source) + "\n"
+        declarations = NODE if args.dispatch else PROTOTYPES
+        (args.directory / "ledger.c").write_text(HEADER + declarations + functions, encoding="ascii")
         (args.directory / "adjust.c").write_text(HEADER + HELPERS, encoding="ascii")
         return
     total = Counter()
     for image in args.images:
-        total.update(measure(args.exe.resolve(), image, args.details))
+        total.update(measure(args.exe.resolve(), image, args.details, args.dispatch))
     print("total", dict(total))
     if total["unexpected"]:
         raise SystemExit(1)

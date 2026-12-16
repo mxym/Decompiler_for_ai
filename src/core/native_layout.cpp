@@ -759,7 +759,7 @@ class LoopInputs {
         unsigned count=0;
         Ids effect{},input{};
         std::vector<unsigned> out,in;
-        bool reached=false,queued=false,branch_target=false,finished=false;
+        bool reached=false,queued=false,branch_target=false,finished=false,cut=false;
         unsigned offset=0;
     };
     std::vector<Block> blocks;
@@ -830,7 +830,7 @@ class LoopInputs {
     // Compute strongly connected components in reverse postorder on
     // the transposed graph. A call that can carry a pointer into the next
     // iteration needs the same preservation check as stable_inputs().
-    bool check_loop_calls(const Image &image) {
+    bool check_loop_calls(const Image &image,bool dispatch) {
         std::vector<bool> marked(blocks.size());
         std::vector<unsigned> group;
         std::map<U32,unsigned> preserved;
@@ -859,11 +859,17 @@ class LoopInputs {
                 const auto &op=*at;
                 if (op.ins.meta.category!=ZYDIS_CATEGORY_CALL) continue;
                 unsigned keep=0;
-                if (op.direct && !op.destination && op.ins.mnemonic==ZYDIS_MNEMONIC_CALL &&
+                if (!op.destination && op.ins.mnemonic==ZYDIS_MNEMONIC_CALL &&
                     op.ins.meta.branch_type==ZYDIS_BRANCH_TYPE_NEAR && op.ins.operand_width==64) {
-                    auto [it,fresh]=preserved.try_emplace(*op.direct);
-                    if (fresh) it->second=preserved_call_registers(image,ip,op,mask,probes);
-                    keep=it->second;
+                    // Only a verified import slot or its exact thunk
+                    // supplies a Win64 boundary without a function body.
+                    const bool win=dispatch && windows_user_subsystem(image.pe.subsystem);
+                    if (op.direct) {
+                        auto [it,fresh]=preserved.try_emplace(*op.direct);
+                        if (fresh) it->second=win && ordinary_import_thunk(image,*op.direct) ?
+                            mask : preserved_call_registers(image,ip,op,mask,probes);
+                        keep=it->second;
+                    } else if (win && ordinary_import_transfer(image,ip,op.ins,op.ops[0])) keep=mask;
                 }
                 for (unsigned r=0;r<16;++r)
                     if ((mask&~keep)&(1u<<r)) b.effect[r]=0;
@@ -878,8 +884,11 @@ public:
 
     void prepare(const Image &image,FunctionCode &code,U32 entry,std::span<const U32> labels,
                  const State &inputs,std::vector<Iter> &order,bool initial=false,FieldListing *full=nullptr) {
+        // A Win64 dispatch can expose a loop back to its own selector.
+        // For first-pass evidence, stop at every provisional transfer.
+        const bool dispatch=initial && !full && !image.sysv_abi() && !code.switches.empty();
         if (!full && (!code.back_edge || code.ops.size()>12288 || code.overlap || code.fragment ||
-            (!code.partial.empty() && !code.switch_edges_closed) || !order.empty())) return;
+            (!dispatch && !code.partial.empty() && !code.switch_edges_closed) || !order.empty())) return;
         listing=full;
         const auto count=listing ? listing->cached.size() : code.ops.size();
         if (!listing) order.reserve(count);
@@ -924,7 +933,10 @@ public:
             auto &b=blocks.back();
             ++b.count;
             head=!falls(image,op) || kind==ZYDIS_CATEGORY_COND_BR;
-            if (unknown_effect(ins)) return;
+            if (unknown_effect(ins)) {
+                if (dispatch && ins.mnemonic==ZYDIS_MNEMONIC_INT3 && ins.length==1 && !falls(image,op)) continue;
+                return;
+            }
             if (kind==ZYDIS_CATEGORY_CALL) {
                 if (op.destination && op.direct!=entry) return;
                 head=true;
@@ -972,7 +984,12 @@ public:
                 const auto &[ip,op]=*std::next(b.begin,b.count-1);
                 const auto kind=op.ins.meta.category;
                 if (op.direct && op.destination && kind!=ZYDIS_CATEGORY_CALL) add(*op.direct);
-                else if (!op.direct && kind==ZYDIS_CATEGORY_UNCOND_BR && !indirect_edges(code,ip,add)) return;
+                else if (!op.direct && kind==ZYDIS_CATEGORY_UNCOND_BR && !indirect_edges(code,ip,add)) {
+                    // Candidate successors may veto a dominator. They may
+                    // never supply an argument or make an access reachable.
+                    if (!dispatch || !indirect_edges(code,ip,add,true)) return;
+                    b.cut=true;
+                }
                 if (falls(image,op)) add(ip+op.ins.length);
             }
             if (!valid) return;
@@ -1000,7 +1017,7 @@ public:
         }
         if (schedule.size()!=blocks.size()) return;
         std::reverse(schedule.begin(),schedule.end());
-        if (!check_loop_calls(image)) return;
+        if (!check_loop_calls(image,dispatch)) return;
         solve(inputs,order,fresh,initial);
     }
 
@@ -1016,6 +1033,7 @@ private:
             const auto id=work[pos];
             auto &b=blocks[id];
             b.queued=false;
+            if (initial && (!b.reached || b.cut)) continue;
             if (!b.reached || b.out.size()>fuel) return;
             fuel-=static_cast<unsigned>(b.out.size());
             auto out=b.effect;
@@ -1038,6 +1056,7 @@ private:
                 }
             }
         }
+        if (initial) std::erase_if(schedule,[&](unsigned id){return !blocks[id].reached;});
         values.resize(fresh);
         std::copy(inputs.begin(),inputs.end(),values.begin()+1);
         for (auto id:schedule) {
@@ -2156,7 +2175,8 @@ struct Project::ConditionalFields {
     LoopInputs graph;
     std::vector<NativeLine> rows;
     FieldListing *listing=nullptr;
-    bool homes=false,replay=false,unresolved=false;
+    enum class Probe { None, Initial, Home } probe=Probe::None;
+    bool homes=false,dispatch=false,unresolved=false,retry_homes=false;
     unsigned select_budget=512,child_budget=256,address_budget=256;
 
     // Check only the location of an eight-byte read. The virtual range
@@ -2364,7 +2384,7 @@ struct Project::ConditionalFields {
         const unsigned observed=unsigned(f.read!=0)+2u*unsigned(f.write!=0);
         const auto added=observed&~seen;
         seen|=observed;
-        if (!replay || !added) return;
+        if (probe==Probe::None || !added) return;
         if (!(added&1)) {
             // A stable read can already have supplied the type and uses.
             // Do not attach its mask or extension to a conditional store.
@@ -2375,21 +2395,26 @@ struct Project::ConditionalFields {
         }
         if (!(added&2)) { f.write=0; f.first_write=Missing; }
         f.ip=std::min(f.first_read,f.first_write);
-        rows.push_back({f.ip,note(f,path)+(homes ? " (if saved args intact)" : " (first pass)")});
+        rows.push_back({f.ip,note(f,path)+(probe==Probe::Initial ? " (first pass)" : " (if saved args intact)")});
     }
 
-    // Definite observations retain their order and count. Only a home
-    // or loop probe may replay the function, never a branch choice.
+    // Definite observations retain their order and count. Each probe
+    // starts from the original inputs and shares only the access keys.
     std::size_t append(const Project &project,const Image &image,U32 entry,FunctionCode &code,const FieldCall *via) {
         auto &all=*code.observations;
         const auto ordinary=all.size();
         const bool selected=!rows.empty();
+        // Never combine a first iteration with an intact-home assumption.
         if (unresolved) {
-            replay=true;
+            probe=Probe::Initial;
+            project.bind_fields(image,entry,code,via,this);
+        }
+        if (retry_homes) {
+            probe=Probe::Home;
             project.bind_fields(image,entry,code,via,this);
         }
         if (rows.empty()) return ordinary;
-        if ((homes || selected) && !via && !ordinary) code.field_scope="conditional field accesses";
+        if ((homes || dispatch || selected) && !via && !ordinary) code.field_scope="conditional field accesses";
         all.insert(all.end(),std::make_move_iterator(rows.begin()),std::make_move_iterator(rows.end()));
         return ordinary;
     }
@@ -2418,12 +2443,15 @@ std::size_t Project::bind(const Image &image,U32 entry,FunctionCode &code,const 
     // An untyped project is only bound on an explicit fields query.
     // Keep ordinary bodies and typed rendering on the normal single pass.
     ConditionalFields extra;
-    extra.homes=!image.sysv_abi();
+    extra.homes=!image.sysv_abi() && code.partial.empty();
+    // One-hop forwarding starts from the caller's proven inputs. The
+    // first pass may describe their uses, never create another transfer.
+    extra.dispatch=!image.sysv_abi() && (!via || !via->depth) && code.back_edge && !code.switches.empty();
     const bool roots=!via || !via->depth ||
         std::ranges::any_of(via->inputs,[](const FieldCall::Input &v) {return v.argument!=0;});
     const bool check=roots && code.bound && !code.inferred && !code.resume_rva &&
         !code.overlap && !code.windowed && !code.fragment &&
-        (extra.homes ? code.ops.size()<=8192 && code.partial.empty() :
+        (!image.sysv_abi() ? code.ops.size()<=8192 && (extra.homes || extra.dispatch) :
                        image.is_elf() && code.ops.size()<=12288 &&
                        (code.partial.empty() || code.switch_edges_closed)) &&
         !image.project && !code.automatic_types && source.empty() && !find(entry) && !image.go_code(entry);
@@ -2433,10 +2461,11 @@ std::size_t Project::bind(const Image &image,U32 entry,FunctionCode &code,const 
 
 void Project::bind_fields(const Image &image,U32 entry,FunctionCode &code,const FieldCall *via,
                           ConditionalFields *extra) const {
-    const bool replay=extra && extra->replay;
+    const bool replay=extra && extra->probe!=ConditionalFields::Probe::None;
     auto *listing=extra ? extra->listing : nullptr;
-    auto *loop=extra && !extra->homes && (listing ? listing->may_loop : code.back_edge) ? extra : nullptr;
-    const bool initial=loop && replay;
+    const bool initial=extra && extra->probe==ConditionalFields::Probe::Initial;
+    const bool cyclic=listing ? listing->may_loop : code.back_edge && (image.sysv_abi() || (extra && extra->dispatch));
+    auto *loop=cyclic && (!replay || initial) ? extra : nullptr;
     auto &output=replay ? extra->rows : code.observations.emplace();
     if (code.fragment || code.overlap || code.ops.empty()) return;
     const bool go=image.go_code(entry);
@@ -2548,7 +2577,7 @@ void Project::bind_fields(const Image &image,U32 entry,FunctionCode &code,const 
             root.layout=child_types.get();
     }
 
-    WinInputSlots input_slots(state,replay && extra->homes);
+    WinInputSlots input_slots(state,extra && extra->probe==ConditionalFields::Probe::Home);
     if (fn && !go && !sysv && !via) {
         for (unsigned i=4;i<fn->parameters.size() && i<64;++i) {
             const auto *arg=fn->input(i);
@@ -2680,7 +2709,7 @@ void Project::bind_fields(const Image &image,U32 entry,FunctionCode &code,const 
         next.reset();
     }
     auto cursor=code.ops.begin();
-    const auto count=listing ? listing->order.size() : code.ops.size();
+    const auto count=listing ? listing->order.size() : order.empty() ? code.ops.size() : order.size();
     for (std::size_t n=0;n<count;++n) {
         const auto current=listing ? listing->cached[listing->order[n]] : order.empty() ? cursor++ : order[n];
         const auto ip=listing ? listing->source.ops[listing->order[n]].ip : current->first;
@@ -3318,7 +3347,7 @@ void Project::bind_fields(const Image &image,U32 entry,FunctionCode &code,const 
         if (field.project_store && !field.overlap && !field.pointer)
             name_base(site.op,site.operand,paths[field.path],!field.delta);
     }
-    if (extra && extra->homes && !replay) extra->unresolved=input_slots.may_use_home();
+    if (extra && extra->homes && !replay) extra->retry_homes=input_slots.may_use_home();
     // Reinsert stand-alone address observations in instruction order.
     const bool indexed_rows=!replay && !output.empty();
     for (unsigned id=0;id<fields.size();++id) {
@@ -3332,7 +3361,7 @@ void Project::bind_fields(const Image &image,U32 entry,FunctionCode &code,const 
             ++field.read;
             field.uses.observe(cas->ip,code.ops.at(cas->ip),0);
         }
-        if (loop || (extra && extra->homes && extra->unresolved)) extra->collect(field,paths[field.path]);
+        if (loop || (extra && extra->retry_homes)) extra->collect(field,paths[field.path]);
         if (replay) continue;
         auto text=note(field,paths[field.path]);
         if (const auto it=bounds.find(field.path);it!=bounds.end()) append_offsets(text,it->second);
