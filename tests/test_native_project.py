@@ -120,7 +120,76 @@ Invoice+24 u32 state
         assert "conflict" in query("--asm=entry", error=True)
 
 
+def check_declared_arrays(exe, root):
+    # Equivalent aggregate: struct Order { uint64_t key;
+    #     struct { uint16_t id, data[4]; } line; };
+    # This input has no debug records. The Project supplies its one field layout.
+    image = root / "declared-array.exe"
+    project = root / "declared-array.dfa"
+    env = dict(os.environ, DFA_CACHE=str(root / "array-cache"))
+    bodies = ("0f b7 41 0e c3", "0f b7 41 12 c3", "0f b7 41 0f c3",
+              "8b 41 0e c3", "0f b6 41 0e c3", "0f b7 44 51 0a c3")
+    raw, entries = program([bytes.fromhex(body) for body in bodies])
+    image.write_bytes(raw)
+    signatures = "".join(f"{entry:x} u32 read_{i}(Order* order, u64 index)\n"
+                         for i, entry in enumerate(entries))
+    array = "Order+0xa u16 line.data[4]\n"
+
+    def query(mode, entry=entries[0], *, declared=True, error=False):
+        cmd = [exe, image, f"--{mode}={entry:x}", "--json", "--json-errors", "--gpu=off"]
+        if declared:
+            cmd.append("--project=" + str(project))
+        p = subprocess.run(cmd, env=env, capture_output=True, timeout=30)
+        if error:
+            assert p.returncode == 3 and not p.stdout, p
+            return json.loads(p.stderr)["error"]["message"]
+        assert p.returncode == 0, p
+        return json.loads(p.stdout)
+
+    project.write_text(signatures + array, encoding="utf-8")
+    bare = query("explain", declared=False)
+    assert "line.data" not in str(bare["lines"]), bare
+    shown = query("explain")
+    assert "project " in shown["scope"] and "order->line.data[2]" in str(shown["lines"]), shown
+    assert shown["lines"][0]["rva"] == entries[0], shown
+    assert query("fields")["lines"] == [{"rva": entries[0], "text": "order->line.data[2] +0xe read16"}]
+    for entry in entries:
+        raw_reply = query("function-asm", entry, declared=False)
+        assert raw_reply["lines"][0]["rva"] == entry, raw_reply
+        assert query("function-asm", entry)["lines"] == raw_reply["lines"]
+    for entry in entries[1:]:  # One-past-end, misalignment, other widths, runtime subscript.
+        for mode in ("explain", "fields"):
+            answer = query(mode, entry)
+            assert "line.data" not in str(answer["lines"]), answer
+
+    # Adjacent storage is valid; overlap is checked in both declaration orders.
+    project.write_text(signatures + array + "Order+18 u16 neighbor\n", encoding="utf-8")
+    assert query("fields")["lines"] == [{"rva": entries[0], "text": "order->line.data[2] +0xe read16"}]
+    overlap = "Order+14 u16 overlap\n"
+    prefix = "Order+0 u16 line\n"
+    for layout, reason in (
+        ("Order+10 u16 line.data[0]\n", "invalid fixed scalar array"),
+        ("Order+10 u16 line.data[]\n", "invalid fixed scalar array"),
+        ("Order+10 u16 line.data[4\n", "expected TYPE NAME[COUNT]"),
+        ("Order+10 u16 line..data[4]\n", "invalid fixed scalar array"),
+        ("Order+10 u16 line.data[4][2]\n", "invalid fixed scalar array"),
+        ("Order+10 u16* line.data[4]\n", "invalid fixed scalar array"),
+        ("Order+10 u16 line.data[4294967296]\n", "invalid fixed scalar array"),
+        ("Order+10 u16 line.data[4294967295]\n", "invalid field offset"),
+        ("Order+4294967290 u16 line.data[4]\n", "invalid field offset"),
+        (array + overlap, "overlapping fields"),
+        (overlap + array, "overlapping fields"),
+        (array + prefix, "conflicting field name"),
+        (prefix + array, "conflicting field name"),
+    ):
+        project.write_text(signatures + layout, encoding="utf-8")
+        error = query("explain", error=True)
+        assert "project line " in error and reason in error, (layout, error)
+
+
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as tmp:
-        check(Path(sys.argv[1]).resolve(), Path(tmp))
+        exe = Path(sys.argv[1]).resolve()
+        check(exe, Path(tmp))
+        check_declared_arrays(exe, Path(tmp))
     print("[PASS] native project declarations, data flow, exact widths and pagination")

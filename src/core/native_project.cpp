@@ -255,8 +255,10 @@ std::unique_ptr<Project> Project::automatic(const Image &image,U32 entry,DebugTy
         if (!member_path(v.name) || !bits) return {};
         // Keep an entire fixed array in one interval. Never allocate one
         // layout node per element, even for multi-megabyte inline tables.
-        Variable member{std::move(v.type),std::move(v.name),bits,field.array_count,field.union_id,field.address_length};
+        Variable member{std::move(v.type),std::move(v.name),bits,field.array_count,field.union_id,
+                        field.address_length,field.array_columns};
         if (field.array_count && (!field.record_bytes || member.storage() || !member.record().empty())) return {};
+        if (field.array_columns && (!field.array_count || field.array_count%field.array_columns)) return {};
         const auto end=field.offset+member.bytes();
         if (end>UINT32_MAX) return {};
         if (field.record_bytes) {
@@ -307,16 +309,35 @@ void Project::parse(const Image &image,View line) {
     };
     const auto plus=key.find('+');
     if (plus!=key.npos && plus && !key.starts_with("image+") && identifier(key.substr(0,plus))) {
-        auto field=variable(line);
+        auto field=[&] {
+            const auto bracket=line.find('[');
+            if (bracket==line.npos) return variable(line);
+            const auto declaration=trim(line.substr(0,bracket));
+            const auto split=declaration.find_last_of(" \t");
+            if (split==declaration.npos || !line.ends_with(']'))
+                throw std::invalid_argument("expected TYPE NAME[COUNT]");
+            const auto type=trim(declaration.substr(0,split)),name=trim(declaration.substr(split+1));
+            const auto size=line.substr(bracket+1,line.size()-bracket-2);
+            const auto count=std::all_of(size.begin(),size.end(),digit) ? number(size) : std::nullopt;
+            const auto bits=width(type);
+            if (!bits || type.ends_with('*') || !member_path(name) || !count || !*count)
+                throw std::invalid_argument("invalid fixed scalar array declaration");
+            return Variable{std::string(type),std::string(name),bits,*count};
+        }();
         const auto offset=number(key.substr(plus+1));
-        if (!offset || *offset>UINT32_MAX-field.bits/8) throw std::invalid_argument("invalid field offset");
+        if (!offset || field.bytes()>UINT32_MAX-*offset) throw std::invalid_argument("invalid field offset");
+        const auto end=std::uint64_t(*offset)+field.bytes();
         auto &members=records[std::string(key.substr(0,plus))];
         auto next=members.lower_bound(*offset);
-        if ((next!=members.end() && next->first<*offset+field.bits/8) ||
-            (next!=members.begin() && std::prev(next)->first+std::prev(next)->second.bits/8>*offset))
+        if ((next!=members.end() && next->first<end) ||
+            (next!=members.begin() && std::prev(next)->first+std::prev(next)->second.bytes()>*offset))
             throw std::invalid_argument("overlapping fields");
-        if (std::any_of(members.begin(),members.end(),[&](const auto &v){return v.second.name==field.name;}))
-            throw std::invalid_argument("duplicate field name");
+        auto prefix=[](View a,View b) {return a.size()<b.size() && b.starts_with(a) && b[a.size()]=='.';};
+        for (const auto &v:members) {
+            if (v.second.name==field.name) throw std::invalid_argument("duplicate field name");
+            if (prefix(v.second.name,field.name) || prefix(field.name,v.second.name))
+                throw std::invalid_argument("conflicting field name");
+        }
         members.emplace_hint(next,*offset,std::move(field));
         return;
     }

@@ -912,7 +912,86 @@ def mixed_record(issue=None, win=False, sysv_body=None):
     return named_function(data, b"total\0", len(body)) if leaf else data
 
 
-def array_record(*, legacy=False, count=4, offset=4, width=2, issue=None, fp=0):
+def matrix_budget_record(mode):
+    # Reuse a Channel DIE so one small record covers 16 x 16 scalar leaves.
+    # The same Order* prototype is used by all three functions in this CU.
+    alias, floating, mixed = mode == "alias", mode == "floating", mode == "mixed"
+    abbrev = bytes([
+        1, 0x11, 1, 0x13, 11, 0, 0,
+        2, 0x24, 0, 0x0b, 11, 0x3e, 11, 0, 0,
+        3, 1, 1, 0x49, 19, 0, 0,
+        4, 0x21, 0, 0x37, 11, 0, 0,
+        5, 0x13, 1, 3, 8, 0x0b, 6, 0, 0,
+        6, 0x0d, 0, 3, 8, 0x49, 19, 0x38, 6, 0, 0,
+        7, 0x0f, 0, 0x49, 19, 0, 0,
+        8, 0x2e, 1, 3, 8, 0x49, 19, 0x11, 1, 0x12, 6, 0, 0,
+        9, 5, 0, 3, 8, 0x49, 19, 2, 24, 0, 0,
+        10, 0x34, 0, 3, 8, 0x49, 19, 2, 24, 0, 0, 0])
+    info = bytearray(struct.pack("<IHBBIBB", 0, 5, 1, 8, 0, 1, 0x1d))
+
+    def member(name, tid, offset):
+        return b"\x06" + name.encode() + b"\0" + u32(tid) + u32(offset)
+
+    def record(name, size, fields):
+        start = len(info)
+        info.extend(b"\x05" + name.encode() + b"\0" + u32(size) + b"".join(fields) + b"\0")
+        return start
+
+    scalar = len(info)
+    info += b"\x02\x02\x07"
+    word = len(info)
+    info += b"\x02\x04\x07"
+    matrix = len(info)
+    info += b"\x03" + u32(scalar) + b"\x04\x02\x04\x03\0"
+    channel = record("Channel", 32, [member(f"value{i}", scalar, 2*i) for i in range(16)])
+    fields = [member("data", matrix, 0)]
+    base = 12
+    if mixed:
+        fields.append(member("second", matrix, base))
+        base += 12
+    if floating or mixed:
+        fp = len(info)
+        info += b"\x02\x04\x04"
+        bank = record("Bank", 64, [member(f"value{i}", fp, 4*i) for i in range(16)])
+        banks = 7 if mixed else 8
+        fields += [member(f"bank{i}", bank, base+64*i) for i in range(banks)]
+        base += 64*banks
+        if mixed:
+            fields += [member(f"sample{i}", fp, base+4*i) for i in range(15)]
+            base += 60
+    fields += [member(f"c{i}", channel, base+32*i) for i in range(15 if alias else 16)]
+    if alias:
+        # 255 scalar fields; a function-local cast can use the last slot.
+        fields += [member(f"tail{i}", scalar, base+480+2*i) for i in range(15)]
+        detail = record("Detail", 524, [member("checksum", scalar, 522)])
+        detail_ptr = len(info)
+        info += b"\x07" + u32(detail)
+    else:
+        fields.append(member("extra", scalar, base+512))
+    order = record("Order", base+512 if alias else base+516, fields)
+    pointer = len(info)
+    info += b"\x07" + u32(order)
+    for ip, name in ((0x1020, b"add_tax"), (0x1030, b"refund"), (0x1040, b"discount")):
+        result = word if ip == 0x1040 and floating else scalar
+        info += b"\x08" + name + b"\0" + u32(result) + struct.pack("<QI", 0x400000+ip, 9)
+        info += b"\x09order\0" + u32(pointer) + b"\x01\x55"  # DW_OP_reg5
+        if alias and ip == 0x1020:
+            info += b"\x0adetail\0" + u32(detail_ptr) + b"\x01\x55"
+        info += b"\0"
+    info += b"\0"
+    info[:4] = u32(len(info)-4)
+    image = with_elf({".debug_info": info, ".debug_abbrev": abbrev})
+    for size_field in (0x458, 0x488):
+        struct.pack_into("<Q", image, size_field, 9)
+    control = {"ordinary": 524, "alias": 522, "floating": 520, "mixed": 20}[mode]
+    for start, offset in ((0x220, base+510), (0x230, 8), (0x240, control)):
+        load = b"\x8b\x87" if start == 0x240 and floating else b"\x0f\xb7\x87"
+        image[start:start+9] = (load + u32(offset) + b"\xc3").ljust(9, b"\x90")
+    return image
+
+
+def array_record(*, legacy=False, count=4, offset=4, width=2, issue=None, fp=0,
+                 dimensions=(), ordering=None, scalar_twin=False, untyped=False):
     # Order has an embedded Line at +8. Line.data is a contiguous u16 array
     # beginning at +2. No array elements are materialized in this fixture.
     va = 0x140001020 if legacy else 0x401020
@@ -941,6 +1020,9 @@ def array_record(*, legacy=False, count=4, offset=4, width=2, issue=None, fp=0):
         "wrong_size": ([0x0b, 11], b"\x03"),
         "vector": ([0x87, 0x42, 25], b""),  # DW_AT_GNU_vector
     }.get(issue, ([], b""))
+    if ordering is not None:
+        extra += [0x09, 11]  # DW_AT_ordering
+        data += bytes([ordering])
     code(1, 0x11, 1, 0x13, 11)
     code(2, 0x24, 0, 0x0b, 11, 0x3e, 11)
     code(3, 1, 1, 0x49, 19, *extra)
@@ -950,6 +1032,10 @@ def array_record(*, legacy=False, count=4, offset=4, width=2, issue=None, fp=0):
     code(7, 0x0f, 0, 0x49, 19)
     code(8, 0x2e, 1, 3, 8, 0x49, 19, 0x11, 1, 0x12, 6)
     code(9, 5, 0, 3, 8, 0x49, 19)
+    if issue == "second_dynamic":
+        code(10, 0x21, 0, 0x37, 24)
+    elif issue == "second_one_based":
+        code(10, 0x21, 0, *shape, 0x22, 11)
     abbrev.append(0)
     info += bytes([1, 0x08 if issue in ("fortran", "explicit_zero") else 0x1d])
     scalar = len(info)
@@ -960,13 +1046,27 @@ def array_record(*, legacy=False, count=4, offset=4, width=2, issue=None, fp=0):
         info += bytes([2, fp, 4])
     array = len(info)
     info += b"\x03" + u32(element) + data
-    info += (b"\x04" + dimension) * (2 if issue == "multi" else 1) + b"\0"
+    if dimensions:
+        for i, value in enumerate(dimensions):
+            bound = u32(value-1 if legacy else value)
+            if i == 1 and issue == "second_dynamic":
+                info += b"\x0a\x01\x51"  # exprloc, not a fixed count
+            elif i == 1 and issue == "second_one_based":
+                info += b"\x0a" + bound + b"\x01"
+            else:
+                info += b"\x04" + bound + dimension[4:]
+        info += b"\0"
+    else:
+        info += (b"\x04" + dimension) * (2 if issue == "multi" else 1) + b"\0"
     line = len(info)
     size = 2 + (0 if issue == "flexible" else (fp or 2)*min(count, 1 << 24))
     info += b"\x05Line\0" + u32(size)
     if not fp:
         info += b"\x06id\0" + u32(scalar) + b"\0"
-    info += b"\x06data\0" + u32(array) + b"\x02\0"
+    if scalar_twin:
+        info += b"\x06value\0" + u32(scalar) + bytes([2+offset, 0])
+    else:
+        info += b"\x06data\0" + u32(array) + b"\x02\0"
     order = len(info)
     info += b"\x05Order\0" + u32(size+8) + b"\x06line\0" + u32(line) + b"\x08\0"
     pointer = len(info)
@@ -974,7 +1074,8 @@ def array_record(*, legacy=False, count=4, offset=4, width=2, issue=None, fp=0):
     info += b"\x08rate\0" + u32(scalar) + struct.pack("<QI", va, 9)
     info += b"\x09order\0" + u32(pointer) + b"\0\0"
     info[:4] = u32(len(info)-4)
-    image = (with_pe if legacy else with_elf)({".debug_info": info, ".debug_abbrev": abbrev})
+    sections = {} if untyped else {".debug_info": info, ".debug_abbrev": abbrev}
+    image = (with_pe if legacy else with_elf)(sections)
     start = 0x420 if legacy else 0x220
     load = {1: b"\x0f\xb6", 2: b"\x0f\xb7", 4: b"\x8b", 8: b"\x48\x8b"}[width]
     body = load + bytes([0x81 if legacy else 0x87]) + u32(10+offset) + b"\xc3"
@@ -1656,6 +1757,33 @@ def check(exe, root):
         assert "Order* order, u16 arg2" in second["scope"], second
         for kind in ("missing", "empty", "reference", "register", "stack", "parameter", "local"):
             assert "DWARF" not in str(query(make(metadata(address, unnamed=kind)))), kind
+    for mode in ("ordinary", "alias", "floating", "mixed"):
+        data = matrix_budget_record(mode)
+        name = "((Detail*)order)->checksum" if mode == "alias" else "order->c15.value15"
+        tail = query(data)
+        assert f"return {name}" in str(tail["lines"]), (mode, tail)
+        # Query both prototype-cache orders in fresh sessions, including
+        # an identical access without the function-local cast in alias mode.
+        for first, second in ((0x1020, 0x1030), (0x1030, 0x1020)):
+            cmds = "".join(f"fields {ip:x}\n" for ip in (first, second, 0x1040, first))
+            output = subprocess.check_output([exe, path, "--session"], env=env, input=cmds.encode(), timeout=30)
+            a, b, control, again = map(json.loads, output.splitlines())
+            assert a == again, (mode, a, again)
+            last, matrix = (a, b) if first == 0x1020 else (b, a)
+            offset = {"ordinary": 522, "alias": 522, "floating": 1034, "mixed": 1042}[mode]
+            assert last["lines"] == [{"rva": 0x1020, "at": "0x1020", "text": f"{name} +{offset:#x} read16"}], (mode, last)
+            if mode == "floating":
+                # At 256 ordinary + 128 floating leaves, only the new matrix
+                # name is omitted to preserve the original total limit.
+                expected = "order+0x8 read16 zero-extended to 32"
+                other = "order->bank7.value15 +0x208 read32"
+            else:
+                expected = "order->data[1][1] +0x8 read16"
+                # At 127 floats only the earliest of two matrices fits.
+                raw = {"ordinary": 524, "alias": 522, "mixed": 20}[mode]
+                other = f"order+{raw:#x} read16 zero-extended to 32"
+            assert matrix["lines"] == [{"rva": 0x1030, "at": "0x1030", "text": expected}], (mode, matrix)
+            assert control["lines"] == [{"rva": 0x1040, "at": "0x1040", "text": other}], (mode, control)
     for legacy in (False, True):
         data = array_record(legacy=legacy)
         answer = query(data)
@@ -1673,6 +1801,66 @@ def check(exe, root):
         assert "line.data" not in str(query(array_record(issue=issue))), issue
     assert "order->line.id" in str(query(array_record(issue="flexible", offset=-2)))
     assert "order->line.data[2]" in str(query(array_record(issue="explicit_zero")))
+
+    # Same record offsets and physical read as the GCC C17 rank-2 oracle.
+    matrix = array_record(dimensions=(2, 2))
+    scalar_twin = array_record(scalar_twin=True)
+    bare = array_record(dimensions=(2, 2), untyped=True)
+    # Preserve the exact GCC MOVZX/RET; padding beyond RET is not a read.
+    movzx_ret = bytes.fromhex("0f b7 47 0e c3")
+    for candidate in (matrix, scalar_twin, bare):
+        candidate[0x220:0x229] = movzx_ret + b"\x90"*4
+    matrix_body = query(matrix)
+    assert "return order->line.data[1][0]" in str(matrix_body["lines"]), matrix_body
+    assert matrix_body["lines"][0]["rva"] == 0x1020, matrix_body
+    assert query(matrix, "--fields=1020")["lines"] == [
+        {"rva": 0x1020, "text": "order->line.data[1][0] +0xe read16"}]
+    scalar_body = query(scalar_twin)
+    assert "return order->line.value" in str(scalar_body["lines"]), scalar_body
+    assert "line.data" not in str(scalar_body["lines"]), scalar_body
+    bare_body = query(bare)
+    assert "order->line" not in str(bare_body["lines"]), bare_body
+    machine = query(bare, "--function-asm=1020")["lines"]
+    assert [row["rva"] for row in machine] == [0x1020, 0x1024], machine
+    for candidate in (matrix, scalar_twin):
+        assert query(candidate, "--function-asm=1020")["lines"] == machine
+    # The same six cells and the same read at +0x10 have different column
+    # numbers. A flat index or a hard-wired zero column must fail here.
+    pair = []
+    for shape, delta, indices in (((2, 3), 6, "[1][0]"), ((3, 2), 6, "[1][1]"),
+                                  ((2, 3), 10, "[1][2]")):
+        sample = array_record(count=6, dimensions=shape, offset=delta, ordering=0)
+        field = "order->line.data" + indices
+        shown = query(sample)
+        assert shown["lines"] == [{"rva": 0x1020, "text": "return " + field}], shown
+        assert query(sample, "--fields=1020")["lines"] == [
+            {"rva": 0x1020, "text": f"{field} +0x{10 + delta:x} read16"}]
+        raw = query(sample, "--function-asm=1020")["lines"]
+        assert [row["rva"] for row in raw] == [0x1020, 0x1027], raw
+        if delta == 6:
+            pair.append((sample[0x220:0x229], raw))
+    assert pair[0] == pair[1], pair
+
+    # +0x12..+0x15 covers exactly the last two u16s. It is in bounds,
+    # but a single 32-bit machine read cannot be named as either element.
+    across = array_record(count=6, dimensions=(2, 3), offset=8, width=4, ordering=0)
+    plain = query(across)
+    assert plain["lines"] and "line.data" not in str(plain["lines"]), plain
+    assert query(across, "--fields=1020")["lines"] == [
+        {"rva": 0x1020, "text": "order+0x12 read32"}]
+    raw = query(across, "--function-asm=1020")["lines"]
+    assert [row["rva"] for row in raw] == [0x1020, 0x1026], raw
+    for negative in (
+        {"dimensions": (2, 2, 2), "count": 8}, {"dimensions": (2, 0)},
+        {"dimensions": (65536, 65536)}, {"dimensions": (65535, 65536)},
+        {"dimensions": (2, 3)}, {"ordering": 1}, {"ordering": 2},
+        {"issue": "second_dynamic"}, {"issue": "second_one_based"},
+        {"issue": "explicit_zero"}, {"issue": "stride"}, {"issue": "wrong_size"},
+        {"offset": 3}, {"offset": 8}, {"width": 1}, {"width": 4},
+    ):
+        missed = query(array_record(**({"dimensions": (2, 2)} | negative)))
+        assert "line.data" not in str(missed["lines"]), (negative, missed)
+
     for size, legacy in ((4, False), (8, True)):
         data = array_record(legacy=legacy, width=size, fp=size, offset=size)
         assert f"bits{8*size}(order->line.data[1])" in str(query(data)["lines"])

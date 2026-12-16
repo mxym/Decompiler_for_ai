@@ -84,7 +84,8 @@ def invoice_type(method):
 def types(pointer=0x1000c, customer=b"Customer", callback=0x2009, storage=b"code", union=b"Code",
           reference=0x1002c, referent=0x2006, array_kind=0x1503, element=0x21, index=0x23, extent=4,
           method=None, enum_base=None, enum_flags=0, enum_list=0x202d, zero_return=None, result_type=0x75,
-          part_fields=0x2022, floating=False, inherit=None, distant=None, overlap=None):
+          part_fields=0x2022, floating=False, inherit=None, distant=None, overlap=None,
+          row_bytes=None, row_index=0x23, row_kind=0x1503, matrix_issue=None):
     def member(name, tid, offset):
         data = pack("<HHIH", 0x150d, 3, tid, offset) + name + b"\0"
         return data + bytes(range(0xf0 + (-len(data) % 4), 0xf0, -1))
@@ -146,6 +147,32 @@ def types(pointer=0x1000c, customer=b"Customer", callback=0x2009, storage=b"code
         record(0x1001, pack("<IH", element, 1)),  # const element
         record(0x1503, pack("<IIH", 0x21, 0x23, 2) + b"\0"),  # nested dimension
     ]
+    if row_bytes is not None:
+        # Same +0x2e read16: an independent scalar at +14, or the fourth
+        # u16 in a matrix starting at Header+8. Header starts at Invoice+32.
+        tail = (member(b"value", 0x21, 14) if matrix_issue == "scalar"
+                else member(b"rates", 0x2029, 8))
+        if matrix_issue == "partial":
+            tail += pack("<HH", 0x7777, 0)
+        items[0x12] = record(0x1203, member(b"id", 0x75, 0) + tail)
+        items[0x13] = struct(b"Header", 2, 0x2012, 24)
+
+        def dimension(kind, target, idx, size):
+            stride = pack("<I", 8) if kind == 0x1516 else b""
+            return record(kind, pack("<II", target, idx) + stride + pack("<H", size) + b"\0")
+
+        if matrix_issue in ("modifier", "alias", "rank3"):
+            if matrix_issue == "alias":
+                items[0x2a] = record(0x150a, pack("<I", element) + b"Cell\0")
+            if matrix_issue == "rank3":
+                items[0x2a] = dimension(0x1503, element, index, 2)
+            element = 0x202a
+        items[0x29] = dimension(array_kind, 0x202b, index, extent)
+        items[0x2b] = dimension(row_kind, element, row_index, row_bytes)
+        if matrix_issue == "dynamic":
+            # LF_DIMVARU: one variable upper bound, no symbol (T_VOID).
+            items[0x2a] = record(0x1209, pack("<III", 1, row_index, 3))
+            items[0x2b] = record(0x1508, pack("<II", element, 0x202a) + b"\0")
     if method:
         # The this pointer is separate from LF_ARGLIST in LF_MFUNCTION.
         static = method in ("static", "free", "plain", "spurious_this")
@@ -277,7 +304,7 @@ def types(pointer=0x1000c, customer=b"Customer", callback=0x2009, storage=b"code
     return hdr+records, hashes+pack("<IIII", 0x1000, 0, 0x2000, len(first))
 
 
-def symbols(method=None, compiler=b"", zero=False, stack=b""):
+def symbols(method=None, compiler=b"", zero=False, stack=b"", indices=None):
     # The first S_GPROC32 straddles two nonadjacent pages.
     syms = pack("<I", 4) + record(0x1101, bytes(480)) + compiler
     functions = ((b"subtotal", 0x2009), (b"tier", 0x2009), (b"post", 0x200b), (b"narrow", 0x2009),
@@ -290,7 +317,7 @@ def symbols(method=None, compiler=b"", zero=False, stack=b""):
                  (b"two_rates", 0x2009), (b"byte", 0x2009), (b"past", 0x2009), (b"local_post", 0x200b))
     assert len(functions) == len(BODIES)
     for i, (name, type_id) in enumerate(functions):
-        if not name:
+        if not name or (indices is not None and i not in indices):
             continue
 
         def proc(end):
@@ -466,15 +493,22 @@ def publics(name, error=None):
     return table, records
 
 
-def pdb(guid=GUID, age=AGE, dbi_age=AGE, public=None, stack=b"", **options):
-    syms = symbols(options.get("method"), options.pop("compiler", b""), options.get("zero_return") is not None, stack)
+def pdb(guid=GUID, age=AGE, dbi_age=AGE, public=None, stack=b"", second_compiler=None, **options):
+    split = 0x16 if second_compiler is not None else len(BODIES)
+    syms = symbols(options.get("method"), options.pop("compiler", b""),
+                   options.get("zero_return") is not None, stack, range(split))
     tpi, hashes = types(**options)
     info = pack("<III", 20000404, 1, age) + guid
     modules = bytearray(64) + b"ld\0\0" + bytearray(64) + b"a\0b\0"
     pack_into("<HI", modules, 68+34, 5, len(syms))
+    if second_compiler is not None:
+        assert not public
+        more = symbols(compiler=second_compiler, indices=range(split, len(BODIES)))
+        modules += bytearray(64) + b"c\0d\0"
+        pack_into("<HI", modules, 136+34, 7, len(more))
     contributions = pack("<I", 0xf12eba2d)
     for i, body in enumerate(BODIES):
-        contributions += pack("<HHIIIHHII", 1, 0, i*16, len(body), 0x60000020, 1, 0, 0, 0)
+        contributions += pack("<HHIIIHHII", 1, 0, i*16, len(body), 0x60000020, 1 + (i >= split), 0, 0, 0)
     dbi = bytearray(64)
     pack_into("<III", dbi, 0, 0xffffffff, 19990903, dbi_age)
     pack_into("<II", dbi, 24, len(modules), len(contributions))
@@ -484,6 +518,8 @@ def pdb(guid=GUID, age=AGE, dbi_age=AGE, public=None, stack=b"", **options):
     streams = [b"", info, tpi, dbi+modules+contributions, b"", syms, hashes]
     if public:
         streams.extend(public)
+    if second_compiler is not None:
+        streams.append(more)
     directory = pack("<I", len(streams)) + b"".join(pack("<I", len(s)) for s in streams)
     block = 4096 if options.get("distant") else 512
     pages = [bytearray(block) for _ in range(5)]
@@ -601,6 +637,63 @@ def check(exe, root):
     assert "bill->header.rates[2]" in body(query("--fields=1190"))
     local.write_bytes(pdb(element=0x71))
     assert "bill->header.rates[1]" in body(query("--fields=1150"))
+    # A pair of nested LF_ARRAY lengths is measured in bytes. The same
+    # six-element payload can have two columns or three; no layout guesses.
+    def matrix_compiler(lang, machine=0xd0):
+        return record(0x113c, pack("<IH", lang, machine) + bytes(16) + b"compiler\0")
+
+    def matrix(**opts):
+        return pdb(**({"compiler": matrix_compiler(0), "row_bytes": 6, "extent": 12} | opts))
+
+    local.write_bytes(matrix(matrix_issue="scalar"))
+    assert body(query("--explain=1150")) == "return bill->header.value"
+    scalar_asm = query("--function-asm=1150")
+    for row, sub, prev in ((6, "[1][0]", "[0][2]"), (4, "[1][1]", "[1][0]")):
+        local.write_bytes(matrix(row_bytes=row))
+        label = "bill->header.rates" + sub
+        assert body(query("--explain=1150")) == "return " + label
+        assert query("--fields=1150")["lines"] == [{"rva": 0x1150, "text": label + " +0x2e read16"}]
+        assert "return bill->header.rates" + prev + ";" in body(query("--decompile=1160"))
+        assert query("--function-asm=1150")["lines"] == scalar_asm["lines"]
+        for entry in ("1170", "1180", "1190"):
+            assert "rates" not in body(query("--explain=" + entry))
+    local.write_bytes(matrix(extent=8, row_bytes=4))
+    assert "rates" not in body(query("--explain=11a0"))  # one past the matrix
+    for negative in (
+        {"extent": 0}, {"extent": 10}, {"extent": 18}, {"row_bytes": 0},
+        {"row_bytes": 3}, {"row_bytes": 24}, {"index": 0x30}, {"row_index": 0x2007},
+        {"row_kind": 0x1516, "row_bytes": 8, "extent": 16}, {"array_kind": 0x1516, "extent": 16},
+        {"element": 0x40}, {"element": 0x2007}, {"element": 0x202c, "enum_base": 0x21},
+        {"matrix_issue": "modifier"}, {"matrix_issue": "alias"}, {"matrix_issue": "rank3"},
+        {"matrix_issue": "dynamic"}, {"matrix_issue": "partial"},
+        {"compiler": b""}, {"compiler": matrix_compiler(3)},
+        {"compiler": matrix_compiler(4)}, {"compiler": matrix_compiler(0, 0x03)},
+        {"compiler": record(0x113c, pack("<IH", 0, 0xd0))},
+        {"compiler": matrix_compiler(4) + matrix_compiler(0)},
+        {"compiler": matrix_compiler(1) + matrix_compiler(3)},
+        {"guid": bytes(16)}, {"age": AGE+1}, {"dbi_age": AGE+1},
+    ):
+        local.write_bytes(matrix(**negative))
+        assert "rates" not in body(query("--fields=1150")), negative
+    local.write_bytes(matrix(row_bytes=0))
+    assert body(query("--explain=1000")) == body(subtotal)  # unaffected sibling fields
+    local.write_bytes(pdb(element=0x202b, compiler=matrix_compiler(0)))  # intervening modifier
+    assert "rates" not in body(query("--fields=1150"))
+
+    # Both modules refer to the same TPI id. The language belongs to
+    # the owning module, not the first reader that populated the cache.
+    for first_c in (False, True):
+        local.write_bytes(matrix(compiler=matrix_compiler(0 if first_c else 4),
+                                 second_compiler=matrix_compiler(4 if first_c else 1)))
+        for order in (("1150", "1160"), ("1160", "1150")):
+            pages = order + order[::-1]
+            cmds = "".join("explain " + entry + "\n" for entry in pages)
+            rows = subprocess.check_output([exe, dll, "--session"], input=cmds.encode(), env=env, timeout=30)
+            answers = [json.loads(row) for row in rows.splitlines()]
+            assert len(answers) == len(pages)
+            for addr, answer in zip(pages, answers):
+                assert "PDB " in answer["scope"], answer
+                assert ("header.rates[" in body(answer)) == ((addr == "1150") == first_c), answer
     # Integer arithmetic on the object representation is not an FP multiply.
     local.write_bytes(pdb(floating=True, element=0x40))
     assert "bill->quantity * bits32(bill->price)" in body(query("--explain=1000"))
@@ -976,13 +1069,13 @@ def check(exe, root):
     assert hidden.count("[rsp]") == 2, hidden
 
     # Keep the PE and PDB boundaries fixed while varying a single access.
-    def access(instruction, *records):
+    def access(instruction, *records, **options):
         patch = bytes.fromhex(instruction)
         assert len(patch) <= 6
         data = image(external)
         data[512+0x1b4:512+0x1ba] = patch.ljust(6, b"\x90")
         dll.write_bytes(data)
-        return storage(*records, frame())
+        return storage(*records, frame(), **options)
 
     header = (var(b"draft", 0x2013), span())
     assert "draft.totals.amount=cents" in access("89 54 24 04", *header)
@@ -1024,6 +1117,12 @@ def check(exe, root):
     assert "[rbx" in raw and "line->" not in raw, raw
     assert "line->quantity=cents" in access("89 53 08", ptr, register())
     assert "line->header.rates[1]" in access("0f b7 43 2e", ptr, register())
+    # Stack variables and live pointees cannot represent two subscripts.
+    options = {"compiler": matrix_compiler(0), "row_bytes": 6, "extent": 12}
+    assert "rates" not in access("0f b7 43 2e", ptr, register(), **options)
+    assert "rates" not in access("0f b7 44 24 0e", *header, **options)
+    assert "costs" not in access("0f b7 44 24 06", *array, **options)
+    assert "amount" not in access("8b 04 24", *array, var(), span(), **options)
     assert "line->quantity" in access("41 8b 47 08", ptr, register(343))
     assert "bill->quantity" in access("8b 41 08", ptr, register(330))
     first = access(pair, ptr, register(gaps=((4, 1),)))

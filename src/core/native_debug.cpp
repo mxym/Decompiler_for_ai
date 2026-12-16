@@ -191,7 +191,7 @@ enum Tag : U16 { Array=1,Class=2,Enumeration=4,Parameter=5,Member=0x0d,Pointer=0
                  Callable=0x15,Typedef=0x16,Union=0x17,Variadic=0x18,Inheritance=0x1c,Subrange=0x21,Base=0x24,Const=0x26,Subprogram=0x2e,
                  TemplateType=0x2f,TemplateValue=0x30,Local=0x34,Volatile=0x35,Restrict=0x37,
                  GnuTemplate=0x4106,GnuTemplatePack=0x4107 };
-enum Attr : U16 { Storage=2,Name=3,ByteSize=0x0b,BitOffset=0x0c,BitSize=0x0d,LowPC=0x11,HighPC=0x12,
+enum Attr : U16 { Storage=2,Name=3,Ordering=9,ByteSize=0x0b,BitOffset=0x0c,BitSize=0x0d,LowPC=0x11,HighPC=0x12,
                   Language=0x13,ConstValue=0x1c,LowerBound=0x22,StartScope=0x2c,BitStride=0x2e,UpperBound=0x2f,
                   Origin=0x31,Artificial=0x34,Convention=0x36,Count=0x37,Location=0x38,Declaration=0x3c,
                   FrameBase=0x40,
@@ -315,10 +315,12 @@ struct Die {
     bool invalid=false,declaration=false,absolute_bit=false;
     bool artificial:1=false,abstract_ref:1=false,has_template:1=false,stack_base:1=false,cfa_base:1=false;
     bool scoped:1=false,virtual_method:1=false,indirect:1=false,unknown_convention:1=false;
+    bool unsupported_array_order:1=false;
     Value name{0,0};
 };
 
-bool zero_based_language(U64 language) {
+// The recognized C-family languages default to index zero and row-major order.
+bool c_family_array_defaults(U64 language) {
     switch (language) {
     case 0x01: case 0x02: case 0x0c: case 0x1d: case 0x2c: // C89 through C17
     case 0x04: case 0x19: case 0x1a: case 0x21: case 0x2a: case 0x2b: // C++ through C++20
@@ -363,7 +365,7 @@ struct Unit {
     struct Function { U32 index,size; U64 start,furthest; };
     Bytes data,strings,offsets,addresses,locations;
     U64 base_pc=absent,loc_base=absent;
-    bool legacy=false;
+    bool legacy=false,c_family_arrays=false;
     std::vector<Die> dies;
     std::vector<Function> functions;
 
@@ -443,7 +445,11 @@ struct Unit {
                     }
                     break;
                 case Language:
-                    if (!index) zero_based=v.constant() && zero_based_language(n);
+                    if (!index) zero_based=c_family_arrays=v.constant() && c_family_array_defaults(n);
+                    break;
+                case Ordering:
+                    if (die.tag==Array || die.tag==Subrange)
+                        die.unsupported_array_order=die.tag!=Array || !v.constant() || n!=0;
                     break;
                 case LowerBound:
                     if (die.tag==Subrange) from_zero=v.constant() && !n;
@@ -790,7 +796,7 @@ std::size_t lifetime_marker(std::string_view raw,std::string_view owner,char kin
 struct Builder {
     struct FieldType {
         std::string spelling;
-        U32 bytes=0,embedded=0,array_count=0,union_id=0;
+        U32 bytes=0,embedded=0,array_count=0,union_id=0,array_columns=0;
         bool floating() const { return spelling=="f32" || spelling=="f64"; }
     };
     struct Record {
@@ -802,7 +808,7 @@ struct Builder {
     struct Layout {
         const std::uint8_t *unit=nullptr;
         std::size_t roots=0;
-        U32 examined=0,floating=0;
+        U32 examined=0,floating=0,matrices=0;
         std::vector<Record> records;
         std::vector<DebugTypes::Member> members;
     };
@@ -824,16 +830,19 @@ struct Builder {
     DebugTypes::Function result;
     std::array<U32,4> enclosing{};
     U32 examined=0;
-    // Additional scalar leaves must not displace later pointer fields
-    // from a large record or stop traversal of the next record early.
-    U32 floating_members=0;
+    // Count accepted fields, never individual array elements. Additional
+    // leaves must not displace ordinary fields or stop the next record.
+    static constexpr U32 ordinary_limit=256,extra_limit=128;
+    U32 floating_members=0,matrix_members=0;
     std::size_t member_start=0;
     bool register_inputs=false,win64_inputs=false,packed_float=false;
     bool checked_win64=false,sysv_stack=false;
     std::size_t lifetime=std::string_view::npos;
     bool generic_lifetime=false;
     U32 template_parameter=0;
-    bool members_full() const { return result.members.size()>=256+floating_members; }
+    bool members_full() const {
+        return result.members.size()>=ordinary_limit+floating_members+matrix_members;
+    }
     static bool record_name(std::string_view name) {
         if (!identifier(name)) return false;
         for (auto reserved:{"void","fn","bool","u8","i8","u16","i16","u32","i32","u64","i64","f32","f64",
@@ -885,10 +894,11 @@ struct Builder {
         require((target.tag==Class || target.tag==Structure) && !target.has_template);
         return "I"+std::to_string(name.size())+std::string(name)+"E";
     }
-    FieldType type(U32 offset,unsigned level=0,bool parameter=false,bool result_type=false) {
+    FieldType type(U32 offset,unsigned level=0,bool parameter=false,bool result_type=false,
+                   bool matrix_member=false) {
         if (!offset) return {};
         unsigned pointers=0;
-        U32 array_count=0,array_bytes=0;
+        U32 array_count=0,array_bytes=0,array_columns=0;
         const Die *enumeration=nullptr;
         bool reference=false;
         const auto pointer=[&](std::string_view spelling) -> FieldType {
@@ -913,14 +923,26 @@ struct Builder {
                 enumeration=&die;
                 break;
             case Array: {
-                // An array value is only eligible as a member. One leaf
-                // subrange is required, with no nested dimension or stride.
+                // Only a contained scalar field may add a second dimension.
+                // Never infer rank or ordering from a byte displacement.
                 const auto index=static_cast<std::size_t>(&die-unit.dies.data());
-                if (!level || pointers || reference || die.after!=index+2) return {};
-                const auto &range=unit.dies[index+1];
-                if (range.tag!=Subrange || range.invalid || range.declaration ||
-                    range.bit_size || range.bit_offset!=UINT32_MAX || !range.array_count) return {};
-                array_count=range.array_count;
+                const bool matrix=matrix_member && die.after==index+3;
+                if (!level || pointers || reference || (!matrix && die.after!=index+2) ||
+                    (matrix && (!unit.c_family_arrays || die.unsupported_array_order))) return {};
+                const auto extent=[&](std::size_t i) -> U32 {
+                    const auto &range=unit.dies[i];
+                    if (range.tag!=Subrange || range.invalid || range.declaration || range.bit_size ||
+                        range.bit_offset!=UINT32_MAX ||
+                        (matrix && (range.after!=i+1 || range.unsupported_array_order))) return 0;
+                    return range.array_count;
+                };
+                array_count=extent(index+1);
+                if (!array_count) return {};
+                if (matrix) {
+                    array_columns=extent(index+2);
+                    if (!array_columns || array_count>UINT32_MAX/array_columns) return {};
+                    array_count*=array_columns;
+                }
                 array_bytes=die.size;
                 break;
             }
@@ -956,8 +978,9 @@ struct Builder {
                 if (pointers) return pointer(spelling);
                 if (array_count) {
                     const U64 bytes=U64(array_count)*die.size;
-                    if (bytes>UINT32_MAX || (array_bytes && array_bytes!=bytes)) return {};
-                    return {std::move(spelling),static_cast<U32>(bytes),0,array_count};
+                    if (bytes>UINT32_MAX || (array_bytes && array_bytes!=bytes) ||
+                        (array_columns && (fp || enumeration))) return {};
+                    return {std::move(spelling),static_cast<U32>(bytes),0,array_count,0,array_columns};
                 }
                 return {std::move(spelling),die.size};
             }
@@ -1319,7 +1342,8 @@ struct Builder {
                 return;
             }
             require(8ull*child.location>=end_bit && child.location<=die.size);
-            const auto value=type(child.type,record.nested ? 2 : 1);
+            // Locals still have a one-dimensional-only field representation.
+            const auto value=type(child.type,record.nested ? 2 : 1,false,false,!fields);
             // A flexible trailing array can start at sizeof(record). It
             // provides no elements, but earlier members remain usable.
             if (child.location==die.size && child.after==die.after && !value.bytes &&
@@ -1327,7 +1351,8 @@ struct Builder {
             require(child.location<die.size);
             require(value.bytes<=die.size-child.location);
             end_bit=8ull*(child.location+std::max(1u,value.bytes));
-            if (!value.bytes || members_full() || (value.floating() && floating_members>=128)) return;
+            if (!value.bytes || members_full() || (value.floating() && floating_members>=extra_limit) ||
+                (value.array_columns && matrix_members>=extra_limit)) return;
             if ((value.array_count || value.floating()) && child.size && child.size!=value.bytes) return;
             const auto name=unit.name(child);
             if (!identifier(name) || prefix.size()+name.size()>96) return;
@@ -1348,9 +1373,11 @@ struct Builder {
                 require(result.members[i].field.name!=path);
             if (!value.spelling.empty()) {
                 if (value.floating()) ++floating_members;
+                if (value.array_columns) ++matrix_members;
                 result.members.push_back({record.name,base+child.location,{value.spelling,path},record.bytes,
                                           value.array_count,value.union_id,
-                                          prefix.empty() ? static_cast<unsigned>(path.size()) : 0u});
+                                          prefix.empty() ? static_cast<unsigned>(path.size()) : 0u,
+                                          value.array_columns});
                 // Untyped local names cannot preserve a bit-pattern cast.
                 if (fields && !value.union_id && !value.floating())
                     fields->push_back({path,base+child.location,value.bytes,value.array_count});
@@ -1609,6 +1636,25 @@ struct Builder {
             const auto record=records[i]; // traversal can append to records
             members(record,unit.get(record.offset),0,0,{});
         }
+        // Keep the original total bound in the cache and after aliases.
+        // During traversal at most 128 extra matrices are pending. Only
+        // discard the latest of those, once recursive indices are dead.
+        constexpr auto limit=ordinary_limit+extra_limit;
+        if (result.members.size()>limit) {
+            const auto excess=result.members.size()-limit;
+            require(excess<=matrix_members);
+            matrix_members-=static_cast<U32>(excess);
+            auto &items=result.members;
+            auto cut=items.end();
+            for (auto left=excess;left;) {
+                require(cut!=items.begin());
+                --cut;
+                if (cut->array_columns) --left;
+            }
+            items.erase(std::remove_if(cut,items.end(),[](const auto &m) {
+                return m.array_columns!=0;
+            }),items.end());
+        }
     }
     void prototype_fields() {
         if (records.empty()) return;
@@ -1625,12 +1671,13 @@ struct Builder {
             records=slot.records;
             result.members=slot.members;
             floating_members=slot.floating;
+            matrix_members=slot.matrices;
             return;
         }
         const auto roots=records.size();
         const auto before=examined;
         expand(0);
-        slot={unit.data.data(),roots,examined-before,floating_members,records,result.members};
+        slot={unit.data.data(),roots,examined-before,floating_members,matrix_members,records,result.members};
     }
     DebugTypes::Function build(const Unit::Function &fn,U32 entry,bool sysv) {
         const auto &function=unit.dies[fn.index];
