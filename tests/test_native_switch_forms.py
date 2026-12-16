@@ -85,6 +85,95 @@ def run(exe, root):
         data, jump = compressed(lookup, width)
         view = check(data, jump, cases=cases)
         assert "ecx at +0x1000" in view and "default:+0x1040" in view, view
+    # The sign extension is implicit in CBW/CWDE/CDQE. Only the
+    # checked nonnegative interval may use the low source bits as
+    # the complete index. CBW alone leaves the upper 48 bits of RAX.
+    for compare, copy in (("83 f8 05", "48 98"), ("66 83 f8 05", "98"),
+                          ("3c 05", "66 98 0f b7 c0"), ("83 f8 05", "48 63 c0")):
+        limit = 0x40 - len(bytes.fromhex(compare)) - 2
+        guard = compare + f" 77 {limit:02x}"
+        check(*compressed(guard=guard, copy=copy), cases=cases)
+    for guard, copy in (("3c 05 77 3c", "66 98"), ("3c 05 77 3c", "66 0f be c0"),
+                        ("66 83 f8 05 77 3a", "48 98"), ("83 f8 05 77 3b", "ff c0 48 98")):
+        check(*compressed(guard=guard, copy=copy), valid=False)
+
+    # A sign-extending load followed by a comparison with its own low
+    # dword can prove the index. A second load is an independent read.
+    load_guard = "48 63 01 83 f8 05 77 38"
+    check(*compressed(guard=load_guard, copy=""), cases=cases)
+    check(*compressed(guard=load_guard, copy="48 63 01"), valid=False)
+    check(*compressed(guard="48 63 01 83 fa 05 77 38", copy=""), valid=False)
+
+    # A masked input whose sign bit is clear also needs no default.
+    # The entire domain must be present, including the last two slots.
+    all_slots = mapping + (0, 1)
+    masked, jump = compressed(guard="83 e0 07", copy="48 98", slots=all_slots)
+    check(masked, jump, cases=tuple(targets[i] for i in all_slots))
+    masked[0x446:0x448] = b"\x66\x90"
+    check(masked, jump, valid=False)
+    # An unrelated counter update must neither cut the proof short
+    # nor disappear from the listing. Writes to the index do matter.
+    data, jump = compressed(guard="83 f8 05 77 3b", copy="48 98 ff c2")
+    view = check(data, jump, cases=cases)
+    assert "edx" in view, view
+    check(*compressed(guard="83 f8 05 77 3b", copy="48 98 ff c8"), valid=False)
+    check(*compressed(guard="83 f8 05 77 3b", copy="48 98", extra="45 31 c0"), valid=False)
+
+    # Put __ImageBase in R8 before an unconditional edge. Both the
+    # remapping load and the final RVA lookup must still see this R8.
+    def shared_base(prefix="90 90", update="", after=""):
+        code = bytearray.fromhex(prefix+" 4c 8d 05 f7 ef ff ff eb 05 cc cc cc cc cc "
+                                 "83 f8 05 77 2b 48 98 "+update+" 41 0f b6 84 00 40 20 00 00 "
+                                 "41 8b 8c 80 00 20 00 00 49 03 c8 "+after+" ff e1")
+        data = fixture(code)
+        struct.pack_into("<4I", data, 0x400, *targets)
+        data[0x440:0x446] = bytes(mapping)
+        return data, 0x1000 + len(code)-2
+
+    check(*shared_base(), cases=cases)
+    check(*shared_base(after="31 d2"), cases=cases)
+    check(*shared_base(prefix="75 0e"), valid=False)
+    check(*shared_base(update="45 31 c0"), valid=False)
+    check(*shared_base(after="ff c1"), valid=False)
+    data, jump = shared_base()
+    # A back edge that destroys the origin forbids an exhaustive switch.
+    data[0x260:0x265] = bytes.fromhex("45 31 c0 eb ab")
+    path.write_bytes(data)
+    out = subprocess.check_output([exe, path, "--session", "--gpu=off"],
+                                  input=b"explain entry 128\nxref 1058\n", timeout=20)
+    body, hole = map(json.loads, out.splitlines())
+    assert "switch (" not in str(body["lines"]) and "partial" in body["scope"], body
+    assert not hole["lines"], hole
+
+    # A signed lookup should bind to its original storage operation,
+    # independently of how the register extension is spelled.
+    code = "83 f8 01 77 3b 48 98 4c 8d 05 f2 0f 00 00 49 63 04 80 49 03 c0 ff e0"
+    data = fixture(bytes.fromhex(code))
+    struct.pack_into("<ii", data, 0x400, 0x1048-0x2000, 0x1050-0x2000)
+    check(data, 0x1015, cases=targets[:2])
+
+    # RAX indexes two direct RVA slots, RCX holds the image base and
+    # then the offset. The final addition must use an equivalent LEA.
+    def split_base(adjust=0, advance="ff c2"):
+        code = bytearray.fromhex("83 f8 01 77 3b 48 98 48 8d 0d f2 ef ff ff "+advance+
+                                 " 8b 8c 81 00 20 00 00 48 8d 05")
+        code += struct.pack("<i", adjust-(0x1000+len(code)+4))
+        code += bytes.fromhex("48 03 c8 ff e1")
+        data = fixture(code)
+        struct.pack_into("<II", data, 0x400, *targets[:2])
+        return data, 0x1000+len(code)-2
+
+    check(*split_base(), cases=targets[:2])
+    check(*split_base(adjust=8), valid=False)
+    check(*split_base(advance="ff c0"), valid=False)
+    # Nine inline dwords followed by padding cannot cover sixteen slots.
+    code = bytes.fromhex("83 e0 0f 48 98 4c 8d 05 f4 ef ff ff 41 8b 8c 80 00 20 00 00 49 03 c8 ff e1")
+    jump = 0x1000 + len(code)-2
+    data = fixture(code)
+    struct.pack_into("<9I", data, 0x400, *(targets[:2]*5)[:9])
+    data[0x424:0x440] = b"\xcc"*28
+    check(data, jump, valid=False)
+
     # A masked selector also occurs without a default check. Repeated
     # targets cross the case pagination and alias-grouping thresholds.
     slots = (mapping * 6)[:32]
@@ -133,6 +222,12 @@ def run(exe, root):
                  dict(after=""), dict(combine="49 8d 14 40 ff e2"),
                  dict(combine="49 8d 14 00 89 d2 ff e2"), dict(combine="49 89 c0 49 01 c0 41 ff e0")):
         check(*relative(**args), valid=False)
+
+    # An unrelated decrement does not remove the range default, even
+    # if the suffix alone can be bounded through a predecessor query.
+    for counter in ("48 ff ca", "ff ca"):
+        view = check(*relative(prefix="83 e1 03", after=counter+" 89 c9"), cases=targets[:2])
+        assert "ecx at +0x1003" in view and "default:+0x1040" in view, view
 
     # A register can be cleared after its final use in the dispatch,
     # even between the offset load and the ADD or after copying the sum.
@@ -371,6 +466,23 @@ def run(exe, root):
     struct.pack_into("<ii", data, 0x440, 0x1020 - 0x2040, 0x1060 - 0x2040)
     struct.pack_into("<ii", data, 0x400, 0x1048 - 0x2000, 0x1050 - 0x2000)
     check(data, 0x103e, cases=targets[:2])
+
+    # Scanning the high case first follows an unrelated callee with
+    # its own switch. Its entry 0x1090 collided with 0x1000 in the old
+    # direct-mapped table cache. The low case still needs the first
+    # dispatch to establish R9 at the second lookup.
+    interleaved = data.copy()
+    interleaved[0x260:0x266] = bytes.fromhex("e8 2b000000 c3")
+    extra = bytes.fromhex("83 f8 01 77 1b 89 c0 4c 8d 05 c2 0f 00 00 49 63 04 80 4c 01 c0 ff e0")
+    interleaved[0x290:0x290+len(extra)] = extra
+    interleaved[0x2b0] = interleaved[0x2b8] = 0xc3
+    struct.pack_into("<ii", interleaved, 0x460, 0x10b0-0x2060, 0x10b8-0x2060)
+    struct.pack_into("<II", interleaved, 0x98+136, 0x20e0, 24)
+    struct.pack_into("<III", interleaved, 0x4ec, 0x1090, 0x10c0, 0)
+    check(interleaved, 0x103e, cases=targets[:2])
+    other = subprocess.check_output([exe, path, "--session", "--gpu=off"],
+                                    input=b"xref 10b8\n", timeout=20)
+    assert [(r["rva"], r["text"]) for r in json.loads(other)["lines"]] == [(0x10a5, "indirect-jump")]
 
     # Two dispatch blocks use the same masked field. A different field
     # chooses the block, so its JZ is not the switch default. Slot 4 of

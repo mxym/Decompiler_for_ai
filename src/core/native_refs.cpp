@@ -415,20 +415,26 @@ std::uint32_t trace(const Image &image, EncodedIndex &index, std::vector<Bucket>
         return distance <= 15 && distance <= end - path_start ? distance : 0;
     };
     // A second dispatch may be reachable only via a case of the first.
-    // Keep the deduplicated destinations for recent runtime rows, with
-    // an independent budget per row. A miss simply leaves a path unknown.
+    // Visits to other functions can interleave two switches in this
+    // one, including between the first traversal and a retry. Key by
+    // owner, not by a single hash slot. Charge the combined storage of
+    // the former 64 slots only as functions actually acquire tables.
     struct LocalTables {
-        std::pair<std::uint32_t,std::uint32_t> range{};
+        std::uint64_t owner=0;
         std::map<std::uint32_t,SwitchTable> tables;
         std::size_t bytes=0;
     };
-    std::array<LocalTables,64> recent_tables;
+    constexpr std::size_t table_budget=4u<<20;
+    std::list<LocalTables> recent_tables;
+    std::unordered_map<std::uint64_t,typename decltype(recent_tables)::iterator> owners;
+    std::size_t table_bytes=0;
     auto follow_switch = [&](std::uint32_t jump, std::uint32_t path_start,bool retry=false) {
         const auto fn=image.function_range(jump);
         const auto start=fn ? fn->first : 0u;
         const auto end=fn ? fn->second : image.pe.image_size;
-        auto &group=recent_tables[(start*UINT32_C(2654435761))>>26];
-        const auto *known=fn && group.range==*fn ? &group.tables : nullptr;
+        const auto owner=(std::uint64_t(start)<<32)|end;
+        const auto cached=fn ? owners.find(owner) : owners.end();
+        const auto *known=cached==owners.end() ? nullptr : &cached->second->tables;
         auto table=switch_at(image,jump,start,end,[&](auto ip){return previous_start(ip,path_start);},
                              SwitchView::Destinations,known);
         if (!table) return false;
@@ -441,16 +447,26 @@ std::uint32_t trace(const Image &image, EncodedIndex &index, std::vector<Bucket>
             enqueue(dest);
         }
         if (fn) {
-            const auto cost=sizeof(SwitchTable)+8*sizeof(void *)+table->selector.capacity()+
-                            table->targets.capacity()*sizeof(std::uint32_t);
             if (!known) {
-                group.range=*fn;
-                group.tables.clear();
-                group.bytes=0;
+                auto &item=recent_tables.emplace_front();
+                item.owner=owner;
+                item.bytes=sizeof(LocalTables)+8*sizeof(void *);
+                table_bytes+=item.bytes;
+                owners.emplace(owner,recent_tables.begin());
+            } else recent_tables.splice(recent_tables.begin(),recent_tables,cached->second);
+            auto &item=recent_tables.front();
+            const auto cost=sizeof(SwitchTable)+8*sizeof(void *)+table->selector.capacity()+
+                            (table->targets.capacity()+table->other_local.capacity()+table->case_pages.capacity())*
+                            sizeof(std::uint32_t)+table->aliases.capacity()*sizeof(SwitchTable::Destination);
+            if (item.bytes+cost<=table_budget && item.tables.emplace(jump,std::move(*table)).second) {
+                item.bytes+=cost;
+                table_bytes+=cost;
             }
-            if (group.bytes+cost<=64u*1024) {
-                group.bytes+=cost;
-                group.tables.emplace(jump,std::move(*table));
+            while (table_bytes>table_budget) {
+                const auto &old=recent_tables.back();
+                owners.erase(old.owner);
+                table_bytes-=old.bytes;
+                recent_tables.pop_back();
             }
         }
         return true;

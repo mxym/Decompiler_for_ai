@@ -339,12 +339,16 @@ bool checked_index(Window w,int compare,const Bits &index,unsigned count,std::ui
         const auto remaining=low(ext.a.size)>>shift;
         return !((checked.mask^index.mask)&remaining) && count-1<=(remaining&index.mask);
     }
-    if ((ext.m!=ZYDIS_MNEMONIC_MOVSXD && ext.m!=ZYDIS_MNEMONIC_MOVSX) || !reg(ext.b) ||
-        high_byte(ext.b.reg.value) || ext.b.size>=64 || op.size<ext.b.size ||
+    if ((ext.m!=ZYDIS_MNEMONIC_MOVSXD && ext.m!=ZYDIS_MNEMONIC_MOVSX) ||
+        (reg(ext.b) && high_byte(ext.b.reg.value)) || ext.b.size>=64 || op.size<ext.b.size ||
+        (ext.a.size<32 && (index.mask & ~low(ext.a.size))) ||
         (index.mask & low(ext.b.size))!=low(ext.b.size) ||
         count>(UINT64_C(1)<<(ext.b.size-1))) return false;
     // Zero and sign extension agree below the source sign bit.
-    const auto source=value_before(w,index.definition,ext.b.reg.value,low(ext.b.size),first);
+    // Start at the extension output. A register source can be traced
+    // through it. A load must be that very definition, not a second
+    // read of the same address.
+    const auto source=value_before(w,index.definition+1,ext.a.reg.value,low(ext.b.size),first);
     return source==value_before(w,compare,op.reg.value,low(ext.b.size),first);
 }
 
@@ -764,7 +768,7 @@ std::optional<SwitchTable> adjacent_table(const Image &image,Window w,std::span<
 
 std::optional<SwitchTable> resolve(const Image &image, Window w, std::uint32_t start, std::uint32_t end,
                                    SwitchView view,const std::map<std::uint32_t,SwitchTable> *known,
-                                   std::vector<BoundQuery> &queries,bool *proposed,bool scheduled_clear) {
+                                   std::vector<BoundQuery> &queries,bool *proposed,bool scheduled_update) {
     if (w.empty() || (w.size()<=2 && !pointer_load(w.back().address_width,w.back().a))) return {};
     const int jump=static_cast<int>(w.size())-1;
     const auto form=dispatch(w,jump);
@@ -774,6 +778,7 @@ std::optional<SwitchTable> resolve(const Image &image, Window w, std::uint32_t s
     auto mem=load==jump ? v.a : v.b;
     const bool fixed=pointers && mem.mem.base==ZYDIS_REGISTER_NONE;
     const unsigned width=mem.mem.scale;
+    const bool rva_table=!image.symbols && v.m==ZYDIS_MNEMONIC_MOV && width==4 && reg(v.a,32);
     const bool relative32=v.m==ZYDIS_MNEMONIC_MOVSXD;
     const bool signed_delta=relative32 || v.m==ZYDIS_MNEMONIC_MOVSX || width==8;
     int guard=jump-1;
@@ -818,6 +823,7 @@ std::optional<SwitchTable> resolve(const Image &image, Window w, std::uint32_t s
     auto selector_base=mem.mem.base;
     auto selector_reg=mem.mem.index;
     std::optional<std::int64_t> remap;
+    std::optional<std::uint32_t> shared_origin;
     unsigned stride=0;
     // MSVC compresses sparse switches with an unsigned byte/word lookup.
     // The check applies to the original selector, before this lookup.
@@ -832,6 +838,17 @@ std::optional<SwitchTable> resolve(const Image &image, Window w, std::uint32_t s
                 remap=base_at(m.index,index.definition);
                 selector=m.base;
             }
+            // An unsigned RVA lookup can reuse the same loop-invariant
+            // origin for both reads and the final addition. Do not guess
+            // it from either displacement. Probe the first indexed read,
+            // then check the origin again on the completed case graph.
+            if (!remap && rva_table && guard>=0 && upper_guard(w[guard].m) &&
+                base==mem.mem.base && writer(w,add,base)<0 &&
+                (m.base==base || (m.scale==1 && m.index==base))) {
+                shared_origin=switch_base(image,start,end,lookup.ip,ZydisRegisterGetId(base),known);
+                remap=shared_origin;
+                selector=m.base==base ? m.index : m.base;
+            }
             if (remap) {
                 *remap+=m.disp.value;
                 stride=m.scale;
@@ -840,6 +857,21 @@ std::optional<SwitchTable> resolve(const Image &image, Window w, std::uint32_t s
                 selector_base=selector==m.index ? m.base : m.index;
                 selector_reg=selector;
                 index=value_before(w,index.definition,selector,UINT64_MAX,first);
+            }
+        }
+    }
+    // A mask can prove the sign bit clear before an unguarded
+    // sign extension. Keep the actual selector register at the load.
+    if (guard<0 && index.definition>=0) {
+        const auto &ext=w[index.definition];
+        if ((ext.m==ZYDIS_MNEMONIC_MOVSXD || ext.m==ZYDIS_MNEMONIC_MOVSX) &&
+            ext.a.size>=32 && reg(ext.b) && !high_byte(ext.b.reg.value) && ext.b.size<64 &&
+            (index.mask&low(ext.b.size))==low(ext.b.size)) {
+            auto begin=first;
+            const auto src=value_before(w,index.definition,ext.b.reg.value,low(ext.b.size),begin);
+            if (src.mask && src.mask<=255 && src.mask<=low(ext.b.size-1) && !(src.mask&(src.mask+1))) {
+                index=src;
+                first=begin;
             }
         }
     }
@@ -889,11 +921,17 @@ std::optional<SwitchTable> resolve(const Image &image, Window w, std::uint32_t s
     // actual incoming edges, including earlier switches, without treating
     // the bytes preceding the LEA as part of the local instruction proof.
     const auto base_write=writer(w,selector_load,selector_base);
-    // A register clear may be scheduled anywhere after a local upper
-    // bound. Keep the clear in the window so writer() still invalidates
+    // An independent register clear or counter update may be scheduled
+    // after a local upper bound. Retain it so writer() still invalidates
     // a clobbered selector, table base, offset or final destination.
-    // A hoisted base still needs the independent predecessor proof below.
-    if (scheduled_clear && (!relative32 || !same_base || remap || guard<0 || guard>=load ||
+    // A compiler may reload the same origin after using the table
+    // register as the destination. Require both RIP-relative LEAs
+    // here and compare their actual addresses below.
+    const auto local_address=[&](int at) {return at>=0 && table_address(w[at]);};
+    if (scheduled_update && ((!relative32 && !rva_table) ||
+        (!same_base && (!rva_table || remap || !local_address(base_write) || !local_address(writer(w,add,base)))) ||
+        (remap && (!rva_table || selector_base!=base || writer(w,load,base)!=base_write)) ||
+        guard<0 || guard>=selector_load ||
         !upper_guard(w[guard].m) || (base_write>=0 && !table_address(w[base_write])))) return {};
     const bool detached=relative32 && guard<0 && index.definition<0 &&
         w.front().ip>start && base_write>=0 && table_address(w[base_write]) &&
@@ -1102,13 +1140,14 @@ std::optional<SwitchTable> resolve(const Image &image, Window w, std::uint32_t s
     }
     // Require the explicit comparison to prove the complete index.
     // Detached and inferred bounds retain their original proof windows.
-    if (scheduled_clear && (!otherwise || computed)) return {};
+    if (scheduled_update && (!otherwise || computed)) return {};
     const auto selector_begin=first;
     std::optional<std::int64_t> table_base;
     if (fixed) {
         table_base=image.from_va(static_cast<std::uint64_t>(mem.mem.disp.value));
         mem.mem.disp.value=0;
-    } else if (computed && !remap) table_base=computed->base;
+    } else if (shared_origin) table_base=shared_origin;
+    else if (computed && !remap) table_base=computed->base;
     else table_base=base_at(mem.mem.base,load);
     // Clang may branch directly from a hoisted LEA to a masked loop
     // header. Check the entire pre-dispatch graph and then repeat the
@@ -1119,7 +1158,7 @@ std::optional<SwitchTable> resolve(const Image &image, Window w, std::uint32_t s
         if (!computed || computed->partial || computed->maximum+1!=count) return {};
         table_base=computed->base;
     }
-    const bool needs_base_proof=!table_base && relative32 && same_base && !remap && guard>=0;
+    const bool needs_base_proof=!table_base && (relative32 || rva_table) && same_base && !remap && guard>=0;
     if (needs_base_proof) {
         // A loop-invariant LEA may be in a different block, even behind
         // another switch. The local CMP/extension proof covers the index.
@@ -1128,7 +1167,7 @@ std::optional<SwitchTable> resolve(const Image &image, Window w, std::uint32_t s
     }
     if (!table_base) return {};
     const auto anchor=pointers ? std::optional<std::int64_t>{0} : same_base ? table_base : base_at(base,add);
-    if (!anchor) return {};
+    if (!anchor || (scheduled_update && !same_base && *anchor!=*table_base)) return {};
     const auto origin=*anchor+displacement,table=*table_base+mem.mem.disp.value;
     const bool prefix=pointers && guard<0 && count==256;
     if (prefix) {
@@ -1172,7 +1211,10 @@ std::optional<SwitchTable> resolve(const Image &image, Window w, std::uint32_t s
     out.prefix=prefix;
     out.table_load=v.ip;
     out.remap_load=remap ? bound_ip : 0;
-    out.partial_paths=prefix || needs_base_proof || needs_bound_proof;
+    out.partial_paths=prefix || needs_base_proof || needs_bound_proof || shared_origin.has_value();
+    if (shared_origin && view==SwitchView::Cases)
+        out.loop=SwitchTable::Loop{selector_begin,bound_ip,*shared_origin,
+            static_cast<unsigned>(ZydisRegisterGetId(selector_reg)),static_cast<unsigned>(ZydisRegisterGetId(base))};
     const bool hoisted=needs_base_proof || (first<selector_begin && selector_begin<v.ip);
     if (view==SwitchView::Cases && width==4 && !remap && same_base && (computed || same_selector || hoisted))
         out.loop=SwitchTable::Loop{hoisted && !computed && !same_selector ? selector_begin : v.ip,v.ip,
@@ -1326,14 +1368,14 @@ std::optional<SwitchTable> read_switch(const Image &image, std::span<const std::
     std::array<Instruction,std::tuple_size_v<SwitchSequence>> decoded;
     if (ips.empty() || ips.size()>decoded.size()) return {};
     unsigned first=static_cast<unsigned>(ips.size());
-    bool guard=false,extended=false,scheduled_clear=false;
+    bool guard=false,extended=false,scheduled_update=false;
     unsigned independent=0;
     std::optional<SwitchTable> provisional;
     std::vector<BoundQuery> queries;
     auto prove=[&](Window window) {
         bool proposed=false;
-        auto result=resolve(image,window,start,end,view,known,queries,&proposed,scheduled_clear);
-        if (!result && proposed) result=resolve(image,window,start,end,view,known,queries,nullptr,scheduled_clear);
+        auto result=resolve(image,window,start,end,view,known,queries,&proposed,scheduled_update);
+        if (!result && proposed) result=resolve(image,window,start,end,view,known,queries,nullptr,scheduled_update);
         return result;
     };
     while (first) {
@@ -1341,6 +1383,16 @@ std::optional<SwitchTable> read_switch(const Image &image, std::span<const std::
         ZydisDecodedInstruction ins;
         ZydisDecodedOperand ops[ZYDIS_MAX_OPERAND_COUNT_VISIBLE]{};
         if (ip<start || ip>=end || !intel_decoder().read(image.at(ip,true),ins,ops) || ins.length>end-ip) break;
+        // CBW, CWDE and CDQE have no visible operands. Give the local
+        // proof window the same register definitions as MOVSXD / MOVSX.
+        if (const auto ext=accumulator_extension(ins.mnemonic); ext.source!=ZYDIS_REGISTER_NONE && !ext.high) {
+            ops[0].type=ops[1].type=ZYDIS_OPERAND_TYPE_REGISTER;
+            ops[0].reg.value=ext.destination;
+            ops[0].size=ins.operand_width;
+            ops[1].reg.value=ext.source;
+            ops[1].size=static_cast<ZyanU16>(ins.operand_width/2);
+            ins.mnemonic=ins.operand_width==64 ? ZYDIS_MNEMONIC_MOVSXD : ZYDIS_MNEMONIC_MOVSX;
+        }
         const auto double_shift=ins.mnemonic==ZYDIS_MNEMONIC_SHRD && (reg(ops[0],32) || reg(ops[0],64)) &&
             ops[2].type==ZYDIS_OPERAND_TYPE_IMMEDIATE ?
             static_cast<unsigned>(ops[2].imm.value.u)&(ops[0].size-1) : 0u;
@@ -1360,23 +1412,30 @@ std::optional<SwitchTable> read_switch(const Image &image, std::span<const std::
             // Retain conditional selector writes in the proof window.
             // Truncating it at a CMOV makes the next LEA look detached
             // and a mere upper bound look like a dense set of cases.
-            const bool clear=!guard && m==ZYDIS_MNEMONIC_XOR && reg(decoded[ips.size()-1].a,64) &&
-                reg(ops[0]) && ops[0].size>=32 && reg(ops[1]) && ops[0].reg.value==ops[1].reg.value;
-            const bool scheduled=clear || (!guard && (scheduled_write(m,ops) || ins.meta.category==ZYDIS_CATEGORY_CMOV));
+            const bool counter=(m==ZYDIS_MNEMONIC_INC || m==ZYDIS_MNEMONIC_DEC) && reg(ops[0],32);
+            const bool update=!guard && reg(decoded[ips.size()-1].a,64) && (counter ||
+                (m==ZYDIS_MNEMONIC_XOR && reg(ops[0]) && ops[0].size>=32 &&
+                 reg(ops[1]) && ops[0].reg.value==ops[1].reg.value));
+            const bool scheduled=update || (!guard && (scheduled_write(m,ops) || ins.meta.category==ZYDIS_CATEGORY_CMOV));
             const bool packed=!guard && reg(ops[0]) && ops[0].size>=32 &&
                 (double_shift || (m==ZYDIS_MNEMONIC_OR && reg(ops[1])) ||
                  (m==ZYDIS_MNEMONIC_XOR && ops[1].type==ZYDIS_OPERAND_TYPE_IMMEDIATE));
             const bool pushed=m==ZYDIS_MNEMONIC_PUSH && reg(ops[0],64) &&
                               decoded[ips.size()-1].a.type==ZYDIS_OPERAND_TYPE_MEMORY;
             if (ip+ins.length!=ips[i+1] || (!modeled(m) && !earlier && !packed && !scheduled && !split && !pushed)) break;
-            if (clear && !scheduled_clear) {
+            if (update && !scheduled_update) {
                 // An independent mask or incoming edge in the suffix
                 // may already supply a table. Never replace it with a
                 // smaller table from an unrelated preceding comparison.
                 auto prior=prove(Window{decoded.data()+first,ips.size()-first});
                 if (provisional && (!prior || prior->partial_paths)) return provisional;
-                if (prior) return prior;
-                scheduled_clear=true;
+                if (prior) {
+                    if (!counter) return prior;
+                    // A counter update preserves a preceding range check
+                    // on a different register. Keep looking for its default.
+                    provisional=std::move(prior);
+                }
+                scheduled_update=true;
             }
             // Prefer the shorter proof. Pulling unrelated producers past a
             // prior branch can otherwise create a spurious alternate entry.
@@ -1385,7 +1444,9 @@ std::optional<SwitchTable> read_switch(const Image &image, std::span<const std::
             const bool repeated=earlier && upper_guard(m) && decoded[i+1].m==m;
             if ((earlier || packed) && !extended && !repeated) {
                 const Window local{decoded.data()+first,ips.size()-first};
-                provisional=prove(local);
+                auto local_proof=prove(local);
+                if (local_proof && (!provisional || !local_proof->partial_paths))
+                    provisional=std::move(local_proof);
                 // A preceding write can establish the full-width selector
                 // locally, without depending on a tentative incoming path.
                 if (provisional && !provisional->partial_paths) return provisional;

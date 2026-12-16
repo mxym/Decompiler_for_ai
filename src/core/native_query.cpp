@@ -1199,10 +1199,10 @@ NativeAnswer visit_native_session(const std::filesystem::path &path, std::option
             if (!cache) {
                 // Recovering more switch arms changes both the jump
                 // references and the instructions reachable from them.
-                std::string purpose=image.is_elf() && image.symbols->has_go_section ? "refs-v25-elf-go-switch" :
-                                    image.is_elf() ? "refs-v24-elf-switch" :
-                                    image.coff && image.coff->has_go_section ? "refs-v46-pe-go-switch" :
-                                    image.symbols ? "refs-v22-native-switch" : "refs-v46-switch";
+                std::string purpose=image.is_elf() && image.symbols->has_go_section ? "refs-v26-elf-go-switch" :
+                                    image.is_elf() ? "refs-v25-elf-switch" :
+                                    image.coff && image.coff->has_go_section ? "refs-v47-pe-go-switch" :
+                                    image.symbols ? "refs-v23-native-switch" : "refs-v47-switch";
                 if (member) purpose+=":zip:"+std::to_string(*member)+":"+std::to_string(crc);
                 std::error_code ec;
                 const auto size=cache_source ? cache_source->size() : member ? std::filesystem::file_size(path,ec) : bytes.size();
