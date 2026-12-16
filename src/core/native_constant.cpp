@@ -7,6 +7,28 @@ using Iter=decltype(FunctionCode::ops)::const_iterator;
 using U64=std::uint64_t;
 using Value=fixed_width::Facts;
 using Reg=ZydisRegister;
+using Ins=ZydisDecodedInstruction;
+
+bool literal_barrier(const Ins &ins,unsigned subsystem) {
+    return ins.meta.branch_type!=ZYDIS_BRANCH_TYPE_NONE || ins.meta.category==ZYDIS_CATEGORY_CALL ||
+           ins.meta.category==ZYDIS_CATEGORY_INTERRUPT || ins.meta.category==ZYDIS_CATEGORY_SYSTEM ||
+           ins.meta.category==ZYDIS_CATEGORY_SYSCALL || ins.meta.category==ZYDIS_CATEGORY_UINTR ||
+           ins.meta.category==ZYDIS_CATEGORY_VTX || ins.meta.category==ZYDIS_CATEGORY_SGX ||
+           ins.mnemonic==ZYDIS_MNEMONIC_XBEGIN || terminal_instruction(ins,subsystem);
+}
+
+std::optional<U64> direct_literal(const FunctionOp &op) {
+    const auto &ins=op.ins;
+    const auto *v=op.ops;
+    if (ins.encoding!=ZYDIS_INSTRUCTION_ENCODING_LEGACY || (ins.attributes&ZYDIS_ATTRIB_HAS_LOCK) ||
+        ins.operand_count_visible!=2 || v[0].type!=ZYDIS_OPERAND_TYPE_REGISTER ||
+        (v[0].size!=32 && v[0].size!=64)) return {};
+    if (ins.mnemonic==ZYDIS_MNEMONIC_MOV && v[1].type==ZYDIS_OPERAND_TYPE_IMMEDIATE)
+        return v[1].imm.value.u&fixed_width::low(v[0].size);
+    if ((ins.mnemonic==ZYDIS_MNEMONIC_XOR || ins.mnemonic==ZYDIS_MNEMONIC_SUB) &&
+        v[1].type==ZYDIS_OPERAND_TYPE_REGISTER && v[1].reg.value==v[0].reg.value) return 0;
+    return {};
+}
 
 unsigned byte_shift(Reg r) {
     return r>=ZYDIS_REGISTER_AH && r<=ZYDIS_REGISTER_BH ? 8 : 0;
@@ -226,13 +248,7 @@ struct Constants {
             if (ip+ins.length!=next) return {};
             if (ins.meta.category==ZYDIS_CATEGORY_COND_BR) return straight_line ? Value{} : edge(it,r,false,pending);
             --remaining;
-            if (ins.meta.branch_type!=ZYDIS_BRANCH_TYPE_NONE ||
-                ins.meta.category==ZYDIS_CATEGORY_CALL || ins.meta.category==ZYDIS_CATEGORY_INTERRUPT ||
-                ins.meta.category==ZYDIS_CATEGORY_SYSTEM || ins.meta.category==ZYDIS_CATEGORY_SYSCALL ||
-                ins.meta.category==ZYDIS_CATEGORY_UINTR || ins.meta.category==ZYDIS_CATEGORY_VTX ||
-                ins.meta.category==ZYDIS_CATEGORY_SGX || ins.mnemonic==ZYDIS_MNEMONIC_XBEGIN ||
-                terminal_instruction(ins,image.pe.subsystem))
-                return {};
+            if (literal_barrier(ins,image.pe.subsystem)) return {};
             const auto args=data_operands(image,ip,op,scratch);
             if (!args.data()) return {};
             for (const auto &v:args) {
@@ -276,11 +292,7 @@ struct Constants {
             return {};
         const unsigned width=v[0].size;
         const auto mask=fixed_width::low(width);
-        if (count==2 && m==ZYDIS_MNEMONIC_MOV && v[1].type==ZYDIS_OPERAND_TYPE_IMMEDIATE)
-            return Value::exact(v[1].imm.value.u&mask);
-        if (count==2 && (m==ZYDIS_MNEMONIC_XOR || m==ZYDIS_MNEMONIC_SUB) &&
-            v[1].type==ZYDIS_OPERAND_TYPE_REGISTER && v[1].reg.value==v[0].reg.value)
-            return Value::exact(0);
+        if (const auto n=direct_literal(op)) return Value::exact(*n);
         if (count==2 && m==ZYDIS_MNEMONIC_LEA && v[1].type==ZYDIS_OPERAND_TYPE_MEMORY &&
             ins.address_width==64) {
             const auto &mem=v[1].mem;
@@ -339,6 +351,41 @@ std::optional<std::uint64_t> register_literal(const Image &image,const FunctionC
     const auto value=constants.before(it,src.reg.value).slice(src.size,byte_shift(src.reg.value));
     if (value.full()) return value.value;
     return {};
+}
+
+FunctionCode::KnownCall::Literals nearby_call_literals(const Image &image,const FunctionCode &code,std::uint32_t ip,
+    std::span<const ZydisRegister> slots,unsigned requested,unsigned &work) {
+    FunctionCode::KnownCall::Literals result;
+    if (code.overlap || code.fragment || code.windowed || code.resume_rva || !code.partial.empty()) return result;
+    const auto begin=code.ops.begin();
+    auto at=code.ops.find(ip);
+    if (at==code.ops.end()) return result;
+    ZydisDecodedOperand scratch[ZYDIS_MAX_OPERAND_COUNT];
+    for (unsigned left=12; left && work && requested && at!=begin; --left) {
+        --work;
+        const auto &[next,use]=*at;
+        if (use.incoming || use.non_branch_entry || use.remote_label) break;
+        const auto &[pc,op]=*--at;
+        if (pc+op.ins.length!=next || literal_barrier(op.ins,image.pe.subsystem)) break;
+        const auto operands=data_operands(image,pc,op,scratch);
+        if (!operands.data()) break;
+        for (const auto &v:operands) {
+            if (v.type!=ZYDIS_OPERAND_TYPE_REGISTER || !(v.actions&ZYDIS_OPERAND_ACTION_MASK_WRITE)) continue;
+            const auto key=gpr_number(v.reg.value);
+            const auto dest=std::ranges::find_if(slots,[&](auto reg){return gpr_number(reg)==key;});
+            if (dest==slots.end()) continue;
+            const auto index=static_cast<unsigned>(dest-slots.begin());
+            const auto bit=1u<<index;
+            if (!(requested&bit)) continue;
+            requested&=~bit;
+            if (&v!=operands.data() || (v.actions&ZYDIS_OPERAND_ACTION_CONDWRITE)) continue;
+            if (const auto n=direct_literal(op)) {
+                result.mask|=bit;
+                result.values[index]=*n;
+            }
+        }
+    }
+    return result;
 }
 
 namespace {

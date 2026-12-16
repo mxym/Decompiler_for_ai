@@ -1,5 +1,6 @@
 #include "native_call_inputs.hpp"
 #include "native_image.hpp"
+#include "native_noreturn.hpp"
 #include "native_decode.hpp"
 #include "native_xref_decode.hpp"
 #include "demangle.hpp"
@@ -15,7 +16,9 @@ using Operand=ZydisDecodedOperand;
 using View=std::string_view;
 using Ins=ZydisDecodedInstruction;
 
-CallInputs crt_inputs(View linkage) {
+CallInputs gnu_inputs(View name,bool &throws);
+
+CallInputs runtime_inputs(View linkage,bool &throws) {
     const auto split=linkage.find('!');
     if (split==linkage.npos) return {};
     const auto module=linkage.substr(0,split);
@@ -23,6 +26,8 @@ CallInputs crt_inputs(View linkage) {
         return module.size()==expected.size() && std::equal(module.begin(),module.end(),expected.begin(),
             [](char c,char d){return (c>='A' && c<='Z' ? char(c+'a'-'A') : c)==d;});
     };
+    const auto symbol=linkage.substr(split+1);
+    if (same_module("libstdc++-6.dll")) return gnu_inputs(symbol,throws);
     if (!same_module("msvcrt.dll") && !same_module("ucrtbase.dll") &&
         !same_module("api-ms-win-crt-heap-l1-1-0.dll") && !same_module("api-ms-win-crt-string-l1-1-0.dll") &&
         !same_module("api-ms-win-crt-private-l1-1-0.dll")) return {};
@@ -41,7 +46,6 @@ CallInputs crt_inputs(View linkage) {
         {"strcmp",2},{"wcscmp",2},{"strncmp",3},{"wcsncmp",3},
         {"strstr",2},{"wcsstr",2},{"strchr",2,32},{"strrchr",2,32},{"wcschr",2,16},{"wcsrchr",2,16},
     };
-    const auto symbol=linkage.substr(split+1);
     const auto it=std::find_if(std::begin(contracts),std::end(contracts),[symbol](const auto &contract) {
         return contract.name==symbol;
     });
@@ -486,6 +490,44 @@ InputEncoding itanium_inputs(View raw,bool sysv,unsigned capacity) {
     return {layout};
 }
 
+CallInputs gnu_inputs(View name,bool &throws) {
+    // This is the same fixed ABI declaration used by ordinary CFG recovery.
+    // A known throw has no normal return even when its input layout is open.
+    throws=!libstdcpp_throw_abi(name).empty();
+    if (throws) {
+        const auto layout=itanium_inputs(name,false,4).layout;
+        if (!layout || layout->optional_object ||
+            std::any_of(layout->bits.begin(),layout->bits.begin()+layout->count,[](unsigned bits){return !bits;}))
+            return {};
+        CallInputs result;
+        result.count=layout->count;
+        result.bits=layout->bits;
+        result.resolved=result.encoded=true;
+        return result;
+    }
+    if (!name.starts_with("_Z") || name.size()<5) return {};
+    const auto op=name.substr(2,2);
+    const auto arguments=name.substr(4);
+    // Global allocation/deallocation operators have a language-specified
+    // pointer/void return. Their Win64 GNU ABI encodes size_t as y and
+    // void* as Pv. Parse all extra operands with the normal ABI decoder.
+    if (op=="nw" || op=="na") {
+        if (!arguments.starts_with('y')) return {};
+    } else if (op=="dl" || op=="da") {
+        if (!arguments.starts_with("Pv")) return {};
+    } else return {};
+
+    const auto layout=itanium_inputs(name,false,4).layout;
+    if (!layout || !layout->count || layout->optional_object || layout->bits[0]!=64 ||
+        std::any_of(layout->bits.begin(),layout->bits.begin()+layout->count,[](unsigned bits){return !bits;}))
+        return {};
+    CallInputs result;
+    result.count=layout->count;
+    result.bits=layout->bits;
+    result.resolved=result.encoded=true;
+    return result;
+}
+
 InputEncoding input_encoding(const Image &image,U32 target,View name) {
     if (!image.sysv_abi() && image.vectorcall_entry(target)) return {{},true};
     if (image.is_macho() && name.starts_with("__Z")) name.remove_prefix(1);
@@ -501,6 +543,7 @@ struct InputProbe {
     CallInputs inputs;
     unsigned stored=0;
     unsigned returned=0;
+    bool throws=false;
 };
 
 struct Budget {
@@ -532,6 +575,7 @@ struct Probe {
     const EncodedInputs *layout;
     const bool leaf_only;
     const bool shared_lifetime;
+    const bool possible_handler;
 
     // A value records which bytes still come from one entry register.
     // Only copies and zero extension preserve this identity.
@@ -596,9 +640,9 @@ struct Probe {
     std::array<int,limit> stack_at;
 
     Probe(const Image &im,std::span<const std::uint8_t> data,U32 target,unsigned length,Budget &work,
-          unsigned level,const EncodedInputs *prototype,bool inferred_leaf,bool lifetime_alias) :
+          unsigned level,const EncodedInputs *prototype,bool inferred_leaf,bool lifetime_alias,bool has_handler) :
         image(im),unix_abi(im.sysv_abi()),slots(unix_abi ? std::span<const unsigned>(sysv) : std::span<const unsigned>(win)),
-        bytes(data),base(target),extent(length),budget(work),depth(level),layout(prototype),leaf_only(inferred_leaf),shared_lifetime(lifetime_alias) {
+        bytes(data),base(target),extent(length),budget(work),depth(level),layout(prototype),leaf_only(inferred_leaf),shared_lifetime(lifetime_alias),possible_handler(has_handler) {
         auto &entry=paths[queued++];
         for (auto reg:slots) initial_args|=1u<<reg;
         nonvolatile=(1u<<3)|(1u<<5)|(0xfu<<12);
@@ -951,7 +995,7 @@ struct Probe {
         return true;
     }
 
-    bool transfer(State &s,const Ins &ins,Operand *ops,bool tail) {
+    bool transfer(State &s,const Ins &ins,Operand *ops,bool tail,bool *normal_stop=nullptr) {
         const auto &dest=ops[0];
         if (tail && s.stack[4]) return false;
         if (!tail && ((s.stack[4]+8)%16 || (!unix_abi && s.stack[4]>-32))) return false;
@@ -959,7 +1003,7 @@ struct Probe {
         if (dest.type==ZYDIS_OPERAND_TYPE_MEMORY && !memory(s,dest,64,false)) return false;
         InputProbe child;
         if (!unix_abi && dest.type==ZYDIS_OPERAND_TYPE_MEMORY)
-            child.inputs=crt_inputs(ordinary_import_target_name(image,base+s.off-ins.length,ins,dest));
+            child.inputs=runtime_inputs(ordinary_import_target_name(image,base+s.off-ins.length,ins,dest),child.throws);
         if (dest.type==ZYDIS_OPERAND_TYPE_IMMEDIATE && dest.imm.is_relative) {
             const auto destination=std::int64_t(base)+s.off+dest.imm.value.s;
             if (destination>=base && destination<std::int64_t(base)+extent && !tail) return false;
@@ -999,6 +1043,17 @@ struct Probe {
                 incomplete=true;
             } else if (child_inputs.bits[i] && !observe(v,register_bytes(ZYDIS_REGISTER_NONE,child_inputs.bits[i])))
                 return false;
+        }
+        if (child.throws) {
+            // An exception can still enter local handlers with saved values.
+            // Leave that path open; only the machine fall-through is absent.
+            if (possible_handler) {
+                frontier|=initial_args;
+                incomplete=uncertain_flow=rejected_flow=deferred_vectors=true;
+            }
+            exit_seen=true;
+            if (normal_stop) *normal_stop=true;
+            return true;
         }
         if (tail) {
             retain_alternatives(s);
@@ -1098,8 +1153,9 @@ struct Probe {
                 }
                 const bool tail=category==ZYDIS_CATEGORY_UNCOND_BR;
                 if (leaf_only && (!tail || dest.type!=ZYDIS_OPERAND_TYPE_IMMEDIATE)) return false;
-                if (!transfer(s,ins,ops,tail)) return false;
-                if (tail) return true;
+                bool normal_stop=false;
+                if (!transfer(s,ins,ops,tail,&normal_stop)) return false;
+                if (tail || normal_stop) return true;
                 continue;
             }
             if (category==ZYDIS_CATEGORY_INTERRUPT || category==ZYDIS_CATEGORY_SYSCALL ||
@@ -1284,8 +1340,9 @@ InputProbe inspect(const Image &image,U32 target,Budget &budget,unsigned depth) 
     for (unsigned i=0;i<budget.count;++i) if (budget.closed[i].target==target) return budget.closed[i].probe;
     if (!budget.targets || !budget.instructions) return {};
     if (!image.sysv_abi()) {
-        const auto imported=crt_inputs(ordinary_import_thunk_name(image,target));
-        if (imported.resolved) return {imported};
+        InputProbe imported;
+        imported.inputs=runtime_inputs(ordinary_import_thunk_name(image,target),imported.throws);
+        if (imported.inputs.resolved || imported.throws) return imported;
     }
     const auto raw=linkage_name(image,target);
     if (!raw) return {};
@@ -1321,7 +1378,10 @@ InputProbe inspect(const Image &image,U32 target,Budget &budget,unsigned depth) 
     --budget.targets;
     budget.active[depth]=target;
     const auto previous_cycles=budget.cycles;
-    const auto result=Probe(image,bytes.first(n),target,extent,budget,depth,layout ? &*layout : nullptr,inferred_leaf,shared).run();
+    const bool possible_handler=!piece || !piece->win64_unwind || piece->entry_end!=piece->end ||
+        piece->handler_flags || piece->handler || piece->handler_data;
+    const auto result=Probe(image,bytes.first(n),target,extent,budget,depth,layout ? &*layout : nullptr,
+                            inferred_leaf,shared,possible_handler).run();
     if (depth && result.inputs.resolved && budget.cycles==previous_cycles && budget.count<budget.closed.size())
         budget.closed[budget.count++]={target,result};
     return result;

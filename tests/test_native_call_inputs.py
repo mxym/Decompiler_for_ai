@@ -435,7 +435,7 @@ def check_crt_transfer(exe, path):
             for off in (0x140, 0x160):
                 struct.pack_into("<Q", data, file + off, runtime + 0x1a0)
             struct.pack_into("<32s", data, file + 0x180, module.encode())
-            struct.pack_into("<16s", data, file + 0x1a2, symbol.encode())
+            struct.pack_into("<64s", data, file + 0x1a2, symbol.encode())
         path.write_bytes(data)
         rows = run(exe, path, [f"explain {entry:x}", "calls 1000"])
         return tuple(map(text, rows))
@@ -449,6 +449,20 @@ def check_crt_transfer(exe, path):
                            ("ucrtbase.dll", {"thunk": True, "writable_code": True})):
         view, linked = fixture(module, **kwargs)
         assert "sub_1000(" not in view, (module, kwargs, view, linked)
+
+    for thunk in (False, True):
+        for name in ("_Znwy", "_Znay", "_ZdlPvy", "_ZdaPv", "_ZnwyPv", "_ZnwyRKSt9nothrow_t"):
+            view, linked = fixture("LIBSTDC++-6.DLL", name, thunk=thunk)
+            assert "sub_1000(" in view, (name, thunk, view, linked)
+    for name in ("_Znwyz", "_Znwyd", "_Znwy4Blob", "_Znwyiiii", "_ZdlPcy", "_ZN5OwnernwEy",
+                 "_ZnwySt11align_val_t", "_ZnwyPv!bad", "_Znwm"):
+        view, linked = fixture("libstdc++-6.dll", name, thunk=True)
+        assert "sub_1000(" not in view, (name, view, linked)
+    for module, options in (("private.dll", {}), ("libstdc++-6.dll", {"writable": True}),
+                            ("libstdc++-6.dll", {"delayed": True}), ("libstdc++-6.dll", {"sysv": True}),
+                            ("libstdc++-6.dll", {"thunk": True, "writable_code": True})):
+        view, linked = fixture(module, "_Znwy", **options)
+        assert "sub_1000(" not in view, (module, options, view, linked)
 
 
 def check_return_storage(exe, path):

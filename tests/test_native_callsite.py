@@ -2049,6 +2049,179 @@ def check_switch_returns(exe, root):
     assert "shl eax" in text(raw) and "or eax" in text(raw), raw
 
 
+def relative_call(at, target):
+    return b"\xe8" + struct.pack("<i", target - at - 5)
+
+
+def check_gnu_unwind_inputs(exe, root):
+    path = root / "gnu-unwind.dll"
+    standard = "libstdc++-6.dll"
+    throw = "_ZSt20__throw_length_errorPKc"
+    deallocate = "_ZdlPvy"
+
+    def fixture(*, bad_library=False, fake_name=False, writable=False, delayed=False, register=False,
+                thunk=False, named=False, handler=False, body_after=False):
+        impl=0x1000
+        entry=0x1060
+        direct_thunk=0x1080
+        after_exception=0x2340
+        throw_slot=0x2180 if not writable else 0x3008
+        if delayed:
+            throw_slot=0x2190
+        release_slot=0x21a0
+        start=bytes.fromhex('48 83 ec 28 8b 01 85 c0 74 05 48 83 c4 28 c3')
+        where=impl+len(start)
+        setup=b'\x48\x8d\x0d'+struct.pack('<i',after_exception-where-7)
+        at=where+len(setup)
+        if register:
+            invoke=b'\x48\x8b\x05'+struct.pack('<i',throw_slot-at-7)+b'\xff\xd0'
+        elif thunk:
+            invoke=relative_call(at,direct_thunk)
+        else:
+            invoke=b'\xff\x15'+struct.pack('<i',throw_slot-at-6)
+        resumed=at+len(invoke)
+        cleanup=bytes.fromhex('48 89 d9 ba 10000000')
+        if body_after:
+            # This variant enters cleanup by a real branch before the throw.
+            # Preserve that separately reachable path after the fall-through dies.
+            start=start[:9]+bytes([resumed-impl-10])+start[10:]
+        release=b'\xff\x15'+struct.pack('<i',release_slot-resumed-len(cleanup)-6)
+        tail=bytes.fromhex('48 83 c4 28 c3')
+        target=start+setup+invoke+cleanup+release+tail
+        assert len(target)<0x60
+        caller_prefix=bytes.fromhex('48 83 ec 28 48 89 d9')
+        caller=caller_prefix+relative_call(entry+len(caller_prefix),impl)+tail
+        jump_slot=release_slot+8 if handler else throw_slot
+        stub=b'\xff\x25'+struct.pack('<i',jump_slot-direct_thunk-6)
+        code,off=program([target+bytes([0xcc])*(0x51-len(target)), caller+bytes([0xcc])*(0x11-len(caller)),stub])
+        assert off==[impl,entry,direct_thunk]
+        base=0x98
+        table=0x400
+        code.extend(bytes(table+0x400-len(code)))
+        rdata_head=base+240+40
+        struct.pack_into('<IIII',code,rdata_head+8,0x400,0x2000,0x400,table)
+        struct.pack_into('<III',code,table,impl,impl+len(target),0x22c0)
+        struct.pack_into('<I',code,base+16,entry)
+        code[table+0x2c0:table+0x2cc]=bytes((25 if handler else 1,4,1,0,4,0x42,0,0))+struct.pack('<I',direct_thunk)
+        if handler:
+            code[table+0x2cc:table+0x2d4]=bytes((0xff,0xff,1,4,at-impl,len(invoke),resumed-impl,0))
+            struct.pack_into('<Q',code,table+0x158,0x2300)
+            struct.pack_into('<Q',code,table+0x1a8,0x2300)
+            personality=b'__gxx_personality_seh0\0'
+            code[table+0x302:table+0x302+len(personality)]=personality
+        if writable:
+            struct.pack_into('<H',code,0x86,3)
+            sh=base+240+80
+            struct.pack_into('<8sIIIIIIHHI',code,sh,b'.data\0\0',0x200,0x3000,0x200,0x800,0,0,0,0,0xc0000040)
+            code.extend(bytes(0x200))
+            struct.pack_into('<I',code,base+56,0x4000)
+        if named:
+            struct.pack_into('<II',code,0x8c,len(code),1)
+            code.extend(struct.pack('<II',0,4)+struct.pack('<IhHBBI',0,1,0x20,2,0,16)+b'_Z6workerPv\0')
+        if delayed:
+            struct.pack_into('<II',code,base+216,0x20c0,64)
+            struct.pack_into('<8I',code,table+0xc0,1,0x2240,0,throw_slot,0x2140,0,0,0)
+            descriptors=[(0x2150,0x2260,release_slot)]
+        else:
+            descriptors=[(0x2140,0x2240,throw_slot),(0x2150,0x2260,release_slot)]
+        struct.pack_into('<II',code,base+120,0x2100,20*(1+len(descriptors)))
+        for index,(lookup,module,slot) in enumerate(descriptors):
+            struct.pack_into('<5I',code,table+0x100+20*index,lookup,0,0,module,slot)
+        for rva,value in ((0x2140,0x2280),(throw_slot,0x2280),(0x2150,0x22e0),(release_slot,0x22e0)):
+            file=table+rva-0x2000 if rva<0x3000 else 0x800+rva-0x3000
+            struct.pack_into('<Q',code,file,value)
+        struct.pack_into('<32s',code,table+0x240,('impostor.dll' if bad_library else standard).encode())
+        struct.pack_into('<32s',code,table+0x260,standard.encode())
+        struct.pack_into('<32s',code,table+0x282,('_ZSt19__throw_length_errorPKc' if fake_name else throw).encode())
+        struct.pack_into('<16s',code,table+0x2e2,deallocate.encode())
+        path.write_bytes(code)
+        return at,resumed
+
+
+    for options in ({}, {"thunk": True}, {"named": True, "handler": True}):
+        at, resume = fixture(**options)
+        answer, cause, cleanup = run(exe, path, ["explain 1060 32", f"asm {at:x} 1", f"asm {resume:x} 1"])
+        name = "worker" if options.get("named") else "sub_1000"
+        assert name + "(" in text(answer), (options, answer)
+        assert cause["lines"][0]["rva"] == at and "call " in text(cause), cause
+        assert cleanup["lines"][0]["rva"] == resume and "mov rcx, rbx" in text(cleanup), cleanup
+        if options.get("handler"):
+            routes, listing = run(exe, path, ["handlers 1000 32", f"function-asm {resume:x} 8"])
+            assert "landing pad" in text(routes) and f"+0x{resume:x}" in text(routes), routes
+            assert any("call " in item["text"] and deallocate in item["text"] for item in listing["lines"]), listing
+
+    # Real normal continuations can use entry RBX. A real exceptional
+    # continuation through an untyped function keeps its ABI open.
+    for options in ({"bad_library": True}, {"fake_name": True}, {"writable": True}, {"delayed": True},
+                    {"register": True}, {"handler": True}, {"body_after": True}):
+        fixture(**options)
+        answer, = run(exe, path, ["explain 1060 32"])
+        assert "sub_1000(" not in text(answer), (options, answer)
+
+
+def check_physical_literal_budget(exe, root):
+    path = root / "physical-literals.dll"
+    compact=0x1000
+    partial=0x1020
+    entry=0x1040
+    closed=bytes.fromhex('8b 01 03 02 44 01 c0 c3')
+    open_target=bytes.fromhex('44 89 01 8b 02 48 83 ec 28 ff d0 48 83 c4 28 c3')
+    body=bytearray(bytes.fromhex('53 48 83 ec 20'))
+    real=[]
+    def emit(hexcode):
+        body.extend(bytes.fromhex(hexcode))
+    def call(target):
+        at=entry+len(body)
+        body.extend(relative_call(at,target))
+        return at
+    for _ in range(58):
+        call(compact)
+        emit('89 c3')
+    emit('41 b8 06000000 '+'89 c0 '*7)
+    real.append(call(partial))
+    emit('41 b8 09000000 '+'89 c0 '*7)
+    real.append(call(partial))
+    # Distinct values on the two incoming paths do not give one argument.
+    emit('85 db 74 08 41 b8 07000000 eb 06 41 b8 0b000000 '+'89 c0 '*5)
+    real.append(call(partial))
+    # A byte overwrite invalidates the older wider immediate.
+    emit('41 b8 0c000000 41 b0 01 '+'89 c0 '*5)
+    real.append(call(partial))
+    # CDQ implicitly writes EDX using the opaque result from the earlier call.
+    emit('ba 0d000000 99 '+'89 c0 '*5)
+    real.append(call(partial))
+    emit('41 b8 13000000 '+'89 c0 '*6)
+    real.append(call(partial))
+    # Keep the large body eligible for compact rendering despite long linkage names.
+    emit('90 '*128+'48 83 c4 20 5b c3')
+    code,starts=program([closed+bytes([0xcc])*(0x11-len(closed)),open_target+bytes([0xcc])*(0x11-len(open_target)),body])
+    assert starts==[compact,partial,entry]
+    sh=0x98+240+40
+    size,rva,raw,file=struct.unpack_from('<IIII',code,sh+8)
+    struct.pack_into('<III',code,sh+8,size+8,rva,raw+8)
+    struct.pack_into('<I',code,file+2*12+8,rva+size)
+    code.extend(bytes.fromhex('01 05 02 00 05 32 01 30'))
+    # Give only the initial direct-call target a complete fixed prototype.
+    symbol=b'_Z3sumPKiPKij\0'
+    struct.pack_into('<I',code,0x98+16,entry)
+    struct.pack_into('<II',code,0x8c,len(code),1)
+    code.extend(struct.pack('<II',0,4)+struct.pack('<IhHBBI',0,1,0x20,2,0,4+len(symbol))+symbol)
+    path.write_bytes(code)
+
+    query = f"explain {entry:x} 512"
+    brief, = run(exe, path, [query])
+    lines = text(brief).splitlines()
+    assert sum("sum(rcx,rdx,r8d)" in line for line in lines) == 58, brief
+    for value, at in zip((6, 9, 19), (real[0], real[1], real[5]), strict=True):
+        call = f"call +0x{partial:x} [in r8d={value}]"
+        assert lines.count(call) == 1, brief
+        page, raw, repeat = run(exe, path, [f"explain {entry:x} 1 {lines.index(call)}", "asm @1 1", query])
+        assert page["lines"] == [{"rva": at, "text": call}] and repeat == brief, (page, repeat)
+        assert raw["lines"][0]["rva"] == at and "call " in text(raw), raw
+    for wrong in ("r8d=7", "r8d=11", "r8d=12", "edx=13", "rdx=13"):
+        assert f"[in {wrong}]" not in text(brief), brief
+
+
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as tmp:
         check(Path(sys.argv[1]).resolve(), Path(tmp))
@@ -2074,6 +2247,8 @@ if __name__ == "__main__":
         check_repeated_imports(Path(sys.argv[1]).resolve(), Path(tmp))
         check_imported_conditions(Path(sys.argv[1]).resolve(), Path(tmp))
         check_cpp_imports(Path(sys.argv[1]).resolve(), Path(tmp))
+        check_gnu_unwind_inputs(Path(sys.argv[1]).resolve(), Path(tmp))
+        check_physical_literal_budget(Path(sys.argv[1]).resolve(), Path(tmp))
         check_lifetime_aliases(Path(sys.argv[1]).resolve(), Path(tmp))
         check_repeated_destructors(Path(sys.argv[1]).resolve(), Path(tmp))
         check_names(Path(sys.argv[1]).resolve(), Path(tmp))

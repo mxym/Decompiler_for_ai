@@ -1521,6 +1521,7 @@ void observed_calls(const Image &image,FunctionCode &code,FunctionBody &body,U32
     std::map<U32,CallInputs> layouts;
     CallDefinitions definitions(image,code,entry);
     unsigned checks=96,other_budget=1024,literal_checks=96,metadata_checks=4,sites=256;
+    unsigned physical_literal_work=96;
     std::optional<bool> padded_extent;
     const auto verified_tail=[&] {
         if (!padded_extent) padded_extent=padded_call_extent(image,code,entry);
@@ -1682,18 +1683,27 @@ void observed_calls(const Image &image,FunctionCode &code,FunctionBody &body,U32
         // Sequenced writes retain their physical destination and order.
         // Their exact immediate still belongs in the argument it supplies.
         auto literals=site.sequence_setup && !site.incomplete ? literal_writes : FunctionCode::KnownCall::Literals{};
-        for (unsigned i=0;i<input.count && candidates && literal_checks;++i) {
+        // Near a physically established input, one local scan for all
+        // positions is independent of earlier optional call expressions.
+        const auto nearby=!literal_checks && site.incomplete && candidates && !open_caller && physical_literal_work ?
+            nearby_call_literals(image,code,call->first,used,candidates,physical_literal_work) :
+            FunctionCode::KnownCall::Literals{};
+        for (unsigned i=0;i<input.count && candidates && (literal_checks || nearby.mask);++i) {
             const auto mask=1u<<i;
             if (!(candidates&mask)) continue;
             candidates&=~mask;
-            --literal_checks;
+            if (literal_checks) --literal_checks;
+            else if (!(nearby.mask&mask)) continue;
             ZydisDecodedOperand src{};
             src.type=ZYDIS_OPERAND_TYPE_REGISTER;
             // For an unnamed argument away from its setter, a low-bit
             // proof cannot turn a wider literal into a different value.
             src.size=static_cast<ZyanU16>(input.encoded || (assigned&mask) ? widths[i] : 64u);
             src.reg.value=physical_register(args[i],src.size);
-            if (const auto n=register_literal(image,code,call->first,src,straight_line)) {
+            const auto n=nearby.mask&mask ?
+                std::optional{nearby.values[i]&(src.size<64 ? (std::uint64_t{1}<<src.size)-1 : UINT64_MAX)} :
+                register_literal(image,code,call->first,src,straight_line);
+            if (n) {
                 literals.values[i]=*n;
                 literals.mask|=mask;
                 if (widths[i]<64 && (*n>>widths[i])) widths[i]=src.size;
