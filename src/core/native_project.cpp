@@ -58,6 +58,56 @@ unsigned width(View type,bool parameter=false,bool (*valid)(View)=identifier) {
     if (type=="u64" || type=="i64") return 64;
     return 0;
 }
+// A typed signed name would change the value of a zero-extended word.
+// The expression has lost the load's address. Reconnect it only for a
+// complete single-read leaf: the ABI-bound field path and displacement
+// must agree, and the accumulator must reach RET without another input.
+// Bound promotion to int too, not just the machine's final result width.
+bool word_sum(const FunctionCode &code,U32 entry,unsigned bits,U32 offset,View field) {
+    if ((bits!=32 && bits!=64) || !code.bound || code.inferred || code.fragment || code.windowed ||
+        code.overlap || code.has_targets || code.back_edge || !code.partial.empty() || code.resume_rva ||
+        !code.switches.empty() || !code.jumps.empty() || !code.field_casts.empty() || code.ops.size()>64) return false;
+    const auto reg=bits==32 ? ZYDIS_REGISTER_EAX : ZYDIS_REGISTER_RAX;
+    std::uint64_t next=entry,room=INT32_MAX-UINT16_MAX;
+    bool loaded=false,added=false;
+    for (const auto &[ip,op]:code.ops) {
+        const auto &ins=op.ins;
+        if (ip!=next || op.incoming || op.non_branch_entry || op.no_return ||
+            ins.address_width!=64 || ins.encoding!=ZYDIS_INSTRUCTION_ENCODING_LEGACY) return false;
+        next+=ins.length;
+        if (ip==entry && ins.mnemonic==ZYDIS_MNEMONIC_ENDBR64 && ins.length==4) continue;
+        if (ins.mnemonic==ZYDIS_MNEMONIC_RET)
+            return added && ins.length==1 && ins.meta.branch_type==ZYDIS_BRANCH_TYPE_NEAR &&
+                   ip==code.ops.rbegin()->first && next==*code.bound;
+        if (ins.raw.prefix_count && (ins.raw.prefix_count!=1 || (ins.raw.prefixes[0].value&0xf0)!=0x40))
+            return false;
+        if (!ins.operand_count_visible || op.ops[0].type!=ZYDIS_OPERAND_TYPE_REGISTER ||
+            op.ops[0].reg.value!=reg) return false;
+        if (!loaded) {
+            if (ins.mnemonic!=ZYDIS_MNEMONIC_MOVZX || ins.operand_count_visible!=2 ||
+                !op.names || op.names->address_base || op.names->floating_bits || op.names->field!=field)
+                return false;
+            const auto &v=op.ops[1];
+            if (v.type!=ZYDIS_OPERAND_TYPE_MEMORY || v.actions!=ZYDIS_OPERAND_ACTION_READ || v.size!=16 ||
+                v.mem.type!=ZYDIS_MEMOP_TYPE_MEM || v.mem.segment!=ZYDIS_REGISTER_DS ||
+                v.mem.index!=ZYDIS_REGISTER_NONE || v.mem.base==ZYDIS_REGISTER_NONE || v.mem.disp.value!=offset)
+                return false;
+            loaded=true;
+            continue;
+        }
+        std::uint64_t step=1;
+        if (ins.mnemonic==ZYDIS_MNEMONIC_ADD && ins.operand_count_visible==2) {
+            const auto &imm=op.ops[1];
+            if (imm.type!=ZYDIS_OPERAND_TYPE_IMMEDIATE || (imm.size!=8 && imm.size!=32) ||
+                (imm.size==8 && imm.imm.value.u>INT8_MAX)) return false;
+            step=imm.imm.value.u;
+        } else if (ins.mnemonic!=ZYDIS_MNEMONIC_INC || ins.operand_count_visible!=1) return false;
+        if (step>room) return false;
+        room-=step;
+        added=true;
+    }
+    return false;
+}
 } // namespace
 
 std::unique_ptr<Project> Project::read(const std::filesystem::path &path,const Image &image) {
@@ -464,7 +514,13 @@ void Project::name_values(U32 entry,const FunctionCode &code,std::span<NativeLin
     const auto *fn=find(entry);
     if (!fn || fn->parameters.empty()) return;
     std::map<std::string,const Variable *,std::less<>> locals;
-    struct Atom { std::string text; const Variable *variable; unsigned argument=0; };
+    struct Atom {
+        std::string text;
+        const Variable *variable;
+        unsigned argument=0;
+        bool signed_array=false;
+        std::optional<U32> direct_offset{};
+    };
     const auto parse=[&](auto &&self,View &s,unsigned depth)->std::optional<Atom> {
         if (depth>8) return {};
         auto token=s.substr(0,s.find_first_not_of("_abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"));
@@ -497,8 +553,7 @@ void Project::name_values(U32 entry,const FunctionCode &code,std::span<NativeLin
         s.remove_prefix(1);
         unsigned within=0;
         const auto *field=member(base->variable->record(),offset,*bits,within);
-        if (field && base->argument && base->variable->reference())
-            return Atom{field->access(base->variable->name+"."+field->name,*bits,within),field};
+        const bool direct=field && base->argument;
         if (!field && base->argument && !code.field_casts.empty()) {
             const auto cast=code.field_casts.find({base->argument,offset,*bits});
             if (cast!=code.field_casts.end() && !cast->second.empty()) {
@@ -507,7 +562,14 @@ void Project::name_values(U32 entry,const FunctionCode &code,std::span<NativeLin
             }
         }
         if (!field) return {};
-        return Atom{field->access(std::move(base->text)+"->"+field->name,*bits,within),field};
+        auto prefix=direct && base->variable->reference() ? base->variable->name+"." : std::move(base->text)+"->";
+        Atom a{field->access(std::move(prefix)+field->name,*bits,within),field};
+        // Only the newly enabled declarations: explicit arrays and debug
+        // matrices. Do not reinterpret scalars or existing debug vectors.
+        a.signed_array=field->array_count && (source.empty() || field->array_columns) &&
+                       (field->type=="i8" || field->type=="i16" || field->type=="i32" || field->type=="i64");
+        if (a.signed_array && direct && base->variable->bits==64) a.direct_offset=offset;
+        return a;
     };
     auto rewrite=[&](std::string &expression) {
         std::string out;
@@ -527,7 +589,7 @@ void Project::name_values(U32 entry,const FunctionCode &code,std::span<NativeLin
             if (split!=rest.npos && idx && *idx) {
                 auto rhs=rest.substr(split+3);
                 auto value=parse(parse,rhs,0);
-                if (value && rhs.empty()) {
+                if (value && !value->signed_array && rhs.empty()) {
                     locals.emplace(std::string(key),value->variable);
                 }
             }
@@ -547,20 +609,46 @@ void Project::name_values(U32 entry,const FunctionCode &code,std::span<NativeLin
             }
             auto tail=rest;
             if (auto a=parse(parse,tail,0)) {
-                out+=a->text;
-                rest=tail;
-                continue;
+                const bool store=!fields.empty() && rest.size()==expression.size() &&
+                    (tail.starts_with(" = ") || tail.starts_with(" += ") || tail.starts_with(" -= ") ||
+                     tail.starts_with(" &= ") || tail.starts_with(" |= ") || tail.starts_with(" ^= "));
+                if (!a->signed_array || store) {
+                    out+=a->text;
+                    rest=tail;
+                    continue;
+                }
+                if (a->variable->bits==16 && fields.empty() && leaf && a->direct_offset && !mixed &&
+                    std::none_of(fn->parameters.begin(),fn->parameters.end(),[](const auto &p) {
+                        return p.name=="u16" || p.name=="i16";
+                    }) && word_sum(code,entry,fn->result.bits,*a->direct_offset,a->text)) {
+                    out+="u16("+a->text+")";
+                    rest=tail;
+                    continue;
+                }
+                // Unknown extension or multiple reads: keep the raw load
+                // and let the normal token walk name its base argument.
             }
             auto n=std::size_t{1};
             while (n<rest.size() && word(rest[n])) ++n;
             // Only a cast of one exactly matching unsigned atom is redundant.
             // Keep modular casts around arithmetic and explicit sign changes.
-            if (rest.front()=='u' && n<rest.size() && rest[n]=='(') {
+            const auto cast=rest.substr(0,n);
+            if ((rest.front()=='u' || rest.front()=='i') && n<rest.size() && rest[n]=='(') {
                 auto inner=rest.substr(n+1);
-                if (auto a=parse(parse,inner,0);a && inner.starts_with(')') && a->variable->type==rest.substr(0,n)) {
-                    out+=a->text;
-                    rest=inner.substr(1);
-                    continue;
+                if (auto a=parse(parse,inner,0);a && inner.starts_with(')')) {
+                    // An outer u64 is not a u32 reinterpretation of a
+                    // signed dword. Preserve only an exact atom-width cast.
+                    if (a->signed_array && cast.substr(1)==View(a->variable->type).substr(1)) {
+                        out+=rest.substr(0,n+1);
+                        out+=a->text+")";
+                        rest=inner.substr(1);
+                        continue;
+                    }
+                    if (rest.front()=='u' && a->variable->type==cast) {
+                        out+=a->text;
+                        rest=inner.substr(1);
+                        continue;
+                    }
                 }
             }
             out+=rest.substr(0,n);

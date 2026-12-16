@@ -77,3 +77,66 @@ done
 独立复核者用同一集成 CLI 回放上述三问，每问新进程、新临时缓存，未清系统页缓存。三份回复与对应的早期候选逐字节相同，均正常退出。完整 JSON（含换行），从基线到集成版分别为 460 → 468、142 → 147、146 → 146 字节。
 
 上面秒数是测试耗时，不是冷启动或查询延迟。未跑完整 55 项、Windows 本机构建、无符号程序覆盖率、内存或 P95 测量；也不把上述两种编译输入外推为普遍命中率。
+
+## 追加复核：不能把存储类型当成取值方式
+
+两个自写 C17 函数分别读 `short delta[3][4]` 的 `[2][1]` 和标量 `short delta`。按 DWARF 布局计算，两次读取的偏移都是 22（矩阵为 `4+2×(2×4+1)`）。GCC 14.2.0 生成了相同的指令：在各自入口 `+0x1000`、`+0x1010` 从 `[rdi+22]` 读 16 位，**零扩展**到 EAX，4 字节后加一，7 字节后返回。按公式，输入 −1 应得到 65536，不是 0。没有执行被分析的程序。
+
+| 版本 | 矩阵的普通首页 | 完整 JSON 含换行 |
+| --- | --- | --- |
+| 基线 `0b417b6` | `return mem16[meter + 22] + 1` | 150 字节 |
+| 初稿 `34b1738` | `return meter->delta[2][1] + 1`，丢了转换 | 151 字节 |
+| 两轮防护 `e9acf7f6`、`c6aba84d` | `return u16(meter->delta[2][1]) + 1` | 156 字节 |
+
+以上各版的标量均为 `return meter->delta + 1`，完整 JSON 同为 151 字节且逐字节相同。这是旧路径已有的限制，本次不改旧标量和自动一维数组。
+
+[合成表达式的命名](../../src/core/native_project.cpp) 只对新支持的有符号数组收紧。保留原本恰好包住一次读取的同宽转换，不给写入左值加转换。仅当完整直线函数的唯一 16 位 MOVZX 读与参数、成员路径和偏移相符，且后续只对返回寄存器做非负常量累加、每步不超过 INT32_MAX，才补 `u16(成员)`。字段名只描述存储，不能替代读取时的扩展。其余未证实的读取保留 `memN[...]`，仍可从 `fields` 查成员和宽度。
+
+复现时保存为 `meter-count-i16.c`，按上文方式分别构建基线、`34b1738` 和当前分支，设置 `$cli`。下述中间树标识用于区分实测版本，不是远端标签。重编后先用符号表和反汇编确认地址，不沿用示例地址。
+
+```c
+/* Offline, source-known accounting examples. No calls or external data. */
+struct MeterGrid {
+    unsigned batch;
+    short delta[3][4];
+};
+struct MeterSummary {
+    unsigned batch, cycle, count, rate, flags;
+    unsigned short channel;
+    short delta;
+};
+
+_Static_assert(sizeof(short) == 2, "two-byte element");
+_Static_assert(sizeof(unsigned) == 4, "four-byte result");
+_Static_assert(sizeof(((struct MeterGrid *)0)->delta[0]) == 8, "four columns");
+_Static_assert(sizeof(((struct MeterGrid *)0)->delta) == 24, "three rows");
+_Static_assert(__builtin_offsetof(struct MeterGrid, delta[2][1]) == 22, "matrix address");
+_Static_assert(__builtin_offsetof(struct MeterSummary, delta) == 22, "scalar address");
+
+unsigned grid_count(const struct MeterGrid *meter)
+{
+    return (unsigned)(unsigned short)meter->delta[2][1] + 1u;
+}
+
+unsigned summary_count(const struct MeterSummary *meter)
+{
+    return (unsigned)(unsigned short)meter->delta + 1u;
+}
+```
+
+```sh
+gcc-14 -std=c17 -O2 -fPIC -shared -gdwarf-5 -fno-lto -nostdlib meter-count-i16.c -o meter-count-i16.so
+readelf -Ws --debug-dump=info meter-count-i16.so
+objdump -d -Mintel meter-count-i16.so
+for addr in 1000 1010; do
+  DFA_CACHE=$(mktemp -d) "$cli" meter-count-i16.so --explain="$addr" --json --gpu=off
+done
+```
+
+初稿对应的工具未通过新增的 [DWARF 断言](../../tests/test_native_debug.py)（矩阵加 7）。第一轮防护树 `e9acf7f6ebfa7a61c694bac489c2860d9fd861a5` 仅重编 `native_project.cpp`，上文四项定向测试 **4/4**，零跳过，2.95 秒。独立复核者用该工具（SHA-256 `a36c23393344b3c8a7b4d3bc144e9e60616a127c9fd3167d13dd8b326c47de28`）复核矩阵和标量两问，每问新进程和临时缓存，未清系统页缓存。
+
+第二轮把保守回退覆盖到所有新支持的有符号整数数组，不增加算术推断。[Project 构造对照](../../tests/test_native_project.py) 第 14 条（`+0x10d0`）在第一轮工具上实测为 `return u64(u64(item->counts[2]) + 7)`。但写入 EAX 已清空 RAX 高半，若 i32 元素为 −1，正确值为 4294967302，不是 6。第二轮是 `return u64(u64(mem32[item + 16]) + 7)`，`fields` 仍为 `item->counts[2] +0x10 read32`，原始汇编不变。另有同宽显式转换、多次读取、越过整数提升上限、写入左值和无符号对照。
+
+第二轮树 `c6aba84d2832fc920d31c8b9273c821dc8cbfc1a` 仍仅重编 `native_project.cpp`。四项定向测试 **4/4**，零跳过，3.01 秒；工具 SHA-256 `042bba5f9b1deb3641c08b0903fc24032a8844390eb4d0441369beda0e8f277b`。这里的秒数不是查询延迟，仍未跑完整 55 项。
+
+独立复核者用第二轮工具重查五个普通首页。矩阵和标量与第一轮逐字节相同（156、151 字节），miniz 一问及配对 PE/PDB 两问与初稿逐字节相同（468、147、146 字节）。各问均正常退出；这些是完整 JSON 的 UTF-8 字节数，含末尾换行。

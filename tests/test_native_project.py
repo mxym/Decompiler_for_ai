@@ -186,6 +186,50 @@ def check_declared_arrays(exe, root):
         error = query("explain", error=True)
         assert "project line " in error and reason in error, (layout, error)
 
+    # Use different arithmetic from the DWARF case. A declaration describes
+    # storage, not the extension chosen by the caller of the loaded value.
+    word = "0f b7 41 0e "
+    byte = "0f b6 41 06 "
+    cases = (
+        ("u32 plus(Word* item)", word + "83 c0 05 c3", "return u16(item->samples[2]) + 5"),
+        ("u32 increment(Word* item)", word + "ff c0 c3", "return u16(item->samples[2]) + 1"),
+        ("u32 getter(Word* item)", word + "c3", "return u16(item->samples[2])"),
+        ("u32 signed_getter(Word* item)", "0f bf 41 0e c3", "return u32(i16(item->samples[2]))"),
+        ("u32 unsigned_sum(UWord* item)", word + "83 c0 05 c3", "return item->samples[2] + 5"),
+        ("u32 pair(Word* item)", word + "0f b7 51 0c 01 d0 c3", "return mem16[item + 14] + mem16[item + 12]"),
+        ("u32 excess(Word* item)", word + "05 01 00 ff 7f c3", "return u32(mem16[item + 14] + 0x7fff0001)"),
+        ("u32 conflict(Word* u16)", word + "83 c0 05 c3", "return mem16[u16 + 14] + 5"),
+        ("void put(Word* item)", "66 c7 41 0e 07 00 c3", "item->samples[2] = 7\nret"),
+        # No new byte-cast inference. Keep the raw byte unless the evaluator
+        # supplied an exact cast, and never cast a write destination.
+        ("u32 byte_sum(Byte* item)", byte + "83 c0 09 c3", "return mem8[item + 6] + 9"),
+        ("u32 byte_getter(Byte* item)", byte + "c3", "return u8(item->flags[2])"),
+        ("u32 byte_unsigned(UByte* item)", byte + "83 c0 09 c3", "return item->flags[2] + 9"),
+        ("void byte_put(Byte* item)", "c6 41 06 07 c3", "item->flags[2] = 7\nret"),
+        # The write to EAX zeroes the high half of RAX. A wider outer
+        # conversion alone would wrongly sign-extend a typed i32 name.
+        ("u64 widen(Count* item)", "8b 41 10 48 83 c0 07 c3", "return u64(u64(mem32[item + 16]) + 7)"),
+        ("u64 extend(Count* item)", "48 63 41 10 c3", "return u64(i32(item->counts[2]))"),
+        ("u64 read_wide(Amount* item)", "48 8b 41 10 c3", "return mem64[item + 16]"),
+        ("u64 unsigned_widen(UCount* item)", "8b 41 10 48 83 c0 07 c3", "return u64(u64(item->counts[2]) + 7)"),
+    )
+    raw, sites = program([bytes.fromhex(body) for _, body, _ in cases])
+    image.write_bytes(raw)
+    layouts = ("Word+10 i16 samples[4]\nUWord+10 u16 samples[4]\n"
+               "Byte+4 i8 flags[4]\nUByte+4 u8 flags[4]\n"
+               "Count+8 i32 counts[4]\nUCount+8 u32 counts[4]\nAmount+0 i64 totals[4]\n")
+    declarations = "".join(f"{site:x} {case[0]}\n" for site, case in zip(sites, cases))
+    project.write_text(declarations + layouts, encoding="utf-8")
+    for site, (declaration, _, expected) in zip(sites, cases):
+        reply = query("explain", site)
+        assert reply["lines"] == [{"rva": site, "text": expected}], (declaration, reply)
+    for i, evidence in ((0, "samples[2] +0xe read16"), (8, "samples[2] +0xe write16"),
+                        (9, "flags[2] +0x6 read8"), (12, "flags[2] +0x6 write8"),
+                        (13, "counts[2] +0x10 read32"), (15, "totals[2] +0x10 read64")):
+        site = sites[i]
+        assert query("fields", site)["lines"] == [{"rva": site, "text": "item->" + evidence}]
+        assert query("function-asm", site)["lines"] == query("function-asm", site, declared=False)["lines"]
+
 
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as tmp:

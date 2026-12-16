@@ -991,7 +991,7 @@ def matrix_budget_record(mode):
 
 
 def array_record(*, legacy=False, count=4, offset=4, width=2, issue=None, fp=0,
-                 dimensions=(), ordering=None, scalar_twin=False, untyped=False):
+                 dimensions=(), ordering=None, scalar_twin=False, untyped=False, signed_body=None):
     # Order has an embedded Line at +8. Line.data is a contiguous u16 array
     # beginning at +2. No array elements are materialized in this fixture.
     va = 0x140001020 if legacy else 0x401020
@@ -1039,7 +1039,13 @@ def array_record(*, legacy=False, count=4, offset=4, width=2, issue=None, fp=0,
     abbrev.append(0)
     info += bytes([1, 0x08 if issue in ("fortran", "explicit_zero") else 0x1d])
     scalar = len(info)
-    info += bytes([2, width if fp else 2, 7])
+    info += bytes([2, width if fp else 2, 5 if signed_body else 7])
+    result, length = scalar, 9
+    if signed_body:
+        # Actual signed word storage, separately declared unsigned result.
+        assert not legacy and not fp and width == 2 and len(signed_body) <= length
+        result, length = len(info), len(signed_body)
+        info += bytes([2, 4, 7])
     element = scalar
     if fp:
         element = len(info)
@@ -1071,7 +1077,7 @@ def array_record(*, legacy=False, count=4, offset=4, width=2, issue=None, fp=0,
     info += b"\x05Order\0" + u32(size+8) + b"\x06line\0" + u32(line) + b"\x08\0"
     pointer = len(info)
     info += b"\x07" + u32(order)
-    info += b"\x08rate\0" + u32(scalar) + struct.pack("<QI", va, 9)
+    info += b"\x08rate\0" + u32(result) + struct.pack("<QI", va, length)
     info += b"\x09order\0" + u32(pointer) + b"\0\0"
     info[:4] = u32(len(info)-4)
     sections = {} if untyped else {".debug_info": info, ".debug_abbrev": abbrev}
@@ -1079,6 +1085,10 @@ def array_record(*, legacy=False, count=4, offset=4, width=2, issue=None, fp=0,
     start = 0x420 if legacy else 0x220
     load = {1: b"\x0f\xb6", 2: b"\x0f\xb7", 4: b"\x8b", 8: b"\x48\x8b"}[width]
     body = load + bytes([0x81 if legacy else 0x87]) + u32(10+offset) + b"\xc3"
+    if signed_body:
+        body = signed_body
+        for size in (0x440, 0x540):
+            struct.pack_into("<Q", image, size, length)
     image[start:start+9] = body.ljust(9, b"\x90")
     return image
 
@@ -1840,6 +1850,23 @@ def check(exe, root):
         if delta == 6:
             pair.append((sample[0x220:0x229], raw))
     assert pair[0] == pair[1], pair
+
+    # A signed short read as unsigned before addition. For -1 the result
+    # is 65542, not 6. The conversion belongs on the cell, not the sum.
+    added = bytes.fromhex("0f b7 47 10 83 c0 07 c3")
+    matrix = array_record(count=6, dimensions=(2, 3), offset=6, signed_body=added)
+    expected = "return u16(order->line.data[1][0]) + 7"
+    assert query(matrix)["lines"] == [{"rva": 0x1020, "text": expected}]
+    assert query(matrix, "--fields=1020")["lines"] == [
+        {"rva": 0x1020, "text": "order->line.data[1][0] +0x10 read16"}]
+    asm = query(matrix, "--function-asm=1020")["lines"]
+    assert [row["rva"] for row in asm] == [0x1020, 0x1024, 0x1027], asm
+    bare = array_record(count=6, dimensions=(2, 3), offset=6, signed_body=added, untyped=True)
+    assert query(bare, "--function-asm=1020")["lines"] == asm
+    getter = bytes.fromhex("0f b7 47 10 c3")
+    for params, member in (({}, "data[3]"), ({"scalar_twin": True}, "value")):
+        existing = array_record(count=6, offset=6, signed_body=getter, **params)
+        assert query(existing)["lines"] == [{"rva": 0x1020, "text": f"return u16(order->line.{member})"}]
 
     # +0x12..+0x15 covers exactly the last two u16s. It is in bounds,
     # but a single 32-bit machine read cannot be named as either element.
