@@ -1742,6 +1742,38 @@ def check(exe, root):
     labels.write_text("1000 u32 total(Invoice* bill)\n1010 u32 net(Invoice* bill)\nInvoice+20 u32 paid\n")
     typed=query("--explain=net","--project="+str(labels))["lines"][0]["text"]
     assert "v0 = total(bill)" in typed and "v1 = bill->paid" in typed,typed
+    # EAX and the surviving pointer used at +1019 are distinct. Never
+    # mistake an original parameter, field, or callee for a local ID.
+    raw=query("--function-asm=net",project)["lines"]
+    for arg,target,member,result,loaded in (
+        ("v0","total","paid","v1","v2"),
+        ("v1","total","paid","v0","v2"),
+        ("v10","total","paid","v0","v1"),
+        ("v0","arg1","v0","v1","v2"),
+        ("v0","v1","v1","v2","v3"),
+        ("bill","total","paid","v0","v1"),
+    ):
+        labels.write_text(f"1000 u32 {target}(Invoice* bill)\n1010 u32 net(Invoice* {arg})\n"
+                          f"Invoice+20 u32 {member}\n")
+        rows=[f"{result} = {target}({arg})", f"{loaded} = {arg}->{member}",
+              f"return ({loaded} >= {result} ? 0 : u32({result} - {loaded}))"]
+        reply=query("--explain=net",project)
+        assert reply["lines"]==[{"rva":0x1014,"text":"\n".join(rows)}],reply
+        if arg!="v0" or target!="total":
+            continue
+        assert query("--function-asm=net",project)["lines"]==raw
+        assert {"rva":0x1019,"text":"v0->paid +0x14 read32"} in query("--fields=net",project)["lines"]
+        for order in (["explain","decompile"],["decompile","explain"]):
+            cmds=[mode+" net" for mode in order]+["explain net 1","next","asm @1 1","explain net"]
+            out=subprocess.check_output([exe,path,"--session",project],env=env,timeout=30,
+                                        input=("\n".join(cmds)+"\n").encode())
+            x,y,one,two,asm,again=map(json.loads,out.splitlines())
+            answers=dict(zip(order,(x,y)))
+            assert answers["explain"]["lines"]==again["lines"]==reply["lines"]
+            assert answers["decompile"]["lines"]==[{"rva":0x1014,"text":";\n".join(rows)+";"}]
+            assert one["lines"]==[{"rva":0x1014,"text":rows[0]}] and one["next_skip"]==1,one
+            assert two["lines"]==[{"rva":0x1019,"text":rows[1]}] and two["next_skip"]==2,two
+            assert asm["lines"][0]["rva"]==0x1019,asm
     for callee,caller in (
         ("8b 41 08 31 c9 c3",wrapper),                     # clobbered pointer
         ("8b 41 08 89 41 14 c3",wrapper),                  # callee writes through pointer

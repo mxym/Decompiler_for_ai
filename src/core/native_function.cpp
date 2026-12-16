@@ -5936,6 +5936,65 @@ static bool separate_cleanup(const FunctionCode &code,const ExceptionPaths &path
     return true;
 }
 
+// A successful call_result is still in the integer evaluator's grammar:
+// a single call binding, ordered read bindings, then the return. Reserve
+// caller names before argN is substituted, never in formatted pseudo-C.
+// Keep the entire callee spelling out of the operand walk, just as
+// Project::name_values does for its original "v0 = " binding.
+static std::string prepare_call_names(const Project &types,std::uint32_t start,std::span<NativeLine> rows) {
+    using View=std::string_view;
+    if (rows.size()<2 || types.mixed_read_names() || !rows.back().text.starts_with("return ")) return {};
+    std::vector<View> reserved;
+    for (unsigned i=0;;++i) {
+        const auto name=types.parameter(start,i).name;
+        if (name.empty()) break;
+        if (name.size()>1 && name.front()=='v' && name[1]>='0' && name[1]<='9') reserved.push_back(name);
+    }
+    if (reserved.empty()) return {};
+    const auto taken=[&](View name){return std::find(reserved.begin(),reserved.end(),name)!=reserved.end();};
+    bool collision=false;
+    const auto count=rows.size()-1;
+    for (std::size_t i=0;i<count;++i) {
+        const auto key="v"+std::to_string(i);
+        if (!rows[i].text.starts_with(key+(i ? " = mem" : " = "))) return {};
+        collision|=taken(key);
+    }
+    if (!collision) return {};
+    auto &binding=rows.front().text;
+    const auto open=binding.find('(');
+    if (open==View::npos || open<=5 || open!=binding.rfind('(') || !binding.ends_with(')')) return {};
+    reserved.push_back(View(binding).substr(5,open-5));
+    std::map<std::string,std::string,std::less<>> names;
+    unsigned next=0;
+    for (std::size_t i=0;i<count;++i) {
+        auto &name=names["v"+std::to_string(i)];
+        do {name="v"+std::to_string(next++);} while (taken(name));
+    }
+    // These operands are from evaluate_call_tail, before field, parameter
+    // or comment rendering. Replace complete generated IDs in one pass;
+    // a relocated v0 must not be relocated again as an original v1.
+    constexpr View word="_0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ";
+    for (auto &row:rows.subspan(1)) {
+        auto &text=row.text;
+        for (auto pos=text.find_first_of(word);pos!=text.npos;pos=text.find_first_of(word,pos)) {
+            const auto tail=View(text).substr(pos);
+            const auto token=tail.substr(0,tail.find_first_not_of(word));
+            const auto it=names.find(token);
+            if (it==names.end()) pos+=token.size();
+            else {
+                text.replace(pos,token.size(),it->second);
+                pos+=it->second.size();
+            }
+        }
+    }
+    if (names.at("v0")=="v0") return {};
+    // Keep the raw call target, not a prefix re-discovered after rewriting.
+    // Only its generated argument list needs the normal substitutions.
+    auto prefix=names.at("v0")+binding.substr(2,open-1);
+    binding.erase(0,open+1);
+    return prefix;
+}
+
 NativeAnswer explain_function(const Image &image, std::uint32_t start, std::optional<std::uint32_t> end,
                               NativeMode mode, std::uint32_t limit, std::uint32_t skip, RecentFunction *recent, bool fragment,
                               bool *large,BodyFormat format,const FlowListing *listing,FieldCache *cache,
@@ -6092,8 +6151,11 @@ NativeAnswer explain_function(const Image &image, std::uint32_t start, std::opti
         }
         if (!leaf && !width && !fp_width)
             fields=field_stores(code,start,image.sysv_abi(),image.project ? nullptr : &compact_fields);
-        if (!no_result && !fp_width && !leaf && fields.empty())
+        bool projected_call_result=false;
+        if (!no_result && !fp_width && !leaf && fields.empty()) {
             leaf=call_result(image,code,start,fields,width);
+            projected_call_result=leaf.has_value();
+        }
         if (!no_result && !fp_width && !leaf && fields.empty())
             leaf=scalar_flow(image,code,start,width,fields,compact_fields);
         if (leaf && width<64) narrow_result=width;
@@ -6104,8 +6166,11 @@ NativeAnswer explain_function(const Image &image, std::uint32_t start, std::opti
             compact_fields.clear();
             float_result={};
         }
-        if (types && pointer_return.empty() && !float_result.bits)
+        if (types && pointer_return.empty() && !float_result.bits) {
+            const auto prefix=projected_call_result && leaf ? prepare_call_names(*types,start,fields) : std::string{};
             types->name_values(start,code,fields,leaf ? &*leaf : nullptr);
+            if (!prefix.empty()) fields.front().text.insert(0,prefix);
+        }
         if (types && !compact_fields.empty())
             types->name_values(start,code,compact_fields,nullptr);
         if (recent)
