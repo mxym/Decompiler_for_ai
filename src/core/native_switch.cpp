@@ -316,11 +316,29 @@ unsigned bucket_shift(Window w,int compare,const Bits &index,std::uint32_t &firs
     return amount;
 }
 
+// A compiler may recompute a biased selector on the in-range edge.
+// Only LEA is repeatable here. Equal memory addresses would not make
+// two loads equal, and RIP itself changes between the instructions.
+bool same_index(Window w,const Bits &a,const Bits &b) {
+    if (a==b) return true;
+    if (a.definition<0 || b.definition<0 || a.mask!=b.mask) return false;
+    const auto &x=w[a.definition],&y=w[b.definition];
+    if (x.m!=ZYDIS_MNEMONIC_LEA || y.m!=x.m || x.address_width!=64 || y.address_width!=64 ||
+        x.a.size<32 || x.a.size!=y.a.size || (a.mask&~low(x.a.size))) return false;
+    const auto &u=x.b.mem,&v=y.b.mem;
+    const auto same=[&](ZydisRegister reg) {
+        return reg==ZYDIS_REGISTER_NONE || (ZydisRegisterGetClass(reg)==ZYDIS_REGCLASS_GPR64 &&
+            writer(w,a.definition,reg)==writer(w,b.definition,reg));
+    };
+    return u.base==v.base && u.index==v.index && u.scale==v.scale && u.disp.value==v.disp.value &&
+        same(u.base) && same(u.index);
+}
+
 bool checked_index(Window w,int compare,const Bits &index,unsigned count,std::uint32_t &first) {
     const auto &op=w[compare].a;
     if (high_byte(op.reg.value)) return false;
     const auto checked=value_before(w,compare,op.reg.value,low(op.size),first);
-    if (checked==index) return true;
+    if (same_index(w,checked,index)) return true;
     // Narrowing an already bounded operand is exact if the retained low
     // bits hold the entire accepted interval. Do not admit extra high bits.
     if (index.definition==checked.definition && index.source==checked.source &&
@@ -349,7 +367,7 @@ bool checked_index(Window w,int compare,const Bits &index,unsigned count,std::ui
     // through it. A load must be that very definition, not a second
     // read of the same address.
     const auto source=value_before(w,index.definition+1,ext.a.reg.value,low(ext.b.size),first);
-    return source==value_before(w,compare,op.reg.value,low(ext.b.size),first);
+    return same_index(w,source,value_before(w,compare,op.reg.value,low(ext.b.size),first));
 }
 
 std::string checked_memory_index(Window w,int compare,const Bits &index,unsigned count,std::uint32_t &first) {
@@ -1076,9 +1094,13 @@ std::optional<SwitchTable> resolve(const Image &image, Window w, std::uint32_t s
                 // The upper bits may have been cleared before a call, or
                 // by different writes on the initial path and a back edge.
                 // Require both matching low bits and a full-width bound.
-                if ((!fixed && (width!=4 || !same_base)) || remap || cmp.a.size>32 || high_byte(cmp.a.reg.value)) return {};
+                if ((!fixed && (width!=4 || !same_base)) || cmp.a.size>32 || high_byte(cmp.a.reg.value)) return {};
+                // A two-level lookup must prove the first subscript and
+                // a common base, before MOVZX overwrites the selector.
+                if (remap && (!shared_origin || selector_base!=base || !rva_table ||
+                              writer(w,selector_load,selector_base)!=writer(w,load,base))) return {};
                 const auto check=value_before(w,compare,cmp.a.reg.value,low(cmp.a.size),first);
-                const auto subscript=value_before(w,load,mem.mem.index,low(cmp.a.size),first);
+                const auto subscript=value_before(w,selector_load,selector_reg,low(cmp.a.size),first);
                 separate=check!=subscript;
                 if (separate && (!fixed || check.definition>=0 || subscript.definition>=0)) return {};
                 // In a large function with several tables the local CMP
@@ -1087,6 +1109,7 @@ std::optional<SwitchTable> resolve(const Image &image, Window w, std::uint32_t s
                 needs_bound_proof=!shifted && repeated && !separate;
                 computed=bounds({},needs_bound_proof);
                 if (!computed || computed->maximum>=count || (separate && computed->maximum+1!=count)) return {};
+                if (remap && computed->base!=*shared_origin) return {};
             }
             selector=ZydisRegisterGetString(cmp.a.reg.value);
         } else if (!biased) {
@@ -1212,8 +1235,10 @@ std::optional<SwitchTable> resolve(const Image &image, Window w, std::uint32_t s
     out.table_load=v.ip;
     out.remap_load=remap ? bound_ip : 0;
     out.partial_paths=prefix || needs_base_proof || needs_bound_proof || shared_origin.has_value();
+    // For a nonlocal selector, check both the base and the whole
+    // index again after adding back edges from the newly found arms.
     if (shared_origin && view==SwitchView::Cases)
-        out.loop=SwitchTable::Loop{selector_begin,bound_ip,*shared_origin,
+        out.loop=SwitchTable::Loop{computed ? bound_ip : selector_begin,bound_ip,*shared_origin,
             static_cast<unsigned>(ZydisRegisterGetId(selector_reg)),static_cast<unsigned>(ZydisRegisterGetId(base))};
     const bool hoisted=needs_base_proof || (first<selector_begin && selector_begin<v.ip);
     if (view==SwitchView::Cases && width==4 && !remap && same_base && (computed || same_selector || hoisted))
@@ -1316,7 +1341,7 @@ std::optional<SwitchTable> resolve(const Image &image, Window w, std::uint32_t s
         if (!verify_slots) break;
         const auto closed=bounds(out.targets);
         if (!closed || closed->base!=computed->base) return {};
-        if (closed->partial && (split_guard || masked_loop || remap || (!same_base && !fixed))) return {};
+        if (closed->partial && (split_guard || masked_loop || (remap && !shared_origin) || (!same_base && !fixed))) return {};
         if (proposed && *proposed && closed->maximum!=computed->maximum) return {};
         if (closed->maximum<count) {
             out.partial_paths=closed->partial;

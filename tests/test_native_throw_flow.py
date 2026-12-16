@@ -238,6 +238,16 @@ def check(exe, root):
         verify(f"chain-{i}", fixture(code, parent=parent), True)
         verify(f"caught-{i}", fixture(code, parent=parent, outer_frame=handler), False)
         verify(f"inner-catch-{i}", fixture(code, parent=parent, frame=handler), False)
+    # A conditional wrapper ends in a CALL to a second verified
+    # wrapper. The padding after the call conveys no return contract.
+    for i, pad in enumerate(("", "90", "cc", "90 cc", "cc cc")):
+        outer = bytes.fromhex("48 83 ec 28 85 c9 74 01 cc") + branch(0xe8, 0x1029, 0x1040) + bytes.fromhex(pad)
+        verify(f"dispatch-throw-{i}", fixture(wrapper("85 c9 74 01 cc"), parent=outer), True)
+        verify(f"dispatch-returns-{i}", fixture(wrapper("85 c9 74 01 c3"), parent=outer), False)
+        verify(f"dispatch-catch-{i}", fixture(leaf, parent=outer, outer_frame=handler), False)
+        verify(f"dispatch-handler-{i}", fixture(leaf, parent=outer, frame=handler), False)
+        verify(f"dispatch-import-{i}", fixture(leaf, parent=outer, dll="model.dll"), False)
+
     verify("delay", fixture(leaf, delayed=True), False)
     verify("other", fixture(leaf, dll="model.dll"), False)
     for i, (dll, name, stop) in enumerate((

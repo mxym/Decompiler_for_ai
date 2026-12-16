@@ -232,6 +232,13 @@ bool Image::matches_frame(std::uint32_t begin,std::uint32_t end,std::span<const 
     return layout && layout->row.end==end && contiguous_code(begin,layout->prologue);
 }
 
+bool Image::matches_primary_frame(std::uint32_t begin,std::uint32_t body,std::span<const FrameOp> proof) const {
+    if (proof.empty() || body<=begin) return false;
+    const auto layout=fixed_layout(*this,begin,proof);
+    return layout && layout->prologue==body-begin && layout->alloc_end==layout->prologue &&
+        contiguous_code(begin,layout->prologue);
+}
+
 bool Image::matches_cleanup_frame(std::uint32_t begin,std::uint32_t end,std::span<const FrameOp> proof) const {
     if (proof.empty()) return false;
     const auto layout=fixed_layout(*this,begin,proof,FrameCheck::Cleanup);

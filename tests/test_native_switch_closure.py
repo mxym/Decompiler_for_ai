@@ -251,6 +251,26 @@ def run(exe, root):
         emit(damaged, at, code)
         check(damaged, valid=False)
 
+    # SAVE_NONVOL and ALLOC_SMALL can share the offset at the end
+    # of the prologue. The second row describes a contiguous child.
+    home = tail.copy()
+    emit(home, 0, "48 89 6c 24 08 53 48 83 ec 20 4c 8d 05 ef 0f 00 00 0f b6 02 3c 01 77 67 "
+                  "0f b6 c0 49 63 04 80 4c 01 c0 ff e0")
+    emit(home, 0x34, "dc")
+    emit(home, 0x64, "af")
+    emit(home, 0x7f, "48 8b 6c 24 30 48 83 c4 20 5b eb 15")
+    struct.pack_into("<II", home, 0x98+136, 0x20c0, 36)
+    first = (0x1000, 0x100a, 0x2080)
+    struct.pack_into("<9I", home, 0x4c0, *first, 0x100a, 0x108b, 0x20a0, 0x10c0, 0x10c1, 0x2090)
+    home[0x480:0x48c] = bytes.fromhex("01 0a 04 00 0a 54 06 00 0a 32 06 30")
+    home[0x4a0:0x4b0] = bytes.fromhex("21 00 00 00")+struct.pack("<3I", *first)
+    check(home)
+    for at, value in ((0x204, 0x10), (0x205, 0x57), (0x287, 0x28), (0x288, 0x5e),
+                      (0x486, 0x07), (0x489, 0x42), (0x481, 9)):
+        damaged = home.copy()
+        damaged[at] = value
+        check(damaged, valid=False)
+
     # The first path through table A reaches B with RDX <= 1. A later
     # path extends that bound to 2. Read all three slots after convergence,
     # and reject the same graph when only EDX is checked on the later edge.

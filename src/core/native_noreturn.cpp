@@ -81,9 +81,9 @@ ControlStep control_step(std::span<const std::uint8_t> bytes,bool closed,std::ui
 }
 bool NoReturnCalls::candidate_tail(std::uint32_t entry,std::span<const std::uint8_t> code) const {
     for (auto n=code.size();n;--n) {
-        // A final direct CALL followed by alignment NOPs can lead into
-        // a group of helpers. This is only a filter for the full walk.
-        if (n>=5 && n<code.size() && code.size()-n<=8 && code[n-5]==0xe8 && code[n]==0x90) return true;
+        // A final direct CALL can delegate to another verified member.
+        // NOP / INT3 padding is not evidence that the callee stops.
+        if (n>=5 && code.size()-n<=8 && code[n-5]==0xe8) return true;
         if (n>=2 && code[n-2]==0xcd && code[n-1]==0x29 && windows_user_subsystem(image.pe.subsystem)) return true;
         const auto after=std::int64_t(entry)+static_cast<std::int64_t>(n);
         auto closes=[&](std::int32_t disp,bool jump) {
@@ -638,8 +638,8 @@ bool NoReturnCalls::closed_member(std::uint32_t entry,bool nested,
                             record(stop==Stop::None ? Stop::Exit : stop);
                             if (!cond) break;
                         } else if (!call) return false;
-                        if (call && step.length==5 && code[off]==0xe8 && size>after && size-after<=8 &&
-                            std::all_of(code.begin()+after,code.begin()+size,[](auto b){return b==0x90;})) {
+                        if (call && step.length==5 && code[off]==0xe8 && size-after<=8 &&
+                            std::all_of(code.begin()+after,code.begin()+size,[](auto b){return b==0x90 || b==0xcc;})) {
                             if (next || !target || (target>entry && target<range->end)) return false;
                             next=target;
                             break;
@@ -655,14 +655,13 @@ bool NoReturnCalls::closed_member(std::uint32_t entry,bool nested,
             off=after;
         }
     }
-    if ((resumed || effect==Stop::Unwind) && !throw_leaves_frame(image,entry,range->end)) return false;
-    if (nested || next) {
-        // Never carry a proof across a possible local catch, a chained
-        // unwind row, an inferred boundary or inconsistent stack data.
-        if (range->handler_data || range->entry!=entry || range->entry_end!=range->end) return false;
-        const auto frame=image.fixed_stack_allocation(range->end-1);
-        if (!frame || frame->begin!=entry || frame->end!=range->end) return false;
-    }
+    // No stack coordinates cross a wrapper boundary. Validate the
+    // standalone unwind record and the actual allocation even if the
+    // compiler reports several home saves at the offset of the SUB.
+    if ((nested || next) && (range->handler_data || range->entry!=entry || range->entry_end!=range->end))
+        return false;
+    if ((resumed || effect==Stop::Unwind || nested || next) && !throw_leaves_frame(image,entry,range->end))
+        return false;
     return true;
 }
 

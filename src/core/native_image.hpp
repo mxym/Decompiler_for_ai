@@ -105,6 +105,9 @@ struct Image {
         unsigned end, reg, value; // Instruction end, register id, byte count or slot relative to the final RSP.
     };
     bool matches_frame(std::uint32_t begin,std::uint32_t end,std::span<const FrameOp> proof) const;
+    // Check only the entry's physical prologue, even if the logical
+    // function also has contiguous chained runtime records.
+    bool matches_primary_frame(std::uint32_t begin,std::uint32_t body,std::span<const FrameOp> proof) const;
     // Normal-flow display only, after proving the cleanup roots separate.
     bool matches_cleanup_frame(std::uint32_t begin,std::uint32_t end,std::span<const FrameOp> proof) const;
     std::optional<RuntimePiece> handler_record(std::uint32_t begin,std::uint32_t end,std::uint32_t unwind) const;

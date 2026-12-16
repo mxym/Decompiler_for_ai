@@ -46,6 +46,15 @@ struct State {
     std::array<Value,16> regs{};
     Compare compare;
     unsigned restoring=0;
+    // For these registers a nonnegative low dword implies zero high
+    // bits. A 32-bit compare alone never establishes that relation.
+    unsigned extended32=0;
+    void narrow(unsigned i,std::uint64_t limit) {
+        auto &reg=regs[i];
+        reg.constrain(limit,32);
+        if ((extended32&(1u<<i)) && reg.low_maximum<=INT32_MAX)
+            reg.constrain(reg.low_maximum,64);
+    }
     bool merge(const State &other,unsigned back_edges,unsigned rows) {
         bool changed=false;
         for (unsigned i=0;i<regs.size();++i) {
@@ -60,6 +69,10 @@ struct State {
                 changed=true;
             }
             if (old.rva!=unknown_rva && old.rva!=added.rva) { old.rva=unknown_rva; changed=true; }
+        }
+        if (extended32&~other.extended32) {
+            extended32&=other.extended32;
+            changed=true;
         }
         if (compare.reg>=0 && compare!=other.compare) { compare={}; changed=true; }
         if (restoring && restoring!=other.restoring) { restoring=0; changed=true; }
@@ -169,13 +182,13 @@ struct ExtendedState : State {
     bool contains(unsigned reg,std::uint32_t x) const {
         return x>=lower[reg] && x<=regs[reg].low_maximum && values[reg].allows(x);
     }
-    // Refine a copy only in its low dword. Value::constrain can also
-    // narrow a complete address when its high bits were already zero.
+    // A low-dword equality applies to all its copies. Only copies with
+    // independent extension evidence may also narrow the full address.
     bool select(unsigned group,std::uint32_t x) {
         for (unsigned i=0;i<regs.size();++i) if (group&(1u<<i)) {
             if (!contains(i,x)) return false;
             lower[i]=x;
-            regs[i].constrain(x,32);
+            narrow(i,x);
             values[i]={};
         }
         return true;
@@ -630,6 +643,7 @@ void update(S &s,const Image &image,std::uint32_t ip,const ZydisDecodedInstructi
             if (!all && nonvolatile_gpr(ZydisRegisterEncode(ZYDIS_REGCLASS_GPR64,i),image.sysv_abi())) continue;
             if (!all && s.regs[i].rva!=unknown_rva && calls.keeps_address(image,ip,ins,i)) continue;
             s.regs[i]={};
+            s.extended32&=~(1u<<i);
             if constexpr (extended) s.forget(i);
         }
         if (all) return;
@@ -674,6 +688,17 @@ void update(S &s,const Image &image,std::uint32_t ip,const ZydisDecodedInstructi
         const auto reg=number(v[i]);
         if (reg<0 || !(v[i].actions & ZYDIS_OPERAND_ACTION_MASK_WRITE)) continue;
         const bool written=i==0 && reg==result;
+        bool extended_value=written && value.maximum<=UINT32_MAX;
+        if (written && v[0].size==64) {
+            if ((ins.mnemonic==ZYDIS_MNEMONIC_MOVSX || ins.mnemonic==ZYDIS_MNEMONIC_MOVSXD) && v[1].size<=32)
+                extended_value=true;
+            else if (ins.mnemonic==ZYDIS_MNEMONIC_MOV) {
+                const auto src=number(v[1]);
+                if (src>=0 && (s.extended32&(1u<<src))) extended_value=true;
+            }
+        }
+        if (extended_value || (ins.mnemonic==ZYDIS_MNEMONIC_CDQE && reg==0)) s.extended32|=1u<<reg;
+        else s.extended32&=~(1u<<reg);
         s.regs[reg]=written ? value : Value{};
         if constexpr (extended) {
             if (!written || copy!=reg) s.forget(reg);
@@ -719,7 +744,7 @@ bool refine(ExtendedState &s,ZydisMnemonic branch,bool taken) {
         if (cmp.reg<0 || cmp.width!=32 || cmp.limit>INT32_MAX) return true;
         const bool lower=taken==(order==ZYDIS_MNEMONIC_JNB || order==ZYDIS_MNEMONIC_JNBE);
         if (!lower && s.regs[cmp.reg].low_maximum>INT32_MAX) return true;
-        s.regs[cmp.reg].constrain(INT32_MAX,32);
+        s.narrow(cmp.reg,INT32_MAX);
         branch=order;
     }
     const auto accept=branch_mask(branch);
@@ -757,7 +782,7 @@ bool refine(ExtendedState &s,ZydisMnemonic branch,bool taken) {
             }
             if (!filtered.count) return false;
             lo=filtered.items[0];
-            value.constrain(filtered.items[filtered.size()-1],32);
+            s.narrow(i,filtered.items[filtered.size()-1]);
             set=filtered.count==1 ? Values{} : filtered;
             continue;
         }
@@ -766,7 +791,7 @@ bool refine(ExtendedState &s,ZydisMnemonic branch,bool taken) {
         if (low>value.low_maximum) return false;
         lo=std::max(lo,static_cast<std::uint32_t>(low));
         if (!whole) continue;
-        value.constrain(high,32);
+        s.narrow(i,high);
         if (!equal && below && above && cmp.limit>=lo && cmp.limit<=value.low_maximum)
             set.insert(static_cast<std::uint32_t>(cmp.limit),true);
         while (!set.allows(lo)) {
@@ -775,7 +800,7 @@ bool refine(ExtendedState &s,ZydisMnemonic branch,bool taken) {
         }
         while (!set.allows(value.low_maximum)) {
             if (lo>=value.low_maximum) return false;
-            value.constrain(value.low_maximum-1,32);
+            s.narrow(i,value.low_maximum-1);
         }
         if (lo>value.low_maximum) return false;
     }
@@ -797,7 +822,8 @@ bool refine(State &s,ZydisMnemonic branch,bool taken) {
         // A narrow comparison also bounds the entire index if its upper
         // bits are already zero (e.g. MOVZX eax,byte ptr [...]; CMP al,N).
         if (operand.maximum<=mask(cmp.width)) operand.constrain(cmp.narrow,64);
-    } else operand.constrain(cmp.limit-!inclusive,cmp.width);
+    } else if (cmp.width==32) s.narrow(cmp.reg,cmp.limit-!inclusive);
+    else operand.constrain(cmp.limit-!inclusive,cmp.width);
     return true;
 }
 
@@ -858,12 +884,68 @@ struct Frame {
         }
         return {};
     }
+    // MSVC may save home registers before the pushes and record all
+    // stores at the final SUB. A chained fragment shares the primary
+    // prologue. Require an exact match with that record before using
+    // a restored external jump as an exit in the switch proof.
+    bool primary_frame=false;
+    static Frame primary(const Image &image,std::uint32_t start,std::uint32_t end,std::uint32_t jump) {
+        const auto owner=image.runtime_piece(jump);
+        if (!owner || owner->entry!=start || owner->entry_end!=end || !owner->win64_unwind ||
+            owner->handler_data || owner->begin!=start || owner->end!=end) return {};
+        using Op=Image::FrameOp;
+        std::array<Op,9> proof;
+        Frame f{};
+        unsigned used=0,slots=0;
+        auto ip=start;
+        for (unsigned i=0;i<proof.size() && ip<owner->entry_end;++i) {
+            ZydisDecodedInstruction ins;
+            ZydisDecodedOperand v[ZYDIS_MAX_OPERAND_COUNT_VISIBLE];
+            if (!intel_decoder().read(image.at(ip,true),ins,v) || ins.length>owner->entry_end-ip) return {};
+            ip+=ins.length;
+            const auto &a=v[0],&b=v[1];
+            if (ins.mnemonic==ZYDIS_MNEMONIC_SUB && number(a)>=0 && a.reg.value==ZYDIS_REGISTER_RSP &&
+                b.type==ZYDIS_OPERAND_TYPE_IMMEDIATE && b.imm.value.u && b.imm.value.u<=65536) {
+                f.bytes=static_cast<unsigned>(b.imm.value.u);
+                const auto depth=8*f.count+f.bytes;
+                if (!f.count || depth%16!=8) return {};
+                proof[i]={Op::Allocate,ip-start,0,f.bytes};
+                for (unsigned j=0;j<i;++j) if (proof[j].kind==Op::Save) proof[j].value+=depth;
+                if (!image.matches_primary_frame(start,ip,std::span(proof).first(i+1))) return {};
+                f.begin=start;
+                f.body=ip;
+                f.primary_frame=true;
+                return f;
+            }
+            const bool push=ins.mnemonic==ZYDIS_MNEMONIC_PUSH;
+            const auto &src=push ? a : b;
+            if (number(src)<0 || src.size!=64 || !win64_nonvolatile_gpr(src.reg.value)) return {};
+            const auto r=static_cast<unsigned>(number(src));
+            if (used&(1u<<r)) return {};
+            used|=1u<<r;
+            if (push) {
+                if (f.count==f.saved.size()) return {};
+                f.saved[f.count++]=src.reg.value;
+                proof[i]={Op::Push,ip-start,r,0};
+            } else {
+                if (f.count || ins.mnemonic!=ZYDIS_MNEMONIC_MOV || !frame_slot(a,ins.address_width) ||
+                    a.mem.base!=ZYDIS_REGISTER_RSP || a.size!=64 || a.mem.disp.value<8 ||
+                    a.mem.disp.value>32 || a.mem.disp.value%8) return {};
+                const auto off=static_cast<unsigned>(a.mem.disp.value);
+                if (slots&(1u<<(off/8))) return {};
+                slots|=1u<<(off/8);
+                proof[i]={Op::Save,ip-start,r,off};
+            }
+        }
+        return {};
+    }
+
     static Frame read(const Image &image,std::uint32_t start,std::uint32_t end,std::uint32_t jump) {
         Frame f{};
         if (image.go_code(start)) return {};
         if (image.sysv_abi()) return sysv(image,start,end);
         const auto layout=image.fixed_stack_allocation(jump);
-        if (!layout || layout->begin!=start || layout->end!=end) return {};
+        if (!layout || layout->begin!=start || layout->end!=end) return primary(image,start,end,jump);
         for (auto ip=start;ip<layout->body;) {
             ZydisDecodedInstruction ins;
             ZydisDecodedOperand v[ZYDIS_MAX_OPERAND_COUNT_VISIBLE];
@@ -897,7 +979,7 @@ struct Frame {
                     return !(slots&1) && ins.meta.branch_type==ZYDIS_BRANCH_TYPE_NEAR &&
                            ins.operand_width==64 ? n : 0;
                 if (ins.mnemonic==ZYDIS_MNEMONIC_PUSH && ins.operand_width==64)
-                    return slots<max_slots ? n-1 : 0;
+                    return !primary_frame && slots<max_slots ? n-1 : 0;
                 const bool discard=ins.mnemonic==ZYDIS_MNEMONIC_POP && number(v[0])>=0 &&
                     v[0].size==64 && v[0].reg.value!=ZYDIS_REGISTER_RSP && !nonvolatile_gpr(v[0].reg.value,true);
                 if (slots && discard) return n+1;

@@ -245,6 +245,46 @@ def run(exe, root):
         struct.pack_into("<ii", data, 0x400, 0x1048 - 0x2000 - bias, 0x1050 - 0x2000 - bias)
         return data, 0x1000 + len(code) - (3 if combine.endswith("41 ff e0") else 2)
 
+    # A producer in an earlier block is not part of the straight-line
+    # table pattern. On the unsigned in-range edge the checked low dword
+    # determines the entire index, if every predecessor extended it.
+    for producer in ("48 63 ca", "48 63 0a", "48 0f be 0a", "48 0f bf 0a",
+                     "48 63 02 48 89 c1", "48 98 48 89 c1", "48 63 c9 0f 94 c1"):
+        check(*relative(prefix=producer+" eb 02 cc cc", after=""), cases=targets[:2])
+    for producer in ("48 89 d1", "48 63 ca 48 89 d1", "48 63 ca 48 c1 e1 20",
+                     "48 63 ca 48 b9 01 00 00 00 01 00 00 00", "48 63 ca e8 64 00 00 00"):
+        check(*relative(prefix=producer+" eb 02 cc cc", after=""), valid=False)
+    for other, valid in (("48 63 ca", True), ("89 d1 90", True), ("48 89 d1", False)):
+        prefix = "45 85 c0 75 05 48 63 0a eb 03 "+other+" eb 02 cc cc"
+        check(*relative(prefix=prefix, after=""), valid=valid, cases=targets[:2] if valid else ())
+    # A sub-dword test still admits a negative sign-extended input.
+    check(*relative(prefix="48 63 ca eb 02 cc cc", compare="66 83 f9", after=""), valid=False)
+    data, jump = relative(prefix="48 63 ca eb 02 cc cc", after="")
+    data[0x248:0x24d] = bytes.fromhex("48 89 d1 eb ba")  # back to CMP with arbitrary high bits
+    incomplete(data)
+
+    # Here R8 and the full selector are both established outside the
+    # block. Check the subscript of the first read, before MOVZX replaces
+    # it with the physical row index for the second table.
+    for producer, valid in (("48 63 c1", True), ("48 89 c8", False)):
+        data, jump = shared_base()
+        data[0x209:0x210] = bytes.fromhex(producer+" eb 02 cc cc")
+        data[0x215:0x217] = bytes.fromhex("90 90")
+        check(data, jump, valid=valid, cases=cases if valid else ())
+
+    # Repeating a biased index after the guard is exact only with the
+    # same register definitions. Neither a second read nor RIP qualifies.
+    for left, right, valid in (
+            ("8d 41 ec", "8d 41 ec", True), ("8d 41 ec", "8d 51 ec", True),
+            ("8d 44 51 ec", "8d 44 51 ec", True),
+            ("8d 41 ec", "8d 41 ed", False), ("8d 41 ec", "8d 42 ec", False),
+            ("8d 41 ec", "8b ca 8d 41 ec", False), ("8d 41 ec", "8d 40 ec", False),
+            ("8d 44 51 ec", "8d 44 91 ec", False), ("8d 44 51 ec", "8b d1 8d 44 51 ec", False),
+            ("8d 05 10 00 00 00", "8d 05 10 00 00 00", False)):
+        guard = left+f" 83 f8 05 77 {0x40-len(bytes.fromhex(left))-5:02x}"
+        copy = right+(" 48 63 c2" if right.startswith("8d 51") else " 48 98")
+        check(*compressed(guard=guard, copy=copy), valid=valid, cases=cases if valid else ())
+
     for args in (dict(before="4c 8d 52 08 89 c9 90", after=""), dict(after="0f b6 c9"),
                  dict(before="0f b7 c9", after=""), dict(combine="49 01 c0 41 ff e0"),
                  dict(combine="49 8d 54 00 04 ff e2", bias=4),
