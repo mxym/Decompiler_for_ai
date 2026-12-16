@@ -20,15 +20,50 @@ bool adjust(const FunctionOp &op,ZydisMnemonic m) {
            op.ops[1].imm.value.u<=4096 && !(op.ops[1].imm.value.u%8);
 }
 
-struct Effects {
-    unsigned inputs=0,result=0;
-    U32 written=0;
-};
+// A helper spilling its inputs can still be register-only from the
+// caller's perspective. Check the whole integer subset, including
+// implicit reads. No escapes, external memory, or hidden flag inputs.
+bool home_operation(const ZydisDecodedInstruction &ins) {
+    if (ins.address_width!=64 || ins.encoding!=ZYDIS_INSTRUCTION_ENCODING_LEGACY ||
+        (ins.attributes&(ZYDIS_ATTRIB_HAS_LOCK|ZYDIS_ATTRIB_HAS_SEGMENT))) return false;
+    switch (ins.mnemonic) {
+    case ZYDIS_MNEMONIC_MOV: case ZYDIS_MNEMONIC_MOVZX: case ZYDIS_MNEMONIC_MOVSX:
+    case ZYDIS_MNEMONIC_MOVSXD: case ZYDIS_MNEMONIC_LEA: case ZYDIS_MNEMONIC_INC:
+    case ZYDIS_MNEMONIC_DEC: case ZYDIS_MNEMONIC_NEG: case ZYDIS_MNEMONIC_NOT:
+    case ZYDIS_MNEMONIC_ADD: case ZYDIS_MNEMONIC_SUB: case ZYDIS_MNEMONIC_AND:
+    case ZYDIS_MNEMONIC_OR: case ZYDIS_MNEMONIC_XOR: case ZYDIS_MNEMONIC_SHL:
+    case ZYDIS_MNEMONIC_SHR: case ZYDIS_MNEMONIC_SAR: return true;
+    case ZYDIS_MNEMONIC_IMUL: return ins.operand_count_visible>=2;
+    default:return false;
+    }
+}
 
-// A direct call is eligible only if the existing evaluator can account for
-// the entire callee, including every load. Record reads before definitions
-// instead of guessing the arity from the caller's register assignments.
-std::optional<Effects> inspect(const Image &image,U32 target) {
+} // namespace
+
+bool IncomingHomes::save(const FunctionOp &op) {
+    if (op.ins.mnemonic!=ZYDIS_MNEMONIC_MOV || op.ins.operand_count_visible!=2 ||
+        (op.ins.attributes&ZYDIS_ATTRIB_HAS_SEGMENT)) return false;
+    const auto &dst=op.ops[0],&src=op.ops[1];
+    if (!frame_slot(dst,op.ins.address_width) || dst.mem.base!=ZYDIS_REGISTER_RSP ||
+        src.type!=ZYDIS_OPERAND_TYPE_REGISTER || (src.reg.value>=ZYDIS_REGISTER_AH && src.reg.value<=ZYDIS_REGISTER_BH) ||
+        src.size!=dst.size || src.size>64) return false;
+    const auto off=dst.mem.disp.value;
+    if (off<8 || off>32 || off%8) return false;
+    const auto i=static_cast<unsigned>(off/8-1);
+    if (full(src.reg.value)!=windows[i] || bits[i]) return false;
+    bits[i]=src.size;
+    return true;
+}
+
+bool IncomingHomes::contains(const ZydisDecodedOperand &memory) const {
+    if (!frame_slot(memory,64) || memory.mem.base!=ZYDIS_REGISTER_RSP) return false;
+    const auto off=memory.mem.disp.value;
+    return off>=8 && off<40 && (off%8)*8+memory.size<=bits[off/8-1];
+}
+
+// Require a complete integer leaf or a helper with private home slots.
+// Record reads before definitions rather than counting caller assignments.
+std::optional<RegisterLeaf> register_leaf(const Image &image,U32 target) {
     if (image.go_code(target) || (!image.sysv_abi() && image.vectorcall_entry(target))) return {};
     auto bytes=image.at(target,true);
     if (bytes.empty()) return {};
@@ -36,21 +71,27 @@ std::optional<Effects> inspect(const Image &image,U32 target) {
         if (bounds->first!=target || bounds->second<=target || bounds->second-target>bytes.size()) return {};
         bytes=bytes.first(bounds->second-target);
     } else bytes=bytes.first(std::min<std::size_t>(bytes.size(),image.inferred_length(target,256)));
-    Effects effects;
+    RegisterLeaf effects;
     std::array<std::byte,4096> arena;
     std::pmr::monotonic_buffer_resource storage(arena.data(),arena.size());
     FunctionCode leaf(&storage);
     const auto args=image.sysv_abi() ? std::span<const Reg>(unix_args) : std::span<const Reg>(windows);
-    const auto input=[&](Reg r) {
+    const auto input=[&](Reg r,unsigned width) {
+        // AH..BH cannot be recovered from a low-byte argument.
+        if (r>=ZYDIS_REGISTER_AH && r<=ZYDIS_REGISTER_BH) width=16;
         r=full(r);
         if (r==ZYDIS_REGISTER_NONE) return true;
         if (!gpr(r)) return false;
         if (effects.written&(1u<<id(r))) return true;
         const auto it=std::find(args.begin(),args.end(),r);
         if (it==args.end()) return false;
-        effects.inputs|=1u<<(it-args.begin());
+        const auto index=it-args.begin();
+        effects.inputs|=1u<<index;
+        effects.widths[index]=std::max(effects.widths[index],width);
         return true;
     };
+    IncomingHomes homes;
+    bool home_prefix=!image.sysv_abi(),spilled=false;
     U32 ip=target;
     while (!bytes.empty() && leaf.ops.size()<32) {
         auto &op=leaf.ops[ip];
@@ -60,38 +101,65 @@ std::optional<Effects> inspect(const Image &image,U32 target) {
         const auto &ins=op.ins;
         std::copy_n(operands,ins.operand_count_visible,op.ops);
         if (ins.mnemonic==ZYDIS_MNEMONIC_RET) {
-            if (ins.operand_count_visible || !effects.result ||
-                (effects.inputs&(effects.inputs+1))!=0) return {};
+            if (ins.operand_count_visible || !effects.result || ins.operand_width!=64 ||
+                ins.meta.branch_type!=ZYDIS_BRANCH_TYPE_NEAR || (effects.inputs&(effects.inputs+1))!=0 ||
+                !image.contiguous_code(target,ip-target+ins.length)) return {};
+            if (spilled) return effects;
             std::vector<NativeLine> fields;
             if (leaf_return(leaf,target,image.sysv_abi(),fields)) return effects;
             return {};
         }
         if (ins.meta.category==ZYDIS_CATEGORY_CALL || ins.meta.category==ZYDIS_CATEGORY_COND_BR ||
             ins.meta.category==ZYDIS_CATEGORY_UNCOND_BR) return {};
+        const bool save=home_prefix && homes.save(op);
+        home_prefix=save;
+        spilled|=save;
+        if (spilled && !home_operation(ins)) return {};
         const bool frame=(ins.mnemonic==ZYDIS_MNEMONIC_PUSH || ins.mnemonic==ZYDIS_MNEMONIC_POP) &&
                          reg(operands[0],ZYDIS_REGISTER_RBP);
         const bool setup=ins.mnemonic==ZYDIS_MNEMONIC_MOV && reg(operands[0],ZYDIS_REGISTER_RBP) &&
                          reg(operands[1],ZYDIS_REGISTER_RSP);
+        if (spilled && setup) return {};
         if (!frame && !setup) {
             const bool zero=(ins.mnemonic==ZYDIS_MNEMONIC_XOR || ins.mnemonic==ZYDIS_MNEMONIC_SUB) &&
                 operands[0].type==ZYDIS_OPERAND_TYPE_REGISTER && reg(operands[1],operands[0].reg.value) &&
                 operands[0].size>=32;
-            for (unsigned i=0;i<ins.operand_count_visible;++i) {
+            // A hidden read (e.g. the accumulator of a multiply)
+            // counts just as much as a printed source. For LEA only
+            // the low destination bits participate in the sum.
+            for (unsigned i=0;i<ins.operand_count;++i) {
                 const auto &v=operands[i];
                 if (v.type==ZYDIS_OPERAND_TYPE_MEMORY) {
-                    if ((v.actions&ZYDIS_OPERAND_ACTION_MASK_WRITE) || !input(v.mem.base) || !input(v.mem.index)) return {};
+                    if (spilled && ins.mnemonic!=ZYDIS_MNEMONIC_LEA) {
+                        if (save && !i) continue;
+                        if ((v.actions&ZYDIS_OPERAND_ACTION_MASK_WRITE) || !homes.contains(v)) return {};
+                        continue;
+                    }
+                    const auto bits=ins.mnemonic==ZYDIS_MNEMONIC_LEA ?
+                        std::min<unsigned>(ins.address_width,operands[0].size) : ins.address_width;
+                    if ((v.actions&ZYDIS_OPERAND_ACTION_MASK_WRITE) ||
+                        !input(v.mem.base,bits) || !input(v.mem.index,bits)) return {};
                 } else if (v.type==ZYDIS_OPERAND_TYPE_REGISTER && !zero &&
-                           (v.actions&ZYDIS_OPERAND_ACTION_MASK_READ) && !input(v.reg.value)) return {};
+                           (v.actions&ZYDIS_OPERAND_ACTION_MASK_READ) &&
+                           (i<ins.operand_count_visible || gpr(full(v.reg.value))) &&
+                           !input(v.reg.value,v.size)) return {};
             }
             for (unsigned i=0;i<ins.operand_count;++i) {
                 const auto &v=operands[i];
                 if (v.type!=ZYDIS_OPERAND_TYPE_REGISTER || !(v.actions&ZYDIS_OPERAND_ACTION_MASK_WRITE)) continue;
                 const Reg dest=full(v.reg.value);
-                if (!gpr(dest)) continue;
+                if (!gpr(dest)) {
+                    if (spilled && i<ins.operand_count_visible) return {};
+                    continue;
+                }
                 if (nonvolatile_gpr(dest,image.sysv_abi()) || dest==ZYDIS_REGISTER_RSP) return {};
-                if (v.size<32 && !(effects.written&(1u<<id(dest)))) return {};
+                // A first partial or conditional definition can pass
+                // old bits back to the caller. Do not call them dead.
+                if ((v.size<32 || (v.actions&ZYDIS_OPERAND_ACTION_CONDWRITE)) &&
+                    !(effects.written&(1u<<id(dest)))) return {};
                 effects.written|=1u<<id(dest);
-                if (dest==ZYDIS_REGISTER_RAX && v.size>=32) effects.result=v.size;
+                if (dest==ZYDIS_REGISTER_RAX && v.size>=32 &&
+                    (v.size==64 || !(v.actions&ZYDIS_OPERAND_ACTION_CONDWRITE))) effects.result=v.size;
             }
         }
         ip+=ins.length;
@@ -100,6 +168,7 @@ std::optional<Effects> inspect(const Image &image,U32 target) {
     return {};
 }
 
+namespace {
 bool stack_operand(const FunctionOp &op) {
     for (unsigned i=0;i<op.ins.operand_count_visible;++i) {
         const auto &v=op.ops[i];
@@ -198,7 +267,7 @@ std::optional<std::string> call_result(const Image &image,const FunctionCode &co
         else return {};
     }
     if (!closing || !updates_result || frame.first>=frame.end || !saved.empty() || allocated) return {};
-    const auto effects=inspect(image,target);
+    const auto effects=register_leaf(image,target);
     if (!effects) return {};
     frame.result_bits=effects->result;
     frame.caller_bits=caller_bits;

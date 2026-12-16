@@ -216,6 +216,81 @@ def check_flow(exe, path):
     assert "push rbp" in text(rows[5]) and "imul" in text(rows[5]) and text(rows[6]) == d
 
 
+def check_call_values(exe, path):
+    # The actual helper, not the caller's last MOV, determines which
+    # values go into an argument list. Cover all permutations, including
+    # copies of incoming Win64 slots made before stack allocation.
+    from itertools import permutations
+    begin, end = "48 83 ec 28 ", " 48 83 c4 28 c3"
+    call = " e8 00 00 00 00 "
+    add = " 48 ff c0 "
+    pair = "48 8d 04 51 c3"
+    four = bytes.fromhex("48 8d 04 51 4c 01 c0 4c 01 c8 c3")
+    moves = ("48 8b 4c 24", "48 8b 54 24", "4c 8b 44 24", "4c 8b 4c 24")
+    prefix = "4c 89 4c 24 20 4c 89 44 24 18 48 89 54 24 10 48 89 4c 24 08 "
+    orders = list(permutations(range(4)))
+    code = []
+    for order in orders:
+        args = " ".join(f"{mov} {48+8*i:02x}" for mov, i in zip(moves, order))
+        code.append(bytearray.fromhex(prefix+begin+args+call+add+end))
+    ips = install(path, [four]+code)
+    for ip, part in zip(ips[1:], code):
+        pos = part.index(b"\xe8")+1
+        struct.pack_into("<i", part, pos, ips[0]-ip-pos-4)
+    assert ips == install(path, [four]+code)
+    rows = query(exe, path, [f"explain {ip:x}" for ip in ips[1:]] +
+                 [f"decompile {ips[2]:x}", f"function-asm {ips[2]:x} 100"])
+    for r, order in zip(rows, orders):
+        args = ",".join(f"arg{i+1}" for i in order)
+        assert text(r) == f"return u64(sub_{ips[0]:x}({args}) + 1)", (order, r)
+    assert "rcx=arg1, rdx=arg2, r8=arg4, r9=arg3" in text(rows[-2]), rows[-2]
+    assert "mov r9, [rsp+0x40]" in text(rows[-1]), rows[-1]
+
+    swap = begin+"48 89 c8 48 89 d1 48 89 c2"+call+add+end
+    home = "48 89 54 24 10 48 89 4c 24 08 48 8b 44 24 08 48 03 44 24 10 c3"
+    for inner in (pair, home):
+        for moves in (swap, begin+"48 87 d1"+call+add+end):
+            row = call_body(exe, path, moves, inner)
+            assert "(arg2,arg1) + 1)" in row, row
+    # Both dword destinations acquire zero-extended values. An XCHG
+    # through memory, even a stack slot, is never a register shuffle.
+    row = call_body(exe, path, begin+"87 d1"+call+add+end, pair)
+    assert "u32(arg2)" in row and "u32(arg1)" in row, row
+    row = call_body(exe, path, begin+"48 87 11"+call+add+end, pair)
+    assert "xchg" in row and "sub_" not in row, row
+    for inner, what in (("8d 04 51 c3", "(u32(arg2),u32(arg1))"),
+                        ("0f b6 c5 c3", "(u16(arg2))")):  # CH, not CL
+        row = call_body(exe, path, swap, inner)
+        assert what in row, row
+    # R10 survives only one of these callees. A helper can read memory,
+    # but two equal-looking caller loads separated by a store stay apart.
+    temp = begin+"49 89 d2 48 8b 09"+call+"4c 01 d0"+end
+    saved = "48 89 5c 24 08 "+begin+"48 89 d3 48 8b 09"+call+"48 01 d8 48 8b 5c 24 30"+end
+    for code in (temp, saved):
+        row = call_body(exe, path, code, pair)
+        assert "(mem64[arg1],arg2) + arg2)" in row, row
+    alias = begin+"48 8b 01 4c 89 02 48 8b 11 48 89 c1"+call+add+end
+    row = call_body(exe, path, alias, pair)
+    assert row.startswith("v1=mem64[arg1]\nmem64[arg2]=arg3\n") and "(v1,mem64[arg1])" in row, row
+    guarded = begin+"48 8b 09 48 85 d2 74 07"+call+"eb 03 48 89 c8"+end
+    row = call_body(exe, path, guarded, pair)
+    assert row.startswith("v1=mem64[arg1]\nif ") and row.count("return ") == 2, row
+    assert row.count("sub_") == 1 and "else" in row and "(v1,arg2)" in row, row
+    for outer, inner in ((temp, "45 31 d2 "+pair),                  # R10 clobbered
+                         (swap, "48 89 d0 c3"),                     # gap before RDX
+                         (swap, "48 89 c8 4c 01 d0 c3"),            # private input
+                         (swap, "48 8b 44 24 28 c3"),               # stack argument
+                         (swap, "48 89 11 48 89 c8 c3"),            # externally visible write
+                         (swap, home.replace("24 10 c3", "24 11 c3")),
+                         (swap, home.replace("48 89 4c", "48 89 e5 48 89 4c")),
+                         (saved.replace("24 30", "24 38"), pair),    # wrong restore
+                         (saved.replace(end, " 48 01 d8"+end), pair),
+                         (saved.replace("48 01 d8", "48 85 c0 74 05"), pair),
+                         (temp.replace("ec 28", "ec 18").replace("c4 28", "c4 18"), pair)):
+        row = call_body(exe, path, outer, inner)
+        assert "sub_" not in row and "call" in row, row
+
+
 def check_accessors(exe, path):
     save = start+"48 89 4d f8 "
     reload = save+"48 8b 45 f8 "
@@ -930,6 +1005,7 @@ if __name__ == "__main__":
         check_division(exe, path)
         check_masks(exe, path)
         check_flow(exe, path)
+        check_call_values(exe, path)
         check_accessors(exe, path)
         check_load_comparisons(exe, path)
         check_mask_stores(exe, path)
