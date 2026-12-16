@@ -5919,6 +5919,52 @@ void forwarded_fields(const Image &image,const Project &types,FunctionCode &pare
     parent.field_scope+=incomplete;
     Project::compact_unions(out);
 }
+
+// A scalar CALL row has its own instruction address until rows are grouped.
+// Argument projection may have rewritten the label as if it were a caller
+// operand. Use the decoded target and explicit project for that token alone;
+// don't touch the cached expressions, ABI evidence or argument list.
+bool append_scalar_call(std::string &out,const Project &project,std::uint32_t entry,const FunctionCode &code,
+                        std::span<const NativeLine> rows,const NativeLine &row) {
+    std::string_view rhs=row.text;
+    const bool binding=rhs.starts_with('v');
+    if (binding) {
+        if (rhs.size()<2 || rhs[1]<'1' || rhs[1]>'9') return false;
+        const auto end=rhs.find_first_not_of("0123456789",1);
+        if (end==rhs.npos || !rhs.substr(end).starts_with(" = ")) return false;
+        rhs.remove_prefix(end+3);
+    }
+    // Only an independent call or a single SSA binding, not an expression.
+    const auto close=binding ? ").rax" : ")";
+    if (!rhs.starts_with("call(+0x") || !rhs.ends_with(close) || rhs.find("call(",1)!=rhs.npos ||
+        code.fragment || code.overlap || !code.partial.empty()) return false;
+    const auto it=code.ops.find(row.rva);
+    if (it==code.ops.end()) return false;
+    const auto &op=it->second;
+    if (!op.direct || op.linked() || op.no_return || op.ins.mnemonic!=ZYDIS_MNEMONIC_CALL ||
+        op.ins.meta.branch_type!=ZYDIS_BRANCH_TYPE_NEAR || !op.ins.raw.imm[0].is_relative ||
+        op.ins.operand_count_visible!=1 || op.ops[0].type!=ZYDIS_OPERAND_TYPE_IMMEDIATE) return false;
+    const auto name=project.label(*op.direct);
+    if (!name.starts_with("arg") || name.size()<4 || name[3]<'1' || name[3]>'9') return false;
+    unsigned slot;
+    const auto last=name.data()+name.size();
+    const auto [end,ec]=std::from_chars(name.data()+3,last,slot);
+    if (ec!=std::errc{} || end!=last || project.resolve(name)!=op.direct) return false;
+    const auto input=project.parameter(entry,slot-1);
+    if (input.name.empty() || input.reference || input.name==name) return false;
+    const auto head="call(+0x"+hex_rva(*op.direct)+" ";
+    if (!rhs.starts_with(head)) return false;
+    rhs.remove_prefix(head.size());
+    if (!rhs.starts_with(input.name)) return false;
+    const auto offset=row.text.size()-rhs.size();
+    rhs.remove_prefix(input.name.size());
+    if ((!rhs.starts_with(", ") && rhs!=close) ||
+        std::count_if(rows.begin(),rows.end(),[&](const auto &r){return r.rva==row.rva;})!=1) return false;
+    out.append(row.text,0,offset);
+    out+=name;
+    out+=rhs;
+    return true;
+}
 } // namespace
 
 // A cleanup entry must be separate from every decoded normal instruction,
@@ -6209,7 +6255,9 @@ NativeAnswer explain_function(const Image &image, std::uint32_t start, std::opti
             for (auto i = first; i < last; ++i) {
                 const auto &text = fields[i].text;
                 if (i > first) line.text += '\n';
-                line.text += text;
+                if (!types || types!=image.project.get() || !compact_fields.empty() ||
+                    !append_scalar_call(line.text,*types,start,code,fields,fields[i]))
+                    line.text += text;
                 if (mode == NativeMode::Decompile && !text.ends_with('{') && !text.ends_with('}'))
                     line.text += text == "ret" ? "();" : ";";
                 if (notes) {

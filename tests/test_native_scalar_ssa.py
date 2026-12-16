@@ -564,9 +564,39 @@ def check_read_uses(exe, path):
     begin = frame.replace("ec 10", "ec 30")
     end = finish.replace("c4 10", "c4 30")
     passed = call_body(exe, path, begin+"8b 09 e8 00 00 00 00"+end, callee)
+    # Use the files call_body has already installed. A caller operand and a
+    # project label can have the same spelling before argument projection.
+    from test_native_callsite import run
+    signature = "1010 u32 quote(u32* item)\n"
+    bound, bound_page = run(exe, path, ["explain 1010", "explain 1010 1 1"],
+                            signature+"1030 u32 arg1(u32 fee)\n")
     saved = call_body(exe, path, begin+"8b 01 89 45 fc b9 03 00 00 00 e8 00 00 00 00 8b 45 fc"+end, callee)
     assert passed.startswith("return call(") and passed.endswith("ecx=mem32[arg1]).rax"), passed
     assert saved.startswith("v1 = mem32[arg1]\ncall(") and saved.endswith("ecx=3)\nreturn v1"), saved
+
+    for name in ("cost", "arg1"):
+        project = signature+f"1040 u32 {name}(u32 fee)\n"
+        view, page, asm, full, again, raw = run(exe, path, [
+            "explain 1010", "explain 1010 1 1", "asm @1 1",
+            "decompile 1010", "explain 1010", "function-asm 1010 16"], project)
+        call = f"call(+0x1040 {name}, ecx=3)"
+        want = ["v1 = mem32[item]", call, "return v1"]
+        assert view["scope"] == "pseudo-C; EAX result; project u32 quote(u32* item)", view
+        assert not view["limited"] and view["lines"][0]["rva"] == 0x101c, view
+        assert text(view).splitlines() == want, view
+        assert text(page) == call and page["lines"][0]["rva"] == 0x1026, page
+        assert text(full) == ";\n".join(want)+";" and again == view, (full, again)
+        assert asm["lines"][0]["rva"] == 0x1026 and asm["next_rva"] == 0x102b, asm
+        op, address, sep, label = text(asm).split()
+        assert (op, int(address, 16), sep, label) == ("call", 0x140001040, ";", name), asm
+        ops = {row["rva"]: row["text"] for row in raw["lines"]}
+        assert ops[0x1026] == "call +0x1040" and 0x101c in ops and 0x102b in ops, raw
+
+    # The earlier read reaches ECX in the other fixture; only the label is
+    # protected. Neither the binding nor the caller input is a callee.
+    call = "v2 = call(+0x1030 arg1, ecx=v1).rax"
+    assert text(bound).splitlines() == ["v1 = mem32[item]", call, "return u32(v2)"], bound
+    assert text(bound_page) == call and bound_page["lines"][0]["rva"] == 0x101e, bound_page
 
     # The three final assignments can become direct returns. Moving
     # the store after the load keeps the last arm's snapshot alive.
