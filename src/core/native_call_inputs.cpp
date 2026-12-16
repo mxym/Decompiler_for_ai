@@ -1394,7 +1394,7 @@ InputEncoding call_input_encoding(const Image &image,U32 target) {
 }
 
 struct Image::InputSummaries {
-    static constexpr unsigned bits=13;
+    static constexpr unsigned bits=14;
     std::array<std::atomic<std::uint64_t>,1u<<bits> cells{};
 };
 
