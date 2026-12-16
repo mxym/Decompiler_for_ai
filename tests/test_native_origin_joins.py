@@ -9,21 +9,30 @@ from pathlib import Path
 
 from test_native_elf import image as elf_image
 from test_native_query import image, program
+from test_native_seh import invoice
 from test_native_throw_flow import fixture as throw_image
 
 
-def session(exe, path, *commands, compact=False):
+def session(exe, path, *commands, compact=False, errors=()):
     mode = "--session-compact" if compact else "--session"
     raw = subprocess.check_output([exe, path, mode, "--gpu=off"],
                                   input=("\n".join(commands)+"\n").encode(), timeout=30,
                                   env=dict(os.environ, DFA_CACHE=str(path.parent/"cache")))
     answers = list(map(json.loads, raw.splitlines()))
-    assert len(answers) == len(commands) and all("error" not in a for a in answers), answers
+    assert len(answers) == len(commands), answers
+    assert [a["error"] for a in answers if "error" in a] == list(errors), answers
     return answers
 
 
 def text(answer):
     return [row["text"] for row in answer["lines"]]
+
+
+def after_body(exe, path, body, *commands):
+    cold = session(exe, path, *commands)
+    _, *warm = session(exe, path, body, *commands)
+    assert cold == warm, (commands, cold, warm)
+    return warm
 
 
 def check_inputs(exe, path):
@@ -124,9 +133,25 @@ def check_edges(exe, path):
     full, = session(exe, path, "origin 1040,rax")
     assert [x["rva"] for x in full["lines"]] == [0x1020, 0x1028, 0x1030, 0x1038, 0x1000]
     assert str(full).count("base from +0x1000") == 3 and str(full).count("entry rcx") == 1
+
+    # Two cases now reach the same load. Walking the predecessor graph
+    # must visit it once, while the selector must still accept both slots.
+    last = data[0x408:0x40c]
+    data[0x408:0x40c] = data[0x404:0x408]
+    path.write_bytes(data)
+    joined, guards, branch, _, first, second, again = after_body(
+        exe, path, "decompile 1000 7", "origin 1040,rax", "guards 1028", "branch 1006",
+        "calls 1000", "decompile 1018[1]", "decompile 1018[2]", "origin 1040,rax")
+    assert joined == again and [x["rva"] for x in joined["lines"]] == [0x1020, 0x1028, 0x1038, 0x1000]
+    assert guards["lines"][0]["rva"] == 0x1006 and branch["lines"][1]["rva"] == 0x1003
+    assert first == second and first["lines"][0]["rva"] == 0x1028
+    _, _, same, gate = session(exe, path, "explain 1000", "calls 1000", "origin 1040,rax", "guards 1028")
+    assert same == joined and gate == guards
+
+    data[0x408:0x40c] = last
     data[0x206] = 0x72  # The guard no longer bounds the table.
     path.write_bytes(data)
-    partial, = session(exe, path, "origin 1040,rax")
+    partial, = after_body(exe, path, "explain 1000", "origin 1040,rax")
     assert "partial: unresolved indirect jump" in partial["scope"] and "entry rcx" not in str(partial)
 
     # The saved input precedes the second runtime-function fragment.
@@ -142,7 +167,7 @@ def check_edges(exe, path):
         if not valid:
             data[0x474] = 0x68  # The parent no longer matches.
         path.write_bytes(data)
-        answer, = session(exe, path, "origin 100d,rax")
+        answer, = after_body(exe, path, "decompile 1000", "origin 100d,rax")
         assert ("entry rcx" in str(answer)) == valid, answer
 
     # The branch can also replace RCX if the call can return.
@@ -150,7 +175,7 @@ def check_edges(exe, path):
                          "45 85 c0 74 01 90 48 83 c4 28 c3")
     for name in ("_CxxThrowException", "lookup"):
         path.write_bytes(throw_image(body, name=name))
-        answer, = session(exe, path, "origin 105d,rax")
+        answer, = after_body(exe, path, "explain 1040", "origin 105d,rax")
         assert ("entry rcx" in str(answer)) == (name == "_CxxThrowException"), answer
 
     # A normal SysV function and the ELF process entry use different labels.
@@ -162,8 +187,44 @@ def check_edges(exe, path):
         if not startup:
             struct.pack_into("<Q", data, 24, 0)
         path.write_bytes(data)
-        answer, = session(exe, path, "origin 100d,rax")
+        answer, = after_body(exe, path, "explain 1000", "origin 100d,rax")
         assert "entry rdi" in str(answer) and ("SysV integer arg1" in str(answer)) != startup, answer
+
+
+def check_history(exe, path):
+    # Three independent guards precede the read. Interleave eight
+    # different functions, then replace the oldest body and graph.
+    body = bytes.fromhex("85 c9 74 0f 85 d2 74 0b 45 85 c0 74 06 48 8b 41 08 eb 03 48 89 d0 c3")
+    data, starts = program([body]*10)
+    path.write_bytes(data)
+    prefix = []
+    for i, ip in enumerate(starts):
+        prefix += [("explain" if i % 2 else "decompile")+f" {ip:x}", f"origin {ip+22:x},rax"]
+    queries = ["branch 100b", "guards 100d 1", "next", "next", "asm @1 1", "origin 1016,rax",
+               "origin 1016,rax 16 0 100d"]
+    cold = session(exe, path, *queries)
+    assert [a["lines"][0]["rva"] for a in cold[1:5]] == [0x100b, 0x1006, 0x1002, 0x1002]
+    assert len(cold[5]["lines"]) == 2 and text(cold[6]) == ["mov rax, [rcx+0x08]"]
+    for count in (8, 10):
+        warm = session(exe, path, *prefix[:2*count], *queries)
+        assert warm[1] == cold[5] and warm[-len(queries):] == cold
+
+    # An interior byte is still an error. An explicit start equal to
+    # the verified entry retains both arms, unlike the fragment above.
+    _, _, error, origin, gate = session(
+        exe, path, "explain 1000", "calls 1000", "origin 100e,rax", "origin 1016,rax 64 0 1000",
+        "guards 100d 1 0 1000", errors=("address inside a decoded instruction",))
+    assert "error" in error and origin == cold[5] and gate == cold[1]
+
+    # The first call is on the normal path. The second belongs to an
+    # exception handler. A later shared return also has a normal path.
+    path.write_bytes(invoice(flags=1))
+    normal, handler, guards, shared, again = after_body(
+        exe, path, "explain entry", "origin 100d,rcx", "origin 1020,rcx", "guards 1020",
+        "origin 103b,rax", "origin 100d,rcx")
+    assert normal == again and "entry rcx" in str(normal)
+    assert "entry rcx" not in str(handler) and "exception entry" in handler["scope"]
+    assert "exception entry" in guards["scope"] and "normal flow" in shared["scope"]
 
 
 if __name__ == "__main__":
@@ -171,4 +232,5 @@ if __name__ == "__main__":
         exe = Path(sys.argv[1]).resolve()
         check_inputs(exe, Path(tmp)/"inputs.dll")
         check_edges(exe, Path(tmp)/"transfers.bin")
+        check_history(exe, Path(tmp)/"history.dll")
     print("[PASS] saved inputs and shared evidence across origin joins")

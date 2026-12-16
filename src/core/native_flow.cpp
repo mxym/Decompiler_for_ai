@@ -1615,18 +1615,20 @@ struct FlowSession::State {
     BatchListings listings;
     OriginCache origin;
     std::list<FunctionView> functions;
-    // Only the last calls/assembly projection. It lacks selection tables
-    // and must never certify a boundary or satisfy a graph query.
-    std::optional<FunctionView> display;
+    // Projections serve calls, assembly and local predecessor walks.
+    // Keep them separate from complete listings used to certify
+    // reachability, select cases and replay full bodies.
+    enum class Projection { Display, Predecessors };
+    std::list<FunctionView> projected;
     std::array<std::optional<FlowRange>,64> evicted{};
     std::size_t next_evicted=0;
     LargeBodyPages body_pages;
     State(const Image &i, GpuMode m) : image(i), mode(m) {}
     FunctionView *find_function(FlowRange selected);
     FunctionView &function_for(FlowRange selected);
-    FunctionView &display_for(FlowRange range,const FunctionCode *recent);
-    Graph &control_flow(FlowRange range) {
-        auto &fn=function_for(range);
+    FunctionView &view_for(FlowRange range,const FunctionCode *recent,Projection view=Projection::Display);
+    Graph &control_flow(FlowRange range,const FunctionCode *recent) {
+        auto &fn=view_for(range,recent,Projection::Predecessors);
         if (!fn.graph) {
             fn.graph=std::make_unique<Graph>(fn.code,origin);
             trim();
@@ -1828,6 +1830,13 @@ NativeAnswer FlowSession::assembly_batch(const std::vector<BatchFunction> &funct
 void FlowSession::State::trim() {
     constexpr std::size_t budget=128u<<20;
     std::size_t retained=0;
+    // The rich history has eight entries. Charge even these smaller
+    // copies to the shared budget, including cached guard pages.
+    for (const auto &fn:projected) retained+=fn.storage_bytes();
+    while (projected.size()>1 && (projected.size()>8 || retained>(2u<<20))) {
+        retained-=projected.back().storage_bytes();
+        projected.pop_back();
+    }
     unsigned one_time=0;
     for (const auto &fn:functions) {
         retained+=fn.storage_bytes();
@@ -1876,10 +1885,16 @@ FunctionView &FlowSession::State::function_for(FlowRange range) {
     return fn;
 }
 
-FunctionView &FlowSession::State::display_for(FlowRange range,const FunctionCode *recent) {
-    if (!recent) return function_for(range);
+FunctionView &FlowSession::State::view_for(FlowRange range,const FunctionCode *recent,Projection view) {
+    const bool graph=view==Projection::Predecessors;
+    if (!recent || (graph && mode==GpuMode::On)) return function_for(range);
     if (auto *hit=find_function(range)) return *hit;
-    if (display && display->range==range) return *display;
+    const auto hit=std::find_if(projected.begin(),projected.end(),[&](const auto &fn){return fn.range==range;});
+    if (hit!=projected.end()) {
+        if (graph && hit->code.labels.empty()) return function_for(range);
+        projected.splice(projected.begin(),projected,hit);
+        return projected.front();
+    }
     const auto &src=*recent;
     if (!range.end || src.bound!=range.end || src.inferred || src.windowed || src.fragment ||
         src.overlap || (!src.partial.empty() && !src.switch_limited) || src.resume_rva ||
@@ -1887,20 +1902,25 @@ FunctionView &FlowSession::State::display_for(FlowRange range,const FunctionCode
         !src.ops.contains(range.start) ||
         !image.contiguous_code(range.start,*range.end-range.start))
         return function_for(range);
-    // The verified owner was checked by the caller. Keep every reachable
-    // piece, including cold code before or after the primary unwind row.
+    // Only display may include remote pieces or a partial selector
+    // domain. Layout can count a wraparound edge in a split body.
+    // Emit labels, including the entry, only for complete local graphs.
+    const bool complete=src.partial.empty() && src.ops.begin()->first==range.start &&
+        std::uint64_t(src.ops.rbegin()->first)+src.ops.rbegin()->second.ins.length<=*range.end;
+    if (graph && !complete) return function_for(range);
     Code code;
     code.partial=src.partial;
     code.ops.reserve(src.ops.size());
     for (const auto &[ip,op]:src.ops) {
-        const auto item=op.as_flow(ip,image.pe.subsystem);
         if (op.ins.meta.category==ZYDIS_CATEGORY_INTERRUPT) return function_for(range);
-        code.ops.push_back(item);
-        // Include local call roots even if the call itself was indirect.
+        code.ops.push_back(op.as_flow(ip,image.pe.subsystem));
+        // Incoming counts include calls into reachable code, even
+        // indirect ones. Split the block without adding a caller edge.
+        if (complete && (ip==range.start || op.incoming)) code.labels.push_back(ip);
         if (op.non_branch_entry) code.call_entries.push_back(ip);
     }
-    // Callback proofs need incoming edges, but no selectors or case pages.
-    // Keep the display view bounded even for a very large alias table.
+    // Keep local successors, including aliases, without copying the
+    // selector domain or case pages. Graph deduplicates block edges.
     std::size_t edges=0;
     for (const auto &[ip,targets]:src.jumps) edges+=targets.size();
     for (const auto &[ip,table]:src.switches)
@@ -1913,13 +1933,16 @@ FunctionView &FlowSession::State::display_for(FlowRange range,const FunctionCode
         table.each_transfer([&](auto target,unsigned){targets.push_back(target);});
         if (table.pointer_slots) table.append_pointer_targets(code.transfers[ip]);
     }
-    return display.emplace(range,std::move(code),0,false);
+    const auto bytes=listing_bytes(code);
+    auto &fn=projected.emplace_front(range,std::move(code),bytes,false);
+    if (!graph) trim(); // control_flow charges the graph after construction.
+    return fn;
 }
 
 NativeAnswer FlowSession::assembly(FlowRange range, unsigned limit, unsigned skip,const FunctionCode *recent) {
     if (range.end)
         if (auto saved=state->listings.find(range)) return saved->page(state->image,range,limit,skip);
-    return assembly_page(state->image,state->display_for(range,recent).code,range,limit,skip);
+    return assembly_page(state->image,state->view_for(range,recent).code,range,limit,skip);
 }
 
 const FlowListing *FlowSession::body_listing(FlowRange range,bool prepare) {
@@ -1940,8 +1963,10 @@ const FlowListing *FlowSession::body_listing(FlowRange range,bool prepare) {
     }
     return &state->function_for(range).code;
 }
-InstructionPosition FlowSession::position(FlowRange range,std::uint32_t address,std::uint32_t *interior_start) {
-    const auto &code=state->function_for(range).code;
+
+namespace {
+InstructionPosition instruction_position(const Image &image,FlowRange range,const Code &code,
+                                         std::uint32_t address,std::uint32_t *interior_start=nullptr) {
     if (interior_start && code.overlapping) return InstructionPosition::Unknown;
     const auto &ops=code.ops;
     const auto absent=code.partial.empty() ? InstructionPosition::Unreached : InstructionPosition::Unknown;
@@ -1961,7 +1986,6 @@ InstructionPosition FlowSession::position(FlowRange range,std::uint32_t address,
     if (!code.resume || address<*code.resume || address-*code.resume>65536 ||
         (it!=ops.begin() && it[-1].ip>=*code.resume)) return absent;
     auto ip=*code.resume;
-    const auto &image=state->image;
     const auto bytes=extent(image,range,16u<<20);
     FunctionRegions regions{image,{range.start,range.start+static_cast<std::uint32_t>(bytes.size())},range.end.has_value()};
     const auto span=regions.locate(ip);
@@ -1987,9 +2011,14 @@ InstructionPosition FlowSession::position(FlowRange range,std::uint32_t address,
     }
     return absent;
 }
+} // namespace
+
+InstructionPosition FlowSession::position(FlowRange range,std::uint32_t address,std::uint32_t *interior_start) {
+    return instruction_position(state->image,range,state->function_for(range).code,address,interior_start);
+}
 
 NativeAnswer FlowSession::calls(FlowRange range,unsigned limit,unsigned skip,const FunctionCode *recent) {
-    auto &fn=state->display_for(range,recent);
+    auto &fn=state->view_for(range,recent);
     const auto &ops=fn.code.ops;
     NativeAnswer out;
     if (ops.empty()) {
@@ -2538,12 +2567,15 @@ unsigned first_xmm_repeat(const Image &image,std::span<const Op> ops,unsigned fi
 }
 
 NativeAnswer FlowSession::local(FlowRange range, std::uint32_t target, NativeMode mode,
-                                std::string_view reg, unsigned limit, bool function_entry) {
-    auto &g=state->control_flow(range);
+                                std::string_view reg, unsigned limit, bool function_entry,const FunctionCode *recent) {
+    auto &g=state->control_flow(range,recent);
     auto block=g.block_at(target);
     if (block==missing) {
         NativeAnswer out;
-        if (position(range,target)==InstructionPosition::Interior) { out.error="address inside a decoded instruction"; return out; }
+        if (instruction_position(state->image,range,g.code,target)==InstructionPosition::Interior) {
+            out.error="address inside a decoded instruction";
+            return out;
+        }
         out.scope="target not reached at an instruction boundary";
         if (!g.code.partial.empty()) out.scope+="; partial: "+g.code.partial;
         return out;
@@ -2631,10 +2663,11 @@ NativeAnswer FlowSession::local(FlowRange range, std::uint32_t target, NativeMod
     return result;
 }
 
-NativeAnswer FlowSession::guards(FlowRange range, std::uint32_t target, unsigned limit, unsigned skip) {
+NativeAnswer FlowSession::guards(FlowRange range, std::uint32_t target, unsigned limit, unsigned skip,
+                                 const FunctionCode *recent) {
     auto &s = *state;
     NativeAnswer out;
-    auto &g = s.control_flow(range);
+    auto &g = s.control_flow(range,recent);
     const auto dest = g.block_at(target);
     out.scope = "known intrafunction paths to +0x" + hex_rva(target);
     if (!range.end)

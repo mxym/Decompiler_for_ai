@@ -95,9 +95,10 @@ public:
     std::optional<CaseTarget> case_target(FlowRange range,std::uint32_t at,std::uint32_t index);
     bool switch_default(FlowRange range,std::uint32_t target);
     NativeAnswer assembly_batch(const std::vector<BatchFunction> &functions, unsigned limit, unsigned skip);
-    NativeAnswer guards(FlowRange range, std::uint32_t target, unsigned limit, unsigned skip);
+    NativeAnswer guards(FlowRange range, std::uint32_t target, unsigned limit, unsigned skip,
+                        const FunctionCode *recent=nullptr);
     NativeAnswer local(FlowRange range, std::uint32_t target, NativeMode mode, std::string_view reg, unsigned limit,
-                       bool function_entry);
+                       bool function_entry,const FunctionCode *recent=nullptr);
 
 private:
     struct State;

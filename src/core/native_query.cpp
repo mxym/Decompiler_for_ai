@@ -630,6 +630,14 @@ struct FunctionHistory {
     std::list<native::RecentFunction> functions;
     native::FieldCache helpers;
 
+    const native::FunctionCode *decoded(native::FlowRange range) const {
+        if (range.end) for (const auto &fn:functions) {
+            if (fn.entry==range.start && fn.verified_owner==range && fn.code &&
+                fn.code->bound==range.end && !fn.code->fragment) return &*fn.code;
+        }
+        return nullptr;
+    }
+
     // Explain may hide a flag write that decompile must show. Start the
     // other plan with only the decoded instructions and discovery facts.
     // The two entries own their nodes and can be evicted independently.
@@ -786,7 +794,8 @@ NativeAnswer query_image(const native::Image &image, const std::filesystem::path
         const auto range = native::FlowRange{start,region ? std::optional{region->second} : std::nullopt};
         if (!from.empty() || root) {
             if (!flow) flow.emplace(image,gpu);
-            auto result=flow->local(range,*rva,mode,reg,limit,entry);
+            const auto *saved=history && entry && verified ? history->decoded(range) : nullptr;
+            auto result=flow->local(range,*rva,mode,reg,limit,entry,saved);
             if (mode==NativeMode::Branch && result.lines.empty() && result.error.empty()) {
                 auto instruction=native::local_query(image,mode,*rva,*rva,reg,limit);
                 instruction.scope=std::move(result.scope);
@@ -1021,14 +1030,7 @@ NativeAnswer query_image(const native::Image &image, const std::filesystem::path
         }
         if (mode==NativeMode::Calls || (mode==NativeMode::FunctionAssembly && selected->large_assembly())) {
             if (!flow) flow.emplace(image,gpu);
-            const native::FunctionCode *saved=nullptr;
-            if (recent && start==entry && end) for (const auto &fn:*recent) {
-                if (fn.code && fn.verified_owner==*selected && fn.entry==entry &&
-                    fn.code->bound==end && !fn.code->fragment) {
-                    saved=&*fn.code;
-                    break;
-                }
-            }
+            const auto *saved=history && start==entry ? history->decoded(*selected) : nullptr;
             return mode==NativeMode::Calls ? flow->calls({start,end},limit,skip,saved)
                                            : flow->assembly({start,end},limit,skip,saved);
         }
@@ -1393,7 +1395,8 @@ NativeAnswer visit_native_session(const std::filesystem::path &path, std::option
                 }
                 if (!flow)
                     flow.emplace(image, gpu);
-                auto result = flow->guards(*range, *target, request.limit, request.skip);
+                const auto *saved=verified ? history.decoded(*range) : nullptr;
+                auto result = flow->guards(*range,*target,request.limit,request.skip,saved);
                 FunctionLocations::qualify(result,verified);
                 annotate(result,{handler},request.location);
                 return result;
