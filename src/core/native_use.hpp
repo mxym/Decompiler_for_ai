@@ -11,4 +11,7 @@ bool dead_after_branch(const Image &image,const FunctionCode &code,
 // No continuation starting at ip can consume this incoming register value.
 bool dead_from(const Image &image,const FunctionCode &code,std::uint32_t ip,ZydisRegister reg,
                bool scalar_result=false);
+// Follow a case as far as the first replacement on every path.
+// An interrupt on an unrelated path cannot observe that value.
+bool unused_in_case(const Image &image,const FunctionCode &code,std::uint32_t ip,ZydisRegister reg);
 } // namespace dfa::native

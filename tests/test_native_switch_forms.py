@@ -97,6 +97,38 @@ def run(exe, root):
                         ("66 83 f8 05 77 3a", "48 98"), ("83 f8 05 77 3b", "ff c0 48 98")):
         check(*compressed(guard=guard, copy=copy), valid=False)
 
+    # A compact switch keeps the dispatch address. The original selector,
+    # table operations and instructions remain in the other two views.
+    for guard, copy, mnemonic in (("83 f8 05 77 3b", "48 98", "cdqe"),
+                                   ("66 83 f8 05 77 3a", "98", "cwde")):
+        data, jump = compressed(guard=guard, copy=copy)
+        path.write_bytes(data)
+        result = subprocess.check_output([exe, path, "--session", "--gpu=off"],
+            input=(b"explain entry 1 4\nasm @1 1\ndecompile entry 128\nfunction-asm entry 128\n"
+                   b"explain entry 128\n"), timeout=20)
+        page, raw, detail, listing, brief = map(json.loads, result.splitlines())
+        row = page["lines"][0]
+        assert row["rva"] == jump and row["text"].startswith("switch ("), page
+        assert raw["lines"] == [{"rva": jump, "text": "jmp rcx"}], raw
+        assert mnemonic in [line["text"] for line in listing["lines"]]
+        assert "add rcx, r8" in str(detail) and "0x2040" in str(detail)
+        assert "0x2040" not in str(brief) and "image+" not in str(brief)
+        assert "inline assembly" not in brief["scope"] and row["text"] in str(brief)
+
+    # Only accept a separate trap if it ends the record or can resume
+    # at an existing instruction. An unvisited gap, and a trap inside
+    # the case before the first overwrite, must both block the fold.
+    for offset in (0x47, 0x7f):
+        data, jump = compressed(guard=f"83 f8 05 77 {offset-5:02x}", copy="48 98")
+        view = check(data, jump, cases=cases)
+        assert "int3" in view and "add rcx, r8" not in view and "0x2000" not in view, view
+    for offset, op in ((0x240, "cc"), (0x248, "cc"), (0x248, "48 89 01 31 c0 c3"), (0x248, "0f 92 c0 c3")):
+        data, jump = compressed(guard="83 f8 05 77 3b", copy="48 98")
+        raw = bytes.fromhex(op)
+        data[offset:offset+len(raw)] = raw
+        view = check(data, jump, cases=cases)
+        assert "add rcx, r8" in view and "0x2000" in view, view
+
     # A sign-extending load followed by a comparison with its own low
     # dword can prove the index. A second load is an independent read.
     load_guard = "48 63 01 83 f8 05 77 38"

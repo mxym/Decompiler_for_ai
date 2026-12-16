@@ -3854,6 +3854,11 @@ std::string move_list(const Image &image,const FunctionCode &code,const BodyRow 
     return m ? values+"="+slots : slots+"="+values;
 }
 
+// An expanded switch has eight runs per row. In explain, adjacent
+// rows with shared destinations can use one alias list. Decide the
+// boundaries once, independently of the requested page size or skip.
+constexpr unsigned switch_rows=4, switch_runs=8;
+static_assert(switch_rows*switch_runs<=32); // render_row's alias mask
 const std::string &render_row(const Image &image, const FunctionCode &code, FunctionBody &body, BodyRow &row, bool compact) {
     if (row.kind==BodyRowKind::SwitchPage) {
         const auto &table=code.switches.at(row.rva);
@@ -3864,12 +3869,12 @@ const std::string &render_row(const Image &image, const FunctionCode &code, Func
         std::size_t i=row.first_case;
         if (!i) row.text=std::string(table.possible() ? "possible targets (" : "switch (")+
                           table.selector+" at +0x"+hex_rva(table.compare)+") { ";
-        // Coalesce aliases within this page only. The page still covers
-        // the same eight runs and the full view remains in selector order.
+        // The ordered view always uses exactly one original row.
+        const unsigned limit=switch_runs*(group ? row.compact_count : 1u);
         struct Run { std::size_t first,last; std::uint32_t target; };
-        Run runs[8];
+        Run runs[switch_runs*switch_rows];
         unsigned count=0;
-        while (i<table.targets.size() && count<std::size(runs)) {
+        while (i<table.targets.size() && count<limit) {
             const auto first=i++;
             while (i<table.targets.size() && table.targets[i]==table.targets[first]) ++i;
             runs[count++]={first,i-1,table.targets[first]};
@@ -4359,14 +4364,47 @@ std::uint32_t switch_setup(const Image &image,const FunctionCode &code,std::uint
         return f>=ZYDIS_REGISTER_RAX && f<=ZYDIS_REGISTER_R15 ? 1u<<(f-ZYDIS_REGISTER_RAX) : 0;
     };
     unsigned needed=bit(branch.ops[0].reg.value),written=0;
-    ZyanU32 flags=0;
+    // Prove only the suffix we will actually remove. An earlier LEA
+    // can still be needed in a case even when the table load is not.
+    ZyanU32 checked_flags=0;
+    auto discard=[&](ZydisRegister dst,ZyanU32 flags) {
+        const auto reg=bit(dst);
+        const bool fresh=!(written&reg);
+        flags&=~checked_flags;
+        if (!fresh && !flags) return true;
+        if (table.distinct_targets>budget) return false;
+        bool safe=true;
+        table.each_transfer([&](auto ip,unsigned) {
+            if (!safe || !budget) {safe=false;return;}
+            --budget;
+            if (flags) {
+                const auto arm=code.ops.find(ip);
+                if (arm==code.ops.end()) {safe=false;return;}
+                const auto &op=arm->second;
+                const auto f=flag_access(op.ins,op.ops);
+                if ((f.read|(op.live_flags_after&~f.overwritten))&flags) {safe=false;return;}
+            }
+            if (fresh && !unused_in_case(image,code,ip,dst)) safe=false;
+        });
+        if (safe) {
+            written|=reg;
+            checked_flags|=flags;
+        }
+        return safe;
+    };
     auto start=jump;
     for (unsigned n=0;n<32 && it!=code.ops.begin();++n) {
         const auto &[ip,op]=*--it;
         const auto &ins=op.ins;
         const auto m=ins.mnemonic;
         if (ip<table.compare || ip+ins.length!=start || op.incoming || op.non_branch_entry ||
-            op.names || ins.operand_count_visible!=2 || (ins.attributes&special_prefix) ||
+            op.names || (ins.attributes&special_prefix)) break;
+        if ((m==ZYDIS_MNEMONIC_CDQE || m==ZYDIS_MNEMONIC_CWDE) && (needed&bit(ZYDIS_REGISTER_RAX))) {
+            if (!discard(ZYDIS_REGISTER_RAX,0)) break;
+            start=ip;
+            continue;
+        }
+        if (ins.operand_count_visible!=2 ||
             (m!=ZYDIS_MNEMONIC_MOV && !extending_move(m) && m!=ZYDIS_MNEMONIC_LEA && m!=ZYDIS_MNEMONIC_ADD))
             break;
         const auto &dst=op.ops[0],&src=op.ops[1];
@@ -4379,30 +4417,10 @@ std::uint32_t switch_setup(const Image &image,const FunctionCode &code,std::uint
             needed|=bit(src.mem.base)|bit(src.mem.index);
         } else if (src.type==ZYDIS_OPERAND_TYPE_REGISTER && bit(src.reg.value)) needed|=bit(src.reg.value);
         else break;
-        written|=reg;
-        if (ins.cpu_flags) flags|=written_flags(*ins.cpu_flags);
+        if (!discard(dst.reg.value,ins.cpu_flags ? written_flags(*ins.cpu_flags) : 0)) break;
         start=ip;
     }
-    if (start>table.table_load) return jump;
-    bool safe=true;
-    table.each_transfer([&](auto ip,unsigned) {
-        if (!safe) return;
-        auto arm=code.ops.find(ip);
-        if (arm==code.ops.end()) {safe=false;return;}
-        if (flags) {
-            const auto &op=arm->second;
-            const auto f=flag_access(op.ins,op.ops);
-            if ((f.read|(op.live_flags_after&~f.overwritten))&flags) {safe=false;return;}
-        }
-        for (unsigned i=0;i<16;++i) if (written&(1u<<i)) {
-            if (!budget || !dead_from(image,code,ip,static_cast<ZydisRegister>(ZYDIS_REGISTER_RAX+i))) {
-                safe=false;
-                return;
-            }
-            --budget;
-        }
-    });
-    return safe ? start : jump;
+    return start<=table.table_load ? start : jump;
 }
 
 // A conventional frame-pointer prologue has a short, lossless spelling.
@@ -4596,6 +4614,38 @@ void compact_store(const Image &image,const FunctionCode &code,FunctionBody &bod
     }
 }
 
+// Delay changes to row count until after structuring. A repeated
+// destination can then shorten the labels without changing the CFG layout.
+template<class RowAt>
+std::uint16_t switch_group(const SwitchTable &table,std::size_t size,RowAt row) {
+    const auto &targets=table.targets;
+    if (table.possible() || targets.size()==table.distinct_targets) return 1;
+    std::uint32_t seen[12];
+    unsigned count=0;
+    std::uint16_t pages=0;
+    auto i=row(0).first_case;
+    while (pages<switch_rows && pages<size && i<targets.size()) {
+        const auto &r=row(pages);
+        if (r.kind!=BodyRowKind::SwitchPage || r.rva!=row(0).rva || r.first_case!=i ||
+            r.indented!=row(0).indented || (pages && r.compact_label)) break;
+        const auto prior=count;
+        bool shared=false;
+        for (unsigned n=0;n<switch_runs && i<targets.size();++n) {
+            const auto ip=targets[i++];
+            while (i<targets.size() && targets[i]==ip) ++i;
+            const auto match=std::find(seen,seen+count,ip);
+            if (match<seen+prior) shared=true;
+            if (match==seen+count) {
+                if (count==std::size(seen)) return pages;
+                seen[count++]=ip;
+            }
+        }
+        if (pages && !shared) break;
+        ++pages;
+    }
+    return pages ? pages : 1;
+}
+
 // Do this after frame verification, call binding and structuring. A
 // register save can be hidden while an adjacent spill must still print.
 // Keep the original rows for decompile and the first MOV as the anchor.
@@ -4624,7 +4674,14 @@ void group_moves(const Image &image,const FunctionCode &code,FunctionBody &body)
         auto id=id_at(i);
         const auto &first=body.compact_at(id);
         unsigned n=1;
-        if (!i && size>=3 && first.kind==BodyRowKind::Stack) {
+        if (first.kind==BodyRowKind::SwitchPage && i+1<size &&
+            body.compact_at(id_at(i+1)).kind==BodyRowKind::SwitchPage) {
+            auto &row=body.compact_at(id);
+            row.compact_count=switch_group(code.switches.at(first.rva),size-i,
+                [&](unsigned j)->const BodyRow & {return body.compact_at(id_at(i+j));});
+            n=row.compact_count;
+            if (n>1) row.text.clear();
+        } else if (!i && size>=3 && first.kind==BodyRowKind::Stack) {
             const auto entry=body.split_entry ? body.split_entry : code.ops.begin()->first;
             if (const auto bytes=enter_size(code,entry,first,body.compact_at(id_at(1)),body.compact_at(id_at(2)))) {
                 id=body.rows.size()+body.alternatives.size();
@@ -4694,7 +4751,7 @@ void group_moves(const Image &image,const FunctionCode &code,FunctionBody &body)
     if (kept<size) index.resize(kept);
     // Literal stores can look back across independent copies. Leave
     // those rows intact until every store has inspected its inputs.
-    if (copies<3 || !code.partial.empty() || code.windowed || code.fragment) return;
+    if (copies<3 || !code.local_branches_known() || code.windowed || code.fragment) return;
     std::size_t out=0;
     for (std::size_t i=0;i<kept;) {
         auto id=id_at(i);
@@ -4808,7 +4865,10 @@ void trim_index_setup(const FunctionCode &code,FunctionBody &body,const BodyRow 
 }
 
 void compact_first_uses(const Image &image,const FunctionCode &code,FunctionBody &body,CallFlags &proof) {
-    if (image.project || code.fragment || code.overlap || !code.partial.empty() ||
+    const bool dispatch_only=!code.local_branches_known();
+    if (image.project || code.fragment || code.overlap ||
+        (dispatch_only && (code.partial!="interrupt transfer" || code.switches.empty() ||
+                           code.breakpoints==FunctionCode::Breakpoints::Unknown)) ||
         (code.windowed && (!code.transfers.empty() || !code.jumps.empty() || !code.switches.empty()))) return;
     auto &index=body.compact_rows;
     const auto size=index.empty() ? body.rows.size() : index.size();
@@ -4817,10 +4877,34 @@ void compact_first_uses(const Image &image,const FunctionCode &code,FunctionBody
     unsigned budget=32,switch_budget=512;
     bool replaced=false;
     std::size_t raw=0;
+    const auto trim_switch=[&](const BodyRow &row) {
+        const auto start=switch_setup(image,code,row.rva,switch_budget);
+        auto prior=kept;
+        std::size_t removed_raw=0;
+        while (prior && start<row.rva) {
+            const auto &r=body.compact_at(id_at(--prior));
+            if (r.rva<start || r.rva>=row.rva || r.compact_label || r.indented!=row.indented ||
+                r.region!=RegionForm::None || r.compact_exit() || !r.op ||
+                (r.kind!=BodyRowKind::Statement && r.kind!=BodyRowKind::Assembly &&
+                 r.kind!=BodyRowKind::Update && r.kind!=BodyRowKind::Copy && r.kind!=BodyRowKind::PointerLoad))
+                break;
+            removed_raw+=r.kind==BodyRowKind::Assembly;
+            if (r.rva==start) {
+                kept=prior;
+                raw-=removed_raw;
+                break;
+            }
+        }
+    };
     for (std::size_t i=0;i<size;++i) {
         auto id=id_at(i);
         const auto &first=body.compact_at(id);
-        if (i+1<size && !code.windowed && !first.compact_label &&
+        if (first.kind==BodyRowKind::SwitchPage || dispatch_only) {
+            // A local switch can discard scratch registers even when an
+            // unrelated path stops at a trap. Keep other rows unchanged.
+            if (first.kind==BodyRowKind::SwitchPage && !first.first_case && !first.compact_label && kept && switch_budget)
+                trim_switch(first);
+        } else if (i+1<size && !code.windowed && !first.compact_label &&
             ((first.kind==BodyRowKind::Text && first.text=="while (true) {") ||
              (first.conditional() && (first.region==RegionForm::While || first.region==RegionForm::WhileTaken)))) {
             if (auto header=loop_test(image,code,body,first,i,size)) {
@@ -4894,27 +4978,8 @@ void compact_first_uses(const Image &image,const FunctionCode &code,FunctionBody
             }
         }
         const auto &row=body.compact_at(id);
-        if (kept && row.op && row.op->fixed_index)
+        if (!dispatch_only && kept && row.op && row.op->fixed_index)
             trim_index_setup(code,body,row,size,kept);
-        if (row.kind==BodyRowKind::SwitchPage && !row.first_case && !row.compact_label && kept && switch_budget) {
-            const auto start=switch_setup(image,code,row.rva,switch_budget);
-            auto prior=kept;
-            std::size_t removed_raw=0;
-            while (prior && start<row.rva) {
-                const auto &r=body.compact_at(id_at(--prior));
-                if (r.rva<start || r.rva>=row.rva || r.compact_label || r.indented!=row.indented ||
-                    r.region!=RegionForm::None || r.compact_exit() || !r.op ||
-                    (r.kind!=BodyRowKind::Statement && r.kind!=BodyRowKind::Assembly &&
-                     r.kind!=BodyRowKind::Update && r.kind!=BodyRowKind::Copy && r.kind!=BodyRowKind::PointerLoad))
-                    break;
-                removed_raw+=r.kind==BodyRowKind::Assembly;
-                if (r.rva==start) {
-                    kept=prior;
-                    raw-=removed_raw;
-                    break;
-                }
-            }
-        }
         raw+=row.kind==BodyRowKind::Assembly || row.short_assembly();
         if (row.has_action()) {
             const auto &action=body.compact_at(row.inline_action-1);

@@ -45,11 +45,27 @@ def run(exe, root):
                 assert "switch (" in str(view["lines"]), view
         return {line["rva"] for line in listing["lines"]}
 
+    # Keep trap coverage visible. Only the end of the known extent
+    # permits ordinary display folding on the line before a breakpoint.
+    for tail, folded in (("cc", True), ("cc 90 c3", False)):
+        path.write_bytes(program([bytes.fromhex("48 8b 02 48 89 44 24 20 "+tail)])[0])
+        result = subprocess.check_output([exe, path, "--session", "--gpu=off"],
+            input=b"explain entry 64\ndecompile entry 64\nfunction-asm entry 64\n",
+            env=dict(os.environ, DFA_CACHE=str(root / "cache")), timeout=20)
+        brief, detail, listing = map(json.loads, result.splitlines())
+        assert ("[rsp+32]=rax=[rdx]" in str(brief["lines"])) == folded, brief
+        for answer in (brief, detail, listing):
+            assert "interrupt transfer" in answer["scope"] and "int3" in str(answer["lines"]), answer
+        assert [line["rva"] for line in listing["lines"]] == [0x1000, 0x1003, 0x1008]
+
     # A full dispatch proof does not imply that the computation is dead.
     # Protect aliases, implicit flag inputs and results at any case exit.
-    for end, hide in (("b8 04 00 00 00 c3", True), ("4c 89 c0 c3", False),
-                      ("0f 92 c2 b8 04 00 00 00 c3", False), ("8b 00 c3", False),
-                      ("c3", False), ("89 c8 c3", False)):
+    setup = ("rcx=u32(ecx)", "r8=image+0x2000", "rax=i32([r8+rcx*4])", "add rax, r8")
+    # The first live register determines how much of the setup survives.
+    # A read of the selector or base does not require the computed target.
+    for end, keep in (("b8 04 00 00 00 c3", 0), ("4c 89 c0 c3", 2),
+                      ("0f 92 c2 b8 04 00 00 00 c3", 4), ("8b 00 c3", 4),
+                      ("c3", 4), ("89 c8 c3", 1), ("31 c0 d3 e0 c3", 1)):
         data = fixture()
         emit(data, 0, "83 f9 01 77 3b 89 c9 4c 8d 05 f2 0f 00 00 49 63 04 88 4c 01 c0 ff e0")
         emit(data, 0x20, "b8 03 00 00 00 c3")
@@ -66,8 +82,10 @@ def run(exe, root):
         assert "add rax, r8" in str(listing["lines"]) and "image+0x2000" in str(full["lines"])
         text = brief["lines"][0]["text"]
         assert "switch (ecx at +0x1000)" in text and "default:+0x1040" in text, brief
-        assert ("image+0x2000" not in text) == hide, (end, brief)
-        assert ("add rax, r8" not in text) == hide, (end, brief)
+        prefix = text.split("switch (")[0].splitlines()
+        assert [line for line in prefix if line in setup] == list(setup[:keep]), (end, brief)
+        assert ("image+0x2000" in text) == (keep >= 2), (end, brief)
+        assert ("add rax, r8" in text) == (keep == 4), (end, brief)
 
     # A and B each load a table address once. B can loop locally or
     # return to A at its guard, while A also loops at its MOVZX.

@@ -243,16 +243,34 @@ def table_preview(exe, path):
         top = head["lines"][0]
         assert top["rva"] == 0x1028 and "ecx[0..24]" in top["text"], top
         assert "8 targets" in top["text"] and "default +0x1080" in top["text"], top
-        assert "0:+0x1040" not in str(head) and "0:+0x1040" in str(following), following
+        assert ":+0x1040" not in str(head) and "[0,8,16,24]:+0x1040" in str(following), following
         used = head["next_skip"]
         assert 0 < used < 12
         first, explicit, full = query(exe, path, f"explain entry {used}", f"explain entry 12 {used}",
                                       "explain entry 128", compact=compact)
         assert head["lines"][1:] == first["lines"] and explicit == following, (head, explicit)
         assert "outline_rows" not in full and "outline_rows" not in body
-        assert "24:+0x1040" in str(full) and "24:+0x1040" in str(body), (full, body)
+        assert "[0,8,16,24]:+0x1040" in str(full) and "24:+0x1040" in str(body), (full, body)
+        assert str(full).count(":+0x1040") == 1 and str(body).count(":+0x1040") == 4
         assert arm["lines"][0]["rva"] == 0x1078, arm
         assert [x["rva"] for x in table["lines"]] == [0x1040+8*(i%8) for i in range(25)], table
+
+    # Two full masks, including bit 31, and a final partial row. A page
+    # may start on any one of them. Switching views must not reuse text.
+    struct.pack_into("<I", code, 5, 66)
+    code[0x100:] = b"".join(struct.pack("<i", 0x40+8*(i%8)-0x100) for i in range(67))
+    path.write_bytes(program([code])[0])
+    head, full, detail, again = query(exe, path, "explain entry", "explain entry 128",
+                                      "decompile entry 128", "explain entry 128")
+    assert full == again
+    assert "31:+0x1078" in str(detail) and "63:+0x1078" in str(detail)
+    pages = query(exe, path, f"explain entry 1 {head['next_skip']}", "next", "next")
+    rows = [p["lines"][0] for p in pages]
+    assert [r["rva"] for r in rows] == [0x1028]*3
+    assert "[7,15,23,31]:+0x1078" in rows[0]["text"]
+    assert "[39,47,55,63]:+0x1078" in rows[1]["text"]
+    assert "66:+0x1050, default:+0x1080 }" in rows[2]["text"]
+    assert "\n".join(r["text"] for r in rows) in full["lines"][0]["text"]
 
 
 def run(exe, path):

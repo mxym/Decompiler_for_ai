@@ -112,10 +112,10 @@ bool dead_after_branch(const Image &image,const FunctionCode &code,std::uint32_t
            dead_from(image,code,branch_rva,reg);
 }
 
-bool dead_from(const Image &image,const FunctionCode &code,std::uint32_t first,Reg reg,bool scalar_result) {
+static bool dead_in_graph(const Image &image,const FunctionCode &code,std::uint32_t first,Reg reg,bool scalar_result) {
     const auto target=full(reg);
     if (target<ZYDIS_REGISTER_RAX || target>ZYDIS_REGISTER_R15 || target==ZYDIS_REGISTER_RSP ||
-        code.fragment || code.overlap || !code.partial.empty()) return false;
+        code.fragment || code.overlap) return false;
     // A path stops at its first proven overwrite. Every queued address
     // thus has the same live input and needs to be followed only once.
     std::array<std::uint32_t,16> work{first};
@@ -145,5 +145,14 @@ bool dead_from(const Image &image,const FunctionCode &code,std::uint32_t first,R
         }
     }
     return true;
+}
+
+bool dead_from(const Image &image,const FunctionCode &code,std::uint32_t first,Reg reg,bool scalar_result) {
+    return code.partial.empty() && dead_in_graph(image,code,first,reg,scalar_result);
+}
+
+bool unused_in_case(const Image &image,const FunctionCode &code,std::uint32_t ip,Reg reg) {
+    return (code.partial.empty() || (code.partial=="interrupt transfer" &&
+            code.breakpoints!=FunctionCode::Breakpoints::Unknown)) && dead_in_graph(image,code,ip,reg,false);
 }
 } // namespace dfa::native
