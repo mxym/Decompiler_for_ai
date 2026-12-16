@@ -8,17 +8,23 @@ namespace dfa::native {
 
 // Decisions over one unchanged integer register. A node contains one
 // or more comparisons with the same taken edge. Both edges point to
-// another node or one of two exits. No target code is executed.
+// another node or an indexed exit. No target code is executed.
 template<unsigned Limit>
 struct IntegerChoices {
     using U=std::uint64_t;
     enum Relation { Less, AtMost, Equal };
     struct Test {
-        U value,flip;
+        U value,start;
         Relation relation;
         bool invert;
-        bool taken(U x) const {
-            const U a=x^flip,b=value^flip;
+        // Unsigned order starts at zero, signed order at the sign bit.
+        // Translating both endpoints also covers intervals across wrap.
+        void translate(U bias,U mask) {
+            value=(value+bias)&mask;
+            start=(start+bias)&mask;
+        }
+        bool taken(U x,U mask) const {
+            const U a=(x-start)&mask,b=(value-start)&mask;
             return (relation==Equal ? a==b : relation==Less ? a<b : a<=b)!=invert;
         }
     };
@@ -30,10 +36,10 @@ struct IntegerChoices {
     ZydisRegister reg=ZYDIS_REGISTER_NONE;
     U mask=0,sign=0;
 
-    bool compare(const FunctionOp &op,ZydisMnemonic j) {
-        if (op.names || op.object_inputs[0] || op.ins.operand_count_visible!=2 ||
+    bool selector(const FunctionOp &op) {
+        if (op.names || op.object_inputs[0] || !op.ins.operand_count_visible ||
             op.ops[0].type!=ZYDIS_OPERAND_TYPE_REGISTER) return false;
-        const auto &left=op.ops[0],&right=op.ops[1];
+        const auto &left=op.ops[0];
         if (!count) {
             reg=left.reg.value;
             bits=left.size;
@@ -41,14 +47,18 @@ struct IntegerChoices {
             mask=~U{}>>(64-bits);
             sign=U{1}<<(bits-1);
         }
-        if (reg!=left.reg.value || bits!=left.size) return false;
+        return reg==left.reg.value && bits==left.size;
+    }
+
+    bool compare(const FunctionOp &op,ZydisMnemonic j) {
+        if (op.ins.operand_count_visible!=2 || !selector(op)) return false;
+        const auto &right=op.ops[1];
         U value=0;
         if (op.ins.mnemonic==ZYDIS_MNEMONIC_CMP && right.type==ZYDIS_OPERAND_TYPE_IMMEDIATE)
             value=right.imm.value.u&mask;
         else if (op.ins.mnemonic!=ZYDIS_MNEMONIC_TEST || right.type!=ZYDIS_OPERAND_TYPE_REGISTER ||
                  right.reg.value!=reg) return false;
-        // TEST r,r agrees with CMP r,0 for these branches. Flipping
-        // the sign bit maps signed order to unsigned order.
+        // TEST r,r agrees with CMP r,0 for these branches.
         if (!value && j==ZYDIS_MNEMONIC_JS) j=ZYDIS_MNEMONIC_JL;
         if (!value && j==ZYDIS_MNEMONIC_JNS) j=ZYDIS_MNEMONIC_JNL;
         auto &test=tests[count];
@@ -97,7 +107,7 @@ struct IntegerChoices {
             const auto &node=nodes[id];
             id=node.no;
             for (auto i=node.begin;i<node.end;++i)
-                if (tests[i].taken(x)) { id=node.yes; break; }
+                if (tests[i].taken(x,mask)) { id=node.yes; break; }
         }
         return id-first_exit;
     }
@@ -148,16 +158,16 @@ struct IntegerChoices {
 
     unsigned partition(Cuts &cuts,Outcomes &outcomes) const {
         // Every outcome is constant between successive cut points.
-        // Include equality, signed wrap and both ends of a 64-bit
-        // domain without ever computing UINT64_MAX+1.
+        // Each test changes only at the two ends of its circular
+        // interval. Unsigned overflow wraps even for 64-bit limits.
         auto n=equality_chain(cuts,outcomes);
         if (!n) {
             cuts[n++]=0;
             cuts[n++]=sign;
             for (unsigned i=0;i<count;++i) {
-                const auto v=tests[i].value;
-                cuts[n++]=v;
-                if (v!=mask) cuts[n++]=v+1;
+                const auto &t=tests[i];
+                cuts[n++]=t.relation==Equal ? t.value : t.start;
+                cuts[n++]=(t.value+unsigned(t.relation!=Less))&mask;
             }
             std::sort(cuts.begin(),cuts.begin()+n);
             n=static_cast<unsigned>(std::unique(cuts.begin(),cuts.begin()+n)-cuts.begin());
@@ -244,6 +254,58 @@ struct IntegerChoices {
             }
         }
         return best!=~0u;
+    }
+};
+
+// A branch taken on zero after r -= k is an equality on the input to
+// the chain. Carry the translation by value down each successor. It is
+// legal to discard the writes only after a separate exit-liveness check.
+struct DispatchChoices : IntegerChoices<48> {
+    struct Path { U bias=0; bool written=false; };
+
+    bool comparison(const FunctionCode &code,const BodyRow &row,Path path) {
+        const auto first=count;
+        if (!append(code,row)) return false;
+        if (path.bias)
+            for (auto k=first;k<count;++k) tests[k].translate(path.bias,mask);
+        return true;
+    }
+
+    void add_test() {
+        nodes[size++]={count-1,count,first_exit,first_exit+1};
+    }
+
+    bool update(const FunctionOp &op,const FunctionOp &branch,Path &path) {
+        const auto m=op.ins.mnemonic,j=branch.ins.mnemonic;
+        if (count==first_exit || !branch.tests_result || branch.live_flags_after ||
+            (j!=ZYDIS_MNEMONIC_JZ && j!=ZYDIS_MNEMONIC_JNZ) ||
+            !selector(op) || enclosing64(reg)==ZYDIS_REGISTER_RSP) return false;
+        U translation;
+        if ((m==ZYDIS_MNEMONIC_DEC || m==ZYDIS_MNEMONIC_INC) && op.ins.operand_count_visible==1)
+            translation=m==ZYDIS_MNEMONIC_DEC ? 1 : U(-1);
+        else if ((m==ZYDIS_MNEMONIC_SUB || m==ZYDIS_MNEMONIC_ADD) && op.ins.operand_count_visible==2 &&
+                 op.ops[1].type==ZYDIS_OPERAND_TYPE_IMMEDIATE)
+            translation=m==ZYDIS_MNEMONIC_SUB ? op.ops[1].imm.value.u : -op.ops[1].imm.value.u;
+        else return false;
+        path.bias=(path.bias+translation)&mask;
+        path.written=true;
+        tests[count++]={path.bias,0,Equal,j==ZYDIS_MNEMONIC_JNZ};
+        add_test();
+        return true;
+    }
+
+    // CMP feeding two successive branches is one flag producer. Keep
+    // the second test on the fallthrough path, never on the taken edge.
+    bool pair(const FunctionOp &op,const FunctionOp &a,const FunctionOp &b,Path path) {
+        if (count+2>first_exit || op.ins.mnemonic!=ZYDIS_MNEMONIC_CMP ||
+            !a.destination || flags_live_before(*a.destination) || b.live_flags_after ||
+            !compare(op,a.ins.mnemonic)) return false;
+        add_test();
+        if (!compare(op,b.ins.mnemonic)) { --count; --size; return false; }
+        add_test();
+        tests[count-2].translate(path.bias,mask);
+        tests[count-1].translate(path.bias,mask);
+        return true;
     }
 };
 } // namespace dfa::native

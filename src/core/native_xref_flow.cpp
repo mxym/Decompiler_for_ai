@@ -91,6 +91,63 @@ bool TransferFlow::predecessors(std::uint32_t ip,const std::function<void(std::u
     }
     return true;
 }
+
+// Run only on a bounded export window after all transfers have settled.
+// The local leaf walk starts with unknown registers at first. Its proof
+// cannot cover another root or an edge from outside to an interior byte.
+bool TransferFlow::single_entry_switch(const Image &image,InstructionStarts &visited,std::uint32_t first,std::uint32_t end,
+                                       std::uint32_t jump) {
+    if (!available() || !(roots.word(first)&(UINT64_C(1)<<(first%64)))) return false;
+    const auto code=image.at(first,true);
+    if (code.size()<end-first) return false;
+    // An instruction starting just before the export can fall through
+    // *past* its first byte without contributing an explicit predecessor.
+    const auto begin=first>14 ? first-14 : 0;
+    std::uint64_t after=begin;
+    for (std::uint64_t pos=begin;pos<end;pos=(pos&~UINT64_C(63))+64) {
+        const auto base=static_cast<std::uint32_t>(pos);
+        const auto hi=static_cast<unsigned>(std::min<std::uint64_t>(63,end-1-(pos&~UINT64_C(63))));
+        const auto mask=(UINT64_MAX<<(pos%64)) & (UINT64_MAX>>(63-hi));
+        auto starts=visited.word(base)&mask;
+        if (!starts) continue;
+        const auto labels=entries.word(base);
+        const auto independent=roots.word(base);
+        while (starts) {
+            const auto bit=std::countr_zero(starts);
+            const auto ip=(base&~63u)+bit;
+            starts&=starts-1;
+            ZydisDecodedInstruction ins;
+            const auto bytes=ip<first ? image.at(ip,true) : code.subspan(ip-first);
+            if (ip<after || !intel_decoder().read(bytes,ins,nullptr)) return false;
+            after=std::uint64_t(ip)+ins.length;
+            if (after>end) return false;
+            if (ip<first) continue;
+            const auto cat=ins.meta.category;
+            if (cat==ZYDIS_CATEGORY_CALL || cat==ZYDIS_CATEGORY_INTERRUPT || cat==ZYDIS_CATEGORY_SYSRET ||
+                cat==ZYDIS_CATEGORY_SYSCALL || cat==ZYDIS_CATEGORY_SYSTEM ||
+                (cat==ZYDIS_CATEGORY_RET && (ins.mnemonic!=ZYDIS_MNEMONIC_RET ||
+                    ins.meta.branch_type!=ZYDIS_BRANCH_TYPE_NEAR)) ||
+                ins.mnemonic==ZYDIS_MNEMONIC_HLT || undefined_opcode(ins.mnemonic)) return false;
+            if (cat==ZYDIS_CATEGORY_UNCOND_BR || cat==ZYDIS_CATEGORY_COND_BR) {
+                if (!ins.raw.imm[0].is_relative) {
+                    if (ip!=jump) return false;
+                } else {
+                    const auto target=static_cast<std::int64_t>(after)+ins.raw.imm[0].value.s;
+                    if (target<first || target>=end) return false;
+                }
+            }
+            if (ip==first) continue;
+            if (independent&(UINT64_C(1)<<bit)) return false;
+            if (!(labels&(UINT64_C(1)<<bit))) continue;
+            bool internal=true,found=false;
+            if (!predecessors(ip,[&](auto source) {
+                found=true;
+                if (source<first || source>=end) internal=false;
+            }) || !found || !internal) return false;
+        }
+    }
+    return true;
+}
 namespace {
 int gpr(ZydisRegister reg) {
     return gpr_number(reg);

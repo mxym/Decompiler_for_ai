@@ -112,14 +112,16 @@ bool dead_after_branch(const Image &image,const FunctionCode &code,std::uint32_t
            dead_from(image,code,branch_rva,reg);
 }
 
+template<unsigned MaxPaths=16>
 static bool dead_in_graph(const Image &image,const FunctionCode &code,std::uint32_t first,Reg reg,bool scalar_result) {
     const auto target=full(reg);
     if (target<ZYDIS_REGISTER_RAX || target>ZYDIS_REGISTER_R15 || target==ZYDIS_REGISTER_RSP ||
         code.fragment || code.overlap) return false;
     // A path stops at its first proven overwrite. Every queued address
     // thus has the same live input and needs to be followed only once.
-    std::array<std::uint32_t,16> work{first};
-    unsigned size=1,left=64;
+    std::array<std::uint32_t,MaxPaths> work;
+    work[0]=first;
+    unsigned size=1,left=4*MaxPaths;
     for (unsigned n=0;n<size;++n) {
         auto i=code.ops.find(work[n]);
         if (i==code.ops.end()) return false;
@@ -149,6 +151,12 @@ static bool dead_in_graph(const Image &image,const FunctionCode &code,std::uint3
 
 bool dead_from(const Image &image,const FunctionCode &code,std::uint32_t first,Reg reg,bool scalar_result) {
     return code.partial.empty() && dead_in_graph(image,code,first,reg,scalar_result);
+}
+
+bool dead_after_arm(const Image &image,const FunctionCode &code,std::uint32_t ip,Reg reg) {
+    // A loop may revisit the entire dispatch before the next write.
+    // Reserve this wider proof for compacting the selected layout.
+    return code.partial.empty() && dead_in_graph<64>(image,code,ip,reg,false);
 }
 
 bool unused_in_case(const Image &image,const FunctionCode &code,std::uint32_t ip,Reg reg) {

@@ -5301,6 +5301,37 @@ NativeAnswer body_page(const Image &image, const FunctionCode &code, FunctionBod
 }
 } // namespace
 
+// The two rows are consecutive *on this arm*. An unconditional edge
+// may connect them, and other arms may share the second operation.
+// Preserve the load's PC and check the temporary beyond the actual use.
+std::string dispatch_update(const Image &image,const FunctionCode &code,const BodyRow &load,const BodyRow &use) {
+    const auto pointer=load.kind==BodyRowKind::PointerLoad;
+    if ((!pointer && load.kind!=BodyRowKind::Statement) || use.kind!=BodyRowKind::Statement ||
+        load.saved_input || use.saved_input || load.compact_count!=1 || use.compact_count!=1 ||
+        !load.op || !use.op || load.op->names || use.op->names) return {};
+    const auto &a=*load.op,&b=*use.op;
+    const auto op=compound_operator(b.ins.mnemonic);
+    if (a.ins.mnemonic!=ZYDIS_MNEMONIC_MOV || !op || b.ins.operand_count_visible!=2 ||
+        a.ops[0].type!=ZYDIS_OPERAND_TYPE_REGISTER || a.ops[1].type!=ZYDIS_OPERAND_TYPE_MEMORY ||
+        b.ops[1].type!=ZYDIS_OPERAND_TYPE_REGISTER || b.ops[1].reg.value!=a.ops[0].reg.value ||
+        b.ops[0].size!=a.ops[0].size || a.ops[0].size<32 || b.object_inputs[1]) return {};
+    const auto tmp=full_register(a.ops[0].reg.value);
+    const auto &dst=b.ops[0];
+    if (tmp==ZYDIS_REGISTER_RSP || uses_address(dst,tmp) ||
+        (dst.type==ZYDIS_OPERAND_TYPE_REGISTER && full_register(dst.reg.value)==tmp) ||
+        !dead_after_arm(image,code,use.rva+b.ins.length,tmp)) return {};
+    std::string base;
+    auto pc=load.rva;
+    if (pointer) {
+        const auto &first=code.ops.find(pc)->second;
+        if (first.names || first.ins.mnemonic!=ZYDIS_MNEMONIC_MOV ||
+            first.ops[1].type!=ZYDIS_OPERAND_TYPE_MEMORY) return {};
+        base=value(image,pc,first,first.ops[1],64);
+        pc+=first.ins.length;
+    }
+    return value(image,use.rva,b,dst)+op+"="+value(image,pc,a,a.ops[1],dst.size,base);
+}
+
 std::string compact_operation(const Image &image,const FunctionCode &code,FunctionBody &body,BodyRow row) {
     return render_row(image,code,body,row,true);
 }
@@ -5423,6 +5454,13 @@ bool frame_tail(const Image &image,const FunctionCode &code,std::uint32_t ip,con
     CallFlags flags{image,{}};
     const auto effect=flags.inspect(target,{},home->second);
     return !effect.read && (effect.overwritten&arithmetic_flags)==arithmetic_flags;
+}
+
+// For a second branch using the same flags, the first taken edge
+// must not pass them on to any other observer.
+bool flags_live_before(const FunctionOp &op) {
+    const auto access=flag_access(op.ins,op.ops);
+    return access.read || (op.live_flags_after & ~access.overwritten);
 }
 
 bool frame_flags_used(const Image &image,const FunctionCode &code,std::uint32_t ip,const FunctionOp &op) {
@@ -6051,7 +6089,65 @@ NativeAnswer explain_function(const Image &image, std::uint32_t start, std::opti
         }
         return answer;
     }
-    if (leaf) {
+    std::optional<FunctionBody> local_body;
+    auto &body = recent ? recent->body : local_body;
+    bool assembly=false;
+    auto prepare_body=[&] {
+        if (!body) {
+            const bool complete=!code.fragment && !code.overlap && code.partial.empty() && code.ops.begin()->first==start;
+            if (complete && types) bind_stack_inputs(image,*types,code);
+            body.emplace(plan_body(image,code,start,mode==NativeMode::Explain && !go));
+            // For a leaf expression trial, preserve the common return
+            // until the switch analysis has seen every path to it.
+            if (complete && !go && !leaf) {
+                if (exception_paths && !image.project && !code.inferred && !code.windowed && code.bound)
+                    code.separate_cleanup=separate_cleanup(code,*exception_paths);
+                compact_frame(image,code,*body);
+            }
+        }
+        const bool first_explain=mode==NativeMode::Explain && !body->alternatives_checked;
+        // Share the helper cache and one instruction budget across both
+        // compact passes, without allocating them on later pages.
+        std::optional<CallFlags> proof;
+        if (first_explain) {
+            if (code.ops.begin()->first==start || (body->split_entry && !go)) {
+                layout_branches(image,code,*body,go);
+                if (go) compact_go_stack(image,code,*body);
+                if (!body->alternatives.empty()) {
+                    RepeatedCalls calls;
+                    body->has_short_assembly=false;
+                    for (auto id:body->compact_rows) {
+                        auto &row=body->compact_at(id);
+                        body->has_short_assembly|=row.short_assembly();
+                        calls.mark(image,code,row);
+                    }
+                }
+            }
+            compact_labels(image,code,*body,proof.emplace(image));
+            body->alternatives_checked=true;
+        }
+        assembly=mode==NativeMode::Explain && code.operand_names.empty() && prefer_assembly(image,code,*body);
+        if (first_explain && !assembly && !go) {
+            compact_first_uses(image,code,*body,*proof);
+            group_moves(image,code,*body);
+        }
+    };
+    // A tree of ternaries may repeat the same load and arithmetic many
+    // times. Try the graph only for a multi-way result, keeping the
+    // original expression unless a proved dispatch is actually cheaper.
+    auto prefer_dispatch=[&] {
+        if (mode!=NativeMode::Explain || !code.has_targets || result_known || float_result.bits ||
+            image.project || !code.operand_names.empty() || std::count(leaf->begin(),leaf->end(),'?')<3) return false;
+        prepare_body();
+        if (assembly || !body->choice_layout) return false;
+        const auto cost=estimate(*leaf);
+        const auto &rows=body->compact_rows;
+        const auto other=sampled_cost(rows.begin(),rows.size(),32,[&](auto id) {
+            return 1+estimate(render_row(image,code,*body,body->compact_at(id),true));
+        },cost);
+        return other<cost;
+    };
+    if (leaf && !prefer_dispatch()) {
         const std::string expression = "return " + *leaf + (mode == NativeMode::Explain ? "" : ";");
         std::string detail;
         if (pointer_return.empty()) {
@@ -6126,44 +6222,8 @@ NativeAnswer explain_function(const Image &image, std::uint32_t start, std::opti
         return answer;
     }
 
-    std::optional<FunctionBody> local_body;
-    auto &body = recent ? recent->body : local_body;
-    if (!body) {
-        const bool complete=!code.fragment && !code.overlap && code.partial.empty() && code.ops.begin()->first==start;
-        if (complete && types) bind_stack_inputs(image,*types,code);
-        body.emplace(plan_body(image,code,start,mode==NativeMode::Explain && !go));
-        if (complete && !go) {
-            if (exception_paths && !image.project && !code.inferred && !code.windowed && code.bound)
-                code.separate_cleanup=separate_cleanup(code,*exception_paths);
-            compact_frame(image,code,*body);
-        }
-    }
-    const bool first_explain=mode==NativeMode::Explain && !body->alternatives_checked;
-    // Share the helper cache and one instruction budget across both
-    // compact passes, without allocating them on later pages.
-    std::optional<CallFlags> proof;
-    if (first_explain) {
-        if (code.ops.begin()->first==start || (body->split_entry && !go)) {
-            layout_branches(image,code,*body,go);
-            if (go) compact_go_stack(image,code,*body);
-            if (!body->alternatives.empty()) {
-                RepeatedCalls calls;
-                body->has_short_assembly=false;
-                for (auto id:body->compact_rows) {
-                    auto &row=body->compact_at(id);
-                    body->has_short_assembly|=row.short_assembly();
-                    calls.mark(image,code,row);
-                }
-            }
-        }
-        compact_labels(image,code,*body,proof.emplace(image));
-        body->alternatives_checked=true;
-    }
-    const bool assembly=mode==NativeMode::Explain && code.operand_names.empty() && prefer_assembly(image,code,*body);
-    if (first_explain && !assembly && !go) {
-        compact_first_uses(image,code,*body,*proof);
-        group_moves(image,code,*body);
-    }
+    if (!leaf) prepare_body();
+    else if (!body->candidate_bits) scope+=result_scope;
     std::vector<NativeLine> outline;
     const bool overview=format.overview && mode==NativeMode::Explain && !fragment && !skip && limit>=default_native_limit;
     if (overview) {

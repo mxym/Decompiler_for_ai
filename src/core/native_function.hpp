@@ -352,6 +352,7 @@ struct FunctionBody {
     // Rows saved at the beginning of a default explain page.
     std::uint8_t entry_savings = 0;
     bool inline_assembly = false;
+    bool choice_layout = false;
     bool has_short_assembly = false;
     std::optional<bool> compact_assembly;
     bool uses_assembly(bool compact) const {
@@ -378,8 +379,10 @@ void compact_frame(const Image &image,const FunctionCode &code,FunctionBody &bod
 struct RestoreRange { std::uint32_t first,last; };
 std::optional<std::uint32_t> shared_epilogue(const Image &image,const FunctionCode &code,
                                               std::span<const RestoreRange> restores);
+std::string dispatch_update(const Image &image,const FunctionCode &code,const BodyRow &load,const BodyRow &use);
 std::string compact_operation(const Image &image,const FunctionCode &code,FunctionBody &body,BodyRow row);
 bool frame_tail(const Image &image,const FunctionCode &code,std::uint32_t ip,const FunctionOp &op);
+bool flags_live_before(const FunctionOp &op);
 bool frame_flags_used(const Image &image,const FunctionCode &code,std::uint32_t ip,const FunctionOp &op);
 void structure_regions(const Image &image,const FunctionCode &code,FunctionBody &body);
 void compact_alternatives(const Image &image,const FunctionCode &code,FunctionBody &body);

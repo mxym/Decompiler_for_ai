@@ -1198,12 +1198,12 @@ NativeAnswer visit_native_session(const std::filesystem::path &path, std::option
         // only on an explicit request for references or caller bindings.
         auto reference_cache=[&]() -> const std::filesystem::path & {
             if (!cache) {
-                // Recovering more switch arms changes both the jump
-                // references and the instructions reachable from them.
+                // Coverage counters are stored alongside the edges. Invalidate
+                // older indexes even when a stronger proof keeps every target.
                 std::string purpose=image.is_elf() && image.symbols->has_go_section ? "refs-v27-elf-go-switch" :
                                     image.is_elf() ? "refs-v26-elf-switch" :
-                                    image.coff && image.coff->has_go_section ? "refs-v48-pe-go-switch" :
-                                    image.symbols ? "refs-v24-native-switch" : "refs-v48-switch";
+                                    image.coff && image.coff->has_go_section ? "refs-v49-pe-go-switch" :
+                                    image.symbols ? "refs-v24-native-switch" : "refs-v49-switch";
                 if (member) purpose+=":zip:"+std::to_string(*member)+":"+std::to_string(crc);
                 std::error_code ec;
                 const auto size=cache_source ? cache_source->size() : member ? std::filesystem::file_size(path,ec) : bytes.size();

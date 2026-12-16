@@ -1,0 +1,116 @@
+"""Static PE fixtures for indexed switch coverage across export boundaries."""
+import os
+from pathlib import Path
+import struct
+import sys
+import tempfile
+
+from test_native_export_loop import exported, leaf, session
+
+
+def branch(at, target, call=False):
+    return bytes([0xe8 if call else 0xe9]) + struct.pack("<i", target-at-5)
+
+
+def fixture(other=b"", code=None, unwind=False):
+    data = exported(leaf() if code is None else code, other=0x1080 if other else None)
+    data[0x280:0x280+len(other)] = other
+    if unwind:
+        struct.pack_into("<II", data, 0x98+136, 0x2090, 12)
+        struct.pack_into("<III", data, 0x490, 0x1000, 0x1035, 0x20a0)
+        struct.pack_into("<I", data, 0x4a0, 1)
+    return data
+
+
+def check(exe, root):
+    def query(name, data, expected=0, missing=True, site=0x1032, target=0x1010):
+        path = root/(name+".dll")
+        path.write_bytes(data)
+        cmd = f"xref {target:x} 32"
+        row, table, again = session(exe, path, cmd, f"explain {site:x}[*]", cmd)
+        assert row == again == session(exe, path, cmd)[0], (name, row, again)
+        assert [(r["rva"], r["text"]) for r in row["lines"] if r["text"] == "indirect-jump"] == [
+            (site, "indirect-jump")], (name, row)
+        reasons = [s for s in row["scope"].split("; ") if s.startswith("unresolved jumps=")]
+        assert reasons == ([f"unresolved jumps={expected}"] if expected else []), (name, row)
+        assert ("no .pdata roots" in row["scope"]) == missing, (name, row)
+        assert row["coverage"] == ("partial" if missing or expected else "reachable_only"), (name, row)
+        return row, table
+
+    # A missing unwind table is an independent coverage limitation.
+    query("leaf", fixture())
+    query("bounded", fixture(unwind=True), missing=False)
+    query("tail-entry", fixture(branch(0x1080, 0x1000)))
+    query("unknown-elsewhere", fixture(bytes.fromhex("ff e1")), 1)
+
+    # Two physical slots select one destination. The index keeps one edge.
+    alias = leaf()
+    struct.pack_into("<i", alias, 68, -48)
+    _, table = query("alias", fixture(code=alias))
+    assert [r["rva"] for r in table["lines"]] == [0x1010, 0x1010], table
+
+    # The LEA falls through to the selector. A loop back to its reload
+    # is valid. A second, later label at the indexed load is not.
+    inline = bytearray.fromhex(
+        "31 c0 48 85 c9 74 29 4c 8d 05 32 00 00 00 8b 11 48 83 fa 01 77 11 "
+        "49 63 14 90 4c 01 c2 ff e2 03 41 04 eb 03 33 41 08 "
+        "48 8b 49 18 48 85 c9 75 de c3")
+    inline = inline.ljust(64, b"\xcc") + struct.pack("<ii", -33, -28)
+    query("inline", fixture(code=inline), site=0x101d, target=0x101f)
+    # Put the guard and dispatch in different instruction bitmap words.
+    def shifted():
+        data = fixture(code=b"\xcc"*0x30+inline)
+        struct.pack_into("<I", data, 0x440, 0x1030)
+        return data
+
+    query("cross-word", shifted(), site=0x104d, target=0x104f)
+    inline[0x23] = 0xf2
+    query("two-labels", shifted(), 1, site=0x104d, target=0x104f)
+
+    # The second export is visited after the first. Even an entry before
+    # the selector reload (or at an arm) can bypass its invariant LEA.
+    for dest in (0x1010, 0x101a, 0x1023, 0x102b, 0x1032):
+        query(f"enter-{dest:x}", fixture(branch(0x1080, dest)), 1)
+    query("call", fixture(branch(0x1080, 0x101a, True)+b"\xc3"), 1)
+    query("bounded-entry", fixture(branch(0x1080, 0x101a), unwind=True), 1, missing=False)
+    data = fixture(branch(0x1080, 0x1060))
+    data[0x260:0x265] = branch(0x1060, 0x101a)
+    query("via-gap", data, 1)
+
+    # Both CMOV alternatives become known in the deferred transfer pass.
+    late = (bytes.fromhex("48 8d 05") + struct.pack("<i", 0x101a-0x1087) +
+            bytes.fromhex("48 8d 15") + struct.pack("<i", 0x1000-0x108e) +
+            bytes.fromhex("85 c9 48 0f 44 c2 ff e0"))
+    query("late", fixture(late), 1)
+    for row in session(exe, root/"late.dll", "xref 1000", "xref 101a"):
+        assert any(r["rva"] == 0x1094 and r["text"] == "indirect-jump" for r in row["lines"]), row
+
+    # The TLS callback shares a block with existing local branches.
+    data = fixture()
+    struct.pack_into("<II", data, 0x98+112+9*8, 0x2090, 40)
+    struct.pack_into("<Q", data, 0x490+24, 0x1400020d0)
+    struct.pack_into("<QQ", data, 0x4d0, 0x14000101a, 0)
+    row, _ = query("tls", data, 1)
+    assert "TLS callbacks=1" in row["scope"], row
+
+    # An earlier instruction crosses the export boundary. Its continuation
+    # has no recorded branch target inside the body.
+    data = fixture(branch(0x1080, 0x1000), b"\xb8\x00"+leaf())
+    struct.pack_into("<I", data, 0x440, 0x1002)
+    query("overlap", data, 1, site=0x1034, target=0x1012)
+
+    # A known target is still useful when a later iteration loses the base.
+    for name, op in (("clobber", "41 89 d0"), ("low-write", "41 b0 00"),
+                     ("helper", "ff d0 90"), ("stack", "50 59 90")):
+        code = leaf()
+        code[0x15:0x18] = bytes.fromhex(op)
+        query(name, fixture(code=code), 1)
+    code = leaf()
+    code[0x18:0x1a] = bytes.fromhex("eb 11")  # Bypass the selector check.
+    query("skip-guard", fixture(code=code), 1)
+
+
+if __name__ == "__main__":
+    with tempfile.TemporaryDirectory() as temp:
+        os.environ["DFA_CACHE"] = temp
+        check(Path(sys.argv[1]).resolve(), Path(temp))

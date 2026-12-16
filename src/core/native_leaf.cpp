@@ -3,6 +3,7 @@
 #include "native_leaf_slots.hpp"
 #include "native_call.hpp"
 #include "native_decode.hpp"
+#include "native_guard_range.hpp"
 #include "native_integer.hpp"
 #include "native_project.hpp"
 #include "native_quotient.hpp"
@@ -2273,8 +2274,20 @@ bool division_tail(const FunctionCode &code,const FunctionOp &mul,State &s,std::
 struct BranchResult {
     enum Kind { ValueResult, Zero, One, Boolean, Wrapped, And, Or, Bitwise } kind=ValueResult;
     std::string guard,active; // equivalent to guard ? active : 0
+    ZydisRegister input=ZYDIS_REGISTER_NONE;
+    guard_range::Test atom{};
+    static ZydisRegister compared_register(const FunctionOp *op) {
+        if (op && op->ins.operand_count_visible==2 && op->ops[0].type==ZYDIS_OPERAND_TYPE_REGISTER) {
+            const auto reg=op->ops[0].reg.value;
+            if (op->ins.mnemonic==ZYDIS_MNEMONIC_CMP && op->ops[1].type==ZYDIS_OPERAND_TYPE_IMMEDIATE)
+                return reg;
+            if (op->ins.mnemonic==ZYDIS_MNEMONIC_TEST && op->ops[1].type==ZYDIS_OPERAND_TYPE_REGISTER &&
+                op->ops[1].reg.value==reg) return reg;
+        }
+        return ZYDIS_REGISTER_NONE;
+    }
     bool boolean() const { return kind!=ValueResult && kind!=Zero && kind!=One; }
-    void observe(const Value &v) {
+    void observe(const Value &v,const FunctionOp *first,unsigned first_id) {
         // An upper bound of zero alone does not allow dropping a load
         // (for example, masking an input field with zero).
         if (!v.maximum && v.text=="0") kind=Zero;
@@ -2283,6 +2296,12 @@ struct BranchResult {
             switch (v.predicate) {
             case Predicate::Comparison:
                 kind=v.text.starts_with('(') && v.text.ends_with(')') ? Wrapped : Boolean;
+                // SETcc can supply the second truth value directly. Only
+                // CMP gets an ID, preserved by exact register copies.
+                if (v.comparison==first_id && first->ins.mnemonic==ZYDIS_MNEMONIC_CMP) {
+                    input=compared_register(first);
+                    if (input!=ZYDIS_REGISTER_NONE) atom={v.branch,first->ops[1].imm.value.u};
+                }
                 break;
             case Predicate::And: kind=And; break;
             case Predicate::Or: kind=Or; break;
@@ -2291,7 +2310,8 @@ struct BranchResult {
             }
         }
     }
-    void combine(const Comparison &cmp,ZydisMnemonic branch,const std::string &predicate,
+    void combine(const Comparison &cmp,ZydisMnemonic branch,const FunctionOp *previous,bool at_entry,
+                 const std::string &predicate,
                  const BranchResult &left,const BranchResult &right,const std::string &yes,
                  const std::string &no,std::string &selected) {
         const bool zero=left.kind==Zero || right.kind==Zero;
@@ -2306,10 +2326,32 @@ struct BranchResult {
         const bool invert=zero ? yes_fallback : no_fallback;
         auto test=invert ? condition(cmp,branch,false,true).value_or("") : predicate;
         if (test.empty()) return;
+        const auto reg=compared_register(previous);
+        const guard_range::Test first{branch,cmp.test ? 0 : cmp.right.maximum,invert};
         if (zero && other.kind==One) {
             kind=Boolean;
             selected=std::move(test);
+            // Only export an immediate CMP/TEST + Jcc at the arm entry.
+            // A flag-preserving MOV on either side of the first branch
+            // can change even an identically named register.
+            if (at_entry) {
+                input=reg;
+                atom=first;
+            }
         } else if (other.boolean()) {
+            // A named byte can require bits8 even after MOVZX. Keep
+            // its original storage interpretation on both comparisons.
+            if (reg!=ZYDIS_REGISTER_NONE && reg==other.input && cmp.left.byte==ByteStorage::None) {
+                const auto bits=cmp.left.width;
+                if (auto merged=guard_range::merge(bits,first,other.atom,zero)) {
+                    const Comparison folded{cmp.left,literal_value(bits,merged->limit),false};
+                    if (auto pred=condition(folded,merged->branch,true)) {
+                        kind=Boolean;
+                        selected=std::move(*pred);
+                        return;
+                    }
+                }
+            }
             kind=zero ? And : Or;
             selected=std::move(test)+(zero ? " && " : " || ");
             if (other.kind==Wrapped) selected.append(value,1,value.size()-2);
@@ -2380,12 +2422,17 @@ std::optional<std::string> evaluate(const FunctionCode &code, std::uint32_t ip, 
                                     unsigned depth,std::vector<NativeLine> *fields=nullptr,BranchResult *proof=nullptr) {
     if (depth > 6)
         return {};
+    const FunctionOp *first=nullptr,*last=nullptr;
+    const auto first_id=s.comparisons+1;
     while (fuel) {
         --fuel;
         const auto it = code.ops.find(ip);
         if (it == code.ops.end())
             return {};
         const auto &op = it->second;
+        const auto *previous=last;
+        last=&op;
+        if (!first) first=last;
         const auto &ins = op.ins;
         const auto m = ins.mnemonic;
         const auto next = ip + ins.length;
@@ -2407,11 +2454,11 @@ std::optional<std::string> evaluate(const FunctionCode &code, std::uint32_t ip, 
                                     s.narrow_result==16 ? ZYDIS_REGISTER_AX : ZYDIS_REGISTER_EAX);
                 if (!low) return {};
                 result=expression(*low);
-                if (proof) proof->observe(*low);
+                if (proof) proof->observe(*low,first,first_id);
             } else {
                 if (s.regs[0].available!=64) return {};
                 result=expression(s.regs[0]);
-                if (proof) proof->observe(s.regs[0]);
+                if (proof) proof->observe(s.regs[0],first,first_id);
             }
             if (result.empty()) return {};
             if (s.reads.size()==s.bound_reads) return result;
@@ -2474,7 +2521,7 @@ std::optional<std::string> evaluate(const FunctionCode &code, std::uint32_t ip, 
                 s.bound_reads=prior;
             }
             if (zero_arm) (m==ZYDIS_MNEMONIC_JZ ? left : right).kind=BranchResult::Zero;
-            combined.combine(*s.cmp,m,*pred,left,right,*yes,*no,*result);
+            combined.combine(*s.cmp,m,previous,previous==first,*pred,left,right,*yes,*no,*result);
             if (proof) {
                 if (bind_reads && !combined.guard.empty()) {
                     auto test=finish_reads(s,std::move(combined.guard),ip,nullptr);

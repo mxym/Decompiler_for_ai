@@ -86,6 +86,139 @@ def comparisons(keys=(5, 4, 3, 2, 1, 0), width=32, memory=False, alternate=False
     return code
 
 
+def translated(change="", width=32, store=True):
+    # There are two independent offsets at the split. The final compare
+    # tests one instead of zero. Neither tail has a private copy per arm.
+    code = bytearray.fromhex("31 c0")
+    fix = []
+    labels = {}
+
+    def edge(op, target):
+        code.extend((op, 0))
+        fix.append((len(code), target))
+    if change == "extra":
+        code.extend(bytes.fromhex("85 d2"))
+        edge(0x74, "use")
+    prefix = b"\x48" if width == 64 else b""
+    cmp_op = 0x80 if width == 8 else 0x83
+
+    def compare(n):
+        code.extend(prefix + bytes((cmp_op, 0xf9, n)))
+
+    def subtract(n, dest):
+        if change == "narrow" and n == 4:
+            code.extend((0x80, 0xe9, n))
+        else:
+            code.extend(prefix + bytes((cmp_op, 0xe9, n)))
+        edge(0x74, dest)
+
+    compare(3)
+    edge(0x77, "high")
+    edge(0x74, 3)
+    compare(0)
+    edge(0x74, 0)
+    subtract(1, 1)
+    subtract(1, 2)
+    edge(0xeb, "end")
+    labels["high"] = len(code)
+    if change == "carry":
+        code.extend(bytes.fromhex("11 d0"))
+    subtract(4, 4)
+    subtract(2, 6)
+    compare(1)
+    edge(0x75, "end")
+    for k in (7, 6, 0, 3, 4, 1, 2):
+        labels[k] = len(code)
+        # An address can consume the old selector even if the result
+        # register is dead. Keep an actual partial write observable too.
+        if change == "address" and k == 4:
+            code.extend(bytes.fromhex("44 8b 51 14"))
+        else:
+            code.extend((0x45, 0x8b, 0x50, 4*(k+1)))
+        edge(0xeb, "use" if k%2 == 0 else "other")
+    labels["use"] = len(code)
+    code.extend(bytes.fromhex("44 01 d0"))
+    edge(0xeb, "end")
+    labels["other"] = len(code)
+    code.extend(bytes.fromhex("44 31 d0"))
+    labels["end"] = len(code)
+    if change == "result":
+        code.extend(bytes.fromhex("01 c8"))
+    elif change == "upper":
+        code.extend(bytes.fromhex("b1 11 48 01 c8"))
+    elif change == "temp":
+        code.extend(bytes.fromhex("44 29 d0"))
+    if store:
+        code.extend(bytes.fromhex("41 89 40 28"))
+    code.append(0xc3)
+    for pos, label in fix:
+        struct.pack_into("b", code, pos-1, labels[label]-pos)
+    return code
+
+
+def wrapped_chain(guard=0x77):
+    # CL is reduced modulo 256. The bound compares the displaced
+    # selector. In input order the accepted interval spans 250..255,0..2.
+    code = bytearray.fromhex("31 c0")
+    edges = []
+
+    def jump(op, target):
+        code.extend((op, 0))
+        edges.append((len(code), target))
+
+    code.extend(bytes.fromhex("80 e9 fa"))
+    jump(0x74, 250)
+    code.extend(bytes.fromhex("80 f9 08"))
+    jump(guard, "end")
+    for delta, target in (("80 e9 02", 252), ("80 e9 03", 255),
+                          ("fe c9", 0), ("80 c1 fe", 2)):
+        code.extend(bytes.fromhex(delta))
+        jump(0x74, target)
+    jump(0xeb, "end")
+    labels = {}
+    for key in (252, 0, 250, 2, 255):
+        labels[key] = len(code)
+        code.extend((0x83, 0xc0, 1 + (key % 16)))
+        jump(0xeb, "end")
+    labels["end"] = len(code)
+    code.extend(bytes.fromhex("41 89 00 c3"))
+    for pos, label in edges:
+        struct.pack_into("b", code, pos-1, labels[label]-pos)
+    return code
+
+
+def verify_translated(exe, path):
+    for guard in (0x77, 0x7f):
+        path.write_bytes(exported(wrapped_chain(guard)))
+        out = body(session(exe, path, "explain walk 128")[0])
+        assert "switch (cl)" in out, out
+        assert [s.strip() for s in out.splitlines() if "=>" in s] == [
+            f"{k} =>" for k in (0, 2, 250, 252, 255)], out
+
+    keys = (0, 1, 2, 3, 4, 6, 7)
+    for width, reg in ((8, "cl"), (32, "ecx"), (64, "rcx")):
+        expected = [f"{k} => eax{'+^'[k % 2]}=[r8+{4*(k+1)}]" for k in keys]
+        for store in (True, False):
+            path.write_bytes(exported(translated(width=width, store=store)))
+            full, raw, original, again, *pages = session(
+                exe, path, "explain walk 128", "function-asm walk 128", "decompile walk 128",
+                "explain walk 128", *("explain walk 4 "+str(n) for n in range(0, 16, 4)))
+            text = body(full)
+            assert "switch ("+reg+") {" in text and "goto " not in text, full
+            assert [s.strip() for s in text.splitlines() if "=>" in s] == expected, text
+            assert full == again and body(raw).count("sub ") == 4, raw
+            assert "switch (" not in body(original)
+            assert text.splitlines() == [line for page in pages for line in body(page).splitlines()]
+
+    for change in ("extra", "result", "upper", "carry", "address", "narrow"):
+        path.write_bytes(exported(translated(change)))
+        out = body(session(exe, path, "explain walk 128")[0])
+        assert "switch (" not in out, (change, out)
+    path.write_bytes(exported(translated("temp")))
+    out = body(session(exe, path, "explain walk 128")[0])
+    assert "switch (ecx)" in out and out.count("r10d=[") == len(keys) and "eax-=r10d" in out, out
+
+
 def verify_leaf(exe, path):
     path.write_bytes(exported(leaf()))
     brief, table, fields, xref, full, again = session(
@@ -170,3 +303,4 @@ if __name__ == "__main__":
         binary = Path(sys.argv[1]).resolve()
         verify_leaf(binary, target)
         verify_comparisons(binary, target)
+        verify_translated(binary, target)

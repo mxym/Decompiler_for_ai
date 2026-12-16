@@ -615,6 +615,65 @@ def check_shared_guards(exe, path):
                                      "if (v1==0) return 0", "mem32[arg2]=v1", "return v1"], retained
 
 
+def check_guard_ranges(exe, path):
+    # Both paths set EAX before a shared SETcc. Changing that last SETcc
+    # complements the entire disjunction, including the short-circuit edge.
+    tail = " 0b b8 01 00 00 00 85 c0 0f 95 c0 c3 31 c0 eb f6"
+    pair = "83 f9 00 74 05 83 f9 01 75"+tail
+    direct = "83 f9 00 74 0a 83 f9 01 0f 94 c0 0f b6 c0 c3 b8 01 00 00 00 c3"
+    gap = "83 f9 03 72 05 83 f9 04 72"+tail
+    examples = [
+        (pair, "u32(arg1) < 2"), (direct, "u32(arg1) < 2"),
+        (pair.replace("0f 95", "0f 94"), "u32(arg1) >= 2"),
+        (gap, "u32(arg1) != 3"), (gap.replace("0f 95", "0f 94"), "u32(arg1) == 3"),
+        ("85 c9 78 05 83 f9 00 75"+tail, "i32(arg1) < 1"),
+        ("83 f9 02 7c 05 83 f9 04 73"+tail, "i32(arg1) < 4"),
+        ("80 f9 80 74 05 80 f9 81 75"+tail, "i8(arg1) < -126"),
+        ("66 83 f9 00 74 06 66 83 f9 01 75"+tail, "u16(arg1) < 2"),
+        ("48 83 f9 fe 74 06 48 83 f9 ff 75"+tail, "u64(arg1) >= 0xfffffffffffffffe"),
+    ]
+    rows = bodies(exe, path, [code for code, _ in examples])
+    assert rows == ["return "+expr for _, expr in examples], rows
+
+    # Neither a flag-preserving MOV nor a new definition of flags may
+    # be skipped. AL/CL and their high-byte aliases are different slices.
+    unchanged = [
+        ("83 f9 03 74 05 83 f9 04 75"+tail, "u32(arg1) == 3 || u32(arg1) == 4"),
+        (pair.replace("74 05", "74 06 48"), "u32(arg1) == 0 || arg1 == 1"),
+        ("80 f9 00 74 05 80 fd 01 75"+tail, "u8(arg1) == 0 || (u16(arg1) >> 8) == 1"),
+        (pair.replace("83 f9 00", "f7 c1 01 00 00 00"), "(u32(arg1) & 1) == 0 || u32(arg1) == 1"),
+    ]
+    for code in (pair.replace("f9 01", "fa 01"), pair.replace("74 05", "89 d1 74 05"),
+                 pair.replace("74 05", "74 07 89 d1"),
+                 direct.replace("74 0a", "74 0d").replace("f9 01", "f9 01 83 fa 01")):
+        unchanged.append((code, "u32(arg1) == 0 || u32(arg2) == 1"))
+    rows = bodies(exe, path, [code for code, _ in unchanged])
+    assert rows == ["return "+expr for _, expr in unchanged], rows
+
+    # Reusing one loaded value is safe. A second read of the same
+    # address stays lazy. A tautology must still keep its operand.
+    once, twice, always = bodies(exe, path, [
+        "8b 0a "+pair, pair.replace("f9", "3a"), "8b 0a "+pair.replace("01 75", "00 74")])
+    assert once == "v1 = mem32[arg2]\nreturn u32(v1) < 2", once
+    assert twice == "v1 = mem32[arg2]\nreturn v1 == 0 || mem32[arg2] == 1", twice
+    assert always == "v1 = mem32[arg2]\nreturn v1 == 0 || v1 != 0", always
+
+    # The shared store stays below the early return. Each explain row
+    # still points to the original branch or store, including after paging.
+    store = "80 f9 00 74 05 80 f9 01 75 05 88 0a 31 c0 c3 b8 07 00 00 00 c3"
+    mixed, saved = bodies(exe, path, [store.replace("05 80", "05 83"), "8a 0a "+store])
+    assert mixed.startswith("if (u8(arg1)!=0 && u32(arg1)!=1) return 7\n"), mixed
+    assert saved == "v1=mem8[arg2]\nif (u8(v1) >= 2) return 7\nmem8[arg2]=v1\nreturn 0", saved
+    ip, = install(path, [bytes.fromhex(store)])
+    first, jump, write, mov, full, brief = query(exe, path, [
+        f"explain {ip:x} 1", "asm @1 1", f"explain {ip:x} 1 1", "asm @1 1",
+        f"decompile {ip:x} 30", f"explain {ip:x} 30"])
+    assert first["lines"][0]["rva"] == jump["lines"][0]["rva"] == ip+3 and text(jump).startswith("jz ")
+    assert write["lines"][0]["rva"] == mov["lines"][0]["rva"] == ip+10 and text(mov).startswith("mov ")
+    assert text(brief) == "if (u8(arg1) >= 2) return 7\nmem8[arg2]=u8(arg1)\nreturn 0", brief
+    assert text(full).replace(";", "") == text(brief), full
+
+
 def check_indexed(exe, path):
     # Unoptimized array reduction, index and accumulator in stack slots.
     code = (start+"89 55 18 48 89 4d 10 c7 45 fc 00 00 00 00 c7 45 f8 00 00 00 00 eb 1b "
@@ -878,6 +937,7 @@ if __name__ == "__main__":
         check_join_values(exe, path)
         check_join_copies(exe, path)
         check_shared_guards(exe, path)
+        check_guard_ranges(exe, path)
         check_indexed(exe, path)
         check_wide_indices(exe, path)
         check_unrolled(exe, path)

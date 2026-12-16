@@ -649,17 +649,20 @@ std::uint32_t trace(const Image &image, EncodedIndex &index, std::vector<Bucket>
     try {
         if (image.has_entry() && !seed(image.pe.entry_rva)) stats.issues |= BadEntry;
         metadata_roots(image, stats, seed);
-        // A path may first visit the JMP after its guard, then meet the same
-        // decoded suffix from the checked side. Combine only contiguous,
-        // re-decoded instructions. New cases can reveal further guarded paths.
-        auto entered=[&](std::uint32_t first,std::uint32_t last) {
-            for (std::uint64_t pos=std::uint64_t(first)+1;pos<=last;) {
-                const auto hi=static_cast<unsigned>(std::min<std::uint64_t>(63,last-(pos&~UINT64_C(63))));
-                const auto mask=(UINT64_MAX<<(pos%64)) & (UINT64_MAX>>(63-hi));
-                if (entries.word(static_cast<std::uint32_t>(pos)) & mask) return true;
-                pos=(pos&~UINT64_C(63))+64;
+        // Of all labels in (first,last], the highest determines whether
+        // any explicit edge skips the guard. Zero means no such label.
+        auto last_entry=[&](std::uint32_t first,std::uint32_t last) -> std::uint32_t {
+            while (last>first) {
+                const auto base=last&~63u;
+                const auto word=entries.word(last)&(UINT64_MAX>>(63-last%64));
+                if (word) {
+                    const auto ip=base+63-std::countl_zero(word);
+                    return ip>first ? ip : 0;
+                }
+                if (base<=first) break;
+                last=base-1;
             }
-            return false;
+            return 0;
         };
         struct NewEdge { std::uint32_t source,target; bool call; };
         std::vector<NewEdge> found;
@@ -679,7 +682,7 @@ std::uint32_t trace(const Image &image, EncodedIndex &index, std::vector<Bucket>
             for (auto &s:sites) {
                 if (table_sites.contains(s.ip) || !flow.changed(s.first_page,s.last_page,s.version)) continue;
                 s.version=flow.version;
-                if (s.primary!=UINT32_MAX && !entered(s.producer,s.ip)) {
+                if (s.primary!=UINT32_MAX && !last_entry(s.producer,s.ip)) {
                     s.first_page=s.producer>>16; s.last_page=s.ip>>16;
                     continue;
                 }
@@ -705,8 +708,44 @@ std::uint32_t trace(const Image &image, EncodedIndex &index, std::vector<Bucket>
         }
         if (!relocated_immediates(image,seen,add)) stats.issues |= BadRelocations;
         if (!flow.available()) stats.stop=PredecessorIO;
-        for (const auto &[first,jump,partial]:switch_proofs)
-            if (partial || entered(first,jump)) ++stats.unresolved_jumps;
+        auto closed_export=[&](std::uint32_t jump,std::uint32_t alternate) {
+            if (image.symbols || !image.xref_dirs.exports.present) return false;
+            auto fn=image.function_range(jump);
+            if (!fn) fn=image.export_window(jump);
+            if (!fn) return false;
+            const auto [start,end]=*fn;
+            const auto &exports=image.executable_exports();
+            if (end<=start || end-start>65536 || !std::binary_search(exports.begin(),exports.end(),start) ||
+                image.go_code(start) ||
+                !image.readonly_section(start,end-start,true) || !image.contiguous_code(start,end-start)) return false;
+            // Keep the existing table budget. Without the original destinations
+            // there is no basis for comparing a second, ordered interpretation.
+            const auto owner=owners.find((std::uint64_t(start)<<32)|end);
+            if (owner==owners.end() || owner->second->tables.size()!=1) return false;
+            const auto &[site,indexed]=*owner->second->tables.begin();
+            if (site!=jump || indexed.prefix || indexed.targets.empty() ||
+                indexed.targets.front()<start || indexed.targets.back()>=end ||
+                !flow.single_entry_switch(image,visited,start,end,jump)) return false;
+            auto ordered=switch_at(image,jump,start,end,[&](auto ip){return previous_start(ip,0);});
+            if (!ordered || !ordered->loop || ordered->prefix || ordered->proof_start!=indexed.proof_start ||
+                ordered->partial_paths!=indexed.partial_paths) return false;
+            // Back edges before the selector can preserve a hoisted base.
+            // Check every physical case before reducing them to xref targets.
+            std::map<std::uint32_t,SwitchTable> tables;
+            auto &table=tables.emplace(jump,std::move(*ordered)).first->second;
+            if (alternate) note_switch_entry(tables,alternate);
+            std::string partial;
+            switch_coverage(image,tables,partial,start,jump);
+            if (!partial.empty() || table.possible()) return false;
+            auto &targets=table.targets;
+            std::sort(targets.begin(),targets.end());
+            targets.erase(std::unique(targets.begin(),targets.end()),targets.end());
+            return targets==indexed.targets;
+        };
+        for (const auto &[first,jump,partial]:switch_proofs) {
+            const auto alternate=last_entry(first,jump);
+            if ((partial || alternate) && !closed_export(jump,alternate)) ++stats.unresolved_jumps;
+        }
     } catch (const xref::BitmapStorageError &) {
         stats.stop = BitmapIO;
     } catch (const EdgeStorageError &) {

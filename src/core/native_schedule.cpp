@@ -1,6 +1,7 @@
 #include "native_function.hpp"
 #include "native_choices.hpp"
 #include "native_dominance.hpp"
+#include "native_use.hpp"
 #include <algorithm>
 #include <array>
 #include <iterator>
@@ -18,9 +19,10 @@ constexpr unsigned layout_levels=8;
 // Reconstruct edges between whole display operations. A folded comparison,
 // call or return is indivisible. This preserves the input and flag semantics
 // already established by the decoder, even when a branch changes polarity.
-enum class StepKind { Skip, Action, Stop, Jump, Test };
+enum class StepKind { Skip, Action, Stop, Jump, Test, Choice };
 struct Step {
     StepKind kind=StepKind::Action;
+    // Index into predicates for Test, or choices for Choice.
     unsigned yes=none,no=none,block=none,incoming=0,compound=none;
     bool leader=false,shared=false,case_entry=false,redirected=false,aligned=false;
 };
@@ -73,10 +75,6 @@ struct Graph {
         unsigned tail;
         std::vector<unsigned> targets;
         unsigned fallback=none;
-        // Nonempty only for a tree of direct comparisons. The final
-        // destination is the default, all earlier ones have literal keys.
-        std::vector<std::uint64_t> keys;
-        ZydisRegister selector=ZYDIS_REGISTER_NONE;
     };
     std::vector<Dispatch> tables;
 
@@ -223,37 +221,87 @@ struct Graph {
         return stack.empty();
     }
 
-    // A decision over one unchanged register may have more than two
-    // destinations. This is a display-only dispatch, never a physical
-    // table or evidence of indirect xrefs. Keep every original exit.
+    // Recover a display-only switch. Keep it separate from physical
+    // tables: its case labels were direct tests and have no indirect xrefs.
+    struct Choice {
+        struct Arm { std::uint64_t key; unsigned begin,end; };
+        ZydisRegister selector;
+        std::vector<Arm> arms;
+        std::vector<unsigned> actions;
+    };
+    std::vector<Choice> choices;
+
     void group_dispatches(unsigned root,std::optional<Graph> &original) {
-        using Tree=IntegerChoices<48>;
+        using Tree=DispatchChoices;
         if (!tables.empty() || !code.partial.empty()) return;
+        struct Visit { unsigned owner=none,incoming=0; };
+        std::vector<Visit> visited;
+        std::vector<unsigned> region;
+        auto condition=[&](unsigned v) {
+            return steps[v].kind==StepKind::Test && steps[v].yes!=steps[v].no;
+        };
+        auto candidate=[&](unsigned v) {
+            if (condition(v)) return row(v).op->comparisons!=0;
+            if (steps[v].kind!=StepKind::Action || !row(v).op || !condition(steps[v].yes)) return false;
+            const auto &next=*row(steps[v].yes).op;
+            return next.tests_result || row(v).op->ins.mnemonic==ZYDIS_MNEMONIC_CMP;
+        };
         for (unsigned i=root;i<steps.size();++i) {
-            auto &s=steps[i];
-            const auto test=[&](unsigned v) {
-                return steps[v].kind==StepKind::Test && !steps[v].case_entry &&
-                    steps[v].yes!=steps[v].no && row(v).op->comparisons;
-            };
-            if (!test(i) || (!test(s.yes) && !test(s.no))) continue;
+            if (!candidate(i)) continue;
+            const auto first=condition(i) ? i : steps[i].yes;
+            if (!candidate(steps[first].yes) && !candidate(steps[first].no) &&
+                !(condition(steps[first].no) && !row(steps[first].no).op->comparisons)) continue;
             Tree tree;
-            std::array<unsigned,Tree::first_exit> sites;
-            std::array<unsigned,Tree::first_exit+1> exits;
+            struct Exit { unsigned pos; bool changed; };
+            std::array<Exit,Tree::first_exit+1> exits;
             unsigned count=0;
-            auto collect=[&](auto &&self,unsigned v)->unsigned {
+            region.clear();
+            auto collect=[&](auto &&self,unsigned v,Tree::Path path)->unsigned {
+                auto exit=[&] {
+                    for (unsigned k=0;k<count;++k) {
+                        if (exits[k].pos!=v) continue;
+                        exits[k].changed|=path.written;
+                        return Tree::first_exit+k;
+                    }
+                    exits[count]={v,path.written};
+                    return Tree::first_exit+count++;
+                };
                 const auto id=tree.size;
-                if (!test(v) || (id && (v<=i || steps[v].incoming!=1)) || !tree.append(code,row(v))) {
-                    const auto end=exits.begin()+count;
-                    const auto it=std::find(exits.begin(),end,v);
-                    if (it==end) exits[count++]=v;
-                    return Tree::first_exit+static_cast<unsigned>(it-exits.begin());
+                if ((id && (v<=i || steps[v].incoming!=1)) || !candidate(v)) return exit();
+                auto branch=v,tail=id;
+                if (condition(v)) {
+                    if (!tree.comparison(code,row(v),path)) return exit();
+                } else {
+                    const auto &r=row(v);
+                    auto next_test=[&](unsigned pos) {
+                        const auto next=steps[pos].kind==StepKind::Test ? steps[pos].no : steps[pos].yes;
+                        if (!condition(next) || steps[next].incoming!=1 || next<=pos) return none;
+                        const auto &a=row(pos),&b=row(next);
+                        return a.rva+a.op->ins.length==b.rva && !b.op->incoming && b.op->direct &&
+                               !b.op->comparisons && !b.op->compare_back && !b.op->loop_latch &&
+                               b.op->pair==FunctionOp::Single ? next : none;
+                    };
+                    branch=next_test(v);
+                    if (branch==none || !r.op || r.count!=1 || r.compact_count!=1 || r.saved_input ||
+                        r.has_action() || r.compact_exit()) return exit();
+                    if (r.kind==Kind::ShortAssembly) {
+                        const auto second=next_test(branch);
+                        if (second==none || !tree.pair(*r.op,*row(branch).op,*row(second).op,path)) return exit();
+                        region.push_back(branch);
+                        tail=id+1;
+                        tree.nodes[id].no=tail;
+                        tree.nodes[id].yes=self(self,steps[branch].yes,path);
+                        branch=second;
+                    } else if (r.kind!=Kind::Statement || !tree.update(*r.op,*row(branch).op,path)) return exit();
+                    region.push_back(v);
                 }
-                sites[id]=v;
-                tree.nodes[id].yes=self(self,steps[v].yes);
-                tree.nodes[id].no=self(self,steps[v].no);
+                region.push_back(branch);
+                auto &node=tree.nodes[tail];
+                node.yes=self(self,steps[branch].yes,path);
+                node.no=self(self,steps[branch].no,path);
                 return id;
             };
-            if (collect(collect,i) || count<4) continue;
+            if (collect(collect,i,{}) || count<4) continue;
             Tree::Cuts cuts;
             Tree::Outcomes outcomes;
             const auto n=tree.partition(cuts,outcomes);
@@ -267,49 +315,78 @@ struct Graph {
                 fallback=outcomes[k];
             }
             if (fallback==none) continue;
-            Dispatch table{};
-            table.tail=i;
-            table.selector=tree.reg;
-            for (unsigned k=0;k<n;++k) {
-                if (outcomes[k]==fallback) continue;
-                table.keys.push_back(cuts[k]);
-                table.targets.push_back(exits[outcomes[k]]);
-            }
-            table.targets.push_back(exits[fallback]);
-            // Each non-default arm must be one distinct, reachable key.
-            // A missing or shared exit needs the original conditions.
-            if (table.targets.size()!=count ||
-                !std::is_permutation(table.targets.begin(),table.targets.end(),exits.begin())) continue;
-            // Trading comparisons for an address list often makes a
-            // shared or nested decision larger. Require a private run
-            // of actions for every key and one common continuation.
-            auto private_arm=[&](unsigned v) {
+            const auto join=exits[fallback].pos;
+            if (join==i) continue;
+            std::array<bool,Tree::first_exit+1> reached{};
+            reached[fallback]=true;
+            Choice choice{tree.reg,{},{}};
+            if (visited.empty()) visited.resize(steps.size());
+            // Shared straight-line tails may be repeated in the display
+            // but are charged only one incoming edge per physical source.
+            // A side entry, back edge or transfer outside the region vetoes
+            // the whole fold. Bound both abandoned trials and duplication.
+            auto trace=[&](unsigned v) {
                 if (steps[v].kind!=StepKind::Action) return false;
-                for (auto left=steps.size();left;--left) {
-                    if (v==root || v==i || steps[v].case_entry || steps[v].incoming!=1) return false;
-                    const auto &step=steps[v];
-                    if (step.kind==StepKind::Jump) return step.yes==table.targets.back();
-                    if (step.kind!=StepKind::Action) return false;
-                    v=step.yes;
-                    if (v==table.targets.back()) return true;
+                for (unsigned left=32;left;--left) {
+                    if (v==root || v==i || steps[v].case_entry || choice.actions.size()>=256) return false;
+                    const auto &s=steps[v];
+                    if (s.kind==StepKind::Action) {
+                        const auto &r=row(v);
+                        // Never duplicate a call, guard or annotated transfer.
+                        // A private arm keeps its original rows unchanged.
+                        if (visited[v].owner==i && (!r.op || r.conditional() || r.has_action() ||
+                            r.compact_exit() || r.op->ins.meta.category==ZYDIS_CATEGORY_CALL)) return false;
+                        choice.actions.push_back(v);
+                    } else if (s.kind!=StepKind::Jump) return false;
+                    if (visited[v].owner!=i) {
+                        visited[v]={i,0};
+                        region.push_back(v);
+                    }
+                    v=s.yes;
+                    if (v==join) return true;
                 }
                 return false;
             };
-            if (!std::ranges::all_of(table.targets.begin(),table.targets.end()-1,private_arm)) continue;
+            bool valid=true;
+            for (unsigned k=0;k<n && valid;++k) {
+                const auto out=outcomes[k];
+                if (out==fallback) continue;
+                const auto begin=static_cast<unsigned>(choice.actions.size());
+                valid=!reached[out] && trace(exits[out].pos);
+                reached[out]=true;
+                choice.arms.push_back({cuts[k],begin,static_cast<unsigned>(choice.actions.size())});
+            }
+            if (!valid || choice.arms.size()+1!=count || choice.actions.size()>region.size()+count) continue;
+            // Every exit with a translated value has to kill the old
+            // register before any read, including on the default path.
+            for (unsigned k=0;k<count && valid;++k)
+                if (exits[k].changed) valid=dead_from(image,code,row(exits[k].pos).rva,tree.reg);
+            if (!valid) continue;
+            unsigned merged=0;
+            for (auto v:region) visited[v]={i,0};
+            for (auto v:region) {
+                auto edge=[&](unsigned to) {
+                    if (to==join) ++merged;
+                    else if (to==i || visited[to].owner!=i) valid=false;
+                    else ++visited[to].incoming;
+                };
+                edge(steps[v].yes);
+                if (steps[v].no!=none) edge(steps[v].no);
+            }
+            if (!valid || !merged || merged>steps[join].incoming || visited[join].owner==i ||
+                std::ranges::any_of(region,[&](unsigned v) {
+                    return v!=i && visited[v].incoming!=steps[v].incoming;
+                })) continue;
             if (!original) original.emplace(*this);
-            for (unsigned k=0;k<tree.size;++k) {
-                auto &step=steps[sites[k]];
-                --steps[step.yes].incoming;
-                --steps[step.no].incoming;
-                if (k) step.kind=StepKind::Skip;
-            }
-            for (const auto dest:table.targets) {
-                steps[dest].leader=steps[dest].case_entry=true;
-                ++steps[dest].incoming;
-            }
-            s.kind=StepKind::Stop;
-            s.yes=s.no=none;
-            tables.push_back(std::move(table));
+            for (auto v:region) steps[v].kind=StepKind::Skip;
+            auto &s=steps[i];
+            s.kind=StepKind::Choice;
+            s.compound=static_cast<unsigned>(choices.size());
+            s.yes=join;
+            s.no=none;
+            steps[join].leader=true;
+            steps[join].incoming-=merged-1;
+            choices.push_back(std::move(choice));
         }
     }
 
@@ -822,7 +899,7 @@ struct Graph {
             b.ip=row(i).rva;
             while (steps[i].kind==StepKind::Action && steps[i].yes==i+1 && !steps[i+1].leader) ++i;
             b.tail=i;
-            b.end=i+(steps[i].kind==StepKind::Action || steps[i].kind==StepKind::Stop);
+            b.end=i+(steps[i].kind==StepKind::Action || steps[i].kind==StepKind::Stop || steps[i].kind==StepKind::Choice);
             ++i;
         }
         // Store both directions densely. The transpose also supplies
@@ -927,7 +1004,7 @@ struct Graph {
     }
 
     void find_epilogue() {
-        if (!tables.empty() || image.sysv_abi() || !code.bound || code.inferred) return;
+        if (!tables.empty() || !choices.empty() || image.sysv_abi() || !code.bound || code.inferred) return;
         const auto entry=[&](const Block &b) {
             return b.pred.size()>=2 && !b.case_entry && b.ip==row(b.first).rva;
         };
@@ -1920,17 +1997,12 @@ struct Layout {
         }
     }
 
-    bool keeps_transfers(unsigned *consumed=nullptr) const {
-        if (!g.tables.empty() && !g.tables.front().keys.empty()) {
-            std::size_t verified=0;
-            for (std::size_t i=0;i<lines.size();++i) {
-                const auto &line=lines[i];
-                if (line.item!=Item::Copy || g.steps[line.pos].kind!=StepKind::Stop || !g.row(line.pos).conditional()) continue;
-                const auto it=std::ranges::lower_bound(g.tables,line.pos,{},&Graph::Dispatch::tail);
-                if (it==g.tables.end() || it->tail!=line.pos || !joined_cases(i,*it,consumed)) return false;
-                ++verified;
-            }
-            if (verified!=g.tables.size()) return false;
+    bool keeps_transfers() const {
+        if (!g.choices.empty()) {
+            const auto copies=std::ranges::count_if(lines,[&](const auto &line) {
+                return line.item==Item::Copy && g.steps[line.pos].kind==StepKind::Choice;
+            });
+            if (static_cast<std::size_t>(copies)!=g.choices.size()) return false;
         }
         if (g.code.transfers.empty()) return true;
         // A cheaper layout must not delete, combine or duplicate an
@@ -1982,38 +2054,13 @@ struct Layout {
         inlined=other.inlined;
         cost=c;
     }
-    // An arrow arm runs once and rejoins immediately after the switch.
-    // Only consume a whole sequence of private bodies ending at the
-    // same continuation. Preserve any independent entry to the join.
-    std::size_t joined_cases(std::size_t head,const Graph::Dispatch &table,unsigned *consumed=nullptr) const {
-        const auto depth=lines[head].level;
-        const auto join=table.targets.back();
-        auto next=head+1;
-        for (auto v:table.targets) {
-            if (next>=lines.size() || lines[next].item!=Item::Label || lines[next].target!=v ||
-                lines[next].level!=depth) return 0;
-            const auto &arm=g.blocks[v];
-            if (v==join) return next+(arm.pred.size()==table.targets.size() && !arm.header);
-            if (arm.header || arm.pred.size()!=1 || arm.yes!=join || arm.no!=none ||
-                arm.first==arm.end || arm.table!=none) return 0;
-            ++next;
-            for (auto pos=arm.first;pos<arm.end;++pos,++next)
-                if (next>=lines.size() || lines[next].item!=Item::Copy || lines[next].pos!=pos ||
-                    lines[next].level!=depth) return 0;
-            if (next<lines.size() && lines[next].item==Item::Goto && lines[next].target==join &&
-                lines[next].form==Form::None) {
-                if (consumed && !g.shortcut(join)) ++*consumed;
-                ++next;
-            }
-        }
-        return 0;
-    }
 
     void commit(std::size_t keep) const {
         auto &body=g.body;
         // The structured layout has already beaten a branch-heavy view.
         // A few delimiters should not force it back to raw instructions.
         body.prefer_assembly=false;
+        body.choice_layout=!g.choices.empty();
         body.alternatives.resize(keep);
         body.compact_rows.clear();
         body.compact_rows.reserve(cost.lines);
@@ -2046,31 +2093,32 @@ struct Layout {
             }
             const auto level=static_cast<std::uint8_t>(l.level);
             if (l.item==Item::Omit) continue;
-            if (l.item==Item::Copy && g.steps[l.pos].kind==StepKind::Stop && g.row(l.pos).conditional()) {
-                const auto it=std::ranges::lower_bound(g.tables,l.pos,{},&Graph::Dispatch::tail);
-                if (it!=g.tables.end() && it->tail==l.pos && !it->keys.empty()) {
-                    const auto &table=*it;
-                    const auto ip=g.row(l.pos).rva;
-                    auto text=[&](unsigned at,unsigned indent,std::string value) {
-                        body.compact_rows.push_back(add({.rva=at,.kind=Kind::Text,.indented=static_cast<std::uint8_t>(indent),
-                                                         .op=nullptr,.text=std::move(value)}));
-                    };
-                    auto header="switch ("+std::string(ZydisRegisterGetString(table.selector))+") {";
-                    const auto end=joined_cases(i,table);
-                    text(ip,level,header);
-                    for (std::size_t k=0;k<table.keys.size();++k) {
-                        const auto &arm=g.blocks[table.targets[k]];
-                        text(arm.ip,level+1,std::to_string(table.keys[k])+" =>");
-                        for (auto j=arm.first;j<arm.end;++j) {
-                            auto action=g.row(j);
-                            action.indented=level+2;
-                            body.compact_rows.push_back(add(std::move(action)));
+            if (l.item==Item::Copy && g.steps[l.pos].kind==StepKind::Choice) {
+                const auto &choice=g.choices[g.steps[l.pos].compound];
+                auto text=[&](unsigned at,unsigned indent,std::string value) {
+                    body.compact_rows.push_back(add({.rva=at,.kind=Kind::Text,.indented=static_cast<std::uint8_t>(indent),
+                                                     .op=nullptr,.text=std::move(value)}));
+                };
+                text(g.row(l.pos).rva,level,"switch ("+std::string(ZydisRegisterGetString(choice.selector))+") {");
+                for (const auto &arm:choice.arms) {
+                    const auto &first=g.row(choice.actions[arm.begin]);
+                    auto key=std::to_string(arm.key)+" =>";
+                    if (arm.end==arm.begin+2) {
+                        auto update=dispatch_update(g.image,g.code,first,g.row(choice.actions[arm.begin+1]));
+                        if (!update.empty()) {
+                            text(first.rva,level+1,key+" "+update);
+                            continue;
                         }
                     }
-                    text(g.blocks[table.targets.back()].ip,level,"}");
-                    i=end-1;
-                    continue;
+                    text(first.rva,level+1,std::move(key));
+                    for (unsigned j=arm.begin;j<arm.end;++j) {
+                        auto action=g.row(choice.actions[j]);
+                        action.indented=level+2;
+                        body.compact_rows.push_back(add(std::move(action)));
+                    }
                 }
+                text(g.row(g.steps[l.pos].yes).rva,level,"}");
+                continue;
             }
             if (l.item==Item::Copy && level==g.row(l.pos).indented) {
                 body.compact_rows.push_back(g.id(l.pos));
@@ -2110,7 +2158,8 @@ struct Layout {
             if (l.item==Item::Test && !l.chained && (l.form==Form::If || l.form==Form::Taken) &&
                 i+4<lines.size() && lines[i+1].item==Item::Copy && lines[i+2].item==Item::Else &&
                 lines[i+3].item==Item::Copy && lines[i+4].item==Item::Close &&
-                lines[i+2].level==level && lines[i+4].level==level) {
+                lines[i+2].level==level && lines[i+4].level==level &&
+                g.steps[lines[i+1].pos].kind!=StepKind::Choice && g.steps[lines[i+3].pos].kind!=StepKind::Choice) {
                 const auto &left=g.row(lines[i+1].pos),&right=g.row(lines[i+3].pos);
                 const auto *pred=pair==none ? nullptr : &g.predicates[pair];
                 r.text=register_choice(g.image,g.code,g.row(l.pos),left,right,l.form==Form::Taken,
@@ -2191,7 +2240,12 @@ std::optional<Layout> choose(Graph &graph,unsigned root,Cost &old,Accept accept,
         const auto structured=[](Cost a,Cost b) {
             return !a.jumps && b.jumps && a.depth<=5 && a.depth<=b.depth+1 && a.lines<=b.lines+2;
         };
-        if (changed && !structured(other.cost,best.cost) &&
+        // A switch competes with the ordinary layout on visible jumps
+        // first. Keep a shorter candidate that also removes jumps even
+        // when its long, straight-line arms pay more for indentation.
+        const bool fewer=!graph.choices.empty() && other.cost.jumps<best.cost.jumps &&
+                         other.cost.lines<=best.cost.lines && other.cost.depth<=5;
+        if (changed && !fewer && !structured(other.cost,best.cost) &&
             (structured(best.cost,other.cost) || best.cost.score()<=other.cost.score() ||
              ((!span || best.returns || other.returns) && best.cost.jumps<other.cost.jumps))) return;
         best.lines.swap(other.lines);
@@ -2379,17 +2433,22 @@ void schedule(const Image &image,const FunctionCode &code,FunctionBody &body,boo
         std::optional<Layout> best;
         main.try_graph(input,root,old,exits,best,accept,&alternate);
         if (alternate && (!best || best->cost.jumps)) extra.try_graph(*alternate,root,old,exits,best,accept);
-        if (!best || (!previous && !best->keeps_transfers())) return {};
+        if (!best || !best->keeps_transfers()) return {};
         best->refine(old,exits);
         if (previous) {
-            // Arrow arms absorb their final jumps. Compare only transfers
-            // which the reader will actually see in the chosen layout.
-            unsigned consumed=0;
-            if (!best->keeps_transfers(&consumed) || consumed>best->cost.jumps) return {};
-            best->cost.jumps-=consumed;
-            const auto &cost=best->cost;
+            // Account for the expanded arms, not just their placeholder.
+            auto &cost=best->cost;
+            for (const auto &line:best->lines) {
+                if (line.item!=Item::Copy || best->g.steps[line.pos].kind!=StepKind::Choice) continue;
+                const auto &c=best->g.choices[best->g.steps[line.pos].compound];
+                cost.line(line.level);
+                for (const auto &arm:c.arms) {
+                    cost.line(line.level+1);
+                    for (auto k=arm.begin;k<arm.end;++k) cost.line(line.level+2);
+                }
+            }
             if (cost.jumps>previous->jumps ||
-                (cost.jumps==previous->jumps && previous->depth<=cost.depth+2)) return {};
+                (cost.jumps==previous->jumps && previous->depth<=cost.depth+1)) return {};
         }
         best->commit(keep);
         return best->cost;

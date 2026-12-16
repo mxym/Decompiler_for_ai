@@ -175,6 +175,8 @@ public:
     std::uint32_t version=1;
     bool available();
     void branch(std::uint32_t source,std::uint32_t target);
+    bool single_entry_switch(const Image &image,InstructionStarts &visited,std::uint32_t first,std::uint32_t end,
+                             std::uint32_t jump);
     TransferTargets resolve(const Image &image,FilePointers &slots,std::uint32_t ip,PointerSource input,
                             const std::function<unsigned(std::uint32_t)> &previous);
 private:

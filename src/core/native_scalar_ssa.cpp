@@ -1,6 +1,7 @@
 #include "native_leaf_slots.hpp"
 #include "native_project.hpp"
 #include "native_quotient.hpp"
+#include "native_guard_range.hpp"
 #include "native_integer.hpp"
 #include "native_xref_decode.hpp"
 #include <bit>
@@ -1297,6 +1298,27 @@ struct Builder {
         return value;
     }
 
+    Id either(Id first,Id second) {
+        const auto test=[&](const Node &n) -> std::optional<guard_range::Test> {
+            if (n.kind!=Kind::Compare) return {};
+            if (n.value==ZYDIS_MNEMONIC_CMP && nodes[n.b].kind==Kind::Constant)
+                return guard_range::Test{n.op,nodes[n.b].value,n.inverted};
+            if (n.value==ZYDIS_MNEMONIC_TEST && same_bits(n.a,n.b,nodes[n.a].width))
+                return guard_range::Test{n.op,0,n.inverted};
+            return {};
+        };
+        const auto p=test(nodes[first]),q=test(nodes[second]);
+        const auto a=nodes[first].a,b=nodes[second].a;
+        const auto width=nodes[a].width;
+        if (p && q && width==nodes[b].width && same_bits(a,b,width)) {
+            if (auto result=guard_range::merge(width,*p,*q,false)) {
+                const auto k=literal(width,result->limit);
+                return add({Kind::Compare,1,pc,a,k,0,result->branch,ZYDIS_MNEMONIC_CMP});
+            }
+        }
+        return add({Kind::Either,1,pc,first,second});
+    }
+
     // Two comparisons can guard the same effectful arm. Visit that arm
     // once, preserving short-circuit order. The second test must have a
     // single predecessor and leave every location untouched. The flags
@@ -1314,7 +1336,7 @@ struct Builder {
             nodes[cond].inverted=!taken;
             nodes[second].inverted=test.next==common;
             pc=branch;
-            cond=add({Kind::Either,1,pc,cond,second});
+            cond=either(cond,second);
             s.left=s.right=0;
             yes=common;
             no=test.next==common ? test.taken : test.next;
