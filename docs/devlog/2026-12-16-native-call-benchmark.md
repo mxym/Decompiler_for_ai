@@ -1,10 +1,12 @@
 # Win64 直接调用的独立对照 / Independent Win64 direct call comparison
 
-第九版引擎基准 `8846031` 通过 Windows 56/56 和 WSL 55/55。开发集严格命中 1105/1545，独立常量命中 601/812。第一轮封存分固定为 278/862，揭封后第九次对照为 567/862。第二封存的首次普通得分为 301/2561，追加唯一 PE 导出名归属后，同一引擎输出复算为 498/2561。269,562 条真实查询无新增错误或整页回退，正文 token 降 0.142%，四会话墙钟时间 18.69→24.62 s。复现可从评分工具手册开始。[复现步骤](../../tools/native_call_benchmark/README.md)
+最终版 `76b7f58` 对比原主线 `8138f75`，开发组严格命中为 1111/1545，Hex-Rays 为 1227/1545，Ghidra 为 1391/1545。严格分数核对有序表达中的调用目标与参数个数。实参值另外核对，最终命中 600/812 个独立已知常量。原主线的严格分为 0，仍展示 869 个寄存器快照和 675 个裸调用，1 个位点没有可定位的调用文本。
 
-The ninth engine baseline `8846031` passed 56/56 Windows and 55/55 WSL tests. It scored 1,105/1,545 strict development calls and 601/812 independently known constants. The first sealed score remains 278/862. The ninth post-reveal run scored 567/862. The second sealed run scored 301/2,561 with the original evaluator. Attributing uniquely named PE exports raised the score for the same engine output to 498/2,561. Across 269,562 real queries, there were no new errors or full-assembly fallbacks. Body tokens fell 0.142% and four-session wall time rose from 18.69 to 24.62 s. [Reproduction guide](../../tools/native_call_benchmark/README.md)
+Final revision `76b7f58` scored 1,111/1,545 strict development calls, compared with 1,227/1,545 for Hex-Rays and 1,391/1,545 for Ghidra. The strict score checks the displayed target and argument count in an ordered expression. A separate check matched 600/812 independently known constants. Baseline `8138f75` scored zero ordered expressions under this criterion and still displayed 869 register snapshots and 675 raw calls. One site had no attributable call text.
 
-<!-- Append later performance candidates after the ninth baseline details. -->
+第三组揭封后，同代码 O1 带名与去名的严格分分别为 808/2713 和 800/2713，O3 为 96/417 和 98/417。首次盲测原分另列。两版在同一 269,562 条真实查询上的整页汇编为 2278→1268，新增错误、空正文和整页汇编均为零。四会话墙钟正序 19.047→20.984 s，反序 17.530→20.477 s。Windows 56/56，WSL 55/55。 [复现步骤](../../tools/native_call_benchmark/README.md)
+
+In the third post-reveal set, the O1 binaries scored 808/2,713 with export names and 800/2,713 with exports disabled on the same machine code. The O3 scores were 96/417 and 98/417. The original sealed scores are preserved below. Across 269,562 identical real queries, full-assembly pages went from 2,278 to 1,268, with zero added errors, empty bodies, or full-assembly pages. Four-session wall time rose from 19.047 to 20.984 s in baseline-first order and from 17.530 to 20.477 s in candidate-first order. Windows passed 56/56 tests and WSL passed 55/55. [Reproduction guide](../../tools/native_call_benchmark/README.md)
 
 开发集采用 TinyXML-2 10.0.0、pugixml 1.14、Dear ImGui 1.90.9 的 x64 PE DLL。构建使用 MinGW GCC 15.2.0、binutils 2.46.0、`-O2 -gdwarf-5`。剥离后的输入与 DWARF 载体的映射 `.text` 字节逐个一致。三个工具从新的分析会话或数据库按相同 PE 导出和展开表入口升序查询。对照工具为 Hex-Rays 9.2.0.250908 和 Ghidra 12.1 DEV，均用 Win64 调用约定。
 
@@ -29,6 +31,14 @@ The development corpus contains x64 PE DLLs for TinyXML-2 10.0.0, pugixml 1.14, 
 | DFA 第七次集成快照 / Seventh integration snapshot | 1104/1545 | 1691/2614 | 601 |
 | DFA 第八次集成快照 / Eighth integration snapshot | 1105/1545 | 1692/2614 | 601 |
 | DFA 第九次集成快照 / Ninth integration snapshot | 1105/1545 | 1692/2614 | 601 |
+| DFA 第十次集成快照 / Tenth integration snapshot | 1128/1545 | 1724/2614 | 609 |
+| DFA 第十二次集成 `76b7f58` / Twelfth integration | 1111/1545 | 1705/2614 | 600 |
+
+| 开发库 / Library | `76b7f58` 严格 / Strict | Hex-Rays | Ghidra | `76b7f58` 常量 / Constants | Hex-Rays | Ghidra |
+|---|---:|---:|---:|---:|---:|---:|
+| TinyXML-2 | 120/139 | 64/139 | 131/139 | 17/20 | 20/20 | 19/20 |
+| pugixml | 136/226 | 226/226 | 226/226 | 10/12 | 12/12 | 12/12 |
+| Dear ImGui | 855/1180 | 937/1180 | 1034/1180 | 573/780 | 650/780 | 636/780 |
 
 主线基线可由 8138f75 构建。t91b 与集成快照是同一实验期间保存的本地构建，用来记录开发过程。
 
@@ -246,3 +256,133 @@ The 269,562 queries on 30 inputs used identical addresses and input hashes, 256-
 正文 139,754,533→139,555,409 token。整页汇编少了 1010 个且无新增，错误、空正文和控制流部分范围标记无新增。达到初始页宽的查询新增 69、减少 10。69 项用 `next` 逐页读完后都与 4096 行普通视图一致。第六次 24,884 处 inline assembly 标记消失的复核发现，421 条正文完全相同，4 条转为整页汇编。按 PE/ELF 与函数大小分层抽样 61 条，25 条改变调用组织或出现有序调用，28 条只是裸调用或快照增加物理输入标注，6 条仅变 scope，2 条成为整页汇编。61 条的 `function-asm` 地址与指令完全相同。标记计数用于描述显示范围。
 
 Body length was 139,754,533→139,555,409 tokens. Full assembly disappeared on 1,010 pages and none entered that scope. No new errors, empty bodies, or partial-control-flow flags appeared. Sixty-nine additional results hit the first-page limit, and 10 stopped hitting it. All 69 agreed with the large-page ordinary view after reading sequentially with `next`. Auditing the sixth build's 24,884 disappeared inline-assembly markers found 421 identical bodies and four full-assembly transitions. A 61-query sample stratified by PE/ELF and function size found 25 call-expression rewrites, 28 added physical annotations on raw calls or snapshots, six scope-only changes, and two full-assembly transitions. All 61 `function-asm` instruction sequences and addresses matched. The marker counts describe display scope.
+
+## 第十次集成 / Tenth integration
+
+第十版 `0892ace` 从封存源代码独立构建 Windows Release。该构建与同源开发构建的 `.text`、`.pdata` 和 `.reloc` 字节一致。验收沿用普通 `explain`、既定 PE 入口顺序和独立真值。保存了 15,414 个普通页的行地址与内容指纹，并核对真值分母之外的完整调用与部分物理证据。
+
+The Windows Release for `0892ace` was built independently from the frozen source. Its `.text`, `.pdata`, and `.reloc` bytes match the other build from the same source. Evaluation used ordinary `explain`, the established PE entry order, and the same independent ground truth. It preserved address and content digests for 15,414 ordinary pages and audited complete calls and partial input evidence outside the scoring denominator.
+
+| 组别 / Group | 严格 / Strict | 宽整数 / Wide integer | 目标等权 / Equal target weight | 可核常量 / Verified constants |
+|---|---:|---:|---:|---:|
+| 开发 / Development | 1128/1545 | 1724/2614 | 65.76% | 609/812 |
+| 第一组揭封后对照 / First post-reveal comparison | 601/862 | 946/1362 | 61.53% | 224/259 |
+| 第二组带名 / Second paired with exports | 523/2561 | 738/3182 | 52.03% | 37/1688 |
+| 第二组去名 / Second paired with exports disabled | 445/2561 | 614/3182 | 36.75% | 33/1688 |
+
+相对第九版，新增严格命中分别来自开发的 13 个目标、第一组的 11 个目标、第二组带名的 7 个目标及去名的 13 个目标。调用分别增加 23、34、25 和 71 条。该对照保留之前已得分的严格及宽整数调用，未新增可证的参数数、位置次序或常量错误。开发集 TinyXML-2、pugixml 和 Dear ImGui 的严格结果为 119/139、136/226、873/1180。各库对应的 Hex-Rays 结果是 64、226、937，Ghidra 是 131、226、1034。
+
+Compared with the ninth integration, strict gains covered 13 distinct targets in development, 11 in the first post-reveal set, seven in the second set with exports, and 13 with exports disabled. The gains at call sites were 23, 34, 25, and 71 respectively. The comparison retained previously scored strict and wide integer calls and recorded no newly proven count, slot-order, or constant errors. The development strict results were 119/139 for TinyXML-2, 136/226 for pugixml, and 873/1180 for Dear ImGui. The corresponding Hex-Rays counts were 64, 226, and 937. Ghidra counted 131, 226, and 1,034.
+
+隔离的 GNU 分配与释放对照曾引入 24 处完整显示退化。普通控制流误接入了真实异常清理块。按已核实导入契约修正普通后继后，24 处恢复且异常清理路径仍可独立分析。另两处真实 `r8d=6` 的绑定提示先因同一函数内的字面量额度耗尽而消失，已通过局部回查恢复。该调用方其余 113 条完整表达的 E8、目标、参数数和表达逐项相同。
+
+The isolated GNU allocation and deallocation comparison initially regressed 24 complete call displays. Its normal control flow erroneously reached genuine exception cleanup. Correcting the normal successor using the verified import contract restored all 24 while preserving separate access to the exception paths. Two input annotations for proven `r8d=6` values were lost after the per-function literal budget was exhausted. Local recovery restored both. The other 113 complete calls in that caller retained the same E8, target, argument count, and expression.
+
+另有四处从完整输出退回两处快照和两处裸调用。它们对应同一按值返回非平凡对象的自由一元运算符。机器 RCX 承载并写入返回对象，RDX 承载唯一源码实参。旧显示把返回存储当成第二个普通源码实参。上述四处纠错与前面的 24 处恢复及两条物理提示分别记载。
+
+Four further full displays became two snapshots and two raw calls. All call the same unary free operator returning a nontrivial object by value. RCX holds the destination used to construct the result, and RDX holds the sole source argument. The old displays represented the result buffer as a second ordinary source argument. These four corrections are recorded separately from the 24 restorations and the two recovered physical annotations.
+
+第一组首次封存成绩仍为 278/862。第二组首次普通评分为 301/2561，同引擎采用补充 PE 唯一导出名归属后为 498/2561。本节的第十数据来自揭封后的对照，第二组使用相同的补充归属方法。方法变化与引擎变化分别保留在原始记录中。第三组保持封存。此前 269,562 条查询的性能数据对应第九版。
+
+The first sealed score remains 278/862. The second sealed run scored 301/2561 with the original attribution. The supplemental unique PE export attribution scored the same engine output at 498/2561. The tenth figures here are post-reveal comparisons and use the same supplemental attribution for the second corpus. Original records distinguish changes in attribution from changes in the engine. The third corpus remains sealed. The preceding performance results for 269,562 queries are for the ninth integration.
+
+## 第十一次集成 / Eleventh integration
+
+第十一版 `501de6c` 对第十版的三个开发库和前两组已揭封输入，15,405 条普通查询的正文与机器调用归属逐字一致，15,414 个分页指纹一致。Windows 56/56，WSL 55/55。WSL 的 49 项使用 D:，另外六项仅把短期夹具放在已核实的 tmpfs，所有正式结果在 D:。GPU 查询在两边都选择 OpenCL 报告的 NVIDIA GeForce RTX 5060 Ti，并观测到搜索内核派发。关闭 GPU 时命中相同。设备驱动为 595.95，WSL 使用 POCL CUDA。
+
+For `501de6c`, the three development libraries and the first two post-reveal sets produced the same body and machine-call associations in all 15,405 ordinary queries, and all 15,414 page digests matched the tenth integration. Windows passed 56/56 tests and WSL passed 55/55. WSL ran 49 tests on D: and used verified tmpfs for short-lived fixtures in six tests. All retained results stayed on D:. The forced OpenCL query selected an NVIDIA GeForce RTX 5060 Ti and dispatched a search kernel on both platforms. Both returned the same hit with GPU disabled. The driver version was 595.95. WSL used POCL's CUDA backend.
+
+第十一版开发组、第一组、第二组带名和第二组去名的项目等权严格准确率分别为 73.26%、71.25%、48.22% 和 45.61%。这些分别是开发和揭封后对照。第三组首次封存输入使用 Windows x64 安装的 GCC 15.2 与 `-O1`，覆盖四个项目、五个 DLL，另有一个同源 `-O3` 对照。主组有 2,713 个严格位点、681 个不同目标及 1,091 个已知常量。最大单一目标占 89 个位点。带名及去名 DLL 全部映射节一致，去名变体仅关闭 PE 导出目录。分析输入由 PE 元数据确定。
+
+Giving each project equal weight, the eleventh strict rates were 73.26% on development, 71.25% on the first post-reveal set, and 48.22% and 45.61% on the second post-reveal set with and without exports. The third set's first sealed input covered four projects and five Windows x64 DLLs built with GCC 15.2 at `-O1`, plus a same-source `-O3` control. The primary set had 2,713 strict call sites, 681 distinct targets, and 1,091 known constant slots. Its largest target contributed 89 call sites. The paired DLLs have identical mapped sections, with the export directory disabled in one variant. PE metadata determines each query list.
+
+| 第三组首轮范围 / Third first-run scope | 严格 / Strict | 宽整数 / Wide integer | 目标等权 / Equal target weight | 项目等权 / Equal project weight | 常量 / Verified constants |
+|---|---:|---:|---:|---:|---:|
+| O1 带名，原机器归属 / O1 named, original attribution | 797/2713 | 1084/3781 | 26.48% | 25.73% | 334/1091 |
+| O1 带名，唯一导出归属 / O1 named, unique export attribution | 871/2713 | 1180/3781 | 28.04% | 29.29% | 378/1091 |
+| O1 去名，同代码 / O1 export-disabled, same code | 862/2713 | 1150/3781 | 26.99% | 28.99% | 378/1091 |
+| O3 带名，原机器归属 / O3 named, original attribution | 70/417 | 97/586 | 21.66% | 16.79% | 23/186 |
+| O3 带名，唯一导出归属 / O3 named, unique export attribution | 96/417 | 123/586 | 28.73% | 23.02% | 47/186 |
+| O3 去名，同代码 / O3 export-disabled, same code | 98/417 | 125/586 | 28.97% | 23.50% | 49/186 |
+
+共同入口带名结果与普通入口带名相同。`8138f75` 在第三组各形态没有完整命中。第九版在相同的补充归属下 O1 带名为 737，去名为 728，第十一版两边均增加 134 个严格命中。O3 两形态和第九版相同。O1 的 504 个带名目标至少漏一处。按每个未全中目标的主要失败形态计，355 个以快照为主，102 个以裸调用为主，41 个未见目标为主。
+
+The full and common named queries produced identical scores. `8138f75` had no complete matches in the third set. Using the same supplemental attribution, the ninth version scored 737 named and 728 export-disabled O1 sites. The eleventh gained 134 strict matches in each case. Both O3 variants matched the ninth run. Among the 504 named O1 targets with at least one missed strict site, 355 primarily showed snapshots, 102 primarily showed raw calls, and 41 primarily had no attributable call display.
+
+保留第三组首次原分。第三 O1 的 15 个严格多参和 7 个宽整数多参来自变参子调用的 home 寄存器保存被传播成父函数输入。另一个宽整数和四个类型混合的多参来自低字节写后被掩掉的寄存器高位。这两种情况共 27 个错误的机器槽断言，第九和第十一均出现。另一个严格少参是明确未使用的源码回调上下文。六个 24 字节按值返回的目标显示了可核实的物理返回缓冲槽，却在具名普通实参列表中缺少返回存储标识。第三组首次报告单列这些情况，后续修正另记。
+
+The third set's first scores are preserved. In O1, 15 strict and seven additional wide integer sites overcounted inputs after propagating the nested variadic callee's home-register stores. One more wide integer site and four mixed-type sites overcounted an entry register whose low byte was overwritten and whose remaining bits were masked out. These are 27 erroneous physical slot claims in both the ninth and eleventh versions. A separate strict undercount concerns an explicitly unused callback context. Six calls returning a 24-byte object by value displayed the verifiable physical result pointer in an ordinary named argument list without marking its role. The first report records these cases separately from later corrections.
+
+## 第十二次集成 / Twelfth integration
+
+`76b7f58` 对原有三组封存输入只作为揭封后复测。Windows 实际发布路径全套 56/56，WSL 55/55，包括六个已证 tmpfs 的短期夹具测试。WSL 实际发布路径与冻结成品的 SHA-256 相同。Windows 单独链接，两份 `.text`、`.pdata`、`.reloc` 完全一致。两平台独立搜索均在 NVIDIA GeForce RTX 5060 Ti 真实派发一次，GPU 关闭得到相同命中。
+
+`76b7f58` used the three previously sealed sets for follow-up measurements. The actual Windows release passed 56/56 tests. WSL passed 55/55, with six tests using verified tmpfs for short-lived fixtures. The WSL workspace binary and frozen binary had the same SHA-256. The separate Windows links produced identical `.text`, `.pdata`, and `.reloc` sections. The independent search dispatched on the NVIDIA GeForce RTX 5060 Ti on both systems. With the GPU disabled, both returned the same hit.
+
+| 第十一→第十二 / Eleventh to twelfth | 严格 / Strict | 宽整数 / Wide integer | 目标等权 / Target equal | 项目等权 / Project equal | 已核常量 / Known constants |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 开发 / Development | 1128→1111/1545 | 1724→1705/2614 | 65.76→63.43% | 73.26→72.99% | 609→600/812 |
+| 第一留出 / First holdout | 601→576/862 | 946→920/1362 | 61.53→61.06% | 71.25→65.23% | 224→199/259 |
+| 第二留出带名 / Second named | 523→519/2561 | 738→723/3182 | 52.03→50.58% | 48.22→42.92% | 37→35/1688 |
+| 第二留出去名 / Second export-disabled | 445→443/2561 | 614→609/3182 | 36.75→36.13% | 45.61→40.40% | 33→31/1688 |
+| 第三 O1 带名，唯一导出归属 / Third O1 named, unique export attribution | 871→808/2713 | 1180→1092/3781 | 28.04→25.77% | 29.29→26.08% | 378→368/1091 |
+| 第三 O1 去名 / Third O1 export-disabled | 862→800/2713 | 1150→1072/3781 | 26.99→24.86% | 28.99→25.82% | 378→368/1091 |
+| 第三 O3 带名，唯一导出归属 / Third O3 named, unique export attribution | 96→96/417 | 123→123/586 | 28.73→28.73% | 23.02→23.02% | 47→46/186 |
+| 第三 O3 去名 / Third O3 export-disabled | 98→98/417 | 125→125/586 | 28.97→28.97% | 23.50→23.50% | 49→48/186 |
+
+第三组 O1 在未补充具名归属的口径下为 797→735/2713。普通入口带名和共同入口带名结果相同。22 处变参 home 保存的虚增槽、6 处未注明的隐藏返回存储均改成物理快照，5 处高位掩码导致的多参改为两个正确的物理槽。明确未用回调上下文的一处从单槽有序调用改为裸调用。宽整数和其它能核对的类型分组没有新增已确认错数、错序或错值。
+
+Under the original O1 attribution, the third named set changed from 797 to 735 out of 2,713. Full and common named entry lists had the same scores. The viewer now uses snapshots for the 22 false extra slots due to variadic home stores and for the six unmarked hidden result pointers. The five masked-high-bit cases now show the two verified physical inputs. The explicitly unused callback context went from a one-slot invocation to a raw call. The wider integer and other independently checkable strata showed no new confirmed arity, slot order, or value errors.
+
+对比同一 E8 的旧有序实参，第一组 25 处只涉及一个不同目标。24 处具体表达继续显示在调用行，另一处断言行号位于前两行。第二组带名有 5 处原有序显示变为非完整、另 1 处恢复，4 处具体值继续同一行，另一处原来只有寄存器占位。第三 O1 带名的 63 处涉及 16 个目标，38 处完整值仍以物理槽在同一行，2 处保留具体值且原有寄存器占位，23 处原先只显示寄存器名。去名相应为 37、2、23 处。严格计分要求完整有序调用，依然可从快照读取的常量也会从严格常量栏移除。开发库实际变化集中在 ImGui 的 18 个降级，四个调用把原行内的真实实参挪到前面 2–9 行，均仍可见。
+
+Comparing the same E8 calls, the first set lost 25 ordered renderings at one target. Twenty-four kept their concrete expressions on the call row. The remaining assertion's line number appeared two rows earlier. The second named set lost five ordered renderings and gained one. Four retained concrete values on the call row, and one previously printed register placeholders only. The third named O1 set lost 63 ordered renderings across 16 targets. Thirty-eight kept all values on the call row as physical inputs, two kept the concrete values alongside formerly implicit registers, and 23 had printed register names only. The export-disabled counts were 37, two, and 23. Strict constant scoring requires an ordered call, so readable constants in a snapshot can leave that column. ImGui accounted for 18 development downgrades. Four moved concrete inputs two to nine rows before the call, where they remained visible.
+
+## 最终真实查询复测 / Final real-query comparison
+
+同一台 Windows 11 26200、Core Ultra 9 275HX 24C/24T 机器上，原主线 `8138f75` 与最终 `76b7f58` 使用 17 个 PE 与 13 个 ELF，固定 269,562 条查询、256 行请求、四会话、CPU 路径和各自空缓存。正反序中同一版本的全部 30 份结果逐文件校验正文、请求次序、错误及页标志，全部一致。
+
+On the same Windows 11 build 26200 system with a 24-core, 24-thread Core Ultra 9 275HX, `8138f75` and `76b7f58` used 17 PE and 13 ELF inputs, the same 269,562 queries and 256-row budgets, four sessions, CPU mode, and separate fresh caches. Each version's query order, bodies, error flags, and paging flags matched across launch orders for all 30 inputs.
+
+| 测量 / Measurement | 原主线先跑 / Baseline first | 最终版先跑 / Candidate first |
+|---|---:|---:|
+| 四会话墙钟 / Four-session wall time | 19.047→20.984 s | 17.530→20.477 s |
+| 所有请求历时累计 / Summed request durations | 62.324→71.718 s | 57.705→70.059 s |
+| 全量 p95 / Batch p95 | 663.1→793.6 µs | 615.9→780.3 µs |
+| PE p95 | 668.0→805.4 µs | 619.3→793.2 µs |
+| ELF p95 | 600.9→654.8 µs | 573.9→628.0 µs |
+
+768 个普通串行首次查询的墙钟分别为 0.577→0.626 s 和 0.555→0.633 s，p95 分别为 926.9→1245.8 µs 和 799.6→1173.5 µs。独立热查询各 1200 次，p50 为 20.8→21.4 µs，p95 为 63.2→64.9 µs。第九轮旧计时处在另一窗口，保留作历史数据。
+
+For 768 ordinary serial first visits, wall time was 0.577→0.626 s and 0.555→0.633 s across the launch orders. The corresponding p95 values were 926.9→1,245.8 µs and 799.6→1,173.5 µs. In 1,200 independent warm queries per version, p50 was 20.8→21.4 µs and p95 was 63.2→64.9 µs. The ninth integration's timing came from a separate window.
+
+| 正文变化 / Body changes | 原主线 / Baseline | 最终版 / Final | 新增 / Added | 解除 / Removed |
+|---|---:|---:|---:|---:|
+| `o200k_base` tokens | 139,754,533 | 139,931,074 | | |
+| 整页汇编 / Full assembly | 2,278 | 1,268 | 0 | 1,010 |
+| inline 汇编标记 / Inline assembly marker | 183,452 | 153,145 | 953 | 31,260 |
+| 256 行限额 / 256-row limit | 15,512 | 15,543 | 58 | 27 |
+| partial | 38,847 | 38,847 | 0 | 0 |
+| 错误或空正文 / Errors or empty bodies | 0 | 0 | 0 | 0 |
+
+新增的 953 个 inline 标记中，918 个原为整页汇编（PE 10、ELF 908），另 35 个原为 PE 伪 C。58 个新到限额的请求全部为 PE，普通和 compact 各用一次 `next`，均与对应长页一致。最长为 295 行。首个 compact 分页也与正式全量查询的捕获逐字一致。
+
+Of the 953 added inline markers, 918 followed recovery from full assembly to pseudo-C, ten PE and 908 ELF. The remaining 35 belonged to existing PE pseudo-C bodies. Each of the 58 newly limited PE pages needed one `next` command in either session mode and matched its corresponding long request. The longest had 295 lines. The initial compact pages also matched the stored benchmark output verbatim.
+
+在两版均完整可核对且正文变化的 95,547 个页面中，82,662 页从只见裸调用或寄存器快照，变为至少一个同数字目标的有序表达（PE 81,439、ELF 1,223）。12 页确定性抽查均有对应目标的真实 E8，8 页在该目标处只有一条 E8，4 页重复调用同一目标。这个指标描述页面呈现，实参数量和常量准确率仍以独立真值表为准。
+
+Of 95,547 changed pages with complete comparable bodies, 82,662 went from raw calls or register snapshots to at least one ordered expression at the same numeric target, across 81,439 PE and 1,223 ELF pages. Twelve deterministic samples had a real E8 call to the selected target. Eight had one such site and four repeated the target. The measure describes page presentation. The independent truth tables measure arity and constant accuracy.
+
+8 个反向页面均来自 Node.js，从第七次集成已出现。6 个不同的机器目标各有多个同址导出。兼容性保护阻止了旧顺序化用法。7 个调用的目标确实读入 RCX，3 个在新快照中保留原来的行内值，4 个从有序表达变成裸调用，实参可在邻近设置或入口透传看到。余下一处目标直接返回常量，机器体无输入读取。同址导出还包括实际声明带两个实参的虚函数，旧 `sub_T()` 无法表示所有源码声明。
+
+All eight reverse pages came from Node.js and first changed in the seventh integration. Each of the six machine targets had multiple exports at its address. The compatibility check suppressed the old ordered rendering. Seven call sites reached targets that read RCX. Three retained their original values in snapshots. Four became raw calls with the input visible in neighboring setup or entry state. The last target returns a constant and reads no machine input. The same address also exports a virtual member declared with two parameters, so the old `sub_T()` could describe the machine read count only.
+
+## 复现与范围 / Reproduction and scope
+
+按手册固定输入版本、机器码、入口顺序和各工具 ABI，用普通 `explain` 收集用户可见正文，在独立 DWARF 载体上建立真值。引擎构建只需仓库正常依赖。用于评价的 Python 库、Hex-Rays 和 Ghidra 可独立安装。实际样本文件与本机原始输出保留在本地。 [评分工具手册](../../tools/native_call_benchmark/README.md)
+
+Use the fixed input revisions, matching machine bytes, entry order, and ABI described in the guide. Collect user-visible text from ordinary `explain` and build the oracle from separate DWARF-bearing images. The engine builds with its regular repository dependencies. The evaluator's Python dependencies and the reference tools are optional installations. Local corpora and raw output remain in their original environment. [Benchmark guide](../../tools/native_call_benchmark/README.md)
+
+这些准确率主要覆盖 MinGW GCC 的 Win64 直接调用，其中有名、去导出名、O1 和 O3 分别统计。MSVC 与 ELF 经独立回归。宽输入、真实栈参数、浮点或混合类型、变参、潜在隐藏参数和无法唯一归属的调用保留各自分层，常量表只计机器上能够独立确认的值。真实性、公平口径和结构能力应分别判断。
+
+The accuracy measurements chiefly cover MinGW GCC direct calls on Win64, with named, export-disabled, O1, and O3 variants measured separately. MSVC and ELF have independent regression coverage. The evaluator reports the wider integer set, actual stack arguments, floating-point or mixed layouts, variadic calls, possible hidden inputs, and ambiguous attribution separately. Constant scores use values that can be independently verified at the machine call.
