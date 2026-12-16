@@ -1138,7 +1138,14 @@ std::optional<SwitchBound> walk_once(const Image &image,std::uint32_t start,std:
     const auto base_rva=[base](const auto &regs) {
         return base==fixed_switch_base ? 0u : regs[base].rva;
     };
-    const auto owner=image.function_range(start);
+    auto owner=image.function_range(start);
+    const bool leaf=!owner;
+    if (leaf) {
+        // Only propose a hoisted base here. The guard is local and the
+        // complete graph including every case must prove the base again.
+        if (goal!=Goal::Base && !closing) return {};
+        owner=image.export_window(start);
+    }
     if (!owner || owner->first!=start || owner->second!=end) return {};
     struct Point { S state; bool queued; unsigned revisits=0; };
     std::vector<int> positions(end-start,-1);
@@ -1153,7 +1160,7 @@ std::optional<SwitchBound> walk_once(const Image &image,std::uint32_t start,std:
     std::vector<std::uint8_t> boundaries(end-start);
     // Pack corroborated secondary FDEs after the primary one. The address
     // gap is neither mapped nor charged to the worklist or state vectors.
-    FunctionRegions regions{image,*owner,true};
+    FunctionRegions regions{image,*owner,!leaf};
     auto include=[&](std::int64_t dest) {
         if (dest>=start && dest<end) return true;
         if (!image.is_elf() || dest<0 || dest>=image.pe.image_size) return false;
@@ -1226,6 +1233,7 @@ std::optional<SwitchBound> walk_once(const Image &image,std::uint32_t start,std:
     };
     auto external=[&](std::int64_t target,bool restored) {
         if (probing || partial) return;
+        if (leaf) { partial=true; return; }
         std::optional<std::uint32_t> join;
         if (!cold_path(image,exits,target,restored,join,start)) { partial=true; return; }
         if (join) require_join(*join);
@@ -1296,6 +1304,17 @@ std::optional<SwitchBound> walk_once(const Image &image,std::uint32_t start,std:
         }
         const auto after=ip+ins.length;
         const auto cat=ins.meta.category;
+        if (leaf) {
+            if (cat==ZYDIS_CATEGORY_RET) {
+                if (ins.mnemonic!=ZYDIS_MNEMONIC_RET || ins.meta.branch_type!=ZYDIS_BRANCH_TYPE_NEAR) return {};
+            } else {
+                if (cat==ZYDIS_CATEGORY_CALL || cat==ZYDIS_CATEGORY_SYSRET || cat==ZYDIS_CATEGORY_INTERRUPT ||
+                    ins.mnemonic==ZYDIS_MNEMONIC_HLT || undefined_opcode(ins.mnemonic)) return {};
+                for (unsigned i=0;i<ins.operand_count;++i)
+                    if ((ops[i].actions&ZYDIS_OPERAND_ACTION_MASK_WRITE) && number(ops[i])==number(ZYDIS_REGISTER_RSP))
+                        return {};
+            }
+        }
         if constexpr (std::is_same_v<S,ExtendedState>) {
             // Snapshot copies of the checked index *before* MOVSXD can
             // replace it. Only the straight-line dispatch may use them.
@@ -1516,7 +1535,8 @@ bool closed_tables(const Image &image,const Tables &tables,std::uint32_t first,s
         jump=ip;
     }
     if (!jump) return false;
-    const auto fn=image.function_range(image.is_elf() ? first : jump);
+    auto fn=image.function_range(image.is_elf() ? first : jump);
+    if (!fn) fn=image.export_window(jump);
     return fn && first==fn->first && (last<fn->second ||
         (image.is_elf() && FunctionRegions{image,*fn,true}.locate(last,true).second)) &&
         walk(image,first,fn->second,&tables,{Goal::Closure,first,jump,0,0,{}});

@@ -546,6 +546,68 @@ bool unknown_effect(const ZydisDecodedInstruction &ins) {
 }
 
 
+// In the absence of unwind metadata, check the instructions actually
+// reachable from the export. A case graph must already have been closed.
+bool closed_leaf(const Image &image,const FunctionCode &code) {
+    bool returns=false;
+    for (const auto &[ip,op]:code.ops) {
+        const auto &ins=op.ins;
+        const auto cat=ins.meta.category;
+        if (op.non_branch_entry || op.remote_label || unknown_effect(ins) || cat==ZYDIS_CATEGORY_CALL) return false;
+        if (ins.mnemonic==ZYDIS_MNEMONIC_RET && !ins.operand_count_visible &&
+            ins.meta.branch_type==ZYDIS_BRANCH_TYPE_NEAR && ins.operand_width==64) {
+            returns=true;
+            continue;
+        }
+        if (cat==ZYDIS_CATEGORY_UNCOND_BR || cat==ZYDIS_CATEGORY_COND_BR) {
+            if (op.direct) {
+                if (!code.ops.contains(*op.direct)) return false;
+            } else if (!code.switch_edges_closed || !code.switches.contains(ip)) return false;
+        } else if (!falls(image,op)) return false;
+        ZydisDecodedOperand args[ZYDIS_MAX_OPERAND_COUNT];
+        const auto all=data_operands(image,ip,op,args);
+        if (!all.data()) return false;
+        for (const auto &v:all)
+            if (v.type==ZYDIS_OPERAND_TYPE_REGISTER && (v.actions&ZYDIS_OPERAND_ACTION_MASK_WRITE) &&
+                slot(v.reg.value)==slot(ZYDIS_REGISTER_RSP)) return false;
+    }
+    return returns;
+}
+
+// A generic pointer read is common even in loops that never walk
+// an object. Only replay straight comparisons if the loop can advance
+// a cursor, either in the register itself or through its stack slot.
+bool advances_pointer(const FunctionCode &code) {
+    bool advances=false;
+    for (auto it=code.ops.begin();it!=code.ops.end();++it) {
+        const auto &op=it->second;
+        if (op.ins.meta.category==ZYDIS_CATEGORY_CALL) return false;
+        if (advances || op.ins.mnemonic!=ZYDIS_MNEMONIC_MOV || op.ins.operand_count_visible!=2 ||
+            op.ops[0].type!=ZYDIS_OPERAND_TYPE_REGISTER || op.ops[0].size!=64 ||
+            op.ops[1].type!=ZYDIS_OPERAND_TYPE_MEMORY || op.ops[1].mem.index!=ZYDIS_REGISTER_NONE) continue;
+        const auto base=op.ops[1].mem.base;
+        if (base==ZYDIS_REGISTER_RSP || base==ZYDIS_REGISTER_RBP || slot(base)>=16) continue;
+        if (op.ops[0].reg.value==base) advances=true;
+        else if (const auto next=std::next(it);next!=code.ops.end() && it->first+op.ins.length==next->first) {
+            const auto &store=next->second;
+            advances=store.ins.mnemonic==ZYDIS_MNEMONIC_MOV &&
+                store.ops[0].type==ZYDIS_OPERAND_TYPE_MEMORY && store.ops[1].type==ZYDIS_OPERAND_TYPE_REGISTER &&
+                store.ops[1].reg.value==op.ops[0].reg.value &&
+                (store.ops[0].mem.base==ZYDIS_REGISTER_RSP || store.ops[0].mem.base==ZYDIS_REGISTER_RBP);
+        }
+    }
+    return advances;
+}
+
+bool exported_loop(const Image &image,U32 entry,const FunctionCode &code) {
+    if (!code.partial.empty() || !code.jumps.empty() || code.ops.empty() || code.ops.begin()->first!=entry ||
+        (!code.switches.empty() && !code.switch_edges_closed)) return false;
+    const auto window=image.export_window(entry);
+    if (!window || entry!=window->first) return false;
+    const auto &[ip,op]=*code.ops.rbegin();
+    return std::uint64_t(ip)+op.ins.length<=window->second && closed_leaf(image,code);
+}
+
 // One side of an entry test can pass an input to a helper while the
 // other reads the object locally. Keep explicit argument copies in the
 // two straight-line arms separate from registers just left live at CALL.
@@ -764,6 +826,7 @@ class LoopInputs {
     };
     std::vector<Block> blocks;
     std::vector<unsigned> schedule;
+    std::vector<std::pair<U32,U32>> repeats;
     std::vector<Pointer> values;
     std::size_t block=0,after=0;
     FieldListing *listing=nullptr;
@@ -779,7 +842,7 @@ class LoopInputs {
     // visited in this invocation. Omit just those edges for initial
     // evidence. Irreducible cycles retain all of their competing inputs
     // and cannot hide an independent natural loop elsewhere.
-    bool before_repeats() {
+    bool before_repeats(bool record) {
         const auto count=static_cast<unsigned>(blocks.size());
         std::vector<unsigned> rank(count),dom(count,count);
         for (unsigned i=0;i<count;++i) rank[schedule[i]]=i;
@@ -810,7 +873,9 @@ class LoopInputs {
         } while (changed);
         bool removed=false;
         for (unsigned i=0;i<count;++i) {
-            auto &edges=blocks[schedule[i]].out;
+            auto &b=blocks[schedule[i]];
+            auto &edges=b.out;
+            U32 tail=Missing;
             auto keep=edges.begin();
             for (auto to:edges) {
                 const auto dst=rank[to];
@@ -819,11 +884,19 @@ class LoopInputs {
                     if (!fuel--) return false;
                     p=dom[p];
                 }
-                if (p==dst) removed=true;
-                else *keep++=to;
+                if (p!=dst) { *keep++=to; continue; }
+                removed=true;
+                // The Win64 spill solver walks individual instructions.
+                // Include fall-through edges: a loop test may follow its
+                // body in memory but execute before the first load.
+                if (record) {
+                    if (tail==Missing) tail=last(b).ip;
+                    repeats.emplace_back(tail,blocks[to].begin->first);
+                }
             }
             edges.erase(keep,edges.end());
         }
+        if (record) std::ranges::sort(repeats);
         return removed;
     }
 
@@ -880,13 +953,18 @@ class LoopInputs {
 
 public:
     bool active() const { return !values.empty(); }
+    bool repeats_edge(U32 src,U32 dst) const {
+        return std::ranges::binary_search(repeats,std::pair{src,dst});
+    }
     std::size_t next_block() const { return after; }
 
     void prepare(const Image &image,FunctionCode &code,U32 entry,std::span<const U32> labels,
                  const State &inputs,std::vector<Iter> &order,bool initial=false,FieldListing *full=nullptr) {
         // A Win64 dispatch can expose a loop back to its own selector.
         // For first-pass evidence, stop at every provisional transfer.
-        const bool dispatch=initial && !full && !image.sysv_abi() && !code.switches.empty();
+        const bool win=initial && !full && !image.sysv_abi();
+        const bool dispatch=win && !code.switches.empty();
+        bool slots=win && !code.inferred && code.partial.empty();
         if (!full && (!code.back_edge || code.ops.size()>12288 || code.overlap || code.fragment ||
             (!dispatch && !code.partial.empty() && !code.switch_edges_closed) || !order.empty())) return;
         listing=full;
@@ -939,6 +1017,7 @@ public:
             }
             if (kind==ZYDIS_CATEGORY_CALL) {
                 if (op.destination && op.direct!=entry) return;
+                slots=false;
                 head=true;
                 // Each volatile result belongs to this call. The ordinary
                 // argument pass decides if the result has a known origin.
@@ -1018,12 +1097,12 @@ public:
         if (schedule.size()!=blocks.size()) return;
         std::reverse(schedule.begin(),schedule.end());
         if (!check_loop_calls(image,dispatch)) return;
-        solve(inputs,order,fresh,initial);
+        solve(inputs,order,fresh,initial,slots);
     }
 
 private:
-    void solve(const State &inputs,std::vector<Iter> &order,unsigned fresh,bool initial) {
-        if (initial && !before_repeats()) return;
+    void solve(const State &inputs,std::vector<Iter> &order,unsigned fresh,bool initial,bool slots=false) {
+        if (initial && !before_repeats(slots)) return;
         auto &root=blocks[schedule.front()];
         root.reached=true;
         for (unsigned i=0;i<16;++i) if (inputs[i].path) root.input[i]=i+1;
@@ -1569,29 +1648,9 @@ class WinInputSlots {
         if (declared.empty() || !code.inferred || code.bound || code.ops.size()>64 ||
             !code.jumps.empty() || !code.switches.empty() ||
             !std::ranges::binary_search(image.executable_exports(),entry)) return false;
-        bool returns=false;
-        for (const auto &[ip,op]:code.ops) {
-            const auto &ins=op.ins;
-            const auto cat=ins.meta.category;
-            if (op.non_branch_entry || op.remote_label || unknown_effect(ins) || cat==ZYDIS_CATEGORY_CALL) return false;
-            if (ins.mnemonic==ZYDIS_MNEMONIC_RET && !ins.operand_count_visible &&
-                ins.meta.branch_type==ZYDIS_BRANCH_TYPE_NEAR && ins.operand_width==64) {
-                returns=true;
-                continue;
-            }
-            if (cat==ZYDIS_CATEGORY_UNCOND_BR || cat==ZYDIS_CATEGORY_COND_BR) {
-                if (!op.direct || !code.ops.contains(*op.direct)) return false;
-            } else if (!falls(image,op)) return false;
-            ZydisDecodedOperand args[ZYDIS_MAX_OPERAND_COUNT];
-            const auto all=data_operands(image,ip,op,args);
-            if (!all.data()) return false;
-            for (const auto &v:all)
-                if (v.type==ZYDIS_OPERAND_TYPE_REGISTER && (v.actions&ZYDIS_OPERAND_ACTION_MASK_WRITE) &&
-                    slot(v.reg.value)==slot(ZYDIS_REGISTER_RSP)) return false;
-        }
-        return returns;
+        return closed_leaf(image,code);
     }
-    bool analyze(const Image &image,U32 entry,FunctionCode &code) {
+    bool analyze(const Image &image,U32 entry,FunctionCode &code,const LoopInputs *first) {
         if (code.ops.size()>8192 || !code.partial.empty() ||
             code.windowed || code.resume_rva || code.ops.begin()->first!=entry ||
             (image.has_entry() && image.pe.entry_rva==entry) ||
@@ -1620,6 +1679,7 @@ class WinInputSlots {
             with_unwind=owner->win64_unwind;
         }
         if (assume_homes && !with_unwind) return false;
+        if (!with_unwind || assume_homes) first=nullptr;
         // A stack read can also be a saved register or an incoming scalar.
         // With no initial spill, skip building a graph if the first run
         // already loses all origins. Until the first save there is no
@@ -1641,9 +1701,9 @@ class WinInputSlots {
             sites.push_back({&it->second,{},it->first});
         }
 
-        // Exact input IDs must agree on every incoming edge, including
-        // loop back edges. Only a fresh complete write can reestablish a
-        // value lost at a join. Never seed the proof from the main walk.
+        // Ordinary values must agree even on loop back edges. Only the
+        // separate first-pass query can omit a proved return to a
+        // dominator. Never seed slot contents from the register walk.
         std::vector<std::size_t> pending{0};
         sites.front().in=initial;
         sites.front().seen=true;
@@ -1659,6 +1719,7 @@ class WinInputSlots {
             const auto out=after(image,code,site);
             const auto arrive=[&](std::size_t i) {
                 auto &to=sites[i];
+                if (first && first->repeats_edge(site.ip,to.ip)) return;
                 if (to.seen) {
                     if (!to.in.meet(out)) return;
                 } else {
@@ -1718,11 +1779,12 @@ public:
         return candidates && v.type==ZYDIS_OPERAND_TYPE_MEMORY && v.mem.index==ZYDIS_REGISTER_NONE &&
                (candidates&(1u<<slot(v.mem.base)));
     }
-    Pointer reload(const Image &image,U32 entry,FunctionCode &code,U32 ip,const ZydisDecodedOperand &v) {
+    Pointer reload(const Image &image,U32 entry,FunctionCode &code,U32 ip,const ZydisDecodedOperand &v,
+                   const LoopInputs *first) {
         if (v.mem.disp.value%8) return {};
         if (!tried) {
             tried=true;
-            if (!analyze(image,entry,code)) sites.clear();
+            if (!analyze(image,entry,code,first)) sites.clear();
         }
         if (sites.empty()) return {};
         const auto it=std::ranges::lower_bound(sites,ip,{},&Site::ip);
@@ -2443,14 +2505,15 @@ std::size_t Project::bind(const Image &image,U32 entry,FunctionCode &code,const 
     // An untyped project is only bound on an explicit fields query.
     // Keep ordinary bodies and typed rendering on the normal single pass.
     ConditionalFields extra;
-    extra.homes=!image.sysv_abi() && code.partial.empty();
+    extra.homes=!image.sysv_abi() && !code.inferred && code.partial.empty();
     // One-hop forwarding starts from the caller's proven inputs. The
     // first pass may describe their uses, never create another transfer.
-    extra.dispatch=!image.sysv_abi() && (!via || !via->depth) && code.back_edge && !code.switches.empty();
+    extra.dispatch=!image.sysv_abi() && (!via || !via->depth) && code.back_edge && code.ops.size()<=8192 &&
+        (!code.switches.empty() || (code.partial.empty() && advances_pointer(code)));
     const bool roots=!via || !via->depth ||
         std::ranges::any_of(via->inputs,[](const FieldCall::Input &v) {return v.argument!=0;});
-    const bool check=roots && code.bound && !code.inferred && !code.resume_rva &&
-        !code.overlap && !code.windowed && !code.fragment &&
+    const bool check=roots && !code.resume_rva && !code.overlap && !code.windowed && !code.fragment &&
+        ((code.bound && !code.inferred) || (code.inferred && extra.dispatch && !via && exported_loop(image,entry,code))) &&
         (!image.sysv_abi() ? code.ops.size()<=8192 && (extra.homes || extra.dispatch) :
                        image.is_elf() && code.ops.size()<=12288 &&
                        (code.partial.empty() || code.switch_edges_closed)) &&
@@ -2819,7 +2882,7 @@ void Project::bind_fields(const Image &image,U32 entry,FunctionCode &code,const 
                 else if (follow) loaded=spills.reload(image,code,entry,ip,mem.base,mem.disp.value);
             }
             if (follow && !loaded.path && !sysv && (direct || input_slots.candidate(op.ops[1])))
-                loaded=input_slots.reload(image,entry,code,ip,op.ops[1]);
+                loaded=input_slots.reload(image,entry,code,ip,op.ops[1],initial ? &loops : nullptr);
         }
         if (ins.address_width==64 && !address_hint(ins) && !bit_string_index(ins,op.ops))
         for (unsigned i=0;i<ins.operand_count_visible;++i) {

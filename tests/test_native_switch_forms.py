@@ -245,6 +245,52 @@ def run(exe, root):
         struct.pack_into("<ii", data, 0x400, 0x1048 - 0x2000 - bias, 0x1050 - 0x2000 - bias)
         return data, 0x1000 + len(code) - (3 if combine.endswith("41 ff e0") else 2)
 
+    # Clang -O0 saves the selector before SUB destroys it. The checked
+    # register need not be the register reloaded on the in-range edge.
+    save, restore = "48 89 4c 24 08", "48 8b 4c 24 08"
+
+    def spilled(prefix=save, compare="48 83 e9", after=restore, **kwargs):
+        return relative(prefix=prefix, compare=compare, after=after, **kwargs)
+
+    view = check(*spilled(), cases=targets[:2])
+    assert "rcx at +0x1005" in view and "default:+0x1040" in view, view
+    view = check(*spilled("48 89 45 e0", "48 83 e8", "48 8b 4d e0"), cases=targets[:2])
+    assert "rax at +0x1004" in view, view
+    data, jump = spilled(limit=2)
+    data[0x209] = 0x73  # JAE instead of JA
+    check(data, jump, cases=targets[:2])
+    data[0x209] = 0x72  # JB takes the in-range edge.
+    check(data, jump, valid=False)
+    for read in ("8b 4c 24 08", "48 63 4c 24 08"):
+        check(*spilled("89 4c 24 08", "83 e9", read), cases=targets[:2])
+    check(*spilled(compare="48 83 f9"), cases=targets[:2])  # CMP also preserves the saved copy.
+    # Disjoint writes are harmless. The guard no longer needs RCX after
+    # SUB, and a write to the saved bytes after the reload is too late.
+    check(*spilled(prefix=save+" 48 89 54 24 00", before="48 89 d1 48 89 54 24 10",
+                   after=restore+" 89 54 24 08"), cases=targets[:2])
+    for args in (
+            dict(prefix=""), dict(prefix=restore), dict(prefix="48 89 54 24 08"), dict(prefix=save+" b5 00"),
+            dict(prefix="48 89 44 24 08 48 98", compare="48 83 e8"),  # CDQE changes RAX.
+            dict(prefix="48 89 64 24 08", compare="48 83 ec"),      # SUB changes the frame base.
+            dict(prefix="48 89 4a 08", after="48 8b 4a 08"),
+            dict(prefix=save+" eb 02 cc cc"), dict(prefix="67 "+save),
+            dict(prefix="89 4c 24 08"), dict(compare="83 e9"), dict(after="8b 4c 24 08"),
+            dict(before=save), dict(before="85 d2"), dict(before="66 89 54 24 07"),
+            dict(after="88 54 24 0f "+restore), dict(after="89 12 "+restore),
+            dict(after="48 89 d4 "+restore), dict(after="52 "+restore),
+            dict(after="48 8b 4d 08"), dict(after="48 8b 4c 24 10"), dict(after="65 "+restore),
+            dict(after=""), dict(after=restore+" 48 89 d1")):
+        check(*spilled(**args), valid=False)
+    # A path entering at the save repeats the entire proof. Entering at
+    # SUB or at the reload skips a dependency, including on a case back edge.
+    check(*spilled(prefix="85 d2 75 01 90 "+save), cases=targets[:2])
+    for skip in ("05", "0b"):
+        check(*spilled(prefix="85 d2 75 "+skip+" "+save), partial=True, cases=targets[:2])
+    for dest in (0x1000, 0x1005):
+        data, jump = spilled()
+        data[0x248:0x24a] = bytes([0xeb, (dest-0x104a) & 255])
+        check(data, jump, partial=dest != 0x1000, cases=targets[:2])
+
     # A producer in an earlier block is not part of the straight-line
     # table pattern. On the unsigned in-range edge the checked low dword
     # determines the entire index, if every predecessor extended it.
@@ -1148,6 +1194,12 @@ def run(exe, root):
     # MOV eax,[rax+disp] reuses the old base only after the checked read.
     for reload, valid in (("8b 40 40", True), ("8b 40 44", False), ("89 48 40 8b 40 40", False)):
         check(*relative(compare="83 78 40", after=reload, load="49 63 04 80"), valid=valid)
+    # Before the memory CMP, even the load itself can invalidate the address.
+    check(*relative(prefix="8b 48 40", compare="83 78 40", after=""), cases=targets[:2])
+    check(*relative(prefix="8b 40 40", compare="83 78 40", after="", load="49 63 04 80"), valid=False)
+    # An implicit accumulator write also invalidates an address between reads.
+    for extend in ("66 98", "98", "48 98"):
+        check(*relative(compare="83 78 40", after=extend+" 8b 40 40", load="49 63 04 80"), valid=False)
     # The store can be scheduled on either side of JA. Keep the guard
     # only when every byte written is outside the four-byte selector.
     for store, valid in (("c7 40 30 00 00 00 00", True), ("48 89 48 38", True),

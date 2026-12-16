@@ -5881,8 +5881,6 @@ NativeAnswer explain_function(const Image &image, std::uint32_t start, std::opti
     std::string scope;
     if (fragment)
         scope += "; fragment from +0x" + hex_rva(start);
-    if (code.inferred)
-        scope += "; inferred extent";
     if (!code.partial.empty())
         scope += "; partial: " + code.partial;
     if (mode == NativeMode::FunctionAssembly)

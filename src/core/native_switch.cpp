@@ -276,12 +276,13 @@ std::int64_t table_delta(const std::uint8_t *p,unsigned width,bool sign) {
     return value;
 }
 
-// MOV, LEA and alignment padding preserve the condition codes. The register
-// proof below uses the value at CMP, before any such scheduled instructions.
-int compare_for(Window w,int guard) {
+// MOV, LEA and alignment padding preserve the condition codes. SUB sets
+// the same flags as CMP, but its input needs a separate saved-value proof.
+int compare_for(Window w,int guard,bool allow_sub=false) {
     for (int i=guard-1;i>=0;--i) {
         switch (w[i].m) {
         case ZYDIS_MNEMONIC_CMP: return i;
+        case ZYDIS_MNEMONIC_SUB: return allow_sub && reg(w[i].a) ? i : -1;
         case ZYDIS_MNEMONIC_MOV: case ZYDIS_MNEMONIC_MOVZX: case ZYDIS_MNEMONIC_MOVSX:
         case ZYDIS_MNEMONIC_MOVSXD: case ZYDIS_MNEMONIC_LEA: case ZYDIS_MNEMONIC_NOP: break;
         default: return -1;
@@ -370,25 +371,27 @@ bool checked_index(Window w,int compare,const Bits &index,unsigned count,std::ui
     return same_index(w,source,value_before(w,compare,op.reg.value,low(ext.b.size),first));
 }
 
-std::string checked_memory_index(Window w,int compare,const Bits &index,unsigned count,std::uint32_t &first) {
-    const auto &cmp=w[compare];
-    const auto &slot=cmp.a;
-    if (slot.type!=ZYDIS_OPERAND_TYPE_MEMORY || index.definition<0 || cmp.address_width!=64 ||
+// The first operand at 'at' either compares a memory value or saves the
+// register that will be compared. The subscript must use those same bytes.
+bool same_memory_index(Window w,int at,const Bits &index,unsigned count) {
+    const auto &access=w[at];
+    const auto &slot=access.a;
+    if (slot.type!=ZYDIS_OPERAND_TYPE_MEMORY || index.definition<0 || access.address_width!=64 ||
         slot.mem.type!=ZYDIS_MEMOP_TYPE_MEM || !slot.size || slot.size>64 ||
-        (slot.mem.segment!=ZYDIS_REGISTER_DS && slot.mem.segment!=ZYDIS_REGISTER_SS)) return {};
+        (slot.mem.segment!=ZYDIS_REGISTER_DS && slot.mem.segment!=ZYDIS_REGISTER_SS)) return false;
     const auto &read=w[index.definition];
-    if (!reg(read.a) || high_byte(read.a.reg.value) || slot.size!=read.b.size) return {};
+    if (!reg(read.a) || high_byte(read.a.reg.value) || slot.size!=read.b.size) return false;
     if (read.m==ZYDIS_MNEMONIC_MOVSX || read.m==ZYDIS_MNEMONIC_MOVSXD) {
         // A signed load agrees with the unsigned guard only below the
         // sign bit. Partial writes must not leave high index bits live.
         if (count>(UINT64_C(1)<<(slot.size-1)) || (index.mask & ~low(read.a.size)) ||
-            (index.mask & low(slot.size))!=low(slot.size)) return {};
+            (index.mask & low(slot.size))!=low(slot.size)) return false;
     } else if ((read.m!=ZYDIS_MNEMONIC_MOV && read.m!=ZYDIS_MNEMONIC_MOVZX) ||
-               index.mask!=low(slot.size)) return {};
+               index.mask!=low(slot.size)) return false;
     const auto &a=slot.mem;
     if ((a.base!=ZYDIS_REGISTER_NONE && a.base!=ZYDIS_REGISTER_RIP &&
          ZydisRegisterGetClass(a.base)!=ZYDIS_REGCLASS_GPR64) ||
-        (a.index!=ZYDIS_REGISTER_NONE && ZydisRegisterGetClass(a.index)!=ZYDIS_REGCLASS_GPR64)) return {};
+        (a.index!=ZYDIS_REGISTER_NONE && ZydisRegisterGetClass(a.index)!=ZYDIS_REGCLASS_GPR64)) return false;
     // A SIB may have an index and no base. For IP-relative references
     // equal displacements refer to different bytes at different sites.
     const auto matches=[&](const Instruction &ins,const ZydisDecodedOperand &v) {
@@ -401,26 +404,53 @@ std::string checked_memory_index(Window w,int compare,const Bits &index,unsigned
         if (a.base==ZYDIS_REGISTER_RIP) n+=std::uint64_t(ins.ip)+ins.length;
         return n;
     };
-    const auto checked=offset(cmp,slot);
-    if (!matches(read,read.b) || checked!=offset(read,read.b)) return {};
-    // Neither the slot nor its address may change between the two accesses.
-    // An instruction such as MOV eax,[rax+disp] can reuse the address
-    // register once the checked field has been read. Later changes to the
-    // actual subscript are checked independently by value_before.
-    for (auto i=std::min(compare,index.definition); i<std::max(compare,index.definition); ++i) {
-        if (w[i].m==ZYDIS_MNEMONIC_PUSH) return {};
+    const auto checked=offset(access,slot);
+    if (!matches(read,read.b) || checked!=offset(read,read.b)) return false;
+    // Skip the defining store. A load like MOV eax,[rax+disp] may reuse
+    // the address register at the last read, but must be included in the
+    // clobber check when a memory CMP still needs the original address.
+    const auto begin=index.definition<at ? index.definition : at+1;
+    for (auto i=begin; i<std::max(at,index.definition); ++i) {
+        if (w[i].m==ZYDIS_MNEMONIC_PUSH) return false;
         const auto &v=w[i].a;
         if (!(v.actions & ZYDIS_OPERAND_ACTION_MASK_WRITE)) continue;
         if (v.type==ZYDIS_OPERAND_TYPE_MEMORY) {
             // Compare byte intervals modulo 2^64. Only scalar stores
             // through the same, unmodified address terms can be excluded.
-            if (w[i].m!=ZYDIS_MNEMONIC_MOV || !matches(w[i],v) || !v.size || v.size>64 || v.size%8) return {};
-            const auto at=offset(w[i],v);
-            if (at-checked<slot.size/8u || checked-at<v.size/8u) return {};
+            if (w[i].m!=ZYDIS_MNEMONIC_MOV || !matches(w[i],v) || !v.size || v.size>64 || v.size%8) return false;
+            const auto pos=offset(w[i],v);
+            if (pos-checked<slot.size/8u || checked-pos<v.size/8u) return false;
         } else if (reg(v) && ((a.base!=ZYDIS_REGISTER_NONE && parent(v.reg.value)==a.base) ||
-                              (a.index!=ZYDIS_REGISTER_NONE && parent(v.reg.value)==a.index))) return {};
+                              (a.index!=ZYDIS_REGISTER_NONE && parent(v.reg.value)==a.index))) return false;
     }
-    first=std::min(first,read.ip);
+    return true;
+}
+
+// Clang can spill a selector before a destructive unsigned comparison.
+// Require a save of the exact register version consumed by the guard and
+// a reload on the in-range edge. A branch past the save skips this proof.
+bool checked_spill(Window w,int compare,int guard,const Bits &index,unsigned count,std::uint32_t &first) {
+    const auto &op=w[compare].a;
+    if (index.definition<=guard || (!reg(op,32) && !reg(op,64))) return false;
+    const auto &read=w[index.definition];
+    if (!frame_slot(read.b,read.address_width) || read.b.size!=op.size) return false;
+    const auto previous=writer(w,compare,parent(op.reg.value));
+    for (int i=compare-1;i>previous;--i) {
+        const auto &save=w[i];
+        if (save.m!=ZYDIS_MNEMONIC_MOV || !same_frame_slot(read.b,save.a,save.address_width)) continue;
+        if (!reg(save.b,op.size) || save.b.reg.value!=op.reg.value || !same_memory_index(w,i,index,count))
+            return false;
+        first=std::min(first,save.ip);
+        return true;
+    }
+    return false;
+}
+
+std::string checked_memory_index(Window w,int compare,const Bits &index,unsigned count,std::uint32_t &first) {
+    if (!same_memory_index(w,compare,index,count)) return {};
+    first=std::min(first,w[index.definition].ip);
+    const auto &slot=w[compare].a;
+    const auto &a=slot.mem;
     auto text="mem"+std::to_string(slot.size)+"[";
     if (a.base!=ZYDIS_REGISTER_NONE) text+=ZydisRegisterGetString(a.base);
     if (a.index!=ZYDIS_REGISTER_NONE) {
@@ -1029,7 +1059,7 @@ std::optional<SwitchTable> resolve(const Image &image, Window w, std::uint32_t s
         count=computed->maximum+1;
         selector=ZydisRegisterGetString(selector_reg);
     } else if (guard>=0) {
-        const int compare=compare_for(w,guard);
+        const int compare=compare_for(w,guard,upper_guard(w[guard].m) && index.definition>guard);
         if (compare<0 || guard>=load) return {};
         const auto &cmp=w[compare], &branch=w[guard];
         if (cmp.b.type!=ZYDIS_OPERAND_TYPE_IMMEDIATE ||
@@ -1067,7 +1097,10 @@ std::optional<SwitchTable> resolve(const Image &image, Window w, std::uint32_t s
         }
         selector_ip=cmp.ip;
         first=std::min(first,cmp.ip);
-        if (shift) {
+        if (!biased && checked_spill(w,compare,guard,index,count,first)) {
+            selector=ZydisRegisterGetString(cmp.a.reg.value);
+        } else if (cmp.m==ZYDIS_MNEMONIC_SUB) return {};
+        else if (shift) {
             selector="u"+std::to_string(cmp.a.size)+"("+ZydisRegisterGetString(cmp.a.reg.value)+")>>"+
                 std::to_string(shift);
         } else if (!biased && reg(cmp.a)) {
@@ -1412,6 +1445,8 @@ std::optional<SwitchTable> read_switch(const Image &image, std::span<const std::
         // proof window the same register definitions as MOVSXD / MOVSX.
         if (const auto ext=accumulator_extension(ins.mnemonic); ext.source!=ZYDIS_REGISTER_NONE && !ext.high) {
             ops[0].type=ops[1].type=ZYDIS_OPERAND_TYPE_REGISTER;
+            ops[0].actions=ZYDIS_OPERAND_ACTION_WRITE;
+            ops[1].actions=ZYDIS_OPERAND_ACTION_READ;
             ops[0].reg.value=ext.destination;
             ops[0].size=ins.operand_width;
             ops[1].reg.value=ext.source;

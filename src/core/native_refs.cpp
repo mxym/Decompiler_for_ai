@@ -429,7 +429,8 @@ std::uint32_t trace(const Image &image, EncodedIndex &index, std::vector<Bucket>
     std::unordered_map<std::uint64_t,typename decltype(recent_tables)::iterator> owners;
     std::size_t table_bytes=0;
     auto follow_switch = [&](std::uint32_t jump, std::uint32_t path_start,bool retry=false) {
-        const auto fn=image.function_range(jump);
+        auto fn=image.function_range(jump);
+        if (!fn) fn=image.export_window(jump);
         const auto start=fn ? fn->first : 0u;
         const auto end=fn ? fn->second : image.pe.image_size;
         const auto owner=(std::uint64_t(start)<<32)|end;

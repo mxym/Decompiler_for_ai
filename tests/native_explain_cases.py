@@ -582,7 +582,8 @@ def check_explain_cases(exe, directory, program):
     struct.pack_into("<I", image, directory_raw, start + 4096)
     path.write_bytes(image)
     inferred = query(start)
-    assert "inferred extent" in inferred["scope"] and int(inferred["resume_from"], 16) == start + 4096
+    assert "inferred extent" not in inferred["scope"] and "partial:" in inferred["scope"], inferred
+    assert int(inferred["resume_from"], 16) == start + 4096
     continued = query(start, "--from=" + inferred["resume_from"])
     assert "fragment" in continued["scope"] and "resume_from" not in continued
     assert "[rcx]=edx" in content(continued) or "mov [rcx], edx" in content(continued)

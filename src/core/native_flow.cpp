@@ -404,7 +404,7 @@ std::optional<std::uint32_t> direct(const Op &op) {
     return op.target == missing ? std::nullopt : std::optional{op.target};
 }
 template<class Visit>
-NativeAnswer assembly_page(const Image &image, FlowRange r, unsigned limit, unsigned skip, std::size_t count,
+NativeAnswer assembly_page(const Image &image, unsigned limit, unsigned skip, std::size_t count,
                            const std::string &partial, const TransferNotes &transfers,
                            std::optional<std::uint32_t> resume, Visit visit) {
     NativeAnswer out;
@@ -414,8 +414,6 @@ NativeAnswer assembly_page(const Image &image, FlowRange r, unsigned limit, unsi
     }
     out.scope = "assembly";
     out.resume_rva = resume;
-    if (!r.end)
-        out.scope += "; inferred extent";
     if (!partial.empty())
         out.scope += "; partial: " + partial;
     const auto first = std::min<std::size_t>(skip, count);
@@ -433,8 +431,8 @@ NativeAnswer assembly_page(const Image &image, FlowRange r, unsigned limit, unsi
     return out;
 }
 template<class Listing>
-NativeAnswer assembly_page(const Image &image, const Listing &code, FlowRange r, unsigned limit, unsigned skip) {
-    return assembly_page(image,r,limit,skip,code.ops.size(),code.partial,code.transfers,code.resume,[&](auto first, auto last, auto emit) {
+NativeAnswer assembly_page(const Image &image, const Listing &code, unsigned limit, unsigned skip) {
+    return assembly_page(image,limit,skip,code.ops.size(),code.partial,code.transfers,code.resume,[&](auto first, auto last, auto emit) {
         for (auto i=first; i<last; ++i) {
             const auto &op=code.ops[i];
             const SwitchTable *table=nullptr;
@@ -524,8 +522,8 @@ struct CachedAssembly {
         const auto pair=lengths[run.lengths+offset/2];
         return (pair >> ((offset & 1)*4)) & 15;
     }
-    NativeAnswer page(const Image &image,FlowRange range,unsigned limit,unsigned skip) const {
-        return assembly_page(image,range,limit,skip,count,partial,transfers,resume,[&](auto first, auto last, auto emit) {
+    NativeAnswer page(const Image &image,unsigned limit,unsigned skip) const {
+        return assembly_page(image,limit,skip,count,partial,transfers,resume,[&](auto first, auto last, auto emit) {
             auto next=std::upper_bound(runs.begin(),runs.end(),first,[](auto row,const Run &run){return row<run.row;});
             auto run=std::prev(next);
             auto ip=run->ip;
@@ -1761,9 +1759,9 @@ NativeAnswer FlowSession::assembly_batch(const std::vector<BatchFunction> &funct
                 if (!r)
                     answer.error = "invalid or unmapped function address";
                 else if (decoded[i])
-                    answer = assembly_page(s.image, *decoded[i], *r, limit, skip);
+                    answer = assembly_page(s.image, *decoded[i], limit, skip);
                 else if (cached[i])
-                    answer = cached[i]->page(s.image, *r, limit, skip);
+                    answer = cached[i]->page(s.image, limit, skip);
                 else {
                     const auto &slice = slices[i - first];
                     AssemblyListing listing;
@@ -1774,7 +1772,7 @@ NativeAnswer FlowSession::assembly_batch(const std::vector<BatchFunction> &funct
                             std::span(hints).subspan(slice.offset, slice.staged);
                         listing = discover(s.image, *r, slice.bytes, local_hints, r->end ? 1u<<20 : 4096, slice.contiguous, true, true);
                     }
-                    answer = assembly_page(s.image, listing, *r, limit, skip);
+                    answer = assembly_page(s.image, listing, limit, skip);
                     s.listings.remember(*r, std::move(listing));
                 }
                 out.functions[i] = std::move(answer);
@@ -1941,8 +1939,8 @@ FunctionView &FlowSession::State::view_for(FlowRange range,const FunctionCode *r
 
 NativeAnswer FlowSession::assembly(FlowRange range, unsigned limit, unsigned skip,const FunctionCode *recent) {
     if (range.end)
-        if (auto saved=state->listings.find(range)) return saved->page(state->image,range,limit,skip);
-    return assembly_page(state->image,state->view_for(range,recent).code,range,limit,skip);
+        if (auto saved=state->listings.find(range)) return saved->page(state->image,limit,skip);
+    return assembly_page(state->image,state->view_for(range,recent).code,limit,skip);
 }
 
 const FlowListing *FlowSession::body_listing(FlowRange range,bool prepare) {
@@ -2070,7 +2068,6 @@ NativeAnswer FlowSession::calls(FlowRange range,unsigned limit,unsigned skip,con
     const auto last=first+std::min<std::size_t>(limit,groups.size()-first);
     out.limited=last<groups.size();
     out.scope="reachable calls";
-    if (!range.end) out.scope+="; inferred extent";
     if (!fn.code.partial.empty()) out.scope+="; partial: "+fn.code.partial;
     out.lines.reserve(last-first);
     // A call site can be far from any export or unwind row. Keep the
@@ -2670,8 +2667,6 @@ NativeAnswer FlowSession::guards(FlowRange range, std::uint32_t target, unsigned
     auto &g = s.control_flow(range,recent);
     const auto dest = g.block_at(target);
     out.scope = "known intrafunction paths to +0x" + hex_rva(target);
-    if (!range.end)
-        out.scope += "; inferred extent";
     if (!g.code.partial.empty())
         out.scope += "; partial: " + g.code.partial;
     if (dest == missing) {

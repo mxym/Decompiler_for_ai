@@ -146,12 +146,10 @@ struct IntegerChoices {
         return n;
     }
 
-    bool render(std::string (&expr)[2]) const {
+    unsigned partition(Cuts &cuts,Outcomes &outcomes) const {
         // Every outcome is constant between successive cut points.
         // Include equality, signed wrap and both ends of a 64-bit
         // domain without ever computing UINT64_MAX+1.
-        Cuts cuts;
-        Outcomes outcomes;
         auto n=equality_chain(cuts,outcomes);
         if (!n) {
             cuts[n++]=0;
@@ -165,6 +163,13 @@ struct IntegerChoices {
             n=static_cast<unsigned>(std::unique(cuts.begin(),cuts.begin()+n)-cuts.begin());
             for (unsigned i=0;i<n;++i) outcomes[i]=outcome(cuts[i]);
         }
+        return n;
+    }
+
+    bool render(std::string (&expr)[2]) const {
+        Cuts cuts;
+        Outcomes outcomes;
+        const auto n=partition(cuts,outcomes);
         const auto pivot=static_cast<unsigned>(std::lower_bound(cuts.begin(),cuts.begin()+n,sign)-cuts.begin());
         constexpr std::size_t text_limit=110;
         const std::string reg_name=ZydisRegisterGetString(reg);

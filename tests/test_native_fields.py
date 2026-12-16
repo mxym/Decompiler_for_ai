@@ -305,6 +305,97 @@ def check_home_inputs(exe, root):
         "arg2+0x28 read64", "arg1+0x10 read32", "*(arg2+0x28)+0x18 read32 via +0x1030"], fields
 
 
+def check_first_slot_inputs(exe, root):
+    """A spilled list head names only the node before the first replacement."""
+    path = root / "first_slots.dll"
+    env = dict(os.environ, DFA_CACHE=str(root/"cache"))
+    sub, add = "48 83 ec 28 ", "48 83 c4 28 c3"
+    save, load = "48 89 54 24 30 ", "48 8b 44 24 30 "
+    value = load + "8b 40 0c "
+    advance = load + "48 8b 40 18 48 89 44 24 30 "
+    test = bytes.fromhex("48 83 7c 24 30 00")
+    read = "arg2+0xc read32 (first pass)"
+    link = "arg2+0x18 read64 (first pass)"
+    cases = []
+
+    def case(lead=save, body=value+advance, expect=(read, link), rotated=False, unwind=True):
+        code = bytes.fromhex(sub+lead)
+        block = bytes.fromhex(body)
+        if rotated:
+            # Execution starts at the test. The fallthrough from the body
+            # to that test is the edge that would enter a second iteration.
+            code += bytes((0xeb, len(block))) + block + test + b"\x75"
+            code += struct.pack("b", -len(block)-len(test)-2)
+        else:
+            code += test + bytes((0x74, len(block)+2)) + block + b"\xeb"
+            code += struct.pack("b", -len(block)-len(test)-4)
+        cases.append((code + bytes.fromhex(add), expect, unwind))
+
+    case()
+    case(rotated=True)
+    case(body=value+"89 41 04 "+advance, expect=("arg1+0x4 write32", read))
+    # Already replaced before this read. The original object supplies only the link.
+    case(body=advance+"eb 00 "+value, expect=(
+        "arg2+0x18 read64 ptr (first pass)", "*(arg2+0x18)+0xc read32 (first pass)"))
+    case(body=value+"c6 44 24 38 00 "+advance)
+    case(body=value+"85 c0 74 05 48 89 4c 24 30 "+advance, expect=(read,))
+    case(lead=save+"48 89 4c 24 30 ",
+         expect=("arg1+0xc read32 (first pass)", "arg1+0x18 read64 (first pass)"))
+    case(lead=save+"85 c0 74 05 "+save)
+    case(body=value+"c6 44 24 37 00 "+advance, expect=(read,))
+    case(lead=save+"89 41 04 ", expect=("arg1+0x4 write32",))
+    case(unwind=False, expect=())
+    for lead in (
+            "",                                    # home never initialized
+            "85 c0 74 05 "+save,                   # missing on one arm
+            save+"85 c0 74 05 48 89 4c 24 30 ",    # conflicting inputs
+            save+"85 c0 74 05 c6 44 24 37 00 ",    # one byte lost
+            save+"48 8d 4c 24 30 ",                # exposed address
+            save+"45 89 13 ",                      # unknown store
+            save+"ff d0 ",                         # unknown call
+            save+"85 c0 74 10 "):                  # independent entry at advance
+        case(lead=lead, expect=())
+
+    # Two jump-table arms and a default reach the same link load. A
+    # one-byte overwrite on just the second arm must veto that reload.
+    tag = "arg2+0x0 read32 (first pass)"
+    dispatch = load + "8b 00 83 f8 01 77 22 48 8d 0d 00 00 00 00 48 63 04 81 48 01 c8 ff e0 "
+    case(body=dispatch+value+"eb 08 "+load+"8b 40 10 "+advance,
+         expect=(tag, read, "arg2+0x10 read32 (first pass)", link))
+    case(body=dispatch+value+"eb 08 c6 44 24 37 00 90 90 90 "+advance, expect=(tag, read))
+    data, addresses = program([b"\xc3"] + [code for code, _, _ in cases])
+    pdata, length = struct.unpack_from("<II", data, 0x98+136)
+    raw = len(data)-length
+    data.extend(bytes.fromhex("01 04 01 00 04 42 00 00"))  # UWOP_ALLOC_SMALL 40
+    for i, (_, _, unwind) in enumerate(cases, 1):
+        if unwind:
+            struct.pack_into("<I", data, raw+12*i+8, pdata+length)
+    for i in (-2, -1):
+        code, address = cases[i][0], addresses[i]
+        table = pdata+len(data)-raw
+        lea = address+code.index(bytes.fromhex("48 8d 0d"))
+        struct.pack_into("<i", data, 0x200+lea-0x1000+3, table-lea-7)
+        arm = address+code.index(bytes.fromhex(value))
+        data.extend(struct.pack("<ii", arm-table, arm+10-table))
+    for off in (8, 16):
+        struct.pack_into("<I", data, 0x98+240+40+off, len(data)-raw)
+    path.write_bytes(data)
+
+    addr = addresses[1]
+    queries = [f"fields {ip:x}" for ip in addresses[1:]]
+    queries += [f"explain {addr:x}", f"fields {addr:x} 1", "next", f"explain {addr:x}"]
+    out = subprocess.check_output([exe, path, "--session", "--gpu=off"], env=env,
+                                  input=("\n".join(queries)+"\n").encode(), timeout=30)
+    *rows, before, first, second, after = map(json.loads, out.splitlines())
+    assert len(rows) == len(cases)
+    for (code, expected, _), row in zip(cases, rows):
+        assert tuple(x["text"] for x in row["lines"]) == expected, (code.hex(), row)
+    assert [x["rva"] for x in rows[0]["lines"]] == [
+        addr+cases[0][0].index(bytes.fromhex(op)) for op in ("8b 40 0c", "48 8b 40 18")]
+    assert before == after and "first pass" not in str(before)
+    assert first["lines"] + second["lines"] == rows[0]["lines"]
+
+
 def check_slot_writes(exe, root):
     """A saved address and the pointer later written through it have distinct origins."""
     path = root / "slot_writes.dll"
@@ -1250,6 +1341,7 @@ def check(exe, root):
     check_index_arithmetic(exe, root)
     check_bound_helpers(exe, root)
     check_home_inputs(exe, root)
+    check_first_slot_inputs(exe, root)
     check_slot_writes(exe, root)
     check_pointer_choices(exe, root)
     check_joined_bases(exe, root)

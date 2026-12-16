@@ -174,6 +174,36 @@ int search(const Options &o, bool json_errors) {
     }
     return s.matches ? 0 : 1;
 }
+// A plain listing already shows its representation. Retain facts that
+// affect interpretation, such as a conditional target or a cut-off path.
+// Structured clients receive the original scope and per-row qualifiers.
+void write_text_scope(std::string_view scope,bool empty) {
+    bool printed=false;
+    while (!scope.empty()) {
+        const auto end=scope.starts_with("RVA within ZIP member ") ? scope.npos : scope.find("; ");
+        auto part=scope.substr(0,end);
+        scope=end==scope.npos ? std::string_view{} : scope.substr(end+2);
+        if (empty && part=="reachable calls") part="no calls on this page";
+        if (!empty && (part=="pseudo-C" || part=="assembly" || part=="inline assembly" ||
+            part=="reachable calls" || part=="observed field accesses" || part=="conditional field accesses" ||
+            part=="Win64 inputs" || part=="SysV integer inputs" || part=="LSDA lists no landing pads")) continue;
+        if (printed) std::cout << "; ";
+        std::cout << part;
+        printed=true;
+    }
+    if (printed) std::cout << '\n';
+}
+
+void group_field_condition(std::vector<NativeLine> &lines) {
+    if (lines.size()<2) return;
+    for (std::string_view suffix:{" (first pass)"," (if saved args intact)"}) {
+        if (!std::ranges::all_of(lines,[&](const NativeLine &line){return line.text.ends_with(suffix);})) continue;
+        std::cout << suffix.substr(1) << '\n';
+        for (auto &line:lines) line.text.resize(line.text.size()-suffix.size());
+        return;
+    }
+}
+
 int run(Options o, bool json_errors) {
     if (o.list) {
         const auto page = list_zip_members(o.path, o.zip_skip.value_or(0), o.zip_limit.value_or(32));
@@ -210,7 +240,7 @@ int run(Options o, bool json_errors) {
     }
     if (o.mode == Mode::None) { o.mode = Mode::Explain; o.address = "entry"; }
     const bool stream = o.address == "-";
-    const auto answer = visit_native_session(o.path, o.search.zip_member, o.mode, [&](const SessionLookup &lookup) {
+    auto answer = visit_native_session(o.path, o.search.zip_member, o.mode, [&](const SessionLookup &lookup) {
         if (o.all_rows) {
             std::string cursor = o.address, scope;
             bool first = true;
@@ -244,13 +274,15 @@ int run(Options o, bool json_errors) {
         for (const auto &item : answer.functions) {
             std::cout << item.requested_address << '\n';
             write_native_lines(item.lines,false);
-            std::cout << (item.error.empty() ? item.scope : item.error) << '\n';
+            if (item.error.empty()) write_text_scope(item.scope,item.lines.empty());
+            else std::cout << item.error << '\n';
             if (item.resume_rva) std::cout << "resume_from 0x" << std::hex << *item.resume_rva << std::dec << '\n';
             if (item.limited) std::cout << "continue --native-skip=" << std::uint64_t(o.skip)+o.limit << '\n';
         }
         if (!answer.byte_dump.empty()) std::cout << answer.byte_dump << '\n';
+        if (o.mode==Mode::Fields) group_field_condition(answer.lines);
         write_native_lines(answer.lines,false);
-        if (!answer.scope.empty()) std::cout << answer.scope << '\n';
+        write_text_scope(answer.scope,answer.lines.empty());
         if (answer.resume_rva) {
             std::cout << (o.mode==Mode::FunctionAssembly ? "resume_from 0x" : "fragment --from=0x")
                       << std::hex << *answer.resume_rva << std::dec << '\n';

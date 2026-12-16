@@ -73,6 +73,10 @@ struct Graph {
         unsigned tail;
         std::vector<unsigned> targets;
         unsigned fallback=none;
+        // Nonempty only for a tree of direct comparisons. The final
+        // destination is the default, all earlier ones have literal keys.
+        std::vector<std::uint64_t> keys;
+        ZydisRegister selector=ZYDIS_REGISTER_NONE;
     };
     std::vector<Dispatch> tables;
 
@@ -217,6 +221,96 @@ struct Graph {
             s.yes=it->second;
         }
         return stack.empty();
+    }
+
+    // A decision over one unchanged register may have more than two
+    // destinations. This is a display-only dispatch, never a physical
+    // table or evidence of indirect xrefs. Keep every original exit.
+    void group_dispatches(unsigned root,std::optional<Graph> &original) {
+        using Tree=IntegerChoices<48>;
+        if (!tables.empty() || !code.partial.empty()) return;
+        for (unsigned i=root;i<steps.size();++i) {
+            auto &s=steps[i];
+            const auto test=[&](unsigned v) {
+                return steps[v].kind==StepKind::Test && !steps[v].case_entry &&
+                    steps[v].yes!=steps[v].no && row(v).op->comparisons;
+            };
+            if (!test(i) || (!test(s.yes) && !test(s.no))) continue;
+            Tree tree;
+            std::array<unsigned,Tree::first_exit> sites;
+            std::array<unsigned,Tree::first_exit+1> exits;
+            unsigned count=0;
+            auto collect=[&](auto &&self,unsigned v)->unsigned {
+                const auto id=tree.size;
+                if (!test(v) || (id && (v<=i || steps[v].incoming!=1)) || !tree.append(code,row(v))) {
+                    const auto end=exits.begin()+count;
+                    const auto it=std::find(exits.begin(),end,v);
+                    if (it==end) exits[count++]=v;
+                    return Tree::first_exit+static_cast<unsigned>(it-exits.begin());
+                }
+                sites[id]=v;
+                tree.nodes[id].yes=self(self,steps[v].yes);
+                tree.nodes[id].no=self(self,steps[v].no);
+                return id;
+            };
+            if (collect(collect,i) || count<4) continue;
+            Tree::Cuts cuts;
+            Tree::Outcomes outcomes;
+            const auto n=tree.partition(cuts,outcomes);
+            // All gaps must lead to the same default. A differently
+            // guarded range is better left as the original predicate.
+            unsigned fallback=none;
+            for (unsigned k=0;k<n;++k) {
+                const auto last=k+1<n ? cuts[k+1]-1 : tree.mask;
+                if (last==cuts[k]) continue;
+                if (fallback!=none && fallback!=outcomes[k]) { fallback=none; break; }
+                fallback=outcomes[k];
+            }
+            if (fallback==none) continue;
+            Dispatch table{};
+            table.tail=i;
+            table.selector=tree.reg;
+            for (unsigned k=0;k<n;++k) {
+                if (outcomes[k]==fallback) continue;
+                table.keys.push_back(cuts[k]);
+                table.targets.push_back(exits[outcomes[k]]);
+            }
+            table.targets.push_back(exits[fallback]);
+            // Each non-default arm must be one distinct, reachable key.
+            // A missing or shared exit needs the original conditions.
+            if (table.targets.size()!=count ||
+                !std::is_permutation(table.targets.begin(),table.targets.end(),exits.begin())) continue;
+            // Trading comparisons for an address list often makes a
+            // shared or nested decision larger. Require a private run
+            // of actions for every key and one common continuation.
+            auto private_arm=[&](unsigned v) {
+                if (steps[v].kind!=StepKind::Action) return false;
+                for (auto left=steps.size();left;--left) {
+                    if (v==root || v==i || steps[v].case_entry || steps[v].incoming!=1) return false;
+                    const auto &step=steps[v];
+                    if (step.kind==StepKind::Jump) return step.yes==table.targets.back();
+                    if (step.kind!=StepKind::Action) return false;
+                    v=step.yes;
+                    if (v==table.targets.back()) return true;
+                }
+                return false;
+            };
+            if (!std::ranges::all_of(table.targets.begin(),table.targets.end()-1,private_arm)) continue;
+            if (!original) original.emplace(*this);
+            for (unsigned k=0;k<tree.size;++k) {
+                auto &step=steps[sites[k]];
+                --steps[step.yes].incoming;
+                --steps[step.no].incoming;
+                if (k) step.kind=StepKind::Skip;
+            }
+            for (const auto dest:table.targets) {
+                steps[dest].leader=steps[dest].case_entry=true;
+                ++steps[dest].incoming;
+            }
+            s.kind=StepKind::Stop;
+            s.yes=s.no=none;
+            tables.push_back(std::move(table));
+        }
     }
 
     // Group a decision tree only when all internal nodes are private
@@ -1826,7 +1920,18 @@ struct Layout {
         }
     }
 
-    bool keeps_transfers() const {
+    bool keeps_transfers(unsigned *consumed=nullptr) const {
+        if (!g.tables.empty() && !g.tables.front().keys.empty()) {
+            std::size_t verified=0;
+            for (std::size_t i=0;i<lines.size();++i) {
+                const auto &line=lines[i];
+                if (line.item!=Item::Copy || g.steps[line.pos].kind!=StepKind::Stop || !g.row(line.pos).conditional()) continue;
+                const auto it=std::ranges::lower_bound(g.tables,line.pos,{},&Graph::Dispatch::tail);
+                if (it==g.tables.end() || it->tail!=line.pos || !joined_cases(i,*it,consumed)) return false;
+                ++verified;
+            }
+            if (verified!=g.tables.size()) return false;
+        }
         if (g.code.transfers.empty()) return true;
         // A cheaper layout must not delete, combine or duplicate an
         // annotated indirect instruction. Check only the winning layout.
@@ -1877,6 +1982,33 @@ struct Layout {
         inlined=other.inlined;
         cost=c;
     }
+    // An arrow arm runs once and rejoins immediately after the switch.
+    // Only consume a whole sequence of private bodies ending at the
+    // same continuation. Preserve any independent entry to the join.
+    std::size_t joined_cases(std::size_t head,const Graph::Dispatch &table,unsigned *consumed=nullptr) const {
+        const auto depth=lines[head].level;
+        const auto join=table.targets.back();
+        auto next=head+1;
+        for (auto v:table.targets) {
+            if (next>=lines.size() || lines[next].item!=Item::Label || lines[next].target!=v ||
+                lines[next].level!=depth) return 0;
+            const auto &arm=g.blocks[v];
+            if (v==join) return next+(arm.pred.size()==table.targets.size() && !arm.header);
+            if (arm.header || arm.pred.size()!=1 || arm.yes!=join || arm.no!=none ||
+                arm.first==arm.end || arm.table!=none) return 0;
+            ++next;
+            for (auto pos=arm.first;pos<arm.end;++pos,++next)
+                if (next>=lines.size() || lines[next].item!=Item::Copy || lines[next].pos!=pos ||
+                    lines[next].level!=depth) return 0;
+            if (next<lines.size() && lines[next].item==Item::Goto && lines[next].target==join &&
+                lines[next].form==Form::None) {
+                if (consumed && !g.shortcut(join)) ++*consumed;
+                ++next;
+            }
+        }
+        return 0;
+    }
+
     void commit(std::size_t keep) const {
         auto &body=g.body;
         // The structured layout has already beaten a branch-heavy view.
@@ -1914,6 +2046,32 @@ struct Layout {
             }
             const auto level=static_cast<std::uint8_t>(l.level);
             if (l.item==Item::Omit) continue;
+            if (l.item==Item::Copy && g.steps[l.pos].kind==StepKind::Stop && g.row(l.pos).conditional()) {
+                const auto it=std::ranges::lower_bound(g.tables,l.pos,{},&Graph::Dispatch::tail);
+                if (it!=g.tables.end() && it->tail==l.pos && !it->keys.empty()) {
+                    const auto &table=*it;
+                    const auto ip=g.row(l.pos).rva;
+                    auto text=[&](unsigned at,unsigned indent,std::string value) {
+                        body.compact_rows.push_back(add({.rva=at,.kind=Kind::Text,.indented=static_cast<std::uint8_t>(indent),
+                                                         .op=nullptr,.text=std::move(value)}));
+                    };
+                    auto header="switch ("+std::string(ZydisRegisterGetString(table.selector))+") {";
+                    const auto end=joined_cases(i,table);
+                    text(ip,level,header);
+                    for (std::size_t k=0;k<table.keys.size();++k) {
+                        const auto &arm=g.blocks[table.targets[k]];
+                        text(arm.ip,level+1,std::to_string(table.keys[k])+" =>");
+                        for (auto j=arm.first;j<arm.end;++j) {
+                            auto action=g.row(j);
+                            action.indented=level+2;
+                            body.compact_rows.push_back(add(std::move(action)));
+                        }
+                    }
+                    text(g.blocks[table.targets.back()].ip,level,"}");
+                    i=end-1;
+                    continue;
+                }
+            }
             if (l.item==Item::Copy && level==g.row(l.pos).indented) {
                 body.compact_rows.push_back(g.id(l.pos));
                 continue;
@@ -2193,6 +2351,8 @@ void schedule(const Image &image,const FunctionCode &code,FunctionBody &body,boo
     graph.expressions=&expressions;
     const auto root=graph.link();
     if (root==none) return fallback();
+    std::optional<Graph> ungrouped;
+    graph.group_dispatches(root,ungrouped);
 
     // Skip a second layout when the first viable plan eliminates at least
     // four jumps, halves the remainder and adds at most one level per
@@ -2213,15 +2373,40 @@ void schedule(const Image &image,const FunctionCode &code,FunctionBody &body,boo
         if (!old.jumps && (c.lines+2>old.lines || c.depth>old.depth)) return false;
         return (!c.jumps || c.jumps<old.jumps) && c.score()<old.score();
     };
-    std::optional<Graph> alternate;
-    Layouts main,extra;
-    std::optional<Layout> best;
-    main.try_graph(graph,root,old,exits,best,accept,&alternate);
-    if (alternate && (!best || best->cost.jumps)) extra.try_graph(*alternate,root,old,exits,best,accept);
-    if (!best || !best->keeps_transfers()) return fallback();
-    best->refine(old,exits);
-    best->commit(keep);
-    if (result) *result=best->cost;
+    auto arrange=[&](Graph &input,const Cost *previous=nullptr)->std::optional<Cost> {
+        std::optional<Graph> alternate;
+        Layouts main,extra;
+        std::optional<Layout> best;
+        main.try_graph(input,root,old,exits,best,accept,&alternate);
+        if (alternate && (!best || best->cost.jumps)) extra.try_graph(*alternate,root,old,exits,best,accept);
+        if (!best || (!previous && !best->keeps_transfers())) return {};
+        best->refine(old,exits);
+        if (previous) {
+            // Arrow arms absorb their final jumps. Compare only transfers
+            // which the reader will actually see in the chosen layout.
+            unsigned consumed=0;
+            if (!best->keeps_transfers(&consumed) || consumed>best->cost.jumps) return {};
+            best->cost.jumps-=consumed;
+            const auto &cost=best->cost;
+            if (cost.jumps>previous->jumps ||
+                (cost.jumps==previous->jumps && previous->depth<=cost.depth+2)) return {};
+        }
+        best->commit(keep);
+        return best->cost;
+    };
+    if (!ungrouped) {
+        const auto final=arrange(graph);
+        if (!final) return fallback();
+        if (result) *result=*final;
+        return;
+    }
+    // Preserve the ordinary layout even if the grouped graph fails to
+    // keep all arms together. Both use the same immutable input rows.
+    auto ordinary=arrange(*ungrouped);
+    if (!ordinary) fallback();
+    const auto baseline=ordinary.value_or(old);
+    const auto final=(baseline.jumps || baseline.depth>=3) ? arrange(graph,&baseline) : std::nullopt;
+    if (result) *result=final.value_or(baseline);
 }
 
 void select_layout(const Image &image,const FunctionCode &code,FunctionBody &body,bool go) {

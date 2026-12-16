@@ -126,6 +126,8 @@ struct Image {
     }
     std::size_t inferred_length(std::uint32_t start, std::size_t limit) const;
     std::optional<std::uint32_t> preceding_export(std::uint32_t target) const;
+    // A search window for frame-less PE exports. This is never a function boundary.
+    std::optional<std::pair<std::uint32_t,std::uint32_t>> export_window(std::uint32_t ip) const;
     const std::vector<std::uint32_t> &executable_exports() const;
     mutable std::once_flag export_entries_once;
     mutable std::vector<std::uint32_t> export_entries;

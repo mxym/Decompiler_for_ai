@@ -496,6 +496,15 @@ std::optional<std::uint32_t> Image::preceding_export(std::uint32_t target) const
     return start;
 }
 
+std::optional<std::pair<std::uint32_t,std::uint32_t>> Image::export_window(std::uint32_t ip) const {
+    if (symbols || !xref_dirs.exports.present) return {};
+    const auto start=preceding_export(ip);
+    if (!start || runtime_piece(*start) || go_code(*start)) return {};
+    const auto size=inferred_length(*start,std::min<std::size_t>(at(*start,true).size(),65536));
+    if (ip-*start>=size || !readonly_section(*start,size,true) || !contiguous_code(*start,size)) return {};
+    return std::pair{*start,*start+static_cast<std::uint32_t>(size)};
+}
+
 std::optional<std::uint32_t> Image::export_rva(std::string_view name) const {
     if (symbols) return symbols->load(*this).resolve(name);
     const auto dir = xref_dirs.exports;

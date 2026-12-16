@@ -92,20 +92,21 @@ def check_large_index(path, query):
     def extent():
         answer = query("--function-asm=1030")
         assert "metadata budget" in answer["scope"], answer
-        return "inferred extent" in answer["scope"], [row["rva"] for row in answer["lines"]]
+        assert "inferred extent" not in answer["scope"], answer
+        return [row["rva"] for row in answer["lines"]]
 
     def put(at, value):
         with path.open("r+b") as out:
             out.seek(at)
             out.write(struct.pack("<I", value))
 
-    assert extent() == (False, [0x1030])
+    assert extent() == [0x1030]
     assert query("--function-asm=1032")["lines"][0]["rva"] == 0x1030
     put(0x700+3*64+4, 2)  # the static symbol says six bytes
-    assert extent() == (True, [0x1030, 0x1035])
+    assert extent() == [0x1030, 0x1035]
     put(0x700+3*64+4, 0)
     put(0x1000+size-8, 0)  # remote out-of-order key
-    assert extent() == (True, [0x1030, 0x1035])
+    assert extent() == [0x1030, 0x1035]
 
 
 def cleanup_frame():
