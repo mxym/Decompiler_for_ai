@@ -34,6 +34,39 @@ typedef struct {
 ZyanStatus ZydisDecoderDecodeVisible(const ZydisDecoder* decoder, ZydisVisibleCache* cache,
     const void* buffer, ZyanUSize length, ZydisDecodedInstruction* instruction,
     ZydisDecodedOperand operands[ZYDIS_MAX_OPERAND_COUNT_VISIBLE]);
+#if defined(_MSC_VER)
+static
+#endif
+ZYAN_INLINE ZyanBool ZydisDfaVisibleData(const ZydisDecodedInstruction* ins) {
+    if (ins->operand_count==ins->operand_count_visible) return ZYAN_TRUE;
+    if (ins->encoding!=ZYDIS_INSTRUCTION_ENCODING_LEGACY) return ZYAN_FALSE;
+    switch (ins->meta.category) {
+    case ZYDIS_CATEGORY_COND_BR:
+        return (ins->opcode_map==ZYDIS_OPCODE_MAP_DEFAULT && (ins->opcode&0xf0)==0x70) ||
+               (ins->opcode_map==ZYDIS_OPCODE_MAP_0F && (ins->opcode&0xf0)==0x80);
+    case ZYDIS_CATEGORY_UNCOND_BR:
+        return ins->mnemonic==ZYDIS_MNEMONIC_JMP && ins->meta.branch_type!=ZYDIS_BRANCH_TYPE_FAR;
+    case ZYDIS_CATEGORY_CMOV: case ZYDIS_CATEGORY_SETCC:
+        return ins->opcode_map==ZYDIS_OPCODE_MAP_0F;
+    default: break;
+    }
+    switch (ins->mnemonic) {
+    case ZYDIS_MNEMONIC_ADC: case ZYDIS_MNEMONIC_ADD: case ZYDIS_MNEMONIC_AND:
+    case ZYDIS_MNEMONIC_BT: case ZYDIS_MNEMONIC_BTC: case ZYDIS_MNEMONIC_BTR: case ZYDIS_MNEMONIC_BTS:
+    case ZYDIS_MNEMONIC_CMP: case ZYDIS_MNEMONIC_DEC: case ZYDIS_MNEMONIC_INC:
+    case ZYDIS_MNEMONIC_NEG: case ZYDIS_MNEMONIC_OR: case ZYDIS_MNEMONIC_SBB:
+    case ZYDIS_MNEMONIC_SUB: case ZYDIS_MNEMONIC_TEST: case ZYDIS_MNEMONIC_XOR:
+    case ZYDIS_MNEMONIC_COMISS: case ZYDIS_MNEMONIC_COMISD:
+    case ZYDIS_MNEMONIC_UCOMISS: case ZYDIS_MNEMONIC_UCOMISD:
+        return ZYAN_TRUE;
+    case ZYDIS_MNEMONIC_IMUL: return ins->operand_count_visible>=2;
+    default: return ZYAN_FALSE;
+    }
+}
+
+ZyanStatus ZydisDecoderDecodeSelected(const ZydisDecoder* decoder, ZydisVisibleCache* cache,
+    const void* buffer, ZyanUSize length, ZydisDecodedInstruction* instruction,
+    ZydisDecodedOperand operands[ZYDIS_MAX_OPERAND_COUNT]);
 #ifdef __cplusplus
 }
 #endif

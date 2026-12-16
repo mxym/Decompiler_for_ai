@@ -1090,7 +1090,7 @@ struct Probe {
             --budget.instructions;
             Ins ins;
             Operand ops[ZYDIS_MAX_OPERAND_COUNT];
-            if (!intel_decoder().read_data(bytes.subspan(s.off),ins,ops)) return false;
+            if (!intel_decoder().read_data_selected(bytes.subspan(s.off),ins,ops)) return false;
             if (!mark(s.off,ins.length,s.stack[4])) {
                 inconsistent_decode=true;
                 return false;

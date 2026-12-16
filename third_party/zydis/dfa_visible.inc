@@ -27,11 +27,17 @@ static void ZydisCopyVisibleOperands(ZydisDecodedOperand* dst,
     }
 }
 
-static void ZydisRestoreVisible(ZydisDecodedInstruction* ins, ZydisDecodedOperand* dst,
-    const ZydisDecodedInstruction* saved, const ZydisDecodedOperand* src)
+// Only exact legacy templates with invariant operands may store hidden inputs.
+// The upper bit leaves the existing cache layout and bucket capacity intact.
+enum { ZYDIS_DFA_HAS_HIDDEN = 0x80 };
+
+static void ZydisRestoreOperands(ZydisDecodedInstruction* ins, ZydisDecodedOperand* dst,
+    const ZydisDecodedInstruction* saved, const ZydisDecodedOperand* src, ZyanBool all)
 {
     *ins = *saved;
-    ZydisCopyVisibleOperands(dst, src, saved->operand_count_visible);
+    const ZyanU8 count = all ? saved->operand_count : saved->operand_count_visible;
+    ZydisCopyVisibleOperands(dst, src, count);
+    if (all) ZYAN_MEMSET(&dst[count], 0, (ZYDIS_MAX_OPERAND_COUNT - count) * sizeof(*dst));
 }
 
 static ZyanU32 ZydisVisibleKey(const ZyanU8* p, ZyanUSize n)
@@ -150,9 +156,16 @@ static ZyanBool ZydisMatchInstruction(const ZyanU8* p, ZyanUSize n, const ZydisE
            !ZYAN_MEMCMP(p + suffix, t->bytes + suffix, t->instruction.length - suffix);
 }
 
-ZyanStatus ZydisDecoderDecodeVisible(const ZydisDecoder* decoder, ZydisVisibleCache* cache,
+#if defined(_MSC_VER)
+#   define ZYDIS_SELECT_INLINE __forceinline
+#elif defined(__GNUC__)
+#   define ZYDIS_SELECT_INLINE __attribute__((always_inline)) inline
+#else
+#   define ZYDIS_SELECT_INLINE inline
+#endif
+static ZYDIS_SELECT_INLINE ZyanStatus ZydisDecoderDecodeSelectedInternal(const ZydisDecoder* decoder, ZydisVisibleCache* cache,
     const void* buffer, ZyanUSize length, ZydisDecodedInstruction* ins,
-    ZydisDecodedOperand operands[ZYDIS_MAX_OPERAND_COUNT_VISIBLE])
+    ZydisDecodedOperand* operands, ZyanBool effects)
 {
     if (!decoder || !ins || !buffer || !operands) return ZYAN_STATUS_INVALID_ARGUMENT;
     const ZyanU8* p = (const ZyanU8*)buffer;
@@ -161,10 +174,13 @@ ZyanStatus ZydisDecoderDecodeVisible(const ZydisDecoder* decoder, ZydisVisibleCa
     const ZyanU32 key = reusable ? ZydisVisibleKey(p, length) : 0;
     const ZyanU32 slot = (key * 2654435761u) >> 22;
     ZydisVisibleTemplate* t = key ? &cache->slots[slot] : ZYAN_NULL;
-    if (key && cache->tags[slot] == key && t->mode == decoder->decoder_mode &&
-        length >= t->instruction.length)
+    const ZyanBool same = key && cache->tags[slot] == key && t->mode == decoder->decoder_mode &&
+        length >= t->instruction.length;
+    const ZyanBool need_hidden = same && effects && !ZydisDfaVisibleData(&t->instruction);
+    if (same && (!need_hidden || (t->disp_operand & ZYDIS_DFA_HAS_HIDDEN)))
     {
-        ZydisRestoreVisible(ins, operands, &t->instruction, t->operands);
+        ZydisRestoreOperands(ins, operands, &t->instruction, t->operands, need_hidden);
+        if (effects && !need_hidden) ins->operand_count = ins->operand_count_visible;
         if (ins->raw.disp.size)
         {
             ins->raw.disp.value = (ZyanI64)ZydisVisibleValue(p + ins->raw.disp.offset, ins->raw.disp.size, ZYAN_TRUE);
@@ -225,9 +241,10 @@ ZyanStatus ZydisDecoderDecodeVisible(const ZydisDecoder* decoder, ZydisVisibleCa
                 extended = &cache->extended[set][way];
             }
         }
-        if (hit)
+        if (hit && !(effects && !ZydisDfaVisibleData(&extended->instruction)))
         {
-            ZydisRestoreVisible(ins, operands, &extended->instruction, extended->operands);
+            ZydisRestoreOperands(ins, operands, &extended->instruction, extended->operands, ZYAN_FALSE);
+            if (effects) ins->operand_count = ins->operand_count_visible;
             if (extended->disp_operand < ZYDIS_MAX_OPERAND_COUNT_VISIBLE)
             {
                 const ZyanI64 disp = (ZyanI64)ZydisVisibleValue(p + ins->raw.disp.offset, ins->raw.disp.size, ZYAN_TRUE);
@@ -239,8 +256,11 @@ ZyanStatus ZydisDecoderDecodeVisible(const ZydisDecoder* decoder, ZydisVisibleCa
     }
     ZydisDecoderContext context;
     ZYAN_CHECK(ZydisDecoderDecodeInstruction(decoder, &context, buffer, length, ins));
-    if (ins->operand_count_visible)
-        ZYAN_CHECK(ZydisDecoderDecodeOperands(decoder, &context, ins, operands, ins->operand_count_visible));
+    const ZyanBool full = effects && !ZydisDfaVisibleData(ins);
+    if (full && (decoder->decoder_mode & (1 << ZYDIS_DECODER_MODE_MINIMAL))) return ZYAN_STATUS_MISSING_DEPENDENCY;
+    const ZyanU8 count = full ? ins->operand_count : ins->operand_count_visible;
+    if (count) ZYAN_CHECK(ZydisDecoderDecodeOperands(decoder, &context, ins, operands, count));
+    if (full) ZYAN_MEMSET(&operands[count], 0, (ZYDIS_MAX_OPERAND_COUNT - count) * sizeof(*operands));
     if (key && ins->operand_count_visible <= 3 && !ins->raw.imm[1].size)
     {
         ZyanU8 mem = 3, imm = 3;
@@ -253,9 +273,10 @@ ZyanStatus ZydisDecoderDecodeVisible(const ZydisDecoder* decoder, ZydisVisibleCa
         {
             t->mode = decoder->decoder_mode;
             t->instruction = *ins;
-            t->disp_operand = mem;
+            const ZyanBool save_hidden = full && count <= 3 && !ins->raw.imm[0].size && !ins->raw.disp.size;
+            t->disp_operand = mem | (save_hidden ? ZYDIS_DFA_HAS_HIDDEN : 0);
             t->imm_operand = imm;
-            ZydisCopyVisibleOperands(t->operands, operands, ins->operand_count_visible);
+            ZydisCopyVisibleOperands(t->operands, operands, save_hidden ? count : ins->operand_count_visible);
             cache->tags[slot] = key;
         }
     } else if (extended)
@@ -301,5 +322,21 @@ ZyanStatus ZydisDecoderDecodeVisible(const ZydisDecoder* decoder, ZydisVisibleCa
         if (short_map) cache->short_valid[set] = 1;
         else cache->extended_state[set] = (cache->extended_state[set] & 3) | (1u << way) | (way << 2);
     }
+    if (effects && !full) ins->operand_count = ins->operand_count_visible;
     return ZYAN_STATUS_SUCCESS;
+}
+
+#undef ZYDIS_SELECT_INLINE
+ZyanStatus ZydisDecoderDecodeVisible(const ZydisDecoder* decoder, ZydisVisibleCache* cache,
+    const void* buffer, ZyanUSize length, ZydisDecodedInstruction* ins,
+    ZydisDecodedOperand operands[ZYDIS_MAX_OPERAND_COUNT_VISIBLE])
+{
+    return ZydisDecoderDecodeSelectedInternal(decoder, cache, buffer, length, ins, operands, ZYAN_FALSE);
+}
+
+ZyanStatus ZydisDecoderDecodeSelected(const ZydisDecoder* decoder, ZydisVisibleCache* cache,
+    const void* buffer, ZyanUSize length, ZydisDecodedInstruction* ins,
+    ZydisDecodedOperand operands[ZYDIS_MAX_OPERAND_COUNT])
+{
+    return ZydisDecoderDecodeSelectedInternal(decoder, cache, buffer, length, ins, operands, ZYAN_TRUE);
 }

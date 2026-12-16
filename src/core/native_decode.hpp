@@ -40,32 +40,7 @@ inline ZydisRegister enclosing64(ZydisRegister r) {
 // forms. Hidden flags and IP are handled separately by the flow analysis.
 // Keep LOOP, JCXZ, string ops, implicit multiply/divide and CL shifts on
 // the full path. In particular, IMUL r/m has two implicit GPRs.
-inline bool visible_data(const ZydisDecodedInstruction &ins) {
-    if (ins.operand_count==ins.operand_count_visible) return true;
-    if (ins.encoding!=ZYDIS_INSTRUCTION_ENCODING_LEGACY) return false;
-    switch (ins.meta.category) {
-    case ZYDIS_CATEGORY_COND_BR:
-        return (ins.opcode_map==ZYDIS_OPCODE_MAP_DEFAULT && (ins.opcode&0xf0)==0x70) ||
-               (ins.opcode_map==ZYDIS_OPCODE_MAP_0F && (ins.opcode&0xf0)==0x80);
-    case ZYDIS_CATEGORY_UNCOND_BR:
-        return ins.mnemonic==ZYDIS_MNEMONIC_JMP && ins.meta.branch_type!=ZYDIS_BRANCH_TYPE_FAR;
-    case ZYDIS_CATEGORY_CMOV: case ZYDIS_CATEGORY_SETCC:
-        return ins.opcode_map==ZYDIS_OPCODE_MAP_0F;
-    default: break;
-    }
-    switch (ins.mnemonic) {
-    case ZYDIS_MNEMONIC_ADC: case ZYDIS_MNEMONIC_ADD: case ZYDIS_MNEMONIC_AND:
-    case ZYDIS_MNEMONIC_BT: case ZYDIS_MNEMONIC_BTC: case ZYDIS_MNEMONIC_BTR: case ZYDIS_MNEMONIC_BTS:
-    case ZYDIS_MNEMONIC_CMP: case ZYDIS_MNEMONIC_DEC: case ZYDIS_MNEMONIC_INC:
-    case ZYDIS_MNEMONIC_NEG: case ZYDIS_MNEMONIC_OR: case ZYDIS_MNEMONIC_SBB:
-    case ZYDIS_MNEMONIC_SUB: case ZYDIS_MNEMONIC_TEST: case ZYDIS_MNEMONIC_XOR:
-    case ZYDIS_MNEMONIC_COMISS: case ZYDIS_MNEMONIC_COMISD:
-    case ZYDIS_MNEMONIC_UCOMISS: case ZYDIS_MNEMONIC_UCOMISD:
-        return true;
-    case ZYDIS_MNEMONIC_IMUL: return ins.operand_count_visible>=2;
-    default: return false;
-    }
-}
+inline bool visible_data(const ZydisDecodedInstruction &ins) { return ZydisDfaVisibleData(&ins); }
 // Some memory-shaped operands encode padding or a cache-line hint. They
 // cannot establish a data load, a store, or the size of a record member.
 inline bool address_hint(const ZydisDecodedInstruction &ins) {
@@ -196,9 +171,7 @@ struct IntelDecoder {
         ZydisDecoderInit(&decoder, ZYDIS_MACHINE_MODE_LONG_64, ZYDIS_STACK_WIDTH_64);
         ZydisFormatterInit(&formatter, ZYDIS_FORMATTER_STYLE_INTEL);
     }
-    bool read(std::span<const std::uint8_t> bytes, ZydisDecodedInstruction &ins, ZydisDecodedOperand *visible) const {
-        if (!visible)
-            return ZYAN_SUCCESS(ZydisDecoderDecodeInstruction(&decoder, nullptr, bytes.data(), bytes.size(), &ins));
+    static ZydisVisibleCache *operand_cache() {
         struct Cache : ZydisVisibleCache {
             Cache() {
                 std::fill_n(tags, ZYDIS_VISIBLE_SLOTS, 0u);
@@ -207,7 +180,12 @@ struct IntelDecoder {
             }
         };
         static thread_local const std::unique_ptr<Cache> cache(new (std::nothrow) Cache);
-        return ZYAN_SUCCESS(ZydisDecoderDecodeVisible(&decoder, cache.get(), bytes.data(), bytes.size(), &ins, visible));
+        return cache.get();
+    }
+    bool read(std::span<const std::uint8_t> bytes, ZydisDecodedInstruction &ins, ZydisDecodedOperand *visible) const {
+        if (!visible)
+            return ZYAN_SUCCESS(ZydisDecoderDecodeInstruction(&decoder, nullptr, bytes.data(), bytes.size(), &ins));
+        return ZYAN_SUCCESS(ZydisDecoderDecodeVisible(&decoder, operand_cache(), bytes.data(), bytes.size(), &ins, visible));
     }
     // These consumers use cpu_flags directly, never the flags/IP operands.
     // Keep the full decoder for every implicit register or memory effect.
@@ -217,6 +195,12 @@ struct IntelDecoder {
         if (!visible_data(ins))
             return ZYAN_SUCCESS(ZydisDecoderDecodeFull(&decoder,bytes.data(),bytes.size(),&ins,ops));
         ins.operand_count=ins.operand_count_visible;
+        return true;
+    }
+    bool read_data_selected(std::span<const std::uint8_t> bytes,ZydisDecodedInstruction &ins,
+                   ZydisDecodedOperand (&ops)[ZYDIS_MAX_OPERAND_COUNT]) const {
+        if (!ZYAN_SUCCESS(ZydisDecoderDecodeSelected(&decoder,operand_cache(),bytes.data(),bytes.size(),&ins,ops)))
+            return false;
         return true;
     }
 };

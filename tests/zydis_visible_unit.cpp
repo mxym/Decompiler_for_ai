@@ -5,8 +5,10 @@
 #include <string>
 #include <cstdio>
 #include <cstring>
+#include <functional>
 #include <memory>
 #include <span>
+#include <thread>
 #include <vector>
 
 namespace {
@@ -19,8 +21,12 @@ bool same_decode(const ZydisDecoder &decoder, ZydisVisibleCache &cache, std::spa
         status = ZydisDecoderDecodeOperands(&decoder, &context, &reference, expected, reference.operand_count_visible);
     if (status != ZydisDecoderDecodeVisible(&decoder, &cache, data.data(), data.size(), &actual, got))
         return false;
+    ZydisDecodedInstruction selected{};
+    ZydisDecodedOperand effect[ZYDIS_MAX_OPERAND_COUNT]{};
+    const auto selected_status=ZydisDecoderDecodeSelected(&decoder,&cache,data.data(),data.size(),&selected,effect);
     if (!ZYAN_SUCCESS(status))
-        return true;
+        return selected_status==status;
+    if (!ZYAN_SUCCESS(selected_status)) return false;
     if (std::memcmp(&actual, &reference, sizeof(actual)) ||
         std::memcmp(got, expected, reference.operand_count_visible * sizeof(got[0])))
         return false;
@@ -45,7 +51,38 @@ bool same_decode(const ZydisDecoder &decoder, ZydisVisibleCache &cache, std::spa
         if (result != ZydisCalcAbsoluteAddress(&actual, &got[i], ip, &b) || (ZYAN_SUCCESS(result) && a != b))
             return false;
     }
-    return true;
+    if (dfa::native::visible_data(reference)) {
+        reference.operand_count=reference.operand_count_visible;
+        return !std::memcmp(&selected,&reference,sizeof(selected)) &&
+               !std::memcmp(effect,expected,reference.operand_count*sizeof(*effect));
+    }
+    ZydisDecodedOperand all[ZYDIS_MAX_OPERAND_COUNT];
+    return ZYAN_SUCCESS(ZydisDecoderDecodeFull(&decoder,data.data(),data.size(),&reference,all)) &&
+           !std::memcmp(&selected,&reference,sizeof(selected)) && !std::memcmp(effect,all,sizeof(effect));
+}
+
+bool check_live_operands() {
+    // An analysis can save an operand from one decode and enter another
+    // before using the saved operand. Repeat on independent threads.
+    const auto worker=[](bool &passed) {
+        const auto &decode=dfa::native::intel_decoder();
+        const std::array<std::uint8_t,2> push{0x41,0x57}, pop{0x41,0x5f};
+        ZydisDecodedInstruction caller,callee;
+        ZydisDecodedOperand before[ZYDIS_MAX_OPERAND_COUNT],inside[ZYDIS_MAX_OPERAND_COUNT];
+        for (unsigned i=0;i<128;++i) {
+            if (!decode.read_data_selected(push,caller,before)) return;
+            const auto instruction=caller;
+            const auto operand=before[0];
+            if (!decode.read_data_selected(pop,callee,inside) || !decode.read(push,callee,inside)) return;
+            if (std::memcmp(&instruction,&caller,sizeof(caller)) || std::memcmp(&operand,before,sizeof(operand))) return;
+        }
+        passed=true;
+    };
+    bool first=false,second=false;
+    {
+        std::jthread a(worker,std::ref(first)),b(worker,std::ref(second));
+    }
+    return first && second;
 }
 
 bool check_hex_format() {
@@ -87,10 +124,12 @@ bool check_hex_format() {
 }
 
 int main() {
-    if (!check_hex_format()) return 1;
+    if (!check_hex_format() || !check_live_operands()) return 1;
     // Reuse one cache across prefixes, decoder modes, truncations and colliding keys.
     auto cache = std::make_unique<ZydisVisibleCache>();
     const std::vector<std::vector<std::uint8_t>> forms{
+        {0x50}, {0x41,0x57}, {0x41,0x5f}, {0x66,0x50}, {0x66,0x59}, {0xc3}, {0xc2,8,0},
+        {0x64,0x48,0x8b,0x04,0x4d,1,2,3,4}, {0x48,0x8b,0x04,0x4d,4,3,2,1},
         {0x48,0xf7,0xe9}, {0x48,0x0f,0xaf,0xd1}, {0x48,0x6b,0xca,0x02},
         {0x48,0xd3,0xe2}, {0x48,0x99}, {0x9f}, {0xe2,0xfe}, {0xe3,0xfe}, {0xf3,0xa4},
         {0x0f,0x45,0xd6}, {0x0f,0x94,0xc0}, {0x66,0x0f,0x2e,0xda}, {0x0f,0xab,0x04,0x24},
