@@ -1182,7 +1182,6 @@ struct Probe {
             incomplete=uncertain_flow=rejected_flow=true;
             frontier|=initial_args;
         }
-        if (return_storage && (!layout || layout->unknown_return)) return summary();
         CallInputs result;
         unsigned observed=0;
         for (unsigned i=0;i<slots.size();++i) {
@@ -1193,6 +1192,10 @@ struct Probe {
                 observed|=1u<<i;
             } else if (frontier&(1u<<reg)) result.unresolved|=1u<<i;
         }
+        // Keep these reads for the current call's physical display.
+        // Recursive transfers keep only the storage and return-alias facts.
+        if (return_storage && (!layout || layout->unknown_return))
+            return depth ? summary() : summary(result);
         const bool high_only=(high_reads&~low_reads)!=0;
         const bool contiguous=observed==(1u<<result.count)-1;
         const bool closed_body=!incomplete && exit_seen && contiguous && (!high_only || layout);

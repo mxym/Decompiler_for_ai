@@ -505,6 +505,49 @@ def check_return_storage(exe, path):
     run_case(call_through, pointer_reader, 4, False)
 
 
+def check_return_storage_display(exe, path):
+    setup = bytes.fromhex(
+        "48 83 ec 58 c7 44 24 38 07000000 48 8d 4c 24 28 ba 07000000 48 85 c9 74 01 90"
+    )
+    caller = setup + b"\xe8" + bytes(4) + bytes.fromhex("48 83 c4 58 c3")
+    relay = bytes.fromhex("48 83 ec 28 e8 00000000 e8 00000000 48 83 c4 28 c3")
+    writer = bytes.fromhex("89 11 48 89 c8 c3")
+    separate_result = bytes.fromhex("48 b8 78563412ffffffff c3")
+    data, (forwarding, immediate, relay_at, writer_at, result_at) = program(
+        [caller, caller, relay, writer, separate_result]
+    )
+    for address, target in ((forwarding + len(setup), relay_at), (immediate + len(setup), writer_at),
+                            (relay_at + 4, writer_at), (relay_at + 9, result_at)):
+        offset = 0x200 + address - 0x1000
+        data[offset:offset + 5] = direct(0xe8, address, target)
+
+    names = bytearray(4)
+    struct.pack_into("<II", data, 0x8c, len(data), 2)
+    for symbol, address in (("_Z7relayToPii", relay_at), ("_Z10writeValuePii", writer_at)):
+        data.extend(struct.pack("<IIIhHBB", 0, len(names), address - 0x1000, 1, 0x20, 2, 0))
+        names.extend(symbol.encode() + b"\0")
+    struct.pack_into("<I", names, 0, len(names))
+    path.write_bytes(data + names)
+
+    forward_query = f"explain rva:{forwarding:x} 32"
+    direct_query = f"explain rva:{immediate:x} 32"
+    forward, visible, repeat = run(exe, path, [forward_query, direct_query, forward_query])
+    cold_visible, cold_forward = run(exe, path, [direct_query, forward_query])
+    assert forward == repeat == cold_forward and visible == cold_visible
+    assert "-> relayTo [in rcx,edx=7]" in text(forward), forward
+    call_line = next(line for line in text(visible).splitlines() if "call " in line)
+    assert call_line == f"call +0x{writer_at:x} -> writeValue [in edx=7]", visible
+
+    assembly, calls = run(exe, path, [f"function-asm rva:{immediate:x} 32", f"calls rva:{immediate:x} 32"])
+    call_at = immediate + len(setup)
+    row_index = next(i for i, row in enumerate(assembly["lines"]) if row["rva"] == call_at)
+    cold_asm, = run(exe, path, [f"function-asm rva:{immediate:x} 1 {row_index}"])
+    assert cold_asm["lines"] == [assembly["lines"][row_index]] and calls["lines"][0]["rva"] == call_at
+    pages = run(exe, path, [f"explain rva:{immediate:x} 1 {i}" for i in range(len(text(visible).splitlines()))])
+    cold_call = next(row for page in pages for row in page.get("lines", []) if "call " in row["text"])
+    assert cold_call == {"rva": call_at, "text": call_line}, cold_call
+
+
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as tmp:
         exe = Path(sys.argv[1]).resolve()
@@ -516,4 +559,5 @@ if __name__ == "__main__":
         check_lifetime_aliases(exe, root / "lifetime.dll")
         check_crt_transfer(exe, root / "receipt.dll")
         check_return_storage(exe, root / "result.dll")
+        check_return_storage_display(exe, root / "result-display.dll")
     print("[PASS] native call input boundaries, registers, and linkage evidence")
