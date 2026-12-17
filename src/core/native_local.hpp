@@ -100,6 +100,8 @@ struct OriginScan {
     bool expand_operands = true;
     bool join_call_inputs = true;
     bool expand_returns = false;
+    // Opt-in on the top-level explicit Origin request only; not inherited.
+    bool report_partial_returns = false;
     bool allow_owned_stack_witness = false;
     ReturnPaths *return_path = nullptr;
     bool callee_entry=false, expand_comparison=true, partial_comparison=false;

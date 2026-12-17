@@ -661,6 +661,53 @@ def check_paid_rhs_base(exe, tmp):
     assert [r["lines"] for r in batch((1,0,2,3), "--session-compact")] == [normal[i]["lines"] for i in (1,0,2,3)]
 
 
+def check_one_paid_return_arm(exe, tmp):
+    caller, helper, child = 0x1000, 0x1040, 0x1060
+    front = bytes.fromhex("48 83 ec 08") + jump(b"\xe8", caller+4, helper)
+    # A branch can enter at the query without executing the adjacent CALL.
+    bypass = bytes.fromhex("48 83 ec 08 85 ff 74 05") + jump(b"\xe8", caller+8, helper)
+    probe = bytes.fromhex("85 c0 48 83 c4 08 c3")
+    guard = bytes.fromhex("85 ff 74 06")
+    first = bytes.fromhex("b8 01 00 00 00 c3")
+    second = bytes.fromhex("b8 03 00 00 00 c3")
+    tail = jump(b"\xe9", helper+10, child)
+    # Six bytes, like the accepted first arm.
+    first_reject = jump(b"\xe8", helper+4, child) + b"\xc3"
+    cases = [
+        (front, guard+first+tail, "partial"),
+        (front, guard+first_reject+second, "reject"),
+        (front, guard+first+second, "complete"),
+        (bypass, guard+first+tail, "alternate entry"),
+    ]
+    for prefix, callee, case in cases:
+        path = tmp / ("return-arm-"+case.replace(" ", "-")+".elf")
+        path.write_bytes(framed([(caller,prefix+probe,""),(helper,callee,""),(child,first,"")]))
+        command=f"origin {caller+len(prefix):x},eax\n"
+        for mode in ("--session", "--session-compact"):
+            result = subprocess.run([exe,path,mode,"--json","--gpu=off"], input=command.encode(),
+                                    capture_output=True, check=True, timeout=20)
+            assert not result.stderr, result.stderr
+            reply=json.loads(result.stdout)
+            rows=reply["lines"]
+            assert not reply["limited"], reply
+            partial="other paths not proved to return"
+            if case=="partial":
+                assert partial in reply["scope"] and "callee result unresolved" in reply["scope"], reply
+                assert [row["rva"] for row in rows]==[caller+4,helper+2,helper+4], reply
+                assert "SysV return register" in rows[0]["text"], reply
+                assert "return if +0x1042 fall-through:" in rows[2]["text"], reply
+            else:
+                assert partial not in reply["scope"], reply
+                if case=="complete":
+                    assert "conditional return candidates" in reply["scope"], reply
+                    assert {helper+4,helper+10}<={row["rva"] for row in rows}, reply
+                elif case=="reject":
+                    assert [row["rva"] for row in rows]==[caller+4], reply
+                    assert "callee result unresolved" in reply["scope"], reply
+                else:
+                    assert all(row["rva"] not in (helper+2,helper+4) for row in rows), reply
+
+
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as tmp:
         exe = Path(sys.argv[1]).resolve()
@@ -668,3 +715,4 @@ if __name__ == "__main__":
         check_literal_out_store(exe, Path(tmp))
         check_inline_operand_reads(exe, Path(tmp))
         check_paid_rhs_base(exe, Path(tmp))
+        check_one_paid_return_arm(exe, Path(tmp))
