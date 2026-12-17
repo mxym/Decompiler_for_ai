@@ -2854,6 +2854,7 @@ void Project::bind_fields(const Image &image,U32 entry,FunctionCode &code,const 
         !code.inferred && !code.windowed && !code.resume_rva && code.partial.empty() &&
         code.jumps.empty() && code.switches.empty() && code.ops.begin()->first==entry;
     std::map<std::tuple<std::uint64_t,unsigned,unsigned,unsigned>,std::string> alternatives;
+    const bool nested_sign_read=extra && untyped_body && !listing && (!replay || initial);
     bool show_stores=untyped_body && !replay;
     std::optional<RetryWrite> cas;
     std::vector<Path> paths(1);
@@ -3519,11 +3520,21 @@ void Project::bind_fields(const Image &image,U32 entry,FunctionCode &code,const 
             field.ip=std::min(field.ip,ip);
             field.read+=reads;
             field.write+=writes;
+            const bool nested=nested_sign_read && !named && !path.root && !path.layout && path.parent!=Missing;
             if (reads) {
                 field.first_read=std::min(field.first_read,ip);
                 if (!via && !named && ptr.path<=inputs.size() && path.root)
                     field.uses.observe(ip,op,i);
+                else if (nested && field.read==1 && !field.write && i==1 && v.size==32 &&
+                         ins.mnemonic==ZYDIS_MNEMONIC_MOVSXD && ins.encoding==ZYDIS_INSTRUCTION_ENCODING_LEGACY &&
+                         ins.operand_count_visible==2 && v.actions==ZYDIS_OPERAND_ACTION_READ &&
+                         op.ops[0].type==ZYDIS_OPERAND_TYPE_REGISTER && op.ops[0].size==64 &&
+                         op.ops[0].actions==ZYDIS_OPERAND_ACTION_WRITE)
+                    field.uses.observe(ip,op,i);
             }
+            // Attribute the exact m32 -> r64 extension only to its own
+            // observation, never to an aggregate with later reads/writes.
+            if (nested && (field.read>1 || field.write)) field.uses.sign[2]=Missing;
             if (writes) {
                 field.first_write=std::min(field.first_write,ip);
                 if (show_stores && !i && !named && ptr.path<=inputs.size() && path.root &&

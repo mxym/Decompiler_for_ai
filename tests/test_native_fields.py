@@ -1327,6 +1327,62 @@ def check_vex_masked_stores(exe, root):
             assert at["lines"] == [{"rva": anchor, "text": by_rva[anchor]}], (name, at)
 
 
+def check_nested_extensions(exe, root):
+    # The address is already proved by the ordinary fields walk. Only a
+    # single physical extending load can describe this derived row.
+    path = root/"nested_extensions.dll"
+    cases = [
+        ("48 8b 41 10 48 63 04 90 c3", 4, "*(arg1+0x10)[rdx*4]+0x0 read32 sign-extended to 64"),
+        ("48 8b 41 10 48 8b 04 d0 c3", 4, "*(arg1+0x10)[rdx*8]+0x0 read64"),
+        # Other extending widths deliberately keep the old rendering.
+        ("4c 8b 41 10 41 0f bf 04 50 c3", 4, "*(arg1+0x10)[rdx*2]+0x0 read16"),
+        ("4c 8b 41 10 41 0f b7 04 50 c3", 4, "*(arg1+0x10)[rdx*2]+0x0 read16"),
+        # The load is plain m32; CDQE extends the register, not this access.
+        ("48 8b 41 10 8b 04 90 48 98 c3", 4, "*(arg1+0x10)[rdx*4]+0x0 read32"),
+        # Same subfield, but independent reads or a write between them.
+        ("48 8b 41 10 4c 63 40 04 8b 40 04 c3", 4, "*(arg1+0x10)+0x4 read32"),
+        ("48 8b 41 10 4c 63 40 04 89 50 04 8b 40 04 c3", 4, "*(arg1+0x10)+0x4 read/write32"),
+        # No shown nested read through a truncated address.
+        ("48 8b 41 10 67 48 63 04 90 c3", None, ""),
+    ]
+    data, entries = program([b"\xc3"]+[bytes.fromhex(code) for code, _, _ in cases])
+    path.write_bytes(data)
+    ips = entries[1:]
+    fields = [f"fields {ip:x} 16" for ip in ips]
+    rows = index_views(exe, path, *fields, f"function-asm {ips[0]:x} 10", f"explain {ips[0]:x}", fields[0])
+    for i, (_, offset, label) in enumerate(cases):
+        # First the real base load, then exactly the existing nested row.
+        result = [(line["rva"], line["text"]) for line in rows[i]["lines"]]
+        want = [(ips[i], "arg1+0x10 read64"+(" ptr" if offset is not None else ""))]
+        if offset is not None:
+            if i==6:
+                label += f" write@+{ips[i]+8:x}"
+            want.append((ips[i]+offset, label))
+        assert result == want and not rows[i]["limited"], (i, rows[i], want)
+    assert rows[-3]["lines"][1] == {"rva": ips[0]+4, "text": "movsxd rax, dword ptr [rax+rdx*4]"}, rows[-3]
+    assert "extended to " not in str(rows[-2]) and rows[-1] == rows[0], rows[-2:]
+
+    # The loop may execute zero times. Preserve the conditional first-pass
+    # scope and the different 32/64-bit physical element widths.
+    path = root/"nested_extension_first_pass.elf"
+    arm = ("48 8b 47 10 48 85 f6 7e 19 4c 8d 04 b0 31 d2 48 63 08 48 83 c0 04 "
+           "48 01 ca 49 39 c0 75 f1 48 89 d0 c3 31 c0 c3")
+    long_arm = arm.replace("4c 8d 04 b0", "4c 8d 04 f0").replace("48 63 08", "48 8b 08").replace("c0 04", "c0 08")
+    for code, use, ins in ((arm, "read32 sign-extended to 64", "movsxd rcx, dword ptr [rax]"),
+                           (long_arm, "read64", "mov rcx, [rax]")):
+        data = framed()
+        buf = bytes.fromhex(code)
+        data[0x230:0x230+len(buf)] = buf
+        struct.pack_into("<I", data, 0x334, len(buf))
+        path.write_bytes(data)
+        first, raw, ordinary, again = index_views(exe, path, "fields 1030 16", "function-asm 1030 32",
+                                                  "explain 1030", "fields 1030 16")
+        assert first == again and not first["limited"] and not raw["limited"], (first, raw)
+        assert [(x["rva"], x["text"]) for x in first["lines"]] == [
+            (0x1030, "arg1+0x10 read64"), (0x103f, f"*(arg1+0x10)+0x0 {use} (first pass)")], first
+        assert {"rva": 0x103f, "text": ins} in raw["lines"] and "extended to " not in str(ordinary), (raw, ordinary)
+
+
 def check_overlapping_extensions(exe, root):
     """Storage overlap is not uncertainty about a specific load opcode."""
     path = root/"overlapping_extensions.elf"
@@ -1743,6 +1799,7 @@ def check(exe, root):
     check_guarded_address_budget(exe, root)
     check_entry_index_addresses(exe, root)
     check_overlapping_extensions(exe, root)
+    check_nested_extensions(exe, root)
     check_gather_fields(exe, root)
     check_vex_masked_stores(exe, root)
     check_unique_entry_arms(exe, root)
