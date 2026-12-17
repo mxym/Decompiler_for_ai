@@ -707,6 +707,46 @@ def check_zeroed_byte_shift_update(exe, root):
 
 
 
+
+def check_ordered_fp_guard(exe, root):
+    from test_native_large_fields import elf
+
+    path = root / "ordered-fp-guard.elf"
+    # Keep a second flags reader following the guard so the original compare
+    # must still be rendered. Include a memory compare and a branch which can
+    # enter the Jcc without having executed the preceding compare.
+    for head, tail, cmp, wanted, retained in (
+        ("66 0f 2e c1 77 05", "7a 05", "ucomisd xmm0, xmm1", "!(xmm0.f64>xmm1.f64)", "!PF"),
+        ("66 0f 2f c1 76 05", "74 05", "comisd xmm0, xmm1", "xmm0.f64>xmm1.f64", "!ZF"),
+        ("66 0f 2e 07 77 05", "", "ucomisd xmm0, [rdi]", "!(xmm0.f64>f64[rdi])", ""),
+        ("85 ff 75 04 66 0f 2e c1 77 05", "", "ucomisd xmm0, xmm1", "CF||ZF", ""),
+    ):
+        suffix = " f2 0f 5c c2 c3" + (" f2 0f 59 c2 c3" if tail else "")
+        path.write_bytes(elf(bytes.fromhex(head + " f2 0f 58 c2 c3 " + tail + suffix)))
+        for mode in ("--session", "--session-compact"):
+            data = subprocess.check_output([exe, path, mode, "--gpu=off"],
+                input=b"explain 3000\nfunction-asm 3000\nexplain 3000\n", timeout=20)
+            cold, raw, warm = map(json.loads, data.splitlines())
+            assert cold == warm and not cold["limited"], (head, cold, warm)
+            text = "\n".join(r["text"] for r in cold["lines"])
+            guards = [r.split("{", 1)[0].replace(" ", "") for r in text.splitlines()
+                      if r.lstrip().startswith("if") and "{" in r]
+            assert guards, (head, cold)
+            if wanted.startswith("!("):
+                assert wanted in guards[0] and "<=" not in guards[0], (head, cold)
+            elif retained:
+                assert wanted in guards[0] and "!(" not in guards[0], (head, cold)
+            else:
+                assert wanted in guards[0] and ".f64>" not in guards[0], (head, cold)
+            if retained:
+                assert text.count(cmp) == 1 and retained in guards[1], (head, cold)
+            if "[rdi]" in cmp:
+                assert text.count("[rdi]") == 1, (head, cold)
+            rva = 0x3004 if head.startswith("85 ff") else 0x3000
+            compare = [r for r in raw["lines"] if r["rva"] == rva]
+            assert len(compare) == 1 and cmp in compare[0]["text"], (head, raw)
+
+
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as tmp:
         check_counter_branches(Path(sys.argv[1]).resolve(), Path(tmp))
@@ -717,4 +757,5 @@ if __name__ == "__main__":
         check_bswap_register_leaf(Path(sys.argv[1]).resolve(), Path(tmp))
         check_full_predicate_head(Path(sys.argv[1]).resolve(), Path(tmp))
         check_zeroed_byte_shift_update(Path(sys.argv[1]).resolve(), Path(tmp))
+        check_ordered_fp_guard(Path(sys.argv[1]).resolve(), Path(tmp))
     print("[PASS] native ELF mapping, symbols, calls, xrefs, SysV and sparse offsets")

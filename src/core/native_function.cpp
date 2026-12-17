@@ -3602,7 +3602,7 @@ std::string flag_predicate(const Image &image,const FunctionCode &code,decltype(
 }
 
 std::string render_condition(const Image &image, const FunctionCode &code, const BodyRow &row, bool compact,
-                             ConditionInput input={},bool expression=false) {
+                             ConditionInput input={},bool expression=false,std::string_view final_predicate={}) {
     const auto &op = *row.op;
     auto it = code.ops.find(row.rva);
     if (row.kind==BodyRowKind::LoadedCondition) {
@@ -3652,7 +3652,9 @@ std::string render_condition(const Image &image, const FunctionCode &code, const
                           guard ? opposite(op.ins.mnemonic) : op.ins.mnemonic,compact);
         ++it;
     } else if (!op.comparisons) {
-        result+=flag_predicate(image,code,it,guard ? opposite(op.ins.mnemonic) : op.ins.mnemonic,compact);
+        if (final_predicate.empty())
+            result+=flag_predicate(image,code,it,guard ? opposite(op.ins.mnemonic) : op.ins.mnemonic,compact);
+        else result+=final_predicate;
         ++it;
     } else if (op.pair!=FunctionOp::Single) {
         const auto cmp=it++;
@@ -5360,7 +5362,21 @@ std::string final_fp_copy_guard(const Image &image,const FunctionCode &code,cons
     const auto branch=code.ops.find(row.rva);
     if (branch==code.ops.end() || branch==code.ops.begin() || &branch->second!=&test) return {};
     const auto prior=std::prev(branch);
-    if (prior==code.ops.begin() || std::uint64_t(prior->first)+prior->second.ins.length!=branch->first) return {};
+    if (std::uint64_t(prior->first)+prior->second.ins.length!=branch->first) return {};
+    const auto &physical=prior->second;
+    // No intervening write: this is the same register comparison that
+    // set the flags read by the branch. Keep the original COMIS/UCOMIS
+    // row (and its FP exceptions), and do not introduce a second load.
+    if (const auto bits=scalar_compare_width(physical.ins.mnemonic);
+        bits && !physical.folded && !physical.non_branch_entry &&
+        !code.transfers.contains(prior->first) && !(physical.ins.attributes&special_prefix) &&
+        physical.ins.encoding==ZYDIS_INSTRUCTION_ENCODING_LEGACY &&
+        physical.ins.operand_count_visible==2 && xmm_operand(physical.ops[0]) && xmm_operand(physical.ops[1])) {
+        const bool inverted=(row.region==RegionForm::None && test.guard) || row.region==RegionForm::If;
+        return render_condition(image,code,row,true,{},false,
+                   float_condition(image,prior->first,physical,float_outcomes(inverted ? opposite(m) : m),bits));
+    }
+    if (prior==code.ops.begin()) return {};
     const auto &copy=prior->second;
     if (copy.incoming || copy.non_branch_entry || copy.folded || code.transfers.contains(prior->first) ||
         (copy.ins.attributes&special_prefix) || copy.ins.encoding!=ZYDIS_INSTRUCTION_ENCODING_LEGACY ||
