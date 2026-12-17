@@ -58,6 +58,8 @@ public:
         // Prefix of the field name identifying the outermost object
         // starting at this offset. Zero if no unique start is proven.
         unsigned address_length=0;
+        // A proved row-major rank-2 member; array_count is still the total.
+        std::uint32_t array_columns=0;
     };
     // A local and a zero-based parameter occupy the same physical register
     // throughout [begin,end). Only a fully covered instruction can use it.

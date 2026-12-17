@@ -120,7 +120,120 @@ Invoice+24 u32 state
         assert "conflict" in query("--asm=entry", error=True)
 
 
+def check_declared_arrays(exe, root):
+    # Equivalent aggregate: struct Order { uint64_t key;
+    #     struct { uint16_t id, data[4]; } line; };
+    # This input has no debug records. The Project supplies its one field layout.
+    image = root / "declared-array.exe"
+    project = root / "declared-array.dfa"
+    env = dict(os.environ, DFA_CACHE=str(root / "array-cache"))
+    bodies = ("0f b7 41 0e c3", "0f b7 41 12 c3", "0f b7 41 0f c3",
+              "8b 41 0e c3", "0f b6 41 0e c3", "0f b7 44 51 0a c3")
+    raw, entries = program([bytes.fromhex(body) for body in bodies])
+    image.write_bytes(raw)
+    signatures = "".join(f"{entry:x} u32 read_{i}(Order* order, u64 index)\n"
+                         for i, entry in enumerate(entries))
+    array = "Order+0xa u16 line.data[4]\n"
+
+    def query(mode, entry=entries[0], *, declared=True, error=False):
+        cmd = [exe, image, f"--{mode}={entry:x}", "--json", "--json-errors", "--gpu=off"]
+        if declared:
+            cmd.append("--project=" + str(project))
+        p = subprocess.run(cmd, env=env, capture_output=True, timeout=30)
+        if error:
+            assert p.returncode == 3 and not p.stdout, p
+            return json.loads(p.stderr)["error"]["message"]
+        assert p.returncode == 0, p
+        return json.loads(p.stdout)
+
+    project.write_text(signatures + array, encoding="utf-8")
+    bare = query("explain", declared=False)
+    assert "line.data" not in str(bare["lines"]), bare
+    shown = query("explain")
+    assert "project " in shown["scope"] and "order->line.data[2]" in str(shown["lines"]), shown
+    assert shown["lines"][0]["rva"] == entries[0], shown
+    assert query("fields")["lines"] == [{"rva": entries[0], "text": "order->line.data[2] +0xe read16"}]
+    for entry in entries:
+        raw_reply = query("function-asm", entry, declared=False)
+        assert raw_reply["lines"][0]["rva"] == entry, raw_reply
+        assert query("function-asm", entry)["lines"] == raw_reply["lines"]
+    for entry in entries[1:]:  # One-past-end, misalignment, other widths, runtime subscript.
+        for mode in ("explain", "fields"):
+            answer = query(mode, entry)
+            assert "line.data" not in str(answer["lines"]), answer
+
+    # Adjacent storage is valid; overlap is checked in both declaration orders.
+    project.write_text(signatures + array + "Order+18 u16 neighbor\n", encoding="utf-8")
+    assert query("fields")["lines"] == [{"rva": entries[0], "text": "order->line.data[2] +0xe read16"}]
+    overlap = "Order+14 u16 overlap\n"
+    prefix = "Order+0 u16 line\n"
+    for layout, reason in (
+        ("Order+10 u16 line.data[0]\n", "invalid fixed scalar array"),
+        ("Order+10 u16 line.data[]\n", "invalid fixed scalar array"),
+        ("Order+10 u16 line.data[4\n", "expected TYPE NAME[COUNT]"),
+        ("Order+10 u16 line..data[4]\n", "invalid fixed scalar array"),
+        ("Order+10 u16 line.data[4][2]\n", "invalid fixed scalar array"),
+        ("Order+10 u16* line.data[4]\n", "invalid fixed scalar array"),
+        ("Order+10 u16 line.data[4294967296]\n", "invalid fixed scalar array"),
+        ("Order+10 u16 line.data[4294967295]\n", "invalid field offset"),
+        ("Order+4294967290 u16 line.data[4]\n", "invalid field offset"),
+        (array + overlap, "overlapping fields"),
+        (overlap + array, "overlapping fields"),
+        (array + prefix, "conflicting field name"),
+        (prefix + array, "conflicting field name"),
+    ):
+        project.write_text(signatures + layout, encoding="utf-8")
+        error = query("explain", error=True)
+        assert "project line " in error and reason in error, (layout, error)
+
+    # Use different arithmetic from the DWARF case. A declaration describes
+    # storage, not the extension chosen by the caller of the loaded value.
+    word = "0f b7 41 0e "
+    byte = "0f b6 41 06 "
+    cases = (
+        ("u32 plus(Word* item)", word + "83 c0 05 c3", "return u16(item->samples[2]) + 5"),
+        ("u32 increment(Word* item)", word + "ff c0 c3", "return u16(item->samples[2]) + 1"),
+        ("u32 getter(Word* item)", word + "c3", "return u16(item->samples[2])"),
+        ("u32 signed_getter(Word* item)", "0f bf 41 0e c3", "return u32(i16(item->samples[2]))"),
+        ("u32 unsigned_sum(UWord* item)", word + "83 c0 05 c3", "return item->samples[2] + 5"),
+        ("u32 pair(Word* item)", word + "0f b7 51 0c 01 d0 c3", "return mem16[item + 14] + mem16[item + 12]"),
+        ("u32 excess(Word* item)", word + "05 01 00 ff 7f c3", "return u32(mem16[item + 14] + 0x7fff0001)"),
+        ("u32 conflict(Word* u16)", word + "83 c0 05 c3", "return mem16[u16 + 14] + 5"),
+        ("void put(Word* item)", "66 c7 41 0e 07 00 c3", "item->samples[2] = 7\nret"),
+        # No new byte-cast inference. Keep the raw byte unless the evaluator
+        # supplied an exact cast, and never cast a write destination.
+        ("u32 byte_sum(Byte* item)", byte + "83 c0 09 c3", "return mem8[item + 6] + 9"),
+        ("u32 byte_getter(Byte* item)", byte + "c3", "return u8(item->flags[2])"),
+        ("u32 byte_unsigned(UByte* item)", byte + "83 c0 09 c3", "return item->flags[2] + 9"),
+        ("void byte_put(Byte* item)", "c6 41 06 07 c3", "item->flags[2] = 7\nret"),
+        # The write to EAX zeroes the high half of RAX. A wider outer
+        # conversion alone would wrongly sign-extend a typed i32 name.
+        ("u64 widen(Count* item)", "8b 41 10 48 83 c0 07 c3", "return u64(u64(mem32[item + 16]) + 7)"),
+        ("u64 extend(Count* item)", "48 63 41 10 c3", "return u64(i32(item->counts[2]))"),
+        ("u64 read_wide(Amount* item)", "48 8b 41 10 c3", "return mem64[item + 16]"),
+        ("u64 unsigned_widen(UCount* item)", "8b 41 10 48 83 c0 07 c3", "return u64(u64(item->counts[2]) + 7)"),
+    )
+    raw, sites = program([bytes.fromhex(body) for _, body, _ in cases])
+    image.write_bytes(raw)
+    layouts = ("Word+10 i16 samples[4]\nUWord+10 u16 samples[4]\n"
+               "Byte+4 i8 flags[4]\nUByte+4 u8 flags[4]\n"
+               "Count+8 i32 counts[4]\nUCount+8 u32 counts[4]\nAmount+0 i64 totals[4]\n")
+    declarations = "".join(f"{site:x} {case[0]}\n" for site, case in zip(sites, cases))
+    project.write_text(declarations + layouts, encoding="utf-8")
+    for site, (declaration, _, expected) in zip(sites, cases):
+        reply = query("explain", site)
+        assert reply["lines"] == [{"rva": site, "text": expected}], (declaration, reply)
+    for i, evidence in ((0, "samples[2] +0xe read16"), (8, "samples[2] +0xe write16"),
+                        (9, "flags[2] +0x6 read8"), (12, "flags[2] +0x6 write8"),
+                        (13, "counts[2] +0x10 read32"), (15, "totals[2] +0x10 read64")):
+        site = sites[i]
+        assert query("fields", site)["lines"] == [{"rva": site, "text": "item->" + evidence}]
+        assert query("function-asm", site)["lines"] == query("function-asm", site, declared=False)["lines"]
+
+
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as tmp:
-        check(Path(sys.argv[1]).resolve(), Path(tmp))
+        exe = Path(sys.argv[1]).resolve()
+        check(exe, Path(tmp))
+        check_declared_arrays(exe, Path(tmp))
     print("[PASS] native project declarations, data flow, exact widths and pagination")

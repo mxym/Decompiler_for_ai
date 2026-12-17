@@ -185,6 +185,7 @@ struct Procedure {
     std::string name;
     bool optimized,assembler;
     U32 size,section,section_offset;
+    bool c_arrays;
 
     std::vector<std::string> parameters(const std::vector<U32> &types,bool member) const {
         std::vector<std::string> locals,homes(types.size());
@@ -422,7 +423,7 @@ struct Modules {
         auto symbols=msf.stream(dbi.u16(module+34));
         const auto bytes=dbi.u32(module+36);
         check(bytes>=4 && bytes<=symbols.size && symbols.u32(0)==4);
-        bool assembler=false;
+        bool assembler=false,compiler_seen=false,c_arrays=false;
         unsigned budget=131072;
         std::size_t p=4;
         for (;p<bytes && budget--;) {
@@ -433,7 +434,13 @@ struct Modules {
             if (kind==1 || kind==0x1013 || kind==0x1116 || kind==0x113c) {
                 check(n>=8);
                 const auto flags=symbols.u16(p+4);
-                assembler=(kind==1 ? flags>>8 : flags&0xff)==3; // CV_CFL_MASM
+                const auto language=kind==1 ? flags>>8 : flags&0xff;
+                assembler=language==3; // CV_CFL_MASM
+                // A missing or conflicting module declaration is not proof
+                // of C indexing. Check the x64 S_COMPILE3 fixed header.
+                c_arrays=!compiler_seen && kind==0x113c && n>=28 &&
+                         symbols.u16(p+8)==0xd0 && language<=1;
+                compiler_seen=true;
             }
             if (kind==0x110f || kind==0x1110) { // S_LPROC32 / S_GPROC32
                 check(n>=40);
@@ -447,7 +454,7 @@ struct Modules {
                     check(PdbTypes::valid_name(name) || plain_destructor(name) || PdbTypes::member_operator(name).inputs ||
                           !PdbTypes::template_owner(name).empty());
                     return {symbols,p+n,finish,symbols.u32(p+28),std::string(name),
-                            (record[38]&0x80)!=0,assembler,symbols.u32(p+16),section,offset};
+                            (record[38]&0x80)!=0,assembler,symbols.u32(p+16),section,offset,c_arrays};
                 }
                 p=finish+4;
             } else p+=n;
@@ -641,7 +648,7 @@ struct Type {
     unsigned size=0;
     U32 record=0,embedded=0;
     unsigned bit_count=0,bit_position=0;
-    U32 array_count=0;
+    U32 array_count=0,array_columns=0;
     bool floating() const { return name=="f32" || name=="f64"; }
 };
 Type primitive(U32 id) {
@@ -671,7 +678,7 @@ enum class Use { Result,Parameter,Field,Alternative };
 // Its pointee's parameters and calling convention do not describe this call.
 Type resolve(const Types &types,U32 id,Use use=Use::Result,bool register_inputs=false) {
     unsigned pointers=0;
-    U32 array_bytes=0;
+    U32 array_bytes=0,element_id=0;
     bool reference=false;
     for (unsigned depth=0;depth<24;++depth) {
         if (id<0x1000) {
@@ -725,18 +732,29 @@ Type resolve(const Types &types,U32 id,Use use=Use::Result,bool register_inputs=
             const auto list=dword(rec,12);
             if (word(rec,4) && !list) return {};
             if (list && types.data.u16(types.seek(list)+2)!=FieldList) return {};
-        } else if (array_bytes) {
-            return {}; // no pointers, arrays of records, or nested dimensions
         } else if (kind==Array && use==Use::Field && !pointers) {
-            // LF_ARRAY stores a byte extent. Only a primitive element with
-            // an integral index type can turn it into an exact count.
+            // Each LF_ARRAY stores a byte extent, not an element count.
             const auto index=primitive(dword(rec,8));
             if (!index.size || index.name=="bool") return {};
             std::size_t pos=12;
-            array_bytes=numeric(rec,pos);
-            if (!array_bytes) return {};
+            const auto bytes=numeric(rec,pos);
+            if (!bytes) return {};
             string_at(rec,pos);
-            id=dword(rec,4);
+            if (array_bytes) {
+                // Require exactly two directly linked array records and a
+                // primitive integer leaf. Never flatten an unsupported rank.
+                if (id!=element_id || array_bytes%bytes) return {};
+                auto leaf=primitive(dword(rec,4));
+                if (!leaf.size || bytes%leaf.size) return {};
+                leaf.array_count=array_bytes/leaf.size;
+                leaf.array_columns=bytes/leaf.size;
+                leaf.size=array_bytes;
+                return leaf;
+            }
+            array_bytes=bytes;
+            id=element_id=dword(rec,4);
+        } else if (array_bytes) {
+            return {}; // no pointers, arrays of records, or strided arrays
         } else if (kind==Pointer) {
             const auto attrs=dword(rec,8);
             if (reference || ((attrs>>13)&63)!=8) return {};
@@ -846,6 +864,10 @@ struct Layout {
                             const auto begin=fields.size();
                             const bool known=members(types,*child,base+offset,path+".",depth+1,enclosing,
                                                      member_budget);
+                            if (!known) {
+                                fields.erase(std::remove_if(fields.begin()+begin,fields.end(),
+                                    [](const Field &f){ return f.type.array_columns!=0; }),fields.end());
+                            }
                             // Inherited fields can follow the derived
                             // ones in this list. Check physical offsets.
                             for (auto i=begin;i<fields.size();++i) {
@@ -931,8 +953,8 @@ struct Reader {
     Layouts &layouts;
     Function function{};
     U32 result_id=0;
-    U32 floating_members=0;
-    bool members_full() const { return function.members.size()>=1024+floating_members; }
+    U32 floating_members=0,matrix_members=0;
+    bool members_full() const { return function.members.size()>=1024+floating_members+matrix_members; }
     // Limit expansion to the signature's records and their pointer fields.
     // Resolving one function must not walk the entire application type graph.
     struct Request {U32 id; unsigned depth;};
@@ -945,7 +967,7 @@ struct Reader {
         if (inserted) pending.push_back({type.record,depth});
         else check(it->second==type.record);
     }
-    void fields(Request request) {
+    void fields(Request request,bool c_arrays) {
         // Only proven pointer/reference slots reach this expansion.
         // An ambiguous referent (e.g. an anonymous union) invalidates its
         // whole layout, not the separate pointer or sibling declarations.
@@ -954,6 +976,12 @@ struct Reader {
         catch (const InvalidPdb &) { return; }
         for (const auto &field:layout->fields) {
             if (members_full()) break;
+            // Layouts are cached by TPI id across modules. Apply the
+            // source language to this procedure only, never to the cache.
+            if (field.type.array_columns) {
+                if (!c_arrays || !layout->complete_list || matrix_members>=128) continue;
+                ++matrix_members;
+            }
             if (field.type.floating()) {
                 if (floating_members>=256) continue;
                 ++floating_members;
@@ -961,7 +989,7 @@ struct Reader {
             function.members.push_back({layout->name,field.offset,{field.type.name,field.name},layout->size,
                                         field.type.array_count,
                                         field.union_list ? PdbTypes::union_tag|field.union_list : 0,
-                                        layout->complete_list ? field.address_length : 0u});
+                                        layout->complete_list ? field.address_length : 0u,field.type.array_columns});
             include(field.type,request.depth+1);
         }
     }
@@ -1150,19 +1178,21 @@ struct Reader {
             proc.verify_registers(std::span<const U32>(slots).first(ids.size()),verify_this,
                                   function.hidden_result ? unsigned(instance) : UINT32_MAX);
         }
-        for (std::size_t i=0;i<pending.size() && !members_full();++i) fields(pending[i]);
+        for (std::size_t i=0;i<pending.size() && !members_full();++i) fields(pending[i],proc.c_arrays);
         return std::move(function);
     }
 };
 
 using Locals=PdbTypes::Locals;
 void local_fields(const Layout &layout,std::vector<Locals::Field> &fields,unsigned &budget) {
-    const auto count=std::count_if(layout.fields.begin(),layout.fields.end(),
-                                   [](const auto &field){ return !field.type.floating(); });
+    // Local field paths have only one subscript. Keep containing storage
+    // for overlap checks without emitting a flattened matrix subscript.
+    const auto supported=[](const auto &field){ return !field.type.floating() && !field.type.array_columns; };
+    const auto count=std::count_if(layout.fields.begin(),layout.fields.end(),supported);
     if (static_cast<unsigned>(count)>budget) return;
     budget-=static_cast<unsigned>(count);
     for (const auto &field:layout.fields) {
-        if (!field.union_list && !field.type.floating())
+        if (!field.union_list && supported(field))
             fields.push_back({field.name,field.offset,field.type.size,field.type.array_count});
     }
 }
@@ -1299,7 +1329,7 @@ PdbTypes::Locals read_locals(const Types &types,Layouts &layouts,const Procedure
             if (!t.size || t.size>result.frame-v.disp || t.name.ends_with('&')) continue;
             // Local names have no raw-bit cast. Keep the storage extent
             // for overlap checks without turning an integer load into FP.
-            if (!t.floating()) slot.fields.push_back({{},0,t.size,t.array_count});
+            if (!t.floating() && !t.array_columns) slot.fields.push_back({{},0,t.size,t.array_count});
         }
         result.slots.push_back(std::move(slot));
     }

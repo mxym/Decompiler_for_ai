@@ -73,11 +73,14 @@ private:
         std::uint32_t array_count=0;
         std::uint64_t union_id=0;
         unsigned address_length=0;
+        std::uint32_t array_columns=0;
         std::uint64_t bytes() const {
             return std::uint64_t(array_count ? array_count : 1u)*(bits/8);
         }
         std::string subscript(unsigned within) const {
-            return "["+std::to_string(within/(bits/8))+"]";
+            const auto index=within/(bits/8);
+            if (!array_columns) return "["+std::to_string(index)+"]";
+            return "["+std::to_string(index/array_columns)+"]["+std::to_string(index%array_columns)+"]";
         }
         bool reference() const {return type.ends_with('&');}
         bool storage() const {return !type.ends_with('*') && type.starts_with("bits");}
