@@ -525,6 +525,42 @@ def check(exe, root):
         assert "unmapped" in query("--asm=off:220", error=True)
 
 
+def check_wide_arithmetic_seed(exe, root):
+    from test_native_large_fields import elf
+
+    path = root / "wide-bias.elf"
+    store = "48 89 16 31 c0 c3"
+    cases = [
+        ("48 63 d7 48 83 c2 10 " + store, "rdx=u64(i32(edi)) + 16"),
+        ("48 63 d7 48 83 ea 01 " + store, "rdx=u64(i32(edi)) - 1"),
+        ("48 0f bf d7 48 83 c2 10 " + store, "rdx=u64(i16(di)) + 16"),
+        ("48 0f b6 d7 48 83 c2 10 " + store, "rdx=u64(u8(dil)) + 16"),
+        ("0f bf d7 83 c2 10 89 16 31 c0 c3", "edx=i16(di) + 16"),
+        ("48 63 d7 48 83 c2 10 48 83 e2 f0 " + store, "rdx=(u64(i32(edi))+16)&-16"),
+        # A live OF consumer keeps its actual ADD and cannot borrow a
+        # condition or lose its physical write from expression grouping.
+        ("48 63 d7 48 83 c2 10 70 06 48 89 16 31 c0 c3 b8 01 00 00 00 c3",
+         "rdx=i32(edi)\nadd rdx, 16\nif (!OF)"),
+    ]
+    for encoded, expected in cases:
+        path.write_bytes(elf(bytes.fromhex(encoded)))
+        for mode in ("--session", "--session-compact"):
+            commands = b"explain 3000\nfunction-asm 3000\nexplain 3000\n"
+            result = subprocess.check_output([exe, path, mode, "--gpu=off"],
+                                             input=commands, timeout=20)
+            view, raw, repeated = map(json.loads, result.splitlines())
+            head = view["lines"][0]
+            if expected.endswith("if (!OF)"):
+                expected_wire = expected.removesuffix("if (!OF)") + ("if !OF {" if mode.endswith("-compact") else "if (!OF) {")
+            else:
+                expected_wire = expected
+            assert head["rva"] == 0x3000 and head["text"].startswith(expected_wire + "\n"), view
+            assert view["lines"] == repeated["lines"] and not view["limited"], (view, repeated)
+            assert raw["lines"][0]["text"].startswith(("movsx", "movzx")), raw
+            assert raw["lines"][1]["text"].startswith(("add", "sub")), raw
+            assert "u64(" not in str(raw), raw
+
+
 def check_full_predicate_head(exe, root):
     path = root / "predicate.elf"
     cases = [
@@ -595,5 +631,6 @@ if __name__ == "__main__":
         check_counter_branches(Path(sys.argv[1]).resolve(), Path(tmp))
         check(Path(sys.argv[1]).resolve(), Path(tmp))
         check_origin(Path(sys.argv[1]).resolve(), Path(tmp))
+        check_wide_arithmetic_seed(Path(sys.argv[1]).resolve(), Path(tmp))
         check_full_predicate_head(Path(sys.argv[1]).resolve(), Path(tmp))
     print("[PASS] native ELF mapping, symbols, calls, xrefs, SysV and sparse offsets")

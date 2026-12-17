@@ -981,8 +981,13 @@ std::string update_value(const Image &image,std::uint32_t ip,const FunctionOp &o
         const auto type=std::string(m==ZYDIS_MNEMONIC_SAR ? "i" : "u")+std::to_string(dst.size)+"(";
         if (grouped || ((!direct || m==ZYDIS_MNEMONIC_SAR) && !input.starts_with(type)))
             input=type+input+")";
-    } else if (seed && m==ZYDIS_MNEMONIC_IMUL && dst.size==64 &&
-               (extending_move(seed->ins.mnemonic) || seed->ops[1].type==ZYDIS_OPERAND_TYPE_IMMEDIATE))
+    } else if (seed && dst.size==64 &&
+               ((m==ZYDIS_MNEMONIC_IMUL &&
+                 (extending_move(seed->ins.mnemonic) || seed->ops[1].type==ZYDIS_OPERAND_TYPE_IMMEDIATE)) ||
+                (!grouped && (m==ZYDIS_MNEMONIC_ADD || m==ZYDIS_MNEMONIC_SUB) &&
+                 extending_move(seed->ins.mnemonic) && seed->ops[1].size<64)))
+        // The move extends its source before the first 64-bit arithmetic
+        // operation. Show that widening outside the narrow source cast.
         input="u64("+input+")";
     else if (grouped) input="("+input+")";
     const auto space=compact && (part!=UpdatePart::Only || shift || triple) ? "" : " ";
