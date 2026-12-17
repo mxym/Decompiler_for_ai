@@ -194,6 +194,7 @@ struct Comparison {
     // For ADD, left is the truncated sum and right is one original addend.
     bool sum=false;
     unsigned id=0;
+    bool bit_carry=false; // left is the old register word, right the old bit index
 };
 
 // A balanced frame with no stack references is bookkeeping. Check the
@@ -510,6 +511,7 @@ struct State {
     std::optional<Comparison> cmp;
     unsigned comparisons=0;
     bool guarded_bytes=false; // whole-leaf proof: unsigned guard and optional byte fallback
+    bool entry_vector_value=false, other_vector_entry=false, used_bit_carry=false;
     std::vector<NativeLine> reads;
     std::size_t bound_reads=0; // reads that dominate both arms of a branch
     std::size_t eager_reads=0; // CMOV's source is read even when not selected
@@ -663,6 +665,15 @@ std::optional<std::string> remainder_condition(const Comparison &c,ZydisMnemonic
 }
 std::optional<std::string> condition(const Comparison &c, ZydisMnemonic branch,bool raw_operands=false,
                                      bool inverse=false) {
+    if (c.bit_carry) {
+        if (branch!=ZYDIS_MNEMONIC_JB && branch!=ZYDIS_MNEMONIC_JNB) return {};
+        const auto bits=c.left.width;
+        const auto masked=bits-1;
+        const auto index=c.right.literal ? std::to_string(c.right.maximum&masked) :
+            "("+c.right.text+" & "+std::to_string(masked)+")";
+        const auto word=cast(bits,low_term(c.left,bits,0));
+        return "(("+word+" >> "+index+") & 1)"+((branch==ZYDIS_MNEMONIC_JB)!=inverse ? " != 0" : " == 0");
+    }
     if (c.difference && (branch==ZYDIS_MNEMONIC_JS || branch==ZYDIS_MNEMONIC_JNS))
         return condition({*c.difference,{},true,true},branch,raw_operands,inverse);
     if (c.sum && (branch==ZYDIS_MNEMONIC_JB || branch==ZYDIS_MNEMONIC_JNB))
@@ -1184,6 +1195,7 @@ bool guarded_byte_return(const FunctionCode &code,const Image &image,const Proje
 std::optional<Value> read_value(State &s,const FunctionOp &op,unsigned index,unsigned width,std::uint32_t ip) {
     const auto &v=op.ops[index];
     if (v.type!=ZYDIS_OPERAND_TYPE_MEMORY) return operand(s,v,width);
+    if (s.entry_vector_value) return {}; // Use only the pure integer leaf path.
     if (auto arg=operand(s,v,width)) {
         ++s.stack_reads;
         if (s.dead_stack_read) {
@@ -1407,6 +1419,34 @@ std::optional<Value> compute(const FunctionOp &op, State &s,std::uint32_t ip=0,c
     };
     if (m == ZYDIS_MNEMONIC_LEA && op.ops[1].type == ZYDIS_OPERAND_TYPE_MEMORY)
         return address(s,op,false,1,ip);
+    const bool vector_dword=m==ZYDIS_MNEMONIC_MOVD || m==ZYDIS_MNEMONIC_VMOVD;
+    if (vector_dword || m==ZYDIS_MNEMONIC_MOVQ || m==ZYDIS_MNEMONIC_VMOVQ) {
+        const auto &ins=op.ins;
+        const auto *code=s.address_facts;
+        if (!s.sysv || !s.image || !s.image->is_elf() || s.image->project || s.input_names ||
+            s.shift_names || s.call || s.restore || s.early_restore || s.other_vector_entry ||
+            !s.reads.empty() || s.stack_reads || !code || !code->bound || code->inferred ||
+            code->fragment || code->windowed || code->resume_rva || code->overlap || code->back_edge ||
+            !code->partial.empty() || !code->jumps.empty() || !code->switches.empty() ||
+            (s.image->has_entry() && s.image->pe.entry_rva==s.entry) ||
+            op.non_branch_entry || op.remote_label || op.no_return || ins.operand_count_visible!=2 ||
+            ins.operand_count!=2 || ins.address_width!=64 ||
+            (ins.encoding!=ZYDIS_INSTRUCTION_ENCODING_LEGACY && ins.encoding!=ZYDIS_INSTRUCTION_ENCODING_VEX))
+            return {};
+        const auto &dst=op.ops[0],&src=op.ops[1];
+        if (dst.type!=ZYDIS_OPERAND_TYPE_REGISTER || !slot(dst.reg.value) ||
+            dst.actions!=ZYDIS_OPERAND_ACTION_WRITE || width!=(vector_dword ? 32u : 64u) ||
+            src.type!=ZYDIS_OPERAND_TYPE_REGISTER || xmm_id(src.reg.value)<0 ||
+            src.actions!=ZYDIS_OPERAND_ACTION_READ || src.size!=width) return {};
+        const auto owner=s.image->function_home(s.entry);
+        if (!owner || owner->first!=s.entry || owner->second!=*code->bound) return {};
+        // The integer leaf accepts neither calls nor vector writes on
+        // a returning path. This is a bit copy from the original lane,
+        // not a floating conversion or an additional integer argument.
+        // In particular it must not invalidate the saved comparison.
+        s.entry_vector_value=true;
+        return Value{std::string(ZydisRegisterGetString(src.reg.value))+".lo"+std::to_string(width),width};
+    }
     if (m == ZYDIS_MNEMONIC_MOV || m == ZYDIS_MNEMONIC_MOVZX || m == ZYDIS_MNEMONIC_MOVSX ||
         m == ZYDIS_MNEMONIC_MOVSXD) {
         auto v=source(1);
@@ -2537,6 +2577,10 @@ std::optional<std::string> evaluate(const FunctionCode &code, std::uint32_t ip, 
                                ZYDIS_ATTRIB_HAS_BRANCH_TAKEN | ZYDIS_ATTRIB_HAS_BRANCH_NOT_TAKEN)) ||
             ins.meta.branch_type == ZYDIS_BRANCH_TYPE_FAR)
             return {};
+        if (op.non_branch_entry || op.remote_label || op.no_return) {
+            if (s.entry_vector_value || s.used_bit_carry) return {};
+            s.other_vector_entry=true;
+        }
         if ((m == ZYDIS_MNEMONIC_RET && !ins.operand_count_visible) || (s.call && ip==s.call->end)) {
             // A known width selects AL, AX or EAX even when a larger
             // register was written. Preserve widths of earlier reads.
@@ -2651,7 +2695,31 @@ std::optional<std::string> evaluate(const FunctionCode &code, std::uint32_t ip, 
                 continue;
             }
         }
-        if (m == ZYDIS_MNEMONIC_CMP || m == ZYDIS_MNEMONIC_TEST) {
+        if (m==ZYDIS_MNEMONIC_BT) {
+            // Only a register BT probes a bit modulo the word width. In
+            // memory the index can address another word. CF is independent
+            // of the older ZF and is the only flag described by this fact.
+            const auto &word=op.ops[0], &index=op.ops[1];
+            const auto bits=word.size;
+            if (!s.image || s.call || s.image->project || s.input_names || s.other_vector_entry ||
+                s.entry_vector_value || !code.bound || code.inferred || code.fragment || code.windowed ||
+                code.resume_rva || code.overlap || !code.jumps.empty() || !code.switches.empty() ||
+                (s.image->has_entry() && s.image->pe.entry_rva==s.entry) ||
+                ins.operand_count_visible!=2 || ins.encoding!=ZYDIS_INSTRUCTION_ENCODING_LEGACY ||
+                !ins.cpu_flags || !(ins.cpu_flags->modified&ZYDIS_CPUFLAG_CF) ||
+                word.type!=ZYDIS_OPERAND_TYPE_REGISTER || word.actions!=ZYDIS_OPERAND_ACTION_READ ||
+                (bits!=16 && bits!=32 && bits!=64) || ins.operand_width!=bits ||
+                !((index.type==ZYDIS_OPERAND_TYPE_IMMEDIATE && index.size==8) ||
+                  (index.type==ZYDIS_OPERAND_TYPE_REGISTER && index.size==bits &&
+                   index.actions==ZYDIS_OPERAND_ACTION_READ))) return {};
+            const auto home=s.image->function_home(s.entry);
+            if (!home || home->first!=s.entry || home->second!=*code.bound) return {};
+            const auto a=operand(s,word,bits),b=operand(s,index,bits);
+            if (!a || !b || a->width!=bits || b->width!=bits) return {};
+            s.cmp=Comparison{*a,*b,true};
+            s.cmp->bit_carry=true;
+            s.used_bit_carry=true;
+        } else if (m == ZYDIS_MNEMONIC_CMP || m == ZYDIS_MNEMONIC_TEST) {
             auto a=read_value(s,op,0,op.ops[0].size,ip);
             auto b=read_value(s,op,1,op.ops[0].size,ip);
             if (!a || !b)
@@ -2759,6 +2827,9 @@ struct Scalar {
     // When a conversion encloses this subtree, its operators must retain the
     // original precision, including intermediate roundings before the cast.
     std::string typed;
+    // Physical producer of this low scalar version; copies retain it.
+    std::uint32_t producer=0;
+    unsigned binding=0; // one-based entry in the existing ordered rows
 };
 struct ScalarRegister { Scalar low; bool second_dword_zero=false; };
 
@@ -2827,8 +2898,16 @@ struct FloatState {
     std::array<ScalarRegister,8> regs;
     std::array<unsigned,8> argument_bits{};
     std::uint64_t required=0;
+    std::array<std::uint64_t,2> secondary_writers{};
+    std::uint64_t secondary_definitions=0;
     unsigned used_integers=0;
-    bool ordered=false, file_constants=false;
+    bool ordered=false, file_constants=false, watch_secondary=false, allow_shared=false, shared=false;
+    bool allow_signed_memory=false, allow_extended_word=false;
+    std::uint64_t extended_word=0, word_conversion=0;
+    unsigned word_values=0; // exact current versions, not address dependencies
+    std::uint32_t extended_word_site=0;
+    std::uint32_t signed_memory_site=0;
+    std::uint64_t signed_memory_effect=0;
 
     explicit FloatState(bool sysv) : integers(sysv) {
         if (sysv) integer_inputs.fill(0);
@@ -2836,6 +2915,19 @@ struct FloatState {
             regs[i].low={sysv ? "xmm"+std::to_string(i) : "arg"+std::to_string(i+1),0,i+1};
     }
     int xmm(const ZydisDecodedOperand &v) const { return scalar_register(v,integers.sysv); }
+
+    std::uint64_t secondary() const { return secondary_writers[0] | secondary_writers[1]; }
+    void write_xmm(unsigned dst,ScalarRegister value,const FunctionOp &op,std::uint64_t bit) {
+        regs[dst]=std::move(value);
+        if (!watch_secondary || dst!=1 || !(op.ops[0].actions&ZYDIS_OPERAND_ACTION_MASK_WRITE)) return;
+        // For an untyped SysV result an unrepresented low part of XMM1
+        // can be observable. Keep the latest actual definitions of each
+        // dword; a later scalar operation need not overwrite both.
+        const auto affected=xmm_write(op.ins,op.ops,3).affected;
+        if (affected) secondary_definitions|=bit;
+        for (unsigned i=0;i<secondary_writers.size();++i)
+            if (affected&(1u<<i)) secondary_writers[i]=bit;
+    }
 
     static bool source_name(std::string_view name) {
         if (name.empty() || name.size()>32) return false;
@@ -2875,10 +2967,21 @@ struct FloatState {
                       m!=ZYDIS_MNEMONIC_MOVSXD)) return false;
         auto deps=src && !zero ? definitions[*src] : 0;
         auto inputs=src && !zero ? integer_inputs[*src] : 0;
+        bool word=false;
         if (source.type==ZYDIS_OPERAND_TYPE_MEMORY) {
             // Keep a pointer read as a load, even when its address is a
             // file-backed global. A bare RIP-relative pointer is not a constant.
-            if (m!=ZYDIS_MNEMONIC_MOV || source.size!=64 || op.ins.address_width!=64) return false;
+            word=allow_extended_word && !extended_word &&
+                (m==ZYDIS_MNEMONIC_MOVSX || m==ZYDIS_MNEMONIC_MOVZX) && op.ops[0].size==32 &&
+                op.ops[0].actions==ZYDIS_OPERAND_ACTION_WRITE && source.size==16 &&
+                source.actions==ZYDIS_OPERAND_ACTION_READ && op.ins.encoding==ZYDIS_INSTRUCTION_ENCODING_LEGACY &&
+                !(op.ins.attributes&ZYDIS_ATTRIB_HAS_SEGMENT) && source.mem.type==ZYDIS_MEMOP_TYPE_MEM &&
+                source.mem.segment==ZYDIS_REGISTER_DS && slot(source.mem.base);
+            if ((!word && (m!=ZYDIS_MNEMONIC_MOV || source.size!=64)) || op.ins.address_width!=64) return false;
+            if (word) {
+                extended_word=bit;
+                extended_word_site=ip;
+            }
             for (const auto reg:{source.mem.base,source.mem.index}) {
                 if (reg==ZYDIS_REGISTER_NONE || reg==ZYDIS_REGISTER_RIP) continue;
                 const auto id=slot(reg);
@@ -2889,6 +2992,12 @@ struct FloatState {
         } else if (!src && source.type!=ZYDIS_OPERAND_TYPE_IMMEDIATE) return false;
         auto value=compute(op,integers,ip);
         if (!value || value->text.size()>100) return false;
+        // A later load can depend on the word as an address. Only an
+        // exact dword copy keeps the same by-value extension proof.
+        const bool word_copy=m==ZYDIS_MNEMONIC_MOV && op.ops[0].size==32 && source.size==32 &&
+            src && (word_values&(1u<<*src));
+        const auto dest_bit=1u<<*dst;
+        word_values=(word_values&~dest_bit) | (word || word_copy ? dest_bit : 0);
         definitions[*dst]=bit | deps;
         integer_inputs[*dst]=inputs;
         integers.regs[*dst]=std::move(*value);
@@ -2921,6 +3030,7 @@ struct FloatState {
             }
             if (!value.bits && !value.input) value.text=bits==32 ? "0.0f" : "0.0";
             value.bits=bits;
+            if (id==1 && bits==64) value.definitions|=secondary();
             return value;
         }
         if (v.type!=ZYDIS_OPERAND_TYPE_MEMORY || v.size!=bits || v.mem.type!=ZYDIS_MEMOP_TYPE_MEM ||
@@ -2961,17 +3071,95 @@ struct FloatState {
         return value;
     }
 
-    std::optional<Scalar> signed_integer(const ZydisDecodedOperand &v,unsigned bits) {
-        if (v.type!=ZYDIS_OPERAND_TYPE_REGISTER || (v.size!=32 && v.size!=64)) return {};
+    std::optional<Scalar> signed_integer(const FunctionOp &op,unsigned index,unsigned bits,
+                                         std::uint32_t ip,std::uint64_t bit) {
+        const auto &v=op.ops[index];
+        if (v.size!=32 && v.size!=64) return {};
+        if (v.type==ZYDIS_OPERAND_TYPE_MEMORY) {
+            const auto &ins=op.ins;
+            if (!allow_signed_memory || signed_memory_effect || bits!=64 ||
+                ins.encoding!=ZYDIS_INSTRUCTION_ENCODING_LEGACY || ins.address_width!=64 ||
+                (ins.attributes&ZYDIS_ATTRIB_HAS_SEGMENT) || v.actions!=ZYDIS_OPERAND_ACTION_READ ||
+                v.mem.type!=ZYDIS_MEMOP_TYPE_MEM || v.mem.segment!=ZYDIS_REGISTER_DS ||
+                !slot(v.mem.base)) return {};
+            Scalar result{"",bits};
+            for (const auto reg:{v.mem.base,v.mem.index}) {
+                if (reg==ZYDIS_REGISTER_NONE) continue;
+                const auto id=slot(reg);
+                if (!id || !integer_input(*id,result)) return {};
+            }
+            const auto input=read_value(integers,op,index,v.size,ip);
+            if (!input || input->width!=v.size) return {};
+            // CVTSI2SD is a signed numerical conversion at the decoded
+            // width. Its f64 rounding is the same as the register form.
+            result.text=float_type(bits)+"("+signed_term(*input)+")";
+            signed_memory_site=ip;
+            signed_memory_effect=bit;
+            return result;
+        }
+        if (v.type!=ZYDIS_OPERAND_TYPE_REGISTER) return {};
         const auto id=slot(v.reg.value);
         if (!id || integers.regs[*id].text.empty()) return {};
         const auto &original=integers.regs[*id];
         Scalar result{"",bits};
         if (!integer_input(*id,result)) return {};
         // A prior 32-bit register write zero-extended the input to CVTSI2Sx r64.
-        const auto n=original.width<v.size ? original.text : cast(v.size,low_term(original,v.size,0),true);
+        auto n=original.width<v.size ? original.text : cast(v.size,low_term(original,v.size,0),true);
+        if (word_values&(1u<<*id)) {
+            // Use the original m16 bits only for the signed dword
+            // conversion. Reading RAX after an EAX write is different.
+            if (!(definitions[*id]&extended_word) || word_conversion || bits!=64 || v.size!=32) return {};
+            if (original.width==32 && original.division && original.division->step==Division::SignExtended)
+                n=original.division->dividend;
+            else if (original.width<=32 && original.maximum<=UINT16_MAX) n=cast(16,original.text);
+            else return {};
+            word_conversion=bit;
+        }
         result.text=float_type(bits)+"("+n+")";
         return result;
+    }
+
+    bool bind_scalar(Scalar &value,std::uint32_t ip) {
+        if (integers.reads.size()>=8) return false;
+        const auto marker=read_marker(integers.reads.size());
+        integers.reads.push_back({ip,float_text(value,true)});
+        value.text=marker;
+        value.typed.clear();
+        value.precedence=Atom;
+        value.binding=static_cast<unsigned>(integers.reads.size());
+        return true;
+    }
+
+    bool share_rounding(Scalar &lhs,Scalar &rhs) {
+        // The same nonzero effect set and producer in this straight
+        // line denotes one actual low-lane value, not an equal formula.
+        const auto same=[&](const Scalar &v) {
+            return lhs.bits==v.bits && lhs.effects==v.effects && lhs.producer==v.producer;
+        };
+        if (!allow_shared || !lhs.effects || !same(rhs) || lhs.binding!=rhs.binding) return false;
+        if (lhs.binding) {
+            // The ordered path has already materialized exactly this
+            // definition. Reuse its local, not the physical read again.
+            if (!ordered || lhs.binding>integers.reads.size()) return false;
+            shared=true;
+            return true;
+        }
+        // Start using the existing ordered rows at the sole already
+        // proved operation. Do not move a read, or an independent
+        // operation, from its original order to manufacture a local.
+        if (ordered || !integers.reads.empty() || !std::has_single_bit(lhs.effects) ||
+            (required&~(lhs.effects|lhs.definitions|rhs.definitions)) ||
+            !bind_scalar(lhs,lhs.producer)) return false;
+        const auto use=[&](Scalar &v) {
+            v.text=lhs.text;
+            v.typed.clear();
+            v.precedence=Atom;
+            v.binding=lhs.binding;
+        };
+        use(rhs);
+        for (auto &v:regs) if (same(v.low)) use(v.low);
+        ordered=shared=true;
+        return true;
     }
 
     bool step(const Image &image,std::uint32_t ip,const FunctionOp &op,std::uint64_t bit) {
@@ -2986,11 +3174,13 @@ struct FloatState {
         if (xmm_full_copy(ins)) {
             const int src=xmm(op.ops[last]);
             if (count!=2 || src<0) return false;
-            regs[dst]=regs[src];
+            auto next=regs[src];
+            if (src==1 && next.low.bits==64) next.low.definitions|=secondary();
+            write_xmm(dst,std::move(next),op,bit);
             return true;
         }
         if (same_register(op.ops[first],op.ops[last]) && xmm_write(ins,op.ops,15).zero==15) {
-            regs[dst]={{"0"},true};
+            write_xmm(dst,{{"0"},true},op,bit);
             return true;
         }
         const auto math=float_math(ins.mnemonic,ins.meta.category);
@@ -2999,7 +3189,7 @@ struct FloatState {
             const auto src=xmm(op.ops[last]);
             if (src<0 || !regs[src].second_dword_zero) return false;
         }
-        auto result=math.op==FloatMath::FromInt ? signed_integer(op.ops[last],math.bits) :
+        auto result=math.op==FloatMath::FromInt ? signed_integer(op,last,math.bits,ip,bit) :
             read(image,ip,op,last,math.source_bits,bit);
         if (!result) return false;
         if (math.op==FloatMath::Move) {
@@ -3015,7 +3205,8 @@ struct FloatState {
                 result->precedence=Atom;
             } else if (math.op!=FloatMath::FromInt) {
                 auto lhs=read(image,ip,op,first,math.bits,bit);
-                if (!lhs || (lhs->effects&result->effects)) return false;
+                if (!lhs || ((lhs->effects&result->effects) &&
+                    (math.op==FloatMath::Fused || !share_rounding(*lhs,*result)))) return false;
                 if (math.op==FloatMath::Fused) {
                     if (count!=3) return false;
                     auto acc=read(image,ip,op,0,math.bits,bit);
@@ -3056,21 +3247,15 @@ struct FloatState {
             result->input=0;
             result->bits=math.bits;
             result->effects|=bit;
+            result->producer=ip;
+            result->binding=0;
             required|=bit;
         }
         if (result->text.size()>320 || result->typed.size()>600) return false;
-        // A multi-read expression can have observations on both sides
-        // of an arithmetic instruction. Bind each such step in machine
-        // order, so neither a load nor a rounding moves past another.
-        if (ordered && (result->effects&bit)) {
-            if (integers.reads.size()>=8) return false;
-            const auto marker=read_marker(integers.reads.size());
-            integers.reads.push_back({ip,float_text(*result,true)});
-            result->text=marker;
-            result->typed.clear();
-            result->precedence=Atom;
-        }
-        regs[dst]={std::move(*result),math.bits==32 && second_zero};
+        // Bind these effects in machine order. This keeps the same
+        // path for multi-read expressions and for a reused rounding.
+        if (ordered && (result->effects&bit) && !bind_scalar(*result,ip)) return false;
+        write_xmm(dst,{std::move(*result),math.bits==32 && second_zero},op,bit);
         return true;
     }
 };
@@ -3561,6 +3746,7 @@ std::optional<std::string> float_leaf(const Image &image,const FunctionCode &cod
     const auto frame=leaf_frame(code,entry);
     FloatState state(image.sysv_abi());
     state.integers.image=&image;
+    state.watch_secondary=image.sysv_abi() && !code.return_hint.floating_bits();
     if (code.return_hint.floating_bits()) {
         state.types=code.automatic_types.get();
         state.entry=entry;
@@ -3574,16 +3760,42 @@ std::optional<std::string> float_leaf(const Image &image,const FunctionCode &cod
             break;
         }
     }
+    const bool ordinary=image.is_elf() && !image.project && !state.types &&
+                        (!image.has_entry() || image.pe.entry_rva!=entry) &&
+                        code.bound && !code.inferred && !code.fragment && !code.windowed &&
+                        !code.resume_rva && !code.overlap && !frame.restore &&
+                        code.jumps.empty() && code.switches.empty();
+    // Memory operands can reuse an existing ordered local, but must
+    // not start the register-only path that creates a new binding.
+    state.allow_shared=ordinary && (!memory_ops || state.ordered);
+    state.allow_signed_memory=ordinary && memory_ops==1;
+    state.allow_extended_word=ordinary;
     std::uint64_t bit=1;
     for (const auto &[ip,op]:code.ops) {
         const auto &ins=op.ins;
         if (ip!=entry || (ins.encoding!=ZYDIS_INSTRUCTION_ENCODING_LEGACY && ins.encoding!=ZYDIS_INSTRUCTION_ENCODING_VEX) ||
             (ins.attributes&(ZYDIS_ATTRIB_HAS_LOCK|ZYDIS_ATTRIB_HAS_BND|ZYDIS_ATTRIB_HAS_NOTRACK|
                              ZYDIS_ATTRIB_HAS_BRANCH_TAKEN|ZYDIS_ATTRIB_HAS_BRANCH_NOT_TAKEN))) return {};
+        if (op.incoming || op.non_branch_entry || op.no_return) {
+            if (state.shared || state.signed_memory_effect || state.extended_word) return {};
+            state.allow_shared=state.allow_signed_memory=state.allow_extended_word=false;
+        }
         if (ins.mnemonic==ZYDIS_MNEMONIC_RET) {
+            if ((state.shared || state.signed_memory_effect || state.extended_word) &&
+                std::uint64_t(ip)+ins.length!=*code.bound) return {};
             const auto &value=state.regs[0].low;
+            // This is the sole typed operation, not one step of a
+            // larger expression whose evaluation order was not tested.
+            if (state.signed_memory_effect &&
+                (value.effects!=state.signed_memory_effect || state.integers.reads.size()!=1)) return {};
+            if (state.extended_word && (!state.word_conversion || value.effects!=state.word_conversion ||
+                (!state.ordered && state.integers.reads.size()!=1))) return {};
+            // Keep the original exact effect check. The only added
+            // definition bits are observed physical writes to XMM1.
+            const auto covered=value.effects | value.definitions;
+            const auto secondary_only=state.secondary_definitions & ~state.required;
             if (ip!=code.ops.rbegin()->first || ins.operand_count_visible || ins.meta.branch_type!=ZYDIS_BRANCH_TYPE_NEAR ||
-                !value.bits || (value.effects|value.definitions)!=state.required) return {};
+                !value.bits || (covered&~secondary_only)!=state.required || (state.secondary()&~covered)) return {};
             auto &s=state.integers;
             // Reserve the declaration's input names only when assigning
             // ordered read temporaries, including names projected out of GPRs.
@@ -3591,7 +3803,17 @@ std::optional<std::string> float_leaf(const Image &image,const FunctionCode &cod
             s.entry=state.entry;
             if (state.ordered && !s.reads.empty()) s.eager_reads=s.reads.size()-1;
             auto text=finish_reads(s,value.text,ip,&fields);
-            if (text) result={value.bits,state.file_constants};
+            if (text) {
+                if (state.signed_memory_effect || (state.extended_word && !state.ordered)) {
+                    if (!fields.empty()) {
+                        fields.clear();
+                        return {};
+                    }
+                    const auto site=state.signed_memory_effect ? state.signed_memory_site : state.extended_word_site;
+                    fields.push_back({site,"return "+*text});
+                }
+                result={value.bits,state.file_constants};
+            }
             return text;
         }
         if (ip>=frame.body && &op!=frame.restore && ins.mnemonic!=ZYDIS_MNEMONIC_NOP &&

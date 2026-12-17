@@ -1169,6 +1169,406 @@ def check_indexed_objects(exe, root):
     assert "rax+rdi*1" in str(asm), asm
 
 
+def check_entry_index_addresses(exe, root):
+    """Observe the executed access, not the arithmetic building its address."""
+    path = root/"entry_index_addresses.elf"
+    cases = [
+        ("add", "48 63 f6 48 c1 e6 05 48 01 f7 f2 0f 58 87 40 06 00 00 "
+                "c6 87 38 06 00 00 01 f2 0f 11 87 40 06 00 00 c3",
+         [(10, "s", "+0x640", "read64"), (18, "s", "+0x638", "write8"), (25, "s", "+0x640", "write64")]),
+        ("swapped", "48 63 f6 48 c1 e6 05 f2 0f 5a 84 3e 40 06 00 00 c3", [(7, "s", "+0x640", "read64")]),
+        ("lea_copy", "48 63 f6 48 c1 e6 05 48 8d 04 3e 90 49 89 c2 41 0f bf 42 f4 c3", [(15, "s", "-0xc", "read16")]),
+        ("zero_extend", "89 f6 48 c1 e6 05 48 01 f7 0f b6 47 10 c3", [(9, "u", "+0x10", "read8")]),
+        ("scaled_root", "48 63 f6 48 c1 e6 05 f2 0f 5a 84 7e 40 06 00 00 c3", []),
+        ("reload", "48 63 f6 48 89 17 48 8b 3f 48 c1 e6 05 48 01 f7 8b 47 04 c3", []),
+        ("branch", "85 d2 74 03 48 63 f6 48 c1 e6 05 48 01 f7 8b 47 04 c3", []),
+        ("partial", "48 63 f6 66 89 c6 48 c1 e6 05 48 01 f7 8b 47 04 c3", []),
+        ("implicit", "48 63 d6 99 48 c1 e2 05 48 01 d7 8b 47 04 c3", []),
+        ("addr32", "48 63 f6 48 c1 e6 05 48 01 f7 67 8b 47 04 c3", []),
+    ]
+    for name, encoding, rows in cases:
+        code = bytes.fromhex(encoding)
+        data = framed()
+        data[0x230:0x230+len(code)] = code
+        struct.pack_into("<I", data, 0x334, len(code))
+        path.write_bytes(data)
+        cold, raw, body, warm = index_views(exe, path, "fields 1030 16", "function-asm 1030 32",
+                                            "explain 1030", "fields 1030 16")
+        assert cold == warm and not cold["limited"] and not raw["limited"], (name, cold, warm, raw)
+        expected = []
+        for offset, extension, delta, direction in rows:
+            idx = "i64(i32(entry.rsi))" if extension == "s" else "u64(u32(entry.rsi))"
+            expected.append({"rva": 0x1030+offset, "text": f"entry.rdi[32*{idx}]{delta} {direction}"})
+        if name == "reload":
+            # Do not turn a store/reload into the old entry value. Keep
+            # the original write and read through the actual root visible.
+            assert [(r["rva"], r["text"]) for r in cold["lines"]] == [
+                (0x1033, "arg1+0x0 read/write64 read@+1036")], cold
+        else:
+            assert [(r["rva"], r["text"]) for r in cold["lines"]] == [
+                (r["rva"], r["text"]) for r in expected], (name, cold)
+        if expected:
+            page, anchor = index_views(exe, path, "fields 1030 1", "asm @1 1")
+            assert page["lines"] == cold["lines"][:1] and anchor["lines"][0]["rva"] == expected[0]["rva"], (
+                name, page, anchor)
+            assert anchor["lines"][0]["text"] == {r["rva"]: r["text"] for r in raw["lines"]}[expected[0]["rva"]]
+        if name == "swapped":
+            # The destination is f32 but the instruction consumes m64.
+            assert (0x1037, "cvtsd2ss xmm0, qword ptr [rsi+rdi*1+0x640]") in [
+                (r["rva"], r["text"]) for r in raw["lines"]], raw
+        assert "entry.rdi[32*" not in str(body), (name, body)
+        if name == "add":
+            # The same bytes with no known function owner do not establish
+            # which physical register versions were present at entry.
+            struct.pack_into("<H", data, 56, 3)  # Hide the GNU_EH_FRAME program header.
+            path.write_bytes(data)
+            unowned, = index_views(exe, path, "fields 1030")
+            assert not unowned["lines"], unowned
+
+
+def check_gather_fields(exe, root):
+    """A memory lane is a conditional observation, not a contiguous field."""
+    path = root/"gather_table.elf"
+    dps = "c4 e2 65 92 0c 87"
+    cases = [
+        ("f32", dps, 0, "arg1[i32(ymm0[lane])*4]+0x0 gather read32 (0..8 lanes, i32(ymm3[lane]) < 0)"),
+        ("dword_copy_offset", "48 89 f9 48 8d 49 18 c4 e2 65 90 4c 81 f8", 7,
+         "arg1[i32(ymm0[lane])*4]+0x10 gather read32 (0..8 lanes, i32(ymm3[lane]) < 0)"),
+        ("f64_dword_index", "48 89 f9 c4 e2 8d 92 24 d9", 3,
+         "arg1[i32(xmm3[lane])*8]+0x0 gather read64 (0..4 lanes, i64(ymm14[lane]) < 0)"),
+        ("dword_qword_index", "c4 e2 65 91 0c 87", 0,
+         "arg1[i64(ymm0[lane])*4]+0x0 gather read32 (0..4 lanes, i32(xmm3[lane]) < 0)"),
+        ("qword_xmm", "c4 e2 e1 91 0c c7", 0,
+         "arg1[i64(xmm0[lane])*8]+0x0 gather read64 (0..2 lanes, i64(xmm3[lane]) < 0)"),
+        ("k_mask", "62 f2 7d 49 92 0c 87", 0, ""),
+        ("addr32", "67 "+dps, 0, ""),
+        ("fs", "64 "+dps, 0, ""),
+        ("different_roots", "85 d2 74 03 48 89 f7 "+dps, 7, ""),
+        ("partial_base", "40 88 f7 "+dps, 3, ""),
+        ("narrow_base", "89 f7 "+dps, 2, ""),
+        ("no_base", "c4 e2 65 92 0c 85 20 00 00 00", 0, ""),
+    ]
+    for name, encoding, at, row in cases:
+        before, after = bytes.fromhex("8b 46 04"), bytes.fromhex("89 06 c3")
+        body = bytes.fromhex(encoding)
+        code = before + body + after
+        data = framed()
+        data[0x230:0x230+len(code)] = code
+        struct.pack_into("<I", data, 0x334, len(code))
+        path.write_bytes(data)
+        rva = 0x1030 + len(before) + at
+        first, raw, explain, warm = index_views(exe, path, "fields 1030", "function-asm 1030 32",
+                                                "explain 1030", "fields 1030")
+        expected = [{"rva": 0x1030, "text": "arg2+0x4 read32"}]
+        if row:
+            expected.append({"rva": rva, "text": row})
+        expected.append({"rva": 0x1030+len(before)+len(body), "text": "arg2+0x0 write32"})
+        assert not first["limited"] and first == warm and first["lines"] == expected, (name, first, expected)
+        assert "gather read" not in str(explain) and not raw["limited"], (name, explain, raw)
+        source = next(r for r in raw["lines"] if r["rva"] == rva)
+        assert "gather" in source["text"], (name, source)
+        if row:
+            page, second, third, again, middle, anchor = index_views(
+                exe, path, "fields 1030 1", "next", "next", "fields 1030 1", "next", "asm @1 1")
+            assert not third["limited"] and page["lines"] + second["lines"] + third["lines"] == expected, (
+                name, page, second, third)
+            assert again == page and middle == second and anchor["lines"] == [source], (name, again, middle, anchor)
+        if name == "f32":
+            struct.pack_into("<H", data, 56, 3)  # Drop the GNU_EH_FRAME owner.
+            path.write_bytes(data)
+            unowned, = index_views(exe, path, "fields 1030")
+            assert "gather read" not in str(unowned), unowned
+
+
+def check_vex_masked_stores(exe, root):
+    """Report the mask at each original store, not a full vector write."""
+    path = root/"masked_tail_stores.elf"
+    ps = "c4 e2 7d 2e 0f"
+    cases = [
+        ("different_masks", ps+" c4 e2 6d 2e 1f c5 fc 29 0f c3",
+         [(0, "arg1+0x0 write256; nominal width; masked write 8x32 {ymm0.sign} @+1030"
+              "; masked write 8x32 {ymm2.sign} @+1035; other write")],
+         [(0, "vmaskmovps [rdi], ymm0, ymm1"), (5, "vmaskmovps [rdi], ymm2, ymm3"),
+          (10, "vmovaps [rdi], ymm1")]),
+        ("same_register_new_value", ps+" c5 fd 76 c0 "+ps+" c5 fc 29 0f c3",
+         [(0, "arg1+0x0 write256; nominal width; masked write 8x32 {ymm0.sign} @+1030"
+              "; masked write 8x32 {ymm0.sign} @+1039; other write")],
+         [(0, "vmaskmovps [rdi], ymm0, ymm1"), (5, "vpcmpeqd ymm0, ymm0, ymm0"),
+          (9, "vmaskmovps [rdi], ymm0, ymm1")]),
+        ("xmm_qword_overlap", "c4 e2 e9 8e 5f 10 8b 47 14 c3",
+         [(0, "arg1+0x10 write128 overlap; nominal width/overlap; masked write 2x64 {xmm2.sign} @+1030"),
+          (6, "arg1+0x14 read32 overlap")],
+         [(0, "vpmaskmovq [rdi+0x10], xmm2, xmm3"), (6, "mov eax, [rdi+0x14]")]),
+        ("first_pass", "85 f6 74 0d c4 e2 f5 8e 07 48 83 c7 08 ff ce 75 f3 c3",
+         [(4, "arg1+0x0 write256; nominal width; masked write 4x64 {ymm1.sign} @+1034 (first pass)")],
+         [(4, "vpmaskmovq [rdi], ymm1, ymm0"), (9, "add rdi, 0x08")]),
+        ("load_only", "c4 e2 71 8c 1f c3", [(0, "arg1+0x0 read128")],
+         [(0, "vpmaskmovd xmm3, xmm1, [rdi]")]),
+        ("unmasked", "c5 fc 29 0f c3", [(0, "arg1+0x0 write256")], [(0, "vmovaps [rdi], ymm1")]),
+        ("unknown_base", "89 f7 "+ps+" c3", [], [(2, "vmaskmovps [rdi], ymm0, ymm1")]),
+    ]
+    for name, encoding, expected, instructions in cases:
+        code = bytes.fromhex(encoding)
+        data = framed()
+        data[0x230:0x230+len(code)] = code
+        struct.pack_into("<I", data, 0x334, len(code))
+        path.write_bytes(data)
+        cold, raw, body, warm = index_views(exe, path, "fields 1030", "function-asm 1030 32",
+                                            "explain 1030", "fields 1030")
+        assert cold == warm and not cold["limited"] and not raw["limited"], (name, cold, warm, raw)
+        assert cold["lines"] == [{"rva": 0x1030+off, "text": row} for off, row in expected], (name, cold)
+        assert ".sign}" not in str(body), (name, body)
+        by_rva = {row["rva"]: row["text"] for row in raw["lines"]}
+        assert all(by_rva[0x1030+off] == row for off, row in instructions), (name, raw)
+        if expected:
+            one, at = index_views(exe, path, "fields 1030 1", "asm @1 1")
+            assert one["lines"] == cold["lines"][:1], (name, one, cold)
+            anchor = 0x1030+expected[0][0]
+            assert at["lines"] == [{"rva": anchor, "text": by_rva[anchor]}], (name, at)
+
+
+def check_nested_extensions(exe, root):
+    # The address is already proved by the ordinary fields walk. Only a
+    # single physical extending load can describe this derived row.
+    path = root/"nested_extensions.dll"
+    cases = [
+        ("48 8b 41 10 48 63 04 90 c3", 4, "*(arg1+0x10)[rdx*4]+0x0 read32 sign-extended to 64"),
+        ("48 8b 41 10 48 8b 04 d0 c3", 4, "*(arg1+0x10)[rdx*8]+0x0 read64"),
+        # Other extending widths deliberately keep the old rendering.
+        ("4c 8b 41 10 41 0f bf 04 50 c3", 4, "*(arg1+0x10)[rdx*2]+0x0 read16"),
+        ("4c 8b 41 10 41 0f b7 04 50 c3", 4, "*(arg1+0x10)[rdx*2]+0x0 read16"),
+        # The load is plain m32; CDQE extends the register, not this access.
+        ("48 8b 41 10 8b 04 90 48 98 c3", 4, "*(arg1+0x10)[rdx*4]+0x0 read32"),
+        # Same subfield, but independent reads or a write between them.
+        ("48 8b 41 10 4c 63 40 04 8b 40 04 c3", 4, "*(arg1+0x10)+0x4 read32"),
+        ("48 8b 41 10 4c 63 40 04 89 50 04 8b 40 04 c3", 4, "*(arg1+0x10)+0x4 read/write32"),
+        # No shown nested read through a truncated address.
+        ("48 8b 41 10 67 48 63 04 90 c3", None, ""),
+    ]
+    data, entries = program([b"\xc3"]+[bytes.fromhex(code) for code, _, _ in cases])
+    path.write_bytes(data)
+    ips = entries[1:]
+    fields = [f"fields {ip:x} 16" for ip in ips]
+    rows = index_views(exe, path, *fields, f"function-asm {ips[0]:x} 10", f"explain {ips[0]:x}", fields[0])
+    for i, (_, offset, label) in enumerate(cases):
+        # First the real base load, then exactly the existing nested row.
+        result = [(line["rva"], line["text"]) for line in rows[i]["lines"]]
+        want = [(ips[i], "arg1+0x10 read64"+(" ptr" if offset is not None else ""))]
+        if offset is not None:
+            if i==6:
+                label += f" write@+{ips[i]+8:x}"
+            want.append((ips[i]+offset, label))
+        assert result == want and not rows[i]["limited"], (i, rows[i], want)
+    assert rows[-3]["lines"][1] == {"rva": ips[0]+4, "text": "movsxd rax, dword ptr [rax+rdx*4]"}, rows[-3]
+    assert "extended to " not in str(rows[-2]) and rows[-1] == rows[0], rows[-2:]
+
+    # The loop may execute zero times. Preserve the conditional first-pass
+    # scope and the different 32/64-bit physical element widths.
+    path = root/"nested_extension_first_pass.elf"
+    arm = ("48 8b 47 10 48 85 f6 7e 19 4c 8d 04 b0 31 d2 48 63 08 48 83 c0 04 "
+           "48 01 ca 49 39 c0 75 f1 48 89 d0 c3 31 c0 c3")
+    long_arm = arm.replace("4c 8d 04 b0", "4c 8d 04 f0").replace("48 63 08", "48 8b 08").replace("c0 04", "c0 08")
+    for code, use, ins in ((arm, "read32 sign-extended to 64", "movsxd rcx, dword ptr [rax]"),
+                           (long_arm, "read64", "mov rcx, [rax]")):
+        data = framed()
+        buf = bytes.fromhex(code)
+        data[0x230:0x230+len(buf)] = buf
+        struct.pack_into("<I", data, 0x334, len(buf))
+        path.write_bytes(data)
+        first, raw, ordinary, again = index_views(exe, path, "fields 1030 16", "function-asm 1030 32",
+                                                  "explain 1030", "fields 1030 16")
+        assert first == again and not first["limited"] and not raw["limited"], (first, raw)
+        assert [(x["rva"], x["text"]) for x in first["lines"]] == [
+            (0x1030, "arg1+0x10 read64"), (0x103f, f"*(arg1+0x10)+0x0 {use} (first pass)")], first
+        assert {"rva": 0x103f, "text": ins} in raw["lines"] and "extended to " not in str(ordinary), (raw, ordinary)
+
+
+def check_index_numeric_reads(exe, root):
+    path = root/"indexed_numeric_reads.dll"
+    # Treat only the exact m32 operand as i32 or f32. A raw MOVSS
+    # neither commits to numerical arithmetic nor to a storage type.
+    fixtures = [
+        "48 8b 41 10 f3 0f 2a 04 90 f3 41 0f 59 04 90 c3",
+        "48 8b 41 10 f3 0f 10 04 90 f3 41 0f 10 0c 90 c3",
+        "48 8b 41 10 f3 0f 2a 40 04 f3 0f 59 40 04 c3",
+    ]
+    data, entries = program([bytes.fromhex("c3")]+[bytes.fromhex(code) for code in fixtures])
+    path.write_bytes(data)
+    a, b, c = entries[1:]
+    rows = index_views(exe, path, *(f"fields {site:x} 20" for site in (a,b,c)),
+                        f"function-asm {a:x} 20", f"fields {a:x} 20")
+    first, copy, mixed, raw, again = rows
+    assert first == again and not first["limited"], rows
+    summary = lambda r: [(x["rva"], x["text"]) for x in r["lines"]]
+    prefix, source, coefficient = "arg1+0x10 read64 ptr", "*(arg1+0x10)[rdx*4]+0x0 read32", "arg3[rdx*4]+0x0 read32"
+    assert summary(first) == [(a, prefix), (a+4, source+" i32 converted to f32"),
+                              (a+9, coefficient+" f32 input to mulss")], first
+    assert summary(copy) == [(b, prefix), (b+4, source), (b+9, coefficient)], copy
+    assert summary(mixed) == [(c, prefix), (c+4, "*(arg1+0x10)+0x4 read32")], mixed
+    asm = dict(summary(raw))
+    assert asm[a+4]=="cvtsi2ss xmm0, dword ptr [rax+rdx*4]" and asm[a+9]=="mulss xmm0, [r8+rdx*4]", raw
+
+
+def check_overlapping_extensions(exe, root):
+    """Storage overlap is not uncertainty about a specific load opcode."""
+    path = root/"overlapping_extensions.elf"
+    cases = [
+        ("same_slot_versions", "48 8b 07 0f bf 4f 04 66 89 57 04 0f b7 57 04 c3", [
+            (0x0, "arg1+0x0 read64 overlap"),
+            (0x3, "arg1+0x4 read/write16 write@+1037 overlap; sign-extended to 32 @+1033; zero-extended to 32 @+103b"),
+        ]),
+        ("same_width_only", "0f bf 07 0f b7 0f c3", [
+            (0x0, "arg1+0x0 read16 sign-extended to 32; zero-extended to 32 @+1033"),
+        ]),
+        ("m32_fp_mask", "48 8b 07 48 63 4f 02 f3 0f 59 47 04 f6 47 01 01 c3", [
+            (0x0, "arg1+0x0 read64 overlap"),
+            (0x3, "arg1+0x2 read32 overlap"),
+            (0x7, "arg1+0x4 read32 overlap"),
+            (0xc, "arg1+0x1 read8 overlap"),
+        ]),
+        ("mixed_roots", "48 8b 07 85 d2 75 03 48 89 f7 0f bf 4f 04 c3", [
+            (0x0, "arg1+0x0 read64"),
+            (0xa, "one of {arg1, arg2}+0x4 read16"),
+        ]),
+        ("register_extend", "48 8b 07 66 8b 4f 04 0f bf c9 c3", [
+            (0x0, "arg1+0x0 read64 overlap"),
+            (0x3, "arg1+0x4 read16 overlap"),
+        ]),
+        ("single_read", "48 8b 07 0f bf 4f 04 c3", [
+            (0x0, "arg1+0x0 read64 overlap"),
+            (0x3, "arg1+0x4 read16 overlap; sign-extended to 32 @+1033"),
+        ]),
+    ]
+    for name, encoding, expected in cases:
+        data = framed()
+        code = bytes.fromhex(encoding)
+        data[0x230:0x230+len(code)] = code
+        struct.pack_into("<I", data, 0x334, len(code))
+        path.write_bytes(data)
+        cold, raw, body, warm = index_views(exe, path, "fields 1030 24", "function-asm 1030 32",
+                                            "explain 1030", "fields 1030 24")
+        assert cold == warm, (name, cold, warm)
+        assert [(r["rva"], r["text"]) for r in cold["lines"]] == [
+            (0x1030+offset, text) for offset, text in expected], (name, cold)
+        assert "extended to " not in str(body), (name, body)
+        if name != "same_slot_versions":
+            continue
+        # An intervening write can change all 16 bits. Attribute both
+        # interpretations to their own original instruction, not a field type.
+        ops = {row["rva"]: row["text"] for row in raw["lines"]}
+        assert ops[0x1033] == "movsx ecx, word ptr [rdi+0x04]", raw
+        assert ops[0x1037] == "mov [rdi+0x04], dx", raw
+        assert ops[0x103b] == "movzx edx, word ptr [rdi+0x04]", raw
+        first, rest, anchor = index_views(exe, path, "fields 1030 1", "next", "asm @1 1")
+        assert first["lines"]+rest["lines"] == cold["lines"] and not rest["limited"]
+        assert anchor["lines"][0]["rva"] == 0x1033 and anchor["lines"][0]["text"] == ops[0x1033]
+
+
+def check_unique_entry_arms(exe, root):
+    """A paid single predecessor supplies current GPR roots, not an old index."""
+    path = root/"entry_index_arms.elf"
+    cases = [
+        ("taken", "83 fe 02 7e 11 83 ee 08 48 63 f6 48 c1 e6 05 48 01 f7 8b 47 04 c3 48 63 f6 48 c1 e6 05 48 01 "
+                  "f7 8b 47 04 c3", [(0x20, "entry.rdi[32*i64(i32(entry.rsi))]+0x4 read32")]),
+        ("fallthrough", "48 89 f8 83 fe 02 7f 11 48 63 f6 48 89 f7 48 c1 e7 05 48 01 c7 8b 47 04 c3 83 ee 08 48 63 f6 "
+                  "48 c1 e6 05 48 01 f7 8b 47 04 c3", [(0x15, "entry.rdi[32*i64(i32(entry.rsi))]+0x4 read32")]),
+        ("other_root", "85 c9 74 05 48 89 d7 eb 00 48 63 f6 48 c1 e6 05 48 01 f7 8b 47 04 c3", []),
+        ("earlier_index", "48 63 f6 85 d2 74 03 31 c0 c3 48 c1 e6 05 48 01 f7 8b 47 04 c3", []),
+        ("intervening_write", "85 d2 74 03 31 c0 c3 48 63 f6 48 c1 e6 05 48 01 f7 89 02 8b 47 04 c3", [(0x11, "arg3+0x0 write32")]),
+        ("unsigned_index", "85 d2 74 03 31 c0 c3 89 f6 48 c1 e6 05 48 01 f7 8b 47 04 c3", []),
+        ("early_read", "8b 47 08 85 d2 74 03 31 c0 c3 48 63 f6 48 c1 e6 05 48 01 f7 8b 47 04 c3", [(0x0, "arg1+0x8 read32")]),
+        ("acyclic_back_edge", "83 fe 02 7e 13 83 ee 08 48 63 f6 48 c1 e6 05 48 01 f7 8b 47 04 eb 00 c3 48 63 f6 48 c1 e6 05 "
+                  "48 01 f7 8b 47 04 eb f0", [(0x22, "entry.rdi[32*i64(i32(entry.rsi))]+0x4 read32")]),
+    ]
+    for name, encoding, expected in cases:
+        data = framed()
+        code = bytes.fromhex(encoding)
+        data[0x230:0x230+len(code)] = code
+        struct.pack_into("<I", data, 0x334, len(code))
+        path.write_bytes(data)
+        cold, raw, body, warm = index_views(exe, path, "fields 1030 24", "function-asm 1030 40",
+                                            "explain 1030", "fields 1030 24")
+        assert cold == warm and not raw["limited"], (name, cold, warm, raw)
+        assert [(r["rva"], r["text"]) for r in cold["lines"]] == [
+            (0x1030+offset, text) for offset, text in expected], (name, cold)
+        assert "entry.rdi[32*" not in str(body), (name, body)
+        if name not in {"taken", "fallthrough", "acyclic_back_edge"}:
+            continue
+        # Irrespective of physical branch order, the ESI-8 read remains
+        # present in asm and must not get the untouched entry ESI witness.
+        reads = [r for r in raw["lines"] if r["text"] == "mov eax, [rdi+0x04]"]
+        assert len(reads) == 2 and len(cold["lines"]) == 1, (name, raw, cold)
+        _, anchor = index_views(exe, path, "fields 1030 1", "asm @1 1")
+        assert anchor["lines"][0] in reads and anchor["lines"][0]["rva"] == cold["lines"][0]["rva"], anchor
+
+
+
+def check_initial_full_width_addresses(exe, root):
+    # These are normal two-limb copy loops, never executed by the test.
+    # The first iteration is conditional; a second iteration must not
+    # inherit its byte displacements. Index names denote entry bit values.
+    path = root/"entry_first_copy.elf"
+    cases = [
+        ("direct",
+         "48 8d 74 d6 f8 48 8d 3c d7 48 83 ea 02 72 1c 48 8b 06 4c 8b 46 f8 48 8d 76 f0 48 8d 7f "
+         "f0 48 89 47 08 4c 89 07 48 83 ea 02 73 e4 c3", [15, 18, 30, 34], []),
+        ("shifted",
+         "49 89 d2 49 c1 e2 03 48 83 ee 08 4c 01 d6 90 4c 01 d7 48 83 ea 02 72 1c 48 8b 06 4c 8b "
+         "46 f8 48 8d 76 f0 48 8d 7f f0 48 89 47 08 4c 89 07 48 83 ea 02 73 e4 c3", [24, 27, 39, 43], []),
+        ("narrow",
+         "89 d2 48 8d 74 d6 f8 48 8d 3c d7 48 83 ea 02 72 1c 48 8b 06 4c 8b 46 f8 48 8d 76 f0 48 "
+         "8d 7f f0 48 89 47 08 4c 89 07 48 83 ea 02 73 e4 c3", [], []),
+        ("partial",
+         "48 8d 74 d6 f8 48 8d 3c d7 48 83 ea 02 72 1f 48 8b 06 4c 8b 46 f8 48 8d 76 f0 48 8d 7f "
+         "f0 44 89 cf 48 89 47 08 4c 89 07 48 83 ea 02 73 e1 c3", [15, 18], []),
+        ("addr32",
+         "48 8d 74 d6 f8 48 8d 3c d7 48 83 ea 02 72 20 67 48 8b 06 67 4c 8b 46 f8 48 8d 76 f0 48 "
+         "8d 7f f0 67 48 89 47 08 67 4c 89 07 48 83 ea 02 73 e0 c3", [], []),
+        ("prefix_load",
+         "4d 8b 01 48 8d 74 d6 f8 48 8d 3c d7 48 83 ea 02 72 1c 48 8b 06 4c 8b 46 f8 48 8d 76 f0 "
+         "48 8d 7f f0 48 89 47 08 4c 89 07 48 83 ea 02 73 e4 c3", [], [(0, 'arg6+0x0 read64')]),
+        ("multiple",
+         "48 8d 74 d6 f8 48 8d 3c d7 48 83 ea 02 72 20 85 c9 75 1d 48 8b 06 4c 8b 46 f8 48 8d 76 "
+         "f0 48 8d 7f f0 48 89 47 08 4c 89 07 48 83 ea 02 73 e4 c3 4c 89 ce eb de", [], []),
+        ("bridge_adjust",
+         "48 8d 74 d6 f8 48 8d 3c d7 48 83 ea 02 72 20 48 8d 7f f8 48 8b 06 4c 8b 46 f8 48 8d 76 "
+         "f0 48 8d 7f f0 48 89 47 08 4c 89 07 48 83 ea 02 73 e4 c3", [19, 22, 34, 38], []),
+        ("bridge_implicit",
+         "48 8d 74 d6 f8 48 8d 3c d7 48 83 ea 02 72 1e 53 5b 48 8b 06 4c 8b 46 f8 48 8d 76 f0 48 "
+         "8d 7f f0 48 89 47 08 4c 89 07 48 83 ea 02 73 e4 c3", [], []),
+    ]
+    proof = ["entry.rsi[8*entry.rdx]-0x8 read64 (first pass)",
+             "entry.rsi[8*entry.rdx]-0x10 read64 (first pass)",
+             "entry.rdi[8*entry.rdx]-0x8 write64 (first pass)",
+             "entry.rdi[8*entry.rdx]-0x10 write64 (first pass)"]
+    for name, encoding, sites, old in cases:
+        code = bytes.fromhex(encoding)
+        data = framed()
+        data[0x230:0x230+len(code)] = code
+        struct.pack_into("<I", data, 0x334, len(code))
+        path.write_bytes(data)
+        cold, raw, ordinary, warm = index_views(
+            exe, path, "fields 1030 32", "function-asm 1030 48", "explain 1030", "fields 1030 32")
+        # The transit block in bridge_adjust really changes the destination,
+        # unlike padding; interpreting it as inert would give the wrong offsets.
+        expected = proof[:2] + ["entry.rdi[8*entry.rdx]-0x10 write64 (first pass)",
+                               "entry.rdi[8*entry.rdx]-0x18 write64 (first pass)"] if name == "bridge_adjust" else proof
+        want = [(0x1030+rva, text) for rva, text in old + list(zip(sites, expected))]
+        assert [(row["rva"], row["text"]) for row in cold["lines"]] == want, (name, cold)
+        assert cold == warm and not cold["limited"] and not raw["limited"], (name, cold, warm, raw)
+        assert "[8*entry.rdx]" not in str(ordinary), ordinary
+        # Raw operands and source references retain precisely the decoded accesses.
+        physical = {row["rva"]: row["text"] for row in raw["lines"]}
+        for at in sites:
+            assert physical[0x1030+at] in {
+                "mov rax, [rsi]", "mov r8, [rsi-0x08]", "mov [rdi+0x08], rax", "mov [rdi], r8"
+            }, (name, at, physical)
+        if sites:
+            page, anchor = index_views(exe, path, "fields 1030 1", "asm @1 1")
+            assert page["lines"] == cold["lines"][:1]
+            assert anchor["lines"] == [{"rva": 0x1030+sites[0], "text": "mov rax, [rsi]"}], anchor
+
+
 def check_computed_addresses(exe, root):
     """LEA captures the index. Only a later memory operand witnesses a field."""
     path = root/"addressed_records.dll"
@@ -1248,6 +1648,102 @@ def check_computed_addresses(exe, root):
     whole, = index_views(exe, path, "fields 1030")
     assert whole["lines"] == [{"rva": 0x1034, "text": "arg1[rsi*8]+0x4 read32 lea@+0x1030"},
                              {"rva": 0x1037, "text": "arg1[rsi*8]+0x8 write16 lea@+0x1030"}]
+
+
+def check_guarded_indexed_stores(exe, root):
+    path = root/"guarded_indexed_stores.elf"
+    lea = "48 8d 44 b7 10 "
+    seed = lea+"39 50 04 "
+    read = (0x1035, "arg1[rsi*4]+0x14 read32 lea@+0x1030")
+    write = (0x103a, "arg1[rsi*4]+0x14 write32 lea@+0x1030 (jnl@+0x1038 not taken)")
+    cases = [
+        (seed+"7d 03 89 50 04 8b 77 08 c3",
+         [read, (0x103d, "arg1+0x8 read32"), write], 0x103a, "mov [rax+0x04], edx"),
+        # Independent carrier and a NOP after Jcc. The read remains 64
+        # bits and only the real word store gets the fallthrough witness.
+        ("4e 8d 4c c2 10 4d 89 cb 49 39 4b 04 75 06 90 66 41 89 4b 04 c3",
+         [(0x1038, "arg3[r8*8]+0x14 read64 lea@+0x1030"),
+          (0x103f, "arg3[r8*8]+0x14 write16 lea@+0x1030 (jnz@+0x103c not taken)")],
+         0x103f, "mov [r11+0x04], cx"),
+        # GCC's untyped scalar max-update: a single original m64 read,
+        # flag-producing compare, and m64 write only on the fallthrough.
+        ("48 8d 04 f7 f2 0f 10 08 66 0f 2f c1 76 04 f2 0f 11 00 66 0f 28 c1 c3",
+         [(0x1034, "arg1[rsi*8]+0x0 read64 lea@+0x1030"),
+          (0x103e, "arg1[rsi*8]+0x0 write64 lea@+0x1030 (jbe@+0x103c not taken)")],
+         0x103e, "movsd [rax], xmm0"),
+        # VEX and an actual 128-bit store are not the legacy scalar witness.
+        ("48 8d 04 f7 f2 0f 10 08 66 0f 2f c1 76 04 c5 fb 11 00 66 0f 28 c1 c3",
+         [(0x1034, "arg1[rsi*8]+0x0 read64 lea@+0x1030")],
+         0x103e, "vmovsd [rax], xmm0"),
+        ("48 8d 04 f7 f2 0f 10 08 66 0f 2f c1 76 04 66 0f 11 00 66 0f 28 c1 c3",
+         [(0x1034, "arg1[rsi*8]+0x0 read64 lea@+0x1030")],
+         0x103e, "movupd [rax], xmm0"),
+        # A different predecessor can skip the address capture.
+        ("85 c9 74 0a "+seed+"7d 03 89 50 04 c3",
+         [(0x1039, "arg1[rsi*4]+0x14 read32 lea@+0x1034")], 0x103e, "mov [rax+0x04], edx"),
+        # A branch to its successor or to a store on the taken arm
+        # does not establish this fallthrough-only witness.
+        (seed+"7d 00 89 50 04 c3", [read], 0x103a, "mov [rax+0x04], edx"),
+        (seed+"7d 01 c3 89 50 04 c3", [read], 0x103b, "mov [rax+0x04], edx"),
+        (seed+"e3 03 89 50 04 c3", [read], 0x103a, "mov [rax+0x04], edx"),
+        # The later register is not the old indexed address.
+        (seed+"7d 06 48 89 f8 89 50 04 c3",
+         [read, (0x103d, "arg1+0x4 write32")], 0x103d, "mov [rax+0x04], edx"),
+        # Do not pass another potentially aliasing write in either part.
+        (seed+"7d 06 41 89 10 89 50 04 c3",
+         [read, (0x103a, "arg5+0x0 write32")], 0x103d, "mov [rax+0x04], edx"),
+        (lea+"41 89 10 39 50 04 7d 03 89 50 04 c3",
+         [(0x1035, "arg5+0x0 write32"), (0x1038, "arg1[rsi*4]+0x14 read32 lea@+0x1030")],
+         0x103d, "mov [rax+0x04], edx"),
+    ]
+    for i, (encoded, expected, at, instruction) in enumerate(cases):
+        code = bytes.fromhex(encoded)
+        data = framed()
+        data[0x230:0x230+len(code)] = code
+        struct.pack_into("<I", data, 0x334, len(code))
+        path.write_bytes(data)
+        fields, _, repeat, raw = index_views(exe, path, "fields 1030 40", "explain 1030",
+                                            "fields 1030 40", "function-asm 1030 40")
+        assert fields == repeat and not fields["limited"], (encoded, fields, repeat)
+        assert fields["lines"] == [{"rva": rva, "text": text} for rva, text in expected], (encoded, fields)
+        assert {"rva": at, "text": instruction} in raw["lines"], (encoded, raw)
+        if i == 0:
+            pages = index_views(exe, path, "fields 1030 1", "next", "next")
+            assert [p["lines"] for p in pages] == [[line] for line in fields["lines"]], pages
+            assert [p.get("next_skip") for p in pages] == [1, 2, None], pages
+
+
+def check_guarded_address_budget(exe, root):
+    path = root/"guarded_address_budget.elf"
+    lea = "48 8d 44 b7 10 "
+    to_guard = bytes.fromhex(lea+"39 50 04 "+"90 "*12+"7d 04 90 89 50 04")
+    straight = bytes.fromhex(lea+"90 "*15+"89 50 04")
+    code = to_guard*16+straight*2+b"\xc3"
+    data = framed()
+    # Relocate the unwind bytes in the file (not in virtual memory) to
+    # create room for a single exact, larger executable interval.
+    data[0x800:0x840] = data[0x300:0x340]
+    struct.pack_into("<QQ", data, 64+56+32, 0x400, 0x400)
+    for ph in (2, 3):
+        struct.pack_into("<Q", data, 64+56*ph+8, 0x800)
+    struct.pack_into("<I", data, 0x834, len(code))
+    data[0x230:0x230+len(code)] = code
+    path.write_bytes(data)
+    # The old walks use 16*14 + 2*16 = 256 charges. The extra edge
+    # suffixes spend two independent charges on each of the first
+    # eight branches, leaving both final old stores intact.
+    whole, = index_views(exe, path, "fields 1030 80")
+    old, later = [], []
+    for i in range(16):
+        ip = 0x1030+i*len(to_guard)
+        old.append({"rva": ip+5, "text": f"arg1[rsi*4]+0x14 read32 lea@+0x{ip:x}"})
+        if i < 8:
+            later.append({"rva": ip+23, "text": f"arg1[rsi*4]+0x14 write32 lea@+0x{ip:x} "
+                                               f"(jnl@+0x{ip+20:x} not taken)"})
+    for i in range(2):
+        ip = 0x1030+16*len(to_guard)+i*len(straight)
+        old.append({"rva": ip+20, "text": f"arg1[rsi*4]+0x14 write32 lea@+0x{ip:x}"})
+    assert not whole["limited"] and whole["lines"] == old+later, whole
 
 
 def check_literal_indices(exe, root):
@@ -1338,6 +1834,16 @@ def check(exe, root):
     check_index_choices(exe, root)
     check_indexed_objects(exe, root)
     check_computed_addresses(exe, root)
+    check_guarded_indexed_stores(exe, root)
+    check_guarded_address_budget(exe, root)
+    check_entry_index_addresses(exe, root)
+    check_overlapping_extensions(exe, root)
+    check_nested_extensions(exe, root)
+    check_index_numeric_reads(exe, root)
+    check_gather_fields(exe, root)
+    check_vex_masked_stores(exe, root)
+    check_unique_entry_arms(exe, root)
+    check_initial_full_width_addresses(exe, root)
     check_index_arithmetic(exe, root)
     check_bound_helpers(exe, root)
     check_home_inputs(exe, root)
@@ -1863,7 +2369,178 @@ def check(exe, root):
         assert fields(rva)==["arg1+0x0 read8 sign-extended to 32"]
 
 
+def check_first_iteration_accesses(exe, root):
+    from test_native_large_fields import elf as fixture
+
+    # The first physical access has a definite address only if entered.
+    # Preserve both sides of an actual A5 even when they share a pointer.
+    cases = (
+        ('gmp', '48 8d 04 f7 48 8b 10 4c 8d 40 08 48 85 d2 75 0d 90 49 8b 10 49 83 c0 08 48 85 d2 74 f4 48 89 d0 c3', 17),
+        ('gmp', '85 c9 74 10 48 8d 04 f7 48 8b 10 4c 8d 40 08 48 85 d2 75 0c 49 8b 10 49 83 c0 08 48 85 d2 74 f4 48 89 d0 c3', None),
+        ('gmp', '48 8d 04 f7 48 8b 10 4c 8d 40 08 4d 89 d0 48 85 d2 75 0c 49 8b 10 49 83 c0 08 48 85 d2 74 f4 48 89 d0 c3', None),
+        ('gmp', '48 8d 04 f7 48 8b 10 4c 8d 40 08 48 85 d2 75 0b 41 8b 10 49 83 c0 08 85 d2 74 f5 48 89 d0 c3', None),
+        ('gmp', '48 8d 04 f7 48 8b 10 4c 8d 40 08 45 89 d0 48 85 d2 75 0c 49 8b 10 49 83 c0 08 48 85 d2 74 f4 48 89 d0 c3', None),
+        ('tcl', '48 8b 76 10 48 8b 7f 18 85 d2 7e 07 90 a5 83 ea 01 7f fa fc c3', 13),
+        ('tcl', '48 8b 76 10 48 89 f7 85 d2 7e 07 90 a5 83 ea 01 7f fa fc c3', 12),
+        ('tcl', '48 8b 76 10 48 8b 7f 18 85 c9 7c 05 85 d2 7e 07 90 a5 83 ea 01 7f fa fc c3', None),
+        ('tcl', '48 8b 76 10 4c 89 d7 85 d2 7e 07 90 a5 83 ea 01 7f fa fc c3', None),
+        ('tcl', '48 8b 76 10 48 8b 7f 18 85 d2 7e 08 90 f3 a5 83 ea 01 7f f9 fc c3', None),
+        ('tcl', '48 8b 76 10 48 8b 7f 18 85 d2 7e 08 90 67 a5 83 ea 01 7f f9 fc c3', None),
+        ('tcl', '48 8b 76 10 48 8b 7f 18 fd 85 d2 7e 07 90 a5 83 ea 01 7f fa fc c3', 14),
+    )
+    path=root/"initial-access.elf"
+    for kind,encoded,off in cases:
+        path.write_bytes(fixture(bytes.fromhex(encoded)))
+        for mode in ("--session","--session-compact"):
+            raw=subprocess.check_output([exe,path,mode,"--gpu=off"],timeout=20,
+                             input=b"fields 3000 24\nfunction-asm 3000 24\n").splitlines()
+            fields,assembly=map(json.loads,raw)
+            found=[r for r in fields["lines"] if "first iteration (if entered)" in r["text"]]
+            assert len(found)==int(off is not None), (encoded,fields)
+            if off is not None:
+                row=found[0]
+                assert row["rva"]==0x3000+off and any(a["rva"]==row["rva"] for a in assembly["lines"]), (row,assembly)
+                if kind=="tcl":
+                    assert "read32;" in row["text"] and "write32" in row["text"],row
+                else:
+                    assert "+0x8 read64" in row["text"],row
+                assert len(fields["lines"])>=2,fields
+
+
+def check_masked_cold_keeps_live_store_sites(exe, root):
+    from test_native_large_fields import elf as fixture
+
+    template="48 8d 4e 05 4c 8d 46 08 89 f8 83 e0 {mask} 83 f8 10 74 08 77 11 41 88 78 03 eb 07 41 c6 40 03 32 eb 00 c6 01 7a c3 83 f8 14 75 07 41 c6 40 {disp} 51 eb f0 48 8d 4e 02 eb ea"
+    path=root/"masked-cold-join.elf"
+    for mask,disp,narrowed in (("14","03",True),("15","03",False),("14","04",True)):
+        path.write_bytes(fixture(bytes.fromhex(template.format(mask=mask,disp=disp))))
+        for mode in ("--session","--session-compact"):
+            out=subprocess.check_output([exe,path,mode,"--gpu=off"],timeout=20,
+                                        input=b"fields 3000 24\nfunction-asm 3000 40\n")
+            fields,raw=map(json.loads,out.splitlines())
+            texts=[r["text"] for r in fields["lines"]]
+            assert any("arg2+0x5" in x and "write8" in x for x in texts),fields
+            assert any("one of {arg2+0x2, arg2+0x5}" in x for x in texts)==(not narrowed),fields
+            anchors=[r for r in fields["lines"] if "observed imm-store sites" in r["text"]]
+            assert len(anchors)==int(mask=="14" and disp=="03"),fields
+            if anchors:
+                assert anchors[0]["text"]=="arg2+0xb write8; observed imm-store sites 0x32@+301a 0x51@+302a",anchors
+            assert {(0x301a,"0x32"), (0x302a,"0x51")} <= {
+                  (r["rva"],r["text"].split()[-1]) for r in raw["lines"]},raw
+
+
+def check_first_arrival_zero_index_read(exe, root):
+    from test_native_large_fields import elf
+
+    def fixture(bits, variant):
+        code = bytearray()
+        labels, jumps = {}, []
+        def emit(h):
+            code.extend(bytes.fromhex(h))
+        def at(k):
+            labels[k] = len(code)
+        def jump(m, k):
+            code.extend((m,0))
+            jumps.append((len(code)-1,k))
+        emit("f3 0f 1e fa 48 8b 37 48 8b 4f 08 4c 8b 4f 10 48 85 f6")
+        jump(0x74,"success")
+        emit("48 85 c9")
+        jump(0x74,"success")
+        if variant == "read cap":
+            emit("4c 8b 5f 20")  # an old, definite read unrelated to the loop proof
+        at("load")
+        emit("48 8b 7f 18 45 31 d2")
+        if variant == "different writers":
+            emit("4d 85 c9")
+            jump(0x74,"alternate")
+            emit("45 31 c0")
+            jump(0xeb,"joined")
+            at("alternate")
+            emit("45 29 c0")
+            at("joined")
+        elif variant == "partial outer":
+            emit("45 30 c0")
+        elif variant == "different value":
+            emit("41 b8 01 00 00 00")
+        elif variant == "copy":
+            emit("41 b8 00 00 00 00")
+        else:
+            emit("45 31 c0")
+        emit("66 0f ef c0")
+        at("outer")
+        if variant == "copy":
+            emit("90 4e 8d 1c c7" if bits==64 else "90 4e 8d 1c 87")
+            emit("4c 89 da")  # Consume the very same LEA definition through a copy.
+        else:
+            emit("4a 8d 14 c7" if bits==64 else "4a 8d 14 87")
+        if variant == "partial inner": emit("30 c0")
+        elif variant == "copy": emit("b8 00 00 00 00")
+        else: emit("31 c0")
+        if variant == "overwritten base": emit("30 f6")
+        at("inner")
+        if variant == "read cap":
+            for k in range(9):
+                emit(f"66 0f 2e 44 c2 {8*(k+1):02x}")  # nine actual m64 reads
+        else:
+            emit("66 0f 2e 04 c2" if bits==64 else "0f 2e 04 82")
+        jump(0x7a,"failure")
+        jump(0x74,"advance")
+        at("failure")
+        emit("31 c0 c3")
+        at("advance")
+        emit("48 83 c0 01 48 39 c1")
+        jump(0x75,"inner")
+        emit("49 83 c2 01 4d 01 c8 49 39 f2")
+        jump(0x75,"outer")
+        at("success")
+        emit("b8 01 00 00 00 c3")
+        for pc,k in jumps:
+            d=labels[k]-pc-1
+            assert -128<=d<128
+            code[pc]=d&255
+        return elf(code),0x3000+labels["load"],0x3000+labels["inner"]
+
+    path=root/"first-arrival-index.elf"
+    env=dict(os.environ,DFA_CACHE=str(root/"cache"))
+    cases=((64,"natural",1),(32,"copy",1),(64,"different writers",0),
+           (64,"partial outer",0),(64,"partial inner",0),(64,"overwritten base",0),
+           (64,"different value",0),(64,"read cap",8))
+    for bits,variant,witnesses in cases:
+        data,load,reader=fixture(bits,variant)
+        path.write_bytes(data)
+        for mode in ("--session","--session-compact"):
+            def run(*q):
+                out=subprocess.check_output([exe,path,mode,"--gpu=off"],timeout=20,env=env,
+                                            input=("".join(s+"\n" for s in q)).encode())
+                return list(map(json.loads,out.splitlines()))
+            fields,assembly,ordinary,repeat=run("fields 3000 32","function-asm 3000 64",
+                                                  "explain 3000","fields 3000 32")
+            assert fields["lines"]==repeat["lines"] and not fields["limited"],(variant,fields,repeat)
+            old_count=5 if variant=="read cap" else 4
+            assert len(fields["lines"])==old_count+witnesses,(variant,fields)
+            old=fields["lines"][:old_count]
+            assert [l["text"] for l in old[:3]]==[
+                "arg1+0x0 read64","arg1+0x8 read64","arg1+0x10 read64"],fields
+            assert "first pass, if entered" not in str(ordinary),ordinary
+            machine=[l for l in assembly["lines"] if l["text"].startswith("ucomisd " if bits==64 else "ucomiss ")]
+            assert len(machine)==(9 if variant=="read cap" else 1) and machine[0]["rva"]==reader,assembly
+            expected=[]
+            for j in range(witnesses):
+                delta=8*(j+1) if variant=="read cap" else 0
+                expected.append((machine[j]["rva"],f"*(arg1+0x18)+0x{delta:x} read{bits} "
+                                                   f"load@+0x{load:x} (first pass, if entered)"))
+            assert [(l["rva"],l["text"]) for l in fields["lines"][old_count:]]==expected,(variant,fields)
+            if witnesses:
+                cursor=12 if variant=="read cap" else old_count
+                first,tail=run(f"fields 3000 {cursor}","next")
+                assert first["limited"] and first["next_skip"]==cursor and not tail["limited"],(first,tail)
+                assert first["lines"]+tail["lines"]==fields["lines"],(first,tail,fields)
+
+
 if __name__=="__main__":
     with tempfile.TemporaryDirectory() as tmp:
+        check_first_arrival_zero_index_read(Path(sys.argv[1]).resolve(),Path(tmp))
+        check_first_iteration_accesses(Path(sys.argv[1]).resolve(),Path(tmp))
+        check_masked_cold_keeps_live_store_sites(Path(sys.argv[1]).resolve(),Path(tmp))
         check(Path(sys.argv[1]).resolve(),Path(tmp))
     print("[PASS] field evidence, typed dereferences, call results and static tables")

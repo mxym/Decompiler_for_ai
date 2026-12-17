@@ -5,10 +5,56 @@ import sys
 import tempfile
 
 from test_native_callsite import run, text
+from test_native_elf import framed
 from test_native_query import program
 
 
+def check_register_bit_carry(exe, root):
+    # This treats only the two source registers at BT as values. It does
+    # not assume the old ZF, read another word, or clear upper bytes of AL.
+    codes = [
+        "31 c0 48 0f a3 d1 0f 92 c0 c3",                # 64-bit register index
+        "31 c0 0f a3 d1 0f 93 c0 c3",                   # 32-bit complement
+        "31 c0 66 0f a3 d1 0f 92 c0 c3",                # 16-bit mask
+        "31 c0 48 0f ba e1 7f 0f 92 c0 c3",             # immediate 127 -> bit 63
+        "31 c0 41 89 d2 44 0f a3 d1 90 45 8d 52 01 0f 92 c0 c3", # old R10D before LEA
+        "b8 3e 73 00 00 48 0f a3 d1 0f 92 c0 c3",       # AL isn't full RAX
+        "31 c0 48 0f a3 11 0f 92 c0 c3",                # memory bit string
+        "31 c0 85 c9 0f a3 d1 0f 96 c0 c3",             # SETBE also consumes ZF
+    ]
+    data, ips = program([b"\xc3"]+[bytes.fromhex(code) for code in codes])
+    path = root/"register_bit_carry.dll"
+    path.write_bytes(data)
+    queries = [f"explain {ip:x}" for ip in ips[1:]]
+    rows = run(exe,path,queries+[f"function-asm {ip:x} 40" for ip in ips[1:]]+
+               [f"decompile {ip:x}" for ip in ips[1:]]+queries[:1])
+    for i, (mask, relation) in enumerate(((63, "!="), (31, "=="), (15, "!="), (63, "!="), (31, "!="))):
+        # Short cases can legitimately retain the lower-cost assembly view.
+        # Require the recovered semantics in Decompile, and exercise an
+        # actually selected ordinary formula with a longer body below.
+        detail = rows[16+i]
+        body=text(detail)
+        assert "return " in body and "asm { bt " not in body and not detail["limited"], (i,detail)
+        if i==4:
+            assert text(rows[i]).startswith("return ") and body.split("return ", 1)[1].split(";", 1)[0]==text(rows[i])[7:], (i,rows[i],detail)
+        else:
+            assert "bt " in text(rows[i]) and not rows[i]["limited"], (i,rows[i])
+        assert f">> {mask})" in body if i==3 else f" & {mask})" in body, (i,body)
+        assert f"& 1) {relation} 0" in body and ("arg2" in body)==(i!=3), (i,body)
+        if i==4:
+            assert " + 1" not in body and "+" not in body, body
+    for i in range(5,8):
+        assert ">>" not in text(rows[i]) and "bt " in text(rows[i]), (i,rows[i])
+        assert ">>" not in text(rows[16+i]) and "bt " in text(rows[16+i]), (i,rows[16+i])
+    for i, row in enumerate(rows[8:16]):
+        raw=[(line["rva"]-ips[i+1],line["text"].split()[0]) for line in row["lines"]]
+        site=(5 if i in (4,5) else 4 if i==7 else 2)
+        assert (site,"bt") in raw and raw[-1][1]=="ret" and not row["limited"], (i,row)
+    assert rows[-1]==rows[0], rows[-1]
+
+
 def check(exe, root):
+    check_register_bit_carry(exe, root)
     path = root/"receipt.dll"
     # A complete register write can supply a narrower result. Keep the
     # original load width, and don't switch register classes on failure.
@@ -628,6 +674,411 @@ def check_literal_returns(exe, root):
     assert "r8d=7" in text(noted) and "return r8 // copy result" in text(noted), noted
 
 
+def check_secondary_float_result(exe, root):
+    path = root/"coordinates.elf"
+    # No symbols or declaration. The existing unwind fixture supplies the
+    # exact extent; the bytes implement ordinary floating calculations.
+    entry = "f3 0f 1e fa "
+    convert = "f2 48 0f 2a c7 "
+    zero = "66 0f ef c9 "
+    copy = "66 0f 28 cb "
+
+    def views(body):
+        code = bytes.fromhex(entry+body+"c3")
+        data = framed()
+        struct.pack_into("<i", data, 0x334, len(code))
+        data[0x230:0x230+len(code)] = code
+        path.write_bytes(data)
+        return run(exe, path, ["explain 1030", "decompile 1030", "function-asm 1030"])
+
+    # An unaccounted final low-lane write is physical evidence, not
+    # enough to declare a complex result or an ABI prototype.
+    for body, opcode, at in (
+            ("66 0f ef d2 "+zero+"f2 48 0f 2a d7 66 0f 28 c2 ", "pxor", 8),
+            (convert+zero, "pxor", 9),
+            (copy+convert, "movapd", 4),
+            (zero+convert+"f2 0f 58 c1 "+copy, "movapd", 17),
+            (zero+"f3 0f 10 c1 ", "pxor", 4),
+            (zero+"f3 0f 10 ca f3 0f 10 c1 ", "pxor", 4)):
+        brief, full, raw = views(body)
+        for shown in (brief, full):
+            assert not shown["limited"] and "XMM0.f" not in shown["scope"], shown
+            assert "xmm1" in text(shown).lower() and "ret" in text(shown).lower(), shown
+        sites = {row["rva"]: row["text"] for row in raw["lines"]}
+        assert sites[0x1030+at].startswith(opcode+" xmm1"), raw
+
+    # Read-only use of the second bank does not imply a second result.
+    # A same-register copy does not define new low bits. A full observed
+    # use of a prepared value remains eligible as before.
+    for body, expected in (
+            (convert, "f64(i64(arg1))"),
+            ("66 0f 28 c9 "+convert, "f64(i64(arg1))"),
+            (zero+convert+"f2 0f 58 c1 ", "f64(i64(arg1)) + 0.0")):
+        brief, full, _ = views(body)
+        # Detailed mode tests the exact analysis independently of the
+        # ordinary page's existing cost choice on these tiny functions.
+        returned = [line.strip() for line in text(full).splitlines() if line.lstrip().startswith("return ")]
+        assert returned==["return "+expected+";"] and "XMM0.f64" in full["scope"], full
+        assert not brief["limited"], brief
+        if "XMM0.f64" in brief["scope"]:
+            assert text(brief)=="return "+expected, brief
+        else:
+            assert brief["scope"]=="assembly", brief
+            assert "cvtsi2sd xmm0, rdi" in text(brief) and text(brief).endswith("ret"), brief
+
+    # A verified scalar return declaration makes an independent XMM1
+    # clear ordinary scratch, even though these physical bytes are real.
+    from test_native_debug import mixed_record
+    path.write_bytes(mixed_record("scalar_ok", sysv_body=zero+"f2 0f 58 47 08 c3"))
+    typed, = run(exe, path, ["explain 1020"])
+    assert "DWARF f64 total(" in typed["scope"] and text(typed)=="return tax + order->price", typed
+
+
+
+def check_shared_float_rounding(exe, root):
+    path = root/"shared-rounding.elf"
+    entry = bytes.fromhex("f3 0f 1e fa")
+    muls = "f2 0f 59 c0 "
+
+    def write(body, loader_entry=False):
+        code = entry+bytes.fromhex(body+"c3")
+        data = framed()
+        if loader_entry:
+            struct.pack_into("<Q", data, 24, 0x1030)
+        struct.pack_into("<i", data, 0x334, len(code))
+        data[0x230:0x230+len(code)] = code
+        path.write_bytes(data)
+        return code
+
+    # The same low-lane producer may feed both inputs, with or without
+    # a register copy. Each arithmetic step is still evaluated once.
+    for body, source, final, name in (
+            (muls+muls, "xmm0.f64", 0x1038, "mulsd"),
+            (muls+"66 0f 28 d0 90 f2 0f 59 c2 ", "xmm0.f64", 0x103d, "mulsd"),
+            ("f3 0f 59 c0 f3 0f 59 c0 ", "xmm0.f32", 0x1038, "mulss")):
+        code = write(body)
+        brief, head, tail, at, raw = run(exe, path, [
+            "explain 1030", "explain 1030 1", "next", "asm @1 1", "function-asm 1030"])
+        expected = "v1 = "+source+" * "+source
+        assert text(brief)==expected+"\nreturn v1 * v1" and not brief["limited"], brief
+        assert head["limited"] and text(head)==expected and head["lines"][0]["rva"]==0x1034, head
+        assert not tail["limited"] and text(tail)=="return v1 * v1" and tail["lines"][0]["rva"]==final, tail
+        assert at["lines"][0]["rva"]==final and text(at).startswith(name+" "), at
+        physical = {row["rva"]: row["text"] for row in raw["lines"]}
+        assert physical[0x1034].startswith(name+" ") and physical[final].startswith(name+" "), raw
+        assert physical[0x1030+len(code)-1]=="ret", raw
+
+    for body, keep in (
+            # An independent FP operation is not represented by the shared value.
+            ("f2 0f 58 da "+muls+muls, ("addsd xmm3, xmm2", "mulsd xmm0, xmm0")),
+            # Same ancestry, but the other value was rounded to f32
+            # and widened; it is not the original low-f64 version.
+            (muls+"66 0f 28 d0 f2 0f 5a d2 f3 0f 5a d2 f2 0f 58 c2 ",
+             ("cvtsd2ss", "cvtss2sd", "addsd")),
+            # Do not move a physical read, hang a producer across a
+            # branch, or drop a separate possible second result.
+            ("f2 0f 10 07 "+muls+muls, ("movsd xmm0", "mulsd xmm0, xmm0")),
+            ("85 ff 74 04 "+muls+muls, ("if (edi)", "xmm0.f64*=xmm0.f64")),
+            (muls+muls+"66 0f ef c9 ", ("mulsd xmm0, xmm0", "pxor xmm1, xmm1"))):
+        write(body)
+        brief, = run(exe, path, ["explain 1030"])
+        assert "return v1 * v1" not in text(brief), brief
+        assert all(term in text(brief) for term in keep), brief
+
+    # The same physical body named as ELF e_entry is not a normal
+    # function entry whose incoming SysV lanes this proof can assume.
+    write(muls+muls, loader_entry=True)
+    brief, raw = run(exe, path, ["explain 1030", "function-asm 1030"])
+    assert brief["scope"]=="assembly" and not brief["limited"], brief
+    assert text(brief).splitlines()==["endbr64", "mulsd xmm0, xmm0", "mulsd xmm0, xmm0", "ret"], brief
+    assert [row["rva"] for row in raw["lines"]]==[0x1030, 0x1034, 0x1038, 0x103c], raw
+
+
+
+def check_signed_memory_conversion(exe, root):
+    path = root/"meter-signed.elf"
+    zero = "f3 0f 1e fa 66 0f ef c0 "
+    dword = "f2 0f 2a 47 04 "
+    qword = "f2 48 0f 2a 47 08 "
+
+    def write(body, loader=False):
+        code = bytes.fromhex(zero+body+"c3")
+        data = framed()
+        if loader:
+            struct.pack_into("<Q", data, 24, 0x1030)
+        struct.pack_into("<i", data, 0x334, len(code))
+        data[0x230:0x230+len(code)] = code
+        path.write_bytes(data)
+
+    for body, width, offset, ptr in ((dword, 32, 4, "dword"), (qword, 64, 8, "qword")):
+        write(body)
+        brief, at, full = run(exe, path, ["explain 1030", "asm @1 1", "decompile 1030"])
+        expr = f"return f64(i{width}(mem{width}[arg1 + {offset}]))"
+        assert not brief["limited"] and text(brief)==expr, brief
+        assert brief["lines"][0]["rva"]==0x1038 and full["lines"][0]["rva"]==0x1038, (brief, full)
+        assert text(full)==expr+";" and "XMM0.f64" in brief["scope"], (brief, full)
+        assert at["lines"][0]["rva"]==0x1038 and text(at).startswith(f"cvtsi2sd xmm0, {ptr} ptr "), at
+
+    # A zero-extending GPR load is not a signed m32 conversion. Keep
+    # the 4-byte read and original r64 FP operation at distinct sites.
+    write("8b 47 04 f2 48 0f 2a c0 ")
+    brief, raw, full = run(exe, path, ["explain 1030", "function-asm 1030", "decompile 1030"])
+    assert not brief["limited"] and text(brief).splitlines() == [
+        "endbr64", "xmm0=0", "eax=[rdi+4]", "xmm0.f64=cvtsi2sd(u32(rax))", "ret"], brief
+    assert [(row["rva"], row["text"]) for row in raw["lines"]] == [
+        (0x1030, "endbr64"), (0x1034, "pxor xmm0, xmm0"), (0x1038, "mov eax, [rdi+0x04]"),
+        (0x103b, "cvtsi2sd xmm0, rax"), (0x1040, "ret")], raw
+    assert not full["limited"] and text(full).splitlines() == [
+        "asm { endbr64 }", "xmm0 = 0;", "eax = mem32[rdi+4];", "asm { cvtsi2sd xmm0, rax }", "ret();"], full
+
+    # Preserve unsupported width, extra effect and loader controls.
+    for body, loader, keep in (
+            ("f3 48 0f 2a 47 08 ", False, "cvtsi2ss"),
+            (qword+"f2 0f 58 c1 ", False, "cvtsi2sd"),
+            (qword+"66 0f ef c9 ", False, "xmm1=0"),
+            (qword, True, "cvtsi2sd")):
+        write(body, loader)
+        brief, raw = run(exe, path, ["explain 1030", "function-asm 1030"])
+        assert "return f64(i" not in text(brief) and keep in text(brief), brief
+        if keep=="xmm1=0":
+            assert next(row["text"] for row in raw["lines"] if row["rva"]==0x103e)=="pxor xmm1, xmm1", raw
+
+def check_ordered_float_reuse(exe, root):
+    path = root/"ordered-float.elf"
+    entry = "f3 0f 1e fa "
+    load_x = "f2 0f 10 07 "
+    load_y = "f2 0f 10 4f 08 "
+    square_x = "f2 0f 59 c0 "
+    square_y = "f2 0f 59 c9 "
+    addition = "f2 0f 58 c1 "
+    sqrt = "f2 0f 51 c0 "
+
+    def write(body, loader=False):
+        code = bytes.fromhex(entry+body+"c3")
+        data = framed()
+        if loader:
+            struct.pack_into("<Q", data, 24, 0x1030)
+        struct.pack_into("<i", data, 0x334, len(code))
+        data[0x230:0x230+len(code)] = code
+        path.write_bytes(data)
+
+    # The second shape uses a low-scalar-preserving copy and keeps two
+    # distinct reads at the same address, with distinct source identities.
+    for body, y, y_at, root_at in (
+            (load_x+load_y+square_x+square_y+addition+sqrt, "arg1 + 8", 0x1038, 0x1049),
+            (load_x+"f2 0f 10 0f 66 0f 28 d0 90 f2 0f 59 c2 "+square_y+addition+sqrt,
+             "arg1", 0x1038, 0x104d)):
+        write(body)
+        brief, first, at, root_row, raw = run(exe, path, [
+            "explain 1030", "explain 1030 1", "asm @1 1", "explain 1030 1 5", "function-asm 1030"])
+        expected = ["v1 = f64[arg1]", f"v2 = f64[{y}]", "v3 = v1 * v1",
+                    "v4 = v2 * v2", "v5 = v3 + v4", "return sqrtsd(v5)"]
+        assert not brief["limited"] and text(brief).splitlines()==expected, brief
+        assert brief["lines"][0]["rva"]==0x1034 and "XMM0.f64" in brief["scope"], brief
+        assert first["limited"] and text(first)==expected[0], first
+        assert at["lines"][0]["rva"]==0x1034 and text(at)=="movsd xmm0, qword ptr [rdi]", at
+        assert not root_row["limited"] and root_row["lines"][0]["rva"]==root_at, root_row
+        assert text(root_row)==expected[-1], root_row
+        physical = {row["rva"]: row["text"] for row in raw["lines"]}
+        assert physical[y_at]==f"movsd xmm1, qword ptr [rdi{'+0x08' if y!='arg1' else ''}]", raw
+        assert physical[root_at]=="sqrtsd xmm0, xmm0" and physical[root_at+4]=="ret", raw
+
+    # An intervening store may alias both reads; an f32 partial overwrite
+    # is not the old f64 definition. An extra live XMM1 write and ELF
+    # loader entry are also outside this proof.
+    normal = load_x+load_y+square_x+square_y+addition+sqrt
+    for body, loader, site, instruction in (
+            ("66 0f 28 c8 "+load_x+"f2 0f 11 0e f2 0f 10 0f "+square_x+square_y+addition,
+             False, 0x103c, "movsd [rsi], xmm1"),
+            (load_x+load_y+"f3 0f 10 c2 "+square_x+square_y+addition+sqrt,
+             False, 0x103d, "movss xmm0, xmm2"),
+            (normal+"66 0f ef c9 ", False, 0x104d, "pxor xmm1, xmm1"),
+            (normal, True, 0x1034, "movsd xmm0, qword ptr [rdi]")):
+        write(body, loader)
+        brief, raw = run(exe, path, ["explain 1030", "function-asm 1030"])
+        assert "XMM0.f64" not in brief["scope"] and "return sqrtsd(" not in text(brief), brief
+        physical = {row["rva"]: row["text"] for row in raw["lines"]}
+        assert physical[site]==instruction, raw
+
+
+def check_extended_word_to_double(exe, root):
+    path = root/"sample-counter.elf"
+    entry = "f3 0f 1e fa "
+    zero = "66 0f ef c0 "
+    cvt_edx = "f2 0f 2a c2 "
+
+    def write(body, loader=False):
+        code = bytes.fromhex(entry+body+"c3")
+        data = framed()
+        if loader:
+            struct.pack_into("<Q", data, 24, 0x1030)
+        struct.pack_into("<i", data, 0x334, len(code))
+        data[0x230:0x230+len(code)] = code
+        path.write_bytes(data)
+
+    # Read widths, not source names, determine the numeric operand.
+    # An ordinary dword copy and NOP retain that reaching value.
+    for body, expected, instruction in (
+            ("0f bf 57 02 "+zero+cvt_edx,
+             "return f64(i16(mem16[arg1 + 2]))", "movsx edx, word ptr [rdi+0x02]"),
+            ("0f b7 0f 89 ca 90 "+zero+cvt_edx,
+             "return f64(u16(mem16[arg1]))", "movzx ecx, word ptr [rdi]")):
+        write(body)
+        brief, at = run(exe, path, ["explain 1030", "asm @1 1"])
+        assert text(brief)==expected and not brief["limited"], brief
+        assert brief["lines"][0]["rva"]==0x1034 and "XMM0.f64" in brief["scope"], brief
+        assert at["lines"][0]["rva"]==0x1034 and text(at)==instruction, at
+
+    # Two pointer observations and a distinct indexed m16 load precede
+    # conversion. They must remain at their individual original sites.
+    prefix = "48 8b 47 08 48 8b 40 10 "
+    write(prefix+"0f bf 14 70 "+zero+cvt_edx)
+    brief, last, at = run(exe, path, ["explain 1030", "explain 1030 1 2", "asm @1 1"])
+    assert text(brief).splitlines()==["v1 = mem64[arg1 + 8]", "v2 = mem64[v1 + 16]",
+                                    "v3 = mem16[v2 + arg2 * 2]", "return f64(i16(v3))"], brief
+    assert not brief["limited"] and last["lines"][0]["rva"]==0x103c, (brief, last)
+    assert text(at)=="movsx edx, word ptr [rax+rsi*2]", at
+
+    # EAX sign-extension does not sign-extend through RAX's cleared high
+    # half: 0xffff produces +4294967295.0 in this qword conversion.
+    # Unknown extra writes, escape to a store, and loader entry stay raw.
+    # An indexed read can depend on a prior word without reusing its value.
+    for body, loader, site, instruction in (
+            ("0f bf 07 "+zero+"f2 48 0f 2a c0 ", False, 0x103b, "cvtsi2sd xmm0, rax"),
+            ("0f bf 17 88 ca "+zero+cvt_edx, False, 0x1037, "mov dl, cl"),
+            ("0f bf 17 89 16 "+zero+cvt_edx, False, 0x1037, "mov [rsi], edx"),
+            ("0f b7 07 48 8b 14 c6 0f bf ca "+zero+"f2 0f 2a c1 ",
+             False, 0x1037, "mov rdx, [rsi+rax*8]"),
+            ("0f bf 17 "+zero+cvt_edx, True, 0x1034, "movsx edx, word ptr [rdi]")):
+        write(body, loader)
+        brief, raw = run(exe, path, ["explain 1030", "function-asm 1030"])
+        assert "XMM0.f64" not in brief["scope"] and "return f64(" not in text(brief), brief
+        physical = {row["rva"]: row["text"] for row in raw["lines"]}
+        assert physical[site]==instruction, raw
+
+
+def check_entry_vector_bit_copies(exe, root):
+    path = root/"sample-bits.elf"
+
+    def write(body, loader=False):
+        code = bytes.fromhex("f3 0f 1e fa "+body+" c3")
+        data = framed()
+        if loader:
+            struct.pack_into("<Q", data, 24, 0x1030)
+        struct.pack_into("<i", data, 0x334, len(code))
+        data[0x230:0x230+len(code)] = code
+        path.write_bytes(data)
+
+    # Same bit-copy semantics with different widths, physical source
+    # registers, and independent copy scheduling after MOVQ.
+    for body, site, instruction, returned in (
+            ("66 0f 7e d0 c1 e8 08", 0x1034, "movd eax, xmm2",
+             {"return (xmm2.lo32 >> 8);"}),
+            ("90 66 49 0f 7e db 4c 89 d8 48 c1 e8 20", 0x1035, "movq r11, xmm3",
+             {"return (xmm3.lo64 >> 32);"}),
+            ("c5 f9 7e d0 c1 e8 08", 0x1034, "vmovd eax, xmm2",
+             {"return (xmm2.lo32 >> 8);"}),
+            ("66 0f 7e d0 48 c1 e8 20", 0x1034, "movd eax, xmm2",
+             {"return (u64(xmm2.lo32) >> 32);", "return 0;"})):
+        write(body)
+        full, raw = run(exe, path, ["decompile 1030", "function-asm 1030"])
+        rows = {row["rva"]: row["text"] for row in raw["lines"]}
+        assert not full["limited"] and "XMM0.f" not in full["scope"], full
+        assert any(line.strip() in returned for line in text(full).splitlines()), full
+        assert rows[site]==instruction and rows[max(rows)]=="ret", raw
+
+    # A local vector definition and a non-function loader entry must
+    # not become reads of an original function input. MMX is a different
+    # register class, and a real following load stays in the ordinary body.
+    for body, loader, site, instruction in (
+            ("66 0f ef db 66 0f 7e d8 c1 e8 08", False, 0x1038, "movd eax, xmm3"),
+            ("66 0f 7e d0 c1 e8 08", True, 0x1034, "movd eax, xmm2"),
+            ("0f 7e c0 c1 e8 08", False, 0x1034, "movd eax, mm0"),
+            ("66 0f 7e d0 03 07", False, 0x1038, "add eax, [rdi]")):
+        write(body, loader)
+        brief, raw = run(exe, path, ["explain 1030", "function-asm 1030"])
+        assert "return (xmm" not in text(brief), brief
+        physical = {row["rva"]: row["text"] for row in raw["lines"]}
+        assert physical[site]==instruction, raw
+
+
+def check_unsigned_conversion_source(exe, root):
+    # The second conversion is not paired with its original XMM0 clear.
+    # A physical dword write nevertheless proves the high half of RDX.
+    body=bytes.fromhex("f3 0f 1e fa 66 0f ef c0 48 85 c9 74 12 48 85 d2 74 0d "
+                       "f6 42 08 80 74 07 8b 42 18 85 c0 75 05 c3 0f 1f 40 00 "
+                       "8b 52 1c 66 0f ef c0 66 0f ef c9 f3 48 0f 2a c8 f3 48 0f 2a c2 f3 0f 5e c1 c3")
+    cvt=bytes.fromhex("f3 48 0f 2a c2")
+    signed=bytes.fromhex("f3 0f 2a c2")
+    load=bytes.fromhex("8b 52 1c")
+    cases=[
+        body,
+        body.replace(load,bytes.fromhex("8d 52 1c 90")),  # equivalent width through dword LEA and NOP
+        body.replace(load,bytes.fromhex("48 8b 52 1c")), # full-width value can have a sign bit
+        body.replace(load,bytes.fromhex("66 8b 52 1c")), # high bits survive a partial DX write
+        body.replace(cvt,signed),                       # actual signed dword conversion
+        body.replace(cvt,bytes.fromhex("48 89 ca")+cvt), # overwrite the proof with full RCX
+    ]
+    data, ips=program([b"\xc3",*cases])
+    path=root/"unsigned-conversion.dll"
+    path.write_bytes(data)
+    for i,(ip,code) in enumerate(zip(ips[1:],cases)):
+        expect="cvtsi2ss xmm0, "+("edx" if i==4 else "rdx")
+        brief, raw, full, again=run(exe,path,[f"explain {ip:x}",f"function-asm {ip:x} 40",
+                                            f"decompile {ip:x} 40",f"explain {ip:x}"])
+        projected="xmm0.f32=cvtsi2ss(u32(rdx))"
+        assert text(brief)==text(again) and not brief["limited"],brief
+        if i<2:
+            assert projected in text(brief) and "xmm1={cvtsi2ss(rax)}" in text(brief),brief
+            assert text(brief).index("edx=")<text(brief).index(projected)<text(brief).index("xmm0.f32/="),brief
+        else:
+            assert projected not in text(brief) and expect in text(brief),brief
+        assert projected not in text(full) and expect in text(full),full
+        site=ip+code.index(signed if i==4 else cvt)
+        assert {r["rva"]:r["text"] for r in raw["lines"]}[site]==expect,raw
+
+
+
+def check_residue_consumer(exe, root):
+    # An ordinary unsigned predicate in a body with a real memory
+    # effect, not a short leaf that already simplifies the arithmetic.
+    head="89 c8 41 89 00 "
+    product="69 d1 cd cc cc cc "
+    tail="31 c0 d1 ca 81 fa 99 99 99 19 0f 96 c0 c3"
+    copied="44 69 d1 cd cc cc cc 44 89 d2 90 31 c0 c1 c2 1f 81 fa 9a 99 99 19 0f 92 c0 c3"
+    cases=[
+        (head+product+tail,"al=(u32(ecx) % 10 == 0)","ror edx, 0x01"),
+        (head+copied,"al=(u32(ecx) % 10 == 0)","rol edx, 0x1F"),
+        (head+product+tail.replace("0f 96","0f 97"),"al=(u32(ecx) % 10 != 0)","ror edx, 0x01"),
+        (head+product+tail.replace("0f 96 c0 c3","0f 96 c1 0f b6 c1 c3"),"cl=(u32(ecx) % 10 == 0)","ror edx, 0x01"),
+        (head+product+tail.replace("0f 96","0f 9e"),"al=(i32(edx) <= 0x19999999)","ror edx, 0x01"),
+        (head+product+"66 b9 11 00 "+tail,"al=(u32(edx) <= 0x19999999)","ror edx, 0x01"),
+        (head+product+tail.replace("81 fa","b2 01 81 fa"),"al=(u32(edx) <= 0x19999999)","ror edx, 0x01"),
+        (head+product+tail.replace("0f 96","66 b9 11 00 0f 96"),"al=(u32(edx) <= 0x19999999)","ror edx, 0x01"),
+        (head+"45 85 c9 74 06 "+product+tail,"al=(u32(edx) <= 0x19999999)","ror edx, 0x01"),
+        (head+product+tail.replace("99 99 99 19","98 99 99 19"),"al=(u32(edx) <= 0x19999998)","ror edx, 0x01"),
+        (head+product+tail.replace("0f 96 c0 c3","0f 96 c0 76 05 b8 02 00 00 00 c3"),"setbe al","ror edx, 0x01"),
+    ]
+    code=[bytes.fromhex(c) for c,_,_ in cases]
+    data,ips=program([b"\xc3",*code])
+    path=root/"residue-consumer.dll"
+    path.write_bytes(data)
+    for i,(ip,body,(_,expect,rotate)) in enumerate(zip(ips[1:],code,cases)):
+        ordinary,raw,full,again=run(exe,path,[
+            f"explain {ip:x}",f"function-asm {ip:x} 32",f"decompile {ip:x} 32",f"explain {ip:x}"])
+        assert text(ordinary)==text(again) and not ordinary["limited"],ordinary
+        assert expect in text(ordinary).splitlines(),ordinary
+        assert (" % " in text(ordinary))==(i<4) and " % " not in text(full),(ordinary,full)
+        ops=[row["text"] for row in raw["lines"]]
+        assert rotate in ops and any(op.startswith("imul ") for op in ops) and ops[-1]=="ret",raw
+        assert "mov [r8], eax" in ops and not raw["limited"],raw
+        physical={row["rva"]:row["text"] for row in raw["lines"]}
+        off=body.index(bytes.fromhex("81 fa"))
+        assert physical[ip+off].startswith("cmp edx,"),raw
+        if i==len(cases)-1:
+            assert "cmp edx, 0x19999999" in text(ordinary) and "if (u32(edx) > 0x19999999) eax=2" in text(ordinary),ordinary
+
+
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as tmp:
         check(Path(sys.argv[1]).resolve(), Path(tmp))
@@ -643,4 +1094,12 @@ if __name__ == "__main__":
         check_live_copies(Path(sys.argv[1]).resolve(), Path(tmp))
         check_literal_returns(Path(sys.argv[1]).resolve(), Path(tmp))
         check_vector_temporaries(Path(sys.argv[1]).resolve(), Path(tmp))
+        check_secondary_float_result(Path(sys.argv[1]).resolve(), Path(tmp))
+        check_shared_float_rounding(Path(sys.argv[1]).resolve(), Path(tmp))
+        check_signed_memory_conversion(Path(sys.argv[1]).resolve(), Path(tmp))
+        check_ordered_float_reuse(Path(sys.argv[1]).resolve(), Path(tmp))
+        check_extended_word_to_double(Path(sys.argv[1]).resolve(), Path(tmp))
+        check_entry_vector_bit_copies(Path(sys.argv[1]).resolve(), Path(tmp))
+        check_unsigned_conversion_source(Path(sys.argv[1]).resolve(), Path(tmp))
+        check_residue_consumer(Path(sys.argv[1]).resolve(), Path(tmp))
     print("[PASS] typed terminal results and preserved return addresses")

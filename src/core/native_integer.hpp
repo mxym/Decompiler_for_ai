@@ -32,6 +32,20 @@ constexpr std::optional<std::uint64_t> fold(ZydisMnemonic m,unsigned width,
     }
 }
 
+// A full architectural GPR definition from an immediate or a zeroing
+// arithmetic identity. Both dword and qword writes define the high half.
+constexpr std::optional<std::uint64_t> full_literal(const ZydisDecodedInstruction &ins,
+                                                     const ZydisDecodedOperand *v) {
+    if (ins.encoding!=ZYDIS_INSTRUCTION_ENCODING_LEGACY || (ins.attributes&ZYDIS_ATTRIB_HAS_LOCK) ||
+        ins.operand_count_visible!=2 || v[0].type!=ZYDIS_OPERAND_TYPE_REGISTER ||
+        (v[0].size!=32 && v[0].size!=64)) return {};
+    if (ins.mnemonic==ZYDIS_MNEMONIC_MOV && v[1].type==ZYDIS_OPERAND_TYPE_IMMEDIATE)
+        return v[1].imm.value.u&low(v[0].size);
+    if ((ins.mnemonic==ZYDIS_MNEMONIC_XOR || ins.mnemonic==ZYDIS_MNEMONIC_SUB) &&
+        v[1].type==ZYDIS_OPERAND_TYPE_REGISTER && v[1].reg.value==v[0].reg.value) return 0;
+    return {};
+}
+
 // An AND after a logical shift may only clear bits already known zero.
 // In the opposite order, all bits reaching the output must pass the AND.
 // SAR replicates the sign bit so only the latter direction applies.

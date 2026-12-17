@@ -235,6 +235,16 @@ struct FunctionCode {
         std::shared_ptr<const Literals> literals;
     };
     std::map<std::uint32_t,KnownCall> known_calls;
+    // A proved predicate at one original CMP/SETcc pair. Nothing is
+    // inferred about the source value at a different register version.
+    struct ResidueTest {
+        std::uint32_t compare,set;
+        ZydisRegister source;
+        unsigned width;
+        std::uint64_t divisor,residue;
+        bool complement;
+    };
+    std::vector<ResidueTest> residues;
     TransferNotes transfers;
     JumpEdges jumps;
     std::string partial;
@@ -263,6 +273,8 @@ struct FunctionCode {
 
 std::optional<std::uint64_t> register_literal(const Image &image,const FunctionCode &code,std::uint32_t ip,
                                                const ZydisDecodedOperand &src,bool straight_line=false);
+bool register_zero_extended_dword(const Image &image,const FunctionCode &code,std::uint32_t ip,
+                                  ZydisRegister source,unsigned &work);
 FunctionCode::KnownCall::Literals nearby_call_literals(const Image &image,const FunctionCode &code,std::uint32_t ip,
     std::span<const ZydisRegister> slots,unsigned requested,unsigned &work);
 void resolve_index(const Image &image,FunctionCode &code,decltype(FunctionCode::ops)::iterator it);

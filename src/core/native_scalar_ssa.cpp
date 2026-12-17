@@ -893,6 +893,77 @@ struct Builder {
         factor+=v.op==ZYDIS_MNEMONIC_SUB ? 0u-rhs : rhs;
         return true;
     }
+    struct BitSlice {
+        Id value;
+        unsigned from,to,count;
+    };
+
+    // A slice carries consecutive bits of one SSA value and zeroes
+    // everywhere else. Keep unrecognized producers opaque, including
+    // arithmetic shifts, and never equate two loads of the same address.
+    std::optional<BitSlice> bit_slice(Id id,unsigned remaining) const {
+        if (!id || !remaining) return {};
+        const auto &n=nodes[id];
+        if (!n.width || n.width>64) return {};
+        const bool cast=n.kind==Kind::Truncate || n.kind==Kind::Extend;
+        const bool binary=n.kind==Kind::Binary;
+        const bool shift=binary && (n.op==ZYDIS_MNEMONIC_SHL || n.op==ZYDIS_MNEMONIC_SHR) &&
+            nodes[n.b].kind==Kind::Constant;
+        const bool filter=binary && n.op==ZYDIS_MNEMONIC_AND &&
+            (nodes[n.a].kind==Kind::Constant || nodes[n.b].kind==Kind::Constant);
+        if (!cast && !shift && !filter) return BitSlice{id,0,0,n.width};
+        const bool reversed=filter && nodes[n.a].kind==Kind::Constant;
+        auto slice=bit_slice(reversed ? n.b : n.a,remaining-1);
+        if (!slice) return {};
+        auto &[value,from,to,count]=*slice;
+        if (shift) {
+            if (nodes[n.b].value>=n.width) return {};
+            const auto k=static_cast<unsigned>(nodes[n.b].value);
+            if (n.op==ZYDIS_MNEMONIC_SHL) to+=k;
+            else {
+                const auto drop=k>to ? k-to : 0;
+                if (drop>=count) return {};
+                from+=drop;
+                count-=drop;
+                to=to>=k ? to-k : 0;
+            }
+        }
+        if (to>=n.width) return {};
+        count=std::min(count,n.width-to);
+        if (filter) {
+            const auto kept=nodes[reversed ? n.a : n.b].value & (mask(count)<<to);
+            if (!kept) return {};
+            const auto first=static_cast<unsigned>(std::countr_zero(kept));
+            const auto last=static_cast<unsigned>(std::bit_width(kept));
+            if (kept!=(mask(last-first)<<first)) return {};
+            from+=first-to;
+            to=first;
+            count=last-first;
+        }
+        return slice;
+    }
+
+    Id join_low_bits(Id a,Id b,unsigned width) {
+        auto x=bit_slice(a,8),y=bit_slice(b,8);
+        if (!x || !y || x->value!=y->value) return 0;
+        if (y->to<x->to) std::swap(x,y);
+        // Both sides must cover adjacent, disjoint destination bits,
+        // beginning at bit zero, AND carry the matching source bits.
+        if (x->to || y->to!=x->count || y->from!=x->from+x->count) return 0;
+        auto result=x->value;
+        const unsigned bits=nodes[result].width;
+        const auto size=x->count+y->count;
+        if (x->from>=bits || size>std::min(bits-x->from,width)) return 0;
+        if (x->from) {
+            const auto k=literal(bits,x->from);
+            result=add({Kind::Binary,bits,pc,result,k,0,ZYDIS_MNEMONIC_SHR});
+        }
+        result=convert(result,width);
+        if (size==std::min(bits-x->from,width)) return result;
+        const auto k=literal(width,mask(size));
+        return add({Kind::Binary,width,pc,result,k,0,ZYDIS_MNEMONIC_AND});
+    }
+
     Id binary(Mn op,unsigned width,Id a,Id b) {
         if (!a || !b) return 0;
         const auto &x=nodes[a],&y=nodes[b];
@@ -920,6 +991,9 @@ struct Builder {
             if (op==ZYDIS_MNEMONIC_XOR || op==ZYDIS_MNEMONIC_SUB) return literal(width,0);
             if (op==ZYDIS_MNEMONIC_ADD) return binary(ZYDIS_MNEMONIC_IMUL,width,a,literal(width,2));
         }
+        if (op==ZYDIS_MNEMONIC_OR && (width==32 || width==64) &&
+            x.width==width && y.width==width && !types && !image.project && !graph.cyclic)
+            if (const auto joined=join_low_bits(a,b,width)) return joined;
         if (op==ZYDIS_MNEMONIC_SHR && x.kind==Kind::Binary && y.kind==Kind::Constant &&
             y.value<width) {
             if (const auto div=unsigned_quotient(a,width,static_cast<unsigned>(y.value))) return div;
@@ -1833,7 +1907,7 @@ struct Renderer {
         U32 skipped=0;
         std::size_t check=none,init=none,open=none,update=none,close=none;
         std::string preceding_checks;
-        bool indexed=false;
+        bool indexed=false,retain_test=false,count_bound=false;
     } repeat;
 
     static bool equality(const Node &test,bool equal) {
@@ -1952,19 +2026,37 @@ struct Renderer {
         if (test.kind!=Kind::Compare || test.value!=ZYDIS_MNEMONIC_CMP) return;
         // A zero-trip iteration must produce the same value as the bypass
         // and must not expose a load, store or call from the preheader.
-        Id gate=0;
+        Id gate=0,retained=0;
         for (Id i=1;i<end;++i) {
             const auto k=v[i].kind;
             if (k==Kind::Begin) break;
-            if (k==Kind::Early) gate=i;
+            if (k==Kind::Early) {
+                gate=i;
+                if (!v[i].conditional) retained=i;
+            }
             if (k==Kind::Load || k==Kind::Store || k==Kind::Call ||
                 k==Kind::Branch || k==Kind::Else || k==Kind::Join) gate=0;
         }
-        if (!gate || (v[gate].b!=result.a && !(v[result.a].kind==Kind::Constant &&
-            g.constant(v[gate].b,v[result.a].value)))) return;
+        const bool omit_test=gate && (v[gate].b==result.a || (v[result.a].kind==Kind::Constant &&
+            g.constant(v[gate].b,v[result.a].value))) && argument(v[v[gate].a].a) && equality(v[v[gate].a],true);
+        if (!omit_test) {
+            // Keep the signed nonpositive exit and all preheader reads.
+            // The same saved dword must bound the one normal loop; a
+            // later read of that address is not the tested value.
+            if (!retained || g.loop_return || g.has_call || g.has_store || !g.branches.empty() ||
+                extremum(v[result.b]) || !g.code.bound || g.code.fragment || g.code.overlap || g.code.inferred ||
+                g.code.windowed || g.code.ops.begin()->first!=g.entry) return;
+            const auto home=g.image.function_home(g.entry);
+            if (!home || home->first!=g.entry || home->second!=*g.code.bound) return;
+            gate=retained;
+        }
         const auto &zero=v[v[gate].a];
         const auto count=zero.a;
-        if (!argument(count) || !equality(zero,true)) return;
+        if (!omit_test && (zero.kind!=Kind::Compare || v[count].kind!=Kind::Load ||
+            v[count].conditional || v[count].width!=32 ||
+            zero.op!=(zero.inverted ? ZYDIS_MNEMONIC_JNLE : ZYDIS_MNEMONIC_JLE) ||
+            !(zero.value==ZYDIS_MNEMONIC_TEST ? zero.b==count :
+              zero.value==ZYDIS_MNEMONIC_CMP && g.constant(zero.b,0)))) return;
         Mask skipped=0;
         if (zero.value==ZYDIS_MNEMONIC_CMP && v[zero.b].kind==Kind::Constant)
             skipped=v[zero.b].value;
@@ -1982,8 +2074,8 @@ struct Renderer {
         if (!p || step.kind!=Kind::Binary ||
             step.op!=ZYDIS_MNEMONIC_ADD || step.a!=p || v[step.b].kind!=Kind::Constant) return;
         const auto stride=v[step.b].value;
-        const bool same_limit=limit==count ||
-            (v[limit].kind==Kind::Extend && v[limit].a==count && v[limit].width==phi.width);
+        const bool same_limit=omit_test && (limit==count ||
+            (v[limit].kind==Kind::Extend && v[limit].a==count && v[limit].width==phi.width));
         if (same_limit && stride==1 && g.constant(phi.a,skipped)) {
             // The bypass proves count > skipped. The first failing
             // unsigned < or != is exactly count, before a low dword
@@ -2007,7 +2099,8 @@ struct Renderer {
             }
         } else if (!equality(test,false) || phi.width!=64 || v[limit].width!=64 ||
                    !end_pointer(limit,phi.a,count,stride,skipped)) return;
-        repeat.guard=gate;
+        if (omit_test) repeat.guard=gate;
+        else repeat.retain_test=true;
         repeat.count=count;
         repeat.skipped=static_cast<U32>(skipped);
     }
@@ -2202,6 +2295,7 @@ struct Renderer {
             return;
         }
         if ((r.guard && r.check>=r.open) || r.close>=rows.size() ||
+            (r.retain_test && !r.count_bound) ||
             (r.counter && (r.init>=r.open || r.update>=r.close))) return;
         auto header="repeat "+text[r.count]+" {";
         if (r.skipped) header="repeat ("+text[r.count]+"-"+std::to_string(r.skipped)+") {";
@@ -2688,7 +2782,8 @@ struct Renderer {
             }
         }
         if (g.direct_calls && read_plan.empty()) read_plan.resize(g.nodes.size());
-        if (read_plan.empty() || (!g.direct_calls && rows.size()<2) || (!out.empty() && !terminal.phi)) return;
+        if (read_plan.empty() || (!g.direct_calls && rows.size()<2) ||
+            (!out.empty() && !terminal.phi && !repeat.retain_test)) return;
         // Break long pointer walks into groups of three reads. Keep
         // the intermediate pointer at its own load and RVA.
         Id next_load=0;
@@ -2706,8 +2801,9 @@ struct Renderer {
         if (std::any_of(shorter.rows.begin(),shorter.rows.end(),[](const auto &r){return r.text.size()>136;}))
             return;
         if (out.empty()) out=std::move(shorter.rows);
-        else if (shorter.terminal.phi) {
-            // Re-prove direct returns against the new arm boundaries.
+        else if (shorter.terminal.phi || shorter.repeat.retain_test) {
+            // Re-prove direct returns or the retained loop bound against
+            // the new row boundaries after the already planned read folds.
             std::vector<NativeLine> reduced;
             shorter.compact(reduced);
             if (!reduced.empty() && (reduced.size()<out.size() ||
@@ -2856,6 +2952,7 @@ struct Renderer {
                 else {
                     if (plan_reads) plan_read(i,read_sink(i));
                     bind(i,std::move(read));
+                    if (repeat.retain_test && i==repeat.count) repeat.count_bound=true;
                 }
                 continue;
             }
