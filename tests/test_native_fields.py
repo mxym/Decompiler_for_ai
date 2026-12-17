@@ -1169,6 +1169,63 @@ def check_indexed_objects(exe, root):
     assert "rax+rdi*1" in str(asm), asm
 
 
+def check_entry_index_addresses(exe, root):
+    """Observe the executed access, not the arithmetic building its address."""
+    path = root/"entry_index_addresses.elf"
+    cases = [
+        ("add", "48 63 f6 48 c1 e6 05 48 01 f7 f2 0f 58 87 40 06 00 00 "
+                "c6 87 38 06 00 00 01 f2 0f 11 87 40 06 00 00 c3",
+         [(10, "s", "+0x640", "read64"), (18, "s", "+0x638", "write8"), (25, "s", "+0x640", "write64")]),
+        ("swapped", "48 63 f6 48 c1 e6 05 f2 0f 5a 84 3e 40 06 00 00 c3", [(7, "s", "+0x640", "read64")]),
+        ("lea_copy", "48 63 f6 48 c1 e6 05 48 8d 04 3e 90 49 89 c2 41 0f bf 42 f4 c3", [(15, "s", "-0xc", "read16")]),
+        ("zero_extend", "89 f6 48 c1 e6 05 48 01 f7 0f b6 47 10 c3", [(9, "u", "+0x10", "read8")]),
+        ("scaled_root", "48 63 f6 48 c1 e6 05 f2 0f 5a 84 7e 40 06 00 00 c3", []),
+        ("reload", "48 63 f6 48 89 17 48 8b 3f 48 c1 e6 05 48 01 f7 8b 47 04 c3", []),
+        ("branch", "85 d2 74 03 48 63 f6 48 c1 e6 05 48 01 f7 8b 47 04 c3", []),
+        ("partial", "48 63 f6 66 89 c6 48 c1 e6 05 48 01 f7 8b 47 04 c3", []),
+        ("implicit", "48 63 d6 99 48 c1 e2 05 48 01 d7 8b 47 04 c3", []),
+        ("addr32", "48 63 f6 48 c1 e6 05 48 01 f7 67 8b 47 04 c3", []),
+    ]
+    for name, encoding, rows in cases:
+        code = bytes.fromhex(encoding)
+        data = framed()
+        data[0x230:0x230+len(code)] = code
+        struct.pack_into("<I", data, 0x334, len(code))
+        path.write_bytes(data)
+        cold, raw, body, warm = index_views(exe, path, "fields 1030 16", "function-asm 1030 32",
+                                            "explain 1030", "fields 1030 16")
+        assert cold == warm and not cold["limited"] and not raw["limited"], (name, cold, warm, raw)
+        expected = []
+        for offset, extension, delta, direction in rows:
+            idx = "i64(i32(entry.rsi))" if extension == "s" else "u64(u32(entry.rsi))"
+            expected.append({"rva": 0x1030+offset, "text": f"entry.rdi[32*{idx}]{delta} {direction}"})
+        if name == "reload":
+            # Do not turn a store/reload into the old entry value. Keep
+            # the original write and read through the actual root visible.
+            assert [(r["rva"], r["text"]) for r in cold["lines"]] == [
+                (0x1033, "arg1+0x0 read/write64 read@+1036")], cold
+        else:
+            assert [(r["rva"], r["text"]) for r in cold["lines"]] == [
+                (r["rva"], r["text"]) for r in expected], (name, cold)
+        if expected:
+            page, anchor = index_views(exe, path, "fields 1030 1", "asm @1 1")
+            assert page["lines"] == cold["lines"][:1] and anchor["lines"][0]["rva"] == expected[0]["rva"], (
+                name, page, anchor)
+            assert anchor["lines"][0]["text"] == {r["rva"]: r["text"] for r in raw["lines"]}[expected[0]["rva"]]
+        if name == "swapped":
+            # The destination is f32 but the instruction consumes m64.
+            assert (0x1037, "cvtsd2ss xmm0, qword ptr [rsi+rdi*1+0x640]") in [
+                (r["rva"], r["text"]) for r in raw["lines"]], raw
+        assert "entry.rdi[32*" not in str(body), (name, body)
+        if name == "add":
+            # The same bytes with no known function owner do not establish
+            # which physical register versions were present at entry.
+            struct.pack_into("<H", data, 56, 3)  # Hide the GNU_EH_FRAME program header.
+            path.write_bytes(data)
+            unowned, = index_views(exe, path, "fields 1030")
+            assert not unowned["lines"], unowned
+
+
 def check_computed_addresses(exe, root):
     """LEA captures the index. Only a later memory operand witnesses a field."""
     path = root/"addressed_records.dll"
@@ -1338,6 +1395,7 @@ def check(exe, root):
     check_index_choices(exe, root)
     check_indexed_objects(exe, root)
     check_computed_addresses(exe, root)
+    check_entry_index_addresses(exe, root)
     check_index_arithmetic(exe, root)
     check_bound_helpers(exe, root)
     check_home_inputs(exe, root)
