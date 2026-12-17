@@ -329,6 +329,7 @@ struct Cell {
 struct LoopValues {
     std::vector<Id> phis;
     std::vector<Id> order;
+    bool immediate_guard_exit=false;
 };
 struct BranchValues {
     std::vector<Id> phis;
@@ -1439,7 +1440,33 @@ struct Builder {
         const auto latch=header.latch;
         auto guard=[&](const Block &b) {
             if (!cond || (b.taken!=header.exit && b.next!=header.exit)) return false;
-            if (!bottom) add({Kind::Guard,0,pc,cond,0,0,ZYDIS_MNEMONIC_INVALID,b.taken==header.exit});
+            if (!bottom) {
+                const auto &tail=graph.blocks[header.exit];
+                // The owned loop's exit is either the shared RET itself or
+                // a single already-proved, nonbranching block leading to it.
+                bool immediate=header.exit==graph.exit;
+                if (!immediate && !tail.observes && !tail.split() && !tail.loop &&
+                    !(tail.writes&~bit(0)) && tail.next!=none && tail.taken==none) {
+                    immediate=tail.next==graph.exit;
+                    if (!immediate) {
+                        // Graph::build represents an earlier physical RET
+                        // as an empty block before the shared exit. Match
+                        // only that normalized near RET, not an arbitrary
+                        // empty intermediary, jump, or epilogue.
+                        const auto &ret=graph.blocks[tail.next];
+                        if (tail.last==ret.first && ret.first==ret.last &&
+                            ret.next==graph.exit && ret.taken==none &&
+                            !ret.observes && !ret.writes && !ret.loop) {
+                            const auto &ins=ret.first->second.ins;
+                            immediate=ins.mnemonic==ZYDIS_MNEMONIC_RET && ins.length==1 &&
+                                ins.meta.branch_type==ZYDIS_BRANCH_TYPE_NEAR &&
+                                !ins.operand_count_visible && !ret.first->second.non_branch_entry;
+                        }
+                    }
+                }
+                loops[index].immediate_guard_exit=immediate;
+                add({Kind::Guard,0,pc,cond,0,0,ZYDIS_MNEMONIC_INVALID,b.taken==header.exit});
+            }
             s=body;
             return true;
         };
@@ -1796,6 +1823,8 @@ struct Renderer {
     std::string result;
     std::vector<Id> increments;
     std::vector<bool> deferred_read;
+    std::optional<std::size_t> explicit_exit_guard,loop_end_row;
+    std::string exit_condition;
 
     static bool extremum(const Node &n) {return n.kind==Kind::Minimum || n.kind==Kind::Maximum;}
     std::string minmax(const Node &n) const {
@@ -2769,6 +2798,20 @@ struct Renderer {
         }
     }
 
+    void compact_guard_return(std::vector<NativeLine> &out) const {
+        if (!out.empty() || g.loops.size()!=1 || !g.loops.front().immediate_guard_exit ||
+            !explicit_exit_guard || !loop_end_row || *loop_end_row+2!=rows.size() ||
+            g.has_call || g.has_store || g.physical_return() || g.types || g.image.project ||
+            g.frame.sp || g.frame.bp || g.frame.pushed_word || g.saves.restores.front()) return;
+        const auto &ret=g.nodes.back();
+        if (ret.kind!=Kind::Return || g.nodes[ret.a].kind!=Kind::Constant ||
+            g.nodes[ret.a].width<32 || exit_condition.empty()) return;
+        auto replacement=" if "+exit_condition+" return "+result;
+        if (replacement.size()>136) return;
+        out.assign(rows.begin(),std::prev(rows.end()));
+        out[*explicit_exit_guard].text=std::move(replacement);
+    }
+
     bool render(const std::vector<Id> &placement={}) {
         text.resize(g.nodes.size());
         layout.resize(g.branches.size());
@@ -3015,6 +3058,10 @@ struct Renderer {
                     // A preceding observation must still run on the
                     // final failed test. Keep the explicit break.
                     if (repeat.indexed) repeat.count=0;
+                    if (g.loops.size()==1 && g.loops.front().immediate_guard_exit && indent==1) {
+                        explicit_exit_guard=rows.size();
+                        exit_condition=*test;
+                    }
                     line(n.ip,"if "+*test+" break");
                 }
                 continue;
@@ -3050,6 +3097,7 @@ struct Renderer {
                 }
                 --indent;
                 repeat.close=rows.size();
+                if (!n.a) loop_end_row=rows.size();
                 line(n.ip,n.a ? "} while "+x : "}");
                 continue;
             }
@@ -3108,6 +3156,7 @@ std::optional<std::string> scalar_flow(const Image &image,const FunctionCode &co
     render.compact(compact);
     if (s.counted_only && compact.empty() && !s.loop_return) return {};
     render.compact_reads(compact);
+    render.compact_guard_return(compact);
     if (s.accessor && s.cells.empty() && compact.empty() &&
         (!s.byte_predicate || render.rows.size()+1>=code.ops.size())) return {};
     rows=std::move(render.rows);

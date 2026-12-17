@@ -1146,6 +1146,55 @@ def check_loop_narrow_gpr(exe, path):
             assert "while" in body or "repeat" in body, report
 
 
+def check_immediate_loop_guard_return(exe, path):
+    """Only a proved final constant moves into the original loop guard."""
+    from test_native_large_fields import elf
+    cases = (
+        ("plain", "48 85 ff 74 16 45 31 c0 42 8b 04 82 42 39 04 86 75 0f 49 83 c0 01 49 39 f8 75 ed b8 01 00 00 00 c3 31 c0 c3"),
+        ("store", "48 85 ff 74 16 45 31 c0 42 8b 04 82 42 39 04 86 75 0f 49 83 c0 01 49 39 f8 75 ed b8 01 00 00 00 c3 c7 01 09 00 00 00 31 c0 c3"),
+        ("read", "48 85 ff 74 16 45 31 c0 42 8b 04 82 42 39 04 86 75 0f 49 83 c0 01 49 39 f8 75 ed b8 01 00 00 00 c3 8b 01 c3"),
+        ("nonconstant", "48 85 ff 74 16 45 31 c0 42 8b 04 82 42 39 04 86 75 0f 49 83 c0 01 49 39 f8 75 ed b8 01 00 00 00 c3 44 89 c0 c3"),
+    )
+    guard = " if (mem32[arg2 + v1 * 4] != v2)"
+    prefix = ("if (arg1==0) return 1\nv1=0\nwhile (true) {\n"
+              " v2=mem32[arg3 + v1 * 4]\n")
+    rest = "\n v3=u64(v1 + 1)\n if (v3 == arg1) return 1\n v1 = v3\n}"
+    tails = dict(plain="\nreturn 0", store="\nmem32[arg4]=9\nreturn 0",
+                 read="\nreturn mem32[arg4]", nonconstant="\nreturn u32(v1)")
+    raw_pair = [{"rva":0x3008,"text":"mov eax, [rdx+r8*4]"},
+                {"rva":0x300c,"text":"cmp [rsi+r8*4], eax"}]
+    for name, encoded in cases:
+        path.write_bytes(elf(bytes.fromhex(encoded)))
+        baseline = prefix + guard + " break" + rest + tails[name]
+        expected = prefix + guard + " return 0" + rest if name == "plain" else baseline
+        for mode in ("--session", "--session-compact"):
+            first, raw, detailed = map(json.loads, subprocess.check_output(
+                [exe,path,mode,"--gpu=off"],
+                input=b"explain 3000 32\nfunction-asm 3000 32\ndecompile 3000 32\n").splitlines())
+            assert not first["limited"] and first["lines"]==[{"rva":0x3003,"text":expected}], first
+            assert [r for r in raw["lines"] if 0x3008 <= r["rva"] <= 0x300c] == raw_pair, raw
+            assert not detailed["limited"] and detailed["lines"][0]["text"].replace(";", "") == baseline, detailed
+
+    # A different constant guard can end before the second physical load.
+    # Other outcomes still return 0 or 1 and must not move.
+    path.write_bytes(elf(bytes.fromhex("48 85 ff 74 1b 45 31 c0 42 8b 04 82 83 f8 17 74 18 42 39 04 86 75 0f 49 83 c0 01 49 39 f8 75 e8 b8 01 00 00 00 c3 31 c0 c3 b8 02 00 00 00 c3")))
+    gate = " if (v2==23)"
+    mismatch = "\n if (mem32[arg2 + v1 * 4] != v2) return 0"
+    expected = prefix + gate + " return 2" + mismatch + rest
+    baseline = prefix + gate + " break" + mismatch + rest + "\nreturn 2"
+    for mode in ("--session", "--session-compact"):
+        first, raw, detailed = map(json.loads, subprocess.check_output(
+            [exe,path,mode,"--gpu=off"],
+            input=b"explain 3000 32\nfunction-asm 3000 32\ndecompile 3000 32\n").splitlines())
+        assert not first["limited"] and first["lines"]==[{"rva":0x3003,"text":expected}], first
+        anchors = {r["rva"]:r["text"] for r in raw["lines"]}
+        assert anchors[0x3008] == "mov eax, [rdx+r8*4]"
+        assert anchors[0x300f] == "jz +0x3029"
+        assert anchors[0x3011] == "cmp [rsi+r8*4], eax"
+        assert anchors[0x3029] == "mov eax, 0x02" and anchors[0x302e] == "ret"
+        assert not detailed["limited"] and detailed["lines"][0]["text"].replace(";", "") == baseline, detailed
+
+
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as folder:
         exe, path = Path(sys.argv[1]).resolve(), Path(folder)/"ssa.dll"
@@ -1168,5 +1217,6 @@ if __name__ == "__main__":
         check_unrolled(exe, path)
         check_multiple_latches(exe, path)
         check_loop_narrow_gpr(exe, path.with_suffix(".elf"))
+        check_immediate_loop_guard_return(exe, path.with_suffix(".elf"))
         check_reductions(exe, path)
         check_multiple_exits(exe, path)
