@@ -16,6 +16,9 @@ struct CallInputs {
     // The selected width needs a reaching definition when the callee's
     // machine read and the declared width differ or a slot was unread.
     unsigned required=0;
+    // Exact low 32 entry bits consumed before any branching/transfer.
+    // Physical evidence only; this never closes an input layout.
+    unsigned entry_read32=0;
     // An unfinished frontier can carry further integer inputs.
     unsigned unresolved=0;
     bool resolved=false;

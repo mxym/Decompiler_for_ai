@@ -224,6 +224,46 @@ def check_elf(exe, path):
     assert "arithmetic::select<...>(" in text(first) and "39" in text(first), first
 
 
+def check_elf_entry_prefix(exe, path):
+    data = elf(0)
+    # Stripped ET_DYN: only the bounded GNU unwind records establish entries.
+    struct.pack_into("<Q", data, 24, 0)
+    struct.pack_into("<Q", data, 40, 0)
+    struct.pack_into("<HHHH", data, 56, 4, 0, 0, 0)
+    struct.pack_into("<QQ", data, 64 + 2*56 + 32, 0x80, 0x80)
+    struct.pack_into("<IIQQQQQQ", data, 64 + 3*56, 0x6474e550, 4,
+                     0x300, 0x2000, 0x2000, 36, 36, 4)
+    entries = (0x1000, 0x1018, 0x1040)
+    callee = entries[-1]
+
+    def caller(entry, update):
+        setup = bytes.fromhex("48 83 ec 08") + update + bytes.fromhex("be 25000000")
+        return setup + direct(0xe8, entry + len(setup), callee) + bytes.fromhex("48 83 c4 08 83 f0 05 c3")
+
+    # TEST EDI,EDI is before the branch and recursive CALL. The second
+    # caller overwrites EDI before calling the very same target.
+    head = bytes.fromhex("89 f0 85 ff 75 01 c3 53 89 fb 31 f3 8d 76 03 c1 ef 04")
+    target = head + direct(0xe8, callee + len(head), callee) + bytes.fromhex("01 d8 5b c3")
+    code = (caller(entries[0], b""), caller(entries[1], bytes.fromhex("83 c7 09")), target)
+    struct.pack_into("<IiI", data, 0x300, 0x3b031b01, 32, len(entries))
+    cie, first_fde = 36, 56
+    struct.pack_into("<II12s", data, 0x300 + cie, 16, 0,
+                     bytes.fromhex("01 7a 52 00 01 78 10 01 1b"))
+    for i, (ip, body) in enumerate(zip(entries, code)):
+        offset = 0x200 + ip - 0x1000
+        data[offset:offset + len(body)] = body
+        fde = first_fde + 20*i
+        struct.pack_into("<ii", data, 0x30c + 8*i, ip - 0x2000, fde)
+        struct.pack_into("<IIiiI", data, 0x300 + fde, 16, fde + 4 - cie,
+                         ip - (0x2000 + fde + 8), len(body), 0)
+    path.write_bytes(data)
+    first, overwrite, again = run(exe, path, ["explain 1000", "explain 1018", "explain 1000"])
+    reverse, warmed = run(exe, path, ["explain 1018", "explain 1000"])
+    assert first == again == warmed and overwrite == reverse
+    assert "call +0x1040 [esi=37] [in edi=entry.edi]" in text(first), first
+    assert "entry.edi" not in text(overwrite) and "call +0x1040" in text(overwrite), overwrite
+
+
 def check_itanium_templates(exe, path):
     # These spellings follow GCC's ordinary Itanium lowering, including
     # substitutions that refer to the dependent type rather than its value.
@@ -652,6 +692,7 @@ if __name__ == "__main__":
         root = Path(tmp)
         check_pe(exe, root / "invoice.dll")
         check_elf(exe, root / "invoice.so")
+        check_elf_entry_prefix(exe, root / "entry-prefix.so")
         check_itanium_templates(exe, root / "arithmetic.dll")
         check_bounded_target(exe, root / "bounded.dll")
         check_lifetime_aliases(exe, root / "lifetime.dll")

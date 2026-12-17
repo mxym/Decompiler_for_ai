@@ -232,6 +232,7 @@ struct FunctionCode {
         bool incomplete=false,sequence_setup=false;
         std::uint8_t inputs=0,prepared=0;
         std::uint8_t bytes=0,words=0;
+        std::uint8_t entry_read32=0;
         std::shared_ptr<const Literals> literals;
     };
     std::map<std::uint32_t,KnownCall> known_calls;
@@ -262,7 +263,8 @@ struct FunctionCode {
 };
 
 std::optional<std::uint64_t> register_literal(const Image &image,const FunctionCode &code,std::uint32_t ip,
-                                               const ZydisDecodedOperand &src,bool straight_line=false);
+                                               const ZydisDecodedOperand &src,bool straight_line=false,
+                                               bool *unchanged_entry=nullptr);
 FunctionCode::KnownCall::Literals nearby_call_literals(const Image &image,const FunctionCode &code,std::uint32_t ip,
     std::span<const ZydisRegister> slots,unsigned requested,unsigned &work);
 void resolve_index(const Image &image,FunctionCode &code,decltype(FunctionCode::ops)::iterator it);
