@@ -2368,9 +2368,14 @@ static std::optional<NativeAnswer> conditional_returns(const Image &image,std::u
     return result;
 }
 
-NativeAnswer local_query(const Image &image, NativeMode mode, std::uint32_t begin, std::uint32_t use,
+struct LocalFrameWitness {
+    std::optional<NativeLine> store, source;
+};
+
+static NativeAnswer local_query_body(const Image &image, NativeMode mode, std::uint32_t begin, std::uint32_t use,
                          std::string_view reg, std::uint32_t limit,
-                         std::optional<std::span<const std::uint32_t>> path, bool reaches_entry,OriginScan *origin) {
+                         std::optional<std::span<const std::uint32_t>> path, bool reaches_entry,OriginScan *origin,
+                         LocalFrameWitness &local_frame) {
     NativeAnswer out;
     const Decoder decoder(origin ? origin->context.cache : nullptr);
     Instruction current;
@@ -2455,22 +2460,26 @@ NativeAnswer local_query(const Image &image, NativeMode mode, std::uint32_t begi
     // can still prove equality of one write and one load. Do not attach
     // this local coordinate to the frame model or to argument recovery.
     bool tried_local_rsp=false;
-    auto local_rsp_store=[&](unsigned pos,const ZydisDecodedOperand &src,Instruction &store)
-                         -> std::optional<unsigned> {
+    auto stable_step=[&](std::uint32_t ip,std::uint32_t next,Instruction &op) {
+        if (!decoder.read(image,ip,op) || ip>=next || next-ip!=op.ins.length || opaque(op.ins) ||
+            op.ins.meta.branch_type!=ZYDIS_BRANCH_TYPE_NONE ||
+            op.ins.meta.category==ZYDIS_CATEGORY_CALL || op.ins.meta.category==ZYDIS_CATEGORY_RET ||
+            op.ins.meta.category==ZYDIS_CATEGORY_COND_BR || op.ins.meta.category==ZYDIS_CATEGORY_UNCOND_BR ||
+            terminal_instruction(op.ins,image.pe.subsystem)) return false;
+        return std::none_of(op.op,op.op+op.ins.operand_count,
+                           [&](const auto &operand) {return writes(operand,ZYDIS_REGISTER_RSP);});
+    };
+    auto local_frame_store=[&](unsigned pos,const ZydisDecodedOperand &src,Instruction &store)
+                           -> std::optional<unsigned> {
         auto next=history[pos];
         for (unsigned walked=0;pos && walked<8;++walked) {
             const auto ip=history[--pos];
-            if (!decoder.read(image,ip,store) || ip>=next || next-ip!=store.ins.length ||
-                opaque(store.ins) || store.ins.meta.branch_type!=ZYDIS_BRANCH_TYPE_NONE ||
-                store.ins.meta.category==ZYDIS_CATEGORY_CALL || store.ins.meta.category==ZYDIS_CATEGORY_RET ||
-                store.ins.meta.category==ZYDIS_CATEGORY_COND_BR ||
-                store.ins.meta.category==ZYDIS_CATEGORY_UNCOND_BR ||
-                terminal_instruction(store.ins,image.pe.subsystem)) return {};
+            if (!stable_step(ip,next,store)) return {};
             next=ip;
             bool memory_write=false;
             for (unsigned i=0;i<store.ins.operand_count;++i) {
                 const auto &operand=store.op[i];
-                if (writes(operand,ZYDIS_REGISTER_RSP)) return {};
+                if (src.mem.base==ZYDIS_REGISTER_RBP && writes(operand,ZYDIS_REGISTER_RBP)) return {};
                 memory_write|=operand.type==ZYDIS_OPERAND_TYPE_MEMORY &&
                     (operand.actions&ZYDIS_OPERAND_ACTION_MASK_WRITE);
             }
@@ -2483,11 +2492,49 @@ NativeAnswer local_query(const Image &image, NativeMode mode, std::uint32_t begi
                 store.ins.operand_count_visible==2 && store.ins.address_width==64 &&
                 dst.type==ZYDIS_OPERAND_TYPE_MEMORY && dst.actions==ZYDIS_OPERAND_ACTION_WRITE &&
                 dst.mem.type==ZYDIS_MEMOP_TYPE_MEM && dst.mem.segment==ZYDIS_REGISTER_SS &&
-                dst.mem.base==ZYDIS_REGISTER_RSP && dst.mem.index==ZYDIS_REGISTER_NONE &&
+                dst.mem.base==src.mem.base && dst.mem.index==ZYDIS_REGISTER_NONE &&
                 dst.mem.disp.value==src.mem.disp.value && dst.size==src.size &&
                 value.type==ZYDIS_OPERAND_TYPE_REGISTER && value.size==src.size &&
                 register_part(value.reg.value,value.size)!=ZYDIS_REGISTER_NONE) return pos;
             return {};
+        }
+        return {};
+    };
+    // Look for a single full-width reaching MOV of the store's source,
+    // not a nested origin computation or the register's later value.
+    bool tried_local_rbp=false;
+    auto local_store_source=[&](unsigned pos,const ZydisDecodedOperand &slot,ZydisRegister reg)
+                            -> std::optional<NativeLine> {
+        auto next=history[pos];
+        for (unsigned walked=0;pos && walked<8;++walked) {
+            const auto ip=history[--pos];
+            Instruction op;
+            if (!stable_step(ip,next,op)) return {};
+            next=ip;
+            const auto root=parent(reg);
+            bool changes=false;
+            for (unsigned i=0;i<op.ins.operand_count;++i) {
+                const auto &v=op.op[i];
+                if (writes(v,ZYDIS_REGISTER_RBP)) return {};
+                changes|=writes(v,root);
+                if (v.type!=ZYDIS_OPERAND_TYPE_MEMORY ||
+                    !(v.actions&ZYDIS_OPERAND_ACTION_MASK_WRITE)) continue;
+                // Only an exact, disjoint write in the same local frame
+                // is ignored here. An aliased base supplies no proof.
+                if (op.ins.mnemonic!=ZYDIS_MNEMONIC_MOV || i || op.ins.address_width!=64 ||
+                    v.mem.type!=ZYDIS_MEMOP_TYPE_MEM || v.mem.segment!=ZYDIS_REGISTER_SS ||
+                    v.mem.base!=ZYDIS_REGISTER_RBP || v.mem.index!=ZYDIS_REGISTER_NONE ||
+                    !v.size || v.size%8 ||
+                    (v.mem.disp.value<slot.mem.disp.value+slot.size/8 &&
+                     slot.mem.disp.value<v.mem.disp.value+v.size/8)) return {};
+            }
+            if (!changes) continue;
+            if (op.ins.mnemonic!=ZYDIS_MNEMONIC_MOV || op.ins.operand_count!=2 ||
+                op.ins.operand_count_visible!=2 ||
+                op.op[0].type!=ZYDIS_OPERAND_TYPE_REGISTER || op.op[0].reg.value!=reg ||
+                op.op[0].actions!=ZYDIS_OPERAND_ACTION_WRITE || op.op[0].size!=slot.size ||
+                op.op[1].size!=slot.size) return {};
+            return NativeLine{ip,"store source: "+decoder.format(op,image.pe.image_base+ip)};
         }
         return {};
     };
@@ -3167,7 +3214,7 @@ NativeAnswer local_query(const Image &image, NativeMode mode, std::uint32_t begi
                         (width==32 || width==64) && width==op.size && width==src.size && !byte) {
                         tried_local_rsp=true;
                         Instruction store;
-                        if (const auto previous_store=local_rsp_store(pos,src,store)) {
+                        if (const auto previous_store=local_frame_store(pos,src,store)) {
                             const auto ip=history[*previous_store];
                             if (out.lines.size()==limit) {out.limited=true; return out;}
                             evidence(ip,"stack store: "+decoder.format(store,image.pe.image_base+ip));
@@ -3180,6 +3227,20 @@ NativeAnswer local_query(const Image &image, NativeMode mode, std::uint32_t begi
                     if (origin) origin->uncertain=true;
                     out.scope+="; stack frame unresolved";
                     return out;
+                }
+                if (!tried_local_rbp && path && reaches_entry && origin && origin->expand_returns &&
+                    !origin->callee_entry && !origin->operand_inputs && !origin->stack_operands &&
+                    !origin->first_write_only && !supplies_base && image.sysv_abi() &&
+                    src.mem.base==ZYDIS_REGISTER_RBP && src.mem.segment==ZYDIS_REGISTER_SS &&
+                    m==ZYDIS_MNEMONIC_MOV && (width==32 || width==64) &&
+                    width==op.size && width==src.size && !byte) {
+                    tried_local_rbp=true;
+                    Instruction store;
+                    if (const auto pos_store=local_frame_store(pos,src,store)) {
+                        const auto ip=history[*pos_store];
+                        local_frame.store=NativeLine{ip,"stack store: "+decoder.format(store,image.pe.image_base+ip)};
+                        local_frame.source=local_store_source(*pos_store,src,store.op[1].reg.value);
+                    }
                 }
                 if (origin && !reaches_entry) origin->needs_stack_path=true;
                 defer_load();
@@ -3236,4 +3297,18 @@ NativeAnswer local_query(const Image &image, NativeMode mode, std::uint32_t begi
     out.scope += "; earlier source unresolved";
     return out;
 }
+NativeAnswer local_query(const Image &image, NativeMode mode, std::uint32_t begin, std::uint32_t use,
+                         std::string_view reg, std::uint32_t limit,
+                         std::optional<std::span<const std::uint32_t>> path, bool reaches_entry,OriginScan *origin) {
+    LocalFrameWitness extra;
+    auto out=local_query_body(image,mode,begin,use,reg,limit,path,reaches_entry,origin,extra);
+    // Keep the existing frame proof ahead of supplemental value evidence.
+    if (extra.store && out.error.empty() && !out.limited) {
+        if (out.lines.size()<limit) out.scope+="; same local rbp, entry offset unresolved";
+        append_input(out,std::move(*extra.store),limit);
+        if (extra.source) append_input(out,std::move(*extra.source),limit);
+    }
+    return out;
+}
+
 } // namespace dfa::native

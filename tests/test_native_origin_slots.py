@@ -266,6 +266,48 @@ def check_local_rsp(exe, path):
             assert "same local rsp" not in result["scope"], (name, result)
 
 
+def check_local_rbp(exe, path):
+    # Save RSP before alignment, then use RBP in the new frame. The
+    # parent RSP is not replaced by this local coordinate.
+    prefix = "49 89 e3 55 48 83 e4 e0 48 89 e5 48 83 ec 20 "
+    finish = "49 8d 63 f8 5d c3 "
+    produce = "44 8b 17 "       # MOV R10D,m32[RDI]
+    save = "44 89 55 f8 "       # MOV m32[RBP-8],R10D
+    load = "8b 45 f8 "          # MOV EAX,m32[RBP-8]
+    cases = {
+        "same": (produce+save+"41 89 f2 "+load, "eax", True),
+        "changed_rbp": (produce+save+"48 83 ed 08 "+load, "eax", False),
+        "changed_rsp": (produce+save+"48 83 ec 08 "+load, "eax", False),
+        "alias": (produce+save+"89 74 24 18 "+load, "eax", False),
+        "torn": (produce+save+"66 89 75 f8 "+load, "eax", False),
+        "join": (produce+save+"85 d2 74 03 89 75 f8 "+load, "eax", False),
+        "zero_extend": (produce+save+load, "rax", False),
+    }
+    prefix_bytes = bytes.fromhex(prefix)
+    suffix = bytes.fromhex(finish)
+    for name, (body, reg, known) in cases.items():
+        code = prefix_bytes+bytes.fromhex(body)+suffix
+        data = elf_image()
+        data[0x220:0x220+len(code)] = code
+        for table in (0x400, 0x500):
+            struct.pack_into("<Q", data, table+2*24+16, len(code))
+        for slot in (3, 5):
+            struct.pack_into("<H", data, 0x400+slot*24+6, 0)
+        path.write_bytes(data)
+        use = 0x1020+len(code)-len(suffix)
+        result, = session(exe, path, f"origin {use:x},{reg}")
+        store = [row for row in result["lines"] if row["text"].startswith("stack store:")]
+        source = [row for row in result["lines"] if row["text"].startswith("store source:")]
+        assert len(store) == len(source) == int(known), (name, result)
+        if known:
+            assert result["lines"][0]["rva"] == use-3, result
+            assert result["lines"][1]["text"] == "base: mov rbp, rsp", result
+            assert result["lines"][2]["text"] == "and rsp, 0xFFFFFFFFFFFFFFE0", result
+            assert store[0]["rva"] == 0x1020+len(prefix_bytes)+len(bytes.fromhex(produce)), result
+            assert source[0]["rva"] == 0x1020+len(prefix_bytes), result
+            assert "same local rbp, entry offset unresolved" in result["scope"], result
+
+
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as tmp:
         exe = Path(sys.argv[1]).resolve()
@@ -274,4 +316,5 @@ if __name__ == "__main__":
         check_reuse(exe, Path(tmp)/"reuse.dll")
         check_operand_rows(exe, Path(tmp)/"operands.dll")
         check_local_rsp(exe, Path(tmp)/"local-rsp.bin")
+        check_local_rbp(exe, Path(tmp)/"local-rbp.bin")
     print("[PASS] cross-block stack origins, loop stores and helper frame effects")
