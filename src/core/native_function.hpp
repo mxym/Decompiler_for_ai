@@ -141,6 +141,8 @@ struct FunctionOp {
     bool index_checked : 1 = false;
     bool fixed_index : 1 = false;
     bool exit_stack : 1 = false;
+    bool scalar_input : 1 = false; // A same-block low-lane arithmetic or comparison read.
+    bool bitwise_input : 1 = false; // A same-block bitwise consumer or a complete copy of the input into a store.
     // An intact integer input, used either as a memory base or as an
     // exact-width register read. A zero slot keeps the physical register.
     std::array<std::uint8_t,2> object_inputs{};
@@ -352,6 +354,9 @@ struct FunctionBody {
     // Rows moved into a conditional keep their physical RVA and a
     // different indentation. The address-ordered view stays untouched.
     std::vector<BodyRow> alternatives;
+    // Alternative row IDs with an adjacent, decoded m64 compare folded
+    // into a SETcc text row. The row's own RVA is the comparison PC.
+    std::vector<std::size_t> file_compare_sets;
     BodyRow &compact_at(std::size_t index) {
         return index<rows.size() ? rows[index] : alternatives[index-rows.size()];
     }

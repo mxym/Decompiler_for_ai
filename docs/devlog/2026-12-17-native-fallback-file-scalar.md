@@ -1,0 +1,13 @@
+# File-backed scalar evidence in ordinary assembly fallback
+
+When non-compact Explain selects its existing assembly fallback, annotate the displayed legacy scalar FP read if the existing typed source and immutable file-value proof both succeed. Preserve the original instruction, width, address, control path and paging. The annotation reports file bytes, not a runtime replacement. Neither loader eligibility nor the assembly-vs-pseudocode selection changes.
+
+On isolated Linux x86-64 GCC 14 compatibility builds (same one-line build shim; exact prior PR head `517d6cf3`, baseline CLI `90abc49e8c33…`, candidate `af561e5b0c8c…`):
+
+- SciPy `_special_ufuncs`, `explain 40cf0`: the m64 load at `+40cf4` reads file value 60 at `+129dd0`; the m64 multiply at `+40d0c` reads 4.84813681109536e-06 at `+129dd8`. The first ordinary JSON record grows from 214 to 260 bytes including LF.
+- zimg, `explain 136f0`: the m32 load at `+136fb` renders 0.01805397 at `+bd094`; the guarded m32 multiply at `+1370f` reads 4.5 at `+bd098`. The first ordinary record grows from 363 to 400 bytes. The multiply remains on its original path.
+- Compact Explain, explicit Function ASM and Decompile stayed exact on these positives. LittleCMS `+34370` and SoXR `+1bc70` stayed exact in both sessions; their format flags still fail the original file-value proof.
+
+Reproduce with `dfa ELF --session --gpu=off` (or `--session-compact`); submit `explain RVA`, `function-asm RVA 32` and `decompile RVA 32` in the same session. Run the registered fixture with `ctest --test-dir BUILD -R '^native_elf$' --output-on-failure`. The portable fixture covers m32/m64, nonfinite data, writable segments, and a relocation overlapping the actual read. The tested fixture uses static queries only; neither the libraries nor the generated code are executed. The isolated Linux CPU suite passed 52/52 (`ctest --test-dir BUILD -j1 -E 'standalone|gpu_decode_unit|analysis_gpu_on'`); JUnit SHA-256 `b56f2a5419abb…`. No performance, token-saving, Windows, or GPU claim is made here.
+
+From the function RVA, recovering both coefficient values and their consuming rows takes one ordinary Explain with the change. On the old CLI it took Explain plus one explicit byte-range query: `bytes 129dd0..129de0 16` for SciPy or `bytes bd094..bd09c` for zimg, then manual little-endian binary64/binary32 decoding. The explicit 16-byte limit avoids the old default range pagination. Counting complete JSONL replies, SciPy changes from 274 bytes (214 + 60) to 260, and zimg from 399 (363 + 36) to 400. The zimg response is one byte larger overall; the benefit is one fewer command and no external decoding. This comparison starts from the function RVA, not pre-known data addresses.

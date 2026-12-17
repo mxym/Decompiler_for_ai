@@ -1,0 +1,7 @@
+# Keep one proved f32 file value on its original comparison
+
+In stripped libsamplerate, the ordinary Explain continuation of `src_float_to_short_array +0x1b30` now points out the verified file value 32767 for the original COMISS m32 RIP-relative read at +0x1b9e. It keeps the original unordered branch expression, exceptional/NaN behavior, operand identity and exact raw addresses. This is a file witness, not a promise about a runtime mapping or mutation. The root entry's first page remains unchanged; one continuation response has just the additional proof text.
+
+The existing file-value proof is reused only for a complete selected ordinary condition with the same one legacy scalar m32 comparison read, no inline action, fragment or folded comparison. Read-only/load mapping and relocation guards are unchanged; this does not broaden program-wide loader assumptions or scan anything new. The m64 path retains its previous default. A real LAME compare rendered as a goto, and the tested writable SoXR input, stay unannotated. Compact, raw and Decompile are unchanged.
+
+Reproduce using `dfa LIBSAMPLERATE --session --json --gpu=off` with `explain 1b30`, then `next`, `function-asm 1b30 100`, `decompile 1b30 70`. Checked-in ELF fixtures include nonfinite values, writable segments and relocation rejection. Linux GCC14 Release CPU suite 52/52, zero skips, JUnit `f880af346d0b4d46adda32777bdfea6e054d000d826dfb460b394c99326d95c6`, matching local compatibility shim omitted. No analyzed target executed, no latency or Windows/GPU result.

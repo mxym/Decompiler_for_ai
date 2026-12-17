@@ -340,6 +340,443 @@ def check_origin(exe, root):
     assert "assumes SysV callee-save" in rbx["scope"] and "entry rdi" in str(rbx)
 
 
+def scalar_elf(bits=32, middle="90", compare=None):
+    # File-only invoice threshold: header, code, constants and RW bindings
+    # in four page-separated loads. All addresses are relative to base 0.
+    data = image(0)
+    data.extend(bytes(0x3200-len(data)))
+    struct.pack_into("<Q", data, 24, 0)
+    struct.pack_into("<H", data, 56, 5)
+    for i, (flags, at, size) in enumerate(((4, 0, 0x900), (5, 0x1000, 0x80),
+                                            (4, 0x2000, 0x100), (6, 0x3000, 0x200))):
+        struct.pack_into("<IIQQQQQQ", data, 64+56*i, 1, flags, at, at, at, size, size, 0x1000)
+    for i, src, n in ((1, 0x200, 0x80), (2, 0x300, 4)):
+        at = i*0x1000
+        data[at:at+n] = data[src:src+n]
+        struct.pack_into("<Q", data, 0x700+64*i+24, at)
+    tags = [(3, 0x3100), (7, 0x2040), (8, 24), (9, 24), (20, 7), (23, 0x2058), (2, 24),
+            (4, 0x2080), (5, 0x600), (6, 0x500), (10, 0x80), (11, 24), (0, 0)]
+    for i, pair in enumerate(tags):
+        struct.pack_into("<QQ", data, 0x3000+16*i, *pair)
+    struct.pack_into("<IIQQQQQQ", data, 64+56*4, 2, 6, 0x3000, 0x3000, 0x3000,
+                     16*len(tags), 16*len(tags), 8)
+    struct.pack_into("<QQQ", data, 0x2040, 0x3140, 8, 0x2000)
+    struct.pack_into("<QQQ", data, 0x2058, 0x3118, (2 << 32) | 7, 0)
+    struct.pack_into("<6I", data, 0x2080, 1, 3, 1, 0, 2, 0)
+    struct.pack_into("<Q", data, 0x3100, 0x3000)
+    struct.pack_into("<f" if bits == 32 else "<d", data, 0x2010, 0.125 if bits == 32 else -1.75)
+    load = "f3 0f 10 0d" if bits == 32 else "f2 0f 10 2d"
+    test = "0f 2f c8" if bits == 32 else "66 0f 2f e8"
+    code = bytes.fromhex(" ".join((load, "08 10 00 00", middle, compare or test, "72 02 89 02 c3")))
+    assert len(code) <= 32
+    data[0x1000:0x1000+len(code)] = code
+    for table in (0x400, 0x500):
+        struct.pack_into("<Q", data, table+24+16, len(code))
+    return data
+
+
+def check_scalar_elf(exe, path, env, query):
+    def answer(data):
+        path.write_bytes(data)
+        return query("--explain=1000")
+
+    def session(commands, mode="--session"):
+        out = subprocess.check_output([exe, path, mode], input=("\n".join(commands)+"\n").encode(),
+                                      timeout=30, env=env)
+        pages = list(map(json.loads, out.splitlines()))
+        assert len(pages) == len(commands) and all("lines" in p for p in pages), pages
+        return pages
+
+    data = scalar_elf()
+    page = answer(data)
+    load = "xmm1={f32[image+0x2010]}"
+    suffix = " /* file 0.125 */"
+    assert load in str(page) and "xmm1.f32 >= xmm0.f32" in str(page), page
+    assert load+suffix in str(page), page
+    old_shape = json.loads(json.dumps(page).replace(suffix, ""))
+    for early, late in (("decompile", "explain"), ("explain", "decompile")):
+        a, b, one, raw, again = session([early+" 1000", late+" 1000", "explain 1000 1",
+                                         "asm @1 1", "explain 1000"])
+        full, brief = (a, b) if early == "decompile" else (b, a)
+        assert "/* file" not in str(full) and brief == again == page
+        assert one["limited"] and one["next_skip"] == 1 and one["lines"][0]["text"] == load+suffix, one
+        assert raw["lines"][0]["rva"] == 0x1000 and raw["lines"][0]["text"].startswith("movss "), raw
+    assert "/* file" not in str(session(["explain 1000"], "--session-compact"))
+
+    # Independent intervening lanes, then the destination's old low64
+    # is a real arithmetic input, not the later result being compared.
+    other = answer(scalar_elf(64, "66 0f 28 d1 66 0f 54 d1 f2 0f 58 e8"))
+    assert "xmm5={f64[image+0x2010]} /* file -1.75 */" in str(other), other
+    assert "xmm5.f64+=xmm0.f64" in str(other), other
+    # Replaced/copied lane, branch, call, width mismatch, or no scalar use.
+    for middle in ("0f 28 c8", "f3 0f 10 c8", "0f 28 d1", "eb 00", "e8 13 00 00 00"):
+        probe = answer(scalar_elf(middle=middle))
+        assert "/* file" not in str(probe), (middle, probe)
+    for compare in ("66 0f 2f c8", "66 0f 7e c8 85 c0"):
+        probe = answer(scalar_elf(compare=compare))
+        assert "/* file" not in str(probe), (compare, probe)
+    # A dynamic base and a thread-relative load have no file address proof.
+    for code in ("f3 0f 10 88 10 20 00 00", "64 f3 0f 10 0d 07 10 00 00"):
+        moved = bytearray(data)
+        moved[0x1000:0x1000+len(bytes.fromhex(code))] = bytes.fromhex(code)
+        assert "/* file" not in str(answer(moved)), code
+    # All fail closed with the original address, condition and page intact.
+    for offset, fmt, value in (
+            (0x2010, "I", 0x80000000), (0x2010, "I", 1), (0x2010, "I", 0x7f800000),
+            (0x2010, "I", 0x7fc12345), (0x2040, "Q", 0x2010), (0x2040, "Q", 0x200d),
+            (0x2058, "Q", 0x2010), (0x2048, "Q", 37), (0x2060, "Q", 36),
+            (0x3070, "Q", 36), (0x3070, "Q", 22), (0x3070, "Q", 7),
+            (0x3028, "Q", 65544), (0x3018, "Q", (1 << 64)-8), (0x3058, "Q", 0x2040),
+            (0x3018, "Q", 0x20f8), (64+56*2+32, "Q", 0x12),
+            (0x3008, "Q", 0x2010), (64+56*4+8, "Q", 0x3008), (64+56*2+4, "I", 6)):
+        bad = bytearray(data)
+        struct.pack_into("<"+fmt, bad, offset, value)
+        observed = answer(bad)
+        assert observed == old_shape, (offset, value, observed)
+        if offset in (0x2048, 0x3028):  # unknown relocation / oversized table
+            for early, late in (("decompile", "explain"), ("explain", "decompile")):
+                a, b, again = session([early+" 1000", late+" 1000", "explain 1000"])
+                full, brief = (a, b) if early == "decompile" else (b, a)
+                assert "/* file" not in str(full) and brief == again == old_shape
+
+
+def check_scalar_compare_elf(exe, path, env, query):
+    def make(*, assign=True, wide=True, quiet=False, two_reads=False):
+        # Relative addresses and synthetic markup are local to the test.
+        # The ordinary numerical guard is never executed.
+        data = scalar_elf(64 if wide else 32)
+        typ = "<d" if wide else "<f"
+        struct.pack_into(typ, data, 0x2010, 0.5)
+        struct.pack_into(typ, data, 0x2018, 256.0)
+        lower = bytes.fromhex("66 0f 2f c8" if wide else "0f 2f c8")
+        threshold = bytes.fromhex("f2 0f 10 0d" if wide else "f3 0f 10 0d")
+        compare = (b"\x66" if wide else b"") + bytes((15, 46 if quiet else 47, 5))
+        code = bytearray()
+        jumps = []
+
+        def read(op, at):
+            disp = at - (0x1000 + len(code) + len(op) + 4)
+            code.extend(op + struct.pack("<i", disp))
+
+        def branch(opcode):
+            jumps.append(len(code) + 1)
+            code.extend(bytes((opcode, 0)))
+
+        if not two_reads:
+            read(threshold, 0x2010)
+        code.extend(bytes.fromhex("31 c0" if assign else "83 c8 ff"))
+        if two_reads:
+            read(compare, 0x2010)
+            branch(0x72)
+        else:
+            code.extend(lower)
+            branch(0x77)
+        upper = 0x1000 + len(code)
+        read(compare, 0x2018)
+        if assign:
+            code.extend(bytes.fromhex("0f 96 c0"))
+        else:
+            branch(0x77)
+            code.extend(bytes.fromhex("89 0f 31 c0"))
+        for j in jumps:
+            code[j] = len(code) - j - 1
+        code.append(0xc3)
+        assert len(code) <= 32
+        data[0x1000:0x1000+len(code)] = code
+        for table in (0x400, 0x500):
+            struct.pack_into("<Q", data, table+24+16, len(code))
+        return data, upper
+
+    suffix = " /* file 256 */"
+    for assign, quiet in ((True, False), (False, True)):
+        data, upper = make(assign=assign, quiet=quiet)
+        path.write_bytes(data)
+        ordinary = query("--explain=1000")
+        body = "\n".join(row["text"] for row in ordinary["lines"]).splitlines()
+        notes = [s for s in body if suffix in s]
+        assert len(notes) == 1, ordinary
+        annotated = notes[0]
+        upper_term = "xmm0.f64 > f64[image+0x2018]"
+        assert not ordinary["limited"] and "/* file 0.5 */" in str(ordinary), ordinary
+        assert str(ordinary).count(suffix) == 1 and upper_term in annotated, ordinary
+        if assign:
+            assert annotated.strip() == "al=(!("+upper_term+"))"+suffix, ordinary
+        else:
+            lower_term = "xmm1.f64 > xmm0.f64"
+            preamble = ["xmm1={f64[image+0x2010]} /* file 0.5 */", "eax|=-1"]
+            # Both forms execute the upper read only if the lower comparison
+            # did not reject. An unordered comparison is not an ordered <=.
+            guarded = preamble + ["if (!("+lower_term+") && !("+upper_term+")) {"+suffix,
+                                  " [rdi]=ecx", " eax=0", "}", "ret"]
+            early = preamble + ["if ("+lower_term+" || "+upper_term+") ret"+suffix,
+                                "[rdi]=ecx", "eax=0", "ret"]
+            assert body == guarded or body == early, ordinary
+        raw = query("--function-asm=1000")
+        cmp, = [row for row in raw["lines"] if row["rva"] == upper]
+        assert cmp["text"].startswith("ucomisd " if quiet else "comisd ") and "/* file" not in str(raw), raw
+        one = query("--explain=1000", "--native-limit=1", f"--native-skip={body.index(annotated)}")
+        assert one["lines"][0]["text"].strip() == annotated.strip(), one
+        if assign:
+            assert one["lines"][0]["rva"] == upper, one
+        assert "/* file" not in str(query("--decompile=1000"))
+        out = subprocess.check_output([exe, path, "--session-compact", "--gpu=off"],
+                                      input=b"explain 1000\n", timeout=30, env=env)
+        assert b"/* file" not in out and b"0x2018" in out, out
+
+        # Exceptional payload and relocated bytes are rejected by the
+        # same loader proof, without replacing the actual read operand.
+        for at, val in ((0x2018, 0x7ff8000000000001), (0x2040, 0x2018)):
+            unmapped = bytearray(data)
+            struct.pack_into("<Q", unmapped, at, val)
+            path.write_bytes(unmapped)
+            escaped = query("--explain=1000")
+            assert upper_term in str(escaped) and suffix not in str(escaped), escaped
+            if at == 0x2018:
+                assert "/* file 0.5 */" in str(escaped), escaped
+
+    for data, term in ((make(wide=False)[0], "f32[image+0x2018]"),
+                       (make(assign=False, two_reads=True)[0], "f64[image+0x2018]")):
+        path.write_bytes(data)
+        ordinary = query("--explain=1000")
+        assert term in str(ordinary) and suffix not in str(ordinary), ordinary
+
+
+    # The f32 case retains the single real unordered-capable CMP + Jcc,
+    # not a folded SETcc/multiple read, before two independent writes.
+    data = scalar_elf(32)
+    code = bytes.fromhex("0f 2f 05 11100000 73 07 89 0f 89 4f 04 31 c0 c3")
+    data[0x1000:0x1000+len(code)] = code
+    for table in (0x400, 0x500):
+        struct.pack_into("<Q", data, table+24+16, len(code))
+    struct.pack_into("<f", data, 0x2018, 32767.0)
+    path.write_bytes(data)
+    predicate = "if (!(xmm0.f32 >= f32[image+0x2018])) {"
+    plain = query("--explain=1000")
+    assert not plain["limited"] and predicate+" /* file 32767 */" in str(plain), plain
+    raw = query("--function-asm=1000")
+    assert raw["lines"][0]["rva"] == 0x1000 and raw["lines"][0]["text"].startswith("comiss "), raw
+    assert raw["lines"][1]["rva"] == 0x1007 and "/* file" not in str(raw), raw
+    assert "/* file" not in str(query("--decompile=1000"))
+    compact = subprocess.check_output([exe, path, "--session-compact", "--gpu=off"],
+                                      input=b"explain 1000\n", timeout=30, env=env)
+    assert b"/* file" not in compact and b"0x2018" in compact, compact
+    for off, fmt, value in ((0x2018, "I", 0x7fc00001), (0x2040, "Q", 0x2018),
+                            (64+56*2+4, "I", 6)):
+        variant = bytearray(data)
+        struct.pack_into("<"+fmt, variant, off, value)
+        path.write_bytes(variant)
+        seen = query("--explain=1000")
+        assert predicate in str(seen) and "/* file" not in str(seen), seen
+
+
+def check_file_bits_elf(exe, path, env, query):
+    def make(bits, consume="sign", *, relocated=False):
+        data = scalar_elf(bits)
+        mask = 1 << (bits-1)
+        struct.pack_into("<I" if bits == 32 else "<Q", data, 0x2010, mask)
+        # Same physical read in each variant. Its use is what changes.
+        code = bytes.fromhex("f3 0f 10 0d 08 10 00 00" if bits == 32 else
+                             "f3 0f 7e 0d 08 10 00 00")
+        scalar = bytes.fromhex("f3" if bits == 32 else "f2")
+        code += scalar + bytes.fromhex("0f 10 1f")   # lhs low element
+        code += scalar + bytes.fromhex("0f 10 16")   # rhs low element
+        if consume == "jump":
+            code += bytes.fromhex("eb 00")
+        if consume == "upper_source":
+            code += bytes.fromhex("0f 12 c1")       # xmm0.lo64 = xmm1.hi64, not the mask
+        else:
+            code += bytes.fromhex("0f 28 c1" if bits == 32 else "66 0f 28 c1")
+        if consume == "overwrite":
+            code += scalar + bytes.fromhex("0f 10 c2") # different low bits, old upper lanes not evidence
+        if consume == "partial_overwrite":
+            code += bytes.fromhex("f3 0f 10 c2")       # overwrite only low32 of an m64 source
+        code += bytes.fromhex("0f 57 c0" if consume == "zero" else "0f 55 c3")
+        if consume == "sign":
+            code += bytes.fromhex("0f 54 ca 0f 56 c1")
+        code += b"\xc3"
+        assert len(code) <= 32
+        data[0x1000:0x1000+len(code)] = code
+        for table in (0x400, 0x500):
+            struct.pack_into("<Q", data, table+24+16, len(code))
+        if relocated:
+            struct.pack_into("<Q", data, 0x2040, 0x2010)
+        return data
+
+    for bits in (32, 64):
+        suffix = f" /* file bits 0x{1 << (bits-1):x} */"
+        path.write_bytes(make(bits))
+        ordinary = query("--explain=1000")
+        body = "\n".join(row["text"] for row in ordinary["lines"]).splitlines()
+        load = "xmm1={f32[image+0x2010]}" if bits == 32 else "xmm1={mem64[image+0x2010],0}"
+        assert not ordinary["limited"] and body.count(load+suffix) == 1, ordinary
+        assert [s for s in body if "file " in s] == [load+suffix], ordinary
+        assert "xmm0=~xmm0&xmm3" in body and "xmm1&=xmm2" in body and "xmm0|=xmm1" in body, ordinary
+        raw = query("--function-asm=1000")
+        assert raw["lines"][0]["rva"] == 0x1000 and "file bits" not in str(raw), raw
+        assert raw["lines"][0]["text"].startswith("movss " if bits == 32 else "movq "), raw
+        input_commands = b"explain 1000 1\nasm @1 1\nexplain 1000\n"
+        fresh = subprocess.check_output([exe, path, "--session", "--gpu=off"],
+                                        input=input_commands, timeout=30, env=env)
+        first, asm, warm = map(json.loads, fresh.splitlines())
+        assert first["lines"] == [{"rva": 0x1000, "text": load+suffix}], first
+        assert asm["lines"][0]["rva"] == 0x1000 and warm == ordinary, (asm, warm)
+        compact = subprocess.check_output([exe, path, "--session-compact", "--gpu=off"],
+                                          input=b"explain 1000\n", timeout=30, env=env)
+        assert b"file bits" not in compact and b"0x2010" in compact, compact
+        assert "file bits" not in str(query("--decompile=1000"))
+
+        negatives = ("overwrite", "upper_source", "zero", "jump")
+        if bits == 64:
+            negatives += ("partial_overwrite",)
+        for consume in negatives:
+            path.write_bytes(make(bits, consume))
+            probe = query("--explain=1000")
+            assert "0x2010" in str(probe) and "file bits" not in str(probe), (consume, probe)
+        path.write_bytes(make(bits, relocated=True))
+        blocked = query("--explain=1000")
+        assert blocked["lines"][0]["text"] == ordinary["lines"][0]["text"].replace(suffix, ""), blocked
+        assert {k: v for k, v in blocked.items() if k != "lines"} == {
+            k: v for k, v in ordinary.items() if k != "lines"}, blocked
+
+
+def check_stored_file_bits_elf(exe, path, env, query):
+    m64 = "f3 0f 7e 0d 08 10 00 00"  # +1000 MOVQ m64, not a read128
+    m32 = "66 0f 6e 0d 08 10 00 00"  # +1000 MOVD m32, no inferred float type
+    store = "0f 11 0f"               # +1008 MOVUPS m128
+
+    def image_with_store(load, sink, width, mode=None):
+        data = scalar_elf(width)
+        at = 0x20fc if mode == "truncated" else 0x2010
+        pattern = 0x89abcdef if width == 32 else 0x0123456789abcdef
+        struct.pack_into("<I" if width == 32 else "<Q", data, at, pattern)
+        code = bytes.fromhex(load+" "+sink+" c7 47 20 07 00 00 00 c3")
+        if mode == "truncated":
+            code = code[:4] + struct.pack("<i", at-0x1008) + code[8:]
+        data[0x1000:0x1020] = code.ljust(32, b"\x90")
+        for table in (0x400, 0x500):
+            struct.pack_into("<Q", data, table+40, len(code))
+        if mode == "relocated":
+            struct.pack_into("<Q", data, 0x2040, at)
+        if mode == "writable":
+            struct.pack_into("<I", data, 64+56*2+4, 6)
+        return data
+
+    raw64 = "xmm1={mem64[image+0x2010],0}"
+    ends = ["mem32[rdi+32]=7", "ret"]
+    positives = (
+        (m64, store, 64, raw64, ["[rdi]=xmm1"]),
+        (m64, "0f 28 d9 0f 11 1f", 64, raw64, ["xmm3=xmm1", "[rdi]=xmm3"]),
+        (m32, store, 32, "xmm1={mem32[image+0x2010]}", ["[rdi]=xmm1"]),
+        ("f3 0f 10 0d 08 10 00 00", "f3 0f 11 0f", 32,
+         "xmm1={f32[image+0x2010]}", ["[rdi]=xmm1.f32"]),
+        ("f2 0f 10 0d 08 10 00 00", "f2 0f 11 0f", 64,
+         "xmm1={f64[image+0x2010]}", ["[rdi]=xmm1.f64"]),
+    )
+    for load, sink, width, read, writes in positives:
+        path.write_bytes(image_with_store(load, sink, width))
+        suffix = " /* file bits 0x"+("89abcdef" if width == 32 else "123456789abcdef")+" */"
+        ordinary = query("--explain=1000", "--gpu=off")
+        assert not ordinary["limited"] and ordinary["lines"] == [
+            {"rva": 0x1000, "text": "\n".join([read+suffix, *writes, *ends])}], ordinary
+        raw = query("--function-asm=1000", "--gpu=off")
+        assert raw["lines"][0]["rva"] == 0x1000 and raw["lines"][1]["rva"] == 0x1008, raw
+        assert "/* file" not in str(raw), raw
+        assert "/* file" not in str(query("--decompile=1000", "--gpu=off"))
+        out = subprocess.check_output([exe, path, "--session-compact", "--gpu=off"],
+                                      input=b"explain 1000\n", timeout=30, env=env)
+        assert b"/* file" not in out and read.encode() in out, out
+
+    path.write_bytes(image_with_store(m64, store, 64))
+    commands = b"explain 1000 1\nasm @1 1\nexplain 1000\n"
+    out = subprocess.check_output([exe, path, "--session", "--gpu=off"],
+                                  input=commands, timeout=30, env=env)
+    first, asm, warm = map(json.loads, out.splitlines())
+    assert first["lines"] == [{"rva": 0x1000, "text": raw64+" /* file bits 0x123456789abcdef */"}], first
+    assert asm["lines"][0]["rva"] == 0x1000 and "movq" in asm["lines"][0]["text"], asm
+    assert warm == query("--explain=1000", "--gpu=off"), warm
+
+    for sink in (
+        "f3 0f 10 ca 0f 11 0f 31 c0 89 47 12 89 47 16",   # replace low 32 before a full write
+        "f3 0f 11 0f",                                     # consume only 32 of the 64 bits
+        "0f 17 0f",                                       # consume only high 64, not the file input
+        "66 0f 70 c9 1b 0f 11 0f",                        # shuffle to different lane positions
+        "e8 13 00 00 00 0f 11 0f",                        # crosses a call
+        "85 f6 74 01 90 0f 11 0f",                        # not within one block
+    ):
+        path.write_bytes(image_with_store(m64, sink, 64))
+        ordinary = query("--explain=1000", "--gpu=off")
+        assert "0x2010" in str(ordinary) and "/* file" not in str(ordinary), (sink, ordinary)
+
+    for mode in ("relocated", "writable", "truncated", "addr32", "segment"):
+        load = {"addr32": "67 f3 0f 7e 0d 07 10 00 00",
+                "segment": "64 f3 0f 7e 0d 07 10 00 00"}.get(mode, m64)
+        path.write_bytes(image_with_store(load, store, 64, mode))
+        ordinary = query("--explain=1000", "--gpu=off")
+        address = "0x20fc" if mode == "truncated" else "0x2010"
+        assert address in str(ordinary) and "/* file" not in str(ordinary), (mode, ordinary)
+
+def check_scalar_arithmetic_elf(exe, path, env, query):
+    def make(bits, form="scalar", rejected=None):
+        data = scalar_elf(bits)
+        prefix = "f3" if bits == 32 else "f2"
+        inst = {
+            "scalar": prefix+" 0f 5c 05 03 10 00 00",
+            "vex": "c5 fb 5c 05 03 10 00 00",
+            "packed": "66 0f 5c 05 03 10 00 00",
+            "indexed": "f2 0f 5c 04 87",
+        }[form]
+        # The early return bypasses the arithmetic. Keep the exact access
+        # in its guarded body, rather than promoting it above the branch.
+        code = bytes.fromhex("85 ff 75 01 c3 "+inst+" c3")
+        data[0x1000:0x1020] = code.ljust(32, b"\x90")
+        for table in (0x400, 0x500):
+            struct.pack_into("<Q", data, table+40, len(code))
+        if rejected == "nan":
+            struct.pack_into("<Q", data, 0x2010, 0x7ff8000000000001)
+        if rejected == "relocated":
+            struct.pack_into("<Q", data, 0x2040, 0x2010)
+        if rejected == "writable":
+            # The constant remains mapped and readable, but is writable.
+            struct.pack_into("<I", data, 64+56*2+4, 6)
+        if rejected == "segment_end":
+            # Only the first four bytes are in the mapped read-only load.
+            struct.pack_into("<i", data, 0x1009, 0x20fc-0x100d)
+            struct.pack_into("<d", data, 0x20fc, -1.75)
+        return data
+
+    for bits, val in ((32, "0.125"), (64, "-1.75")):
+        path.write_bytes(make(bits))
+        term = f"xmm0.f{bits}-=f{bits}[image+0x2010]"
+        suffix = " /* file "+val+" */"
+        ordinary = query("--explain=1000", "--gpu=off")
+        assert ordinary["lines"] == [{"rva": 0x1000, "text":
+                                      "if (edi) {\n "+term+suffix+"\n ret\n}\nret"}], ordinary
+        assert not ordinary["limited"], ordinary
+        exact = query("--explain=1000", "--native-limit=1", "--native-skip=1", "--gpu=off")
+        assert exact["lines"][0]["rva"] == 0x1005 and exact["lines"][0]["text"].strip() == term+suffix, exact
+        raw = query("--function-asm=1000", "--gpu=off")
+        raw_read, = [x for x in raw["lines"] if x["rva"] == 0x1005]
+        assert raw_read["text"] == ("subss" if bits == 32 else "subsd")+" xmm0, [0x0000000000002010]", raw
+        assert "/* file" not in str(raw) and "/* file" not in str(query("--decompile=1000", "--gpu=off"))
+        compact = subprocess.check_output([exe, path, "--session-compact", "--gpu=off"],
+                                          input=b"explain 1000\n", timeout=30, env=env)
+        assert b"/* file" not in compact and term.encode() in compact, compact
+
+    term = "xmm0.f64-=f64[image+0x2010]"
+    for rejected in ("nan", "relocated", "writable", "segment_end"):
+        path.write_bytes(make(64, rejected=rejected))
+        ordinary = query("--explain=1000", "--gpu=off")
+        operand = term.replace("0x2010", "0x20fc") if rejected == "segment_end" else term
+        assert ordinary["lines"] == [{"rva": 0x1000, "text":
+                                      "if (edi) {\n "+operand+"\n ret\n}\nret"}], (rejected, ordinary)
+    for form, operand in (("packed", "subpd xmm0, [0x2010]"),
+                          ("vex", "vsubsd xmm0, xmm0, qword ptr [0x2010]"),
+                          ("indexed", "xmm0.f64-=f64[rdi+rax*4]")):
+        path.write_bytes(make(64, form))
+        ordinary = query("--explain=1000", "--gpu=off")
+        assert operand in ordinary["lines"][0]["text"] and "/* file" not in str(ordinary), (form, ordinary)
+
+
 def check(exe, root):
     path = root / "invoice.elf"
     env = dict(os.environ, DFA_CACHE=str(root / "cache"))
@@ -353,6 +790,11 @@ def check(exe, root):
         assert not result.returncode, result
         return json.loads(result.stdout)
 
+    check_scalar_elf(exe, path, env, query)
+    check_scalar_compare_elf(exe, path, env, query)
+    check_file_bits_elf(exe, path, env, query)
+    check_stored_file_bits_elf(exe, path, env, query)
+    check_scalar_arithmetic_elf(exe, path, env, query)
     for base in (0x400000, 0, 0x7ff700000000):
         path.write_bytes(image(base))
         assert query("--header")["entry_va"] == base + 0x1000
@@ -525,8 +967,68 @@ def check(exe, root):
         assert "unmapped" in query("--asm=off:220", error=True)
 
 
+def fallback_scalar_elf(bits, deny=None):
+    data = scalar_elf(bits)
+    prefix = bytes.fromhex("f3" if bits == 32 else "f2")
+    code = bytearray(bytes.fromhex("f3 0f 1e fa"))
+    def read(op, addr):
+        code.extend(prefix + bytes.fromhex(op))
+        code.extend(struct.pack("<i", addr - (0x1000 + len(code) + 4)))
+    read("0f 10 1d", 0x2010)
+    for op in ("0f 59 c3", "0f 58 c1", "0f 59 c3", "0f 58 c2"):
+        code.extend(prefix + bytes.fromhex(op))
+    read("0f 59 05", 0x2020)
+    code.append(0xc3)
+    data[0x1000:0x1040] = code.ljust(0x40, b"\x90")
+    for table in (0x400, 0x500):
+        struct.pack_into("<Q", data, table+40, len(code))
+        struct.pack_into("<Q", data, table+56, 0x1040)
+    struct.pack_into("<Q", data, 0x400+3*24+8, 0x1048)
+    struct.pack_into("<f" if bits == 32 else "<d", data, 0x2020, 4.5)
+    if deny == "nan":
+        struct.pack_into("<I" if bits == 32 else "<Q", data, 0x2020,
+                         0x7fc00001 if bits == 32 else 0x7ff8000000000001)
+    elif deny == "writable":
+        struct.pack_into("<I", data, 64+56*2+4, 6)
+    elif deny == "relocated":
+        struct.pack_into("<Q", data, 0x2040, 0x2020)
+    return data
+
+
+def check_fallback_file_scalar(exe, root):
+    path = root / "scalar-fallback.elf"
+    for bits in (32, 64):
+        for deny in (None, "nan", "writable", "relocated"):
+            path.write_bytes(fallback_scalar_elf(bits, deny))
+            cmd = b"explain 1000\nfunction-asm 1000 32\ndecompile 1000 32\n"
+            ordinary, compact = [
+                list(map(json.loads, subprocess.check_output(
+                    [exe,path,mode,"--gpu=off"],input=cmd,timeout=20).splitlines()))
+                for mode in ("--session","--session-compact")
+            ]
+            assert [q['lines'] for q in ordinary[1:]] == [q['lines'] for q in compact[1:]], (bits,deny)
+            assert "/* file " not in str(ordinary[1:]) and "/* file " not in str(compact)
+            first = ordinary[0]
+            assert first["scope"] == "assembly" and not first["limited"], first
+            fmt = "ss" if bits == 32 else "sd"
+            cast = "dword" if bits == 32 else "qword"
+            original = compact[0]["lines"][0]["text"]
+            target = original
+            if deny not in ("writable","relocated"):
+                literal = "0.125" if bits == 32 else "-1.75"
+                anchor = f"mov{fmt} xmm3, {cast} ptr [0x2010]"
+                assert target.count(anchor)==1
+                target = target.replace(anchor,anchor+" /* file "+literal+" */")
+            if deny is None:
+                anchor = f"mul{fmt} xmm0, [0x2020]"
+                assert target.count(anchor)==1
+                target = target.replace(anchor,anchor+" /* file 4.5 */")
+            assert first["lines"]==[{"rva":0x1000,"text":target}], (bits,deny,first,target)
+
+
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as tmp:
         check(Path(sys.argv[1]).resolve(), Path(tmp))
         check_origin(Path(sys.argv[1]).resolve(), Path(tmp))
+        check_fallback_file_scalar(Path(sys.argv[1]).resolve(), Path(tmp))
     print("[PASS] native ELF mapping, symbols, calls, xrefs, SysV and sparse offsets")

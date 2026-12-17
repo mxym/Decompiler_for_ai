@@ -12,6 +12,7 @@
 #include "native_leaf_slots.hpp"
 #include "native_use.hpp"
 #include "native_xref_decode.hpp"
+#include "native_xmm.hpp"
 #include <algorithm>
 #include <array>
 #include <charconv>
@@ -934,6 +935,101 @@ bool can_lift(const FunctionOp &op,bool tested_result=false) {
     }
 }
 
+char vector_logic(ZydisMnemonic m);
+
+// Follow direct definitions while the existing row planner visits each
+// decoded instruction. Stop on ANY other use of the same register, including
+// partial writes. A scalar move by itself need not be floating-point data.
+struct ScalarReads {
+    unsigned live=0, direct=0;
+    std::array<FunctionOp *,16> load{};
+
+    void step(FunctionOp &op,bool head) {
+        if (head || op.non_branch_entry) live=direct=0;
+        const auto &ins=op.ins;
+        const auto m=ins.mnemonic;
+        const bool move=m==ZYDIS_MNEMONIC_MOVSS || m==ZYDIS_MNEMONIC_MOVSD;
+        const bool low_move=m==ZYDIS_MNEMONIC_MOVD || m==ZYDIS_MNEMONIC_MOVQ;
+        if (!live && !move && !low_move) return;
+        if (move) op.scalar_input=false;
+        if (move || low_move) op.bitwise_input=false;
+        if (ins.encoding!=ZYDIS_INSTRUCTION_ENCODING_LEGACY ||
+            (ins.attributes&(special_prefix|ZYDIS_ATTRIB_HAS_SEGMENT)) || !visible_data(ins) ||
+            ins.meta.category==ZYDIS_CATEGORY_CALL || ins.meta.branch_type!=ZYDIS_BRANCH_TYPE_NONE ||
+            op.no_return || (move && !scalar_transfer(op))) {
+            live=direct=0;
+            return;
+        }
+        if (m==ZYDIS_MNEMONIC_NOP) return;
+        unsigned store_width=0;
+        if (ins.operand_count_visible==2 && ins.address_width==64) {
+            const auto &dst=op.ops[0],&src=op.ops[1];
+            if (dst.type==ZYDIS_OPERAND_TYPE_MEMORY && dst.mem.type==ZYDIS_MEMOP_TYPE_MEM &&
+                dst.mem.segment==ZYDIS_REGISTER_DS && dst.actions==ZYDIS_OPERAND_ACTION_WRITE &&
+                xmm_operand(src) && src.actions==ZYDIS_OPERAND_ACTION_READ) {
+                if (move && dst.size==(m==ZYDIS_MNEMONIC_MOVSS ? 32 : 64)) store_width=dst.size;
+                else if (whole_vector_move(m) && dst.size==128 && src.size==128) store_width=128;
+            }
+        }
+        auto bits=scalar_compare_width(m);
+        if (scalar_update(m) && ins.operand_count_visible==2) bits=op.ops[1].element_size;
+        const auto logic=vector_logic(m);
+        if (!bits && !move && !whole_vector_move(m) && !logic && !can_lift(op)) {
+            live=direct=0;
+            if (!low_move) return;
+        }
+
+        FunctionOp *copied=nullptr;
+        XmmWrite uses;
+        if (live && ins.operand_count_visible==2 && xmm_operand(op.ops[0]) && xmm_operand(op.ops[1]) &&
+            op.ops[0].size==128 && op.ops[1].size==128) {
+            const auto src=op.ops[1].reg.value-ZYDIS_REGISTER_XMM0;
+            if (xmm_full_copy(ins) && op.ops[0].actions==ZYDIS_OPERAND_ACTION_WRITE &&
+                op.ops[1].actions==ZYDIS_OPERAND_ACTION_READ && (live&(1u<<src)))
+                copied=load[src];
+            else if (logic && op.ops[0].reg.value!=op.ops[1].reg.value)
+                uses=xmm_write(ins,op.ops,15);
+        }
+        for (unsigned i=0;i<ins.operand_count_visible;++i) {
+            const auto &v=op.ops[i];
+            if (!xmm_operand(v)) continue;
+            const unsigned id=v.reg.value-ZYDIS_REGISTER_XMM0;
+            if (!(live&(1u<<id))) continue;
+            const auto width=load[id]->ops[1].size;
+            if ((direct&(1u<<id)) && bits==width &&
+                (v.actions==ZYDIS_OPERAND_ACTION_READ || v.actions==ZYDIS_OPERAND_ACTION_READWRITE))
+                load[id]->scalar_input=true;
+            const unsigned needed=width==64 ? 3 : 1;
+            // This write copies the proved low part without interpreting its bits.
+            const bool stored=i==1 && (store_width==width || store_width==128);
+            if (stored || (uses.known && !uses.masked && (uses.inputs[i]&needed)==needed))
+                load[id]->bitwise_input=true;
+            live&=~(1u<<id);
+            direct&=~(1u<<id);
+        }
+        if (copied) {
+            // Keep only the new location of an exact whole-register copy.
+            // Copies do not broaden the original typed-scalar consumer.
+            const auto id=op.ops[0].reg.value-ZYDIS_REGISTER_XMM0;
+            load[id]=copied;
+            live|=1u<<id;
+            return;
+        }
+        if ((!move && !low_move) || op.folded || op.names || ins.operand_count_visible!=2 ||
+            ins.address_width!=64 || ins.raw.disp.size!=32) return;
+        const auto &dst=op.ops[0],&src=op.ops[1];
+        if (!xmm_operand(dst) || dst.actions!=ZYDIS_OPERAND_ACTION_WRITE ||
+            src.type!=ZYDIS_OPERAND_TYPE_MEMORY || (src.size!=32 && src.size!=64) ||
+            src.actions!=ZYDIS_OPERAND_ACTION_READ || src.mem.type!=ZYDIS_MEMOP_TYPE_MEM ||
+            src.mem.base!=ZYDIS_REGISTER_RIP || src.mem.index!=ZYDIS_REGISTER_NONE ||
+            src.mem.segment!=ZYDIS_REGISTER_DS) return;
+        const unsigned id=dst.reg.value-ZYDIS_REGISTER_XMM0;
+        load[id]=&op;
+        live|=1u<<id;
+        if (move) direct|=1u<<id;
+    }
+};
+
 std::size_t estimate(std::string_view text);
 
 // Only terms that reached can_lift can enter an arithmetic expression.
@@ -1731,8 +1827,12 @@ const Project *comments(const Image &image) {
     return image.project && image.project->has_comments() ? image.project.get() : nullptr;
 }
 
+std::optional<NativeSymbols::FileScalar> paid_file_input(
+    const Image &image,const FunctionCode &code,std::uint32_t ip,const FunctionOp &op);
+
 NativeAnswer assembly_page(const ZydisFormatter &fmt, const Image &image, const FunctionCode &code, std::string scope,
-                           std::size_t limit, std::size_t skip, bool operands, RecentFunction *recent, bool compact = false) {
+                           std::size_t limit, std::size_t skip, bool operands, RecentFunction *recent,
+                           bool compact = false, bool file_values = false) {
     NativeAnswer answer;
     answer.scope = "assembly" + scope;
     answer.resume_rva = code.resume_rva;
@@ -1772,6 +1872,12 @@ NativeAnswer assembly_page(const ZydisFormatter &fmt, const Image &image, const 
             text = intel_decoder().read(bytes, visible.ins, visible.ops) ? instruction_text(fmt, image, ip, visible)
                                                                          : "(unformatted instruction)";
         }
+        // The ordinary fallback selected the assembly spelling after
+        // the body planner paid for scalar evidence. Do not re-decode
+        // this instruction, change its operand, or charge another row.
+        if (file_values && operands)
+            if (auto value=paid_file_input(image,code,ip,op))
+                text.append(" /* file ").append(value->literal).append(" */");
         append_transfer(code.transfers,ip,text);
         if (!op.direct && op.ins.mnemonic==ZYDIS_MNEMONIC_JMP)
             if (const auto it=code.switches.find(ip);it!=code.switches.end())
@@ -2934,6 +3040,30 @@ std::optional<SharedPrefix> shared_prefix(const Image &image,const FunctionCode 
     return SharedPrefix{std::move(common),std::move(guard),capture ? std::move(test) : std::string{}};
 }
 
+enum class FpComparisonInput : std::uint8_t { Unproved, Register, RipMemory };
+
+FpComparisonInput fp_comparison_input(const FunctionOp &op,unsigned bits=64) {
+    using Input=FpComparisonInput;
+    const auto &ins=op.ins;
+    if (scalar_compare_width(ins.mnemonic)!=bits || ins.encoding!=ZYDIS_INSTRUCTION_ENCODING_LEGACY ||
+        (ins.attributes&(special_prefix|ZYDIS_ATTRIB_HAS_SEGMENT)) || !visible_data(ins) ||
+        ins.operand_count_visible!=2 || op.names || op.non_branch_entry || !xmm_operand(op.ops[0]))
+        return Input::Unproved;
+    const auto &src=op.ops[1];
+    if (xmm_operand(src)) return Input::Register;
+    if (ins.address_width!=64 || ins.raw.disp.size!=32 ||
+        src.type!=ZYDIS_OPERAND_TYPE_MEMORY || src.size!=bits || src.actions!=ZYDIS_OPERAND_ACTION_READ ||
+        src.mem.type!=ZYDIS_MEMOP_TYPE_MEM || src.mem.base!=ZYDIS_REGISTER_RIP ||
+        src.mem.index!=ZYDIS_REGISTER_NONE || src.mem.segment!=ZYDIS_REGISTER_DS)
+        return Input::Unproved;
+    return Input::RipMemory;
+}
+
+bool comparison_file_context(const FunctionCode &code) {
+    return !code.windowed && !code.fragment && !code.overlap && code.partial.empty() &&
+           code.guard_entries_known();
+}
+
 void compact_labels(const Image &image,const FunctionCode &code,FunctionBody &body,CallFlags &proof) {
     if (image.project && image.project->has_comments()) return;
     if (!code.has_targets && !body.inline_assembly &&
@@ -3041,7 +3171,12 @@ void compact_labels(const Image &image,const FunctionCode &code,FunctionBody &bo
                 row.op=nullptr;
                 row.text=set ? dst+"="+(capture ? test : "("+test+")") :
                     dst+"=("+test+" ? "+reg(op.ops[1].reg.value)+" : "+(seeded ? other : dst)+")";
-                index[i+distance]=body.rows.size()+body.alternatives.size();
+                const auto row_id=body.rows.size()+body.alternatives.size();
+                if (set && distance==1 && !capture && image.is_elf() && !image.project &&
+                    comparison_file_context(code) &&
+                    fp_comparison_input(*label.op)==FpComparisonInput::RipMemory)
+                    body.file_compare_sets.push_back(row_id);
+                index[i+distance]=row_id;
                 body.alternatives.push_back(std::move(row));
                 if (seeded) ++i;
                 stores=true;
@@ -3302,6 +3437,9 @@ FunctionBody plan_body(const Image &image,FunctionCode &code,std::uint32_t entry
     bool new_block = true, meaningful = false, in_guard = false, in_loop = false;
     std::size_t instruction_index=0;
     unsigned loaded_budget=128;
+    const bool track_scalars=image.is_elf() && !image.project && !code.windowed && !code.fragment &&
+                             !code.overlap && code.partial.empty();
+    ScalarReads scalars;
     ZydisMnemonic stack_run = ZYDIS_MNEMONIC_INVALID;
     auto append = [&](std::uint32_t ip, BodyRowKind kind, const FunctionOp *op, std::string text = {}) {
         body.rows.push_back({.rva = ip, .kind = kind, .indented = static_cast<std::uint8_t>(in_guard+in_loop),
@@ -3339,6 +3477,7 @@ FunctionBody plan_body(const Image &image,FunctionCode &code,std::uint32_t entry
         const bool gap = next == code.ops.end() || next->first != after;
         const bool label = op.incoming != 0;
         const bool head = new_block || label;
+        if (track_scalars) scalars.step(it->second,head);
         new_block = gap || terminal(op) || op.ins.meta.category == ZYDIS_CATEGORY_COND_BR;
         if (head) {
             if (instruction_index%default_native_limit) body.assembly_anchor_cost+=anchor_cost(ip);
@@ -3613,6 +3752,84 @@ std::string render_condition(const Image &image, const FunctionCode &code, const
     if (row.region==RegionForm::ContinueIf) return result+"continue";
     return result + (guard || loop || row.region==RegionForm::Taken || row.region==RegionForm::ElseIf ?
                      "{" : transfer(op, compact));
+}
+
+// The arithmetic itself consumes this scalar. Unlike a prior MOV load,
+// this does not need a later-use witness, but it still needs the same
+// file-backed scalar proof at the sole original memory operand.
+bool scalar_arithmetic_file_source(const FunctionOp &op) {
+    const auto &ins=op.ins;
+    if (!scalar_update(ins.mnemonic) || ins.encoding!=ZYDIS_INSTRUCTION_ENCODING_LEGACY ||
+        (ins.attributes&(special_prefix|ZYDIS_ATTRIB_HAS_SEGMENT)) || !visible_data(ins) ||
+        ins.operand_count_visible!=2 || ins.address_width!=64 || ins.raw.disp.size!=32 || op.folded)
+        return false;
+    const auto &dst=op.ops[0],&src=op.ops[1];
+    return xmm_operand(dst) && dst.actions==ZYDIS_OPERAND_ACTION_READWRITE &&
+           src.type==ZYDIS_OPERAND_TYPE_MEMORY && src.actions==ZYDIS_OPERAND_ACTION_READ &&
+           src.mem.type==ZYDIS_MEMOP_TYPE_MEM && src.mem.base==ZYDIS_REGISTER_RIP &&
+           src.mem.index==ZYDIS_REGISTER_NONE && src.mem.segment==ZYDIS_REGISTER_DS &&
+           (src.size==32 || src.size==64) && src.element_size==src.size;
+}
+
+std::optional<NativeSymbols::FileScalar> paid_file_input(
+    const Image &image,const FunctionCode &code,std::uint32_t ip,const FunctionOp &op) {
+    if (op.names || !(op.scalar_input || scalar_arithmetic_file_source(op)) || image.project ||
+        !image.is_elf() || code.transfers.contains(ip) || !image.symbols->scalar_candidate(image)) return {};
+    const auto &src=op.ops[1];
+    const auto at=xref::static_address(image,ip,op.ins,src);
+    return at ? image.symbols->file_scalar(image,*at,src.size) : std::nullopt;
+}
+
+// Only annotate a row with one unambiguous original m64 read.
+// A grouped branch must still own every comparison in execution order.
+std::optional<NativeSymbols::FileScalar> comparison_file_scalar(
+    const Image &image,const FunctionCode &code,const FunctionBody &body,
+    const BodyRow &row,std::size_t row_id) {
+    using Input=FpComparisonInput;
+    if (row.compact_count!=1 || row.count!=1 || row.compact_label || !comparison_file_context(code))
+        return {};
+    auto at=code.ops.find(row.rva), end=code.ops.end(), read=end;
+    if (at==end) return {};
+    if (row.kind==BodyRowKind::Text) {
+        // The folded SETcc row already uses the decoded writer's PC.
+        // Another text row at that PC is not evidence for this read.
+        if (!std::binary_search(body.file_compare_sets.begin(),body.file_compare_sets.end(),row_id) ||
+            fp_comparison_input(at->second)!=Input::RipMemory || code.transfers.contains(at->first))
+            return {};
+        read=at;
+    } else {
+        if (row.kind!=BodyRowKind::Condition || !row.op || row.has_action()) return {};
+        const auto &owner=*row.op;
+        if (owner.compare_back || owner.inline_guard || !owner.comparisons || owner.comparisons>4 ||
+            owner.pair!=FunctionOp::Single) return {};
+        for (unsigned i=0;i<owner.comparisons;++i) {
+            if (code.transfers.contains(at->first)) return {};
+            // Single original f32 compare + Jcc only. Keep the folded
+            // SETcc and existing multi-comparison evidence f64-only.
+            const auto bits=owner.comparisons==1 &&
+                scalar_compare_width(at->second.ins.mnemonic)==32 ? 32u : 64u;
+            const auto input=fp_comparison_input(at->second,bits);
+            if (input==Input::Unproved || (input==Input::RipMemory && read!=end)) return {};
+            if (input==Input::RipMemory) read=at;
+            const auto cmp=at++;
+            if (at==end || at->second.incoming || at->second.non_branch_entry ||
+                std::uint64_t(cmp->first)+cmp->second.ins.length!=at->first ||
+                at->second.ins.meta.category!=ZYDIS_CATEGORY_COND_BR ||
+                !float_outcomes(at->second.ins.mnemonic)) return {};
+            if (i+1==owner.comparisons) {
+                if (&at->second!=row.op) return {};
+            } else {
+                const auto j=at++;
+                if (at==end || at->second.incoming ||
+                    std::uint64_t(j->first)+j->second.ins.length!=at->first) return {};
+            }
+        }
+    }
+    if (read==end || !image.symbols->scalar_candidate(image)) return {};
+    const auto &[ip,op]=*read;
+    if (auto target=xref::static_address(image,ip,op.ins,op.ops[1]))
+        return image.symbols->file_scalar(image,*target,op.ops[1].size);
+    return {};
 }
 
 std::string render_select(const Image &image,const FunctionCode &code,const BodyRow &row,bool compact) {
@@ -5348,6 +5565,37 @@ NativeAnswer body_page(const Image &image, const FunctionCode &code, FunctionBod
             if (format.terse && mode==NativeMode::Explain && (row.kind==BodyRowKind::Text || row.conditional()))
                 append_block(line.text,part,!image.project);
             else line.text+=part;
+            // Keep the shared render cache and the page/assembly cost unchanged.
+            if (mode==NativeMode::Explain && !format.terse &&
+                row.kind==BodyRowKind::Statement && row.op &&
+                row.count==1 && row.compact_count==1 && !row.compact_exit() && !row.compact_label &&
+                !image.project && image.is_elf() && !row.op->names &&
+                (row.op->scalar_input || scalar_arithmetic_file_source(*row.op)) &&
+                image.symbols->scalar_candidate(image) && !code.transfers.contains(row.rva)) {
+                const auto it=code.ops.find(row.rva);
+                if (it==code.ops.end() || &it->second!=row.op) return;
+                const auto &src=row.op->ops[1];
+                if (auto at=xref::static_address(image,row.rva,row.op->ins,src))
+                    if (auto value=image.symbols->file_scalar(image,*at,src.size))
+                        line.text.append(" /* file ").append(value->literal).append(" */");
+            } else if (mode==NativeMode::Explain && !format.terse &&
+                       (row.kind==BodyRowKind::Statement || row.kind==BodyRowKind::Vector) &&
+                       row.op && row.op->bitwise_input && row.count==1 && row.compact_count==1 &&
+                       !row.compact_exit() && !row.compact_label && !image.project && image.is_elf() &&
+                       !row.op->names && image.symbols->scalar_candidate(image) &&
+                       !code.transfers.contains(row.rva)) {
+                const auto it=code.ops.find(row.rva);
+                if (it==code.ops.end() || &it->second!=row.op) return;
+                const auto &src=row.op->ops[1];
+                if (auto at=xref::static_address(image,row.rva,row.op->ins,src))
+                    if (auto value=image.symbols->file_bits(image,*at,src.size))
+                        line.text.append(" /* file bits 0x").append(hex_rva(value->value)).append(" */");
+            } else if (mode==NativeMode::Explain && !format.terse && !image.project && image.is_elf() &&
+                       (row.kind==BodyRowKind::Condition ||
+                        (row.kind==BodyRowKind::Text && grouped && !body.file_compare_sets.empty()))) {
+                if (auto value=comparison_file_scalar(image,code,body,row,grouped ? body.compact_rows[i] : i))
+                    line.text.append(" /* file ").append(value->literal).append(" */");
+            }
         };
         auto &action=brief_calls && row.has_action() ? body.compact_at(row.inline_action-1) : row;
         if (mode == NativeMode::Decompile && row.kind == BodyRowKind::Assembly)
@@ -6416,7 +6664,11 @@ NativeAnswer explain_function(const Image &image, std::uint32_t start, std::opti
         }
     }
     const auto count=static_cast<unsigned>(outline.size());
-    auto answer = assembly ? assembly_page(fmt, image, code, std::move(scope), limit-count, skip, true, recent, true)
+    const bool paid_file_values=mode==NativeMode::Explain && !format.terse && !image.project &&
+        image.is_elf() && code.bound && !code.inferred && !code.windowed && !code.fragment &&
+        !code.overlap && !code.resume_rva && code.partial.empty();
+    auto answer = assembly ? assembly_page(fmt, image, code, std::move(scope), limit-count, skip, true, recent,
+                                           true, paid_file_values)
         : body_page(image,code,*body,std::move(scope),mode,limit-count,skip,{count!=0,format.terse},
                     overview && limit==default_native_limit && (!count || code.switches.empty()));
     if (count) {
