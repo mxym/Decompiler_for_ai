@@ -114,8 +114,36 @@ def check(exe, root):
         page, raw, again = run(exe, path, [f"explain 1010 1 {at}", "asm @1 5", "explain 1010 40"])
         assert page["lines"][0]["rva"] == 0x1014 and text(page) == line and text(again) == brief
         assert [v["text"].split()[0] for v in raw["lines"]][:4] == ["mov", "mov", "call", "test"]
+    # A copy cannot hide the physical result from a later read of any
+    # RAX alias or from a RET that still returns it. A partial AL write
+    # leaves AH live; a complete EAX overwrite is a true dead control.
+    for after, condition in (
+        ("84 c0", "al"), ("66 85 c0", "ax"), ("85 c0", "eax"),
+        ("48 85 c0", "rax"), ("84 e4", "ah"), ("b0 05 84 e4", "ah"),
+    ):
+        full, brief = pe("", end="89 c3 "+after+" 74 05 b8 01000000", note="")
+        assert "call +0x1000\n" in brief and "\nebx=eax\n" in brief, (brief,full)
+        assert "if ("+condition+") eax=1" in brief and "ebx=call(" not in brief,brief
+    _, direct_exit=pe("",end="89 c3",note="")
+    assert "call +0x1000\nebx=eax\nret" in direct_exit,direct_exit
+    _, one_arm=pe("",end="89 c3 85 d2 74 02 89 c1 31 c0",note="")
+    assert "call +0x1000\nebx=eax\nif (edx) ecx=eax" in one_arm,one_arm
+    _, dead=pe("",end="89 c3 31 c0",note="")
+    assert "ebx=call(+0x1000).eax" in dead,dead
+
+    full, brief = pe("", end="89 c3 84 c0 74 05 b8 01000000", note="")
+    first=brief.splitlines().index("call +0x1000")
+    call_page, copy_page, machine, again = run(exe,path,[
+        f"explain 1010 1 {first}", "next", "function-asm 1010 40", "decompile 1010 40"])
+    assert call_page["lines"][0]["rva"]==0x1014 and text(call_page)=="call +0x1000",call_page
+    assert copy_page["lines"][0]["rva"]==0x1019 and text(copy_page)=="ebx=eax",copy_page
+    assert [row["text"].split()[0] for row in machine["lines"]][1:4]==["call","mov","test"],machine
+    assert text(again)==full,again
+
     # Cold lookup of the second call, then alternating full and brief views.
-    full, brief = pe("", end="48 89 c3 e8 dfffffff 89 c1 31 d2", note="")
+    # The second callee defines EAX before reading it and the caller's
+    # final XOR kills the second result after the copy.
+    full, brief = pe("", end="48 89 c3 e8 dfffffff 89 c1 31 c0", note="")
     assert brief.splitlines()[:2] == ["rbx=call(+0x1000).rax", "ecx=call(+0x1000).eax"], brief
     page, raw, wide, again = run(exe, path, [
         "explain 1010 1 1", "asm @1 2", "decompile 1010 40", "explain 1010 40"])
@@ -456,9 +484,10 @@ def check_call_bytes(exe, root):
     brief, full, raw = typed(setup, "c3")
     assert "r8="+address in text(brief) and "r8 = "+address in text(full), (brief, full)
     assert "currency" not in text(raw)+text(typed(setup, "c3", "1040 ; note\n")[1])
-    # A post-call EAX projection remains a single expression.
+    # The result still reaches RET. Keep its scratch copy separate from
+    # the preview-associated call rather than hiding the live accumulator.
     brief, full, _ = typed("48 8d 15", "89 c3 c3")
-    assert "ebx=call(" in text(brief) and ").eax" in text(brief) and address in text(full), (brief, full)
+    assert "ebx=eax" in text(brief) and "ebx=call(" not in text(brief) and address in text(full), (brief, full)
 
 
 def check_member_addresses(exe, root):
@@ -659,7 +688,7 @@ def check_prepared_inputs(exe, root):
                 "48 89 d9 75 02 89 fa 89 07"):                   # second entry
         assert "call(sub_1020);" in text(call(bad)[1]), bad
     brief, full = call(setup, "89 c3")
-    assert "ebx=sub_1020(rcx,edx).eax" in text(brief), brief
+    assert "ebx=eax" in text(brief) and "ebx=sub_1020(" not in text(brief), brief
     assert "call(sub_1020);\nebx = eax;" in text(full), full
     assert "keep amount\ncall(sub_1020);" in text(call(setup, note="11b5 ; keep amount\n")[1])
 
@@ -812,8 +841,8 @@ def check_observed_inputs(exe, root):
     # An integer result test uses the exact post-call register width.
     # Page the compact row in a cold lookup and reopen the physical data.
     prog = "89 fa 6b d2 03 83 c2 05 b9 09000000"
-    named, _ = inspect(prog, body="8d 04 11 c3", result="89 c6")
-    short, full = inspect(prog, body="8d 04 11 c3", name="", result="89 c6")
+    named, _ = inspect(prog, body="8d 04 11 c3", result="89 c6 31 c0")
+    short, full = inspect(prog, body="8d 04 11 c3", name="", result="89 c6 31 c0")
     assert "esi=fee(9,u32((edi * 3) + 5)).eax /* +0x1010 */" in named, named
     line = "esi=sub_1010(9,u32((edi * 3) + 5)).eax"
     assert line in short and "esi = eax;" in full, (short, full)
@@ -1418,7 +1447,7 @@ def check_ordered_inputs(exe, root):
         "result": pair,
     }
     calls = {"target": "ff d1", "indirect": "ff 10", "register": "ff d3"}
-    tails = {"result": "89 c3 ", "spill": "48 8b 5c 24 20 48 8b 74 24 28 "}
+    tails = {"result": "89 c3 31 c0 ", "spill": "48 8b 5c 24 20 48 8b 74 24 28 "}
     bodies = [bytes.fromhex("8d 04 11 c3")]
     for name, setup in cases.items():
         end = tails.get(name, "")

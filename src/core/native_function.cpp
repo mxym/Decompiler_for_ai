@@ -4126,6 +4126,10 @@ std::string projected_call(const Image &image,const FunctionCode &code,const Bod
             value="rax="+value;
         }
     } else {
+        // A projected copy records only its own destination. If an alias
+        // of the physical return register can still be read, preserve
+        // the original call and move rather than suggesting it stayed old.
+        if (copy && !dead_from(image,code,use.rva+read.ins.length,source.reg.value)) return {};
         value+="."+reg(source.reg.value)+evidence;
         // Keep a DLL separator inside the operand when the predicate
         // prefixes a logical negation. The address stays beside the call.
