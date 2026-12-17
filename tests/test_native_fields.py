@@ -1226,6 +1226,61 @@ def check_entry_index_addresses(exe, root):
             assert not unowned["lines"], unowned
 
 
+def check_overlapping_extensions(exe, root):
+    """Storage overlap is not uncertainty about a specific load opcode."""
+    path = root/"overlapping_extensions.elf"
+    cases = [
+        ("same_slot_versions", "48 8b 07 0f bf 4f 04 66 89 57 04 0f b7 57 04 c3", [
+            (0x0, "arg1+0x0 read64 overlap"),
+            (0x3, "arg1+0x4 read/write16 write@+1037 overlap; sign-extended to 32 @+1033; zero-extended to 32 @+103b"),
+        ]),
+        ("same_width_only", "0f bf 07 0f b7 0f c3", [
+            (0x0, "arg1+0x0 read16 sign-extended to 32; zero-extended to 32 @+1033"),
+        ]),
+        ("m32_fp_mask", "48 8b 07 48 63 4f 02 f3 0f 59 47 04 f6 47 01 01 c3", [
+            (0x0, "arg1+0x0 read64 overlap"),
+            (0x3, "arg1+0x2 read32 overlap"),
+            (0x7, "arg1+0x4 read32 overlap"),
+            (0xc, "arg1+0x1 read8 overlap"),
+        ]),
+        ("mixed_roots", "48 8b 07 85 d2 75 03 48 89 f7 0f bf 4f 04 c3", [
+            (0x0, "arg1+0x0 read64"),
+            (0xa, "one of {arg1, arg2}+0x4 read16"),
+        ]),
+        ("register_extend", "48 8b 07 66 8b 4f 04 0f bf c9 c3", [
+            (0x0, "arg1+0x0 read64 overlap"),
+            (0x3, "arg1+0x4 read16 overlap"),
+        ]),
+        ("single_read", "48 8b 07 0f bf 4f 04 c3", [
+            (0x0, "arg1+0x0 read64 overlap"),
+            (0x3, "arg1+0x4 read16 overlap; sign-extended to 32 @+1033"),
+        ]),
+    ]
+    for name, encoding, expected in cases:
+        data = framed()
+        code = bytes.fromhex(encoding)
+        data[0x230:0x230+len(code)] = code
+        struct.pack_into("<I", data, 0x334, len(code))
+        path.write_bytes(data)
+        cold, raw, body, warm = index_views(exe, path, "fields 1030 24", "function-asm 1030 32",
+                                            "explain 1030", "fields 1030 24")
+        assert cold == warm, (name, cold, warm)
+        assert [(r["rva"], r["text"]) for r in cold["lines"]] == [
+            (0x1030+offset, text) for offset, text in expected], (name, cold)
+        assert "extended to " not in str(body), (name, body)
+        if name != "same_slot_versions":
+            continue
+        # An intervening write can change all 16 bits. Attribute both
+        # interpretations to their own original instruction, not a field type.
+        ops = {row["rva"]: row["text"] for row in raw["lines"]}
+        assert ops[0x1033] == "movsx ecx, word ptr [rdi+0x04]", raw
+        assert ops[0x1037] == "mov [rdi+0x04], dx", raw
+        assert ops[0x103b] == "movzx edx, word ptr [rdi+0x04]", raw
+        first, rest, anchor = index_views(exe, path, "fields 1030 1", "next", "asm @1 1")
+        assert first["lines"]+rest["lines"] == cold["lines"] and not rest["limited"]
+        assert anchor["lines"][0]["rva"] == 0x1033 and anchor["lines"][0]["text"] == ops[0x1033]
+
+
 def check_computed_addresses(exe, root):
     """LEA captures the index. Only a later memory operand witnesses a field."""
     path = root/"addressed_records.dll"
@@ -1396,6 +1451,7 @@ def check(exe, root):
     check_indexed_objects(exe, root)
     check_computed_addresses(exe, root)
     check_entry_index_addresses(exe, root)
+    check_overlapping_extensions(exe, root)
     check_index_arithmetic(exe, root)
     check_bound_helpers(exe, root)
     check_home_inputs(exe, root)

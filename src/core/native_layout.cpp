@@ -140,20 +140,21 @@ struct ReadUses {
         } else other=std::min(other,ip);
     }
 
-    void append(std::string &text,U32 first) const {
-        bool annotated=false;
+    void append(std::string &text,U32 first,bool extension_sites_only=false) const {
+        bool annotated=extension_sites_only;
         auto use=[&](U32 site,View label,unsigned bits) {
             if (site==Missing) return;
             text+=annotated ? "; " : " ";
             text+=label;
             if (bits) text+=std::to_string(bits);
-            if (site!=first) text+=" @+"+hex_rva(site);
+            if (extension_sites_only || site!=first) text+=" @+"+hex_rva(site);
             annotated=true;
         };
         for (unsigned i=0;i<sign.size();++i) {
             use(sign[i],"sign-extended to ",16u<<i);
             use(zero[i],"zero-extended to ",16u<<i);
         }
+        if (extension_sites_only) return;
         if (floating!=Missing)
             use(floating,"f"+std::to_string(float_source(operation))+" input to "+ZydisMnemonicGetString(operation),0);
         if (masks) for (const auto &[value,ip,m,sites]:*masks) {
@@ -320,7 +321,7 @@ struct Edge { State state{}; unsigned arrivals=0,expected=0,changed=0; };
 std::string displacement(std::int64_t value) {
     return (value<0 ? "-0x" : "+0x")+hex_rva(value<0 ? std::uint64_t(0)-value : value);
 }
-std::string note(const Field &f,const Path &p) {
+std::string note(const Field &f,const Path &p,bool local_extensions=false) {
     std::string text=f.label.empty() ? p.address() : p.select(f.label)+" ";
     text+=displacement(f.delta);
     text+=f.read && f.write ? " read/write" : f.read ? " read" : " write";
@@ -333,7 +334,11 @@ std::string note(const Field &f,const Path &p) {
     if (f.storage) text+=" union";
     if (!f.choices.empty()) text.append("? ").append(f.choices);
     if (f.overlap) text+=" overlap";
-    if (!f.pointer && !f.overlap && !f.storage && f.label.empty()) f.uses.append(text,f.first_read);
+    // Overlap prevents a storage interpretation, not a proven extension
+    // of a particular byte or word load. Explicitly retain its source site.
+    if (!f.pointer && !f.storage && f.label.empty() &&
+        (!f.overlap || (local_extensions && (f.bits==8 || f.bits==16))))
+        f.uses.append(text,f.first_read,f.overlap);
     if (f.compress_mask!=ZYDIS_REGISTER_NONE && f.write==1 && !f.read && !f.overlap && f.first_write==f.ip) {
         // Selected source lanes pack into a contiguous destination prefix.
         // The K register is a site witness, not a known value or lane count.
@@ -3553,6 +3558,7 @@ void Project::bind_fields(const Image &image,U32 entry,FunctionCode &code,const 
     if (extra && extra->homes && !replay) extra->retry_homes=input_slots.may_use_home();
     // Reinsert stand-alone address observations in instruction order.
     bool indexed_rows=!replay && !output.empty();
+    const bool overlap_sites=extra && untyped_body && !listing && !replay && image.is_elf() && sysv;
     for (unsigned id=0;id<fields.size();++id) {
         auto &field=fields[id];
         const bool retry_site=cas && field.read==1 && !field.write && !field.overlap && !field.pointer &&
@@ -3566,7 +3572,8 @@ void Project::bind_fields(const Image &image,U32 entry,FunctionCode &code,const 
         }
         if (loop || (extra && extra->retry_homes)) extra->collect(field,paths[field.path]);
         if (replay) continue;
-        auto text=note(field,paths[field.path]);
+        const auto &path=paths[field.path];
+        auto text=note(field,path,overlap_sites && field.path<=inputs.size() && path.root);
         if (const auto it=bounds.find(field.path);it!=bounds.end()) append_offsets(text,it->second);
         if (retry_site) text+=" (lock cmpxchg: stores source if equal, old otherwise)";
         if (field.bits>=128) masked.append(text,id,field);
