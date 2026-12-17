@@ -64,7 +64,15 @@ bool IncomingHomes::contains(const ZydisDecodedOperand &memory) const {
 
 // Require a complete integer leaf or a helper with private home slots.
 // Record reads before definitions rather than counting caller assignments.
-std::optional<RegisterLeaf> register_leaf(const Image &image,U32 target) {
+std::optional<RegisterLeaf> register_leaf(const Image &image,U32 target,
+                                          std::optional<std::uint64_t> *full_literal) {
+    if (full_literal) {
+        full_literal->reset();
+        const auto piece=image.runtime_piece(target);
+        if (!image.is_elf() || !image.sysv_abi() || !piece || piece->begin!=target ||
+            piece->entry!=target || piece->end<=target || piece->end-target>32)
+            return {};
+    }
     if (image.go_code(target) || (!image.sysv_abi() && image.vectorcall_entry(target))) return {};
     auto bytes=image.at(target,true);
     if (bytes.empty()) return {};
@@ -94,7 +102,7 @@ std::optional<RegisterLeaf> register_leaf(const Image &image,U32 target) {
     IncomingHomes homes;
     bool home_prefix=!image.sysv_abi(),spilled=false;
     U32 ip=target;
-    while (!bytes.empty() && leaf.ops.size()<32) {
+    while (!bytes.empty() && leaf.ops.size()<(full_literal ? 6u : 32u)) {
         auto &op=leaf.ops[ip];
         ZydisDecodedOperand operands[ZYDIS_MAX_OPERAND_COUNT];
         if (!ZYAN_SUCCESS(ZydisDecoderDecodeFull(&intel_decoder().decoder,bytes.data(),bytes.size(),&op.ins,operands)))
@@ -107,7 +115,8 @@ std::optional<RegisterLeaf> register_leaf(const Image &image,U32 target) {
                 !image.contiguous_code(target,ip-target+ins.length)) return {};
             if (spilled) return effects;
             std::vector<NativeLine> fields;
-            if (leaf_return(leaf,target,image.sysv_abi(),fields)) return effects;
+            if (full_literal && effects.inputs) return {};
+            if (leaf_return(leaf,target,image.sysv_abi(),fields,nullptr,0,nullptr,full_literal)) return effects;
             return {};
         }
         if (ins.meta.category==ZYDIS_CATEGORY_CALL || ins.meta.category==ZYDIS_CATEGORY_COND_BR ||

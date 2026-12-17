@@ -1,4 +1,5 @@
 #include "native_callsite.hpp"
+#include "native_call.hpp"
 #include "native_call_inputs.hpp"
 #include "native_decode.hpp"
 #include "native_stride.hpp"
@@ -2102,9 +2103,88 @@ const FunctionOp *call_input_copy(const FunctionCode &code,const FunctionOp &pro
     return &copy;
 }
 
+// Demand a return literal only for a selected call setup already rendered
+// next to a physical direct producer. No target cache or new CFG walk.
+std::optional<std::string> render_selected_call_literal(const Image &image,const FunctionCode &code,
+        const BodyRow &prior,const BodyRow &row,RenderStatement statement,RenderUpdate update,
+        unsigned &budget) {
+    if (!budget || !image.is_elf() || !image.sysv_abi() || image.project || code.automatic_types ||
+        !code.bound || code.inferred || code.fragment || code.windowed || code.overlap ||
+        !code.partial.empty() || code.resume_rva || row.kind!=BodyRowKind::CallSetup ||
+        row.count==0 || row.count>6 || row.compact_count!=1 ||
+        (row.entry_inputs>>update_shift) || row.compact_label || row.compact_exit() || row.has_action() ||
+        row.region!=RegionForm::None ||
+        !prior.op || prior.count!=1 || prior.compact_count!=1 || prior.has_action() || prior.repeated_call ||
+        (prior.kind!=BodyRowKind::Statement && prior.kind!=BodyRowKind::ShortAssembly &&
+         prior.kind!=BodyRowKind::ForwardCall) ||
+        prior.region!=RegionForm::None || prior.indented!=row.indented || !row.op ||
+        !code.jumps.empty() || !code.switches.empty()) return {};
+    const auto direct=[](const FunctionOp &op) {
+        return op.direct && !op.linked() && !op.no_return &&
+            op.ins.mnemonic==ZYDIS_MNEMONIC_CALL && op.ins.encoding==ZYDIS_INSTRUCTION_ENCODING_LEGACY &&
+            op.ins.meta.branch_type==ZYDIS_BRANCH_TYPE_NEAR && op.ins.operand_width==64 &&
+            op.ins.opcode==0xe8 && op.ins.length==5 && op.ins.raw.imm[0].is_relative;
+    };
+    if (!direct(*prior.op) || !direct(*row.op) ||
+        (*prior.op->direct>=code.ops.begin()->first && *prior.op->direct<*code.bound))
+        return {};
+    auto at=code.ops.find(prior.rva);
+    const auto first=code.ops.find(row.rva);
+    if (at==code.ops.end() || &at->second!=prior.op || first==code.ops.end() ||
+        std::uint64_t(at->first)+at->second.ins.length!=first->first)
+        return {};
+    std::uint64_t next=first->first;
+    auto cursor=first;
+    U32 setter=0;
+    Reg destination=ZYDIS_REGISTER_NONE;
+    unsigned width=0;
+    for (unsigned i=0;i<row.count;++i,++cursor) {
+        if (cursor==code.ops.end() || cursor->first!=next) return {};
+        const auto &op=cursor->second;
+        if (op.incoming || op.non_branch_entry || op.remote_label || op.no_return ||
+            op.ins.encoding!=ZYDIS_INSTRUCTION_ENCODING_LEGACY || op.ins.address_width!=64 ||
+            (op.ins.attributes&(ZYDIS_ATTRIB_HAS_LOCK|ZYDIS_ATTRIB_HAS_SEGMENT)) ||
+            (op.ins.mnemonic!=ZYDIS_MNEMONIC_MOV && op.ins.mnemonic!=ZYDIS_MNEMONIC_LEA) ||
+            op.ins.operand_count_visible!=2 || op.ops[0].type!=ZYDIS_OPERAND_TYPE_REGISTER)
+            return {};
+        const auto &to=op.ops[0],&from=op.ops[1];
+        const auto dst=full(to.reg.value);
+        if (dst<ZYDIS_REGISTER_RAX || dst>ZYDIS_REGISTER_R15 || dst==ZYDIS_REGISTER_RSP ||
+            dst==ZYDIS_REGISTER_RAX || dst==destination || (to.size!=32 && to.size!=64))
+            return {};
+        if (op.ins.mnemonic==ZYDIS_MNEMONIC_MOV && from.type==ZYDIS_OPERAND_TYPE_REGISTER &&
+            full(from.reg.value)==ZYDIS_REGISTER_RAX) {
+            const auto bank=slots(image);
+            if (setter || from.size!=to.size || (to.size!=32 && to.size!=64) ||
+                std::find(bank.begin(),bank.end(),dst)==bank.end()) return {};
+            setter=cursor->first;
+            destination=dst;
+            width=to.size;
+        }
+        next=std::uint64_t(cursor->first)+op.ins.length;
+    }
+    if (!setter || cursor==code.ops.end() || cursor->first!=next || &cursor->second!=row.op ||
+        row.op->incoming || row.op->non_branch_entry || row.op->remote_label) return {};
+    const auto site=code.known_calls.find(cursor->first);
+    if (site!=code.known_calls.end()) {
+        const auto args=slots(image);
+        const auto idx=static_cast<unsigned>(std::find(args.begin(),args.end(),destination)-args.begin());
+        if (idx>=args.size() || (site->second.omit&bit(destination)) ||
+            !call_literal(site->second,idx).empty()) return {};
+    }
+    --budget;
+    const auto entry=code.ops.begin()->first;
+    const auto owner=image.runtime_piece(entry);
+    if (!owner || owner->entry!=entry || owner->begin!=entry || owner->end!=*code.bound) return {};
+    std::optional<std::uint64_t> value;
+    if (!register_leaf(image,*prior.op->direct,&value) || !value) return {};
+    const CallSetupLiteral physical{setter,width==32 ? *value&UINT32_MAX : *value};
+    return render_call_site(image,code,row,true,statement,update,false,{},true,&physical);
+}
+
 std::string render_call_site(const Image &image,const FunctionCode &code,const BodyRow &row,
                              bool compact,RenderStatement statement,RenderUpdate update,bool expression,
-                             std::span<const std::string> inputs,bool show_inferred_inputs) {
+                             std::span<const std::string> inputs,bool show_inferred_inputs,const CallSetupLiteral *setup_literal) {
     const auto leading=row.kind==BodyRowKind::CallSetup ? (row.entry_inputs>>update_shift)&3u : 0u;
     const auto prefix=row.kind==BodyRowKind::CallSetup ? row.entry_inputs>>prefix_shift : 0u;
     if (prefix && expression) return {};
@@ -2137,7 +2217,11 @@ std::string render_call_site(const Image &image,const FunctionCode &code,const B
         const bool omit=!stack && known!=code.known_calls.end() && (known->second.omit&bit(dst.reg.value));
         const bool brief=compact && !omit && (!stack || prefix);
         std::string input;
-        if (!i && chain) {
+        if (setup_literal && at==setup_literal->ip) {
+            input=ZydisRegisterGetString(dst.reg.value);
+            input+=brief ? "=" : " = ";
+            input+="0x"+hex_rva(setup_literal->value);
+        } else if (!i && chain) {
             input=ZydisRegisterGetString(op.ops[0].reg.value);
             input+="=";
             input+=statement(image,row.rva,std::prev(begin)->second,true,false);

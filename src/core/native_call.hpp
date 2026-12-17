@@ -24,7 +24,8 @@ struct RegisterLeaf {
     std::uint32_t written=0;
     std::array<unsigned,6> widths{};
 };
-std::optional<RegisterLeaf> register_leaf(const Image &image,std::uint32_t target);
+std::optional<RegisterLeaf> register_leaf(const Image &image,std::uint32_t target,
+                                          std::optional<std::uint64_t> *full_literal=nullptr);
 std::optional<std::string> evaluate_call_tail(const FunctionCode &code,const CallFrame &frame,
                                               bool sysv,std::vector<NativeLine> &fields);
 std::optional<std::string> call_result(const Image &image,const FunctionCode &code,

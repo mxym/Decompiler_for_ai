@@ -5837,6 +5837,7 @@ NativeAnswer body_page(const Image &image, const FunctionCode &code, FunctionBod
     const auto *notes=comments(image);
     auto &line = answer.lines.emplace_back(NativeLine{row_at(first).rva, {}});
     PageCalls calls;
+    unsigned shown_return_budget=2;
     const bool brief_calls=mode==NativeMode::Explain && !image.project && code.transfers.empty();
     bool saved_input=code.saved_bases;
     if (saved_input) answer.scope+=image.sysv_abi() ? "; assumes SysV callee-save" : "; assumes Win64 callee-save";
@@ -5851,7 +5852,10 @@ NativeAnswer body_page(const Image &image, const FunctionCode &code, FunctionBod
             line.text += '\n';
         if (row.indented)
             line.text.append(mode==NativeMode::Explain ? row.indented-unsigned(body.dedent) : 2u*row.indented,' ');
-        const auto &text = render_row(image, code, body, row, mode == NativeMode::Explain);
+        const auto &original = render_row(image, code, body, row, mode == NativeMode::Explain);
+        const auto shown=brief_calls && shown_return_budget && i>first && row.kind==BodyRowKind::CallSetup ? render_selected_call_literal(image,code,row_at(i-1),row,
+                                      statement,update_expression,shown_return_budget) : std::nullopt;
+        const auto &text=shown ? *shown : original;
         const auto append=[&](std::string_view part) {
             if (format.terse && mode==NativeMode::Explain && (row.kind==BodyRowKind::Text || row.conditional()))
                 append_block(line.text,part,!image.project);

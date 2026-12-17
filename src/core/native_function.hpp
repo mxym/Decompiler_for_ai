@@ -278,7 +278,8 @@ std::optional<std::string> comparison_condition(ZydisMnemonic operation, ZydisMn
 bool independent_result(const FunctionCode &code,bool include_jumps=false,bool include_conditions=false);
 std::optional<std::string> leaf_return(FunctionCode &code, std::uint32_t entry, bool sysv,
                                        std::vector<NativeLine> &fields,const Image *image=nullptr,
-                                       unsigned declared_width=0,bool *full_predicate=nullptr);
+                                       unsigned declared_width=0,bool *full_predicate=nullptr,
+                                       std::optional<std::uint64_t> *full_literal=nullptr);
 std::vector<NativeLine> field_stores(const FunctionCode &code,std::uint32_t entry,bool sysv,
                                      std::vector<NativeLine> *compact);
 struct FloatResult { unsigned bits=0; bool file_constants=false; };

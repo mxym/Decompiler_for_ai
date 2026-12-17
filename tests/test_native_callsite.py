@@ -2276,6 +2276,59 @@ def check_masked_entry_bits(exe, root):
                 assert page["lines"] == [{"rva": at, "text": line}] and previous == raw, (page, previous)
 
 
+def check_selected_return_literals(exe, tmp):
+    from test_native_elf_split import framed, jump
+
+    entry, producer, consumer, opaque = 0x1000, 0x1050, 0x1060, 0x1076
+    leafs={
+        "normal":bytes.fromhex("b8 1c 00 1c 00 c3"),
+        "wide":bytes.fromhex("48 b8 bc 9a 78 56 00 00 34 12 c3"),
+        "partial-return":bytes.fromhex("66 b8 1c 00 c3"),
+    }
+    for case in ("normal", "wide", "partial-return", "partial-source", "partial-dest", "unknown", "merge",
+                 "short-fde-ret", "short-fde-mov"):
+        code=bytearray.fromhex("55 48 89 fd 0f 28 d1")
+        if case=="merge":
+            code+=bytes.fromhex("85 c9 74 05")
+        call=entry+len(code)
+        code+=jump(b"\xe8",call,producer)
+        if case=="partial-source":
+            code+=bytes.fromhex("b0 09")
+        if case=="unknown":
+            code+=jump(b"\xe8",entry+len(code),opaque)
+        code+=bytes.fromhex("be 03 00 00 00 49 89 c0")
+        if case=="partial-dest":
+            code+=bytes.fromhex("41 b0 11")
+        code+=bytes.fromhex("48 8d 8d c0 00 00 00 48 8d 95 b8 00 00 00 48 89 ef")
+        consume=entry+len(code)
+        code+=jump(b"\xe8",consume,consumer)
+        code+=bytes.fromhex("b9 11 00 00 00 85 c0 74 02 01 c8 5d c3")
+        data=framed([(entry,bytes(code),""),(producer,leafs.get(case,leafs["normal"]),""),
+                     (consumer,bytes.fromhex("4d 85 c0 75 03 89 f8 c3 8b 07 c3"),""),
+                     (opaque,bytes.fromhex("48 89 f8 c3"),"")])
+        if case in ("short-fde-ret", "short-fde-mov"):
+            # Keep the code bytes, but exclude RET or cut the MOV in this FDE.
+            fde=0x300+struct.unpack_from("<i",data,0x318)[0]
+            assert struct.unpack_from("<i",data,fde+12)[0]==6
+            struct.pack_into("<i",data,fde+12,5 if case=="short-fde-ret" else 4)
+        path=tmp/("selected-return-"+case+".elf")
+        path.write_bytes(data)
+        for mode in ("--session","--session-compact"):
+            requests=["explain 1000",f"asm {call:x} 1",f"asm {consume:x} 1","explain 1000 1"]
+            p=subprocess.run([exe,path,mode,"--gpu=off"],
+                input=("\n".join(requests)+"\n").encode(),capture_output=True,check=True,timeout=20)
+            assert not p.stderr,(case,p.stderr)
+            home,before,after,small=[json.loads(l) for l in p.stdout.splitlines()]
+            assert before["lines"][0]["rva"]==call and after["lines"][0]["rva"]==consume,(before,after)
+            page="\n".join(r["text"] for r in home["lines"])
+            valid="r8=0x1234000056789abc" if case=="wide" else "r8=0x1c001c"
+            if case in ("normal","wide"):
+                assert "call +0x1050" in page and f"call +0x1060" in page and valid in page,(case,home)
+            else:
+                assert valid not in page,(case,home)
+            assert all(valid not in r["text"] for r in small["lines"]),small
+
+
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as tmp:
         check(Path(sys.argv[1]).resolve(), Path(tmp))
@@ -2309,4 +2362,5 @@ if __name__ == "__main__":
         check_names(Path(sys.argv[1]).resolve(), Path(tmp))
         check_msvc_returns(Path(sys.argv[1]).resolve(), Path(tmp))
         check_switch_returns(Path(sys.argv[1]).resolve(), Path(tmp))
+        check_selected_return_literals(Path(sys.argv[1]).resolve(), Path(tmp))
     print("[PASS] native call setup and typed arguments")
