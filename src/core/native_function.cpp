@@ -1798,6 +1798,45 @@ NativeAnswer assembly_page(const ZydisFormatter &fmt, const Image &image, const 
     return answer;
 }
 
+// A MOVZX m8 into a dword provided zeroes outside its low byte.
+// The immediate logical right shift changes only that byte; since the
+// other bits are still zero, a following dword mask sees the same value.
+bool consumes_zeroed_byte_shift(const BodyRow &load,const BodyRow &shift,std::uint32_t ip,
+                               const FunctionOp &mask) {
+    if (load.kind!=BodyRowKind::Statement || shift.kind!=BodyRowKind::Assembly ||
+        load.count!=1 || shift.count!=1 || !load.op || !shift.op ||
+        load.indented!=shift.indented || load.region!=RegionForm::None || shift.region!=RegionForm::None ||
+        load.has_action() || shift.has_action() || load.compact_label || shift.compact_label ||
+        load.compact_exit() || shift.compact_exit()) return false;
+    const auto &a=*load.op,&b=*shift.op,&c=mask;
+    const auto plain=[](const FunctionOp &op) {
+        const auto &ins=op.ins;
+        return ins.encoding==ZYDIS_INSTRUCTION_ENCODING_LEGACY && ins.address_width==64 &&
+            !(ins.attributes&special_prefix) && ins.operand_count_visible==2 &&
+            (!ins.raw.prefix_count || (ins.raw.prefix_count==1 && (ins.raw.prefixes[0].value&0xf0)==0x40)) &&
+            !op.names && !op.incoming && !op.non_branch_entry && !op.loop_head && !op.guard_end;
+    };
+    if (!plain(a) || !plain(b) || !plain(c) ||
+        std::uint64_t(load.rva)+a.ins.length!=shift.rva || std::uint64_t(shift.rva)+b.ins.length!=ip ||
+        a.ins.mnemonic!=ZYDIS_MNEMONIC_MOVZX || b.ins.mnemonic!=ZYDIS_MNEMONIC_SHR ||
+        c.ins.mnemonic!=ZYDIS_MNEMONIC_AND ||
+        !b.ins.cpu_flags || !c.ins.cpu_flags ||
+        (b.live_flags_after&written_flags(*b.ins.cpu_flags)) || (c.live_flags_after&written_flags(*c.ins.cpu_flags)))
+        return false;
+    const auto &dst=a.ops[0],&src=a.ops[1],&byte=b.ops[0],&count=b.ops[1],&mask_dst=c.ops[0],&bits=c.ops[1];
+    if (dst.type!=ZYDIS_OPERAND_TYPE_REGISTER || dst.size!=32 || dst.actions!=ZYDIS_OPERAND_ACTION_WRITE ||
+        src.type!=ZYDIS_OPERAND_TYPE_MEMORY || src.size!=8 || src.actions!=ZYDIS_OPERAND_ACTION_READ ||
+        src.mem.type!=ZYDIS_MEMOP_TYPE_MEM || src.mem.segment==ZYDIS_REGISTER_FS || src.mem.segment==ZYDIS_REGISTER_GS ||
+        byte.type!=ZYDIS_OPERAND_TYPE_REGISTER || byte.size!=8 || byte.actions!=ZYDIS_OPERAND_ACTION_READWRITE ||
+        (byte.reg.value>=ZYDIS_REGISTER_AH && byte.reg.value<=ZYDIS_REGISTER_BH) ||
+        count.type!=ZYDIS_OPERAND_TYPE_IMMEDIATE || count.imm.value.u==0 || count.imm.value.u>=8 ||
+        mask_dst.type!=ZYDIS_OPERAND_TYPE_REGISTER || mask_dst.reg.value!=dst.reg.value || mask_dst.size!=32 ||
+        mask_dst.actions!=ZYDIS_OPERAND_ACTION_READWRITE || bits.type!=ZYDIS_OPERAND_TYPE_IMMEDIATE)
+        return false;
+    return full_register(dst.reg.value)!=ZYDIS_REGISTER_RSP &&
+        full_register(dst.reg.value)==full_register(byte.reg.value);
+}
+
 // Up to two adjacent integer updates, optionally preceded by a move.
 // Only the first instruction may load memory. Later inputs must retain
 // their original value, and every step must have passed can_lift.
@@ -3417,6 +3456,17 @@ FunctionBody plan_body(const Image &image,FunctionCode &code,std::uint32_t entry
                 stack_run = gap ? ZYDIS_MNEMONIC_INVALID : m;
                 if (!gap)
                     continue;
+            } else if (explain && !head && !image.project && !code.automatic_types &&
+                       code.bound && !code.inferred && !code.fragment && !code.windowed && !code.overlap &&
+                       code.partial.empty() && code.jumps.empty() && code.switches.empty() &&
+                       body.rows.size()>=2 && m==ZYDIS_MNEMONIC_AND &&
+                       body.rows.back().indented==static_cast<unsigned>(in_guard+in_loop) &&
+                       consumes_zeroed_byte_shift(body.rows[body.rows.size()-2],body.rows.back(),ip,op)) {
+                body.rows.pop_back();
+                auto &row=body.rows.back();
+                row.kind=BodyRowKind::Update;
+                row.count=3;
+                row.op=&op;
             } else if (!head && !body.rows.empty() && consumes_update(image,body.rows.back(),it)) {
                 auto &row = body.rows.back();
                 row.kind = BodyRowKind::Update;

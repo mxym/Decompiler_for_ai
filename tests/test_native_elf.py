@@ -681,6 +681,32 @@ def check_counter_branches(exe, root):
                     assert len(cold["lines"]) == 1 and not cold.get("scope"), cold
 
 
+def check_zeroed_byte_shift_update(exe, root):
+    from test_native_large_fields import elf
+
+    path = root / "byte-shift-update.elf"
+    for encoded, positive in (
+            ("0f b6 07 c0 e8 02 83 e0 01 39 f0 75 03 88 47 01 c3", True),
+            ("0f b6 07 c0 ec 02 83 e0 01 39 f0 75 03 88 47 01 c3", False),
+            ("8a 07 c0 e8 02 83 e0 01 39 f0 75 03 88 47 01 c3", False),
+            ("0f b6 07 d2 e8 83 e0 01 39 f0 75 03 88 47 01 c3", False),
+            ("0f b6 07 c0 e8 02 83 e0 01 75 03 88 47 01 c3", False),
+            ("85 f6 75 03 0f b6 07 c0 e8 02 83 e0 01 39 f0 75 03 88 47 01 c3", False)):
+        path.write_bytes(elf(bytes.fromhex(encoded)))
+        for mode in ("--session", "--session-compact"):
+            result = subprocess.check_output([exe, path, mode, "--gpu=off"],
+                input=b"explain 3000\nfunction-asm 3000\nexplain 3000\n", timeout=20)
+            ordinary, raw, repeat = map(json.loads, result.splitlines())
+            assert ordinary["lines"]==repeat["lines"] and not ordinary["limited"], (ordinary,repeat)
+            body = "\n".join(x["text"] for x in ordinary["lines"]).replace(" ", "")
+            assert ("eax=(u8([rdi])>>2)&1" in body)==positive, (encoded,ordinary)
+            assert any("shr " in x["text"] for x in raw["lines"]), raw
+            if positive:
+                assert body.count("[rdi]")==1 and "eax==esi" in body and "[rdi+1]=al" in body, ordinary
+                assert ordinary["lines"][0]["rva"]==0x3000, ordinary
+
+
+
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as tmp:
         check_counter_branches(Path(sys.argv[1]).resolve(), Path(tmp))
@@ -690,4 +716,5 @@ if __name__ == "__main__":
         check_explicit_predicate_widening(Path(sys.argv[1]).resolve(), Path(tmp))
         check_bswap_register_leaf(Path(sys.argv[1]).resolve(), Path(tmp))
         check_full_predicate_head(Path(sys.argv[1]).resolve(), Path(tmp))
+        check_zeroed_byte_shift_update(Path(sys.argv[1]).resolve(), Path(tmp))
     print("[PASS] native ELF mapping, symbols, calls, xrefs, SysV and sparse offsets")
