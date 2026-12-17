@@ -5404,6 +5404,24 @@ NativeAnswer body_page(const Image &image, const FunctionCode &code, FunctionBod
     auto &line = answer.lines.emplace_back(NativeLine{row_at(first).rva, {}});
     PageCalls calls;
     const bool brief_calls=mode==NativeMode::Explain && !image.project && code.transfers.empty();
+    // Only after view and page selection: consume the already-paid
+    // coordinate of the exact original move, not its rendered address.
+    const auto entry_stack_move=[&](std::uint32_t ip,const FunctionOp &op) -> std::string {
+        if (op.ins.mnemonic!=ZYDIS_MNEMONIC_MOV || op.names ||
+            op.ins.operand_count_visible!=2)
+            return {};
+        const auto &dst=op.ops[0],&src=op.ops[1];
+        if (dst.type!=ZYDIS_OPERAND_TYPE_REGISTER ||
+            src.type!=ZYDIS_OPERAND_TYPE_MEMORY ||
+            src.actions!=ZYDIS_OPERAND_ACTION_READ || src.size!=dst.size ||
+            (src.size!=32 && src.size!=64))
+            return {};
+        for (const auto &read:body.entry_stack_reads)
+            if (read.rva==ip)
+                return reg(dst.reg.value)+"=mem"+std::to_string(src.size)+
+                       "[entry_rsp+"+std::to_string(read.offset)+"]";
+        return {};
+    };
     bool saved_input=code.saved_bases;
     if (saved_input) answer.scope+=image.sysv_abi() ? "; assumes SysV callee-save" : "; assumes Win64 callee-save";
     for (auto i = first; i < end; ++i) {
@@ -5417,7 +5435,43 @@ NativeAnswer body_page(const Image &image, const FunctionCode &code, FunctionBod
             line.text += '\n';
         if (row.indented)
             line.text.append(mode==NativeMode::Explain ? row.indented-unsigned(body.dedent) : 2u*row.indented,' ');
-        const auto &text = render_row(image, code, body, row, mode == NativeMode::Explain);
+        const auto &original = render_row(image, code, body, row, mode == NativeMode::Explain);
+        std::string projected_move;
+        if (brief_calls && !format.terse && !row.has_action() &&
+            row.region==RegionForm::None && !row.compact_label && !row.compact_exit() &&
+            (row.kind==BodyRowKind::CallSetup ||
+             (row.kind==BodyRowKind::Statement && row.compact_count==2)) &&
+            !body.entry_stack_reads.empty()) {
+            const auto it=code.ops.find(row.rva);
+            if (it!=code.ops.end()) {
+                const auto &first=it->second;
+                const auto next=std::next(it);
+                if (next!=code.ops.end() && next->first==row.rva+first.ins.length) {
+                    if (row.kind==BodyRowKind::CallSetup && row.count==1 && row.compact_count==1 &&
+                        row.op==&next->second && row.op->direct && !row.entry_inputs) {
+                        const auto input=entry_stack_move(it->first,first);
+                        if (!input.empty())
+                            projected_move=render_call_site(image,code,row,true,statement,update_expression,
+                                                            false,{},true,input);
+                    } else if (row.kind==BodyRowKind::Statement && row.compact_count==2 && row.op==&first) {
+                        const auto &last=next->second;
+                        if (last.ins.mnemonic==ZYDIS_MNEMONIC_MOV && !last.names &&
+                            last.ins.operand_count_visible==2 && last.ops[0].type==ZYDIS_OPERAND_TYPE_MEMORY &&
+                            last.ops[0].actions==ZYDIS_OPERAND_ACTION_WRITE &&
+                            first.ins.operand_count_visible==2 &&
+                            first.ops[0].type==ZYDIS_OPERAND_TYPE_REGISTER &&
+                            last.ops[1].type==ZYDIS_OPERAND_TYPE_REGISTER &&
+                            last.ops[1].reg.value==first.ops[0].reg.value &&
+                            last.ops[0].size==first.ops[0].size) {
+                            const auto input=entry_stack_move(it->first,first);
+                            if (!input.empty())
+                                projected_move=value(image,next->first,last,last.ops[0],last.ops[1].size)+"="+input;
+                        }
+                    }
+                }
+            }
+        }
+        const auto &text=projected_move.empty() ? original : projected_move;
         const auto append=[&](std::string_view part) {
             if (format.terse && mode==NativeMode::Explain && (row.kind==BodyRowKind::Text || row.conditional()))
                 append_block(line.text,part,!image.project);

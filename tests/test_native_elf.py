@@ -584,10 +584,61 @@ def check_entry_stack_reads(dfa, root):
     text="\n".join(row["text"] for row in joined["lines"])
     assert "entry_rsp" not in text and ("rsp+24" in text or "rsp+0x18" in text),joined
 
+def check_grouped_entry_stack_reads(dfa, root):
+    path = root / "grouped-entry-stack.so"
+    cases = (
+        # Grouped call: the actual setup move is at +1034.
+        ("48 83 ec 08 8b 7c 24 10 e8 e3ffffff 48 83 c4 08 c3",
+         "call +0x1020 [edi=[rsp+16]]", "call +0x1020 [edi=mem32[entry_rsp+8]]"),
+        # Grouped load/store: only the actual RHS changes. Keep the
+        # original working-slot store and its physical register version.
+        ("48 83 ec 18 8b 44 24 20 89 44 24 04 48 83 c4 18 c3",
+         "[rsp+4]=eax=[rsp+32]", "[rsp+4]=eax=mem32[entry_rsp+8]"),
+        # Same original instruction RVA and displacement in a separate
+        # ELF, but a different register and memory width.
+        ("48 83 ec 18 48 8b 44 24 20 48 89 44 24 08 48 83 c4 18 c3",
+         "[rsp+8]=rax=[rsp+32]", "[rsp+8]=rax=mem64[entry_rsp+8]"),
+        ("48 83 ec 18 89 44 24 20 48 83 c4 18 c3",
+         "[rsp+32]=eax", None),
+        # An earlier call ends the already-paid prefix, even with the same
+        # later setup shape and statically known local target.
+        ("48 83 ec 08 e8 e7ffffff 8b 7c 24 10 e8 deffffff 48 83 c4 08 c3",
+         "call +0x1020 [edi=[rsp+16]]", None),
+    )
+    for encoding, old, improved in cases:
+        fn = bytes.fromhex(encoding)
+        # Pin an exact anonymous FDE for the caller. A guessed extent
+        # can leave its plain rows renderable but must not yield a proof.
+        data = framed()
+        data[0x220:0x224] = bytes.fromhex("31 c0 c3 90")
+        data[0x230:0x230+len(fn)] = fn
+        struct.pack_into("<i", data, 0x334, len(fn))
+        path.write_bytes(data)
+
+        def query(*args, commands=None):
+            return json.loads(subprocess.check_output(
+                [dfa, path, *args], input=commands, timeout=15, text=True))
+
+        answer = query("--explain=1030", "--json", "--gpu=off")
+        terse = query("--session-compact", commands="explain 1030\n")
+        text = answer["lines"][0]["text"]
+        compact = terse["lines"][0]["text"]
+        assert not answer["limited"] and answer["lines"][0]["rva"] == 0x1030, answer
+        assert old in compact and "entry_rsp" not in compact, terse
+        if improved is None:
+            assert old in text and "entry_rsp" not in text, answer
+        else:
+            assert text.count(improved) == 1 and old not in text, answer
+            assert text.replace(improved, old) == compact, (answer, terse)
+        for mode in ("--function-asm=1030", "--decompile=1030"):
+            assert all("entry_rsp" not in row["text"] for row in
+                       query(mode, "--json", "--gpu=off")["lines"])
+
 
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as tmp:
         check(Path(sys.argv[1]).resolve(), Path(tmp))
         check_origin(Path(sys.argv[1]).resolve(), Path(tmp))
         check_entry_stack_reads(Path(sys.argv[1]).resolve(), Path(tmp))
+        check_grouped_entry_stack_reads(Path(sys.argv[1]).resolve(), Path(tmp))
     print("[PASS] native ELF mapping, symbols, calls, xrefs, SysV and sparse offsets")
