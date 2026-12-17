@@ -55,7 +55,11 @@ struct OriginScan {
     explicit OriginScan(const OriginScan *outer) : context(outer ? outer->context : Context{}) {}
     // The exact byte slice of a load whose full frame was outside the
     // linear history. A query for AH can need just byte 1 of a MOV.
-    struct StackRead {unsigned row,bits,byte;};
+    struct StackRead {
+        unsigned row,bits,byte;
+        bool only_callee_literal=false;
+        std::uint32_t literal_call=UINT32_MAX;
+    };
     std::optional<StackRead> stack_read;
     struct StackInput {
         std::int64_t offset;
@@ -136,13 +140,19 @@ struct StackOrigin {
         ZydisRegister reg;
         bool immediate;
     };
+    struct CalleeLiteral {
+        std::uint64_t value;
+        std::uint32_t call,writer;
+    };
+    std::optional<CalleeLiteral> literal;
     std::vector<Store> stores;
     std::string incoming;
     bool assumes_call_frame=false;
 };
 // Block 0 contains the read. The other blocks form its predecessor closure.
 std::optional<StackOrigin> stack_origin(const Image &image,std::uint32_t entry,std::span<const StackBlock> blocks,
-                                        unsigned load,const OriginScan::StackRead &read,unsigned &remaining,OriginCache &cache);
+                                        unsigned load,const OriginScan::StackRead &read,unsigned &remaining,OriginCache &cache,
+                                        bool callee_literal=false);
 
 struct LoopEffect {
     bool proved = false;

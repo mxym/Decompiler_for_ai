@@ -5,6 +5,7 @@ import tempfile
 from pathlib import Path
 
 from test_native_elf import image as elf_image
+from test_native_elf_split import framed
 from test_native_origin_joins import session, text
 from test_native_query import program
 
@@ -822,6 +823,49 @@ def check_preserved_dword(exe, path):
                 assert small["lines"]+rest["lines"]==answer["lines"], (small,rest,answer)
 
 
+def check_joined_literal_gap(exe, path):
+    # Both incoming edges establish the same caller-owned slot. The
+    # callee writes exactly one m64 value; it is not a return value.
+    caller, leaf = 0x1020, 0x1060
+    setup = bytes.fromhex("48 83 ec 28 85 f6 74 07 48 8d 7c 24 08 eb 05 48 8d 7c 24 08")
+    call = caller+len(setup)
+    invoke = b"\xe8"+struct.pack("<i", leaf-(call+5))
+    load = bytes.fromhex("48 8b 44 24 08")
+    tail = bytes.fromhex("48 85 c0 48 83 c4 28 c3")
+    for name, gap, known in (
+        ("adjacent", "", True),
+        ("nop", "90", True),
+        ("other_register", "b9 07 00 00 00", True),
+        ("disjoint_store", "48 c7 44 24 18 77 00 00 00", True),
+        ("overlapping_byte", "c6 44 24 0b 77", False),
+        ("unknown_alias", "c6 02 77", False),
+        ("frame_changed", "48 83 ec 10 48 83 c4 10", False),
+        ("conditional_overlap", "45 85 c0 74 05 c6 44 24 0b 77", False),
+    ):
+        before_load = setup+invoke+bytes.fromhex(gap)
+        code = before_load+load+tail
+        path.write_bytes(framed([
+            (caller, code, "44 0e30"),
+            (leaf, bytes.fromhex("48 c7 07 3a 00 00 00 c3"), ""),
+        ]))
+        query = f"origin {caller+len(before_load)+len(load):x},rax"
+        for compact in (False, True):
+            cold, = session(exe, path, query, compact=compact)
+            _, warm, again = session(exe, path, f"explain {caller:x}", query, query, compact=compact)
+            if again.get("scope_ref") == "prev":
+                assert "scope" in warm and "scope" not in again, (name, warm, again)
+                again = {key: value for key, value in again.items() if key != "scope_ref"}
+                again["scope"] = warm["scope"]
+            assert cold == warm == again, (name, cold, warm, again)
+            assert cold["lines"][0]["rva"] == caller+len(before_load), (name, cold)
+            value = f"loaded value=0x3a from callee store +0x{leaf:x} (call +0x{call:x})"
+            if known:
+                assert len(cold["lines"]) == 1 and value in text(cold)[0], (name, cold)
+            else:
+                assert all("loaded value=" not in row for row in text(cold)), (name, cold)
+                assert "stack value unresolved" in cold["scope"], (name, cold)
+
+
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as tmp:
         exe = Path(sys.argv[1]).resolve()
@@ -846,4 +890,5 @@ if __name__ == "__main__":
         check_bmi2_direct_entries(exe, Path(tmp)/"bmi2-direct-entries.elf")
         check_dividend_versions(exe, Path(tmp)/"dividend-versions.elf")
         check_dividend_direct_entries(exe, Path(tmp)/"dividend-direct-entries.elf")
+        check_joined_literal_gap(exe, Path(tmp)/"joined-literal-gap.elf")
     print("[PASS] cross-block stack origins, loop stores and helper frame effects")

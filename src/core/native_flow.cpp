@@ -1606,7 +1606,8 @@ NativeAnswer join_origin(const Graph &g,const Image &image,unsigned header,std::
 // Number just the predecessors of the load. Keep the whole first block
 // only if a previous iteration can contribute writes from after the load.
 std::optional<StackOrigin> stack_predecessors(const Graph &g,const Image &image,std::uint32_t entry,
-                                             std::uint32_t ip,const OriginScan::StackRead &read,unsigned &remaining) {
+                                             std::uint32_t ip,const OriginScan::StackRead &read,unsigned &remaining,
+                                             bool callee_literal=false) {
     std::array<unsigned,64> ids;
     std::array<StackBlock,64> blocks;
     ids[0]=g.block_at(ip);
@@ -1632,7 +1633,7 @@ std::optional<StackOrigin> stack_predecessors(const Graph &g,const Image &image,
     const auto load=static_cast<unsigned>(std::lower_bound(code.begin(),code.end(),ip,
         [](const Op &op,std::uint32_t at) {return op.ip<at;})-code.begin());
     if (!cycle) code=code.first(load+1);
-    return stack_origin(image,entry,std::span(blocks).first(size),load,read,remaining,g.origin);
+    return stack_origin(image,entry,std::span(blocks).first(size),load,read,remaining,g.origin,callee_literal);
 }
 
 // Resolve the register at the store. The prefix may itself end in a
@@ -1722,15 +1723,15 @@ bool store_input(const Graph &g,const Image &image,std::uint32_t entry,StackOrig
 }
 
 void joined_stack(const Graph &g,const Image &image,std::uint32_t entry,std::span<DeferredLoad> loads,
-                  NativeAnswer &out,unsigned limit) {
+                  NativeAnswer &out,unsigned limit,bool callee_literal) {
     unsigned remaining=768,room=8;
     bool unresolved=false;
     for (auto &load:loads) {
         const auto &read=load.read;
         if (read.row>=out.lines.size() || !remaining) break;
         const auto ip=load.links.empty() ? out.lines[read.row].rva : load.links.back().rva;
-        auto source=stack_predecessors(g,image,entry,ip,read,remaining);
-        if (!source) continue;
+        auto source=stack_predecessors(g,image,entry,ip,read,remaining,callee_literal && load.links.empty());
+        if (!source || (read.only_callee_literal && !source->literal)) continue;
         std::vector<NativeLine> extra;
         auto add=[&](NativeLine &row) {
             // A loop can feed a value back into the same slot. Reuse the
@@ -1746,6 +1747,9 @@ void joined_stack(const Graph &g,const Image &image,std::uint32_t entry,std::spa
                 extra.push_back(std::move(row));
         };
         auto note=std::move(source->incoming);
+        if (const auto &literal=source->literal)
+            note+=" ; loaded value=0x"+hex_rva(literal->value)+" from callee store +0x"+hex_rva(literal->writer)+
+                " (call +0x"+hex_rva(literal->call)+")";
         for (const auto &store:source->stores) {
             note+=note.empty() ? (source->stores.size()==1 ? " ; stack from " : " ; possible stores ") : ", ";
             note+="+0x"+hex_rva(store.line.rva);
@@ -2892,7 +2896,7 @@ NativeAnswer FlowSession::local(FlowRange range, std::uint32_t target, NativeMod
         }
     }
     if (!loads.empty() && function_entry && g.code.partial.empty() && !g.code.overlapping && !state->image.go_code(range.start))
-        joined_stack(g,state->image,range.start,loads,result,limit);
+        joined_stack(g,state->image,range.start,loads,result,limit,source.allow_unambiguous_local_sources);
     for (const auto &run:repeats) {
         for (auto &row:result.lines) if (row.rva==run.last)
             row.text+=" ("+std::to_string(run.count)+" consecutive, first +0x"+hex_rva(run.first)+")";

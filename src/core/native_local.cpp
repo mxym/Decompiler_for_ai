@@ -750,6 +750,8 @@ struct StackHistory {
         bool reached_start=false;
         LiteralWrite literal{};
         int untyped_cover=-1;
+        // The first unresolved write for this byte range, not a writer.
+        int unknown_write=-1;
     };
     // Win64 home space has an address but no implicit argument value. A
     // callee can pass the coordinate outwards to look for an actual store.
@@ -826,7 +828,9 @@ struct StackHistory {
                     if (item.index==pos && item.proof.bytes*8u==bits && item.proof.offset==start)
                         return {-1,0,false,item.proof};
                 }
-                return {};
+                Definition unknown;
+                unknown.unknown_write=static_cast<int>(pos);
+                return unknown;
             }
             if (!w.overlaps(start,end)) continue;
             if (start>=w.address && end<=w.address+w.bytes) {
@@ -2725,7 +2729,8 @@ bool win64_private_inputs_safe(const Image &image,std::uint32_t ip,const ZydisDe
 // block inputs have converged. The work list and the reverse walk use the
 // same compact numbering of the (at most 64) predecessor blocks.
 std::optional<StackOrigin> stack_origin(const Image &image,std::uint32_t entry,std::span<const StackBlock> blocks,
-                                        unsigned load,const OriginScan::StackRead &read,unsigned &remaining,OriginCache &cache) {
+                                        unsigned load,const OriginScan::StackRead &read,unsigned &remaining,OriginCache &cache,
+                                        bool callee_literal) {
     const Decoder decoder(&cache);
     struct Node {
         StackHistory::State input;
@@ -2746,6 +2751,26 @@ std::optional<StackOrigin> stack_origin(const Image &image,std::uint32_t entry,s
     if (!pending || count>remaining) return {};
     auto seen=pending;
     std::vector<StackHistory::Write> writes(count);
+    const auto first=blocks[0].code;
+    unsigned selected_call=UINT32_MAX;
+    if (callee_literal && read.bits==64 && !read.byte && image.is_elf() && image.sysv_abi() && load<first.size()) {
+        // Pick one candidate from already-decoded local metadata. The
+        // ordinary backward write test still decides whether the gap
+        // preserves this exact memory version.
+        for (unsigned n=load;n && load-n<8;) {
+            --n;
+            const auto &op=first[n];
+            if (std::uint64_t(op.ip)+op.length!=first[n+1].ip || op.interrupt) break;
+            if (op.flow==Flow::Call) {
+                if (op.length==5 && (read.literal_call==UINT32_MAX || op.ip==read.literal_call))
+                    selected_call=n;
+                break;
+            }
+            if (op.flow!=Flow::Next) break;
+        }
+    }
+    std::int64_t literal_sp=Frame::unknown;
+    LiteralWrite literal;
     auto slot=Frame::unknown;
     StackOrigin result;
     while (pending) {
@@ -2757,8 +2782,18 @@ std::optional<StackOrigin> stack_origin(const Image &image,std::uint32_t entry,s
         remaining-=static_cast<unsigned>(code.size());
         for (unsigned n=0;n<code.size();++n) {
             if (!i && n==load) result.assumes_call_frame=state.frame.assumes_call_frame;
+            // The ordinary transfer and its write barrier stay unchanged.
+            // Carry at most the one requested receipt through the same
+            // converged caller frame, never across a different call.
+            const bool selected=!i && n==selected_call;
+            if (selected) {
+                literal={};
+                literal_sp=state.frame.sp;
+            }
             writes[nodes[i].start+n]=StackHistory::advance(decoder,image,code[n].ip,state,true,false,
-                                                            !i && n==load ? &slot : nullptr);
+                                                            !i && n==load ? &slot : nullptr,false,
+                                                            selected ? &literal : nullptr);
+            if (!i && n>=selected_call && n<=load && state.frame.sp!=literal_sp) literal={};
             if (state.frame.sp==Frame::unknown || !state.frame.entry_coordinates) return {};
         }
         for (auto children=nodes[i].children;children;children&=children-1) {
@@ -2799,7 +2834,13 @@ std::optional<StackOrigin> stack_origin(const Image &image,std::uint32_t entry,s
         while (n) {
             --n;
             const auto &w=writes[nodes[id].start+n];
-            if (w.bytes<0) return false;
+            if (w.bytes<0) {
+                if (!id && n==selected_call && literal.bytes==8 && literal.offset==start) {
+                    result.literal=StackOrigin::CalleeLiteral{literal.value,block.code[n].ip,literal.writer};
+                    return true;
+                }
+                return false;
+            }
             if (!w.overlaps(start,end)) continue;
             if (w.source<0 || start<w.address || end>w.address+w.bytes) return false;
             const auto ip=block.code[n].ip;
@@ -2828,7 +2869,7 @@ std::optional<StackOrigin> stack_origin(const Image &image,std::uint32_t entry,s
         seen|=bit(i);
         if (!visit(i,blocks[i].code.size())) return {};
     }
-    if (result.incoming.empty()==result.stores.empty()) return {};
+    if (!result.literal && result.incoming.empty()==result.stores.empty()) return {};
     std::sort(result.stores.begin(),result.stores.end(),[](const auto &a,const auto &b) {return a.line.rva<b.line.rva;});
     return result;
 }
@@ -4253,7 +4294,28 @@ static NativeAnswer local_query_body(const Image &image, NativeMode mode, std::u
                         }
                         origin->uncertain=true;
                         origin->needs_stack_path|=def.reached_start && !reaches_entry;
-                        if (def.reached_start) defer_load();
+                        // The exact first unresolved write of this demand
+                        // may be a direct call with an existing literal receipt.
+                        // A partial overlap is not such a barrier.
+                        bool call_candidate=false;
+                        if (!reaches_entry && origin->allow_unambiguous_local_sources && origin->expand_returns &&
+                            !origin->first_write_only &&
+                            !origin->callee_entry && !origin->operand_inputs && !origin->stack_operands &&
+                            !address && !product && !next_is_base && !byte && width==64 && bits==64 &&
+                            src.size==64 && m==ZYDIS_MNEMONIC_MOV && image.is_elf() && image.sysv_abi() &&
+                            src.mem.base==ZYDIS_REGISTER_RSP && src.mem.index==ZYDIS_REGISTER_NONE &&
+                            src.mem.segment==ZYDIS_REGISTER_SS && def.unknown_write>=0 &&
+                            pos-static_cast<unsigned>(def.unknown_write)<=8) {
+                            Instruction call;
+                            call_candidate=decoder.read(image,history[def.unknown_write],call) &&
+                                call.ins.mnemonic==ZYDIS_MNEMONIC_CALL && call.ins.length==5 &&
+                                call.ins.raw.imm[0].is_relative;
+                        }
+                        if (def.reached_start || call_candidate) defer_load();
+                        if (call_candidate && !def.reached_start && origin->stack_read) {
+                            origin->stack_read->only_callee_literal=true;
+                            origin->stack_read->literal_call=history[def.unknown_write];
+                        }
                     }
                     out.scope+="; stack value unresolved";
                     return out;
