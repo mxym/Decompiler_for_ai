@@ -8,6 +8,7 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <string>
 #include <string_view>
 #include <utility>
 
@@ -70,7 +71,17 @@ struct NativeSymbols {
     std::string_view slot_name(const Image &image,std::uint32_t rva);
     std::optional<std::uint32_t> slot(const Image &image,std::string_view name);
 
+    // File bytes at an exact typed load. No substitution or runtime claim.
+    struct FileScalar { std::uint32_t rva; unsigned bits; std::string literal; };
+    bool scalar_candidate(const Image &image) const;
+    std::optional<FileScalar> file_scalar(const Image &image,std::uint32_t rva,unsigned bits);
+
 private:
+    static constexpr std::uint64_t scalar_limit=64u<<10;
+    static std::span<const std::uint8_t> scalar_bytes(const Image &image,std::uint32_t rva,std::uint64_t n);
+    static bool scalar_layout(const Image &image);
+    std::once_flag scalar_once;
+    std::atomic_bool scalar_rejected=false;
     Reader reader,slot_reader;
     void load_slots(const Image &image);
     std::atomic_bool truncated=false;

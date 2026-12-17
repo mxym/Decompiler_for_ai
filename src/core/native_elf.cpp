@@ -749,6 +749,113 @@ void read_symbols(const Image &image,NativeSymbols &table) {
 }
 } // namespace
 
+// load_elf has already sorted these PT_LOAD mappings and rejected virtual
+// overlaps. Check the entire interval in the unique candidate, including
+// its file-backed end. No linear section walk per load or table lookup.
+Bytes NativeSymbols::scalar_bytes(const Image &image,U32 rva,U64 n) {
+    const auto &pe=image.pe;
+    if (!n || n>pe.image_size || rva>pe.image_size-n) return {};
+    const auto it=std::upper_bound(pe.sections.begin(),pe.sections.end(),rva,
+                                   [](U32 at,const auto &s){return at<s.rva;});
+    if (it==pe.sections.begin()) return {};
+    const auto &s=*std::prev(it);
+    const auto delta=rva-s.rva,limit=std::min(s.raw_size,s.vsize);
+    if (s.characteristics!=0x40000000u || delta>=limit || n>limit-delta ||
+        s.raw_offset>image.bytes.size() || delta>image.bytes.size()-s.raw_offset) return {};
+    return slice(image.bytes,s.raw_offset+delta,n);
+}
+
+// A small, independent proof for read-only file values. The ordinary name
+// and import readers can skip unrecognized records, so neither is evidence
+// that a relocation cannot write here. Do not build either index for this.
+bool NativeSymbols::scalar_layout(const Image &image) {
+    const auto file=image.bytes;
+    if (file.size()<64 || field<U16>(file,16)!=3 || image.pe.image_base) return false;
+    U64 budget=scalar_limit-64; // Include the ELF and program headers.
+    const auto phoff=field<U64>(file,32);
+    auto ph=slice(file,phoff,U64(field<U16>(file,56))*56);
+    if (ph.empty() || ph.size()>budget) return false;
+    budget-=ph.size();
+    // load_elf checked the file ranges, alignments and virtual ends. Also
+    // require distinct virtual pages, disjoint file ranges and a single RW
+    // mapping, so proving write confinement covers every accepted scalar.
+    U64 rw=0,raw=0,size=0,last=0,last_raw=0,dyn=0,dyn_raw=0,dyn_size=0;
+    const auto header_end=phoff+ph.size();
+    for (;!ph.empty();ph=ph.subspan(56)) {
+        const auto type=field<U32>(ph,0),flags=field<U32>(ph,4);
+        const auto pos=field<U64>(ph,8),va=field<U64>(ph,16);
+        const auto bytes=field<U64>(ph,32),extent=field<U64>(ph,40);
+        if (type==1) { // PT_LOAD
+            if (!bytes || flags<4 || flags>6 || ((pos^va)&4095) || pos<last_raw ||
+                (va&~U64(4095))<last || (!last && (pos || va || flags!=4 || bytes<header_end))) return false;
+            last=va+extent;
+            last_raw=pos+bytes;
+            if (flags==6) {
+                if (size) return false;
+                rw=va; raw=pos; size=bytes;
+            }
+        } else if (type==2) { // PT_DYNAMIC
+            if (dyn_size || flags!=6 || (va&7) || !bytes || bytes%16 || bytes>budget || bytes!=extent)
+                return false;
+            dyn=va; dyn_raw=pos; dyn_size=bytes;
+            budget-=bytes;
+        } else if (type!=0 && type!=4 && type!=6 && type!=7 && (type<0x6474e550 || type>0x6474e553))
+            return false;
+    }
+    const auto writable=[&](U64 at,U64 n) {
+        return at>=rw && at-rw<=size && n<=size-(at-rw);
+    };
+    if (!dyn_size || !writable(dyn,dyn_size) || dyn_raw!=raw+(dyn-rw)) return false;
+    auto dt=slice(file,dyn_raw,dyn_size);
+    enum Tag { PltSize=2, Got=3, Rela=7, RelaSize=8, RelaEntry=9, PltType=20, JumpRel=23 };
+    std::array<U64,30> values{};
+    U32 seen=0;
+    U64 relatives=0;
+    for (;!dt.empty();dt=dt.subspan(16)) {
+        const auto tag=field<U64>(dt,0),value=field<U64>(dt,8);
+        if (!tag) break;
+        if (tag==1 || tag==0x6ffffef5 || tag==0x6ffffff0 || (tag>=0x6ffffffc && tag<=0x6fffffff))
+            continue; // NEEDED, GNU hash and version tables
+        if (tag==0x6ffffff9) {
+            if (!value || relatives) return false;
+            relatives=value;
+            continue;
+        }
+        // Reject REL, RELR, TEXTREL, DEBUG and all unknown encodings.
+        if (!((tag>=2 && tag<=15) || tag==PltType || tag==JumpRel || (tag>=25 && tag<=29)) ||
+            (seen&(1u<<tag))) return false;
+        seen|=1u<<tag;
+        values[tag]=value;
+    }
+    const auto got=values[Got],data=values[Rela],jump=values[JumpRel];
+    const auto n=values[RelaSize],m=values[PltSize];
+    const auto write=[&](U64 at,U64 width) {
+        return !(at&7) && writable(at,width) && (at+width<=dyn || dyn+dyn_size<=at);
+    };
+    if (dt.empty() || values[RelaEntry]!=24 || values[PltType]!=Rela || !write(got,24) ||
+        !n || !m || n%24 || m%24 || n>budget || m>budget-n || relatives>n/24) return false;
+    const auto table=[&](U64 at,U64 length) -> Bytes {
+        const auto rva=image.from_va(at);
+        if (!rva || at<header_end || (at&7)) return {};
+        return scalar_bytes(image,*rva,length);
+    };
+    auto rows=table(data,n),plt=table(jump,m);
+    if (rows.empty() || plt.empty() || (data<jump+m && jump<data+n)) return false;
+    const auto relocations=[&](Bytes entries,bool jumps) {
+        for (U64 i=0;!entries.empty();entries=entries.subspan(24),++i) {
+            const auto at=field<U64>(entries,0),info=field<U64>(entries,8);
+            const auto type=static_cast<U32>(info);
+            // Only 8-byte AMD64 writes: 64, GLOB_DAT, RELATIVE,
+            // DTPMOD64 and PLT JUMP_SLOT. No COPY, TLSDESC or IRELATIVE.
+            if (jumps ? type!=7 : (type!=1 && type!=6 && type!=8 && type!=16)) return false;
+            if (!jumps && (i<relatives || type==8) && info!=8) return false;
+            if (!write(at,8) || (at<got+24 && got<at+8)) return false;
+        }
+        return true;
+    };
+    return relocations(rows,false) && relocations(plt,true);
+}
+
 std::optional<std::pair<U32,U32>> merged_elf_range(
     const Image &image,U32 rva,std::optional<std::pair<U32,U32>> known) {
     const auto &index=*image.symbols->large_frames;
