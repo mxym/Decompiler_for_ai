@@ -433,6 +433,27 @@ struct LeafReads {
         touched|=1u<<dst;
         return true;
     }
+    // A single full physical definition, rooted in an unchanged callee
+    // entry value. No result ABI or signedness is inferred here.
+    const Step *full_entry_copy(ZydisRegister reg) const {
+        if (!valid) return nullptr;
+        const Step *writer=nullptr;
+        unsigned prior=0;
+        const auto target=index(reg);
+        for (unsigned n=0;n<count;++n) {
+            const auto &s=trace[n];
+            if (s.dst==target) {
+                const auto src=s.transfer==Transfer::Load ? index(base) : s.src;
+                if (writer || s.width!=64 || s.operand!=64 || s.mnemonic!=ZYDIS_MNEMONIC_MOV ||
+                    (s.transfer!=Transfer::Mov && s.transfer!=Transfer::Load) ||
+                    src==invalid || src==target || (prior&(1u<<src))) return nullptr;
+                writer=&s;
+            }
+            prior|=1u<<s.dst;
+        }
+        return writer;
+    }
+
     unsigned live_reads(unsigned result_width) const {
         std::array<std::uint64_t,16> demand{};
         demand[0]=low(result_width);
@@ -500,6 +521,7 @@ struct CallSite {
     bool want_linear_eax=false,zero_extend_al=false;
     ReturnPaths *route=nullptr;
     LeafReads *leaf_reads=nullptr;
+    bool want_physical_rdx=false;
     CallSite(std::span<const std::uint32_t> prefix,std::uint32_t call,bool from_entry,bool known_frame=false)
         : caller(prefix),ip(call),reaches_entry(from_entry),frame_entry(from_entry || known_frame) {}
 };
@@ -1484,6 +1506,16 @@ CallEffect call_effect(const Decoder &decoder,const Image &image,std::uint32_t i
         return true;
     };
     if (walk && !enter(body->start,depth)) return fallback;
+    bool trace_rdx=site && site->want_physical_rdx && site->leaf_reads && root==ZYDIS_REGISTER_RDX &&
+        !result_bytes && !walk && !depth && call.encoding==ZYDIS_INSTRUCTION_ENCODING_LEGACY &&
+        call.opcode==0xe8 && call.length==5 && call.raw.imm[0].is_relative && !call_to_next(call) &&
+        body->size<=64;
+    if (trace_rdx) {
+        const auto piece=image.runtime_piece(body->start);
+        trace_rdx=piece && piece->entry==body->start && piece->begin==body->start &&
+            piece->end-body->start==body->size;
+    }
+    if (site && site->want_physical_rdx && !trace_rdx) site->leaf_reads=nullptr;
     // Whole-program optimization sometimes keeps a volatile argument live
     // across a private leaf. Prove its returning path and every register write.
     std::array<std::uint32_t,48> local_path;
@@ -1518,6 +1550,10 @@ CallEffect call_effect(const Decoder &decoder,const Image &image,std::uint32_t i
             return check_save ? CallEffect::Unproved : fallback;
         if (site && site->leaf_reads && site->leaf_reads->valid)
             site->leaf_reads->valid=site->leaf_reads->add(path[n],op);
+        if (trace_rdx && !site->leaf_reads->valid) {
+            if (first_write!=48) return fallback;
+            trace_rdx=false;
+        }
         // Before a branch or nested call can fall back to the ABI, reject
         // any write observed before a full-width save, including aliases.
         if (needs_save) {
@@ -1636,6 +1672,8 @@ CallEffect call_effect(const Decoder &decoder,const Image &image,std::uint32_t i
                     site->route->zero_extend_al=site->zero_extend_al;
                 }
             }
+            if (trace_rdx && site->leaf_reads->full_entry_copy(ZYDIS_REGISTER_RDX))
+                return CallEffect::DefinedReturn;
             if (first_write==48 || (saved && restores_input(decoder,image,leaf,first_write,last_write,root))) {
                 if (literal && op.ins.operand_width==64) *literal=candidate;
                 return CallEffect::Preserved;
@@ -1687,7 +1725,8 @@ CallEffect call_effect(const Decoder &decoder,const Image &image,std::uint32_t i
                     else
                         zero_tail=ZeroTail::Unknown;
                 }
-                if (!saved && !result_bytes) return CallEffect::Unproved;
+                if (!saved && !result_bytes && (!trace_rdx || v.reg.value!=ZYDIS_REGISTER_RDX ||
+                    !site->leaf_reads->full_entry_copy(ZYDIS_REGISTER_RDX))) return CallEffect::Unproved;
                 if (result_bytes) {
                     const unsigned zeroed=v.reg.value==ZYDIS_REGISTER_EAX ? 0xf0 : 0;
                     auto bytes=accumulator_bytes(v.reg.value);
@@ -3996,6 +4035,11 @@ static NativeAnswer local_query_body(const Image &image, NativeMode mode, std::u
                 root==ZYDIS_REGISTER_RAX && (wanted==ZYDIS_REGISTER_EAX || wanted==ZYDIS_REGISTER_RAX) &&
                 !site.route)
                 site.leaf_reads=&leaf_reads;
+            site.want_physical_rdx=origin && wanted==ZYDIS_REGISTER_RDX && !origin->callee_entry &&
+                !origin->first_write_only && !origin->return_path && !next_is_base &&
+                origin->rdx_source_block!=UINT32_MAX && previous>=origin->rdx_source_block &&
+                previous<use && use-previous<=32 && nback<=4;
+            if (site.want_physical_rdx) site.leaf_reads=&leaf_reads;
             const auto effect=call_effect(decoder,image,previous,item.ins,root,accumulator_bytes(wanted),&site);
             if (rhs.base!=ZYDIS_REGISTER_NONE) {
                 const auto index=LeafReads::index(rhs.base);
@@ -4026,6 +4070,30 @@ static NativeAnswer local_query_body(const Image &image, NativeMode mode, std::u
             }
             note_call_effect(image,out,origin,site,effect);
             if (effect==CallEffect::Preserved || effect==CallEffect::Convention) continue;
+            if (site.want_physical_rdx && effect==CallEffect::DefinedReturn && site.returned && site.ret) {
+                if (const auto *writer=leaf_reads.full_entry_copy(ZYDIS_REGISTER_RDX)) {
+                    const bool memory=writer->transfer==LeafReads::Transfer::Load;
+                    const auto callee=site.path.front();
+                    const auto src=memory ? leaf_reads.base :
+                        static_cast<ZydisRegister>(ZYDIS_REGISTER_RAX+writer->src);
+                    Instruction op;
+                    if (decoder.read(image,writer->ip,op)) {
+                        if (out.lines.size()==limit) {out.limited=true;return out;}
+                        evidence(previous,decoder.format(item,image.pe.image_base+previous)+" ; callee defines rdx");
+                        append_input(out,{writer->ip,"callee: "+decoder.format(op,image.pe.image_base+writer->ip),callee},limit);
+                        if (memory) {
+                            if (origin) origin->uncertain=true;
+                            out.scope+="; callee memory value unresolved";
+                        }
+                        // Resume at the original caller value, before this
+                        // concrete CALL, not the post-call carrier version.
+                        if (out.limited) return out;
+                        wanted=src;
+                        next_is_base=memory;
+                        continue;
+                    }
+                }
+            }
             if (root==ZYDIS_REGISTER_RAX) {
                 if (effect!=CallEffect::DefinedReturn) {
                     if (origin) {

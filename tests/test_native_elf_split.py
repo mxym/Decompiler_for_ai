@@ -1158,6 +1158,60 @@ def check_paid_entry_copies(exe, tmp):
         assert "16" in brief["lines"][0]["text"] and "rcx=entry.r9" not in brief["lines"][0]["text"],p.stdout
 
 
+def check_physical_rdx_source(exe, tmp):
+    first, second, leaf = 0x1000, 0x1020, 0x1040
+    def caller(base, n, bypass=False):
+        prefix=bytes.fromhex("be")+struct.pack("<I",n)
+        if bypass:
+            prefix+=bytes.fromhex("85 c9 74 05")
+        call=base+len(prefix)
+        code=prefix+jump(b"\xe8",call,leaf)+bytes.fromhex("48 89 17 c3")
+        return code,call
+    shapes={
+        "copy":bytes.fromhex("48 89 f8 48 89 f2 c3"),
+        "load":bytes.fromhex("48 8b 47 08 48 8b 17 c3"),
+        "partial":bytes.fromhex("48 89 f8 48 89 f2 b2 09 c3"),
+        "source-changed":bytes.fromhex("48 89 f8 be 11 00 00 00 48 89 f2 c3"),
+        "bypass":bytes.fromhex("48 89 f8 48 89 f2 c3"),
+    }
+    for case, body in shapes.items():
+        code0,pc0=caller(first,11,case=="bypass")
+        code1,pc1=caller(second,41,case=="bypass")
+        path=tmp/("physical-rdx-"+case+".elf")
+        path.write_bytes(framed([(first,code0,""),(second,code1,""),(leaf,body,"")]))
+        ask=[f"origin {pc0+5:x},rdx",f"origin {pc1+5:x},rdx",f"origin {pc1+5:x},edx"]
+        got=[]
+        for mode, prep in (("--session",[]),("--session-compact",["explain 1000","explain 1020"])):
+            p=subprocess.run([exe,path,mode,"--gpu=off"],
+                input=("\n".join(prep+ask)+"\n").encode(),capture_output=True,check=True,timeout=20)
+            assert not p.stderr,(case,p.stderr)
+            current_scope=None
+            answers=[]
+            for row in map(json.loads,p.stdout.splitlines()):
+                if row.get("scope_ref")=="prev":
+                    assert current_scope is not None,row
+                    row["scope"]=current_scope
+                elif "scope" in row:
+                    current_scope=row["scope"]
+                answers.append(row)
+            a,b,low=answers[-3:]
+            for answer,pc,entry in ((a,pc0,first),(b,pc1,second)):
+                rows=answer["lines"]
+                if case=="copy":
+                    assert [r["rva"] for r in rows[:3]]==[pc,leaf+3,entry],(case,answer)
+                    assert rows[1]["text"]=="callee: mov rdx, rsi",(case,answer)
+                elif case=="load":
+                    assert [r["rva"] for r in rows[:2]]==[pc,leaf+4],(case,answer)
+                    assert len(rows)==2 and "callee defines rdx" in rows[0]["text"],(case,answer)
+                    assert rows[1]["text"]=="callee: mov rdx, [rdi] ; base: entry rdi (SysV integer arg1)",(case,answer)
+                    assert "callee memory value unresolved" in answer["scope"],(case,answer)
+                else:
+                    assert all("callee defines rdx" not in r["text"] for r in rows),(case,answer)
+            assert all("callee defines rdx" not in r["text"] for r in low["lines"]),low
+            got.append([a["lines"],b["lines"],low["lines"]])
+        assert got[0]==got[1],(case,got)
+
+
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as tmp:
         exe = Path(sys.argv[1]).resolve()
@@ -1175,3 +1229,4 @@ if __name__ == "__main__":
         check_conditional_scalar_return_sources(exe, Path(tmp))
         check_projected_contextual_result(exe, Path(tmp))
         check_paid_entry_copies(exe, Path(tmp))
+        check_physical_rdx_source(exe, Path(tmp))

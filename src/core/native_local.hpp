@@ -131,6 +131,7 @@ struct OriginScan {
     // Only the top-level explicit Origin query is admitted. A direct
     // local entry can bypass the selected branch-predecessor history.
     bool allow_unambiguous_local_sources = false;
+    std::uint32_t rdx_source_block=UINT32_MAX;
     ReturnPaths *return_path = nullptr;
     bool callee_entry=false, expand_comparison=true, partial_comparison=false;
     bool needs_stack_path = false;

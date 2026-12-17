@@ -2846,6 +2846,9 @@ NativeAnswer FlowSession::local(FlowRange range, std::uint32_t target, NativeMod
         g.code.partial.empty() && !g.code.overlapping && !g.code.resume &&
         g.code.call_entries.empty() && g.code.jumps.empty() && g.code.switches.empty();
     source.allow_unambiguous_local_sources=source.allow_owned_stack_witness && !g.local_call_entry_possible;
+    if (mode==NativeMode::Origin && reg=="rdx" && source.allow_unambiguous_local_sources &&
+        state->image.is_elf() && state->image.sysv_abi())
+        source.rdx_source_block=ops[b.first].ip;
     source.allow_compare_call_origin=mode==NativeMode::Origin && function_entry &&
         g.code.partial.empty() && !g.code.overlapping && !g.code.resume && !g.local_call_entry_possible &&
         g.code.call_entries.empty() && g.code.jumps.empty() && g.code.switches.empty() &&
