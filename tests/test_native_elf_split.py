@@ -816,11 +816,74 @@ def check_scalar_spill_reentry(exe, tmp):
             assert "entry xmm0" in reply["lines"][2]["text"], reply
 
 
+def check_closed_stack_values(exe, tmp):
+    # The shared ELF fixture maps exactly 0x1000..0x1080 as code.
+    caller, leaf, younger = 0x1000, 0x1040, 0x1060
+    simple_leaf = bytes.fromhex("f3 0f 1e fa "
+                                "0f b7 47 06 66 c1 c0 08 66 89 46 06 "
+                                "0f b7 47 08 66 c1 c0 08 66 89 46 08 c3")
+    for case in ("mov", "lea_nop_disjoint", "other_slot", "overlap", "younger_call",
+                 "frame_reused", "unowned_target", "callee_overlap", "callee_other_base", "bypass"):
+        assignment = "48 89 e6" if case in ("mov", "other_slot") else "48 8d 74 24 04"
+        slot = 8 if case == "other_slot" else 6 if case == "mov" else 10
+        code = bytes.fromhex("48 83 ec 28 "+assignment)
+        if case == "bypass":
+            code += bytes.fromhex("66 c7 44 24 0a 78 56 85 d2 74 05")
+        code += jump(b"\xe8",caller+len(code),leaf)
+        if case == "lea_nop_disjoint":
+            code += bytes.fromhex("90 66 c7 04 24 11 11")
+        if case == "overlap":
+            code += bytes.fromhex("c6 44 24 0b 11")
+        if case == "frame_reused":
+            code += bytes.fromhex("48 83 c4 28 48 83 ec 28")
+        if case == "younger_call":
+            code += bytes.fromhex("48 8d 7c 24 0a")
+            code += jump(b"\xe8",caller+len(code),younger)
+        reload = caller+len(code)
+        code += bytes.fromhex(f"0f b7 44 24 {slot:02x}")
+        use = caller+len(code)
+        code += bytes.fromhex("66 c1 e8 0c 48 83 c4 28 c3")
+        body = simple_leaf
+        if case == "callee_overlap":
+            body = body[:-1]+bytes.fromhex("66 89 46 07 c3")
+        if case == "callee_other_base":
+            body = body[:-1]+bytes.fromhex("66 89 47 08 c3")
+        rows = [(caller,code,"")]
+        if case != "unowned_target":
+            rows.append((leaf,body,""))
+        if case == "younger_call":
+            rows.append((younger,bytes.fromhex("85 d2 74 05 66 c7 07 2a 00 c3"),""))
+        data = framed(rows)
+        if case == "unowned_target":
+            data[0x200+leaf-caller:0x200+leaf-caller+len(body)] = body
+        image_path = tmp / "closed-stack.elf"
+        image_path.write_bytes(data)
+        command = f"origin {use:x},ax"
+        answers = []
+        for mode, pref in (("--session",""),("--session-compact","explain 1000\n")):
+            out = subprocess.run([exe,image_path,mode,"--gpu=off"],input=(pref+command+"\n").encode(),
+                                 capture_output=True,check=True,timeout=20)
+            assert not out.stderr, (case,out.stderr)
+            answer = json.loads(out.stdout.splitlines()[-1])
+            assert not answer["limited"] and answer["lines"][0]["rva"]==reload, (case,answer)
+            answers.append(answer["lines"])
+        assert answers[0]==answers[1], (case,answers)
+        rendered=answers[0][0]["text"]
+        if case in ("mov","lea_nop_disjoint","other_slot"):
+            offset,read,write = (8,leaf+16,leaf+24) if case=="other_slot" else (6,leaf+4,leaf+12)
+            assert rendered.endswith(
+                f" ; loaded value=bswap16(u16(load@+0x{read:x}[rdi+{offset}])) from callee store +0x{write:x}"
+            ), (case,rendered)
+        else:
+            assert "from callee store" not in rendered, (case,rendered)
+
+
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as tmp:
         exe = Path(sys.argv[1]).resolve()
         run(exe, Path(tmp))
         check_literal_out_store(exe, Path(tmp))
+        check_closed_stack_values(exe, Path(tmp))
         check_inline_operand_reads(exe, Path(tmp))
         check_paid_rhs_base(exe, Path(tmp))
         check_one_paid_return_arm(exe, Path(tmp))
