@@ -3913,7 +3913,8 @@ std::string stored_literal(const Image &image,const FunctionCode &code,const Bod
 
 // A list gives starting offsets in execution order. Register widths
 // supply the stride, including implicit zero extension of 32-bit loads.
-std::string move_list(const Image &image,const FunctionCode &code,const BodyRow &row) {
+std::string move_list(const Image &image,const FunctionCode &code,const BodyRow &row,
+                      std::optional<std::pair<std::int32_t,std::int32_t>> entry_slots={}) {
     auto it=code.ops.find(row.rva);
     // Keep the operand widths and execution order on a shared row.
     if (row.op->ops[0].type==ZYDIS_OPERAND_TYPE_REGISTER && row.op->ops[1].type==ZYDIS_OPERAND_TYPE_REGISTER) {
@@ -3942,8 +3943,44 @@ std::string move_list(const Image &image,const FunctionCode &code,const BodyRow 
     }
     auto slots="["+reg(mem.base)+(mem.disp.value<0 ? "" : "+")+std::to_string(mem.disp.value)+
                ".."+std::to_string(it->second.ops[m].mem.disp.value)+"]";
+    if (entry_slots) slots="[entry_rsp+"+std::to_string(entry_slots->first)+
+                             ".."+std::to_string(entry_slots->second)+"]";
     if (literals) slots="mem"+std::to_string(row.op->ops[m].size)+slots;
     return m ? values+"="+slots : slots+"="+values;
+}
+
+// The original MoveList fixes the order and width of its physical reads.
+// Rebase only a whole list of exact, already-proved entry-stack reads.
+std::optional<std::pair<std::int32_t,std::int32_t>> entry_move_list(
+    const FunctionCode &code,const FunctionBody &body,const BodyRow &row) {
+    if (row.count<3 || row.count>8 || body.entry_stack_reads.size()<row.count) return {};
+    auto it=code.ops.find(row.rva);
+    if (it==code.ops.end() || row.op!=&it->second) return {};
+    std::pair<std::int32_t,std::int32_t> slots{};
+    std::int64_t base_delta=0;
+    unsigned width=0;
+    auto pc=std::uint64_t(row.rva);
+    for (unsigned i=0;i<row.count;++i,++it) {
+        if (it==code.ops.end() || it->first!=pc) return {};
+        const auto &op=it->second;
+        if (op.ins.mnemonic!=ZYDIS_MNEMONIC_MOV || op.names || op.ins.operand_count_visible!=2)
+            return {};
+        const auto &dst=op.ops[0],&src=op.ops[1];
+        if (dst.type!=ZYDIS_OPERAND_TYPE_REGISTER || !frame_slot(src,op.ins.address_width) ||
+            src.mem.base!=ZYDIS_REGISTER_RSP || src.actions!=ZYDIS_OPERAND_ACTION_READ ||
+            src.size!=dst.size || (src.size!=32 && src.size!=64)) return {};
+        const auto read=std::ranges::find_if(body.entry_stack_reads,[&](const auto &read) { return read.rva==it->first; });
+        if (read==body.entry_stack_reads.end()) return {};
+        if (!i) {
+            slots.first=read->offset;
+            base_delta=std::int64_t(read->offset)-src.mem.disp.value;
+            width=src.size;
+        }
+        if (src.size!=width || src.mem.disp.value+base_delta!=read->offset) return {};
+        slots.second=read->offset;
+        pc+=op.ins.length;
+    }
+    return slots;
 }
 
 // An expanded switch has eight runs per row. In explain, adjacent
@@ -5489,6 +5526,10 @@ NativeAnswer body_page(const Image &image, const FunctionCode &code, FunctionBod
                 }
             }
         }
+        if (brief_calls && !format.terse && row.kind==BodyRowKind::MoveList &&
+            !row.has_action() && row.region==RegionForm::None && !row.compact_label && !row.compact_exit())
+            if (const auto slots=entry_move_list(code,body,row))
+                projected_move=move_list(image,code,row,slots);
         const auto &text=projected_move.empty() ? original : projected_move;
         const auto append=[&](std::string_view part) {
             if (format.terse && mode==NativeMode::Explain && (row.kind==BodyRowKind::Text || row.conditional()))
