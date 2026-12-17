@@ -65,6 +65,54 @@ def invoice(*, name="abort", version="GLIBC_2.2.5", soname="libc.so.6", info=0x1
     return data
 
 
+def marked_plt(*, marker=0x1050, plate=(0x1040, 0x20, 16), now=True,
+               duplicate_tag=False, alternate_slot=False, **options):
+    data = invoice(plain=True, **options)
+    # Keep the fixture's code and ELF tables in place; only relocate the
+    # dynamic table to make room for the normally emitted GNU tags.
+    ph = 64+4*56
+    size = struct.unpack_from("<Q", data, ph+32)[0]
+    tags = list(struct.iter_unpack("<QQ", data[0x400:0x400+size]))[:-1]
+    for key, value in zip((0x70000000, 0x70000001, 0x70000003), plate):
+        if value is not None:
+            tags.append((key, value))
+    if duplicate_tag:
+        tags.append((0x70000000, plate[0]))
+    if now:
+        tags.append((0x6ffffffb, 1))
+    tags.append((0, 0))
+    dyntab = b"".join(struct.pack("<QQ", *pair) for pair in tags)
+    end = 0x740 + len(dyntab)
+    if len(data) < end:
+        data.extend(b"\0"*(end-len(data)))
+    struct.pack_into("<QQ", data, 64+3*56+32, end-0x400, end-0x400)
+    struct.pack_into("<IIQQQQQQ", data, ph, 2, 6, 0x740, 0x3340, 0x3340,
+                     len(dyntab), len(dyntab), 8)
+    data[0x740:end] = dyntab
+    struct.pack_into("<Q", data, 0x6c8, marker)
+    if alternate_slot:
+        struct.pack_into("<i", data, 0x252, 0x32e8-0x1056)
+    return data
+
+
+def check_marked_plt(query):
+    name = dict(name="__stack_chk_fail", version="GLIBC_2.4")
+    call, body, raw = query(marked_plt(**name), b"calls 1000\nexplain 1000 80\nasm 1011\n")
+    assert [line["rva"] for line in call["lines"]] == [0x1011], call
+    assert "noreturn" in call["lines"][0]["text"] and "partial:" not in body["scope"], (call, body)
+    assert "ret" in body["lines"][0]["text"] and "falls through" not in str(body), body
+    assert raw["lines"][0]["rva"] == 0x1011 and "noreturn" not in str(raw), raw
+
+    negatives = [dict(marker=0x1040), dict(marker=0x1051), dict(marker=0x1060),
+                 dict(plate=(0x1040, 0x20, None)), dict(plate=(0x1040, 0x20, 8)),
+                 dict(plate=(0x1040, 0x400, 16)), dict(duplicate_tag=True), dict(now=False),
+                 dict(alternate_slot=True), dict(duplicate=True), dict(indirect=True),
+                 dict(soname="invoice.so"), dict(info=0x22), dict(name="invoice_stop")]
+    for extra in negatives:
+        call, body = query(marked_plt(**(name | extra)), b"calls 1000\nexplain 1000 80\n")
+        assert "extent ends at fall-through" in body["scope"] and "noreturn" not in str(call), (extra, call, body)
+
+
 def wrapper(prefix="50", suffix="", *, size=None, catch=False, **options):
     # The invoice ends at its call to a separate local helper at 1030.
     data = invoice(**options)
@@ -452,6 +500,7 @@ def check(exe, root):
     check_closed_joins(query)
     check_same_frame_import_joins(query)
     check_version_lists(query)
+    check_marked_plt(query)
     check_packed_relocations(query)
     check_large_relocations(query)
     # A local jump on its own cannot certify a wrapper.
