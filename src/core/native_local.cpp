@@ -528,6 +528,7 @@ struct StackCallBase {
     ZydisRegister base=ZYDIS_REGISTER_NONE;
     std::int64_t offset=Frame::unknown;
     std::int64_t secondary=Frame::unknown;
+    std::int64_t tertiary=Frame::unknown;
 };
 
 struct StackHistory {
@@ -659,6 +660,8 @@ struct StackHistory {
                     call_base->base=ZYDIS_REGISTER_RDI;
                     call_base->offset=di;
                     call_base->secondary=si;
+                    const auto dx=regs.get(frame,ZYDIS_REGISTER_RDX).slot();
+                    if (dx!=Frame::unknown && dx>=frame.sp && dx<=-4) call_base->tertiary=dx;
                 }
             }
             LiteralWrite symbolic;
@@ -1186,6 +1189,113 @@ std::optional<ClosedStackRead> closed_dual_stack_read(const Decoder &decoder,con
         live=0;
     }
     return {};
+}
+
+// Query-local integer values at the exact prior CALL. No signature,
+// runtime value, or source-level argument order is inferred.
+struct FrameWord {
+    struct Step {bool shift; unsigned value;};
+    std::array<Step,3> steps{};
+    ZydisRegister input=ZYDIS_REGISTER_NONE;
+    unsigned count=0;
+    bool append(bool shift,unsigned n) {
+        if (input==ZYDIS_REGISTER_NONE || count>=steps.size()) return false;
+        steps[count++]={shift,n};
+        return true;
+    }
+};
+
+struct FrameWordWrite {FrameWord word; std::uint32_t writer;};
+std::optional<FrameWordWrite> closed_frame_word(const Decoder &decoder,const Image &image,
+    std::uint32_t call_ip,const StackCallBase &base,const Instruction &reload,std::int64_t slot) {
+    if (base.tertiary==Frame::unknown || reload.ins.mnemonic!=ZYDIS_MNEMONIC_MOV ||
+        reload.ins.encoding!=ZYDIS_INSTRUCTION_ENCODING_LEGACY || reload.ins.operand_count!=2 ||
+        reload.ins.operand_count_visible!=2 || reload.op[0].type!=ZYDIS_OPERAND_TYPE_REGISTER ||
+        reload.op[0].size!=32 || reload.op[0].actions!=ZYDIS_OPERAND_ACTION_WRITE ||
+        reload.op[1].size!=32 || reload.op[1].actions!=ZYDIS_OPERAND_ACTION_READ ||
+        !stack_address_operand(reload,reload.op[1]) || reload.op[1].mem.base!=ZYDIS_REGISTER_RSP ||
+        reload.op[1].mem.index!=ZYDIS_REGISTER_NONE) return {};
+    const std::array slots{base.offset,base.secondary,base.tertiary};
+    for (unsigned i=0;i<slots.size();++i) for (unsigned j=0;j<i;++j)
+        if (slots[i]<slots[j]+4 && slots[j]<slots[i]+4) return {};
+    Instruction call;
+    if (!decoder.read(image,call_ip,call) || opaque(call.ins) ||
+        call.ins.mnemonic!=ZYDIS_MNEMONIC_CALL || call.ins.length!=5 ||
+        call.ins.operand_width!=64 || call.ins.meta.branch_type!=ZYDIS_BRANCH_TYPE_NEAR ||
+        call_to_next(call.ins)) return {};
+    const auto body=direct_body(image,call_ip,call.ins);
+    if (!body || body->size>64) return {};
+    const auto piece=image.runtime_piece(body->start);
+    if (!piece || piece->entry!=body->start || piece->begin!=body->start ||
+        piece->end-body->start!=body->size) return {};
+    // Only three temporary/input registers and three exact m32 slots.
+    // The separate current-use lookup is never treated as callee input proof.
+    const auto reg=[](ZydisRegister r) -> unsigned {
+        return r==ZYDIS_REGISTER_EAX ? 0 : r==ZYDIS_REGISTER_ECX ? 1 :
+               r==ZYDIS_REGISTER_R8D ? 2 : 3;
+    };
+    const auto mem=[](const Instruction &op,const ZydisDecodedOperand &v) -> unsigned {
+        if (!stack_address_operand(op,v) || v.mem.type!=ZYDIS_MEMOP_TYPE_MEM ||
+            v.mem.segment!=ZYDIS_REGISTER_DS || v.size!=32 ||
+            v.mem.index!=ZYDIS_REGISTER_NONE || v.mem.disp.value) return 3;
+        return v.mem.base==ZYDIS_REGISTER_RDI ? 0 : v.mem.base==ZYDIS_REGISTER_RSI ? 1 :
+               v.mem.base==ZYDIS_REGISTER_RDX ? 2 : 3;
+    };
+    std::array<FrameWord,3> regs{};
+    regs[1].input=ZYDIS_REGISTER_ECX;
+    regs[2].input=ZYDIS_REGISTER_R8D;
+    std::array<std::optional<FrameWordWrite>,3> stores{};
+    for (unsigned off=0,n=0;off<body->size && n<12;++n) {
+        Instruction op;
+        const auto ip=body->start+off;
+        if (!decoder.read(image,ip,op) || op.ins.length>body->size-off || opaque(op.ins) ||
+            op.ins.encoding!=ZYDIS_INSTRUCTION_ENCODING_LEGACY || op.ins.address_width!=64) return {};
+        off+=op.ins.length;
+        const auto m=op.ins.mnemonic;
+        if (m==ZYDIS_MNEMONIC_RET) {
+            if (off!=body->size || op.ins.meta.branch_type!=ZYDIS_BRANCH_TYPE_NEAR ||
+                op.ins.operand_count_visible || op.ins.operand_width!=64 || !stores[0] || !stores[1] || !stores[2]) return {};
+            for (unsigned i=0;i<slots.size();++i)
+                if (slots[i]==slot && stores[i]->word.count) return stores[i];
+            return {};
+        }
+        if (m==ZYDIS_MNEMONIC_NOP || (n==0 && m==ZYDIS_MNEMONIC_ENDBR64)) continue;
+        if (op.ins.operand_count_visible!=2) return {};
+        const auto &a=op.op[0],&b=op.op[1];
+        const auto to=a.type==ZYDIS_OPERAND_TYPE_REGISTER ? reg(a.reg.value) : 3u;
+        const auto from=b.type==ZYDIS_OPERAND_TYPE_REGISTER ? reg(b.reg.value) : 3u;
+        if ((m==ZYDIS_MNEMONIC_ADD || m==ZYDIS_MNEMONIC_SAR) && to<3 &&
+            a.size==32 && a.actions==ZYDIS_OPERAND_ACTION_READWRITE &&
+            b.type==ZYDIS_OPERAND_TYPE_IMMEDIATE) {
+            const bool shift=m==ZYDIS_MNEMONIC_SAR;
+            const auto count=shift_count(op);
+            if (shift && (!count.immediate || !count.effective || count.effective>=32)) return {};
+            if (!regs[to].append(shift,shift ? count.effective : static_cast<std::uint32_t>(b.imm.value.u))) return {};
+            continue;
+        }
+        if (m!=ZYDIS_MNEMONIC_MOV || op.ins.operand_count!=2) return {};
+        if (to<3 && a.size==32 && a.actions==ZYDIS_OPERAND_ACTION_WRITE && b.actions==ZYDIS_OPERAND_ACTION_READ) {
+            const auto source=mem(op,b);
+            if (source>=3 || !stores[source]) return {};
+            regs[to]=stores[source]->word; // already written by this exact call
+            continue;
+        }
+        const auto dest=mem(op,a);
+        if (dest>=3 || stores[dest] || from>=3 || b.size!=32 ||
+            a.actions!=ZYDIS_OPERAND_ACTION_WRITE || b.actions!=ZYDIS_OPERAND_ACTION_READ ||
+            regs[from].input==ZYDIS_REGISTER_NONE) return {};
+        stores[dest]=FrameWordWrite{regs[from],ip};
+    }
+    return {};
+}
+
+std::string frame_word_text(const FrameWord &word,std::uint32_t call) {
+    std::string text=std::string(ZydisRegisterGetString(word.input))+"@before+0x"+hex_rva(call);
+    for (unsigned i=0;i<word.count;++i) {
+        const auto [shift,n]=word.steps[i];
+        text=std::string(shift ? "sar32(" : "add32(")+text+","+std::to_string(n)+")";
+    }
+    return text;
 }
 
 std::optional<std::int64_t> fixed_sp_change(const Instruction &op,ZydisRegister result) {
@@ -4531,6 +4641,17 @@ static NativeAnswer local_query_body(const Image &image, NativeMode mode, std::u
                             out.lines.back().text+=" ; loaded value=u32(load@+0x"+hex_rva(proof->read)+
                                 "[image+0x"+hex_rva(proof->source)+"]) from callee store +0x"+hex_rva(proof->write);
                             return out;
+                        }
+                        if ((wanted==ZYDIS_REGISTER_ECX || wanted==ZYDIS_REGISTER_R8D) &&
+                            current.ins.mnemonic==ZYDIS_MNEMONIC_CALL && current.ins.length==5 &&
+                            current.ins.meta.branch_type==ZYDIS_BRANCH_TYPE_NEAR &&
+                            current.ins.raw.imm[0].is_relative && !call_to_next(current.ins)) {
+                            const auto call=history[base.index];
+                            if (const auto proof=closed_frame_word(decoder,image,call,base,item,start)) {
+                                out.lines.back().text+=" ; loaded value="+frame_word_text(proof->word,call)+
+                                    " from callee store +0x"+hex_rva(proof->writer);
+                                return out;
+                            }
                         }
                     }
                     if (def.dynamic_call && bits==16 && dynamic_origin) {

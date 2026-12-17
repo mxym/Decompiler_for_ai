@@ -816,6 +816,70 @@ def check_scalar_spill_reentry(exe, tmp):
             assert "entry xmm0" in reply["lines"][2]["text"], reply
 
 
+def check_frame_word_origin(exe, tmp):
+    def fixture(case):
+        entry,leaf,consume=0x1000,0x1040,0x1070
+        # Three caller-owned stack slots. A later physical call receives two
+        # reloads in opposite register families. The third write is unused.
+        body=bytes.fromhex("4883ec28 488d7c2404")
+        body+=bytes((0x48,0x8d,0x74,0x24,6 if case=="alias" else 8))
+        body+=bytes.fromhex("488d54240c") if case!="unknown" else bytes.fromhex("4c89ca")
+        pre=entry+len(body)
+        body+=jump(b"\xe8",pre,leaf)
+        if case=="overwrite":
+            body+=bytes.fromhex("66c74424044200 66c74424084300")
+        reload=entry+len(body)
+        body+=bytes.fromhex("448b442408 8b4c2404")
+        use=entry+len(body)
+        body+=jump(b"\xe8",use,consume)+bytes.fromhex("4883c428c3")
+        # Three stores, with internal m32 reload before the third store.
+        fn=bytes.fromhex("f30f1efa")
+        if case=="conditional":
+            fn+=bytes.fromhex("85c97407")
+        fn+=bytes.fromhex("83c107 4183c007 c1f903 41c1f803")
+        if case=="nop":
+            fn+=b"\x90"
+        first=leaf+len(fn)
+        fn+=bytes.fromhex("890e")
+        second=leaf+len(fn)
+        fn+=bytes.fromhex("448907 8b06 83c008 8902 c3")
+        return framed([(entry,body,""),(leaf,fn,""),(consume,bytes.fromhex("4489c001c8c3"),"")]),pre,reload,use,(first,second)
+
+    def ask(exe,elf,mode,queries):
+        proc=subprocess.run([exe,elf,mode,"--json","--gpu=off"],check=True,timeout=15,
+                        env=dict(os.environ,DFA_CACHE=str(elf.parent/"cache")),
+                        capture_output=True,input=("\n".join(queries)+"\n").encode())
+        assert not proc.stderr,proc.stderr
+        rows=[json.loads(line) for line in proc.stdout.splitlines()]
+        assert len(rows)==len(queries),rows
+        prev=None
+        for row in rows:
+            if row.pop("scope_ref",None)=="prev":
+                row["scope"]=prev
+            prev=row.get("scope")
+        return rows
+
+    base="known predecessor path; assumes SysV call frame"
+    for case in ("exact","nop","alias","unknown","overwrite","conditional"):
+        blob,pre,reload,use,stores=fixture(case)
+        elf=Path(tmp)/f"frame-word-{case}.elf"
+        elf.write_bytes(blob)
+        for mode in ("--session","--session-compact"):
+            qs=[f"origin {use:x},r8d",f"origin {use:x},ecx","explain 1000",f"origin {use:x},r8d"]
+            replies=ask(exe,elf,mode,qs)
+            assert replies[0]==replies[3],(case,mode,replies)
+            assert all("loaded value=" not in x["text"] for x in replies[2]["lines"]),replies
+            for i,reg,slot,source in ((0,"r8d","08","ecx"),(1,"ecx","04","r8d")):
+                text=f"mov {reg}, [rsp+0x{slot}]"
+                resolved=case in ("exact","nop")
+                if resolved:
+                    text+=f" ; loaded value=sar32(add32({source}@before+0x{pre:x},7),3) from callee store +0x{stores[i]:x}"
+                assert replies[i]=={"lines":[{"rva":reload+(5 if i else 0),"text":text}],
+                                    "limited":False,
+                                    "scope":base+("" if resolved else "; stack value unresolved")},(case,mode,replies[i])
+
+
+
 def check_dual_frame_source(exe, tmp):
     leaf = 0x1060
     # Two bounded physical writes through distinct caller-frame bases.
@@ -938,6 +1002,7 @@ if __name__ == "__main__":
         check_literal_out_store(exe, Path(tmp))
         check_closed_stack_values(exe, Path(tmp))
         check_dual_frame_source(exe, Path(tmp))
+        check_frame_word_origin(exe, Path(tmp))
         check_inline_operand_reads(exe, Path(tmp))
         check_paid_rhs_base(exe, Path(tmp))
         check_one_paid_return_arm(exe, Path(tmp))
