@@ -747,6 +747,47 @@ def check_ordered_fp_guard(exe, root):
             assert len(compare) == 1 and cmp in compare[0]["text"], (head, raw)
 
 
+
+def check_physical_borrow_mask(exe, root):
+    from test_native_large_fields import elf
+
+    path = root / "physical-borrow-mask.elf"
+    # These are ordered, observable m32 loads and stores surrounding the
+    # same-register SBB. None of the fixtures is executed.
+    prefix = "8b 4f 08 8b 57 0c 89 57 04 "
+    tail = " 89 47 10 b8 04 00 00 00 c3"
+    wide_tail = " 48 89 47 10 b8 04 00 00 00 c3"
+    for body, suffix, expected, opcode in (
+        ("f7 d9 89 57 14 19 c0", tail, "eax=(ecx!=0?0xffffffff:0)", "sbb eax, eax"),
+        ("39 d1 89 57 14 48 19 c0", wide_tail,
+         "rax=(u32(ecx)<u32(edx)?0xffffffffffffffff:0)", "sbb rax, rax"),
+        ("f7 d9 b1 00 19 c0", tail, None, "sbb eax, eax"),
+        ("85 c9 74 02 f7 d9 19 c0", tail, None, "sbb eax, eax"),
+        ("3b 4f 08 19 c0", tail, None, "sbb eax, eax"),
+        ("f7 d9 19 c0", " 0f 92 c2" + tail, None, "sbb eax, eax"),
+        ("f7 d9 19 c8", tail, None, "sbb eax, ecx"),
+    ):
+        code = bytes.fromhex(prefix + body + suffix)
+        path.write_bytes(elf(code))
+        for mode in ("--session", "--session-compact"):
+            data = subprocess.check_output([exe, path, mode, "--gpu=off"],
+                input=b"explain 3000\nfunction-asm 3000 64\nexplain 3000\n", timeout=20)
+            cold, raw, warm = map(json.loads, data.splitlines())
+            assert cold == warm and not cold["limited"], (body, cold, warm)
+            ordinary = "\n".join(r["text"] for r in cold["lines"])
+            assert any(opcode in r["text"] for r in raw["lines"]), raw
+            if expected is None:
+                assert opcode in ordinary, (body, cold)
+                if "0f 92 c2" in suffix:
+                    assert "setb dl" in ordinary, cold
+                continue
+            clean = "".join(ordinary.split())
+            sink = "[rdi+16]=rax" if suffix == wide_tail else "[rdi+16]=eax"
+            assert expected in clean and opcode not in ordinary, (body, cold)
+            assert clean.index("ecx=[rdi+8]") < clean.index("[rdi+4]=edx=[rdi+12]")
+            assert clean.index("[rdi+20]=edx") < clean.index(expected) < clean.index(sink), cold
+
+
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as tmp:
         check_counter_branches(Path(sys.argv[1]).resolve(), Path(tmp))
@@ -758,4 +799,5 @@ if __name__ == "__main__":
         check_full_predicate_head(Path(sys.argv[1]).resolve(), Path(tmp))
         check_zeroed_byte_shift_update(Path(sys.argv[1]).resolve(), Path(tmp))
         check_ordered_fp_guard(Path(sys.argv[1]).resolve(), Path(tmp))
+        check_physical_borrow_mask(Path(sys.argv[1]).resolve(), Path(tmp))
     print("[PASS] native ELF mapping, symbols, calls, xrefs, SysV and sparse offsets")
