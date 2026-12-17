@@ -1334,6 +1334,30 @@ def check(exe, root):
         path.write_bytes(program([body])[0])
         return query(f"--origin={0x1000+len(body)-1:x},{reg}")
 
+    # The bit scan's zero flag controls selection of the sentinel, not
+    # the undefined scan destination on the zero-input edge.
+    low = at_return("0f bc c1 ba ff ff ff ff 0f 44 c2 83 c0 01", "eax")
+    wide_scan = at_return("48 0f bd c9 48 c7 c0 ff ff ff ff 48 0f 44 c8 8d 41 01", "eax")
+    for answer,scan in ((low,"bsf eax, ecx"),(wide_scan,"bsr rcx, rcx")):
+        rows = answer["lines"]
+        assert rows[2]["rva"] == 0x1000 and rows[2]["text"] == (
+            "flags: "+scan+" ; ZF set iff the source operand is zero"),answer
+        assert len(rows)==5 and rows[3]["text"].startswith("if true: mov ") and (
+            rows[4]["text"] == "if false: "+scan),answer
+    other_flag = at_return("0f bc c1 ba ff ff ff ff 0f 46 c2 83 c0 01", "eax")
+    assert not any(r["text"].startswith("flags: ") for r in other_flag["lines"]),other_flag
+    later_flags = at_return("0f bc c1 ba ff ff ff ff 85 d2 0f 44 c2 83 c0 01", "eax")
+    assert later_flags["lines"][2] == {"rva":0x1008,"text":"flags: test edx, edx"},later_flags
+    for branch,complete in (("74",True),("76",False)):
+        body=bytes.fromhex("0f bc c1 ba ff ff ff ff "+branch+" 01 c3 c3")
+        path.write_bytes(program([body])[0])
+        answer=query("--branch=1008")
+        assert [r["rva"] for r in answer["lines"]] == [0x1008,0x1000],answer
+        label="" if complete else "ZF: "
+        assert answer["lines"][1]["text"] == (
+            label+"bsf eax, ecx ; ZF set iff the source operand is zero"),answer
+        assert ("additional flag sources unresolved" not in answer["scope"]) == complete,answer
+
     check_xmm(path,query,session)
     check_call_sources(path,query,session)
     check_billing_sources(path,query,session)

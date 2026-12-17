@@ -1810,6 +1810,10 @@ ZyanU32 BranchFlags::scan(const Image &image,std::uint32_t ip,ZyanU32 pending) {
     }
     auto established=defined ? changed & ~flags.undefined : 0u;
     const auto m = ins.mnemonic;
+    // Bit scans define only the zero test. Do not infer the destination
+    // on that edge or any of the undefined arithmetic flags.
+    if (m==ZYDIS_MNEMONIC_BSF || m==ZYDIS_MNEMONIC_BSR)
+        established=changed & flags.modified & ~flags.undefined & ZYDIS_CPUFLAG_ZF;
     if (shift_or_rotate(m) || carry_rotate(m) || funnel_shift(m)) {
         const auto count = shift_count(op);
         const auto width = op.op[0].size;
@@ -1839,6 +1843,9 @@ ZyanU32 BranchFlags::scan(const Image &image,std::uint32_t ip,ZyanU32 pending) {
 
 NativeLine BranchFlags::describe(const Image &image,const Writer &writer) const {
     auto line=writer.line;
+    if (writer.mask==ZYDIS_CPUFLAG_ZF &&
+        (writer.mnemonic==ZYDIS_MNEMONIC_BSF || writer.mnemonic==ZYDIS_MNEMONIC_BSR))
+        line.text+=" ; ZF set iff the source operand is zero";
     if (writer.mask!=required) {
         std::string names;
         for (const auto &[bit,name]:{std::pair{ZYDIS_CPUFLAG_CF,"CF"}, {ZYDIS_CPUFLAG_PF,"PF"},
