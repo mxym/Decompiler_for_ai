@@ -1088,9 +1088,44 @@ def check_multiple_exits(exe, path):
     assert "} while (v2!=0);" in text(output) and "do {;" not in text(output)
 
 
+def check_cl_shift_observers(exe, path):
+    from test_native_large_fields import elf
+    from test_native_origin_joins import session, text as lines
+
+    # Pre-shift CMP has known flags. A zero *effective* count preserves
+    # them; other counts can change CF/ZF or leave OF undefined.
+    prefix = "89 f1 89 f8 83 ff 02 "
+    suffix = " 08 85 d2 74 0a 83 c0 07 c3 b8 05 00 00 00 c3 31 c0 c3"
+    cases = [
+        (prefix+"d3 e0 "+cc+suffix, 7, "shl", "eax")
+        for cc in ("70","72","74")
+    ]
+    cases += [
+        ("89 f1 48 89 f8 83 ff 02 48 d3 e8 72"+suffix, 8, "shr", "rax"),
+        ("89 f1 48 89 f8 83 ff 02 48 d3 f8 70"+suffix, 8, "sar", "rax"),
+        ("89 f1 89 f8 83 ff 02 d3 27 72"+suffix, 7, "shl", "[rdi]"),
+        # Force a large routine and ask only at the real shift. A
+        # fragment cannot supply old flags or an earlier CL version.
+        ("90 "*260+prefix+"d3 e0 72"+suffix, 267, "shl","eax"),
+    ]
+    for encoded, offset, mnemonic, operand in cases:
+        data=bytes.fromhex(encoded)
+        path.write_bytes(elf(data))
+        site=0x3000+offset
+        for compact in (False, True):
+            query="explain 3000 64" if offset<16 else f"explain {site:x} 6 0 {site:x}"
+            report,raw,repeated=session(exe,path,query,f"asm {site:x} 1",query,compact=compact)
+            body="\n".join(lines(report))
+            assert report==repeated and len(raw["lines"])==1, (report,raw,repeated)
+            ins=raw["lines"][0]
+            assert ins["rva"]==site and mnemonic in ins["text"] and operand in ins["text"], raw
+            assert any(mnemonic+" " in s and operand in s and "cl" in s for s in body.splitlines()), report
+
+
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as folder:
         exe, path = Path(sys.argv[1]).resolve(), Path(folder)/"ssa.dll"
+        check_cl_shift_observers(exe, path.with_suffix(".elf"))
         check_division(exe, path)
         check_masks(exe, path)
         check_flow(exe, path)

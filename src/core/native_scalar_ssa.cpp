@@ -1260,10 +1260,30 @@ struct Builder {
                 const auto a=src(i-1);
                 Id b;
                 if (m==ZYDIS_MNEMONIC_SHL || m==ZYDIS_MNEMONIC_SHR || m==ZYDIS_MNEMONIC_SAR) {
-                    if (v[i].type!=ZYDIS_OPERAND_TYPE_IMMEDIATE) return false;
-                    const auto n=v[i].imm.value.u&(w==64 ? 63 : 31);
-                    if (n>=w) return false;
-                    b=literal(w,n);
+                    const unsigned mask=w==64 ? 63 : 31;
+                    if (v[i].type==ZYDIS_OPERAND_TYPE_IMMEDIATE) {
+                        const auto n=v[i].imm.value.u&mask;
+                        if (n>=w) return false;
+                        b=literal(w,n);
+                    } else {
+                        // CL is the pre-instruction low byte of RCX, even
+                        // when ECX/RCX is also the destination. Model only
+                        // the shifted data. Clearing s.left/right below
+                        // makes any dependent flags use reject the SSA.
+                        if ((w!=32 && w!=64) || dest>=reg_count ||
+                            ins.operand_count_visible!=2 ||
+                            ins.encoding!=ZYDIS_INSTRUCTION_ENCODING_LEGACY ||
+                            v[0].type!=ZYDIS_OPERAND_TYPE_REGISTER ||
+                            v[i].type!=ZYDIS_OPERAND_TYPE_REGISTER ||
+                            v[i].reg.value!=ZYDIS_REGISTER_CL || v[i].size!=8) return false;
+                        const auto count=operand(s,v[i],8);
+                        if (!count) return false;
+                        const auto current=s.id[location(v[i])];
+                        // The hardware mask ignores all bits above CL.
+                        // Reuse the same SSA version before byte slicing:
+                        // ((current mod 256) & mask) == (current & mask).
+                        b=binary(ZYDIS_MNEMONIC_AND,w,convert(current,w),literal(w,mask));
+                    }
                 } else b=src(i);
                 result=binary(m,w,a,b);
             }
