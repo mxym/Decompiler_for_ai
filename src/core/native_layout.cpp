@@ -1,5 +1,6 @@
 #include "native_project.hpp"
 #include "native_callsite.hpp"
+#include "native_integer.hpp"
 #include "native_function.hpp"
 #include "native_decode.hpp"
 #include "native_field_index.hpp"
@@ -922,6 +923,13 @@ struct FieldListing {
 // IDs on all edges. In particular a second load at the same displacement
 // does not imply the same pointer.
 class LoopInputs {
+public:
+    struct FirstIndex {
+        U32 ip;
+        unsigned block,operand,base,index,defined=0;
+    };
+
+private:
     using Ids=std::array<unsigned,16>;
     struct Block {
         Iter begin;
@@ -935,9 +943,37 @@ class LoopInputs {
     std::vector<unsigned> schedule;
     std::vector<std::pair<U32,U32>> repeats;
     std::vector<Pointer> values;
+    std::vector<FirstIndex> first_indices;
+    bool initial_acyclic=true;
     std::size_t block=0,after=0;
     FieldListing *listing=nullptr;
     bool cyclic=false;
+
+    // Record the pre-write definition IDs of an ordinary SIB. The LEA
+    // is a witness for its resulting address, never a memory access.
+    void first_index(const FunctionOp &op,U32 ip,const Ids &ids) {
+        if (first_indices.size()>=32 || op.ins.encoding!=ZYDIS_INSTRUCTION_ENCODING_LEGACY ||
+            op.ins.address_width!=64 || op.ins.operand_count_visible!=2 ||
+            op.ins.attributes&ZYDIS_ATTRIB_HAS_LOCK || address_hint(op.ins) ||
+            bit_string_index(op.ins,op.ops)) return;
+        const unsigned i=op.ops[0].type==ZYDIS_OPERAND_TYPE_MEMORY ? 0 : 1;
+        const auto &v=op.ops[i];
+        if (v.type!=ZYDIS_OPERAND_TYPE_MEMORY || v.mem.segment!=ZYDIS_REGISTER_DS ||
+            v.mem.index==ZYDIS_REGISTER_NONE || v.mem.index==v.mem.base ||
+            (v.mem.scale!=1 && v.mem.scale!=2 && v.mem.scale!=4 && v.mem.scale!=8)) return;
+        const auto base=slot(v.mem.base),index=slot(v.mem.index);
+        if (base>=16 || index>=16 || v.mem.base==ZYDIS_REGISTER_RSP || v.mem.base==ZYDIS_REGISTER_RBP ||
+            v.mem.index==ZYDIS_REGISTER_RSP || v.mem.index==ZYDIS_REGISTER_RBP) return;
+        const auto &dst=op.ops[0];
+        if (op.ins.mnemonic==ZYDIS_MNEMONIC_LEA) {
+            if (i!=1 || v.mem.type!=ZYDIS_MEMOP_TYPE_AGEN || dst.type!=ZYDIS_OPERAND_TYPE_REGISTER ||
+                dst.actions!=ZYDIS_OPERAND_ACTION_WRITE || dst.size!=64 ||
+                slot(dst.reg.value)>=16 || dst.reg.value==ZYDIS_REGISTER_RSP ||
+                dst.reg.value==ZYDIS_REGISTER_RBP) return;
+        } else if (v.mem.type!=ZYDIS_MEMOP_TYPE_MEM || v.actions!=ZYDIS_OPERAND_ACTION_READ ||
+                   (v.size!=8 && v.size!=16 && v.size!=32 && v.size!=64)) return;
+        first_indices.push_back({ip,static_cast<unsigned>(blocks.size()-1),i,ids[base],ids[index]});
+    }
 
     FieldListing::Site last(const Block &b) {
         if (listing) return listing->at(b.offset+b.count-1);
@@ -991,7 +1027,11 @@ class LoopInputs {
                     if (!fuel--) return false;
                     p=dom[p];
                 }
-                if (p!=dst) { *keep++=to; continue; }
+                if (p!=dst) {
+                    if (dst<=i) initial_acyclic=false;
+                    *keep++=to;
+                    continue;
+                }
                 removed=true;
                 // The Win64 spill solver walks individual instructions.
                 // Include fall-through edges: a loop test may follow its
@@ -1060,6 +1100,10 @@ class LoopInputs {
 
 public:
     bool active() const { return !values.empty(); }
+    const FirstIndex *initial_index(U32 ip) const {
+        const auto it=std::ranges::lower_bound(first_indices,ip,{},&FirstIndex::ip);
+        return it!=first_indices.end() && it->ip==ip ? &*it : nullptr;
+    }
     bool repeats_edge(U32 src,U32 dst) const {
         return std::ranges::binary_search(repeats,std::pair{src,dst});
     }
@@ -1085,7 +1129,11 @@ public:
     }
 
     void prepare(const Image &image,FunctionCode &code,U32 entry,std::span<const U32> labels,
-                 const State &inputs,std::vector<Iter> &order,bool initial=false,FieldListing *full=nullptr) {
+                 const State &inputs,std::vector<Iter> &order,bool initial=false,FieldListing *full=nullptr,
+                 bool first_zero=false) {
+        first_indices.clear();
+        initial_acyclic=true;
+        first_zero=first_zero && initial && !full;
         // A Win64 dispatch can expose a loop back to its own selector.
         // For first-pass evidence, stop at every provisional transfer.
         const bool win=initial && !full && !image.sysv_abi();
@@ -1115,6 +1163,7 @@ public:
         index.reserve(estimate);
         blocks.reserve(estimate);
         Ids identity;
+        std::vector<unsigned> zero_definitions;
         for (unsigned r=0;r<identity.size();++r) identity[r]=r+1;
         unsigned fresh=17;
         bool head=true;
@@ -1137,6 +1186,13 @@ public:
             auto &b=blocks.back();
             ++b.count;
             head=!falls(image,op) || kind==ZYDIS_CATEGORY_COND_BR;
+            if (first_zero && (kind==ZYDIS_CATEGORY_CALL || op.no_return ||
+                               op.non_branch_entry || op.remote_label ||
+                               ((kind==ZYDIS_CATEGORY_COND_BR || kind==ZYDIS_CATEGORY_UNCOND_BR) &&
+                                !op.destination))) {
+                first_zero=false;
+                first_indices.clear();
+            }
             if (unknown_effect(ins)) {
                 if (dispatch && ins.mnemonic==ZYDIS_MNEMONIC_INT3 && ins.length==1 && !falls(image,op)) continue;
                 return;
@@ -1159,12 +1215,22 @@ public:
                 op.ops[0].type==ZYDIS_OPERAND_TYPE_REGISTER && slot(op.ops[0].reg.value)<16 &&
                 op.ops[1].type==ZYDIS_OPERAND_TYPE_REGISTER && slot(op.ops[1].reg.value)<16;
             const auto from=copy ? b.effect[slot(op.ops[1].reg.value)] : 0;
+            if (first_zero) first_index(op,ip,b.effect);
+            const bool record=first_zero && !first_indices.empty() && first_indices.back().ip==ip;
+            const bool zero=first_zero && zero_definitions.size()<128 &&
+                fixed_width::full_literal(ins,op.ops)==0;
             for (const auto &v:all) {
                 if (v.type!=ZYDIS_OPERAND_TYPE_REGISTER || !(v.actions&ZYDIS_OPERAND_ACTION_MASK_WRITE)) continue;
                 const auto r=slot(v.reg.value);
-                if (r<16) b.effect[r]=fresh++;
+                if (r<16) {
+                    b.effect[r]=fresh++;
+                    if (zero && &v==all.data() && !(v.actions&ZYDIS_OPERAND_ACTION_CONDWRITE))
+                        zero_definitions.push_back(b.effect[r]);
+                }
             }
             if (copy) b.effect[slot(op.ops[0].reg.value)]=from;
+            if (record && ins.mnemonic==ZYDIS_MNEMONIC_LEA)
+                first_indices.back().defined=b.effect[slot(op.ops[0].reg.value)];
         }
         if (!labels.empty()) return;
         const auto first=std::lower_bound(index.begin(),index.end(),entry);
@@ -1224,6 +1290,19 @@ public:
         std::reverse(schedule.begin(),schedule.end());
         if (!check_loop_calls(image,dispatch)) return;
         solve(inputs,order,fresh,initial,slots);
+        if (!active() || !initial_acyclic) first_indices.clear();
+        // A use of an input register resolves to this block's exact
+        // definition, or zero when any first-pass predecessor disagrees.
+        auto keep=first_indices.begin();
+        for (auto w:first_indices) {
+            const auto &b=blocks[w.block];
+            if (!b.reached || b.cut) continue;
+            auto resolved=[&](unsigned id) {return id && id<=16 ? b.input[id-1] : id;};
+            w.base=resolved(w.base);
+            w.index=resolved(w.index);
+            if (w.base && std::ranges::binary_search(zero_definitions,w.index)) *keep++=w;
+        }
+        first_indices.erase(keep,first_indices.end());
     }
 
 private:
@@ -2518,7 +2597,7 @@ struct Project::ConditionalFields {
     unsigned select_budget=512,child_budget=256,address_budget=256;
     unsigned indexed_store_budget=16;
     std::optional<bool> indexed_store_owner;
-    std::vector<NativeLine> indexed_stores;
+    std::vector<NativeLine> indexed_stores,initial_reads;
 
     // Check only the location of an eight-byte read. The virtual range
     // may include zero-filled storage and need not have any file bytes.
@@ -2950,6 +3029,12 @@ struct Project::ConditionalFields {
                 if (std::ranges::none_of(all,same)) all.push_back(std::move(line));
             }
         }
+        if (!initial_reads.empty() && code.field_calls.empty()) {
+            std::ranges::stable_sort(initial_reads,{},&NativeLine::rva);
+            for (auto &line:initial_reads)
+                if (std::ranges::none_of(all,[&](const NativeLine &old){return old.rva==line.rva;}))
+                    all.push_back(std::move(line));
+        }
         return ordinary;
     }
 };
@@ -3286,12 +3371,20 @@ void Project::bind_fields(const Image &image,U32 entry,FunctionCode &code,const 
         labels.reserve(forward.size());
         for (const auto &e:forward) labels.push_back(e.first);
     }
+    bool exact_initial_owner=false;
+    if (initial && untyped_body && sysv && image.is_elf() && !listing &&
+        !code.automatic_types && (!image.has_entry() || image.pe.entry_rva!=entry)) {
+        const auto owner=image.function_home(entry);
+        const auto &[last,tail]=*code.ops.rbegin();
+        exact_initial_owner=owner && owner->first==entry && owner->second==*code.bound &&
+                            std::uint64_t(last)+tail.ins.length==*code.bound;
+    }
     if (listing) {
         listing->order.clear();
         loops.prepare(image,code,entry,listing->source.labels,state,order,initial,listing);
         if (!loops.active()) return;
     } else if (initial || split) {
-        loops.prepare(image,code,entry,labels,state,order,initial);
+        loops.prepare(image,code,entry,labels,state,order,initial,nullptr,exact_initial_owner);
         if (!loops.active()) {
             if (initial) return;
             loop=nullptr;
@@ -3311,16 +3404,14 @@ void Project::bind_fields(const Image &image,U32 entry,FunctionCode &code,const 
     }
     enum class InitialAddress { Off, Prefix, Edge, Transit, Body };
     auto initial_address=InitialAddress::Off;
-    if (initial && loops.active() && untyped_body && sysv && image.is_elf() && !listing &&
-        !code.automatic_types && (!image.has_entry() || image.pe.entry_rva!=entry)) {
-        const auto owner=image.function_home(entry);
-        const auto &[last,tail]=*code.ops.rbegin();
-        if (owner && owner->first==entry && owner->second==*code.bound &&
-            std::uint64_t(last)+tail.ins.length==*code.bound) {
-            initial_address=InitialAddress::Prefix;
-            for (auto reg:inputs) addresses.regs[slot(reg)].base=reg;
-        }
+    if (exact_initial_owner && loops.active()) {
+        initial_address=InitialAddress::Prefix;
+        for (auto reg:inputs) addresses.regs[slot(reg)].base=reg;
     }
+    // The new address stays an observation, never a definite Pointer in
+    // State. Only the exact definition created by the witnessed LEA can
+    // connect it to a first-pass physical memory read.
+    std::map<unsigned,Pointer> initial_addresses;
     const auto track_initial=[&] {
         return initial_address==InitialAddress::Prefix || initial_address==InitialAddress::Transit ||
                initial_address==InitialAddress::Body;
@@ -3530,6 +3621,31 @@ void Project::bind_fields(const Image &image,U32 entry,FunctionCode &code,const 
                 loaded=input_slots.reload(image,entry,code,ip,op.ops[1],initial ? &loops : nullptr);
         }
         const auto address_count=addresses.rows.size();
+        if (exact_initial_owner) if (const auto *w=loops.initial_index(ip)) {
+            const auto &v=op.ops[w->operand];
+            if (w->defined) {
+                auto from=state[slot(v.mem.base)];
+                if (from.path && !from.joined && from.load && paths[from.path].addressable() &&
+                    !paths[from.path].layout && paths[from.path].parent!=Missing &&
+                    paths[fields[paths[from.path].parent].path].root &&
+                    v.mem.disp.value>=INT32_MIN && v.mem.disp.value<=INT32_MAX) {
+                    from.offset+=v.mem.disp.value;
+                    if (from.offset>=INT32_MIN && from.offset<=INT32_MAX)
+                        initial_addresses.emplace(w->defined,from);
+                }
+            } else if (!state[slot(v.mem.base)].tracked()) {
+                if (const auto it=initial_addresses.find(w->base);it!=initial_addresses.end() &&
+                    v.mem.disp.value>=INT32_MIN && v.mem.disp.value<=INT32_MAX) {
+                    const auto &from=it->second;
+                    const auto off=from.offset+v.mem.disp.value;
+                    if (off>=INT32_MIN && off<=INT32_MAX && extra->initial_reads.size()<8) {
+                        auto line=access_line(ip,paths[from.path].address()+displacement(off),v,from.load);
+                        line.text+=" (first pass, if entered)";
+                        extra->initial_reads.push_back(std::move(line));
+                    }
+                }
+            }
+        }
         if (ins.address_width==64 && !address_hint(ins) && !bit_string_index(ins,op.ops))
         for (unsigned i=0;i<ins.operand_count_visible;++i) {
             const auto &v=op.ops[i];

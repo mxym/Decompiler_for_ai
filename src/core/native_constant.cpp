@@ -17,19 +17,6 @@ bool literal_barrier(const Ins &ins,unsigned subsystem) {
            ins.mnemonic==ZYDIS_MNEMONIC_XBEGIN || terminal_instruction(ins,subsystem);
 }
 
-std::optional<U64> direct_literal(const FunctionOp &op) {
-    const auto &ins=op.ins;
-    const auto *v=op.ops;
-    if (ins.encoding!=ZYDIS_INSTRUCTION_ENCODING_LEGACY || (ins.attributes&ZYDIS_ATTRIB_HAS_LOCK) ||
-        ins.operand_count_visible!=2 || v[0].type!=ZYDIS_OPERAND_TYPE_REGISTER ||
-        (v[0].size!=32 && v[0].size!=64)) return {};
-    if (ins.mnemonic==ZYDIS_MNEMONIC_MOV && v[1].type==ZYDIS_OPERAND_TYPE_IMMEDIATE)
-        return v[1].imm.value.u&fixed_width::low(v[0].size);
-    if ((ins.mnemonic==ZYDIS_MNEMONIC_XOR || ins.mnemonic==ZYDIS_MNEMONIC_SUB) &&
-        v[1].type==ZYDIS_OPERAND_TYPE_REGISTER && v[1].reg.value==v[0].reg.value) return 0;
-    return {};
-}
-
 unsigned byte_shift(Reg r) {
     return r>=ZYDIS_REGISTER_AH && r<=ZYDIS_REGISTER_BH ? 8 : 0;
 }
@@ -292,7 +279,7 @@ struct Constants {
             return {};
         const unsigned width=v[0].size;
         const auto mask=fixed_width::low(width);
-        if (const auto n=direct_literal(op)) return Value::exact(*n);
+        if (const auto n=fixed_width::full_literal(op.ins,op.ops)) return Value::exact(*n);
         if (count==2 && m==ZYDIS_MNEMONIC_LEA && v[1].type==ZYDIS_OPERAND_TYPE_MEMORY &&
             ins.address_width==64) {
             const auto &mem=v[1].mem;
@@ -398,7 +385,7 @@ FunctionCode::KnownCall::Literals nearby_call_literals(const Image &image,const 
             if (!(requested&bit)) continue;
             requested&=~bit;
             if (&v!=operands.data() || (v.actions&ZYDIS_OPERAND_ACTION_CONDWRITE)) continue;
-            if (const auto n=direct_literal(op)) {
+            if (const auto n=fixed_width::full_literal(op.ins,op.ops)) {
                 result.mask|=bit;
                 result.values[index]=*n;
             }

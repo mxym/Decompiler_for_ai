@@ -2416,8 +2416,117 @@ def check_masked_cold_keeps_live_store_sites(exe, root):
                   (r["rva"],r["text"].split()[-1]) for r in raw["lines"]},raw
 
 
+def check_first_arrival_zero_index_read(exe, root):
+    from test_native_large_fields import elf
+
+    def fixture(bits, variant):
+        code = bytearray()
+        labels, jumps = {}, []
+        def emit(h):
+            code.extend(bytes.fromhex(h))
+        def at(k):
+            labels[k] = len(code)
+        def jump(m, k):
+            code.extend((m,0))
+            jumps.append((len(code)-1,k))
+        emit("f3 0f 1e fa 48 8b 37 48 8b 4f 08 4c 8b 4f 10 48 85 f6")
+        jump(0x74,"success")
+        emit("48 85 c9")
+        jump(0x74,"success")
+        if variant == "read cap":
+            emit("4c 8b 5f 20")  # an old, definite read unrelated to the loop proof
+        at("load")
+        emit("48 8b 7f 18 45 31 d2")
+        if variant == "different writers":
+            emit("4d 85 c9")
+            jump(0x74,"alternate")
+            emit("45 31 c0")
+            jump(0xeb,"joined")
+            at("alternate")
+            emit("45 29 c0")
+            at("joined")
+        elif variant == "partial outer":
+            emit("45 30 c0")
+        elif variant == "different value":
+            emit("41 b8 01 00 00 00")
+        elif variant == "copy":
+            emit("41 b8 00 00 00 00")
+        else:
+            emit("45 31 c0")
+        emit("66 0f ef c0")
+        at("outer")
+        if variant == "copy":
+            emit("90 4e 8d 1c c7" if bits==64 else "90 4e 8d 1c 87")
+            emit("4c 89 da")  # Consume the very same LEA definition through a copy.
+        else:
+            emit("4a 8d 14 c7" if bits==64 else "4a 8d 14 87")
+        if variant == "partial inner": emit("30 c0")
+        elif variant == "copy": emit("b8 00 00 00 00")
+        else: emit("31 c0")
+        if variant == "overwritten base": emit("30 f6")
+        at("inner")
+        if variant == "read cap":
+            for k in range(9):
+                emit(f"66 0f 2e 44 c2 {8*(k+1):02x}")  # nine actual m64 reads
+        else:
+            emit("66 0f 2e 04 c2" if bits==64 else "0f 2e 04 82")
+        jump(0x7a,"failure")
+        jump(0x74,"advance")
+        at("failure")
+        emit("31 c0 c3")
+        at("advance")
+        emit("48 83 c0 01 48 39 c1")
+        jump(0x75,"inner")
+        emit("49 83 c2 01 4d 01 c8 49 39 f2")
+        jump(0x75,"outer")
+        at("success")
+        emit("b8 01 00 00 00 c3")
+        for pc,k in jumps:
+            d=labels[k]-pc-1
+            assert -128<=d<128
+            code[pc]=d&255
+        return elf(code),0x3000+labels["load"],0x3000+labels["inner"]
+
+    path=root/"first-arrival-index.elf"
+    env=dict(os.environ,DFA_CACHE=str(root/"cache"))
+    cases=((64,"natural",1),(32,"copy",1),(64,"different writers",0),
+           (64,"partial outer",0),(64,"partial inner",0),(64,"overwritten base",0),
+           (64,"different value",0),(64,"read cap",8))
+    for bits,variant,witnesses in cases:
+        data,load,reader=fixture(bits,variant)
+        path.write_bytes(data)
+        for mode in ("--session","--session-compact"):
+            def run(*q):
+                out=subprocess.check_output([exe,path,mode,"--gpu=off"],timeout=20,env=env,
+                                            input=("".join(s+"\n" for s in q)).encode())
+                return list(map(json.loads,out.splitlines()))
+            fields,assembly,ordinary,repeat=run("fields 3000 32","function-asm 3000 64",
+                                                  "explain 3000","fields 3000 32")
+            assert fields["lines"]==repeat["lines"] and not fields["limited"],(variant,fields,repeat)
+            old_count=5 if variant=="read cap" else 4
+            assert len(fields["lines"])==old_count+witnesses,(variant,fields)
+            old=fields["lines"][:old_count]
+            assert [l["text"] for l in old[:3]]==[
+                "arg1+0x0 read64","arg1+0x8 read64","arg1+0x10 read64"],fields
+            assert "first pass, if entered" not in str(ordinary),ordinary
+            machine=[l for l in assembly["lines"] if l["text"].startswith("ucomisd " if bits==64 else "ucomiss ")]
+            assert len(machine)==(9 if variant=="read cap" else 1) and machine[0]["rva"]==reader,assembly
+            expected=[]
+            for j in range(witnesses):
+                delta=8*(j+1) if variant=="read cap" else 0
+                expected.append((machine[j]["rva"],f"*(arg1+0x18)+0x{delta:x} read{bits} "
+                                                   f"load@+0x{load:x} (first pass, if entered)"))
+            assert [(l["rva"],l["text"]) for l in fields["lines"][old_count:]]==expected,(variant,fields)
+            if witnesses:
+                cursor=12 if variant=="read cap" else old_count
+                first,tail=run(f"fields 3000 {cursor}","next")
+                assert first["limited"] and first["next_skip"]==cursor and not tail["limited"],(first,tail)
+                assert first["lines"]+tail["lines"]==fields["lines"],(first,tail,fields)
+
+
 if __name__=="__main__":
     with tempfile.TemporaryDirectory() as tmp:
+        check_first_arrival_zero_index_read(Path(sys.argv[1]).resolve(),Path(tmp))
         check_first_iteration_accesses(Path(sys.argv[1]).resolve(),Path(tmp))
         check_masked_cold_keeps_live_store_sites(Path(sys.argv[1]).resolve(),Path(tmp))
         check(Path(sys.argv[1]).resolve(),Path(tmp))
