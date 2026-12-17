@@ -2177,6 +2177,43 @@ NativeLine access_line(U32 ip,std::string text,const ZydisDecodedOperand &v,U32 
     return {ip,std::move(text)};
 }
 
+// The VEX AVX2 completion mask is an explicit vector, not an EVEX k mask.
+// The decoded memory size is one lane. Never turn the operation into a
+// contiguous field, an unconditional read, or an alias/value fact.
+std::optional<NativeLine> gather_read(U32 ip,const FunctionOp &op,const ZydisDecodedOperand &mem,
+                                      const Path &root,std::int64_t offset) {
+    const auto &ins=op.ins;
+    if (ins.meta.category!=ZYDIS_CATEGORY_AVX2GATHER || ins.encoding!=ZYDIS_INSTRUCTION_ENCODING_VEX ||
+        ins.opcode_map!=ZYDIS_OPCODE_MAP_0F38 || (ins.opcode&0xfc)!=0x90 ||
+        ins.operand_count_visible!=3 || ins.operand_count!=3 ||
+        mem.actions!=ZYDIS_OPERAND_ACTION_READ || (mem.size!=32 && mem.size!=64) ||
+        mem.element_size!=mem.size || mem.element_count!=1 ||
+        (mem.mem.scale!=1 && mem.mem.scale!=2 && mem.mem.scale!=4 && mem.mem.scale!=8)) return {};
+    const unsigned index_bits=(ins.opcode&1) ? 64 : 32;
+    const unsigned vl=ins.avx.vector_length;
+    if (vl!=128 && vl!=256) return {};
+    const unsigned lanes=vl/std::max(index_bits,unsigned(mem.size));
+    const auto &dst=op.ops[0],&mask=op.ops[2];
+    const auto vector_id=[](Reg reg,unsigned bits) -> int {
+        const auto cls=ZydisRegisterGetClass(reg);
+        if ((cls!=ZYDIS_REGCLASS_XMM && cls!=ZYDIS_REGCLASS_YMM) ||
+            ZydisRegisterGetWidth(ZYDIS_MACHINE_MODE_LONG_64,reg)<bits) return -1;
+        return ZydisRegisterGetId(reg);
+    };
+    if (dst.type!=ZYDIS_OPERAND_TYPE_REGISTER || mask.type!=ZYDIS_OPERAND_TYPE_REGISTER ||
+        dst.actions!=ZYDIS_OPERAND_ACTION_CONDREAD_WRITE || mask.actions!=ZYDIS_OPERAND_ACTION_READWRITE ||
+        dst.size!=lanes*mem.size || mask.size!=dst.size) return {};
+    const auto d=vector_id(dst.reg.value,dst.size), k=vector_id(mask.reg.value,mask.size);
+    const auto i=vector_id(mem.mem.index,lanes*index_bits);
+    if (d<0 || k<0 || i<0 || d==k || d==i || k==i) return {};
+    auto text=root.address()+"[i"+std::to_string(index_bits)+"("+ZydisRegisterGetString(mem.mem.index)+"[lane])";
+    if (mem.mem.scale!=1) text+="*"+std::to_string(mem.mem.scale);
+    text+="]"+displacement(offset)+" gather read"+std::to_string(mem.size);
+    text+=" (0.."+std::to_string(lanes)+" lanes, i"+std::to_string(mem.size)+
+        "("+ZydisRegisterGetString(mask.reg.value)+"[lane]) < 0)";
+    return NativeLine{ip,std::move(text)};
+}
+
 void append_offsets(std::string &text,const FieldOffsets &bounds,std::int64_t adjustment=0) {
     if (!bounds.count) return;
     if (adjustment) for (unsigned n=0;n<bounds.count;++n) {
@@ -2793,6 +2830,8 @@ void Project::bind_fields(const Image &image,U32 entry,FunctionCode &code,const 
     // Reuse the existing edge prepass. One exact straight-line owner is
     // sufficient here; do not manufacture a reaching version at joins.
     const bool owned_addresses=choices && image.is_elf() && sysv && !listing && !code.fragment && !code.overlap;
+    bool gather_fields=owned_addresses;
+    std::optional<bool> gather_owner;
     bool entry_addresses=owned_addresses && !code.back_edge && !code.has_targets &&
         code.ops.rbegin()->second.ins.meta.category==ZYDIS_CATEGORY_RET;
     // Only the successors of the entry block's first conditional can
@@ -2803,6 +2842,12 @@ void Project::bind_fields(const Image &image,U32 entry,FunctionCode &code,const 
     std::uint64_t address_next=entry;
     U32 fallthrough=entry;
     if (!initial && !listing) for (const auto &[ip,op]:code.ops) {
+        if (gather_fields) {
+            const auto kind=op.ins.meta.category;
+            if (op.non_branch_entry || op.remote_label || op.no_return || unknown_effect(op.ins) ||
+                kind==ZYDIS_CATEGORY_CALL || ((kind==ZYDIS_CATEGORY_COND_BR || kind==ZYDIS_CATEGORY_UNCOND_BR) &&
+                    (!op.direct || !op.destination))) gather_fields=false;
+        }
         if (entry_addresses) {
             const auto kind=op.ins.meta.category;
             entry_addresses=ip==address_next && !op.incoming && !op.non_branch_entry && !op.remote_label &&
@@ -3151,6 +3196,27 @@ void Project::bind_fields(const Image &image,U32 entry,FunctionCode &code,const 
                 addresses.observe(ip,op,v,false,true);
             auto ptr=state[base];
             if (ptr.path && !paths[ptr.path].addressable()) ptr={};
+            if (v.mem.type==ZYDIS_MEMOP_TYPE_VSIB) {
+                // Use only the live definite base from this pass. A
+                // secondary entry, loaded base or join cannot substitute
+                // for an entry argument. The index and mask stay at ip.
+                if (gather_fields && i==1 && ptr.path && ptr.path<=inputs.size() &&
+                    paths[ptr.path].root && !ptr.load && !ptr.joined &&
+                    v.mem.base!=ZYDIS_REGISTER_RSP && v.mem.base!=ZYDIS_REGISTER_RBP) {
+                    const auto offset=ptr.offset+v.mem.disp.value;
+                    if (offset>=INT32_MIN && offset<=INT32_MAX)
+                        if (auto row=gather_read(ip,op,v,paths[ptr.path],offset)) {
+                            if (!gather_owner) {
+                                const auto owner=image.function_home(entry);
+                                const auto &[last,tail]=*code.ops.rbegin();
+                                gather_owner=owner && owner->first==entry && owner->second==*code.bound &&
+                                    std::uint64_t(last)+tail.ins.length==*code.bound;
+                            }
+                            if (*gather_owner) output.push_back(std::move(*row));
+                        }
+                }
+                continue;
+            }
             // Only revisit functions with an unbound memory base.
             // A proven array already accounts for every iteration.
             if (loop && !initial && !ptr.path && !ptr.joined && v.mem.type==ZYDIS_MEMOP_TYPE_MEM &&

@@ -1226,6 +1226,60 @@ def check_entry_index_addresses(exe, root):
             assert not unowned["lines"], unowned
 
 
+def check_gather_fields(exe, root):
+    """A memory lane is a conditional observation, not a contiguous field."""
+    path = root/"gather_table.elf"
+    dps = "c4 e2 65 92 0c 87"
+    cases = [
+        ("f32", dps, 0, "arg1[i32(ymm0[lane])*4]+0x0 gather read32 (0..8 lanes, i32(ymm3[lane]) < 0)"),
+        ("dword_copy_offset", "48 89 f9 48 8d 49 18 c4 e2 65 90 4c 81 f8", 7,
+         "arg1[i32(ymm0[lane])*4]+0x10 gather read32 (0..8 lanes, i32(ymm3[lane]) < 0)"),
+        ("f64_dword_index", "48 89 f9 c4 e2 8d 92 24 d9", 3,
+         "arg1[i32(xmm3[lane])*8]+0x0 gather read64 (0..4 lanes, i64(ymm14[lane]) < 0)"),
+        ("dword_qword_index", "c4 e2 65 91 0c 87", 0,
+         "arg1[i64(ymm0[lane])*4]+0x0 gather read32 (0..4 lanes, i32(xmm3[lane]) < 0)"),
+        ("qword_xmm", "c4 e2 e1 91 0c c7", 0,
+         "arg1[i64(xmm0[lane])*8]+0x0 gather read64 (0..2 lanes, i64(xmm3[lane]) < 0)"),
+        ("k_mask", "62 f2 7d 49 92 0c 87", 0, ""),
+        ("addr32", "67 "+dps, 0, ""),
+        ("fs", "64 "+dps, 0, ""),
+        ("different_roots", "85 d2 74 03 48 89 f7 "+dps, 7, ""),
+        ("partial_base", "40 88 f7 "+dps, 3, ""),
+        ("narrow_base", "89 f7 "+dps, 2, ""),
+        ("no_base", "c4 e2 65 92 0c 85 20 00 00 00", 0, ""),
+    ]
+    for name, encoding, at, row in cases:
+        before, after = bytes.fromhex("8b 46 04"), bytes.fromhex("89 06 c3")
+        body = bytes.fromhex(encoding)
+        code = before + body + after
+        data = framed()
+        data[0x230:0x230+len(code)] = code
+        struct.pack_into("<I", data, 0x334, len(code))
+        path.write_bytes(data)
+        rva = 0x1030 + len(before) + at
+        first, raw, explain, warm = index_views(exe, path, "fields 1030", "function-asm 1030 32",
+                                                "explain 1030", "fields 1030")
+        expected = [{"rva": 0x1030, "text": "arg2+0x4 read32"}]
+        if row:
+            expected.append({"rva": rva, "text": row})
+        expected.append({"rva": 0x1030+len(before)+len(body), "text": "arg2+0x0 write32"})
+        assert not first["limited"] and first == warm and first["lines"] == expected, (name, first, expected)
+        assert "gather read" not in str(explain) and not raw["limited"], (name, explain, raw)
+        source = next(r for r in raw["lines"] if r["rva"] == rva)
+        assert "gather" in source["text"], (name, source)
+        if row:
+            page, second, third, again, middle, anchor = index_views(
+                exe, path, "fields 1030 1", "next", "next", "fields 1030 1", "next", "asm @1 1")
+            assert not third["limited"] and page["lines"] + second["lines"] + third["lines"] == expected, (
+                name, page, second, third)
+            assert again == page and middle == second and anchor["lines"] == [source], (name, again, middle, anchor)
+        if name == "f32":
+            struct.pack_into("<H", data, 56, 3)  # Drop the GNU_EH_FRAME owner.
+            path.write_bytes(data)
+            unowned, = index_views(exe, path, "fields 1030")
+            assert "gather read" not in str(unowned), unowned
+
+
 def check_overlapping_extensions(exe, root):
     """Storage overlap is not uncertainty about a specific load opcode."""
     path = root/"overlapping_extensions.elf"
@@ -1557,6 +1611,7 @@ def check(exe, root):
     check_computed_addresses(exe, root)
     check_entry_index_addresses(exe, root)
     check_overlapping_extensions(exe, root)
+    check_gather_fields(exe, root)
     check_unique_entry_arms(exe, root)
     check_initial_full_width_addresses(exe, root)
     check_index_arithmetic(exe, root)
