@@ -18,12 +18,12 @@ struct ReturnPaths {
     std::array<std::uint16_t,256> owner{};
     std::array<NativeLine,depth> branches;
     unsigned mask=0,count=0;
-    bool defined=false;
+    bool defined=false,zero_extend_al=false;
     bool taken(unsigned step) const { return mask & (1u<<(depth-1-step)); }
     bool next() {
         mask+=1u<<(depth-count);
         count=0;
-        defined=false;
+        defined=zero_extend_al=false;
         return mask<(1u<<depth);
     }
 };
@@ -976,6 +976,11 @@ CallEffect call_effect(const Decoder &decoder,const Image &image,std::uint32_t i
     auto &path=site ? site->path : local_path;
     unsigned first_write=48,last_write=0;
     unsigned defined_bytes=0,changed_bytes=0;
+    // Route-local EAX proof, separate from ordinary call effects.
+    enum class ZeroTail { Unknown, ZeroEax, SetAl };
+    auto zero_tail=ZeroTail::Unknown;
+    const bool trace_eax=site && site->route && root==ZYDIS_REGISTER_RAX && result_bytes==15;
+    if (trace_eax) site->route->zero_extend_al=false;
     unsigned literal_writes=0;
     LiteralWrite candidate;
     if (literal) {
@@ -1094,7 +1099,10 @@ CallEffect call_effect(const Decoder &decoder,const Image &image,std::uint32_t i
             if (site) {
                 site->returned=true; site->ret=n;
                 site->changed=changed_bytes&result_bytes; site->defined=defined_bytes&result_bytes;
-                if (site->route) site->route->defined=site->defined==result_bytes;
+                if (site->route) {
+                    site->route->defined=site->defined==result_bytes;
+                    site->route->zero_extend_al=trace_eax && site->route->defined && zero_tail==ZeroTail::SetAl;
+                }
             }
             if (first_write==48 || (saved && restores_input(decoder,image,leaf,first_write,last_write,root))) {
                 if (literal && op.ins.operand_width==64) *literal=candidate;
@@ -1130,6 +1138,19 @@ CallEffect call_effect(const Decoder &decoder,const Image &image,std::uint32_t i
                     defined_bytes|=write.affected;
                 }
             } else if (vector<0 && root!=ZYDIS_REGISTER_NONE && writes(v,root)) {
+                if (trace_eax) {
+                    const bool plain=i==0 && (v.actions&ZYDIS_OPERAND_ACTION_WRITE) &&
+                                     !(v.actions&ZYDIS_OPERAND_ACTION_CONDWRITE);
+                    if (plain && v.reg.value==ZYDIS_REGISTER_EAX &&
+                        op.ins.mnemonic==ZYDIS_MNEMONIC_XOR && op.ins.operand_count_visible==2 &&
+                        op.op[1].type==ZYDIS_OPERAND_TYPE_REGISTER && op.op[1].reg.value==v.reg.value)
+                        zero_tail=ZeroTail::ZeroEax;
+                    else if (plain && v.reg.value==ZYDIS_REGISTER_AL &&
+                             op.ins.meta.category==ZYDIS_CATEGORY_SETCC && zero_tail!=ZeroTail::Unknown)
+                        zero_tail=ZeroTail::SetAl;
+                    else
+                        zero_tail=ZeroTail::Unknown;
+                }
                 if (!saved && !result_bytes) return CallEffect::Unproved;
                 if (result_bytes) {
                     const unsigned zeroed=v.reg.value==ZYDIS_REGISTER_EAX ? 0xf0 : 0;
@@ -2346,6 +2367,7 @@ static std::optional<NativeAnswer> conditional_returns(const Image &image,std::u
             else if (prior->text!=branch.text) return {};
         }
         auto &first=value.lines[1].text;
+        if (route.zero_extend_al) prefix+=" (EAX = zero_extend(AL))";
         first.replace(0,first.starts_with("callee: ") ? 8 : 0,prefix+": ");
         // Several fields can share the same caller-side pointer chain.
         // Keep every distinct instruction address and link each use to the
@@ -2740,7 +2762,9 @@ static NativeAnswer local_query_body(const Image &image, NativeMode mode, std::u
                     }
                     // Each callee keeps its own frame until an input is
                     // translated back to its physical location at CALL.
-                    auto value=local_query(image,mode,site.path.front(),site.path[site.ret],ZydisRegisterGetString(wanted),
+                    const auto callee_reg=wanted==ZYDIS_REGISTER_EAX && site.route && site.route->zero_extend_al
+                        ? ZYDIS_REGISTER_AL : wanted;
+                    auto value=local_query(image,mode,site.path.front(),site.path[site.ret],ZydisRegisterGetString(callee_reg),
                                            limit,std::span(site.path).first(site.ret),false,&source);
                     const auto input=source.pending.empty() ? ZYDIS_REGISTER_NONE : gpr(source.pending);
                     if (value.lines.empty() || !value.error.empty()) return out;

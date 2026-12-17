@@ -417,6 +417,38 @@ def check_ymm_stack_witness(exe, path):
             assert not witnesses, (name,reply)
 
 
+def check_eax_return_paths(exe, path):
+    # Two distinct SETcc arms first define EAX, then replace just AL.
+    helper = bytes.fromhex("85 c9 74 09 31 c0 83 fa 25 0f 94 c0 c3 "
+                           "31 c0 83 fa 17 0f 95 c0 c3")
+    # First arm unchanged; second arm has nonzero AH and cannot certify EAX.
+    other = helper[:13] + bytes.fromhex("31 c0 b4 01 83 fa 17 0f 95 c0 c3")
+    callers = [bytes.fromhex(f"ba {value:02x} 00 00 00 e8 00 00 00 00 85 c0 c3")
+               for value in (17, 53, 17)]
+    data, starts = program([*callers, helper, other])
+    for caller, target in zip(starts[:3], (starts[3], starts[3], starts[4])):
+        struct.pack_into("<i", data, 0x200+caller-0x1000+6, target-caller-10)
+    path.write_bytes(data)
+    regs = ("eax", "al", "ax", "rax", "ah")
+    commands = [f"origin {caller+10:x},{reg}" for caller in starts[:3] for reg in regs]
+    answers = session(exe, path, *commands)
+    marker = " (EAX = zero_extend(AL))"
+    for ordinal, caller in enumerate(starts[:3]):
+        eax, al, ax, rax, ah = answers[ordinal*len(regs):(ordinal+1)*len(regs)]
+        assert eax["lines"][0]["rva"] == al["lines"][0]["rva"] == caller+5
+        assert "conditional return candidates" in al["scope"], al
+        assert all(marker not in str(row) for row in (al, ax, rax, ah))
+        if ordinal == 2:
+            assert "callee result unresolved" in eax["scope"] and marker not in str(eax), eax
+            continue
+        assert "conditional return candidates" in eax["scope"] and not eax["limited"], eax
+        assert sum(line.count(marker) for line in text(eax)) == 2, eax
+        assert [line.replace(marker, "") for line in text(eax)] == text(al), (eax, al)
+        assert [line["rva"] for line in eax["lines"]] == [line["rva"] for line in al["lines"]]
+        assert f"mov edx, 0x{(17,53)[ordinal]:02X}" in str(al), al
+    assert answers == session(exe, path, *reversed(commands))[::-1]
+
+
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as tmp:
         exe = Path(sys.argv[1]).resolve()
@@ -429,4 +461,5 @@ if __name__ == "__main__":
         check_leave_stack_source(exe, Path(tmp)/"leave-stack.elf")
         check_leave_stack_edges(exe, Path(tmp)/"leave-edges.elf")
         check_ymm_stack_witness(exe, Path(tmp)/"ymm-stack.elf")
+        check_eax_return_paths(exe, Path(tmp)/"eax-return.dll")
     print("[PASS] cross-block stack origins, loop stores and helper frame effects")
