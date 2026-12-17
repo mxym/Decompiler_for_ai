@@ -184,6 +184,89 @@ def rich_cycle_with_late_small_switch(exe, path):
         assert any("switch (ecx " in row["text"] for row in first["lines"]), first
 
 
+def rotated_loop_entry(exe, path):
+    # Rotate the layout, not the program: the ordinary entry is after the
+    # physical target of the backward branch.
+    prefix = bytes.fromhex("83 c0 01 c1 c8 03") * 64
+    for shape in ("single", "double", "nested", "acyclic"):
+        code = bytearray(prefix)
+        labels, fixes = {}, []
+
+        def label(name):
+            labels[name] = len(code)
+
+        def emit(raw):
+            code.extend(bytes.fromhex(raw))
+
+        def jump(opcode, name):
+            emit(opcode)
+            fixes.append((len(code), name))
+            code.append(0)
+
+        if shape == "acyclic":
+            jump("eb", "work")
+            label("store")
+            emit("b8 03 00 00 00 c3")
+            label("work")
+            emit("85 c9")
+            label("latch")
+            jump("75", "store")
+            emit("b8 07 00 00 00 c3")
+        else:
+            if shape == "double":
+                emit("45 85 c0")
+                jump("74", "store")
+            jump("eb", "work")
+            label("store")
+            emit("01 d0 ff c9")
+            jump("74", "exit")
+            label("work")
+            if shape == "nested":
+                emit("85 f6")
+                jump("74", "apply")
+                label("inner")
+                emit("ff ce")
+                jump("75", "inner")
+            label("apply")
+            emit("6b d2 03 31 d0")
+            label("latch")
+            jump("eb", "store")
+            label("exit")
+            emit("c3")
+        for i, name in fixes:
+            code[i] = (labels[name] - i - 1) & 0xff
+        path.write_bytes(program([bytes(code)])[0])
+        for compact in (False, True):
+            if shape == "acyclic":
+                page, = query(exe, path, "explain entry", compact=compact)
+                assert "outline_rows" not in page, page
+                continue
+            head, work, latch = (0x1000 + labels[n] for n in ("store", "work", "latch"))
+            anchor = work if shape == "single" else head
+            description = (f"CFG cycle: entry +0x{work:x}; back from +0x{latch:x} to +0x{head:x}"
+                           if shape == "single" else f"CFG cycle: back from +0x{latch:x}")
+            page, continuation, again, fragment, by_address, second = query(
+                exe, path, "explain entry", "next", "explain entry", "explain @1",
+                f"explain entry 12 0 0x{anchor:x}", "explain entry 12 11", compact=compact)
+            pages = (page, continuation, again, fragment, by_address, second)
+            if compact:
+                assert [p.get("scope_ref") for p in pages] == [None, "prev", "prev", None, "prev", None]
+                scope = None
+                for p in pages:
+                    if p.pop("scope_ref", None) == "prev":
+                        assert "scope" not in p and scope is not None
+                        p["scope"] = scope
+                    else:
+                        scope = p["scope"]
+            else:
+                assert all("scope" in p and "scope_ref" not in p for p in pages)
+            assert page == again and page["outline_rows"] == 1 and page["next_skip"] == 11
+            assert page["lines"][0] == {"rva": anchor, "text": description}, page
+            assert fragment == by_address and fragment["lines"][0]["rva"] == anchor
+            assert "outline_rows" not in fragment and "outline_rows" not in by_address
+            assert continuation == second, continuation
+
+
 def rich_cycle(exe, path):
     prefix = bytes.fromhex("83 c0 01 c1 c8 03") * 64
     head = 0x1000 + len(prefix) + 4
@@ -304,6 +387,7 @@ def run(exe, path):
     table_preview(exe, path)
     edge_return(exe, path)
     rich_cycle(exe, path)
+    rotated_loop_entry(exe, path)
     supplement(exe, path)
     rich_cycle_with_late_small_switch(exe, path)
     for n in (4096, 4097):

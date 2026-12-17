@@ -373,9 +373,9 @@ struct FunctionBody {
     bool alternatives_checked = false;
     bool dedent = false;
     std::optional<bool> prefer_assembly;
-    // Final compact layout only: {head, latch}, {0,0} for no evidence.
+    // Final compact layout only: {anchor, physical target, latch}.
     // Invalidated with the body, not shared across images or fragments.
-    std::optional<std::array<std::uint32_t,2>> preview_cycle;
+    std::optional<std::array<std::uint32_t,3>> preview_cycle;
     // Most requests can share one plan. When explain has proved a
     // comparison dead across calls, keep the explicit flag writes in
     // decompile on an independent entry of the same bounded LRU.

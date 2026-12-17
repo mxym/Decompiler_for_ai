@@ -2,11 +2,102 @@
 #include "native_function.hpp"
 
 namespace dfa::native {
+// Optional presentation refinement for small, closed ordinary CFGs. The
+// old physically witnessed backward edge is not changed or reinterpreted.
+inline std::uint32_t cycle_entry(const FunctionCode &code,std::uint32_t start,
+                                 std::uint32_t head,std::uint32_t latch) {
+    if (code.ops.size()>512 || code.ops.begin()->first!=start || !code.switches.empty()) return head;
+    constexpr unsigned missing=UINT32_MAX;
+    struct Site {
+        std::uint32_t ip;
+        std::array<unsigned,2> successors{missing,missing};
+        std::vector<unsigned> predecessors;
+        bool call=false;
+    };
+    std::vector<Site> graph;
+    graph.reserve(code.ops.size());
+    for (const auto &[ip,op]:code.ops) {
+        if (ip!=start && op.non_branch_entry) return head;
+        graph.push_back({ip});
+    }
+    const auto find=[&](std::uint32_t ip) {
+        const auto it=std::lower_bound(graph.begin(),graph.end(),ip,
+            [](const auto &slot,auto rva){return slot.ip<rva;});
+        return it!=graph.end() && it->ip==ip ? static_cast<unsigned>(it-graph.begin()) : missing;
+    };
+    const auto link=[&](unsigned from,unsigned to) {
+        if (to==missing) return false;
+        auto &list=graph[from].successors;
+        if (list[0]==to) return true;
+        list[list[0]==missing ? 0 : 1]=to;
+        graph[to].predecessors.push_back(from);
+        return true;
+    };
+    unsigned i=0;
+    for (const auto &[ip,op]:code.ops) {
+        const auto at=i++;
+        const auto cat=op.ins.meta.category;
+        graph[at].call=cat==ZYDIS_CATEGORY_CALL;
+        if (cat==ZYDIS_CATEGORY_COND_BR || cat==ZYDIS_CATEGORY_UNCOND_BR) {
+            if (!op.direct || !op.destination || !op.ins.raw.imm[0].is_relative ||
+                !link(at,find(*op.direct))) return head;
+            if (cat==ZYDIS_CATEGORY_UNCOND_BR) continue;
+        }
+        if (op.no_return || terminal_instruction(op.ins,0)) continue;
+        const auto next=std::uint64_t(ip)+op.ins.length;
+        if (next>UINT32_MAX || i==graph.size() || graph[i].ip!=next || !link(at,i)) return head;
+    }
+    const auto walk=[&](unsigned from,bool reverse) {
+        std::vector<bool> seen(graph.size());
+        std::vector<unsigned> todo{from};
+        seen[from]=true;
+        for (std::size_t j=0;j<todo.size();++j) {
+            const auto &node=graph[todo[j]];
+            const auto visit=[&](unsigned v) {
+                if (v!=missing && !seen[v]) {seen[v]=true;todo.push_back(v);}
+            };
+            if (reverse) for (auto v:node.predecessors) visit(v);
+            else for (auto v:node.successors) visit(v);
+        }
+        return seen;
+    };
+    const auto h=find(head),tail=find(latch);
+    if (h==missing || tail==missing) return head;
+    const auto reach=walk(0,false),from=walk(h,false),to=walk(h,true);
+    if (!reach[h] || !from[tail] || !to[tail]) return head;
+    const auto inside=[&](unsigned v){return from[v] && to[v];};
+    if (inside(0)) return head;
+    unsigned entry=missing,total=0;
+    for (unsigned v=0;v<graph.size();++v) {
+        if (!inside(v)) continue;
+        if (graph[v].call) return head;
+        ++total;
+        for (auto u:graph[v].predecessors) {
+            if (!reach[u] || inside(u)) continue;
+            if (entry!=missing && entry!=v) return head;
+            entry=v;
+        }
+    }
+    if (entry==missing || entry==h || graph[entry].ip<head || graph[entry].ip>latch) return head;
+    // If another cycle survives removal of the entry, this could be
+    // an enclosing SCC. Do not replace an inner-loop bookmark.
+    std::vector<unsigned> degree(graph.size()), ready;
+    for (unsigned v=0;v<graph.size();++v) {
+        if (!inside(v) || v==entry) continue;
+        for (auto u:graph[v].predecessors) if (u!=entry && inside(u)) ++degree[v];
+        if (!degree[v]) ready.push_back(v);
+    }
+    for (std::size_t j=0;j<ready.size();++j)
+        for (auto v:graph[ready[j]].successors)
+            if (v!=missing && v!=entry && inside(v) && !--degree[v]) ready.push_back(v);
+    return ready.size()+1==total ? graph[entry].ip : head;
+}
+
 // Only physical instructions prove a cycle. The compact row layout is used
 // separately to decide whether a shortcut buys anything over one "next".
 // An existing table outline takes priority at the caller. Do not compete
 // with uncertain dispatch or a table in the initial reading window.
-inline std::array<std::uint32_t,2> cycle_rvas(const FunctionCode &code,FunctionBody &body) {
+inline std::array<std::uint32_t,3> cycle_rvas(const FunctionCode &code,FunctionBody &body,std::uint32_t start) {
     if (!code.back_edge || !code.bound || code.inferred || code.fragment || code.windowed ||
         code.overlap || !code.partial.empty() || code.resume_rva ||
         !code.jumps.empty()) return {};
@@ -63,15 +154,24 @@ inline std::array<std::uint32_t,2> cycle_rvas(const FunctionCode &code,FunctionB
             latch=found->second;
         }
     }
-    return {head,latch};
+    auto target=head;
+    if (latch && !body.split_entry) {
+        const auto entry=cycle_entry(code,start,head,latch);
+        for (auto i=visible;entry!=head && i<size;++i)
+            if (anchor(i)==entry) {target=entry;break;}
+    }
+    return {target,head,latch};
 }
 
-inline std::optional<NativeLine> rich_cycle(const FunctionCode &code,FunctionBody &body) {
+inline std::optional<NativeLine> rich_cycle(const FunctionCode &code,FunctionBody &body,std::uint32_t start) {
     // Only called after all first-Explain layout changes. The row text
     // is deliberately not cached: annotations belong to each answer.
-    if (!body.preview_cycle) body.preview_cycle=cycle_rvas(code,body);
-    const auto [head,latch]=*body.preview_cycle;
+    if (!body.preview_cycle) body.preview_cycle=cycle_rvas(code,body,start);
+    const auto [anchor,head,latch]=*body.preview_cycle;
     if (!latch) return {}; // A backward edge has latch > head, even for head 0.
+    if (anchor!=head)
+        return NativeLine{anchor,"CFG cycle: entry +0x"+hex_rva(anchor)+
+                                 "; back from +0x"+hex_rva(latch)+" to +0x"+hex_rva(head)};
     return NativeLine{head,"CFG cycle: back from +0x"+hex_rva(latch)};
 }
 } // namespace dfa::native
