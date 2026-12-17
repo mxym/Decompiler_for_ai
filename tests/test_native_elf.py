@@ -541,6 +541,34 @@ def check_scalar_compare_elf(exe, path, env, query):
         assert term in str(ordinary) and suffix not in str(ordinary), ordinary
 
 
+    # The f32 case retains the single real unordered-capable CMP + Jcc,
+    # not a folded SETcc/multiple read, before two independent writes.
+    data = scalar_elf(32)
+    code = bytes.fromhex("0f 2f 05 11100000 73 07 89 0f 89 4f 04 31 c0 c3")
+    data[0x1000:0x1000+len(code)] = code
+    for table in (0x400, 0x500):
+        struct.pack_into("<Q", data, table+24+16, len(code))
+    struct.pack_into("<f", data, 0x2018, 32767.0)
+    path.write_bytes(data)
+    predicate = "if (!(xmm0.f32 >= f32[image+0x2018])) {"
+    plain = query("--explain=1000")
+    assert not plain["limited"] and predicate+" /* file 32767 */" in str(plain), plain
+    raw = query("--function-asm=1000")
+    assert raw["lines"][0]["rva"] == 0x1000 and raw["lines"][0]["text"].startswith("comiss "), raw
+    assert raw["lines"][1]["rva"] == 0x1007 and "/* file" not in str(raw), raw
+    assert "/* file" not in str(query("--decompile=1000"))
+    compact = subprocess.check_output([exe, path, "--session-compact", "--gpu=off"],
+                                      input=b"explain 1000\n", timeout=30, env=env)
+    assert b"/* file" not in compact and b"0x2018" in compact, compact
+    for off, fmt, value in ((0x2018, "I", 0x7fc00001), (0x2040, "Q", 0x2018),
+                            (64+56*2+4, "I", 6)):
+        variant = bytearray(data)
+        struct.pack_into("<"+fmt, variant, off, value)
+        path.write_bytes(variant)
+        seen = query("--explain=1000")
+        assert predicate in str(seen) and "/* file" not in str(seen), seen
+
+
 def check_file_bits_elf(exe, path, env, query):
     def make(bits, consume="sign", *, relocated=False):
         data = scalar_elf(bits)

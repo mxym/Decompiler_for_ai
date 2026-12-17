@@ -3030,19 +3030,19 @@ std::optional<SharedPrefix> shared_prefix(const Image &image,const FunctionCode 
     return SharedPrefix{std::move(common),std::move(guard),capture ? std::move(test) : std::string{}};
 }
 
-enum class Fp64ComparisonInput : std::uint8_t { Unproved, Register, RipMemory };
+enum class FpComparisonInput : std::uint8_t { Unproved, Register, RipMemory };
 
-Fp64ComparisonInput fp64_comparison_input(const FunctionOp &op) {
-    using Input=Fp64ComparisonInput;
+FpComparisonInput fp_comparison_input(const FunctionOp &op,unsigned bits=64) {
+    using Input=FpComparisonInput;
     const auto &ins=op.ins;
-    if (scalar_compare_width(ins.mnemonic)!=64 || ins.encoding!=ZYDIS_INSTRUCTION_ENCODING_LEGACY ||
+    if (scalar_compare_width(ins.mnemonic)!=bits || ins.encoding!=ZYDIS_INSTRUCTION_ENCODING_LEGACY ||
         (ins.attributes&(special_prefix|ZYDIS_ATTRIB_HAS_SEGMENT)) || !visible_data(ins) ||
         ins.operand_count_visible!=2 || op.names || op.non_branch_entry || !xmm_operand(op.ops[0]))
         return Input::Unproved;
     const auto &src=op.ops[1];
     if (xmm_operand(src)) return Input::Register;
     if (ins.address_width!=64 || ins.raw.disp.size!=32 ||
-        src.type!=ZYDIS_OPERAND_TYPE_MEMORY || src.size!=64 || src.actions!=ZYDIS_OPERAND_ACTION_READ ||
+        src.type!=ZYDIS_OPERAND_TYPE_MEMORY || src.size!=bits || src.actions!=ZYDIS_OPERAND_ACTION_READ ||
         src.mem.type!=ZYDIS_MEMOP_TYPE_MEM || src.mem.base!=ZYDIS_REGISTER_RIP ||
         src.mem.index!=ZYDIS_REGISTER_NONE || src.mem.segment!=ZYDIS_REGISTER_DS)
         return Input::Unproved;
@@ -3164,7 +3164,7 @@ void compact_labels(const Image &image,const FunctionCode &code,FunctionBody &bo
                 const auto row_id=body.rows.size()+body.alternatives.size();
                 if (set && distance==1 && !capture && image.is_elf() && !image.project &&
                     comparison_file_context(code) &&
-                    fp64_comparison_input(*label.op)==Fp64ComparisonInput::RipMemory)
+                    fp_comparison_input(*label.op)==FpComparisonInput::RipMemory)
                     body.file_compare_sets.push_back(row_id);
                 index[i+distance]=row_id;
                 body.alternatives.push_back(std::move(row));
@@ -3766,7 +3766,7 @@ bool scalar_arithmetic_file_source(const FunctionOp &op) {
 std::optional<NativeSymbols::FileScalar> comparison_file_scalar(
     const Image &image,const FunctionCode &code,const FunctionBody &body,
     const BodyRow &row,std::size_t row_id) {
-    using Input=Fp64ComparisonInput;
+    using Input=FpComparisonInput;
     if (row.compact_count!=1 || row.count!=1 || row.compact_label || !comparison_file_context(code))
         return {};
     auto at=code.ops.find(row.rva), end=code.ops.end(), read=end;
@@ -3775,7 +3775,7 @@ std::optional<NativeSymbols::FileScalar> comparison_file_scalar(
         // The folded SETcc row already uses the decoded writer's PC.
         // Another text row at that PC is not evidence for this read.
         if (!std::binary_search(body.file_compare_sets.begin(),body.file_compare_sets.end(),row_id) ||
-            fp64_comparison_input(at->second)!=Input::RipMemory || code.transfers.contains(at->first))
+            fp_comparison_input(at->second)!=Input::RipMemory || code.transfers.contains(at->first))
             return {};
         read=at;
     } else {
@@ -3785,7 +3785,11 @@ std::optional<NativeSymbols::FileScalar> comparison_file_scalar(
             owner.pair!=FunctionOp::Single) return {};
         for (unsigned i=0;i<owner.comparisons;++i) {
             if (code.transfers.contains(at->first)) return {};
-            const auto input=fp64_comparison_input(at->second);
+            // Single original f32 compare + Jcc only. Keep the folded
+            // SETcc and existing multi-comparison evidence f64-only.
+            const auto bits=owner.comparisons==1 &&
+                scalar_compare_width(at->second.ins.mnemonic)==32 ? 32u : 64u;
+            const auto input=fp_comparison_input(at->second,bits);
             if (input==Input::Unproved || (input==Input::RipMemory && read!=end)) return {};
             if (input==Input::RipMemory) read=at;
             const auto cmp=at++;
