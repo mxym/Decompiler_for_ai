@@ -3732,6 +3732,23 @@ std::string render_condition(const Image &image, const FunctionCode &code, const
                      "{" : transfer(op, compact));
 }
 
+// The arithmetic itself consumes this scalar. Unlike a prior MOV load,
+// this does not need a later-use witness, but it still needs the same
+// file-backed scalar proof at the sole original memory operand.
+bool scalar_arithmetic_file_source(const FunctionOp &op) {
+    const auto &ins=op.ins;
+    if (!scalar_update(ins.mnemonic) || ins.encoding!=ZYDIS_INSTRUCTION_ENCODING_LEGACY ||
+        (ins.attributes&(special_prefix|ZYDIS_ATTRIB_HAS_SEGMENT)) || !visible_data(ins) ||
+        ins.operand_count_visible!=2 || ins.address_width!=64 || ins.raw.disp.size!=32 || op.folded)
+        return false;
+    const auto &dst=op.ops[0],&src=op.ops[1];
+    return xmm_operand(dst) && dst.actions==ZYDIS_OPERAND_ACTION_READWRITE &&
+           src.type==ZYDIS_OPERAND_TYPE_MEMORY && src.actions==ZYDIS_OPERAND_ACTION_READ &&
+           src.mem.type==ZYDIS_MEMOP_TYPE_MEM && src.mem.base==ZYDIS_REGISTER_RIP &&
+           src.mem.index==ZYDIS_REGISTER_NONE && src.mem.segment==ZYDIS_REGISTER_DS &&
+           (src.size==32 || src.size==64) && src.element_size==src.size;
+}
+
 // Only annotate a row with one unambiguous original m64 read.
 // A grouped branch must still own every comparison in execution order.
 std::optional<NativeSymbols::FileScalar> comparison_file_scalar(
@@ -5515,9 +5532,10 @@ NativeAnswer body_page(const Image &image, const FunctionCode &code, FunctionBod
             else line.text+=part;
             // Keep the shared render cache and the page/assembly cost unchanged.
             if (mode==NativeMode::Explain && !format.terse &&
-                row.kind==BodyRowKind::Statement && row.op && row.op->scalar_input &&
+                row.kind==BodyRowKind::Statement && row.op &&
                 row.count==1 && row.compact_count==1 && !row.compact_exit() && !row.compact_label &&
                 !image.project && image.is_elf() && !row.op->names &&
+                (row.op->scalar_input || scalar_arithmetic_file_source(*row.op)) &&
                 image.symbols->scalar_candidate(image) && !code.transfers.contains(row.rva)) {
                 const auto it=code.ops.find(row.rva);
                 if (it==code.ops.end() || &it->second!=row.op) return;

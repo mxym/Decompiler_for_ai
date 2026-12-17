@@ -611,6 +611,68 @@ def check_file_bits_elf(exe, path, env, query):
             k: v for k, v in ordinary.items() if k != "lines"}, blocked
 
 
+def check_scalar_arithmetic_elf(exe, path, env, query):
+    def make(bits, form="scalar", rejected=None):
+        data = scalar_elf(bits)
+        prefix = "f3" if bits == 32 else "f2"
+        inst = {
+            "scalar": prefix+" 0f 5c 05 03 10 00 00",
+            "vex": "c5 fb 5c 05 03 10 00 00",
+            "packed": "66 0f 5c 05 03 10 00 00",
+            "indexed": "f2 0f 5c 04 87",
+        }[form]
+        # The early return bypasses the arithmetic. Keep the exact access
+        # in its guarded body, rather than promoting it above the branch.
+        code = bytes.fromhex("85 ff 75 01 c3 "+inst+" c3")
+        data[0x1000:0x1020] = code.ljust(32, b"\x90")
+        for table in (0x400, 0x500):
+            struct.pack_into("<Q", data, table+40, len(code))
+        if rejected == "nan":
+            struct.pack_into("<Q", data, 0x2010, 0x7ff8000000000001)
+        if rejected == "relocated":
+            struct.pack_into("<Q", data, 0x2040, 0x2010)
+        if rejected == "writable":
+            # The constant remains mapped and readable, but is writable.
+            struct.pack_into("<I", data, 64+56*2+4, 6)
+        if rejected == "segment_end":
+            # Only the first four bytes are in the mapped read-only load.
+            struct.pack_into("<i", data, 0x1009, 0x20fc-0x100d)
+            struct.pack_into("<d", data, 0x20fc, -1.75)
+        return data
+
+    for bits, val in ((32, "0.125"), (64, "-1.75")):
+        path.write_bytes(make(bits))
+        term = f"xmm0.f{bits}-=f{bits}[image+0x2010]"
+        suffix = " /* file "+val+" */"
+        ordinary = query("--explain=1000", "--gpu=off")
+        assert ordinary["lines"] == [{"rva": 0x1000, "text":
+                                      "if (edi) {\n "+term+suffix+"\n ret\n}\nret"}], ordinary
+        assert not ordinary["limited"], ordinary
+        exact = query("--explain=1000", "--native-limit=1", "--native-skip=1", "--gpu=off")
+        assert exact["lines"][0]["rva"] == 0x1005 and exact["lines"][0]["text"].strip() == term+suffix, exact
+        raw = query("--function-asm=1000", "--gpu=off")
+        raw_read, = [x for x in raw["lines"] if x["rva"] == 0x1005]
+        assert raw_read["text"] == ("subss" if bits == 32 else "subsd")+" xmm0, [0x0000000000002010]", raw
+        assert "/* file" not in str(raw) and "/* file" not in str(query("--decompile=1000", "--gpu=off"))
+        compact = subprocess.check_output([exe, path, "--session-compact", "--gpu=off"],
+                                          input=b"explain 1000\n", timeout=30, env=env)
+        assert b"/* file" not in compact and term.encode() in compact, compact
+
+    term = "xmm0.f64-=f64[image+0x2010]"
+    for rejected in ("nan", "relocated", "writable", "segment_end"):
+        path.write_bytes(make(64, rejected=rejected))
+        ordinary = query("--explain=1000", "--gpu=off")
+        operand = term.replace("0x2010", "0x20fc") if rejected == "segment_end" else term
+        assert ordinary["lines"] == [{"rva": 0x1000, "text":
+                                      "if (edi) {\n "+operand+"\n ret\n}\nret"}], (rejected, ordinary)
+    for form, operand in (("packed", "subpd xmm0, [0x2010]"),
+                          ("vex", "vsubsd xmm0, xmm0, qword ptr [0x2010]"),
+                          ("indexed", "xmm0.f64-=f64[rdi+rax*4]")):
+        path.write_bytes(make(64, form))
+        ordinary = query("--explain=1000", "--gpu=off")
+        assert operand in ordinary["lines"][0]["text"] and "/* file" not in str(ordinary), (form, ordinary)
+
+
 def check(exe, root):
     path = root / "invoice.elf"
     env = dict(os.environ, DFA_CACHE=str(root / "cache"))
@@ -627,6 +689,7 @@ def check(exe, root):
     check_scalar_elf(exe, path, env, query)
     check_scalar_compare_elf(exe, path, env, query)
     check_file_bits_elf(exe, path, env, query)
+    check_scalar_arithmetic_elf(exe, path, env, query)
     for base in (0x400000, 0, 0x7ff700000000):
         path.write_bytes(image(base))
         assert query("--header")["entry_va"] == base + 0x1000
