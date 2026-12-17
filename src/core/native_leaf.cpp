@@ -2512,7 +2512,8 @@ bool word_equality_result(const FunctionCode &code,const State &s,const Function
 }
 
 std::optional<std::string> evaluate(const FunctionCode &code, std::uint32_t ip, State s, unsigned &fuel,
-                                    unsigned depth,std::vector<NativeLine> *fields=nullptr,BranchResult *proof=nullptr) {
+                                    unsigned depth,std::vector<NativeLine> *fields=nullptr,BranchResult *proof=nullptr,
+                                    bool *full_predicate=nullptr) {
     if (depth > 6)
         return {};
     const FunctionOp *first=nullptr,*last=nullptr;
@@ -2554,7 +2555,18 @@ std::optional<std::string> evaluate(const FunctionCode &code, std::uint32_t ip, 
                 if (proof) proof->observe(s.regs[0],first,first_id);
             }
             if (result.empty()) return {};
-            if (s.reads.size()==s.bound_reads) return result;
+            if (s.reads.size()==s.bound_reads) {
+                // The complete RAX value is exactly the modeled comparison.
+                // A partial SETcc whose old high bits are unknown does not qualify.
+                if (full_predicate && !s.narrow_result && s.reads.empty() && previous &&
+                    previous->ins.meta.category==ZYDIS_CATEGORY_SETCC &&
+                    previous->ops[0].type==ZYDIS_OPERAND_TYPE_REGISTER &&
+                    previous->ops[0].reg.value==ZYDIS_REGISTER_AL &&
+                    s.regs[0].predicate==Predicate::Comparison && s.regs[0].available==64 &&
+                    s.regs[0].maximum==1)
+                    *full_predicate=true;
+                return result;
+            }
             return finish_reads(s,std::move(result),ip,fields);
         }
         if (ins.meta.category == ZYDIS_CATEGORY_COND_BR || m == ZYDIS_MNEMONIC_JMP) {
@@ -3300,7 +3312,7 @@ static bool byte_difference(const FunctionCode &code,const LeafFrame &frame,cons
 }
 
 std::optional<std::string> leaf_return(FunctionCode &code, std::uint32_t entry,bool sysv,
-                                       std::vector<NativeLine> &fields,const Image *image,unsigned declared_width) {
+                                       std::vector<NativeLine> &fields,const Image *image,unsigned declared_width,bool *full_predicate) {
     if (!code.partial.empty() || code.ops.size()>64 || independent_result(code)) return {};
     const auto *types=code.automatic_types ? code.automatic_types.get() : (image ? image->project.get() : nullptr);
     const auto *named=types && std::any_of(code.ops.begin(),code.ops.end(),[](const auto &row) {
@@ -3352,7 +3364,7 @@ std::optional<std::string> leaf_return(FunctionCode &code, std::uint32_t entry,b
     state.direct_zx=state.input_names && (direct_zero_extension(code,frame,entry,declared_width) ||
                                           scaled_word_result(code,frame,state,declared_width) ||
                                           byte_difference(code,frame,state));
-    return evaluate(code,frame.body,std::move(state),fuel,0,&fields);
+    return evaluate(code,frame.body,std::move(state),fuel,0,&fields,nullptr,full_predicate);
 }
 
 namespace {

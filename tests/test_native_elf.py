@@ -525,8 +525,40 @@ def check(exe, root):
         assert "unmapped" in query("--asm=off:220", error=True)
 
 
+def check_full_predicate_head(exe, root):
+    path = root / "predicate.elf"
+    cases = [
+        ("f3 0f 1e fa 31 c0 48 83 ff 88 0f 97 c0 c3", True),
+        ("f3 0f 1e fa b8 00 01 00 00 48 83 ff 88 0f 97 c0 c3", False),
+        ("f3 0f 1e fa 48 83 ff 88 0f 97 c0 c3", False),
+        ("f3 0f 1e fa 31 c0 48 83 ff 88 0f 97 c4 c3", False),
+        ("f3 0f 1e fa 31 c0 48 83 ff 88 f9 0f 97 c0 c3", False),
+    ]
+    for encoded, full in cases:
+        body = bytes.fromhex(encoded)
+        data = image()
+        data[0x200:0x200 + len(body)] = body
+        struct.pack_into("<Q", data, 24, 0)
+        for base in (0x400, 0x500):
+            struct.pack_into("<Q", data, base + 40, len(body))
+        path.write_bytes(data)
+        pred = "(u64(arg1) > u64(0xffffffffffffff88))"
+        raw = subprocess.check_output([exe, path, "--function-asm=1000", "--json", "--gpu=off"])
+        assert "setnbe" in str(json.loads(raw)), raw
+        for mode in ("--session", "--session-compact"):
+            results = subprocess.check_output(
+                [exe, path, mode, "--gpu=off"], input=b"explain 1000\ndecompile 1000\nexplain 1000\n",
+                timeout=20)
+            head, detailed, repeated = map(json.loads, results.splitlines())
+            assert head["lines"] == repeated["lines"], (head, repeated)
+            assert (head["lines"] == [{"rva": 0x1000, "text": "return " + pred}]) == full, head
+            if full:
+                assert detailed["lines"][0]["text"] == "fn_1000 {\n  return " + pred + ";\n}", detailed
+
+
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as tmp:
         check(Path(sys.argv[1]).resolve(), Path(tmp))
         check_origin(Path(sys.argv[1]).resolve(), Path(tmp))
+        check_full_predicate_head(Path(sys.argv[1]).resolve(), Path(tmp))
     print("[PASS] native ELF mapping, symbols, calls, xrefs, SysV and sparse offsets")

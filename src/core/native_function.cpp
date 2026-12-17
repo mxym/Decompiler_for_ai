@@ -6174,6 +6174,8 @@ NativeAnswer explain_function(const Image &image, std::uint32_t start, std::opti
     std::vector<NativeLine> local_fields,local_compact;
     FloatResult local_float;
     unsigned local_narrow=0;
+    bool local_full_predicate=false;
+    auto &full_predicate=recent ? recent->full_leaf_predicate : local_full_predicate;
     auto &narrow_result = recent ? recent->narrow_result : local_narrow;
     auto &float_result = recent ? recent->float_result : local_float;
     auto &leaf = recent ? recent->leaf : local_leaf;
@@ -6184,7 +6186,7 @@ NativeAnswer explain_function(const Image &image, std::uint32_t start, std::opti
         // A known result selects the corresponding register class only.
         // For void functions a surviving scratch value is not a result.
         if (!no_result && !fp_width) {
-            leaf=pointer_return.empty() ? leaf_return(code,start,image.sysv_abi(),fields,&image,width) :
+            leaf=pointer_return.empty() ? leaf_return(code,start,image.sysv_abi(),fields,&image,width,&full_predicate) :
                                          std::optional{pointer_return};
         }
         if (!leaf && !no_result && !width) {
@@ -6365,11 +6367,11 @@ NativeAnswer explain_function(const Image &image, std::uint32_t start, std::opti
                 // its ABI note and a few tokens of grouping, but keep large
                 // or repeated expressions subject to the usual cost limit.
                 const bool choice = leaf->size() <= 96 && expression_cost <= assembly + 4 &&
-                    std::any_of(code.ops.begin(), code.ops.end(), [](const auto &row) {
+                    (full_predicate || std::any_of(code.ops.begin(), code.ops.end(), [](const auto &row) {
                         const auto &ins = row.second.ins;
                         return ins.mnemonic == ZYDIS_MNEMONIC_SBB || ins.mnemonic == ZYDIS_MNEMONIC_ADC ||
                             (ins.operand_count_visible == 2 && branch_for_select(ins.mnemonic) != ZYDIS_MNEMONIC_INVALID);
-                    });
+                    }));
                 if (cost > assembly && !choice)
                     return assembly_page(fmt, image, code, std::move(scope), limit, skip, true, recent, true);
             }

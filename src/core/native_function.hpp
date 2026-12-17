@@ -278,7 +278,7 @@ std::optional<std::string> comparison_condition(ZydisMnemonic operation, ZydisMn
 bool independent_result(const FunctionCode &code,bool include_jumps=false,bool include_conditions=false);
 std::optional<std::string> leaf_return(FunctionCode &code, std::uint32_t entry, bool sysv,
                                        std::vector<NativeLine> &fields,const Image *image=nullptr,
-                                       unsigned declared_width=0);
+                                       unsigned declared_width=0,bool *full_predicate=nullptr);
 std::vector<NativeLine> field_stores(const FunctionCode &code,std::uint32_t entry,bool sysv,
                                      std::vector<NativeLine> *compact);
 struct FloatResult { unsigned bits=0; bool file_constants=false; };
@@ -454,6 +454,7 @@ struct RecentFunction {
     FloatResult float_result;
     unsigned narrow_result=0;
     bool checked_leaf = false;
+    bool full_leaf_predicate = false;
     std::optional<FunctionBody> body;
     bool matches(std::uint32_t start,std::optional<std::uint32_t> end,bool fragment,NativeMode mode) const {
         if (!code || entry!=start || code->bound!=end || code->fragment!=fragment) return false;
@@ -469,6 +470,7 @@ struct RecentFunction {
         entry = start;
         verified_owner.reset();
         checked_leaf = false;
+        full_leaf_predicate = false;
         float_result = {};
         narrow_result=0;
         leaf.reset();
