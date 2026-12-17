@@ -597,6 +597,35 @@ def check_live_copies(exe, root):
     assert "=rax=" not in text(noted) and "copy result" in text(noted), noted
 
 
+def check_partial_zero_masks(exe, root):
+    path = root/"partial-zero.dll"
+    # Retain the true high bits of the argument. Different narrow writes
+    # supply the low word/byte; one instruction does not write flags.
+    words = [
+        "c3",                              # PE entry is not an ordinary call
+        "48 89 c8 66 31 c0 c3",            # XOR AX,AX, a partial flag writer
+        "48 89 c8 b0 00 c3",               # MOV AL,0 preserves flags
+        "48 89 c8 66 89 d0 c3",            # genuinely unknown new low word
+        "48 89 c8 66 b8 34 12 c3",         # known but nonzero new low word
+        "66 31 c0 c3",                     # no independently known upper bits
+        "48 89 c8 66 31 c0 48 83 d2 00 48 89 d0 c3",  # ADC reads flags from XOR AX,AX
+    ]
+    data, sites = program([bytes.fromhex(code) for code in words])
+    path.write_bytes(data)
+    a, b, dynamic, nonzero, upper, flags = run(
+        exe, path, [f"decompile {ip:x}" for ip in sites[1:]])
+    assert "return (arg1 & 0xffffffffffff0000);" in text(a), a
+    assert "return (arg1 & 0xffffffffffffff00);" in text(b), b
+    assert "return (arg1 & 0xffffffffffff0000 | u16(arg2));" in text(dynamic), dynamic
+    assert "return (arg1 & 0xffffffffffff0000 | 0x1234);" in text(nonzero), nonzero
+    high = text(upper)
+    assert "return 0" not in high and ("xor ax, ax" in high or "ax = 0;" in high), upper
+    assert "xor ax, ax" in text(flags) and "adc rdx," in text(flags), flags
+    aw, ab = run(exe, path, [f"function-asm {ip:x}" for ip in sites[1:3]])
+    assert aw["lines"][1]["rva"] == sites[1]+3 and "xor ax, ax" in text(aw), aw
+    assert ab["lines"][1]["rva"] == sites[2]+3 and "mov al, 0" in text(ab), ab
+
+
 def check_literal_returns(exe, root):
     path = root/"literal.dll"
     # The same result in either arm, with a visible store before the split.
@@ -674,6 +703,7 @@ if __name__ == "__main__":
         check(Path(sys.argv[1]).resolve(), Path(tmp))
         check_restored_results(Path(sys.argv[1]).resolve(), Path(tmp))
         check_shared_values(Path(sys.argv[1]).resolve(), Path(tmp))
+        check_partial_zero_masks(Path(sys.argv[1]).resolve(), Path(tmp))
         check_untyped_cleanup(Path(sys.argv[1]).resolve(), Path(tmp))
         check_split_cleanup(Path(sys.argv[1]).resolve(), Path(tmp))
         check_shared_jumps(Path(sys.argv[1]).resolve(), Path(tmp))

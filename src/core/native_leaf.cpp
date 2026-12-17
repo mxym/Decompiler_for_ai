@@ -590,8 +590,14 @@ void write_reg(Value &old, Value value, unsigned bits) {
             // the low byte/word is used it can use its own expression directly.
             const auto keep = width_mask(old.width) & ~width_mask(bits);
             const auto maximum = (old.maximum & keep) | value.maximum;
-            const auto low=value.input_bits ? cast(value.input_bits,low_term(value,value.input_bits,0)) : value.text;
-            auto text = "(" + old.text + " & 0x" + hex_rva(keep) + " | " + low + ")";
+            auto text = "(" + old.text + " & 0x" + hex_rva(keep);
+            // The preserved high bits already contain zero in the
+            // overwritten slice. Do not reinsert a proven zero value.
+            if (!value.literal || value.maximum) {
+                const auto low=value.input_bits ? cast(value.input_bits,low_term(value,value.input_bits,0)) : value.text;
+                text += " | " + low;
+            }
+            text += ')';
             const auto precedence = bits <= value.low_width ? value.precedence : Atom;
             // A partial copy owns only its low slice. Retain the input
             // width as pending until a later read actually selects it.
