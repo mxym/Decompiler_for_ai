@@ -449,6 +449,38 @@ def check_eax_return_paths(exe, path):
     assert answers == session(exe, path, *reversed(commands))[::-1]
 
 
+def check_linear_eax_return(exe, path):
+    # A normal direct leaf has one actual byte test and no return choice.
+    # The callers use distinct incoming registers for the same callee base.
+    predicate = bytes.fromhex("f6 41 18 07 0f 94 c0 c3")
+    helper = bytes.fromhex("31 c0") + predicate
+    high = bytes.fromhex("b8 00 01 00 00") + predicate
+    callers = [bytes.fromhex(f"48 83 ec 28 {move} e8 00 00 00 00 "
+                             "85 c0 48 83 c4 28 c3")
+               for move in ("48 89 d1", "4c 89 c1", "48 89 d1")]
+    image, starts = program([*callers, helper, high])
+    for at, target in zip(starts[:3], (starts[3], starts[3], starts[4])):
+        struct.pack_into("<i", image, 0x200+at-0x1000+8, target-at-12)
+    path.write_bytes(image)
+
+    commands = [f"origin {at+12:x},{reg}" for at in starts[:3] for reg in ("al","eax")]
+    original = session(exe, path, *commands)
+    suffix = " (EAX = zero_extend(AL))"
+    for i, (al,eax) in enumerate(zip(original[::2],original[1::2])):
+        assert al["lines"][0]["rva"] == eax["lines"][0]["rva"] == starts[i]+7
+        assert f"entry {('r8' if i==1 else 'rdx')}" in str(al), al
+        assert any("flags: test byte ptr [rcx+0x18]" in line for line in text(al)), al
+        assert suffix not in str(al), al
+        if i==2:
+            assert suffix not in str(eax) and "partial callee inputs" in eax["scope"], eax
+        else:
+            assert text(eax)[1].endswith(suffix) and not eax["limited"], eax
+            assert [line.replace(suffix,"") for line in text(eax)] == text(al), (eax,al)
+            assert [row["rva"] for row in eax["lines"]] == [row["rva"] for row in al["lines"]]
+            assert eax["scope"] == al["scope"], (eax,al)
+    assert session(exe, path, *reversed(commands))[::-1] == original
+
+
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as tmp:
         exe = Path(sys.argv[1]).resolve()
@@ -462,4 +494,5 @@ if __name__ == "__main__":
         check_leave_stack_edges(exe, Path(tmp)/"leave-edges.elf")
         check_ymm_stack_witness(exe, Path(tmp)/"ymm-stack.elf")
         check_eax_return_paths(exe, Path(tmp)/"eax-return.dll")
+        check_linear_eax_return(exe, Path(tmp)/"linear-eax-return.dll")
     print("[PASS] cross-block stack origins, loop stores and helper frame effects")
