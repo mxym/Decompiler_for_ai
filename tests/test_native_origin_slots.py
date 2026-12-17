@@ -866,9 +866,50 @@ def check_joined_literal_gap(exe, path):
                 assert "stack value unresolved" in cold["scope"], (name, cold)
 
 
+def check_rsp_copy_coordinates(exe, path):
+    from test_native_elf_split import framed
+
+    caller, direct_leaf = 0x1020, 0x1070
+    stack40 = "53 48 83 ec 20"
+    rsp_move = "48 89 e7"
+    later32 = "50 52 48 83 ec 10"
+    leave72 = "48 83 c4 40 5b c3"
+    cases = (
+        ("captured_before_stack_move", stack40, rsp_move, later32, "call", leave72, ("rdi", "-40"), [5, 1, 0]),
+        ("lea_twin", stack40, "48 8d 3c 24", later32, "call", leave72, ("rdi", "-40"), [5]),
+        ("aligned_unknown", "55 48 89 e5 48 83 e4 e0 48 83 ec 20", rsp_move,
+         "", "call", "c9 c3", ("rdi", None), None),
+        ("narrow_not_pointer", stack40, "89 e7", "", "call", "48 83 c4 20 5b c3", ("rdi", None), None),
+        ("not_at_call", stack40, rsp_move, later32, "test", leave72, ("rdi", None), None),
+        ("call_to_next", stack40, rsp_move, "", "push_ip", "58 48 83 c4 20 5b c3", ("rdi", None), None),
+    )
+    for name, prefix, capture, gap, use_kind, tail, (reg, expected), offsets in cases:
+        pre, grab, later = map(bytes.fromhex, (prefix, capture, gap))
+        use = caller+len(pre)+len(grab)+len(later)
+        op = (
+            b"\xe8"+struct.pack("<i", direct_leaf-use-5) if use_kind=="call" else
+            bytes.fromhex("48 85 ff") if use_kind=="test" else
+            bytes.fromhex("e8 00 00 00 00")
+        )
+        code = pre+grab+later+op+bytes.fromhex(tail)
+        path.write_bytes(framed([(caller, code, ""), (direct_leaf, b"\xc3", "")]))
+        for compact in (False, True):
+            query = f"origin {use:x},{reg}"
+            cold, = session(exe, path, query, compact=compact)
+            _, warm = session(exe, path, f"function-asm {caller:x} 20", query, compact=compact)
+            assert cold == warm and cold["lines"][0]["rva"] == caller+len(pre), (name, cold, warm)
+            if offsets is not None:
+                assert [line["rva"] for line in cold["lines"]] == [caller+i for i in offsets], (name, cold)
+            if expected is not None:
+                assert cold["lines"][0]["text"].endswith(f" ; entry rsp{expected}"), (name, cold)
+            else:
+                assert all("entry rsp" not in line["text"] for line in cold["lines"]), (name, cold)
+
+
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as tmp:
         exe = Path(sys.argv[1]).resolve()
+        check_rsp_copy_coordinates(exe, Path(tmp)/"rsp-copy-coordinates.elf")
         check_split_word_stack_value(exe, Path(tmp)/"split-word.elf")
         check_preserved_dword(exe, Path(tmp)/"preserved-dword.elf")
         check_ret_setcc_known_upper(exe, Path(tmp)/"setcc-upper.elf")

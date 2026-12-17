@@ -3222,6 +3222,7 @@ static NativeAnswer local_query_body(const Image &image, NativeMode mode, std::u
         return slot;
     };
     bool next_is_base=false;
+    bool proved_rsp_copy=false;
     auto evidence=[&](std::uint32_t address,std::string text) {
         if (next_is_base) { text.insert(0,"base: "); next_is_base=false; }
         out.lines.push_back({address,std::move(text)});
@@ -4315,6 +4316,34 @@ static NativeAnswer local_query_body(const Image &image, NativeMode mode, std::u
                 if (m==ZYDIS_MNEMONIC_MOVSX) byte=0;
             }
             if (src.type==ZYDIS_OPERAND_TYPE_REGISTER) {
+                // Use the version of RSP that the original MOV actually
+                // captured, not RSP at the later CALL. Keep the old stack
+                // operations visible in the backward trace.
+                if (origin && origin->allow_unambiguous_local_sources && origin->expand_returns &&
+                    !origin->callee_entry && !origin->first_write_only && !origin->operand_inputs &&
+                    !origin->stack_operands && !origin->return_path && out.lines.size()==1 &&
+                    current.ins.meta.category==ZYDIS_CATEGORY_CALL &&
+                    current.ins.meta.branch_type==ZYDIS_BRANCH_TYPE_NEAR &&
+                    current.ins.raw.imm[0].is_relative && !call_to_next(current.ins) &&
+                    image.is_elf() && sysv_function(image,begin) && reaches_entry && pos && pos<=16 &&
+                    m==ZYDIS_MNEMONIC_MOV && item.ins.encoding==ZYDIS_INSTRUCTION_ENCODING_LEGACY &&
+                    src.reg.value==ZYDIS_REGISTER_RSP && bits==64 && width==64 && !byte &&
+                    op.reg.value!=ZYDIS_REGISTER_RSP && op.reg.value!=ZYDIS_REGISTER_RBP &&
+                    op.actions==ZYDIS_OPERAND_ACTION_WRITE && src.actions==ZYDIS_OPERAND_ACTION_READ) {
+                    // A small replay of the known prefix uses the existing
+                    // stack transfer without any callee/frame inspection.
+                    StackHistory::State state;
+                    for (unsigned i=0;i<pos;++i) {
+                        StackHistory::advance(decoder,image,history[i],state,false,false);
+                        if (!state.frame.entry_coordinates || state.frame.sp==Frame::unknown) break;
+                    }
+                    const auto sp=state.frame.sp;
+                    if (state.frame.entry_coordinates && sp!=Frame::unknown && sp) {
+                        out.lines.back().text+=" ; entry rsp"+std::string(sp<0 ? "-" : "+")+
+                            std::to_string(sp<0 ? -sp : sp);
+                        proved_rsp_copy=true;
+                    }
+                }
                 const auto part=register_part(src.reg.value,bits,byte);
                 if (part==ZYDIS_REGISTER_NONE) return out;
                 wanted=part;
@@ -4552,6 +4581,7 @@ static NativeAnswer local_query_body(const Image &image, NativeMode mode, std::u
             return out;
         }
     }
+    if (proved_rsp_copy && wanted==ZYDIS_REGISTER_RSP) return out;
     if (origin) {
         origin->pending=ZydisRegisterGetString(wanted);
         origin->pending_base=next_is_base;
