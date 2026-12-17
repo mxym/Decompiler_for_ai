@@ -274,8 +274,10 @@ inline std::string parse_session_row(std::string_view row, dfa::NativeRequest &r
     if (n>=3) request.overview=false;
     if (request.mode!=M::Explain || n!=2 || !request.from.empty() || request.skip ||
         request.location.size()<2 || request.location.front()!='@' ||
-        !std::all_of(request.location.begin()+1,request.location.end(),[](char c) {return c>='0' && c<='9';}))
+        !std::all_of(request.location.begin()+1,request.location.end(),[](char c) {return c>='0' && c<='9';})) {
         request.direct_call_owner=0;
+        request.direct_ref_target.reset();
+    }
     auto number = [](std::string_view text, std::uint32_t &v) {
         auto r = std::from_chars(text.data(), text.data()+text.size(), v);
         return r.ec == std::errc{} && r.ptr == text.data()+text.size();
@@ -299,6 +301,7 @@ struct SessionAddresses {
     std::vector<std::uint64_t> reader_entries;
     unsigned outline_rows = 0;
     std::uint64_t direct_call_owner = 0;
+    std::optional<std::uint32_t> direct_ref_target = std::nullopt;
     bool offsets = false;
     struct Page { std::vector<std::uint64_t> numbers; bool offsets = false; };
     static constexpr std::size_t compact_history_limit=4096;
@@ -308,6 +311,7 @@ struct SessionAddresses {
     void remember(dfa::NativeAnswer &answer, dfa::NativeMode mode,std::uint64_t selected,bool compact) {
         rows.clear();
         direct_call_owner=answer.direct_call_owner;
+        direct_ref_target=answer.direct_ref_target;
         if (!answer.reader_entries.empty()) reader_entries=std::move(answer.reader_entries);
         outline_rows=answer.outline_rows;
         offsets = mode == dfa::NativeMode::Search || mode == dfa::NativeMode::SearchNext;
@@ -486,6 +490,8 @@ inline dfa::NativeAnswer read_native_addresses(const dfa::SessionLookup &lookup,
         // command, including when that command failed or was async.
         request.direct_call_owner=previous.direct_call_owner;
         previous.direct_call_owner=0;
+        request.direct_ref_target=previous.direct_ref_target;
+        previous.direct_ref_target.reset();
         if (std::cin.getline(row, sizeof(row))) {
             auto size = static_cast<std::size_t>(std::cin.gcount()) - (std::cin.eof() ? 0 : 1);
             if (size && row[size - 1] == '\r')

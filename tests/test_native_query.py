@@ -272,13 +272,19 @@ def check_explain_direct_call_page(exe, tmp):
     first = call_after(bytes.fromhex("48 83 ec 48")+setup(11))
     middle = bytes.fromhex("f3 0f 10 44 24 04")+updates(1,10,8)
     body = call_after(first+middle+setup(41))+updates(10,21,12)+bytes.fromhex("48 83 c4 48 c3")
-    data = framed([(entry,body,""), (leaf,bytes.fromhex("8d 47 05 c3"),"")])
+    other = 0x10e0
+    other_prefix = bytes.fromhex("48 83 ec 08") + setup(73)
+    other_body = other_prefix + jump(b"\xe8", other+len(other_prefix), leaf) + bytes.fromhex("48 83 c4 08 c3")
+    data = framed([(entry,body,""), (leaf,bytes.fromhex("8d 47 05 c3"),""), (other,other_body,"")])
     struct.pack_into("<QQ",data,64+56+32,0x100,0x100)
     path = Path(tmp) / "direct-call-pages.elf"
     path.write_bytes(data)
 
     def ask(mode,*commands):
-        result=subprocess.run([exe,path,mode,"--json","--gpu=off"],
+        # This fixture uses a separate disk index. Some generic cache
+        # assertions below intentionally expect one index for their image.
+        env = dict(os.environ, DFA_CACHE=str(Path(tmp) / "direct-call-page-cache"))
+        result=subprocess.run([exe,path,mode,"--json","--gpu=off"], env=env,
                               input=("\n".join(commands)+"\n").encode(),
                               capture_output=True,check=True,timeout=20)
         assert not result.stderr,result.stderr
@@ -308,6 +314,21 @@ def check_explain_direct_call_page(exe, tmp):
         assert qa[4]==qa[10]==qa[13]==qa[15]==qa[18]==baseline,qa
         assert qa[9]["lines"][0]["rva"]==0x1058 and qa[9]["lines"][0]["text"].startswith("call "),qa
         assert "outside" in qa[12]["error"] and qa[17]==fragment,qa
+        other_page, = ask(mode,"explain 10e0")
+        assert "73" in other_page["lines"][0]["text"], other_page
+        backlinks=ask(mode,"xref call:10d0","explain @2","next",
+                      "xref call:10d0","explain @3",
+                      "xref call:10d0 1","next","explain @1",
+                      "xref 10d0","explain @2",
+                      "xref call:10d0","explain @4","explain @2",
+                      "xref call:10d0","asm @2 1","explain @1",
+                      "xref call:10d0","explain @2 12")
+        assert [row["rva"] for row in backlinks[0]["lines"]]==[0x1009,0x1058,0x10e9],backlinks
+        assert backlinks[1]==backlinks[7]==second and backlinks[2]==continuation,backlinks
+        assert backlinks[4]==other_page,backlinks
+        assert backlinks[9]==backlinks[12]==backlinks[15]==backlinks[17]==baseline,backlinks
+        assert "outside" in backlinks[11]["error"],backlinks
+
 
 
 def main():

@@ -381,7 +381,13 @@ NativeAnswer reference_query(const native::Image &image, native::ReferenceIndex 
     if (string_hit) return index.string_uses(image,cache,*rva,wide,limit,skip,detail);
     auto result = index.find(image, cache, *rva, limit, skip, detail,
                              direct_calls ? native::xref::Selection::DirectCalls : native::xref::Selection::All);
-    if (direct_calls) return result;
+    if (direct_calls) {
+        // A positive row is an indexed direct call, not a complete
+        // caller listing. The following Explain proves the site's owner
+        // and checks that this exact target still matches its physical E8.
+        if (result.error.empty() && !result.lines.empty()) result.direct_ref_target=*rva;
+        return result;
+    }
     if (!result.limited && result.error.empty() && !address.starts_with("off:"))
         index.slot_uses(image,cache,*rva,limit,skip,result);
     if (std::any_of(result.lines.begin(),result.lines.end(),[](const auto &l){ return l.text == "memory" || l.text == "via-iat"; }) &&
@@ -1113,14 +1119,15 @@ NativeAnswer query_image(const native::Image &image, const std::filesystem::path
                 if (whole && body && !listing) history->prepare_other_view(range,*slot);
             }
         }
-        const auto focus=mode==NativeMode::Explain && request.direct_call_owner && end &&
-            request.direct_call_owner==((std::uint64_t(entry)<<32)|*end) &&
+        const auto focus=mode==NativeMode::Explain && end &&
+            (request.direct_ref_target || (request.direct_call_owner &&
+             request.direct_call_owner==((std::uint64_t(entry)<<32)|*end))) &&
             start==entry && from.empty() && !skip && !handler && !case_index && whole && verified &&
             *rva>=entry && *rva<*end && image.is_elf() ? *rva : UINT32_MAX;
         bool large=false;
         auto result=native::explain_function(image,start,end,mode,limit,skip,recent ? &*slot : nullptr,start!=entry,
                                               whole && mode!=NativeMode::Fields ? &large : nullptr,
-                                              {request.overview && from.empty() && !case_index,request.terse_blocks,focus},listing,
+                                              {request.overview && from.empty() && !case_index,request.terse_blocks,focus,request.direct_ref_target},listing,
                                               history ? &history->helpers : nullptr,
                                               handler && owner && owner->entry==start && owner->begin==start &&
                                               owner->end==end && owner->entry_end==end && mode!=NativeMode::Fields

@@ -5330,7 +5330,8 @@ NativeAnswer body_page(const Image &image, const FunctionCode &code, FunctionBod
         if (site!=code.ops.end()) {
             const auto &op=site->second;
             const auto &ins=op.ins;
-            if (op.direct && !op.linked() && ins.encoding==ZYDIS_INSTRUCTION_ENCODING_LEGACY &&
+            if (op.direct && !op.linked() && (!format.direct_ref_target || op.direct==format.direct_ref_target) &&
+                ins.encoding==ZYDIS_INSTRUCTION_ENCODING_LEGACY &&
                 ins.opcode_map==ZYDIS_OPCODE_MAP_DEFAULT && ins.opcode==0xe8 && ins.length==5 &&
                 ins.meta.category==ZYDIS_CATEGORY_CALL && ins.meta.branch_type==ZYDIS_BRANCH_TYPE_NEAR &&
                 ins.raw.imm[0].is_relative) {
@@ -6448,7 +6449,7 @@ NativeAnswer explain_function(const Image &image, std::uint32_t start, std::opti
         : body_page(image,code,*body,std::move(scope),mode,limit-count,skip,{count!=0,format.terse,
                     !count && !fragment && !code.inferred && !code.windowed && !code.overlap &&
                     code.partial.empty() && !code.resume_rva && code.switches.empty() && code.jumps.empty() &&
-                    code.transfers.empty() && !body->split_entry ? format.call_site : UINT32_MAX},
+                    code.transfers.empty() && !body->split_entry ? format.call_site : UINT32_MAX,format.direct_ref_target},
                     overview && limit==default_native_limit && (!count || code.switches.empty()));
     if (count) {
         answer.lines.insert(answer.lines.begin(),std::make_move_iterator(outline.begin()),std::make_move_iterator(outline.end()));

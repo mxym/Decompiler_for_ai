@@ -49,6 +49,7 @@ struct NativeAnswer {
     std::uint32_t xref_gap_end = 0;
     // Internal to the Session transport; not written on the wire.
     std::uint64_t direct_call_owner = 0;
+    std::optional<std::uint32_t> direct_ref_target = std::nullopt;
     std::optional<std::uint32_t> selected_page_skip = std::nullopt;
     std::uint32_t rows_consumed(std::uint32_t limit) const {
         return preview_body_rows.value_or(limit-outline_rows);
@@ -71,6 +72,7 @@ struct NativeRequest {
     bool terse_blocks = false;
     bool direct_calls = false;
     std::uint64_t direct_call_owner = 0;
+    std::optional<std::uint32_t> direct_ref_target = std::nullopt;
 };
 // Reference lookups may run alongside a foreground query within the visitor's
 // lifetime. Other queries share interactive state and must be serialized.
