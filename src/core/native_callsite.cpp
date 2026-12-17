@@ -1571,7 +1571,15 @@ void observed_calls(const Image &image,FunctionCode &code,FunctionBody &body,U32
         auto saved=layouts.find(*op.direct);
         if (saved==layouts.end()) {
             if (layouts.size()>=48) continue;
-            auto input=call_inputs(image,*op.direct);
+            FirstXmmRead first;
+            const bool current=body.entry_xmm && body.entry_xmm->ip==call->first &&
+                body.entry_xmm->target==*op.direct && !setup && !dwarf && !pdb;
+            auto input=current ? call_inputs(image,*op.direct,first) : call_inputs(image,*op.direct);
+            if (current && (first.bits==32 || first.bits==64) && !input.count && !input.encoded &&
+                !input.resolved && first.id<body.entry_xmm->origins.size() && body.entry_xmm->origins[first.id]) {
+                body.entry_xmm->reg=first.id;
+                body.entry_xmm->bits=first.bits;
+            }
             if ((input.count || input.resolved) && !allows(*op.direct,input)) input={};
             saved=layouts.emplace(*op.direct,input).first;
         }

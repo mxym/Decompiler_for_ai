@@ -12,6 +12,7 @@
 #include "native_leaf_slots.hpp"
 #include "native_use.hpp"
 #include "native_xref_decode.hpp"
+#include "native_xmm.hpp"
 #include <algorithm>
 #include <array>
 #include <charconv>
@@ -3279,6 +3280,51 @@ bool loaded_condition(const Image &image,const FunctionCode &code,const BodyRow 
     return dead_after_branch(image,code,branch->first,reg);
 }
 
+// Collect entry versions alongside the existing listing pass. No extra
+// decode, and no reconstruction of a hidden or alternate predecessor.
+struct EntryXmmPrefix {
+    std::uint32_t next;
+    bool live;
+    unsigned remaining=24;
+    std::array<std::uint8_t,8> origins{1,2,3,4,5,6,7,8};
+
+    void step(std::uint32_t ip,const FunctionOp &op,FunctionBody &body) {
+        const auto &ins=op.ins;
+        if (!remaining || ip!=next || op.incoming || op.non_branch_entry || op.remote_label ||
+            ins.encoding!=ZYDIS_INSTRUCTION_ENCODING_LEGACY ||
+            (ins.attributes&(ZYDIS_ATTRIB_HAS_LOCK|ZYDIS_ATTRIB_HAS_SEGMENT))) { live=false; return; }
+        --remaining;
+        next=ip+ins.length;
+        if (ins.meta.category==ZYDIS_CATEGORY_CALL) {
+            if (op.direct && !op.linked() && !op.no_return && ins.length==5 &&
+                ins.meta.branch_type==ZYDIS_BRANCH_TYPE_NEAR && ins.raw.imm[0].is_relative)
+                body.entry_xmm=FunctionBody::EntryXmmSite{ip,*op.direct,origins};
+            live=false;  // No volatile vector value is carried across a call.
+            return;
+        }
+        switch (ins.mnemonic) {
+        case ZYDIS_MNEMONIC_ENDBR64: case ZYDIS_MNEMONIC_NOP:
+        case ZYDIS_MNEMONIC_PUSH: case ZYDIS_MNEMONIC_MOV: case ZYDIS_MNEMONIC_LEA:
+        case ZYDIS_MNEMONIC_ADD: case ZYDIS_MNEMONIC_SUB: return;
+        default: break;
+        }
+        const auto *v=op.ops;
+        if (ins.operand_count_visible==2 && v[0].type==ZYDIS_OPERAND_TYPE_REGISTER &&
+            v[1].type==ZYDIS_OPERAND_TYPE_REGISTER) {
+            const int dst=xmm_id(v[0].reg.value),src=xmm_id(v[1].reg.value);
+            if ((ins.mnemonic==ZYDIS_MNEMONIC_MOVD || ins.mnemonic==ZYDIS_MNEMONIC_MOVQ) &&
+                dst<0 && gpr_number(v[0].reg.value)>=0 && src>=0) return; // register observation only
+            if (dst>=0 && dst<8 && src>=0 && src<8 && v[0].size==128 && v[1].size==128 &&
+                v[0].actions==ZYDIS_OPERAND_ACTION_WRITE && (v[1].actions&ZYDIS_OPERAND_ACTION_READ) &&
+                xmm_full_copy(ins)) {
+                origins[dst]=origins[src];
+                return;
+            }
+        }
+        live=false;
+    }
+};
+
 FunctionBody plan_body(const Image &image,FunctionCode &code,std::uint32_t entry,bool explain,
                        std::optional<std::uint32_t> continuation = {}) {
     FunctionBody body;
@@ -3323,14 +3369,20 @@ FunctionBody plan_body(const Image &image,FunctionCode &code,std::uint32_t entry
             }
         } else append(ip,BodyRowKind::Select,&select);
     };
+    EntryXmmPrefix xmm{entry,image.is_elf() && image.sysv_abi() && !image.project &&
+        !code.automatic_types && code.bound.has_value() && code.partial.empty() &&
+        !code.inferred && !code.fragment && !code.windowed && !code.overlap && !code.resume_rva &&
+        !continuation && code.ops.begin()->first==entry && !image.go_code(entry)};
     for (auto it = code.ops.begin(); it != code.ops.end(); ++it) {
         const auto &[ip, op] = *it;
+        if (xmm.live) xmm.step(ip,op,body);
         auto next = std::next(it);
         auto after = ip + op.ins.length;
         unsigned nops = 1;
         if (op.ins.mnemonic == ZYDIS_MNEMONIC_NOP && !(op.ins.attributes & special_prefix)) {
             while (next != code.ops.end() && next->first == after && !next->second.incoming &&
                    next->second.ins.mnemonic == ZYDIS_MNEMONIC_NOP && !(next->second.ins.attributes & special_prefix)) {
+                if (xmm.live) xmm.step(next->first,next->second,body);
                 ++nops;
                 after += next->second.ins.length;
                 it = next++;
@@ -5361,6 +5413,18 @@ NativeAnswer body_page(const Image &image, const FunctionCode &code, FunctionBod
                 calls.append(line.text,call,*action.op->direct);
             } else append(text);
         } else append(text);
+        if (brief_calls && &action==&row && body.entry_xmm && body.entry_xmm->bits &&
+            body.entry_xmm->ip==row.rva && row.op && row.op->direct==body.entry_xmm->target &&
+            row.op->ins.mnemonic==ZYDIS_MNEMONIC_CALL && row.region==RegionForm::None &&
+            row.count==1 && row.compact_count==1 && text.starts_with("call ") &&
+            text.find('\n')==text.npos && text.find(" [in ")==text.npos &&
+            (row.kind==BodyRowKind::Statement || row.kind==BodyRowKind::ShortAssembly)) {
+            const auto &x=*body.entry_xmm;
+            const auto lane=".lo"+std::to_string(x.bits);
+            const auto suffix=" [in xmm"+std::to_string(x.reg)+lane+"=entry.xmm"+
+                std::to_string(x.origins[x.reg]-1)+lane+"]";
+            if (text.size()+suffix.size()<=80) line.text+=suffix;
+        }
         if (notes) row_comments(*notes,code,line,i,size,[&](std::size_t j){return row_at(j).rva;},body.split_entry);
     }
     return answer;

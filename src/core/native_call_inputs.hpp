@@ -47,5 +47,12 @@ struct InputEncoding {
 std::string_view complete_lifetime_alias(std::string_view first,std::string_view second,bool macho);
 InputEncoding msvc_integer_inputs(std::string_view raw);
 InputEncoding call_input_encoding(const Image &image,std::uint32_t target);
+// Independent physical witness. Never changes the integer layout or its
+// closure and never supplies a caller-side definition.
+struct FirstXmmRead {
+    std::uint16_t offset=0;
+    std::uint8_t id=0,bits=0;
+};
 CallInputs call_inputs(const Image &image,std::uint32_t target);
+CallInputs call_inputs(const Image &image,std::uint32_t target,FirstXmmRead &first);
 } // namespace dfa::native

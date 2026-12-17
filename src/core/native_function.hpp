@@ -355,6 +355,12 @@ struct FunctionBody {
     BodyRow &compact_at(std::size_t index) {
         return index<rows.size() ? rows[index] : alternatives[index-rows.size()];
     }
+    struct EntryXmmSite {
+        std::uint32_t ip,target;
+        std::array<std::uint8_t,8> origins;
+        std::uint8_t reg=0,bits=0;
+    };
+    std::optional<EntryXmmSite> entry_xmm;
     std::size_t assembly_anchor_cost = 0;
     // Nonzero only when the body wraps from the primary region to a
     // lower-addressed fragment. The instruction map stays address ordered.

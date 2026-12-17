@@ -1,5 +1,7 @@
 """Check call input recovery from bounded x86-64 code and linkage names."""
+import json
 import struct
+import subprocess
 import sys
 import tempfile
 from pathlib import Path
@@ -646,12 +648,87 @@ def check_win64_homes(exe, path):
     assert "-> Box::build [rcx=rsp+40,rdx=rsp+56]" in visible, visible
 
 
+def xmm_first_read_image(path):
+    a,b,c,clean = 0x1000,0x3ac0,0x2300,0x2340
+    def index(target):
+        return ((target ^ (target>>12))*2654435761 & 0xffffffff)>>18
+    assert a!=b and index(a)==index(b)==0x574
+    # Two different first reads in the very same old cache slot.
+    funcs={a:bytes.fromhex("66 0f 7e c0 c3"), b:bytes.fromhex("f2 0f 59 c1 c3"),
+           c:bytes.fromhex("85 ff 74 05 66 0f 7e c0 c3 31 c0 c3"), clean:bytes.fromhex("31 c0 c3")}
+    calls = {}
+    def caller(start,target,copy=False,prefix=b"",witness=True):
+        code=bytes.fromhex("48 83 ec 08")+prefix+bytes.fromhex("66 0f 28 c1" if copy else "")
+        call=start+len(code)
+        funcs[start]=code+b"\xe8"+struct.pack("<i",target-call-5)+bytes.fromhex("48 83 c4 08 c3")
+        calls[start]=(call,target,(32 if target==a else 64) if witness else 0,int(copy))
+    for ip,target,copy in ((0x2800,a,False),(0x2840,b,False),(0x2880,a,True),
+                           (0x28c0,a,False),(0x2900,b,True)):
+        caller(ip,target,copy)
+    # A genuine overwrite, a two-entry caller merge, and a preceding
+    # real CALL must not inherit an incoming vector fact. A conditional
+    # callee read likewise cannot masquerade as an entry-prefix read.
+    caller(0x2940,a,prefix=bytes.fromhex("66 0f ef c0"),witness=False)
+    caller(0x2980,a,prefix=bytes.fromhex("85 ff 74 04 66 0f 28 c1"),witness=False)
+    caller(0x29c0,a,prefix=direct(0xe8,0x29c4,clean),witness=False)
+    caller(0x2a00,c,witness=False)
+    d=bytearray(0x4400)
+    d[:16]=b"\x7fELF"+bytes([2,1,1])+bytes(9)
+    struct.pack_into("<HHIQQQIHHHHHH",d,16,3,62,1,0,64,0,0,64,56,4,0,0,0)
+    for i,(kind,flags,off,size) in enumerate(((1,4,0,0x200),(1,5,0x1000,0x3000),
+                                             (1,4,0x4000,0x400),(0x6474e550,4,0x4000,12+8*len(funcs)))):
+        struct.pack_into("<IIQQQQQQ",d,64+56*i,kind,flags,off,off,off,size,size,4)
+    cie=0x4000+12+8*len(funcs)
+    struct.pack_into("<IiI",d,0x4000,0x3b031b01,cie-0x4004,len(funcs))
+    struct.pack_into("<II12s",d,cie,16,0,bytes.fromhex("01 7a 52 00 01 78 10 01 1b"))
+    fde=cie+20
+    for j,(ip,code) in enumerate(sorted(funcs.items())):
+        d[ip:ip+len(code)]=code
+        struct.pack_into("<ii",d,0x4000+12+j*8,ip-0x4000,fde-0x4000)
+        struct.pack_into("<IIiiI",d,fde,16,fde+4-cie,ip-(fde+8),len(code),0)
+        fde+=20
+    path.write_bytes(d)
+    return calls
+
+def check_first_xmm_read(exe, path):
+    calls=xmm_first_read_image(path)
+    for mode in ("--session","--session-compact"):
+        forward=tuple(calls)
+        saved={}
+        for order in (forward,tuple(reversed(forward))):
+            commands="".join(f"explain rva:{ip:x}\n" for ip in order)
+            result=subprocess.run([exe,path,mode,"--json","--gpu=off"],input=commands.encode(),
+                                  capture_output=True,check=True,timeout=20)
+            assert not result.stderr,result.stderr
+            rows=[json.loads(line) for line in result.stdout.splitlines()]
+            assert len(rows)==len(order),result.stdout
+            scope=None
+            for ip,row in zip(order,rows):
+                if "scope_ref" in row:
+                    assert row.pop("scope_ref")=="prev" and scope is not None,row
+                    assert "scope" not in row,row
+                    row["scope"]=scope
+                else:
+                    scope=row.get("scope")
+                assert "error" not in row and not row["limited"],row
+                _,target,width,source=calls[ip]
+                line=next(line for line in text(row).splitlines() if f"call +0x{target:x}" in line)
+                if width:
+                    suffix=f" [in xmm0.lo{width}=entry.xmm{source}.lo{width}]"
+                    assert line==f"call +0x{target:x}"+suffix and text(row).count(" [in xmm")==1,row
+                else:
+                    assert " [in xmm" not in text(row),row
+                if ip in saved:
+                    assert row==saved[ip],(mode,hex(ip),saved[ip],row)
+                saved[ip]=row
+
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as tmp:
         exe = Path(sys.argv[1]).resolve()
         root = Path(tmp)
         check_pe(exe, root / "invoice.dll")
         check_elf(exe, root / "invoice.so")
+        check_first_xmm_read(exe, root / "entry-lane.so")
         check_itanium_templates(exe, root / "arithmetic.dll")
         check_bounded_target(exe, root / "bounded.dll")
         check_lifetime_aliases(exe, root / "lifetime.dll")
