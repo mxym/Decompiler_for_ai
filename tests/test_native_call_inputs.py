@@ -713,10 +713,51 @@ def check_win64_homes(exe, path):
     assert "-> Box::build [rcx=rsp+40,rdx=rsp+56]" in visible, visible
 
 
+def check_shared_nonzero_return(exe, path):
+    from test_native_elf_split import framed
+    b=bytes.fromhex
+    bodies={
+        'fallthrough':('53 e83a000000 85c0 7505 b801000000','5b c3',()),
+        'two_others':('53 e83a000000 85c0 7509 85ff 7507 b801000000','5b c3 b8ffffffff ebf7',()),
+        'pop_rax':('53 e83a000000 85c0 7505 b801000000','58 c3',()),
+        'ah_overwrite':('53 e83a000000 85c0 7505 b801000000','b401 5b c3',()),
+        'conditional_write':('53 e83a000000 85c0 7505 b801000000','0f45c7 5b c3',()),
+        'direct_tail':('53 e83a000000 85c0 7505 b801000000','5b e96b000000',((0x1080,b('89f8c3'),''),)),
+        'unknown_call':('53 e83a000000 85c0 7505 b801000000','e82c000000 5b c3',()),
+        'general_copy':('53 e83a000000 85c0 7505 b801000000','89c7 5b c3',()),
+    }
+    helper=b('8b0785f6740701f083ee0175f9c3')
+    before={
+        "fallthrough":"if (!eax) eax=1",
+        "two_others":"if (eax) ret",
+        "pop_rax":"if (!sub_1040(rdi,esi).eax) eax=1\npop rax",
+        "ah_overwrite":"if (!sub_1040(rdi,esi).eax) eax=1\nah=1",
+        "conditional_write":"test eax, eax\nif (!eax) eax=1\ncmovnz eax, edi",
+        "direct_tail":"jmp +0x1080",
+        "unknown_call":"if (!sub_1040(rdi,esi).eax) eax=1\ncall +0x1040",
+        "general_copy":"if (!sub_1040(rdi,esi).eax) eax=1\nedi=eax",
+    }
+    for name,(prefix,suffix,extra) in bodies.items():
+        path.write_bytes(framed(((0x1000,b(prefix)+b(suffix),""),(0x1040,helper,""),*extra)))
+        normal,raw,detailed,warm=run(exe,path,["explain 1000 64","function-asm 1000 64",
+                                             "decompile 1000 64","explain 1000 64"])
+        assert normal==warm and not normal["limited"],(name,normal,warm)
+        output=text(normal)
+        assert before[name] in output,(name,output)
+        assert any(r["rva"]==0x1001 and r["text"].startswith("call ") for r in raw["lines"]),raw
+        assert any(r["rva"]==0x1006 and r["text"]=="test eax, eax" for r in raw["lines"]),raw
+        assert "call(" in text(detailed),(name,detailed)
+        if name in ("fallthrough","two_others"):
+            assert "sub_1040(rdi,esi)\nif" in output and "sub_1040(rdi,esi).eax" not in output,output
+        if name=="two_others":
+            assert "if (edi) ret [eax=-1]\neax=1" in output,output
+
+
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as tmp:
         exe = Path(sys.argv[1]).resolve()
         root = Path(tmp)
+        check_shared_nonzero_return(exe, root / "shared-nonzero-ret.so")
         check_pe(exe, root / "invoice.dll")
         check_elf(exe, root / "invoice.so")
         check_narrow_test_keeps_call_rax(exe, root / "narrow-call-test.so")

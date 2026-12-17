@@ -197,8 +197,9 @@ bool eax_nonzero_reaches_copy_or_return(const Image &image,const FunctionCode &c
     const bool taken=j==ZYDIS_MNEMONIC_JNZ;
     const auto start=taken ? *edge.direct : branch+edge.ins.length;
     auto i=code.ops.find(start);
-    if (i==code.ops.end() || i->second.incoming!=unsigned(taken)) return false;
-    if (taken) {
+    if (i==code.ops.end() || bool(i->second.incoming)!=taken) return false;
+    bool shared_tail=taken && i->second.incoming>1;
+    if (taken && !shared_tail) {
         // A known branch target must not also be reachable by falling
         // through from another block. Ignore only unreachable NOP padding.
         auto boundary=i;
@@ -209,18 +210,46 @@ bool eax_nonzero_reaches_copy_or_return(const Image &image,const FunctionCode &c
             if (op.no_return || op.ins.meta.category==ZYDIS_CATEGORY_UNCOND_BR ||
                 terminal_instruction(op.ins,image.pe.subsystem)) break;
             if (n==7 || op.ins.mnemonic!=ZYDIS_MNEMONIC_NOP || op.incoming || op.non_branch_entry ||
-                op.remote_label) return false;
+                op.remote_label) {
+                shared_tail=true;
+                break;
+            }
             boundary=prev;
         }
     }
+    // Other entries do not affect the selected nonzero edge. They do
+    // rule out the general copy/branch walk: prove only a near RET
+    // through a physically neutral epilogue already in the same graph.
+    if (shared_tail && (code.resume_rva || !code.switches.empty() || !code.jumps.empty())) return false;
     ZyanU32 local_flags=0;
     auto next=start;
     for (unsigned n=0;n<16 && i!=code.ops.end();++n,++i) {
         const auto &[ip,op]=*i;
         const auto &ins=op.ins;
-        if (ip!=next || op.incoming!=(n ? 0u : unsigned(taken)) || op.non_branch_entry || op.remote_label ||
+        if (ip!=next || (n && op.incoming) || op.non_branch_entry || op.remote_label ||
             op.loop_head || op.loop_latch || op.no_return || image.go_code(ip) || code.transfers.contains(ip)) return false;
         next=ip+ins.length;
+        if (shared_tail) {
+            if (ins.encoding!=ZYDIS_INSTRUCTION_ENCODING_LEGACY || ins.stack_width!=64 || ins.address_width!=64 ||
+                (ins.attributes&(ZYDIS_ATTRIB_HAS_LOCK|ZYDIS_ATTRIB_HAS_BND|ZYDIS_ATTRIB_HAS_NOTRACK|
+                    ZYDIS_ATTRIB_HAS_SEGMENT|ZYDIS_ATTRIB_HAS_REP|ZYDIS_ATTRIB_HAS_REPE|ZYDIS_ATTRIB_HAS_REPNE)))
+                return false;
+            if (ins.mnemonic==ZYDIS_MNEMONIC_RET)
+                return ins.length==1 && !ins.operand_count_visible && ins.operand_width==64 &&
+                    ins.meta.branch_type==ZYDIS_BRANCH_TYPE_NEAR;
+            if (ins.mnemonic==ZYDIS_MNEMONIC_NOP) continue;
+            const auto &dst=op.ops[0];
+            if (ins.mnemonic==ZYDIS_MNEMONIC_POP && ins.operand_count_visible==1 &&
+                ins.operand_width==64 && dst.type==ZYDIS_OPERAND_TYPE_REGISTER && dst.size==64 &&
+                dst.actions==ZYDIS_OPERAND_ACTION_WRITE && dst.reg.value>ZYDIS_REGISTER_RAX &&
+                dst.reg.value<=ZYDIS_REGISTER_R15 && dst.reg.value!=ZYDIS_REGISTER_RSP) continue;
+            if (ins.mnemonic==ZYDIS_MNEMONIC_ADD && ins.operand_count_visible==2 &&
+                ins.operand_width==64 && dst.type==ZYDIS_OPERAND_TYPE_REGISTER && dst.size==64 &&
+                dst.reg.value==ZYDIS_REGISTER_RSP && dst.actions==ZYDIS_OPERAND_ACTION_READWRITE &&
+                op.ops[1].type==ZYDIS_OPERAND_TYPE_IMMEDIATE && !op.ops[1].imm.is_relative &&
+                op.ops[1].imm.value.s>0 && op.ops[1].imm.value.s<=4096) continue;
+            return false;
+        }
         if (ins.mnemonic==ZYDIS_MNEMONIC_RET)
             return !ins.operand_count_visible && ins.operand_width==64 && ins.meta.branch_type==ZYDIS_BRANCH_TYPE_NEAR;
         if (ins.mnemonic==ZYDIS_MNEMONIC_NOP) continue;
