@@ -333,6 +333,7 @@ bool NoReturnCalls::elf_cold_exit(std::uint32_t entry) const {
 // This leaves at most one obligation per frame, its final direct call.
 NoReturnCalls::ElfEnd NoReturnCalls::elf_chain(std::uint32_t entry) const {
     std::array<std::uint32_t,8> chain;
+    std::optional<std::uint32_t> cold_arm;
     for (unsigned index=0;index<chain.size();++index) {
         chain[index]=entry;
         const auto range=image.function_range(entry);
@@ -380,8 +381,17 @@ NoReturnCalls::ElfEnd NoReturnCalls::elf_chain(std::uint32_t entry) const {
                 const auto to=std::int64_t(off)+ins.raw.imm[0].value.s;
                 if (to<0 || to>=size) {
                     const auto target=std::int64_t(entry)+to;
-                    if (off!=size || m!=ZYDIS_MNEMONIC_JMP || depth%16!=8 ||
-                        target<0 || target>=image.pe.image_size || (targets & ~starts).any())
+                    if (depth%16!=8 || target<0 || target>=image.pe.image_size) return ElfEnd::Unknown;
+                    if (cat==ZYDIS_CATEGORY_COND_BR) {
+                        // The exact cold arm ends in a trusted imported
+                        // exit; still prove the unmodified local continuation.
+                        const auto cold=static_cast<std::uint32_t>(target);
+                        if (off==size || (cold_arm && *cold_arm!=cold)) return ElfEnd::Unknown;
+                        if (!cold_arm && !elf_cold_exit(cold)) return ElfEnd::Unknown;
+                        cold_arm=cold;
+                        continue;
+                    }
+                    if (off!=size || m!=ZYDIS_MNEMONIC_JMP || (targets & ~starts).any())
                         return ElfEnd::Unknown;
                     return elf_cold_exit(static_cast<std::uint32_t>(target)) ? ElfEnd::Imported : ElfEnd::Unknown;
                 }
@@ -448,9 +458,10 @@ NoReturnCalls::ElfEnd NoReturnCalls::elf_chain(std::uint32_t entry) const {
             }
         }
         if ((targets & ~starts).any()) return ElfEnd::Unknown;
-        if (loop) return ElfEnd::Closed;
+        const auto closed=cold_arm ? ElfEnd::Imported : ElfEnd::Closed;
+        if (loop) return closed;
         if (!next) return ElfEnd::Unknown;
-        for (unsigned i=0;i<=index;++i) if (chain[i]==*next) return ElfEnd::Closed;
+        for (unsigned i=0;i<=index;++i) if (chain[i]==*next) return closed;
         entry=*next;
     }
     return ElfEnd::Unknown;

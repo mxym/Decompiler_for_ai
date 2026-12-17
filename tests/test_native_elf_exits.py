@@ -179,6 +179,16 @@ def check_closed_frames(query):
     cases += [(closed_frames(cold, arm, imports={}), True),
               (closed_frames(cold, arm+" c3", imports={}), False),
               (closed_frames(cold, arm, imports=dict(name="ordinary")), False)]
+    # A conditional transfer may reach a separately indexed exit arm.
+    # The fall-through must independently close, and imports must never
+    # be promoted to the wholly local proof used for in-body joins.
+    split = "50 85 ff 74 1b eb fe"
+    cases += [(closed_frames(split, arm, imports={}), True),
+              (closed_frames(split, arm, imports=dict(name="ordinary")), False),
+              (closed_frames(split, arm+" c3", imports={}), False),
+              (closed_frames(split.replace("74 1b", "74 1c"), arm, imports={}), False),
+              (closed_frames("85 ff 74 1c eb fe", arm, imports={}), False),
+              (closed_frames("50 85 ff 74 1b 85 f6 74 02 58 c3 eb fe", arm, imports={}), False)]
     throwing = dict(name="__cxa_throw", soname="libstdc++.so.6", version="CXXABI_1.3")
     end = "50 e8 2a000000"
     cases += [(closed_frames(end, imports=throwing), True),
@@ -214,6 +224,7 @@ def check_closed_joins(query):
             ((cycle[0], "50 85 ff 74 01 c3 eb f9"), {}, False),
             ((direct,), dict(personality=True), False), ((direct,), dict(writable=True), False),
             (("50 e8 2a000000",), dict(imports={}), False),  # dynamically resolved abort
+            (("50 85 ff 74 1b eb fe", "e8 0b000000"), dict(imports={}), False),
         ]:
             data = closed_frames(*helpers, caller=caller, **options)
             struct.pack_into("<Q", data, 24, 0)
