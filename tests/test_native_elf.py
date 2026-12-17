@@ -525,8 +525,69 @@ def check(exe, root):
         assert "unmapped" in query("--asm=off:220", error=True)
 
 
+def check_entry_stack_reads(dfa, root):
+    path=root/"stack-read-identities.so"
+    def query(*args):
+        return json.loads(subprocess.check_output([dfa,path,*args,"--json","--gpu=off"],text=True))
+    def write(fn):
+        data=image(0)
+        data[0x240:0x240+len(fn)]=fn
+        struct.pack_into("<Q",data,0x488,len(fn))
+        struct.pack_into("<Q",data,0x700+64+32,0x40+len(fn))
+        struct.pack_into("<QQ",data,64+56+32,0x40+len(fn),0x40+len(fn))
+        path.write_bytes(data)
+
+    def forwarding(adjustment,last,padding=b""):
+        # Three distinct caller slots with the same dynamic displacement.
+        # The direct helper call ends the certified entry prefix.
+        fn=bytearray(bytes.fromhex(f"f3 0f 1e fa {adjustment}"))+padding
+        fn+=bytes.fromhex(f"6a 01 8b 44 24 28 50 8b 44 24 28 50 {last} 50 e8")
+        fn+=struct.pack("<i",0x1020-(0x1040+len(fn)+4))+bytes.fromhex("48 83 c4 28 c3")
+        return fn
+
+    for adjustment in ("48 83 ec 08","48 83 e4 f0"):
+        for last in ("48 63 44 24 28","48 8b 44 24 28"):
+            write(forwarding(adjustment,last))
+            answer=query("--explain=1040")
+            text="\n".join(row["text"] for row in answer["lines"])
+            if adjustment=="48 83 ec 08":
+                assert answer["scope"]=="pseudo-C; inline assembly" and not answer["limited"],answer
+                assert "eax=mem32[entry_rsp+24]" in text and "eax=mem32[entry_rsp+16]" in text,answer
+                end=("rax=i32(mem32[entry_rsp+8])" if last.startswith("48 63") else "rax=mem64[entry_rsp+8]")
+                assert end in text,answer
+            else:
+                assert "entry_rsp" not in text and "eax=[rsp+40]" in text,answer
+            decompiled=query("--decompile=1040")
+            assert all("entry_rsp" not in row["text"] for row in decompiled["lines"]),decompiled
+            raw=query("--function-asm=1040")
+            assert all("entry_rsp" not in row["text"] for row in raw["lines"]),raw
+            assert [row["rva"] for row in raw["lines"] if "[rsp+0x28]" in row["text"]]==[0x104a,0x104f,0x1054],raw
+    # Use the positive SUB fixture. Beginning exactly at one of the
+    # same real reads must not imply the original function-entry SP.
+    write(forwarding("48 83 ec 08","48 63 44 24 28"))
+    after=query("--explain=1040","--from=104a")
+    assert after["lines"][0]["rva"]==0x104a and "rsp+40" in after["lines"][0]["text"],after
+    assert all("entry_rsp" not in row["text"] for row in after["lines"]),after
+
+    # Grouping consecutive NOPs in the UI does not make them a single
+    # decoded step. Three stack reads beyond the prefix remain raw.
+    write(forwarding("48 83 ec 08","48 63 44 24 28",b"\x90"*33))
+    long_prefix=query("--explain=1040","--native-limit=80")
+    text="\n".join(row["text"] for row in long_prefix["lines"])
+    assert "entry_rsp" not in text and "rsp+40" in text,long_prefix
+
+    # Two reachable predecessors differ by an 8-byte stack allocation.
+    # The m32 read at their join cannot get either single-path identity.
+    write(bytes.fromhex("f3 0f 1e fa 48 83 ec 08 85 ff 74 04 48 83 ec 08 "
+                        "8b 44 24 18 85 ff 74 04 48 83 c4 08 48 83 c4 08 c3"))
+    joined=query("--explain=1040","--native-limit=80")
+    text="\n".join(row["text"] for row in joined["lines"])
+    assert "entry_rsp" not in text and ("rsp+24" in text or "rsp+0x18" in text),joined
+
+
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as tmp:
         check(Path(sys.argv[1]).resolve(), Path(tmp))
         check_origin(Path(sys.argv[1]).resolve(), Path(tmp))
+        check_entry_stack_reads(Path(sys.argv[1]).resolve(), Path(tmp))
     print("[PASS] native ELF mapping, symbols, calls, xrefs, SysV and sparse offsets")

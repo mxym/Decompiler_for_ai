@@ -3279,6 +3279,70 @@ bool loaded_condition(const Image &image,const FunctionCode &code,const BodyRow 
     return dead_after_branch(image,code,branch->first,reg);
 }
 
+// Track only the initial verified straight-line SysV block. Later blocks
+// need a predecessor meet and are not eligible for this compact view.
+struct EntryStackPrefix {
+    std::int64_t sp=0;
+    unsigned left=0;
+
+    void step(FunctionBody &body,std::uint32_t ip,const FunctionOp &op) {
+        const auto &ins=op.ins;
+        const auto m=ins.mnemonic;
+        if (!left || op.incoming || op.non_branch_entry || op.no_return ||
+            ins.stack_width!=64 || ins.address_width!=64 ||
+            (ins.attributes&special_prefix) ||
+            ins.meta.category==ZYDIS_CATEGORY_CALL || ins.meta.category==ZYDIS_CATEGORY_COND_BR ||
+            ins.meta.category==ZYDIS_CATEGORY_UNCOND_BR || ins.meta.category==ZYDIS_CATEGORY_RET) {
+            left=0;
+            return;
+        }
+        --left;
+        const auto &dst=op.ops[0],&src=op.ops[1];
+        // The stack writes of exact PUSH/POP and the explicit bounded
+        // adjustment are known without redecoding hidden operands.
+        if ((m==ZYDIS_MNEMONIC_PUSH || m==ZYDIS_MNEMONIC_POP) &&
+            ins.operand_count_visible==1 && ins.operand_width==64 &&
+            ((dst.type==ZYDIS_OPERAND_TYPE_REGISTER && gpr_number(dst.reg.value)>=0 &&
+              dst.reg.value!=ZYDIS_REGISTER_RSP) ||
+             (m==ZYDIS_MNEMONIC_PUSH && dst.type==ZYDIS_OPERAND_TYPE_IMMEDIATE))) {
+            sp+=m==ZYDIS_MNEMONIC_PUSH ? -8 : 8;
+        } else if ((m==ZYDIS_MNEMONIC_ADD || m==ZYDIS_MNEMONIC_SUB) &&
+                   ins.operand_count_visible==2 && dst.type==ZYDIS_OPERAND_TYPE_REGISTER &&
+                   dst.reg.value==ZYDIS_REGISTER_RSP && src.type==ZYDIS_OPERAND_TYPE_IMMEDIATE) {
+            const auto amount=std::int64_t(static_cast<std::int32_t>(src.imm.value.u));
+            sp+=m==ZYDIS_MNEMONIC_ADD ? amount : -amount;
+        } else if (m!=ZYDIS_MNEMONIC_NOP && m!=ZYDIS_MNEMONIC_ENDBR64) {
+            // This predicate certifies that no hidden data operand can
+            // write SP. A partial explicit SP write is also a barrier.
+            if (!visible_data(ins) || terminal(op)) {
+                left=0;
+                return;
+            }
+            for (unsigned i=0;i<ins.operand_count_visible;++i) {
+                const auto &v=op.ops[i];
+                if (v.type==ZYDIS_OPERAND_TYPE_REGISTER &&
+                    (v.actions&ZYDIS_OPERAND_ACTION_MASK_WRITE) &&
+                    enclosing64(v.reg.value)==ZYDIS_REGISTER_RSP) {
+                    left=0;
+                    return;
+                }
+            }
+            if (sp && !op.names && ins.operand_count_visible==2 &&
+                (m==ZYDIS_MNEMONIC_MOV || extending_move(m)) &&
+                dst.type==ZYDIS_OPERAND_TYPE_REGISTER && gpr_number(dst.reg.value)>=0 &&
+                frame_slot(src,ins.address_width) && src.mem.base==ZYDIS_REGISTER_RSP &&
+                src.actions==ZYDIS_OPERAND_ACTION_READ &&
+                (src.size==8 || src.size==16 || src.size==32 || src.size==64) &&
+                body.entry_stack_reads.size()<8) {
+                const auto offset=sp+src.mem.disp.value;
+                if (offset>=8 && offset<=4096)
+                    body.entry_stack_reads.push_back({ip,static_cast<std::int32_t>(offset)});
+            }
+        }
+        if (sp>0 || sp<-(1<<20)) left=0;
+    }
+};
+
 FunctionBody plan_body(const Image &image,FunctionCode &code,std::uint32_t entry,bool explain,
                        std::optional<std::uint32_t> continuation = {}) {
     FunctionBody body;
@@ -3303,6 +3367,13 @@ FunctionBody plan_body(const Image &image,FunctionCode &code,std::uint32_t entry
     std::size_t instruction_index=0;
     unsigned loaded_budget=128;
     ZydisMnemonic stack_run = ZYDIS_MNEMONIC_INVALID;
+    EntryStackPrefix entry_stack;
+    if (explain && image.is_elf() && !image.project && !code.automatic_types && code.bound &&
+        !code.inferred && !code.fragment && !code.windowed && !code.overlap && code.partial.empty() &&
+        code.ops.begin()->first==entry) {
+        if (const auto home=image.function_home(entry); home && home->first==entry && home->second==*code.bound)
+            entry_stack.left=32;
+    }
     auto append = [&](std::uint32_t ip, BodyRowKind kind, const FunctionOp *op, std::string text = {}) {
         body.rows.push_back({.rva = ip, .kind = kind, .indented = static_cast<std::uint8_t>(in_guard+in_loop),
                              .op = op, .text = std::move(text)});
@@ -3328,15 +3399,18 @@ FunctionBody plan_body(const Image &image,FunctionCode &code,std::uint32_t entry
         auto next = std::next(it);
         auto after = ip + op.ins.length;
         unsigned nops = 1;
+        if (entry_stack.left) entry_stack.step(body,ip,op);
         if (op.ins.mnemonic == ZYDIS_MNEMONIC_NOP && !(op.ins.attributes & special_prefix)) {
             while (next != code.ops.end() && next->first == after && !next->second.incoming &&
                    next->second.ins.mnemonic == ZYDIS_MNEMONIC_NOP && !(next->second.ins.attributes & special_prefix)) {
                 ++nops;
+                if (entry_stack.left) entry_stack.step(body,next->first,next->second);
                 after += next->second.ins.length;
                 it = next++;
             }
         }
         const bool gap = next == code.ops.end() || next->first != after;
+        if (gap) entry_stack.left=0;
         const bool label = op.incoming != 0;
         const bool head = new_block || label;
         new_block = gap || terminal(op) || op.ins.meta.category == ZYDIS_CATEGORY_COND_BR;
@@ -5360,7 +5434,29 @@ NativeAnswer body_page(const Image &image, const FunctionCode &code, FunctionBod
                 if (text.size()>call.size()) append(std::string_view(text).substr(0,text.size()-call.size()));
                 calls.append(line.text,call,*action.op->direct);
             } else append(text);
-        } else append(text);
+        } else {
+            // Only revise the original single read after the original
+            // compact view and its page have already been selected. The
+            // richer coordinate must not feed the assembly cost model,
+            // change row grouping, or replace other rendered evidence.
+            bool projected=false;
+            if (mode==NativeMode::Explain && row.kind==BodyRowKind::Statement &&
+                row.count==1 && row.compact_count==1 && !row.result_bits && !body.entry_stack_reads.empty()) {
+                for (const auto &read:body.entry_stack_reads) {
+                    if (read.rva!=row.rva || &code.ops.at(read.rva)!=row.op) continue;
+                    const auto &op=*row.op;
+                    if (text!=statement(image,row.rva,op,true)) break;
+                    const auto width=std::to_string(op.ops[1].size);
+                    auto source="mem"+width+"[entry_rsp+"+std::to_string(read.offset)+"]";
+                    if (extending_move(op.ins.mnemonic))
+                        source=std::string(op.ins.mnemonic==ZYDIS_MNEMONIC_MOVZX ? "u" : "i")+width+"("+source+")";
+                    append(reg(op.ops[0].reg.value)+"="+source);
+                    projected=true;
+                    break;
+                }
+            }
+            if (!projected) append(text);
+        }
         if (notes) row_comments(*notes,code,line,i,size,[&](std::size_t j){return row_at(j).rva;},body.split_entry);
     }
     return answer;
