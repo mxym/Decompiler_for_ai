@@ -2798,8 +2798,14 @@ struct Project::ConditionalFields {
                 // An unrecognised write ends this observation; we do not
                 // assume disjointness. Even an exact store says nothing
                 // about the value or whether it executes on other paths.
+                const bool scalar_store=ins.mnemonic==ZYDIS_MNEMONIC_MOVSD &&
+                    ins.encoding==ZYDIS_INSTRUCTION_ENCODING_LEGACY && v.size==64 &&
+                    ins.operand_count_visible==2 && all.size()>=2 &&
+                    all[1].type==ZYDIS_OPERAND_TYPE_REGISTER &&
+                    all[1].actions==ZYDIS_OPERAND_ACTION_READ &&
+                    ZydisRegisterGetClass(all[1].reg.value)==ZYDIS_REGCLASS_XMM;
                 if (store==all.data() && ins.operand_count_visible==2 &&
-                    ins.mnemonic==ZYDIS_MNEMONIC_MOV && ins.address_width==64 &&
+                    (ins.mnemonic==ZYDIS_MNEMONIC_MOV || scalar_store) && ins.address_width==64 &&
                     v.mem.type==ZYDIS_MEMOP_TYPE_MEM && v.mem.index==ZYDIS_REGISTER_NONE &&
                     (v.mem.segment==ZYDIS_REGISTER_DS || v.mem.segment==ZYDIS_REGISTER_SS) &&
                     v.actions==ZYDIS_OPERAND_ACTION_WRITE && base<16 && (active&(1u<<base)) &&

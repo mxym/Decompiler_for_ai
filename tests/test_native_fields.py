@@ -1665,6 +1665,19 @@ def check_guarded_indexed_stores(exe, root):
          [(0x1038, "arg3[r8*8]+0x14 read64 lea@+0x1030"),
           (0x103f, "arg3[r8*8]+0x14 write16 lea@+0x1030 (jnz@+0x103c not taken)")],
          0x103f, "mov [r11+0x04], cx"),
+        # GCC's untyped scalar max-update: a single original m64 read,
+        # flag-producing compare, and m64 write only on the fallthrough.
+        ("48 8d 04 f7 f2 0f 10 08 66 0f 2f c1 76 04 f2 0f 11 00 66 0f 28 c1 c3",
+         [(0x1034, "arg1[rsi*8]+0x0 read64 lea@+0x1030"),
+          (0x103e, "arg1[rsi*8]+0x0 write64 lea@+0x1030 (jbe@+0x103c not taken)")],
+         0x103e, "movsd [rax], xmm0"),
+        # VEX and an actual 128-bit store are not the legacy scalar witness.
+        ("48 8d 04 f7 f2 0f 10 08 66 0f 2f c1 76 04 c5 fb 11 00 66 0f 28 c1 c3",
+         [(0x1034, "arg1[rsi*8]+0x0 read64 lea@+0x1030")],
+         0x103e, "vmovsd [rax], xmm0"),
+        ("48 8d 04 f7 f2 0f 10 08 66 0f 2f c1 76 04 66 0f 11 00 66 0f 28 c1 c3",
+         [(0x1034, "arg1[rsi*8]+0x0 read64 lea@+0x1030")],
+         0x103e, "movupd [rax], xmm0"),
         # A different predecessor can skip the address capture.
         ("85 c9 74 0a "+seed+"7d 03 89 50 04 c3",
          [(0x1039, "arg1[rsi*4]+0x14 read32 lea@+0x1034")], 0x103e, "mov [rax+0x04], edx"),
