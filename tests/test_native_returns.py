@@ -628,6 +628,44 @@ def check_literal_returns(exe, root):
     assert "r8d=7" in text(noted) and "return r8 // copy result" in text(noted), noted
 
 
+
+def check_guarded_bit_index(exe, root):
+    import json
+    import subprocess
+
+    from test_native_large_fields import elf
+
+    path = root / "guarded-bit-index.elf"
+    cases = (
+        # A physical TEST/self can survive independent register writes
+        # before the branch and on its nonzero arm.
+        ("89 f8 85 ff 8d 4e 07 74 08 89 f1 0f bd c7 83 c0 01 c3", True, False),
+        ("8b 0f 31 c0 85 c9 74 06 0f bd c1 83 c0 01 c3", True, True),
+        ("0f bd c7 83 c0 01 c3", False, False),
+        ("89 f8 85 f6 74 06 0f bd c7 83 c0 01 c3", False, False),
+        ("89 f8 48 85 ff 74 06 0f bd c7 83 c0 01 c3", False, False),
+        ("89 f8 85 ff 74 09 40 b7 00 0f bd c7 83 c0 01 c3", False, False),
+        ("31 c0 85 f6 74 04 85 ff 74 06 0f bd c7 83 c0 01 c3", False, False),
+        ("31 c0 f7 07 ff ff ff ff 74 06 0f bd 07 83 c0 01 c3", False, False),
+        ("89 f8 85 ff 74 06 0f bd c7 0f 95 c0 c3", False, False),
+    )
+    for code, positive, one_read in cases:
+        path.write_bytes(elf(bytes.fromhex(code)))
+        for mode in ("--session", "--session-compact"):
+            data = subprocess.check_output([exe, path, mode, "--gpu=off"],
+                input=b"explain 3000\nfunction-asm 3000 64\nexplain 3000\n", timeout=20)
+            cold, raw, warm = map(json.loads, data.splitlines())
+            assert cold == warm and not cold["limited"], (code, mode, cold)
+            assert any(row["text"].startswith("bsr ") for row in raw["lines"]), raw
+            ordinary = "\n".join(row["text"] for row in cold["lines"])
+            if positive:
+                assert "msb_index32(" in ordinary and "return" in ordinary and "bsr " not in ordinary, cold
+                if one_read:
+                    assert ordinary.count("mem32[") == 1, cold
+            else:
+                assert "msb_index" not in ordinary and "bsr " in ordinary, cold
+
+
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as tmp:
         check(Path(sys.argv[1]).resolve(), Path(tmp))
@@ -643,4 +681,5 @@ if __name__ == "__main__":
         check_live_copies(Path(sys.argv[1]).resolve(), Path(tmp))
         check_literal_returns(Path(sys.argv[1]).resolve(), Path(tmp))
         check_vector_temporaries(Path(sys.argv[1]).resolve(), Path(tmp))
+        check_guarded_bit_index(Path(sys.argv[1]).resolve(), Path(tmp))
     print("[PASS] typed terminal results and preserved return addresses")
