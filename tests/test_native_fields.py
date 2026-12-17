@@ -1383,6 +1383,32 @@ def check_nested_extensions(exe, root):
         assert {"rva": 0x103f, "text": ins} in raw["lines"] and "extended to " not in str(ordinary), (raw, ordinary)
 
 
+def check_index_numeric_reads(exe, root):
+    path = root/"indexed_numeric_reads.dll"
+    # Treat only the exact m32 operand as i32 or f32. A raw MOVSS
+    # neither commits to numerical arithmetic nor to a storage type.
+    fixtures = [
+        "48 8b 41 10 f3 0f 2a 04 90 f3 41 0f 59 04 90 c3",
+        "48 8b 41 10 f3 0f 10 04 90 f3 41 0f 10 0c 90 c3",
+        "48 8b 41 10 f3 0f 2a 40 04 f3 0f 59 40 04 c3",
+    ]
+    data, entries = program([bytes.fromhex("c3")]+[bytes.fromhex(code) for code in fixtures])
+    path.write_bytes(data)
+    a, b, c = entries[1:]
+    rows = index_views(exe, path, *(f"fields {site:x} 20" for site in (a,b,c)),
+                        f"function-asm {a:x} 20", f"fields {a:x} 20")
+    first, copy, mixed, raw, again = rows
+    assert first == again and not first["limited"], rows
+    summary = lambda r: [(x["rva"], x["text"]) for x in r["lines"]]
+    prefix, source, coefficient = "arg1+0x10 read64 ptr", "*(arg1+0x10)[rdx*4]+0x0 read32", "arg3[rdx*4]+0x0 read32"
+    assert summary(first) == [(a, prefix), (a+4, source+" i32 converted to f32"),
+                              (a+9, coefficient+" f32 input to mulss")], first
+    assert summary(copy) == [(b, prefix), (b+4, source), (b+9, coefficient)], copy
+    assert summary(mixed) == [(c, prefix), (c+4, "*(arg1+0x10)+0x4 read32")], mixed
+    asm = dict(summary(raw))
+    assert asm[a+4]=="cvtsi2ss xmm0, dword ptr [rax+rdx*4]" and asm[a+9]=="mulss xmm0, [r8+rdx*4]", raw
+
+
 def check_overlapping_extensions(exe, root):
     """Storage overlap is not uncertainty about a specific load opcode."""
     path = root/"overlapping_extensions.elf"
@@ -1800,6 +1826,7 @@ def check(exe, root):
     check_entry_index_addresses(exe, root)
     check_overlapping_extensions(exe, root)
     check_nested_extensions(exe, root)
+    check_index_numeric_reads(exe, root)
     check_gather_fields(exe, root)
     check_vex_masked_stores(exe, root)
     check_unique_entry_arms(exe, root)

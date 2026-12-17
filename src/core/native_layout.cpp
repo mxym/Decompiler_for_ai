@@ -155,8 +155,10 @@ struct ReadUses {
             use(zero[i],"zero-extended to ",16u<<i);
         }
         if (extension_sites_only) return;
-        if (floating!=Missing)
-            use(floating,"f"+std::to_string(float_source(operation))+" input to "+ZydisMnemonicGetString(operation),0);
+        if (floating!=Missing) {
+            if (operation==ZYDIS_MNEMONIC_CVTSI2SS) use(floating,"i32 converted to f32",0);
+            else use(floating,"f"+std::to_string(float_source(operation))+" input to "+ZydisMnemonicGetString(operation),0);
+        }
         if (masks) for (const auto &[value,ip,m,sites]:*masks) {
             const std::string prefix=m==ZYDIS_MNEMONIC_TEST ? "" : "rmw ";
             use(ip,prefix+ZydisMnemonicGetString(m)+" mask 0x"+hex_rva(value),0);
@@ -3743,6 +3745,13 @@ void Project::bind_fields(const Image &image,U32 entry,FunctionCode &code,const 
             field.read+=reads;
             field.write+=writes;
             const bool nested=nested_sign_read && !named && !path.root && !path.layout && path.parent!=Missing;
+            // Like the direct-root use, report what this particular
+            // decoded operand consumes, not a declaration or a different
+            // reading of the same field. A proved indexed root also has
+            // a derived path, without a parent pointer-load record.
+            const bool numeric=nested_sign_read && !named && !path.root && !path.layout && v.size==32 &&
+                (nested || (origin && origin<=inputs.size() && paths[origin].root &&
+                            v.mem.index!=ZYDIS_REGISTER_NONE));
             if (reads) {
                 field.first_read=std::min(field.first_read,ip);
                 if (!via && !named && ptr.path<=inputs.size() && path.root)
@@ -3753,7 +3762,16 @@ void Project::bind_fields(const Image &image,U32 entry,FunctionCode &code,const 
                          op.ops[0].type==ZYDIS_OPERAND_TYPE_REGISTER && op.ops[0].size==64 &&
                          op.ops[0].actions==ZYDIS_OPERAND_ACTION_WRITE)
                     field.uses.observe(ip,op,i);
+                else if (numeric && field.read==1 && !field.write && i==1 &&
+                         ins.encoding==ZYDIS_INSTRUCTION_ENCODING_LEGACY && ins.operand_count_visible==2 &&
+                         v.actions==ZYDIS_OPERAND_ACTION_READ && op.ops[0].type==ZYDIS_OPERAND_TYPE_REGISTER &&
+                         ZydisRegisterGetClass(op.ops[0].reg.value)==ZYDIS_REGCLASS_XMM &&
+                         (ins.mnemonic==ZYDIS_MNEMONIC_CVTSI2SS || float_source(ins.mnemonic)==32)) {
+                    field.uses.floating=ip;
+                    field.uses.operation=ins.mnemonic;
+                }
             }
+            if (numeric && (field.read>1 || field.write)) field.uses.floating=Missing;
             // Attribute the exact m32 -> r64 extension only to its own
             // observation, never to an aggregate with later reads/writes.
             if (nested && (field.read>1 || field.write)) field.uses.sign[2]=Missing;
