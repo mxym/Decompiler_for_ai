@@ -1,0 +1,9 @@
+# Keep an exact quotient when the final LEA combines it with its source
+
+On stripped Snappy's `MaxCompressedLength` at +0x3d50, ordinary Explain previously returned six raw instructions. It now returns `u64(u64(arg1) + u64(arg1) / 6 + 32)`. The outer u64 preserves the final 64-bit addition's wrap. Detailed Decompile presents the same formula; all original raw instructions and addresses remain.
+
+A narrow extension to the existing reciprocal proof accepts the already-proved unsigned quotient of the same original input, with coefficient one, consumed by the terminal exact 64-bit LEA and immediate ordinary RET. This is not a new multiply-high or instruction-pattern recognition path. The ordinary signed/unknown fallback remains. It rejects a different base, the low product, overwritten RDX, an unproved reciprocal, 32-bit address size, alternate entries and visible flag consumers. No memory operation, unresolved call, CFG change or new instruction decoding is introduced.
+
+Run `dfa LIBSNAPPY --session --json --gpu=off`, then `explain 3d50`, `decompile 3d50` and `function-asm 3d50`; repeat compact. True page shrinks from six displayed instructions to the exact expression. All six independent negative fixture streams (ordinary, Decompile, raw) remain byte-identical, including the live CF observer, and registered fixtures cover additional divisors and both bias signs. Independent integer checks near 64-bit boundaries confirm reciprocal error bounds and wrap. Related zstd/LZ4/Brotli bounds already had useful results and are not counted as gains.
+
+Linux GCC14 Release CPU gate passed 52/52, zero skipped, using the same local build-only GCC14 compatibility line excluded from the patch. JUnit SHA256 `f41f25e089ea06d8fab60fdc596ae1a75cf4969d9f37e92a469fdc259d067cfd`. No target was executed, no latency or Windows/GPU claim. Revert this commit independently to remove the final affine display while retaining prior quotient handling.
