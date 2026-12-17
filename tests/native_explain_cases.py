@@ -192,6 +192,14 @@ def check_explain_cases(exe, directory, program):
         "backward_return": "31 c0 48 85 c9 75 01 c3 8b 01 85 c0 74 f9 8b 41 04 c3",
         "read_cycle": "31 c0 48 85 c9 74 06 8b 01 85 c0 74 fa c3",
         "div3_64": third+"48 89 d0 48 d1 e8 c3",
+        "affine_div3": third+"48 d1 ea 48 8d 44 11 e0 c3",
+        "affine_div5": "48 b8 cdcccccccccccccc 48 f7 e1 48 c1 ea 02 48 8d 44 11 17 c3",
+        "affine_wrong_multiplier": "48 b8 acaaaaaaaaaaaaaa 48 f7 e1 48 d1 ea 48 8d 44 11 e0 c3",
+        "affine_rdx_overwrite": third+"48 d1 ea ba 05 00 00 00 48 8d 44 11 e0 c3",
+        "affine_low_product": third+"48 d1 ea 48 8d 44 02 e0 c3",
+        "affine_other_base": third+"48 d1 ea 49 8d 44 10 e0 c3",
+        "affine_flags": third+"41 0f 92 c0 48 d1 ea 48 8d 44 11 e0 c3",
+        "affine_addr32": third+"48 d1 ea 67 48 8d 44 11 e0 c3",
         "div7_64": seventh+"48 29 d1 48 d1 e9 48 8d 04 0a 48 c1 e8 02 c3",
         "div100_64": hundredth+"48 c1 e9 02 48 f7 e1 48 89 d0 48 c1 e8 02 c3",
         "mod3_64": third+"48 89 d0 48 83 e2 fe 48 d1 e8 48 01 c2 48 89 c8 48 29 d0 c3",
@@ -355,6 +363,18 @@ def check_explain_cases(exe, directory, program):
         assert f"return u64(arg1) / {d};" in text[f"div{d}_64"]
     for d in (3, 7):
         assert f"return u64(arg1) % {d};" in text[f"mod{d}_64"]
+    for k, div, bias in (("affine_div3", 3, "- 32"), ("affine_div5", 5, "+ 23")):
+        expected = f"return u64(u64(arg1) + u64(arg1) / {div} {bias})"
+        ordinary = content(query(addr[k]))
+        assert ordinary == expected, (k, ordinary)
+        asm, = session([f"function-asm {addr[k]:x}"])
+        assert [r["rva"] for r in asm["lines"]] == [
+            addr[k] + i for i in (0, 10, 13, 16 if div==3 else 17, 21 if div==3 else 22)
+        ], asm
+    for k in ("affine_wrong_multiplier", "affine_rdx_overwrite", "affine_low_product",
+              "affine_other_base", "affine_flags", "affine_addr32"):
+        assert ("umulwide(" in text[k] or "asm { mul " in text[k]) and "return " not in text[k], (k, text[k])
+    assert "setb r8b" in text["affine_flags"], text["affine_flags"]
     # At 2**64-2 the near reciprocal rounds one integer above floor(x/3).
     for name in ("off_by_one", "other_input", "missing_shift", "biased_average", "mul_low_used"):
         assert "umulwide(" in text[name] and "return " not in text[name], text[name]

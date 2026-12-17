@@ -232,6 +232,7 @@ struct FunctionCode {
         bool incomplete=false,sequence_setup=false;
         std::uint8_t inputs=0,prepared=0;
         std::uint8_t bytes=0,words=0;
+        std::uint8_t cutoff_entry32=0,cutoff_entry64=0;
         std::shared_ptr<const Literals> literals;
     };
     std::map<std::uint32_t,KnownCall> known_calls;
@@ -262,7 +263,8 @@ struct FunctionCode {
 };
 
 std::optional<std::uint64_t> register_literal(const Image &image,const FunctionCode &code,std::uint32_t ip,
-                                               const ZydisDecodedOperand &src,bool straight_line=false);
+                                               const ZydisDecodedOperand &src,bool straight_line=false,
+                                               bool *unchanged_entry=nullptr);
 FunctionCode::KnownCall::Literals nearby_call_literals(const Image &image,const FunctionCode &code,std::uint32_t ip,
     std::span<const ZydisRegister> slots,unsigned requested,unsigned &work);
 void resolve_index(const Image &image,FunctionCode &code,decltype(FunctionCode::ops)::iterator it);
@@ -352,9 +354,17 @@ struct FunctionBody {
     // Rows moved into a conditional keep their physical RVA and a
     // different indentation. The address-ordered view stays untouched.
     std::vector<BodyRow> alternatives;
+    // Sparse map from a chosen projected alternative to its physical E8.
+    std::vector<std::pair<std::size_t,std::uint32_t>> projected_entry_inputs;
     BodyRow &compact_at(std::size_t index) {
         return index<rows.size() ? rows[index] : alternatives[index-rows.size()];
     }
+    struct EntryXmmSite {
+        std::uint32_t ip,target;
+        std::array<std::uint8_t,8> origins;
+        std::uint8_t reg=0,bits=0;
+    };
+    std::optional<EntryXmmSite> entry_xmm;
     std::size_t assembly_anchor_cost = 0;
     // Nonzero only when the body wraps from the primary region to a
     // lower-addressed fragment. The instruction map stays address ordered.

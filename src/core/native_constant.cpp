@@ -234,7 +234,8 @@ struct Constants {
         return need || !common ? Value{} : *common;
     }
 
-    Value before(Iter it,Reg r,const Bound *pending=nullptr,bool fallthrough=false) {
+    Value before(Iter it,Reg r,const Bound *pending=nullptr,bool fallthrough=false,
+                 bool *unchanged_entry=nullptr) {
         const auto id=gpr_number(r);
         if (id<0 || id==gpr_number(ZYDIS_REGISTER_RSP)) return {};
         while (remaining && it!=begin) {
@@ -278,6 +279,8 @@ struct Constants {
                 return definition(it);
             }
         }
+        if (unchanged_entry && remaining && it==begin && !it->second.incoming && !it->second.non_branch_entry &&
+            !it->second.remote_label) *unchanged_entry=true;
         return {};
     }
 
@@ -342,13 +345,15 @@ struct Constants {
 } // namespace
 
 std::optional<std::uint64_t> register_literal(const Image &image,const FunctionCode &code,std::uint32_t ip,
-                                               const ZydisDecodedOperand &src,bool straight_line) {
+                                               const ZydisDecodedOperand &src,bool straight_line,bool *unchanged_entry) {
+    if (unchanged_entry) *unchanged_entry=false;
     if (code.overlap || code.fragment || code.windowed || code.resume_rva || (!straight_line && !code.partial.empty()) ||
         src.type!=ZYDIS_OPERAND_TYPE_REGISTER || gpr_number(src.reg.value)<0) return {};
     const auto it=code.ops.find(ip);
     if (it==code.ops.end()) return {};
     Constants constants{image,code.ops.begin(),straight_line};
-    const auto value=constants.before(it,src.reg.value).slice(src.size,byte_shift(src.reg.value));
+    const auto value=constants.before(it,src.reg.value,nullptr,false,unchanged_entry)
+        .slice(src.size,byte_shift(src.reg.value));
     if (value.full()) return value.value;
     return {};
 }

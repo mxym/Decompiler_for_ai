@@ -18,6 +18,8 @@ struct CallInputs {
     unsigned required=0;
     // An unfinished frontier can carry further integer inputs.
     unsigned unresolved=0;
+    // Physical low lanes from a locally budget-stopped primary entry walk.
+    std::uint8_t cutoff_read32=0,cutoff_read64=0;
     bool resolved=false;
     // A validated linkage name describes the full supported ABI layout.
     bool encoded=false;
@@ -47,5 +49,13 @@ struct InputEncoding {
 std::string_view complete_lifetime_alias(std::string_view first,std::string_view second,bool macho);
 InputEncoding msvc_integer_inputs(std::string_view raw);
 InputEncoding call_input_encoding(const Image &image,std::uint32_t target);
+// Independent physical witness. Never changes the integer layout or its
+// closure and never supplies a caller-side definition.
+struct FirstXmmRead {
+    std::uint16_t offset=0;
+    std::uint8_t id=0,bits=0;
+};
 CallInputs call_inputs(const Image &image,std::uint32_t target);
+CallInputs call_inputs(const Image &image,std::uint32_t target,FirstXmmRead &first);
+CallInputs observed_call_inputs(const Image &image,std::uint32_t target,FirstXmmRead *first);
 } // namespace dfa::native

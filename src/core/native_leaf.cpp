@@ -2351,6 +2351,37 @@ bool division_tail(const FunctionCode &code,const FunctionOp &mul,State &s,std::
             else if (m==ZYDIS_MNEMONIC_SHL) out=proof.scale(lhs,UINT64_C(1)<<shift);
             else if (m==ZYDIS_MNEMONIC_AND) out=proof.mask(lhs,rhs.imm.value.u);
         } else if (m==ZYDIS_MNEMONIC_LEA && rhs.type==ZYDIS_OPERAND_TYPE_MEMORY &&
+                   rhs.mem.disp.value && ins.address_width==64 && rhs.mem.scale==1 &&
+                   rhs.mem.type==ZYDIS_MEMOP_TYPE_AGEN && *id==0 &&
+                   !preshr && !s.narrow_result && s.reads.empty() && !s.restore &&
+                   !code.inferred && !code.fragment && !code.windowed && !code.overlap &&
+                   !code.has_targets && !code.back_edge && code.jumps.empty() && code.switches.empty() &&
+                   code.bound && s.entry==code.ops.begin()->first) {
+            // The destination is the sole returned word. LEA uses the same
+            // original input and its already proved quotient, not MUL's
+            // other result. No flag observer or second entry may intervene.
+            auto base=reg(rhs.mem.base), index=reg(rhs.mem.index);
+            if (index.kind==Term::Input) std::swap(base,index);
+            const auto q=proof.resolve(index);
+            const auto ret=std::next(it);
+            if (base.kind!=Term::Input || q.kind!=Term::Multiple || q.factor!=1 ||
+                ret==code.ops.end() || ret->first!=next || std::next(ret)!=code.ops.end() ||
+                ret->second.ins.mnemonic!=ZYDIS_MNEMONIC_RET || ret->second.ins.length!=1 ||
+                ret->second.ins.meta.branch_type!=ZYDIS_BRANCH_TYPE_NEAR ||
+                std::uint64_t(next)+1!=*code.bound ||
+                std::any_of(code.ops.begin(),code.ops.end(),[](const auto &r) {
+                    return r.second.incoming || r.second.non_branch_entry || r.second.no_return;
+                })) return false;
+            const auto x=cast(64,input);
+            const auto disp=rhs.mem.disp.value;
+            auto expr=x+" + "+x+" / "+number(q.divisor);
+            expr+=(disp<0 ? " - " : " + ")+number(disp<0 ? 0-std::uint64_t(disp) : std::uint64_t(disp));
+            s.regs[0]={cast(64,expr),64}; // address-size addition wraps modulo 2^64
+            s.regs[2]={};
+            s.cmp.reset();
+            ip=next;
+            return true;
+        } else if (m==ZYDIS_MNEMONIC_LEA && rhs.type==ZYDIS_OPERAND_TYPE_MEMORY &&
                    ins.address_width==64 && !rhs.mem.disp.value && rhs.mem.index!=ZYDIS_REGISTER_NONE) {
             const auto index=proof.scale(reg(rhs.mem.index),rhs.mem.scale);
             out=rhs.mem.base==ZYDIS_REGISTER_NONE ? index : proof.combine(reg(rhs.mem.base),index);

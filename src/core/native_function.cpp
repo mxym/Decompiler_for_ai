@@ -12,6 +12,7 @@
 #include "native_leaf_slots.hpp"
 #include "native_use.hpp"
 #include "native_xref_decode.hpp"
+#include "native_xmm.hpp"
 #include <algorithm>
 #include <array>
 #include <charconv>
@@ -3279,6 +3280,51 @@ bool loaded_condition(const Image &image,const FunctionCode &code,const BodyRow 
     return dead_after_branch(image,code,branch->first,reg);
 }
 
+// Collect entry versions alongside the existing listing pass. No extra
+// decode, and no reconstruction of a hidden or alternate predecessor.
+struct EntryXmmPrefix {
+    std::uint32_t next;
+    bool live;
+    unsigned remaining=24;
+    std::array<std::uint8_t,8> origins{1,2,3,4,5,6,7,8};
+
+    void step(std::uint32_t ip,const FunctionOp &op,FunctionBody &body) {
+        const auto &ins=op.ins;
+        if (!remaining || ip!=next || op.incoming || op.non_branch_entry || op.remote_label ||
+            ins.encoding!=ZYDIS_INSTRUCTION_ENCODING_LEGACY ||
+            (ins.attributes&(ZYDIS_ATTRIB_HAS_LOCK|ZYDIS_ATTRIB_HAS_SEGMENT))) { live=false; return; }
+        --remaining;
+        next=ip+ins.length;
+        if (ins.meta.category==ZYDIS_CATEGORY_CALL) {
+            if (op.direct && !op.linked() && !op.no_return && ins.length==5 &&
+                ins.meta.branch_type==ZYDIS_BRANCH_TYPE_NEAR && ins.raw.imm[0].is_relative)
+                body.entry_xmm=FunctionBody::EntryXmmSite{ip,*op.direct,origins};
+            live=false;  // No volatile vector value is carried across a call.
+            return;
+        }
+        switch (ins.mnemonic) {
+        case ZYDIS_MNEMONIC_ENDBR64: case ZYDIS_MNEMONIC_NOP:
+        case ZYDIS_MNEMONIC_PUSH: case ZYDIS_MNEMONIC_MOV: case ZYDIS_MNEMONIC_LEA:
+        case ZYDIS_MNEMONIC_ADD: case ZYDIS_MNEMONIC_SUB: return;
+        default: break;
+        }
+        const auto *v=op.ops;
+        if (ins.operand_count_visible==2 && v[0].type==ZYDIS_OPERAND_TYPE_REGISTER &&
+            v[1].type==ZYDIS_OPERAND_TYPE_REGISTER) {
+            const int dst=xmm_id(v[0].reg.value),src=xmm_id(v[1].reg.value);
+            if ((ins.mnemonic==ZYDIS_MNEMONIC_MOVD || ins.mnemonic==ZYDIS_MNEMONIC_MOVQ) &&
+                dst<0 && gpr_number(v[0].reg.value)>=0 && src>=0) return; // register observation only
+            if (dst>=0 && dst<8 && src>=0 && src<8 && v[0].size==128 && v[1].size==128 &&
+                v[0].actions==ZYDIS_OPERAND_ACTION_WRITE && (v[1].actions&ZYDIS_OPERAND_ACTION_READ) &&
+                xmm_full_copy(ins)) {
+                origins[dst]=origins[src];
+                return;
+            }
+        }
+        live=false;
+    }
+};
+
 FunctionBody plan_body(const Image &image,FunctionCode &code,std::uint32_t entry,bool explain,
                        std::optional<std::uint32_t> continuation = {}) {
     FunctionBody body;
@@ -3323,14 +3369,20 @@ FunctionBody plan_body(const Image &image,FunctionCode &code,std::uint32_t entry
             }
         } else append(ip,BodyRowKind::Select,&select);
     };
+    EntryXmmPrefix xmm{entry,image.is_elf() && image.sysv_abi() && !image.project &&
+        !code.automatic_types && code.bound.has_value() && code.partial.empty() &&
+        !code.inferred && !code.fragment && !code.windowed && !code.overlap && !code.resume_rva &&
+        !continuation && code.ops.begin()->first==entry && !image.go_code(entry)};
     for (auto it = code.ops.begin(); it != code.ops.end(); ++it) {
         const auto &[ip, op] = *it;
+        if (xmm.live) xmm.step(ip,op,body);
         auto next = std::next(it);
         auto after = ip + op.ins.length;
         unsigned nops = 1;
         if (op.ins.mnemonic == ZYDIS_MNEMONIC_NOP && !(op.ins.attributes & special_prefix)) {
             while (next != code.ops.end() && next->first == after && !next->second.incoming &&
                    next->second.ins.mnemonic == ZYDIS_MNEMONIC_NOP && !(next->second.ins.attributes & special_prefix)) {
+                if (xmm.live) xmm.step(next->first,next->second,body);
                 ++nops;
                 after += next->second.ins.length;
                 it = next++;
@@ -3512,8 +3564,44 @@ std::string flag_predicate(const Image &image,const FunctionCode &code,decltype(
     return result_predicate(writer,j,compact);
 }
 
+// The same completed SUB result remains live through one unrelated MOV.
+const FunctionOp *ordinary_sub_test(const Image &image,const FunctionCode &code,const BodyRow &row) {
+    if (image.project || code.fragment || code.windowed || code.overlap || !code.guard_entries_known() ||
+        !row.op || row.kind!=BodyRowKind::Condition || row.has_action() || row.count!=1 ||
+        row.compact_count!=1 || row.op->comparisons || row.op->compare_back) return nullptr;
+    const auto j=row.op->ins.mnemonic;
+    if (j!=ZYDIS_MNEMONIC_JZ && j!=ZYDIS_MNEMONIC_JNZ) return nullptr;
+    const auto branch=code.ops.find(row.rva);
+    if (branch==code.ops.end() || &branch->second!=row.op || branch==code.ops.begin()) return nullptr;
+    const auto move=std::prev(branch);
+    if (move==code.ops.begin()) return nullptr;
+    const auto sub=std::prev(move);
+    for (auto it=sub;it!=std::next(branch);++it) {
+        const auto &op=it->second;
+        if (op.incoming || op.non_branch_entry || op.remote_label || op.no_return ||
+            (op.ins.attributes&special_prefix) || code.transfers.contains(it->first)) return nullptr;
+        if (it!=branch && std::uint64_t(it->first)+op.ins.length!=std::next(it)->first) return nullptr;
+    }
+    const auto &m=move->second,&w=sub->second;
+    const auto &ms=m.ops[1],&md=m.ops[0],&wd=w.ops[0],&ws=w.ops[1];
+    if (m.ins.mnemonic!=ZYDIS_MNEMONIC_MOV || m.ins.operand_count_visible!=2 ||
+        (m.ins.cpu_flags && (m.ins.cpu_flags->tested || written_flags(*m.ins.cpu_flags))) ||
+        md.type!=ZYDIS_OPERAND_TYPE_REGISTER ||
+        (ms.type!=ZYDIS_OPERAND_TYPE_REGISTER && ms.type!=ZYDIS_OPERAND_TYPE_IMMEDIATE) ||
+        w.ins.mnemonic!=ZYDIS_MNEMONIC_SUB || w.ins.operand_count_visible!=2 ||
+        wd.type!=ZYDIS_OPERAND_TYPE_REGISTER || ws.type!=ZYDIS_OPERAND_TYPE_REGISTER ||
+        wd.size!=ws.size || (wd.size!=32 && wd.size!=64) ||
+        !w.ins.cpu_flags || !(w.ins.cpu_flags->modified&ZYDIS_CPUFLAG_ZF) ||
+        !result_sets_zero_sign(w.ins,w.ops)) return nullptr;
+    const auto dst=full_register(wd.reg.value), overwrite=full_register(md.reg.value);
+    if (dst<ZYDIS_REGISTER_RAX || dst>ZYDIS_REGISTER_R15 ||
+        overwrite<ZYDIS_REGISTER_RAX || overwrite>ZYDIS_REGISTER_R15 ||
+        dst==ZYDIS_REGISTER_RSP || overwrite==ZYDIS_REGISTER_RSP || dst==overwrite) return nullptr;
+    return &w;
+}
+
 std::string render_condition(const Image &image, const FunctionCode &code, const BodyRow &row, bool compact,
-                             ConditionInput input={},bool expression=false) {
+                             ConditionInput input={},bool expression=false,const FunctionOp *proved_sub=nullptr) {
     const auto &op = *row.op;
     auto it = code.ops.find(row.rva);
     if (row.kind==BodyRowKind::LoadedCondition) {
@@ -3563,7 +3651,9 @@ std::string render_condition(const Image &image, const FunctionCode &code, const
                           guard ? opposite(op.ins.mnemonic) : op.ins.mnemonic,compact);
         ++it;
     } else if (!op.comparisons) {
-        result+=flag_predicate(image,code,it,guard ? opposite(op.ins.mnemonic) : op.ins.mnemonic,compact);
+        const auto j=guard ? opposite(op.ins.mnemonic) : op.ins.mnemonic;
+        if (proved_sub) result+=result_predicate(*proved_sub,j,compact);
+        else result+=flag_predicate(image,code,it,j,compact);
         ++it;
     } else if (op.pair!=FunctionOp::Single) {
         const auto cmp=it++;
@@ -5028,6 +5118,14 @@ void compact_first_uses(const Image &image,const FunctionCode &code,FunctionBody
                     kept=next;
                 }
                 id=body.rows.size()+body.alternatives.size();
+                if (result_used && call.kind==BodyRowKind::ForwardCall && !call.compact_label &&
+                    !call.repeated_call) {
+                    const auto at=code.ops.find(call.rva);
+                    const auto proof=code.known_calls.find(call.rva);
+                    if (at!=code.ops.end() && &at->second==call.op && proof!=code.known_calls.end() &&
+                        proof->second.cutoff_entry64)
+                        body.projected_entry_inputs.emplace_back(id,call.rva);
+                }
                 body.alternatives.push_back({.rva=call.rva,.kind=BodyRowKind::Text,.saved_input=saved,
                     .indented=call.indented,.op=nullptr,.text=std::move(text)});
                 if (result_used) ++i;
@@ -5252,6 +5350,38 @@ bool preview_decision(const BodyRow &row) {
     return cat==ZYDIS_CATEGORY_CALL || cat==ZYDIS_CATEGORY_UNCOND_BR || cat==ZYDIS_CATEGORY_RET;
 }
 
+// Translate only an already selected ordinary row. The two XADD
+// outputs are one locked transaction; do not spell it as a second load.
+std::string locked_fetch_add(const Image &image,const FunctionCode &code,const BodyRow &row) {
+    if (!row.op || row.kind!=BodyRowKind::Assembly || row.compact_label ||
+        row.region!=RegionForm::None || row.count!=1 || row.compact_count!=1 ||
+        image.project || code.automatic_types || code.fragment || code.overlap ||
+        code.windowed || code.resume_rva || !code.partial.empty() ||
+        !code.switches.empty() || !code.jumps.empty() || !code.transfers.empty()) return {};
+    const auto &op=*row.op;
+    const auto &ins=op.ins;
+    if (ins.mnemonic!=ZYDIS_MNEMONIC_XADD || ins.encoding!=ZYDIS_INSTRUCTION_ENCODING_LEGACY ||
+        !(ins.attributes&ZYDIS_ATTRIB_HAS_LOCK) || (ins.attributes&(special_prefix&~ZYDIS_ATTRIB_HAS_LOCK)) ||
+        ins.address_width!=64 || ins.operand_count_visible!=2 || !ins.cpu_flags ||
+        (op.live_flags_after&written_flags(*ins.cpu_flags)) || op.names) return {};
+    const auto &mem=op.ops[0],&src=op.ops[1];
+    if (mem.type!=ZYDIS_OPERAND_TYPE_MEMORY || mem.mem.type!=ZYDIS_MEMOP_TYPE_MEM ||
+        src.type!=ZYDIS_OPERAND_TYPE_REGISTER || src.actions!=ZYDIS_OPERAND_ACTION_READWRITE ||
+        mem.actions!=ZYDIS_OPERAND_ACTION_READWRITE || src.size!=mem.size ||
+        (mem.size!=32 && mem.size!=64) || mem.mem.index!=ZYDIS_REGISTER_NONE ||
+        (mem.mem.segment!=ZYDIS_REGISTER_DS && mem.mem.segment!=ZYDIS_REGISTER_SS)) return {};
+    const auto key=full_register(src.reg.value);
+    if (mem.mem.base<ZYDIS_REGISTER_RAX || mem.mem.base>ZYDIS_REGISTER_R15 ||
+        key<ZYDIS_REGISTER_RAX || key>ZYDIS_REGISTER_R15 || key==ZYDIS_REGISTER_RSP ||
+        key==mem.mem.base) return {};
+    auto addr=reg(mem.mem.base);
+    const auto d=mem.mem.disp.value;
+    if (d) addr+=(d<0 ? "-" : "+")+std::to_string(d<0 ? 0u-static_cast<std::uint64_t>(d) :
+                                                      static_cast<std::uint64_t>(d));
+    const auto input=reg(src.reg.value);
+    return input+"=atomic_fetch_add"+std::to_string(mem.size)+"("+addr+","+input+")";
+}
+
 NativeAnswer body_page(const Image &image, const FunctionCode &code, FunctionBody &body, std::string scope,
                        NativeMode mode, std::size_t limit, std::size_t skip,BodyFormat format,bool preview=false) {
     NativeAnswer answer;
@@ -5343,14 +5473,39 @@ NativeAnswer body_page(const Image &image, const FunctionCode &code, FunctionBod
             line.text += '\n';
         if (row.indented)
             line.text.append(mode==NativeMode::Explain ? row.indented-unsigned(body.dedent) : 2u*row.indented,' ');
-        const auto &text = render_row(image, code, body, row, mode == NativeMode::Explain);
+        const auto &cached = render_row(image, code, body, row, mode == NativeMode::Explain);
+        std::string condition;
+        if (mode==NativeMode::Explain && !format.terse) {
+            if (const auto *writer=ordinary_sub_test(image,code,row))
+                condition=render_condition(image,code,row,true,{},false,writer);
+        }
+        const auto &text=condition.empty() ? cached : condition;
         const auto append=[&](std::string_view part) {
             if (format.terse && mode==NativeMode::Explain && (row.kind==BodyRowKind::Text || row.conditional()))
                 append_block(line.text,part,!image.project);
             else line.text+=part;
+            if (!grouped || body.projected_entry_inputs.empty() || code.fragment ||
+                code.windowed || code.resume_rva || row.kind!=BodyRowKind::Text) return;
+            const auto id=body.compact_rows[i];
+            const auto proof=std::lower_bound(body.projected_entry_inputs.begin(),body.projected_entry_inputs.end(),
+                id,[](const auto &entry,std::size_t key){return entry.first<key;});
+            if (proof==body.projected_entry_inputs.end() || proof->first!=id || proof->second!=row.rva) return;
+            const auto call=code.known_calls.find(proof->second);
+            if (call==code.known_calls.end() || !call->second.cutoff_entry64) return;
+            constexpr std::string_view names[]={"rdi","rsi","rdx","rcx","r8","r9"};
+            auto separator=" /* in ";
+            for (unsigned slot=0;slot<std::size(names);++slot) {
+                if (!(call->second.cutoff_entry64&(1u<<slot))) continue;
+                line.text.append(separator).append(names[slot]).append("=entry.").append(names[slot]);
+                separator=",";
+            }
+            line.text.append(" */");
         };
         auto &action=brief_calls && row.has_action() ? body.compact_at(row.inline_action-1) : row;
-        if (mode == NativeMode::Decompile && row.kind == BodyRowKind::Assembly)
+        const auto fetch_add=mode==NativeMode::Explain ? locked_fetch_add(image,code,row) : std::string{};
+        if (!fetch_add.empty())
+            append(fetch_add);
+        else if (mode == NativeMode::Decompile && row.kind == BodyRowKind::Assembly)
             line.text.append("asm { ").append(text).append(" }");
         else if (brief_calls && action.op && action.op->direct && action.op->ins.mnemonic==ZYDIS_MNEMONIC_CALL) {
             // An inline guard and its action can have different cache
@@ -5361,6 +5516,42 @@ NativeAnswer body_page(const Image &image, const FunctionCode &code, FunctionBod
                 calls.append(line.text,call,*action.op->direct);
             } else append(text);
         } else append(text);
+        if (brief_calls && &action==&row && body.entry_xmm && body.entry_xmm->bits &&
+            body.entry_xmm->ip==row.rva && row.op && row.op->direct==body.entry_xmm->target &&
+            row.op->ins.mnemonic==ZYDIS_MNEMONIC_CALL && row.region==RegionForm::None &&
+            row.count==1 && row.compact_count==1 && text.starts_with("call ") &&
+            text.find('\n')==text.npos && text.find(" [in ")==text.npos &&
+            (row.kind==BodyRowKind::Statement || row.kind==BodyRowKind::ShortAssembly)) {
+            const auto &x=*body.entry_xmm;
+            const auto lane=".lo"+std::to_string(x.bits);
+            const auto suffix=" [in xmm"+std::to_string(x.reg)+lane+"=entry.xmm"+
+                std::to_string(x.origins[x.reg]-1)+lane+"]";
+            if (text.size()+suffix.size()<=80) line.text+=suffix;
+        }
+        // The unprefixed long-mode A5 is a single string transfer, not SSE
+        // MOVSD. Its implicit operands are fixed even if DF is unknown.
+        if (mode==NativeMode::Explain && !format.terse && row.kind==BodyRowKind::Assembly &&
+            !row.has_action() && row.count==1 && row.compact_count==1 && row.op) {
+            const auto &ins=row.op->ins;
+            if (ins.meta.category==ZYDIS_CATEGORY_STRINGOP && ins.mnemonic==ZYDIS_MNEMONIC_MOVSD &&
+                ins.encoding==ZYDIS_INSTRUCTION_ENCODING_LEGACY && ins.opcode_map==ZYDIS_OPCODE_MAP_DEFAULT &&
+                ins.opcode==0xa5 && ins.length==1 && ins.operand_width==32 && ins.address_width==64 &&
+                !ins.operand_count_visible)
+                line.text+=" /* mem32[rdi]=mem32[rsi]; rsi,rdi += DF ? -4 : 4 */";
+            else if (image.is_elf() && image.sysv_abi() && ins.mnemonic==ZYDIS_MNEMONIC_XCHG &&
+                     ins.encoding==ZYDIS_INSTRUCTION_ENCODING_LEGACY &&
+                     ins.opcode_map==ZYDIS_OPCODE_MAP_DEFAULT && ins.opcode==0x87 && ins.address_width==64 &&
+                     (ins.operand_width==32 || ins.operand_width==64) && ins.operand_count_visible==2 &&
+                     (!ins.raw.prefix_count || (ins.raw.prefix_count==1 &&
+                                               (ins.raw.prefixes[0].value&0xf0)==0x40))) {
+                // Memory XCHG locks implicitly; a register-register exchange does not.
+                const auto &m=row.op->ops[0],&r=row.op->ops[1];
+                if (m.type==ZYDIS_OPERAND_TYPE_MEMORY && m.mem.type==ZYDIS_MEMOP_TYPE_MEM &&
+                    r.type==ZYDIS_OPERAND_TYPE_REGISTER && m.size==ins.operand_width && r.size==m.size &&
+                    m.actions==ZYDIS_OPERAND_ACTION_READWRITE && r.actions==ZYDIS_OPERAND_ACTION_READWRITE)
+                    line.text+=m.size==32 ? " /* atomic mem32 exchange */" : " /* atomic mem64 exchange */";
+            }
+        }
         if (notes) row_comments(*notes,code,line,i,size,[&](std::size_t j){return row_at(j).rva;},body.split_entry);
     }
     return answer;

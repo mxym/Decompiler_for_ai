@@ -576,6 +576,160 @@ def check_shared_calculation(exe, path):
     assert replies[-3]["lines"][0]["rva"]==replies[-2]["lines"][0]["rva"]==0x1007
 
 
+def check_string_move_effects(exe, path):
+    # The generated code is never executed. Pin one physical A5 row
+    # inside a statically induced loop, including differing address/segment
+    # assumptions, and keep the SSE opcode that shares its mnemonic separate.
+    cases = [
+        ("fc", "a5", "", True),    # CLD
+        ("fd", "a5", "fc", True),  # STD, restore DF before RET
+        ("", "a5", "", True),      # entry DF not assumed
+        ("", "f2 0f 10 06", "", False),  # SSE MOVSD xmm0,[rsi]
+        ("", "f3 a5", "", False),        # REP
+        ("", "67 a5", "", False),        # addr32
+        ("", "64 a5", "", False),        # FS
+        ("", "48 a5", "", False),        # qword move
+    ]
+    bodies, offsets = [], []
+    for before, ins, after, _ in cases:
+        before, ins, after = map(bytes.fromhex, (before, ins, after))
+        loop = ins + b"\x83\xea\x01"  # sub edx,1
+        loop += bytes((0x75, (-(len(loop) + 2)) & 255))
+        taken = before + loop + after
+        bodies.append(b"\x85\xd2\x74" + bytes([len(taken)]) + taken + b"\xb8\x13\x00\x00\x00\xc3")
+        offsets.append(4 + len(before))
+    image, entries = program(bodies)
+    path.write_bytes(image)
+    note = " /* mem32[rdi]=mem32[rsi]; rsi,rdi += DF ? -4 : 4 */"
+
+    def query(*args):
+        return json.loads(subprocess.check_output(
+            [exe, path, *args, "--json", "--gpu=off"], timeout=30))
+
+    def joined(answer):
+        return "\n".join(row["text"] for row in answer["lines"])
+
+    for entry, offset, (_, opcode, _, positive) in zip(entries, offsets, cases):
+        address = entry + offset
+        default = query(f"--explain={entry:x}")
+        assert not default["limited"], default
+        ordinary = joined(default)
+        # The appended effects stay on the one original row, inside the loop.
+        if positive:
+            assert ordinary.count("movsd" + note) == ordinary.count(note) == 1, default
+            rank = next(i for i, line in enumerate(ordinary.splitlines()) if note in line)
+            single = query(f"--explain={entry:x}", f"--native-skip={rank}", "--native-limit=1")
+            assert single["lines"][0]["rva"] == address and note in joined(single), single
+        else:
+            assert note not in ordinary, default
+        raw = query(f"--asm={address:x}", "--native-limit=1")
+        assert raw["lines"][0]["rva"] == address and note not in joined(raw), raw
+        if opcode == "a5":
+            assert joined(raw) == "movsd", raw
+        full = query(f"--decompile={entry:x}")
+        assert note not in joined(full), full
+        terse = subprocess.check_output([exe, path, "--session-compact", "--gpu=off"],
+                                        input=f"explain {entry:x} 32\n".encode(), timeout=30)
+        assert note not in joined(json.loads(terse)), terse
+
+
+def check_implicit_exchange(exe, path):
+    # Same opcode 87 for register/register and memory forms. Only the
+    # ordinary unprefixed dword/qword memory forms receive an atomic note.
+    forms = [
+        ("87 07", 32), ("48 87 07", 64), ("87 d8", 0),
+        ("0f b1 37", 0), ("f0 87 07", 0), ("66 87 07", 0),
+        ("64 87 07", 0), ("67 87 07", 0),
+    ]
+    from test_native_elf_split import framed
+
+    entries = [0x1000 + 0x10*i for i in range(len(forms))]
+    path.write_bytes(framed([(entry, bytes.fromhex("89 f0 " + op + " c3"), "")
+                             for entry, (op, _) in zip(entries, forms)]))
+
+    def query(*args):
+        return json.loads(subprocess.check_output(
+            [exe, path, *args, "--json", "--gpu=off"], timeout=30))
+
+    def joined(answer):
+        return "\n".join(row["text"] for row in answer["lines"])
+
+    for entry, (_, width) in zip(entries, forms):
+        view = query(f"--explain={entry:x}")
+        raw = query(f"--asm={entry+2:x}", "--native-limit=1")
+        full = query(f"--decompile={entry:x}")
+        terse = subprocess.check_output([exe, path, "--session-compact", "--gpu=off"],
+                                        input=f"explain {entry:x} 32\n".encode(), timeout=30)
+        original = joined(raw)
+        assert raw["lines"][0]["rva"] == entry + 2
+        assert all("atomic mem" not in output for output in
+                   [original, joined(full), joined(json.loads(terse))]), (raw, full, terse)
+        if width:
+            assert original == ("xchg [rdi], eax" if width==32 else "xchg [rdi], rax"), raw
+            note = f" /* atomic mem{width} exchange */"
+            assert not view["limited"] and joined(view).splitlines() == ["eax=esi", original+note, "ret"], view
+            single = query(f"--explain={entry:x}", "--native-skip=1", "--native-limit=1")
+            assert single["lines"] == [{"rva": entry+2, "text": original+note}], single
+        else:
+            assert "atomic mem" not in joined(view), view
+
+    # The same supported-sized exchange is outside this ELF-only pilot in PE.
+    pe, (entry,) = program([bytes.fromhex("89 d0 87 01 c3")])
+    path = path.with_suffix(".dll")
+    path.write_bytes(pe)
+    view = joined(query(f"--explain={entry:x}"))
+    assert "xchg [rcx], eax" in view and "atomic mem" not in view, view
+
+
+def check_locked_fetch_add(exe, path):
+    from test_native_elf_split import framed
+
+    for sysv in (True, False):
+        base, delta = ("rdi", "esi") if sysv else ("rcx", "edx")
+        copy = "89 f0" if sysv else "89 d0"
+        copy64 = "48 89 f0" if sysv else "48 89 d0"
+        add = "01 f0" if sysv else "01 d0"
+        m, disp = ("07", "47 f8") if sysv else ("01", "41 f8")
+        exact = f"f0 0f c1 {m}"
+        cases = (
+            (copy, exact, "c3", f"eax=atomic_fetch_add32({base},eax)", ""),
+            (copy, exact, add+" c3", f"eax=atomic_fetch_add32({base},eax)", "eax+="+delta),
+            (copy64, f"f0 48 0f c1 {disp}", "c3", f"rax=atomic_fetch_add64({base}-8,rax)", ""),
+            # Preserve raw when its flags are subsequently read.
+            (copy, exact, "0f 92 c2 0f b6 c2 c3", "", ""),
+            # No atomic claim for no LOCK, 16-bit, unusual address, or alias.
+            (copy, f"0f c1 {m}", "c3", "", ""),
+            (copy, f"66 f0 0f c1 {m}", "c3", "", ""),
+            (copy, f"64 f0 0f c1 {m}", "c3", "", ""),
+            (copy, f"67 f0 0f c1 {m}", "c3", "", ""),
+            ("48 89 f8" if sysv else "48 89 c8", "f0 0f c1 00", "c3", "", ""),
+        )
+        for pre, op, post, expected, following in cases:
+            code = bytes.fromhex(f"{pre} {op} {post}")
+            if sysv:
+                entry = 0x1030
+                data = framed([(entry,code,"")])
+            else:
+                data, (_,entry) = program([bytes.fromhex("c3"),code])
+            path.write_bytes(data)
+            pc = entry+len(bytes.fromhex(pre))
+            cmds = f"explain {entry:x}\ndecompile {entry:x}\nfunction-asm {entry:x} 40\n"
+            for mode in ("--session", "--session-compact"):
+                payload = subprocess.check_output([exe,path,mode,"--gpu=off"],input=cmds.encode(),timeout=30)
+                explain, decompile, asm = list(map(json.loads,payload.splitlines()))
+                views = ["\n".join(row["text"] for row in r["lines"]) for r in (explain,decompile,asm)]
+                assert not explain["limited"], explain
+                assert "atomic_fetch_add" not in views[1] and "atomic_fetch_add" not in views[2], views
+                assert any(r["rva"]==pc and "xadd " in r["text"] for r in asm["lines"]), asm
+                if expected:
+                    assert views[0].splitlines().count(expected)==1, views
+                    assert "lock xadd" not in views[0], views
+                    if following:
+                        assert views[0].index(expected)<views[0].index(following), views
+                else:
+                    assert "atomic_fetch_add" not in views[0] and "xadd " in views[0], views
+
+
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as folder:
         check(Path(sys.argv[1]).resolve(), Path(folder)/"branches.dll")
@@ -585,3 +739,6 @@ if __name__ == "__main__":
         check_grouped_call(Path(sys.argv[1]).resolve(), Path(folder)/"callback.dll")
         check_deep_loops(Path(sys.argv[1]).resolve(), Path(folder)/"deep.dll")
         check_shared_calculation(Path(sys.argv[1]).resolve(), Path(folder)/"pairs.dll")
+        check_string_move_effects(Path(sys.argv[1]).resolve(), Path(folder)/"string-moves.dll")
+        check_implicit_exchange(Path(sys.argv[1]).resolve(), Path(folder)/"exchanges.elf")
+        check_locked_fetch_add(Path(sys.argv[1]).resolve(), Path(folder)/"fetch-add.elf")

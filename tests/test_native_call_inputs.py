@@ -1,5 +1,7 @@
 """Check call input recovery from bounded x86-64 code and linkage names."""
+import json
 import struct
+import subprocess
 import sys
 import tempfile
 from pathlib import Path
@@ -646,12 +648,283 @@ def check_win64_homes(exe, path):
     assert "-> Box::build [rcx=rsp+40,rdx=rsp+56]" in visible, visible
 
 
+def xmm_first_read_image(path):
+    a,b,c,clean = 0x1000,0x3ac0,0x2300,0x2340
+    def index(target):
+        return ((target ^ (target>>12))*2654435761 & 0xffffffff)>>18
+    assert a!=b and index(a)==index(b)==0x574
+    # Two different first reads in the very same old cache slot.
+    funcs={a:bytes.fromhex("66 0f 7e c0 c3"), b:bytes.fromhex("f2 0f 59 c1 c3"),
+           c:bytes.fromhex("85 ff 74 05 66 0f 7e c0 c3 31 c0 c3"), clean:bytes.fromhex("31 c0 c3")}
+    calls = {}
+    def caller(start,target,copy=False,prefix=b"",witness=True):
+        code=bytes.fromhex("48 83 ec 08")+prefix+bytes.fromhex("66 0f 28 c1" if copy else "")
+        call=start+len(code)
+        funcs[start]=code+b"\xe8"+struct.pack("<i",target-call-5)+bytes.fromhex("48 83 c4 08 c3")
+        calls[start]=(call,target,(32 if target==a else 64) if witness else 0,int(copy))
+    for ip,target,copy in ((0x2800,a,False),(0x2840,b,False),(0x2880,a,True),
+                           (0x28c0,a,False),(0x2900,b,True)):
+        caller(ip,target,copy)
+    # A genuine overwrite, a two-entry caller merge, and a preceding
+    # real CALL must not inherit an incoming vector fact. A conditional
+    # callee read likewise cannot masquerade as an entry-prefix read.
+    caller(0x2940,a,prefix=bytes.fromhex("66 0f ef c0"),witness=False)
+    caller(0x2980,a,prefix=bytes.fromhex("85 ff 74 04 66 0f 28 c1"),witness=False)
+    caller(0x29c0,a,prefix=direct(0xe8,0x29c4,clean),witness=False)
+    caller(0x2a00,c,witness=False)
+    d=bytearray(0x4400)
+    d[:16]=b"\x7fELF"+bytes([2,1,1])+bytes(9)
+    struct.pack_into("<HHIQQQIHHHHHH",d,16,3,62,1,0,64,0,0,64,56,4,0,0,0)
+    for i,(kind,flags,off,size) in enumerate(((1,4,0,0x200),(1,5,0x1000,0x3000),
+                                             (1,4,0x4000,0x400),(0x6474e550,4,0x4000,12+8*len(funcs)))):
+        struct.pack_into("<IIQQQQQQ",d,64+56*i,kind,flags,off,off,off,size,size,4)
+    cie=0x4000+12+8*len(funcs)
+    struct.pack_into("<IiI",d,0x4000,0x3b031b01,cie-0x4004,len(funcs))
+    struct.pack_into("<II12s",d,cie,16,0,bytes.fromhex("01 7a 52 00 01 78 10 01 1b"))
+    fde=cie+20
+    for j,(ip,code) in enumerate(sorted(funcs.items())):
+        d[ip:ip+len(code)]=code
+        struct.pack_into("<ii",d,0x4000+12+j*8,ip-0x4000,fde-0x4000)
+        struct.pack_into("<IIiiI",d,fde,16,fde+4-cie,ip-(fde+8),len(code),0)
+        fde+=20
+    path.write_bytes(d)
+    return calls
+
+def check_first_xmm_read(exe, path):
+    calls=xmm_first_read_image(path)
+    for mode in ("--session","--session-compact"):
+        forward=tuple(calls)
+        saved={}
+        for order in (forward,tuple(reversed(forward))):
+            commands="".join(f"explain rva:{ip:x}\n" for ip in order)
+            result=subprocess.run([exe,path,mode,"--json","--gpu=off"],input=commands.encode(),
+                                  capture_output=True,check=True,timeout=20)
+            assert not result.stderr,result.stderr
+            rows=[json.loads(line) for line in result.stdout.splitlines()]
+            assert len(rows)==len(order),result.stdout
+            scope=None
+            for ip,row in zip(order,rows):
+                if "scope_ref" in row:
+                    assert row.pop("scope_ref")=="prev" and scope is not None,row
+                    assert "scope" not in row,row
+                    row["scope"]=scope
+                else:
+                    scope=row.get("scope")
+                assert "error" not in row and not row["limited"],row
+                _,target,width,source=calls[ip]
+                line=next(line for line in text(row).splitlines() if f"call +0x{target:x}" in line)
+                if width:
+                    suffix=f" [in xmm0.lo{width}=entry.xmm{source}.lo{width}]"
+                    assert line==f"call +0x{target:x}"+suffix and text(row).count(" [in xmm")==1,row
+                else:
+                    assert " [in xmm" not in text(row),row
+                if ip in saved:
+                    assert row==saved[ip],(mode,hex(ip),saved[ip],row)
+                saved[ip]=row
+
+def check_paid_cutoff_entry32(exe, root):
+    from test_native_elf_split import framed, jump
+    PRIMARY,COLLISION,TAIL=0x1400,0x3ec0,0x4f00
+    def cache_index(x):
+        return (((x^(x>>12))*2654435761)&0xffffffff)>>18
+    assert PRIMARY!=COLLISION and cache_index(PRIMARY)==cache_index(COLLISION)
+    head=bytes.fromhex("4885ff 4885f6 4885d2 4885c9")
+    read=bytes.fromhex("4489c0 4489ca") # EAX <- R8D, EDX <- R9D
+    long=bytes.fromhex("90")*500+b"\xc3"
+    start=bytes.fromhex("f30f1efa")
+    setup=bytes.fromhex("4883ec08")
+    finish=bytes.fromhex("4883c408 c3")
+
+    def caller(at,target,pre=b""):
+        body=start+setup+pre
+        return body+jump(b"\xe8",at+len(body),target)+finish
+
+    def make(kind):
+        primary=start+head+read+bytes.fromhex("85c0 85d2")+long
+        if kind=="conditional":
+            # An alternate edge bypasses exactly the two physical reads.
+            primary=start+head+bytes.fromhex("85ff 7406")+read+long
+        elif kind=="aliased-callee":
+            # R8B overwrites the demanded low 32-bit version.
+            primary=start+head+bytes.fromhex("41b007")+read+long
+        elif kind=="aliased-client":
+            pass
+        elif kind=="tail":
+            prefix=start+read
+            primary=prefix+jump(b"\xe9",PRIMARY+len(prefix),TAIL)
+        elif kind=="terminal":
+            primary=start+read+bytes.fromhex("0f0b")
+        elif kind=="closed":
+            primary=start+read+b"\xc3"
+        elif kind=="client-join":
+            pass
+        elif kind!="collision":
+            raise AssertionError(kind)
+        sink=start+bytes.fromhex("b804000000 c3")
+        prefix=bytes.fromhex("85ff 7403 4531c0") if kind=="client-join" else (
+            bytes.fromhex("41b007 41b108") if kind=="aliased-client" else b"")
+        rows=[(0x1000,caller(0x1000,PRIMARY,prefix),""),
+              (0x1040,caller(0x1040,PRIMARY,bytes.fromhex("41b007 41b108")),""),
+              (0x1080,caller(0x1080,COLLISION),""),
+              (PRIMARY,primary,""),(COLLISION,sink,""),(TAIL,sink,"")]
+        # framed generates small GNU unwind records. Move its data segment
+        # to a disjoint file range so these larger NOP fixtures stay mapped.
+        raw=framed([(a,b"\xc3","") for a,_,_ in rows],frame_address=0x8000)
+        frame=bytearray(raw[0x300:0x500])
+        data=bytearray(raw[:0x200])+bytearray(0x5000)
+        data[0x5000:0x5200]=frame
+        struct.pack_into("<QQ",data,64+56+32,0x4000,0x4000)
+        for index in (2,3):
+            struct.pack_into("<Q",data,64+56*index+8,0x5000)
+        for a,body,_ in rows:
+            pos=0x200+a-0x1000
+            data[pos:pos+len(body)]=body
+        cursor=12+8*len(rows)+8+16
+        for _,body,_ in rows:
+            struct.pack_into("<I",data,0x5000+cursor+12,len(body))
+            cursor+=20
+        return data
+
+    # The three CALL sites share a target, or share the exact cache slot.
+    # Bind only the first unchanged site, never the overwritten call.
+    for case in ("collision", "conditional", "aliased-callee", "aliased-client",
+                 "client-join", "tail", "terminal", "closed"):
+        path=root/(case+".elf")
+        path.write_bytes(make(case))
+        for mode in ("--session","--session-compact"):
+            forward=(0x1000,0x1040,0x1080,0x1000,0x1040)
+            reverse=(0x1080,0x1040,0x1000,0x1080,0x1000)
+            saved={}
+            for order in (forward,reverse):
+                result=subprocess.run([exe,path,mode,"--json","--gpu=off"],
+                    input="".join(f"explain {ip:x}\n" for ip in order).encode(),
+                    capture_output=True,check=True,timeout=20)
+                assert not result.stderr,result.stderr
+                rows=[json.loads(line) for line in result.stdout.splitlines()]
+                assert len(rows)==len(order),result.stdout
+                scope=None
+                for ip,row in zip(order,rows):
+                    if "scope_ref" in row:
+                        assert row.pop("scope_ref")=="prev" and scope is not None,row
+                        row["scope"]=scope
+                    else:
+                        scope=row.get("scope")
+                    assert not row.get("error") and not row["limited"],row
+                    content=text(row)
+                    if ip==0x1000 and case=="collision":
+                        assert "call +0x1400 [in r8d=entry.r8d,r9d=entry.r9d]" in content,row
+                    else:
+                        assert "r8d=entry.r8d" not in content and "r9d=entry.r9d" not in content,row
+                    if ip==0x1040 and case=="collision":
+                        assert "call +0x1400 [r8b=7,r9b=8] [in r8d,r9d]" in content,row
+                    if ip in saved:
+                        assert row==saved[ip],(case,mode,hex(ip),saved[ip],row)
+                    saved[ip]=row
+
+
+def check_paid_projected_entry64(exe, root):
+    from test_native_elf_split import framed, jump
+
+    original, collision, ret_target=0x1400,0x3ec0,0x4f00
+    index=lambda rva: (((rva^(rva>>12))*2654435761)&0xffffffff)>>18
+    assert original!=collision and index(original)==index(collision)
+
+    def fixture(kind):
+        enter=bytes.fromhex("f30f1efa 4883ec08")
+        leave=bytes.fromhex("4883c408 c3")
+
+        def caller(ip,target,setup=b"",use=b""):
+            prefix=enter+setup
+            return prefix+jump(b"\xe8",ip+len(prefix),target)+use+leave
+
+        copy=bytes.fromhex("89c1 31c0 8d4103")  # ECX from original EAX; independently kill old RAX.
+        reads=bytes.fromhex("8b07 8b16 85c0 85d2 4489c0 4489ca 85c0 85d2 4885d2 4885c9")
+        if kind=="conditional":
+            # A real branch can bypass the two wide reads; no prefix fact.
+            reads=bytes.fromhex("85d2 7404 8b07 8b16")+reads[4:]
+        if kind=="overwrite":
+            # Entry RDI is replaced, RSI is not. Do not lose the latter.
+            reads=bytes.fromhex("4889d7")+reads
+        leaf=bytes.fromhex("f30f1efa")+reads+b"\x90"*500+b"\xc3"
+        sink=bytes.fromhex("f30f1efa b804000000 c3")
+        rows=[
+            (0x1000,caller(0x1000,original,use=copy),""),
+            (0x1040,caller(0x1040,original,bytes.fromhex("4889d7 4889ce"),copy),""),
+            (0x1080,caller(0x1080,original),""),
+            (0x10c0,caller(0x10c0,collision),""),
+            (0x10e0,caller(0x10e0,original,bytes.fromhex("85d2 7403 4889d7"),copy),""),
+            (original,leaf,""),(collision,sink,""),(ret_target,sink,""),
+        ]
+        raw=framed([(a,b"\xc3","") for a,_,_ in rows],frame_address=0x8000)
+        result=bytearray(raw[:0x200])+bytearray(0x5000)
+        result[0x5000:0x5200]=raw[0x300:0x500]
+        struct.pack_into("<QQ",result,64+56+32,0x4000,0x4000)
+        for index in (2,3):
+            struct.pack_into("<Q",result,64+56*index+8,0x5000)
+        fde=12+8*len(rows)+8+16
+        for ip,body,_ in rows:
+            offset=0x200+ip-0x1000
+            result[offset:offset+len(body)]=body
+            struct.pack_into("<I",result,0x5000+fde+12,len(body))
+            fde+=20
+        return result
+
+    for kind in ("normal","conditional","overwrite"):
+        file=root/(kind+"-projected.so")
+        file.write_bytes(fixture(kind))
+        for mode in ("--session","--session-compact"):
+            for order in ((0x1000,0x1040,0x1080,0x10c0,0x10e0,0x1000,0x1080),
+                          (0x10c0,0x10e0,0x1040,0x1080,0x1000,0x10c0,0x1000)):
+                queries="".join(f"explain {ip:x}\n" for ip in order)
+                result=subprocess.run([exe,file,mode,"--json","--gpu=off"],input=queries.encode(),
+                                      capture_output=True,check=True,timeout=20)
+                assert not result.stderr,result.stderr
+                rows=[json.loads(line) for line in result.stdout.splitlines()]
+                assert len(rows)==len(order),result.stdout
+                saved={}
+                scope=None
+                for ip,row in zip(order,rows):
+                    if "scope_ref" in row:
+                        assert row.pop("scope_ref")=="prev" and scope is not None,row
+                        row["scope"]=scope
+                    else:
+                        scope=row.get("scope")
+                    assert not row.get("error") and not row["limited"],row
+                    lines=text(row).splitlines()
+                    if ip==0x1000:
+                        expected="ecx=call(+0x1400).eax"
+                        if kind=="normal":
+                            expected+=" /* in rdi=entry.rdi,rsi=entry.rsi */"
+                        elif kind=="overwrite":
+                            expected+=" /* in rsi=entry.rsi */"
+                        assert lines==["endbr64",expected,"eax=0","return u32(rcx+3)"],row
+                    elif ip==0x1040:
+                        assert lines==["endbr64","ecx=call(+0x1400,rdi=rdx,rsi=rcx).eax",
+                                       "eax=0","return u32(rcx+3)"],row
+                    elif ip==0x1080:
+                        expected="call +0x1400"
+                        if kind!="conditional":
+                            expected+=" [in r8d=entry.r8d,r9d=entry.r9d]"
+                        assert lines==["endbr64",expected,"ret"],row
+                    elif ip==0x10c0:
+                        assert lines==["endbr64","call +0x3ec0","ret"],row
+                    else:
+                        assert any("call" in line and "+0x1400" in line for line in lines),row
+                        assert not any("=entry." in line for line in lines),row
+                    if ip in saved:
+                        assert row==saved[ip],(kind,mode,ip,row,saved[ip])
+                    saved[ip]=row
+
+
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as tmp:
         exe = Path(sys.argv[1]).resolve()
         root = Path(tmp)
         check_pe(exe, root / "invoice.dll")
         check_elf(exe, root / "invoice.so")
+        check_first_xmm_read(exe, root / "entry-lane.so")
+        check_paid_cutoff_entry32(exe, root)
+        check_paid_projected_entry64(exe, root)
         check_itanium_templates(exe, root / "arithmetic.dll")
         check_bounded_target(exe, root / "bounded.dll")
         check_lifetime_aliases(exe, root / "lifetime.dll")
