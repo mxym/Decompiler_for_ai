@@ -117,6 +117,7 @@ struct OriginScan {
     // Opt-in on the top-level explicit Origin request only; not inherited.
     bool report_partial_returns = false;
     std::uint32_t scalar_spill_block=UINT32_MAX;
+    std::uint32_t scalar_return_block=UINT32_MAX;
     bool allow_owned_stack_witness = false;
     // Only the top-level explicit Origin query is admitted. A direct
     // local entry can bypass the selected branch-predecessor history.

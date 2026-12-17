@@ -995,6 +995,46 @@ def check_closed_stack_values(exe, tmp):
             assert "from callee store" not in rendered, (case,rendered)
 
 
+def check_conditional_scalar_return_sources(exe, tmp):
+    first, second, child = 0x1000, 0x1020, 0x1040
+    start0 = bytes.fromhex("48 8d 7f 04") + jump(b"\xe8", first+4, child)
+    start1 = bytes.fromhex("48 8d 7f 08") + jump(b"\xe8", second+4, child)
+    end = bytes.fromhex("f3 0f 11 06 c3")
+    caller0, caller1 = start0+bytes.fromhex("49 89 f8")+end, start1+end
+    guards = bytes.fromhex("85 d2 74 09 85 c9 75 05")
+    load = bytes.fromhex("f3 0f 10 07 c3")
+    clear = bytes.fromhex("66 0f ef c0 c3")
+    for case in ("complete", "missing", "store", "wide"):
+        writer = {"complete":clear, "missing":b"\xc3",
+                  "store":bytes.fromhex("c7 02 07 00 00 00")+clear, "wide":clear}[case]
+        result = guards+(bytes.fromhex("f2 0f 10 07 c3") if case=="wide" else load)+writer
+        path=tmp/("conditional-scalar-return-"+case+".elf")
+        path.write_bytes(framed([(first,caller0,""),(second,caller1,""),(child,result,"")]))
+        questions=[
+            f"origin {first+12:x},xmm0.f32", f"origin {second+9:x},xmm0.f32",
+            f"origin {second+9:x},xmm0.f64"]
+        scalar=[]
+        for mode, prefix in (("--session",[]),("--session-compact",["explain 1000","explain 1020"])):
+            req="\n".join(prefix+questions)+"\n"
+            p=subprocess.run([exe,path,mode,"--gpu=off"],input=req.encode(),
+                             capture_output=True,check=True,timeout=20)
+            assert not p.stderr,p.stderr
+            a,b,wide=[json.loads(row) for row in p.stdout.splitlines()[-3:]]
+            assert [row["rva"] for row in wide["lines"]]==[second+4],wide
+            assert "conditional f32 return sources" not in wide.get("scope",""),wide
+            for reply,call in ((a,first+4),(b,second+4)):
+                rows=reply["lines"]
+                assert rows[0]["rva"]==call and not reply["limited"],(case,reply)
+                if case=="complete":
+                    assert [row["rva"] for row in rows]==[call,child+2,child+6,child+8,child+13,child+13],reply
+                    assert "memory value unresolved" in rows[3]["text"],reply
+                    assert all("xmm0.f32 bits = 0" in row["text"] for row in rows[4:]),reply
+                else:
+                    assert len(rows)==1,(case,reply)
+            scalar.append([a["lines"],b["lines"]])
+        assert scalar[0]==scalar[1],(case,scalar)
+
+
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as tmp:
         exe = Path(sys.argv[1]).resolve()
@@ -1009,3 +1049,4 @@ if __name__ == "__main__":
         check_readonly_scalar_spill(exe, Path(tmp))
         check_scalar_spill_reentry(exe, Path(tmp))
         check_joined_call_operand(exe, Path(tmp))
+        check_conditional_scalar_return_sources(exe, Path(tmp))

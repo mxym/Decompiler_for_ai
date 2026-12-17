@@ -2446,6 +2446,71 @@ bool readonly_spill_leaf(const Image &image,std::uint32_t call_ip,const Instruct
     return proof.run(image,*body);
 }
 
+// Small forward-only explicit f32 return proof. Branch enumeration and
+// write validation use the same return walker as integer Origin. This
+// does not specialize the target with caller memory or cache a result.
+static std::vector<NativeLine> scalar_return_sources(const Decoder &decoder,const Image &image,
+        std::uint32_t ip,const ZydisDecodedInstruction &call) {
+    if (call.encoding!=ZYDIS_INSTRUCTION_ENCODING_LEGACY || call.opcode!=0xe8 ||
+        call.length!=5 || call.meta.branch_type!=ZYDIS_BRANCH_TYPE_NEAR ||
+        call.operand_width!=64 || !call.raw.imm[0].is_relative || call_to_next(call))
+        return {};
+    const auto body=direct_body(image,ip,call);
+    if (!body || body->size>96) return {};
+    const auto piece=image.runtime_piece(body->start);
+    if (!piece || piece->entry!=body->start || piece->begin!=body->start ||
+        piece->end-body->start!=body->size) return {};
+    ReturnPaths route;
+    CallWalk walk;
+    walk.remaining=64;
+    std::vector<NativeLine> guards,values;
+    bool load=false,zero=false;
+    do {
+        if (values.size()==4) return {};
+        CallSite site{{},ip,false};
+        site.route=&route;
+        if (call_effect(decoder,image,ip,call,ZYDIS_REGISTER_XMM0,1,&site,&walk)!=CallEffect::DefinedReturn ||
+            !route.defined || !route.count || !site.returned || !site.ret || site.tail_count)
+            return {};
+        const auto writer=site.path[site.ret-1];
+        Instruction def;
+        if (!decoder.read(image,writer,def) || std::uint64_t(writer)+def.ins.length!=site.path[site.ret] ||
+            def.ins.encoding!=ZYDIS_INSTRUCTION_ENCODING_LEGACY ||
+            def.ins.operand_count_visible!=2 || def.op[0].type!=ZYDIS_OPERAND_TYPE_REGISTER ||
+            def.op[0].reg.value!=ZYDIS_REGISTER_XMM0) return {};
+        const auto lane=xmm_write(def.ins,def.op,1);
+        if (!lane.known || lane.masked || lane.affected!=1) return {};
+        const auto &src=def.op[1];
+        // Name the physical memory observation, not a caller-side reload
+        // or a guessed value. A self-zeroing writer is exact at this lane.
+        const bool mem=def.ins.mnemonic==ZYDIS_MNEMONIC_MOVSS && src.type==ZYDIS_OPERAND_TYPE_MEMORY &&
+            src.size==32 && def.ins.address_width==64 &&
+            src.actions==ZYDIS_OPERAND_ACTION_READ && src.mem.segment!=ZYDIS_REGISTER_FS &&
+            src.mem.segment!=ZYDIS_REGISTER_GS;
+        const bool clear=(def.ins.mnemonic==ZYDIS_MNEMONIC_PXOR || def.ins.mnemonic==ZYDIS_MNEMONIC_XORPS) &&
+            src.type==ZYDIS_OPERAND_TYPE_REGISTER && src.reg.value==ZYDIS_REGISTER_XMM0;
+        if (!mem && !clear) return {};
+        load|=mem;
+        zero|=clear;
+        std::string label="return if ";
+        for (unsigned i=0;i<route.count;++i) {
+            const auto &branch=route.branches[i];
+            if (i) label+=", ";
+            label+="+0x"+hex_rva(branch.rva)+(route.taken(i) ? " taken" : " fall-through");
+            const auto seen=std::find_if(guards.begin(),guards.end(),
+                [&](const NativeLine &r){return r.rva==branch.rva;});
+            if (seen==guards.end()) guards.push_back(branch);
+            else if (seen->text!=branch.text) return {};
+        }
+        label+=": "+decoder.format(def,image.pe.image_base+writer);
+        label+=mem ? " ; f32 load, memory value unresolved" : " ; xmm0.f32 bits = 0";
+        values.push_back({writer,std::move(label),body->start});
+    } while (route.next());
+    if (!load || !zero) return {};
+    for (auto &value:values) guards.push_back(std::move(value));
+    return guards;
+}
+
 // Accumulate dependencies backwards in one pass. Each bit in active selects
 // a register; live holds its requested lanes. A spill contributes its source
 // at the store, after intervening register definitions have been passed.
@@ -2699,6 +2764,16 @@ class XmmTrace {
             if (text.empty()) text=decoder.format(op,image.pe.image_base+path[pos]);
             text+=" ; "+xmm_part({id,defined|unproved})+" after call";
             if (id==0 && defined && !(defined&~3u)) text+=image.sysv_abi() ? " (SysV FP return register)" : " (Win64 FP return register)";
+            if (id==0 && lanes==1 && active==0 && effect==CallEffect::Unproved &&
+                scan.scalar_return_block!=UINT32_MAX && path[pos]>=scan.scalar_return_block &&
+                pos+5>=path.size() && !scan.callee_entry && spills.empty()) {
+                auto sources=scalar_return_sources(decoder,image,path[pos],op.ins);
+                if (!sources.empty()) {
+                    for (auto &row:sources) leaf_rows.push_back(std::move(row));
+                    note("conditional f32 return sources");
+                    unproved=0;
+                }
+            }
             if (unproved) unknown("callee result unresolved");
             if (id==0 && effect==CallEffect::DefinedReturn && site.ret && !scan.first_write_only) {
                 OriginScan source(&scan);
