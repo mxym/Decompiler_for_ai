@@ -301,6 +301,42 @@ def check_split_stack_low_dword(exe, path):
             assert reply["lines"][0]["rva"]==0x1020+len(code)-7, reply
 
 
+def check_cmov_false_zero(exe, path):
+    # Exact condition, result and register versions are independent facts.
+    cases = (
+        ("48 09 c8", "0f 45 c2", True),                  # OR RAX; CMOVNE EAX
+        ("09 c8 49 89 f1", "48 0f 45 c2", True),         # OR EAX; harmless gap; CMOVNE RAX
+        ("48 09 c8 48 85 f6", "0f 45 c2", False),       # unrelated newer ZF
+        ("48 09 c8 b0 07", "0f 45 c2", False),           # later alias changes value
+        ("66 09 c8", "48 0f 45 c2", False),              # OR AX cannot establish all bits
+        ("48 09 c8 88 07", "0f 45 c2", False),           # intervening memory side effect
+        ("48 09 c8", "0f 45 07", False),                 # memory CMOV stays on old path
+        ("48 09 c8", "0f 44 c2", False),                 # false means ZF=0, not ZF=1
+    )
+    for prior, select, expected in cases:
+        head = bytes.fromhex("48 89 f8 "+prior)
+        code = head + bytes.fromhex(select+" c3")
+        data = elf_image()
+        data[0x220:0x220+len(code)] = code
+        for table in (0x400,0x500):
+            struct.pack_into("<Q",data,table+2*24+16,len(code))
+        for slot in (3,5):
+            struct.pack_into("<H",data,0x400+slot*24+6,0)
+        path.write_bytes(data)
+        ret=0x1020+len(code)-1
+        reply, = after_body(exe,path,"explain 1020",f"origin {ret:x},rax")
+        assert reply["lines"][0]["rva"]==0x1020+len(head), reply
+        suffix=" ; false result: rax = 0 (ZF = 1)"
+        zeros=[r for r in reply["lines"] if r["text"].endswith(suffix)]
+        if expected:
+            assert [r["rva"] for r in zeros]==[0x1023], reply
+            assert zeros[0]["text"].startswith("if false: or "), reply
+            assert any(r["rva"]==0x1023 and r["text"].startswith("flags: or ") for r in reply["lines"]), reply
+            assert any(r["text"].startswith("if true: ") for r in reply["lines"]), reply
+        else:
+            assert not zeros, reply
+
+
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as tmp:
         exe = Path(sys.argv[1]).resolve()
@@ -310,4 +346,5 @@ if __name__ == "__main__":
         check_zero_mask_join(exe, Path(tmp)/"zero-mask.elf")
         check_history(exe, Path(tmp)/"history.dll")
         check_split_stack_low_dword(exe, Path(tmp)/"split-low-dword.elf")
+        check_cmov_false_zero(exe, Path(tmp)/"cmov-false-zero.elf")
     print("[PASS] saved inputs and shared evidence across origin joins")

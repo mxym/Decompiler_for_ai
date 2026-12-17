@@ -799,11 +799,11 @@ struct StackHistory {
 // Only the flags read by this consumer have to survive. Keep the original
 // producer address when an intervening MOV has since changed its operands.
 std::optional<NativeLine> flag_producer(const Image &image,const ZydisDecodedInstruction &consumer,
-                                        std::span<const std::uint32_t> history) {
+                                        std::span<const std::uint32_t> history,BranchFlags::ZeroResult *zero=nullptr) {
     BranchFlags flags(consumer);
     auto pending=flags.required;
     for (auto it=history.rbegin();pending && it!=history.rend();++it)
-        pending=flags.scan(image,*it,pending);
+        pending=flags.scan(image,*it,pending,zero);
     if (!pending && !flags.unresolved && flags.writers.size()==1)
         return flags.describe(image,flags.writers.front());
     return {};
@@ -1775,8 +1775,18 @@ void select_sources(NativeAnswer &out,const Decoder &decoder,const Image &image,
     if (src.type==ZYDIS_OPERAND_TYPE_REGISTER && src.reg.value==dst.reg.value) {
         input("both: ",old);
     } else {
-        if (auto flags=flag_producer(image,item.ins,prior)) {
+        BranchFlags::ZeroResult zero{parent(wanted),ip};
+        const bool wanted_full=wanted==zero.root && wanted>=ZYDIS_REGISTER_RAX &&
+            wanted<=ZYDIS_REGISTER_R15 && wanted!=ZYDIS_REGISTER_RSP &&
+            wanted!=ZYDIS_REGISTER_RBP;
+        const bool check_zero=origin && origin->allow_owned_stack_witness && !origin->callee_entry &&
+            !origin->operand_inputs && wanted_full && (dst.size==32 || dst.size==64) &&
+            item.ins.mnemonic==ZYDIS_MNEMONIC_CMOVNZ && item.ins.cpu_flags &&
+            item.ins.cpu_flags->tested==ZYDIS_CPUFLAG_ZF && src.type==ZYDIS_OPERAND_TYPE_REGISTER;
+        std::optional<std::uint32_t> zero_at;
+        if (auto flags=flag_producer(image,item.ins,prior,check_zero ? &zero : nullptr)) {
             outer_flags=true;
+            if (zero.proven) zero_at=flags->rva;
             comparison_inputs(decoder,image,entry,prior,reaches_entry,*flags);
             flags->text.insert(0,"flags: ");
             append_input(out,std::move(*flags),limit);
@@ -1793,7 +1803,13 @@ void select_sources(NativeAnswer &out,const Decoder &decoder,const Image &image,
                 append_input(out,{ip,std::string(byte ? "if true (bits 8..15): " : "if true: ")+text.data()},limit);
             else incomplete=true;
         }
+        const auto false_rows=out.lines.size();
         input("if false: ",old);
+        // The OR sources still explain when the condition holds. Keep them
+        // and annotate only the already visible producer of the false value.
+        if (zero_at && false_rows<out.lines.size() && out.lines[false_rows].rva==*zero_at)
+            out.lines[false_rows].text+=" ; false result: "+std::string(ZydisRegisterGetString(wanted))+
+                " = 0 (ZF = 1)";
     }
     if (incomplete) {
         if (origin) origin->uncertain=true;
@@ -2140,7 +2156,7 @@ public:
     }
 };
 } // namespace
-ZyanU32 BranchFlags::scan(const Image &image,std::uint32_t ip,ZyanU32 pending) {
+ZyanU32 BranchFlags::scan(const Image &image,std::uint32_t ip,ZyanU32 pending,ZeroResult *zero) {
     static const Decoder decoder;
     Instruction op;
     if (!decoder.read(image,ip,op) || opaque(op.ins) || op.ins.meta.category==ZYDIS_CATEGORY_CALL ||
@@ -2149,10 +2165,35 @@ ZyanU32 BranchFlags::scan(const Image &image,std::uint32_t ip,ZyanU32 pending) {
         return 0;
     }
     const auto &ins=op.ins;
-    if (!ins.cpu_flags) return pending;
-    const auto &flags=*ins.cpu_flags;
-    const auto changed=pending & (flags.modified|flags.set_0|flags.set_1|flags.undefined);
+    const auto *cpu=ins.cpu_flags;
+    const auto changed=cpu ? pending & (cpu->modified|cpu->set_0|cpu->set_1|cpu->undefined) : 0u;
+    if (zero && zero->stable) {
+        zero->stable=std::uint64_t(ip)+ins.length==zero->next &&
+            ins.meta.branch_type==ZYDIS_BRANCH_TYPE_NONE;
+        zero->next=ip;
+        if (changed) {
+            // OR writes its result, not just flags. ZF proves zero for the
+            // whole destination only after a full GPR or zero-extending
+            // dword write, with no later alias write on this path.
+            const auto &dst=op.op[0], &src=op.op[1];
+            if (zero->stable && changed==ZYDIS_CPUFLAG_ZF &&
+                (cpu->modified&ZYDIS_CPUFLAG_ZF) && !(cpu->undefined&ZYDIS_CPUFLAG_ZF) &&
+                ins.mnemonic==ZYDIS_MNEMONIC_OR &&
+                ins.operand_count_visible==2 && dst.type==ZYDIS_OPERAND_TYPE_REGISTER &&
+                parent(dst.reg.value)==zero->root && dst.actions==ZYDIS_OPERAND_ACTION_READWRITE &&
+                (dst.size==32 || dst.size==64) && src.type==ZYDIS_OPERAND_TYPE_REGISTER &&
+                src.size==dst.size && src.actions==ZYDIS_OPERAND_ACTION_READ)
+                zero->proven=true;
+        } else {
+            for (unsigned i=0;i<ins.operand_count;++i) {
+                const auto &operand=op.op[i];
+                if (writes(operand,zero->root) || operand.type==ZYDIS_OPERAND_TYPE_MEMORY)
+                    zero->stable=false;
+            }
+        }
+    }
     if (!changed) return pending;
+    const auto &flags=*cpu;
     // Instructions with conditional or undefined flag writes do not establish
     // a producer. Other flags may still be traced through the instruction.
     const bool fp=scalar_compare_width(ins.mnemonic)!=0;
