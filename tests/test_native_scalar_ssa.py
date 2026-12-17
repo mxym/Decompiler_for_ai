@@ -151,6 +151,60 @@ def check_masks(exe, path):
     assert "& 255" in exact and "& 253" in hole and "& 6" in flags, (exact, hole, flags)
 
 
+def check_join_bit_slices(exe, path):
+    # Win64 private spill only selects the existing scalar evaluator. The
+    # externally visible data is a qword load followed by a qword write.
+    begin = "48 83 ec 10 48 89 0c 24 48 8b 0c 24 "
+    end = " 48 83 c4 10 c3"
+    observed = "48 8b 01 49 89 c0 48 89 41 08 "
+    lo = "48 c1 e8 07 25 ff ff 00 00 "
+    hi = "49 c1 e8 17 49 c1 e0 10 41 81 e0 00 00 ff 01 "
+    merge = "4c 09 c0"
+    joined = observed+lo+hi+merge
+    swapped = observed+lo+hi+"49 09 c0 4c 89 c0"
+    zero = observed+lo.replace("48 c1 e8 07 ", "")+hi.replace("e8 17", "e8 10")+merge
+    full = observed+"89 c0 49 c1 e8 20 49 c1 e0 20 "+merge
+    dword = ("8b 01 41 89 c0 89 41 08 c1 e8 03 25 ff 00 00 00 "
+             "41 c1 e8 0b 41 c1 e0 08 41 81 e0 00 ff ff 00 44 09 c0")
+    other = "48 8b 01 48 89 11 4c 8b 01 "+lo+hi+merge
+    hole = joined.replace("00 00 ff 01", "00 00 fd 01")
+    overlap = joined.replace("e8 17", "e8 16").replace("e0 10", "e0 0f").replace("00 00 ff 01", "00 80 ff 00")
+    gap = joined.replace("e8 17", "e8 18")
+    arithmetic = joined.replace("49 c1 e8 17", "49 c1 f8 17")
+    ips = install(path, [bytes.fromhex(begin+code+end) for code in
+                         (joined, swapped, zero, full, dword, other, hole, overlap, gap, arithmetic)])
+    asks = [f"explain {ip:x}" for ip in ips]
+    results = query(exe, path, asks+[f"function-asm {ip:x} 64" for ip in (ips[0], ips[5])])
+    rows = [text(row).splitlines() for row in results[:len(ips)]]
+    assert all(not row["limited"] for row in results)
+    assert rows[0] == rows[1] == ["v1=mem64[arg1]", "mem64[arg1+8]=v1",
+                                  "return u64(u64(u64(v1) >> 7) & 0x1ffffff)"], rows[:2]
+    assert rows[2] == rows[0][:2]+["return u64(v1 & 0x1ffffff)"], rows[2]
+    assert rows[3] == rows[0][:2]+["return v1"], rows[3]
+    assert rows[4] == ["v1=mem32[arg1]", "mem32[arg1+8]=v1",
+                       "return u32(u32(u32(v1) >> 3) & 0xffffff)"], rows[4]
+
+    # Two reads of the same address with an intervening write are not the
+    # same value. Holes, overlapping destinations, mismatched source bits
+    # and sign-fill cannot use the contiguous zero-filled slice proof.
+    assert rows[5][:3] == ["v1=mem64[arg1]", "mem64[arg1]=arg2", "v2=mem64[arg1]"], rows[5]
+    for row, old_term in zip(rows[5:], ("v2) >> 23", "0x1fd0000", "0xff8000", ">> 24", "i64(v1) >> 23")):
+        assert " | " in " ".join(row) and old_term in " ".join(row), row
+
+    cite = [{line["rva"]:line["text"] for line in raw["lines"]} for raw in results[-2:]]
+    assert cite[0][ips[0]+12] == "mov rax, [rcx]" and cite[0][ips[0]+18] == "mov [rcx+0x08], rax", cite[0]
+    assert [cite[1][ips[5]+d] for d in (12, 15, 18)] == [
+        "mov rax, [rcx]", "mov [rcx], rdx", "mov r8, [rcx]"], cite[1]
+
+    # A single set bit at every input position plus all ones checks the
+    # independently decoded routes without executing either machine body.
+    for x in [0, (1 << 64)-1]+[1 << i for i in range(64)]:
+        assert ((x >> 7) & 0xffff) | (((x >> 23) << 16) & 0x1ff0000) == (x >> 7) & 0x1ffffff
+        assert (x & 0xffff) | (((x >> 16) << 16) & 0x1ff0000) == x & 0x1ffffff
+        assert (x & 0xffffffff) | ((x >> 32) << 32) == x
+        assert ((x >> 3) & 0xff) | (((x >> 11) << 8) & 0xffff00) == (x >> 3) & 0xffffff
+
+
 def check_flow(exe, path):
     # Each right hand side must see the previous iteration's values.
     fib = (start+"89 4d 10 c7 45 fc 03 00 00 00 c7 45 f4 01 00 00 00 c7 45 f8 00 00 00 00 eb 10 "
@@ -1093,6 +1147,7 @@ if __name__ == "__main__":
         exe, path = Path(sys.argv[1]).resolve(), Path(folder)/"ssa.dll"
         check_division(exe, path)
         check_masks(exe, path)
+        check_join_bit_slices(exe, path)
         check_flow(exe, path)
         check_call_values(exe, path)
         check_call_declarations(exe, path)

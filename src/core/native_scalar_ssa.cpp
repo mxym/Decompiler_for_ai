@@ -893,6 +893,77 @@ struct Builder {
         factor+=v.op==ZYDIS_MNEMONIC_SUB ? 0u-rhs : rhs;
         return true;
     }
+    struct BitSlice {
+        Id value;
+        unsigned from,to,count;
+    };
+
+    // A slice carries consecutive bits of one SSA value and zeroes
+    // everywhere else. Keep unrecognized producers opaque, including
+    // arithmetic shifts, and never equate two loads of the same address.
+    std::optional<BitSlice> bit_slice(Id id,unsigned remaining) const {
+        if (!id || !remaining) return {};
+        const auto &n=nodes[id];
+        if (!n.width || n.width>64) return {};
+        const bool cast=n.kind==Kind::Truncate || n.kind==Kind::Extend;
+        const bool binary=n.kind==Kind::Binary;
+        const bool shift=binary && (n.op==ZYDIS_MNEMONIC_SHL || n.op==ZYDIS_MNEMONIC_SHR) &&
+            nodes[n.b].kind==Kind::Constant;
+        const bool filter=binary && n.op==ZYDIS_MNEMONIC_AND &&
+            (nodes[n.a].kind==Kind::Constant || nodes[n.b].kind==Kind::Constant);
+        if (!cast && !shift && !filter) return BitSlice{id,0,0,n.width};
+        const bool reversed=filter && nodes[n.a].kind==Kind::Constant;
+        auto slice=bit_slice(reversed ? n.b : n.a,remaining-1);
+        if (!slice) return {};
+        auto &[value,from,to,count]=*slice;
+        if (shift) {
+            if (nodes[n.b].value>=n.width) return {};
+            const auto k=static_cast<unsigned>(nodes[n.b].value);
+            if (n.op==ZYDIS_MNEMONIC_SHL) to+=k;
+            else {
+                const auto drop=k>to ? k-to : 0;
+                if (drop>=count) return {};
+                from+=drop;
+                count-=drop;
+                to=to>=k ? to-k : 0;
+            }
+        }
+        if (to>=n.width) return {};
+        count=std::min(count,n.width-to);
+        if (filter) {
+            const auto kept=nodes[reversed ? n.a : n.b].value & (mask(count)<<to);
+            if (!kept) return {};
+            const auto first=static_cast<unsigned>(std::countr_zero(kept));
+            const auto last=static_cast<unsigned>(std::bit_width(kept));
+            if (kept!=(mask(last-first)<<first)) return {};
+            from+=first-to;
+            to=first;
+            count=last-first;
+        }
+        return slice;
+    }
+
+    Id join_low_bits(Id a,Id b,unsigned width) {
+        auto x=bit_slice(a,8),y=bit_slice(b,8);
+        if (!x || !y || x->value!=y->value) return 0;
+        if (y->to<x->to) std::swap(x,y);
+        // Both sides must cover adjacent, disjoint destination bits,
+        // beginning at bit zero, AND carry the matching source bits.
+        if (x->to || y->to!=x->count || y->from!=x->from+x->count) return 0;
+        auto result=x->value;
+        const unsigned bits=nodes[result].width;
+        const auto size=x->count+y->count;
+        if (x->from>=bits || size>std::min(bits-x->from,width)) return 0;
+        if (x->from) {
+            const auto k=literal(bits,x->from);
+            result=add({Kind::Binary,bits,pc,result,k,0,ZYDIS_MNEMONIC_SHR});
+        }
+        result=convert(result,width);
+        if (size==std::min(bits-x->from,width)) return result;
+        const auto k=literal(width,mask(size));
+        return add({Kind::Binary,width,pc,result,k,0,ZYDIS_MNEMONIC_AND});
+    }
+
     Id binary(Mn op,unsigned width,Id a,Id b) {
         if (!a || !b) return 0;
         const auto &x=nodes[a],&y=nodes[b];
@@ -920,6 +991,9 @@ struct Builder {
             if (op==ZYDIS_MNEMONIC_XOR || op==ZYDIS_MNEMONIC_SUB) return literal(width,0);
             if (op==ZYDIS_MNEMONIC_ADD) return binary(ZYDIS_MNEMONIC_IMUL,width,a,literal(width,2));
         }
+        if (op==ZYDIS_MNEMONIC_OR && (width==32 || width==64) &&
+            x.width==width && y.width==width && !types && !image.project && !graph.cyclic)
+            if (const auto joined=join_low_bits(a,b,width)) return joined;
         if (op==ZYDIS_MNEMONIC_SHR && x.kind==Kind::Binary && y.kind==Kind::Constant &&
             y.value<width) {
             if (const auto div=unsigned_quotient(a,width,static_cast<unsigned>(y.value))) return div;
