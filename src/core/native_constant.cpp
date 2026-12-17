@@ -321,17 +321,27 @@ struct Constants {
             return Value::exact(swapped);
         }
         if (count==2 && m==ZYDIS_MNEMONIC_LEA && v[1].type==ZYDIS_OPERAND_TYPE_MEMORY &&
-            ins.address_width==64) {
+            (ins.address_width==64 || (direct_call && ins.address_width==32 &&
+                                      !(ins.attributes&ZYDIS_ATTRIB_HAS_SEGMENT)))) {
             const auto &mem=v[1].mem;
-            if (mem.base==ZYDIS_REGISTER_RIP) return {};
+            if (mem.base==ZYDIS_REGISTER_RIP || mem.base==ZYDIS_REGISTER_EIP) return {};
+            if (ins.address_width==32) {
+                const auto valid=[](Reg r) {
+                    return r==ZYDIS_REGISTER_NONE || ZydisRegisterGetClass(r)==ZYDIS_REGCLASS_GPR32;
+                };
+                if (!valid(mem.base) || !valid(mem.index)) return {};
+            }
+            // Address-size truncation precedes destination widening. A
+            // 64-bit LEA destination does not turn addr32 into addr64.
+            const auto address_bits=std::min<unsigned>(width,ins.address_width);
             const auto base=mem.base==ZYDIS_REGISTER_NONE ? Value::exact(0) : before(it,mem.base);
             auto add=Value::exact(U64(mem.disp.value));
             if (mem.index!=ZYDIS_REGISTER_NONE) {
                 const auto index=mem.index==mem.base ? base : before(it,mem.index);
-                const auto scaled=Value::arithmetic(ZYDIS_MNEMONIC_IMUL,width,index,Value::exact(mem.scale));
-                add=Value::arithmetic(ZYDIS_MNEMONIC_ADD,width,scaled,add);
+                const auto scaled=Value::arithmetic(ZYDIS_MNEMONIC_IMUL,address_bits,index,Value::exact(mem.scale));
+                add=Value::arithmetic(ZYDIS_MNEMONIC_ADD,address_bits,scaled,add);
             }
-            return Value::arithmetic(ZYDIS_MNEMONIC_ADD,width,base,add);
+            return Value::arithmetic(ZYDIS_MNEMONIC_ADD,address_bits,base,add);
         }
         if (count==2 && (m==ZYDIS_MNEMONIC_MOV || m==ZYDIS_MNEMONIC_MOVZX ||
             m==ZYDIS_MNEMONIC_MOVSX || m==ZYDIS_MNEMONIC_MOVSXD)) {

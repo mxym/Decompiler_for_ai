@@ -700,12 +700,40 @@ def check_sysv_partial_immediate_call(exe, path):
 
 
 
+def check_sysv_addr32_lea_call(exe, path):
+    # An address-size override wraps before widening the 64-bit destination.
+    # The callee consumes full RDI, so mixing addr32 and addr64 is observable.
+    for prepare, expected in (
+        ("bf ffffffff 67 48 8d 7f 02", "sub_1020(1)"),
+        ("bf ffffffff 48 8d 7f 02", "sub_1020(0x100000001)"),
+        ("bf ffffffff be 01000000 67 48 8d 7c b7 01", "sub_1020(4)"),
+        ("67 48 8d 7f 02", "sub_1020(rdi)"),
+    ):
+        data = elf(0)
+        leaf = bytes.fromhex("48 8d 47 07 c3")
+        data[0x220:0x220 + len(leaf)] = leaf
+        for row in (0x430, 0x530):
+            struct.pack_into("<I", data, row, 0)
+            struct.pack_into("<Q", data, row + 16, len(leaf))
+        head = bytes.fromhex(prepare + " 90")
+        ip = 0x1050 + len(head)
+        body = head + direct(0xe8, ip, 0x1020) + b"\xc3"
+        data[0x250:0x250 + len(body)] = body
+        struct.pack_into("<Q", data, 0x700 + 64 + 32, 0x50 + len(body))
+        struct.pack_into("<QQ", data, 0x448 + 8, 0x1050, len(body))
+        path.write_bytes(data)
+        first, raw, repeat = run(exe, path, ["explain 1050", "function-asm 1050", "explain 1050"])
+        assert expected in text(first) and first == repeat, first
+        assert any(row["rva"] == ip and "call" in row["text"] for row in raw["lines"]), raw
+
+
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as tmp:
         exe = Path(sys.argv[1]).resolve()
         root = Path(tmp)
         check_pe(exe, root / "invoice.dll")
         check_elf(exe, root / "invoice.so")
+        check_sysv_addr32_lea_call(exe, root / "call-addr32.so")
         check_call_byte_order_values(exe, root)
         check_itanium_templates(exe, root / "arithmetic.dll")
         check_bounded_target(exe, root / "bounded.dll")
