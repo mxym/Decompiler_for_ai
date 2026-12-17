@@ -2329,7 +2329,46 @@ def check(exe, root):
         assert fields(rva)==["arg1+0x0 read8 sign-extended to 32"]
 
 
+def check_first_iteration_accesses(exe, root):
+    from test_native_large_fields import elf as fixture
+
+    # The first physical access has a definite address only if entered.
+    # Preserve both sides of an actual A5 even when they share a pointer.
+    cases = (
+        ('gmp', '48 8d 04 f7 48 8b 10 4c 8d 40 08 48 85 d2 75 0d 90 49 8b 10 49 83 c0 08 48 85 d2 74 f4 48 89 d0 c3', 17),
+        ('gmp', '85 c9 74 10 48 8d 04 f7 48 8b 10 4c 8d 40 08 48 85 d2 75 0c 49 8b 10 49 83 c0 08 48 85 d2 74 f4 48 89 d0 c3', None),
+        ('gmp', '48 8d 04 f7 48 8b 10 4c 8d 40 08 4d 89 d0 48 85 d2 75 0c 49 8b 10 49 83 c0 08 48 85 d2 74 f4 48 89 d0 c3', None),
+        ('gmp', '48 8d 04 f7 48 8b 10 4c 8d 40 08 48 85 d2 75 0b 41 8b 10 49 83 c0 08 85 d2 74 f5 48 89 d0 c3', None),
+        ('gmp', '48 8d 04 f7 48 8b 10 4c 8d 40 08 45 89 d0 48 85 d2 75 0c 49 8b 10 49 83 c0 08 48 85 d2 74 f4 48 89 d0 c3', None),
+        ('tcl', '48 8b 76 10 48 8b 7f 18 85 d2 7e 07 90 a5 83 ea 01 7f fa fc c3', 13),
+        ('tcl', '48 8b 76 10 48 89 f7 85 d2 7e 07 90 a5 83 ea 01 7f fa fc c3', 12),
+        ('tcl', '48 8b 76 10 48 8b 7f 18 85 c9 7c 05 85 d2 7e 07 90 a5 83 ea 01 7f fa fc c3', None),
+        ('tcl', '48 8b 76 10 4c 89 d7 85 d2 7e 07 90 a5 83 ea 01 7f fa fc c3', None),
+        ('tcl', '48 8b 76 10 48 8b 7f 18 85 d2 7e 08 90 f3 a5 83 ea 01 7f f9 fc c3', None),
+        ('tcl', '48 8b 76 10 48 8b 7f 18 85 d2 7e 08 90 67 a5 83 ea 01 7f f9 fc c3', None),
+        ('tcl', '48 8b 76 10 48 8b 7f 18 fd 85 d2 7e 07 90 a5 83 ea 01 7f fa fc c3', 14),
+    )
+    path=root/"initial-access.elf"
+    for kind,encoded,off in cases:
+        path.write_bytes(fixture(bytes.fromhex(encoded)))
+        for mode in ("--session","--session-compact"):
+            raw=subprocess.check_output([exe,path,mode,"--gpu=off"],timeout=20,
+                             input=b"fields 3000 24\nfunction-asm 3000 24\n").splitlines()
+            fields,assembly=map(json.loads,raw)
+            found=[r for r in fields["lines"] if "first iteration (if entered)" in r["text"]]
+            assert len(found)==int(off is not None), (encoded,fields)
+            if off is not None:
+                row=found[0]
+                assert row["rva"]==0x3000+off and any(a["rva"]==row["rva"] for a in assembly["lines"]), (row,assembly)
+                if kind=="tcl":
+                    assert "read32;" in row["text"] and "write32" in row["text"],row
+                else:
+                    assert "+0x8 read64" in row["text"],row
+                assert len(fields["lines"])>=2,fields
+
+
 if __name__=="__main__":
     with tempfile.TemporaryDirectory() as tmp:
+        check_first_iteration_accesses(Path(sys.argv[1]).resolve(),Path(tmp))
         check(Path(sys.argv[1]).resolve(),Path(tmp))
     print("[PASS] field evidence, typed dereferences, call results and static tables")

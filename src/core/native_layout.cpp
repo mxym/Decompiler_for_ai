@@ -2487,6 +2487,94 @@ struct Project::ConditionalFields {
         return *indexed_store_owner;
     }
 
+    // Optional first-arrival evidence only. Inspect a single decoded local
+    // gate with a one-block data-dependent loop on the fall-through.
+    // This does not feed pointer state, walk the loop, or grow the read budget.
+    bool first_loop_checked=false;
+    static Iter first_loop_read(FunctionCode &code,Iter guard,unsigned room) {
+        const auto stop=code.ops.end();
+        const auto eligible=[](const FunctionOp &op) {
+            return !op.non_branch_entry && !op.remote_label && !op.no_return &&
+                op.ins.encoding==ZYDIS_INSTRUCTION_ENCODING_LEGACY;
+        };
+        const auto adjacent=[&](Iter it) {
+            const auto next=std::next(it);
+            return next!=stop && std::uint64_t(it->first)+it->second.ins.length==next->first &&
+                eligible(next->second) ? next : stop;
+        };
+        const auto &gate=guard->second;
+        if (!gate.direct || !gate.destination || code.inferred || code.fragment || code.windowed || code.overlap ||
+            !code.bound || !code.partial.empty() || !code.jumps.empty() || !code.switches.empty() ||
+            room<5) return stop;
+        auto head=adjacent(guard);
+        if (head==stop) return stop;
+        if (head->second.ins.mnemonic==ZYDIS_MNEMONIC_NOP && !head->second.incoming)
+            head=adjacent(head);
+        if (head==stop || head->second.incoming!=1) return stop;
+        const auto &load=head->second;
+        if (load.ins.mnemonic!=ZYDIS_MNEMONIC_MOV || load.ins.address_width!=64 ||
+            load.ins.operand_count_visible!=2 || load.ops[0].type!=ZYDIS_OPERAND_TYPE_REGISTER ||
+            load.ops[0].size!=64 || slot(load.ops[0].reg.value)>=16) return stop;
+        const auto &src=load.ops[1];
+        if (src.type!=ZYDIS_OPERAND_TYPE_MEMORY || src.mem.type!=ZYDIS_MEMOP_TYPE_MEM ||
+            src.mem.index!=ZYDIS_REGISTER_NONE || src.mem.segment!=ZYDIS_REGISTER_DS ||
+            src.size!=64 || src.actions!=ZYDIS_OPERAND_ACTION_READ ||
+            slot(src.mem.base)>=16 || address_hint(load.ins)) return stop;
+        // The actual loop must be this contiguous header/body and its
+        // unique decoded back edge. We do not interpret the body or latch.
+        auto it=head;
+        for (unsigned i=0;i<3;++i) {
+            it=adjacent(it);
+            if (it==stop || it->second.incoming) return stop;
+            const auto &op=it->second;
+            if (op.ins.mnemonic==ZYDIS_MNEMONIC_JZ) {
+                return op.direct==head->first && op.destination==&load &&
+                    std::uint64_t(it->first)+op.ins.length==*gate.direct ? head : stop;
+            }
+            if (op.ins.meta.branch_type!=ZYDIS_BRANCH_TYPE_NONE ||
+                op.ins.meta.category==ZYDIS_CATEGORY_CALL || unknown_effect(op.ins)) return stop;
+        }
+        return stop;
+    }
+
+
+    static Iter first_string_copy(FunctionCode &code,Iter gate) {
+        const auto stop=code.ops.end();
+        const auto &branch=gate->second;
+        if (!branch.direct || !branch.destination || branch.non_branch_entry || branch.remote_label ||
+            branch.no_return || !code.bound || code.inferred || code.overlap || code.fragment ||
+            code.windowed || !code.partial.empty() || !code.jumps.empty() || !code.switches.empty()) return stop;
+        const auto adjacent=[&](Iter it) {
+            const auto next=std::next(it);
+            return next!=stop && std::uint64_t(it->first)+it->second.ins.length==next->first &&
+                !next->second.non_branch_entry && !next->second.remote_label && !next->second.no_return ? next : stop;
+        };
+        auto head=adjacent(gate);
+        for (unsigned n=0;n<2 && head!=stop && !head->second.incoming &&
+             head->second.ins.mnemonic==ZYDIS_MNEMONIC_NOP;++n) head=adjacent(head);
+        if (head==stop || head->second.incoming!=1) return stop;
+        const auto &a=head->second.ins;
+        if (a.meta.category!=ZYDIS_CATEGORY_STRINGOP || a.mnemonic!=ZYDIS_MNEMONIC_MOVSD ||
+            a.encoding!=ZYDIS_INSTRUCTION_ENCODING_LEGACY || a.opcode_map!=ZYDIS_OPCODE_MAP_DEFAULT ||
+            a.opcode!=0xa5 || a.length!=1 || a.operand_width!=32 || a.address_width!=64 ||
+            a.operand_count_visible) return stop;
+        auto it=head;
+        for (unsigned n=0;n<6;++n) {
+            it=adjacent(it);
+            if (it==stop || it->second.incoming) return stop;
+            const auto &op=it->second;
+            const auto kind=op.ins.meta.category;
+            if (kind==ZYDIS_CATEGORY_COND_BR) {
+                return op.direct==head->first && op.destination==&head->second &&
+                    std::uint64_t(it->first)+op.ins.length==*branch.direct ? head : stop;
+            }
+            if (op.ins.meta.branch_type!=ZYDIS_BRANCH_TYPE_NONE || kind==ZYDIS_CATEGORY_CALL ||
+                unknown_effect(op.ins)) return stop;
+        }
+        return stop;
+    }
+
+
     // Selected, loaded and computed addresses share register-copy rules.
     // A captured index describes one register at an earlier instruction.
     // Only its explicit Fields consumer can observe a later scalar store
@@ -2509,6 +2597,19 @@ struct Project::ConditionalFields {
             --work;
             const auto &[ip,op]=*it;
             const auto &ins=op.ins;
+            if constexpr (CapturedIndex) {
+                if (!first_loop_checked && image.is_elf() && image.sysv_abi() && !listing &&
+                    probe==Probe::None && ip==next && !op.incoming && !op.non_branch_entry &&
+                    !op.remote_label && !op.no_return && ins.mnemonic==ZYDIS_MNEMONIC_JNZ) {
+                    first_loop_checked=true;
+                    auto head=first_loop_read(code,it,std::min(16u-n,budget));
+                    if (head!=code.ops.end()) {
+                        const auto &mem=head->second.ops[1];
+                        const auto base=slot(mem.mem.base);
+                        if (active&(1u<<base)) visit(head,mem,"",offsets[base]+mem.mem.disp.value,code.ops.end(),true);
+                    }
+                }
+            }
             if (ip!=next || op.incoming || op.non_branch_entry || op.remote_label || unknown_effect(ins) ||
                 ins.meta.category==ZYDIS_CATEGORY_CALL || !falls(image,op)) break;
             next=ip+ins.length;
@@ -2631,7 +2732,7 @@ struct Project::ConditionalFields {
         const auto &mem=first->second.ops[1].mem;
         const auto start=object.offset+mem.disp.value;
         std::string address;
-        follow<true>(image,code,first,address_budget,[&](Iter it,const auto &v,const std::string &,std::int64_t d,Iter guard) {
+        follow<true>(image,code,first,address_budget,[&](Iter it,const auto &v,const std::string &,std::int64_t d,Iter guard,bool first_iteration=false) {
             const auto at=start+d;
             if (at<INT32_MIN || at>INT32_MAX || elements.contains(it->first) ||
                 !direct_access(it->second.ins,v)) return;
@@ -2642,6 +2743,7 @@ struct Project::ConditionalFields {
             }
             auto line=access_line(it->first,address+displacement(at),v,load);
             line.text+=" lea@+0x"+hex_rva(first->first);
+            if (first_iteration) line.text+=" first iteration (if entered)";
             append_offsets(line.text,bounds,d);
             if (guard==code.ops.end()) code.observations->push_back(std::move(line));
             else {
@@ -3148,6 +3250,8 @@ void Project::bind_fields(const Image &image,U32 entry,FunctionCode &code,const 
         return initial_address==InitialAddress::Prefix || initial_address==InitialAddress::Transit ||
                initial_address==InitialAddress::Body;
     };
+    bool first_copy_recorded=false;
+    unsigned first_copy_tries=4;
     auto cursor=code.ops.begin();
     const auto count=listing ? listing->order.size() : order.empty() ? code.ops.size() : order.size();
     for (std::size_t n=0;n<count;++n) {
@@ -3270,6 +3374,31 @@ void Project::bind_fields(const Image &image,U32 entry,FunctionCode &code,const 
             }
         }
         next=ip+ins.length;
+
+
+        // Observe both pre-update addresses on the first input edge.
+        // Later pointers and the direction flag are not inferred.
+        if (!first_copy_recorded && first_copy_tries && extra && !listing && !replay && untyped_body && sysv && image.is_elf() &&
+            code.back_edge && (m==ZYDIS_MNEMONIC_JLE || m==ZYDIS_MNEMONIC_JZ)) {
+            const auto src=state[slot(ZYDIS_REGISTER_RSI)],dst=state[slot(ZYDIS_REGISTER_RDI)];
+            const auto usable=[&](const Pointer &p) {
+                return p.path && !p.joined && paths[p.path].addressable() &&
+                    (paths[p.path].root || p.load);
+            };
+            if (usable(src) && usable(dst) && (src.load || dst.load)) {
+                --first_copy_tries;
+                if (const auto copy=ConditionalFields::first_string_copy(code,current);copy!=code.ops.end()) {
+                    const auto address=[&](const Pointer &p) {
+                        auto text=paths[p.path].address()+displacement(p.offset);
+                        if (p.load) text+=" load@+0x"+hex_rva(p.load);
+                        return text;
+                    };
+                    extra->rows.push_back({copy->first,"first iteration (if entered): "+address(src)+
+                                                         " read32; "+address(dst)+" write32"});
+                    first_copy_recorded=true;
+                }
+            }
+        }
 
         // Substitute only an intact, exact-width input read. In particular,
         // never turn a register update into an assignment to the parameter.
