@@ -2834,6 +2834,9 @@ struct FloatState {
     std::uint64_t secondary_definitions=0;
     unsigned used_integers=0;
     bool ordered=false, file_constants=false, watch_secondary=false, allow_shared=false, shared=false;
+    bool allow_signed_memory=false;
+    std::uint32_t signed_memory_site=0;
+    std::uint64_t signed_memory_effect=0;
 
     explicit FloatState(bool sysv) : integers(sysv) {
         if (sysv) integer_inputs.fill(0);
@@ -2980,8 +2983,33 @@ struct FloatState {
         return value;
     }
 
-    std::optional<Scalar> signed_integer(const ZydisDecodedOperand &v,unsigned bits) {
-        if (v.type!=ZYDIS_OPERAND_TYPE_REGISTER || (v.size!=32 && v.size!=64)) return {};
+    std::optional<Scalar> signed_integer(const FunctionOp &op,unsigned index,unsigned bits,
+                                         std::uint32_t ip,std::uint64_t bit) {
+        const auto &v=op.ops[index];
+        if (v.size!=32 && v.size!=64) return {};
+        if (v.type==ZYDIS_OPERAND_TYPE_MEMORY) {
+            const auto &ins=op.ins;
+            if (!allow_signed_memory || signed_memory_effect || bits!=64 ||
+                ins.encoding!=ZYDIS_INSTRUCTION_ENCODING_LEGACY || ins.address_width!=64 ||
+                (ins.attributes&ZYDIS_ATTRIB_HAS_SEGMENT) || v.actions!=ZYDIS_OPERAND_ACTION_READ ||
+                v.mem.type!=ZYDIS_MEMOP_TYPE_MEM || v.mem.segment!=ZYDIS_REGISTER_DS ||
+                !slot(v.mem.base)) return {};
+            Scalar result{"",bits};
+            for (const auto reg:{v.mem.base,v.mem.index}) {
+                if (reg==ZYDIS_REGISTER_NONE) continue;
+                const auto id=slot(reg);
+                if (!id || !integer_input(*id,result)) return {};
+            }
+            const auto input=read_value(integers,op,index,v.size,ip);
+            if (!input || input->width!=v.size) return {};
+            // CVTSI2SD is a signed numerical conversion at the decoded
+            // width. Its f64 rounding is the same as the register form.
+            result.text=float_type(bits)+"("+signed_term(*input)+")";
+            signed_memory_site=ip;
+            signed_memory_effect=bit;
+            return result;
+        }
+        if (v.type!=ZYDIS_OPERAND_TYPE_REGISTER) return {};
         const auto id=slot(v.reg.value);
         if (!id || integers.regs[*id].text.empty()) return {};
         const auto &original=integers.regs[*id];
@@ -3057,7 +3085,7 @@ struct FloatState {
             const auto src=xmm(op.ops[last]);
             if (src<0 || !regs[src].second_dword_zero) return false;
         }
-        auto result=math.op==FloatMath::FromInt ? signed_integer(op.ops[last],math.bits) :
+        auto result=math.op==FloatMath::FromInt ? signed_integer(op,last,math.bits,ip,bit) :
             read(image,ip,op,last,math.source_bits,bit);
         if (!result) return false;
         if (math.op==FloatMath::Move) {
@@ -3628,10 +3656,13 @@ std::optional<std::string> float_leaf(const Image &image,const FunctionCode &cod
             break;
         }
     }
-    state.allow_shared=!memory_ops && image.is_elf() && !image.project && !state.types &&
-                       (!image.has_entry() || image.pe.entry_rva!=entry) && code.bound && !code.inferred && !code.fragment && !code.windowed &&
-                       !code.resume_rva && !code.overlap && !frame.restore && code.jumps.empty() &&
-                       code.switches.empty();
+    const bool ordinary=image.is_elf() && !image.project && !state.types &&
+                        (!image.has_entry() || image.pe.entry_rva!=entry) &&
+                        code.bound && !code.inferred && !code.fragment && !code.windowed &&
+                        !code.resume_rva && !code.overlap && !frame.restore &&
+                        code.jumps.empty() && code.switches.empty();
+    state.allow_shared=ordinary && !memory_ops;
+    state.allow_signed_memory=ordinary && memory_ops==1;
     std::uint64_t bit=1;
     for (const auto &[ip,op]:code.ops) {
         const auto &ins=op.ins;
@@ -3639,12 +3670,17 @@ std::optional<std::string> float_leaf(const Image &image,const FunctionCode &cod
             (ins.attributes&(ZYDIS_ATTRIB_HAS_LOCK|ZYDIS_ATTRIB_HAS_BND|ZYDIS_ATTRIB_HAS_NOTRACK|
                              ZYDIS_ATTRIB_HAS_BRANCH_TAKEN|ZYDIS_ATTRIB_HAS_BRANCH_NOT_TAKEN))) return {};
         if (op.incoming || op.non_branch_entry || op.no_return) {
-            if (state.shared) return {};
-            state.allow_shared=false;
+            if (state.shared || state.signed_memory_effect) return {};
+            state.allow_shared=state.allow_signed_memory=false;
         }
         if (ins.mnemonic==ZYDIS_MNEMONIC_RET) {
-            if (state.shared && std::uint64_t(ip)+ins.length!=*code.bound) return {};
+            if ((state.shared || state.signed_memory_effect) &&
+                std::uint64_t(ip)+ins.length!=*code.bound) return {};
             const auto &value=state.regs[0].low;
+            // This is the sole typed operation, not one step of a
+            // larger expression whose evaluation order was not tested.
+            if (state.signed_memory_effect &&
+                (value.effects!=state.signed_memory_effect || state.integers.reads.size()!=1)) return {};
             // Keep the original exact effect check. The only added
             // definition bits are observed physical writes to XMM1.
             const auto covered=value.effects | value.definitions;
@@ -3658,7 +3694,16 @@ std::optional<std::string> float_leaf(const Image &image,const FunctionCode &cod
             s.entry=state.entry;
             if (state.ordered && !s.reads.empty()) s.eager_reads=s.reads.size()-1;
             auto text=finish_reads(s,value.text,ip,&fields);
-            if (text) result={value.bits,state.file_constants};
+            if (text) {
+                if (state.signed_memory_effect) {
+                    if (!fields.empty()) {
+                        fields.clear();
+                        return {};
+                    }
+                    fields.push_back({state.signed_memory_site,"return "+*text});
+                }
+                result={value.bits,state.file_constants};
+            }
             return text;
         }
         if (ip>=frame.body && &op!=frame.restore && ins.mnemonic!=ZYDIS_MNEMONIC_NOP &&

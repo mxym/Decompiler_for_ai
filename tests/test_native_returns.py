@@ -749,6 +749,45 @@ def check_shared_float_rounding(exe, root):
     assert [row["rva"] for row in raw["lines"]]==[0x1030, 0x1034, 0x1038, 0x103c], raw
 
 
+
+def check_signed_memory_conversion(exe, root):
+    path = root/"meter-signed.elf"
+    zero = "f3 0f 1e fa 66 0f ef c0 "
+    dword = "f2 0f 2a 47 04 "
+    qword = "f2 48 0f 2a 47 08 "
+
+    def write(body, loader=False):
+        code = bytes.fromhex(zero+body+"c3")
+        data = framed()
+        if loader:
+            struct.pack_into("<Q", data, 24, 0x1030)
+        struct.pack_into("<i", data, 0x334, len(code))
+        data[0x230:0x230+len(code)] = code
+        path.write_bytes(data)
+
+    for body, width, offset, ptr in ((dword, 32, 4, "dword"), (qword, 64, 8, "qword")):
+        write(body)
+        brief, at, full = run(exe, path, ["explain 1030", "asm @1 1", "decompile 1030"])
+        expr = f"return f64(i{width}(mem{width}[arg1 + {offset}]))"
+        assert not brief["limited"] and text(brief)==expr, brief
+        assert brief["lines"][0]["rva"]==0x1038 and full["lines"][0]["rva"]==0x1038, (brief, full)
+        assert text(full)==expr+";" and "XMM0.f64" in brief["scope"], (brief, full)
+        assert at["lines"][0]["rva"]==0x1038 and text(at).startswith(f"cvtsi2sd xmm0, {ptr} ptr "), at
+
+    # A zero-extending GPR load is not a signed m32 conversion.
+    # Preserve unsupported width, extra effect and loader controls.
+    for body, loader, keep in (
+            ("8b 47 04 f2 48 0f 2a c0 ", False, "cvtsi2sd xmm0, rax"),
+            ("f3 48 0f 2a 47 08 ", False, "cvtsi2ss"),
+            (qword+"f2 0f 58 c1 ", False, "cvtsi2sd"),
+            (qword+"66 0f ef c9 ", False, "xmm1=0"),
+            (qword, True, "cvtsi2sd")):
+        write(body, loader)
+        brief, raw = run(exe, path, ["explain 1030", "function-asm 1030"])
+        assert "return f64(i" not in text(brief) and keep in text(brief), brief
+        if keep=="xmm1=0":
+            assert next(row["text"] for row in raw["lines"] if row["rva"]==0x103e)=="pxor xmm1, xmm1", raw
+
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as tmp:
         check(Path(sys.argv[1]).resolve(), Path(tmp))
@@ -766,4 +805,5 @@ if __name__ == "__main__":
         check_vector_temporaries(Path(sys.argv[1]).resolve(), Path(tmp))
         check_secondary_float_result(Path(sys.argv[1]).resolve(), Path(tmp))
         check_shared_float_rounding(Path(sys.argv[1]).resolve(), Path(tmp))
+        check_signed_memory_conversion(Path(sys.argv[1]).resolve(), Path(tmp))
     print("[PASS] typed terminal results and preserved return addresses")
