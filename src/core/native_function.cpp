@@ -2665,6 +2665,115 @@ std::string half_update(const Image &image,const FunctionCode &code,const BodyRo
     return update_value(image,last.rva+ops[2]->ins.length,op,true,"u"+bits+"("+half+")",nullptr,UpdatePart::First);
 }
 
+
+struct HalfInPlace {
+    std::array<unsigned,6> rows{};
+    std::size_t count=0;
+    ZydisRegister dividend=ZYDIS_REGISTER_NONE;
+    unsigned width=0;
+};
+
+// Follow the same sign-bias identity as half_update when ADD keeps the
+// dividend register, not the temporary. The compact span already owns
+// these instructions; an independent copy has to stay at its own row.
+// Rows tagged 1 make the sign, 2 add it, 4 shift the sum, 8 stay intact.
+template<class RowAt>
+std::optional<HalfInPlace> half_in_place(const FunctionCode &code,std::size_t size,RowAt row_at) {
+    using Kind=BodyRowKind;
+    if (!size || !row_at(0).op) return {};
+    const auto &first=row_at(0);
+    const auto sign_row=[&](std::size_t i) {
+        return i<size && row_at(i).op && row_at(i).op->ins.mnemonic==ZYDIS_MNEMONIC_SHR;
+    };
+    // Reject unrelated prefixes from the paid display rows before
+    // looking up any physical instruction.
+    if (!((first.kind==Kind::Statement && first.op->ins.mnemonic==ZYDIS_MNEMONIC_MOV &&
+           (sign_row(1) || (size>2 && row_at(1).kind==Kind::Vector && sign_row(2)))) ||
+          (first.kind==Kind::Update && first.count==2 && sign_row(0)))) return {};
+    auto it=code.ops.find(row_at(0).rva);
+    std::uint64_t ip=row_at(0).rva;
+    unsigned width=0, phase=0;
+    ZydisRegister dividend=ZYDIS_REGISTER_NONE, sign=ZYDIS_REGISTER_NONE;
+    bool sign_killed=false, seed_targeted=false;
+    HalfInPlace plan;
+    for (std::size_t i=0;i<std::min(size,plan.rows.size());++i) {
+        const auto &row=row_at(i);
+        if (row.rva!=ip || !row.op || row.region!=RegionForm::None || row.has_action() ||
+            row.compact_exit() || row.compact_label || row.saved_input || row.compact_count!=1 ||
+            !row.count || row.count>2 || row.indented!=row_at(0).indented) return {};
+        if (it==code.ops.end() || (i==0 && it->second.ins.mnemonic!=ZYDIS_MNEMONIC_MOV)) return {};
+        bool owned=false;
+        for (unsigned k=0;k<row.count;++k,++it) {
+            if (it==code.ops.end() || it->first!=ip || phase==4) return {};
+            const auto &op=it->second;
+            owned |= row.op==&op;
+            ip+=op.ins.length;
+            const auto m=op.ins.mnemonic;
+            if ((phase && op.incoming) || op.non_branch_entry || op.remote_label || op.no_return || op.loop_head ||
+                op.guard_end || op.names || op.folded || op.object_inputs[0] || op.object_inputs[1] ||
+                code.transfers.contains(it->first) || op.ins.encoding!=ZYDIS_INSTRUCTION_ENCODING_LEGACY ||
+                op.ins.operand_count_visible!=2 ||
+                (!visible_data(op.ins) && m!=ZYDIS_MNEMONIC_SHR && m!=ZYDIS_MNEMONIC_SAR) ||
+                (op.ins.attributes&special_prefix)) return {};
+            const auto &a=op.ops[0],&b=op.ops[1];
+            const bool regs=a.type==ZYDIS_OPERAND_TYPE_REGISTER && b.type==ZYDIS_OPERAND_TYPE_REGISTER;
+            const auto gpr=[](const ZydisDecodedOperand &x) {
+                return x.type==ZYDIS_OPERAND_TYPE_REGISTER && (x.size==32 || x.size==64) && integer_operand(x) &&
+                       gpr_number(x.reg.value)>=0 && full_register(x.reg.value)!=ZYDIS_REGISTER_RSP;
+            };
+            if (!phase) {
+                if (m!=ZYDIS_MNEMONIC_MOV || !regs || !gpr(a) || !gpr(b) || a.size!=b.size ||
+                    full_register(a.reg.value)==full_register(b.reg.value)) return {};
+                sign=a.reg.value;dividend=b.reg.value;width=a.size;seed_targeted=bool(op.incoming);
+                phase=1;plan.rows[i]|=1;
+                continue;
+            }
+            // Legacy immediate SHR/SAR have only the proven destination
+            // and hidden FLAGS; the cases below exclude the CL forms.
+            if (phase==1 && m==ZYDIS_MNEMONIC_SHR && a.type==ZYDIS_OPERAND_TYPE_REGISTER &&
+                a.reg.value==sign && a.size==width && b.type==ZYDIS_OPERAND_TYPE_IMMEDIATE && b.imm.value.u==width-1) {
+                if (op.live_flags_after&tracked_flags) return {};
+                phase=2;plan.rows[i]|=1;continue;
+            }
+            if (phase==2 && m==ZYDIS_MNEMONIC_ADD && regs && a.reg.value==dividend &&
+                b.reg.value==sign && a.size==width && b.size==width) {
+                if (op.live_flags_after&tracked_flags) return {};
+                phase=3;plan.rows[i]|=2;continue;
+            }
+            if (phase==3 && m==ZYDIS_MNEMONIC_SAR && a.type==ZYDIS_OPERAND_TYPE_REGISTER &&
+                a.reg.value==dividend && a.size==width && b.type==ZYDIS_OPERAND_TYPE_IMMEDIATE && b.imm.value.u==1) {
+                if (op.live_flags_after&tracked_flags) return {};
+                phase=4;plan.rows[i]|=4;continue;
+            }
+            // Preserve physical register copies. In particular, a
+            // full overwrite of the sign temporary after ADD proves
+            // that its earlier definitions need not be shown.
+            if (!regs || a.actions!=ZYDIS_OPERAND_ACTION_WRITE || b.actions!=ZYDIS_OPERAND_ACTION_READ ||
+                op.ins.operand_count!=2) return {};
+            if (m==ZYDIS_MNEMONIC_MOV && gpr(a) && gpr(b) && a.size==b.size) {
+                const auto p=full_register(a.reg.value),q=full_register(b.reg.value);
+                if (p==full_register(dividend) || q==full_register(dividend) || q==full_register(sign))
+                    return {};
+                if (p==full_register(sign)) {
+                    if (phase!=3) return {};
+                    sign_killed=true;
+                }
+            } else if (!whole_vector_move(m) || !xmm_operand(a) || !xmm_operand(b) ||
+                       a.size!=128 || b.size!=128) return {};
+            plan.rows[i]|=8;
+        }
+        if (!owned || (plan.rows[i]!=1 && plan.rows[i]!=2 && plan.rows[i]!=4 &&
+                       plan.rows[i]!=6 && plan.rows[i]!=8)) return {};
+        if (phase==4) {
+            plan.count=i+1;plan.dividend=dividend;plan.width=width;
+            if (!sign_killed || seed_targeted)
+                for (auto &part:plan.rows) if (part==1) part=8;
+            return plan;
+        }
+    }
+    return {};
+}
+
 bool choice_zero(const FunctionOp &op) {
     return (op.ins.mnemonic==ZYDIS_MNEMONIC_XOR || op.ins.mnemonic==ZYDIS_MNEMONIC_SUB) &&
            op.ops[1].type==ZYDIS_OPERAND_TYPE_REGISTER && op.ops[1].reg.value==op.ops[0].reg.value &&
@@ -3075,6 +3184,26 @@ void compact_labels(const Image &image,const FunctionCode &code,FunctionBody &bo
                     .saved_input=bool(label.saved_input || next.saved_input),.indented=label.indented,
                     .inline_action=0,.op=nullptr,.text=reg(label.op->ops[0].reg.value)+"="+rhs});
                 ++i;
+                continue;
+            }
+        }
+        if (trim_padding && !code.windowed && !code.inferred && !code.resume_rva && code.bound) {
+            if (auto half=half_in_place(code,size-i,[&](std::size_t n)->const BodyRow & {
+                return body.compact_at(id_at(i+n));
+            })) {
+                std::array<std::size_t,6> ids{};
+                for (std::size_t n=0;n<half->count;++n) ids[n]=id_at(i+n);
+                const auto &tail=body.compact_at(ids[half->count-1]);
+                const auto dst=reg(half->dividend);
+                const auto rva=tail.rva;
+                const auto indent=tail.indented;
+                ensure_index();
+                for (std::size_t n=0;n<half->count;++n)
+                    if (half->rows[n]==8) index[kept++]=ids[n];
+                index[kept++]=body.rows.size()+body.alternatives.size();
+                body.alternatives.push_back({.rva=rva,.kind=BodyRowKind::Text,.indented=indent,
+                    .op=nullptr,.text=dst+"=i"+std::to_string(half->width)+"("+dst+")/2"});
+                i+=half->count-1;
                 continue;
             }
         }

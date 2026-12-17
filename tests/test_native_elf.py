@@ -49,6 +49,48 @@ def image(base=0x400000):
     return data
 
 
+def check_signed_half_in_place(exe, root):
+    from test_native_large_fields import elf
+
+    # Test both the native 32-bit and 64-bit views of the same signed
+    # divide-by-two identity. Independent full moves and live sign bits
+    # remain observable, as do critical flags, stores and alternate edges.
+    cases = (
+        ("half64_live_move", "f3 0f 1e fa 48 89 f9 48 89 c8 48 c1 e8 3f 48 01 c1 48 89 f0 48 d1 f9 48 89 02 48 89 4a 08 c3"),
+        ("half32_sign_live", "f3 0f 1e fa 89 f9 89 c8 c1 e8 1f 01 c1 d1 f9 89 02 89 4a 04 89 c8 c3"),
+        ("mismatched", "f3 0f 1e fa 48 89 f9 89 c8 c1 e8 1f 48 01 c1 48 89 f0 48 d1 f9 48 89 02 48 89 4a 08 c3"),
+        ("changed_version", "f3 0f 1e fa 48 89 f9 48 89 c8 48 c1 e8 3f 48 89 f1 48 01 c1 48 d1 f9 48 89 0a c3"),
+        ("flag_use", "f3 0f 1e fa 48 89 f9 48 89 c8 48 c1 e8 3f 48 01 c1 41 0f 90 c0 48 d1 f9 44 88 02 48 89 4a 08 c3"),
+        ("alternate_writer", "f3 0f 1e fa 48 89 f9 48 89 c8 48 c1 e8 3f 85 f6 74 03 48 89 d1 48 01 c1 48 d1 f9 49 89 08 c3"),
+    )
+    path = root / "signed-half.elf"
+    for name, source in cases:
+        path.write_bytes(elf(bytes.fromhex(source)))
+        for mode in ("--session", "--session-compact"):
+            first, raw = map(json.loads, subprocess.check_output(
+                [exe, path, mode, "--gpu=off"], timeout=20,
+                input=b"explain 3000\nfunction-asm 3000 48\n").splitlines())
+            body = "\n".join(line["text"] for line in first["lines"]).splitlines()
+            asm = [line["text"] for line in raw["lines"]]
+            assert first["lines"][0]["rva"] == 0x3000 and not first["limited"], (name, mode, first)
+            assert any(line.startswith("shr ") for line in asm), (name, asm)
+            assert any(line.startswith("sar ") for line in asm), (name, asm)
+            if name == "half64_live_move":
+                assert body[2:] == ["rax=rsi", "rcx=i64(rcx)/2", "[rdx]=rax", "[rdx+8]=rcx", "ret"], body
+                assert any(line["rva"] == 0x3011 and line["text"] == "mov rax, rsi"
+                           for line in raw["lines"]), raw
+            elif name == "half32_sign_live":
+                assert body[2:] == ["eax=u32(ecx)>>31", "ecx=i32(ecx)/2",
+                                    "[rdx]=eax", "[rdx+4]=ecx", "return ecx"], body
+            else:
+                assert all("/2" not in line for line in body), (name, mode, body)
+                witness = {"mismatched": "eax=u32(ecx)>>31",
+                           "changed_version": "rcx=i64(rsi+rax)>>1",
+                           "flag_use": "seto r8b",
+                           "alternate_writer": "rcx=i64(rcx+rax)>>1"}[name]
+                assert witness in body, (name, mode, body)
+
+
 def framed():
     # No section table, no entry, only a GNU unwind index covering refund.
     data = image(0)
@@ -925,6 +967,7 @@ def check_dead_zero_between_saves(exe, root):
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as tmp:
         check_counter_branches(Path(sys.argv[1]).resolve(), Path(tmp))
+        check_signed_half_in_place(Path(sys.argv[1]).resolve(), Path(tmp))
         check(Path(sys.argv[1]).resolve(), Path(tmp))
         check_origin(Path(sys.argv[1]).resolve(), Path(tmp))
         check_wide_arithmetic_seed(Path(sys.argv[1]).resolve(), Path(tmp))
