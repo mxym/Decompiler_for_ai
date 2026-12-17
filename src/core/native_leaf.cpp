@@ -1419,6 +1419,26 @@ std::optional<Value> compute(const FunctionOp &op, State &s,std::uint32_t ip=0,c
             return narrow(modular(v->width,std::move(v->text),Atom),width);
         return narrow(*v, width);
     }
+    // BSWAP is a register-only permutation and does not change FLAGS.
+    // Pass the result through the usual GPR write so a dword clears high RAX.
+    if (m==ZYDIS_MNEMONIC_BSWAP) {
+        const auto &ins=op.ins;
+        const auto &dst=op.ops[0];
+        if (ins.operand_count_visible!=1 || ins.encoding!=ZYDIS_INSTRUCTION_ENCODING_LEGACY ||
+            ins.address_width!=64 ||
+            (ins.raw.prefix_count && (ins.raw.prefix_count!=1 || (ins.raw.prefixes[0].value&0xf0)!=0x40)) ||
+            dst.type!=ZYDIS_OPERAND_TYPE_REGISTER || dst.actions!=ZYDIS_OPERAND_ACTION_READWRITE ||
+            (width!=32 && width!=64)) return {};
+        auto v=source(0);
+        if (!v || v->width!=width || v->pending_bits) return {};
+        if (v->literal) {
+            auto n=v->maximum;
+            std::uint64_t result=0;
+            for (unsigned i=0;i<width;i+=8,n>>=8) result=(result<<8)|(n&255);
+            return literal_value(width,result);
+        }
+        return Value{"bswap"+std::to_string(width)+"("+low_term(*v,width,0)+")",width};
+    }
     // CMP/SUB/NEG establish unsigned borrow. ADD carries when its truncated
     // sum is below one original addend. SBB r,r produces exactly -CF, even
     // when the prior value of r is unknown.

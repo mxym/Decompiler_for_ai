@@ -591,6 +591,31 @@ def check_explicit_predicate_widening(exe, root):
         assert (((x + 49) & 0xffffffff) <= 140) == (-49 <= x <= 91)
 
 
+def check_bswap_register_leaf(exe, root):
+    from test_native_large_fields import elf
+
+    path = root / "swap-register.elf"
+    for code, must, must_not in (
+            ("89 f8 0f c8 c3", "return bswap32(arg1)", "bswap64("),
+            ("48 89 f8 48 0f c8 c3", "return bswap64(arg1)", "bswap32("),
+            ("b8 01 02 03 80 0f c8 48 c1 e8 20 c3", "return 0", "bswap32("),
+            ("b8 01 02 03 80 0f c8 c3", "return 0x1020380", "bswap64("),
+            ("39 f7 89 f8 0f c8 0f 42 c6 c3", "bswap32(arg1)", "bswap64("),
+            ("89 f8 66 0f c8 c3", "bswap", "bswap16("),
+            ("89 f8 f3 0f c8 c3", "bswap", "bswap32("),
+            ("0f c8 c3", "bswap", "bswap32(")):
+        path.write_bytes(elf(bytes.fromhex(code)))
+        for session in ("--session", "--session-compact"):
+            commands = b"decompile 3000\nfunction-asm 3000\ndecompile 3000\n"
+            result = subprocess.check_output([exe, path, session, "--gpu=off"], input=commands, timeout=20)
+            detailed, assembly, repeat = map(json.loads, result.splitlines())
+            body = "\n".join(x["text"] for x in detailed["lines"])
+            assert detailed == repeat and must in body and must_not not in body, (code, detailed, repeat)
+            if code.startswith("39 f7"):
+                assert "?" in body and "arg2" in body, detailed
+            assert any("bswap" in row["text"] for row in assembly["lines"]), assembly
+
+
 def check_full_predicate_head(exe, root):
     path = root / "predicate.elf"
     cases = [
@@ -663,5 +688,6 @@ if __name__ == "__main__":
         check_origin(Path(sys.argv[1]).resolve(), Path(tmp))
         check_wide_arithmetic_seed(Path(sys.argv[1]).resolve(), Path(tmp))
         check_explicit_predicate_widening(Path(sys.argv[1]).resolve(), Path(tmp))
+        check_bswap_register_leaf(Path(sys.argv[1]).resolve(), Path(tmp))
         check_full_predicate_head(Path(sys.argv[1]).resolve(), Path(tmp))
     print("[PASS] native ELF mapping, symbols, calls, xrefs, SysV and sparse offsets")
