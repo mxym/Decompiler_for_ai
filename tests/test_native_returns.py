@@ -689,6 +689,66 @@ def check_secondary_float_result(exe, root):
     assert "DWARF f64 total(" in typed["scope"] and text(typed)=="return tax + order->price", typed
 
 
+
+def check_shared_float_rounding(exe, root):
+    path = root/"shared-rounding.elf"
+    entry = bytes.fromhex("f3 0f 1e fa")
+    muls = "f2 0f 59 c0 "
+
+    def write(body, loader_entry=False):
+        code = entry+bytes.fromhex(body+"c3")
+        data = framed()
+        if loader_entry:
+            struct.pack_into("<Q", data, 24, 0x1030)
+        struct.pack_into("<i", data, 0x334, len(code))
+        data[0x230:0x230+len(code)] = code
+        path.write_bytes(data)
+        return code
+
+    # The same low-lane producer may feed both inputs, with or without
+    # a register copy. Each arithmetic step is still evaluated once.
+    for body, source, final, name in (
+            (muls+muls, "xmm0.f64", 0x1038, "mulsd"),
+            (muls+"66 0f 28 d0 90 f2 0f 59 c2 ", "xmm0.f64", 0x103d, "mulsd"),
+            ("f3 0f 59 c0 f3 0f 59 c0 ", "xmm0.f32", 0x1038, "mulss")):
+        code = write(body)
+        brief, head, tail, at, raw = run(exe, path, [
+            "explain 1030", "explain 1030 1", "next", "asm @1 1", "function-asm 1030"])
+        expected = "v1 = "+source+" * "+source
+        assert text(brief)==expected+"\nreturn v1 * v1" and not brief["limited"], brief
+        assert head["limited"] and text(head)==expected and head["lines"][0]["rva"]==0x1034, head
+        assert not tail["limited"] and text(tail)=="return v1 * v1" and tail["lines"][0]["rva"]==final, tail
+        assert at["lines"][0]["rva"]==final and text(at).startswith(name+" "), at
+        physical = {row["rva"]: row["text"] for row in raw["lines"]}
+        assert physical[0x1034].startswith(name+" ") and physical[final].startswith(name+" "), raw
+        assert physical[0x1030+len(code)-1]=="ret", raw
+
+    for body, keep in (
+            # An independent FP operation is not represented by the shared value.
+            ("f2 0f 58 da "+muls+muls, ("addsd xmm3, xmm2", "mulsd xmm0, xmm0")),
+            # Same ancestry, but the other value was rounded to f32
+            # and widened; it is not the original low-f64 version.
+            (muls+"66 0f 28 d0 f2 0f 5a d2 f3 0f 5a d2 f2 0f 58 c2 ",
+             ("cvtsd2ss", "cvtss2sd", "addsd")),
+            # Do not move a physical read, hang a producer across a
+            # branch, or drop a separate possible second result.
+            ("f2 0f 10 07 "+muls+muls, ("movsd xmm0", "mulsd xmm0, xmm0")),
+            ("85 ff 74 04 "+muls+muls, ("if (edi)", "xmm0.f64*=xmm0.f64")),
+            (muls+muls+"66 0f ef c9 ", ("mulsd xmm0, xmm0", "pxor xmm1, xmm1"))):
+        write(body)
+        brief, = run(exe, path, ["explain 1030"])
+        assert "return v1 * v1" not in text(brief), brief
+        assert all(term in text(brief) for term in keep), brief
+
+    # The same physical body named as ELF e_entry is not a normal
+    # function entry whose incoming SysV lanes this proof can assume.
+    write(muls+muls, loader_entry=True)
+    brief, raw = run(exe, path, ["explain 1030", "function-asm 1030"])
+    assert brief["scope"]=="assembly" and not brief["limited"], brief
+    assert text(brief).splitlines()==["endbr64", "mulsd xmm0, xmm0", "mulsd xmm0, xmm0", "ret"], brief
+    assert [row["rva"] for row in raw["lines"]]==[0x1030, 0x1034, 0x1038, 0x103c], raw
+
+
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as tmp:
         check(Path(sys.argv[1]).resolve(), Path(tmp))
@@ -705,4 +765,5 @@ if __name__ == "__main__":
         check_literal_returns(Path(sys.argv[1]).resolve(), Path(tmp))
         check_vector_temporaries(Path(sys.argv[1]).resolve(), Path(tmp))
         check_secondary_float_result(Path(sys.argv[1]).resolve(), Path(tmp))
+        check_shared_float_rounding(Path(sys.argv[1]).resolve(), Path(tmp))
     print("[PASS] typed terminal results and preserved return addresses")

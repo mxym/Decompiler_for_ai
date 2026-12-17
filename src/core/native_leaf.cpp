@@ -2759,6 +2759,9 @@ struct Scalar {
     // When a conversion encloses this subtree, its operators must retain the
     // original precision, including intermediate roundings before the cast.
     std::string typed;
+    // Physical producer of this low scalar version; copies retain it.
+    std::uint32_t producer=0;
+    unsigned binding=0; // one-based entry in the existing ordered rows
 };
 struct ScalarRegister { Scalar low; bool second_dword_zero=false; };
 
@@ -2830,7 +2833,7 @@ struct FloatState {
     std::array<std::uint64_t,2> secondary_writers{};
     std::uint64_t secondary_definitions=0;
     unsigned used_integers=0;
-    bool ordered=false, file_constants=false, watch_secondary=false;
+    bool ordered=false, file_constants=false, watch_secondary=false, allow_shared=false, shared=false;
 
     explicit FloatState(bool sysv) : integers(sysv) {
         if (sysv) integer_inputs.fill(0);
@@ -2990,6 +2993,43 @@ struct FloatState {
         return result;
     }
 
+    bool bind_scalar(Scalar &value,std::uint32_t ip) {
+        if (integers.reads.size()>=8) return false;
+        const auto marker=read_marker(integers.reads.size());
+        integers.reads.push_back({ip,float_text(value,true)});
+        value.text=marker;
+        value.typed.clear();
+        value.precedence=Atom;
+        value.binding=static_cast<unsigned>(integers.reads.size());
+        return true;
+    }
+
+    bool share_rounding(Scalar &lhs,Scalar &rhs) {
+        // The same nonzero effect set and producer in this straight
+        // line denotes one actual low-lane value, not an equal formula.
+        const auto same=[&](const Scalar &v) {
+            return lhs.bits==v.bits && lhs.effects==v.effects && lhs.producer==v.producer;
+        };
+        if (!allow_shared || !lhs.effects || !same(rhs) || lhs.binding!=rhs.binding) return false;
+        if (lhs.binding) return true;
+        // Start using the existing ordered rows at the sole already
+        // proved operation. Do not move a read, or an independent
+        // operation, from its original order to manufacture a local.
+        if (ordered || !integers.reads.empty() || !std::has_single_bit(lhs.effects) ||
+            (required&~(lhs.effects|lhs.definitions|rhs.definitions)) ||
+            !bind_scalar(lhs,lhs.producer)) return false;
+        const auto use=[&](Scalar &v) {
+            v.text=lhs.text;
+            v.typed.clear();
+            v.precedence=Atom;
+            v.binding=lhs.binding;
+        };
+        use(rhs);
+        for (auto &v:regs) if (same(v.low)) use(v.low);
+        ordered=shared=true;
+        return true;
+    }
+
     bool step(const Image &image,std::uint32_t ip,const FunctionOp &op,std::uint64_t bit) {
         const auto &ins=op.ins;
         const auto count=ins.operand_count_visible;
@@ -3033,7 +3073,8 @@ struct FloatState {
                 result->precedence=Atom;
             } else if (math.op!=FloatMath::FromInt) {
                 auto lhs=read(image,ip,op,first,math.bits,bit);
-                if (!lhs || (lhs->effects&result->effects)) return false;
+                if (!lhs || ((lhs->effects&result->effects) &&
+                    (math.op==FloatMath::Fused || !share_rounding(*lhs,*result)))) return false;
                 if (math.op==FloatMath::Fused) {
                     if (count!=3) return false;
                     auto acc=read(image,ip,op,0,math.bits,bit);
@@ -3074,20 +3115,14 @@ struct FloatState {
             result->input=0;
             result->bits=math.bits;
             result->effects|=bit;
+            result->producer=ip;
+            result->binding=0;
             required|=bit;
         }
         if (result->text.size()>320 || result->typed.size()>600) return false;
-        // A multi-read expression can have observations on both sides
-        // of an arithmetic instruction. Bind each such step in machine
-        // order, so neither a load nor a rounding moves past another.
-        if (ordered && (result->effects&bit)) {
-            if (integers.reads.size()>=8) return false;
-            const auto marker=read_marker(integers.reads.size());
-            integers.reads.push_back({ip,float_text(*result,true)});
-            result->text=marker;
-            result->typed.clear();
-            result->precedence=Atom;
-        }
+        // Bind these effects in machine order. This keeps the same
+        // path for multi-read expressions and for a reused rounding.
+        if (ordered && (result->effects&bit) && !bind_scalar(*result,ip)) return false;
         write_xmm(dst,{std::move(*result),math.bits==32 && second_zero},op,bit);
         return true;
     }
@@ -3593,13 +3628,22 @@ std::optional<std::string> float_leaf(const Image &image,const FunctionCode &cod
             break;
         }
     }
+    state.allow_shared=!memory_ops && image.is_elf() && !image.project && !state.types &&
+                       (!image.has_entry() || image.pe.entry_rva!=entry) && code.bound && !code.inferred && !code.fragment && !code.windowed &&
+                       !code.resume_rva && !code.overlap && !frame.restore && code.jumps.empty() &&
+                       code.switches.empty();
     std::uint64_t bit=1;
     for (const auto &[ip,op]:code.ops) {
         const auto &ins=op.ins;
         if (ip!=entry || (ins.encoding!=ZYDIS_INSTRUCTION_ENCODING_LEGACY && ins.encoding!=ZYDIS_INSTRUCTION_ENCODING_VEX) ||
             (ins.attributes&(ZYDIS_ATTRIB_HAS_LOCK|ZYDIS_ATTRIB_HAS_BND|ZYDIS_ATTRIB_HAS_NOTRACK|
                              ZYDIS_ATTRIB_HAS_BRANCH_TAKEN|ZYDIS_ATTRIB_HAS_BRANCH_NOT_TAKEN))) return {};
+        if (op.incoming || op.non_branch_entry || op.no_return) {
+            if (state.shared) return {};
+            state.allow_shared=false;
+        }
         if (ins.mnemonic==ZYDIS_MNEMONIC_RET) {
+            if (state.shared && std::uint64_t(ip)+ins.length!=*code.bound) return {};
             const auto &value=state.regs[0].low;
             // Keep the original exact effect check. The only added
             // definition bits are observed physical writes to XMM1.
