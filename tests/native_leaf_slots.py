@@ -1,10 +1,11 @@
 """Private scalar slots in small x64 billing functions; static fixtures only."""
+import ast
 from ctypes import c_int32
 import struct
 
 from test_native_callsite import run, text
 from test_native_elf import image as elf_image
-from test_native_query import program
+from test_native_query import eval_u32, program
 
 
 def check_unused_stack_read(exe, root):
@@ -90,8 +91,66 @@ def check_unused_stack_read(exe, root):
         marked.replace("v1", "v2"), result.replace("tail", "v1")]
 
 
+def check_fixed_stack_events(exe, root):
+    # No Project, no debug. The two m32 accesses are independent observations.
+    # The 64-bit ADD and LEA restore RCX before the second load, and the last
+    # ADD overwrites those flags. Either form returns the second value + ECX.
+    path = root/"fixed_stack_events.dll"
+    physical = "mem32[rsp + 40]"
+    cases = (
+        ("8b442428 4883c107 488d49f9 8b442428 01c8 c3", 12, "eax"),
+        ("448b542428 448b542428 4489d0 01c8 c3", 5, "r10d"),
+    )
+    for code, delta, reg in cases:
+        fixture, entries = program([b"\xc3", bytes.fromhex(code)])
+        assert entries == [0x1000, 0x1010]
+        path.write_bytes(fixture)
+        ordinary, raw, one, asm1, two, asm2 = run(exe, path, (
+            "explain 1010", "function-asm 1010 16",
+            "explain 1010 1", "asm @1 1", "explain 1010 1 1", "asm @1 1"))
+        first, last = text(ordinary).splitlines()
+        assert first == "v1 = "+physical and last.startswith("return "), ordinary
+        assert last.count(physical) == 1 and not ordinary["limited"], ordinary
+        for old_input in (0, 7, 0xffffffff, 0x7766554480000000):
+            for loaded in (0, 1, 0x80000000, 0xffffffff):
+                expr = ast.parse(last[7:].replace(physical, str(loaded)), mode="eval").body
+                assert eval_u32(expr, old_input) == ((old_input+loaded)&0xffffffff), last
+        assert one["limited"] and not two["limited"], (one, two)
+        assert text(one) == first and text(two) == last, (one, two)
+        reads = [r for r in raw["lines"] if r["text"] == f"mov {reg}, [rsp+0x28]"]
+        assert [r["rva"] for r in reads] == [0x1010, 0x1010+delta], raw
+        for pg, asm, read in zip((one,two),(asm1,asm2),reads):
+            assert pg["lines"][0]["rva"] == read["rva"] and asm["lines"] == [read], (pg, asm)
+
+    # The exact two-read proof has already seen the second read when this
+    # third memory event invalidates it. Do not publish the provisional shape
+    # or lose any physical read in the instruction-backed first answer.
+    fixture, _ = program([b"\xc3", bytes.fromhex("8b442428 8b442428 03442430 c3")])
+    path.write_bytes(fixture)
+    ordinary, raw = run(exe, path, ("explain 1010", "function-asm 1010 16"))
+    shown = text(ordinary).replace(" ", "").replace("0x28", "40").replace("0x30", "48")
+    assert not ordinary["limited"] and "v1=" not in shown, ordinary
+    assert shown.count("[rsp+40]") == 2 and shown.count("[rsp+48]") == 1, ordinary
+    assert [(r["rva"],r["text"]) for r in raw["lines"]] == [
+        (0x1010, "mov eax, [rsp+0x28]"), (0x1014, "mov eax, [rsp+0x28]"),
+        (0x1018, "add eax, [rsp+0x30]"), (0x101c, "ret")], raw
+
+    # The existing explicit declaration also retains its old sign cast after
+    # an intervening instruction. This is separate from the untyped proof.
+    code = bytes.fromhex("8b442428 90 8b442428 c3")
+    fixture, _ = program([b"\xc3", code])
+    path.write_bytes(fixture)
+    decl = "1010 u32 quote(u32 a, u32 b, u32 c, u32 d, i32 tail)\n"
+    ordinary, raw = run(exe, path, ("explain 1010", "function-asm 1010 16"), decl)
+    assert text(ordinary).splitlines() == ["v1 = mem32[entry_rsp + 40]", "return u32(tail)"], ordinary
+    assert [(r["rva"],r["text"]) for r in raw["lines"]] == [
+        (0x1010, "mov eax, [rsp+0x28]"), (0x1014, "nop"),
+        (0x1015, "mov eax, [rsp+0x28]"), (0x1019, "ret")], raw
+
+
 def check(exe, root):
     check_unused_stack_read(exe, root)
+    check_fixed_stack_events(exe, root)
     check_spilled_read(exe, root)
     path = root/"leaf.dll"
     decl = "1010 u32 price(u32 nItems, u32 unitCost, u32 tax)\n"
