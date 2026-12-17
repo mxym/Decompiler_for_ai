@@ -2937,6 +2937,31 @@ public:
     }
 };
 } // namespace
+
+namespace {
+constexpr ZyanU32 x87_compare_flags=ZYDIS_CPUFLAG_CF|ZYDIS_CPUFLAG_PF|ZYDIS_CPUFLAG_ZF;
+bool x87_integer_compare(ZydisMnemonic m) {
+    return m==ZYDIS_MNEMONIC_FCOMI || m==ZYDIS_MNEMONIC_FCOMIP ||
+           m==ZYDIS_MNEMONIC_FUCOMI || m==ZYDIS_MNEMONIC_FUCOMIP;
+}
+
+// Describe the outcome at the original instruction. A popping form or
+// an intervening FSTP can change the current meaning of the ST names.
+const char *x87_branch_outcome(ZydisMnemonic branch) {
+    switch (branch) {
+    case ZYDIS_MNEMONIC_JP: return "unordered";
+    case ZYDIS_MNEMONIC_JNP: return "ordered";
+    case ZYDIS_MNEMONIC_JZ: return "equal or unordered";
+    case ZYDIS_MNEMONIC_JNZ: return "less or greater";
+    case ZYDIS_MNEMONIC_JB: return "less or unordered";
+    case ZYDIS_MNEMONIC_JNB: return "greater or equal";
+    case ZYDIS_MNEMONIC_JBE: return "less, equal or unordered";
+    case ZYDIS_MNEMONIC_JNBE: return "greater";
+    default: return nullptr;
+    }
+}
+} // namespace
+
 ZyanU32 BranchFlags::scan(const Image &image,std::uint32_t ip,ZyanU32 pending,ZeroResult *zero) {
     static const Decoder decoder;
     Instruction op;
@@ -2990,6 +3015,18 @@ ZyanU32 BranchFlags::scan(const Image &image,std::uint32_t ip,ZyanU32 pending,Ze
     }
     auto established=defined ? changed & ~flags.undefined : 0u;
     const auto m = ins.mnemonic;
+    bool conditional_x87=false;
+    if (explicit_x87 && x87_integer_compare(m) && ins.encoding==ZYDIS_INSTRUCTION_ENCODING_LEGACY &&
+        ins.operand_count_visible==2 && op.op[0].type==ZYDIS_OPERAND_TYPE_REGISTER &&
+        op.op[0].reg.value==ZYDIS_REGISTER_ST0 && op.op[1].type==ZYDIS_OPERAND_TYPE_REGISTER &&
+        op.op[1].reg.value>=ZYDIS_REGISTER_ST0 && op.op[1].reg.value<=ZYDIS_REGISTER_ST7) {
+        // An unmasked x87 exception can suppress these writes and may
+        // be deferred past an integer Jcc. Record a possible writer but
+        // keep the old unresolved alternative; do not assert flag update.
+        established=changed & flags.modified & ~flags.undefined & x87_compare_flags;
+        conditional_x87=established!=0;
+        unresolved=true;
+    }
     // Bit scans define only the zero test. Do not infer the destination
     // on that edge or any of the undefined arithmetic flags.
     if (m==ZYDIS_MNEMONIC_BSF || m==ZYDIS_MNEMONIC_BSR)
@@ -3015,8 +3052,10 @@ ZyanU32 BranchFlags::scan(const Image &image,std::uint32_t ip,ZyanU32 pending,Ze
     if (established!=changed) unresolved=true;
     if (established) {
         auto it=std::find_if(writers.begin(),writers.end(),[&](const auto &w){return w.line.rva==ip;});
-        if (it==writers.end()) writers.push_back({{ip,decoder.format(op,image.pe.image_base+ip)},established,ins.mnemonic});
-        else it->mask|=established;
+        if (it==writers.end()) {
+            writers.push_back({{ip,decoder.format(op,image.pe.image_base+ip)},established,ins.mnemonic,conditional_x87});
+            conditional_x87_writers+=conditional_x87;
+        } else it->mask|=established;
     }
     return pending & ~changed;
 }
@@ -3035,7 +3074,17 @@ NativeLine BranchFlags::describe(const Image &image,const Writer &writer) const 
             names+=name;
         }
         if (!names.empty()) line.text=names+": "+line.text;
-    } else if (writers.size()==1 && !unresolved) {
+    }
+    if (writer.conditional) {
+        // The condition is tied to this producer, not to the current ST
+        // names. Keep it conditional even on a sole predecessor path.
+        const auto *outcome=explicit_x87 && writers.size()==1 && writer.mask==required ?
+                            x87_branch_outcome(consumer) : nullptr;
+        if (outcome) line.text+=std::string(" ; if flags updated: taken on x87 compare outcome: ")+outcome;
+        else line.text+=" ; conditional x87 flag writer";
+        return line;
+    }
+    if (writer.mask==required && writers.size()==1 && !unresolved) {
         if (scalar_compare_width(writer.mnemonic)) {
             const auto cond=float_branch_condition(image,line.rva,consumer);
             if (!cond.empty()) line.text+=" ; taken when "+cond;

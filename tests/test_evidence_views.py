@@ -345,6 +345,65 @@ def check_adjacent_jcc_source(path, query):
     assert overwritten["lines"][1]["rva"]==start+7 and "mov eax" not in str(overwritten),overwritten
 
 
+def check_x87_branch_writers(path, query):
+    def install(code):
+        data, (entry,) = program([bytes.fromhex(code)])
+        path.write_bytes(data)
+        return entry
+
+    # FCOMI/FUCOMI (with or without pop) produce integer compare flags.
+    # Keep the original writer even after an unrelated x87 stack pop.
+    variants = (
+        ("d9 ee d9 e8 df e8 7a 01 c3 c3", 6, 4, "unordered"),
+        ("d9 ee d9 e8 df e9 dd d8 77 01 c3 c3", 8, 4, "greater"),
+        ("d9 ee d9 e8 db f1 76 01 c3 c3", 6, 4, "less, equal or unordered"),
+        ("d9 ee d9 e8 df f1 73 01 c3 c3", 6, 4, "greater or equal"),
+        ("d9 ee d9 e8 db e9 7b 01 c3 c3", 6, 4, "ordered"),
+        # After FNINIT all x87 tags are empty. A masked invalid sets CF,
+        # while FLDCW 0x037e leaves an unmasked invalid and earlier CF.
+        # Unknown FLDCW cannot establish either alternative.
+        ("db e3 39 c0 db e8 73 01 c3 c3", 6, 4, "greater or equal"),
+        ("db e3 66 c7 44 24 fe 7e 03 d9 6c 24 fe 39 c0 db e8 73 01 c3 c3",
+         17, 15, "greater or equal"),
+        ("db e3 d9 2f 39 c0 db e8 73 01 c3 c3", 8, 6, "greater or equal"),
+    )
+    for code, at, writer, outcome in variants:
+        entry = install(code)
+        raw = query(f"--asm={entry + writer:x}", "--native-limit=1")["lines"][0]
+        branch = query(f"--branch={entry + at:x}")
+        assert [row["rva"] for row in branch["lines"]] == [entry + at, entry + writer], branch
+        assert branch["lines"][1]["text"] == (
+            raw["text"] + " ; if flags updated: taken on x87 compare outcome: " + outcome
+        ), branch
+        assert branch["scope"] == (
+            "flag sources on known predecessor paths; additional flag sources unresolved"
+        ), branch
+
+    # FCOMP affects x87 status, not EFLAGS. TEST writes new integer flags.
+    for code, at, writer in (
+        ("85 c0 d9 ee d9 e8 d8 d9 74 01 c3 c3", 8, 0),
+        ("d9 ee d9 e8 df e9 85 c0 74 01 c3 c3", 8, 6),
+        ("d9 ee d9 e8 d8 d9 74 01 c3 c3", 6, None),
+    ):
+        entry = install(code)
+        branch = query(f"--branch={entry + at:x}")
+        expected = [entry + at] if writer is None else [entry + at, entry + writer]
+        assert [row["rva"] for row in branch["lines"]] == expected, branch
+        assert "taken on x87 compare outcome" not in str(branch), branch
+
+    # A reachable alternative CMP overrides the flags on its own path.
+    entry = install("85 ff 74 08 d9 ee d9 e8 df e9 eb 02 39 d0 76 01 c3 c3")
+    joined = query(f"--branch={entry + 14:x}")
+    assert [row["rva"] for row in joined["lines"]] == [entry + 14, entry + 12, entry + 8], joined
+    assert joined["lines"][2]["text"].endswith("conditional x87 flag writer"), joined
+    assert "taken on x87 compare outcome" not in str(joined), joined
+    assert joined["scope"] == (
+        "flag producer on a known predecessor path; additional flag sources unresolved"
+    ), joined
+    short = query(f"--branch={entry + 14:x}", "--native-limit=2")
+    assert short["lines"] == joined["lines"][:2] and short["scope"] == joined["scope"], short
+
+
 def check(exe, root):
     path = root / "views.exe"
     env = dict(os.environ, DFA_CACHE=str(root / "cache"))
@@ -2224,6 +2283,7 @@ def check(exe, root):
             assert ("/* bytes" in text)==preview and ('return image+0x2000' in text)==(ret==b"\xc3")
 
     check_adjacent_jcc_source(path,query)
+    check_x87_branch_writers(path, query)
 
     data,addr=program([bytes.fromhex("0f b6 01 01 d0 89 c0 48 c1 e0 11 c3"),
                        bytes.fromhex("b8 0a 00 00 00 48 89 ca c3"),

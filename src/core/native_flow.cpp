@@ -1021,12 +1021,15 @@ void comparison_sources(const Image &image,std::span<const Op> block,NativeLine 
 // Follow only flags still needed at the branch. At a join the same block
 // can be reached with different live flags, or through a loop on a later lap.
 NativeAnswer branch_writers(const Graph &g,const Image &image,unsigned block,unsigned use,
-                            std::uint32_t entry,unsigned limit) {
+                            std::uint32_t entry,unsigned limit,bool explicit_branch=false) {
     const auto ip=g.code.ops[use].ip;
     auto out=local_query(image,NativeMode::Branch,ip,ip,{},limit);
     ZydisDecodedInstruction ins;
     if (!out.error.empty() || !intel_decoder().read(image.at(ip,true),ins,nullptr)) return out;
     BranchFlags flags(ins);
+    flags.explicit_x87=explicit_branch && g.code.partial.empty() && !g.code.overlapping && !g.code.resume &&
+                       !g.local_call_entry_possible && g.code.call_entries.empty() &&
+                       g.code.jumps.empty() && g.code.switches.empty();
     if (!flags.required) return out;
     struct Visit { unsigned block; ZyanU32 flags; };
     std::vector<Visit> work,seen;
@@ -1057,8 +1060,13 @@ NativeAnswer branch_writers(const Graph &g,const Image &image,unsigned block,uns
     walk(block,use,flags.required);
     for (std::size_t i=0;i<work.size();++i)
         walk(work[i].block,g.blocks[work[i].block].last+1,work[i].flags);
+    if (bounded) flags.explicit_x87=false;
     if (flags.writers.size()>1)
-        std::sort(flags.writers.begin(),flags.writers.end(),[](const auto &a,const auto &b){return a.line.rva<b.line.rva;});
+        std::sort(flags.writers.begin(),flags.writers.end(),[](const auto &a,const auto &b){
+            // An optional x87 witness must not hide a pre-existing
+            // concrete flag writer at a short output limit.
+            return a.conditional!=b.conditional ? !a.conditional : a.line.rva<b.line.rva;
+        });
     for (const auto &writer:flags.writers) {
         if (out.lines.size()==limit) { out.limited=true; break; }
         out.lines.push_back(flags.describe(image,writer));
@@ -1088,7 +1096,8 @@ NativeAnswer branch_writers(const Graph &g,const Image &image,unsigned block,uns
             }
         }
     }
-    out.scope=flags.writers.size()==1 ? "flag producer on a known predecessor path" : "flag sources on known predecessor paths";
+    out.scope=flags.writers.size()-flags.conditional_x87_writers==1 ?
+              "flag producer on a known predecessor path" : "flag sources on known predecessor paths";
     if (flags.unresolved || bounded) out.scope+=bounded ? "; partial: flag search budget" : "; additional flag sources unresolved";
     return out;
 }
@@ -2774,7 +2783,7 @@ NativeAnswer FlowSession::local(FlowRange range, std::uint32_t target, NativeMod
                 if (line.reader_entry==UINT32_MAX && reached(g.code,line.rva)) line.reader_entry=range.start;
     };
     if (mode==NativeMode::Branch) {
-        auto result=branch_writers(g,state->image,block,pos,range.start,limit);
+        auto result=branch_writers(g,state->image,block,pos,range.start,limit,true);
         annotate(result);
         return result;
     }

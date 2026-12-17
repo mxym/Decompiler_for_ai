@@ -9,11 +9,13 @@ namespace dfa::native {
 // Each writer records only the flags it established for the queried branch.
 // Distinct incoming paths can supply different writers for the same flag.
 struct BranchFlags {
-    struct Writer { NativeLine line; ZyanU32 mask; ZydisMnemonic mnemonic; };
+    struct Writer { NativeLine line; ZyanU32 mask; ZydisMnemonic mnemonic; bool conditional=false; };
     ZydisMnemonic consumer;
     ZyanU32 required;
     std::vector<Writer> writers;
     bool unresolved=false;
+    bool explicit_x87=false; // only the user's explicit Branch view
+    unsigned conditional_x87_writers=0;
     explicit BranchFlags(const ZydisDecodedInstruction &ins)
         : consumer(ins.mnemonic),required(ins.cpu_flags ? ins.cpu_flags->tested : 0) {}
     struct ZeroResult {
