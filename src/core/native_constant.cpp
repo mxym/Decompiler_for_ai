@@ -111,22 +111,39 @@ struct Constants {
     const Image &image;
     Iter begin;
     bool straight_line,direct_call;
+    bool allow_direct_sign=false,sign_demand=false,sign_tail_checked=false;
     unsigned remaining=16,probes=32;
     Constants(const Image &img,Iter start,bool local=false,bool call=false)
         : image(img),begin(start),straight_line(local),direct_call(call) {}
     ZydisDecodedOperand scratch[ZYDIS_MAX_OPERAND_COUNT];
 
+    static bool same_register_test(const FunctionOp &op) {
+        return op.ins.mnemonic==ZYDIS_MNEMONIC_TEST && op.ins.operand_count_visible==2 &&
+               op.ops[0].type==ZYDIS_OPERAND_TYPE_REGISTER &&
+               op.ops[1].type==ZYDIS_OPERAND_TYPE_REGISTER &&
+               op.ops[0].reg.value==op.ops[1].reg.value;
+    }
+    static bool ordinary_jcc(const Ins &ins) {
+        return ins.encoding==ZYDIS_INSTRUCTION_ENCODING_LEGACY &&
+               ins.meta.category==ZYDIS_CATEGORY_COND_BR &&
+               ((ins.opcode_map==ZYDIS_OPCODE_MAP_DEFAULT && (ins.opcode&0xf0)==0x70) ||
+                (ins.opcode_map==ZYDIS_OPCODE_MAP_0F && (ins.opcode&0xf0)==0x80));
+    }
+
     // Only cross straight-line flag-preserving instructions. A second
     // entry between CMP and Jcc may bring entirely different flags.
-    Iter comparison(Iter stop,Reg r) {
+    Iter comparison(Iter stop,Reg r,unsigned *cached=nullptr) {
         auto it=stop;
-        for (unsigned n=0;n<5 && it!=begin && probes;++n) {
+        for (unsigned n=0;n<5 && it!=begin && probes && (!cached || *cached);++n) {
             const auto &[next,use]=*it;
             if (use.incoming || use.non_branch_entry || use.remote_label) break;
             --probes;
+            if (cached) --*cached;
             const auto &[pc,op]=*--it;
             const auto &ins=op.ins;
-            if (pc+ins.length!=next || ins.encoding!=ZYDIS_INSTRUCTION_ENCODING_LEGACY ||
+            if ((cached && (!visible_data(ins) || (ins.attributes&ZYDIS_ATTRIB_HAS_SEGMENT))) ||
+                pc+ins.length!=next ||
+                ins.encoding!=ZYDIS_INSTRUCTION_ENCODING_LEGACY ||
                 (ins.attributes&ZYDIS_ATTRIB_HAS_LOCK)) break;
             if (ins.mnemonic==ZYDIS_MNEMONIC_NOP) continue;
             if (ins.operand_count_visible!=2) break;
@@ -148,15 +165,16 @@ struct Constants {
         if (ins.mnemonic==ZYDIS_MNEMONIC_JMP && taken && ins.meta.branch_type!=ZYDIS_BRANCH_TYPE_FAR)
             return before(it,r,pending);
         // Only ordinary Jcc. LOOP also modifies the count register.
-        if (ins.meta.category!=ZYDIS_CATEGORY_COND_BR ||
-            !((ins.opcode_map==ZYDIS_OPCODE_MAP_DEFAULT && (ins.opcode&0xf0)==0x70) ||
-              (ins.opcode_map==ZYDIS_OPCODE_MAP_0F && (ins.opcode&0xf0)==0x80))) return {};
+        if (!ordinary_jcc(ins)) return {};
         unsigned cc=(ins.opcode&15)^!taken;
         if (cc<2 || cc==10 || cc==11) return before(it,r,pending);
         const auto at=comparison(it,r);
         if (at==it) return before(it,r,pending);
         const auto &cmp=at->second;
-        const bool bit_test=cmp.ins.mnemonic==ZYDIS_MNEMONIC_TEST;
+        // TEST r,r and CMP r,0 agree on SF, ZF and OF. A mask TEST
+        // does not establish the same signed range of the register.
+        const bool signed_self=sign_demand && cc>=12 && same_register_test(cmp);
+        const bool bit_test=!signed_self && cmp.ins.mnemonic==ZYDIS_MNEMONIC_TEST;
         if (bit_test ? (cc!=4 && cc!=5 && cc!=8 && cc!=9) : (cc==8 || cc==9)) return before(it,r,pending);
         const auto matches=[&](const auto &arg) {
             return arg.type==ZYDIS_OPERAND_TYPE_REGISTER && gpr_number(arg.reg.value)==gpr_number(r);
@@ -171,8 +189,8 @@ struct Constants {
         if (other.type==ZYDIS_OPERAND_TYPE_IMMEDIATE) rhs=other.imm.value.u&mask;
         else if (other.type==ZYDIS_OPERAND_TYPE_REGISTER) {
             if (other.reg.value==arg.reg.value) {
-                if (!bit_test) return before(it,r,pending);
-                rhs=mask;
+                if (!bit_test && !signed_self) return before(it,r,pending);
+                rhs=signed_self ? 0 : mask;
             } else {
                 // Find our definition first. Tracing an unrelated register
                 // can exhaust the budget before a nearby literal is seen.
@@ -235,6 +253,48 @@ struct Constants {
         return need || !common ? Value{} : *common;
     }
 
+    // Continue only after the original definition budget actually ran
+    // out, and only on the same sign-demanded lane. Spend leftover probe
+    // fuel on already cached operations; introduce no spare decode or
+    // edge traversal and do not draw from successful legacy proofs.
+    Value late_sign(Iter it,Reg reg) {
+        sign_tail_checked=true;
+        const auto boundary=it->first;
+        const auto id=gpr_number(reg);
+        for (unsigned cached=12; cached && probes && it!=begin;) {
+            --cached;
+            --probes;
+            const auto &[next,use]=*it;
+            if (use.incoming || use.non_branch_entry || use.remote_label) break;
+            const auto &[pc,op]=*--it;
+            const auto &ins=op.ins;
+            if (pc+ins.length!=next || !visible_data(ins) ||
+                ins.encoding!=ZYDIS_INSTRUCTION_ENCODING_LEGACY ||
+                (ins.attributes&(ZYDIS_ATTRIB_HAS_LOCK|ZYDIS_ATTRIB_HAS_SEGMENT))) break;
+            if (ordinary_jcc(ins)) {
+                // A separate entry would have stopped the walk above.
+                // For the proof use this physical fallthrough only.
+                if (!op.direct || !op.destination || *op.direct<=boundary) break;
+                const auto cc=(ins.opcode&15)^1u;
+                if (cc==12 || cc==13 || cc==15) {
+                    const auto at=comparison(it,reg,&cached);
+                    if (at==it || !same_register_test(at->second)) continue;
+                    const auto &arg=at->second.ops[0];
+                    if (gpr_number(arg.reg.value)!=id) continue;
+                    return Bound(cc,arg.size,byte_shift(arg.reg.value),0,nullptr).apply(Value{});
+                }
+                continue;
+            }
+            if (literal_barrier(ins,image.pe.subsystem)) break;
+            const auto ops=std::span(op.ops,ins.operand_count_visible);
+            if (std::ranges::any_of(ops,[&](const auto &v) {
+                return v.type==ZYDIS_OPERAND_TYPE_REGISTER &&
+                       (v.actions&ZYDIS_OPERAND_ACTION_MASK_WRITE) && gpr_number(v.reg.value)==id;
+            })) break;
+        }
+        return {};
+    }
+
     Value before(Iter it,Reg r,const Bound *pending=nullptr,bool fallthrough=false) {
         const auto id=gpr_number(r);
         if (id<0 || id==gpr_number(ZYDIS_REGISTER_RSP)) return {};
@@ -293,6 +353,8 @@ struct Constants {
                 return definition(it);
             }
         }
+        if (!remaining && sign_demand && !sign_tail_checked && !pending && !fallthrough && probes)
+            return late_sign(it,r);
         return {};
     }
 
@@ -370,7 +432,13 @@ struct Constants {
         const auto &x=v[count-2],&y=v[count-1];
         if (x.type!=ZYDIS_OPERAND_TYPE_REGISTER ||
             (y.type!=ZYDIS_OPERAND_TYPE_IMMEDIATE && y.type!=ZYDIS_OPERAND_TYPE_REGISTER)) return {};
+        const auto previous_demand=sign_demand;
+        if (allow_direct_sign && m==ZYDIS_MNEMONIC_SAR &&
+            y.type==ZYDIS_OPERAND_TYPE_IMMEDIATE &&
+            (y.imm.value.u&(width==64 ? 63 : 31))==width-1)
+            sign_demand=true;
         const auto l=before(it,x.reg.value);
+        sign_demand=previous_demand;
         const auto right=y.type==ZYDIS_OPERAND_TYPE_IMMEDIATE ? Value::exact(y.imm.value.u) :
                          y.reg.value==x.reg.value ? l : before(it,y.reg.value);
         return Value::arithmetic(m,width,l,right);
@@ -386,6 +454,8 @@ std::optional<std::uint64_t> register_literal(const Image &image,const FunctionC
     if (it==code.ops.end()) return {};
     Constants constants{image,code.ops.begin(),straight_line,
                         direct_call && image.sysv_abi() && !image.project && !code.automatic_types};
+    constants.allow_direct_sign=constants.direct_call && !straight_line && image.is_elf() &&
+        code.bound && !code.inferred && code.partial.empty() && code.jumps.empty() && code.switches.empty();
     const auto value=constants.before(it,src.reg.value).slice(src.size,byte_shift(src.reg.value));
     if (value.full()) return value.value;
     return {};
