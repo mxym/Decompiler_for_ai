@@ -40,7 +40,7 @@ struct ExceptionRootScan {
 private:
     Language identify(const Image::RuntimePiece &piece);
     const Image &image;
-    std::array<std::pair<std::uint32_t,Personality>,8> handlers{};
+    std::array<std::pair<std::uint32_t,Personality>,8> handlers;
     std::size_t next=0;
 };
 struct ExceptionCache {
