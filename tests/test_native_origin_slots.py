@@ -906,9 +906,70 @@ def check_rsp_copy_coordinates(exe, path):
                 assert all("entry rsp" not in line["text"] for line in cold["lines"]), (name, cold)
 
 
+def check_pextrw_load_witness(exe, path):
+    from test_native_large_fields import elf
+
+    qword = "f3 0f 7e 4f 50"
+    dword = "66 0f 6e 4f 58"
+    full = "f3 0f 6f 4f 60"
+    # (prefix, selected word, queried register, read sites, reaching read)
+    cases = (
+        (qword, 0, "dx", ((0, "movq", 64),), 0),
+        (qword+" 90", 3, "dx", ((0, "movq", 64),), 0),
+        (dword, 1, "dx", ((0, "movd", 32),), 0),
+        (qword+" f3 0f 7e 4f 58", 2, "dx", ((0, "movq", 64), (5, "movq", 64)), 1),
+        # A real 128-bit transfer supplies all eight words. The optional
+        # witness currently accepts only m32/m64 moves, not this transfer.
+        (full, 0, "dx", ((0, "movdqu", 128),), None),
+        (full, 7, "dx", ((0, "movdqu", 128),), None),
+        # A narrower overwrite clears the upper words, which are not
+        # supplied by either the m32 read or the old overwritten m64.
+        (qword+" "+dword, 3, "dx", ((0, "movq", 64), (5, "movd", 32)), None),
+        (qword+" 66 0f c4 c8 02", 2, "dx", ((0, "movq", 64),), None),
+        (qword+" c5 fc 77", 2, "dx", ((0, "movq", 64),), None),
+        ("85 f6 74 05 "+qword, 2, "dx", ((4, "movq", 64),), None),
+        (qword, 2, "edx", ((0, "movq", 64),), None),
+    )
+    for prefix, word, reg, loads, witness in cases:
+        body = bytes.fromhex(prefix)
+        extract = 0x3000+len(body)
+        use = extract+5
+        path.write_bytes(elf(body+bytes.fromhex(f"66 0f c5 d1 {word:02x} 66 39 d1 c3")))
+        origin = f"origin {use:x},{reg}"
+        for compact in (False, True):
+            cold, raw, ordinary, vector, warm = session(
+                exe, path, origin, "function-asm 3000 32", "explain 3000",
+                f"origin {extract:x},xmm1.u128", origin, compact=compact)
+            assert cold["lines"] == warm["lines"] and not cold["limited"], (cold, warm)
+            decoded = {line["rva"]:line["text"] for line in raw["lines"]}
+            assert not raw["limited"] and decoded[extract].startswith("pextrw edx, xmm1,"), raw
+            assert [(r["rva"], r["text"].split()[0]) for r in raw["lines"]
+                    if r["text"].startswith(("movq xmm1,","movd xmm1,","movdqu xmm1,"))] == [
+                        (0x3000+offset,mnemonic) for offset,mnemonic,_ in loads], raw
+            assert sum("pextrw" in row for row in text(ordinary)) == 1, ordinary
+            assert cold["lines"][0]["rva"] == extract and "pextrw" in text(cold)[0], cold
+            if witness is None:
+                assert len(cold["lines"]) == 1 and all("source xmm" not in row for row in text(cold)), cold
+                if loads[0][2] == 128:
+                    assert sum(r["rva"] == 0x3000 and "movdqu" in r["text"]
+                               for r in vector["lines"]) == 1, vector
+                continue
+            offset, _, bits = loads[witness]
+            load, bit = 0x3000+offset, word*16
+            assert len(cold["lines"]) == 2, cold
+            assert cold["lines"][1]["rva"] == load, (cold, raw)
+            assert text(cold)[1] == f"source xmm1[{bit}..{bit+15}] from m{bits}: "+decoded[load], (cold, raw)
+            assert sum(r["rva"] == load and r["text"].startswith(decoded[load])
+                       for r in vector["lines"]) == 1, vector
+            first, tail = session(exe, path, origin+" 1", "next", compact=compact)
+            assert first["limited"] and first["next_skip"] == 1 and not tail["limited"], (first, tail)
+            assert first["lines"]+tail["lines"] == cold["lines"], (first, tail, cold)
+
+
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as tmp:
         exe = Path(sys.argv[1]).resolve()
+        check_pextrw_load_witness(exe, Path(tmp)/"pextrw-load-witness.elf")
         check_rsp_copy_coordinates(exe, Path(tmp)/"rsp-copy-coordinates.elf")
         check_split_word_stack_value(exe, Path(tmp)/"split-word.elf")
         check_preserved_dword(exe, Path(tmp)/"preserved-dword.elf")

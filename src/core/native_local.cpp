@@ -3455,6 +3455,44 @@ static NativeAnswer local_query_body(const Image &image, NativeMode mode, std::u
         return std::none_of(op.op,op.op+op.ins.operand_count,
                            [&](const auto &operand) {return writes(operand,ZYDIS_REGISTER_RSP);});
     };
+    // Resolve a word already extracted by the GPR writer. This is a
+    // register slice of the original read, not a new 16-bit memory access.
+    auto word_source=[&](unsigned pos,int id,unsigned bit) -> std::optional<NativeLine> {
+        auto next=history[pos];
+        for (unsigned walked=0;pos && walked<8;++walked) {
+            const auto ip=history[--pos];
+            Instruction v;
+            if (!stable_step(ip,next,v)) return {};
+            next=ip;
+            const auto m=v.ins.mnemonic;
+            if (m==ZYDIS_MNEMONIC_VZEROALL ||
+                m==ZYDIS_MNEMONIC_XRSTOR || m==ZYDIS_MNEMONIC_XRSTOR64 ||
+                m==ZYDIS_MNEMONIC_XRSTORS || m==ZYDIS_MNEMONIC_XRSTORS64 ||
+                m==ZYDIS_MNEMONIC_FXRSTOR || m==ZYDIS_MNEMONIC_FXRSTOR64) return {};
+            for (unsigned i=0;i<v.ins.operand_count;++i) {
+                const auto &dst=v.op[i];
+                if (dst.type!=ZYDIS_OPERAND_TYPE_REGISTER || xmm_id(dst.reg.value)!=id ||
+                    !(dst.actions&ZYDIS_OPERAND_ACTION_MASK_WRITE)) continue;
+                const auto bytes=m==ZYDIS_MNEMONIC_MOVQ ? 8u : m==ZYDIS_MNEMONIC_MOVD ? 4u : 0u;
+                const auto &src=v.op[1];
+                if (i || !bytes || bit+16>8*bytes ||
+                    v.ins.encoding!=ZYDIS_INSTRUCTION_ENCODING_LEGACY || v.ins.operand_count_visible!=2 ||
+                    v.ins.address_width!=64 || dst.reg.value!=ZYDIS_REGISTER_XMM0+id ||
+                    dst.actions!=ZYDIS_OPERAND_ACTION_WRITE || src.type!=ZYDIS_OPERAND_TYPE_MEMORY ||
+                    src.mem.type!=ZYDIS_MEMOP_TYPE_MEM || src.actions!=ZYDIS_OPERAND_ACTION_READ ||
+                    (src.mem.segment!=ZYDIS_REGISTER_DS && src.mem.segment!=ZYDIS_REGISTER_SS) ||
+                    src.size!=8*bytes) return {};
+                const auto lane=1u<<(bit/32);
+                const auto transfer=xmm_write(v.ins,v.op,lane);
+                if (!transfer.known || transfer.masked || transfer.zero ||
+                    transfer.affected!=lane || transfer.inputs[1]!=lane) return {};
+                return NativeLine{ip,"source xmm"+std::to_string(id)+"["+std::to_string(bit)+".."+
+                    std::to_string(bit+15)+"] from m"+std::to_string(8*bytes)+": "+
+                    decoder.format(v,image.pe.image_base+ip)};
+            }
+        }
+        return {};
+    };
     auto local_frame_store=[&](unsigned pos,const ZydisDecodedOperand &src,Instruction &store)
                            -> std::optional<unsigned> {
         auto next=history[pos];
@@ -4083,6 +4121,22 @@ static NativeAnswer local_query_body(const Image &image, NativeMode mode, std::u
                 text += " (partial register write)";
             const bool supplies_base=next_is_base;
             evidence(previous,std::move(text));
+            if (m==ZYDIS_MNEMONIC_PEXTRW && origin && origin->allow_unambiguous_local_sources &&
+                !origin->callee_entry && !origin->first_write_only && !origin->operand_inputs &&
+                !origin->stack_operands && !supplies_base && !n && out.lines.size()==1 &&
+                out.lines.size()<limit && width==16 && op.size==32 &&
+                wanted==register_part(op.reg.value,16) && root!=ZYDIS_REGISTER_RSP &&
+                item.ins.encoding==ZYDIS_INSTRUCTION_ENCODING_LEGACY && item.ins.operand_count_visible==3 &&
+                op.actions==ZYDIS_OPERAND_ACTION_WRITE) {
+                const auto &vec=item.op[1], &index=item.op[2];
+                if (vec.type==ZYDIS_OPERAND_TYPE_REGISTER && vec.reg.value>=ZYDIS_REGISTER_XMM0 &&
+                    vec.reg.value<=ZYDIS_REGISTER_XMM15 && vec.size==128 &&
+                    vec.actions==ZYDIS_OPERAND_ACTION_READ && index.type==ZYDIS_OPERAND_TYPE_IMMEDIATE &&
+                    index.imm.value.u<8) {
+                    if (auto source=word_source(pos,xmm_id(vec.reg.value),16*unsigned(index.imm.value.u)))
+                        evidence(source->rva,std::move(source->text));
+                }
+            }
             const bool whole_vector_copy=wanted==op.reg.value && width==64;
             const bool low_dword_vector_copy=width==32 && parent(wanted)==op.reg.value;
             if (origin && origin->vector_copy && out.lines.size()==1 && reaches_entry && !supplies_base &&
