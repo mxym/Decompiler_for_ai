@@ -2697,7 +2697,7 @@ NativeAnswer FlowSession::local(FlowRange range, std::uint32_t target, NativeMod
     source.expand_returns=true;
     // The local history only extends through unique predecessors, but
     // a partial or overlapping graph cannot certify that uniqueness.
-    source.allow_stack_epilogue_relation=owned_stack_origin &&
+    source.allow_owned_stack_witness=owned_stack_origin &&
         g.code.partial.empty() && !g.code.overlapping && !g.code.resume &&
         g.code.call_entries.empty() && g.code.jumps.empty() && g.code.switches.empty();
     auto result=local_query(state->image,mode,range.start,target,reg,limit,

@@ -795,7 +795,7 @@ NativeAnswer query_image(const native::Image &image, const std::filesystem::path
         if (!from.empty() || root) {
             if (!flow) flow.emplace(image,gpu);
             const auto *saved=history && entry && verified ? history->decoded(range) : nullptr;
-            const bool owned_stack_origin=mode==NativeMode::Origin && reg=="rsp" &&
+            const bool owned_stack_origin=mode==NativeMode::Origin &&
                 from.empty() && entry && !handler && containing &&
                 containing->first==range.start && range.end==containing->second;
             auto result=flow->local(range,*rva,mode,reg,limit,entry,owned_stack_origin,saved);

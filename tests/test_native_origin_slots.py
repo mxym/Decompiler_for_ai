@@ -376,6 +376,47 @@ def check_leave_stack_edges(exe, path):
                 assert "partial:" in cold["scope"], cold
 
 
+def check_ymm_stack_witness(exe, path):
+    store = bytes.fromhex("c5 fd 7f 24 24")
+    load = bytes.fromhex("48 8b 54 24 08")
+    for name, prefix, between, expected in (
+        ("adjacent", "", "48 89 04 24", True),
+        ("changed_register", "", "c5 dd ef e4", True),
+        ("overlap", "", "88 44 24 0f", False),
+        ("unknown_alias", "", "88 07", False),
+        ("changed_rsp", "", "48 83 c4 08", False),
+        ("aligned_rsp", "", "48 83 e4 c0", False),
+        ("conditional", "85 ff 74 05", "", False),
+        ("unowned", "", "", False),
+        # This side exits into an invalid decode; V1 still had a local cover.
+        ("partial", "85 ff 74 0b", "", False),
+    ):
+        code = bytes.fromhex("48 83 ec 28 "+prefix) + store + bytes.fromhex(between) + load + b"\xc3"
+        use=0x1020+len(code)-1
+        if name == "partial":
+            code += b"\x66"*15
+        data = elf_image()
+        data[0x220:0x220+len(code)] = code
+        for table in (0x400,0x500):
+            size=0 if name=="unowned" else len(code)
+            struct.pack_into("<Q", data, table+2*24+16, size)
+        for slot in (3,5):
+            struct.pack_into("<H", data, 0x400+slot*24+6, 0)
+        path.write_bytes(data)
+        reply, = session(exe,path,f"origin {use:x},rdx")
+        assert reply["lines"][0]["rva"]==use-len(load), (name,reply)
+        if name=="partial":
+            assert "partial:" in reply["scope"], reply
+        if name=="unowned":
+            assert "symbol entry" in reply["scope"], reply
+        witnesses=[row for row in reply["lines"] if "ymm4[" in row["text"]]
+        if expected:
+            assert len(witnesses)==1 and witnesses[0]["rva"]==0x1024, (name,reply)
+            assert "value: ymm4[64..127]" in witnesses[0]["text"], (name,reply)
+        else:
+            assert not witnesses, (name,reply)
+
+
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as tmp:
         exe = Path(sys.argv[1]).resolve()
@@ -387,4 +428,5 @@ if __name__ == "__main__":
         check_local_rbp(exe, Path(tmp)/"local-rbp.bin")
         check_leave_stack_source(exe, Path(tmp)/"leave-stack.elf")
         check_leave_stack_edges(exe, Path(tmp)/"leave-edges.elf")
+        check_ymm_stack_witness(exe, Path(tmp)/"ymm-stack.elf")
     print("[PASS] cross-block stack origins, loop stores and helper frame effects")

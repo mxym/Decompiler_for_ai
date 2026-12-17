@@ -613,6 +613,7 @@ struct StackHistory {
         std::int64_t argument=0;
         bool reached_start=false;
         LiteralWrite literal{};
+        int untyped_cover=-1;
     };
     // Win64 home space has an address but no implicit argument value. A
     // callee can pass the coordinate outwards to look for an actual store.
@@ -633,12 +634,13 @@ struct StackHistory {
         return text;
     }
     Definition find(unsigned pos,std::int64_t start,unsigned bits,bool reaches_entry,
-                    bool literal_calls=false) const {
+                    bool literal_calls=false,bool untyped_cover=false) const {
         const auto end=start+bits/8;
-        const auto sp=literal_calls ? before[pos].sp : Frame::unknown;
+        const auto sp=(literal_calls || untyped_cover) ? before[pos].sp : Frame::unknown;
         while (pos) {
             const auto &w=writes[--pos];
             if (literal_calls) literal_calls=before[pos].sp==sp && before[pos].entry_coordinates;
+            if (untyped_cover) untyped_cover=before[pos].sp==sp;
             if (w.bytes<0) {
                 // Retain the unknown-write barrier for every other byte.
                 if (literal_calls && literals) for (unsigned i=0;i<literal_count;++i) {
@@ -649,7 +651,12 @@ struct StackHistory {
                 return {};
             }
             if (!w.overlaps(start,end)) continue;
-            if (w.source>=0 && start>=w.address && end<=w.address+w.bytes) return {static_cast<int>(pos),0};
+            if (start>=w.address && end<=w.address+w.bytes) {
+                if (w.source>=0) return {static_cast<int>(pos),0};
+                // Do not look behind a partial, unbounded, or overlapping store.
+                if (untyped_cover && w.bytes==32 && !w.stride_shift && before[pos].memory==w.address)
+                    return {-1,0,false,{},static_cast<int>(pos)};
+            }
             return {};
         }
         if (reaches_entry) return {-1,argument_slot(start,bits),true};
@@ -2587,7 +2594,7 @@ static NativeAnswer local_query_body(const Image &image, NativeMode mode, std::u
         // On a normal near return immediately after LEAVE, the old RBP
         // supplies RSP. The memory value popped into RBP is not its source.
         if (!nback && wanted==ZYDIS_REGISTER_RSP && !next_is_base && origin &&
-            origin->allow_stack_epilogue_relation && !origin->first_write_only && !origin->callee_entry &&
+            origin->allow_owned_stack_witness && !origin->first_write_only && !origin->callee_entry &&
             image.sysv_abi() && !image.go_code(begin) &&
             current.ins.mnemonic==ZYDIS_MNEMONIC_RET && current.ins.meta.branch_type==ZYDIS_BRANCH_TYPE_NEAR &&
             !current.ins.operand_count_visible && item.ins.mnemonic==ZYDIS_MNEMONIC_LEAVE &&
@@ -3220,8 +3227,37 @@ static NativeAnswer local_query_body(const Image &image, NativeMode mode, std::u
                     }
                     const auto start=slot+byte;
                     const bool literal_calls=literal_origin && !product && !next_is_base && !byte && bits==src.size;
+                    const bool ymm_cover=origin && origin->allow_owned_stack_witness && !origin->callee_entry &&
+                        !origin->first_write_only && !origin->operand_inputs && !origin->stack_operands &&
+                        !product && !next_is_base && !byte && image.sysv_abi() &&
+                        m==ZYDIS_MNEMONIC_MOV && bits==64 && width==64 && src.size==64 &&
+                        src.mem.base==ZYDIS_REGISTER_RSP && src.mem.index==ZYDIS_REGISTER_NONE &&
+                        src.mem.segment==ZYDIS_REGISTER_SS && stack->before[pos].sp!=Frame::unknown;
                     const auto def=stack->find(pos,start,bits,reaches_entry && stack->before[pos].entry_coordinates,
-                                               literal_calls);
+                                               literal_calls,ymm_cover);
+                    if (def.untyped_cover>=0) {
+                        const auto index=static_cast<unsigned>(def.untyped_cover);
+                        const auto ip=history[index];
+                        Instruction store;
+                        if (decoder.read(image,ip,store) && store.ins.mnemonic==ZYDIS_MNEMONIC_VMOVDQA &&
+                            store.ins.encoding==ZYDIS_INSTRUCTION_ENCODING_VEX && store.ins.address_width==64 &&
+                            store.ins.operand_count==2 && store.ins.operand_count_visible==2) {
+                            const auto &dst=store.op[0], &value=store.op[1];
+                            const auto lane=start-stack->writes[index].address;
+                            if (dst.type==ZYDIS_OPERAND_TYPE_MEMORY && dst.size==256 &&
+                                dst.actions==ZYDIS_OPERAND_ACTION_WRITE && dst.mem.type==ZYDIS_MEMOP_TYPE_MEM &&
+                                dst.mem.base==ZYDIS_REGISTER_RSP && dst.mem.index==ZYDIS_REGISTER_NONE &&
+                                dst.mem.segment==ZYDIS_REGISTER_SS && value.type==ZYDIS_OPERAND_TYPE_REGISTER &&
+                                value.reg.value>=ZYDIS_REGISTER_YMM0 && value.reg.value<=ZYDIS_REGISTER_YMM15 &&
+                                value.actions==ZYDIS_OPERAND_ACTION_READ && value.size==256 && lane>=0 && lane<=24 && lane%8==0) {
+                                if (out.lines.size()==limit) {out.limited=true; return out;}
+                                const auto low=std::to_string(lane*8), high=std::to_string(lane*8+63);
+                                evidence(ip,"stack store: "+decoder.format(store,image.pe.image_base+ip)+
+                                    " ; value: "+ZydisRegisterGetString(value.reg.value)+"["+low+".."+high+"]");
+                                return out;
+                            }
+                        }
+                    }
                     if (def.literal.bytes) {
                         out.lines.back().text+=" ; loaded value=0x"+hex_rva(def.literal.value)+
                             " from callee store +0x"+hex_rva(def.literal.writer);
