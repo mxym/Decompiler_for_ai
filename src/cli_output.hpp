@@ -262,7 +262,13 @@ inline std::string parse_session_row(std::string_view row, dfa::NativeRequest &r
         if (fields[0] == "search-in") return "expected search-in REGION TEXT";
         if (fields[0] == "wait" || fields[0] == "next" || fields[0] == "search-next")
             return std::string(fields[0]) + " takes no arguments";
-        return "unknown session command: " + std::string(fields[0].substr(0, 48));
+        const auto verb=fields[0];
+        auto preview=std::min<std::size_t>(verb.size(),48);
+        // A byte cap must not split a UTF-8 code point in the JSON reply.
+        if (preview<verb.size())
+            while (preview && (static_cast<unsigned char>(verb[preview])&0xc0u)==0x80u)
+                --preview;
+        return "unknown session command: " + std::string(verb.substr(0,preview));
     }
     if (n < 2) return "expected an address after " + std::string(fields[0]);
     request.mode = it->second;
