@@ -481,6 +481,37 @@ def check_linear_eax_return(exe, path):
     assert session(exe, path, *reversed(commands))[::-1] == original
 
 
+def check_partial_rotate_source(exe, path):
+    for pre, rotate, expect in (
+        ("0f b7 07", "66 c1 c0 08", "movzx eax, word ptr [rdi]"),
+        ("48 b8 34 12 00 00 00 00 34 12", "66 c1 c8 04", "mov rax, 0x1234000000001234"),
+        ("0f b7 07", "66 d3 c0", None),                   # CL is not the fixed count
+        ("0f b7 07 b4 03", "66 c1 c0 08", None),          # intervening high byte
+        ("0f b7 07", "66 c1 d0 01", None),                # RCL also reads CF
+        ("", "66 c1 c0 08", None),                        # no old full definition
+    ):
+        prefix=bytes.fromhex(pre)
+        body=prefix+bytes.fromhex(rotate+" c3")
+        data=elf_image()
+        data[0x220:0x220+len(body)]=body
+        for table in (0x400,0x500):
+            struct.pack_into("<Q",data,table+2*24+16,len(body))
+        for slot in (3,5):
+            struct.pack_into("<H",data,0x400+slot*24+6,0)
+        path.write_bytes(data)
+        use=0x1020+len(body)-1
+        full,narrow=session(exe,path,f"origin {use:x},rax",f"origin {use:x},ax")
+        assert full["lines"][0]["rva"]==0x1020+len(prefix), full
+        assert "partial register write" in full["lines"][0]["text"], full
+        if expect:
+            assert len(full["lines"])==2 and full["lines"][1]["rva"]==0x1020, full
+            assert full["lines"][1]["text"].startswith(expect), full
+            assert "unresolved" not in full["scope"], full
+            assert narrow["lines"][1]["text"].startswith(expect), narrow
+        else:
+            assert len(full["lines"])==1 and "unresolved" in full["scope"], full
+
+
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as tmp:
         exe = Path(sys.argv[1]).resolve()
@@ -495,4 +526,5 @@ if __name__ == "__main__":
         check_ymm_stack_witness(exe, Path(tmp)/"ymm-stack.elf")
         check_eax_return_paths(exe, Path(tmp)/"eax-return.dll")
         check_linear_eax_return(exe, Path(tmp)/"linear-eax-return.dll")
+        check_partial_rotate_source(exe, Path(tmp)/"partial-rotate.elf")
     print("[PASS] cross-block stack origins, loop stores and helper frame effects")

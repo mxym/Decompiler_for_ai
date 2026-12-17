@@ -47,7 +47,7 @@ After a CPU-only build (including the registered unit-test targets),
 reproduce the focused and broader Linux runs with:
 
 ```sh
-ctest --test-dir build -R '^native_(origin_joins|evidence_views|origin_slots)$' --output-on-failure
+ctest --test-dir build -R '^(native_origin_(joins|slots)|evidence_views)$' --output-on-failure
 ctest --test-dir build -E 'standalone|gpu_decode_unit|analysis_gpu_on' --output-on-failure
 ```
 

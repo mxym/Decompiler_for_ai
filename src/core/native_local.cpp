@@ -2796,6 +2796,12 @@ static NativeAnswer local_query_body(const Image &image, NativeMode mode, std::u
         out.scope+="; additional sources unresolved";
     };
     bool need_dword_definition=false;
+    std::optional<std::uint32_t> rotate_next;
+    unsigned rotate_left=8;
+    auto unresolved_rotate=[&] {
+        if (origin) origin->uncertain=true;
+        out.scope+="; additional sources unresolved";
+    };
     for (unsigned nback = 0; nback < seen; ++nback) {
         const auto pos=seen-1-nback;
         const auto previous = history[pos];
@@ -2806,6 +2812,30 @@ static NativeAnswer local_query_body(const Image &image, NativeMode mode, std::u
             return out;
         }
         const auto root=parent(wanted);
+        if (rotate_next) {
+            if (!rotate_left || std::uint64_t(previous)+item.ins.length!=*rotate_next ||
+                item.ins.meta.branch_type!=ZYDIS_BRANCH_TYPE_NONE || opaque(item.ins)) {
+                unresolved_rotate();
+                return out;
+            }
+            --rotate_left;
+            *rotate_next=previous;
+            const auto &dst=item.op[0];
+            const auto m=item.ins.mnemonic;
+            for (unsigned i=0;i<item.ins.operand_count;++i) {
+                if (!writes(item.op[i],root)) continue;
+                // Keep the original whole-register value, or the original
+                // value supplied by a known zero-extending dword write.
+                if (i || dst.actions!=ZYDIS_OPERAND_ACTION_WRITE ||
+                    (dst.size!=32 && dst.size!=64) ||
+                    (m!=ZYDIS_MNEMONIC_MOV && m!=ZYDIS_MNEMONIC_MOVZX &&
+                     m!=ZYDIS_MNEMONIC_MOVSX && m!=ZYDIS_MNEMONIC_MOVSXD)) {
+                    unresolved_rotate();
+                    return out;
+                }
+                rotate_next.reset();
+            }
+        }
         // On a normal near return immediately after LEAVE, the old RBP
         // supplies RSP. The memory value popped into RBP is not its source.
         if (!nback && wanted==ZYDIS_REGISTER_RSP && !next_is_base && origin &&
@@ -3194,6 +3224,20 @@ static NativeAnswer local_query_body(const Image &image, NativeMode mode, std::u
                         condition ? std::optional{item.ins} : std::nullopt,pos});
                     break;
                 }
+            }
+            if (origin && origin->allow_owned_stack_witness && !origin->callee_entry &&
+                !origin->first_write_only && !origin->operand_inputs && !supplies_base &&
+                out.lines.size()==1 && !n && width==64 && wanted==root &&
+                wanted!=ZYDIS_REGISTER_RSP && wanted!=ZYDIS_REGISTER_RBP &&
+                (op.size==8 || op.size==16) && register_part(root,op.size)==op.reg.value &&
+                op.actions==ZYDIS_OPERAND_ACTION_READWRITE &&
+                item.ins.encoding==ZYDIS_INSTRUCTION_ENCODING_LEGACY &&
+                item.ins.operand_count_visible==2 && item.op[1].type==ZYDIS_OPERAND_TYPE_IMMEDIATE &&
+                (m==ZYDIS_MNEMONIC_ROL || m==ZYDIS_MNEMONIC_ROR) && effect==ShiftWrite::Written) {
+                // The rotate permutes the old low bits, leaving the rest
+                // untouched. Both parts depend on the same old register.
+                rotate_next=previous;
+                break;
             }
             if (op.actions & ZYDIS_OPERAND_ACTION_CONDWRITE || (op.size<width && op.size!=32)) {
                 if ((!origin || (!origin->first_write_only && origin->expand_select)) && n==0 &&
@@ -3585,6 +3629,10 @@ static NativeAnswer local_query_body(const Image &image, NativeMode mode, std::u
     }
     if (partial) {
         unresolved_complement();
+        return out;
+    }
+    if (rotate_next) {
+        unresolved_rotate();
         return out;
     }
     if (need_dword_definition) return out;
