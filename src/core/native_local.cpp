@@ -2857,8 +2857,16 @@ class XmmTrace {
             write.affected=wanted;
             write.inputs[0]=write.inputs[1]=wanted;
         }
-        if (!write.known && operand==0 && scan.expand_returns)
-            write=xmm_origin_interleave(op.ins,op.op,wanted);
+        if (!write.known && operand==0) {
+            if (op.ins.mnemonic==ZYDIS_MNEMONIC_SHUFPS) {
+                if (scan.allow_shuffle_sources) {
+                    write=xmm_origin_lane_select(op.ins,op.op,wanted);
+                    scan.used_shuffle_sources|=write.known;
+                }
+            } else if (scan.expand_returns) {
+                write=xmm_origin_lane_select(op.ins,op.op,wanted);
+            }
+        }
         if (!write.known) write.affected=wanted;
         if (!write.affected) return;
         consume(id,write.affected);

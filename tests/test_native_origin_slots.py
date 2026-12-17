@@ -992,11 +992,84 @@ def check_interleaved_scalar_reads(exe, path):
         assert high["lines"][0]["rva"]==0x1038 and low["lines"][0]["rva"]==0x1030, (low,high)
 
 
+def check_legacy_shuffle_sources(exe, path):
+    base = 0x1020
+    setup = "66 0f 12 07 66 0f 16 06 66 0f 12 0a 66 0f 16 09 "
+
+    def install(asm):
+        body = bytes.fromhex(asm+" c3")
+        path.write_bytes(framed([(0x1000,b"\xc3",""), (base,body,"")]))
+        return base+len(body)-1
+
+    def loads(result):
+        return sorted(r["rva"] for r in result["lines"]
+                      if r["text"].startswith(("movlpd ", "movhpd ")))
+
+    for compact in (False, True):
+        end = install("0f c6 c0 55")
+        for size in ("f32", "f64", "u128"):
+            q = f"origin {end:x},xmm0.{size}"
+            cold, raw, warm = session(exe, path, q, "function-asm 1020 8", q, compact=compact)
+            assert cold["lines"] == warm["lines"] and len(cold["lines"]) == 2, (cold,warm)
+            assert cold["lines"][0]["rva"] == base and cold["lines"][1]["rva"] == base, cold
+            assert "entry xmm0[32..63]" in text(cold)[1], cold
+            assert raw["lines"][0]["text"].startswith("shufps xmm0, xmm0, 0x55"), raw
+
+        # x := old destination.y, y := old destination.z,
+        # z := old source.x, w := old source.w.
+        end = install(setup+"0f c6 c1 c9")
+        qs = tuple(f"origin {end:x},xmm0.{s}" for s in ("f32","f64","u128"))
+        low, half, full = session(exe, path, *qs, compact=compact)
+        for result, want in ((low,[0x1020]), (half,[0x1020,0x1024]), (full,[0x1020,0x1024,0x1028,0x102c])):
+            assert result["lines"][0]["rva"] == 0x1030 and loads(result) == want, result
+            assert not result["limited"], result
+
+        # A later legacy scalar replacement kills exactly the result's
+        # low lane. The other old destination lane and both source lanes
+        # remain live, without reviving the killed read.
+        end = install(setup+"0f c6 c1 c9 f3 0f 10 c2")
+        q = f"origin {end:x},xmm0"
+        low, full = session(exe, path, q+".f32", q+".u128", compact=compact)
+        assert loads(low)==[] and len(low["lines"])==2 and "entry xmm2.f32" in text(low)[1], low
+        assert loads(full)==[0x1024,0x1028,0x102c], full
+        assert full["lines"][0]["rva"]==0x1034 and "entry xmm2.f32" in text(full)[-1], full
+
+        # A real REX register choice is not a physical full-lane input.
+        end = install("41 0f c6 c0 c9")
+        high, = session(exe, path, f"origin {end:x},xmm0.u128", compact=compact)
+        assert "xmm0[32..95]" in text(high)[-1] and "xmm8[0..31,96..127]" in text(high)[-1], high
+
+        # One incoming version is an actual m128 load; the other has a
+        # VEX shuffle outside this proof. The known lane cannot close both.
+        end = install("85 ff 74 05 0f 10 06 eb 05 c5 f8 c6 c0 1b 0f c6 c0 55")
+        query = f"origin {end:x},xmm0.f32"
+        mixed, raw, warm = session(exe, path, query, "function-asm 1020 12", query, compact=compact)
+        assert mixed["lines"] == warm["lines"], (mixed,warm)
+        assert "additional sources unresolved" in mixed.get("scope", ""), mixed
+        assert [r["rva"] for r in mixed["lines"] if "movups xmm0, [rsi]" in r["text"]]==[0x1024], mixed
+        assert not any("entry xmm0" in r["text"] for r in mixed["lines"]), mixed
+        assert any(r["rva"]==0x1029 and "vshufps" in r["text"] for r in raw["lines"]), raw
+
+        # With two actual loads, preserve both distinct incoming sites, not
+        # a single unqualified source or a reconstructed narrower memory read.
+        end = install("85 ff 74 05 0f 10 06 eb 05 0f 10 02 90 90 0f c6 c0 55")
+        both, = session(exe, path, f"origin {end:x},xmm0.f32", compact=compact)
+        assert sorted(r["rva"] for r in both["lines"] if "movups " in r["text"])==[0x1024,0x1029], both
+        assert "definitions at control-flow join" in both["scope"] and "unresolved" not in both["scope"], both
+
+        for asm in ("0f c6 07 c9", "c5 f8 c6 c1 c9", "62 f1 7c 08 c6 c1 c9"):
+            end = install(asm)
+            unknown, = session(exe, path, f"origin {end:x},xmm0.u128", compact=compact)
+            assert len(unknown["lines"])==1 and unknown["lines"][0]["rva"]==base, unknown
+            assert "vector inputs unresolved" in unknown.get("scope", ""), unknown
+
+
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as tmp:
         exe = Path(sys.argv[1]).resolve()
         check_pextrw_load_witness(exe, Path(tmp)/"pextrw-load-witness.elf")
         check_interleaved_scalar_reads(exe, Path(tmp)/"interleaved-qwords.elf")
+        check_legacy_shuffle_sources(exe, Path(tmp)/"shuffle-sources.elf")
         check_rsp_copy_coordinates(exe, Path(tmp)/"rsp-copy-coordinates.elf")
         check_split_word_stack_value(exe, Path(tmp)/"split-word.elf")
         check_preserved_dword(exe, Path(tmp)/"preserved-dword.elf")

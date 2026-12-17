@@ -18,7 +18,7 @@ struct XmmWrite {
     bool known=false, masked=false;
 };
 XmmWrite xmm_write(const ZydisDecodedInstruction &ins,const ZydisDecodedOperand *ops,unsigned lanes);
-XmmWrite xmm_origin_interleave(const ZydisDecodedInstruction &ins,const ZydisDecodedOperand *ops,unsigned lanes);
+XmmWrite xmm_origin_lane_select(const ZydisDecodedInstruction &ins,const ZydisDecodedOperand *ops,unsigned lanes);
 unsigned xmm_use_lanes(const ZydisDecodedInstruction &ins,const ZydisDecodedOperand *ops,unsigned id);
 bool xmm_store_copy(const ZydisDecodedInstruction &ins,const ZydisDecodedOperand *ops);
 bool xmm_full_copy(const ZydisDecodedInstruction &ins);

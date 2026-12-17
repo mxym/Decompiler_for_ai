@@ -118,6 +118,9 @@ struct OriginScan {
     bool expand_operands = true;
     bool join_call_inputs = true;
     bool expand_returns = false;
+    // Exact top-level shuffle lane transfer; replay does not expand calls.
+    bool allow_shuffle_sources = false;
+    bool used_shuffle_sources = false;
     // Top-level explicit XMM Origin on a closed entry block only.
     bool packed_qword_sources = false;
     // Opt-in on the top-level explicit Origin request only; not inherited.

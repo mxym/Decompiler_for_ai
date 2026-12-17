@@ -1159,7 +1159,7 @@ std::optional<NativeAnswer> loop_origin(const Graph &g,const Image &image,unsign
 // stack slot paired with the writes on its own incoming edge.
 std::optional<NativeAnswer> joined_paths(const Graph &g,const Image &image,unsigned join,std::uint32_t entry,
                                         std::uint32_t use,std::string_view reg,std::span<const std::uint32_t> tail,
-                                        bool known_entry,unsigned limit,bool stack,bool *unavailable=nullptr) {
+                                        bool known_entry,unsigned limit,bool stack,bool *unavailable,bool shuffle_sources) {
     const auto pred=g.predecessors(join);
     const auto entry_block=g.block_at(entry);
     if (entry_block==missing || join==entry_block || pred.size()<2 || pred.size()>4) return {};
@@ -1188,6 +1188,7 @@ std::optional<NativeAnswer> joined_paths(const Graph &g,const Image &image,unsig
         // Compare the original roles on every path. Combining two operands
         // beforehand can hide the only row identifying a predecessor.
         scan.context.separate_inputs=true;
+        scan.allow_shuffle_sources=shuffle_sources;
         auto source=local_query(image,NativeMode::Origin,entry,use,reg,UINT32_MAX,code,known_entry,&scan);
         if (!source.error.empty()) return {};
         unresolved|=scan.uncertain || !scan.pending.empty() || !scan.xmm_pending.empty();
@@ -2817,6 +2818,11 @@ NativeAnswer FlowSession::local(FlowRange range, std::uint32_t target, NativeMod
     }
     OriginScan source(g.origin);
     source.expand_returns=true;
+    source.allow_shuffle_sources=mode==NativeMode::Origin && vector &&
+        state->image.is_elf() && state->image.sysv_abi() &&
+        g.code.partial.empty() && !g.code.overlapping && !g.code.resume &&
+        !g.local_call_entry_possible && g.code.call_entries.empty() &&
+        g.code.jumps.empty() && g.code.switches.empty();
     source.packed_qword_sources=mode==NativeMode::Origin && vector && function_entry && reached &&
         !join && ops[b.first].ip==range.start && state->image.is_elf() && state->image.sysv_abi() &&
         g.code.partial.empty() && !g.code.overlapping && !g.code.resume && !g.local_call_entry_possible &&
@@ -2865,7 +2871,8 @@ NativeAnswer FlowSession::local(FlowRange range, std::uint32_t target, NativeMod
             !source.stack_read && source.pending.empty() && result.error.empty() && !result.limited &&
             !result.lines.empty() && result.lines.size()<=limit && result.lines.front().rva==operand.operation;
         if (auto paths=joined_paths(g,state->image,block,range.start,target,reg,std::span(history).subspan(begin),
-                                    function_entry,limit,source.needs_stack_path,operand_only ? &unavailable : nullptr)) {
+                                    function_entry,limit,source.needs_stack_path,operand_only ? &unavailable : nullptr,
+                                    source.used_shuffle_sources && !source.xmm_pending.empty())) {
             result=std::move(*paths);
             source.pending={};
             source.xmm_pending.clear();
