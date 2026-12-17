@@ -256,6 +256,41 @@ def check_narrow_test_keeps_call_rax(exe, path):
         assert any(row["rva"] == site+5 and "test" in row["text"] for row in raw["lines"]), raw
 
 
+def check_typed_direct_call_copy(exe, path):
+    # The anonymous leaf returns EDI+7. The caller copies only the
+    # encoded result lane and its unrelated memory operations stay put.
+    for move, between, expected in (
+        ("48 63 d0", "", "rdx=i32(sub_1020(9).eax)"),
+        ("0f b6 d0", "", "edx=u8(sub_1020(9).al)"),
+        ("0f bf d0", "", "edx=i16(sub_1020(9).ax)"),
+        ("0f b6 d4", "", None),
+        ("48 63 d0", "48 01 c2", None),  # the full result is still read
+    ):
+        data = elf(0)
+        leaf = bytes.fromhex("8d 47 07 c3")
+        data[0x220:0x220 + len(leaf)] = leaf
+        for row in (0x430, 0x530):
+            struct.pack_into("<I", data, row, 0)
+            struct.pack_into("<Q", data, row + 16, len(leaf))
+        head = bytes.fromhex("bf 09000000 90")
+        ip = 0x1050 + len(head)
+        body = head + direct(0xe8, ip, 0x1020) + bytes.fromhex(
+            move + " " + between + " 89 0e 44 89 46 04 f2 0f 58 c1 89 d0 c3")
+        data[0x250:0x250 + len(body)] = body
+        struct.pack_into("<Q", data, 0x700 + 64 + 32, 0x50 + len(body))
+        struct.pack_into("<QQ", data, 0x448 + 8, 0x1050, len(body))
+        path.write_bytes(data)
+        first, raw, repeat = run(exe, path, ["explain 1050", "function-asm 1050", "explain 1050"])
+        visible = text(first)
+        if expected:
+            assert expected in visible, first
+        else:
+            assert "\nsub_1020(9)\n" in visible, first
+        assert visible.count("sub_1020(9)") == 1 and first == repeat, first
+        assert any(row["rva"] == ip and "call" in row["text"] for row in raw["lines"]), raw
+        assert any(row["rva"] == ip+5 and "mov" in row["text"] for row in raw["lines"]), raw
+
+
 def check_itanium_templates(exe, path):
     # These spellings follow GCC's ordinary Itanium lowering, including
     # substitutions that refer to the dependent type rather than its value.
@@ -685,6 +720,7 @@ if __name__ == "__main__":
         check_pe(exe, root / "invoice.dll")
         check_elf(exe, root / "invoice.so")
         check_narrow_test_keeps_call_rax(exe, root / "narrow-call-test.so")
+        check_typed_direct_call_copy(exe, root / "typed-call-copy.so")
         check_itanium_templates(exe, root / "arithmetic.dll")
         check_bounded_target(exe, root / "bounded.dll")
         check_lifetime_aliases(exe, root / "lifetime.dll")

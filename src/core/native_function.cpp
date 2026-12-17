@@ -4083,11 +4083,18 @@ std::string projected_call(const Image &image,const FunctionCode &code,const Bod
     const auto &a=read.ops[0],&b=read.ops[1];
     const bool copy=use.kind==Kind::Statement;
     const auto &source=copy ? b : a;
+    const bool cast=copy && extending_move(read.ins.mnemonic);
+    if (cast && (expression || !image.sysv_abi() || code.fragment || code.windowed || code.overlap ||
+                 !code.partial.empty() || read.non_branch_entry ||
+                 read.ins.encoding!=ZYDIS_INSTRUCTION_ENCODING_LEGACY)) return {};
     if (source.type!=ZYDIS_OPERAND_TYPE_REGISTER || full_register(source.reg.value)!=ZYDIS_REGISTER_RAX ||
         source.reg.value==ZYDIS_REGISTER_AH) return {};
     if (copy) {
-        if (read.ins.mnemonic!=ZYDIS_MNEMONIC_MOV || use.region!=RegionForm::None || use.compact_exit() ||
-            a.type!=ZYDIS_OPERAND_TYPE_REGISTER || a.size!=b.size || a.size<32) return {};
+        if ((!cast && read.ins.mnemonic!=ZYDIS_MNEMONIC_MOV) || use.region!=RegionForm::None ||
+            use.compact_exit() || a.type!=ZYDIS_OPERAND_TYPE_REGISTER ||
+            (a.size!=32 && a.size!=64) || (!cast && a.size!=b.size)) return {};
+        if (cast && (a.size<=b.size || (source.reg.value!=ZYDIS_REGISTER_AL &&
+            source.reg.value!=ZYDIS_REGISTER_AX && source.reg.value!=ZYDIS_REGISTER_EAX))) return {};
         const auto dst=full_register(a.reg.value);
         if (dst<=ZYDIS_REGISTER_RAX || dst>ZYDIS_REGISTER_R15 || dst==ZYDIS_REGISTER_RSP) return {};
     } else {
@@ -4108,6 +4115,7 @@ std::string projected_call(const Image &image,const FunctionCode &code,const Bod
     const auto site=code.known_calls.find(std::prev(it)->first);
     const bool bound=site!=code.known_calls.end() && (site->second.count || site->second.observed);
     const bool inferred=bound && site->second.observed;
+    if (cast && bound && !inferred) return {};
     if ((!inferred && call.count>3) || (inferred && !site->second.incomplete && !code.partial.empty())) return {};
     if (bound && ((!inferred && site->second.result_bits!=source.size) ||
         (call.kind!=Kind::CallSetup && call.kind!=Kind::ForwardCall))) return {};
@@ -4189,7 +4197,13 @@ std::string projected_call(const Image &image,const FunctionCode &code,const Bod
             value+=')';
         }
     }
-    if (copy) return reg(a.reg.value)+"="+value;
+    if (copy) {
+        if (cast) {
+            const auto sign=read.ins.mnemonic==ZYDIS_MNEMONIC_MOVZX ? "u" : "i";
+            value=sign+std::to_string(source.size)+"("+value+")";
+        }
+        return reg(a.reg.value)+"="+value;
+    }
     const bool live=binding && !expression && image.sysv_abi() && !code.windowed && !code.fragment &&
         !code.overlap && code.partial.empty() && (!bound || inferred) && eax_offset &&
         value.compare(eax_offset,3,"eax")==0 && source.reg.value==ZYDIS_REGISTER_EAX &&

@@ -1,0 +1,7 @@
+# Keep one verified call value through its immediate physical extension
+
+In stripped AOM +0x20d250, the exact direct call at +0x20d27b produces the AL consumed by MOVZX EBX,AL at +0x20d280. The ordinary and compact first page now displays `ebx=u8(call(+0x2074b0,rdx=rsp+4).al)`, retaining the original argument and output width. The following existing condition is visible on the first page. Whole-page concatenation exactly equals the original body after that two-to-one replacement; raw and detailed views remain byte-identical. This is not inference of the callee's return value.
+
+Use the existing compact-copy projection, with actual signed or unsigned extension and a positively justified dead underlying source. Do not erase a live full return value, reinterpret AH, widen unresolved evidence or change the declared-type contract. A true SoX MOVSXD after call retains its old output under the liveness gate; it is a negative control, not a claimed second gain. Registered width, selection, AH, preserved-live-RAX and existing raw/ordinary checks reproduce independently with native_call_inputs.
+
+On the current #25 base the two narrow proven effects together pass 52/52 Linux GCC14 CPU tests, zero skipped, JUnit `712becfb4e6f04e36005f68e30ddc1eb3f87dfe586da1f93b9cc34e01fce6ed5`. No execution of analyzands, new cache, performance or Windows runtime claim; revert this commit separately from the low-test handoff.
