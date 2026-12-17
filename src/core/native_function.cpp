@@ -6414,7 +6414,10 @@ NativeAnswer explain_function(const Image &image, std::uint32_t start, std::opti
                                    image.is_elf() ? FlowRange{start,end} : FlowRange{});
         switch_navigation=!outline.empty();
         if (!switch_navigation && !assembly && limit==default_native_limit) {
-            if (auto row=rich_cycle(code,*body,start)) outline.push_back(std::move(*row));
+            if (auto row=rich_cycle(code,*body,start)) {
+                outline.push_back(std::move(*row));
+                if (auto second=secondary_rich_cycle(*body)) outline.push_back(std::move(*second));
+            }
         }
     }
     const auto count=static_cast<unsigned>(outline.size());

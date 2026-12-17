@@ -97,7 +97,7 @@ inline std::uint32_t cycle_entry(const FunctionCode &code,std::uint32_t start,
 // separately to decide whether a shortcut buys anything over one "next".
 // An existing table outline takes priority at the caller. Do not compete
 // with uncertain dispatch or a table in the initial reading window.
-inline std::array<std::uint32_t,3> cycle_rvas(const FunctionCode &code,FunctionBody &body,std::uint32_t start) {
+inline std::array<std::uint32_t,5> cycle_rvas(const FunctionCode &code,FunctionBody &body,std::uint32_t start) {
     if (!code.back_edge || !code.bound || code.inferred || code.fragment || code.windowed ||
         code.overlap || !code.partial.empty() || code.resume_rva ||
         !code.jumps.empty()) return {};
@@ -125,10 +125,18 @@ inline std::array<std::uint32_t,3> cycle_rvas(const FunctionCode &code,FunctionB
         }
         return false;
     };
-    std::map<std::uint32_t,std::uint32_t> cycles;
+    struct Candidate {
+        std::uint32_t latch=0;
+        std::size_t physical_row=SIZE_MAX;
+        const FunctionOp *destination=nullptr;
+    };
+    std::map<std::uint32_t,Candidate> cycles;
     std::uint64_t after=UINT64_MAX;
     std::uint32_t run=0;
+    bool alternate_entry=false;
     for (const auto &[ip,op]:code.ops) {
+        // link_targets and local_call_entries share this landing bit.
+        alternate_entry|=op.non_branch_entry;
         const auto cat=op.ins.meta.category;
         if (cat==ZYDIS_CATEGORY_INTERRUPT) return {};
         if (ip!=after) run=ip;
@@ -138,8 +146,11 @@ inline std::array<std::uint32_t,3> cycle_rvas(const FunctionCode &code,FunctionB
         // address. A folded comparison or a moved latch is not an edge.
         if ((cat==ZYDIS_CATEGORY_COND_BR || cat==ZYDIS_CATEGORY_UNCOND_BR) &&
             op.direct && op.destination && op.ins.raw.imm[0].is_relative &&
-            *op.direct>=run && *op.direct<ip && !seen(*op.direct,ip))
-            cycles[*op.direct]=ip; // last qualifying latch for this head
+            *op.direct>=run && *op.direct<ip && !seen(*op.direct,ip)) {
+            auto &cycle=cycles[*op.direct];
+            cycle.latch=ip; // last qualifying latch for this head
+            cycle.destination=op.destination;
+        }
         if (op.no_return || cat==ZYDIS_CATEGORY_CALL || cat==ZYDIS_CATEGORY_UNCOND_BR ||
             terminal_instruction(op.ins,0)) after=UINT64_MAX;
     }
@@ -147,11 +158,19 @@ inline std::array<std::uint32_t,3> cycle_rvas(const FunctionCode &code,FunctionB
     // A hidden head is not an anchor. Prefer the widest witnessed span;
     // break ties in actual display order, not by a source-level guess.
     std::uint32_t head=0,latch=0;
+    std::size_t first_row=0;
     for (auto i=visible;i<size;++i) {
         const auto found=cycles.find(anchor(i));
-        if (found!=cycles.end() && found->second-found->first>latch-head) {
+        if (found==cycles.end()) continue;
+        auto &candidate=found->second;
+        // A do/label row can share the loop head RVA yet be the final
+        // row of a different page. Navigation here locates the actual op.
+        if (row_at(i).op==candidate.destination && candidate.physical_row==SIZE_MAX)
+            candidate.physical_row=i;
+        if (candidate.latch-found->first>latch-head) {
             head=found->first;
-            latch=found->second;
+            latch=candidate.latch;
+            first_row=i;
         }
     }
     auto target=head;
@@ -160,18 +179,40 @@ inline std::array<std::uint32_t,3> cycle_rvas(const FunctionCode &code,FunctionB
         for (auto i=visible;entry!=head && i<size;++i)
             if (anchor(i)==entry) {target=entry;break;}
     }
-    return {target,head,latch};
+    // A second bookmark buys a separate page, not a second spelling for
+    // an overlapping loop or a nearby row. Preserve the primary bookmark.
+    // Compute pages using the prior layout, with its one outline row.
+    std::uint32_t second_head=0,second_latch=0;
+    auto second_row=SIZE_MAX;
+    if (latch && !body.split_entry && target==head && code.switches.empty() &&
+        !alternate_entry) {
+        for (const auto &[ip,candidate]:cycles) {
+            if (ip<=latch || candidate.physical_row==SIZE_MAX ||
+                (candidate.physical_row+1)/default_native_limit <= (first_row+1)/default_native_limit ||
+                candidate.physical_row>=second_row) continue;
+            second_head=ip;
+            second_latch=candidate.latch;
+            second_row=candidate.physical_row;
+        }
+    }
+    return {target,head,latch,second_head,second_latch};
 }
 
 inline std::optional<NativeLine> rich_cycle(const FunctionCode &code,FunctionBody &body,std::uint32_t start) {
     // Only called after all first-Explain layout changes. The row text
     // is deliberately not cached: annotations belong to each answer.
     if (!body.preview_cycle) body.preview_cycle=cycle_rvas(code,body,start);
-    const auto [anchor,head,latch]=*body.preview_cycle;
+    const auto [anchor,head,latch,second_head,second_latch]=*body.preview_cycle;
     if (!latch) return {}; // A backward edge has latch > head, even for head 0.
     if (anchor!=head)
         return NativeLine{anchor,"CFG cycle: entry +0x"+hex_rva(anchor)+
                                  "; back from +0x"+hex_rva(latch)+" to +0x"+hex_rva(head)};
     return NativeLine{head,"CFG cycle: back from +0x"+hex_rva(latch)};
+}
+inline std::optional<NativeLine> secondary_rich_cycle(const FunctionBody &body) {
+    if (!body.preview_cycle) return {};
+    const auto &points=*body.preview_cycle;
+    if (!points[4]) return {};
+    return NativeLine{points[3],"CFG cycle: back from +0x"+hex_rva(points[4])};
 }
 } // namespace dfa::native

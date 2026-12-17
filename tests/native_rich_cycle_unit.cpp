@@ -25,6 +25,7 @@ struct Fixture {
             require(intel_decoder().read(remaining,op.ins,nullptr),"decode");
             BodyRow row{};
             row.rva=ip;
+            row.op=&op;
             body.rows.push_back(row);
             ip+=op.ins.length;
             const auto cat=op.ins.meta.category;
@@ -58,6 +59,30 @@ int main() {
     require(!rich_cycle(early.code,early.body,early.entry) && early.body.preview_cycle && !rich_cycle(early.code,early.body,early.entry),
             "already on next: retained negative result");
     require(!Fixture(loop,3).shown(),"short body");
+    // Two physical decoded loops and returns. One version reaches a
+    // different prior continuation page; the adjacent control does not.
+    Fixture two({0x90,0x90,0x75,0xfc,0xc3,
+                 0x90,0x90,0x90,0x90,0x90,0x90,0x90,
+                 0x90,0x75,0xfd,0xc3});
+    // The synthetic opening line carries the same RVA but no op.
+    // Replace one earlier padding row so that it falls just before the
+    // old page divider and the actual instruction falls just after.
+    two.body.rows.erase(two.body.rows.begin()+29);
+    BodyRow opening{};
+    opening.rva=0x1024;
+    opening.text="do {";
+    two.body.rows.insert(two.body.rows.begin()+34,opening);
+    const auto first=rich_cycle(two.code,two.body,two.entry);
+    const auto second=secondary_rich_cycle(two.body);
+    require(first && first->rva==0x1018 && second && second->rva==0x1024,
+            "separate continuation page retains both physical cycles");
+    two.code.ops.at(0x1024).non_branch_entry=true;
+    two.body.preview_cycle.reset();
+    require(rich_cycle(two.code,two.body,two.entry) &&
+            !secondary_rich_cycle(two.body),"alternate call landing adds no bookmark");
+    Fixture adjacent({0x90,0x90,0x75,0xfc,0xc3,0x90,0x75,0xfd,0xc3});
+    require(rich_cycle(adjacent.code,adjacent.body,adjacent.entry) &&
+            !secondary_rich_cycle(adjacent.body),"same page adds no bookmark");
     Fixture zero({0xeb,0x06,0x01,0xd0,0xff,0xc9,0x74,0x07,
                   0x6b,0xd2,0x03,0x31,0xd0,0xeb,0xf3,0xc3},24,0);
     const auto natural=rich_cycle(zero.code,zero.body,zero.entry);
