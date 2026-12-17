@@ -556,8 +556,43 @@ def check_full_predicate_head(exe, root):
                 assert detailed["lines"][0]["text"] == "fn_1000 {\n  return " + pred + ";\n}", detailed
 
 
+def check_counter_branches(exe, root):
+    from test_native_query import program
+
+    path = root / "counter.bin"
+    # RCX is nonzero with ECX zero. TEST sets flags but is not read
+    # by either counter branch. Both paths end in an ordinary RET.
+    prefix = bytes.fromhex("48 b9 00 00 00 00 01 00 00 00 85 ff")
+    tail = bytes.fromhex("b8 01 00 00 00 c3 b8 02 00 00 00 c3")
+    for encoded, condition in (("e3 06", "rcx == 0"), ("67 e3 06", "ecx == 0"),
+                               ("74 06", "ZF = 1")):
+        code = prefix + bytes.fromhex(encoded) + tail
+        old = image()
+        old[0x200:0x200 + len(code)] = code
+        for base in (0x400, 0x500):
+            struct.pack_into("<Q", old, base + 40, len(code))
+        pe, starts = program([code])
+        for binary, entry in ((old, 0x1000), (pe, starts[0])):
+            path.write_bytes(binary)
+            site = entry + len(prefix)
+            for mode in ("--session", "--session-compact"):
+                commands = f"branch {site:x}\nfunction-asm {entry:x}\nbranch {site:x}\n"
+                data = subprocess.check_output([exe, path, mode, "--gpu=off"],
+                                               input=commands.encode(), timeout=20)
+                cold, raw, warm = map(json.loads, data.splitlines())
+                assert cold["lines"] == warm["lines"] and not cold["limited"], (cold, warm)
+                assert cold["lines"][0]["rva"] == site and "taken when " + condition in cold["lines"][0]["text"], cold
+                original = [r for r in raw["lines"] if r["rva"] == site]
+                assert len(original) == 1 and "taken when" not in original[0]["text"], raw
+                if condition.startswith("ZF"):
+                    assert cold["lines"][1]["rva"] == site - 2 and "test edi, edi" in cold["lines"][1]["text"], cold
+                else:
+                    assert len(cold["lines"]) == 1 and not cold.get("scope"), cold
+
+
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as tmp:
+        check_counter_branches(Path(sys.argv[1]).resolve(), Path(tmp))
         check(Path(sys.argv[1]).resolve(), Path(tmp))
         check_origin(Path(sys.argv[1]).resolve(), Path(tmp))
         check_full_predicate_head(Path(sys.argv[1]).resolve(), Path(tmp))

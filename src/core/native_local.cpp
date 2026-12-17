@@ -2945,6 +2945,12 @@ static NativeAnswer local_query_body(const Image &image, NativeMode mode, std::u
         auto text = decoder.format(current, image.pe.image_base + use);
         if (!pred.empty())
             text += "  (taken when " + std::string(pred) + ")";
+        // E3 reads the current counter, not condition flags. The address
+        // size selects the lane even when the last flag writer is nearby.
+        else if (current.ins.mnemonic==ZYDIS_MNEMONIC_JRCXZ && current.ins.address_width==64)
+            text += "  (taken when rcx == 0)";
+        else if (current.ins.mnemonic==ZYDIS_MNEMONIC_JECXZ && current.ins.address_width==32)
+            text += "  (taken when ecx == 0)";
         out.lines.push_back({use, std::move(text)});
         if (!pred.empty()) {
             if (auto flags=flag_producer(image,current.ins,history)) {
