@@ -2413,6 +2413,40 @@ def check_narrow_compare_return(exe, root):
                 assert ("eax=2" if name=="overwrite" else "ah=1") in lines, full
 
 
+def check_tested_eax_consumers(exe, root):
+    from test_native_elf_split import framed
+
+    # Assigned to an existing physical branch only; no callee signature.
+    caller, helper = 0x1020, 0x1070
+    call = caller+4
+    score = "b8 03 00 00 00 5b c3"
+    other = "b8 05 00 00 00 5b c3"
+    variants = (
+        ("ret_live", "85 c0", "74", "c7 03 0b 00 00 00 5b c3", other, True),
+        ("copy_live", "85 c0", "74", "89 03 "+score, other, True),
+        ("ret_known_zero", "85 c0", "74", "c7 03 0b 00 00 00 "+score, "5b c3", False),
+        ("copy_partial", "85 c0", "74", "b0 01 89 03 c7 43 04 0b 00 00 00 "+score,
+         "c7 43 04 0d 00 00 00 "+other, False),
+        ("narrow_al", "84 c0", "74", "89 03 "+score, other, False),
+    )
+    for name,test,jump,fall,taken,live in variants:
+        a,b=map(bytes.fromhex,(fall,taken))
+        body=bytes.fromhex("53 48 89 fb")+relative_call(call,helper)+bytes.fromhex(test+" "+jump)+bytes([len(a)])+a+b
+        path=root/(name+".elf")
+        path.write_bytes(framed([(caller,body,""),(helper,bytes.fromhex("85 f6 74 04 48 89 f8 c3 31 c0 c3"),"")]))
+        normal, machine, again=run(exe,path,["explain 1020 40","asm 1024 3","explain 1020 40"])
+        assert normal==again and not normal["limited"],(name,normal)
+        assert [ln["rva"] for ln in machine["lines"]]==[call,call+5,call+7],(name,machine)
+        assert text(machine).splitlines()[1]==("test eax, eax" if test=="85 c0" else "test al, al"),machine
+        output=text(normal)
+        if live:
+            assert "sub_1070(rdi,esi)\nif (" in output and "sub_1070(rdi,esi).eax" not in output,(name,normal)
+            if name != "ret_live":
+                assert "[rbx]=eax" in output,(name,normal)
+        else:
+            assert "sub_1070(rdi,esi)"+(".al" if name=="narrow_al" else ".eax") in output,(name,normal)
+
+
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as tmp:
         check(Path(sys.argv[1]).resolve(), Path(tmp))
@@ -2444,6 +2478,7 @@ if __name__ == "__main__":
         check_lifetime_aliases(Path(sys.argv[1]).resolve(), Path(tmp))
         check_loop_predicate_result(Path(sys.argv[1]).resolve(), Path(tmp))
         check_narrow_compare_return(Path(sys.argv[1]).resolve(), Path(tmp))
+        check_tested_eax_consumers(Path(sys.argv[1]).resolve(), Path(tmp))
         check_repeated_destructors(Path(sys.argv[1]).resolve(), Path(tmp))
         check_names(Path(sys.argv[1]).resolve(), Path(tmp))
         check_msvc_returns(Path(sys.argv[1]).resolve(), Path(tmp))

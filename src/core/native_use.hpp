@@ -14,6 +14,8 @@ bool dead_from(const Image &image,const FunctionCode &code,std::uint32_t ip,Zydi
 // A normal near RET is reachable on a decoded local path with the same RAX.
 // A call or an unknown effect cannot witness retention.
 bool rax_reaches_return(const Image &image,const FunctionCode &code,std::uint32_t ip);
+// Positive witness on the nonzero edge of a physical TEST EAX,EAX.
+bool eax_nonzero_reaches_copy_or_return(const Image &image,const FunctionCode &code,std::uint32_t branch);
 // Extra worklist capacity when a temporary crosses a multi-way loop.
 bool dead_after_arm(const Image &image,const FunctionCode &code,std::uint32_t ip,ZydisRegister reg);
 // Follow a case as far as the first replacement on every path.

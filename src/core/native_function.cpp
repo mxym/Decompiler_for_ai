@@ -4209,6 +4209,13 @@ std::string projected_call(const Image &image,const FunctionCode &code,const Bod
         value.compare(eax_offset,3,"eax")==0 && source.reg.value==ZYDIS_REGISTER_EAX &&
         read.ins.mnemonic==ZYDIS_MNEMONIC_TEST && !read.non_branch_entry &&
         straight_return_keeps_rax(code,it,*use.op);
+    // Keep the existing full-RAX predicate projection when its proof fits.
+    // Otherwise preserve the original CALL before a proven nonzero EAX
+    // consumer; reaching RET only on the known-zero edge is not enough.
+    if (!live && !expression && (!bound || inferred) && !call.compact_label &&
+        !op.incoming && !op.non_branch_entry && !op.remote_label && !op.loop_head && !read.loop_head &&
+        read.ins.mnemonic==ZYDIS_MNEMONIC_TEST && source.reg.value==ZYDIS_REGISTER_EAX &&
+        eax_nonzero_reaches_copy_or_return(image,code,use.rva+read.ins.length)) return {};
     if (!live) return render_condition(image,code,use,true,{source.reg.value,std::move(value)},expression);
     auto text=render_condition(image,code,use,true,{source.reg.value,value},false);
     // Use only the exact expression just emitted, not a heuristic

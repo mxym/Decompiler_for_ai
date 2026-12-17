@@ -185,6 +185,79 @@ bool rax_reaches_return(const Image &image,const FunctionCode &code,std::uint32_
     return code.partial.empty() && dead_in_graph<16,true>(image,code,ip,ZYDIS_REGISTER_RAX,false);
 }
 
+bool eax_nonzero_reaches_copy_or_return(const Image &image,const FunctionCode &code,std::uint32_t branch) {
+    if (!image.is_elf() || !image.sysv_abi() || !code.bound || code.inferred || code.fragment ||
+        code.overlap || code.windowed || !code.partial.empty()) return false;
+    const auto at=code.ops.find(branch);
+    if (at==code.ops.end()) return false;
+    const auto &edge=at->second;
+    const auto j=edge.ins.mnemonic;
+    if ((j!=ZYDIS_MNEMONIC_JZ && j!=ZYDIS_MNEMONIC_JNZ) || edge.incoming || edge.non_branch_entry ||
+        edge.remote_label || edge.loop_latch || !edge.direct || !edge.destination || *edge.direct<=branch) return false;
+    const bool taken=j==ZYDIS_MNEMONIC_JNZ;
+    const auto start=taken ? *edge.direct : branch+edge.ins.length;
+    auto i=code.ops.find(start);
+    if (i==code.ops.end() || i->second.incoming!=unsigned(taken)) return false;
+    if (taken) {
+        // A known branch target must not also be reachable by falling
+        // through from another block. Ignore only unreachable NOP padding.
+        auto boundary=i;
+        for (unsigned n=0;boundary!=code.ops.begin();++n) {
+            const auto prev=std::prev(boundary);
+            if (std::uint64_t(prev->first)+prev->second.ins.length!=boundary->first) break;
+            const auto &op=prev->second;
+            if (op.no_return || op.ins.meta.category==ZYDIS_CATEGORY_UNCOND_BR ||
+                terminal_instruction(op.ins,image.pe.subsystem)) break;
+            if (n==7 || op.ins.mnemonic!=ZYDIS_MNEMONIC_NOP || op.incoming || op.non_branch_entry ||
+                op.remote_label) return false;
+            boundary=prev;
+        }
+    }
+    ZyanU32 local_flags=0;
+    auto next=start;
+    for (unsigned n=0;n<16 && i!=code.ops.end();++n,++i) {
+        const auto &[ip,op]=*i;
+        const auto &ins=op.ins;
+        if (ip!=next || op.incoming!=(n ? 0u : unsigned(taken)) || op.non_branch_entry || op.remote_label ||
+            op.loop_head || op.loop_latch || op.no_return || image.go_code(ip) || code.transfers.contains(ip)) return false;
+        next=ip+ins.length;
+        if (ins.mnemonic==ZYDIS_MNEMONIC_RET)
+            return !ins.operand_count_visible && ins.operand_width==64 && ins.meta.branch_type==ZYDIS_BRANCH_TYPE_NEAR;
+        if (ins.mnemonic==ZYDIS_MNEMONIC_NOP) continue;
+        if (ins.meta.category==ZYDIS_CATEGORY_COND_BR) {
+            // Select only its physical fall-through, with freshly defined
+            // flags unrelated to the original EAX test. No joins or backedges.
+            if (!ordinary(ins) || !op.direct || !op.destination || *op.direct<=ip ||
+                !ins.cpu_flags || !ins.cpu_flags->tested || (ins.cpu_flags->tested&~local_flags)) return false;
+            continue;
+        }
+        if (!ordinary(ins) || ins.meta.branch_type!=ZYDIS_BRANCH_TYPE_NONE) return false;
+        ZydisDecodedOperand all[ZYDIS_MAX_OPERAND_COUNT];
+        const auto args=data_operands(image,ip,op,all);
+        if (!args.data()) return false;
+        if (ins.mnemonic==ZYDIS_MNEMONIC_MOV && ins.operand_count_visible==2) {
+            const auto &dst=args[0],&src=args[1];
+            if (src.type==ZYDIS_OPERAND_TYPE_REGISTER && full(src.reg.value)==ZYDIS_REGISTER_RAX &&
+                src.actions==ZYDIS_OPERAND_ACTION_READ && dst.actions==ZYDIS_OPERAND_ACTION_WRITE &&
+                (src.size==32 || src.size==64) && dst.size==src.size &&
+                ((dst.type==ZYDIS_OPERAND_TYPE_REGISTER && full(dst.reg.value)!=ZYDIS_REGISTER_RAX &&
+                  full(dst.reg.value)!=ZYDIS_REGISTER_RSP) ||
+                 (dst.type==ZYDIS_OPERAND_TYPE_MEMORY && dst.mem.type==ZYDIS_MEMOP_TYPE_MEM &&
+                  (dst.mem.segment==ZYDIS_REGISTER_DS || dst.mem.segment==ZYDIS_REGISTER_SS))))
+                return true;
+        }
+        for (const auto &arg:args)
+            if ((arg.type==ZYDIS_OPERAND_TYPE_REGISTER && full(arg.reg.value)==ZYDIS_REGISTER_RAX) ||
+                (arg.type==ZYDIS_OPERAND_TYPE_MEMORY &&
+                 (full(arg.mem.base)==ZYDIS_REGISTER_RAX || full(arg.mem.index)==ZYDIS_REGISTER_RAX))) return false;
+        if (const auto *f=ins.cpu_flags) {
+            if (f->tested&~local_flags) return false;
+            local_flags=(local_flags|f->modified|f->set_0|f->set_1)&~f->undefined;
+        }
+    }
+    return false;
+}
+
 bool dead_after_arm(const Image &image,const FunctionCode &code,std::uint32_t ip,Reg reg) {
     // A loop may revisit the entire dispatch before the next write.
     // Reserve this wider proof for compacting the selected layout.
