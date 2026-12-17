@@ -247,7 +247,7 @@ def check_labelled_actions(exe, root):
     cases = [
         ("85 c9 74 09 e8 e7 ff ff ff 85 c0 74 06 ff c3 85 d2 75 f1 c3",
          "if (!call(+0x1000).eax) goto L1023"),
-        ("85 c9 74 08 e8 e7 ff ff ff 48 89 c3 ff c6 85 d2 75 f2 c3",
+        ("85 c9 74 08 e8 e7 ff ff ff 48 89 c3 ff c6 85 d2 75 f2 31 c0 c3",
          "rbx=call(+0x1000).rax"),
         ("85 c9 74 05 e8 e7 ff ff ff 48 89 c3 85 d2 75 f4 c3",
          "call +0x1000"),

@@ -224,6 +224,73 @@ def check_elf(exe, path):
     assert "arithmetic::select<...>(" in text(first) and "39" in text(first), first
 
 
+def check_narrow_test_keeps_call_rax(exe, path):
+    # Only the condition reads EAX. The epilogue does not erase the
+    # original 64-bit RAX. A floating update keeps the other arm ordinary.
+    for test, fallthrough, expected in (
+        ("85 c0", "48 83 c4 08 c3", "u32((rax=sub_1020(9).rax))"),
+        ("85 c0", "b8 19 00 00 00 48 83 c4 08 c3", None),
+        ("84 c0", "48 83 c4 08 c3", None),
+    ):
+        data = elf(0)
+        leaf = bytes.fromhex("48 8d 47 07 c3")
+        data[0x220:0x220 + len(leaf)] = leaf
+        for row in (0x430, 0x530):
+            struct.pack_into("<I", data, row, 0)
+            struct.pack_into("<Q", data, row + 16, len(leaf))
+        setup = bytes.fromhex("48 83 ec 08 bf 09000000 90")
+        site = 0x1050 + len(setup)
+        epilogue = bytes.fromhex(fallthrough)
+        body = (setup + direct(0xe8, site, 0x1020) + bytes.fromhex(test) +
+                bytes((0x74, len(epilogue))) + epilogue +
+                bytes.fromhex("f2 0f 58 c1 31 c0 48 83 c4 08 c3"))
+        data[0x250:0x250 + len(body)] = body
+        struct.pack_into("<Q", data, 0x700 + 64 + 32, 0x50 + len(body))
+        struct.pack_into("<QQ", data, 0x448 + 8, 0x1050, len(body))
+        path.write_bytes(data)
+        first, raw, repeat = run(exe, path, ["explain 1050", "function-asm 1050", "explain 1050"])
+        visible = text(first)
+        assert ((expected in visible) if expected else ("u32((rax=" not in visible)), first
+        assert visible.count("sub_1020(9)") == 1 and first == repeat, first
+        assert any(row["rva"] == site and "call" in row["text"] for row in raw["lines"]), raw
+        assert any(row["rva"] == site+5 and "test" in row["text"] for row in raw["lines"]), raw
+
+
+def check_typed_direct_call_copy(exe, path):
+    # The anonymous leaf returns EDI+7. The caller copies only the
+    # encoded result lane and its unrelated memory operations stay put.
+    for move, between, expected in (
+        ("48 63 d0", "", "rdx=i32(sub_1020(9).eax)"),
+        ("0f b6 d0", "", "edx=u8(sub_1020(9).al)"),
+        ("0f bf d0", "", "edx=i16(sub_1020(9).ax)"),
+        ("0f b6 d4", "", None),
+        ("48 63 d0", "48 01 c2", None),  # the full result is still read
+    ):
+        data = elf(0)
+        leaf = bytes.fromhex("8d 47 07 c3")
+        data[0x220:0x220 + len(leaf)] = leaf
+        for row in (0x430, 0x530):
+            struct.pack_into("<I", data, row, 0)
+            struct.pack_into("<Q", data, row + 16, len(leaf))
+        head = bytes.fromhex("bf 09000000 90")
+        ip = 0x1050 + len(head)
+        body = head + direct(0xe8, ip, 0x1020) + bytes.fromhex(
+            move + " " + between + " 89 0e 44 89 46 04 f2 0f 58 c1 89 d0 c3")
+        data[0x250:0x250 + len(body)] = body
+        struct.pack_into("<Q", data, 0x700 + 64 + 32, 0x50 + len(body))
+        struct.pack_into("<QQ", data, 0x448 + 8, 0x1050, len(body))
+        path.write_bytes(data)
+        first, raw, repeat = run(exe, path, ["explain 1050", "function-asm 1050", "explain 1050"])
+        visible = text(first)
+        if expected:
+            assert expected in visible, first
+        else:
+            assert "\nsub_1020(9)\n" in visible, first
+        assert visible.count("sub_1020(9)") == 1 and first == repeat, first
+        assert any(row["rva"] == ip and "call" in row["text"] for row in raw["lines"]), raw
+        assert any(row["rva"] == ip+5 and "mov" in row["text"] for row in raw["lines"]), raw
+
+
 def check_itanium_templates(exe, path):
     # These spellings follow GCC's ordinary Itanium lowering, including
     # substitutions that refer to the dependent type rather than its value.
@@ -646,12 +713,55 @@ def check_win64_homes(exe, path):
     assert "-> Box::build [rcx=rsp+40,rdx=rsp+56]" in visible, visible
 
 
+def check_shared_nonzero_return(exe, path):
+    from test_native_elf_split import framed
+    b=bytes.fromhex
+    bodies={
+        'fallthrough':('53 e83a000000 85c0 7505 b801000000','5b c3',()),
+        'two_others':('53 e83a000000 85c0 7509 85ff 7507 b801000000','5b c3 b8ffffffff ebf7',()),
+        'pop_rax':('53 e83a000000 85c0 7505 b801000000','58 c3',()),
+        'ah_overwrite':('53 e83a000000 85c0 7505 b801000000','b401 5b c3',()),
+        'conditional_write':('53 e83a000000 85c0 7505 b801000000','0f45c7 5b c3',()),
+        'direct_tail':('53 e83a000000 85c0 7505 b801000000','5b e96b000000',((0x1080,b('89f8c3'),''),)),
+        'unknown_call':('53 e83a000000 85c0 7505 b801000000','e82c000000 5b c3',()),
+        'general_copy':('53 e83a000000 85c0 7505 b801000000','89c7 5b c3',()),
+    }
+    helper=b('8b0785f6740701f083ee0175f9c3')
+    before={
+        "fallthrough":"if (!eax) eax=1",
+        "two_others":"if (eax) ret",
+        "pop_rax":"if (!sub_1040(rdi,esi).eax) eax=1\npop rax",
+        "ah_overwrite":"if (!sub_1040(rdi,esi).eax) eax=1\nah=1",
+        "conditional_write":"test eax, eax\nif (!eax) eax=1\ncmovnz eax, edi",
+        "direct_tail":"jmp +0x1080",
+        "unknown_call":"if (!sub_1040(rdi,esi).eax) eax=1\ncall +0x1040",
+        "general_copy":"if (!sub_1040(rdi,esi).eax) eax=1\nedi=eax",
+    }
+    for name,(prefix,suffix,extra) in bodies.items():
+        path.write_bytes(framed(((0x1000,b(prefix)+b(suffix),""),(0x1040,helper,""),*extra)))
+        normal,raw,detailed,warm=run(exe,path,["explain 1000 64","function-asm 1000 64",
+                                             "decompile 1000 64","explain 1000 64"])
+        assert normal==warm and not normal["limited"],(name,normal,warm)
+        output=text(normal)
+        assert before[name] in output,(name,output)
+        assert any(r["rva"]==0x1001 and r["text"].startswith("call ") for r in raw["lines"]),raw
+        assert any(r["rva"]==0x1006 and r["text"]=="test eax, eax" for r in raw["lines"]),raw
+        assert "call(" in text(detailed),(name,detailed)
+        if name in ("fallthrough","two_others"):
+            assert "sub_1040(rdi,esi)\nif" in output and "sub_1040(rdi,esi).eax" not in output,output
+        if name=="two_others":
+            assert "if (edi) ret [eax=-1]\neax=1" in output,output
+
+
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as tmp:
         exe = Path(sys.argv[1]).resolve()
         root = Path(tmp)
+        check_shared_nonzero_return(exe, root / "shared-nonzero-ret.so")
         check_pe(exe, root / "invoice.dll")
         check_elf(exe, root / "invoice.so")
+        check_narrow_test_keeps_call_rax(exe, root / "narrow-call-test.so")
+        check_typed_direct_call_copy(exe, root / "typed-call-copy.so")
         check_itanium_templates(exe, root / "arithmetic.dll")
         check_bounded_target(exe, root / "bounded.dll")
         check_lifetime_aliases(exe, root / "lifetime.dll")

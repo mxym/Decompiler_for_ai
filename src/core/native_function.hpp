@@ -352,6 +352,12 @@ struct FunctionBody {
     // Rows moved into a conditional keep their physical RVA and a
     // different indentation. The address-ordered view stays untouched.
     std::vector<BodyRow> alternatives;
+    struct CallEaxBinding {
+        std::size_t row;
+        std::uint8_t offset,reg,size;
+    };
+    // Sparse terminal-formatting evidence; never grows individual rows.
+    std::vector<CallEaxBinding> call_eax_bindings;
     BodyRow &compact_at(std::size_t index) {
         return index<rows.size() ? rows[index] : alternatives[index-rows.size()];
     }
@@ -406,7 +412,7 @@ void layout_branches(const Image &image,const FunctionCode &code,FunctionBody &b
 std::string register_choice(const Image &image,const FunctionCode &code,const BodyRow &head,
                             const BodyRow &left,const BodyRow &right,bool taken,const std::string *pair);
 std::string branch_expression(const Image &image,const FunctionCode &code,const BodyRow &test,
-                              bool taken,const BodyRow *input);
+                              bool taken,const BodyRow *input,bool loop_result=false);
 std::optional<unsigned> go_retry_inputs(const Image &image,const FunctionCode &code);
 void compact_go_stack(const Image &image,const FunctionCode &code,FunctionBody &body);
 void identify_results(const Image &image,const FunctionCode &code,FunctionBody &body,std::uint32_t entry);

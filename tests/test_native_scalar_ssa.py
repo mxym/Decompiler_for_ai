@@ -300,7 +300,7 @@ def check_call_values(exe, path):
         (swap, home.replace("48 89 4c", "48 89 e5 48 89 4c"), "rax=rcx\nsub_1030(entry.rdx,rdx=entry.rcx)\nrax++"),
         (saved.replace("24 30", "24 38"), pair, "rax+=rbx\nrbx=[rsp+56]"),
         (saved.replace(end, " 48 01 d8"+end), pair, "rax+=rbx\nrbx=[rsp+48]\nrax+=rbx"),
-        (saved.replace("48 01 d8", "48 85 c0 74 05"), pair, "if (sub_1040(mem64[rcx],rdx).rax) rbx=[rsp+48]"),
+        (saved.replace("48 01 d8", "48 85 c0 74 05"), pair, "if ((rax=sub_1040(mem64[rcx],rdx).rax)) rbx=[rsp+48]"),
         (temp.replace("ec 28", "ec 18").replace("c4 28", "c4 18"), pair, "rsp-=24\nr10=rdx"),
     ):
         row = call_body(exe, path, outer, inner)

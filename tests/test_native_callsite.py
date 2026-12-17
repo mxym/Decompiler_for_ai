@@ -107,15 +107,60 @@ def check(exe, root):
     for test, reg in (("84 c0", "al"), ("66 85 c0", "ax"), ("85 c0", "eax"), ("48 85 c0", "rax")):
         tail = test+" 74 05 b8 01000000 31 d2"
         full, brief = pe(end=tail, note="")
-        line = "if (call(+0x1000,edx=7,ecx=9)."+reg+") eax=1"
+        call = "call(+0x1000,edx=7,ecx=9)."+reg
+        line = "if ("+("(rax="+call+")" if reg=="rax" else call)+") eax=1"
         assert line in brief and brief.count("call(") == 1, brief
         assert "call(sub_1000, edx = 7, ecx = 9);" in full and ")."+reg not in full, full
         at = brief.splitlines().index(line)
         page, raw, again = run(exe, path, [f"explain 1010 1 {at}", "asm @1 5", "explain 1010 40"])
         assert page["lines"][0]["rva"] == 0x1014 and text(page) == line and text(again) == brief
         assert [v["text"].split()[0] for v in raw["lines"]][:4] == ["mov", "mov", "call", "test"]
+    # A full-width test still defines the physical result on both edges.
+    # The true arm may consume RAX, or just an EAX alias, before replacement.
+    for tail, body in (
+        ("74 03 48 89 c3", "if ((rax=call(+0x1000).rax)) rbx=rax"),
+        ("74 02 89 c3", "if ((rax=call(+0x1000).rax)) ebx=eax"),
+        ("75 03 48 89 c3", "if (!(rax=call(+0x1000).rax)) rbx=rax"),
+    ):
+        full, brief=pe("",end="48 85 c0 "+tail+" 31 c0",note="")
+        assert brief==body+"\neax=0\nret" and brief.count("call(")==1,(brief,full)
+        page, raw, again=run(exe,path,["explain 1010 1", "asm @1 3", "explain 1010 40"])
+        assert page["lines"]==[{"rva":0x1014,"text":body}],page
+        assert [v["rva"] for v in raw["lines"]]==[0x1014,0x1019,0x101c],raw
+        assert text(again)==brief,again
+    _, dead_predicate=pe("",end="48 85 c0 74 05 bb 01000000 31 c0",note="")
+    assert dead_predicate=="if (call(+0x1000).rax) ebx=1\neax=0\nret",dead_predicate
+
+    # A copy cannot hide the physical result from a later read of any
+    # RAX alias or from a RET that still returns it. A partial AL write
+    # leaves AH live; a complete EAX overwrite is a true dead control.
+    for after, condition in (
+        ("84 c0", "al"), ("66 85 c0", "ax"), ("85 c0", "eax"),
+        ("48 85 c0", "rax"), ("84 e4", "ah"), ("b0 05 84 e4", "ah"),
+    ):
+        full, brief = pe("", end="89 c3 "+after+" 74 05 b8 01000000", note="")
+        assert "call +0x1000\n" in brief and "\nebx=eax\n" in brief, (brief,full)
+        assert "if ("+condition+") eax=1" in brief and "ebx=call(" not in brief,brief
+    _, direct_exit=pe("",end="89 c3",note="")
+    assert "call +0x1000\nebx=eax\nret" in direct_exit,direct_exit
+    _, one_arm=pe("",end="89 c3 85 d2 74 02 89 c1 31 c0",note="")
+    assert "call +0x1000\nebx=eax\nif (edx) ecx=eax" in one_arm,one_arm
+    _, dead=pe("",end="89 c3 31 c0",note="")
+    assert "ebx=call(+0x1000).eax" in dead,dead
+
+    full, brief = pe("", end="89 c3 84 c0 74 05 b8 01000000", note="")
+    first=brief.splitlines().index("call +0x1000")
+    call_page, copy_page, machine, again = run(exe,path,[
+        f"explain 1010 1 {first}", "next", "function-asm 1010 40", "decompile 1010 40"])
+    assert call_page["lines"][0]["rva"]==0x1014 and text(call_page)=="call +0x1000",call_page
+    assert copy_page["lines"][0]["rva"]==0x1019 and text(copy_page)=="ebx=eax",copy_page
+    assert [row["text"].split()[0] for row in machine["lines"]][1:4]==["call","mov","test"],machine
+    assert text(again)==full,again
+
     # Cold lookup of the second call, then alternating full and brief views.
-    full, brief = pe("", end="48 89 c3 e8 dfffffff 89 c1 31 d2", note="")
+    # The second callee defines EAX before reading it and the caller's
+    # final XOR kills the second result after the copy.
+    full, brief = pe("", end="48 89 c3 e8 dfffffff 89 c1 31 c0", note="")
     assert brief.splitlines()[:2] == ["rbx=call(+0x1000).rax", "ecx=call(+0x1000).eax"], brief
     page, raw, wide, again = run(exe, path, [
         "explain 1010 1 1", "asm @1 2", "decompile 1010 40", "explain 1010 40"])
@@ -456,9 +501,10 @@ def check_call_bytes(exe, root):
     brief, full, raw = typed(setup, "c3")
     assert "r8="+address in text(brief) and "r8 = "+address in text(full), (brief, full)
     assert "currency" not in text(raw)+text(typed(setup, "c3", "1040 ; note\n")[1])
-    # A post-call EAX projection remains a single expression.
+    # The result still reaches RET. Keep its scratch copy separate from
+    # the preview-associated call rather than hiding the live accumulator.
     brief, full, _ = typed("48 8d 15", "89 c3 c3")
-    assert "ebx=call(" in text(brief) and ").eax" in text(brief) and address in text(full), (brief, full)
+    assert "ebx=eax" in text(brief) and "ebx=call(" not in text(brief) and address in text(full), (brief, full)
 
 
 def check_member_addresses(exe, root):
@@ -659,7 +705,7 @@ def check_prepared_inputs(exe, root):
                 "48 89 d9 75 02 89 fa 89 07"):                   # second entry
         assert "call(sub_1020);" in text(call(bad)[1]), bad
     brief, full = call(setup, "89 c3")
-    assert "ebx=sub_1020(rcx,edx).eax" in text(brief), brief
+    assert "ebx=eax" in text(brief) and "ebx=sub_1020(" not in text(brief), brief
     assert "call(sub_1020);\nebx = eax;" in text(full), full
     assert "keep amount\ncall(sub_1020);" in text(call(setup, note="11b5 ; keep amount\n")[1])
 
@@ -812,8 +858,8 @@ def check_observed_inputs(exe, root):
     # An integer result test uses the exact post-call register width.
     # Page the compact row in a cold lookup and reopen the physical data.
     prog = "89 fa 6b d2 03 83 c2 05 b9 09000000"
-    named, _ = inspect(prog, body="8d 04 11 c3", result="89 c6")
-    short, full = inspect(prog, body="8d 04 11 c3", name="", result="89 c6")
+    named, _ = inspect(prog, body="8d 04 11 c3", result="89 c6 31 c0")
+    short, full = inspect(prog, body="8d 04 11 c3", name="", result="89 c6 31 c0")
     assert "esi=fee(9,u32((edi * 3) + 5)).eax /* +0x1010 */" in named, named
     line = "esi=sub_1010(9,u32((edi * 3) + 5)).eax"
     assert line in short and "esi = eax;" in full, (short, full)
@@ -1418,7 +1464,7 @@ def check_ordered_inputs(exe, root):
         "result": pair,
     }
     calls = {"target": "ff d1", "indirect": "ff 10", "register": "ff d3"}
-    tails = {"result": "89 c3 ", "spill": "48 8b 5c 24 20 48 8b 74 24 28 "}
+    tails = {"result": "89 c3 31 c0 ", "spill": "48 8b 5c 24 20 48 8b 74 24 28 "}
     bodies = [bytes.fromhex("8d 04 11 c3")]
     for name, setup in cases.items():
         end = tails.get(name, "")
@@ -2276,6 +2322,131 @@ def check_masked_entry_bits(exe, root):
                 assert page["lines"] == [{"rva": at, "text": line}] and previous == raw, (page, previous)
 
 
+def check_loop_predicate_result(exe, root):
+    # A nonempty wide-text walk. The two targets after the loop condition
+    # either keep the null result through RET or overwrite it before RET.
+    path = root / "loop-result.elf"
+    for kill,narrow,opaque in ((False, False, False), (True, False, False),
+                               (False, True, False), (True, False, True)):
+        body = bytearray.fromhex(
+            "55 48 89 f5 53 48 83 ec 08 8b 37 85 f6 74 2b 48 89 fb eb 0f 0f 1f 40 00 "
+            "8b 73 04 48 83 c3 04 85 f6 74 10 48 89 ef e8 35 00 00 00 48 85 c0 74 e8 48 89 d8 "
+            "48 83 c4 08 5b 5d c3 31 c0 eb f5")
+        if kill:
+            body[0x22] = 0x17  # Character-zero exit jumps to the same XOR EAX,EAX as empty input.
+        if narrow:
+            body[0x2b:0x2e] = bytes.fromhex("40 85 c0")  # same byte length, TEST EAX,EAX
+        data = elf(0)
+        struct.pack_into("<Q", data, 24, 0)
+        for off in (0x400, 0x500):
+            struct.pack_into("<Q", data, off + 24 + 16, len(body))
+        for at in (0x430, 0x448, 0x478, 0x530):
+            data[at:at+24] = bytes(24)
+        data[0x200:0x280] = bytes([0xCC]) * 0x80
+        data[0x200:0x200+len(body)] = body
+        # A decision before the new result blocks the old straight-line
+        # callee overwrite proof; it must not become a retention witness.
+        helper = bytes.fromhex("48 85 ff 74 04 48 89 f8 c3 31 c0 c3" if opaque else "48 89 f8 c3")
+        data[0x260:0x260+len(helper)] = helper
+        path.write_bytes(data)
+
+        full, page, anchor, raw, again = run(exe, path, [
+            "explain 1000", "explain 1000 1 4", "asm @1 1", "asm 1026 3", "explain 1000"])
+        head = ("while (!call(+0x1060,rdi=rbp).eax) {" if narrow else
+                "while (!call(+0x1060,rdi=rbp).rax) {" if kill else
+                "while (!(rax=call(+0x1060,rdi=rbp).rax)) {")
+        assert full == again and not full["limited"] and text(full).count("call(") == 1, full
+        assert page["lines"] == [{"rva": 0x1012, "text": head}] and page["next_skip"] == 5, page
+        assert head in text(full) and anchor["lines"][0]["rva"] == 0x1012, (full, anchor)
+        assert [row["rva"] for row in raw["lines"]] == [0x1026, 0x102b, 0x102e], raw
+        test = "test eax, eax" if narrow else "test rax, rax"
+        assert test in text(raw) and "jz " in text(raw) and "rax=call" not in text(raw), raw
+        if kill:
+            assert text(full).count("return 0") == 2 and "return rbx" in text(full), full
+        else:
+            assert "if (!esi) ret\n" in text(full) and "rax=rbx\nret" in text(full), full
+
+
+def check_narrow_compare_return(exe, root):
+    path = root / "predicate-compare.elf"
+    for name, cmp, branch, early in (
+            ("live", "83 f8 03", "74", "5b c3"),
+            ("overwrite", "83 f8 03", "74", "b8 02 00 00 00 5b c3"),
+            ("alias", "80 f8 03", "74", "5b c3"),
+            ("unsigned", "83 f8 03", "76", "5b c3"),
+            ("partial", "83 f8 03", "74", "b4 01 5b c3")):
+        prefix = bytes.fromhex("53 48 89 fb e8 57 00 00 00 "+cmp+" "+branch)
+        alternate = bytes.fromhex(early)
+        body = bytearray(prefix+bytes([len(alternate)])+alternate+bytes.fromhex("48 89 df 31 f6"))
+        body += relative_call(0x1000+len(body), 0x1070)
+        body += bytes.fromhex("48 89 df 5b")
+        body += b"\xe9"+struct.pack("<i", 0x1060-(0x1000+len(body)+5))
+        data = elf(0)
+        struct.pack_into("<Q", data, 24, 0)
+        for off in (0x400, 0x500):
+            struct.pack_into("<Q", data, off+40, len(body))
+        for off in (0x430, 0x448, 0x478, 0x530):
+            data[off:off+24] = bytes(24)
+        data[0x200:0x280] = b"\xcc"*0x80
+        data[0x200:0x200+len(body)] = body
+        data[0x260:0x264] = bytes.fromhex("48 89 f8 c3")
+        data[0x270:0x274] = bytes.fromhex("89 37 c3 90")
+        path.write_bytes(data)
+
+        full, raw, again = run(exe, path, ["explain 1000 32", "asm 1004 3", "explain 1000 32"])
+        assert full == again and not full["limited"], full
+        assert [r["rva"] for r in raw["lines"]] == [0x1004, 0x1009, 0x100c], raw
+        assert "call " in text(raw) and ("cmp al, 0x03" if name=="alias" else "cmp eax, 0x03") in text(raw), raw
+        lines = text(full)
+        assert lines.count("+0x1060") == 2 and "call +0x1070" in lines and "jmp +0x1060" in lines, full
+        if name == "live":
+            assert "call +0x1060\nif (eax != 3) {\n pop rbx\n ret" in lines, full
+            page, at = run(exe, path, ["explain 1000 1 2", "asm @1 1"])
+            assert page["lines"] == [{"rva": 0x1004, "text": "call +0x1060"}], page
+            assert at["lines"][0] == raw["lines"][0], at
+        else:
+            expected = ("if (u32(eax) > 3)" if name=="unsigned" else
+                        "if (call(+0x1060).al != 3)" if name=="alias" else
+                        "if (call(+0x1060).eax != 3)")
+            assert expected in lines, full
+            if name in ("overwrite", "partial"):
+                assert ("eax=2" if name=="overwrite" else "ah=1") in lines, full
+
+
+def check_tested_eax_consumers(exe, root):
+    from test_native_elf_split import framed
+
+    # Assigned to an existing physical branch only; no callee signature.
+    caller, helper = 0x1020, 0x1070
+    call = caller+4
+    score = "b8 03 00 00 00 5b c3"
+    other = "b8 05 00 00 00 5b c3"
+    variants = (
+        ("ret_live", "85 c0", "74", "c7 03 0b 00 00 00 5b c3", other, True),
+        ("copy_live", "85 c0", "74", "89 03 "+score, other, True),
+        ("ret_known_zero", "85 c0", "74", "c7 03 0b 00 00 00 "+score, "5b c3", False),
+        ("copy_partial", "85 c0", "74", "b0 01 89 03 c7 43 04 0b 00 00 00 "+score,
+         "c7 43 04 0d 00 00 00 "+other, False),
+        ("narrow_al", "84 c0", "74", "89 03 "+score, other, False),
+    )
+    for name,test,jump,fall,taken,live in variants:
+        a,b=map(bytes.fromhex,(fall,taken))
+        body=bytes.fromhex("53 48 89 fb")+relative_call(call,helper)+bytes.fromhex(test+" "+jump)+bytes([len(a)])+a+b
+        path=root/(name+".elf")
+        path.write_bytes(framed([(caller,body,""),(helper,bytes.fromhex("85 f6 74 04 48 89 f8 c3 31 c0 c3"),"")]))
+        normal, machine, again=run(exe,path,["explain 1020 40","asm 1024 3","explain 1020 40"])
+        assert normal==again and not normal["limited"],(name,normal)
+        assert [ln["rva"] for ln in machine["lines"]]==[call,call+5,call+7],(name,machine)
+        assert text(machine).splitlines()[1]==("test eax, eax" if test=="85 c0" else "test al, al"),machine
+        output=text(normal)
+        if live:
+            assert "sub_1070(rdi,esi)\nif (" in output and "sub_1070(rdi,esi).eax" not in output,(name,normal)
+            if name != "ret_live":
+                assert "[rbx]=eax" in output,(name,normal)
+        else:
+            assert "sub_1070(rdi,esi)"+(".al" if name=="narrow_al" else ".eax") in output,(name,normal)
+
+
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as tmp:
         check(Path(sys.argv[1]).resolve(), Path(tmp))
@@ -2305,6 +2476,9 @@ if __name__ == "__main__":
         check_physical_literal_budget(Path(sys.argv[1]).resolve(), Path(tmp))
         check_masked_entry_bits(Path(sys.argv[1]).resolve(), Path(tmp))
         check_lifetime_aliases(Path(sys.argv[1]).resolve(), Path(tmp))
+        check_loop_predicate_result(Path(sys.argv[1]).resolve(), Path(tmp))
+        check_narrow_compare_return(Path(sys.argv[1]).resolve(), Path(tmp))
+        check_tested_eax_consumers(Path(sys.argv[1]).resolve(), Path(tmp))
         check_repeated_destructors(Path(sys.argv[1]).resolve(), Path(tmp))
         check_names(Path(sys.argv[1]).resolve(), Path(tmp))
         check_msvc_returns(Path(sys.argv[1]).resolve(), Path(tmp))
