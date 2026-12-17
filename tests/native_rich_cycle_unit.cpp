@@ -125,4 +125,27 @@ int main() {
     require(!Fixture({0x0f,0x0b,0x75,0xfc,0xc3}).shown(),"undefined opcode");
     require(!Fixture({0xe8,0,0,0,0,0x90,0x75,0xf8,0xc3}).shown(),"call followed by alignment");
     require(!Fixture({0x90,0xeb,0xfc}).shown(),"head on page two");
+    // The structured loop pass has already confirmed a physical head/latch.
+    // Fallback may cross the exact out-of-owner E8 on its normal edge.
+    Fixture with_call({0x90,0xe8,0,1,0,0,0x90,0x75,0xf7,0xc3});
+    auto &call=with_call.code.ops.at(0x1019);
+    call.direct=0x111e;
+    auto &head=with_call.code.ops.at(0x1018);
+    head.loop_head=true;
+    auto &latch=with_call.code.ops.at(0x101f);
+    latch.loop_latch=true;
+    require(with_call.shown(),"closed structural cycle via direct call fall-through");
+    call.no_return=true;
+    require(!with_call.shown(),"no fall-through after noreturn");
+    call.no_return=false;
+    call.direct=0x101e;
+    require(!with_call.shown(),"no in-owner call entry");
+    call.direct=0x111e;
+    with_call.code.ops.at(0x101e).incoming=1;
+    require(!with_call.shown(),"alternate path to interior");
+    with_call.code.ops.at(0x101e).incoming=0;
+    // Even otherwise valid proof may not create a bookmark for a row
+    // that carries the head address only synthetically.
+    with_call.body.rows[24].op=nullptr;
+    require(!with_call.shown(),"hidden physical head");
 }

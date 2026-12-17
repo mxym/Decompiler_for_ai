@@ -134,6 +134,11 @@ inline std::array<std::uint32_t,5> cycle_rvas(const FunctionCode &code,FunctionB
     std::uint64_t after=UINT64_MAX;
     std::uint32_t run=0;
     bool alternate_entry=false;
+    // Separate fallback for an already structured loop whose decoded normal
+    // path crosses a direct call. It never competes with an existing outline.
+    std::map<std::uint32_t,Candidate> call_cycles;
+    std::uint64_t call_after=UINT64_MAX;
+    std::uint32_t call_run=0, call_at=0;
     for (const auto &[ip,op]:code.ops) {
         // link_targets and local_call_entries share this landing bit.
         alternate_entry|=op.non_branch_entry;
@@ -153,7 +158,31 @@ inline std::array<std::uint32_t,5> cycle_rvas(const FunctionCode &code,FunctionB
         }
         if (op.no_return || cat==ZYDIS_CATEGORY_CALL || cat==ZYDIS_CATEGORY_UNCOND_BR ||
             terminal_instruction(op.ins,0)) after=UINT64_MAX;
+
+        // The original physical direct edge, not a rendered latch or a
+        // shared behind-the-caller RET, must close the contiguous path.
+        if (ip!=call_after || op.incoming) {
+            call_run=ip;
+            call_at=0;
+        }
+        call_after=std::uint64_t(ip)+op.ins.length;
+        if (cat==ZYDIS_CATEGORY_COND_BR && op.loop_latch && op.direct &&
+            op.destination && op.destination->loop_head && op.ins.raw.imm[0].is_relative &&
+            *op.direct>=call_run && call_at && *op.direct<=call_at && call_at<ip &&
+            *op.direct<ip && !seen(*op.direct,ip))
+            call_cycles[*op.direct]={ip,SIZE_MAX,op.destination};
+
+        if (cat==ZYDIS_CATEGORY_CALL && !op.no_return && !op.linked() && op.direct &&
+            op.ins.encoding==ZYDIS_INSTRUCTION_ENCODING_LEGACY && op.ins.opcode==0xe8 &&
+            op.ins.length==5 && op.ins.raw.imm[0].is_relative &&
+            (*op.direct<start || *op.direct>=*code.bound))
+            call_at=ip; // structural normal fall-through, not proof of return
+        else if (op.no_return || cat==ZYDIS_CATEGORY_CALL || cat==ZYDIS_CATEGORY_COND_BR ||
+                 cat==ZYDIS_CATEGORY_UNCOND_BR || terminal_instruction(op.ins,0))
+            call_after=UINT64_MAX;
     }
+    const auto call_only=cycles.empty() && !alternate_entry && !body.split_entry && code.switches.empty();
+    if (call_only) cycles.swap(call_cycles);
     if (cycles.empty()) return {};
     // A hidden head is not an anchor. Prefer the widest witnessed span;
     // break ties in actual display order, not by a source-level guess.
@@ -167,14 +196,15 @@ inline std::array<std::uint32_t,5> cycle_rvas(const FunctionCode &code,FunctionB
         // row of a different page. Navigation here locates the actual op.
         if (row_at(i).op==candidate.destination && candidate.physical_row==SIZE_MAX)
             candidate.physical_row=i;
-        if (candidate.latch-found->first>latch-head) {
+        if ((!call_only || row_at(i).op==candidate.destination) &&
+            candidate.latch-found->first>latch-head) {
             head=found->first;
             latch=candidate.latch;
             first_row=i;
         }
     }
     auto target=head;
-    if (latch && !body.split_entry) {
+    if (latch && !call_only && !body.split_entry) {
         const auto entry=cycle_entry(code,start,head,latch);
         for (auto i=visible;entry!=head && i<size;++i)
             if (anchor(i)==entry) {target=entry;break;}
@@ -184,7 +214,7 @@ inline std::array<std::uint32_t,5> cycle_rvas(const FunctionCode &code,FunctionB
     // Compute pages using the prior layout, with its one outline row.
     std::uint32_t second_head=0,second_latch=0;
     auto second_row=SIZE_MAX;
-    if (latch && !body.split_entry && target==head && code.switches.empty() &&
+    if (latch && !call_only && !body.split_entry && target==head && code.switches.empty() &&
         !alternate_entry) {
         for (const auto &[ip,candidate]:cycles) {
             if (ip<=latch || candidate.physical_row==SIZE_MAX ||
