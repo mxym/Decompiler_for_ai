@@ -272,6 +272,7 @@ struct Path {
     bool reference=false;
     unsigned input_bits=0;
     const Project *layout=nullptr;
+    U32 entry_stack_load=Missing;
     bool addressable() const {return !input_bits || input_bits==64;}
     std::string address() const {return reference ? "(&"+text+")" : text;}
     std::string select(const std::string &field) const {return text+(reference ? "." : "->")+field;}
@@ -331,6 +332,7 @@ std::string note(const Field &f,const Path &p) {
     }
     if (f.pointer) text+=" ptr";
     if (f.storage) text+=" union";
+    if (p.entry_stack_load!=Missing) text+=" load@+0x"+hex_rva(p.entry_stack_load);
     if (!f.choices.empty()) text.append("? ").append(f.choices);
     if (f.overlap) text+=" overlap";
     if (!f.pointer && !f.overlap && !f.storage && f.label.empty()) f.uses.append(text,f.first_read);
@@ -362,12 +364,13 @@ struct JoinedBases {
         }
     };
     std::vector<Set> sets;
+    const std::vector<Path> &paths;
 
     Pointer combine(Pointer a,Pointer b,U32 selected=Missing,ZydisMnemonic condition=ZYDIS_MNEMONIC_INVALID) {
         if (sets.size()>=256 || !a.tracked() || !b.tracked()) return {};
         Set result;
         const auto include=[&](Pointer p) {
-            if (!p.joined) return result.add(p);
+            if (!p.joined) return p.path && paths[p.path].entry_stack_load==Missing && result.add(p);
             const auto &group=sets[p.joined-1];
             for (unsigned i=0;i<group.used;++i) {
                 auto item=group.items[i];
@@ -2189,7 +2192,7 @@ std::optional<NativeLine> indexed_object(const Image &image,const FunctionCode &
         !direct_access(it->second.ins,v)) return {};
     const auto &path=paths[object.path];
     const auto delta=object.offset+v.mem.disp.value;
-    if ((!path.root && !object.load) || path.layout || !path.addressable() ||
+    if ((!path.root && !object.load) || path.layout || !path.addressable() || path.entry_stack_load!=Missing ||
         delta<INT32_MIN || delta>INT32_MAX) return {};
     const bool pointer=path.parent!=Missing && fields[path.parent].pointer;
     const auto bounds=scalar_base_offsets(image,code,it,v,delta,pointer);
@@ -2654,9 +2657,23 @@ void Project::bind_fields(const Image &image,U32 entry,FunctionCode &code,const 
     std::map<U32,Edge> forward;
     bool choices=extra && !replay && (listing || (untyped_body && code.ops.rbegin()->first<*code.bound));
     U32 fallthrough=entry;
+    bool entry_slots=untyped_body && image.is_elf() && !replay && !listing && !code.automatic_types &&
+        code.ops.rbegin()->first<*code.bound && (!image.has_entry() || image.pe.entry_rva!=entry);
     if (!initial && !listing) for (const auto &[ip,op]:code.ops) {
         if (choices && (op.non_branch_entry || op.remote_label || unknown_effect(op.ins))) choices=false;
         if (!sysv && !go) input_slots.observe(op);
+        if (entry_slots) {
+            const auto &ins=op.ins;
+            const auto kind=ins.meta.category;
+            const bool branch=kind==ZYDIS_CATEGORY_COND_BR || kind==ZYDIS_CATEGORY_UNCOND_BR;
+            if (op.non_branch_entry || op.remote_label || op.no_return || unknown_effect(ins) ||
+                kind==ZYDIS_CATEGORY_CALL || (branch && (!op.direct || !op.destination ||
+                !ins.raw.imm[0].is_relative || (ins.meta.branch_type!=ZYDIS_BRANCH_TYPE_NEAR &&
+                                               ins.meta.branch_type!=ZYDIS_BRANCH_TYPE_SHORT))) ||
+                (terminal_instruction(ins,image.pe.subsystem) &&
+                 (ins.mnemonic!=ZYDIS_MNEMONIC_RET || ins.operand_count_visible ||
+                  ins.operand_width!=64 || ins.meta.branch_type!=ZYDIS_BRANCH_TYPE_NEAR))) entry_slots=false;
+        }
         if (show_stores) {
             const auto kind=op.ins.meta.category;
             const bool branch=kind==ZYDIS_CATEGORY_COND_BR || kind==ZYDIS_CATEGORY_UNCOND_BR;
@@ -2681,7 +2698,7 @@ void Project::bind_fields(const Image &image,U32 entry,FunctionCode &code,const 
     // An acyclic graph can still contain backwards jumps to shared code.
     if (!order.empty()) loop=nullptr;
     else if (!listing && code.back_edge) choices=false;
-    JoinedBases joined;
+    JoinedBases joined{{},paths};
     auto *bases=choices ? &joined : nullptr;
     const bool select_fields=extra && !replay && !listing && (extra->homes || choices);
 
@@ -2771,6 +2788,17 @@ void Project::bind_fields(const Image &image,U32 entry,FunctionCode &code,const 
         state={};
         next.reset();
     }
+    // Use the existing field walk only. An entry RSP coordinate stays
+    // exact over its single predecessor prefix, until an unknown write,
+    // a stack adjustment, or the first control-flow entry. A sampled
+    // pointer then follows the same definition and edges as other bases.
+    constexpr std::int64_t no_entry_slot=513;
+    auto first_intact=entry_slots && (!code.back_edge || !order.empty()) ? std::int64_t(8) : no_entry_slot;
+    bool owner_checked=false;
+    unsigned stack_roots=0;
+    const auto stack_root=[&](Pointer p) {
+        return p.path && paths[p.path].entry_stack_load!=Missing;
+    };
     auto cursor=code.ops.begin();
     const auto count=listing ? listing->order.size() : order.empty() ? code.ops.size() : order.size();
     for (std::size_t n=0;n<count;++n) {
@@ -2806,6 +2834,9 @@ void Project::bind_fields(const Image &image,U32 entry,FunctionCode &code,const 
         auto &op=*at;
         const auto &ins=op.ins;
         const auto m=ins.mnemonic;
+        if (first_intact!=no_entry_slot && (next!=ip || op.incoming ||
+            ins.meta.category==ZYDIS_CATEGORY_COND_BR || ins.meta.category==ZYDIS_CATEGORY_UNCOND_BR))
+            first_intact=no_entry_slot;
         if (auto found=loops.active() ? forward.end() : forward.find(ip);found!=forward.end()) {
             const auto &edge=found->second;
             if (edge.expected==1 && (edge.arrivals || next==ip)) {
@@ -2817,7 +2848,7 @@ void Project::bind_fields(const Image &image,U32 entry,FunctionCode &code,const 
                     const auto pointer=initial[slot(array.base)];
                     if (!pointer.path || pointer.offset || !paths[pointer.path].addressable()) continue;
                     const auto &path=paths[pointer.path];
-                    if (returned(path)) continue;
+                    if (returned(path) || path.entry_stack_load!=Missing) continue;
                     array.path=static_cast<unsigned>(paths.size());
                     paths.push_back({path.address()+"[i*"+std::to_string(array.stride)+"]",
                                      element_record(path,array.index,array.stride),path.parent,path.depth,
@@ -2883,6 +2914,25 @@ void Project::bind_fields(const Image &image,U32 entry,FunctionCode &code,const 
             }
             if (follow && !loaded.path && !sysv && (direct || input_slots.candidate(op.ops[1])))
                 loaded=input_slots.reload(image,entry,code,ip,op.ops[1],initial ? &loops : nullptr);
+            if (m==ZYDIS_MNEMONIC_MOV && direct && follow && !loaded.tracked() && stack_roots<8 &&
+                mem.base==ZYDIS_REGISTER_RSP && mem.disp.value>=first_intact &&
+                mem.disp.value<=512 && mem.disp.value%8==0 &&
+                op.ops[0].size==64 && op.ops[0].actions==ZYDIS_OPERAND_ACTION_WRITE &&
+                op.ops[1].actions==ZYDIS_OPERAND_ACTION_READ) {
+                if (!owner_checked) {
+                    owner_checked=true;
+                    const auto owner=image.runtime_piece(entry);
+                    if (!owner || owner->entry!=entry || owner->begin!=entry ||
+                        owner->entry_end!=*code.bound || owner->end!=*code.bound)
+                        first_intact=no_entry_slot;
+                }
+                if (first_intact!=no_entry_slot) {
+                    loaded={static_cast<unsigned>(paths.size()),0,ip};
+                    paths.push_back({"mem64[entry_rsp"+displacement(mem.disp.value)+"]",{}});
+                    paths.back().entry_stack_load=ip;
+                    ++stack_roots;
+                }
+            }
         }
         if (ins.address_width==64 && !address_hint(ins) && !bit_string_index(ins,op.ops))
         for (unsigned i=0;i<ins.operand_count_visible;++i) {
@@ -2893,6 +2943,8 @@ void Project::bind_fields(const Image &image,U32 entry,FunctionCode &code,const 
             if (base>=16) continue;
             auto ptr=state[base];
             if (ptr.path && !paths[ptr.path].addressable()) ptr={};
+            if (stack_root(ptr) && (v.mem.index!=ZYDIS_REGISTER_NONE ||
+                (v.mem.type==ZYDIS_MEMOP_TYPE_MEM && !direct_access(ins,v)))) ptr={};
             // Only revisit functions with an unbound memory base.
             // A proven array already accounts for every iteration.
             if (loop && !initial && !ptr.path && !ptr.joined && v.mem.type==ZYDIS_MEMOP_TYPE_MEM &&
@@ -3031,7 +3083,7 @@ void Project::bind_fields(const Image &image,U32 entry,FunctionCode &code,const 
             auto [pos,added]=locations.emplace(std::tuple{ptr.path,offset,unsigned(v.size)},static_cast<unsigned>(fields.size()));
             if (added) {
                 fields.push_back({ip,ptr.path,v.size,offset,named ? named->name : ""});
-                if (!result) ++input_fields;
+                if (!result && !stack_root(ptr)) ++input_fields;
             }
             auto &field=fields[pos->second];
             // Only the dedicated per-instruction live-index path above:
@@ -3124,7 +3176,7 @@ void Project::bind_fields(const Image &image,U32 entry,FunctionCode &code,const 
             // CMOV reads the address now. Its selected value is conditional
             // and distinct from any earlier observation of the same field.
             if ((m==ZYDIS_MNEMONIC_MOV || (select && select_fields)) &&
-                i==1 && v.size==64 && path.depth<4 &&
+                i==1 && v.size==64 && path.depth<4 && !stack_root(ptr) &&
                 op.ops[0].type==ZYDIS_OPERAND_TYPE_REGISTER && op.ops[0].size==64) {
                 auto [child,fresh]=children.emplace(pos->second,static_cast<unsigned>(paths.size()));
                 if (fresh) {
@@ -3291,7 +3343,8 @@ void Project::bind_fields(const Image &image,U32 entry,FunctionCode &code,const 
                 // produce different pointers even at the same static site.
                 if (yes==no && (!yes.load || !(listing ? listing->may_loop : code.back_edge) ||
                     (src.type==ZYDIS_OPERAND_TYPE_REGISTER && src.reg.value==op.ops[0].reg.value))) moved=yes;
-                else if (yes!=no && select_fields && code.ops.begin()->first==entry) {
+                else if (yes!=no && select_fields && code.ops.begin()->first==entry &&
+                         !stack_root(yes) && !stack_root(no)) {
                     extra->selected(image,code,current,yes,no,paths,bases);
                     if (bases) moved=bases->combine(yes,no,ip,m);
                 }
@@ -3305,10 +3358,13 @@ void Project::bind_fields(const Image &image,U32 entry,FunctionCode &code,const 
         }
         // Inspect implicit writes as well. For example CDQ overwrites RDX
         // without mentioning it among the visible operands.
-        if (!saved.empty() || std::ranges::any_of(state,&Pointer::tracked)) {
+        const bool track_writes=!saved.empty() || std::ranges::any_of(state,&Pointer::tracked);
+        if (!track_writes) first_intact=no_entry_slot;
+        if (track_writes) {
             ZydisDecodedOperand args[ZYDIS_MAX_OPERAND_COUNT];
             const auto operands=data_operands(image,ip,op,args);
             if (!operands.data()) {
+                first_intact=no_entry_slot;
                 wrapper=false;
                 state={};
                 moved={};
@@ -3317,6 +3373,19 @@ void Project::bind_fields(const Image &image,U32 entry,FunctionCode &code,const 
             } else for (unsigned i=0;i<operands.size();++i) {
                 const auto &v=operands[i];
                 if (!(v.actions&ZYDIS_OPERAND_ACTION_MASK_WRITE)) continue;
+                if (first_intact!=no_entry_slot) {
+                    if (v.type==ZYDIS_OPERAND_TYPE_REGISTER && slot(v.reg.value)==slot(ZYDIS_REGISTER_RSP))
+                        first_intact=no_entry_slot;
+                    else if (v.type==ZYDIS_OPERAND_TYPE_MEMORY) {
+                        if (!frame_slot(v,ins.address_width) || v.mem.base!=ZYDIS_REGISTER_RSP ||
+                            !v.size || v.size>512 || v.size%8 || bit_string_index(ins,op.ops))
+                            first_intact=no_entry_slot;
+                        else {
+                            const std::int64_t after=v.mem.disp.value+v.size/8;
+                            first_intact=std::clamp(after,first_intact,no_entry_slot);
+                        }
+                    }
+                }
                 if (v.type==ZYDIS_OPERAND_TYPE_REGISTER && slot(v.reg.value)<16) {
                     const auto r=slot(v.reg.value);
                     state[r]={};

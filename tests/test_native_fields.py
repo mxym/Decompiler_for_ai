@@ -1333,7 +1333,101 @@ def check_literal_indices(exe, root):
         assert views[cmds[0]] == raw, views
 
 
+def check_sysv_entry_stack_fields(exe, root):
+    path=root/"incoming-balance.so"
+    env=dict(os.environ,DFA_CACHE=str(root/"cache"))
+    start=0x1030
+
+    def observe(code, expected, capture=None):
+        body=bytes.fromhex(code)
+        data=framed() # exact GNU FDE at +1030, no project or debug types
+        data[0x230:0x230+len(body)]=body
+        struct.pack_into("<i",data,0x334,len(body))
+        path.write_bytes(data)
+        cmd=f"fields {start:x}\nfunction-asm {start:x} 32\nfields {start:x}\n"
+        first,raw,repeat=map(json.loads,subprocess.check_output(
+            [exe,path,"--session-compact","--gpu=off"],env=env,input=cmd.encode(),timeout=30).splitlines())
+        assert first["lines"]==repeat["lines"] and not first["limited"] and not repeat["limited"] \
+            and not raw["limited"], (first,raw,repeat)
+        assert first["lines"]==[{"rva":start+off,"text":s} for off,s in expected], (code,first)
+        if capture is not None:
+            site,load,accesses=capture
+            ops={r["rva"]-start:r["text"] for r in raw["lines"]}
+            assert ops.get(site)==load and all(ops.get(k)==s for k,s in accesses),raw
+
+    root8="mem64[entry_rsp+0x8]+0x0"
+    load0=" load@+0x1030"
+    old=(9,"arg1+0x4 read32")
+    observe("48 8b 44 24 08 89 30 8b 00 03 47 04 c3",
+            [(5,root8+" read/write32 read@+1037"+load0),old],
+            (0,"mov rax, [rsp+0x08]",[(5,"mov [rax], esi"),(7,"mov eax, [rax]")]))
+    # The pointer slot is m64 in both cases; the visited pointee is m64 here.
+    # The capture and the consumer use a different register and displacement.
+    observe("4c 8b 5c 24 10 4d 8d 53 08 49 89 72 f8 49 8b 42 f8 c3",
+            [(9,"mem64[entry_rsp+0x10]+0x0 read/write64 read@+103d"+load0)],
+            (0,"mov r11, [rsp+0x10]",[(9,"mov [r10-0x08], rsi"),(13,"mov rax, [r10-0x08]")]))
+    # Both predecessors retain the same newly sampled value, by MOV or LEA.
+    observe("48 8b 44 24 08 85 d2 74 05 49 89 c2 eb 03 4c 8d 10 41 89 32 c3",
+            [(17,root8+" write32"+load0)])
+    # A write disjoint from the incoming slot does not taint it.
+    observe("89 44 24 fc 48 8b 44 24 08 89 30 c3",[(9,root8+" write32 load@+0x1034")])
+
+    # A later slot store never rewrites the RAX value already sampled.
+    # Only the reload before an intervening may-alias write keeps RDX.
+    observe("48 8b 44 24 08 48 89 54 24 08 89 30 48 8b 4c 24 08 89 31 c3",
+            [(10,root8+" write32"+load0)])
+    observe("48 8b 44 24 08 48 89 54 24 08 48 8b 4c 24 08 89 30 89 31 c3",
+            [(15,root8+" write32"+load0),(17,"arg3+0x0 write32")])
+
+    # A real backwards cursor walk still tracks the existing register
+    # array. The explicit stack load and its distinct plain read are raw.
+    cursor="31 c0 eb 08 48 83 c7 20 ff ce 74 05 8b 47 18 eb f3 c3"
+    observe("4c 8b 54 24 08 45 8b 0a "+cursor,[(20,"arg1[i*32]+0x18 read32")],
+            (0,"mov r10, [rsp+0x08]",[(5,"mov r9d, [r10]"),(20,"mov eax, [rdi+0x18]")]))
+    observe("48 8b 7c 24 08 "+cursor,[],
+            (0,"mov rdi, [rsp+0x08]",[(17,"mov eax, [rdi+0x18]"),(20,"jmp +0x1039")]))
+
+    # A stack-root value is not promoted through either half of SIB.
+    # The preexisting argument base and ordinary register index still show.
+    observe("48 8b 44 24 08 8b 04 38 c3",[],
+            (0,"mov rax, [rsp+0x08]",[(5,"mov eax, [rax+rdi*1]")]))
+    observe("48 8b 44 24 08 8b 04 07 c3",[(5,"arg1[rax]+0x0 read32")],
+            (0,"mov rax, [rsp+0x08]",[(5,"mov eax, [rdi+rax*1]")]))
+    observe("48 8b 44 24 08 31 c9 8b 04 01 c3",[],
+            (0,"mov rax, [rsp+0x08]",[(7,"mov eax, [rcx+rax*1]")]))
+
+    # Masked scalar read and conditional store have the same nominal
+    # m64 address as the two plain MOVSDs. Only the plain effects qualify.
+    observe("48 8b 44 24 08 62 f1 ff 89 10 08 62 f1 ff 09 11 00 f2 0f 11 00 f2 0f 10 08 c3",
+            [(17,root8+" read/write64 read@+1045"+load0)],
+            (0,"mov rax, [rsp+0x08]",[(5,"vmovsd xmm1 {k1} {z}, [rax]"),
+                                       (11,"vmovsd [rax] {k1}, xmm0"),
+                                       (17,"movsd [rax], xmm0"),(21,"movsd xmm1, qword ptr [rax]")]))
+
+    for code in (
+        # An arbitrary write through an entry register may hit the slot.
+        "89 37 48 8b 44 24 08 89 30 c3",
+        # This partial store overlaps the slot exactly on its high dword.
+        "89 44 24 0c 48 8b 44 24 08 89 30 c3",
+        # Unknown frame coordinate, an address-size override, and a narrow load.
+        "48 89 e1 48 83 e4 f0 48 8b 44 24 08 89 30 48 89 cc c3",
+        "67 48 8b 44 24 08 89 30 c3",
+        "8b 44 24 08 89 30 c3",
+        # An explicit partial register write or an implicit wide write.
+        "48 8b 44 24 08 88 c8 89 30 c3",
+        "48 8b 44 24 08 48 f7 e1 89 30 c3",
+        # Different pointer on a later path: no definite joined base.
+        "48 8b 44 24 08 85 d2 74 03 48 89 f8 89 30 c3",
+        # The sampled slot is before an unrecognizable target CALL.
+        "48 8b 44 24 08 e8 e6 ff ff ff 89 30 c3",
+    ):
+        # Preserve whatever conventional entry registers were independently
+        # observed; at most the arbitrary-alias case has one original row.
+        observe(code,[(0,"arg1+0x0 write32")] if code.startswith("89 37") else [])
+
+
 def check(exe, root):
+    check_sysv_entry_stack_fields(exe, root)
     check_literal_indices(exe, root)
     check_index_choices(exe, root)
     check_indexed_objects(exe, root)
