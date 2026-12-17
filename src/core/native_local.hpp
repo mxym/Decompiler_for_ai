@@ -79,6 +79,7 @@ struct OriginScan {
     unsigned xmm_lanes=0;
     bool pending_base = false;
     bool first_write_only = false;
+    bool select_literal_complement = false;
     bool possible_return = false;
     bool expand_select = true;
     bool expand_operands = true;

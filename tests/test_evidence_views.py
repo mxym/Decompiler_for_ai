@@ -2237,6 +2237,42 @@ def check(exe, root):
         assert len(raw["lines"])==1 and "xchg" in str(raw) and "entry " not in str(raw["lines"]),raw
     assert "partial register write" in str(query(f"--origin={addr[4]+3:x},rcx"))
 
+    # The false select arm keeps one exact byte definition and the other
+    # bits from a different instruction. CMP writers and roles stay distinct.
+    variants=[
+        ("31 c0 39 ca 0f 95 c0 39 da 0f 45 c3", "bits 8..31 from +0x1005: xor eax, eax", "defines bits 0..7"),
+        ("b8 ef cd ab 89 b4 7f 39 da 0f 44 c3", "bits 0..7 and 16..31 from +0x1005: mov eax", "defines bits 8..15"),
+        ("b8 ef cd ab 89 66 b8 22 11 39 da 0f 45 c3", "bits 16..31 from +0x1005: mov eax", "defines bits 0..15"),
+        ("31 c0 88 dc b0 01 39 da 0f 45 c3", None, None),
+        ("01 d0 b0 01 39 da 0f 45 c3", None, None),
+    ]
+    for hex_code,older,later in variants:
+        code=bytes.fromhex("bb 00 00 00 00 "+hex_code)
+        data,addr=program([code+b"\xc3"])
+        path.write_bytes(data)
+        ret=addr[0]+len(code)
+        full,again=session(f"origin {ret:x},eax\norigin {ret:x},eax\n")
+        assert full==again and not full["limited"],(full,again)
+        rows=[row["text"] for row in full["lines"]]
+        if older:
+            assert any("if false:" in text and older in text and later in text for text in rows),full
+            assert "unresolved" not in full["scope"],full
+        else:
+            assert "unresolved" in full["scope"] and not any("defines bits" in text for text in rows),full
+        if hex_code==variants[0][0]:
+            assert any(row["rva"]==addr[0]+9 and "flags@+0x1007: cmp" in row["text"] for row in full["lines"]),full
+            assert any(row["rva"]==addr[0]+12 and row["text"].startswith("flags:") for row in full["lines"]),full
+            prefix,tail,explicit,exact,five,six,raw,wide=session(f"origin {ret:x},eax 3\nnext\n"
+                f"origin {ret:x},eax 1 3\norigin {ret:x},eax 4\n"
+                f"origin {ret:x},eax 5\norigin {ret:x},eax 6\nasm {addr[0]+9:x} 1\norigin {ret:x},rax\n")
+            assert prefix["limited"] and prefix["next_skip"]==3 and prefix["lines"]==full["lines"][:3],prefix
+            assert not tail["limited"] and tail["lines"]==explicit["lines"]==full["lines"][3:],(tail,explicit)
+            assert len(raw["lines"])==1 and raw["lines"][0]["rva"]==addr[0]+9 and not any(
+                "defines bits" in row["text"] for row in raw["lines"]),raw
+            assert len(tail["lines"])==1 and "flags@+0x1007:" in tail["lines"][0]["text"],tail
+            assert exact==five==six==full,(exact,five,six,full)
+            assert "unresolved" in wide["scope"] and not any("defines bits" in row["text"] for row in wide["lines"]),wide
+
 
 if __name__=="__main__":
     with tempfile.TemporaryDirectory() as directory:

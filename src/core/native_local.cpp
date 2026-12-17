@@ -1584,10 +1584,15 @@ void select_sources(NativeAnswer &out,const Decoder &decoder,const Image &image,
                     bool reaches_entry,unsigned limit,OriginScan *origin,ZydisRegister wanted) {
     const auto &src=item.op[1], &dst=item.op[0];
     bool incomplete=false;
+    bool outer_flags=false;
     auto input=[&](std::string_view label,ZydisRegister r) {
         OriginScan arm;
         arm.expand_select=false;
         arm.expand_operands=!origin || origin->expand_operands;
+        if (outer_flags && label=="if false: " && origin && origin->expand_returns && !origin->callee_entry &&
+            !origin->operand_inputs && reaches_entry && src.type==ZYDIS_OPERAND_TYPE_REGISTER &&
+            dst.reg.value==ZYDIS_REGISTER_EAX && wanted==dst.reg.value)
+            arm.select_literal_complement=true;
         incomplete|=trace_input(out,image,entry,ip,prior,reaches_entry,limit,label,r,arm,origin);
     };
     const auto bits=std::min<unsigned>(dst.size,ZydisRegisterGetWidth(ZYDIS_MACHINE_MODE_LONG_64,wanted));
@@ -1597,6 +1602,7 @@ void select_sources(NativeAnswer &out,const Decoder &decoder,const Image &image,
         input("both: ",old);
     } else {
         if (auto flags=flag_producer(image,item.ins,prior)) {
+            outer_flags=true;
             comparison_inputs(decoder,image,entry,prior,reaches_entry,*flags);
             flags->text.insert(0,"flags: ");
             append_input(out,std::move(*flags),limit);
@@ -2463,6 +2469,18 @@ NativeAnswer local_query(const Image &image, NativeMode mode, std::uint32_t begi
         }
         if (out.scope.find("caller stack value unresolved")==out.scope.npos) out.scope+="; caller stack value unresolved";
     };
+    struct PartialComplement {
+        unsigned first,bits;
+        std::optional<ZydisDecodedInstruction> condition;
+        unsigned condition_pos;
+    };
+    std::optional<PartialComplement> partial;
+    std::optional<std::uint32_t> complement_later;
+    if (origin && origin->select_literal_complement) complement_later=use;
+    auto unresolved_complement=[&] {
+        origin->uncertain=true;
+        out.scope+="; additional sources unresolved";
+    };
     bool need_dword_definition=false;
     for (unsigned nback = 0; nback < seen; ++nback) {
         const auto pos=seen-1-nback;
@@ -2477,6 +2495,55 @@ NativeAnswer local_query(const Image &image, NativeMode mode, std::uint32_t begi
         const auto kind=item.ins.meta.category;
         if (need_dword_definition && (kind==ZYDIS_CATEGORY_CALL || kind==ZYDIS_CATEGORY_COND_BR ||
             kind==ZYDIS_CATEGORY_UNCOND_BR || kind==ZYDIS_CATEGORY_RET || opaque(item.ins))) return out;
+        if (complement_later) {
+            const auto category=item.ins.meta.category;
+            const bool sequential=*complement_later>=previous && *complement_later-previous==item.ins.length &&
+                category!=ZYDIS_CATEGORY_CALL && category!=ZYDIS_CATEGORY_RET &&
+                category!=ZYDIS_CATEGORY_COND_BR && category!=ZYDIS_CATEGORY_UNCOND_BR && !opaque(item.ins);
+            if (sequential) complement_later=previous;
+            else if (partial) {
+                unresolved_complement();
+                return out;
+            } else complement_later.reset();
+        }
+        if (partial) {
+            unsigned writers=0;
+            for (unsigned i=0; i<item.ins.operand_count; ++i)
+                writers+=writes(item.op[i],root);
+            if (!writers) continue;
+            const auto &dst=item.op[0], &src=item.op[1];
+            const auto m=item.ins.mnemonic;
+            const bool literal=item.ins.encoding==ZYDIS_INSTRUCTION_ENCODING_LEGACY &&
+                item.ins.operand_count_visible==2 && writers==1 &&
+                dst.type==ZYDIS_OPERAND_TYPE_REGISTER && dst.reg.value==wanted &&
+                ((m==ZYDIS_MNEMONIC_MOV && dst.actions==ZYDIS_OPERAND_ACTION_WRITE &&
+                  src.type==ZYDIS_OPERAND_TYPE_IMMEDIATE) ||
+                 (m==ZYDIS_MNEMONIC_XOR && dst.actions==ZYDIS_OPERAND_ACTION_READWRITE &&
+                  src.type==ZYDIS_OPERAND_TYPE_REGISTER && src.reg.value==wanted));
+            if (!literal) {
+                unresolved_complement();
+                return out;
+            }
+            std::optional<NativeLine> flags;
+            if (partial->condition) {
+                flags=flag_producer(image,*partial->condition,history.first(partial->condition_pos));
+                if (!flags) {
+                    unresolved_complement();
+                    return out;
+                }
+            }
+            const auto last=partial->first+partial->bits-1;
+            std::string upper=partial->first ? "bits 0.."+std::to_string(partial->first-1)+" and " : "bits ";
+            upper+=std::to_string(last+1)+"..31";
+            // Origin evidence is paginated after analysis. Keep both
+            // independent definitions and any flags on one physical row.
+            auto &line=out.lines.back().text;
+            line+=" ; defines bits "+std::to_string(partial->first)+".."+std::to_string(last);
+            if (flags) line+=" ; flags@+0x"+hex_rva(flags->rva)+": "+flags->text;
+            line+=" ; "+upper+" from +0x"+hex_rva(previous)+": "+
+                decoder.format(item,image.pe.image_base+previous);
+            return out;
+        }
         if (item.ins.meta.category == ZYDIS_CATEGORY_CALL) {
             if (call_to_next(item.ins)) {
                 if (root!=ZYDIS_REGISTER_RSP) continue;
@@ -2746,6 +2813,21 @@ NativeAnswer local_query(const Image &image, NativeMode mode, std::uint32_t begi
                 if (src.type==ZYDIS_OPERAND_TYPE_REGISTER && src.actions==ZYDIS_OPERAND_ACTION_READ &&
                     src.reg.value>=ZYDIS_REGISTER_XMM0 && src.reg.value<=ZYDIS_REGISTER_XMM15)
                     *origin->vector_copy=OriginScan::VectorCopy{pos,static_cast<unsigned>(xmm_id(src.reg.value))};
+            }
+            if (complement_later && wanted==ZYDIS_REGISTER_EAX && !origin->first_write_only &&
+                !supplies_base && out.lines.size()==1 && root!=ZYDIS_REGISTER_RSP && n==0 && width==32 && op.actions==ZYDIS_OPERAND_ACTION_WRITE &&
+                (op.size==8 || op.size==16) && ZydisRegisterGetWidth(ZYDIS_MACHINE_MODE_LONG_64,op.reg.value)==op.size &&
+                item.ins.encoding==ZYDIS_INSTRUCTION_ENCODING_LEGACY) {
+                const bool condition=item.ins.meta.category==ZYDIS_CATEGORY_SETCC && item.ins.operand_count_visible==1;
+                const bool literal=m==ZYDIS_MNEMONIC_MOV && item.ins.operand_count_visible==2 &&
+                    item.op[1].type==ZYDIS_OPERAND_TYPE_IMMEDIATE;
+                const bool high=op.reg.value>=ZYDIS_REGISTER_AH && op.reg.value<=ZYDIS_REGISTER_BH;
+                if ((condition || literal) &&
+                    register_part(wanted,op.size,high ? 1 : 0)==op.reg.value) {
+                    partial.emplace(PartialComplement{high ? 8u : 0u,op.size,
+                        condition ? std::optional{item.ins} : std::nullopt,pos});
+                    break;
+                }
             }
             if (op.actions & ZYDIS_OPERAND_ACTION_CONDWRITE || (op.size<width && op.size!=32)) {
                 if ((!origin || (!origin->first_write_only && origin->expand_select)) && n==0 &&
@@ -3067,6 +3149,10 @@ NativeAnswer local_query(const Image &image, NativeMode mode, std::uint32_t begi
             }
             return out;
         }
+    }
+    if (partial) {
+        unresolved_complement();
+        return out;
     }
     if (need_dword_definition) return out;
     if (reaches_entry) {
