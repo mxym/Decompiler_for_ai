@@ -2986,6 +2986,30 @@ std::optional<SharedPrefix> shared_prefix(const Image &image,const FunctionCode 
     return SharedPrefix{std::move(common),std::move(guard),capture ? std::move(test) : std::string{}};
 }
 
+enum class Fp64ComparisonInput : std::uint8_t { Unproved, Register, RipMemory };
+
+Fp64ComparisonInput fp64_comparison_input(const FunctionOp &op) {
+    using Input=Fp64ComparisonInput;
+    const auto &ins=op.ins;
+    if (scalar_compare_width(ins.mnemonic)!=64 || ins.encoding!=ZYDIS_INSTRUCTION_ENCODING_LEGACY ||
+        (ins.attributes&(special_prefix|ZYDIS_ATTRIB_HAS_SEGMENT)) || !visible_data(ins) ||
+        ins.operand_count_visible!=2 || op.names || op.non_branch_entry || !xmm_operand(op.ops[0]))
+        return Input::Unproved;
+    const auto &src=op.ops[1];
+    if (xmm_operand(src)) return Input::Register;
+    if (ins.address_width!=64 || ins.raw.disp.size!=32 ||
+        src.type!=ZYDIS_OPERAND_TYPE_MEMORY || src.size!=64 || src.actions!=ZYDIS_OPERAND_ACTION_READ ||
+        src.mem.type!=ZYDIS_MEMOP_TYPE_MEM || src.mem.base!=ZYDIS_REGISTER_RIP ||
+        src.mem.index!=ZYDIS_REGISTER_NONE || src.mem.segment!=ZYDIS_REGISTER_DS)
+        return Input::Unproved;
+    return Input::RipMemory;
+}
+
+bool comparison_file_context(const FunctionCode &code) {
+    return !code.windowed && !code.fragment && !code.overlap && code.partial.empty() &&
+           code.guard_entries_known();
+}
+
 void compact_labels(const Image &image,const FunctionCode &code,FunctionBody &body,CallFlags &proof) {
     if (image.project && image.project->has_comments()) return;
     if (!code.has_targets && !body.inline_assembly &&
@@ -3093,7 +3117,12 @@ void compact_labels(const Image &image,const FunctionCode &code,FunctionBody &bo
                 row.op=nullptr;
                 row.text=set ? dst+"="+(capture ? test : "("+test+")") :
                     dst+"=("+test+" ? "+reg(op.ops[1].reg.value)+" : "+(seeded ? other : dst)+")";
-                index[i+distance]=body.rows.size()+body.alternatives.size();
+                const auto row_id=body.rows.size()+body.alternatives.size();
+                if (set && distance==1 && !capture && image.is_elf() && !image.project &&
+                    comparison_file_context(code) &&
+                    fp64_comparison_input(*label.op)==Fp64ComparisonInput::RipMemory)
+                    body.file_compare_sets.push_back(row_id);
+                index[i+distance]=row_id;
                 body.alternatives.push_back(std::move(row));
                 if (seeded) ++i;
                 stores=true;
@@ -3669,6 +3698,54 @@ std::string render_condition(const Image &image, const FunctionCode &code, const
     if (row.region==RegionForm::ContinueIf) return result+"continue";
     return result + (guard || loop || row.region==RegionForm::Taken || row.region==RegionForm::ElseIf ?
                      "{" : transfer(op, compact));
+}
+
+// Only annotate a row with one unambiguous original m64 read.
+// A grouped branch must still own every comparison in execution order.
+std::optional<NativeSymbols::FileScalar> comparison_file_scalar(
+    const Image &image,const FunctionCode &code,const FunctionBody &body,
+    const BodyRow &row,std::size_t row_id) {
+    using Input=Fp64ComparisonInput;
+    if (row.compact_count!=1 || row.count!=1 || row.compact_label || !comparison_file_context(code))
+        return {};
+    auto at=code.ops.find(row.rva), end=code.ops.end(), read=end;
+    if (at==end) return {};
+    if (row.kind==BodyRowKind::Text) {
+        // The folded SETcc row already uses the decoded writer's PC.
+        // Another text row at that PC is not evidence for this read.
+        if (!std::binary_search(body.file_compare_sets.begin(),body.file_compare_sets.end(),row_id) ||
+            fp64_comparison_input(at->second)!=Input::RipMemory || code.transfers.contains(at->first))
+            return {};
+        read=at;
+    } else {
+        if (row.kind!=BodyRowKind::Condition || !row.op || row.has_action()) return {};
+        const auto &owner=*row.op;
+        if (owner.compare_back || owner.inline_guard || !owner.comparisons || owner.comparisons>4 ||
+            owner.pair!=FunctionOp::Single) return {};
+        for (unsigned i=0;i<owner.comparisons;++i) {
+            if (code.transfers.contains(at->first)) return {};
+            const auto input=fp64_comparison_input(at->second);
+            if (input==Input::Unproved || (input==Input::RipMemory && read!=end)) return {};
+            if (input==Input::RipMemory) read=at;
+            const auto cmp=at++;
+            if (at==end || at->second.incoming || at->second.non_branch_entry ||
+                std::uint64_t(cmp->first)+cmp->second.ins.length!=at->first ||
+                at->second.ins.meta.category!=ZYDIS_CATEGORY_COND_BR ||
+                !float_outcomes(at->second.ins.mnemonic)) return {};
+            if (i+1==owner.comparisons) {
+                if (&at->second!=row.op) return {};
+            } else {
+                const auto j=at++;
+                if (at==end || at->second.incoming ||
+                    std::uint64_t(j->first)+j->second.ins.length!=at->first) return {};
+            }
+        }
+    }
+    if (read==end || !image.symbols->scalar_candidate(image)) return {};
+    const auto &[ip,op]=*read;
+    if (auto target=xref::static_address(image,ip,op.ins,op.ops[1]))
+        return image.symbols->file_scalar(image,*target,op.ops[1].size);
+    return {};
 }
 
 std::string render_select(const Image &image,const FunctionCode &code,const BodyRow &row,bool compact) {
@@ -5416,6 +5493,11 @@ NativeAnswer body_page(const Image &image, const FunctionCode &code, FunctionBod
                 if (auto at=xref::static_address(image,row.rva,row.op->ins,src))
                     if (auto value=image.symbols->file_scalar(image,*at,src.size))
                         line.text.append(" /* file ").append(value->literal).append(" */");
+            } else if (mode==NativeMode::Explain && !format.terse && !image.project && image.is_elf() &&
+                       (row.kind==BodyRowKind::Condition ||
+                        (row.kind==BodyRowKind::Text && grouped && !body.file_compare_sets.empty()))) {
+                if (auto value=comparison_file_scalar(image,code,body,row,grouped ? body.compact_rows[i] : i))
+                    line.text.append(" /* file ").append(value->literal).append(" */");
             }
         };
         auto &action=brief_calls && row.has_action() ? body.compact_at(row.inline_action-1) : row;

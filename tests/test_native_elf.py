@@ -440,6 +440,107 @@ def check_scalar_elf(exe, path, env, query):
                 assert "/* file" not in str(full) and brief == again == old_shape
 
 
+def check_scalar_compare_elf(exe, path, env, query):
+    def make(*, assign=True, wide=True, quiet=False, two_reads=False):
+        # Relative addresses and synthetic markup are local to the test.
+        # The ordinary numerical guard is never executed.
+        data = scalar_elf(64 if wide else 32)
+        typ = "<d" if wide else "<f"
+        struct.pack_into(typ, data, 0x2010, 0.5)
+        struct.pack_into(typ, data, 0x2018, 256.0)
+        lower = bytes.fromhex("66 0f 2f c8" if wide else "0f 2f c8")
+        threshold = bytes.fromhex("f2 0f 10 0d" if wide else "f3 0f 10 0d")
+        compare = (b"\x66" if wide else b"") + bytes((15, 46 if quiet else 47, 5))
+        code = bytearray()
+        jumps = []
+
+        def read(op, at):
+            disp = at - (0x1000 + len(code) + len(op) + 4)
+            code.extend(op + struct.pack("<i", disp))
+
+        def branch(opcode):
+            jumps.append(len(code) + 1)
+            code.extend(bytes((opcode, 0)))
+
+        if not two_reads:
+            read(threshold, 0x2010)
+        code.extend(bytes.fromhex("31 c0" if assign else "83 c8 ff"))
+        if two_reads:
+            read(compare, 0x2010)
+            branch(0x72)
+        else:
+            code.extend(lower)
+            branch(0x77)
+        upper = 0x1000 + len(code)
+        read(compare, 0x2018)
+        if assign:
+            code.extend(bytes.fromhex("0f 96 c0"))
+        else:
+            branch(0x77)
+            code.extend(bytes.fromhex("89 0f 31 c0"))
+        for j in jumps:
+            code[j] = len(code) - j - 1
+        code.append(0xc3)
+        assert len(code) <= 32
+        data[0x1000:0x1000+len(code)] = code
+        for table in (0x400, 0x500):
+            struct.pack_into("<Q", data, table+24+16, len(code))
+        return data, upper
+
+    suffix = " /* file 256 */"
+    for assign, quiet in ((True, False), (False, True)):
+        data, upper = make(assign=assign, quiet=quiet)
+        path.write_bytes(data)
+        ordinary = query("--explain=1000")
+        body = "\n".join(row["text"] for row in ordinary["lines"]).splitlines()
+        notes = [s for s in body if suffix in s]
+        assert len(notes) == 1, ordinary
+        annotated = notes[0]
+        upper_term = "xmm0.f64 > f64[image+0x2018]"
+        assert not ordinary["limited"] and "/* file 0.5 */" in str(ordinary), ordinary
+        assert str(ordinary).count(suffix) == 1 and upper_term in annotated, ordinary
+        if assign:
+            assert annotated.strip() == "al=(!("+upper_term+"))"+suffix, ordinary
+        else:
+            lower_term = "xmm1.f64 > xmm0.f64"
+            preamble = ["xmm1={f64[image+0x2010]} /* file 0.5 */", "eax|=-1"]
+            # Both forms execute the upper read only if the lower comparison
+            # did not reject. An unordered comparison is not an ordered <=.
+            guarded = preamble + ["if (!("+lower_term+") && !("+upper_term+")) {"+suffix,
+                                  " [rdi]=ecx", " eax=0", "}", "ret"]
+            early = preamble + ["if ("+lower_term+" || "+upper_term+") ret"+suffix,
+                                "[rdi]=ecx", "eax=0", "ret"]
+            assert body == guarded or body == early, ordinary
+        raw = query("--function-asm=1000")
+        cmp, = [row for row in raw["lines"] if row["rva"] == upper]
+        assert cmp["text"].startswith("ucomisd " if quiet else "comisd ") and "/* file" not in str(raw), raw
+        one = query("--explain=1000", "--native-limit=1", f"--native-skip={body.index(annotated)}")
+        assert one["lines"][0]["text"].strip() == annotated.strip(), one
+        if assign:
+            assert one["lines"][0]["rva"] == upper, one
+        assert "/* file" not in str(query("--decompile=1000"))
+        out = subprocess.check_output([exe, path, "--session-compact", "--gpu=off"],
+                                      input=b"explain 1000\n", timeout=30, env=env)
+        assert b"/* file" not in out and b"0x2018" in out, out
+
+        # Exceptional payload and relocated bytes are rejected by the
+        # same loader proof, without replacing the actual read operand.
+        for at, val in ((0x2018, 0x7ff8000000000001), (0x2040, 0x2018)):
+            unmapped = bytearray(data)
+            struct.pack_into("<Q", unmapped, at, val)
+            path.write_bytes(unmapped)
+            escaped = query("--explain=1000")
+            assert upper_term in str(escaped) and suffix not in str(escaped), escaped
+            if at == 0x2018:
+                assert "/* file 0.5 */" in str(escaped), escaped
+
+    for data, term in ((make(wide=False)[0], "f32[image+0x2018]"),
+                       (make(assign=False, two_reads=True)[0], "f64[image+0x2018]")):
+        path.write_bytes(data)
+        ordinary = query("--explain=1000")
+        assert term in str(ordinary) and suffix not in str(ordinary), ordinary
+
+
 def check(exe, root):
     path = root / "invoice.elf"
     env = dict(os.environ, DFA_CACHE=str(root / "cache"))
@@ -454,6 +555,7 @@ def check(exe, root):
         return json.loads(result.stdout)
 
     check_scalar_elf(exe, path, env, query)
+    check_scalar_compare_elf(exe, path, env, query)
     for base in (0x400000, 0, 0x7ff700000000):
         path.write_bytes(image(base))
         assert query("--header")["entry_va"] == base + 0x1000

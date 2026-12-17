@@ -353,6 +353,9 @@ struct FunctionBody {
     // Rows moved into a conditional keep their physical RVA and a
     // different indentation. The address-ordered view stays untouched.
     std::vector<BodyRow> alternatives;
+    // Alternative row IDs with an adjacent, decoded m64 compare folded
+    // into a SETcc text row. The row's own RVA is the comparison PC.
+    std::vector<std::size_t> file_compare_sets;
     BodyRow &compact_at(std::size_t index) {
         return index<rows.size() ? rows[index] : alternatives[index-rows.size()];
     }
