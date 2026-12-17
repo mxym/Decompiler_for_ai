@@ -661,6 +661,7 @@ struct FunctionHistory {
         // conditional exit. Only seed the original in-function edges.
         code.has_targets=!src.switches.empty() || !src.jumps.empty();
         code.back_edge=src.back_edge;
+        code.prefix_landing=src.prefix_landing;
         code.switch_edges_closed=src.switch_edges_closed;
         code.switches=src.switches;
         code.transfers=src.transfers;

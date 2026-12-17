@@ -1212,6 +1212,68 @@ def check_physical_rdx_source(exe, tmp):
         assert got[0]==got[1],(case,got)
 
 
+def check_entry_copies_before_late_loop(exe, tmp):
+    # Two independently owned callers transfer distinct entry values to the
+    # exact same numeric leaf. In the second caller only, make a route back
+    # to the copy/actual E8: that must not borrow the first site's proof.
+    roots = (0x1000, 0x1080)
+    leaf = 0x1040
+    target = bytes.fromhex("4889f8 4801f0 4801d0 4801c8 c3")
+
+    def caller(i, variant):
+        root = roots[i]
+        body = bytes.fromhex("53 4889f2 be10000000")
+        writer = root + len(body)
+        body += bytes.fromhex("4c89c1" if i == 0 else "4c89c9")
+        body += bytes.fromhex("4889fb 4883ec10")
+        site = root + len(body)
+        body += jump(b"\xe8", site, leaf)
+        if variant == "local-call":
+            body += jump(b"\xe8", root + len(body), writer)
+        body += bytes.fromhex("b902000000")
+        latch = root + len(body)
+        landing = {"writer": writer, "site": site}.get(variant, latch)
+        body += bytes.fromhex("ffc9") + jump(bytes.fromhex("0f85"), latch + 2, landing)
+        body += bytes.fromhex("4883c410 5b c3")
+        return body, site
+
+    def show(answer):
+        return "\n".join(row["text"] for row in answer["lines"])
+
+    for variant in ("late", "local-call", "writer", "site"):
+        first, ip0 = caller(0, "late")
+        second, ip1 = caller(1, variant)
+        data = framed([(roots[0], first, ""), (leaf, target, ""), (roots[1], second, "")])
+        # framed() starts with one short executable LOAD. Include both
+        # independent FDEs' complete backed code in that same segment.
+        struct.pack_into("<QQ", data, 64 + 56 + 32, 0x80 + len(second), 0x80 + len(second))
+        path = tmp / ("entry-copy-late-loop-" + variant + ".elf")
+        path.write_bytes(data)
+        for mode, order in (("--session", (0, 1, 0)), ("--session-compact", (1, 0, 1))):
+            sites = (ip0, ip1)
+            commands = []
+            for i in order:
+                commands.extend((f"explain {roots[i]:x}", f"asm {sites[i]:x} 1"))
+            p = subprocess.run([exe, path, mode, "--gpu=off"],
+                               input="\n".join(commands) + "\n", text=True,
+                               capture_output=True, check=True, timeout=20)
+            assert not p.stderr, (variant, mode, p.stderr)
+            pages = list(map(json.loads, p.stdout.splitlines()))
+            assert len(pages) == 6, p.stdout
+            assert pages[0]["lines"] == pages[4]["lines"], p.stdout
+            assert pages[0]["limited"] == pages[4]["limited"], p.stdout
+            for j, i in enumerate(order):
+                page, raw = pages[2*j:2*j+2]
+                ins = raw["lines"][0]
+                assert ins["rva"] == sites[i] and ins["text"].startswith("call ") and "1040" in ins["text"],p.stdout
+                picks = [line.strip() for line in show(page).splitlines() if "sub_1040(" in line]
+                assert len(picks) == 1, (variant, mode, p.stdout)
+                if not i or variant == "late":
+                    assert picks[0] == f"sub_1040(rdi,16,rdx=entry.rsi,rcx=entry.r{8+i})",p.stdout
+                else:
+                    assert picks[0] == "sub_1040(rdi,rsi,rdx,rcx)",p.stdout
+
+
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as tmp:
         exe = Path(sys.argv[1]).resolve()
@@ -1229,4 +1291,5 @@ if __name__ == "__main__":
         check_conditional_scalar_return_sources(exe, Path(tmp))
         check_projected_contextual_result(exe, Path(tmp))
         check_paid_entry_copies(exe, Path(tmp))
+        check_entry_copies_before_late_loop(exe, Path(tmp))
         check_physical_rdx_source(exe, Path(tmp))

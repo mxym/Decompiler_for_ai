@@ -249,6 +249,9 @@ struct FunctionCode {
     bool fragment = false;
     bool windowed = false;
     bool has_targets = false, back_edge = false;
+    // Earliest linked backward branch or in-owner CALL landing.
+    // Zero is unknown; MAX means no witnessed backward branch or local CALL.
+    std::uint32_t prefix_landing=UINT32_MAX;
     bool overlap = false;
     enum class Breakpoints : std::uint8_t { Unknown, Final, Rejoined };
     Breakpoints breakpoints = Breakpoints::Unknown;

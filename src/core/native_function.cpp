@@ -277,10 +277,21 @@ void link_targets(FunctionCode &code) {
             if (target<=source) code.back_edge=true;
         }
     for (auto &[ip, op] : code.ops) {
+        const auto category=op.ins.meta.category;
+        const bool branch=category==ZYDIS_CATEGORY_COND_BR || category==ZYDIS_CATEGORY_UNCOND_BR;
+        const bool call=category==ZYDIS_CATEGORY_CALL;
+        const bool transfer=branch || call;
+        if (transfer && (!op.direct || !op.ins.raw.imm[0].is_relative))
+            code.prefix_landing=0;
         if (!op.direct)
             continue;
         const auto target = code.ops.find(*op.direct);
+        if (transfer && target==code.ops.end() && code.bound && *op.direct>=code.ops.begin()->first &&
+            *op.direct<*code.bound)
+            code.prefix_landing=0;
         if (target != code.ops.end()) {
+            if (call || (branch && *op.direct<=ip))
+                code.prefix_landing=std::min(code.prefix_landing,*op.direct);
             op.destination = &target->second;
             ++op.destination->incoming;
             if (op.ins.meta.category!=ZYDIS_CATEGORY_COND_BR && op.ins.meta.category!=ZYDIS_CATEGORY_UNCOND_BR)
@@ -6740,6 +6751,7 @@ bool retain_entry_prefix(std::uint32_t entry,FunctionCode &code) {
     code.switches.clear();
     code.jumps.clear();
     code.has_targets=code.back_edge=false;
+    code.prefix_landing=UINT32_MAX;
     return true;
 }
 

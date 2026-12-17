@@ -1690,6 +1690,22 @@ void observed_calls(const Image &image,FunctionCode &code,FunctionBody &body,U32
             nearby_call_literals(image,code,call->first,used,candidates,physical_literal_work) :
             FunctionCode::KnownCall::Literals{};
         U32 entry_copies=0;
+        bool sealed_prefix=false;
+        if (code.back_edge && candidates && literal_checks && !input.encoded && !input.required &&
+            !open_caller && !image.project && !code.automatic_types && image.is_elf() && image.sysv_abi() &&
+            code.prefix_landing!=UINT32_MAX && code.prefix_landing>call->first &&
+            code.bound && *code.bound>entry && code.partial.empty() &&
+            !code.inferred && !code.fragment && !code.windowed && !code.overlap && !code.resume_rva &&
+            code.transfers.empty() && code.jumps.empty() && code.switches.empty() &&
+            code.ops.begin()->first==entry &&
+            std::uint64_t(code.ops.rbegin()->first)+code.ops.rbegin()->second.ins.length<=*code.bound) {
+            // This does not make a loop analyzable. It lets the ordinary
+            // reaching-copy proof examine an unchanged prefix that the
+            // linked late loop cannot enter.
+            const auto owner=image.runtime_piece(entry);
+            sealed_prefix=owner && owner->entry==entry && owner->begin==entry && owner->end==*code.bound &&
+                          image.contiguous_code(entry,*code.bound-entry);
+        }
         for (unsigned i=0;i<input.count && candidates && (literal_checks || nearby.mask);++i) {
             const auto mask=1u<<i;
             if (!(candidates&mask)) continue;
@@ -1710,7 +1726,7 @@ void observed_calls(const Image &image,FunctionCode &code,FunctionBody &body,U32
                 !(op.ins.attributes&(ZYDIS_ATTRIB_HAS_BND|ZYDIS_ATTRIB_HAS_NOTRACK|
                                      ZYDIS_ATTRIB_HAS_BRANCH_TAKEN|ZYDIS_ATTRIB_HAS_BRANCH_NOT_TAKEN)) &&
                 !open_caller && !image.project && !code.automatic_types && image.is_elf() && image.sysv_abi() &&
-                !code.inferred && !code.overlap && !code.back_edge && code.bound && !code.resume_rva &&
+                !code.inferred && !code.overlap && (!code.back_edge || sealed_prefix) && code.bound && !code.resume_rva &&
                 code.ops.begin()->first==entry && code.transfers.empty() &&
                 code.jumps.empty() && code.switches.empty();
             const auto n=nearby.mask&mask ?
