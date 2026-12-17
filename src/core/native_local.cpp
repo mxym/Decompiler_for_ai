@@ -3820,7 +3820,15 @@ static NativeAnswer local_query_body(const Image &image, NativeMode mode, std::u
                 return out;
             }
             if (const auto ext = accumulator_extension(m); ext.source != ZYDIS_REGISTER_NONE) {
-                wanted = ext.source;
+                // CBW/CWDE/CDQE copy the input-covered low bits
+                // unchanged. Do not widen an AL/AH/AX source request
+                // and accidentally follow a disjoint byte definition.
+                const unsigned byte=wanted>=ZYDIS_REGISTER_AH && wanted<=ZYDIS_REGISTER_BH ? 1 : 0;
+                const auto lane=!ext.high && parent(wanted)==parent(ext.source)
+                    ? register_part(ext.source,width,byte) : ZYDIS_REGISTER_NONE;
+                // Bits made from the sign, including CBW's new AH and
+                // CWD/CDQ/CQO outputs, still need the original source.
+                wanted=lane!=ZYDIS_REGISTER_NONE ? lane : ext.source;
                 break;
             }
             if (implicit_integer_math(item.ins)) {
@@ -3900,6 +3908,50 @@ static NativeAnswer local_query_body(const Image &image, NativeMode mode, std::u
                 }
                 if (m==ZYDIS_MNEMONIC_SBB && item.op[1].type==ZYDIS_OPERAND_TYPE_REGISTER &&
                     op.reg.value==item.op[1].reg.value) return out;
+            }
+            if (!nback && !n && !supplies_base && width==8 &&
+                origin && origin->allow_unambiguous_local_sources && origin->expand_operands &&
+                !origin->callee_entry && !origin->operand_inputs && !origin->stack_operands &&
+                m==ZYDIS_MNEMONIC_BSWAP && item.ins.encoding==ZYDIS_INSTRUCTION_ENCODING_LEGACY &&
+                item.ins.operand_count_visible==1 && (op.size==32 || op.size==64) &&
+                op.actions==ZYDIS_OPERAND_ACTION_READWRITE && root!=ZYDIS_REGISTER_RSP &&
+                std::uint64_t(previous)+item.ins.length==use) {
+                const unsigned byte=wanted>=ZYDIS_REGISTER_AH && wanted<=ZYDIS_REGISTER_BH ? 1 : 0;
+                if (register_part(op.reg.value,8,byte)!=wanted) return out;
+                const auto low=op.size-8-8*byte;
+                auto younger=previous;
+                for (unsigned i=pos, budget=4; i && budget; --budget) {
+                    const auto ip=history[--i];
+                    Instruction load;
+                    if (!decoder.read(image,ip,load) || std::uint64_t(ip)+load.ins.length!=younger ||
+                        opaque(load.ins) || load.ins.meta.category==ZYDIS_CATEGORY_CALL ||
+                        load.ins.meta.category==ZYDIS_CATEGORY_RET ||
+                        load.ins.meta.category==ZYDIS_CATEGORY_COND_BR ||
+                        load.ins.meta.category==ZYDIS_CATEGORY_UNCOND_BR) break;
+                    younger=ip;
+                    unsigned writers=0;
+                    for (unsigned k=0;k<load.ins.operand_count;++k)
+                        writers+=writes(load.op[k],root);
+                    if (!writers) continue;
+                    const auto &dst=load.op[0],&src=load.op[1];
+                    if (writers==1 && load.ins.mnemonic==ZYDIS_MNEMONIC_MOV &&
+                        load.ins.encoding==ZYDIS_INSTRUCTION_ENCODING_LEGACY &&
+                        load.ins.operand_count==2 && load.ins.operand_count_visible==2 &&
+                        load.ins.address_width==64 && dst.type==ZYDIS_OPERAND_TYPE_REGISTER &&
+                        dst.reg.value==op.reg.value && dst.size==op.size &&
+                        dst.actions==ZYDIS_OPERAND_ACTION_WRITE &&
+                        src.type==ZYDIS_OPERAND_TYPE_MEMORY && src.size==op.size &&
+                        src.actions==ZYDIS_OPERAND_ACTION_READ && src.mem.type==ZYDIS_MEMOP_TYPE_MEM &&
+                        (src.mem.segment==ZYDIS_REGISTER_DS || src.mem.segment==ZYDIS_REGISTER_SS)) {
+                        // Point at the one original load, not at a new
+                        // byte read using a potentially newer address.
+                        append_input(out,{ip,decoder.format(load,image.pe.image_base+ip)+
+                            " ; source bits "+std::to_string(low)+".."+std::to_string(low+7)+
+                            " of this m"+std::to_string(src.size)+" load"},limit);
+                    }
+                    break;
+                }
+                return out;
             }
             if (full_result && item.ins.operand_count_visible==1 &&
                 (m==ZYDIS_MNEMONIC_INC || m==ZYDIS_MNEMONIC_DEC || m==ZYDIS_MNEMONIC_NEG ||

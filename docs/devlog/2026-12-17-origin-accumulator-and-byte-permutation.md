@@ -1,0 +1,7 @@
+# Follow the requested physical lane through accumulator operations
+
+A CDQE does not make AL depend on an overwritten AH. The exact low lane follows the corresponding pre-extension value when the requested bits fit entirely in the source register; otherwise the old full-width or high-result analysis is used. This also preserves CWDE's original AH lane and does not misrepresent CBW's new AH (from the old AL sign) or CDQ. Both Session modes and raw anchors were checked on independently GCC-generated, stripped ELF fixtures.
+
+On stripped WavPack at +0x43a9 and +0x4360, explicit Origin for AL/AH now points to +0x43a0/+0x4355, the actual earlier m32/m64 load before BSWAP, with its exact pre-permutation 8-bit lane. The memory address is the old load's address, not the current base after an intervening adjustment. The original read stays one full-width physical event; the rule does not invent another m8 load. The full-register, ordinary and raw queries remain byte-exact in both Session modes. Unknown or overwritten inputs, width mismatch and alternate entries remain old.
+
+Registered temporary ELF fixtures cover the actual alias origins and raw RVAs. Linux GCC14 CPU suite for the combined Origin and literal candidates passes 52/52, no skips, JUnit SHA256 `11e45384d1a6c1004d2b0c06b9c644a8a9340c163028e0a2fa6092a3383d69e0`. No analyzed program was executed and no performance or Windows runtime claim. The two physical-lane rules are separate from the SETcc witness and caller-literal changes.

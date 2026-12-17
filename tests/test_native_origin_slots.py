@@ -724,11 +724,71 @@ def check_ret_setcc_known_upper(exe, path):
                 assert first["limited"] and not tail["limited"] and first["lines"]+tail["lines"]==wide["lines"], (first,tail,wide)
 
 
+def check_accumulator_extension_lanes(exe, path):
+    import json, subprocess
+    from test_native_large_fields import elf
+
+    for prefix, ext, expected in (
+        ("89 f8 b4 80", "48 98", {"al":[4,0], "ah":[4,2], "eax":[4,2], "rax":[4,2]}),
+        ("89 f8 b0 80", "48 98", {"al":[4,2], "ah":[4,0], "rax":[4,2]}),
+        ("89 f8 b4 80", "98", {"al":[4,0], "ah":[4,2], "rax":[4,0,2]}),
+        ("89 f8 b4 80", "66 98", {"al":[4,0], "ah":[4,0], "rax":[4]}),
+        ("89 f8 b4 80", "99", {"al":[0], "ah":[2], "edx":[4,2]}),
+    ):
+        code=bytes.fromhex(prefix+" "+ext+" c3")
+        path.write_bytes(elf(code))
+        ret=0x3000+len(code)-1
+        q=[f"origin {ret:x},{reg}" for reg in expected]
+        for mode in ("--session", "--session-compact"):
+            rows=subprocess.check_output([exe,path,mode,"--gpu=off"],timeout=20,
+                                         input=("\n".join(q)+"\nfunction-asm 3000\n").encode())
+            *proofs,raw=map(json.loads,rows.splitlines())
+            assert [row["rva"] for row in raw["lines"]]==[0x3000,0x3002,0x3004,ret], raw
+            for (reg, offsets), proof in zip(expected.items(),proofs):
+                assert [row["rva"]-0x3000 for row in proof["lines"]]==offsets, (prefix,ext,reg,proof)
+                if len(offsets)==2 and offsets[-1]==0 and (reg=="al" or ext=="66 98"):
+                    assert "entry dil" in proof["lines"][-1]["text"], proof
+                    assert "unresolved" not in proof.get("scope",""), proof
+
+
+
+def check_bswap_load_bytes(exe, path):
+    from test_native_large_fields import elf
+
+    cases = (
+        ("8b 07 48 83 c7 04 0f c8 c3", 32, True),
+        ("48 8b 07 48 83 c7 08 48 0f c8 c3", 64, True),
+        ("8b 07 b4 44 0f c8 c3", 32, False),
+        ("8b 07 89 f0 0f c8 c3", 32, False),
+        ("85 f6 74 02 8b 07 0f c8 c3", 32, False),
+        ("64 8b 07 0f c8 c3", 32, False),
+        ("48 8b 07 0f c8 c3", 32, False),
+        ("8b 07 90 90 90 90 0f c8 c3", 32, False),
+    )
+    for encoded,width,positive in cases:
+        code=bytes.fromhex(encoded)
+        path.write_bytes(elf(code))
+        end=0x3000+len(code)-1
+        for compact in (False,True):
+            lo,hi,full,raw=session(exe,path,f"origin {end:x},al",f"origin {end:x},ah",
+                                   f"origin {end:x},rax","function-asm 3000",compact=compact)
+            for offset,answer in enumerate((lo,hi)):
+                hits=[r for r in answer["lines"] if "source bits " in r["text"]]
+                assert len(hits)==int(positive), (encoded,offset,answer)
+                if positive:
+                    left=width-8-8*offset
+                    assert hits[0]["rva"]==0x3000 and f"source bits {left}..{left+7} of this m{width} load" in hits[0]["text"],hits
+            assert not any("source bits " in row for row in text(full)+text(raw)), (full,raw)
+            assert raw["lines"][-2]["text"].startswith("bswap "),raw
+
+
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as tmp:
         exe = Path(sys.argv[1]).resolve()
         check_split_word_stack_value(exe, Path(tmp)/"split-word.elf")
         check_ret_setcc_known_upper(exe, Path(tmp)/"setcc-upper.elf")
+        check_accumulator_extension_lanes(exe, Path(tmp)/"acc-extension.elf")
+        check_bswap_load_bytes(exe, Path(tmp)/"swap-load-byte.elf")
         check_joins(exe, Path(tmp)/"joins.dll")
         check_helpers(exe, Path(tmp)/"helper.bin")
         check_reuse(exe, Path(tmp)/"reuse.dll")
