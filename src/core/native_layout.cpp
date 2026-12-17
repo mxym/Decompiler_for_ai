@@ -2271,12 +2271,13 @@ struct EntryAddresses {
         return {};
     }
 
-    void observe(U32 ip,const FunctionOp &op,const ZydisDecodedOperand &v) {
-        if (rows.size()>=row_limit || op.ins.operand_count_visible>3 || v.mem.type!=ZYDIS_MEMOP_TYPE_MEM ||
+    void observe(U32 ip,const FunctionOp &op,const ZydisDecodedOperand &v,bool arm=false) {
+        if ((arm && v.actions!=ZYDIS_OPERAND_ACTION_READ) || rows.size()>=row_limit || op.ins.operand_count_visible>3 || v.mem.type!=ZYDIS_MEMOP_TYPE_MEM ||
             (v.size!=8 && v.size!=16 && v.size!=32 && v.size!=64) ||
             op.ins.meta.category==ZYDIS_CATEGORY_CMOV || !direct_access(op.ins,v)) return;
         const auto addr=memory(v);
-        if (addr.base==ZYDIS_REGISTER_NONE || addr.index==ZYDIS_REGISTER_NONE) return;
+        if (addr.base==ZYDIS_REGISTER_NONE || addr.index==ZYDIS_REGISTER_NONE ||
+            (arm && !addr.signed_index)) return;
         std::string text="entry.";
         text+=ZydisRegisterGetString(addr.base);
         text+="[";
@@ -2763,9 +2764,14 @@ void Project::bind_fields(const Image &image,U32 entry,FunctionCode &code,const 
     bool choices=extra && !replay && (listing || (untyped_body && code.ops.rbegin()->first<*code.bound));
     // Reuse the existing edge prepass. One exact straight-line owner is
     // sufficient here; do not manufacture a reaching version at joins.
-    bool entry_addresses=choices && image.is_elf() && sysv && !listing && !code.back_edge &&
-        !code.has_targets && !code.fragment && !code.overlap &&
+    const bool owned_addresses=choices && image.is_elf() && sysv && !listing && !code.fragment && !code.overlap;
+    bool entry_addresses=owned_addresses && !code.back_edge && !code.has_targets &&
         code.ops.rbegin()->second.ins.meta.category==ZYDIS_CATEGORY_RET;
+    // Only the successors of the entry block's first conditional can
+    // restart from independently proved entry roots. Never carry a
+    // scaled index or a joined address across an edge.
+    bool arm_addresses=owned_addresses && code.has_targets;
+    std::optional<std::pair<U32,U32>> address_arms;
     std::uint64_t address_next=entry;
     U32 fallthrough=entry;
     if (!initial && !listing) for (const auto &[ip,op]:code.ops) {
@@ -2776,6 +2782,30 @@ void Project::bind_fields(const Image &image,U32 entry,FunctionCode &code,const 
                 kind!=ZYDIS_CATEGORY_CALL && kind!=ZYDIS_CATEGORY_COND_BR && kind!=ZYDIS_CATEGORY_UNCOND_BR &&
                 (ip==code.ops.rbegin()->first ? kind==ZYDIS_CATEGORY_RET : falls(image,op));
             address_next=std::uint64_t(ip)+op.ins.length;
+        }
+        if (arm_addresses) {
+            const auto kind=op.ins.meta.category;
+            if (kind==ZYDIS_CATEGORY_CALL || (kind==ZYDIS_CATEGORY_UNCOND_BR && (!op.direct || !op.destination)) ||
+                op.non_branch_entry || op.remote_label || unknown_effect(op.ins)) arm_addresses=false;
+            else if (!address_arms) {
+                const auto after=std::uint64_t(ip)+op.ins.length;
+                // This prefix may copy or kill a register root, but must not
+                // obtain one from memory, a partial transfer or another path.
+                bool memory=!visible_data(op.ins) || kind==ZYDIS_CATEGORY_PUSH ||
+                    kind==ZYDIS_CATEGORY_POP || kind==ZYDIS_CATEGORY_CMOV;
+                for (unsigned i=0;!memory && i<op.ins.operand_count_visible;++i) {
+                    const auto &v=op.ops[i];
+                    memory=v.type==ZYDIS_OPERAND_TYPE_MEMORY && v.mem.type==ZYDIS_MEMOP_TYPE_MEM &&
+                           v.actions;
+                }
+                if (ip!=address_next || op.incoming || memory || !falls(image,op)) arm_addresses=false;
+                else if (kind==ZYDIS_CATEGORY_COND_BR) {
+                    if (!op.direct || !op.destination || *op.direct<=after || *op.direct>=*code.bound ||
+                        !code.ops.contains(static_cast<U32>(after))) arm_addresses=false;
+                    else address_arms=std::pair{*op.direct,static_cast<U32>(after)};
+                }
+                address_next=after;
+            }
         }
         if (choices && (op.non_branch_entry || op.remote_label || unknown_effect(op.ins))) choices=false;
         if (!sysv && !go) input_slots.observe(op);
@@ -2846,11 +2876,15 @@ void Project::bind_fields(const Image &image,U32 entry,FunctionCode &code,const 
 
     EntryAddresses addresses;
     entry_addresses=entry_addresses && address_next==*code.bound;
-    if (entry_addresses) {
+    if (!arm_addresses || (code.back_edge && order.empty())) address_arms.reset();
+    if (entry_addresses || address_arms) {
         // Match the selected bounds against the existing function metadata,
         // not a fragment, unwind continuation, or a length inferred here.
         const auto owner=image.function_home(entry);
-        entry_addresses=owner && owner->first==entry && owner->second==*code.bound;
+        if (!owner || owner->first!=entry || owner->second!=*code.bound) {
+            entry_addresses=false;
+            address_arms.reset();
+        }
         if (entry_addresses) for (auto reg:inputs) addresses.regs[slot(reg)].base=reg;
     }
 
@@ -2938,7 +2972,24 @@ void Project::bind_fields(const Image &image,U32 entry,FunctionCode &code,const 
         auto &op=*at;
         const auto &ins=op.ins;
         const auto m=ins.mnemonic;
-        if (auto found=loops.active() ? forward.end() : forward.find(ip);found!=forward.end()) {
+        const auto found=loops.active() ? forward.end() : forward.find(ip);
+        bool seed_arm=false;
+        if (address_arms) {
+            const auto kind=ins.meta.category;
+            const bool step=!loops.active() && !op.non_branch_entry && !op.remote_label &&
+                !unknown_effect(ins) && kind!=ZYDIS_CATEGORY_CALL && kind!=ZYDIS_CATEGORY_COND_BR &&
+                kind!=ZYDIS_CATEGORY_UNCOND_BR && falls(image,op);
+            if (!step || op.incoming || next!=ip) entry_addresses=false;
+            // Check the already scheduled predecessor proof before erasing
+            // its record. A physical fall-through is a separate edge.
+            if (step && !fixed) {
+                if (ip==address_arms->first && op.incoming==1 && next!=ip && found!=forward.end())
+                    seed_arm=found->second.expected==1 && found->second.arrivals==1;
+                else if (ip==address_arms->second && !op.incoming && next==ip && found==forward.end())
+                    seed_arm=true;
+            }
+        }
+        if (found!=forward.end()) {
             const auto &edge=found->second;
             if (edge.expected==1 && (edge.arrivals || next==ip)) {
                 // For a rotated loop the fall-through path is the back edge.
@@ -2979,6 +3030,15 @@ void Project::bind_fields(const Image &image,U32 entry,FunctionCode &code,const 
             state={};
             saved.clear();
             frame=false;
+        }
+        if (seed_arm) {
+            entry_addresses=true;
+            addresses.regs={};
+            for (unsigned r=0;r<state.size();++r) {
+                const auto &p=state[r];
+                if (p.path && p.path<=inputs.size() && paths[p.path].root && !p.offset && !p.load && !p.joined)
+                    addresses.regs[r].base=inputs[p.path-1];
+            }
         }
         next=ip+ins.length;
 
@@ -3024,7 +3084,7 @@ void Project::bind_fields(const Image &image,U32 entry,FunctionCode &code,const 
                 (v.mem.segment!=ZYDIS_REGISTER_DS && v.mem.segment!=ZYDIS_REGISTER_SS)) continue;
             const auto base=slot(v.mem.base);
             if (base>=16) continue;
-            if (entry_addresses) addresses.observe(ip,op,v);
+            if (entry_addresses) addresses.observe(ip,op,v,address_arms.has_value());
             auto ptr=state[base];
             if (ptr.path && !paths[ptr.path].addressable()) ptr={};
             // Only revisit functions with an unbound memory base.
@@ -3461,6 +3521,10 @@ void Project::bind_fields(const Image &image,U32 entry,FunctionCode &code,const 
             } else for (unsigned i=0;i<operands.size();++i) {
                 const auto &v=operands[i];
                 if (!(v.actions&ZYDIS_OPERAND_ACTION_MASK_WRITE)) continue;
+                if (entry_addresses && address_arms && v.type==ZYDIS_OPERAND_TYPE_MEMORY) {
+                    entry_addresses=false;
+                    addresses.rows.resize(address_count);
+                }
                 if (v.type==ZYDIS_OPERAND_TYPE_REGISTER && slot(v.reg.value)<16) {
                     const auto r=slot(v.reg.value);
                     state[r]={};

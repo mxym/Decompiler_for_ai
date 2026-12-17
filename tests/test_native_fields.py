@@ -1281,6 +1281,44 @@ def check_overlapping_extensions(exe, root):
         assert anchor["lines"][0]["rva"] == 0x1033 and anchor["lines"][0]["text"] == ops[0x1033]
 
 
+def check_unique_entry_arms(exe, root):
+    """A paid single predecessor supplies current GPR roots, not an old index."""
+    path = root/"entry_index_arms.elf"
+    cases = [
+        ("taken", "83 fe 02 7e 11 83 ee 08 48 63 f6 48 c1 e6 05 48 01 f7 8b 47 04 c3 48 63 f6 48 c1 e6 05 48 01 "
+                  "f7 8b 47 04 c3", [(0x20, "entry.rdi[32*i64(i32(entry.rsi))]+0x4 read32")]),
+        ("fallthrough", "48 89 f8 83 fe 02 7f 11 48 63 f6 48 89 f7 48 c1 e7 05 48 01 c7 8b 47 04 c3 83 ee 08 48 63 f6 "
+                  "48 c1 e6 05 48 01 f7 8b 47 04 c3", [(0x15, "entry.rdi[32*i64(i32(entry.rsi))]+0x4 read32")]),
+        ("other_root", "85 c9 74 05 48 89 d7 eb 00 48 63 f6 48 c1 e6 05 48 01 f7 8b 47 04 c3", []),
+        ("earlier_index", "48 63 f6 85 d2 74 03 31 c0 c3 48 c1 e6 05 48 01 f7 8b 47 04 c3", []),
+        ("intervening_write", "85 d2 74 03 31 c0 c3 48 63 f6 48 c1 e6 05 48 01 f7 89 02 8b 47 04 c3", [(0x11, "arg3+0x0 write32")]),
+        ("unsigned_index", "85 d2 74 03 31 c0 c3 89 f6 48 c1 e6 05 48 01 f7 8b 47 04 c3", []),
+        ("early_read", "8b 47 08 85 d2 74 03 31 c0 c3 48 63 f6 48 c1 e6 05 48 01 f7 8b 47 04 c3", [(0x0, "arg1+0x8 read32")]),
+        ("acyclic_back_edge", "83 fe 02 7e 13 83 ee 08 48 63 f6 48 c1 e6 05 48 01 f7 8b 47 04 eb 00 c3 48 63 f6 48 c1 e6 05 "
+                  "48 01 f7 8b 47 04 eb f0", [(0x22, "entry.rdi[32*i64(i32(entry.rsi))]+0x4 read32")]),
+    ]
+    for name, encoding, expected in cases:
+        data = framed()
+        code = bytes.fromhex(encoding)
+        data[0x230:0x230+len(code)] = code
+        struct.pack_into("<I", data, 0x334, len(code))
+        path.write_bytes(data)
+        cold, raw, body, warm = index_views(exe, path, "fields 1030 24", "function-asm 1030 40",
+                                            "explain 1030", "fields 1030 24")
+        assert cold == warm and not raw["limited"], (name, cold, warm, raw)
+        assert [(r["rva"], r["text"]) for r in cold["lines"]] == [
+            (0x1030+offset, text) for offset, text in expected], (name, cold)
+        assert "entry.rdi[32*" not in str(body), (name, body)
+        if name not in {"taken", "fallthrough", "acyclic_back_edge"}:
+            continue
+        # Irrespective of physical branch order, the ESI-8 read remains
+        # present in asm and must not get the untouched entry ESI witness.
+        reads = [r for r in raw["lines"] if r["text"] == "mov eax, [rdi+0x04]"]
+        assert len(reads) == 2 and len(cold["lines"]) == 1, (name, raw, cold)
+        _, anchor = index_views(exe, path, "fields 1030 1", "asm @1 1")
+        assert anchor["lines"][0] in reads and anchor["lines"][0]["rva"] == cold["lines"][0]["rva"], anchor
+
+
 def check_computed_addresses(exe, root):
     """LEA captures the index. Only a later memory operand witnesses a field."""
     path = root/"addressed_records.dll"
@@ -1452,6 +1490,7 @@ def check(exe, root):
     check_computed_addresses(exe, root)
     check_entry_index_addresses(exe, root)
     check_overlapping_extensions(exe, root)
+    check_unique_entry_arms(exe, root)
     check_index_arithmetic(exe, root)
     check_bound_helpers(exe, root)
     check_home_inputs(exe, root)
