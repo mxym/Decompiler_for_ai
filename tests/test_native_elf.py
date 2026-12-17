@@ -611,6 +611,82 @@ def check_file_bits_elf(exe, path, env, query):
             k: v for k, v in ordinary.items() if k != "lines"}, blocked
 
 
+def check_stored_file_bits_elf(exe, path, env, query):
+    m64 = "f3 0f 7e 0d 08 10 00 00"  # +1000 MOVQ m64, not a read128
+    m32 = "66 0f 6e 0d 08 10 00 00"  # +1000 MOVD m32, no inferred float type
+    store = "0f 11 0f"               # +1008 MOVUPS m128
+
+    def image_with_store(load, sink, width, mode=None):
+        data = scalar_elf(width)
+        at = 0x20fc if mode == "truncated" else 0x2010
+        pattern = 0x89abcdef if width == 32 else 0x0123456789abcdef
+        struct.pack_into("<I" if width == 32 else "<Q", data, at, pattern)
+        code = bytes.fromhex(load+" "+sink+" c7 47 20 07 00 00 00 c3")
+        if mode == "truncated":
+            code = code[:4] + struct.pack("<i", at-0x1008) + code[8:]
+        data[0x1000:0x1020] = code.ljust(32, b"\x90")
+        for table in (0x400, 0x500):
+            struct.pack_into("<Q", data, table+40, len(code))
+        if mode == "relocated":
+            struct.pack_into("<Q", data, 0x2040, at)
+        if mode == "writable":
+            struct.pack_into("<I", data, 64+56*2+4, 6)
+        return data
+
+    raw64 = "xmm1={mem64[image+0x2010],0}"
+    ends = ["mem32[rdi+32]=7", "ret"]
+    positives = (
+        (m64, store, 64, raw64, ["[rdi]=xmm1"]),
+        (m64, "0f 28 d9 0f 11 1f", 64, raw64, ["xmm3=xmm1", "[rdi]=xmm3"]),
+        (m32, store, 32, "xmm1={mem32[image+0x2010]}", ["[rdi]=xmm1"]),
+        ("f3 0f 10 0d 08 10 00 00", "f3 0f 11 0f", 32,
+         "xmm1={f32[image+0x2010]}", ["[rdi]=xmm1.f32"]),
+        ("f2 0f 10 0d 08 10 00 00", "f2 0f 11 0f", 64,
+         "xmm1={f64[image+0x2010]}", ["[rdi]=xmm1.f64"]),
+    )
+    for load, sink, width, read, writes in positives:
+        path.write_bytes(image_with_store(load, sink, width))
+        suffix = " /* file bits 0x"+("89abcdef" if width == 32 else "123456789abcdef")+" */"
+        ordinary = query("--explain=1000", "--gpu=off")
+        assert not ordinary["limited"] and ordinary["lines"] == [
+            {"rva": 0x1000, "text": "\n".join([read+suffix, *writes, *ends])}], ordinary
+        raw = query("--function-asm=1000", "--gpu=off")
+        assert raw["lines"][0]["rva"] == 0x1000 and raw["lines"][1]["rva"] == 0x1008, raw
+        assert "/* file" not in str(raw), raw
+        assert "/* file" not in str(query("--decompile=1000", "--gpu=off"))
+        out = subprocess.check_output([exe, path, "--session-compact", "--gpu=off"],
+                                      input=b"explain 1000\n", timeout=30, env=env)
+        assert b"/* file" not in out and read.encode() in out, out
+
+    path.write_bytes(image_with_store(m64, store, 64))
+    commands = b"explain 1000 1\nasm @1 1\nexplain 1000\n"
+    out = subprocess.check_output([exe, path, "--session", "--gpu=off"],
+                                  input=commands, timeout=30, env=env)
+    first, asm, warm = map(json.loads, out.splitlines())
+    assert first["lines"] == [{"rva": 0x1000, "text": raw64+" /* file bits 0x123456789abcdef */"}], first
+    assert asm["lines"][0]["rva"] == 0x1000 and "movq" in asm["lines"][0]["text"], asm
+    assert warm == query("--explain=1000", "--gpu=off"), warm
+
+    for sink in (
+        "f3 0f 10 ca 0f 11 0f 31 c0 89 47 12 89 47 16",   # replace low 32 before a full write
+        "f3 0f 11 0f",                                     # consume only 32 of the 64 bits
+        "0f 17 0f",                                       # consume only high 64, not the file input
+        "66 0f 70 c9 1b 0f 11 0f",                        # shuffle to different lane positions
+        "e8 13 00 00 00 0f 11 0f",                        # crosses a call
+        "85 f6 74 01 90 0f 11 0f",                        # not within one block
+    ):
+        path.write_bytes(image_with_store(m64, sink, 64))
+        ordinary = query("--explain=1000", "--gpu=off")
+        assert "0x2010" in str(ordinary) and "/* file" not in str(ordinary), (sink, ordinary)
+
+    for mode in ("relocated", "writable", "truncated", "addr32", "segment"):
+        load = {"addr32": "67 f3 0f 7e 0d 07 10 00 00",
+                "segment": "64 f3 0f 7e 0d 07 10 00 00"}.get(mode, m64)
+        path.write_bytes(image_with_store(load, store, 64, mode))
+        ordinary = query("--explain=1000", "--gpu=off")
+        address = "0x20fc" if mode == "truncated" else "0x2010"
+        assert address in str(ordinary) and "/* file" not in str(ordinary), (mode, ordinary)
+
 def check_scalar_arithmetic_elf(exe, path, env, query):
     def make(bits, form="scalar", rejected=None):
         data = scalar_elf(bits)
@@ -689,6 +765,7 @@ def check(exe, root):
     check_scalar_elf(exe, path, env, query)
     check_scalar_compare_elf(exe, path, env, query)
     check_file_bits_elf(exe, path, env, query)
+    check_stored_file_bits_elf(exe, path, env, query)
     check_scalar_arithmetic_elf(exe, path, env, query)
     for base in (0x400000, 0, 0x7ff700000000):
         path.write_bytes(image(base))

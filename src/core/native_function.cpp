@@ -961,6 +961,16 @@ struct ScalarReads {
             return;
         }
         if (m==ZYDIS_MNEMONIC_NOP) return;
+        unsigned store_width=0;
+        if (ins.operand_count_visible==2 && ins.address_width==64) {
+            const auto &dst=op.ops[0],&src=op.ops[1];
+            if (dst.type==ZYDIS_OPERAND_TYPE_MEMORY && dst.mem.type==ZYDIS_MEMOP_TYPE_MEM &&
+                dst.mem.segment==ZYDIS_REGISTER_DS && dst.actions==ZYDIS_OPERAND_ACTION_WRITE &&
+                xmm_operand(src) && src.actions==ZYDIS_OPERAND_ACTION_READ) {
+                if (move && dst.size==(m==ZYDIS_MNEMONIC_MOVSS ? 32 : 64)) store_width=dst.size;
+                else if (whole_vector_move(m) && dst.size==128 && src.size==128) store_width=128;
+            }
+        }
         auto bits=scalar_compare_width(m);
         if (scalar_update(m) && ins.operand_count_visible==2) bits=op.ops[1].element_size;
         const auto logic=vector_logic(m);
@@ -990,7 +1000,9 @@ struct ScalarReads {
                 (v.actions==ZYDIS_OPERAND_ACTION_READ || v.actions==ZYDIS_OPERAND_ACTION_READWRITE))
                 load[id]->scalar_input=true;
             const unsigned needed=width==64 ? 3 : 1;
-            if (uses.known && !uses.masked && (uses.inputs[i]&needed)==needed)
+            // This write copies the proved low part without interpreting its bits.
+            const bool stored=i==1 && (store_width==width || store_width==128);
+            if (stored || (uses.known && !uses.masked && (uses.inputs[i]&needed)==needed))
                 load[id]->bitwise_input=true;
             live&=~(1u<<id);
             direct&=~(1u<<id);
