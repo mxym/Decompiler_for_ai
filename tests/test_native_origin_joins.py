@@ -271,6 +271,36 @@ def check_zero_mask_join(exe, path):
         assert "additional sources unresolved" in answer["scope"], answer
 
 
+def check_split_stack_low_dword(exe, path):
+    # Two independent, little-endian m32 stores; the final MOVQ reads m64.
+    # Only the GPR store needs the low 32 of the earlier XMM carrier.
+    cases = (
+        ("66 48 0f 7e c0", "89 44 24 f8", 0),
+        ("66 49 0f 7e d9", "44 89 4c 24 f8", 3),
+        ("f3 0f 10 c1 66 48 0f 7e c0", "89 44 24 f8", None),
+        ("66 48 0f 7e c0 b0 01", "89 44 24 f8", None),
+        ("c4 e1 f9 7e c0", "89 44 24 f8", None),
+        ("66 48 0f 7e c0", "89 44 24 f8 88 44 24 f9", None),
+    )
+    for prefix, low, expected in cases:
+        code=bytes.fromhex(prefix+" "+low+" f3 0f 11 4c 24 fc f3 0f 7e 44 24 f8 c3")
+        data=elf_image()
+        data[0x220:0x220+len(code)]=code
+        for table in (0x400,0x500):
+            struct.pack_into("<Q",data,table+2*24+16,len(code))
+        for slot in (3,5):
+            struct.pack_into("<H",data,0x400+slot*24+6,0)
+        path.write_bytes(data)
+        reply, = after_body(exe,path,"explain 1020",f"origin {0x1020+len(code)-1:x},xmm0")
+        rows=text(reply)
+        assert sum("stack store: " in row for row in rows)>=1, reply
+        values=[row for row in rows if row.startswith("value: entry xmm")]
+        assert values==([] if expected is None else [f"value: entry xmm{expected}[0..31]"]), reply
+        if expected is not None:
+            assert sum("stack store: " in row for row in rows)==2, reply
+            assert reply["lines"][0]["rva"]==0x1020+len(code)-7, reply
+
+
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as tmp:
         exe = Path(sys.argv[1]).resolve()
@@ -279,4 +309,5 @@ if __name__ == "__main__":
         check_zero_copy_edge(exe, Path(tmp)/"zero-edge.elf")
         check_zero_mask_join(exe, Path(tmp)/"zero-mask.elf")
         check_history(exe, Path(tmp)/"history.dll")
+        check_split_stack_low_dword(exe, Path(tmp)/"split-low-dword.elf")
     print("[PASS] saved inputs and shared evidence across origin joins")

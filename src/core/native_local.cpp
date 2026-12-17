@@ -1721,10 +1721,10 @@ class XmmTrace {
     }
     void unknown(std::string_view reason) {scan.uncertain=true; note(reason);}
     void emit(std::uint32_t ip,std::string text) {append_input(out,{ip,std::move(text)},limit);}
-    void integer(unsigned pos,ZydisRegister reg,std::string_view label,bool physical_qword=false) {
+    void integer(unsigned pos,ZydisRegister reg,std::string_view label,unsigned physical_lanes=0) {
         OriginScan child;
         std::optional<OriginScan::VectorCopy> copy;
-        if (physical_qword && reaches_entry && scan.expand_returns && !scan.callee_entry &&
+        if (physical_lanes && reaches_entry && scan.expand_returns && !scan.callee_entry &&
             !entry_copy_attempted && out.lines.size()+1<limit) {
             child.vector_copy=&copy;
             entry_copy_attempted=true;
@@ -1733,9 +1733,11 @@ class XmmTrace {
         if (trace_input(out,image,entry,path[pos],path.first(pos),reaches_entry,limit,label,reg,child,&scan)) {
             unknown("operand source unresolved");
             if (!reaches_entry) scan.needs_stack_path=true;
-        } else if (copy && copy->position<pos && !out.limited && out.lines.size()==first+1 &&
+        } else if (copy && copy->lanes==physical_lanes && copy->position<pos && !out.limited && out.lines.size()==first+1 &&
                    out.lines.back().rva==path[copy->position] && vector_entry_before(*copy)) {
-            emit(entry,"value: entry "+xmm_part({copy->id,3}));
+            if (copy->lanes==1)
+                emit(entry,"value: entry xmm"+std::to_string(copy->id)+"[0..31]");
+            else emit(entry,"value: entry "+xmm_part({copy->id,3}));
         }
     }
     bool stack_source(unsigned pos,std::int64_t coordinate,unsigned slice,std::string &text) {
@@ -1925,7 +1927,7 @@ class XmmTrace {
             else if (src.reg.value>=ZYDIS_REGISTER_AL && src.reg.value<=ZYDIS_REGISTER_R15) {
                 const bool qword=wanted==3 && lanes==3 && src.size==64 && i==1 &&
                     op.ins.mnemonic==ZYDIS_MNEMONIC_MOVQ && op.ins.encoding==ZYDIS_INSTRUCTION_ENCODING_LEGACY;
-                integer(pos,src.reg.value,"value: ",qword);
+                integer(pos,src.reg.value,"value: ",qword ? 3 : 0);
             } else unknown("register source unresolved");
         }
         if (row<out.lines.size()) out.lines[row].text=std::move(text);
@@ -1965,7 +1967,11 @@ public:
                 if (!noted) {emit(path[pos],"stack store: "+decoder.format(op,image.pe.image_base+path[pos]));noted=true;}
                 const auto id=xmm_id(it->source);
                 if (id>=0) need(id,it->lanes);
-                else integer(pos,it->source,"value: ");
+                else {
+                    const bool low_dword=it->lanes==1 &&
+                        ZydisRegisterGetWidth(ZYDIS_MACHINE_MODE_LONG_64,it->source)==32;
+                    integer(pos,it->source,"value: ",low_dword ? 1 : 0);
+                }
                 it=spills.erase(it);
             }
         }
@@ -2965,14 +2971,17 @@ static NativeAnswer local_query_body(const Image &image, NativeMode mode, std::u
                 text += " (partial register write)";
             const bool supplies_base=next_is_base;
             evidence(previous,std::move(text));
+            const bool whole_vector_copy=wanted==op.reg.value && width==64;
+            const bool low_dword_vector_copy=width==32 && parent(wanted)==op.reg.value;
             if (origin && origin->vector_copy && out.lines.size()==1 && reaches_entry && !supplies_base &&
-                !n && wanted==op.reg.value && width==64 && op.size==64 && root!=ZYDIS_REGISTER_RSP &&
+                !n && (whole_vector_copy || low_dword_vector_copy) && op.size==64 && root!=ZYDIS_REGISTER_RSP &&
                 op.actions==ZYDIS_OPERAND_ACTION_WRITE && m==ZYDIS_MNEMONIC_MOVQ &&
                 item.ins.encoding==ZYDIS_INSTRUCTION_ENCODING_LEGACY && item.ins.operand_count_visible==2) {
                 const auto &src=item.op[1];
                 if (src.type==ZYDIS_OPERAND_TYPE_REGISTER && src.actions==ZYDIS_OPERAND_ACTION_READ &&
                     src.reg.value>=ZYDIS_REGISTER_XMM0 && src.reg.value<=ZYDIS_REGISTER_XMM15)
-                    *origin->vector_copy=OriginScan::VectorCopy{pos,static_cast<unsigned>(xmm_id(src.reg.value))};
+                    *origin->vector_copy=OriginScan::VectorCopy{pos,static_cast<unsigned>(xmm_id(src.reg.value)),
+                        whole_vector_copy ? 3u : 1u};
             }
             if (complement_later && wanted==ZYDIS_REGISTER_EAX && !origin->first_write_only &&
                 !supplies_base && out.lines.size()==1 && root!=ZYDIS_REGISTER_RSP && n==0 && width==32 && op.actions==ZYDIS_OPERAND_ACTION_WRITE &&
