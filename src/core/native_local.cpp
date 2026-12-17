@@ -3438,6 +3438,67 @@ static NativeAnswer local_query_body(const Image &image, NativeMode mode, std::u
                 return out;
             }
             const bool full_result=!n && (wanted==op.reg.value || (width==64 && op.size==32));
+            // BMI2 shifts read two old versions; neither is an implicit
+            // read of the destination. Attach only exact covering definitions
+            // from the supplied local history, not a value or an ABI slot.
+            if (full_result && !supplies_base && origin && origin->allow_owned_stack_witness &&
+                origin->expand_operands && !origin->callee_entry && !origin->operand_inputs &&
+                (m==ZYDIS_MNEMONIC_SHLX || m==ZYDIS_MNEMONIC_SHRX || m==ZYDIS_MNEMONIC_SARX) &&
+                item.ins.encoding==ZYDIS_INSTRUCTION_ENCODING_VEX && item.ins.operand_count_visible==3 &&
+                (op.size==32 || op.size==64) && item.op[1].type==ZYDIS_OPERAND_TYPE_REGISTER &&
+                item.op[2].type==ZYDIS_OPERAND_TYPE_REGISTER && item.op[1].size==op.size &&
+                item.op[2].size==op.size && parent(item.op[1].reg.value)!=ZYDIS_REGISTER_RSP &&
+                parent(item.op[2].reg.value)!=ZYDIS_REGISTER_RSP) {
+                const std::array regs{item.op[1].reg.value,item.op[2].reg.value};
+                std::array<std::optional<NativeLine>,2> witnesses;
+                unsigned pending=3;
+                auto younger=previous;
+                for (unsigned i=pos, budget=8; i && budget && pending; --budget) {
+                    const auto ip=history[--i];
+                    Instruction source;
+                    if (!decoder.read(image,ip,source) || std::uint64_t(ip)+source.ins.length!=younger ||
+                        opaque(source.ins) || source.ins.meta.category==ZYDIS_CATEGORY_CALL ||
+                        source.ins.meta.category==ZYDIS_CATEGORY_RET ||
+                        source.ins.meta.category==ZYDIS_CATEGORY_COND_BR ||
+                        source.ins.meta.category==ZYDIS_CATEGORY_UNCOND_BR) break;
+                    younger=ip;
+                    for (unsigned arm=0;arm<regs.size();++arm) {
+                        const auto bit=1u<<arm;
+                        if (!(pending&bit)) continue;
+                        for (unsigned k=0;k<source.ins.operand_count;++k) {
+                            const auto &def=source.op[k];
+                            if (!writes(def,parent(regs[arm]))) continue;
+                            pending &= ~bit;
+                            // Only one plain explicit writer of this root:
+                            // a narrower partial write must block the older
+                            // full value rather than be ignored.
+                            const bool repeat=std::any_of(&source.op[0]+k+1,&source.op[0]+source.ins.operand_count,
+                                [&](const auto &other){return writes(other,parent(regs[arm]));});
+                            if (!repeat && def.visibility==ZYDIS_OPERAND_VISIBILITY_EXPLICIT &&
+                                (def.actions&ZYDIS_OPERAND_ACTION_WRITE) &&
+                                !(def.actions&ZYDIS_OPERAND_ACTION_CONDWRITE) &&
+                                (def.size==32 || def.size==64) && source.ins.meta.category!=ZYDIS_CATEGORY_SHIFT &&
+                                source.ins.meta.category!=ZYDIS_CATEGORY_ROTATE)
+                                witnesses[arm]=NativeLine{ip,decoder.format(source,image.pe.image_base+ip)};
+                            break;
+                        }
+                    }
+                }
+                const bool same=regs[0]==regs[1];
+                if (witnesses[0]) {
+                    witnesses[0]->text.insert(0,same ? "value/count: " : "value: ");
+                    append_input(out,std::move(*witnesses[0]),limit);
+                }
+                if (!same && witnesses[1]) {
+                    witnesses[1]->text.insert(0,"count: ");
+                    append_input(out,std::move(*witnesses[1]),limit);
+                }
+                if (bool(witnesses[0])!=bool(witnesses[1])) {
+                    origin->uncertain=true;
+                    out.scope+="; additional shift inputs unresolved";
+                }
+                return out;
+            }
             const bool carry=full_result && (m==ZYDIS_MNEMONIC_ADC || m==ZYDIS_MNEMONIC_SBB);
             if (carry) {
                 if (auto writer=flag_producer(image,item.ins,history.first(pos))) {

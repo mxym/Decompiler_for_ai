@@ -512,6 +512,54 @@ def check_partial_rotate_source(exe, path):
             assert len(full["lines"])==1 and "unresolved" in full["scope"], full
 
 
+def check_bmi2_shift_sources(exe, path):
+    # x86-64 ELF, static inspection only. The result query is immediately
+    # after the shift and must preserve the original writer row.
+    cases = (
+        ("b8070000000fb60f", "c4e271f7c0", "rax",
+         [(0, "value: mov eax"), (5, "count: movzx ecx, byte ptr [rdi]")]),  # SHLX
+        ("b807000000b901000000", "c4e2f3f7c0", "rax",
+         [(0, "value: mov eax"), (5, "count: mov ecx")]),  # SHRX, zero-extending source defs
+        ("b807000000", "c4e27af7c0", "eax",
+         [(0, "value/count: mov eax")]),  # SARX, same old EAX for both
+        ("b807000000b901000000b102", "c4e271f7c0", "rax",
+         [(0, "value: mov eax")]),  # partial CL is not a full old ECX witness
+        ("b807000000b90100000085ff7402b101", "c4e271f7c0", "rax",
+         []),  # alternate predecessor bypasses the latest write to CL
+        ("b807000000b901000000", "d3e0", "rax",
+         None),  # legacy SHL CL follows the original treatment
+        ("b901000000", "c4e271f707", "rax",
+         []),  # BMI2 memory source is outside this proof
+        ("b807000000b901000000" + "90"*9, "c4e271f7c0", "rax",
+         []),  # bounded 8-actual-instruction suffix
+    )
+    for prefix, shift, reg, wanted in cases:
+        preceding=bytes.fromhex(prefix)
+        inst=bytes.fromhex(shift)
+        body=preceding+inst+b"\xc3"
+        data=elf_image()
+        data[0x220:0x220+len(body)]=body
+        for table in (0x400,0x500):
+            struct.pack_into("<Q",data,table+2*24+16,len(body))
+        for s in (3,5):
+            struct.pack_into("<H",data,0x400+s*24+6,0)
+        path.write_bytes(data)
+        use=0x1020+len(body)-1
+        request=f"origin {use:x},{reg}"
+        first,ordinary,again=session(exe,path,request,"explain 1020",request)
+        assert first==again, (first,again)
+        assert first["lines"][0]["rva"]==use-len(inst), first
+        if wanted is not None:
+            added=first["lines"][1:]
+            assert len(added)==len(wanted), first
+            for row,(offset,prefix) in zip(added,wanted):
+                assert row["rva"]==0x1020+offset and row["text"].startswith(prefix), first
+            if preceding.endswith(b"\xb1\x02"):
+                assert "additional shift inputs unresolved" in first["scope"], first
+        assert all(not row["text"].startswith(("value/count: ","value: mov","count: mov"))
+                   for row in ordinary["lines"]), ordinary
+
+
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as tmp:
         exe = Path(sys.argv[1]).resolve()
@@ -527,4 +575,5 @@ if __name__ == "__main__":
         check_eax_return_paths(exe, Path(tmp)/"eax-return.dll")
         check_linear_eax_return(exe, Path(tmp)/"linear-eax-return.dll")
         check_partial_rotate_source(exe, Path(tmp)/"partial-rotate.elf")
+        check_bmi2_shift_sources(exe, Path(tmp)/"bmi2-shift.elf")
     print("[PASS] cross-block stack origins, loop stores and helper frame effects")
