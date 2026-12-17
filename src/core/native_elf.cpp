@@ -885,4 +885,36 @@ std::unique_ptr<NativeSymbols> load_elf(Bytes file,PeInfo &layout) {
     layout.valid=true;
     return symbols;
 }
+
+// Demand-side guard for exact concrete code after qualifying one selected
+// consumer. Inspect only the existing mapped dynamic tags; never enumerate
+// relocations or build a new index. Malformed/large entries unsupported.
+bool elf_file_code_has_no_textrel(const Image &image) {
+    if (!image.is_elf()) return false;
+    const auto file=image.bytes;
+    if (file.size()<64 || field<U16>(file,54)!=56) return false;
+    const auto count=field<U16>(file,56);
+    if (!count || count>64) return false;
+    const auto headers=slice(file,field<U64>(file,32),U64(count)*56);
+    if (headers.size()!=U64(count)*56) return false;
+    Bytes entries;
+    for (unsigned i=0;i<count;++i) {
+        const auto ph=headers.subspan(i*56,56);
+        if (field<U32>(ph,0)!=2) continue; // PT_DYNAMIC
+        if (!entries.empty()) return false;
+        const auto n=field<U64>(ph,32),off=field<U64>(ph,8);
+        const auto rva=image.from_va(field<U64>(ph,16));
+        if (!rva || !n || n>256*16 || n%16 || n>field<U64>(ph,40)) return false;
+        entries=slice(file,off,n);
+        const auto mapped=image.at(*rva);
+        if (entries.size()!=n || mapped.data()!=entries.data() || mapped.size()<n) return false;
+    }
+    if (entries.empty()) return true; // no dynamic loader tags
+    for (;!entries.empty();entries=entries.subspan(16)) {
+        const auto tag=field<U64>(entries,0),value=field<U64>(entries,8);
+        if (!tag) return true; // DT_NULL
+        if (tag==22 || (tag==30 && (value&4))) return false; // DT_TEXTREL / DT_FLAGS & DF_TEXTREL
+    }
+    return false; // unterminated
+}
 } // namespace dfa::native

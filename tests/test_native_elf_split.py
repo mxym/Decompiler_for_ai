@@ -1035,6 +1035,59 @@ def check_conditional_scalar_return_sources(exe, tmp):
         assert scalar[0]==scalar[1],(case,scalar)
 
 
+def check_projected_contextual_result(exe, tmp):
+    # GCC-independent ELF fixtures. The unrelated LEA between the seed
+    # and CALL leaves the physical E8 in the existing ForwardCall -> Text
+    # rewrite. Without the origin receipt this becomes "sub_1040(12)"
+    # followed by a register copy with unknown numerical value.
+    first = bytes.fromhex("5389d3bf0c0000008d5a05e83000000089da89c131cb89dfe8430000005bc3")
+    second = bytes.fromhex("5389d3bf170000008d5a05e8b0ffffff89da89c131cb89dfe8c3ffffff5bc3")
+    leaf = bytes.fromhex("85ff74048d4703c3b880ffffffc3")  # test edi; je; return edi+3 or -128
+    consume = bytes.fromhex("85c9740501f989c8c331c0c3")
+    heads = {
+        "plain": first,
+        "unknown": bytes.fromhex("5389d389f78d5a05e83300000089da89c131cb89dfe8460000005bc3"),
+        "incoming": bytes.fromhex("5389d385d27408bf0c0000008d5a05e82c00000089da89c131cb89dfe83f0000005bc3"),
+        "low-overwrite": bytes.fromhex("5389d3bf0c0000008d5a05e830000000b07f89c131cb89dfe8430000005bc3"),
+        "writable": first,
+        "textrel": first,
+    }
+    for kind, head in heads.items():
+        data = framed([(0x1000, head, ""), (0x1040, leaf, ""), (0x1060, consume, ""), (0x1080, second, "")])
+        size = 0x80 + len(second)
+        struct.pack_into("<QQ", data, 64+56+32, size, size)
+        if kind == "writable":
+            struct.pack_into("<I", data, 64+56+4, 7)  # PF_R | PF_W | PF_X
+        if kind == "textrel":
+            struct.pack_into("<H", data, 56, 5)
+            struct.pack_into("<IIQQQQQQ", data, 64+4*56, 2, 4, 0x450, 0x2150, 0x2150, 32, 32, 8)
+            struct.pack_into("<QQQQ", data, 0x450, 22, 0, 0, 0)  # DT_TEXTREL, DT_NULL
+        path = tmp / ("projected-context-" + kind + ".elf")
+        path.write_bytes(data)
+        for mode in ("--session", "--session-compact"):
+            cmd = ["explain 1000"]
+            if kind == "plain":
+                cmd += ["explain 1080", "explain 1000 3", "next", "function-asm 1000", "decompile 1000", "explain 1000"]
+            p = subprocess.run([str(exe), str(path), mode, "--gpu=off"],
+                               input="\n".join(cmd)+"\n", text=True, capture_output=True, check=True)
+            assert not p.stderr, p.stderr
+            replies = list(map(json.loads, p.stdout.splitlines()))
+            assert len(replies) == len(cmd), p.stdout
+            def text(reply):
+                return "\n".join(row["text"] for row in reply["lines"])
+            main = text(replies[0])
+            if kind != "plain":
+                assert "ecx=0xf" not in main and ("ecx=eax" in main or "ecx = eax" in main), (kind, mode, p.stdout)
+                continue
+            assert "sub_1040(12)" in main and "ecx=0xf" in main, p.stdout
+            assert "sub_1040(23)" in text(replies[1]) and "ecx=0x1a" in text(replies[1]), p.stdout
+            assert replies[2]["next_skip"] == 3 and "sub_1040(12)" in text(replies[2]), p.stdout
+            assert "ecx=eax" in text(replies[3]) and "ecx=0xf" not in text(replies[3]), p.stdout
+            assert "mov ecx, eax" in text(replies[4]).lower(), p.stdout
+            assert "0xf;" not in text(replies[5]) and "ecx" in text(replies[5]), p.stdout
+            assert main == text(replies[6]) and replies[0]["limited"] == replies[6]["limited"], p.stdout
+
+
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as tmp:
         exe = Path(sys.argv[1]).resolve()
@@ -1050,3 +1103,4 @@ if __name__ == "__main__":
         check_scalar_spill_reentry(exe, Path(tmp))
         check_joined_call_operand(exe, Path(tmp))
         check_conditional_scalar_return_sources(exe, Path(tmp))
+        check_projected_contextual_result(exe, Path(tmp))

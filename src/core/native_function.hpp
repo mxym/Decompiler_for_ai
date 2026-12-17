@@ -353,6 +353,10 @@ struct FunctionBody {
     // Rows moved into a conditional keep their physical RVA and a
     // different indentation. The address-ordered view stays untouched.
     std::vector<BodyRow> alternatives;
+    // Only the original standalone projection producer writes this receipt.
+    // Identity belongs to the alternative ID, not its text, RVA or copy.
+    struct ProjectedCallSite { std::size_t row; std::uint32_t ip; };
+    std::vector<ProjectedCallSite> projected_call_sites;
     BodyRow &compact_at(std::size_t index) {
         return index<rows.size() ? rows[index] : alternatives[index-rows.size()];
     }

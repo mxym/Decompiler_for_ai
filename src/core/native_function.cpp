@@ -5,6 +5,7 @@
 #include "native_choices.hpp"
 #include "native_call.hpp"
 #include "native_callsite.hpp"
+#include "native_concrete_path.hpp"
 #include "native_decode.hpp"
 #include "native_integer.hpp"
 #include "native_noreturn.hpp"
@@ -5554,6 +5555,14 @@ std::optional<std::pair<BodyRow,std::size_t>> compact_float_bool_select(
     return {};
 }
 
+bool physical_relative_call(const FunctionOp &op) {
+    return !op.incoming && !op.non_branch_entry && !op.remote_label && !op.folded &&
+        !(op.ins.attributes&special_prefix) && op.ins.encoding==ZYDIS_INSTRUCTION_ENCODING_LEGACY &&
+        op.ins.mnemonic==ZYDIS_MNEMONIC_CALL && op.ins.length==5 && op.ins.opcode==0xe8 &&
+        !op.linked() && !op.no_return && op.direct && op.ins.raw.imm[0].is_relative &&
+        op.ins.meta.branch_type==ZYDIS_BRANCH_TYPE_NEAR && op.ins.operand_width==64;
+}
+
 void compact_first_uses(const Image &image,const FunctionCode &code,FunctionBody &body,CallFlags &proof) {
     const bool dispatch_only=!code.local_branches_known();
     if (image.project || code.fragment || code.overlap ||
@@ -5706,7 +5715,22 @@ void compact_first_uses(const Image &image,const FunctionCode &code,FunctionBody
                     }
                     kept=next;
                 }
+                // A projection that consumed its result use isn't a standalone
+                // producer. Record only the prepared-input rewrite of one E8.
+                const auto keep_site=[&] {
+                    if (!(!result_used && call.kind==BodyRowKind::ForwardCall &&
+                    !call.compact_label && !call.has_action() && !call.compact_exit() &&
+                    call.count==1 && call.compact_count==1 && call.region==RegionForm::None &&
+                    image.is_elf() && image.sysv_abi() && code.bound && !code.automatic_types &&
+                    !code.inferred && !code.windowed && code.partial.empty() && !code.resume_rva &&
+                    code.transfers.empty() && code.jumps.empty() && code.switches.empty() &&
+                    !body.split_entry && body.projected_call_sites.size()<32 && physical_relative_call(*call.op)))
+                        return false;
+                    const auto source=code.ops.find(call.rva);
+                    return source!=code.ops.end() && &source->second==call.op;
+                }();
                 id=body.rows.size()+body.alternatives.size();
+                if (keep_site) body.projected_call_sites.push_back({id,call.rva});
                 body.alternatives.push_back({.rva=call.rva,.kind=BodyRowKind::Text,.saved_input=saved,
                     .indented=call.indented,.op=nullptr,.text=std::move(text)});
                 if (result_used) ++i;
@@ -5978,6 +6002,121 @@ std::string final_stable_sign_guard(const Image &image,const FunctionCode &code,
     return cond.empty() ? std::string{} : render_condition(image,code,row,true,{},false,std::move(cond));
 }
 
+// Bind one displayed accumulator copy to a concrete result on that same
+// physical CALL path. Do not evaluate leaves which have no selected user.
+std::string final_contextual_result(const Image &image,const FunctionCode &code,
+                                   const BodyRow &adjacent,const BodyRow *earlier,
+                                   const BodyRow &row,bool &attempted,
+                                   std::optional<std::uint32_t> adjacent_site,
+                                   std::optional<std::uint32_t> earlier_site) {
+    if (attempted || !row.op || row.kind!=BodyRowKind::Statement ||
+        row.op->ins.mnemonic!=ZYDIS_MNEMONIC_MOV || row.op->ins.operand_count_visible!=2 ||
+        row.count!=1 || row.compact_count!=1 || row.has_action() || row.compact_label || row.compact_exit() ||
+        row.region!=RegionForm::None || row.op->incoming || row.op->non_branch_entry || row.op->remote_label ||
+        row.op->names || row.op->folded || !image.is_elf() || !image.sysv_abi() || image.project ||
+        code.automatic_types || !code.bound || code.partial.size() || code.inferred || code.fragment ||
+        code.windowed || code.overlap || code.resume_rva || !code.jumps.empty() || !code.switches.empty())
+        return {};
+    const auto &dst=row.op->ops[0],&source=row.op->ops[1];
+    if (dst.type!=ZYDIS_OPERAND_TYPE_REGISTER || source.type!=ZYDIS_OPERAND_TYPE_REGISTER ||
+        !integer_operand(dst) || dst.size!=source.size ||
+        (source.reg.value!=ZYDIS_REGISTER_EAX && source.reg.value!=ZYDIS_REGISTER_RAX) ||
+        full_register(dst.reg.value)==ZYDIS_REGISTER_RSP || full_register(dst.reg.value)==ZYDIS_REGISTER_RAX ||
+        (row.op->ins.attributes&special_prefix) || row.op->ins.encoding!=ZYDIS_INSTRUCTION_ENCODING_LEGACY)
+        return {};
+    const auto use=code.ops.find(row.rva);
+    if (use==code.ops.begin() || use==code.ops.end() || &use->second!=row.op) return {};
+    const auto unique=[](const FunctionOp &op) {
+        return !op.incoming && !op.non_branch_entry && !op.remote_label &&
+               !(op.ins.attributes&special_prefix) && op.ins.encoding==ZYDIS_INSTRUCTION_ENCODING_LEGACY;
+    };
+    const auto selected=[](const BodyRow &x,const BodyRow &use) {
+        return x.indented==use.indented && x.compact_count==1 &&
+            !x.has_action() && !x.compact_label && !x.compact_exit() && x.region==RegionForm::None;
+    };
+    const auto matches=[](const BodyRow &x,const auto &physical,std::optional<std::uint32_t> site) {
+        if (x.op) return x.op==&physical.second;
+        return x.kind==BodyRowKind::Text && x.count==1 && site && *site==x.rva &&
+               *site==physical.first && physical_relative_call(physical.second);
+    };
+    if (!selected(adjacent,row)) return {};
+    auto at=std::prev(use);
+    if (std::uint64_t(at->first)+at->second.ins.length!=use->first || !unique(at->second) ||
+        !matches(adjacent,*at,adjacent_site)) return {};
+    if (at->second.ins.mnemonic!=ZYDIS_MNEMONIC_CALL) {
+        // Allow a selected, register-only transfer which cannot alter RAX.
+        const auto &gap=at->second;
+        if (!earlier || !selected(*earlier,row) || adjacent.kind!=BodyRowKind::Statement ||
+            adjacent.count!=1 || adjacent.rva!=at->first || gap.ins.mnemonic!=ZYDIS_MNEMONIC_MOV ||
+            gap.ins.operand_count_visible!=2 || gap.ops[0].type!=ZYDIS_OPERAND_TYPE_REGISTER ||
+            gap.ops[1].type!=ZYDIS_OPERAND_TYPE_REGISTER || !integer_operand(gap.ops[0]) ||
+            full_register(gap.ops[0].reg.value)==ZYDIS_REGISTER_RAX ||
+            full_register(gap.ops[0].reg.value)==ZYDIS_REGISTER_RSP || at==code.ops.begin()) return {};
+        const auto prior=std::prev(at);
+        if (std::uint64_t(prior->first)+prior->second.ins.length!=at->first || !matches(*earlier,*prior,earlier_site))
+            return {};
+        at=prior;
+    }
+    const auto &call=at->second;
+    if (!unique(call) || call.ins.mnemonic!=ZYDIS_MNEMONIC_CALL || call.ins.length!=5 ||
+        call.ins.opcode!=0xe8 || call.linked() || call.no_return || !call.direct ||
+        !call.ins.raw.imm[0].is_relative || call.ins.meta.branch_type!=ZYDIS_BRANCH_TYPE_NEAR ||
+        call.ins.operand_width!=64 || image.go_code(*call.direct)) return {};
+    constexpr ZydisRegister slots[]={ZYDIS_REGISTER_RDI,ZYDIS_REGISTER_RSI,ZYDIS_REGISTER_RDX,
+                                      ZYDIS_REGISTER_RCX,ZYDIS_REGISTER_R8,ZYDIS_REGISTER_R9};
+    // Reuse the already decoded caller setup. Explicit full writes only;
+    // the old observed width mask or a displayed argument is not a seed.
+    std::array<concrete::ConcreteSeed,std::size(slots)> values;
+    unsigned count=0,written=0;
+    auto setup=at;
+    for (unsigned n=0;n<3 && setup!=code.ops.begin();++n) {
+        const auto next=setup->first;
+        const auto &[ip,op]=*--setup;
+        if (std::uint64_t(ip)+op.ins.length!=next || !unique(op) || op.ins.operand_count_visible!=2 ||
+            (op.ins.mnemonic!=ZYDIS_MNEMONIC_MOV && op.ins.mnemonic!=ZYDIS_MNEMONIC_LEA) ||
+            op.ops[0].type!=ZYDIS_OPERAND_TYPE_REGISTER || !integer_operand(op.ops[0]) ||
+            full_register(op.ops[0].reg.value)==ZYDIS_REGISTER_RSP) break;
+        const auto &to=op.ops[0],&from=op.ops[1];
+        const auto root=full_register(to.reg.value);
+        const auto slot=std::find(std::begin(slots),std::end(slots),root);
+        if (slot==std::end(slots)) continue;
+        const unsigned bit=1u<<static_cast<unsigned>(slot-std::begin(slots));
+        if (written&bit) continue;
+        written|=bit;
+        if (op.ins.mnemonic!=ZYDIS_MNEMONIC_MOV || from.type!=ZYDIS_OPERAND_TYPE_IMMEDIATE ||
+            (to.size!=32 && to.size!=64)) continue;
+        values[count++]={root,from.imm.value.u&fixed_width::low(to.size)};
+    }
+    if (!count) return {};
+    const auto target=*call.direct;
+    const auto owner=image.runtime_piece(target);
+    if (!owner || owner->entry!=target || owner->begin!=target || owner->end<=target ||
+        owner->end-target>128 || !image.contiguous_code(target,owner->end-target)) return {};
+    // Read-only executable PT_LOAD plus file bytes for both exact owners.
+    const auto readonly_text=[&](std::uint32_t begin,std::uint32_t end) {
+        if (end<=begin) return false;
+        const auto &maps=image.pe.sections; // ELF loader sorts nonoverlapping PT_LOADs.
+        const auto next=std::upper_bound(maps.begin(),maps.end(),begin,
+            [](auto rva,const auto &section) {return rva<section.rva;});
+        if (next==maps.begin()) return false;
+        const auto &seg=*std::prev(next);
+        constexpr std::uint32_t rx=0x60000000u, rwx=0xe0000000u;
+        return (seg.characteristics&rwx)==rx && image.at(begin,true).size()>=end-begin;
+    };
+    const auto entry=code.ops.begin()->first;
+    const auto caller=image.runtime_piece(entry);
+    if (!caller || caller->entry!=entry || caller->begin!=entry || caller->end!=*code.bound ||
+        !readonly_text(entry,caller->end) || !readonly_text(target,owner->end)) return {};
+    attempted=true;
+    if (!elf_file_code_has_no_textrel(image)) return {};
+    const auto bytes=image.at(target,true);
+    unsigned fuel=32;
+    const auto proof=concrete::concrete_scalar_path(bytes.first(owner->end-target),
+        std::span(values).first(count),fuel);
+    if (!proof) return {};
+    return reg(dst.reg.value)+"=0x"+hex_rva(proof->rax&fixed_width::low(dst.size));
+}
+
 // Publish the two existing physical outcomes of one selected register
 // CMOV, without moving the flag writer or changing compact planning.
 std::string final_sign_select(const Image &image,const FunctionCode &code,
@@ -6092,6 +6231,16 @@ NativeAnswer body_page(const Image &image, const FunctionCode &code, FunctionBod
     const auto row_at = [&](std::size_t i) -> BodyRow & {
         return grouped ? body.compact_at(body.compact_rows[i]) : body.rows[i];
     };
+    const auto projected_site=[&](std::size_t i)->std::optional<std::uint32_t> {
+        if (!grouped || body.projected_call_sites.empty() || row_at(i).kind!=BodyRowKind::Text)
+            return std::nullopt;
+        const auto id=body.compact_rows[i];
+        const auto &sites=body.projected_call_sites;
+        const auto site=std::lower_bound(sites.begin(),sites.end(),id,
+            [](const auto &entry,std::size_t row) {return entry.row<row;});
+        if (site==sites.end() || site->row!=id) return std::nullopt;
+        return site->ip;
+    };
     const auto first = std::min(skip, size);
     auto end = first + std::min(limit, size - first);
     auto ordinary=end;
@@ -6154,6 +6303,7 @@ NativeAnswer body_page(const Image &image, const FunctionCode &code, FunctionBod
     auto &line = answer.lines.emplace_back(NativeLine{row_at(first).rva, {}});
     PageCalls calls;
     unsigned shown_return_budget=2;
+    bool tried_contextual_path=false;
     const bool brief_calls=mode==NativeMode::Explain && !image.project && code.transfers.empty();
     bool saved_input=code.saved_bases;
     if (saved_input) answer.scope+=image.sysv_abi() ? "; assumes SysV callee-save" : "; assumes Win64 callee-save";
@@ -6195,6 +6345,11 @@ NativeAnswer body_page(const Image &image, const FunctionCode &code, FunctionBod
             if (precise.empty() && brief_calls && i>first && row.op &&
                 (row.op->ins.mnemonic==ZYDIS_MNEMONIC_CMOVS || row.op->ins.mnemonic==ZYDIS_MNEMONIC_CMOVNS))
                 precise=final_sign_select(image,code,row_at(i-1),row);
+            if (precise.empty() && brief_calls && i>first && !tried_contextual_path &&
+                row.op && row.op->ins.mnemonic==ZYDIS_MNEMONIC_MOV)
+                precise=final_contextual_result(image,code,row_at(i-1),i-first>1 ? &row_at(i-2) : nullptr,
+                                                 row,tried_contextual_path,projected_site(i-1),
+                                                 i-first>1 ? projected_site(i-2) : std::nullopt);
             append(precise.empty() ? std::string_view(text) : std::string_view(precise));
         } else append(text);
         if (notes) row_comments(*notes,code,line,i,size,[&](std::size_t j){return row_at(j).rva;},body.split_entry);
