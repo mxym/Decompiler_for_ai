@@ -297,6 +297,54 @@ def check_wrappers_and_comparisons(path, query, session):
         assert known in str(answer) and missing not in str(answer),answer
 
 
+def check_adjacent_jcc_source(path, query):
+    def install(body):
+        data,starts=program([bytes.fromhex(body)])
+        path.write_bytes(data)
+        return starts[0]
+
+    # The second condition reads the same CMP after the first is not
+    # taken; the producer is in its sole direct fall-through predecessor.
+    start=install("8b0183f80174037e02c3c3c3")
+    one=query(f"--branch={start+5:x}")
+    two=query(f"--branch={start+7:x}")
+    assert one["lines"][1]["rva"]==two["lines"][1]["rva"]==start+2,(one,two)
+    assert one["lines"][1]["text"]==two["lines"][1]["text"],(one,two)
+    assert f"+0x{start:x} mov eax" in two["lines"][1]["text"],two
+
+    # A rejoining arm supplies another flag writer. Do not attach the
+    # first arm's read to the second Jcc as its only source.
+    start=install("4585c0740a8b0183f80174077e05c385d2ebf9c3")
+    join=query(f"--branch={start+12:x}")
+    assert [r["rva"] for r in join["lines"]]==[start+12,start+7,start+15],join
+    assert "mov eax" not in str(join),join
+
+    # A same-function direct CALL can reach the second branch without
+    # appearing as a normal Graph predecessor. Keep the old flags-only row.
+    start=install("8b0183f80174077e03c39090c390e8f4ffffffc3")
+    alternate=query(f"--branch={start+7:x}")
+    assert alternate["lines"][1]["rva"]==start+2 and "mov eax" not in str(alternate),alternate
+
+    # A non-writing register copy leaves the old flags live, but is
+    # not the adjacent second-branch case covered here.
+    start=install("8b0183f801740489d07e01c3c3")
+    delayed=query(f"--branch={start+9:x}")
+    assert delayed["lines"][1]["rva"]==start+2 and "mov eax" not in str(delayed),delayed
+
+    # A call result is not a local address/value witness in the new path.
+    data,starts=program([bytes.fromhex("e80000000083f80174037e02c3c3c3"),bytes.fromhex("b803000000c3")])
+    struct.pack_into("<i",data,0x201,starts[1]-(starts[0]+5))
+    path.write_bytes(data)
+    call=query(f"--branch={starts[0]+10:x}")
+    assert call["lines"][1]["rva"]==starts[0]+5 and " after " not in str(call),call
+
+    # A fresh TEST overrides the prior CMP; the old load is no longer
+    # the source of the flag value reaching the second branch.
+    start=install("8b0183f801740485c07e01c3c3")
+    overwritten=query(f"--branch={start+9:x}")
+    assert overwritten["lines"][1]["rva"]==start+7 and "mov eax" not in str(overwritten),overwritten
+
+
 def check(exe, root):
     path = root / "views.exe"
     env = dict(os.environ, DFA_CACHE=str(root / "cache"))
@@ -2174,6 +2222,8 @@ def check(exe, root):
         for mode in ("explain","decompile"):
             text=str(query("--"+mode+"=entry")["lines"])
             assert ("/* bytes" in text)==preview and ('return image+0x2000' in text)==(ret==b"\xc3")
+
+    check_adjacent_jcc_source(path,query)
 
     data,addr=program([bytes.fromhex("0f b6 01 01 d0 89 c0 48 c1 e0 11 c3"),
                        bytes.fromhex("b8 0a 00 00 00 48 89 ca c3"),

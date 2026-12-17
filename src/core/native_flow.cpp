@@ -949,7 +949,8 @@ std::size_t listing_bytes(const Code &code) {
 
 // Trace a comparison's base at the point of use. Keep the instruction
 // addresses so that each step in a pointer chain is independently visible.
-void comparison_sources(const Image &image,std::span<const Op> block,NativeLine &writer) {
+void comparison_sources(const Image &image,std::span<const Op> block,NativeLine &writer,
+                        bool describe_call=true) {
     if (block.size()>10) block=block.last(10);
     while (!block.empty() && block.back().ip>writer.rva) block=block.first(block.size()-1);
     if (block.size()<2 || block.back().ip!=writer.rva) return;
@@ -988,7 +989,8 @@ void comparison_sources(const Image &image,std::span<const Op> block,NativeLine 
     const Op *copy=nullptr;
     for (auto it=block.rbegin()+1;it!=block.rend();++it) {
         if (it->flow==Flow::Call) {
-            if (it->target==missing || it->target==it->ip+it->length || root(reg)!=ZYDIS_REGISTER_RAX) return;
+            if (!describe_call || it->target==missing || it->target==it->ip+it->length ||
+                root(reg)!=ZYDIS_REGISTER_RAX) return;
             if (copy) writer.text+=" ; +0x"+hex_rva(copy->ip)+" "+format_flow_instruction(image,copy->ip,copy->length,{});
             writer.text+=" ; "+std::string(ZydisRegisterGetString(reg))+" after +0x"+hex_rva(it->ip)+" call +0x"+hex_rva(it->target);
             return;
@@ -1056,7 +1058,27 @@ NativeAnswer branch_writers(const Graph &g,const Image &image,unsigned block,uns
         if (flags.writers.size()==1 && !flags.unresolved && !bounded &&
             (writer.mnemonic==ZYDIS_MNEMONIC_CMP || writer.mnemonic==ZYDIS_MNEMONIC_TEST)) {
             const auto first=g.blocks[block].first;
-            comparison_sources(image,std::span(g.code.ops).subspan(first,use-first),out.lines.back());
+            const auto ops=std::span(g.code.ops);
+            comparison_sources(image,ops.subspan(first,use-first),out.lines.back());
+            // A second adjacent Jcc can consume the same comparison in
+            // its sole fall-through predecessor. Trace at the CMP/TEST,
+            // not at the use, and do not cross a call or a block boundary.
+            // A direct call target is labeled even when the general
+            // discovery pass did not collect a classified call entry.
+            if (use==first && g.code.partial.empty() && !g.code.overlapping && !g.code.resume &&
+                g.code.call_entries.empty() && g.code.jumps.empty() && g.code.switches.empty() &&
+                !std::binary_search(g.code.labels.begin(),g.code.labels.end(),ip)) {
+                const auto incoming=g.predecessors(block);
+                if (incoming.size()==1) {
+                    const auto &prior=g.blocks[incoming.front()];
+                    if (prior.fall==block && prior.taken!=block && prior.first<prior.last &&
+                        ops[prior.last].flow==Flow::Conditional &&
+                        ops[prior.last].ip+ops[prior.last].length==ip &&
+                        ops[prior.last-1].ip==writer.line.rva)
+                        comparison_sources(image,ops.subspan(prior.first,prior.last-prior.first),
+                                           out.lines.back(),false);
+                }
+            }
         }
     }
     out.scope=flags.writers.size()==1 ? "flag producer on a known predecessor path" : "flag sources on known predecessor paths";
