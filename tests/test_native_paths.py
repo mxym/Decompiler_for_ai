@@ -576,6 +576,63 @@ def check_shared_calculation(exe, path):
     assert replies[-3]["lines"][0]["rva"]==replies[-2]["lines"][0]["rva"]==0x1007
 
 
+def check_string_move_effects(exe, path):
+    # The generated code is never executed. Pin one physical A5 row
+    # inside a statically induced loop, including differing address/segment
+    # assumptions, and keep the SSE opcode that shares its mnemonic separate.
+    cases = [
+        ("fc", "a5", "", True),    # CLD
+        ("fd", "a5", "fc", True),  # STD, restore DF before RET
+        ("", "a5", "", True),      # entry DF not assumed
+        ("", "f2 0f 10 06", "", False),  # SSE MOVSD xmm0,[rsi]
+        ("", "f3 a5", "", False),        # REP
+        ("", "67 a5", "", False),        # addr32
+        ("", "64 a5", "", False),        # FS
+        ("", "48 a5", "", False),        # qword move
+    ]
+    bodies, offsets = [], []
+    for before, ins, after, _ in cases:
+        before, ins, after = map(bytes.fromhex, (before, ins, after))
+        loop = ins + b"\x83\xea\x01"  # sub edx,1
+        loop += bytes((0x75, (-(len(loop) + 2)) & 255))
+        taken = before + loop + after
+        bodies.append(b"\x85\xd2\x74" + bytes([len(taken)]) + taken + b"\xb8\x13\x00\x00\x00\xc3")
+        offsets.append(4 + len(before))
+    image, entries = program(bodies)
+    path.write_bytes(image)
+    note = " /* mem32[rdi]=mem32[rsi]; rsi,rdi += DF ? -4 : 4 */"
+
+    def query(*args):
+        return json.loads(subprocess.check_output(
+            [exe, path, *args, "--json", "--gpu=off"], timeout=30))
+
+    def joined(answer):
+        return "\n".join(row["text"] for row in answer["lines"])
+
+    for entry, offset, (_, opcode, _, positive) in zip(entries, offsets, cases):
+        address = entry + offset
+        default = query(f"--explain={entry:x}")
+        assert not default["limited"], default
+        ordinary = joined(default)
+        # The appended effects stay on the one original row, inside the loop.
+        if positive:
+            assert ordinary.count("movsd" + note) == ordinary.count(note) == 1, default
+            rank = next(i for i, line in enumerate(ordinary.splitlines()) if note in line)
+            single = query(f"--explain={entry:x}", f"--native-skip={rank}", "--native-limit=1")
+            assert single["lines"][0]["rva"] == address and note in joined(single), single
+        else:
+            assert note not in ordinary, default
+        raw = query(f"--asm={address:x}", "--native-limit=1")
+        assert raw["lines"][0]["rva"] == address and note not in joined(raw), raw
+        if opcode == "a5":
+            assert joined(raw) == "movsd", raw
+        full = query(f"--decompile={entry:x}")
+        assert note not in joined(full), full
+        terse = subprocess.check_output([exe, path, "--session-compact", "--gpu=off"],
+                                        input=f"explain {entry:x} 32\n".encode(), timeout=30)
+        assert note not in joined(json.loads(terse)), terse
+
+
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as folder:
         check(Path(sys.argv[1]).resolve(), Path(folder)/"branches.dll")
@@ -585,3 +642,4 @@ if __name__ == "__main__":
         check_grouped_call(Path(sys.argv[1]).resolve(), Path(folder)/"callback.dll")
         check_deep_loops(Path(sys.argv[1]).resolve(), Path(folder)/"deep.dll")
         check_shared_calculation(Path(sys.argv[1]).resolve(), Path(folder)/"pairs.dll")
+        check_string_move_effects(Path(sys.argv[1]).resolve(), Path(folder)/"string-moves.dll")

@@ -5425,6 +5425,17 @@ NativeAnswer body_page(const Image &image, const FunctionCode &code, FunctionBod
                 std::to_string(x.origins[x.reg]-1)+lane+"]";
             if (text.size()+suffix.size()<=80) line.text+=suffix;
         }
+        // The unprefixed long-mode A5 is a single string transfer, not SSE
+        // MOVSD. Its implicit operands are fixed even if DF is unknown.
+        if (mode==NativeMode::Explain && !format.terse && row.kind==BodyRowKind::Assembly &&
+            !row.has_action() && row.count==1 && row.compact_count==1 && row.op) {
+            const auto &ins=row.op->ins;
+            if (ins.meta.category==ZYDIS_CATEGORY_STRINGOP && ins.mnemonic==ZYDIS_MNEMONIC_MOVSD &&
+                ins.encoding==ZYDIS_INSTRUCTION_ENCODING_LEGACY && ins.opcode_map==ZYDIS_OPCODE_MAP_DEFAULT &&
+                ins.opcode==0xa5 && ins.length==1 && ins.operand_width==32 && ins.address_width==64 &&
+                !ins.operand_count_visible)
+                line.text+=" /* mem32[rdi]=mem32[rsi]; rsi,rdi += DF ? -4 : 4 */";
+        }
         if (notes) row_comments(*notes,code,line,i,size,[&](std::size_t j){return row_at(j).rva;},body.split_entry);
     }
     return answer;
