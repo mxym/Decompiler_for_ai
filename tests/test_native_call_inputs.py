@@ -646,12 +646,41 @@ def check_win64_homes(exe, path):
     assert "-> Box::build [rcx=rsp+40,rdx=rsp+56]" in visible, visible
 
 
+def check_call_byte_order_values(exe, root):
+    from test_native_elf_split import framed
+
+    # Anonymous target consumes both physical GPRs. The undecorated
+    # byte swap remains executed; only the call-site value is filled in.
+    child = bytes.fromhex("48 8d 04 37 c3")
+    cases = (
+        ("bf 78563412 0f cf", "0x78563412", "bswap edi"),
+        ("48 bf 1877665544332211 48 0f cf", "0x1877665544332211", "bswap rdi"),
+        ("bf 78563412 40 88 f7 0f cf", None, "bswap edi"),  # unknown low DIL
+        ("8b 3f 0f cf", None, "bswap edi"),  # fresh memory observation
+    )
+    for i, (setup, value, swap) in enumerate(cases):
+        path = root / f"call-byte-order-{i}.elf"
+        pre = bytes.fromhex("48 83 ec 08 " + setup + " be 09000000")
+        ip = 0x1000 + len(pre)
+        caller = pre + direct(0xe8, ip, 0x1040) + bytes.fromhex("48 83 c4 08 c3")
+        path.write_bytes(framed([(0x1000, caller, ""), (0x1040, child, "")]))
+        first, raw, repeat = run(exe, path, ["explain 1000", "function-asm 1000", "explain 1000"])
+        ordinary = text(first)
+        assert first==repeat and swap in ordinary, (first, repeat)
+        assert any(line["rva"]==ip and line["text"].startswith("call") for line in raw["lines"]), raw
+        if value is None:
+            assert "sub_1040(rdi,u32(9))" in ordinary, ordinary
+        else:
+            assert f"sub_1040({value},u32(9))" in ordinary, ordinary
+
+
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as tmp:
         exe = Path(sys.argv[1]).resolve()
         root = Path(tmp)
         check_pe(exe, root / "invoice.dll")
         check_elf(exe, root / "invoice.so")
+        check_call_byte_order_values(exe, root)
         check_itanium_templates(exe, root / "arithmetic.dll")
         check_bounded_target(exe, root / "bounded.dll")
         check_lifetime_aliases(exe, root / "lifetime.dll")

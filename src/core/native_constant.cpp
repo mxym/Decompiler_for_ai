@@ -110,9 +110,10 @@ struct Bound {
 struct Constants {
     const Image &image;
     Iter begin;
-    bool straight_line;
+    bool straight_line,direct_call;
     unsigned remaining=16,probes=32;
-    Constants(const Image &img,Iter start,bool local=false) : image(img),begin(start),straight_line(local) {}
+    Constants(const Image &img,Iter start,bool local=false,bool call=false)
+        : image(img),begin(start),straight_line(local),direct_call(call) {}
     ZydisDecodedOperand scratch[ZYDIS_MAX_OPERAND_COUNT];
 
     // Only cross straight-line flag-preserving instructions. A second
@@ -293,6 +294,18 @@ struct Constants {
         const unsigned width=v[0].size;
         const auto mask=fixed_width::low(width);
         if (const auto n=direct_literal(op)) return Value::exact(*n);
+        // Resolve the physical argument snapshot only. An unknown byte
+        // remains unknown, and a dword result clears the upper half.
+        if (direct_call && count==1 && m==ZYDIS_MNEMONIC_BSWAP &&
+            ins.opcode_map==ZYDIS_OPCODE_MAP_0F && (ins.opcode&0xf8)==0xc8 &&
+            v[0].actions==ZYDIS_OPERAND_ACTION_READWRITE) {
+            const auto prior=before(it,v[0].reg.value).slice(width);
+            if (!prior.full()) return {};
+            U64 swapped=0;
+            for (unsigned i=0;i<width/8;++i)
+                swapped=(swapped<<8)|((prior.value>>(i*8))&255);
+            return Value::exact(swapped);
+        }
         if (count==2 && m==ZYDIS_MNEMONIC_LEA && v[1].type==ZYDIS_OPERAND_TYPE_MEMORY &&
             ins.address_width==64) {
             const auto &mem=v[1].mem;
@@ -342,12 +355,13 @@ struct Constants {
 } // namespace
 
 std::optional<std::uint64_t> register_literal(const Image &image,const FunctionCode &code,std::uint32_t ip,
-                                               const ZydisDecodedOperand &src,bool straight_line) {
+                                               const ZydisDecodedOperand &src,bool straight_line,bool direct_call) {
     if (code.overlap || code.fragment || code.windowed || code.resume_rva || (!straight_line && !code.partial.empty()) ||
         src.type!=ZYDIS_OPERAND_TYPE_REGISTER || gpr_number(src.reg.value)<0) return {};
     const auto it=code.ops.find(ip);
     if (it==code.ops.end()) return {};
-    Constants constants{image,code.ops.begin(),straight_line};
+    Constants constants{image,code.ops.begin(),straight_line,
+                        direct_call && image.sysv_abi() && !image.project && !code.automatic_types};
     const auto value=constants.before(it,src.reg.value).slice(src.size,byte_shift(src.reg.value));
     if (value.full()) return value.value;
     return {};

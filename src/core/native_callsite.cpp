@@ -1702,7 +1702,8 @@ void observed_calls(const Image &image,FunctionCode &code,FunctionBody &body,U32
             src.reg.value=physical_register(args[i],src.size);
             const auto n=nearby.mask&mask ?
                 std::optional{nearby.values[i]&(src.size<64 ? (std::uint64_t{1}<<src.size)-1 : UINT64_MAX)} :
-                register_literal(image,code,call->first,src,straight_line);
+                register_literal(image,code,call->first,src,straight_line,
+                                 !site.incomplete && input.resolved && !input.encoded);
             if (n) {
                 literals.values[i]=*n;
                 literals.mask|=mask;
