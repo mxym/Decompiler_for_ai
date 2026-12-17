@@ -1371,6 +1371,37 @@ def check(exe, root):
     shifted = at_return("89 d0 d3 e0", "eax")
     assert "value: mov eax, edx" in str(shifted) and "count: entry cl (Win64 arg1)" in str(shifted), shifted
 
+    # A bit edit is not the definition of the otherwise preserved value.
+    # Proven dword zero extension lets a high set/clear keep its low source.
+    for code in (
+        "89 c8 48 0f ba e8 20",      # BTS rax,32 (ordinary caller preparation)
+        "89 c8 90 48 0f ba f0 3f",   # BTR rax,63, independent instruction
+        "89 c8 0f ba f8 05",         # BTC eax,5; the upper half stays zero
+        "48 89 c8 48 0f ba f8 05",   # BTC rax,5; the full old value is used
+    ):
+        bit = at_return(code)
+        expected = "entry rcx" if code.startswith("48") else "entry ecx"
+        assert (len(bit["lines"]) == 2 and bit["lines"][1]["rva"] == 0x1000 and
+                expected in bit["lines"][1]["text"]), bit
+    low = at_return("48 89 c8 48 0f ba e8 20", "eax")
+    high = at_return("48 89 c8 48 0f ba e8 03", "ah")
+    assert "entry ecx" in low["lines"][1]["text"] and "entry ch" in high["lines"][1]["text"], (low, high)
+    for code in (
+        "48 89 c8 48 0f ba e8 20",   # Other high bits not proved zero.
+        "89 c8 b4 ff 48 0f ba e8 20", # Intervening partial write.
+        "89 c8 48 0f ba e8 03",      # Set bit inside the requested low part.
+        "89 c8 48 0f ba f0 21 48 0f ba e8 20", # Earlier edit not a dword definition.
+        "89 c8 0f 44 c2 48 0f ba e8 20",      # Conditional dword write.
+        "89 c8 ad 48 0f ba e8 20",             # Implicit LODSD result is not accepted.
+        "89 c8 48 0f ab c8",         # Register-selected index.
+        "48 0f ba e9 20"             # No reaching writer for the old value.
+    ):
+        use = "rcx" if code == "48 0f ba e9 20" else "rax"
+        bit = at_return(code, use)
+        assert len(bit["lines"]) == 1 and bit["lines"][0]["text"].startswith("bts"), bit
+    mem = at_return("89 d0 48 0f ba 29 20", "eax")
+    assert len(mem["lines"]) == 1 and "entry edx" in mem["lines"][0]["text"], mem
+
     # Masked counts 0x60 & 63 = 32 and 0x28 & 31 = 8 clear EAX and AL,
     # respectively, but leave old bits in RAX and AH. Keep the SHL anchor.
     path.write_bytes(program([bytes.fromhex("48 8b 01 48 c1 e0 60 c3")])[0])

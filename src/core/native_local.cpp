@@ -2289,6 +2289,7 @@ NativeAnswer local_query(const Image &image, NativeMode mode, std::uint32_t begi
         }
         if (out.scope.find("caller stack value unresolved")==out.scope.npos) out.scope+="; caller stack value unresolved";
     };
+    bool need_dword_definition=false;
     for (unsigned nback = 0; nback < seen; ++nback) {
         const auto pos=seen-1-nback;
         const auto previous = history[pos];
@@ -2299,6 +2300,9 @@ NativeAnswer local_query(const Image &image, NativeMode mode, std::uint32_t begi
             return out;
         }
         const auto root=parent(wanted);
+        const auto kind=item.ins.meta.category;
+        if (need_dword_definition && (kind==ZYDIS_CATEGORY_CALL || kind==ZYDIS_CATEGORY_COND_BR ||
+            kind==ZYDIS_CATEGORY_UNCOND_BR || kind==ZYDIS_CATEGORY_RET || opaque(item.ins))) return out;
         if (item.ins.meta.category == ZYDIS_CATEGORY_CALL) {
             if (call_to_next(item.ins)) {
                 if (root!=ZYDIS_REGISTER_RSP) continue;
@@ -2493,6 +2497,19 @@ NativeAnswer local_query(const Image &image, NativeMode mode, std::uint32_t begi
             if (op.type != ZYDIS_OPERAND_TYPE_REGISTER || !(op.actions & ZYDIS_OPERAND_ACTION_MASK_WRITE) ||
                 parent(op.reg.value)!=root)
                 continue;
+            if (need_dword_definition) {
+                // A full, unconditional dword definition is enough: the
+                // high old bits at the edit were all zero, not input bits.
+                const auto repeated=ZYDIS_ATTRIB_HAS_REP|ZYDIS_ATTRIB_HAS_REPE|ZYDIS_ATTRIB_HAS_REPNE;
+                if (n || !item.ins.operand_count_visible || op.size!=32 ||
+                    !(op.actions&ZYDIS_OPERAND_ACTION_WRITE) || (op.actions&ZYDIS_OPERAND_ACTION_CONDWRITE) ||
+                    (item.ins.attributes&repeated) || shift_write(item)!=ShiftWrite::Written) return out;
+                for (unsigned j=1;j<item.ins.operand_count;++j)
+                    if (item.op[j].type==ZYDIS_OPERAND_TYPE_REGISTER &&
+                        (item.op[j].actions&ZYDIS_OPERAND_ACTION_MASK_WRITE) &&
+                        parent(item.op[j].reg.value)==root) return out;
+                need_dword_definition=false;
+            }
             const auto width = ZydisRegisterGetWidth(ZYDIS_MACHINE_MODE_LONG_64, wanted);
             if (width == 8 && op.size == 8 && op.reg.value != wanted)
                 continue;
@@ -2659,6 +2676,25 @@ NativeAnswer local_query(const Image &image, NativeMode mode, std::uint32_t begi
                 break;
             }
             const bool covers_slice=full_result || (!n && width<op.size);
+            if (origin && origin->expand_returns && covers_slice && root!=ZYDIS_REGISTER_RSP &&
+                item.ins.operand_count_visible==2 && item.op[1].type==ZYDIS_OPERAND_TYPE_IMMEDIATE && (op.size==16 || op.size==32 || op.size==64) &&
+                (m==ZYDIS_MNEMONIC_BTS || m==ZYDIS_MNEMONIC_BTR || m==ZYDIS_MNEMONIC_BTC)) {
+                const auto bit=static_cast<unsigned>(item.op[1].imm.value.u)&(op.size-1);
+                const auto low=wanted>=ZYDIS_REGISTER_AH && wanted<=ZYDIS_REGISTER_BH ? 8u : 0u;
+                if (m!=ZYDIS_MNEMONIC_BTC && bit>=low && bit<low+width) {
+                    // Do not blame an overwritten bit on the old value.
+                    // Continue only if the same backward pass can prove
+                    // all other high bits zero and only the low dword live.
+                    if (width!=64 || op.size!=64 || bit<32) return out;
+                    const auto slice=register_part(op.reg.value,32);
+                    if (slice==ZYDIS_REGISTER_NONE) return out;
+                    wanted=slice;
+                    need_dword_definition=true;
+                } else if (width==64 && op.size==32) {
+                    wanted=op.reg.value;
+                }
+                break;
+            }
             const bool arithmetic=covers_slice && item.ins.operand_count_visible==2 && (carry || binary_update(m));
             const bool shift=covers_slice && item.ins.operand_count_visible==2 && shift_or_rotate(m);
             if ((arithmetic || shift) && item.op[1].type==ZYDIS_OPERAND_TYPE_IMMEDIATE) {
@@ -2826,6 +2862,7 @@ NativeAnswer local_query(const Image &image, NativeMode mode, std::uint32_t begi
             return out;
         }
     }
+    if (need_dword_definition) return out;
     if (reaches_entry) {
         const auto root=ZydisRegisterGetLargestEnclosing(ZYDIS_MACHINE_MODE_LONG_64,wanted);
         static constexpr std::array win{ZYDIS_REGISTER_RCX,ZYDIS_REGISTER_RDX,ZYDIS_REGISTER_R8,ZYDIS_REGISTER_R9};
