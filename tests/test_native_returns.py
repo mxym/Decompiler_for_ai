@@ -902,6 +902,51 @@ def check_extended_word_to_double(exe, root):
         assert physical[site]==instruction, raw
 
 
+def check_entry_vector_bit_copies(exe, root):
+    path = root/"sample-bits.elf"
+
+    def write(body, loader=False):
+        code = bytes.fromhex("f3 0f 1e fa "+body+" c3")
+        data = framed()
+        if loader:
+            struct.pack_into("<Q", data, 24, 0x1030)
+        struct.pack_into("<i", data, 0x334, len(code))
+        data[0x230:0x230+len(code)] = code
+        path.write_bytes(data)
+
+    # Same bit-copy semantics with different widths, physical source
+    # registers, and independent copy scheduling after MOVQ.
+    for body, site, instruction, returned in (
+            ("66 0f 7e d0 c1 e8 08", 0x1034, "movd eax, xmm2",
+             {"return (xmm2.lo32 >> 8);"}),
+            ("90 66 49 0f 7e db 4c 89 d8 48 c1 e8 20", 0x1035, "movq r11, xmm3",
+             {"return (xmm3.lo64 >> 32);"}),
+            ("c5 f9 7e d0 c1 e8 08", 0x1034, "vmovd eax, xmm2",
+             {"return (xmm2.lo32 >> 8);"}),
+            ("66 0f 7e d0 48 c1 e8 20", 0x1034, "movd eax, xmm2",
+             {"return (u64(xmm2.lo32) >> 32);", "return 0;"})):
+        write(body)
+        full, raw = run(exe, path, ["decompile 1030", "function-asm 1030"])
+        rows = {row["rva"]: row["text"] for row in raw["lines"]}
+        assert not full["limited"] and "XMM0.f" not in full["scope"], full
+        assert any(line.strip() in returned for line in text(full).splitlines()), full
+        assert rows[site]==instruction and rows[max(rows)]=="ret", raw
+
+    # A local vector definition and a non-function loader entry must
+    # not become reads of an original function input. MMX is a different
+    # register class, and a real following load stays in the ordinary body.
+    for body, loader, site, instruction in (
+            ("66 0f ef db 66 0f 7e d8 c1 e8 08", False, 0x1038, "movd eax, xmm3"),
+            ("66 0f 7e d0 c1 e8 08", True, 0x1034, "movd eax, xmm2"),
+            ("0f 7e c0 c1 e8 08", False, 0x1034, "movd eax, mm0"),
+            ("66 0f 7e d0 03 07", False, 0x1038, "add eax, [rdi]")):
+        write(body, loader)
+        brief, raw = run(exe, path, ["explain 1030", "function-asm 1030"])
+        assert "return (xmm" not in text(brief), brief
+        physical = {row["rva"]: row["text"] for row in raw["lines"]}
+        assert physical[site]==instruction, raw
+
+
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as tmp:
         check(Path(sys.argv[1]).resolve(), Path(tmp))
@@ -922,4 +967,5 @@ if __name__ == "__main__":
         check_signed_memory_conversion(Path(sys.argv[1]).resolve(), Path(tmp))
         check_ordered_float_reuse(Path(sys.argv[1]).resolve(), Path(tmp))
         check_extended_word_to_double(Path(sys.argv[1]).resolve(), Path(tmp))
+        check_entry_vector_bit_copies(Path(sys.argv[1]).resolve(), Path(tmp))
     print("[PASS] typed terminal results and preserved return addresses")

@@ -510,6 +510,7 @@ struct State {
     std::optional<Comparison> cmp;
     unsigned comparisons=0;
     bool guarded_bytes=false; // whole-leaf proof: unsigned guard and optional byte fallback
+    bool entry_vector_value=false, other_vector_entry=false;
     std::vector<NativeLine> reads;
     std::size_t bound_reads=0; // reads that dominate both arms of a branch
     std::size_t eager_reads=0; // CMOV's source is read even when not selected
@@ -1184,6 +1185,7 @@ bool guarded_byte_return(const FunctionCode &code,const Image &image,const Proje
 std::optional<Value> read_value(State &s,const FunctionOp &op,unsigned index,unsigned width,std::uint32_t ip) {
     const auto &v=op.ops[index];
     if (v.type!=ZYDIS_OPERAND_TYPE_MEMORY) return operand(s,v,width);
+    if (s.entry_vector_value) return {}; // Use only the pure integer leaf path.
     if (auto arg=operand(s,v,width)) {
         ++s.stack_reads;
         if (s.dead_stack_read) {
@@ -1407,6 +1409,34 @@ std::optional<Value> compute(const FunctionOp &op, State &s,std::uint32_t ip=0,c
     };
     if (m == ZYDIS_MNEMONIC_LEA && op.ops[1].type == ZYDIS_OPERAND_TYPE_MEMORY)
         return address(s,op,false,1,ip);
+    const bool vector_dword=m==ZYDIS_MNEMONIC_MOVD || m==ZYDIS_MNEMONIC_VMOVD;
+    if (vector_dword || m==ZYDIS_MNEMONIC_MOVQ || m==ZYDIS_MNEMONIC_VMOVQ) {
+        const auto &ins=op.ins;
+        const auto *code=s.address_facts;
+        if (!s.sysv || !s.image || !s.image->is_elf() || s.image->project || s.input_names ||
+            s.shift_names || s.call || s.restore || s.early_restore || s.other_vector_entry ||
+            !s.reads.empty() || s.stack_reads || !code || !code->bound || code->inferred ||
+            code->fragment || code->windowed || code->resume_rva || code->overlap || code->back_edge ||
+            !code->partial.empty() || !code->jumps.empty() || !code->switches.empty() ||
+            (s.image->has_entry() && s.image->pe.entry_rva==s.entry) ||
+            op.non_branch_entry || op.remote_label || op.no_return || ins.operand_count_visible!=2 ||
+            ins.operand_count!=2 || ins.address_width!=64 ||
+            (ins.encoding!=ZYDIS_INSTRUCTION_ENCODING_LEGACY && ins.encoding!=ZYDIS_INSTRUCTION_ENCODING_VEX))
+            return {};
+        const auto &dst=op.ops[0],&src=op.ops[1];
+        if (dst.type!=ZYDIS_OPERAND_TYPE_REGISTER || !slot(dst.reg.value) ||
+            dst.actions!=ZYDIS_OPERAND_ACTION_WRITE || width!=(vector_dword ? 32u : 64u) ||
+            src.type!=ZYDIS_OPERAND_TYPE_REGISTER || xmm_id(src.reg.value)<0 ||
+            src.actions!=ZYDIS_OPERAND_ACTION_READ || src.size!=width) return {};
+        const auto owner=s.image->function_home(s.entry);
+        if (!owner || owner->first!=s.entry || owner->second!=*code->bound) return {};
+        // The integer leaf accepts neither calls nor vector writes on
+        // a returning path. This is a bit copy from the original lane,
+        // not a floating conversion or an additional integer argument.
+        // In particular it must not invalidate the saved comparison.
+        s.entry_vector_value=true;
+        return Value{std::string(ZydisRegisterGetString(src.reg.value))+".lo"+std::to_string(width),width};
+    }
     if (m == ZYDIS_MNEMONIC_MOV || m == ZYDIS_MNEMONIC_MOVZX || m == ZYDIS_MNEMONIC_MOVSX ||
         m == ZYDIS_MNEMONIC_MOVSXD) {
         auto v=source(1);
@@ -2537,6 +2567,10 @@ std::optional<std::string> evaluate(const FunctionCode &code, std::uint32_t ip, 
                                ZYDIS_ATTRIB_HAS_BRANCH_TAKEN | ZYDIS_ATTRIB_HAS_BRANCH_NOT_TAKEN)) ||
             ins.meta.branch_type == ZYDIS_BRANCH_TYPE_FAR)
             return {};
+        if (op.non_branch_entry || op.remote_label || op.no_return) {
+            if (s.entry_vector_value) return {};
+            s.other_vector_entry=true;
+        }
         if ((m == ZYDIS_MNEMONIC_RET && !ins.operand_count_visible) || (s.call && ip==s.call->end)) {
             // A known width selects AL, AX or EAX even when a larger
             // register was written. Preserve widths of earlier reads.
