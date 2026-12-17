@@ -108,6 +108,8 @@ struct OriginScan {
     bool expand_operands = true;
     bool join_call_inputs = true;
     bool expand_returns = false;
+    // Top-level explicit XMM Origin on a closed entry block only.
+    bool packed_qword_sources = false;
     // Opt-in on the top-level explicit Origin request only; not inherited.
     bool report_partial_returns = false;
     std::uint32_t scalar_spill_block=UINT32_MAX;

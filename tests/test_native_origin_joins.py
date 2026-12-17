@@ -8,6 +8,7 @@ import tempfile
 from pathlib import Path
 
 from test_native_elf import image as elf_image
+from test_native_elf_split import framed
 from test_native_query import image, program
 from test_native_seh import invoice
 from test_native_throw_flow import fixture as throw_image
@@ -337,6 +338,43 @@ def check_cmov_false_zero(exe, path):
             assert not zeros, reply
 
 
+def check_packed_qword_sources(exe, path):
+    # Explicit Origin, not a new scalar/return interpretation. Each
+    # function has one exact FDE and the same genuine 128-bit store.
+    both = "f3 0f 6f 07 f3 0f 6f 0e 66 0f d4 c1"
+    cases = (
+        (both,                 "u128", (0,4), "old qwords 0 and 1 inputs", ""),
+        (both,                 "f64",  (0,4), "old qword 0 inputs", ""),
+        (both,                 "f32",  (),    "", ""),
+        ("f3 0f 6f 07 66 0f d4 c0", "u128", (0,), "old qwords 0 and 1 inputs", ""),
+        (both+" f2 0f 10 c2", "u128", (0,4), "old qword 1 inputs", "movsd"),
+        (both+" f3 0f 10 c2", "u128", (),    "", "movss"),
+        ("f3 0f 6f 07 66 0f d4 06", "u128", (), "", ""),
+        ("f3 0f 6f 07 f3 0f 6f 0e c5 f9 d4 c1", "u128", (), "", ""),
+    )
+    entry = 0x1030
+    for source, part, producers, lanes, overwrite in cases:
+        prefix = bytes.fromhex(source)
+        path.write_bytes(framed([(entry,prefix+bytes.fromhex("0f 11 02 c3"),"")]))
+        use = entry+len(prefix)
+        answer, = after_body(exe,path,"explain 1030",f"origin {use:x},xmm0.{part}")
+        assert not answer["limited"], answer
+        rows = answer["lines"]
+        addresses = sorted(r["rva"]-entry for r in rows if r["text"].startswith("movdqu "))
+        assert addresses==list(producers), answer
+        add = [r for r in rows if r["text"].startswith(("paddq ", "vpaddq "))]
+        assert len(add)==1 and add[0]["rva"]==use-4-(4 if overwrite else 0), answer
+        if overwrite:
+            assert rows[0]["text"].startswith(overwrite+" ") and rows[0]["rva"]==use-4, answer
+        if lanes:
+            assert ("; "+lanes) in add[0]["text"], answer
+            assert "vector inputs unresolved" not in answer["scope"], answer
+        else:
+            assert "old qword" not in add[0]["text"] and "vector inputs unresolved" in answer["scope"], answer
+        if overwrite=="movsd":
+            assert all("64..127" in r["text"] for r in rows if r["text"].startswith("movdqu ")), answer
+
+
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as tmp:
         exe = Path(sys.argv[1]).resolve()
@@ -347,4 +385,5 @@ if __name__ == "__main__":
         check_history(exe, Path(tmp)/"history.dll")
         check_split_stack_low_dword(exe, Path(tmp)/"split-low-dword.elf")
         check_cmov_false_zero(exe, Path(tmp)/"cmov-false-zero.elf")
+        check_packed_qword_sources(exe, Path(tmp)/"packed-qword-origins.elf")
     print("[PASS] saved inputs and shared evidence across origin joins")

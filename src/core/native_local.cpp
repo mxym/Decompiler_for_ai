@@ -2374,10 +2374,30 @@ class XmmTrace {
     void writer(unsigned pos,const Instruction &op,unsigned operand,unsigned id) {
         const unsigned wanted=live[id];
         auto write=operand==0 ? xmm_write(op.ins,op.op,wanted) : XmmWrite{};
+        // One legacy packed integer add reads both old qwords. Do not
+        // feed half-dword demands, memory or newer encodings to this rule.
+        const auto exact_xmm=[](const ZydisDecodedOperand &v) {
+            return v.type==ZYDIS_OPERAND_TYPE_REGISTER && v.size==128 &&
+                   v.reg.value>=ZYDIS_REGISTER_XMM0 && v.reg.value<=ZYDIS_REGISTER_XMM15;
+        };
+        const bool pair=!write.known && operand==0 && scan.packed_qword_sources &&
+            (wanted==3 || wanted==12 || wanted==15) &&
+            op.ins.encoding==ZYDIS_INSTRUCTION_ENCODING_LEGACY &&
+            op.ins.mnemonic==ZYDIS_MNEMONIC_PADDQ && op.ins.operand_count_visible==2 &&
+            exact_xmm(op.op[0]) && exact_xmm(op.op[1]) &&
+            op.op[0].actions==ZYDIS_OPERAND_ACTION_READWRITE &&
+            op.op[1].actions==ZYDIS_OPERAND_ACTION_READ;
+        if (pair) {
+            write.known=true;
+            write.affected=wanted;
+            write.inputs[0]=write.inputs[1]=wanted;
+        }
         if (!write.known) write.affected=wanted;
         if (!write.affected) return;
         consume(id,write.affected);
         auto text=decoder.format(op,image.pe.image_base+path[pos]);
+        if (pair) text+=wanted==3 ? " ; old qword 0 inputs" :
+                         wanted==12 ? " ; old qword 1 inputs" : " ; old qwords 0 and 1 inputs";
         if (write.affected!=15 && (wanted==15 || (write.affected!=1 && write.affected!=3)))
             text+=" ; "+xmm_part({id,write.affected});
         if (write.zero) text+=" ; "+xmm_part({id,write.zero})+" = 0";
