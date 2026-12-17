@@ -227,10 +227,32 @@ def check_history(exe, path):
     assert "exception entry" in guards["scope"] and "normal flow" in shared["scope"]
 
 
+def check_zero_copy_edge(exe, path):
+    for branch, update in ((b"\x75", b""), (b"\x74", b""), (b"\x75", bytes.fromhex("40 b7 01"))):
+        body = bytes.fromhex("85 ff") + branch + bytes([4 + len(update)]) + update
+        body += bytes.fromhex("89 f8 eb 05 b8 ff ff ff ff c3")
+        data = elf_image()
+        data[0x200:0x200+len(body)] = body
+        struct.pack_into("<Q", data, 24, 0)
+        for p in (0x400, 0x500):
+            struct.pack_into("<Q", data, p+24+16, len(body))
+        path.write_bytes(data)
+        query = f"origin {0x1000+len(body)-1:x},eax"
+        answer, = after_body(exe, path, "explain 1000", query)
+        expected = branch == b"\x75" and not update
+        note = "edi=0 on edge from +0x1002 (compare at +0x1000)"
+        assert (note in str(answer)) == expected, answer
+        assert [row["rva"] for row in answer["lines"]] == [
+            0x1004+len(update), 0x1008+len(update)
+        ], answer
+        assert "0xFFFFFFFF" in answer["lines"][-1]["text"], answer
+
+
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as tmp:
         exe = Path(sys.argv[1]).resolve()
         check_inputs(exe, Path(tmp)/"inputs.dll")
         check_edges(exe, Path(tmp)/"transfers.bin")
+        check_zero_copy_edge(exe, Path(tmp)/"zero-edge.elf")
         check_history(exe, Path(tmp)/"history.dll")
     print("[PASS] saved inputs and shared evidence across origin joins")

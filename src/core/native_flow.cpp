@@ -1247,6 +1247,38 @@ void xmm_predecessors(const Graph &g,const Image &image,unsigned header,std::uin
     assumptions.note(out,image);
 }
 
+struct ZeroEdge {
+    std::uint32_t test, branch;
+};
+
+std::optional<ZeroEdge> zero_on_entry(const Graph &g,const Image &image,unsigned block,std::uint32_t entry,
+                                     std::string_view reg,unsigned &remaining) {
+    if (remaining<2 || !image.sysv_abi() || !g.code.partial.empty() || g.code.overlapping || g.code.resume ||
+        !g.code.call_entries.empty() || !g.code.jumps.empty() || !g.code.switches.empty() ||
+        g.code.ops[g.blocks[block].first].ip==entry) return {};
+    const auto incoming=g.predecessors(block);
+    if (incoming.size()!=1 || incoming.front()>=block) return {};
+    const auto &pred=g.blocks[incoming.front()];
+    if (pred.first==pred.last || pred.taken==missing || pred.fall==missing || pred.taken==pred.fall) return {};
+    const auto &branch=g.code.ops[pred.last], &test=g.code.ops[pred.last-1];
+    if (branch.flow!=Flow::Conditional || test.flow!=Flow::Next || test.interrupt ||
+        test.ip+test.length!=branch.ip) return {};
+    remaining-=2;
+    ZydisDecodedInstruction jcc, ins;
+    ZydisDecodedOperand args[ZYDIS_MAX_OPERAND_COUNT_VISIBLE];
+    if (!intel_decoder().read(image.at(branch.ip,true),jcc,nullptr) ||
+        !((jcc.mnemonic==ZYDIS_MNEMONIC_JZ && pred.taken==block) ||
+          (jcc.mnemonic==ZYDIS_MNEMONIC_JNZ && pred.fall==block)) ||
+        !intel_decoder().read(image.at(test.ip,true),ins,args) || ins.operand_count_visible!=2 ||
+        args[0].type!=ZYDIS_OPERAND_TYPE_REGISTER || args[0].size!=32 ||
+        reg!=ZydisRegisterGetString(args[0].reg.value)) return {};
+    if (ins.mnemonic==ZYDIS_MNEMONIC_TEST && args[1].type==ZYDIS_OPERAND_TYPE_REGISTER &&
+        args[1].reg.value==args[0].reg.value) return ZeroEdge{test.ip,branch.ip};
+    if (ins.mnemonic==ZYDIS_MNEMONIC_CMP && args[1].type==ZYDIS_OPERAND_TYPE_IMMEDIATE &&
+        args[1].imm.value.u==0) return ZeroEdge{test.ip,branch.ip};
+    return {};
+}
+
 struct Definitions {
     std::vector<NativeLine> lines;
     OriginAssumptions assumptions;
@@ -1256,7 +1288,8 @@ struct Definitions {
 // Collect the last writes reaching the instruction at 'before'. On a
 // back edge the entire starting block can precede its own prefix.
 Definitions reaching_definitions(const Graph &g,const Image &image,unsigned header,unsigned before,
-                                 std::uint32_t entry,std::string_view reg,bool known_entry,unsigned &remaining) {
+                                 std::uint32_t entry,std::string_view reg,bool known_entry,unsigned &remaining,
+                                 bool *local_live=nullptr) {
     Definitions out;
     const auto use=g.code.ops[before].ip;
     auto add_entry=[&] {
@@ -1290,6 +1323,11 @@ Definitions reaching_definitions(const Graph &g,const Image &image,unsigned head
             out.assumptions.merge(scan.assumptions);
             if (scan.pending.empty()) return;
             if (size<length) { out.bounded=true; return; }
+            if (local_live && id==header && end==before && !out.unknown && source.lines.empty() &&
+                !source.limited && !scan.pending_base && scan.pending==reg)
+                *local_live=true;
+        } else if (local_live && id==header && end==before) {
+            *local_live=true;
         }
         if (id==entry_block) add_entry();
         else if (g.predecessors(id).empty()) out.unknown=true;
@@ -1346,6 +1384,10 @@ std::vector<NativeLine> joined_inputs(const Graph &g,const Image &image,std::uin
         if (std::ranges::none_of(extra,[&](const NativeLine &v) {return v.rva==row.rva && v.text==row.text;}))
             extra.push_back(std::move(row));
     };
+    struct ZeroCandidate { unsigned block, writer; std::string_view source; };
+    std::array<ZeroCandidate,8> zero_candidates;
+    unsigned zero_count=0;
+
     for (auto &writer:defs.lines) {
         if (!remaining) break;
         std::array<Link,2> links;
@@ -1388,7 +1430,11 @@ std::vector<NativeLine> joined_inputs(const Graph &g,const Image &image,std::uin
                 [](const Op &op,std::uint32_t at) {return op.ip<at;});
             if (pos==ops.end() || pos->ip!=row.rva) break;
             const auto index=static_cast<unsigned>(pos-ops.begin());
-            auto prior=reaching_definitions(g,image,g.owner[index],index,entry,wanted,true,remaining);
+            bool local_live=false;
+            auto prior=reaching_definitions(g,image,g.owner[index],index,entry,wanted,true,remaining,
+                                            !count && !scan.pending_base ? &local_live : nullptr);
+            if (local_live && zero_count<zero_candidates.size())
+                zero_candidates[zero_count++]={g.owner[index],static_cast<unsigned>(&writer-defs.lines.data()),wanted};
             if (prior.unknown || prior.bounded || prior.lines.size()!=1) break;
             assumptions.merge(prior.assumptions);
             auto &source=prior.lines.front();
@@ -1401,6 +1447,16 @@ std::vector<NativeLine> joined_inputs(const Graph &g,const Image &image,std::uin
             }
             if (count==links.size() || extra.size()+count==8 || source.rva==writer.rva) break;
             links[count++]={std::move(source),wanted,scan.pending_base};
+        }
+    }
+    // Use only credit left by the original witness collection. In particular,
+    // this cannot shorten a sibling's existing predecessor or writer scan.
+    for (auto candidate : std::span(zero_candidates).first(zero_count)) {
+        if (auto zero=zero_on_entry(g,image,candidate.block,entry,candidate.source,remaining)) {
+            auto &writer=defs.lines[candidate.writer];
+            // This condition describes the input to this real copy, not a write.
+            writer.text+=" ; "+std::string(candidate.source)+"=0 on edge from +0x"+hex_rva(zero->branch)+
+                         " (compare at +0x"+hex_rva(zero->test)+")";
         }
     }
     return extra;
