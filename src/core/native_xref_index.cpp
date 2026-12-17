@@ -904,6 +904,35 @@ void merge_hits(std::span<Hits *> spans, std::uint64_t skip, std::uint32_t take_
         }
     }
 }
+// Direct-call pages rank only matching packed records. Read one extra
+// matching record for continuation without materializing all target hits.
+void direct_calls(std::span<Hits> spans,std::uint32_t limit,std::uint32_t skip,NativeAnswer &out) {
+    struct Head { Hits *hits; std::uint32_t next=0; std::uint64_t key=0; };
+    const auto advance=[](Head &h) {
+        while (h.next<h.hits->count) {
+            const auto key=h.hits->at(h.next++);
+            if ((key&7)==Call) {h.key=key; return true;}
+        }
+        return false;
+    };
+    const auto later=[](const Head &a,const Head &b) {return a.key>b.key;};
+    std::vector<Head> heap;
+    heap.reserve(spans.size());
+    for (auto &hits:spans) {
+        Head head{&hits};
+        if (advance(head)) heap.push_back(head);
+    }
+    std::make_heap(heap.begin(),heap.end(),later);
+    while (!heap.empty()) {
+        std::pop_heap(heap.begin(),heap.end(),later);
+        auto &head=heap.back();
+        if (skip) --skip;
+        else if (out.lines.size()==limit) {out.limited=true; return;}
+        else emit(out,head.key);
+        if (advance(head)) std::push_heap(heap.begin(),heap.end(),later);
+        else heap.pop_back();
+    }
+}
 using View = std::span<const std::uint8_t>;
 
 constexpr std::uint32_t region_end(std::uint32_t target) {
@@ -912,7 +941,7 @@ constexpr std::uint32_t region_end(std::uint32_t target) {
 }
 
 NativeAnswer lookup(const Stats &stats, std::span<const View> parts, std::uint32_t wanted, std::uint32_t limit,
-                    std::uint32_t skip, const Image *image, Detail detail) {
+                    std::uint32_t skip, const Image *image, Detail detail, Selection selection) {
     NativeAnswer answer;
     describe(answer, stats, detail);
     // A lookup can be backed by just one recovered region. Never extend
@@ -922,6 +951,10 @@ NativeAnswer lookup(const Stats &stats, std::span<const View> parts, std::uint32
         Hits hits;
         hits.open(parts.front(), wanted, image);
         answer.xref_gap_end=std::min(answer.xref_gap_end,hits.gap_end);
+        if (selection==Selection::DirectCalls) {
+            if (skip<hits.count) direct_calls({&hits,1},limit,skip,answer);
+            return answer;
+        }
         if (skip < hits.count) {
             const auto take_count = std::min(limit, hits.count - skip);
             for (std::uint32_t i = 0; i < take_count; ++i) emit(answer, hits.at(skip + i));
@@ -940,6 +973,10 @@ NativeAnswer lookup(const Stats &stats, std::span<const View> parts, std::uint32
         else matches.pop_back();
     }
     if (skip >= total) return answer;
+    if (selection==Selection::DirectCalls) {
+        direct_calls(matches,limit,skip,answer);
+        return answer;
+    }
     answer.limited = total - skip > limit;
     if (!limit) return answer;
     std::vector<Hits *> order;
@@ -1054,15 +1091,15 @@ bool EncodedIndex::flush(std::vector<Bucket> &buckets, std::uint32_t count, bool
     return !spill;
 }
 
-NativeAnswer EncodedIndex::find(std::uint32_t target, std::uint32_t limit, std::uint32_t skip, Detail detail) const {
+NativeAnswer EncodedIndex::find(std::uint32_t target, std::uint32_t limit, std::uint32_t skip, Detail detail, Selection selection) const {
     if (parts_.size() == 1) {
         const auto view = parts_.front().bytes();
-        return lookup(stats, {&view, 1}, target, limit, skip, source_, detail);
+        return lookup(stats, {&view, 1}, target, limit, skip, source_, detail, selection);
     }
     std::vector<View> views;
     views.reserve(parts_.size());
     for (const auto &part : parts_) views.push_back(part.bytes());
-    return lookup(stats, views, target, limit, skip, source_, detail);
+    return lookup(stats, views, target, limit, skip, source_, detail, selection);
 }
 
 bool EncodedIndex::exceeds_disk_limit() const {
@@ -1465,7 +1502,7 @@ std::optional<EncodedIndex> EncodedIndex::recover_region(View directory, const I
 
 std::optional<NativeAnswer> EncodedIndex::from_disk(View data, std::uint32_t target,
                                                      std::uint32_t limit, std::uint32_t skip, bool region, const Image *image,
-                                                     Detail detail) {
+                                                     Detail detail, Selection selection) {
     if (data.size() < index_header_size || data.size() > xref_file_limit) return {};
     const bool region_header = std::memcmp(data.data(), region_magic.data(), region_magic.size()) == 0;
     if (region != region_header) return {};
@@ -1473,7 +1510,7 @@ std::optional<NativeAnswer> EncodedIndex::from_disk(View data, std::uint32_t tar
         auto stats = read_stats(data.data());
         if (run_signature(data.data())) {
             if (stats.edges > run_edges) return {};
-            return lookup(stats, {&data, 1}, target, limit, skip, image, detail);
+            return lookup(stats, {&data, 1}, target, limit, skip, image, detail, selection);
         }
         if (data.size() < set_header_size) return {};
         stats.edges |= std::uint64_t(read32(data.data() + index_header_size)) << 32;
@@ -1507,7 +1544,7 @@ std::optional<NativeAnswer> EncodedIndex::from_disk(View data, std::uint32_t tar
             remaining -= count;
         }
         if (!tail.empty()) return {};
-        return lookup(stats, parts, target, limit, skip, image, detail);
+        return lookup(stats, parts, target, limit, skip, image, detail, selection);
     } catch (const BadIndex &) {
         return {};
     }

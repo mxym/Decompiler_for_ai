@@ -475,7 +475,7 @@ inline dfa::NativeAnswer read_native_addresses(const dfa::SessionLookup &lookup,
             if (size && row[size - 1] == '\r')
                 --size;
             request.location = std::string_view(row, size);
-            std::string location, origin;
+            std::string location, origin, filtered_reference;
             bool submit=false, collect=false;
             if (mode == dfa::NativeMode::Session) {
                 const auto first=request.location.find_first_not_of(" \t");
@@ -501,6 +501,11 @@ inline dfa::NativeAnswer read_native_addresses(const dfa::SessionLookup &lookup,
                     result.error=parse_session_row(request.location, request);
                     if (result.error.empty() && request.mode != dfa::NativeMode::Search &&
                         request.mode != dfa::NativeMode::SearchNext) {
+                        // Apply the same address grammar and JSON-decimal
+                        // ambiguity checks inside the direct-call selector.
+                        const bool direct_refs=request.mode==dfa::NativeMode::References &&
+                                               request.location.starts_with("call:");
+                        if (direct_refs) request.location.remove_prefix(5);
                         if (request.location.find('@')!=request.location.npos) {
                             bool fragment=false;
                             result.error=previous.expand(request.location,request.mode,location,request.location,&fragment,&request.selected_reader);
@@ -511,6 +516,11 @@ inline dfa::NativeAnswer read_native_addresses(const dfa::SessionLookup &lookup,
                             result.error=previous.expand(request.from,dfa::NativeMode::Assembly,origin,request.from);
                         else if (compact && result.error.empty() && !request.from.empty())
                             result.error=previous.ambiguity(request.from,true);
+                        if (direct_refs && result.error.empty()) {
+                            filtered_reference="call:";
+                            filtered_reference.append(request.location);
+                            request.location=filtered_reference;
+                        }
                     }
                 }
             }

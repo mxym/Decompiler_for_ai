@@ -365,17 +365,21 @@ std::string memory_access(const native::Image &image,std::uint32_t ip,std::uint3
 
 NativeAnswer reference_query(const native::Image &image, native::ReferenceIndex &index,
                              const std::filesystem::path &cache, const NativeRequest &request, bool compact) {
-    const auto address=request.location;
+    const bool direct_calls=request.location.starts_with("call:");
+    const auto address=direct_calls ? request.location.substr(5) : request.location;
     if (address=="entry" && !image.has_entry()) return selection_error("image header declares no entry point");
     const bool wide=address.starts_with("wstr:");
     const bool string_hit=wide || address.starts_with("str:");
+    if (direct_calls && string_hit) return selection_error("call: requires a direct code address");
     const auto rva=string_hit ? image.resolve("off:"+std::string(address.substr(wide ? 5 : 4))) : image.resolve(address);
     if (!rva) return address_error(image,address,"invalid xref address (entry, hex RVA, dec:DECIMAL_RVA, va:HEX or off:HEX)");
     const auto limit=request.limit, skip=request.skip;
     const bool describe_memory=request.describe_memory;
     const auto detail=compact ? native::xref::Detail::Compact : native::xref::Detail::Full;
     if (string_hit) return index.string_uses(image,cache,*rva,wide,limit,skip,detail);
-    auto result = index.find(image, cache, *rva, limit, skip, detail);
+    auto result = index.find(image, cache, *rva, limit, skip, detail,
+                             direct_calls ? native::xref::Selection::DirectCalls : native::xref::Selection::All);
+    if (direct_calls) return result;
     if (!result.limited && result.error.empty() && !address.starts_with("off:"))
         index.slot_uses(image,cache,*rva,limit,skip,result);
     if (std::any_of(result.lines.begin(),result.lines.end(),[](const auto &l){ return l.text == "memory" || l.text == "via-iat"; }) &&
