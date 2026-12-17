@@ -681,6 +681,55 @@ def check_implicit_exchange(exe, path):
     assert "xchg [rcx], eax" in view and "atomic mem" not in view, view
 
 
+def check_locked_fetch_add(exe, path):
+    from test_native_elf_split import framed
+
+    for sysv in (True, False):
+        base, delta = ("rdi", "esi") if sysv else ("rcx", "edx")
+        copy = "89 f0" if sysv else "89 d0"
+        copy64 = "48 89 f0" if sysv else "48 89 d0"
+        add = "01 f0" if sysv else "01 d0"
+        m, disp = ("07", "47 f8") if sysv else ("01", "41 f8")
+        exact = f"f0 0f c1 {m}"
+        cases = (
+            (copy, exact, "c3", f"eax=atomic_fetch_add32({base},eax)", ""),
+            (copy, exact, add+" c3", f"eax=atomic_fetch_add32({base},eax)", "eax+="+delta),
+            (copy64, f"f0 48 0f c1 {disp}", "c3", f"rax=atomic_fetch_add64({base}-8,rax)", ""),
+            # Preserve raw when its flags are subsequently read.
+            (copy, exact, "0f 92 c2 0f b6 c2 c3", "", ""),
+            # No atomic claim for no LOCK, 16-bit, unusual address, or alias.
+            (copy, f"0f c1 {m}", "c3", "", ""),
+            (copy, f"66 f0 0f c1 {m}", "c3", "", ""),
+            (copy, f"64 f0 0f c1 {m}", "c3", "", ""),
+            (copy, f"67 f0 0f c1 {m}", "c3", "", ""),
+            ("48 89 f8" if sysv else "48 89 c8", "f0 0f c1 00", "c3", "", ""),
+        )
+        for pre, op, post, expected, following in cases:
+            code = bytes.fromhex(f"{pre} {op} {post}")
+            if sysv:
+                entry = 0x1030
+                data = framed([(entry,code,"")])
+            else:
+                data, (_,entry) = program([bytes.fromhex("c3"),code])
+            path.write_bytes(data)
+            pc = entry+len(bytes.fromhex(pre))
+            cmds = f"explain {entry:x}\ndecompile {entry:x}\nfunction-asm {entry:x} 40\n"
+            for mode in ("--session", "--session-compact"):
+                payload = subprocess.check_output([exe,path,mode,"--gpu=off"],input=cmds.encode(),timeout=30)
+                explain, decompile, asm = list(map(json.loads,payload.splitlines()))
+                views = ["\n".join(row["text"] for row in r["lines"]) for r in (explain,decompile,asm)]
+                assert not explain["limited"], explain
+                assert "atomic_fetch_add" not in views[1] and "atomic_fetch_add" not in views[2], views
+                assert any(r["rva"]==pc and "xadd " in r["text"] for r in asm["lines"]), asm
+                if expected:
+                    assert views[0].splitlines().count(expected)==1, views
+                    assert "lock xadd" not in views[0], views
+                    if following:
+                        assert views[0].index(expected)<views[0].index(following), views
+                else:
+                    assert "atomic_fetch_add" not in views[0] and "xadd " in views[0], views
+
+
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as folder:
         check(Path(sys.argv[1]).resolve(), Path(folder)/"branches.dll")
@@ -692,3 +741,4 @@ if __name__ == "__main__":
         check_shared_calculation(Path(sys.argv[1]).resolve(), Path(folder)/"pairs.dll")
         check_string_move_effects(Path(sys.argv[1]).resolve(), Path(folder)/"string-moves.dll")
         check_implicit_exchange(Path(sys.argv[1]).resolve(), Path(folder)/"exchanges.elf")
+        check_locked_fetch_add(Path(sys.argv[1]).resolve(), Path(folder)/"fetch-add.elf")

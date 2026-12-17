@@ -5304,6 +5304,38 @@ bool preview_decision(const BodyRow &row) {
     return cat==ZYDIS_CATEGORY_CALL || cat==ZYDIS_CATEGORY_UNCOND_BR || cat==ZYDIS_CATEGORY_RET;
 }
 
+// Translate only an already selected ordinary row. The two XADD
+// outputs are one locked transaction; do not spell it as a second load.
+std::string locked_fetch_add(const Image &image,const FunctionCode &code,const BodyRow &row) {
+    if (!row.op || row.kind!=BodyRowKind::Assembly || row.compact_label ||
+        row.region!=RegionForm::None || row.count!=1 || row.compact_count!=1 ||
+        image.project || code.automatic_types || code.fragment || code.overlap ||
+        code.windowed || code.resume_rva || !code.partial.empty() ||
+        !code.switches.empty() || !code.jumps.empty() || !code.transfers.empty()) return {};
+    const auto &op=*row.op;
+    const auto &ins=op.ins;
+    if (ins.mnemonic!=ZYDIS_MNEMONIC_XADD || ins.encoding!=ZYDIS_INSTRUCTION_ENCODING_LEGACY ||
+        !(ins.attributes&ZYDIS_ATTRIB_HAS_LOCK) || (ins.attributes&(special_prefix&~ZYDIS_ATTRIB_HAS_LOCK)) ||
+        ins.address_width!=64 || ins.operand_count_visible!=2 || !ins.cpu_flags ||
+        (op.live_flags_after&written_flags(*ins.cpu_flags)) || op.names) return {};
+    const auto &mem=op.ops[0],&src=op.ops[1];
+    if (mem.type!=ZYDIS_OPERAND_TYPE_MEMORY || mem.mem.type!=ZYDIS_MEMOP_TYPE_MEM ||
+        src.type!=ZYDIS_OPERAND_TYPE_REGISTER || src.actions!=ZYDIS_OPERAND_ACTION_READWRITE ||
+        mem.actions!=ZYDIS_OPERAND_ACTION_READWRITE || src.size!=mem.size ||
+        (mem.size!=32 && mem.size!=64) || mem.mem.index!=ZYDIS_REGISTER_NONE ||
+        (mem.mem.segment!=ZYDIS_REGISTER_DS && mem.mem.segment!=ZYDIS_REGISTER_SS)) return {};
+    const auto key=full_register(src.reg.value);
+    if (mem.mem.base<ZYDIS_REGISTER_RAX || mem.mem.base>ZYDIS_REGISTER_R15 ||
+        key<ZYDIS_REGISTER_RAX || key>ZYDIS_REGISTER_R15 || key==ZYDIS_REGISTER_RSP ||
+        key==mem.mem.base) return {};
+    auto addr=reg(mem.mem.base);
+    const auto d=mem.mem.disp.value;
+    if (d) addr+=(d<0 ? "-" : "+")+std::to_string(d<0 ? 0u-static_cast<std::uint64_t>(d) :
+                                                      static_cast<std::uint64_t>(d));
+    const auto input=reg(src.reg.value);
+    return input+"=atomic_fetch_add"+std::to_string(mem.size)+"("+addr+","+input+")";
+}
+
 NativeAnswer body_page(const Image &image, const FunctionCode &code, FunctionBody &body, std::string scope,
                        NativeMode mode, std::size_t limit, std::size_t skip,BodyFormat format,bool preview=false) {
     NativeAnswer answer;
@@ -5402,7 +5434,10 @@ NativeAnswer body_page(const Image &image, const FunctionCode &code, FunctionBod
             else line.text+=part;
         };
         auto &action=brief_calls && row.has_action() ? body.compact_at(row.inline_action-1) : row;
-        if (mode == NativeMode::Decompile && row.kind == BodyRowKind::Assembly)
+        const auto fetch_add=mode==NativeMode::Explain ? locked_fetch_add(image,code,row) : std::string{};
+        if (!fetch_add.empty())
+            append(fetch_add);
+        else if (mode == NativeMode::Decompile && row.kind == BodyRowKind::Assembly)
             line.text.append("asm { ").append(text).append(" }");
         else if (brief_calls && action.op && action.op->direct && action.op->ins.mnemonic==ZYDIS_MNEMONIC_CALL) {
             // An inline guard and its action can have different cache
