@@ -666,6 +666,74 @@ def check_guarded_bit_index(exe, root):
                 assert "msb_index" not in ordinary and "bsr " in ordinary, cold
 
 
+def check_local_high_quotient(exe, root):
+    """An ordinary sizing expression can retain the high word without its dead low product."""
+    import json
+    import subprocess
+
+    from test_native_large_fields import elf
+
+    def guarded(arm):
+        # The bypass still returns input+5 under the original unsigned bound.
+        head = bytes.fromhex("48 8d 96 87 13 00 00 b8 05 00 00 00 48 81 fa 87 13 00 00 76")
+        return head + bytes([len(arm)]) + arm + bytes.fromhex("48 01 f0 c3")
+
+    seed = "48 b8 4b 59 86 38 d6 c5 6d 34 "
+    mul = "48 f7 e2 "
+    shr = "48 c1 ea 0a "
+    kill = "48 8d 04 92 "
+    cases = (
+        (seed + mul + shr + kill, "rdx=u64(rdx)/0x1388"),
+        # Another physical dividend, single- and multi-byte NOPs, two shifts.
+        ("49 89 d2 " + seed + "90 49 f7 e2 48 c1 ea 04 0f 1f 00 48 c1 ea 06 " + kill,
+         "rdx=u64(r10)/0x1388"),
+        # EAX is an independent full-register replacement despite its dword width.
+        (seed + mul + shr + "b8 2a 00 00 00 48 01 d0 ", "rdx=u64(rdx)/0x1388"),
+        # Low product read, including use by the alleged overwrite's address.
+        (seed + mul + shr + "49 89 c0 " + kill + "4c 01 c0 ", None),
+        (seed + mul + shr + "48 8d 04 90 ", None),
+        # A different reciprocal, exact multiplier/shift, same proof.
+        ("48 b8 cd cc cc cc cc cc cc cc " + mul + "48 c1 ea 03 " + kill, "rdx=u64(rdx)/10"),
+        # A memory load cannot be treated as a no-fault replacement.
+        (seed + mul + shr + "48 8b 07 ", None),
+        (seed + mul + shr + "66 b8 2a 00 ", None),
+        # A later carry consumer stays physical.
+        (seed + mul + shr + kill + "48 83 d0 00 ", None),
+        # Test the original overflow flag before the high-word shift.
+        (seed + mul + "0f 90 c1 " + shr + kill + "0f b6 c9 48 01 c8 ", None),
+        (seed + mul + "c1 ea 0a " + kill, None),  # a dword shift clears high RDX
+        (seed + mul + "48 c1 ea 40 " + kill, None),  # no shift after masking
+        ("48 b8 f0 de bc 9a 78 56 34 12 " + mul + shr + kill, None), # no full-domain quotient
+        (seed + "48 f7 ea " + shr + kill, None),  # signed product
+        # Alternate path enters the shift without executing the multiply.
+        ("85 ff 74 0d " + seed + mul + shr + kill, None),
+    )
+    path = root / "compression-bound.elf"
+    for arm, wanted in cases:
+        path.write_bytes(elf(guarded(bytes.fromhex(arm))))
+        for mode in ("--session", "--session-compact"):
+            data = subprocess.check_output([exe, path, mode, "--gpu=off"],
+                input=b"explain 3000\nfunction-asm 3000 64\ndecompile 3000 64\nexplain 3000\n", timeout=20)
+            cold, raw, full, warm = map(json.loads, data.splitlines())
+            lines = [row["text"] for row in raw["lines"]]
+            assert any(s.startswith(("mul ", "imul ")) for s in lines), (arm, raw)
+            assert any(s.startswith("shr ") for s in lines), (arm, raw)
+            assert "ret" in lines[-1], (arm, raw)
+            # Compact scope IDs are newly or repeatedly emitted as appropriate.
+            assert {k: v for k, v in cold.items() if k != "scope"} == {
+                k: v for k, v in warm.items() if k not in ("scope", "scope_ref")}, (arm, mode, cold, warm)
+            assert cold["scope"] == warm.get("scope", cold["scope"]), (arm, mode, cold, warm)
+            brief = "\n".join(row["text"] for row in cold["lines"])
+            detailed = "\n".join(row["text"] for row in full["lines"])
+            assert "rdx = u64(" not in detailed and "/0x1388" not in detailed, (arm, mode, full)
+            if wanted:
+                assert wanted in brief and brief.count("rdx=u64(")==1 and not cold["limited"], (arm, mode, cold)
+                assert "u64(rdx)>0x1387" in brief.replace(" ", "") and "rax+=rsi" in brief, (arm, mode, cold)
+                assert "umulwide" not in brief and "346dc5d63886594b" not in brief, (arm, mode, cold)
+            else:
+                assert "rdx=u64(" not in brief, (arm, mode, cold)
+
+
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as tmp:
         check(Path(sys.argv[1]).resolve(), Path(tmp))
@@ -682,4 +750,5 @@ if __name__ == "__main__":
         check_literal_returns(Path(sys.argv[1]).resolve(), Path(tmp))
         check_vector_temporaries(Path(sys.argv[1]).resolve(), Path(tmp))
         check_guarded_bit_index(Path(sys.argv[1]).resolve(), Path(tmp))
+        check_local_high_quotient(Path(sys.argv[1]).resolve(), Path(tmp))
     print("[PASS] typed terminal results and preserved return addresses")

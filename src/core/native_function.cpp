@@ -8,6 +8,7 @@
 #include "native_decode.hpp"
 #include "native_integer.hpp"
 #include "native_noreturn.hpp"
+#include "native_quotient.hpp"
 #include "native_rich_cycle.hpp"
 #include "native_leaf_slots.hpp"
 #include "native_use.hpp"
@@ -5013,6 +5014,110 @@ void trim_index_setup(const FunctionCode &code,FunctionBody &body,const BodyRow 
     }
 }
 
+// Follow the physical high half of an unsigned product to a proved
+// quotient. The separate low half must be overwritten before any use;
+// neither its value nor a second returned register is inferred.
+template<class RowAt>
+std::optional<std::pair<BodyRow,std::size_t>> compact_high_quotient(
+        const Image &image,const FunctionCode &code,const BodyRow &seed,
+        std::size_t size,RowAt row_at,unsigned &budget) {
+    using Kind=BodyRowKind;
+    if (!budget || size<4 || seed.kind!=Kind::Statement || !seed.op ||
+        seed.op->ins.mnemonic!=ZYDIS_MNEMONIC_MOV || seed.op->ins.operand_count_visible!=2)
+        return {};
+    const auto &dst=seed.op->ops[0],&imm=seed.op->ops[1];
+    if (dst.type!=ZYDIS_OPERAND_TYPE_REGISTER || dst.reg.value!=ZYDIS_REGISTER_RAX || dst.size!=64 ||
+        dst.actions!=ZYDIS_OPERAND_ACTION_WRITE || imm.type!=ZYDIS_OPERAND_TYPE_IMMEDIATE ||
+        imm.imm.is_relative || !imm.imm.value.u || !image.is_elf() || !image.sysv_abi() ||
+        code.automatic_types || !code.bound || code.inferred || code.resume_rva || code.windowed ||
+        !code.partial.empty() || code.back_edge || !code.switches.empty() || !code.jumps.empty()) return {};
+    auto it=code.ops.find(seed.rva);
+    if (it==code.ops.end() || &it->second!=seed.op) return {};
+    const auto safe=[&](std::uint32_t ip,const FunctionOp &op) {
+        const auto &ins=op.ins;
+        return !op.incoming && !op.non_branch_entry && !op.remote_label && !op.folded && !op.names &&
+            !op.no_return && !op.guard_end && !op.loop_head && !op.loop_latch &&
+            !code.transfers.contains(ip) && ins.encoding==ZYDIS_INSTRUCTION_ENCODING_LEGACY &&
+            ins.address_width==64 && !(ins.attributes&(special_prefix|ZYDIS_ATTRIB_HAS_SEGMENT|
+                            ZYDIS_ATTRIB_HAS_REP|ZYDIS_ATTRIB_HAS_REPE|ZYDIS_ATTRIB_HAS_REPNE));
+    };
+    const auto simple=[&](const BodyRow &row) {
+        return row.count==1 && row.compact_count==1 && !row.compact_label && !row.has_action() &&
+            !row.compact_exit() && !row.saved_input && row.indented==seed.indented && row.region==RegionForm::None;
+    };
+    if (!safe(it->first,it->second) || !simple(seed)) return {};
+    unsigned steps=0;
+    std::size_t shown=1;
+    // These are already decoded instructions. Allow a precisely known
+    // no-op to be omitted by the original view or displayed on its own.
+    const auto next=[&]() -> bool {
+        while (budget && steps<8) {
+            --budget;
+            ++steps;
+            const auto expected=std::uint64_t(it->first)+it->second.ins.length;
+            if (++it==code.ops.end() || it->first!=expected || !safe(it->first,it->second)) return false;
+            if (shown>=size || row_at(shown).rva<it->first) return false;
+            if (it->second.ins.mnemonic!=ZYDIS_MNEMONIC_NOP) return true;
+            if (row_at(shown).rva==it->first) {
+                const auto &padding=row_at(shown++);
+                if (!simple(padding) || padding.kind!=Kind::Text || padding.op) return false;
+            }
+        }
+        return false;
+    };
+    const auto consume=[&]() {
+        if (shown>=size) return false;
+        const auto &row=row_at(shown++);
+        return row.rva==it->first && row.op==&it->second && row.kind==Kind::Statement && simple(row);
+    };
+    if (!next()) return {};
+    const auto &mul=it->second;
+    if (mul.ins.mnemonic!=ZYDIS_MNEMONIC_MUL || mul.ins.operand_count_visible!=1 ||
+        mul.ins.operand_width!=64 || mul.live_flags_after || !consume()) return {};
+    const auto &input=mul.ops[0];
+    if (input.type!=ZYDIS_OPERAND_TYPE_REGISTER || input.actions!=ZYDIS_OPERAND_ACTION_READ ||
+        input.size!=64 || !integer_operand(input) || input.reg.value==ZYDIS_REGISTER_RAX ||
+        input.reg.value==ZYDIS_REGISTER_RSP) return {};
+
+    unsigned shift=0;
+    while (next()) {
+        const auto &op=it->second;
+        if (op.ins.mnemonic!=ZYDIS_MNEMONIC_SHR) {
+            // Before a fault, another transfer, or an observation of any
+            // alias of RAX, harmlessly overwrite the complete low half.
+            // Keep the verified overwrite as an unchanged, separate row.
+            const auto &keep=row_at(shown);
+            if (!shift || keep.rva!=it->first || keep.op!=&op || keep.kind!=Kind::Statement || !simple(keep) ||
+                op.ins.operand_count_visible!=2 || !visible_data(op.ins) ||
+                (op.ins.mnemonic!=ZYDIS_MNEMONIC_MOV && op.ins.mnemonic!=ZYDIS_MNEMONIC_LEA)) return {};
+            const auto &out=op.ops[0],&src=op.ops[1];
+            if (out.type!=ZYDIS_OPERAND_TYPE_REGISTER || full_register(out.reg.value)!=ZYDIS_REGISTER_RAX ||
+                (out.size!=32 && out.size!=64) || out.actions!=ZYDIS_OPERAND_ACTION_WRITE) return {};
+            if (op.ins.mnemonic==ZYDIS_MNEMONIC_LEA ?
+                (src.type!=ZYDIS_OPERAND_TYPE_MEMORY || src.mem.type!=ZYDIS_MEMOP_TYPE_AGEN ||
+                 uses_address(src,ZYDIS_REGISTER_RAX)) :
+                (src.type!=ZYDIS_OPERAND_TYPE_IMMEDIATE &&
+                 (src.type!=ZYDIS_OPERAND_TYPE_REGISTER || !integer_operand(src) ||
+                  full_register(src.reg.value)==ZYDIS_REGISTER_RAX))) return {};
+            const auto divisor=high_divisor(imm.imm.value.u,shift);
+            if (!divisor) return {};
+            const auto entry=code.ops.begin()->first;
+            const auto owner=image.function_home(entry);
+            if (!owner || owner->first!=entry || owner->second!=*code.bound ||
+                (image.has_entry() && image.pe.entry_rva==entry) || image.go_code(entry)) return {};
+            return std::pair{BodyRow{.rva=seed.rva,.kind=Kind::Text,.indented=seed.indented,.op=nullptr,
+                .text="rdx=u64("+reg(input.reg.value)+")/"+integer(*divisor)},shown-1};
+        }
+        if (op.ins.operand_count_visible!=2 || op.ins.operand_width!=64 || op.live_flags_after ||
+            op.ops[0].type!=ZYDIS_OPERAND_TYPE_REGISTER || op.ops[0].reg.value!=ZYDIS_REGISTER_RDX ||
+            op.ops[0].size!=64 || op.ops[1].type!=ZYDIS_OPERAND_TYPE_IMMEDIATE || !consume()) return {};
+        const auto amount=static_cast<unsigned>(op.ops[1].imm.value.u&63);
+        if (!amount || amount>=64-shift) return {};
+        shift+=amount;
+    }
+    return {};
+}
+
 void compact_first_uses(const Image &image,const FunctionCode &code,FunctionBody &body,CallFlags &proof) {
     const bool dispatch_only=!code.local_branches_known();
     if (image.project || code.fragment || code.overlap ||
@@ -5023,7 +5128,7 @@ void compact_first_uses(const Image &image,const FunctionCode &code,FunctionBody
     const auto size=index.empty() ? body.rows.size() : index.size();
     auto id_at=[&](std::size_t i) {return index.empty() ? i : index[i];};
     std::size_t kept=0;
-    unsigned budget=32,switch_budget=512,input_budget=96;
+    unsigned budget=32,switch_budget=512,input_budget=96,quotient_budget=32;
     bool replaced=false;
     std::size_t raw=0;
     const auto trim_switch=[&](const BodyRow &row) {
@@ -5075,6 +5180,12 @@ void compact_first_uses(const Image &image,const FunctionCode &code,FunctionBody
                 body.alternatives.push_back(std::move(update));
                 replaced=true;
             }
+        } else if (const auto quotient=compact_high_quotient(image,code,first,size-i,
+                   [&](std::size_t offset)->const BodyRow & {return body.compact_at(id_at(i+offset));},
+                   quotient_budget)) {
+            id=body.rows.size()+body.alternatives.size();
+            body.alternatives.push_back(quotient->first);
+            i+=quotient->second;
         } else if (i+1<size && first.kind==BodyRowKind::Statement && chained_move(first,body.compact_at(id_at(i+1)))) {
             const auto &second=body.compact_at(id_at(i+1));
             id=body.rows.size()+body.alternatives.size();
