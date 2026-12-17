@@ -373,6 +373,8 @@ NativeAnswer reference_query(const native::Image &image, native::ReferenceIndex 
     if (direct_calls && string_hit) return selection_error("call: requires a direct code address");
     const auto rva=string_hit ? image.resolve("off:"+std::string(address.substr(wide ? 5 : 4))) : image.resolve(address);
     if (!rva) return address_error(image,address,"invalid xref address (entry, hex RVA, dec:DECIMAL_RVA, va:HEX or off:HEX)");
+    if (direct_calls && image.at(*rva,true).empty())
+        return selection_error("call: requires a direct code address");
     const auto limit=request.limit, skip=request.skip;
     const bool describe_memory=request.describe_memory;
     const auto detail=compact ? native::xref::Detail::Compact : native::xref::Detail::Full;

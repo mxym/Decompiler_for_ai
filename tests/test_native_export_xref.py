@@ -9,6 +9,7 @@ import tempfile
 
 from test_native_export_loop import exported, leaf, session
 from test_native_query import program
+from test_native_elf import image as elf_image
 
 
 def branch(at, target, call=False):
@@ -147,9 +148,49 @@ def check_direct_calls(exe, root):
     assert single["coverage"] == "partial" and not single["limited"]
 
 
+def check_direct_address_domain(exe, root):
+    path = root/"call-domain.elf"
+    data = elf_image(0)
+    path.write_bytes(data)
+    commands = ["xref call:1020 1", "xref call:sym:currency", "next",
+                "xref sym:currency", "xref call:0", "xref call:1040"]
+    error = "call: requires a direct code address"
+    for mode in ("--session", "--session-compact"):
+        raw = subprocess.check_output([exe, path, mode, "--gpu=off"],
+                                      input=("\n".join(commands)+"\n").encode(), timeout=30)
+        first, data_error, second, address, header_error, empty = map(json.loads, raw.splitlines())
+        assert first["limited"] and first["next_skip"] == 1, first
+        assert [row["rva"] for row in first["lines"]+second["lines"]] == [0x1000, 0x1030]
+        assert data_error.get("error") == header_error.get("error") == error, (data_error, header_error)
+        assert [(row["rva"], row["text"]) for row in address["lines"]] == [(0x1005, "address")]
+        assert empty["lines"] == [] and "error" not in empty, empty
+
+    # The executable segment covers RVA 0x1080 only in memory: no file
+    # byte backs it. This is distinct from an ordinary readonly section.
+    response=subprocess.run([exe, path, "--xref=call:rva:1080", "--json", "--gpu=off"],
+                            capture_output=True, text=True, timeout=30)
+    assert response.returncode == 3 and not response.stdout and error in response.stderr, response
+
+    # In a different image RVA zero is backed by executable bytes. It is
+    # a valid direct target, independent of the image-header address.
+    struct.pack_into("<QQ", data, 24, 0x10, 64)
+    struct.pack_into("<Q", data, 40, 0)
+    struct.pack_into("<HHHH", data, 56, 3, 0, 0, 0)
+    struct.pack_into("<I", data, 64, 0)
+    struct.pack_into("<QQ", data, 64+56+16, 0, 0)
+    data[0x200:0x280] = b"\xcc"*0x80
+    data[0x200] = 0xc3
+    data[0x210:0x216] = branch(0x10, 0, True)+b"\xc3"
+    path.write_bytes(data)
+    response=json.loads(subprocess.check_output(
+        [exe, path, "--xref=call:rva:0", "--json", "--gpu=off"], timeout=30))
+    assert [(row["rva"], row["text"]) for row in response["lines"]] == [(0x10, "call")], response
+
+
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as temp:
         os.environ["DFA_CACHE"] = temp
         exe, root = Path(sys.argv[1]).resolve(), Path(temp)
         check(exe, root)
         check_direct_calls(exe, root)
+        check_direct_address_domain(exe, root)
