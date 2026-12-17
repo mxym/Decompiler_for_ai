@@ -708,6 +708,45 @@ def check_one_paid_return_arm(exe, tmp):
                     assert all(row["rva"] not in (helper+2,helper+4) for row in rows), reply
 
 
+def check_joined_call_operand(exe, tmp):
+    # The common predecessor itself merges. The old whole-path replay is
+    # unavailable, but both reaching m32 writes to EDI are independent.
+    caller, helper = 0x1000, 0x1040
+    def load(ip):
+        return b"\x8b\x3d" + struct.pack("<i", 0x1080-(ip+6))
+    def image_for(kind):
+        prejoin = b"\x90"*8 if kind == "complete" else bytes.fromhex("85 f6 74 04 90 eb 01 90")
+        first = bytes.fromhex("40 b7 07 90 90 90") if kind == "partial" else load(0x1010)
+        code = (bytes.fromhex("48 83 ec 08") + prejoin + bytes.fromhex("85 d2 74 0c") + first +
+                bytes.fromhex("eb 0a 90 90 90 90") + load(0x101c) +
+                bytes.fromhex("b8 07 00 00 00 29 c7") + jump(b"\xe8", 0x1029, helper) +
+                bytes.fromhex("48 83 c4 08 c3"))
+        return framed([(caller, code, ""), (helper, bytes.fromhex("89 f8 c3"), "")])
+
+    for kind in ("both", "partial", "complete"):
+        path = tmp / ("joined-call-operand-"+kind+".elf")
+        path.write_bytes(image_for(kind))
+        for mode in ("--session", "--session-compact"):
+            proc = subprocess.run([exe,path,mode,"--json","--gpu=off"], input=b"origin 1029,edi\n",
+                                  check=True,capture_output=True,timeout=20)
+            assert not proc.stderr, proc.stderr
+            result = json.loads(proc.stdout)
+            rows = result["lines"]
+            assert not result["limited"] and rows[0]["rva"] == 0x1027, result
+            if kind == "both":
+                assert "reaching writes for lhs" in result["scope"], result
+                assert [row["rva"] for row in rows] == [0x1027,0x1022,0x1010,0x101c], result
+                assert rows[-2]["text"] == rows[-1]["text"], result
+                assert "rhs: mov eax, 0x07" in rows[1]["text"], result
+            else:
+                assert "reaching writes for lhs" not in result["scope"], result
+                if kind == "partial":
+                    assert "lhs: edi (source unresolved)" in rows[0]["text"], result
+                    assert [row["rva"] for row in rows] == [0x1027,0x1022], result
+                else:
+                    assert {0x1010,0x101c} <= {row["rva"] for row in rows}, result
+
+
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as tmp:
         exe = Path(sys.argv[1]).resolve()
@@ -716,3 +755,4 @@ if __name__ == "__main__":
         check_inline_operand_reads(exe, Path(tmp))
         check_paid_rhs_base(exe, Path(tmp))
         check_one_paid_return_arm(exe, Path(tmp))
+        check_joined_call_operand(exe, Path(tmp))

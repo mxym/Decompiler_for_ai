@@ -1142,7 +1142,7 @@ std::optional<NativeAnswer> loop_origin(const Graph &g,const Image &image,unsign
 // stack slot paired with the writes on its own incoming edge.
 std::optional<NativeAnswer> joined_paths(const Graph &g,const Image &image,unsigned join,std::uint32_t entry,
                                         std::uint32_t use,std::string_view reg,std::span<const std::uint32_t> tail,
-                                        bool known_entry,unsigned limit,bool stack) {
+                                        bool known_entry,unsigned limit,bool stack,bool *unavailable=nullptr) {
     const auto pred=g.predecessors(join);
     const auto entry_block=g.block_at(entry);
     if (entry_block==missing || join==entry_block || pred.size()<2 || pred.size()>4) return {};
@@ -1151,8 +1151,21 @@ std::optional<NativeAnswer> joined_paths(const Graph &g,const Image &image,unsig
     OriginAssumptions assumptions;
     std::string vector_part;
     std::vector<std::uint32_t> code;
+    std::array<std::vector<std::uint32_t>,4> checked;
+    if (unavailable) {
+        // An operand-specific fallback is allowed only before replaying
+        // any old path. Reuse these paths on the complete old route.
+        for (unsigned i=0;i<pred.size();++i) {
+            if (!single_path(g,pred[i],entry_block,true,checked[i]) || checked[i].size()+tail.size()>128) {
+                *unavailable=true;
+                return {};
+            }
+        }
+    }
+    unsigned route=0;
     for (auto id : pred) {
-        if (!single_path(g,id,entry_block,true,code) || code.size()+tail.size()>128) return {};
+        if (unavailable) code=std::move(checked[route++]);
+        else if (!single_path(g,id,entry_block,true,code) || code.size()+tail.size()>128) return {};
         code.insert(code.end(),tail.begin(),tail.end());
         OriginScan scan(g.origin);
         // Compare the original roles on every path. Combining two operands
@@ -2676,6 +2689,9 @@ NativeAnswer FlowSession::local(FlowRange range, std::uint32_t target, NativeMod
     const auto &b=g.blocks[block];
     auto pos=static_cast<unsigned>(std::lower_bound(ops.begin()+b.first,ops.begin()+b.last+1,target,
         [](const Op &op,std::uint32_t ip){return op.ip<ip;})-ops.begin());
+    const auto direct_call_use=mode==NativeMode::Origin && pos<=b.last && ops[pos].ip==target &&
+        ops[pos].flow==Flow::Call && ops[pos].target!=missing ? ops[pos].target : missing;
+
     // A branch, switch/transfer target or discovered internal call entry
     // starts a new block. Do not append a CALL from a predecessor block
     // to the conditional-return evidence here.
@@ -2735,15 +2751,50 @@ NativeAnswer FlowSession::local(FlowRange range, std::uint32_t target, NativeMod
         g.code.partial.empty() && !g.code.overlapping && !g.code.resume &&
         g.code.call_entries.empty() && g.code.jumps.empty() && g.code.switches.empty())
         source.rhs_address=&rhs_address;
+    OriginScan::OperandJoin operand;
+    if (mode==NativeMode::Origin && !vector && function_entry && join && begin<history.size() &&
+        direct_call_use!=missing && !std::binary_search(g.code.labels.begin(),g.code.labels.end(),direct_call_use) &&
+        g.code.partial.empty() && !g.code.overlapping && !g.code.resume &&
+        g.code.call_entries.empty() && g.code.jumps.empty() && g.code.switches.empty() &&
+        state->image.is_elf() && state->image.sysv_abi())
+        source.operand_join=&operand;
     auto result=local_query(state->image,mode,range.start,target,reg,limit,
                             std::span(history).subspan(begin),function_entry && reached,&source);
     if (join && (source.needs_stack_path || source.needs_operand_paths || !source.xmm_pending.empty()) && g.code.partial.empty()) {
+        bool unavailable=false;
+        const bool operand_only=operand.missing==1 && operand.first==ops[g.blocks[block].first].ip &&
+            source.needs_operand_paths && !source.needs_stack_path && source.xmm_pending.empty() &&
+            !source.stack_read && source.pending.empty() && result.error.empty() && !result.limited &&
+            !result.lines.empty() && result.lines.size()<=limit && result.lines.front().rva==operand.operation;
         if (auto paths=joined_paths(g,state->image,block,range.start,target,reg,std::span(history).subspan(begin),
-                                    function_entry,limit,source.needs_stack_path)) {
+                                    function_entry,limit,source.needs_stack_path,operand_only ? &unavailable : nullptr)) {
             result=std::move(*paths);
             source.pending={};
             source.xmm_pending.clear();
             source.stack_read.reset();
+        } else if (unavailable) {
+            const auto marker=" ; "+std::string(operand.role)+std::string(operand.reg)+" (source unresolved)";
+            auto &anchor=result.lines.front().text;
+            const auto at=anchor.find(marker);
+            if (at!=std::string::npos && anchor.find(marker,at+marker.size())==std::string::npos) {
+                unsigned remaining=512;
+                auto defs=reaching_definitions(g,state->image,block,g.blocks[block].first,range.start,
+                                               operand.reg,function_entry,remaining);
+                if (!defs.unknown && !defs.bounded && !defs.incoming && !defs.lines.empty() &&
+                    defs.lines.size()<=8 && defs.lines.size()<=limit-result.lines.size()) {
+                    anchor.erase(at,marker.size());
+                    if (!operand.other_unresolved) {
+                        constexpr std::string_view tag="; additional operand sources unresolved";
+                        if (result.scope.ends_with(tag)) result.scope.resize(result.scope.size()-tag.size());
+                    }
+                    result.scope+="; reaching writes for "+std::string(operand.role.substr(0,3));
+                    defs.assumptions.note(result,state->image);
+                    for (auto &line:defs.lines) {
+                        line.text.insert(0,std::string(operand.role));
+                        result.lines.push_back(std::move(line));
+                    }
+                }
+            }
         }
     }
     if (!source.xmm_pending.empty()) {

@@ -1383,7 +1383,8 @@ void missing_input(NativeAnswer &out,std::uint32_t use,std::string text,unsigned
 
 bool trace_input(NativeAnswer &out,const Image &image,std::uint32_t entry,std::uint32_t ip,
                  std::span<const std::uint32_t> prior,bool reaches_entry,unsigned limit,
-                 std::string_view label,ZydisRegister r,OriginScan arm,OriginScan *parent_scan) {
+                 std::string_view label,ZydisRegister r,OriginScan arm,OriginScan *parent_scan,
+                 OriginScan::OperandJoin *join=nullptr) {
     if (parent_scan) {
         arm.context=parent_scan->context;
         arm.join_call_inputs=parent_scan->join_call_inputs;
@@ -1412,6 +1413,20 @@ bool trace_input(NativeAnswer &out,const Image &image,std::uint32_t entry,std::u
         parent_scan->needs_operand_paths = true;
     record_assumptions(image,out,parent_scan,arm.assumptions);
     if (arm.partial_comparison) partial_input(out,parent_scan);
+    const bool unresolved=arm.uncertain || (!arm.pending.empty() && !forward) || !value.error.empty();
+    if (join && unresolved) {
+        if (!reaches_entry && !forward && !arm.uncertain && !arm.pending_base && !arm.entry_stack &&
+            !arm.needs_stack_path && !arm.needs_operand_paths && !arm.partial_comparison &&
+            !value.limited && value.error.empty() && value.lines.empty() && pending==r &&
+            !prior.empty() && (label=="lhs: " || label=="rhs: ")) {
+            if (++join->missing==1) {
+                join->operation=ip;
+                join->first=prior.front();
+                join->reg=arm.pending;
+                join->role=label;
+            }
+        } else join->other_unresolved=true;
+    }
     if (value.lines.empty() && !forward && !arm.entry_stack)
         missing_input(out,ip,std::string(label)+name+" (source unresolved)",limit,parent_scan);
     for (auto &row : value.lines) {
@@ -1419,7 +1434,7 @@ bool trace_input(NativeAnswer &out,const Image &image,std::uint32_t entry,std::u
         append_input(out,std::move(row),limit);
     }
     out.limited|=value.limited;
-    return arm.uncertain || (!arm.pending.empty() && !forward) || !value.error.empty();
+    return unresolved;
 }
 
 void operand_entry(NativeAnswer &out,const OriginScan::OperandInput &input,NativeLine row,unsigned limit) {
@@ -1549,14 +1564,15 @@ std::optional<NativeAnswer> register_call_inputs(const Decoder &decoder,const Im
 }
 void operand_sources(NativeAnswer &out,const Image &image,std::uint32_t entry,std::uint32_t ip,
                      std::span<const std::uint32_t> prior,bool reaches_entry,unsigned limit,OriginScan *origin,
-                     ZydisRegister first,std::string_view first_label,ZydisRegister second,std::string_view second_label) {
+                     ZydisRegister first,std::string_view first_label,ZydisRegister second,std::string_view second_label,
+                     OriginScan::OperandJoin *join=nullptr) {
     OriginScan arm;
     arm.expand_operands=false;
     arm.expand_select=!origin || origin->expand_select;
     bool unresolved=false;
     const auto input=[&](ZydisRegister r,std::string_view label) {
         if (r>=ZYDIS_REGISTER_AL && r<=ZYDIS_REGISTER_R15)
-            unresolved|=trace_input(out,image,entry,ip,prior,reaches_entry,limit,label,r,arm,origin);
+            unresolved|=trace_input(out,image,entry,ip,prior,reaches_entry,limit,label,r,arm,origin,join);
     };
     const auto start=out.lines.size();
     input(first,first_label);
@@ -3542,8 +3558,16 @@ static NativeAnswer local_query_body(const Image &image, NativeMode mode, std::u
                         const auto a=register_part(lhs,width),b=register_part(rhs,width);
                         if (a==wanted && b!=ZYDIS_REGISTER_NONE) {lhs=a;rhs=b;}
                     }
+                    const auto next=std::uint64_t(previous)+item.ins.length;
+                    auto *join=origin && !nback && !n && !shift && width==op.size &&
+                        (width==32 || width==64) && item.op[1].size==width && next==use &&
+                        current.ins.meta.category==ZYDIS_CATEGORY_CALL &&
+                        current.ins.meta.branch_type==ZYDIS_BRANCH_TYPE_NEAR &&
+                        current.ins.raw.imm[0].is_relative && !call_to_next(current.ins) &&
+                        op.actions==ZYDIS_OPERAND_ACTION_READWRITE && item.op[1].actions==ZYDIS_OPERAND_ACTION_READ
+                        ? origin->operand_join : nullptr;
                     operand_sources(out,image,begin,previous,history.first(pos),reaches_entry,limit,origin,
-                                    lhs,shift ? "value: " : "lhs: ",rhs,shift ? "count: " : "rhs: ");
+                                    lhs,shift ? "value: " : "lhs: ",rhs,shift ? "count: " : "rhs: ",join);
                 } else origin->uncertain=true;
                 return out;
             }

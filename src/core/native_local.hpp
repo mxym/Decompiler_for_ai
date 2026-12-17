@@ -80,6 +80,14 @@ struct OriginScan {
         std::int32_t displacement;
     };
     RhsAddress *rhs_address=nullptr;
+    // Single use-local arithmetic operand, not a callee input summary.
+    struct OperandJoin {
+        std::uint32_t operation=UINT32_MAX, first=UINT32_MAX;
+        std::string_view reg,role;
+        unsigned missing=0;
+        bool other_unresolved=false;
+    };
+    OperandJoin *operand_join=nullptr;
     // One exact XMM low-byte-range source, as an index in this query's
     // supplied predecessor span (never a global or cross-callee key).
     struct VectorCopy { unsigned position, id, lanes; };
