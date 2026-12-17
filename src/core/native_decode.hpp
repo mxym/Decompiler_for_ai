@@ -165,11 +165,49 @@ std::string ordinary_import_target_name(const Image &image,std::uint32_t ip,cons
 std::string ordinary_import_thunk_name(const Image &image,std::uint32_t target);
 std::string compact_cpp_symbol(const Image &image,std::string_view raw,bool repeated);
 struct IntelDecoder {
+private:
+    static ZydisFormatterFunc original_absolute_printer() {
+        static const auto printer=[] {
+            ZydisFormatter original;
+            const void *callback=nullptr;
+            if (!ZYAN_SUCCESS(ZydisFormatterInit(&original,ZYDIS_FORMATTER_STYLE_INTEL)) ||
+                !ZYAN_SUCCESS(ZydisFormatterSetHook(&original,ZYDIS_FORMATTER_FUNC_PRINT_ADDRESS_ABS,&callback)))
+                return ZydisFormatterFunc{};
+            return reinterpret_cast<ZydisFormatterFunc>(callback);
+        }();
+        return printer;
+    }
+    static ZyanStatus print_absolute(const ZydisFormatter *format,ZydisFormatterBuffer *buffer,
+                                    ZydisFormatterContext *context) {
+        const auto printer=original_absolute_printer();
+        const auto *ins=context->instruction;
+        const auto *operand=context->operand;
+        if (ins->machine_mode==ZYDIS_MACHINE_MODE_LONG_64 && ins->address_width==32 &&
+            operand->type==ZYDIS_OPERAND_TYPE_IMMEDIATE && operand->imm.is_relative) {
+            ZyanU64 address;
+            if (ZYAN_SUCCESS(ZydisCalcAbsoluteAddress(ins,operand,context->runtime_address,&address)) &&
+                address>UINT32_MAX) {
+                // The stock auto-padding path truncates by address size.
+                // A long-mode relative immediate still updates full RIP.
+                auto widened=*format;
+                if (ZYAN_SUCCESS(ZydisFormatterSetProperty(&widened,ZYDIS_FORMATTER_PROP_ADDR_PADDING_ABSOLUTE,16)))
+                    return printer(&widened,buffer,context);
+            }
+        }
+        return printer(format,buffer,context);
+    }
+public:
     ZydisDecoder decoder;
     ZydisFormatter formatter;
     IntelDecoder() {
         ZydisDecoderInit(&decoder, ZYDIS_MACHINE_MODE_LONG_64, ZYDIS_STACK_WIDTH_64);
         ZydisFormatterInit(&formatter, ZYDIS_FORMATTER_STYLE_INTEL);
+        // Only this immutable default formatter uses automatic address
+        // padding. The separately configured Explain formatters do not.
+        if (original_absolute_printer()) {
+            const void *hook=reinterpret_cast<const void *>(&print_absolute);
+            ZydisFormatterSetHook(&formatter,ZYDIS_FORMATTER_FUNC_PRINT_ADDRESS_ABS,&hook);
+        }
     }
     static ZydisVisibleCache *operand_cache() {
         struct Cache : ZydisVisibleCache {

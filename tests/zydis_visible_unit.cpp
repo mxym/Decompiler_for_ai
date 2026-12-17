@@ -123,8 +123,37 @@ bool check_hex_format() {
 }
 }
 
+static bool check_branch_addresses() {
+    ZydisDecoder decoder;
+    const auto &fmt=dfa::native::intel_decoder().formatter;
+    const auto check = [&](std::span<const std::uint8_t> bytes,std::uint64_t address,const char *expected) {
+        ZydisDecodedInstruction ins;
+        ZydisDecodedOperand ops[ZYDIS_MAX_OPERAND_COUNT];
+        char out[128]{};
+        if (!ZYAN_SUCCESS(ZydisDecoderDecodeFull(&decoder,bytes.data(),bytes.size(),&ins,ops)) ||
+            !ZYAN_SUCCESS(ZydisFormatterFormatInstruction(&fmt,&ins,ops,ins.operand_count_visible,
+                                                           out,sizeof(out),address,nullptr)) ||
+            std::strcmp(out,expected)!=0) {
+            std::fprintf(stderr,"branch address: expected %s, got %s\n",expected,out);
+            return false;
+        }
+        return true;
+    };
+    ZydisDecoderInit(&decoder,ZYDIS_MACHINE_MODE_LONG_64,ZYDIS_STACK_WIDTH_64);
+    const std::array<std::uint8_t,2> rcx{0xe3,6};
+    const std::array<std::uint8_t,3> ecx{0x67,0xe3,6},back{0x67,0xe3,0xfe};
+    const std::array<std::uint8_t,6> mem{0x67,0xa1,0x78,0x56,0x34,0x12};
+    if (!check(ecx,0x14000100c,"jecxz 0x0000000140001015") ||
+        !check(back,0x14000100c,"jecxz 0x000000014000100D") ||
+        !check(rcx,0x14000100c,"jrcxz 0x0000000140001014") ||
+        !check(ecx,0x40100c,"jecxz 0x00401015") ||
+        !check(mem,0x140001015,"mov eax, [0x12345678]")) return false;
+    ZydisDecoderInit(&decoder,ZYDIS_MACHINE_MODE_LEGACY_32,ZYDIS_STACK_WIDTH_32);
+    return check(rcx,0x40100c,"jecxz 0x00401014");
+}
+
 int main() {
-    if (!check_hex_format() || !check_live_operands()) return 1;
+    if (!check_hex_format() || !check_live_operands() || !check_branch_addresses()) return 1;
     // Reuse one cache across prefixes, decoder modes, truncations and colliding keys.
     auto cache = std::make_unique<ZydisVisibleCache>();
     const std::vector<std::vector<std::uint8_t>> forms{
