@@ -157,6 +157,33 @@ def edge_return(exe, path):
         assert page["lines"][0] == {"rva": 0x108c, "text": label + suffix}
 
 
+def rich_cycle_with_late_small_switch(exe, path):
+    prefix = bytes.fromhex("83 c0 01 c1 c8 03") * 64
+    (image, (entry,)) = program([prefix + LOOP + dispatch(5)])
+    path.write_bytes(image)
+    head = entry + len(prefix) + 4
+    for compact in (False, True):
+        full, page, following, explicit, _, asm, _, part, direct = query(
+            exe, path, "explain entry 4096", "explain entry", "next", "explain entry 12 11",
+            "explain entry", "asm @1 1", "explain entry", "explain @1",
+            f"explain entry 12 0 0x{head:x}", compact=compact)
+        assert any("switch (ecx " in row["text"] and "4:" in row["text"] for row in full["lines"]), full
+        assert page["lines"][0] == {"rva": head, "text": f"CFG cycle: back from +0x{head+4:x}"}, page
+        assert page["outline_rows"] == 1 and page["next_skip"] == 11
+        assert following["lines"] == explicit["lines"] and following["next_skip"] == 23
+        assert asm["lines"][0]["rva"] == part["lines"][0]["rva"] == head
+        assert part["lines"] == direct["lines"]
+
+    # The table owns the first reading window in this variant.
+    switch = dispatch(5)
+    struct.pack_into("<i", switch, 0x104, len(switch) - 0x100)
+    path.write_bytes(program([switch + prefix + LOOP + b"\xc3"])[0])
+    for compact in (False, True):
+        first, = query(exe, path, "explain entry", compact=compact)
+        assert "outline_rows" not in first and first["next_skip"] == 12
+        assert any("switch (ecx " in row["text"] for row in first["lines"]), first
+
+
 def rich_cycle(exe, path):
     prefix = bytes.fromhex("83 c0 01 c1 c8 03") * 64
     head = 0x1000 + len(prefix) + 4
@@ -278,6 +305,7 @@ def run(exe, path):
     edge_return(exe, path)
     rich_cycle(exe, path)
     supplement(exe, path)
+    rich_cycle_with_late_small_switch(exe, path)
     for n in (4096, 4097):
         code = b"\x90" * (n - 7) + LOOP + b"\x89\x02\xc3"
         path.write_bytes(program([code])[0])

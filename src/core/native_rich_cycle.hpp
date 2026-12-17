@@ -4,18 +4,28 @@
 namespace dfa::native {
 // Only physical instructions prove a cycle. The compact row layout is used
 // separately to decide whether a shortcut buys anything over one "next".
-// Suppress it when an old table may own the navigation or coverage is partial.
+// An existing table outline takes priority at the caller. Do not compete
+// with uncertain dispatch or a table in the initial reading window.
 inline std::array<std::uint32_t,2> cycle_rvas(const FunctionCode &code,FunctionBody &body) {
     if (!code.back_edge || !code.bound || code.inferred || code.fragment || code.windowed ||
         code.overlap || !code.partial.empty() || code.resume_rva ||
-        !code.switches.empty() || !code.jumps.empty()) return {};
+        !code.jumps.empty()) return {};
+    for (const auto &[ip,table]:code.switches)
+        if (table.prefix || table.possible()) return {};
     const auto grouped=!body.compact_rows.empty();
     const auto size=grouped ? body.compact_rows.size() : body.rows.size();
     constexpr auto visible=2*default_native_limit;
     if (size<=visible) return {};
-    auto anchor=[&](std::size_t i) {
-        return grouped ? body.compact_at(body.compact_rows[i]).rva : body.rows[i].rva;
+    auto row_at=[&](std::size_t i) -> const BodyRow & {
+        return grouped ? body.compact_at(body.compact_rows[i]) : body.rows[i];
     };
+    auto anchor=[&](std::size_t i) { return row_at(i).rva; };
+    if (!code.switches.empty()) {
+        for (unsigned i=0;i<visible;++i) {
+            const auto &row=row_at(i);
+            if (row.kind==BodyRowKind::SwitchPage || code.switches.contains(row.rva)) return {};
+        }
+    }
     // The first two pages may contain reordered rows from either arm.
     auto seen=[&](std::uint32_t head,std::uint32_t latch) {
         for (unsigned i=0;i<visible;++i) {
