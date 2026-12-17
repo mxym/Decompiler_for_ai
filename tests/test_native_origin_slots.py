@@ -560,6 +560,34 @@ def check_bmi2_shift_sources(exe, path):
                    for row in ordinary["lines"]), ordinary
 
 
+def check_bmi2_direct_entries(exe, path):
+    # The identical SHLX has a normal fall-through path. The second E8
+    # either enters the shift with different old inputs or calls a RET
+    # outside the discovered instruction span. The physical CALL targets
+    # must distinguish them; a plain branch label is not an extra entry.
+    for raw,anchored in (
+        ("85f6750eb8070000000fb60fc4e271f7c0c3b864000000b903000000e8ebffffffc390c3",False),
+        ("85f6750eb8070000000fb60fc4e271f7c0c3b864000000b903000000e802000000c390c3",True),
+        # A real CALL to the canonical entry/first writer is different
+        # from the synthetic entry label on an otherwise linear function.
+        ("b80700000085f6750a0fb60fc4e271f7c0c39031f6488d7f01e8e2ffffffc3",False),
+    ):
+        body=bytes.fromhex(raw)
+        data=elf_image()
+        data[0x220:0x220+len(body)]=body
+        for table in (0x400,0x500):
+            struct.pack_into("<Q",data,table+2*24+16,len(body))
+        for s in (3,5):
+            struct.pack_into("<H",data,0x400+s*24+6,0)
+        path.write_bytes(data)
+        q="origin 1031,rax"
+        cold=session(exe,path,q)[0]
+        _,warm=session(exe,path,"explain 1020",q)
+        assert cold==warm, (cold,warm)
+        want=[0x102c,0x1024,0x1029] if anchored else [0x102c]
+        assert [row["rva"] for row in cold["lines"]]==want, cold
+
+
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as tmp:
         exe = Path(sys.argv[1]).resolve()
@@ -576,4 +604,5 @@ if __name__ == "__main__":
         check_linear_eax_return(exe, Path(tmp)/"linear-eax-return.dll")
         check_partial_rotate_source(exe, Path(tmp)/"partial-rotate.elf")
         check_bmi2_shift_sources(exe, Path(tmp)/"bmi2-shift.elf")
+        check_bmi2_direct_entries(exe, Path(tmp)/"bmi2-direct-entries.elf")
     print("[PASS] cross-block stack origins, loop stores and helper frame effects")

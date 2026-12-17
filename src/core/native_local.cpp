@@ -3441,7 +3441,7 @@ static NativeAnswer local_query_body(const Image &image, NativeMode mode, std::u
             // BMI2 shifts read two old versions; neither is an implicit
             // read of the destination. Attach only exact covering definitions
             // from the supplied local history, not a value or an ABI slot.
-            if (full_result && !supplies_base && origin && origin->allow_owned_stack_witness &&
+            if (full_result && !supplies_base && origin && origin->allow_unambiguous_local_sources &&
                 origin->expand_operands && !origin->callee_entry && !origin->operand_inputs &&
                 (m==ZYDIS_MNEMONIC_SHLX || m==ZYDIS_MNEMONIC_SHRX || m==ZYDIS_MNEMONIC_SARX) &&
                 item.ins.encoding==ZYDIS_INSTRUCTION_ENCODING_VEX && item.ins.operand_count_visible==3 &&

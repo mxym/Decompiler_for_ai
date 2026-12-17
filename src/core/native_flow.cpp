@@ -632,7 +632,7 @@ struct Graph {
     std::array<GuardResult, 4> recent;
     unsigned next_result = 0;
     bool uploaded = false, may_repeat = false;
-    bool has_calls = false;
+    bool has_calls = false, local_call_entry_possible = false;
     std::size_t storage_bytes() const {
         auto size=sizeof(Graph)+blocks.capacity()*sizeof(Block)+
             (owner.capacity()+offsets.capacity()+parents.capacity()+distances.capacity())*sizeof(unsigned)+
@@ -645,7 +645,14 @@ struct Graph {
         auto label = code.labels.begin();
         for (unsigned i = 0; i < code.ops.size(); ++i) {
             const auto &op = code.ops[i];
-            has_calls |= op.flow==Flow::Call;
+            if (op.flow==Flow::Call) {
+                has_calls=true;
+                // A local relative CALL is an additional entry, not a
+                // branch predecessor. Cold and projected graphs both
+                // carry its physical target; do not rely on warm labels.
+                local_call_entry_possible|=op.target!=missing && op.target>=code.ops.front().ip &&
+                    op.target<std::uint64_t(code.ops.back().ip)+code.ops.back().length;
+            }
             while (label != code.labels.end() && *label < op.ip)
                 ++label;
             if (!i || (label != code.labels.end() && *label == op.ip) || code.ops[i - 1].stops() ||
@@ -2746,6 +2753,7 @@ NativeAnswer FlowSession::local(FlowRange range, std::uint32_t target, NativeMod
     source.allow_owned_stack_witness=owned_stack_origin &&
         g.code.partial.empty() && !g.code.overlapping && !g.code.resume &&
         g.code.call_entries.empty() && g.code.jumps.empty() && g.code.switches.empty();
+    source.allow_unambiguous_local_sources=source.allow_owned_stack_witness && !g.local_call_entry_possible;
     OriginScan::RhsAddress rhs_address;
     if (mode==NativeMode::Origin && !vector && function_entry && reached && !join &&
         g.code.partial.empty() && !g.code.overlapping && !g.code.resume &&

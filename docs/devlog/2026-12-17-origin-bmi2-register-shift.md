@@ -30,17 +30,10 @@ Raw assembly and default Explain were byte-identical on both files. Repeating ea
 
 The focused CTest run passed `evidence_views`, `native_origin_joins`, and `native_origin_slots` (3/3, JUnit SHA-256 `d8e1b79b434f01a52d1babbbb07635d27273cd0a972584a4eeb6d8d851e5ad75`); the CPU suite passed 52/52 with zero skips (JUnit `8fe2386149fbc374bc6541b26baf6365ea11a08470d97432e285eba0d072d0d7`). Independent GNU ELF checks covered a byte load supplying an aliased count, qword SHRX fed by dword zero-extension, an intervening CL write that must not recover the older full ECX as count, and unchanged alternate-entry and memory shift controls. The tracked fixture also covers a shared data/count register, legacy CL shift, and an over-budget NOP suffix.
 
-The manually reconciled local draft portfolio passed the same selected
-52 CPU checks, and both sets of real BMI2 rows matched isolated #24.
-Combined CLI SHA-256
-`232bd95864ee11aebe27131fe8caa7d0b1c090e5504a7b609803288e5d7f0c18`;
-JUnit SHA-256
-`0487629c79eb7721dcdadbfdc9798fbbdbc1fad38eadb77ba74cbea6750c1b42`.
-This is not hosted CI. The compatibility shim was not committed; Windows,
-GPU and standalone packaging were not measured. Revert this independent
-change and its test to restore the previous partial results.
+## Direct-entry review and final validation
 
-```sh
-ctest --test-dir build -R '^(evidence_views|native_origin_(joins|slots))$' --output-on-failure
-ctest --test-dir build -E 'standalone|gpu_decode_unit|analysis_gpu_on' --output-on-failure
-```
+V1 was not sufficient for a second, local CALL entry into a shift. An unexecuted ELF fixture has an ordinary fall-through that sets EAX to 7 and loads ECX from a byte, but also an E8 at `+103c` that calls the same SHLX at `+102c` with EAX=100 and ECX=3. For `origin 1031,rax`, V1 gave the two fall-through witnesses in a cold query but not after Explain primed the graph. The baseline had no added witnesses. Treating all labels as alternate entries in V2 was too conservative: it misclassified an ordinary canonical-entry definition and removed JXL's genuine EDX witness.
+
+V3 instead gives the optional Origin operation a one-bit gate from the existing Graph construction pass, using the known physical target of a call within the discovered instruction span. Such a call can enter without a graph predecessor edge; the new proof declines if any such target is possible in the body. This covers both the decoded and Explain-primed paths without relying on their differing transfer-label presentation. There is no extra graph traversal, source-value assumption, or call-target cache. The normal shift output, flags, original sites and ambiguity scope remain intact.
+
+Final candidate SHA-256 `59c6104e34b78c752acb93838db4a43755a1aa40ee6ceda1131d87237fedc008`. CPU suite 52/52, zero skips, JUnit `add009c92628ad00665a01de70375d157db5bf273a998eed62947212f9bd7e8c`. The tracked ELF tests cover a call to the shift, a call to the canonical first writer, and a control whose call lands beyond the discovered span. The first two suppress optional witnesses and the control retains them, both in cold and Explain-primed sessions. On the two natural ELF files, all eight V1→V3 streams (ordinary/compact × Origin-first/Explain-first × two files) were byte-identical; the baseline→final sizes and the specific sources remain those in the table above. To reproduce the primed tests, prepend `explain 6180` for ZSTD or `explain 981f0` for JPEG XL in a fresh session before the first Origin query.
