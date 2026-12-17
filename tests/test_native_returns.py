@@ -9,7 +9,52 @@ from test_native_elf import framed
 from test_native_query import program
 
 
+def check_register_bit_carry(exe, root):
+    # This treats only the two source registers at BT as values. It does
+    # not assume the old ZF, read another word, or clear upper bytes of AL.
+    codes = [
+        "31 c0 48 0f a3 d1 0f 92 c0 c3",                # 64-bit register index
+        "31 c0 0f a3 d1 0f 93 c0 c3",                   # 32-bit complement
+        "31 c0 66 0f a3 d1 0f 92 c0 c3",                # 16-bit mask
+        "31 c0 48 0f ba e1 7f 0f 92 c0 c3",             # immediate 127 -> bit 63
+        "31 c0 41 89 d2 44 0f a3 d1 90 45 8d 52 01 0f 92 c0 c3", # old R10D before LEA
+        "b8 3e 73 00 00 48 0f a3 d1 0f 92 c0 c3",       # AL isn't full RAX
+        "31 c0 48 0f a3 11 0f 92 c0 c3",                # memory bit string
+        "31 c0 85 c9 0f a3 d1 0f 96 c0 c3",             # SETBE also consumes ZF
+    ]
+    data, ips = program([b"\xc3"]+[bytes.fromhex(code) for code in codes])
+    path = root/"register_bit_carry.dll"
+    path.write_bytes(data)
+    queries = [f"explain {ip:x}" for ip in ips[1:]]
+    rows = run(exe,path,queries+[f"function-asm {ip:x} 40" for ip in ips[1:]]+
+               [f"decompile {ip:x}" for ip in ips[1:]]+queries[:1])
+    for i, (mask, relation) in enumerate(((63, "!="), (31, "=="), (15, "!="), (63, "!="), (31, "!="))):
+        # Short cases can legitimately retain the lower-cost assembly view.
+        # Require the recovered semantics in Decompile, and exercise an
+        # actually selected ordinary formula with a longer body below.
+        detail = rows[16+i]
+        body=text(detail)
+        assert "return " in body and "asm { bt " not in body and not detail["limited"], (i,detail)
+        if i==4:
+            assert text(rows[i]).startswith("return ") and body.split("return ", 1)[1].split(";", 1)[0]==text(rows[i])[7:], (i,rows[i],detail)
+        else:
+            assert "bt " in text(rows[i]) and not rows[i]["limited"], (i,rows[i])
+        assert f">> {mask})" in body if i==3 else f" & {mask})" in body, (i,body)
+        assert f"& 1) {relation} 0" in body and ("arg2" in body)==(i!=3), (i,body)
+        if i==4:
+            assert " + 1" not in body and "+" not in body, body
+    for i in range(5,8):
+        assert ">>" not in text(rows[i]) and "bt " in text(rows[i]), (i,rows[i])
+        assert ">>" not in text(rows[16+i]) and "bt " in text(rows[16+i]), (i,rows[16+i])
+    for i, row in enumerate(rows[8:16]):
+        raw=[(line["rva"]-ips[i+1],line["text"].split()[0]) for line in row["lines"]]
+        site=(5 if i in (4,5) else 4 if i==7 else 2)
+        assert (site,"bt") in raw and raw[-1][1]=="ret" and not row["limited"], (i,row)
+    assert rows[-1]==rows[0], rows[-1]
+
+
 def check(exe, root):
+    check_register_bit_carry(exe, root)
     path = root/"receipt.dll"
     # A complete register write can supply a narrower result. Keep the
     # original load width, and don't switch register classes on failure.

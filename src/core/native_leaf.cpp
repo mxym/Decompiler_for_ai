@@ -194,6 +194,7 @@ struct Comparison {
     // For ADD, left is the truncated sum and right is one original addend.
     bool sum=false;
     unsigned id=0;
+    bool bit_carry=false; // left is the old register word, right the old bit index
 };
 
 // A balanced frame with no stack references is bookkeeping. Check the
@@ -510,7 +511,7 @@ struct State {
     std::optional<Comparison> cmp;
     unsigned comparisons=0;
     bool guarded_bytes=false; // whole-leaf proof: unsigned guard and optional byte fallback
-    bool entry_vector_value=false, other_vector_entry=false;
+    bool entry_vector_value=false, other_vector_entry=false, used_bit_carry=false;
     std::vector<NativeLine> reads;
     std::size_t bound_reads=0; // reads that dominate both arms of a branch
     std::size_t eager_reads=0; // CMOV's source is read even when not selected
@@ -664,6 +665,15 @@ std::optional<std::string> remainder_condition(const Comparison &c,ZydisMnemonic
 }
 std::optional<std::string> condition(const Comparison &c, ZydisMnemonic branch,bool raw_operands=false,
                                      bool inverse=false) {
+    if (c.bit_carry) {
+        if (branch!=ZYDIS_MNEMONIC_JB && branch!=ZYDIS_MNEMONIC_JNB) return {};
+        const auto bits=c.left.width;
+        const auto masked=bits-1;
+        const auto index=c.right.literal ? std::to_string(c.right.maximum&masked) :
+            "("+c.right.text+" & "+std::to_string(masked)+")";
+        const auto word=cast(bits,low_term(c.left,bits,0));
+        return "(("+word+" >> "+index+") & 1)"+((branch==ZYDIS_MNEMONIC_JB)!=inverse ? " != 0" : " == 0");
+    }
     if (c.difference && (branch==ZYDIS_MNEMONIC_JS || branch==ZYDIS_MNEMONIC_JNS))
         return condition({*c.difference,{},true,true},branch,raw_operands,inverse);
     if (c.sum && (branch==ZYDIS_MNEMONIC_JB || branch==ZYDIS_MNEMONIC_JNB))
@@ -2568,7 +2578,7 @@ std::optional<std::string> evaluate(const FunctionCode &code, std::uint32_t ip, 
             ins.meta.branch_type == ZYDIS_BRANCH_TYPE_FAR)
             return {};
         if (op.non_branch_entry || op.remote_label || op.no_return) {
-            if (s.entry_vector_value) return {};
+            if (s.entry_vector_value || s.used_bit_carry) return {};
             s.other_vector_entry=true;
         }
         if ((m == ZYDIS_MNEMONIC_RET && !ins.operand_count_visible) || (s.call && ip==s.call->end)) {
@@ -2685,7 +2695,31 @@ std::optional<std::string> evaluate(const FunctionCode &code, std::uint32_t ip, 
                 continue;
             }
         }
-        if (m == ZYDIS_MNEMONIC_CMP || m == ZYDIS_MNEMONIC_TEST) {
+        if (m==ZYDIS_MNEMONIC_BT) {
+            // Only a register BT probes a bit modulo the word width. In
+            // memory the index can address another word. CF is independent
+            // of the older ZF and is the only flag described by this fact.
+            const auto &word=op.ops[0], &index=op.ops[1];
+            const auto bits=word.size;
+            if (!s.image || s.call || s.image->project || s.input_names || s.other_vector_entry ||
+                s.entry_vector_value || !code.bound || code.inferred || code.fragment || code.windowed ||
+                code.resume_rva || code.overlap || !code.jumps.empty() || !code.switches.empty() ||
+                (s.image->has_entry() && s.image->pe.entry_rva==s.entry) ||
+                ins.operand_count_visible!=2 || ins.encoding!=ZYDIS_INSTRUCTION_ENCODING_LEGACY ||
+                !ins.cpu_flags || !(ins.cpu_flags->modified&ZYDIS_CPUFLAG_CF) ||
+                word.type!=ZYDIS_OPERAND_TYPE_REGISTER || word.actions!=ZYDIS_OPERAND_ACTION_READ ||
+                (bits!=16 && bits!=32 && bits!=64) || ins.operand_width!=bits ||
+                !((index.type==ZYDIS_OPERAND_TYPE_IMMEDIATE && index.size==8) ||
+                  (index.type==ZYDIS_OPERAND_TYPE_REGISTER && index.size==bits &&
+                   index.actions==ZYDIS_OPERAND_ACTION_READ))) return {};
+            const auto home=s.image->function_home(s.entry);
+            if (!home || home->first!=s.entry || home->second!=*code.bound) return {};
+            const auto a=operand(s,word,bits),b=operand(s,index,bits);
+            if (!a || !b || a->width!=bits || b->width!=bits) return {};
+            s.cmp=Comparison{*a,*b,true};
+            s.cmp->bit_carry=true;
+            s.used_bit_carry=true;
+        } else if (m == ZYDIS_MNEMONIC_CMP || m == ZYDIS_MNEMONIC_TEST) {
             auto a=read_value(s,op,0,op.ops[0].size,ip);
             auto b=read_value(s,op,1,op.ops[0].size,ip);
             if (!a || !b)
