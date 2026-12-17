@@ -693,10 +693,42 @@ def check_dividend_direct_entries(exe, path):
         assert [row["rva"] for row in cold["lines"]]==[0x1032,0x102e,0x1030,0x1027], cold
 
 
+def check_ret_setcc_known_upper(exe, path):
+    from test_native_large_fields import elf
+
+    # AL's value depends on the SETcc input flags. Only the old high
+    # bits are known, and the original zeroing write is a real witness.
+    proof = "rax bits 63:1 known zero; rax is 0 or 1"
+    cases = (
+        ("31 c0 48 31 f2 48 31 f9 48 09 ca 0f 94 c0 c3", True),
+        ("b8 00 01 00 00 48 09 ca 0f 94 c0 c3", False),
+        ("31 c0 b4 01 48 09 ca 0f 94 c0 c3", False),
+        ("31 c0 66 89 f8 48 09 ca 0f 94 c0 c3", False),
+        ("85 ff 74 02 31 c0 0f 94 c0 c3", False),
+        ("48 09 ca 0f 94 c0 c3", False),
+        ("31 c0 " + "90 " * 8 + "0f 94 c0 c3", False),
+    )
+    for encoded, positive in cases:
+        data = bytes.fromhex(encoded)
+        path.write_bytes(elf(data))
+        stop = 0x3000 + len(data) - 1
+        for compact in (False,True):
+            query = f"origin {stop:x},rax"
+            wide, low, asm = session(exe,path,query,f"origin {stop:x},al","function-asm 3000",compact=compact)
+            assert any(proof in row for row in text(wide)) == positive, wide
+            assert not any(proof in row for row in text(low)+text(asm)), (low,asm)
+            assert [(r["rva"],r["text"].split()[0]) for r in asm["lines"]][-2:] == [(stop-3,"setz"),(stop,"ret")], asm
+            if positive:
+                assert wide["lines"][0]["rva"]==stop-3 and wide["lines"][1]["rva"]==0x3000,wide
+                first, tail = session(exe,path,query+" 1","next",compact=compact)
+                assert first["limited"] and not tail["limited"] and first["lines"]+tail["lines"]==wide["lines"], (first,tail,wide)
+
+
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as tmp:
         exe = Path(sys.argv[1]).resolve()
         check_split_word_stack_value(exe, Path(tmp)/"split-word.elf")
+        check_ret_setcc_known_upper(exe, Path(tmp)/"setcc-upper.elf")
         check_joins(exe, Path(tmp)/"joins.dll")
         check_helpers(exe, Path(tmp)/"helper.bin")
         check_reuse(exe, Path(tmp)/"reuse.dll")

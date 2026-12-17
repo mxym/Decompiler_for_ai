@@ -3168,6 +3168,14 @@ static NativeAnswer local_query_body(const Image &image, NativeMode mode, std::u
     };
     bool byte_overlay=false;
     std::uint32_t overlay_next=0;
+    const bool explicit_return_overlay=origin && origin->allow_unambiguous_local_sources &&
+        !origin->first_write_only && !origin->callee_entry && !origin->operand_inputs &&
+        reaches_entry && image.is_elf() && image.sysv_abi() && !image.go_code(begin) &&
+        (wanted==ZYDIS_REGISTER_RAX || wanted==ZYDIS_REGISTER_EAX) &&
+        current.ins.mnemonic==ZYDIS_MNEMONIC_RET && current.ins.meta.branch_type==ZYDIS_BRANCH_TYPE_NEAR &&
+        current.ins.length==1 && current.ins.address_width==64 && !current.ins.raw.prefix_count &&
+        !current.ins.operand_count_visible;
+    std::optional<std::uint32_t> return_overlay_next;
     bool collect_zero=origin && origin->first_write_only && origin->collect_zero_bits &&
         ZydisRegisterGetWidth(ZYDIS_MACHINE_MODE_LONG_64,wanted)==64 && !next_is_base &&
         wanted>=ZYDIS_REGISTER_RAX && wanted<=ZYDIS_REGISTER_R15 && wanted!=ZYDIS_REGISTER_RSP;
@@ -3199,7 +3207,9 @@ static NativeAnswer local_query_body(const Image &image, NativeMode mode, std::u
         const auto pos=seen-1-nback;
         const auto previous = history[pos];
         Instruction item;
+        if (return_overlay_next && nback>8) return out;
         if (!decoder.read(image, previous, item)) {
+            if (return_overlay_next) return out;
             if (origin) origin->uncertain=true;
             out.scope+="; earlier source unresolved";
             return out;
@@ -3269,6 +3279,33 @@ static NativeAnswer local_query_body(const Image &image, NativeMode mode, std::u
             continue;
         }
         const auto kind=item.ins.meta.category;
+        if (return_overlay_next) {
+            if (std::uint64_t(previous)+item.ins.length!=*return_overlay_next ||
+                kind==ZYDIS_CATEGORY_CALL || kind==ZYDIS_CATEGORY_RET ||
+                kind==ZYDIS_CATEGORY_COND_BR || kind==ZYDIS_CATEGORY_UNCOND_BR || opaque(item.ins))
+                return out;
+            unsigned writers=0;
+            for (unsigned i=0;i<item.ins.operand_count;++i)
+                writers+=writes(item.op[i],ZYDIS_REGISTER_RAX);
+            if (!writers) {
+                return_overlay_next=previous;
+                continue;
+            }
+            const auto &dst=item.op[0],&src=item.op[1];
+            if (writers==1 && item.ins.encoding==ZYDIS_INSTRUCTION_ENCODING_LEGACY &&
+                !(item.ins.attributes & ZYDIS_ATTRIB_HAS_LOCK) &&
+                item.ins.mnemonic==ZYDIS_MNEMONIC_XOR && item.ins.operand_count_visible==2 &&
+                dst.type==ZYDIS_OPERAND_TYPE_REGISTER && src.type==ZYDIS_OPERAND_TYPE_REGISTER &&
+                (dst.reg.value==ZYDIS_REGISTER_EAX || dst.reg.value==ZYDIS_REGISTER_RAX) &&
+                dst.actions==ZYDIS_OPERAND_ACTION_READWRITE && src.actions==ZYDIS_OPERAND_ACTION_READ &&
+                dst.reg.value==src.reg.value) {
+                // Keep SETcc and its unresolved condition. A full-register
+                // zero followed by only an AL condition write proves 0/1.
+                evidence(previous,decoder.format(item,image.pe.image_base+previous)+
+                         " ; rax bits 63:1 known zero; rax is 0 or 1");
+            }
+            return out;
+        }
         if (need_dword_definition && (kind==ZYDIS_CATEGORY_CALL || kind==ZYDIS_CATEGORY_COND_BR ||
             kind==ZYDIS_CATEGORY_UNCOND_BR || kind==ZYDIS_CATEGORY_RET || opaque(item.ins))) return out;
         if (complement_later) {
@@ -3693,6 +3730,14 @@ static NativeAnswer local_query_body(const Image &image, NativeMode mode, std::u
                 } else {
                     if (origin) origin->uncertain=true;
                     out.scope+="; additional sources unresolved";
+                }
+                if (explicit_return_overlay && !nback && !n && !supplies_base &&
+                    out.lines.size()==1 && std::uint64_t(previous)+item.ins.length==use &&
+                    item.ins.encoding==ZYDIS_INSTRUCTION_ENCODING_LEGACY &&
+                    item.ins.meta.category==ZYDIS_CATEGORY_SETCC && item.ins.operand_count_visible==1 &&
+                    op.actions==ZYDIS_OPERAND_ACTION_WRITE && op.reg.value==ZYDIS_REGISTER_AL && op.size==8) {
+                    return_overlay_next=previous;
+                    break;
                 }
                 if (collect_zero && n==0 && !supplies_base && item.ins.meta.category==ZYDIS_CATEGORY_SETCC &&
                     op.size==8 && op.reg.value==register_part(root,8) &&
@@ -4180,7 +4225,7 @@ static NativeAnswer local_query_body(const Image &image, NativeMode mode, std::u
         return out;
     }
     if (need_dword_definition) return out;
-    if (byte_overlay) return out;
+    if (byte_overlay || return_overlay_next) return out;
     if (reaches_entry) {
         const auto root=ZydisRegisterGetLargestEnclosing(ZYDIS_MACHINE_MODE_LONG_64,wanted);
         static constexpr std::array win{ZYDIS_REGISTER_RCX,ZYDIS_REGISTER_RDX,ZYDIS_REGISTER_R8,ZYDIS_REGISTER_R9};
