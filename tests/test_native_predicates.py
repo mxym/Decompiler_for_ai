@@ -608,12 +608,48 @@ def check_movd_logical_shift(exe, root):
             assert "eax=u32(xmm1.lo32)>>13" not in text(detail),detail
 
 
+def check_final_physical_sign_select(exe, root):
+    from subprocess import check_output
+    from test_native_elf_split import framed, jump
+
+    entry, helper, tail=0x1000,0x1050,0x1070
+    cases=(
+        ("dword","89 f3","f7 de 0f 48 f3","esi=(i32(esi) < 0 ? ebx : esi)"),
+        ("mixed","89 f3","66 f7 de 0f 48 f3","esi=(i16(si) < 0 ? ebx : esi)"),
+        ("inverse","48 89 f3","48 f7 de 48 0f 49 f3","rsi=(i64(rsi) >= 0 ? rbx : rsi)"),
+        ("merge","89 f3","85 c0 74 02 f7 de 0f 48 f3",""),
+        ("memory","89 f3","f7 de 0f 48 37",""),
+        ("clobber","89 f3","f7 de 39 d1 0f 48 f3",""),
+        ("undefined","89 f3","f7 de 0f af f6 0f 48 f3",""),
+        ("different-writer","89 f3","89 f1 f7 d9 0f 48 f3",""),
+        ("later-value","89 f3","f7 de 89 ce 0f 48 f3",""),
+    )
+    for name, copy, select, expected in cases:
+        caller=bytearray(bytes.fromhex("55 48 89 fd 53 "+copy+" 48 83 ec 08 "+select+" c1 eb 1f"))
+        caller+=jump(bytes.fromhex("e8"),entry+len(caller),helper)
+        caller+=bytes.fromhex("48 83 c4 08 89 de 48 89 ef 5b 5d")
+        caller+=jump(bytes.fromhex("e9"),entry+len(caller),tail)
+        data=framed([(entry,caller,""),(helper,bytes.fromhex("85 f6 74 05 01 d6 89 f0 c3 31 c0 c3"),""),
+                     (tail,bytes.fromhex("8d 04 16 c3"),"")])
+        path=root/("physical-sign-select-"+name+".elf")
+        path.write_bytes(data)
+        commands=b"explain 1000\nfunction-asm 1000\ndecompile 1000\nexplain 1000 1\n"
+        for mode in ("--session","--session-compact"):
+            home, raw, detail, small=map(json.loads,check_output(
+                [exe,path,mode,"--gpu=off"],input=commands,timeout=20).splitlines())
+            sigs=tuple(case[-1] for case in cases if case[-1])
+            assert tuple(x for x in sigs if x in text(home))==((expected,) if expected else ()),(name,home)
+            assert "cmov" in text(raw) and all(x not in text(raw)+text(detail)+text(small) for x in sigs),(name,raw,detail,small)
+            if expected:
+                assert "neg " in text(home) and ("1050" in text(home) or "call " in text(home)),(name,home)
+
+
 if __name__ == "__main__":
     exe = Path(sys.argv[1]).resolve()
     with tempfile.TemporaryDirectory() as folder:
         for check in (check_choices, check_sparse, check_loop_steps, check_float, check_order, check_paired_tests,
                       check_movd_logical_shift, check_results, check_latches, check_observers, check_selections,
                       check_compact_guards, check_view_ownership, check_scales, check_masks, check_lanes, check_views,
-                      check_explain_retained_fp_comparison):
+                      check_explain_retained_fp_comparison, check_final_physical_sign_select):
             check(exe, Path(folder))
     print("[PASS] scheduled comparisons, vector lanes, unordered outcomes, aliasing and status users")

@@ -5719,6 +5719,49 @@ std::string final_stable_sign_guard(const Image &image,const FunctionCode &code,
     return cond.empty() ? std::string{} : render_condition(image,code,row,true,{},false,std::move(cond));
 }
 
+// Publish the two existing physical outcomes of one selected register
+// CMOV, without moving the flag writer or changing compact planning.
+std::string final_sign_select(const Image &image,const FunctionCode &code,
+                              const BodyRow &prior,const BodyRow &row) {
+    if (!image.is_elf() || !image.sysv_abi() || image.project || code.automatic_types ||
+        !code.bound || code.inferred || code.fragment || code.windowed || code.overlap ||
+        code.resume_rva || !code.partial.empty() || !code.guard_entries_known() ||
+        !code.jumps.empty() || !code.switches.empty() ||
+        !row.op || !prior.op || row.rva<=prior.rva || row.indented!=prior.indented ||
+        row.kind!=BodyRowKind::Assembly || row.count!=1 || row.compact_count!=1 ||
+        row.has_action() || row.compact_label || row.compact_exit() || row.region!=RegionForm::None ||
+        prior.count!=1 || prior.compact_count!=1 || prior.has_action() || prior.compact_exit() ||
+        prior.region!=RegionForm::None || code.transfers.contains(row.rva) ||
+        code.transfers.contains(prior.rva)) return {};
+    if (prior.kind!=BodyRowKind::Statement && prior.kind!=BodyRowKind::Assembly &&
+        prior.kind!=BodyRowKind::ShortAssembly && prior.kind!=BodyRowKind::Update) return {};
+    const auto &select=*row.op, &writer=*prior.op;
+    if (select.ins.mnemonic!=ZYDIS_MNEMONIC_CMOVS && select.ins.mnemonic!=ZYDIS_MNEMONIC_CMOVNS)
+        return {};
+    if (select.incoming || select.non_branch_entry || select.remote_label || select.folded ||
+        select.ins.encoding!=ZYDIS_INSTRUCTION_ENCODING_LEGACY ||
+        (select.ins.attributes&special_prefix) || !select.ins.cpu_flags ||
+        !(select.ins.cpu_flags->tested&ZYDIS_CPUFLAG_SF) || select.ins.operand_count_visible!=2 ||
+        !result_sets_zero_sign(writer.ins,writer.ops) ||
+        (writer.ins.attributes&special_prefix) || !writer.ins.cpu_flags ||
+        !(writer.ins.cpu_flags->modified&ZYDIS_CPUFLAG_SF) ||
+        (writer.ins.cpu_flags->undefined&ZYDIS_CPUFLAG_SF) ||
+        std::uint64_t(prior.rva)+writer.ins.length!=row.rva) return {};
+    const auto &dst=select.ops[0],&src=select.ops[1],&result=writer.ops[0];
+    if (dst.type!=ZYDIS_OPERAND_TYPE_REGISTER || src.type!=ZYDIS_OPERAND_TYPE_REGISTER ||
+        !integer_operand(dst) || !integer_operand(src) || dst.size!=src.size ||
+        (dst.size!=32 && dst.size!=64) || full_register(dst.reg.value)==ZYDIS_REGISTER_RSP ||
+        full_register(result.reg.value)!=full_register(dst.reg.value) || !integer_operand(result) ||
+        !result.size || result.size>dst.size) return {};
+    const auto current=code.ops.find(row.rva);
+    if (current==code.ops.end() || current==code.ops.begin() || &current->second!=&select ||
+        std::prev(current)->first!=prior.rva || &std::prev(current)->second!=&writer) return {};
+    const auto cc=select.ins.mnemonic==ZYDIS_MNEMONIC_CMOVS ? ZYDIS_MNEMONIC_JS : ZYDIS_MNEMONIC_JNS;
+    const auto cond=result_predicate(writer,cc,true);
+    const auto name=reg(dst.reg.value);
+    return name+"=("+cond+" ? "+reg(src.reg.value)+" : "+name+")";
+}
+
 // Expand only an already selected plain Explain condition. The stored row
 // text, its cost, grouping, branch shape and continuation are not modified.
 std::string final_fp_copy_guard(const Image &image,const FunctionCode &code,const BodyRow &row,
@@ -5890,6 +5933,9 @@ NativeAnswer body_page(const Image &image, const FunctionCode &code, FunctionBod
             auto precise=final_fp_copy_guard(image,code,row,text);
             if (precise.empty()) precise=final_borrow_mask(image,code,row);
             if (precise.empty()) precise=final_stable_sign_guard(image,code,row);
+            if (precise.empty() && brief_calls && i>first && row.op &&
+                (row.op->ins.mnemonic==ZYDIS_MNEMONIC_CMOVS || row.op->ins.mnemonic==ZYDIS_MNEMONIC_CMOVNS))
+                precise=final_sign_select(image,code,row_at(i-1),row);
             append(precise.empty() ? std::string_view(text) : std::string_view(precise));
         } else append(text);
         if (notes) row_comments(*notes,code,line,i,size,[&](std::size_t j){return row_at(j).rva;},body.split_entry);
