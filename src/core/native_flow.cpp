@@ -2637,7 +2637,7 @@ unsigned first_xmm_repeat(const Image &image,std::span<const Op> ops,unsigned fi
 }
 
 NativeAnswer FlowSession::local(FlowRange range, std::uint32_t target, NativeMode mode,
-                                std::string_view reg, unsigned limit, bool function_entry,const FunctionCode *recent) {
+                                std::string_view reg, unsigned limit, bool function_entry,bool owned_stack_origin,const FunctionCode *recent) {
     auto &g=state->control_flow(range,recent);
     auto block=g.block_at(target);
     if (block==missing) {
@@ -2695,6 +2695,11 @@ NativeAnswer FlowSession::local(FlowRange range, std::uint32_t target, NativeMod
     }
     OriginScan source(g.origin);
     source.expand_returns=true;
+    // The local history only extends through unique predecessors, but
+    // a partial or overlapping graph cannot certify that uniqueness.
+    source.allow_stack_epilogue_relation=owned_stack_origin &&
+        g.code.partial.empty() && !g.code.overlapping && !g.code.resume &&
+        g.code.call_entries.empty() && g.code.jumps.empty() && g.code.switches.empty();
     auto result=local_query(state->image,mode,range.start,target,reg,limit,
                             std::span(history).subspan(begin),function_entry && reached,&source);
     if (join && (source.needs_stack_path || source.needs_operand_paths || !source.xmm_pending.empty()) && g.code.partial.empty()) {

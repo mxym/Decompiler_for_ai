@@ -308,6 +308,74 @@ def check_local_rbp(exe, path):
             assert "same local rbp, entry offset unresolved" in result["scope"], result
 
 
+def check_leave_stack_source(exe, path):
+    # RBP is invariant over the loop; RSP's post-AND coordinate is unknown.
+    setup = bytes.fromhex("55 48 89 e5 48 83 e4 e0 85 ff 74 05 83 ef 01 eb f7")
+    for leave in (bytes.fromhex("c9"), bytes.fromhex("66 c9")):
+        code = setup + leave + b"\xc3"
+        data = elf_image()
+        data[0x220:0x220+len(code)] = code
+        for table in (0x400, 0x500):
+            struct.pack_into("<Q", data, table+2*24+16, len(code))
+        for slot in (3, 5):
+            struct.pack_into("<H", data, 0x400+slot*24+6, 0)
+        path.write_bytes(data)
+        use = 0x1020+len(code)-1
+        command = f"origin {use:x},rsp"
+        cold, = session(exe, path, command)
+        _, warm = session(exe, path, "explain 1020", command)
+        assert warm == cold, (warm,cold)
+        assert cold["lines"][0]["rva"] == 0x1020+len(setup), cold
+        if len(leave) == 1:
+            assert cold["lines"][0]["text"] == "leave ; rsp = old rbp + 8", cold
+            assert any(r["rva"]==0x1021 and "mov rbp, rsp" in r["text"] for r in cold["lines"]), cold
+        else:
+            assert "old rbp" not in str(cold), cold
+
+
+def check_leave_stack_edges(exe, path):
+    frame = bytes.fromhex("55 48 89 e5 48 83 e4 e0")
+    # Two real ways into the same RET. The alternate restores RSP/RBP
+    # explicitly and jumps over the adjacent LEAVE.
+    bypass = bytes.fromhex("85 ff 74 06 48 89 ec 5d eb 01 c9 c3")
+    # The taken edge reaches a truncated/invalid instruction stream,
+    # so the fall-through RET must not acquire a complete-graph proof.
+    partial = bytes.fromhex("85 ff 74 02 c9 c3") + b"\x66"*15
+    overwritten = bytes.fromhex("48 89 f5 c9 c3")
+    for name, tail, ret_offset in (
+        ("bypass", bypass, len(bypass)-1),
+        ("partial", partial, 5),
+        ("overwritten", overwritten, len(overwritten)-1),
+        ("unowned", overwritten, len(overwritten)-1),
+    ):
+        code = frame + tail
+        data = elf_image()
+        data[0x220:0x220+len(code)] = code
+        for table in (0x400, 0x500):
+            struct.pack_into("<Q", data, table+2*24+16, len(code))
+        if name == "unowned":
+            # The preceding zero-size export can seed a listing, not prove RET ownership.
+            for table in (0x400, 0x500):
+                struct.pack_into("<Q", data, table+2*24+16, 0)
+        for slot in (3,5):
+            struct.pack_into("<H", data, 0x400+slot*24+6, 0)
+        path.write_bytes(data)
+        ret = 0x1020 + len(frame) + ret_offset
+        command = f"origin {ret:x},rsp"
+        cold, = session(exe, path, command)
+        _, warm = session(exe, path, "explain 1020", command)
+        assert warm == cold, (name,warm,cold)
+        rows = cold["lines"]
+        if name == "overwritten":
+            assert rows[0]["rva"] == ret-1 and "old rbp + 8" in rows[0]["text"], cold
+            assert any(r["rva"]==0x1028 and "mov rbp, rsi" in r["text"] for r in rows), cold
+            assert all(r["rva"] not in (0x1020,0x1021) for r in rows), cold
+        else:
+            assert "old rbp" not in str(cold), (name,cold)
+            if name == "partial":
+                assert "partial:" in cold["scope"], cold
+
+
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as tmp:
         exe = Path(sys.argv[1]).resolve()
@@ -317,4 +385,6 @@ if __name__ == "__main__":
         check_operand_rows(exe, Path(tmp)/"operands.dll")
         check_local_rsp(exe, Path(tmp)/"local-rsp.bin")
         check_local_rbp(exe, Path(tmp)/"local-rbp.bin")
+        check_leave_stack_source(exe, Path(tmp)/"leave-stack.elf")
+        check_leave_stack_edges(exe, Path(tmp)/"leave-edges.elf")
     print("[PASS] cross-block stack origins, loop stores and helper frame effects")

@@ -2584,6 +2584,19 @@ static NativeAnswer local_query_body(const Image &image, NativeMode mode, std::u
             return out;
         }
         const auto root=parent(wanted);
+        // On a normal near return immediately after LEAVE, the old RBP
+        // supplies RSP. The memory value popped into RBP is not its source.
+        if (!nback && wanted==ZYDIS_REGISTER_RSP && !next_is_base && origin &&
+            origin->allow_stack_epilogue_relation && !origin->first_write_only && !origin->callee_entry &&
+            image.sysv_abi() && !image.go_code(begin) &&
+            current.ins.mnemonic==ZYDIS_MNEMONIC_RET && current.ins.meta.branch_type==ZYDIS_BRANCH_TYPE_NEAR &&
+            !current.ins.operand_count_visible && item.ins.mnemonic==ZYDIS_MNEMONIC_LEAVE &&
+            item.ins.length==1 && item.ins.address_width==64 && !item.ins.raw.prefix_count &&
+            std::uint64_t(previous)+item.ins.length==use) {
+            evidence(previous,decoder.format(item,image.pe.image_base+previous)+" ; rsp = old rbp + 8");
+            wanted=ZYDIS_REGISTER_RBP;
+            continue;
+        }
         const auto kind=item.ins.meta.category;
         if (need_dword_definition && (kind==ZYDIS_CATEGORY_CALL || kind==ZYDIS_CATEGORY_COND_BR ||
             kind==ZYDIS_CATEGORY_UNCOND_BR || kind==ZYDIS_CATEGORY_RET || opaque(item.ins))) return out;

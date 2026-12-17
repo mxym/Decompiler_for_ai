@@ -98,7 +98,7 @@ public:
     NativeAnswer guards(FlowRange range, std::uint32_t target, unsigned limit, unsigned skip,
                         const FunctionCode *recent=nullptr);
     NativeAnswer local(FlowRange range, std::uint32_t target, NativeMode mode, std::string_view reg, unsigned limit,
-                       bool function_entry,const FunctionCode *recent=nullptr);
+                       bool function_entry,bool owned_stack_origin,const FunctionCode *recent=nullptr);
 
 private:
     struct State;

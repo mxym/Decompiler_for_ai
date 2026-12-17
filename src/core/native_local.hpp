@@ -87,6 +87,7 @@ struct OriginScan {
     bool expand_operands = true;
     bool join_call_inputs = true;
     bool expand_returns = false;
+    bool allow_stack_epilogue_relation = false;
     ReturnPaths *return_path = nullptr;
     bool callee_entry=false, expand_comparison=true, partial_comparison=false;
     bool needs_stack_path = false;
