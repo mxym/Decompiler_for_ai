@@ -295,7 +295,8 @@ struct Constants {
         return {};
     }
 
-    Value before(Iter it,Reg r,const Bound *pending=nullptr,bool fallthrough=false) {
+    Value before(Iter it,Reg r,const Bound *pending=nullptr,bool fallthrough=false,
+                 EntryCopyReceipt *copy=nullptr) {
         const auto id=gpr_number(r);
         if (id<0 || id==gpr_number(ZYDIS_REGISTER_RSP)) return {};
         while (remaining && it!=begin) {
@@ -350,15 +351,20 @@ struct Constants {
                     const auto right=before(it,op.ops[1].reg.value);
                     return left.slice(op.ops[0].size).join(right.slice(op.ops[0].size));
                 }
-                return definition(it);
+                return definition(it,copy);
             }
         }
+        // Inspecting this already-decoded boundary is free. If the last
+        // charge arrived exactly at entry, no further step is needed.
+        if (copy && it==begin && !it->second.incoming && !it->second.non_branch_entry &&
+            !it->second.remote_label)
+            copy->source=r;
         if (!remaining && sign_demand && !sign_tail_checked && !pending && !fallthrough && probes)
             return late_sign(it,r);
         return {};
     }
 
-    Value definition(Iter it) {
+    Value definition(Iter it,EntryCopyReceipt *copy=nullptr) {
         const auto &op=it->second;
         const auto &ins=op.ins;
         const auto *v=op.ops;
@@ -410,7 +416,12 @@ struct Constants {
             const auto &arg=v[1];
             if (!arg.size || arg.size>64) return {};
             const bool reg=arg.type==ZYDIS_OPERAND_TYPE_REGISTER;
-            const auto src=reg ? before(it,arg.reg.value) : Value{};
+            if (copy && reg && m==ZYDIS_MNEMONIC_MOV && width==64 && arg.size==64 &&
+                gpr_number(arg.reg.value)>=0 && ins.encoding==ZYDIS_INSTRUCTION_ENCODING_LEGACY &&
+                !(ins.attributes&ZYDIS_ATTRIB_HAS_SEGMENT)) {
+                if (!copy->nearest_copy) copy->nearest_copy=it->first;
+            } else copy=nullptr;
+            const auto src=reg ? before(it,arg.reg.value,nullptr,false,copy) : Value{};
             const bool sign=m==ZYDIS_MNEMONIC_MOVSX || m==ZYDIS_MNEMONIC_MOVSXD;
             return src.extend(arg.size,sign,reg ? byte_shift(arg.reg.value) : 0).slice(width);
         }
@@ -447,7 +458,8 @@ struct Constants {
 } // namespace
 
 std::optional<std::uint64_t> register_literal(const Image &image,const FunctionCode &code,std::uint32_t ip,
-                                               const ZydisDecodedOperand &src,bool straight_line,bool direct_call) {
+                                               const ZydisDecodedOperand &src,bool straight_line,bool direct_call,
+                                               EntryCopyReceipt *copy) {
     if (code.overlap || code.fragment || code.windowed || code.resume_rva || (!straight_line && !code.partial.empty()) ||
         src.type!=ZYDIS_OPERAND_TYPE_REGISTER || gpr_number(src.reg.value)<0) return {};
     const auto it=code.ops.find(ip);
@@ -456,7 +468,9 @@ std::optional<std::uint64_t> register_literal(const Image &image,const FunctionC
                         direct_call && image.sysv_abi() && !image.project && !code.automatic_types};
     constants.allow_direct_sign=constants.direct_call && !straight_line && image.is_elf() &&
         code.bound && !code.inferred && code.partial.empty() && code.jumps.empty() && code.switches.empty();
-    const auto value=constants.before(it,src.reg.value).slice(src.size,byte_shift(src.reg.value));
+    if (copy) *copy={};
+    const auto value=constants.before(it,src.reg.value,nullptr,false,copy && src.size==64 ? copy : nullptr)
+        .slice(src.size,byte_shift(src.reg.value));
     if (value.full()) return value.value;
     return {};
 }

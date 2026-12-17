@@ -1088,6 +1088,76 @@ def check_projected_contextual_result(exe, tmp):
             assert main == text(replies[6]) and replies[0]["limited"] == replies[6]["limited"], p.stdout
 
 
+def check_paid_entry_copies(exe, tmp):
+    # A normal SysV first E8 reads full slots. Its register copies reach
+    # the entry in exactly 16 old literal steps or fail at 17. Neither
+    # proof changes any physical instruction or the type of a slot.
+    from test_native_query import program
+    start, helper, other = 0x1000, 0x1040, 0x1060
+    target = bytes.fromhex("4889f8 4801f0 4801d0 4801c8 c3")  # rdi+rsi+rdx+rcx
+    for kind in ("r8", "r9", "partial", "dword", "bypass", "call", "exact", "exhausted", "literal"):
+        prefix = bytes.fromhex("53")+b"\x90"*{"exact":10,"exhausted":11}.get(kind,0)
+        prefix += bytes.fromhex("4889f2 be10000000")  # RDX = entry RSI; ESI = 16
+        if kind == "bypass":
+            prefix += bytes.fromhex("85ff 7403")
+        prefix += bytes.fromhex({"r9":"4c89c9","dword":"4489c1"}.get(kind,"4c89c1"))
+        if kind == "partial":
+            prefix += bytes.fromhex("b501")  # CH changed; full RCX no longer matches entry R8
+        if kind == "call":
+            prefix += jump(b"\xe8",start+len(prefix),other)
+        if kind == "literal":
+            prefix += bytes.fromhex("b923000000")  # stronger literal RCX evidence
+        prefix += bytes.fromhex("4889fb 4883ec10")
+        site = start+len(prefix)
+        body = prefix+jump(b"\xe8",site,helper)+bytes.fromhex("4883c410 5b c3")
+        path = tmp / ("entry-copy-"+kind+".elf")
+        path.write_bytes(framed([(start,body,""),(helper,target,""),(other,bytes.fromhex("4889f9 c3"),"")]))
+        for mode in ("--session","--session-compact"):
+            commands = f"explain 1000\nexplain 1000 1\nnext\nasm {site:x} 1\ndecompile 1000\nexplain 1000\n"
+            p = subprocess.run([str(exe),str(path),mode,"--gpu=off"],input=commands,text=True,
+                               capture_output=True,check=True)
+            assert not p.stderr,p.stderr
+            full,first,next_,raw,decompiled,again = map(json.loads,p.stdout.splitlines())
+            def show(reply):
+                return "\n".join(row["text"] for row in reply["lines"])
+            main = show(full)
+            line = next(line for line in main.splitlines() if "sub_1040(" in line)
+            assert main == show(again) and full["limited"] == again["limited"],p.stdout
+            assert first["next_skip"] == 1 and next_["next_skip"] == 2,p.stdout
+            assert (show(first)+"\n"+show(next_)).splitlines() == main.splitlines()[:2],p.stdout
+            assert raw["lines"][0]["rva"] == site and "1040" in show(raw),p.stdout
+            assert "entry.r8" not in show(decompiled) and "entry.r9" not in show(decompiled),p.stdout
+            if kind in ("r8","r9","exact"):
+                want = "r9" if kind == "r9" else "r8"
+                assert line == f"sub_1040(rdi,16,rdx=entry.rsi,rcx=entry.{want})",(kind,mode,p.stdout)
+            elif kind in ("partial","dword"):
+                assert line == "sub_1040(rdi,16,rdx=entry.rsi,rcx)",(kind,mode,p.stdout)
+            elif kind in ("bypass","exhausted"):
+                assert line == "sub_1040(rdi,16,rdx,rcx)",(kind,mode,p.stdout)
+            elif kind == "call":
+                assert line == "sub_1040(rdi,rsi,rdx,rcx)",(kind,mode,p.stdout)
+            else:
+                assert "35" in line and "rcx=entry." not in line,(kind,mode,p.stdout)
+
+    # Win64 already has its own exact input rules; don't apply the SysV
+    # source selector or change its direct 64-bit register copies.
+    entry=0x1010
+    part=bytes.fromhex("4883ec28 4c89c9 ba10000000")
+    point=entry+len(part)
+    win,entries=program([bytes.fromhex("4889c8 4801d0 c3"),
+                         part+jump(b"\xe8",point,0x1000)+bytes.fromhex("4883c428 c3")])
+    assert entries == [0x1000,entry]
+    path=tmp/"entry-copy-win64.dll"
+    path.write_bytes(win)
+    for mode in ("--session","--session-compact"):
+        p=subprocess.run([str(exe),str(path),mode,"--gpu=off"],input=f"explain {entry:x}\nasm {point:x} 1\n",
+                         text=True,capture_output=True,check=True)
+        assert not p.stderr,p.stderr
+        brief,raw=map(json.loads,p.stdout.splitlines())
+        assert raw["lines"][0]["rva"]==point and "1000" in raw["lines"][0]["text"],p.stdout
+        assert "16" in brief["lines"][0]["text"] and "rcx=entry.r9" not in brief["lines"][0]["text"],p.stdout
+
+
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as tmp:
         exe = Path(sys.argv[1]).resolve()
@@ -1104,3 +1174,4 @@ if __name__ == "__main__":
         check_joined_call_operand(exe, Path(tmp))
         check_conditional_scalar_return_sources(exe, Path(tmp))
         check_projected_contextual_result(exe, Path(tmp))
+        check_paid_entry_copies(exe, Path(tmp))

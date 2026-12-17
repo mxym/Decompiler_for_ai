@@ -6305,6 +6305,13 @@ NativeAnswer body_page(const Image &image, const FunctionCode &code, FunctionBod
     unsigned shown_return_budget=2;
     bool tried_contextual_path=false;
     const bool brief_calls=mode==NativeMode::Explain && !image.project && code.transfers.empty();
+    const FunctionOp *entry_copy_call=nullptr;
+    if (brief_calls && !format.overview && !body.split_entry && code.selected_entry_copies.sources) {
+        const auto anchor=code.ops.find(code.selected_entry_copies.site);
+        if (anchor!=code.ops.end() && !anchor->second.incoming && !anchor->second.non_branch_entry &&
+            !anchor->second.remote_label && anchor->second.ins.mnemonic==ZYDIS_MNEMONIC_CALL)
+            entry_copy_call=&anchor->second;
+    }
     bool saved_input=code.saved_bases;
     if (saved_input) answer.scope+=image.sysv_abi() ? "; assumes SysV callee-save" : "; assumes Win64 callee-save";
     for (auto i = first; i < end; ++i) {
@@ -6319,8 +6326,15 @@ NativeAnswer body_page(const Image &image, const FunctionCode &code, FunctionBod
         if (row.indented)
             line.text.append(mode==NativeMode::Explain ? row.indented-unsigned(body.dedent) : 2u*row.indented,' ');
         const auto &original = render_row(image, code, body, row, mode == NativeMode::Explain);
-        const auto shown=brief_calls && shown_return_budget && i>first && row.kind==BodyRowKind::CallSetup ? render_selected_call_literal(image,code,row_at(i-1),row,
+        auto shown=brief_calls && shown_return_budget && i>first && row.kind==BodyRowKind::CallSetup ? render_selected_call_literal(image,code,row_at(i-1),row,
                                       statement,update_expression,shown_return_budget) : std::nullopt;
+        if (!shown && entry_copy_call && row.op==entry_copy_call && row.region==RegionForm::None &&
+            !row.has_action() && !row.compact_label && !row.compact_exit() && row.compact_count==1 &&
+            (row.kind==BodyRowKind::ForwardCall || row.kind==BodyRowKind::CallSetup)) {
+            auto with_entry_copies=render_call_site(image,code,row,true,statement,update_expression,
+                                                   false,{},true,nullptr,true);
+            if (!with_entry_copies.empty()) shown=std::move(with_entry_copies);
+        }
         const auto &text=shown ? *shown : original;
         const auto append=[&](std::string_view part) {
             if (format.terse && mode==NativeMode::Explain && (row.kind==BodyRowKind::Text || row.conditional()))

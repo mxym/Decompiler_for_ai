@@ -235,6 +235,12 @@ struct FunctionCode {
         std::shared_ptr<const Literals> literals;
     };
     std::map<std::uint32_t,KnownCall> known_calls;
+    // The contiguous entry-copy proof cannot cross another CALL. Keep
+    // one physical site and six optional SysV source register selectors.
+    // Never copied into a target layout or used to choose a display mode.
+    struct SelectedEntryCopies {
+        std::uint32_t site=0, sources=0;
+    } selected_entry_copies;
     TransferNotes transfers;
     JumpEdges jumps;
     std::string partial;
@@ -261,8 +267,15 @@ struct FunctionCode {
     }
 };
 
+// A source is set only by the same paid
+// straight-line traversal which attempted the literal.
+struct EntryCopyReceipt {
+    ZydisRegister source=ZYDIS_REGISTER_NONE;
+    std::uint32_t nearest_copy=0;
+};
 std::optional<std::uint64_t> register_literal(const Image &image,const FunctionCode &code,std::uint32_t ip,
-                                               const ZydisDecodedOperand &src,bool straight_line=false,bool direct_call=false);
+                                               const ZydisDecodedOperand &src,bool straight_line=false,bool direct_call=false,
+                                               EntryCopyReceipt *copy=nullptr);
 FunctionCode::KnownCall::Literals nearby_call_literals(const Image &image,const FunctionCode &code,std::uint32_t ip,
     std::span<const ZydisRegister> slots,unsigned requested,unsigned &work);
 void resolve_index(const Image &image,FunctionCode &code,decltype(FunctionCode::ops)::iterator it);
