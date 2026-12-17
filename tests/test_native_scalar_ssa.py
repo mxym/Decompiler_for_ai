@@ -1122,6 +1122,30 @@ def check_cl_shift_observers(exe, path):
             assert any(mnemonic+" " in s and operand in s and "cl" in s for s in body.splitlines()), report
 
 
+def check_loop_narrow_gpr(exe, path):
+    """A physical full GPR return after a modular low-lane recurrence."""
+    from test_native_large_fields import elf
+    cases = (
+        # Distinct register allocation from GSL: R8 induction, RSI cursor.
+        (8, 0x0e, "48 85 ff 74 16 31 c9 45 31 c0 49 83 c0 01 02 0e "
+                  "48 01 d6 49 39 f8 75 f2 89 c8 c3 31 c0 c3"),
+        (16, 0x0e, "48 85 ff 74 17 31 c9 45 31 c0 49 83 c0 01 66 03 0e "
+                   "48 01 d6 49 39 f8 75 f1 89 c8 c3 31 c0 c3"),
+    )
+    for width, at, enc in cases:
+        path.write_bytes(elf(bytes.fromhex(enc)))
+        for mode in ("--session", "--session-compact"):
+            report, raw = map(json.loads, subprocess.check_output(
+                [exe, path, mode, "--gpu=off"],
+                input=b"explain 3000\nfunction-asm 3000 32\n").splitlines())
+            body = "\n".join(r["text"] for r in report["lines"])
+            read = next(r["text"] for r in raw["lines"] if r["rva"] == 0x3000 + at)
+            assert read == ("add cl, [rsi]" if width == 8 else "add cx, [rsi]"), raw
+            assert not report["limited"] and body.count(f"mem{width}[") == 1, report
+            assert f"u{width}(" in body and "return " in body, report
+            assert "while" in body or "repeat" in body, report
+
+
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as folder:
         exe, path = Path(sys.argv[1]).resolve(), Path(folder)/"ssa.dll"
@@ -1143,5 +1167,6 @@ if __name__ == "__main__":
         check_wide_indices(exe, path)
         check_unrolled(exe, path)
         check_multiple_latches(exe, path)
+        check_loop_narrow_gpr(exe, path.with_suffix(".elf"))
         check_reductions(exe, path)
         check_multiple_exits(exe, path)

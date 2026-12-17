@@ -39,6 +39,7 @@ struct Block {
     Mask incoming=0,dominators=0,post=0,writes=0,wide=0;
     unsigned latch=none,exit=none,escape=none;
     Mask loop=0;
+    Mask low_byte=0,low_word=0,other_write=0;
     bool observes=false;
     Mask edges() const {
         return (next==none ? 0 : bit(next)) | (taken==none ? 0 : bit(taken));
@@ -318,6 +319,7 @@ struct State {
     std::array<Id,locations> id{};
     Id left=0,right=0;
     Mn condition=ZYDIS_MNEMONIC_INVALID;
+    Mask zero_above_byte=0,zero_above_word=0;
 };
 struct Cell {
     std::int64_t offset;
@@ -601,6 +603,7 @@ struct Builder {
                 }
                 if (op.ins.mnemonic==ZYDIS_MNEMONIC_DIV || op.ins.mnemonic==ZYDIS_MNEMONIC_IDIV) {
                     block.writes|=bit(0)|bit(2);
+                    block.other_write|=bit(0)|bit(2);
                     if (op.ins.operand_width==64) block.wide|=bit(0)|bit(2);
                 }
                 if (auto ext=accumulator_extension(op.ins.mnemonic);ext.source!=ZYDIS_REGISTER_NONE) {
@@ -608,6 +611,7 @@ struct Builder {
                     if (dest==none || (ext.high && (std::next(it)==block.last ||
                         std::next(it)->second.ins.mnemonic!=ZYDIS_MNEMONIC_IDIV))) return false;
                     block.writes|=bit(dest);
+                    block.other_write|=bit(dest);
                     if (ext.destination==ZYDIS_REGISTER_RAX) block.wide|=bit(dest);
                 }
                 for (unsigned i=0;i<op.ins.operand_count_visible;++i) {
@@ -628,6 +632,17 @@ struct Builder {
                     if (id==none || (id<reg_count && !((volatile_regs()|saves.saved)&bit(id)) &&
                         id!=reg_id(frame.scratch))) return false;
                     block.writes|=bit(id);
+                    if (id<reg_count) {
+                        const auto m=op.ins.mnemonic;
+                        const bool modular=i==0 && op.ins.operand_count_visible==2 &&
+                            op.ins.encoding==ZYDIS_INSTRUCTION_ENCODING_LEGACY &&
+                            v.actions==(ZYDIS_OPERAND_ACTION_READ|ZYDIS_OPERAND_ACTION_WRITE) &&
+                            (m==ZYDIS_MNEMONIC_ADD || m==ZYDIS_MNEMONIC_SUB ||
+                             m==ZYDIS_MNEMONIC_AND || m==ZYDIS_MNEMONIC_OR || m==ZYDIS_MNEMONIC_XOR);
+                        if (modular && v.size==8) block.low_byte|=bit(id);
+                        else if (modular && v.size==16) block.low_word|=bit(id);
+                        else block.other_write|=bit(id);
+                    }
                     if (id<reg_count && v.size==64) block.wide|=bit(id);
                 }
             }
@@ -1320,6 +1335,11 @@ struct Builder {
             s.left=s.right=result;
             s.condition=ZYDIS_MNEMONIC_INVALID;
         }
+        // The narrow arithmetic still supplies flags of its actual width.
+        // Only the register version inherits the invariant all-zero upper bits.
+        if (result && ((w==8 && (s.zero_above_byte&bit(dest))) ||
+                       (w==16 && (s.zero_above_word&bit(dest)))))
+            result=convert(result,32);
         s.id[dest]=result;
         return result!=0;
     }
@@ -1401,6 +1421,19 @@ struct Builder {
         const bool bottom=header.latch==head || (header.next!=header.exit && header.taken!=header.exit);
         add({Kind::Begin,0,header.first->first,0,0,0,ZYDIS_MNEMONIC_INVALID,bottom});
         State body=s;
+        // This transfer is only for one already-proved physical loop block,
+        // with no call or other writer of the same register. In particular
+        // a partial zero at entry is not a full all-zero seed.
+        if (header.loop==bit(head) && !has_call && !types && !image.project) {
+            const auto byte=header.low_byte & ~(header.low_word|header.other_write);
+            const auto word=header.low_word & ~(header.low_byte|header.other_write);
+            for (const auto &[reg,phi]:input) {
+                const auto seed=nodes[phi].a;
+                if (reg>=reg_count || nodes[phi].width!=32 || !constant(seed,0)) continue;
+                body.zero_above_byte|=byte&bit(reg);
+                body.zero_above_word|=word&bit(reg);
+            }
+        }
         body.left=body.right=0;
         Id cond=0;
         const auto latch=header.latch;
@@ -1459,6 +1492,7 @@ struct Builder {
             test=add(pred);
         }
         add({Kind::End,0,pc,test,0,0,ZYDIS_MNEMONIC_INVALID,index});
+        s.zero_above_byte=s.zero_above_word=0;
         s.left=s.right=0;
         return (visited&header.loop)==header.loop;
     }
