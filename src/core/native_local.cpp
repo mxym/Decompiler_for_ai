@@ -519,6 +519,8 @@ struct CallSite {
     std::int64_t low_sp=0;
     bool returned=false,conditional=false;
     bool want_linear_eax=false,zero_extend_al=false;
+    // Explicit RSP coordinate only, not a general call or memory summary.
+    bool balance_frame=false;
     ReturnPaths *route=nullptr;
     LeafReads *leaf_reads=nullptr;
     bool want_physical_rdx=false;
@@ -1027,15 +1029,18 @@ bool writes_caller_locals(const Decoder &decoder,const Image &image,CallSite &si
     if (!state.frame.entry_coordinates || low==Frame::unknown || low>=0) return false;
     const auto entry=low-8;
     state.frame.sp=entry;
+    bool writes_base=false;
     for (auto ip:leaf) {
         const auto before=state.frame.sp;
-        const auto write=StackHistory::advance(decoder,image,ip,state,false,false,nullptr,true);
+        const auto write=StackHistory::advance(decoder,image,ip,state,false,site.balance_frame,nullptr,true);
         if (write.bytes<0 || state.frame.sp==Frame::unknown || state.frame.sp>entry) return false;
         if (!write.bytes) continue;
         const auto end=write.address+write.bytes;
         const bool own=write.address>=std::min(before,state.frame.sp) && end<=entry;
         if (!own && (write.address<low || end>0)) return false;
+        if (site.balance_frame) writes_base|=write.address==low && write.source>=0 && !write.stride_shift;
     }
+    if (site.balance_frame && (!writes_base || use_unwind || state.frame.assumes_call_frame)) return false;
     site.assumes_frame|=state.frame.assumes_call_frame;
     site.unwind_frame|=use_unwind;
     site.needs_caller_path=false;
@@ -1491,12 +1496,23 @@ CallEffect call_effect(const Decoder &decoder,const Image &image,std::uint32_t i
     const int vector=root<ZYDIS_REGISTER_XMM0 ? -1 : xmm_id(root);
     const bool saved=nonvolatile_gpr(root,image.sysv_abi()) || (!image.sysv_abi() && vector>=6 && vector<=15);
     const auto fallback=saved ? CallEffect::Convention : CallEffect::Unproved;
-    if (opaque(call) || root==ZYDIS_REGISTER_RSP || image.go_code(ip)) return CallEffect::Unproved;
+    const bool balance=site && site->balance_frame;
+    if (opaque(call) || (root==ZYDIS_REGISTER_RSP && !balance) || image.go_code(ip))
+        return CallEffect::Unproved;
+    if (balance && (root!=ZYDIS_REGISTER_RSP || !walk || depth || !site->reaches_entry ||
+        !image.is_elf() || !image.sysv_abi() || call.mnemonic!=ZYDIS_MNEMONIC_CALL ||
+        call.length!=5 || call.raw.prefix_count || call.operand_count_visible!=1 ||
+        !call.raw.imm[0].is_relative || call_to_next(call))) return CallEffect::Unproved;
     if ((site || root==ZYDIS_REGISTER_NONE) && (call.meta.branch_type!=ZYDIS_BRANCH_TYPE_NEAR || call.operand_width!=64))
         return CallEffect::Unproved;
     auto body=direct_body(image,ip,call);
     if (!body) return check_save ? CallEffect::Unproved : fallback;
-    if (image.go_code(body->start)) return CallEffect::Unproved;
+    auto exact_body=[&](const DirectBody &body) {
+        const auto piece=image.runtime_piece(body.start);
+        return piece && piece->entry==body.start && piece->begin==body.start &&
+               piece->end>body.start && piece->end-body.start==body.size;
+    };
+    if (image.go_code(body->start) || (balance && !exact_body(*body))) return CallEffect::Unproved;
     CallWalk first;
     if (!walk && site && result_bytes && (root==ZYDIS_REGISTER_RAX || root==ZYDIS_REGISTER_XMM0)) walk=&first;
     auto enter=[&](std::uint32_t start,unsigned level) {
@@ -1617,7 +1633,9 @@ CallEffect call_effect(const Decoder &decoder,const Image &image,std::uint32_t i
             site->conditional=true;
             return fallback;
         }
+        if (balance && op.ins.meta.category==ZYDIS_CATEGORY_COND_BR) return CallEffect::Unproved;
         if (walk && op.ins.meta.category==ZYDIS_CATEGORY_CALL) {
+            if (balance) return CallEffect::Unproved;
             if (trace_eax && !site->route) trace_eax=false;
             if (call_to_next(op.ins) || depth+1>=walk->entries.size()) return fallback;
             CallSite child{std::span(path).first(n),path[n],true};
@@ -1635,14 +1653,18 @@ CallEffect call_effect(const Decoder &decoder,const Image &image,std::uint32_t i
         if (walk && op.ins.mnemonic==ZYDIS_MNEMONIC_JMP && op.ins.meta.branch_type!=ZYDIS_BRANCH_TYPE_FAR) {
             if (trace_eax && !site->route) trace_eax=false;
             if (sp || site->tail_count==site->tails.size()) return fallback;
+            if (balance && (site->tail_count || op.ins.length!=5 || op.ins.raw.prefix_count ||
+                op.ins.meta.branch_type!=ZYDIS_BRANCH_TYPE_NEAR || off+op.ins.length!=body->size))
+                return CallEffect::Unproved;
             body=direct_body(image,path[n],op.ins);
-            if (!body || !enter(body->start,++depth)) return fallback;
+            if (!body || !enter(body->start,++depth) || (balance && !exact_body(*body))) return fallback;
             site->tails[site->tail_count++]=path[n];
             off=0;
             continue;
         }
         if (walk) {
             if (const auto delta=fixed_sp_change(op,root)) {
+                if (balance) return CallEffect::Unproved;
                 if (trace_eax && !site->route) trace_eax=false;
                 sp+=*delta;
                 if (sp>0) return fallback;
@@ -1660,6 +1682,8 @@ CallEffect call_effect(const Decoder &decoder,const Image &image,std::uint32_t i
         if (op.ins.mnemonic==ZYDIS_MNEMONIC_RET) {
             if (op.ins.meta.branch_type!=ZYDIS_BRANCH_TYPE_NEAR || op.ins.operand_count_visible) return CallEffect::Unproved;
             if ((site || root==ZYDIS_REGISTER_NONE) && (op.ins.operand_width!=64 || sp)) return CallEffect::Unproved;
+            if (balance && (!check_frame || op.ins.length!=1 || op.ins.raw.prefix_count ||
+                off+op.ins.length!=body->size)) return CallEffect::Unproved;
             const auto leaf=std::span(path).first(n);
             if (check_frame && !writes_caller_locals(decoder,image,*site,leaf)) return fallback;
             if (site) {
@@ -3613,6 +3637,7 @@ static NativeAnswer local_query_body(const Image &image, NativeMode mode, std::u
     };
     bool next_is_base=false;
     bool proved_rsp_copy=false;
+    std::optional<std::uint32_t> preserved_rsp_call;
     auto evidence=[&](std::uint32_t address,std::string text) {
         if (next_is_base) { text.insert(0,"base: "); next_is_base=false; }
         out.lines.push_back({address,std::move(text)});
@@ -4019,6 +4044,7 @@ static NativeAnswer local_query_body(const Image &image, NativeMode mode, std::u
         }
         if (item.ins.meta.category == ZYDIS_CATEGORY_CALL) {
             collect_zero=false;
+            if (wanted==ZYDIS_REGISTER_RSP && preserved_rsp_call==previous) continue;
             if (call_to_next(item.ins)) {
                 rhs.base=ZYDIS_REGISTER_NONE;
                 if (root!=ZYDIS_REGISTER_RSP) continue;
@@ -4820,17 +4846,48 @@ static NativeAnswer local_query_body(const Image &image, NativeMode mode, std::u
                     src.reg.value==ZYDIS_REGISTER_RSP && bits==64 && width==64 && !byte &&
                     op.reg.value!=ZYDIS_REGISTER_RSP && op.reg.value!=ZYDIS_REGISTER_RBP &&
                     op.actions==ZYDIS_OPERAND_ACTION_WRITE && src.actions==ZYDIS_OPERAND_ACTION_READ) {
-                    // A small replay of the known prefix uses the existing
-                    // stack transfer without any callee/frame inspection.
+                    // A small caller replay may reuse the existing
+                    // bounded return/footprint check for one exact call.
+                    // Only carry its frame coordinate, never stored values.
+                    static constexpr std::array args{ZYDIS_REGISTER_RDI,ZYDIS_REGISTER_RSI,ZYDIS_REGISTER_RDX,
+                                                     ZYDIS_REGISTER_RCX,ZYDIS_REGISTER_R8,ZYDIS_REGISTER_R9};
                     StackHistory::State state;
+                    std::optional<std::uint32_t> call;
+                    std::int64_t call_sp=Frame::unknown;
                     for (unsigned i=0;i<pos;++i) {
-                        StackHistory::advance(decoder,image,history[i],state,false,false);
-                        if (!state.frame.entry_coordinates || state.frame.sp==Frame::unknown) break;
+                        const auto before=state.frame;
+                        const auto ip=history[i];
+                        const bool same_slot=std::any_of(args.begin(),args.end(),[&](auto reg) {
+                            return state.regs.get(before,reg).slot()==before.sp;
+                        });
+                        StackHistory::advance(decoder,image,ip,state,false,false);
+                        if (state.frame.entry_coordinates && state.frame.sp!=Frame::unknown) continue;
+                        if (call || !i || before.sp>=0 || before.sp==Frame::unknown ||
+                            std::find(args.begin(),args.end(),op.reg.value)==args.end() || !same_slot) break;
+                        Instruction call_op;
+                        if (!decoder.read(image,ip,call_op) || call_op.ins.mnemonic!=ZYDIS_MNEMONIC_CALL)
+                            break;
+                        CallSite site(history.first(i),ip,true);
+                        site.balance_frame=true;
+                        CallWalk walk;
+                        walk.remaining=24;
+                        if (call_effect(decoder,image,ip,call_op.ins,ZYDIS_REGISTER_RSP,0,&site,&walk)
+                            !=CallEffect::Preserved || !site.returned) break;
+                        call=ip;
+                        call_sp=before.sp;
+                        state.frame=before;
+                        state.frame.bp=Frame::unknown;
                     }
                     const auto sp=state.frame.sp;
+                    if (call && sp!=call_sp) state.frame.entry_coordinates=false;
+                    if (call && state.frame.entry_coordinates && sp!=Frame::unknown) {
+                        preserved_rsp_call=call;
+                    }
                     if (state.frame.entry_coordinates && sp!=Frame::unknown && sp) {
                         out.lines.back().text+=" ; entry rsp"+std::string(sp<0 ? "-" : "+")+
                             std::to_string(sp<0 ? -sp : sp);
+                        if (preserved_rsp_call)
+                            out.lines.back().text+=" ; verified return from call@+0x"+hex_rva(*preserved_rsp_call);
                         proved_rsp_copy=true;
                     }
                 }

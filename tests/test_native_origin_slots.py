@@ -1064,6 +1064,70 @@ def check_legacy_shuffle_sources(exe, path):
             assert "vector inputs unresolved" in unknown.get("scope", ""), unknown
 
 
+def check_rsp_copy_after_balanced_tail(exe, path):
+    caller, wrapper, leaf, consumer = 0x1020, 0x1050, 0x1060, 0x1074
+    def transfer(pc, target, opcode=0xe8):
+        return bytes([opcode])+struct.pack("<i",target-pc-5)
+
+    stores = "0f 11 07 0f 11 47 10 0f 11 47 20"
+    cases = (
+        ("same", "48 89 e7", "", "90", stores+" c3", None, True),
+        ("return_address", "48 89 e7", "", "", stores+" 0f 11 04 24 c3", None, False),
+        ("caller_return_address", "48 89 e7", "", "", stores+" 0f 11 47 48 c3", None, False),
+        ("cycle", "48 89 e7", "", "", stores+" eb fe", None, False),
+        ("opaque_earlier", "48 89 e7", "opaque", "", stores+" c3", None, False),
+        ("computed_exit", "48 89 e7", "", "", stores+" ff e0", None, False),
+        ("unbalanced", "48 89 e7", "", "", stores+" 48 83 ec 08 c3", None, False),
+        ("caller_new_slot", "48 89 e7", "", "48 83 ec 10", stores+" c3", None, False),
+        ("first_neighbor", "48 8d 7c 24 10", "", "", stores+" c3", None, False),
+        ("only_other_slot_written", "48 89 e7", "", "", "0f 11 47 10 c3", None, False),
+        ("inside_owner", "48 89 e7", "", "", stores+" c3", leaf+1, False),
+    )
+    for name, setup, earlier, gap, leaf_bytes, target, want in cases:
+        code = bytes.fromhex("48 83 ec 48 "+setup)
+        if earlier:
+            code += transfer(caller+len(code),0x107c)
+            code += bytes.fromhex(setup)
+        first = caller+len(code)
+        code += transfer(first,wrapper)+bytes.fromhex(gap)
+        copy = caller+len(code)
+        code += bytes.fromhex("48 89 e6")
+        second = caller+len(code)
+        code += transfer(second,consumer)
+        code += bytes.fromhex("48 83 c4 "+("58" if name=="caller_new_slot" else "48")+" c3")
+        path.write_bytes(framed([
+            (0x1000,b"\xc3",""), (caller,code,""),
+            (wrapper,b"\x90"+transfer(wrapper+1,target if target is not None else leaf,0xe9),""),
+            (leaf,bytes.fromhex(leaf_bytes),""),
+            (consumer,bytes.fromhex("0f 10 06 c3"),""),
+            (0x107c,bytes.fromhex("c2 08 00"),""),
+        ]))
+        for compact in (False, True):
+            pre, response, raw, normal, raw_wrapper, raw_leaf, warm = session(
+                exe,path,f"origin {first:x},rdi",f"origin {second:x},rsi",
+                "function-asm 1020 20","explain 1020",
+                "function-asm 1050 12","function-asm 1060 12",f"origin {second:x},rsi",compact=compact)
+            assert raw_wrapper["lines"][0]["rva"]==wrapper and raw_leaf["lines"][0]["rva"]==leaf, (name,raw_wrapper,raw_leaf)
+            assert any(r["rva"]==wrapper+1 and r["text"].startswith("jmp") for r in raw_wrapper["lines"]), raw_wrapper
+            assert response["lines"]==warm["lines"] and not response["limited"], (name,response,warm)
+            assert response["lines"][0]["rva"]==copy, (name,response)
+            assert any(r["rva"]==first and "call" in r["text"] for r in raw["lines"]), raw
+            assert all("verified return from call@" not in r["text"] for r in normal["lines"]), normal
+            if want:
+                assert "entry rsp-72" in pre["lines"][0]["text"], pre
+                assert "entry rsp-72" in response["lines"][0]["text"], response
+                assert f"verified return from call@+0x{first:x}" in response["lines"][0]["text"], response
+                assert "unresolved" not in response.get("scope",""), response
+                assert any(r["rva"]==caller and r["text"].startswith("sub rsp") for r in response["lines"]), response
+            else:
+                assert not any("entry rsp" in r["text"] or "verified return" in r["text"]
+                               for r in response["lines"]), (name,response)
+                assert [r["rva"] for r in response["lines"]]==(
+                    [copy, copy-4] if name=="caller_new_slot" else [copy]), (name,response)
+                scope=response.get("scope") or (pre.get("scope","") if response.get("scope_ref")=="prev" else "")
+                assert "unresolved" in scope, (name,response,pre)
+
+
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as tmp:
         exe = Path(sys.argv[1]).resolve()
@@ -1071,6 +1135,7 @@ if __name__ == "__main__":
         check_interleaved_scalar_reads(exe, Path(tmp)/"interleaved-qwords.elf")
         check_legacy_shuffle_sources(exe, Path(tmp)/"shuffle-sources.elf")
         check_rsp_copy_coordinates(exe, Path(tmp)/"rsp-copy-coordinates.elf")
+        check_rsp_copy_after_balanced_tail(exe, Path(tmp)/"rsp-balanced-tail.elf")
         check_split_word_stack_value(exe, Path(tmp)/"split-word.elf")
         check_preserved_dword(exe, Path(tmp)/"preserved-dword.elf")
         check_ret_setcc_known_upper(exe, Path(tmp)/"setcc-upper.elf")
