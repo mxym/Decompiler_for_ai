@@ -439,12 +439,51 @@ def check_compare_time_call_witness(exe, path):
             assert any("at compare: +0x1005 mov eax, 0x03" in line["text"] for line in answer["lines"]), answer
 
 
+def check_entry_writer_at_call(exe, path):
+    base, callee = 0x1020, 0x1060
+    wide = "48 89 f8 48 d1 f8 49 89 fa 49 29 c2"
+    narrow = "89 f8 d1 f8 41 89 fa 41 29 c2"
+    for name, prefix, branch_write, transfer, reg, expect in (
+            ("signed64", wide, "90", "4c 89 d2", "rdx", True),
+            ("signed32", narrow, "90", "44 89 d2", "edx", True),
+            ("alternate_writer", wide, "49 83 c2 11", "4c 89 d2", "rdx", False),
+            ("earlier_call", "e8 3b 00 00 00 "+wide, "90", "4c 89 d2", "rdx", False),
+            ("not_call_use", wide, "90", "4c 89 d2", "rdx", False)):
+        arm=bytes.fromhex(branch_write)
+        code=bytes.fromhex(prefix+" 85 f6 74")+bytes([len(arm)])+arm+bytes.fromhex(transfer)
+        use=base+len(code)
+        if name=="not_call_use":
+            code+=b"\x90"
+        call=base+len(code)
+        code+=b"\xe8"+struct.pack("<i",callee-call-5)+b"\xc3"
+        # The helper's body is not relevant to the physical input proof.
+        path.write_bytes(framed([(0x1000,b"\xc3",""),(base,code,""),(callee,b"\xc3","")]))
+        for compact in (False, True):
+            q=f"origin {use:x},{reg}"
+            cold, raw, normal, warm=session(exe,path,q,"function-asm 1020 20","explain 1020",q,compact=compact)
+            assert cold["lines"]==warm["lines"] and not cold["limited"], (name,cold,warm)
+            assert cold["lines"][0]["rva"]==use-3, cold
+            assert "reaching definitions at control-flow join" in cold.get("scope",""), cold
+            assert any(row["rva"]==call and "call" in row["text"] for row in raw["lines"]), raw
+            sources=[row for row in cold["lines"] if row["text"].startswith("input: ")]
+            assert not any("input: " in row["text"] for row in normal["lines"]), normal
+            if not expect:
+                assert not sources, (name,cold)
+                continue
+            ofs=(0,3,6,9) if reg=="rdx" else (0,2,4,7)
+            assert [row["rva"] for row in cold["lines"]]==[use-3,base+ofs[3],base+ofs[2],base+ofs[1],base+ofs[0]],cold
+            full=reg=="rdx"
+            assert ("input: rhs: sar "+("rax" if full else "eax")) in sources[1]["text"], sources
+            assert all(("entry rdi" if full else "entry edi") in sources[j]["text"] for j in (0,2)), sources
+
+
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as tmp:
         exe = Path(sys.argv[1]).resolve()
         check_compare_time_call_witness(exe, Path(tmp)/"compare-time-call.elf")
         check_joined_sign_source(exe, Path(tmp)/"joined-sign-source.elf")
         check_inputs(exe, Path(tmp)/"inputs.dll")
+        check_entry_writer_at_call(exe, Path(tmp)/"call-entry-writer.elf")
         check_edges(exe, Path(tmp)/"transfers.bin")
         check_zero_copy_edge(exe, Path(tmp)/"zero-edge.elf")
         check_zero_mask_join(exe, Path(tmp)/"zero-mask.elf")

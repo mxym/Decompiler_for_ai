@@ -1338,6 +1338,7 @@ struct Definitions {
     std::vector<NativeLine> lines;
     OriginAssumptions assumptions;
     bool unknown=false,bounded=false,incoming=false;
+    unsigned entry_writer=missing;
     std::uint64_t zero_bits=0;
 };
 
@@ -1345,7 +1346,7 @@ struct Definitions {
 // back edge the entire starting block can precede its own prefix.
 Definitions reaching_definitions(const Graph &g,const Image &image,unsigned header,unsigned before,
                                  std::uint32_t entry,std::string_view reg,bool known_entry,unsigned &remaining,
-                                 bool *local_live=nullptr,bool collect_zero=false) {
+                                 bool *local_live=nullptr,bool collect_zero=false,bool entry_witness=false) {
     Definitions out;
     const bool zero_enabled=collect_zero && known_entry && !g.has_calls && image.sysv_abi() && !image.go_code(entry) &&
         g.code.partial.empty() && !g.code.overlapping &&
@@ -1380,6 +1381,13 @@ Definitions reaching_definitions(const Graph &g,const Image &image,unsigned head
             scan.first_write_only=true;
             scan.collect_zero_bits=zero_enabled;
             auto source=local_query(image,NativeMode::Origin,entry,use,reg,1,std::span(path).first(size),false,&scan);
+            if (entry_witness && id==entry_block && size==length && source.lines.size()==1 &&
+                !source.limited && source.error.empty() && !scan.uncertain && scan.pending.empty()) {
+                const auto pcs=std::span(path).first(size);
+                const auto found=std::lower_bound(pcs.begin(),pcs.end(),source.lines.front().rva);
+                if (found!=pcs.end() && *found==source.lines.front().rva)
+                    out.entry_writer=g.blocks[id].first+static_cast<unsigned>(found-pcs.begin());
+            }
             if (!source.lines.empty()) out.lines.push_back(std::move(source.lines.front()));
             out.unknown|=scan.uncertain || !source.error.empty();
             out.assumptions.merge(scan.assumptions);
@@ -1432,7 +1440,7 @@ struct DeferredLoad {
 // has a unique reaching definition all the way to a known function input.
 std::vector<NativeLine> joined_inputs(const Graph &g,const Image &image,std::uint32_t entry,std::string_view reg,
                                      Definitions &defs,unsigned remaining,std::vector<DeferredLoad> &loads,unsigned offset,
-                                     bool owned) {
+                                     bool owned,bool entry_witness) {
     struct Link {
         NativeLine row;
         std::string_view reg;
@@ -1584,19 +1592,59 @@ std::vector<NativeLine> joined_inputs(const Graph &g,const Image &image,std::uin
             break;
         }
     }
+    // An explicit argument use can follow a unique writer in the exact
+    // entry block after the original reaching-definitions result is fixed.
+    // No new predecessor search; charge a local replay against spare fuel.
+    if (entry_witness && extra.empty() && loads.empty() && defs.lines.size()==1 &&
+        !defs.unknown && !defs.bounded && !defs.incoming && defs.entry_writer!=missing) {
+        const auto &ops=g.code.ops;
+        const auto owner=g.block_at(entry);
+        const auto writer=defs.entry_writer;
+        if (owner==missing || writer>=ops.size() || ops[writer].ip!=defs.lines.front().rva ||
+            g.owner[writer]!=owner || !g.predecessors(owner).empty()) return extra;
+        const auto first=g.blocks[owner].first;
+        const auto count=writer-first+1;
+        std::array<std::uint32_t,32> pcs;
+        if (ops[first].ip!=entry || count<2 || count>pcs.size() || count>remaining) return extra;
+        auto next=entry;
+        for (unsigned k=0;k<count;++k) {
+            const auto &op=ops[first+k];
+            if (op.flow!=Flow::Next || op.interrupt || op.ip!=next ||
+                !op.length || op.stops() || op.ip>UINT32_MAX-op.length) return extra;
+            pcs[k]=op.ip;
+            next=op.ip+op.length;
+        }
+        remaining-=count;
+        OriginScan trace(g.origin);
+        constexpr unsigned room=8;
+        auto input=local_query(image,NativeMode::Origin,entry,next,reg,room,
+                              std::span(pcs).first(count),true,&trace);
+        if (input.error.empty() && !input.limited && !trace.uncertain && trace.pending.empty() &&
+            !trace.needs_operand_paths && !trace.needs_stack_path && !trace.stack_read &&
+            input.lines.size()>1 && input.lines.front().rva==ops[writer].ip &&
+            input.lines.front().text==defs.lines.front().text &&
+            std::none_of(input.lines.begin()+1,input.lines.end(),
+                         [&](const auto &line){return line.rva==ops[writer].ip;})) {
+            defs.assumptions.merge(trace.assumptions);
+            extra.assign(std::make_move_iterator(input.lines.begin()+1),
+                         std::make_move_iterator(input.lines.end()));
+        }
+    }
     return extra;
 }
 
 NativeAnswer join_origin(const Graph &g,const Image &image,unsigned header,std::uint32_t entry,
                          std::string_view reg,bool known_entry,bool base,std::vector<DeferredLoad> &loads,unsigned offset,
-                         bool owned) {
+                         bool owned,bool entry_witness) {
     NativeAnswer out;
     std::vector<NativeLine> inputs;
     if (auto loop=loop_origin(g,image,header,entry,reg,known_entry)) out=std::move(*loop);
     else {
         unsigned remaining=512;
-        auto defs=reaching_definitions(g,image,header,g.blocks[header].first,entry,reg,known_entry,remaining,nullptr,!base);
-        if (known_entry && !defs.bounded && remaining) inputs=joined_inputs(g,image,entry,reg,defs,remaining,loads,offset,owned && !base);
+        auto defs=reaching_definitions(g,image,header,g.blocks[header].first,entry,reg,known_entry,
+                                       remaining,nullptr,!base,entry_witness);
+        if (known_entry && !defs.bounded && remaining)
+            inputs=joined_inputs(g,image,entry,reg,defs,remaining,loads,offset,owned && !base,entry_witness);
         out.lines=std::move(defs.lines);
         out.scope="reaching definitions at control-flow join";
         if (defs.bounded) out.scope+="; partial: predecessor search budget";
@@ -2913,9 +2961,22 @@ NativeAnswer FlowSession::local(FlowRange range, std::uint32_t target, NativeMod
     std::vector<DeferredLoad> loads;
     if (join && source.stack_read) loads.emplace_back().read=*source.stack_read;
     if (join && !source.pending.empty() && g.code.partial.empty()) {
+        // Only an explicit SysV physical argument at this direct CALL
+        // can request the optional entry-block source witness.
+        constexpr std::array<std::string_view,12> args{
+            "rdi","rsi","rdx","rcx","r8","r9","edi","esi","edx","ecx","r8d","r9d"};
+        const auto use_bytes=state->image.at(target,true);
+        const bool witness=source.allow_unambiguous_local_sources && mode==NativeMode::Origin &&
+            !source.pending_base && source.pending!=reg && !source.stack_read && function_entry &&
+            !source.uncertain && !source.needs_operand_paths && !source.needs_stack_path &&
+            result.lines.size()==1 && !result.limited &&
+            direct_call_use!=missing && use_bytes.size()>=5 && use_bytes[0]==0xe8 &&
+            std::uint64_t(target)+5!=direct_call_use && !g.code.overlapping && !g.code.resume &&
+            !state->image.go_code(range.start) && state->image.is_elf() && state->image.sysv_abi() &&
+            std::find(args.begin(),args.end(),reg)!=args.end();
         auto extra=join_origin(g,state->image,block,range.start,source.pending,function_entry,source.pending_base,
                                loads,static_cast<unsigned>(result.lines.size()),
-                               source.allow_unambiguous_local_sources);
+                               source.allow_unambiguous_local_sources,witness);
         result.scope=std::move(extra.scope);
         source.assumptions.note(result,state->image);
         for (auto &row : extra.lines) {
