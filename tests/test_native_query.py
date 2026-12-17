@@ -224,6 +224,37 @@ def check_inline_assembly_scope(exe, directory):
             assert answers == [first, inline, full]
 
 
+def check_distinct_direct_calls(exe, directory):
+    # Two relative calls to one leaf, an indirect call, and an uncertain tail.
+    code = bytes.fromhex("48 83 ec 28 e8 17 00 00 00 e8 12 00 00 00 ff d3 48 83 c4 28 ff e2")
+    data, starts = program([code, bytes.fromhex("31 c0 c3")])
+    assert starts == [0x1000, 0x1020]
+    path = Path(directory) / "direct-caller.exe"
+    path.write_bytes(data)
+    commands = (
+        "calls entry", "calls direct:entry", "calls direct:entry 1", "next",
+        "calls direct:entry", "asm @1 1", "calls direct:entry", "asm @2 1", "calls entry",
+        "asm 1000 1", "calls direct:@1", "asm 1000 1", "calls direct:4096", "calls direct:dec:4096",
+        "calls direct:direct:entry")
+    for mode in ("--session", "--session-compact"):
+        raw = subprocess.check_output([exe, path, mode, "--gpu=off"],
+                                      input=("\n".join(commands)+"\n").encode(), timeout=30)
+        old, direct, first, second, _, one, _, two, again, _, from_row, _, ambiguity, decimal, nested = map(
+            json.loads, raw.splitlines())
+        assert old == again and [r["rva"] for r in old["lines"]] == [0x1004, 0x100e], old
+        assert "x2" in old["lines"][0]["text"]
+        assert direct["scope"].startswith("reachable direct calls; partial:"), direct
+        assert [(r["rva"], r["text"]) for r in direct["lines"]] == [(0x1004, "+0x1020"), (0x1009, "+0x1020")]
+        assert direct["lines"] == first["lines"]+second["lines"] == from_row["lines"] == decimal["lines"]
+        assert first["next_skip"] == 1 and first["limited"] and not second["limited"]
+        assert [one["lines"][0]["rva"], two["lines"][0]["rva"]] == [0x1004, 0x1009]
+        assert ambiguity["error"].startswith("ambiguous address: previous JSON dec:4096"), ambiguity
+        assert "error" in nested, nested
+    single=json.loads(subprocess.check_output(
+        [exe, path, "--calls=direct:1000", "--json", "--gpu=off"], timeout=30))
+    assert [(r["rva"], r["text"]) for r in single["lines"]] == [(0x1004, "+0x1020"), (0x1009, "+0x1020")]
+
+
 def main():
     exe = Path(sys.argv[1]).resolve()
     with tempfile.TemporaryDirectory() as tmp:
@@ -234,6 +265,7 @@ def main():
         check_xref_cases(exe, tmp, image)
         check_transfer_flags(exe, tmp, program)
         check_inline_assembly_scope(exe, tmp)
+        check_distinct_direct_calls(exe, tmp)
         check_explain_cases(exe, Path(tmp), program)
 
         def query(*args):

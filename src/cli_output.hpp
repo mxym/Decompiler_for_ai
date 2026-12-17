@@ -267,6 +267,10 @@ inline std::string parse_session_row(std::string_view row, dfa::NativeRequest &r
     if (n < 2) return "expected an address after " + std::string(fields[0]);
     request.mode = it->second;
     request.location = fields[1];
+    if (request.mode==M::Calls && request.location.starts_with("direct:")) {
+        request.location.remove_prefix(7);
+        request.direct_calls=true;
+    }
     if (n>=3) request.overview=false;
     auto number = [](std::string_view text, std::uint32_t &v) {
         auto r = std::from_chars(text.data(), text.data()+text.size(), v);
@@ -426,7 +430,7 @@ struct SessionPage {
     std::string address, from;
     std::uint32_t limit, skip;
     std::uint64_t selected_reader=0;
-    bool function_batch=false;
+    bool function_batch=false, direct_calls=false;
 
     static std::optional<SessionPage> after(const dfa::NativeRequest &q, const dfa::NativeAnswer &result,bool compact) {
         using M = dfa::NativeMode;
@@ -454,7 +458,8 @@ struct SessionPage {
             }
             return SessionPage{q.mode,std::move(pending),{},q.limit,q.skip+count,0,true};
         }
-        return SessionPage{q.mode,std::string(q.location),std::string(q.from),q.limit,q.skip+count,q.selected_reader};
+        return SessionPage{q.mode,std::string(q.location),std::string(q.from),q.limit,q.skip+count,q.selected_reader,
+                           false,q.direct_calls};
     }
 };
 
@@ -493,9 +498,11 @@ inline dfa::NativeAnswer read_native_addresses(const dfa::SessionLookup &lookup,
                         collect=true;
                     }
                 } else if (command == "next") {
-                    if (page) request = {page->mode,page->address,page->limit,page->skip,page->from,compact,false,{},
-                                         page->selected_reader,page->function_batch};
-                    else result.error = "no next page";
+                    if (page) {
+                        request = {page->mode,page->address,page->limit,page->skip,page->from,compact,false,{},
+                                   page->selected_reader,page->function_batch};
+                        request.direct_calls=page->direct_calls;
+                    } else result.error = "no next page";
                 } else {
                     if (command == "search-next") request.location=command;
                     result.error=parse_session_row(request.location, request);

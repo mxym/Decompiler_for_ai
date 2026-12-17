@@ -2015,7 +2015,8 @@ InstructionPosition FlowSession::position(FlowRange range,std::uint32_t address,
     return instruction_position(state->image,range,state->function_for(range).code,address,interior_start);
 }
 
-NativeAnswer FlowSession::calls(FlowRange range,unsigned limit,unsigned skip,const FunctionCode *recent) {
+NativeAnswer FlowSession::calls(FlowRange range,unsigned limit,unsigned skip,const FunctionCode *recent,
+                                bool direct_only) {
     auto &fn=state->view_for(range,recent);
     const auto &ops=fn.code.ops;
     NativeAnswer out;
@@ -2023,16 +2024,32 @@ NativeAnswer FlowSession::calls(FlowRange range,unsigned limit,unsigned skip,con
         out.error="could not decode function entry";
         return out;
     }
+    const auto primary_call_order=[&]() -> std::uint32_t {
+        // Keep the primary body ahead of earlier split ELF pieces.
+        if (!state->image.is_elf() || !range.end || ops.front().ip>=range.start) return 0;
+        return static_cast<std::uint32_t>(std::lower_bound(ops.begin(),ops.end(),range.start,
+            [](const auto &op,auto ip){return op.ip<ip;})-ops.begin());
+    };
+    if (direct_only) {
+        // The decoded relative target says where this CALL goes in the
+        // file, including to a thunk. Do not resolve that thunk or expand callbacks.
+        out.scope="reachable direct calls";
+        if (!fn.code.partial.empty()) out.scope+="; partial: "+fn.code.partial;
+        const auto context=!range.end && !fn.code.overlapping ? range.start : UINT32_MAX;
+        for (std::uint32_t n=0,i=primary_call_order();n<ops.size();++n,++i) {
+            if (i==ops.size()) i=0;
+            const auto &op=ops[i];
+            if (op.flow!=Flow::Call || op.target==missing) continue;
+            if (skip) {--skip; continue;}
+            if (out.lines.size()==limit) {out.limited=true; break;}
+            out.lines.push_back({op.ip,"+0x"+hex_rva(op.target),context});
+        }
+        return out;
+    }
     if (!fn.calls) {
         std::vector<FunctionView::CallGroup> groups;
         std::unordered_map<std::uint32_t,std::size_t> direct_groups;
-        // Keep the primary call site as the representative of a group.
-        // A split ELF routine can have hundreds of rare calls at lower
-        // addresses. All of them remain available through pagination.
-        std::uint32_t first=0;
-        if (state->image.is_elf() && range.end && ops.front().ip<range.start)
-            first=static_cast<std::uint32_t>(std::lower_bound(ops.begin(),ops.end(),range.start,
-                [](const auto &op,auto ip){return op.ip<ip;})-ops.begin());
+        const auto first=primary_call_order();
         for (std::uint32_t n=0,i=first;n<ops.size();++n,++i) {
             if (i==ops.size()) i=0;
             const auto &op=ops[i];

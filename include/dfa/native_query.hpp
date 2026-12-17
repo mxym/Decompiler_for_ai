@@ -66,6 +66,7 @@ struct NativeRequest {
     // A compact continuation can have just one unfinished batch member.
     bool function_batch = false;
     bool terse_blocks = false;
+    bool direct_calls = false;
 };
 // Reference lookups may run alongside a foreground query within the visitor's
 // lifetime. Other queries share interactive state and must be serialized.

@@ -711,7 +711,8 @@ NativeAnswer query_image(const native::Image &image, const std::filesystem::path
     const auto location=request.location,from=request.from;
     const auto skip=request.skip;
     if (mode == NativeMode::LinearAssembly) return linear_assembly(image, location, limit);
-    std::string_view address = location, reg;
+    const bool direct_prefix=mode==NativeMode::Calls && !request.direct_calls && location.starts_with("direct:");
+    std::string_view address = direct_prefix ? location.substr(7) : location, reg;
     if (mode == NativeMode::Origin) {
         const auto split = address.find(',');
         if (split == address.npos) {
@@ -1034,7 +1035,7 @@ NativeAnswer query_image(const native::Image &image, const std::filesystem::path
         if (mode==NativeMode::Calls || (mode==NativeMode::FunctionAssembly && selected->large_assembly())) {
             if (!flow) flow.emplace(image,gpu);
             const auto *saved=history && start==entry ? history->decoded(*selected) : nullptr;
-            return mode==NativeMode::Calls ? flow->calls({start,end},limit,skip,saved)
+            return mode==NativeMode::Calls ? flow->calls({start,end},limit,skip,saved,request.direct_calls || direct_prefix)
                                            : flow->assembly({start,end},limit,skip,saved);
         }
         if (body && (case_index || !from.empty())) {
