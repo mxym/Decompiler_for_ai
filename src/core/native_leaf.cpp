@@ -2559,12 +2559,34 @@ std::optional<std::string> evaluate(const FunctionCode &code, std::uint32_t ip, 
                 // The complete RAX value is exactly the modeled comparison.
                 // A partial SETcc whose old high bits are unknown does not qualify.
                 if (full_predicate && !s.narrow_result && s.reads.empty() && previous &&
-                    previous->ins.meta.category==ZYDIS_CATEGORY_SETCC &&
-                    previous->ops[0].type==ZYDIS_OPERAND_TYPE_REGISTER &&
-                    previous->ops[0].reg.value==ZYDIS_REGISTER_AL &&
                     s.regs[0].predicate==Predicate::Comparison && s.regs[0].available==64 &&
-                    s.regs[0].maximum==1)
-                    *full_predicate=true;
+                    s.regs[0].maximum==1) {
+                    auto set_al=[](const FunctionOp &writer) {
+                        return writer.ins.meta.category==ZYDIS_CATEGORY_SETCC &&
+                            writer.ops[0].type==ZYDIS_OPERAND_TYPE_REGISTER &&
+                            writer.ops[0].reg.value==ZYDIS_REGISTER_AL;
+                    };
+                    if (set_al(*previous)) *full_predicate=true;
+                    // A consumed SETcc result can also be widened by the
+                    // physical MOVZX. The evaluator already proved the
+                    // final value; this only changes Explain eligibility.
+                    else if (!code.has_targets && !code.fragment && !op.incoming && !op.non_branch_entry &&
+                             ins.meta.branch_type==ZYDIS_BRANCH_TYPE_NEAR && ins.length==1 &&
+                             previous->ins.mnemonic==ZYDIS_MNEMONIC_MOVZX &&
+                             previous->ins.operand_count_visible==2 && !previous->incoming && !previous->non_branch_entry &&
+                             previous->ops[0].type==ZYDIS_OPERAND_TYPE_REGISTER &&
+                             previous->ops[0].reg.value==ZYDIS_REGISTER_EAX &&
+                             previous->ops[1].type==ZYDIS_OPERAND_TYPE_REGISTER &&
+                             previous->ops[1].reg.value==ZYDIS_REGISTER_AL && it!=code.ops.begin()) {
+                        const auto move=std::prev(it);
+                        if (&move->second==previous && move->first+previous->ins.length==ip && move!=code.ops.begin()) {
+                            const auto set=std::prev(move);
+                            if (!set->second.incoming && !set->second.non_branch_entry && set_al(set->second) &&
+                                set->first+set->second.ins.length==move->first)
+                                *full_predicate=true;
+                        }
+                    }
+                }
                 return result;
             }
             return finish_reads(s,std::move(result),ip,fields);

@@ -561,6 +561,36 @@ def check_wide_arithmetic_seed(exe, root):
             assert "u64(" not in str(raw), raw
 
 
+def check_explicit_predicate_widening(exe, root):
+    from test_native_large_fields import elf
+
+    path = root / "predicate-widening.elf"
+    cmp = "83 c7 31 81 ff 8c 00 00 00 "
+    pred = "return (u32(arg1 + 49) <= 140)"
+    for code, full in (
+            (cmp + "0f 96 c0 0f b6 c0 c3", True),  # GCC -O1
+            ("83 c7 31 31 c0 81 ff 8c 00 00 00 0f 96 c0 c3", True),  # -O2/-Os
+            (cmp + "0f 96 c0 c3", False),  # only AL is defined
+            (cmp + "0f 96 c3 0f b6 c0 c3", False),  # different byte
+            (cmp + "0f 96 c0 b0 02 0f b6 c0 c3", False),  # clobber
+            (cmp + "0f 96 c0 0f b6 c0 70 01 c3 c3", False),  # OF is still consumed
+    ):
+        path.write_bytes(elf(bytes.fromhex(code)))
+        for mode in ("--session", "--session-compact"):
+            commands = b"explain 3000\ndecompile 3000\nfunction-asm 3000\nexplain 3000\n"
+            raw = subprocess.check_output([exe, path, mode, "--gpu=off"], input=commands, timeout=20)
+            explain, detailed, asm, repeated = map(json.loads, raw.splitlines())
+            assert explain["lines"] == repeated["lines"], (explain, repeated)
+            assert (explain["lines"] == [{"rva": 0x3000, "text": pred}]) == full, explain
+            assert "setbe" in str(asm) and "return " not in str(asm), asm
+            if full:
+                assert detailed["lines"][0]["text"] == "fn_3000 {\n  " + pred + ";\n}", detailed
+    # The unsigned compare is equivalent over the full signed input range;
+    # check both boundaries and sign extremes without executing the target.
+    for x in (-2**31, -50, -49, 0, 91, 92, 2**31 - 1):
+        assert (((x + 49) & 0xffffffff) <= 140) == (-49 <= x <= 91)
+
+
 def check_full_predicate_head(exe, root):
     path = root / "predicate.elf"
     cases = [
@@ -632,5 +662,6 @@ if __name__ == "__main__":
         check(Path(sys.argv[1]).resolve(), Path(tmp))
         check_origin(Path(sys.argv[1]).resolve(), Path(tmp))
         check_wide_arithmetic_seed(Path(sys.argv[1]).resolve(), Path(tmp))
+        check_explicit_predicate_widening(Path(sys.argv[1]).resolve(), Path(tmp))
         check_full_predicate_head(Path(sys.argv[1]).resolve(), Path(tmp))
     print("[PASS] native ELF mapping, symbols, calls, xrefs, SysV and sparse offsets")
