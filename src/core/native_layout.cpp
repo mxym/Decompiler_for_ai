@@ -2441,6 +2441,9 @@ struct Project::ConditionalFields {
     enum class Probe { None, Initial, Home } probe=Probe::None;
     bool homes=false,dispatch=false,unresolved=false,retry_homes=false;
     unsigned select_budget=512,child_budget=256,address_budget=256;
+    unsigned indexed_store_budget=16;
+    std::optional<bool> indexed_store_owner;
+    std::vector<NativeLine> indexed_stores;
 
     // Check only the location of an eight-byte read. The virtual range
     // may include zero-filled storage and need not have any file bytes.
@@ -2457,31 +2460,100 @@ struct Project::ConditionalFields {
         return found;
     }
 
+    // A known, forward flag-only Jcc has one physical fallthrough. A
+    // closed owner and an unlabelled successor rule out skipping the
+    // earlier address capture on that edge. Do not walk the taken arm.
+    bool indexed_fallthrough(const Image &image,const FunctionCode &code,Iter branch,U32 next) {
+        const auto &op=branch->second;
+        const auto &ins=op.ins;
+        const auto after=std::next(branch);
+        if (indexed_stores.size()>=16 || !image.is_elf() || !image.sysv_abi() ||
+            code.fragment || code.overlap || code.inferred || code.windowed || code.resume_rva ||
+            !code.bound || !code.partial.empty() || !code.jumps.empty() || !code.switches.empty() ||
+            !visible_data(ins) || ins.encoding!=ZYDIS_INSTRUCTION_ENCODING_LEGACY || ins.raw.prefix_count ||
+            ins.operand_count_visible!=1 || !ins.cpu_flags || !ins.cpu_flags->tested ||
+            op.ops[0].type!=ZYDIS_OPERAND_TYPE_IMMEDIATE || !op.ops[0].imm.is_relative ||
+            !op.direct || !op.destination || *op.direct<=next || *op.direct>=*code.bound ||
+            after==code.ops.end() || after->first!=next || after->second.incoming ||
+            after->second.non_branch_entry || after->second.remote_label) return false;
+        if (!indexed_store_owner) {
+            const auto [last,tail]=*code.ops.rbegin();
+            const auto entry=code.ops.begin()->first;
+            const auto owner=image.function_home(entry);
+            indexed_store_owner=owner && owner->first==entry && owner->second==*code.bound &&
+                std::uint64_t(last)+tail.ins.length==*code.bound &&
+                (!image.has_entry() || image.pe.entry_rva!=entry);
+        }
+        return *indexed_store_owner;
+    }
+
     // Selected, loaded and computed addresses share register-copy rules.
-    // Inspect only an uninterrupted local suffix. A captured index already
-    // describes one register at an earlier instruction.
+    // A captured index describes one register at an earlier instruction.
+    // Only its explicit Fields consumer can observe a later scalar store
+    // on one proven fallthrough, within the same local work allowance.
     template<bool CapturedIndex=false,class Visit>
-    void follow(const Image &image,FunctionCode &code,Iter first,unsigned &budget,Visit visit) {
+    void follow(const Image &image,FunctionCode &code,Iter first,unsigned &budget,Visit visit,
+                bool conditional_store=false) {
         const auto result=slot(first->second.ops[0].reg.value);
         unsigned active=1u<<result;
         std::array<std::int64_t,16> offsets{};
         auto next=first->first+first->second.ins.length;
-        auto it=std::next(first);
-        for (unsigned n=0;n<16 && active && budget && it!=code.ops.end();++n,++it) {
-            --budget;
+        auto it=std::next(first),guard=code.ops.end();
+        bool prior_write=false;
+        conditional_store=conditional_store && indexed_store_budget && code.field_calls.empty();
+        for (unsigned n=0;n<16 && active && it!=code.ops.end();++n,++it) {
+            // The old walk always charged its stopping Jcc. Keep that
+            // accounting and isolate only the speculative fallthrough.
+            auto &work=guard==code.ops.end() ? budget : indexed_store_budget;
+            if (!work) break;
+            --work;
             const auto &[ip,op]=*it;
             const auto &ins=op.ins;
             if (ip!=next || op.incoming || op.non_branch_entry || op.remote_label || unknown_effect(ins) ||
-                ins.meta.category==ZYDIS_CATEGORY_CALL || ins.meta.category==ZYDIS_CATEGORY_COND_BR ||
-                ins.meta.branch_type!=ZYDIS_BRANCH_TYPE_NONE || !falls(image,op)) break;
+                ins.meta.category==ZYDIS_CATEGORY_CALL || !falls(image,op)) break;
             next=ip+ins.length;
+            if (ins.meta.category==ZYDIS_CATEGORY_COND_BR) {
+                if constexpr (!CapturedIndex) break;
+                if (!conditional_store || !indexed_store_budget || prior_write || guard!=code.ops.end() ||
+                    !indexed_fallthrough(image,code,it,next)) break;
+                guard=it;
+                continue;
+            }
+            if (ins.meta.branch_type!=ZYDIS_BRANCH_TYPE_NONE) break;
             ZydisDecodedOperand args[ZYDIS_MAX_OPERAND_COUNT];
             const auto all=data_operands(image,ip,op,args);
             if (!all.data()) break;
             unsigned clear=0;
-            for (const auto &v:all)
+            const ZydisDecodedOperand *store=nullptr;
+            for (const auto &v:all) {
                 if (v.type==ZYDIS_OPERAND_TYPE_REGISTER && (v.actions&ZYDIS_OPERAND_ACTION_MASK_WRITE))
                     clear|=1u<<slot(v.reg.value);
+                if constexpr (CapturedIndex) {
+                    if (conditional_store && v.type==ZYDIS_OPERAND_TYPE_MEMORY &&
+                        (v.actions&ZYDIS_OPERAND_ACTION_MASK_WRITE)) {
+                        if (store && guard!=code.ops.end()) return;
+                        store=&v;
+                        prior_write=true;
+                    }
+                }
+            }
+            if constexpr (CapturedIndex) if (guard!=code.ops.end() && store) {
+                const auto &v=*store;
+                const auto base=slot(v.mem.base);
+                // An unrecognised write ends this observation; we do not
+                // assume disjointness. Even an exact store says nothing
+                // about the value or whether it executes on other paths.
+                if (store==all.data() && ins.operand_count_visible==2 &&
+                    ins.mnemonic==ZYDIS_MNEMONIC_MOV && ins.address_width==64 &&
+                    v.mem.type==ZYDIS_MEMOP_TYPE_MEM && v.mem.index==ZYDIS_REGISTER_NONE &&
+                    (v.mem.segment==ZYDIS_REGISTER_DS || v.mem.segment==ZYDIS_REGISTER_SS) &&
+                    v.actions==ZYDIS_OPERAND_ACTION_WRITE && base<16 && (active&(1u<<base)) &&
+                    (v.size==8 || v.size==16 || v.size==32 || v.size==64)) {
+                    const auto delta=offsets[base]+v.mem.disp.value;
+                    visit(it,v,std::string{},delta,guard);
+                }
+                return;
+            }
             const auto m=ins.mnemonic;
             const auto &dst=op.ops[0],&src=op.ops[1];
             if (!CapturedIndex && ins.operand_count_visible==2 && !op.index_checked) {
@@ -2525,7 +2597,9 @@ struct Project::ConditionalFields {
                     index+="]";
                 }
                 const auto delta=offsets[slot(v.mem.base)]+(op.fixed_index ? op.index_displacement : v.mem.disp.value);
-                visit(it,v,index,delta);
+                if constexpr (CapturedIndex) {
+                    if (guard==code.ops.end()) visit(it,v,index,delta,guard);
+                } else visit(it,v,index,delta);
             }
             const bool moved=active&(1u<<copy);
             active&=~clear;
@@ -2557,7 +2631,7 @@ struct Project::ConditionalFields {
         const auto &mem=first->second.ops[1].mem;
         const auto start=object.offset+mem.disp.value;
         std::string address;
-        follow<true>(image,code,first,address_budget,[&](Iter it,const auto &v,const std::string &,std::int64_t d) {
+        follow<true>(image,code,first,address_budget,[&](Iter it,const auto &v,const std::string &,std::int64_t d,Iter guard) {
             const auto at=start+d;
             if (at<INT32_MIN || at>INT32_MAX || elements.contains(it->first) ||
                 !direct_access(it->second.ins,v)) return;
@@ -2569,8 +2643,13 @@ struct Project::ConditionalFields {
             auto line=access_line(it->first,address+displacement(at),v,load);
             line.text+=" lea@+0x"+hex_rva(first->first);
             append_offsets(line.text,bounds,d);
-            code.observations->push_back(std::move(line));
-        });
+            if (guard==code.ops.end()) code.observations->push_back(std::move(line));
+            else {
+                line.text+=" ("+std::string(ZydisMnemonicGetString(guard->second.ins.mnemonic))+
+                           "@+0x"+hex_rva(guard->first)+" not taken)";
+                indexed_stores.push_back(std::move(line));
+            }
+        },path.root && !object.load && !object.joined);
     }
 
     // A full MOV gives a second physical witness, distinct from all
@@ -2681,9 +2760,19 @@ struct Project::ConditionalFields {
             probe=Probe::Home;
             project.bind_fields(image,entry,code,via,this);
         }
-        if (rows.empty()) return ordinary;
-        if ((homes || dispatch || selected) && !via && !ordinary) code.field_scope="conditional field accesses";
-        all.insert(all.end(),std::make_move_iterator(rows.begin()),std::make_move_iterator(rows.end()));
+        if (!rows.empty()) {
+            if ((homes || dispatch || selected) && !via && !ordinary) code.field_scope="conditional field accesses";
+            all.insert(all.end(),std::make_move_iterator(rows.begin()),std::make_move_iterator(rows.end()));
+        }
+        // Conditional-only evidence is a suffix. Keep old local pages
+        // intact, and never put it before a pending forwarded observation.
+        if (!indexed_stores.empty() && code.field_calls.empty()) {
+            std::ranges::stable_sort(indexed_stores,{},&NativeLine::rva);
+            for (auto &line:indexed_stores) {
+                const auto same=[&](const NativeLine &old){return old.rva==line.rva;};
+                if (std::ranges::none_of(all,same)) all.push_back(std::move(line));
+            }
+        }
         return ordinary;
     }
 };

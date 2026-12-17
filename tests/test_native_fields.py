@@ -1568,6 +1568,89 @@ def check_computed_addresses(exe, root):
                              {"rva": 0x1037, "text": "arg1[rsi*8]+0x8 write16 lea@+0x1030"}]
 
 
+def check_guarded_indexed_stores(exe, root):
+    path = root/"guarded_indexed_stores.elf"
+    lea = "48 8d 44 b7 10 "
+    seed = lea+"39 50 04 "
+    read = (0x1035, "arg1[rsi*4]+0x14 read32 lea@+0x1030")
+    write = (0x103a, "arg1[rsi*4]+0x14 write32 lea@+0x1030 (jnl@+0x1038 not taken)")
+    cases = [
+        (seed+"7d 03 89 50 04 8b 77 08 c3",
+         [read, (0x103d, "arg1+0x8 read32"), write], 0x103a, "mov [rax+0x04], edx"),
+        # Independent carrier and a NOP after Jcc. The read remains 64
+        # bits and only the real word store gets the fallthrough witness.
+        ("4e 8d 4c c2 10 4d 89 cb 49 39 4b 04 75 06 90 66 41 89 4b 04 c3",
+         [(0x1038, "arg3[r8*8]+0x14 read64 lea@+0x1030"),
+          (0x103f, "arg3[r8*8]+0x14 write16 lea@+0x1030 (jnz@+0x103c not taken)")],
+         0x103f, "mov [r11+0x04], cx"),
+        # A different predecessor can skip the address capture.
+        ("85 c9 74 0a "+seed+"7d 03 89 50 04 c3",
+         [(0x1039, "arg1[rsi*4]+0x14 read32 lea@+0x1034")], 0x103e, "mov [rax+0x04], edx"),
+        # A branch to its successor or to a store on the taken arm
+        # does not establish this fallthrough-only witness.
+        (seed+"7d 00 89 50 04 c3", [read], 0x103a, "mov [rax+0x04], edx"),
+        (seed+"7d 01 c3 89 50 04 c3", [read], 0x103b, "mov [rax+0x04], edx"),
+        (seed+"e3 03 89 50 04 c3", [read], 0x103a, "mov [rax+0x04], edx"),
+        # The later register is not the old indexed address.
+        (seed+"7d 06 48 89 f8 89 50 04 c3",
+         [read, (0x103d, "arg1+0x4 write32")], 0x103d, "mov [rax+0x04], edx"),
+        # Do not pass another potentially aliasing write in either part.
+        (seed+"7d 06 41 89 10 89 50 04 c3",
+         [read, (0x103a, "arg5+0x0 write32")], 0x103d, "mov [rax+0x04], edx"),
+        (lea+"41 89 10 39 50 04 7d 03 89 50 04 c3",
+         [(0x1035, "arg5+0x0 write32"), (0x1038, "arg1[rsi*4]+0x14 read32 lea@+0x1030")],
+         0x103d, "mov [rax+0x04], edx"),
+    ]
+    for i, (encoded, expected, at, instruction) in enumerate(cases):
+        code = bytes.fromhex(encoded)
+        data = framed()
+        data[0x230:0x230+len(code)] = code
+        struct.pack_into("<I", data, 0x334, len(code))
+        path.write_bytes(data)
+        fields, _, repeat, raw = index_views(exe, path, "fields 1030 40", "explain 1030",
+                                            "fields 1030 40", "function-asm 1030 40")
+        assert fields == repeat and not fields["limited"], (encoded, fields, repeat)
+        assert fields["lines"] == [{"rva": rva, "text": text} for rva, text in expected], (encoded, fields)
+        assert {"rva": at, "text": instruction} in raw["lines"], (encoded, raw)
+        if i == 0:
+            pages = index_views(exe, path, "fields 1030 1", "next", "next")
+            assert [p["lines"] for p in pages] == [[line] for line in fields["lines"]], pages
+            assert [p.get("next_skip") for p in pages] == [1, 2, None], pages
+
+
+def check_guarded_address_budget(exe, root):
+    path = root/"guarded_address_budget.elf"
+    lea = "48 8d 44 b7 10 "
+    to_guard = bytes.fromhex(lea+"39 50 04 "+"90 "*12+"7d 04 90 89 50 04")
+    straight = bytes.fromhex(lea+"90 "*15+"89 50 04")
+    code = to_guard*16+straight*2+b"\xc3"
+    data = framed()
+    # Relocate the unwind bytes in the file (not in virtual memory) to
+    # create room for a single exact, larger executable interval.
+    data[0x800:0x840] = data[0x300:0x340]
+    struct.pack_into("<QQ", data, 64+56+32, 0x400, 0x400)
+    for ph in (2, 3):
+        struct.pack_into("<Q", data, 64+56*ph+8, 0x800)
+    struct.pack_into("<I", data, 0x834, len(code))
+    data[0x230:0x230+len(code)] = code
+    path.write_bytes(data)
+    # The old walks use 16*14 + 2*16 = 256 charges. The extra edge
+    # suffixes spend two independent charges on each of the first
+    # eight branches, leaving both final old stores intact.
+    whole, = index_views(exe, path, "fields 1030 80")
+    old, later = [], []
+    for i in range(16):
+        ip = 0x1030+i*len(to_guard)
+        old.append({"rva": ip+5, "text": f"arg1[rsi*4]+0x14 read32 lea@+0x{ip:x}"})
+        if i < 8:
+            later.append({"rva": ip+23, "text": f"arg1[rsi*4]+0x14 write32 lea@+0x{ip:x} "
+                                               f"(jnl@+0x{ip+20:x} not taken)"})
+    for i in range(2):
+        ip = 0x1030+16*len(to_guard)+i*len(straight)
+        old.append({"rva": ip+20, "text": f"arg1[rsi*4]+0x14 write32 lea@+0x{ip:x}"})
+    assert not whole["limited"] and whole["lines"] == old+later, whole
+
+
 def check_literal_indices(exe, root):
     path = root/"offsets.dll"
     seed, product = "b8 04 00 00 00 ", "48 6b c0 05 "
@@ -1656,6 +1739,8 @@ def check(exe, root):
     check_index_choices(exe, root)
     check_indexed_objects(exe, root)
     check_computed_addresses(exe, root)
+    check_guarded_indexed_stores(exe, root)
+    check_guarded_address_budget(exe, root)
     check_entry_index_addresses(exe, root)
     check_overlapping_extensions(exe, root)
     check_gather_fields(exe, root)
