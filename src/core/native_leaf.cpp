@@ -2827,8 +2827,10 @@ struct FloatState {
     std::array<ScalarRegister,8> regs;
     std::array<unsigned,8> argument_bits{};
     std::uint64_t required=0;
+    std::array<std::uint64_t,2> secondary_writers{};
+    std::uint64_t secondary_definitions=0;
     unsigned used_integers=0;
-    bool ordered=false, file_constants=false;
+    bool ordered=false, file_constants=false, watch_secondary=false;
 
     explicit FloatState(bool sysv) : integers(sysv) {
         if (sysv) integer_inputs.fill(0);
@@ -2836,6 +2838,19 @@ struct FloatState {
             regs[i].low={sysv ? "xmm"+std::to_string(i) : "arg"+std::to_string(i+1),0,i+1};
     }
     int xmm(const ZydisDecodedOperand &v) const { return scalar_register(v,integers.sysv); }
+
+    std::uint64_t secondary() const { return secondary_writers[0] | secondary_writers[1]; }
+    void write_xmm(unsigned dst,ScalarRegister value,const FunctionOp &op,std::uint64_t bit) {
+        regs[dst]=std::move(value);
+        if (!watch_secondary || dst!=1 || !(op.ops[0].actions&ZYDIS_OPERAND_ACTION_MASK_WRITE)) return;
+        // For an untyped SysV result an unrepresented low part of XMM1
+        // can be observable. Keep the latest actual definitions of each
+        // dword; a later scalar operation need not overwrite both.
+        const auto affected=xmm_write(op.ins,op.ops,3).affected;
+        if (affected) secondary_definitions|=bit;
+        for (unsigned i=0;i<secondary_writers.size();++i)
+            if (affected&(1u<<i)) secondary_writers[i]=bit;
+    }
 
     static bool source_name(std::string_view name) {
         if (name.empty() || name.size()>32) return false;
@@ -2921,6 +2936,7 @@ struct FloatState {
             }
             if (!value.bits && !value.input) value.text=bits==32 ? "0.0f" : "0.0";
             value.bits=bits;
+            if (id==1 && bits==64) value.definitions|=secondary();
             return value;
         }
         if (v.type!=ZYDIS_OPERAND_TYPE_MEMORY || v.size!=bits || v.mem.type!=ZYDIS_MEMOP_TYPE_MEM ||
@@ -2986,11 +3002,13 @@ struct FloatState {
         if (xmm_full_copy(ins)) {
             const int src=xmm(op.ops[last]);
             if (count!=2 || src<0) return false;
-            regs[dst]=regs[src];
+            auto next=regs[src];
+            if (src==1 && next.low.bits==64) next.low.definitions|=secondary();
+            write_xmm(dst,std::move(next),op,bit);
             return true;
         }
         if (same_register(op.ops[first],op.ops[last]) && xmm_write(ins,op.ops,15).zero==15) {
-            regs[dst]={{"0"},true};
+            write_xmm(dst,{{"0"},true},op,bit);
             return true;
         }
         const auto math=float_math(ins.mnemonic,ins.meta.category);
@@ -3070,7 +3088,7 @@ struct FloatState {
             result->typed.clear();
             result->precedence=Atom;
         }
-        regs[dst]={std::move(*result),math.bits==32 && second_zero};
+        write_xmm(dst,{std::move(*result),math.bits==32 && second_zero},op,bit);
         return true;
     }
 };
@@ -3561,6 +3579,7 @@ std::optional<std::string> float_leaf(const Image &image,const FunctionCode &cod
     const auto frame=leaf_frame(code,entry);
     FloatState state(image.sysv_abi());
     state.integers.image=&image;
+    state.watch_secondary=image.sysv_abi() && !code.return_hint.floating_bits();
     if (code.return_hint.floating_bits()) {
         state.types=code.automatic_types.get();
         state.entry=entry;
@@ -3582,8 +3601,12 @@ std::optional<std::string> float_leaf(const Image &image,const FunctionCode &cod
                              ZYDIS_ATTRIB_HAS_BRANCH_TAKEN|ZYDIS_ATTRIB_HAS_BRANCH_NOT_TAKEN))) return {};
         if (ins.mnemonic==ZYDIS_MNEMONIC_RET) {
             const auto &value=state.regs[0].low;
+            // Keep the original exact effect check. The only added
+            // definition bits are observed physical writes to XMM1.
+            const auto covered=value.effects | value.definitions;
+            const auto secondary_only=state.secondary_definitions & ~state.required;
             if (ip!=code.ops.rbegin()->first || ins.operand_count_visible || ins.meta.branch_type!=ZYDIS_BRANCH_TYPE_NEAR ||
-                !value.bits || (value.effects|value.definitions)!=state.required) return {};
+                !value.bits || (covered&~secondary_only)!=state.required || (state.secondary()&~covered)) return {};
             auto &s=state.integers;
             // Reserve the declaration's input names only when assigning
             // ordered read temporaries, including names projected out of GPRs.

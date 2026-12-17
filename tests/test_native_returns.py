@@ -5,6 +5,7 @@ import sys
 import tempfile
 
 from test_native_callsite import run, text
+from test_native_elf import framed
 from test_native_query import program
 
 
@@ -628,6 +629,66 @@ def check_literal_returns(exe, root):
     assert "r8d=7" in text(noted) and "return r8 // copy result" in text(noted), noted
 
 
+def check_secondary_float_result(exe, root):
+    path = root/"coordinates.elf"
+    # No symbols or declaration. The existing unwind fixture supplies the
+    # exact extent; the bytes implement ordinary floating calculations.
+    entry = "f3 0f 1e fa "
+    convert = "f2 48 0f 2a c7 "
+    zero = "66 0f ef c9 "
+    copy = "66 0f 28 cb "
+
+    def views(body):
+        code = bytes.fromhex(entry+body+"c3")
+        data = framed()
+        struct.pack_into("<i", data, 0x334, len(code))
+        data[0x230:0x230+len(code)] = code
+        path.write_bytes(data)
+        return run(exe, path, ["explain 1030", "decompile 1030", "function-asm 1030"])
+
+    # An unaccounted final low-lane write is physical evidence, not
+    # enough to declare a complex result or an ABI prototype.
+    for body, opcode, at in (
+            ("66 0f ef d2 "+zero+"f2 48 0f 2a d7 66 0f 28 c2 ", "pxor", 8),
+            (convert+zero, "pxor", 9),
+            (copy+convert, "movapd", 4),
+            (zero+convert+"f2 0f 58 c1 "+copy, "movapd", 17),
+            (zero+"f3 0f 10 c1 ", "pxor", 4),
+            (zero+"f3 0f 10 ca f3 0f 10 c1 ", "pxor", 4)):
+        brief, full, raw = views(body)
+        for shown in (brief, full):
+            assert not shown["limited"] and "XMM0.f" not in shown["scope"], shown
+            assert "xmm1" in text(shown).lower() and "ret" in text(shown).lower(), shown
+        sites = {row["rva"]: row["text"] for row in raw["lines"]}
+        assert sites[0x1030+at].startswith(opcode+" xmm1"), raw
+
+    # Read-only use of the second bank does not imply a second result.
+    # A same-register copy does not define new low bits. A full observed
+    # use of a prepared value remains eligible as before.
+    for body, expected in (
+            (convert, "f64(i64(arg1))"),
+            ("66 0f 28 c9 "+convert, "f64(i64(arg1))"),
+            (zero+convert+"f2 0f 58 c1 ", "f64(i64(arg1)) + 0.0")):
+        brief, full, _ = views(body)
+        # Detailed mode tests the exact analysis independently of the
+        # ordinary page's existing cost choice on these tiny functions.
+        returned = [line.strip() for line in text(full).splitlines() if line.lstrip().startswith("return ")]
+        assert returned==["return "+expected+";"] and "XMM0.f64" in full["scope"], full
+        assert not brief["limited"], brief
+        if "XMM0.f64" in brief["scope"]:
+            assert text(brief)=="return "+expected, brief
+        else:
+            assert brief["scope"]=="assembly", brief
+            assert "cvtsi2sd xmm0, rdi" in text(brief) and text(brief).endswith("ret"), brief
+
+    # A verified scalar return declaration makes an independent XMM1
+    # clear ordinary scratch, even though these physical bytes are real.
+    from test_native_debug import mixed_record
+    path.write_bytes(mixed_record("scalar_ok", sysv_body=zero+"f2 0f 58 47 08 c3"))
+    typed, = run(exe, path, ["explain 1020"])
+    assert "DWARF f64 total(" in typed["scope"] and text(typed)=="return tax + order->price", typed
+
+
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as tmp:
         check(Path(sys.argv[1]).resolve(), Path(tmp))
@@ -643,4 +704,5 @@ if __name__ == "__main__":
         check_live_copies(Path(sys.argv[1]).resolve(), Path(tmp))
         check_literal_returns(Path(sys.argv[1]).resolve(), Path(tmp))
         check_vector_temporaries(Path(sys.argv[1]).resolve(), Path(tmp))
+        check_secondary_float_result(Path(sys.argv[1]).resolve(), Path(tmp))
     print("[PASS] typed terminal results and preserved return addresses")
