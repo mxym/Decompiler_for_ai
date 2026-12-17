@@ -539,11 +539,33 @@ def check_views(exe, root):
         assert [line["text"].split()[0] for line in assembly["lines"]]==expected, assembly
 
 
+def check_sub_zf_over_disjoint_mov(exe, root):
+    from test_native_large_fields import elf
+
+    path=root/"sub-zf-independent-mov.elf"
+    for payload,test in (
+        ("48 89 f1 48 29 d1 b8 06000000 74 03 48 89 0f 0f 92 47 08 c3", "if (rcx)"),
+        ("89 f1 29 d1 b8 06000000 75 02 89 0f 0f 92 47 08 c3", "if (!ecx)"),
+        ("48 89 f1 48 29 d1 b1 06 74 03 48 89 0f 0f 92 47 08 c3", "if (!ZF)"),
+        ("48 89 f1 48 29 d1 b8 06000000 7a 03 48 89 0f 0f 92 47 08 c3", ""),
+    ):
+        path.write_bytes(elf(bytes.fromhex(payload)))
+        ordinary, raw, detailed = run(exe,path,["explain 3000 40","function-asm 3000","decompile 3000 40"])
+        body=text(ordinary)
+        assert "setb [rdi+8]" in body, body
+        assert any("sub " in r["text"] for r in raw["lines"]), raw
+        if test:
+            assert test in body, (payload,ordinary)
+        else:
+            assert "if (rcx)" not in body and "if (!rcx)" not in body, ordinary
+        assert "if (rcx)" not in text(detailed) and "if (!ecx)" not in text(detailed), detailed
+
+
 if __name__ == "__main__":
     exe = Path(sys.argv[1]).resolve()
     with tempfile.TemporaryDirectory() as folder:
         for check in (check_choices, check_sparse, check_loop_steps, check_float, check_order, check_paired_tests,
-                      check_results, check_latches, check_observers, check_selections,
+                      check_sub_zf_over_disjoint_mov, check_results, check_latches, check_observers, check_selections,
                       check_compact_guards, check_view_ownership, check_scales, check_masks, check_lanes, check_views):
             check(exe, Path(folder))
     print("[PASS] scheduled comparisons, vector lanes, unordered outcomes, aliasing and status users")

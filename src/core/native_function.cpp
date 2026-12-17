@@ -3564,8 +3564,44 @@ std::string flag_predicate(const Image &image,const FunctionCode &code,decltype(
     return result_predicate(writer,j,compact);
 }
 
+// The same completed SUB result remains live through one unrelated MOV.
+const FunctionOp *ordinary_sub_test(const Image &image,const FunctionCode &code,const BodyRow &row) {
+    if (image.project || code.fragment || code.windowed || code.overlap || !code.guard_entries_known() ||
+        !row.op || row.kind!=BodyRowKind::Condition || row.has_action() || row.count!=1 ||
+        row.compact_count!=1 || row.op->comparisons || row.op->compare_back) return nullptr;
+    const auto j=row.op->ins.mnemonic;
+    if (j!=ZYDIS_MNEMONIC_JZ && j!=ZYDIS_MNEMONIC_JNZ) return nullptr;
+    const auto branch=code.ops.find(row.rva);
+    if (branch==code.ops.end() || &branch->second!=row.op || branch==code.ops.begin()) return nullptr;
+    const auto move=std::prev(branch);
+    if (move==code.ops.begin()) return nullptr;
+    const auto sub=std::prev(move);
+    for (auto it=sub;it!=std::next(branch);++it) {
+        const auto &op=it->second;
+        if (op.incoming || op.non_branch_entry || op.remote_label || op.no_return ||
+            (op.ins.attributes&special_prefix) || code.transfers.contains(it->first)) return nullptr;
+        if (it!=branch && std::uint64_t(it->first)+op.ins.length!=std::next(it)->first) return nullptr;
+    }
+    const auto &m=move->second,&w=sub->second;
+    const auto &ms=m.ops[1],&md=m.ops[0],&wd=w.ops[0],&ws=w.ops[1];
+    if (m.ins.mnemonic!=ZYDIS_MNEMONIC_MOV || m.ins.operand_count_visible!=2 ||
+        (m.ins.cpu_flags && (m.ins.cpu_flags->tested || written_flags(*m.ins.cpu_flags))) ||
+        md.type!=ZYDIS_OPERAND_TYPE_REGISTER ||
+        (ms.type!=ZYDIS_OPERAND_TYPE_REGISTER && ms.type!=ZYDIS_OPERAND_TYPE_IMMEDIATE) ||
+        w.ins.mnemonic!=ZYDIS_MNEMONIC_SUB || w.ins.operand_count_visible!=2 ||
+        wd.type!=ZYDIS_OPERAND_TYPE_REGISTER || ws.type!=ZYDIS_OPERAND_TYPE_REGISTER ||
+        wd.size!=ws.size || (wd.size!=32 && wd.size!=64) ||
+        !w.ins.cpu_flags || !(w.ins.cpu_flags->modified&ZYDIS_CPUFLAG_ZF) ||
+        !result_sets_zero_sign(w.ins,w.ops)) return nullptr;
+    const auto dst=full_register(wd.reg.value), overwrite=full_register(md.reg.value);
+    if (dst<ZYDIS_REGISTER_RAX || dst>ZYDIS_REGISTER_R15 ||
+        overwrite<ZYDIS_REGISTER_RAX || overwrite>ZYDIS_REGISTER_R15 ||
+        dst==ZYDIS_REGISTER_RSP || overwrite==ZYDIS_REGISTER_RSP || dst==overwrite) return nullptr;
+    return &w;
+}
+
 std::string render_condition(const Image &image, const FunctionCode &code, const BodyRow &row, bool compact,
-                             ConditionInput input={},bool expression=false) {
+                             ConditionInput input={},bool expression=false,const FunctionOp *proved_sub=nullptr) {
     const auto &op = *row.op;
     auto it = code.ops.find(row.rva);
     if (row.kind==BodyRowKind::LoadedCondition) {
@@ -3615,7 +3651,9 @@ std::string render_condition(const Image &image, const FunctionCode &code, const
                           guard ? opposite(op.ins.mnemonic) : op.ins.mnemonic,compact);
         ++it;
     } else if (!op.comparisons) {
-        result+=flag_predicate(image,code,it,guard ? opposite(op.ins.mnemonic) : op.ins.mnemonic,compact);
+        const auto j=guard ? opposite(op.ins.mnemonic) : op.ins.mnemonic;
+        if (proved_sub) result+=result_predicate(*proved_sub,j,compact);
+        else result+=flag_predicate(image,code,it,j,compact);
         ++it;
     } else if (op.pair!=FunctionOp::Single) {
         const auto cmp=it++;
@@ -5427,7 +5465,13 @@ NativeAnswer body_page(const Image &image, const FunctionCode &code, FunctionBod
             line.text += '\n';
         if (row.indented)
             line.text.append(mode==NativeMode::Explain ? row.indented-unsigned(body.dedent) : 2u*row.indented,' ');
-        const auto &text = render_row(image, code, body, row, mode == NativeMode::Explain);
+        const auto &cached = render_row(image, code, body, row, mode == NativeMode::Explain);
+        std::string condition;
+        if (mode==NativeMode::Explain && !format.terse) {
+            if (const auto *writer=ordinary_sub_test(image,code,row))
+                condition=render_condition(image,code,row,true,{},false,writer);
+        }
+        const auto &text=condition.empty() ? cached : condition;
         const auto append=[&](std::string_view part) {
             if (format.terse && mode==NativeMode::Explain && (row.kind==BodyRowKind::Text || row.conditional()))
                 append_block(line.text,part,!image.project);

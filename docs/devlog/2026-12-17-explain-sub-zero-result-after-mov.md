@@ -1,0 +1,9 @@
+# Name the still-live SUB result at its original zero test
+
+In the stripped FreeType `FT_Matrix_Invert` with entry +0x10550, the original first page shows the determinant formed by `sub rbp,rax` at +0x1057c, followed by `mov eax,6` and the JZ at +0x10584. Ordinary Explain now labels the existing nonzero region `if (rbp)` instead of `if (!ZF)`. It keeps the original subtraction, the disjoint writable EAX, the branch sense and the later call; it does not infer what the PLT call returns or the runtime arithmetic behavior.
+
+This is a final ordinary render projection only, after the existing row selection. Accept only an adjacent exact register SUB and disjoint flag-preserving MOV reaching the same original JZ/JNZ on exact known control flow. Matching physical write width and lack of intervening writes or alternate entry are required. Keep the raw instruction and other users of the subtraction flags unchanged. Detailed Decompile and compact mode are deliberately unchanged.
+
+Reproduce with `dfa LIBFREETYPE --session --json --gpu=off`: `explain 10550`, `next`, `decompile 10550`, `function-asm 10550 80`. The noncompact first page only changes that condition text, with original later pages and raw equal. Repeat compact for an unchanged control. Independent generated ELF bodies cover two branch senses, a live CF observer and unsupported aliases or parity. Registered `native_predicates` retains both the original arithmetic instruction and later CF consumer. No analyzed target was executed.
+
+Linux GCC14 Release CPU suite passed 52/52 with zero skips, including the registered ELF controls. JUnit SHA256 `ef737739b41de4aa6695d716d1fadbbe7918b71365422a8c3eda443511f32fb4`. The matching local build-only compatibility shim was not committed. No Windows runtime, GPU or speed claim. Independent rollback: revert this commit.
