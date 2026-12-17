@@ -414,12 +414,98 @@ bool direct_zero_extension(const FunctionCode &code,const LeafFrame &frame,
     return next==*code.bound;
 }
 
+// Preserve a dead EAX load only in a small, complete Win64 integer leaf.
+// The second read must be from the same intact incoming DWORD slot.
+// Reject a frame, extra memory, a discovered alternate entry, a call,
+// an alias, or a partial definition.
+bool dead_win64_stack_read(const Image &image,const FunctionCode &code,std::uint32_t entry,const Project &types) {
+    if (image.sysv_abi() || !windows_user_subsystem(image.pe.subsystem) ||
+        (image.has_entry() && image.pe.entry_rva==entry) || code.ops.size()<3 || code.ops.size()>12 ||
+        !types.typed(entry) || types.mixed_read_names() || types.return_width(entry)!=32 ||
+        code.ops.begin()->first!=entry || code.fragment || code.windowed || code.overlap || code.has_targets ||
+        code.back_edge || code.resume_rva || !code.partial.empty() || !code.transfers.empty() ||
+        !code.jumps.empty() || !code.switches.empty()) return false;
+    const auto reg32=[](ZydisRegister r) {
+        const auto s=slot(r);
+        return s && *s<7 && ZydisRegisterGetWidth(ZYDIS_MACHINE_MODE_LONG_64,r)==32;
+    };
+    const auto eax=[](ZydisRegister r) {
+        return ZydisRegisterGetLargestEnclosing(ZYDIS_MACHINE_MODE_LONG_64,r)==ZYDIS_REGISTER_RAX;
+    };
+    const auto address_reg=[](ZydisRegister r) {
+        if (r==ZYDIS_REGISTER_NONE) return true;
+        const auto s=slot(r);
+        return s && *s<7;
+    };
+    std::uint64_t next=entry;
+    std::int64_t incoming=0;
+    unsigned reads=0;
+    bool live_eax=false;
+    for (const auto &[ip,op]:code.ops) {
+        const auto &ins=op.ins;
+        const auto m=ins.mnemonic;
+        if (ip!=next || op.incoming || op.non_branch_entry || op.no_return ||
+            ins.address_width!=64 || ins.encoding!=ZYDIS_INSTRUCTION_ENCODING_LEGACY ||
+            (ins.raw.prefix_count && (ins.raw.prefix_count!=1 ||
+                                      (ins.raw.prefixes[0].value&0xf0)!=0x40))) return false;
+        next+=ins.length;
+        if (m==ZYDIS_MNEMONIC_RET)
+            return ip==code.ops.rbegin()->first && ins.length==1 && !ins.operand_count_visible &&
+                   ins.meta.branch_type==ZYDIS_BRANCH_TYPE_NEAR && (!code.bound || next==*code.bound) &&
+                   reads==2 && !live_eax;
+        if (ins.operand_count_visible!=2 ||
+            (m!=ZYDIS_MNEMONIC_MOV && m!=ZYDIS_MNEMONIC_LEA &&
+             m!=ZYDIS_MNEMONIC_ADD && m!=ZYDIS_MNEMONIC_XOR)) return false;
+        const auto &dst=op.ops[0], &src=op.ops[1];
+        if (dst.type!=ZYDIS_OPERAND_TYPE_REGISTER || !reg32(dst.reg.value)) return false;
+        bool sees_eax=false;
+        if (m==ZYDIS_MNEMONIC_LEA) {
+            if (src.type!=ZYDIS_OPERAND_TYPE_MEMORY || src.mem.type!=ZYDIS_MEMOP_TYPE_AGEN ||
+                !address_reg(src.mem.base) || !address_reg(src.mem.index)) return false;
+            sees_eax=eax(src.mem.base) || eax(src.mem.index);
+        } else if (src.type==ZYDIS_OPERAND_TYPE_REGISTER && reg32(src.reg.value)) {
+            sees_eax=eax(src.reg.value);
+        } else {
+            if ((m!=ZYDIS_MNEMONIC_MOV && m!=ZYDIS_MNEMONIC_ADD) ||
+                !frame_slot(src,ins.address_width) || src.mem.base!=ZYDIS_REGISTER_RSP ||
+                src.actions!=ZYDIS_OPERAND_ACTION_READ || src.size!=32) return false;
+            const auto offset=src.mem.disp.value;
+            if (offset<40 || offset>64*8 || offset%8) return false;
+            if (!reads) {
+                if (ip!=entry || m!=ZYDIS_MNEMONIC_MOV || dst.reg.value!=ZYDIS_REGISTER_EAX) return false;
+                const auto arg=types.parameter(entry,static_cast<unsigned>(offset/8-1));
+                if (arg.name.empty() || arg.bits!=32 || arg.reference || image.vectorcall_entry(entry)) return false;
+                // A stack-neutral export may legitimately lack unwind data.
+                // Do not infer the incoming RSP from a declaration alone.
+                if (!code.bound && image.export_aliases(entry).empty()) return false;
+                for (unsigned i=0;;++i) {
+                    const auto name=types.parameter(entry,i).name;
+                    if (name.empty()) break;
+                    if (name=="entry_rsp") return false; // Reserved by the physical read below.
+                }
+                incoming=offset;
+            } else if (offset!=incoming || reads!=1) return false;
+            ++reads;
+        }
+        if (ip==entry) {
+            if (reads!=1) return false;
+            live_eax=true;
+        } else if (live_eax) {
+            if (sees_eax || (eax(dst.reg.value) && m!=ZYDIS_MNEMONIC_MOV && m!=ZYDIS_MNEMONIC_LEA))
+                return false;
+            if (eax(dst.reg.value)) live_eax=false;
+        }
+    }
+    return false;
+}
+
 struct State {
     // SysV numbers integer/pointer slots independently of the SSE inputs.
     // Stack offsets alone cannot determine a source argument ordinal.
     bool sysv;
     bool return_order=false;
-    unsigned stack_reads=0; // Win64 stack arguments do not carry individual read markers.
+    unsigned stack_reads=0;
+    bool dead_stack_read=false; // Only the first of two verified Win64 incoming reads can be unused.
     std::array<Value, 9> regs;
     std::optional<Comparison> cmp;
     unsigned comparisons=0;
@@ -514,6 +600,9 @@ void write_reg(Value &old, Value value, unsigned bits) {
     }
     old = std::move(value);
 }
+// Each load has its own identity, even when two operands use the same address.
+// Keep the marker short until the final expression and its ordering are known.
+std::string read_marker(std::size_t i) { return "@read@"+std::to_string(i); }
 std::optional<Value> operand(const State &s, const ZydisDecodedOperand &op, unsigned bits) {
     if (op.type == ZYDIS_OPERAND_TYPE_REGISTER)
         return read_reg(s, op.reg.value);
@@ -524,7 +613,9 @@ std::optional<Value> operand(const State &s, const ZydisDecodedOperand &op, unsi
         op.mem.segment == ZYDIS_REGISTER_SS && op.mem.disp.value >= 40 && !(op.mem.disp.value % 8) &&
         op.size && op.size <= 64) {
         const auto index=op.mem.disp.value/8;
-        Value arg{"arg"+std::to_string(index),64};
+        // Replace the atom, not the narrowed value: an i32 input may
+        // still need its u32 cast when the result is returned directly.
+        Value arg{s.dead_stack_read ? read_marker(s.reads.size()) : "arg"+std::to_string(index),64};
         if (s.shift_names && index<=UINT32_MAX)
             arg.mark_input(s.shift_names->parameter(s.entry,static_cast<unsigned>(index-1)).bits);
         return narrow(std::move(arg),op.size);
@@ -1090,14 +1181,16 @@ bool guarded_byte_return(const FunctionCode &code,const Image &image,const Proje
     return g<h || g-h>=load.ops[1].size/8;
 }
 
-// Each load has its own identity, even when two operands use the same address.
-// Keep the marker short until the final expression and its ordering are known.
-std::string read_marker(std::size_t i) { return "@read@"+std::to_string(i); }
 std::optional<Value> read_value(State &s,const FunctionOp &op,unsigned index,unsigned width,std::uint32_t ip) {
     const auto &v=op.ops[index];
     if (v.type!=ZYDIS_OPERAND_TYPE_MEMORY) return operand(s,v,width);
     if (auto arg=operand(s,v,width)) {
         ++s.stack_reads;
+        if (s.dead_stack_read) {
+            const auto offset=v.mem.disp.value;
+            s.reads.push_back({ip,s.reads.empty() ? "mem32[entry_rsp + "+std::to_string(offset)+"]" :
+                                                   "arg"+std::to_string(offset/8)});
+        }
         return arg;
     }
     if (s.reads.size()>=8 || v.mem.type!=ZYDIS_MEMOP_TYPE_MEM ||
@@ -1180,7 +1273,7 @@ bool bind_prefix(const State &s,std::size_t first,std::size_t count,std::vector<
                 used=true;
             }
         }
-        if (!used) return false;
+        if (!used && !(s.dead_stack_read && i==0)) return false;
     }
     return true;
 }
@@ -3236,6 +3329,12 @@ std::optional<std::string> leaf_return(FunctionCode &code, std::uint32_t entry,b
     state.restore=frame.restore;
     state.early_restore=frame.early_restore;
     state.image=image;
+    if (image && types && declared_width==32 && frame.body==entry &&
+        dead_win64_stack_read(*image,code,entry,*types)) {
+        state.dead_stack_read=true;
+        // Keep the first read explicit even though EAX is later overwritten.
+        state.eager_reads=1;
+    }
     state.high_word=types && high_word_result(code,frame,entry,declared_width,*types,sysv);
     // Limit stack parameter names to complete, unframed integer leaves.
     // The evaluator rejects calls, stores and writes to RSP. Its use
@@ -3486,6 +3585,10 @@ std::optional<std::string> float_leaf(const Image &image,const FunctionCode &cod
             if (ip!=code.ops.rbegin()->first || ins.operand_count_visible || ins.meta.branch_type!=ZYDIS_BRANCH_TYPE_NEAR ||
                 !value.bits || (value.effects|value.definitions)!=state.required) return {};
             auto &s=state.integers;
+            // Reserve the declaration's input names only when assigning
+            // ordered read temporaries, including names projected out of GPRs.
+            s.input_names=state.types;
+            s.entry=state.entry;
             if (state.ordered && !s.reads.empty()) s.eager_reads=s.reads.size()-1;
             auto text=finish_reads(s,value.text,ip,&fields);
             if (text) result={value.bits,state.file_constants};

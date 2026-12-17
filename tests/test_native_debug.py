@@ -841,6 +841,8 @@ def mixed_record(issue=None, win=False, sysv_body=None):
     pointer = len(info)
     info += b"\x05" + u32(record)
     body = bytes.fromhex("f2 0f 58 47 08 c3" if leaf else "8b 47 04 01 f0 c3")
+    if leaf and sysv_body is not None:
+        body = bytes.fromhex(sysv_body)
     if sysv_stack:
         reference = len(info)
         info += b"\x0a" + u32(record)
@@ -863,11 +865,17 @@ def mixed_record(issue=None, win=False, sysv_body=None):
     def param(name, ref, expr):
         info.extend(b"\x07" + name + b"\0" + u32(ref) + bytes([len(expr)]) + expr)
 
-    param(b"v1" if issue == "scalar_collision" else b"tax", single if issue == "scalar_input" else wide, b"\x61")
-    param(b"arg2" if issue == "scalar_collision" else b"order", pointer, b"\x51" if win else b"\x55")
-    param(b"fee", single, {"duplicate": b"\x61", "piece": b"\x62\x93\x04",
-                           "missing": b"", "dense": b"\x62"}.get(issue, b"\x63" if win else b"\x62"))
-    param(b"units", scalar, b"\x51" if issue == "gpr" else (b"\x59" if win else b"\x54"))
+    if issue == "scalar_gprs":
+        param(b"v1", pointer, b"\x55")
+        param(b"v3", pointer, b"\x54")
+    else:
+        tax = b"v1" if issue in ("scalar_collision", "scalar_reserved") else b"tax"
+        fee = b"v2" if issue == "scalar_reserved" else b"fee"
+        param(tax, single if issue == "scalar_input" else wide, b"\x61")
+        param(b"arg2" if issue == "scalar_collision" else b"order", pointer, b"\x51" if win else b"\x55")
+        param(fee, single, {"duplicate": b"\x61", "piece": b"\x62\x93\x04",
+                               "missing": b"", "dense": b"\x62"}.get(issue, b"\x63" if win else b"\x62"))
+        param(b"units", scalar, b"\x51" if issue == "gpr" else (b"\x59" if win else b"\x54"))
     if issue == "variadic":
         info += b"\x08"
     if issue == "stack":
@@ -1361,6 +1369,71 @@ def method(issue=None, win=False):
     return data
 
 
+def check_integer_locations(exe, path, env, query):
+    # Two ordinary u32 functions with no locals. Each parameter has a
+    # direct location, an optional complex expression, or no location.
+    normal = (b"\x55", b"\x54", b"\x51", b"\x52")  # RDI, RSI, RDX, RCX
+    default_body = bytes.fromhex("8d 04 7f 01 f0 c3")  # 3*EDI + ESI
+    shifted_body = bytes.fromhex("8d 04 49 01 d0 c3")  # 3*ECX + EDX
+
+    def pair(body, locations):
+        abbrev = bytes((
+            1, 0x11, 1, 0, 0,
+            2, 0x24, 0, 0x0b, 11, 0x3e, 11, 0, 0,
+            3, 0x2e, 1, 3, 8, 0x49, 19, 0x11, 1, 0x12, 6, 0, 0,
+            4, 5, 0, 3, 8, 0x49, 19, 2, 24, 0, 0,
+            5, 5, 0, 3, 8, 0x49, 19, 0, 0, 0))
+        info = bytearray(struct.pack("<IHBBIB", 0, 5, 1, 8, 0, 1))
+        scalar = u32(len(info))
+        info += b"\x02\x04\x07"
+        for va, name, regs in ((0x401020, b"add_tax", locations), (0x401030, b"refund", normal)):
+            info += b"\x03" + name + b"\0" + scalar + struct.pack("<QI", va, 6)
+            for arg, expr in zip((b"units", b"duty", b"prior", b"credit"), regs):
+                info += bytes([5 if expr is None else 4]) + arg + b"\0" + scalar
+                if expr is not None:
+                    info += bytes([len(expr)]) + expr
+            info += b"\0"
+        info += b"\0"
+        info[:4] = u32(len(info)-4)
+        data = with_elf({".debug_abbrev": abbrev, ".debug_info": info})
+        data[0x220:0x229] = body + b"\x90"*3
+        data[0x230:0x236] = default_body
+        for at in (0x440, 0x540):
+            struct.pack_into("<Q", data, at, len(body))
+        return data
+
+    shifted = pair(shifted_body, (b"\x52", b"\x51", b"\x58", b"\x59"))
+    path.write_bytes(shifted)
+    cmds = ("explain 1020\nfunction-asm 1020\nexplain 1030\ndecompile 1020\n"
+            "fields 1020\nexplain 1020 1 1\nexplain 1030\nexplain 1020\n")
+    output = subprocess.check_output([exe, path, "--session"], env=env, input=cmds.encode(), timeout=30)
+    first, raw, neighbor, full, fields, page, after, last = map(json.loads, output.splitlines())
+    expected = "return u32(units * 3 + duty)"
+    assert neighbor == after and neighbor["lines"] == [{"rva": 0x1030, "text": expected}], neighbor
+    assert "DWARF u32 refund(" in neighbor["scope"] and "EAX result" in neighbor["scope"], neighbor
+    assert [line["rva"] for line in raw["lines"]] == [0x1020, 0x1023, 0x1025], raw
+    assert "rcx" in raw["lines"][0]["text"] and "add eax, edx" == raw["lines"][1]["text"], raw
+    for answer in (first, full):
+        assert answer["lines"] == raw["lines"] and not answer["limited"], answer
+        assert "input locations conflict" in answer["scope"] and "assumes" not in answer["scope"], answer
+    assert first == last and page["limited"] and page["lines"] == raw["lines"][1:2], page
+    assert "DWARF u32 add_tax(" in fields["scope"] and "conflict" not in fields["scope"], fields
+
+    # A conflicting second parameter is sufficient; unrelated inputs may
+    # be optimized away. Missing or fragmented evidence alone is not.
+    second = pair(bytes.fromhex("8d 04 7f 01 d0 c3"), (b"\x55", b"\x51", None, None))
+    assert query(second)["lines"] == query(second, "--function-asm=1020")["lines"]
+    unclear = pair(default_body, (None, b"\x5a\x93\x02\x93\x02", b"\xa3\x01\x58\x9f", b"\x52"))
+    assert query(unclear)["lines"] == [{"rva": 0x1020, "text": expected}]
+    # The local input evidence does not change callers or user declarations.
+    unlocated = pair(shifted_body, (None,)*4)
+    assert query(shifted, "--explain=1000") == query(unlocated, "--explain=1000")
+    override = path.with_suffix(".dfa")
+    override.write_text("1020 u32 manual(u32 a, u32 b, u32 fee, u32 base)\n")
+    answer = query(shifted, "--explain=1020", "--project="+str(override))
+    assert "base * 3 + fee" in str(answer["lines"]) and "DWARF" not in answer["scope"], answer
+
+
 def check_units(exe, path, env):
     # Each unit has the same relative DIE offsets but names its own
     # routine and member. Alternate, evict and revisit units in one session.
@@ -1412,6 +1485,7 @@ def check(exe, root):
         out = subprocess.check_output([exe, path, option, "--json", *extra], env=env, timeout=30)
         return json.loads(out)
 
+    check_integer_locations(exe, path, env, query)
     for issue in (None, "pointer", "packed", "unsigned"):
         answer = query(packed_win64(issue))
         src = "Point* src" if issue == "pointer" else ""
@@ -1611,6 +1685,40 @@ def check(exe, root):
                            ("input", "xmm0.f64 + order->price"), ("collision", "xmm0.f64 + f64[arg1 + 8]")):
         answer = query(mixed_record("scalar_"+case))
         assert expected in str(answer["lines"]), (case, answer)
+
+    # Two reads force a temporary for the rounded sum. SysV projects
+    # floating inputs out of the integer slots, not out of the declaration.
+    ordered = "f2 0f 58 07 f2 0f 5c 47 08 c3"
+    raw = None
+    for case, tax, fee, temp, price in (
+            ("ok", "tax", "fee", "v1", "order->price"),
+            ("collision", "v1", "fee", "v2", "f64[arg1 + 8]"),
+            ("reserved", "v1", "v2", "v3", "order->price")):
+        data = mixed_record("scalar_"+case, sysv_body=ordered)
+        answer = query(data)
+        assert f"f64 {tax}@xmm0" in answer["scope"] and f"f32 {fee}@xmm1" in answer["scope"], answer
+        first = "xmm0.f64" if tax == "v1" else tax
+        assign = f"{temp} = {first} + f64[arg1]"
+        result = f"return {temp} - {price}"
+        assert answer["lines"] == [{"rva": 0x1020, "text": assign+"\n"+result}], answer
+        page = query(data, "--explain=1020", "--native-skip=1", "--native-limit=1")
+        assert page["lines"] == [{"rva": 0x1024, "text": result}], page
+        full = query(data, "--decompile=1020")
+        assert full["lines"] == [{"rva": 0x1020, "text": assign+";\n"+result+";"}], full
+        asm = query(data, "--function-asm=1020")["lines"]
+        assert [(r["rva"], r["text"].split()[0]) for r in asm] == [
+            (0x1020, "addsd"), (0x1024, "subsd"), (0x1029, "ret")], asm
+        assert raw is None or asm == raw, asm
+        raw = asm
+
+    # A floating result with only integer-register inputs uses the
+    # contiguous parameter list, not the mixed input mask. Keep its gap.
+    data = mixed_record("scalar_gprs", sysv_body="f2 0f 10 47 08 f2 0f 5c 46 08 c3")
+    answer = query(data)
+    assert "f64 total(Order* v1, Order* v3)" in answer["scope"], answer
+    assert answer["lines"] == [{"rva": 0x1020, "text":
+                                 "v2 = f64[arg1 + 8]\nreturn v2 - f64[arg2 + 8]"}], answer
+
     for kind in (None, "reference"):
         mixed = mixed_record(kind)
         answer = query(mixed)

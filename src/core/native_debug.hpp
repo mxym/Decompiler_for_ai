@@ -114,6 +114,8 @@ public:
         struct Cfa { std::uint32_t ip,bytes; };
         std::vector<Cfa> cfa;
         std::uint32_t frame=0,saved=0;
+        // Current body only. Never infer a replacement ABI from locations.
+        bool input_conflict=false;
         std::vector<Slot> slots;
         std::vector<Register> registers;
         std::map<std::uint32_t,std::vector<Field>> pointees;

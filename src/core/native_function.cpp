@@ -5919,6 +5919,52 @@ void forwarded_fields(const Image &image,const Project &types,FunctionCode &pare
     parent.field_scope+=incomplete;
     Project::compact_unions(out);
 }
+
+// A scalar CALL row has its own instruction address until rows are grouped.
+// Argument projection may have rewritten the label as if it were a caller
+// operand. Use the decoded target and explicit project for that token alone;
+// don't touch the cached expressions, ABI evidence or argument list.
+bool append_scalar_call(std::string &out,const Project &project,std::uint32_t entry,const FunctionCode &code,
+                        std::span<const NativeLine> rows,const NativeLine &row) {
+    std::string_view rhs=row.text;
+    const bool binding=rhs.starts_with('v');
+    if (binding) {
+        if (rhs.size()<2 || rhs[1]<'1' || rhs[1]>'9') return false;
+        const auto end=rhs.find_first_not_of("0123456789",1);
+        if (end==rhs.npos || !rhs.substr(end).starts_with(" = ")) return false;
+        rhs.remove_prefix(end+3);
+    }
+    // Only an independent call or a single SSA binding, not an expression.
+    const auto close=binding ? ").rax" : ")";
+    if (!rhs.starts_with("call(+0x") || !rhs.ends_with(close) || rhs.find("call(",1)!=rhs.npos ||
+        code.fragment || code.overlap || !code.partial.empty()) return false;
+    const auto it=code.ops.find(row.rva);
+    if (it==code.ops.end()) return false;
+    const auto &op=it->second;
+    if (!op.direct || op.linked() || op.no_return || op.ins.mnemonic!=ZYDIS_MNEMONIC_CALL ||
+        op.ins.meta.branch_type!=ZYDIS_BRANCH_TYPE_NEAR || !op.ins.raw.imm[0].is_relative ||
+        op.ins.operand_count_visible!=1 || op.ops[0].type!=ZYDIS_OPERAND_TYPE_IMMEDIATE) return false;
+    const auto name=project.label(*op.direct);
+    if (!name.starts_with("arg") || name.size()<4 || name[3]<'1' || name[3]>'9') return false;
+    unsigned slot;
+    const auto last=name.data()+name.size();
+    const auto [end,ec]=std::from_chars(name.data()+3,last,slot);
+    if (ec!=std::errc{} || end!=last || project.resolve(name)!=op.direct) return false;
+    const auto input=project.parameter(entry,slot-1);
+    if (input.name.empty() || input.reference || input.name==name) return false;
+    const auto head="call(+0x"+hex_rva(*op.direct)+" ";
+    if (!rhs.starts_with(head)) return false;
+    rhs.remove_prefix(head.size());
+    if (!rhs.starts_with(input.name)) return false;
+    const auto offset=row.text.size()-rhs.size();
+    rhs.remove_prefix(input.name.size());
+    if ((!rhs.starts_with(", ") && rhs!=close) ||
+        std::count_if(rows.begin(),rows.end(),[&](const auto &r){return r.rva==row.rva;})!=1) return false;
+    out.append(row.text,0,offset);
+    out+=name;
+    out+=rhs;
+    return true;
+}
 } // namespace
 
 // A cleanup entry must be separate from every decoded normal instruction,
@@ -5934,6 +5980,65 @@ static bool separate_cleanup(const FunctionCode &code,const ExceptionPaths &path
         if (path.entry-ip<op.ins.length) return false;
     }
     return true;
+}
+
+// A successful call_result is still in the integer evaluator's grammar:
+// a single call binding, ordered read bindings, then the return. Reserve
+// caller names before argN is substituted, never in formatted pseudo-C.
+// Keep the entire callee spelling out of the operand walk, just as
+// Project::name_values does for its original "v0 = " binding.
+static std::string prepare_call_names(const Project &types,std::uint32_t start,std::span<NativeLine> rows) {
+    using View=std::string_view;
+    if (rows.size()<2 || types.mixed_read_names() || !rows.back().text.starts_with("return ")) return {};
+    std::vector<View> reserved;
+    for (unsigned i=0;;++i) {
+        const auto name=types.parameter(start,i).name;
+        if (name.empty()) break;
+        if (name.size()>1 && name.front()=='v' && name[1]>='0' && name[1]<='9') reserved.push_back(name);
+    }
+    if (reserved.empty()) return {};
+    const auto taken=[&](View name){return std::find(reserved.begin(),reserved.end(),name)!=reserved.end();};
+    bool collision=false;
+    const auto count=rows.size()-1;
+    for (std::size_t i=0;i<count;++i) {
+        const auto key="v"+std::to_string(i);
+        if (!rows[i].text.starts_with(key+(i ? " = mem" : " = "))) return {};
+        collision|=taken(key);
+    }
+    if (!collision) return {};
+    auto &binding=rows.front().text;
+    const auto open=binding.find('(');
+    if (open==View::npos || open<=5 || open!=binding.rfind('(') || !binding.ends_with(')')) return {};
+    reserved.push_back(View(binding).substr(5,open-5));
+    std::map<std::string,std::string,std::less<>> names;
+    unsigned next=0;
+    for (std::size_t i=0;i<count;++i) {
+        auto &name=names["v"+std::to_string(i)];
+        do {name="v"+std::to_string(next++);} while (taken(name));
+    }
+    // These operands are from evaluate_call_tail, before field, parameter
+    // or comment rendering. Replace complete generated IDs in one pass;
+    // a relocated v0 must not be relocated again as an original v1.
+    constexpr View word="_0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ";
+    for (auto &row:rows.subspan(1)) {
+        auto &text=row.text;
+        for (auto pos=text.find_first_of(word);pos!=text.npos;pos=text.find_first_of(word,pos)) {
+            const auto tail=View(text).substr(pos);
+            const auto token=tail.substr(0,tail.find_first_not_of(word));
+            const auto it=names.find(token);
+            if (it==names.end()) pos+=token.size();
+            else {
+                text.replace(pos,token.size(),it->second);
+                pos+=it->second.size();
+            }
+        }
+    }
+    if (names.at("v0")=="v0") return {};
+    // Keep the raw call target, not a prefix re-discovered after rewriting.
+    // Only its generated argument list needs the normal substitutions.
+    auto prefix=names.at("v0")+binding.substr(2,open-1);
+    binding.erase(0,open+1);
+    return prefix;
 }
 
 NativeAnswer explain_function(const Image &image, std::uint32_t start, std::optional<std::uint32_t> end,
@@ -5995,6 +6100,12 @@ NativeAnswer explain_function(const Image &image, std::uint32_t start, std::opti
         if (const auto *info=code.automatic_types ? code.automatic_types.get() : types) info->bind(image,start,code);
         code.types_checked=true;
     }
+    // Dropping only the names would still number the registers as SysV
+    // arguments, despite direct evidence against that order.
+    if ((mode==NativeMode::Explain || mode==NativeMode::Decompile) && code.automatic_types &&
+        code.automatic_types->local_variables().input_conflict)
+        return assembly_page(fmt,image,code,scope+"; DWARF input locations conflict with SysV",
+                             limit,skip,recent!=nullptr,recent);
     if (code.automatic_types) {
         types=code.automatic_types.get();
         scope.append("; ").append(types->description());
@@ -6086,8 +6197,11 @@ NativeAnswer explain_function(const Image &image, std::uint32_t start, std::opti
         }
         if (!leaf && !width && !fp_width)
             fields=field_stores(code,start,image.sysv_abi(),image.project ? nullptr : &compact_fields);
-        if (!no_result && !fp_width && !leaf && fields.empty())
+        bool projected_call_result=false;
+        if (!no_result && !fp_width && !leaf && fields.empty()) {
             leaf=call_result(image,code,start,fields,width);
+            projected_call_result=leaf.has_value();
+        }
         if (!no_result && !fp_width && !leaf && fields.empty())
             leaf=scalar_flow(image,code,start,width,fields,compact_fields);
         if (leaf && width<64) narrow_result=width;
@@ -6098,8 +6212,11 @@ NativeAnswer explain_function(const Image &image, std::uint32_t start, std::opti
             compact_fields.clear();
             float_result={};
         }
-        if (types && pointer_return.empty() && !float_result.bits)
+        if (types && pointer_return.empty() && !float_result.bits) {
+            const auto prefix=projected_call_result && leaf ? prepare_call_names(*types,start,fields) : std::string{};
             types->name_values(start,code,fields,leaf ? &*leaf : nullptr);
+            if (!prefix.empty()) fields.front().text.insert(0,prefix);
+        }
         if (types && !compact_fields.empty())
             types->name_values(start,code,compact_fields,nullptr);
         if (recent)
@@ -6138,7 +6255,9 @@ NativeAnswer explain_function(const Image &image, std::uint32_t start, std::opti
             for (auto i = first; i < last; ++i) {
                 const auto &text = fields[i].text;
                 if (i > first) line.text += '\n';
-                line.text += text;
+                if (!types || types!=image.project.get() || !compact_fields.empty() ||
+                    !append_scalar_call(line.text,*types,start,code,fields,fields[i]))
+                    line.text += text;
                 if (mode == NativeMode::Decompile && !text.ends_with('{') && !text.ends_with('}'))
                     line.text += text == "ret" ? "();" : ";";
                 if (notes) {
