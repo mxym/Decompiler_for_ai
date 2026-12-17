@@ -6407,18 +6407,23 @@ NativeAnswer explain_function(const Image &image, std::uint32_t start, std::opti
     else if (!body->candidate_bits) scope+=result_scope;
     std::vector<NativeLine> outline;
     const bool overview=format.overview && mode==NativeMode::Explain && !fragment && !skip && limit>=default_native_limit;
+    bool switch_navigation=false;
     if (overview) {
         if (!code.switches.empty())
             outline=switch_outline(code.switches,true,[&](auto ip){return code.ops.contains(ip);},
                                    image.is_elf() ? FlowRange{start,end} : FlowRange{});
-        else if (!assembly && limit==default_native_limit) {
-            if (auto row=rich_cycle(code,*body)) outline.push_back(std::move(*row));
+        switch_navigation=!outline.empty();
+        if (!switch_navigation && !assembly && limit==default_native_limit) {
+            if (auto row=rich_cycle(code,*body,start)) {
+                outline.push_back(std::move(*row));
+                if (auto second=secondary_rich_cycle(*body)) outline.push_back(std::move(*second));
+            }
         }
     }
     const auto count=static_cast<unsigned>(outline.size());
     auto answer = assembly ? assembly_page(fmt, image, code, std::move(scope), limit-count, skip, true, recent, true)
         : body_page(image,code,*body,std::move(scope),mode,limit-count,skip,{count!=0,format.terse},
-                    overview && limit==default_native_limit && (!count || code.switches.empty()));
+                    overview && limit==default_native_limit && !switch_navigation);
     if (count) {
         answer.lines.insert(answer.lines.begin(),std::make_move_iterator(outline.begin()),std::make_move_iterator(outline.end()));
         answer.outline_rows=count;
