@@ -2939,10 +2939,26 @@ NativeAnswer local_query(const Image &image, NativeMode mode, std::uint32_t begi
                     wanted=op.reg.value;
                     break;
                 }
-                if (!origin || origin->expand_operands)
+                if (!origin || origin->expand_operands) {
+                    auto lhs=op.reg.value,rhs=item.op[1].reg.value;
+                    const bool high=wanted>=ZYDIS_REGISTER_AH && wanted<=ZYDIS_REGISTER_BH;
+                    // Each output bit of these operations uses only the
+                    // matching input bits. Keep the wider instruction row,
+                    // but don't turn a low-lane Origin into two full-register
+                    // requests. Other operations keep the old demand.
+                    if (!n && width<op.size && !high && reaches_entry &&
+                        origin && origin->expand_returns && !origin->first_write_only &&
+                        !origin->callee_entry && !origin->operand_inputs &&
+                        (m==ZYDIS_MNEMONIC_AND || m==ZYDIS_MNEMONIC_OR || m==ZYDIS_MNEMONIC_XOR) &&
+                        item.ins.encoding==ZYDIS_INSTRUCTION_ENCODING_LEGACY &&
+                        op.actions==ZYDIS_OPERAND_ACTION_READWRITE && item.op[1].actions==ZYDIS_OPERAND_ACTION_READ &&
+                        op.size==item.op[1].size) {
+                        const auto a=register_part(lhs,width),b=register_part(rhs,width);
+                        if (a==wanted && b!=ZYDIS_REGISTER_NONE) {lhs=a;rhs=b;}
+                    }
                     operand_sources(out,image,begin,previous,history.first(pos),reaches_entry,limit,origin,
-                                    op.reg.value,shift ? "value: " : "lhs: ",item.op[1].reg.value,shift ? "count: " : "rhs: ");
-                else origin->uncertain=true;
+                                    lhs,shift ? "value: " : "lhs: ",rhs,shift ? "count: " : "rhs: ");
+                } else origin->uncertain=true;
                 return out;
             }
             // Three-operand IMUL reads the explicit source and immediate. The

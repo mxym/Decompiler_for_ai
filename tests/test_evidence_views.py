@@ -2192,6 +2192,30 @@ def check(exe, root):
     reordered=query("--decompile=entry")
     assert "rdx = rcx" in str(reordered) and "return 10" not in str(reordered),reordered
 
+    # The low byte of a wide bitwise instruction depends on the two low
+    # input bytes, not on the unrelated high bits left by SETcc.
+    for opcode,name in (("09 d0","or"),("21 d0","and"),("31 d0","xor"),("01 d0","add")):
+        body=bytes.fromhex("83 f9 16 0f 97 c0 41 83 f8 0d 0f 96 c2 "+opcode+" c3")
+        data,_=program([body])
+        path.write_bytes(data)
+        al,eax,ah,raw,again=session(
+            "origin 100f,al\norigin 100f,eax\norigin 100f,ah\nasm 100d 1\norigin 100f,al\n")
+        compare_sites={0x1000,0x1006}
+        assert al==again and not al["limited"],(al,again)
+        assert al["lines"][0]=={"rva":0x100d,"text":name+" eax, edx"},al
+        assert raw["lines"]==[{"rva":0x100d,"text":name+" eax, edx"}],raw
+        for old in (eax,ah):
+            assert [row["rva"] for row in old["lines"]]==[0x100d,0x1003,0x100a],old
+            assert "additional operand sources unresolved" in old["scope"],old
+        if name=="add":
+            assert al==eax,al
+        else:
+            flags=[row for row in al["lines"] if "flags: cmp" in row["text"]]
+            assert {row["rva"] for row in flags}==compare_sites and len(flags)==2,al
+            assert any(row["rva"]==0x1000 and row["text"].startswith("lhs:") for row in flags),al
+            assert any(row["rva"]==0x1006 and row["text"].startswith("rhs:") for row in flags),al
+            assert "unresolved" not in al["scope"],al
+
 
     # A swap must read the opposite input before either output is written.
     data,addr=program([bytes.fromhex("48 87 d1 c3"),bytes.fromhex("87 d1 c3"),
