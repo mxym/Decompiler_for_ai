@@ -18,12 +18,15 @@ struct ReturnPaths {
     std::array<std::uint16_t,256> owner{};
     std::array<NativeLine,depth> branches;
     unsigned mask=0,count=0;
-    bool defined=false;
+    bool defined=false,zero_extend_al=false;
+    enum class Stop { Other, OpaqueSibling };
+    Stop stop=Stop::Other;
     bool taken(unsigned step) const { return mask & (1u<<(depth-1-step)); }
     bool next() {
         mask+=1u<<(depth-count);
         count=0;
-        defined=false;
+        defined=zero_extend_al=false;
+        stop=Stop::Other;
         return mask<(1u<<depth);
     }
 };
@@ -31,6 +34,15 @@ struct OriginCache::Data {
     struct Instruction {
         ZydisDecodedInstruction ins;
         ZydisDecodedOperand op[ZYDIS_MAX_OPERAND_COUNT];
+    };
+    struct LiteralWrite {
+        // Symbolic entry register + offset in a FrameEffect. An exact
+        // path-entry coordinate once materialized in StackHistory.
+        std::uint64_t value=0;
+        std::int64_t offset=0;
+        std::uint32_t writer=0;
+        ZydisRegister base=ZYDIS_REGISTER_NONE;
+        unsigned char bytes=0;
     };
     struct FrameEffect {
         enum Kind { Reset, Convention, Private, DropBase } kind=Reset;
@@ -44,6 +56,14 @@ struct OriginCache::Data {
     static constexpr unsigned call_bits=6,bits=8;
     static unsigned index(std::uint32_t ip,unsigned width) {return (ip*2654435769u)>>(32-width);}
     std::array<Call,1u<<call_bits> calls;
+    struct LiteralMemo {
+        std::uint32_t ip=UINT32_MAX;
+        bool has_bp=false;
+        LiteralWrite literal{};
+    };
+    // An explicit origin query pays for its first proof, not ordinary
+    // frame lookups. A cached empty receipt is a checked negative.
+    std::unique_ptr<std::array<LiteralMemo,1u<<call_bits>> literals;
     // Keep tags together so a first query only touches the instructions
     // it really decodes. Zero is empty, a valid tag is its RVA plus one.
     std::array<std::uint32_t,1u<<bits> tags{};
@@ -54,6 +74,7 @@ OriginCache::~OriginCache()=default;
 
 namespace {
 using Instruction=OriginCache::Data::Instruction;
+using LiteralWrite=OriginCache::Data::LiteralWrite;
 struct Decoder {
     OriginCache::Data *cache=nullptr;
     Decoder()=default;
@@ -335,6 +356,158 @@ struct CallWalk {
     std::array<std::uint32_t,4> entries;
     unsigned remaining=128;
 };
+// A small, query-local witness recorded from the original decoded operations.
+// It records physical read definitions that feed the result, not their values.
+struct LeafReads {
+    enum class Transfer : std::uint8_t { Load, Mov, Or, Multiply, ShiftLeft };
+    struct Step {
+        std::uint32_t ip;
+        std::int32_t displacement;
+        ZydisMnemonic mnemonic;
+        ZydisRegister reg;
+        Transfer transfer;
+        std::uint8_t dst,src,width,operand;
+    };
+    std::array<Step,12> trace;
+    unsigned touched=0,count=0,steps=0;
+    ZydisRegister base=ZYDIS_REGISTER_NONE;
+    bool valid=true;
+    static constexpr unsigned invalid=16;
+    static unsigned index(ZydisRegister reg) {
+        const auto root=parent(reg);
+        return root>=ZYDIS_REGISTER_RAX && root<=ZYDIS_REGISTER_R15 && root!=ZYDIS_REGISTER_RSP
+            ? unsigned(root-ZYDIS_REGISTER_RAX) : invalid;
+    }
+    static std::uint64_t low(unsigned bits) {
+        return bits==64 ? UINT64_MAX : (std::uint64_t{1}<<bits)-1;
+    }
+    bool add(std::uint32_t ip,const Instruction &op) {
+        if (++steps>12) return false;
+        const auto m=op.ins.mnemonic;
+        if (m==ZYDIS_MNEMONIC_RET || m==ZYDIS_MNEMONIC_NOP || m==ZYDIS_MNEMONIC_ENDBR64) return true;
+        if (op.ins.operand_count_visible!=2) return false;
+        const auto &to=op.op[0], &from=op.op[1];
+        if (to.type!=ZYDIS_OPERAND_TYPE_REGISTER || (to.size!=32 && to.size!=64) ||
+            !(to.actions&ZYDIS_OPERAND_ACTION_WRITE) || (to.actions&ZYDIS_OPERAND_ACTION_CONDWRITE)) return false;
+        const auto dst=index(to.reg.value);
+        if (dst==invalid) return false;
+        for (unsigned i=2;i<op.ins.operand_count;++i) {
+            const auto &v=op.op[i];
+            if (v.type!=ZYDIS_OPERAND_TYPE_REGISTER || v.reg.value!=ZYDIS_REGISTER_RFLAGS ||
+                (v.actions&ZYDIS_OPERAND_ACTION_MASK_READ)) return false;
+        }
+        auto step=Step{ip,0,m,to.reg.value,Transfer::Load,static_cast<std::uint8_t>(dst),0,
+                       static_cast<std::uint8_t>(to.size),static_cast<std::uint8_t>(from.size)};
+        if (from.type==ZYDIS_OPERAND_TYPE_MEMORY) {
+            const auto reg=from.mem.base;
+            const auto slot=index(reg);
+            const auto offset=from.mem.disp.value;
+            if ((m!=ZYDIS_MNEMONIC_MOV && m!=ZYDIS_MNEMONIC_MOVSX &&
+                 m!=ZYDIS_MNEMONIC_MOVZX && m!=ZYDIS_MNEMONIC_MOVSXD) ||
+                slot==invalid || (touched&(1u<<slot)) || op.ins.address_width!=64 || reg!=parent(reg) ||
+                from.mem.segment!=ZYDIS_REGISTER_DS || from.mem.index!=ZYDIS_REGISTER_NONE ||
+                (base!=ZYDIS_REGISTER_NONE && base!=reg) ||
+                !(from.actions&ZYDIS_OPERAND_ACTION_READ) || (from.actions&ZYDIS_OPERAND_ACTION_MASK_WRITE) ||
+                (from.size!=8 && from.size!=16 && from.size!=32 && from.size!=64) ||
+                from.size>to.size || (m==ZYDIS_MNEMONIC_MOV && from.size!=to.size) ||
+                offset<0 || offset>INT32_MAX) return false;
+            base=reg;
+            step.displacement=static_cast<std::int32_t>(offset);
+        } else if (from.type==ZYDIS_OPERAND_TYPE_REGISTER) {
+            const auto src=index(from.reg.value);
+            if (src==invalid || from.size!=to.size || !(from.actions&ZYDIS_OPERAND_ACTION_READ)) return false;
+            switch (m) {
+            case ZYDIS_MNEMONIC_MOV: step.transfer=Transfer::Mov; break;
+            case ZYDIS_MNEMONIC_OR: step.transfer=Transfer::Or; break;
+            case ZYDIS_MNEMONIC_IMUL: step.transfer=Transfer::Multiply; break;
+            default: return false;
+            }
+            step.src=static_cast<std::uint8_t>(src);
+        } else if (from.type==ZYDIS_OPERAND_TYPE_IMMEDIATE && m==ZYDIS_MNEMONIC_SHL) {
+            const auto shift=shift_count(op).masked;
+            if (!shift || shift>=to.size) return false;
+            step.transfer=Transfer::ShiftLeft;
+            step.operand=static_cast<std::uint8_t>(shift);
+        } else return false;
+        trace[count++]=step;
+        touched|=1u<<dst;
+        return true;
+    }
+    // A single full physical definition, rooted in an unchanged callee
+    // entry value. No result ABI or signedness is inferred here.
+    const Step *full_entry_copy(ZydisRegister reg) const {
+        if (!valid) return nullptr;
+        const Step *writer=nullptr;
+        unsigned prior=0;
+        const auto target=index(reg);
+        for (unsigned n=0;n<count;++n) {
+            const auto &s=trace[n];
+            if (s.dst==target) {
+                const auto src=s.transfer==Transfer::Load ? index(base) : s.src;
+                if (writer || s.width!=64 || s.operand!=64 || s.mnemonic!=ZYDIS_MNEMONIC_MOV ||
+                    (s.transfer!=Transfer::Mov && s.transfer!=Transfer::Load) ||
+                    src==invalid || src==target || (prior&(1u<<src))) return nullptr;
+                writer=&s;
+            }
+            prior|=1u<<s.dst;
+        }
+        return writer;
+    }
+
+    unsigned live_reads(unsigned result_width) const {
+        std::array<std::uint64_t,16> demand{};
+        demand[0]=low(result_width);
+        unsigned reads=0;
+        for (unsigned i=count;i;) {
+            const auto &s=trace[--i];
+            // A full 32-bit write clears high RAX-family bits. Only the bits
+            // demanded below its true write width can propagate to inputs.
+            const auto bits=demand[s.dst]&low(s.width);
+            demand[s.dst]=0;
+            if (!bits) continue;
+            switch (s.transfer) {
+            case Transfer::Load:
+                if ((bits&low(s.operand)) || s.mnemonic==ZYDIS_MNEMONIC_MOVSX ||
+                    s.mnemonic==ZYDIS_MNEMONIC_MOVSXD) reads|=1u<<i;
+                break;
+            case Transfer::Mov: demand[s.src]|=bits; break;
+            case Transfer::Or: demand[s.dst]|=bits; demand[s.src]|=bits; break;
+            case Transfer::Multiply: {
+                // Demand up to the most significant bit of the requested
+                // modulo-width product; higher factors cannot feed lower bits.
+                const auto prefix=low(std::bit_width(bits));
+                demand[s.dst]|=prefix;
+                demand[s.src]|=prefix;
+                break;
+            }
+            case Transfer::ShiftLeft: demand[s.dst]|=bits>>s.operand; break;
+            }
+        }
+        return reads;
+    }
+    void append(NativeAnswer &out,unsigned limit,std::uint32_t entry,unsigned result_width,
+                std::span<const OriginScan::OperandInput> inputs) const {
+        if (!valid || out.lines.size()>24) return;
+        const auto used=live_reads(result_width);
+        if (std::popcount(used)<2 ||
+            std::none_of(inputs.begin(),inputs.end(),[&](const auto &input) {return input.reg==base;})) return;
+        unsigned existing=0,missing=0;
+        for (unsigned n=0;n<count;++n) if (used&(1u<<n)) {
+            if (std::any_of(out.lines.begin(),out.lines.end(),[&](const auto &row) {return row.rva==trace[n].ip;}))
+                ++existing;
+            else
+                missing|=1u<<n;
+        }
+        if (!existing || out.lines.size()+std::popcount(missing)>limit) return;
+        for (unsigned n=0;n<count;++n) if (missing&(1u<<n)) {
+            const auto &r=trace[n];
+            auto text=std::string("callee operand: ")+ZydisMnemonicGetString(r.mnemonic)+" "+
+                ZydisRegisterGetString(r.reg)+", mem"+std::to_string(r.operand)+"["+ZydisRegisterGetString(base);
+            if (r.displacement) text+="+0x"+hex_rva(static_cast<std::uint32_t>(r.displacement));
+            out.lines.push_back({r.ip,std::move(text)+"]",entry});
+        }
+    }
+};
 struct CallSite {
     std::span<const std::uint32_t> caller;
     std::uint32_t ip;
@@ -345,13 +518,18 @@ struct CallSite {
     unsigned ret=0,tail_count=0,changed=0,defined=0;
     std::int64_t low_sp=0;
     bool returned=false,conditional=false;
+    bool want_linear_eax=false,zero_extend_al=false;
+    // Explicit RSP coordinate only, not a general call or memory summary.
+    bool balance_frame=false;
     ReturnPaths *route=nullptr;
+    LeafReads *leaf_reads=nullptr;
+    bool want_physical_rdx=false;
     CallSite(std::span<const std::uint32_t> prefix,std::uint32_t call,bool from_entry,bool known_frame=false)
         : caller(prefix),ip(call),reaches_entry(from_entry),frame_entry(from_entry || known_frame) {}
 };
 CallEffect call_effect(const Decoder &,const Image &,std::uint32_t,const ZydisDecodedInstruction &,ZydisRegister,
                        unsigned result_bytes=0,CallSite *site=nullptr,CallWalk *walk=nullptr,unsigned depth=0,
-                       bool check_save=false);
+                       bool check_save=false,LiteralWrite *literal=nullptr);
 bool fixed_data_write(const Image &,std::uint32_t,const Instruction &,const ZydisDecodedOperand &);
 struct LeafWrites {
     // Relative to RSP on callee entry. Include the pushed return address.
@@ -368,6 +546,14 @@ bool fixed_memory_update(ZydisMnemonic m) {
     default: return false;
     }
 }
+
+struct StackCallBase {
+    unsigned index=0;
+    ZydisRegister base=ZYDIS_REGISTER_NONE;
+    std::int64_t offset=Frame::unknown;
+    std::int64_t secondary=Frame::unknown;
+    std::int64_t tertiary=Frame::unknown;
+};
 
 struct StackHistory {
     struct Write {
@@ -389,6 +575,16 @@ struct StackHistory {
     std::array<Frame,128> before;
     bool sysv;
     std::array<Write,128> writes;
+    struct CallLiteral {
+        unsigned index=0;
+        LiteralWrite proof{};
+    };
+    static constexpr unsigned literal_limit=8;
+    std::unique_ptr<std::array<CallLiteral,literal_limit>> literals;
+    unsigned literal_count=0;
+    std::unique_ptr<std::array<StackCallBase,literal_limit>> call_bases, dual_bases;
+    unsigned dual_count=0;
+    unsigned base_count=0;
     struct State {
         Frame frame;
         StackRegisters regs;
@@ -397,7 +593,8 @@ struct StackHistory {
     // Supply no caller history. The footprint includes nested return
     // addresses and is relative to RSP immediately before CALL.
     static FrameEffect inspect_call(const Decoder &decoder,const Image &image,std::uint32_t ip,
-                                    const ZydisDecodedInstruction &ins,bool has_sp,bool has_bp) {
+                                    const ZydisDecodedInstruction &ins,bool has_sp,bool has_bp,
+                                    LiteralWrite *literal=nullptr) {
         CallWalk walk;
         CallSite site({},ip,false);
         if (call_effect(decoder,image,ip,ins,ZYDIS_REGISTER_NONE,0,&site,&walk)==CallEffect::Preserved) {
@@ -408,33 +605,59 @@ struct StackHistory {
         if (has_sp && leaf.prove(decoder,image,ip,ins))
             return {FrameEffect::Private,leaf.low-8,leaf.high-leaf.low};
         if (ins.meta.branch_type==ZYDIS_BRANCH_TYPE_NEAR &&
-            call_effect(decoder,image,ip,ins,ZYDIS_REGISTER_RBP)!=CallEffect::Unproved) return {FrameEffect::Convention};
+            call_effect(decoder,image,ip,ins,ZYDIS_REGISTER_RBP,0,nullptr,nullptr,0,false,literal)!=CallEffect::Unproved)
+            return {FrameEffect::Convention};
         return {};
     }
     static FrameEffect frame_effect(const Decoder &decoder,const Image &image,std::uint32_t ip,
-                                    const ZydisDecodedInstruction &ins,const Frame &frame) {
+                                    const ZydisDecodedInstruction &ins,const Frame &frame,
+                                    LiteralWrite *literal=nullptr) {
         const bool has_sp=frame.sp!=Frame::unknown,has_bp=frame.bp!=Frame::unknown;
         if (!has_sp || !decoder.cache || ip==UINT32_MAX)
-            return inspect_call(decoder,image,ip,ins,has_sp,has_bp);
-        auto &slot=decoder.cache->calls[OriginCache::Data::index(ip,OriginCache::Data::call_bits)];
-        if (slot.ip!=ip || slot.has_bp!=has_bp)
-            slot={ip,has_bp,inspect_call(decoder,image,ip,ins,true,has_bp)};
+            return inspect_call(decoder,image,ip,ins,has_sp,has_bp,literal);
+        const auto index=OriginCache::Data::index(ip,OriginCache::Data::call_bits);
+        auto &slot=decoder.cache->calls[index];
+        const bool miss=slot.ip!=ip || slot.has_bp!=has_bp;
+        if (!literal) {
+            if (miss) slot={ip,has_bp,inspect_call(decoder,image,ip,ins,true,has_bp)};
+            return slot.effect;
+        }
+        if (!decoder.cache->literals) decoder.cache->literals=std::make_unique<
+            std::array<OriginCache::Data::LiteralMemo,1u<<OriginCache::Data::call_bits>>();
+        auto &memo=(*decoder.cache->literals)[index];
+        const bool checked=memo.ip==ip && memo.has_bp==has_bp;
+        if (miss) {
+            LiteralWrite found{};
+            slot={ip,has_bp,inspect_call(decoder,image,ip,ins,true,has_bp,checked ? nullptr : &found)};
+            if (!checked) memo={ip,has_bp,found};
+        } else if (!checked) {
+            LiteralWrite found{};
+            // A legacy cache hit may predate the first explicit Origin.
+            // Only replay the old bounded convention walk, never the
+            // two footprint attempts or an already checked receipt.
+            if (slot.effect.kind==FrameEffect::Convention && ins.meta.branch_type==ZYDIS_BRANCH_TYPE_NEAR)
+                call_effect(decoder,image,ip,ins,ZYDIS_REGISTER_RBP,0,nullptr,nullptr,0,false,&found);
+            memo={ip,has_bp,found};
+        }
+        *literal=memo.literal;
         return slot.effect;
     }
     // Advance one instruction in path-entry coordinates. The same transfer
     // handles caller arguments, frame aliases and the ordinary store history.
     static Write advance(const Decoder &decoder,const Image &image,std::uint32_t ip,State &state,
-                         bool allow_abi,bool vector_stores,std::int64_t *operand_slot=nullptr,bool verified_calls=false) {
+                         bool allow_abi,bool vector_stores,std::int64_t *operand_slot=nullptr,bool verified_calls=false,
+                         LiteralWrite *literal=nullptr,StackCallBase *call_base=nullptr) {
         auto &[frame,regs]=state;
         Write w;
         Instruction op;
         if (!decoder.read(image,ip,op) || opaque(op.ins)) {
             frame={Frame::unknown,Frame::unknown,false}; regs={}; w.bytes=-1; return w;
         }
-        return apply(decoder,image,ip,op,state,allow_abi,vector_stores,operand_slot,verified_calls);
+        return apply(decoder,image,ip,op,state,allow_abi,vector_stores,operand_slot,verified_calls,literal,call_base);
     }
     static Write apply(const Decoder &decoder,const Image &image,std::uint32_t ip,const Instruction &op,State &state,
-                       bool allow_abi,bool vector_stores,std::int64_t *operand_slot,bool verified_calls) {
+                       bool allow_abi,bool vector_stores,std::int64_t *operand_slot,bool verified_calls,
+                       LiteralWrite *literal=nullptr,StackCallBase *call_base=nullptr) {
         auto &[frame,regs]=state;
         Write w;
         const auto m=op.ins.mnemonic;
@@ -444,9 +667,42 @@ struct StackHistory {
                 else {frame.sp-=8; w={frame.sp,8,-1};}
                 return w;
             }
+            if (verified_calls) {regs={}; frame.bp=Frame::unknown; return w;}
+            if (call_base && frame.entry_coordinates && frame.sp!=Frame::unknown &&
+                op.ins.mnemonic==ZYDIS_MNEMONIC_CALL && op.ins.length==5 &&
+                op.ins.operand_width==64 && op.ins.meta.branch_type==ZYDIS_BRANCH_TYPE_NEAR &&
+                op.ins.raw.imm[0].is_relative) {
+                const auto di=regs.get(frame,ZYDIS_REGISTER_RDI).slot();
+                const auto si=regs.get(frame,ZYDIS_REGISTER_RSI).slot();
+                if ((di==Frame::unknown)!=(si==Frame::unknown)) {
+                    const auto base=di!=Frame::unknown ? di : si;
+                    if (base>=frame.sp && base<=-2) {
+                        call_base->base=di!=Frame::unknown ? ZYDIS_REGISTER_RDI : ZYDIS_REGISTER_RSI;
+                        call_base->offset=base;
+                    }
+                } else if (di!=Frame::unknown && di>=frame.sp && si>=frame.sp && di<=-4 && si<=-4) {
+                    call_base->base=ZYDIS_REGISTER_RDI;
+                    call_base->offset=di;
+                    call_base->secondary=si;
+                    const auto dx=regs.get(frame,ZYDIS_REGISTER_RDX).slot();
+                    if (dx!=Frame::unknown && dx>=frame.sp && dx<=-4) call_base->tertiary=dx;
+                }
+            }
+            LiteralWrite symbolic;
+            const auto effect=allow_abi ? frame_effect(decoder,image,ip,op.ins,frame,
+                literal && frame.entry_coordinates && frame.sp!=Frame::unknown ? &symbolic : nullptr) : FrameEffect{};
+            if (symbolic.bytes) {
+                const auto base=regs.get(frame,symbolic.base).slot();
+                const auto delta=symbolic.offset;
+                if (base!=Frame::unknown && (delta>=0 ? base<=INT64_MAX-delta : base>=INT64_MIN-delta)) {
+                    const auto start=base+delta;
+                    if (start>=frame.sp && start<=-static_cast<int>(symbolic.bytes)) {
+                        *literal=symbolic;
+                        literal->offset=start;
+                    }
+                }
+            }
             regs={};
-            if (verified_calls) {frame.bp=Frame::unknown; return w;}
-            const auto effect=allow_abi ? frame_effect(decoder,image,ip,op.ins,frame) : FrameEffect{};
             if (effect.bytes>0) {
                 if (frame.sp!=Frame::unknown) w={frame.sp+effect.start,effect.bytes,-1};
                 else w.bytes=-1;
@@ -530,17 +786,49 @@ struct StackHistory {
         return w;
     }
     StackHistory(const Decoder &decoder,const Image &image,std::span<const std::uint32_t> path,bool allow_abi=false,
-                 bool vector_stores=false) : sysv(image.sysv_abi()) {
+                 bool vector_stores=false,bool literal_origin=false,bool dynamic_origin=false,
+                 bool dual_origin=false) : sysv(image.sysv_abi()) {
         State state;
         for (std::size_t i=0;i<path.size();++i) {
             before[i]=state.frame;
-            writes[i]=advance(decoder,image,path[i],state,allow_abi,vector_stores,&before[i].memory);
+            LiteralWrite found;
+            StackCallBase base;
+            writes[i]=advance(decoder,image,path[i],state,allow_abi,vector_stores,&before[i].memory,false,
+                              literal_origin && literal_count<=literal_limit ? &found : nullptr,
+                              (dynamic_origin && base_count<=literal_limit) ||
+                              (dual_origin && dual_count<=literal_limit) ? &base : nullptr);
+            if (base.secondary!=Frame::unknown) {
+                if (dual_origin && dual_count<literal_limit) {
+                    if (!dual_bases) dual_bases=std::make_unique<std::array<StackCallBase,literal_limit>>();
+                    base.index=static_cast<unsigned>(i);
+                    (*dual_bases)[dual_count++]=base;
+                } else if (dual_origin && dual_count==literal_limit) {
+                    ++dual_count; dual_bases.reset();
+                }
+            } else if (base.base!=ZYDIS_REGISTER_NONE && base_count<=literal_limit) {
+                if (base_count==literal_limit) {
+                    ++base_count;call_bases.reset();
+                } else {
+                    if (!call_bases) call_bases=std::make_unique<std::array<StackCallBase,literal_limit>>();
+                    base.index=static_cast<unsigned>(i);
+                    (*call_bases)[base_count++]=base;
+                }
+            }
+            if (!found.bytes) continue;
+            if (literal_count==literal_limit) { ++literal_count; literals.reset(); continue; }
+            if (!literals) literals=std::make_unique<std::array<CallLiteral,literal_limit>>();
+            (*literals)[literal_count++]={static_cast<unsigned>(i),found};
         }
     }
     struct Definition {
         int index=-1;
         std::int64_t argument=0;
         bool reached_start=false;
+        LiteralWrite literal{};
+        int untyped_cover=-1;
+        // The first unresolved write for this byte range, not a writer.
+        int unknown_write=-1;
+        const StackCallBase *dynamic_call=nullptr,*dual_call=nullptr;
     };
     // Win64 home space has an address but no implicit argument value. A
     // callee can pass the coordinate outwards to look for an actual store.
@@ -560,13 +848,91 @@ struct StackHistory {
         if (address%8) text+="+"+std::to_string(address%8);
         return text;
     }
-    Definition find(unsigned pos,std::int64_t start,unsigned bits,bool reaches_entry) const {
+    // Resolve a split word only when its last two writes are adjacent
+    // immediate stores in the same proven frame. Use the existing write
+    // footprints; this never searches beyond those two instructions.
+    std::optional<std::uint16_t> split_word(const Decoder &decoder,const Image &image,
+            std::span<const std::uint32_t> path,unsigned pos,std::int64_t start,
+            std::array<Instruction,2> &stores) const {
+        if (pos<2 || !before[pos].entry_coordinates || before[pos].assumes_call_frame ||
+            before[pos].sp==Frame::unknown || start>-2 ||
+            (start<before[pos].sp && !(sysv && before[pos].sp==0 && start>=-128))) return {};
+        unsigned covered=0;
+        std::uint16_t word=0;
+        for (unsigned i=0;i<2;++i) {
+            const auto at=pos-1-i;
+            const auto &w=writes[at];
+            if (!before[at].entry_coordinates || before[at].assumes_call_frame ||
+                before[at].sp!=before[pos].sp ||
+                w.source!=1 || (w.bytes!=1 && w.bytes!=2) || w.stride_shift ||
+                !w.overlaps(start,start+2)) return {};
+            auto &store=stores[i];
+            if (!decoder.read(image,path[at],store) ||
+                std::uint64_t(path[at])+store.ins.length!=path[at+1] ||
+                store.ins.mnemonic!=ZYDIS_MNEMONIC_MOV ||
+                store.ins.encoding!=ZYDIS_INSTRUCTION_ENCODING_LEGACY ||
+                store.ins.address_width!=64 || store.ins.operand_count!=2 ||
+                store.ins.operand_count_visible!=2 || opaque(store.ins)) return {};
+            const auto &mem=store.op[0],&source=store.op[1];
+            if (mem.type!=ZYDIS_OPERAND_TYPE_MEMORY || mem.mem.type!=ZYDIS_MEMOP_TYPE_MEM ||
+                mem.actions!=ZYDIS_OPERAND_ACTION_WRITE || mem.mem.base!=ZYDIS_REGISTER_RSP ||
+                mem.mem.index!=ZYDIS_REGISTER_NONE || mem.mem.segment!=ZYDIS_REGISTER_SS ||
+                mem.size!=8*w.bytes || source.type!=ZYDIS_OPERAND_TYPE_IMMEDIATE) return {};
+            const unsigned old=covered;
+            for (unsigned b=0;b<2;++b) {
+                const auto delta=start+b-w.address;
+                if (!(covered&(1u<<b)) && delta>=0 && delta<w.bytes) {
+                    covered|=1u<<b;
+                    word|=static_cast<std::uint16_t>(((source.imm.value.u>>(8*delta))&255)<<(8*b));
+                }
+            }
+            if (covered==old || (!i && covered==3)) return {};
+        }
+        return covered==3 ? std::optional{word} : std::nullopt;
+    }
+    Definition find(unsigned pos,std::int64_t start,unsigned bits,bool reaches_entry,
+                    bool literal_calls=false,bool untyped_cover=false,bool xmm_cover=false) const {
         const auto end=start+bits/8;
+        const auto sp=(literal_calls || untyped_cover || xmm_cover) ? before[pos].sp : Frame::unknown;
         while (pos) {
             const auto &w=writes[--pos];
-            if (w.bytes<0) return {};
+            if (literal_calls) literal_calls=before[pos].sp==sp && before[pos].entry_coordinates;
+            if (untyped_cover) untyped_cover=before[pos].sp==sp;
+            if (xmm_cover) xmm_cover=before[pos].sp==sp && before[pos].entry_coordinates &&
+                                     !before[pos].assumes_call_frame;
+            if (w.bytes<0) {
+                // Retain the unknown-write barrier for every other byte.
+                if (literal_calls && literals) for (unsigned i=0;i<literal_count;++i) {
+                    const auto &item=(*literals)[i];
+                    if (item.index==pos && item.proof.bytes*8u==bits && item.proof.offset==start)
+                        return {-1,0,false,item.proof};
+                }
+                Definition unknown;
+                unknown.unknown_write=static_cast<int>(pos);
+                if (literal_calls && call_bases) for (unsigned i=0;i<base_count;++i) {
+                    const auto &item=(*call_bases)[i];
+                    if (item.index==pos) {
+                        unknown.dynamic_call=&item;
+                        break;
+                    }
+                }
+                if (literal_calls && bits==32 && dual_bases) for (unsigned i=0;i<dual_count;++i) {
+                    const auto &item=(*dual_bases)[i];
+                    if (item.index==pos) {
+                        unknown.dual_call=&item;
+                        break;
+                    }
+                }
+                return unknown;
+            }
             if (!w.overlaps(start,end)) continue;
-            if (w.source>=0 && start>=w.address && end<=w.address+w.bytes) return {static_cast<int>(pos),0};
+            if (start>=w.address && end<=w.address+w.bytes) {
+                if (w.source>=0) return {static_cast<int>(pos),0};
+                // Do not look behind a partial, unbounded, or overlapping store.
+                if (((untyped_cover && w.bytes==32) || (xmm_cover && w.bytes==16)) &&
+                    !w.stride_shift && before[pos].memory==w.address)
+                    return {-1,0,false,{},static_cast<int>(pos)};
+            }
             return {};
         }
         if (reaches_entry) return {-1,argument_slot(start,bits),true};
@@ -576,11 +942,11 @@ struct StackHistory {
 // Only the flags read by this consumer have to survive. Keep the original
 // producer address when an intervening MOV has since changed its operands.
 std::optional<NativeLine> flag_producer(const Image &image,const ZydisDecodedInstruction &consumer,
-                                        std::span<const std::uint32_t> history) {
+                                        std::span<const std::uint32_t> history,BranchFlags::ZeroResult *zero=nullptr) {
     BranchFlags flags(consumer);
     auto pending=flags.required;
     for (auto it=history.rbegin();pending && it!=history.rend();++it)
-        pending=flags.scan(image,*it,pending);
+        pending=flags.scan(image,*it,pending,zero);
     if (!pending && !flags.unresolved && flags.writers.size()==1)
         return flags.describe(image,flags.writers.front());
     return {};
@@ -666,15 +1032,18 @@ bool writes_caller_locals(const Decoder &decoder,const Image &image,CallSite &si
     if (!state.frame.entry_coordinates || low==Frame::unknown || low>=0) return false;
     const auto entry=low-8;
     state.frame.sp=entry;
+    bool writes_base=false;
     for (auto ip:leaf) {
         const auto before=state.frame.sp;
-        const auto write=StackHistory::advance(decoder,image,ip,state,false,false,nullptr,true);
+        const auto write=StackHistory::advance(decoder,image,ip,state,false,site.balance_frame,nullptr,true);
         if (write.bytes<0 || state.frame.sp==Frame::unknown || state.frame.sp>entry) return false;
         if (!write.bytes) continue;
         const auto end=write.address+write.bytes;
         const bool own=write.address>=std::min(before,state.frame.sp) && end<=entry;
         if (!own && (write.address<low || end>0)) return false;
+        if (site.balance_frame) writes_base|=write.address==low && write.source>=0 && !write.stride_shift;
     }
+    if (site.balance_frame && (!writes_base || use_unwind || state.frame.assumes_call_frame)) return false;
     site.assumes_frame|=state.frame.assumes_call_frame;
     site.unwind_frame|=use_unwind;
     site.needs_caller_path=false;
@@ -693,6 +1062,270 @@ std::optional<DirectBody> direct_body(const Image &image,std::uint32_t ip,const 
     const auto bound=fn ? std::min<std::size_t>(length,fn->second-start) : image.inferred_length(start,length);
     if (!bound || !image.contiguous_code(start,bound)) return {};
     return DirectBody{start,bound};
+}
+
+// Demand-first, explicit Origin only. The loaded bytes are named at their
+// actual callee instruction, not at function entry or by re-reading memory.
+struct ClosedStackValue {
+    std::uint32_t read,write;
+    ZydisRegister input;
+    unsigned offset;
+    bool swapped;
+};
+
+std::optional<ClosedStackValue> closed_stack_value(const Decoder &decoder,const Image &image,
+    std::uint32_t call_ip,const StackCallBase &base,const Instruction &reload,std::int64_t slot) {
+    if (!image.is_elf() || !image.sysv_abi() || slot<base.offset || slot>-2 ||
+        reload.ins.encoding!=ZYDIS_INSTRUCTION_ENCODING_LEGACY ||
+        reload.ins.mnemonic!=ZYDIS_MNEMONIC_MOVZX || reload.ins.operand_count_visible!=2 ||
+        reload.op[1].type!=ZYDIS_OPERAND_TYPE_MEMORY || reload.op[1].size!=16 ||
+        reload.op[1].mem.base!=ZYDIS_REGISTER_RSP || reload.op[1].mem.index!=ZYDIS_REGISTER_NONE ||
+        !stack_address_operand(reload,reload.op[1])) return {};
+    if (base.offset>INT64_MAX-63 || slot>base.offset+63) return {};
+    const auto disp=slot-base.offset;
+    Instruction call;
+    if (!decoder.read(image,call_ip,call) || opaque(call.ins) ||
+        call.ins.mnemonic!=ZYDIS_MNEMONIC_CALL || call.ins.length!=5 ||
+        call.ins.operand_width!=64 || call.ins.operand_count_visible!=1 ||
+        call.ins.meta.branch_type!=ZYDIS_BRANCH_TYPE_NEAR || !call.ins.raw.imm[0].is_relative ||
+        call_to_next(call.ins)) return {};
+    const auto output=base.base;
+    const auto input=output==ZYDIS_REGISTER_RDI ? ZYDIS_REGISTER_RSI : ZYDIS_REGISTER_RDI;
+    const auto body=direct_body(image,call_ip,call.ins);
+    if (!body || body->size>96) return {};
+    const auto piece=image.runtime_piece(body->start);
+    if (!piece || piece->entry!=body->start || piece->begin!=body->start ||
+        piece->end-body->start!=body->size) return {};
+
+    std::optional<ClosedStackValue> answer;
+    std::uint64_t covered=0;
+    std::uint32_t read=0;
+    unsigned live=0, offset=0;
+    bool swapped=false;
+    for (unsigned off=0,n=0;off<body->size && n<24;++n) {
+        Instruction op;
+        const auto ip=body->start+off;
+        if (!decoder.read(image,ip,op) || op.ins.length>body->size-off || opaque(op.ins) ||
+            op.ins.encoding!=ZYDIS_INSTRUCTION_ENCODING_LEGACY || op.ins.address_width!=64) return {};
+        const auto mn=op.ins.mnemonic;
+        off+=op.ins.length;
+        if (mn==ZYDIS_MNEMONIC_RET)
+            return off==body->size && op.ins.meta.branch_type==ZYDIS_BRANCH_TYPE_NEAR &&
+                !op.ins.operand_count_visible && op.ins.operand_width==64 ? answer : std::nullopt;
+        if (mn==ZYDIS_MNEMONIC_NOP || (n==0 && mn==ZYDIS_MNEMONIC_ENDBR64)) continue;
+        const auto &a=op.op[0], &b=op.op[1];
+        if (op.ins.operand_count_visible!=2) {
+            if (mn==ZYDIS_MNEMONIC_BSWAP && op.ins.operand_count_visible==1 &&
+                a.type==ZYDIS_OPERAND_TYPE_REGISTER && parent(a.reg.value)==ZYDIS_REGISTER_RAX &&
+                a.size==live && (live==32 || live==64)) {swapped=!swapped;continue;}
+            return {};
+        }
+        if (mn==ZYDIS_MNEMONIC_ROL && a.type==ZYDIS_OPERAND_TYPE_REGISTER && a.reg.value==ZYDIS_REGISTER_AX &&
+            b.type==ZYDIS_OPERAND_TYPE_IMMEDIATE && live==16) {
+            const auto count=shift_count(op);
+            if (!count.immediate || count.effective!=8) return {};
+            swapped=!swapped;continue;
+        }
+        if ((mn==ZYDIS_MNEMONIC_MOV || mn==ZYDIS_MNEMONIC_MOVZX) &&
+            a.type==ZYDIS_OPERAND_TYPE_REGISTER && parent(a.reg.value)==ZYDIS_REGISTER_RAX &&
+            b.type==ZYDIS_OPERAND_TYPE_MEMORY && b.mem.base==input && b.mem.index==ZYDIS_REGISTER_NONE &&
+            stack_address_operand(op,b) && b.actions==ZYDIS_OPERAND_ACTION_READ &&
+            (b.size==16 || b.size==32 || b.size==64) &&
+            (mn==ZYDIS_MNEMONIC_MOV ? a.size==b.size : a.size>b.size)) {
+            if (b.mem.disp.value<0 || b.mem.disp.value>=128) return {};
+            read=ip;live=b.size;offset=static_cast<unsigned>(b.mem.disp.value);swapped=false;continue;
+        }
+        if (mn!=ZYDIS_MNEMONIC_MOV || a.type!=ZYDIS_OPERAND_TYPE_MEMORY ||
+            a.actions!=ZYDIS_OPERAND_ACTION_WRITE || a.mem.base!=output ||
+            a.mem.index!=ZYDIS_REGISTER_NONE || !stack_address_operand(op,a) ||
+            b.type!=ZYDIS_OPERAND_TYPE_REGISTER || parent(b.reg.value)!=ZYDIS_REGISTER_RAX ||
+            !live || a.size!=live || b.size!=live) return {};
+        const auto at=a.mem.disp.value;
+        const auto bytes=live/8;
+        if (at<0 || at>64-bytes || base.offset>-at-bytes) return {};
+        const auto mask=((UINT64_C(1)<<bytes)-1)<<at;
+        if (covered&mask) return {};
+        covered|=mask;
+        if (at==disp && live==16) answer=ClosedStackValue{read,ip,input,offset,swapped};
+    }
+    return {};
+}
+
+// Explicit Origin only: the two distinct outgoing slots have exact caller
+// coordinates. Inspect one short local body and retain the input read's
+// physical time, never the mutable image datum or a source ABI result.
+struct ClosedStackRead {std::uint32_t read,source,write;};
+std::optional<ClosedStackRead> closed_dual_stack_read(const Decoder &decoder,const Image &image,
+    std::uint32_t call_ip,const StackCallBase &base,const Instruction &reload,std::int64_t slot) {
+    if (reload.ins.encoding!=ZYDIS_INSTRUCTION_ENCODING_LEGACY ||
+        reload.ins.mnemonic!=ZYDIS_MNEMONIC_MOV || reload.ins.operand_count!=2 ||
+        reload.ins.operand_count_visible!=2 || reload.op[0].type!=ZYDIS_OPERAND_TYPE_REGISTER ||
+        reload.op[0].actions!=ZYDIS_OPERAND_ACTION_WRITE || reload.op[0].size!=32 ||
+        reload.op[1].size!=32 || reload.op[1].actions!=ZYDIS_OPERAND_ACTION_READ ||
+        reload.op[1].mem.base!=ZYDIS_REGISTER_RSP || reload.op[1].mem.index!=ZYDIS_REGISTER_NONE ||
+        !stack_address_operand(reload,reload.op[1])) return {};
+    Instruction call;
+    if (!decoder.read(image,call_ip,call) || opaque(call.ins) ||
+        call.ins.mnemonic!=ZYDIS_MNEMONIC_CALL || call.ins.length!=5 ||
+        call.ins.operand_width!=64 || call.ins.operand_count_visible!=1 ||
+        call.ins.meta.branch_type!=ZYDIS_BRANCH_TYPE_NEAR || call_to_next(call.ins)) return {};
+    const auto body=direct_body(image,call_ip,call.ins);
+    if (!body || body->size>64) return {};
+    const auto piece=image.runtime_piece(body->start);
+    if (!piece || piece->entry!=body->start || piece->begin!=body->start ||
+        piece->end-body->start!=body->size) return {};
+    std::optional<ClosedStackRead> result;
+    std::array<unsigned,2> stores{};
+    std::uint32_t read=0,source=0;
+    unsigned live=0;
+    for (unsigned off=0,n=0;off<body->size && n<12;++n) {
+        Instruction op;
+        const auto ip=body->start+off;
+        if (!decoder.read(image,ip,op) || op.ins.length>body->size-off || opaque(op.ins) ||
+            op.ins.encoding!=ZYDIS_INSTRUCTION_ENCODING_LEGACY || op.ins.address_width!=64) return {};
+        const auto mn=op.ins.mnemonic;
+        off+=op.ins.length;
+        if (mn==ZYDIS_MNEMONIC_RET)
+            return off==body->size && op.ins.meta.branch_type==ZYDIS_BRANCH_TYPE_NEAR &&
+                !op.ins.operand_count_visible && op.ins.operand_width==64 && stores[0] && stores[1] ?
+                result : std::nullopt;
+        if (mn==ZYDIS_MNEMONIC_NOP || (n==0 && mn==ZYDIS_MNEMONIC_ENDBR64)) continue;
+        if (mn!=ZYDIS_MNEMONIC_MOV || op.ins.operand_count!=2 || op.ins.operand_count_visible!=2) return {};
+        const auto &a=op.op[0],&b=op.op[1];
+        if (a.type==ZYDIS_OPERAND_TYPE_REGISTER && (a.reg.value==ZYDIS_REGISTER_EAX || a.reg.value==ZYDIS_REGISTER_RAX) &&
+            a.actions==ZYDIS_OPERAND_ACTION_WRITE && b.type==ZYDIS_OPERAND_TYPE_MEMORY &&
+            b.actions==ZYDIS_OPERAND_ACTION_READ && b.mem.type==ZYDIS_MEMOP_TYPE_MEM &&
+            b.mem.base==ZYDIS_REGISTER_RIP && b.mem.index==ZYDIS_REGISTER_NONE &&
+            b.mem.segment==ZYDIS_REGISTER_DS && a.size==b.size && (b.size==32 || b.size==64)) {
+            const auto addr=xref::static_address(image,ip,op.ins,b);
+            if (!addr || std::uint64_t(*addr)+b.size/8>image.pe.image_size) return {};
+            read=ip; source=*addr; live=b.size;
+            continue;
+        }
+        if (!live || a.type!=ZYDIS_OPERAND_TYPE_MEMORY || a.actions!=ZYDIS_OPERAND_ACTION_WRITE ||
+            a.mem.type!=ZYDIS_MEMOP_TYPE_MEM || !stack_address_operand(op,a) ||
+            a.mem.index!=ZYDIS_REGISTER_NONE || a.mem.disp.value || b.type!=ZYDIS_OPERAND_TYPE_REGISTER ||
+            b.actions!=ZYDIS_OPERAND_ACTION_READ || a.size!=live || b.size!=live ||
+            b.reg.value!=(live==32 ? ZYDIS_REGISTER_EAX : ZYDIS_REGISTER_RAX)) return {};
+        const unsigned index=a.mem.base==ZYDIS_REGISTER_RDI ? 0 : a.mem.base==ZYDIS_REGISTER_RSI ? 1 : 2;
+        if (index>1 || stores[index]) return {};
+        const auto address=index ? base.secondary : base.offset;
+        const auto other=index ? base.offset : base.secondary;
+        const auto bytes=live/8;
+        if (address>-static_cast<int>(bytes) ||
+            (stores[1-index] && address<other+stores[1-index] && other<address+bytes)) return {};
+        stores[index]=bytes;
+        if (live==32 && address==slot) result=ClosedStackRead{read,source,ip};
+        live=0;
+    }
+    return {};
+}
+
+// Query-local integer values at the exact prior CALL. No signature,
+// runtime value, or source-level argument order is inferred.
+struct FrameWord {
+    struct Step {bool shift; unsigned value;};
+    std::array<Step,3> steps{};
+    ZydisRegister input=ZYDIS_REGISTER_NONE;
+    unsigned count=0;
+    bool append(bool shift,unsigned n) {
+        if (input==ZYDIS_REGISTER_NONE || count>=steps.size()) return false;
+        steps[count++]={shift,n};
+        return true;
+    }
+};
+
+struct FrameWordWrite {FrameWord word; std::uint32_t writer;};
+std::optional<FrameWordWrite> closed_frame_word(const Decoder &decoder,const Image &image,
+    std::uint32_t call_ip,const StackCallBase &base,const Instruction &reload,std::int64_t slot) {
+    if (base.tertiary==Frame::unknown || reload.ins.mnemonic!=ZYDIS_MNEMONIC_MOV ||
+        reload.ins.encoding!=ZYDIS_INSTRUCTION_ENCODING_LEGACY || reload.ins.operand_count!=2 ||
+        reload.ins.operand_count_visible!=2 || reload.op[0].type!=ZYDIS_OPERAND_TYPE_REGISTER ||
+        reload.op[0].size!=32 || reload.op[0].actions!=ZYDIS_OPERAND_ACTION_WRITE ||
+        reload.op[1].size!=32 || reload.op[1].actions!=ZYDIS_OPERAND_ACTION_READ ||
+        !stack_address_operand(reload,reload.op[1]) || reload.op[1].mem.base!=ZYDIS_REGISTER_RSP ||
+        reload.op[1].mem.index!=ZYDIS_REGISTER_NONE) return {};
+    const std::array slots{base.offset,base.secondary,base.tertiary};
+    for (unsigned i=0;i<slots.size();++i) for (unsigned j=0;j<i;++j)
+        if (slots[i]<slots[j]+4 && slots[j]<slots[i]+4) return {};
+    Instruction call;
+    if (!decoder.read(image,call_ip,call) || opaque(call.ins) ||
+        call.ins.mnemonic!=ZYDIS_MNEMONIC_CALL || call.ins.length!=5 ||
+        call.ins.operand_width!=64 || call.ins.meta.branch_type!=ZYDIS_BRANCH_TYPE_NEAR ||
+        call_to_next(call.ins)) return {};
+    const auto body=direct_body(image,call_ip,call.ins);
+    if (!body || body->size>64) return {};
+    const auto piece=image.runtime_piece(body->start);
+    if (!piece || piece->entry!=body->start || piece->begin!=body->start ||
+        piece->end-body->start!=body->size) return {};
+    // Only three temporary/input registers and three exact m32 slots.
+    // The separate current-use lookup is never treated as callee input proof.
+    const auto reg=[](ZydisRegister r) -> unsigned {
+        return r==ZYDIS_REGISTER_EAX ? 0 : r==ZYDIS_REGISTER_ECX ? 1 :
+               r==ZYDIS_REGISTER_R8D ? 2 : 3;
+    };
+    const auto mem=[](const Instruction &op,const ZydisDecodedOperand &v) -> unsigned {
+        if (!stack_address_operand(op,v) || v.mem.type!=ZYDIS_MEMOP_TYPE_MEM ||
+            v.mem.segment!=ZYDIS_REGISTER_DS || v.size!=32 ||
+            v.mem.index!=ZYDIS_REGISTER_NONE || v.mem.disp.value) return 3;
+        return v.mem.base==ZYDIS_REGISTER_RDI ? 0 : v.mem.base==ZYDIS_REGISTER_RSI ? 1 :
+               v.mem.base==ZYDIS_REGISTER_RDX ? 2 : 3;
+    };
+    std::array<FrameWord,3> regs{};
+    regs[1].input=ZYDIS_REGISTER_ECX;
+    regs[2].input=ZYDIS_REGISTER_R8D;
+    std::array<std::optional<FrameWordWrite>,3> stores{};
+    for (unsigned off=0,n=0;off<body->size && n<12;++n) {
+        Instruction op;
+        const auto ip=body->start+off;
+        if (!decoder.read(image,ip,op) || op.ins.length>body->size-off || opaque(op.ins) ||
+            op.ins.encoding!=ZYDIS_INSTRUCTION_ENCODING_LEGACY || op.ins.address_width!=64) return {};
+        off+=op.ins.length;
+        const auto m=op.ins.mnemonic;
+        if (m==ZYDIS_MNEMONIC_RET) {
+            if (off!=body->size || op.ins.meta.branch_type!=ZYDIS_BRANCH_TYPE_NEAR ||
+                op.ins.operand_count_visible || op.ins.operand_width!=64 || !stores[0] || !stores[1] || !stores[2]) return {};
+            for (unsigned i=0;i<slots.size();++i)
+                if (slots[i]==slot && stores[i]->word.count) return stores[i];
+            return {};
+        }
+        if (m==ZYDIS_MNEMONIC_NOP || (n==0 && m==ZYDIS_MNEMONIC_ENDBR64)) continue;
+        if (op.ins.operand_count_visible!=2) return {};
+        const auto &a=op.op[0],&b=op.op[1];
+        const auto to=a.type==ZYDIS_OPERAND_TYPE_REGISTER ? reg(a.reg.value) : 3u;
+        const auto from=b.type==ZYDIS_OPERAND_TYPE_REGISTER ? reg(b.reg.value) : 3u;
+        if ((m==ZYDIS_MNEMONIC_ADD || m==ZYDIS_MNEMONIC_SAR) && to<3 &&
+            a.size==32 && a.actions==ZYDIS_OPERAND_ACTION_READWRITE &&
+            b.type==ZYDIS_OPERAND_TYPE_IMMEDIATE) {
+            const bool shift=m==ZYDIS_MNEMONIC_SAR;
+            const auto count=shift_count(op);
+            if (shift && (!count.immediate || !count.effective || count.effective>=32)) return {};
+            if (!regs[to].append(shift,shift ? count.effective : static_cast<std::uint32_t>(b.imm.value.u))) return {};
+            continue;
+        }
+        if (m!=ZYDIS_MNEMONIC_MOV || op.ins.operand_count!=2) return {};
+        if (to<3 && a.size==32 && a.actions==ZYDIS_OPERAND_ACTION_WRITE && b.actions==ZYDIS_OPERAND_ACTION_READ) {
+            const auto source=mem(op,b);
+            if (source>=3 || !stores[source]) return {};
+            regs[to]=stores[source]->word; // already written by this exact call
+            continue;
+        }
+        const auto dest=mem(op,a);
+        if (dest>=3 || stores[dest] || from>=3 || b.size!=32 ||
+            a.actions!=ZYDIS_OPERAND_ACTION_WRITE || b.actions!=ZYDIS_OPERAND_ACTION_READ ||
+            regs[from].input==ZYDIS_REGISTER_NONE) return {};
+        stores[dest]=FrameWordWrite{regs[from],ip};
+    }
+    return {};
+}
+
+std::string frame_word_text(const FrameWord &word,std::uint32_t call) {
+    std::string text=std::string(ZydisRegisterGetString(word.input))+"@before+0x"+hex_rva(call);
+    for (unsigned i=0;i<word.count;++i) {
+        const auto [shift,n]=word.steps[i];
+        text=std::string(shift ? "sar32(" : "add32(")+text+","+std::to_string(n)+")";
+    }
+    return text;
 }
 
 std::optional<std::int64_t> fixed_sp_change(const Instruction &op,ZydisRegister result) {
@@ -820,23 +1453,69 @@ static CallEffect branch_preservation(const Decoder &decoder,const Image &image,
     return CallEffect::Preserved;
 }
 
+// Summarize at most one exact literal store through an unchanged entry
+// register. This follows the already-decoded fallback walk, not a second
+// callee search. Reject implicit/conditional writes and all competing stores.
+bool note_literal_write(const Instruction &op,std::uint32_t ip,unsigned &changed,LiteralWrite &result) {
+    unsigned writes=0;
+    for (unsigned i=0;i<op.ins.operand_count;++i) {
+        const auto &v=op.op[i];
+        if (!(v.actions&ZYDIS_OPERAND_ACTION_MASK_WRITE)) continue;
+        if (v.type==ZYDIS_OPERAND_TYPE_REGISTER) {
+            const auto dst=parent(v.reg.value);
+            if (dst==ZYDIS_REGISTER_RSP || dst==ZYDIS_REGISTER_RBP) return false;
+            if (dst>=ZYDIS_REGISTER_RAX && dst<=ZYDIS_REGISTER_R15)
+                writes|=1u<<(dst-ZYDIS_REGISTER_RAX);
+            continue;
+        }
+        if (result.bytes || i || op.ins.mnemonic!=ZYDIS_MNEMONIC_MOV ||
+            op.ins.operand_count_visible!=2 || v.type!=ZYDIS_OPERAND_TYPE_MEMORY ||
+            v.mem.type!=ZYDIS_MEMOP_TYPE_MEM || v.actions!=ZYDIS_OPERAND_ACTION_WRITE ||
+            !stack_address_operand(op,v) || v.mem.index!=ZYDIS_REGISTER_NONE ||
+            v.mem.base==ZYDIS_REGISTER_RSP || v.mem.base==ZYDIS_REGISTER_RBP ||
+            (changed&(1u<<(v.mem.base-ZYDIS_REGISTER_RAX))) ||
+            (v.size!=8 && v.size!=16 && v.size!=32 && v.size!=64) ||
+            op.op[1].type!=ZYDIS_OPERAND_TYPE_IMMEDIATE) return false;
+        const auto encoded=op.ins.raw.imm[0].size;
+        if (encoded!=v.size && !(encoded==32 && v.size==64)) return false;
+        const auto mask=v.size==64 ? UINT64_MAX : (UINT64_C(1)<<v.size)-1;
+        const auto raw=op.op[1].imm.value.u;
+        const auto value=encoded==32 && v.size==64 ? std::uint64_t(std::int64_t(std::int32_t(raw))) : raw&mask;
+        result={value,v.mem.disp.value,ip,v.mem.base,static_cast<unsigned char>(v.size/8)};
+    }
+    changed|=writes;
+    return true;
+}
+
 CallEffect call_effect(const Decoder &decoder,const Image &image,std::uint32_t ip,const ZydisDecodedInstruction &call,
                        ZydisRegister root,unsigned result_bytes,CallSite *site,CallWalk *walk,unsigned depth,
-                       bool check_save) {
+                       bool check_save,LiteralWrite *literal) {
     if (site) {
         site->returned=false; site->tail_count=0; site->ret=0;
+        site->zero_extend_al=false;
         site->low_sp=0;
         site->needs_caller_path=false; site->assumes_frame=false; site->unwind_frame=false;
     }
     const int vector=root<ZYDIS_REGISTER_XMM0 ? -1 : xmm_id(root);
     const bool saved=nonvolatile_gpr(root,image.sysv_abi()) || (!image.sysv_abi() && vector>=6 && vector<=15);
     const auto fallback=saved ? CallEffect::Convention : CallEffect::Unproved;
-    if (opaque(call) || root==ZYDIS_REGISTER_RSP || image.go_code(ip)) return CallEffect::Unproved;
+    const bool balance=site && site->balance_frame;
+    if (opaque(call) || (root==ZYDIS_REGISTER_RSP && !balance) || image.go_code(ip))
+        return CallEffect::Unproved;
+    if (balance && (root!=ZYDIS_REGISTER_RSP || !walk || depth || !site->reaches_entry ||
+        !image.is_elf() || !image.sysv_abi() || call.mnemonic!=ZYDIS_MNEMONIC_CALL ||
+        call.length!=5 || call.raw.prefix_count || call.operand_count_visible!=1 ||
+        !call.raw.imm[0].is_relative || call_to_next(call))) return CallEffect::Unproved;
     if ((site || root==ZYDIS_REGISTER_NONE) && (call.meta.branch_type!=ZYDIS_BRANCH_TYPE_NEAR || call.operand_width!=64))
         return CallEffect::Unproved;
     auto body=direct_body(image,ip,call);
     if (!body) return check_save ? CallEffect::Unproved : fallback;
-    if (image.go_code(body->start)) return CallEffect::Unproved;
+    auto exact_body=[&](const DirectBody &body) {
+        const auto piece=image.runtime_piece(body.start);
+        return piece && piece->entry==body.start && piece->begin==body.start &&
+               piece->end>body.start && piece->end-body.start==body.size;
+    };
+    if (image.go_code(body->start) || (balance && !exact_body(*body))) return CallEffect::Unproved;
     CallWalk first;
     if (!walk && site && result_bytes && (root==ZYDIS_REGISTER_RAX || root==ZYDIS_REGISTER_XMM0)) walk=&first;
     auto enter=[&](std::uint32_t start,unsigned level) {
@@ -846,12 +1525,37 @@ CallEffect call_effect(const Decoder &decoder,const Image &image,std::uint32_t i
         return true;
     };
     if (walk && !enter(body->start,depth)) return fallback;
+    bool trace_rdx=site && site->want_physical_rdx && site->leaf_reads && root==ZYDIS_REGISTER_RDX &&
+        !result_bytes && !walk && !depth && call.encoding==ZYDIS_INSTRUCTION_ENCODING_LEGACY &&
+        call.opcode==0xe8 && call.length==5 && call.raw.imm[0].is_relative && !call_to_next(call) &&
+        body->size<=64;
+    if (trace_rdx) {
+        const auto piece=image.runtime_piece(body->start);
+        trace_rdx=piece && piece->entry==body->start && piece->begin==body->start &&
+            piece->end-body->start==body->size;
+    }
+    if (site && site->want_physical_rdx && !trace_rdx) site->leaf_reads=nullptr;
     // Whole-program optimization sometimes keeps a volatile argument live
     // across a private leaf. Prove its returning path and every register write.
     std::array<std::uint32_t,48> local_path;
     auto &path=site ? site->path : local_path;
     unsigned first_write=48,last_write=0;
     unsigned defined_bytes=0,changed_bytes=0;
+    // Route-local EAX proof, separate from ordinary call effects.
+    enum class ZeroTail { Unknown, ZeroEax, SetAl };
+    auto zero_tail=ZeroTail::Unknown;
+    bool trace_eax=site && (site->route || (site->want_linear_eax && !depth)) &&
+                   root==ZYDIS_REGISTER_RAX && result_bytes==15;
+    if (trace_eax && site->route) site->route->zero_extend_al=false;
+    unsigned literal_writes=0;
+    LiteralWrite candidate;
+    if (literal) {
+        const auto piece=image.runtime_piece(body->start);
+        if (!image.sysv_abi() || call.mnemonic!=ZYDIS_MNEMONIC_CALL || call.operand_width!=64 ||
+            call.meta.branch_type!=ZYDIS_BRANCH_TYPE_NEAR || call.operand_count_visible!=1 ||
+            !call.raw.imm[0].is_relative || !piece || piece->entry!=body->start || piece->begin!=body->start ||
+            piece->end-body->start!=body->size) literal=nullptr;
+    }
     std::int64_t sp=0;
     bool check_frame=false,needs_save=check_save;
     for (unsigned off=0, n=0;off<body->size && n<path.size();++n) {
@@ -863,6 +1567,12 @@ CallEffect call_effect(const Decoder &decoder,const Image &image,std::uint32_t i
         path[n]=body->start+off;
         if (!decoder.read(image,path[n],op) || op.ins.length>body->size-off || opaque(op.ins))
             return check_save ? CallEffect::Unproved : fallback;
+        if (site && site->leaf_reads && site->leaf_reads->valid)
+            site->leaf_reads->valid=site->leaf_reads->add(path[n],op);
+        if (trace_rdx && !site->leaf_reads->valid) {
+            if (first_write!=48) return fallback;
+            trace_rdx=false;
+        }
         // Before a branch or nested call can fall back to the ABI, reject
         // any write observed before a full-width save, including aliases.
         if (needs_save) {
@@ -887,8 +1597,14 @@ CallEffect call_effect(const Decoder &decoder,const Image &image,std::uint32_t i
             const bool conditional=op.ins.meta.category==ZYDIS_CATEGORY_COND_BR;
             if (conditional || op.ins.mnemonic==ZYDIS_MNEMONIC_JMP) {
                 const auto &rel=op.ins.raw.imm[0];
-                if (!rel.is_relative || rel.value.s<=0 || off+op.ins.length+rel.value.s>=std::int64_t(body->size))
+                if (!rel.is_relative || rel.value.s<=0 || off+op.ins.length+rel.value.s>=std::int64_t(body->size)) {
+                    const auto dest=rel.is_relative ? std::int64_t(path[n])+op.ins.length+rel.value.s : -1;
+                    if (!conditional && op.ins.meta.branch_type==ZYDIS_BRANCH_TYPE_NEAR &&
+                        rel.is_relative && dest>=0 && dest<image.pe.image_size &&
+                        (dest<body->start || dest>=std::int64_t(body->start)+body->size))
+                        route.stop=ReturnPaths::Stop::OpaqueSibling;
                     return fallback;
+                }
                 off+=op.ins.length;
                 const auto dest=off+static_cast<unsigned>(rel.value.s);
                 if (conditional) {
@@ -909,14 +1625,21 @@ CallEffect call_effect(const Decoder &decoder,const Image &image,std::uint32_t i
             if (op.ins.mnemonic!=ZYDIS_MNEMONIC_RET) for (unsigned i=0;i<op.ins.operand_count;++i) {
                 const auto &v=op.op[i];
                 if (writes(v,ZYDIS_REGISTER_RSP) ||
-                    (v.type==ZYDIS_OPERAND_TYPE_MEMORY && (v.actions&ZYDIS_OPERAND_ACTION_MASK_WRITE))) return fallback;
+                    (v.type==ZYDIS_OPERAND_TYPE_MEMORY && (v.actions&ZYDIS_OPERAND_ACTION_MASK_WRITE))) {
+                    if (!opaque(op.ins) && op.ins.meta.branch_type==ZYDIS_BRANCH_TYPE_NONE)
+                        route.stop=ReturnPaths::Stop::OpaqueSibling;
+                    return fallback;
+                }
             }
         } else if (site && !depth && !saved && vector<0 && root!=ZYDIS_REGISTER_NONE &&
                    op.ins.meta.category==ZYDIS_CATEGORY_COND_BR) {
             site->conditional=true;
             return fallback;
         }
+        if (balance && op.ins.meta.category==ZYDIS_CATEGORY_COND_BR) return CallEffect::Unproved;
         if (walk && op.ins.meta.category==ZYDIS_CATEGORY_CALL) {
+            if (balance) return CallEffect::Unproved;
+            if (trace_eax && !site->route) trace_eax=false;
             if (call_to_next(op.ins) || depth+1>=walk->entries.size()) return fallback;
             CallSite child{std::span(path).first(n),path[n],true};
             call_effect(decoder,image,path[n],op.ins,root,result_bytes,&child,walk,depth+1);
@@ -931,15 +1654,21 @@ CallEffect call_effect(const Decoder &decoder,const Image &image,std::uint32_t i
             continue;
         }
         if (walk && op.ins.mnemonic==ZYDIS_MNEMONIC_JMP && op.ins.meta.branch_type!=ZYDIS_BRANCH_TYPE_FAR) {
+            if (trace_eax && !site->route) trace_eax=false;
             if (sp || site->tail_count==site->tails.size()) return fallback;
+            if (balance && (site->tail_count || op.ins.length!=5 || op.ins.raw.prefix_count ||
+                op.ins.meta.branch_type!=ZYDIS_BRANCH_TYPE_NEAR || off+op.ins.length!=body->size))
+                return CallEffect::Unproved;
             body=direct_body(image,path[n],op.ins);
-            if (!body || !enter(body->start,++depth)) return fallback;
+            if (!body || !enter(body->start,++depth) || (balance && !exact_body(*body))) return fallback;
             site->tails[site->tail_count++]=path[n];
             off=0;
             continue;
         }
         if (walk) {
             if (const auto delta=fixed_sp_change(op,root)) {
+                if (balance) return CallEffect::Unproved;
+                if (trace_eax && !site->route) trace_eax=false;
                 sp+=*delta;
                 if (sp>0) return fallback;
                 site->low_sp=std::min(site->low_sp,sp);
@@ -956,15 +1685,27 @@ CallEffect call_effect(const Decoder &decoder,const Image &image,std::uint32_t i
         if (op.ins.mnemonic==ZYDIS_MNEMONIC_RET) {
             if (op.ins.meta.branch_type!=ZYDIS_BRANCH_TYPE_NEAR || op.ins.operand_count_visible) return CallEffect::Unproved;
             if ((site || root==ZYDIS_REGISTER_NONE) && (op.ins.operand_width!=64 || sp)) return CallEffect::Unproved;
+            if (balance && (!check_frame || op.ins.length!=1 || op.ins.raw.prefix_count ||
+                off+op.ins.length!=body->size)) return CallEffect::Unproved;
             const auto leaf=std::span(path).first(n);
             if (check_frame && !writes_caller_locals(decoder,image,*site,leaf)) return fallback;
             if (site) {
                 site->returned=true; site->ret=n;
                 site->changed=changed_bytes&result_bytes; site->defined=defined_bytes&result_bytes;
-                if (site->route) site->route->defined=site->defined==result_bytes;
+                const bool defined=site->defined==result_bytes;
+                site->zero_extend_al=trace_eax && defined && zero_tail==ZeroTail::SetAl;
+                if (site->route) {
+                    site->route->defined=defined;
+                    site->route->zero_extend_al=site->zero_extend_al;
+                }
             }
-            if (first_write==48 || (saved && restores_input(decoder,image,leaf,first_write,last_write,root)))
+            if (trace_rdx && site->leaf_reads->full_entry_copy(ZYDIS_REGISTER_RDX))
+                return CallEffect::DefinedReturn;
+            if (first_write==48 || (saved && restores_input(decoder,image,leaf,first_write,last_write,root))) {
+                if (literal && op.ins.operand_width==64) *literal=candidate;
                 return CallEffect::Preserved;
+            }
+
             return result_bytes && (defined_bytes&result_bytes)==result_bytes ? CallEffect::DefinedReturn : CallEffect::Unproved;
         }
         switch (op.ins.meta.category) {
@@ -980,8 +1721,13 @@ CallEffect call_effect(const Decoder &decoder,const Image &image,std::uint32_t i
         default:
             if (op.ins.mnemonic!=ZYDIS_MNEMONIC_LEA && op.ins.mnemonic!=ZYDIS_MNEMONIC_ENDBR64) return fallback;
         }
+        if (literal && !note_literal_write(op,path[n],literal_writes,candidate)) literal=nullptr;
         for (unsigned i=0;i<op.ins.operand_count;++i) {
             const auto &v=op.op[i];
+            if (trace_eax && !site->route &&
+                ((v.type==ZYDIS_OPERAND_TYPE_MEMORY && (v.actions&ZYDIS_OPERAND_ACTION_MASK_WRITE)) ||
+                 (writes(v,ZYDIS_REGISTER_RAX) && (v.actions&ZYDIS_OPERAND_ACTION_CONDWRITE))))
+                if (trace_eax && !site->route) trace_eax=false;
             if (vector>=0 && v.type==ZYDIS_OPERAND_TYPE_REGISTER && xmm_id(v.reg.value)==vector &&
                 (v.actions&ZYDIS_OPERAND_ACTION_MASK_WRITE)) {
                 if (i) return CallEffect::Unproved;
@@ -993,7 +1739,21 @@ CallEffect call_effect(const Decoder &decoder,const Image &image,std::uint32_t i
                     defined_bytes|=write.affected;
                 }
             } else if (vector<0 && root!=ZYDIS_REGISTER_NONE && writes(v,root)) {
-                if (!saved && !result_bytes) return CallEffect::Unproved;
+                if (trace_eax) {
+                    const bool plain=i==0 && (v.actions&ZYDIS_OPERAND_ACTION_WRITE) &&
+                                     !(v.actions&ZYDIS_OPERAND_ACTION_CONDWRITE);
+                    if (plain && v.reg.value==ZYDIS_REGISTER_EAX &&
+                        op.ins.mnemonic==ZYDIS_MNEMONIC_XOR && op.ins.operand_count_visible==2 &&
+                        op.op[1].type==ZYDIS_OPERAND_TYPE_REGISTER && op.op[1].reg.value==v.reg.value)
+                        zero_tail=ZeroTail::ZeroEax;
+                    else if (plain && v.reg.value==ZYDIS_REGISTER_AL &&
+                             op.ins.meta.category==ZYDIS_CATEGORY_SETCC && zero_tail!=ZeroTail::Unknown)
+                        zero_tail=ZeroTail::SetAl;
+                    else
+                        zero_tail=ZeroTail::Unknown;
+                }
+                if (!saved && !result_bytes && (!trace_rdx || v.reg.value!=ZYDIS_REGISTER_RDX ||
+                    !site->leaf_reads->full_entry_copy(ZYDIS_REGISTER_RDX))) return CallEffect::Unproved;
                 if (result_bytes) {
                     const unsigned zeroed=v.reg.value==ZYDIS_REGISTER_EAX ? 0xf0 : 0;
                     auto bytes=accumulator_bytes(v.reg.value);
@@ -1066,10 +1826,12 @@ void missing_input(NativeAnswer &out,std::uint32_t use,std::string text,unsigned
 
 bool trace_input(NativeAnswer &out,const Image &image,std::uint32_t entry,std::uint32_t ip,
                  std::span<const std::uint32_t> prior,bool reaches_entry,unsigned limit,
-                 std::string_view label,ZydisRegister r,OriginScan arm,OriginScan *parent_scan) {
+                 std::string_view label,ZydisRegister r,OriginScan arm,OriginScan *parent_scan,
+                 OriginScan::OperandJoin *join=nullptr) {
     if (parent_scan) {
         arm.context=parent_scan->context;
         arm.join_call_inputs=parent_scan->join_call_inputs;
+        arm.allow_compare_call_origin=parent_scan->allow_compare_call_origin;
         arm.callee_entry=parent_scan->callee_entry;
         arm.expand_comparison=parent_scan->expand_comparison;
     }
@@ -1095,6 +1857,20 @@ bool trace_input(NativeAnswer &out,const Image &image,std::uint32_t entry,std::u
         parent_scan->needs_operand_paths = true;
     record_assumptions(image,out,parent_scan,arm.assumptions);
     if (arm.partial_comparison) partial_input(out,parent_scan);
+    const bool unresolved=arm.uncertain || (!arm.pending.empty() && !forward) || !value.error.empty();
+    if (join && unresolved) {
+        if (!reaches_entry && !forward && !arm.uncertain && !arm.pending_base && !arm.entry_stack &&
+            !arm.needs_stack_path && !arm.needs_operand_paths && !arm.partial_comparison &&
+            !value.limited && value.error.empty() && value.lines.empty() && pending==r &&
+            !prior.empty() && (label=="lhs: " || label=="rhs: ")) {
+            if (++join->missing==1) {
+                join->operation=ip;
+                join->first=prior.front();
+                join->reg=arm.pending;
+                join->role=label;
+            }
+        } else join->other_unresolved=true;
+    }
     if (value.lines.empty() && !forward && !arm.entry_stack)
         missing_input(out,ip,std::string(label)+name+" (source unresolved)",limit,parent_scan);
     for (auto &row : value.lines) {
@@ -1102,7 +1878,7 @@ bool trace_input(NativeAnswer &out,const Image &image,std::uint32_t entry,std::u
         append_input(out,std::move(row),limit);
     }
     out.limited|=value.limited;
-    return arm.uncertain || (!arm.pending.empty() && !forward) || !value.error.empty();
+    return unresolved;
 }
 
 void operand_entry(NativeAnswer &out,const OriginScan::OperandInput &input,NativeLine row,unsigned limit) {
@@ -1232,14 +2008,15 @@ std::optional<NativeAnswer> register_call_inputs(const Decoder &decoder,const Im
 }
 void operand_sources(NativeAnswer &out,const Image &image,std::uint32_t entry,std::uint32_t ip,
                      std::span<const std::uint32_t> prior,bool reaches_entry,unsigned limit,OriginScan *origin,
-                     ZydisRegister first,std::string_view first_label,ZydisRegister second,std::string_view second_label) {
+                     ZydisRegister first,std::string_view first_label,ZydisRegister second,std::string_view second_label,
+                     OriginScan::OperandJoin *join=nullptr) {
     OriginScan arm;
     arm.expand_operands=false;
     arm.expand_select=!origin || origin->expand_select;
     bool unresolved=false;
     const auto input=[&](ZydisRegister r,std::string_view label) {
         if (r>=ZYDIS_REGISTER_AL && r<=ZYDIS_REGISTER_R15)
-            unresolved|=trace_input(out,image,entry,ip,prior,reaches_entry,limit,label,r,arm,origin);
+            unresolved|=trace_input(out,image,entry,ip,prior,reaches_entry,limit,label,r,arm,origin,join);
     };
     const auto start=out.lines.size();
     input(first,first_label);
@@ -1306,12 +2083,25 @@ void implicit_math_sources(NativeAnswer &out, const Decoder &decoder, const Imag
 
     const auto pos = static_cast<unsigned>(path.size() - 1);
     bool incomplete = false;
+    const auto dividend_low=register_part(ZYDIS_REGISTER_RAX,bits);
+    const bool inspect_low=m==ZYDIS_MNEMONIC_DIV && (bits==32 || bits==64) &&
+        src.type==ZYDIS_OPERAND_TYPE_REGISTER && parent(src.reg.value)!=ZYDIS_REGISTER_RAX &&
+        parent(src.reg.value)!=ZYDIS_REGISTER_RDX && scan && scan->allow_unambiguous_local_sources &&
+        scan->expand_returns && !scan->callee_entry && !scan->operand_inputs &&
+        pos && pos<=24;
+    std::optional<std::uint32_t> low_writer;
+    std::pair<std::size_t,std::size_t> divisor_rows{};
     auto trace = [&](ZydisRegister r, std::string label, unsigned use) {
         OriginScan arm;
         arm.expand_operands = false;
         arm.expand_select = !scan || scan->expand_select;
+        const auto first=out.lines.size();
         incomplete |= trace_input(out, image, entry, path[use], path.first(use), reaches_entry, limit,
                                   label + ": ", r, arm, scan);
+        if (inspect_low && use==pos && r==dividend_low && out.lines.size()==first+1 &&
+            out.lines[first].rva<path[pos])
+            low_writer=out.lines[first].rva;
+        if (inspect_low && use==pos && r==src.reg.value) divisor_rows={first,out.lines.size()};
     };
     // The explicit operand can reuse an implicit register. Trace its value
     // once and retain both roles. A memory operand can contribute two GPRs.
@@ -1369,6 +2159,92 @@ void implicit_math_sources(NativeAnswer &out, const Decoder &decoder, const Imag
         }
     }
     for (const auto &[reg, label] : inputs.used()) trace(reg, label, pos);
+    if (low_writer && !out.limited && out.lines.size()<limit) {
+        // Work only within the same ordered, already selected history.
+        // No callee, frame lookup or predecessor expansion belongs to
+        // the optional one-level inspection of the low dividend.
+        const auto prior=path.first(pos);
+        Instruction producer;
+        unsigned at=pos;
+        bool safe=true;
+        for (unsigned i=0;i<pos && safe;++i) {
+            const auto ip=prior[i];
+            Instruction item;
+            if ((i && prior[i-1]>=ip) || !decoder.read(image,ip,item) || opaque(item.ins) ||
+                item.ins.meta.category==ZYDIS_CATEGORY_CALL ||
+                item.ins.meta.category==ZYDIS_CATEGORY_RET ||
+                item.ins.meta.category==ZYDIS_CATEGORY_POP ||
+                item.ins.meta.category==ZYDIS_CATEGORY_PUSH) {safe=false;break;}
+            for (unsigned k=0;k<item.ins.operand_count;++k) {
+                const auto &o=item.op[k];
+                if (o.type==ZYDIS_OPERAND_TYPE_MEMORY &&
+                    (o.mem.base==ZYDIS_REGISTER_RSP || o.mem.base==ZYDIS_REGISTER_RBP ||
+                     o.mem.segment==ZYDIS_REGISTER_FS || o.mem.segment==ZYDIS_REGISTER_GS)) safe=false;
+            }
+            if (ip==*low_writer) {producer=item;at=i;}
+        }
+        if (safe && at<pos && producer.ins.operand_count_visible==2 &&
+            producer.op[0].type==ZYDIS_OPERAND_TYPE_REGISTER && producer.op[0].reg.value==dividend_low) {
+            const auto &right=producer.op[1];
+            const bool binary=binary_update(producer.ins.mnemonic) &&
+                producer.op[0].actions==ZYDIS_OPERAND_ACTION_READWRITE &&
+                right.type==ZYDIS_OPERAND_TYPE_REGISTER && right.size==bits &&
+                right.actions==ZYDIS_OPERAND_ACTION_READ &&
+                !(right.reg.value==dividend_low &&
+                  (producer.ins.mnemonic==ZYDIS_MNEMONIC_XOR || producer.ins.mnemonic==ZYDIS_MNEMONIC_SUB));
+            const bool affine=producer.ins.mnemonic==ZYDIS_MNEMONIC_LEA && producer.ins.address_width==64 &&
+                producer.op[0].actions==ZYDIS_OPERAND_ACTION_WRITE &&
+                right.type==ZYDIS_OPERAND_TYPE_MEMORY && right.mem.type==ZYDIS_MEMOP_TYPE_AGEN &&
+                right.mem.base>=ZYDIS_REGISTER_RAX && right.mem.base<=ZYDIS_REGISTER_R15 &&
+                right.mem.index>=ZYDIS_REGISTER_RAX && right.mem.index<=ZYDIS_REGISTER_R15;
+            if (binary || affine) {
+                RegisterInputs operands;
+                operands.add(binary ? dividend_low : right.mem.base,binary ? "dividend lhs" : "dividend base");
+                operands.add(binary ? right.reg.value : right.mem.index,binary ? "dividend rhs" : "dividend index");
+                std::vector<NativeLine> additions;
+                std::vector<std::pair<std::size_t,std::string>> shared;
+                bool complete=true;
+                for (const auto &[reg, role]:operands.used()) {
+                    OriginScan part(scan);
+                    part.expand_operands=false;
+                    part.expand_select=false;
+                    part.expand_comparison=false;
+                    part.join_call_inputs=false;
+                    NativeAnswer extra;
+                    trace_input(extra,image,entry,*low_writer,prior.first(at),reaches_entry,limit,
+                                role+": ",reg,part,&part);
+                    if (extra.limited || part.needs_stack_path) {complete=false;break;}
+                    std::optional<std::size_t> shared_anchor;
+                    for (auto &row:extra.lines) {
+                        if (row.rva>=*low_writer ||
+                            !std::binary_search(prior.begin(),prior.begin()+at,row.rva)) {complete=false;break;}
+                        // Same physical instruction, once in this ordered
+                        // path. Do not identify it by a register or text.
+                        if (row.rva!=entry) {
+                            auto first=out.lines.begin()+divisor_rows.first;
+                            auto last=out.lines.begin()+divisor_rows.second;
+                            auto found=std::find_if(first,last,[&](const auto &old) {
+                                return old.rva==row.rva && old.reader_entry==row.reader_entry;
+                            });
+                            if (found!=last) {
+                                if (!shared_anchor) shared_anchor=found-out.lines.begin();
+                                continue;
+                            }
+                        }
+                        additions.push_back(std::move(row));
+                    }
+                    if (!complete) break;
+                    if (shared_anchor) shared.emplace_back(*shared_anchor,role);
+                }
+                // Preserve the old roles, rows and uncertainty. An extra
+                // dividend source is evidence, not another runtime read.
+                if (complete && !additions.empty() && additions.size()<=limit-out.lines.size()) {
+                    for (const auto &[index,role]:shared) out.lines[index].text+=" ; also feeds "+role;
+                    for (auto &row:additions) append_input(out,std::move(row),limit);
+                }
+            }
+        }
+    }
     if (incomplete) {
         if (scan) scan->uncertain = true;
         out.scope += "; additional operand sources unresolved";
@@ -1416,7 +2292,8 @@ void shifted_inputs(NativeAnswer &out, const Image &image, const Instruction &op
 // CMOV consumes flags and data from different points. If a compared
 // register was reused, show its definition at CMP, before the later write.
 void comparison_inputs(const Decoder &decoder,const Image &image,std::uint32_t entry,
-                       std::span<const std::uint32_t> prior,bool reaches_entry,NativeLine &flags) {
+                       std::span<const std::uint32_t> prior,bool reaches_entry,NativeLine &flags,
+                       bool capture_compare_call) {
     if (prior.empty() || prior.back()==flags.rva) return;
     const auto at=std::find(prior.rbegin(),prior.rend(),flags.rva);
     Instruction compare;
@@ -1441,10 +2318,19 @@ void comparison_inputs(const Decoder &decoder,const Image &image,std::uint32_t e
         const auto name=ZydisRegisterGetString(reg);
         OriginScan source;
         source.first_write_only=true;
+        source.capture_compare_call=capture_compare_call && image.is_elf() && image.sysv_abi() &&
+            (reg==ZYDIS_REGISTER_EAX || reg==ZYDIS_REGISTER_RAX);
         const auto path=prior.first(at.base()-prior.begin()-1);
         auto value=local_query(image,NativeMode::Origin,entry,flags.rva,name,1,path,reaches_entry,&source);
-        if (source.uncertain || value.lines.empty() || source.assumptions.callee_save) continue;
+        if (value.lines.empty() || source.assumptions.callee_save) continue;
         const auto &row=value.lines.front();
+        if (source.uncertain) {
+            if (source.possible_return && source.compare_call_at==row.rva && row.rva!=UINT32_MAX &&
+                value.lines.size()==1 && !value.limited && value.error.empty())
+                flags.text+=" ; "+std::string(name)+" at compare: after call +0x"+hex_rva(row.rva)+
+                            " (value unresolved)";
+            continue;
+        }
         flags.text+=" ; "+std::string(name)+" at compare: +0x"+hex_rva(row.rva)+" "+row.text;
     }
 }
@@ -1454,10 +2340,15 @@ void select_sources(NativeAnswer &out,const Decoder &decoder,const Image &image,
                     bool reaches_entry,unsigned limit,OriginScan *origin,ZydisRegister wanted) {
     const auto &src=item.op[1], &dst=item.op[0];
     bool incomplete=false;
+    bool outer_flags=false;
     auto input=[&](std::string_view label,ZydisRegister r) {
         OriginScan arm;
         arm.expand_select=false;
         arm.expand_operands=!origin || origin->expand_operands;
+        if (outer_flags && label=="if false: " && origin && origin->expand_returns && !origin->callee_entry &&
+            !origin->operand_inputs && reaches_entry && src.type==ZYDIS_OPERAND_TYPE_REGISTER &&
+            dst.reg.value==ZYDIS_REGISTER_EAX && wanted==dst.reg.value)
+            arm.select_literal_complement=true;
         incomplete|=trace_input(out,image,entry,ip,prior,reaches_entry,limit,label,r,arm,origin);
     };
     const auto bits=std::min<unsigned>(dst.size,ZydisRegisterGetWidth(ZYDIS_MACHINE_MODE_LONG_64,wanted));
@@ -1466,8 +2357,21 @@ void select_sources(NativeAnswer &out,const Decoder &decoder,const Image &image,
     if (src.type==ZYDIS_OPERAND_TYPE_REGISTER && src.reg.value==dst.reg.value) {
         input("both: ",old);
     } else {
-        if (auto flags=flag_producer(image,item.ins,prior)) {
-            comparison_inputs(decoder,image,entry,prior,reaches_entry,*flags);
+        BranchFlags::ZeroResult zero{parent(wanted),ip};
+        const bool wanted_full=wanted==zero.root && wanted>=ZYDIS_REGISTER_RAX &&
+            wanted<=ZYDIS_REGISTER_R15 && wanted!=ZYDIS_REGISTER_RSP &&
+            wanted!=ZYDIS_REGISTER_RBP;
+        const bool check_zero=origin && origin->allow_owned_stack_witness && !origin->callee_entry &&
+            !origin->operand_inputs && wanted_full && (dst.size==32 || dst.size==64) &&
+            item.ins.mnemonic==ZYDIS_MNEMONIC_CMOVNZ && item.ins.cpu_flags &&
+            item.ins.cpu_flags->tested==ZYDIS_CPUFLAG_ZF && src.type==ZYDIS_OPERAND_TYPE_REGISTER;
+        std::optional<std::uint32_t> zero_at;
+        if (auto flags=flag_producer(image,item.ins,prior,check_zero ? &zero : nullptr)) {
+            outer_flags=true;
+            if (zero.proven) zero_at=flags->rva;
+            comparison_inputs(decoder,image,entry,prior,reaches_entry,*flags,
+                origin && origin->allow_compare_call_origin && !origin->callee_entry &&
+                !origin->operand_inputs && origin->join_call_inputs);
             flags->text.insert(0,"flags: ");
             append_input(out,std::move(*flags),limit);
         }
@@ -1483,7 +2387,13 @@ void select_sources(NativeAnswer &out,const Decoder &decoder,const Image &image,
                 append_input(out,{ip,std::string(byte ? "if true (bits 8..15): " : "if true: ")+text.data()},limit);
             else incomplete=true;
         }
+        const auto false_rows=out.lines.size();
         input("if false: ",old);
+        // The OR sources still explain when the condition holds. Keep them
+        // and annotate only the already visible producer of the false value.
+        if (zero_at && false_rows<out.lines.size() && out.lines[false_rows].rva==*zero_at)
+            out.lines[false_rows].text+=" ; false result: "+std::string(ZydisRegisterGetString(wanted))+
+                " = 0 (ZF = 1)";
     }
     if (incomplete) {
         if (origin) origin->uncertain=true;
@@ -1495,6 +2405,189 @@ void select_sources(NativeAnswer &out,const Decoder &decoder,const Image &image,
 bool sysv_function(const Image &image,std::uint32_t entry) {
     return image.sysv_abi() && !image.go_code(entry) &&
            !(image.is_elf() && image.has_entry() && image.pe.entry_rva==entry);
+}
+
+// This does not classify the call itself, its result, or any GPR/XMM
+// preservation. The only conclusion is no instruction writes to memory
+// or SP/BP before any ordinary returning edge in this small exact body.
+struct ReadonlySpillLeaf {
+    std::array<std::uint16_t,256> owner{};
+    std::array<std::uint8_t,256> mark{};
+    unsigned paid=0;
+    bool branched=false;
+    bool claim(unsigned off,unsigned length) {
+        if (owner[off] && owner[off]!=off+1) return false;
+        for (unsigned i=off;i<off+length;++i) {
+            if (owner[i] && owner[i]!=off+1) return false;
+            owner[i]=static_cast<std::uint16_t>(off+1);
+        }
+        mark[off]=1;
+        return true;
+    }
+    bool pure(const Instruction &op) {
+        const auto &ins=op.ins;
+        if (opaque(ins) || ins.encoding!=ZYDIS_INSTRUCTION_ENCODING_LEGACY ||
+            (ins.attributes&(ZYDIS_ATTRIB_HAS_REP|ZYDIS_ATTRIB_HAS_REPE|ZYDIS_ATTRIB_HAS_REPNE|ZYDIS_ATTRIB_HAS_LOCK)))
+            return false;
+        switch (ins.meta.category) {
+        case ZYDIS_CATEGORY_BINARY: case ZYDIS_CATEGORY_CMOV: case ZYDIS_CATEGORY_CONVERT:
+        case ZYDIS_CATEGORY_DATAXFER: case ZYDIS_CATEGORY_LOGICAL: case ZYDIS_CATEGORY_LOGICAL_FP:
+        case ZYDIS_CATEGORY_NOP: case ZYDIS_CATEGORY_SETCC: case ZYDIS_CATEGORY_SHIFT:
+        case ZYDIS_CATEGORY_ROTATE: case ZYDIS_CATEGORY_SSE: case ZYDIS_CATEGORY_WIDENOP: break;
+        default:
+            if (ins.mnemonic!=ZYDIS_MNEMONIC_LEA && ins.mnemonic!=ZYDIS_MNEMONIC_ENDBR64)
+                return false;
+        }
+        if (ins.mnemonic==ZYDIS_MNEMONIC_LDMXCSR || ins.mnemonic==ZYDIS_MNEMONIC_STMXCSR)
+            return false;
+        for (unsigned i=0;i<ins.operand_count;++i) {
+            const auto &v=op.op[i];
+            if (v.type==ZYDIS_OPERAND_TYPE_MEMORY &&
+                ((v.actions&ZYDIS_OPERAND_ACTION_MASK_WRITE) ||
+                 v.mem.segment==ZYDIS_REGISTER_FS || v.mem.segment==ZYDIS_REGISTER_GS)) return false;
+            if (v.type==ZYDIS_OPERAND_TYPE_REGISTER && (v.actions&ZYDIS_OPERAND_ACTION_MASK_WRITE)) {
+                const auto r=parent(v.reg.value);
+                const bool gpr=r>=ZYDIS_REGISTER_RAX && r<=ZYDIS_REGISTER_R15;
+                const bool flags=r==ZYDIS_REGISTER_RFLAGS || r==ZYDIS_REGISTER_EFLAGS || r==ZYDIS_REGISTER_FLAGS;
+                if (r==ZYDIS_REGISTER_RSP || r==ZYDIS_REGISTER_RBP || (!gpr && !flags && xmm_id(r)<0)) return false;
+            }
+        }
+        return true;
+    }
+    struct Node {
+        std::uint16_t off;
+        std::array<std::uint16_t,2> edges{};
+        std::uint8_t count=0,next=0;
+    };
+    bool decode_node(const Image &image,const DirectBody &body,unsigned off,Node &node) {
+        Instruction op;
+        if (!Decoder{}.read(image,body.start+off,op) ||
+            !op.ins.length || op.ins.length>body.size-off || !claim(off,op.ins.length)) return false;
+        const auto &ins=op.ins;
+        const auto kind=ins.meta.category;
+        if (opaque(ins) || (ins.attributes&(ZYDIS_ATTRIB_HAS_LOCK|ZYDIS_ATTRIB_HAS_REP|
+            ZYDIS_ATTRIB_HAS_REPE|ZYDIS_ATTRIB_HAS_REPNE))) return false;
+        if (kind==ZYDIS_CATEGORY_RET)
+            return ins.mnemonic==ZYDIS_MNEMONIC_RET && ins.meta.branch_type==ZYDIS_BRANCH_TYPE_NEAR &&
+                !ins.operand_count_visible && ins.operand_width==64;
+        const auto add=[&](std::int64_t next) {
+            if (next<0 || next>=static_cast<std::int64_t>(body.size)) return false;
+            node.edges[node.count++]=static_cast<std::uint16_t>(next);
+            return true;
+        };
+        const auto next=std::int64_t(off)+ins.length;
+        if (kind==ZYDIS_CATEGORY_COND_BR || kind==ZYDIS_CATEGORY_UNCOND_BR) {
+            const auto &rel=ins.raw.imm[0];
+            const bool conditional=kind==ZYDIS_CATEGORY_COND_BR;
+            branched|=conditional;
+            if (!rel.is_relative || (conditional && predicate(ins.mnemonic).empty()) ||
+                (!conditional && ins.mnemonic!=ZYDIS_MNEMONIC_JMP)) return false;
+            return (!conditional || add(next)) && add(next+rel.value.s);
+        }
+        return ins.meta.branch_type==ZYDIS_BRANCH_TYPE_NONE && kind!=ZYDIS_CATEGORY_CALL &&
+            !terminal_instruction(ins,image.pe.subsystem) && pure(op) && add(next);
+    }
+    bool run(const Image &image,const DirectBody &body) {
+        std::array<Node,64> pending;
+        unsigned depth=0;
+        const auto add=[&](unsigned off) {
+            if (mark[off]==1) return false;
+            if (mark[off]==2) return true;
+            if (owner[off] || paid==pending.size()) return false;
+            ++paid;
+            auto &node=pending[depth++];
+            node=Node{static_cast<std::uint16_t>(off)};
+            return decode_node(image,body,off,node);
+        };
+        if (!add(0)) return false;
+        while (depth) {
+            auto &node=pending[depth-1];
+            if (node.next==node.count) {
+                mark[node.off]=2;
+                --depth;
+            } else if (!add(node.edges[node.next++])) return false;
+        }
+        return branched;
+    }
+};
+
+bool readonly_spill_leaf(const Image &image,std::uint32_t call_ip,const Instruction &call) {
+    const auto &ins=call.ins;
+    if (ins.mnemonic!=ZYDIS_MNEMONIC_CALL || ins.meta.branch_type!=ZYDIS_BRANCH_TYPE_NEAR ||
+        ins.operand_width!=64 || !ins.raw.imm[0].is_relative || call_to_next(ins) ||
+        !image.is_elf() || !image.sysv_abi() || image.go_code(call_ip)) return false;
+    const auto body=direct_body(image,call_ip,ins);
+    if (!body || image.go_code(body->start)) return false;
+    const auto piece=image.runtime_piece(body->start);
+    if (!piece || piece->begin!=body->start || piece->entry!=body->start ||
+        piece->end-body->start!=body->size || body->size>256) return false;
+    ReadonlySpillLeaf proof;
+    return proof.run(image,*body);
+}
+
+// Small forward-only explicit f32 return proof. Branch enumeration and
+// write validation use the same return walker as integer Origin. This
+// does not specialize the target with caller memory or cache a result.
+static std::vector<NativeLine> scalar_return_sources(const Decoder &decoder,const Image &image,
+        std::uint32_t ip,const ZydisDecodedInstruction &call) {
+    if (call.encoding!=ZYDIS_INSTRUCTION_ENCODING_LEGACY || call.opcode!=0xe8 ||
+        call.length!=5 || call.meta.branch_type!=ZYDIS_BRANCH_TYPE_NEAR ||
+        call.operand_width!=64 || !call.raw.imm[0].is_relative || call_to_next(call))
+        return {};
+    const auto body=direct_body(image,ip,call);
+    if (!body || body->size>96) return {};
+    const auto piece=image.runtime_piece(body->start);
+    if (!piece || piece->entry!=body->start || piece->begin!=body->start ||
+        piece->end-body->start!=body->size) return {};
+    ReturnPaths route;
+    CallWalk walk;
+    walk.remaining=64;
+    std::vector<NativeLine> guards,values;
+    bool load=false,zero=false;
+    do {
+        if (values.size()==4) return {};
+        CallSite site{{},ip,false};
+        site.route=&route;
+        if (call_effect(decoder,image,ip,call,ZYDIS_REGISTER_XMM0,1,&site,&walk)!=CallEffect::DefinedReturn ||
+            !route.defined || !route.count || !site.returned || !site.ret || site.tail_count)
+            return {};
+        const auto writer=site.path[site.ret-1];
+        Instruction def;
+        if (!decoder.read(image,writer,def) || std::uint64_t(writer)+def.ins.length!=site.path[site.ret] ||
+            def.ins.encoding!=ZYDIS_INSTRUCTION_ENCODING_LEGACY ||
+            def.ins.operand_count_visible!=2 || def.op[0].type!=ZYDIS_OPERAND_TYPE_REGISTER ||
+            def.op[0].reg.value!=ZYDIS_REGISTER_XMM0) return {};
+        const auto lane=xmm_write(def.ins,def.op,1);
+        if (!lane.known || lane.masked || lane.affected!=1) return {};
+        const auto &src=def.op[1];
+        // Name the physical memory observation, not a caller-side reload
+        // or a guessed value. A self-zeroing writer is exact at this lane.
+        const bool mem=def.ins.mnemonic==ZYDIS_MNEMONIC_MOVSS && src.type==ZYDIS_OPERAND_TYPE_MEMORY &&
+            src.size==32 && def.ins.address_width==64 &&
+            src.actions==ZYDIS_OPERAND_ACTION_READ && src.mem.segment!=ZYDIS_REGISTER_FS &&
+            src.mem.segment!=ZYDIS_REGISTER_GS;
+        const bool clear=(def.ins.mnemonic==ZYDIS_MNEMONIC_PXOR || def.ins.mnemonic==ZYDIS_MNEMONIC_XORPS) &&
+            src.type==ZYDIS_OPERAND_TYPE_REGISTER && src.reg.value==ZYDIS_REGISTER_XMM0;
+        if (!mem && !clear) return {};
+        load|=mem;
+        zero|=clear;
+        std::string label="return if ";
+        for (unsigned i=0;i<route.count;++i) {
+            const auto &branch=route.branches[i];
+            if (i) label+=", ";
+            label+="+0x"+hex_rva(branch.rva)+(route.taken(i) ? " taken" : " fall-through");
+            const auto seen=std::find_if(guards.begin(),guards.end(),
+                [&](const NativeLine &r){return r.rva==branch.rva;});
+            if (seen==guards.end()) guards.push_back(branch);
+            else if (seen->text!=branch.text) return {};
+        }
+        label+=": "+decoder.format(def,image.pe.image_base+writer);
+        label+=mem ? " ; f32 load, memory value unresolved" : " ; xmm0.f32 bits = 0";
+        values.push_back({writer,std::move(label),body->start});
+    } while (route.next());
+    if (!load || !zero) return {};
+    for (auto &value:values) guards.push_back(std::move(value));
+    return guards;
 }
 
 // Accumulate dependencies backwards in one pass. Each bit in active selects
@@ -1514,6 +2607,35 @@ class XmmTrace {
     struct Spill { unsigned pos,lanes; ZydisRegister source; };
     std::vector<Spill> spills;
     std::optional<StackHistory> stack;
+    bool entry_copy_attempted=false,spill_leaf_attempted=false;
+
+    // Verify only the short original entry prefix before the capture.
+    // This does not run any nested Origin or call analysis.
+    bool vector_entry_before(OriginScan::VectorCopy copy) const {
+        if (copy.position>=path.size() || copy.position>16 || path.front()!=entry) return false;
+        std::uint64_t next=entry;
+        for (unsigned i=0;i<copy.position;++i) {
+            Instruction op;
+            if (path[i]!=next || !decoder.read(image,path[i],op) || opaque(op.ins)) return false;
+            const auto kind=op.ins.meta.category;
+            if (kind==ZYDIS_CATEGORY_CALL || kind==ZYDIS_CATEGORY_COND_BR ||
+                kind==ZYDIS_CATEGORY_UNCOND_BR || kind==ZYDIS_CATEGORY_RET) return false;
+            switch (op.ins.mnemonic) {
+            case ZYDIS_MNEMONIC_VZEROALL:
+            case ZYDIS_MNEMONIC_FXRSTOR: case ZYDIS_MNEMONIC_FXRSTOR64:
+            case ZYDIS_MNEMONIC_XRSTOR: case ZYDIS_MNEMONIC_XRSTOR64:
+            case ZYDIS_MNEMONIC_XRSTORS: case ZYDIS_MNEMONIC_XRSTORS64: return false;
+            default: break;
+            }
+            for (unsigned n=0;n<op.ins.operand_count;++n) {
+                const auto &v=op.op[n];
+                if (v.type==ZYDIS_OPERAND_TYPE_REGISTER && (v.actions&ZYDIS_OPERAND_ACTION_MASK_WRITE) &&
+                    xmm_id(v.reg.value)==static_cast<int>(copy.id)) return false;
+            }
+            next+=op.ins.length;
+        }
+        return path[copy.position]==next;
+    }
 
     void need(unsigned id,unsigned lanes) {
         live[id]|=lanes;
@@ -1528,18 +2650,91 @@ class XmmTrace {
     }
     void unknown(std::string_view reason) {scan.uncertain=true; note(reason);}
     void emit(std::uint32_t ip,std::string text) {append_input(out,{ip,std::move(text)},limit);}
-    void integer(unsigned pos,ZydisRegister reg,std::string_view label) {
+    void integer(unsigned pos,ZydisRegister reg,std::string_view label,unsigned physical_lanes=0) {
         OriginScan child;
+        std::optional<OriginScan::VectorCopy> copy;
+        if (physical_lanes && reaches_entry && scan.expand_returns && !scan.callee_entry &&
+            !entry_copy_attempted && out.lines.size()+1<limit) {
+            child.vector_copy=&copy;
+            entry_copy_attempted=true;
+        }
+        const auto first=out.lines.size();
         if (trace_input(out,image,entry,path[pos],path.first(pos),reaches_entry,limit,label,reg,child,&scan)) {
             unknown("operand source unresolved");
             if (!reaches_entry) scan.needs_stack_path=true;
+        } else if (copy && copy->lanes==physical_lanes && copy->position<pos && !out.limited && out.lines.size()==first+1 &&
+                   out.lines.back().rva==path[copy->position] && vector_entry_before(*copy)) {
+            if (copy->lanes==1)
+                emit(entry,"value: entry xmm"+std::to_string(copy->id)+"[0..31]");
+            else emit(entry,"value: entry "+xmm_part({copy->id,3}));
         }
     }
-    bool stack_source(unsigned pos,std::int64_t coordinate,unsigned slice,std::string &text) {
+    static bool scalar_rsp_access(const Instruction &op,const ZydisDecodedOperand &mem,unsigned bits) {
+        return (bits==64 ? op.ins.mnemonic==ZYDIS_MNEMONIC_MOVSD :
+                bits==32 && op.ins.mnemonic==ZYDIS_MNEMONIC_MOVSS) &&
+            op.ins.encoding==ZYDIS_INSTRUCTION_ENCODING_LEGACY && op.ins.operand_count_visible==2 &&
+            op.ins.address_width==64 && mem.type==ZYDIS_OPERAND_TYPE_MEMORY &&
+            mem.mem.type==ZYDIS_MEMOP_TYPE_MEM && mem.size==bits && mem.mem.segment==ZYDIS_REGISTER_SS &&
+            mem.mem.base==ZYDIS_REGISTER_RSP && mem.mem.index==ZYDIS_REGISTER_NONE;
+    }
+
+    // This is an alternate proof only for this one explicit scalar read.
+    // The original frame result and writes remain untouched, including
+    // those for any earlier or unrelated call in this same function.
+    std::optional<Spill> readonly_spill(unsigned pos,std::int64_t start,unsigned bits,const Instruction &load) {
+        if (spill_leaf_attempted || scan.scalar_spill_block==UINT32_MAX ||
+            path[pos]<scan.scalar_spill_block || !scalar_rsp_access(load,load.op[1],bits) ||
+            load.op[1].actions!=ZYDIS_OPERAND_ACTION_READ ||
+            load.op[0].type!=ZYDIS_OPERAND_TYPE_REGISTER || xmm_id(load.op[0].reg.value)<0 ||
+            out.lines.size()+2>=limit) return {};
+        const auto &frame=stack->before[pos];
+        const auto sp=frame.sp;
+        const auto bytes=bits/8;
+        if (sp==Frame::unknown || !frame.entry_coordinates || start<sp || start>INT64_MAX-bytes) return {};
+        const auto end=start+bytes;
+        unsigned barrier=UINT32_MAX;
+        for (unsigned n=0;pos && n<12;++n) {
+            const auto ip=path[--pos];
+            const auto &before=stack->before[pos];
+            if (ip<scan.scalar_spill_block || before.sp!=sp || !before.entry_coordinates) return {};
+            const auto &w=stack->writes[pos];
+            if (w.bytes<0) {
+                if (barrier!=UINT32_MAX) return {};
+                barrier=pos;
+                continue;
+            }
+            if (!w.overlaps(start,end)) continue;
+            if (barrier==UINT32_MAX || w.address!=start || w.bytes!=bytes || w.stride_shift || w.source!=1)
+                return {};
+            Instruction store,call;
+            const Decoder detached;
+            if (!detached.read(image,ip,store) || !scalar_rsp_access(store,store.op[0],bits) ||
+                store.op[0].actions!=ZYDIS_OPERAND_ACTION_WRITE ||
+                store.op[1].type!=ZYDIS_OPERAND_TYPE_REGISTER || xmm_id(store.op[1].reg.value)<0 ||
+                !detached.read(image,path[barrier],call)) return {};
+            spill_leaf_attempted=true;
+            // Detached proof: at most 64 additional decoder requests after
+            // failed normal lookup, independent of the old cache contents.
+            // Caller above-SP bytes do not intersect CALL's push at SP-8.
+            if (readonly_spill_leaf(image,path[barrier],call))
+                return Spill{pos,bits==64 ? 3u : 1u,store.op[1].reg.value};
+            return {};
+        }
+        return {};
+    }
+
+    bool stack_source(unsigned pos,std::int64_t coordinate,unsigned slice,std::string &text,
+                      const Instruction *load=nullptr) {
         const unsigned begin=std::countr_zero(slice);
         const unsigned length=(std::bit_width(slice)-begin)*4;
         const auto at=coordinate+begin*4;
         const auto def=stack->find(pos,at,length*8,reaches_entry && stack->before[pos].entry_coordinates);
+        if (def.index<0 && !def.argument && !def.reached_start && load && (slice==1 || slice==3)) {
+            if (auto spill=readonly_spill(pos,at,length*8,*load)) {
+                spills.push_back(*spill);
+                return true;
+            }
+        }
         if (def.index>=0) {
             Instruction store;
             const auto &w=stack->writes[def.index];
@@ -1596,7 +2791,7 @@ class XmmTrace {
             const auto &frame=stack->before[pos];
             if (frame.assumes_call_frame) record_assumptions(image,out,&scan,{.call_frame=true});
             if (coordinate!=Frame::unknown) {
-                if (stack_source(pos,coordinate,lanes,text)) return;
+                if (stack_source(pos,coordinate,lanes,text,&op)) return;
                 if (lanes&(lanes-1)) {
                     bool complete=true;
                     for (unsigned i=first;i<last;++i)
@@ -1648,6 +2843,16 @@ class XmmTrace {
             if (text.empty()) text=decoder.format(op,image.pe.image_base+path[pos]);
             text+=" ; "+xmm_part({id,defined|unproved})+" after call";
             if (id==0 && defined && !(defined&~3u)) text+=image.sysv_abi() ? " (SysV FP return register)" : " (Win64 FP return register)";
+            if (id==0 && lanes==1 && active==0 && effect==CallEffect::Unproved &&
+                scan.scalar_return_block!=UINT32_MAX && path[pos]>=scan.scalar_return_block &&
+                pos+5>=path.size() && !scan.callee_entry && spills.empty()) {
+                auto sources=scalar_return_sources(decoder,image,path[pos],op.ins);
+                if (!sources.empty()) {
+                    for (auto &row:sources) leaf_rows.push_back(std::move(row));
+                    note("conditional f32 return sources");
+                    unproved=0;
+                }
+            }
             if (unproved) unknown("callee result unresolved");
             if (id==0 && effect==CallEffect::DefinedReturn && site.ret && !scan.first_write_only) {
                 OriginScan source(&scan);
@@ -1700,10 +2905,64 @@ class XmmTrace {
     void writer(unsigned pos,const Instruction &op,unsigned operand,unsigned id) {
         const unsigned wanted=live[id];
         auto write=operand==0 ? xmm_write(op.ins,op.op,wanted) : XmmWrite{};
+        // One legacy packed integer add reads both old qwords. Do not
+        // feed half-dword demands, memory or newer encodings to this rule.
+        const auto exact_xmm=[](const ZydisDecodedOperand &v) {
+            return v.type==ZYDIS_OPERAND_TYPE_REGISTER && v.size==128 &&
+                   v.reg.value>=ZYDIS_REGISTER_XMM0 && v.reg.value<=ZYDIS_REGISTER_XMM15;
+        };
+        const bool pair=!write.known && operand==0 && scan.packed_qword_sources &&
+            (wanted==3 || wanted==12 || wanted==15) &&
+            op.ins.encoding==ZYDIS_INSTRUCTION_ENCODING_LEGACY &&
+            op.ins.mnemonic==ZYDIS_MNEMONIC_PADDQ && op.ins.operand_count_visible==2 &&
+            exact_xmm(op.op[0]) && exact_xmm(op.op[1]) &&
+            op.op[0].actions==ZYDIS_OPERAND_ACTION_READWRITE &&
+            op.op[1].actions==ZYDIS_OPERAND_ACTION_READ;
+        if (pair) {
+            write.known=true;
+            write.affected=wanted;
+            write.inputs[0]=write.inputs[1]=wanted;
+        }
+        if (!write.known && operand==0) {
+            if (op.ins.mnemonic==ZYDIS_MNEMONIC_SHUFPS) {
+                if (scan.allow_shuffle_sources) {
+                    write=xmm_origin_lane_select(op.ins,op.op,wanted);
+                    scan.used_shuffle_sources|=write.known;
+                }
+            } else if (scan.expand_returns) {
+                write=xmm_origin_lane_select(op.ins,op.op,wanted);
+            }
+        }
+        // Legacy 128-bit PALIGNR puts the explicit source in the low half
+        // and the old destination above it. Only complete dwords fit;
+        // a fractional dword could need separately tracked byte writers.
+        // Counts at or beyond the full 32-byte input need no writers.
+        if (!write.known && operand==0 && scan.allow_shuffle_sources &&
+            op.ins.encoding==ZYDIS_INSTRUCTION_ENCODING_LEGACY &&
+            op.ins.mnemonic==ZYDIS_MNEMONIC_PALIGNR && op.ins.operand_count_visible==3 &&
+            exact_xmm(op.op[0]) && exact_xmm(op.op[1]) &&
+            op.op[0].actions==ZYDIS_OPERAND_ACTION_READWRITE &&
+            op.op[1].actions==ZYDIS_OPERAND_ACTION_READ &&
+            op.op[2].type==ZYDIS_OPERAND_TYPE_IMMEDIATE && op.op[2].size==8) {
+            const unsigned count=static_cast<unsigned>(op.op[2].imm.value.u&255);
+            if (count>=32 || !(count&3)) {
+                const unsigned offset=count/4;
+                write.known=true;
+                write.affected=wanted;
+                for (unsigned lane=0;lane<4;++lane) if (wanted&(1u<<lane)) {
+                    const auto source=offset+lane;
+                    if (source<4) write.inputs[1]|=1u<<source;
+                    else if (source<8) write.inputs[0]|=1u<<(source-4);
+                    else write.zero|=1u<<lane;
+                }
+            }
+        }
         if (!write.known) write.affected=wanted;
         if (!write.affected) return;
         consume(id,write.affected);
         auto text=decoder.format(op,image.pe.image_base+path[pos]);
+        if (pair) text+=wanted==3 ? " ; old qword 0 inputs" :
+                         wanted==12 ? " ; old qword 1 inputs" : " ; old qwords 0 and 1 inputs";
         if (write.affected!=15 && (wanted==15 || (write.affected!=1 && write.affected!=3)))
             text+=" ; "+xmm_part({id,write.affected});
         if (write.zero) text+=" ; "+xmm_part({id,write.zero})+" = 0";
@@ -1719,8 +2978,11 @@ class XmmTrace {
             if (src.type!=ZYDIS_OPERAND_TYPE_REGISTER) continue;
             const auto src_id=xmm_id(src.reg.value);
             if (src_id>=0) need(static_cast<unsigned>(src_id),lanes);
-            else if (src.reg.value>=ZYDIS_REGISTER_AL && src.reg.value<=ZYDIS_REGISTER_R15) integer(pos,src.reg.value,"value: ");
-            else unknown("register source unresolved");
+            else if (src.reg.value>=ZYDIS_REGISTER_AL && src.reg.value<=ZYDIS_REGISTER_R15) {
+                const bool qword=wanted==3 && lanes==3 && src.size==64 && i==1 &&
+                    op.ins.mnemonic==ZYDIS_MNEMONIC_MOVQ && op.ins.encoding==ZYDIS_INSTRUCTION_ENCODING_LEGACY;
+                integer(pos,src.reg.value,"value: ",qword ? 3 : 0);
+            } else unknown("register source unresolved");
         }
         if (row<out.lines.size()) out.lines[row].text=std::move(text);
     }
@@ -1759,7 +3021,11 @@ public:
                 if (!noted) {emit(path[pos],"stack store: "+decoder.format(op,image.pe.image_base+path[pos]));noted=true;}
                 const auto id=xmm_id(it->source);
                 if (id>=0) need(id,it->lanes);
-                else integer(pos,it->source,"value: ");
+                else {
+                    const bool low_dword=it->lanes==1 &&
+                        ZydisRegisterGetWidth(ZYDIS_MACHINE_MODE_LONG_64,it->source)==32;
+                    integer(pos,it->source,"value: ",low_dword ? 1 : 0);
+                }
                 it=spills.erase(it);
             }
         }
@@ -1782,7 +3048,32 @@ public:
     }
 };
 } // namespace
-ZyanU32 BranchFlags::scan(const Image &image,std::uint32_t ip,ZyanU32 pending) {
+
+namespace {
+constexpr ZyanU32 x87_compare_flags=ZYDIS_CPUFLAG_CF|ZYDIS_CPUFLAG_PF|ZYDIS_CPUFLAG_ZF;
+bool x87_integer_compare(ZydisMnemonic m) {
+    return m==ZYDIS_MNEMONIC_FCOMI || m==ZYDIS_MNEMONIC_FCOMIP ||
+           m==ZYDIS_MNEMONIC_FUCOMI || m==ZYDIS_MNEMONIC_FUCOMIP;
+}
+
+// Describe the outcome at the original instruction. A popping form or
+// an intervening FSTP can change the current meaning of the ST names.
+const char *x87_branch_outcome(ZydisMnemonic branch) {
+    switch (branch) {
+    case ZYDIS_MNEMONIC_JP: return "unordered";
+    case ZYDIS_MNEMONIC_JNP: return "ordered";
+    case ZYDIS_MNEMONIC_JZ: return "equal or unordered";
+    case ZYDIS_MNEMONIC_JNZ: return "less or greater";
+    case ZYDIS_MNEMONIC_JB: return "less or unordered";
+    case ZYDIS_MNEMONIC_JNB: return "greater or equal";
+    case ZYDIS_MNEMONIC_JBE: return "less, equal or unordered";
+    case ZYDIS_MNEMONIC_JNBE: return "greater";
+    default: return nullptr;
+    }
+}
+} // namespace
+
+ZyanU32 BranchFlags::scan(const Image &image,std::uint32_t ip,ZyanU32 pending,ZeroResult *zero) {
     static const Decoder decoder;
     Instruction op;
     if (!decoder.read(image,ip,op) || opaque(op.ins) || op.ins.meta.category==ZYDIS_CATEGORY_CALL ||
@@ -1791,10 +3082,35 @@ ZyanU32 BranchFlags::scan(const Image &image,std::uint32_t ip,ZyanU32 pending) {
         return 0;
     }
     const auto &ins=op.ins;
-    if (!ins.cpu_flags) return pending;
-    const auto &flags=*ins.cpu_flags;
-    const auto changed=pending & (flags.modified|flags.set_0|flags.set_1|flags.undefined);
+    const auto *cpu=ins.cpu_flags;
+    const auto changed=cpu ? pending & (cpu->modified|cpu->set_0|cpu->set_1|cpu->undefined) : 0u;
+    if (zero && zero->stable) {
+        zero->stable=std::uint64_t(ip)+ins.length==zero->next &&
+            ins.meta.branch_type==ZYDIS_BRANCH_TYPE_NONE;
+        zero->next=ip;
+        if (changed) {
+            // OR writes its result, not just flags. ZF proves zero for the
+            // whole destination only after a full GPR or zero-extending
+            // dword write, with no later alias write on this path.
+            const auto &dst=op.op[0], &src=op.op[1];
+            if (zero->stable && changed==ZYDIS_CPUFLAG_ZF &&
+                (cpu->modified&ZYDIS_CPUFLAG_ZF) && !(cpu->undefined&ZYDIS_CPUFLAG_ZF) &&
+                ins.mnemonic==ZYDIS_MNEMONIC_OR &&
+                ins.operand_count_visible==2 && dst.type==ZYDIS_OPERAND_TYPE_REGISTER &&
+                parent(dst.reg.value)==zero->root && dst.actions==ZYDIS_OPERAND_ACTION_READWRITE &&
+                (dst.size==32 || dst.size==64) && src.type==ZYDIS_OPERAND_TYPE_REGISTER &&
+                src.size==dst.size && src.actions==ZYDIS_OPERAND_ACTION_READ)
+                zero->proven=true;
+        } else {
+            for (unsigned i=0;i<ins.operand_count;++i) {
+                const auto &operand=op.op[i];
+                if (writes(operand,zero->root) || operand.type==ZYDIS_OPERAND_TYPE_MEMORY)
+                    zero->stable=false;
+            }
+        }
+    }
     if (!changed) return pending;
+    const auto &flags=*cpu;
     // Instructions with conditional or undefined flag writes do not establish
     // a producer. Other flags may still be traced through the instruction.
     const bool fp=scalar_compare_width(ins.mnemonic)!=0;
@@ -1810,6 +3126,22 @@ ZyanU32 BranchFlags::scan(const Image &image,std::uint32_t ip,ZyanU32 pending) {
     }
     auto established=defined ? changed & ~flags.undefined : 0u;
     const auto m = ins.mnemonic;
+    bool conditional_x87=false;
+    if (explicit_x87 && x87_integer_compare(m) && ins.encoding==ZYDIS_INSTRUCTION_ENCODING_LEGACY &&
+        ins.operand_count_visible==2 && op.op[0].type==ZYDIS_OPERAND_TYPE_REGISTER &&
+        op.op[0].reg.value==ZYDIS_REGISTER_ST0 && op.op[1].type==ZYDIS_OPERAND_TYPE_REGISTER &&
+        op.op[1].reg.value>=ZYDIS_REGISTER_ST0 && op.op[1].reg.value<=ZYDIS_REGISTER_ST7) {
+        // An unmasked x87 exception can suppress these writes and may
+        // be deferred past an integer Jcc. Record a possible writer but
+        // keep the old unresolved alternative; do not assert flag update.
+        established=changed & flags.modified & ~flags.undefined & x87_compare_flags;
+        conditional_x87=established!=0;
+        unresolved=true;
+    }
+    // Bit scans define only the zero test. Do not infer the destination
+    // on that edge or any of the undefined arithmetic flags.
+    if (m==ZYDIS_MNEMONIC_BSF || m==ZYDIS_MNEMONIC_BSR)
+        established=changed & flags.modified & ~flags.undefined & ZYDIS_CPUFLAG_ZF;
     if (shift_or_rotate(m) || carry_rotate(m) || funnel_shift(m)) {
         const auto count = shift_count(op);
         const auto width = op.op[0].size;
@@ -1831,14 +3163,19 @@ ZyanU32 BranchFlags::scan(const Image &image,std::uint32_t ip,ZyanU32 pending) {
     if (established!=changed) unresolved=true;
     if (established) {
         auto it=std::find_if(writers.begin(),writers.end(),[&](const auto &w){return w.line.rva==ip;});
-        if (it==writers.end()) writers.push_back({{ip,decoder.format(op,image.pe.image_base+ip)},established,ins.mnemonic});
-        else it->mask|=established;
+        if (it==writers.end()) {
+            writers.push_back({{ip,decoder.format(op,image.pe.image_base+ip)},established,ins.mnemonic,conditional_x87});
+            conditional_x87_writers+=conditional_x87;
+        } else it->mask|=established;
     }
     return pending & ~changed;
 }
 
 NativeLine BranchFlags::describe(const Image &image,const Writer &writer) const {
     auto line=writer.line;
+    if (writer.mask==ZYDIS_CPUFLAG_ZF &&
+        (writer.mnemonic==ZYDIS_MNEMONIC_BSF || writer.mnemonic==ZYDIS_MNEMONIC_BSR))
+        line.text+=" ; ZF set iff the source operand is zero";
     if (writer.mask!=required) {
         std::string names;
         for (const auto &[bit,name]:{std::pair{ZYDIS_CPUFLAG_CF,"CF"}, {ZYDIS_CPUFLAG_PF,"PF"},
@@ -1848,7 +3185,17 @@ NativeLine BranchFlags::describe(const Image &image,const Writer &writer) const 
             names+=name;
         }
         if (!names.empty()) line.text=names+": "+line.text;
-    } else if (writers.size()==1 && !unresolved) {
+    }
+    if (writer.conditional) {
+        // The condition is tied to this producer, not to the current ST
+        // names. Keep it conditional even on a sole predecessor path.
+        const auto *outcome=explicit_x87 && writers.size()==1 && writer.mask==required ?
+                            x87_branch_outcome(consumer) : nullptr;
+        if (outcome) line.text+=std::string(" ; if flags updated: taken on x87 compare outcome: ")+outcome;
+        else line.text+=" ; conditional x87 flag writer";
+        return line;
+    }
+    if (writer.mask==required && writers.size()==1 && !unresolved) {
         if (scalar_compare_width(writer.mnemonic)) {
             const auto cond=float_branch_condition(image,line.rva,consumer);
             if (!cond.empty()) line.text+=" ; taken when "+cond;
@@ -1950,7 +3297,8 @@ bool win64_private_inputs_safe(const Image &image,std::uint32_t ip,const ZydisDe
 // block inputs have converged. The work list and the reverse walk use the
 // same compact numbering of the (at most 64) predecessor blocks.
 std::optional<StackOrigin> stack_origin(const Image &image,std::uint32_t entry,std::span<const StackBlock> blocks,
-                                        unsigned load,const OriginScan::StackRead &read,unsigned &remaining,OriginCache &cache) {
+                                        unsigned load,const OriginScan::StackRead &read,unsigned &remaining,OriginCache &cache,
+                                        bool callee_literal) {
     const Decoder decoder(&cache);
     struct Node {
         StackHistory::State input;
@@ -1971,6 +3319,26 @@ std::optional<StackOrigin> stack_origin(const Image &image,std::uint32_t entry,s
     if (!pending || count>remaining) return {};
     auto seen=pending;
     std::vector<StackHistory::Write> writes(count);
+    const auto first=blocks[0].code;
+    unsigned selected_call=UINT32_MAX;
+    if (callee_literal && read.bits==64 && !read.byte && image.is_elf() && image.sysv_abi() && load<first.size()) {
+        // Pick one candidate from already-decoded local metadata. The
+        // ordinary backward write test still decides whether the gap
+        // preserves this exact memory version.
+        for (unsigned n=load;n && load-n<8;) {
+            --n;
+            const auto &op=first[n];
+            if (std::uint64_t(op.ip)+op.length!=first[n+1].ip || op.interrupt) break;
+            if (op.flow==Flow::Call) {
+                if (op.length==5 && (read.literal_call==UINT32_MAX || op.ip==read.literal_call))
+                    selected_call=n;
+                break;
+            }
+            if (op.flow!=Flow::Next) break;
+        }
+    }
+    std::int64_t literal_sp=Frame::unknown;
+    LiteralWrite literal;
     auto slot=Frame::unknown;
     StackOrigin result;
     while (pending) {
@@ -1982,8 +3350,18 @@ std::optional<StackOrigin> stack_origin(const Image &image,std::uint32_t entry,s
         remaining-=static_cast<unsigned>(code.size());
         for (unsigned n=0;n<code.size();++n) {
             if (!i && n==load) result.assumes_call_frame=state.frame.assumes_call_frame;
+            // The ordinary transfer and its write barrier stay unchanged.
+            // Carry at most the one requested receipt through the same
+            // converged caller frame, never across a different call.
+            const bool selected=!i && n==selected_call;
+            if (selected) {
+                literal={};
+                literal_sp=state.frame.sp;
+            }
             writes[nodes[i].start+n]=StackHistory::advance(decoder,image,code[n].ip,state,true,false,
-                                                            !i && n==load ? &slot : nullptr);
+                                                            !i && n==load ? &slot : nullptr,false,
+                                                            selected ? &literal : nullptr);
+            if (!i && n>=selected_call && n<=load && state.frame.sp!=literal_sp) literal={};
             if (state.frame.sp==Frame::unknown || !state.frame.entry_coordinates) return {};
         }
         for (auto children=nodes[i].children;children;children&=children-1) {
@@ -2024,7 +3402,13 @@ std::optional<StackOrigin> stack_origin(const Image &image,std::uint32_t entry,s
         while (n) {
             --n;
             const auto &w=writes[nodes[id].start+n];
-            if (w.bytes<0) return false;
+            if (w.bytes<0) {
+                if (!id && n==selected_call && literal.bytes==8 && literal.offset==start) {
+                    result.literal=StackOrigin::CalleeLiteral{literal.value,block.code[n].ip,literal.writer};
+                    return true;
+                }
+                return false;
+            }
             if (!w.overlaps(start,end)) continue;
             if (w.source<0 || start<w.address || end>w.address+w.bytes) return false;
             const auto ip=block.code[n].ip;
@@ -2053,7 +3437,7 @@ std::optional<StackOrigin> stack_origin(const Image &image,std::uint32_t entry,s
         seen|=bit(i);
         if (!visit(i,blocks[i].code.size())) return {};
     }
-    if (result.incoming.empty()==result.stores.empty()) return {};
+    if (!result.literal && result.incoming.empty()==result.stores.empty()) return {};
     std::sort(result.stores.begin(),result.stores.end(),[](const auto &a,const auto &b) {return a.line.rva<b.line.rva;});
     return result;
 }
@@ -2124,7 +3508,8 @@ static bool preserved_on_returns(const Decoder &decoder,const Image &image,const
 // each conditional branch. Never turn one known arm into a definite result
 // when another path cannot be followed.
 static std::optional<NativeAnswer> conditional_returns(const Image &image,std::uint32_t begin,std::uint32_t use,
-        std::span<const std::uint32_t> through_call,bool reaches_entry,ZydisRegister reg,OriginScan &parent_scan) {
+        std::span<const std::uint32_t> through_call,bool reaches_entry,ZydisRegister reg,OriginScan &parent_scan,
+        bool allow_partial,bool &partial) {
     ReturnPaths route;
     NativeAnswer result;
     OriginAssumptions assumptions;
@@ -2139,8 +3524,20 @@ static std::optional<NativeAnswer> conditional_returns(const Image &image,std::u
         auto value=local_query(image,NativeMode::Origin,begin,use,ZydisRegisterGetString(reg),
                                64,through_call,reaches_entry,&arm);
         if (!route.defined || !route.count || value.lines.size()<2 || value.limited || !value.error.empty() ||
-            arm.uncertain || arm.partial_comparison || !arm.pending.empty() || arm.needs_operand_paths || arm.needs_stack_path)
-            return {};
+            arm.uncertain || arm.partial_comparison || !arm.pending.empty() || arm.needs_operand_paths || arm.needs_stack_path) {
+            // A completed first arm and the opposite arm of the very same
+            // decoded guard. Only positively identified old opaque stops
+            // qualify; overlap, lack of flags, and exhaustion still fail.
+            if (!allow_partial || paths!=2 || route.count!=1 || !route.taken(0) ||
+                route.defined || route.stop!=ReturnPaths::Stop::OpaqueSibling ||
+                !value.error.empty() || result.lines.size()!=2 || values.empty() ||
+                result.lines[1].rva!=route.branches[0].rva ||
+                result.lines[1].reader_entry!=route.branches[0].reader_entry ||
+                result.lines[1].text!=route.branches[0].text)
+                return {};
+            partial=true;
+            break;
+        }
         assumptions.merge(arm.assumptions);
         if (result.lines.empty()) result.lines.push_back(std::move(value.lines.front()));
         std::string prefix="return if ";
@@ -2154,6 +3551,7 @@ static std::optional<NativeAnswer> conditional_returns(const Image &image,std::u
             else if (prior->text!=branch.text) return {};
         }
         auto &first=value.lines[1].text;
+        if (route.zero_extend_al) prefix+=" (EAX = zero_extend(AL))";
         first.replace(0,first.starts_with("callee: ") ? 8 : 0,prefix+": ");
         // Several fields can share the same caller-side pointer chain.
         // Keep every distinct instruction address and link each use to the
@@ -2183,9 +3581,14 @@ static std::optional<NativeAnswer> conditional_returns(const Image &image,std::u
     return result;
 }
 
-NativeAnswer local_query(const Image &image, NativeMode mode, std::uint32_t begin, std::uint32_t use,
+struct LocalFrameWitness {
+    std::optional<NativeLine> store, source;
+};
+
+static NativeAnswer local_query_body(const Image &image, NativeMode mode, std::uint32_t begin, std::uint32_t use,
                          std::string_view reg, std::uint32_t limit,
-                         std::optional<std::span<const std::uint32_t>> path, bool reaches_entry,OriginScan *origin) {
+                         std::optional<std::span<const std::uint32_t>> path, bool reaches_entry,OriginScan *origin,
+                         LocalFrameWitness &local_frame) {
     NativeAnswer out;
     const Decoder decoder(origin ? origin->context.cache : nullptr);
     Instruction current;
@@ -2213,6 +3616,12 @@ NativeAnswer local_query(const Image &image, NativeMode mode, std::uint32_t begi
         auto text = decoder.format(current, image.pe.image_base + use);
         if (!pred.empty())
             text += "  (taken when " + std::string(pred) + ")";
+        // E3 reads the current counter, not condition flags. The address
+        // size selects the lane even when the last flag writer is nearby.
+        else if (current.ins.mnemonic==ZYDIS_MNEMONIC_JRCXZ && current.ins.address_width==64)
+            text += "  (taken when rcx == 0)";
+        else if (current.ins.mnemonic==ZYDIS_MNEMONIC_JECXZ && current.ins.address_width==32)
+            text += "  (taken when ecx == 0)";
         out.lines.push_back({use, std::move(text)});
         if (!pred.empty()) {
             if (auto flags=flag_producer(image,current.ins,history)) {
@@ -2234,8 +3643,13 @@ NativeAnswer local_query(const Image &image, NativeMode mode, std::uint32_t begi
         return trace.run(part,std::move(out.scope));
     }
     std::optional<StackHistory> stack;
+    const bool literal_origin=mode==NativeMode::Origin && origin && origin->expand_returns &&
+        !origin->callee_entry && !origin->first_write_only && reaches_entry;
+    const bool dynamic_origin=literal_origin && origin->allow_unambiguous_local_sources &&
+        !origin->operand_inputs && !origin->stack_operands && image.is_elf() && image.sysv_abi();
+    const bool dual_origin=dynamic_origin && wanted>=ZYDIS_REGISTER_EAX && wanted<=ZYDIS_REGISTER_R15D;
     auto frame_at=[&](unsigned pos) -> const Frame & {
-        if (!stack) stack.emplace(decoder,image,history.first(pos+1),true);
+        if (!stack) stack.emplace(decoder,image,history.first(pos+1),true,false,literal_origin,dynamic_origin,dual_origin);
         return stack->before[pos];
     };
     auto note_frame=[&] {
@@ -2249,6 +3663,8 @@ NativeAnswer local_query(const Image &image, NativeMode mode, std::uint32_t begi
         return slot;
     };
     bool next_is_base=false;
+    bool proved_rsp_copy=false;
+    std::optional<std::uint32_t> preserved_rsp_call;
     auto evidence=[&](std::uint32_t address,std::string text) {
         if (next_is_base) { text.insert(0,"base: "); next_is_base=false; }
         out.lines.push_back({address,std::move(text)});
@@ -2263,6 +3679,126 @@ NativeAnswer local_query(const Image &image, NativeMode mode, std::uint32_t begi
         const auto &value=store.op[w.source];
         if (value.type!=ZYDIS_OPERAND_TYPE_REGISTER) return ZYDIS_REGISTER_NONE;
         return register_part(value.reg.value,bits,static_cast<unsigned>(start-w.address));
+    };
+    // When the incoming RSP offset is unknown, a straight-line suffix
+    // can still prove equality of one write and one load. Do not attach
+    // this local coordinate to the frame model or to argument recovery.
+    bool tried_local_rsp=false;
+    auto stable_step=[&](std::uint32_t ip,std::uint32_t next,Instruction &op) {
+        if (!decoder.read(image,ip,op) || ip>=next || next-ip!=op.ins.length || opaque(op.ins) ||
+            op.ins.meta.branch_type!=ZYDIS_BRANCH_TYPE_NONE ||
+            op.ins.meta.category==ZYDIS_CATEGORY_CALL || op.ins.meta.category==ZYDIS_CATEGORY_RET ||
+            op.ins.meta.category==ZYDIS_CATEGORY_COND_BR || op.ins.meta.category==ZYDIS_CATEGORY_UNCOND_BR ||
+            terminal_instruction(op.ins,image.pe.subsystem)) return false;
+        return std::none_of(op.op,op.op+op.ins.operand_count,
+                           [&](const auto &operand) {return writes(operand,ZYDIS_REGISTER_RSP);});
+    };
+    // Resolve a word already extracted by the GPR writer. This is a
+    // register slice of the original read, not a new 16-bit memory access.
+    auto word_source=[&](unsigned pos,int id,unsigned bit) -> std::optional<NativeLine> {
+        auto next=history[pos];
+        for (unsigned walked=0;pos && walked<8;++walked) {
+            const auto ip=history[--pos];
+            Instruction v;
+            if (!stable_step(ip,next,v)) return {};
+            next=ip;
+            const auto m=v.ins.mnemonic;
+            if (m==ZYDIS_MNEMONIC_VZEROALL ||
+                m==ZYDIS_MNEMONIC_XRSTOR || m==ZYDIS_MNEMONIC_XRSTOR64 ||
+                m==ZYDIS_MNEMONIC_XRSTORS || m==ZYDIS_MNEMONIC_XRSTORS64 ||
+                m==ZYDIS_MNEMONIC_FXRSTOR || m==ZYDIS_MNEMONIC_FXRSTOR64) return {};
+            for (unsigned i=0;i<v.ins.operand_count;++i) {
+                const auto &dst=v.op[i];
+                if (dst.type!=ZYDIS_OPERAND_TYPE_REGISTER || xmm_id(dst.reg.value)!=id ||
+                    !(dst.actions&ZYDIS_OPERAND_ACTION_MASK_WRITE)) continue;
+                const auto bytes=m==ZYDIS_MNEMONIC_MOVQ ? 8u : m==ZYDIS_MNEMONIC_MOVD ? 4u : 0u;
+                const auto &src=v.op[1];
+                if (i || !bytes || bit+16>8*bytes ||
+                    v.ins.encoding!=ZYDIS_INSTRUCTION_ENCODING_LEGACY || v.ins.operand_count_visible!=2 ||
+                    v.ins.address_width!=64 || dst.reg.value!=ZYDIS_REGISTER_XMM0+id ||
+                    dst.actions!=ZYDIS_OPERAND_ACTION_WRITE || src.type!=ZYDIS_OPERAND_TYPE_MEMORY ||
+                    src.mem.type!=ZYDIS_MEMOP_TYPE_MEM || src.actions!=ZYDIS_OPERAND_ACTION_READ ||
+                    (src.mem.segment!=ZYDIS_REGISTER_DS && src.mem.segment!=ZYDIS_REGISTER_SS) ||
+                    src.size!=8*bytes) return {};
+                const auto lane=1u<<(bit/32);
+                const auto transfer=xmm_write(v.ins,v.op,lane);
+                if (!transfer.known || transfer.masked || transfer.zero ||
+                    transfer.affected!=lane || transfer.inputs[1]!=lane) return {};
+                return NativeLine{ip,"source xmm"+std::to_string(id)+"["+std::to_string(bit)+".."+
+                    std::to_string(bit+15)+"] from m"+std::to_string(8*bytes)+": "+
+                    decoder.format(v,image.pe.image_base+ip)};
+            }
+        }
+        return {};
+    };
+    auto local_frame_store=[&](unsigned pos,const ZydisDecodedOperand &src,Instruction &store)
+                           -> std::optional<unsigned> {
+        auto next=history[pos];
+        for (unsigned walked=0;pos && walked<8;++walked) {
+            const auto ip=history[--pos];
+            if (!stable_step(ip,next,store)) return {};
+            next=ip;
+            bool memory_write=false;
+            for (unsigned i=0;i<store.ins.operand_count;++i) {
+                const auto &operand=store.op[i];
+                if (src.mem.base==ZYDIS_REGISTER_RBP && writes(operand,ZYDIS_REGISTER_RBP)) return {};
+                memory_write|=operand.type==ZYDIS_OPERAND_TYPE_MEMORY &&
+                    (operand.actions&ZYDIS_OPERAND_ACTION_MASK_WRITE);
+            }
+            if (!memory_write) continue;
+            // Even a different base may alias. Stop at the first write
+            // unless it is a complete, ordinary copy to this exact slot.
+            const auto &dst=store.op[0];
+            const auto &value=store.op[1];
+            if (store.ins.mnemonic==ZYDIS_MNEMONIC_MOV && store.ins.operand_count==2 &&
+                store.ins.operand_count_visible==2 && store.ins.address_width==64 &&
+                dst.type==ZYDIS_OPERAND_TYPE_MEMORY && dst.actions==ZYDIS_OPERAND_ACTION_WRITE &&
+                dst.mem.type==ZYDIS_MEMOP_TYPE_MEM && dst.mem.segment==ZYDIS_REGISTER_SS &&
+                dst.mem.base==src.mem.base && dst.mem.index==ZYDIS_REGISTER_NONE &&
+                dst.mem.disp.value==src.mem.disp.value && dst.size==src.size &&
+                value.type==ZYDIS_OPERAND_TYPE_REGISTER && value.size==src.size &&
+                register_part(value.reg.value,value.size)!=ZYDIS_REGISTER_NONE) return pos;
+            return {};
+        }
+        return {};
+    };
+    // Look for a single full-width reaching MOV of the store's source,
+    // not a nested origin computation or the register's later value.
+    bool tried_local_rbp=false;
+    auto local_store_source=[&](unsigned pos,const ZydisDecodedOperand &slot,ZydisRegister reg)
+                            -> std::optional<NativeLine> {
+        auto next=history[pos];
+        for (unsigned walked=0;pos && walked<8;++walked) {
+            const auto ip=history[--pos];
+            Instruction op;
+            if (!stable_step(ip,next,op)) return {};
+            next=ip;
+            const auto root=parent(reg);
+            bool changes=false;
+            for (unsigned i=0;i<op.ins.operand_count;++i) {
+                const auto &v=op.op[i];
+                if (writes(v,ZYDIS_REGISTER_RBP)) return {};
+                changes|=writes(v,root);
+                if (v.type!=ZYDIS_OPERAND_TYPE_MEMORY ||
+                    !(v.actions&ZYDIS_OPERAND_ACTION_MASK_WRITE)) continue;
+                // Only an exact, disjoint write in the same local frame
+                // is ignored here. An aliased base supplies no proof.
+                if (op.ins.mnemonic!=ZYDIS_MNEMONIC_MOV || i || op.ins.address_width!=64 ||
+                    v.mem.type!=ZYDIS_MEMOP_TYPE_MEM || v.mem.segment!=ZYDIS_REGISTER_SS ||
+                    v.mem.base!=ZYDIS_REGISTER_RBP || v.mem.index!=ZYDIS_REGISTER_NONE ||
+                    !v.size || v.size%8 ||
+                    (v.mem.disp.value<slot.mem.disp.value+slot.size/8 &&
+                     slot.mem.disp.value<v.mem.disp.value+v.size/8)) return {};
+            }
+            if (!changes) continue;
+            if (op.ins.mnemonic!=ZYDIS_MNEMONIC_MOV || op.ins.operand_count!=2 ||
+                op.ins.operand_count_visible!=2 ||
+                op.op[0].type!=ZYDIS_OPERAND_TYPE_REGISTER || op.op[0].reg.value!=reg ||
+                op.op[0].actions!=ZYDIS_OPERAND_ACTION_WRITE || op.op[0].size!=slot.size ||
+                op.op[1].size!=slot.size) return {};
+            return NativeLine{ip,"store source: "+decoder.format(op,image.pe.image_base+ip)};
+        }
+        return {};
     };
     auto caller_slot=[&](unsigned pos,OriginScan::StackInput input,std::int64_t &start) {
         const auto &frame=frame_at(pos);
@@ -2282,18 +3818,292 @@ NativeAnswer local_query(const Image &image, NativeMode mode, std::uint32_t begi
         }
         if (out.scope.find("caller stack value unresolved")==out.scope.npos) out.scope+="; caller stack value unresolved";
     };
+    bool byte_overlay=false;
+    std::uint32_t overlay_next=0;
+    const bool explicit_return_overlay=origin && origin->allow_unambiguous_local_sources &&
+        !origin->first_write_only && !origin->callee_entry && !origin->operand_inputs &&
+        reaches_entry && image.is_elf() && image.sysv_abi() && !image.go_code(begin) &&
+        (wanted==ZYDIS_REGISTER_RAX || wanted==ZYDIS_REGISTER_EAX) &&
+        current.ins.mnemonic==ZYDIS_MNEMONIC_RET && current.ins.meta.branch_type==ZYDIS_BRANCH_TYPE_NEAR &&
+        current.ins.length==1 && current.ins.address_width==64 && !current.ins.raw.prefix_count &&
+        !current.ins.operand_count_visible;
+    std::optional<std::uint32_t> return_overlay_next;
+    bool collect_zero=origin && origin->first_write_only && origin->collect_zero_bits &&
+        ZydisRegisterGetWidth(ZYDIS_MACHINE_MODE_LONG_64,wanted)==64 && !next_is_base &&
+        wanted>=ZYDIS_REGISTER_RAX && wanted<=ZYDIS_REGISTER_R15 && wanted!=ZYDIS_REGISTER_RSP;
+    struct PartialComplement {
+        unsigned first,bits;
+        std::optional<ZydisDecodedInstruction> condition;
+        unsigned condition_pos;
+    };
+    std::optional<PartialComplement> partial;
+    struct PreservedDword {
+        std::uint32_t mask,younger;
+        unsigned fuel;
+    };
+    std::optional<PreservedDword> preserved_dword;
+    std::optional<std::uint32_t> complement_later;
+    if (origin && origin->select_literal_complement) complement_later=use;
+    auto unresolved_complement=[&] {
+        origin->uncertain=true;
+        out.scope+="; additional sources unresolved";
+    };
+    bool need_dword_definition=false;
+    struct RhsObservation {
+        ZydisRegister base=ZYDIS_REGISTER_NONE;
+        std::uint32_t operation=0,younger=0,call=0;
+        unsigned count=0;
+    } rhs;
+    std::optional<std::uint32_t> rotate_next;
+    unsigned rotate_left=8;
+    auto compare_next=origin && origin->capture_compare_call ? use : UINT32_MAX;
+    auto exchange_next=origin && origin->exchange_edge && !origin->first_write_only &&
+        !origin->callee_entry && !origin->operand_inputs ? use : UINT32_MAX;
+    bool exchange_edge_seen=false;
+    auto unresolved_rotate=[&] {
+        if (origin) origin->uncertain=true;
+        out.scope+="; additional sources unresolved";
+    };
     for (unsigned nback = 0; nback < seen; ++nback) {
         const auto pos=seen-1-nback;
         const auto previous = history[pos];
         Instruction item;
+        if (return_overlay_next && nback>8) return out;
+        if (preserved_dword && !preserved_dword->fuel) return out;
         if (!decoder.read(image, previous, item)) {
+            if (return_overlay_next || preserved_dword) return out;
             if (origin) origin->uncertain=true;
             out.scope+="; earlier source unresolved";
             return out;
         }
+        const auto &compare_ins=item.ins;
+        const bool compare_adjacent=compare_next!=UINT32_MAX &&
+            std::uint64_t(previous)+compare_ins.length==compare_next;
+        if (compare_next!=UINT32_MAX) compare_next=compare_adjacent &&
+            !opaque(compare_ins) && compare_ins.meta.branch_type==ZYDIS_BRANCH_TYPE_NONE &&
+            compare_ins.meta.category!=ZYDIS_CATEGORY_COND_BR &&
+            compare_ins.meta.category!=ZYDIS_CATEGORY_UNCOND_BR &&
+            compare_ins.meta.category!=ZYDIS_CATEGORY_RET ? previous : UINT32_MAX;
+        bool exchange_failure=false;
+        if (exchange_next!=UINT32_MAX) {
+            const auto &edge=*origin->exchange_edge;
+            const auto &ins=item.ins;
+            const auto *flags=ins.cpu_flags;
+            const bool next=std::uint64_t(previous)+ins.length==exchange_next;
+            if (previous==edge.branch) {
+                exchange_edge_seen=!exchange_edge_seen && exchange_next==edge.first && (edge.taken || next) &&
+                    ins.meta.category==ZYDIS_CATEGORY_COND_BR && ins.operand_count_visible==1 &&
+                    flags && flags->tested==ZYDIS_CPUFLAG_ZF &&
+                    (edge.taken ? ins.mnemonic==ZYDIS_MNEMONIC_JNZ : ins.mnemonic==ZYDIS_MNEMONIC_JZ);
+                exchange_next=exchange_edge_seen ? previous : UINT32_MAX;
+            } else if (!next || opaque(ins) || ins.meta.branch_type!=ZYDIS_BRANCH_TYPE_NONE ||
+                       (wanted!=ZYDIS_REGISTER_EAX && wanted!=ZYDIS_REGISTER_RAX)) {
+                exchange_next=UINT32_MAX;
+            } else {
+                const auto ops=std::span(item.op,ins.operand_count);
+                const bool zf_write=flags &&
+                    ((flags->modified|flags->set_0|flags->set_1|flags->undefined)&ZYDIS_CPUFLAG_ZF);
+                exchange_failure=exchange_edge_seen && zf_write && !(flags->undefined&ZYDIS_CPUFLAG_ZF) &&
+                    ins.mnemonic==ZYDIS_MNEMONIC_CMPXCHG;
+                if ((exchange_edge_seen && zf_write) ||
+                    std::ranges::any_of(ops,[](const auto &v){return writes(v,ZYDIS_REGISTER_RAX);}))
+                    exchange_next=UINT32_MAX;
+                else exchange_next=previous;
+            }
+        }
+        // Observe the RHS address only while following the original lhs
+        // trace. A discontinuity or alias write cannot supply a definition.
+        if (rhs.base!=ZYDIS_REGISTER_NONE) {
+            if (++rhs.count>12 || opaque(item.ins) || std::uint64_t(previous)+item.ins.length!=rhs.younger ||
+                item.ins.meta.category==ZYDIS_CATEGORY_UNCOND_BR || item.ins.meta.category==ZYDIS_CATEGORY_RET)
+                rhs.base=ZYDIS_REGISTER_NONE;
+            else {
+                rhs.younger=previous;
+                for (unsigned i=0;i<item.ins.operand_count;++i) {
+                    const auto &v=item.op[i];
+                    if (!writes(v,rhs.base)) continue;
+                    const auto &src=item.op[1];
+                    if (rhs.call && i==0 && v.reg.value==rhs.base && v.size==64 &&
+                        (v.actions&ZYDIS_OPERAND_ACTION_WRITE) && !(v.actions&ZYDIS_OPERAND_ACTION_CONDWRITE) &&
+                        item.ins.mnemonic==ZYDIS_MNEMONIC_MOV && item.ins.operand_count_visible==2 &&
+                        src.type==ZYDIS_OPERAND_TYPE_MEMORY && src.size==64 && item.ins.address_width==64 &&
+                        src.mem.segment==ZYDIS_REGISTER_DS && src.mem.index==ZYDIS_REGISTER_NONE &&
+                        LeafReads::index(src.mem.base)!=LeafReads::invalid &&
+                        src.mem.disp.value>=INT32_MIN && src.mem.disp.value<=INT32_MAX)
+                        *origin->rhs_address={previous,rhs.operation,rhs.call,rhs.base,src.mem.base,
+                                              static_cast<std::int32_t>(src.mem.disp.value)};
+                    rhs.base=ZYDIS_REGISTER_NONE;
+                    break;
+                }
+            }
+        }
         const auto root=parent(wanted);
+        if (preserved_dword) {
+            auto &proof=*preserved_dword;
+            if (std::uint64_t(previous)+item.ins.length!=proof.younger ||
+                item.ins.meta.branch_type!=ZYDIS_BRANCH_TYPE_NONE || opaque(item.ins)) return out;
+            --proof.fuel;
+            proof.younger=previous;
+            const auto ops=std::span(item.op,item.ins.operand_count);
+            const ZydisDecodedOperand *def=nullptr;
+            for (const auto &operand:ops) {
+                if (!writes(operand,root)) continue;
+                if (def || operand.visibility!=ZYDIS_OPERAND_VISIBILITY_EXPLICIT ||
+                    !(operand.actions&ZYDIS_OPERAND_ACTION_WRITE) ||
+                    (operand.actions&ZYDIS_OPERAND_ACTION_CONDWRITE) ||
+                    (operand.size!=32 && operand.size!=64)) return out;
+                def=&operand;
+            }
+            if (!def) continue;
+            if (shift_write(item)==ShiftWrite::Written)
+                evidence(previous,"preserved dword bits 0x"+hex_rva(proof.mask)+": "+
+                    decoder.format(item,image.pe.image_base+previous));
+            return out;
+        }
+        if (rotate_next) {
+            if (!rotate_left || std::uint64_t(previous)+item.ins.length!=*rotate_next ||
+                item.ins.meta.branch_type!=ZYDIS_BRANCH_TYPE_NONE || opaque(item.ins)) {
+                unresolved_rotate();
+                return out;
+            }
+            --rotate_left;
+            *rotate_next=previous;
+            const auto &dst=item.op[0];
+            const auto m=item.ins.mnemonic;
+            for (unsigned i=0;i<item.ins.operand_count;++i) {
+                if (!writes(item.op[i],root)) continue;
+                // Keep the original whole-register value, or the original
+                // value supplied by a known zero-extending dword write.
+                if (i || dst.actions!=ZYDIS_OPERAND_ACTION_WRITE ||
+                    (dst.size!=32 && dst.size!=64) ||
+                    (m!=ZYDIS_MNEMONIC_MOV && m!=ZYDIS_MNEMONIC_MOVZX &&
+                     m!=ZYDIS_MNEMONIC_MOVSX && m!=ZYDIS_MNEMONIC_MOVSXD)) {
+                    unresolved_rotate();
+                    return out;
+                }
+                rotate_next.reset();
+            }
+        }
+        // On a normal near return immediately after LEAVE, the old RBP
+        // supplies RSP. The memory value popped into RBP is not its source.
+        if (!nback && wanted==ZYDIS_REGISTER_RSP && !next_is_base && origin &&
+            origin->allow_owned_stack_witness && !origin->first_write_only && !origin->callee_entry &&
+            image.sysv_abi() && !image.go_code(begin) &&
+            current.ins.mnemonic==ZYDIS_MNEMONIC_RET && current.ins.meta.branch_type==ZYDIS_BRANCH_TYPE_NEAR &&
+            !current.ins.operand_count_visible && item.ins.mnemonic==ZYDIS_MNEMONIC_LEAVE &&
+            item.ins.length==1 && item.ins.address_width==64 && !item.ins.raw.prefix_count &&
+            std::uint64_t(previous)+item.ins.length==use) {
+            evidence(previous,decoder.format(item,image.pe.image_base+previous)+" ; rsp = old rbp + 8");
+            wanted=ZYDIS_REGISTER_RBP;
+            continue;
+        }
+        const auto kind=item.ins.meta.category;
+        if (return_overlay_next) {
+            if (std::uint64_t(previous)+item.ins.length!=*return_overlay_next ||
+                kind==ZYDIS_CATEGORY_CALL || kind==ZYDIS_CATEGORY_RET ||
+                kind==ZYDIS_CATEGORY_COND_BR || kind==ZYDIS_CATEGORY_UNCOND_BR || opaque(item.ins))
+                return out;
+            unsigned writers=0;
+            for (unsigned i=0;i<item.ins.operand_count;++i)
+                writers+=writes(item.op[i],ZYDIS_REGISTER_RAX);
+            if (!writers) {
+                return_overlay_next=previous;
+                continue;
+            }
+            const auto &dst=item.op[0],&src=item.op[1];
+            if (writers==1 && item.ins.encoding==ZYDIS_INSTRUCTION_ENCODING_LEGACY &&
+                !(item.ins.attributes & ZYDIS_ATTRIB_HAS_LOCK) &&
+                item.ins.mnemonic==ZYDIS_MNEMONIC_XOR && item.ins.operand_count_visible==2 &&
+                dst.type==ZYDIS_OPERAND_TYPE_REGISTER && src.type==ZYDIS_OPERAND_TYPE_REGISTER &&
+                (dst.reg.value==ZYDIS_REGISTER_EAX || dst.reg.value==ZYDIS_REGISTER_RAX) &&
+                dst.actions==ZYDIS_OPERAND_ACTION_READWRITE && src.actions==ZYDIS_OPERAND_ACTION_READ &&
+                dst.reg.value==src.reg.value) {
+                // Keep SETcc and its unresolved condition. A full-register
+                // zero followed by only an AL condition write proves 0/1.
+                evidence(previous,decoder.format(item,image.pe.image_base+previous)+
+                         " ; rax bits 63:1 known zero; rax is 0 or 1");
+            }
+            return out;
+        }
+        if (need_dword_definition && (kind==ZYDIS_CATEGORY_CALL || kind==ZYDIS_CATEGORY_COND_BR ||
+            kind==ZYDIS_CATEGORY_UNCOND_BR || kind==ZYDIS_CATEGORY_RET || opaque(item.ins))) return out;
+        if (complement_later) {
+            const auto category=item.ins.meta.category;
+            const bool sequential=*complement_later>=previous && *complement_later-previous==item.ins.length &&
+                category!=ZYDIS_CATEGORY_CALL && category!=ZYDIS_CATEGORY_RET &&
+                category!=ZYDIS_CATEGORY_COND_BR && category!=ZYDIS_CATEGORY_UNCOND_BR && !opaque(item.ins);
+            if (sequential) complement_later=previous;
+            else if (partial) {
+                unresolved_complement();
+                return out;
+            } else complement_later.reset();
+        }
+        if (partial) {
+            unsigned writers=0;
+            for (unsigned i=0; i<item.ins.operand_count; ++i)
+                writers+=writes(item.op[i],root);
+            if (!writers) continue;
+            const auto &dst=item.op[0], &src=item.op[1];
+            const auto m=item.ins.mnemonic;
+            const bool literal=item.ins.encoding==ZYDIS_INSTRUCTION_ENCODING_LEGACY &&
+                item.ins.operand_count_visible==2 && writers==1 &&
+                dst.type==ZYDIS_OPERAND_TYPE_REGISTER && dst.reg.value==wanted &&
+                ((m==ZYDIS_MNEMONIC_MOV && dst.actions==ZYDIS_OPERAND_ACTION_WRITE &&
+                  src.type==ZYDIS_OPERAND_TYPE_IMMEDIATE) ||
+                 (m==ZYDIS_MNEMONIC_XOR && dst.actions==ZYDIS_OPERAND_ACTION_READWRITE &&
+                  src.type==ZYDIS_OPERAND_TYPE_REGISTER && src.reg.value==wanted));
+            if (!literal) {
+                unresolved_complement();
+                return out;
+            }
+            std::optional<NativeLine> flags;
+            if (partial->condition) {
+                flags=flag_producer(image,*partial->condition,history.first(partial->condition_pos));
+                if (!flags) {
+                    unresolved_complement();
+                    return out;
+                }
+            }
+            const auto last=partial->first+partial->bits-1;
+            std::string upper=partial->first ? "bits 0.."+std::to_string(partial->first-1)+" and " : "bits ";
+            upper+=std::to_string(last+1)+"..31";
+            // Origin evidence is paginated after analysis. Keep both
+            // independent definitions and any flags on one physical row.
+            auto &line=out.lines.back().text;
+            line+=" ; defines bits "+std::to_string(partial->first)+".."+std::to_string(last);
+            if (flags) line+=" ; flags@+0x"+hex_rva(flags->rva)+": "+flags->text;
+            line+=" ; "+upper+" from +0x"+hex_rva(previous)+": "+
+                decoder.format(item,image.pe.image_base+previous);
+            return out;
+        }
+        if (collect_zero) {
+            const bool zero=item.ins.mnemonic==ZYDIS_MNEMONIC_XOR &&
+                item.ins.operand_count_visible==2 && item.op[0].type==ZYDIS_OPERAND_TYPE_REGISTER &&
+                item.op[1].type==ZYDIS_OPERAND_TYPE_REGISTER && item.op[0].reg.value==item.op[1].reg.value &&
+                parent(item.op[0].reg.value)==root && item.op[0].size>=32;
+            if (byte_overlay) {
+                if (previous+item.ins.length!=overlay_next || opaque(item.ins) ||
+                    item.ins.meta.category==ZYDIS_CATEGORY_CALL) return out;
+                if (zero) {
+                    origin->zero_bits=~std::uint64_t{1};
+                    return out;
+                }
+                for (unsigned i=0;i<item.ins.operand_count;++i) {
+                    const auto &arg=item.op[i];
+                    if (arg.type==ZYDIS_OPERAND_TYPE_REGISTER &&
+                        (arg.actions & ZYDIS_OPERAND_ACTION_MASK_WRITE) && parent(arg.reg.value)==root)
+                        return out;
+                }
+                overlay_next=previous;
+                continue;
+            }
+            if (zero) origin->zero_bits=~std::uint64_t{0};
+        }
         if (item.ins.meta.category == ZYDIS_CATEGORY_CALL) {
+            collect_zero=false;
+            if (wanted==ZYDIS_REGISTER_RSP && preserved_rsp_call==previous) continue;
             if (call_to_next(item.ins)) {
+                rhs.base=ZYDIS_REGISTER_NONE;
                 if (root!=ZYDIS_REGISTER_RSP) continue;
                 if (out.lines.size()==limit) out.limited=true;
                 else evidence(previous,decoder.format(item,image.pe.image_base+previous)+" (push return address)");
@@ -2301,12 +4111,39 @@ NativeAnswer local_query(const Image &image, NativeMode mode, std::uint32_t begi
             }
             CallSite site(history.first(pos),previous,reaches_entry,origin && origin->callee_entry);
             if (origin && !nback) site.route=origin->return_path;
+            site.want_linear_eax=origin && !origin->first_write_only && !origin->callee_entry &&
+                                 origin->expand_operands && wanted==ZYDIS_REGISTER_EAX && !site.route;
+            LeafReads leaf_reads;
+            if (origin && !origin->first_write_only && !origin->callee_entry && origin->expand_operands &&
+                root==ZYDIS_REGISTER_RAX && (wanted==ZYDIS_REGISTER_EAX || wanted==ZYDIS_REGISTER_RAX) &&
+                !site.route)
+                site.leaf_reads=&leaf_reads;
+            site.want_physical_rdx=origin && wanted==ZYDIS_REGISTER_RDX && !origin->callee_entry &&
+                !origin->first_write_only && !origin->return_path && !next_is_base &&
+                origin->rdx_source_block!=UINT32_MAX && previous>=origin->rdx_source_block &&
+                previous<use && use-previous<=32 && nback<=4;
+            if (site.want_physical_rdx) site.leaf_reads=&leaf_reads;
             const auto effect=call_effect(decoder,image,previous,item.ins,root,accumulator_bytes(wanted),&site);
+            if (rhs.base!=ZYDIS_REGISTER_NONE) {
+                const auto index=LeafReads::index(rhs.base);
+                if (!rhs.call && !site.route && index!=LeafReads::invalid &&
+                    effect==CallEffect::DefinedReturn && site.returned && site.leaf_reads &&
+                    site.leaf_reads->valid && !(site.leaf_reads->touched&(1u<<index)))
+                    rhs.call=previous;
+                else
+                    rhs.base=ZYDIS_REGISTER_NONE;
+            }
             if (site.conditional && origin && origin->expand_returns && root!=ZYDIS_REGISTER_RAX &&
                 preserved_on_returns(decoder,image,item.ins,root,site)) continue;
+            std::optional<NativeAnswer> partial_returns;
             if (site.conditional && origin && origin->expand_returns && root==ZYDIS_REGISTER_RAX) {
-                auto candidates=conditional_returns(image,begin,use,history.first(pos+1),reaches_entry,wanted,*origin);
-                if (candidates) {
+                bool partial=false;
+                const bool allow_partial=origin->report_partial_returns && wanted==ZYDIS_REGISTER_EAX && !nback &&
+                    !origin->callee_entry && !origin->first_write_only && !origin->return_path;
+                auto candidates=conditional_returns(image,begin,use,history.first(pos+1),reaches_entry,wanted,*origin,
+                                                    allow_partial,partial);
+                if (partial) partial_returns=std::move(candidates);
+                else if (candidates) {
                     if (next_is_base) candidates->lines.front().text.insert(0,"base: ");
                     for (auto &line:candidates->lines) append_input(out,std::move(line),limit);
                     out.scope+="; conditional return candidates";
@@ -2316,9 +4153,41 @@ NativeAnswer local_query(const Image &image, NativeMode mode, std::uint32_t begi
             }
             note_call_effect(image,out,origin,site,effect);
             if (effect==CallEffect::Preserved || effect==CallEffect::Convention) continue;
+            if (site.want_physical_rdx && effect==CallEffect::DefinedReturn && site.returned && site.ret) {
+                if (const auto *writer=leaf_reads.full_entry_copy(ZYDIS_REGISTER_RDX)) {
+                    const bool memory=writer->transfer==LeafReads::Transfer::Load;
+                    const auto callee=site.path.front();
+                    const auto src=memory ? leaf_reads.base :
+                        static_cast<ZydisRegister>(ZYDIS_REGISTER_RAX+writer->src);
+                    Instruction op;
+                    if (decoder.read(image,writer->ip,op)) {
+                        if (out.lines.size()==limit) {out.limited=true;return out;}
+                        evidence(previous,decoder.format(item,image.pe.image_base+previous)+" ; callee defines rdx");
+                        append_input(out,{writer->ip,"callee: "+decoder.format(op,image.pe.image_base+writer->ip),callee},limit);
+                        if (memory) {
+                            if (origin) origin->uncertain=true;
+                            out.scope+="; callee memory value unresolved";
+                        }
+                        // Resume at the original caller value, before this
+                        // concrete CALL, not the post-call carrier version.
+                        if (out.limited) return out;
+                        wanted=src;
+                        next_is_base=memory;
+                        continue;
+                    }
+                }
+            }
             if (root==ZYDIS_REGISTER_RAX) {
                 if (effect!=CallEffect::DefinedReturn) {
-                    if (origin) origin->possible_return=origin->uncertain=true;
+                    if (origin) {
+                        origin->possible_return=origin->uncertain=true;
+                        if (compare_adjacent && origin->capture_compare_call && origin->first_write_only &&
+                            item.ins.mnemonic==ZYDIS_MNEMONIC_CALL && item.ins.length==5 &&
+                            item.ins.meta.branch_type==ZYDIS_BRANCH_TYPE_NEAR && !item.ins.raw.prefix_count &&
+                            item.ins.operand_count_visible==1 && item.op[0].type==ZYDIS_OPERAND_TYPE_IMMEDIATE &&
+                            item.ins.raw.imm[0].is_relative)
+                            origin->compare_call_at=previous;
+                    }
                     out.scope+="; callee result unresolved";
                 }
                 if (out.lines.size() == limit) out.limited=true;
@@ -2330,6 +4199,15 @@ NativeAnswer local_query(const Image &image, NativeMode mode, std::uint32_t begi
                     } else if (item.ins.operand_count_visible) label=import_target(image,previous,item.ins,item.op[0]);
                     auto text=label.empty() ? decoder.format(item,image.pe.image_base+previous) : "call "+label;
                     evidence(previous,text+(image.sysv_abi() ? " (SysV return register)" : " (Win64 return register)"));
+                }
+                if (partial_returns) {
+                    // Keep the original unresolved CALL evidence and scope.
+                    // Only append rows after the already validated guard.
+                    out.scope+="; one conditional return proved, other paths not proved to return";
+                    for (auto &row:std::span(partial_returns->lines).subspan(1))
+                        append_input(out,std::move(row),limit);
+                    origin->assumptions.note(out,image);
+                    return out;
                 }
                 if (effect==CallEffect::DefinedReturn && site.ret && (!origin || !origin->first_write_only)) {
                     OriginScan source(origin);
@@ -2352,7 +4230,9 @@ NativeAnswer local_query(const Image &image, NativeMode mode, std::uint32_t begi
                     }
                     // Each callee keeps its own frame until an input is
                     // translated back to its physical location at CALL.
-                    auto value=local_query(image,mode,site.path.front(),site.path[site.ret],ZydisRegisterGetString(wanted),
+                    const bool byte_result=wanted==ZYDIS_REGISTER_EAX && site.zero_extend_al;
+                    const auto callee_reg=byte_result ? ZYDIS_REGISTER_AL : wanted;
+                    auto value=local_query(image,mode,site.path.front(),site.path[site.ret],ZydisRegisterGetString(callee_reg),
                                            limit,std::span(site.path).first(site.ret),false,&source);
                     const auto input=source.pending.empty() ? ZYDIS_REGISTER_NONE : gpr(source.pending);
                     if (value.lines.empty() || !value.error.empty()) return out;
@@ -2371,6 +4251,7 @@ NativeAnswer local_query(const Image &image, NativeMode mode, std::uint32_t begi
                         partial_input(out,origin,false);
                     }
                     value.lines.front().text.insert(0,"callee: ");
+                    if (byte_result && !site.route) value.lines.front().text+=" (EAX = zero_extend(AL))";
                     if (site.route) for (auto &row:value.lines) row.reader_entry=site.path.front();
                     for (auto &row:value.lines) append_input(out,std::move(row),limit);
                     if (out.limited) return out;
@@ -2384,6 +4265,8 @@ NativeAnswer local_query(const Image &image, NativeMode mode, std::uint32_t begi
                             stack_operand_input(out,decoder,image,begin,history,pos,reaches_entry,limit,*stack,std::move(operand),start,def,origin);
                         }
                     }
+                    if (incomplete && site.leaf_reads && !out.limited && !value.limited)
+                        leaf_reads.append(out,limit,site.path.front(),wanted==ZYDIS_REGISTER_EAX ? 32 : 64,operand_inputs);
                     if (source.partial_comparison) partial_input(out,origin);
                     out.limited|=value.limited;
                     if (out.limited || incomplete) return out;
@@ -2486,6 +4369,19 @@ NativeAnswer local_query(const Image &image, NativeMode mode, std::uint32_t begi
             if (op.type != ZYDIS_OPERAND_TYPE_REGISTER || !(op.actions & ZYDIS_OPERAND_ACTION_MASK_WRITE) ||
                 parent(op.reg.value)!=root)
                 continue;
+            if (need_dword_definition) {
+                // A full, unconditional dword definition is enough: the
+                // high old bits at the edit were all zero, not input bits.
+                const auto repeated=ZYDIS_ATTRIB_HAS_REP|ZYDIS_ATTRIB_HAS_REPE|ZYDIS_ATTRIB_HAS_REPNE;
+                if (n || !item.ins.operand_count_visible || op.size!=32 ||
+                    !(op.actions&ZYDIS_OPERAND_ACTION_WRITE) || (op.actions&ZYDIS_OPERAND_ACTION_CONDWRITE) ||
+                    (item.ins.attributes&repeated) || shift_write(item)!=ShiftWrite::Written) return out;
+                for (unsigned j=1;j<item.ins.operand_count;++j)
+                    if (item.op[j].type==ZYDIS_OPERAND_TYPE_REGISTER &&
+                        (item.op[j].actions&ZYDIS_OPERAND_ACTION_MASK_WRITE) &&
+                        parent(item.op[j].reg.value)==root) return out;
+                need_dword_definition=false;
+            }
             const auto width = ZydisRegisterGetWidth(ZYDIS_MACHINE_MODE_LONG_64, wanted);
             if (width == 8 && op.size == 8 && op.reg.value != wanted)
                 continue;
@@ -2534,12 +4430,92 @@ NativeAnswer local_query(const Image &image, NativeMode mode, std::uint32_t begi
                                    reaches_entry, limit, origin);
                 return out;
             }
+            if (exchange_failure && !next_is_base && (width==32 || width==64) && op.size==width &&
+                op.reg.value==wanted && n>=item.ins.operand_count_visible &&
+                (op.actions&ZYDIS_OPERAND_ACTION_CONDWRITE) &&
+                item.ins.encoding==ZYDIS_INSTRUCTION_ENCODING_LEGACY &&
+                item.ins.address_width==64 && item.ins.operand_count_visible==2 &&
+                (item.ins.attributes&ZYDIS_ATTRIB_HAS_LOCK)) {
+                const auto &mem=item.op[0], &src=item.op[1];
+                if (mem.type==ZYDIS_OPERAND_TYPE_MEMORY && mem.mem.type==ZYDIS_MEMOP_TYPE_MEM &&
+                    mem.mem.segment==ZYDIS_REGISTER_DS && mem.size==width &&
+                    !(item.ins.attributes&(ZYDIS_ATTRIB_HAS_SEGMENT|ZYDIS_ATTRIB_HAS_XACQUIRE|ZYDIS_ATTRIB_HAS_XRELEASE)) &&
+                    mem.mem.index==ZYDIS_REGISTER_NONE &&
+                    mem.mem.base>=ZYDIS_REGISTER_RAX && mem.mem.base<=ZYDIS_REGISTER_R15 &&
+                    mem.mem.base!=ZYDIS_REGISTER_RAX && mem.mem.base!=ZYDIS_REGISTER_RSP &&
+                    mem.actions==ZYDIS_OPERAND_ACTION_READ_CONDWRITE &&
+                    src.type==ZYDIS_OPERAND_TYPE_REGISTER && src.size==width &&
+                    (src.actions&ZYDIS_OPERAND_ACTION_MASK_READ) &&
+                    !(src.actions&ZYDIS_OPERAND_ACTION_MASK_WRITE)) {
+                    evidence(previous,std::move(text)+" ; "+ZydisRegisterGetString(wanted)+
+                        " is this operation's observed m"+std::to_string(width)+
+                        " on the ZF=0 edge at +0x"+hex_rva(origin->exchange_edge->branch));
+                    return out;
+                }
+            }
             if (op.actions & ZYDIS_OPERAND_ACTION_CONDWRITE)
                 text += " (conditional write)";
             else if (op.size < width && op.size != 32)
                 text += " (partial register write)";
             const bool supplies_base=next_is_base;
             evidence(previous,std::move(text));
+            if (m==ZYDIS_MNEMONIC_PEXTRW && origin && origin->allow_unambiguous_local_sources &&
+                !origin->callee_entry && !origin->first_write_only && !origin->operand_inputs &&
+                !origin->stack_operands && !supplies_base && !n && out.lines.size()==1 &&
+                out.lines.size()<limit && width==16 && op.size==32 &&
+                wanted==register_part(op.reg.value,16) && root!=ZYDIS_REGISTER_RSP &&
+                item.ins.encoding==ZYDIS_INSTRUCTION_ENCODING_LEGACY && item.ins.operand_count_visible==3 &&
+                op.actions==ZYDIS_OPERAND_ACTION_WRITE) {
+                const auto &vec=item.op[1], &index=item.op[2];
+                if (vec.type==ZYDIS_OPERAND_TYPE_REGISTER && vec.reg.value>=ZYDIS_REGISTER_XMM0 &&
+                    vec.reg.value<=ZYDIS_REGISTER_XMM15 && vec.size==128 &&
+                    vec.actions==ZYDIS_OPERAND_ACTION_READ && index.type==ZYDIS_OPERAND_TYPE_IMMEDIATE &&
+                    index.imm.value.u<8) {
+                    if (auto source=word_source(pos,xmm_id(vec.reg.value),16*unsigned(index.imm.value.u)))
+                        evidence(source->rva,std::move(source->text));
+                }
+            }
+            const bool whole_vector_copy=wanted==op.reg.value && width==64;
+            const bool low_dword_vector_copy=width==32 && parent(wanted)==op.reg.value;
+            if (origin && origin->vector_copy && out.lines.size()==1 && reaches_entry && !supplies_base &&
+                !n && (whole_vector_copy || low_dword_vector_copy) && op.size==64 && root!=ZYDIS_REGISTER_RSP &&
+                op.actions==ZYDIS_OPERAND_ACTION_WRITE && m==ZYDIS_MNEMONIC_MOVQ &&
+                item.ins.encoding==ZYDIS_INSTRUCTION_ENCODING_LEGACY && item.ins.operand_count_visible==2) {
+                const auto &src=item.op[1];
+                if (src.type==ZYDIS_OPERAND_TYPE_REGISTER && src.actions==ZYDIS_OPERAND_ACTION_READ &&
+                    src.reg.value>=ZYDIS_REGISTER_XMM0 && src.reg.value<=ZYDIS_REGISTER_XMM15)
+                    *origin->vector_copy=OriginScan::VectorCopy{pos,static_cast<unsigned>(xmm_id(src.reg.value)),
+                        whole_vector_copy ? 3u : 1u};
+            }
+            if (complement_later && wanted==ZYDIS_REGISTER_EAX && !origin->first_write_only &&
+                !supplies_base && out.lines.size()==1 && root!=ZYDIS_REGISTER_RSP && n==0 && width==32 && op.actions==ZYDIS_OPERAND_ACTION_WRITE &&
+                (op.size==8 || op.size==16) && ZydisRegisterGetWidth(ZYDIS_MACHINE_MODE_LONG_64,op.reg.value)==op.size &&
+                item.ins.encoding==ZYDIS_INSTRUCTION_ENCODING_LEGACY) {
+                const bool condition=item.ins.meta.category==ZYDIS_CATEGORY_SETCC && item.ins.operand_count_visible==1;
+                const bool literal=m==ZYDIS_MNEMONIC_MOV && item.ins.operand_count_visible==2 &&
+                    item.op[1].type==ZYDIS_OPERAND_TYPE_IMMEDIATE;
+                const bool high=op.reg.value>=ZYDIS_REGISTER_AH && op.reg.value<=ZYDIS_REGISTER_BH;
+                if ((condition || literal) &&
+                    register_part(wanted,op.size,high ? 1 : 0)==op.reg.value) {
+                    partial.emplace(PartialComplement{high ? 8u : 0u,op.size,
+                        condition ? std::optional{item.ins} : std::nullopt,pos});
+                    break;
+                }
+            }
+            if (origin && origin->allow_owned_stack_witness && !origin->callee_entry &&
+                !origin->first_write_only && !origin->operand_inputs && !supplies_base &&
+                out.lines.size()==1 && !n && width==64 && wanted==root &&
+                wanted!=ZYDIS_REGISTER_RSP && wanted!=ZYDIS_REGISTER_RBP &&
+                (op.size==8 || op.size==16) && register_part(root,op.size)==op.reg.value &&
+                op.actions==ZYDIS_OPERAND_ACTION_READWRITE &&
+                item.ins.encoding==ZYDIS_INSTRUCTION_ENCODING_LEGACY &&
+                item.ins.operand_count_visible==2 && item.op[1].type==ZYDIS_OPERAND_TYPE_IMMEDIATE &&
+                (m==ZYDIS_MNEMONIC_ROL || m==ZYDIS_MNEMONIC_ROR) && effect==ShiftWrite::Written) {
+                // The rotate permutes the old low bits, leaving the rest
+                // untouched. Both parts depend on the same old register.
+                rotate_next=previous;
+                break;
+            }
             if (op.actions & ZYDIS_OPERAND_ACTION_CONDWRITE || (op.size<width && op.size!=32)) {
                 if ((!origin || (!origin->first_write_only && origin->expand_select)) && n==0 &&
                     item.ins.meta.category==ZYDIS_CATEGORY_CMOV && item.ins.operand_count_visible==2 &&
@@ -2551,9 +4527,73 @@ NativeAnswer local_query(const Image &image, NativeMode mode, std::uint32_t begi
                     if (origin) origin->uncertain=true;
                     out.scope+="; additional sources unresolved";
                 }
+                // Retain the old unresolved verdict and the writer itself.
+                // Only bits outside this physical destination can be traced
+                // independently of the operation, not its flags or result.
+                if (origin && origin->allow_unambiguous_local_sources && !origin->callee_entry &&
+                    !origin->first_write_only && !origin->operand_inputs && !supplies_base &&
+                    !nback && !n && out.lines.size()==1 && out.lines.size()<limit &&
+                    width==32 && (op.size==8 || op.size==16) &&
+                    root>=ZYDIS_REGISTER_RAX && root<=ZYDIS_REGISTER_R15 &&
+                    root!=ZYDIS_REGISTER_RSP && root!=ZYDIS_REGISTER_RBP &&
+                    op.visibility==ZYDIS_OPERAND_VISIBILITY_EXPLICIT &&
+                    (op.actions&ZYDIS_OPERAND_ACTION_WRITE) && !(op.actions&ZYDIS_OPERAND_ACTION_CONDWRITE) &&
+                    item.ins.encoding==ZYDIS_INSTRUCTION_ENCODING_LEGACY &&
+                    item.ins.meta.branch_type==ZYDIS_BRANCH_TYPE_NONE && !opaque(item.ins) &&
+                    effect==ShiftWrite::Written && std::uint64_t(previous)+item.ins.length==use &&
+                    // Leave the established complete SETcc return proof alone.
+                    item.ins.meta.category!=ZYDIS_CATEGORY_SETCC &&
+                    std::none_of(item.op+1,item.op+item.ins.operand_count,
+                                 [&](const auto &other){return writes(other,root);})) {
+                    const auto offset=op.reg.value>=ZYDIS_REGISTER_AH && op.reg.value<=ZYDIS_REGISTER_BH ? 8 : 0;
+                    if (register_part(wanted,op.size,offset/8)==op.reg.value) {
+                        const auto written=((UINT32_C(1)<<op.size)-1)<<offset;
+                        preserved_dword=PreservedDword{~written,previous,8};
+                        break;
+                    }
+                }
+                if (explicit_return_overlay && !nback && !n && !supplies_base &&
+                    out.lines.size()==1 && std::uint64_t(previous)+item.ins.length==use &&
+                    item.ins.encoding==ZYDIS_INSTRUCTION_ENCODING_LEGACY &&
+                    item.ins.meta.category==ZYDIS_CATEGORY_SETCC && item.ins.operand_count_visible==1 &&
+                    op.actions==ZYDIS_OPERAND_ACTION_WRITE && op.reg.value==ZYDIS_REGISTER_AL && op.size==8) {
+                    return_overlay_next=previous;
+                    break;
+                }
+                if (collect_zero && n==0 && !supplies_base && item.ins.meta.category==ZYDIS_CATEGORY_SETCC &&
+                    op.size==8 && op.reg.value==register_part(root,8) &&
+                    !(op.actions & ZYDIS_OPERAND_ACTION_CONDWRITE)) {
+                    byte_overlay=true;
+                    overlay_next=previous;
+                    break;
+                }
                 return out;
             }
             if (origin && origin->first_write_only) return out;
+            // A register swap is two simultaneous copies from the versions
+            // before this instruction. Follow only the requested output.
+            if (m==ZYDIS_MNEMONIC_XCHG && n<2 && item.ins.operand_count_visible==2 &&
+                item.ins.encoding==ZYDIS_INSTRUCTION_ENCODING_LEGACY &&
+                (op.size==32 || op.size==64) && (!origin || !origin->callee_entry)) {
+                const auto &other=item.op[1-n];
+                if (other.type==ZYDIS_OPERAND_TYPE_REGISTER && other.size==op.size &&
+                    op.actions==ZYDIS_OPERAND_ACTION_READWRITE &&
+                    other.actions==ZYDIS_OPERAND_ACTION_READWRITE) {
+                    const auto opposite=parent(other.reg.value);
+                    if (opposite!=root && root!=ZYDIS_REGISTER_RSP && root!=ZYDIS_REGISTER_RBP &&
+                        opposite!=ZYDIS_REGISTER_RSP && opposite!=ZYDIS_REGISTER_RBP) {
+                        const unsigned byte=wanted>=ZYDIS_REGISTER_AH && wanted<=ZYDIS_REGISTER_BH ? 1 : 0;
+                        const auto slice=register_part(other.reg.value,std::min<unsigned>(width,op.size),byte);
+                        if (slice!=ZYDIS_REGISTER_NONE) {
+                            if (width==64 && op.size==32)
+                                out.lines.back().text+=" (zero-extended to 64 bits)";
+                            wanted=slice;
+                            next_is_base=supplies_base;
+                            break;
+                        }
+                    }
+                }
+            }
             if (item.ins.meta.category==ZYDIS_CATEGORY_SETCC) {
                 if (auto flags=flag_producer(image,item.ins,history.first(pos))) {
                     const auto compare=flags->rva;
@@ -2601,7 +4641,15 @@ NativeAnswer local_query(const Image &image, NativeMode mode, std::uint32_t begi
                 return out;
             }
             if (const auto ext = accumulator_extension(m); ext.source != ZYDIS_REGISTER_NONE) {
-                wanted = ext.source;
+                // CBW/CWDE/CDQE copy the input-covered low bits
+                // unchanged. Do not widen an AL/AH/AX source request
+                // and accidentally follow a disjoint byte definition.
+                const unsigned byte=wanted>=ZYDIS_REGISTER_AH && wanted<=ZYDIS_REGISTER_BH ? 1 : 0;
+                const auto lane=!ext.high && parent(wanted)==parent(ext.source)
+                    ? register_part(ext.source,width,byte) : ZYDIS_REGISTER_NONE;
+                // Bits made from the sign, including CBW's new AH and
+                // CWD/CDQ/CQO outputs, still need the original source.
+                wanted=lane!=ZYDIS_REGISTER_NONE ? lane : ext.source;
                 break;
             }
             if (implicit_integer_math(item.ins)) {
@@ -2610,6 +4658,67 @@ NativeAnswer local_query(const Image &image, NativeMode mode, std::uint32_t begi
                 return out;
             }
             const bool full_result=!n && (wanted==op.reg.value || (width==64 && op.size==32));
+            // BMI2 shifts read two old versions; neither is an implicit
+            // read of the destination. Attach only exact covering definitions
+            // from the supplied local history, not a value or an ABI slot.
+            if (full_result && !supplies_base && origin && origin->allow_unambiguous_local_sources &&
+                origin->expand_operands && !origin->callee_entry && !origin->operand_inputs &&
+                (m==ZYDIS_MNEMONIC_SHLX || m==ZYDIS_MNEMONIC_SHRX || m==ZYDIS_MNEMONIC_SARX) &&
+                item.ins.encoding==ZYDIS_INSTRUCTION_ENCODING_VEX && item.ins.operand_count_visible==3 &&
+                (op.size==32 || op.size==64) && item.op[1].type==ZYDIS_OPERAND_TYPE_REGISTER &&
+                item.op[2].type==ZYDIS_OPERAND_TYPE_REGISTER && item.op[1].size==op.size &&
+                item.op[2].size==op.size && parent(item.op[1].reg.value)!=ZYDIS_REGISTER_RSP &&
+                parent(item.op[2].reg.value)!=ZYDIS_REGISTER_RSP) {
+                const std::array regs{item.op[1].reg.value,item.op[2].reg.value};
+                std::array<std::optional<NativeLine>,2> witnesses;
+                unsigned pending=3;
+                auto younger=previous;
+                for (unsigned i=pos, budget=8; i && budget && pending; --budget) {
+                    const auto ip=history[--i];
+                    Instruction source;
+                    if (!decoder.read(image,ip,source) || std::uint64_t(ip)+source.ins.length!=younger ||
+                        opaque(source.ins) || source.ins.meta.category==ZYDIS_CATEGORY_CALL ||
+                        source.ins.meta.category==ZYDIS_CATEGORY_RET ||
+                        source.ins.meta.category==ZYDIS_CATEGORY_COND_BR ||
+                        source.ins.meta.category==ZYDIS_CATEGORY_UNCOND_BR) break;
+                    younger=ip;
+                    for (unsigned arm=0;arm<regs.size();++arm) {
+                        const auto bit=1u<<arm;
+                        if (!(pending&bit)) continue;
+                        for (unsigned k=0;k<source.ins.operand_count;++k) {
+                            const auto &def=source.op[k];
+                            if (!writes(def,parent(regs[arm]))) continue;
+                            pending &= ~bit;
+                            // Only one plain explicit writer of this root:
+                            // a narrower partial write must block the older
+                            // full value rather than be ignored.
+                            const bool repeat=std::any_of(&source.op[0]+k+1,&source.op[0]+source.ins.operand_count,
+                                [&](const auto &other){return writes(other,parent(regs[arm]));});
+                            if (!repeat && def.visibility==ZYDIS_OPERAND_VISIBILITY_EXPLICIT &&
+                                (def.actions&ZYDIS_OPERAND_ACTION_WRITE) &&
+                                !(def.actions&ZYDIS_OPERAND_ACTION_CONDWRITE) &&
+                                (def.size==32 || def.size==64) && source.ins.meta.category!=ZYDIS_CATEGORY_SHIFT &&
+                                source.ins.meta.category!=ZYDIS_CATEGORY_ROTATE)
+                                witnesses[arm]=NativeLine{ip,decoder.format(source,image.pe.image_base+ip)};
+                            break;
+                        }
+                    }
+                }
+                const bool same=regs[0]==regs[1];
+                if (witnesses[0]) {
+                    witnesses[0]->text.insert(0,same ? "value/count: " : "value: ");
+                    append_input(out,std::move(*witnesses[0]),limit);
+                }
+                if (!same && witnesses[1]) {
+                    witnesses[1]->text.insert(0,"count: ");
+                    append_input(out,std::move(*witnesses[1]),limit);
+                }
+                if (bool(witnesses[0])!=bool(witnesses[1])) {
+                    origin->uncertain=true;
+                    out.scope+="; additional shift inputs unresolved";
+                }
+                return out;
+            }
             const bool carry=full_result && (m==ZYDIS_MNEMONIC_ADC || m==ZYDIS_MNEMONIC_SBB);
             if (carry) {
                 if (auto writer=flag_producer(image,item.ins,history.first(pos))) {
@@ -2621,6 +4730,50 @@ NativeAnswer local_query(const Image &image, NativeMode mode, std::uint32_t begi
                 if (m==ZYDIS_MNEMONIC_SBB && item.op[1].type==ZYDIS_OPERAND_TYPE_REGISTER &&
                     op.reg.value==item.op[1].reg.value) return out;
             }
+            if (!nback && !n && !supplies_base && width==8 &&
+                origin && origin->allow_unambiguous_local_sources && origin->expand_operands &&
+                !origin->callee_entry && !origin->operand_inputs && !origin->stack_operands &&
+                m==ZYDIS_MNEMONIC_BSWAP && item.ins.encoding==ZYDIS_INSTRUCTION_ENCODING_LEGACY &&
+                item.ins.operand_count_visible==1 && (op.size==32 || op.size==64) &&
+                op.actions==ZYDIS_OPERAND_ACTION_READWRITE && root!=ZYDIS_REGISTER_RSP &&
+                std::uint64_t(previous)+item.ins.length==use) {
+                const unsigned byte=wanted>=ZYDIS_REGISTER_AH && wanted<=ZYDIS_REGISTER_BH ? 1 : 0;
+                if (register_part(op.reg.value,8,byte)!=wanted) return out;
+                const auto low=op.size-8-8*byte;
+                auto younger=previous;
+                for (unsigned i=pos, budget=4; i && budget; --budget) {
+                    const auto ip=history[--i];
+                    Instruction load;
+                    if (!decoder.read(image,ip,load) || std::uint64_t(ip)+load.ins.length!=younger ||
+                        opaque(load.ins) || load.ins.meta.category==ZYDIS_CATEGORY_CALL ||
+                        load.ins.meta.category==ZYDIS_CATEGORY_RET ||
+                        load.ins.meta.category==ZYDIS_CATEGORY_COND_BR ||
+                        load.ins.meta.category==ZYDIS_CATEGORY_UNCOND_BR) break;
+                    younger=ip;
+                    unsigned writers=0;
+                    for (unsigned k=0;k<load.ins.operand_count;++k)
+                        writers+=writes(load.op[k],root);
+                    if (!writers) continue;
+                    const auto &dst=load.op[0],&src=load.op[1];
+                    if (writers==1 && load.ins.mnemonic==ZYDIS_MNEMONIC_MOV &&
+                        load.ins.encoding==ZYDIS_INSTRUCTION_ENCODING_LEGACY &&
+                        load.ins.operand_count==2 && load.ins.operand_count_visible==2 &&
+                        load.ins.address_width==64 && dst.type==ZYDIS_OPERAND_TYPE_REGISTER &&
+                        dst.reg.value==op.reg.value && dst.size==op.size &&
+                        dst.actions==ZYDIS_OPERAND_ACTION_WRITE &&
+                        src.type==ZYDIS_OPERAND_TYPE_MEMORY && src.size==op.size &&
+                        src.actions==ZYDIS_OPERAND_ACTION_READ && src.mem.type==ZYDIS_MEMOP_TYPE_MEM &&
+                        (src.mem.segment==ZYDIS_REGISTER_DS || src.mem.segment==ZYDIS_REGISTER_SS)) {
+                        // Point at the one original load, not at a new
+                        // byte read using a potentially newer address.
+                        append_input(out,{ip,decoder.format(load,image.pe.image_base+ip)+
+                            " ; source bits "+std::to_string(low)+".."+std::to_string(low+7)+
+                            " of this m"+std::to_string(src.size)+" load"},limit);
+                    }
+                    break;
+                }
+                return out;
+            }
             if (full_result && item.ins.operand_count_visible==1 &&
                 (m==ZYDIS_MNEMONIC_INC || m==ZYDIS_MNEMONIC_DEC || m==ZYDIS_MNEMONIC_NEG ||
                  m==ZYDIS_MNEMONIC_NOT || m==ZYDIS_MNEMONIC_BSWAP)) {
@@ -2628,6 +4781,25 @@ NativeAnswer local_query(const Image &image, NativeMode mode, std::uint32_t begi
                 break;
             }
             const bool covers_slice=full_result || (!n && width<op.size);
+            if (origin && origin->expand_returns && covers_slice && root!=ZYDIS_REGISTER_RSP &&
+                item.ins.operand_count_visible==2 && item.op[1].type==ZYDIS_OPERAND_TYPE_IMMEDIATE && (op.size==16 || op.size==32 || op.size==64) &&
+                (m==ZYDIS_MNEMONIC_BTS || m==ZYDIS_MNEMONIC_BTR || m==ZYDIS_MNEMONIC_BTC)) {
+                const auto bit=static_cast<unsigned>(item.op[1].imm.value.u)&(op.size-1);
+                const auto low=wanted>=ZYDIS_REGISTER_AH && wanted<=ZYDIS_REGISTER_BH ? 8u : 0u;
+                if (m!=ZYDIS_MNEMONIC_BTC && bit>=low && bit<low+width) {
+                    // Do not blame an overwritten bit on the old value.
+                    // Continue only if the same backward pass can prove
+                    // all other high bits zero and only the low dword live.
+                    if (width!=64 || op.size!=64 || bit<32) return out;
+                    const auto slice=register_part(op.reg.value,32);
+                    if (slice==ZYDIS_REGISTER_NONE) return out;
+                    wanted=slice;
+                    need_dword_definition=true;
+                } else if (width==64 && op.size==32) {
+                    wanted=op.reg.value;
+                }
+                break;
+            }
             const bool arithmetic=covers_slice && item.ins.operand_count_visible==2 && (carry || binary_update(m));
             const bool shift=covers_slice && item.ins.operand_count_visible==2 && shift_or_rotate(m);
             if ((arithmetic || shift) && item.op[1].type==ZYDIS_OPERAND_TYPE_IMMEDIATE) {
@@ -2656,6 +4828,11 @@ NativeAnswer local_query(const Image &image, NativeMode mode, std::uint32_t begi
             }
             if (arithmetic && item.op[1].type==ZYDIS_OPERAND_TYPE_MEMORY) {
                 const auto &src=item.op[1];
+                if (!nback && origin && origin->rhs_address && wanted==ZYDIS_REGISTER_RAX && src.size==64 &&
+                    LeafReads::index(src.mem.base)!=LeafReads::invalid && src.mem.base==parent(src.mem.base) &&
+                    src.mem.segment==ZYDIS_REGISTER_DS && src.mem.index==ZYDIS_REGISTER_NONE &&
+                    item.ins.address_width==64 && std::uint64_t(previous)+item.ins.length==use)
+                    rhs={src.mem.base,previous,previous};
                 if (stack_address_operand(item,src)) {
                     const auto slot=slot_at(pos,item,src);
                     if (slot!=Frame::unknown && stack->before[pos].entry_coordinates &&
@@ -2689,10 +4866,34 @@ NativeAnswer local_query(const Image &image, NativeMode mode, std::uint32_t begi
                     wanted=op.reg.value;
                     break;
                 }
-                if (!origin || origin->expand_operands)
+                if (!origin || origin->expand_operands) {
+                    auto lhs=op.reg.value,rhs=item.op[1].reg.value;
+                    const bool high=wanted>=ZYDIS_REGISTER_AH && wanted<=ZYDIS_REGISTER_BH;
+                    // Each output bit of these operations uses only the
+                    // matching input bits. Keep the wider instruction row,
+                    // but don't turn a low-lane Origin into two full-register
+                    // requests. Other operations keep the old demand.
+                    if (!n && width<op.size && !high && reaches_entry &&
+                        origin && origin->expand_returns && !origin->first_write_only &&
+                        !origin->callee_entry && !origin->operand_inputs &&
+                        (m==ZYDIS_MNEMONIC_AND || m==ZYDIS_MNEMONIC_OR || m==ZYDIS_MNEMONIC_XOR) &&
+                        item.ins.encoding==ZYDIS_INSTRUCTION_ENCODING_LEGACY &&
+                        op.actions==ZYDIS_OPERAND_ACTION_READWRITE && item.op[1].actions==ZYDIS_OPERAND_ACTION_READ &&
+                        op.size==item.op[1].size) {
+                        const auto a=register_part(lhs,width),b=register_part(rhs,width);
+                        if (a==wanted && b!=ZYDIS_REGISTER_NONE) {lhs=a;rhs=b;}
+                    }
+                    const auto next=std::uint64_t(previous)+item.ins.length;
+                    auto *join=origin && !nback && !n && !shift && width==op.size &&
+                        (width==32 || width==64) && item.op[1].size==width && next==use &&
+                        current.ins.meta.category==ZYDIS_CATEGORY_CALL &&
+                        current.ins.meta.branch_type==ZYDIS_BRANCH_TYPE_NEAR &&
+                        current.ins.raw.imm[0].is_relative && !call_to_next(current.ins) &&
+                        op.actions==ZYDIS_OPERAND_ACTION_READWRITE && item.op[1].actions==ZYDIS_OPERAND_ACTION_READ
+                        ? origin->operand_join : nullptr;
                     operand_sources(out,image,begin,previous,history.first(pos),reaches_entry,limit,origin,
-                                    op.reg.value,shift ? "value: " : "lhs: ",item.op[1].reg.value,shift ? "count: " : "rhs: ");
-                else origin->uncertain=true;
+                                    lhs,shift ? "value: " : "lhs: ",rhs,shift ? "count: " : "rhs: ",join);
+                } else origin->uncertain=true;
                 return out;
             }
             // Three-operand IMUL reads the explicit source and immediate. The
@@ -2711,6 +4912,65 @@ NativeAnswer local_query(const Image &image, NativeMode mode, std::uint32_t begi
                 if (m==ZYDIS_MNEMONIC_MOVSX) byte=0;
             }
             if (src.type==ZYDIS_OPERAND_TYPE_REGISTER) {
+                // Use the version of RSP that the original MOV actually
+                // captured, not RSP at the later CALL. Keep the old stack
+                // operations visible in the backward trace.
+                if (origin && origin->allow_unambiguous_local_sources && origin->expand_returns &&
+                    !origin->callee_entry && !origin->first_write_only && !origin->operand_inputs &&
+                    !origin->stack_operands && !origin->return_path && out.lines.size()==1 &&
+                    current.ins.meta.category==ZYDIS_CATEGORY_CALL &&
+                    current.ins.meta.branch_type==ZYDIS_BRANCH_TYPE_NEAR &&
+                    current.ins.raw.imm[0].is_relative && !call_to_next(current.ins) &&
+                    image.is_elf() && sysv_function(image,begin) && reaches_entry && pos && pos<=16 &&
+                    m==ZYDIS_MNEMONIC_MOV && item.ins.encoding==ZYDIS_INSTRUCTION_ENCODING_LEGACY &&
+                    src.reg.value==ZYDIS_REGISTER_RSP && bits==64 && width==64 && !byte &&
+                    op.reg.value!=ZYDIS_REGISTER_RSP && op.reg.value!=ZYDIS_REGISTER_RBP &&
+                    op.actions==ZYDIS_OPERAND_ACTION_WRITE && src.actions==ZYDIS_OPERAND_ACTION_READ) {
+                    // A small caller replay may reuse the existing
+                    // bounded return/footprint check for one exact call.
+                    // Only carry its frame coordinate, never stored values.
+                    static constexpr std::array args{ZYDIS_REGISTER_RDI,ZYDIS_REGISTER_RSI,ZYDIS_REGISTER_RDX,
+                                                     ZYDIS_REGISTER_RCX,ZYDIS_REGISTER_R8,ZYDIS_REGISTER_R9};
+                    StackHistory::State state;
+                    std::optional<std::uint32_t> call;
+                    std::int64_t call_sp=Frame::unknown;
+                    for (unsigned i=0;i<pos;++i) {
+                        const auto before=state.frame;
+                        const auto ip=history[i];
+                        const bool same_slot=std::any_of(args.begin(),args.end(),[&](auto reg) {
+                            return state.regs.get(before,reg).slot()==before.sp;
+                        });
+                        StackHistory::advance(decoder,image,ip,state,false,false);
+                        if (state.frame.entry_coordinates && state.frame.sp!=Frame::unknown) continue;
+                        if (call || !i || before.sp>=0 || before.sp==Frame::unknown ||
+                            std::find(args.begin(),args.end(),op.reg.value)==args.end() || !same_slot) break;
+                        Instruction call_op;
+                        if (!decoder.read(image,ip,call_op) || call_op.ins.mnemonic!=ZYDIS_MNEMONIC_CALL)
+                            break;
+                        CallSite site(history.first(i),ip,true);
+                        site.balance_frame=true;
+                        CallWalk walk;
+                        walk.remaining=24;
+                        if (call_effect(decoder,image,ip,call_op.ins,ZYDIS_REGISTER_RSP,0,&site,&walk)
+                            !=CallEffect::Preserved || !site.returned) break;
+                        call=ip;
+                        call_sp=before.sp;
+                        state.frame=before;
+                        state.frame.bp=Frame::unknown;
+                    }
+                    const auto sp=state.frame.sp;
+                    if (call && sp!=call_sp) state.frame.entry_coordinates=false;
+                    if (call && state.frame.entry_coordinates && sp!=Frame::unknown) {
+                        preserved_rsp_call=call;
+                    }
+                    if (state.frame.entry_coordinates && sp!=Frame::unknown && sp) {
+                        out.lines.back().text+=" ; entry rsp"+std::string(sp<0 ? "-" : "+")+
+                            std::to_string(sp<0 ? -sp : sp);
+                        if (preserved_rsp_call)
+                            out.lines.back().text+=" ; verified return from call@+0x"+hex_rva(*preserved_rsp_call);
+                        proved_rsp_copy=true;
+                    }
+                }
                 const auto part=register_part(src.reg.value,bits,byte);
                 if (part==ZYDIS_REGISTER_NONE) return out;
                 wanted=part;
@@ -2735,7 +4995,117 @@ NativeAnswer local_query(const Image &image, NativeMode mode, std::uint32_t begi
                         return out;
                     }
                     const auto start=slot+byte;
-                    const auto def=stack->find(pos,start,bits,reaches_entry && stack->before[pos].entry_coordinates);
+                    const bool literal_calls=literal_origin && !product && !next_is_base && !byte && bits==src.size;
+                    const bool ymm_cover=origin && origin->allow_owned_stack_witness && !origin->callee_entry &&
+                        !origin->first_write_only && !origin->operand_inputs && !origin->stack_operands &&
+                        !product && !next_is_base && !byte && image.sysv_abi() &&
+                        m==ZYDIS_MNEMONIC_MOV && bits==64 && width==64 && src.size==64 &&
+                        src.mem.base==ZYDIS_REGISTER_RSP && src.mem.index==ZYDIS_REGISTER_NONE &&
+                        src.mem.segment==ZYDIS_REGISTER_SS && stack->before[pos].sp!=Frame::unknown;
+                    const bool xmm_cover=ymm_cover && origin->allow_unambiguous_local_sources &&
+                        origin->expand_returns && reaches_entry && image.is_elf() && !image.go_code(begin) &&
+                        stack->before[pos].entry_coordinates && !stack->before[pos].assumes_call_frame &&
+                        !n && item.ins.encoding==ZYDIS_INSTRUCTION_ENCODING_LEGACY &&
+                        item.ins.operand_count==2 && item.ins.operand_count_visible==2 &&
+                        !(item.ins.attributes&ZYDIS_ATTRIB_HAS_SEGMENT) &&
+                        op.size==64 && op.actions==ZYDIS_OPERAND_ACTION_WRITE &&
+                        src.actions==ZYDIS_OPERAND_ACTION_READ;
+                    const auto def=stack->find(pos,start,bits,reaches_entry && stack->before[pos].entry_coordinates,
+                                               literal_calls,ymm_cover,xmm_cover);
+                    if (def.index<0 && def.untyped_cover<0 && !def.literal.bytes && !def.reached_start &&
+                        origin && origin->allow_unambiguous_local_sources && reaches_entry &&
+                        !origin->callee_entry && !origin->operand_inputs && !origin->stack_operands &&
+                        !origin->first_write_only && !product && !next_is_base && !byte &&
+                        (m==ZYDIS_MNEMONIC_MOVSX || m==ZYDIS_MNEMONIC_MOVZX) &&
+                        !n && item.ins.operand_count==2 && op.actions==ZYDIS_OPERAND_ACTION_WRITE &&
+                        (!item.ins.raw.prefix_count || (item.ins.raw.prefix_count==1 &&
+                         (item.ins.raw.prefixes[0].value&0xf0)==0x40)) &&
+                        bits==16 && src.size==16 && src.actions==ZYDIS_OPERAND_ACTION_READ &&
+                        src.mem.base==ZYDIS_REGISTER_RSP && src.mem.index==ZYDIS_REGISTER_NONE &&
+                        src.mem.segment==ZYDIS_REGISTER_SS && (width==32 || width==64) &&
+                        (op.size==32 || op.size==64) && out.lines.size()+2<=limit) {
+                        std::array<Instruction,2> stores;
+                        if (const auto word=stack->split_word(decoder,image,history,pos,start,stores)) {
+                            std::uint64_t value=*word;
+                            if (m==ZYDIS_MNEMONIC_MOVSX && (value&0x8000)) value|=UINT64_MAX<<16;
+                            if (op.size==32 || width==32) value&=UINT32_MAX;
+                            out.lines.back().text+=" ; m16=0x"+hex_rva(*word)+
+                                "; "+ZydisRegisterGetString(wanted)+"=0x"+hex_rva(value);
+                            for (unsigned i=0;i<2;++i) {
+                                const auto ip=history[pos-1-i];
+                                evidence(ip,"stack store: "+decoder.format(stores[i],image.pe.image_base+ip));
+                            }
+                            return out;
+                        }
+                    }
+                    if (def.untyped_cover>=0) {
+                        const auto index=static_cast<unsigned>(def.untyped_cover);
+                        const auto ip=history[index];
+                        Instruction store;
+                        if (decoder.read(image,ip,store) && store.ins.address_width==64 &&
+                            store.ins.operand_count==2 && store.ins.operand_count_visible==2) {
+                            const auto &dst=store.op[0], &value=store.op[1];
+                            const auto lane=start-stack->writes[index].address;
+                            const bool ymm=store.ins.mnemonic==ZYDIS_MNEMONIC_VMOVDQA &&
+                                store.ins.encoding==ZYDIS_INSTRUCTION_ENCODING_VEX &&
+                                value.type==ZYDIS_OPERAND_TYPE_REGISTER &&
+                                value.reg.value>=ZYDIS_REGISTER_YMM0 && value.reg.value<=ZYDIS_REGISTER_YMM15 &&
+                                dst.size==256 && value.size==256 && lane>=0 && lane<=24 && lane%8==0;
+                            // A 64-bit reload uses the indicated half of this original
+                            // stack store, not the current value of its XMM register.
+                            const bool xmm=xmm_cover && store.ins.mnemonic==ZYDIS_MNEMONIC_MOVAPS &&
+                                store.ins.encoding==ZYDIS_INSTRUCTION_ENCODING_LEGACY &&
+                                !(store.ins.attributes&ZYDIS_ATTRIB_HAS_SEGMENT) &&
+                                value.type==ZYDIS_OPERAND_TYPE_REGISTER &&
+                                value.reg.value>=ZYDIS_REGISTER_XMM0 && value.reg.value<=ZYDIS_REGISTER_XMM15 &&
+                                dst.size==128 && value.size==128 && (lane==0 || lane==8);
+                            if ((ymm || xmm) && dst.type==ZYDIS_OPERAND_TYPE_MEMORY &&
+                                dst.actions==ZYDIS_OPERAND_ACTION_WRITE && dst.mem.type==ZYDIS_MEMOP_TYPE_MEM &&
+                                dst.mem.base==ZYDIS_REGISTER_RSP && dst.mem.index==ZYDIS_REGISTER_NONE &&
+                                dst.mem.segment==ZYDIS_REGISTER_SS && value.actions==ZYDIS_OPERAND_ACTION_READ) {
+                                if (out.lines.size()==limit) {out.limited=true; return out;}
+                                const auto low=std::to_string(lane*8), high=std::to_string(lane*8+63);
+                                evidence(ip,"stack store: "+decoder.format(store,image.pe.image_base+ip)+
+                                    " ; value: "+ZydisRegisterGetString(value.reg.value)+"["+low+".."+high+"]");
+                                return out;
+                            }
+                        }
+                    }
+                    if (def.literal.bytes) {
+                        out.lines.back().text+=" ; loaded value=0x"+hex_rva(def.literal.value)+
+                            " from callee store +0x"+hex_rva(def.literal.writer);
+                        return out;
+                    }
+                    if (def.dual_call && dual_origin && bits==32 && width==32 && !product && !byte && !next_is_base) {
+                        const auto &base=*def.dual_call;
+                        if (const auto proof=closed_dual_stack_read(decoder,image,history[base.index],base,item,start)) {
+                            out.lines.back().text+=" ; loaded value=u32(load@+0x"+hex_rva(proof->read)+
+                                "[image+0x"+hex_rva(proof->source)+"]) from callee store +0x"+hex_rva(proof->write);
+                            return out;
+                        }
+                        if ((wanted==ZYDIS_REGISTER_ECX || wanted==ZYDIS_REGISTER_R8D) &&
+                            current.ins.mnemonic==ZYDIS_MNEMONIC_CALL && current.ins.length==5 &&
+                            current.ins.meta.branch_type==ZYDIS_BRANCH_TYPE_NEAR &&
+                            current.ins.raw.imm[0].is_relative && !call_to_next(current.ins)) {
+                            const auto call=history[base.index];
+                            if (const auto proof=closed_frame_word(decoder,image,call,base,item,start)) {
+                                out.lines.back().text+=" ; loaded value="+frame_word_text(proof->word,call)+
+                                    " from callee store +0x"+hex_rva(proof->writer);
+                                return out;
+                            }
+                        }
+                    }
+                    if (def.dynamic_call && bits==16 && dynamic_origin) {
+                        const auto &base=*def.dynamic_call;
+                        if (const auto proof=closed_stack_value(decoder,image,history[base.index],base,item,start)) {
+                            const auto value="u16(load@+0x"+hex_rva(proof->read)+"["+
+                                ZydisRegisterGetString(proof->input)+"+"+std::to_string(proof->offset)+"])";
+                            out.lines.back().text+=" ; loaded value="+
+                                (proof->swapped ? "bswap16("+value+")" : value)+
+                                " from callee store +0x"+hex_rva(proof->write);
+                            return out;
+                        }
+                    }
                     if (def.index>=0) {
                         wanted=store_source(def.index,start,bits);
                         if (wanted==ZYDIS_REGISTER_NONE) return out;
@@ -2758,16 +5128,68 @@ NativeAnswer local_query(const Image &image, NativeMode mode, std::uint32_t begi
                         }
                         origin->uncertain=true;
                         origin->needs_stack_path|=def.reached_start && !reaches_entry;
-                        if (def.reached_start) defer_load();
+                        // The exact first unresolved write of this demand
+                        // may be a direct call with an existing literal receipt.
+                        // A partial overlap is not such a barrier.
+                        bool call_candidate=false;
+                        if (!reaches_entry && origin->allow_unambiguous_local_sources && origin->expand_returns &&
+                            !origin->first_write_only &&
+                            !origin->callee_entry && !origin->operand_inputs && !origin->stack_operands &&
+                            !address && !product && !next_is_base && !byte && width==64 && bits==64 &&
+                            src.size==64 && m==ZYDIS_MNEMONIC_MOV && image.is_elf() && image.sysv_abi() &&
+                            src.mem.base==ZYDIS_REGISTER_RSP && src.mem.index==ZYDIS_REGISTER_NONE &&
+                            src.mem.segment==ZYDIS_REGISTER_SS && def.unknown_write>=0 &&
+                            pos-static_cast<unsigned>(def.unknown_write)<=8) {
+                            Instruction call;
+                            call_candidate=decoder.read(image,history[def.unknown_write],call) &&
+                                call.ins.mnemonic==ZYDIS_MNEMONIC_CALL && call.ins.length==5 &&
+                                call.ins.raw.imm[0].is_relative;
+                        }
+                        if (def.reached_start || call_candidate) defer_load();
+                        if (call_candidate && !def.reached_start && origin->stack_read) {
+                            origin->stack_read->only_callee_literal=true;
+                            origin->stack_read->literal_call=history[def.unknown_write];
+                        }
                     }
                     out.scope+="; stack value unresolved";
                     return out;
                 }
                 if (src.mem.base==ZYDIS_REGISTER_RSP) {
                     if (address) {out.scope+="; address relative to local rsp"; return out;}
+                    if (!tried_local_rsp && path && reaches_entry && origin && origin->expand_returns &&
+                        !origin->callee_entry && !origin->operand_inputs && !origin->stack_operands &&
+                        !origin->first_write_only && !next_is_base && image.sysv_abi() &&
+                        m==ZYDIS_MNEMONIC_MOV && src.mem.segment==ZYDIS_REGISTER_SS &&
+                        (width==32 || width==64) && width==op.size && width==src.size && !byte) {
+                        tried_local_rsp=true;
+                        Instruction store;
+                        if (const auto previous_store=local_frame_store(pos,src,store)) {
+                            const auto ip=history[*previous_store];
+                            if (out.lines.size()==limit) {out.limited=true; return out;}
+                            evidence(ip,"stack store: "+decoder.format(store,image.pe.image_base+ip));
+                            out.scope+="; same local rsp, entry offset unresolved";
+                            wanted=store.op[1].reg.value;
+                            nback=seen-1-*previous_store;
+                            break;
+                        }
+                    }
                     if (origin) origin->uncertain=true;
                     out.scope+="; stack frame unresolved";
                     return out;
+                }
+                if (!tried_local_rbp && path && reaches_entry && origin && origin->expand_returns &&
+                    !origin->callee_entry && !origin->operand_inputs && !origin->stack_operands &&
+                    !origin->first_write_only && !supplies_base && image.sysv_abi() &&
+                    src.mem.base==ZYDIS_REGISTER_RBP && src.mem.segment==ZYDIS_REGISTER_SS &&
+                    m==ZYDIS_MNEMONIC_MOV && (width==32 || width==64) &&
+                    width==op.size && width==src.size && !byte) {
+                    tried_local_rbp=true;
+                    Instruction store;
+                    if (const auto pos_store=local_frame_store(pos,src,store)) {
+                        const auto ip=history[*pos_store];
+                        local_frame.store=NativeLine{ip,"stack store: "+decoder.format(store,image.pe.image_base+ip)};
+                        local_frame.source=local_store_source(*pos_store,src,store.op[1].reg.value);
+                    }
                 }
                 if (origin && !reaches_entry) origin->needs_stack_path=true;
                 defer_load();
@@ -2795,6 +5217,17 @@ NativeAnswer local_query(const Image &image, NativeMode mode, std::uint32_t begi
             return out;
         }
     }
+    if (preserved_dword) return out;
+    if (partial) {
+        unresolved_complement();
+        return out;
+    }
+    if (rotate_next) {
+        unresolved_rotate();
+        return out;
+    }
+    if (need_dword_definition) return out;
+    if (byte_overlay || return_overlay_next) return out;
     if (reaches_entry) {
         const auto root=ZydisRegisterGetLargestEnclosing(ZYDIS_MACHINE_MODE_LONG_64,wanted);
         static constexpr std::array win{ZYDIS_REGISTER_RCX,ZYDIS_REGISTER_RDX,ZYDIS_REGISTER_R8,ZYDIS_REGISTER_R9};
@@ -2812,6 +5245,7 @@ NativeAnswer local_query(const Image &image, NativeMode mode, std::uint32_t begi
             return out;
         }
     }
+    if (proved_rsp_copy && wanted==ZYDIS_REGISTER_RSP) return out;
     if (origin) {
         origin->pending=ZydisRegisterGetString(wanted);
         origin->pending_base=next_is_base;
@@ -2819,4 +5253,18 @@ NativeAnswer local_query(const Image &image, NativeMode mode, std::uint32_t begi
     out.scope += "; earlier source unresolved";
     return out;
 }
+NativeAnswer local_query(const Image &image, NativeMode mode, std::uint32_t begin, std::uint32_t use,
+                         std::string_view reg, std::uint32_t limit,
+                         std::optional<std::span<const std::uint32_t>> path, bool reaches_entry,OriginScan *origin) {
+    LocalFrameWitness extra;
+    auto out=local_query_body(image,mode,begin,use,reg,limit,path,reaches_entry,origin,extra);
+    // Keep the existing frame proof ahead of supplemental value evidence.
+    if (extra.store && out.error.empty() && !out.limited) {
+        if (out.lines.size()<limit) out.scope+="; same local rbp, entry offset unresolved";
+        append_input(out,std::move(*extra.store),limit);
+        if (extra.source) append_input(out,std::move(*extra.source),limit);
+    }
+    return out;
+}
+
 } // namespace dfa::native

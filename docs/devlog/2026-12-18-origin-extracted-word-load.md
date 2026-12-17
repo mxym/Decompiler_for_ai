@@ -1,0 +1,16 @@
+# Trace an extracted word to its original vector load
+
+An explicit Origin of a low 16-bit GPR can stop at PEXTRW even though a separate vector Origin at that instruction can already find the earlier physical read. On a complete, unambiguous SysV ELF predecessor path, show the original MOVD/MOVQ or unambiguous 128-bit load and how the requested word lies within it. Keep the extraction row, the original load width and address, and any unknowns. The appended row does not describe a fresh m16 read or infer an ABI argument, signed source type, or current memory value.
+
+| Library | Query | Original extraction and actual consumer | Original memory read |
+| --- | --- | --- | --- |
+| libfreetype.so.6 | `origin 2c1c1,dx` | +2c1b1 PEXTRW of XMM1 bits 32–47, consumed by the m16-register compare at +2c1c1 | +2c19e MOVQ, one m64 read at [RDI+0x50] |
+| libaom.so.3 | `origin 1d6aeb,si` | +1d6ae1 PEXTRW of XMM0 bits 0–15, consumed by MOVSX +1d6aeb | +1d6acf MOVD, one m32 read at [RDX] |
+| libaom.so.3 | `origin 1d6afe,di` | +1d6ae6 PEXTRW of XMM0 bits 16–31, consumed by MOVSX +1d6afe | The same +1d6acf m32 read, not a second read |
+
+Reproduce in the CPU analyzer's `--session` and `--session-compact` modes. Compare each Origin, the original vector Origin at the extraction site, raw disassembly at the load, and ordinary Explain. The candidate adds only the single original-load row to the GPR Origin at each site; raw, vector Origin, and ordinary are unchanged. A warmed repeat returns the same lines. With an Origin limit of one line, the extraction stays on the first page and Next shows the load witness. The four controlled positives cover m64, two separate words of one m32, and using the newest physical write. Unproved full-register requests, a selected word outside the read, overlapping PINSRW, an alternate edge, and an unrelated vector parent retain old output exactly.
+
+This explicit-only proof performs at most eight additional decode attempts within the existing local history; it does not build another graph, recurse into another origin, or change scope or stack-coordinate analysis. It stops on further ambiguous writers, transfer/control boundaries, or vector-state restoration. The change removes a second provenance query in the checked cases; it is not a throughput claim. Linux CPU 52/52, no skips; CLI SHA-256 `7fe37aae9ea7b773fdcabf5331dec0cc88c015da90e7e87f6694fd3fbb3347c5`, JUnit SHA-256 `eb7f7e6087fed836d6cf0bfe8ec84658ea22aadee3db07dfe9d679a4c0186fa8`. No analyzed binary was executed.
+
+## Integrated VPX and extracted-word regression
+Linux release CPU with the tracked `native_origin_slots` regression on the current draft: 52/52. CLI SHA-256 `4f2fd092d9bb06d1f401c325848a8264e754e394fbcc2ed0674daabfd83990e0`, JUnit SHA-256 `c964e35d6b7396b3bc92b8364a589988fea8ca309963daaedd5960400578765b`. The tests independently pin the first and last words of a single m128 read, partial overwrite, VZEROALL, CFG bypass, full-register and multiple reads, with the original width/site, raw and ordinary modes retained. Reproduce with `ctest --test-dir build -R '^native_origin_slots$' --output-on-failure`. The three actual FreeType/AOM cases and private A/B controls were rerun against the preceding draft; Windows and GPU were not tested.

@@ -628,6 +628,215 @@ def check_literal_returns(exe, root):
     assert "r8d=7" in text(noted) and "return r8 // copy result" in text(noted), noted
 
 
+
+def check_guarded_bit_index(exe, root):
+    import json
+    import subprocess
+
+    from test_native_large_fields import elf
+
+    path = root / "guarded-bit-index.elf"
+    cases = (
+        # A physical TEST/self can survive independent register writes
+        # before the branch and on its nonzero arm.
+        ("89 f8 85 ff 8d 4e 07 74 08 89 f1 0f bd c7 83 c0 01 c3", True, False),
+        ("8b 0f 31 c0 85 c9 74 06 0f bd c1 83 c0 01 c3", True, True),
+        ("0f bd c7 83 c0 01 c3", False, False),
+        ("89 f8 85 f6 74 06 0f bd c7 83 c0 01 c3", False, False),
+        ("89 f8 48 85 ff 74 06 0f bd c7 83 c0 01 c3", False, False),
+        ("89 f8 85 ff 74 09 40 b7 00 0f bd c7 83 c0 01 c3", False, False),
+        ("31 c0 85 f6 74 04 85 ff 74 06 0f bd c7 83 c0 01 c3", False, False),
+        ("31 c0 f7 07 ff ff ff ff 74 06 0f bd 07 83 c0 01 c3", False, False),
+        ("89 f8 85 ff 74 06 0f bd c7 0f 95 c0 c3", False, False),
+    )
+    for code, positive, one_read in cases:
+        path.write_bytes(elf(bytes.fromhex(code)))
+        for mode in ("--session", "--session-compact"):
+            data = subprocess.check_output([exe, path, mode, "--gpu=off"],
+                input=b"explain 3000\nfunction-asm 3000 64\nexplain 3000\n", timeout=20)
+            cold, raw, warm = map(json.loads, data.splitlines())
+            assert cold == warm and not cold["limited"], (code, mode, cold)
+            assert any(row["text"].startswith("bsr ") for row in raw["lines"]), raw
+            ordinary = "\n".join(row["text"] for row in cold["lines"])
+            if positive:
+                assert "msb_index32(" in ordinary and "return" in ordinary and "bsr " not in ordinary, cold
+                if one_read:
+                    assert ordinary.count("mem32[") == 1, cold
+            else:
+                assert "msb_index" not in ordinary and "bsr " in ordinary, cold
+
+
+def check_local_high_quotient(exe, root):
+    """An ordinary sizing expression can retain the high word without its dead low product."""
+    import json
+    import subprocess
+
+    from test_native_large_fields import elf
+
+    def guarded(arm):
+        # The bypass still returns input+5 under the original unsigned bound.
+        head = bytes.fromhex("48 8d 96 87 13 00 00 b8 05 00 00 00 48 81 fa 87 13 00 00 76")
+        return head + bytes([len(arm)]) + arm + bytes.fromhex("48 01 f0 c3")
+
+    seed = "48 b8 4b 59 86 38 d6 c5 6d 34 "
+    mul = "48 f7 e2 "
+    shr = "48 c1 ea 0a "
+    kill = "48 8d 04 92 "
+    cases = (
+        (seed + mul + shr + kill, "rdx=u64(rdx)/0x1388"),
+        # Another physical dividend, single- and multi-byte NOPs, two shifts.
+        ("49 89 d2 " + seed + "90 49 f7 e2 48 c1 ea 04 0f 1f 00 48 c1 ea 06 " + kill,
+         "rdx=u64(r10)/0x1388"),
+        # EAX is an independent full-register replacement despite its dword width.
+        (seed + mul + shr + "b8 2a 00 00 00 48 01 d0 ", "rdx=u64(rdx)/0x1388"),
+        # Low product read, including use by the alleged overwrite's address.
+        (seed + mul + shr + "49 89 c0 " + kill + "4c 01 c0 ", None),
+        (seed + mul + shr + "48 8d 04 90 ", None),
+        # A different reciprocal, exact multiplier/shift, same proof.
+        ("48 b8 cd cc cc cc cc cc cc cc " + mul + "48 c1 ea 03 " + kill, "rdx=u64(rdx)/10"),
+        # A memory load cannot be treated as a no-fault replacement.
+        (seed + mul + shr + "48 8b 07 ", None),
+        (seed + mul + shr + "66 b8 2a 00 ", None),
+        # A later carry consumer stays physical.
+        (seed + mul + shr + kill + "48 83 d0 00 ", None),
+        # Test the original overflow flag before the high-word shift.
+        (seed + mul + "0f 90 c1 " + shr + kill + "0f b6 c9 48 01 c8 ", None),
+        (seed + mul + "c1 ea 0a " + kill, None),  # a dword shift clears high RDX
+        (seed + mul + "48 c1 ea 40 " + kill, None),  # no shift after masking
+        ("48 b8 f0 de bc 9a 78 56 34 12 " + mul + shr + kill, None), # no full-domain quotient
+        (seed + "48 f7 ea " + shr + kill, None),  # signed product
+        # Alternate path enters the shift without executing the multiply.
+        ("85 ff 74 0d " + seed + mul + shr + kill, None),
+    )
+    path = root / "compression-bound.elf"
+    for arm, wanted in cases:
+        path.write_bytes(elf(guarded(bytes.fromhex(arm))))
+        for mode in ("--session", "--session-compact"):
+            data = subprocess.check_output([exe, path, mode, "--gpu=off"],
+                input=b"explain 3000\nfunction-asm 3000 64\ndecompile 3000 64\nexplain 3000\n", timeout=20)
+            cold, raw, full, warm = map(json.loads, data.splitlines())
+            lines = [row["text"] for row in raw["lines"]]
+            assert any(s.startswith(("mul ", "imul ")) for s in lines), (arm, raw)
+            assert any(s.startswith("shr ") for s in lines), (arm, raw)
+            assert "ret" in lines[-1], (arm, raw)
+            # Compact scope IDs are newly or repeatedly emitted as appropriate.
+            assert {k: v for k, v in cold.items() if k != "scope"} == {
+                k: v for k, v in warm.items() if k not in ("scope", "scope_ref")}, (arm, mode, cold, warm)
+            assert cold["scope"] == warm.get("scope", cold["scope"]), (arm, mode, cold, warm)
+            brief = "\n".join(row["text"] for row in cold["lines"])
+            detailed = "\n".join(row["text"] for row in full["lines"])
+            assert "rdx = u64(" not in detailed and "/0x1388" not in detailed, (arm, mode, full)
+            if wanted:
+                assert wanted in brief and brief.count("rdx=u64(")==1 and not cold["limited"], (arm, mode, cold)
+                assert "u64(rdx)>0x1387" in brief.replace(" ", "") and "rax+=rsi" in brief, (arm, mode, cold)
+                assert "umulwide" not in brief and "346dc5d63886594b" not in brief, (arm, mode, cold)
+            else:
+                assert "rdx=u64(" not in brief, (arm, mode, cold)
+
+
+def check_wrapped_magnitude(exe, root):
+    import json
+    import subprocess
+
+    from test_native_large_fields import elf
+
+    cases=[
+        ("32", "89 f8 f7 d8 0f 48 c7 c3"),
+        ("64", "48 89 f8 48 f7 d8 48 0f 48 c7 c3"),
+        ("32", "89 f8 89 f9 f7 d9 0f 49 c1 c3"), # safe opposite CMOVNS
+        ("32", "89 fe 89 f8 f7 d8 90 0f 48 c6 c3"), # equal old version through another register
+        ("32", "31 c0 29 f8 0f 48 c7 c3"), # exact SUB(0,x)
+        ("", "89 f8 81 e7 ff ff ff ff f7 d8 0f 48 c7 c3"), # same bits/register spelling, new writer
+        ("", "89 f8 ff c7 f7 d8 0f 48 c7 c3"), # changed source
+        ("", "89 f8 f7 d8 85 f6 0f 48 c7 c3"), # TEST clobbers SF proof
+        ("", "89 f8 f7 d8 b0 00 0f 48 c7 c3"), # partial AL after NEG
+        ("", "89 f8 f7 d8 48 0f 48 c7 c3"), # dword SF, qword select
+        ("", "89 f8 f7 d8 0f 49 c7 c3"), # wrong sense for these arms
+        ("", "8b 07 f7 d8 0f 48 07 c3"), # the second read is an eager CMOV input
+        ("", "8b 07 8b 0f f7 d8 0f 48 c1 c3"), # same address, separate original read
+        ("", "89 f8 83 e8 01 0f 48 c7 c3"), # x-1, not 0-x
+        ("", "89 f8 85 f6 74 02 f7 d8 0f 48 c7 c3"), # selected sign at a join
+    ]
+    # This real dependency on the original NEG SF must not become a test
+    # of the selected magnitude in the following SETS.
+    flag_case = "89 f8 f7 d8 0f 48 c7 0f 98 c1 0f b6 c9 01 c8 c3"
+    cases.append(("sf", flag_case))
+    path = root / "wrapped-magnitude.elf"
+    for i, (wanted, body) in enumerate(cases):
+        path.write_bytes(elf(bytes.fromhex(body)))
+        for mode in ("--session", "--session-compact"):
+            data = subprocess.check_output([exe,path,mode,"--gpu=off"],
+                input=b"explain 3000\nfunction-asm 3000 20\ndecompile 3000 20\nexplain 3000\n", timeout=20)
+            brief, raw, detailed, again = map(json.loads,data.splitlines())
+            assert brief["lines"]==again["lines"] and brief["limited"]==again["limited"], (body, mode, brief, again)
+            assert any(r["text"].startswith(("cmovs ", "cmovns ")) for r in raw["lines"]), raw
+            if i in (11,12):
+                assert sum("[rdi]" in r["text"] for r in raw["lines"])==2, raw
+            if wanted=="sf":
+                assert dict(rva=0x3007,text="sets cl") in raw["lines"], raw
+                expr="u32(abs_wrap32(arg1) + (i32(u32(-u32(arg1))) < 0))"
+            elif wanted:
+                expr="abs_wrap"+wanted+"(arg1)"
+            else:
+                assert "abs_wrap" not in text(brief) and "abs_wrap" not in text(detailed), (body,mode,brief,detailed)
+                continue
+            assert not brief["limited"] and text(brief)=="return "+expr, (body,mode,brief)
+            assert detailed["lines"]==[dict(rva=0x3000,text="fn_3000 {\n  return "+expr+";\n}")], (body,mode,detailed)
+
+
+def check_float_boolean_select(exe, root):
+    import json
+    import subprocess
+    from test_native_large_fields import elf
+
+    # Two physical f64 reads, original UCOMISD flags, full EAX seed, and
+    # a same-generation SETcc + CMOV. Invalid shapes remain uncombined.
+    lead = "f3 0f 1e fa f2 0f 10 07 "
+    cmp = "66 0f 2e 06 "
+    end = "0f 45 c2 c3"
+    vectors = {
+        "ordered": lead+"31 c0 "+cmp+"ba 00 00 00 00 0f 9b c0 "+end,
+        "unordered_or_unequal": lead+"31 c0 "+cmp+"ba 01 00 00 00 0f 9a c0 "+end,
+        "partial_upper_eax": lead+"66 b8 00 00 "+cmp+"ba 00 00 00 00 0f 9b c0 "+end,
+        "clobber_between": lead+"31 c0 "+cmp+"ba 00 00 00 00 0f 9b c0 85 c9 "+end,
+        "clobber_before_set": lead+"31 c0 "+cmp+"ba 00 00 00 00 85 c9 0f 9b c0 "+end,
+        "seed_overwritten": lead+"31 c0 "+cmp+"ba 00 00 00 00 b2 01 0f 9b c0 "+end,
+        "memory_select": lead+"31 c0 "+cmp+"0f 9b c0 0f 45 02 c3",
+        "alternate_entry": lead+"31 c0 "+cmp+"ba 00 00 00 00 75 03 0f 9b c0 "+end,
+    }
+    ordinary = {
+        "ordered": "endbr64\nxmm0={f64[rdi]}\neax=0\nucomisd xmm0, [rsi]\nedx=0\neax=(ZF && !PF)\nret",
+        "unordered_or_unequal": "endbr64\nxmm0={f64[rdi]}\neax=0\nucomisd xmm0, [rsi]\nedx=1\neax=(!ZF || PF)\nret",
+        "partial_upper_eax": "endbr64\nxmm0={f64[rdi]}\nax=0\nucomisd xmm0, [rsi]\nedx=0\nsetnp al\ncmovnz eax, edx\nret",
+        "clobber_between": "endbr64\nxmm0={f64[rdi]}\neax=0\nedx=0\nal=(!isunordered(xmm0.f64, f64[rsi]))\neax=(ecx ? edx : eax)\nret",
+        "clobber_before_set": "endbr64\nxmm0={f64[rdi]}\neax=0\nucomisd xmm0, [rsi]\nedx=0\ntest ecx, ecx\nsetnp al\ncmovnz eax, edx\nret",
+        "seed_overwritten": "endbr64\nxmm0={f64[rdi]}\neax=0\nucomisd xmm0, [rsi]\nedx=0\ndl=1\nsetnp al\ncmovnz eax, edx\nret",
+        "memory_select": "endbr64\nxmm0={f64[rdi]}\neax=0\nucomisd xmm0, [rsi]\nsetnp al\ncmovnz eax, [rdx]\nret",
+        "alternate_entry": "endbr64\nxmm0={f64[rdi]}\neax=0\nucomisd xmm0, [rsi]\nedx=0\nif (ZF) setnp al\ncmovnz eax, edx\nret",
+    }
+    raw_evidence = {
+        "ordered": ((0x3004, "movsd xmm0, qword ptr [rdi]"), (0x300a, "ucomisd xmm0, [rsi]"), (0x3013, "setnp al"), (0x3016, "cmovnz eax, edx"),),
+        "unordered_or_unequal": ((0x3004, "movsd xmm0, qword ptr [rdi]"), (0x300a, "ucomisd xmm0, [rsi]"), (0x3013, "setp al"), (0x3016, "cmovnz eax, edx"),),
+        "partial_upper_eax": ((0x3004, "movsd xmm0, qword ptr [rdi]"), (0x3008, "mov ax, 0x00"), (0x300c, "ucomisd xmm0, [rsi]"), (0x3015, "setnp al"), (0x3018, "cmovnz eax, edx"),),
+        "clobber_between": ((0x3004, "movsd xmm0, qword ptr [rdi]"), (0x300a, "ucomisd xmm0, [rsi]"), (0x3013, "setnp al"), (0x3016, "test ecx, ecx"), (0x3018, "cmovnz eax, edx"),),
+        "clobber_before_set": ((0x3004, "movsd xmm0, qword ptr [rdi]"), (0x300a, "ucomisd xmm0, [rsi]"), (0x3013, "test ecx, ecx"), (0x3015, "setnp al"), (0x3018, "cmovnz eax, edx"),),
+        "seed_overwritten": ((0x3004, "movsd xmm0, qword ptr [rdi]"), (0x300a, "ucomisd xmm0, [rsi]"), (0x3013, "mov dl, 0x01"), (0x3015, "setnp al"), (0x3018, "cmovnz eax, edx"),),
+        "memory_select": ((0x3004, "movsd xmm0, qword ptr [rdi]"), (0x300a, "ucomisd xmm0, [rsi]"), (0x300e, "setnp al"), (0x3011, "cmovnz eax, [rdx]"),),
+        "alternate_entry": ((0x3004, "movsd xmm0, qword ptr [rdi]"), (0x300a, "ucomisd xmm0, [rsi]"), (0x3013, "jnz +0x3018"), (0x3015, "setnp al"), (0x3018, "cmovnz eax, edx"),),
+    }
+
+    path = root / "fp-boolean.elf"
+    for name, body in vectors.items():
+        path.write_bytes(elf(bytes.fromhex(body)))
+        for mode in ("--session", "--session-compact"):
+            data = subprocess.check_output([exe, path, mode, "--gpu=off"],
+                input=b"explain 3000\nfunction-asm 3000 32\ndecompile 3000\n", timeout=20)
+            brief, raw, detailed = map(json.loads, data.splitlines())
+            assert text(brief) == ordinary[name], (name, mode, brief)
+            assert all(dict(rva=ip,text=ins) in raw["lines"] for ip, ins in raw_evidence[name]), (name, raw)
+            assert "eax=(ZF" not in text(detailed) and "eax=(!ZF" not in text(detailed), detailed
+
+
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as tmp:
         check(Path(sys.argv[1]).resolve(), Path(tmp))
@@ -643,4 +852,8 @@ if __name__ == "__main__":
         check_live_copies(Path(sys.argv[1]).resolve(), Path(tmp))
         check_literal_returns(Path(sys.argv[1]).resolve(), Path(tmp))
         check_vector_temporaries(Path(sys.argv[1]).resolve(), Path(tmp))
+        check_guarded_bit_index(Path(sys.argv[1]).resolve(), Path(tmp))
+        check_local_high_quotient(Path(sys.argv[1]).resolve(), Path(tmp))
+        check_wrapped_magnitude(Path(sys.argv[1]).resolve(), Path(tmp))
+        check_float_boolean_select(Path(sys.argv[1]).resolve(), Path(tmp))
     print("[PASS] typed terminal results and preserved return addresses")

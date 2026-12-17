@@ -1,0 +1,7 @@
+# Preserve untouched bits when a known direct-call argument gets a narrow immediate
+
+Ordinary Explain on an anonymous local direct-call fixture used to show only EDI as the caller's argument despite a full literal followed by an immediate low-lane write. The existing paid call-site value trace now preserves the prior known bits. Tests recover `0x1234562a` after a low-byte write and `0x1234cdab` after a low-word write; the target's actual EDI use and original E8 are unchanged. If upper bits were never known or a register write supplies an unknown low value, the result remains a register. Both setup instructions remain visible.
+
+Only the same exact, resolved, unencoded direct-call literal opt-in used by BSWAP is enabled. Use decoder-proven legacy MOV immediate destination lane widths 8 or 16 and the existing bounded predecessor state. Origin, field/index literal queries, compact transport, callee summaries, and unproved paths do not acquire this option. Unknown bits never become known through carry-over.
+
+Reproduce with `ctest --test-dir BUILD -R '^native_call_inputs$' --output-on-failure`. The checked-in ELF fixture generates four cases, checks Raw exact E8 location, and repeats ordinary queries. This is controlled evidence, not a natural program coverage or argument-signature claim. Combined with the separate TIFF change, Linux GCC14 CPU suite 52/52, no skips, JUnit `7db367a6e11c9e80882cb3be9eb2ba72ba988fd4c4730ca0aaa808a9d912b608`; the local build-only compatibility line is not committed. No new index, latency result or executed target.

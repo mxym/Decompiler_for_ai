@@ -39,6 +39,7 @@ struct Block {
     Mask incoming=0,dominators=0,post=0,writes=0,wide=0;
     unsigned latch=none,exit=none,escape=none;
     Mask loop=0;
+    Mask low_byte=0,low_word=0,other_write=0;
     bool observes=false;
     Mask edges() const {
         return (next==none ? 0 : bit(next)) | (taken==none ? 0 : bit(taken));
@@ -318,6 +319,7 @@ struct State {
     std::array<Id,locations> id{};
     Id left=0,right=0;
     Mn condition=ZYDIS_MNEMONIC_INVALID;
+    Mask zero_above_byte=0,zero_above_word=0;
 };
 struct Cell {
     std::int64_t offset;
@@ -327,6 +329,7 @@ struct Cell {
 struct LoopValues {
     std::vector<Id> phis;
     std::vector<Id> order;
+    bool immediate_guard_exit=false;
 };
 struct BranchValues {
     std::vector<Id> phis;
@@ -601,6 +604,7 @@ struct Builder {
                 }
                 if (op.ins.mnemonic==ZYDIS_MNEMONIC_DIV || op.ins.mnemonic==ZYDIS_MNEMONIC_IDIV) {
                     block.writes|=bit(0)|bit(2);
+                    block.other_write|=bit(0)|bit(2);
                     if (op.ins.operand_width==64) block.wide|=bit(0)|bit(2);
                 }
                 if (auto ext=accumulator_extension(op.ins.mnemonic);ext.source!=ZYDIS_REGISTER_NONE) {
@@ -608,6 +612,7 @@ struct Builder {
                     if (dest==none || (ext.high && (std::next(it)==block.last ||
                         std::next(it)->second.ins.mnemonic!=ZYDIS_MNEMONIC_IDIV))) return false;
                     block.writes|=bit(dest);
+                    block.other_write|=bit(dest);
                     if (ext.destination==ZYDIS_REGISTER_RAX) block.wide|=bit(dest);
                 }
                 for (unsigned i=0;i<op.ins.operand_count_visible;++i) {
@@ -628,6 +633,17 @@ struct Builder {
                     if (id==none || (id<reg_count && !((volatile_regs()|saves.saved)&bit(id)) &&
                         id!=reg_id(frame.scratch))) return false;
                     block.writes|=bit(id);
+                    if (id<reg_count) {
+                        const auto m=op.ins.mnemonic;
+                        const bool modular=i==0 && op.ins.operand_count_visible==2 &&
+                            op.ins.encoding==ZYDIS_INSTRUCTION_ENCODING_LEGACY &&
+                            v.actions==(ZYDIS_OPERAND_ACTION_READ|ZYDIS_OPERAND_ACTION_WRITE) &&
+                            (m==ZYDIS_MNEMONIC_ADD || m==ZYDIS_MNEMONIC_SUB ||
+                             m==ZYDIS_MNEMONIC_AND || m==ZYDIS_MNEMONIC_OR || m==ZYDIS_MNEMONIC_XOR);
+                        if (modular && v.size==8) block.low_byte|=bit(id);
+                        else if (modular && v.size==16) block.low_word|=bit(id);
+                        else block.other_write|=bit(id);
+                    }
                     if (id<reg_count && v.size==64) block.wide|=bit(id);
                 }
             }
@@ -1260,10 +1276,30 @@ struct Builder {
                 const auto a=src(i-1);
                 Id b;
                 if (m==ZYDIS_MNEMONIC_SHL || m==ZYDIS_MNEMONIC_SHR || m==ZYDIS_MNEMONIC_SAR) {
-                    if (v[i].type!=ZYDIS_OPERAND_TYPE_IMMEDIATE) return false;
-                    const auto n=v[i].imm.value.u&(w==64 ? 63 : 31);
-                    if (n>=w) return false;
-                    b=literal(w,n);
+                    const unsigned mask=w==64 ? 63 : 31;
+                    if (v[i].type==ZYDIS_OPERAND_TYPE_IMMEDIATE) {
+                        const auto n=v[i].imm.value.u&mask;
+                        if (n>=w) return false;
+                        b=literal(w,n);
+                    } else {
+                        // CL is the pre-instruction low byte of RCX, even
+                        // when ECX/RCX is also the destination. Model only
+                        // the shifted data. Clearing s.left/right below
+                        // makes any dependent flags use reject the SSA.
+                        if ((w!=32 && w!=64) || dest>=reg_count ||
+                            ins.operand_count_visible!=2 ||
+                            ins.encoding!=ZYDIS_INSTRUCTION_ENCODING_LEGACY ||
+                            v[0].type!=ZYDIS_OPERAND_TYPE_REGISTER ||
+                            v[i].type!=ZYDIS_OPERAND_TYPE_REGISTER ||
+                            v[i].reg.value!=ZYDIS_REGISTER_CL || v[i].size!=8) return false;
+                        const auto count=operand(s,v[i],8);
+                        if (!count) return false;
+                        const auto current=s.id[location(v[i])];
+                        // The hardware mask ignores all bits above CL.
+                        // Reuse the same SSA version before byte slicing:
+                        // ((current mod 256) & mask) == (current & mask).
+                        b=binary(ZYDIS_MNEMONIC_AND,w,convert(current,w),literal(w,mask));
+                    }
                 } else b=src(i);
                 result=binary(m,w,a,b);
             }
@@ -1300,6 +1336,11 @@ struct Builder {
             s.left=s.right=result;
             s.condition=ZYDIS_MNEMONIC_INVALID;
         }
+        // The narrow arithmetic still supplies flags of its actual width.
+        // Only the register version inherits the invariant all-zero upper bits.
+        if (result && ((w==8 && (s.zero_above_byte&bit(dest))) ||
+                       (w==16 && (s.zero_above_word&bit(dest)))))
+            result=convert(result,32);
         s.id[dest]=result;
         return result!=0;
     }
@@ -1381,12 +1422,51 @@ struct Builder {
         const bool bottom=header.latch==head || (header.next!=header.exit && header.taken!=header.exit);
         add({Kind::Begin,0,header.first->first,0,0,0,ZYDIS_MNEMONIC_INVALID,bottom});
         State body=s;
+        // This transfer is only for one already-proved physical loop block,
+        // with no call or other writer of the same register. In particular
+        // a partial zero at entry is not a full all-zero seed.
+        if (header.loop==bit(head) && !has_call && !types && !image.project) {
+            const auto byte=header.low_byte & ~(header.low_word|header.other_write);
+            const auto word=header.low_word & ~(header.low_byte|header.other_write);
+            for (const auto &[reg,phi]:input) {
+                const auto seed=nodes[phi].a;
+                if (reg>=reg_count || nodes[phi].width!=32 || !constant(seed,0)) continue;
+                body.zero_above_byte|=byte&bit(reg);
+                body.zero_above_word|=word&bit(reg);
+            }
+        }
         body.left=body.right=0;
         Id cond=0;
         const auto latch=header.latch;
         auto guard=[&](const Block &b) {
             if (!cond || (b.taken!=header.exit && b.next!=header.exit)) return false;
-            if (!bottom) add({Kind::Guard,0,pc,cond,0,0,ZYDIS_MNEMONIC_INVALID,b.taken==header.exit});
+            if (!bottom) {
+                const auto &tail=graph.blocks[header.exit];
+                // The owned loop's exit is either the shared RET itself or
+                // a single already-proved, nonbranching block leading to it.
+                bool immediate=header.exit==graph.exit;
+                if (!immediate && !tail.observes && !tail.split() && !tail.loop &&
+                    !(tail.writes&~bit(0)) && tail.next!=none && tail.taken==none) {
+                    immediate=tail.next==graph.exit;
+                    if (!immediate) {
+                        // Graph::build represents an earlier physical RET
+                        // as an empty block before the shared exit. Match
+                        // only that normalized near RET, not an arbitrary
+                        // empty intermediary, jump, or epilogue.
+                        const auto &ret=graph.blocks[tail.next];
+                        if (tail.last==ret.first && ret.first==ret.last &&
+                            ret.next==graph.exit && ret.taken==none &&
+                            !ret.observes && !ret.writes && !ret.loop) {
+                            const auto &ins=ret.first->second.ins;
+                            immediate=ins.mnemonic==ZYDIS_MNEMONIC_RET && ins.length==1 &&
+                                ins.meta.branch_type==ZYDIS_BRANCH_TYPE_NEAR &&
+                                !ins.operand_count_visible && !ret.first->second.non_branch_entry;
+                        }
+                    }
+                }
+                loops[index].immediate_guard_exit=immediate;
+                add({Kind::Guard,0,pc,cond,0,0,ZYDIS_MNEMONIC_INVALID,b.taken==header.exit});
+            }
             s=body;
             return true;
         };
@@ -1439,6 +1519,7 @@ struct Builder {
             test=add(pred);
         }
         add({Kind::End,0,pc,test,0,0,ZYDIS_MNEMONIC_INVALID,index});
+        s.zero_above_byte=s.zero_above_word=0;
         s.left=s.right=0;
         return (visited&header.loop)==header.loop;
     }
@@ -1742,6 +1823,8 @@ struct Renderer {
     std::string result;
     std::vector<Id> increments;
     std::vector<bool> deferred_read;
+    std::optional<std::size_t> explicit_exit_guard,loop_end_row;
+    std::string exit_condition;
 
     static bool extremum(const Node &n) {return n.kind==Kind::Minimum || n.kind==Kind::Maximum;}
     std::string minmax(const Node &n) const {
@@ -2715,6 +2798,20 @@ struct Renderer {
         }
     }
 
+    void compact_guard_return(std::vector<NativeLine> &out) const {
+        if (!out.empty() || g.loops.size()!=1 || !g.loops.front().immediate_guard_exit ||
+            !explicit_exit_guard || !loop_end_row || *loop_end_row+2!=rows.size() ||
+            g.has_call || g.has_store || g.physical_return() || g.types || g.image.project ||
+            g.frame.sp || g.frame.bp || g.frame.pushed_word || g.saves.restores.front()) return;
+        const auto &ret=g.nodes.back();
+        if (ret.kind!=Kind::Return || g.nodes[ret.a].kind!=Kind::Constant ||
+            g.nodes[ret.a].width<32 || exit_condition.empty()) return;
+        auto replacement=" if "+exit_condition+" return "+result;
+        if (replacement.size()>136) return;
+        out.assign(rows.begin(),std::prev(rows.end()));
+        out[*explicit_exit_guard].text=std::move(replacement);
+    }
+
     bool render(const std::vector<Id> &placement={}) {
         text.resize(g.nodes.size());
         layout.resize(g.branches.size());
@@ -2961,6 +3058,10 @@ struct Renderer {
                     // A preceding observation must still run on the
                     // final failed test. Keep the explicit break.
                     if (repeat.indexed) repeat.count=0;
+                    if (g.loops.size()==1 && g.loops.front().immediate_guard_exit && indent==1) {
+                        explicit_exit_guard=rows.size();
+                        exit_condition=*test;
+                    }
                     line(n.ip,"if "+*test+" break");
                 }
                 continue;
@@ -2996,6 +3097,7 @@ struct Renderer {
                 }
                 --indent;
                 repeat.close=rows.size();
+                if (!n.a) loop_end_row=rows.size();
                 line(n.ip,n.a ? "} while "+x : "}");
                 continue;
             }
@@ -3054,6 +3156,7 @@ std::optional<std::string> scalar_flow(const Image &image,const FunctionCode &co
     render.compact(compact);
     if (s.counted_only && compact.empty() && !s.loop_return) return {};
     render.compact_reads(compact);
+    render.compact_guard_return(compact);
     if (s.accessor && s.cells.empty() && compact.empty() &&
         (!s.byte_predicate || render.rows.size()+1>=code.ops.size())) return {};
     rows=std::move(render.rows);

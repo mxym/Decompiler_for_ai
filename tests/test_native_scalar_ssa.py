@@ -1088,9 +1088,117 @@ def check_multiple_exits(exe, path):
     assert "} while (v2!=0);" in text(output) and "do {;" not in text(output)
 
 
+def check_cl_shift_observers(exe, path):
+    from test_native_large_fields import elf
+    from test_native_origin_joins import session, text as lines
+
+    # Pre-shift CMP has known flags. A zero *effective* count preserves
+    # them; other counts can change CF/ZF or leave OF undefined.
+    prefix = "89 f1 89 f8 83 ff 02 "
+    suffix = " 08 85 d2 74 0a 83 c0 07 c3 b8 05 00 00 00 c3 31 c0 c3"
+    cases = [
+        (prefix+"d3 e0 "+cc+suffix, 7, "shl", "eax")
+        for cc in ("70","72","74")
+    ]
+    cases += [
+        ("89 f1 48 89 f8 83 ff 02 48 d3 e8 72"+suffix, 8, "shr", "rax"),
+        ("89 f1 48 89 f8 83 ff 02 48 d3 f8 70"+suffix, 8, "sar", "rax"),
+        ("89 f1 89 f8 83 ff 02 d3 27 72"+suffix, 7, "shl", "[rdi]"),
+        # Force a large routine and ask only at the real shift. A
+        # fragment cannot supply old flags or an earlier CL version.
+        ("90 "*260+prefix+"d3 e0 72"+suffix, 267, "shl","eax"),
+    ]
+    for encoded, offset, mnemonic, operand in cases:
+        data=bytes.fromhex(encoded)
+        path.write_bytes(elf(data))
+        site=0x3000+offset
+        for compact in (False, True):
+            query="explain 3000 64" if offset<16 else f"explain {site:x} 6 0 {site:x}"
+            report,raw,repeated=session(exe,path,query,f"asm {site:x} 1",query,compact=compact)
+            body="\n".join(lines(report))
+            assert report==repeated and len(raw["lines"])==1, (report,raw,repeated)
+            ins=raw["lines"][0]
+            assert ins["rva"]==site and mnemonic in ins["text"] and operand in ins["text"], raw
+            assert any(mnemonic+" " in s and operand in s and "cl" in s for s in body.splitlines()), report
+
+
+def check_loop_narrow_gpr(exe, path):
+    """A physical full GPR return after a modular low-lane recurrence."""
+    from test_native_large_fields import elf
+    cases = (
+        # Distinct register allocation from GSL: R8 induction, RSI cursor.
+        (8, 0x0e, "48 85 ff 74 16 31 c9 45 31 c0 49 83 c0 01 02 0e "
+                  "48 01 d6 49 39 f8 75 f2 89 c8 c3 31 c0 c3"),
+        (16, 0x0e, "48 85 ff 74 17 31 c9 45 31 c0 49 83 c0 01 66 03 0e "
+                   "48 01 d6 49 39 f8 75 f1 89 c8 c3 31 c0 c3"),
+    )
+    for width, at, enc in cases:
+        path.write_bytes(elf(bytes.fromhex(enc)))
+        for mode in ("--session", "--session-compact"):
+            report, raw = map(json.loads, subprocess.check_output(
+                [exe, path, mode, "--gpu=off"],
+                input=b"explain 3000\nfunction-asm 3000 32\n").splitlines())
+            body = "\n".join(r["text"] for r in report["lines"])
+            read = next(r["text"] for r in raw["lines"] if r["rva"] == 0x3000 + at)
+            assert read == ("add cl, [rsi]" if width == 8 else "add cx, [rsi]"), raw
+            assert not report["limited"] and body.count(f"mem{width}[") == 1, report
+            assert f"u{width}(" in body and "return " in body, report
+            assert "while" in body or "repeat" in body, report
+
+
+def check_immediate_loop_guard_return(exe, path):
+    """Only a proved final constant moves into the original loop guard."""
+    from test_native_large_fields import elf
+    cases = (
+        ("plain", "48 85 ff 74 16 45 31 c0 42 8b 04 82 42 39 04 86 75 0f 49 83 c0 01 49 39 f8 75 ed b8 01 00 00 00 c3 31 c0 c3"),
+        ("store", "48 85 ff 74 16 45 31 c0 42 8b 04 82 42 39 04 86 75 0f 49 83 c0 01 49 39 f8 75 ed b8 01 00 00 00 c3 c7 01 09 00 00 00 31 c0 c3"),
+        ("read", "48 85 ff 74 16 45 31 c0 42 8b 04 82 42 39 04 86 75 0f 49 83 c0 01 49 39 f8 75 ed b8 01 00 00 00 c3 8b 01 c3"),
+        ("nonconstant", "48 85 ff 74 16 45 31 c0 42 8b 04 82 42 39 04 86 75 0f 49 83 c0 01 49 39 f8 75 ed b8 01 00 00 00 c3 44 89 c0 c3"),
+    )
+    guard = " if (mem32[arg2 + v1 * 4] != v2)"
+    prefix = ("if (arg1==0) return 1\nv1=0\nwhile (true) {\n"
+              " v2=mem32[arg3 + v1 * 4]\n")
+    rest = "\n v3=u64(v1 + 1)\n if (v3 == arg1) return 1\n v1 = v3\n}"
+    tails = dict(plain="\nreturn 0", store="\nmem32[arg4]=9\nreturn 0",
+                 read="\nreturn mem32[arg4]", nonconstant="\nreturn u32(v1)")
+    raw_pair = [{"rva":0x3008,"text":"mov eax, [rdx+r8*4]"},
+                {"rva":0x300c,"text":"cmp [rsi+r8*4], eax"}]
+    for name, encoded in cases:
+        path.write_bytes(elf(bytes.fromhex(encoded)))
+        baseline = prefix + guard + " break" + rest + tails[name]
+        expected = prefix + guard + " return 0" + rest if name == "plain" else baseline
+        for mode in ("--session", "--session-compact"):
+            first, raw, detailed = map(json.loads, subprocess.check_output(
+                [exe,path,mode,"--gpu=off"],
+                input=b"explain 3000 32\nfunction-asm 3000 32\ndecompile 3000 32\n").splitlines())
+            assert not first["limited"] and first["lines"]==[{"rva":0x3003,"text":expected}], first
+            assert [r for r in raw["lines"] if 0x3008 <= r["rva"] <= 0x300c] == raw_pair, raw
+            assert not detailed["limited"] and detailed["lines"][0]["text"].replace(";", "") == baseline, detailed
+
+    # A different constant guard can end before the second physical load.
+    # Other outcomes still return 0 or 1 and must not move.
+    path.write_bytes(elf(bytes.fromhex("48 85 ff 74 1b 45 31 c0 42 8b 04 82 83 f8 17 74 18 42 39 04 86 75 0f 49 83 c0 01 49 39 f8 75 e8 b8 01 00 00 00 c3 31 c0 c3 b8 02 00 00 00 c3")))
+    gate = " if (v2==23)"
+    mismatch = "\n if (mem32[arg2 + v1 * 4] != v2) return 0"
+    expected = prefix + gate + " return 2" + mismatch + rest
+    baseline = prefix + gate + " break" + mismatch + rest + "\nreturn 2"
+    for mode in ("--session", "--session-compact"):
+        first, raw, detailed = map(json.loads, subprocess.check_output(
+            [exe,path,mode,"--gpu=off"],
+            input=b"explain 3000 32\nfunction-asm 3000 32\ndecompile 3000 32\n").splitlines())
+        assert not first["limited"] and first["lines"]==[{"rva":0x3003,"text":expected}], first
+        anchors = {r["rva"]:r["text"] for r in raw["lines"]}
+        assert anchors[0x3008] == "mov eax, [rdx+r8*4]"
+        assert anchors[0x300f] == "jz +0x3029"
+        assert anchors[0x3011] == "cmp [rsi+r8*4], eax"
+        assert anchors[0x3029] == "mov eax, 0x02" and anchors[0x302e] == "ret"
+        assert not detailed["limited"] and detailed["lines"][0]["text"].replace(";", "") == baseline, detailed
+
+
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as folder:
         exe, path = Path(sys.argv[1]).resolve(), Path(folder)/"ssa.dll"
+        check_cl_shift_observers(exe, path.with_suffix(".elf"))
         check_division(exe, path)
         check_masks(exe, path)
         check_flow(exe, path)
@@ -1108,5 +1216,7 @@ if __name__ == "__main__":
         check_wide_indices(exe, path)
         check_unrolled(exe, path)
         check_multiple_latches(exe, path)
+        check_loop_narrow_gpr(exe, path.with_suffix(".elf"))
+        check_immediate_loop_guard_return(exe, path.with_suffix(".elf"))
         check_reductions(exe, path)
         check_multiple_exits(exe, path)

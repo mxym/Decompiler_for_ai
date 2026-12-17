@@ -661,6 +661,7 @@ struct FunctionHistory {
         // conditional exit. Only seed the original in-function edges.
         code.has_targets=!src.switches.empty() || !src.jumps.empty();
         code.back_edge=src.back_edge;
+        code.prefix_landing=src.prefix_landing;
         code.switch_edges_closed=src.switch_edges_closed;
         code.switches=src.switches;
         code.transfers=src.transfers;
@@ -795,7 +796,10 @@ NativeAnswer query_image(const native::Image &image, const std::filesystem::path
         if (!from.empty() || root) {
             if (!flow) flow.emplace(image,gpu);
             const auto *saved=history && entry && verified ? history->decoded(range) : nullptr;
-            auto result=flow->local(range,*rva,mode,reg,limit,entry,saved);
+            const bool owned_stack_origin=mode==NativeMode::Origin &&
+                from.empty() && entry && !handler && containing &&
+                containing->first==range.start && range.end==containing->second;
+            auto result=flow->local(range,*rva,mode,reg,limit,entry,owned_stack_origin,saved);
             if (mode==NativeMode::Branch && result.lines.empty() && result.error.empty()) {
                 auto instruction=native::local_query(image,mode,*rva,*rva,reg,limit);
                 instruction.scope=std::move(result.scope);

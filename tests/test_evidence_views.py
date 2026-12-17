@@ -297,6 +297,113 @@ def check_wrappers_and_comparisons(path, query, session):
         assert known in str(answer) and missing not in str(answer),answer
 
 
+def check_adjacent_jcc_source(path, query):
+    def install(body):
+        data,starts=program([bytes.fromhex(body)])
+        path.write_bytes(data)
+        return starts[0]
+
+    # The second condition reads the same CMP after the first is not
+    # taken; the producer is in its sole direct fall-through predecessor.
+    start=install("8b0183f80174037e02c3c3c3")
+    one=query(f"--branch={start+5:x}")
+    two=query(f"--branch={start+7:x}")
+    assert one["lines"][1]["rva"]==two["lines"][1]["rva"]==start+2,(one,two)
+    assert one["lines"][1]["text"]==two["lines"][1]["text"],(one,two)
+    assert f"+0x{start:x} mov eax" in two["lines"][1]["text"],two
+
+    # A rejoining arm supplies another flag writer. Do not attach the
+    # first arm's read to the second Jcc as its only source.
+    start=install("4585c0740a8b0183f80174077e05c385d2ebf9c3")
+    join=query(f"--branch={start+12:x}")
+    assert [r["rva"] for r in join["lines"]]==[start+12,start+7,start+15],join
+    assert "mov eax" not in str(join),join
+
+    # A same-function direct CALL can reach the second branch without
+    # appearing as a normal Graph predecessor. Keep the old flags-only row.
+    start=install("8b0183f80174077e03c39090c390e8f4ffffffc3")
+    alternate=query(f"--branch={start+7:x}")
+    assert alternate["lines"][1]["rva"]==start+2 and "mov eax" not in str(alternate),alternate
+
+    # A non-writing register copy leaves the old flags live, but is
+    # not the adjacent second-branch case covered here.
+    start=install("8b0183f801740489d07e01c3c3")
+    delayed=query(f"--branch={start+9:x}")
+    assert delayed["lines"][1]["rva"]==start+2 and "mov eax" not in str(delayed),delayed
+
+    # A call result is not a local address/value witness in the new path.
+    data,starts=program([bytes.fromhex("e80000000083f80174037e02c3c3c3"),bytes.fromhex("b803000000c3")])
+    struct.pack_into("<i",data,0x201,starts[1]-(starts[0]+5))
+    path.write_bytes(data)
+    call=query(f"--branch={starts[0]+10:x}")
+    assert call["lines"][1]["rva"]==starts[0]+5 and " after " not in str(call),call
+
+    # A fresh TEST overrides the prior CMP; the old load is no longer
+    # the source of the flag value reaching the second branch.
+    start=install("8b0183f801740485c07e01c3c3")
+    overwritten=query(f"--branch={start+9:x}")
+    assert overwritten["lines"][1]["rva"]==start+7 and "mov eax" not in str(overwritten),overwritten
+
+
+def check_x87_branch_writers(path, query):
+    def install(code):
+        data, (entry,) = program([bytes.fromhex(code)])
+        path.write_bytes(data)
+        return entry
+
+    # FCOMI/FUCOMI (with or without pop) produce integer compare flags.
+    # Keep the original writer even after an unrelated x87 stack pop.
+    variants = (
+        ("d9 ee d9 e8 df e8 7a 01 c3 c3", 6, 4, "unordered"),
+        ("d9 ee d9 e8 df e9 dd d8 77 01 c3 c3", 8, 4, "greater"),
+        ("d9 ee d9 e8 db f1 76 01 c3 c3", 6, 4, "less, equal or unordered"),
+        ("d9 ee d9 e8 df f1 73 01 c3 c3", 6, 4, "greater or equal"),
+        ("d9 ee d9 e8 db e9 7b 01 c3 c3", 6, 4, "ordered"),
+        # After FNINIT all x87 tags are empty. A masked invalid sets CF,
+        # while FLDCW 0x037e leaves an unmasked invalid and earlier CF.
+        # Unknown FLDCW cannot establish either alternative.
+        ("db e3 39 c0 db e8 73 01 c3 c3", 6, 4, "greater or equal"),
+        ("db e3 66 c7 44 24 fe 7e 03 d9 6c 24 fe 39 c0 db e8 73 01 c3 c3",
+         17, 15, "greater or equal"),
+        ("db e3 d9 2f 39 c0 db e8 73 01 c3 c3", 8, 6, "greater or equal"),
+    )
+    for code, at, writer, outcome in variants:
+        entry = install(code)
+        raw = query(f"--asm={entry + writer:x}", "--native-limit=1")["lines"][0]
+        branch = query(f"--branch={entry + at:x}")
+        assert [row["rva"] for row in branch["lines"]] == [entry + at, entry + writer], branch
+        assert branch["lines"][1]["text"] == (
+            raw["text"] + " ; if flags updated: taken on x87 compare outcome: " + outcome
+        ), branch
+        assert branch["scope"] == (
+            "flag sources on known predecessor paths; additional flag sources unresolved"
+        ), branch
+
+    # FCOMP affects x87 status, not EFLAGS. TEST writes new integer flags.
+    for code, at, writer in (
+        ("85 c0 d9 ee d9 e8 d8 d9 74 01 c3 c3", 8, 0),
+        ("d9 ee d9 e8 df e9 85 c0 74 01 c3 c3", 8, 6),
+        ("d9 ee d9 e8 d8 d9 74 01 c3 c3", 6, None),
+    ):
+        entry = install(code)
+        branch = query(f"--branch={entry + at:x}")
+        expected = [entry + at] if writer is None else [entry + at, entry + writer]
+        assert [row["rva"] for row in branch["lines"]] == expected, branch
+        assert "taken on x87 compare outcome" not in str(branch), branch
+
+    # A reachable alternative CMP overrides the flags on its own path.
+    entry = install("85 ff 74 08 d9 ee d9 e8 df e9 eb 02 39 d0 76 01 c3 c3")
+    joined = query(f"--branch={entry + 14:x}")
+    assert [row["rva"] for row in joined["lines"]] == [entry + 14, entry + 12, entry + 8], joined
+    assert joined["lines"][2]["text"].endswith("conditional x87 flag writer"), joined
+    assert "taken on x87 compare outcome" not in str(joined), joined
+    assert joined["scope"] == (
+        "flag producer on a known predecessor path; additional flag sources unresolved"
+    ), joined
+    short = query(f"--branch={entry + 14:x}", "--native-limit=2")
+    assert short["lines"] == joined["lines"][:2] and short["scope"] == joined["scope"], short
+
+
 def check(exe, root):
     path = root / "views.exe"
     env = dict(os.environ, DFA_CACHE=str(root / "cache"))
@@ -314,6 +421,37 @@ def check(exe, root):
         result = run("--session", *flags, commands=commands)
         assert result.returncode == 0, result.stderr
         return [json.loads(line) for line in result.stdout.splitlines()]
+
+    def from_ret(code, view="xmm0.f64"):
+        body=bytes.fromhex(code+" c3")
+        path.write_bytes(program([body])[0])
+        return query(f"--origin={0x1000+len(body)-1:x},{view}")
+
+    save64="66 48 0f 7e cb"      # RBX = low XMM1
+    restore64="66 48 0f 6e c3"   # low XMM0 = RBX
+    roundtrip=from_ret(save64+" "+restore64)
+    assert roundtrip["lines"][-1] == {"rva":0x1000,"text":"value: entry xmm1.f64"},roundtrip
+    for code,view in ((save64+" "+restore64,"xmm0.u128"),(save64+" "+restore64,"xmm0.f32"),
+                      ("66 0f ef c9 "+save64+" "+restore64,"xmm0.f64"),  # XMM1 not at entry
+                      ("66 0f 7e cb "+restore64,"xmm0.f64"),             # only EBX source
+                      (save64+" b3 07 "+restore64,"xmm0.f64")):          # partial GPR overwrite
+        answer=from_ret(code,view)
+        assert all("entry xmm1.f64" not in row["text"] for row in answer["lines"]),answer
+
+    def with_call(before,after):
+        prefix,suffix=bytes.fromhex(before),bytes.fromhex(after)
+        body=prefix+b"\xe8"+bytes(4)+suffix+b"\xc3"
+        data,starts=program([body,bytes.fromhex("b8 07 00 00 00 c3")])
+        struct.pack_into("<i",data,0x201+len(prefix),starts[1]-starts[0]-len(prefix)-5)
+        path.write_bytes(data)
+        return query(f"--origin={starts[0]+len(body)-1:x},xmm0.f64")
+    # Physical RBX is preserved by the direct leaf. A volatile RAX
+    # save or a call before the capture cannot prove the entry vector.
+    saved=with_call("53 "+save64,restore64+" 5b")
+    assert saved["lines"][-1] == {"rva":0x1000,"text":"value: entry xmm1.f64"},saved
+    for answer in (with_call(""," ".join((save64,restore64))),
+                   with_call("66 48 0f 7e c8","66 48 0f 6e c0")):
+        assert all("entry xmm1.f64" not in row["text"] for row in answer["lines"]),answer
 
     data = image()
     data[0x200:0x20c] = bytes.fromhex("ff e0 c3 eb 02 90 cc b8 34 12 00 00")
@@ -1334,6 +1472,30 @@ def check(exe, root):
         path.write_bytes(program([body])[0])
         return query(f"--origin={0x1000+len(body)-1:x},{reg}")
 
+    # The bit scan's zero flag controls selection of the sentinel, not
+    # the undefined scan destination on the zero-input edge.
+    low = at_return("0f bc c1 ba ff ff ff ff 0f 44 c2 83 c0 01", "eax")
+    wide_scan = at_return("48 0f bd c9 48 c7 c0 ff ff ff ff 48 0f 44 c8 8d 41 01", "eax")
+    for answer,scan in ((low,"bsf eax, ecx"),(wide_scan,"bsr rcx, rcx")):
+        rows = answer["lines"]
+        assert rows[2]["rva"] == 0x1000 and rows[2]["text"] == (
+            "flags: "+scan+" ; ZF set iff the source operand is zero"),answer
+        assert len(rows)==5 and rows[3]["text"].startswith("if true: mov ") and (
+            rows[4]["text"] == "if false: "+scan),answer
+    other_flag = at_return("0f bc c1 ba ff ff ff ff 0f 46 c2 83 c0 01", "eax")
+    assert not any(r["text"].startswith("flags: ") for r in other_flag["lines"]),other_flag
+    later_flags = at_return("0f bc c1 ba ff ff ff ff 85 d2 0f 44 c2 83 c0 01", "eax")
+    assert later_flags["lines"][2] == {"rva":0x1008,"text":"flags: test edx, edx"},later_flags
+    for branch,complete in (("74",True),("76",False)):
+        body=bytes.fromhex("0f bc c1 ba ff ff ff ff "+branch+" 01 c3 c3")
+        path.write_bytes(program([body])[0])
+        answer=query("--branch=1008")
+        assert [r["rva"] for r in answer["lines"]] == [0x1008,0x1000],answer
+        label="" if complete else "ZF: "
+        assert answer["lines"][1]["text"] == (
+            label+"bsf eax, ecx ; ZF set iff the source operand is zero"),answer
+        assert ("additional flag sources unresolved" not in answer["scope"]) == complete,answer
+
     check_xmm(path,query,session)
     check_call_sources(path,query,session)
     check_billing_sources(path,query,session)
@@ -1346,6 +1508,37 @@ def check(exe, root):
         assert "Win64 arg" not in str(at_return(code, "eax")), code
     shifted = at_return("89 d0 d3 e0", "eax")
     assert "value: mov eax, edx" in str(shifted) and "count: entry cl (Win64 arg1)" in str(shifted), shifted
+
+    # A bit edit is not the definition of the otherwise preserved value.
+    # Proven dword zero extension lets a high set/clear keep its low source.
+    for code in (
+        "89 c8 48 0f ba e8 20",      # BTS rax,32 (ordinary caller preparation)
+        "89 c8 90 48 0f ba f0 3f",   # BTR rax,63, independent instruction
+        "89 c8 0f ba f8 05",         # BTC eax,5; the upper half stays zero
+        "48 89 c8 48 0f ba f8 05",   # BTC rax,5; the full old value is used
+    ):
+        bit = at_return(code)
+        expected = "entry rcx" if code.startswith("48") else "entry ecx"
+        assert (len(bit["lines"]) == 2 and bit["lines"][1]["rva"] == 0x1000 and
+                expected in bit["lines"][1]["text"]), bit
+    low = at_return("48 89 c8 48 0f ba e8 20", "eax")
+    high = at_return("48 89 c8 48 0f ba e8 03", "ah")
+    assert "entry ecx" in low["lines"][1]["text"] and "entry ch" in high["lines"][1]["text"], (low, high)
+    for code in (
+        "48 89 c8 48 0f ba e8 20",   # Other high bits not proved zero.
+        "89 c8 b4 ff 48 0f ba e8 20", # Intervening partial write.
+        "89 c8 48 0f ba e8 03",      # Set bit inside the requested low part.
+        "89 c8 48 0f ba f0 21 48 0f ba e8 20", # Earlier edit not a dword definition.
+        "89 c8 0f 44 c2 48 0f ba e8 20",      # Conditional dword write.
+        "89 c8 ad 48 0f ba e8 20",             # Implicit LODSD result is not accepted.
+        "89 c8 48 0f ab c8",         # Register-selected index.
+        "48 0f ba e9 20"             # No reaching writer for the old value.
+    ):
+        use = "rcx" if code == "48 0f ba e9 20" else "rax"
+        bit = at_return(code, use)
+        assert len(bit["lines"]) == 1 and bit["lines"][0]["text"].startswith("bts"), bit
+    mem = at_return("89 d0 48 0f ba 29 20", "eax")
+    assert len(mem["lines"]) == 1 and "entry edx" in mem["lines"][0]["text"], mem
 
     # Masked counts 0x60 & 63 = 32 and 0x28 & 31 = 8 clear EAX and AL,
     # respectively, but leave old bits in RAX and AH. Keep the SHL anchor.
@@ -2089,6 +2282,9 @@ def check(exe, root):
             text=str(query("--"+mode+"=entry")["lines"])
             assert ("/* bytes" in text)==preview and ('return image+0x2000' in text)==(ret==b"\xc3")
 
+    check_adjacent_jcc_source(path,query)
+    check_x87_branch_writers(path, query)
+
     data,addr=program([bytes.fromhex("0f b6 01 01 d0 89 c0 48 c1 e0 11 c3"),
                        bytes.fromhex("b8 0a 00 00 00 48 89 ca c3"),
                        bytes.fromhex("66 0f 2e c0 7a 01 c3 c3")])
@@ -2105,6 +2301,87 @@ def check(exe, root):
     path.write_bytes(data)
     reordered=query("--decompile=entry")
     assert "rdx = rcx" in str(reordered) and "return 10" not in str(reordered),reordered
+
+    # The low byte of a wide bitwise instruction depends on the two low
+    # input bytes, not on the unrelated high bits left by SETcc.
+    for opcode,name in (("09 d0","or"),("21 d0","and"),("31 d0","xor"),("01 d0","add")):
+        body=bytes.fromhex("83 f9 16 0f 97 c0 41 83 f8 0d 0f 96 c2 "+opcode+" c3")
+        data,_=program([body])
+        path.write_bytes(data)
+        al,eax,ah,raw,again=session(
+            "origin 100f,al\norigin 100f,eax\norigin 100f,ah\nasm 100d 1\norigin 100f,al\n")
+        compare_sites={0x1000,0x1006}
+        assert al==again and not al["limited"],(al,again)
+        assert al["lines"][0]=={"rva":0x100d,"text":name+" eax, edx"},al
+        assert raw["lines"]==[{"rva":0x100d,"text":name+" eax, edx"}],raw
+        for old in (eax,ah):
+            assert [row["rva"] for row in old["lines"]]==[0x100d,0x1003,0x100a],old
+            assert "additional operand sources unresolved" in old["scope"],old
+        if name=="add":
+            assert al==eax,al
+        else:
+            flags=[row for row in al["lines"] if "flags: cmp" in row["text"]]
+            assert {row["rva"] for row in flags}==compare_sites and len(flags)==2,al
+            assert any(row["rva"]==0x1000 and row["text"].startswith("lhs:") for row in flags),al
+            assert any(row["rva"]==0x1006 and row["text"].startswith("rhs:") for row in flags),al
+            assert "unresolved" not in al["scope"],al
+
+
+    # A swap must read the opposite input before either output is written.
+    data,addr=program([bytes.fromhex("48 87 d1 c3"),bytes.fromhex("87 d1 c3"),
+                       bytes.fromhex("48 87 d1 48 87 d1 c3"),
+                       bytes.fromhex("ba 07 00 00 00 48 87 d1 ba 09 00 00 00 c3"),
+                       bytes.fromhex("66 87 d1 c3"),bytes.fromhex("48 87 11 c3")])
+    path.write_bytes(data)
+    for reg,source in (("rcx","rdx"),("rdx","rcx"),("dl","cl")):
+        one=query(f"--origin={addr[0]+3:x},{reg}")
+        assert one["lines"][0]["rva"]==addr[0] and ("entry "+source+" ") in str(one),one
+    narrowed=query(f"--origin={addr[1]+2:x},rcx")
+    assert "zero-extended to 64 bits" in str(narrowed) and "entry edx " in str(narrowed),narrowed
+    twice=query(f"--origin={addr[2]+6:x},rcx")
+    assert [line["rva"] for line in twice["lines"]]==[addr[2]+3,addr[2]] and "entry rcx " in str(twice),twice
+    version=query(f"--origin={addr[3]+13:x},rcx")
+    assert [line["rva"] for line in version["lines"]]==[addr[3]+5,addr[3]],version
+    for i in (4,5):
+        raw=query(f"--origin={addr[i]+3:x},"+("rcx" if i==4 else "rdx"))
+        assert len(raw["lines"])==1 and "xchg" in str(raw) and "entry " not in str(raw["lines"]),raw
+    assert "partial register write" in str(query(f"--origin={addr[4]+3:x},rcx"))
+
+    # The false select arm keeps one exact byte definition and the other
+    # bits from a different instruction. CMP writers and roles stay distinct.
+    variants=[
+        ("31 c0 39 ca 0f 95 c0 39 da 0f 45 c3", "bits 8..31 from +0x1005: xor eax, eax", "defines bits 0..7"),
+        ("b8 ef cd ab 89 b4 7f 39 da 0f 44 c3", "bits 0..7 and 16..31 from +0x1005: mov eax", "defines bits 8..15"),
+        ("b8 ef cd ab 89 66 b8 22 11 39 da 0f 45 c3", "bits 16..31 from +0x1005: mov eax", "defines bits 0..15"),
+        ("31 c0 88 dc b0 01 39 da 0f 45 c3", None, None),
+        ("01 d0 b0 01 39 da 0f 45 c3", None, None),
+    ]
+    for hex_code,older,later in variants:
+        code=bytes.fromhex("bb 00 00 00 00 "+hex_code)
+        data,addr=program([code+b"\xc3"])
+        path.write_bytes(data)
+        ret=addr[0]+len(code)
+        full,again=session(f"origin {ret:x},eax\norigin {ret:x},eax\n")
+        assert full==again and not full["limited"],(full,again)
+        rows=[row["text"] for row in full["lines"]]
+        if older:
+            assert any("if false:" in text and older in text and later in text for text in rows),full
+            assert "unresolved" not in full["scope"],full
+        else:
+            assert "unresolved" in full["scope"] and not any("defines bits" in text for text in rows),full
+        if hex_code==variants[0][0]:
+            assert any(row["rva"]==addr[0]+9 and "flags@+0x1007: cmp" in row["text"] for row in full["lines"]),full
+            assert any(row["rva"]==addr[0]+12 and row["text"].startswith("flags:") for row in full["lines"]),full
+            prefix,tail,explicit,exact,five,six,raw,wide=session(f"origin {ret:x},eax 3\nnext\n"
+                f"origin {ret:x},eax 1 3\norigin {ret:x},eax 4\n"
+                f"origin {ret:x},eax 5\norigin {ret:x},eax 6\nasm {addr[0]+9:x} 1\norigin {ret:x},rax\n")
+            assert prefix["limited"] and prefix["next_skip"]==3 and prefix["lines"]==full["lines"][:3],prefix
+            assert not tail["limited"] and tail["lines"]==explicit["lines"]==full["lines"][3:],(tail,explicit)
+            assert len(raw["lines"])==1 and raw["lines"][0]["rva"]==addr[0]+9 and not any(
+                "defines bits" in row["text"] for row in raw["lines"]),raw
+            assert len(tail["lines"])==1 and "flags@+0x1007:" in tail["lines"][0]["text"],tail
+            assert exact==five==six==full,(exact,five,six,full)
+            assert "unresolved" in wide["scope"] and not any("defines bits" in row["text"] for row in wide["lines"]),wide
 
 
 if __name__=="__main__":

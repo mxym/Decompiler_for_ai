@@ -2276,6 +2276,160 @@ def check_masked_entry_bits(exe, root):
                 assert page["lines"] == [{"rva": at, "text": line}] and previous == raw, (page, previous)
 
 
+def check_selected_return_literals(exe, tmp):
+    from test_native_elf_split import framed, jump
+
+    entry, producer, consumer, opaque = 0x1000, 0x1050, 0x1060, 0x1076
+    leafs={
+        "normal":bytes.fromhex("b8 1c 00 1c 00 c3"),
+        "wide":bytes.fromhex("48 b8 bc 9a 78 56 00 00 34 12 c3"),
+        "partial-return":bytes.fromhex("66 b8 1c 00 c3"),
+    }
+    for case in ("normal", "wide", "partial-return", "partial-source", "partial-dest", "unknown", "merge",
+                 "short-fde-ret", "short-fde-mov"):
+        code=bytearray.fromhex("55 48 89 fd 0f 28 d1")
+        if case=="merge":
+            code+=bytes.fromhex("85 c9 74 05")
+        call=entry+len(code)
+        code+=jump(b"\xe8",call,producer)
+        if case=="partial-source":
+            code+=bytes.fromhex("b0 09")
+        if case=="unknown":
+            code+=jump(b"\xe8",entry+len(code),opaque)
+        code+=bytes.fromhex("be 03 00 00 00 49 89 c0")
+        if case=="partial-dest":
+            code+=bytes.fromhex("41 b0 11")
+        code+=bytes.fromhex("48 8d 8d c0 00 00 00 48 8d 95 b8 00 00 00 48 89 ef")
+        consume=entry+len(code)
+        code+=jump(b"\xe8",consume,consumer)
+        code+=bytes.fromhex("b9 11 00 00 00 85 c0 74 02 01 c8 5d c3")
+        data=framed([(entry,bytes(code),""),(producer,leafs.get(case,leafs["normal"]),""),
+                     (consumer,bytes.fromhex("4d 85 c0 75 03 89 f8 c3 8b 07 c3"),""),
+                     (opaque,bytes.fromhex("48 89 f8 c3"),"")])
+        if case in ("short-fde-ret", "short-fde-mov"):
+            # Keep the code bytes, but exclude RET or cut the MOV in this FDE.
+            fde=0x300+struct.unpack_from("<i",data,0x318)[0]
+            assert struct.unpack_from("<i",data,fde+12)[0]==6
+            struct.pack_into("<i",data,fde+12,5 if case=="short-fde-ret" else 4)
+        path=tmp/("selected-return-"+case+".elf")
+        path.write_bytes(data)
+        for mode in ("--session","--session-compact"):
+            requests=["explain 1000",f"asm {call:x} 1",f"asm {consume:x} 1","explain 1000 1"]
+            p=subprocess.run([exe,path,mode,"--gpu=off"],
+                input=("\n".join(requests)+"\n").encode(),capture_output=True,check=True,timeout=20)
+            assert not p.stderr,(case,p.stderr)
+            home,before,after,small=[json.loads(l) for l in p.stdout.splitlines()]
+            assert before["lines"][0]["rva"]==call and after["lines"][0]["rva"]==consume,(before,after)
+            page="\n".join(r["text"] for r in home["lines"])
+            valid="r8=0x1234000056789abc" if case=="wide" else "r8=0x1c001c"
+            if case in ("normal","wide"):
+                assert "call +0x1050" in page and f"call +0x1060" in page and valid in page,(case,home)
+            else:
+                assert valid not in page,(case,home)
+            assert all(valid not in r["text"] for r in small["lines"]),small
+
+
+def check_signed_guard_call_literals(exe, root):
+    from test_native_large_fields import elf as framed_body
+
+    # Separate owned FDEs, with the entire second FDE in the mapped
+    # read-only segment. The four-register helper is clean-room arithmetic.
+    def fixture(main):
+        tail=bytes.fromhex("48 8d 04 37 48 31 d0 48 01 c8 c3")
+        code=main.ljust(0x80,b"\x90")+tail
+        a=bytearray(framed_body(code))
+        struct.pack_into("<IIQQQQQQ",a,64+2*56,1,4,0x300,0x2000,0x2000,0x80,0x80,0x100)
+        struct.pack_into("<IIQQQQQQ",a,64+3*56,0x6474e550,4,0x300,0x2000,0x2000,28,28,4)
+        struct.pack_into("<IiIiiii",a,0x300,0x3b031b01,24,2,0x3000-0x2000,0x30,0x3080-0x2000,0x44)
+        struct.pack_into("<II12s",a,0x31c,16,0,bytes.fromhex("01 7a 52 00 01 78 10 01 1b"))
+        struct.pack_into("<IIiiI",a,0x330,16,24,0x3000-0x2038,len(main),0)
+        struct.pack_into("<IIiiI",a,0x344,16,44,0x3080-0x204c,len(tail),0)
+        return a
+    cases={
+    'strict-positive':'85 d2 7e 0d 48 63 ca 48 c1 f9 3f e8 00000000 c3 31 c0 c3',
+    'negative-possible':'85 d2 74 0d 48 63 ca 48 c1 f9 3f e8 00000000 c3 31 c0 c3',
+    'partial-next-write':'66 85 c0 7e 10 88 d4 48 0f bf c8 48 c1 f9 3f e8 00000000 c3 31 c0 c3',
+    'alternate-entry':'45 85 c0 75 04 85 d2 7e 0d 48 63 ca 48 c1 f9 3f e8 00000000 c3 31 c0 c3',
+    'other-register-test':'85 f6 7e 0d 48 63 ca 48 c1 f9 3f e8 00000000 c3 31 c0 c3',
+    'masked-test':'f7 c2 01 00 00 00 7e 0d 48 63 ca 48 c1 f9 3f e8 00000000 c3 31 c0 c3',
+    'strict-positive-dword':'85 d2 7e 0b 89 d1 c1 f9 1f e8 00000000 c3 31 c0 c3',
+    'negative-possible-dword':'85 d2 74 0b 89 d1 c1 f9 1f e8 00000000 c3 31 c0 c3',
+    'compare-narrower-than-copy':'84 d2 7e 0d 48 63 ca 48 c1 f9 3f e8 00000000 c3 31 c0 c3',
+    'needs-real-sign-extension':'85 d2 7e 0d 48 89 d1 48 c1 f9 3f e8 00000000 c3 31 c0 c3',
+    'two-sign-bits-unknown':'48 85 d2 7e 0d 48 89 d1 48 c1 f9 3e e8 00000000 c3 31 c0 c3',
+    }
+    def capped_guard(pad):
+        # Original physical NOPs are separate even if one display row groups
+        # them. The second case puts the guard beyond the cached proof bound.
+        setup="48 63 ca 48 c1 f9 3f e8 00000000 c3"
+        displacement=pad+len(bytes.fromhex(setup))
+        return f"85 d2 7e {displacement:02x} "+"90 "*pad+setup+" 31 c0 c3"
+    cases["late-cached-guard"]=capped_guard(19)
+    cases["over-tail-budget"]=capped_guard(32)
+    def prepare(name,s):
+     code=bytearray(bytes.fromhex(s))
+     call=code.index(0xe8)
+     struct.pack_into("<i",code,call+1,0x80-call-5)
+     return fixture(code),call
+
+    body_o2=("85 d2 7e 44 85 f6 78 40 48 89 f8 89 d1 39 f2 74 3f 48 63 f6 48 83 ec 08 "
+             "48 f7 e6 48 63 f1 48 89 f7 48 c1 ff 3f 49 89 c0 48 89 d0 48 89 f9 48 89 f2 "
+             "4c 89 c7 48 89 c6 e8 84000000 48 83 c4 08 c3 0f 1f 80 00 00 00 00 "
+             "48 c7 c0 ff ff ff ff c3 c3")
+    body_os=("85 d2 7e 37 85 f6 78 33 48 89 f8 89 d1 39 f2 74 2f 48 63 f6 52 48 f7 e6 48 63 f1 "
+             "48 89 f7 48 c1 ff 3f 49 89 c0 48 89 d0 48 89 f9 48 89 f2 4c 89 c7 48 89 c6 "
+             "e8 57000000 59 c3 48 83 c8 ff c3 c3")
+    cases.update({
+     'gcc-O2-positive':body_o2,'gcc-Os-positive':body_os,'gcc-O2-sign-admitting':body_o2.replace('85 d2 7e 44','85 d2 74 44',1),
+     'gcc-O2-other-version':body_o2.replace('89 d1','89 f9',1),'gcc-O2-bypass':'45 85 c9 75 04 '+body_o2,
+    })
+
+    path = root / "signed-guard-call.elf"
+    positive = {"strict-positive", "strict-positive-dword", "late-cached-guard",
+                "gcc-O2-positive", "gcc-Os-positive"}
+    full_zero = "sub_3080(rdi,rsi,rdx,0)"
+    gcc_zero = "sub_3080(r8,rax,rdx,0)"
+    for label, body in cases.items():
+        data, call = prepare(label, body)
+        path.write_bytes(data)
+        for mode in ("--session", "--session-compact"):
+            for prime in (False, True):
+                e = "explain 3000"
+                raw = "function-asm 3000 64"
+                cmds = [e, "next", raw, f"origin {0x3000+call:x},rcx", e, "next"]
+                if prime:
+                    cmds.insert(0, raw)
+                payload = "\n".join(cmds) + "\n"
+                answers = list(map(json.loads, subprocess.check_output(
+                    [str(exe), str(path), mode, "--gpu=off", "--json"], input=payload, text=True,
+                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0)).splitlines()))
+                scopes = None
+                for row in answers:
+                    if row.get("scope_ref") == "prev":
+                        assert scopes is not None, row
+                        del row["scope_ref"]
+                        row["scope"] = scopes
+                    elif "scope" in row:
+                        scopes = row["scope"]
+                page = int(prime)
+                assert answers[page:page+2] == answers[-2:], (label, mode, prime, answers)
+                asm = {row["rva"]: row["text"] for row in answers[cmds.index(raw)]["lines"]}
+                assert asm[0x3000+call] == "call +0x3080", (label, asm)
+                assert any(line.lower().startswith(("sar rcx, 0x3", "sar ecx, 0x1",
+                                                     "sar rdi, 0x3")) for line in asm.values()), (label, asm)
+                ordinary = "\n".join(row["text"] for ans in answers[page:page+2]
+                                     for row in ans.get("lines", ()))
+                if label in positive:
+                    marker = gcc_zero if label.startswith("gcc-") else full_zero
+                    assert ordinary.count(marker) == 1, (label, mode, prime, ordinary)
+                    if label.startswith("gcc-"):
+                        first = "\n".join(row["text"] for row in answers[page]["lines"])
+                        assert "sub_3080(" not in first, (label, first)
+                else:
+                    assert "sub_3080(" in ordinary and full_zero not in ordinary and gcc_zero not in ordinary, (
+                        label, mode, prime, ordinary)
+
+
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as tmp:
         check(Path(sys.argv[1]).resolve(), Path(tmp))
@@ -2309,4 +2463,6 @@ if __name__ == "__main__":
         check_names(Path(sys.argv[1]).resolve(), Path(tmp))
         check_msvc_returns(Path(sys.argv[1]).resolve(), Path(tmp))
         check_switch_returns(Path(sys.argv[1]).resolve(), Path(tmp))
+        check_selected_return_literals(Path(sys.argv[1]).resolve(), Path(tmp))
+        check_signed_guard_call_literals(Path(sys.argv[1]).resolve(), Path(tmp))
     print("[PASS] native call setup and typed arguments")

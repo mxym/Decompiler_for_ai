@@ -1,0 +1,25 @@
+# Keep a captured RSP coordinate after a verified direct return
+
+An explicit Origin query on a register used at a direct call can already explain an earlier `MOV reg,RSP` in known entry coordinates. It previously lost the caller coordinate whenever the history crossed any CALL, including a directly bound local initializer that returns with the exact same frame.
+
+The narrow pilot only uses the current owned SysV ELF query's exact entry path. One prior direct near CALL must actually have received this caller stack coordinate in a physical register. The existing bounded call walk must then prove an exact direct leaf or one exact terminal direct tail, with no nested calls, conditional branch, unknown path or RSP change and an exact near RET. The existing caller-local footprint validation protects both return addresses and checks a real copy-store at the supplied base. The later original MOV must capture the same RSP coordinate. The answer keeps original frame anchors and names its verified CALL. It carries only the coordinate; it does not carry stored values, assert an object type or source signature, or change default/Fields/raw treatment.
+
+The explicit proof may decode up to 24 new selected callee instructions and reuse their addresses for the bounded footprint check (up to those 24 callee and the existing 16 caller entries). The original short caller replay is unchanged in size. No speed, token or general coverage claim.
+
+## Installed Cairo proof tasks
+
+For libcairo.so.2 SHA256 `55e6961d9c35923426aca75b85e10d69977428ffb6569719be13a87eb4fcab66`:
+
+- `origin 450ec,rsi` in matrix scale: the +450e3 MOV captures entry RSP−88 after +450de direct initializer. Before, the earlier geometry was independently visible at `origin 450de,rdi`, but the post-call query retained only MOV/unresolved and required inspecting the initializer and tail.
+- `origin 4509c,rsi` in matrix translate: the +45093 MOV captures the same −88 after its own +4508e initializer. Both initializers use physically different value preparation before tail-jumping to the same legitimate store leaf; that similarity is not evidence that their stored values match.
+- `origin 4513c,rsi` in matrix rotate: despite same entry-frame depth and consumer, its +4512e initializer contains an actual nested `sincos@PLT` call and is outside the proof. The earlier pre-call coordinate stays visible; the original post-call unresolved answer must remain.
+
+Compare both Origin formats, raw function assembly, Fields at +44ff0, ordinary and Decompile, and a cold/warm repeat. Preserve all original physical CALL and m128 store anchors. Tracked fixtures cover post-call same-frame capture, both return-slot overlaps, a cycle/computed transfer, an earlier nonconforming RET, caller stack moving to a new slot, a first neighbor slot, writing only a neighbor, and a tail inside another owner. The original test fixture put the wrapper and leaf beyond the ELF RX segment's file-backed end. The analyzer correctly refused both addresses. The corrected test packs every exact owner within executable file bytes and checks the raw wrapper and leaf before requiring a result; the proof was not weakened.
+
+## Linked verification
+
+- Exact analyzer A (RDX additive parent) `3fe6bb954ae4bbd19a11d6f9c0d521c969b9262d5bcab8f12e4970e8fde6fb9c`; Cairo B `4a39e875cfb63463f2f53c82f87430ddd29e9420b095e2d3c49c3a0e1a51ddf6`. Scale and translate each change 155→220 bytes in both Origin session formats. One explicit demand now gives the same entry RSP−88 geometry and the first verified CALL's physical location; no source-level argument type or stored matrix contents inferred. Rotate's original unresolved Origin, original disassembly, common Fields, ordinary/Decompile, and warm repeats retain their behavior. Selected CALL and store sites remain exact.
+- The corrected registered fixture `a3c06eaccdb78b0e9e943103fc457bf06a586f641c2f811048be1c6d282a355f` ran its helper against exact B: 154 static responses passed (one positive and ten negatives in both modes, physical and warm evidence). Independent root holdouts: eight synthetic epoch cases and four libsndfile controls passed. No latency or token decrease inferred from fewer follow-up queries.
+
+- Selected Linux CPU 52/52 on the same B after the fixture correction, JUnit `2208efb2dbf8…`, prior draft head `62bf2155`; run `ctest --test-dir BUILD -j1 -E 'standalone|gpu_decode_unit|analysis_gpu_on'`. Identical GCC14-only build shim on both, not shipped; no Windows/GPU claim. Targeted `ctest --test-dir BUILD -R '^native_origin_slots$' --output-on-failure`.
+- Measured legacy follow-up workflow starts at the questioned `origin`, then asks `origin 450de,rdi` / `origin 4508e,rdi`, `asm 44f80 12` / `asm 44f50 12`, and `asm 44eb0 12` to verify the original initializer call path and physical return. The new single explicit answer suffices for the coordinate question. Complete JSONL including LF: scale 1056→221 B, translate 1123→221 B in either session mode, including the old first non-answer. This comparison is only the complete proof task, not single-reply size or latency. Independent rollback: revert this commit.

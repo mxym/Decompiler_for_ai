@@ -646,12 +646,95 @@ def check_win64_homes(exe, path):
     assert "-> Box::build [rcx=rsp+40,rdx=rsp+56]" in visible, visible
 
 
+def check_call_byte_order_values(exe, root):
+    from test_native_elf_split import framed
+
+    # Anonymous target consumes both physical GPRs. The undecorated
+    # byte swap remains executed; only the call-site value is filled in.
+    child = bytes.fromhex("48 8d 04 37 c3")
+    cases = (
+        ("bf 78563412 0f cf", "0x78563412", "bswap edi"),
+        ("48 bf 1877665544332211 48 0f cf", "0x1877665544332211", "bswap rdi"),
+        ("bf 78563412 40 88 f7 0f cf", None, "bswap edi"),  # unknown low DIL
+        ("8b 3f 0f cf", None, "bswap edi"),  # fresh memory observation
+    )
+    for i, (setup, value, swap) in enumerate(cases):
+        path = root / f"call-byte-order-{i}.elf"
+        pre = bytes.fromhex("48 83 ec 08 " + setup + " be 09000000")
+        ip = 0x1000 + len(pre)
+        caller = pre + direct(0xe8, ip, 0x1040) + bytes.fromhex("48 83 c4 08 c3")
+        path.write_bytes(framed([(0x1000, caller, ""), (0x1040, child, "")]))
+        first, raw, repeat = run(exe, path, ["explain 1000", "function-asm 1000", "explain 1000"])
+        ordinary = text(first)
+        assert first==repeat and swap in ordinary, (first, repeat)
+        assert any(line["rva"]==ip and line["text"].startswith("call") for line in raw["lines"]), raw
+        if value is None:
+            assert "sub_1040(rdi,u32(9))" in ordinary, ordinary
+        else:
+            assert f"sub_1040({value},u32(9))" in ordinary, ordinary
+
+
+def check_sysv_partial_immediate_call(exe, path):
+    # A setter touches only a lane of a previously defined GPR. The
+    # anonymous direct leaf consumes EDI, not just the last written lane.
+    for writes, expected in (
+        ("bf 78563412 40 b7 2a", "sub_1020(0x1234562a)"),
+        ("bf 78563412 66 bf abcd", "sub_1020(0x1234cdab)"),
+        ("40 b7 2a", "sub_1020(edi)"),
+        ("bf 78563412 40 88 f7", "sub_1020(edi)"),
+    ):
+        data = elf(0)
+        data[0x220:0x224] = bytes.fromhex("8d 47 07 c3")
+        for row in (0x430, 0x530):
+            struct.pack_into("<I", data, row, 0)  # keep the extent, remove the callee name
+        head = bytes.fromhex(writes + " 90")
+        ip = 0x1030 + len(head)
+        code = head + direct(0xe8, ip, 0x1020) + b"\xc3"
+        data[0x230:0x230 + len(code)] = code
+        struct.pack_into("<Q", data, 0x448 + 16, len(code))
+        path.write_bytes(data)
+        first, raw, repeated = run(exe, path, ["explain 1030", "function-asm 1030", "explain 1030"])
+        assert expected in text(first), first
+        assert first == repeated
+        assert any(row["rva"] == ip and "call" in row["text"] for row in raw["lines"]), raw
+
+
+
+def check_sysv_addr32_lea_call(exe, path):
+    # An address-size override wraps before widening the 64-bit destination.
+    # The callee consumes full RDI, so mixing addr32 and addr64 is observable.
+    for prepare, expected in (
+        ("bf ffffffff 67 48 8d 7f 02", "sub_1020(1)"),
+        ("bf ffffffff 48 8d 7f 02", "sub_1020(0x100000001)"),
+        ("bf ffffffff be 01000000 67 48 8d 7c b7 01", "sub_1020(4)"),
+        ("67 48 8d 7f 02", "sub_1020(rdi)"),
+    ):
+        data = elf(0)
+        leaf = bytes.fromhex("48 8d 47 07 c3")
+        data[0x220:0x220 + len(leaf)] = leaf
+        for row in (0x430, 0x530):
+            struct.pack_into("<I", data, row, 0)
+            struct.pack_into("<Q", data, row + 16, len(leaf))
+        head = bytes.fromhex(prepare + " 90")
+        ip = 0x1050 + len(head)
+        body = head + direct(0xe8, ip, 0x1020) + b"\xc3"
+        data[0x250:0x250 + len(body)] = body
+        struct.pack_into("<Q", data, 0x700 + 64 + 32, 0x50 + len(body))
+        struct.pack_into("<QQ", data, 0x448 + 8, 0x1050, len(body))
+        path.write_bytes(data)
+        first, raw, repeat = run(exe, path, ["explain 1050", "function-asm 1050", "explain 1050"])
+        assert expected in text(first) and first == repeat, first
+        assert any(row["rva"] == ip and "call" in row["text"] for row in raw["lines"]), raw
+
+
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as tmp:
         exe = Path(sys.argv[1]).resolve()
         root = Path(tmp)
         check_pe(exe, root / "invoice.dll")
         check_elf(exe, root / "invoice.so")
+        check_sysv_addr32_lea_call(exe, root / "call-addr32.so")
+        check_call_byte_order_values(exe, root)
         check_itanium_templates(exe, root / "arithmetic.dll")
         check_bounded_target(exe, root / "bounded.dll")
         check_lifetime_aliases(exe, root / "lifetime.dll")
@@ -659,4 +742,5 @@ if __name__ == "__main__":
         check_return_storage(exe, root / "result.dll")
         check_return_storage_display(exe, root / "result-display.dll")
         check_win64_homes(exe, root / "win64-home.dll")
+        check_sysv_partial_immediate_call(exe, root / "arithmetic-lanes.so")
     print("[PASS] native call input boundaries, registers, and linkage evidence")

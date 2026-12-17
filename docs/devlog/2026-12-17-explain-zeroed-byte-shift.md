@@ -1,0 +1,9 @@
+# Show the byte, its bit selection, and the comparison on the same page
+
+Stripped libtiff `TIFFWriteCheck` +0x570e0 reads one original byte at +0x570fb, shifts the low EAX byte and masks EAX before comparing against ESI. The original ordinary page split the computation across a page boundary, leaving the mask and guard for the next query. The first answer now shows `eax=(u8([arg1+17])>>2)&1` followed by the exact original comparison. Both normal and compact modes answer this question in one page instead of two. Total complete-function pages stay six.
+
+Reuse the existing bounded update representation only when an exact contiguous MOVZX of a physical m8 to a full dword establishes all high bits, a same-register low-byte logical immediate shift consumes that value, and the following same-dword mask has no live changed flags. The original read occurs once. Alternative entry, high-byte aliases, a variable count, missing prior zero extension, active flag consumers, unsupported forms and partial/typed bodies keep old rendering. Detailed Decompile and raw views are unchanged.
+
+Run `dfa LIBTIFF --session --json --gpu=off`, then `explain 570e0`, `next`, `decompile 570e0`, and `function-asm 570e0 64`, and repeat compact. Full ordinary page concatenation matches byte-for-byte for all other statements after the intended three-to-one replacement. Independent Nettle `nettle_base16_encode_single +130c0`, whose full-register copy does not meet the zero-extension proof, remains byte-identical. Synthetic positive plus five distinct negative cases are registered in `native_elf`.
+
+Linux GCC14 Release CPU suite with the separate direct-call candidate: 52/52, zero skips. JUnit SHA256 `7db367a6e11c9e80882cb3be9eb2ba72ba988fd4c4730ca0aaa808a9d912b608`; separate local GCC compatibility shim omitted. No analyzed program execution, no Windows/GPU or timing claim. This change can be reverted separately from the two value-provenance changes.

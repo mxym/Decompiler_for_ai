@@ -1,0 +1,5 @@
+# Apply the decoded address size to a verified LEA argument
+
+Two controlled anonymous direct-call fixtures formerly displayed only `rdi`, even though the already traced operands of a 32-bit-address LEA were exact. Ordinary now shows 1 and 4 for `(0xffffffff+2) mod 2^32` and `(0xffffffff+1*4+1) mod 2^32`. The original 64-bit twin remains 0x100000001, and an unknown base stays unknown. This is a controlled caller value result, not a natural-program call coverage claim.
+
+Use the existing paid verified direct-call literal proof. Within that same bound, LEA is pure address arithmetic; no address is dereferenced. Use the actual decoded address width rather than the full register's width; do not broaden EIP/RIP, segmented, incomplete callees or other literal consumers. The raw LEA and E8 locations and ordinary setup remain. Reproduce via `ctest -R '^native_call_inputs$'`; generated ELF inputs are never executed. Linux CPU and full gate receipts are in the accompanying branch validation. No latency claim.

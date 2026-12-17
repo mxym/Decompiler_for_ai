@@ -16,6 +16,34 @@ def check_xmm(path, query, session):
     def source(at,reg):
         return query(f"--origin={at:x},{reg}")
 
+    # Use separate physical reads for both halves of each packed source.
+    def selection_sites(answer):
+        return [r["rva"] for r in answer["lines"] if r["text"].startswith(
+            ("movlpd ", "movhpd ", "movss ", "movhps ", "unpck"))]
+
+    pd="66 0f 12 01 66 0f 16 02 66 41 0f 12 08 66 41 0f 16 09"
+    for suffix,selected in (("66 0f 14 c1",(0x1000,0x1008)),
+                            ("66 0f 15 c1",(0x1004,0x100d)),
+                            ("66 0f 15 c0",(0x1004,0x1004))):
+        end=install(pd+" "+suffix)
+        single=source(end,"xmm0.f64")
+        pair=source(end,"xmm0.u128")
+        assert selection_sites(single)==[0x1012,selected[0]],single
+        assert sorted(selection_sites(pair))==sorted({0x1012,*selected}) and "vector inputs unresolved" not in pair["scope"],pair
+    # An interleave's low dword is left-only; the next dword is the
+    # right source, not another lane of the old destination.
+    for data,suffix in (("f3 0f 10 01 f3 0f 10 0a","0f 14 c1"),
+                        ("0f 16 01 0f 16 0a","0f 15 c1")):
+        end=install(data+" "+suffix)
+        one=source(end,"xmm0.f32")
+        two=source(end,"xmm0.f64")
+        size=len(bytes.fromhex(data))//2
+        assert selection_sites(one)==[2*size+0x1000,0x1000],one
+        assert sorted(selection_sites(two))==[0x1000,0x1000+size,0x1000+2*size],two
+    for code in ("66 0f 14 01","c5 f9 14 c1"):
+        unchanged=source(install(pd+" "+code),"xmm0.f64")
+        assert sites(unchanged)==[0x1012] and "vector inputs unresolved" in unchanged["scope"],unchanged
+
     end=install("0f 28 c2 f3 0f 10 c1 f3 0f 58 c3")
     auto,low,mixed=session("origin 1007,xmm0\norigin 1007,xmm0.f32\norigin 1007,xmm0.f64\n")
     assert auto==low and sites(low)==[0x1003] and "xmm1.f32 (Win64 arg2)" in str(low),low

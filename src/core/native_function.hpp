@@ -235,6 +235,12 @@ struct FunctionCode {
         std::shared_ptr<const Literals> literals;
     };
     std::map<std::uint32_t,KnownCall> known_calls;
+    // The contiguous entry-copy proof cannot cross another CALL. Keep
+    // one physical site and six optional SysV source register selectors.
+    // Never copied into a target layout or used to choose a display mode.
+    struct SelectedEntryCopies {
+        std::uint32_t site=0, sources=0;
+    } selected_entry_copies;
     TransferNotes transfers;
     JumpEdges jumps;
     std::string partial;
@@ -243,6 +249,9 @@ struct FunctionCode {
     bool fragment = false;
     bool windowed = false;
     bool has_targets = false, back_edge = false;
+    // Earliest linked backward branch or in-owner CALL landing.
+    // Zero is unknown; MAX means no witnessed backward branch or local CALL.
+    std::uint32_t prefix_landing=UINT32_MAX;
     bool overlap = false;
     enum class Breakpoints : std::uint8_t { Unknown, Final, Rejoined };
     Breakpoints breakpoints = Breakpoints::Unknown;
@@ -261,8 +270,15 @@ struct FunctionCode {
     }
 };
 
+// A source is set only by the same paid
+// straight-line traversal which attempted the literal.
+struct EntryCopyReceipt {
+    ZydisRegister source=ZYDIS_REGISTER_NONE;
+    std::uint32_t nearest_copy=0;
+};
 std::optional<std::uint64_t> register_literal(const Image &image,const FunctionCode &code,std::uint32_t ip,
-                                               const ZydisDecodedOperand &src,bool straight_line=false);
+                                               const ZydisDecodedOperand &src,bool straight_line=false,bool direct_call=false,
+                                               EntryCopyReceipt *copy=nullptr);
 FunctionCode::KnownCall::Literals nearby_call_literals(const Image &image,const FunctionCode &code,std::uint32_t ip,
     std::span<const ZydisRegister> slots,unsigned requested,unsigned &work);
 void resolve_index(const Image &image,FunctionCode &code,decltype(FunctionCode::ops)::iterator it);
@@ -278,7 +294,8 @@ std::optional<std::string> comparison_condition(ZydisMnemonic operation, ZydisMn
 bool independent_result(const FunctionCode &code,bool include_jumps=false,bool include_conditions=false);
 std::optional<std::string> leaf_return(FunctionCode &code, std::uint32_t entry, bool sysv,
                                        std::vector<NativeLine> &fields,const Image *image=nullptr,
-                                       unsigned declared_width=0);
+                                       unsigned declared_width=0,bool *full_predicate=nullptr,
+                                       std::optional<std::uint64_t> *full_literal=nullptr);
 std::vector<NativeLine> field_stores(const FunctionCode &code,std::uint32_t entry,bool sysv,
                                      std::vector<NativeLine> *compact);
 struct FloatResult { unsigned bits=0; bool file_constants=false; };
@@ -352,6 +369,10 @@ struct FunctionBody {
     // Rows moved into a conditional keep their physical RVA and a
     // different indentation. The address-ordered view stays untouched.
     std::vector<BodyRow> alternatives;
+    // Only the original standalone projection producer writes this receipt.
+    // Identity belongs to the alternative ID, not its text, RVA or copy.
+    struct ProjectedCallSite { std::size_t row; std::uint32_t ip; };
+    std::vector<ProjectedCallSite> projected_call_sites;
     BodyRow &compact_at(std::size_t index) {
         return index<rows.size() ? rows[index] : alternatives[index-rows.size()];
     }
@@ -454,6 +475,7 @@ struct RecentFunction {
     FloatResult float_result;
     unsigned narrow_result=0;
     bool checked_leaf = false;
+    bool full_leaf_predicate = false;
     std::optional<FunctionBody> body;
     bool matches(std::uint32_t start,std::optional<std::uint32_t> end,bool fragment,NativeMode mode) const {
         if (!code || entry!=start || code->bound!=end || code->fragment!=fragment) return false;
@@ -469,6 +491,7 @@ struct RecentFunction {
         entry = start;
         verified_owner.reset();
         checked_leaf = false;
+        full_leaf_predicate = false;
         float_result = {};
         narrow_result=0;
         leaf.reset();

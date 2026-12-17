@@ -1,0 +1,9 @@
+# Evaluate exact register byte swaps in closed leaf expressions
+
+The ordinary `explain 120730` in stripped glibc `inet_lnaof` now returns the complete byte-permutation, mask and conditional result rather than a mixed assembly listing. The two low contexts of the reversed high two bits have distinct branches: clear sign produces the low 24 bits; the 10 prefix produces low 16 bits; the 11 prefix produces the original input's top byte. The raw instruction program remains the reference. An independent bit-level classification matched 100,000 deterministic values and explicit boundaries without running the library.
+
+Only exact legacy register BSWAP with known 32- or 64-bit input is modeled. The 32-bit case clears prior high bits; unknown low bytes and unsupported widths/prefixes are not modeled. FLAGS are not written. This uses the existing leaf planner, not a cost-model exemption or new signature. It does not change the separate call-site analyzer.
+
+Reproduce with `dfa LIB --session --json --gpu=off`: `explain 120730`, `explain 11de50`, `decompile 11de50`, `function-asm 11de50 6` for glibc, and `explain 7920`, `explain 7930`, `decompile 7920`, `decompile 7930` for libgcc. Repeat compact. The short glibc conversion and libgcc byte-swap functions gain width-specific expressions in Decompile; their ordinary answers select raw format, still showing the same move, byte swap and return. No raw operation or address is removed. Do not count those three short ordinary answers as gains.
+
+Combined with the separate call-site change, Linux GCC14 Release CPU gate passes 52/52, 0 skipped (local build-only compatibility shim omitted from product). JUnit SHA256 `043307abfe6c3b23af3d0348b54546199a2ae4ca96982183f69103ddbfbf3b8b`. No Windows runtime, GPU or latency claim. Revert this commit independently to remove leaf expression handling.

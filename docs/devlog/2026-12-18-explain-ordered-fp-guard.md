@@ -1,0 +1,15 @@
+# Ordered register-only floating guards in ordinary Explain
+
+The original first replies for three normal library functions left an adjacent JA/JBE condition in CF/ZF form even when the preceding scalar compare was retained. This change uses the existing scalar FP outcome logic to show the predicate of that selected body row. It does not change branch targets, layout, paging, scope, instruction widths or the flag model. The original compare remains at its original address in these replies. In particular this is not C's less-than-or-equal test: the inverse of ordered greater-than also includes unordered outcomes when flags are produced. UCOMISD and COMISD can differ on invalid exceptions; the original opcode is not replaced. The textual predicate is not a claim that the compare cannot raise an exception.
+
+| Image | Explain entry | Compare | Jcc | Displayed condition |
+| --- | --- | --- | --- | --- |
+| libm.so.6 | +16f50 | +16f54 UCOMISD | +16f58 JA | xmm1.f64 > xmm0.f64 |
+| libcairo.so.2 | +8e4a0 | +8e4c0 COMISD | +8e4c4 JA | xmm3.f64 > xmm4.f64 |
+| libgsl.so.28 | +17ec60 | +17ec7e UCOMISD | +17ec82 JA | !(xmm1.f64 > xmm0.f64) |
+
+For each image, run the old and candidate CLI with the same image and `--gpu=off` and either `--session` or `--session-compact`. Send `explain ENTRY`, `function-asm ENTRY 64`, then `explain ENTRY` again; additionally compare `branch JCC` for libm and Cairo. Exactly one ordinary predicate changes in each of the six first replies; all raw, repeated-query and checked Branch results are unchanged by the change. Compare normalization ignores whitespace in the predicate only; scope, row addresses, and other rows are compared as before. Real libm `explain 15f30` is a memory-operand control and is unchanged in both modes. No studied library or fixture was executed.
+
+The four registered ELF cases isolate UCOMISD with the inverse (including the unordered case), COMISD with ordered greater-than, an existing memory operand kept as one read, and a separate entry to the Jcc that can bypass the preceding compare. The first two keep a later flags reader and the original compare. The added check was observed red on an old CLI and green on the candidate in ordinary and compact modes. Candidate before the test-only registration: CPU 52/52, CLI SHA-256 `cc2f72b0aa69d904aff0fae54439baa872cd0aca9b921d57c7d28c0cf3db7173`, JUnit SHA-256 `5b52aa52b3740fb2d79fd63b333f93c27f7b2282b587edf96b7ef7639a7ce480`. No runtime speedup, native Windows test or additional argument recovery is claimed.
+
+The final registered suite on the exact draft passed 52/52 selected Linux CPU tests: CLI `cc2f72b0aa69d904aff0fae54439baa872cd0aca9b921d57c7d28c0cf3db7173`, JUnit `b8a758a550d98feb881d32698c3aff1eb66f3b8597989952efde6c3ab0bdbeda`. First-response JSON including LF (ordinary / compact) moved 260→268 / 256→262 bytes for libm, 306→314 / 304→310 for Cairo, and 294→308 / 292→304 for GSL. The compact checker disregards only whitespace inside the matched predicate; all other text and metadata still compare exactly. This is a readability gain, not a size, timing or model-token claim.

@@ -49,6 +49,48 @@ def image(base=0x400000):
     return data
 
 
+def check_signed_half_in_place(exe, root):
+    from test_native_large_fields import elf
+
+    # Test both the native 32-bit and 64-bit views of the same signed
+    # divide-by-two identity. Independent full moves and live sign bits
+    # remain observable, as do critical flags, stores and alternate edges.
+    cases = (
+        ("half64_live_move", "f3 0f 1e fa 48 89 f9 48 89 c8 48 c1 e8 3f 48 01 c1 48 89 f0 48 d1 f9 48 89 02 48 89 4a 08 c3"),
+        ("half32_sign_live", "f3 0f 1e fa 89 f9 89 c8 c1 e8 1f 01 c1 d1 f9 89 02 89 4a 04 89 c8 c3"),
+        ("mismatched", "f3 0f 1e fa 48 89 f9 89 c8 c1 e8 1f 48 01 c1 48 89 f0 48 d1 f9 48 89 02 48 89 4a 08 c3"),
+        ("changed_version", "f3 0f 1e fa 48 89 f9 48 89 c8 48 c1 e8 3f 48 89 f1 48 01 c1 48 d1 f9 48 89 0a c3"),
+        ("flag_use", "f3 0f 1e fa 48 89 f9 48 89 c8 48 c1 e8 3f 48 01 c1 41 0f 90 c0 48 d1 f9 44 88 02 48 89 4a 08 c3"),
+        ("alternate_writer", "f3 0f 1e fa 48 89 f9 48 89 c8 48 c1 e8 3f 85 f6 74 03 48 89 d1 48 01 c1 48 d1 f9 49 89 08 c3"),
+    )
+    path = root / "signed-half.elf"
+    for name, source in cases:
+        path.write_bytes(elf(bytes.fromhex(source)))
+        for mode in ("--session", "--session-compact"):
+            first, raw = map(json.loads, subprocess.check_output(
+                [exe, path, mode, "--gpu=off"], timeout=20,
+                input=b"explain 3000\nfunction-asm 3000 48\n").splitlines())
+            body = "\n".join(line["text"] for line in first["lines"]).splitlines()
+            asm = [line["text"] for line in raw["lines"]]
+            assert first["lines"][0]["rva"] == 0x3000 and not first["limited"], (name, mode, first)
+            assert any(line.startswith("shr ") for line in asm), (name, asm)
+            assert any(line.startswith("sar ") for line in asm), (name, asm)
+            if name == "half64_live_move":
+                assert body[2:] == ["rax=rsi", "rcx=i64(rcx)/2", "[rdx]=rax", "[rdx+8]=rcx", "ret"], body
+                assert any(line["rva"] == 0x3011 and line["text"] == "mov rax, rsi"
+                           for line in raw["lines"]), raw
+            elif name == "half32_sign_live":
+                assert body[2:] == ["eax=u32(ecx)>>31", "ecx=i32(ecx)/2",
+                                    "[rdx]=eax", "[rdx+4]=ecx", "return ecx"], body
+            else:
+                assert all("/2" not in line for line in body), (name, mode, body)
+                witness = {"mismatched": "eax=u32(ecx)>>31",
+                           "changed_version": "rcx=i64(rsi+rax)>>1",
+                           "flag_use": "seto r8b",
+                           "alternate_writer": "rcx=i64(rcx+rax)>>1"}[name]
+                assert witness in body, (name, mode, body)
+
+
 def framed():
     # No section table, no entry, only a GNU unwind index covering refund.
     data = image(0)
@@ -60,6 +102,58 @@ def framed():
     struct.pack_into("<II12s", data, 0x314, 16, 0, bytes.fromhex("01 7a 52 00 01 78 10 01 1b"))
     struct.pack_into("<IIiiI", data, 0x328, 16, 24, 0x1030-0x2030, 6, 0)
     return data
+
+
+def check_carry_scalar_tail(exe, root):
+    from test_native_large_fields import elf
+
+    # These routines are data for the static analyzer. The two positive
+    # ALU shapes prove the same bits without asking for a source type.
+    cases = (
+        ("unsigned_memory", "f3 0f 1e fa 8b 0e 39 0f 74 09 19 c0 83 e0 02 83 e8 01 c3 f3 0f 58 c1 f3 0f 11 02 89 c8 c3"),
+        ("inverted_not", "f3 0f 1e fa 39 f7 19 c0 f7 d0 83 c8 01 48 89 02 c3"),
+        ("narrow_preserves", "f3 0f 1e fa 48 b8 00 00 00 00 00 00 00 80 66 39 f7 66 19 c0 66 83 e0 02 66 83 e8 01 c3"),
+        ("zero_high", "f3 0f 1e fa 48 b8 00 00 00 00 00 00 00 80 66 39 f7 19 c0 83 c8 01 48 89 02 c3"),
+        ("seen_flags", "f3 0f 1e fa 39 37 19 c0 83 e0 02 83 e8 01 0f 92 c2 41 88 10 c3"),
+        ("incoming_mid", "f3 0f 1e fa 85 ff 74 04 39 d6 19 c0 83 e0 02 83 e8 01 c3"),
+        ("overwritten_width", "f3 0f 1e fa 48 39 f7 19 c0 b0 02 83 e0 02 83 e8 01 c3"),
+        ("source_not_same", "f3 0f 1e fa 48 39 f7 19 c8 83 e0 02 83 e8 01 c3"),
+        ("signed_branch", "f3 0f 1e fa 66 39 f7 7c 09 19 c0 83 e0 02 83 e8 01 c3 89 f0 c3"),
+    )
+    positive = {"unsigned_memory", "inverted_not", "zero_high"}
+    path = root / "carry-scalar.elf"
+    for name, source in cases:
+        path.write_bytes(elf(bytes.fromhex(source)))
+        for mode in ("--session", "--session-compact"):
+            page, raw = map(json.loads, subprocess.check_output(
+                [exe, path, mode, "--gpu=off"], timeout=20,
+                input=b"explain 3000\nfunction-asm 3000 48\n").splitlines())
+            body = "\n".join(row["text"] for row in page["lines"]).splitlines()
+            assert page["lines"][0]["rva"] == 0x3000 and not page["limited"], (name, mode, page)
+            assert len([row for row in raw["lines"] if row["text"].startswith("sbb ")]) == 1, raw
+            if name in positive:
+                expr = ("eax=(CF ? u32(-1) : 1)" if name == "zero_high"
+                        else "eax=(CF ? 1 : u32(-1))")
+                assert [line.strip() for line in body].count(expr) == 1, (name, mode, body)
+                if name == "unsigned_memory":
+                    observed = [row for row in raw["lines"] if row["text"].startswith("cmp ")]
+                    assert len(observed) == 1 and observed[0]["rva"] == 0x3006, raw
+                    assert "[rdi]" in observed[0]["text"] and "ecx" in observed[0]["text"], raw
+                    assert [line for line in body if "[rdi]" in line] == ["cmp [rdi], ecx"], body
+                    assert "ZF" in body[3] and body[4] == " "+expr and body[5] == " ret", body
+                else:
+                    # A 32-bit EAX write is observed by a subsequent full RAX store.
+                    assert body[-2:] == ["[rdx]=rax", "ret"], body
+                    if name == "zero_high":
+                        assert body[1] == "rax=-0x8000000000000000" and body[2] == "cmp di, si", body
+                    else:
+                        assert any(row["text"] == "not eax" for row in raw["lines"]), raw
+            else:
+                assert "CF ?" not in "\n".join(body), (name, mode, body)
+                token = {"narrow_preserves": "sbb ax, ax", "overwritten_width": "mov al, 2",
+                         "seen_flags": "setb dl", "incoming_mid": "eax=(eax&2)-1",
+                         "source_not_same": "sbb eax, ecx", "signed_branch": "i16(arg1) < i16(arg2)"}[name]
+                assert any(token in line for line in body), (name, mode, body)
 
 
 def check_large_index(path, query):
@@ -525,8 +619,418 @@ def check(exe, root):
         assert "unmapped" in query("--asm=off:220", error=True)
 
 
+def check_wide_arithmetic_seed(exe, root):
+    from test_native_large_fields import elf
+
+    path = root / "wide-bias.elf"
+    store = "48 89 16 31 c0 c3"
+    cases = [
+        ("48 63 d7 48 83 c2 10 " + store, "rdx=u64(i32(edi)) + 16"),
+        ("48 63 d7 48 83 ea 01 " + store, "rdx=u64(i32(edi)) - 1"),
+        ("48 0f bf d7 48 83 c2 10 " + store, "rdx=u64(i16(di)) + 16"),
+        ("48 0f b6 d7 48 83 c2 10 " + store, "rdx=u64(u8(dil)) + 16"),
+        ("0f bf d7 83 c2 10 89 16 31 c0 c3", "edx=i16(di) + 16"),
+        ("48 63 d7 48 83 c2 10 48 83 e2 f0 " + store, "rdx=(u64(i32(edi))+16)&-16"),
+        # A live OF consumer keeps its actual ADD and cannot borrow a
+        # condition or lose its physical write from expression grouping.
+        ("48 63 d7 48 83 c2 10 70 06 48 89 16 31 c0 c3 b8 01 00 00 00 c3",
+         "rdx=i32(edi)\nadd rdx, 16\nif (!OF)"),
+    ]
+    for encoded, expected in cases:
+        path.write_bytes(elf(bytes.fromhex(encoded)))
+        for mode in ("--session", "--session-compact"):
+            commands = b"explain 3000\nfunction-asm 3000\nexplain 3000\n"
+            result = subprocess.check_output([exe, path, mode, "--gpu=off"],
+                                             input=commands, timeout=20)
+            view, raw, repeated = map(json.loads, result.splitlines())
+            head = view["lines"][0]
+            if expected.endswith("if (!OF)"):
+                expected_wire = expected.removesuffix("if (!OF)") + ("if !OF {" if mode.endswith("-compact") else "if (!OF) {")
+            else:
+                expected_wire = expected
+            assert head["rva"] == 0x3000 and head["text"].startswith(expected_wire + "\n"), view
+            assert view["lines"] == repeated["lines"] and not view["limited"], (view, repeated)
+            assert raw["lines"][0]["text"].startswith(("movsx", "movzx")), raw
+            assert raw["lines"][1]["text"].startswith(("add", "sub")), raw
+            assert "u64(" not in str(raw), raw
+
+
+def check_explicit_predicate_widening(exe, root):
+    from test_native_large_fields import elf
+
+    path = root / "predicate-widening.elf"
+    cmp = "83 c7 31 81 ff 8c 00 00 00 "
+    pred = "return (u32(arg1 + 49) <= 140)"
+    for code, full in (
+            (cmp + "0f 96 c0 0f b6 c0 c3", True),  # GCC -O1
+            ("83 c7 31 31 c0 81 ff 8c 00 00 00 0f 96 c0 c3", True),  # -O2/-Os
+            (cmp + "0f 96 c0 c3", False),  # only AL is defined
+            (cmp + "0f 96 c3 0f b6 c0 c3", False),  # different byte
+            (cmp + "0f 96 c0 b0 02 0f b6 c0 c3", False),  # clobber
+            (cmp + "0f 96 c0 0f b6 c0 70 01 c3 c3", False),  # OF is still consumed
+    ):
+        path.write_bytes(elf(bytes.fromhex(code)))
+        for mode in ("--session", "--session-compact"):
+            commands = b"explain 3000\ndecompile 3000\nfunction-asm 3000\nexplain 3000\n"
+            raw = subprocess.check_output([exe, path, mode, "--gpu=off"], input=commands, timeout=20)
+            explain, detailed, asm, repeated = map(json.loads, raw.splitlines())
+            assert explain["lines"] == repeated["lines"], (explain, repeated)
+            assert (explain["lines"] == [{"rva": 0x3000, "text": pred}]) == full, explain
+            assert "setbe" in str(asm) and "return " not in str(asm), asm
+            if full:
+                assert detailed["lines"][0]["text"] == "fn_3000 {\n  " + pred + ";\n}", detailed
+    # The unsigned compare is equivalent over the full signed input range;
+    # check both boundaries and sign extremes without executing the target.
+    for x in (-2**31, -50, -49, 0, 91, 92, 2**31 - 1):
+        assert (((x + 49) & 0xffffffff) <= 140) == (-49 <= x <= 91)
+
+
+def check_bswap_register_leaf(exe, root):
+    from test_native_large_fields import elf
+
+    path = root / "swap-register.elf"
+    for code, must, must_not in (
+            ("89 f8 0f c8 c3", "return bswap32(arg1)", "bswap64("),
+            ("48 89 f8 48 0f c8 c3", "return bswap64(arg1)", "bswap32("),
+            ("b8 01 02 03 80 0f c8 48 c1 e8 20 c3", "return 0", "bswap32("),
+            ("b8 01 02 03 80 0f c8 c3", "return 0x1020380", "bswap64("),
+            ("39 f7 89 f8 0f c8 0f 42 c6 c3", "bswap32(arg1)", "bswap64("),
+            ("89 f8 66 0f c8 c3", "bswap", "bswap16("),
+            ("89 f8 f3 0f c8 c3", "bswap", "bswap32("),
+            ("0f c8 c3", "bswap", "bswap32(")):
+        path.write_bytes(elf(bytes.fromhex(code)))
+        for session in ("--session", "--session-compact"):
+            commands = b"decompile 3000\nfunction-asm 3000\ndecompile 3000\n"
+            result = subprocess.check_output([exe, path, session, "--gpu=off"], input=commands, timeout=20)
+            detailed, assembly, repeat = map(json.loads, result.splitlines())
+            body = "\n".join(x["text"] for x in detailed["lines"])
+            assert detailed == repeat and must in body and must_not not in body, (code, detailed, repeat)
+            if code.startswith("39 f7"):
+                assert "?" in body and "arg2" in body, detailed
+            assert any("bswap" in row["text"] for row in assembly["lines"]), assembly
+
+
+def check_full_predicate_head(exe, root):
+    path = root / "predicate.elf"
+    cases = [
+        ("f3 0f 1e fa 31 c0 48 83 ff 88 0f 97 c0 c3", True),
+        ("f3 0f 1e fa b8 00 01 00 00 48 83 ff 88 0f 97 c0 c3", False),
+        ("f3 0f 1e fa 48 83 ff 88 0f 97 c0 c3", False),
+        ("f3 0f 1e fa 31 c0 48 83 ff 88 0f 97 c4 c3", False),
+        ("f3 0f 1e fa 31 c0 48 83 ff 88 f9 0f 97 c0 c3", False),
+    ]
+    for encoded, full in cases:
+        body = bytes.fromhex(encoded)
+        data = image()
+        data[0x200:0x200 + len(body)] = body
+        struct.pack_into("<Q", data, 24, 0)
+        for base in (0x400, 0x500):
+            struct.pack_into("<Q", data, base + 40, len(body))
+        path.write_bytes(data)
+        pred = "(u64(arg1) > u64(0xffffffffffffff88))"
+        raw = subprocess.check_output([exe, path, "--function-asm=1000", "--json", "--gpu=off"])
+        assert "setnbe" in str(json.loads(raw)), raw
+        for mode in ("--session", "--session-compact"):
+            results = subprocess.check_output(
+                [exe, path, mode, "--gpu=off"], input=b"explain 1000\ndecompile 1000\nexplain 1000\n",
+                timeout=20)
+            head, detailed, repeated = map(json.loads, results.splitlines())
+            assert head["lines"] == repeated["lines"], (head, repeated)
+            assert (head["lines"] == [{"rva": 0x1000, "text": "return " + pred}]) == full, head
+            if full:
+                assert detailed["lines"][0]["text"] == "fn_1000 {\n  return " + pred + ";\n}", detailed
+
+
+def check_counter_branches(exe, root):
+    from test_native_query import program
+
+    path = root / "counter.bin"
+    # RCX is nonzero with ECX zero. TEST sets flags but is not read
+    # by either counter branch. Both paths end in an ordinary RET.
+    prefix = bytes.fromhex("48 b9 00 00 00 00 01 00 00 00 85 ff")
+    tail = bytes.fromhex("b8 01 00 00 00 c3 b8 02 00 00 00 c3")
+    for encoded, condition in (("e3 06", "rcx == 0"), ("67 e3 06", "ecx == 0"),
+                               ("74 06", "ZF = 1")):
+        code = prefix + bytes.fromhex(encoded) + tail
+        old = image()
+        old[0x200:0x200 + len(code)] = code
+        for base in (0x400, 0x500):
+            struct.pack_into("<Q", old, base + 40, len(code))
+        pe, starts = program([code])
+        for binary, entry in ((old, 0x1000), (pe, starts[0])):
+            path.write_bytes(binary)
+            site = entry + len(prefix)
+            for mode in ("--session", "--session-compact"):
+                commands = f"branch {site:x}\nfunction-asm {entry:x}\nbranch {site:x}\n"
+                data = subprocess.check_output([exe, path, mode, "--gpu=off"],
+                                               input=commands.encode(), timeout=20)
+                cold, raw, warm = map(json.loads, data.splitlines())
+                assert cold["lines"] == warm["lines"] and not cold["limited"], (cold, warm)
+                assert cold["lines"][0]["rva"] == site and "taken when " + condition in cold["lines"][0]["text"], cold
+                original = [r for r in raw["lines"] if r["rva"] == site]
+                assert len(original) == 1 and "taken when" not in original[0]["text"], raw
+                if condition.startswith("ZF"):
+                    assert cold["lines"][1]["rva"] == site - 2 and "test edi, edi" in cold["lines"][1]["text"], cold
+                else:
+                    assert len(cold["lines"]) == 1 and not cold.get("scope"), cold
+
+
+def check_zeroed_byte_shift_update(exe, root):
+    from test_native_large_fields import elf
+
+    path = root / "byte-shift-update.elf"
+    for encoded, positive in (
+            ("0f b6 07 c0 e8 02 83 e0 01 39 f0 75 03 88 47 01 c3", True),
+            ("0f b6 07 c0 ec 02 83 e0 01 39 f0 75 03 88 47 01 c3", False),
+            ("8a 07 c0 e8 02 83 e0 01 39 f0 75 03 88 47 01 c3", False),
+            ("0f b6 07 d2 e8 83 e0 01 39 f0 75 03 88 47 01 c3", False),
+            ("0f b6 07 c0 e8 02 83 e0 01 75 03 88 47 01 c3", False),
+            ("85 f6 75 03 0f b6 07 c0 e8 02 83 e0 01 39 f0 75 03 88 47 01 c3", False)):
+        path.write_bytes(elf(bytes.fromhex(encoded)))
+        for mode in ("--session", "--session-compact"):
+            result = subprocess.check_output([exe, path, mode, "--gpu=off"],
+                input=b"explain 3000\nfunction-asm 3000\nexplain 3000\n", timeout=20)
+            ordinary, raw, repeat = map(json.loads, result.splitlines())
+            assert ordinary["lines"]==repeat["lines"] and not ordinary["limited"], (ordinary,repeat)
+            body = "\n".join(x["text"] for x in ordinary["lines"]).replace(" ", "")
+            assert ("eax=(u8([rdi])>>2)&1" in body)==positive, (encoded,ordinary)
+            assert any("shr " in x["text"] for x in raw["lines"]), raw
+            if positive:
+                assert body.count("[rdi]")==1 and "eax==esi" in body and "[rdi+1]=al" in body, ordinary
+                assert ordinary["lines"][0]["rva"]==0x3000, ordinary
+
+
+
+
+def check_ordered_fp_guard(exe, root):
+    from test_native_large_fields import elf
+
+    path = root / "ordered-fp-guard.elf"
+    # Keep a second flags reader following the guard so the original compare
+    # must still be rendered. Include a memory compare and a branch which can
+    # enter the Jcc without having executed the preceding compare.
+    for head, tail, cmp, wanted, retained in (
+        ("66 0f 2e c1 77 05", "7a 05", "ucomisd xmm0, xmm1", "!(xmm0.f64>xmm1.f64)", "!PF"),
+        ("66 0f 2f c1 76 05", "74 05", "comisd xmm0, xmm1", "xmm0.f64>xmm1.f64", "!ZF"),
+        ("66 0f 2e 07 77 05", "", "ucomisd xmm0, [rdi]", "!(xmm0.f64>f64[rdi])", ""),
+        ("85 ff 75 04 66 0f 2e c1 77 05", "", "ucomisd xmm0, xmm1", "CF||ZF", ""),
+    ):
+        suffix = " f2 0f 5c c2 c3" + (" f2 0f 59 c2 c3" if tail else "")
+        path.write_bytes(elf(bytes.fromhex(head + " f2 0f 58 c2 c3 " + tail + suffix)))
+        for mode in ("--session", "--session-compact"):
+            data = subprocess.check_output([exe, path, mode, "--gpu=off"],
+                input=b"explain 3000\nfunction-asm 3000\nexplain 3000\n", timeout=20)
+            cold, raw, warm = map(json.loads, data.splitlines())
+            assert cold == warm and not cold["limited"], (head, cold, warm)
+            text = "\n".join(r["text"] for r in cold["lines"])
+            guards = [r.split("{", 1)[0].replace(" ", "") for r in text.splitlines()
+                      if r.lstrip().startswith("if") and "{" in r]
+            assert guards, (head, cold)
+            if wanted.startswith("!("):
+                assert wanted in guards[0] and "<=" not in guards[0], (head, cold)
+            elif retained:
+                assert wanted in guards[0] and "!(" not in guards[0], (head, cold)
+            else:
+                assert wanted in guards[0] and ".f64>" not in guards[0], (head, cold)
+            if retained:
+                assert text.count(cmp) == 1 and retained in guards[1], (head, cold)
+            if "[rdi]" in cmp:
+                assert text.count("[rdi]") == 1, (head, cold)
+            rva = 0x3004 if head.startswith("85 ff") else 0x3000
+            compare = [r for r in raw["lines"] if r["rva"] == rva]
+            assert len(compare) == 1 and cmp in compare[0]["text"], (head, raw)
+
+
+
+def check_physical_borrow_mask(exe, root):
+    from test_native_large_fields import elf
+
+    path = root / "physical-borrow-mask.elf"
+    # These are ordered, observable m32 loads and stores surrounding the
+    # same-register SBB. None of the fixtures is executed.
+    prefix = "8b 4f 08 8b 57 0c 89 57 04 "
+    tail = " 89 47 10 b8 04 00 00 00 c3"
+    wide_tail = " 48 89 47 10 b8 04 00 00 00 c3"
+    for body, suffix, expected, opcode in (
+        ("f7 d9 89 57 14 19 c0", tail, "eax=(ecx!=0?0xffffffff:0)", "sbb eax, eax"),
+        ("39 d1 89 57 14 48 19 c0", wide_tail,
+         "rax=(u32(ecx)<u32(edx)?0xffffffffffffffff:0)", "sbb rax, rax"),
+        ("f7 d9 b1 00 19 c0", tail, None, "sbb eax, eax"),
+        ("85 c9 74 02 f7 d9 19 c0", tail, None, "sbb eax, eax"),
+        ("3b 4f 08 19 c0", tail, None, "sbb eax, eax"),
+        ("f7 d9 19 c0", " 0f 92 c2" + tail, None, "sbb eax, eax"),
+        ("f7 d9 19 c8", tail, None, "sbb eax, ecx"),
+    ):
+        code = bytes.fromhex(prefix + body + suffix)
+        path.write_bytes(elf(code))
+        for mode in ("--session", "--session-compact"):
+            data = subprocess.check_output([exe, path, mode, "--gpu=off"],
+                input=b"explain 3000\nfunction-asm 3000 64\nexplain 3000\n", timeout=20)
+            cold, raw, warm = map(json.loads, data.splitlines())
+            assert cold == warm and not cold["limited"], (body, cold, warm)
+            ordinary = "\n".join(r["text"] for r in cold["lines"])
+            assert any(opcode in r["text"] for r in raw["lines"]), raw
+            if expected is None:
+                assert opcode in ordinary, (body, cold)
+                if "0f 92 c2" in suffix:
+                    assert "setb dl" in ordinary, cold
+                continue
+            clean = "".join(ordinary.split())
+            sink = "[rdi+16]=rax" if suffix == wide_tail else "[rdi+16]=eax"
+            assert expected in clean and opcode not in ordinary, (body, cold)
+            assert clean.index("ecx=[rdi+8]") < clean.index("[rdi+4]=edx=[rdi+12]")
+            assert clean.index("[rdi+20]=edx") < clean.index(expected) < clean.index(sink), cold
+
+
+def check_stable_sign_guard(exe, root):
+    from test_native_large_fields import elf
+
+    path = root / "stable-sign-guard.elf"
+    # Same sign result, but independent and possibly faulting memory
+    # operations in between; keep their relative order and physical width.
+    copy = "48 8b 02 48 89 01"
+    tls = "64 4c 8b 14 25 28 00 00 00 4c 89 11"
+    both = " 89 11 8d 41 04 c3 89 49 04 8d 42 05 c3"
+    for head, branch, expected in (
+        ("09 f7 " + copy, "78 06", "i32(edi)>=0"),
+        ("09 f7 " + tls, "79 06", "i32(edi)<0"),
+        ("09 f7 " + copy + " 40 b7 00", "78 06", "!SF"),
+        ("85 f6 74 02 09 f7 " + copy, "78 06", "!SF"),
+        ("09 f7 d3 ef " + copy, "78 06", "!SF"),
+    ):
+        code = bytes.fromhex(head + " " + branch + both)
+        path.write_bytes(elf(code))
+        for mode in ("--session", "--session-compact"):
+            data = subprocess.check_output([exe, path, mode, "--gpu=off"],
+                input=b"explain 3000\nfunction-asm 3000 64\nexplain 3000\n", timeout=20)
+            cold, raw, warm = map(json.loads, data.splitlines())
+            assert cold == warm and not cold["limited"], (head, cold, warm)
+            text = "\n".join(r["text"] for r in cold["lines"])
+            cond = next(line for line in text.splitlines() if "{" in line and line.startswith("if "))
+            assert expected in "".join(cond.split()), (head, cold)
+            if expected == "!SF":
+                assert "i32(edi)" not in cond, (head, cold)
+            else:
+                writer = "or edi, esi"
+                access = "mem64[rcx]=[fs.base+(40)]" if tls in head else "mem64[rcx]=[rdx]"
+                assert text.index(writer) < text.index(access) < text.index(cond), (head, cold)
+                assert text.count(access) == 1 and text.count(writer) == 1, (head, cold)
+            rva = 0x3000 + len(bytes.fromhex(head))
+            jump = [r for r in raw["lines"] if r["rva"] == rva]
+            assert len(jump) == 1 and jump[0]["text"].startswith("jns " if branch.startswith("79") else "js "), (head, raw)
+
+
+def check_signed_scalar_memory_update(exe, root):
+    from test_native_large_fields import elf, pe
+
+    d = "f2 0f 2a 47 f8"
+    q = "f2 48 0f 2a 47 f8"
+    s = "f3 0f 2a 47 f8"
+    cases = (
+        (elf, d+" f2 0f 59 c1", "xmm0.f64=cvtsi2sd(i32(mem32[rdi-8]))*xmm1.f64"),
+        (elf, q+" f2 0f 5c c1", "xmm0.f64=cvtsi2sd(i64(mem64[rdi-8]))-xmm1.f64"),
+        (elf, s+" f3 0f 58 c1", "xmm0.f32=cvtsi2ss(i32(mem32[rdi-8]))+xmm1.f32"),
+        (elf, "f3 48 0f 2a 47 f8 f3 0f 58 c1", "xmm0.f32=cvtsi2ss(i64(mem64[rdi-8]))+xmm1.f32"),
+        (elf, d+" f2 0f 59 c0", ""),
+        (elf, d+" f2 0f 59 02", ""),
+        (elf, "85 d2 74 05 "+d+" f2 0f 59 c1", ""),
+        (elf, d+" f3 0f 59 c1", ""),
+        (elf, d+" 66 0f 28 c2 f2 0f 59 c1", ""),
+        (elf, "66 0f ef c0 f2 0f 2a c7 f2 0f 59 c1", ""),
+        (pe, "f2 0f 2a 01 f2 0f 59 c1", ""),
+    )
+    for wrap, source, wanted in cases:
+        entry = "3000" if wrap is elf else "1000"
+        path = root / "signed-cvt-update"
+        if wrap is pe:
+            code=bytes.fromhex("f3 0f 1e fa "+source+" c3")
+        else:
+            # The second read is a scalar register operand in the positive
+            # cases. The later store consumes the whole vector, so changing
+            # the untouched high lane(s) is observable.
+            loop=bytes.fromhex("48 83 c7 08 48 83 c6 10 "+source+" 0f 11 46 f0 48 39 c7")
+            prefix=bytes.fromhex("f3 0f 1e fa f2 0f 10 0a 48 8d 47 18")
+            code=prefix+loop+bytes((0x75,(-len(loop)-2)&255,0xc3))
+        path.write_bytes(wrap(code))
+        for mode in ("--session","--session-compact"):
+            cmds = [f"explain {entry}", f"fields {entry}", f"explain {entry}",
+                    f"function-asm {entry} 32", f"explain {entry}"]
+            result=subprocess.check_output([exe,path,mode,"--gpu=off"],
+                input=("\n".join(cmds)+"\n").encode(),timeout=20)
+            first,_,after_fields,raw,after_raw=map(json.loads,result.splitlines())
+            assert first["lines"]==after_fields["lines"]==after_raw["lines"], (source,first,after_fields,after_raw)
+            text="\n".join(r["text"] for r in first["lines"])
+            if wanted:
+                cvt=int(entry,16)+len(prefix)+8
+                assert first["lines"][0]["rva"]==int(entry,16) and not first["limited"], first
+                assert any(r["rva"]==cvt and r["text"].startswith("cvtsi2s") and "[rdi-0x08]" in r["text"]
+                           for r in raw["lines"]), raw
+                assert wanted in text and text.count("mem32[rdi-8]" if "mem32" in wanted else "mem64[rdi-8]")==1, text
+                assert text.index(wanted)<text.index("[rsi-16]=xmm0"), text
+            else:
+                assert "=cvtsi2sd(i" not in text and "=cvtsi2ss(i" not in text, text
+                if wrap is elf and source.startswith(d):
+                    assert "cvtsi2sd xmm0" in text, (source,text)
+
+
+
+def check_dead_zero_between_saves(exe, root):
+    from test_native_large_fields import elf
+
+    # Same native push/pop chain with an intervening register-only write.
+    # The controls keep live FLAGS, a stack read, a changed saved register
+    # or a distinct incoming path, respectively. No target is executed.
+    cases = (
+        ("dead_zero", "f3 0f 1e fa 41 57 31 c0 49 89 f7 41 56 49 89 fe 41 55 8b 0a 85 c9 74 0b 48 8b 44 24 20 49 89 06 41 89 0f 41 5d 41 5e 41 5f c3"),
+        ("flags_live", "f3 0f 1e fa 41 57 31 c0 49 89 f7 41 56 49 89 fe 41 55 41 0f 94 c5 8b 0a 85 c9 74 0b 48 8b 44 24 20 49 89 06 41 89 0f 41 5d 41 5e 41 5f c3"),
+        ("stack_hazard", "f3 0f 1e fa 41 57 31 c0 49 89 f7 4c 8b 54 24 10 41 56 49 89 fe 41 55 4d 89 16 8b 0a 85 c9 74 0b 48 8b 44 24 20 49 89 06 41 89 0f 41 5d 41 5e 41 5f c3"),
+        ("saved_after_write", "f3 0f 1e fa 41 57 4d 89 f3 45 31 f6 49 89 f7 41 56 41 55 4d 89 37 48 8b 44 24 20 41 5d 41 5e 4d 89 de 41 5f c3"),
+        ("alternate", "f3 0f 1e fa 41 57 85 c9 74 02 31 c0 49 89 f7 41 56 49 89 fe 41 55 8b 0a 85 c9 74 0b 48 8b 44 24 20 49 89 06 41 89 0f 41 5d 41 5e 41 5f c3"),
+    )
+    path = root / "save-summary.elf"
+    for name, source in cases:
+        path.write_bytes(elf(bytes.fromhex(source)))
+        for mode in ("--session", "--session-compact"):
+            first, full, raw = map(json.loads, subprocess.check_output(
+                [exe, path, mode, "--gpu=off"],
+                input=b"explain 3000\nexplain 3000 40\nfunction-asm 3000 48\n",
+                timeout=20).splitlines())
+            page = "\n".join(line["text"] for line in first["lines"]).splitlines()
+            body = "\n".join(line["text"] for line in full["lines"]).splitlines()
+            pushes = [line for line in body if line.startswith("push ")]
+            raw_pushes = [(line["rva"], line["text"]) for line in raw["lines"]
+                          if line["text"].startswith("push ")]
+            assert [text for _, text in raw_pushes] == ["push r15", "push r14", "push r13"], raw
+            if name == "dead_zero":
+                assert not first["limited"] and page == body, (name, mode, first, full)
+                assert pushes == ["push r15..r13"], (name, mode, body)
+                assert body[2:5] == ["eax=0", "r15=rsi", "r14=rdi"], body
+                assert [ip for ip, _ in raw_pushes] == [0x3004, 0x300b, 0x3010], raw
+                assert any(line["rva"] == 0x3006 and line["text"] == "xor eax, eax"
+                           for line in raw["lines"]), raw
+                assert any("[rsp+32]" in line for line in body), body
+            else:
+                assert len(pushes) >= 2 and pushes[0] == "push r15", (name, mode, body)
+                witness = {"flags_live": "setz r13b", "stack_hazard": "r10=[rsp+16]",
+                           "saved_after_write": "r14d=0", "alternate": "if"}[name]
+                assert any(line.startswith(witness) for line in body), (name, mode, body)
+
+
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as tmp:
+        check_counter_branches(Path(sys.argv[1]).resolve(), Path(tmp))
+        check_signed_half_in_place(Path(sys.argv[1]).resolve(), Path(tmp))
         check(Path(sys.argv[1]).resolve(), Path(tmp))
         check_origin(Path(sys.argv[1]).resolve(), Path(tmp))
+        check_carry_scalar_tail(Path(sys.argv[1]).resolve(), Path(tmp))
+        check_wide_arithmetic_seed(Path(sys.argv[1]).resolve(), Path(tmp))
+        check_explicit_predicate_widening(Path(sys.argv[1]).resolve(), Path(tmp))
+        check_bswap_register_leaf(Path(sys.argv[1]).resolve(), Path(tmp))
+        check_full_predicate_head(Path(sys.argv[1]).resolve(), Path(tmp))
+        check_zeroed_byte_shift_update(Path(sys.argv[1]).resolve(), Path(tmp))
+        check_ordered_fp_guard(Path(sys.argv[1]).resolve(), Path(tmp))
+        check_signed_scalar_memory_update(Path(sys.argv[1]).resolve(), Path(tmp))
+        check_dead_zero_between_saves(Path(sys.argv[1]).resolve(), Path(tmp))
+        check_physical_borrow_mask(Path(sys.argv[1]).resolve(), Path(tmp))
+        check_stable_sign_guard(Path(sys.argv[1]).resolve(), Path(tmp))
     print("[PASS] native ELF mapping, symbols, calls, xrefs, SysV and sparse offsets")

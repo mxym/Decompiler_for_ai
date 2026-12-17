@@ -166,6 +166,52 @@ XmmWrite xmm_write(const ZydisDecodedInstruction &ins,const ZydisDecodedOperand 
     }
     return w;
 }
+// Map dword lanes through a two-source, 128-bit legacy lane route.
+// This proves source selection only, not a packed memory access or
+// a value/return layout for any downstream caller.
+XmmWrite xmm_origin_lane_select(const ZydisDecodedInstruction &ins,const ZydisDecodedOperand *v,unsigned lanes) {
+    const bool shuffle=ins.mnemonic==ZYDIS_MNEMONIC_SHUFPS;
+    if (ins.encoding!=ZYDIS_INSTRUCTION_ENCODING_LEGACY || ins.operand_count_visible!=(shuffle ? 3 : 2) ||
+        v[0].actions!=ZYDIS_OPERAND_ACTION_READWRITE || v[1].actions!=ZYDIS_OPERAND_ACTION_READ) return {};
+    for (unsigned i=0;i<2;++i)
+        if (v[i].type!=ZYDIS_OPERAND_TYPE_REGISTER ||
+            v[i].reg.value<ZYDIS_REGISTER_XMM0 || v[i].reg.value>ZYDIS_REGISTER_XMM15) return {};
+    if (shuffle) {
+        if (ins.address_width!=64 || ins.opcode_map!=ZYDIS_OPCODE_MAP_0F || ins.opcode!=0xc6 ||
+            (ins.raw.prefix_count && (ins.raw.prefix_count!=1 ||
+             (ins.raw.prefixes[0].value&0xf0)!=0x40)) ||
+            v[0].size!=128 || v[1].size!=128 || v[2].type!=ZYDIS_OPERAND_TYPE_IMMEDIATE ||
+            ins.raw.imm[0].size!=8 || ins.raw.imm[0].is_relative || v[2].imm.value.u>255) return {};
+        XmmWrite out;
+        out.known=true;
+        out.affected=lanes;
+        const auto imm=v[2].imm.value.u;
+        // Select low two dwords from the old destination and upper two
+        // from the old source. The trace merges identical old registers.
+        for (unsigned lane=0;lane<4;++lane)
+            if (lanes&(1u<<lane)) out.inputs[lane/2]|=1u<<((imm>>(2*lane))&3);
+        return out;
+    }
+    unsigned unit=0, half=0;
+    switch (ins.mnemonic) {
+    case ZYDIS_MNEMONIC_UNPCKLPS: unit=1; break;
+    case ZYDIS_MNEMONIC_UNPCKHPS: unit=1; half=2; break;
+    case ZYDIS_MNEMONIC_UNPCKLPD: unit=2; break;
+    case ZYDIS_MNEMONIC_UNPCKHPD: unit=2; half=2; break;
+    default: return {};
+    }
+    // Zydis reports the selected chunk width on three register-source
+    // encodings, even though the physical source is an XMM register.
+    const unsigned source_bits=ins.mnemonic==ZYDIS_MNEMONIC_UNPCKHPS ? 128 : 64;
+    if (v[0].size!=128 || v[1].size!=source_bits) return {};
+    XmmWrite out;
+    out.known=true;
+    out.affected=lanes;
+    for (unsigned lane=0;lane<4;++lane)
+        if (lanes&(1u<<lane))
+            out.inputs[(lane/unit)%2]|=1u<<(half+(lane/(2*unit))*unit+lane%unit);
+    return out;
+}
 unsigned xmm_use_lanes(const ZydisDecodedInstruction &ins,const ZydisDecodedOperand *v,unsigned id) {
     const auto spec=shape(ins.mnemonic,ins.meta.category);
     auto bits=scalar_compare_width(ins.mnemonic);

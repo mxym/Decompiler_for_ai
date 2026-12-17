@@ -1,4 +1,5 @@
 #include "native_callsite.hpp"
+#include "native_call.hpp"
 #include "native_call_inputs.hpp"
 #include "native_decode.hpp"
 #include "native_stride.hpp"
@@ -1688,6 +1689,23 @@ void observed_calls(const Image &image,FunctionCode &code,FunctionBody &body,U32
         const auto nearby=!literal_checks && site.incomplete && candidates && !open_caller && physical_literal_work ?
             nearby_call_literals(image,code,call->first,used,candidates,physical_literal_work) :
             FunctionCode::KnownCall::Literals{};
+        U32 entry_copies=0;
+        bool sealed_prefix=false;
+        if (code.back_edge && candidates && literal_checks && !input.encoded && !input.required &&
+            !open_caller && !image.project && !code.automatic_types && image.is_elf() && image.sysv_abi() &&
+            code.prefix_landing!=UINT32_MAX && code.prefix_landing>call->first &&
+            code.bound && *code.bound>entry && code.partial.empty() &&
+            !code.inferred && !code.fragment && !code.windowed && !code.overlap && !code.resume_rva &&
+            code.transfers.empty() && code.jumps.empty() && code.switches.empty() &&
+            code.ops.begin()->first==entry &&
+            std::uint64_t(code.ops.rbegin()->first)+code.ops.rbegin()->second.ins.length<=*code.bound) {
+            // This does not make a loop analyzable. It lets the ordinary
+            // reaching-copy proof examine an unchanged prefix that the
+            // linked late loop cannot enter.
+            const auto owner=image.runtime_piece(entry);
+            sealed_prefix=owner && owner->entry==entry && owner->begin==entry && owner->end==*code.bound &&
+                          image.contiguous_code(entry,*code.bound-entry);
+        }
         for (unsigned i=0;i<input.count && candidates && (literal_checks || nearby.mask);++i) {
             const auto mask=1u<<i;
             if (!(candidates&mask)) continue;
@@ -1700,9 +1718,27 @@ void observed_calls(const Image &image,FunctionCode &code,FunctionBody &body,U32
             // proof cannot turn a wider literal into a different value.
             src.size=static_cast<ZyanU16>(input.encoded || (assigned&mask) ? widths[i] : 64u);
             src.reg.value=physical_register(args[i],src.size);
+            EntryCopyReceipt copy;
+            const bool trace_copy=!(nearby.mask&mask) && !input.encoded && !input.required &&
+                input.bits[i]==64 && src.size==64 && !(assigned&mask) && !op.no_return &&
+                op.ins.encoding==ZYDIS_INSTRUCTION_ENCODING_LEGACY && op.ins.opcode==0xe8 &&
+                op.ins.operand_width==64 &&
+                !(op.ins.attributes&(ZYDIS_ATTRIB_HAS_BND|ZYDIS_ATTRIB_HAS_NOTRACK|
+                                     ZYDIS_ATTRIB_HAS_BRANCH_TAKEN|ZYDIS_ATTRIB_HAS_BRANCH_NOT_TAKEN)) &&
+                !open_caller && !image.project && !code.automatic_types && image.is_elf() && image.sysv_abi() &&
+                !code.inferred && !code.overlap && (!code.back_edge || sealed_prefix) && code.bound && !code.resume_rva &&
+                code.ops.begin()->first==entry && code.transfers.empty() &&
+                code.jumps.empty() && code.switches.empty();
             const auto n=nearby.mask&mask ?
                 std::optional{nearby.values[i]&(src.size<64 ? (std::uint64_t{1}<<src.size)-1 : UINT64_MAX)} :
-                register_literal(image,code,call->first,src,straight_line);
+                register_literal(image,code,call->first,src,straight_line,
+                                 !site.incomplete && input.resolved && !input.encoded,trace_copy ? &copy : nullptr);
+            if (trace_copy && !n && copy.nearest_copy && copy.source!=ZYDIS_REGISTER_NONE &&
+                copy.source!=src.reg.value) {
+                const auto root=std::ranges::find(args,copy.source);
+                if (root!=args.end())
+                    entry_copies|=(1u+static_cast<unsigned>(root-args.begin()))<<(3u*i);
+            }
             if (n) {
                 literals.values[i]=*n;
                 literals.mask|=mask;
@@ -1715,6 +1751,15 @@ void observed_calls(const Image &image,FunctionCode &code,FunctionBody &body,U32
             if (widths[i]==8) site.bytes|=1u<<i;
         }
         if (literals.mask) site.literals=std::make_shared<FunctionCode::KnownCall::Literals>(literals);
+        if (entry_copies) {
+            auto &saved=code.selected_entry_copies;
+            if (!saved.site) saved={call->first,entry_copies};
+            else if (saved.site!=call->first || saved.sources!=entry_copies) {
+                // A second site or different result would contradict the
+                // immutable entry proof. Fail closed on later passes too.
+                saved={UINT32_MAX,0};
+            }
+        }
         code.known_calls.insert_or_assign(call->first,std::move(site));
         --sites;
         if (!setup) row.kind=BodyRowKind::ForwardCall;
@@ -2101,9 +2146,89 @@ const FunctionOp *call_input_copy(const FunctionCode &code,const FunctionOp &pro
     return &copy;
 }
 
+// Demand a return literal only for a selected call setup already rendered
+// next to a physical direct producer. No target cache or new CFG walk.
+std::optional<std::string> render_selected_call_literal(const Image &image,const FunctionCode &code,
+        const BodyRow &prior,const BodyRow &row,RenderStatement statement,RenderUpdate update,
+        unsigned &budget) {
+    if (!budget || !image.is_elf() || !image.sysv_abi() || image.project || code.automatic_types ||
+        !code.bound || code.inferred || code.fragment || code.windowed || code.overlap ||
+        !code.partial.empty() || code.resume_rva || row.kind!=BodyRowKind::CallSetup ||
+        row.count==0 || row.count>6 || row.compact_count!=1 ||
+        (row.entry_inputs>>update_shift) || row.compact_label || row.compact_exit() || row.has_action() ||
+        row.region!=RegionForm::None ||
+        !prior.op || prior.count!=1 || prior.compact_count!=1 || prior.has_action() || prior.repeated_call ||
+        (prior.kind!=BodyRowKind::Statement && prior.kind!=BodyRowKind::ShortAssembly &&
+         prior.kind!=BodyRowKind::ForwardCall) ||
+        prior.region!=RegionForm::None || prior.indented!=row.indented || !row.op ||
+        !code.jumps.empty() || !code.switches.empty()) return {};
+    const auto direct=[](const FunctionOp &op) {
+        return op.direct && !op.linked() && !op.no_return &&
+            op.ins.mnemonic==ZYDIS_MNEMONIC_CALL && op.ins.encoding==ZYDIS_INSTRUCTION_ENCODING_LEGACY &&
+            op.ins.meta.branch_type==ZYDIS_BRANCH_TYPE_NEAR && op.ins.operand_width==64 &&
+            op.ins.opcode==0xe8 && op.ins.length==5 && op.ins.raw.imm[0].is_relative;
+    };
+    if (!direct(*prior.op) || !direct(*row.op) ||
+        (*prior.op->direct>=code.ops.begin()->first && *prior.op->direct<*code.bound))
+        return {};
+    auto at=code.ops.find(prior.rva);
+    const auto first=code.ops.find(row.rva);
+    if (at==code.ops.end() || &at->second!=prior.op || first==code.ops.end() ||
+        std::uint64_t(at->first)+at->second.ins.length!=first->first)
+        return {};
+    std::uint64_t next=first->first;
+    auto cursor=first;
+    U32 setter=0;
+    Reg destination=ZYDIS_REGISTER_NONE;
+    unsigned width=0;
+    for (unsigned i=0;i<row.count;++i,++cursor) {
+        if (cursor==code.ops.end() || cursor->first!=next) return {};
+        const auto &op=cursor->second;
+        if (op.incoming || op.non_branch_entry || op.remote_label || op.no_return ||
+            op.ins.encoding!=ZYDIS_INSTRUCTION_ENCODING_LEGACY || op.ins.address_width!=64 ||
+            (op.ins.attributes&(ZYDIS_ATTRIB_HAS_LOCK|ZYDIS_ATTRIB_HAS_SEGMENT)) ||
+            (op.ins.mnemonic!=ZYDIS_MNEMONIC_MOV && op.ins.mnemonic!=ZYDIS_MNEMONIC_LEA) ||
+            op.ins.operand_count_visible!=2 || op.ops[0].type!=ZYDIS_OPERAND_TYPE_REGISTER)
+            return {};
+        const auto &to=op.ops[0],&from=op.ops[1];
+        const auto dst=full(to.reg.value);
+        if (dst<ZYDIS_REGISTER_RAX || dst>ZYDIS_REGISTER_R15 || dst==ZYDIS_REGISTER_RSP ||
+            dst==ZYDIS_REGISTER_RAX || dst==destination || (to.size!=32 && to.size!=64))
+            return {};
+        if (op.ins.mnemonic==ZYDIS_MNEMONIC_MOV && from.type==ZYDIS_OPERAND_TYPE_REGISTER &&
+            full(from.reg.value)==ZYDIS_REGISTER_RAX) {
+            const auto bank=slots(image);
+            if (setter || from.size!=to.size || (to.size!=32 && to.size!=64) ||
+                std::find(bank.begin(),bank.end(),dst)==bank.end()) return {};
+            setter=cursor->first;
+            destination=dst;
+            width=to.size;
+        }
+        next=std::uint64_t(cursor->first)+op.ins.length;
+    }
+    if (!setter || cursor==code.ops.end() || cursor->first!=next || &cursor->second!=row.op ||
+        row.op->incoming || row.op->non_branch_entry || row.op->remote_label) return {};
+    const auto site=code.known_calls.find(cursor->first);
+    if (site!=code.known_calls.end()) {
+        const auto args=slots(image);
+        const auto idx=static_cast<unsigned>(std::find(args.begin(),args.end(),destination)-args.begin());
+        if (idx>=args.size() || (site->second.omit&bit(destination)) ||
+            !call_literal(site->second,idx).empty()) return {};
+    }
+    --budget;
+    const auto entry=code.ops.begin()->first;
+    const auto owner=image.runtime_piece(entry);
+    if (!owner || owner->entry!=entry || owner->begin!=entry || owner->end!=*code.bound) return {};
+    std::optional<std::uint64_t> value;
+    if (!register_leaf(image,*prior.op->direct,&value) || !value) return {};
+    const CallSetupLiteral physical{setter,width==32 ? *value&UINT32_MAX : *value};
+    return render_call_site(image,code,row,true,statement,update,false,{},true,&physical);
+}
+
 std::string render_call_site(const Image &image,const FunctionCode &code,const BodyRow &row,
                              bool compact,RenderStatement statement,RenderUpdate update,bool expression,
-                             std::span<const std::string> inputs,bool show_inferred_inputs) {
+                             std::span<const std::string> inputs,bool show_inferred_inputs,
+                             const CallSetupLiteral *setup_literal,bool show_entry_copies) {
     const auto leading=row.kind==BodyRowKind::CallSetup ? (row.entry_inputs>>update_shift)&3u : 0u;
     const auto prefix=row.kind==BodyRowKind::CallSetup ? row.entry_inputs>>prefix_shift : 0u;
     if (prefix && expression) return {};
@@ -2121,6 +2246,12 @@ std::string render_call_site(const Image &image,const FunctionCode &code,const B
     if (physical && expression && !observed->incomplete) return {};
     unsigned visible_inputs=observed ? observed->inputs : 0;
     unsigned evidenced_inputs=0;
+    const auto copy_source=[&](unsigned slot) {
+        if (!show_entry_copies || !observed || expression || code.selected_entry_copies.site!=ip ||
+            !(observed->inputs&(1u<<slot)) || physical_width(*observed,slot)!=64)
+            return 0u;
+        return (code.selected_entry_copies.sources>>(3u*slot))&7u;
+    };
     if (observed && observed->incomplete) {
         // A partial register list adds detail only when it conveys a
         // value, a distinct width, or a proved caller-side definition.
@@ -2136,7 +2267,11 @@ std::string render_call_site(const Image &image,const FunctionCode &code,const B
         const bool omit=!stack && known!=code.known_calls.end() && (known->second.omit&bit(dst.reg.value));
         const bool brief=compact && !omit && (!stack || prefix);
         std::string input;
-        if (!i && chain) {
+        if (setup_literal && at==setup_literal->ip) {
+            input=ZydisRegisterGetString(dst.reg.value);
+            input+=brief ? "=" : " = ";
+            input+="0x"+hex_rva(setup_literal->value);
+        } else if (!i && chain) {
             input=ZydisRegisterGetString(op.ops[0].reg.value);
             input+="=";
             input+=statement(image,row.rva,std::prev(begin)->second,true,false);
@@ -2201,7 +2336,12 @@ std::string render_call_site(const Image &image,const FunctionCode &code,const B
         }
         values[index]=std::move(input);
     }
-    if (observed && observed->incomplete) visible_inputs&=evidenced_inputs;
+    if (observed && observed->incomplete) {
+        if (show_entry_copies) for (unsigned i=0;i<observed->count;++i)
+            if (values[i].empty() && copy_source(i)) evidenced_inputs|=1u<<i;
+        visible_inputs&=evidenced_inputs;
+    }
+    bool inserted_copy=false;
     std::string joined,sequence;
     if (physical) {
         for (unsigned i=0;i<setup_count;++i) {
@@ -2245,8 +2385,14 @@ std::string render_call_site(const Image &image,const FunctionCode &code,const B
             }
             joined+=ZydisRegisterGetString(physical_register(slots(image)[i],bits));
             if (!literal.empty()) joined+="="+literal;
+            else if (auto source=copy_source(i);source && source<=slots(image).size()) {
+                inserted_copy=true;
+                joined+="=entry.";
+                joined+=ZydisRegisterGetString(slots(image)[source-1]);
+            }
         } else joined+=values[i];
     }
+    if (show_entry_copies && !inserted_copy) return {};
     std::string text;
     if (observed && observed->incomplete) {
         if (expression) {

@@ -1,10 +1,13 @@
 """Static x86-64 predicates and vector expressions. The fixtures are never executed."""
+import json
 from pathlib import Path
 import re
+import subprocess
 import sys
 import tempfile
 
 from test_native_callsite import run, text
+from test_native_elf_split import framed
 from test_native_query import program
 
 
@@ -539,11 +542,114 @@ def check_views(exe, root):
         assert [line["text"].split()[0] for line in assembly["lines"]]==expected, assembly
 
 
+def check_explain_retained_fp_comparison(exe, root):
+    # Keep the compare at its original instruction: SETP/SETZ on the two
+    # edges still use its PF/ZF. JA is taken only for ordered greater;
+    # the fallthrough includes unordered and must not become <=.
+    edges = "77 04 0f 9a c0 c3 0f 94 c0 c3"
+    cases = (
+        ("ordered-greater-f64", "66 0f 2e c1 66 0f 28 d1 ", "f64"),
+        ("ordered-greater-f32", "0f 2e c1 0f 28 d1 ", "f32"),
+        ("overwrites-lhs", "66 0f 2e c1 66 0f 28 c1 ", None),
+        ("overwrites-rhs", "66 0f 2e c1 66 0f 28 c8 ", None),
+        ("overwrites-flags", "66 0f 2e c1 66 0f 28 d1 85 ff ", None),
+        ("edge-to-copy", "85 ff 74 04 66 0f 2e c1 66 0f 28 d1 ", None),
+    )
+    for name, prefix, scalar in cases:
+        path = root / f"{name}.elf"
+        path.write_bytes(framed([(0x1000, bytes.fromhex(prefix + edges), "")]))
+        for mode in ("--session", "--session-compact"):
+            # A raw/decompile query before the repeat must not change the
+            # ordinary selected row or contaminate the cached branch text.
+            queries = b"explain 1000\nfunction-asm 1000\ndecompile 1000\nexplain 1000\n"
+            output = subprocess.check_output([exe, path, mode, "--json", "--gpu=off"], input=queries)
+            first, raw, detailed, repeat = map(json.loads, output.splitlines())
+            assert all("error" not in row for row in (first, raw, detailed, repeat)), output
+            assert first["lines"] == repeat["lines"] and first["limited"] == repeat["limited"], output
+            ordinary = text(first)
+            if scalar:
+                left, right = f"xmm0.{scalar}", f"xmm1.{scalar}"
+                comparison = f"{left}>{right}" if mode=="--session-compact" else f"{left} > {right}"
+                # !(known greater) includes unordered as well as <=.
+                assert f"!({comparison})" in ordinary and f"{left} <=" not in ordinary, ordinary
+                assert "CF || ZF" not in ordinary, ordinary
+                assert all(piece in ordinary for piece in ("ucomis", "xmm2=xmm1", "setp al", "setz al")), ordinary
+                opcodes = [line["text"].split()[0] for line in raw["lines"]]
+                cmp, copy = ("ucomisd", "movapd") if scalar=="f64" else ("ucomiss", "movaps")
+                assert opcodes[:2] == [cmp, copy] and opcodes[2] in ("ja", "jnbe"), raw
+                expect = [0x1000, 0x1004, 0x1008] if scalar=="f64" else [0x1000, 0x1003, 0x1006]
+                assert [line["rva"] for line in raw["lines"][:3]] == expect, raw
+                assert f"!({comparison})" not in text(detailed), detailed
+            else:
+                assert "!(xmm0.f" not in ordinary, ordinary
+                if name.startswith("overwrites-") and name!="overwrites-flags":
+                    assert "ucomisd" in ordinary and "CF || ZF" in ordinary, ordinary
+
+
+def check_movd_logical_shift(exe, root):
+    from test_native_large_fields import elf
+
+    path=root/"movd-logical-m16.elf"
+    cases=(
+        ("f3 0f 10 0e 66 0f 7e c8 c1 e8 0d 66 89 07 c3",True),
+        ("f3 0f 10 0e 66 0f 7e c8 c1 e8 0d 0f 94 47 02 66 89 07 c3",False),
+        ("f3 0f 10 0e 66 0f 7e c8 d3 e8 66 89 07 c3",False),
+        ("85 d2 74 08 f3 0f 10 0e 66 0f 7e c8 c1 e8 0d 66 89 07 c3",False),
+    )
+    for payload,positive in cases:
+        path.write_bytes(elf(bytes.fromhex(payload)))
+        for mode in ("--session","--session-compact"):
+            q=b"explain 3000\nfunction-asm 3000\ndecompile 3000\n"
+            from subprocess import check_output
+            ordinary, raw, detail=map(json.loads,check_output([exe,path,mode,"--gpu=off"],input=q,timeout=20).splitlines())
+            body=text(ordinary)
+            assert ("eax=u32(xmm1.lo32)>>13" in body)==positive,(payload,ordinary)
+            assert "[rdi]=ax" in body and all(any(op in l["text"] for l in raw["lines"]) for op in ("movd ","shr ","mov [rdi], ax")),(body,raw)
+            assert "eax=u32(xmm1.lo32)>>13" not in text(detail),detail
+
+
+def check_final_physical_sign_select(exe, root):
+    from subprocess import check_output
+    from test_native_elf_split import framed, jump
+
+    entry, helper, tail=0x1000,0x1050,0x1070
+    cases=(
+        ("dword","89 f3","f7 de 0f 48 f3","esi=(i32(esi) < 0 ? ebx : esi)"),
+        ("mixed","89 f3","66 f7 de 0f 48 f3","esi=(i16(si) < 0 ? ebx : esi)"),
+        ("inverse","48 89 f3","48 f7 de 48 0f 49 f3","rsi=(i64(rsi) >= 0 ? rbx : rsi)"),
+        ("merge","89 f3","85 c0 74 02 f7 de 0f 48 f3",""),
+        ("memory","89 f3","f7 de 0f 48 37",""),
+        ("clobber","89 f3","f7 de 39 d1 0f 48 f3",""),
+        ("undefined","89 f3","f7 de 0f af f6 0f 48 f3",""),
+        ("different-writer","89 f3","89 f1 f7 d9 0f 48 f3",""),
+        ("later-value","89 f3","f7 de 89 ce 0f 48 f3",""),
+    )
+    for name, copy, select, expected in cases:
+        caller=bytearray(bytes.fromhex("55 48 89 fd 53 "+copy+" 48 83 ec 08 "+select+" c1 eb 1f"))
+        caller+=jump(bytes.fromhex("e8"),entry+len(caller),helper)
+        caller+=bytes.fromhex("48 83 c4 08 89 de 48 89 ef 5b 5d")
+        caller+=jump(bytes.fromhex("e9"),entry+len(caller),tail)
+        data=framed([(entry,caller,""),(helper,bytes.fromhex("85 f6 74 05 01 d6 89 f0 c3 31 c0 c3"),""),
+                     (tail,bytes.fromhex("8d 04 16 c3"),"")])
+        path=root/("physical-sign-select-"+name+".elf")
+        path.write_bytes(data)
+        commands=b"explain 1000\nfunction-asm 1000\ndecompile 1000\nexplain 1000 1\n"
+        for mode in ("--session","--session-compact"):
+            home, raw, detail, small=map(json.loads,check_output(
+                [exe,path,mode,"--gpu=off"],input=commands,timeout=20).splitlines())
+            sigs=tuple(case[-1] for case in cases if case[-1])
+            assert tuple(x for x in sigs if x in text(home))==((expected,) if expected else ()),(name,home)
+            assert "cmov" in text(raw) and all(x not in text(raw)+text(detail)+text(small) for x in sigs),(name,raw,detail,small)
+            if expected:
+                assert "neg " in text(home) and ("1050" in text(home) or "call " in text(home)),(name,home)
+
+
 if __name__ == "__main__":
     exe = Path(sys.argv[1]).resolve()
     with tempfile.TemporaryDirectory() as folder:
         for check in (check_choices, check_sparse, check_loop_steps, check_float, check_order, check_paired_tests,
-                      check_results, check_latches, check_observers, check_selections,
-                      check_compact_guards, check_view_ownership, check_scales, check_masks, check_lanes, check_views):
+                      check_movd_logical_shift, check_results, check_latches, check_observers, check_selections,
+                      check_compact_guards, check_view_ownership, check_scales, check_masks, check_lanes, check_views,
+                      check_explain_retained_fp_comparison, check_final_physical_sign_select):
             check(exe, Path(folder))
     print("[PASS] scheduled comparisons, vector lanes, unordered outcomes, aliasing and status users")

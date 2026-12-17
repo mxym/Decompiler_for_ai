@@ -1,0 +1,7 @@
+# Trace the actual narrow input to one proved writer at a join
+
+Stripped libgfortran MVBITS 8- and 16-bit helpers at +0x2ac656/+0x2ac6a4 previously returned the two reaching writers but needed a second Origin query to see the source of the sign-extension writer. Explicit Origin now keeps both old writer addresses and follows the latter's own prior SUB, SHL, constant input and physical m32 count read, bounded and in order. The sibling -1 arm remains unchanged. The original ordinary and raw views remain byte-identical in both session modes.
+
+Additional evidence is allowed only in a complete owned no-call graph with exactly two known writers and a unique short predecessor path into an exact AL/AX-to-EAX sign-extension. This replays at most twelve already located instructions under the residual proof allowance and retains only a complete short trace. It never takes a value from the sibling or asserts a fixed shift count. Complete proof is computed before normal paging; successive pages at limit two reproduce the full evidence. A fallback is preserved on absent proof or extra control.
+
+The separate candidate passed all 52 Linux CPU tests (no skips), JUnit SHA256 `d9e21591fe354335872e4a7ef809e0d611fd85d4c842a01a8adb5693b2bc98d4`; registered `native_origin_joins` covers the sign-extension variants and pagination. No run-time result, target execution, latency or platform claim. Revert independently of the other Origin additions.
