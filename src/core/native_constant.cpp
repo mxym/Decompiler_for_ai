@@ -266,6 +266,20 @@ struct Constants {
                     const auto old=before(it,r);
                     return Value::bits((old.known&~mask)|(U64(0xfe)<<shift),old.value&~mask);
                 }
+                if (direct_call && &v==args.data() && (v.size==8 || v.size==16) &&
+                    !(v.actions&ZYDIS_OPERAND_ACTION_CONDWRITE) &&
+                    ins.encoding==ZYDIS_INSTRUCTION_ENCODING_LEGACY &&
+                    !(ins.attributes&ZYDIS_ATTRIB_HAS_LOCK) && ins.mnemonic==ZYDIS_MNEMONIC_MOV &&
+                    ins.operand_count_visible==2 && op.ops[1].type==ZYDIS_OPERAND_TYPE_IMMEDIATE) {
+                    const auto shift=byte_shift(v.reg.value);
+                    const auto bits=fixed_width::low(v.size);
+                    const auto mask=bits<<shift;
+                    const auto imm=(op.ops[1].imm.value.u&bits)<<shift;
+                    // The same original work budget pays for both versions.
+                    // Without a prior definition, untouched bits stay unknown.
+                    const auto old=before(it,r);
+                    return Value::bits((old.known&~mask)|mask,(old.value&~mask)|imm);
+                }
                 if (&v!=args.data() || !ins.operand_count_visible || v.size<32) return {};
                 if (v.actions&ZYDIS_OPERAND_ACTION_CONDWRITE) {
                     // A 32-bit CMOV clears the upper half on both paths.

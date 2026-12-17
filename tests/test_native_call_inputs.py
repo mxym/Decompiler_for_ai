@@ -674,6 +674,32 @@ def check_call_byte_order_values(exe, root):
             assert f"sub_1040({value},u32(9))" in ordinary, ordinary
 
 
+def check_sysv_partial_immediate_call(exe, path):
+    # A setter touches only a lane of a previously defined GPR. The
+    # anonymous direct leaf consumes EDI, not just the last written lane.
+    for writes, expected in (
+        ("bf 78563412 40 b7 2a", "sub_1020(0x1234562a)"),
+        ("bf 78563412 66 bf abcd", "sub_1020(0x1234cdab)"),
+        ("40 b7 2a", "sub_1020(edi)"),
+        ("bf 78563412 40 88 f7", "sub_1020(edi)"),
+    ):
+        data = elf(0)
+        data[0x220:0x224] = bytes.fromhex("8d 47 07 c3")
+        for row in (0x430, 0x530):
+            struct.pack_into("<I", data, row, 0)  # keep the extent, remove the callee name
+        head = bytes.fromhex(writes + " 90")
+        ip = 0x1030 + len(head)
+        code = head + direct(0xe8, ip, 0x1020) + b"\xc3"
+        data[0x230:0x230 + len(code)] = code
+        struct.pack_into("<Q", data, 0x448 + 16, len(code))
+        path.write_bytes(data)
+        first, raw, repeated = run(exe, path, ["explain 1030", "function-asm 1030", "explain 1030"])
+        assert expected in text(first), first
+        assert first == repeated
+        assert any(row["rva"] == ip and "call" in row["text"] for row in raw["lines"]), raw
+
+
+
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as tmp:
         exe = Path(sys.argv[1]).resolve()
@@ -688,4 +714,5 @@ if __name__ == "__main__":
         check_return_storage(exe, root / "result.dll")
         check_return_storage_display(exe, root / "result-display.dll")
         check_win64_homes(exe, root / "win64-home.dll")
+        check_sysv_partial_immediate_call(exe, root / "arithmetic-lanes.so")
     print("[PASS] native call input boundaries, registers, and linkage evidence")
