@@ -1574,7 +1574,9 @@ void observed_calls(const Image &image,FunctionCode &code,FunctionBody &body,U32
             FirstXmmRead first;
             const bool current=body.entry_xmm && body.entry_xmm->ip==call->first &&
                 body.entry_xmm->target==*op.direct && !setup && !dwarf && !pdb;
-            auto input=current ? call_inputs(image,*op.direct,first) : call_inputs(image,*op.direct);
+            auto input=!dwarf && !pdb && image.is_elf() ?
+                observed_call_inputs(image,*op.direct,current ? &first : nullptr) :
+                current ? call_inputs(image,*op.direct,first) : call_inputs(image,*op.direct);
             if (current && (first.bits==32 || first.bits==64) && !input.count && !input.encoded &&
                 !input.resolved && first.id<body.entry_xmm->origins.size() && body.entry_xmm->origins[first.id]) {
                 body.entry_xmm->reg=first.id;
@@ -1587,6 +1589,7 @@ void observed_calls(const Image &image,FunctionCode &code,FunctionBody &body,U32
         if (input.count>args.size() || (!input.count && !(input.encoded && input.resolved))) continue;
         auto site=prior==code.known_calls.end() ? FunctionCode::KnownCall{} : prior->second;
         site.count=input.count;
+        site.cutoff_entry32=0;
         site.observed=true;
         site.prepared=definitions.prepared(call,input,args);
         const auto missing=input.required&~site.prepared;
@@ -1708,9 +1711,14 @@ void observed_calls(const Image &image,FunctionCode &code,FunctionBody &body,U32
             // proof cannot turn a wider literal into a different value.
             src.size=static_cast<ZyanU16>(input.encoded || (assigned&mask) ? widths[i] : 64u);
             src.reg.value=physical_register(args[i],src.size);
+            bool unchanged_entry=false;
+            const bool cutoff_prefix=(input.cutoff_read32&mask) && !setup && site.incomplete &&
+                !open_caller && !op.incoming && !op.non_branch_entry && code.bound &&
+                !code.inferred && code.ops.begin()->first==entry && !(site.prepared&mask) && src.size>=32;
             const auto n=nearby.mask&mask ?
                 std::optional{nearby.values[i]&(src.size<64 ? (std::uint64_t{1}<<src.size)-1 : UINT64_MAX)} :
-                register_literal(image,code,call->first,src,straight_line);
+                register_literal(image,code,call->first,src,straight_line,cutoff_prefix ? &unchanged_entry : nullptr);
+            if (cutoff_prefix && unchanged_entry && !n) site.cutoff_entry32|=mask;
             if (n) {
                 literals.values[i]=*n;
                 literals.mask|=mask;
@@ -2134,6 +2142,7 @@ std::string render_call_site(const Image &image,const FunctionCode &code,const B
         // value, a distinct width, or a proved caller-side definition.
         evidenced_inputs=(observed->literals ? observed->literals->mask : 0u)|observed->prepared;
         if (!row.repeated_call) evidenced_inputs|=observed->bytes|observed->words;
+        if (!expression && !setup_count) evidenced_inputs|=observed->cutoff_entry32;
     }
     // Up to six GPRs and one additional explicit assignment.
     std::array<std::string,7> values;
@@ -2251,8 +2260,12 @@ std::string render_call_site(const Image &image,const FunctionCode &code,const B
                     continue;
                 }
             }
-            joined+=ZydisRegisterGetString(physical_register(slots(image)[i],bits));
+            const bool cutoff=!expression && !setup_count && (site.cutoff_entry32&(1u<<i)) &&
+                !(site.prepared&(1u<<i)) && literal.empty();
+            const auto *reg=ZydisRegisterGetString(physical_register(slots(image)[i],cutoff ? 32u : bits));
+            joined+=reg;
             if (!literal.empty()) joined+="="+literal;
+            else if (cutoff) joined+=std::string("=entry.")+reg;
         } else joined+=values[i];
     }
     std::string text;

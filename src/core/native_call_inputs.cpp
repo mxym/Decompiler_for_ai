@@ -642,6 +642,8 @@ struct Probe {
     bool inconsistent_decode=false;
     FirstXmmRead first{};
 
+    unsigned cutoff_reads=0;
+    bool local_cutoff=false;
     std::array<State,40> paths{};
     unsigned queued=0;
     std::array<std::uint64_t,limit/64> starts{},covered{};
@@ -1310,8 +1312,11 @@ struct Probe {
     bool walk(State s) {
         ZeroBits zeros;
         bool entry_prefix=s.off==0 && queued==1;
+        bool cutoff_prefix=!depth && image.is_elf() && !layout && !shared_lifetime && entry_prefix;
+        unsigned prefix_steps=0;
         while (s.off<bytes.size()) {
             if (!remaining || !budget.instructions) {
+                local_cutoff|=!depth && !remaining && budget.instructions;
                 undecoded(s,true);
                 return true;
             }
@@ -1329,6 +1334,9 @@ struct Probe {
             s.off+=ins.length;
             const auto category=ins.meta.category;
             const bool adornment=ins.mnemonic==ZYDIS_MNEMONIC_ENDBR64 || ins.mnemonic==ZYDIS_MNEMONIC_NOP;
+            cutoff_prefix=cutoff_prefix && ++prefix_steps<=24 && category!=ZYDIS_CATEGORY_CALL &&
+                category!=ZYDIS_CATEGORY_RET && category!=ZYDIS_CATEGORY_COND_BR &&
+                category!=ZYDIS_CATEGORY_UNCOND_BR && category!=ZYDIS_CATEGORY_CMOV;
             const bool entry_step=entry_prefix && s.off-ins.length<16;
             entry_prefix=entry_step && adornment;
             if (category==ZYDIS_CATEGORY_RET) {
@@ -1398,7 +1406,17 @@ struct Probe {
             if (category==ZYDIS_CATEGORY_INTERRUPT || category==ZYDIS_CATEGORY_SYSCALL ||
                 category==ZYDIS_CATEGORY_SYSRET || category==ZYDIS_CATEGORY_SYSTEM || category==ZYDIS_CATEGORY_SGX ||
                 category==ZYDIS_CATEGORY_VTX || terminal_instruction(ins,image.pe.subsystem)) return false;
+            unsigned read32=0;
+            if (cutoff_prefix && ins.operand_count_visible==2 &&
+                (ins.mnemonic==ZYDIS_MNEMONIC_MOV || ins.mnemonic==ZYDIS_MNEMONIC_MOVSXD) &&
+                ops[1].type==ZYDIS_OPERAND_TYPE_REGISTER && ops[1].size==32 &&
+                ops[1].actions==ZYDIS_OPERAND_ACTION_READ) {
+                const auto r=gpr_number(ops[1].reg.value);
+                if (r>=0 && (initial_args&(1u<<r)) && s.values[r].origin==r+1 &&
+                    (s.values[r].bytes&15)==15) read32=1u<<r;
+            }
             if (!address_hint(ins) && !update(s,ins,ops,zeros,entry_step)) return false;
+            cutoff_reads|=read32;
         }
         if (bytes.size()==extent) return false;
         undecoded(s,true);
@@ -1537,6 +1555,11 @@ struct Probe {
             result.bounded_body=bounded_prefix;
         }
         if (leaf_only && !closed_body) return {};
+        if (local_cutoff && !result.resolved && !result.encoded &&
+            !result.required && !storage_risk && !input_conflict)
+            for (unsigned i=0;i<result.count;++i)
+                if (result.bits[i]>=32 && (cutoff_reads&(1u<<slots[i])))
+                    result.cutoff_read32|=1u<<i;
         return summary(result);
     }
 };
@@ -1640,21 +1663,28 @@ struct Image::InputSummaries {
     std::mutex publication;
     using FirstReads=std::array<std::uint16_t,1u<<bits>;
     std::unique_ptr<FirstReads> first;
+    static constexpr unsigned cutoff_page_bits=8;
+    using CutoffPage=std::array<std::uint8_t,1u<<cutoff_page_bits>;
+    std::array<std::unique_ptr<CutoffPage>,1u<<(bits-cutoff_page_bits)> cutoff;
 };
 
 namespace {
-CallInputs cached_call_inputs(const Image &image,U32 target,FirstXmmRead *first) {
+CallInputs cached_call_inputs(const Image &image,U32 target,FirstXmmRead *first,bool observed=false) {
     if (first) *first={};
     if (!target) return {};
     std::call_once(image.inputs_once,[&]{image.input_summaries=std::make_shared<Image::InputSummaries>();});
     const unsigned index=((target^(target>>12))*2654435761u)>>(32-Image::InputSummaries::bits);
     auto &cache=*image.input_summaries;
     auto &word=cache.cells[index];
+    const auto page=index>>Image::InputSummaries::cutoff_page_bits;
+    const auto offset=index & (Image::InputSummaries::CutoffPage{}.size()-1);
+    std::uint8_t cutoff=0;
     const auto memo=[&] {
-        if (!first) return word.load(std::memory_order_relaxed);
+        if (!first && !observed) return word.load(std::memory_order_relaxed);
         const std::lock_guard lock(cache.publication);
         const auto value=word.load(std::memory_order_relaxed);
-        if ((value>>32)==target && cache.first) {
+        if ((value>>32)==target && observed && cache.cutoff[page]) cutoff=(*cache.cutoff[page])[offset];
+        if ((value>>32)==target && first && cache.first) {
             const auto shape=(*cache.first)[index];
             if (shape&0x8000u) *first={static_cast<std::uint16_t>(shape&0x7ffu),
                 static_cast<std::uint8_t>((shape>>11)&7u),static_cast<std::uint8_t>(shape&0x4000u ? 64 : 32)};
@@ -1666,6 +1696,7 @@ CallInputs cached_call_inputs(const Image &image,U32 target,FirstXmmRead *first)
     if ((memo>>32)==target) {
         CallInputs result;
         result.count=memo&7;
+        result.cutoff_read32=cutoff;
         result.required=(memo>>17)&63;
         result.unresolved=(memo>>23)&63;
         result.resolved=(memo>>29)&1;
@@ -1688,7 +1719,7 @@ CallInputs cached_call_inputs(const Image &image,U32 target,FirstXmmRead *first)
     }
     Budget budget;
     const auto proof=inspect(image,target,budget,0);
-    const auto result=proof.inputs;
+    auto result=proof.inputs;
     if (first) *first=proof.first;
     // Six base-five digits encode a gap or one of four physical widths.
     // Keep the target and the result in a single atomic cache entry.
@@ -1707,8 +1738,12 @@ CallInputs cached_call_inputs(const Image &image,U32 target,FirstXmmRead *first)
         if (proof.first.bits && !cache.first) cache.first=std::make_unique<Image::InputSummaries::FirstReads>();
         if (cache.first) (*cache.first)[index]=proof.first.bits ? static_cast<std::uint16_t>(0x8000u|
             proof.first.offset|(unsigned(proof.first.id)<<11)|(proof.first.bits==64 ? 0x4000u : 0u)) : 0;
+        if (result.cutoff_read32 && !cache.cutoff[page])
+            cache.cutoff[page]=std::make_unique<Image::InputSummaries::CutoffPage>();
+        if (cache.cutoff[page]) (*cache.cutoff[page])[offset]=result.cutoff_read32;
         word.store(value,std::memory_order_relaxed);
     }
+    if (!observed) result.cutoff_read32=0;
     return result;
 }
 } // namespace
@@ -1717,5 +1752,8 @@ CallInputs call_inputs(const Image &image,U32 target) {
 }
 CallInputs call_inputs(const Image &image,U32 target,FirstXmmRead &first) {
     return cached_call_inputs(image,target,&first);
+}
+CallInputs observed_call_inputs(const Image &image,U32 target,FirstXmmRead *first) {
+    return cached_call_inputs(image,target,first,true);
 }
 } // namespace dfa::native

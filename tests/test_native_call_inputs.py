@@ -722,6 +722,106 @@ def check_first_xmm_read(exe, path):
                     assert row==saved[ip],(mode,hex(ip),saved[ip],row)
                 saved[ip]=row
 
+def check_paid_cutoff_entry32(exe, root):
+    from test_native_elf_split import framed, jump
+    PRIMARY,COLLISION,TAIL=0x1400,0x3ec0,0x4f00
+    def cache_index(x):
+        return (((x^(x>>12))*2654435761)&0xffffffff)>>18
+    assert PRIMARY!=COLLISION and cache_index(PRIMARY)==cache_index(COLLISION)
+    head=bytes.fromhex("4885ff 4885f6 4885d2 4885c9")
+    read=bytes.fromhex("4489c0 4489ca") # EAX <- R8D, EDX <- R9D
+    long=bytes.fromhex("90")*500+b"\xc3"
+    start=bytes.fromhex("f30f1efa")
+    setup=bytes.fromhex("4883ec08")
+    finish=bytes.fromhex("4883c408 c3")
+
+    def caller(at,target,pre=b""):
+        body=start+setup+pre
+        return body+jump(b"\xe8",at+len(body),target)+finish
+
+    def make(kind):
+        primary=start+head+read+bytes.fromhex("85c0 85d2")+long
+        if kind=="conditional":
+            # An alternate edge bypasses exactly the two physical reads.
+            primary=start+head+bytes.fromhex("85ff 7406")+read+long
+        elif kind=="aliased-callee":
+            # R8B overwrites the demanded low 32-bit version.
+            primary=start+head+bytes.fromhex("41b007")+read+long
+        elif kind=="aliased-client":
+            pass
+        elif kind=="tail":
+            prefix=start+read
+            primary=prefix+jump(b"\xe9",PRIMARY+len(prefix),TAIL)
+        elif kind=="terminal":
+            primary=start+read+bytes.fromhex("0f0b")
+        elif kind=="closed":
+            primary=start+read+b"\xc3"
+        elif kind=="client-join":
+            pass
+        elif kind!="collision":
+            raise AssertionError(kind)
+        sink=start+bytes.fromhex("b804000000 c3")
+        prefix=bytes.fromhex("85ff 7403 4531c0") if kind=="client-join" else (
+            bytes.fromhex("41b007 41b108") if kind=="aliased-client" else b"")
+        rows=[(0x1000,caller(0x1000,PRIMARY,prefix),""),
+              (0x1040,caller(0x1040,PRIMARY,bytes.fromhex("41b007 41b108")),""),
+              (0x1080,caller(0x1080,COLLISION),""),
+              (PRIMARY,primary,""),(COLLISION,sink,""),(TAIL,sink,"")]
+        # framed generates small GNU unwind records. Move its data segment
+        # to a disjoint file range so these larger NOP fixtures stay mapped.
+        raw=framed([(a,b"\xc3","") for a,_,_ in rows],frame_address=0x8000)
+        frame=bytearray(raw[0x300:0x500])
+        data=bytearray(raw[:0x200])+bytearray(0x5000)
+        data[0x5000:0x5200]=frame
+        struct.pack_into("<QQ",data,64+56+32,0x4000,0x4000)
+        for index in (2,3):
+            struct.pack_into("<Q",data,64+56*index+8,0x5000)
+        for a,body,_ in rows:
+            pos=0x200+a-0x1000
+            data[pos:pos+len(body)]=body
+        cursor=12+8*len(rows)+8+16
+        for _,body,_ in rows:
+            struct.pack_into("<I",data,0x5000+cursor+12,len(body))
+            cursor+=20
+        return data
+
+    # The three CALL sites share a target, or share the exact cache slot.
+    # Bind only the first unchanged site, never the overwritten call.
+    for case in ("collision", "conditional", "aliased-callee", "aliased-client",
+                 "client-join", "tail", "terminal", "closed"):
+        path=root/(case+".elf")
+        path.write_bytes(make(case))
+        for mode in ("--session","--session-compact"):
+            forward=(0x1000,0x1040,0x1080,0x1000,0x1040)
+            reverse=(0x1080,0x1040,0x1000,0x1080,0x1000)
+            saved={}
+            for order in (forward,reverse):
+                result=subprocess.run([exe,path,mode,"--json","--gpu=off"],
+                    input="".join(f"explain {ip:x}\n" for ip in order).encode(),
+                    capture_output=True,check=True,timeout=20)
+                assert not result.stderr,result.stderr
+                rows=[json.loads(line) for line in result.stdout.splitlines()]
+                assert len(rows)==len(order),result.stdout
+                scope=None
+                for ip,row in zip(order,rows):
+                    if "scope_ref" in row:
+                        assert row.pop("scope_ref")=="prev" and scope is not None,row
+                        row["scope"]=scope
+                    else:
+                        scope=row.get("scope")
+                    assert not row.get("error") and not row["limited"],row
+                    content=text(row)
+                    if ip==0x1000 and case=="collision":
+                        assert "call +0x1400 [in r8d=entry.r8d,r9d=entry.r9d]" in content,row
+                    else:
+                        assert "r8d=entry.r8d" not in content and "r9d=entry.r9d" not in content,row
+                    if ip==0x1040 and case=="collision":
+                        assert "call +0x1400 [r8b=7,r9b=8] [in r8d,r9d]" in content,row
+                    if ip in saved:
+                        assert row==saved[ip],(case,mode,hex(ip),saved[ip],row)
+                    saved[ip]=row
+
+
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as tmp:
         exe = Path(sys.argv[1]).resolve()
@@ -729,6 +829,7 @@ if __name__ == "__main__":
         check_pe(exe, root / "invoice.dll")
         check_elf(exe, root / "invoice.so")
         check_first_xmm_read(exe, root / "entry-lane.so")
+        check_paid_cutoff_entry32(exe, root)
         check_itanium_templates(exe, root / "arithmetic.dll")
         check_bounded_target(exe, root / "bounded.dll")
         check_lifetime_aliases(exe, root / "lifetime.dll")

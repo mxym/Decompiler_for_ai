@@ -1,0 +1,24 @@
+# Preserve two physical input versions at a locally budget-stopped direct call
+
+## Reproduction
+
+Use system liblz4.so.1 SHA-256 67bf8b84af77e962e09be661944f7c61393c4806746734e36db9fbdaebc1de36. Send `explain 80e0` to DFA with `--session --gpu=off` and `--session-compact --gpu=off`. At the original physical E8 +80ed → +73e0, historical A showed `call +0x73e0`. Historical B adds only ` [in r8d=entry.r8d,r9d=entry.r9d]`; the physical call, return and later LZ4_initStream call stay unchanged. The actual ELF reads low32 in +73e9 MOVSXD and +73ee MOV. Existing caller lookup used full64 and proved unchanged through that call, so the evidence binds exact low lanes without guessing the high lane, parameter ordinal, complete signature or closure.
+
+The separate diagnostic proved a root local stop at +77d6; local budget 0 and shared remainder 1056. This is not a global-budget failure, nor evidence that all routes return. Record the already accepted original entry prefix only, before any control transfer, at most 24 originally charged steps. The current pilot is scoped to explicit low32 MOV/MOVSXD from the entry register; it does not treat other operations or read-mask bits as equivalent; do not add opcodes to improve a score. Caller proof remains exact per site, taking the optional unchanged-entry bit only from the predicate already traversed by register_literal. Unknown, partial aliases, joined caller states and unsupported effects are not promoted.
+
+The side cache shares the existing target slot, publication lock and collision lifecycle. Only allocate a 256-byte page on evidence, plus a fixed 64-pointer directory; at most 16 KiB payload. Old layout-only reads keep their previous fast path, and no expected caller value is stored in the per-image cache. Observed candidate callers add a lock and footprint; no speed or memory-profile claim. No new decoder path, target admission or budget.
+
+## Verified on historical isolated portfolio, not the current public head
+
+- A SHA-256 76b6c8187e42fb5befe13891e913f1a705c3e18a6af1187d3341504141060387; B SHA-256 9fdf1ff56961686f2f60b12448e47cf376a74ab133baa47dbfaa1afe922ba980. Actual cold first answer 209→242 JSON bytes including LF in both modes. It adds two physical values, not token reduction or a timing result.
+- Real checker 2689f36e25fb67713f32aab3944a9fd8df4c65d0f6ea74c0bfdc713602f2d284: both modes cold, repeat, prior same-target, asm-first, with raw/decompile, Brotli projection and Theora exact.
+- Eight synthetic cases in both modes (211d31788170fc6913185f14cb827c0149a6192dcf0af8d9dfbab9aaa241c369), including active same-slot collision +1400/+3ec0, second same-target with byte alias overwrites, before-branch bypass, caller join, tail, terminal and closed controls. Single Image, four threads × 256 calls × three repetitions with competing same-slot targets: passed; log 619a7e38b587358b8ef3f199cfed11bc16a9e9c91c38f4577df301854d5effd9. No data-race detector was used.
+- Selected CPU suite 52/52 on sequential rerun, no skips, JUnit ef48923904b4d4b79ccf0df8da52cc8cbb2b73cb785a77b7734e5b0430dc4ed2. Prior parallel run failed because of temporary storage ENOSPC; no semantic result from that run.
+- Tracked test runs regular temporary ELF files without executing them. Worker-only static adaptation of that function: historical A precisely red, historical linked B passed.
+
+## Exact published-base port
+
+Live #28 head 1da4f4f90ba757d5758ed484de47c8d532122ce4 (base main a1207927c76d3f1615370b4176784d6bcc5d1ba4). Reuse its FirstXmmRead publication mutex without importing portfolio-only entry_read32. Add an optional passive proof bit to the unchanged register_literal walk, stricter entry-label rejection, the separate sparse cache plane and ordinary bare consumer. #25 live-return sources untouched. Product patch 11a74486… and independent existing-native_call_inputs tracked patch f8e2c2f7… both exact apply; GCC 14 syntax passed for the three touched C++ units and Python test syntax passed. The independently linked exact #28 verification is recorded below; the Brotli projected-call follow-up stays separate.
+
+### Exact independently linked draft
+The exact #28 production source and registered test passed the 52 selected Linux CPU tests in both the relevant correctness and overall suite, with no skips; CLI SHA-256 `0bc3a1d1e8dbc795facfe15b472e5a65a1b590c59ef3225f2772a6b19722a4fc`, JUnit SHA-256 `cc42ba989cad9cf243b98d3bbd300ab871907ab10751b10ac35bb9014d32fe37`. Reproduce the tracked regression with `ctest --test-dir build -R '^native_call_inputs$' --output-on-failure`. The strict ordinary/compact real workflow and eight controlled paths in two modes passed. The corrected private harness uses the actual `Image(span)` constructor: three repeats, four threads × 256 mixed same-slot operations on that Image, passed, no race-detector claim. The public fixture does not run the embedded ELF. No Windows/GPU or stable runtime-overhead claim.

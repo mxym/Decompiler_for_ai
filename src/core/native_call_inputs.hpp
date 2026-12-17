@@ -18,6 +18,8 @@ struct CallInputs {
     unsigned required=0;
     // An unfinished frontier can carry further integer inputs.
     unsigned unresolved=0;
+    // Physical low lanes from a locally budget-stopped primary entry walk.
+    std::uint8_t cutoff_read32=0;
     bool resolved=false;
     // A validated linkage name describes the full supported ABI layout.
     bool encoded=false;
@@ -55,4 +57,5 @@ struct FirstXmmRead {
 };
 CallInputs call_inputs(const Image &image,std::uint32_t target);
 CallInputs call_inputs(const Image &image,std::uint32_t target,FirstXmmRead &first);
+CallInputs observed_call_inputs(const Image &image,std::uint32_t target,FirstXmmRead *first);
 } // namespace dfa::native
