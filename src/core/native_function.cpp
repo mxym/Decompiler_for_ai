@@ -3139,6 +3139,114 @@ std::optional<SharedPrefix> shared_prefix(const Image &image,const FunctionCode 
     return SharedPrefix{std::move(common),std::move(guard),capture ? std::move(test) : std::string{}};
 }
 
+struct CarryScalarTail {
+    ZydisRegister dst=ZYDIS_REGISTER_NONE;
+    unsigned rows=0,width=0;
+    bool one_on_carry=false;
+};
+
+// A full-width self borrow has only two results, determined by the
+// incoming CF. Track those bits, not the CMP text or its operands: the
+// flag producer can be a memory read, and must remain where it occurred.
+template<class RowAt>
+std::optional<CarryScalarTail> carry_scalar_tail(const FunctionCode &code,std::size_t size,RowAt row_at) {
+    using Kind=BodyRowKind;
+    if (size<2) return {};
+    const auto &first=row_at(0);
+    if (!first.op || first.kind!=Kind::Assembly || first.count!=1 ||
+        first.op->ins.mnemonic!=ZYDIS_MNEMONIC_SBB || first.op->ins.operand_count_visible!=2) return {};
+    const auto &dst=first.op->ops[0], &src=first.op->ops[1];
+    if (dst.type!=ZYDIS_OPERAND_TYPE_REGISTER || src.type!=ZYDIS_OPERAND_TYPE_REGISTER ||
+        dst.reg.value!=src.reg.value || dst.size!=src.size || (dst.size!=32 && dst.size!=64) ||
+        !integer_operand(dst) || gpr_number(dst.reg.value)<0 ||
+        full_register(dst.reg.value)==ZYDIS_REGISTER_RSP) return {};
+    const auto reg=dst.reg.value;
+    const auto mask=dst.size==32 ? std::uint64_t{UINT32_MAX} : UINT64_MAX;
+    std::array<std::uint64_t,2> results{0,mask};
+    auto it=code.ops.find(first.rva);
+    std::uint64_t next=first.rva;
+    unsigned budget=2;
+    for (std::size_t i=0;i<std::min<std::size_t>(size,3);++i) {
+        const auto &row=row_at(i);
+        if (!row.op || row.rva!=next || row.indented!=first.indented || !row.count ||
+            row.compact_count!=1 || row.compact_label || row.has_action() || row.saved_input ||
+            row.region!=RegionForm::None || row.compact_exit() || (i && row.count>budget) ||
+            (i && row.kind!=Kind::Update && row.kind!=Kind::Statement && row.kind!=Kind::Assembly)) return {};
+        bool owned=false;
+        for (unsigned j=0;j<row.count;++j,++it) {
+            if (it==code.ops.end() || it->first!=next) return {};
+            const auto &op=it->second;
+            owned|=row.op==&op;
+            next+=op.ins.length;
+            if (op.incoming || op.non_branch_entry || op.remote_label || op.no_return || op.loop_head ||
+                op.guard_end || op.folded || op.names || op.object_inputs[0] || op.object_inputs[1] ||
+                op.live_flags_after || code.transfers.contains(it->first) ||
+                op.ins.encoding!=ZYDIS_INSTRUCTION_ENCODING_LEGACY || !visible_data(op.ins) ||
+                (op.ins.attributes&(special_prefix|ZYDIS_ATTRIB_HAS_SEGMENT))) return {};
+            if (!i) {
+                if (&op!=first.op) return {};
+                continue;
+            }
+            const auto m=op.ins.mnemonic;
+            const auto count=op.ins.operand_count_visible;
+            if (!count || count>2) return {};
+            const auto &a=op.ops[0];
+            if (a.type!=ZYDIS_OPERAND_TYPE_REGISTER || a.reg.value!=reg || a.size!=dst.size ||
+                a.actions!=(ZYDIS_OPERAND_ACTION_READ|ZYDIS_OPERAND_ACTION_WRITE)) return {};
+            if (count==1) {
+                if (m!=ZYDIS_MNEMONIC_NOT) return {};
+                for (auto &v:results) v=~v&mask;
+            } else {
+                const auto &b=op.ops[1];
+                if (b.type!=ZYDIS_OPERAND_TYPE_IMMEDIATE) return {};
+                const auto imm=b.imm.value.u;
+                for (auto &v:results) {
+                    switch (m) {
+                    case ZYDIS_MNEMONIC_AND: v&=imm; break;
+                    case ZYDIS_MNEMONIC_OR: v|=imm; break;
+                    case ZYDIS_MNEMONIC_XOR: v^=imm; break;
+                    case ZYDIS_MNEMONIC_ADD: v+=imm; break;
+                    case ZYDIS_MNEMONIC_SUB: v-=imm; break;
+                    default: return {};
+                    }
+                    v&=mask;
+                }
+            }
+            --budget;
+        }
+        if (!owned) return {};
+        if (i && ((results[0]==1 && results[1]==mask) || (results[0]==mask && results[1]==1)))
+            return CarryScalarTail{reg,unsigned(i+1),dst.size,results[1]==1};
+    }
+    return {};
+}
+
+// CF is only useful in the summary if the already selected output
+// retains its physical writer. Admit a bare CMP or a displayed ZF
+// branch immediately after that same CMP, with the tail on fallthrough.
+template<class Prior>
+bool carry_scalar_entry(std::size_t size,Prior prior,std::uint32_t rva) {
+    using Kind=BodyRowKind;
+    if (!size) return false;
+    const auto physical=[&](const BodyRow &row,std::uint32_t after) {
+        return row.op && row.count==1 && row.compact_count==1 && !row.compact_label &&
+               !row.has_action() && std::uint64_t(row.rva)+row.op->ins.length==after;
+    };
+    const auto cmp=[&](const BodyRow &row,std::uint32_t after) {
+        return physical(row,after) &&
+               (row.kind==Kind::Assembly || row.kind==Kind::ShortAssembly || row.kind==Kind::Statement) &&
+               row.op->ins.mnemonic==ZYDIS_MNEMONIC_CMP && !row.op->folded && row.op->ins.cpu_flags &&
+               (written_flags(*row.op->ins.cpu_flags)&ZYDIS_CPUFLAG_CF);
+    };
+    const auto &last=prior(0);
+    if (cmp(last,rva)) return true;
+    if (size<2 || !physical(last,rva) || last.kind!=Kind::Condition ||
+        (last.op->ins.mnemonic!=ZYDIS_MNEMONIC_JZ && last.op->ins.mnemonic!=ZYDIS_MNEMONIC_JNZ) ||
+        last.op->comparisons || last.op->compare_back || last.op->incoming || last.op->non_branch_entry ||
+        last.op->remote_label || !last.op->direct || *last.op->direct==rva) return false;
+    return cmp(prior(1),last.rva);
+}
+
 void compact_labels(const Image &image,const FunctionCode &code,FunctionBody &body,CallFlags &proof) {
     if (image.project && image.project->has_comments()) return;
     if (!code.has_targets && !body.inline_assembly &&
@@ -3172,6 +3280,28 @@ void compact_labels(const Image &image,const FunctionCode &code,FunctionBody &bo
             alignment_before_join(code,label,body.compact_at(id_at(i+1)))) {
             ensure_index();
             continue;
+        }
+        if (trim_padding && !code.windowed && !code.inferred && !code.resume_rva && code.bound &&
+            code.guard_entries_known() && label.op && label.op->ins.mnemonic==ZYDIS_MNEMONIC_SBB &&
+            code.jumps.empty() && code.switches.empty() &&
+            carry_scalar_entry(kept,[&](std::size_t n)->const BodyRow & {
+                return body.compact_at(id_at(kept-1-n));
+            },label.rva)) {
+            if (const auto tail=carry_scalar_tail(code,size-i,[&](std::size_t n)->const BodyRow & {
+                return body.compact_at(id_at(i+n));
+            })) {
+                const auto address=label.rva;
+                const auto indent=label.indented;
+                const auto bits=tail->width;
+                const auto minus="u"+std::to_string(bits)+"(-1)";
+                const auto expr=tail->one_on_carry ? "(CF ? 1 : "+minus+")" : "(CF ? "+minus+" : 1)";
+                ensure_index();
+                index[kept++]=body.rows.size()+body.alternatives.size();
+                body.alternatives.push_back({.rva=address,.kind=BodyRowKind::Text,.indented=indent,
+                    .op=nullptr,.text=reg(tail->dst)+"="+expr});
+                i+=tail->rows-1;
+                continue;
+            }
         }
         if (half_candidate(label) && i+1<size && trim_padding && !code.windowed &&
             !code.transfers.contains(label.rva) && !code.transfers.contains(body.compact_at(id_at(i+1)).rva)) {

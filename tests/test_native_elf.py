@@ -104,6 +104,58 @@ def framed():
     return data
 
 
+def check_carry_scalar_tail(exe, root):
+    from test_native_large_fields import elf
+
+    # These routines are data for the static analyzer. The two positive
+    # ALU shapes prove the same bits without asking for a source type.
+    cases = (
+        ("unsigned_memory", "f3 0f 1e fa 8b 0e 39 0f 74 09 19 c0 83 e0 02 83 e8 01 c3 f3 0f 58 c1 f3 0f 11 02 89 c8 c3"),
+        ("inverted_not", "f3 0f 1e fa 39 f7 19 c0 f7 d0 83 c8 01 48 89 02 c3"),
+        ("narrow_preserves", "f3 0f 1e fa 48 b8 00 00 00 00 00 00 00 80 66 39 f7 66 19 c0 66 83 e0 02 66 83 e8 01 c3"),
+        ("zero_high", "f3 0f 1e fa 48 b8 00 00 00 00 00 00 00 80 66 39 f7 19 c0 83 c8 01 48 89 02 c3"),
+        ("seen_flags", "f3 0f 1e fa 39 37 19 c0 83 e0 02 83 e8 01 0f 92 c2 41 88 10 c3"),
+        ("incoming_mid", "f3 0f 1e fa 85 ff 74 04 39 d6 19 c0 83 e0 02 83 e8 01 c3"),
+        ("overwritten_width", "f3 0f 1e fa 48 39 f7 19 c0 b0 02 83 e0 02 83 e8 01 c3"),
+        ("source_not_same", "f3 0f 1e fa 48 39 f7 19 c8 83 e0 02 83 e8 01 c3"),
+        ("signed_branch", "f3 0f 1e fa 66 39 f7 7c 09 19 c0 83 e0 02 83 e8 01 c3 89 f0 c3"),
+    )
+    positive = {"unsigned_memory", "inverted_not", "zero_high"}
+    path = root / "carry-scalar.elf"
+    for name, source in cases:
+        path.write_bytes(elf(bytes.fromhex(source)))
+        for mode in ("--session", "--session-compact"):
+            page, raw = map(json.loads, subprocess.check_output(
+                [exe, path, mode, "--gpu=off"], timeout=20,
+                input=b"explain 3000\nfunction-asm 3000 48\n").splitlines())
+            body = "\n".join(row["text"] for row in page["lines"]).splitlines()
+            assert page["lines"][0]["rva"] == 0x3000 and not page["limited"], (name, mode, page)
+            assert len([row for row in raw["lines"] if row["text"].startswith("sbb ")]) == 1, raw
+            if name in positive:
+                expr = ("eax=(CF ? u32(-1) : 1)" if name == "zero_high"
+                        else "eax=(CF ? 1 : u32(-1))")
+                assert [line.strip() for line in body].count(expr) == 1, (name, mode, body)
+                if name == "unsigned_memory":
+                    observed = [row for row in raw["lines"] if row["text"].startswith("cmp ")]
+                    assert len(observed) == 1 and observed[0]["rva"] == 0x3006, raw
+                    assert "[rdi]" in observed[0]["text"] and "ecx" in observed[0]["text"], raw
+                    assert [line for line in body if "[rdi]" in line] == ["cmp [rdi], ecx"], body
+                    assert "ZF" in body[3] and body[4] == " "+expr and body[5] == " ret", body
+                else:
+                    # A 32-bit EAX write is observed by a subsequent full RAX store.
+                    assert body[-2:] == ["[rdx]=rax", "ret"], body
+                    if name == "zero_high":
+                        assert body[1] == "rax=-0x8000000000000000" and body[2] == "cmp di, si", body
+                    else:
+                        assert any(row["text"] == "not eax" for row in raw["lines"]), raw
+            else:
+                assert "CF ?" not in "\n".join(body), (name, mode, body)
+                token = {"narrow_preserves": "sbb ax, ax", "overwritten_width": "mov al, 2",
+                         "seen_flags": "setb dl", "incoming_mid": "eax=(eax&2)-1",
+                         "source_not_same": "sbb eax, ecx", "signed_branch": "i16(arg1) < i16(arg2)"}[name]
+                assert any(token in line for line in body), (name, mode, body)
+
+
 def check_large_index(path, query):
     from array import array
 
@@ -970,6 +1022,7 @@ if __name__ == "__main__":
         check_signed_half_in_place(Path(sys.argv[1]).resolve(), Path(tmp))
         check(Path(sys.argv[1]).resolve(), Path(tmp))
         check_origin(Path(sys.argv[1]).resolve(), Path(tmp))
+        check_carry_scalar_tail(Path(sys.argv[1]).resolve(), Path(tmp))
         check_wide_arithmetic_seed(Path(sys.argv[1]).resolve(), Path(tmp))
         check_explicit_predicate_widening(Path(sys.argv[1]).resolve(), Path(tmp))
         check_bswap_register_leaf(Path(sys.argv[1]).resolve(), Path(tmp))
