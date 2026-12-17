@@ -391,6 +391,63 @@ def check_focused_prior_copies(exe, tmp):
             assert focused==old_next,(name,mode,focused,old_next)
 
 
+def check_explain_projected_e8_page(exe, tmp):
+    from test_native_elf_split import framed, jump
+
+    entry,leaf=0x1000,0x10f0
+    def call(prefix,value):
+        prefix+=b"\xbf"+struct.pack("<I",value)
+        return prefix+jump(b"\xe8",entry+len(prefix),leaf)
+
+    def updates(first,last,slot):
+        return b"".join(bytes((0x83,0xc0,n,0x89,0x44,0x24,slot))
+                        for n in range(first,last))
+
+    # Keep both physical call sites, their independent known values, and
+    # a later EAX copy. The f32 load keeps the ordinary mixed-body route.
+    copy=bytes.fromhex("89c1 31c0 894c2404")
+    first=call(bytes.fromhex("4883ec48"),11)+copy
+    second=call(first+bytes.fromhex("f3 0f 10 44 24 04")+updates(1,15,8),41)+copy
+    raw=framed([(entry,second+updates(15,26,12)+bytes.fromhex("4883c448 c3"),""),
+                (leaf,bytes.fromhex("8d4705 c3"),"")])
+    struct.pack_into("<QQ",raw,64+56+32,0x100,0x100)
+    path=Path(tmp)/"projected-direct-call-pages.elf"
+    path.write_bytes(raw)
+
+    def ask(mode,*queries):
+        r=subprocess.run([exe,path,mode,"--json","--gpu=off"],
+                         input=("\n".join(queries)+"\n").encode(),
+                         capture_output=True,check=True,timeout=20)
+        assert not r.stderr,r.stderr
+        rows=[json.loads(line) for line in r.stdout.splitlines()]
+        assert len(rows)==len(queries),r.stdout
+        scope=None
+        for row in rows:
+            if row.pop("scope_ref",None)=="prev":
+                assert scope is not None,row
+                row["scope"]=scope
+            scope=row.get("scope")
+        return rows
+
+    for mode in ("--session","--session-compact"):
+        home,middle,third,next_page=ask(mode,"explain 1000","next","next","next")
+        assert "ecx=sub_10f0(11).eax" in home["lines"][0]["text"],home
+        assert "ecx=sub_10f0(41).eax" in third["lines"][0]["text"],third
+        assert third["next_skip"]==36,third
+        listed,focused,then,latest,head=ask(mode,"calls direct:1000","explain @2","next",
+                                           "calls direct:1000","explain @1")
+        assert [(r["rva"],r["text"]) for r in listed["lines"]]==[(0x1009,"+0x10f0"),(0x1083,"+0x10f0")],listed
+        assert listed==latest and head==home
+        assert focused==third and then==next_page,(mode,focused,third,then,next_page)
+        stale=ask(mode,"calls direct:1000","asm @2 1","explain @1")
+        assert stale[1]["lines"][0]["rva"]==0x1083 and stale[2]==home,stale
+        assert ask(mode,"calls direct:1000","explain @2 12")[1]==home
+        fragment=ask(mode,"explain 1000 12 0 1083")[0]
+        assert "fragment" in fragment["scope"],fragment
+        assert ask(mode,"calls direct:1000","explain 1000 12 0 @2")[1]==fragment
+        assert ask(mode,"explain 1000","next")[1]==middle
+
+
 def main():
     exe = Path(sys.argv[1]).resolve()
     with tempfile.TemporaryDirectory() as tmp:
@@ -403,6 +460,7 @@ def main():
         check_inline_assembly_scope(exe, tmp)
         check_distinct_direct_calls(exe, tmp)
         check_explain_direct_call_page(exe, tmp)
+        check_explain_projected_e8_page(exe, tmp)
         check_focused_prior_copies(exe, tmp)
         check_explain_cases(exe, Path(tmp), program)
 
