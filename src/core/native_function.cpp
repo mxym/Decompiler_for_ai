@@ -4079,6 +4079,12 @@ std::string projected_call(const Image &image,const FunctionCode &code,const Bod
     if ((!inferred && call.count>3) || (inferred && !site->second.incomplete && !code.partial.empty())) return {};
     if (bound && ((!inferred && site->second.result_bits!=source.size) ||
         (call.kind!=Kind::CallSetup && call.kind!=Kind::ForwardCall))) return {};
+    // Keep the original CALL and narrow compare when a normal return
+    // can still carry the same full physical RAX. An EAX assignment
+    // would clear high bits, and a scoped EAX expression binds no RAX.
+    if (!copy && !expression && (!bound || inferred) && source.reg.value==ZYDIS_REGISTER_EAX &&
+        read.ins.mnemonic==ZYDIS_MNEMONIC_CMP &&
+        rax_reaches_return(image,code,use.rva+read.ins.length)) return {};
     auto value=render_call_site(image,code,call,true,statement,update_expression,true,inputs);
     std::string evidence;
     if (inferred && value.ends_with(" */")) {

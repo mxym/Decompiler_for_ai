@@ -2367,6 +2367,52 @@ def check_loop_predicate_result(exe, root):
             assert "if (!esi) ret\n" in text(full) and "rax=rbx\nret" in text(full), full
 
 
+def check_narrow_compare_return(exe, root):
+    path = root / "predicate-compare.elf"
+    for name, cmp, branch, early in (
+            ("live", "83 f8 03", "74", "5b c3"),
+            ("overwrite", "83 f8 03", "74", "b8 02 00 00 00 5b c3"),
+            ("alias", "80 f8 03", "74", "5b c3"),
+            ("unsigned", "83 f8 03", "76", "5b c3"),
+            ("partial", "83 f8 03", "74", "b4 01 5b c3")):
+        prefix = bytes.fromhex("53 48 89 fb e8 57 00 00 00 "+cmp+" "+branch)
+        alternate = bytes.fromhex(early)
+        body = bytearray(prefix+bytes([len(alternate)])+alternate+bytes.fromhex("48 89 df 31 f6"))
+        body += relative_call(0x1000+len(body), 0x1070)
+        body += bytes.fromhex("48 89 df 5b")
+        body += b"\xe9"+struct.pack("<i", 0x1060-(0x1000+len(body)+5))
+        data = elf(0)
+        struct.pack_into("<Q", data, 24, 0)
+        for off in (0x400, 0x500):
+            struct.pack_into("<Q", data, off+40, len(body))
+        for off in (0x430, 0x448, 0x478, 0x530):
+            data[off:off+24] = bytes(24)
+        data[0x200:0x280] = b"\xcc"*0x80
+        data[0x200:0x200+len(body)] = body
+        data[0x260:0x264] = bytes.fromhex("48 89 f8 c3")
+        data[0x270:0x274] = bytes.fromhex("89 37 c3 90")
+        path.write_bytes(data)
+
+        full, raw, again = run(exe, path, ["explain 1000 32", "asm 1004 3", "explain 1000 32"])
+        assert full == again and not full["limited"], full
+        assert [r["rva"] for r in raw["lines"]] == [0x1004, 0x1009, 0x100c], raw
+        assert "call " in text(raw) and ("cmp al, 0x03" if name=="alias" else "cmp eax, 0x03") in text(raw), raw
+        lines = text(full)
+        assert lines.count("+0x1060") == 2 and "call +0x1070" in lines and "jmp +0x1060" in lines, full
+        if name == "live":
+            assert "call +0x1060\nif (eax != 3) {\n pop rbx\n ret" in lines, full
+            page, at = run(exe, path, ["explain 1000 1 2", "asm @1 1"])
+            assert page["lines"] == [{"rva": 0x1004, "text": "call +0x1060"}], page
+            assert at["lines"][0] == raw["lines"][0], at
+        else:
+            expected = ("if (u32(eax) > 3)" if name=="unsigned" else
+                        "if (call(+0x1060).al != 3)" if name=="alias" else
+                        "if (call(+0x1060).eax != 3)")
+            assert expected in lines, full
+            if name in ("overwrite", "partial"):
+                assert ("eax=2" if name=="overwrite" else "ah=1") in lines, full
+
+
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as tmp:
         check(Path(sys.argv[1]).resolve(), Path(tmp))
@@ -2397,6 +2443,7 @@ if __name__ == "__main__":
         check_masked_entry_bits(Path(sys.argv[1]).resolve(), Path(tmp))
         check_lifetime_aliases(Path(sys.argv[1]).resolve(), Path(tmp))
         check_loop_predicate_result(Path(sys.argv[1]).resolve(), Path(tmp))
+        check_narrow_compare_return(Path(sys.argv[1]).resolve(), Path(tmp))
         check_repeated_destructors(Path(sys.argv[1]).resolve(), Path(tmp))
         check_names(Path(sys.argv[1]).resolve(), Path(tmp))
         check_msvc_returns(Path(sys.argv[1]).resolve(), Path(tmp))
