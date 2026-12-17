@@ -3838,6 +3838,21 @@ std::string lane_order(const FunctionOp &op,const FunctionOp *prior) {
     return dst+"={"+a+"."+lane(0)+lane(1)+","+b+"."+lane(2)+lane(3)+"}";
 }
 
+// Combine only an integer memory-source conversion and a scalar operation
+// on its newly written lane. Both legacy instructions preserve the rest
+// of the vector. The right operand is a different register, so the
+// conversion's original read cannot be duplicated by the expression.
+unsigned signed_scalar_memory_seed(const FunctionOp &op,const FunctionOp &seed) {
+    const auto &rhs=op.ops[1],&src=seed.ops[1];
+    if (!scalar_update(op.ins.mnemonic) || !xmm_operand(op.ops[0]) || !xmm_operand(rhs) ||
+        rhs.reg.value==op.ops[0].reg.value || !xmm_operand(seed.ops[0]) ||
+        seed.ops[0].reg.value!=op.ops[0].reg.value || seed.ins.address_width!=64 ||
+        seed.ins.operand_count_visible!=2 || src.type!=ZYDIS_OPERAND_TYPE_MEMORY ||
+        src.mem.type!=ZYDIS_MEMOP_TYPE_MEM || (src.size!=32 && src.size!=64)) return 0;
+    const auto expected=rhs.element_size==32 ? ZYDIS_MNEMONIC_CVTSI2SS : ZYDIS_MNEMONIC_CVTSI2SD;
+    return (rhs.element_size==32 || rhs.element_size==64) && seed.ins.mnemonic==expected ? src.size : 0;
+}
+
 std::string vector_expression(const Image &image,const FunctionCode &code,const BodyRow &row) {
     const auto &op=*row.op;
     const auto m=op.ins.mnemonic;
@@ -3871,6 +3886,20 @@ std::string vector_expression(const Image &image,const FunctionCode &code,const 
         const auto &other=prior->ops[1];
         if (const auto symbol=scalar_update(m)) {
             const auto bits=src.element_size;
+            if (const auto width=signed_scalar_memory_seed(op,*prior)) {
+                const auto lane=bits==32 ? ".f32" : ".f64";
+                // Keep the original conversion intrinsic, including MXCSR
+                // rounding. Only its actual m32/m64 source occurs here.
+                // A Fields query can attach names to shared decoded ops.
+                // The pair still has the exact same physical source type
+                // and address; never fall through to the floating load path.
+                const auto base=other.mem.base==ZYDIS_REGISTER_NONE ? std::string{} : reg(other.mem.base);
+                const auto addr=location(image,row.rva,*prior,other,true,base);
+                const auto size=std::to_string(width);
+                const auto integer="i"+size+"(mem"+size+"["+addr+"])";
+                return a+lane+"="+ZydisMnemonicGetString(prior->ins.mnemonic)+"("+integer+")"+
+                       symbol+b+lane;
+            }
             const auto left=scalar_value(image,row.rva,*prior,other,bits);
             const auto right=a==b ? left : b+(bits==32 ? ".f32" : ".f64");
             const auto expr=left+symbol+right;
@@ -4468,7 +4497,8 @@ unsigned vector_terms(const FunctionOp &op,const FunctionOp *prior) {
     return vector_logic(m) || m==ZYDIS_MNEMONIC_MOVHLPS || m==ZYDIS_MNEMONIC_MOVLHPS || m==ZYDIS_MNEMONIC_UNPCKLPD;
 }
 
-bool compact_vector(const BodyRow &row,const BodyRow *prior,BodyRow &result) {
+bool compact_vector(const Image &image,const FunctionCode &code,const BodyRow &row,
+                    const BodyRow *prior,BodyRow &result) {
     const auto &op=*row.op;
     const auto &ins=op.ins;
     if (ins.encoding!=ZYDIS_INSTRUCTION_ENCODING_LEGACY || (ins.attributes&special_prefix) ||
@@ -4482,7 +4512,12 @@ bool compact_vector(const BodyRow &row,const BodyRow *prior,BodyRow &result) {
         !(prior->op->ins.attributes&special_prefix) && prior->op->ins.operand_count_visible>=2 &&
         xmm_operand(prior->op->ops[0]) && xmm_operand(op.ops[0]) &&
         prior->op->ops[0].reg.value==op.ops[0].reg.value;
-    const auto count=vector_terms(op,pair ? prior->op : nullptr);
+    const bool signed_seed=pair && !prior->op->non_branch_entry && signed_scalar_memory_seed(op,*prior->op) &&
+        !op.names && !prior->op->names && !op.object_inputs[1] && !prior->op->object_inputs[1] &&
+        !code.automatic_types && image.is_elf() && image.sysv_abi() && code.bound && !code.inferred && !code.windowed &&
+        !code.resume_rva && code.partial.empty() && code.switches.empty() && code.jumps.empty() &&
+        !location(image,prior->rva,*prior->op,prior->op->ops[1],true).empty();
+    const auto count=signed_seed ? 2u : vector_terms(op,pair ? prior->op : nullptr);
     if (!count) return false;
     result=row;
     result.kind=BodyRowKind::Vector;
@@ -5171,7 +5206,7 @@ void compact_first_uses(const Image &image,const FunctionCode &code,FunctionBody
             BodyRow update{};
             const auto *prior=kept ? &body.compact_at(id_at(kept-1)) : nullptr;
             if ((first.kind==BodyRowKind::Assembly && compact_update(image,code,first,prior,proof,update)) ||
-                compact_vector(first,prior,update)) {
+                compact_vector(image,code,first,prior,update)) {
                 if (update.count>1) {
                     --kept;
                     if (prior->kind==BodyRowKind::Assembly) --raw;

@@ -826,6 +826,60 @@ def check_stable_sign_guard(exe, root):
             assert len(jump) == 1 and jump[0]["text"].startswith("jns " if branch.startswith("79") else "js "), (head, raw)
 
 
+def check_signed_scalar_memory_update(exe, root):
+    from test_native_large_fields import elf, pe
+
+    d = "f2 0f 2a 47 f8"
+    q = "f2 48 0f 2a 47 f8"
+    s = "f3 0f 2a 47 f8"
+    cases = (
+        (elf, d+" f2 0f 59 c1", "xmm0.f64=cvtsi2sd(i32(mem32[rdi-8]))*xmm1.f64"),
+        (elf, q+" f2 0f 5c c1", "xmm0.f64=cvtsi2sd(i64(mem64[rdi-8]))-xmm1.f64"),
+        (elf, s+" f3 0f 58 c1", "xmm0.f32=cvtsi2ss(i32(mem32[rdi-8]))+xmm1.f32"),
+        (elf, "f3 48 0f 2a 47 f8 f3 0f 58 c1", "xmm0.f32=cvtsi2ss(i64(mem64[rdi-8]))+xmm1.f32"),
+        (elf, d+" f2 0f 59 c0", ""),
+        (elf, d+" f2 0f 59 02", ""),
+        (elf, "85 d2 74 05 "+d+" f2 0f 59 c1", ""),
+        (elf, d+" f3 0f 59 c1", ""),
+        (elf, d+" 66 0f 28 c2 f2 0f 59 c1", ""),
+        (elf, "66 0f ef c0 f2 0f 2a c7 f2 0f 59 c1", ""),
+        (pe, "f2 0f 2a 01 f2 0f 59 c1", ""),
+    )
+    for wrap, source, wanted in cases:
+        entry = "3000" if wrap is elf else "1000"
+        path = root / "signed-cvt-update"
+        if wrap is pe:
+            code=bytes.fromhex("f3 0f 1e fa "+source+" c3")
+        else:
+            # The second read is a scalar register operand in the positive
+            # cases. The later store consumes the whole vector, so changing
+            # the untouched high lane(s) is observable.
+            loop=bytes.fromhex("48 83 c7 08 48 83 c6 10 "+source+" 0f 11 46 f0 48 39 c7")
+            prefix=bytes.fromhex("f3 0f 1e fa f2 0f 10 0a 48 8d 47 18")
+            code=prefix+loop+bytes((0x75,(-len(loop)-2)&255,0xc3))
+        path.write_bytes(wrap(code))
+        for mode in ("--session","--session-compact"):
+            cmds = [f"explain {entry}", f"fields {entry}", f"explain {entry}",
+                    f"function-asm {entry} 32", f"explain {entry}"]
+            result=subprocess.check_output([exe,path,mode,"--gpu=off"],
+                input=("\n".join(cmds)+"\n").encode(),timeout=20)
+            first,_,after_fields,raw,after_raw=map(json.loads,result.splitlines())
+            assert first["lines"]==after_fields["lines"]==after_raw["lines"], (source,first,after_fields,after_raw)
+            text="\n".join(r["text"] for r in first["lines"])
+            if wanted:
+                cvt=int(entry,16)+len(prefix)+8
+                assert first["lines"][0]["rva"]==int(entry,16) and not first["limited"], first
+                assert any(r["rva"]==cvt and r["text"].startswith("cvtsi2s") and "[rdi-0x08]" in r["text"]
+                           for r in raw["lines"]), raw
+                assert wanted in text and text.count("mem32[rdi-8]" if "mem32" in wanted else "mem64[rdi-8]")==1, text
+                assert text.index(wanted)<text.index("[rsi-16]=xmm0"), text
+            else:
+                assert "=cvtsi2sd(i" not in text and "=cvtsi2ss(i" not in text, text
+                if wrap is elf and source.startswith(d):
+                    assert "cvtsi2sd xmm0" in text, (source,text)
+
+
+
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as tmp:
         check_counter_branches(Path(sys.argv[1]).resolve(), Path(tmp))
@@ -837,6 +891,7 @@ if __name__ == "__main__":
         check_full_predicate_head(Path(sys.argv[1]).resolve(), Path(tmp))
         check_zeroed_byte_shift_update(Path(sys.argv[1]).resolve(), Path(tmp))
         check_ordered_fp_guard(Path(sys.argv[1]).resolve(), Path(tmp))
+        check_signed_scalar_memory_update(Path(sys.argv[1]).resolve(), Path(tmp))
         check_physical_borrow_mask(Path(sys.argv[1]).resolve(), Path(tmp))
         check_stable_sign_guard(Path(sys.argv[1]).resolve(), Path(tmp))
     print("[PASS] native ELF mapping, symbols, calls, xrefs, SysV and sparse offsets")
