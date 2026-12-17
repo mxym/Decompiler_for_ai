@@ -568,6 +568,79 @@ std::vector<Iter> forward_order(const Image &image,FunctionCode &code,U32 start,
     return order;
 }
 
+// Recognize one closed, already decoded edge whose source cannot be reached.
+// This does not rewrite the CFG. The Fields walk can omit its private,
+// memory-free cold block from a pointer join without importing its address.
+struct MaskedColdEdge { U32 branch,block,end,join; };
+std::optional<MaskedColdEdge> masked_cold_edge(const Image &image,FunctionCode &code,Iter at) {
+    const auto simple=[](const FunctionOp &op) {
+        return !op.no_return && !op.non_branch_entry && !op.remote_label &&
+            op.ins.encoding==ZYDIS_INSTRUCTION_ENCODING_LEGACY &&
+            !(op.ins.attributes&(ZYDIS_ATTRIB_HAS_LOCK | ZYDIS_ATTRIB_HAS_BND | ZYDIS_ATTRIB_HAS_SEGMENT));
+    };
+    const auto sequential=[&](Iter from) {
+        const auto to=std::next(from);
+        if (to==code.ops.end() || std::uint64_t(from->first)+from->second.ins.length!=to->first ||
+            to->second.incoming || !simple(to->second) || !falls(image,from->second)) return code.ops.end();
+        return to;
+    };
+    const auto unique_target=[&](Iter from) {
+        const auto &op=from->second;
+        if (!op.destination || !op.direct) return code.ops.end();
+        const auto to=code.ops.find(*op.direct);
+        if (to==code.ops.end() || op.destination!=&to->second || to->second.incoming!=1 || !simple(to->second)) return code.ops.end();
+        if (to!=code.ops.begin()) {
+            const auto prev=std::prev(to);
+            if (std::uint64_t(prev->first)+prev->second.ins.length==to->first && falls(image,prev->second))
+                return code.ops.end();
+        }
+        return to;
+    };
+    const auto imm32=[](const FunctionOp &op,Reg reg) {
+        return op.ins.operand_count_visible==2 && op.ops[0].type==ZYDIS_OPERAND_TYPE_REGISTER &&
+            op.ops[0].size==32 && op.ops[0].reg.value==reg &&
+            op.ops[1].type==ZYDIS_OPERAND_TYPE_IMMEDIATE;
+    };
+    const auto &a=at->second;
+    if (a.ins.mnemonic!=ZYDIS_MNEMONIC_AND || !simple(a) ||
+        a.ops[0].type!=ZYDIS_OPERAND_TYPE_REGISTER || slot(a.ops[0].reg.value)>=16 ||
+        slot(a.ops[0].reg.value)==slot(ZYDIS_REGISTER_RSP) ||
+        !imm32(a,a.ops[0].reg.value)) return {};
+    const auto reg=a.ops[0].reg.value;
+    const auto c=sequential(at);
+    if (c==code.ops.end() || c->second.ins.mnemonic!=ZYDIS_MNEMONIC_CMP || !imm32(c->second,reg)) return {};
+    const auto eq=sequential(c);
+    if (eq==code.ops.end() || eq->second.ins.mnemonic!=ZYDIS_MNEMONIC_JZ) return {};
+    const auto above=sequential(eq);
+    if (above==code.ops.end() || above->second.ins.mnemonic!=ZYDIS_MNEMONIC_JNBE) return {};
+    const auto target=unique_target(above);
+    if (target==code.ops.end() || target->second.ins.mnemonic!=ZYDIS_MNEMONIC_CMP ||
+        !imm32(target->second,reg)) return {};
+    const auto ne=sequential(target);
+    if (ne==code.ops.end() || ne->second.ins.mnemonic!=ZYDIS_MNEMONIC_JNZ) return {};
+    const auto cold=unique_target(ne);
+    if (cold==code.ops.end() || cold->second.ins.mnemonic!=ZYDIS_MNEMONIC_LEA ||
+        cold->second.ins.address_width!=64) return {};
+    const auto exit=sequential(cold);
+    if (exit==code.ops.end() || exit->second.ins.mnemonic!=ZYDIS_MNEMONIC_JMP ||
+        !exit->second.direct || !exit->second.destination) return {};
+    const auto mask=static_cast<U32>(a.ops[1].imm.value.u);
+    const auto threshold=static_cast<U32>(c->second.ops[1].imm.value.u);
+    const auto key=static_cast<U32>(target->second.ops[1].imm.value.u);
+    auto x=mask;
+    bool reaches_target=false;
+    for (unsigned i=0;i<16;++i) {
+        if (x>threshold) {
+            if (x!=key) return {};
+            reaches_target=true;
+        }
+        if (!x) return reaches_target ? std::optional{MaskedColdEdge{
+            ne->first,cold->first,exit->first,*exit->second.direct}} : std::nullopt;
+        x=(x-1)&mask;
+    }
+    return {};
+}
+
 bool unknown_effect(const ZydisDecodedInstruction &ins) {
     switch (ins.meta.category) {
     case ZYDIS_CATEGORY_SYSCALL: case ZYDIS_CATEGORY_SYSRET: case ZYDIS_CATEGORY_INTERRUPT:
@@ -3252,11 +3325,19 @@ void Project::bind_fields(const Image &image,U32 entry,FunctionCode &code,const 
     };
     bool first_copy_recorded=false;
     unsigned first_copy_tries=4;
+    std::array<MaskedColdEdge,4> cold_edges{};
+    unsigned cold_count=0;
+    struct ColdJoinStore { U32 join,ip; unsigned field; std::uint64_t value; };
+    std::array<ColdJoinStore,8> cold_stores{};
+    unsigned cold_store_count=0;
     auto cursor=code.ops.begin();
     const auto count=listing ? listing->order.size() : order.empty() ? code.ops.size() : order.size();
     for (std::size_t n=0;n<count;++n) {
         const auto current=listing ? listing->cached[listing->order[n]] : order.empty() ? cursor++ : order[n];
         const auto ip=listing ? listing->source.ops[listing->order[n]].ip : current->first;
+        if (std::any_of(cold_edges.begin(),cold_edges.begin()+cold_count,[&](const auto &e) {
+            return ip==e.block || ip==e.end;
+        })) continue;
         if (n==loops.next_block()) {
             if (initial_address==InitialAddress::Edge || initial_address==InitialAddress::Transit) {
                 const auto edge=next==ip ? loops.initial_fallthrough(n) : LoopInputs::InitialEdge::None;
@@ -3295,6 +3376,18 @@ void Project::bind_fields(const Image &image,U32 entry,FunctionCode &code,const 
         auto &op=*at;
         const auto &ins=op.ins;
         const auto m=ins.mnemonic;
+        if (extra && choices && untyped_body && sysv && !listing && !initial && !replay &&
+            !order.empty() && !loops.active() && cold_count<cold_edges.size() && m==ZYDIS_MNEMONIC_AND) {
+            if (auto cold=masked_cold_edge(image,code,current)) {
+                const auto join=forward.find(cold->join);
+                if (join!=forward.end() && !join->second.arrivals && join->second.expected>1) {
+                    // Keep the original topological order. Its impossible
+                    // predecessor will not contribute to this local merge.
+                    --join->second.expected;
+                    cold_edges[cold_count++]=*cold;
+                }
+            }
+        }
         if (track_initial()) {
             const auto kind=ins.meta.category;
             if (next!=ip || op.non_branch_entry || op.remote_label || unknown_effect(ins) || !falls(image,op) ||
@@ -3666,6 +3759,25 @@ void Project::bind_fields(const Image &image,U32 entry,FunctionCode &code,const 
             if (nested && (field.read>1 || field.write)) field.uses.sign[2]=Missing;
             if (writes) {
                 field.first_write=std::min(field.first_write,ip);
+                // A narrowed join can aggregate its surviving writes.
+                // Keep original physical byte stores from its direct arms.
+                if (cold_count && cold_store_count<=cold_stores.size() && !i && !named &&
+                    v.size==8 && ptr.path<=inputs.size() && path.root && !ptr.load &&
+                    (!show_stores || ptr.offset || v.mem.base==ZYDIS_REGISTER_RBP || v.mem.base==ZYDIS_REGISTER_RSP)) {
+                    const auto tail=std::next(current);
+                    if (tail!=code.ops.end() && std::uint64_t(ip)+ins.length==tail->first &&
+                        !tail->second.incoming && !tail->second.non_branch_entry && !tail->second.remote_label &&
+                        tail->second.ins.mnemonic==ZYDIS_MNEMONIC_JMP && tail->second.direct && tail->second.destination &&
+                        std::any_of(cold_edges.begin(),cold_edges.begin()+cold_count,[&](const auto &e) {
+                            return e.join==*tail->second.direct;
+                        })) {
+                        if (const auto value=immediate_store(op)) {
+                            if (cold_store_count<cold_stores.size())
+                                cold_stores[cold_store_count]={*tail->second.direct,ip,pos->second,*value};
+                            ++cold_store_count;
+                        }
+                    }
+                }
                 if (show_stores && !i && !named && ptr.path<=inputs.size() && path.root &&
                     !ptr.load && !ptr.offset && v.mem.base!=ZYDIS_REGISTER_RBP && v.mem.base!=ZYDIS_REGISTER_RSP)
                     stores.add(pos->second,ip,op);
@@ -3990,7 +4102,9 @@ void Project::bind_fields(const Image &image,U32 entry,FunctionCode &code,const 
         const auto kind=ins.meta.category;
         if (!loops.active() && (kind==ZYDIS_CATEGORY_COND_BR || kind==ZYDIS_CATEGORY_UNCOND_BR) &&
             op.direct && (*op.direct>ip || !order.empty()) && op.destination) {
-            arrive(forward[*op.direct],state,bases);
+            if (std::none_of(cold_edges.begin(),cold_edges.begin()+cold_count,[&](const auto &e) {
+                return ip==e.branch;
+            })) arrive(forward[*op.direct],state,bases);
         } else if (!loops.active() && kind==ZYDIS_CATEGORY_UNCOND_BR && !op.direct) {
             indirect_edges(code,ip,[&](U32 dest) {
                 if (dest>ip || !order.empty()) arrive(forward.at(dest),state,bases);
@@ -4046,6 +4160,27 @@ void Project::bind_fields(const Image &image,U32 entry,FunctionCode &code,const 
         if (retry_site) text+=" (lock cmpxchg: stores source if equal, old otherwise)";
         if (field.bits>=128) masked.append(text,id,field);
         if (show_stores) stores.append(text,id,field);
+        if (cold_store_count>=2 && cold_store_count<=cold_stores.size() &&
+            !field.pointer && !field.overlap && !field.storage && field.label.empty()) {
+            const auto end=cold_stores.begin()+cold_store_count;
+            for (auto it=cold_stores.begin();it!=end;++it) {
+                if (it->field!=id) continue;
+                std::array<ColdJoinStore,8> siblings{};
+                unsigned count=0;
+                for (auto s=it;s!=end;++s)
+                    if (s->field==id && s->join==it->join) siblings[count++]=*s;
+                if (count<2) continue;
+                std::sort(siblings.begin(),siblings.begin()+count,[](const auto &a,const auto &b) {
+                    return a.ip<b.ip;
+                });
+                text+="; observed imm-store sites";
+                for (unsigned n=0;n<count;++n) {
+                    const auto &s=siblings[n];
+                    text+=" 0x"+hex_rva(s.value)+"@+"+hex_rva(s.ip);
+                }
+                break;
+            }
+        }
         output.push_back({field.ip,std::move(text)});
     }
     // Old observations take precedence at the same physical site. The new

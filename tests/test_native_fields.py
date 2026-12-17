@@ -2367,8 +2367,31 @@ def check_first_iteration_accesses(exe, root):
                 assert len(fields["lines"])>=2,fields
 
 
+def check_masked_cold_keeps_live_store_sites(exe, root):
+    from test_native_large_fields import elf as fixture
+
+    template="48 8d 4e 05 4c 8d 46 08 89 f8 83 e0 {mask} 83 f8 10 74 08 77 11 41 88 78 03 eb 07 41 c6 40 03 32 eb 00 c6 01 7a c3 83 f8 14 75 07 41 c6 40 {disp} 51 eb f0 48 8d 4e 02 eb ea"
+    path=root/"masked-cold-join.elf"
+    for mask,disp,narrowed in (("14","03",True),("15","03",False),("14","04",True)):
+        path.write_bytes(fixture(bytes.fromhex(template.format(mask=mask,disp=disp))))
+        for mode in ("--session","--session-compact"):
+            out=subprocess.check_output([exe,path,mode,"--gpu=off"],timeout=20,
+                                        input=b"fields 3000 24\nfunction-asm 3000 40\n")
+            fields,raw=map(json.loads,out.splitlines())
+            texts=[r["text"] for r in fields["lines"]]
+            assert any("arg2+0x5" in x and "write8" in x for x in texts),fields
+            assert any("one of {arg2+0x2, arg2+0x5}" in x for x in texts)==(not narrowed),fields
+            anchors=[r for r in fields["lines"] if "observed imm-store sites" in r["text"]]
+            assert len(anchors)==int(mask=="14" and disp=="03"),fields
+            if anchors:
+                assert anchors[0]["text"]=="arg2+0xb write8; observed imm-store sites 0x32@+301a 0x51@+302a",anchors
+            assert {(0x301a,"0x32"), (0x302a,"0x51")} <= {
+                  (r["rva"],r["text"].split()[-1]) for r in raw["lines"]},raw
+
+
 if __name__=="__main__":
     with tempfile.TemporaryDirectory() as tmp:
         check_first_iteration_accesses(Path(sys.argv[1]).resolve(),Path(tmp))
+        check_masked_cold_keeps_live_store_sites(Path(sys.argv[1]).resolve(),Path(tmp))
         check(Path(sys.argv[1]).resolve(),Path(tmp))
     print("[PASS] field evidence, typed dereferences, call results and static tables")
