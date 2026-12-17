@@ -788,6 +788,64 @@ def check_signed_memory_conversion(exe, root):
         if keep=="xmm1=0":
             assert next(row["text"] for row in raw["lines"] if row["rva"]==0x103e)=="pxor xmm1, xmm1", raw
 
+def check_ordered_float_reuse(exe, root):
+    path = root/"ordered-float.elf"
+    entry = "f3 0f 1e fa "
+    load_x = "f2 0f 10 07 "
+    load_y = "f2 0f 10 4f 08 "
+    square_x = "f2 0f 59 c0 "
+    square_y = "f2 0f 59 c9 "
+    addition = "f2 0f 58 c1 "
+    sqrt = "f2 0f 51 c0 "
+
+    def write(body, loader=False):
+        code = bytes.fromhex(entry+body+"c3")
+        data = framed()
+        if loader:
+            struct.pack_into("<Q", data, 24, 0x1030)
+        struct.pack_into("<i", data, 0x334, len(code))
+        data[0x230:0x230+len(code)] = code
+        path.write_bytes(data)
+
+    # The second shape uses a low-scalar-preserving copy and keeps two
+    # distinct reads at the same address, with distinct source identities.
+    for body, y, y_at, root_at in (
+            (load_x+load_y+square_x+square_y+addition+sqrt, "arg1 + 8", 0x1038, 0x1049),
+            (load_x+"f2 0f 10 0f 66 0f 28 d0 90 f2 0f 59 c2 "+square_y+addition+sqrt,
+             "arg1", 0x1038, 0x104d)):
+        write(body)
+        brief, first, at, root_row, raw = run(exe, path, [
+            "explain 1030", "explain 1030 1", "asm @1 1", "explain 1030 1 5", "function-asm 1030"])
+        expected = ["v1 = f64[arg1]", f"v2 = f64[{y}]", "v3 = v1 * v1",
+                    "v4 = v2 * v2", "v5 = v3 + v4", "return sqrtsd(v5)"]
+        assert not brief["limited"] and text(brief).splitlines()==expected, brief
+        assert brief["lines"][0]["rva"]==0x1034 and "XMM0.f64" in brief["scope"], brief
+        assert first["limited"] and text(first)==expected[0], first
+        assert at["lines"][0]["rva"]==0x1034 and text(at)=="movsd xmm0, qword ptr [rdi]", at
+        assert not root_row["limited"] and root_row["lines"][0]["rva"]==root_at, root_row
+        assert text(root_row)==expected[-1], root_row
+        physical = {row["rva"]: row["text"] for row in raw["lines"]}
+        assert physical[y_at]==f"movsd xmm1, qword ptr [rdi{'+0x08' if y!='arg1' else ''}]", raw
+        assert physical[root_at]=="sqrtsd xmm0, xmm0" and physical[root_at+4]=="ret", raw
+
+    # An intervening store may alias both reads; an f32 partial overwrite
+    # is not the old f64 definition. An extra live XMM1 write and ELF
+    # loader entry are also outside this proof.
+    normal = load_x+load_y+square_x+square_y+addition+sqrt
+    for body, loader, site, instruction in (
+            ("66 0f 28 c8 "+load_x+"f2 0f 11 0e f2 0f 10 0f "+square_x+square_y+addition,
+             False, 0x103c, "movsd [rsi], xmm1"),
+            (load_x+load_y+"f3 0f 10 c2 "+square_x+square_y+addition+sqrt,
+             False, 0x103d, "movss xmm0, xmm2"),
+            (normal+"66 0f ef c9 ", False, 0x104d, "pxor xmm1, xmm1"),
+            (normal, True, 0x1034, "movsd xmm0, qword ptr [rdi]")):
+        write(body, loader)
+        brief, raw = run(exe, path, ["explain 1030", "function-asm 1030"])
+        assert "XMM0.f64" not in brief["scope"] and "return sqrtsd(" not in text(brief), brief
+        physical = {row["rva"]: row["text"] for row in raw["lines"]}
+        assert physical[site]==instruction, raw
+
+
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as tmp:
         check(Path(sys.argv[1]).resolve(), Path(tmp))
@@ -806,4 +864,5 @@ if __name__ == "__main__":
         check_secondary_float_result(Path(sys.argv[1]).resolve(), Path(tmp))
         check_shared_float_rounding(Path(sys.argv[1]).resolve(), Path(tmp))
         check_signed_memory_conversion(Path(sys.argv[1]).resolve(), Path(tmp))
+        check_ordered_float_reuse(Path(sys.argv[1]).resolve(), Path(tmp))
     print("[PASS] typed terminal results and preserved return addresses")

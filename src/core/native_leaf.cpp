@@ -3039,7 +3039,13 @@ struct FloatState {
             return lhs.bits==v.bits && lhs.effects==v.effects && lhs.producer==v.producer;
         };
         if (!allow_shared || !lhs.effects || !same(rhs) || lhs.binding!=rhs.binding) return false;
-        if (lhs.binding) return true;
+        if (lhs.binding) {
+            // The ordered path has already materialized exactly this
+            // definition. Reuse its local, not the physical read again.
+            if (!ordered || lhs.binding>integers.reads.size()) return false;
+            shared=true;
+            return true;
+        }
         // Start using the existing ordered rows at the sole already
         // proved operation. Do not move a read, or an independent
         // operation, from its original order to manufacture a local.
@@ -3661,7 +3667,9 @@ std::optional<std::string> float_leaf(const Image &image,const FunctionCode &cod
                         code.bound && !code.inferred && !code.fragment && !code.windowed &&
                         !code.resume_rva && !code.overlap && !frame.restore &&
                         code.jumps.empty() && code.switches.empty();
-    state.allow_shared=ordinary && !memory_ops;
+    // Memory operands can reuse an existing ordered local, but must
+    // not start the register-only path that creates a new binding.
+    state.allow_shared=ordinary && (!memory_ops || state.ordered);
     state.allow_signed_memory=ordinary && memory_ops==1;
     std::uint64_t bit=1;
     for (const auto &[ip,op]:code.ops) {
