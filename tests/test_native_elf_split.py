@@ -816,6 +816,59 @@ def check_scalar_spill_reentry(exe, tmp):
             assert "entry xmm0" in reply["lines"][2]["text"], reply
 
 
+def check_dual_frame_source(exe, tmp):
+    leaf = 0x1060
+    # Two bounded physical writes through distinct caller-frame bases.
+    body = bytes.fromhex("f30f1efa")
+    body += jump(bytes.fromhex("8b05"), leaf+len(body), 0x2180)
+    body += bytes.fromhex("8907")
+    body += jump(bytes.fromhex("488b05"), leaf+len(body), 0x2188)
+    body += bytes.fromhex("488906c3")
+
+    def wrapper(ip, off, case):
+        code = bytes.fromhex("4883ec28") + bytes((0x48,0x8d,0x7c,0x24,off))
+        code += (bytes.fromhex("4889d6") if case=="unknown" else
+                 bytes((0x48,0x8d,0x74,0x24,off+(2 if case=="alias" else 4))))
+        code += b"\x90"
+        code += jump(b"\xe8", ip+len(code), leaf)
+        if case=="partial":
+            code += bytes((0x66,0xc7,0x44,0x24,off,0x42,0))
+        reload=ip+len(code)
+        code += bytes((0x8b,0x44,0x24,off,0x48,0x83,0xc4,0x28,0xc3))
+        return code,reload
+
+    memo="known predecessor path; assumes SysV call frame"
+    suffix=" ; loaded value=u32(load@+0x1064[image+0x2180]) from callee store +0x106a"
+    for case in ("exact","alias","unknown","partial"):
+        a,u=wrapper(0x1000,4,case)
+        b,v=wrapper(0x1028,12,case)
+        path=Path(tmp)/f"dual-source-{case}.elf"
+        path.write_bytes(framed([(0x1000,a,""),(0x1028,b,""),(leaf,body,"")]))
+        for mode in ("--session","--session-compact"):
+            for ordered in ((u,v),(v,u)) if case=="exact" else ((u,v),):
+                requests=[f"origin {p+4:x},eax" for p in ordered]
+                requests+=["explain 1000",requests[0]]
+                p=subprocess.run([exe,path,mode,"--json","--gpu=off"],check=True,timeout=20,
+                    input=("\n".join(requests)+"\n").encode(),capture_output=True,
+                    env=dict(os.environ,DFA_CACHE=str(Path(tmp)/"dual-source-cache")))
+                assert not p.stderr,p.stderr
+                rows=[json.loads(line) for line in p.stdout.splitlines()]
+                assert len(rows)==len(requests),rows
+                prev=None
+                for row in rows:
+                    if row.pop("scope_ref",None)=="prev":
+                        row["scope"]=prev
+                    prev=row.get("scope")
+                assert rows[0]==rows[3],(case,mode,rows)
+                assert all("loaded value=" not in x["text"] for x in rows[2]["lines"]),rows
+                for row,addr in zip(rows,ordered):
+                    off=4 if addr==u else 12
+                    text=f"mov eax, [rsp+0x{off:02X}]"
+                    assert row=={"lines":[{"rva":addr,
+                                          "text":text+(suffix if case=="exact" else "")}],
+                                 "limited":False,
+                                 "scope":memo+("" if case=="exact" else "; stack value unresolved")},(case,mode,row)
+
 def check_closed_stack_values(exe, tmp):
     # The shared ELF fixture maps exactly 0x1000..0x1080 as code.
     caller, leaf, younger = 0x1000, 0x1040, 0x1060
@@ -884,6 +937,7 @@ if __name__ == "__main__":
         run(exe, Path(tmp))
         check_literal_out_store(exe, Path(tmp))
         check_closed_stack_values(exe, Path(tmp))
+        check_dual_frame_source(exe, Path(tmp))
         check_inline_operand_reads(exe, Path(tmp))
         check_paid_rhs_base(exe, Path(tmp))
         check_one_paid_return_arm(exe, Path(tmp))

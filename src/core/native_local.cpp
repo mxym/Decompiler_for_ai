@@ -527,6 +527,7 @@ struct StackCallBase {
     unsigned index=0;
     ZydisRegister base=ZYDIS_REGISTER_NONE;
     std::int64_t offset=Frame::unknown;
+    std::int64_t secondary=Frame::unknown;
 };
 
 struct StackHistory {
@@ -556,7 +557,8 @@ struct StackHistory {
     static constexpr unsigned literal_limit=8;
     std::unique_ptr<std::array<CallLiteral,literal_limit>> literals;
     unsigned literal_count=0;
-    std::unique_ptr<std::array<StackCallBase,literal_limit>> call_bases;
+    std::unique_ptr<std::array<StackCallBase,literal_limit>> call_bases, dual_bases;
+    unsigned dual_count=0;
     unsigned base_count=0;
     struct State {
         Frame frame;
@@ -653,6 +655,10 @@ struct StackHistory {
                         call_base->base=di!=Frame::unknown ? ZYDIS_REGISTER_RDI : ZYDIS_REGISTER_RSI;
                         call_base->offset=base;
                     }
+                } else if (di!=Frame::unknown && di>=frame.sp && si>=frame.sp && di<=-4 && si<=-4) {
+                    call_base->base=ZYDIS_REGISTER_RDI;
+                    call_base->offset=di;
+                    call_base->secondary=si;
                 }
             }
             LiteralWrite symbolic;
@@ -753,7 +759,8 @@ struct StackHistory {
         return w;
     }
     StackHistory(const Decoder &decoder,const Image &image,std::span<const std::uint32_t> path,bool allow_abi=false,
-                 bool vector_stores=false,bool literal_origin=false,bool dynamic_origin=false) : sysv(image.sysv_abi()) {
+                 bool vector_stores=false,bool literal_origin=false,bool dynamic_origin=false,
+                 bool dual_origin=false) : sysv(image.sysv_abi()) {
         State state;
         for (std::size_t i=0;i<path.size();++i) {
             before[i]=state.frame;
@@ -761,8 +768,17 @@ struct StackHistory {
             StackCallBase base;
             writes[i]=advance(decoder,image,path[i],state,allow_abi,vector_stores,&before[i].memory,false,
                               literal_origin && literal_count<=literal_limit ? &found : nullptr,
-                              dynamic_origin && base_count<=literal_limit ? &base : nullptr);
-            if (base.base!=ZYDIS_REGISTER_NONE) {
+                              (dynamic_origin && base_count<=literal_limit) ||
+                              (dual_origin && dual_count<=literal_limit) ? &base : nullptr);
+            if (base.secondary!=Frame::unknown) {
+                if (dual_origin && dual_count<literal_limit) {
+                    if (!dual_bases) dual_bases=std::make_unique<std::array<StackCallBase,literal_limit>>();
+                    base.index=static_cast<unsigned>(i);
+                    (*dual_bases)[dual_count++]=base;
+                } else if (dual_origin && dual_count==literal_limit) {
+                    ++dual_count; dual_bases.reset();
+                }
+            } else if (base.base!=ZYDIS_REGISTER_NONE && base_count<=literal_limit) {
                 if (base_count==literal_limit) {
                     ++base_count;call_bases.reset();
                 } else {
@@ -785,7 +801,7 @@ struct StackHistory {
         int untyped_cover=-1;
         // The first unresolved write for this byte range, not a writer.
         int unknown_write=-1;
-        const StackCallBase *dynamic_call=nullptr;
+        const StackCallBase *dynamic_call=nullptr,*dual_call=nullptr;
     };
     // Win64 home space has an address but no implicit argument value. A
     // callee can pass the coordinate outwards to look for an actual store.
@@ -868,6 +884,13 @@ struct StackHistory {
                     const auto &item=(*call_bases)[i];
                     if (item.index==pos) {
                         unknown.dynamic_call=&item;
+                        break;
+                    }
+                }
+                if (literal_calls && bits==32 && dual_bases) for (unsigned i=0;i<dual_count;++i) {
+                    const auto &item=(*dual_bases)[i];
+                    if (item.index==pos) {
+                        unknown.dual_call=&item;
                         break;
                     }
                 }
@@ -1091,6 +1114,76 @@ std::optional<ClosedStackValue> closed_stack_value(const Decoder &decoder,const 
         if (covered&mask) return {};
         covered|=mask;
         if (at==disp && live==16) answer=ClosedStackValue{read,ip,input,offset,swapped};
+    }
+    return {};
+}
+
+// Explicit Origin only: the two distinct outgoing slots have exact caller
+// coordinates. Inspect one short local body and retain the input read's
+// physical time, never the mutable image datum or a source ABI result.
+struct ClosedStackRead {std::uint32_t read,source,write;};
+std::optional<ClosedStackRead> closed_dual_stack_read(const Decoder &decoder,const Image &image,
+    std::uint32_t call_ip,const StackCallBase &base,const Instruction &reload,std::int64_t slot) {
+    if (reload.ins.encoding!=ZYDIS_INSTRUCTION_ENCODING_LEGACY ||
+        reload.ins.mnemonic!=ZYDIS_MNEMONIC_MOV || reload.ins.operand_count!=2 ||
+        reload.ins.operand_count_visible!=2 || reload.op[0].type!=ZYDIS_OPERAND_TYPE_REGISTER ||
+        reload.op[0].actions!=ZYDIS_OPERAND_ACTION_WRITE || reload.op[0].size!=32 ||
+        reload.op[1].size!=32 || reload.op[1].actions!=ZYDIS_OPERAND_ACTION_READ ||
+        reload.op[1].mem.base!=ZYDIS_REGISTER_RSP || reload.op[1].mem.index!=ZYDIS_REGISTER_NONE ||
+        !stack_address_operand(reload,reload.op[1])) return {};
+    Instruction call;
+    if (!decoder.read(image,call_ip,call) || opaque(call.ins) ||
+        call.ins.mnemonic!=ZYDIS_MNEMONIC_CALL || call.ins.length!=5 ||
+        call.ins.operand_width!=64 || call.ins.operand_count_visible!=1 ||
+        call.ins.meta.branch_type!=ZYDIS_BRANCH_TYPE_NEAR || call_to_next(call.ins)) return {};
+    const auto body=direct_body(image,call_ip,call.ins);
+    if (!body || body->size>64) return {};
+    const auto piece=image.runtime_piece(body->start);
+    if (!piece || piece->entry!=body->start || piece->begin!=body->start ||
+        piece->end-body->start!=body->size) return {};
+    std::optional<ClosedStackRead> result;
+    std::array<unsigned,2> stores{};
+    std::uint32_t read=0,source=0;
+    unsigned live=0;
+    for (unsigned off=0,n=0;off<body->size && n<12;++n) {
+        Instruction op;
+        const auto ip=body->start+off;
+        if (!decoder.read(image,ip,op) || op.ins.length>body->size-off || opaque(op.ins) ||
+            op.ins.encoding!=ZYDIS_INSTRUCTION_ENCODING_LEGACY || op.ins.address_width!=64) return {};
+        const auto mn=op.ins.mnemonic;
+        off+=op.ins.length;
+        if (mn==ZYDIS_MNEMONIC_RET)
+            return off==body->size && op.ins.meta.branch_type==ZYDIS_BRANCH_TYPE_NEAR &&
+                !op.ins.operand_count_visible && op.ins.operand_width==64 && stores[0] && stores[1] ?
+                result : std::nullopt;
+        if (mn==ZYDIS_MNEMONIC_NOP || (n==0 && mn==ZYDIS_MNEMONIC_ENDBR64)) continue;
+        if (mn!=ZYDIS_MNEMONIC_MOV || op.ins.operand_count!=2 || op.ins.operand_count_visible!=2) return {};
+        const auto &a=op.op[0],&b=op.op[1];
+        if (a.type==ZYDIS_OPERAND_TYPE_REGISTER && (a.reg.value==ZYDIS_REGISTER_EAX || a.reg.value==ZYDIS_REGISTER_RAX) &&
+            a.actions==ZYDIS_OPERAND_ACTION_WRITE && b.type==ZYDIS_OPERAND_TYPE_MEMORY &&
+            b.actions==ZYDIS_OPERAND_ACTION_READ && b.mem.type==ZYDIS_MEMOP_TYPE_MEM &&
+            b.mem.base==ZYDIS_REGISTER_RIP && b.mem.index==ZYDIS_REGISTER_NONE &&
+            b.mem.segment==ZYDIS_REGISTER_DS && a.size==b.size && (b.size==32 || b.size==64)) {
+            const auto addr=xref::static_address(image,ip,op.ins,b);
+            if (!addr || std::uint64_t(*addr)+b.size/8>image.pe.image_size) return {};
+            read=ip; source=*addr; live=b.size;
+            continue;
+        }
+        if (!live || a.type!=ZYDIS_OPERAND_TYPE_MEMORY || a.actions!=ZYDIS_OPERAND_ACTION_WRITE ||
+            a.mem.type!=ZYDIS_MEMOP_TYPE_MEM || !stack_address_operand(op,a) ||
+            a.mem.index!=ZYDIS_REGISTER_NONE || a.mem.disp.value || b.type!=ZYDIS_OPERAND_TYPE_REGISTER ||
+            b.actions!=ZYDIS_OPERAND_ACTION_READ || a.size!=live || b.size!=live ||
+            b.reg.value!=(live==32 ? ZYDIS_REGISTER_EAX : ZYDIS_REGISTER_RAX)) return {};
+        const unsigned index=a.mem.base==ZYDIS_REGISTER_RDI ? 0 : a.mem.base==ZYDIS_REGISTER_RSI ? 1 : 2;
+        if (index>1 || stores[index]) return {};
+        const auto address=index ? base.secondary : base.offset;
+        const auto other=index ? base.offset : base.secondary;
+        const auto bytes=live/8;
+        if (address>-static_cast<int>(bytes) ||
+            (stores[1-index] && address<other+stores[1-index] && other<address+bytes)) return {};
+        stores[index]=bytes;
+        if (live==32 && address==slot) result=ClosedStackRead{read,source,ip};
+        live=0;
     }
     return {};
 }
@@ -3207,8 +3300,9 @@ static NativeAnswer local_query_body(const Image &image, NativeMode mode, std::u
         !origin->callee_entry && !origin->first_write_only && reaches_entry;
     const bool dynamic_origin=literal_origin && origin->allow_unambiguous_local_sources &&
         !origin->operand_inputs && !origin->stack_operands && image.is_elf() && image.sysv_abi();
+    const bool dual_origin=dynamic_origin && wanted>=ZYDIS_REGISTER_EAX && wanted<=ZYDIS_REGISTER_R15D;
     auto frame_at=[&](unsigned pos) -> const Frame & {
-        if (!stack) stack.emplace(decoder,image,history.first(pos+1),true,false,literal_origin,dynamic_origin);
+        if (!stack) stack.emplace(decoder,image,history.first(pos+1),true,false,literal_origin,dynamic_origin,dual_origin);
         return stack->before[pos];
     };
     auto note_frame=[&] {
@@ -4430,6 +4524,14 @@ static NativeAnswer local_query_body(const Image &image, NativeMode mode, std::u
                         out.lines.back().text+=" ; loaded value=0x"+hex_rva(def.literal.value)+
                             " from callee store +0x"+hex_rva(def.literal.writer);
                         return out;
+                    }
+                    if (def.dual_call && dual_origin && bits==32 && width==32 && !product && !byte && !next_is_base) {
+                        const auto &base=*def.dual_call;
+                        if (const auto proof=closed_dual_stack_read(decoder,image,history[base.index],base,item,start)) {
+                            out.lines.back().text+=" ; loaded value=u32(load@+0x"+hex_rva(proof->read)+
+                                "[image+0x"+hex_rva(proof->source)+"]) from callee store +0x"+hex_rva(proof->write);
+                            return out;
+                        }
                     }
                     if (def.dynamic_call && bits==16 && dynamic_origin) {
                         const auto &base=*def.dynamic_call;
