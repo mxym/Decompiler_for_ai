@@ -315,6 +315,37 @@ def check(exe, root):
         assert result.returncode == 0, result.stderr
         return [json.loads(line) for line in result.stdout.splitlines()]
 
+    def from_ret(code, view="xmm0.f64"):
+        body=bytes.fromhex(code+" c3")
+        path.write_bytes(program([body])[0])
+        return query(f"--origin={0x1000+len(body)-1:x},{view}")
+
+    save64="66 48 0f 7e cb"      # RBX = low XMM1
+    restore64="66 48 0f 6e c3"   # low XMM0 = RBX
+    roundtrip=from_ret(save64+" "+restore64)
+    assert roundtrip["lines"][-1] == {"rva":0x1000,"text":"value: entry xmm1.f64"},roundtrip
+    for code,view in ((save64+" "+restore64,"xmm0.u128"),(save64+" "+restore64,"xmm0.f32"),
+                      ("66 0f ef c9 "+save64+" "+restore64,"xmm0.f64"),  # XMM1 not at entry
+                      ("66 0f 7e cb "+restore64,"xmm0.f64"),             # only EBX source
+                      (save64+" b3 07 "+restore64,"xmm0.f64")):          # partial GPR overwrite
+        answer=from_ret(code,view)
+        assert all("entry xmm1.f64" not in row["text"] for row in answer["lines"]),answer
+
+    def with_call(before,after):
+        prefix,suffix=bytes.fromhex(before),bytes.fromhex(after)
+        body=prefix+b"\xe8"+bytes(4)+suffix+b"\xc3"
+        data,starts=program([body,bytes.fromhex("b8 07 00 00 00 c3")])
+        struct.pack_into("<i",data,0x201+len(prefix),starts[1]-starts[0]-len(prefix)-5)
+        path.write_bytes(data)
+        return query(f"--origin={starts[0]+len(body)-1:x},xmm0.f64")
+    # Physical RBX is preserved by the direct leaf. A volatile RAX
+    # save or a call before the capture cannot prove the entry vector.
+    saved=with_call("53 "+save64,restore64+" 5b")
+    assert saved["lines"][-1] == {"rva":0x1000,"text":"value: entry xmm1.f64"},saved
+    for answer in (with_call(""," ".join((save64,restore64))),
+                   with_call("66 48 0f 7e c8","66 48 0f 6e c0")):
+        assert all("entry xmm1.f64" not in row["text"] for row in answer["lines"]),answer
+
     data = image()
     data[0x200:0x20c] = bytes.fromhex("ff e0 c3 eb 02 90 cc b8 34 12 00 00")
     data[0x20c:0x20e] = bytes.fromhex("c3 0f")

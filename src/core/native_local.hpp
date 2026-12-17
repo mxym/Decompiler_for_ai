@@ -67,6 +67,10 @@ struct OriginScan {
     struct PointerLoad {ZydisRegister base; std::int64_t displacement; unsigned bits; bool supplies_base;};
     std::optional<StackInput> entry_stack;
     std::optional<PointerLoad> pointer_load;
+    // One exact XMM low-qword source, as an index in this query's
+    // supplied predecessor span (never a global or cross-callee key).
+    struct VectorCopy { unsigned position, id; };
+    std::optional<VectorCopy> *vector_copy=nullptr;
     std::vector<StackInput> *stack_operands=nullptr;
     std::vector<StackInput> *xmm_stack_inputs=nullptr;
     std::vector<OperandInput> *operand_inputs=nullptr;

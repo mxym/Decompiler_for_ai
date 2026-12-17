@@ -1514,6 +1514,35 @@ class XmmTrace {
     struct Spill { unsigned pos,lanes; ZydisRegister source; };
     std::vector<Spill> spills;
     std::optional<StackHistory> stack;
+    bool entry_copy_attempted=false;
+
+    // Verify only the short original entry prefix before the capture.
+    // This does not run any nested Origin or call analysis.
+    bool vector_entry_before(OriginScan::VectorCopy copy) const {
+        if (copy.position>=path.size() || copy.position>16 || path.front()!=entry) return false;
+        std::uint64_t next=entry;
+        for (unsigned i=0;i<copy.position;++i) {
+            Instruction op;
+            if (path[i]!=next || !decoder.read(image,path[i],op) || opaque(op.ins)) return false;
+            const auto kind=op.ins.meta.category;
+            if (kind==ZYDIS_CATEGORY_CALL || kind==ZYDIS_CATEGORY_COND_BR ||
+                kind==ZYDIS_CATEGORY_UNCOND_BR || kind==ZYDIS_CATEGORY_RET) return false;
+            switch (op.ins.mnemonic) {
+            case ZYDIS_MNEMONIC_VZEROALL:
+            case ZYDIS_MNEMONIC_FXRSTOR: case ZYDIS_MNEMONIC_FXRSTOR64:
+            case ZYDIS_MNEMONIC_XRSTOR: case ZYDIS_MNEMONIC_XRSTOR64:
+            case ZYDIS_MNEMONIC_XRSTORS: case ZYDIS_MNEMONIC_XRSTORS64: return false;
+            default: break;
+            }
+            for (unsigned n=0;n<op.ins.operand_count;++n) {
+                const auto &v=op.op[n];
+                if (v.type==ZYDIS_OPERAND_TYPE_REGISTER && (v.actions&ZYDIS_OPERAND_ACTION_MASK_WRITE) &&
+                    xmm_id(v.reg.value)==static_cast<int>(copy.id)) return false;
+            }
+            next+=op.ins.length;
+        }
+        return path[copy.position]==next;
+    }
 
     void need(unsigned id,unsigned lanes) {
         live[id]|=lanes;
@@ -1528,11 +1557,21 @@ class XmmTrace {
     }
     void unknown(std::string_view reason) {scan.uncertain=true; note(reason);}
     void emit(std::uint32_t ip,std::string text) {append_input(out,{ip,std::move(text)},limit);}
-    void integer(unsigned pos,ZydisRegister reg,std::string_view label) {
+    void integer(unsigned pos,ZydisRegister reg,std::string_view label,bool physical_qword=false) {
         OriginScan child;
+        std::optional<OriginScan::VectorCopy> copy;
+        if (physical_qword && reaches_entry && scan.expand_returns && !scan.callee_entry &&
+            !entry_copy_attempted && out.lines.size()+1<limit) {
+            child.vector_copy=&copy;
+            entry_copy_attempted=true;
+        }
+        const auto first=out.lines.size();
         if (trace_input(out,image,entry,path[pos],path.first(pos),reaches_entry,limit,label,reg,child,&scan)) {
             unknown("operand source unresolved");
             if (!reaches_entry) scan.needs_stack_path=true;
+        } else if (copy && copy->position<pos && !out.limited && out.lines.size()==first+1 &&
+                   out.lines.back().rva==path[copy->position] && vector_entry_before(*copy)) {
+            emit(entry,"value: entry "+xmm_part({copy->id,3}));
         }
     }
     bool stack_source(unsigned pos,std::int64_t coordinate,unsigned slice,std::string &text) {
@@ -1719,8 +1758,11 @@ class XmmTrace {
             if (src.type!=ZYDIS_OPERAND_TYPE_REGISTER) continue;
             const auto src_id=xmm_id(src.reg.value);
             if (src_id>=0) need(static_cast<unsigned>(src_id),lanes);
-            else if (src.reg.value>=ZYDIS_REGISTER_AL && src.reg.value<=ZYDIS_REGISTER_R15) integer(pos,src.reg.value,"value: ");
-            else unknown("register source unresolved");
+            else if (src.reg.value>=ZYDIS_REGISTER_AL && src.reg.value<=ZYDIS_REGISTER_R15) {
+                const bool qword=wanted==3 && lanes==3 && src.size==64 && i==1 &&
+                    op.ins.mnemonic==ZYDIS_MNEMONIC_MOVQ && op.ins.encoding==ZYDIS_INSTRUCTION_ENCODING_LEGACY;
+                integer(pos,src.reg.value,"value: ",qword);
+            } else unknown("register source unresolved");
         }
         if (row<out.lines.size()) out.lines[row].text=std::move(text);
     }
@@ -2564,6 +2606,15 @@ NativeAnswer local_query(const Image &image, NativeMode mode, std::uint32_t begi
                 text += " (partial register write)";
             const bool supplies_base=next_is_base;
             evidence(previous,std::move(text));
+            if (origin && origin->vector_copy && out.lines.size()==1 && reaches_entry && !supplies_base &&
+                !n && wanted==op.reg.value && width==64 && op.size==64 && root!=ZYDIS_REGISTER_RSP &&
+                op.actions==ZYDIS_OPERAND_ACTION_WRITE && m==ZYDIS_MNEMONIC_MOVQ &&
+                item.ins.encoding==ZYDIS_INSTRUCTION_ENCODING_LEGACY && item.ins.operand_count_visible==2) {
+                const auto &src=item.op[1];
+                if (src.type==ZYDIS_OPERAND_TYPE_REGISTER && src.actions==ZYDIS_OPERAND_ACTION_READ &&
+                    src.reg.value>=ZYDIS_REGISTER_XMM0 && src.reg.value<=ZYDIS_REGISTER_XMM15)
+                    *origin->vector_copy=OriginScan::VectorCopy{pos,static_cast<unsigned>(xmm_id(src.reg.value))};
+            }
             if (op.actions & ZYDIS_OPERAND_ACTION_CONDWRITE || (op.size<width && op.size!=32)) {
                 if ((!origin || (!origin->first_write_only && origin->expand_select)) && n==0 &&
                     item.ins.meta.category==ZYDIS_CATEGORY_CMOV && item.ins.operand_count_visible==2 &&
