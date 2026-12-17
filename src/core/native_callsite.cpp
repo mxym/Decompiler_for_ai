@@ -2103,7 +2103,8 @@ const FunctionOp *call_input_copy(const FunctionCode &code,const FunctionOp &pro
 
 std::string render_call_site(const Image &image,const FunctionCode &code,const BodyRow &row,
                              bool compact,RenderStatement statement,RenderUpdate update,bool expression,
-                             std::span<const std::string> inputs,bool show_inferred_inputs) {
+                             std::span<const std::string> inputs,bool show_inferred_inputs,
+                             std::string_view selected_stack_move) {
     const auto leading=row.kind==BodyRowKind::CallSetup ? (row.entry_inputs>>update_shift)&3u : 0u;
     const auto prefix=row.kind==BodyRowKind::CallSetup ? row.entry_inputs>>prefix_shift : 0u;
     if (prefix && expression) return {};
@@ -2159,8 +2160,17 @@ std::string render_call_site(const Image &image,const FunctionCode &code,const B
             if (omit) input="u"+std::to_string(op.ops[0].size)+"("+input+")";
             else input=std::string(ZydisRegisterGetString(op.ops[0].reg.value))+(brief ? "=" : " = ")+input;
         } else {
-            input=statement(image,at,op,brief,false);
-            if (!brief) input.pop_back();
+            // The final ordinary page can supply the typed original MOV
+            // at this row's exact setup RVA. Leave every other consumer
+            // and any inferred/named argument on its original path.
+            if (!selected_stack_move.empty() && brief && !expression &&
+                known==code.known_calls.end() && setup_count==1 && !extra &&
+                at==row.rva && !row.preview_input)
+                input=selected_stack_move;
+            else {
+                input=statement(image,at,op,brief,false);
+                if (!brief) input.pop_back();
+            }
         }
         if (stack && compact)
             if (const auto eq=input.find(" = ");eq!=input.npos) input.replace(eq,3,"=");

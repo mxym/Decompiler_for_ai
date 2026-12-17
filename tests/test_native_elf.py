@@ -525,8 +525,203 @@ def check(exe, root):
         assert "unmapped" in query("--asm=off:220", error=True)
 
 
+def check_entry_stack_reads(dfa, root):
+    path=root/"stack-read-identities.so"
+    def query(*args):
+        return json.loads(subprocess.check_output([dfa,path,*args,"--json","--gpu=off"],text=True))
+    def write(fn):
+        data=image(0)
+        data[0x240:0x240+len(fn)]=fn
+        struct.pack_into("<Q",data,0x488,len(fn))
+        struct.pack_into("<Q",data,0x700+64+32,0x40+len(fn))
+        struct.pack_into("<QQ",data,64+56+32,0x40+len(fn),0x40+len(fn))
+        path.write_bytes(data)
+
+    def forwarding(adjustment,last,padding=b""):
+        # Three distinct caller slots with the same dynamic displacement.
+        # The direct helper call ends the certified entry prefix.
+        fn=bytearray(bytes.fromhex(f"f3 0f 1e fa {adjustment}"))+padding
+        fn+=bytes.fromhex(f"6a 01 8b 44 24 28 50 8b 44 24 28 50 {last} 50 e8")
+        fn+=struct.pack("<i",0x1020-(0x1040+len(fn)+4))+bytes.fromhex("48 83 c4 28 c3")
+        return fn
+
+    for adjustment in ("48 83 ec 08","48 83 e4 f0"):
+        for last in ("48 63 44 24 28","48 8b 44 24 28"):
+            write(forwarding(adjustment,last))
+            answer=query("--explain=1040")
+            text="\n".join(row["text"] for row in answer["lines"])
+            if adjustment=="48 83 ec 08":
+                assert answer["scope"]=="pseudo-C; inline assembly" and not answer["limited"],answer
+                assert "eax=mem32[entry_rsp+24]" in text and "eax=mem32[entry_rsp+16]" in text,answer
+                end=("rax=i32(mem32[entry_rsp+8])" if last.startswith("48 63") else "rax=mem64[entry_rsp+8]")
+                assert end in text,answer
+            else:
+                assert "entry_rsp" not in text and "eax=[rsp+40]" in text,answer
+            decompiled=query("--decompile=1040")
+            assert all("entry_rsp" not in row["text"] for row in decompiled["lines"]),decompiled
+            raw=query("--function-asm=1040")
+            assert all("entry_rsp" not in row["text"] for row in raw["lines"]),raw
+            assert [row["rva"] for row in raw["lines"] if "[rsp+0x28]" in row["text"]]==[0x104a,0x104f,0x1054],raw
+    # Use the positive SUB fixture. Beginning exactly at one of the
+    # same real reads must not imply the original function-entry SP.
+    write(forwarding("48 83 ec 08","48 63 44 24 28"))
+    after=query("--explain=1040","--from=104a")
+    assert after["lines"][0]["rva"]==0x104a and "rsp+40" in after["lines"][0]["text"],after
+    assert all("entry_rsp" not in row["text"] for row in after["lines"]),after
+
+    # Grouping consecutive NOPs in the UI does not make them a single
+    # decoded step. Three stack reads beyond the prefix remain raw.
+    write(forwarding("48 83 ec 08","48 63 44 24 28",b"\x90"*33))
+    long_prefix=query("--explain=1040","--native-limit=80")
+    text="\n".join(row["text"] for row in long_prefix["lines"])
+    assert "entry_rsp" not in text and "rsp+40" in text,long_prefix
+
+    # Two reachable predecessors differ by an 8-byte stack allocation.
+    # The m32 read at their join cannot get either single-path identity.
+    write(bytes.fromhex("f3 0f 1e fa 48 83 ec 08 85 ff 74 04 48 83 ec 08 "
+                        "8b 44 24 18 85 ff 74 04 48 83 c4 08 48 83 c4 08 c3"))
+    joined=query("--explain=1040","--native-limit=80")
+    text="\n".join(row["text"] for row in joined["lines"])
+    assert "entry_rsp" not in text and ("rsp+24" in text or "rsp+0x18" in text),joined
+
+def check_grouped_entry_stack_reads(dfa, root):
+    path = root / "grouped-entry-stack.so"
+    cases = (
+        # Grouped call: the actual setup move is at +1034.
+        ("48 83 ec 08 8b 7c 24 10 e8 e3ffffff 48 83 c4 08 c3",
+         "call +0x1020 [edi=[rsp+16]]", "call +0x1020 [edi=mem32[entry_rsp+8]]"),
+        # Grouped load/store: only the actual RHS changes. Keep the
+        # original working-slot store and its physical register version.
+        ("48 83 ec 18 8b 44 24 20 89 44 24 04 48 83 c4 18 c3",
+         "[rsp+4]=eax=[rsp+32]", "[rsp+4]=eax=mem32[entry_rsp+8]"),
+        # Same original instruction RVA and displacement in a separate
+        # ELF, but a different register and memory width.
+        ("48 83 ec 18 48 8b 44 24 20 48 89 44 24 08 48 83 c4 18 c3",
+         "[rsp+8]=rax=[rsp+32]", "[rsp+8]=rax=mem64[entry_rsp+8]"),
+        ("48 83 ec 18 89 44 24 20 48 83 c4 18 c3",
+         "[rsp+32]=eax", None),
+        # An earlier call ends the already-paid prefix, even with the same
+        # later setup shape and statically known local target.
+        ("48 83 ec 08 e8 e7ffffff 8b 7c 24 10 e8 deffffff 48 83 c4 08 c3",
+         "call +0x1020 [edi=[rsp+16]]", None),
+    )
+    for encoding, old, improved in cases:
+        fn = bytes.fromhex(encoding)
+        # Pin an exact anonymous FDE for the caller. A guessed extent
+        # can leave its plain rows renderable but must not yield a proof.
+        data = framed()
+        data[0x220:0x224] = bytes.fromhex("31 c0 c3 90")
+        data[0x230:0x230+len(fn)] = fn
+        struct.pack_into("<i", data, 0x334, len(fn))
+        path.write_bytes(data)
+
+        def query(*args, commands=None):
+            return json.loads(subprocess.check_output(
+                [dfa, path, *args], input=commands, timeout=15, text=True))
+
+        answer = query("--explain=1030", "--json", "--gpu=off")
+        terse = query("--session-compact", commands="explain 1030\n")
+        text = answer["lines"][0]["text"]
+        compact = terse["lines"][0]["text"]
+        assert not answer["limited"] and answer["lines"][0]["rva"] == 0x1030, answer
+        assert old in compact and "entry_rsp" not in compact, terse
+        if improved is None:
+            assert old in text and "entry_rsp" not in text, answer
+        else:
+            assert text.count(improved) == 1 and old not in text, answer
+            assert text.replace(improved, old) == compact, (answer, terse)
+        for mode in ("--function-asm=1030", "--decompile=1030"):
+            assert all("entry_rsp" not in row["text"] for row in
+                       query(mode, "--json", "--gpu=off")["lines"])
+
+
+def check_entry_vector_read_coordinates(exe, root):
+    from test_native_large_fields import elf as fixture
+
+    # Two 16-byte input windows overlap by four bytes, but remain two
+    # physical accesses and two separate stores, before any call.
+    before="48 83 ec 20 "
+    after=" 48 83 c4 20 c3"
+    cases=(
+        ("f3 0f 6f 54 24 28 0f 11 17 f3 0f 6f 5c 24 34 0f 11 5f 0c",(8,20)),
+        ("f3 0f 6f 64 24 28 0f 11 27",(8,)),
+        ("64 f3 0f 6f 54 24 28 0f 11 17",()),
+        ("67 f3 0f 6f 54 24 28 0f 11 17",()),
+        ("f3 0f 7e 54 24 28 66 0f d6 17",()),
+        ("f3 0f 6f 54 24 08 0f 11 17",()),
+    )
+    path=root/"entry-vector-reads.elf"
+    for middle,expected in cases:
+        path.write_bytes(fixture(bytes.fromhex(before+middle+after)))
+        def query(mode,lines):
+            return list(map(json.loads,subprocess.check_output([exe,path,mode,"--gpu=off"],
+                            input=lines.encode(),timeout=20).splitlines()))
+        ordinary, detailed, raw = query("--session","explain 3000\ndecompile 3000\nfunction-asm 3000\n")
+        terse, = query("--session-compact","explain 3000\n")
+        actual=ordinary["lines"][0]["text"]
+        for n in expected:
+            assert actual.count(f"mem128[entry_rsp+{n}]")==1,ordinary
+            assert "movdqu" in " ".join(r["text"] for r in raw["lines"]),raw
+        assert actual.count("entry_rsp")==len(expected),ordinary
+        assert all("entry_rsp" not in row["text"] for a in (terse,detailed,raw) for row in a["lines"]),(terse,detailed,raw)
+
+
+def check_entry_load_lists(exe, root):
+    from test_native_elf_split import framed
+
+    # The original sequence remains one MoveList row. A neighboring local,
+    # unknown frame epoch, or distinct base must not partly rebase the list.
+    qword_stores = "48 89 07 48 89 4f 08 48 89 57 10"
+    dword_stores = "89 07 89 4f 04 89 57 08"
+    standard = "48 8b 44 24 20 48 8b 4c 24 28 48 8b 54 24 30"
+    layout = (
+        ("incoming-qwords", "", standard, qword_stores, "rax,rcx,rdx", "32..48", "8..24"),
+        ("descending-qwords", "", "48 8b 44 24 30 48 8b 4c 24 28 48 8b 54 24 20",
+         qword_stores, "rax,rcx,rdx", "48..32", "24..8"),
+        ("incoming-dwords", "", "8b 44 24 20 8b 4c 24 24 8b 54 24 28",
+         dword_stores, "eax,ecx,edx", "32..40", "8..16"),
+        ("mixed-local", "", "48 8b 44 24 10 48 8b 4c 24 18 48 8b 54 24 20",
+         qword_stores, "rax,rcx,rdx", "16..32", ""),
+        ("call-barrier", "e8 47 00 00 00", standard,
+         qword_stores, "rax,rcx,rdx", "32..48", ""),
+        ("frame-alias", "49 89 e3", "49 8b 43 20 49 8b 4b 28 49 8b 53 30",
+         qword_stores, "rax,rcx,rdx", "32..48", ""),
+    )
+    for name, prefix, reads, stores, names, old, new in layout:
+        path = root/(name+".elf")
+        body = bytes.fromhex("48 83 ec 18 "+prefix+" "+reads+" "+stores+" 48 83 c4 18 c3")
+        path.write_bytes(framed([(0x1000,b"\xc3",""), (0x1020,body,""), (0x1070,b"\xc3","")]))
+        def session(mode, q):
+            return list(map(json.loads,subprocess.check_output([exe,path,mode,"--gpu=off"],
+                input=q.encode(),timeout=20).splitlines()))
+        full, first, mid, tail, raw, detail, again = session("--session",
+            "explain 1020 40\nexplain 1020 2\nnext\nnext\nfunction-asm 1020 40\ndecompile 1020 40\nexplain 1020 40\n")
+        terse, = session("--session-compact", "explain 1020 40\n")
+        def body_text(a):
+            return "\n".join(r["text"] for r in a["lines"])
+        assert full==again and not full["limited"], (name,full,again)
+        ordinary=body_text(full)
+        stack_reg="r11" if name=="frame-alias" else "rsp"
+        expected=names+"=["+(f"entry_rsp+{new}" if new else f"{stack_reg}+{old}")+"]"
+        assert expected in ordinary and ordinary.count("entry_rsp")==bool(new), (name,full)
+        assert names+f"=[{stack_reg}+{old}]" in body_text(terse), (name,terse)
+        assert "[rdi+0.." in ordinary and "entry_rsp" not in body_text(raw)+body_text(detail), (name,raw,detail)
+        assert first["limited"] and first["next_skip"]==2 and mid["limited"] and mid["next_skip"]==4, (name,first,mid)
+        assert not tail["limited"], (name,tail)
+        assert "\n".join(map(body_text,(first,mid,tail)))==ordinary, (name,first,mid,tail)
+        ip=0x1024+len(bytes.fromhex(prefix))
+        raw_map={r["rva"]:r["text"] for r in raw["lines"]}
+        stride=len(bytes.fromhex(reads))//3
+        for n,dst in enumerate(names.split(",")):
+            assert raw_map[ip+n*stride].startswith(f"mov {dst}, [{stack_reg}"), (name,raw)
+
+
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as tmp:
         check(Path(sys.argv[1]).resolve(), Path(tmp))
         check_origin(Path(sys.argv[1]).resolve(), Path(tmp))
+        check_entry_stack_reads(Path(sys.argv[1]).resolve(), Path(tmp))
+        check_grouped_entry_stack_reads(Path(sys.argv[1]).resolve(), Path(tmp))
+        check_entry_vector_read_coordinates(Path(sys.argv[1]).resolve(), Path(tmp))
+        check_entry_load_lists(Path(sys.argv[1]).resolve(), Path(tmp))
     print("[PASS] native ELF mapping, symbols, calls, xrefs, SysV and sparse offsets")
