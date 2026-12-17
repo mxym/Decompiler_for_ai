@@ -628,6 +628,47 @@ def check_literal_returns(exe, root):
     assert "r8d=7" in text(noted) and "return r8 // copy result" in text(noted), noted
 
 
+def check_register_bit_updates(exe, root):
+    path = root/"bit-updates.dll"
+    # Exact Win64 function extents, no Project or debug info. The dummy
+    # loader entry is separate from every leaf under test.
+    cases = (
+        "48 89 c8 48 0f ba e8 05 c3",           # Set bit 5, wide.
+        "48 89 c8 48 83 c8 20 c3",              # Same result via OR.
+        "49 89 ca 49 0f ba ea 45 4c 89 d0 c3", # Same value via R10 and modulo 64.
+        "89 c8 0f ba f0 25 c3",                 # Clear bit 5 in EAX, modulo 32.
+        "89 c8 83 e0 df c3",                    # Same result via AND.
+        "48 89 c8 48 0f ba e8 05 0f 92 c1 0f b6 c1 c3",
+        "48 89 c8 48 0f ba e8 05 eb 03 31 c0 c3 0f 92 c1 0f b6 c1 c3",
+        "48 89 c8 48 0f ab d0 c3",              # Register-selected bit.
+        "48 0f ba 29 05 48 8b 01 c3",           # Destination is memory.
+        "48 89 c8 66 0f ba e8 05 c3",           # Partial destination.
+    )
+    data, (_, *sites) = program([b"\xc3", *(bytes.fromhex(case) for case in cases)])
+    path.write_bytes(data)
+    for i, site in enumerate(sites):
+        # A three-instruction ordinary reply may legitimately prefer
+        # assembly to its longer ABI-qualified expression. Verify the
+        # value through the existing decompile mode, not a cost override.
+        reply, raw = run(exe, path, [f"decompile {site:x}", f"function-asm {site:x}"])
+        body = text(reply)
+        if i < 5:
+            expected = "return u64(arg1 | 32);" if i < 3 else "return u32(arg1 & 0xffffffdf);"
+            returns = [line.strip() for line in body.splitlines() if line.lstrip().startswith("return ")]
+            assert returns == [expected] and not reply["limited"], (i, reply)
+        elif i in (5, 6):
+            # SETB observes the old bit in CF, including across JMP.
+            assert "bts " in body and "setb " in body, (i, reply)
+            read = site+(8 if i==5 else 13)
+            assert next(row["text"] for row in raw["lines"] if row["rva"]==read).startswith("setb "), raw
+        else:
+            assert "bts " in body, (i, reply)
+        if i not in (1, 4):
+            edit_ip = site + (0 if i==8 else 2 if i==3 else 3)
+            op = "btr " if i==3 else "bts "
+            assert next(row["text"] for row in raw["lines"] if row["rva"]==edit_ip).startswith(op), raw
+
+
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as tmp:
         check(Path(sys.argv[1]).resolve(), Path(tmp))
@@ -643,4 +684,5 @@ if __name__ == "__main__":
         check_live_copies(Path(sys.argv[1]).resolve(), Path(tmp))
         check_literal_returns(Path(sys.argv[1]).resolve(), Path(tmp))
         check_vector_temporaries(Path(sys.argv[1]).resolve(), Path(tmp))
+        check_register_bit_updates(Path(sys.argv[1]).resolve(), Path(tmp))
     print("[PASS] typed terminal results and preserved return addresses")
