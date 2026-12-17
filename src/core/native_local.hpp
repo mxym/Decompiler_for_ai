@@ -110,6 +110,10 @@ struct OriginScan {
     std::uint64_t zero_bits = 0;
     bool select_literal_complement = false;
     bool possible_return = false;
+    // Opt-in only for the existing compare-time first-write child.
+    bool allow_compare_call_origin = false;
+    bool capture_compare_call = false;
+    std::uint32_t compare_call_at = UINT32_MAX;
     bool expand_select = true;
     bool expand_operands = true;
     bool join_call_inputs = true;

@@ -2840,6 +2840,10 @@ NativeAnswer FlowSession::local(FlowRange range, std::uint32_t target, NativeMod
         g.code.partial.empty() && !g.code.overlapping && !g.code.resume &&
         g.code.call_entries.empty() && g.code.jumps.empty() && g.code.switches.empty();
     source.allow_unambiguous_local_sources=source.allow_owned_stack_witness && !g.local_call_entry_possible;
+    source.allow_compare_call_origin=mode==NativeMode::Origin && function_entry &&
+        g.code.partial.empty() && !g.code.overlapping && !g.code.resume && !g.local_call_entry_possible &&
+        g.code.call_entries.empty() && g.code.jumps.empty() && g.code.switches.empty() &&
+        state->image.is_elf() && state->image.sysv_abi() && !state->image.go_code(range.start);
     OriginScan::RhsAddress rhs_address;
     if (mode==NativeMode::Origin && !vector && function_entry && reached && !join &&
         g.code.partial.empty() && !g.code.overlapping && !g.code.resume &&

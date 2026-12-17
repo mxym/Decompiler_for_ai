@@ -1765,6 +1765,7 @@ bool trace_input(NativeAnswer &out,const Image &image,std::uint32_t entry,std::u
     if (parent_scan) {
         arm.context=parent_scan->context;
         arm.join_call_inputs=parent_scan->join_call_inputs;
+        arm.allow_compare_call_origin=parent_scan->allow_compare_call_origin;
         arm.callee_entry=parent_scan->callee_entry;
         arm.expand_comparison=parent_scan->expand_comparison;
     }
@@ -2225,7 +2226,8 @@ void shifted_inputs(NativeAnswer &out, const Image &image, const Instruction &op
 // CMOV consumes flags and data from different points. If a compared
 // register was reused, show its definition at CMP, before the later write.
 void comparison_inputs(const Decoder &decoder,const Image &image,std::uint32_t entry,
-                       std::span<const std::uint32_t> prior,bool reaches_entry,NativeLine &flags) {
+                       std::span<const std::uint32_t> prior,bool reaches_entry,NativeLine &flags,
+                       bool capture_compare_call) {
     if (prior.empty() || prior.back()==flags.rva) return;
     const auto at=std::find(prior.rbegin(),prior.rend(),flags.rva);
     Instruction compare;
@@ -2250,10 +2252,19 @@ void comparison_inputs(const Decoder &decoder,const Image &image,std::uint32_t e
         const auto name=ZydisRegisterGetString(reg);
         OriginScan source;
         source.first_write_only=true;
+        source.capture_compare_call=capture_compare_call && image.is_elf() && image.sysv_abi() &&
+            (reg==ZYDIS_REGISTER_EAX || reg==ZYDIS_REGISTER_RAX);
         const auto path=prior.first(at.base()-prior.begin()-1);
         auto value=local_query(image,NativeMode::Origin,entry,flags.rva,name,1,path,reaches_entry,&source);
-        if (source.uncertain || value.lines.empty() || source.assumptions.callee_save) continue;
+        if (value.lines.empty() || source.assumptions.callee_save) continue;
         const auto &row=value.lines.front();
+        if (source.uncertain) {
+            if (source.possible_return && source.compare_call_at==row.rva && row.rva!=UINT32_MAX &&
+                value.lines.size()==1 && !value.limited && value.error.empty())
+                flags.text+=" ; "+std::string(name)+" at compare: after call +0x"+hex_rva(row.rva)+
+                            " (value unresolved)";
+            continue;
+        }
         flags.text+=" ; "+std::string(name)+" at compare: +0x"+hex_rva(row.rva)+" "+row.text;
     }
 }
@@ -2292,7 +2303,9 @@ void select_sources(NativeAnswer &out,const Decoder &decoder,const Image &image,
         if (auto flags=flag_producer(image,item.ins,prior,check_zero ? &zero : nullptr)) {
             outer_flags=true;
             if (zero.proven) zero_at=flags->rva;
-            comparison_inputs(decoder,image,entry,prior,reaches_entry,*flags);
+            comparison_inputs(decoder,image,entry,prior,reaches_entry,*flags,
+                origin && origin->allow_compare_call_origin && !origin->callee_entry &&
+                !origin->operand_inputs && origin->join_call_inputs);
             flags->text.insert(0,"flags: ");
             append_input(out,std::move(*flags),limit);
         }
@@ -3744,6 +3757,7 @@ static NativeAnswer local_query_body(const Image &image, NativeMode mode, std::u
     } rhs;
     std::optional<std::uint32_t> rotate_next;
     unsigned rotate_left=8;
+    auto compare_next=origin && origin->capture_compare_call ? use : UINT32_MAX;
     auto unresolved_rotate=[&] {
         if (origin) origin->uncertain=true;
         out.scope+="; additional sources unresolved";
@@ -3760,6 +3774,14 @@ static NativeAnswer local_query_body(const Image &image, NativeMode mode, std::u
             out.scope+="; earlier source unresolved";
             return out;
         }
+        const auto &compare_ins=item.ins;
+        const bool compare_adjacent=compare_next!=UINT32_MAX &&
+            std::uint64_t(previous)+compare_ins.length==compare_next;
+        if (compare_next!=UINT32_MAX) compare_next=compare_adjacent &&
+            !opaque(compare_ins) && compare_ins.meta.branch_type==ZYDIS_BRANCH_TYPE_NONE &&
+            compare_ins.meta.category!=ZYDIS_CATEGORY_COND_BR &&
+            compare_ins.meta.category!=ZYDIS_CATEGORY_UNCOND_BR &&
+            compare_ins.meta.category!=ZYDIS_CATEGORY_RET ? previous : UINT32_MAX;
         // Observe the RHS address only while following the original lhs
         // trace. A discontinuity or alias write cannot supply a definition.
         if (rhs.base!=ZYDIS_REGISTER_NONE) {
@@ -3998,7 +4020,15 @@ static NativeAnswer local_query_body(const Image &image, NativeMode mode, std::u
             if (effect==CallEffect::Preserved || effect==CallEffect::Convention) continue;
             if (root==ZYDIS_REGISTER_RAX) {
                 if (effect!=CallEffect::DefinedReturn) {
-                    if (origin) origin->possible_return=origin->uncertain=true;
+                    if (origin) {
+                        origin->possible_return=origin->uncertain=true;
+                        if (compare_adjacent && origin->capture_compare_call && origin->first_write_only &&
+                            item.ins.mnemonic==ZYDIS_MNEMONIC_CALL && item.ins.length==5 &&
+                            item.ins.meta.branch_type==ZYDIS_BRANCH_TYPE_NEAR && !item.ins.raw.prefix_count &&
+                            item.ins.operand_count_visible==1 && item.op[0].type==ZYDIS_OPERAND_TYPE_IMMEDIATE &&
+                            item.ins.raw.imm[0].is_relative)
+                            origin->compare_call_at=previous;
+                    }
                     out.scope+="; callee result unresolved";
                 }
                 if (out.lines.size() == limit) out.limited=true;

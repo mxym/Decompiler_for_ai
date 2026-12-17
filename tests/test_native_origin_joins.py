@@ -401,9 +401,48 @@ def check_joined_sign_source(exe, path):
 
 
 
+def check_compare_time_call_witness(exe, path):
+    from test_native_elf_split import framed
+
+    old=bytes.fromhex("8b0785f6740701f083ee0175f9c3")
+    cases={
+     "linear":("e83b00000085c0b8080000000f48c889c8c3",0x1012,0x1005,old),
+     "no_change":("e83b00000085c0ba080000000f48ca89c8c3",0x1012,0x1005,old),
+     "mixed":("85ff7405e83700000085c0b8080000000f48c889c8c3",0x1016,0x1009,old),
+     "changed_flags":("e83b00000085c0b80800000085d20f48c889c8c3",0x1014,0x1005,old),
+     "resolved":("e83b00000085c0b8080000000f48c889c8c3",0x1012,0x1005,bytes.fromhex("b807000000c3")),
+     "old_local":("e83b000000b80300000085c0b8080000000f48c889c8c3",0x1017,0x100a,old),
+     "debug_stop":("85ff7512e83700000085c0b8080000000f48c889c8c3cc",0x1016,0x1009,old),
+     "direct_jump":("e83b000000eb019085c0b8080000000f48c889c8c3",0x1015,0x1008,old),
+    }
+
+    for name, (machine,use,test,helper) in cases.items():
+        path.write_bytes(framed([(0x1000,bytes.fromhex(machine),""),(0x1040,helper,"")]))
+        q=f"origin {use-1:x},ecx"
+        answer,before,raw,again=session(exe,path,q,f"origin {test:x},eax",
+                                        "function-asm 1000",q)
+        assert answer==again and not answer["limited"], (name,answer,again)
+        notes=[r for r in answer["lines"] if "(value unresolved)" in r["text"]]
+        if name=="linear":
+            assert notes==[{"rva":0x1005,"text":"flags: test eax, eax ; eax at compare: after call +0x1000 (value unresolved)"}], answer
+            assert before["lines"][0]["rva"]==0x1000 and "callee result unresolved" in before["scope"], before
+            assert "additional sources unresolved" in answer["scope"], answer
+        else:
+            assert not notes,(name,answer)
+        if name=="debug_stop":
+            assert answer["scope"].endswith("partial: interrupt transfer"),answer
+        for row in raw["lines"]:
+            assert "at compare:" not in row["text"], raw
+        if name=="resolved":
+            assert any("at compare: +0x1000 call" in line["text"] for line in answer["lines"]), answer
+        if name=="old_local":
+            assert any("at compare: +0x1005 mov eax, 0x03" in line["text"] for line in answer["lines"]), answer
+
+
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as tmp:
         exe = Path(sys.argv[1]).resolve()
+        check_compare_time_call_witness(exe, Path(tmp)/"compare-time-call.elf")
         check_joined_sign_source(exe, Path(tmp)/"joined-sign-source.elf")
         check_inputs(exe, Path(tmp)/"inputs.dll")
         check_edges(exe, Path(tmp)/"transfers.bin")
