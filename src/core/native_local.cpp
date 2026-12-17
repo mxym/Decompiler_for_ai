@@ -353,6 +353,137 @@ struct CallWalk {
     std::array<std::uint32_t,4> entries;
     unsigned remaining=128;
 };
+// A small, query-local witness recorded from the original decoded operations.
+// It records physical read definitions that feed the result, not their values.
+struct LeafReads {
+    enum class Transfer : std::uint8_t { Load, Mov, Or, Multiply, ShiftLeft };
+    struct Step {
+        std::uint32_t ip;
+        std::int32_t displacement;
+        ZydisMnemonic mnemonic;
+        ZydisRegister reg;
+        Transfer transfer;
+        std::uint8_t dst,src,width,operand;
+    };
+    std::array<Step,12> trace;
+    unsigned touched=0,count=0,steps=0;
+    ZydisRegister base=ZYDIS_REGISTER_NONE;
+    bool valid=true;
+    static constexpr unsigned invalid=16;
+    static unsigned index(ZydisRegister reg) {
+        const auto root=parent(reg);
+        return root>=ZYDIS_REGISTER_RAX && root<=ZYDIS_REGISTER_R15 && root!=ZYDIS_REGISTER_RSP
+            ? unsigned(root-ZYDIS_REGISTER_RAX) : invalid;
+    }
+    static std::uint64_t low(unsigned bits) {
+        return bits==64 ? UINT64_MAX : (std::uint64_t{1}<<bits)-1;
+    }
+    bool add(std::uint32_t ip,const Instruction &op) {
+        if (++steps>12) return false;
+        const auto m=op.ins.mnemonic;
+        if (m==ZYDIS_MNEMONIC_RET || m==ZYDIS_MNEMONIC_NOP || m==ZYDIS_MNEMONIC_ENDBR64) return true;
+        if (op.ins.operand_count_visible!=2) return false;
+        const auto &to=op.op[0], &from=op.op[1];
+        if (to.type!=ZYDIS_OPERAND_TYPE_REGISTER || (to.size!=32 && to.size!=64) ||
+            !(to.actions&ZYDIS_OPERAND_ACTION_WRITE) || (to.actions&ZYDIS_OPERAND_ACTION_CONDWRITE)) return false;
+        const auto dst=index(to.reg.value);
+        if (dst==invalid) return false;
+        for (unsigned i=2;i<op.ins.operand_count;++i) {
+            const auto &v=op.op[i];
+            if (v.type!=ZYDIS_OPERAND_TYPE_REGISTER || v.reg.value!=ZYDIS_REGISTER_RFLAGS ||
+                (v.actions&ZYDIS_OPERAND_ACTION_MASK_READ)) return false;
+        }
+        auto step=Step{ip,0,m,to.reg.value,Transfer::Load,static_cast<std::uint8_t>(dst),0,
+                       static_cast<std::uint8_t>(to.size),static_cast<std::uint8_t>(from.size)};
+        if (from.type==ZYDIS_OPERAND_TYPE_MEMORY) {
+            const auto reg=from.mem.base;
+            const auto slot=index(reg);
+            const auto offset=from.mem.disp.value;
+            if ((m!=ZYDIS_MNEMONIC_MOV && m!=ZYDIS_MNEMONIC_MOVSX &&
+                 m!=ZYDIS_MNEMONIC_MOVZX && m!=ZYDIS_MNEMONIC_MOVSXD) ||
+                slot==invalid || (touched&(1u<<slot)) || op.ins.address_width!=64 || reg!=parent(reg) ||
+                from.mem.segment!=ZYDIS_REGISTER_DS || from.mem.index!=ZYDIS_REGISTER_NONE ||
+                (base!=ZYDIS_REGISTER_NONE && base!=reg) ||
+                !(from.actions&ZYDIS_OPERAND_ACTION_READ) || (from.actions&ZYDIS_OPERAND_ACTION_MASK_WRITE) ||
+                (from.size!=8 && from.size!=16 && from.size!=32 && from.size!=64) ||
+                from.size>to.size || (m==ZYDIS_MNEMONIC_MOV && from.size!=to.size) ||
+                offset<0 || offset>INT32_MAX) return false;
+            base=reg;
+            step.displacement=static_cast<std::int32_t>(offset);
+        } else if (from.type==ZYDIS_OPERAND_TYPE_REGISTER) {
+            const auto src=index(from.reg.value);
+            if (src==invalid || from.size!=to.size || !(from.actions&ZYDIS_OPERAND_ACTION_READ)) return false;
+            switch (m) {
+            case ZYDIS_MNEMONIC_MOV: step.transfer=Transfer::Mov; break;
+            case ZYDIS_MNEMONIC_OR: step.transfer=Transfer::Or; break;
+            case ZYDIS_MNEMONIC_IMUL: step.transfer=Transfer::Multiply; break;
+            default: return false;
+            }
+            step.src=static_cast<std::uint8_t>(src);
+        } else if (from.type==ZYDIS_OPERAND_TYPE_IMMEDIATE && m==ZYDIS_MNEMONIC_SHL) {
+            const auto shift=shift_count(op).masked;
+            if (!shift || shift>=to.size) return false;
+            step.transfer=Transfer::ShiftLeft;
+            step.operand=static_cast<std::uint8_t>(shift);
+        } else return false;
+        trace[count++]=step;
+        touched|=1u<<dst;
+        return true;
+    }
+    unsigned live_reads(unsigned result_width) const {
+        std::array<std::uint64_t,16> demand{};
+        demand[0]=low(result_width);
+        unsigned reads=0;
+        for (unsigned i=count;i;) {
+            const auto &s=trace[--i];
+            // A full 32-bit write clears high RAX-family bits. Only the bits
+            // demanded below its true write width can propagate to inputs.
+            const auto bits=demand[s.dst]&low(s.width);
+            demand[s.dst]=0;
+            if (!bits) continue;
+            switch (s.transfer) {
+            case Transfer::Load:
+                if ((bits&low(s.operand)) || s.mnemonic==ZYDIS_MNEMONIC_MOVSX ||
+                    s.mnemonic==ZYDIS_MNEMONIC_MOVSXD) reads|=1u<<i;
+                break;
+            case Transfer::Mov: demand[s.src]|=bits; break;
+            case Transfer::Or: demand[s.dst]|=bits; demand[s.src]|=bits; break;
+            case Transfer::Multiply: {
+                // Demand up to the most significant bit of the requested
+                // modulo-width product; higher factors cannot feed lower bits.
+                const auto prefix=low(std::bit_width(bits));
+                demand[s.dst]|=prefix;
+                demand[s.src]|=prefix;
+                break;
+            }
+            case Transfer::ShiftLeft: demand[s.dst]|=bits>>s.operand; break;
+            }
+        }
+        return reads;
+    }
+    void append(NativeAnswer &out,unsigned limit,std::uint32_t entry,unsigned result_width,
+                std::span<const OriginScan::OperandInput> inputs) const {
+        if (!valid || out.lines.size()>24) return;
+        const auto used=live_reads(result_width);
+        if (std::popcount(used)<2 ||
+            std::none_of(inputs.begin(),inputs.end(),[&](const auto &input) {return input.reg==base;})) return;
+        unsigned existing=0,missing=0;
+        for (unsigned n=0;n<count;++n) if (used&(1u<<n)) {
+            if (std::any_of(out.lines.begin(),out.lines.end(),[&](const auto &row) {return row.rva==trace[n].ip;}))
+                ++existing;
+            else
+                missing|=1u<<n;
+        }
+        if (!existing || out.lines.size()+std::popcount(missing)>limit) return;
+        for (unsigned n=0;n<count;++n) if (missing&(1u<<n)) {
+            const auto &r=trace[n];
+            auto text=std::string("callee operand: ")+ZydisMnemonicGetString(r.mnemonic)+" "+
+                ZydisRegisterGetString(r.reg)+", mem"+std::to_string(r.operand)+"["+ZydisRegisterGetString(base);
+            if (r.displacement) text+="+0x"+hex_rva(static_cast<std::uint32_t>(r.displacement));
+            out.lines.push_back({r.ip,std::move(text)+"]",entry});
+        }
+    }
+};
 struct CallSite {
     std::span<const std::uint32_t> caller;
     std::uint32_t ip;
@@ -364,6 +495,7 @@ struct CallSite {
     std::int64_t low_sp=0;
     bool returned=false,conditional=false;
     ReturnPaths *route=nullptr;
+    LeafReads *leaf_reads=nullptr;
     CallSite(std::span<const std::uint32_t> prefix,std::uint32_t call,bool from_entry,bool known_frame=false)
         : caller(prefix),ip(call),reaches_entry(from_entry),frame_entry(from_entry || known_frame) {}
 };
@@ -1001,6 +1133,8 @@ CallEffect call_effect(const Decoder &decoder,const Image &image,std::uint32_t i
         path[n]=body->start+off;
         if (!decoder.read(image,path[n],op) || op.ins.length>body->size-off || opaque(op.ins))
             return check_save ? CallEffect::Unproved : fallback;
+        if (site && site->leaf_reads && site->leaf_reads->valid)
+            site->leaf_reads->valid=site->leaf_reads->add(path[n],op);
         // Before a branch or nested call can fall back to the ABI, reject
         // any write observed before a full-width save, including aliases.
         if (needs_save) {
@@ -2717,6 +2851,11 @@ static NativeAnswer local_query_body(const Image &image, NativeMode mode, std::u
             }
             CallSite site(history.first(pos),previous,reaches_entry,origin && origin->callee_entry);
             if (origin && !nback) site.route=origin->return_path;
+            LeafReads leaf_reads;
+            if (origin && !origin->first_write_only && !origin->callee_entry && origin->expand_operands &&
+                root==ZYDIS_REGISTER_RAX && (wanted==ZYDIS_REGISTER_EAX || wanted==ZYDIS_REGISTER_RAX) &&
+                !site.route)
+                site.leaf_reads=&leaf_reads;
             const auto effect=call_effect(decoder,image,previous,item.ins,root,accumulator_bytes(wanted),&site);
             if (site.conditional && origin && origin->expand_returns && root!=ZYDIS_REGISTER_RAX &&
                 preserved_on_returns(decoder,image,item.ins,root,site)) continue;
@@ -2802,6 +2941,8 @@ static NativeAnswer local_query_body(const Image &image, NativeMode mode, std::u
                             stack_operand_input(out,decoder,image,begin,history,pos,reaches_entry,limit,*stack,std::move(operand),start,def,origin);
                         }
                     }
+                    if (incomplete && site.leaf_reads && !out.limited && !value.limited)
+                        leaf_reads.append(out,limit,site.path.front(),wanted==ZYDIS_REGISTER_EAX ? 32 : 64,operand_inputs);
                     if (source.partial_comparison) partial_input(out,origin);
                     out.limited|=value.limited;
                     if (out.limited || incomplete) return out;

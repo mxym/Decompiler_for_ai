@@ -572,8 +572,55 @@ def check_literal_out_store(exe, tmp):
                 assert observed == cold, (case, mode, observed, cold)
 
 
+def check_inline_operand_reads(exe, tmp):
+    # Both callers use one exact, unnamed SysV helper while their pointer
+    # sources differ. The helper has three distinct signed byte reads.
+    positive = bytes.fromhex("0f be 07 0f be 57 01 c1 e2 08 09 d0 "
+                             "0f be 57 02 c1 e2 10 09 d0 c3")
+    # The first two reads build only bits 32-63. The final OR writes EAX
+    # and kills those bits even though the earlier OR physically read RAX.
+    discarded = bytes.fromhex("48 0f be 07 48 c1 e0 20 48 0f be 57 01 48 c1 e2 20 "
+                              "48 09 d0 0f be 57 02 09 d0 c3")
+    starts = (0x1000, 0x1018, 0x1030)
+    targets = (0x1048, 0x1048, 0x1060)
+    rows = [(0x1048, positive, ""), (0x1060, discarded, "")]
+    for i, (start,target) in enumerate(zip(starts,targets)):
+        pre = bytes.fromhex("48 83 ec 08") + bytes.fromhex("48 89 d7" if i == 1 else "48 89 f7")
+        code = pre + jump(b"\xe8", start+len(pre), target) + bytes.fromhex("85 c0 48 83 c4 08 c3")
+        rows.append((start,code,""))
+    path = tmp / "inline-operand-reads.elf"
+    path.write_bytes(framed(rows))
+
+    commands = [f"origin {start+12:x},eax" for start in starts]
+    def query(order, mode):
+        r = subprocess.run([exe,path,mode,"--json","--gpu=off"], check=True,
+                           input=("\n".join(commands[i] for i in order)+"\n").encode(),
+                           capture_output=True, timeout=20)
+        assert not r.stderr, r.stderr
+        return [json.loads(x) for x in r.stdout.splitlines()]
+
+    normal = query((0,1,2), "--session")
+    for i, result in enumerate(normal):
+        assert result["lines"][0]["rva"]==starts[i]+7 and not result["limited"], result
+        assert f"entry {('rdx' if i==1 else 'rsi')}" in str(result), result
+        extra = [row for row in result["lines"] if row["text"].startswith("callee operand: ")]
+        if i==2:
+            assert not extra and "partial callee inputs" in result["scope"], result
+            assert not ({0x1060,0x1068} & {row["rva"] for row in result["lines"]}), result
+        else:
+            assert [row["rva"] for row in extra]==[0x1048,0x104b], result
+            assert [row["text"] for row in extra]==[
+                "callee operand: movsx eax, mem8[rdi]",
+                "callee operand: movsx edx, mem8[rdi+0x1]",
+            ], result
+            assert 0x1054 in {row["rva"] for row in result["lines"]}, result
+    assert query((2,1,0), "--session")[::-1] == normal
+    assert [r["lines"] for r in query((1,0,2), "--session-compact")] == [normal[i]["lines"] for i in (1,0,2)]
+
+
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as tmp:
         exe = Path(sys.argv[1]).resolve()
         run(exe, Path(tmp))
         check_literal_out_store(exe, Path(tmp))
+        check_inline_operand_reads(exe, Path(tmp))
