@@ -94,6 +94,13 @@ bool NativeSymbols::scalar_candidate(const Image &image) const {
            image.symbols.get()==this && image.pe.sections.size()<=(scalar_limit-64)/56;
 }
 
+bool NativeSymbols::checked_scalar_layout(const Image &image) {
+    std::call_once(scalar_once,[&] {
+        if (!scalar_layout(image)) scalar_rejected.store(true,std::memory_order_release);
+    });
+    return !scalar_rejected.load(std::memory_order_acquire);
+}
+
 std::optional<NativeSymbols::FileScalar> NativeSymbols::file_scalar(
     const Image &image,std::uint32_t rva,unsigned bits) {
     if (!scalar_candidate(image) || (bits!=32 && bits!=64)) return {};
@@ -106,13 +113,19 @@ std::optional<NativeSymbols::FileScalar> NativeSymbols::file_scalar(
     if (!exponent || exponent==(bits==32 ? 255u : 2047u)) return {};
     // A negative fast path is not proof of success. All eligible readers
     // must synchronize with the same completed check before using a value.
-    std::call_once(scalar_once,[&] {
-        if (!scalar_layout(image)) scalar_rejected.store(true,std::memory_order_release);
-    });
-    if (scalar_rejected.load(std::memory_order_acquire)) return {};
+    if (!checked_scalar_layout(image)) return {};
     auto literal=bits==32 ? finite_literal<float>(data) : finite_literal<double>(data);
     if (!literal) return {};
     return FileScalar{rva,bits,std::move(*literal)};
+}
+
+std::optional<NativeSymbols::FileBits> NativeSymbols::file_bits(
+    const Image &image,std::uint32_t rva,unsigned width) {
+    if (!scalar_candidate(image) || (width!=32 && width!=64)) return {};
+    const auto bytes=scalar_bytes(image,rva,width/8);
+    if (bytes.empty() || !checked_scalar_layout(image)) return {};
+    const auto value=width==32 ? value_at<std::uint32_t>(bytes.data()) : value_at<std::uint64_t>(bytes.data());
+    return FileBits{rva,width,value};
 }
 
 std::optional<Image::StringSpan> Image::string_span(std::uint32_t hit, bool wide) const {

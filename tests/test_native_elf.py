@@ -541,6 +541,76 @@ def check_scalar_compare_elf(exe, path, env, query):
         assert term in str(ordinary) and suffix not in str(ordinary), ordinary
 
 
+def check_file_bits_elf(exe, path, env, query):
+    def make(bits, consume="sign", *, relocated=False):
+        data = scalar_elf(bits)
+        mask = 1 << (bits-1)
+        struct.pack_into("<I" if bits == 32 else "<Q", data, 0x2010, mask)
+        # Same physical read in each variant. Its use is what changes.
+        code = bytes.fromhex("f3 0f 10 0d 08 10 00 00" if bits == 32 else
+                             "f3 0f 7e 0d 08 10 00 00")
+        scalar = bytes.fromhex("f3" if bits == 32 else "f2")
+        code += scalar + bytes.fromhex("0f 10 1f")   # lhs low element
+        code += scalar + bytes.fromhex("0f 10 16")   # rhs low element
+        if consume == "jump":
+            code += bytes.fromhex("eb 00")
+        if consume == "upper_source":
+            code += bytes.fromhex("0f 12 c1")       # xmm0.lo64 = xmm1.hi64, not the mask
+        else:
+            code += bytes.fromhex("0f 28 c1" if bits == 32 else "66 0f 28 c1")
+        if consume == "overwrite":
+            code += scalar + bytes.fromhex("0f 10 c2") # different low bits, old upper lanes not evidence
+        if consume == "partial_overwrite":
+            code += bytes.fromhex("f3 0f 10 c2")       # overwrite only low32 of an m64 source
+        code += bytes.fromhex("0f 57 c0" if consume == "zero" else "0f 55 c3")
+        if consume == "sign":
+            code += bytes.fromhex("0f 54 ca 0f 56 c1")
+        code += b"\xc3"
+        assert len(code) <= 32
+        data[0x1000:0x1000+len(code)] = code
+        for table in (0x400, 0x500):
+            struct.pack_into("<Q", data, table+24+16, len(code))
+        if relocated:
+            struct.pack_into("<Q", data, 0x2040, 0x2010)
+        return data
+
+    for bits in (32, 64):
+        suffix = f" /* file bits 0x{1 << (bits-1):x} */"
+        path.write_bytes(make(bits))
+        ordinary = query("--explain=1000")
+        body = "\n".join(row["text"] for row in ordinary["lines"]).splitlines()
+        load = "xmm1={f32[image+0x2010]}" if bits == 32 else "xmm1={mem64[image+0x2010],0}"
+        assert not ordinary["limited"] and body.count(load+suffix) == 1, ordinary
+        assert [s for s in body if "file " in s] == [load+suffix], ordinary
+        assert "xmm0=~xmm0&xmm3" in body and "xmm1&=xmm2" in body and "xmm0|=xmm1" in body, ordinary
+        raw = query("--function-asm=1000")
+        assert raw["lines"][0]["rva"] == 0x1000 and "file bits" not in str(raw), raw
+        assert raw["lines"][0]["text"].startswith("movss " if bits == 32 else "movq "), raw
+        input_commands = b"explain 1000 1\nasm @1 1\nexplain 1000\n"
+        fresh = subprocess.check_output([exe, path, "--session", "--gpu=off"],
+                                        input=input_commands, timeout=30, env=env)
+        first, asm, warm = map(json.loads, fresh.splitlines())
+        assert first["lines"] == [{"rva": 0x1000, "text": load+suffix}], first
+        assert asm["lines"][0]["rva"] == 0x1000 and warm == ordinary, (asm, warm)
+        compact = subprocess.check_output([exe, path, "--session-compact", "--gpu=off"],
+                                          input=b"explain 1000\n", timeout=30, env=env)
+        assert b"file bits" not in compact and b"0x2010" in compact, compact
+        assert "file bits" not in str(query("--decompile=1000"))
+
+        negatives = ("overwrite", "upper_source", "zero", "jump")
+        if bits == 64:
+            negatives += ("partial_overwrite",)
+        for consume in negatives:
+            path.write_bytes(make(bits, consume))
+            probe = query("--explain=1000")
+            assert "0x2010" in str(probe) and "file bits" not in str(probe), (consume, probe)
+        path.write_bytes(make(bits, relocated=True))
+        blocked = query("--explain=1000")
+        assert blocked["lines"][0]["text"] == ordinary["lines"][0]["text"].replace(suffix, ""), blocked
+        assert {k: v for k, v in blocked.items() if k != "lines"} == {
+            k: v for k, v in ordinary.items() if k != "lines"}, blocked
+
+
 def check(exe, root):
     path = root / "invoice.elf"
     env = dict(os.environ, DFA_CACHE=str(root / "cache"))
@@ -556,6 +626,7 @@ def check(exe, root):
 
     check_scalar_elf(exe, path, env, query)
     check_scalar_compare_elf(exe, path, env, query)
+    check_file_bits_elf(exe, path, env, query)
     for base in (0x400000, 0, 0x7ff700000000):
         path.write_bytes(image(base))
         assert query("--header")["entry_va"] == base + 0x1000

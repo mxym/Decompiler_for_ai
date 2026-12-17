@@ -12,6 +12,7 @@
 #include "native_leaf_slots.hpp"
 #include "native_use.hpp"
 #include "native_xref_decode.hpp"
+#include "native_xmm.hpp"
 #include <algorithm>
 #include <array>
 #include <charconv>
@@ -940,49 +941,80 @@ char vector_logic(ZydisMnemonic m);
 // decoded instruction. Stop on ANY other use of the same register, including
 // partial writes. A scalar move by itself need not be floating-point data.
 struct ScalarReads {
-    unsigned live=0;
+    unsigned live=0, direct=0;
     std::array<FunctionOp *,16> load{};
 
     void step(FunctionOp &op,bool head) {
-        if (head || op.non_branch_entry) live=0;
+        if (head || op.non_branch_entry) live=direct=0;
         const auto &ins=op.ins;
         const auto m=ins.mnemonic;
         const bool move=m==ZYDIS_MNEMONIC_MOVSS || m==ZYDIS_MNEMONIC_MOVSD;
-        if (!live && !move) return;
+        const bool low_move=m==ZYDIS_MNEMONIC_MOVD || m==ZYDIS_MNEMONIC_MOVQ;
+        if (!live && !move && !low_move) return;
         if (move) op.scalar_input=false;
+        if (move || low_move) op.bitwise_input=false;
         if (ins.encoding!=ZYDIS_INSTRUCTION_ENCODING_LEGACY ||
             (ins.attributes&(special_prefix|ZYDIS_ATTRIB_HAS_SEGMENT)) || !visible_data(ins) ||
             ins.meta.category==ZYDIS_CATEGORY_CALL || ins.meta.branch_type!=ZYDIS_BRANCH_TYPE_NONE ||
             op.no_return || (move && !scalar_transfer(op))) {
-            live=0;
+            live=direct=0;
             return;
         }
         if (m==ZYDIS_MNEMONIC_NOP) return;
         auto bits=scalar_compare_width(m);
         if (scalar_update(m) && ins.operand_count_visible==2) bits=op.ops[1].element_size;
-        if (!bits && !move && !whole_vector_move(m) && !vector_logic(m) && !can_lift(op)) {
-            live=0;
-            return;
+        const auto logic=vector_logic(m);
+        if (!bits && !move && !whole_vector_move(m) && !logic && !can_lift(op)) {
+            live=direct=0;
+            if (!low_move) return;
+        }
+
+        FunctionOp *copied=nullptr;
+        XmmWrite uses;
+        if (live && ins.operand_count_visible==2 && xmm_operand(op.ops[0]) && xmm_operand(op.ops[1]) &&
+            op.ops[0].size==128 && op.ops[1].size==128) {
+            const auto src=op.ops[1].reg.value-ZYDIS_REGISTER_XMM0;
+            if (xmm_full_copy(ins) && op.ops[0].actions==ZYDIS_OPERAND_ACTION_WRITE &&
+                op.ops[1].actions==ZYDIS_OPERAND_ACTION_READ && (live&(1u<<src)))
+                copied=load[src];
+            else if (logic && op.ops[0].reg.value!=op.ops[1].reg.value)
+                uses=xmm_write(ins,op.ops,15);
         }
         for (unsigned i=0;i<ins.operand_count_visible;++i) {
             const auto &v=op.ops[i];
             if (!xmm_operand(v)) continue;
             const unsigned id=v.reg.value-ZYDIS_REGISTER_XMM0;
             if (!(live&(1u<<id))) continue;
-            if (bits==load[id]->ops[1].size &&
+            const auto width=load[id]->ops[1].size;
+            if ((direct&(1u<<id)) && bits==width &&
                 (v.actions==ZYDIS_OPERAND_ACTION_READ || v.actions==ZYDIS_OPERAND_ACTION_READWRITE))
                 load[id]->scalar_input=true;
+            const unsigned needed=width==64 ? 3 : 1;
+            if (uses.known && !uses.masked && (uses.inputs[i]&needed)==needed)
+                load[id]->bitwise_input=true;
             live&=~(1u<<id);
+            direct&=~(1u<<id);
         }
-        if (!move || op.folded || op.names || ins.address_width!=64 || ins.raw.disp.size!=32) return;
+        if (copied) {
+            // Keep only the new location of an exact whole-register copy.
+            // Copies do not broaden the original typed-scalar consumer.
+            const auto id=op.ops[0].reg.value-ZYDIS_REGISTER_XMM0;
+            load[id]=copied;
+            live|=1u<<id;
+            return;
+        }
+        if ((!move && !low_move) || op.folded || op.names || ins.operand_count_visible!=2 ||
+            ins.address_width!=64 || ins.raw.disp.size!=32) return;
         const auto &dst=op.ops[0],&src=op.ops[1];
         if (!xmm_operand(dst) || dst.actions!=ZYDIS_OPERAND_ACTION_WRITE ||
-            src.type!=ZYDIS_OPERAND_TYPE_MEMORY || src.actions!=ZYDIS_OPERAND_ACTION_READ ||
-            src.mem.type!=ZYDIS_MEMOP_TYPE_MEM || src.mem.base!=ZYDIS_REGISTER_RIP ||
-            src.mem.index!=ZYDIS_REGISTER_NONE || src.mem.segment!=ZYDIS_REGISTER_DS) return;
+            src.type!=ZYDIS_OPERAND_TYPE_MEMORY || (src.size!=32 && src.size!=64) ||
+            src.actions!=ZYDIS_OPERAND_ACTION_READ || src.mem.type!=ZYDIS_MEMOP_TYPE_MEM ||
+            src.mem.base!=ZYDIS_REGISTER_RIP || src.mem.index!=ZYDIS_REGISTER_NONE ||
+            src.mem.segment!=ZYDIS_REGISTER_DS) return;
         const unsigned id=dst.reg.value-ZYDIS_REGISTER_XMM0;
         load[id]=&op;
         live|=1u<<id;
+        if (move) direct|=1u<<id;
     }
 };
 
@@ -5493,6 +5525,18 @@ NativeAnswer body_page(const Image &image, const FunctionCode &code, FunctionBod
                 if (auto at=xref::static_address(image,row.rva,row.op->ins,src))
                     if (auto value=image.symbols->file_scalar(image,*at,src.size))
                         line.text.append(" /* file ").append(value->literal).append(" */");
+            } else if (mode==NativeMode::Explain && !format.terse &&
+                       (row.kind==BodyRowKind::Statement || row.kind==BodyRowKind::Vector) &&
+                       row.op && row.op->bitwise_input && row.count==1 && row.compact_count==1 &&
+                       !row.compact_exit() && !row.compact_label && !image.project && image.is_elf() &&
+                       !row.op->names && image.symbols->scalar_candidate(image) &&
+                       !code.transfers.contains(row.rva)) {
+                const auto it=code.ops.find(row.rva);
+                if (it==code.ops.end() || &it->second!=row.op) return;
+                const auto &src=row.op->ops[1];
+                if (auto at=xref::static_address(image,row.rva,row.op->ins,src))
+                    if (auto value=image.symbols->file_bits(image,*at,src.size))
+                        line.text.append(" /* file bits 0x").append(hex_rva(value->value)).append(" */");
             } else if (mode==NativeMode::Explain && !format.terse && !image.project && image.is_elf() &&
                        (row.kind==BodyRowKind::Condition ||
                         (row.kind==BodyRowKind::Text && grouped && !body.file_compare_sets.empty()))) {
