@@ -107,13 +107,30 @@ def check(exe, root):
     for test, reg in (("84 c0", "al"), ("66 85 c0", "ax"), ("85 c0", "eax"), ("48 85 c0", "rax")):
         tail = test+" 74 05 b8 01000000 31 d2"
         full, brief = pe(end=tail, note="")
-        line = "if (call(+0x1000,edx=7,ecx=9)."+reg+") eax=1"
+        call = "call(+0x1000,edx=7,ecx=9)."+reg
+        line = "if ("+("(rax="+call+")" if reg=="rax" else call)+") eax=1"
         assert line in brief and brief.count("call(") == 1, brief
         assert "call(sub_1000, edx = 7, ecx = 9);" in full and ")."+reg not in full, full
         at = brief.splitlines().index(line)
         page, raw, again = run(exe, path, [f"explain 1010 1 {at}", "asm @1 5", "explain 1010 40"])
         assert page["lines"][0]["rva"] == 0x1014 and text(page) == line and text(again) == brief
         assert [v["text"].split()[0] for v in raw["lines"]][:4] == ["mov", "mov", "call", "test"]
+    # A full-width test still defines the physical result on both edges.
+    # The true arm may consume RAX, or just an EAX alias, before replacement.
+    for tail, body in (
+        ("74 03 48 89 c3", "if ((rax=call(+0x1000).rax)) rbx=rax"),
+        ("74 02 89 c3", "if ((rax=call(+0x1000).rax)) ebx=eax"),
+        ("75 03 48 89 c3", "if (!(rax=call(+0x1000).rax)) rbx=rax"),
+    ):
+        full, brief=pe("",end="48 85 c0 "+tail+" 31 c0",note="")
+        assert brief==body+"\neax=0\nret" and brief.count("call(")==1,(brief,full)
+        page, raw, again=run(exe,path,["explain 1010 1", "asm @1 3", "explain 1010 40"])
+        assert page["lines"]==[{"rva":0x1014,"text":body}],page
+        assert [v["rva"] for v in raw["lines"]]==[0x1014,0x1019,0x101c],raw
+        assert text(again)==brief,again
+    _, dead_predicate=pe("",end="48 85 c0 74 05 bb 01000000 31 c0",note="")
+    assert dead_predicate=="if (call(+0x1000).rax) ebx=1\neax=0\nret",dead_predicate
+
     # A copy cannot hide the physical result from a later read of any
     # RAX alias or from a RET that still returns it. A partial AL write
     # leaves AH live; a complete EAX overwrite is a true dead control.

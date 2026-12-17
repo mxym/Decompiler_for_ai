@@ -4131,9 +4131,17 @@ std::string projected_call(const Image &image,const FunctionCode &code,const Bod
         // the original call and move rather than suggesting it stayed old.
         if (copy && !dead_from(image,code,use.rva+read.ins.length,source.reg.value)) return {};
         value+="."+reg(source.reg.value)+evidence;
+        // A full-width physical zero test can keep the call folded
+        // without losing its RAX definition on either successor. Do not
+        // synthesize an EAX write or bind a nested decision expression.
+        const bool bind_rax=!copy && !expression && source.reg.value==ZYDIS_REGISTER_RAX &&
+            read.ins.mnemonic==ZYDIS_MNEMONIC_TEST &&
+            !dead_from(image,code,use.rva+read.ins.length,source.reg.value);
         // Keep a DLL separator inside the operand when the predicate
         // prefixes a logical negation. The address stays beside the call.
-        if (!copy && value.find('!')<open) {
+        if (bind_rax) {
+            value="(rax="+value+")";
+        } else if (!copy && value.find('!')<open) {
             value.insert(0,1,'(');
             value+=')';
         }
