@@ -1128,9 +1128,57 @@ def check_rsp_copy_after_balanced_tail(exe, path):
                 assert "unresolved" in scope, (name,response,pre)
 
 
+def check_legacy_xmm_qword_origin(exe, path):
+    from test_native_large_fields import elf
+
+    # Query an original m64 transfer; the prior m128 store supplies only
+    # one half and never claims the vector's current or entry value.
+    for name, pre, read, rest, reg, site, lane in (
+            ("high_disjoint", "0f 29 54 24 e8 c7 44 24 f8 00 00 00 00", "4c 8b 54 24 f0", "c3",
+             "r10", 0, "xmm2[64..127]"),
+            ("low_allocated", "48 83 ec 28 0f 29 6c 24 10 4d 8d 4b 01", "4c 8b 44 24 10", "48 83 c4 28 c3",
+             "r8", 4, "xmm5[0..63]"),
+            ("latest_before_xmm_write", "0f 29 54 24 e8 0f 29 5c 24 e8 66 0f ef db", "4c 8b 54 24 f0", "c3",
+             "r10", 5, "xmm3[64..127]"),
+            ("partial_overlap", "0f 29 54 24 e8 c6 44 24 f7 51", "4c 8b 54 24 f0", "c3", "r10", None, None),
+            ("scalar_overwrite", "0f 29 54 24 e8 48 89 74 24 f0", "4c 8b 54 24 f0", "c3", "r10", None, None),
+            ("unknown_alias", "0f 29 54 24 e8 89 0f", "4c 8b 54 24 f0", "c3", "r10", None, None),
+            ("mxcsr_barrier", "0f 29 54 24 e8 0f ae 5c 24 f8", "4c 8b 54 24 f0", "c3", "r10", None, None),
+            ("bypass", "85 ff 74 05 0f 29 54 24 e8", "4c 8b 54 24 f0", "c3", "r10", None, None),
+            ("changed_sp", "48 83 ec 28 0f 29 64 24 10 48 83 c4 08", "4c 8b 54 24 10", "48 83 c4 20 c3",
+             "r10", None, None),
+            ("dword_read", "0f 29 54 24 e8", "44 8b 54 24 f0", "c3", "r10d", None, None),
+            ("movups", "0f 11 54 24 e8", "4c 8b 54 24 f0", "c3", "r10", None, None)):
+        prefix, load, tail=map(bytes.fromhex,(pre,read,rest))
+        at=0x3000+len(prefix)
+        q=f"origin {at+len(load):x},{reg}"
+        path.write_bytes(elf(prefix+load+tail))
+        for compact in (False, True):
+            answer, raw, normal, detailed, warm=session(exe,path,q,"function-asm 3000 32",
+                "explain 3000","decompile 3000 32",q,compact=compact)
+            anchors={row["rva"]:row["text"] for row in raw["lines"]}
+            assert answer["lines"]==warm["lines"] and not answer["limited"], (name,answer,warm)
+            assert answer["lines"][0]=={"rva":at,"text":anchors[at]}, (name,answer)
+            assert not any("stack store:" in r["text"] for result in (raw,normal,detailed)
+                           for r in result["lines"]), (name,raw,normal,detailed)
+            if site is not None:
+                writer=0x3000+site
+                expected="stack store: "+anchors[writer]+" ; value: "+lane
+                assert answer["lines"][1:]==[{"rva":writer,"text":expected}], (name,answer)
+            else:
+                assert not any(" ; value: xmm" in r["text"] for r in answer["lines"]), (name,answer)
+                if name=="scalar_overwrite":
+                    assert answer["scope"]=="known predecessor path",answer
+                    assert answer["lines"][1:]==[{
+                        "rva":0x3005,
+                        "text":"stack store: "+anchors[0x3005]+" ; entry rsi (SysV integer arg2)",
+                    }],answer
+
+
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as tmp:
         exe = Path(sys.argv[1]).resolve()
+        check_legacy_xmm_qword_origin(exe, Path(tmp)/"legacy-xmm-qword.elf")
         check_pextrw_load_witness(exe, Path(tmp)/"pextrw-load-witness.elf")
         check_interleaved_scalar_reads(exe, Path(tmp)/"interleaved-qwords.elf")
         check_legacy_shuffle_sources(exe, Path(tmp)/"shuffle-sources.elf")

@@ -891,13 +891,15 @@ struct StackHistory {
         return covered==3 ? std::optional{word} : std::nullopt;
     }
     Definition find(unsigned pos,std::int64_t start,unsigned bits,bool reaches_entry,
-                    bool literal_calls=false,bool untyped_cover=false) const {
+                    bool literal_calls=false,bool untyped_cover=false,bool xmm_cover=false) const {
         const auto end=start+bits/8;
-        const auto sp=(literal_calls || untyped_cover) ? before[pos].sp : Frame::unknown;
+        const auto sp=(literal_calls || untyped_cover || xmm_cover) ? before[pos].sp : Frame::unknown;
         while (pos) {
             const auto &w=writes[--pos];
             if (literal_calls) literal_calls=before[pos].sp==sp && before[pos].entry_coordinates;
             if (untyped_cover) untyped_cover=before[pos].sp==sp;
+            if (xmm_cover) xmm_cover=before[pos].sp==sp && before[pos].entry_coordinates &&
+                                     !before[pos].assumes_call_frame;
             if (w.bytes<0) {
                 // Retain the unknown-write barrier for every other byte.
                 if (literal_calls && literals) for (unsigned i=0;i<literal_count;++i) {
@@ -927,7 +929,8 @@ struct StackHistory {
             if (start>=w.address && end<=w.address+w.bytes) {
                 if (w.source>=0) return {static_cast<int>(pos),0};
                 // Do not look behind a partial, unbounded, or overlapping store.
-                if (untyped_cover && w.bytes==32 && !w.stride_shift && before[pos].memory==w.address)
+                if (((untyped_cover && w.bytes==32) || (xmm_cover && w.bytes==16)) &&
+                    !w.stride_shift && before[pos].memory==w.address)
                     return {-1,0,false,{},static_cast<int>(pos)};
             }
             return {};
@@ -4975,8 +4978,16 @@ static NativeAnswer local_query_body(const Image &image, NativeMode mode, std::u
                         m==ZYDIS_MNEMONIC_MOV && bits==64 && width==64 && src.size==64 &&
                         src.mem.base==ZYDIS_REGISTER_RSP && src.mem.index==ZYDIS_REGISTER_NONE &&
                         src.mem.segment==ZYDIS_REGISTER_SS && stack->before[pos].sp!=Frame::unknown;
+                    const bool xmm_cover=ymm_cover && origin->allow_unambiguous_local_sources &&
+                        origin->expand_returns && reaches_entry && image.is_elf() && !image.go_code(begin) &&
+                        stack->before[pos].entry_coordinates && !stack->before[pos].assumes_call_frame &&
+                        !n && item.ins.encoding==ZYDIS_INSTRUCTION_ENCODING_LEGACY &&
+                        item.ins.operand_count==2 && item.ins.operand_count_visible==2 &&
+                        !(item.ins.attributes&ZYDIS_ATTRIB_HAS_SEGMENT) &&
+                        op.size==64 && op.actions==ZYDIS_OPERAND_ACTION_WRITE &&
+                        src.actions==ZYDIS_OPERAND_ACTION_READ;
                     const auto def=stack->find(pos,start,bits,reaches_entry && stack->before[pos].entry_coordinates,
-                                               literal_calls,ymm_cover);
+                                               literal_calls,ymm_cover,xmm_cover);
                     if (def.index<0 && def.untyped_cover<0 && !def.literal.bytes && !def.reached_start &&
                         origin && origin->allow_unambiguous_local_sources && reaches_entry &&
                         !origin->callee_entry && !origin->operand_inputs && !origin->stack_operands &&
@@ -5007,17 +5018,27 @@ static NativeAnswer local_query_body(const Image &image, NativeMode mode, std::u
                         const auto index=static_cast<unsigned>(def.untyped_cover);
                         const auto ip=history[index];
                         Instruction store;
-                        if (decoder.read(image,ip,store) && store.ins.mnemonic==ZYDIS_MNEMONIC_VMOVDQA &&
-                            store.ins.encoding==ZYDIS_INSTRUCTION_ENCODING_VEX && store.ins.address_width==64 &&
+                        if (decoder.read(image,ip,store) && store.ins.address_width==64 &&
                             store.ins.operand_count==2 && store.ins.operand_count_visible==2) {
                             const auto &dst=store.op[0], &value=store.op[1];
                             const auto lane=start-stack->writes[index].address;
-                            if (dst.type==ZYDIS_OPERAND_TYPE_MEMORY && dst.size==256 &&
+                            const bool ymm=store.ins.mnemonic==ZYDIS_MNEMONIC_VMOVDQA &&
+                                store.ins.encoding==ZYDIS_INSTRUCTION_ENCODING_VEX &&
+                                value.type==ZYDIS_OPERAND_TYPE_REGISTER &&
+                                value.reg.value>=ZYDIS_REGISTER_YMM0 && value.reg.value<=ZYDIS_REGISTER_YMM15 &&
+                                dst.size==256 && value.size==256 && lane>=0 && lane<=24 && lane%8==0;
+                            // A 64-bit reload uses the indicated half of this original
+                            // stack store, not the current value of its XMM register.
+                            const bool xmm=xmm_cover && store.ins.mnemonic==ZYDIS_MNEMONIC_MOVAPS &&
+                                store.ins.encoding==ZYDIS_INSTRUCTION_ENCODING_LEGACY &&
+                                !(store.ins.attributes&ZYDIS_ATTRIB_HAS_SEGMENT) &&
+                                value.type==ZYDIS_OPERAND_TYPE_REGISTER &&
+                                value.reg.value>=ZYDIS_REGISTER_XMM0 && value.reg.value<=ZYDIS_REGISTER_XMM15 &&
+                                dst.size==128 && value.size==128 && (lane==0 || lane==8);
+                            if ((ymm || xmm) && dst.type==ZYDIS_OPERAND_TYPE_MEMORY &&
                                 dst.actions==ZYDIS_OPERAND_ACTION_WRITE && dst.mem.type==ZYDIS_MEMOP_TYPE_MEM &&
                                 dst.mem.base==ZYDIS_REGISTER_RSP && dst.mem.index==ZYDIS_REGISTER_NONE &&
-                                dst.mem.segment==ZYDIS_REGISTER_SS && value.type==ZYDIS_OPERAND_TYPE_REGISTER &&
-                                value.reg.value>=ZYDIS_REGISTER_YMM0 && value.reg.value<=ZYDIS_REGISTER_YMM15 &&
-                                value.actions==ZYDIS_OPERAND_ACTION_READ && value.size==256 && lane>=0 && lane<=24 && lane%8==0) {
+                                dst.mem.segment==ZYDIS_REGISTER_SS && value.actions==ZYDIS_OPERAND_ACTION_READ) {
                                 if (out.lines.size()==limit) {out.limited=true; return out;}
                                 const auto low=std::to_string(lane*8), high=std::to_string(lane*8+63);
                                 evidence(ip,"stack store: "+decoder.format(store,image.pe.image_base+ip)+
