@@ -1142,6 +1142,51 @@ def check_multiple_exits(exe, path):
     assert "} while (v2!=0);" in text(output) and "do {;" not in text(output)
 
 
+def check_guarded_loaded_count(exe, path):
+    # The count is read once. The signed bypass dominates a second read,
+    # which must stay after that bypass even in the counted view.
+    def fixture(pre="8b 01 85 c0", branch=0x7e,
+                seed="83 e8 01 45 8b 10 4c 8d 4c 82 04 31 c0",
+                step="45 31 db 44 3b 12 41 0f 94 c3 48 83 c2 04 44 01 d8 49 39 d1"):
+        seed, step=bytes.fromhex(seed),bytes.fromhex(step)
+        return (bytes.fromhex(pre)+bytes([branch,len(seed)+len(step)+3])+seed+step+
+                bytes([0x75,(-len(step)-2)&255])+bytes.fromhex("c3 31 c0 c3"))
+
+    first=fixture()
+    alternate=fixture(pre="8b 01 83 f8 00",
+                      seed="8d 40 ff 45 8b 10 4c 8d 4c 82 04 31 c0 90")
+    negatives=[
+        fixture(branch=0x74),  # only zero, not the signed bypass
+        fixture(branch=0x7c),  # zero now reaches the do-while loop
+        fixture(seed="8b 01 83 e8 01 45 8b 10 4c 8d 4c 82 04 31 c0"),
+        fixture(seed="83 e8 01 45 8b 10 4c 8d 4c 82 08 31 c0"),
+        fixture(seed="83 e8 01 41 c7 00 00 00 00 00 45 8b 10 4c 8d 4c 82 04 31 c0"),
+        fixture(step="45 31 db 44 3b 12 41 0f 94 c3 48 83 c2 08 44 01 d8 49 39 d1"),
+    ]
+    ips=install(path,[first,alternate,*negatives])
+    expected="\n".join(("v1=mem32[arg1]","if (i32(v1) <= 0) return 0",
+                         "v2=mem32[arg3]","v3=0","v4=arg2","repeat v1 {",
+                         " (v3, v4) = (u32(v3 + (v2 == mem32[v4])), u64(v4 + 4))",
+                         "}","return v3"))
+    for ip,head,needle,cursor in zip(ips,(19,21),(9,10),(22,24)):
+        brief,full,paged,physical,raw,again=query(exe,path,[
+            f"explain {ip:x}",f"decompile {ip:x} 30",f"explain {ip:x} 1 5","asm @1 1",
+            f"function-asm {ip:x} 30",f"explain {ip:x}"])
+        assert text(brief)==text(again)==expected and not brief["limited"], brief
+        assert text(paged)=="repeat v1 {" and paged["lines"][0]["rva"]==ip+head, paged
+        assert physical["lines"][0]["rva"]==ip+head and text(physical)=="xor r11d, r11d", physical
+        original={row["rva"]:row["text"] for row in raw["lines"]}
+        assert original[ip]=="mov eax, [rcx]" and original[ip+needle]=="mov r10d, [r8]", raw
+        assert original[ip+cursor]=="cmp r10d, [rdx]" and len(original) in (17,18), raw
+        assert ("if (i32(v1) <= 0) return 0;\nv2=mem32[arg3];" in text(full) and
+                "v5=mem32[v4];" in text(full) and
+                "} while (u64(u64(arg2 + u64(u32(v1 - 1)) * 4) + 4) != v4);" in text(full)),full
+    rejected=query(exe,path,[f"explain {ip:x}" for ip in ips[2:]])
+    for row in rejected:
+        assert "repeat " not in text(row) and "} while (" in text(row),row
+    assert "return 0\nmem32[arg3]=0\nv2=mem32[arg3]" in text(rejected[4]),rejected[4]
+
+
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as folder:
         exe, path = Path(sys.argv[1]).resolve(), Path(folder)/"ssa.dll"
@@ -1165,3 +1210,4 @@ if __name__ == "__main__":
         check_multiple_latches(exe, path)
         check_reductions(exe, path)
         check_multiple_exits(exe, path)
+        check_guarded_loaded_count(exe,path)
