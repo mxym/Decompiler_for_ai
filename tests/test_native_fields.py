@@ -1280,6 +1280,53 @@ def check_gather_fields(exe, root):
             assert "gather read" not in str(unowned), unowned
 
 
+def check_vex_masked_stores(exe, root):
+    """Report the mask at each original store, not a full vector write."""
+    path = root/"masked_tail_stores.elf"
+    ps = "c4 e2 7d 2e 0f"
+    cases = [
+        ("different_masks", ps+" c4 e2 6d 2e 1f c5 fc 29 0f c3",
+         [(0, "arg1+0x0 write256; nominal width; masked write 8x32 {ymm0.sign} @+1030"
+              "; masked write 8x32 {ymm2.sign} @+1035; other write")],
+         [(0, "vmaskmovps [rdi], ymm0, ymm1"), (5, "vmaskmovps [rdi], ymm2, ymm3"),
+          (10, "vmovaps [rdi], ymm1")]),
+        ("same_register_new_value", ps+" c5 fd 76 c0 "+ps+" c5 fc 29 0f c3",
+         [(0, "arg1+0x0 write256; nominal width; masked write 8x32 {ymm0.sign} @+1030"
+              "; masked write 8x32 {ymm0.sign} @+1039; other write")],
+         [(0, "vmaskmovps [rdi], ymm0, ymm1"), (5, "vpcmpeqd ymm0, ymm0, ymm0"),
+          (9, "vmaskmovps [rdi], ymm0, ymm1")]),
+        ("xmm_qword_overlap", "c4 e2 e9 8e 5f 10 8b 47 14 c3",
+         [(0, "arg1+0x10 write128 overlap; nominal width/overlap; masked write 2x64 {xmm2.sign} @+1030"),
+          (6, "arg1+0x14 read32 overlap")],
+         [(0, "vpmaskmovq [rdi+0x10], xmm2, xmm3"), (6, "mov eax, [rdi+0x14]")]),
+        ("first_pass", "85 f6 74 0d c4 e2 f5 8e 07 48 83 c7 08 ff ce 75 f3 c3",
+         [(4, "arg1+0x0 write256; nominal width; masked write 4x64 {ymm1.sign} @+1034 (first pass)")],
+         [(4, "vpmaskmovq [rdi], ymm1, ymm0"), (9, "add rdi, 0x08")]),
+        ("load_only", "c4 e2 71 8c 1f c3", [(0, "arg1+0x0 read128")],
+         [(0, "vpmaskmovd xmm3, xmm1, [rdi]")]),
+        ("unmasked", "c5 fc 29 0f c3", [(0, "arg1+0x0 write256")], [(0, "vmovaps [rdi], ymm1")]),
+        ("unknown_base", "89 f7 "+ps+" c3", [], [(2, "vmaskmovps [rdi], ymm0, ymm1")]),
+    ]
+    for name, encoding, expected, instructions in cases:
+        code = bytes.fromhex(encoding)
+        data = framed()
+        data[0x230:0x230+len(code)] = code
+        struct.pack_into("<I", data, 0x334, len(code))
+        path.write_bytes(data)
+        cold, raw, body, warm = index_views(exe, path, "fields 1030", "function-asm 1030 32",
+                                            "explain 1030", "fields 1030")
+        assert cold == warm and not cold["limited"] and not raw["limited"], (name, cold, warm, raw)
+        assert cold["lines"] == [{"rva": 0x1030+off, "text": row} for off, row in expected], (name, cold)
+        assert ".sign}" not in str(body), (name, body)
+        by_rva = {row["rva"]: row["text"] for row in raw["lines"]}
+        assert all(by_rva[0x1030+off] == row for off, row in instructions), (name, raw)
+        if expected:
+            one, at = index_views(exe, path, "fields 1030 1", "asm @1 1")
+            assert one["lines"] == cold["lines"][:1], (name, one, cold)
+            anchor = 0x1030+expected[0][0]
+            assert at["lines"] == [{"rva": anchor, "text": by_rva[anchor]}], (name, at)
+
+
 def check_overlapping_extensions(exe, root):
     """Storage overlap is not uncertainty about a specific load opcode."""
     path = root/"overlapping_extensions.elf"
@@ -1612,6 +1659,7 @@ def check(exe, root):
     check_entry_index_addresses(exe, root)
     check_overlapping_extensions(exe, root)
     check_gather_fields(exe, root)
+    check_vex_masked_stores(exe, root)
     check_unique_entry_arms(exe, root)
     check_initial_full_width_addresses(exe, root)
     check_index_arithmetic(exe, root)

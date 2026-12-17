@@ -209,11 +209,11 @@ struct Stores {
     }
 };
 
-// A masked VMOVDQU has a nominal memory width, not a known count of
-// accessed bytes. Keep its K register and lane size tied to a single
-// instruction. Merge/zero describes the load destination, not a store.
+// A masked move has a nominal memory width, not a known count of
+// accessed bytes. Tie the mask and lane size to the original instruction.
+// Merge/zero describes the load destination, not a store.
 struct MaskedMoves {
-    struct Site { U32 ip; unsigned bits; Reg mask; bool write,zero; };
+    struct Site { U32 ip; unsigned bits; Reg mask; bool write,zero,vector_mask=false; };
     struct Group {
         std::array<Site,6> sites{};
         unsigned used=0,merge=0,zero=0,writes=0;
@@ -244,6 +244,33 @@ struct MaskedMoves {
         if (++count<=2) group.sites[group.used++]={ip,mem.element_size,mask.reg,write,zero};
     }
 
+    void add_vex_store(unsigned id,U32 ip,const FunctionOp &op) {
+        const auto &ins=op.ins;
+        if (ins.encoding!=ZYDIS_INSTRUCTION_ENCODING_VEX || ins.opcode_map!=ZYDIS_OPCODE_MAP_0F38 ||
+            ins.operand_count!=3 || ins.operand_count_visible!=3) return;
+        unsigned bits=0;
+        switch (ins.mnemonic) {
+        case ZYDIS_MNEMONIC_VMASKMOVPS: case ZYDIS_MNEMONIC_VPMASKMOVD: bits=32; break;
+        case ZYDIS_MNEMONIC_VMASKMOVPD: case ZYDIS_MNEMONIC_VPMASKMOVQ: bits=64; break;
+        default: return;
+        }
+        const auto &mem=op.ops[0],&mask=op.ops[1],&value=op.ops[2];
+        if (mem.type!=ZYDIS_OPERAND_TYPE_MEMORY || mem.mem.type!=ZYDIS_MEMOP_TYPE_MEM ||
+            mem.actions!=ZYDIS_OPERAND_ACTION_WRITE || mem.size!=ins.avx.vector_length ||
+            (mem.size!=128 && mem.size!=256) || mem.element_size!=bits ||
+            mem.element_count!=mem.size/bits) return;
+        const auto vector=[&](const auto &v) {
+            if (v.type!=ZYDIS_OPERAND_TYPE_REGISTER || v.actions!=ZYDIS_OPERAND_ACTION_READ ||
+                v.size!=mem.size || v.element_size!=bits || v.element_count!=mem.element_count) return false;
+            return ZydisRegisterGetClass(v.reg.value)==(mem.size==128 ? ZYDIS_REGCLASS_XMM : ZYDIS_REGCLASS_YMM);
+        };
+        if (!vector(mask) || !vector(value)) return;
+        auto &g=observations[id];
+        // Repeated use of a vector register is not the same mask value.
+        // Keep the same bounded physical-site inventory as K-mask writes.
+        if (++g.writes<=2) g.sites[g.used++]={ip,bits,mask.reg.value,true,false,true};
+    }
+
     void append(std::string &text,unsigned id,const Field &f) const {
         const auto it=observations.find(id);
         if (it==observations.end()) return;
@@ -254,7 +281,7 @@ struct MaskedMoves {
             text+=s.write ? "; masked write " : "; masked read ";
             text+=std::to_string(f.bits/s.bits)+"x"+std::to_string(s.bits)+" {";
             text+=ZydisRegisterGetString(s.mask);
-            text+="}";
+            text+=s.vector_mask ? ".sign}" : "}";
             if (!s.write) text+=s.zero ? " dst-zero" : " dst-merge";
             text+=" @+"+hex_rva(s.ip);
         }
@@ -2614,7 +2641,7 @@ struct Project::ConditionalFields {
         });
     }
 
-    void collect(Field &f,const Path &path) {
+    void collect(Field &f,const Path &path,const MaskedMoves &masked,unsigned id) {
         if (!f.label.empty() || f.storage || f.compress_mask!=ZYDIS_REGISTER_NONE) return;
         auto &seen=known[{path.address(),f.delta,f.bits}];
         const unsigned observed=unsigned(f.read!=0)+2u*unsigned(f.write!=0);
@@ -2631,7 +2658,12 @@ struct Project::ConditionalFields {
         }
         if (!(added&2)) { f.write=0; f.first_write=Missing; }
         f.ip=std::min(f.first_read,f.first_write);
-        rows.push_back({f.ip,note(f,path)+(probe==Probe::Initial ? " (first pass)" : " (if saved args intact)")});
+        auto text=note(f,path);
+        // Only the new write evidence of this paid first pass can carry
+        // its local vector-mask sites. Stable observations remain intact.
+        if (probe==Probe::Initial && f.write && f.bits>=128) masked.append(text,id,f);
+        text+=probe==Probe::Initial ? " (first pass)" : " (if saved args intact)";
+        rows.push_back({f.ip,std::move(text)});
     }
 
     // Definite observations retain their order and count. Each probe
@@ -3392,6 +3424,9 @@ void Project::bind_fields(const Image &image,U32 entry,FunctionCode &code,const 
             else if (added && within) field.label+="["+displacement(within)+"]";
             if (!replay && !via && !go && !named && path.root && ptr.path<=inputs.size() && v.size>=128)
                 masked.add(pos->second,ip,op,i);
+            if (!i && writes && v.size>=128 && ins.encoding==ZYDIS_INSTRUCTION_ENCODING_VEX &&
+                extra && !listing && untyped_body && sysv && image.is_elf() && (!replay || initial) && !named)
+                masked.add_vex_store(pos->second,ip,op);
             field.ip=std::min(field.ip,ip);
             field.read+=reads;
             field.write+=writes;
@@ -3774,7 +3809,7 @@ void Project::bind_fields(const Image &image,U32 entry,FunctionCode &code,const 
             ++field.read;
             field.uses.observe(cas->ip,code.ops.at(cas->ip),0);
         }
-        if (loop || (extra && extra->retry_homes)) extra->collect(field,paths[field.path]);
+        if (loop || (extra && extra->retry_homes)) extra->collect(field,paths[field.path],masked,id);
         if (replay) continue;
         const auto &path=paths[field.path];
         auto text=note(field,path,overlap_sites && field.path<=inputs.size() && path.root);
