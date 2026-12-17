@@ -1992,6 +1992,68 @@ static std::string call_literal(const FunctionCode::KnownCall &site,unsigned ind
     return value<1000 ? std::to_string(value) : "0x"+hex_rva(value);
 }
 
+std::string focused_call_copies(const Image &image,const FunctionCode &code,U32 call,
+                               std::span<const BodyRow *const> earlier) {
+    if (earlier.empty() || !image.is_elf() || !image.sysv_abi() || image.project) return {};
+    const auto layout=code.known_calls.find(call);
+    if (layout==code.known_calls.end()) return {};
+    const auto &w=layout->second;
+    if (!w.observed || !w.incomplete) return {};
+    const auto regs=slots(image);
+    auto it=code.ops.find(call);
+    if (it==code.ops.end()) return {};
+    std::array<std::string,6> values;
+    unsigned count=0,written=0;
+    for (unsigned fuel=0;fuel<8 && it!=code.ops.begin();++fuel) {
+        const auto &right=it->second;
+        const auto next=it->first;
+        if (right.incoming || right.non_branch_entry || right.remote_label) break;
+        const auto &[ip,op]=*--it;
+        const auto &ins=op.ins;
+        if (std::uint64_t(ip)+ins.length!=next || op.names ||
+            ins.encoding!=ZYDIS_INSTRUCTION_ENCODING_LEGACY || ins.address_width!=64 ||
+            code.transfers.contains(ip)) break;
+        // Accept only decoded one-byte NOPs here. They consume the same
+        // backward fuel and cannot carry a branch label across a copy.
+        if (ins.mnemonic==ZYDIS_MNEMONIC_NOP && ins.length==1 &&
+            ins.operand_count==0 && ins.operand_count_visible==0) continue;
+        if (ins.mnemonic!=ZYDIS_MNEMONIC_MOV || ins.operand_count!=2 ||
+            ins.operand_count_visible!=2) break;
+        const auto &a=op.ops[0],&b=op.ops[1];
+        if (a.type!=ZYDIS_OPERAND_TYPE_REGISTER || b.type!=ZYDIS_OPERAND_TYPE_REGISTER ||
+            a.actions!=ZYDIS_OPERAND_ACTION_WRITE || b.actions!=ZYDIS_OPERAND_ACTION_READ ||
+            (a.size!=32 && a.size!=64) || a.size!=b.size || !bit(a.reg.value) || !bit(b.reg.value)) break;
+        const auto dest=full(a.reg.value);
+        if (dest==ZYDIS_REGISTER_RSP || dest==ZYDIS_REGISTER_RBP) break;
+        const auto dst_bit=bit(dest);
+        if (written&dst_bit) continue;
+        written|=dst_bit;
+        const auto slot=std::ranges::find(regs,dest);
+        if (slot==regs.end()) continue;
+        const auto n=static_cast<unsigned>(slot-regs.begin()),m=1u<<n;
+        if (n>=w.count || !(w.inputs&m) || (w.bytes&m) || (w.words&m) ||
+            (w.wide&m ? 64 : 32)!=a.size || w.forwarded[n] ||
+            (w.literals && (w.literals->mask&m))) continue;
+        // A proof must be attached to its own old semantic row, rather
+        // than the raw address hidden by another group or transform.
+        if (std::none_of(earlier.begin(),earlier.end(),[&](const auto *row){
+            return row->rva==ip && row->op==&op && row->kind==BodyRowKind::Statement &&
+                row->count==1 && row->compact_count==1 && !row->has_action() &&
+                !row->compact_label && row->region==RegionForm::None;
+        })) continue;
+        values[n]=std::string(ZydisRegisterGetString(a.reg.value))+"="+
+            ZydisRegisterGetString(b.reg.value)+"@+0x"+hex_rva(ip);
+        ++count;
+    }
+    if (count<2) return {};
+    std::string out=" [prior ";
+    for (const auto &value:values) if (!value.empty()) {
+        if (!out.ends_with(' ')) out+=',';
+        out+=value;
+    }
+    return out+"]";
+}
+
 CallArgumentValues nearby_call_values(const Image &image,const FunctionCode &code,const BodyRow &call,
                                       std::span<const BodyRow *const> preceding,RenderStatement statement,
                                       unsigned &remaining) {

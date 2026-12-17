@@ -331,6 +331,66 @@ def check_explain_direct_call_page(exe, tmp):
 
 
 
+def check_focused_prior_copies(exe, tmp):
+    from test_native_elf_split import framed, jump
+
+    def ask(path, mode, site):
+        commands=("explain 1000","next","calls direct:1000","explain @1",
+                  "calls direct:1000","explain @1","calls direct:1000","explain @2",
+                  f"explain 1000 12 0 {site:x}")
+        result=subprocess.run([exe,path,mode,"--json","--gpu=off"],
+                              input=("\n".join(commands)+"\n").encode(),
+                              env=dict(os.environ,DFA_CACHE=str(Path(tmp)/"focused-copy-cache")),
+                              capture_output=True,check=True,timeout=20)
+        assert not result.stderr,result.stderr
+        rows=[json.loads(line) for line in result.stdout.splitlines()]
+        assert len(rows)==len(commands),rows
+        prev=None
+        for row in rows:
+            if row.pop("scope_ref",None)=="prev":
+                row["scope"]=prev
+            prev=row.get("scope")
+        return rows
+
+    entry,leaf=0x1000,0x10d0
+    cases=(("gap",2,4,b"",True), ("gap-three",3,4,b"",True),
+           ("first-page",1,4,b"",False), ("one-prior",2,5,b"",False),
+           ("overwritten",2,4,bytes.fromhex("6689df"),False),
+           ("alternate",2,3,b"",False))
+    for name,nops,repeats,overwrite,positive in cases:
+        prefix=bytes.fromhex("4883ec48")+b"".join(
+            bytes((0x83,0xc0,i,0x89,0x44,0x24,8)) for i in range(1,repeats+1))
+        if name=="alternate":
+            prefix+=bytes.fromhex("85d27404")  # JZ skips both copies.
+        edi,esi=entry+len(prefix),entry+len(prefix)+2
+        prefix+=bytes.fromhex("89cf89d6")+overwrite+b"\x90"*nops
+        site=entry+len(prefix)
+        body=prefix+jump(b"\xe8",site,leaf)+bytes.fromhex("4883c448c3")
+        # Both low32 inputs are read before a non-returning path. The
+        # physical layout is partial, not an ordered signature.
+        data=framed([(entry,body,""),(leaf,bytes.fromhex("01f789f8ebfe"),"")])
+        struct.pack_into("<QQ",data,64+56+32,0x100,0x100)
+        path=Path(tmp)/f"focused-copies-{name}.elf"
+        path.write_bytes(data)
+        suffix=f" [prior edi=ecx@+0x{edi:x},esi=edx@+0x{esi:x}]"
+        for mode in ("--session","--session-compact"):
+            old_first,old_next,listing,focused,relisted,again,_,bad,fragment=ask(path,mode,site)
+            assert listing==relisted and listing["lines"][0]["rva"]==site,listing
+            assert focused==again,(name,mode,focused,again)
+            assert "outside" in bad.get("error",""),bad
+            for reply in (old_first,old_next,listing,fragment):
+                assert all(" [prior " not in x["text"] for x in reply.get("lines",[])),reply
+            if not positive:
+                assert all(" [prior " not in x["text"] for x in focused["lines"]),focused
+                continue
+            prior="\n".join(x["text"] for x in old_first["lines"])
+            assert "edi=ecx" in prior and "esi=edx" in prior,old_first
+            assert sum(x["text"].count(suffix) for x in focused["lines"])==1,(name,mode,focused)
+            for row in focused["lines"]:
+                row["text"]=row["text"].replace(suffix,"")
+            assert focused==old_next,(name,mode,focused,old_next)
+
+
 def main():
     exe = Path(sys.argv[1]).resolve()
     with tempfile.TemporaryDirectory() as tmp:
@@ -343,6 +403,7 @@ def main():
         check_inline_assembly_scope(exe, tmp)
         check_distinct_direct_calls(exe, tmp)
         check_explain_direct_call_page(exe, tmp)
+        check_focused_prior_copies(exe, tmp)
         check_explain_cases(exe, Path(tmp), program)
 
         def query(*args):

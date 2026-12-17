@@ -5325,6 +5325,8 @@ NativeAnswer body_page(const Image &image, const FunctionCode &code, FunctionBod
     }
     // Select an already planned ordinary page, never an isolated
     // fragment that would discard the caller's argument preparation.
+    std::size_t focused_row=size;
+    std::string prior_call_copies;
     if (format.call_site!=UINT32_MAX && !first && limit && end && end<size && size<=4096) {
         const auto site=code.ops.find(format.call_site);
         if (site!=code.ops.end()) {
@@ -5348,6 +5350,13 @@ NativeAnswer body_page(const Image &image, const FunctionCode &code, FunctionBod
                     end=first+std::min(limit,size-first);
                     answer.preview_body_rows.reset();
                     answer.selected_page_skip=static_cast<std::uint32_t>(first);
+                    if (!row_at(found).has_action() && row_at(found).region==RegionForm::None) {
+                        std::array<const BodyRow *,8> earlier;
+                        const auto n=std::min(first,earlier.size());
+                        for (std::size_t k=0;k<n;++k) earlier[k]=&row_at(first-n+k);
+                        prior_call_copies=focused_call_copies(image,code,format.call_site,std::span(earlier).first(n));
+                        focused_row=found;
+                    }
                 }
             }
         }
@@ -5390,6 +5399,8 @@ NativeAnswer body_page(const Image &image, const FunctionCode &code, FunctionBod
                 calls.append(line.text,call,*action.op->direct);
             } else append(text);
         } else append(text);
+        if (i==focused_row && !prior_call_copies.empty() && text.starts_with("call ") && text.find('\n')==text.npos)
+            line.text+=prior_call_copies;
         if (notes) row_comments(*notes,code,line,i,size,[&](std::size_t j){return row_at(j).rva;},body.split_entry);
     }
     return answer;
