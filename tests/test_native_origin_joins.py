@@ -375,9 +375,36 @@ def check_packed_qword_sources(exe, path):
             assert all("64..127" in r["text"] for r in rows if r["text"].startswith("movdqu ")), answer
 
 
+def check_joined_sign_source(exe, path):
+    from test_native_large_fields import elf
+
+    for encoded, positive in (
+            ("8b0f b8 ffffffff 83f910 740b b801000000 d3e0 83e801 98 c3", "ax"),
+            ("8b0f b8 ffffffff 83f908 740d b801000000 d3e0 83e801 0fbec0 c3", "al"),
+            ("8b0f b8 ffffffff 83f910 740b b801000000 d3e0 83e801 90 c3", "")):
+        data=bytes.fromhex(encoded)
+        path.write_bytes(elf(data))
+        stop=0x3000+len(data)-1
+        q=f"origin {stop:x},eax"
+        reply,raw,warm=session(exe,path,q,"function-asm 3000",q)
+        assert reply==warm and not reply["limited"],(reply,warm)
+        assert reply["lines"][0]["text"]=="mov eax, 0xFFFFFFFF",reply
+        assert any(" source at +0x" in row for row in text(reply))==bool(positive),reply
+        if positive:
+            assert positive+" source at +0x3013" in reply["lines"][1]["text"],reply
+            assert [row["rva"] for row in reply["lines"][2:]]==[0x3013,0x3011,0x300c,0x3000],reply
+            assert all(row["text"].startswith("input: ") for row in reply["lines"][2:]),reply
+            first,middle,last=session(exe,path,q+" 2","next","next")
+            assert first["limited"] and middle["limited"] and not last["limited"],(first,middle,last)
+            assert first["lines"]+middle["lines"]+last["lines"]==reply["lines"],(first,middle,last,reply)
+        assert not any("source at" in row for row in text(raw)),raw
+
+
+
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as tmp:
         exe = Path(sys.argv[1]).resolve()
+        check_joined_sign_source(exe, Path(tmp)/"joined-sign-source.elf")
         check_inputs(exe, Path(tmp)/"inputs.dll")
         check_edges(exe, Path(tmp)/"transfers.bin")
         check_zero_copy_edge(exe, Path(tmp)/"zero-edge.elf")

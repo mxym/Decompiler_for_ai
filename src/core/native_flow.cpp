@@ -1096,11 +1096,12 @@ NativeAnswer branch_writers(const Graph &g,const Image &image,unsigned block,uns
 // A simple induction proof needs a single entry path and a single complete
 // path back to the header. A side entrance, nested loop or exhausted budget
 // falls through to ordinary reaching definitions.
-bool single_path(const Graph &g,unsigned from,unsigned to,bool function_entry,std::vector<std::uint32_t> &ips) {
+bool single_path(const Graph &g,unsigned from,unsigned to,bool function_entry,std::vector<std::uint32_t> &ips,
+                 unsigned maximum=128) {
     ips.clear();
     for (;;) {
         const auto &b=g.blocks[from];
-        if (b.last-b.first+1>128-ips.size()) return false;
+        if (b.last-b.first+1>maximum-ips.size()) return false;
         for (auto i=b.last+1;i>b.first;--i) ips.push_back(g.code.ops[i-1].ip);
         const auto pred=g.predecessors(from);
         if (from==to) {
@@ -1420,7 +1421,8 @@ struct DeferredLoad {
 // its own read, never at the later join. Show a chain only when each link
 // has a unique reaching definition all the way to a known function input.
 std::vector<NativeLine> joined_inputs(const Graph &g,const Image &image,std::uint32_t entry,std::string_view reg,
-                                     Definitions &defs,unsigned remaining,std::vector<DeferredLoad> &loads,unsigned offset) {
+                                     Definitions &defs,unsigned remaining,std::vector<DeferredLoad> &loads,unsigned offset,
+                                     bool owned) {
     struct Link {
         NativeLine row;
         std::string_view reg;
@@ -1516,18 +1518,75 @@ std::vector<NativeLine> joined_inputs(const Graph &g,const Image &image,std::uin
                          " (compare at +0x"+hex_rva(zero->test)+")";
         }
     }
+
+    // A narrow sign-extension can be the reaching writer without telling
+    // the analyst which byte/word reached that writer. Only replay the
+    // writer's own short, unique predecessor path, after the old budgeted
+    // results are fixed; never borrow a value from the sibling at the join.
+    if (owned && extra.empty() && (reg=="eax" || reg=="rax") && defs.lines.size()==2 &&
+        !defs.unknown && !defs.incoming && !g.has_calls && g.code.partial.empty() &&
+        !g.code.overlapping && !g.code.resume && !g.local_call_entry_possible &&
+        g.code.call_entries.empty() && g.code.jumps.empty() && g.code.switches.empty() &&
+        image.is_elf() && image.sysv_abi() && !image.go_code(entry) && remaining>=2) {
+        const auto &ops=g.code.ops;
+        const auto entry_block=g.block_at(entry);
+        constexpr unsigned room=5;
+        for (auto &writer:defs.lines) {
+            ZydisDecodedInstruction ins;
+            ZydisDecodedOperand args[ZYDIS_MAX_OPERAND_COUNT_VISIBLE];
+            if (!remaining) break;
+            --remaining;
+            if (!intel_decoder().read(image.at(writer.rva,true),ins,args) ||
+                ins.encoding!=ZYDIS_INSTRUCTION_ENCODING_LEGACY || ins.address_width!=64) continue;
+            std::string_view narrow;
+            if (ins.mnemonic==ZYDIS_MNEMONIC_CWDE && ins.length==1 && !ins.raw.prefix_count)
+                narrow="ax";
+            else if (ins.mnemonic==ZYDIS_MNEMONIC_MOVSX && ins.operand_count_visible==2 &&
+                (!ins.raw.prefix_count || (ins.raw.prefix_count==1 && (ins.raw.prefixes[0].value&0xf0)==0x40)) &&
+                args[0].type==ZYDIS_OPERAND_TYPE_REGISTER && args[0].reg.value==ZYDIS_REGISTER_EAX &&
+                args[0].actions==ZYDIS_OPERAND_ACTION_WRITE &&
+                args[1].type==ZYDIS_OPERAND_TYPE_REGISTER && args[1].actions==ZYDIS_OPERAND_ACTION_READ &&
+                (args[1].reg.value==ZYDIS_REGISTER_AL || args[1].reg.value==ZYDIS_REGISTER_AX))
+                narrow=ZydisRegisterGetString(args[1].reg.value);
+            if (narrow.empty() || entry_block==missing || !remaining) continue;
+            const auto at=std::lower_bound(ops.begin(),ops.end(),writer.rva,
+                [](const Op &step,std::uint32_t ip){return step.ip<ip;});
+            if (at==ops.end() || at->ip!=writer.rva) continue;
+            std::vector<std::uint32_t> path;
+            const auto owner=g.owner[static_cast<unsigned>(at-ops.begin())];
+            if (owner>=g.blocks.size() || !single_path(g,owner,entry_block,true,path,std::min<unsigned>(12,remaining))) continue;
+            remaining-=path.size();
+            const auto stop=std::find(path.begin(),path.end(),writer.rva);
+            if (stop==path.end() || stop==path.begin()) continue;
+            path.erase(stop,path.end());
+            OriginScan trace(g.origin);
+            auto input=local_query(image,NativeMode::Origin,entry,writer.rva,narrow,room,
+                                   std::span(path),true,&trace);
+            if (!input.error.empty() || input.limited || trace.uncertain || !trace.pending.empty() ||
+                trace.needs_operand_paths || trace.needs_stack_path || input.lines.size()<2 ||
+                input.lines.size()>room) continue;
+            if (std::ranges::any_of(input.lines,[&](const NativeLine &line){
+                return std::ranges::any_of(defs.lines,[&](const NativeLine &prior){return line.rva==prior.rva;});
+            })) continue;
+            writer.text+=" ; "+std::string(narrow)+" source at +0x"+hex_rva(input.lines.front().rva);
+            defs.assumptions.merge(trace.assumptions);
+            extra=std::move(input.lines);
+            break;
+        }
+    }
     return extra;
 }
 
 NativeAnswer join_origin(const Graph &g,const Image &image,unsigned header,std::uint32_t entry,
-                         std::string_view reg,bool known_entry,bool base,std::vector<DeferredLoad> &loads,unsigned offset) {
+                         std::string_view reg,bool known_entry,bool base,std::vector<DeferredLoad> &loads,unsigned offset,
+                         bool owned) {
     NativeAnswer out;
     std::vector<NativeLine> inputs;
     if (auto loop=loop_origin(g,image,header,entry,reg,known_entry)) out=std::move(*loop);
     else {
         unsigned remaining=512;
         auto defs=reaching_definitions(g,image,header,g.blocks[header].first,entry,reg,known_entry,remaining,nullptr,!base);
-        if (known_entry && !defs.bounded && remaining) inputs=joined_inputs(g,image,entry,reg,defs,remaining,loads,offset);
+        if (known_entry && !defs.bounded && remaining) inputs=joined_inputs(g,image,entry,reg,defs,remaining,loads,offset,owned && !base);
         out.lines=std::move(defs.lines);
         out.scope="reaching definitions at control-flow join";
         if (defs.bounded) out.scope+="; partial: predecessor search budget";
@@ -2823,7 +2882,8 @@ NativeAnswer FlowSession::local(FlowRange range, std::uint32_t target, NativeMod
     if (join && source.stack_read) loads.emplace_back().read=*source.stack_read;
     if (join && !source.pending.empty() && g.code.partial.empty()) {
         auto extra=join_origin(g,state->image,block,range.start,source.pending,function_entry,source.pending_base,
-                               loads,static_cast<unsigned>(result.lines.size()));
+                               loads,static_cast<unsigned>(result.lines.size()),
+                               source.allow_unambiguous_local_sources);
         result.scope=std::move(extra.scope);
         source.assumptions.note(result,state->image);
         for (auto &row : extra.lines) {
