@@ -1589,7 +1589,7 @@ void observed_calls(const Image &image,FunctionCode &code,FunctionBody &body,U32
         if (input.count>args.size() || (!input.count && !(input.encoded && input.resolved))) continue;
         auto site=prior==code.known_calls.end() ? FunctionCode::KnownCall{} : prior->second;
         site.count=input.count;
-        site.cutoff_entry32=0;
+        site.cutoff_entry32=site.cutoff_entry64=0;
         site.observed=true;
         site.prepared=definitions.prepared(call,input,args);
         const auto missing=input.required&~site.prepared;
@@ -1712,13 +1712,19 @@ void observed_calls(const Image &image,FunctionCode &code,FunctionBody &body,U32
             src.size=static_cast<ZyanU16>(input.encoded || (assigned&mask) ? widths[i] : 64u);
             src.reg.value=physical_register(args[i],src.size);
             bool unchanged_entry=false;
-            const bool cutoff_prefix=(input.cutoff_read32&mask) && !setup && site.incomplete &&
-                !open_caller && !op.incoming && !op.non_branch_entry && code.bound &&
-                !code.inferred && code.ops.begin()->first==entry && !(site.prepared&mask) && src.size>=32;
+            const bool cutoff_candidate=!setup && site.incomplete && !open_caller &&
+                !op.incoming && !op.non_branch_entry && code.bound && !code.inferred &&
+                code.ops.begin()->first==entry && !(site.prepared&mask);
+            const bool cutoff_32=cutoff_candidate && src.size>=32 && (input.cutoff_read32&mask);
+            const bool cutoff_64=cutoff_candidate && src.size==64 && (input.cutoff_read64&mask);
             const auto n=nearby.mask&mask ?
                 std::optional{nearby.values[i]&(src.size<64 ? (std::uint64_t{1}<<src.size)-1 : UINT64_MAX)} :
-                register_literal(image,code,call->first,src,straight_line,cutoff_prefix ? &unchanged_entry : nullptr);
-            if (cutoff_prefix && unchanged_entry && !n) site.cutoff_entry32|=mask;
+                register_literal(image,code,call->first,src,straight_line,
+                                 cutoff_32 || cutoff_64 ? &unchanged_entry : nullptr);
+            if (unchanged_entry && !n) {
+                if (cutoff_32) site.cutoff_entry32|=mask;
+                if (cutoff_64) site.cutoff_entry64|=mask;
+            }
             if (n) {
                 literals.values[i]=*n;
                 literals.mask|=mask;

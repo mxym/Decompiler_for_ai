@@ -19,7 +19,7 @@ struct CallInputs {
     // An unfinished frontier can carry further integer inputs.
     unsigned unresolved=0;
     // Physical low lanes from a locally budget-stopped primary entry walk.
-    std::uint8_t cutoff_read32=0;
+    std::uint8_t cutoff_read32=0,cutoff_read64=0;
     bool resolved=false;
     // A validated linkage name describes the full supported ABI layout.
     bool encoded=false;

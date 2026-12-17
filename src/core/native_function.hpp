@@ -232,7 +232,7 @@ struct FunctionCode {
         bool incomplete=false,sequence_setup=false;
         std::uint8_t inputs=0,prepared=0;
         std::uint8_t bytes=0,words=0;
-        std::uint8_t cutoff_entry32=0;
+        std::uint8_t cutoff_entry32=0,cutoff_entry64=0;
         std::shared_ptr<const Literals> literals;
     };
     std::map<std::uint32_t,KnownCall> known_calls;
@@ -354,6 +354,8 @@ struct FunctionBody {
     // Rows moved into a conditional keep their physical RVA and a
     // different indentation. The address-ordered view stays untouched.
     std::vector<BodyRow> alternatives;
+    // Sparse map from a chosen projected alternative to its physical E8.
+    std::vector<std::pair<std::size_t,std::uint32_t>> projected_entry_inputs;
     BodyRow &compact_at(std::size_t index) {
         return index<rows.size() ? rows[index] : alternatives[index-rows.size()];
     }

@@ -5118,6 +5118,14 @@ void compact_first_uses(const Image &image,const FunctionCode &code,FunctionBody
                     kept=next;
                 }
                 id=body.rows.size()+body.alternatives.size();
+                if (result_used && call.kind==BodyRowKind::ForwardCall && !call.compact_label &&
+                    !call.repeated_call) {
+                    const auto at=code.ops.find(call.rva);
+                    const auto proof=code.known_calls.find(call.rva);
+                    if (at!=code.ops.end() && &at->second==call.op && proof!=code.known_calls.end() &&
+                        proof->second.cutoff_entry64)
+                        body.projected_entry_inputs.emplace_back(id,call.rva);
+                }
                 body.alternatives.push_back({.rva=call.rva,.kind=BodyRowKind::Text,.saved_input=saved,
                     .indented=call.indented,.op=nullptr,.text=std::move(text)});
                 if (result_used) ++i;
@@ -5476,6 +5484,22 @@ NativeAnswer body_page(const Image &image, const FunctionCode &code, FunctionBod
             if (format.terse && mode==NativeMode::Explain && (row.kind==BodyRowKind::Text || row.conditional()))
                 append_block(line.text,part,!image.project);
             else line.text+=part;
+            if (!grouped || body.projected_entry_inputs.empty() || code.fragment ||
+                code.windowed || code.resume_rva || row.kind!=BodyRowKind::Text) return;
+            const auto id=body.compact_rows[i];
+            const auto proof=std::lower_bound(body.projected_entry_inputs.begin(),body.projected_entry_inputs.end(),
+                id,[](const auto &entry,std::size_t key){return entry.first<key;});
+            if (proof==body.projected_entry_inputs.end() || proof->first!=id || proof->second!=row.rva) return;
+            const auto call=code.known_calls.find(proof->second);
+            if (call==code.known_calls.end() || !call->second.cutoff_entry64) return;
+            constexpr std::string_view names[]={"rdi","rsi","rdx","rcx","r8","r9"};
+            auto separator=" /* in ";
+            for (unsigned slot=0;slot<std::size(names);++slot) {
+                if (!(call->second.cutoff_entry64&(1u<<slot))) continue;
+                line.text.append(separator).append(names[slot]).append("=entry.").append(names[slot]);
+                separator=",";
+            }
+            line.text.append(" */");
         };
         auto &action=brief_calls && row.has_action() ? body.compact_at(row.inline_action-1) : row;
         const auto fetch_add=mode==NativeMode::Explain ? locked_fetch_add(image,code,row) : std::string{};

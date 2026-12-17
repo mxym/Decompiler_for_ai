@@ -642,7 +642,7 @@ struct Probe {
     bool inconsistent_decode=false;
     FirstXmmRead first{};
 
-    unsigned cutoff_reads=0;
+    unsigned cutoff_reads=0,cutoff_addresses=0;
     bool local_cutoff=false;
     std::array<State,40> paths{};
     unsigned queued=0;
@@ -1415,8 +1415,22 @@ struct Probe {
                 if (r>=0 && (initial_args&(1u<<r)) && s.values[r].origin==r+1 &&
                     (s.values[r].bytes&15)==15) read32=1u<<r;
             }
+            unsigned read64=0;
+            if (cutoff_prefix && ins.address_width==64 &&
+                ins.mnemonic!=ZYDIS_MNEMONIC_LEA && !address_hint(ins)) {
+                for (unsigned i=0;i<ins.operand_count_visible;++i) {
+                    const auto &v=ops[i];
+                    if (v.type!=ZYDIS_OPERAND_TYPE_MEMORY || v.mem.type!=ZYDIS_MEMOP_TYPE_MEM ||
+                        !(v.actions&ZYDIS_OPERAND_ACTION_READ) || (v.actions&ZYDIS_OPERAND_ACTION_CONDREAD) ||
+                        v.mem.segment!=ZYDIS_REGISTER_DS) continue;
+                    const auto r=gpr_number(v.mem.base);
+                    if (r>=0 && (initial_args&(1u<<r)) && s.values[r].origin==r+1 &&
+                        s.values[r].bytes==255) read64|=1u<<r;
+                }
+            }
             if (!address_hint(ins) && !update(s,ins,ops,zeros,entry_step)) return false;
             cutoff_reads|=read32;
+            cutoff_addresses|=read64;
         }
         if (bytes.size()==extent) return false;
         undecoded(s,true);
@@ -1557,9 +1571,12 @@ struct Probe {
         if (leaf_only && !closed_body) return {};
         if (local_cutoff && !result.resolved && !result.encoded &&
             !result.required && !storage_risk && !input_conflict)
-            for (unsigned i=0;i<result.count;++i)
+            for (unsigned i=0;i<result.count;++i) {
                 if (result.bits[i]>=32 && (cutoff_reads&(1u<<slots[i])))
                     result.cutoff_read32|=1u<<i;
+                if (result.bits[i]==64 && (cutoff_addresses&(1u<<slots[i])))
+                    result.cutoff_read64|=1u<<i;
+            }
         return summary(result);
     }
 };
@@ -1664,7 +1681,7 @@ struct Image::InputSummaries {
     using FirstReads=std::array<std::uint16_t,1u<<bits>;
     std::unique_ptr<FirstReads> first;
     static constexpr unsigned cutoff_page_bits=8;
-    using CutoffPage=std::array<std::uint8_t,1u<<cutoff_page_bits>;
+    using CutoffPage=std::array<std::uint16_t,1u<<cutoff_page_bits>;
     std::array<std::unique_ptr<CutoffPage>,1u<<(bits-cutoff_page_bits)> cutoff;
 };
 
@@ -1678,7 +1695,7 @@ CallInputs cached_call_inputs(const Image &image,U32 target,FirstXmmRead *first,
     auto &word=cache.cells[index];
     const auto page=index>>Image::InputSummaries::cutoff_page_bits;
     const auto offset=index & (Image::InputSummaries::CutoffPage{}.size()-1);
-    std::uint8_t cutoff=0;
+    std::uint16_t cutoff=0;
     const auto memo=[&] {
         if (!first && !observed) return word.load(std::memory_order_relaxed);
         const std::lock_guard lock(cache.publication);
@@ -1696,7 +1713,8 @@ CallInputs cached_call_inputs(const Image &image,U32 target,FirstXmmRead *first,
     if ((memo>>32)==target) {
         CallInputs result;
         result.count=memo&7;
-        result.cutoff_read32=cutoff;
+        result.cutoff_read32=cutoff&63u;
+        result.cutoff_read64=(cutoff>>6)&63u;
         result.required=(memo>>17)&63;
         result.unresolved=(memo>>23)&63;
         result.resolved=(memo>>29)&1;
@@ -1738,12 +1756,13 @@ CallInputs cached_call_inputs(const Image &image,U32 target,FirstXmmRead *first,
         if (proof.first.bits && !cache.first) cache.first=std::make_unique<Image::InputSummaries::FirstReads>();
         if (cache.first) (*cache.first)[index]=proof.first.bits ? static_cast<std::uint16_t>(0x8000u|
             proof.first.offset|(unsigned(proof.first.id)<<11)|(proof.first.bits==64 ? 0x4000u : 0u)) : 0;
-        if (result.cutoff_read32 && !cache.cutoff[page])
+        const auto proof_bits=static_cast<std::uint16_t>(result.cutoff_read32|(unsigned(result.cutoff_read64)<<6));
+        if (proof_bits && !cache.cutoff[page])
             cache.cutoff[page]=std::make_unique<Image::InputSummaries::CutoffPage>();
-        if (cache.cutoff[page]) (*cache.cutoff[page])[offset]=result.cutoff_read32;
+        if (cache.cutoff[page]) (*cache.cutoff[page])[offset]=proof_bits;
         word.store(value,std::memory_order_relaxed);
     }
-    if (!observed) result.cutoff_read32=0;
+    if (!observed) result.cutoff_read32=result.cutoff_read64=0;
     return result;
 }
 } // namespace
