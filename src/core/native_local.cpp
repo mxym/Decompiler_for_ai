@@ -2933,6 +2933,30 @@ class XmmTrace {
                 write=xmm_origin_lane_select(op.ins,op.op,wanted);
             }
         }
+        // Legacy 128-bit PALIGNR puts the explicit source in the low half
+        // and the old destination above it. Only complete dwords fit;
+        // a fractional dword could need separately tracked byte writers.
+        // Counts at or beyond the full 32-byte input need no writers.
+        if (!write.known && operand==0 && scan.allow_shuffle_sources &&
+            op.ins.encoding==ZYDIS_INSTRUCTION_ENCODING_LEGACY &&
+            op.ins.mnemonic==ZYDIS_MNEMONIC_PALIGNR && op.ins.operand_count_visible==3 &&
+            exact_xmm(op.op[0]) && exact_xmm(op.op[1]) &&
+            op.op[0].actions==ZYDIS_OPERAND_ACTION_READWRITE &&
+            op.op[1].actions==ZYDIS_OPERAND_ACTION_READ &&
+            op.op[2].type==ZYDIS_OPERAND_TYPE_IMMEDIATE && op.op[2].size==8) {
+            const unsigned count=static_cast<unsigned>(op.op[2].imm.value.u&255);
+            if (count>=32 || !(count&3)) {
+                const unsigned offset=count/4;
+                write.known=true;
+                write.affected=wanted;
+                for (unsigned lane=0;lane<4;++lane) if (wanted&(1u<<lane)) {
+                    const auto source=offset+lane;
+                    if (source<4) write.inputs[1]|=1u<<source;
+                    else if (source<8) write.inputs[0]|=1u<<(source-4);
+                    else write.zero|=1u<<lane;
+                }
+            }
+        }
         if (!write.known) write.affected=wanted;
         if (!write.affected) return;
         consume(id,write.affected);

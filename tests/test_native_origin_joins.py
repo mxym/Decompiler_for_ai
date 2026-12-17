@@ -375,6 +375,52 @@ def check_packed_qword_sources(exe, path):
             assert all("64..127" in r["text"] for r in rows if r["text"].startswith("movdqu ")), answer
 
 
+def check_legacy_palignr_origins(exe, path):
+    # Separate old pre-op inputs, unsigned byte count, zeros and a new
+    # low-lane writer after the align. The executable is a static fixture.
+    loads = "f3 0f 6f 06 f3 0f 6f 0f "
+    align = "66 0f 3a 0f c1 "
+    cases = (
+        ("explicit-low", loads+align+"00", "f64", (4,), False),
+        ("cross-boundary", loads+align+"0c", "u128", (0,4), False),
+        ("old-only", loads+align+"10", "u128", (0,), False),
+        ("partial-zero", loads+align+"1c", "u128", (0,), True),
+        ("all-zero", loads+align+"20", "u128", (), True),
+        ("no-count-wrap", loads+align+"ff", "u128", (), True),
+        ("alias-old", loads+"66 0f 3a 0f c0 0c", "u128", (0,), False),
+        ("overwritten", loads+align+"0c f3 0f 10 c2", "u128", (0,), False),
+        ("fractional", loads+align+"02", "u128", None, False),
+        ("last-byte-fractional", loads+align+"1f", "u128", None, False),
+        ("memory", loads+"66 0f 3a 0f 02 08", "u128", None, False),
+        ("vex", loads+"c4 e3 79 0f c1 08", "u128", None, False),
+    )
+    entry = 0x1030
+    for name, instructions, part, source_offsets, zero in cases:
+        body = bytes.fromhex(instructions+" 0f 11 02 c3")
+        path.write_bytes(framed([(entry,body,"")]))
+        use = entry+len(body)-4
+        for compact in (False, True):
+            q = f"origin {use:x},xmm0.{part}"
+            cold, raw, ordinary, warm = session(exe,path,q,"function-asm 1030 16","explain 1030",q,compact=compact)
+            answer = cold["lines"]
+            assert answer==warm["lines"] and not cold["limited"], (name,cold,warm)
+            original = [r for r in raw["lines"] if r["text"].startswith(("palignr ","vpalignr "))]
+            assert len(original)==1 and original[0]["rva"]==entry+8, (name,raw)
+            assert all(" = 0" not in r["text"] for r in original), (name,raw)
+            assert ordinary["lines"], (name,ordinary)
+            assert any(r["rva"]==entry+8 and r["text"].startswith(original[0]["text"]) for r in answer), (name,cold)
+            unresolved = "vector inputs unresolved" in cold["scope"]
+            assert unresolved==(source_offsets is None), (name,cold)
+            seen = tuple(sorted(r["rva"]-entry for r in answer if r["text"].startswith("movdqu ")))
+            assert seen==(source_offsets or ()), (name,cold)
+            expected_loads = {0: "movdqu xmm0, [rsi]", 4: "movdqu xmm1, [rdi]"}
+            assert all(r["text"].startswith(expected_loads[r["rva"]-entry])
+                       for r in answer if r["text"].startswith("movdqu ")), (name,cold)
+            assert any(" = 0" in r["text"] for r in answer)==zero, (name,cold)
+            if name=="overwritten":
+                assert answer[0]["rva"]==entry+14 and answer[0]["text"].startswith("movss "), (name,cold)
+
+
 def check_joined_sign_source(exe, path):
     from test_native_large_fields import elf
 
@@ -527,4 +573,5 @@ if __name__ == "__main__":
         check_split_stack_low_dword(exe, Path(tmp)/"split-low-dword.elf")
         check_cmov_false_zero(exe, Path(tmp)/"cmov-false-zero.elf")
         check_packed_qword_sources(exe, Path(tmp)/"packed-qword-origins.elf")
+        check_legacy_palignr_origins(exe, Path(tmp)/"palignr-origins.elf")
     print("[PASS] saved inputs and shared evidence across origin joins")
