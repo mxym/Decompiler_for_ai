@@ -477,11 +477,47 @@ def check_entry_writer_at_call(exe, path):
             assert all(("entry rdi" if full else "entry edi") in sources[j]["text"] for j in (0,2)), sources
 
 
+def check_cmpxchg_failure_observation(exe, path):
+    """Only the tested failure edge owns the original atomic observation."""
+    from test_native_large_fields import elf
+
+    for name, data, reg, writer, branch, use, width in (
+            ("fall32", "8b 06 f0 0f b1 17 0f 94 c1 74 02 89 06 c3", "eax", 2, 9, 11, 32),
+            ("taken64", "48 8b 06 f0 48 0f b1 17 0f 94 c1 75 01 c3 48 89 06 c3", "rax", 3, 11, 14, 64),
+            ("flags_overwrite", "8b 06 f0 0f b1 17 85 c9 74 02 89 06 c3", "eax", 2, 8, 10, 0),
+            ("ah_overwrite", "8b 06 f0 0f b1 17 b4 03 74 02 89 06 c3", "eax", 2, 8, 10, 0),
+            ("other_entry", "8b 06 85 c9 74 06 f0 0f b1 17 74 02 89 06 c3", "eax", 6, 10, 12, 0),
+            ("success_only", "8b 06 f0 0f b1 17 75 02 89 06 c3", "eax", 2, 6, 8, 0),
+            ("join", "8b 06 f0 0f b1 17 74 01 90 89 06 c3", "eax", 2, 6, 9, 0),
+            ("segment_override", "8b 06 64 f0 0f b1 17 74 02 89 06 c3", "eax", 2, 7, 9, 0)):
+        path.write_bytes(elf(bytes.fromhex(data)))
+        q=f"origin {0x3000+use:x},{reg}"
+        for compact in (False, True):
+            answer, raw, condition, normal, warm=session(exe,path,q,"function-asm 3000 20",
+                f"branch {0x3000+branch:x}","explain 3000 20",q,compact=compact)
+            anchors={row["rva"]:row["text"] for row in raw["lines"]}
+            operation=anchors[0x3000+writer]
+            assert operation.startswith("lock cmpxchg"), (name,raw)
+            assert anchors[0x3000+use].startswith("mov [rsi]"), (name,raw)
+            assert condition["lines"][0]["rva"]==0x3000+branch, (name,condition)
+            assert answer["lines"]==warm["lines"] and not answer["limited"], (name,answer,warm)
+            assert all("operation's observed" not in r["text"] for result in (raw,condition,normal)
+                       for r in result["lines"]), (name,raw,condition,normal)
+            if width:
+                assert answer["scope"]=="known predecessor path", (name,answer)
+                expected=(operation+f" ; {reg} is this operation's observed m{width}"
+                          f" on the ZF=0 edge at +0x{0x3000+branch:x}")
+                assert answer["lines"]==[{"rva":0x3000+writer,"text":expected}], (name,answer)
+            else:
+                assert all("operation's observed" not in r["text"] for r in answer["lines"]), (name,answer)
+
+
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as tmp:
         exe = Path(sys.argv[1]).resolve()
         check_compare_time_call_witness(exe, Path(tmp)/"compare-time-call.elf")
         check_joined_sign_source(exe, Path(tmp)/"joined-sign-source.elf")
+        check_cmpxchg_failure_observation(exe, Path(tmp)/"cmpxchg-failure-origin.elf")
         check_inputs(exe, Path(tmp)/"inputs.dll")
         check_entry_writer_at_call(exe, Path(tmp)/"call-entry-writer.elf")
         check_edges(exe, Path(tmp)/"transfers.bin")

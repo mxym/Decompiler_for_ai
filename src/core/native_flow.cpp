@@ -2842,6 +2842,8 @@ NativeAnswer FlowSession::local(FlowRange range, std::uint32_t target, NativeMod
     const bool vector=reg.starts_with("xmm");
     auto begin=history.size();
     bool reached=false, join=false;
+    std::optional<OriginScan::ExchangeEdge> exchange_edge;
+    const auto use_block=block;
     // Try the local definition first. Only a register still live at a join
     // needs predecessor analysis. Exclude the use itself.
     while (true) {
@@ -2861,11 +2863,24 @@ NativeAnswer FlowSession::local(FlowRange range, std::uint32_t target, NativeMod
         if (ops[first].ip==range.start) { reached=pred.empty(); join=!reached; break; }
         join=pred.size()>1;
         if (!g.code.partial.empty() || pred.size()!=1) break;
+        if (block==use_block && mode==NativeMode::Origin && (reg=="eax" || reg=="rax")) {
+            const auto &from=g.blocks[pred.front()];
+            const auto &branch=ops[from.last];
+            if (pred.front()!=block && from.fall!=missing && from.taken!=missing &&
+                from.fall!=from.taken && (from.fall==block || from.taken==block) &&
+                branch.flow==Flow::Conditional && !branch.interrupt)
+                exchange_edge=OriginScan::ExchangeEdge{branch.ip,ops[first].ip,from.taken==block};
+        }
         block=pred.front();
         pos=g.blocks[block].last+1;
     }
     OriginScan source(g.origin);
     source.expand_returns=true;
+    if (exchange_edge && function_entry && reached && !join &&
+        g.code.partial.empty() && !g.code.overlapping && !g.code.resume && !g.local_call_entry_possible &&
+        g.code.call_entries.empty() && g.code.jumps.empty() && g.code.switches.empty() &&
+        state->image.is_elf() && state->image.sysv_abi() && !state->image.go_code(range.start))
+        source.exchange_edge=exchange_edge;
     source.allow_shuffle_sources=mode==NativeMode::Origin && vector &&
         state->image.is_elf() && state->image.sysv_abi() &&
         g.code.partial.empty() && !g.code.overlapping && !g.code.resume &&

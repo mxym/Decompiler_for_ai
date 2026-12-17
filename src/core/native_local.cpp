@@ -3830,6 +3830,9 @@ static NativeAnswer local_query_body(const Image &image, NativeMode mode, std::u
     std::optional<std::uint32_t> rotate_next;
     unsigned rotate_left=8;
     auto compare_next=origin && origin->capture_compare_call ? use : UINT32_MAX;
+    auto exchange_next=origin && origin->exchange_edge && !origin->first_write_only &&
+        !origin->callee_entry && !origin->operand_inputs ? use : UINT32_MAX;
+    bool exchange_edge_seen=false;
     auto unresolved_rotate=[&] {
         if (origin) origin->uncertain=true;
         out.scope+="; additional sources unresolved";
@@ -3854,6 +3857,33 @@ static NativeAnswer local_query_body(const Image &image, NativeMode mode, std::u
             compare_ins.meta.category!=ZYDIS_CATEGORY_COND_BR &&
             compare_ins.meta.category!=ZYDIS_CATEGORY_UNCOND_BR &&
             compare_ins.meta.category!=ZYDIS_CATEGORY_RET ? previous : UINT32_MAX;
+        bool exchange_failure=false;
+        if (exchange_next!=UINT32_MAX) {
+            const auto &edge=*origin->exchange_edge;
+            const auto &ins=item.ins;
+            const auto *flags=ins.cpu_flags;
+            const bool next=std::uint64_t(previous)+ins.length==exchange_next;
+            if (previous==edge.branch) {
+                exchange_edge_seen=!exchange_edge_seen && exchange_next==edge.first && (edge.taken || next) &&
+                    ins.meta.category==ZYDIS_CATEGORY_COND_BR && ins.operand_count_visible==1 &&
+                    flags && flags->tested==ZYDIS_CPUFLAG_ZF &&
+                    (edge.taken ? ins.mnemonic==ZYDIS_MNEMONIC_JNZ : ins.mnemonic==ZYDIS_MNEMONIC_JZ);
+                exchange_next=exchange_edge_seen ? previous : UINT32_MAX;
+            } else if (!next || opaque(ins) || ins.meta.branch_type!=ZYDIS_BRANCH_TYPE_NONE ||
+                       (wanted!=ZYDIS_REGISTER_EAX && wanted!=ZYDIS_REGISTER_RAX)) {
+                exchange_next=UINT32_MAX;
+            } else {
+                const auto ops=std::span(item.op,ins.operand_count);
+                const bool zf_write=flags &&
+                    ((flags->modified|flags->set_0|flags->set_1|flags->undefined)&ZYDIS_CPUFLAG_ZF);
+                exchange_failure=exchange_edge_seen && zf_write && !(flags->undefined&ZYDIS_CPUFLAG_ZF) &&
+                    ins.mnemonic==ZYDIS_MNEMONIC_CMPXCHG;
+                if ((exchange_edge_seen && zf_write) ||
+                    std::ranges::any_of(ops,[](const auto &v){return writes(v,ZYDIS_REGISTER_RAX);}))
+                    exchange_next=UINT32_MAX;
+                else exchange_next=previous;
+            }
+        }
         // Observe the RHS address only while following the original lhs
         // trace. A discontinuity or alias write cannot supply a definition.
         if (rhs.base!=ZYDIS_REGISTER_NONE) {
@@ -4372,6 +4402,29 @@ static NativeAnswer local_query_body(const Image &image, NativeMode mode, std::u
                     shifted_inputs(out, image, item, begin, previous, history.first(pos),
                                    reaches_entry, limit, origin);
                 return out;
+            }
+            if (exchange_failure && !next_is_base && (width==32 || width==64) && op.size==width &&
+                op.reg.value==wanted && n>=item.ins.operand_count_visible &&
+                (op.actions&ZYDIS_OPERAND_ACTION_CONDWRITE) &&
+                item.ins.encoding==ZYDIS_INSTRUCTION_ENCODING_LEGACY &&
+                item.ins.address_width==64 && item.ins.operand_count_visible==2 &&
+                (item.ins.attributes&ZYDIS_ATTRIB_HAS_LOCK)) {
+                const auto &mem=item.op[0], &src=item.op[1];
+                if (mem.type==ZYDIS_OPERAND_TYPE_MEMORY && mem.mem.type==ZYDIS_MEMOP_TYPE_MEM &&
+                    mem.mem.segment==ZYDIS_REGISTER_DS && mem.size==width &&
+                    !(item.ins.attributes&(ZYDIS_ATTRIB_HAS_SEGMENT|ZYDIS_ATTRIB_HAS_XACQUIRE|ZYDIS_ATTRIB_HAS_XRELEASE)) &&
+                    mem.mem.index==ZYDIS_REGISTER_NONE &&
+                    mem.mem.base>=ZYDIS_REGISTER_RAX && mem.mem.base<=ZYDIS_REGISTER_R15 &&
+                    mem.mem.base!=ZYDIS_REGISTER_RAX && mem.mem.base!=ZYDIS_REGISTER_RSP &&
+                    mem.actions==ZYDIS_OPERAND_ACTION_READ_CONDWRITE &&
+                    src.type==ZYDIS_OPERAND_TYPE_REGISTER && src.size==width &&
+                    (src.actions&ZYDIS_OPERAND_ACTION_MASK_READ) &&
+                    !(src.actions&ZYDIS_OPERAND_ACTION_MASK_WRITE)) {
+                    evidence(previous,std::move(text)+" ; "+ZydisRegisterGetString(wanted)+
+                        " is this operation's observed m"+std::to_string(width)+
+                        " on the ZF=0 edge at +0x"+hex_rva(origin->exchange_edge->branch));
+                    return out;
+                }
             }
             if (op.actions & ZYDIS_OPERAND_ACTION_CONDWRITE)
                 text += " (conditional write)";

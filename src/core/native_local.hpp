@@ -86,6 +86,9 @@ struct OriginScan {
         std::int32_t displacement;
     };
     RhsAddress *rhs_address=nullptr;
+    // Only the current explicit Origin use may carry its unique CFG ingress.
+    struct ExchangeEdge { std::uint32_t branch,first; bool taken; };
+    std::optional<ExchangeEdge> exchange_edge;
     // Single use-local arithmetic operand, not a callee input summary.
     struct OperandJoin {
         std::uint32_t operation=UINT32_MAX, first=UINT32_MAX;
