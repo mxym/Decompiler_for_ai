@@ -1319,6 +1319,73 @@ def check_unique_entry_arms(exe, root):
         assert anchor["lines"][0] in reads and anchor["lines"][0]["rva"] == cold["lines"][0]["rva"], anchor
 
 
+
+def check_initial_full_width_addresses(exe, root):
+    # These are normal two-limb copy loops, never executed by the test.
+    # The first iteration is conditional; a second iteration must not
+    # inherit its byte displacements. Index names denote entry bit values.
+    path = root/"entry_first_copy.elf"
+    cases = [
+        ("direct",
+         "48 8d 74 d6 f8 48 8d 3c d7 48 83 ea 02 72 1c 48 8b 06 4c 8b 46 f8 48 8d 76 f0 48 8d 7f "
+         "f0 48 89 47 08 4c 89 07 48 83 ea 02 73 e4 c3", [15, 18, 30, 34], []),
+        ("shifted",
+         "49 89 d2 49 c1 e2 03 48 83 ee 08 4c 01 d6 90 4c 01 d7 48 83 ea 02 72 1c 48 8b 06 4c 8b "
+         "46 f8 48 8d 76 f0 48 8d 7f f0 48 89 47 08 4c 89 07 48 83 ea 02 73 e4 c3", [24, 27, 39, 43], []),
+        ("narrow",
+         "89 d2 48 8d 74 d6 f8 48 8d 3c d7 48 83 ea 02 72 1c 48 8b 06 4c 8b 46 f8 48 8d 76 f0 48 "
+         "8d 7f f0 48 89 47 08 4c 89 07 48 83 ea 02 73 e4 c3", [], []),
+        ("partial",
+         "48 8d 74 d6 f8 48 8d 3c d7 48 83 ea 02 72 1f 48 8b 06 4c 8b 46 f8 48 8d 76 f0 48 8d 7f "
+         "f0 44 89 cf 48 89 47 08 4c 89 07 48 83 ea 02 73 e1 c3", [15, 18], []),
+        ("addr32",
+         "48 8d 74 d6 f8 48 8d 3c d7 48 83 ea 02 72 20 67 48 8b 06 67 4c 8b 46 f8 48 8d 76 f0 48 "
+         "8d 7f f0 67 48 89 47 08 67 4c 89 07 48 83 ea 02 73 e0 c3", [], []),
+        ("prefix_load",
+         "4d 8b 01 48 8d 74 d6 f8 48 8d 3c d7 48 83 ea 02 72 1c 48 8b 06 4c 8b 46 f8 48 8d 76 f0 "
+         "48 8d 7f f0 48 89 47 08 4c 89 07 48 83 ea 02 73 e4 c3", [], [(0, 'arg6+0x0 read64')]),
+        ("multiple",
+         "48 8d 74 d6 f8 48 8d 3c d7 48 83 ea 02 72 20 85 c9 75 1d 48 8b 06 4c 8b 46 f8 48 8d 76 "
+         "f0 48 8d 7f f0 48 89 47 08 4c 89 07 48 83 ea 02 73 e4 c3 4c 89 ce eb de", [], []),
+        ("bridge_adjust",
+         "48 8d 74 d6 f8 48 8d 3c d7 48 83 ea 02 72 20 48 8d 7f f8 48 8b 06 4c 8b 46 f8 48 8d 76 "
+         "f0 48 8d 7f f0 48 89 47 08 4c 89 07 48 83 ea 02 73 e4 c3", [19, 22, 34, 38], []),
+        ("bridge_implicit",
+         "48 8d 74 d6 f8 48 8d 3c d7 48 83 ea 02 72 1e 53 5b 48 8b 06 4c 8b 46 f8 48 8d 76 f0 48 "
+         "8d 7f f0 48 89 47 08 4c 89 07 48 83 ea 02 73 e4 c3", [], []),
+    ]
+    proof = ["entry.rsi[8*entry.rdx]-0x8 read64 (first pass)",
+             "entry.rsi[8*entry.rdx]-0x10 read64 (first pass)",
+             "entry.rdi[8*entry.rdx]-0x8 write64 (first pass)",
+             "entry.rdi[8*entry.rdx]-0x10 write64 (first pass)"]
+    for name, encoding, sites, old in cases:
+        code = bytes.fromhex(encoding)
+        data = framed()
+        data[0x230:0x230+len(code)] = code
+        struct.pack_into("<I", data, 0x334, len(code))
+        path.write_bytes(data)
+        cold, raw, ordinary, warm = index_views(
+            exe, path, "fields 1030 32", "function-asm 1030 48", "explain 1030", "fields 1030 32")
+        # The transit block in bridge_adjust really changes the destination,
+        # unlike padding; interpreting it as inert would give the wrong offsets.
+        expected = proof[:2] + ["entry.rdi[8*entry.rdx]-0x10 write64 (first pass)",
+                               "entry.rdi[8*entry.rdx]-0x18 write64 (first pass)"] if name == "bridge_adjust" else proof
+        want = [(0x1030+rva, text) for rva, text in old + list(zip(sites, expected))]
+        assert [(row["rva"], row["text"]) for row in cold["lines"]] == want, (name, cold)
+        assert cold == warm and not cold["limited"] and not raw["limited"], (name, cold, warm, raw)
+        assert "[8*entry.rdx]" not in str(ordinary), ordinary
+        # Raw operands and source references retain precisely the decoded accesses.
+        physical = {row["rva"]: row["text"] for row in raw["lines"]}
+        for at in sites:
+            assert physical[0x1030+at] in {
+                "mov rax, [rsi]", "mov r8, [rsi-0x08]", "mov [rdi+0x08], rax", "mov [rdi], r8"
+            }, (name, at, physical)
+        if sites:
+            page, anchor = index_views(exe, path, "fields 1030 1", "asm @1 1")
+            assert page["lines"] == cold["lines"][:1]
+            assert anchor["lines"] == [{"rva": 0x1030+sites[0], "text": "mov rax, [rsi]"}], anchor
+
+
 def check_computed_addresses(exe, root):
     """LEA captures the index. Only a later memory operand witnesses a field."""
     path = root/"addressed_records.dll"
@@ -1491,6 +1558,7 @@ def check(exe, root):
     check_entry_index_addresses(exe, root)
     check_overlapping_extensions(exe, root)
     check_unique_entry_arms(exe, root)
+    check_initial_full_width_addresses(exe, root)
     check_index_arithmetic(exe, root)
     check_bound_helpers(exe, root)
     check_home_inputs(exe, root)
