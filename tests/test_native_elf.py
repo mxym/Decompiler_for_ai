@@ -880,6 +880,48 @@ def check_signed_scalar_memory_update(exe, root):
 
 
 
+def check_dead_zero_between_saves(exe, root):
+    from test_native_large_fields import elf
+
+    # Same native push/pop chain with an intervening register-only write.
+    # The controls keep live FLAGS, a stack read, a changed saved register
+    # or a distinct incoming path, respectively. No target is executed.
+    cases = (
+        ("dead_zero", "f3 0f 1e fa 41 57 31 c0 49 89 f7 41 56 49 89 fe 41 55 8b 0a 85 c9 74 0b 48 8b 44 24 20 49 89 06 41 89 0f 41 5d 41 5e 41 5f c3"),
+        ("flags_live", "f3 0f 1e fa 41 57 31 c0 49 89 f7 41 56 49 89 fe 41 55 41 0f 94 c5 8b 0a 85 c9 74 0b 48 8b 44 24 20 49 89 06 41 89 0f 41 5d 41 5e 41 5f c3"),
+        ("stack_hazard", "f3 0f 1e fa 41 57 31 c0 49 89 f7 4c 8b 54 24 10 41 56 49 89 fe 41 55 4d 89 16 8b 0a 85 c9 74 0b 48 8b 44 24 20 49 89 06 41 89 0f 41 5d 41 5e 41 5f c3"),
+        ("saved_after_write", "f3 0f 1e fa 41 57 4d 89 f3 45 31 f6 49 89 f7 41 56 41 55 4d 89 37 48 8b 44 24 20 41 5d 41 5e 4d 89 de 41 5f c3"),
+        ("alternate", "f3 0f 1e fa 41 57 85 c9 74 02 31 c0 49 89 f7 41 56 49 89 fe 41 55 8b 0a 85 c9 74 0b 48 8b 44 24 20 49 89 06 41 89 0f 41 5d 41 5e 41 5f c3"),
+    )
+    path = root / "save-summary.elf"
+    for name, source in cases:
+        path.write_bytes(elf(bytes.fromhex(source)))
+        for mode in ("--session", "--session-compact"):
+            first, full, raw = map(json.loads, subprocess.check_output(
+                [exe, path, mode, "--gpu=off"],
+                input=b"explain 3000\nexplain 3000 40\nfunction-asm 3000 48\n",
+                timeout=20).splitlines())
+            page = "\n".join(line["text"] for line in first["lines"]).splitlines()
+            body = "\n".join(line["text"] for line in full["lines"]).splitlines()
+            pushes = [line for line in body if line.startswith("push ")]
+            raw_pushes = [(line["rva"], line["text"]) for line in raw["lines"]
+                          if line["text"].startswith("push ")]
+            assert [text for _, text in raw_pushes] == ["push r15", "push r14", "push r13"], raw
+            if name == "dead_zero":
+                assert not first["limited"] and page == body, (name, mode, first, full)
+                assert pushes == ["push r15..r13"], (name, mode, body)
+                assert body[2:5] == ["eax=0", "r15=rsi", "r14=rdi"], body
+                assert [ip for ip, _ in raw_pushes] == [0x3004, 0x300b, 0x3010], raw
+                assert any(line["rva"] == 0x3006 and line["text"] == "xor eax, eax"
+                           for line in raw["lines"]), raw
+                assert any("[rsp+32]" in line for line in body), body
+            else:
+                assert len(pushes) >= 2 and pushes[0] == "push r15", (name, mode, body)
+                witness = {"flags_live": "setz r13b", "stack_hazard": "r10=[rsp+16]",
+                           "saved_after_write": "r14d=0", "alternate": "if"}[name]
+                assert any(line.startswith(witness) for line in body), (name, mode, body)
+
+
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as tmp:
         check_counter_branches(Path(sys.argv[1]).resolve(), Path(tmp))
@@ -892,6 +934,7 @@ if __name__ == "__main__":
         check_zeroed_byte_shift_update(Path(sys.argv[1]).resolve(), Path(tmp))
         check_ordered_fp_guard(Path(sys.argv[1]).resolve(), Path(tmp))
         check_signed_scalar_memory_update(Path(sys.argv[1]).resolve(), Path(tmp))
+        check_dead_zero_between_saves(Path(sys.argv[1]).resolve(), Path(tmp))
         check_physical_borrow_mask(Path(sys.argv[1]).resolve(), Path(tmp))
         check_stable_sign_guard(Path(sys.argv[1]).resolve(), Path(tmp))
     print("[PASS] native ELF mapping, symbols, calls, xrefs, SysV and sparse offsets")

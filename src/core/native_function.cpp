@@ -4658,6 +4658,7 @@ void compact_saves(const Image &image,const FunctionCode &code,FunctionBody &bod
     std::array<ZydisRegister,8> saves;
     std::size_t begin=size,last=0;
     unsigned count=0,used=0,written=0;
+    bool crossed_zero=false, alternate=false;
     for (std::size_t i=0;i<size;++i) {
         const auto &row=row_at(i);
         if (row.rva!=ip || row.indented || row.region!=RegionForm::None || row.compact_exit() ||
@@ -4675,6 +4676,8 @@ void compact_saves(const Image &image,const FunctionCode &code,FunctionBody &bod
             for (unsigned n=0;n<row.count;++n,++it) {
                 if (!valid()) return;
                 const auto &op=it->second;
+                alternate|=op.remote_label;
+                if (crossed_zero && alternate) return;
                 if (op.ins.mnemonic!=ZYDIS_MNEMONIC_PUSH || op.ins.operand_width!=64 ||
                     op.ops[0].type!=ZYDIS_OPERAND_TYPE_REGISTER) return;
                 const auto r=op.ops[0].reg.value;
@@ -4693,11 +4696,19 @@ void compact_saves(const Image &image,const FunctionCode &code,FunctionBody &bod
         const auto &op=it->second;
         if (i || op.ins.mnemonic!=ZYDIS_MNEMONIC_ENDBR64) {
             const auto m=op.ins.mnemonic;
-            if (row.kind!=BodyRowKind::Statement ||
-                (m!=ZYDIS_MNEMONIC_MOV && m!=ZYDIS_MNEMONIC_MOVSX &&
-                 m!=ZYDIS_MNEMONIC_MOVSXD && m!=ZYDIS_MNEMONIC_MOVZX && m!=ZYDIS_MNEMONIC_LEA) ||
-                op.ins.operand_count_visible!=2 || op.ops[0].type!=ZYDIS_OPERAND_TYPE_REGISTER) break;
-            const auto dst=gpr_number(op.ops[0].reg.value);
+            if (row.kind!=BodyRowKind::Statement || op.ins.operand_count_visible!=2 ||
+                op.ops[0].type!=ZYDIS_OPERAND_TYPE_REGISTER) break;
+            const auto &dst_op=op.ops[0],&src_op=op.ops[1];
+            // The existing choice proof limits this to a full, flag-dead
+            // GPR zero idiom. Its own row remains in the original order.
+            const bool zeroed=(dst_op.size==32 || dst_op.size==64) &&
+                op.ins.encoding==ZYDIS_INSTRUCTION_ENCODING_LEGACY && visible_data(op.ins) &&
+                src_op.size==dst_op.size &&
+                (dst_op.actions&ZYDIS_OPERAND_ACTION_WRITE) && !(dst_op.actions&ZYDIS_OPERAND_ACTION_CONDWRITE) &&
+                choice_zero(op);
+            if (m!=ZYDIS_MNEMONIC_MOV && m!=ZYDIS_MNEMONIC_MOVSX &&
+                m!=ZYDIS_MNEMONIC_MOVSXD && m!=ZYDIS_MNEMONIC_MOVZX && m!=ZYDIS_MNEMONIC_LEA && !zeroed) break;
+            const auto dst=gpr_number(dst_op.reg.value);
             if (dst<0 || dst==4) break;
             if (m==ZYDIS_MNEMONIC_LEA && op.ops[1].type==ZYDIS_OPERAND_TYPE_MEMORY) {
                 const auto &mem=op.ops[1].mem;
@@ -4714,6 +4725,9 @@ void compact_saves(const Image &image,const FunctionCode &code,FunctionBody &bod
                     begin=size;
                 }
             } else if (op.ops[1].type!=ZYDIS_OPERAND_TYPE_IMMEDIATE) break;
+            alternate|=op.remote_label;
+            crossed_zero|=zeroed;
+            if (crossed_zero && alternate) return;
             written|=1u<<dst;
         }
         ip+=op.ins.length;
