@@ -3281,9 +3281,19 @@ bool loaded_condition(const Image &image,const FunctionCode &code,const BodyRow 
 
 // Track only the initial verified straight-line SysV block. Later blocks
 // need a predecessor meet and are not eligible for this compact view.
+bool entry_vector_move(const FunctionOp &op) {
+    const auto &ins=op.ins;
+    const auto &dst=op.ops[0],&src=op.ops[1];
+    return ins.mnemonic==ZYDIS_MNEMONIC_MOVDQU && ins.encoding==ZYDIS_INSTRUCTION_ENCODING_LEGACY &&
+        ins.operand_count_visible==2 && ins.operand_count==2 && !op.names &&
+        xmm_operand(dst) && dst.size==128 && dst.actions==ZYDIS_OPERAND_ACTION_WRITE &&
+        frame_slot(src,ins.address_width) && src.mem.base==ZYDIS_REGISTER_RSP &&
+        src.size==128 && src.actions==ZYDIS_OPERAND_ACTION_READ;
+}
+
 struct EntryStackPrefix {
     std::int64_t sp=0;
-    unsigned left=0;
+    unsigned left=0,scalar_reads=0,vector_reads=0;
 
     void step(FunctionBody &body,std::uint32_t ip,const FunctionOp &op) {
         const auto &ins=op.ins;
@@ -3333,10 +3343,18 @@ struct EntryStackPrefix {
                 frame_slot(src,ins.address_width) && src.mem.base==ZYDIS_REGISTER_RSP &&
                 src.actions==ZYDIS_OPERAND_ACTION_READ &&
                 (src.size==8 || src.size==16 || src.size==32 || src.size==64) &&
-                body.entry_stack_reads.size()<8) {
+                scalar_reads<8) {
                 const auto offset=sp+src.mem.disp.value;
-                if (offset>=8 && offset<=4096)
+                if (offset>=8 && offset<=4096) {
                     body.entry_stack_reads.push_back({ip,static_cast<std::int32_t>(offset)});
+                    ++scalar_reads;
+                }
+            } else if (sp && vector_reads<2 && entry_vector_move(op)) {
+                const auto offset=sp+src.mem.disp.value;
+                if (offset>=8 && offset<=4096-15) {
+                    body.entry_stack_reads.push_back({ip,static_cast<std::int32_t>(offset)});
+                    ++vector_reads;
+                }
             }
         }
         if (sp>0 || sp<-(1<<20)) left=0;
@@ -5494,7 +5512,17 @@ NativeAnswer body_page(const Image &image, const FunctionCode &code, FunctionBod
             // richer coordinate must not feed the assembly cost model,
             // change row grouping, or replace other rendered evidence.
             bool projected=false;
-            if (mode==NativeMode::Explain && row.kind==BodyRowKind::Statement &&
+            if (mode==NativeMode::Explain && !format.terse && row.kind==BodyRowKind::Vector &&
+                &action==&row && row.op && row.count==1 && row.compact_count==1 && !row.compact_label &&
+                row.region==RegionForm::None && entry_vector_move(*row.op)) {
+                for (const auto &read:body.entry_stack_reads) {
+                    if (read.rva!=row.rva) continue;
+                    append(reg(row.op->ops[0].reg.value)+"=mem128[entry_rsp+"+std::to_string(read.offset)+"]");
+                    projected=true;
+                    break;
+                }
+            }
+            if (!projected && mode==NativeMode::Explain && row.kind==BodyRowKind::Statement &&
                 row.count==1 && row.compact_count==1 && !row.result_bits && !body.entry_stack_reads.empty()) {
                 for (const auto &read:body.entry_stack_reads) {
                     if (read.rva!=row.rva || &code.ops.at(read.rva)!=row.op) continue;

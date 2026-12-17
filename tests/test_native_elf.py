@@ -635,10 +635,42 @@ def check_grouped_entry_stack_reads(dfa, root):
                        query(mode, "--json", "--gpu=off")["lines"])
 
 
+def check_entry_vector_read_coordinates(exe, root):
+    from test_native_large_fields import elf as fixture
+
+    # Two 16-byte input windows overlap by four bytes, but remain two
+    # physical accesses and two separate stores, before any call.
+    before="48 83 ec 20 "
+    after=" 48 83 c4 20 c3"
+    cases=(
+        ("f3 0f 6f 54 24 28 0f 11 17 f3 0f 6f 5c 24 34 0f 11 5f 0c",(8,20)),
+        ("f3 0f 6f 64 24 28 0f 11 27",(8,)),
+        ("64 f3 0f 6f 54 24 28 0f 11 17",()),
+        ("67 f3 0f 6f 54 24 28 0f 11 17",()),
+        ("f3 0f 7e 54 24 28 66 0f d6 17",()),
+        ("f3 0f 6f 54 24 08 0f 11 17",()),
+    )
+    path=root/"entry-vector-reads.elf"
+    for middle,expected in cases:
+        path.write_bytes(fixture(bytes.fromhex(before+middle+after)))
+        def query(mode,lines):
+            return list(map(json.loads,subprocess.check_output([exe,path,mode,"--gpu=off"],
+                            input=lines.encode(),timeout=20).splitlines()))
+        ordinary, detailed, raw = query("--session","explain 3000\ndecompile 3000\nfunction-asm 3000\n")
+        terse, = query("--session-compact","explain 3000\n")
+        actual=ordinary["lines"][0]["text"]
+        for n in expected:
+            assert actual.count(f"mem128[entry_rsp+{n}]")==1,ordinary
+            assert "movdqu" in " ".join(r["text"] for r in raw["lines"]),raw
+        assert actual.count("entry_rsp")==len(expected),ordinary
+        assert all("entry_rsp" not in row["text"] for a in (terse,detailed,raw) for row in a["lines"]),(terse,detailed,raw)
+
+
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as tmp:
         check(Path(sys.argv[1]).resolve(), Path(tmp))
         check_origin(Path(sys.argv[1]).resolve(), Path(tmp))
         check_entry_stack_reads(Path(sys.argv[1]).resolve(), Path(tmp))
         check_grouped_entry_stack_reads(Path(sys.argv[1]).resolve(), Path(tmp))
+        check_entry_vector_read_coordinates(Path(sys.argv[1]).resolve(), Path(tmp))
     print("[PASS] native ELF mapping, symbols, calls, xrefs, SysV and sparse offsets")
