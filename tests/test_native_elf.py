@@ -788,6 +788,44 @@ def check_physical_borrow_mask(exe, root):
             assert clean.index("[rdi+20]=edx") < clean.index(expected) < clean.index(sink), cold
 
 
+def check_stable_sign_guard(exe, root):
+    from test_native_large_fields import elf
+
+    path = root / "stable-sign-guard.elf"
+    # Same sign result, but independent and possibly faulting memory
+    # operations in between; keep their relative order and physical width.
+    copy = "48 8b 02 48 89 01"
+    tls = "64 4c 8b 14 25 28 00 00 00 4c 89 11"
+    both = " 89 11 8d 41 04 c3 89 49 04 8d 42 05 c3"
+    for head, branch, expected in (
+        ("09 f7 " + copy, "78 06", "i32(edi)>=0"),
+        ("09 f7 " + tls, "79 06", "i32(edi)<0"),
+        ("09 f7 " + copy + " 40 b7 00", "78 06", "!SF"),
+        ("85 f6 74 02 09 f7 " + copy, "78 06", "!SF"),
+        ("09 f7 d3 ef " + copy, "78 06", "!SF"),
+    ):
+        code = bytes.fromhex(head + " " + branch + both)
+        path.write_bytes(elf(code))
+        for mode in ("--session", "--session-compact"):
+            data = subprocess.check_output([exe, path, mode, "--gpu=off"],
+                input=b"explain 3000\nfunction-asm 3000 64\nexplain 3000\n", timeout=20)
+            cold, raw, warm = map(json.loads, data.splitlines())
+            assert cold == warm and not cold["limited"], (head, cold, warm)
+            text = "\n".join(r["text"] for r in cold["lines"])
+            cond = next(line for line in text.splitlines() if "{" in line and line.startswith("if "))
+            assert expected in "".join(cond.split()), (head, cold)
+            if expected == "!SF":
+                assert "i32(edi)" not in cond, (head, cold)
+            else:
+                writer = "or edi, esi"
+                access = "mem64[rcx]=[fs.base+(40)]" if tls in head else "mem64[rcx]=[rdx]"
+                assert text.index(writer) < text.index(access) < text.index(cond), (head, cold)
+                assert text.count(access) == 1 and text.count(writer) == 1, (head, cold)
+            rva = 0x3000 + len(bytes.fromhex(head))
+            jump = [r for r in raw["lines"] if r["rva"] == rva]
+            assert len(jump) == 1 and jump[0]["text"].startswith("jns " if branch.startswith("79") else "js "), (head, raw)
+
+
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as tmp:
         check_counter_branches(Path(sys.argv[1]).resolve(), Path(tmp))
@@ -800,4 +838,5 @@ if __name__ == "__main__":
         check_zeroed_byte_shift_update(Path(sys.argv[1]).resolve(), Path(tmp))
         check_ordered_fp_guard(Path(sys.argv[1]).resolve(), Path(tmp))
         check_physical_borrow_mask(Path(sys.argv[1]).resolve(), Path(tmp))
+        check_stable_sign_guard(Path(sys.argv[1]).resolve(), Path(tmp))
     print("[PASS] native ELF mapping, symbols, calls, xrefs, SysV and sparse offsets")

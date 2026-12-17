@@ -2331,13 +2331,19 @@ bool preserves_comparison(const FunctionOp &op) {
            ins.cpu_flags && !written_flags(*ins.cpu_flags);
 }
 
+std::string result_predicate(const FunctionOp &writer,ZydisMnemonic j,bool compact);
+
 // A comparison can feed several consecutive decisions, with independent
 // moves scheduled between them. Recover its operands only on a unique
 // fallthrough path. A write to any alias invalidates the register, and a
 // second memory read would observe a potentially different value.
+enum class EarlierComparisonUse { Plain, BorrowMask, UpdatedSign };
+
 std::string earlier_comparison(const Image &image,const FunctionCode &code,
                                decltype(FunctionCode::ops)::const_iterator branch,ZydisMnemonic j,
-                               bool borrow_mask=false) {
+                               EarlierComparisonUse use=EarlierComparisonUse::Plain) {
+    const bool borrow_mask=use==EarlierComparisonUse::BorrowMask;
+    const bool after_update=use==EarlierComparisonUse::UpdatedSign;
     if (image.project || code.fragment || code.overlap || code.windowed || !code.guard_entries_known()) return {};
     ZydisRegister changed[6];
     unsigned count=0;
@@ -2356,8 +2362,17 @@ std::string earlier_comparison(const Image &image,const FunctionCode &code,
                 return {};
             return reg(dst.reg.value)+" != 0";
         }
+        if (after_update && result_sets_zero_sign(op.ins,op.ops)) {
+            const auto &dst=op.ops[0];
+            if (!op.ins.cpu_flags || !(op.ins.cpu_flags->modified&ZYDIS_CPUFLAG_SF) ||
+                (op.ins.cpu_flags->undefined&ZYDIS_CPUFLAG_SF) || !integer_operand(dst) ||
+                (dst.size!=8 && dst.size!=16 && dst.size!=32 && dst.size!=64) ||
+                std::find(changed,changed+count,full_register(dst.reg.value))!=changed+count ||
+                (j!=ZYDIS_MNEMONIC_JS && j!=ZYDIS_MNEMONIC_JNS)) return {};
+            return result_predicate(op,j,true);
+        }
         if (m==ZYDIS_MNEMONIC_CMP || m==ZYDIS_MNEMONIC_TEST) {
-            if (borrow_mask && m!=ZYDIS_MNEMONIC_CMP) return {};
+            if (after_update || (borrow_mask && m!=ZYDIS_MNEMONIC_CMP)) return {};
             const auto &a=op.ops[0],&b=op.ops[1];
             if (a.type!=ZYDIS_OPERAND_TYPE_REGISTER ||
                 (b.type!=ZYDIS_OPERAND_TYPE_REGISTER && b.type!=ZYDIS_OPERAND_TYPE_IMMEDIATE) ||
@@ -2368,7 +2383,7 @@ std::string earlier_comparison(const Image &image,const FunctionCode &code,
             }
             return predicate(image,branch,j,true);
         }
-        if (!borrow_mask && op.direct && flags_test(m)) continue;
+        if (!borrow_mask && !after_update && op.direct && flags_test(m)) continue;
         if (n==std::size(changed) || !preserves_comparison(op)) break;
         if (xmm_operand(op.ops[0])) continue;
         if (op.ops[0].type==ZYDIS_OPERAND_TYPE_REGISTER) {
@@ -5372,9 +5387,33 @@ std::string final_borrow_mask(const Image &image,const FunctionCode &code,const 
         !integer_operand(dst) || dst.reg.value!=src.reg.value || (dst.size!=32 && dst.size!=64)) return {};
     const auto it=code.ops.find(row.rva);
     if (it==code.ops.end() || &it->second!=&op) return {};
-    const auto cond=earlier_comparison(image,code,it,ZYDIS_MNEMONIC_JB,true);
+    const auto cond=earlier_comparison(image,code,it,ZYDIS_MNEMONIC_JB,EarlierComparisonUse::BorrowMask);
     if (cond.empty()) return {};
     return reg(dst.reg.value)+"=("+cond+(dst.size==32 ? " ? 0xffffffff : 0)" : " ? 0xffffffffffffffff : 0)");
+}
+
+// A physical read and spill can be grouped into one compact row. Retain
+// that row, the flag writer and branch shape, but use the same already
+// decoded register result to express the selected sign test.
+std::string final_stable_sign_guard(const Image &image,const FunctionCode &code,const BodyRow &row) {
+    if (row.kind!=BodyRowKind::Condition || !row.op || row.has_action() ||
+        row.compact_label || row.op->inline_guard || row.op->loop_latch || row.op->compare_back ||
+        row.op->comparisons || row.op->pair!=FunctionOp::Single ||
+        (row.region!=RegionForm::None && row.region!=RegionForm::If && row.region!=RegionForm::Taken) ||
+        !image.sysv_abi() || image.project || !code.bound || code.inferred ||
+        code.fragment || code.windowed || code.overlap || code.resume_rva || !code.partial.empty() ||
+        !code.switches.empty() || !code.jumps.empty()) return {};
+    const auto &test=*row.op;
+    const auto m=test.ins.mnemonic;
+    if ((m!=ZYDIS_MNEMONIC_JS && m!=ZYDIS_MNEMONIC_JNS) ||
+        !test.direct || !test.destination || test.incoming || test.non_branch_entry ||
+        (test.ins.attributes&special_prefix) || code.transfers.contains(row.rva)) return {};
+    const auto branch=code.ops.find(row.rva);
+    if (branch==code.ops.end() || branch==code.ops.begin() || &branch->second!=&test ||
+        result_sets_zero_sign(std::prev(branch)->second.ins,std::prev(branch)->second.ops)) return {};
+    const bool inverted=(row.region==RegionForm::None && test.guard) || row.region==RegionForm::If;
+    auto cond=earlier_comparison(image,code,branch,inverted ? opposite(m) : m,EarlierComparisonUse::UpdatedSign);
+    return cond.empty() ? std::string{} : render_condition(image,code,row,true,{},false,std::move(cond));
 }
 
 // Expand only an already selected plain Explain condition. The stored row
@@ -5543,6 +5582,7 @@ NativeAnswer body_page(const Image &image, const FunctionCode &code, FunctionBod
         } else if (mode==NativeMode::Explain) {
             auto precise=final_fp_copy_guard(image,code,row,text);
             if (precise.empty()) precise=final_borrow_mask(image,code,row);
+            if (precise.empty()) precise=final_stable_sign_guard(image,code,row);
             append(precise.empty() ? std::string_view(text) : std::string_view(precise));
         } else append(text);
         if (notes) row_comments(*notes,code,line,i,size,[&](std::size_t j){return row_at(j).rva;},body.split_entry);

@@ -1,0 +1,14 @@
+# Show a stable register result in an ordinary sign guard
+
+When the selected Explain branch reads SF alone, identify the sign of the exact-width result that produced it. The old output could retain `SF` rather than showing the value when a read and spill were grouped into one row or independent operations separated the writer and branch. Reuse the existing bounded comparison walk over decoded operations; do not change page selection, move the original writer, duplicate a read, or reconstruct a source type. If an intervening instruction may change the flags or the register, or an edge can bypass the writer, leave the original output alone. No extra instruction decoding is required; this is not a performance claim.
+
+| Real query | Original machine evidence | Only changed predicate | JSON bytes incl. LF (normal / compact) |
+| --- | --- | --- | --- |
+| libgsl.so.28, `explain 1b3a20`, first reply | +1b3a3d OR EDX,EDI; +1b3a3f FS m64 read, +1b3a48 saved m64, +1b3a50 m64 read; +1b3a58 JS | SF becomes `i32(edx) < 0` | 279→289 / 277→285 |
+| libfftw3.so.3, `explain 78220` + eight `next`, ninth reply | +783ef DEC R15; +783f2 m64 reload and +783f7 register copy; +783fa JS, displayed in the inverse direction | !SF becomes `i64(r15) >= 0`; this is the wrapped result after DEC, not the pre-decrement count or CF | 326→336 / 260→268 |
+
+For each, compare `--session` and `--session-compact` using `--gpu=off`, then request `function-asm ENTRY` and `branch SITE` and repeat the ordinary query. The saved reads, intervening writes, scope, locations, branch/raw output and repeated bodies are unchanged. FFTW pages 1–8 are unchanged. GMP's baseline `explain 15053` already spells out the sign of RCX at +15053 in this kind of sequence; it is a contrasting existing result, not an extra recovery.
+
+The registered ELF test exercises both branch directions across grouped memory traffic and keeps the prior result on alias overwrite, a path bypassing the producer, and variable shift flags. Linux CPU 52/52, zero skipped; CLI SHA-256 `cf48ea315cc42a0589cf1b61617ed8069a7fa748945ad04deda907ce29263c21`; JUnit SHA-256 `65e81d2c87ca83852d9510f206d11a6b25f8058e9b3822c916ef53c3d4998855`. Only the analyzer was run, not the libraries or test fixtures.
+
+The final exact integration preserves the BorrowMask and UpdatedSign policies as distinct uses of one earlier-comparison traversal; the previous plain caller retains its original traversal and rendering. The unchanged real libyuv/GLib borrow checks were verified again. Final registered Linux CPU: 52/52, CLI `365cef2bb620a74ae175c48a18bbc51cc8f119a6d0c93d1d1e5408a252cda942`, JUnit `3b21516f49a4f0d6eb181796609998ecbf3406a4721156f4f43ac4717f066aea`. Final exact real GSL and FFTW in both transports matched the independently checked candidate. No broad signed-predicate behavior, performance or token conclusion.
