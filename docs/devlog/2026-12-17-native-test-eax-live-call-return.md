@@ -1,0 +1,7 @@
+# Preserve the full call result when only EAX is tested
+
+In stripped libsndfile +0x27190, the direct call at +0x271a8 is followed by TEST EAX and a branch whose physical fall-through returns the full RAX. The original first answer showed only the low test with a folded call. Ordinary and compact now bind that one same RAX result and apply the old u32 test, e.g. `if (!u32((rax=sub_5fab0(rdi,esi).rax))) ret`. There is only one call expression. The test is not a 32-bit write and does not clear the high bits. This does not infer a source-language return type or a runtime constant.
+
+Keep the existing call value, inputs, destination and condition. A narrow untyped post-render case recognizes only the same selected full call expression and exact physical EAX TEST/Jcc with a bounded safe epilogue to RET. A path with a potential writer, incoming control, ambiguous effect, incompatible type or AL use is not promoted. The CFG, original scores, pagination, later rows, detailed and raw views remain unchanged. Exact default A/B for XZ +0xa200 under the existing guard was unchanged and is not counted as an improvement. Controlled ELF direct return, overwrite, narrow AL, warm and raw registration are exercised in native_call_inputs.
+
+Linux GCC14 Release standalone CPU 52/52, zero skips; JUnit `fcde85af2f46de49ccca1913251b5e991b9ba669a24b2ef076e54525344aaef3`. Combined with the separately revertible adjacent extension change, 52/52 as well. No target execution, timing or Windows/GPU claim.

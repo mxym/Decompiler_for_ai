@@ -352,6 +352,12 @@ struct FunctionBody {
     // Rows moved into a conditional keep their physical RVA and a
     // different indentation. The address-ordered view stays untouched.
     std::vector<BodyRow> alternatives;
+    struct CallEaxBinding {
+        std::size_t row;
+        std::uint8_t offset,reg,size;
+    };
+    // Sparse terminal-formatting evidence; never grows individual rows.
+    std::vector<CallEaxBinding> call_eax_bindings;
     BodyRow &compact_at(std::size_t index) {
         return index<rows.size() ? rows[index] : alternatives[index-rows.size()];
     }

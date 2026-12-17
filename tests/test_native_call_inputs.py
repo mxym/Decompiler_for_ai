@@ -224,6 +224,38 @@ def check_elf(exe, path):
     assert "arithmetic::select<...>(" in text(first) and "39" in text(first), first
 
 
+def check_narrow_test_keeps_call_rax(exe, path):
+    # Only the condition reads EAX. The epilogue does not erase the
+    # original 64-bit RAX. A floating update keeps the other arm ordinary.
+    for test, fallthrough, expected in (
+        ("85 c0", "48 83 c4 08 c3", "u32((rax=sub_1020(9).rax))"),
+        ("85 c0", "b8 19 00 00 00 48 83 c4 08 c3", None),
+        ("84 c0", "48 83 c4 08 c3", None),
+    ):
+        data = elf(0)
+        leaf = bytes.fromhex("48 8d 47 07 c3")
+        data[0x220:0x220 + len(leaf)] = leaf
+        for row in (0x430, 0x530):
+            struct.pack_into("<I", data, row, 0)
+            struct.pack_into("<Q", data, row + 16, len(leaf))
+        setup = bytes.fromhex("48 83 ec 08 bf 09000000 90")
+        site = 0x1050 + len(setup)
+        epilogue = bytes.fromhex(fallthrough)
+        body = (setup + direct(0xe8, site, 0x1020) + bytes.fromhex(test) +
+                bytes((0x74, len(epilogue))) + epilogue +
+                bytes.fromhex("f2 0f 58 c1 31 c0 48 83 c4 08 c3"))
+        data[0x250:0x250 + len(body)] = body
+        struct.pack_into("<Q", data, 0x700 + 64 + 32, 0x50 + len(body))
+        struct.pack_into("<QQ", data, 0x448 + 8, 0x1050, len(body))
+        path.write_bytes(data)
+        first, raw, repeat = run(exe, path, ["explain 1050", "function-asm 1050", "explain 1050"])
+        visible = text(first)
+        assert ((expected in visible) if expected else ("u32((rax=" not in visible)), first
+        assert visible.count("sub_1020(9)") == 1 and first == repeat, first
+        assert any(row["rva"] == site and "call" in row["text"] for row in raw["lines"]), raw
+        assert any(row["rva"] == site+5 and "test" in row["text"] for row in raw["lines"]), raw
+
+
 def check_itanium_templates(exe, path):
     # These spellings follow GCC's ordinary Itanium lowering, including
     # substitutions that refer to the dependent type rather than its value.
@@ -652,6 +684,7 @@ if __name__ == "__main__":
         root = Path(tmp)
         check_pe(exe, root / "invoice.dll")
         check_elf(exe, root / "invoice.so")
+        check_narrow_test_keeps_call_rax(exe, root / "narrow-call-test.so")
         check_itanium_templates(exe, root / "arithmetic.dll")
         check_bounded_target(exe, root / "bounded.dll")
         check_lifetime_aliases(exe, root / "lifetime.dll")

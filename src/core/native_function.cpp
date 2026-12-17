@@ -4025,12 +4025,44 @@ const std::string &render_row(const Image &image, const FunctionCode &code, Func
     return row.text;
 }
 
+struct NarrowCallBinding {
+    std::uint8_t offset=0,reg=0,size=0;
+};
+
+bool straight_return_keeps_rax(const FunctionCode &code,decltype(FunctionCode::ops)::const_iterator test,
+                               const FunctionOp &branch) {
+    const auto at=std::next(test);
+    if (at==code.ops.end() || &at->second!=&branch || branch.non_branch_entry ||
+        std::uint64_t(test->first)+test->second.ins.length!=at->first) return false;
+    auto ip=std::uint64_t(at->first)+branch.ins.length;
+    auto it=std::next(at);
+    for (unsigned n=0;n<8 && it!=code.ops.end();++n,++it) {
+        const auto &op=it->second;
+        const auto &ins=op.ins;
+        if (it->first!=ip || op.incoming || op.non_branch_entry || op.remote_label ||
+            (ins.attributes&special_prefix) || ins.encoding!=ZYDIS_INSTRUCTION_ENCODING_LEGACY) return false;
+        if (ins.mnemonic==ZYDIS_MNEMONIC_RET)
+            return ins.meta.branch_type==ZYDIS_BRANCH_TYPE_NEAR && !ins.operand_count_visible && ins.operand_width==64;
+        const auto &dst=op.ops[0];
+        if (ins.mnemonic==ZYDIS_MNEMONIC_POP && ins.operand_count_visible==1) {
+            if (dst.type!=ZYDIS_OPERAND_TYPE_REGISTER || dst.size!=64 ||
+                dst.reg.value<=ZYDIS_REGISTER_RAX || dst.reg.value>ZYDIS_REGISTER_R15 ||
+                dst.reg.value==ZYDIS_REGISTER_RSP) return false;
+        } else if (ins.mnemonic!=ZYDIS_MNEMONIC_ADD || ins.operand_count_visible!=2 ||
+                   dst.type!=ZYDIS_OPERAND_TYPE_REGISTER || dst.reg.value!=ZYDIS_REGISTER_RSP ||
+                   op.ops[1].type!=ZYDIS_OPERAND_TYPE_IMMEDIATE) return false;
+        ip+=ins.length;
+    }
+    return false;
+}
+
 // A register projection reads the machine state immediately after the
 // call. A known automatic signature also permits a direct value when
 // the caller reads exactly the declared width.
 // Accept only a plain copy or a test that evaluates the call exactly once.
 std::string projected_call(const Image &image,const FunctionCode &code,const BodyRow &call,const BodyRow &use,
-                           bool expression=false,std::span<const std::string> inputs={},bool loop_result=false) {
+                           bool expression=false,std::span<const std::string> inputs={},bool loop_result=false,
+                           NarrowCallBinding *binding=nullptr) {
     using Kind=BodyRowKind;
     const auto &op=*call.op;
     if ((call.kind!=Kind::Statement && call.kind!=Kind::ShortAssembly &&
@@ -4112,6 +4144,7 @@ std::string projected_call(const Image &image,const FunctionCode &code,const Bod
         }
         if (depth) return {};
     }
+    std::size_t eax_offset=0;
     if (bound && !inferred) {
         // A declared result is usable as a value only at the exact read
         // width. In particular testing EAX is not a test of a bool in AL.
@@ -4136,6 +4169,7 @@ std::string projected_call(const Image &image,const FunctionCode &code,const Bod
         // of the physical return register can still be read, preserve
         // the original call and move rather than suggesting it stayed old.
         if (copy && !dead_from(image,code,use.rva+read.ins.length,source.reg.value)) return {};
+        eax_offset=value.size()+1;
         value+="."+reg(source.reg.value)+evidence;
         // A full-width physical zero test can keep the call folded
         // without losing its RAX definition on either successor. Do not
@@ -4156,7 +4190,21 @@ std::string projected_call(const Image &image,const FunctionCode &code,const Bod
         }
     }
     if (copy) return reg(a.reg.value)+"="+value;
-    return render_condition(image,code,use,true,{source.reg.value,std::move(value)},expression);
+    const bool live=binding && !expression && image.sysv_abi() && !code.windowed && !code.fragment &&
+        !code.overlap && code.partial.empty() && (!bound || inferred) && eax_offset &&
+        value.compare(eax_offset,3,"eax")==0 && source.reg.value==ZYDIS_REGISTER_EAX &&
+        read.ins.mnemonic==ZYDIS_MNEMONIC_TEST && !read.non_branch_entry &&
+        straight_return_keeps_rax(code,it,*use.op);
+    if (!live) return render_condition(image,code,use,true,{source.reg.value,std::move(value)},expression);
+    auto text=render_condition(image,code,use,true,{source.reg.value,value},false);
+    // Use only the exact expression just emitted, not a heuristic
+    // match of a CALL or register in the formatted pseudo-code.
+    const auto offset=text.find(value);
+    if (offset!=text.npos && offset<128 && value.size()<128 &&
+        text.find(value,offset+value.size())==text.npos)
+        *binding={static_cast<std::uint8_t>(offset),static_cast<std::uint8_t>(eax_offset),
+                  static_cast<std::uint8_t>(value.size())};
+    return text;
 }
 
 // Work on the final compact order. Keep the original rows available for
@@ -5025,15 +5073,20 @@ void compact_first_uses(const Image &image,const FunctionCode &code,FunctionBody
                 prepared=nearby_call_values(image,code,call,std::span(preceding).first(n),statement,input_budget);
             }
             std::string text;
+            NarrowCallBinding binding;
             if (i+1<size && budget) {
                 --budget;
-                text=projected_call(image,code,call,body.compact_at(id_at(i+1)),false,prepared.values);
+                text=projected_call(image,code,call,body.compact_at(id_at(i+1)),false,prepared.values,false,&binding);
             }
             const bool result_used=!text.empty() && text.size()<=80;
             if (!result_used && prepared.remove_rows)
                 text=render_call_site(image,code,call,true,statement,update_expression,false,prepared.values);
             if (result_used || (prepared.remove_rows && !text.empty())) {
-                if (call.compact_label) text.insert(0,"L"+hex_rva(call.rva)+": ");
+                if (call.compact_label) {
+                    const auto label="L"+hex_rva(call.rva)+": ";
+                    text.insert(0,label);
+                    binding.offset+=label.size();
+                }
                 bool saved=call.saved_input;
                 if (prepared.remove_rows) {
                     if (index.empty()) {
@@ -5051,6 +5104,8 @@ void compact_first_uses(const Image &image,const FunctionCode &code,FunctionBody
                 id=body.rows.size()+body.alternatives.size();
                 body.alternatives.push_back({.rva=call.rva,.kind=BodyRowKind::Text,.saved_input=saved,
                     .indented=call.indented,.op=nullptr,.text=std::move(text)});
+                if (result_used && binding.size && body.call_eax_bindings.size()<8)
+                    body.call_eax_bindings.push_back({id,binding.offset,binding.reg,binding.size});
                 if (result_used) ++i;
             }
         }
@@ -5370,6 +5425,23 @@ NativeAnswer body_page(const Image &image, const FunctionCode &code, FunctionBod
                 append_block(line.text,part,!image.project);
             else line.text+=part;
         };
+        if (mode==NativeMode::Explain && grouped && !format.overview && row.kind==BodyRowKind::Text &&
+            !body.call_eax_bindings.empty()) {
+            const auto id=body.compact_rows[i];
+            const auto found=std::ranges::lower_bound(body.call_eax_bindings,id,{},&FunctionBody::CallEaxBinding::row);
+            if (found!=body.call_eax_bindings.end() && found->row==id &&
+                std::size_t(found->offset)+found->size<=text.size() &&
+                unsigned(found->reg)+3<=found->size &&
+                text.compare(unsigned(found->offset)+found->reg,3,"eax")==0) {
+                auto bound=text;
+                bound.replace(unsigned(found->offset)+found->reg,3,"rax");
+                bound.insert(unsigned(found->offset)+found->size,"))");
+                bound.insert(found->offset,"u32((rax=");
+                append(bound);
+                if (notes) row_comments(*notes,code,line,i,size,[&](std::size_t j){return row_at(j).rva;},body.split_entry);
+                continue;
+            }
+        }
         auto &action=brief_calls && row.has_action() ? body.compact_at(row.inline_action-1) : row;
         if (mode == NativeMode::Decompile && row.kind == BodyRowKind::Assembly)
             line.text.append("asm { ").append(text).append(" }");
