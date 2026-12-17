@@ -499,6 +499,81 @@ def run(exe, directory):
         assert (raw, first, again) == (calls, fields, body), change
 
 
+def literal_out_fixture(case):
+    q = bytes.fromhex("48 83 ec 18")
+    ptr = bytes.fromhex("48 8d 7c 24 04" if case != "unknown_base" else "0f 1f 44 00 00")
+    leaf_at = 0x1070 if case == "saturated" else 0x1040
+    def call(target):
+        return b"\xe8"+struct.pack("<i",target-(0x1000+len(q)+5))
+    for _ in range(9 if case == "saturated" else 1):
+        q += ptr
+        q += call(leaf_at)
+    if case == "unknown_second": q += call(0x1060)
+    if case == "partial_post": q += bytes.fromhex("c6 44 24 05 7e")
+    if case == "warm_classification": q += bytes.fromhex("66 0f 6e 44 24 04")
+    wide = case == "imm32_sign_to_m64"
+    reload = 0x1000+len(q)
+    q += bytes.fromhex("48 8b 44 24 04" if wide else "8b 44 24 04")
+    use = 0x1000+len(q)
+    q += bytes.fromhex("48 83 c4 18 c3")
+    write = bytes.fromhex("c7 07 28 4f 00 00")
+    if case == "partial": write=bytes.fromhex("66 c7 07 28 4f")
+    if case == "conditional": write=bytes.fromhex("85 f6 74 06")+write
+    if case == "another_alias":write += bytes.fromhex("c7 06 4d 00 00 00")
+    if case == "different_slots":write += bytes.fromhex("c7 47 08 4d 00 00 00")
+    if wide: write=bytes.fromhex("48 c7 07 ff ff ff ff")
+    leaf = bytes.fromhex("f3 0f 1e fa")+write+bytes.fromhex("31 c0 c3")
+    bodies = [(0x1000,q,""),(leaf_at,leaf,"")]
+    if case == "unknown_second":
+        bodies.append((0x1060,bytes.fromhex("c7 06 4d 00 00 00 31 c0 c3"),""))
+    return framed(bodies),use,reload,"rax" if wide else "eax"
+OUT_UNRESOLVED = "known predecessor path; assumes SysV call frame; stack value unresolved"
+OUT_FRAME = "known predecessor path; assumes SysV call frame"
+def literal_out_answer(read,reg,producer=None,value="4f28"):
+    text = f"mov {reg}, [rsp+0x04]"
+    if producer is not None: text += f" ; loaded value=0x{value} from callee store +0x{producer:x}"
+    return {"lines":[{"rva":read,"text":text}],"limited":False,"scope":OUT_UNRESOLVED if producer is None else OUT_FRAME}
+
+def check_literal_out_store(exe, tmp):
+    cases = ("exact", "partial", "conditional", "another_alias", "unknown_base", "unknown_second",
+             "imm32_sign_to_m64", "partial_post", "different_slots", "warm_classification", "saturated")
+    for case in cases:
+        data, use, reload, reg = literal_out_fixture(case)
+        path = tmp / "literal-out-store.elf"
+        path.write_bytes(data)
+        positive = case in ("exact", "imm32_sign_to_m64", "warm_classification")
+        want = literal_out_answer(reload, reg, 0x1044 if positive else None,
+                                  "ffffffffffffffff" if reg == "rax" else "4f28")
+
+        def query(*args, commands=None):
+            result = subprocess.run([exe, path, *args, "--gpu=off"], check=True,
+                                    input=commands, capture_output=True, timeout=20)
+            assert not result.stderr, (case, args, result.stderr)
+            return [json.loads(line) for line in result.stdout.splitlines()]
+
+        cold, = query(f"--origin={use:x},{reg}", "--json")
+        assert cold == want, (case, cold, want)
+        if case not in ("exact", "warm_classification"):
+            continue
+        # Check both normal Explain warming and the older stack classifier:
+        # a first XMM stack Origin bypasses the new GPR producer receipt.
+        warm = "explain 1000" if case == "exact" else f"origin {reload:x},xmm0"
+        commands = f"{warm}\norigin {use:x},{reg}\norigin {use:x},{reg}\n".encode()
+        for mode in ("--session", "--session-compact"):
+            initial, first, again = query(mode, commands=commands)
+            if case == "warm_classification":
+                assert "stack value unresolved" in initial.get("scope", ""), initial
+            previous = initial
+            for observed in (first, again):
+                if observed.get("scope_ref") == "prev":
+                    assert observed.pop("scope_ref") == "prev" and "scope" not in observed, observed
+                    observed["scope"] = previous["scope"]
+                previous = observed
+                assert observed == cold, (case, mode, observed, cold)
+
+
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as tmp:
-        run(Path(sys.argv[1]).resolve(), Path(tmp))
+        exe = Path(sys.argv[1]).resolve()
+        run(exe, Path(tmp))
+        check_literal_out_store(exe, Path(tmp))

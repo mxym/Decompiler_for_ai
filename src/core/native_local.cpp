@@ -32,6 +32,15 @@ struct OriginCache::Data {
         ZydisDecodedInstruction ins;
         ZydisDecodedOperand op[ZYDIS_MAX_OPERAND_COUNT];
     };
+    struct LiteralWrite {
+        // Symbolic entry register + offset in a FrameEffect. An exact
+        // path-entry coordinate once materialized in StackHistory.
+        std::uint64_t value=0;
+        std::int64_t offset=0;
+        std::uint32_t writer=0;
+        ZydisRegister base=ZYDIS_REGISTER_NONE;
+        unsigned char bytes=0;
+    };
     struct FrameEffect {
         enum Kind { Reset, Convention, Private, DropBase } kind=Reset;
         std::int64_t start=0,bytes=-1;
@@ -44,6 +53,14 @@ struct OriginCache::Data {
     static constexpr unsigned call_bits=6,bits=8;
     static unsigned index(std::uint32_t ip,unsigned width) {return (ip*2654435769u)>>(32-width);}
     std::array<Call,1u<<call_bits> calls;
+    struct LiteralMemo {
+        std::uint32_t ip=UINT32_MAX;
+        bool has_bp=false;
+        LiteralWrite literal{};
+    };
+    // An explicit origin query pays for its first proof, not ordinary
+    // frame lookups. A cached empty receipt is a checked negative.
+    std::unique_ptr<std::array<LiteralMemo,1u<<call_bits>> literals;
     // Keep tags together so a first query only touches the instructions
     // it really decodes. Zero is empty, a valid tag is its RVA plus one.
     std::array<std::uint32_t,1u<<bits> tags{};
@@ -54,6 +71,7 @@ OriginCache::~OriginCache()=default;
 
 namespace {
 using Instruction=OriginCache::Data::Instruction;
+using LiteralWrite=OriginCache::Data::LiteralWrite;
 struct Decoder {
     OriginCache::Data *cache=nullptr;
     Decoder()=default;
@@ -351,7 +369,7 @@ struct CallSite {
 };
 CallEffect call_effect(const Decoder &,const Image &,std::uint32_t,const ZydisDecodedInstruction &,ZydisRegister,
                        unsigned result_bytes=0,CallSite *site=nullptr,CallWalk *walk=nullptr,unsigned depth=0,
-                       bool check_save=false);
+                       bool check_save=false,LiteralWrite *literal=nullptr);
 bool fixed_data_write(const Image &,std::uint32_t,const Instruction &,const ZydisDecodedOperand &);
 struct LeafWrites {
     // Relative to RSP on callee entry. Include the pushed return address.
@@ -389,6 +407,13 @@ struct StackHistory {
     std::array<Frame,128> before;
     bool sysv;
     std::array<Write,128> writes;
+    struct CallLiteral {
+        unsigned index=0;
+        LiteralWrite proof{};
+    };
+    static constexpr unsigned literal_limit=8;
+    std::unique_ptr<std::array<CallLiteral,literal_limit>> literals;
+    unsigned literal_count=0;
     struct State {
         Frame frame;
         StackRegisters regs;
@@ -397,7 +422,8 @@ struct StackHistory {
     // Supply no caller history. The footprint includes nested return
     // addresses and is relative to RSP immediately before CALL.
     static FrameEffect inspect_call(const Decoder &decoder,const Image &image,std::uint32_t ip,
-                                    const ZydisDecodedInstruction &ins,bool has_sp,bool has_bp) {
+                                    const ZydisDecodedInstruction &ins,bool has_sp,bool has_bp,
+                                    LiteralWrite *literal=nullptr) {
         CallWalk walk;
         CallSite site({},ip,false);
         if (call_effect(decoder,image,ip,ins,ZYDIS_REGISTER_NONE,0,&site,&walk)==CallEffect::Preserved) {
@@ -408,33 +434,59 @@ struct StackHistory {
         if (has_sp && leaf.prove(decoder,image,ip,ins))
             return {FrameEffect::Private,leaf.low-8,leaf.high-leaf.low};
         if (ins.meta.branch_type==ZYDIS_BRANCH_TYPE_NEAR &&
-            call_effect(decoder,image,ip,ins,ZYDIS_REGISTER_RBP)!=CallEffect::Unproved) return {FrameEffect::Convention};
+            call_effect(decoder,image,ip,ins,ZYDIS_REGISTER_RBP,0,nullptr,nullptr,0,false,literal)!=CallEffect::Unproved)
+            return {FrameEffect::Convention};
         return {};
     }
     static FrameEffect frame_effect(const Decoder &decoder,const Image &image,std::uint32_t ip,
-                                    const ZydisDecodedInstruction &ins,const Frame &frame) {
+                                    const ZydisDecodedInstruction &ins,const Frame &frame,
+                                    LiteralWrite *literal=nullptr) {
         const bool has_sp=frame.sp!=Frame::unknown,has_bp=frame.bp!=Frame::unknown;
         if (!has_sp || !decoder.cache || ip==UINT32_MAX)
-            return inspect_call(decoder,image,ip,ins,has_sp,has_bp);
-        auto &slot=decoder.cache->calls[OriginCache::Data::index(ip,OriginCache::Data::call_bits)];
-        if (slot.ip!=ip || slot.has_bp!=has_bp)
-            slot={ip,has_bp,inspect_call(decoder,image,ip,ins,true,has_bp)};
+            return inspect_call(decoder,image,ip,ins,has_sp,has_bp,literal);
+        const auto index=OriginCache::Data::index(ip,OriginCache::Data::call_bits);
+        auto &slot=decoder.cache->calls[index];
+        const bool miss=slot.ip!=ip || slot.has_bp!=has_bp;
+        if (!literal) {
+            if (miss) slot={ip,has_bp,inspect_call(decoder,image,ip,ins,true,has_bp)};
+            return slot.effect;
+        }
+        if (!decoder.cache->literals) decoder.cache->literals=std::make_unique<
+            std::array<OriginCache::Data::LiteralMemo,1u<<OriginCache::Data::call_bits>>();
+        auto &memo=(*decoder.cache->literals)[index];
+        const bool checked=memo.ip==ip && memo.has_bp==has_bp;
+        if (miss) {
+            LiteralWrite found{};
+            slot={ip,has_bp,inspect_call(decoder,image,ip,ins,true,has_bp,checked ? nullptr : &found)};
+            if (!checked) memo={ip,has_bp,found};
+        } else if (!checked) {
+            LiteralWrite found{};
+            // A legacy cache hit may predate the first explicit Origin.
+            // Only replay the old bounded convention walk, never the
+            // two footprint attempts or an already checked receipt.
+            if (slot.effect.kind==FrameEffect::Convention && ins.meta.branch_type==ZYDIS_BRANCH_TYPE_NEAR)
+                call_effect(decoder,image,ip,ins,ZYDIS_REGISTER_RBP,0,nullptr,nullptr,0,false,&found);
+            memo={ip,has_bp,found};
+        }
+        *literal=memo.literal;
         return slot.effect;
     }
     // Advance one instruction in path-entry coordinates. The same transfer
     // handles caller arguments, frame aliases and the ordinary store history.
     static Write advance(const Decoder &decoder,const Image &image,std::uint32_t ip,State &state,
-                         bool allow_abi,bool vector_stores,std::int64_t *operand_slot=nullptr,bool verified_calls=false) {
+                         bool allow_abi,bool vector_stores,std::int64_t *operand_slot=nullptr,bool verified_calls=false,
+                         LiteralWrite *literal=nullptr) {
         auto &[frame,regs]=state;
         Write w;
         Instruction op;
         if (!decoder.read(image,ip,op) || opaque(op.ins)) {
             frame={Frame::unknown,Frame::unknown,false}; regs={}; w.bytes=-1; return w;
         }
-        return apply(decoder,image,ip,op,state,allow_abi,vector_stores,operand_slot,verified_calls);
+        return apply(decoder,image,ip,op,state,allow_abi,vector_stores,operand_slot,verified_calls,literal);
     }
     static Write apply(const Decoder &decoder,const Image &image,std::uint32_t ip,const Instruction &op,State &state,
-                       bool allow_abi,bool vector_stores,std::int64_t *operand_slot,bool verified_calls) {
+                       bool allow_abi,bool vector_stores,std::int64_t *operand_slot,bool verified_calls,
+                       LiteralWrite *literal=nullptr) {
         auto &[frame,regs]=state;
         Write w;
         const auto m=op.ins.mnemonic;
@@ -444,9 +496,22 @@ struct StackHistory {
                 else {frame.sp-=8; w={frame.sp,8,-1};}
                 return w;
             }
+            if (verified_calls) {regs={}; frame.bp=Frame::unknown; return w;}
+            LiteralWrite symbolic;
+            const auto effect=allow_abi ? frame_effect(decoder,image,ip,op.ins,frame,
+                literal && frame.entry_coordinates && frame.sp!=Frame::unknown ? &symbolic : nullptr) : FrameEffect{};
+            if (symbolic.bytes) {
+                const auto base=regs.get(frame,symbolic.base).slot();
+                const auto delta=symbolic.offset;
+                if (base!=Frame::unknown && (delta>=0 ? base<=INT64_MAX-delta : base>=INT64_MIN-delta)) {
+                    const auto start=base+delta;
+                    if (start>=frame.sp && start<=-static_cast<int>(symbolic.bytes)) {
+                        *literal=symbolic;
+                        literal->offset=start;
+                    }
+                }
+            }
             regs={};
-            if (verified_calls) {frame.bp=Frame::unknown; return w;}
-            const auto effect=allow_abi ? frame_effect(decoder,image,ip,op.ins,frame) : FrameEffect{};
             if (effect.bytes>0) {
                 if (frame.sp!=Frame::unknown) w={frame.sp+effect.start,effect.bytes,-1};
                 else w.bytes=-1;
@@ -530,17 +595,24 @@ struct StackHistory {
         return w;
     }
     StackHistory(const Decoder &decoder,const Image &image,std::span<const std::uint32_t> path,bool allow_abi=false,
-                 bool vector_stores=false) : sysv(image.sysv_abi()) {
+                 bool vector_stores=false,bool literal_origin=false) : sysv(image.sysv_abi()) {
         State state;
         for (std::size_t i=0;i<path.size();++i) {
             before[i]=state.frame;
-            writes[i]=advance(decoder,image,path[i],state,allow_abi,vector_stores,&before[i].memory);
+            LiteralWrite found;
+            writes[i]=advance(decoder,image,path[i],state,allow_abi,vector_stores,&before[i].memory,false,
+                              literal_origin && literal_count<=literal_limit ? &found : nullptr);
+            if (!found.bytes) continue;
+            if (literal_count==literal_limit) { ++literal_count; literals.reset(); continue; }
+            if (!literals) literals=std::make_unique<std::array<CallLiteral,literal_limit>>();
+            (*literals)[literal_count++]={static_cast<unsigned>(i),found};
         }
     }
     struct Definition {
         int index=-1;
         std::int64_t argument=0;
         bool reached_start=false;
+        LiteralWrite literal{};
     };
     // Win64 home space has an address but no implicit argument value. A
     // callee can pass the coordinate outwards to look for an actual store.
@@ -560,11 +632,22 @@ struct StackHistory {
         if (address%8) text+="+"+std::to_string(address%8);
         return text;
     }
-    Definition find(unsigned pos,std::int64_t start,unsigned bits,bool reaches_entry) const {
+    Definition find(unsigned pos,std::int64_t start,unsigned bits,bool reaches_entry,
+                    bool literal_calls=false) const {
         const auto end=start+bits/8;
+        const auto sp=literal_calls ? before[pos].sp : Frame::unknown;
         while (pos) {
             const auto &w=writes[--pos];
-            if (w.bytes<0) return {};
+            if (literal_calls) literal_calls=before[pos].sp==sp && before[pos].entry_coordinates;
+            if (w.bytes<0) {
+                // Retain the unknown-write barrier for every other byte.
+                if (literal_calls && literals) for (unsigned i=0;i<literal_count;++i) {
+                    const auto &item=(*literals)[i];
+                    if (item.index==pos && item.proof.bytes*8u==bits && item.proof.offset==start)
+                        return {-1,0,false,item.proof};
+                }
+                return {};
+            }
             if (!w.overlaps(start,end)) continue;
             if (w.source>=0 && start>=w.address && end<=w.address+w.bytes) return {static_cast<int>(pos),0};
             return {};
@@ -820,9 +903,43 @@ static CallEffect branch_preservation(const Decoder &decoder,const Image &image,
     return CallEffect::Preserved;
 }
 
+// Summarize at most one exact literal store through an unchanged entry
+// register. This follows the already-decoded fallback walk, not a second
+// callee search. Reject implicit/conditional writes and all competing stores.
+bool note_literal_write(const Instruction &op,std::uint32_t ip,unsigned &changed,LiteralWrite &result) {
+    unsigned writes=0;
+    for (unsigned i=0;i<op.ins.operand_count;++i) {
+        const auto &v=op.op[i];
+        if (!(v.actions&ZYDIS_OPERAND_ACTION_MASK_WRITE)) continue;
+        if (v.type==ZYDIS_OPERAND_TYPE_REGISTER) {
+            const auto dst=parent(v.reg.value);
+            if (dst==ZYDIS_REGISTER_RSP || dst==ZYDIS_REGISTER_RBP) return false;
+            if (dst>=ZYDIS_REGISTER_RAX && dst<=ZYDIS_REGISTER_R15)
+                writes|=1u<<(dst-ZYDIS_REGISTER_RAX);
+            continue;
+        }
+        if (result.bytes || i || op.ins.mnemonic!=ZYDIS_MNEMONIC_MOV ||
+            op.ins.operand_count_visible!=2 || v.type!=ZYDIS_OPERAND_TYPE_MEMORY ||
+            v.mem.type!=ZYDIS_MEMOP_TYPE_MEM || v.actions!=ZYDIS_OPERAND_ACTION_WRITE ||
+            !stack_address_operand(op,v) || v.mem.index!=ZYDIS_REGISTER_NONE ||
+            v.mem.base==ZYDIS_REGISTER_RSP || v.mem.base==ZYDIS_REGISTER_RBP ||
+            (changed&(1u<<(v.mem.base-ZYDIS_REGISTER_RAX))) ||
+            (v.size!=8 && v.size!=16 && v.size!=32 && v.size!=64) ||
+            op.op[1].type!=ZYDIS_OPERAND_TYPE_IMMEDIATE) return false;
+        const auto encoded=op.ins.raw.imm[0].size;
+        if (encoded!=v.size && !(encoded==32 && v.size==64)) return false;
+        const auto mask=v.size==64 ? UINT64_MAX : (UINT64_C(1)<<v.size)-1;
+        const auto raw=op.op[1].imm.value.u;
+        const auto value=encoded==32 && v.size==64 ? std::uint64_t(std::int64_t(std::int32_t(raw))) : raw&mask;
+        result={value,v.mem.disp.value,ip,v.mem.base,static_cast<unsigned char>(v.size/8)};
+    }
+    changed|=writes;
+    return true;
+}
+
 CallEffect call_effect(const Decoder &decoder,const Image &image,std::uint32_t ip,const ZydisDecodedInstruction &call,
                        ZydisRegister root,unsigned result_bytes,CallSite *site,CallWalk *walk,unsigned depth,
-                       bool check_save) {
+                       bool check_save,LiteralWrite *literal) {
     if (site) {
         site->returned=false; site->tail_count=0; site->ret=0;
         site->low_sp=0;
@@ -852,6 +969,15 @@ CallEffect call_effect(const Decoder &decoder,const Image &image,std::uint32_t i
     auto &path=site ? site->path : local_path;
     unsigned first_write=48,last_write=0;
     unsigned defined_bytes=0,changed_bytes=0;
+    unsigned literal_writes=0;
+    LiteralWrite candidate;
+    if (literal) {
+        const auto piece=image.runtime_piece(body->start);
+        if (!image.sysv_abi() || call.mnemonic!=ZYDIS_MNEMONIC_CALL || call.operand_width!=64 ||
+            call.meta.branch_type!=ZYDIS_BRANCH_TYPE_NEAR || call.operand_count_visible!=1 ||
+            !call.raw.imm[0].is_relative || !piece || piece->entry!=body->start || piece->begin!=body->start ||
+            piece->end-body->start!=body->size) literal=nullptr;
+    }
     std::int64_t sp=0;
     bool check_frame=false,needs_save=check_save;
     for (unsigned off=0, n=0;off<body->size && n<path.size();++n) {
@@ -963,8 +1089,11 @@ CallEffect call_effect(const Decoder &decoder,const Image &image,std::uint32_t i
                 site->changed=changed_bytes&result_bytes; site->defined=defined_bytes&result_bytes;
                 if (site->route) site->route->defined=site->defined==result_bytes;
             }
-            if (first_write==48 || (saved && restores_input(decoder,image,leaf,first_write,last_write,root)))
+            if (first_write==48 || (saved && restores_input(decoder,image,leaf,first_write,last_write,root))) {
+                if (literal && op.ins.operand_width==64) *literal=candidate;
                 return CallEffect::Preserved;
+            }
+
             return result_bytes && (defined_bytes&result_bytes)==result_bytes ? CallEffect::DefinedReturn : CallEffect::Unproved;
         }
         switch (op.ins.meta.category) {
@@ -980,6 +1109,7 @@ CallEffect call_effect(const Decoder &decoder,const Image &image,std::uint32_t i
         default:
             if (op.ins.mnemonic!=ZYDIS_MNEMONIC_LEA && op.ins.mnemonic!=ZYDIS_MNEMONIC_ENDBR64) return fallback;
         }
+        if (literal && !note_literal_write(op,path[n],literal_writes,candidate)) literal=nullptr;
         for (unsigned i=0;i<op.ins.operand_count;++i) {
             const auto &v=op.op[i];
             if (vector>=0 && v.type==ZYDIS_OPERAND_TYPE_REGISTER && xmm_id(v.reg.value)==vector &&
@@ -2283,8 +2413,10 @@ NativeAnswer local_query(const Image &image, NativeMode mode, std::uint32_t begi
         return trace.run(part,std::move(out.scope));
     }
     std::optional<StackHistory> stack;
+    const bool literal_origin=mode==NativeMode::Origin && origin && origin->expand_returns &&
+        !origin->callee_entry && !origin->first_write_only && reaches_entry;
     auto frame_at=[&](unsigned pos) -> const Frame & {
-        if (!stack) stack.emplace(decoder,image,history.first(pos+1),true);
+        if (!stack) stack.emplace(decoder,image,history.first(pos+1),true,false,literal_origin);
         return stack->before[pos];
     };
     auto note_frame=[&] {
@@ -2853,7 +2985,14 @@ NativeAnswer local_query(const Image &image, NativeMode mode, std::uint32_t begi
                         return out;
                     }
                     const auto start=slot+byte;
-                    const auto def=stack->find(pos,start,bits,reaches_entry && stack->before[pos].entry_coordinates);
+                    const bool literal_calls=literal_origin && !product && !next_is_base && !byte && bits==src.size;
+                    const auto def=stack->find(pos,start,bits,reaches_entry && stack->before[pos].entry_coordinates,
+                                               literal_calls);
+                    if (def.literal.bytes) {
+                        out.lines.back().text+=" ; loaded value=0x"+hex_rva(def.literal.value)+
+                            " from callee store +0x"+hex_rva(def.literal.writer);
+                        return out;
+                    }
                     if (def.index>=0) {
                         wanted=store_source(def.index,start,bits);
                         if (wanted==ZYDIS_REGISTER_NONE) return out;
