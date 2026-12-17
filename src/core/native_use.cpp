@@ -112,7 +112,7 @@ bool dead_after_branch(const Image &image,const FunctionCode &code,std::uint32_t
            dead_from(image,code,branch_rva,reg);
 }
 
-template<unsigned MaxPaths=16>
+template<unsigned MaxPaths=16,bool FindReturn=false>
 static bool dead_in_graph(const Image &image,const FunctionCode &code,std::uint32_t first,Reg reg,bool scalar_result) {
     const auto target=full(reg);
     if (target<ZYDIS_REGISTER_RAX || target>ZYDIS_REGISTER_R15 || target==ZYDIS_REGISTER_RSP ||
@@ -124,17 +124,42 @@ static bool dead_in_graph(const Image &image,const FunctionCode &code,std::uint3
     unsigned size=1,left=4*MaxPaths;
     for (unsigned n=0;n<size;++n) {
         auto i=code.ops.find(work[n]);
-        if (i==code.ops.end()) return false;
+        if (i==code.ops.end()) {
+            if constexpr (FindReturn) continue;
+            return false;
+        }
         for (;;) {
             if (!left) return false;
             --left;
             const auto &[ip,op]=*i;
-            const auto effect=access(image,ip,op,target,scalar_result,left);
-            if (effect==Effect::Unproved) return false;
-            if (effect==Effect::Dead) break;
             const auto kind=op.ins.meta.category;
+            if constexpr (FindReturn) {
+                const auto &ins=op.ins;
+                if (op.no_return || image.go_code(ip)) break;
+                if (ins.mnemonic==ZYDIS_MNEMONIC_RET && !ins.operand_count_visible &&
+                    ins.operand_width==64 && ins.meta.branch_type==ZYDIS_BRANCH_TYPE_NEAR)
+                    return true;
+                if (ins.mnemonic!=ZYDIS_MNEMONIC_NOP) {
+                    // Do not follow calls (including a recursive next
+                    // iteration), unknown instructions or partial writes.
+                    if (!ordinary(ins)) break;
+                    ZydisDecodedOperand all[ZYDIS_MAX_OPERAND_COUNT];
+                    const auto args=data_operands(image,ip,op,all);
+                    if (!args.data() || std::any_of(args.begin(),args.end(),[&](const auto &arg) {
+                        return arg.type==ZYDIS_OPERAND_TYPE_REGISTER && full(arg.reg.value)==target &&
+                               (arg.actions&ZYDIS_OPERAND_ACTION_MASK_WRITE);
+                    })) break;
+                }
+            } else {
+                const auto effect=access(image,ip,op,target,scalar_result,left);
+                if (effect==Effect::Unproved) return false;
+                if (effect==Effect::Dead) break;
+            }
             if (kind==ZYDIS_CATEGORY_COND_BR || kind==ZYDIS_CATEGORY_UNCOND_BR) {
-                if (!op.direct || !op.destination) return false;
+                if (!op.direct || !op.destination) {
+                    if constexpr (FindReturn) break;
+                    return false;
+                }
                 const auto end=work.begin()+size;
                 if (std::find(work.begin(),end,*op.direct)==end) {
                     if (size==work.size()) return false;
@@ -143,14 +168,21 @@ static bool dead_in_graph(const Image &image,const FunctionCode &code,std::uint3
                 if (kind==ZYDIS_CATEGORY_UNCOND_BR) break;
             }
             ++i;
-            if (i==code.ops.end() || std::uint64_t(ip)+op.ins.length!=i->first) return false;
+            if (i==code.ops.end() || std::uint64_t(ip)+op.ins.length!=i->first) {
+                if constexpr (FindReturn) break;
+                return false;
+            }
         }
     }
-    return true;
+    return !FindReturn;
 }
 
 bool dead_from(const Image &image,const FunctionCode &code,std::uint32_t first,Reg reg,bool scalar_result) {
     return code.partial.empty() && dead_in_graph(image,code,first,reg,scalar_result);
+}
+
+bool rax_reaches_return(const Image &image,const FunctionCode &code,std::uint32_t ip) {
+    return code.partial.empty() && dead_in_graph<16,true>(image,code,ip,ZYDIS_REGISTER_RAX,false);
 }
 
 bool dead_after_arm(const Image &image,const FunctionCode &code,std::uint32_t ip,Reg reg) {

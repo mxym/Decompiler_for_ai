@@ -2322,6 +2322,51 @@ def check_masked_entry_bits(exe, root):
                 assert page["lines"] == [{"rva": at, "text": line}] and previous == raw, (page, previous)
 
 
+def check_loop_predicate_result(exe, root):
+    # A nonempty wide-text walk. The two targets after the loop condition
+    # either keep the null result through RET or overwrite it before RET.
+    path = root / "loop-result.elf"
+    for kill,narrow,opaque in ((False, False, False), (True, False, False),
+                               (False, True, False), (True, False, True)):
+        body = bytearray.fromhex(
+            "55 48 89 f5 53 48 83 ec 08 8b 37 85 f6 74 2b 48 89 fb eb 0f 0f 1f 40 00 "
+            "8b 73 04 48 83 c3 04 85 f6 74 10 48 89 ef e8 35 00 00 00 48 85 c0 74 e8 48 89 d8 "
+            "48 83 c4 08 5b 5d c3 31 c0 eb f5")
+        if kill:
+            body[0x22] = 0x17  # Character-zero exit jumps to the same XOR EAX,EAX as empty input.
+        if narrow:
+            body[0x2b:0x2e] = bytes.fromhex("40 85 c0")  # same byte length, TEST EAX,EAX
+        data = elf(0)
+        struct.pack_into("<Q", data, 24, 0)
+        for off in (0x400, 0x500):
+            struct.pack_into("<Q", data, off + 24 + 16, len(body))
+        for at in (0x430, 0x448, 0x478, 0x530):
+            data[at:at+24] = bytes(24)
+        data[0x200:0x280] = bytes([0xCC]) * 0x80
+        data[0x200:0x200+len(body)] = body
+        # A decision before the new result blocks the old straight-line
+        # callee overwrite proof; it must not become a retention witness.
+        helper = bytes.fromhex("48 85 ff 74 04 48 89 f8 c3 31 c0 c3" if opaque else "48 89 f8 c3")
+        data[0x260:0x260+len(helper)] = helper
+        path.write_bytes(data)
+
+        full, page, anchor, raw, again = run(exe, path, [
+            "explain 1000", "explain 1000 1 4", "asm @1 1", "asm 1026 3", "explain 1000"])
+        head = ("while (!call(+0x1060,rdi=rbp).eax) {" if narrow else
+                "while (!call(+0x1060,rdi=rbp).rax) {" if kill else
+                "while (!(rax=call(+0x1060,rdi=rbp).rax)) {")
+        assert full == again and not full["limited"] and text(full).count("call(") == 1, full
+        assert page["lines"] == [{"rva": 0x1012, "text": head}] and page["next_skip"] == 5, page
+        assert head in text(full) and anchor["lines"][0]["rva"] == 0x1012, (full, anchor)
+        assert [row["rva"] for row in raw["lines"]] == [0x1026, 0x102b, 0x102e], raw
+        test = "test eax, eax" if narrow else "test rax, rax"
+        assert test in text(raw) and "jz " in text(raw) and "rax=call" not in text(raw), raw
+        if kill:
+            assert text(full).count("return 0") == 2 and "return rbx" in text(full), full
+        else:
+            assert "if (!esi) ret\n" in text(full) and "rax=rbx\nret" in text(full), full
+
+
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as tmp:
         check(Path(sys.argv[1]).resolve(), Path(tmp))
@@ -2351,6 +2396,7 @@ if __name__ == "__main__":
         check_physical_literal_budget(Path(sys.argv[1]).resolve(), Path(tmp))
         check_masked_entry_bits(Path(sys.argv[1]).resolve(), Path(tmp))
         check_lifetime_aliases(Path(sys.argv[1]).resolve(), Path(tmp))
+        check_loop_predicate_result(Path(sys.argv[1]).resolve(), Path(tmp))
         check_repeated_destructors(Path(sys.argv[1]).resolve(), Path(tmp))
         check_names(Path(sys.argv[1]).resolve(), Path(tmp))
         check_msvc_returns(Path(sys.argv[1]).resolve(), Path(tmp))

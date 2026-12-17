@@ -4030,7 +4030,7 @@ const std::string &render_row(const Image &image, const FunctionCode &code, Func
 // the caller reads exactly the declared width.
 // Accept only a plain copy or a test that evaluates the call exactly once.
 std::string projected_call(const Image &image,const FunctionCode &code,const BodyRow &call,const BodyRow &use,
-                           bool expression=false,std::span<const std::string> inputs={}) {
+                           bool expression=false,std::span<const std::string> inputs={},bool loop_result=false) {
     using Kind=BodyRowKind;
     const auto &op=*call.op;
     if ((call.kind!=Kind::Statement && call.kind!=Kind::ShortAssembly &&
@@ -4133,10 +4133,13 @@ std::string projected_call(const Image &image,const FunctionCode &code,const Bod
         value+="."+reg(source.reg.value)+evidence;
         // A full-width physical zero test can keep the call folded
         // without losing its RAX definition on either successor. Do not
-        // synthesize an EAX write or bind a nested decision expression.
-        const bool bind_rax=!copy && !expression && source.reg.value==ZYDIS_REGISTER_RAX &&
+        // synthesize an EAX write. A loop header can evaluate this assignment
+        // at the original predicate site once per evaluation; other nested
+        // decision expressions keep their old contract.
+        const bool bind_rax=!copy && (!expression || loop_result) && source.reg.value==ZYDIS_REGISTER_RAX &&
             read.ins.mnemonic==ZYDIS_MNEMONIC_TEST &&
-            !dead_from(image,code,use.rva+read.ins.length,source.reg.value);
+            (loop_result ? rax_reaches_return(image,code,use.rva+read.ins.length) :
+                           !dead_from(image,code,use.rva+read.ins.length,source.reg.value));
         // Keep a DLL separator inside the operand when the predicate
         // prefixes a logical negation. The address stays beside the call.
         if (bind_rax) {
@@ -4204,7 +4207,7 @@ std::optional<BodyRow> loop_test(const Image &image,const FunctionCode &code,Fun
         }
         auto gate=test;
         gate.inline_action=0;
-        return branch_expression(image,code,gate,taken,input);
+        return branch_expression(image,code,gate,taken,input,true);
     };
     std::string expr;
     bool saved=head.saved_input;
@@ -5415,13 +5418,13 @@ std::string compact_operation(const Image &image,const FunctionCode &code,Functi
 }
 
 std::string branch_expression(const Image &image,const FunctionCode &code,const BodyRow &test,
-                              bool taken,const BodyRow *input) {
+                              bool taken,const BodyRow *input,bool loop_result) {
     auto gate=test;
     gate.structure(taken ? RegionForm::Taken : RegionForm::If);
     if (!input) return render_condition(image,code,gate,true,{},true);
     const auto &op=*input->op;
     const auto m=op.ins.mnemonic;
-    if (m==ZYDIS_MNEMONIC_CALL) return projected_call(image,code,*input,gate,true);
+    if (m==ZYDIS_MNEMONIC_CALL) return projected_call(image,code,*input,gate,true,{},loop_result);
     // A private load on a short-circuit arm can be part of its predicate.
     // Keep the assignment: subsequent blocks can still read the destination.
     // Use only comparisons where the text evaluates it exactly once.
