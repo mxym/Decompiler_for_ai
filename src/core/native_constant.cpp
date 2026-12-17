@@ -353,6 +353,25 @@ std::optional<std::uint64_t> register_literal(const Image &image,const FunctionC
     return {};
 }
 
+// Ask only for the high bits of the current value. The low dword
+// remains unknown data; this proof says nothing about its storage type.
+bool register_zero_extended_dword(const Image &image,const FunctionCode &code,std::uint32_t ip,
+                                  ZydisRegister source,unsigned &work) {
+    if (!work || !code.bound || code.inferred || code.overlap || code.fragment || code.windowed ||
+        code.resume_rva || !code.partial.empty() ||
+        source<ZYDIS_REGISTER_RAX || source>ZYDIS_REGISTER_R15 || source==ZYDIS_REGISTER_RSP) return false;
+    const auto at=code.ops.find(ip);
+    if (at==code.ops.end()) return false;
+    --work;
+    Constants constants{image,code.ops.begin(),true};
+    const auto limit=std::min(work,8u);
+    constants.remaining=limit;
+    const auto value=constants.before(at,source);
+    work-=limit-constants.remaining;
+    constexpr U64 high=~U64{UINT32_MAX};
+    return (value.known&high)==high && !(value.value&high);
+}
+
 FunctionCode::KnownCall::Literals nearby_call_literals(const Image &image,const FunctionCode &code,std::uint32_t ip,
     std::span<const ZydisRegister> slots,unsigned requested,unsigned &work) {
     FunctionCode::KnownCall::Literals result;

@@ -819,10 +819,20 @@ def check_signed_memory_conversion(exe, root):
         assert text(full)==expr+";" and "XMM0.f64" in brief["scope"], (brief, full)
         assert at["lines"][0]["rva"]==0x1038 and text(at).startswith(f"cvtsi2sd xmm0, {ptr} ptr "), at
 
-    # A zero-extending GPR load is not a signed m32 conversion.
+    # A zero-extending GPR load is not a signed m32 conversion. Keep
+    # the 4-byte read and original r64 FP operation at distinct sites.
+    write("8b 47 04 f2 48 0f 2a c0 ")
+    brief, raw, full = run(exe, path, ["explain 1030", "function-asm 1030", "decompile 1030"])
+    assert not brief["limited"] and text(brief).splitlines() == [
+        "endbr64", "xmm0=0", "eax=[rdi+4]", "xmm0.f64=cvtsi2sd(u32(rax))", "ret"], brief
+    assert [(row["rva"], row["text"]) for row in raw["lines"]] == [
+        (0x1030, "endbr64"), (0x1034, "pxor xmm0, xmm0"), (0x1038, "mov eax, [rdi+0x04]"),
+        (0x103b, "cvtsi2sd xmm0, rax"), (0x1040, "ret")], raw
+    assert not full["limited"] and text(full).splitlines() == [
+        "asm { endbr64 }", "xmm0 = 0;", "eax = mem32[rdi+4];", "asm { cvtsi2sd xmm0, rax }", "ret();"], full
+
     # Preserve unsupported width, extra effect and loader controls.
     for body, loader, keep in (
-            ("8b 47 04 f2 48 0f 2a c0 ", False, "cvtsi2sd xmm0, rax"),
             ("f3 48 0f 2a 47 08 ", False, "cvtsi2ss"),
             (qword+"f2 0f 58 c1 ", False, "cvtsi2sd"),
             (qword+"66 0f ef c9 ", False, "xmm1=0"),
@@ -992,6 +1002,42 @@ def check_entry_vector_bit_copies(exe, root):
         assert physical[site]==instruction, raw
 
 
+def check_unsigned_conversion_source(exe, root):
+    # The second conversion is not paired with its original XMM0 clear.
+    # A physical dword write nevertheless proves the high half of RDX.
+    body=bytes.fromhex("f3 0f 1e fa 66 0f ef c0 48 85 c9 74 12 48 85 d2 74 0d "
+                       "f6 42 08 80 74 07 8b 42 18 85 c0 75 05 c3 0f 1f 40 00 "
+                       "8b 52 1c 66 0f ef c0 66 0f ef c9 f3 48 0f 2a c8 f3 48 0f 2a c2 f3 0f 5e c1 c3")
+    cvt=bytes.fromhex("f3 48 0f 2a c2")
+    signed=bytes.fromhex("f3 0f 2a c2")
+    load=bytes.fromhex("8b 52 1c")
+    cases=[
+        body,
+        body.replace(load,bytes.fromhex("8d 52 1c 90")),  # equivalent width through dword LEA and NOP
+        body.replace(load,bytes.fromhex("48 8b 52 1c")), # full-width value can have a sign bit
+        body.replace(load,bytes.fromhex("66 8b 52 1c")), # high bits survive a partial DX write
+        body.replace(cvt,signed),                       # actual signed dword conversion
+        body.replace(cvt,bytes.fromhex("48 89 ca")+cvt), # overwrite the proof with full RCX
+    ]
+    data, ips=program([b"\xc3",*cases])
+    path=root/"unsigned-conversion.dll"
+    path.write_bytes(data)
+    for i,(ip,code) in enumerate(zip(ips[1:],cases)):
+        expect="cvtsi2ss xmm0, "+("edx" if i==4 else "rdx")
+        brief, raw, full, again=run(exe,path,[f"explain {ip:x}",f"function-asm {ip:x} 40",
+                                            f"decompile {ip:x} 40",f"explain {ip:x}"])
+        projected="xmm0.f32=cvtsi2ss(u32(rdx))"
+        assert text(brief)==text(again) and not brief["limited"],brief
+        if i<2:
+            assert projected in text(brief) and "xmm1={cvtsi2ss(rax)}" in text(brief),brief
+            assert text(brief).index("edx=")<text(brief).index(projected)<text(brief).index("xmm0.f32/="),brief
+        else:
+            assert projected not in text(brief) and expect in text(brief),brief
+        assert projected not in text(full) and expect in text(full),full
+        site=ip+code.index(signed if i==4 else cvt)
+        assert {r["rva"]:r["text"] for r in raw["lines"]}[site]==expect,raw
+
+
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as tmp:
         check(Path(sys.argv[1]).resolve(), Path(tmp))
@@ -1013,4 +1059,5 @@ if __name__ == "__main__":
         check_ordered_float_reuse(Path(sys.argv[1]).resolve(), Path(tmp))
         check_extended_word_to_double(Path(sys.argv[1]).resolve(), Path(tmp))
         check_entry_vector_bit_copies(Path(sys.argv[1]).resolve(), Path(tmp))
+        check_unsigned_conversion_source(Path(sys.argv[1]).resolve(), Path(tmp))
     print("[PASS] typed terminal results and preserved return addresses")

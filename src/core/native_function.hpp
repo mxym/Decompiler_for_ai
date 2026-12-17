@@ -263,6 +263,8 @@ struct FunctionCode {
 
 std::optional<std::uint64_t> register_literal(const Image &image,const FunctionCode &code,std::uint32_t ip,
                                                const ZydisDecodedOperand &src,bool straight_line=false);
+bool register_zero_extended_dword(const Image &image,const FunctionCode &code,std::uint32_t ip,
+                                  ZydisRegister source,unsigned &work);
 FunctionCode::KnownCall::Literals nearby_call_literals(const Image &image,const FunctionCode &code,std::uint32_t ip,
     std::span<const ZydisRegister> slots,unsigned requested,unsigned &work);
 void resolve_index(const Image &image,FunctionCode &code,decltype(FunctionCode::ops)::iterator it);

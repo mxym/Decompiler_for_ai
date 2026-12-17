@@ -4378,6 +4378,34 @@ bool compact_vector(const BodyRow &row,const BodyRow *prior,BodyRow &result) {
     return true;
 }
 
+// Keep the same signed conversion, but expose its effective unsigned
+// input when the physical source's high dword is known zero.
+bool compact_unsigned_conversion(const Image &image,const FunctionCode &code,const BodyRow &row,
+                                 BodyRow &result,unsigned &work) {
+    if (row.kind!=BodyRowKind::Assembly || !row.op || row.count!=1 || row.compact_count!=1 ||
+        row.compact_label || row.region!=RegionForm::None || row.compact_exit() ||
+        code.transfers.contains(row.rva)) return false;
+    const auto &op=*row.op;
+    const auto &ins=op.ins;
+    const auto m=ins.mnemonic;
+    if ((m!=ZYDIS_MNEMONIC_CVTSI2SS && m!=ZYDIS_MNEMONIC_CVTSI2SD) ||
+        ins.encoding!=ZYDIS_INSTRUCTION_ENCODING_LEGACY || ins.operand_count_visible!=2 ||
+        (ins.attributes&special_prefix) || op.incoming || op.remote_label || op.non_branch_entry ||
+        op.names || op.object_inputs[1]) return false;
+    const auto &dst=op.ops[0],&src=op.ops[1];
+    if (!xmm_operand(dst) || src.type!=ZYDIS_OPERAND_TYPE_REGISTER || src.size!=64 ||
+        src.actions!=ZYDIS_OPERAND_ACTION_READ ||
+        !register_zero_extended_dword(image,code,row.rva,src.reg.value,work)) return false;
+    // Name only the lane written by the legacy instruction. Do not
+    // assert a clear of the other lanes or fold the original source write.
+    const bool single=m==ZYDIS_MNEMONIC_CVTSI2SS;
+    result=row;
+    result.kind=BodyRowKind::Text;
+    result.text=reg(dst.reg.value)+(single ? ".f32=cvtsi2ss(u32(" : ".f64=cvtsi2sd(u32(")+
+                reg(src.reg.value)+"))";
+    return true;
+}
+
 // A confirmed switch already expresses the lookup. Hide its straight-line
 // address computation only if every case discards the scratch registers
 // and flags. Stop at the selector itself, even if a predecessor calculated
@@ -4906,7 +4934,7 @@ void compact_first_uses(const Image &image,const FunctionCode &code,FunctionBody
     const auto size=index.empty() ? body.rows.size() : index.size();
     auto id_at=[&](std::size_t i) {return index.empty() ? i : index[i];};
     std::size_t kept=0;
-    unsigned budget=32,switch_budget=512,input_budget=96;
+    unsigned budget=32,switch_budget=512,input_budget=96,conversion_work=32;
     bool replaced=false;
     std::size_t raw=0;
     const auto trim_switch=[&](const BodyRow &row) {
@@ -4949,7 +4977,8 @@ void compact_first_uses(const Image &image,const FunctionCode &code,FunctionBody
             BodyRow update{};
             const auto *prior=kept ? &body.compact_at(id_at(kept-1)) : nullptr;
             if ((first.kind==BodyRowKind::Assembly && compact_update(image,code,first,prior,proof,update)) ||
-                compact_vector(first,prior,update)) {
+                compact_vector(first,prior,update) ||
+                compact_unsigned_conversion(image,code,first,update,conversion_work)) {
                 if (update.count>1) {
                     --kept;
                     if (prior->kind==BodyRowKind::Assembly) --raw;
