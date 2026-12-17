@@ -966,10 +966,37 @@ def check_pextrw_load_witness(exe, path):
             assert first["lines"]+tail["lines"] == cold["lines"], (first, tail, cold)
 
 
+def check_interleaved_scalar_reads(exe, path):
+    # Three independent m64 reads; broadcast one, then select the
+    # appropriate distinct old qword of the packed sum at each result.
+    body = bytes.fromhex("66 0f 12 17 66 0f 16 16 f2 0f 10 02 66 0f 14 c0 "
+                         "66 0f 58 c2 66 0f 28 c8 66 0f 15 c9 c3")
+    path.write_bytes(framed([(0x1000,b"\xc3",""), (0x1020,body,"")]))
+    qs = ("origin 103c,xmm0.f64", "origin 103c,xmm1.f64", "origin 103c,xmm0.u128")
+    for compact in (False, True):
+        low, high, both, raw, _, warm_low, warm_high, warm_both = session(
+            exe, path, *qs, "function-asm 1020 30", "explain 1020", *qs, compact=compact)
+        assert [low["lines"], high["lines"], both["lines"]] == [
+            warm_low["lines"], warm_high["lines"], warm_both["lines"]], (low, high, both)
+        machine = {row["rva"]: row["text"] for row in raw["lines"]}
+        assert list(machine) == list(range(0x1020, 0x1040, 4)), raw
+        assert machine[0x1020].startswith("movlpd xmm2, [rdi]"), raw
+        assert machine[0x1024].startswith("movhpd xmm2, [rsi]"), raw
+        assert machine[0x1028].startswith("movsd xmm0, qword ptr [rdx]"), raw
+        for result, selected in ((low, [0x1020,0x1028]), (high,[0x1024,0x1028]),
+                                 (both,[0x1020,0x1024,0x1028])):
+            actual = [row["rva"] for row in result["lines"]
+                      if row["text"].startswith(("movlpd ", "movhpd ", "movsd "))]
+            assert sorted(actual)==selected and not result["limited"], result
+            assert "unresolved" not in result.get("scope",""), result
+        assert high["lines"][0]["rva"]==0x1038 and low["lines"][0]["rva"]==0x1030, (low,high)
+
+
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as tmp:
         exe = Path(sys.argv[1]).resolve()
         check_pextrw_load_witness(exe, Path(tmp)/"pextrw-load-witness.elf")
+        check_interleaved_scalar_reads(exe, Path(tmp)/"interleaved-qwords.elf")
         check_rsp_copy_coordinates(exe, Path(tmp)/"rsp-copy-coordinates.elf")
         check_split_word_stack_value(exe, Path(tmp)/"split-word.elf")
         check_preserved_dword(exe, Path(tmp)/"preserved-dword.elf")

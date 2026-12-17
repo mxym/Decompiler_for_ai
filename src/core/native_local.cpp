@@ -2769,6 +2769,8 @@ class XmmTrace {
             write.affected=wanted;
             write.inputs[0]=write.inputs[1]=wanted;
         }
+        if (!write.known && operand==0 && scan.expand_returns)
+            write=xmm_origin_interleave(op.ins,op.op,wanted);
         if (!write.known) write.affected=wanted;
         if (!write.affected) return;
         consume(id,write.affected);
