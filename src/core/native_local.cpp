@@ -2796,6 +2796,11 @@ static NativeAnswer local_query_body(const Image &image, NativeMode mode, std::u
         out.scope+="; additional sources unresolved";
     };
     bool need_dword_definition=false;
+    struct RhsObservation {
+        ZydisRegister base=ZYDIS_REGISTER_NONE;
+        std::uint32_t operation=0,younger=0,call=0;
+        unsigned count=0;
+    } rhs;
     std::optional<std::uint32_t> rotate_next;
     unsigned rotate_left=8;
     auto unresolved_rotate=[&] {
@@ -2810,6 +2815,32 @@ static NativeAnswer local_query_body(const Image &image, NativeMode mode, std::u
             if (origin) origin->uncertain=true;
             out.scope+="; earlier source unresolved";
             return out;
+        }
+        // Observe the RHS address only while following the original lhs
+        // trace. A discontinuity or alias write cannot supply a definition.
+        if (rhs.base!=ZYDIS_REGISTER_NONE) {
+            if (++rhs.count>12 || opaque(item.ins) || std::uint64_t(previous)+item.ins.length!=rhs.younger ||
+                item.ins.meta.category==ZYDIS_CATEGORY_UNCOND_BR || item.ins.meta.category==ZYDIS_CATEGORY_RET)
+                rhs.base=ZYDIS_REGISTER_NONE;
+            else {
+                rhs.younger=previous;
+                for (unsigned i=0;i<item.ins.operand_count;++i) {
+                    const auto &v=item.op[i];
+                    if (!writes(v,rhs.base)) continue;
+                    const auto &src=item.op[1];
+                    if (rhs.call && i==0 && v.reg.value==rhs.base && v.size==64 &&
+                        (v.actions&ZYDIS_OPERAND_ACTION_WRITE) && !(v.actions&ZYDIS_OPERAND_ACTION_CONDWRITE) &&
+                        item.ins.mnemonic==ZYDIS_MNEMONIC_MOV && item.ins.operand_count_visible==2 &&
+                        src.type==ZYDIS_OPERAND_TYPE_MEMORY && src.size==64 && item.ins.address_width==64 &&
+                        src.mem.segment==ZYDIS_REGISTER_DS && src.mem.index==ZYDIS_REGISTER_NONE &&
+                        LeafReads::index(src.mem.base)!=LeafReads::invalid &&
+                        src.mem.disp.value>=INT32_MIN && src.mem.disp.value<=INT32_MAX)
+                        *origin->rhs_address={previous,rhs.operation,rhs.call,rhs.base,src.mem.base,
+                                              static_cast<std::int32_t>(src.mem.disp.value)};
+                    rhs.base=ZYDIS_REGISTER_NONE;
+                    break;
+                }
+            }
         }
         const auto root=parent(wanted);
         if (rotate_next) {
@@ -2927,6 +2958,7 @@ static NativeAnswer local_query_body(const Image &image, NativeMode mode, std::u
         if (item.ins.meta.category == ZYDIS_CATEGORY_CALL) {
             collect_zero=false;
             if (call_to_next(item.ins)) {
+                rhs.base=ZYDIS_REGISTER_NONE;
                 if (root!=ZYDIS_REGISTER_RSP) continue;
                 if (out.lines.size()==limit) out.limited=true;
                 else evidence(previous,decoder.format(item,image.pe.image_base+previous)+" (push return address)");
@@ -2942,6 +2974,15 @@ static NativeAnswer local_query_body(const Image &image, NativeMode mode, std::u
                 !site.route)
                 site.leaf_reads=&leaf_reads;
             const auto effect=call_effect(decoder,image,previous,item.ins,root,accumulator_bytes(wanted),&site);
+            if (rhs.base!=ZYDIS_REGISTER_NONE) {
+                const auto index=LeafReads::index(rhs.base);
+                if (!rhs.call && !site.route && index!=LeafReads::invalid &&
+                    effect==CallEffect::DefinedReturn && site.returned && site.leaf_reads &&
+                    site.leaf_reads->valid && !(site.leaf_reads->touched&(1u<<index)))
+                    rhs.call=previous;
+                else
+                    rhs.base=ZYDIS_REGISTER_NONE;
+            }
             if (site.conditional && origin && origin->expand_returns && root!=ZYDIS_REGISTER_RAX &&
                 preserved_on_returns(decoder,image,item.ins,root,site)) continue;
             if (site.conditional && origin && origin->expand_returns && root==ZYDIS_REGISTER_RAX) {
@@ -3405,6 +3446,11 @@ static NativeAnswer local_query_body(const Image &image, NativeMode mode, std::u
             }
             if (arithmetic && item.op[1].type==ZYDIS_OPERAND_TYPE_MEMORY) {
                 const auto &src=item.op[1];
+                if (!nback && origin && origin->rhs_address && wanted==ZYDIS_REGISTER_RAX && src.size==64 &&
+                    LeafReads::index(src.mem.base)!=LeafReads::invalid && src.mem.base==parent(src.mem.base) &&
+                    src.mem.segment==ZYDIS_REGISTER_DS && src.mem.index==ZYDIS_REGISTER_NONE &&
+                    item.ins.address_width==64 && std::uint64_t(previous)+item.ins.length==use)
+                    rhs={src.mem.base,previous,previous};
                 if (stack_address_operand(item,src)) {
                     const auto slot=slot_at(pos,item,src);
                     if (slot!=Frame::unknown && stack->before[pos].entry_coordinates &&

@@ -618,9 +618,53 @@ def check_inline_operand_reads(exe, tmp):
     assert [r["lines"] for r in query((1,0,2), "--session-compact")] == [normal[i]["lines"] for i in (1,0,2)]
 
 
+def check_paid_rhs_base(exe, tmp):
+    # Same short unnamed getter, different actual RHS base definitions.
+    # Neither the base source load nor its memory can be replayed at CALL.
+    target = 0x1068
+    rows = [(target, bytes.fromhex("f3 0f 1e fa 48 8b 47 60 c3"), "")]
+    cases = []
+    for i, start in enumerate((0x1000, 0x1018, 0x1030, 0x1048)):
+        disp = 0x20+i*8
+        pre = bytes.fromhex(f"53 48 8b 5f {disp:02x} 48 89 f7")
+        if i==2:  # Partial alias write invalidates the older full RBX writer.
+            pre += bytes.fromhex("b3 38")
+        if i==3:  # The original lhs has to cross a second call.
+            pre += jump(b"\xe8", start+len(pre), target)+bytes.fromhex("48 89 c7")
+        call = start+len(pre)
+        code = pre+jump(b"\xe8", call, target)+bytes.fromhex("48 2b 03 5b c3")
+        rows.append((start, code, "41 0e10 8302"))
+        cases.append((start, call, disp))
+    path = tmp / "paid-rhs-origin.elf"
+    path.write_bytes(framed(rows))
+    commands = [f"origin {call+8:x},rax" for _,call,_ in cases]
+
+    def batch(order, mode):
+        p = subprocess.run([exe,path,mode,"--json","--gpu=off"], check=True,
+                           input=("\n".join(commands[i] for i in order)+"\n").encode(),
+                           capture_output=True, timeout=20)
+        assert not p.stderr,p.stderr
+        return [json.loads(x) for x in p.stdout.splitlines()]
+
+    normal = batch(range(4), "--session")
+    assert len(normal)==4
+    for i,(result,(start,call,disp)) in enumerate(zip(normal,cases)):
+        assert not result["limited"]
+        assert result["lines"][0]["rva"]==call+5 and result["lines"][1]["rva"]==call, result
+        extras = [r for r in result["lines"] if r["text"].startswith("rhs base: ")]
+        if i>=2:
+            assert not extras,result
+        else:
+            assert len(extras)==1 and extras[0]["rva"]==start+1, result
+            assert extras[0]["text"]==f"rhs base: mov rbx, [rdi+0x{disp:x}]", result
+    assert batch(reversed(range(4)), "--session")[::-1]==normal
+    assert [r["lines"] for r in batch((1,0,2,3), "--session-compact")] == [normal[i]["lines"] for i in (1,0,2,3)]
+
+
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as tmp:
         exe = Path(sys.argv[1]).resolve()
         run(exe, Path(tmp))
         check_literal_out_store(exe, Path(tmp))
         check_inline_operand_reads(exe, Path(tmp))
+        check_paid_rhs_base(exe, Path(tmp))

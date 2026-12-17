@@ -72,6 +72,14 @@ struct OriginScan {
     struct PointerLoad {ZydisRegister base; std::int64_t displacement; unsigned bits; bool supplies_base;};
     std::optional<StackInput> entry_stack;
     std::optional<PointerLoad> pointer_load;
+    // Owned only by the current top-level Flow Origin query. No child
+    // trace or cached target owns a caller's physical memory operand.
+    struct RhsAddress {
+        std::uint32_t writer=UINT32_MAX,operation,call;
+        ZydisRegister dst,src;
+        std::int32_t displacement;
+    };
+    RhsAddress *rhs_address=nullptr;
     // One exact XMM low-byte-range source, as an index in this query's
     // supplied predecessor span (never a global or cross-callee key).
     struct VectorCopy { unsigned position, id, lanes; };

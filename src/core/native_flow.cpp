@@ -2700,6 +2700,11 @@ NativeAnswer FlowSession::local(FlowRange range, std::uint32_t target, NativeMod
     source.allow_owned_stack_witness=owned_stack_origin &&
         g.code.partial.empty() && !g.code.overlapping && !g.code.resume &&
         g.code.call_entries.empty() && g.code.jumps.empty() && g.code.switches.empty();
+    OriginScan::RhsAddress rhs_address;
+    if (mode==NativeMode::Origin && !vector && function_entry && reached && !join &&
+        g.code.partial.empty() && !g.code.overlapping && !g.code.resume &&
+        g.code.call_entries.empty() && g.code.jumps.empty() && g.code.switches.empty())
+        source.rhs_address=&rhs_address;
     auto result=local_query(state->image,mode,range.start,target,reg,limit,
                             std::span(history).subspan(begin),function_entry && reached,&source);
     if (join && (source.needs_stack_path || source.needs_operand_paths || !source.xmm_pending.empty()) && g.code.partial.empty()) {
@@ -2733,6 +2738,20 @@ NativeAnswer FlowSession::local(FlowRange range, std::uint32_t target, NativeMod
     for (const auto &run:repeats) {
         for (auto &row:result.lines) if (row.rva==run.last)
             row.text+=" ("+std::to_string(run.count)+" consecutive, first +0x"+hex_rva(run.first)+")";
+    }
+    if (rhs_address.writer!=UINT32_MAX && result.error.empty() && !result.limited &&
+        !source.uncertain && !source.needs_operand_paths && !source.needs_stack_path &&
+        source.pending.empty() && result.lines.size()<limit) {
+        const auto has=[&](std::uint32_t ip) {
+            return std::any_of(result.lines.begin(),result.lines.end(),[&](const auto &row) {return row.rva==ip;});
+        };
+        if (has(rhs_address.operation) && has(rhs_address.call) && !has(rhs_address.writer)) {
+            auto text=std::string("rhs base: mov ")+ZydisRegisterGetString(rhs_address.dst)+
+                ", ["+ZydisRegisterGetString(rhs_address.src);
+            const auto d=rhs_address.displacement;
+            if (d) text+=(d<0 ? "-0x" : "+0x")+hex_rva(static_cast<std::uint32_t>(d<0 ? -std::int64_t(d) : d));
+            result.lines.push_back({rhs_address.writer,std::move(text)+"]",range.start});
+        }
     }
     annotate(result);
     return result;
