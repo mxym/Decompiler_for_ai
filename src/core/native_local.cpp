@@ -2451,6 +2451,46 @@ NativeAnswer local_query(const Image &image, NativeMode mode, std::uint32_t begi
         if (value.type!=ZYDIS_OPERAND_TYPE_REGISTER) return ZYDIS_REGISTER_NONE;
         return register_part(value.reg.value,bits,static_cast<unsigned>(start-w.address));
     };
+    // When the incoming RSP offset is unknown, a straight-line suffix
+    // can still prove equality of one write and one load. Do not attach
+    // this local coordinate to the frame model or to argument recovery.
+    bool tried_local_rsp=false;
+    auto local_rsp_store=[&](unsigned pos,const ZydisDecodedOperand &src,Instruction &store)
+                         -> std::optional<unsigned> {
+        auto next=history[pos];
+        for (unsigned walked=0;pos && walked<8;++walked) {
+            const auto ip=history[--pos];
+            if (!decoder.read(image,ip,store) || ip>=next || next-ip!=store.ins.length ||
+                opaque(store.ins) || store.ins.meta.branch_type!=ZYDIS_BRANCH_TYPE_NONE ||
+                store.ins.meta.category==ZYDIS_CATEGORY_CALL || store.ins.meta.category==ZYDIS_CATEGORY_RET ||
+                store.ins.meta.category==ZYDIS_CATEGORY_COND_BR ||
+                store.ins.meta.category==ZYDIS_CATEGORY_UNCOND_BR ||
+                terminal_instruction(store.ins,image.pe.subsystem)) return {};
+            next=ip;
+            bool memory_write=false;
+            for (unsigned i=0;i<store.ins.operand_count;++i) {
+                const auto &operand=store.op[i];
+                if (writes(operand,ZYDIS_REGISTER_RSP)) return {};
+                memory_write|=operand.type==ZYDIS_OPERAND_TYPE_MEMORY &&
+                    (operand.actions&ZYDIS_OPERAND_ACTION_MASK_WRITE);
+            }
+            if (!memory_write) continue;
+            // Even a different base may alias. Stop at the first write
+            // unless it is a complete, ordinary copy to this exact slot.
+            const auto &dst=store.op[0];
+            const auto &value=store.op[1];
+            if (store.ins.mnemonic==ZYDIS_MNEMONIC_MOV && store.ins.operand_count==2 &&
+                store.ins.operand_count_visible==2 && store.ins.address_width==64 &&
+                dst.type==ZYDIS_OPERAND_TYPE_MEMORY && dst.actions==ZYDIS_OPERAND_ACTION_WRITE &&
+                dst.mem.type==ZYDIS_MEMOP_TYPE_MEM && dst.mem.segment==ZYDIS_REGISTER_SS &&
+                dst.mem.base==ZYDIS_REGISTER_RSP && dst.mem.index==ZYDIS_REGISTER_NONE &&
+                dst.mem.disp.value==src.mem.disp.value && dst.size==src.size &&
+                value.type==ZYDIS_OPERAND_TYPE_REGISTER && value.size==src.size &&
+                register_part(value.reg.value,value.size)!=ZYDIS_REGISTER_NONE) return pos;
+            return {};
+        }
+        return {};
+    };
     auto caller_slot=[&](unsigned pos,OriginScan::StackInput input,std::int64_t &start) {
         const auto &frame=frame_at(pos);
         if (frame.sp==Frame::unknown) return StackHistory::Definition{};
@@ -3120,6 +3160,23 @@ NativeAnswer local_query(const Image &image, NativeMode mode, std::uint32_t begi
                 }
                 if (src.mem.base==ZYDIS_REGISTER_RSP) {
                     if (address) {out.scope+="; address relative to local rsp"; return out;}
+                    if (!tried_local_rsp && path && reaches_entry && origin && origin->expand_returns &&
+                        !origin->callee_entry && !origin->operand_inputs && !origin->stack_operands &&
+                        !origin->first_write_only && !next_is_base && image.sysv_abi() &&
+                        m==ZYDIS_MNEMONIC_MOV && src.mem.segment==ZYDIS_REGISTER_SS &&
+                        (width==32 || width==64) && width==op.size && width==src.size && !byte) {
+                        tried_local_rsp=true;
+                        Instruction store;
+                        if (const auto previous_store=local_rsp_store(pos,src,store)) {
+                            const auto ip=history[*previous_store];
+                            if (out.lines.size()==limit) {out.limited=true; return out;}
+                            evidence(ip,"stack store: "+decoder.format(store,image.pe.image_base+ip));
+                            out.scope+="; same local rsp, entry offset unresolved";
+                            wanted=store.op[1].reg.value;
+                            nback=seen-1-*previous_store;
+                            break;
+                        }
+                    }
                     if (origin) origin->uncertain=true;
                     out.scope+="; stack frame unresolved";
                     return out;

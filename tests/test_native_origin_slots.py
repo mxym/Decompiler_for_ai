@@ -227,6 +227,45 @@ def check_operand_rows(exe, path):
         assert raw["lines"][0]["rva"] == starts[0]+1 and text(raw) == ["mov rbx, rcx"]
 
 
+def check_local_rsp(exe, path):
+    # Deliberately unknown entry-relative SP after AND; query only the
+    # reaching bytes in the stable current RSP coordinate system.
+    prefix = "55 48 89 e5 48 83 e4 e0 48 83 ec 20 "
+    save = "48 89 7c 24 08 "
+    load = "48 8b 44 24 08 "
+    cases = {
+        "qword": (save+"44 0f bf 1e 45 31 c0 "+load, "rax", True),
+        "dword": ("89 7c 24 08 8b 44 24 08 ", "eax", True),
+        # A 32-bit hardware load did not read all 64 bits requested.
+        "zero_extend": ("89 7c 24 08 8b 44 24 08 ", "rax", False),
+        "masked_alias": (save+"48 89 e2 48 89 72 08 "+load, "rax", False),
+        "possible_alias": (save+"48 89 31 "+load, "rax", False),
+        "partial": (save+"66 89 74 24 08 "+load, "rax", False),
+        "adjusted_sp": (save+"48 83 ec 20 48 8b 44 24 28 ", "rax", False),
+        "split": (save+"85 d2 74 05 48 89 74 24 08 "+load, "rax", False),
+    }
+    for name, (body, reg, known) in cases.items():
+        code=bytes.fromhex(prefix+body+"c9 c3")
+        data=elf_image()
+        # Use the second sized function, not the ELF loader entry.
+        data[0x220:0x220+len(code)]=code
+        for table in (0x400, 0x500):
+            struct.pack_into("<Q", data, table+2*24+16, len(code))
+        # No neighboring static code symbols at offsets this fixture uses.
+        struct.pack_into("<H", data, 0x400+3*24+6, 0)  # refund
+        struct.pack_into("<H", data, 0x400+5*24+6, 0)  # discount
+        path.write_bytes(data)
+        result, = session(exe, path, f"origin {0x1020+len(code)-2:x},{reg}")
+        writes = [row for row in result["lines"] if row["text"].startswith("stack store:")]
+        assert len(writes) == int(known), (name, result)
+        if known:
+            assert writes[0]["rva"] == 0x1020+len(bytes.fromhex(prefix)), (name, result)
+            assert "same local rsp, entry offset unresolved" in result["scope"], (name, result)
+            assert ("entry rdi" if reg == "rax" else "entry edi") in str(result), (name, result)
+        else:
+            assert "same local rsp" not in result["scope"], (name, result)
+
+
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as tmp:
         exe = Path(sys.argv[1]).resolve()
@@ -234,4 +273,5 @@ if __name__ == "__main__":
         check_helpers(exe, Path(tmp)/"helper.bin")
         check_reuse(exe, Path(tmp)/"reuse.dll")
         check_operand_rows(exe, Path(tmp)/"operands.dll")
+        check_local_rsp(exe, Path(tmp)/"local-rsp.bin")
     print("[PASS] cross-block stack origins, loop stores and helper frame effects")
