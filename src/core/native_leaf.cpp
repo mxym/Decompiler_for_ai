@@ -2834,7 +2834,10 @@ struct FloatState {
     std::uint64_t secondary_definitions=0;
     unsigned used_integers=0;
     bool ordered=false, file_constants=false, watch_secondary=false, allow_shared=false, shared=false;
-    bool allow_signed_memory=false;
+    bool allow_signed_memory=false, allow_extended_word=false;
+    std::uint64_t extended_word=0, word_conversion=0;
+    unsigned word_values=0; // exact current versions, not address dependencies
+    std::uint32_t extended_word_site=0;
     std::uint32_t signed_memory_site=0;
     std::uint64_t signed_memory_effect=0;
 
@@ -2896,10 +2899,21 @@ struct FloatState {
                       m!=ZYDIS_MNEMONIC_MOVSXD)) return false;
         auto deps=src && !zero ? definitions[*src] : 0;
         auto inputs=src && !zero ? integer_inputs[*src] : 0;
+        bool word=false;
         if (source.type==ZYDIS_OPERAND_TYPE_MEMORY) {
             // Keep a pointer read as a load, even when its address is a
             // file-backed global. A bare RIP-relative pointer is not a constant.
-            if (m!=ZYDIS_MNEMONIC_MOV || source.size!=64 || op.ins.address_width!=64) return false;
+            word=allow_extended_word && !extended_word &&
+                (m==ZYDIS_MNEMONIC_MOVSX || m==ZYDIS_MNEMONIC_MOVZX) && op.ops[0].size==32 &&
+                op.ops[0].actions==ZYDIS_OPERAND_ACTION_WRITE && source.size==16 &&
+                source.actions==ZYDIS_OPERAND_ACTION_READ && op.ins.encoding==ZYDIS_INSTRUCTION_ENCODING_LEGACY &&
+                !(op.ins.attributes&ZYDIS_ATTRIB_HAS_SEGMENT) && source.mem.type==ZYDIS_MEMOP_TYPE_MEM &&
+                source.mem.segment==ZYDIS_REGISTER_DS && slot(source.mem.base);
+            if ((!word && (m!=ZYDIS_MNEMONIC_MOV || source.size!=64)) || op.ins.address_width!=64) return false;
+            if (word) {
+                extended_word=bit;
+                extended_word_site=ip;
+            }
             for (const auto reg:{source.mem.base,source.mem.index}) {
                 if (reg==ZYDIS_REGISTER_NONE || reg==ZYDIS_REGISTER_RIP) continue;
                 const auto id=slot(reg);
@@ -2910,6 +2924,12 @@ struct FloatState {
         } else if (!src && source.type!=ZYDIS_OPERAND_TYPE_IMMEDIATE) return false;
         auto value=compute(op,integers,ip);
         if (!value || value->text.size()>100) return false;
+        // A later load can depend on the word as an address. Only an
+        // exact dword copy keeps the same by-value extension proof.
+        const bool word_copy=m==ZYDIS_MNEMONIC_MOV && op.ops[0].size==32 && source.size==32 &&
+            src && (word_values&(1u<<*src));
+        const auto dest_bit=1u<<*dst;
+        word_values=(word_values&~dest_bit) | (word || word_copy ? dest_bit : 0);
         definitions[*dst]=bit | deps;
         integer_inputs[*dst]=inputs;
         integers.regs[*dst]=std::move(*value);
@@ -3016,7 +3036,17 @@ struct FloatState {
         Scalar result{"",bits};
         if (!integer_input(*id,result)) return {};
         // A prior 32-bit register write zero-extended the input to CVTSI2Sx r64.
-        const auto n=original.width<v.size ? original.text : cast(v.size,low_term(original,v.size,0),true);
+        auto n=original.width<v.size ? original.text : cast(v.size,low_term(original,v.size,0),true);
+        if (word_values&(1u<<*id)) {
+            // Use the original m16 bits only for the signed dword
+            // conversion. Reading RAX after an EAX write is different.
+            if (!(definitions[*id]&extended_word) || word_conversion || bits!=64 || v.size!=32) return {};
+            if (original.width==32 && original.division && original.division->step==Division::SignExtended)
+                n=original.division->dividend;
+            else if (original.width<=32 && original.maximum<=UINT16_MAX) n=cast(16,original.text);
+            else return {};
+            word_conversion=bit;
+        }
         result.text=float_type(bits)+"("+n+")";
         return result;
     }
@@ -3671,6 +3701,7 @@ std::optional<std::string> float_leaf(const Image &image,const FunctionCode &cod
     // not start the register-only path that creates a new binding.
     state.allow_shared=ordinary && (!memory_ops || state.ordered);
     state.allow_signed_memory=ordinary && memory_ops==1;
+    state.allow_extended_word=ordinary;
     std::uint64_t bit=1;
     for (const auto &[ip,op]:code.ops) {
         const auto &ins=op.ins;
@@ -3678,17 +3709,19 @@ std::optional<std::string> float_leaf(const Image &image,const FunctionCode &cod
             (ins.attributes&(ZYDIS_ATTRIB_HAS_LOCK|ZYDIS_ATTRIB_HAS_BND|ZYDIS_ATTRIB_HAS_NOTRACK|
                              ZYDIS_ATTRIB_HAS_BRANCH_TAKEN|ZYDIS_ATTRIB_HAS_BRANCH_NOT_TAKEN))) return {};
         if (op.incoming || op.non_branch_entry || op.no_return) {
-            if (state.shared || state.signed_memory_effect) return {};
-            state.allow_shared=state.allow_signed_memory=false;
+            if (state.shared || state.signed_memory_effect || state.extended_word) return {};
+            state.allow_shared=state.allow_signed_memory=state.allow_extended_word=false;
         }
         if (ins.mnemonic==ZYDIS_MNEMONIC_RET) {
-            if ((state.shared || state.signed_memory_effect) &&
+            if ((state.shared || state.signed_memory_effect || state.extended_word) &&
                 std::uint64_t(ip)+ins.length!=*code.bound) return {};
             const auto &value=state.regs[0].low;
             // This is the sole typed operation, not one step of a
             // larger expression whose evaluation order was not tested.
             if (state.signed_memory_effect &&
                 (value.effects!=state.signed_memory_effect || state.integers.reads.size()!=1)) return {};
+            if (state.extended_word && (!state.word_conversion || value.effects!=state.word_conversion ||
+                (!state.ordered && state.integers.reads.size()!=1))) return {};
             // Keep the original exact effect check. The only added
             // definition bits are observed physical writes to XMM1.
             const auto covered=value.effects | value.definitions;
@@ -3703,12 +3736,13 @@ std::optional<std::string> float_leaf(const Image &image,const FunctionCode &cod
             if (state.ordered && !s.reads.empty()) s.eager_reads=s.reads.size()-1;
             auto text=finish_reads(s,value.text,ip,&fields);
             if (text) {
-                if (state.signed_memory_effect) {
+                if (state.signed_memory_effect || (state.extended_word && !state.ordered)) {
                     if (!fields.empty()) {
                         fields.clear();
                         return {};
                     }
-                    fields.push_back({state.signed_memory_site,"return "+*text});
+                    const auto site=state.signed_memory_effect ? state.signed_memory_site : state.extended_word_site;
+                    fields.push_back({site,"return "+*text});
                 }
                 result={value.bits,state.file_constants};
             }

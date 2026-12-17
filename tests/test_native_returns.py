@@ -846,6 +846,62 @@ def check_ordered_float_reuse(exe, root):
         assert physical[site]==instruction, raw
 
 
+def check_extended_word_to_double(exe, root):
+    path = root/"sample-counter.elf"
+    entry = "f3 0f 1e fa "
+    zero = "66 0f ef c0 "
+    cvt_edx = "f2 0f 2a c2 "
+
+    def write(body, loader=False):
+        code = bytes.fromhex(entry+body+"c3")
+        data = framed()
+        if loader:
+            struct.pack_into("<Q", data, 24, 0x1030)
+        struct.pack_into("<i", data, 0x334, len(code))
+        data[0x230:0x230+len(code)] = code
+        path.write_bytes(data)
+
+    # Read widths, not source names, determine the numeric operand.
+    # An ordinary dword copy and NOP retain that reaching value.
+    for body, expected, instruction in (
+            ("0f bf 57 02 "+zero+cvt_edx,
+             "return f64(i16(mem16[arg1 + 2]))", "movsx edx, word ptr [rdi+0x02]"),
+            ("0f b7 0f 89 ca 90 "+zero+cvt_edx,
+             "return f64(u16(mem16[arg1]))", "movzx ecx, word ptr [rdi]")):
+        write(body)
+        brief, at = run(exe, path, ["explain 1030", "asm @1 1"])
+        assert text(brief)==expected and not brief["limited"], brief
+        assert brief["lines"][0]["rva"]==0x1034 and "XMM0.f64" in brief["scope"], brief
+        assert at["lines"][0]["rva"]==0x1034 and text(at)==instruction, at
+
+    # Two pointer observations and a distinct indexed m16 load precede
+    # conversion. They must remain at their individual original sites.
+    prefix = "48 8b 47 08 48 8b 40 10 "
+    write(prefix+"0f bf 14 70 "+zero+cvt_edx)
+    brief, last, at = run(exe, path, ["explain 1030", "explain 1030 1 2", "asm @1 1"])
+    assert text(brief).splitlines()==["v1 = mem64[arg1 + 8]", "v2 = mem64[v1 + 16]",
+                                    "v3 = mem16[v2 + arg2 * 2]", "return f64(i16(v3))"], brief
+    assert not brief["limited"] and last["lines"][0]["rva"]==0x103c, (brief, last)
+    assert text(at)=="movsx edx, word ptr [rax+rsi*2]", at
+
+    # EAX sign-extension does not sign-extend through RAX's cleared high
+    # half: 0xffff produces +4294967295.0 in this qword conversion.
+    # Unknown extra writes, escape to a store, and loader entry stay raw.
+    # An indexed read can depend on a prior word without reusing its value.
+    for body, loader, site, instruction in (
+            ("0f bf 07 "+zero+"f2 48 0f 2a c0 ", False, 0x103b, "cvtsi2sd xmm0, rax"),
+            ("0f bf 17 88 ca "+zero+cvt_edx, False, 0x1037, "mov dl, cl"),
+            ("0f bf 17 89 16 "+zero+cvt_edx, False, 0x1037, "mov [rsi], edx"),
+            ("0f b7 07 48 8b 14 c6 0f bf ca "+zero+"f2 0f 2a c1 ",
+             False, 0x1037, "mov rdx, [rsi+rax*8]"),
+            ("0f bf 17 "+zero+cvt_edx, True, 0x1034, "movsx edx, word ptr [rdi]")):
+        write(body, loader)
+        brief, raw = run(exe, path, ["explain 1030", "function-asm 1030"])
+        assert "XMM0.f64" not in brief["scope"] and "return f64(" not in text(brief), brief
+        physical = {row["rva"]: row["text"] for row in raw["lines"]}
+        assert physical[site]==instruction, raw
+
+
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as tmp:
         check(Path(sys.argv[1]).resolve(), Path(tmp))
@@ -865,4 +921,5 @@ if __name__ == "__main__":
         check_shared_float_rounding(Path(sys.argv[1]).resolve(), Path(tmp))
         check_signed_memory_conversion(Path(sys.argv[1]).resolve(), Path(tmp))
         check_ordered_float_reuse(Path(sys.argv[1]).resolve(), Path(tmp))
+        check_extended_word_to_double(Path(sys.argv[1]).resolve(), Path(tmp))
     print("[PASS] typed terminal results and preserved return addresses")
