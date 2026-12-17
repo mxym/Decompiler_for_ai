@@ -5257,6 +5257,47 @@ bool preview_decision(const BodyRow &row) {
     return cat==ZYDIS_CATEGORY_CALL || cat==ZYDIS_CATEGORY_UNCOND_BR || cat==ZYDIS_CATEGORY_RET;
 }
 
+// Expand only an already selected plain Explain condition. The stored row
+// text, its cost, grouping, branch shape and continuation are not modified.
+std::string final_fp_copy_guard(const Image &image,const FunctionCode &code,const BodyRow &row,
+                               std::string_view text) {
+    if (row.kind!=BodyRowKind::Condition || !row.op || row.has_action() ||
+        row.compact_label || row.op->inline_guard || row.op->loop_latch || row.op->compare_back ||
+        row.op->comparisons || row.op->pair!=FunctionOp::Single ||
+        (row.region!=RegionForm::None && row.region!=RegionForm::If && row.region!=RegionForm::Taken) ||
+        !image.sysv_abi() || image.project || !code.bound || code.inferred ||
+        code.fragment || code.windowed || code.overlap || code.resume_rva || !code.partial.empty() ||
+        !code.switches.empty() || !code.jumps.empty()) return {};
+    const auto &test=*row.op;
+    const auto m=test.ins.mnemonic;
+    if ((m!=ZYDIS_MNEMONIC_JNBE && m!=ZYDIS_MNEMONIC_JBE) ||
+        !test.direct || !test.destination || test.incoming || test.non_branch_entry ||
+        (test.ins.attributes&special_prefix) || code.transfers.contains(row.rva)) return {};
+    const auto branch=code.ops.find(row.rva);
+    if (branch==code.ops.end() || branch==code.ops.begin() || &branch->second!=&test) return {};
+    const auto prior=std::prev(branch);
+    if (prior==code.ops.begin() || std::uint64_t(prior->first)+prior->second.ins.length!=branch->first) return {};
+    const auto &copy=prior->second;
+    if (copy.incoming || copy.non_branch_entry || copy.folded || code.transfers.contains(prior->first) ||
+        (copy.ins.attributes&special_prefix) || copy.ins.encoding!=ZYDIS_INSTRUCTION_ENCODING_LEGACY ||
+        (copy.ins.mnemonic!=ZYDIS_MNEMONIC_MOVAPD && copy.ins.mnemonic!=ZYDIS_MNEMONIC_MOVAPS) ||
+        copy.ins.operand_count_visible!=2 || !xmm_operand(copy.ops[0]) || !xmm_operand(copy.ops[1])) return {};
+    const auto cmp=std::prev(prior);
+    const auto &source=cmp->second;
+    const auto bits=scalar_compare_width(source.ins.mnemonic);
+    if (std::uint64_t(cmp->first)+source.ins.length!=prior->first || !bits ||
+        source.folded || source.non_branch_entry || code.transfers.contains(cmp->first) ||
+        (source.ins.attributes&special_prefix) || source.ins.encoding!=ZYDIS_INSTRUCTION_ENCODING_LEGACY ||
+        source.ins.operand_count_visible!=2 || !xmm_operand(source.ops[0]) || !xmm_operand(source.ops[1]) ||
+        copy.ops[0].reg.value==source.ops[0].reg.value || copy.ops[0].reg.value==source.ops[1].reg.value) return {};
+    const bool inverted=(row.region==RegionForm::None && test.guard) || row.region==RegionForm::If;
+    const auto j=inverted ? opposite(m) : m;
+    const std::string prefix=std::string("if (")+flags_test(j)+") ";
+    if (!text.starts_with(prefix)) return {};
+    return "if ("+float_condition(image,cmp->first,source,float_outcomes(j),bits)+") "+
+           std::string(text.substr(prefix.size()));
+}
+
 NativeAnswer body_page(const Image &image, const FunctionCode &code, FunctionBody &body, std::string scope,
                        NativeMode mode, std::size_t limit, std::size_t skip,BodyFormat format,bool preview=false) {
     NativeAnswer answer;
@@ -5365,6 +5406,9 @@ NativeAnswer body_page(const Image &image, const FunctionCode &code, FunctionBod
                 if (text.size()>call.size()) append(std::string_view(text).substr(0,text.size()-call.size()));
                 calls.append(line.text,call,*action.op->direct);
             } else append(text);
+        } else if (mode==NativeMode::Explain) {
+            auto precise=final_fp_copy_guard(image,code,row,text);
+            append(precise.empty() ? std::string_view(text) : std::string_view(precise));
         } else append(text);
         if (notes) row_comments(*notes,code,line,i,size,[&](std::size_t j){return row_at(j).rva;},body.split_entry);
     }

@@ -1,10 +1,13 @@
 """Static x86-64 predicates and vector expressions. The fixtures are never executed."""
+import json
 from pathlib import Path
 import re
+import subprocess
 import sys
 import tempfile
 
 from test_native_callsite import run, text
+from test_native_elf_split import framed
 from test_native_query import program
 
 
@@ -539,11 +542,56 @@ def check_views(exe, root):
         assert [line["text"].split()[0] for line in assembly["lines"]]==expected, assembly
 
 
+def check_explain_retained_fp_comparison(exe, root):
+    # Keep the compare at its original instruction: SETP/SETZ on the two
+    # edges still use its PF/ZF. JA is taken only for ordered greater;
+    # the fallthrough includes unordered and must not become <=.
+    edges = "77 04 0f 9a c0 c3 0f 94 c0 c3"
+    cases = (
+        ("ordered-greater-f64", "66 0f 2e c1 66 0f 28 d1 ", "f64"),
+        ("ordered-greater-f32", "0f 2e c1 0f 28 d1 ", "f32"),
+        ("overwrites-lhs", "66 0f 2e c1 66 0f 28 c1 ", None),
+        ("overwrites-rhs", "66 0f 2e c1 66 0f 28 c8 ", None),
+        ("overwrites-flags", "66 0f 2e c1 66 0f 28 d1 85 ff ", None),
+        ("edge-to-copy", "85 ff 74 04 66 0f 2e c1 66 0f 28 d1 ", None),
+    )
+    for name, prefix, scalar in cases:
+        path = root / f"{name}.elf"
+        path.write_bytes(framed([(0x1000, bytes.fromhex(prefix + edges), "")]))
+        for mode in ("--session", "--session-compact"):
+            # A raw/decompile query before the repeat must not change the
+            # ordinary selected row or contaminate the cached branch text.
+            queries = b"explain 1000\nfunction-asm 1000\ndecompile 1000\nexplain 1000\n"
+            output = subprocess.check_output([exe, path, mode, "--json", "--gpu=off"], input=queries)
+            first, raw, detailed, repeat = map(json.loads, output.splitlines())
+            assert all("error" not in row for row in (first, raw, detailed, repeat)), output
+            assert first["lines"] == repeat["lines"] and first["limited"] == repeat["limited"], output
+            ordinary = text(first)
+            if scalar:
+                left, right = f"xmm0.{scalar}", f"xmm1.{scalar}"
+                comparison = f"{left}>{right}" if mode=="--session-compact" else f"{left} > {right}"
+                # !(known greater) includes unordered as well as <=.
+                assert f"!({comparison})" in ordinary and f"{left} <=" not in ordinary, ordinary
+                assert "CF || ZF" not in ordinary, ordinary
+                assert all(piece in ordinary for piece in ("ucomis", "xmm2=xmm1", "setp al", "setz al")), ordinary
+                opcodes = [line["text"].split()[0] for line in raw["lines"]]
+                cmp, copy = ("ucomisd", "movapd") if scalar=="f64" else ("ucomiss", "movaps")
+                assert opcodes[:2] == [cmp, copy] and opcodes[2] in ("ja", "jnbe"), raw
+                expect = [0x1000, 0x1004, 0x1008] if scalar=="f64" else [0x1000, 0x1003, 0x1006]
+                assert [line["rva"] for line in raw["lines"][:3]] == expect, raw
+                assert f"!({comparison})" not in text(detailed), detailed
+            else:
+                assert "!(xmm0.f" not in ordinary, ordinary
+                if name.startswith("overwrites-") and name!="overwrites-flags":
+                    assert "ucomisd" in ordinary and "CF || ZF" in ordinary, ordinary
+
+
 if __name__ == "__main__":
     exe = Path(sys.argv[1]).resolve()
     with tempfile.TemporaryDirectory() as folder:
         for check in (check_choices, check_sparse, check_loop_steps, check_float, check_order, check_paired_tests,
                       check_results, check_latches, check_observers, check_selections,
-                      check_compact_guards, check_view_ownership, check_scales, check_masks, check_lanes, check_views):
+                      check_compact_guards, check_view_ownership, check_scales, check_masks, check_lanes, check_views,
+                      check_explain_retained_fp_comparison):
             check(exe, Path(folder))
     print("[PASS] scheduled comparisons, vector lanes, unordered outcomes, aliasing and status users")
