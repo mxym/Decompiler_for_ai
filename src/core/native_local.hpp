@@ -79,6 +79,8 @@ struct OriginScan {
     unsigned xmm_lanes=0;
     bool pending_base = false;
     bool first_write_only = false;
+    bool collect_zero_bits = false;
+    std::uint64_t zero_bits = 0;
     bool select_literal_complement = false;
     bool possible_return = false;
     bool expand_select = true;

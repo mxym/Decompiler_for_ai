@@ -2556,6 +2556,11 @@ static NativeAnswer local_query_body(const Image &image, NativeMode mode, std::u
         }
         if (out.scope.find("caller stack value unresolved")==out.scope.npos) out.scope+="; caller stack value unresolved";
     };
+    bool byte_overlay=false;
+    std::uint32_t overlay_next=0;
+    bool collect_zero=origin && origin->first_write_only && origin->collect_zero_bits &&
+        ZydisRegisterGetWidth(ZYDIS_MACHINE_MODE_LONG_64,wanted)==64 && !next_is_base &&
+        wanted>=ZYDIS_REGISTER_RAX && wanted<=ZYDIS_REGISTER_R15 && wanted!=ZYDIS_REGISTER_RSP;
     struct PartialComplement {
         unsigned first,bits;
         std::optional<ZydisDecodedInstruction> condition;
@@ -2631,7 +2636,31 @@ static NativeAnswer local_query_body(const Image &image, NativeMode mode, std::u
                 decoder.format(item,image.pe.image_base+previous);
             return out;
         }
+        if (collect_zero) {
+            const bool zero=item.ins.mnemonic==ZYDIS_MNEMONIC_XOR &&
+                item.ins.operand_count_visible==2 && item.op[0].type==ZYDIS_OPERAND_TYPE_REGISTER &&
+                item.op[1].type==ZYDIS_OPERAND_TYPE_REGISTER && item.op[0].reg.value==item.op[1].reg.value &&
+                parent(item.op[0].reg.value)==root && item.op[0].size>=32;
+            if (byte_overlay) {
+                if (previous+item.ins.length!=overlay_next || opaque(item.ins) ||
+                    item.ins.meta.category==ZYDIS_CATEGORY_CALL) return out;
+                if (zero) {
+                    origin->zero_bits=~std::uint64_t{1};
+                    return out;
+                }
+                for (unsigned i=0;i<item.ins.operand_count;++i) {
+                    const auto &arg=item.op[i];
+                    if (arg.type==ZYDIS_OPERAND_TYPE_REGISTER &&
+                        (arg.actions & ZYDIS_OPERAND_ACTION_MASK_WRITE) && parent(arg.reg.value)==root)
+                        return out;
+                }
+                overlay_next=previous;
+                continue;
+            }
+            if (zero) origin->zero_bits=~std::uint64_t{0};
+        }
         if (item.ins.meta.category == ZYDIS_CATEGORY_CALL) {
+            collect_zero=false;
             if (call_to_next(item.ins)) {
                 if (root!=ZYDIS_REGISTER_RSP) continue;
                 if (out.lines.size()==limit) out.limited=true;
@@ -2926,6 +2955,13 @@ static NativeAnswer local_query_body(const Image &image, NativeMode mode, std::u
                 } else {
                     if (origin) origin->uncertain=true;
                     out.scope+="; additional sources unresolved";
+                }
+                if (collect_zero && n==0 && !supplies_base && item.ins.meta.category==ZYDIS_CATEGORY_SETCC &&
+                    op.size==8 && op.reg.value==register_part(root,8) &&
+                    !(op.actions & ZYDIS_OPERAND_ACTION_CONDWRITE)) {
+                    byte_overlay=true;
+                    overlay_next=previous;
+                    break;
                 }
                 return out;
             }
@@ -3273,6 +3309,7 @@ static NativeAnswer local_query_body(const Image &image, NativeMode mode, std::u
         return out;
     }
     if (need_dword_definition) return out;
+    if (byte_overlay) return out;
     if (reaches_entry) {
         const auto root=ZydisRegisterGetLargestEnclosing(ZYDIS_MACHINE_MODE_LONG_64,wanted);
         static constexpr std::array win{ZYDIS_REGISTER_RCX,ZYDIS_REGISTER_RDX,ZYDIS_REGISTER_R8,ZYDIS_REGISTER_R9};

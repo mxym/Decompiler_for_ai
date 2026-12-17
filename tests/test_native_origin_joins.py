@@ -248,11 +248,35 @@ def check_zero_copy_edge(exe, path):
         assert "0xFFFFFFFF" in answer["lines"][-1]["text"], answer
 
 
+def check_zero_mask_join(exe, path):
+    cases = [("31 c0 85 ff 0f 95 c0", True),    # full zero before SETNE AL
+             ("b8 00 01 00 00 85 ff 0f 95 c0", False),
+             ("89 f8 85 ff 0f 95 c0", False),  # unknown previous high bits
+             ("31 c0 85 ff 0f 95 c4", False)]  # SETNE AH
+    for tail, known in cases:
+        arm = bytes.fromhex(tail)
+        body = bytes.fromhex("85 f6 75 04 31 c0 eb") + bytes([len(arm)]) + arm
+        body += bytes.fromhex("48 8d 14 83 c3")
+        data = elf_image()
+        data[0x200:0x200+len(body)] = body
+        struct.pack_into("<Q", data, 24, 0)
+        for p in (0x400, 0x500):
+            struct.pack_into("<Q", data, p + 24 + 16, len(body))
+        path.write_bytes(data)
+        query = f"origin {0x1008+len(arm):x},rax"
+        answer, = after_body(exe, path, "explain 1000", query)
+        assert ("rax bits 63:1 known zero" in answer["scope"]) == known, answer
+        assert [row["rva"] for row in answer["lines"]] == [0x1004, 0x1005+len(arm)], answer
+        assert text(answer)[0] == "xor eax, eax" and "partial register write" in text(answer)[1], answer
+        assert "additional sources unresolved" in answer["scope"], answer
+
+
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as tmp:
         exe = Path(sys.argv[1]).resolve()
         check_inputs(exe, Path(tmp)/"inputs.dll")
         check_edges(exe, Path(tmp)/"transfers.bin")
         check_zero_copy_edge(exe, Path(tmp)/"zero-edge.elf")
+        check_zero_mask_join(exe, Path(tmp)/"zero-mask.elf")
         check_history(exe, Path(tmp)/"history.dll")
     print("[PASS] saved inputs and shared evidence across origin joins")

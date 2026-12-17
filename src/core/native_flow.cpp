@@ -632,6 +632,7 @@ struct Graph {
     std::array<GuardResult, 4> recent;
     unsigned next_result = 0;
     bool uploaded = false, may_repeat = false;
+    bool has_calls = false;
     std::size_t storage_bytes() const {
         auto size=sizeof(Graph)+blocks.capacity()*sizeof(Block)+
             (owner.capacity()+offsets.capacity()+parents.capacity()+distances.capacity())*sizeof(unsigned)+
@@ -644,6 +645,7 @@ struct Graph {
         auto label = code.labels.begin();
         for (unsigned i = 0; i < code.ops.size(); ++i) {
             const auto &op = code.ops[i];
+            has_calls |= op.flow==Flow::Call;
             while (label != code.labels.end() && *label < op.ip)
                 ++label;
             if (!i || (label != code.labels.end() && *label == op.ip) || code.ops[i - 1].stops() ||
@@ -1283,14 +1285,20 @@ struct Definitions {
     std::vector<NativeLine> lines;
     OriginAssumptions assumptions;
     bool unknown=false,bounded=false,incoming=false;
+    std::uint64_t zero_bits=0;
 };
 
 // Collect the last writes reaching the instruction at 'before'. On a
 // back edge the entire starting block can precede its own prefix.
 Definitions reaching_definitions(const Graph &g,const Image &image,unsigned header,unsigned before,
                                  std::uint32_t entry,std::string_view reg,bool known_entry,unsigned &remaining,
-                                 bool *local_live=nullptr) {
+                                 bool *local_live=nullptr,bool collect_zero=false) {
     Definitions out;
+    const bool zero_enabled=collect_zero && known_entry && !g.has_calls && image.sysv_abi() && !image.go_code(entry) &&
+        g.code.partial.empty() && !g.code.overlapping &&
+        !g.code.resume && g.code.call_entries.empty() && g.code.jumps.empty() && g.code.switches.empty();
+    std::uint64_t zero_meet=zero_enabled ? ~std::uint64_t{0} : 0;
+    bool zero_endpoint=false;
     const auto use=g.code.ops[before].ip;
     auto add_entry=[&] {
         if (!known_entry) { out.unknown=true; return; }
@@ -1317,11 +1325,16 @@ Definitions reaching_definitions(const Graph &g,const Image &image,unsigned head
             remaining-=size;
             OriginScan scan(g.origin);
             scan.first_write_only=true;
+            scan.collect_zero_bits=zero_enabled;
             auto source=local_query(image,NativeMode::Origin,entry,use,reg,1,std::span(path).first(size),false,&scan);
             if (!source.lines.empty()) out.lines.push_back(std::move(source.lines.front()));
             out.unknown|=scan.uncertain || !source.error.empty();
             out.assumptions.merge(scan.assumptions);
-            if (scan.pending.empty()) return;
+            if (scan.pending.empty()) {
+                zero_endpoint=true;
+                zero_meet&=scan.zero_bits;
+                return;
+            }
             if (size<length) { out.bounded=true; return; }
             if (local_live && id==header && end==before && !out.unknown && source.lines.empty() &&
                 !source.limited && !scan.pending_base && scan.pending==reg)
@@ -1329,9 +1342,10 @@ Definitions reaching_definitions(const Graph &g,const Image &image,unsigned head
         } else if (local_live && id==header && end==before) {
             *local_live=true;
         }
-        if (id==entry_block) add_entry();
-        else if (g.predecessors(id).empty()) out.unknown=true;
+        if (id==entry_block) { add_entry(); zero_meet=0; }
+        else if (g.predecessors(id).empty()) { out.unknown=true; zero_meet=0; }
         for (auto parent : g.predecessors(id)) {
+            if (parent>=id) zero_meet=0;
             if (std::find(todo.begin(),todo.end(),parent)!=todo.end()) continue;
             if (todo.size()==max_blocks) { out.bounded=true; break; }
             todo.push_back(parent);
@@ -1349,6 +1363,7 @@ Definitions reaching_definitions(const Graph &g,const Image &image,unsigned head
     out.lines.erase(std::unique(out.lines.begin(),out.lines.end(),[](const auto &a,const auto &b){
         return a.rva==b.rva && a.text==b.text;
     }),out.lines.end());
+    if (zero_endpoint && !out.bounded) out.zero_bits=zero_meet;
     return out;
 }
 
@@ -1469,13 +1484,15 @@ NativeAnswer join_origin(const Graph &g,const Image &image,unsigned header,std::
     if (auto loop=loop_origin(g,image,header,entry,reg,known_entry)) out=std::move(*loop);
     else {
         unsigned remaining=512;
-        auto defs=reaching_definitions(g,image,header,g.blocks[header].first,entry,reg,known_entry,remaining);
+        auto defs=reaching_definitions(g,image,header,g.blocks[header].first,entry,reg,known_entry,remaining,nullptr,!base);
         if (known_entry && !defs.bounded && remaining) inputs=joined_inputs(g,image,entry,reg,defs,remaining,loads,offset);
         out.lines=std::move(defs.lines);
         out.scope="reaching definitions at control-flow join";
         if (defs.bounded) out.scope+="; partial: predecessor search budget";
         else if (defs.unknown || out.lines.empty()) out.scope+="; additional sources unresolved";
         defs.assumptions.note(out,image);
+        if (defs.zero_bits==~std::uint64_t{1})
+            out.scope+="; "+std::string(reg)+" bits 63:1 known zero";
     }
     if (base) for (auto &row:out.lines) row.text.insert(0,"base: ");
     for (auto &row:inputs) {
