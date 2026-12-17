@@ -3185,6 +3185,11 @@ static NativeAnswer local_query_body(const Image &image, NativeMode mode, std::u
         unsigned condition_pos;
     };
     std::optional<PartialComplement> partial;
+    struct PreservedDword {
+        std::uint32_t mask,younger;
+        unsigned fuel;
+    };
+    std::optional<PreservedDword> preserved_dword;
     std::optional<std::uint32_t> complement_later;
     if (origin && origin->select_literal_complement) complement_later=use;
     auto unresolved_complement=[&] {
@@ -3208,8 +3213,9 @@ static NativeAnswer local_query_body(const Image &image, NativeMode mode, std::u
         const auto previous = history[pos];
         Instruction item;
         if (return_overlay_next && nback>8) return out;
+        if (preserved_dword && !preserved_dword->fuel) return out;
         if (!decoder.read(image, previous, item)) {
-            if (return_overlay_next) return out;
+            if (return_overlay_next || preserved_dword) return out;
             if (origin) origin->uncertain=true;
             out.scope+="; earlier source unresolved";
             return out;
@@ -3241,6 +3247,28 @@ static NativeAnswer local_query_body(const Image &image, NativeMode mode, std::u
             }
         }
         const auto root=parent(wanted);
+        if (preserved_dword) {
+            auto &proof=*preserved_dword;
+            if (std::uint64_t(previous)+item.ins.length!=proof.younger ||
+                item.ins.meta.branch_type!=ZYDIS_BRANCH_TYPE_NONE || opaque(item.ins)) return out;
+            --proof.fuel;
+            proof.younger=previous;
+            const auto ops=std::span(item.op,item.ins.operand_count);
+            const ZydisDecodedOperand *def=nullptr;
+            for (const auto &operand:ops) {
+                if (!writes(operand,root)) continue;
+                if (def || operand.visibility!=ZYDIS_OPERAND_VISIBILITY_EXPLICIT ||
+                    !(operand.actions&ZYDIS_OPERAND_ACTION_WRITE) ||
+                    (operand.actions&ZYDIS_OPERAND_ACTION_CONDWRITE) ||
+                    (operand.size!=32 && operand.size!=64)) return out;
+                def=&operand;
+            }
+            if (!def) continue;
+            if (shift_write(item)==ShiftWrite::Written)
+                evidence(previous,"preserved dword bits 0x"+hex_rva(proof.mask)+": "+
+                    decoder.format(item,image.pe.image_base+previous));
+            return out;
+        }
         if (rotate_next) {
             if (!rotate_left || std::uint64_t(previous)+item.ins.length!=*rotate_next ||
                 item.ins.meta.branch_type!=ZYDIS_BRANCH_TYPE_NONE || opaque(item.ins)) {
@@ -3730,6 +3758,31 @@ static NativeAnswer local_query_body(const Image &image, NativeMode mode, std::u
                 } else {
                     if (origin) origin->uncertain=true;
                     out.scope+="; additional sources unresolved";
+                }
+                // Retain the old unresolved verdict and the writer itself.
+                // Only bits outside this physical destination can be traced
+                // independently of the operation, not its flags or result.
+                if (origin && origin->allow_unambiguous_local_sources && !origin->callee_entry &&
+                    !origin->first_write_only && !origin->operand_inputs && !supplies_base &&
+                    !nback && !n && out.lines.size()==1 && out.lines.size()<limit &&
+                    width==32 && (op.size==8 || op.size==16) &&
+                    root>=ZYDIS_REGISTER_RAX && root<=ZYDIS_REGISTER_R15 &&
+                    root!=ZYDIS_REGISTER_RSP && root!=ZYDIS_REGISTER_RBP &&
+                    op.visibility==ZYDIS_OPERAND_VISIBILITY_EXPLICIT &&
+                    (op.actions&ZYDIS_OPERAND_ACTION_WRITE) && !(op.actions&ZYDIS_OPERAND_ACTION_CONDWRITE) &&
+                    item.ins.encoding==ZYDIS_INSTRUCTION_ENCODING_LEGACY &&
+                    item.ins.meta.branch_type==ZYDIS_BRANCH_TYPE_NONE && !opaque(item.ins) &&
+                    effect==ShiftWrite::Written && std::uint64_t(previous)+item.ins.length==use &&
+                    // Leave the established complete SETcc return proof alone.
+                    item.ins.meta.category!=ZYDIS_CATEGORY_SETCC &&
+                    std::none_of(item.op+1,item.op+item.ins.operand_count,
+                                 [&](const auto &other){return writes(other,root);})) {
+                    const auto offset=op.reg.value>=ZYDIS_REGISTER_AH && op.reg.value<=ZYDIS_REGISTER_BH ? 8 : 0;
+                    if (register_part(wanted,op.size,offset/8)==op.reg.value) {
+                        const auto written=((UINT32_C(1)<<op.size)-1)<<offset;
+                        preserved_dword=PreservedDword{~written,previous,8};
+                        break;
+                    }
                 }
                 if (explicit_return_overlay && !nback && !n && !supplies_base &&
                     out.lines.size()==1 && std::uint64_t(previous)+item.ins.length==use &&
@@ -4268,6 +4321,7 @@ static NativeAnswer local_query_body(const Image &image, NativeMode mode, std::u
             return out;
         }
     }
+    if (preserved_dword) return out;
     if (partial) {
         unresolved_complement();
         return out;

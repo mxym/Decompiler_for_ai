@@ -782,10 +782,51 @@ def check_bswap_load_bytes(exe, path):
             assert raw["lines"][-2]["text"].startswith("bswap "),raw
 
 
+def check_preserved_dword(exe, path):
+    from test_native_large_fields import elf
+
+    cases = (
+        # MOV AX,SI preserves 16..31. The intervening TEST writes flags
+        # only; the old value comes from a distinct earlier MOV.
+        ("89 f8 85 c9 66 89 f0 c3", 4, 0, "0xffff0000", "mov ax"),
+        # ADD AH,CL is a read/modify/write of a different physical
+        # slice; LEA's non-copy definition stays anchored.
+        ("8d 47 01 90 00 cc c3", 4, 0, "0xffff00ff", "add ah"),
+        ("89 fa 85 c9 66 89 f0 c3", 4, None, "", "mov ax"),
+        ("89 f8 b0 03 66 89 f0 c3", 4, None, "", "mov ax"),
+        ("89 f8 85 d2 0f 45 c6 66 89 f0 c3", 7, None, "", "mov ax"),
+        ("85 d2 74 02 89 f8 66 89 f0 c3", 6, None, "", "mov ax"),
+        ("89 f8 e8 00 00 00 00 66 89 f0 c3", 7, None, "", "mov ax"),
+        # A direct CALL can enter at the partial writer with another EAX.
+        ("85 d2 74 06 e8 03 00 00 00 c3 89 f8 66 89 f0 c3", 12, None, "", "mov ax"),
+    )
+    for encoded,offset,source,mask,opcode in cases:
+        data=bytes.fromhex(encoded)
+        path.write_bytes(elf(data))
+        addr=0x3000+offset
+        use=0x3000+len(data)-1
+        for compact in (False, True):
+            query=f"origin {use:x},eax"
+            answer,raw,_,warm,full=session(exe,path,query,"function-asm 3000","explain 3000",
+                                            query,f"origin {use:x},rax",compact=compact)
+            assert answer==warm and "unresolved" in answer["scope"], (encoded,answer,warm)
+            assert answer["lines"][0]["rva"]==addr and opcode in text(answer)[0], (encoded,answer)
+            assert any(r["rva"]==addr and opcode in r["text"] for r in raw["lines"]), raw
+            found=[r for r in answer["lines"] if "preserved dword bits " in r["text"]]
+            assert not any("preserved dword bits " in row for row in text(full)+text(raw)), (full,raw)
+            assert len(found)==int(source is not None), (encoded,answer)
+            if source is not None:
+                assert found[0]["rva"]==0x3000+source and mask in found[0]["text"], found
+                small,rest=session(exe,path,query+" 1","next",compact=compact)
+                assert small["limited"] and not rest["limited"], (small,rest)
+                assert small["lines"]+rest["lines"]==answer["lines"], (small,rest,answer)
+
+
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as tmp:
         exe = Path(sys.argv[1]).resolve()
         check_split_word_stack_value(exe, Path(tmp)/"split-word.elf")
+        check_preserved_dword(exe, Path(tmp)/"preserved-dword.elf")
         check_ret_setcc_known_upper(exe, Path(tmp)/"setcc-upper.elf")
         check_accumulator_extension_lanes(exe, Path(tmp)/"acc-extension.elf")
         check_bswap_load_bytes(exe, Path(tmp)/"swap-load-byte.elf")
