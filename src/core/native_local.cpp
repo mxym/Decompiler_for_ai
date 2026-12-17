@@ -2554,6 +2554,30 @@ NativeAnswer local_query(const Image &image, NativeMode mode, std::uint32_t begi
                 return out;
             }
             if (origin && origin->first_write_only) return out;
+            // A register swap is two simultaneous copies from the versions
+            // before this instruction. Follow only the requested output.
+            if (m==ZYDIS_MNEMONIC_XCHG && n<2 && item.ins.operand_count_visible==2 &&
+                item.ins.encoding==ZYDIS_INSTRUCTION_ENCODING_LEGACY &&
+                (op.size==32 || op.size==64) && (!origin || !origin->callee_entry)) {
+                const auto &other=item.op[1-n];
+                if (other.type==ZYDIS_OPERAND_TYPE_REGISTER && other.size==op.size &&
+                    op.actions==ZYDIS_OPERAND_ACTION_READWRITE &&
+                    other.actions==ZYDIS_OPERAND_ACTION_READWRITE) {
+                    const auto opposite=parent(other.reg.value);
+                    if (opposite!=root && root!=ZYDIS_REGISTER_RSP && root!=ZYDIS_REGISTER_RBP &&
+                        opposite!=ZYDIS_REGISTER_RSP && opposite!=ZYDIS_REGISTER_RBP) {
+                        const unsigned byte=wanted>=ZYDIS_REGISTER_AH && wanted<=ZYDIS_REGISTER_BH ? 1 : 0;
+                        const auto slice=register_part(other.reg.value,std::min<unsigned>(width,op.size),byte);
+                        if (slice!=ZYDIS_REGISTER_NONE) {
+                            if (width==64 && op.size==32)
+                                out.lines.back().text+=" (zero-extended to 64 bits)";
+                            wanted=slice;
+                            next_is_base=supplies_base;
+                            break;
+                        }
+                    }
+                }
+            }
             if (item.ins.meta.category==ZYDIS_CATEGORY_SETCC) {
                 if (auto flags=flag_producer(image,item.ins,history.first(pos))) {
                     const auto compare=flags->rva;

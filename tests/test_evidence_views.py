@@ -2107,6 +2107,27 @@ def check(exe, root):
     assert "rdx = rcx" in str(reordered) and "return 10" not in str(reordered),reordered
 
 
+    # A swap must read the opposite input before either output is written.
+    data,addr=program([bytes.fromhex("48 87 d1 c3"),bytes.fromhex("87 d1 c3"),
+                       bytes.fromhex("48 87 d1 48 87 d1 c3"),
+                       bytes.fromhex("ba 07 00 00 00 48 87 d1 ba 09 00 00 00 c3"),
+                       bytes.fromhex("66 87 d1 c3"),bytes.fromhex("48 87 11 c3")])
+    path.write_bytes(data)
+    for reg,source in (("rcx","rdx"),("rdx","rcx"),("dl","cl")):
+        one=query(f"--origin={addr[0]+3:x},{reg}")
+        assert one["lines"][0]["rva"]==addr[0] and ("entry "+source+" ") in str(one),one
+    narrowed=query(f"--origin={addr[1]+2:x},rcx")
+    assert "zero-extended to 64 bits" in str(narrowed) and "entry edx " in str(narrowed),narrowed
+    twice=query(f"--origin={addr[2]+6:x},rcx")
+    assert [line["rva"] for line in twice["lines"]]==[addr[2]+3,addr[2]] and "entry rcx " in str(twice),twice
+    version=query(f"--origin={addr[3]+13:x},rcx")
+    assert [line["rva"] for line in version["lines"]]==[addr[3]+5,addr[3]],version
+    for i in (4,5):
+        raw=query(f"--origin={addr[i]+3:x},"+("rcx" if i==4 else "rdx"))
+        assert len(raw["lines"])==1 and "xchg" in str(raw) and "entry " not in str(raw["lines"]),raw
+    assert "partial register write" in str(query(f"--origin={addr[4]+3:x},rcx"))
+
+
 if __name__=="__main__":
     with tempfile.TemporaryDirectory() as directory:
         check(Path(sys.argv[1]).resolve(),Path(directory))
