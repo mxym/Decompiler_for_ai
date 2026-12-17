@@ -784,6 +784,59 @@ def check_wrapped_magnitude(exe, root):
             assert detailed["lines"]==[dict(rva=0x3000,text="fn_3000 {\n  return "+expr+";\n}")], (body,mode,detailed)
 
 
+def check_float_boolean_select(exe, root):
+    import json
+    import subprocess
+    from test_native_large_fields import elf
+
+    # Two physical f64 reads, original UCOMISD flags, full EAX seed, and
+    # a same-generation SETcc + CMOV. Invalid shapes remain uncombined.
+    lead = "f3 0f 1e fa f2 0f 10 07 "
+    cmp = "66 0f 2e 06 "
+    end = "0f 45 c2 c3"
+    vectors = {
+        "ordered": lead+"31 c0 "+cmp+"ba 00 00 00 00 0f 9b c0 "+end,
+        "unordered_or_unequal": lead+"31 c0 "+cmp+"ba 01 00 00 00 0f 9a c0 "+end,
+        "partial_upper_eax": lead+"66 b8 00 00 "+cmp+"ba 00 00 00 00 0f 9b c0 "+end,
+        "clobber_between": lead+"31 c0 "+cmp+"ba 00 00 00 00 0f 9b c0 85 c9 "+end,
+        "clobber_before_set": lead+"31 c0 "+cmp+"ba 00 00 00 00 85 c9 0f 9b c0 "+end,
+        "seed_overwritten": lead+"31 c0 "+cmp+"ba 00 00 00 00 b2 01 0f 9b c0 "+end,
+        "memory_select": lead+"31 c0 "+cmp+"0f 9b c0 0f 45 02 c3",
+        "alternate_entry": lead+"31 c0 "+cmp+"ba 00 00 00 00 75 03 0f 9b c0 "+end,
+    }
+    ordinary = {
+        "ordered": "endbr64\nxmm0={f64[rdi]}\neax=0\nucomisd xmm0, [rsi]\nedx=0\neax=(ZF && !PF)\nret",
+        "unordered_or_unequal": "endbr64\nxmm0={f64[rdi]}\neax=0\nucomisd xmm0, [rsi]\nedx=1\neax=(!ZF || PF)\nret",
+        "partial_upper_eax": "endbr64\nxmm0={f64[rdi]}\nax=0\nucomisd xmm0, [rsi]\nedx=0\nsetnp al\ncmovnz eax, edx\nret",
+        "clobber_between": "endbr64\nxmm0={f64[rdi]}\neax=0\nedx=0\nal=(!isunordered(xmm0.f64, f64[rsi]))\neax=(ecx ? edx : eax)\nret",
+        "clobber_before_set": "endbr64\nxmm0={f64[rdi]}\neax=0\nucomisd xmm0, [rsi]\nedx=0\ntest ecx, ecx\nsetnp al\ncmovnz eax, edx\nret",
+        "seed_overwritten": "endbr64\nxmm0={f64[rdi]}\neax=0\nucomisd xmm0, [rsi]\nedx=0\ndl=1\nsetnp al\ncmovnz eax, edx\nret",
+        "memory_select": "endbr64\nxmm0={f64[rdi]}\neax=0\nucomisd xmm0, [rsi]\nsetnp al\ncmovnz eax, [rdx]\nret",
+        "alternate_entry": "endbr64\nxmm0={f64[rdi]}\neax=0\nucomisd xmm0, [rsi]\nedx=0\nif (ZF) setnp al\ncmovnz eax, edx\nret",
+    }
+    raw_evidence = {
+        "ordered": ((0x3004, "movsd xmm0, qword ptr [rdi]"), (0x300a, "ucomisd xmm0, [rsi]"), (0x3013, "setnp al"), (0x3016, "cmovnz eax, edx"),),
+        "unordered_or_unequal": ((0x3004, "movsd xmm0, qword ptr [rdi]"), (0x300a, "ucomisd xmm0, [rsi]"), (0x3013, "setp al"), (0x3016, "cmovnz eax, edx"),),
+        "partial_upper_eax": ((0x3004, "movsd xmm0, qword ptr [rdi]"), (0x3008, "mov ax, 0x00"), (0x300c, "ucomisd xmm0, [rsi]"), (0x3015, "setnp al"), (0x3018, "cmovnz eax, edx"),),
+        "clobber_between": ((0x3004, "movsd xmm0, qword ptr [rdi]"), (0x300a, "ucomisd xmm0, [rsi]"), (0x3013, "setnp al"), (0x3016, "test ecx, ecx"), (0x3018, "cmovnz eax, edx"),),
+        "clobber_before_set": ((0x3004, "movsd xmm0, qword ptr [rdi]"), (0x300a, "ucomisd xmm0, [rsi]"), (0x3013, "test ecx, ecx"), (0x3015, "setnp al"), (0x3018, "cmovnz eax, edx"),),
+        "seed_overwritten": ((0x3004, "movsd xmm0, qword ptr [rdi]"), (0x300a, "ucomisd xmm0, [rsi]"), (0x3013, "mov dl, 0x01"), (0x3015, "setnp al"), (0x3018, "cmovnz eax, edx"),),
+        "memory_select": ((0x3004, "movsd xmm0, qword ptr [rdi]"), (0x300a, "ucomisd xmm0, [rsi]"), (0x300e, "setnp al"), (0x3011, "cmovnz eax, [rdx]"),),
+        "alternate_entry": ((0x3004, "movsd xmm0, qword ptr [rdi]"), (0x300a, "ucomisd xmm0, [rsi]"), (0x3013, "jnz +0x3018"), (0x3015, "setnp al"), (0x3018, "cmovnz eax, edx"),),
+    }
+
+    path = root / "fp-boolean.elf"
+    for name, body in vectors.items():
+        path.write_bytes(elf(bytes.fromhex(body)))
+        for mode in ("--session", "--session-compact"):
+            data = subprocess.check_output([exe, path, mode, "--gpu=off"],
+                input=b"explain 3000\nfunction-asm 3000 32\ndecompile 3000\n", timeout=20)
+            brief, raw, detailed = map(json.loads, data.splitlines())
+            assert text(brief) == ordinary[name], (name, mode, brief)
+            assert all(dict(rva=ip,text=ins) in raw["lines"] for ip, ins in raw_evidence[name]), (name, raw)
+            assert "eax=(ZF" not in text(detailed) and "eax=(!ZF" not in text(detailed), detailed
+
+
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as tmp:
         check(Path(sys.argv[1]).resolve(), Path(tmp))
@@ -802,4 +855,5 @@ if __name__ == "__main__":
         check_guarded_bit_index(Path(sys.argv[1]).resolve(), Path(tmp))
         check_local_high_quotient(Path(sys.argv[1]).resolve(), Path(tmp))
         check_wrapped_magnitude(Path(sys.argv[1]).resolve(), Path(tmp))
+        check_float_boolean_select(Path(sys.argv[1]).resolve(), Path(tmp))
     print("[PASS] typed terminal results and preserved return addresses")
