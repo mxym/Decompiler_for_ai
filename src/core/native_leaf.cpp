@@ -76,6 +76,8 @@ struct Value {
     unsigned comparison=0;
     ZydisMnemonic branch=ZYDIS_MNEMONIC_INVALID;
     ByteStorage byte=ByteStorage::None;
+    // Identity of the current low bits, not a name or source type.
+    unsigned version=0;
 };
 
 std::string cast(unsigned bits, const std::string &v, bool sign = false) {
@@ -529,6 +531,7 @@ struct State {
     unsigned narrow_result=0;
     bool direct_zx=false;
     bool guarded_bit_index=false;
+    unsigned next_version=0; // only for the exact straight-line leaf proof
     ZydisRegister nonzero_register=ZYDIS_REGISTER_NONE;
     explicit State(bool sysv_abi,const Project *types=nullptr,std::uint32_t start=0)
         : sysv(sysv_abi),shift_names(types),entry(start) {
@@ -568,12 +571,16 @@ std::optional<Value> read_reg(const State &s, ZydisRegister reg) {
         if (s.high_word) word.text=cast(16,low_term(word,16,0));
         return Value{"("+word.text+" >> 8)",8,{},0,Atom,word.maximum>>8};
     }
-    auto value = narrow(s.regs[*id], bits);
+    const auto &current=s.regs[*id];
+    auto value = narrow(current,bits);
+    if (s.next_version) value.version=bits<=current.width ? current.version : 0;
     value.available = 64;
     return value;
 }
 void write_reg(Value &old, Value value, unsigned bits) {
     if (bits < 32) {
+        // A partial write cannot carry a version of the enclosing register.
+        value.version=0;
         // An AND on AL can be updating just the low byte of an SBB mask.
         // The other bits retain their previous value in each alternative.
         if (old.width>=32 && old.available==64 && old.choice && value.choice &&
@@ -2551,6 +2558,24 @@ bool word_equality_result(const FunctionCode &code,const State &s,const Function
            v.mem.index==ZYDIS_REGISTER_NONE && v.mem.disp.value>=0;
 }
 
+// Select the magnitude in the *same fixed-width bits*. In particular the
+// most negative input still has its sign bit set after a modular negate.
+std::optional<Value> wrapped_magnitude(const Comparison &compare,ZydisMnemonic cc,
+                                      const Value &old,const Value &rhs,unsigned width) {
+    // A NEG or an exact 0-x sets SF on the difference, not on an
+    // independently spelled value. Only exact, same-width versions match.
+    if (!compare.difference || compare.test || compare.sum || compare.result_flags ||
+        !compare.left.literal || compare.left.maximum || compare.left.width!=width ||
+        !compare.right.version || !compare.difference->version || (width!=32 && width!=64) ||
+        compare.right.width!=width || compare.difference->width!=width ||
+        old.width!=width || rhs.width!=width) return {};
+    const auto src=compare.right.version, neg=compare.difference->version;
+    if (src==neg || (cc==ZYDIS_MNEMONIC_JS ? old.version!=neg || rhs.version!=src :
+                    cc!=ZYDIS_MNEMONIC_JNS || old.version!=src || rhs.version!=neg)) return {};
+    return Value{"abs_wrap"+std::to_string(width)+"("+low_term(compare.right,width,0)+")",
+                 width,{},0,Atom,std::uint64_t{1}<<(width-1)};
+}
+
 std::optional<std::string> evaluate(const FunctionCode &code, std::uint32_t ip, State s, unsigned &fuel,
                                     unsigned depth,std::vector<NativeLine> *fields=nullptr,BranchResult *proof=nullptr,
                                     bool *full_predicate=nullptr) {
@@ -2570,6 +2595,9 @@ std::optional<std::string> evaluate(const FunctionCode &code, std::uint32_t ip, 
         const auto &ins = op.ins;
         const auto m = ins.mnemonic;
         const auto next = ip + ins.length;
+        if (s.next_version && (op.incoming || op.non_branch_entry || op.remote_label || op.no_return ||
+            code.transfers.contains(ip) || ins.address_width!=64 || ins.encoding!=ZYDIS_INSTRUCTION_ENCODING_LEGACY))
+            s.next_version=0;
         if (&op==s.restore || &op==s.early_restore) {
             s.nonzero_register=ZYDIS_REGISTER_NONE;
             if (s.cmp) s.cmp->tested_register=ZYDIS_REGISTER_NONE;
@@ -2804,6 +2832,17 @@ std::optional<std::string> evaluate(const FunctionCode &code, std::uint32_t ip, 
                 auto rhs = read_value(s,op,1,op.ops[0].size,ip);
                 if (!old || !rhs || op.ops[0].size < 32)
                     return {};
+                if (s.next_version && s.reads.empty() && !s.stack_reads && ins.meta.category==ZYDIS_CATEGORY_CMOV &&
+                    op.ops[1].type==ZYDIS_OPERAND_TYPE_REGISTER && op.ops[1].size==op.ops[0].size &&
+                    s.regs[*id].width==op.ops[0].size) {
+                    if (auto value=wrapped_magnitude(*s.cmp,cc,*old,*rhs,op.ops[0].size);
+                        value && value->text.size()<=240) {
+                        value->version=s.next_version++;
+                        s.regs[*id]=std::move(*value);
+                        ip=next;
+                        continue;
+                    }
+                }
                 const bool unbound=s.reads.size()>std::max(s.bound_reads,s.eager_reads);
                 auto selected=select_value(*s.cmp,cc,*pred,rhs->text,old->text,unbound);
                 if (!selected && fields && unbound) {
@@ -2848,6 +2887,13 @@ std::optional<std::string> evaluate(const FunctionCode &code, std::uint32_t ip, 
             auto v = compute(op,s,ip);
             if (!v || v->text.size() > 240)
                 return {};
+            if (s.next_version) {
+                const auto bits=op.ops[0].size;
+                const bool copy=m==ZYDIS_MNEMONIC_MOV && ins.operand_count_visible==2 &&
+                    op.ops[1].type==ZYDIS_OPERAND_TYPE_REGISTER && op.ops[1].size==bits;
+                if (bits<32) v->version=0;
+                else if (!copy || !v->version) v->version=s.next_version++;
+            }
             // Capture the flag-producing value before another MOV or CMOV
             // replaces its register. ADD uses the old value, never a later
             // read of that register. ZF and SF still use the truncated sum.
@@ -3452,6 +3498,16 @@ std::optional<std::string> leaf_return(FunctionCode &code, std::uint32_t entry,b
     state.restore=frame.restore;
     state.early_restore=frame.early_restore;
     state.image=image;
+    if (state.guarded_bit_index && !declared_width && !frame.restore && !code.has_targets &&
+        !code.ops.empty() && code.ops.begin()->first==entry &&
+        !(image->has_entry() && image->pe.entry_rva==entry)) {
+        const auto owner=image->function_home(entry);
+        if (owner && owner->first==entry && owner->second==*code.bound) {
+            state.next_version=1;
+            for (auto &reg:state.regs)
+                if (!reg.text.empty()) reg.version=state.next_version++;
+        }
+    }
     if (image && types && declared_width==32 && frame.body==entry &&
         dead_win64_stack_read(*image,code,entry,*types)) {
         state.dead_stack_read=true;

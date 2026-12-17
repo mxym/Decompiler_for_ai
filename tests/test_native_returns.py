@@ -734,6 +734,56 @@ def check_local_high_quotient(exe, root):
                 assert "rdx=u64(" not in brief, (arm, mode, cold)
 
 
+def check_wrapped_magnitude(exe, root):
+    import json
+    import subprocess
+
+    from test_native_large_fields import elf
+
+    cases=[
+        ("32", "89 f8 f7 d8 0f 48 c7 c3"),
+        ("64", "48 89 f8 48 f7 d8 48 0f 48 c7 c3"),
+        ("32", "89 f8 89 f9 f7 d9 0f 49 c1 c3"), # safe opposite CMOVNS
+        ("32", "89 fe 89 f8 f7 d8 90 0f 48 c6 c3"), # equal old version through another register
+        ("32", "31 c0 29 f8 0f 48 c7 c3"), # exact SUB(0,x)
+        ("", "89 f8 81 e7 ff ff ff ff f7 d8 0f 48 c7 c3"), # same bits/register spelling, new writer
+        ("", "89 f8 ff c7 f7 d8 0f 48 c7 c3"), # changed source
+        ("", "89 f8 f7 d8 85 f6 0f 48 c7 c3"), # TEST clobbers SF proof
+        ("", "89 f8 f7 d8 b0 00 0f 48 c7 c3"), # partial AL after NEG
+        ("", "89 f8 f7 d8 48 0f 48 c7 c3"), # dword SF, qword select
+        ("", "89 f8 f7 d8 0f 49 c7 c3"), # wrong sense for these arms
+        ("", "8b 07 f7 d8 0f 48 07 c3"), # the second read is an eager CMOV input
+        ("", "8b 07 8b 0f f7 d8 0f 48 c1 c3"), # same address, separate original read
+        ("", "89 f8 83 e8 01 0f 48 c7 c3"), # x-1, not 0-x
+        ("", "89 f8 85 f6 74 02 f7 d8 0f 48 c7 c3"), # selected sign at a join
+    ]
+    # This real dependency on the original NEG SF must not become a test
+    # of the selected magnitude in the following SETS.
+    flag_case = "89 f8 f7 d8 0f 48 c7 0f 98 c1 0f b6 c9 01 c8 c3"
+    cases.append(("sf", flag_case))
+    path = root / "wrapped-magnitude.elf"
+    for i, (wanted, body) in enumerate(cases):
+        path.write_bytes(elf(bytes.fromhex(body)))
+        for mode in ("--session", "--session-compact"):
+            data = subprocess.check_output([exe,path,mode,"--gpu=off"],
+                input=b"explain 3000\nfunction-asm 3000 20\ndecompile 3000 20\nexplain 3000\n", timeout=20)
+            brief, raw, detailed, again = map(json.loads,data.splitlines())
+            assert brief["lines"]==again["lines"] and brief["limited"]==again["limited"], (body, mode, brief, again)
+            assert any(r["text"].startswith(("cmovs ", "cmovns ")) for r in raw["lines"]), raw
+            if i in (11,12):
+                assert sum("[rdi]" in r["text"] for r in raw["lines"])==2, raw
+            if wanted=="sf":
+                assert dict(rva=0x3007,text="sets cl") in raw["lines"], raw
+                expr="u32(abs_wrap32(arg1) + (i32(u32(-u32(arg1))) < 0))"
+            elif wanted:
+                expr="abs_wrap"+wanted+"(arg1)"
+            else:
+                assert "abs_wrap" not in text(brief) and "abs_wrap" not in text(detailed), (body,mode,brief,detailed)
+                continue
+            assert not brief["limited"] and text(brief)=="return "+expr, (body,mode,brief)
+            assert detailed["lines"]==[dict(rva=0x3000,text="fn_3000 {\n  return "+expr+";\n}")], (body,mode,detailed)
+
+
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as tmp:
         check(Path(sys.argv[1]).resolve(), Path(tmp))
@@ -751,4 +801,5 @@ if __name__ == "__main__":
         check_vector_temporaries(Path(sys.argv[1]).resolve(), Path(tmp))
         check_guarded_bit_index(Path(sys.argv[1]).resolve(), Path(tmp))
         check_local_high_quotient(Path(sys.argv[1]).resolve(), Path(tmp))
+        check_wrapped_magnitude(Path(sys.argv[1]).resolve(), Path(tmp))
     print("[PASS] typed terminal results and preserved return addresses")
