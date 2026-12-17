@@ -224,6 +224,68 @@ def check_elf(exe, path):
     assert "arithmetic::select<...>(" in text(first) and "39" in text(first), first
 
 
+def check_pushed_input(exe, path):
+    # SysV: the floating slot does not consume RSI. Reuse the register
+    # immediately after the push; the following call proves no stack arity.
+    from test_native_debug import named_function, u32, with_elf
+
+    def write(setup="56 48 89 fe", *, narrow=False, debug=True, conflict=False, group=False):
+        body = bytes.fromhex(setup)
+        body += direct(0xe8, 0x1020 + len(body), 0x1040) + bytes.fromhex("48 83 c4 08 c3")
+        if group:
+            body = bytes.fromhex("56 57 59 5e 48 89 f8 c3")
+        assert len(body) <= 16
+        # A DWARF5 subprogram with three named, explicitly located inputs.
+        abbrev = bytes((1, 0x11, 1, 0, 0,
+                        2, 0x24, 0, 0x0b, 11, 0x3e, 11, 0, 0,
+                        3, 0x2e, 1, 3, 8, 0x49, 19, 0x11, 1, 0x12, 6, 0, 0,
+                        4, 5, 0, 3, 8, 0x49, 19, 2, 24, 0, 0, 0))
+        info = bytearray(struct.pack("<IHBBIB", 0, 5, 1, 8, 0, 1))
+        wide = len(info)
+        info += b"\x02\x08\x07"
+        small = len(info)
+        info += b"\x02\x04\x07"
+        rate = len(info)
+        info += b"\x02\x08\x04"
+        info += b"\x03ledger\0" + u32(wide) + struct.pack("<QI", 0x401020, len(body))
+        for name, kind, reg in ((b"base", wide, 5), (b"rate", rate, 17),
+                                (b"amount", small if narrow else wide, 5 if conflict else 4)):
+            info += b"\x04" + name + b"\0" + u32(kind) + bytes((1, 0x50 + reg))
+        info += b"\0\0"
+        info[:4] = u32(len(info)-4)
+        data = with_elf({".debug_info": info, ".debug_abbrev": abbrev} if debug else {})
+        data[0x220:0x220+len(body)] = body
+        path.write_bytes(named_function(data, b"ledger\0", len(body)))
+
+    write()
+    first, raw, expanded, one, at, repeat, after = run(exe, path, [
+        "explain 1020", "function-asm 1020", "decompile 1020", "explain 1020 1",
+        "asm @1 2", "explain 1020", "function-asm 1020"])
+    assert "DWARF u64 ledger(u64 base, f64 rate@xmm0, u64 amount)" in first["scope"], first
+    assert first == repeat and raw == after
+    assert [line["rva"] for line in raw["lines"]] == [0x1020, 0x1021, 0x1024, 0x1029, 0x102d], raw
+    assert [line["rva"] for line in at["lines"]] == [0x1020, 0x1021] and "push rsi" in text(at), at
+    assert text(expanded).startswith("push(rsi);") and "amount@" not in text(raw), (expanded, raw)
+    assert text(first).splitlines()[0] == "push amount@rsi", first
+    assert one["lines"][0]["rva"] == 0x1020 and text(one) == "push amount@rsi", one
+    write("57 48 89 f7")
+    second, = run(exe, path, ["explain 1020"])
+    assert text(second).splitlines()[0] == "push base@rdi", second
+
+    for changes in ({"setup": "31 f6 56"}, {"setup": "48 89 fe 56"}, {"narrow": True},
+                    {"conflict": True}, {"debug": False}):
+        write(**changes)
+        answer, = run(exe, path, ["explain 1020"])
+        if changes.get("narrow"):
+            assert "f64 rate@xmm0, u32 amount" in answer["scope"], answer
+        if changes.get("conflict") or not changes.get("debug", True):
+            assert "rate@xmm0" not in answer["scope"], answer
+        assert "push rsi" in text(answer).splitlines() and "@rsi" not in text(answer), (changes, answer)
+    write(group=True)
+    grouped, = run(exe, path, ["explain 1020"])
+    assert text(grouped).startswith("push rsi,rdi\npop rcx,rsi\n"), grouped
+
+
 def check_itanium_templates(exe, path):
     # These spellings follow GCC's ordinary Itanium lowering, including
     # substitutions that refer to the dependent type rather than its value.
@@ -562,6 +624,73 @@ def check_return_storage_display(exe, path):
     assert cold_call == {"rva": call_at, "text": call_line}, cold_call
 
 
+def check_post_call_load(exe, root):
+    # The two numeric helpers write a u64 into caller-owned storage and
+    # leave its address in RAX. This alone does not establish a prototype.
+    def make(*, windows=False, before="", after="48 8b 40 08"):
+        entry, target = (0x1010, 0x1000) if windows else (0x1050, 0x1020)
+        if windows:
+            writer = bytes.fromhex("48 89 c8 48 89 50 10 c3")
+            setup = bytes.fromhex("48 83 ec 38 48 89 ca 48 8d 4c 24 20")
+            finish = bytes.fromhex("48 83 c4 38 c3")
+        else:
+            writer = bytes.fromhex("48 89 f8 48 89 70 08 c3")
+            setup = bytes.fromhex("48 83 ec 18 48 89 fe 48 89 e7")
+            finish = bytes.fromhex("48 83 c4 18 c3")
+        setup += bytes.fromhex(before)
+        site = entry + len(setup)
+        caller = setup + direct(0xe8, site, target) + bytes.fromhex(after) + finish
+        if windows:
+            data, addrs = program([writer, caller])
+            assert addrs == [target, entry]
+        else:
+            data = elf(0)
+            assert len(caller) <= 0x30
+            data[0x220:0x220 + len(writer)] = writer
+            data[0x250:0x250 + len(caller)] = caller
+            for table in (0x430, 0x530):
+                struct.pack_into("<Q", data, table + 16, len(writer))
+            struct.pack_into("<Q", data, 0x700 + 64 + 32, 0x50 + len(caller))
+            struct.pack_into("<QQ", data, 0x448 + 8, entry, len(caller))
+        path = root / ("charge.dll" if windows else "charge.so")
+        path.write_bytes(data)
+        return path, entry, site
+
+    for windows, offset in ((False, 8), (True, 16)):
+        path, entry, site = make(windows=windows, after=f"48 8b 40 {offset:02x}")
+        explain = f"explain {entry:x}"
+        first, full, asm, repeat = run(exe, path, [
+            explain, f"decompile {entry:x} 32", f"function-asm {entry:x} 32", explain])
+        assert first == repeat and not first["limited"], (first, repeat)
+        raw = {r["rva"]: r["text"] for r in asm["lines"]}
+        assert raw[site].startswith("call ") and raw[site+5].startswith("mov rax,"), raw
+        assert "rax@" not in text(full) + text(asm) and "mem64[rax+" in text(full), full
+        rows = text(first).splitlines()
+        load = f"rax=mem64[rax@{site:x}+{offset}]"
+        assert load in rows, (site, first)
+        index = rows.index(load)
+        assert index and "call " in rows[index-1] and text(first).count("rax@") == 1, first
+        # A fresh one-line page must not depend on having rendered the call.
+        single, selected, prior, following, whole = run(exe, path, [
+            f"{explain} 1 {index}", "asm @1 1", f"{explain} 1 {index-1}", "next", explain])
+        assert single["lines"] == [{"rva": site+5, "text": load}] == following["lines"], (single, following)
+        assert selected["lines"] == [{"rva": site+5, "text": raw[site+5]}], selected
+        assert text(prior) == rows[index-1] and prior["next_skip"] == index and whole == first, (prior, whole)
+
+    for before, after in (
+        ("", "48 8b 44 24 08"),             # Uses the stack, not post-call RAX.
+        ("", "8b 40 08"),                   # 32-bit load.
+        ("", "88 c0 48 8b 40 08"),          # Partial write to AL.
+        ("", "48 89 e0 48 8b 40 08"),      # New full-width address.
+        ("48 89 e0 48 89 74 24 08 48 85 f6 74 05", "48 8b 40 08"),  # Can bypass CALL.
+    ):
+        path, entry, site = make(before=before, after=after)
+        answer, asm = run(exe, path, [f"explain {entry:x} 32", f"function-asm {entry:x} 32"])
+        assert "rax@" not in text(answer), (before, after, answer)
+        assert any(r["rva"] == site and r["text"].startswith("call ") for r in asm["lines"]), asm
+        assert any(r["rva"] > site and "[r" in r["text"] for r in asm["lines"]), asm
+
+
 def check_win64_homes(exe, path):
     setup = bytes.fromhex("48 83 ec 48 48 8d 4c 24 28 48 8d 54 24 38")
     call_bytes = b"\xe8" + bytes(4)
@@ -652,6 +781,7 @@ if __name__ == "__main__":
         root = Path(tmp)
         check_pe(exe, root / "invoice.dll")
         check_elf(exe, root / "invoice.so")
+        check_pushed_input(exe, root / "ledger.so")
         check_itanium_templates(exe, root / "arithmetic.dll")
         check_bounded_target(exe, root / "bounded.dll")
         check_lifetime_aliases(exe, root / "lifetime.dll")
@@ -659,4 +789,5 @@ if __name__ == "__main__":
         check_return_storage(exe, root / "result.dll")
         check_return_storage_display(exe, root / "result-display.dll")
         check_win64_homes(exe, root / "win64-home.dll")
+        check_post_call_load(exe, root)
     print("[PASS] native call input boundaries, registers, and linkage evidence")

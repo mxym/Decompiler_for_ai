@@ -1981,8 +1981,30 @@ std::string stack_list(std::span<const ZydisRegister> registers,bool push,bool c
     return compact ? text : text+");";
 }
 
-std::string stack_text(const FunctionCode &code,const BodyRow &row,bool compact) {
+std::string stack_text(const Image &image,const FunctionCode &code,const BodyRow &row,bool compact) {
     auto it=code.ops.find(row.rva);
+    const auto &op=*row.op;
+    // A single PUSH reads the old value even if the next MOV reuses its
+    // register. Require the exact read name from bind_fields as well as
+    // the same verified mixed-signature slot. Do not infer a call argument.
+    if (compact && row.count==1 && row.op==&it->second && op.ins.mnemonic==ZYDIS_MNEMONIC_PUSH &&
+        op.names && op.names->field.empty() && !op.names->address_base && !op.names->inputs[0].empty() &&
+        op.ops[0].type==ZYDIS_OPERAND_TYPE_REGISTER && op.ops[0].size==64 &&
+        op.ops[0].actions==ZYDIS_OPERAND_ACTION_READ && image.is_elf() && !image.project &&
+        code.automatic_types && code.automatic_types->mixed_read_names() &&
+        code.bound && !code.inferred && code.partial.empty() && !code.windowed &&
+        !code.resume_rva && !code.has_targets) {
+        constexpr std::array slots{ZYDIS_REGISTER_RDI,ZYDIS_REGISTER_RSI,ZYDIS_REGISTER_RDX,
+                                   ZYDIS_REGISTER_RCX,ZYDIS_REGISTER_R8,ZYDIS_REGISTER_R9};
+        const auto entry=code.ops.begin()->first;
+        for (unsigned i=0;i<slots.size();++i) if (slots[i]==op.ops[0].reg.value) {
+            const auto arg=code.automatic_types->parameter(entry,i);
+            if (arg.bits==64 && !arg.reference && arg.name==op.names->inputs[0] &&
+                !register_name(arg.name) && code.automatic_types->return_width(entry))
+                return "push "+op.names->inputs[0]+"@"+reg(slots[i]);
+            break;
+        }
+    }
     std::array<ZydisRegister,16> regs;
     for (unsigned i=0;i<row.count;++i,++it) regs[i]=it->second.ops[0].reg.value;
     return stack_list(std::span(regs).first(row.count),row.op->ins.mnemonic==ZYDIS_MNEMONIC_PUSH,compact);
@@ -3950,7 +3972,7 @@ const std::string &render_row(const Image &image, const FunctionCode &code, Func
         } else if (row.kind==BodyRowKind::Select) {
             row.text=render_select(image,code,row,compact);
         } else if (row.kind == BodyRowKind::Stack) {
-            row.text = stack_text(code, row, compact);
+            row.text = stack_text(image, code, row, compact);
         } else if (row.kind == BodyRowKind::Copy || row.kind == BodyRowKind::PointerLoad) {
             const auto &first = code.ops.find(row.rva)->second;
             const auto &op = *row.op;
@@ -5252,6 +5274,43 @@ bool preview_decision(const BodyRow &row) {
     return cat==ZYDIS_CATEGORY_CALL || cat==ZYDIS_CATEGORY_UNCOND_BR || cat==ZYDIS_CATEGORY_RET;
 }
 
+// A direct call need not have a known signature (or a scalar return).
+// On its normal continuation the very next load uses the *post*-call
+// RAX. As in returned field paths, @ names the CALL, not the callee.
+// Do this only when emitting a page: the rows, anchors, cost estimate
+// and cached statements must stay independent of page/query order.
+std::string post_call_load(const Image &image,const FunctionCode &code,const BodyRow &call,const BodyRow &row) {
+    using Kind=BodyRowKind;
+    if (!call.op || call.op->ins.mnemonic!=ZYDIS_MNEMONIC_CALL ||
+        (call.kind!=Kind::CallSetup && call.kind!=Kind::ForwardCall &&
+         call.kind!=Kind::Statement && call.kind!=Kind::ShortAssembly) ||
+        !row.op || row.count!=1 || row.compact_count!=1 || row.compact_exit() ||
+        row.preview_input || row.compact_label || call.compact_label ||
+        row.region!=RegionForm::None || call.region!=RegionForm::None ||
+        row.indented || call.indented || !code.bound || code.inferred || code.fragment ||
+        code.windowed || code.resume_rva || code.overlap || !code.partial.empty() ||
+        code.has_targets || !code.jumps.empty() || !code.switches.empty() || code.separate_cleanup) return {};
+    const auto &op=*call.op,&read=*row.op;
+    if (!op.direct || op.linked() || op.no_return || op.incoming || op.non_branch_entry ||
+        op.ins.length!=5 || !op.ins.raw.imm[0].is_relative || op.ins.meta.branch_type!=ZYDIS_BRANCH_TYPE_NEAR ||
+        read.ins.mnemonic!=ZYDIS_MNEMONIC_MOV || read.ins.operand_count_visible!=2 ||
+        read.ins.address_width!=64 || read.ins.encoding!=ZYDIS_INSTRUCTION_ENCODING_LEGACY ||
+        (read.ins.attributes&(special_prefix|ZYDIS_ATTRIB_HAS_SEGMENT|ZYDIS_ATTRIB_HAS_REP|
+                              ZYDIS_ATTRIB_HAS_REPE|ZYDIS_ATTRIB_HAS_REPNE|ZYDIS_ATTRIB_HAS_OPERANDSIZE)) ||
+        read.incoming || read.non_branch_entry || read.names || read.object_inputs[0] || read.object_inputs[1])
+        return {};
+    const auto &dst=read.ops[0],&src=read.ops[1];
+    if (dst.type!=ZYDIS_OPERAND_TYPE_REGISTER || dst.size!=64 || dst.reg.value==ZYDIS_REGISTER_RSP ||
+        src.type!=ZYDIS_OPERAND_TYPE_MEMORY || src.size!=64 || src.mem.type!=ZYDIS_MEMOP_TYPE_MEM ||
+        src.mem.base!=ZYDIS_REGISTER_RAX || src.mem.index!=ZYDIS_REGISTER_NONE) return {};
+    const auto it=code.ops.find(row.rva);
+    if (it==code.ops.end() || it==code.ops.begin() || &it->second!=&read ||
+        (*op.direct>=code.ops.begin()->first && *op.direct<*code.bound)) return {};
+    const auto &[ip,prior]=*std::prev(it);
+    if (&prior!=&op || std::uint64_t(ip)+op.ins.length!=row.rva) return {};
+    return reg(dst.reg.value)+"="+value(image,row.rva,read,src,0,"rax@"+hex_rva(ip));
+}
+
 NativeAnswer body_page(const Image &image, const FunctionCode &code, FunctionBody &body, std::string scope,
                        NativeMode mode, std::size_t limit, std::size_t skip,BodyFormat format,bool preview=false) {
     NativeAnswer answer;
@@ -5360,6 +5419,10 @@ NativeAnswer body_page(const Image &image, const FunctionCode &code, FunctionBod
                 if (text.size()>call.size()) append(std::string_view(text).substr(0,text.size()-call.size()));
                 calls.append(line.text,call,*action.op->direct);
             } else append(text);
+        } else if (brief_calls && !format.terse && i && row.kind==BodyRowKind::Statement && !body.split_entry) {
+            const auto load=post_call_load(image,code,row_at(i-1),row);
+            if (load.empty()) append(text);
+            else append(load);
         } else append(text);
         if (notes) row_comments(*notes,code,line,i,size,[&](std::size_t j){return row_at(j).rva;},body.split_entry);
     }
