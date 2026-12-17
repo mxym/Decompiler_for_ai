@@ -769,6 +769,48 @@ struct StackHistory {
         if (address%8) text+="+"+std::to_string(address%8);
         return text;
     }
+    // Resolve a split word only when its last two writes are adjacent
+    // immediate stores in the same proven frame. Use the existing write
+    // footprints; this never searches beyond those two instructions.
+    std::optional<std::uint16_t> split_word(const Decoder &decoder,const Image &image,
+            std::span<const std::uint32_t> path,unsigned pos,std::int64_t start,
+            std::array<Instruction,2> &stores) const {
+        if (pos<2 || !before[pos].entry_coordinates || before[pos].assumes_call_frame ||
+            before[pos].sp==Frame::unknown || start>-2 ||
+            (start<before[pos].sp && !(sysv && before[pos].sp==0 && start>=-128))) return {};
+        unsigned covered=0;
+        std::uint16_t word=0;
+        for (unsigned i=0;i<2;++i) {
+            const auto at=pos-1-i;
+            const auto &w=writes[at];
+            if (!before[at].entry_coordinates || before[at].assumes_call_frame ||
+                before[at].sp!=before[pos].sp ||
+                w.source!=1 || (w.bytes!=1 && w.bytes!=2) || w.stride_shift ||
+                !w.overlaps(start,start+2)) return {};
+            auto &store=stores[i];
+            if (!decoder.read(image,path[at],store) ||
+                std::uint64_t(path[at])+store.ins.length!=path[at+1] ||
+                store.ins.mnemonic!=ZYDIS_MNEMONIC_MOV ||
+                store.ins.encoding!=ZYDIS_INSTRUCTION_ENCODING_LEGACY ||
+                store.ins.address_width!=64 || store.ins.operand_count!=2 ||
+                store.ins.operand_count_visible!=2 || opaque(store.ins)) return {};
+            const auto &mem=store.op[0],&source=store.op[1];
+            if (mem.type!=ZYDIS_OPERAND_TYPE_MEMORY || mem.mem.type!=ZYDIS_MEMOP_TYPE_MEM ||
+                mem.actions!=ZYDIS_OPERAND_ACTION_WRITE || mem.mem.base!=ZYDIS_REGISTER_RSP ||
+                mem.mem.index!=ZYDIS_REGISTER_NONE || mem.mem.segment!=ZYDIS_REGISTER_SS ||
+                mem.size!=8*w.bytes || source.type!=ZYDIS_OPERAND_TYPE_IMMEDIATE) return {};
+            const unsigned old=covered;
+            for (unsigned b=0;b<2;++b) {
+                const auto delta=start+b-w.address;
+                if (!(covered&(1u<<b)) && delta>=0 && delta<w.bytes) {
+                    covered|=1u<<b;
+                    word|=static_cast<std::uint16_t>(((source.imm.value.u>>(8*delta))&255)<<(8*b));
+                }
+            }
+            if (covered==old || (!i && covered==3)) return {};
+        }
+        return covered==3 ? std::optional{word} : std::nullopt;
+    }
     Definition find(unsigned pos,std::int64_t start,unsigned bits,bool reaches_entry,
                     bool literal_calls=false,bool untyped_cover=false) const {
         const auto end=start+bits/8;
@@ -3985,6 +4027,32 @@ static NativeAnswer local_query_body(const Image &image, NativeMode mode, std::u
                         src.mem.segment==ZYDIS_REGISTER_SS && stack->before[pos].sp!=Frame::unknown;
                     const auto def=stack->find(pos,start,bits,reaches_entry && stack->before[pos].entry_coordinates,
                                                literal_calls,ymm_cover);
+                    if (def.index<0 && def.untyped_cover<0 && !def.literal.bytes && !def.reached_start &&
+                        origin && origin->allow_unambiguous_local_sources && reaches_entry &&
+                        !origin->callee_entry && !origin->operand_inputs && !origin->stack_operands &&
+                        !origin->first_write_only && !product && !next_is_base && !byte &&
+                        (m==ZYDIS_MNEMONIC_MOVSX || m==ZYDIS_MNEMONIC_MOVZX) &&
+                        !n && item.ins.operand_count==2 && op.actions==ZYDIS_OPERAND_ACTION_WRITE &&
+                        (!item.ins.raw.prefix_count || (item.ins.raw.prefix_count==1 &&
+                         (item.ins.raw.prefixes[0].value&0xf0)==0x40)) &&
+                        bits==16 && src.size==16 && src.actions==ZYDIS_OPERAND_ACTION_READ &&
+                        src.mem.base==ZYDIS_REGISTER_RSP && src.mem.index==ZYDIS_REGISTER_NONE &&
+                        src.mem.segment==ZYDIS_REGISTER_SS && (width==32 || width==64) &&
+                        (op.size==32 || op.size==64) && out.lines.size()+2<=limit) {
+                        std::array<Instruction,2> stores;
+                        if (const auto word=stack->split_word(decoder,image,history,pos,start,stores)) {
+                            std::uint64_t value=*word;
+                            if (m==ZYDIS_MNEMONIC_MOVSX && (value&0x8000)) value|=UINT64_MAX<<16;
+                            if (op.size==32 || width==32) value&=UINT32_MAX;
+                            out.lines.back().text+=" ; m16=0x"+hex_rva(*word)+
+                                "; "+ZydisRegisterGetString(wanted)+"=0x"+hex_rva(value);
+                            for (unsigned i=0;i<2;++i) {
+                                const auto ip=history[pos-1-i];
+                                evidence(ip,"stack store: "+decoder.format(stores[i],image.pe.image_base+ip));
+                            }
+                            return out;
+                        }
+                    }
                     if (def.untyped_cover>=0) {
                         const auto index=static_cast<unsigned>(def.untyped_cover);
                         const auto ip=history[index];

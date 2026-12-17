@@ -9,6 +9,43 @@ from test_native_origin_joins import session, text
 from test_native_query import program
 
 
+def check_split_word_stack_value(exe, path):
+    from test_native_large_fields import elf
+
+    setup = "48 83 ec 18 "
+    low = "66 c7 44 24 0e 34 12 "
+    over = "c6 44 24 0f 80 "
+    tail = "48 83 c4 18 c3"
+    for prefix, load, want, gap in (
+            (setup+low+over, "48 0f bf 44 24 0e", "rax=0xffffffffffff8034", False),
+            (setup+low+over, "0f bf 44 24 0e", "rax=0xffff8034", False),
+            (setup+low+over, "0f b7 44 24 0e", "rax=0x8034", False),
+            (setup+over+"c6 44 24 0e 34 ", "0f b7 44 24 0e", "rax=0x8034", False),
+            (setup+low+"88 4c 24 0f ", "0f b7 44 24 0e", "", False),
+            (setup+low+"85 ff 74 05 "+over, "0f b7 44 24 0e", "", False),
+            (setup+low+over+"48 83 c4 08 48 83 ec 08 ", "0f b7 44 24 0e", "", False),
+            (setup+low+over, "0f b7 44 24 0e", "", True)):
+        body = bytes.fromhex(prefix+load+tail)
+        for data, entry in ((elf(body), 0x3000), (program([body])[0], 0x1000)):
+            path.write_bytes(data)
+            reload = entry+len(bytes.fromhex(prefix))
+            stop = reload+len(bytes.fromhex(load))
+            q = f"origin {stop:x},rax"+(f" 12 0 {reload:x}" if gap else "")
+            cold, asm, warm = session(exe, path, q, f"function-asm {entry:x}", q)
+            assert cold==warm, (cold,warm)
+            assert any(row["rva"]==reload and "mov" in row["text"] for row in asm["lines"]), asm
+            assert any("; m16=0x8034" in row for row in text(cold))==bool(want), (entry,prefix,cold)
+            if want:
+                assert cold["lines"][0]["rva"]==reload and want in cold["lines"][0]["text"], cold
+                assert len(cold["lines"])==3 and all("stack store:" in row["text"] for row in cold["lines"][1:]), cold
+                # Origin collects the full proof and slices afterward.
+                # A short first page keeps the value and the absolute cursor;
+                # the second write is recoverable from the continuation.
+                small, rest = session(exe, path, q+" 2", "next")
+                assert small["limited"] and small["next_skip"] == 2 and not rest["limited"], (small,rest)
+                assert small["lines"] + rest["lines"] == cold["lines"], (cold,small,rest)
+
+
 def check_joins(exe, path):
     save = "48 89 4c 24 08 "
     load = "48 8b 44 24 08 "
@@ -659,6 +696,7 @@ def check_dividend_direct_entries(exe, path):
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as tmp:
         exe = Path(sys.argv[1]).resolve()
+        check_split_word_stack_value(exe, Path(tmp)/"split-word.elf")
         check_joins(exe, Path(tmp)/"joins.dll")
         check_helpers(exe, Path(tmp)/"helper.bin")
         check_reuse(exe, Path(tmp)/"reuse.dll")
