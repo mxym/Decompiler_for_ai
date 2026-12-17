@@ -588,6 +588,74 @@ def check_bmi2_direct_entries(exe, path):
         assert [row["rva"] for row in cold["lines"]]==want, cold
 
 
+def check_dividend_versions(exe, path):
+    # Distinct reaching EDX versions at ADD/LEA and DIV. The source
+    # definitions are raw machine evidence, not a C division expression.
+    cases=(
+        ("908b47188b4f0889cad1ea01d031d2f7f1c3", 0x102b, 0x102d, 0x1024,
+         (("dividend lhs:",0x1021),("dividend rhs:",0x1024))),
+        ("908b47188b4f0889cad1ea01d08b4f0c31d2f7f1c3", 0x102b, 0x1030, 0x102d,
+         (("dividend lhs:",0x1021),("dividend rhs:",0x1024))),
+        ("90488b4f08488b5718488d4411ff31d248f7f1c3", 0x1029, 0x102e, 0x1021,
+         (("dividend base:",0x1021),("dividend index:",0x1025))),
+        ("8b47188b4f0889cad1ea01d099f7f9c3", 0x102a, 0x102c, 0x1023, ()),
+        ("8b47188b4f0889cad1ea01d031d2f737c3", 0x102a, 0x102c, None, ()),
+        ("8b47188b4f0889cad1ea29c031d2f7f1c3", 0x102a, 0x102c, 0x1023, ()),
+    )
+    for raw,lo,hi,divisor,added in cases:
+        body=bytes.fromhex(raw)
+        data=elf_image()
+        data[0x220:0x220+len(body)]=body
+        for table in (0x400,0x500):
+            struct.pack_into("<Q",data,table+2*24+16,len(body))
+        for s in (3,5):
+            struct.pack_into("<H",data,0x400+s*24+6,0)
+        path.write_bytes(data)
+        use=0x1020+len(body)-1
+        kind="rax" if raw.startswith("9048") else "eax"
+        q=f"origin {use:x},{kind}"
+        after,small,again,rem=session(exe,path,q,q+" 4",q,f"origin {use:x},edx")
+        assert after==again, (after,again)
+        assert "quotient" in after["lines"][0]["text"] and "remainder" in rem["lines"][0]["text"], (after,rem)
+        for result in (after,rem):
+            for role,ip in (("dividend low:",lo),("dividend high:",hi)):
+                assert any(row["rva"]==ip and row["text"].startswith(role) for row in result["lines"]), result
+            if divisor is not None:
+                assert any(row["rva"]==divisor and row["text"].startswith("divisor:") for row in result["lines"]), result
+            for role,ip in added:
+                assert any(row["rva"]==ip and (row["text"].startswith(role) or
+                    ("also feeds "+role[:-1]) in row["text"]) for row in result["lines"]), result
+                assert sum(row["rva"]==ip for row in result["lines"])==1, result
+            if not added:
+                assert not any(row["text"].startswith(("dividend lhs:","dividend rhs:","dividend base:","dividend index:"))
+                               for row in result["lines"]), result
+        assert [row["rva"] for row in small["lines"]]==[row["rva"] for row in after["lines"][:len(small["lines"])]]
+        assert all(full["text"]==short["text"] or full["text"].startswith(short["text"]+" ; also feeds ")
+                   for short,full in zip(small["lines"],after["lines"])), (small,after)
+        assert not any(row["text"].startswith(("dividend lhs:","dividend rhs:","dividend base:","dividend index:"))
+                       for row in small["lines"]), small
+
+
+def check_dividend_direct_entries(exe, path):
+    # Enter either the ADD or the later RET via a real direct CALL with
+    # a different old EAX/EDX/ECX. Neither admits extra provenance.
+    for disp in ("e5ffffff","ebffffff"):
+        body=bytes.fromhex("85f675118b47188b4f0889cad1ea01d031d2f7f1c3"
+                           "b864000000ba07000000b903000000e8"+disp+"c3")
+        data=elf_image()
+        data[0x220:0x220+len(body)]=body
+        for table in (0x400,0x500):
+            struct.pack_into("<Q",data,table+2*24+16,len(body))
+        for s in (3,5):
+            struct.pack_into("<H",data,0x400+s*24+6,0)
+        path.write_bytes(data)
+        q="origin 1034,eax"
+        cold=session(exe,path,q)[0]
+        _,warm=session(exe,path,"explain 1020",q)
+        assert cold==warm, (cold,warm)
+        assert [row["rva"] for row in cold["lines"]]==[0x1032,0x102e,0x1030,0x1027], cold
+
+
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as tmp:
         exe = Path(sys.argv[1]).resolve()
@@ -605,4 +673,6 @@ if __name__ == "__main__":
         check_partial_rotate_source(exe, Path(tmp)/"partial-rotate.elf")
         check_bmi2_shift_sources(exe, Path(tmp)/"bmi2-shift.elf")
         check_bmi2_direct_entries(exe, Path(tmp)/"bmi2-direct-entries.elf")
+        check_dividend_versions(exe, Path(tmp)/"dividend-versions.elf")
+        check_dividend_direct_entries(exe, Path(tmp)/"dividend-direct-entries.elf")
     print("[PASS] cross-block stack origins, loop stores and helper frame effects")

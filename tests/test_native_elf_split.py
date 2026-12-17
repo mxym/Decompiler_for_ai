@@ -747,6 +747,75 @@ def check_joined_call_operand(exe, tmp):
                     assert {0x1010,0x101c} <= {row["rva"] for row in rows}, result
 
 
+def check_readonly_scalar_spill(exe, tmp):
+    caller, pure, unknown = 0x1000, 0x1040, 0x1060
+    # Both direct paths return, but the legacy straight-line footprint
+    # stops at the first branch, independently of the actual EDI value.
+    branch = bytes.fromhex("85 ff 74 06 b8 01 00 00 00 c3 31 c0 c3")
+    write = bytes.fromhex("c7 07 01 00 00 00 c3")
+    for kind in ("proved", "partial", "second_call", "push_slot"):
+        slot = 0xfc if kind == "push_slot" else 8
+        pre = bytes.fromhex("48 83 ec 18") + bytes.fromhex(f"f2 0f 11 44 24 {slot:02x}")
+        if kind == "partial":
+            pre += bytes.fromhex("c7 44 24 08 11 22 33 44")
+        if kind == "second_call":
+            pre += jump(b"\xe8", caller+len(pre),unknown)
+        pre += jump(b"\xe8", caller+len(pre),pure)
+        reload = caller+len(pre)
+        code = pre + bytes.fromhex(f"f2 0f 10 4c 24 {slot:02x} f2 0f 58 c9 48 83 c4 18 c3")
+        path = tmp / ("readonly-scalar-"+kind+".elf")
+        path.write_bytes(framed([(caller,code,""),(pure,branch,""),(unknown,write,"")]))
+        command=f"origin {reload+6:x},xmm1.f64"
+        for mode in ("--session","--session-compact"):
+            result=subprocess.run([exe,path,mode,"--json","--gpu=off"], input=(command+"\n").encode(),
+                                  check=True,capture_output=True,timeout=20)
+            assert not result.stderr, result.stderr
+            reply=json.loads(result.stdout)
+            assert reply["lines"][0]["rva"]==reload and not reply["limited"],reply
+            stores=[row for row in reply["lines"] if row["text"].startswith("stack store: ")]
+            if kind=="proved":
+                assert [row["rva"] for row in stores]==[caller+4], reply
+                assert any("entry xmm0" in row["text"] for row in reply["lines"]),reply
+                assert "stack value unresolved" not in reply["scope"],reply
+            else:
+                assert not stores and "stack value unresolved" in reply["scope"],reply
+
+
+def check_scalar_spill_reentry(exe, tmp):
+    caller, leaf = 0x1000, 0x1070
+    # A reachable call after the first observation can re-enter at the
+    # spill with XMM0 supplied by the old XMM2. Unlike a branch edge, that
+    # machine CALL creates an additional stack and register context.
+    prefix = bytes.fromhex("83 e7 01 48 83 ec 18 f2 0f 11 44 24 08")
+    first = prefix + jump(b"\xe8", caller+len(prefix), leaf)
+    first += bytes.fromhex("f2 0f 10 4c 24 08 f2 0f 58 c9 83 ff 01 74 0a "
+                           "83 ff 02 74 04 48 83 c4 18 c3")
+    second = bytes.fromhex("66 0f 28 c2 bf 02 00 00 00 48 83 ec 08")
+    leaf_code = bytes.fromhex("85 ff 74 06 b8 01 00 00 00 c3 31 c0 c3")
+    for internal, target in ((True, caller+7), (False, leaf)):
+        body = first+second+jump(b"\xe8", caller+len(first)+len(second), target)
+        body += bytes.fromhex("48 83 c4 20 c3")
+        path = tmp / ("scalar-spill-reentry.elf" if internal else "scalar-spill-external.elf")
+        path.write_bytes(framed([(caller,body,""), (leaf,leaf_code,"")]))
+        outputs = []
+        for mode in ("--session", "--session-compact"):
+            for prior in ("", "explain 1000\n"):
+                proc = subprocess.run([exe,path,mode,"--json","--gpu=off"],
+                                      input=(prior+"origin 1018,xmm1.f64\n").encode(),
+                                      capture_output=True,check=True,timeout=20)
+                assert not proc.stderr, proc.stderr
+                outputs.append(proc.stdout.splitlines()[-1])
+        assert all(raw==outputs[0] for raw in outputs), outputs
+        reply = json.loads(outputs[0])
+        assert not reply["limited"] and reply["lines"][0]["rva"]==0x1012, reply
+        if internal:
+            assert len(reply["lines"])==1 and "stack value unresolved" in reply["scope"], reply
+        else:
+            assert [row["rva"] for row in reply["lines"]]==[0x1012,0x1007,0x1000], reply
+            assert reply["lines"][1]["text"].startswith("stack store: "), reply
+            assert "entry xmm0" in reply["lines"][2]["text"], reply
+
+
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as tmp:
         exe = Path(sys.argv[1]).resolve()
@@ -755,4 +824,6 @@ if __name__ == "__main__":
         check_inline_operand_reads(exe, Path(tmp))
         check_paid_rhs_base(exe, Path(tmp))
         check_one_paid_return_arm(exe, Path(tmp))
+        check_readonly_scalar_spill(exe, Path(tmp))
+        check_scalar_spill_reentry(exe, Path(tmp))
         check_joined_call_operand(exe, Path(tmp))
