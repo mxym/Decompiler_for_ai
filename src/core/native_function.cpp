@@ -1827,8 +1827,12 @@ const Project *comments(const Image &image) {
     return image.project && image.project->has_comments() ? image.project.get() : nullptr;
 }
 
+std::optional<NativeSymbols::FileScalar> paid_file_input(
+    const Image &image,const FunctionCode &code,std::uint32_t ip,const FunctionOp &op);
+
 NativeAnswer assembly_page(const ZydisFormatter &fmt, const Image &image, const FunctionCode &code, std::string scope,
-                           std::size_t limit, std::size_t skip, bool operands, RecentFunction *recent, bool compact = false) {
+                           std::size_t limit, std::size_t skip, bool operands, RecentFunction *recent,
+                           bool compact = false, bool file_values = false) {
     NativeAnswer answer;
     answer.scope = "assembly" + scope;
     answer.resume_rva = code.resume_rva;
@@ -1868,6 +1872,12 @@ NativeAnswer assembly_page(const ZydisFormatter &fmt, const Image &image, const 
             text = intel_decoder().read(bytes, visible.ins, visible.ops) ? instruction_text(fmt, image, ip, visible)
                                                                          : "(unformatted instruction)";
         }
+        // The ordinary fallback selected the assembly spelling after
+        // the body planner paid for scalar evidence. Do not re-decode
+        // this instruction, change its operand, or charge another row.
+        if (file_values && operands)
+            if (auto value=paid_file_input(image,code,ip,op))
+                text.append(" /* file ").append(value->literal).append(" */");
         append_transfer(code.transfers,ip,text);
         if (!op.direct && op.ins.mnemonic==ZYDIS_MNEMONIC_JMP)
             if (const auto it=code.switches.find(ip);it!=code.switches.end())
@@ -3759,6 +3769,15 @@ bool scalar_arithmetic_file_source(const FunctionOp &op) {
            src.mem.type==ZYDIS_MEMOP_TYPE_MEM && src.mem.base==ZYDIS_REGISTER_RIP &&
            src.mem.index==ZYDIS_REGISTER_NONE && src.mem.segment==ZYDIS_REGISTER_DS &&
            (src.size==32 || src.size==64) && src.element_size==src.size;
+}
+
+std::optional<NativeSymbols::FileScalar> paid_file_input(
+    const Image &image,const FunctionCode &code,std::uint32_t ip,const FunctionOp &op) {
+    if (op.names || !(op.scalar_input || scalar_arithmetic_file_source(op)) || image.project ||
+        !image.is_elf() || code.transfers.contains(ip) || !image.symbols->scalar_candidate(image)) return {};
+    const auto &src=op.ops[1];
+    const auto at=xref::static_address(image,ip,op.ins,src);
+    return at ? image.symbols->file_scalar(image,*at,src.size) : std::nullopt;
 }
 
 // Only annotate a row with one unambiguous original m64 read.
@@ -6645,7 +6664,11 @@ NativeAnswer explain_function(const Image &image, std::uint32_t start, std::opti
         }
     }
     const auto count=static_cast<unsigned>(outline.size());
-    auto answer = assembly ? assembly_page(fmt, image, code, std::move(scope), limit-count, skip, true, recent, true)
+    const bool paid_file_values=mode==NativeMode::Explain && !format.terse && !image.project &&
+        image.is_elf() && code.bound && !code.inferred && !code.windowed && !code.fragment &&
+        !code.overlap && !code.resume_rva && code.partial.empty();
+    auto answer = assembly ? assembly_page(fmt, image, code, std::move(scope), limit-count, skip, true, recent,
+                                           true, paid_file_values)
         : body_page(image,code,*body,std::move(scope),mode,limit-count,skip,{count!=0,format.terse},
                     overview && limit==default_native_limit && (!count || code.switches.empty()));
     if (count) {

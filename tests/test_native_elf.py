@@ -967,8 +967,68 @@ def check(exe, root):
         assert "unmapped" in query("--asm=off:220", error=True)
 
 
+def fallback_scalar_elf(bits, deny=None):
+    data = scalar_elf(bits)
+    prefix = bytes.fromhex("f3" if bits == 32 else "f2")
+    code = bytearray(bytes.fromhex("f3 0f 1e fa"))
+    def read(op, addr):
+        code.extend(prefix + bytes.fromhex(op))
+        code.extend(struct.pack("<i", addr - (0x1000 + len(code) + 4)))
+    read("0f 10 1d", 0x2010)
+    for op in ("0f 59 c3", "0f 58 c1", "0f 59 c3", "0f 58 c2"):
+        code.extend(prefix + bytes.fromhex(op))
+    read("0f 59 05", 0x2020)
+    code.append(0xc3)
+    data[0x1000:0x1040] = code.ljust(0x40, b"\x90")
+    for table in (0x400, 0x500):
+        struct.pack_into("<Q", data, table+40, len(code))
+        struct.pack_into("<Q", data, table+56, 0x1040)
+    struct.pack_into("<Q", data, 0x400+3*24+8, 0x1048)
+    struct.pack_into("<f" if bits == 32 else "<d", data, 0x2020, 4.5)
+    if deny == "nan":
+        struct.pack_into("<I" if bits == 32 else "<Q", data, 0x2020,
+                         0x7fc00001 if bits == 32 else 0x7ff8000000000001)
+    elif deny == "writable":
+        struct.pack_into("<I", data, 64+56*2+4, 6)
+    elif deny == "relocated":
+        struct.pack_into("<Q", data, 0x2040, 0x2020)
+    return data
+
+
+def check_fallback_file_scalar(exe, root):
+    path = root / "scalar-fallback.elf"
+    for bits in (32, 64):
+        for deny in (None, "nan", "writable", "relocated"):
+            path.write_bytes(fallback_scalar_elf(bits, deny))
+            cmd = b"explain 1000\nfunction-asm 1000 32\ndecompile 1000 32\n"
+            ordinary, compact = [
+                list(map(json.loads, subprocess.check_output(
+                    [exe,path,mode,"--gpu=off"],input=cmd,timeout=20).splitlines()))
+                for mode in ("--session","--session-compact")
+            ]
+            assert [q['lines'] for q in ordinary[1:]] == [q['lines'] for q in compact[1:]], (bits,deny)
+            assert "/* file " not in str(ordinary[1:]) and "/* file " not in str(compact)
+            first = ordinary[0]
+            assert first["scope"] == "assembly" and not first["limited"], first
+            fmt = "ss" if bits == 32 else "sd"
+            cast = "dword" if bits == 32 else "qword"
+            original = compact[0]["lines"][0]["text"]
+            target = original
+            if deny not in ("writable","relocated"):
+                literal = "0.125" if bits == 32 else "-1.75"
+                anchor = f"mov{fmt} xmm3, {cast} ptr [0x2010]"
+                assert target.count(anchor)==1
+                target = target.replace(anchor,anchor+" /* file "+literal+" */")
+            if deny is None:
+                anchor = f"mul{fmt} xmm0, [0x2020]"
+                assert target.count(anchor)==1
+                target = target.replace(anchor,anchor+" /* file 4.5 */")
+            assert first["lines"]==[{"rva":0x1000,"text":target}], (bits,deny,first,target)
+
+
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as tmp:
         check(Path(sys.argv[1]).resolve(), Path(tmp))
         check_origin(Path(sys.argv[1]).resolve(), Path(tmp))
+        check_fallback_file_scalar(Path(sys.argv[1]).resolve(), Path(tmp))
     print("[PASS] native ELF mapping, symbols, calls, xrefs, SysV and sparse offsets")
