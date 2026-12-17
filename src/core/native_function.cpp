@@ -1016,11 +1016,13 @@ bool update_seed(ZydisMnemonic m) {
 std::string update_expression(const Image &image,const FunctionCode &code,const BodyRow &row,bool compact) {
     auto it=code.ops.find(row.rva);
     const auto &first=it->second;
-    const auto *seed=update_seed(first.ins.mnemonic) ? &first : nullptr;
+    const bool vector_seed=first.ins.mnemonic==ZYDIS_MNEMONIC_MOVD;
+    const auto *seed=vector_seed || update_seed(first.ins.mnemonic) ? &first : nullptr;
     const bool chain=row.count==(seed ? 3 : 2);
     std::string input;
     if (seed) {
-        input=move_input(image,row.rva,first,compact,true);
+        input=vector_seed ? reg(first.ops[1].reg.value)+".lo32" :
+                           move_input(image,row.rva,first,compact,true);
         ++it;
     }
     // Rows are already checked for width, adjacency and live flags.
@@ -1835,6 +1837,29 @@ bool consumes_zeroed_byte_shift(const BodyRow &load,const BodyRow &shift,std::ui
         return false;
     return full_register(dst.reg.value)!=ZYDIS_REGISTER_RSP &&
         full_register(dst.reg.value)==full_register(byte.reg.value);
+}
+
+// Same dword version: legacy XMM bit extraction, then a logical shift.
+bool consumes_vector_dword_shift(const BodyRow &row,std::uint32_t ip,const FunctionOp &op) {
+    if (row.kind!=BodyRowKind::Vector || row.count!=1 || !row.op ||
+        row.region!=RegionForm::None || row.has_action() || row.compact_exit()) return false;
+    const auto &move=*row.op;
+    if (move.ins.mnemonic!=ZYDIS_MNEMONIC_MOVD || op.ins.mnemonic!=ZYDIS_MNEMONIC_SHR ||
+        std::uint64_t(row.rva)+move.ins.length!=ip || op.incoming || op.non_branch_entry || op.loop_head ||
+        move.ins.encoding!=ZYDIS_INSTRUCTION_ENCODING_LEGACY ||
+        op.ins.encoding!=ZYDIS_INSTRUCTION_ENCODING_LEGACY ||
+        move.ins.address_width!=64 || op.ins.address_width!=64 ||
+        ((move.ins.attributes | op.ins.attributes)&special_prefix) ||
+        move.ins.operand_count_visible!=2 || op.ins.operand_count_visible!=2 ||
+        move.names || op.names || !op.ins.cpu_flags ||
+        (op.live_flags_after&written_flags(*op.ins.cpu_flags))) return false;
+    const auto &dst=move.ops[0],&src=move.ops[1],&updated=op.ops[0],&count=op.ops[1];
+    return dst.type==ZYDIS_OPERAND_TYPE_REGISTER && dst.size==32 &&
+        dst.actions==ZYDIS_OPERAND_ACTION_WRITE && full_register(dst.reg.value)!=ZYDIS_REGISTER_RSP &&
+        xmm_operand(src) && src.actions==ZYDIS_OPERAND_ACTION_READ &&
+        updated.type==ZYDIS_OPERAND_TYPE_REGISTER && updated.reg.value==dst.reg.value &&
+        updated.size==32 && updated.actions==ZYDIS_OPERAND_ACTION_READWRITE &&
+        count.type==ZYDIS_OPERAND_TYPE_IMMEDIATE && count.imm.value.u>=1 && count.imm.value.u<=31;
 }
 
 // Up to two adjacent integer updates, optionally preceded by a move.
@@ -3466,6 +3491,15 @@ FunctionBody plan_body(const Image &image,FunctionCode &code,std::uint32_t entry
                 auto &row=body.rows.back();
                 row.kind=BodyRowKind::Update;
                 row.count=3;
+                row.op=&op;
+            } else if (explain && !head && !image.project && !code.automatic_types &&
+                       code.bound && !code.inferred && !code.fragment && !code.windowed && !code.overlap &&
+                       code.partial.empty() && code.jumps.empty() && code.switches.empty() &&
+                       !body.rows.empty() && body.rows.back().indented==static_cast<unsigned>(in_guard+in_loop) &&
+                       consumes_vector_dword_shift(body.rows.back(),ip,op)) {
+                auto &row=body.rows.back();
+                row.kind=BodyRowKind::Update;
+                row.count=2;
                 row.op=&op;
             } else if (!head && !body.rows.empty() && consumes_update(image,body.rows.back(),it)) {
                 auto &row = body.rows.back();

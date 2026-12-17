@@ -586,11 +586,33 @@ def check_explain_retained_fp_comparison(exe, root):
                     assert "ucomisd" in ordinary and "CF || ZF" in ordinary, ordinary
 
 
+def check_movd_logical_shift(exe, root):
+    from test_native_large_fields import elf
+
+    path=root/"movd-logical-m16.elf"
+    cases=(
+        ("f3 0f 10 0e 66 0f 7e c8 c1 e8 0d 66 89 07 c3",True),
+        ("f3 0f 10 0e 66 0f 7e c8 c1 e8 0d 0f 94 47 02 66 89 07 c3",False),
+        ("f3 0f 10 0e 66 0f 7e c8 d3 e8 66 89 07 c3",False),
+        ("85 d2 74 08 f3 0f 10 0e 66 0f 7e c8 c1 e8 0d 66 89 07 c3",False),
+    )
+    for payload,positive in cases:
+        path.write_bytes(elf(bytes.fromhex(payload)))
+        for mode in ("--session","--session-compact"):
+            q=b"explain 3000\nfunction-asm 3000\ndecompile 3000\n"
+            from subprocess import check_output
+            ordinary, raw, detail=map(json.loads,check_output([exe,path,mode,"--gpu=off"],input=q,timeout=20).splitlines())
+            body=text(ordinary)
+            assert ("eax=u32(xmm1.lo32)>>13" in body)==positive,(payload,ordinary)
+            assert "[rdi]=ax" in body and all(any(op in l["text"] for l in raw["lines"]) for op in ("movd ","shr ","mov [rdi], ax")),(body,raw)
+            assert "eax=u32(xmm1.lo32)>>13" not in text(detail),detail
+
+
 if __name__ == "__main__":
     exe = Path(sys.argv[1]).resolve()
     with tempfile.TemporaryDirectory() as folder:
         for check in (check_choices, check_sparse, check_loop_steps, check_float, check_order, check_paired_tests,
-                      check_results, check_latches, check_observers, check_selections,
+                      check_movd_logical_shift, check_results, check_latches, check_observers, check_selections,
                       check_compact_guards, check_view_ownership, check_scales, check_masks, check_lanes, check_views,
                       check_explain_retained_fp_comparison):
             check(exe, Path(folder))
