@@ -244,7 +244,17 @@ struct Image {
     std::optional<std::uint32_t> resolve(std::string_view value) const {
         if (project) if (auto address=project->resolve(value)) return address;
         const auto original = value;
-        if (value.starts_with("sym:")) return symbols ? export_rva(value.substr(4)) : coff_rva(value.substr(4));
+        if (value.starts_with("sym:")) {
+            const auto name=value.substr(4);
+            if (!symbols) return coff_rva(name);
+            const auto plain=export_rva(name);
+            if (plain || !is_elf() || name.find('@')==name.npos) return plain;
+            const auto &table=symbols->load(*this);
+            if (table.elf_names_limited() || table.has_go_section) return {};
+            const auto literals=table.prefix(name);
+            if (!literals.empty() && literals.front().first==name) return {};
+            return elf_symbol_version(*this,name);
+        }
         if (symbols && value.starts_with("got:")) return symbols->slot(*this,value.substr(4));
         if (symbols && value.starts_with("got[") && value.ends_with(']'))
             return symbols->slot(*this,value.substr(4,value.size()-5));

@@ -741,13 +741,156 @@ void read_symbols(const Image &image,NativeSymbols &table) {
         const auto names=sections.strings(field<U32>(sh,40));
         const auto symbols=slice(image.bytes,field<U64>(sh,24),field<U64>(sh,32));
         if (names.empty() || symbols.empty() || symbols.size()%24) continue;
-        if (symbols.size()/24>budget) { table.mark_limited(); continue; }
+        if (symbols.size()/24>budget) { table.mark_elf_names_limited(); continue; }
         budget-=symbols.size()/24;
         definitions(image,table,symbols,names,&sections);
     }
     if (table.has_go_section) table.read_go(image);
 }
 } // namespace
+
+// An explicit version lookup requires the section and loader descriptions
+// to agree on all four linked tables. Ordinary names keep their old index
+// and ambiguity rules, and never pay this additional query cost.
+std::optional<U32> elf_symbol_version(const Image &image,std::string_view qualified) {
+    const auto cap=qualified.find('@');
+    if (cap==qualified.npos || !cap) return {};
+    const bool want_default=qualified.substr(cap).starts_with("@@");
+    const auto name=qualified.substr(0,cap),version=qualified.substr(cap+(want_default ? 2 : 1));
+    if (version.empty() || version.find('@')!=version.npos) return {};
+    const auto file=image.bytes;
+    const Sections sections(file);
+    if (sections.rows.empty()) return {};
+    constexpr U32 Versym=0x6fffffffu,Verdef=0x6ffffffdu;
+    Bytes sym,vs,vd;
+    U32 dynsym=0;
+    for (U32 i=1;i<sections.rows.size()/64;++i) {
+        const auto row=sections.row(i);
+        if (field<U32>(row,4)!=11 || !allocated(image.pe,row)) continue;
+        if (dynsym) return {};
+        dynsym=i;
+        sym=row;
+    }
+    if (!dynsym || field<U64>(sym,56)!=24) return {};
+    const auto strings_index=field<U32>(sym,40);
+    const auto str=sections.row(strings_index);
+    const auto strings=sections.strings(strings_index);
+    if (strings.empty() || strings.front()!=0 || !allocated(image.pe,str)) return {};
+    for (U32 i=1;i<sections.rows.size()/64;++i) {
+        const auto row=sections.row(i);
+        const auto kind=field<U32>(row,4),link=field<U32>(row,40);
+        if (kind==Versym && link==dynsym) {
+            if (!vs.empty() || !allocated(image.pe,row)) return {};
+            vs=row;
+        } else if (kind==Verdef && link==strings_index) {
+            if (!vd.empty() || !allocated(image.pe,row)) return {};
+            vd=row;
+        }
+    }
+    if (vs.empty() || vd.empty() || field<U64>(vs,56)!=2) return {};
+    auto bytes=[&](Bytes row) {return slice(file,field<U64>(row,24),field<U64>(row,32));};
+    const auto symbols=bytes(sym),indices=bytes(vs),defs=bytes(vd);
+    const auto count=field<U32>(vd,44);
+    constexpr U32 MaxVersions=512;
+    if (symbols.empty() || symbols.size()%24 || symbols.size()/24>MaxSymbols ||
+        indices.size()!=2*(symbols.size()/24) || defs.empty() || defs.size()>65536 ||
+        !count || count>MaxVersions) return {};
+
+    // The section links alone do not prove these are the loader's records.
+    constexpr std::array<U64,8> tags{5,6,10,11,0x6ffffff0u,0x6ffffffcu,0x6ffffffdu,0};
+    const std::array<U64,8> required{field<U64>(str,16),field<U64>(sym,16),strings.size(),24,
+                                   field<U64>(vs,16),field<U64>(vd,16),count,0};
+    const auto ph=slice(file,field<U64>(file,32),U64(field<U16>(file,56))*56);
+    Bytes dynamics;
+    for (std::size_t i=0;i<ph.size();i+=56) {
+        const auto row=ph.subspan(i,56);
+        if (field<U32>(row,0)!=2) continue;
+        if (!dynamics.empty()) return {};
+        dynamics=slice(file,field<U64>(row,8),field<U64>(row,32));
+        const auto at=image.from_va(field<U64>(row,16));
+        if (dynamics.empty() || dynamics.size()%16 || dynamics.size()/16>4096 || !at) return {};
+        const auto mapped=image.at(*at);
+        if (mapped.data()!=dynamics.data() || mapped.size()<dynamics.size()) return {};
+    }
+    unsigned found=0;
+    for (;!dynamics.empty();dynamics=dynamics.subspan(16)) {
+        const auto tag=field<U64>(dynamics,0);
+        const auto it=std::find(tags.begin(),tags.end(),tag);
+        if (it==tags.end()) continue;
+        const auto i=static_cast<unsigned>(it-tags.begin()),bit=1u<<i;
+        if ((found&bit) || field<U64>(dynamics,8)!=required[i]) return {};
+        found|=bit;
+        if (!tag) break;
+    }
+    if (found!=255) return {};
+
+    std::array<U16,MaxVersions> ids;
+    U16 wanted=0;
+    U32 pos=0;
+    for (U32 i=0;i<count;++i) {
+        const auto row=slice(defs,pos,20);
+        if (row.empty() || field<U16>(row,0)!=1) return {};
+        const auto flags=field<U16>(row,2),id=field<U16>(row,4),aux_count=field<U16>(row,6);
+        const auto aux=field<U32>(row,12),next=field<U32>(row,16);
+        if (!id || id>=0x8000 || (flags&~7u) || bool(flags&1)!=bool(id==1) ||
+            std::find(ids.begin(),ids.begin()+i,id)!=ids.begin()+i || !aux_count || aux_count>MaxVersions ||
+            aux<20 || (aux&3) || (i+1<count ? next<20 || (next&3) || next>defs.size()-pos : next!=0)) return {};
+        ids[i]=id;
+        const auto extent=next ? next : defs.size()-pos;
+        const auto record=slice(defs,pos,extent);
+        U32 cursor=aux;
+        for (U32 j=0;j<aux_count;++j) {
+            const auto item=slice(record,cursor,8);
+            if (item.empty()) return {};
+            const auto text=string_at(strings,field<U32>(item,0));
+            const auto step=field<U32>(item,4);
+            if (text.empty() || (j+1<aux_count ? step<8 || (step&3) || step>extent-cursor : step!=0)) return {};
+            if (!j) {
+                U32 hash=0;
+                for (unsigned char c:text) {
+                    hash=(hash<<4)+c;
+                    const auto high=hash&0xf0000000u;
+                    hash=(hash^(high>>24))&~high;
+                }
+                if (hash!=field<U32>(row,8)) return {};
+                if (id>1 && text==version) {
+                    if (wanted) return {};
+                    wanted=id;
+                }
+            }
+            cursor+=step;
+        }
+        pos+=next;
+    }
+    if (!wanted) return {};
+    std::sort(ids.begin(),ids.begin()+count);
+    std::optional<U32> answer;
+    bool default_seen=false;
+    for (std::size_t i=1;i<symbols.size()/24;++i) {
+        const auto row=symbols.subspan(i*24,24);
+        if (string_at(strings,field<U32>(row,0))!=name) continue;
+        const auto shndx=field<U16>(row,6);
+        if (!shndx) continue;
+        const auto raw=field<U16>(indices,i*2),id=static_cast<U16>(raw&0x7fffu);
+        if (id<=1) continue;
+        if (!std::binary_search(ids.begin(),ids.begin()+count,id)) return {};
+        if (!(raw&0x8000u)) {
+            if (default_seen) return {};
+            default_seen=true;
+        }
+        if (id!=wanted || (want_default && (raw&0x8000u))) continue;
+        const unsigned type=row[4]&15u,bind=row[4]>>4,visibility=row[5]&3u;
+        if (shndx>=0xff00 || (type!=2 && type!=10) || (bind!=1 && bind!=2) ||
+            (visibility!=0 && visibility!=3)) return {};
+        const auto owner=sections.row(shndx);
+        const auto base=allocated(image.pe,owner);
+        const auto at=image.from_va(field<U64>(row,8));
+        if (answer || !base || !at || !(field<U64>(owner,8)&4) || *at<*base ||
+            *at-*base>=field<U64>(owner,32) || image.at(*at,true).empty()) return {};
+        answer=at;
+    }
+    return answer;
+}
 
 std::optional<std::pair<U32,U32>> merged_elf_range(
     const Image &image,U32 rva,std::optional<std::pair<U32,U32>> known) {
