@@ -235,6 +235,16 @@ struct FunctionCode {
         std::shared_ptr<const Literals> literals;
     };
     std::map<std::uint32_t,KnownCall> known_calls;
+    // A proved predicate at one original CMP/SETcc pair. Nothing is
+    // inferred about the source value at a different register version.
+    struct ResidueTest {
+        std::uint32_t compare,set;
+        ZydisRegister source;
+        unsigned width;
+        std::uint64_t divisor,residue;
+        bool complement;
+    };
+    std::vector<ResidueTest> residues;
     TransferNotes transfers;
     JumpEdges jumps;
     std::string partial;

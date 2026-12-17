@@ -1038,6 +1038,47 @@ def check_unsigned_conversion_source(exe, root):
         assert {r["rva"]:r["text"] for r in raw["lines"]}[site]==expect,raw
 
 
+
+def check_residue_consumer(exe, root):
+    # An ordinary unsigned predicate in a body with a real memory
+    # effect, not a short leaf that already simplifies the arithmetic.
+    head="89 c8 41 89 00 "
+    product="69 d1 cd cc cc cc "
+    tail="31 c0 d1 ca 81 fa 99 99 99 19 0f 96 c0 c3"
+    copied="44 69 d1 cd cc cc cc 44 89 d2 90 31 c0 c1 c2 1f 81 fa 9a 99 99 19 0f 92 c0 c3"
+    cases=[
+        (head+product+tail,"al=(u32(ecx) % 10 == 0)","ror edx, 0x01"),
+        (head+copied,"al=(u32(ecx) % 10 == 0)","rol edx, 0x1F"),
+        (head+product+tail.replace("0f 96","0f 97"),"al=(u32(ecx) % 10 != 0)","ror edx, 0x01"),
+        (head+product+tail.replace("0f 96 c0 c3","0f 96 c1 0f b6 c1 c3"),"cl=(u32(ecx) % 10 == 0)","ror edx, 0x01"),
+        (head+product+tail.replace("0f 96","0f 9e"),"al=(i32(edx) <= 0x19999999)","ror edx, 0x01"),
+        (head+product+"66 b9 11 00 "+tail,"al=(u32(edx) <= 0x19999999)","ror edx, 0x01"),
+        (head+product+tail.replace("81 fa","b2 01 81 fa"),"al=(u32(edx) <= 0x19999999)","ror edx, 0x01"),
+        (head+product+tail.replace("0f 96","66 b9 11 00 0f 96"),"al=(u32(edx) <= 0x19999999)","ror edx, 0x01"),
+        (head+"45 85 c9 74 06 "+product+tail,"al=(u32(edx) <= 0x19999999)","ror edx, 0x01"),
+        (head+product+tail.replace("99 99 99 19","98 99 99 19"),"al=(u32(edx) <= 0x19999998)","ror edx, 0x01"),
+        (head+product+tail.replace("0f 96 c0 c3","0f 96 c0 76 05 b8 02 00 00 00 c3"),"setbe al","ror edx, 0x01"),
+    ]
+    code=[bytes.fromhex(c) for c,_,_ in cases]
+    data,ips=program([b"\xc3",*code])
+    path=root/"residue-consumer.dll"
+    path.write_bytes(data)
+    for i,(ip,body,(_,expect,rotate)) in enumerate(zip(ips[1:],code,cases)):
+        ordinary,raw,full,again=run(exe,path,[
+            f"explain {ip:x}",f"function-asm {ip:x} 32",f"decompile {ip:x} 32",f"explain {ip:x}"])
+        assert text(ordinary)==text(again) and not ordinary["limited"],ordinary
+        assert expect in text(ordinary).splitlines(),ordinary
+        assert (" % " in text(ordinary))==(i<4) and " % " not in text(full),(ordinary,full)
+        ops=[row["text"] for row in raw["lines"]]
+        assert rotate in ops and any(op.startswith("imul ") for op in ops) and ops[-1]=="ret",raw
+        assert "mov [r8], eax" in ops and not raw["limited"],raw
+        physical={row["rva"]:row["text"] for row in raw["lines"]}
+        off=body.index(bytes.fromhex("81 fa"))
+        assert physical[ip+off].startswith("cmp edx,"),raw
+        if i==len(cases)-1:
+            assert "cmp edx, 0x19999999" in text(ordinary) and "if (u32(edx) > 0x19999999) eax=2" in text(ordinary),ordinary
+
+
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as tmp:
         check(Path(sys.argv[1]).resolve(), Path(tmp))
@@ -1060,4 +1101,5 @@ if __name__ == "__main__":
         check_extended_word_to_double(Path(sys.argv[1]).resolve(), Path(tmp))
         check_entry_vector_bit_copies(Path(sys.argv[1]).resolve(), Path(tmp))
         check_unsigned_conversion_source(Path(sys.argv[1]).resolve(), Path(tmp))
+        check_residue_consumer(Path(sys.argv[1]).resolve(), Path(tmp))
     print("[PASS] typed terminal results and preserved return addresses")
