@@ -5435,6 +5435,19 @@ NativeAnswer body_page(const Image &image, const FunctionCode &code, FunctionBod
                 ins.opcode==0xa5 && ins.length==1 && ins.operand_width==32 && ins.address_width==64 &&
                 !ins.operand_count_visible)
                 line.text+=" /* mem32[rdi]=mem32[rsi]; rsi,rdi += DF ? -4 : 4 */";
+            else if (image.is_elf() && image.sysv_abi() && ins.mnemonic==ZYDIS_MNEMONIC_XCHG &&
+                     ins.encoding==ZYDIS_INSTRUCTION_ENCODING_LEGACY &&
+                     ins.opcode_map==ZYDIS_OPCODE_MAP_DEFAULT && ins.opcode==0x87 && ins.address_width==64 &&
+                     (ins.operand_width==32 || ins.operand_width==64) && ins.operand_count_visible==2 &&
+                     (!ins.raw.prefix_count || (ins.raw.prefix_count==1 &&
+                                               (ins.raw.prefixes[0].value&0xf0)==0x40))) {
+                // Memory XCHG locks implicitly; a register-register exchange does not.
+                const auto &m=row.op->ops[0],&r=row.op->ops[1];
+                if (m.type==ZYDIS_OPERAND_TYPE_MEMORY && m.mem.type==ZYDIS_MEMOP_TYPE_MEM &&
+                    r.type==ZYDIS_OPERAND_TYPE_REGISTER && m.size==ins.operand_width && r.size==m.size &&
+                    m.actions==ZYDIS_OPERAND_ACTION_READWRITE && r.actions==ZYDIS_OPERAND_ACTION_READWRITE)
+                    line.text+=m.size==32 ? " /* atomic mem32 exchange */" : " /* atomic mem64 exchange */";
+            }
         }
         if (notes) row_comments(*notes,code,line,i,size,[&](std::size_t j){return row_at(j).rva;},body.split_entry);
     }

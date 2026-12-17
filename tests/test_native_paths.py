@@ -633,6 +633,54 @@ def check_string_move_effects(exe, path):
         assert note not in joined(json.loads(terse)), terse
 
 
+def check_implicit_exchange(exe, path):
+    # Same opcode 87 for register/register and memory forms. Only the
+    # ordinary unprefixed dword/qword memory forms receive an atomic note.
+    forms = [
+        ("87 07", 32), ("48 87 07", 64), ("87 d8", 0),
+        ("0f b1 37", 0), ("f0 87 07", 0), ("66 87 07", 0),
+        ("64 87 07", 0), ("67 87 07", 0),
+    ]
+    from test_native_elf_split import framed
+
+    entries = [0x1000 + 0x10*i for i in range(len(forms))]
+    path.write_bytes(framed([(entry, bytes.fromhex("89 f0 " + op + " c3"), "")
+                             for entry, (op, _) in zip(entries, forms)]))
+
+    def query(*args):
+        return json.loads(subprocess.check_output(
+            [exe, path, *args, "--json", "--gpu=off"], timeout=30))
+
+    def joined(answer):
+        return "\n".join(row["text"] for row in answer["lines"])
+
+    for entry, (_, width) in zip(entries, forms):
+        view = query(f"--explain={entry:x}")
+        raw = query(f"--asm={entry+2:x}", "--native-limit=1")
+        full = query(f"--decompile={entry:x}")
+        terse = subprocess.check_output([exe, path, "--session-compact", "--gpu=off"],
+                                        input=f"explain {entry:x} 32\n".encode(), timeout=30)
+        original = joined(raw)
+        assert raw["lines"][0]["rva"] == entry + 2
+        assert all("atomic mem" not in output for output in
+                   [original, joined(full), joined(json.loads(terse))]), (raw, full, terse)
+        if width:
+            assert original == ("xchg [rdi], eax" if width==32 else "xchg [rdi], rax"), raw
+            note = f" /* atomic mem{width} exchange */"
+            assert not view["limited"] and joined(view).splitlines() == ["eax=esi", original+note, "ret"], view
+            single = query(f"--explain={entry:x}", "--native-skip=1", "--native-limit=1")
+            assert single["lines"] == [{"rva": entry+2, "text": original+note}], single
+        else:
+            assert "atomic mem" not in joined(view), view
+
+    # The same supported-sized exchange is outside this ELF-only pilot in PE.
+    pe, (entry,) = program([bytes.fromhex("89 d0 87 01 c3")])
+    path = path.with_suffix(".dll")
+    path.write_bytes(pe)
+    view = joined(query(f"--explain={entry:x}"))
+    assert "xchg [rcx], eax" in view and "atomic mem" not in view, view
+
+
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as folder:
         check(Path(sys.argv[1]).resolve(), Path(folder)/"branches.dll")
@@ -643,3 +691,4 @@ if __name__ == "__main__":
         check_deep_loops(Path(sys.argv[1]).resolve(), Path(folder)/"deep.dll")
         check_shared_calculation(Path(sys.argv[1]).resolve(), Path(folder)/"pairs.dll")
         check_string_move_effects(Path(sys.argv[1]).resolve(), Path(folder)/"string-moves.dll")
+        check_implicit_exchange(Path(sys.argv[1]).resolve(), Path(folder)/"exchanges.elf")
