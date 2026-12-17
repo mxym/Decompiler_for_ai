@@ -32,6 +32,9 @@ unsigned reg_id(Reg r) {
     return id<0 ? none : static_cast<unsigned>(id);
 }
 constexpr unsigned win_args[]={1,2,8,9},sysv_args[]={7,6,2,1,8,9};
+constexpr std::string_view sysv_entry[]={
+    "entry.rdi","entry.rsi","entry.rdx","entry.rcx","entry.r8","entry.r9"};
+static_assert(std::size(sysv_entry)==std::size(sysv_args));
 
 struct Block {
     It first,last;
@@ -466,7 +469,8 @@ struct Builder {
     bool homes=false,has_call=false,counted_only=false,loop_return=false;
     bool has_store=false,single_store_join=false,reduced_join=false,accessor=false;
     bool byte_predicate=false;
-    bool direct_calls=false;
+    bool direct_calls=false, register_only=false;
+    std::optional<U32> final_rdx_write;
     CallSaves saves;
     const FunctionOp *prior_accumulator=nullptr;
     Id paired=0; // returned comparison of two ordered loads
@@ -574,6 +578,48 @@ struct Builder {
         prior_accumulator=prior;
         return true;
     }
+    // An unnamed, closed, straight-line SysV leaf does not need branch or
+    // memory effects to benefit from sharing live scalar definitions.
+    // The existing SSA evaluator still has to prove every operation.
+    bool prepare_register_body() {
+        if (!sysv || types || image.project || !code.bound || code.back_edge || code.has_targets ||
+            !code.local_branches_known() || frame.sp || frame.bp || graph.exit!=1 ||
+            graph.multi_exit || graph.cyclic || code.ops.size()<=default_native_limit ||
+            code.ops.size()>64 || frame.restore!=std::prev(code.ops.end()) ||
+            std::uint64_t(frame.restore->first)+frame.restore->second.ins.length!=*code.bound)
+            return false;
+        std::optional<U32> rdx;
+        for (auto it=frame.body;it!=frame.restore;++it) {
+            const auto &[ip,op]=*it;
+            const auto &ins=op.ins;
+            if (op.incoming || op.remote_label || op.non_branch_entry) return false;
+            if (ins.mnemonic==ZYDIS_MNEMONIC_NOP) continue;
+            switch (ins.meta.category) {
+            case ZYDIS_CATEGORY_BINARY: case ZYDIS_CATEGORY_LOGICAL:
+            case ZYDIS_CATEGORY_DATAXFER: case ZYDIS_CATEGORY_SHIFT: break;
+            default:return false;
+            }
+            if (ins.mnemonic==ZYDIS_MNEMONIC_DIV || ins.mnemonic==ZYDIS_MNEMONIC_IDIV) return false;
+            ZydisDecodedOperand scratch[ZYDIS_MAX_OPERAND_COUNT];
+            const auto ops=data_operands(image,ip,op,scratch);
+            if (!ops.data() || !ins.operand_count_visible) return false;
+            for (const auto &v:ops) {
+                if (v.type==ZYDIS_OPERAND_TYPE_IMMEDIATE && !v.imm.is_relative) continue;
+                if (v.type!=ZYDIS_OPERAND_TYPE_REGISTER) return false;
+                if (v.reg.value==ZYDIS_REGISTER_RFLAGS || v.reg.value==ZYDIS_REGISTER_EFLAGS) {
+                    if (v.actions&ZYDIS_OPERAND_ACTION_MASK_READ) return false;
+                    continue;
+                }
+                const auto id=reg_id(v.reg.value);
+                if (id==none || !(volatile_regs()&bit(id)) || v.visibility!=ZYDIS_OPERAND_VISIBILITY_EXPLICIT ||
+                    (v.actions&ZYDIS_OPERAND_ACTION_CONDWRITE) || (v.size!=32 && v.size!=64)) return false;
+                if (id==2 && (v.actions&ZYDIS_OPERAND_ACTION_WRITE)) rdx=ip;
+            }
+        }
+        final_rdx_write=rdx;
+        return true;
+    }
+
     bool prepare(unsigned width) {
         if (!frame.sp && !frame.bp && !types && !image.project && !code.back_edge &&
             !frame.body->second.incoming && (frame.body->second.ins.mnemonic==ZYDIS_MNEMONIC_PUSH ||
@@ -643,6 +689,11 @@ struct Builder {
                 direct_calls=true;
                 return true;
             }
+        }
+        if (!splits && !cmovs && !has_call && !homes && !has_store && cells.empty() &&
+            prepare_register_body()) {
+            register_only=true;
+            return true;
         }
         if (!splits && cmovs<2 && !code.back_edge) {
             const auto &last=std::prev(frame.restore)->second;
@@ -1348,6 +1399,13 @@ struct Builder {
                 return cond!=0;
             }
             if (!step(s,op)) return false;
+            if (register_only && final_rdx_write && pc==*final_rdx_write) {
+                // RDX may also be a SysV return lane. Preserve the physical
+                // value at its final writer, in the original event order.
+                const auto high=read(s.id[2],64);
+                if (!high) return false;
+                add({Kind::Accumulator,64,pc,high,0,0,ZYDIS_MNEMONIC_INVALID,2});
+            }
         }
         return true;
     }
@@ -1677,7 +1735,7 @@ struct Builder {
             }
         }
         if (!walk(s,0,graph.exit) || (visited|early_tails|bit(graph.exit))!=graph.all ||
-            (!homes && loops.empty() && !merges && cmovs<2 && !effects)) return false;
+            (!register_only && !homes && loops.empty() && !merges && cmovs<2 && !effects)) return false;
         pc=code.ops.rbegin()->first;
         const auto result=returned(s);
         if (!result || (single_store_join && !reduced_join)) return false;
@@ -2758,7 +2816,14 @@ struct Renderer {
             const auto &x=text[n.a],&y=text[n.b];
             auto &t=text[i];
             switch (n.kind) {
-            case Kind::Input:t="arg"+std::to_string(n.value);break;
+            case Kind::Input:
+                if (g.register_only) {
+                    // These are ABI lanes, not recovered source parameters.
+                    // Keep the entry version distinct from final rdx= writes.
+                    if (!n.value || n.value>std::size(sysv_entry)) return false;
+                    t=sysv_entry[n.value-1];
+                } else t="arg"+std::to_string(n.value);
+                break;
             case Kind::Constant:t=constant_text(n.value);break;
             case Kind::Address:
                 t=g.image.data_operand(static_cast<U32>(n.value));
@@ -2940,7 +3005,7 @@ struct Renderer {
                 bind(i,x);
                 continue;
             case Kind::Accumulator:
-                t=n.width==64 ? "rax" : "eax";
+                t=n.value==2 ? "rdx" : (n.width==64 ? "rax" : "eax");
                 line(n.ip,t+"="+x);
                 continue;
             case Kind::Begin:
@@ -3051,6 +3116,7 @@ std::optional<std::string> scalar_flow(const Image &image,const FunctionCode &co
     s.live_values();
     Renderer render{s};
     if (!render.render()) return {};
+    if (s.register_only && render.rows.size()>default_native_limit) return {};
     render.compact(compact);
     if (s.counted_only && compact.empty() && !s.loop_return) return {};
     render.compact_reads(compact);

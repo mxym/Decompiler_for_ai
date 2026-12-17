@@ -9,6 +9,7 @@ import sys
 import tempfile
 from pathlib import Path
 
+from test_native_elf import framed as elf_framed
 from test_native_elf import image as elf_image
 from test_native_query import eval_u32, program
 
@@ -973,6 +974,68 @@ one_exit = ("b8 0a 00 00 00 85 c9 74 25 b8 14 00 00 00 81 f9 e7 03 00 00 77 18 "
             "45 31 c0 b8 0d 00 00 00 66 90 8d 04 40 41 83 c0 01 01 d0 44 39 c1 75 f2 c3")
 
 
+def check_register_only_values(exe, path):
+    # A bounded SysV ELF with no declarations. The second input is the old
+    # physical RDX, even when the final RDX is also a visible output lane.
+    path = path.with_suffix(".so")
+    body = bytes.fromhex("48 89 f8" + " 48 31 c2 48 d1 e8 48 01 d0" * 5)
+    tails = (("", True), ("89 d2 48 31 d0", True),
+             ("b2 07 48 01 d0", False), ("48 89 06", False))
+    mask = (1 << 64) - 1
+    ops = {ast.Add: operator.add, ast.BitXor: operator.xor, ast.RShift: operator.rshift}
+
+    def value(node, env):
+        if isinstance(node, ast.Constant) and type(node.value) is int:
+            return node.value
+        if isinstance(node, ast.Name):
+            assert node.id != "entry" and node.id in env, ast.dump(node)
+            return env[node.id]
+        if (isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name)
+                and node.value.id == "entry" and node.attr in ("rdi", "rdx")):
+            return env["entry." + node.attr]
+        if (isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
+                and node.func.id in ("u32", "u64") and len(node.args) == 1 and not node.keywords):
+            return value(node.args[0], env) & ((1 << int(node.func.id[1:])) - 1)
+        if isinstance(node, ast.BinOp) and type(node.op) in ops:
+            return ops[type(node.op)](value(node.left, env), value(node.right, env))
+        raise AssertionError(ast.dump(node))
+
+    for tail, supported in tails:
+        data = elf_framed()
+        code = body + bytes.fromhex(tail) + b"\xc3"
+        data[0x230:0x230+len(code)] = code
+        struct.pack_into("<I", data, 0x334, len(code))  # exact FDE end
+        path.write_bytes(data)
+        page, raw = query(exe, path, ["explain 1030", "function-asm 1030 64"])
+        assert not raw["limited"] and raw["lines"][-1] == {
+            "rva": 0x1030 + len(code) - 1, "text": "ret"}, raw
+        if not supported:
+            assert "entry.rdx" not in text(page), page
+            before_return = raw["lines"][-3 if tail.startswith("b2") else -2]
+            assert before_return["rva"] == 0x1030 + len(body), raw
+            assert before_return["text"].startswith("mov dl," if tail.startswith("b2") else "mov [rsi],"), raw
+            continue
+        assert not page["limited"] and "entry.rdx" in text(page) and "entry.rdi" in text(page), page
+        assert "arg1" not in text(page) and "SysV integer arguments" not in page["scope"], page
+        rows = text(page).splitlines()
+        assert rows[-1].startswith("return "), page
+        for x, y in ((0, 0), (1, 3), (1 << 63, 7), (mask, mask), (0x5555555555555555, mask)):
+            env = {"entry.rdi": x, "entry.rdx": y}
+            for row in rows[:-1]:
+                name, expression = map(str.strip, row.split("=", 1))
+                assert name == "rdx" or (name.startswith("v") and name[1:].isdigit()), row
+                env[name] = value(ast.parse(expression, mode="eval").body, env)
+            out, high = x, y
+            for _ in range(5):
+                high ^= out
+                out = ((out >> 1) + high) & mask
+            if tail:
+                high &= (1 << 32) - 1
+                out ^= high
+            assert value(ast.parse(rows[-1][7:], mode="eval").body, env) == out, (page, x, y)
+            assert env["rdx"] == high, (page, x, y)
+
+
 def check_multiple_exits(exe, path):
     checks = [marked, copyout, countdown, previous, framed, one_exit]
     mark, copy, count, old, balanced, shared = bodies(exe, path, checks)
@@ -1109,4 +1172,5 @@ if __name__ == "__main__":
         check_unrolled(exe, path)
         check_multiple_latches(exe, path)
         check_reductions(exe, path)
+        check_register_only_values(exe, path)
         check_multiple_exits(exe, path)
