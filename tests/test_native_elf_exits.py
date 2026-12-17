@@ -249,6 +249,24 @@ def check_closed_joins(query):
         assert "noreturn" not in str((raw, calls)), (raw, calls)
 
 
+def check_same_frame_import_joins(query):
+    # E8 at +1005 has a distinct live incoming edge to +100a. E8 at
+    # +1010 is the exact last instruction of the same indexed frame.
+    body = "50 85 f6 75 05 e8 46 00 00 00 85 ff 75 02 59 c3 e8 3b 00 00 00"
+    for code, options, expected in (
+        (body, {}, [0x1005, 0x1010]),
+        (body.replace("75 05", "75 0b"), {}, [0x1010]),
+        (body, dict(imports=dict(name="ordinary")), []),
+    ):
+        data = closed_frames(caller=code, **({"imports": {}} | options))
+        raw, calls, body_page = query(data, b"function-asm 1000\ncalls 1000\nexplain 1000 80\n")
+        assert [r["rva"] for r in raw["lines"] if "noreturn" in r["text"]] == expected, raw
+        assert 0x100a in [r["rva"] for r in raw["lines"]], raw
+        assert any(r["text"] == "ret" for r in raw["lines"]), raw
+        assert not raw["limited"] and not calls["limited"] and not body_page["limited"]
+        assert (("noreturn" in str(calls)) == bool(expected)), calls
+
+
 def check_call_groups(query):
     # Only the last call has a proven terminal position. The other sites
     # must keep their continuation, even past the callback preview limit.
@@ -432,6 +450,7 @@ def check(exe, root):
     check_call_groups(query)
     check_closed_frames(query)
     check_closed_joins(query)
+    check_same_frame_import_joins(query)
     check_version_lists(query)
     check_packed_relocations(query)
     check_large_relocations(query)

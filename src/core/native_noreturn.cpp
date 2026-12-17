@@ -859,6 +859,22 @@ bool NoReturnCalls::ends_cold_arm(std::uint32_t ip,std::uint32_t direct) {
     return elf_end(direct)==ElfEnd::Closed && plain_elf_frame(image,elf_caller.first,elf_caller.second).has_value();
 }
 
+// Confirm the already decoded terminal call with the same import model
+// used at an exact function end. Local wrappers and unwinding imports
+// do not qualify to sever another call's in-body fall-through.
+bool NoReturnCalls::same_frame_exit_tail(std::uint32_t entry, const FlowInstruction &tail) {
+    if (!tail.no_return || tail.flow!=Flow::Call || tail.length!=5 || tail.target==UINT32_MAX)
+        return false;
+    const auto fn=image.function_range(entry);
+    if (!fn || fn->first!=entry || tail.ip<entry || tail.ip>=fn->second || fn->second-tail.ip!=5 ||
+        fn->second-entry>elf_extent || !image.readonly_section(entry,fn->second-entry,true) ||
+        !plain_elf_frame(image,entry,fn->second)) return false;
+    const auto slot=elf_slot(tail.ip,tail.target);
+    if (slot<0) return false;
+    if (!slots) slots=&image.nonreturning_imports();
+    return classify(slot)==Stop::Exit;
+}
+
 bool NoReturnCalls::stops(std::uint32_t ip, std::optional<std::uint32_t> direct) {
     if (image.is_elf()) {
         // A versioned ELF binding is still dynamically resolved. Use it
@@ -921,17 +937,28 @@ class ClosedJoins {
     NoReturnCalls calls;
     std::vector<unsigned> sites;
     unsigned budget=256;
+    std::optional<bool> exact_import;
+    std::vector<unsigned> imported_sites;
 public:
     explicit ClosedJoins(const Image &image) : calls(image) {}
-    bool empty() const { return sites.empty(); }
-    void consider(unsigned index,std::uint32_t ip,std::uint32_t target) {
+    bool empty() const { return sites.empty() && imported_sites.empty(); }
+    void consider(unsigned index,std::uint32_t ip,std::uint32_t target,
+                  std::uint32_t entry,const FlowInstruction &tail) {
         if (!budget) return;
         --budget;
-        if (calls.ends_cold_arm(ip,target)) sites.push_back(index);
+        if (calls.ends_cold_arm(ip,target)) {
+            sites.push_back(index);
+            return;
+        }
+        if (tail.no_return && tail.flow==Flow::Call && target==tail.target && entry<=ip && ip<tail.ip) {
+            if (!exact_import) exact_import=calls.same_frame_exit_tail(entry,tail);
+            if (*exact_import) imported_sites.push_back(index);
+        }
     }
 
     template<class Code>
-    bool apply(std::uint32_t entry,const Code &code,std::span<FlowInstruction> ops) const {
+    bool apply_sites(std::uint32_t entry,const Code &code,std::span<FlowInstruction> ops,
+                     std::span<const unsigned> sites) const {
         if (sites.empty()) return false;
         for (auto i:sites) ops[i].no_return=true;
         std::vector<bool> seen(ops.size());
@@ -967,6 +994,13 @@ public:
         for (auto i:sites) ops[i].no_return=false;
         return false;
     }
+
+    template<class Code>
+    bool apply(std::uint32_t entry,const Code &code,std::span<FlowInstruction> ops) const {
+        const auto local=apply_sites(entry,code,ops,sites);
+        // A new import candidate must not roll back the old local proof.
+        return apply_sites(entry,code,ops,imported_sites) || local;
+    }
 };
 }
 
@@ -979,7 +1013,9 @@ void mark_closed_joins(const Image &image,std::uint32_t entry,FlowListing &code)
         if (op.flow!=Flow::Call || op.no_return || op.length!=5 || op.target==UINT32_MAX) continue;
         const auto next=code.ops[i+1].ip;
         if (next!=entry && next-op.ip==5 && std::binary_search(code.labels.begin(),code.labels.end(),next))
-            joins.consider(i,op.ip,op.target);
+            joins.consider(i,op.ip,op.target,entry,
+                code.partial.empty() && code.switches.empty() && code.jumps.empty()
+                    ? code.ops.back() : FlowInstruction{});
     }
     joins.apply(entry,code,code.ops);
 }
@@ -995,7 +1031,10 @@ void mark_closed_joins(const Image &image,std::uint32_t entry,FunctionCode &code
             continue;
         const auto next=std::next(it);
         if (next!=code.ops.end() && next->first!=entry && next->first-ip==5 && next->second.incoming)
-            joins.consider(i,ip,*op.direct);
+            joins.consider(i,ip,*op.direct,entry,
+                !code.inferred && !code.windowed && code.partial.empty() && code.switches.empty() &&
+                    code.jumps.empty() ? code.ops.rbegin()->second.as_flow(code.ops.rbegin()->first,image.pe.subsystem)
+                                       : FlowInstruction{});
     }
     if (joins.empty()) return;
     std::vector<FlowInstruction> ops;
