@@ -2034,6 +2034,9 @@ NativeAnswer FlowSession::calls(FlowRange range,unsigned limit,unsigned skip,con
         // The decoded relative target says where this CALL goes in the
         // file, including to a thunk. Do not resolve that thunk or expand callbacks.
         out.scope="reachable direct calls";
+        if (state->image.is_elf() && range.end && *range.end>range.start &&
+            !fn.code.overlapping && fn.code.partial.empty())
+            out.direct_call_owner=(std::uint64_t(range.start)<<32)|*range.end;
         if (!fn.code.partial.empty()) out.scope+="; partial: "+fn.code.partial;
         const auto context=!range.end && !fn.code.overlapping ? range.start : UINT32_MAX;
         for (std::uint32_t n=0,i=primary_call_order();n<ops.size();++n,++i) {

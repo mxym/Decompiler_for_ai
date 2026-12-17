@@ -28,6 +28,7 @@ struct BatchFunction {
 };
 struct BodyFormat {
     bool overview=false,terse=false;
+    std::uint32_t call_site=UINT32_MAX;
 };
 struct FlowListing;
 struct FunctionCode;

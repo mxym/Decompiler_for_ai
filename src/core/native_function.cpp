@@ -5268,7 +5268,7 @@ NativeAnswer body_page(const Image &image, const FunctionCode &code, FunctionBod
     const auto row_at = [&](std::size_t i) -> BodyRow & {
         return grouped ? body.compact_at(body.compact_rows[i]) : body.rows[i];
     };
-    const auto first = std::min(skip, size);
+    auto first = std::min(skip, size);
     auto end = first + std::min(limit, size - first);
     auto ordinary=end;
     if (preview && end<size) {
@@ -5321,6 +5321,34 @@ NativeAnswer body_page(const Image &image, const FunctionCode &code, FunctionBod
             answer.preview_body_rows=static_cast<std::uint32_t>(i-first);
             end=i;
             break;
+        }
+    }
+    // Select an already planned ordinary page, never an isolated
+    // fragment that would discard the caller's argument preparation.
+    if (format.call_site!=UINT32_MAX && !first && limit && end && end<size && size<=4096) {
+        const auto site=code.ops.find(format.call_site);
+        if (site!=code.ops.end()) {
+            const auto &op=site->second;
+            const auto &ins=op.ins;
+            if (op.direct && !op.linked() && ins.encoding==ZYDIS_INSTRUCTION_ENCODING_LEGACY &&
+                ins.opcode_map==ZYDIS_OPCODE_MAP_DEFAULT && ins.opcode==0xe8 && ins.length==5 &&
+                ins.meta.category==ZYDIS_CATEGORY_CALL && ins.meta.branch_type==ZYDIS_BRANCH_TYPE_NEAR &&
+                ins.raw.imm[0].is_relative) {
+                auto found=size;
+                for (std::size_t i=0;i<size;++i) {
+                    const auto &row=row_at(i);
+                    const auto &action=row.has_action() ? body.compact_at(row.inline_action-1) : row;
+                    if (action.op!=&op) continue;
+                    if (found!=size) {found=size; break;}
+                    found=i;
+                }
+                if (found>=end && found<size) {
+                    first=end+((found-end)/limit)*limit;
+                    end=first+std::min(limit,size-first);
+                    answer.preview_body_rows.reset();
+                    answer.selected_page_skip=static_cast<std::uint32_t>(first);
+                }
+            }
         }
     }
     answer.limited = end < size;
@@ -6417,7 +6445,10 @@ NativeAnswer explain_function(const Image &image, std::uint32_t start, std::opti
     }
     const auto count=static_cast<unsigned>(outline.size());
     auto answer = assembly ? assembly_page(fmt, image, code, std::move(scope), limit-count, skip, true, recent, true)
-        : body_page(image,code,*body,std::move(scope),mode,limit-count,skip,{count!=0,format.terse},
+        : body_page(image,code,*body,std::move(scope),mode,limit-count,skip,{count!=0,format.terse,
+                    !count && !fragment && !code.inferred && !code.windowed && !code.overlap &&
+                    code.partial.empty() && !code.resume_rva && code.switches.empty() && code.jumps.empty() &&
+                    code.transfers.empty() && !body->split_entry ? format.call_site : UINT32_MAX},
                     overview && limit==default_native_limit && (!count || code.switches.empty()));
     if (count) {
         answer.lines.insert(answer.lines.begin(),std::make_move_iterator(outline.begin()),std::make_move_iterator(outline.end()));

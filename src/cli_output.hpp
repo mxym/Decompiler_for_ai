@@ -194,7 +194,7 @@ inline void write_native_json(const dfa::NativeAnswer &answer, dfa::NativeMode m
     else if (answer.limited && (mode == dfa::NativeMode::Decompile || mode == dfa::NativeMode::Explain ||
                                 mode == dfa::NativeMode::FunctionAssembly || mode == dfa::NativeMode::Ghidra ||
                                 site_rows(mode) || mode == dfa::NativeMode::Branch || mode == dfa::NativeMode::Origin))
-        std::cout << ",\"next_skip\":" << std::uint64_t(skip) + answer.rows_consumed(limit);
+        std::cout << ",\"next_skip\":" << std::uint64_t(answer.selected_page_skip.value_or(skip)) + answer.rows_consumed(limit);
     if (answer.resume_rva)
         std::cout << ",\"resume_from\":\"0x" << std::hex << *answer.resume_rva << std::dec << '"';
     if (prior_scope && !answer.scope.empty() && answer.scope == *prior_scope)
@@ -272,6 +272,10 @@ inline std::string parse_session_row(std::string_view row, dfa::NativeRequest &r
         request.direct_calls=true;
     }
     if (n>=3) request.overview=false;
+    if (request.mode!=M::Explain || n!=2 || !request.from.empty() || request.skip ||
+        request.location.size()<2 || request.location.front()!='@' ||
+        !std::all_of(request.location.begin()+1,request.location.end(),[](char c) {return c>='0' && c<='9';}))
+        request.direct_call_owner=0;
     auto number = [](std::string_view text, std::uint32_t &v) {
         auto r = std::from_chars(text.data(), text.data()+text.size(), v);
         return r.ec == std::errc{} && r.ptr == text.data()+text.size();
@@ -294,6 +298,7 @@ struct SessionAddresses {
     std::vector<Address> rows;
     std::vector<std::uint64_t> reader_entries;
     unsigned outline_rows = 0;
+    std::uint64_t direct_call_owner = 0;
     bool offsets = false;
     struct Page { std::vector<std::uint64_t> numbers; bool offsets = false; };
     static constexpr std::size_t compact_history_limit=4096;
@@ -302,6 +307,7 @@ struct SessionAddresses {
 
     void remember(dfa::NativeAnswer &answer, dfa::NativeMode mode,std::uint64_t selected,bool compact) {
         rows.clear();
+        direct_call_owner=answer.direct_call_owner;
         if (!answer.reader_entries.empty()) reader_entries=std::move(answer.reader_entries);
         outline_rows=answer.outline_rows;
         offsets = mode == dfa::NativeMode::Search || mode == dfa::NativeMode::SearchNext;
@@ -446,7 +452,8 @@ struct SessionPage {
             return SessionPage{q.mode, "0x" + std::string(buf, end), {}, q.limit, 0};
         }
         const auto count=result.rows_consumed(q.limit);
-        if (q.skip > UINT32_MAX - count) return {};
+        const auto offset=result.selected_page_skip.value_or(q.skip);
+        if (offset > UINT32_MAX - count) return {};
         if (compact && !result.functions.empty()) {
             // Carry the original spellings and order, including duplicate
             // requests. Exhausted functions have no rows to number with @N.
@@ -458,7 +465,7 @@ struct SessionPage {
             }
             return SessionPage{q.mode,std::move(pending),{},q.limit,q.skip+count,0,true};
         }
-        return SessionPage{q.mode,std::string(q.location),std::string(q.from),q.limit,q.skip+count,q.selected_reader,
+        return SessionPage{q.mode,std::string(q.location),std::string(q.from),q.limit,offset+count,q.selected_reader,
                            false,q.direct_calls};
     }
 };
@@ -475,6 +482,10 @@ inline dfa::NativeAnswer read_native_addresses(const dfa::SessionLookup &lookup,
     while (std::cout) {
         dfa::NativeAnswer result;
         dfa::NativeRequest request{mode, {}, limit, skip, from,compact,overview};
+        // A call-list context belongs only to the immediately next
+        // command, including when that command failed or was async.
+        request.direct_call_owner=previous.direct_call_owner;
+        previous.direct_call_owner=0;
         if (std::cin.getline(row, sizeof(row))) {
             auto size = static_cast<std::size_t>(std::cin.gcount()) - (std::cin.eof() ? 0 : 1);
             if (size && row[size - 1] == '\r')

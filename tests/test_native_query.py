@@ -255,6 +255,61 @@ def check_distinct_direct_calls(exe, directory):
     assert [(r["rva"], r["text"]) for r in single["lines"]] == [(0x1004, "+0x1020"), (0x1009, "+0x1020")]
 
 
+def check_explain_direct_call_page(exe, tmp):
+    from test_native_elf_split import framed, jump
+
+    entry, leaf = 0x1000, 0x10d0
+    def setup(value):
+        return b"\xbf" + struct.pack("<I",value)
+    def call_after(prefix):
+        return prefix + jump(b"\xe8",entry+len(prefix),leaf)
+    def updates(start, stop, slot):
+        return b"".join(bytes((0x83,0xc0,i,0x89,0x44,0x24,slot))
+                        for i in range(start,stop))
+
+    # Both calls have one real input and the same target. The distinct
+    # physical sites belong to different ordinary pages.
+    first = call_after(bytes.fromhex("48 83 ec 48")+setup(11))
+    middle = bytes.fromhex("f3 0f 10 44 24 04")+updates(1,10,8)
+    body = call_after(first+middle+setup(41))+updates(10,21,12)+bytes.fromhex("48 83 c4 48 c3")
+    data = framed([(entry,body,""), (leaf,bytes.fromhex("8d 47 05 c3"),"")])
+    struct.pack_into("<QQ",data,64+56+32,0x100,0x100)
+    path = Path(tmp) / "direct-call-pages.elf"
+    path.write_bytes(data)
+
+    def ask(mode,*commands):
+        result=subprocess.run([exe,path,mode,"--json","--gpu=off"],
+                              input=("\n".join(commands)+"\n").encode(),
+                              capture_output=True,check=True,timeout=20)
+        assert not result.stderr,result.stderr
+        rows=[json.loads(line) for line in result.stdout.splitlines()]
+        assert len(rows)==len(commands),rows
+        prior=None
+        for row in rows:
+            if row.pop("scope_ref",None)=="prev":
+                assert prior is not None,row
+                row["scope"]=prior
+            prior=row.get("scope")
+        return rows
+
+    for mode in ("--session","--session-compact"):
+        baseline,second,continuation,fragment=ask(mode,"explain 1000","next","next","explain 1000 12 0 1058")
+        assert "sub_10d0(11)" in baseline["lines"][0]["text"],baseline
+        assert "sub_10d0(41)" in second["lines"][0]["text"] and second["next_skip"]==24,second
+        assert "fragment" in fragment["scope"],fragment
+        qa=ask(mode,"calls direct:1000","explain @2","next","calls direct:1000","explain @1",
+               "calls direct:1000 1","next","explain @1",
+               "calls direct:1000","asm @2 1","explain @1",
+               "calls direct:1000","explain @3","explain @2",
+               "calls direct:1000","explain @2 12",
+               "calls direct:1000","explain 1000 12 0 @2","explain 1058")
+        assert [(r["rva"],r["text"]) for r in qa[0]["lines"]]==[(0x1009,"+0x10d0"),(0x1058,"+0x10d0")],qa
+        assert qa[1]==qa[7]==second and qa[2]==continuation,qa
+        assert qa[4]==qa[10]==qa[13]==qa[15]==qa[18]==baseline,qa
+        assert qa[9]["lines"][0]["rva"]==0x1058 and qa[9]["lines"][0]["text"].startswith("call "),qa
+        assert "outside" in qa[12]["error"] and qa[17]==fragment,qa
+
+
 def main():
     exe = Path(sys.argv[1]).resolve()
     with tempfile.TemporaryDirectory() as tmp:
@@ -266,6 +321,7 @@ def main():
         check_transfer_flags(exe, tmp, program)
         check_inline_assembly_scope(exe, tmp)
         check_distinct_direct_calls(exe, tmp)
+        check_explain_direct_call_page(exe, tmp)
         check_explain_cases(exe, Path(tmp), program)
 
         def query(*args):

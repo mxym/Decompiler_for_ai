@@ -1113,10 +1113,14 @@ NativeAnswer query_image(const native::Image &image, const std::filesystem::path
                 if (whole && body && !listing) history->prepare_other_view(range,*slot);
             }
         }
+        const auto focus=mode==NativeMode::Explain && request.direct_call_owner && end &&
+            request.direct_call_owner==((std::uint64_t(entry)<<32)|*end) &&
+            start==entry && from.empty() && !skip && !handler && !case_index && whole && verified &&
+            *rva>=entry && *rva<*end && image.is_elf() ? *rva : UINT32_MAX;
         bool large=false;
         auto result=native::explain_function(image,start,end,mode,limit,skip,recent ? &*slot : nullptr,start!=entry,
                                               whole && mode!=NativeMode::Fields ? &large : nullptr,
-                                              {request.overview && from.empty() && !case_index,request.terse_blocks},listing,
+                                              {request.overview && from.empty() && !case_index,request.terse_blocks,focus},listing,
                                               history ? &history->helpers : nullptr,
                                               handler && owner && owner->entry==start && owner->begin==start &&
                                               owner->end==end && owner->entry_end==end && mode!=NativeMode::Fields
