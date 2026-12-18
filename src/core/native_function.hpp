@@ -341,6 +341,10 @@ struct BodyRow {
 };
 struct FunctionBody {
     std::vector<BodyRow> rows;
+    struct EntryStackRead { std::uint32_t rva; std::int32_t offset; };
+    // Coordinates for individual original reads, not a stack value or
+    // a parameter layout. The decoded operands remain unchanged.
+    std::vector<EntryStackRead> entry_stack_reads;
     // A verified register write and RET can be shared or written out at
     // individual exits. Decide only after seeing the loop layout.
     struct Cleanup {
