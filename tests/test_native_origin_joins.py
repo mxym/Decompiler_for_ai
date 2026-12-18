@@ -227,10 +227,74 @@ def check_history(exe, path):
     assert "exception entry" in guards["scope"] and "normal flow" in shared["scope"]
 
 
+def check_cvtt_sources(exe, directory):
+    # Generate small SysV ELF images using the existing fixture helper.
+    # No assembler, compiler, installed library, or target execution required.
+    cases = (
+        ("legacy32", "66 0f 6e c7 f3 0f 2c c0 c3", "eax",
+         [(4, "cvttss2si eax, xmm0"), (0, "movd xmm0, edi")], "xmm0.f32"),
+        ("vex64", "66 48 0f 6e c7 c4 e1 fb 2c c0 c3", "rax",
+         [(5, "vcvttsd2si rax, xmm0"), (0, "movq xmm0, rdi")], "xmm0.f64"),
+        ("partial", "66 0f 6e c7 f3 0f 2c c0 b0 07 c3", "al",
+         [(8, "mov al, 0x07")], None),
+        ("new_xmm", "66 0f 6e c7 0f 57 c0 f3 0f 2c c0 c3", "eax",
+         [(7, "cvttss2si eax, xmm0"), (4, "xorps xmm0, xmm0 ; xmm0.f32 = 0")], "xmm0.f32"),
+        ("memory", "f3 0f 2c 07 c3", "eax",
+         [(0, "cvttss2si eax, [rdi]")], None),
+    )
+    # Both XMM definitions are recoverable only from the conversion's
+    # own query. Never replay this pending lane at the integer query site.
+    code = bytes.fromhex("85 d2 74 06 66 0f 6e c7 eb 04 66 0f 6e c6 f3 0f 2c c0 c3")
+    data = elf_image(0)
+    struct.pack_into("<Q", data, 24, 0)
+    data[0x200:0x200+len(code)] = code
+    for p in (0x400, 0x500):
+        struct.pack_into("<Q", data, p+24+16, len(code))
+    path = directory / "cvtt_join.so"
+    path.write_bytes(data)
+    for compact in (False, True):
+        scalar, vector, first, end = session(
+            exe, path, "origin 1012,eax", "origin 100e,xmm0.f32",
+            "origin 1012,eax 1", "next", compact=compact, errors=("no next page",))
+        assert scalar["lines"] == [{"rva": 0x100e, "text": "cvttss2si eax, xmm0"}], scalar
+        assert scalar["scope"] == "known predecessor path" and not scalar["limited"], scalar
+        assert first["lines"] == scalar["lines"] and end["error"] == "no next page"
+        assert [(row["rva"], row["text"]) for row in vector["lines"] if "movd" in row["text"]] == [
+            (0x1004, "via +0x1004: movd xmm0, edi"), (0x100a, "via +0x100a: movd xmm0, esi")], vector
+
+    for name, encoding, reg, prefix, lane in cases:
+        code = bytes.fromhex(encoding)
+        data = elf_image(0)
+        struct.pack_into("<Q", data, 24, 0)  # Symbol-owned, not process startup.
+        data[0x200:0x200+len(code)] = code
+        for p in (0x400, 0x500):
+            struct.pack_into("<Q", data, p+24+16, len(code))
+        path = directory / (name + ".so")
+        path.write_bytes(data)
+        command = f"origin {0x1000+len(code)-1:x},{reg}"
+        for compact in (False, True):
+            cold, = session(exe, path, command, compact=compact)
+            _, _, warm = session(exe, path, "explain 1000", "asm 1000 8",
+                                 command, compact=compact)
+            rows = [(row["rva"]-0x1000, row["text"]) for row in cold["lines"]]
+            assert cold == warm and not cold["limited"], (name, cold, warm)
+            if name in ("legacy32", "vex64"):
+                carrier = "edi" if name == "legacy32" else "rdi"
+                prefix_expected = prefix + [(0, f"value: entry {carrier} (SysV integer arg1)")]
+            else:
+                prefix_expected = prefix
+            assert rows == prefix_expected, (name, rows)
+            if lane:
+                assert cold["scope"].startswith(lane + ";"), (name, cold)
+            else:
+                assert cold["scope"] == "known predecessor path", (name, cold)
+
+
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as tmp:
         exe = Path(sys.argv[1]).resolve()
         check_inputs(exe, Path(tmp)/"inputs.dll")
         check_edges(exe, Path(tmp)/"transfers.bin")
         check_history(exe, Path(tmp)/"history.dll")
+        check_cvtt_sources(exe, Path(tmp))
     print("[PASS] saved inputs and shared evidence across origin joins")
