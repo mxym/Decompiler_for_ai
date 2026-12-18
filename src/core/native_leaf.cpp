@@ -509,6 +509,9 @@ struct State {
     std::array<Value, 9> regs;
     std::optional<Comparison> cmp;
     unsigned comparisons=0;
+    // Once a scalar operation's flag result is not represented, do not
+    // use flags from that execution path to synthesize a later value.
+    bool unmodeled_flags=false;
     bool guarded_bytes=false; // whole-leaf proof: unsigned guard and optional byte fallback
     std::vector<NativeLine> reads;
     std::size_t bound_reads=0; // reads that dominate both arms of a branch
@@ -587,8 +590,14 @@ void write_reg(Value &old, Value value, unsigned bits) {
             // the low byte/word is used it can use its own expression directly.
             const auto keep = width_mask(old.width) & ~width_mask(bits);
             const auto maximum = (old.maximum & keep) | value.maximum;
-            const auto low=value.input_bits ? cast(value.input_bits,low_term(value,value.input_bits,0)) : value.text;
-            auto text = "(" + old.text + " & 0x" + hex_rva(keep) + " | " + low + ")";
+            auto text = "(" + old.text + " & 0x" + hex_rva(keep);
+            // The preserved high bits already contain zero in the
+            // overwritten slice. Do not reinsert a proven zero value.
+            if (!value.literal || value.maximum) {
+                const auto low=value.input_bits ? cast(value.input_bits,low_term(value,value.input_bits,0)) : value.text;
+                text += " | " + low;
+            }
+            text += ')';
             const auto precedence = bits <= value.low_width ? value.precedence : Atom;
             // A partial copy owns only its low slice. Retain the input
             // width as pending until a later read actually selects it.
@@ -1407,6 +1416,35 @@ std::optional<Value> compute(const FunctionOp &op, State &s,std::uint32_t ip=0,c
     };
     if (m == ZYDIS_MNEMONIC_LEA && op.ops[1].type == ZYDIS_OPERAND_TYPE_MEMORY)
         return address(s,op,false,1,ip);
+    if (m==ZYDIS_MNEMONIC_BTS || m==ZYDIS_MNEMONIC_BTR) {
+        const auto &ins=op.ins;
+        const auto &dst=op.ops[0],&index=op.ops[1];
+        const auto *code=s.address_facts;
+        // This proves only the data result of a register update. Keep the
+        // old path for memory, unverified inputs, call tails and unknown code.
+        if (!code || !code->bound || code->inferred || code->fragment || code->windowed ||
+            code->resume_rva || code->overlap || code->back_edge || !code->partial.empty() ||
+            !code->jumps.empty() || !code->switches.empty() || s.call || s.input_names ||
+            s.shift_names || (s.image && s.image->project) ||
+            ins.encoding!=ZYDIS_INSTRUCTION_ENCODING_LEGACY || ins.address_width!=64 ||
+            (ins.raw.prefix_count && (ins.raw.prefix_count!=1 || (ins.raw.prefixes[0].value&0xf0)!=0x40)) ||
+            !ins.cpu_flags || ins.cpu_flags->tested || !(ins.cpu_flags->modified&ZYDIS_CPUFLAG_CF) ||
+            ins.operand_count_visible!=2 || dst.type!=ZYDIS_OPERAND_TYPE_REGISTER ||
+            dst.actions!=ZYDIS_OPERAND_ACTION_READWRITE || index.type!=ZYDIS_OPERAND_TYPE_IMMEDIATE ||
+            index.size!=8 || ins.raw.imm[0].size!=8) return {};
+        const auto edit=fixed_width::bit_update(m,width,index.imm.value.u);
+        const auto before=read_reg(s,dst.reg.value);
+        if (!edit || !before || before->width!=width) return {};
+        s.cmp.reset();
+        s.unmodeled_flags=true;
+        if (before->literal)
+            if (const auto value=fixed_width::fold(edit->operation,width,before->maximum,edit->mask))
+                return literal_value(width,*value);
+        const bool clear=edit->operation==ZYDIS_MNEMONIC_AND;
+        const auto precedence=clear ? BitAnd : BitOr;
+        return modular(width,low_term(*before,width,precedence)+(clear ? " & " : " | ")+number(edit->mask),
+                       precedence,clear ? std::min(before->maximum,edit->mask) : width_mask(width));
+    }
     if (m == ZYDIS_MNEMONIC_MOV || m == ZYDIS_MNEMONIC_MOVZX || m == ZYDIS_MNEMONIC_MOVSX ||
         m == ZYDIS_MNEMONIC_MOVSXD) {
         auto v=source(1);
@@ -2537,6 +2575,7 @@ std::optional<std::string> evaluate(const FunctionCode &code, std::uint32_t ip, 
                                ZYDIS_ATTRIB_HAS_BRANCH_TAKEN | ZYDIS_ATTRIB_HAS_BRANCH_NOT_TAKEN)) ||
             ins.meta.branch_type == ZYDIS_BRANCH_TYPE_FAR)
             return {};
+        if (s.unmodeled_flags && ins.cpu_flags && ins.cpu_flags->tested) return {};
         if ((m == ZYDIS_MNEMONIC_RET && !ins.operand_count_visible) || (s.call && ip==s.call->end)) {
             // A known width selects AL, AX or EAX even when a larger
             // register was written. Preserve widths of earlier reads.

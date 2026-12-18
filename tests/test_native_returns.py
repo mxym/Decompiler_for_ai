@@ -597,6 +597,35 @@ def check_live_copies(exe, root):
     assert "=rax=" not in text(noted) and "copy result" in text(noted), noted
 
 
+def check_partial_zero_masks(exe, root):
+    path = root/"partial-zero.dll"
+    # Retain the true high bits of the argument. Different narrow writes
+    # supply the low word/byte; one instruction does not write flags.
+    words = [
+        "c3",                              # PE entry is not an ordinary call
+        "48 89 c8 66 31 c0 c3",            # XOR AX,AX, a partial flag writer
+        "48 89 c8 b0 00 c3",               # MOV AL,0 preserves flags
+        "48 89 c8 66 89 d0 c3",            # genuinely unknown new low word
+        "48 89 c8 66 b8 34 12 c3",         # known but nonzero new low word
+        "66 31 c0 c3",                     # no independently known upper bits
+        "48 89 c8 66 31 c0 48 83 d2 00 48 89 d0 c3",  # ADC reads flags from XOR AX,AX
+    ]
+    data, sites = program([bytes.fromhex(code) for code in words])
+    path.write_bytes(data)
+    a, b, dynamic, nonzero, upper, flags = run(
+        exe, path, [f"decompile {ip:x}" for ip in sites[1:]])
+    assert "return (arg1 & 0xffffffffffff0000);" in text(a), a
+    assert "return (arg1 & 0xffffffffffffff00);" in text(b), b
+    assert "return (arg1 & 0xffffffffffff0000 | u16(arg2));" in text(dynamic), dynamic
+    assert "return (arg1 & 0xffffffffffff0000 | 0x1234);" in text(nonzero), nonzero
+    high = text(upper)
+    assert "return 0" not in high and ("xor ax, ax" in high or "ax = 0;" in high), upper
+    assert "xor ax, ax" in text(flags) and "adc rdx," in text(flags), flags
+    aw, ab = run(exe, path, [f"function-asm {ip:x}" for ip in sites[1:3]])
+    assert aw["lines"][1]["rva"] == sites[1]+3 and "xor ax, ax" in text(aw), aw
+    assert ab["lines"][1]["rva"] == sites[2]+3 and "mov al, 0" in text(ab), ab
+
+
 def check_literal_returns(exe, root):
     path = root/"literal.dll"
     # The same result in either arm, with a visible store before the split.
@@ -628,11 +657,53 @@ def check_literal_returns(exe, root):
     assert "r8d=7" in text(noted) and "return r8 // copy result" in text(noted), noted
 
 
+def check_register_bit_updates(exe, root):
+    path = root/"bit-updates.dll"
+    # Exact Win64 function extents, no Project or debug info. The dummy
+    # loader entry is separate from every leaf under test.
+    cases = (
+        "48 89 c8 48 0f ba e8 05 c3",           # Set bit 5, wide.
+        "48 89 c8 48 83 c8 20 c3",              # Same result via OR.
+        "49 89 ca 49 0f ba ea 45 4c 89 d0 c3", # Same value via R10 and modulo 64.
+        "89 c8 0f ba f0 25 c3",                 # Clear bit 5 in EAX, modulo 32.
+        "89 c8 83 e0 df c3",                    # Same result via AND.
+        "48 89 c8 48 0f ba e8 05 0f 92 c1 0f b6 c1 c3",
+        "48 89 c8 48 0f ba e8 05 eb 03 31 c0 c3 0f 92 c1 0f b6 c1 c3",
+        "48 89 c8 48 0f ab d0 c3",              # Register-selected bit.
+        "48 0f ba 29 05 48 8b 01 c3",           # Destination is memory.
+        "48 89 c8 66 0f ba e8 05 c3",           # Partial destination.
+    )
+    data, (_, *sites) = program([b"\xc3", *(bytes.fromhex(case) for case in cases)])
+    path.write_bytes(data)
+    for i, site in enumerate(sites):
+        # A three-instruction ordinary reply may legitimately prefer
+        # assembly to its longer ABI-qualified expression. Verify the
+        # value through the existing decompile mode, not a cost override.
+        reply, raw = run(exe, path, [f"decompile {site:x}", f"function-asm {site:x}"])
+        body = text(reply)
+        if i < 5:
+            expected = "return u64(arg1 | 32);" if i < 3 else "return u32(arg1 & 0xffffffdf);"
+            returns = [line.strip() for line in body.splitlines() if line.lstrip().startswith("return ")]
+            assert returns == [expected] and not reply["limited"], (i, reply)
+        elif i in (5, 6):
+            # SETB observes the old bit in CF, including across JMP.
+            assert "bts " in body and "setb " in body, (i, reply)
+            read = site+(8 if i==5 else 13)
+            assert next(row["text"] for row in raw["lines"] if row["rva"]==read).startswith("setb "), raw
+        else:
+            assert "bts " in body, (i, reply)
+        if i not in (1, 4):
+            edit_ip = site + (0 if i==8 else 2 if i==3 else 3)
+            op = "btr " if i==3 else "bts "
+            assert next(row["text"] for row in raw["lines"] if row["rva"]==edit_ip).startswith(op), raw
+
+
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as tmp:
         check(Path(sys.argv[1]).resolve(), Path(tmp))
         check_restored_results(Path(sys.argv[1]).resolve(), Path(tmp))
         check_shared_values(Path(sys.argv[1]).resolve(), Path(tmp))
+        check_partial_zero_masks(Path(sys.argv[1]).resolve(), Path(tmp))
         check_untyped_cleanup(Path(sys.argv[1]).resolve(), Path(tmp))
         check_split_cleanup(Path(sys.argv[1]).resolve(), Path(tmp))
         check_shared_jumps(Path(sys.argv[1]).resolve(), Path(tmp))
@@ -643,4 +714,5 @@ if __name__ == "__main__":
         check_live_copies(Path(sys.argv[1]).resolve(), Path(tmp))
         check_literal_returns(Path(sys.argv[1]).resolve(), Path(tmp))
         check_vector_temporaries(Path(sys.argv[1]).resolve(), Path(tmp))
+        check_register_bit_updates(Path(sys.argv[1]).resolve(), Path(tmp))
     print("[PASS] typed terminal results and preserved return addresses")
