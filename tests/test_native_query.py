@@ -291,6 +291,16 @@ def main():
         assert rows[0]==query("--asm=entry","--native-limit=1")
         rows[1].pop("next_address",None)
         assert rows[1]==query("--asm=1005","--native-limit=1") and "error" in rows[3]
+        # JSONL must remain valid after a typo at the UTF-8 preview boundary.
+        words = ("a"*47+"é", "b"*46+"界", "c"*45+"🙂", "d"*46+"éz", "e"*49)
+        clipped = ("a"*47, "b"*46, "c"*45, "d"*46+"é", "e"*48)
+        for mode in ("--session", "--session-compact"):
+            commands = "\n".join((*words, "asm entry 1", "")).encode("utf-8")
+            reply = subprocess.run([exe,path,mode], input=commands,
+                                   capture_output=True,check=True)
+            decoded = [json.loads(line) for line in reply.stdout.decode("utf-8").splitlines()]
+            assert decoded[:-1] == [{"error":"unknown session command: "+w} for w in clipped]
+            assert decoded[-1]["lines"][0]["rva"] == 0x1000
         assert rows[2]==query("--explain=1020")
         assert rows[4]==query("--function-asm=1020","--native-limit=1","--native-skip=1")
         assert rows[5]==query("--decompile=1020","--native-limit=2","--native-skip=1")
@@ -308,6 +318,19 @@ def main():
         assert [r["rva"] for r in result["lines"]] == [0x1000, 0x1005, 0x100c], result
         assert result["lines"][0]["text"].startswith("call")
         assert query("--asm=off:200") == result == query("--asm=va:140001000")
+        raw = primary.read_bytes()[0x200:0x208]
+        for mode in ("--session", "--session-compact"):
+            commands = (b"bytes str:0x200..str:0x208 4\nnext\n"
+                        b"bytes wstr:0x200..wstr:0x208 8\n"
+                        b"bytes str:0x200..off:0x208 8\n"
+                        b"bytes str:0x200..rva:0x208 8\n"
+                        b"bytes wstr:0x208..wstr:0x200 8\n")
+            reply = subprocess.run([exe,path,mode],input=commands,capture_output=True,check=True)
+            pages = [json.loads(line) for line in reply.stdout.splitlines()]
+            assert pages[0] == {"bytes":raw[:4].hex(" "), "next_address":"off:0x204..off:0x208"}
+            assert pages[1] == {"bytes":raw[4:].hex(" ")}
+            assert pages[2] == pages[3] == {"bytes":raw.hex(" ")}
+            assert pages[4] == pages[5] == {"error":"invalid byte range; END is exclusive"}
         assert query("--asm=entry", "--native-limit=1")["next_rva"] == 0x1005
         calls = query("--xref=1020")
         assert calls["lines"] == [{"rva": 0x1000, "text": "call"}], calls

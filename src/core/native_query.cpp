@@ -318,7 +318,12 @@ NativeAnswer raw_bytes(const native::Image &image, std::string_view selection, s
     if (split != selection.npos) {
         auto tail = selection.substr(split + 2);
         std::optional<std::uint64_t> n;
-        if (file) n = native::Image::number(tail.starts_with("off:") ? tail.substr(4) : tail);
+        if (file) {
+            // All three prefixes carry a file byte offset, not a character index.
+            if (tail.starts_with("off:") || tail.starts_with("str:") || tail.starts_with("wstr:"))
+                tail.remove_prefix(tail.find(':') + 1);
+            n = native::Image::number(tail);
+        }
         else n = mapped_end(image,tail,static_cast<std::uint32_t>(*start),bytes);
         if (!n || *n <= *start || *n > end) return selection_error("invalid byte range; END is exclusive");
         stop = *n;
