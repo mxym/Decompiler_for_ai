@@ -2100,9 +2100,14 @@ NativeAnswer FlowSession::calls(FlowRange range,unsigned limit,unsigned skip,con
         std::string text;
         if (op.target!=missing) {
             text=state->image.display_name(op.target,256);
+            bool ordinary=state->image.is_elf() && text.empty();
             if (text.empty()) text="+0x"+hex_rva(op.target);
-            if (const auto name=import_thunk_name(state->image,op.target);!name.empty()) text+=" -> "+name;
+            if (const auto name=import_thunk_name(state->image,op.target);!name.empty()) {
+                text+=" -> "+name;
+                ordinary=false;
+            }
             if (group.sites>1) text+=" x"+std::to_string(group.sites);
+            const auto ordinary_end=text.size();
             if (!callbacks.empty()) {
                 const auto before=text.size();
                 // Shared implementations often have the same cases at
@@ -2127,6 +2132,36 @@ NativeAnswer FlowSession::calls(FlowRange range,unsigned limit,unsigned skip,con
                     text+=it->second;
                 }
                 if (text.size()!=before && group.sites>group.preview()) text+=" ; ...";
+            }
+            // Keep the representative row anchored at its original CALL.
+            // An ordinary repeated direct call can expose the already saved
+            // other sites without replaying or changing any transfer proof.
+            if (ordinary && group.sites>1 && text.size()==ordinary_end && range.end &&
+                !fn.code.overlapping && fn.code.partial.empty() &&
+                group.terminal==missing && (op.target<range.start || op.target>=*range.end)) {
+                // display_name also rejects conflicting aliases and invalid
+                // spellings. Only an explicit, non-truncated anonymous lookup
+                // rules out an existing symbolic identity at this target.
+                auto *table=state->image.symbols.get();
+                const auto raw=table && !state->image.at(op.target,true).empty()
+                    ? table->load(state->image).evidence_name(op.target)
+                    : std::nullopt;
+                const bool anonymous=raw && raw->empty() && !table->limited();
+                const auto e8=[&](auto site) {
+                    if (site<range.start || site>=*range.end || *range.end-site<5) return false;
+                    const auto bytes=state->image.at(site,true);
+                    return bytes.size()>=5 && bytes[0]==0xe8 &&
+                        std::int64_t(site)+5+xref::detail::signed32(bytes.data()+1)==op.target;
+                };
+                const auto end=group.other_sites.begin()+group.preview()-1;
+                if (anonymous && e8(op.ip) && std::all_of(group.other_sites.begin(),end,e8)) {
+                    text+=" ; also at ";
+                    for (auto site=group.other_sites.begin();site!=end;++site) {
+                        if (site!=group.other_sites.begin()) text+=", ";
+                        text+="+0x"+hex_rva(*site);
+                    }
+                    if (group.sites>group.preview()) text+=", ...";
+                }
             }
         } else {
             text=format_flow_instruction(state->image,op.ip,op.length,{});

@@ -389,6 +389,33 @@ def check_first_visit(query):
     assert rows(data) == [v["text"] for v in page["lines"]], rows(data)
 
 
+def check_direct_call_navigation(query):
+    target, entry = 0x1000, 0x1030
+    # A normal register-only integer transform puts both E8s beyond
+    # the default assembly page. They are on opposite sides of TEST.
+    prefix = bytes.fromhex("48 83 ec 08 89 f8") + bytes.fromhex("c1 c0 03 83 f0 49")*20
+    prefix += bytes.fromhex("85 c0")
+    left = bytes.fromhex("bf 25000000")
+    first = entry + len(prefix) + 2 + len(left)
+    left += b"\xe8" + struct.pack("<i", target-first-5) + bytes.fromhex("48 83 c4 08 83 f0 07 c3")
+    right = bytes.fromhex("bf 35000000")
+    second = entry + len(prefix) + 2 + len(left) + len(right)
+    right += b"\xe8" + struct.pack("<i", target-second-5) + bytes.fromhex("48 83 c4 08 83 f0 08 c3")
+    code = prefix + bytes((0x75,len(left))) + left + right
+    data = framed([(target,bytes.fromhex("8d 47 09 c3"),""), (entry,code,"")])
+    struct.pack_into("<QQ", data, 64+56+32, 0x100, 0x100)
+    calls, asm, a, b, initial = query(data, f"calls {entry:x} 1", "asm @1 1",
+                                    f"guards {first:x}", f"guards {second:x}", f"function-asm {entry:x}")
+    assert not calls["limited"] and len(calls["lines"]) == 1, calls
+    assert calls["lines"][0]["rva"] == asm["lines"][0]["rva"] == first
+    assert calls["lines"][0]["text"] == f"+0x{target:x} x2 ; also at +0x{second:x}", calls
+    assert initial["limited"] and max(line["rva"] for line in initial["lines"]) < first
+    assert a["lines"][0]["rva"] == b["lines"][0]["rva"] == entry + len(prefix)
+    assert a["lines"][0]["text"].startswith("fall-through:")
+    assert b["lines"][0]["text"].startswith("taken:")
+    assert a["scope"].endswith(f"paths to +0x{first:x}") and b["scope"].endswith(f"paths to +0x{second:x}")
+
+
 def run(exe, directory):
     path = directory/"invoice"
     os.environ["DFA_CACHE"] = str(directory/"cache")
@@ -403,6 +430,7 @@ def run(exe, directory):
 
     check_first_visit(query)
     check_delegated(query)
+    check_direct_call_navigation(query)
     for reverse in (False, True):
         for change in ("", "rbp", "restore", "clobber", "opaque", "call", "unreachable", "middle",
                        "bad-join", "stack", "saved", "join-cfa", "ordinary", "malformed",
