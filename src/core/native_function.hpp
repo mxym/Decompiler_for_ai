@@ -354,6 +354,9 @@ struct FunctionBody {
     // Rows moved into a conditional keep their physical RVA and a
     // different indentation. The address-ordered view stays untouched.
     std::vector<BodyRow> alternatives;
+    // Sparse association for Text alternatives produced from a single
+    // normally selected call projection; key is the compact row index.
+    std::vector<std::pair<std::uint32_t,std::uint32_t>> projected_e8_sites;
     BodyRow &compact_at(std::size_t index) {
         return index<rows.size() ? rows[index] : alternatives[index-rows.size()];
     }

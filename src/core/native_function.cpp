@@ -4030,7 +4030,8 @@ const std::string &render_row(const Image &image, const FunctionCode &code, Func
 // the caller reads exactly the declared width.
 // Accept only a plain copy or a test that evaluates the call exactly once.
 std::string projected_call(const Image &image,const FunctionCode &code,const BodyRow &call,const BodyRow &use,
-                           bool expression=false,std::span<const std::string> inputs={}) {
+                           bool expression=false,std::span<const std::string> inputs={},
+                           std::uint32_t *projected_at=nullptr) {
     using Kind=BodyRowKind;
     const auto &op=*call.op;
     if ((call.kind!=Kind::Statement && call.kind!=Kind::ShortAssembly &&
@@ -4134,6 +4135,9 @@ std::string projected_call(const Image &image,const FunctionCode &code,const Bod
             value+=')';
         }
     }
+    if (projected_at && op.ins.encoding==ZYDIS_INSTRUCTION_ENCODING_LEGACY &&
+        op.ins.opcode_map==ZYDIS_OPCODE_MAP_DEFAULT && op.ins.opcode==0xe8)
+        *projected_at=std::prev(it)->first;
     if (copy) return reg(a.reg.value)+"="+value;
     return render_condition(image,code,use,true,{source.reg.value,std::move(value)},expression);
 }
@@ -5004,9 +5008,10 @@ void compact_first_uses(const Image &image,const FunctionCode &code,FunctionBody
                 prepared=nearby_call_values(image,code,call,std::span(preceding).first(n),statement,input_budget);
             }
             std::string text;
+            std::uint32_t projected_at=UINT32_MAX;
             if (i+1<size && budget) {
                 --budget;
-                text=projected_call(image,code,call,body.compact_at(id_at(i+1)),false,prepared.values);
+                text=projected_call(image,code,call,body.compact_at(id_at(i+1)),false,prepared.values,&projected_at);
             }
             const bool result_used=!text.empty() && text.size()<=80;
             if (!result_used && prepared.remove_rows)
@@ -5030,7 +5035,11 @@ void compact_first_uses(const Image &image,const FunctionCode &code,FunctionBody
                 id=body.rows.size()+body.alternatives.size();
                 body.alternatives.push_back({.rva=call.rva,.kind=BodyRowKind::Text,.saved_input=saved,
                     .indented=call.indented,.op=nullptr,.text=std::move(text)});
-                if (result_used) ++i;
+                if (result_used) {
+                    if (projected_at!=UINT32_MAX && id<=UINT32_MAX && body.projected_e8_sites.size()<4096)
+                        body.projected_e8_sites.emplace_back(static_cast<std::uint32_t>(id),projected_at);
+                    ++i;
+                }
             }
         }
         const auto &row=body.compact_at(id);
@@ -5268,7 +5277,7 @@ NativeAnswer body_page(const Image &image, const FunctionCode &code, FunctionBod
     const auto row_at = [&](std::size_t i) -> BodyRow & {
         return grouped ? body.compact_at(body.compact_rows[i]) : body.rows[i];
     };
-    const auto first = std::min(skip, size);
+    auto first = std::min(skip, size);
     auto end = first + std::min(limit, size - first);
     auto ordinary=end;
     if (preview && end<size) {
@@ -5323,6 +5332,53 @@ NativeAnswer body_page(const Image &image, const FunctionCode &code, FunctionBod
             break;
         }
     }
+    // Select an already planned ordinary page, never an isolated
+    // fragment that would discard the caller's argument preparation.
+    std::size_t focused_row=size;
+    std::string prior_call_copies;
+    if (format.call_site!=UINT32_MAX && !first && limit && end && end<size && size<=4096) {
+        const auto site=code.ops.find(format.call_site);
+        if (site!=code.ops.end()) {
+            const auto &op=site->second;
+            const auto &ins=op.ins;
+            if (op.direct && !op.linked() && (!format.direct_ref_target || op.direct==format.direct_ref_target) &&
+                ins.encoding==ZYDIS_INSTRUCTION_ENCODING_LEGACY &&
+                ins.opcode_map==ZYDIS_OPCODE_MAP_DEFAULT && ins.opcode==0xe8 && ins.length==5 &&
+                ins.meta.category==ZYDIS_CATEGORY_CALL && ins.meta.branch_type==ZYDIS_BRANCH_TYPE_NEAR &&
+                ins.raw.imm[0].is_relative) {
+                auto found=size;
+                for (std::size_t i=0;i<size;++i) {
+                    const auto &row=row_at(i);
+                    const auto &action=row.has_action() ? body.compact_at(row.inline_action-1) : row;
+                    bool selected=action.op==&op;
+                    if (!selected && grouped && &action==&row && row.kind==BodyRowKind::Text &&
+                        !row.op && !body.projected_e8_sites.empty()) {
+                        const auto id=body.compact_rows[i];
+                        const auto proof=std::lower_bound(body.projected_e8_sites.begin(),body.projected_e8_sites.end(),
+                            id,[](const auto &site,std::size_t key){return site.first<key;});
+                        selected=proof!=body.projected_e8_sites.end() && proof->first==id &&
+                            proof->second==format.call_site;
+                    }
+                    if (!selected) continue;
+                    if (found!=size) {found=size; break;}
+                    found=i;
+                }
+                if (found>=end && found<size) {
+                    first=end+((found-end)/limit)*limit;
+                    end=first+std::min(limit,size-first);
+                    answer.preview_body_rows.reset();
+                    answer.selected_page_skip=static_cast<std::uint32_t>(first);
+                    if (!row_at(found).has_action() && row_at(found).region==RegionForm::None) {
+                        std::array<const BodyRow *,8> earlier;
+                        const auto n=std::min(first,earlier.size());
+                        for (std::size_t k=0;k<n;++k) earlier[k]=&row_at(first-n+k);
+                        prior_call_copies=focused_call_copies(image,code,format.call_site,std::span(earlier).first(n));
+                        focused_row=found;
+                    }
+                }
+            }
+        }
+    }
     answer.limited = end < size;
     if (first == end)
         return answer;
@@ -5361,6 +5417,8 @@ NativeAnswer body_page(const Image &image, const FunctionCode &code, FunctionBod
                 calls.append(line.text,call,*action.op->direct);
             } else append(text);
         } else append(text);
+        if (i==focused_row && !prior_call_copies.empty() && text.starts_with("call ") && text.find('\n')==text.npos)
+            line.text+=prior_call_copies;
         if (notes) row_comments(*notes,code,line,i,size,[&](std::size_t j){return row_at(j).rva;},body.split_entry);
     }
     return answer;
@@ -6417,7 +6475,10 @@ NativeAnswer explain_function(const Image &image, std::uint32_t start, std::opti
     }
     const auto count=static_cast<unsigned>(outline.size());
     auto answer = assembly ? assembly_page(fmt, image, code, std::move(scope), limit-count, skip, true, recent, true)
-        : body_page(image,code,*body,std::move(scope),mode,limit-count,skip,{count!=0,format.terse},
+        : body_page(image,code,*body,std::move(scope),mode,limit-count,skip,{count!=0,format.terse,
+                    !count && !fragment && !code.inferred && !code.windowed && !code.overlap &&
+                    code.partial.empty() && !code.resume_rva && code.switches.empty() && code.jumps.empty() &&
+                    code.transfers.empty() && !body->split_entry ? format.call_site : UINT32_MAX,format.direct_ref_target},
                     overview && limit==default_native_limit && (!count || code.switches.empty()));
     if (count) {
         answer.lines.insert(answer.lines.begin(),std::make_move_iterator(outline.begin()),std::make_move_iterator(outline.end()));

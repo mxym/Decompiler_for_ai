@@ -925,7 +925,7 @@ void ReferenceIndex::publish(const std::filesystem::path &file, std::uint32_t id
 }
 
 NativeAnswer ReferenceIndex::find(const Image &image, const std::filesystem::path &file, std::uint32_t target,
-                                  std::uint32_t limit, std::uint32_t skip, xref::Detail detail) {
+                                  std::uint32_t limit, std::uint32_t skip, xref::Detail detail, xref::Selection selection) {
     const auto id = target >> xref::bucket_shift;
     std::optional<XrefBuildLock> build_lock;
     if (!built_) {
@@ -943,7 +943,7 @@ NativeAnswer ReferenceIndex::find(const Image &image, const std::filesystem::pat
             if (!directory_.empty()) {
                 if (auto answer = xref::EncodedIndex::empty_region(directory_, id, detail)) return std::move(*answer);
             } else if (stored_->valid()) {
-                if (auto answer = xref::EncodedIndex::from_disk(stored_->bytes(), target, limit, skip, false, &image, detail))
+                if (auto answer = xref::EncodedIndex::from_disk(stored_->bytes(), target, limit, skip, false, &image, detail, selection))
                     return std::move(*answer);
             }
             if (mapped_region_ != id) {
@@ -954,7 +954,7 @@ NativeAnswer ReferenceIndex::find(const Image &image, const std::filesystem::pat
                                                         : std::span<const std::uint8_t>{};
             }
             if (!region_bytes_.empty()) {
-                if (auto answer = xref::EncodedIndex::from_disk(region_bytes_, target, limit, skip, true, &image, detail)) {
+                if (auto answer = xref::EncodedIndex::from_disk(region_bytes_, target, limit, skip, true, &image, detail, selection)) {
                     published_.insert(id);
                     return std::move(*answer);
                 }
@@ -980,13 +980,13 @@ NativeAnswer ReferenceIndex::find(const Image &image, const std::filesystem::pat
                     walked_region_ = true;
                     xref::EncodedIndex exact;
                     collect<true>(image, exact, id);
-                    if (exact.stats.stop != xref::Complete) return exact.find(target, limit, skip, detail);
+                    if (exact.stats.stop != xref::Complete) return exact.find(target, limit, skip, detail, selection);
                     recovered_ = std::make_shared<xref::EncodedIndex>(std::move(exact));
                 }
             }
             if (recovered_) {
                 publish(file, id, recovered_);
-                return recovered_->find(target, limit, skip, detail);
+                return recovered_->find(target, limit, skip, detail, selection);
             }
             directory_saved_ = !directory_.empty();
             directory_ = {};
@@ -998,14 +998,14 @@ NativeAnswer ReferenceIndex::find(const Image &image, const std::filesystem::pat
         // A full fallback in this session can answer and publish from RAM.
         xref::EncodedIndex index{file.empty() || directory_saved_ ? nullptr : &image};
         collect(image, index);
-        if (index.stats.stop != xref::Complete) return index.find(target, limit, skip, detail);
+        if (index.stats.stop != xref::Complete) return index.find(target, limit, skip, detail, selection);
         if (!file.empty()) {
             regional_ = index.exceeds_disk_limit();
             if (!regional_) publisher_.reset();
             if (!regional_ && index.save(file)) {
                 stored_.emplace(file);
                 if (stored_->valid()) {
-                    if (auto answer = xref::EncodedIndex::from_disk(stored_->bytes(), target, limit, skip, false, &image, detail))
+                    if (auto answer = xref::EncodedIndex::from_disk(stored_->bytes(), target, limit, skip, false, &image, detail, selection))
                         return std::move(*answer);
                 }
                 stored_.reset();
@@ -1017,6 +1017,6 @@ NativeAnswer ReferenceIndex::find(const Image &image, const std::filesystem::pat
         if (!directory_saved_) directory_saved_ = built_->save_directory(file);
         publish(file, id, built_);
     }
-    return built_->find(target, limit, skip, detail);
+    return built_->find(target, limit, skip, detail, selection);
 }
 } // namespace dfa::native

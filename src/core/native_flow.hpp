@@ -28,6 +28,8 @@ struct BatchFunction {
 };
 struct BodyFormat {
     bool overview=false,terse=false;
+    std::uint32_t call_site=UINT32_MAX;
+    std::optional<std::uint32_t> direct_ref_target = std::nullopt;
 };
 struct FlowListing;
 struct FunctionCode;
@@ -80,7 +82,8 @@ public:
     // The view remains valid until the next flow query in this session.
     const FlowListing *body_listing(FlowRange range,bool prepare);
     InstructionPosition position(FlowRange range,std::uint32_t address,std::uint32_t *interior_start=nullptr);
-    NativeAnswer calls(FlowRange range,unsigned limit,unsigned skip,const FunctionCode *recent=nullptr);
+    NativeAnswer calls(FlowRange range,unsigned limit,unsigned skip,const FunctionCode *recent=nullptr,
+                       bool direct_only=false);
     NativeAnswer body(FlowRange range, NativeMode mode, unsigned limit, unsigned skip, BodyFormat format);
     struct CaseTarget {
         std::uint32_t ip;

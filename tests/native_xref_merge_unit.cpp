@@ -556,6 +556,17 @@ bool check_xref_pages() {
         for (unsigned target = 0; target < expected.size(); ++target) {
             auto &keys = expected[target];
             std::sort(keys.begin(), keys.end());
+            Bucket calls;
+            for (auto key:keys) if ((key&7)==Call) calls.push_back(key);
+            const auto call_count=static_cast<std::uint32_t>(calls.size());
+            for (auto skip:std::array{0u,1u,call_count/2,call_count,UINT32_MAX}) {
+                const auto answer=index.find(0x800+target,3,skip,Detail::Silent,Selection::DirectCalls);
+                const auto count=std::min(3u,call_count-std::min(skip,call_count));
+                if (answer.lines.size()!=count || answer.limited!=(std::uint64_t(skip)+count<call_count))
+                    return false;
+                for (unsigned i=0;i<count;++i)
+                    if (answer.lines[i].rva!=(calls[skip+i]>>3) || answer.lines[i].text!="call") return false;
+            }
             const auto size = static_cast<std::uint32_t>(keys.size());
             std::vector<std::uint32_t> skips{0, 1, 254, 255, 256, 257, size / 2, size - 1, size, UINT32_MAX};
             for (unsigned i = 0; i < 64; ++i) skips.push_back(random() % size);
