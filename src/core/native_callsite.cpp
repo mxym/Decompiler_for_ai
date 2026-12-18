@@ -1579,6 +1579,7 @@ void observed_calls(const Image &image,FunctionCode &code,FunctionBody &body,U32
         if (input.count>args.size() || (!input.count && !(input.encoded && input.resolved))) continue;
         auto site=prior==code.known_calls.end() ? FunctionCode::KnownCall{} : prior->second;
         site.count=input.count;
+        site.entry_read32=0;
         site.observed=true;
         site.prepared=definitions.prepared(call,input,args);
         const auto missing=input.required&~site.prepared;
@@ -1700,9 +1701,14 @@ void observed_calls(const Image &image,FunctionCode &code,FunctionBody &body,U32
             // proof cannot turn a wider literal into a different value.
             src.size=static_cast<ZyanU16>(input.encoded || (assigned&mask) ? widths[i] : 64u);
             src.reg.value=physical_register(args[i],src.size);
+            bool unchanged_entry=false;
+            const bool prefix=(input.entry_read32&mask) && site.incomplete &&
+                widths[i]==32 && !open_caller && !op.incoming && !op.non_branch_entry &&
+                code.bound && !code.ops.empty() && code.ops.begin()->first==entry;
             const auto n=nearby.mask&mask ?
                 std::optional{nearby.values[i]&(src.size<64 ? (std::uint64_t{1}<<src.size)-1 : UINT64_MAX)} :
-                register_literal(image,code,call->first,src,straight_line);
+                register_literal(image,code,call->first,src,straight_line,prefix ? &unchanged_entry : nullptr);
+            if (unchanged_entry) site.entry_read32|=mask;
             if (n) {
                 literals.values[i]=*n;
                 literals.mask|=mask;
@@ -2126,6 +2132,7 @@ std::string render_call_site(const Image &image,const FunctionCode &code,const B
         // value, a distinct width, or a proved caller-side definition.
         evidenced_inputs=(observed->literals ? observed->literals->mask : 0u)|observed->prepared;
         if (!row.repeated_call) evidenced_inputs|=observed->bytes|observed->words;
+        if (!expression) evidenced_inputs|=observed->entry_read32;
     }
     // Up to six GPRs and one additional explicit assignment.
     std::array<std::string,7> values;
@@ -2243,8 +2250,10 @@ std::string render_call_site(const Image &image,const FunctionCode &code,const B
                     continue;
                 }
             }
-            joined+=ZydisRegisterGetString(physical_register(slots(image)[i],bits));
+            const auto *reg=ZydisRegisterGetString(physical_register(slots(image)[i],bits));
+            joined+=reg;
             if (!literal.empty()) joined+="="+literal;
+            else if (!expression && (site.entry_read32&(1u<<i))) joined+=std::string("=entry.")+reg;
         } else joined+=values[i];
     }
     std::string text;
