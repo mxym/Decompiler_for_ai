@@ -2636,6 +2636,11 @@ NativeAnswer FlowSession::local(FlowRange range, std::uint32_t target, NativeMod
     const auto &b=g.blocks[block];
     auto pos=static_cast<unsigned>(std::lower_bound(ops.begin()+b.first,ops.begin()+b.last+1,target,
         [](const Op &op,std::uint32_t ip){return op.ip<ip;})-ops.begin());
+    // A branch, switch/transfer target or discovered internal call entry
+    // starts a new block. Do not append a CALL from a predecessor block
+    // to the conditional-return evidence here.
+    const bool same_block_call=pos>b.first && ops[pos-1].flow==Flow::Call &&
+        std::uint64_t(ops[pos-1].ip)+ops[pos-1].length==target;
     const auto annotate=[&](NativeAnswer &result) {
         if (!g.code.partial.empty()) result.scope+="; partial: "+g.code.partial;
         if (!range.end && !g.code.overlapping)
@@ -2677,6 +2682,9 @@ NativeAnswer FlowSession::local(FlowRange range, std::uint32_t target, NativeMod
     }
     OriginScan source(g.origin);
     source.expand_returns=true;
+    source.report_partial_returns=mode==NativeMode::Origin && same_block_call &&
+        state->image.is_elf() && state->image.sysv_abi() &&
+        g.code.partial.empty() && !g.code.overlapping && !g.code.resume;
     auto result=local_query(state->image,mode,range.start,target,reg,limit,
                             std::span(history).subspan(begin),function_entry && reached,&source);
     if (join && (source.needs_stack_path || source.needs_operand_paths || !source.xmm_pending.empty()) && g.code.partial.empty()) {
