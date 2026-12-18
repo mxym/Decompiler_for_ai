@@ -547,6 +547,51 @@ bool packed_slots(const Image &image,Bytes rows,U32 first,U32 last,Visit visit) 
     return true;
 }
 
+// GNU -z mark-plt stores the original branch PC, not a symbol addend.
+// Accept only the fixed-width non-IBT bank used by this form. Prove the
+// marked branch and its physical RIP-relative GOT word independently.
+struct MarkedPlt {
+    U32 start=0;
+    Bytes code;
+
+    static MarkedPlt read(const Image &image,Bytes tags) {
+        std::array<U64,3> values{};
+        std::array<bool,3> present{};
+        bool now=false;
+        for (;!tags.empty();tags=tags.subspan(16)) {
+            const auto tag=field<U64>(tags,0),value=field<U64>(tags,8);
+            if (!tag) break;
+            if (tag==24 || (tag==30 && (value&8)) || (tag==0x6ffffffb && (value&1))) now=true;
+            const unsigned i=tag==0x70000000 ? 0 : tag==0x70000001 ? 1 : tag==0x70000003 ? 2 : 3;
+            if (i==3) continue;
+            if (present[i]) return {};
+            present[i]=true;
+            values[i]=value;
+        }
+        if (!now || !values[0] || values[1]<32 || values[1]>(1u<<20) ||
+            values[1]%16 || values[2]!=16) return {};
+        const auto start=image.from_va(values[0]);
+        if (!start || (*start&15)) return {};
+        const auto size=static_cast<U32>(values[1]);
+        const auto *section=image.readonly_section(*start,size,true);
+        if (!section || !(section->characteristics&0x20000000u) ||
+            !image.contiguous_code(*start,size)) return {};
+        const auto code=image.at(*start,true);
+        return code.size()>=size ? MarkedPlt{*start,code.first(size)} : MarkedPlt{};
+    }
+
+    bool matches(const Image &image,U64 addend,U32 slot) const {
+        if (code.empty()) return false;
+        const auto branch=image.from_va(addend);
+        if (!branch || *branch<start) return false;
+        const auto offset=*branch-start;
+        if (offset<16 || (offset&15) || offset>=code.size()) return false;
+        const auto stub=code.subspan(offset,16);
+        return stub[0]==0xff && stub[1]==0x25 &&
+            std::int64_t(*branch)+6+field<std::int32_t>(stub,2)==slot;
+    }
+};
+
 void terminal_slots(const Image &image,Bytes tags,Bytes strings,Bytes symbols,Bytes data,Bytes jumps,
                     NoReturnImports &out) {
     if (data.size()%24 || jumps.size()%24) return;
@@ -554,12 +599,16 @@ void terminal_slots(const Image &image,Bytes tags,Bytes strings,Bytes symbols,By
     if (!versions.read(image,tags,strings,static_cast<U32>(symbols.size()/24))) return;
     using Candidate=std::pair<U32,RuntimeVersions::Binding>;
     std::vector<Candidate> candidates;
+    std::optional<MarkedPlt> marked;
     U32 imports=MaxSymbols;
     for (bool plt:{false,true}) for (auto rows=plt ? jumps : data;!rows.empty();rows=rows.subspan(24)) {
         const auto type=field<U32>(rows,8),index=field<U32>(rows,12);
-        if (type!=(plt ? 7u : 6u) || field<U64>(rows,16)) continue;
-        if (!imports) return;
-        --imports;
+        const auto addend=field<U64>(rows,16);
+        if (type!=(plt ? 7u : 6u) || (!plt && addend)) continue;
+        if (!addend) {
+            if (!imports) return;
+            --imports;
+        }
         const auto binding=versions.binding(strings,symbols,index);
         if (binding==RuntimeVersions::None) continue;
         const auto slot=image.from_va(field<U64>(rows,0));
@@ -567,6 +616,14 @@ void terminal_slots(const Image &image,Bytes tags,Bytes strings,Bytes symbols,By
         const auto it=std::upper_bound(image.pe.sections.begin(),image.pe.sections.end(),*slot,
                                       [](U32 addr,const auto &s){return addr<s.rva;});
         if (it==image.pe.sections.begin() || (std::prev(it)->characteristics&0xe0000000u)!=0xc0000000u) continue;
+        if (addend) {
+            // Do not widen symbol/exception discovery or general addends.
+            if (binding!=RuntimeVersions::Exit) continue;
+            if (!marked) marked=MarkedPlt::read(image,tags);
+            if (!marked->matches(image,addend,*slot)) continue;
+            if (!imports) return;
+            --imports;
+        }
         candidates.emplace_back(*slot,binding);
     }
     // A second relocation may change what the same slot denotes.
