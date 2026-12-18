@@ -1,11 +1,15 @@
 """Static PE fixtures for indexed switch coverage across export boundaries."""
+import json
 import os
 from pathlib import Path
 import struct
+import subprocess
 import sys
 import tempfile
 
 from test_native_export_loop import exported, leaf, session
+from test_native_query import program
+from test_native_elf import image as elf_image
 
 
 def branch(at, target, call=False):
@@ -110,7 +114,83 @@ def check(exe, root):
     query("skip-guard", fixture(code=code), 1)
 
 
+def check_direct_calls(exe, root):
+    target = 0x1020
+    # All five records point at the same leaf: address, indirect call,
+    # two direct calls and a jump. An unrelated unknown jump keeps coverage partial.
+    code = (bytes.fromhex("48 8d 05") + struct.pack("<i", target-0x1007) +
+            bytes.fromhex("ff d0") + branch(0x1009, target, True) +
+            branch(0x100e, target, True) + branch(0x1013, target))
+    data, starts = program([code, b"\xc3", bytes.fromhex("ff e0")])
+    assert starts == [0x1000, target, 0x1030]
+    path = root/"direct-calls.dll"
+    path.write_bytes(data)
+    commands = (
+        "xref call:1020 1", "next", "xref 1020", "xref call:rva:1020", "xref call:1020 1 2",
+        "asm 1020 1", "xref call:@1", "asm 1020 1", "xref call:4128", "xref call:dec:4128")
+    for mode in ("--session", "--session-compact"):
+        raw = subprocess.check_output([exe, path, mode, "--gpu=off"],
+                                      input=("\n".join(commands)+"\n").encode(), timeout=30)
+        first, second, full, filtered, empty, _, anchored, _, ambiguous, decimal = map(json.loads, raw.splitlines())
+        assert [(r["rva"], r["text"]) for r in full["lines"]] == [
+            (0x1000, "address"), (0x1007, "indirect-call"), (0x1009, "call"),
+            (0x100e, "call"), (0x1013, "jump")], full
+        assert filtered["lines"] == first["lines"]+second["lines"] == [r for r in full["lines"] if r["text"]=="call"]
+        assert first["limited"] and first["next_skip"] == 1
+        assert not second["limited"] and "next_skip" not in second
+        assert not filtered["limited"] and not empty["limited"] and empty["lines"] == []
+        assert anchored["lines"] == decimal["lines"] == filtered["lines"]
+        assert ambiguous.get("error", "").startswith("ambiguous address: previous JSON dec:4128"), ambiguous
+        assert all(row["coverage"] == "partial" for row in (first, second, full, filtered, empty))
+    single = json.loads(subprocess.check_output(
+        [exe, path, "--xref=call:1020", "--json", "--gpu=off"], timeout=30))
+    assert [(r["rva"], r["text"]) for r in single["lines"]] == [(0x1009, "call"), (0x100e, "call")]
+    assert single["coverage"] == "partial" and not single["limited"]
+
+
+def check_direct_address_domain(exe, root):
+    path = root/"call-domain.elf"
+    data = elf_image(0)
+    path.write_bytes(data)
+    commands = ["xref call:1020 1", "xref call:sym:currency", "next",
+                "xref sym:currency", "xref call:0", "xref call:1040"]
+    error = "call: requires a direct code address"
+    for mode in ("--session", "--session-compact"):
+        raw = subprocess.check_output([exe, path, mode, "--gpu=off"],
+                                      input=("\n".join(commands)+"\n").encode(), timeout=30)
+        first, data_error, second, address, header_error, empty = map(json.loads, raw.splitlines())
+        assert first["limited"] and first["next_skip"] == 1, first
+        assert [row["rva"] for row in first["lines"]+second["lines"]] == [0x1000, 0x1030]
+        assert data_error.get("error") == header_error.get("error") == error, (data_error, header_error)
+        assert [(row["rva"], row["text"]) for row in address["lines"]] == [(0x1005, "address")]
+        assert empty["lines"] == [] and "error" not in empty, empty
+
+    # The executable segment covers RVA 0x1080 only in memory: no file
+    # byte backs it. This is distinct from an ordinary readonly section.
+    response=subprocess.run([exe, path, "--xref=call:rva:1080", "--json", "--gpu=off"],
+                            capture_output=True, text=True, timeout=30)
+    assert response.returncode == 3 and not response.stdout and error in response.stderr, response
+
+    # In a different image RVA zero is backed by executable bytes. It is
+    # a valid direct target, independent of the image-header address.
+    struct.pack_into("<QQ", data, 24, 0x10, 64)
+    struct.pack_into("<Q", data, 40, 0)
+    struct.pack_into("<HHHH", data, 56, 3, 0, 0, 0)
+    struct.pack_into("<I", data, 64, 0)
+    struct.pack_into("<QQ", data, 64+56+16, 0, 0)
+    data[0x200:0x280] = b"\xcc"*0x80
+    data[0x200] = 0xc3
+    data[0x210:0x216] = branch(0x10, 0, True)+b"\xc3"
+    path.write_bytes(data)
+    response=json.loads(subprocess.check_output(
+        [exe, path, "--xref=call:rva:0", "--json", "--gpu=off"], timeout=30))
+    assert [(row["rva"], row["text"]) for row in response["lines"]] == [(0x10, "call")], response
+
+
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as temp:
         os.environ["DFA_CACHE"] = temp
-        check(Path(sys.argv[1]).resolve(), Path(temp))
+        exe, root = Path(sys.argv[1]).resolve(), Path(temp)
+        check(exe, root)
+        check_direct_calls(exe, root)
+        check_direct_address_domain(exe, root)

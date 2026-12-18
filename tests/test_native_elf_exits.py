@@ -65,6 +65,54 @@ def invoice(*, name="abort", version="GLIBC_2.2.5", soname="libc.so.6", info=0x1
     return data
 
 
+def marked_plt(*, marker=0x1050, plate=(0x1040, 0x20, 16), now=True,
+               duplicate_tag=False, alternate_slot=False, **options):
+    data = invoice(plain=True, **options)
+    # Keep the fixture's code and ELF tables in place; only relocate the
+    # dynamic table to make room for the normally emitted GNU tags.
+    ph = 64+4*56
+    size = struct.unpack_from("<Q", data, ph+32)[0]
+    tags = list(struct.iter_unpack("<QQ", data[0x400:0x400+size]))[:-1]
+    for key, value in zip((0x70000000, 0x70000001, 0x70000003), plate):
+        if value is not None:
+            tags.append((key, value))
+    if duplicate_tag:
+        tags.append((0x70000000, plate[0]))
+    if now:
+        tags.append((0x6ffffffb, 1))
+    tags.append((0, 0))
+    dyntab = b"".join(struct.pack("<QQ", *pair) for pair in tags)
+    end = 0x740 + len(dyntab)
+    if len(data) < end:
+        data.extend(b"\0"*(end-len(data)))
+    struct.pack_into("<QQ", data, 64+3*56+32, end-0x400, end-0x400)
+    struct.pack_into("<IIQQQQQQ", data, ph, 2, 6, 0x740, 0x3340, 0x3340,
+                     len(dyntab), len(dyntab), 8)
+    data[0x740:end] = dyntab
+    struct.pack_into("<Q", data, 0x6c8, marker)
+    if alternate_slot:
+        struct.pack_into("<i", data, 0x252, 0x32e8-0x1056)
+    return data
+
+
+def check_marked_plt(query):
+    name = dict(name="__stack_chk_fail", version="GLIBC_2.4")
+    call, body, raw = query(marked_plt(**name), b"calls 1000\nexplain 1000 80\nasm 1011\n")
+    assert [line["rva"] for line in call["lines"]] == [0x1011], call
+    assert "noreturn" in call["lines"][0]["text"] and "partial:" not in body["scope"], (call, body)
+    assert "ret" in body["lines"][0]["text"] and "falls through" not in str(body), body
+    assert raw["lines"][0]["rva"] == 0x1011 and "noreturn" not in str(raw), raw
+
+    negatives = [dict(marker=0x1040), dict(marker=0x1051), dict(marker=0x1060),
+                 dict(plate=(0x1040, 0x20, None)), dict(plate=(0x1040, 0x20, 8)),
+                 dict(plate=(0x1040, 0x400, 16)), dict(duplicate_tag=True), dict(now=False),
+                 dict(alternate_slot=True), dict(duplicate=True), dict(indirect=True),
+                 dict(soname="invoice.so"), dict(info=0x22), dict(name="invoice_stop")]
+    for extra in negatives:
+        call, body = query(marked_plt(**(name | extra)), b"calls 1000\nexplain 1000 80\n")
+        assert "extent ends at fall-through" in body["scope"] and "noreturn" not in str(call), (extra, call, body)
+
+
 def wrapper(prefix="50", suffix="", *, size=None, catch=False, **options):
     # The invoice ends at its call to a separate local helper at 1030.
     data = invoice(**options)
@@ -179,6 +227,16 @@ def check_closed_frames(query):
     cases += [(closed_frames(cold, arm, imports={}), True),
               (closed_frames(cold, arm+" c3", imports={}), False),
               (closed_frames(cold, arm, imports=dict(name="ordinary")), False)]
+    # A conditional transfer may reach a separately indexed exit arm.
+    # The fall-through must independently close, and imports must never
+    # be promoted to the wholly local proof used for in-body joins.
+    split = "50 85 ff 74 1b eb fe"
+    cases += [(closed_frames(split, arm, imports={}), True),
+              (closed_frames(split, arm, imports=dict(name="ordinary")), False),
+              (closed_frames(split, arm+" c3", imports={}), False),
+              (closed_frames(split.replace("74 1b", "74 1c"), arm, imports={}), False),
+              (closed_frames("85 ff 74 1c eb fe", arm, imports={}), False),
+              (closed_frames("50 85 ff 74 1b 85 f6 74 02 58 c3 eb fe", arm, imports={}), False)]
     throwing = dict(name="__cxa_throw", soname="libstdc++.so.6", version="CXXABI_1.3")
     end = "50 e8 2a000000"
     cases += [(closed_frames(end, imports=throwing), True),
@@ -214,6 +272,7 @@ def check_closed_joins(query):
             ((cycle[0], "50 85 ff 74 01 c3 eb f9"), {}, False),
             ((direct,), dict(personality=True), False), ((direct,), dict(writable=True), False),
             (("50 e8 2a000000",), dict(imports={}), False),  # dynamically resolved abort
+            (("50 85 ff 74 1b eb fe", "e8 0b000000"), dict(imports={}), False),
         ]:
             data = closed_frames(*helpers, caller=caller, **options)
             struct.pack_into("<Q", data, 24, 0)
@@ -236,6 +295,24 @@ def check_closed_joins(query):
         data = closed_frames(direct, caller=caller)
         raw, calls = query(data, b"function-asm 1000\ncalls 1000\n")
         assert "noreturn" not in str((raw, calls)), (raw, calls)
+
+
+def check_same_frame_import_joins(query):
+    # E8 at +1005 has a distinct live incoming edge to +100a. E8 at
+    # +1010 is the exact last instruction of the same indexed frame.
+    body = "50 85 f6 75 05 e8 46 00 00 00 85 ff 75 02 59 c3 e8 3b 00 00 00"
+    for code, options, expected in (
+        (body, {}, [0x1005, 0x1010]),
+        (body.replace("75 05", "75 0b"), {}, [0x1010]),
+        (body, dict(imports=dict(name="ordinary")), []),
+    ):
+        data = closed_frames(caller=code, **({"imports": {}} | options))
+        raw, calls, body_page = query(data, b"function-asm 1000\ncalls 1000\nexplain 1000 80\n")
+        assert [r["rva"] for r in raw["lines"] if "noreturn" in r["text"]] == expected, raw
+        assert 0x100a in [r["rva"] for r in raw["lines"]], raw
+        assert any(r["text"] == "ret" for r in raw["lines"]), raw
+        assert not raw["limited"] and not calls["limited"] and not body_page["limited"]
+        assert (("noreturn" in str(calls)) == bool(expected)), calls
 
 
 def check_call_groups(query):
@@ -421,7 +498,9 @@ def check(exe, root):
     check_call_groups(query)
     check_closed_frames(query)
     check_closed_joins(query)
+    check_same_frame_import_joins(query)
     check_version_lists(query)
+    check_marked_plt(query)
     check_packed_relocations(query)
     check_large_relocations(query)
     # A local jump on its own cannot certify a wrapper.

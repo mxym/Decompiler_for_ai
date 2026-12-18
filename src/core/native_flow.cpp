@@ -2015,7 +2015,8 @@ InstructionPosition FlowSession::position(FlowRange range,std::uint32_t address,
     return instruction_position(state->image,range,state->function_for(range).code,address,interior_start);
 }
 
-NativeAnswer FlowSession::calls(FlowRange range,unsigned limit,unsigned skip,const FunctionCode *recent) {
+NativeAnswer FlowSession::calls(FlowRange range,unsigned limit,unsigned skip,const FunctionCode *recent,
+                                bool direct_only) {
     auto &fn=state->view_for(range,recent);
     const auto &ops=fn.code.ops;
     NativeAnswer out;
@@ -2023,16 +2024,35 @@ NativeAnswer FlowSession::calls(FlowRange range,unsigned limit,unsigned skip,con
         out.error="could not decode function entry";
         return out;
     }
+    const auto primary_call_order=[&]() -> std::uint32_t {
+        // Keep the primary body ahead of earlier split ELF pieces.
+        if (!state->image.is_elf() || !range.end || ops.front().ip>=range.start) return 0;
+        return static_cast<std::uint32_t>(std::lower_bound(ops.begin(),ops.end(),range.start,
+            [](const auto &op,auto ip){return op.ip<ip;})-ops.begin());
+    };
+    if (direct_only) {
+        // The decoded relative target says where this CALL goes in the
+        // file, including to a thunk. Do not resolve that thunk or expand callbacks.
+        out.scope="reachable direct calls";
+        if (state->image.is_elf() && range.end && *range.end>range.start &&
+            !fn.code.overlapping && fn.code.partial.empty())
+            out.direct_call_owner=(std::uint64_t(range.start)<<32)|*range.end;
+        if (!fn.code.partial.empty()) out.scope+="; partial: "+fn.code.partial;
+        const auto context=!range.end && !fn.code.overlapping ? range.start : UINT32_MAX;
+        for (std::uint32_t n=0,i=primary_call_order();n<ops.size();++n,++i) {
+            if (i==ops.size()) i=0;
+            const auto &op=ops[i];
+            if (op.flow!=Flow::Call || op.target==missing) continue;
+            if (skip) {--skip; continue;}
+            if (out.lines.size()==limit) {out.limited=true; break;}
+            out.lines.push_back({op.ip,"+0x"+hex_rva(op.target),context});
+        }
+        return out;
+    }
     if (!fn.calls) {
         std::vector<FunctionView::CallGroup> groups;
         std::unordered_map<std::uint32_t,std::size_t> direct_groups;
-        // Keep the primary call site as the representative of a group.
-        // A split ELF routine can have hundreds of rare calls at lower
-        // addresses. All of them remain available through pagination.
-        std::uint32_t first=0;
-        if (state->image.is_elf() && range.end && ops.front().ip<range.start)
-            first=static_cast<std::uint32_t>(std::lower_bound(ops.begin(),ops.end(),range.start,
-                [](const auto &op,auto ip){return op.ip<ip;})-ops.begin());
+        const auto first=primary_call_order();
         for (std::uint32_t n=0,i=first;n<ops.size();++n,++i) {
             if (i==ops.size()) i=0;
             const auto &op=ops[i];
@@ -2100,9 +2120,14 @@ NativeAnswer FlowSession::calls(FlowRange range,unsigned limit,unsigned skip,con
         std::string text;
         if (op.target!=missing) {
             text=state->image.display_name(op.target,256);
+            bool ordinary=state->image.is_elf() && text.empty();
             if (text.empty()) text="+0x"+hex_rva(op.target);
-            if (const auto name=import_thunk_name(state->image,op.target);!name.empty()) text+=" -> "+name;
+            if (const auto name=import_thunk_name(state->image,op.target);!name.empty()) {
+                text+=" -> "+name;
+                ordinary=false;
+            }
             if (group.sites>1) text+=" x"+std::to_string(group.sites);
+            const auto ordinary_end=text.size();
             if (!callbacks.empty()) {
                 const auto before=text.size();
                 // Shared implementations often have the same cases at
@@ -2127,6 +2152,36 @@ NativeAnswer FlowSession::calls(FlowRange range,unsigned limit,unsigned skip,con
                     text+=it->second;
                 }
                 if (text.size()!=before && group.sites>group.preview()) text+=" ; ...";
+            }
+            // Keep the representative row anchored at its original CALL.
+            // An ordinary repeated direct call can expose the already saved
+            // other sites without replaying or changing any transfer proof.
+            if (ordinary && group.sites>1 && text.size()==ordinary_end && range.end &&
+                !fn.code.overlapping && fn.code.partial.empty() &&
+                group.terminal==missing && (op.target<range.start || op.target>=*range.end)) {
+                // display_name also rejects conflicting aliases and invalid
+                // spellings. Only an explicit, non-truncated anonymous lookup
+                // rules out an existing symbolic identity at this target.
+                auto *table=state->image.symbols.get();
+                const auto raw=table && !state->image.at(op.target,true).empty()
+                    ? table->load(state->image).evidence_name(op.target)
+                    : std::nullopt;
+                const bool anonymous=raw && raw->empty() && !table->limited();
+                const auto e8=[&](auto site) {
+                    if (site<range.start || site>=*range.end || *range.end-site<5) return false;
+                    const auto bytes=state->image.at(site,true);
+                    return bytes.size()>=5 && bytes[0]==0xe8 &&
+                        std::int64_t(site)+5+xref::detail::signed32(bytes.data()+1)==op.target;
+                };
+                const auto end=group.other_sites.begin()+group.preview()-1;
+                if (anonymous && e8(op.ip) && std::all_of(group.other_sites.begin(),end,e8)) {
+                    text+=" ; also at ";
+                    for (auto site=group.other_sites.begin();site!=end;++site) {
+                        if (site!=group.other_sites.begin()) text+=", ";
+                        text+="+0x"+hex_rva(*site);
+                    }
+                    if (group.sites>group.preview()) text+=", ...";
+                }
             }
         } else {
             text=format_flow_instruction(state->image,op.ip,op.length,{});

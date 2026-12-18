@@ -638,6 +638,8 @@ struct Probe {
     unsigned low_reads=0;
     bool deferred_vectors=false;
     bool inconsistent_decode=false;
+    bool entry_prefix=true,take_entry_reads=false;
+    unsigned entry_read32=0,step_read32=0;
 
     std::array<State,40> paths{};
     unsigned queued=0;
@@ -1111,6 +1113,15 @@ struct Probe {
                 }
                 if (mask_reads && i<2 && zeros.masks_origins(s,op,zeros.operand(ops[1-i]))) continue;
                 if (!read(s,op.reg.value,op.size)) return false;
+                // A conditional use can inform the legacy aggregate, but
+                // cannot certify a use on the initial straight-line path.
+                if (take_entry_reads && reg>=0 && op.size==32 &&
+                    (op.actions&ZYDIS_OPERAND_ACTION_READ) &&
+                    !(op.actions&ZYDIS_OPERAND_ACTION_CONDREAD) &&
+                    ins.meta.category!=ZYDIS_CATEGORY_CMOV) {
+                    const auto v=s.values[reg];
+                    if (v.origin && (v.bytes&15)==15) step_read32|=1u<<(v.origin-1);
+                }
             }
         }
 
@@ -1295,6 +1306,7 @@ struct Probe {
 
     bool walk(State s) {
         ZeroBits zeros;
+        if (s.off) entry_prefix=false;
         while (s.off<bytes.size()) {
             if (!remaining || !budget.instructions) {
                 undecoded(s,true);
@@ -1313,6 +1325,9 @@ struct Probe {
                 (ins.attributes&(ZYDIS_ATTRIB_HAS_SEGMENT|ZYDIS_ATTRIB_HAS_LOCK))) return false;
             s.off+=ins.length;
             const auto category=ins.meta.category;
+            if (category==ZYDIS_CATEGORY_RET || category==ZYDIS_CATEGORY_COND_BR ||
+                category==ZYDIS_CATEGORY_UNCOND_BR || category==ZYDIS_CATEGORY_CALL)
+                entry_prefix=false;
             if (category==ZYDIS_CATEGORY_RET) {
                 if (ins.mnemonic!=ZYDIS_MNEMONIC_RET || ins.operand_count_visible ||
                     ins.operand_width!=64 || s.stack[4]) return false;
@@ -1380,7 +1395,19 @@ struct Probe {
             if (category==ZYDIS_CATEGORY_INTERRUPT || category==ZYDIS_CATEGORY_SYSCALL ||
                 category==ZYDIS_CATEGORY_SYSRET || category==ZYDIS_CATEGORY_SYSTEM || category==ZYDIS_CATEGORY_SGX ||
                 category==ZYDIS_CATEGORY_VTX || terminal_instruction(ins,image.pe.subsystem)) return false;
-            if (!address_hint(ins) && !update(s,ins,ops,zeros)) return false;
+            if (address_hint(ins)) entry_prefix&=ins.mnemonic==ZYDIS_MNEMONIC_NOP; else {
+                if (entry_prefix && !depth && unix_abi && !layout) {
+                    for (unsigned i=0;i<ins.operand_count;++i)
+                        if (ops[i].type!=ZYDIS_OPERAND_TYPE_REGISTER &&
+                            ops[i].type!=ZYDIS_OPERAND_TYPE_IMMEDIATE) entry_prefix=false;
+                }
+                take_entry_reads=entry_prefix && !depth && unix_abi && !layout;
+                step_read32=0;
+                const auto accepted=update(s,ins,ops,zeros);
+                take_entry_reads=false;
+                if (!accepted) return false;
+                entry_read32|=step_read32;
+            }
         }
         if (bytes.size()==extent) return false;
         undecoded(s,true);
@@ -1519,6 +1546,11 @@ struct Probe {
             result.bounded_body=bounded_prefix;
         }
         if (leaf_only && !closed_body) return {};
+        if (!depth && unix_abi && !layout && !shared_lifetime && !result.resolved &&
+            !result.required && normal_exit && !storage_risk && !input_conflict)
+            for (unsigned i=0;i<result.count;++i)
+                if (result.bits[i]==32 && (entry_read32&(1u<<slots[i])))
+                    result.entry_read32|=1u<<i;
         return summary(result);
     }
 };
@@ -1630,7 +1662,11 @@ CallInputs call_inputs(const Image &image,U32 target) {
     if ((memo>>32)==target) {
         CallInputs result;
         result.count=memo&7;
-        result.required=(memo>>17)&63;
+        const bool prefix=result.count==7;
+        if (prefix) {
+            result.count=0;
+            result.entry_read32=(memo>>17)&63;
+        } else result.required=(memo>>17)&63;
         result.unresolved=(memo>>23)&63;
         result.resolved=(memo>>29)&1;
         result.encoded=(memo>>30)&1;
@@ -1643,9 +1679,10 @@ CallInputs call_inputs(const Image &image,U32 target) {
             result.unresolved=0;
         }
         auto widths=(memo>>3)&0x3fff;
-        for (unsigned i=0;i<result.count;++i) {
+        for (unsigned i=0;i<(prefix ? result.bits.size() : result.count);++i) {
             const auto width=widths%5;
             result.bits[i]=width ? 4u<<width : 0;
+            if (prefix && width) result.count=i+1;
             widths/=5;
         }
         return result;
@@ -1661,7 +1698,11 @@ CallInputs call_inputs(const Image &image,U32 target) {
     // with its alternative-layout flag.
     const auto missing=result.encoded ? unsigned(result.alternatives) :
         result.bounded_body ? bounded_marker : result.unresolved;
-    const auto value=(std::uint64_t(target)<<32)|result.count|(widths<<3)|(result.required<<17)|
+    // The spare count tag is private to this process-local memo. It is
+    // emitted only for unencoded, unclosed and strictly observed widths.
+    const bool prefix=result.entry_read32!=0;
+    const auto value=(std::uint64_t(target)<<32)|(prefix ? 7 : result.count)|(widths<<3)|
+        ((prefix ? result.entry_read32 : result.required)<<17)|
         (missing<<23)|(unsigned(result.resolved)<<29)|(unsigned(result.encoded)<<30)|
         (unsigned(result.corroborate)<<31);
     word.store(value,std::memory_order_relaxed);

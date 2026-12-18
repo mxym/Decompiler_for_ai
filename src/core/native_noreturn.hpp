@@ -58,6 +58,7 @@ public:
     struct BranchExit {std::uint32_t slot=0; bool stack=false;};
     BranchExit branch_exit(std::uint32_t target,unsigned &budget);
     bool ends_cold_arm(std::uint32_t ip, std::uint32_t direct);
+    bool same_frame_exit_tail(std::uint32_t entry, const struct FlowInstruction &tail);
 };
 
 // An in-body call may end an arm immediately before a separate branch

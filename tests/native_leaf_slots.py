@@ -122,6 +122,78 @@ def check_fixed_stack_events(exe, root):
         for pg, asm, read in zip((one,two),(asm1,asm2),reads):
             assert pg["lines"][0]["rva"] == read["rva"] and asm["lines"] == [read], (pg, asm)
 
+    # A decoded NOP has no address/data effects, even with a memory-shaped
+    # operand using RAX (the register holding the first read).
+    initial = bytes.fromhex("8b442428")
+    tail = bytes.fromhex("31d1 4531c8 418d0408 03442428 c3")
+    expected = None
+    import json
+    import subprocess
+    for padding in ("", "90", "9090", "6690", "0f1f00"):
+        fixture, _ = program([b"\xc3", initial+bytes.fromhex(padding)+tail])
+        path.write_bytes(fixture)
+        ordinary, raw = run(exe, path, ("explain 1010", "function-asm 1010 16"))
+        rendered = text(ordinary).splitlines()
+        assert rendered[0] == "v1 = "+physical and len(rendered) == 2, ordinary
+        assert not ordinary["limited"] and rendered[-1].count(physical) == 1, ordinary
+        if expected is None:
+            expected = rendered
+        assert rendered == expected, (padding, ordinary)
+        compact = json.loads(subprocess.check_output(
+            [exe, path, "--session-compact", "--gpu=off"], input=b"explain 1010\n"))
+        assert text(compact).replace(" ", "") == text(ordinary).replace(" ", ""), compact
+        reads = [r["rva"] for r in raw["lines"] if "[rsp+0x28]" in r["text"]]
+        assert reads == [0x1010, 0x101d+len(bytes.fromhex(padding))], raw
+
+        decl = "1010 u32 blend5(u32 a, u32 b, u32 c, u32 d, i32 tail)\n"
+        declared = run(exe, path, ("explain 1010",), decl)[0]
+        project = path.with_suffix(".dfa")
+        declared_compact = json.loads(subprocess.check_output(
+            [exe, path, "--session-compact", "--gpu=off", "--project="+str(project)],
+            input=b"explain 1010\n"))
+        project.unlink()
+        for named in (declared, declared_compact):
+            body = text(named).replace(" ", "")
+            assert not named["limited"] and "mem32[entry_rsp+40]" in body and "tail" in body, named
+
+    # Partial read/modify/write changes subsequent RCX low bits and consumes
+    # the old stack value through AL. Both memory writes below are observable.
+    # The raw fixture independently fixes the PCs; the rendered check allows
+    # a genuine local binding, provided the inserted effect still appears.
+    for intervening, effect in (
+            ("00 c1", ("cl+=al", "addcl,al", "u8(arg1+arg5)", "u8(a+tail)")),
+            ("89 44 24 28", ("[rsp+40]=", "mov[rsp+40],")),
+            ("89 01", ("[rcx]=", "mov[rcx],"))):
+        code = initial+bytes.fromhex("6690 "+intervening)+tail
+        fixture, _ = program([b"\xc3", code])
+        path.write_bytes(fixture)
+        ordinary, raw = run(exe, path, ("explain 1010 24", "function-asm 1010 16"))
+        compact = json.loads(subprocess.check_output(
+            [exe, path, "--session-compact", "--gpu=off"], input=b"explain 1010 24\n"))
+        assert raw["lines"][2]["rva"] == 0x1016, raw
+        assert raw["lines"][0]["text"] == "mov eax, [rsp+0x28]", raw
+        assert raw["lines"][-2]["text"] == "add eax, [rsp+0x28]", raw
+        for answer in (ordinary, compact):
+            rendered = text(answer).replace(" ", "").replace("0x28", "40")
+            assert not answer["limited"] and any(e in rendered for e in effect), answer
+
+    fixture, _ = program([b"\xc3", bytes.fromhex("8b442428 6690 8b442428 03442430 c3")])
+    path.write_bytes(fixture)
+    ordinary, raw = run(exe, path, ("explain 1010 24", "function-asm 1010 16"))
+    compact = json.loads(subprocess.check_output(
+        [exe, path, "--session-compact", "--gpu=off"], input=b"explain 1010 24\n"))
+    assert [r["rva"] for r in raw["lines"] if "[rsp+" in r["text"]] == [0x1010, 0x1016, 0x101a], raw
+    for answer in (ordinary, compact):
+        shown = text(answer).replace(" ", "").replace("0x28", "40").replace("0x30", "48")
+        assert not answer["limited"] and shown.count("[rsp+40]") == 2 and "[rsp+48]" in shown, answer
+
+    # ADD reads the old EAX, unlike the NOP's memory-shaped operand.
+    fixture, _ = program([b"\xc3", initial+bytes.fromhex("01c1")+tail])
+    path.write_bytes(fixture)
+    ordinary, raw = run(exe, path, ("explain 1010", "function-asm 1010 16"))
+    assert "v1 = "+physical not in text(ordinary), ordinary
+    assert [r["rva"] for r in raw["lines"] if "[rsp+0x28]" in r["text"]] == [0x1010, 0x101f], raw
+
     # The exact two-read proof has already seen the second read when this
     # third memory event invalidates it. Do not publish the provisional shape
     # or lose any physical read in the instruction-backed first answer.

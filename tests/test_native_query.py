@@ -224,6 +224,230 @@ def check_inline_assembly_scope(exe, directory):
             assert answers == [first, inline, full]
 
 
+def check_distinct_direct_calls(exe, directory):
+    # Two relative calls to one leaf, an indirect call, and an uncertain tail.
+    code = bytes.fromhex("48 83 ec 28 e8 17 00 00 00 e8 12 00 00 00 ff d3 48 83 c4 28 ff e2")
+    data, starts = program([code, bytes.fromhex("31 c0 c3")])
+    assert starts == [0x1000, 0x1020]
+    path = Path(directory) / "direct-caller.exe"
+    path.write_bytes(data)
+    commands = (
+        "calls entry", "calls direct:entry", "calls direct:entry 1", "next",
+        "calls direct:entry", "asm @1 1", "calls direct:entry", "asm @2 1", "calls entry",
+        "asm 1000 1", "calls direct:@1", "asm 1000 1", "calls direct:4096", "calls direct:dec:4096",
+        "calls direct:direct:entry")
+    for mode in ("--session", "--session-compact"):
+        raw = subprocess.check_output([exe, path, mode, "--gpu=off"],
+                                      input=("\n".join(commands)+"\n").encode(), timeout=30)
+        old, direct, first, second, _, one, _, two, again, _, from_row, _, ambiguity, decimal, nested = map(
+            json.loads, raw.splitlines())
+        assert old == again and [r["rva"] for r in old["lines"]] == [0x1004, 0x100e], old
+        assert "x2" in old["lines"][0]["text"]
+        assert direct["scope"].startswith("reachable direct calls; partial:"), direct
+        assert [(r["rva"], r["text"]) for r in direct["lines"]] == [(0x1004, "+0x1020"), (0x1009, "+0x1020")]
+        assert direct["lines"] == first["lines"]+second["lines"] == from_row["lines"] == decimal["lines"]
+        assert first["next_skip"] == 1 and first["limited"] and not second["limited"]
+        assert [one["lines"][0]["rva"], two["lines"][0]["rva"]] == [0x1004, 0x1009]
+        assert ambiguity["error"].startswith("ambiguous address: previous JSON dec:4096"), ambiguity
+        assert "error" in nested, nested
+    single=json.loads(subprocess.check_output(
+        [exe, path, "--calls=direct:1000", "--json", "--gpu=off"], timeout=30))
+    assert [(r["rva"], r["text"]) for r in single["lines"]] == [(0x1004, "+0x1020"), (0x1009, "+0x1020")]
+
+
+def check_explain_direct_call_page(exe, tmp):
+    from test_native_elf_split import framed, jump
+
+    entry, leaf = 0x1000, 0x10d0
+    def setup(value):
+        return b"\xbf" + struct.pack("<I",value)
+    def call_after(prefix):
+        return prefix + jump(b"\xe8",entry+len(prefix),leaf)
+    def updates(start, stop, slot):
+        return b"".join(bytes((0x83,0xc0,i,0x89,0x44,0x24,slot))
+                        for i in range(start,stop))
+
+    # Both calls have one real input and the same target. The distinct
+    # physical sites belong to different ordinary pages.
+    first = call_after(bytes.fromhex("48 83 ec 48")+setup(11))
+    middle = bytes.fromhex("f3 0f 10 44 24 04")+updates(1,10,8)
+    body = call_after(first+middle+setup(41))+updates(10,21,12)+bytes.fromhex("48 83 c4 48 c3")
+    other = 0x10e0
+    other_prefix = bytes.fromhex("48 83 ec 08") + setup(73)
+    other_body = other_prefix + jump(b"\xe8", other+len(other_prefix), leaf) + bytes.fromhex("48 83 c4 08 c3")
+    data = framed([(entry,body,""), (leaf,bytes.fromhex("8d 47 05 c3"),""), (other,other_body,"")])
+    struct.pack_into("<QQ",data,64+56+32,0x100,0x100)
+    path = Path(tmp) / "direct-call-pages.elf"
+    path.write_bytes(data)
+
+    def ask(mode,*commands):
+        # This fixture uses a separate disk index. Some generic cache
+        # assertions below intentionally expect one index for their image.
+        env = dict(os.environ, DFA_CACHE=str(Path(tmp) / "direct-call-page-cache"))
+        result=subprocess.run([exe,path,mode,"--json","--gpu=off"], env=env,
+                              input=("\n".join(commands)+"\n").encode(),
+                              capture_output=True,check=True,timeout=20)
+        assert not result.stderr,result.stderr
+        rows=[json.loads(line) for line in result.stdout.splitlines()]
+        assert len(rows)==len(commands),rows
+        prior=None
+        for row in rows:
+            if row.pop("scope_ref",None)=="prev":
+                assert prior is not None,row
+                row["scope"]=prior
+            prior=row.get("scope")
+        return rows
+
+    for mode in ("--session","--session-compact"):
+        baseline,second,continuation,fragment=ask(mode,"explain 1000","next","next","explain 1000 12 0 1058")
+        assert "sub_10d0(11)" in baseline["lines"][0]["text"],baseline
+        assert "sub_10d0(41)" in second["lines"][0]["text"] and second["next_skip"]==24,second
+        assert "fragment" in fragment["scope"],fragment
+        qa=ask(mode,"calls direct:1000","explain @2","next","calls direct:1000","explain @1",
+               "calls direct:1000 1","next","explain @1",
+               "calls direct:1000","asm @2 1","explain @1",
+               "calls direct:1000","explain @3","explain @2",
+               "calls direct:1000","explain @2 12",
+               "calls direct:1000","explain 1000 12 0 @2","explain 1058")
+        assert [(r["rva"],r["text"]) for r in qa[0]["lines"]]==[(0x1009,"+0x10d0"),(0x1058,"+0x10d0")],qa
+        assert qa[1]==qa[7]==second and qa[2]==continuation,qa
+        assert qa[4]==qa[10]==qa[13]==qa[15]==qa[18]==baseline,qa
+        assert qa[9]["lines"][0]["rva"]==0x1058 and qa[9]["lines"][0]["text"].startswith("call "),qa
+        assert "outside" in qa[12]["error"] and qa[17]==fragment,qa
+        other_page, = ask(mode,"explain 10e0")
+        assert "73" in other_page["lines"][0]["text"], other_page
+        backlinks=ask(mode,"xref call:10d0","explain @2","next",
+                      "xref call:10d0","explain @3",
+                      "xref call:10d0 1","next","explain @1",
+                      "xref 10d0","explain @2",
+                      "xref call:10d0","explain @4","explain @2",
+                      "xref call:10d0","asm @2 1","explain @1",
+                      "xref call:10d0","explain @2 12")
+        assert [row["rva"] for row in backlinks[0]["lines"]]==[0x1009,0x1058,0x10e9],backlinks
+        assert backlinks[1]==backlinks[7]==second and backlinks[2]==continuation,backlinks
+        assert backlinks[4]==other_page,backlinks
+        assert backlinks[9]==backlinks[12]==backlinks[15]==backlinks[17]==baseline,backlinks
+        assert "outside" in backlinks[11]["error"],backlinks
+
+
+
+def check_focused_prior_copies(exe, tmp):
+    from test_native_elf_split import framed, jump
+
+    def ask(path, mode, site):
+        commands=("explain 1000","next","calls direct:1000","explain @1",
+                  "calls direct:1000","explain @1","calls direct:1000","explain @2",
+                  f"explain 1000 12 0 {site:x}")
+        result=subprocess.run([exe,path,mode,"--json","--gpu=off"],
+                              input=("\n".join(commands)+"\n").encode(),
+                              env=dict(os.environ,DFA_CACHE=str(Path(tmp)/"focused-copy-cache")),
+                              capture_output=True,check=True,timeout=20)
+        assert not result.stderr,result.stderr
+        rows=[json.loads(line) for line in result.stdout.splitlines()]
+        assert len(rows)==len(commands),rows
+        prev=None
+        for row in rows:
+            if row.pop("scope_ref",None)=="prev":
+                row["scope"]=prev
+            prev=row.get("scope")
+        return rows
+
+    entry,leaf=0x1000,0x10d0
+    cases=(("gap",2,4,b"",True), ("gap-three",3,4,b"",True),
+           ("first-page",1,4,b"",False), ("one-prior",2,5,b"",False),
+           ("overwritten",2,4,bytes.fromhex("6689df"),False),
+           ("alternate",2,3,b"",False))
+    for name,nops,repeats,overwrite,positive in cases:
+        prefix=bytes.fromhex("4883ec48")+b"".join(
+            bytes((0x83,0xc0,i,0x89,0x44,0x24,8)) for i in range(1,repeats+1))
+        if name=="alternate":
+            prefix+=bytes.fromhex("85d27404")  # JZ skips both copies.
+        edi,esi=entry+len(prefix),entry+len(prefix)+2
+        prefix+=bytes.fromhex("89cf89d6")+overwrite+b"\x90"*nops
+        site=entry+len(prefix)
+        body=prefix+jump(b"\xe8",site,leaf)+bytes.fromhex("4883c448c3")
+        # Both low32 inputs are read before a non-returning path. The
+        # physical layout is partial, not an ordered signature.
+        data=framed([(entry,body,""),(leaf,bytes.fromhex("01f789f8ebfe"),"")])
+        struct.pack_into("<QQ",data,64+56+32,0x100,0x100)
+        path=Path(tmp)/f"focused-copies-{name}.elf"
+        path.write_bytes(data)
+        suffix=f" [prior edi=ecx@+0x{edi:x},esi=edx@+0x{esi:x}]"
+        for mode in ("--session","--session-compact"):
+            old_first,old_next,listing,focused,relisted,again,_,bad,fragment=ask(path,mode,site)
+            assert listing==relisted and listing["lines"][0]["rva"]==site,listing
+            assert focused==again,(name,mode,focused,again)
+            assert "outside" in bad.get("error",""),bad
+            for reply in (old_first,old_next,listing,fragment):
+                assert all(" [prior " not in x["text"] for x in reply.get("lines",[])),reply
+            if not positive:
+                assert all(" [prior " not in x["text"] for x in focused["lines"]),focused
+                continue
+            prior="\n".join(x["text"] for x in old_first["lines"])
+            assert "edi=ecx" in prior and "esi=edx" in prior,old_first
+            assert sum(x["text"].count(suffix) for x in focused["lines"])==1,(name,mode,focused)
+            for row in focused["lines"]:
+                row["text"]=row["text"].replace(suffix,"")
+            assert focused==old_next,(name,mode,focused,old_next)
+
+
+def check_explain_projected_e8_page(exe, tmp):
+    from test_native_elf_split import framed, jump
+
+    entry,leaf=0x1000,0x10f0
+    def call(prefix,value):
+        prefix+=b"\xbf"+struct.pack("<I",value)
+        return prefix+jump(b"\xe8",entry+len(prefix),leaf)
+
+    def updates(first,last,slot):
+        return b"".join(bytes((0x83,0xc0,n,0x89,0x44,0x24,slot))
+                        for n in range(first,last))
+
+    # Keep both physical call sites, their independent known values, and
+    # a later EAX copy. The f32 load keeps the ordinary mixed-body route.
+    copy=bytes.fromhex("89c1 31c0 894c2404")
+    first=call(bytes.fromhex("4883ec48"),11)+copy
+    second=call(first+bytes.fromhex("f3 0f 10 44 24 04")+updates(1,15,8),41)+copy
+    raw=framed([(entry,second+updates(15,26,12)+bytes.fromhex("4883c448 c3"),""),
+                (leaf,bytes.fromhex("8d4705 c3"),"")])
+    struct.pack_into("<QQ",raw,64+56+32,0x100,0x100)
+    path=Path(tmp)/"projected-direct-call-pages.elf"
+    path.write_bytes(raw)
+
+    def ask(mode,*queries):
+        r=subprocess.run([exe,path,mode,"--json","--gpu=off"],
+                         input=("\n".join(queries)+"\n").encode(),
+                         capture_output=True,check=True,timeout=20)
+        assert not r.stderr,r.stderr
+        rows=[json.loads(line) for line in r.stdout.splitlines()]
+        assert len(rows)==len(queries),r.stdout
+        scope=None
+        for row in rows:
+            if row.pop("scope_ref",None)=="prev":
+                assert scope is not None,row
+                row["scope"]=scope
+            scope=row.get("scope")
+        return rows
+
+    for mode in ("--session","--session-compact"):
+        home,middle,third,next_page=ask(mode,"explain 1000","next","next","next")
+        assert "ecx=sub_10f0(11).eax" in home["lines"][0]["text"],home
+        assert "ecx=sub_10f0(41).eax" in third["lines"][0]["text"],third
+        assert third["next_skip"]==36,third
+        listed,focused,then,latest,head=ask(mode,"calls direct:1000","explain @2","next",
+                                           "calls direct:1000","explain @1")
+        assert [(r["rva"],r["text"]) for r in listed["lines"]]==[(0x1009,"+0x10f0"),(0x1083,"+0x10f0")],listed
+        assert listed==latest and head==home
+        assert focused==third and then==next_page,(mode,focused,third,then,next_page)
+        stale=ask(mode,"calls direct:1000","asm @2 1","explain @1")
+        assert stale[1]["lines"][0]["rva"]==0x1083 and stale[2]==home,stale
+        assert ask(mode,"calls direct:1000","explain @2 12")[1]==home
+        fragment=ask(mode,"explain 1000 12 0 1083")[0]
+        assert "fragment" in fragment["scope"],fragment
+        assert ask(mode,"calls direct:1000","explain 1000 12 0 @2")[1]==fragment
+        assert ask(mode,"explain 1000","next")[1]==middle
+
+
 def main():
     exe = Path(sys.argv[1]).resolve()
     with tempfile.TemporaryDirectory() as tmp:
@@ -234,6 +458,10 @@ def main():
         check_xref_cases(exe, tmp, image)
         check_transfer_flags(exe, tmp, program)
         check_inline_assembly_scope(exe, tmp)
+        check_distinct_direct_calls(exe, tmp)
+        check_explain_direct_call_page(exe, tmp)
+        check_explain_projected_e8_page(exe, tmp)
+        check_focused_prior_copies(exe, tmp)
         check_explain_cases(exe, Path(tmp), program)
 
         def query(*args):
@@ -291,6 +519,16 @@ def main():
         assert rows[0]==query("--asm=entry","--native-limit=1")
         rows[1].pop("next_address",None)
         assert rows[1]==query("--asm=1005","--native-limit=1") and "error" in rows[3]
+        # JSONL must remain valid after a typo at the UTF-8 preview boundary.
+        words = ("a"*47+"é", "b"*46+"界", "c"*45+"🙂", "d"*46+"éz", "e"*49)
+        clipped = ("a"*47, "b"*46, "c"*45, "d"*46+"é", "e"*48)
+        for mode in ("--session", "--session-compact"):
+            commands = "\n".join((*words, "asm entry 1", "")).encode("utf-8")
+            reply = subprocess.run([exe,path,mode], input=commands,
+                                   capture_output=True,check=True)
+            decoded = [json.loads(line) for line in reply.stdout.decode("utf-8").splitlines()]
+            assert decoded[:-1] == [{"error":"unknown session command: "+w} for w in clipped]
+            assert decoded[-1]["lines"][0]["rva"] == 0x1000
         assert rows[2]==query("--explain=1020")
         assert rows[4]==query("--function-asm=1020","--native-limit=1","--native-skip=1")
         assert rows[5]==query("--decompile=1020","--native-limit=2","--native-skip=1")
@@ -308,6 +546,19 @@ def main():
         assert [r["rva"] for r in result["lines"]] == [0x1000, 0x1005, 0x100c], result
         assert result["lines"][0]["text"].startswith("call")
         assert query("--asm=off:200") == result == query("--asm=va:140001000")
+        raw = primary.read_bytes()[0x200:0x208]
+        for mode in ("--session", "--session-compact"):
+            commands = (b"bytes str:0x200..str:0x208 4\nnext\n"
+                        b"bytes wstr:0x200..wstr:0x208 8\n"
+                        b"bytes str:0x200..off:0x208 8\n"
+                        b"bytes str:0x200..rva:0x208 8\n"
+                        b"bytes wstr:0x208..wstr:0x200 8\n")
+            reply = subprocess.run([exe,path,mode],input=commands,capture_output=True,check=True)
+            pages = [json.loads(line) for line in reply.stdout.splitlines()]
+            assert pages[0] == {"bytes":raw[:4].hex(" "), "next_address":"off:0x204..off:0x208"}
+            assert pages[1] == {"bytes":raw[4:].hex(" ")}
+            assert pages[2] == pages[3] == {"bytes":raw.hex(" ")}
+            assert pages[4] == pages[5] == {"error":"invalid byte range; END is exclusive"}
         assert query("--asm=entry", "--native-limit=1")["next_rva"] == 0x1005
         calls = query("--xref=1020")
         assert calls["lines"] == [{"rva": 0x1000, "text": "call"}], calls

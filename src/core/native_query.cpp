@@ -318,7 +318,12 @@ NativeAnswer raw_bytes(const native::Image &image, std::string_view selection, s
     if (split != selection.npos) {
         auto tail = selection.substr(split + 2);
         std::optional<std::uint64_t> n;
-        if (file) n = native::Image::number(tail.starts_with("off:") ? tail.substr(4) : tail);
+        if (file) {
+            // All three prefixes carry a file byte offset, not a character index.
+            if (tail.starts_with("off:") || tail.starts_with("str:") || tail.starts_with("wstr:"))
+                tail.remove_prefix(tail.find(':') + 1);
+            n = native::Image::number(tail);
+        }
         else n = mapped_end(image,tail,static_cast<std::uint32_t>(*start),bytes);
         if (!n || *n <= *start || *n > end) return selection_error("invalid byte range; END is exclusive");
         stop = *n;
@@ -365,17 +370,29 @@ std::string memory_access(const native::Image &image,std::uint32_t ip,std::uint3
 
 NativeAnswer reference_query(const native::Image &image, native::ReferenceIndex &index,
                              const std::filesystem::path &cache, const NativeRequest &request, bool compact) {
-    const auto address=request.location;
+    const bool direct_calls=request.location.starts_with("call:");
+    const auto address=direct_calls ? request.location.substr(5) : request.location;
     if (address=="entry" && !image.has_entry()) return selection_error("image header declares no entry point");
     const bool wide=address.starts_with("wstr:");
     const bool string_hit=wide || address.starts_with("str:");
+    if (direct_calls && string_hit) return selection_error("call: requires a direct code address");
     const auto rva=string_hit ? image.resolve("off:"+std::string(address.substr(wide ? 5 : 4))) : image.resolve(address);
     if (!rva) return address_error(image,address,"invalid xref address (entry, hex RVA, dec:DECIMAL_RVA, va:HEX or off:HEX)");
+    if (direct_calls && image.at(*rva,true).empty())
+        return selection_error("call: requires a direct code address");
     const auto limit=request.limit, skip=request.skip;
     const bool describe_memory=request.describe_memory;
     const auto detail=compact ? native::xref::Detail::Compact : native::xref::Detail::Full;
     if (string_hit) return index.string_uses(image,cache,*rva,wide,limit,skip,detail);
-    auto result = index.find(image, cache, *rva, limit, skip, detail);
+    auto result = index.find(image, cache, *rva, limit, skip, detail,
+                             direct_calls ? native::xref::Selection::DirectCalls : native::xref::Selection::All);
+    if (direct_calls) {
+        // A positive row is an indexed direct call, not a complete
+        // caller listing. The following Explain proves the site's owner
+        // and checks that this exact target still matches its physical E8.
+        if (result.error.empty() && !result.lines.empty()) result.direct_ref_target=*rva;
+        return result;
+    }
     if (!result.limited && result.error.empty() && !address.starts_with("off:"))
         index.slot_uses(image,cache,*rva,limit,skip,result);
     if (std::any_of(result.lines.begin(),result.lines.end(),[](const auto &l){ return l.text == "memory" || l.text == "via-iat"; }) &&
@@ -707,7 +724,8 @@ NativeAnswer query_image(const native::Image &image, const std::filesystem::path
     const auto location=request.location,from=request.from;
     const auto skip=request.skip;
     if (mode == NativeMode::LinearAssembly) return linear_assembly(image, location, limit);
-    std::string_view address = location, reg;
+    const bool direct_prefix=mode==NativeMode::Calls && !request.direct_calls && location.starts_with("direct:");
+    std::string_view address = direct_prefix ? location.substr(7) : location, reg;
     if (mode == NativeMode::Origin) {
         const auto split = address.find(',');
         if (split == address.npos) {
@@ -1030,7 +1048,7 @@ NativeAnswer query_image(const native::Image &image, const std::filesystem::path
         if (mode==NativeMode::Calls || (mode==NativeMode::FunctionAssembly && selected->large_assembly())) {
             if (!flow) flow.emplace(image,gpu);
             const auto *saved=history && start==entry ? history->decoded(*selected) : nullptr;
-            return mode==NativeMode::Calls ? flow->calls({start,end},limit,skip,saved)
+            return mode==NativeMode::Calls ? flow->calls({start,end},limit,skip,saved,request.direct_calls || direct_prefix)
                                            : flow->assembly({start,end},limit,skip,saved);
         }
         if (body && (case_index || !from.empty())) {
@@ -1106,10 +1124,15 @@ NativeAnswer query_image(const native::Image &image, const std::filesystem::path
                 if (whole && body && !listing) history->prepare_other_view(range,*slot);
             }
         }
+        const auto focus=mode==NativeMode::Explain && end &&
+            (request.direct_ref_target || (request.direct_call_owner &&
+             request.direct_call_owner==((std::uint64_t(entry)<<32)|*end))) &&
+            start==entry && from.empty() && !skip && !handler && !case_index && whole && verified &&
+            *rva>=entry && *rva<*end && image.is_elf() ? *rva : UINT32_MAX;
         bool large=false;
         auto result=native::explain_function(image,start,end,mode,limit,skip,recent ? &*slot : nullptr,start!=entry,
                                               whole && mode!=NativeMode::Fields ? &large : nullptr,
-                                              {request.overview && from.empty() && !case_index,request.terse_blocks},listing,
+                                              {request.overview && from.empty() && !case_index,request.terse_blocks,focus,request.direct_ref_target},listing,
                                               history ? &history->helpers : nullptr,
                                               handler && owner && owner->entry==start && owner->begin==start &&
                                               owner->end==end && owner->entry_end==end && mode!=NativeMode::Fields

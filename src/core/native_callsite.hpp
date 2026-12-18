@@ -19,6 +19,10 @@ bool ordered_call_setup(const BodyRow &row);
 const FunctionOp *call_input_copy(const FunctionCode &code,const FunctionOp &producer,const BodyRow &call);
 using RenderStatement=std::string(*)(const Image &,std::uint32_t,const FunctionOp &,bool,bool);
 using RenderUpdate=std::string(*)(const Image &,const FunctionCode &,const BodyRow &,bool);
+// Re-display only physically reaching moves that were on the preceding
+// page of a focused direct-call explanation. No new analysis pass.
+std::string focused_call_copies(const Image &,const FunctionCode &,std::uint32_t,
+                               std::span<const BodyRow *const>);
 struct CallArgumentValues {
     std::array<std::string,6> values;
     unsigned remove_rows=0;
