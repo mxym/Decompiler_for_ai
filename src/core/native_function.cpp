@@ -4135,6 +4135,12 @@ std::string projected_call(const Image &image,const FunctionCode &code,const Bod
             value+=')';
         }
     }
+    // Keep the physical call when its tested nonzero result is read again.
+    // Normal rendering retains the call's existing input evidence and RVA.
+    if (!copy && !expression && (!bound || inferred) && !call.compact_label &&
+        !op.incoming && !op.non_branch_entry && !op.remote_label && !op.loop_head && !read.loop_head &&
+        read.ins.mnemonic==ZYDIS_MNEMONIC_TEST && source.reg.value==ZYDIS_REGISTER_EAX &&
+        eax_nonzero_reaches_copy_or_return(image,code,use.rva+read.ins.length)) return {};
     if (projected_at && op.ins.encoding==ZYDIS_INSTRUCTION_ENCODING_LEGACY &&
         op.ins.opcode_map==ZYDIS_OPCODE_MAP_DEFAULT && op.ins.opcode==0xe8)
         *projected_at=std::prev(it)->first;
@@ -5014,8 +5020,21 @@ void compact_first_uses(const Image &image,const FunctionCode &code,FunctionBody
                 text=projected_call(image,code,call,body.compact_at(id_at(i+1)),false,prepared.values,&projected_at);
             }
             const bool result_used=!text.empty() && text.size()<=80;
-            if (!result_used && prepared.remove_rows)
+            if (!result_used && prepared.remove_rows) {
                 text=render_call_site(image,code,call,true,statement,update_expression,false,prepared.values);
+                // This standalone replacement has no op pointer. Retain the
+                // exact machine CALL anchor, not an address parsed from text.
+                projected_at=UINT32_MAX;
+                const auto site=code.ops.find(call.rva);
+                if (!text.empty() && site!=code.ops.end() && &site->second==call.op) {
+                    const auto &op=site->second;
+                    const auto &ins=op.ins;
+                    if (op.direct && !op.linked() && ins.encoding==ZYDIS_INSTRUCTION_ENCODING_LEGACY &&
+                        ins.opcode_map==ZYDIS_OPCODE_MAP_DEFAULT && ins.opcode==0xe8 && ins.length==5 &&
+                        ins.meta.category==ZYDIS_CATEGORY_CALL && ins.meta.branch_type==ZYDIS_BRANCH_TYPE_NEAR &&
+                        ins.raw.imm[0].is_relative) projected_at=site->first;
+                }
+            }
             if (result_used || (prepared.remove_rows && !text.empty())) {
                 if (call.compact_label) text.insert(0,"L"+hex_rva(call.rva)+": ");
                 bool saved=call.saved_input;
@@ -5035,11 +5054,9 @@ void compact_first_uses(const Image &image,const FunctionCode &code,FunctionBody
                 id=body.rows.size()+body.alternatives.size();
                 body.alternatives.push_back({.rva=call.rva,.kind=BodyRowKind::Text,.saved_input=saved,
                     .indented=call.indented,.op=nullptr,.text=std::move(text)});
-                if (result_used) {
-                    if (projected_at!=UINT32_MAX && id<=UINT32_MAX && body.projected_e8_sites.size()<4096)
-                        body.projected_e8_sites.emplace_back(static_cast<std::uint32_t>(id),projected_at);
-                    ++i;
-                }
+                if (projected_at!=UINT32_MAX && id<=UINT32_MAX && body.projected_e8_sites.size()<4096)
+                    body.projected_e8_sites.emplace_back(static_cast<std::uint32_t>(id),projected_at);
+                if (result_used) ++i;
             }
         }
         const auto &row=body.compact_at(id);

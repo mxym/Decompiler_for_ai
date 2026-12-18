@@ -1,0 +1,9 @@
+# Preserve a call when its tested EAX is read again
+
+This is the small live EAX slice of #25 (historical b9076ee), not its other return, loop, paging or scoring changes. If an ordinary direct call's tested nonzero result is proven to be consumed again, retain the standalone call. Keep existing argument evidence and the original relative E8 identity even if prepared argument rows were consumed and the replacement is a text row. Never use a displayed name or a same-target call as proof of the selected site.
+
+Exact main 6e636e4, GCC 14.2 Release Linux x64. Compare `ctest --test-dir BUILD -R '^native_(callsite|call_inputs|rejoin)$' --output-on-failure`. The tracked callsite test exercises the original navigation, the live EAX branch, an EDX store (dead after the condition), two independent same-target call sites with different inputs, physical `asm @N` and both session modes. It catches the intermediate version that sent a late selected call back to the first page. Target binaries are never executed.
+
+Real libaec.so.0 SHA256 2fe4cf3269ae27f95fa28eb4b3717170609cbfbc2d5ce35e45565eaaa07771f7: at entry +3ba0, send `calls direct:rva:3ba0`, `asm @2 1`, `calls direct:rva:3ba0`, `explain @2 8`, and `next`. The +3bc8 call keeps its target, ESI=1/RDI=arg1 and original address. Separate calls/guards can take one more page at very short limits (three to four one-line pages on the live fixture); this is not an argument-recovery or token claim.
+
+Linux integration with #13 f0dfc93, #29 ce2c2d1 and #30 45157c0 passed seven targeted suites, the added callsite test, ordinary/compact libaec byte parity against this standalone candidate and the frozen LAME check. Test tree before this log: e78393efd2b0c58bdb61092c9454d66764efcae0. No required dependency on those PRs. Windows not run. Revert only this standalone patch to roll back; do not also merge the same part of #25.

@@ -2276,8 +2276,69 @@ def check_masked_entry_bits(exe, root):
                 assert page["lines"] == [{"rva": at, "text": line}] and previous == raw, (page, previous)
 
 
+def check_prepared_live_call_navigation(exe, root):
+    from test_native_elf_split import framed
+
+    def synth(early, live):
+        callee=0x10f0
+        code=bytearray.fromhex('48 83 ec 08')
+        def call():
+            pc=0x1000+len(code)
+            code.extend(b'\xe8'+struct.pack('<i',callee-pc-5))
+            return pc
+        first=None
+        if early:
+            code.extend(bytes.fromhex('bf 11 00 00 00'))
+            first=call()
+        for i in range(1,16):
+            n=i*12
+            code.extend((bytes((0xc7,0x46,n)) if n<128 else b'\xc7\x86'+struct.pack('<i',n))+struct.pack('<I',i))
+        code.extend(bytes.fromhex('bf 09 00 00 00 41 ba 07 00 00 00'))
+        last=call()
+        store = '89 06' if live else '89 16'
+        code.extend(bytes.fromhex(f'85 c0 74 02 {store} 48 83 c4 08 31 c0 c3'))
+        data=framed([(0x1000,code,'44 0e10'),(callee,bytes.fromhex('89 f8 c3'),'')])
+        struct.pack_into('<QQ',data,64+56+32,0x100,0x100)
+        return data,first,last,callee
+
+    path=root/"prepared-live-call-navigation.elf"
+    for early,live in ((False,True),(True,True),(False,False)):
+        data,first,last,callee=synth(early,live)
+        path.write_bytes(data)
+        expected=[first,last] if early else [last]
+        n=len(expected)
+        calls="calls direct:rva:1000"
+        for mode in ("--session","--session-compact"):
+            commands=[calls,f"explain @{n}",calls,f"asm @{n} 1"]
+            if early:
+                commands += [calls,"explain @1",calls,"asm @1 1"]
+            output=subprocess.check_output([exe,path,mode,"--gpu=off"],
+                       input=("\n".join(commands)+"\n").encode())
+            replies=list(map(json.loads,output.splitlines()))
+            assert len(replies)==len(commands) and all("error" not in r for r in replies),replies
+            listed,page,again,raw=replies[:4]
+            assert [r["rva"] for r in listed["lines"]]==expected,listed
+            assert listed["lines"]==again["lines"],again
+            assert raw["lines"][0]["rva"]==last and "call " in text(raw),raw
+            assert page["lines"][0]["rva"]==0x105e,page
+            shown=text(page)
+            assert shown.count(f"sub_{callee:x}(9)")==1,shown
+            assert f"sub_{callee:x}(17)" not in shown,shown
+            invocation = f"sub_{callee:x}(9)"
+            if live:
+                assert invocation in shown.splitlines() and "[rsi]=eax" in shown,shown
+            else:
+                assert invocation not in shown.splitlines() and "[rsi]=edx" in shown,shown
+            if early:
+                _,first_page,_,first_raw=replies[4:]
+                assert first_raw["lines"][0]["rva"]==first and "call " in text(first_raw),first_raw
+                assert f"sub_{callee:x}(17)" in text(first_page),first_page
+                assert f"sub_{callee:x}(9)" not in text(first_page),first_page
+
+
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as tmp:
+        check_prepared_live_call_navigation(Path(sys.argv[1]).resolve(), Path(tmp))
         check(Path(sys.argv[1]).resolve(), Path(tmp))
         check_entry_copies(Path(sys.argv[1]).resolve(), Path(tmp))
         check_local_retry(Path(sys.argv[1]).resolve(), Path(tmp))
