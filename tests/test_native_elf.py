@@ -62,6 +62,57 @@ def framed():
     return data
 
 
+def check_elf_symbol_versions(path, query):
+    def fixture(duplicate_default=False, moved=False):
+        data = image(0x400000)
+        base = 0x400000
+        struct.pack_into("<H", data, 56, 5)
+        struct.pack_into("<H", data, 60, 8)
+        struct.pack_into("<IIQQQQQQ", data, 64+3*56, 1, 4, 0x400, base+0x3000, base+0x3000,
+                         0x300, 0x300, 0x100)
+        struct.pack_into("<IIQQQQQQ", data, 64+4*56, 2, 4, 0x160, base+0x160, base+0x160,
+                         128, 128, 8)
+        dynsym, dynstr, versions, defs = 0x3100, 0x3200, 0x3260, 0x3280
+        names = data[0x600:0x660]
+        name_size = struct.unpack_from("<Q", data, 0x700+5*64+32)[0]
+        names = names[:name_size] + b"OLD\0NEW\0"
+        assert len(names) <= 0x60
+        data[0x600:0x600+len(names)] = names
+        for i, (kind, rva, off, size, link, info, alignment, entry) in enumerate((
+            (11,dynsym,0x500,4*24,5,1,8,24),
+            (3,dynstr,0x600,len(names),0,0,1,0),
+            (0x6fffffff,versions,0x660,8,4,0,2,2),
+            (0x6ffffffd,defs,0x680,56,5,2,4,0)), 4):
+            struct.pack_into("<IIQQQQIIQQ", data, 0x700+i*64, 0,kind,2,base+rva,off,size,link,info,alignment,entry)
+        data[0x500+3*24:0x500+4*24] = data[0x500+2*24:0x500+3*24]
+        struct.pack_into("<QQ", data, 0x500+3*24+8, base+0x1030, 6)
+        struct.pack_into("<HHHH", data, 0x660, 0,1,2 if duplicate_default else 0x8002,3)
+        for j, ver in enumerate((b"OLD", b"NEW")):
+            # Independent ELF hash for the three-byte version names.
+            elf_hash = ver[0]*256 + ver[1]*16 + ver[2]
+            struct.pack_into("<HHHHIIIII", data, 0x680+j*28,
+                             1,0,j+2,1,elf_hash,20,0 if j else 28,names.index(ver),0)
+        tags=((5,base+dynstr),(6,base+dynsym),(10,len(names)),(11,24),
+              (0x6ffffff0,base+versions+int(moved)*2),(0x6ffffffc,base+defs),(0x6ffffffd,2),(0,0))
+        for i,(tag,val) in enumerate(tags):
+            struct.pack_into("<QQ",data,0x160+i*16,tag,val)
+        return data
+
+    path.write_bytes(fixture())
+    for spelling, rva in (("add_tax@OLD",0x1020),("add_tax@NEW",0x1030),("add_tax@@NEW",0x1030)):
+        result=query("--function-asm=sym:"+spelling)
+        assert result["lines"][0]["rva"]==rva, result
+    assert "ambiguous" in query("--function-asm=sym:add_tax",error=True)
+    for spelling in ("add_tax@@OLD","add_tax@UNKNOWN"):
+        assert "invalid or unmapped" in query("--function-asm=sym:"+spelling,error=True)
+    unknown = fixture()
+    struct.pack_into("<I", unknown, 0x700+7*64+4, 1)
+    for data in (fixture(duplicate_default=True),fixture(moved=True),unknown):
+        path.write_bytes(data)
+        assert "invalid or unmapped" in query("--function-asm=sym:add_tax@@NEW",error=True)
+        assert "ambiguous" in query("--function-asm=sym:add_tax",error=True)
+
+
 def check_large_index(path, query):
     from array import array
 
@@ -427,6 +478,7 @@ def check(exe, root):
     check_cleanup_widths(path, query)
     check_unindexed(path, query)
     check_lazy_plt(path, query)
+    check_elf_symbol_versions(path, query)
     check_large_index(path, query)
 
     data = linked()

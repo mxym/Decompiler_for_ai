@@ -49,6 +49,10 @@ struct NativeSymbols {
     bool limited() const { return truncated.load(std::memory_order_relaxed); }
     const NativeSymbols &load(const Image &image);
     const std::vector<std::uint32_t> &entries() const { return starts; }
+    // Only the bounded ELF definition reader writes this before load()
+    // publishes names. Lazy import/slot truncation cannot affect its value.
+    void mark_elf_names_limited() { elf_names_truncated=true; mark_limited(); }
+    bool elf_names_limited() const { return elf_names_truncated; }
     std::optional<std::pair<std::uint32_t,std::uint32_t>> function(std::uint32_t rva) const;
     std::optional<std::uint32_t> resolve(std::string_view name) const;
     // Include aliases and ambiguous spellings. Callers interpreting a
@@ -80,6 +84,7 @@ private:
     std::vector<std::uint32_t> starts;
     std::vector<std::pair<std::string_view,std::uint32_t>> names;
     std::vector<std::uint32_t> by_address;
+    bool elf_names_truncated=false;
     std::vector<std::uint32_t> ambiguous_names;
     std::vector<std::pair<std::uint32_t,std::string_view>> slots;
     std::once_flag slot_once,slot_names_once;
