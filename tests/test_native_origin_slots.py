@@ -280,6 +280,33 @@ def check_immediate_store_lanes(exe, path):
                 assert row["text"].endswith(tail), origin
 
 
+def check_vector_spill_gpr_slices(exe, path):
+    # Whole fixed MOVAPS, then one scalar reload. The source is a physical
+    # bit slice at the store, not the current XMM value or its type.
+    for mid,load,bits in (
+        ("66 0f ef c0", "48 8b 04 24", "0..63"),
+        ("", "48 8b 44 24 08", "64..127"),
+        ("", "8b 44 24 08", None),
+        ("89 4c 24 0c", "48 8b 44 24 08", None),  # partial overwrite
+        ("89 01", "48 8b 44 24 08", None),        # unknown alias
+        ("85 c9 74 04 89 4c 24 0c", "48 8b 44 24 08", None),  # two paths
+    ):
+        body=bytes.fromhex("48 83 ec 18 0f 29 04 24 "+mid+" "+load+" 48 83 c4 18 c3")
+        path.write_bytes(program([b"\xc3",body])[0])
+        load_ip=0x1018+len(bytes.fromhex(mid))
+        at=0x1010+len(body)-5
+        for compact in (False,True):
+            origin, raw = session(exe,path,f"origin {at:x},rax",f"asm {load_ip:x} 1",compact=compact)
+            assert not origin["limited"] and origin["lines"][0]==raw["lines"][0], origin
+            notes=[row for row in origin["lines"] if " at store" in row["text"]]
+            if bits:
+                assert len(origin["lines"])==2 and len(notes)==1, origin
+                assert notes[0]["rva"]==0x1014 and notes[0]["text"].endswith(
+                    f"source: xmm0[{bits}] at store"), origin
+            else:
+                assert not notes, origin
+
+
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as tmp:
         exe = Path(sys.argv[1]).resolve()
@@ -289,4 +316,5 @@ if __name__ == "__main__":
         check_operand_rows(exe, Path(tmp)/"operands.dll")
         check_eax_return_paths(exe, Path(tmp)/"eax-return.dll")
         check_immediate_store_lanes(exe, Path(tmp)/"immediate-lanes.dll")
+        check_vector_spill_gpr_slices(exe, Path(tmp)/"vector-spill.dll")
     print("[PASS] cross-block stack origins, loop stores and helper frame effects")

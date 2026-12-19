@@ -2691,6 +2691,8 @@ NativeAnswer FlowSession::local(FlowRange range, std::uint32_t target, NativeMod
         pos=g.blocks[block].last+1;
     }
     OriginScan source(g.origin);
+    source.report_vector_stack_slice=mode==NativeMode::Origin && !join && reached && function_entry &&
+        g.code.partial.empty() && !g.code.overlapping && !g.code.resume;
     source.expand_returns=true;
     source.report_partial_returns=mode==NativeMode::Origin && same_block_call &&
         state->image.is_elf() && state->image.sysv_abi() &&
