@@ -918,6 +918,7 @@ struct Probe {
     unsigned indirect_return_storage=0;
     unsigned field_exits=0;
     bool narrow_exit=false;
+    bool independent_scalar_exit=false;
     bool input_conflict=false;
     unsigned high_reads=0;
     unsigned low_reads=0;
@@ -937,6 +938,7 @@ struct Probe {
     std::array<State,40> paths{};
     // Only a refinement needs the larger worklist. Keep its storage
     // off the recursive stack and retain a local instruction limit.
+    static constexpr unsigned refined_paths=128;
     std::vector<State> extra_paths;
     std::map<U32,SwitchTable> dispatches;
     unsigned queued=0,next_path=0;
@@ -1128,8 +1130,8 @@ struct Probe {
             if (merge(i,s)) return true;
         }
         if (queued<paths.size()) paths[queued++]=s;
-        else if (refine && queued<96) {
-            if (extra_paths.empty()) extra_paths.reserve(96-paths.size());
+        else if (refine && queued<refined_paths) {
+            if (extra_paths.empty()) extra_paths.reserve(refined_paths-paths.size());
             extra_paths.push_back(s);
             ++queued;
         } else {
@@ -2478,7 +2480,15 @@ struct Probe {
                 }
                 if (!returned && !s.call_results[0])
                     field_exits|=s.field_result&s.stored&~s.passed_addresses;
-                if (s.narrow_values&1u) narrow_exit=true;
+                if (s.narrow_values&1u) {
+                    narrow_exit=true;
+                    // Keep the return and the absence of an escaped
+                    // destination on the same path. An unrelated arm may
+                    // return an unchanged argument or call a helper.
+                    if (!returned && !v.origin && !s.call_results[0] &&
+                        !s.stored && !s.forwarded_stores && !s.passed_addresses)
+                        independent_scalar_exit=true;
+                }
                 if (v.origin>1 && v.bytes==255) {
                     return_entry_pointer=true;
                     indirect_return_storage|=s.passed_addresses&(1u<<(v.origin-1));
@@ -2849,7 +2859,8 @@ struct Probe {
         // Never overrule an explicit alias, an open branch or a named
         // layout. Still require the caller-side checks for open inputs.
         const bool independent_exit=!depth && !unix_abi && !layout && !return_storage &&
-            !returned_inputs && !return_entry_pointer && !uncertain_flow && !input_conflict &&
+            (independent_scalar_exit || (!returned_inputs && !return_entry_pointer)) &&
+            !uncertain_flow && !input_conflict &&
             !unknown_jump && !open_tail && normal_exit &&
             (narrow_exit || !(indirect_return_storage&~field_exits));
         const bool storage_risk=indirect_return_storage && !independent_exit && (!layout || layout->unknown_return);
@@ -3063,9 +3074,13 @@ InputProbe inspect(const Image &image,U32 target,Budget &budget,unsigned depth) 
                 !more.inputs.bounded_body) return more;
         }
     }
-    // Additional dispatch and worklist analysis belongs only to a missed
-    // top-level input proof. A failed retry must preserve the existing
-    // physical evidence. Recursive probes retain the normal hard limits.
+    // A resolved prefix can still require a straight-line caller because
+    // its stack and vector proof stopped at the work limit. Finish that
+    // proof once per target, using the same state merging as other misses.
+    // Never lengthen a speculative leaf or a nested probe.
+    const bool finish_prefix=!depth && !layout && !inferred_leaf && !shared && n==extent &&
+        result.inputs.bounded_body && probe.exhausted && !probe.rejected_flow &&
+        !probe.unknown_jump && !probe.indirect_return_storage;
     // Anonymous functions can exhaust the worklist or lose a middle
     // argument if an earlier helper spends the last target allowance.
     bool forwarded_gap=false;
@@ -3082,8 +3097,9 @@ InputProbe inspect(const Image &image,U32 target,Budget &budget,unsigned depth) 
         !probe.indirect_return_storage && !inferred_leaf &&
         std::all_of(result.inputs.bits.begin(),result.inputs.bits.begin()+result.inputs.count,
                     [](unsigned width){return width!=0;});
-    if (!depth && !image.sysv_abi() && !result.inputs.resolved &&
-        (probe.can_refine || (layout && probe.exhausted) || retry_prefix || forwarded_gap) &&
+    const bool missed=!result.inputs.resolved &&
+        (probe.can_refine || (layout && probe.exhausted) || retry_prefix || forwarded_gap);
+    if (!depth && !image.sysv_abi() && (finish_prefix || missed) &&
         !probe.input_conflict && !probe.inconsistent_decode && !probe.return_storage) {
         Budget extra{budget.nested};
         extra.active[0]=target;
@@ -3101,6 +3117,21 @@ InputProbe inspect(const Image &image,U32 target,Budget &budget,unsigned depth) 
         extended->refine=true;
         extended->remaining=960;
         const auto more=extended->run();
+        if (finish_prefix) {
+            if (extended->inconsistent_decode) return {};
+            // A later read can widen an observed input. Never replace an
+            // earlier GPR with a different class or a weaker observation.
+            bool preserves=more.inputs.count>=result.inputs.count;
+            for (unsigned i=0;i<result.inputs.count;++i)
+                if ((more.inputs.vectors&(1u<<i)) || more.inputs.bits[i]<result.inputs.bits[i]) preserves=false;
+            if (preserves && more.inputs.resolved && !extended->input_conflict &&
+                !extended->unknown_jump && !extended->rejected_flow && !extra.cycles) return more;
+            // A late stack input or an invalid path also invalidates the
+            // short answer. Retain just the original positive evidence.
+            result.inputs.resolved=false;
+            result.inputs.bounded_body=false;
+            return result;
+        }
         if (forwarded_gap) {
             if (!more.inputs.resolved || more.inputs.count!=result.inputs.count) return result;
             for (unsigned i=0;i<result.inputs.count;++i)

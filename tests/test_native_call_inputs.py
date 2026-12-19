@@ -1501,14 +1501,30 @@ def check_bounded_target(exe, path):
     stack_exit = bytes.fromhex("8b 44 24 30 c3")
     sixth_setup = "c7 44 24 28 2a000000"
 
-    def view(early, late, killed=kill, extra="", padding=500):
+    def view(early, late, killed=kill, extra="", padding=500, setup="b9 09000000"):
         body = bytes.fromhex("85 c9 75") + bytes([len(early)]) + early
         body += killed + b"\x90" * padding + late
         entry = 0x1000 + (len(body) + 15) // 16 * 16
-        return pe_call(exe, path, [body], "b9 09000000 " + extra, slots=(0x1000, entry), frame=0x38)
+        return pe_call(exe, path, [body], setup + " " + extra, slots=(0x1000, entry), frame=0x38)
 
     positive = view(narrow_exit, late_exit)
     assert "sub_1000(9)" in positive, positive
+    # A bounded prefix alone needs an isolated, straight-line caller.
+    # Completing the other arm proves the same slot across an earlier
+    # call or a control-flow join. A larger read can change the width.
+    before = "ff 15 10000000 b9 09000000"
+    branch = "85 ff 74 07 b9 09000000 eb 05 b9 0a000000"
+    assert "sub_1000(9)" in view(narrow_exit, late_exit, setup=before)
+    assert "sub_1000(ecx)" in view(narrow_exit, late_exit, setup=branch)
+    assert "sub_1000(u32(9))" in view(narrow_exit, bytes.fromhex("48 89 c8 c3"), setup=before)
+    joins = bytes.fromhex("85 c9 74 01 90") * 47
+    assert "sub_1000(9)" in view(narrow_exit, joins + late_exit, padding=0, setup=before)
+    # A hidden stack read or a bad instruction invalidates the original
+    # prefix even when this caller never visibly prepared another slot.
+    for finish in (stack_exit, bytes.fromhex("0f")):
+        for setup in ("b9 09000000", before, branch):
+            partial = view(narrow_exit, finish, setup=setup)
+            assert "sub_1000(" not in partial and "call +0x1000" in partial, partial
     # A second, larger probe reaches the conversion on the other path.
     # It still has to see the complete path and prove one scalar width.
     mixed = dict(killed=kill_integer+kill_other_xmm, extra="66 0f ef c9")
@@ -1780,6 +1796,21 @@ def check_alternate_returns(exe, path):
         entry = 0x1000 + (len(leaf) + 15) // 16 * 16
         view = pe_call(exe, path, [leaf], "ff 15 10000000 48 89 d9 ba 07000000", slots=(0x1000, entry))
         assert ("sub_1000(rbx,edx=7)" in view) == valid, (other, view)
+
+    # Three independent exits: a helper result after a store, a direct
+    # echo and a scalar. A path with an escaped or conditional destination
+    # cannot provide independent evidence. A real write+echo always wins.
+    for scalar,echo,valid in (("31 c0", "48 89 c8", True),
+                              ("89 c8", "48 89 c8", False),
+                              ("31 c0 48 0f 44 c1", "48 89 c8", False),
+                              ("c7 01 11000000 31 c0", "48 89 c8", False),
+                              ("31 c0", "c7 01 11000000 48 89 c8", False),
+                              ("31 c0 ff e0", "48 89 c8", False)):
+        arms = prefix[len(frame):] + bytes.fromhex(echo) + end
+        leaf = frame + bytes.fromhex("83 fa 01 74") + bytes([len(arms)]) + arms + bytes.fromhex(scalar) + end
+        entry = 0x1000 + (len(leaf) + 15) // 16 * 16
+        out = pe_call(exe, path, [leaf], "ff 15 10000000 48 89 d9 ba 07000000", slots=(0x1000, entry))
+        assert ("sub_1000(rbx,edx=7)" in out) == valid, (scalar, echo, out)
 
 
 def check_return_storage(exe, path):
