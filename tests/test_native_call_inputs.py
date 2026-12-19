@@ -318,6 +318,178 @@ def check_repeated_call_window(exe, path):
         assert focused["lines"][0]["rva"] == raw["lines"][0]["rva"] == site, (focused, raw)
 
 
+def check_stack_probe(exe, path):
+    # Win64 stack probes save RCX and RAX during a page walk. The
+    # allocation in the unwind table must match the code as well.
+    probe = bytes.fromhex("51 50 48 3d 00100000 48 8d 4c 24 18 72 19 48 81 e9 00100000 "
+                          "48 83 09 00 48 2d 00100000 48 3d 00100000 77 e7 "
+                          "48 29 c1 48 83 09 00 58 59 c3")
+    func = bytes.fromhex("b8 28100000") + direct(0xe8, 0x1045, 0x1000) + bytes.fromhex(
+        "48 29 c4 89 c8 01 d0 48 81 c4 28100000 c3")
+    setup = bytes.fromhex("48 83 ec 28 b9 07000000 ba 09000000")
+    caller = setup + direct(0xe8, 0x1060 + len(setup), 0x1040) + bytes.fromhex("48 83 c4 28 c3")
+    data, offsets = program([probe, func, caller])
+    assert offsets == [0x1000, 0x1040, 0x1060]
+    struct.pack_into("<I", data, 0x98 + 16, offsets[-1])
+    section = 0x98 + 240 + 40
+    size, rva, raw, table = struct.unpack_from("<IIII", data, section + 8)
+    info = bytes.fromhex("01 0d 02 00 0d 01 0502")
+    struct.pack_into("<III", data, section + 8, size + len(info), rva, raw + len(info))
+    struct.pack_into("<I", data, table + 12 + 8, rva + size)
+    # Wrong restore, memory mutation, jump into an operand, wrong size.
+    for off, byte in ((0, 0), (len(probe)-2, 0x5a), (25, 1), (14, 0x1a), (0x41, 0x30)):
+        sample = data + info
+        if off:
+            sample[0x200 + off] = byte
+        path.write_bytes(sample)
+        result, = run(exe, path, ["explain 1060"])
+        assert ("sub_1040(7,edx=9)" in text(result)) == (off == 0), (off, result)
+
+
+def check_joined_inputs(exe, path):
+    # A returning call kills the spare slots on both arms. An input
+    # prepared by only one arm is insufficient, as is any path with
+    # additional integer, stack, or vector arguments.
+    leaf = bytes.fromhex("48 83 ec 28 85 c9 74 06 ff 15 20000000 48 83 c4 28 c3")
+    first = bytes.fromhex("b9 07000000")
+    reset = "ff 15 10000000 "
+    for i, (start, second) in enumerate((
+            (reset, "b9 09000000"), (reset, "90"), (reset, "b9 09000000 ba 02000000"),
+            (reset, "b9 09000000 89 44 24 20"), ("", "b9 09000000"),
+            (reset, "b9 09000000 0f 57 c9"))):
+        other = bytes.fromhex(second)
+        setup = bytes.fromhex(start+"85 ff 74") + bytes([len(first)+2]) + first + bytes([0xeb, len(other)]) + other
+        out = pe_call(exe, path, [leaf], setup.hex(), frame=0x38)
+        assert ("sub_1000(ecx)" in out) == (i == 0), (i, out)
+
+
+def check_result_origins(exe, path):
+    # Writing an input before calling an integer reader is different
+    # from echoing that pointer as a possible aggregate result.
+    for i, child in enumerate(("8b 01 83 c0 01 c3", "48 89 c8 c3", "48 89 c8 83 01 01 c3",
+                               "48 8b c1 85 d2 74 02 31 c0 c3")):
+        pre = bytes.fromhex("48 83 ec 28 c7 01 11000000")
+        parent = pre + direct(0xe8, 0x1010+len(pre), 0x1000) + bytes.fromhex("48 83 c4 28 c3")
+        out = pe_call(exe, path, [bytes.fromhex(child), parent], "48 8d 4c 24 30",
+                      slots=(0x1010, 0x1030), frame=0x48)
+        assert ("sub_1010(rsp+48)" in out) == (i == 0), (i, out)
+
+
+def check_leaf_copies(exe, path):
+    # An optimized callee can save its second input in R9 across a
+    # local leaf call. Even a conditional or partial write invalidates
+    # the guarantee. A helper call of unknown provenance cannot supply it.
+    start = bytes.fromhex("48 83 ec 28 49 89 d1 8b 09")
+    finish = bytes.fromhex("41 03 01 48 83 c4 28 c3")
+    for i, code in enumerate(("89 c8", "89 c8 41 b1 00", "89 c8 85 c9 74 03 45 31 c9",
+                              "89 c8 85 c9 44 0f 44 c9", "89 c8 ff 15 10000000")):
+        child = bytes.fromhex(code + " c3")
+        parent = start + direct(0xe8, 0x1010 + len(start), 0x1000) + finish
+        out = pe_call(exe, path, [child, parent], "48 8d 4c 24 30 48 8d 54 24 38",
+                      slots=(0x1010, 0x1030), frame=0x48)
+        assert ("sub_1010(rsp+48,rdx=rsp+56)" in out) == (i == 0), (i, out)
+
+
+def check_partial_sources(exe, path):
+    # A return with stale high bytes is ambiguous. With OR the flags
+    # and upper result bytes must both be killed before dropping R8.
+    for tail, count in (("44 89 c0", 0), ("44 09 c0", 3),
+                        ("44 09 c0 0f b6 c0 85 d2", 2),
+                        ("44 09 c0 0f b6 c0 0f 94 c0", 3),
+                        ("44 09 c0 89 c2 0f b6 c0 85 d2", 3)):
+        leaf = bytes.fromhex("8b 01 85 d2 41 0f 94 c0 " + tail + " c3")
+        out = pe_call(exe, path, [leaf, b"\xc3"] if len(leaf)<=16 else [leaf])
+        call = next((s for s in out.splitlines() if s.startswith("sub_1000(")), "")
+        assert (call.count(",")+1 if call else 0) == count, (tail, out)
+
+
+def check_spilled_results(exe, path):
+    # The first helper is opaque. Its result may be a pointer to the
+    # stored argument even after a spill and a second forwarding helper.
+    # A subsequent integer conversion breaks that chain.
+    prefix = bytes.fromhex("48 83 ec 38 c7 01 11000000 ff 15 40000000")
+    setup = "ff 15 20000000 48 8d 4c 24 30"
+    for copy in ("48 89 c1", "48 89 44 24 28 48 8b 4c 24 28"):
+        for reader in (True, False):
+            child = bytes.fromhex("8b 01 c3" if reader else "48 89 c8 c3")
+            start = prefix + bytes.fromhex(copy)
+            parent = start + direct(0xe8, 0x1010 + len(start), 0x1000) + bytes.fromhex("48 83 c4 38 c3")
+            entry = 0x1010 + (len(parent)+15)//16*16
+            out = pe_call(exe, path, [child, parent], setup, slots=(0x1010, entry), frame=0x48)
+            assert ("sub_1010(rsp+48)" in out) == reader, (copy, reader, out)
+
+
+def check_separate_returns(exe, path):
+    # The helper returns its input on one arm and writes it on the
+    # other. An actual write-and-return must still block both wrappers.
+    for echo in (False, True):
+        last = "48 89 c8" if echo else "31 c0"
+        leaf = bytes.fromhex("85 d2 74 04 48 89 c8 c3 89 11 " + last + " c3")
+        for write in (False, True):
+            start = bytes.fromhex("48 83 ec 28")
+            parent = start + direct(0xe8, 0x1014, 0x1000)
+            if write:
+                parent += bytes.fromhex("c7 00 09000000")
+            parent += bytes.fromhex("48 83 c4 28 c3")
+            entry = 0x1010 + (len(parent)+15)//16*16
+            out = pe_call(exe, path, [leaf, parent], "48 8d 4c 24 30 ba 07000000",
+                          slots=(0x1010, entry), frame=0x48)
+            assert ("sub_1010(" in out) == (not echo and not write), (echo, write, out)
+
+    # If a later write runs only for a null result, no 64-bit copy of
+    # that result can alias the destination. Keep partial tests separate.
+    for i, test in enumerate(("48 85 c0 75", "48 85 db 75", "85 c0 75", "48 85 c0 74")):
+        leaf = bytes.fromhex("48 89 c8 c3")
+        pre = bytes.fromhex("56 53 48 83 ec 28 48 89 ce")
+        parent = pre + direct(0xe8, 0x1010+len(pre), 0x1000)
+        parent += bytes.fromhex("48 89 c3 " + test + " 06 c7 06 01000000 48 89 d8 48 83 c4 28 5b 5e c3")
+        out = pe_call(exe, path, [leaf, parent], "48 8d 4c 24 30", slots=(0x1010, 0x1040), frame=0x48)
+        assert ("sub_1010(" in out) == (i < 2), (test, out)
+
+
+def check_home_cursor(exe, path):
+    # The loop visits exactly the eight bytes spilled from RDX. Reading
+    # one byte past the home or walking away from the boundary must fail.
+    for end in ("18", "19", "10"):
+        loop = bytes.fromhex("48 89 54 24 10 4c 8d 4c 24 10 4c 8d 44 24 " + end +
+                             " 8b 01 41 32 01 49 83 c1 01 4d 39 c1 75 f4 c3")
+        out = pe_call(exe, path, [loop], "48 8d 4c 24 30 48 ba 0100000000000000",
+                      slots=(0x1000, 0x1020), frame=0x48)
+        assert ("sub_1000(rsp+48,rdx=1)" in out) == (end == "18"), (end, out)
+
+
+def check_nested_lifetime_inputs(exe, path):
+    # The complete and base variants share code. A possible hidden VTT
+    # would put the last explicit input in R8. Its survival in the base
+    # must still block a complete interpretation in the wrapper.
+    for clear, extra in ((True, False), (False, False), (True, True)):
+        kill = "45 31 c0" if clear else ""
+        base = bytes.fromhex(f"48 83 ec 28 48 8b 01 85 d2 {kill} ff 10 48 83 c4 28 c3")
+        start = bytes.fromhex("53 57 48 83 ec 28 48 89 cb 89 d7")
+        finish = bytes.fromhex("89 7b 08 48 83 c4 28 5f 5b c3")
+        args = bytes.fromhex("48 83 ec 48 48 8d 4c 24 30 ba 07000000")
+        if extra:
+            args += bytes.fromhex("41 b8 09000000")
+        caller = args + bytes(5) + bytes.fromhex("48 83 c4 48 c3")
+        data, (first, target, entry) = program([base, start + bytes(5) + finish, caller])
+        struct.pack_into("<I", data, 0x98 + 16, entry)
+        for ip, dest in ((target + len(start), first), (entry + len(args), target)):
+            at = 0x200 + ip - 0x1000
+            data[at:at+5] = direct(0xe8, ip, dest)
+        strings = bytearray(4)
+        struct.pack_into("<II", data, 0x8c, len(data), 4)
+        for name, ip in (("Base", first), ("Item", target)):
+            for variant in (1, 2):
+                data.extend(struct.pack("<IIIhHBB", 0, len(strings), ip-0x1000, 1, 0x20, 2, 0))
+                strings.extend(f"_ZN4{name}C{variant}Ej".encode() + b"\0")
+        struct.pack_into("<I", strings, 0, len(strings))
+        path.write_bytes(data + strings)
+        command = f"explain {entry:x} 32"
+        result, _, repeat = run(exe, path, [command, f"explain {target:x} 32", command])
+        assert result == repeat
+        assert (f"sub_{target:x}(" in text(result)) == (clear and not extra), (clear, extra, result)
+
+
 def check_recursive_and_atomic(exe, path):
     # The same entry called recursively is independently read as a
     # two-slot function. A call to its interior cannot use that proof.
@@ -346,14 +518,25 @@ def check_recursive_and_atomic(exe, path):
         for actual, normal in ((selected, expected), (after, following)):
             assert actual["lines"] == normal["lines"] and actual.get("next_skip") == normal.get("next_skip"), actual
 
-    for op in ("f0 01 11", "f0 0f c1 11", "f0 29 51 08"):
+    # The expected value in EAX/RAX must be defined before CMPXCHG.
+    for op in ("f0 01 11", "f0 0f c1 11", "f0 29 51 08", "31 c0 f0 0f b1 11 0f 94 c0",
+               "48 8b 01 f0 48 0f b1 11 75 f9"):
         view = pe_call(exe, path, [bytes.fromhex(op + " 31 c0 c3"), b"\xc3"],
                        "48 8d 4c 24 10 ba 07000000")
         assert "sub_1000(" in view, view
-    for op in ("f0 01 54 24 28", "f0 01 11 48 89 c8", "f0 0f b1 11"):
+    for op in ("f0 01 54 24 28", "f0 01 11 48 89 c8", "f0 0f b1 11", "31 c0 f0 0f b1 54 24 10"):
         view = pe_call(exe, path, [bytes.fromhex(op + " c3"), b"\xc3"],
                        "48 8d 4c 24 10 ba 07000000")
         assert "sub_1000(" not in view, view
+
+
+def check_thread_loads(exe, path):
+    # Load through GS with a constant or an address input. A frame
+    # coordinate with a segment base or a segment store is not a load.
+    for i, op in enumerate(("65 48 8b 04 25 30000000 03 01", "65 67 48 8b 01",
+                            "65 48 8b 04 24 03 01", "65 48 89 04 25 30000000 03 01")):
+        out = pe_call(exe, path, [bytes.fromhex(op + " c3"), b"\xc3"], "48 8d 4c 24 10")
+        assert ("sub_1000(" in out) == (i < 2), (op, out)
 
 
 def check_vector_parts(exe, path):
@@ -1034,7 +1217,17 @@ if __name__ == "__main__":
         check_fresh_setup(exe, root / "prepared.dll")
         check_peer_setups(exe, root / "peers.dll")
         check_repeated_call_window(exe, root / "repeated.dll")
+        check_stack_probe(exe, root / "stack-probe.dll")
+        check_joined_inputs(exe, root / "joins.dll")
+        check_result_origins(exe, root / "result-origins.dll")
+        check_leaf_copies(exe, root / "leaf-copies.dll")
+        check_partial_sources(exe, root / "partial-sources.dll")
+        check_spilled_results(exe, root / "spilled-results.dll")
+        check_separate_returns(exe, root / "separate-returns.dll")
+        check_home_cursor(exe, root / "cursor.dll")
+        check_nested_lifetime_inputs(exe, root / "base.dll")
         check_recursive_and_atomic(exe, root / "recursive.dll")
+        check_thread_loads(exe, root / "thread-loads.dll")
         check_vector_parts(exe, root / "vector.dll")
         check_cleanup_inputs(exe, root / "cleanup.dll")
         check_forwarding(exe, root / "forwarding.dll")

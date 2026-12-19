@@ -1137,6 +1137,7 @@ class CallDefinitions {
     std::vector<Edge> edges;
     bool indexed=false;
     unsigned total=1024,remaining=0,call_checks=16;
+    unsigned join_work=128;
 
     void index_edges() {
         if (indexed) return;
@@ -1279,103 +1280,166 @@ class CallDefinitions {
 
 public:
     CallDefinitions(const Image &image,const FunctionCode &code,U32 entry) : image(image),code(code),entry(entry) {}
-    // An intervening call kills spare volatile slots. At a separate block
-    // entered only by a branch, also require this reset at a verified call
-    // to the same target. Never cross a join to collect missing arguments.
-    bool fresh_setup(Iter at,const CallInputs &layout,U32 target,unsigned &lookups,
-                     std::optional<bool> &peer_support) const {
+    struct Setup {
+        unsigned supplied=0,full_writes=0,buffer_sources=0;
+        std::int64_t low=INT64_MAX,high=0,base=INT64_MAX;
+        bool complete(unsigned count) const {
+            return supplied==(1u<<count)-1 && (!high || (base<=low && high-base<=8));
+        }
+    };
+    // Only writes to a local buffer passed by address may extend beyond
+    // the home space. Keep this information separate for each predecessor.
+    bool setup_step(const FunctionOp &op,const CallInputs &layout,bool trial,Setup &writes) const {
+        auto &[supplied,full_writes,buffer_sources,low,high,base]=writes;
+        const auto args=slots(image);
+        const auto &ins=op.ins;
+        if (address_hint(ins)) return true;
+        if (!visible_data(ins) || (ins.attributes&(ZYDIS_ATTRIB_HAS_LOCK|ZYDIS_ATTRIB_HAS_SEGMENT))) return false;
+        const auto m=ins.mnemonic;
+        if (m==ZYDIS_MNEMONIC_TEST || m==ZYDIS_MNEMONIC_CMP) return true;
+        // Jcc only reads flags on this fallthrough. LOOP also writes
+        // the count register, which may be the first argument.
+        if (ins.meta.category==ZYDIS_CATEGORY_COND_BR && ins.raw.imm[0].is_relative &&
+            ins.mnemonic!=ZYDIS_MNEMONIC_XBEGIN &&
+            ins.mnemonic!=ZYDIS_MNEMONIC_LOOP && ins.mnemonic!=ZYDIS_MNEMONIC_LOOPE &&
+            ins.mnemonic!=ZYDIS_MNEMONIC_LOOPNE) return true;
+        // Address arithmetic in a scratch register cannot populate an
+        // extra slot. One-operand IMUL writes the implicit RDX:RAX pair.
+        if (trial && (m==ZYDIS_MNEMONIC_ADD || m==ZYDIS_MNEMONIC_SUB || m==ZYDIS_MNEMONIC_INC ||
+                      m==ZYDIS_MNEMONIC_DEC || m==ZYDIS_MNEMONIC_AND || m==ZYDIS_MNEMONIC_OR ||
+                      m==ZYDIS_MNEMONIC_SHL || m==ZYDIS_MNEMONIC_SHR || m==ZYDIS_MNEMONIC_SAR ||
+                      (m==ZYDIS_MNEMONIC_IMUL && ins.operand_count_visible>=2) ||
+                      ins.meta.category==ZYDIS_CATEGORY_CMOV || ins.meta.category==ZYDIS_CATEGORY_SETCC) &&
+            ins.operand_count_visible && op.ops[0].type==ZYDIS_OPERAND_TYPE_REGISTER) {
+            const auto reg=full(op.ops[0].reg.value);
+            return bit(reg) && reg!=ZYDIS_REGISTER_RSP && std::ranges::find(args,reg)==args.end();
+        }
+        if (ins.operand_count_visible!=2 || (m!=ZYDIS_MNEMONIC_MOV && m!=ZYDIS_MNEMONIC_LEA &&
+            m!=ZYDIS_MNEMONIC_MOVZX && m!=ZYDIS_MNEMONIC_MOVSX && m!=ZYDIS_MNEMONIC_MOVSXD &&
+            !zero(op))) return false;
+        const auto &dst=op.ops[0],&src=op.ops[1];
+        if (trial && dst.type==ZYDIS_OPERAND_TYPE_MEMORY && m==ZYDIS_MNEMONIC_MOV) {
+            if (dst.mem.base==ZYDIS_REGISTER_RSP) {
+                const auto off=dst.mem.disp.value;
+                if (!frame_slot(dst,ins.address_width) || off<0 || off>4096 || !dst.size || dst.size>64)
+                    return false;
+                if (off+dst.size/8>32) {
+                    if (off<40) return false;
+                    low=std::min(low,off);
+                    high=std::max(high,off+dst.size/8);
+                    if (src.type==ZYDIS_OPERAND_TYPE_REGISTER) buffer_sources|=bit(src.reg.value);
+                }
+            } else if (!win64_nonvolatile_gpr(dst.mem.base) || dst.mem.base==ZYDIS_REGISTER_RBP ||
+                       dst.mem.index!=ZYDIS_REGISTER_NONE) return false;
+            return true;
+        }
+        if (dst.type!=ZYDIS_OPERAND_TYPE_REGISTER || !bit(dst.reg.value) ||
+            full(dst.reg.value)==ZYDIS_REGISTER_RSP ||
+            (dst.reg.value>=ZYDIS_REGISTER_AH && dst.reg.value<=ZYDIS_REGISTER_BH)) return false;
+        const auto reg=full(dst.reg.value);
+        const auto found=std::ranges::find(args,reg);
+        if (found==args.end()) return true;
+        const unsigned i=static_cast<unsigned>(found-args.begin());
+        if (i>=layout.count || !layout.bits[i]) return false;
+        if (supplied&(1u<<i)) {
+            // A constant staged through a register into a local buffer
+            // is not the argument when a later full write replaces it.
+            if (!(buffer_sources&full_writes&bit(reg)) || m!=ZYDIS_MNEMONIC_MOV ||
+                src.type!=ZYDIS_OPERAND_TYPE_IMMEDIATE) return false;
+            buffer_sources&=~bit(reg);
+            return true;
+        }
+        if (dst.size<layout.bits[i] && dst.size!=32) return false;
+        if (dst.size>=32) full_writes|=bit(reg);
+        buffer_sources&=~bit(reg);
+        if (!zero(op) && src.type==ZYDIS_OPERAND_TYPE_REGISTER &&
+            !win64_nonvolatile_gpr(full(src.reg.value)) && full(src.reg.value)!=ZYDIS_REGISTER_RAX)
+            return false;
+        if (trial && m==ZYDIS_MNEMONIC_LEA && dst.size==64 && ins.address_width==64 &&
+            src.type==ZYDIS_OPERAND_TYPE_MEMORY && src.mem.type==ZYDIS_MEMOP_TYPE_AGEN &&
+            src.mem.base==ZYDIS_REGISTER_RSP && src.mem.index==ZYDIS_REGISTER_NONE &&
+            src.mem.disp.value>=40 && src.mem.disp.value<=4096) base=src.mem.disp.value;
+        supplied|=1u<<i;
+        return true;
+    }
+
+    // A returning call invalidates spare volatile inputs. When a branch
+    // splits the setup, require a complete setup on *each* incoming path.
+    // Never union positions from two different paths.
+    bool fresh_setup(Iter call,const CallInputs &layout,U32 target,unsigned &lookups,
+                     std::optional<bool> &peer_support) {
         if (image.sysv_abi() || code.fragment || code.inferred || !layout.count ||
             layout.count>std::size(win)) return false;
         const bool trial=layout.caller_trial && layout.count<std::size(win) && code.partial.empty();
         if (code.windowed ? !trial : !code.bound || code.resume_rva || code.ops.begin()->first!=entry)
             return false;
-        const auto args=slots(image);
-        const auto need=(1u<<layout.count)-1;
-        unsigned supplied=0;
-        std::int64_t low=INT64_MAX,high=0,base=INT64_MAX;
-        unsigned full_writes=0,buffer_sources=0;
-        // A store beyond home space may be an outgoing stack argument.
-        // Only admit a small local buffer whose address is passed here.
-        const auto complete=[&] {
-            return supplied==need && (!high || (base<=low && high-base<=8));
+        const auto confirmed=[&] {
+            if (!peer_support) {
+                if (!lookups) return false;
+                --lookups;
+                const auto peers=win64_call_peers(image,target);
+                peer_support=peers.supports(layout.count) && (peers.fresh&(1u<<layout.count));
+            }
+            return *peer_support;
         };
-        for (unsigned n=0;n<12;++n) {
-            const auto &current=at->second;
-            if (current.non_branch_entry || current.remote_label) return false;
-            if (current.incoming) {
-                if (!trial || !complete() || fallthrough(at)) return false;
-                if (!peer_support) {
-                    if (!lookups) return false;
-                    --lookups;
-                    const auto peers=win64_call_peers(image,target);
-                    peer_support=peers.supports(layout.count) && (peers.fresh&(1u<<layout.count));
-                }
-                return *peer_support;
-            }
-            if (!fallthrough(at)) return false;
-            const auto &[ip,op]=*--at;
-            const auto &ins=op.ins;
-            if (ins.meta.category==ZYDIS_CATEGORY_CALL)
-                return complete() && ins.meta.branch_type==ZYDIS_BRANCH_TYPE_NEAR &&
-                       !op.linked() && !op.no_return && (!op.direct || *op.direct!=ip+ins.length);
-            if (address_hint(ins)) continue;
-            if (!visible_data(ins) || (ins.attributes&(ZYDIS_ATTRIB_HAS_LOCK|ZYDIS_ATTRIB_HAS_SEGMENT))) return false;
-            const auto m=ins.mnemonic;
-            if (m==ZYDIS_MNEMONIC_TEST || m==ZYDIS_MNEMONIC_CMP) continue;
-            // Jcc only reads flags on this fallthrough. LOOP also writes
-            // the count register, which may be the first argument.
-            if (ins.meta.category==ZYDIS_CATEGORY_COND_BR && ins.raw.imm[0].is_relative &&
-                ins.mnemonic!=ZYDIS_MNEMONIC_XBEGIN &&
-                ins.mnemonic!=ZYDIS_MNEMONIC_LOOP && ins.mnemonic!=ZYDIS_MNEMONIC_LOOPE &&
-                ins.mnemonic!=ZYDIS_MNEMONIC_LOOPNE) continue;
-            if (ins.operand_count_visible!=2 || (m!=ZYDIS_MNEMONIC_MOV && m!=ZYDIS_MNEMONIC_LEA &&
-                m!=ZYDIS_MNEMONIC_MOVZX && m!=ZYDIS_MNEMONIC_MOVSX && m!=ZYDIS_MNEMONIC_MOVSXD &&
-                !zero(op))) return false;
-            const auto &dst=op.ops[0],&src=op.ops[1];
-            if (trial && dst.type==ZYDIS_OPERAND_TYPE_MEMORY && m==ZYDIS_MNEMONIC_MOV) {
-                if (dst.mem.base==ZYDIS_REGISTER_RSP) {
-                    const auto off=dst.mem.disp.value;
-                    if (!frame_slot(dst,ins.address_width) || off<0 || off>4096 || !dst.size || dst.size>64)
-                        return false;
-                    if (off+dst.size/8>32) {
-                        if (off<40) return false;
-                        low=std::min(low,off);
-                        high=std::max(high,off+dst.size/8);
-                        if (src.type==ZYDIS_OPERAND_TYPE_REGISTER) buffer_sources|=bit(src.reg.value);
+        unsigned work=56;
+        const auto scan=[&](auto &self,Iter at,Setup writes,unsigned left,bool joined) -> bool {
+            while (left-- && work) {
+                --work;
+                const auto &current=at->second;
+                if (current.non_branch_entry || current.remote_label) return false;
+                const bool falls=fallthrough(at);
+                if (current.incoming) {
+                    if (!trial) return false;
+                    if (!joined && !falls && writes.complete(layout.count) && confirmed()) return true;
+                    if (code.windowed || at==code.ops.begin() || !join_work) return false;
+                    unsigned count=0;
+                    for (auto edge=edges_into(at->first);edge!=edges.end() && edge->to==at->first;++edge) {
+                        if (!left || !join_work) return false;
+                        --join_work;
+                        const auto from=code.ops.find(edge->from);
+                        if (from==code.ops.end() || from->first>=at->first ||
+                            from->second.direct!=at->first || !from->second.ins.raw.imm[0].is_relative ||
+                            (from->second.ins.mnemonic!=ZYDIS_MNEMONIC_JMP &&
+                             !setup_step(from->second,layout,true,writes)) ||
+                            !self(self,from,writes,left,true)) return false;
+                        count+=edge->count;
                     }
-                } else if (!win64_nonvolatile_gpr(dst.mem.base) || dst.mem.base==ZYDIS_REGISTER_RBP ||
-                           dst.mem.index!=ZYDIS_REGISTER_NONE) return false;
-                continue;
+                    if (count!=current.incoming) return false;
+                    if (!falls) return true;
+                    joined=true;
+                }
+                if (!falls) return false;
+                const auto &[ip,op]=*--at;
+                const auto &ins=op.ins;
+                if (ins.meta.category==ZYDIS_CATEGORY_CALL)
+                    return writes.complete(layout.count) && ins.meta.branch_type==ZYDIS_BRANCH_TYPE_NEAR &&
+                        !op.linked() && !op.no_return && (!op.direct || *op.direct!=ip+ins.length);
+                // A first call has no local reset. A separately verified
+                // reset can corroborate an explicit, straight-line setup
+                // beginning at a private, aligned Win64 allocation.
+                if (trial && !joined && !code.windowed && ins.mnemonic==ZYDIS_MNEMONIC_SUB &&
+                    ins.operand_count_visible==2 && op.ops[0].type==ZYDIS_OPERAND_TYPE_REGISTER &&
+                    op.ops[0].reg.value==ZYDIS_REGISTER_RSP && op.ops[1].type==ZYDIS_OPERAND_TYPE_IMMEDIATE &&
+                    op.ops[1].imm.value.s>=32 && op.ops[1].imm.value.s<=4096 && writes.complete(layout.count) &&
+                    !op.incoming && !op.non_branch_entry && ip-entry<=32) {
+                    auto next=entry;
+                    unsigned depth=0;
+                    for (auto it=code.ops.begin();it!=at;++it) {
+                        const auto &[addr,step]=*it;
+                        if (addr!=next || step.incoming || step.non_branch_entry ||
+                            step.ins.mnemonic!=ZYDIS_MNEMONIC_PUSH || step.ops[0].type!=ZYDIS_OPERAND_TYPE_REGISTER ||
+                            !win64_nonvolatile_gpr(step.ops[0].reg.value)) return false;
+                        next+=step.ins.length;
+                        depth+=8;
+                    }
+                    return next==ip && (depth+op.ops[1].imm.value.u)%16==8 && confirmed();
+                }
+                if (!setup_step(op,layout,trial,writes)) return false;
             }
-            if (dst.type!=ZYDIS_OPERAND_TYPE_REGISTER || !bit(dst.reg.value) ||
-                full(dst.reg.value)==ZYDIS_REGISTER_RSP ||
-                (dst.reg.value>=ZYDIS_REGISTER_AH && dst.reg.value<=ZYDIS_REGISTER_BH)) return false;
-            const auto reg=full(dst.reg.value);
-            const auto found=std::ranges::find(args,reg);
-            if (found==args.end()) continue;
-            const unsigned i=static_cast<unsigned>(found-args.begin());
-            if (i>=layout.count || !layout.bits[i]) return false;
-            if (supplied&(1u<<i)) {
-                // A constant staged through a register into a local buffer
-                // is not the argument when a later full write replaces it.
-                if (!(buffer_sources&full_writes&bit(reg)) || m!=ZYDIS_MNEMONIC_MOV ||
-                    src.type!=ZYDIS_OPERAND_TYPE_IMMEDIATE) return false;
-                buffer_sources&=~bit(reg);
-                continue;
-            }
-            if (dst.size<layout.bits[i] && dst.size!=32) return false;
-            if (dst.size>=32) full_writes|=bit(reg);
-            buffer_sources&=~bit(reg);
-            if (!zero(op) && src.type==ZYDIS_OPERAND_TYPE_REGISTER &&
-                !win64_nonvolatile_gpr(full(src.reg.value)) && full(src.reg.value)!=ZYDIS_REGISTER_RAX)
-                return false;
-            if (trial && m==ZYDIS_MNEMONIC_LEA && dst.size==64 && ins.address_width==64 &&
-                src.type==ZYDIS_OPERAND_TYPE_MEMORY && src.mem.type==ZYDIS_MEMOP_TYPE_AGEN &&
-                src.mem.base==ZYDIS_REGISTER_RSP && src.mem.index==ZYDIS_REGISTER_NONE &&
-                src.mem.disp.value>=40 && src.mem.disp.value<=4096) base=src.mem.disp.value;
-            supplied|=1u<<i;
-        }
-        return false;
+            return false;
+        };
+        return scan(scan,call,{},trial ? 20u : 12u,false);
     }
 
     // For a first call with no register assignments, a trailing unused
@@ -1756,8 +1820,10 @@ void observed_calls(const Image &image,FunctionCode &code,FunctionBody &body,U32
         site.observed=true;
         site.prepared=definitions.prepared(call,input,args);
         const bool open_caller=!code.partial.empty() || code.windowed || code.fragment;
-        const bool fresh=(input.caller_trial || (input.encoded && input.resolved && input.count &&
-            ((open_caller && input.count<args.size()) || (input.required&~site.prepared)))) &&
+        const bool fresh=(input.caller_trial || (input.resolved && input.count &&
+            ((open_caller && input.count<args.size() && (input.encoded ||
+                (input.corroborate && !input.bounded_body && !input.required))) ||
+             (input.encoded && (input.required&~site.prepared))))) &&
             definitions.fresh_setup(call,input,*op.direct,peer_checks,saved->second.peer_support);
         if (!sites && !fresh) continue;
         if (fresh) site.prepared|=input.required;

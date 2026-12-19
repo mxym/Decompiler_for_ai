@@ -618,6 +618,14 @@ struct InputProbe {
     unsigned returned=0;
     CallEnd end=CallEnd::Returns;
     bool frame_only=false;
+    // Entry pointers which can reach RAX through a helper, in addition
+    // to the explicit aliases in returned. No body means no exclusion.
+    unsigned possible_returns=~0u;
+    // Entry slots with a write and a return on separate observed paths.
+    // Never join the two into a hidden-result witness in a wrapper.
+    unsigned separate=0;
+    // Volatile GPRs never modified on any path of a verified local leaf.
+    unsigned untouched=0;
 };
 
 struct Budget {
@@ -631,6 +639,83 @@ struct Budget {
     unsigned cycles=0;
 };
 InputProbe inspect(const Image &image,U32 target,Budget &budget,unsigned depth);
+
+// Recognize stack helpers by their register effects, independently of
+// symbol names. Both scratch registers are saved, all branches stay
+// inside the page walk, and only a read or an identity OR touches memory.
+bool preserving_stack_helper(const Image &image,U32 target) {
+    auto code=image.at(target,true);
+    code=code.first(std::min<std::size_t>(code.size(),96));
+    std::array<bool,96> starts{},destinations{};
+    constexpr Reg saves[]={ZYDIS_REGISTER_RCX,ZYDIS_REGISTER_RAX};
+    unsigned off=0,saved=0,begin=0;
+    bool touch=false,restoring=false,back_edge=false;
+    while (off<code.size()) {
+        Ins ins;
+        Operand ops[ZYDIS_MAX_OPERAND_COUNT_VISIBLE];
+        if (!intel_decoder().read(code.subspan(off),ins,ops) || ins.address_width!=64 ||
+            (ins.attributes&(ZYDIS_ATTRIB_HAS_LOCK|ZYDIS_ATTRIB_HAS_SEGMENT))) return false;
+        const auto m=ins.mnemonic;
+        const auto at=off;
+        off+=ins.length;
+        const auto reg=[&](unsigned i,Reg expected) {
+            return i<ins.operand_count_visible && ops[i].type==ZYDIS_OPERAND_TYPE_REGISTER &&
+                ops[i].reg.value==expected;
+        };
+        if (m==ZYDIS_MNEMONIC_RET) {
+            return restoring && !saved && !ins.operand_count_visible && ins.operand_width==64 &&
+                ins.meta.branch_type==ZYDIS_BRANCH_TYPE_NEAR && image.contiguous_code(target,off) &&
+                image.readonly_section(target,off,true);
+        }
+        if (m==ZYDIS_MNEMONIC_NOP || m==ZYDIS_MNEMONIC_ENDBR64) continue;
+        if (restoring) {
+            if (!saved || m!=ZYDIS_MNEMONIC_POP || !reg(0,saves[saved-1])) return false;
+            --saved;
+            continue;
+        }
+        if (saved<std::size(saves)) {
+            if (m!=ZYDIS_MNEMONIC_PUSH || !reg(0,saves[saved])) return false;
+            ++saved;
+            continue;
+        }
+        if (m==ZYDIS_MNEMONIC_CMP && reg(0,ZYDIS_REGISTER_RAX) &&
+            ops[1].type==ZYDIS_OPERAND_TYPE_IMMEDIATE) {
+            starts[at]=true;
+            continue;
+        }
+        if (!begin) {
+            if (m!=ZYDIS_MNEMONIC_LEA || !reg(0,ZYDIS_REGISTER_RCX) ||
+                ops[1].type!=ZYDIS_OPERAND_TYPE_MEMORY || ops[1].mem.base!=ZYDIS_REGISTER_RSP ||
+                ops[1].mem.index!=ZYDIS_REGISTER_NONE || ops[1].mem.disp.value!=24) return false;
+            begin=off;
+            continue;
+        }
+        starts[at]=true;
+        if (m==ZYDIS_MNEMONIC_POP && reg(0,saves[saved-1])) {
+            if (!touch || !back_edge) return false;
+            for (unsigned i=begin;i<destinations.size();++i)
+                if (destinations[i] && !starts[i]) return false;
+            restoring=true;
+            --saved;
+        } else if (ins.meta.category==ZYDIS_CATEGORY_COND_BR && ins.raw.imm[0].is_relative &&
+                   ins.cpu_flags && ins.cpu_flags->tested) {
+            const auto to=std::int64_t(off)+ins.raw.imm[0].value.s;
+            if (to<begin || to>=std::int64_t(code.size())) return false;
+            destinations[to]=true;
+            back_edge|=to<at;
+        } else if (m==ZYDIS_MNEMONIC_SUB && (reg(0,ZYDIS_REGISTER_RAX) || reg(0,ZYDIS_REGISTER_RCX)) &&
+                   (ops[1].type==ZYDIS_OPERAND_TYPE_IMMEDIATE || reg(1,ZYDIS_REGISTER_RAX))) {
+            continue;
+        } else if ((m==ZYDIS_MNEMONIC_TEST || (m==ZYDIS_MNEMONIC_OR &&
+                    ops[1].type==ZYDIS_OPERAND_TYPE_IMMEDIATE && !ops[1].imm.value.u)) &&
+                   ops[0].type==ZYDIS_OPERAND_TYPE_MEMORY && ops[0].mem.base==ZYDIS_REGISTER_RCX &&
+                   ops[0].mem.index==ZYDIS_REGISTER_NONE && !ops[0].mem.disp.value &&
+                   (ops[1].type==ZYDIS_OPERAND_TYPE_IMMEDIATE || reg(1,ZYDIS_REGISTER_RAX) ||
+                    reg(1,ZYDIS_REGISTER_RCX))) touch=true;
+        else return false;
+    }
+    return false;
+}
 
 struct Probe {
     static constexpr unsigned win[]={1,2,8,9},sysv[]={7,6,2,1,8,9};
@@ -661,6 +746,8 @@ struct Probe {
     struct Spill {
         int at=0;
         std::uint16_t inputs=0;
+        std::uint16_t result=0;
+        explicit operator bool() const {return inputs || result;}
         bool operator==(const Spill &) const=default;
     };
     struct State {
@@ -682,13 +769,20 @@ struct Probe {
         // These writes count only when a return alias can be traced.
         unsigned forwarded_stores=0;
         unsigned passed_addresses=0;
-        unsigned return_values=0;
+        // A nonzero entry identifies a call result. Bit zero is a tag
+        // (RAX is never an argument slot). Other bits identify the input
+        // addresses that particular call could pass back to us.
+        std::array<std::uint16_t,16> call_results{};
+        // Exact copies of the last call result, for tests against NULL
+        // and for keeping mutually exclusive helper effects separate.
+        std::uint16_t copies=0,separate=0;
         unsigned narrow_values=0;
         bool operator==(const State &) const=default;
     };
 
     std::array<unsigned,16> reads{};
     unsigned initial_args=0;
+    unsigned untouched=0;
     unsigned nonvolatile=0;
     unsigned frontier=0;
     unsigned surviving_inputs=0;
@@ -699,7 +793,9 @@ struct Probe {
     bool exit_seen=false;
     bool normal_exit=false;
     unsigned stored_inputs=0;
+    unsigned direct_stores=0;
     unsigned returned_inputs=0;
+    unsigned possible_returns=0;
     bool return_storage=false;
     bool uncertain_return=false;
     bool return_entry_pointer=false;
@@ -715,7 +811,7 @@ struct Probe {
     // Separate initial-path evidence; the legacy aggregate remains unchanged.
     unsigned cutoff_read32=0;
     bool local_cutoff=false;
-    bool refine=false,can_refine=false;
+    bool refine=false,can_refine=false,exhausted=false,unknown_jump=false;
     unsigned forwarded32=0,forwarded64=0;
     unsigned displaced=0;
     U32 unwind_after=0;
@@ -729,6 +825,7 @@ struct Probe {
     std::map<U32,SwitchTable> dispatches;
     unsigned queued=0;
     std::array<std::uint64_t,limit/64> starts{},covered{};
+    std::array<std::uint64_t,limit/64> scheduled{};
     std::array<int,limit> stack_at;
 
     Probe(const Image &im,std::span<const std::uint8_t> data,U32 target,unsigned length,Budget &work,
@@ -737,6 +834,7 @@ struct Probe {
         bytes(data),base(target),extent(length),budget(work),depth(level),layout(prototype),leaf_only(inferred_leaf),shared_lifetime(lifetime_alias),possible_handler(has_handler) {
         auto &entry=paths[queued++];
         for (auto reg:slots) initial_args|=1u<<reg;
+        if (depth && !unix_abi) untouched=initial_args|(3u<<10);
         nonvolatile=(1u<<3)|(1u<<5)|(0xfu<<12);
         if (!unix_abi) nonvolatile|=3u<<6;
         // RAX, R10 and R11 can carry nonstandard live inputs. SysV AL
@@ -801,6 +899,7 @@ struct Probe {
         return i<paths.size() ? paths[i] : extra_paths[i-paths.size()];
     }
     bool schedule(const State &s) {
+        if (s.off>=bytes.size()) return false;
         for (unsigned i=0;i<queued;++i) {
             const auto &old=path(i);
             if (old.off!=s.off) continue;
@@ -813,9 +912,11 @@ struct Probe {
             extra_paths.push_back(s);
             ++queued;
         } else {
-            can_refine|=layout!=nullptr;
+            exhausted=true;
             undecoded(s,true);
+            return true;
         }
+        scheduled[s.off/64]|=std::uint64_t{1}<<(s.off%64);
         return true;
     }
     // A verified local switch is neither a tail call nor an escape of
@@ -948,23 +1049,24 @@ struct Probe {
         const auto origin=value.origin && value.bytes==255 ? 1u<<(value.origin-1) : 0;
         return (origin|s.aliases[id])&initial_args;
     }
-    static unsigned saved_at(const State &s,int at) {
-        if (!s.saved_count) return 0;
-        for (const auto &slot:s.saved) if (slot.inputs && slot.at==at) return slot.inputs;
-        return 0;
+    static Spill saved_at(const State &s,int at) {
+        if (!s.saved_count) return {};
+        for (const auto &slot:s.saved) if (slot && slot.at==at) return slot;
+        return {};
     }
-    static void write_saved(State &s,int at,int end,unsigned origins) {
-        if (!origins && !s.saved_count) return;
+    static void write_saved(State &s,int at,int end,Spill value) {
+        if (!value && !s.saved_count) return;
         Spill *available=nullptr;
         for (auto &slot:s.saved) {
-            if (slot.inputs && slot.at<end && at<slot.at+8) {
+            if (slot && slot.at<end && at<slot.at+8) {
                 slot={};
                 --s.saved_count;
             }
-            if (!slot.inputs && !available) available=&slot;
+            if (!slot && !available) available=&slot;
         }
-        if (origins && available) {
-            *available={at,static_cast<std::uint16_t>(origins)};
+        if (value && available) {
+            value.at=at;
+            *available=value;
             ++s.saved_count;
         }
     }
@@ -978,10 +1080,11 @@ struct Probe {
     struct HomeMove {
         Value source{};
         Value reload{};
+        std::uint16_t possible_alias=0;
         bool homed=false;
     };
 
-    bool memory(State &s,const Operand &op,unsigned width,bool address,unsigned stored=0,HomeMove *move=nullptr,
+    bool memory(State &s,const Operand &op,unsigned width,bool address,const Spill *stored=nullptr,HomeMove *move=nullptr,
                 bool atomic=false) {
         if (!read(s,op.mem.base,width) || !read(s,op.mem.index,width)) return false;
         const auto frame=stack_base(s,op.mem.base);
@@ -1009,6 +1112,8 @@ struct Probe {
                     s.forwarded_stores|=observed&~direct;
                 }
                 stored_inputs|=observed;
+                direct_stores|=observed;
+                s.separate&=~observed;
             }
             return true;
         }
@@ -1022,7 +1127,7 @@ struct Probe {
         }
         const auto end=at+op.size/8;
         if (end<=0) {
-            if (op.actions&ZYDIS_OPERAND_ACTION_WRITE) write_saved(s,at,end,stored);
+            if (op.actions&ZYDIS_OPERAND_ACTION_WRITE) write_saved(s,at,end,stored ? *stored : Spill{});
             return true;
         }
         if (at<8 || end>(unix_abi ? 8 : 40) || !op.size || op.size%8) {
@@ -1040,7 +1145,14 @@ struct Probe {
             }
             if (s.home_exposed&bits) {
                 defer(s);
-                input_conflict=true;
+                // Another call might have changed this home. The reload
+                // is not an observed use of the entry value. A declaration
+                // can still describe its slot if the caller supplies it.
+                // Preserve a possible pointer alias for the return check.
+                if (move && layout && !shared_lifetime && !depth && aligned_home &&
+                    (op.size==32 || op.size==64) && (s.home_exposed&bits)==bits) {
+                    if (op.size==64) move->possible_alias=static_cast<std::uint16_t>(1u<<win[slot]);
+                } else input_conflict=true;
             }
             const auto carried=s.home_origins&bits;
             if (carried && move) {
@@ -1164,6 +1276,40 @@ struct Probe {
         }
     };
 
+    // A boolean assembled with a wide OR can be truncated back to AL.
+    // Upper entry bytes are irrelevant only if neither the result nor
+    // its flags can expose them. Stop on any unmodelled use or branch.
+    bool dead_upper_bytes(unsigned off,int dst,unsigned live) const {
+        unsigned flags=ZYDIS_CPUFLAG_ZF|ZYDIS_CPUFLAG_SF;
+        for (unsigned n=0;n<6 && off<bytes.size();++n) {
+            Ins ins;
+            Operand ops[ZYDIS_MAX_OPERAND_COUNT_VISIBLE];
+            if (!intel_decoder().read(bytes.subspan(off),ins,ops) || ins.operand_count_visible!=2 ||
+                !visible_data(ins) || ins.encoding!=ZYDIS_INSTRUCTION_ENCODING_LEGACY) return false;
+            switch (ins.mnemonic) {
+            case ZYDIS_MNEMONIC_MOV:case ZYDIS_MNEMONIC_MOVZX:case ZYDIS_MNEMONIC_MOVSX:
+            case ZYDIS_MNEMONIC_MOVSXD:case ZYDIS_MNEMONIC_CMP:case ZYDIS_MNEMONIC_TEST:break;
+            default:return false;
+            }
+            off+=ins.length;
+            if (const auto *f=ins.cpu_flags) {
+                if (flags&f->tested) return false;
+                flags&=~(f->modified|f->set_0|f->set_1);
+            }
+            for (unsigned i=0;i<2;++i) {
+                const auto &op=ops[i];
+                if (op.type==ZYDIS_OPERAND_TYPE_IMMEDIATE) continue;
+                if (op.type!=ZYDIS_OPERAND_TYPE_REGISTER || gpr_number(op.reg.value)<0) return false;
+                if ((op.actions&ZYDIS_OPERAND_ACTION_MASK_READ) && gpr_number(op.reg.value)==dst &&
+                    (live&register_bytes(op.reg.value,op.size))) return false;
+            }
+            if ((ops[0].actions&ZYDIS_OPERAND_ACTION_WRITE) && ops[0].size>=32 &&
+                gpr_number(ops[0].reg.value)==dst) live=0;
+            if (!live && !flags) return true;
+        }
+        return false;
+    }
+
     bool update(State &s,const Ins &ins,const Operand *ops,ZeroBits &zeros) {
         const auto m=ins.mnemonic;
         if (!flags(s,ins)) return false;
@@ -1179,7 +1325,8 @@ struct Probe {
             s.stack[5]=no_stack;
             s.values[5]={};
             s.aliases[5]=0;
-            s.return_values&=~(1u<<5);
+            s.call_results[5]=0;
+            s.copies&=~(1u<<5);
             s.narrow_values&=~(1u<<5);
             return true;
         }
@@ -1200,7 +1347,7 @@ struct Probe {
                 copy_src=gpr_number(ops[1].mem.base);
         }
         const bool copy=copy_src>=0;
-        unsigned restored=0;
+        Spill restored;
         if (dst>=0 && ops[0].size==64) {
             if (m==ZYDIS_MNEMONIC_POP) restored=saved_at(s,s.stack[4]);
             if (m==ZYDIS_MNEMONIC_MOV && ops[1].type==ZYDIS_OPERAND_TYPE_MEMORY &&
@@ -1211,11 +1358,20 @@ struct Probe {
                     restored=saved_at(s,frame+static_cast<int>(offset));
             }
         }
+        const auto spill=[&](Reg r) {
+            const auto id=gpr_number(r);
+            // A spill must not promote a possible call result into a
+            // proven pointer alias when the value is loaded again.
+            Spill value;
+            value.inputs=static_cast<std::uint16_t>(pointer_origins(s,id));
+            if (id>=0 && (s.call_results[id]&initial_args)) value.result=s.call_results[id];
+            return value;
+        };
         const auto saved=m==ZYDIS_MNEMONIC_MOV && ops[0].type==ZYDIS_OPERAND_TYPE_MEMORY && ops[0].size==64 &&
-            ops[1].type==ZYDIS_OPERAND_TYPE_REGISTER ? pointer_origins(s,gpr_number(ops[1].reg.value)) : 0;
+            ops[1].type==ZYDIS_OPERAND_TYPE_REGISTER ? spill(ops[1].reg.value) : Spill{};
         if (m==ZYDIS_MNEMONIC_PUSH && ins.operand_width==64) {
             const auto origins=ops[0].type==ZYDIS_OPERAND_TYPE_REGISTER ?
-                pointer_origins(s,gpr_number(ops[0].reg.value)) : 0;
+                spill(ops[0].reg.value) : Spill{};
             if (!unix_abi && ops[0].type==ZYDIS_OPERAND_TYPE_REGISTER && stack_base(s,ops[0].reg.value)!=no_stack)
                 s.frame_escaped=true;
             write_saved(s,s.stack[4]-8,s.stack[4],origins);
@@ -1254,7 +1410,7 @@ struct Probe {
                 const unsigned width=m==ZYDIS_MNEMONIC_LEA ? std::min(ops[0].size,static_cast<ZyanU16>(ins.address_width)) :
                     ins.address_width;
                 auto *home=(i==0 && move_to_home) || (i==1 && move_from_home) ? &home_move : nullptr;
-                if (!memory(s,op,width,m==ZYDIS_MNEMONIC_LEA,!i ? saved : 0,home,
+                if (!memory(s,op,width,m==ZYDIS_MNEMONIC_LEA,!i ? &saved : nullptr,home,
                             (ins.attributes&ZYDIS_ATTRIB_HAS_LOCK)!=0)) return false;
             } else if (!clear && op.type==ZYDIS_OPERAND_TYPE_REGISTER &&
                        (op.actions&ZYDIS_OPERAND_ACTION_MASK_READ)) {
@@ -1277,6 +1433,11 @@ struct Probe {
                     return false;
                 }
                 if (mask_reads && i<2 && zeros.masks_origins(s,op,zeros.operand(ops[1-i]))) continue;
+                if (!unix_abi && reg>=0 && dst>=0 && i<2 && op.size>=32 && s.values[reg].origin &&
+                    (m==ZYDIS_MNEMONIC_OR || m==ZYDIS_MNEMONIC_XOR || m==ZYDIS_MNEMONIC_AND)) {
+                    const auto live=s.values[reg].bytes&register_bytes(op.reg.value,op.size);
+                    if (live && !(live&1) && dead_upper_bytes(s.off,dst,live)) continue;
+                }
                 if (!read(s,op.reg.value,op.size)) return false;
                 // A conditional use can inform the legacy aggregate, but
                 // cannot certify a use on the initial straight-line path.
@@ -1293,12 +1454,17 @@ struct Probe {
         const auto result_zeros=dst>=0 && (ops[0].actions&ZYDIS_OPERAND_ACTION_WRITE) ? zeros.result(ins,ops,clear) : 0;
         const auto prior=s.values;
         const auto prior_stack=s.stack;
-        const auto prior_return=s.return_values;
+        const auto copy_result=copy ? s.call_results[copy_src] : 0;
+        const auto latest=copy && (s.copies&(1u<<copy_src));
         const auto prior_narrow=s.narrow_values;
         for (unsigned i=0;i<ins.operand_count;++i) {
             const auto &op=ops[i];
             if (op.type!=ZYDIS_OPERAND_TYPE_REGISTER || !(op.actions&ZYDIS_OPERAND_ACTION_MASK_WRITE)) continue;
             const auto id=gpr_number(op.reg.value);
+            if (id>=0) {
+                s.copies&=~(1u<<id);
+                untouched&=~(1u<<id);
+            }
             if (op.actions&ZYDIS_OPERAND_ACTION_CONDWRITE) {
                 if (id>=0) zeros.registers[id]=0;
                 // One arm retains the entry bytes. A conditional stack
@@ -1320,9 +1486,9 @@ struct Probe {
             }
             zeros.write(op,id,!i ? result_zeros : 0);
             s.stack[id]=no_stack;
-            s.aliases[id]=!i && op.size==64 ? (copy ? copy_alias : restored) : 0;
+            s.aliases[id]=!i && op.size==64 ? (copy ? copy_alias : restored.inputs|home_move.possible_alias) : 0;
             if (op.size>=32) {
-                s.return_values&=~(1u<<id);
+                s.call_results[id]=!i && op.size==64 ? restored.result : 0;
                 s.narrow_values&=~(1u<<id);
                 if (op.size==32 || clear) s.narrow_values|=1u<<id;
             }
@@ -1332,7 +1498,8 @@ struct Probe {
                 s.values[id].bytes &= written;
                 if (op.size==64) {
                     s.stack[id]=prior_stack[copy_src];
-                    if (prior_return&(1u<<copy_src)) s.return_values|=1u<<id;
+                    s.call_results[id]=static_cast<std::uint16_t>(copy_result);
+                    if (latest) s.copies|=1u<<id;
                     if (prior_narrow&(1u<<copy_src)) s.narrow_values|=1u<<id;
                 }
             } else if (!i && home_move.reload.origin) {
@@ -1375,6 +1542,7 @@ struct Probe {
             });
     }
     bool transfer(State &s,const Ins &ins,Operand *ops,bool tail,bool *normal_stop=nullptr) {
+        untouched=0;
         const auto &dest=ops[0];
         if (tail && s.stack[4]) return false;
         if (!tail && ((s.stack[4]+8)%16 || (!unix_abi && s.stack[4]>-32))) return false;
@@ -1422,6 +1590,15 @@ struct Probe {
         frame_only&=child.frame_only;
         const auto child_stores=mapped_origins(s,child.stored);
         const auto child_return=mapped_origins(s,child.returned);
+        s.separate=0;
+        if (child.separate && (child_stores&child_return)) {
+            // The same pointer in two distinct slots may still be written
+            // through one and returned through the other on a single path.
+            for (auto reg:slots) if (child.separate&(1u<<reg)) {
+                const auto other=mapped_origins(s,(child.stored|child.returned)&~(1u<<reg));
+                s.separate|=pointer_origins(s,reg)&~(other|s.stored|s.forwarded_stores);
+            }
+        }
         s.forwarded_stores|=child_stores;
         stored_inputs|=child_stores;
         const auto &child_inputs=child.inputs;
@@ -1451,11 +1628,28 @@ struct Probe {
             }
         }
         else if (child_inputs.corroborate) retain_alternatives(s);
+        // Passing an address to one helper does not make it a candidate
+        // return of every later helper. Keep the cumulative escape set
+        // for explicit restores, but carry a separate set on each result.
+        unsigned candidates=0;
         for (unsigned i=0;i<slots.size();++i) {
-            const auto v=s.values[slots[i]];
-            if (v.origin && v.bytes==255 && (!child_inputs.resolved || child_inputs.bits[i]==64))
-                s.passed_addresses|=1u<<(v.origin-1);
+            if (child_inputs.resolved && child_inputs.bits[i]!=64) continue;
+            const auto reg=slots[i];
+            if (unix_abi) {
+                const auto v=s.values[reg];
+                if (v.origin && v.bytes==255) s.passed_addresses|=1u<<(v.origin-1);
+                continue;
+            }
+            const auto origins=pointer_origins(s,reg);
+            s.passed_addresses|=origins;
+            if (child.possible_returns&(1u<<reg)) candidates|=origins;
+            // A helper returning its argument can forward a previous
+            // call's ambiguous pointer as well as a direct entry alias.
+            if ((child.possible_returns|child.returned)&(1u<<reg))
+                candidates|=s.call_results[reg]&initial_args;
         }
+        if (unix_abi || !child_inputs.resolved || child_inputs.bounded_body)
+            candidates=s.passed_addresses;
         for (unsigned i=0;i<child_inputs.count;++i) {
             const auto v=s.values[slots[i]];
             if (!v.origin || !v.bytes) continue;
@@ -1485,24 +1679,30 @@ struct Probe {
         if (tail) {
             retain_alternatives(s);
             returned_inputs|=child_return;
-            if ((s.stored|s.forwarded_stores)&child_return) return_storage=true;
+            if ((s.stored|s.forwarded_stores)&child_return&~s.separate) return_storage=true;
             exit_seen=true;
             if (!child_inputs.resolved) uncertain_return=true;
-            if (s.stored&s.passed_addresses) indirect_return_storage=true;
+            possible_returns|=candidates;
+            if (s.stored&candidates) indirect_return_storage=true;
             return true;
         }
-        // An ABI call can clobber every volatile register, XMM lane and
-        // status flag. Keep entry origins in the nonvolatile registers.
+        // A compiler can keep an explicit copy in a volatile register
+        // across a local leaf whose actual writes it knows. Carry only
+        // displaced entry bytes through such a leaf. An untouched slot
+        // in its original position remains subject to normal ABI kills.
         for (unsigned reg=0;reg<16;++reg) if ((initial_args|1u|(3u<<10))&(1u<<reg)) {
-            s.values[reg]={};
+            const auto v=s.values[reg];
+            if (!(child.untouched&(1u<<reg)) || !v.origin || v.origin==reg+1 ||
+                !(initial_args&(1u<<(v.origin-1)))) s.values[reg]={};
             s.aliases[reg]=0;
             s.stack[reg]=no_stack;
-            s.return_values&=~(1u<<reg);
+            s.call_results[reg]=0;
             s.narrow_values&=~(1u<<reg);
         }
         s.vector=0;
         s.flags=ZYDIS_CPUFLAG_DF;
-        s.return_values|=1u;
+        s.call_results[0]=unix_abi ? 1 : static_cast<std::uint16_t>(1u|candidates);
+        s.copies=unix_abi || !(candidates|child_return) ? 0 : 1;
         s.aliases[0]=static_cast<std::uint16_t>(child_return);
         if (cleanup && !tail && base+s.off==cleanup->end && base+s.off-ins.length==cleanup->begin) {
             // The exceptional edge starts at the protected call. Preserve
@@ -1510,7 +1710,8 @@ struct Probe {
             auto pad=s;
             pad.off=cleanup->entry-base;
             pad.aliases[0]=0;
-            pad.return_values&=~1u;
+            pad.call_results[0]=0;
+            pad.copies=pad.separate=0;
             if (!schedule(pad)) return false;
         }
         return true;
@@ -1518,12 +1719,24 @@ struct Probe {
 
     // LOCK changes atomicity but not the integer inputs of these memory
     // updates. Keep going through the ordinary address, write and flag
-    // checks. CMPXCHG has a conditional accumulator write and is excluded.
-    static bool atomic_update(const Ins &ins,const Operand *ops) {
+    // checks. A scalar CMPXCHG also reads the expected value and may
+    // replace it. Require the decoded accumulator, including its read,
+    // so an uninitialized RAX cannot be treated as a Win64 input.
+    static bool atomic_update(const State &s,const Ins &ins,const Operand *ops) {
         if (ins.encoding!=ZYDIS_INSTRUCTION_ENCODING_LEGACY || !ins.operand_count_visible ||
             ops[0].type!=ZYDIS_OPERAND_TYPE_MEMORY || ops[0].mem.type!=ZYDIS_MEMOP_TYPE_MEM ||
-            (ops[0].actions&ZYDIS_OPERAND_ACTION_READWRITE)!=ZYDIS_OPERAND_ACTION_READWRITE ||
             (ins.attributes&(ZYDIS_ATTRIB_HAS_XACQUIRE|ZYDIS_ATTRIB_HAS_XRELEASE))) return false;
+        if (ins.mnemonic==ZYDIS_MNEMONIC_CMPXCHG) {
+            if (ins.operand_count_visible!=2 || ins.operand_count<3 ||
+                (ops[0].size!=32 && ops[0].size!=64) ||
+                stack_base(s,ops[0].mem.base)!=no_stack || stack_base(s,ops[0].mem.index)!=no_stack ||
+                s.stack[0]!=no_stack || ops[1].type!=ZYDIS_OPERAND_TYPE_REGISTER ||
+                stack_base(s,ops[1].reg.value)!=no_stack) return false;
+            return ops[2].type==ZYDIS_OPERAND_TYPE_REGISTER && gpr_number(ops[2].reg.value)==0 &&
+                ops[2].size==ops[0].size && (ops[2].actions&ZYDIS_OPERAND_ACTION_READ) &&
+                (ops[2].actions&ZYDIS_OPERAND_ACTION_CONDWRITE);
+        }
+        if ((ops[0].actions&ZYDIS_OPERAND_ACTION_READWRITE)!=ZYDIS_OPERAND_ACTION_READWRITE) return false;
         switch (ins.mnemonic) {
         case ZYDIS_MNEMONIC_INC:case ZYDIS_MNEMONIC_DEC:
         case ZYDIS_MNEMONIC_ADD:case ZYDIS_MNEMONIC_SUB:
@@ -1533,21 +1746,72 @@ struct Probe {
         }
     }
 
+    // A Win64 thread-relative scalar load has the usual address inputs.
+    // Never apply flat stack coordinates to a segmented address.
+    static bool thread_load(const State &s,const Ins &ins,const Operand *ops) {
+        return ins.mnemonic==ZYDIS_MNEMONIC_MOV && ins.operand_count_visible==2 &&
+            ops[0].type==ZYDIS_OPERAND_TYPE_REGISTER && gpr_number(ops[0].reg.value)>=0 &&
+            ops[1].type==ZYDIS_OPERAND_TYPE_MEMORY && ops[1].mem.segment==ZYDIS_REGISTER_GS &&
+            stack_base(s,ops[1].mem.base)==no_stack && stack_base(s,ops[1].mem.index)==no_stack;
+    }
+
+    // The same fixed allocation proof used by stack lookups checks the
+    // immediate size, CALL, SUB RSP,RAX and UNWIND_INFO together. Consume
+    // the SUB here only after checking the helper preserves the ABI inputs.
+    bool stack_allocation(State &s,const Ins &call) {
+        if (unix_abi || leaf_only || !call.raw.imm[0].is_relative || s.off>255 ||
+            bytes.size()-s.off<3 || bytes[s.off]!=0x48 || s.saved_count ||
+            extent>UINT32_MAX-base) return false;
+        Ins sub;
+        Operand ops[ZYDIS_MAX_OPERAND_COUNT_VISIBLE];
+        if (!intel_decoder().read(bytes.subspan(s.off),sub,ops) || sub.mnemonic!=ZYDIS_MNEMONIC_SUB ||
+            ops[0].type!=ZYDIS_OPERAND_TYPE_REGISTER || ops[0].reg.value!=ZYDIS_REGISTER_RSP ||
+            ops[1].type!=ZYDIS_OPERAND_TYPE_REGISTER || ops[1].reg.value!=ZYDIS_REGISTER_RAX) return false;
+        const auto dest=std::int64_t(base)+s.off+call.raw.imm[0].value.s;
+        if (dest<=0 || dest>UINT32_MAX || (dest>=base && dest<base+extent)) return false;
+        const auto frame=image.fixed_stack_allocation(base+extent-1);
+        if (!frame || frame->begin!=base || frame->end!=base+extent || base+s.off+sub.length>frame->body ||
+            frame->bytes>stack_limit || s.stack[4]<static_cast<int>(frame->bytes)-int(stack_limit) ||
+            !preserving_stack_helper(image,static_cast<U32>(dest))) return false;
+        if (!mark(s.off,sub.length,s.stack[4])) {
+            inconsistent_decode=true;
+            return false;
+        }
+        s.stack[4]-=static_cast<int>(frame->bytes);
+        s.off+=sub.length;
+        s.flags=ZYDIS_CPUFLAG_DF;
+        return flags(s,sub);
+    }
+
     bool walk(State s) {
         ZeroBits zeros;
+        std::optional<bool> frame_equal;
+        bool testing_result=false;
         bool call_padding=false;
         bool cutoff_prefix=!s.off && !depth && unix_abi && !layout;
         unsigned prefix_steps=0;
+        const auto origin=s.off;
         if (s.off) entry_prefix=false;
         while (s.off<bytes.size()) {
-            if (!remaining || !budget.instructions) {
-                can_refine|=layout && !remaining;
+            // A fallthrough can meet a queued branch with the same ABI
+            // state. The queued path starts without local zero-bit facts,
+            // so it already covers this continuation conservatively.
+            if (!unix_abi && s.off!=origin && (scheduled[s.off/64]&(std::uint64_t{1}<<(s.off%64)))) {
+                for (unsigned i=0;i<queued;++i)
+                    if (path(i).off==s.off && path(i)==s) return true;
+            }
+            // On a missed top-level proof the retry can still finish
+            // local paths after a helper spends the shared allowance.
+            // The retry's local limit still applies, and it cannot open
+            // another helper body once the shared allowance is exhausted.
+            if (!remaining || (!budget.instructions && !refine)) {
+                exhausted=true;
                 local_cutoff|=!remaining && budget.instructions!=0;
                 undecoded(s,true);
                 return true;
             }
             --remaining;
-            --budget.instructions;
+            if (budget.instructions) --budget.instructions;
             Ins ins;
             Operand ops[ZYDIS_MAX_OPERAND_COUNT];
             if (!intel_decoder().read_data_selected(bytes.subspan(s.off),ins,ops)) return false;
@@ -1555,10 +1819,30 @@ struct Probe {
                 inconsistent_decode=true;
                 return false;
             }
-            if ((ins.address_width!=64 && !counter_branch(ins)) || (ins.attributes&ZYDIS_ATTRIB_HAS_SEGMENT) ||
-                ((ins.attributes&ZYDIS_ATTRIB_HAS_LOCK) && (unix_abi || !atomic_update(ins,ops)))) return false;
+            if (((ins.address_width!=64 && !counter_branch(ins)) || (ins.attributes&ZYDIS_ATTRIB_HAS_SEGMENT)) &&
+                (unix_abi || !thread_load(s,ins,ops))) return false;
+            if ((ins.attributes&ZYDIS_ATTRIB_HAS_LOCK) && (unix_abi || !atomic_update(s,ins,ops))) return false;
             s.off+=ins.length;
             const auto category=ins.meta.category;
+            // A loop over an argument's home often ends at another
+            // address in the same frame. Compare exact coordinates only
+            // for the immediately following JE/JNE on this linear path.
+            const auto prior_equal=frame_equal;
+            frame_equal.reset();
+            const bool tested_result=testing_result;
+            testing_result=false;
+            if (s.copies && ins.mnemonic==ZYDIS_MNEMONIC_TEST && ins.operand_count_visible==2 &&
+                ops[0].type==ZYDIS_OPERAND_TYPE_REGISTER && ops[0].size==64 &&
+                ops[1].type==ZYDIS_OPERAND_TYPE_REGISTER && ops[0].reg.value==ops[1].reg.value) {
+                const auto reg=gpr_number(ops[0].reg.value);
+                testing_result=reg>=0 && (s.copies&(1u<<reg));
+            }
+            if (!unix_abi && ins.mnemonic==ZYDIS_MNEMONIC_CMP && ins.operand_count_visible==2 &&
+                ops[0].type==ZYDIS_OPERAND_TYPE_REGISTER && ops[0].size==64 &&
+                ops[1].type==ZYDIS_OPERAND_TYPE_REGISTER && ops[1].size==64) {
+                const auto a=stack_base(s,ops[0].reg.value),b=stack_base(s,ops[1].reg.value);
+                if (a!=no_stack && b!=no_stack) frame_equal=a==b;
+            }
             if (ins.mnemonic!=ZYDIS_MNEMONIC_NOP) call_padding=false;
             if (cleanup && (category==ZYDIS_CATEGORY_COND_BR || category==ZYDIS_CATEGORY_UNCOND_BR)) return false;
             if (category==ZYDIS_CATEGORY_RET || category==ZYDIS_CATEGORY_COND_BR ||
@@ -1574,12 +1858,18 @@ struct Probe {
                 }
                 const auto v=s.values[0];
                 if (v.origin>1 && !observe(v,255)) return false;
+                // A scalar return can be as narrow as AL. Stale upper
+                // bytes in a wider copy alone cannot imply an argument.
+                if (!unix_abi && !layout && v.origin>1 && v.bytes && !(v.bytes&1))
+                    high_reads|=1u<<(v.origin-1);
                 const auto returned=pointer_origins(s,0);
                 returned_inputs|=returned;
-                if ((s.stored|s.forwarded_stores)&returned) return_storage=true;
-                if (s.return_values&1u) {
+                const unsigned separate=(s.copies&1) ? s.separate : 0;
+                if ((s.stored|s.forwarded_stores)&returned&~separate) return_storage=true;
+                if (s.call_results[0]) {
                     uncertain_return=true;
-                    if (s.stored&s.passed_addresses) indirect_return_storage=true;
+                    possible_returns|=s.call_results[0]&initial_args;
+                    if (s.stored&(unix_abi ? s.passed_addresses : s.call_results[0])) indirect_return_storage=true;
                 }
                 if (s.narrow_values&1u) narrow_exit=true;
                 if (v.origin>1 && v.bytes==255) {
@@ -1602,10 +1892,22 @@ struct Probe {
                 if (category!=ZYDIS_CATEGORY_CALL && dest.type==ZYDIS_OPERAND_TYPE_IMMEDIATE && dest.imm.is_relative) {
                     const auto at=std::int64_t(s.off)+dest.imm.value.s;
                     if (at>=0 && static_cast<std::uint64_t>(at)<bytes.size()) {
+                        const bool known=prior_equal &&
+                            (ins.mnemonic==ZYDIS_MNEMONIC_JZ || ins.mnemonic==ZYDIS_MNEMONIC_JNZ);
+                        if (known && *prior_equal!=(ins.mnemonic==ZYDIS_MNEMONIC_JZ)) continue;
                         auto branch=s;
                         branch.off=static_cast<unsigned>(at);
+                        if (tested_result && (ins.mnemonic==ZYDIS_MNEMONIC_JZ || ins.mnemonic==ZYDIS_MNEMONIC_JNZ)) {
+                            // On the null path no exact copy of this result
+                            // can be a returned storage address. A 32-bit
+                            // test is insufficient for a 64-bit pointer.
+                            auto &empty=ins.mnemonic==ZYDIS_MNEMONIC_JZ ? branch : s;
+                            for (unsigned i=0;i<16;++i) if (empty.copies&(1u<<i))
+                                empty.aliases[i]=empty.call_results[i]=0;
+                            empty.copies=empty.separate=0;
+                        }
                         if (!schedule(branch)) return false;
-                        if (!conditional) return true;
+                        if (!conditional || known) return true;
                         continue;
                     }
                     if (at>=0 && static_cast<std::uint64_t>(at)<extent) {
@@ -1621,9 +1923,15 @@ struct Probe {
                     continue;
                 }
                 const bool tail=category==ZYDIS_CATEGORY_UNCOND_BR;
-                if (tail && dest.type!=ZYDIS_OPERAND_TYPE_IMMEDIATE && local_dispatch(s,base+s.off-ins.length))
-                    return !inconsistent_decode;
+                if (tail && dest.type!=ZYDIS_OPERAND_TYPE_IMMEDIATE) {
+                    if (local_dispatch(s,base+s.off-ins.length)) return !inconsistent_decode;
+                    unknown_jump=true;
+                }
                 if (leaf_only && (!tail || dest.type!=ZYDIS_OPERAND_TYPE_IMMEDIATE)) return false;
+                if (!tail && !origin && stack_allocation(s,ins)) {
+                    zeros={};
+                    continue;
+                }
                 bool normal_stop=false;
                 if (!transfer(s,ins,ops,tail,&normal_stop)) return false;
                 if (tail || normal_stop) return true;
@@ -1688,7 +1996,7 @@ struct Probe {
         if (bytes.size()==extent) {
             // A returning call may be followed by alignment at the end
             // of a runtime entry. Do not infer a return or a new edge.
-            if (!shared_lifetime || depth || unix_abi || !call_padding) return false;
+            if (!shared_lifetime || unix_abi || !call_padding) return false;
             retain_live_inputs(s);
             return true;
         }
@@ -1764,7 +2072,19 @@ struct Probe {
 
     InputProbe run() {
         const auto summary=[&](CallInputs inputs={}) {
-            return InputProbe{inputs,stored_inputs,returned_inputs,CallEnd::Returns,frame_only && !incomplete && exit_seen};
+            // Opaque callees make the input frontier incomplete, but a
+            // later overwrite can still exclude their result on every
+            // return. Unknown control flow cannot establish that fact.
+            const bool complete=!uncertain_flow && !input_conflict && exit_seen;
+            // On a bounded path, retain every directly observed store.
+            // Two nested summaries alone do not establish that a write
+            // and a return actually occurred together.
+            const auto separate=!unix_abi && !return_storage && !rejected_flow && !input_conflict && normal_exit ?
+                stored_inputs&returned_inputs&~(complete ? 0u : direct_stores) : 0u;
+            const auto kept=untouched && !incomplete && normal_exit && !input_conflict &&
+                image.readonly_section(base,bytes.size(),true) ? untouched : 0u;
+            return InputProbe{inputs,stored_inputs,returned_inputs,CallEnd::Returns,
+                frame_only && !incomplete && exit_seen,complete ? possible_returns : ~0u,separate,kept};
         };
         for (unsigned i=0;i<queued;++i) if (!walk(path(i))) {
             if (inconsistent_decode) return {};
@@ -1774,7 +2094,10 @@ struct Probe {
         if (!dispatches.empty()) {
             // A later branch can bypass a table guard. Do not certify
             // inputs until the entire graph has been visited and checked.
-            if (incomplete || inconsistent_decode || !normal_exit) return {};
+            // A nested call with an unknown prototype can leave argument
+            // slots open without introducing a new edge into this switch.
+            // Unknown jumps or incomplete discovery still invalidate it.
+            if (uncertain_flow || input_conflict || unknown_jump || inconsistent_decode || !normal_exit) return {};
             for (unsigned i=0;i<queued;++i) note_switch_entry(dispatches,base+path(i).off);
             for (const auto &[ip,table]:dispatches) if (table.possible()) return {};
         }
@@ -1811,12 +2134,14 @@ struct Probe {
             }
             // A VTT would shift the last argument one position to the
             // right. Require that extra input to be dead at every opaque
-            // transfer, plus an independent check at the outer call.
-            if (!result.resolved && !depth && !unix_abi && !uncertain_flow && !input_conflict &&
+            // transfer. A nested base call can pass this evidence up only
+            // if no width needs verification at its caller. A constructor
+            // or destructor has no hidden aggregate result to return.
+            if (!result.resolved && !unix_abi && !uncertain_flow && !input_conflict &&
                 normal_exit && !high_only && result.bits[0]==64 && contiguous &&
                 result.count==layout->count && result.count<slots.size() &&
-                !(frontier&(1u<<slots[result.count])) && !indirect_return_storage &&
-                !return_storage && reconcile(compatible)) {
+                !(frontier&(1u<<slots[result.count])) && !return_storage &&
+                reconcile(compatible) && (!depth || !compatible.required)) {
                 result.unresolved=0;
                 result.required=compatible.required;
                 result.resolved=result.corroborate=true;
@@ -2001,7 +2326,15 @@ InputProbe inspect(const Image &image,U32 target,Budget &budget,unsigned depth) 
     // Additional dispatch and worklist analysis belongs only to a missed
     // top-level input proof. A failed retry must preserve the existing
     // physical evidence. Recursive probes retain the normal hard limits.
-    if (!depth && !image.sysv_abi() && !result.inputs.resolved && probe.can_refine &&
+    // Anonymous functions may also exhaust the worklist. Only retry
+    // when there is a contiguous observed prefix and a returning path
+    // to refine, never for a contradictory decode or an ABI conflict.
+    const bool retry_prefix=probe.exhausted && result.inputs.count && probe.normal_exit && !probe.rejected_flow &&
+        !probe.indirect_return_storage && !inferred_leaf &&
+        std::all_of(result.inputs.bits.begin(),result.inputs.bits.begin()+result.inputs.count,
+                    [](unsigned width){return width!=0;});
+    if (!depth && !image.sysv_abi() && !result.inputs.resolved &&
+        (probe.can_refine || (layout && probe.exhausted) || retry_prefix) &&
         !probe.input_conflict && !probe.inconsistent_decode && !probe.return_storage) {
         Budget extra;
         extra.active[0]=target;
@@ -2010,7 +2343,9 @@ InputProbe inspect(const Image &image,U32 target,Budget &budget,unsigned depth) 
         extended->refine=true;
         extended->remaining=960;
         const auto more=extended->run();
-        if (more.inputs.resolved) return more;
+        if (more.inputs.resolved || (more.inputs.caller_trial && !result.inputs.caller_trial &&
+            ((!extended->dispatches.empty() && !extended->uncertain_flow) ||
+             (more.inputs.bits==result.inputs.bits && more.inputs.count==result.inputs.count)))) return more;
     }
     if (depth && result.inputs.resolved && budget.cycles==previous_cycles && budget.count<budget.closed.size())
         budget.closed[budget.count++]={target,result};
