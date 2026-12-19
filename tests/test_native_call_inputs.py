@@ -767,8 +767,10 @@ def check_stack_probe(exe, path):
         if off:
             sample[0x200 + off] = byte
         path.write_bytes(sample)
-        result, = run(exe, path, ["explain 1060"])
+        result, first, size = run(exe, path, ["explain 1060", "origin 104d,rcx", "origin 104a,rax"])
         assert ("sub_1040(7,edx=9)" in text(result)) == (off == 0), (off, result)
+        assert ("entry rcx" in text(first)) == (off == 0), (off, first)
+        assert (size["lines"][0]["rva"] == 0x1040) == (off == 0), (off, size)
 
 
 def check_joined_inputs(exe, path):

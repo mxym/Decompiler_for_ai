@@ -1822,11 +1822,16 @@ bool bounded_call_preparation(const Image &image,const FunctionCode &code,U32 en
 bool padded_call_extent(const Image &image,const FunctionCode &code,U32 entry) {
     if (image.sysv_abi() || !code.bound || code.resume_rva || code.switch_limited ||
         code.partial!="extent ends at fall-through") return false;
-    const auto own=image.runtime_piece(entry);
-    if (!own || own->entry!=entry || own->begin!=entry || own->end!=*code.bound) return false;
     const auto &[last,op]=*code.ops.rbegin();
     if (std::uint64_t(last)+op.ins.length!=*code.bound || op.ins.mnemonic!=ZYDIS_MNEMONIC_NOP) return false;
-    auto ip=std::uint64_t{*code.bound};
+    return padded_runtime_exit(image,entry,*code.bound);
+}
+} // namespace
+
+bool padded_runtime_exit(const Image &image,U32 entry,U32 end) {
+    const auto own=image.runtime_piece(entry);
+    if (!own || own->entry!=entry || own->begin!=entry || own->end!=end) return false;
+    auto ip=std::uint64_t{end};
     const auto limit=ip+64;
     const auto &decoder=intel_decoder();
     for (;ip<limit && ip<image.pe.image_size;) {
@@ -1847,6 +1852,7 @@ bool padded_call_extent(const Image &image,const FunctionCode &code,U32 entry) {
     return false;
 }
 
+namespace {
 Signature open_call_signature(const Image &image,U32 target,bool dwarf,bool pdb) {
     if (image.debug && (image.symbols || image.pdb || !image.input_path)) return signature(image,target);
     Signature result;

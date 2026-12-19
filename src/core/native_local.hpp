@@ -20,15 +20,17 @@ struct BranchFlags {
     NativeLine describe(const Image &image,const Writer &writer) const;
 };
 struct OriginAssumptions {
-    bool callee_save=false, call_frame=false, unwind_frame=false;
+    bool callee_save=false, call_frame=false, unwind_frame=false, normal_return=false;
     void merge(const OriginAssumptions &other) {
         callee_save|=other.callee_save; call_frame|=other.call_frame; unwind_frame|=other.unwind_frame;
+        normal_return|=other.normal_return;
     }
     void note(NativeAnswer &out,const Image &image) const {
         auto append=[&](std::string_view tag) {if (out.scope.find(tag)==out.scope.npos) out.scope+=tag;};
         if (callee_save) append(image.sysv_abi() ? "; assumes SysV callee-save" : "; assumes Win64 callee-save");
         if (call_frame) append(image.sysv_abi() ? "; assumes SysV call frame" : "; assumes Win64 call frame");
         if (unwind_frame) append("; assumes PE unwind frame");
+        if (normal_return) append("; assuming normal return");
     }
 };
 struct ReturnPaths;

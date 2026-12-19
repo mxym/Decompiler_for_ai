@@ -56,6 +56,9 @@ struct FlowListing : AssemblyListing {
     std::vector<std::uint32_t> call_entries; // resolved indirect calls into this listing
     ConditionalTables conditional_tables; // exact selections plus an optional conditional preview
 };
+// Check the gap after a final NOP up to an independent runtime entry.
+// This proves only that there is no additional local edge in that gap.
+bool padded_runtime_exit(const Image &image,std::uint32_t entry,std::uint32_t end);
 inline void append_transfer(const TransferNotes &notes,std::uint32_t ip,std::string &text) {
     if (const auto it=notes.find(ip); it!=notes.end()) text+=it->second;
 }

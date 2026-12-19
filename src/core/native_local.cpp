@@ -1,4 +1,5 @@
 #include "native_local.hpp"
+#include "native_call_inputs.hpp"
 #include "native_decode.hpp"
 #include "native_flow.hpp"
 #include "native_function.hpp"
@@ -47,6 +48,12 @@ struct OriginCache::Data {
     static constexpr unsigned call_bits=6,bits=8;
     static unsigned index(std::uint32_t ip,unsigned width) {return (ip*2654435769u)>>(32-width);}
     std::array<Call,1u<<call_bits> calls;
+    struct Leaf {
+        std::uint32_t entry=UINT32_MAX;
+        unsigned untouched=0;
+        bool stores=false;
+    };
+    std::array<Leaf,1u<<call_bits> leaves;
     // Keep tags together so a first query only touches the instructions
     // it really decodes. Zero is empty, a valid tag is its RVA plus one.
     std::array<std::uint32_t,1u<<bits> tags{};
@@ -692,6 +699,19 @@ bool writes_caller_locals(const Decoder &decoder,const Image &image,CallSite &si
     return true;
 }
 
+static bool tracked_leaf_op(const ZydisDecodedInstruction &ins,bool saves) {
+    switch (ins.meta.category) {
+    case ZYDIS_CATEGORY_DATAXFER: case ZYDIS_CATEGORY_BINARY: case ZYDIS_CATEGORY_LOGICAL:
+    case ZYDIS_CATEGORY_SHIFT: case ZYDIS_CATEGORY_ROTATE: case ZYDIS_CATEGORY_CMOV:
+    case ZYDIS_CATEGORY_SETCC: case ZYDIS_CATEGORY_NOP: case ZYDIS_CATEGORY_WIDENOP:
+    case ZYDIS_CATEGORY_SSE: case ZYDIS_CATEGORY_AVX: case ZYDIS_CATEGORY_AVX2:
+    case ZYDIS_CATEGORY_LOGICAL_FP: case ZYDIS_CATEGORY_CONVERT:
+    case ZYDIS_CATEGORY_VFMA: case ZYDIS_CATEGORY_FMA4: return true;
+    case ZYDIS_CATEGORY_PUSH: case ZYDIS_CATEGORY_POP: return saves;
+    default: return ins.mnemonic==ZYDIS_MNEMONIC_LEA || ins.mnemonic==ZYDIS_MNEMONIC_ENDBR64;
+    }
+}
+
 struct DirectBody {std::uint32_t start; std::size_t size;};
 std::optional<DirectBody> direct_body(const Image &image,std::uint32_t ip,const ZydisDecodedInstruction &op) {
     if (!op.raw.imm[0].is_relative) return {};
@@ -848,6 +868,14 @@ CallEffect call_effect(const Decoder &decoder,const Image &image,std::uint32_t i
     auto body=direct_body(image,ip,call);
     if (!body) return check_save ? CallEffect::Unproved : fallback;
     if (image.go_code(body->start)) return CallEffect::Unproved;
+    // A checked stack probe can have back edges. Its normal return
+    // restores RCX and RAX instead of producing a new call result.
+    if (!saved && root!=ZYDIS_REGISTER_NONE && !image.sysv_abi() &&
+        call.meta.branch_type==ZYDIS_BRANCH_TYPE_NEAR && call.operand_width==64) {
+        const auto next=image.at(ip+call.length,true);
+        if (next.size()>=3 && next[0]==0x48 && (next[1]==0x29 || next[1]==0x2b) &&
+            preserved_probe_call(image,ip,body->start,static_cast<unsigned>(body->size))) return CallEffect::Preserved;
+    }
     CallWalk first;
     if (!walk && site && result_bytes && (root==ZYDIS_REGISTER_RAX || root==ZYDIS_REGISTER_XMM0)) walk=&first;
     auto enter=[&](std::uint32_t start,unsigned level) {
@@ -938,7 +966,8 @@ CallEffect call_effect(const Decoder &decoder,const Image &image,std::uint32_t i
                 }
             }
         } else if (site && !depth && !saved && vector<0 && root!=ZYDIS_REGISTER_NONE &&
-                   op.ins.meta.category==ZYDIS_CATEGORY_COND_BR) {
+                   (op.ins.meta.category==ZYDIS_CATEGORY_COND_BR ||
+                    (root!=ZYDIS_REGISTER_RAX && op.ins.mnemonic==ZYDIS_MNEMONIC_JMP))) {
             site->conditional=true;
             return fallback;
         }
@@ -996,19 +1025,7 @@ CallEffect call_effect(const Decoder &decoder,const Image &image,std::uint32_t i
                 return CallEffect::Preserved;
             return result_bytes && (defined_bytes&result_bytes)==result_bytes ? CallEffect::DefinedReturn : CallEffect::Unproved;
         }
-        switch (op.ins.meta.category) {
-        case ZYDIS_CATEGORY_DATAXFER: case ZYDIS_CATEGORY_BINARY: case ZYDIS_CATEGORY_LOGICAL:
-        case ZYDIS_CATEGORY_SHIFT: case ZYDIS_CATEGORY_ROTATE: case ZYDIS_CATEGORY_CMOV:
-        case ZYDIS_CATEGORY_SETCC: case ZYDIS_CATEGORY_NOP: case ZYDIS_CATEGORY_WIDENOP: break;
-        case ZYDIS_CATEGORY_SSE: case ZYDIS_CATEGORY_AVX: case ZYDIS_CATEGORY_AVX2:
-        case ZYDIS_CATEGORY_LOGICAL_FP: case ZYDIS_CATEGORY_CONVERT:
-        case ZYDIS_CATEGORY_VFMA: case ZYDIS_CATEGORY_FMA4: break;
-        case ZYDIS_CATEGORY_PUSH: case ZYDIS_CATEGORY_POP:
-            if (!saved) return fallback;
-            break;
-        default:
-            if (op.ins.mnemonic!=ZYDIS_MNEMONIC_LEA && op.ins.mnemonic!=ZYDIS_MNEMONIC_ENDBR64) return fallback;
-        }
+        if (!tracked_leaf_op(op.ins,saved)) return fallback;
         for (unsigned i=0;i<op.ins.operand_count;++i) {
             const auto &v=op.op[i];
             if (vector>=0 && v.type==ZYDIS_OPERAND_TYPE_REGISTER && xmm_id(v.reg.value)==vector &&
@@ -2155,18 +2172,88 @@ LoopEffect loop_register_effect(const Image &image,std::span<const std::uint32_t
     return effect;
 }
 
-// Whole-program optimization may leave an argument in a volatile register
-// across a private helper. Every returning path must preserve it.
+// A private leaf can keep a volatile argument live through several
+// loops. For an untouched register, joining the set of writes over all
+// reachable instructions suffices. Each instruction is visited once.
+// This summary never proves a stack value, memory purity or termination.
+static OriginCache::Data::Leaf leaf_writes(const Decoder &decoder,const Image &image,DirectBody body) {
+    using Leaf=OriginCache::Data::Leaf;
+    const Leaf unknown{body.start};
+    if (!body.size || body.size>256) return unknown;
+    std::array<unsigned char,256> state{}; // 1 is a queued start, 2 an interior byte
+    std::array<unsigned char,96> queue{};
+    unsigned size=0,changed=0;
+    bool returns=false,stores=false,stack_address=false;
+    const auto enqueue=[&](std::int64_t dest) {
+        if (dest<0 || std::uint64_t(dest)>=body.size) return false;
+        if (state[dest]) return state[dest]==1;
+        if (size==queue.size()) return false;
+        queue[size++]=static_cast<unsigned char>(dest);
+        state[dest]=1;
+        return true;
+    };
+    enqueue(0);
+    for (unsigned i=0;i<size;++i) {
+        const unsigned off=queue[i];
+        Instruction op;
+        if (!decoder.read(image,body.start+off,op) || opaque(op.ins) || op.ins.length>body.size-off) return unknown;
+        const auto end=off+op.ins.length;
+        for (auto b=off+1;b<end;++b) {
+            if (state[b]) return unknown;
+            state[b]=2;
+        }
+        if (op.ins.mnemonic==ZYDIS_MNEMONIC_RET) {
+            if (op.ins.meta.branch_type!=ZYDIS_BRANCH_TYPE_NEAR || op.ins.operand_count_visible ||
+                op.ins.operand_width!=64) return unknown;
+            returns=true;
+            continue;
+        }
+        const auto cat=op.ins.meta.category;
+        if (cat==ZYDIS_CATEGORY_COND_BR || op.ins.mnemonic==ZYDIS_MNEMONIC_JMP) {
+            const auto &rel=op.ins.raw.imm[0];
+            if (!rel.is_relative || !enqueue(std::int64_t(end)+rel.value.s)) return unknown;
+            if (cat==ZYDIS_CATEGORY_COND_BR) {
+                if (predicate(op.ins.mnemonic).empty() || !enqueue(end)) return unknown;
+            }
+            continue;
+        }
+        if (!tracked_leaf_op(op.ins,false)) return unknown;
+        for (unsigned j=0;j<op.ins.operand_count;++j) {
+            const auto &v=op.op[j];
+            const auto write=v.actions&ZYDIS_OPERAND_ACTION_MASK_WRITE;
+            if (v.type==ZYDIS_OPERAND_TYPE_REGISTER) {
+                const auto reg=parent(v.reg.value);
+                if (reg==ZYDIS_REGISTER_RSP) {
+                    if (write) return unknown;
+                    stack_address=true;
+                }
+                if (write && reg>=ZYDIS_REGISTER_RAX && reg<=ZYDIS_REGISTER_R15)
+                    changed|=1u<<(reg-ZYDIS_REGISTER_RAX);
+            } else if (v.type==ZYDIS_OPERAND_TYPE_MEMORY) {
+                if (parent(v.mem.base)==ZYDIS_REGISTER_RSP && (write || op.ins.mnemonic==ZYDIS_MNEMONIC_LEA))
+                    stack_address=true;
+                if (!write || fixed_data_write(image,body.start+off,op,v)) continue;
+                if (v.mem.base<ZYDIS_REGISTER_RAX || v.mem.base>ZYDIS_REGISTER_R15 ||
+                    v.mem.base==ZYDIS_REGISTER_RBP || op.ins.attributes&ZYDIS_ATTRIB_HAS_SEGMENT) return unknown;
+                stores=true;
+            }
+        }
+        if (!enqueue(end)) return unknown;
+    }
+    if (!returns || (stores && (stack_address || !image.readonly_section(body.start,body.size,true)))) return unknown;
+    return {body.start,~changed&0xffffu,stores};
+}
+
 static bool preserved_on_returns(const Decoder &decoder,const Image &image,const ZydisDecodedInstruction &call,
-                                 ZydisRegister root,const CallSite &site) {
-    ReturnPaths route;
-    unsigned paths=0;
-    do {
-        if (++paths>4) return false;
-        CallSite arm(site.caller,site.ip,site.reaches_entry);
-        arm.route=&route;
-        if (call_effect(decoder,image,site.ip,call,root,0,&arm)!=CallEffect::Preserved || !route.count) return false;
-    } while (route.next());
+                                 ZydisRegister root,const CallSite &site,OriginScan &scan,NativeAnswer &out) {
+    if (root<ZYDIS_REGISTER_RAX || root>ZYDIS_REGISTER_R15 || root==ZYDIS_REGISTER_RSP) return false;
+    const auto body=direct_body(image,site.ip,call);
+    if (!body) return false;
+    OriginCache::Data::Leaf local;
+    auto &leaf=decoder.cache ? decoder.cache->leaves[OriginCache::Data::index(body->start,OriginCache::Data::call_bits)] : local;
+    if (leaf.entry!=body->start) leaf=leaf_writes(decoder,image,*body);
+    if (!(leaf.untouched&(1u<<(root-ZYDIS_REGISTER_RAX)))) return false;
+    if (leaf.stores) record_assumptions(image,out,&scan,{.normal_return=true});
     return true;
 }
 
@@ -2376,8 +2463,9 @@ NativeAnswer local_query(const Image &image, NativeMode mode, std::uint32_t begi
             CallSite site(history.first(pos),previous,reaches_entry,origin && origin->callee_entry);
             if (origin && !nback) site.route=origin->return_path;
             const auto effect=call_effect(decoder,image,previous,item.ins,root,accumulator_bytes(wanted),&site);
-            if (site.conditional && origin && origin->expand_returns && root!=ZYDIS_REGISTER_RAX &&
-                preserved_on_returns(decoder,image,item.ins,root,site)) continue;
+            if (site.conditional && origin && (origin->expand_returns || origin->first_write_only) &&
+                root!=ZYDIS_REGISTER_RAX &&
+                preserved_on_returns(decoder,image,item.ins,root,site,*origin,out)) continue;
             std::optional<NativeAnswer> partial_returns;
             if (site.conditional && origin && origin->expand_returns && root==ZYDIS_REGISTER_RAX) {
                 bool partial=false;

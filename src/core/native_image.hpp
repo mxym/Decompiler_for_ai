@@ -98,7 +98,7 @@ struct Image {
     };
     std::optional<RuntimePiece> runtime_piece(std::uint32_t rva) const;
     bool runtime_start(std::uint32_t rva,std::pair<std::uint32_t,std::uint32_t> &interior) const;
-    struct StackAllocation { std::uint32_t begin, body, end, bytes; };
+    struct StackAllocation { std::uint32_t begin, body, end, bytes, probe_call=0; };
     std::optional<StackAllocation> fixed_stack_allocation(std::uint32_t call) const;
     struct FrameOp {
         enum Kind { Push, Allocate, Save, SaveXmm } kind;

@@ -343,6 +343,13 @@ def check(exe, root):
     back[0x23a] = 0xc3
     before, after = query(back, "origin 102a,ecx", "origin 103a,ecx")
     assert targets(before) == targets(after) == [0x1030] and "exception entry" in after["scope"], after
+    partial = joined_cleanup(tail="e8 81000000 c3")
+    partial[0x212:0x214] = bytes.fromhex("ff e0")  # normal arm has an indirect exit
+    path.write_bytes(partial)
+    refs, selected, exact, sources = call_pages(exe, path, root, "--session-compact",
+        "xref call:10b0", "explain @1", "explain call:102a", "origin 102a,ecx")
+    assert targets(refs) == [0x102a] and selected == exact and targets(exact) == [0x102a], (refs, selected)
+    assert targets(sources) == [0x1020, 0x1030] and "unresolved indirect jump" in sources["scope"], sources
     stack, = query(joined_cleanup("c7442420 01000000", "c7442420 02000000", "8b4c2420 c3"), "origin 102e,ecx")
     assert targets(stack) == [0x102a, 0x1020, 0x1030] and text(stack).count("stack store") == 2, stack
     fp, = query(joined_cleanup("f30f104b04", "f30f104a08"), "origin 102a,xmm1.f32")

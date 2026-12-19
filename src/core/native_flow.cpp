@@ -648,6 +648,7 @@ struct Graph {
     // These labels can be reached without taking any ordinary predecessor.
     // They participate only in the separate graph for handler queries.
     std::vector<std::uint32_t> entries;
+    std::optional<bool> padded_exit;
     bool external(unsigned block) const {
         return !entries.empty() &&
             std::binary_search(entries.begin(),entries.end(),code.ops[blocks[block].first].ip);
@@ -2658,7 +2659,59 @@ unsigned first_xmm_repeat(const Image &image,std::span<const Op> ops,unsigned fi
 }
 }
 
-static NativeAnswer local_evidence(const Image &image,const Graph &g,FlowRange range,std::uint32_t target,
+// An unresolved indirect edge elsewhere can make a global reaching
+// definition unsound. Answer the narrower question for one actual
+// chain of direct predecessors, and identify the edge it depends on.
+static std::optional<NativeAnswer> incoming_path(const Image &image,const Graph &g,FlowRange range,
+        unsigned block,std::uint32_t target,std::string_view reg,unsigned limit,
+        std::span<std::uint32_t> history,std::size_t begin) {
+    if (!range.end || g.code.resume || g.code.overlapping || !g.code.call_entries.empty() ||
+        (g.code.partial.find("unresolved indirect jump")==std::string::npos &&
+         g.code.partial.find("table bounds proven on known paths only")==std::string::npos)) return {};
+    const auto &ops=g.code.ops;
+    unsigned edge=missing;
+    bool entry=false;
+    std::array<unsigned,32> seen{};
+    for (unsigned steps=0;steps<seen.size() && begin;++steps) {
+        const auto incoming=g.predecessors(block);
+        if (ops[g.blocks[block].first].ip==range.start) {
+            entry=incoming.empty();
+            break;
+        }
+        if (incoming.size()!=1) break;
+        seen[steps]=block;
+        const auto pred=incoming.front();
+        const auto &p=g.blocks[pred];
+        if (p.taken!=block && p.fall!=block) break;
+        if (std::find(seen.begin(),seen.begin()+steps+1,pred)!=seen.begin()+steps+1) return {};
+        if (edge==missing) edge=ops[p.last].ip;
+        for (auto i=p.last+1;i>p.first && begin;) history[--begin]=ops[--i].ip;
+        block=pred;
+    }
+    if (edge==missing) return {};
+    OriginScan scan(g.origin);
+    scan.expand_returns=true;
+    auto out=local_query(image,NativeMode::Origin,range.start,target,reg,limit,history.subspan(begin),entry,&scan);
+    if (!out.error.empty() || out.lines.empty()) return {};
+    constexpr std::string_view common="known predecessor path";
+    const auto via="via +0x"+hex_rva(edge);
+    if (out.scope.starts_with(common)) out.scope.replace(0,common.size(),via);
+    else out.scope=via+"; "+out.scope;
+    return out;
+}
+
+static bool padded_flow_exit(const Image &image,FlowRange range,const FlowListing &code) {
+    if (!range.end || image.sysv_abi() || code.overlapping || code.resume || code.switch_limited ||
+        !code.call_entries.empty() || code.partial!="extent ends at fall-through" || code.ops.empty()) return false;
+    const auto &last=code.ops.back();
+    ZydisDecodedInstruction ins;
+    return std::uint64_t(last.ip)+last.length==*range.end &&
+        intel_decoder().read(image.at(last.ip,true),ins,nullptr) &&
+        ins.mnemonic==ZYDIS_MNEMONIC_NOP && ins.length==last.length &&
+        padded_runtime_exit(image,range.start,*range.end);
+}
+
+static NativeAnswer local_evidence(const Image &image,Graph &g,FlowRange range,std::uint32_t target,
                                    NativeMode mode,std::string_view reg,unsigned limit,bool function_entry) {
     auto block=g.block_at(target);
     if (block==missing) {
@@ -2695,10 +2748,18 @@ static NativeAnswer local_evidence(const Image &image,const Graph &g,FlowRange r
     struct Repeat { std::uint32_t last,first; unsigned count; };
     std::vector<Repeat> repeats;
     const bool vector=reg.starts_with("xmm");
+    // A padded end after a separate arm must not hide earlier incoming
+    // definitions. Require the same runtime-boundary proof as call inputs.
+    // Keep the partial scope: the final instruction may still fall through.
+    const auto known_gap=[&] {
+        if (!function_entry) return false;
+        if (!g.padded_exit) g.padded_exit=padded_flow_exit(image,range,g.code);
+        return *g.padded_exit;
+    };
     // The handler graph admits a remaining indirect exit only when
     // every known entry and edge was visited. Keep the direct evidence
     // under the explicit partial scope rather than picking a single pad.
-    const bool walk=g.code.partial.empty() || !g.entries.empty();
+    const bool walk=g.code.partial.empty() || !g.entries.empty() || known_gap();
     auto begin=history.size();
     bool reached=false, join=false;
     // Try the local definition first. Only a register still live at a join
@@ -2733,6 +2794,12 @@ static NativeAnswer local_evidence(const Image &image,const Graph &g,FlowRange r
         g.code.partial.empty() && !g.code.overlapping && !g.code.resume;
     auto result=local_query(image,mode,range.start,target,reg,limit,
                             std::span(history).subspan(begin),function_entry && reached,&source);
+    if (!walk && function_entry && result.error.empty() && result.lines.empty() && !reached && !join && begin) {
+        if (auto path=incoming_path(image,g,range,block,target,reg,limit,history,begin)) {
+            annotate(*path);
+            return std::move(*path);
+        }
+    }
     if (join && walk && (source.needs_stack_path || source.needs_operand_paths || !source.xmm_pending.empty())) {
         if (auto paths=joined_paths(g,image,block,range.start,target,reg,std::span(history).subspan(begin),
                                     function_entry,limit,source.needs_stack_path)) {
@@ -2791,7 +2858,8 @@ std::optional<NativeAnswer> FlowSession::handler_local(FlowRange range,std::span
         auto listing=discover(image,range,bytes,{},4096,image.contiguous_code(range.start,bytes.size()),
                               true,false,TransferView::Edges,nullptr,entries);
         if (listing.ops.empty() || listing.overlapping || listing.resume ||
-            (!listing.partial.empty() && listing.partial!="unresolved indirect jump") ||
+            (!listing.partial.empty() && listing.partial!="unresolved indirect jump" &&
+             !padded_flow_exit(image,range,listing)) ||
             !listing.call_entries.empty() || listing_bytes(listing)>2u*1024*1024) return {};
         auto view=std::make_unique<FunctionView>();
         view->range=range;
@@ -2822,7 +2890,7 @@ std::optional<NativeAnswer> FlowSession::handler_local(FlowRange range,std::span
         }
     }
     if (!count) return {};
-    if (count!=1 || !graph.code.partial.empty()) sole_entry=0;
+    if (count!=1 || graph.code.partial=="unresolved indirect jump") sole_entry=0;
     if (mode==NativeMode::Guards) return guard_evidence(image,graph,state->mode,range,target,limit,skip);
     return local_evidence(image,graph,range,target,mode,reg,limit,false);
 }

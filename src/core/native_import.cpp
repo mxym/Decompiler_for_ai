@@ -256,6 +256,7 @@ std::optional<Image::StackAllocation> Image::fixed_stack_allocation(std::uint32_
     if (raw.size()<prologue || !contiguous_code(row.begin,prologue)) return {};
     const auto code=raw.first(prologue);
     bool matched=false,loaded_size=false,probed=false;
+    std::uint32_t probe_call=0;
     for (unsigned off=0;off<code.size();) {
         ZydisDecodedInstruction ins;
         ZydisDecodedOperand ops[ZYDIS_MAX_OPERAND_COUNT_VISIBLE];
@@ -287,10 +288,11 @@ std::optional<Image::StackAllocation> Image::fixed_stack_allocation(std::uint32_
                 (ops[0].reg.value==ZYDIS_REGISTER_EAX || ops[0].reg.value==ZYDIS_REGISTER_RAX) &&
                 ops[1].type==ZYDIS_OPERAND_TYPE_IMMEDIATE && ops[1].imm.value.u==bytes;
         if (probed && off!=alloc_end) return {};
+        if (probe) probe_call=row.begin+off-ins.length;
         probed=probe;
     }
     if (!matched || probed) return {};
-    return StackAllocation{row.begin,row.begin+prologue,row.end,bytes};
+    return StackAllocation{row.begin,row.begin+prologue,row.end,bytes,probe_call};
 }
 
 std::optional<Image::RuntimePiece> Image::handler_record(std::uint32_t begin,std::uint32_t end,std::uint32_t unwind) const {

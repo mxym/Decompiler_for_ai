@@ -7,6 +7,10 @@
 namespace dfa::native {
 struct Image;
 
+// Verify both the caller's fixed allocation and the helper's register
+// effects. This does not establish a general memory or flags contract.
+bool preserved_probe_call(const Image &image,std::uint32_t ip,std::uint32_t target,unsigned length);
+
 // Scalar input locations at a particular target. Unencoded widths are
 // physical observations. A corroborated declaration can require more
 // bits at the call. A zero width denotes a gap in the observations.

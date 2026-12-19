@@ -546,6 +546,9 @@ struct FunctionLocations {
     static bool known(native::InstructionPosition position) {
         return position==native::InstructionPosition::Start || position==native::InstructionPosition::Fallthrough;
     }
+    static bool unlisted(native::InstructionPosition position) {
+        return position==native::InstructionPosition::Unreached || position==native::InstructionPosition::Unknown;
+    }
     std::optional<NativeAnswer> handler_evidence(const native::Image::RuntimePiece &owner,
             const native::ExceptionPaths &paths,std::uint32_t at,NativeMode mode,std::string_view reg,
             unsigned limit,unsigned skip=0) const {
@@ -566,7 +569,9 @@ struct FunctionLocations {
         roots.erase(std::unique(roots.begin(),roots.end()),roots.end());
         if (roots.empty() || roots.size()>64) return {};
         const native::FlowRange primary{owner.entry,owner.entry_end};
-        if (position(primary,at)!=native::InstructionPosition::Unreached) return {};
+        // A partial primary cannot by itself exclude a pad. The joint
+        // graph checks instruction boundaries and reverse reachability.
+        if (!unlisted(position(primary,at))) return {};
         std::uint32_t sole_entry=0;
         auto result=session->handler_local(primary,roots,at,mode,reg,limit,skip,sole_entry);
         if (result && result->error.empty()) {
@@ -1093,16 +1098,15 @@ NativeAnswer query_image(const native::Image &image, const std::filesystem::path
                 owner->begin==entry && owner->entry_end==end && owner->end==end && exceptions.get(*owner).gnu_roots;
             if (referenced && cleanup) {
                 // A regular xref page can also contain data references.
-                // Only try the exact route for a matching E8 outside
-                // normal reachability. Its checked multi-root walk must
+                // Only try the exact route for a matching E8 absent
+                // from the normal listing. Its checked multi-root walk must
                 // verify this very PC. Fall back to the original fragment
                 // when the walk cannot establish a unique cleanup row.
                 const auto bytes=image.at(*rva,true);
                 const auto &paths=exceptions.get(*owner).paths;
                 if (bytes.size()>=5 && bytes[0]==0xe8 &&
                     std::int64_t(*rva)+5+native::xref::detail::signed32(bytes.data()+1)==*request.direct_ref_target &&
-                    std::any_of(paths.begin(),paths.end(),[&](const auto &p){return p.entry<=*rva;}) &&
-                    locations.position(*selected,*rva)==native::InstructionPosition::Unreached) {
+                    !paths.empty() && paths.size()<=64 && locations.unlisted(locations.position(*selected,*rva))) {
                     HandlerSite nested;
                     auto exact=query_image(image,path,request,limit,history,flow,gpu,nested,exceptions,index,lookup,true);
                     if (exact.cleanup_call) return exact;

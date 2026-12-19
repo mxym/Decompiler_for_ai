@@ -728,9 +728,9 @@ InputProbe inspect(const Image &image,U32 target,Budget &budget,unsigned depth);
 // Recognize stack helpers by their register effects, independently of
 // symbol names. Both scratch registers are saved, all branches stay
 // inside the page walk, and only a read or an identity OR touches memory.
-bool preserving_stack_helper(const Image &image,U32 target) {
+bool preserving_stack_helper(const Image &image,U32 target,std::size_t bound=96) {
     auto code=image.at(target,true);
-    code=code.first(std::min<std::size_t>(code.size(),96));
+    code=code.first(std::min({code.size(),bound,std::size_t(96)}));
     std::array<bool,96> starts{},destinations{};
     constexpr Reg saves[]={ZYDIS_REGISTER_RCX,ZYDIS_REGISTER_RAX};
     unsigned off=0,saved=0,begin=0;
@@ -3121,6 +3121,15 @@ InputProbe inspect(const Image &image,U32 target,Budget &budget,unsigned depth) 
     return result;
 }
 } // namespace
+
+bool preserved_probe_call(const Image &image,U32 ip,U32 target,unsigned length) {
+    if (image.sysv_abi()) return false;
+    const auto own=image.runtime_piece(ip);
+    if (!own || own->begin!=own->entry || ip-own->begin>=255 ||
+        (target>=own->begin && target<own->end)) return false;
+    const auto frame=image.fixed_stack_allocation(own->end-1);
+    return frame && frame->probe_call==ip && preserving_stack_helper(image,target,length);
+}
 
 InputEncoding call_input_encoding(const Image &image,U32 target) {
     const auto name=linkage_name(image,target);

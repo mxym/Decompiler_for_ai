@@ -191,6 +191,69 @@ def check_edges(exe, path):
         assert "entry rdi" in str(answer) and ("SysV integer arg1" in str(answer)) != startup, answer
 
 
+def check_partial_paths(exe, path):
+    # One edge ends in padding up to the next runtime entry. It cannot
+    # supply a new local predecessor, even if the last call returns.
+    for prefix, expected in (("b9 11000000", [0x1000]),
+                             ("85c0 7407 b901000000 eb05 b902000000", [0x1004, 0x100b])):
+        head = bytes.fromhex(prefix + " 85d2 7506")
+        pc = 0x1000 + len(head)
+        body = head + b"\xe8" + struct.pack("<i", 0x1020-pc-5) + b"\xc3\x90\x90"
+        data, offsets = program([body, bytes.fromhex("4889c8c3")])
+        assert offsets[1] == 0x1020
+        data[0x200+len(body):0x220] = b"\x90" * (32-len(body))
+        path.write_bytes(data)
+        query = f"origin {pc:x},ecx"
+        source, = after_body(exe, path, "explain entry", query)
+        assert [x["rva"] for x in source["lines"]] == expected, source
+        assert "extent ends at fall-through" in source["scope"], source
+        # A real jump back through the gap invalidates the argument.
+        data[0x200+len(body):0x202+len(body)] = bytes((0xeb, (pc-0x1000-len(body)-2) & 255))
+        path.write_bytes(data)
+        unknown, = session(exe, path, query)
+        assert not unknown["lines"], unknown
+
+    # A different arm has an unknown indirect exit. Only the direct edge
+    # to the query is evidence, and cannot close the full function.
+    data, _ = program([bytes.fromhex("4889d1 85c0 7402 ffe0 c3")])
+    path.write_bytes(data)
+    source, = after_body(exe, path, "explain entry", "origin 1009,rcx")
+    assert source["lines"][0]["rva"] == 0x1000 and "via +0x1005" in source["scope"], source
+    assert "partial: unresolved indirect jump" in source["scope"], source
+    explicit, = session(exe, path, "origin 1009,rcx 12 0 1009")
+    assert not explicit["lines"], explicit
+
+
+def check_leaf_loops(exe, path):
+    caller = bytes.fromhex("b9 2a000000 ba 15000000 e8 01000000 c3")
+    for code, preserved in (
+            ("85d2 7404 ffca 75fc c3", True),
+            ("85d2 7406 8801 ffca 75fa c3", True),   # writes through an argument
+            ("85d2 7406 fec1 ffca 75fa c3", False),  # CL is part of RCX
+            ("85d2 7404 ffca 75fc 0f45ca c3", False),  # conditional write
+            ("85d2 7404 ffca 75fd c3", False),       # overlapping stream
+            ("85d2 7404 ffca 75fc ffe0", False),     # open exit
+            ("85d2 7404 ffca 75fc 0f05 c3", False),  # opaque effect
+            ("85d2 7407 880424 ffca 75f9 c3", False),  # writes to the return slot
+            ("85d2 7404 ffca 75fc ffd0 c3", False)):  # nested call
+        data, _ = program([caller, bytes.fromhex(code)])
+        path.write_bytes(data)
+        first, other, again = session(exe, path, "origin 100f,rcx", "origin 100f,rdx", "origin 100f,rcx")
+        assert first == again and bool(first["lines"]) == preserved, (code, first)
+        assert not other["lines"], (code, other)
+        if preserved:
+            assert first["lines"][0]["rva"] == 0x1000, first
+            assert ("assuming normal return" in first["scope"]) == ("8801" in code), first
+        # The helper is on one arm only. A cached mask must not leak
+        # onto the other register or overwrite the other arm's evidence.
+        gated = bytes.fromhex("b9 2a000000 85c0 7405 e802000000 c3")
+        data, _ = program([gated, bytes.fromhex(code)])
+        path.write_bytes(data)
+        joined, = session(exe, path, "origin 100e,ecx")
+        assert joined["lines"][0]["rva"] == 0x1000, joined
+        assert ("additional sources unresolved" not in joined["scope"]) == preserved, (code, joined)
+
+
 def check_history(exe, path):
     # Three independent guards precede the read. Interleave eight
     # different functions, then replace the oldest body and graph.
@@ -295,6 +358,8 @@ if __name__ == "__main__":
         exe = Path(sys.argv[1]).resolve()
         check_inputs(exe, Path(tmp)/"inputs.dll")
         check_edges(exe, Path(tmp)/"transfers.bin")
+        check_partial_paths(exe, Path(tmp)/"partial.dll")
+        check_leaf_loops(exe, Path(tmp)/"leaf.dll")
         check_history(exe, Path(tmp)/"history.dll")
         check_cvtt_sources(exe, Path(tmp))
     print("[PASS] saved inputs and shared evidence across origin joins")
