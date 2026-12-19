@@ -384,6 +384,25 @@ def check_local_buffers(exe, path):
         check("57 48 83 ec 40 85 c9 48 8d 7c 24 20 " + init + " 48 83 c4 40 5f c3", valid)
 
 
+def check_reconverging_values(exe, path):
+    # Sixteen independent tests. Each arm can replace RDX with a frame
+    # pointer. Only an unconditional full overwrite makes those inputs
+    # equivalent before the next split. Include a memory address use.
+    for update, tail, valid in (
+        ("31 d2", "89 d0", True), ("ba 04000000", "89 d0", True),
+        ("b2 04", "48 8b 02", False), ("48 0f 44 d0", "48 8b 02", False),
+        ("48 8b 12", "89 d0", False),
+    ):
+        code = bytearray.fromhex("48 83 ec 38")
+        for i in range(16):
+            code += b"\xf7\xc1" + struct.pack("<I", 1 << i)
+            code += bytes.fromhex("74 05 48 8d 54 24 20 " + update) + b"\x90" * 12
+        code += bytes.fromhex(tail + " 48 83 c4 38 c3")
+        entry = 0x1000 + (len(code)+15)//16*16
+        view = pe_call(exe, path, [code], "b9 03000000", slots=(0x1000, entry))
+        assert ("sub_1000(3)" in view) == valid, (update, view)
+
+
 def check_anonymous_recursion(exe, path):
     # Only the direct re-entry can use the same argument slots. Require
     # an independently reachable normal return and a single unwind extent.
@@ -717,11 +736,22 @@ def check_leaf_copies(exe, path):
 
 
 def check_partial_sources(exe, path):
+    # SBB of a register with itself uses the incoming carry only.
+    # Keep both encodings, an absent carry and a different source.
+    for code, valid in (("83 f9 04 19 c0 83 e0 07", True), ("83 f9 04 1b c0", True),
+                        ("89 c8 19 d2 89 d0", False), ("83 f9 04 19 d0", False)):
+        leaf = bytes.fromhex(code + " c3")
+        view = pe_call(exe, path, [leaf], "b9 03000000", slots=(0x1000, 0x1010))
+        assert ("sub_1000(3)" in view) == valid, (code, view)
+
     # A wide merge of byte predicates carries stale upper bytes of EBP.
     # They can die in a byte read, but not in flags, a full result or
     # a memory write on even one arm of a branch.
     prefix = "55 44 0f b6 09 85 d2 40 0f 94 c5 41 09 e9 "
     for after, valid in (("83 fa 03 40 0f 94 c5 41 08 e9 41 0f b6 c1", True),
+                         ("44 89 cd 40 88 29 40 84 ed 0f b6 c5", True),
+                         ("44 89 cd 89 29 40 84 ed 0f b6 c5", False),
+                         ("44 89 cd 40 0f 94 c5 40 84 ed 31 c0", False),
                          ("83 fa 03 44 88 09", True), ("83 fa 03 44 89 09", False),
                          ("83 fa 03 44 89 c8", False), ("0f 94 c0 41 0f b6 c1", False),
                          ("83 fa 03 74 03 44 89 09 41 0f b6 c1", False)):
@@ -1709,6 +1739,7 @@ if __name__ == "__main__":
         check_stack_forwarding(exe, root / "stack-forward.dll")
         check_helper_budget(exe, root / "helper-budget.dll")
         check_local_buffers(exe, root / "buffers.dll")
+        check_reconverging_values(exe, root / "diamonds.dll")
         check_anonymous_recursion(exe, root / "anonymous.dll")
         check_peer_setups(exe, root / "peers.dll")
         check_peer_entries(exe, root / "peer-entries.dll")

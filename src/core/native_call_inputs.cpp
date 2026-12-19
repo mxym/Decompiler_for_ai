@@ -996,22 +996,99 @@ struct Probe {
     State &path(unsigned i) {
         return i<paths.size() ? paths[i] : extra_paths[i-paths.size()];
     }
+    // On a retry, two paths can differ only in a scratch value that the
+    // continuation immediately replaces. Prove that locally. Stop before
+    // any transfer, partial/conditional update or unknown implicit use.
+    struct Kills {unsigned short key=0,mask=0;};
+    std::array<Kills,32> kills{};
+    unsigned killed_before_read(unsigned off) {
+        auto &entry=kills[off%kills.size()];
+        if (entry.key==off+1) return entry.mask;
+        entry.key=static_cast<unsigned short>(off+1);
+        const auto bit=[](Reg reg) {
+            const int i=gpr_number(reg);
+            return i<0 ? 0u : 1u<<i;
+        };
+        unsigned read=1u<<4,dead=0;
+        for (unsigned n=0;n<12 && off<bytes.size();++n) {
+            Ins ins;
+            Operand ops[ZYDIS_MAX_OPERAND_COUNT];
+            if (!intel_decoder().read_data_selected(bytes.subspan(off),ins,ops)) break;
+            off+=ins.length;
+            if (ins.mnemonic==ZYDIS_MNEMONIC_RET) {
+                // Only RAX and RSP can affect this anonymous Win64 return.
+                dead|=~(read|1u);
+                break;
+            }
+            if (ins.mnemonic==ZYDIS_MNEMONIC_NOP) continue;
+            const bool clear=zero(ins,ops);
+            if (!clear && ins.mnemonic!=ZYDIS_MNEMONIC_MOV && ins.mnemonic!=ZYDIS_MNEMONIC_LEA &&
+                ins.mnemonic!=ZYDIS_MNEMONIC_MOVZX && ins.mnemonic!=ZYDIS_MNEMONIC_MOVSX &&
+                ins.mnemonic!=ZYDIS_MNEMONIC_MOVSXD && ins.mnemonic!=ZYDIS_MNEMONIC_POP &&
+                ins.mnemonic!=ZYDIS_MNEMONIC_TEST && ins.mnemonic!=ZYDIS_MNEMONIC_CMP &&
+                ins.mnemonic!=ZYDIS_MNEMONIC_ADD && ins.mnemonic!=ZYDIS_MNEMONIC_SUB) break;
+            if (!ins.operand_count_visible || (ops[0].type==ZYDIS_OPERAND_TYPE_MEMORY &&
+                (ops[0].actions&ZYDIS_OPERAND_ACTION_MASK_WRITE))) break;
+            for (unsigned i=0;i<ins.operand_count;++i) {
+                const auto &v=ops[i];
+                if (v.type==ZYDIS_OPERAND_TYPE_MEMORY) read|=bit(v.mem.index)|bit(v.mem.base);
+                if (v.type==ZYDIS_OPERAND_TYPE_REGISTER && !clear &&
+                    (v.actions&ZYDIS_OPERAND_ACTION_MASK_READ)) read|=bit(v.reg.value);
+            }
+            const auto &dst=ops[0];
+            if (dst.type==ZYDIS_OPERAND_TYPE_REGISTER && (dst.actions&ZYDIS_OPERAND_ACTION_MASK_WRITE)) {
+                if (dst.size<32 || (dst.actions&ZYDIS_OPERAND_ACTION_CONDWRITE)) break;
+                dead|=bit(dst.reg.value)&~read;
+            }
+        }
+        entry.mask=static_cast<unsigned short>(dead);
+        return entry.mask;
+    }
+    bool covered_state(const State &old,State incoming) {
+        // Use one real incoming state. Combining the stores from two
+        // different arms could manufacture a return alias. A path with
+        // a superset of pending writes/escapes already tests each such
+        // alias, as long as all the live sources remain identical.
+        if ((incoming.stored&~old.stored) || (incoming.forwarded_stores&~old.forwarded_stores) ||
+            (incoming.passed_addresses&~old.passed_addresses) || (incoming.vector&~old.vector)) return false;
+        incoming.stored=old.stored;
+        incoming.forwarded_stores=old.forwarded_stores;
+        incoming.passed_addresses=old.passed_addresses;
+        incoming.vector=old.vector;
+        const auto dead=killed_before_read(old.off);
+        // A recursive return needs an independent exit. Keep a possible
+        // narrow witness until we see one, and retain pre-store fields
+        // that could rule out an implicit return buffer.
+        if ((self_call && !narrow_exit && (incoming.narrow_values&~old.narrow_values&~dead)) ||
+            (!(dead&1u) && (incoming.field_result&~old.field_result))) return false;
+        incoming.copies=(incoming.copies&~dead)|(old.copies&dead);
+        incoming.preserved=(incoming.preserved&~dead)|(old.preserved&dead);
+        for (auto mask=dead;mask;mask&=mask-1) {
+            const auto reg=std::countr_zero(mask);
+            incoming.stack[reg]=old.stack[reg];
+            incoming.aliases[reg]=old.aliases[reg];
+            incoming.call_results[reg]=old.call_results[reg];
+            incoming.values[reg]=old.values[reg];
+        }
+        if (static_cast<const AbiState &>(old)!=incoming) return false;
+        for (unsigned j=0;j<old.values.size();++j) {
+            const auto a=old.values[j],b=incoming.values[j];
+            if (a==b) continue;
+            if (!a.origin || !(nonvolatile&(1u<<(a.origin-1))) ||
+                (b.origin && b.origin!=a.origin) || (b.bytes&~a.bytes)) return false;
+        }
+        return true;
+    }
     bool merge(unsigned i,const State &s) {
         auto &old=path(i);
-        if (old.off!=s.off || static_cast<const AbiState &>(old)!=s) return false;
-        // The retry can keep a single path's return-width witness.
+        if (old.off!=s.off) return false;
+        // An exact retry state can keep a single path's width witness.
         // A path with *more* live nonvolatile bytes also checks every
         // possible conflicting use of a subset of those same bytes.
         // Never combine different argument sources or different aliases.
         if (!refine && (old.narrow_values!=s.narrow_values || old.flags!=s.flags)) return false;
-        if (old.values!=s.values) {
-            if (!refine || layout) return false;
-            for (unsigned j=0;j<old.values.size();++j) {
-                const auto a=old.values[j],b=s.values[j];
-                if (a==b) continue;
-                if (!a.origin || !(nonvolatile&(1u<<(a.origin-1))) ||
-                    (b.origin && b.origin!=a.origin) || (b.bytes&~a.bytes)) return false;
-            }
+        if (static_cast<const AbiState &>(old)!=s || old.values!=s.values) {
+            if (!refine || layout || unix_abi || !covered_state(old,s)) return false;
         }
         // Outgoing bytes must exist on every path. Intersect before
         // visiting a join. Revisit an already processed join only if
@@ -1465,14 +1542,13 @@ struct Probe {
         return true;
     }
 
-    bool comparison_follows(unsigned off,int id=-1,unsigned live=0) const {
+    bool comparison_follows(unsigned off,int id,unsigned live) const {
         if (off>=bytes.size()) return false;
         Ins ins;
         Operand ops[ZYDIS_MAX_OPERAND_COUNT_VISIBLE];
         if (!intel_decoder().read(bytes.subspan(off),ins,ops) ||
             ins.encoding!=ZYDIS_INSTRUCTION_ENCODING_LEGACY) return false;
         if (ins.mnemonic!=ZYDIS_MNEMONIC_CMP && ins.mnemonic!=ZYDIS_MNEMONIC_TEST) return false;
-        if (id<0) return true;
         for (unsigned i=0;i<ins.operand_count_visible;++i) {
             const auto &v=ops[i];
             if (v.type==ZYDIS_OPERAND_TYPE_REGISTER && gpr_number(v.reg.value)==id &&
@@ -1482,6 +1558,28 @@ struct Probe {
     }
 
     enum class UpperUse { Live, Dead, ReturnOnly };
+
+    // The low byte determines parity, while ZF and SF can depend on
+    // every surviving upper lane of a logical result. Plain copies and
+    // stores may separate that result from the flag replacement.
+    bool replaces_logical_flags(unsigned off) const {
+        constexpr auto affected=ZYDIS_CPUFLAG_ZF|ZYDIS_CPUFLAG_SF;
+        for (unsigned n=0;n<6 && off<bytes.size();++n) {
+            Ins ins;
+            Operand ops[ZYDIS_MAX_OPERAND_COUNT_VISIBLE];
+            if (!intel_decoder().read(bytes.subspan(off),ins,ops) ||
+                ins.encoding!=ZYDIS_INSTRUCTION_ENCODING_LEGACY) break;
+            if (const auto *f=ins.cpu_flags) {
+                if (f->tested&affected) return false;
+                if (((f->modified|f->set_0|f->set_1)&affected)==affected) return true;
+            }
+            if (ins.mnemonic!=ZYDIS_MNEMONIC_MOV && ins.mnemonic!=ZYDIS_MNEMONIC_LEA &&
+                ins.mnemonic!=ZYDIS_MNEMONIC_NOP && ins.mnemonic!=ZYDIS_MNEMONIC_MOVZX &&
+                ins.mnemonic!=ZYDIS_MNEMONIC_MOVSX && ins.mnemonic!=ZYDIS_MNEMONIC_MOVSXD) break;
+            off+=ins.length;
+        }
+        return false;
+    }
 
     // Logical operations and CMOV preserve byte positions. Follow
     // residual entry bytes until both their data and flag uses die.
@@ -1507,6 +1605,7 @@ struct Probe {
                 if (flags&f->tested) break;
                 flags&=~(f->modified|f->set_0|f->set_1);
             }
+            if (!regs && !flags) return UpperUse::Dead;
             const auto &to=ops[0],&from=ops[1];
             const auto m=ins.mnemonic;
             const auto dest=to.type==ZYDIS_OPERAND_TYPE_REGISTER ? bit(to.reg.value) : 0u;
@@ -1568,6 +1667,11 @@ struct Probe {
         }
 
         const bool clear=zero(ins,ops);
+        // SBB r,r consumes CF, checked by flags() above. It does not
+        // consume the old register or necessarily produce zero.
+        const bool borrow=m==ZYDIS_MNEMONIC_SBB && ins.operand_count_visible==2 &&
+            ops[0].type==ZYDIS_OPERAND_TYPE_REGISTER && ops[1].type==ZYDIS_OPERAND_TYPE_REGISTER &&
+            ops[0].reg.value==ops[1].reg.value;
         // AND and TEST determine both their data result and their flags
         // from the same bits. Memory addresses are still read normally.
         const bool mask_reads=ins.encoding==ZYDIS_INSTRUCTION_ENCODING_LEGACY && ins.operand_count_visible==2 &&
@@ -1663,7 +1767,7 @@ struct Probe {
                 if (!memory(s,op,width,m==ZYDIS_MNEMONIC_LEA,!i ? &saved : nullptr,home,
                             (ins.attributes&ZYDIS_ATTRIB_HAS_LOCK)!=0,scalar,
                             index<0 ? UINT64_MAX : ~zeros.registers[index])) return false;
-            } else if (!clear && op.type==ZYDIS_OPERAND_TYPE_REGISTER &&
+            } else if (!clear && !borrow && op.type==ZYDIS_OPERAND_TYPE_REGISTER &&
                        (op.actions&ZYDIS_OPERAND_ACTION_MASK_READ)) {
                 const auto reg=gpr_number(op.reg.value);
                 if (!unix_abi && reg>=0 && s.stack[reg]!=no_stack && s.stack[reg]>=8 &&
@@ -1708,9 +1812,11 @@ struct Probe {
                         // dword operation after SETcc. Keep the stale
                         // nonvolatile lanes until overwritten, including
                         // across branches. A wide use still conflicts.
-                        if (i==1 && dst!=4 && op.size==32 && !s.values[dst].bytes &&
-                            (nonvolatile&(1u<<(s.values[reg].origin-1))) && comparison_follows(s.off)) {
-                            residual={s.values[reg].origin,static_cast<unsigned char>(live)};
+                        const auto source=1u<<(s.values[reg].origin-1);
+                        if (dst!=4 && op.size==32 && (nonvolatile&source) &&
+                            (!residual.origin || residual.origin==s.values[reg].origin) &&
+                            replaces_logical_flags(s.off)) {
+                            residual={s.values[reg].origin,static_cast<unsigned char>(live|residual.bytes)};
                             continue;
                         }
                         const auto use=upper_use(s.off,dst,live);
