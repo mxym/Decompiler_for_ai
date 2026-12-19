@@ -2,6 +2,7 @@
 #include "gpu_device.hpp"
 #include "native_decode.hpp"
 #include "native_dominance.hpp"
+#include "native_exception.hpp"
 #include "native_field_listing.hpp"
 #include "native_dispatch_targets.hpp"
 #include "native_function.hpp"
@@ -242,7 +243,7 @@ std::span<const std::uint8_t> extent(const Image &image, FlowRange r, unsigned i
 }
 Code discover(const Image &image, FlowRange r, std::span<const std::uint8_t> bytes, std::span<const std::uint8_t> hints,
               std::size_t budget, bool contiguous, bool recover_switches = true, bool listing_only = false,
-              TransferView view=TransferView::Full) {
+              TransferView view=TransferView::Full,const ExceptionPaths *cleanups=nullptr) {
     Code code;
     if (bytes.empty())
         return code;
@@ -317,8 +318,21 @@ Code discover(const Image &image, FlowRange r, std::span<const std::uint8_t> byt
                 issue("overlapping instruction streams");
                 break;
             }
-            if (op.flow==Flow::Call)
+            if (op.flow==Flow::Call) {
                 op.no_return=exit_calls.stops(op.ip,op.target==missing ? std::nullopt : std::optional{op.target});
+                if (cleanups) {
+                    const auto &paths=cleanups->paths;
+                    const auto it=std::upper_bound(paths.begin(),paths.end(),ip,
+                        [](auto ip,const auto &p){return ip<p.end;});
+                    if (it!=paths.end() && ip+op.length>it->begin) {
+                        if (ip<it->begin || ip+op.length>it->end) issue("partial protected call");
+                        else {
+                            code.labels.push_back(it->entry);
+                            todo.push_back(it->entry);
+                        }
+                    }
+                }
+            }
             if (!code.ops.empty() && code.ops.back().ip > op.ip)
                 ordered = false;
             code.ops.push_back(op);
@@ -362,7 +376,7 @@ Code discover(const Image &image, FlowRange r, std::span<const std::uint8_t> byt
     }
     order();
     if ((!code.switches.empty() || !code.jumps.empty()) && overlap)
-        return discover(image,r,bytes,hints,budget,contiguous,false,listing_only,view);
+        return discover(image,r,bytes,hints,budget,contiguous,false,listing_only,view,cleanups);
     code.labels.insert(code.labels.end(),code.call_entries.begin(),code.call_entries.end());
     if (!code.switches.empty()) {
         for (const auto dest : code.labels) note_switch_entry(code.switches,dest);
@@ -2771,6 +2785,12 @@ NativeAnswer FlowSession::guards(FlowRange range, std::uint32_t target, unsigned
         out.lines.push_back({op.ip, std::move(text),context});
     }
     return out;
+}
+
+FlowListing peer_listing(const Image &image,FlowRange range,const ExceptionPaths *cleanups) {
+    const auto bytes=extent(image,range,0);
+    return discover(image,range,bytes,{},4096,image.contiguous_code(range.start,bytes.size()),
+                    true,false,TransferView::Edges,cleanups);
 }
 
 FlowListing field_listing(const Image &image,FlowRange range) {

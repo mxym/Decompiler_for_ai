@@ -516,6 +516,9 @@ struct RecentFunction {
 std::vector<NativeLine> switch_outline(const std::map<std::uint32_t,SwitchTable> &tables,bool wide_only,
                                        const std::function<bool(std::uint32_t)> &reached,FlowRange primary={});
 struct ExceptionPaths;
+// Bounded reachability for independent call setup checks. Verified
+// exception roots are entry barriers, never normal predecessor edges.
+FlowListing peer_listing(const Image &image,FlowRange range,const ExceptionPaths *cleanups);
 NativeAnswer explain_function(const Image &image, std::uint32_t start, std::optional<std::uint32_t> end,
                               NativeMode mode, std::uint32_t limit, std::uint32_t skip, RecentFunction *recent = nullptr,
                               bool fragment = false, bool *large = nullptr,BodyFormat format={},

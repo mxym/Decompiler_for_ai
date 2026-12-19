@@ -497,6 +497,28 @@ def check_peer_setups(exe, path):
         view = text(run(exe, path, queries[:1])[0])
         assert ("sub_1010(" in view) == valid, (gap, extra, view)
 
+    # Both arms must cross a returning call before the shared setup.
+    # An additional independent caller corroborates this joined site.
+    for arm, skip, other, valid in (
+        (reset, 0, True, True), (reset, 0, False, False), (b"", 0, True, False),
+        (reset + bytes.fromhex("89 da"), 0, True, False), (reset, len(arg), True, False),
+    ):
+        jump = bytes((0xeb, len(arm) + 2))
+        arms = bytes.fromhex("85 ff 74 08") + reset + jump + arm + bytes((0xeb, skip))
+        callers = [first, (frame + arms + arg, end, 1)]
+        if other:
+            callers.append((frame + arg, end, 1))
+        queries = image(leaf, callers)
+        view = text(run(exe, path, queries[:1])[0])
+        assert ("sub_1010(" in view) == valid, (arm, skip, other, view)
+
+    # A long owner with a small reachable region can still provide a
+    # peer. Do not count the same bytes after an unconditional return.
+    for prefix, valid in ((b"", True), (end, False)):
+        queries = image(leaf, [first, (frame + prefix + reset + arg, end + bytes(8192), 1)])
+        view = text(run(exe, path, queries[:1])[0])
+        assert ("sub_1010(" in view) == valid, (prefix, view)
+
     # Only the first argument may be inherited at an aligned first
     # call. Verify its full save, the prologue and the other positions.
     two = bytes.fromhex("48 83 ec 28 8b 01 85 d2 74 06 ff 15 20000000 48 83 c4 28 c3")
@@ -511,6 +533,53 @@ def check_peer_setups(exe, path):
         queries = image(two, [(pre + bytes.fromhex(save) + second, post, 1), peer])
         view = text(run(exe, path, queries[:1])[0])
         assert ("sub_1010(rcx,edx=7)" in view) == valid, (save, view)
+
+
+def check_peer_entries(exe, path):
+    from test_native_switch_forms import fixture
+    leaf = bytes.fromhex("48 83 ec 28 8b 01 85 c0 74 06 ff 15 20000000 48 83 c4 28 c3")
+    frame = bytes.fromhex("48 83 ec 38")
+    end = bytes.fromhex("48 83 c4 38 c3")
+    src = frame + bytes.fromhex("85 ff 75 05") + end + bytes.fromhex("48 8d 4c 24 30 c6 44 24 32 01")
+    caller = src + direct(0xe8, 0x10a0+len(src), 0x1080) + end
+
+    def check(data, table, valid):
+        data[0x280:0x280+len(leaf)] = leaf
+        data[0x2a0:0x2a0+len(caller)] = caller
+        struct.pack_into("<I", data, 0x98+16, 0x10a0)
+        struct.pack_into("<I", data, 0x98+140, 36)
+        struct.pack_into("<6I", data, table+12, 0x1080, 0x1080+len(leaf), 0, 0x10a0, 0x10a0+len(caller), 0)
+        path.write_bytes(data)
+        queries = ["explain entry", "explain 1000", "explain entry"]
+        first, _, again = run(exe, path, queries)
+        assert first == again and ("sub_1080(" in text(first)) == valid, (valid, first)
+
+    # A switch may enter the block at the returning call. A separate
+    # edge into its setup, the new call or an interior byte invalidates it.
+    guard = frame + bytes.fromhex("83 f9 03 77 37 89 c9 48 8d 15")
+    guard += struct.pack("<i", 0x2000 - 0x1000 - len(guard) - 4)
+    code = guard + bytes.fromhex("48 63 04 8a 48 01 d0 ff e0")
+    block = bytes.fromhex("ff 15 00010000 48 89 d9") + direct(0xe8, 0x1069, 0x1080) + end
+    for edge, valid in ((0x1058, True), (0x1066, False), (0x1069, False), (0x1067, False)):
+        data = fixture(code)
+        # The three runtime rows at RVA 20e0 extend beyond 2100.
+        struct.pack_into("<I", data, 0x98+240+40+8, 0x200)
+        for off in (0x40, 0x48, 0x50, 0x58):
+            data[0x200+off:0x200+off+len(end)] = end
+        data[0x260:0x260+len(block)] = block
+        struct.pack_into("<4i", data, 0x400, *(x-0x2000 for x in (0x1048, 0x1050, edge, 0x1060)))
+        check(data, 0x4e0, valid)
+
+    # A cleanup outside the argument group does not spoil the reset.
+    # A partial protected call, or an exceptional entry after the reset,
+    # cannot be used even when the normal path alone looks sufficient.
+    for size, pad, valid in ((5, 0x30, True), (4, 0x30, False), (5, 18, False), (5, 21, False)):
+        data = gnu_invoice()
+        data[0x212:0x21b] = bytes.fromhex("48 89 d9") + direct(0xe8, 0x1015, 0x1080) + b"\x90"
+        data[0x21b:0x221] = bytes.fromhex("48 83 c4 30 5b c3")
+        data[0x230:0x236] = b"\xff\x15" + struct.pack("<i", 0x22c0-0x1036)
+        data[0x44c:0x454] = bytes((255, 255, 1, 4, 13, size, pad, 0))
+        check(data, 0x400, valid)
 
 
 def check_repeated_call_window(exe, path):
@@ -1642,6 +1711,7 @@ if __name__ == "__main__":
         check_local_buffers(exe, root / "buffers.dll")
         check_anonymous_recursion(exe, root / "anonymous.dll")
         check_peer_setups(exe, root / "peers.dll")
+        check_peer_entries(exe, root / "peer-entries.dll")
         check_repeated_call_window(exe, root / "repeated.dll")
         check_stack_probe(exe, root / "stack-probe.dll")
         check_joined_inputs(exe, root / "joins.dll")
