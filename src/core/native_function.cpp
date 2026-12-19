@@ -5623,13 +5623,23 @@ NativeAnswer body_page(const Image &image, const FunctionCode &code, FunctionBod
                        NativeMode mode, std::size_t limit, std::size_t skip,BodyFormat format,bool preview=false,unsigned outline_count=0) {
     NativeAnswer answer;
     answer.scope = "pseudo-C" + scope;
-    if (code.object_bases) answer.scope+=image.sysv_abi() ? "; SysV integer inputs" : "; Win64 inputs";
-    if (body.stack_depth && mode==NativeMode::Explain)
-        answer.scope+="; rsp=entry.rsp-"+std::to_string(body.stack_depth);
-    if (body.candidate_bits) answer.scope+=body.candidate_bits==8 ? "; AL result?" :
-                                           body.candidate_bits==32 ? "; EAX result?" : "; RAX result?";
-    if (body.uses_assembly(mode==NativeMode::Explain))
-        answer.scope += "; inline assembly";
+    // A single selected call has its own context. In particular the
+    // caller's tentative return width must not look like a callee fact.
+    // Ordinary pages keep a stable scope as the reader moves through them.
+    const bool single=format.terse && format.require_call && !skip && limit==1 &&
+        mode==NativeMode::Explain && !image.project && !format.overview;
+    const auto describe=[&](std::string_view text,bool raw) {
+        if (code.object_bases && (!single || text.find("arg")!=text.npos || text.find("entry.")!=text.npos))
+            answer.scope+=image.sysv_abi() ? "; SysV integer inputs" : "; Win64 inputs";
+        if (body.stack_depth && mode==NativeMode::Explain &&
+            (!single || text.find("rsp")!=text.npos || text.find("esp")!=text.npos))
+            answer.scope+="; rsp=entry.rsp-"+std::to_string(body.stack_depth);
+        if (body.candidate_bits && (!single || text.find("return ")!=text.npos))
+            answer.scope+=body.candidate_bits==8 ? "; AL result?" :
+                          body.candidate_bits==32 ? "; EAX result?" : "; RAX result?";
+        if (raw) answer.scope+="; inline assembly";
+    };
+    if (!single) describe({},body.uses_assembly(mode==NativeMode::Explain));
     const bool grouped = mode == NativeMode::Explain && !body.compact_rows.empty();
     const auto size = grouped ? body.compact_rows.size() : body.rows.size();
     const auto row_at = [&](std::size_t i) -> BodyRow & {
@@ -5737,6 +5747,7 @@ NativeAnswer body_page(const Image &image, const FunctionCode &code, FunctionBod
             if (!operand.empty()) {
                 line.rva=format.call_site;
                 line.text=std::move(operand);
+                if (single) describe(line.text,false);
                 answer.scope+="; predicate operand";
                 return answer;
             }
@@ -5796,6 +5807,10 @@ NativeAnswer body_page(const Image &image, const FunctionCode &code, FunctionBod
                 line.text.append(" /* ").append(image.literal(*at)).append(" */");
         if (i==focused_row && !prior_call_copies.empty() && text.starts_with("call ") && text.find('\n')==text.npos)
             line.text+=prior_call_copies;
+        if (single) {
+            const auto raw=[](const BodyRow &r){return r.kind==BodyRowKind::Assembly || r.short_assembly();};
+            describe(line.text,raw(row) || (row.has_action() && raw(body.compact_at(row.inline_action-1))));
+        }
         if (notes) row_comments(*notes,code,line,i,size,[&](std::size_t j){return row_at(j).rva;},body.split_entry);
     }
     return answer;

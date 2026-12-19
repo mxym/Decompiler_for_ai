@@ -273,6 +273,38 @@ def call_pages(exe, path, tmp, mode, *commands):
     return rows
 
 
+def check_call_scope(exe, tmp):
+    # Return EAX from a load *after* the selected call. Keep that
+    # uncertainty on the full function and on subsequent pages only.
+    path = Path(tmp) / "call-scope.exe"
+    for setup, leaf, expected in (
+        ("d1 d0 b9 07000000", "89 c8 c3", ()),  # unrelated RCL
+        ("8b 4c24 20", "89 c8 c3", ("rsp=entry.rsp-56",)),
+        ("", "ff e0", ("inline assembly",)),
+        ("48 8b 01 48 89 d9", "8b 01 c3", ("Win64 inputs", "assumes Win64 callee-save")),
+    ):
+        head = bytes.fromhex("53 48 83 ec 30 48 89 cb " + setup)
+        site = 0x1000 + len(head)
+        code = head + b"\xe8" + struct.pack("<i", 0x1020-site-5) + bytes.fromhex("8b 43 08 48 83 c4 30 5b c3")
+        data, entries = program([code, bytes.fromhex(leaf)])
+        assert entries == [0x1000, 0x1020]
+        info = bytes.fromhex("01 05 02 00 05 52 01 30")
+        struct.pack_into("<I", data, len(data)-16, 0x2018)
+        for off in (48, 56):
+            struct.pack_into("<I", data, 0x98+240+off, 24+len(info))
+        path.write_bytes(data + info)
+        command = f"explain call:{site:x} 1"
+        for mode in ("--session", "--session-compact"):
+            whole, one, after, again, full = call_pages(
+                exe, path, tmp, mode, "explain 1000", command, "next", command, "explain 1000")
+            assert whole == full and one == again and "EAX result?" in full["scope"], whole
+            assert after["scope"] == full["scope"] and "1020" in one["lines"][0]["text"], (one, after)
+            if mode == "--session":
+                assert one["scope"] == full["scope"], one
+            else:
+                assert set(one["scope"].split("; ")) == {"pseudo-C", *expected}, one
+
+
 def check_pe_call_pages(exe, tmp):
     def updates(n):
         return b"".join(bytes((0x83, 0xc0, i % 120+1, 0x89, 0x44, 0x24, 8)) for i in range(n))
@@ -698,6 +730,7 @@ def main():
         check_transfer_batches(exe, tmp, program)
         check_inline_assembly_scope(exe, tmp)
         check_distinct_direct_calls(exe, tmp)
+        check_call_scope(exe, tmp)
         check_direct_call_selector(exe, tmp)
         check_cold_call_pages(exe, tmp)
         check_compound_call_selection(exe, tmp)
