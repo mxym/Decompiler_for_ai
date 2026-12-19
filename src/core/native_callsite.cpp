@@ -1746,32 +1746,106 @@ bool external_jump(const Image &image,const FunctionCode &code,U32 entry,const B
 // its original address and avoid inferring the pointed-to type. Choose the
 // first occurrence once for the whole function, independently of paging.
 struct Previews {
+    struct Wide { U32 addr; unsigned input; };
+    struct Pending { std::size_t index; Wide wide; };
     std::array<U32,8> used{};
+    std::array<Pending,16> pending;
+    unsigned queued=0;
     // Spend the same per-function byte allowance on fewer, clearer
     // labels when calls carry descriptions longer than a short name.
     unsigned count=0,probes=16,remaining=18*8;
-    void select(const Image &image,std::span<const BodyRow> assigned,BodyRow &row) {
+    static bool address(const FunctionOp &op) {
+        return op.ins.mnemonic==ZYDIS_MNEMONIC_LEA && op.ops[0].size==64 &&
+               op.ins.address_width==64 && op.ops[1].type==ZYDIS_OPERAND_TYPE_MEMORY &&
+               op.ops[1].mem.base==ZYDIS_REGISTER_RIP;
+    }
+    bool seen(U32 addr) const {
+        return std::find(used.begin(),used.begin()+count,addr)!=used.begin()+count;
+    }
+    bool accept(U32 addr,std::string_view preview) {
+        // The encoding prefix is metadata, not a letter in the string.
+        const auto literal=preview.substr(preview.starts_with("u\"") ? 1u : 0u);
+        // Long pathnames and symbol names obscure the actual arguments.
+        // Reserve the larger allowance for readable phrases.
+        if (literal.empty() || literal.size()>50 || preview.size()>remaining ||
+            (literal.size()>18 && (literal.find(' ')==literal.npos ||
+             literal.find('/')!=literal.npos || literal.find("\\\\")!=literal.npos)) ||
+            std::none_of(literal.begin(),literal.end(),[](unsigned char c) {
+                return (c>='a' && c<='z') || (c>='A' && c<='Z') || (c>='0' && c<='9') || c>=128;
+            })) return false;
+        used[count++]=addr;
+        remaining-=static_cast<unsigned>(preview.size());
+        return true;
+    }
+    Wide select(const Image &image,std::span<const BodyRow> assigned,BodyRow &row) {
+        Wide wide{};
         for (unsigned i=0;i<assigned.size() && count<used.size() && probes;++i) {
             const auto &op=*assigned[i].op;
-            if (op.ins.mnemonic!=ZYDIS_MNEMONIC_LEA || op.ops[0].size!=64 ||
-                op.ins.address_width!=64 || op.ops[1].type!=ZYDIS_OPERAND_TYPE_MEMORY ||
-                op.ops[1].mem.base!=ZYDIS_REGISTER_RIP) continue;
+            if (!address(op)) continue;
             --probes;
             const auto addr=xref::static_address(image,assigned[i].rva,op.ins,op.ops[1]);
-            if (!addr || std::find(used.begin(),used.begin()+count,*addr)!=used.begin()+count) continue;
-            const auto literal=image.literal(*addr);
-            // Long pathnames and symbol names obscure the actual arguments.
-            // Reserve the larger allowance for readable phrases.
-            if (literal.empty() || literal.size()>50 || literal.size()>remaining ||
-                (literal.size()>18 && (literal.find(' ')==literal.npos ||
-                 literal.find('/')!=literal.npos || literal.find("\\\\")!=literal.npos)) ||
-                std::none_of(literal.begin(),literal.end(),[](unsigned char c) {
-                    return (c>='a' && c<='z') || (c>='A' && c<='Z') || (c>='0' && c<='9') || c>=128;
-                })) continue;
-            used[count++]=*addr;
-            remaining-=static_cast<unsigned>(literal.size());
+            if (!addr || seen(*addr)) continue;
+            const auto preview=image.literal(*addr);
+            if (preview.starts_with("u\"")) {
+                if (!wide.input) wide={*addr,i+1};
+                continue;
+            }
+            if (!accept(*addr,preview)) continue;
             row.preview_input=i+1;
-            break;
+            return {};
+        }
+        return wide;
+    }
+
+    // Keep a short list of address loads that survive call grouping. A
+    // scheduled store or unrelated arithmetic need not hide their text.
+    void remember(std::size_t index,const BodyRow &row,Wide wide) {
+        while (queued && pending[queued-1].index>=index) --queued;
+        if (queued<pending.size() && (wide.input || (row.kind==BodyRowKind::Statement &&
+            row.count==1 && address(*row.op) && !row.op->names))) pending[queued++]={index,wide};
+    }
+    static bool reaches_call(const Image &image,const FunctionCode &code,const BodyRow &source) {
+        auto it=code.ops.find(source.rva);
+        if (it==code.ops.end() || &it->second!=source.op) return false;
+        const auto dst=source.op->ops[0].reg.value;
+        if (dst<ZYDIS_REGISTER_RAX || dst>ZYDIS_REGISTER_R15 || dst==ZYDIS_REGISTER_RSP) return false;
+        Copies live;
+        live.regs[dst-ZYDIS_REGISTER_RAX]=1;
+        for (unsigned n=0;n<12;++n) {
+            const auto next=std::uint64_t(it->first)+it->second.ins.length;
+            if (++it==code.ops.end() || it->first!=next) break;
+            const auto &[ip,op]=*it;
+            const auto &ins=op.ins;
+            if (op.incoming || op.non_branch_entry || op.remote_label) break;
+            if (ins.mnemonic==ZYDIS_MNEMONIC_CALL) {
+                if (ins.meta.branch_type!=ZYDIS_BRANCH_TYPE_NEAR || ins.operand_width!=64 ||
+                    !ins.operand_count_visible || op.destination || op.direct==ip+ins.length) break;
+                const auto target=inputs(op.ops[0]);
+                for (const auto arg:slots(image))
+                    if (!(target&bit(arg)) && live.regs[arg-ZYDIS_REGISTER_RAX]==1) return true;
+                break;
+            }
+            if (op.as_flow(ip,image.pe.subsystem).flow!=Flow::Next || op.no_return ||
+                ins.meta.category==ZYDIS_CATEGORY_SYSRET || ins.mnemonic==ZYDIS_MNEMONIC_XBEGIN) break;
+            // Copies tracks conditional, partial and implicit writes too.
+            // A 32-bit copy carries its narrow flag and cannot prove a pointer.
+            live.step(image,ip,op);
+            if (std::find(live.regs.begin(),live.regs.end(),1)==live.regs.end()) break;
+        }
+        return false;
+    }
+    void finish(const Image &image,const FunctionCode &code,std::span<BodyRow> rows) {
+        for (unsigned i=0;i<queued && count<used.size();++i) {
+            const auto [index,wide]=pending[i];
+            auto &row=rows[index];
+            if (wide.input) {
+                if (!seen(wide.addr) && accept(wide.addr,image.literal(wide.addr))) row.late_preview=wide.input;
+            } else if (probes && reaches_call(image,code,row)) {
+                --probes;
+                const auto &op=*row.op;
+                const auto addr=xref::static_address(image,row.rva,op.ins,op.ops[1]);
+                if (addr && !seen(*addr) && accept(*addr,image.literal(*addr))) row.late_preview=1;
+            }
         }
     }
 };
@@ -1870,6 +1944,7 @@ void fold_call_sites(const Image &image,FunctionCode &code,FunctionBody &body,U3
     std::size_t out=0;
     for (std::size_t i=0;i<rows.size();++i) {
         auto &row=rows[i];
+        Previews::Wide wide{};
         if (untyped && !objects && !code.inferred && row.kind==BodyRowKind::Statement &&
             row.op->ins.mnemonic==ZYDIS_MNEMONIC_MOV && row.op->ops[0].size==64 &&
             register_copy(*row.op) && (bit(row.op->ops[1].reg.value)&possible)) objects=true;
@@ -1959,8 +2034,9 @@ void fold_call_sites(const Image &image,FunctionCode &code,FunctionBody &body,U3
                     // before any argument reordering in the renderer.
                     if (!jump && !image.project) {
                         // Wider snapshots must not displace existing previews.
-                        previews.select(image,assigned.subspan(prefix),row);
+                        wide=previews.select(image,assigned.subspan(prefix),row);
                         if (row.preview_input) row.preview_input+=prefix;
+                        if (wide.input) wide.input+=prefix;
                     }
                     out-=assigned.size();
                     row.rva=rows[out].rva;
@@ -1970,10 +2046,12 @@ void fold_call_sites(const Image &image,FunctionCode &code,FunctionBody &body,U3
                 }
             }
         }
+        if (untyped) previews.remember(out,row,wide);
         if (out!=i) rows[out]=std::move(row);
         ++out;
     }
     rows.resize(out);
+    if (untyped) previews.finish(image,code,rows);
     if (last_copy || objects) entry_copies(image,code,body,entry,last_copy,objects,pending);
     if (!untyped || debug_targets) forward_calls(image,code,body,entry,known,fresh,debug_targets);
     const std::array<const KnownCalls *,3> checked{&known,&standalone,&fresh};
@@ -2236,9 +2314,11 @@ std::string render_call_site(const Image &image,const FunctionCode &code,const B
         // Do not split projected results or tip an otherwise unnamed
         // compact view back to assembly just to add a debug preview.
         if (!expression && row.preview_input==i+1 &&
-            (!compact || !code.automatic_types || !code.operand_names.empty()))
-            if (const auto addr=xref::static_address(image,at,op.ins,op.ops[1]))
+            (!compact || !code.automatic_types || !code.operand_names.empty())) {
+            const auto &[load,source]=chain && !i ? *std::prev(begin) : *begin;
+            if (const auto addr=xref::static_address(image,load,source.ins,source.ops[1]))
                 input+=" /* "+image.literal(*addr)+" */";
+        }
         auto index=i;
         if (known!=code.known_calls.end() && !stack) {
             const auto reg=full(dst.reg.value);

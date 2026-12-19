@@ -23,6 +23,22 @@ const PeSection *Image::readonly_section(std::uint32_t rva, std::size_t size, bo
 namespace {
 bool printable(unsigned c) { return c == '\t' || c == '\n' || c == '\r' || (c >= 32 && c != 127); }
 
+// With no pointee type, require a zero high byte all the way to the
+// terminator. Otherwise a short array followed by numeric data can
+// appear to be a valid mixed-script UTF-16 string.
+bool wide_text(const Image &image,std::uint32_t rva,std::span<const std::uint8_t> bytes,std::string &out) {
+    if ((rva&1) || bytes.size()<8) return false;
+    const auto end=std::min<std::size_t>(bytes.size(),98);
+    for (unsigned i=0;i+1<end;i+=2) {
+        const auto c=bytes[i];
+        if (bytes[i+1]) return false;
+        if (!c) return i>=6 && image.readonly_section(rva,i+2);
+        if (!printable(c) || c>=128) return false;
+        out+=static_cast<char>(c);
+    }
+    return false;
+}
+
 template<class T> std::optional<std::string> finite_literal(const std::uint8_t *data) {
     T value;
     std::memcpy(&value, data, sizeof(value));
@@ -163,10 +179,18 @@ std::string Image::literal(std::uint32_t rva) const {
     const auto bound = std::min<std::size_t>(bytes.size(), 97);
     std::size_t n = 0;
     while (n < bound && printable(bytes[n])) ++n;
-    if (n < 2 || n == bound || bytes[n] || !readonly_section(rva, n+1)) return {};
-    const std::string_view text(reinterpret_cast<const char *>(bytes.data()), n);
-    if (!zip_detail::valid_utf8(text) || text.find("*/") != text.npos) return {};
-    std::string result = "\"";
+    std::string decoded;
+    std::string_view text;
+    if (n==1 && n<bound && !bytes[n]) {
+        if (!wide_text(*this,rva,bytes,decoded)) return {};
+        text=decoded;
+    } else {
+        if (n<2 || n==bound || bytes[n] || !readonly_section(rva,n+1)) return {};
+        text={reinterpret_cast<const char *>(bytes.data()),n};
+        if (!zip_detail::valid_utf8(text)) return {};
+    }
+    if (text.find("*/")!=text.npos) return {};
+    std::string result=decoded.empty() ? "\"" : "u\"";
     for (const char c : text) {
         switch (c) {
         case '\\': result += "\\\\"; break;

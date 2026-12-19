@@ -461,6 +461,91 @@ def check_call_bytes(exe, root):
     assert "ebx=call(" in text(brief) and ").eax" in text(brief) and address in text(full), (brief, full)
 
 
+def check_scheduled_labels(exe, root):
+    path = root/"scheduled.dll"
+
+    def inspect(gap="ff c3", lea="48 8d 15", prefix="", call="", label=b"subtotal\0",
+                offset=0, writable=False, project=""):
+        data = pe_image()
+        code = bytes.fromhex(prefix + " " + lea)
+        code += struct.pack("<i", 0x1000 + offset - len(code) - 4) + bytes.fromhex(gap)
+        code += bytes.fromhex(call) if call else b"\xe8" + struct.pack("<i", 0x40 - len(code) - 5)
+        code += b"\xc3"
+        data[0x200:0x200+len(code)] = code
+        start = 0x400+offset
+        data[start:start+len(label)] = label
+        if writable:
+            struct.pack_into("<I", data, 0x98+240+40+36, 0xc0000040)
+        path.write_bytes(data)
+        a, b, c, page, again = run(exe, path, ["explain 1000", "decompile 1000",
+                                               "function-asm 1000", "decompile 1000 1", "explain 1000"], project)
+        assert a == again and text(page) == text(b).splitlines()[0], (a, b, page)
+        assert "/* " not in text(c), c
+        return text(a), text(b)
+
+    address = 'image+0x2000 /* "subtotal" */'
+    for gap in ("ff c3", "48 89 5c 24 08", "48 89 cb 48 8d 49 10"):
+        brief, full = inspect(gap)
+        assert address in brief and full.count('"subtotal"') == 1, (gap, brief, full)
+        assert full.index('"subtotal"') < full.index("call"), full
+    # A copy can outlive the original register. Truncating the transfer
+    # or replacing even one byte of the last copy loses the pointer.
+    for gap, expected in (("48 89 c2 31 c0 ff c3", True), ("89 c2 31 c0 ff c3", False),
+                          ("48 89 c2 31 c0 b6 00 ff c3", False),
+                          ("e8 34 00 00 00 48 89 c2 ff c3", False)):
+        brief, full = inspect(gap, "48 8d 05")
+        assert ('"subtotal"' in full) == expected, (gap, brief, full)
+    for gap in ("b2 00", "b6 00", "66 31 d2", "31 d2", "99", "f7 e1", "48 0f 44 d1",
+                "85 c0 74 02 31 d2"):
+        assert '"subtotal"' not in "".join(inspect("ff c3 "+gap)), gap
+    for args in (dict(prefix="85 c0 74 07"), dict(call="ff d2"), dict(lea="48 8b 15"),
+                 dict(lea="8d 15"), dict(lea="48 8d 35"), dict(writable=True),
+                 dict(project="1040 ; note\n")):
+        assert '"subtotal"' not in "".join(inspect(**args)), args
+
+    def wide(s):
+        return (s + "\0").encode("utf-16-le")
+
+    for gap in ("", "ff c3"):
+        for label in ("Invoice", "sum %u", "change\t%s", 'pay "A"'):
+            preview = '/* u' + json.dumps(label, ensure_ascii=False) + ' */'
+            brief, full = inspect(gap, label=wide(label))
+            assert preview in brief and preview in full, (label, brief, full)
+    # A narrow array and an adjacent float are not one string.
+    packed = "abcd".encode("utf-16-le") + struct.pack("<f", 0.8) + b"\0\0"
+    for label in (packed, wide("AB"), wide("!!!"), wide("abc */"), wide("abc\u202ex"),
+                  b"a\0b\0c\0\0\xd8\0\0", b"a\0b\0c\0\0\xdc\0\0", b"a\0"*49+b"\0\0"):
+        assert "/* u" not in "".join(inspect(label=label)), label
+    for args in (dict(offset=1), dict(writable=True), dict(offset=0xf8)):
+        assert "/* u" not in "".join(inspect(label=wide("Invoice"), **args)), args
+
+    brief, full = inspect("48 89 c2", "48 8d 05")
+    assert 'rdx=rax='+address in brief and full.count('"subtotal"') == 1, (brief, full)
+    # Projecting a return into its consumer takes precedence over decorating
+    # the standalone call. A wide preview must not split a compound test.
+    for tail in ("89 c3", "85 c0 74 03 31 db c3"):
+        call = "e8 34000000 "+tail
+        plain, _ = inspect("", call=call, label=b"\0")
+        brief, full = inspect("", call=call, label=wide("Invoice"))
+        assert "call(" in plain and plain == brief and 'u"Invoice"' in full, (plain, brief, full)
+    # A prior scheduled copy must not displace an existing adjacent label.
+    brief, full = inspect("ff c3 e8 32000000 48 8d 15 eb0f0000")
+    assert brief.count('"subtotal"') == full.count('"subtotal"') == 1, (brief, full)
+    assert full.index("call") < full.index('"subtotal"'), full
+    brief, _ = inspect("", "48 8d 05", call="c3", label=wide("Invoice"))
+    assert 'return image+0x2000 /* bytes u"Invoice" */' in brief, brief
+
+    # RSI is an input position under SysV, unlike the Win64 example above.
+    data = elf(0)
+    data[0x200:0x210] = bytes.fromhex("48 8d 35 f90f0000 ff c3 e8 12000000 c3 90")
+    for table in (0x400, 0x500):
+        struct.pack_into("<Q", data, table+24+16, 15)
+    path = root/"scheduled.so"
+    path.write_bytes(data)
+    brief, full = run(exe, path, ["explain 1000", "decompile 1000"])
+    assert '"USD"' in text(brief) and '"USD"' in text(full), (brief, full)
+
+
 def check_member_addresses(exe, root):
     from test_native_pdb import image, pdb
 
@@ -2343,6 +2428,7 @@ if __name__ == "__main__":
         check_entry_copies(Path(sys.argv[1]).resolve(), Path(tmp))
         check_local_retry(Path(sys.argv[1]).resolve(), Path(tmp))
         check_call_bytes(Path(sys.argv[1]).resolve(), Path(tmp))
+        check_scheduled_labels(Path(sys.argv[1]).resolve(), Path(tmp))
         check_bound_results(Path(sys.argv[1]).resolve(), Path(tmp))
         check_project_inputs(Path(sys.argv[1]).resolve(), Path(tmp))
         check_narrow_arguments(Path(sys.argv[1]).resolve(), Path(tmp))

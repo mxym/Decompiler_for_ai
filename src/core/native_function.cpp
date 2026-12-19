@@ -5140,7 +5140,7 @@ void compact_first_uses(const Image &image,const FunctionCode &code,FunctionBody
             id=body.rows.size()+body.alternatives.size();
             body.alternatives.push_back({.rva=first.rva,.kind=BodyRowKind::Statement,.compact_count=2,
                 .compact_label=first.compact_label,.saved_input=bool(first.saved_input || second.saved_input),
-                .indented=first.indented,.op=first.op,.text={}});
+                .late_preview=first.late_preview,.indented=first.indented,.op=first.op,.text={}});
             ++i;
         } else if (i+1<size && !code.windowed && first.kind==BodyRowKind::Statement &&
                    body.compact_at(id_at(i+1)).kind==BodyRowKind::Condition) {
@@ -5161,6 +5161,7 @@ void compact_first_uses(const Image &image,const FunctionCode &code,FunctionBody
                                                    .indented=first.indented,.op=copy,.text={}})) {
                         auto chain=first;
                         chain.rva=prior.rva;
+                        if (prior.late_preview && !chain.late_preview) chain.late_preview=1;
                         chain.compact_label=prior.compact_label;
                         chain.saved_input|=prior.saved_input;
                         chain.compact_count=2;
@@ -5573,6 +5574,7 @@ NativeAnswer body_page(const Image &image, const FunctionCode &code, FunctionBod
     const auto *notes=comments(image);
     auto &line = answer.lines.emplace_back(NativeLine{row_at(first).rva, {}});
     PageCalls calls;
+    BodyRow decorated{};
     const bool brief_calls=mode==NativeMode::Explain && !image.project && code.transfers.empty();
     bool saved_input=code.saved_bases;
     if (saved_input) answer.scope+=image.sysv_abi() ? "; assumes SysV callee-save" : "; assumes Win64 callee-save";
@@ -5587,7 +5589,15 @@ NativeAnswer body_page(const Image &image, const FunctionCode &code, FunctionBod
             line.text += '\n';
         if (row.indented)
             line.text.append(mode==NativeMode::Explain ? row.indented-unsigned(body.dedent) : 2u*row.indented,' ');
-        const auto &original = render_row(image, code, body, row, mode == NativeMode::Explain);
+        // Keep new string evidence out of call projection, condition folding,
+        // view choice and the shared cache. Only decorate a surviving row.
+        const bool decorate=row.kind==BodyRowKind::CallSetup && row.late_preview;
+        if (decorate) {
+            decorated=row;
+            decorated.preview_input=row.late_preview;
+            decorated.text.clear();
+        }
+        const auto &original=render_row(image,code,body,decorate ? decorated : row,mode==NativeMode::Explain);
         std::string projected_move;
         if (brief_calls && !format.terse && row.kind==BodyRowKind::MoveList &&
             !row.has_action() && row.region==RegionForm::None && !row.compact_label && !row.compact_exit())
@@ -5624,6 +5634,10 @@ NativeAnswer body_page(const Image &image, const FunctionCode &code, FunctionBod
                 calls.append(line.text,call,*action.op->direct);
             } else append(text);
         } else append(text);
+        if (row.kind==BodyRowKind::Statement && row.late_preview && row.op &&
+            row.op->ins.mnemonic==ZYDIS_MNEMONIC_LEA)
+            if (auto at=xref::static_address(image,row.rva,row.op->ins,row.op->ops[1]))
+                line.text.append(" /* ").append(image.literal(*at)).append(" */");
         if (i==focused_row && !prior_call_copies.empty() && text.starts_with("call ") && text.find('\n')==text.npos)
             line.text+=prior_call_copies;
         if (notes) row_comments(*notes,code,line,i,size,[&](std::size_t j){return row_at(j).rva;},body.split_entry);
