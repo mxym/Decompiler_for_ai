@@ -4250,10 +4250,12 @@ bool direct_page_call(const Image &image,const FunctionCode &code,const Function
 // call. A known automatic signature also permits a direct value when
 // the caller reads exactly the declared width.
 // Accept only a plain copy or a test that evaluates the call exactly once.
+enum class Projection { Statement, Predicate, Operand };
 std::string projected_call(const Image &image,const FunctionCode &code,const BodyRow &call,const BodyRow &use,
-                           bool expression=false,std::span<const std::string> inputs={},
+                           Projection kind,std::span<const std::string> inputs={},
                            std::uint32_t *projected_at=nullptr) {
     using Kind=BodyRowKind;
+    const bool expression=kind!=Projection::Statement;
     const auto &op=*call.op;
     if ((call.kind!=Kind::Statement && call.kind!=Kind::ShortAssembly &&
          call.kind!=Kind::CallSetup && call.kind!=Kind::ForwardCall) ||
@@ -4366,6 +4368,7 @@ std::string projected_call(const Image &image,const FunctionCode &code,const Bod
         op.ins.opcode_map==ZYDIS_OPCODE_MAP_DEFAULT && op.ins.opcode==0xe8)
         *projected_at=std::prev(it)->first;
     if (copy) return reg(a.reg.value)+"="+value;
+    if (kind==Projection::Operand) return value;
     return render_condition(image,code,use,true,{source.reg.value,std::move(value)},expression);
 }
 
@@ -4404,9 +4407,8 @@ bool chained_move(const BodyRow &first,const BodyRow &second) {
 std::optional<BodyRow> loop_test(const Image &image,const FunctionCode &code,FunctionBody &body,
                                  const BodyRow &head,std::size_t &pos,std::size_t size) {
     using Form=RegionForm;
-    const auto at=[&](std::size_t i)->const BodyRow& {
-        return body.compact_at(body.compact_rows.empty() ? i : body.compact_rows[i]);
-    };
+    const auto id=[&](std::size_t i){return body.compact_rows.empty() ? i : body.compact_rows[i];};
+    const auto at=[&](std::size_t i)->const BodyRow& { return body.compact_at(id(i)); };
     auto part=[&](const BodyRow &test,const BodyRow *input)->std::string {
         if (!test.conditional() || test.compact_label || test.compact_exit() ||
             test.indented!=head.indented+1 || test.op->inline_guard) return {};
@@ -4448,7 +4450,7 @@ std::optional<BodyRow> loop_test(const Image &image,const FunctionCode &code,Fun
         }
         expr+=term;
         result.saved_input|=test.saved_input || (input && input->saved_input);
-        body.project_call(result,test.predicate_call(code,input));
+        body.project_call(result,test.predicate_call(code,input),id(pos+1),id(next));
         pos=next;
     }
     if (pos==start) return {};
@@ -5297,7 +5299,7 @@ void compact_first_uses(const Image &image,const FunctionCode &code,FunctionBody
             std::uint32_t projected_at=UINT32_MAX;
             if (i+1<size && budget) {
                 --budget;
-                text=projected_call(image,code,call,body.compact_at(id_at(i+1)),false,prepared.values,&projected_at);
+                text=projected_call(image,code,call,body.compact_at(id_at(i+1)),Projection::Statement,prepared.values,&projected_at);
             }
             const bool result_used=!text.empty() && text.size()<=80;
             if (!result_used && prepared.remove_rows) {
@@ -5593,6 +5595,30 @@ std::optional<std::size_t> direct_call_row(const Image &image,const FunctionCode
     return found;
 }
 
+// Two calls, including two invocations of the same target, may share a
+// short-circuit condition. A one-row selection can recover the requested
+// value from the original input and comparison without parsing that text.
+std::string predicate_operand(const Image &image,const FunctionCode &code,FunctionBody &body,
+                              const BodyRow &row,std::uint32_t site) {
+    auto i=row.projected_calls;
+    if (!i || !body.projected_e8_sites[i-1].previous) return {};
+    const auto size=body.rows.size()+body.alternatives.size();
+    while (i) {
+        const auto &item=body.projected_e8_sites[i-1];
+        if (item.site==site && item.input<size && item.test<size) {
+            const auto &input=body.compact_at(item.input),&test=body.compact_at(item.test);
+            if (test.predicate_call(code,&input)==site) {
+                auto gate=test;
+                gate.inline_action=0;
+                gate.structure(RegionForm::If);
+                return projected_call(image,code,input,gate,Projection::Operand);
+            }
+        }
+        i=item.previous;
+    }
+    return {};
+}
+
 NativeAnswer body_page(const Image &image, const FunctionCode &code, FunctionBody &body, std::string scope,
                        NativeMode mode, std::size_t limit, std::size_t skip,BodyFormat format,bool preview=false,unsigned outline_count=0) {
     NativeAnswer answer;
@@ -5706,6 +5732,15 @@ NativeAnswer body_page(const Image &image, const FunctionCode &code, FunctionBod
             answer.scope+=image.sysv_abi() ? "; assumes SysV callee-save" : "; assumes Win64 callee-save";
             saved_input=true;
         }
+        if (format.require_call && !skip && limit==1 && !image.project && row.projected_calls) {
+            auto operand=predicate_operand(image,code,body,row,format.call_site);
+            if (!operand.empty()) {
+                line.rva=format.call_site;
+                line.text=std::move(operand);
+                answer.scope+="; predicate operand";
+                return answer;
+            }
+        }
         if (i != first)
             line.text += '\n';
         if (row.indented)
@@ -5809,7 +5844,7 @@ std::string branch_expression(const Image &image,const FunctionCode &code,const 
     if (!input) return render_condition(image,code,gate,true,{},true);
     const auto &op=*input->op;
     const auto m=op.ins.mnemonic;
-    if (m==ZYDIS_MNEMONIC_CALL) return projected_call(image,code,*input,gate,true);
+    if (m==ZYDIS_MNEMONIC_CALL) return projected_call(image,code,*input,gate,Projection::Predicate);
     // A private load on a short-circuit arm can be part of its predicate.
     // Keep the assignment: subsequent blocks can still read the destination.
     // Use only comparisons where the text evaluates it exactly once.

@@ -72,7 +72,9 @@ struct Graph {
     struct Compound {
         std::string expr[2];
         bool saved=false;
-        std::vector<std::uint32_t> calls;
+        // Test step numbers. Each source CALL is the action immediately
+        // before that test, regardless of the merged predicate's polarity.
+        std::vector<unsigned> calls;
     };
     std::vector<Compound> predicates;
     struct Dispatch {
@@ -582,8 +584,7 @@ struct Graph {
                     const auto &right=predicates[b.compound].calls;
                     pair.calls.insert(pair.calls.end(),right.begin(),right.end());
                 }
-                if (const auto call=row(j).predicate_call(code,input);call!=UINT32_MAX)
-                    pair.calls.push_back(call);
+                if (row(j).predicate_call(code,input)!=UINT32_MAX) pair.calls.push_back(j);
                 if (a.compound==none) {
                     a.compound=static_cast<unsigned>(predicates.size());
                     predicates.push_back(std::move(pair));
@@ -2170,7 +2171,10 @@ struct Layout {
             }
             const auto pair=g.steps[l.pos].compound;
             if (pair!=none && g.steps[l.pos].kind==StepKind::Test && (l.chained || l.form!=Form::None))
-                for (auto site:g.predicates[pair].calls) body.project_call(r,site);
+                for (auto test:g.predicates[pair].calls) {
+                    const auto site=g.row(test).predicate_call(g.code,&g.row(test-1));
+                    body.project_call(r,site,g.id(test-1),g.id(test));
+                }
             if (l.item==Item::Test && !l.chained && (l.form==Form::If || l.form==Form::Taken) &&
                 i+4<lines.size() && lines[i+1].item==Item::Copy && lines[i+2].item==Item::Else &&
                 lines[i+3].item==Item::Copy && lines[i+4].item==Item::Close &&

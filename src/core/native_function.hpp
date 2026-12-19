@@ -377,11 +377,11 @@ struct FunctionBody {
     // Rows moved into a conditional keep their physical RVA and a
     // different indentation. The address-ordered view stays untouched.
     std::vector<BodyRow> alternatives;
-    struct ProjectedCall { std::uint32_t site,previous; };
+    struct ProjectedCall { std::uint32_t site,previous,input,test; };
     std::vector<ProjectedCall> projected_e8_sites;
-    void project_call(BodyRow &row,std::uint32_t site) {
+    void project_call(BodyRow &row,std::uint32_t site,std::size_t input=UINT32_MAX,std::size_t test=UINT32_MAX) {
         if (site==UINT32_MAX || projected_e8_sites.size()>=4096) return;
-        projected_e8_sites.push_back({site,row.projected_calls});
+        projected_e8_sites.push_back({site,row.projected_calls,static_cast<unsigned>(input),static_cast<unsigned>(test)});
         row.projected_calls=static_cast<std::uint32_t>(projected_e8_sites.size());
     }
     bool projects(const BodyRow &row,std::uint32_t site) const {

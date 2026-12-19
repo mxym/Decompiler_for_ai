@@ -1272,7 +1272,8 @@ struct Guards {
     std::vector<Index> &order=body.compact_rows;
     const Index size=order.empty() ? body.rows.size() : order.size();
 
-    const Row &at(Index i) const { return body.compact_at(order.empty() ? i : order[i]); }
+    Index id(Index i) const { return order.empty() ? i : order[i]; }
+    const Row &at(Index i) const { return body.compact_at(id(i)); }
     void ensure_order() {
         if (!order.empty()) return;
         order.reserve(size);
@@ -1401,7 +1402,7 @@ struct Guards {
                 if (text.empty() || text.size()+4+term.size()>104) break;
                 text+=" || "+term;
                 r.saved_input|=at(test).saved_input || (input && input->saved_input);
-                body.project_call(r,at(test).predicate_call(code,input));
+                body.project_call(r,at(test).predicate_call(code,input),id(j),id(test));
                 j=next;
             }
             if (j>end) {

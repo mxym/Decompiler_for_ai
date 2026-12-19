@@ -408,6 +408,27 @@ def check_direct_call_selector(exe, tmp):
         assert following["lines"][0]["rva"]>0x1012 and cmp.get("error") and jump.get("error")
 
 
+def check_compound_call_selection(exe, tmp):
+    # A condition may contain two calls of the same function with
+    # different arguments. Both appear on the very first display row.
+    path=Path(tmp)/"compound-arguments.exe"
+    for jump,test,width in (("74","84c0","al"),("75","85c0","eax")):
+        code=bytes.fromhex(f"4883ec28 85d2 {jump}25 b9 0b000000 e8 2e000000 {test} {jump}17 "
+                           f"b9 2a000000 e8 20000000 {test} {jump}09 b8 07000000 eb02 31c0 4883c428 c3")
+        data,entries=program([code,bytes.fromhex("8bc1 c3")])
+        assert entries==[0x1000,0x1040]
+        path.write_bytes(data)
+        for mode in ("--session","--session-compact"):
+            full,refs,b,tail,a,again,ordinary,second=call_pages(exe,path,tmp,mode,
+                "explain entry","xref call:1040 2","explain call:@2 1","next",
+                "explain call:100d 1","next","explain entry","explain call:101b")
+            assert [r["rva"] for r in refs["lines"]]==[0x100d,0x101b],refs
+            assert full==ordinary==second and full["lines"][0]["text"].count("sub_1040(")==2,full
+            assert a["lines"]==[{"rva":0x100d,"text":f"sub_1040(11).{width}"}],a
+            assert b["lines"]==[{"rva":0x101b,"text":f"sub_1040(42).{width}"}],b
+            assert a["next_skip"]==b["next_skip"]==1 and tail==again and tail["lines"],tail
+
+
 def check_cold_call_pages(exe, tmp):
     # Split Win64 range. The ordinary entry returns immediately. Only
     # branches from the hot range can establish the remaining boundaries.
@@ -679,6 +700,7 @@ def main():
         check_distinct_direct_calls(exe, tmp)
         check_direct_call_selector(exe, tmp)
         check_cold_call_pages(exe, tmp)
+        check_compound_call_selection(exe, tmp)
         check_explain_direct_call_page(exe, tmp)
         check_pe_call_pages(exe, tmp)
         check_explain_projected_e8_page(exe, tmp)
