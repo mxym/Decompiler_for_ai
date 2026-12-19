@@ -12,6 +12,9 @@ struct Image;
 // bits at the call. A zero width denotes a gap in the observations.
 struct CallInputs {
     std::array<unsigned,6> bits{};
+    // Contiguous incoming Win64 scalars after the register bank. These
+    // are widths, not values. Check the matching stores at every caller.
+    std::array<std::uint8_t,4> stack{};
     unsigned count=0;
     // The selected width needs a reaching definition when the callee's
     // machine read and the declared width differ or a slot was unread.
@@ -31,6 +34,9 @@ struct CallInputs {
     bool alternatives=false;
     // The caller must verify all outgoing stack and vector locations.
     bool bounded_body=false;
+    // A complete Win64 body did not use the incoming stack argument area.
+    // A caller still needs independent evidence for a private spill.
+    bool closed_stack=false;
     // A suffix of untouched Win64 registers only reaches an opaque call.
     // The prefix still needs independent evidence at this particular site.
     bool caller_trial=false;

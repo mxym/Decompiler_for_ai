@@ -889,6 +889,7 @@ struct Probe {
     bool direct_tail=false;
     bool open_tail=false;
     bool bounded_callee=false;
+    bool stack_argument_address=false;
     unsigned stored_inputs=0;
     unsigned direct_stores=0;
     unsigned returned_inputs=0;
@@ -1341,6 +1342,7 @@ struct Probe {
         }
         if (address) {
             const bool known=at<8 || (!unix_abi && width==64 && at<=40);
+            stack_argument_address|=at>=40;
             input_conflict|=!known;
             return known;
         }
@@ -1361,6 +1363,14 @@ struct Probe {
         // A pointer-sized reload would need stack alias propagation.
         if (!unix_abi && depth && !layout && scalar_access && op.mem.base==ZYDIS_REGISTER_RSP &&
             at>=40 && end<=72 && op.size && op.size<=32 && op.size%8==0) {
+            stack_bytes|=((1u<<(op.size/8))-1u)<<(at-40);
+            return true;
+        }
+        // At the root we can describe the physical slot itself, including
+        // a pointer-width load. Do not forward it into a nested alias proof.
+        if (!unix_abi && !depth && !layout && scalar_access && op.mem.base==ZYDIS_REGISTER_RSP &&
+            op.actions==ZYDIS_OPERAND_ACTION_READ && at>=40 && end<=72 && at%8==0 &&
+            op.size>=8 && op.size<=64 && std::has_single_bit(unsigned(op.size))) {
             stack_bytes|=((1u<<(op.size/8))-1u)<<(at-40);
             return true;
         }
@@ -1756,7 +1766,7 @@ struct Probe {
                 const bool indexed=op.mem.index!=ZYDIS_REGISTER_NONE;
                 const bool scalar=!unix_abi && (op.mem.base==ZYDIS_REGISTER_RSP || indexed) &&
                     ins.operand_count_visible==2 && i<2 && ins.address_width==64 &&
-                    (m==ZYDIS_MNEMONIC_MOV || ((depth || indexed) && op.actions==ZYDIS_OPERAND_ACTION_READ &&
+                    (m==ZYDIS_MNEMONIC_MOV || (op.actions==ZYDIS_OPERAND_ACTION_READ &&
                      (m==ZYDIS_MNEMONIC_MOVZX || m==ZYDIS_MNEMONIC_MOVSX || m==ZYDIS_MNEMONIC_MOVSXD ||
                       m==ZYDIS_MNEMONIC_CMP || m==ZYDIS_MNEMONIC_TEST || m==ZYDIS_MNEMONIC_ADD ||
                       m==ZYDIS_MNEMONIC_SUB || m==ZYDIS_MNEMONIC_AND || m==ZYDIS_MNEMONIC_OR ||
@@ -2572,6 +2582,9 @@ struct Probe {
             // later overwrite can still exclude their result on every
             // return. Unknown control flow cannot establish that fact.
             const bool complete=!uncertain_flow && !input_conflict && exit_seen;
+            inputs.closed_stack=!depth && !unix_abi && inputs.resolved && complete && normal_exit &&
+                !incomplete && !direct_tail && !open_tail && !unknown_jump && !bounded_callee &&
+                !stack_argument_address && !stack_bytes;
             // On a bounded path, retain every directly observed store.
             // Two nested summaries alone do not establish that a write
             // and a return actually occurred together.
@@ -2617,6 +2630,23 @@ struct Probe {
                 result.count=i+1;
                 observed|=1u<<i;
             } else if (frontier&(1u<<reg)) result.unresolved|=1u<<i;
+        }
+        if (!depth && stack_bytes) {
+            // Never collapse a partially established stack layout to the
+            // register prefix. A missing slot can also be a different class.
+            if (unix_abi || layout || observed!=15 || uncertain_flow ||
+                !normal_exit || unknown_jump || open_tail || direct_tail || bounded_callee || self_call ||
+                stack_argument_address || return_storage || indirect_return_storage || (high_reads&~low_reads))
+                return summary(result);
+            auto extended=result;
+            for (unsigned i=0,used=stack_bytes;used;++i,used>>=8) {
+                if (!(used&255)) return summary(result);
+                extended.stack[i]=static_cast<std::uint8_t>(8*std::bit_width(used&255));
+            }
+            // Passing a home address to another routine can leave the
+            // full layout open even though individual reads are certain.
+            extended.resolved=!input_conflict;
+            return summary(extended);
         }
         // Keep these reads for the current call's physical display.
         // Recursive transfers keep only the storage and return-alias facts.
@@ -2979,9 +3009,24 @@ CallInputs call_inputs(const Image &image,U32 target) {
     const auto memo=word.load(std::memory_order_relaxed);
     // An observed argument leaves at least one bit clear in the unresolved mask.
     constexpr unsigned bounded_marker=63,win_trial=16;
+    // Four Win64 base-five digits fit in ten bits. The full fourteen
+    // bits are needed by System V and remain unchanged there.
+    constexpr unsigned win_closed_stack=1u<<13,win_stack_layout=5;
     if ((memo>>32)==target) {
         CallInputs result;
         result.count=memo&7;
+        if (!image.sysv_abi() && result.count==win_stack_layout) {
+            // A proven stack suffix has no unresolved or declared slots.
+            // Reuse those twelve bits for another four base-five digits.
+            result.count=4;
+            result.resolved=(memo>>29)&1;
+            auto widths=(memo>>3)&1023,stack=(memo>>17)&1023;
+            for (unsigned i=0;i<4;++i,widths/=5,stack/=5) {
+                result.bits[i]=4u<<(widths%5);
+                result.stack[i]=stack%5 ? static_cast<std::uint8_t>(4u<<(stack%5)) : 0;
+            }
+            return result;
+        }
         const bool prefix=result.count==7;
         if (prefix) {
             result.count=0;
@@ -3002,6 +3047,10 @@ CallInputs call_inputs(const Image &image,U32 target) {
             result.unresolved&=~win_trial;
         }
         auto widths=(memo>>3)&0x3fff;
+        if (!image.sysv_abi() && (widths&win_closed_stack)) {
+            result.closed_stack=true;
+            widths&=~win_closed_stack;
+        }
         for (unsigned i=0;i<(prefix ? result.bits.size() : result.count);++i) {
             const auto width=widths%5;
             result.bits[i]=width ? 4u<<width : 0;
@@ -3017,6 +3066,18 @@ CallInputs call_inputs(const Image &image,U32 target) {
     unsigned widths=0;
     for (unsigned i=result.count;i;--i)
         widths=5*widths+(result.bits[i-1] ? std::countr_zero(result.bits[i-1])-2 : 0);
+    if (result.stack[0]) {
+        unsigned stack=0;
+        for (unsigned i=4;i;--i) {
+            const auto bits=result.stack[i-1];
+            stack=5*stack+(bits ? std::countr_zero(bits)-2 : 0);
+        }
+        word.store((std::uint64_t(target)<<32)|win_stack_layout|(widths<<3)|(stack<<17)|
+                   (unsigned(result.resolved)<<29),
+                   std::memory_order_relaxed);
+        return result;
+    }
+    if (result.closed_stack) widths|=win_closed_stack;
     // An encoded layout has no unresolved integer slots. Share that field
     // with its alternative-layout flag.
     const auto missing=result.encoded ? unsigned(result.alternatives) :

@@ -16,10 +16,11 @@ def direct(opcode, ip, target):
 
 
 def pe_call(exe, path, bodies, setup="", names=(), slots=(0x1000, 0x1020),
-            leaf_without_unwind=False, target_offset=0, alignment=b"", frame=0x28):
+            leaf_without_unwind=False, target_offset=0, alignment=b"", frame=0x28, after=""):
     dest, entry = slots
     allocate = bytes.fromhex("48 83 ec") + bytes([frame]) + bytes.fromhex(setup)
     caller = allocate + direct(0xe8, entry + len(allocate), dest + target_offset)
+    caller += bytes.fromhex(after)
     caller += bytes.fromhex("48 83 c4") + bytes([frame, 0xc3])
     if names:
         assert len(bodies) == 1 and entry == 0x1000 and entry + len(caller) <= dest
@@ -50,6 +51,36 @@ def pe_call(exe, path, bodies, setup="", names=(), slots=(0x1000, 0x1020),
     assert first == repeat
     assert any(line["rva"] == entry + len(allocate) for line in asm["lines"])
     return text(first)
+
+
+def check_private_spill(exe, path):
+    def inspect(save="89 5424 20", reload="8b 5424 20", leaf="89 c8 c3", between=""):
+        return pe_call(exe, path, [bytes.fromhex(leaf)], f"{save} {between} b9 07000000",
+                       slots=(0x1000, 0x1010), after=reload, frame=0x38)
+
+    for save, reload, store, load in (
+        ("89 5424 20", "85 c0 8b 5424 20", "mem32[rsp+32]=edx", "edx=[rsp+32]"),
+        ("48 89 4424 20", "8b 5424 28 4c 8b 5424 20", "mem64[rsp+32]=rax", "r10=[rsp+32]"),
+    ):
+        result = inspect(save, reload)
+        assert all(piece in result for piece in (store, "sub_1000(7)", load)), result
+
+    # The same caller pattern can also pass a real stack argument. An
+    # indirect read, a change on one arm, or an address escape matters too.
+    for leaf in ("8b442428 01c8 c3", "488d442428 8b00 01c8 c3",
+                 "8bc1 85c9 7404 8b442428 c3", "488d542428 89c8 c3"):
+        result = inspect(leaf=leaf)
+        assert "sub_1000(7)" not in result, result
+    for change in ("c6 4424 21 00", "48 8903"):
+        for result in (inspect(between=change), inspect(reload=change + " 8b542420")):
+            assert "sub_1000(7)" not in result, result
+    for reload in ("", "488b542420", "8b542421", "84c0 7504 8b542420",
+                   "ffd0 8b542420", "4883ec10 8b542420", "85c0 7501 90 8b542420"):
+        result = inspect(reload=reload)
+        assert "sub_1000(7)" not in result, result
+    for save in ("c7 4424 20 09000000", "89 5c24 20"):
+        result = inspect(save=save)
+        assert "sub_1000(7)" not in result, result
 
 
 def check_pe(exe, path):
@@ -273,6 +304,44 @@ def check_nested_inputs(exe, path):
                 # Compact sessions share the preceding scope header.
                 assert answer["lines"] == other["lines"], (answer, other)
                 assert (f"sub_{dest:x}(7)" in text(answer)) == valid, (prefix, answer)
+
+
+def check_stack_arguments(exe, path):
+    prefix = "03 01 03 c2 44 01 c0 44 01 c8"
+    fifth = "c7 44 24 20 07000000 "
+    sixth = "c7 44 24 28 09000000 "
+    setup = "48 89 d9 ba 04000000 41 b8 03000000 41 b9 02000000"
+
+    def inspect(load="8b 44 24 28", stores=fifth, tail=prefix):
+        leaf = bytes.fromhex(f"{load} {tail} c3")
+        entry = 0x1000 + (len(leaf) + 15) // 16 * 16
+        return pe_call(exe, path, [leaf], stores + setup, slots=(0x1000, entry), frame=0x48)
+
+    simple = inspect()
+    assert "sub_1000(rbx,edx=4,3,2,mem32[rsp+32]=7)" in simple and simple.count("rsp+32")==1, simple
+    for load, stores, text in (
+        ("48 8b442428", "48 895c2420 ", "mem64[rsp+32]=rbx"),
+        ("0fb6442428", "88442420 ", "mem8[rsp+32]"),
+        ("0fb7442428", "6689442420 ", "mem16[rsp+32]"),
+        ("8b442428 03442430", fifth + sixth, "mem32[rsp+32],mem32[rsp+40]"),
+        ("8b442428 03442430 03442438 03442440",
+         fifth + sixth + "c7442430 05000000 c7442438 01000000 ", "mem32[rsp+48],mem32[rsp+56]"),
+        ("8b442428", "85d2 740a " + fifth + "eb08 " + fifth, "mem32[rsp+32]"),
+    ):
+        result = inspect(load, stores)
+        assert "sub_1000(" in result and text in result.split("sub_1000(")[1], result
+    framed = inspect("4883ec28 8b442450", fifth, prefix + " 4883c428")
+    assert "sub_1000(" in framed and "mem32[rsp+32]=7" in framed, framed
+
+    for stores in ("", sixth, fifth + sixth, "6689442420 ", "85d2 7408 " + fifth,
+                   fifth + "c6442421 00 ", fifth + "488903 ", fifth + "ffd0 ",
+                   fifth + "4883ec10 4883c410 "):
+        result = inspect(stores=stores)
+        assert "sub_1000(" not in result, result
+    for result in (inspect("8b442430", sixth), inspect("8b442428 03442430"),
+                   inspect("488b442428"), inspect("8b442428", fifth, prefix.replace("44 01 c0", "")),
+                   inspect("8b442428 89442428"), inspect("8b442428 488d442428")):
+        assert "sub_1000(" not in result, result
 
 
 def check_stack_forwarding(exe, path):
@@ -1736,6 +1805,8 @@ if __name__ == "__main__":
         check_pe(exe, root / "invoice.dll")
         check_fresh_setup(exe, root / "prepared.dll")
         check_nested_inputs(exe, root / "nested.dll")
+        check_private_spill(exe, root / "spill.dll")
+        check_stack_arguments(exe, root / "physical-stack.dll")
         check_stack_forwarding(exe, root / "stack-forward.dll")
         check_helper_budget(exe, root / "helper-budget.dll")
         check_local_buffers(exe, root / "buffers.dll")

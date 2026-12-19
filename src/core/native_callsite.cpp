@@ -1175,6 +1175,36 @@ class CallDefinitions {
         return std::uint64_t(ip)+prior.ins.length==pos->first && !prior.as_flow(ip,image.pe.subsystem).stops();
     }
 
+    // Look only on the ordinary continuation of this call. The allocator
+    // can restore to a different register. Neither a join nor an intervening
+    // store can establish which bytes that register would receive.
+    unsigned stack_reload(Iter call) const {
+        auto it=std::next(call);
+        for (unsigned n=0;n<6 && it!=code.ops.end();++n,++it) {
+            const auto &[ip,op]=*it;
+            if (!fallthrough(it) || op.incoming || op.remote_label || op.non_branch_entry ||
+                op.as_flow(ip,image.pe.subsystem).flow!=Flow::Next) break;
+            if (op.ins.mnemonic==ZYDIS_MNEMONIC_NOP) continue;
+            if (!visible_data(op.ins)) break;
+            for (unsigned j=0;j<op.ins.operand_count_visible;++j) {
+                const auto &v=op.ops[j];
+                if (v.type==ZYDIS_OPERAND_TYPE_REGISTER) {
+                    if (full(v.reg.value)==ZYDIS_REGISTER_RSP && (v.actions&ZYDIS_OPERAND_ACTION_MASK_WRITE))
+                        return 0;
+                    continue;
+                }
+                if (v.type!=ZYDIS_OPERAND_TYPE_MEMORY) continue;
+                if (v.actions&ZYDIS_OPERAND_ACTION_MASK_WRITE) return 0;
+                if (!frame_slot(v,op.ins.address_width) || v.mem.base!=ZYDIS_REGISTER_RSP ||
+                    v.mem.disp.value>=40 || v.mem.disp.value+v.size/8<=32) continue;
+                if (op.ins.mnemonic==ZYDIS_MNEMONIC_MOV && j==1 && v.mem.disp.value==32 &&
+                    op.ops[0].type==ZYDIS_OPERAND_TYPE_REGISTER && bit(op.ops[0].reg.value)) return v.size;
+                return 0;
+            }
+        }
+        return 0;
+    }
+
     // Follow bytes through physical copies. A same-register copy is
     // incidental. Reaching an untouched entry register cannot establish
     // an unread slot unless an actual move has happened on this path.
@@ -1588,9 +1618,17 @@ bool CallDefinitions::other_preparation(Iter at,const CallInputs &layout,std::sp
     };
     struct Preparation {
         unsigned used=0,covered=0,changed_pointers=0;
+        unsigned stack_needed=0;
         bool stack_read=false,stack_write=false,stack_address=false;
+        bool spill_blocked=false;
+        bool conflict() const { return stack_needed || (stack_write && !stack_address); }
     };
-    const auto first=sysv ? 0 : 32;
+    unsigned stack_count=0;
+    while (stack_count<layout.stack.size() && layout.stack[stack_count]) ++stack_count;
+    const auto first=sysv ? 0 : 32+8*int(stack_count);
+    std::optional<unsigned> reload;
+    const bool spills=stack && layout.closed_stack && !layout.bounded_body && !layout.caller_trial &&
+        !padded_extent && !code.overlap && !code.windowed && !code.fragment;
     unsigned work=preparation_budget;
     const auto scan=[&](auto &self,Iter pos,unsigned left,Preparation flow) -> bool {
         while (left && pos!=code.ops.begin()) {
@@ -1619,7 +1657,7 @@ bool CallDefinitions::other_preparation(Iter at,const CallInputs &layout,std::sp
                 }
                 if (n!=current.incoming) return true;
             }
-            if (!fallthrough(pos)) return !current.incoming && flow.stack_write && !flow.stack_address;
+            if (!fallthrough(pos)) return !current.incoming && flow.conflict();
             const auto &[ip,op]=*--pos;
             const auto kind=op.as_flow(ip,image.pe.subsystem).flow;
             if (kind==Flow::Call) break;
@@ -1636,7 +1674,8 @@ bool CallDefinitions::other_preparation(Iter at,const CallInputs &layout,std::sp
                 flow.stack_address=true;
             if (!visible_data(op.ins)) {
                 flow.changed_pointers=pointers;
-                if (padded_extent && stack) {
+                flow.spill_blocked=true;
+                if ((padded_extent && stack) || flow.stack_needed) {
                     ZydisDecodedOperand scratch[ZYDIS_MAX_OPERAND_COUNT];
                     const auto operands=data_operands(image,ip,op,scratch);
                     if (!operands.data() || std::ranges::any_of(operands,[](const auto &v) {
@@ -1667,8 +1706,40 @@ bool CallDefinitions::other_preparation(Iter at,const CallInputs &layout,std::sp
                     }
                 } else if (v.type==ZYDIS_OPERAND_TYPE_MEMORY) {
                     read|=inputs(v)&extra;
-                    if (!stack || !frame_slot(v,op.ins.address_width) || v.mem.base!=ZYDIS_REGISTER_RSP) continue;
+                    if (!stack) continue;
+                    const bool write=v.actions&ZYDIS_OPERAND_ACTION_MASK_WRITE;
+                    if (!frame_slot(v,op.ins.address_width) || v.mem.base!=ZYDIS_REGISTER_RSP) {
+                        if (write && flow.stack_needed) return true;
+                        flow.spill_blocked|=write;
+                        continue;
+                    }
                     const auto offset=v.mem.disp.value;
+                    if (write && flow.stack_needed && offset<first && offset+v.size/8>32) {
+                        // The closest reaching write must cover the complete
+                        // observed scalar on this path, at the same RSP.
+                        if (offset<32 || offset%8 || v.size>64) return true;
+                        const auto slot=static_cast<unsigned>((offset-32)/8);
+                        if (flow.stack_needed&(1u<<slot)) {
+                            if (n || op.ins.mnemonic!=ZYDIS_MNEMONIC_MOV ||
+                                v.actions!=ZYDIS_OPERAND_ACTION_WRITE || v.size<layout.stack[slot]) return true;
+                            flow.stack_needed&=~(1u<<slot);
+                        }
+                    }
+                    if (write && spills && offset<40 && offset+v.size/8>32) {
+                        const bool save=!flow.spill_blocked && offset==32 && (v.size==32 || v.size==64) &&
+                            n==0 && op.ins.mnemonic==ZYDIS_MNEMONIC_MOV &&
+                            op.ops[1].type==ZYDIS_OPERAND_TYPE_REGISTER && bit(op.ops[1].reg.value) &&
+                            full(op.ops[1].reg.value)!=ZYDIS_REGISTER_RSP &&
+                            !win64_nonvolatile_gpr(full(op.ops[1].reg.value));
+                        flow.spill_blocked=true;
+                        // A reload alone does not exclude a fifth argument.
+                        // Keep both physical moves and relax only this store
+                        // when the callee also ruled out stack inputs.
+                        if (save) {
+                            if (!reload) reload=stack_reload(at);
+                            if (*reload==v.size) continue;
+                        }
+                    }
                     if (padded_extent) {
                         if (!v.size || offset>=first+8 || offset+v.size/8<=first) continue;
                     } else if (layout.caller_trial) {
@@ -1703,9 +1774,11 @@ bool CallDefinitions::other_preparation(Iter at,const CallInputs &layout,std::sp
                 break;
             }
         }
-        return flow.stack_write && !flow.stack_address;
+        return flow.conflict();
     };
-    return scan(scan,at,10,{});
+    Preparation initial;
+    initial.stack_needed=(1u<<stack_count)-1;
+    return scan(scan,at,stack_count ? 16 : 10,initial);
 }
 
 // The bounded target proof cannot see every callee stack access. Require
@@ -1833,6 +1906,7 @@ void observed_calls(const Image &image,FunctionCode &code,FunctionBody &body,U32
             declaration=&local;
         }
         if (declaration->evidence==DebugTypes::EntryEvidence::Absent) return true;
+        if (input.stack[0]) return false;
         // A compatible, independently checked declaration can support
         // physical input display even if its result is unused or unknown.
         return !declaration->name.empty() && declaration->count==input.count && declaration->widths==input.bits;
@@ -1926,14 +2000,19 @@ void observed_calls(const Image &image,FunctionCode &code,FunctionBody &body,U32
             !op.remote_label && code.ops.begin()->first==entry && (input.count<args.size() || fixed_bank());
         site.incomplete=(!(fresh && input.caller_trial) && (!input.resolved || input.unresolved)) ||
                         site.inputs!=(1u<<input.count)-1 ||
+                        (input.stack[0] && (!code.bound || open_caller || code.inferred || unwind || recursive)) ||
                         (open_caller && !(local_inputs || tail || register_layout || fresh)) ||
                         (input.bounded_body && !bounded_call_preparation(image,code,entry,call));
         if (open_caller) site.forwarded={};
-        if (!site.incomplete && !fresh && (!input.encoded || input.corroborate)) {
+        const bool partial_stack=site.incomplete && input.stack[0] && !input.resolved && code.bound &&
+            !open_caller && !code.inferred && !unwind && !recursive;
+        if ((!site.incomplete || partial_stack) && !fresh && (!input.encoded || input.corroborate)) {
             const bool use_remaining=image.sysv_abi() ?
                 code.partial.empty() && input.encoded && input.count<args.size() : !code.windowed && !code.fragment;
             if (use_remaining) later.current=row_at;
-            site.incomplete=definitions.other_preparation(call,input,args,other_budget,tail,use_remaining ? &later : nullptr);
+            if (definitions.other_preparation(call,input,args,other_budget,tail,use_remaining ? &later : nullptr))
+                site.incomplete=true;
+            else site.stack=input.stack;
         }
         if (!site.inputs && (site.incomplete || setup)) continue;
         const auto leading=setup ? (row.entry_inputs>>update_shift)&3u : 0u;
@@ -1942,7 +2021,7 @@ void observed_calls(const Image &image,FunctionCode &code,FunctionBody &body,U32
         // Reversed pure register assignments may be shown in ABI order.
         // Check dependencies in both directions, including LEA bases.
         bool independent=!leading && !site.sequence_setup && !image.sysv_abi() && !row.entry_inputs;
-        bool reversed=false;
+        bool reversed=false,stack_assignment=false;
         unsigned setup_reads=0,setup_writes=0;
         FunctionCode::KnownCall::Literals literal_writes;
         for (auto it=begin;it!=call;) {
@@ -1950,9 +2029,18 @@ void observed_calls(const Image &image,FunctionCode &code,FunctionBody &body,U32
             const auto &move=std::next(it,group-1)->second;
             const auto &dst=move.ops[0];
             if (dst.type!=ZYDIS_OPERAND_TYPE_REGISTER) {
-                // Stack temporaries and genuine outgoing writes both
-                // retain their place in the physical instruction sequence.
-                site.sequence_setup=true;
+                // Keep the write explicit. A single independent store can
+                // occupy its argument position without repeating the slot
+                // and every register assignment ahead of the call.
+                if (independent && !site.incomplete && !stack_assignment && site.stack[0] &&
+                    group==1 && move.ins.mnemonic==ZYDIS_MNEMONIC_MOV &&
+                    frame_slot(dst,move.ins.address_width) && dst.mem.base==ZYDIS_REGISTER_RSP &&
+                    dst.mem.disp.value==32 && dst.size==site.stack[0]) {
+                    stack_assignment=true;
+                    const auto source=inputs(move.ops[1])|inputs(dst);
+                    independent=!(source&setup_writes);
+                    setup_reads|=source;
+                } else site.sequence_setup=true;
                 it=std::next(it,group);
                 continue;
             }
@@ -2009,8 +2097,8 @@ void observed_calls(const Image &image,FunctionCode &code,FunctionBody &body,U32
                 ordered=index+1;
             }
         }
-        site.sequence_setup|=reversed && !independent;
-        if (site.incomplete && !(site.inputs&~supplied)) continue;
+        site.sequence_setup|=(reversed || stack_assignment) && !independent;
+        if (site.incomplete && !site.stack[0] && !(site.inputs&~supplied)) continue;
         if (site.incomplete || site.sequence_setup) site.omit=0;
         // The existing scalar proof joins all visible predecessors and
         // stops at clobbers. Keep original rows for nonadjacent writes.
@@ -2627,6 +2715,7 @@ std::string render_call_site(const Image &image,const FunctionCode &code,const B
         // A partial register list adds detail only when it conveys a
         // value, a distinct width, or a proved caller-side definition.
         evidenced_inputs=(observed->literals ? observed->literals->mask : 0u)|observed->prepared;
+        if (observed->stack[0]) evidenced_inputs|=observed->inputs;
         if (!row.repeated_call) evidenced_inputs|=observed->bytes|observed->words;
         if (!expression) evidenced_inputs|=observed->entry_read32;
     }
@@ -2676,6 +2765,7 @@ std::string render_call_site(const Image &image,const FunctionCode &code,const B
                 input+=" /* "+image.literal(*addr)+" */";
         }
         auto index=i;
+        if (stack && observed && !physical && observed->stack[0]) index=4;
         if (known!=code.known_calls.end() && !stack) {
             const auto reg=full(dst.reg.value);
             const auto args=slots(image);
@@ -2753,6 +2843,13 @@ std::string render_call_site(const Image &image,const FunctionCode &code,const B
             if (!literal.empty()) joined+="="+literal;
             else if (!expression && (site.entry_read32&(1u<<i))) joined+=std::string("=entry.")+reg;
         } else joined+=values[i];
+    }
+    if (observed && observed->stack[0]) {
+        for (unsigned i=0;i<observed->stack.size() && observed->stack[i];++i) {
+            if (!joined.empty()) joined+=",";
+            if (!i && !values[4].empty()) joined+=values[4];
+            else joined+="mem"+std::to_string(observed->stack[i])+"[rsp+"+std::to_string(32+8*i)+"]";
+        }
     }
     std::string text;
     if (observed && observed->incomplete) {
