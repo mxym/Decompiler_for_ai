@@ -175,6 +175,23 @@ def rich_cycle(exe, path):
         assert after["next_skip"] == second["next_skip"] == 23
         assert asm["lines"][0]["rva"] == part["lines"][0]["rva"] == head
         assert part["lines"] == direct["lines"] and warm["lines"] == explicit["lines"]
+        opened, fragment, repeated, at, _, normal = query(
+            exe, path, ask, "explain @1", "explain @1", "asm @1 1",
+            ask+" 12 0 0x1000", "explain @1", compact=compact)
+        assert opened["lines"][0]["rva"] == fragment["lines"][0]["rva"] == repeated["lines"][0]["rva"] == head
+        assert fragment["lines"] == repeated["lines"] == direct["lines"], (fragment, repeated, direct)
+        assert at["lines"][0]["rva"] == head
+        assert normal["lines"] == page["lines"], normal
+        addr=f"0x{head:x}"
+        for history, alias, numeric in (
+            ((ask, "explain @1"), "explain @1 12 12", f"explain {addr} 12 12"),
+            ((ask, "explain @1"), "decompile @1", f"decompile {addr}"),
+            ((ask, "explain @1", "asm @1 1"), "explain @1", f"explain {addr}"),
+            ((ask, "explain @1"), f"explain @1 12 0 {addr}", f"explain {addr} 12 0 {addr}"),
+            ((ask,), "explain @1 12 12", f"explain {addr} 12 12 {addr}"),
+        ):
+            assert query(exe, path, *history, alias, compact=compact)[-1] == query(
+                exe, path, *history, numeric, compact=compact)[-1], (alias, numeric)
         assert not any("outline_rows" in r for r in (warm, after, second, body, part, direct, explicit))
     for opt in ("--native-limit=12", "--native-skip=0", "--from=0x1000"):
         direct = json.loads(subprocess.check_output(
