@@ -1320,7 +1320,8 @@ public:
                       ins.meta.category==ZYDIS_CATEGORY_CMOV || ins.meta.category==ZYDIS_CATEGORY_SETCC) &&
             ins.operand_count_visible && op.ops[0].type==ZYDIS_OPERAND_TYPE_REGISTER) {
             const auto reg=full(op.ops[0].reg.value);
-            return bit(reg) && reg!=ZYDIS_REGISTER_RSP && std::ranges::find(args,reg)==args.end();
+            return bit(reg) && reg!=ZYDIS_REGISTER_RSP &&
+                ((full_writes&bit(reg)) || std::ranges::find(args,reg)==args.end());
         }
         if (ins.operand_count_visible!=2 || (m!=ZYDIS_MNEMONIC_MOV && m!=ZYDIS_MNEMONIC_LEA &&
             m!=ZYDIS_MNEMONIC_MOVZX && m!=ZYDIS_MNEMONIC_MOVSX && m!=ZYDIS_MNEMONIC_MOVSXD &&
@@ -1389,6 +1390,7 @@ public:
         };
         unsigned work=56;
         const auto scan=[&](auto &self,Iter at,Setup writes,unsigned left,bool joined) -> bool {
+            unsigned saved_first=0;
             while (left-- && work) {
                 --work;
                 const auto &current=at->second;
@@ -1435,21 +1437,32 @@ public:
                 if (trial && roots.empty() && !joined && !code.windowed && ins.mnemonic==ZYDIS_MNEMONIC_SUB &&
                     ins.operand_count_visible==2 && op.ops[0].type==ZYDIS_OPERAND_TYPE_REGISTER &&
                     op.ops[0].reg.value==ZYDIS_REGISTER_RSP && op.ops[1].type==ZYDIS_OPERAND_TYPE_IMMEDIATE &&
-                    op.ops[1].imm.value.s>=32 && op.ops[1].imm.value.s<=4096 && writes.complete(layout.count) &&
+                    op.ops[1].imm.value.s>=32 && op.ops[1].imm.value.s<=4096 &&
                     !op.incoming && !op.non_branch_entry && ip-entry<=32) {
                     auto next=entry;
-                    unsigned depth=0;
+                    unsigned depth=0,pushed=0;
                     for (auto it=code.ops.begin();it!=at;++it) {
                         const auto &[addr,step]=*it;
                         if (addr!=next || step.incoming || step.non_branch_entry ||
                             step.ins.mnemonic!=ZYDIS_MNEMONIC_PUSH || step.ops[0].type!=ZYDIS_OPERAND_TYPE_REGISTER ||
-                            !win64_nonvolatile_gpr(step.ops[0].reg.value)) return false;
+                            step.ops[0].size!=64 || !win64_nonvolatile_gpr(step.ops[0].reg.value)) return false;
                         next+=step.ins.length;
+                        pushed|=bit(step.ops[0].reg.value);
                         depth+=8;
                     }
+                    // A saved, unchanged incoming RCX can be forwarded to
+                    // the first call. Require explicit assignments to every
+                    // other input and a separate reset at another site.
+                    if (!writes.complete(layout.count) &&
+                        (layout.count<2 || layout.bits[0]!=64 || writes.high || !(pushed&saved_first) ||
+                         writes.supplied!=(1u<<layout.count)-2)) return false;
                     return next==ip && (depth+op.ops[1].imm.value.u)%16==8 && confirmed();
                 }
                 if (!setup_step(op,layout,trial,writes)) return false;
+                if (trial && ins.mnemonic==ZYDIS_MNEMONIC_MOV &&
+                    op.ops[0].type==ZYDIS_OPERAND_TYPE_REGISTER && op.ops[0].size==64 &&
+                    op.ops[1].type==ZYDIS_OPERAND_TYPE_REGISTER && op.ops[1].reg.value==ZYDIS_REGISTER_RCX)
+                    saved_first|=bit(op.ops[0].reg.value);
             }
             return false;
         };

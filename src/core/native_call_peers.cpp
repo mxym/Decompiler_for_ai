@@ -22,7 +22,7 @@ unsigned slot(ZydisRegister reg) {
     }
 }
 
-void observe(const Image &image,const FlowListing &code,U32 pc,U32 target,CallPeers &out) {
+void observe(const Image &image,const FlowListing &code,U32 pc,U32 target,CallPeers &out,unsigned &guarded) {
     if (code.overlapping || !code.partial.empty() || code.resume || !code.switches.empty() ||
         !code.jumps.empty() || !code.call_entries.empty()) return;
     auto it=std::lower_bound(code.ops.begin(),code.ops.end(),pc,
@@ -30,7 +30,7 @@ void observe(const Image &image,const FlowListing &code,U32 pc,U32 target,CallPe
     if (it==code.ops.end() || it->ip!=pc || it->length!=5 || it->flow!=Flow::Call ||
         it->target!=target || code.transfers.contains(pc)) return;
     unsigned written=0,wide=0,read=0;
-    bool reset=false;
+    bool reset=false,conditional=false;
     auto start=pc,first_write=pc;
     // A scratch move or comparison may separate a call from the next
     // setup. Look past it for a reset, but don't extend a contiguous
@@ -42,12 +42,24 @@ void observe(const Image &image,const FlowListing &code,U32 pc,U32 target,CallPe
             reset=!op.no_return && op.target!=start && !code.transfers.contains(op.ip);
             break;
         }
-        if (op.flow!=Flow::Next) break;
+        if (op.flow!=Flow::Next && op.flow!=Flow::Conditional) break;
         ZydisDecodedInstruction ins;
         ZydisDecodedOperand ops[ZYDIS_MAX_OPERAND_COUNT_VISIBLE];
         if (!intel_decoder().read(image.at(op.ip,true),ins,ops) || ins.length!=op.length ||
-            ins.operand_count_visible!=2 || ins.address_width!=64 ||
+            ins.address_width!=64 ||
             (ins.attributes&(ZYDIS_ATTRIB_HAS_LOCK|ZYDIS_ATTRIB_HAS_SEGMENT))) break;
+        if (op.flow==Flow::Conditional) {
+            // A flag-only branch can skip this call. Its fallthrough
+            // still has the same register definitions. Reject LOOP,
+            // XBEGIN and any edge into the setup (labels checked below).
+            if (!written || ins.encoding!=ZYDIS_INSTRUCTION_ENCODING_LEGACY ||
+                !((ins.opcode_map==ZYDIS_OPCODE_MAP_DEFAULT && (ins.opcode&0xf0)==0x70) ||
+                  (ins.opcode_map==ZYDIS_OPCODE_MAP_0F && (ins.opcode&0xf0)==0x80))) break;
+            conditional=true;
+            start=op.ip;
+            continue;
+        }
+        if (ins.operand_count_visible!=2) break;
         const auto &dst=ops[0],&src=ops[1];
         if (ins.mnemonic==ZYDIS_MNEMONIC_TEST || ins.mnemonic==ZYDIS_MNEMONIC_CMP) {
             start=op.ip;
@@ -80,7 +92,7 @@ void observe(const Image &image,const FlowListing &code,U32 pc,U32 target,CallPe
     }
     const auto count=std::bit_width(written);
     out.counts|=1u<<count;
-    if (reset) out.fresh|=1u<<count;
+    if (reset) (conditional ? guarded : out.fresh)|=1u<<count;
     if (wide&(1u<<(count-1))) out.wide|=1u<<count;
 }
 
@@ -97,7 +109,13 @@ CallPeers nearby(const Image &image,U32 target) {
     bytes=bytes.first(std::min<std::size_t>(bytes.size(),target-start+radius));
     if (bytes.size()<5 || !image.contiguous_code(start,bytes.size())) return {};
     const auto *p=bytes.data(),*limit=p+bytes.size()-4;
-    unsigned remaining=12;
+    // A single function can have dozens of repeated calls. Decode
+    // each owner once while retaining a separate limit on site checks.
+    unsigned owners=12,remaining=48;
+    unsigned guarded=0,prior=0,repeated=0;
+    CallPeers group;
+    U32 last=0;
+    const FlowListing *listing=nullptr;
     std::optional<FlowSession> flow;
     while (p<limit && remaining) {
         p=static_cast<const std::uint8_t *>(std::memchr(p,0xe8,limit-p));
@@ -111,10 +129,26 @@ CallPeers nearby(const Image &image,U32 target) {
             owner->handler_flags || owner->end-owner->begin>4096 || owner->end-pc<5 ||
             !image.readonly_section(owner->begin,owner->end-owner->begin,true)) continue;
         --remaining;
-        if (!flow) flow.emplace(image,GpuMode::Off);
-        if (const auto *code=flow->body_listing({owner->begin,owner->end},true))
-            observe(image,*code,pc,target,result);
+        if (owner->begin!=last || !flow) {
+            if (!owners) break;
+            --owners;
+            prior|=group.counts;
+            group={};
+            if (!flow) flow.emplace(image,GpuMode::Off);
+            last=owner->begin;
+            listing=flow->body_listing({owner->begin,owner->end},true);
+        }
+        if (listing) {
+            observe(image,*listing,pc,target,group,guarded);
+            repeated|=prior&group.counts;
+            result.counts|=group.counts;
+            result.fresh|=group.fresh;
+            result.wide|=group.wide;
+        }
     }
+    // Repeated guarded sites in one caller can all share a private
+    // calling convention. Require a matching group in another body.
+    result.fresh|=guarded&repeated;
     return result;
 }
 } // namespace

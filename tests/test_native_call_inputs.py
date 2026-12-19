@@ -275,6 +275,83 @@ def check_nested_inputs(exe, path):
                 assert (f"sub_{dest:x}(7)" in text(answer)) == valid, (prefix, answer)
 
 
+def check_stack_forwarding(exe, path):
+    # Four register inputs plus a fifth dword. The wrapper supplies
+    # the stack value and can also replace trailing register inputs.
+    leaf = bytes.fromhex("8b 44 24 28 03 01 03 c2 44 01 c0 44 01 c8 c3")
+    fifth = bytes.fromhex("c7 44 24 20 07000000")
+    sixth = bytes.fromhex("c7 44 24 28 09000000")
+    setup = "48 89 d9 ba 04000000 41 b8 03000000 41 b9 02000000"
+
+    def check(child, stores, valid, args=setup, tail=False):
+        dest = 0x1000 + (len(child) + 15) // 16 * 16
+        before = bytes.fromhex("48 83 ec 38") + stores
+        wrapper = before + direct(0xe8, dest + len(before), 0x1000) + bytes.fromhex("48 83 c4 38 c3")
+        if tail:
+            wrapper = direct(0xe9, dest, 0x1000)
+        entry = dest + (len(wrapper) + 15) // 16 * 16
+        view = pe_call(exe, path, [child, wrapper], args, slots=(dest, entry), frame=0x38)
+        assert (f"sub_{dest:x}(" in view) == valid, (child, stores, view)
+        return view
+
+    for zeros, args, expected in (
+            ("", setup, "rbx,edx=4,3,2"),
+            ("45 31 c9", setup.split(" 41 b9")[0], "rbx,edx=4,3"),
+            ("45 31 c9 45 31 c0", setup.split(" 41 b8")[0], "rbx,edx=4")):
+        assert f"sub_1010({expected})" in check(leaf, fifth + bytes.fromhex(zeros), True, args)
+
+    # Require definite coverage at joins. A stack adjustment or call
+    # ends a setup even if the coordinate is subsequently restored.
+    check(leaf, bytes.fromhex("85 d2 74 0a") + fifth + bytes.fromhex("eb 08") + fifth, True)
+    check(leaf, bytes.fromhex("66 89 54 24 20 66 89 54 24 22"), True)
+    for stores in (b"", sixth, bytes.fromhex("66 89 54 24 20"),
+                   bytes.fromhex("85 d2 74 08") + fifth, bytes.fromhex("85 d2 74 02 eb 08") + fifth,
+                   fifth + bytes.fromhex("ff 15 20000000"), fifth + bytes.fromhex("48 83 ec 10 48 83 c4 10")):
+        check(leaf, stores, False)
+    check(leaf, b"", False, tail=True)
+    check(b"\x48" + leaf, fifth, False)  # pointer-sized reload
+    check(bytes.fromhex("0f b6 44 24 28") + leaf[4:], bytes.fromhex("88 54 24 20"), True)
+    folded = leaf[:4] + bytes.fromhex("03 44 24 30") + leaf[4:]
+    check(folded, fifth, False)
+    check(folded, fifth + sixth, True)
+    framed = bytes.fromhex("48 83 ec 28 8b 44 24 50") + leaf[4:-1] + bytes.fromhex("48 83 c4 28 c3")
+    check(framed, fifth, True)
+
+
+def check_helper_budget(exe, path):
+    # Expensive descendants must not hide the wrapper's own return or
+    # cause it to be inferred when a late use or truncation prevents it.
+    helpers = [b"\x90" * 398 + bytes.fromhex("31 c0 c3")] * 4
+    targets = program(helpers + [b"\xc3"])[1]
+    dest = targets[-1]
+    wrapper = bytes.fromhex("48 83 ec 28 8b 01 31 d2 45 31 c0 45 31 c9")
+    for helper in targets[:-1]:
+        wrapper += direct(0xe8, dest + len(wrapper), helper)
+    end = bytes.fromhex("48 83 c4 28 c3")
+    for tail, valid in ((end, True), (bytes.fromhex("8b 44 24 50") + end, False), (b"\x0f", False)):
+        body = wrapper + tail
+        entry = dest + (len(body) + 15) // 16 * 16
+        view = pe_call(exe, path, helpers + [body], "48 89 d9", slots=(dest, entry))
+        assert (f"sub_{dest:x}(rbx)" in view) == valid, (tail, view)
+
+    # The second input is copied aside, then forwarded in RCX only
+    # after several distinct callees. Its final consumer must read it.
+    read = bytes.fromhex("8b 01 c3")
+    for last, valid in ((read, True), (bytes.fromhex("31 c0 c3"), False)):
+        helpers = [read] * 8 + [last]
+        targets = program(helpers + [b"\xc3"])[1]
+        dest = targets[-1]
+        wrapper = bytes.fromhex("53 48 83 ec 20 48 89 d3 8b 01 41 03 00 45 31 c9 31 d2")
+        for target in targets[:-2]:
+            wrapper += bytes.fromhex("48 8d 0c 24")
+            wrapper += direct(0xe8, dest + len(wrapper), target)
+        wrapper += bytes.fromhex("48 89 d9")
+        wrapper += direct(0xe8, dest + len(wrapper), targets[-2]) + bytes.fromhex("48 83 c4 20 5b c3")
+        entry = dest + (len(wrapper) + 15) // 16 * 16
+        view = pe_call(exe, path, helpers + [wrapper], "48 89 f9 48 89 f2 49 89 d8", slots=(dest, entry))
+        assert (f"sub_{dest:x}(rdi,rdx=rsi,rbx)" in view) == valid, (last, view)
+
+
 def check_peer_setups(exe, path):
     def image(leaf, callers):
         data, entries = program([b"\xc3", leaf] + [front + bytes(5) + end for front, end, _ in callers])
@@ -348,6 +425,33 @@ def check_peer_setups(exe, path):
                                (frame + save + arg, end, 1)])
         view = text(run(exe, path, queries[:1])[0])
         assert ("sub_1010(" in view) == valid, (gap, view)
+
+    # A conditional fallthrough needs corroboration by another caller.
+    first = (frame + branch + local + store, end, 1)
+    for gap, extra, valid in (("85 c0 74 08", True, True), ("85 c0 0f 84 08000000", True, True),
+                              ("85 c0 74 08", False, False), ("e2 08", True, False),
+                              ("85 c0 74 03", True, False)):
+        callers = [first, (frame + reset + bytes.fromhex(gap) + arg, end, 1)]
+        if extra:
+            callers.append((frame + arg, end, 1))
+        queries = image(leaf, callers)
+        view = text(run(exe, path, queries[:1])[0])
+        assert ("sub_1010(" in view) == valid, (gap, extra, view)
+
+    # Only the first argument may be inherited at an aligned first
+    # call. Verify its full save, the prologue and the other positions.
+    two = bytes.fromhex("48 83 ec 28 8b 01 85 d2 74 06 ff 15 20000000 48 83 c4 28 c3")
+    pre = bytes.fromhex("53 48 83 ec 20")
+    post = bytes.fromhex("48 83 c4 20 5b c3")
+    second = bytes.fromhex("ba 07000000")
+    peer = (frame + reset + arg + second, end, 1)
+    for save, valid in (("48 89 cb", True), ("48 89 cb 83 c2 02", True),
+                        ("", False), ("89 cb", False), ("48 89 ce", False),
+                        ("48 89 cb 41 b8 03000000", False), ("48 89 cb 48 83 c1 01", False),
+                        ("48 89 cb 88 54 24 20", False)):
+        queries = image(two, [(pre + bytes.fromhex(save) + second, post, 1), peer])
+        view = text(run(exe, path, queries[:1])[0])
+        assert ("sub_1010(rcx,edx=7)" in view) == valid, (save, view)
 
 
 def check_repeated_call_window(exe, path):
@@ -485,6 +589,18 @@ def check_leaf_copies(exe, path):
 
 
 def check_partial_sources(exe, path):
+    # A wide merge of byte predicates carries stale upper bytes of EBP.
+    # They can die in a byte read, but not in flags, a full result or
+    # a memory write on even one arm of a branch.
+    prefix = "55 44 0f b6 09 85 d2 40 0f 94 c5 41 09 e9 "
+    for after, valid in (("83 fa 03 40 0f 94 c5 41 08 e9 41 0f b6 c1", True),
+                         ("83 fa 03 44 88 09", True), ("83 fa 03 44 89 09", False),
+                         ("83 fa 03 44 89 c8", False), ("0f 94 c0 41 0f b6 c1", False),
+                         ("83 fa 03 74 03 44 89 09 41 0f b6 c1", False)):
+        leaf = bytes.fromhex(prefix + after + " 5d c3")
+        view = pe_call(exe, path, [leaf], "48 89 d9 ba 02000000")
+        assert ("sub_1000(rbx,edx=2)" in view) == valid, (after, view)
+
     # A return with stale high bytes is ambiguous. With OR the flags
     # and upper result bytes must both be killed before dropping R8.
     for tail, count in (("44 89 c0", 0), ("44 09 c0", 3),
@@ -1214,6 +1330,24 @@ def check_crt_transfer(exe, path):
         assert "sub_1000(" not in view, (module, options, view, linked)
 
 
+def check_alternate_returns(exe, path):
+    # A helper may return the pointer that was written through. An
+    # independent normal exit can exclude an implicit return buffer,
+    # but a possible overwrite, a reload after writing, or a direct
+    # alias must not serve as evidence against one.
+    frame = bytes.fromhex("48 83 ec 28")
+    end = bytes.fromhex("48 83 c4 28 c3")
+    writer = bytes.fromhex("c7 01 11000000 ff 15 20000000") + end
+    prefix = frame + bytes.fromhex("85 d2 74") + bytes([len(writer)]) + writer
+    for other, valid in (("31 c0", True), ("48 8b 41 08 c7 01 11000000", True),
+                         ("48 89 c8", False), ("c7 01 11000000 48 8b 41 08", False),
+                         ("31 c0 48 0f 44 c1", False), ("48 8b 41 08 c7 01 11000000 48 0f 44 c1", False)):
+        leaf = prefix + bytes.fromhex(other) + end
+        entry = 0x1000 + (len(leaf) + 15) // 16 * 16
+        view = pe_call(exe, path, [leaf], "ff 15 10000000 48 89 d9 ba 07000000", slots=(0x1000, entry))
+        assert ("sub_1000(rbx,edx=7)" in view) == valid, (other, view)
+
+
 def check_return_storage(exe, path):
     pointer_writer = bytes.fromhex("48 89 c8 c7 01 11000000 c7 41 04 01000000 c3")
     void_writer = bytes.fromhex("c7 01 11000000 31 c0 c3")
@@ -1402,6 +1536,8 @@ if __name__ == "__main__":
         check_pe(exe, root / "invoice.dll")
         check_fresh_setup(exe, root / "prepared.dll")
         check_nested_inputs(exe, root / "nested.dll")
+        check_stack_forwarding(exe, root / "stack-forward.dll")
+        check_helper_budget(exe, root / "helper-budget.dll")
         check_peer_setups(exe, root / "peers.dll")
         check_repeated_call_window(exe, root / "repeated.dll")
         check_stack_probe(exe, root / "stack-probe.dll")
@@ -1426,6 +1562,7 @@ if __name__ == "__main__":
         check_bounded_target(exe, root / "bounded.dll")
         check_lifetime_aliases(exe, root / "lifetime.dll")
         check_crt_transfer(exe, root / "receipt.dll")
+        check_alternate_returns(exe, root / "alternate-exits.dll")
         check_return_storage(exe, root / "result.dll")
         check_return_storage_display(exe, root / "result-display.dll")
         check_win64_homes(exe, root / "win64-home.dll")
