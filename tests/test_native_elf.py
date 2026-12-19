@@ -391,6 +391,106 @@ def check_origin(exe, root):
     assert "assumes SysV callee-save" in rbx["scope"] and "entry rdi" in str(rbx)
 
 
+def scalar_elf(bits=32, middle="90", compare=None):
+    # File-only invoice threshold: header, code, constants and RW bindings
+    # in four page-separated loads. All addresses are relative to base 0.
+    data = image(0)
+    data.extend(bytes(0x3200-len(data)))
+    struct.pack_into("<Q", data, 24, 0)
+    struct.pack_into("<H", data, 56, 5)
+    for i, (flags, at, size) in enumerate(((4, 0, 0x900), (5, 0x1000, 0x80),
+                                            (4, 0x2000, 0x100), (6, 0x3000, 0x200))):
+        struct.pack_into("<IIQQQQQQ", data, 64+56*i, 1, flags, at, at, at, size, size, 0x1000)
+    for i, src, n in ((1, 0x200, 0x80), (2, 0x300, 4)):
+        at = i*0x1000
+        data[at:at+n] = data[src:src+n]
+        struct.pack_into("<Q", data, 0x700+64*i+24, at)
+    tags = [(3, 0x3100), (7, 0x2040), (8, 24), (9, 24), (20, 7), (23, 0x2058), (2, 24),
+            (4, 0x2080), (5, 0x600), (6, 0x500), (10, 0x80), (11, 24), (0, 0)]
+    for i, pair in enumerate(tags):
+        struct.pack_into("<QQ", data, 0x3000+16*i, *pair)
+    struct.pack_into("<IIQQQQQQ", data, 64+56*4, 2, 6, 0x3000, 0x3000, 0x3000,
+                     16*len(tags), 16*len(tags), 8)
+    struct.pack_into("<QQQ", data, 0x2040, 0x3140, 8, 0x2000)
+    struct.pack_into("<QQQ", data, 0x2058, 0x3118, (2 << 32) | 7, 0)
+    struct.pack_into("<6I", data, 0x2080, 1, 3, 1, 0, 2, 0)
+    struct.pack_into("<Q", data, 0x3100, 0x3000)
+    struct.pack_into("<f" if bits == 32 else "<d", data, 0x2010, 0.125 if bits == 32 else -1.75)
+    load = "f3 0f 10 0d" if bits == 32 else "f2 0f 10 2d"
+    test = "0f 2f c8" if bits == 32 else "66 0f 2f e8"
+    code = bytes.fromhex(" ".join((load, "08 10 00 00", middle, compare or test, "72 02 89 02 c3")))
+    assert len(code) <= 32
+    data[0x1000:0x1000+len(code)] = code
+    for table in (0x400, 0x500):
+        struct.pack_into("<Q", data, table+24+16, len(code))
+    return data
+
+
+def check_scalar_elf(exe, path, env, query):
+    def answer(data):
+        path.write_bytes(data)
+        return query("--explain=1000")
+
+    def session(commands, mode="--session"):
+        out = subprocess.check_output([exe, path, mode], input=("\n".join(commands)+"\n").encode(),
+                                      timeout=30, env=env)
+        pages = list(map(json.loads, out.splitlines()))
+        assert len(pages) == len(commands) and all("lines" in p for p in pages), pages
+        return pages
+
+    data = scalar_elf()
+    page = answer(data)
+    load = "xmm1={f32[image+0x2010]}"
+    suffix = " /* file 0.125 */"
+    assert load in str(page) and "xmm1.f32 >= xmm0.f32" in str(page), page
+    assert load+suffix in str(page), page
+    old_shape = json.loads(json.dumps(page).replace(suffix, ""))
+    for early, late in (("decompile", "explain"), ("explain", "decompile")):
+        a, b, one, raw, again = session([early+" 1000", late+" 1000", "explain 1000 1",
+                                         "asm @1 1", "explain 1000"])
+        full, brief = (a, b) if early == "decompile" else (b, a)
+        assert "/* file" not in str(full) and brief == again == page
+        assert one["limited"] and one["next_skip"] == 1 and one["lines"][0]["text"] == load+suffix, one
+        assert raw["lines"][0]["rva"] == 0x1000 and raw["lines"][0]["text"].startswith("movss "), raw
+    assert "/* file" not in str(session(["explain 1000"], "--session-compact"))
+
+    # Independent intervening lanes, then the destination's old low64
+    # is a real arithmetic input, not the later result being compared.
+    other = answer(scalar_elf(64, "66 0f 28 d1 66 0f 54 d1 f2 0f 58 e8"))
+    assert "xmm5={f64[image+0x2010]} /* file -1.75 */" in str(other), other
+    assert "xmm5.f64+=xmm0.f64" in str(other), other
+    # Replaced/copied lane, branch, call, width mismatch, or no scalar use.
+    for middle in ("0f 28 c8", "f3 0f 10 c8", "0f 28 d1", "eb 00", "e8 13 00 00 00"):
+        probe = answer(scalar_elf(middle=middle))
+        assert "/* file" not in str(probe), (middle, probe)
+    for compare in ("66 0f 2f c8", "66 0f 7e c8 85 c0"):
+        probe = answer(scalar_elf(compare=compare))
+        assert "/* file" not in str(probe), (compare, probe)
+    # A dynamic base and a thread-relative load have no file address proof.
+    for code in ("f3 0f 10 88 10 20 00 00", "64 f3 0f 10 0d 07 10 00 00"):
+        moved = bytearray(data)
+        moved[0x1000:0x1000+len(bytes.fromhex(code))] = bytes.fromhex(code)
+        assert "/* file" not in str(answer(moved)), code
+    # All fail closed with the original address, condition and page intact.
+    for offset, fmt, value in (
+            (0x2010, "I", 0x80000000), (0x2010, "I", 1), (0x2010, "I", 0x7f800000),
+            (0x2010, "I", 0x7fc12345), (0x2040, "Q", 0x2010), (0x2040, "Q", 0x200d),
+            (0x2058, "Q", 0x2010), (0x2048, "Q", 37), (0x2060, "Q", 36),
+            (0x3070, "Q", 36), (0x3070, "Q", 22), (0x3070, "Q", 7),
+            (0x3028, "Q", 65544), (0x3018, "Q", (1 << 64)-8), (0x3058, "Q", 0x2040),
+            (0x3018, "Q", 0x20f8), (64+56*2+32, "Q", 0x12),
+            (0x3008, "Q", 0x2010), (64+56*4+8, "Q", 0x3008), (64+56*2+4, "I", 6)):
+        bad = bytearray(data)
+        struct.pack_into("<"+fmt, bad, offset, value)
+        observed = answer(bad)
+        assert observed == old_shape, (offset, value, observed)
+        if offset in (0x2048, 0x3028):  # unknown relocation / oversized table
+            for early, late in (("decompile", "explain"), ("explain", "decompile")):
+                a, b, again = session([early+" 1000", late+" 1000", "explain 1000"])
+                full, brief = (a, b) if early == "decompile" else (b, a)
+                assert "/* file" not in str(full) and brief == again == old_shape
+
+
 def check(exe, root):
     path = root / "invoice.elf"
     env = dict(os.environ, DFA_CACHE=str(root / "cache"))
@@ -404,6 +504,7 @@ def check(exe, root):
         assert not result.returncode, result
         return json.loads(result.stdout)
 
+    check_scalar_elf(exe, path, env, query)
     for base in (0x400000, 0, 0x7ff700000000):
         path.write_bytes(image(base))
         assert query("--header")["entry_va"] == base + 0x1000
