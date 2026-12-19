@@ -2166,6 +2166,10 @@ static std::optional<NativeAnswer> conditional_returns(const Image &image,std::u
     std::vector<NativeLine> values;
     struct BaseChain {std::size_t start,size;};
     std::vector<BaseChain> bases;
+    std::optional<NativeLine> first_opaque;
+    const auto same_guard=[](const NativeLine &a,const NativeLine &b) {
+        return a.rva==b.rva && a.reader_entry==b.reader_entry && a.text==b.text;
+    };
     unsigned paths=0;
     do {
         if (++paths>4) return {};
@@ -2175,18 +2179,24 @@ static std::optional<NativeAnswer> conditional_returns(const Image &image,std::u
                                64,through_call,reaches_entry,&arm);
         if (!route.defined || !route.count || value.lines.size()<2 || value.limited || !value.error.empty() ||
             arm.uncertain || arm.partial_comparison || !arm.pending.empty() || arm.needs_operand_paths || arm.needs_stack_path) {
-            // A completed first arm and the opposite arm of the very same
-            // decoded guard. Only positively identified old opaque stops
-            // qualify; overlap, lack of flags, and exhaustion still fail.
-            if (!allow_partial || paths!=2 || route.count!=1 || !route.taken(0) ||
-                route.defined || route.stop!=ReturnPaths::Stop::OpaqueSibling ||
-                !value.error.empty() || result.lines.size()!=2 || values.empty() ||
-                result.lines[1].rva!=route.branches[0].rva ||
-                result.lines[1].reader_entry!=route.branches[0].reader_entry ||
-                result.lines[1].text!=route.branches[0].text)
-                return {};
+            // Retain an opaque first sibling only for an opposite,
+            // completely proved replay of this exact single guard.
+            if (!allow_partial || route.count!=1 || route.defined ||
+                route.stop!=ReturnPaths::Stop::OpaqueSibling || !value.error.empty()) return {};
+            if (paths==1 && !route.taken(0)) {
+                first_opaque=route.branches[0];
+                continue;
+            }
+            if (paths!=2 || !route.taken(0) || first_opaque ||
+                result.lines.size()!=2 || values.empty() ||
+                !same_guard(result.lines[1],route.branches[0])) return {};
             partial=true;
             break;
+        }
+        if (first_opaque) {
+            if (paths!=2 || route.count!=1 || !route.taken(0) ||
+                !same_guard(*first_opaque,route.branches[0])) return {};
+            partial=true;
         }
         assumptions.merge(arm.assumptions);
         if (result.lines.empty()) result.lines.push_back(std::move(value.lines.front()));

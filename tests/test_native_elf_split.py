@@ -539,8 +539,16 @@ def check_one_paid_return_arm(exe, tmp):
     tail = jump(b"\xe9", helper+10, child)
     # Six bytes, like the accepted first arm.
     first_reject = jump(b"\xe8", helper+4, child) + b"\xc3"
+    inverse = bytes.fromhex("85 ff 75 05")
+    tail_first = jump(b"\xe9", helper+4, child)
+    # Two external tails, or the known branch narrowed to AL only.
+    opaque = inverse+tail_first+jump(b"\xe9", helper+9, child)
+    narrow = inverse+tail_first+bytes.fromhex("b0 01 c3")
     cases = [
         (front, guard+first+tail, "partial"),
+        (front, inverse+tail_first+first, "partial inverse"),
+        (front, opaque, "both opaque"),
+        (front, narrow, "narrow"),
         (front, guard+first_reject+second, "reject"),
         (front, guard+first+second, "complete"),
         (bypass, guard+first+tail, "alternate entry"),
@@ -557,21 +565,35 @@ def check_one_paid_return_arm(exe, tmp):
             rows=reply["lines"]
             assert not reply["limited"], reply
             partial="other paths not proved to return"
-            if case=="partial":
+            if case.startswith("partial"):
+                writer, direction = (helper+9, "taken") if case.endswith("inverse") else (helper+4, "fall-through")
                 assert partial in reply["scope"] and "callee result unresolved" in reply["scope"], reply
-                assert [row["rva"] for row in rows]==[caller+4,helper+2,helper+4], reply
+                assert [row["rva"] for row in rows]==[caller+4,helper+2,writer], reply
                 assert "SysV return register" in rows[0]["text"], reply
-                assert "return if +0x1042 fall-through:" in rows[2]["text"], reply
+                assert f"return if +0x1042 {direction}:" in rows[2]["text"], reply
             else:
                 assert partial not in reply["scope"], reply
                 if case=="complete":
                     assert "conditional return candidates" in reply["scope"], reply
                     assert {helper+4,helper+10}<={row["rva"] for row in rows}, reply
-                elif case=="reject":
+                elif case in ("reject","both opaque","narrow"):
                     assert [row["rva"] for row in rows]==[caller+4], reply
                     assert "callee result unresolved" in reply["scope"], reply
                 else:
                     assert all(row["rva"] not in (helper+2,helper+4) for row in rows), reply
+
+    # Exhaust the returning arm's existing instruction cap. The
+    # opposite out-of-owner jump is not proof that this arm returned.
+    backward_child = 0x1020
+    callee = inverse+jump(b"\xe9", helper+4, backward_child)+b"\x90"*48+first
+    path = tmp / "return-arm-budget.elf"
+    path.write_bytes(framed([(caller,front+probe,""),(helper,callee,""),(backward_child,first,"")]))
+    for mode in ("--session", "--session-compact"):
+        raw = subprocess.check_output([exe,path,mode,"--json","--gpu=off"], input=b"origin 1009,eax\n")
+        reply = json.loads(raw)
+        assert [row["rva"] for row in reply["lines"]] == [caller+4], reply
+        assert "callee result unresolved" in reply["scope"] and "other paths not proved" not in reply["scope"], reply
+
 
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as tmp:
