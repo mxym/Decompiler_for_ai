@@ -4194,6 +4194,16 @@ const std::string &render_row(const Image &image, const FunctionCode &code, Func
     return row.text;
 }
 
+// A recursive CALL can link to the current PE entry. Use the same
+// machine-site check when folding its inputs and when opening its page.
+bool direct_page_call(const Image &image,const FunctionCode &code,const FunctionOp &op) {
+    const auto &ins=op.ins;
+    return op.direct && (!op.linked() || (!image.symbols && *op.direct==code.ops.begin()->first)) &&
+        ins.encoding==ZYDIS_INSTRUCTION_ENCODING_LEGACY && ins.opcode_map==ZYDIS_OPCODE_MAP_DEFAULT &&
+        ins.opcode==0xe8 && ins.length==5 && ins.meta.category==ZYDIS_CATEGORY_CALL &&
+        ins.meta.branch_type==ZYDIS_BRANCH_TYPE_NEAR && ins.raw.imm[0].is_relative;
+}
+
 // A register projection reads the machine state immediately after the
 // call. A known automatic signature also permits a direct value when
 // the caller reads exactly the declared width.
@@ -5198,14 +5208,8 @@ void compact_first_uses(const Image &image,const FunctionCode &code,FunctionBody
                 // exact machine CALL anchor, not an address parsed from text.
                 projected_at=UINT32_MAX;
                 const auto site=code.ops.find(call.rva);
-                if (!text.empty() && site!=code.ops.end() && &site->second==call.op) {
-                    const auto &op=site->second;
-                    const auto &ins=op.ins;
-                    if (op.direct && !op.linked() && ins.encoding==ZYDIS_INSTRUCTION_ENCODING_LEGACY &&
-                        ins.opcode_map==ZYDIS_OPCODE_MAP_DEFAULT && ins.opcode==0xe8 && ins.length==5 &&
-                        ins.meta.category==ZYDIS_CATEGORY_CALL && ins.meta.branch_type==ZYDIS_BRANCH_TYPE_NEAR &&
-                        ins.raw.imm[0].is_relative) projected_at=site->first;
-                }
+                if (!text.empty() && site!=code.ops.end() && &site->second==call.op &&
+                    direct_page_call(image,code,site->second)) projected_at=site->first;
             }
             if (result_used || (prepared.remove_rows && !text.empty())) {
                 if (call.compact_label) text.insert(0,"L"+hex_rva(call.rva)+": ");
@@ -5455,13 +5459,8 @@ auto direct_site(const Image &image,const FunctionCode &code,BodyFormat format) 
     const auto it=code.ops.find(format.call_site);
     if (it==code.ops.end()) return it;
     const auto &op=it->second;
-    const auto &ins=op.ins;
-    if (!op.direct || (op.linked() && (image.symbols || *op.direct!=code.ops.begin()->first)) ||
+    if (!direct_page_call(image,code,op) ||
         (format.direct_ref_target && op.direct!=format.direct_ref_target) ||
-        ins.encoding!=ZYDIS_INSTRUCTION_ENCODING_LEGACY ||
-        ins.opcode_map!=ZYDIS_OPCODE_MAP_DEFAULT || ins.opcode!=0xe8 || ins.length!=5 ||
-        ins.meta.category!=ZYDIS_CATEGORY_CALL || ins.meta.branch_type!=ZYDIS_BRANCH_TYPE_NEAR ||
-        !ins.raw.imm[0].is_relative ||
         (format.overview && image.is_elf() && !import_thunk_name(image,*op.direct).empty()))
         return code.ops.end();
     return it;

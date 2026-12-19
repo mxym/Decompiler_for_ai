@@ -8,6 +8,7 @@ from test_native_callsite import run, text
 from test_native_coff import fixture as coff
 from test_native_elf import image as elf
 from test_native_query import program
+from test_native_seh import gnu_invoice
 
 
 def direct(opcode, ip, target):
@@ -184,6 +185,131 @@ def check_pe(exe, path):
     ):
         call = pe_call(exe, path, [bytes.fromhex(hex_code), b"\xc3"], setup)
         assert "sub_1000(" not in call, (hex_code, call)
+
+
+def check_fresh_setup(exe, path):
+    # Only ECX is consumed directly. Remaining positions reach an opaque
+    # callback untouched. A second caller can still pass an extra input.
+    leaf = bytes.fromhex("48 83 ec 28 85 c9 74 06 ff 15 20000000 48 83 c4 28 c3")
+    front = bytes.fromhex("48 83 ec 28")
+    end = bytes.fromhex("48 83 c4 28 c3")
+    call = bytes.fromhex("ff 15 10000000")
+    copy = bytes.fromhex("b9 07000000")
+    variants = [call + copy, copy, call + copy + bytes.fromhex("ba 09000000"),
+                call + copy + bytes.fromhex("89 44 24 20"), call + copy + bytes.fromhex("0f 57 c9"),
+                bytes.fromhex("85 ff 74 06") + call + copy, call + bytes.fromhex("b1 07")]
+    data, locations = program([leaf] + [front + v + bytes(5) + end for v in variants])
+    struct.pack_into("<I", data, 0x98 + 16, locations[1])
+    queries = []
+    for ip, v in zip(locations[1:], variants):
+        site = ip + len(front) + len(v)
+        off = site - 0x1000 + 0x200
+        data[off:off+5] = direct(0xe8, site, 0x1000)
+        queries.append(f"explain {ip:x} 48")
+    path.write_bytes(data)
+    for mode in ("--session", "--session-compact"):
+        answers = run(exe, path, queries+queries[::-1], mode=mode)
+        for i, result in enumerate(answers[:len(queries)]):
+            assert text(result) == text(answers[-1-i]), result
+            assert ("sub_1000(" in text(result)) == (i == 0), (i, result)
+        assert "7" in text(answers[0]), answers[0]
+
+
+def check_recursive_and_atomic(exe, path):
+    # The same entry called recursively is independently read as a
+    # two-slot function. A call to its interior cannot use that proof.
+    for offset in (0, 4):
+        start = 0x1020
+        code = bytes.fromhex("48 83 ec 28 85 c9 74 0a 01 ca 83 e9 01")
+        code += direct(0xe8, start+len(code), start+offset) + bytes.fromhex("31 c0 48 83 c4 28 c3")
+        pe_call(exe, path, [code], "b9 03000000 ba 07000000", ("_Z5totalii",), (start, 0x1000))
+        body, asm = run(exe, path, ["explain 1020 32", "function-asm 1020 32"])
+        assert ("total(" in text(body)) == (offset == 0), body
+        assert f"call +0x{start+offset:x}" in text(asm), asm
+
+    # Moving the constant into a recursive expression replaces the CALL
+    # row. Opening the call must still select its actual continuation page.
+    code = bytes.fromhex("48 83 ec 28 85 c9 74 3e 01 ca") + bytes.fromhex("01 ca 31 d1") * 12
+    code += bytes.fromhex("ba 03000000 ff c9")
+    ip = start + len(code)
+    code += direct(0xe8, ip, start) + bytes.fromhex("31 d2") + bytes.fromhex("01 ca 31 ca") * 7
+    code += bytes.fromhex("89 d0 48 83 c4 28 c3")
+    pe_call(exe, path, [code], "b9 03000000 ba 07000000", ("_Z5totalii",), (start, 0x1000))
+    for mode in ("--session", "--session-compact"):
+        listing, selected, after, home, second, expected, following = run(exe, path, [
+            "calls direct:1020", "explain @1", "next", "explain 1020", "next", "next", "next"], mode=mode)
+        assert listing["lines"][0]["rva"] == ip
+        assert "total(ecx,3)" in text(expected) and "total(" not in text(home)+text(second)
+        for actual, normal in ((selected, expected), (after, following)):
+            assert actual["lines"] == normal["lines"] and actual.get("next_skip") == normal.get("next_skip"), actual
+
+    for op in ("f0 01 11", "f0 0f c1 11", "f0 29 51 08"):
+        view = pe_call(exe, path, [bytes.fromhex(op + " 31 c0 c3"), b"\xc3"],
+                       "48 8d 4c 24 10 ba 07000000")
+        assert "sub_1000(" in view, view
+    for op in ("f0 01 54 24 28", "f0 01 11 48 89 c8", "f0 0f b1 11"):
+        view = pe_call(exe, path, [bytes.fromhex(op + " c3"), b"\xc3"],
+                       "48 8d 4c 24 10 ba 07000000")
+        assert "sub_1000(" not in view, view
+
+
+def check_vector_parts(exe, path):
+    # A merged XMM register has both new and untouched lanes. Only a
+    # later read of the untouched lanes establishes a vector input.
+    for merge, use, known in (
+        ("0f 12 d1", "66 48 0f 7e d0", True),   # movhlps, movq
+        ("0f 16 d1", "66 48 0f 7e d0", False),  # movlhps, movq
+        ("0f 12 d1", "0f 11 11", False),        # movhlps, store all
+        ("0f 16 d1", "0f 17 11", True),         # movlhps, store high
+        ("0f 12 12", "0f 13 11", True),         # movlps load and store
+        ("0f 12 12", "0f 17 11", False),
+        ("f3 0f 10 d1", "66 0f 7e d0", True),   # movss, movd
+        ("f3 0f 10 d1", "66 48 0f 7e d0", False),
+        ("f2 0f 10 12", "0f 11 11", True),      # memory movsd clears high
+    ):
+        leaf = bytes.fromhex(f"f3 0f 6f 0a {merge} {use} 85 c9 c3")
+        view = pe_call(exe, path, [leaf, b"\xc3"], "48 8d 4c 24 10 48 8d 54 24 18")
+        assert ("sub_1000(" in view) == known, (merge, use, view)
+
+
+def check_cleanup_inputs(exe, path):
+    def view(*, saved_input=False, short_range=False, wrong_module=False, returns=False):
+        data = gnu_invoice()
+        struct.pack_into("<I", data, 0x98 + 16, 0x1050)
+        data[0x702:0x722] = b"__cxa_free_exception".ljust(32, b"\0")
+        if wrong_module:
+            data[0x6a0] = ord("x")
+        # The protected call consumes RCX. R8 is saved, but only one
+        # variant actually needs it upon entering the cleanup.
+        code = bytearray.fromhex("53 48 83 ec 20 4c 89 c3 85 d2")
+        def indirect(slot):
+            code.extend(b"\xff\x15" + struct.pack("<i", slot-0x1000-len(code)-6))
+        start = len(code)
+        indirect(0x2150)
+        indirect(0x2148)
+        pad = len(code)
+        code += bytes.fromhex("48 89 d9" if saved_input else "48 89 c1")
+        if returns:
+            code += bytes.fromhex("48 83 c4 20 5b c3")
+        else:
+            indirect(0x22c0)
+        data[0x200:0x200+len(code)] = code
+        struct.pack_into("<I", data, 0x404, 0x1000+len(code))
+        data[0x444:0x448] = bytes.fromhex("05 32 01 30")
+        data[0x44c:0x454] = bytes((255, 255, 1, 4, start, 5 if short_range else 6, pad, 0))
+        head = bytes.fromhex("48 83 ec 28 48 8d 4c 24 10 ba 07000000")
+        caller = head + direct(0xe8, 0x1050+len(head), 0x1000) + bytes.fromhex("48 83 c4 28 c3")
+        data[0x250:0x250+len(caller)] = caller
+        struct.pack_into("<I", data, 0x410, 0x1050+len(caller))
+        path.write_bytes(data)
+        return text(run(exe, path, ["explain 1050"])[0])
+    shown = view()
+    assert "sub_1000(" in shown, shown
+    for invalid in (dict(short_range=True), dict(wrong_module=True), dict(returns=True)):
+        shown = view(**invalid)
+        assert "sub_1000(" not in shown, (invalid, shown)
+    shown = view(saved_input=True)
+    assert "sub_1000(" in shown and ",r8)" in shown, shown
 
 
 def check_forwarding(exe, path):
@@ -449,6 +575,12 @@ def check_lifetime_aliases(exe, path):
 
     assert "sub_1040(9,edx=7)" in view(store, ctor, prepared)
     assert "sub_1040(9)" in view(destroy, dtor, "48 c7 c1 09000000")
+    # A possible VTT survives into the opaque call unless RDX is killed.
+    def nested(setup):
+        return bytes.fromhex(f"48 83 ec 28 48 8b 01 {setup} ff 10 48 83 c4 28 c3")
+    assert "sub_1040(" in view(nested("31 d2"), dtor, "48 c7 c1 09000000")
+    assert "sub_1040(" not in view(nested(""), dtor, "48 c7 c1 09000000")
+    assert "sub_1040(" not in view(nested("31 d2"), dtor, prepared)
     # The receiver must be consumed as a full address. An ordinary scalar
     # argument read narrowly still needs its declared width at the call.
     wide_ctor = tuple(name[:-1] + "y" for name in ctor)
@@ -573,6 +705,18 @@ def check_crt_transfer(exe, path):
         return tuple(map(text, rows))
 
     for thunk in (False, True):
+        for symbol in ("fclose", "fflush", "ftell"):
+            view, _ = fixture("api-ms-win-crt-stdio-l1-1-0.dll", symbol, thunk=thunk)
+            assert "sub_1000(" in view, (symbol, view)
+        for symbol, known in (("_ZNSt13runtime_errorC2EPKc", True), ("_ZNSt11logic_errorC1EPKc", True),
+                              ("_ZNSt13runtime_errorC3EPKc", False), ("_ZNSt11logic_errorC1EPKci", False)):
+            view, _ = fixture("libstdc++-6.dll", symbol, thunk=thunk)
+            assert ("sub_1000(" in view) == known, (symbol, view)
+        unknown, _ = fixture("other.dll", "_ZNSt13runtime_errorC2EPKc", thunk=thunk)
+        assert "sub_1000(" not in unknown, unknown
+        for module in ("libssp-0.dll", "LIBSSP-0.DLL", "unknown.dll"):
+            _, shown = fixture(module, "__stack_chk_fail", thunk=thunk)
+            assert ("noreturn" in shown) == (module!="unknown.dll"), (module, shown)
         good, linked = fixture("UCRTBase.dll", thunk=thunk)
         assert "strlen" in linked and "sub_1000(" in good, (good, linked)
     for module, kwargs in (("textutils.dll", {}), ("ucrtbase.dll", {"writable": True}),
@@ -784,6 +928,10 @@ if __name__ == "__main__":
         exe = Path(sys.argv[1]).resolve()
         root = Path(tmp)
         check_pe(exe, root / "invoice.dll")
+        check_fresh_setup(exe, root / "prepared.dll")
+        check_recursive_and_atomic(exe, root / "recursive.dll")
+        check_vector_parts(exe, root / "vector.dll")
+        check_cleanup_inputs(exe, root / "cleanup.dll")
         check_forwarding(exe, root / "forwarding.dll")
         check_dispatch_inputs(exe, root / "dispatch.dll")
         check_elf(exe, root / "invoice.so")

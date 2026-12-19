@@ -464,6 +464,27 @@ def check_call_bytes(exe, root):
 def check_scheduled_labels(exe, root):
     path = root/"scheduled.dll"
 
+    # A non-argument instruction separates the LEA from its use. When the
+    # dead RDX write is folded into a call, keep its selected preview once.
+    for encoding, prefix in (("ascii", ""), ("utf-16-le", "u")):
+        caller = bytes.fromhex("48 83 ec 28 48 8d 15 55100000 ff c3 e8 deffffff 31 d2 48 83 c4 28 c3")
+        data, entries = program([b"\xc3", bytes.fromhex("8b 01 03 02 c3"), caller])
+        assert entries == [0x1000, 0x1010, 0x1020]
+        section = 0x98 + 240 + 40
+        _, rva, _, offset = struct.unpack_from("<IIII", data, section + 8)
+        assert rva == 0x2000
+        data.extend(bytes(offset + 512 - len(data)))
+        struct.pack_into("<IIII", data, section + 8, 512, rva, 512, offset)
+        label = "invoice total\0".encode(encoding)
+        data[offset+128:offset+128+len(label)] = label
+        path.write_bytes(data)
+        for mode in ("--session", "--session-compact"):
+            page, raw, whole, again = run(exe, path, ["explain 1020 1 1", "asm @1 1",
+                                                     "explain 1020", "explain 1020 1 1"], mode=mode)
+            assert text(page) == f'sub_1010(rcx,image+0x2080 /* {prefix}"invoice total" */)', page
+            assert text(whole).count("invoice total") == 1 and text(page) == text(again), whole
+            assert raw["lines"][0]["rva"] == 0x102d and text(raw).startswith("call "), raw
+
     def inspect(gap="ff c3", lea="48 8d 15", prefix="", call="", label=b"subtotal\0",
                 offset=0, writable=False, project=""):
         data = pe_image()
@@ -899,6 +920,13 @@ def check_observed_inputs(exe, root):
     assert "edx=[rbx+8]; ecx=[rbx+4]; sub_1010(ecx,edx)" in brief, brief
     assert full.index("mem32[rbx+8]") < full.index("mem32[rbx+4]"), full
 
+    # Independent live writes can appear in ABI order inside the call.
+    # A source overwritten by the next setter needs the original order.
+    for moves, expected in (("89 fa 89 d9", "sub_1010(ecx=ebx,edx=edi)"),
+                            ("89 ca b9 09000000", "edx=entry.ecx; ecx=9; sub_1010(9,edx)")):
+        brief, _ = inspect(moves, body="8d 04 11 c3", name="", result="01 c8 01 d0")
+        assert expected in brief and "eax+=ecx" in brief and "eax+=edx" in brief, brief
+
     # An integer result test uses the exact post-call register width.
     # Page the compact row in a cold lookup and reopen the physical data.
     prog = "89 fa 6b d2 03 83 c2 05 b9 09000000"
@@ -1055,8 +1083,10 @@ def check_predecessor_preparation_budget(exe, root):
     path = root/"branch-preparation.dll"
     target,caller = 0x1010,0x1020
 
-    def fixture(extra="", stack=False, following=0):
+    def fixture(extra="", stack=False, following=0, encoded=True):
         label = b"_ZN4Bill8subtotalEiiii" if stack else b"_ZN4Bill8subtotalEPi"
+        if not encoded:
+            label = b"subtotal"
         callee = bytes.fromhex("8d 04 11 44 01 c0 44 01 c8 c3" if stack else "31 d2 8b 01 c3")
         body = bytearray.fromhex("48 83 ec 38")
         for i,condition in enumerate(bytes.fromhex("c0 db f6")):
@@ -1101,6 +1131,13 @@ def check_predecessor_preparation_budget(exe, root):
     brief, = run(exe,path,["explain 1020 256"])
     assert "call +0x1010 -> Bill::subtotal" in text(brief) and line not in text(brief), brief
     assert text(brief).count("subtotal(rbx) /* +0x1010 */")==42, brief
+
+    # An unencoded callee can use surplus work too, but all incoming
+    # paths must exclude both a spare GPR and an outgoing stack slot.
+    for extra in ("", "48 89 fa", "c7 44 24 20 37000000"):
+        fixture(extra, encoded=False)
+        brief, = run(exe, path, ["explain 1020 40"])
+        assert ("subtotal(rcx)" in text(brief)) == (not extra), brief
 
 
 def check_indexed_call_evidence(exe, root):

@@ -754,9 +754,10 @@ const NoReturnImports &Image::nonreturning_imports() const {
             const bool rtl=dll=="ntdll.dll";
             const bool cxx=dll=="libstdc++-6.dll";
             const bool gcc=dll=="libgcc_s_seh-1.dll";
+            const bool ssp=dll=="libssp-0.dll";
             const bool vc=dll=="vcruntime140.dll" || dll=="vcruntime140d.dll";
             const bool stl=dll=="msvcp140.dll" || dll=="msvcp140d.dll";
-            if (!crt && !win && !rtl && !cxx && !gcc && !vc && !stl) continue;
+            if (!crt && !win && !rtl && !cxx && !gcc && !ssp && !vc && !stl) continue;
             const auto lookup=at(range.lookup);
             for (std::uint32_t i=0;i<range.count;++i) {
                 const auto item=integer<std::uint64_t>(lookup.data()+8ull*i);
@@ -766,6 +767,7 @@ const NoReturnImports &Image::nonreturning_imports() const {
                 const auto name=identifier(record.subspan(2));
                 if ((crt && (name=="exit" || name=="_exit" || name=="_Exit" || name=="abort" || name=="quick_exit" ||
                              name=="_invoke_watson" || name=="_invalid_parameter_noinfo_noreturn")) ||
+                    (ssp && name=="__stack_chk_fail") ||
                     (win && (name=="ExitProcess" || name=="ExitThread")) ||
                     (rtl && (name=="RtlExitUserProcess" || name=="RtlExitUserThread")))
                     exit_slots.exits.push_back(range.first+8*i);

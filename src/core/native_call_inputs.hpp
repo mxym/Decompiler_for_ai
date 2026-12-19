@@ -31,6 +31,9 @@ struct CallInputs {
     bool alternatives=false;
     // The caller must verify all outgoing stack and vector locations.
     bool bounded_body=false;
+    // A suffix of untouched Win64 registers only reaches an opaque call.
+    // The prefix still needs independent evidence at this particular site.
+    bool caller_trial=false;
 };
 
 struct EncodedInputs {

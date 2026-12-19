@@ -1,4 +1,5 @@
 #include "native_call_inputs.hpp"
+#include "native_exception.hpp"
 #include "native_image.hpp"
 #include "native_noreturn.hpp"
 #include "native_switch.hpp"
@@ -18,7 +19,7 @@ using Operand=ZydisDecodedOperand;
 using View=std::string_view;
 using Ins=ZydisDecodedInstruction;
 
-enum class CallEnd : std::uint8_t { Returns, Unwinds, Exits };
+enum class CallEnd : std::uint8_t { Returns, Unwinds, Resumes, Exits };
 CallInputs gnu_inputs(View name,CallEnd &end);
 
 CallInputs runtime_inputs(View linkage,CallEnd &end) {
@@ -31,7 +32,30 @@ CallInputs runtime_inputs(View linkage,CallEnd &end) {
     };
     const auto symbol=linkage.substr(split+1);
     if (same_module("libstdc++-6.dll")) return gnu_inputs(symbol,end);
+    if (symbol=="__stack_chk_fail" && same_module("libssp-0.dll")) {
+        end=CallEnd::Exits;
+        CallInputs result;
+        result.resolved=result.encoded=true;
+        return result;
+    }
+    if (symbol=="_Unwind_Resume" && same_module("libgcc_s_seh-1.dll")) {
+        end=CallEnd::Resumes;
+        CallInputs result;
+        result.count=1;
+        result.bits[0]=64;
+        result.resolved=result.encoded=true;
+        return result;
+    }
     const bool crt=same_module("msvcrt.dll") || same_module("ucrtbase.dll") || same_module("ucrtbased.dll");
+    if ((symbol=="_assert" || symbol=="_wassert") && (crt || same_module("api-ms-win-crt-runtime-l1-1-0.dll"))) {
+        // Windows can offer an Ignore option. Only the inputs are known.
+        CallInputs result;
+        result.count=3;
+        result.bits[0]=result.bits[1]=64;
+        result.bits[2]=32;
+        result.resolved=result.encoded=true;
+        return result;
+    }
     if ((crt || same_module("api-ms-win-crt-runtime-l1-1-0.dll")) &&
         (symbol=="abort" || symbol=="exit" || symbol=="_exit" || symbol=="_Exit" || symbol=="quick_exit")) {
         end=CallEnd::Exits;
@@ -43,14 +67,14 @@ CallInputs runtime_inputs(View linkage,CallEnd &end) {
         }
         return result;
     }
-    if (!same_module("msvcrt.dll") && !same_module("ucrtbase.dll") &&
-        !same_module("api-ms-win-crt-heap-l1-1-0.dll") && !same_module("api-ms-win-crt-string-l1-1-0.dll") &&
-        !same_module("api-ms-win-crt-private-l1-1-0.dll")) return {};
-
-    // Fixed Win64 C runtime prototypes. The first operand is a pointer or
-    // size_t. The third, when present, is a size_t. The table describes
-    // input locations only and supplies no memory or return-value effects.
+    // Fixed Win64 CRT inputs. All are pointers or size_t except for the
+    // second position of a few string and memory operations.
     struct Contract {View name; unsigned count,second=64;};
+    static constexpr Contract stream[]={
+        {"fclose",1},{"fflush",1},{"feof",1},{"ferror",1},{"fread",4},{"fwrite",4},
+        {"fopen",2},{"_wfopen",2},{"fputs",2},{"fputws",2},{"fgetc",1},{"fgetwc",1},
+        {"ftell",1},{"_ftelli64",1},
+    };
     static constexpr Contract contracts[]={
         {"malloc",1},{"calloc",2},{"realloc",2},{"free",1},
         {"memcpy",3},{"memmove",3},{"memcmp",3},{"memchr",3,32},{"memset",3,32},
@@ -61,15 +85,19 @@ CallInputs runtime_inputs(View linkage,CallEnd &end) {
         {"strcmp",2},{"wcscmp",2},{"strncmp",3},{"wcsncmp",3},
         {"strstr",2},{"wcsstr",2},{"strchr",2,32},{"strrchr",2,32},{"wcschr",2,16},{"wcsrchr",2,16},
     };
-    const auto it=std::find_if(std::begin(contracts),std::end(contracts),[symbol](const auto &contract) {
-        return contract.name==symbol;
-    });
-    if (it==std::end(contracts)) return {};
+    const Contract *match=nullptr;
+    const auto lookup=[&](std::span<const Contract> group) {
+        for (const auto &contract:group) if (contract.name==symbol) { match=&contract; break; }
+    };
+    if (crt || same_module("api-ms-win-crt-heap-l1-1-0.dll") ||
+        same_module("api-ms-win-crt-string-l1-1-0.dll") || same_module("api-ms-win-crt-private-l1-1-0.dll"))
+        lookup(contracts);
+    if (!match && (crt || same_module("api-ms-win-crt-stdio-l1-1-0.dll"))) lookup(stream);
+    if (!match) return {};
     CallInputs result;
-    result.count=it->count;
-    result.bits[0]=64;
-    if (it->count>=2) result.bits[1]=it->second;
-    if (it->count==3) result.bits[2]=64;
+    result.count=match->count;
+    std::fill_n(result.bits.begin(),result.count,64u);
+    if (match->count>=2) result.bits[1]=match->second;
     result.resolved=result.encoded=true;
     return result;
 }
@@ -537,6 +565,20 @@ CallInputs gnu_inputs(View name,CallEnd &end) {
         return result;
     }
     if (!name.starts_with("_Z") || name.size()<5) return {};
+    // The standard <stdexcept> classes have no virtual bases. Both
+    // constructor variants take exactly (this, const char *), with no VTT.
+    if (name.starts_with("_ZNSt") && (name.ends_with("C1EPKc") || name.ends_with("C2EPKc"))) {
+        const auto type=name.substr(5,name.size()-11);
+        if (type=="11logic_error" || type=="12domain_error" || type=="16invalid_argument" ||
+            type=="12length_error" || type=="12out_of_range" || type=="13runtime_error" ||
+            type=="11range_error" || type=="14overflow_error" || type=="15underflow_error") {
+            CallInputs result;
+            result.count=2;
+            result.bits[0]=result.bits[1]=64;
+            result.resolved=result.encoded=true;
+            return result;
+        }
+    }
     const auto op=name.substr(2,2);
     const auto arguments=name.substr(4);
     // Global allocation/deallocation operators have a language-specified
@@ -675,6 +717,10 @@ struct Probe {
     bool local_cutoff=false;
     bool refine=false,can_refine=false;
     unsigned forwarded32=0,forwarded64=0;
+    unsigned displaced=0;
+    U32 unwind_after=0;
+    const ExceptionPaths::Path *cleanup=nullptr;
+    bool cleanup_unwinds=false;
 
     std::array<State,40> paths{};
     // Only the outer Win64 probe can need the larger worklist. Keep its
@@ -699,7 +745,9 @@ struct Probe {
             entry.values[reg]={static_cast<unsigned char>(reg+1),255};
         entry.stack.fill(no_stack);
         entry.stack[4]=0;
-        entry.vector=unix_abi ? 0xffu : 0x0fu;
+        // Win64 tracks the four 32-bit parts of each possible XMM input
+        // separately, one byte per part. SysV keeps its eight register bits.
+        entry.vector=unix_abi ? 0xffu : 0x0f0f0f0fu;
     }
 
     bool frame_only=true;
@@ -736,13 +784,16 @@ struct Probe {
         deferred_vectors|=s.vector!=0;
         incomplete=true;
     }
-    void undecoded(const State &s,bool bounded=false) {
+    void retain_live_inputs(const State &s) {
         retain_alternatives(s);
         frontier|=homed_arguments(s);
         for (const auto &v:s.values)
             if (v.origin && v.bytes) frontier|=1u<<(v.origin-1);
         deferred_vectors|=s.vector!=0;
         incomplete=true;
+    }
+    void undecoded(const State &s,bool bounded=false) {
+        retain_live_inputs(s);
         uncertain_flow=true;
         rejected_flow|=!bounded;
     }
@@ -826,6 +877,29 @@ struct Probe {
         if (r>=ZYDIS_REGISTER_ZMM0 && r<=ZYDIS_REGISTER_ZMM7) return 1u<<(r-ZYDIS_REGISTER_ZMM0);
         return 0;
     }
+    unsigned vector_parts(const Ins &ins,const Operand *ops,unsigned i,bool write) const {
+        const auto lane=vector_lane(ops[i].reg.value);
+        if (unix_abi) return lane;
+        if (!(lane&15)) return 0;
+        const auto all=lane*0x01010101u;
+        if (ins.encoding!=ZYDIS_INSTRUCTION_ENCODING_LEGACY || ins.operand_count_visible!=2) return all;
+        // A merge preserves the untouched part without consuming it.
+        // A later full-width read must still see any live entry bytes.
+        const auto low=lane*0x101u,high=low<<16;
+        switch (ins.mnemonic) {
+        case ZYDIS_MNEMONIC_MOVHLPS:return i ? high : (write ? low : 0);
+        case ZYDIS_MNEMONIC_MOVLHPS:return i ? low : (write ? high : 0);
+        case ZYDIS_MNEMONIC_MOVLPS:case ZYDIS_MNEMONIC_MOVLPD:return i || write ? low : 0;
+        case ZYDIS_MNEMONIC_MOVHPS:case ZYDIS_MNEMONIC_MOVHPD:return i || write ? high : 0;
+        case ZYDIS_MNEMONIC_MOVD:return i ? lane : all;
+        case ZYDIS_MNEMONIC_MOVQ:return i ? low : all;
+        case ZYDIS_MNEMONIC_MOVSS:case ZYDIS_MNEMONIC_MOVSD:
+            if (!i && ops[1].type==ZYDIS_OPERAND_TYPE_MEMORY) return all;
+            if (!i && !write) return 0;
+            return ins.mnemonic==ZYDIS_MNEMONIC_MOVSS ? lane : low;
+        default:return all;
+        }
+    }
     static bool zero(const Ins &ins,const Operand *ops) {
         if (ins.encoding==ZYDIS_INSTRUCTION_ENCODING_EVEX) return false; // May merge masked lanes.
         switch (ins.mnemonic) {
@@ -907,7 +981,8 @@ struct Probe {
         bool homed=false;
     };
 
-    bool memory(State &s,const Operand &op,unsigned width,bool address,unsigned stored=0,HomeMove *move=nullptr) {
+    bool memory(State &s,const Operand &op,unsigned width,bool address,unsigned stored=0,HomeMove *move=nullptr,
+                bool atomic=false) {
         if (!read(s,op.mem.base,width) || !read(s,op.mem.index,width)) return false;
         const auto frame=stack_base(s,op.mem.base);
         const auto index=stack_base(s,op.mem.index);
@@ -925,8 +1000,14 @@ struct Probe {
                 const auto value=s.values[reg];
                 const auto direct=value.origin && value.bytes==255 ? 1u<<(value.origin-1) : 0;
                 const auto observed=pointer_origins(s,reg);
-                s.stored|=observed&direct;
-                s.forwarded_stores|=observed&~direct;
+                // An atomic read-modify-write consumes existing storage.
+                // Keep it for direct return aliases, but the update alone
+                // cannot establish construction of an unseen return object.
+                if (atomic) s.forwarded_stores|=observed;
+                else {
+                    s.stored|=observed&direct;
+                    s.forwarded_stores|=observed&~direct;
+                }
                 stored_inputs|=observed;
             }
             return true;
@@ -1173,7 +1254,8 @@ struct Probe {
                 const unsigned width=m==ZYDIS_MNEMONIC_LEA ? std::min(ops[0].size,static_cast<ZyanU16>(ins.address_width)) :
                     ins.address_width;
                 auto *home=(i==0 && move_to_home) || (i==1 && move_from_home) ? &home_move : nullptr;
-                if (!memory(s,op,width,m==ZYDIS_MNEMONIC_LEA,!i ? saved : 0,home)) return false;
+                if (!memory(s,op,width,m==ZYDIS_MNEMONIC_LEA,!i ? saved : 0,home,
+                            (ins.attributes&ZYDIS_ATTRIB_HAS_LOCK)!=0)) return false;
             } else if (!clear && op.type==ZYDIS_OPERAND_TYPE_REGISTER &&
                        (op.actions&ZYDIS_OPERAND_ACTION_MASK_READ)) {
                 const auto reg=gpr_number(op.reg.value);
@@ -1190,7 +1272,7 @@ struct Probe {
                     ((!i && m==ZYDIS_MNEMONIC_PUSH) || (i==1 && m==ZYDIS_MNEMONIC_MOV &&
                         ops[0].type==ZYDIS_OPERAND_TYPE_MEMORY && stack_base(s,ops[0].mem.base)!=no_stack)))
                     continue;
-                if (s.vector&vector_lane(op.reg.value)) {
+                if (reg<0 && s.vector && (s.vector&vector_parts(ins,ops,i,false))) {
                     input_conflict=true;
                     return false;
                 }
@@ -1224,8 +1306,10 @@ struct Probe {
                 if (id>=0 && s.stack[id]!=no_stack) return false;
                 continue;
             }
-            vector_kill|=vector_lane(op.reg.value);
-            if (id<0) continue;
+            if (id<0) {
+                if (s.vector) vector_kill|=vector_parts(ins,ops,i,true);
+                continue;
+            }
             if (id==4) {
                 zeros.registers[id]=0;
                 if (leaf_only || op.reg.value!=ZYDIS_REGISTER_RSP) return false;
@@ -1281,6 +1365,15 @@ struct Probe {
         return true;
     }
 
+    bool outside_cleanups(U32 ip,U32 next) const {
+        const auto piece=image.runtime_piece(base);
+        if (!piece || !piece->win64_unwind || piece->entry_end!=piece->end) return false;
+        const auto paths=ExceptionRootScan(image).get(*piece,false);
+        return paths.gnu_roots && paths.cleanup_only &&
+            std::none_of(paths.paths.begin(),paths.paths.end(),[&](const auto &pad) {
+                return ip<pad.end && next>pad.begin;
+            });
+    }
     bool transfer(State &s,const Ins &ins,Operand *ops,bool tail,bool *normal_stop=nullptr) {
         const auto &dest=ops[0];
         if (tail && s.stack[4]) return false;
@@ -1292,6 +1385,8 @@ struct Probe {
             child.inputs=runtime_inputs(ordinary_import_target_name(image,base+s.off-ins.length,ins,dest),child.end);
         if (dest.type==ZYDIS_OPERAND_TYPE_IMMEDIATE && dest.imm.is_relative) {
             const auto destination=std::int64_t(base)+s.off+dest.imm.value.s;
+            // Stop even at a direct self-call. Its own pre-call reads can
+            // support a recursive display without circular evidence.
             if (destination>=base && destination<std::int64_t(base)+extent && !tail) return false;
             // Permit a longer chain of short, straight tail forwarders.
             // Ordinary calls still share the fixed shallow depth budget.
@@ -1335,6 +1430,14 @@ struct Probe {
         if (!child_inputs.resolved || child_inputs.bounded_body) {
             if (child_inputs.bounded_body) uncertain_flow=rejected_flow=true;
             defer(s);
+            if (!depth && !unix_abi && !layout) {
+                displaced|=homed_arguments(s);
+                for (auto reg:slots) {
+                    const auto v=s.values[reg];
+                    if (v.origin && (v.origin!=reg+1 || v.bytes!=255))
+                        displaced|=1u<<(v.origin-1);
+                }
+            }
             // A value copied into a different outgoing argument register
             // remains useful evidence even when the next callee is opaque.
             // A pass-through in the original register proves nothing.
@@ -1365,7 +1468,13 @@ struct Probe {
         if (child.end!=CallEnd::Returns) {
             // An exception can still enter local handlers with saved values.
             // Leave that path open; only the machine fall-through is absent.
-            if (child.end==CallEnd::Unwinds && possible_handler) {
+            const bool resume=child.end==CallEnd::Resumes;
+            if (cleanup) {
+                if (resume && base+s.off>cleanup->entry) cleanup_unwinds=true;
+            } else if (possible_handler && (child.end==CallEnd::Unwinds ||
+                       (resume && !outside_cleanups(base+s.off-ins.length,base+s.off)))) {
+                if (!resume && !depth && !unix_abi && !tail && !incomplete && queued==1 && s.off<extent)
+                    unwind_after=base+s.off;
                 frontier|=initial_args;
                 incomplete=uncertain_flow=rejected_flow=deferred_vectors=true;
             }
@@ -1395,11 +1504,38 @@ struct Probe {
         s.flags=ZYDIS_CPUFLAG_DF;
         s.return_values|=1u;
         s.aliases[0]=static_cast<std::uint16_t>(child_return);
+        if (cleanup && !tail && base+s.off==cleanup->end && base+s.off-ins.length==cleanup->begin) {
+            // The exceptional edge starts at the protected call. Preserve
+            // its stack and saved registers, never its normal result.
+            auto pad=s;
+            pad.off=cleanup->entry-base;
+            pad.aliases[0]=0;
+            pad.return_values&=~1u;
+            if (!schedule(pad)) return false;
+        }
         return true;
+    }
+
+    // LOCK changes atomicity but not the integer inputs of these memory
+    // updates. Keep going through the ordinary address, write and flag
+    // checks. CMPXCHG has a conditional accumulator write and is excluded.
+    static bool atomic_update(const Ins &ins,const Operand *ops) {
+        if (ins.encoding!=ZYDIS_INSTRUCTION_ENCODING_LEGACY || !ins.operand_count_visible ||
+            ops[0].type!=ZYDIS_OPERAND_TYPE_MEMORY || ops[0].mem.type!=ZYDIS_MEMOP_TYPE_MEM ||
+            (ops[0].actions&ZYDIS_OPERAND_ACTION_READWRITE)!=ZYDIS_OPERAND_ACTION_READWRITE ||
+            (ins.attributes&(ZYDIS_ATTRIB_HAS_XACQUIRE|ZYDIS_ATTRIB_HAS_XRELEASE))) return false;
+        switch (ins.mnemonic) {
+        case ZYDIS_MNEMONIC_INC:case ZYDIS_MNEMONIC_DEC:
+        case ZYDIS_MNEMONIC_ADD:case ZYDIS_MNEMONIC_SUB:
+        case ZYDIS_MNEMONIC_AND:case ZYDIS_MNEMONIC_OR:case ZYDIS_MNEMONIC_XOR:
+        case ZYDIS_MNEMONIC_XADD:return true;
+        default:return false;
+        }
     }
 
     bool walk(State s) {
         ZeroBits zeros;
+        bool call_padding=false;
         bool cutoff_prefix=!s.off && !depth && unix_abi && !layout;
         unsigned prefix_steps=0;
         if (s.off) entry_prefix=false;
@@ -1419,10 +1555,12 @@ struct Probe {
                 inconsistent_decode=true;
                 return false;
             }
-            if ((ins.address_width!=64 && !counter_branch(ins)) ||
-                (ins.attributes&(ZYDIS_ATTRIB_HAS_SEGMENT|ZYDIS_ATTRIB_HAS_LOCK))) return false;
+            if ((ins.address_width!=64 && !counter_branch(ins)) || (ins.attributes&ZYDIS_ATTRIB_HAS_SEGMENT) ||
+                ((ins.attributes&ZYDIS_ATTRIB_HAS_LOCK) && (unix_abi || !atomic_update(ins,ops)))) return false;
             s.off+=ins.length;
             const auto category=ins.meta.category;
+            if (ins.mnemonic!=ZYDIS_MNEMONIC_NOP) call_padding=false;
+            if (cleanup && (category==ZYDIS_CATEGORY_COND_BR || category==ZYDIS_CATEGORY_UNCOND_BR)) return false;
             if (category==ZYDIS_CATEGORY_RET || category==ZYDIS_CATEGORY_COND_BR ||
                 category==ZYDIS_CATEGORY_UNCOND_BR || category==ZYDIS_CATEGORY_CALL)
                 entry_prefix=cutoff_prefix=false;
@@ -1489,6 +1627,7 @@ struct Probe {
                 bool normal_stop=false;
                 if (!transfer(s,ins,ops,tail,&normal_stop)) return false;
                 if (tail || normal_stop) return true;
+                call_padding=true;
                 zeros={};
                 continue;
             }
@@ -1546,7 +1685,13 @@ struct Probe {
                 cutoff_read32|=cutoff_step;
             }
         }
-        if (bytes.size()==extent) return false;
+        if (bytes.size()==extent) {
+            // A returning call may be followed by alignment at the end
+            // of a runtime entry. Do not infer a return or a new edge.
+            if (!shared_lifetime || depth || unix_abi || !call_padding) return false;
+            retain_live_inputs(s);
+            return true;
+        }
         undecoded(s,true);
         return true;
     }
@@ -1594,7 +1739,10 @@ struct Probe {
             // An optional receiver can put the last explicit argument in
             // the stack even though all the nonmember inputs fit in GPRs.
             if (layout->optional_object && layout->count==slots.size()) result.corroborate=true;
-        } else if (exact_prefix || (result.resolved && result.count)) {
+        } else if (exact_prefix || (result.resolved && result.count) ||
+                   (!depth && !unix_abi && result.count && !input_conflict && !indirect_return_storage &&
+                    !return_storage && !shared_lifetime && shortest->count<slots.size() &&
+                    shortest->required && !high_reads && !leaf_only)) {
             // A closed body may leave trailing declared arguments unread.
             // The call still has to define those positions and rule out the
             // extra position of the other candidate.
@@ -1661,6 +1809,18 @@ struct Probe {
                 result.required=compatible.required;
                 result.corroborate=true;
             }
+            // A VTT would shift the last argument one position to the
+            // right. Require that extra input to be dead at every opaque
+            // transfer, plus an independent check at the outer call.
+            if (!result.resolved && !depth && !unix_abi && !uncertain_flow && !input_conflict &&
+                normal_exit && !high_only && result.bits[0]==64 && contiguous &&
+                result.count==layout->count && result.count<slots.size() &&
+                !(frontier&(1u<<slots[result.count])) && !indirect_return_storage &&
+                !return_storage && reconcile(compatible)) {
+                result.unresolved=0;
+                result.required=compatible.required;
+                result.resolved=result.corroborate=true;
+            }
             return summary(result);
         }
         // Check a forwarded slot against the encoded width and require
@@ -1697,7 +1857,11 @@ struct Probe {
             // arbitrary return-storage pointer omitted by an Itanium name.
             const bool return_corroborated=!layout->unknown_return || narrow_exit ||
                 (exit_seen && !uncertain_flow && !uncertain_return && !return_entry_pointer);
-            result.resolved=closed_body || observed_prefix || ((observed || exit_seen) && return_corroborated);
+            const bool declared_trial=!depth && !unix_abi && observed && result.required &&
+                result.corroborate && layout->optional_object && result.count==layout->count &&
+                result.count<slots.size() && !high_reads && !leaf_only;
+            result.resolved=closed_body || observed_prefix || declared_trial ||
+                ((observed || exit_seen) && return_corroborated);
             if (result.resolved && !closed_body) result.corroborate=true;
         }
         const bool bounded_prefix=!unix_abi && uncertain_flow && !rejected_flow && normal_exit && narrow_exit &&
@@ -1713,6 +1877,16 @@ struct Probe {
             result.bounded_body=bounded_prefix;
         }
         if (leaf_only && !closed_body) return {};
+        // Only the outermost call site can test the remaining positions.
+        // A branch cutoff, a moved value or a home-area reload is not an
+        // unchanged register merely surviving into an opaque subcall.
+        if (!depth && !unix_abi && !layout && !result.resolved && !uncertain_flow &&
+            !input_conflict && !storage_risk && !high_only && normal_exit && contiguous &&
+            result.count && result.unresolved && !leaf_only) {
+            unsigned suffix=0;
+            for (unsigned i=result.count;i<slots.size();++i) suffix|=1u<<slots[i];
+            result.caller_trial=!(displaced&suffix);
+        }
         if (!depth && unix_abi && !layout && !shared_lifetime && !result.resolved &&
             !result.required && normal_exit && !storage_risk && !input_conflict)
             for (unsigned i=0;i<result.count;++i)
@@ -1803,6 +1977,27 @@ InputProbe inspect(const Image &image,U32 target,Budget &budget,unsigned depth) 
     Probe probe(image,bytes.first(n),target,extent,budget,depth,layout ? &*layout : nullptr,
                 inferred_leaf,shared,possible_handler);
     const auto result=probe.run();
+    // Retry a straight throwing body only when a named GNU personality
+    // identifies one cleanup immediately after the throw. Replay the
+    // protected CALL and its landing pad with the ordinary input analysis.
+    // Other handlers, missing edges or an open cleanup keep the first result.
+    if (probe.unwind_after && piece && piece->win64_unwind && piece->entry_end==piece->end &&
+        n==extent && (!result.inputs.resolved || result.inputs.alternatives)) {
+        const auto paths=ExceptionRootScan(image).get(*piece,false);
+        if (paths.gnu_roots && paths.cleanup_only && paths.paths.size()==1) {
+            const auto &pad=paths.paths.front();
+            if (pad.entry==probe.unwind_after && pad.end<pad.entry) {
+                Budget work;
+                work.active[0]=target;
+                auto retry=std::make_unique<Probe>(image,bytes.first(n),target,extent,work,0,
+                    layout ? &*layout : nullptr,false,shared,true);
+                retry->cleanup=&pad;
+                const auto more=retry->run();
+                if (retry->queued==2 && !retry->incomplete && retry->cleanup_unwinds &&
+                    !retry->normal_exit && more.inputs.resolved) return more;
+            }
+        }
+    }
     // Additional dispatch and worklist analysis belongs only to a missed
     // top-level input proof. A failed retry must preserve the existing
     // physical evidence. Recursive probes retain the normal hard limits.
@@ -1840,7 +2035,7 @@ CallInputs call_inputs(const Image &image,U32 target) {
     auto &word=image.input_summaries->cells[index];
     const auto memo=word.load(std::memory_order_relaxed);
     // An observed argument leaves at least one bit clear in the unresolved mask.
-    constexpr unsigned bounded_marker=63;
+    constexpr unsigned bounded_marker=63,win_trial=16;
     if ((memo>>32)==target) {
         CallInputs result;
         result.count=memo&7;
@@ -1859,6 +2054,9 @@ CallInputs call_inputs(const Image &image,U32 target) {
         } else if (result.count && result.unresolved==bounded_marker) {
             result.bounded_body=true;
             result.unresolved=0;
+        } else if (!image.sysv_abi() && (result.unresolved&win_trial)) {
+            result.caller_trial=true;
+            result.unresolved&=~win_trial;
         }
         auto widths=(memo>>3)&0x3fff;
         for (unsigned i=0;i<(prefix ? result.bits.size() : result.count);++i) {
@@ -1879,7 +2077,7 @@ CallInputs call_inputs(const Image &image,U32 target) {
     // An encoded layout has no unresolved integer slots. Share that field
     // with its alternative-layout flag.
     const auto missing=result.encoded ? unsigned(result.alternatives) :
-        result.bounded_body ? bounded_marker : result.unresolved;
+        result.bounded_body ? bounded_marker : result.unresolved|(result.caller_trial ? win_trial : 0u);
     // The spare count tag is private to this process-local memo. It is
     // emitted only for unencoded, unclosed and strictly observed widths.
     const bool prefix=result.entry_read32!=0;
