@@ -52,6 +52,7 @@ struct OriginScan {
     // linear history. A query for AH can need just byte 1 of a MOV.
     struct StackRead {unsigned row,bits,byte;};
     std::optional<StackRead> stack_read;
+    bool report_vector_stack_slice=false;
     struct StackInput {
         std::int64_t offset;
         unsigned bits;

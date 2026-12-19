@@ -379,6 +379,7 @@ struct StackHistory {
         int source=-1;
         std::uint16_t element_bytes=0;
         std::uint8_t stride_shift=0;
+        bool vector_slice=false;
         bool overlaps(std::int64_t start,std::int64_t end) const {
             if (!bytes || end<=address || start>=address+bytes) return false;
             if (!stride_shift || start<=address) return true;
@@ -503,6 +504,10 @@ struct StackHistory {
                     const bool source=copy && (m==ZYDIS_MNEMONIC_MOV || vector_stores) && address.low==address.high &&
                         n==0 && (v.actions&ZYDIS_OPERAND_ACTION_WRITE) && op.ins.operand_count_visible==2;
                     w={address.low,address.high-address.low+v.size/8,source ? 1 : -1};
+                    w.vector_slice=copy && xmm_full_copy(op.ins) && address.low==address.high &&
+                        n==0 && v.size==128 && (v.actions&ZYDIS_OPERAND_ACTION_WRITE) &&
+                        op.ins.operand_count_visible==2 && op.op[1].type==ZYDIS_OPERAND_TYPE_REGISTER &&
+                        op.op[1].size==128 && xmm_id(op.op[1].reg.value)>=0;
                     if (address.low!=address.high && (UINT64_C(1)<<address.stride_shift)>unsigned(v.size/8)) {
                         w.element_bytes=v.size/8;
                         w.stride_shift=static_cast<std::uint8_t>(address.stride_shift);
@@ -563,13 +568,16 @@ struct StackHistory {
         if (address%8) text+="+"+std::to_string(address%8);
         return text;
     }
-    Definition find(unsigned pos,std::int64_t start,unsigned bits,bool reaches_entry) const {
+    Definition find(unsigned pos,std::int64_t start,unsigned bits,bool reaches_entry,bool vector_slice=false) const {
         const auto end=start+bits/8;
         while (pos) {
             const auto &w=writes[--pos];
             if (w.bytes<0) return {};
             if (!w.overlaps(start,end)) continue;
-            if (w.source>=0 && start>=w.address && end<=w.address+w.bytes) return {static_cast<int>(pos),0};
+            if (start>=w.address && end<=w.address+w.bytes &&
+                (w.source>=0 || (vector_slice && bits==64 && w.vector_slice &&
+                                  (start==w.address || start==w.address+8))))
+                return {static_cast<int>(pos),0};
             return {};
         }
         if (reaches_entry) return {-1,argument_slot(start,bits),true};
@@ -2855,8 +2863,23 @@ NativeAnswer local_query(const Image &image, NativeMode mode, std::uint32_t begi
                         return out;
                     }
                     const auto start=slot+byte;
-                    const auto def=stack->find(pos,start,bits,reaches_entry && stack->before[pos].entry_coordinates);
+                    const bool vector_slice=origin && origin->report_vector_stack_slice &&
+                        m==ZYDIS_MNEMONIC_MOV && bits==64 && !byte && reaches_entry &&
+                        stack->before[pos].entry_coordinates;
+                    const auto def=stack->find(pos,start,bits,reaches_entry && stack->before[pos].entry_coordinates,vector_slice);
                     if (def.index>=0) {
+                        const auto &w=stack->writes[def.index];
+                        if (vector_slice && w.vector_slice) {
+                            const auto ip=history[def.index];
+                            Instruction store;
+                            if (!decoder.read(image,ip,store)) return out;
+                            if (out.lines.size()==limit) {out.limited=true; return out;}
+                            auto label=std::string(ZydisRegisterGetString(store.op[1].reg.value))+
+                                (start==w.address ? "[0..63]" : "[64..127]");
+                            evidence(ip,"stack store: "+decoder.format(store,image.pe.image_base+ip)+
+                                     " ; source: "+label+" at store");
+                            return out;
+                        }
                         wanted=store_source(def.index,start,bits);
                         if (wanted==ZYDIS_REGISTER_NONE) return out;
                         nback=seen-1-def.index;
