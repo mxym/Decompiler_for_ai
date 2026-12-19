@@ -6,7 +6,7 @@
 #include <memory>
 
 namespace dfa::native {
-enum class ExceptionRootScan::Language : std::uint8_t { Unknown, Other, Gnu, Fh3, Fh4, Seh, GsSeh };
+enum class ExceptionRootScan::Language : std::uint8_t { Unknown, Other, Gnu, GnuC, Fh3, Fh4, Seh, GsSeh };
 namespace {
 using Language=ExceptionRootScan::Language;
 using Personality=ExceptionRootScan::Personality;
@@ -61,6 +61,7 @@ Language language(std::string_view name) {
     if (name=="__C_specific_handler") return Language::Seh;
     if (name=="__GSHandlerCheck_SEH") return Language::GsSeh;
     if (name=="__gxx_personality_seh0") return Language::Gnu;
+    if (name=="__gcc_personality_seh0") return Language::GnuC;
     if (name=="__CxxFrameHandler4" || name=="__GSHandlerCheck_EH4") return Language::Fh4;
     if (name=="__CxxFrameHandler3" || name=="__GSHandlerCheck_EH") return Language::Fh3;
     return name.empty() ? Language::Unknown : Language::Other;
@@ -1736,10 +1737,14 @@ struct GnuRoutes {
     }
 };
 
-ExceptionPaths lsda(const Image &im,const Image::RuntimePiece &fn,bool named,bool peer=false,bool roots_only=false) {
+ExceptionPaths lsda(const Image &im,const Image::RuntimePiece &fn,bool named,bool peer=false,
+                    bool roots_only=false,bool c_cleanup=false) {
     auto f=data(im,fn.handler_data);
     require(f.word(1)==0xff); // LPStart omitted: offsets use the current runtime entry.
     const auto types=f.word(1);
+    // libgcc's C personality shares the call-site table, but only
+    // dispatches cleanups. Never attribute a C++ selector to it.
+    if (c_cleanup) require(types==0xff);
     std::uint32_t types_end=0;
     unsigned type_width=0;
     if (types!=0xff) {
@@ -1856,7 +1861,7 @@ ExceptionPaths lsda(const Image &im,const Image::RuntimePiece &fn,bool named,boo
             if (!part || part->entry!=*jump || !part->handler_data || part->handler!=fn.handler) continue;
             --split_budget;
             try {
-                const auto cold=lsda(im,*part,named,peer || typed_catch,true);
+                const auto cold=lsda(im,*part,named,peer || typed_catch,true,c_cleanup);
                 ExceptionPaths::Path fragment{*jump,"landing pad",{}};
                 HandlerExits split{im,exits.left,&cold.paths,exits.cleanup};
                 split.describe(fragment,false);
@@ -1892,7 +1897,8 @@ ExceptionPaths read_paths(const Image &im,const Image::RuntimePiece &fn,Language
         require(lang!=Language::Other);
         auto header=data(im,fn.handler_data);
         if (lang==Language::Seh || lang==Language::GsSeh) return seh(im,fn,header,lang);
-        if (lang==Language::Gnu) return lsda(im,fn,true,false,brief);
+        if (lang==Language::Gnu || lang==Language::GnuC)
+            return lsda(im,fn,true,false,brief,lang==Language::GnuC);
         if (lang==Language::Unknown && header.bytes.size()>=4 && header.bytes.front()==0xff) {
             // The full scan already defers cleanups until a typed record
             // verifies this personality. No need for a local .pdata search.

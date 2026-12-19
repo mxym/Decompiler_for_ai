@@ -29,6 +29,7 @@ void help() {
         "dfa FILE [--explain=ADDR | --asm=ADDR | --function-asm=ADDR | --decompile=ADDR]\n"
         "dfa FILE --xref=TARGET [--native-limit=N] [--native-skip=N] [--json]\n"
         "dfa FILE --calls=FUNCTION               Reachable calls made by one function\n"
+        "dfa FILE --explain=call:ADDR            Body page containing this direct call instruction\n"
         "dfa FILE --fields=FUNCTION              Observed field offsets, widths and accesses\n"
         "dfa FILE --explain=FUNCTION --from=RVA      Explain the reachable body from this instruction\n"
         "dfa FILE --branch=ADDR | --origin=ADDR,REG [--from=ADDR]\n"
@@ -289,7 +290,7 @@ int run(Options o, bool json_errors) {
         }
         if (!answer.next_address.empty()) std::cout << "next " << answer.next_address << '\n';
         else if (answer.next_rva) std::cout << "continue --asm=0x" << std::hex << *answer.next_rva << std::dec << '\n';
-        else if (answer.limited) std::cout << "continue --native-skip=" << std::uint64_t(o.skip) + answer.rows_consumed(o.limit) << '\n';
+        else if (answer.limited) std::cout << "continue --native-skip=" << std::uint64_t(answer.selected_page_skip.value_or(o.skip)) + answer.rows_consumed(o.limit) << '\n';
     }
     return 0;
 }

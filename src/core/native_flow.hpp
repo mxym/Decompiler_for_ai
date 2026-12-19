@@ -30,7 +30,15 @@ struct BodyFormat {
     bool overview=false,terse=false;
     std::uint32_t call_site=UINT32_MAX;
     std::optional<std::uint32_t> direct_ref_target = std::nullopt;
+    // A list hint may fall back to the entry. An explicit call: query
+    // must find the actual instruction and its unique row.
+    bool require_call=false;
 };
+inline NativeAnswer no_call_page() {
+    NativeAnswer answer;
+    answer.error="no verified direct call row at this address";
+    return answer;
+}
 struct FlowListing;
 struct FunctionCode;
 struct DispatchMappings {

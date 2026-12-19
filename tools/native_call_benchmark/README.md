@@ -50,9 +50,16 @@ python "$bench/score.py" "$out/tinyxml2.truth.json" "$out/tinyxml2.compact.jsonl
 python "$bench/measure_call_pages.py" path/to/dfa.exe --pair "$out/tinyxml2.dll" "$out/tinyxml2.truth.json"
 ```
 
-只选 DWARF 可核对位置、目标在直接调用列表中只出现一次的严格整数调用。脚本预读列表选样，再计入一条完整的 `calls direct`、`explain @N` 和到达目标所需的 `next`。用 `o200k_base` 统计命令和返回的 JSON，时间为已启动会话的管道往返。另用显式调用点地址从头翻页，比对目标页和下一页，包括坐标与范围。预读和对照查询不计费。重复目标由 `native_query` 的构造测试覆盖。
+只选 DWARF 可核对位置、目标在直接调用列表中只出现一次的严格整数调用。用数值地址或唯一导出名识别调用。独立会话负责预读列表选样和从头翻页核对目标页及下一页，包括坐标与范围。用 `o200k_base` 统计被测路径的指令和 JSON 回复，计时为管道往返。校验用的额外查询不计费。重复目标由 `native_query` 的构造测试覆盖。
 
-The script selects strict integer calls by DWARF site and a target unique in the direct-call list. After a discovery read it charges one complete `calls direct`, `explain @N` and any required `next` requests. It counts commands and JSON responses with `o200k_base` and times pipe round trips in a running session. A separate sequential read at the explicit call-site address verifies the page and its successor, including coordinates and scope. Discovery and control reads are excluded. The `native_query` fixtures cover repeated targets.
+The script selects strict integer calls by DWARF site and a target unique in the direct-call list. It recognizes numeric targets and unique export names. A separate session selects sites and reads sequentially to verify each page and its successor, including coordinates and scope. It counts commands and JSON replies with `o200k_base` and times pipe round trips. Discovery and extra validation requests are excluded. The `native_query` fixtures cover repeated targets.
+
+| `--route` | 被测路径 / Measured route |
+|---|---|
+| `list` (default) | `calls direct:rva:ENTRY 4096` → `explain @N` |
+| `paged-list` | `calls direct:rva:ENTRY` → `next` … → `explain @N` |
+| `address` | `explain call:rva:PC` |
+| `read` | `explain rva:PC` → `next` … |
 
 ## 评分口径 / Scoring
 

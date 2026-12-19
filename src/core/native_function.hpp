@@ -367,10 +367,6 @@ struct FunctionBody {
         std::vector<std::size_t> sites;
     };
     std::vector<Cleanup> cleanups;
-    // Lazily collected on reaching the end of the normal explanation.
-    // The ordinary row plan and assembly listing remain independent.
-    std::vector<NativeLine> unwind_calls;
-    std::optional<bool> unwind_terse;
     // Indirection for compact groups and elided frame bookkeeping.
     std::vector<std::size_t> compact_rows;
     // Rows moved into a conditional keep their physical RVA and a
@@ -491,6 +487,10 @@ struct RecentFunction {
     unsigned narrow_result=0;
     bool checked_leaf = false;
     std::optional<FunctionBody> body;
+    // A cleanup call may be queried before planning the normal body.
+    // The compact supplement omits bare transfers. Keep both views lazy.
+    using CleanupCalls=std::array<std::optional<std::vector<NativeLine>>,2>;
+    CleanupCalls unwind;
     bool matches(std::uint32_t start,std::optional<std::uint32_t> end,bool fragment,NativeMode mode) const {
         if (!code || entry!=start || code->bound!=end || code->fragment!=fragment) return false;
         if (!body || !body->separate_views) return true;
@@ -498,6 +498,7 @@ struct RecentFunction {
     }
     void reset(std::uint32_t start) {
         body.reset();
+        unwind={};
         assembly_checkpoints.clear();
         code.reset();
         pool.rewind();

@@ -51,6 +51,8 @@ struct NativeAnswer {
     std::uint64_t direct_call_owner = 0;
     std::optional<std::uint32_t> direct_ref_target = std::nullopt;
     std::optional<std::uint32_t> selected_page_skip = std::nullopt;
+    // A separately rooted call has no ordinary-flow handler context.
+    bool cleanup_call = false;
     std::uint32_t rows_consumed(std::uint32_t limit) const {
         return preview_body_rows.value_or(limit-outline_rows);
     }

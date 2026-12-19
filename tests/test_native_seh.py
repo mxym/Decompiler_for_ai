@@ -6,7 +6,7 @@ import tempfile
 from pathlib import Path
 
 from test_native_callsite import run, text
-from test_native_query import image
+from test_native_query import call_pages, image
 
 INNER = (0x100d, 0x1018, 0x1080, 0x1018)
 OUTER = (0x100d, 0x1032, 1, 0x1032)
@@ -318,6 +318,55 @@ def check(exe, root):
     assert tail["lines"] == whole["lines"][-1:]
     compact, = run(exe, path, ["explain entry 100"], mode="--session-compact")
     assert "EH " not in text(compact)
+    # Exact lookup includes a bare call without adding noise to the
+    # compact supplement, or inventing an order between landing pads.
+    for mode, expected in (("--session",whole),("--session-compact",compact)):
+        exact,normal,again,interior=call_pages(exe,path,root,mode,
+            "explain call:1020","explain entry 100","explain call:1020 1","explain call:1021")
+        assert exact==again and exact["lines"]==whole["lines"][-1:] and not exact["limited"],exact
+        assert "normal flow" not in exact["scope"] and "fragment" not in exact["scope"],exact
+        assert normal==expected and "error" in interior,(normal,interior)
+    # GCC C emits cleanup-only LSDA records with its own personality.
+    # Its landing pads are independent xref roots, never ordinary calls.
+    def c_handler(blob):
+        assert b"__gxx_personality_seh0" in blob
+        return blob.replace(b"__gxx_personality_seh0",b"__gcc_personality_seh0")
+    paths,normal,exact,refs=query(c_handler(data),"handlers entry","calls direct:entry",
+                                  "explain call:1020","xref call:10b0")
+    assert targets(paths)==[0x1020,0x1020] and "cleanup" in text(paths)
+    assert 0x1020 not in targets(normal) and targets(refs)==[0x1020],(normal,refs)
+    assert exact["lines"]==whole["lines"][-1:]
+    unsupported,=query(c_handler(gnu_invoice()),"handlers entry")
+    assert not targets(unsupported) and "catch" not in text(unsupported)
+    # A protected call inside one cleanup can activate another pad.
+    # Closing the metadata cycle must neither duplicate the first pad
+    # nor make an unreachable protected range seed the second by itself.
+    nested=isolated_cleanup()
+    nested[0x220:0x226]=bytes.fromhex("e8 8b000000 c3")
+    nested[0x230:0x236]=bytes.fromhex("e8 8b000000 c3")
+    nested[0x44c:0x45c]=bytes.fromhex("ff ff 01 0c 0c 05 20 00 20 05 30 00 30 05 20 00")
+    inner,supplement,normal=query(nested,"explain call:1030","explain entry 100","calls direct:entry")
+    assert targets(inner)==[0x1030] and "10c0" in text(inner)
+    assert targets(supplement)[-2:]==[0x1020,0x1030] and text(supplement).count("EH ")==2
+    assert targets(normal)==[0x100c]
+    nested[0x455]=4  # Ends before the protected CALL completes.
+    path.write_bytes(nested)
+    assert "error" in call_pages(exe,path,root,"--session","explain call:1030")[0]
+    # A small pad jumps back to a long, already verified normal suffix.
+    # The normal instructions must not consume the pad's walk budget.
+    shared=isolated_cleanup()
+    section=0x98+240
+    text_pos=len(shared)
+    shared+=shared[0x200:0x400]+bytes(0x400)
+    struct.pack_into("<IIII",shared,section+8,0x600,0x1000,0x600,text_pos)
+    struct.pack_into("<III",shared,0x40c,0x1100,0x1391,0x2040)
+    base=text_pos+0x100
+    shared[base:base+12]=shared[text_pos:text_pos+12]
+    shared[base+12:base+19]=bytes.fromhex("e8 8f ff ff ff eb 2d")
+    shared[base+32:base+39]=bytes.fromhex("e8 8b ff ff ff eb 19")
+    shared[base+64:base+657]=b"\x90"*592+b"\xc3"
+    exact,normal=query(shared,"explain call:1120","calls direct:1100")
+    assert targets(exact)==[0x1120] and targets(normal)==[0x110c],(exact,normal)
     # A named, physically confirmed input carries useful evidence into
     # the compact view. A second entry at the call bypasses the LEA.
     known = data.copy()
@@ -330,6 +379,9 @@ def check(exe, root):
         path.write_bytes(known)
         compact, = run(exe, path, ["explain entry 100"], mode="--session-compact")
         assert targets(compact)[-1] == 0x1025 and f"EH finish({argument})" in text(compact), compact
+        exact,ordinary,exact_again=call_pages(exe,path,root,"--session-compact",
+            "explain call:1025","explain entry 100","explain call:1025")
+        assert exact==exact_again and exact["lines"]==compact["lines"][-1:] and ordinary==compact
     # An echoed pointer that was written through can be hidden result
     # storage. A proved input remains useful, without a guessed signature.
     known[0x2b0:0x2b7] = bytes.fromhex("ff 41 10 48 89 c8 c3")
@@ -347,6 +399,7 @@ def check(exe, root):
     # A table entry entering the middle of another pad's CALL is invalid.
     data[0x456] = 0x21
     assert "EH " not in text(query(data, "explain entry 100")[0])
+    assert "error" in call_pages(exe,path,root,"--session","explain call:1020")[0]
 
     # The same stack layout is insufficient if the landing pad overlaps
     # a normal instruction, inside or at its first byte, or a catch exists.

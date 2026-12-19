@@ -305,6 +305,25 @@ def check_pe_call_pages(exe, tmp):
             start = focused["next_skip"] - 12
             assert (start - home["next_skip"]) % 12 == 0 and start >= home["next_skip"]
             assert ask(f"explain 1000 12 {start}", "next") == [focused, after], (n, focused, after)
+            # No list, previous decoded function or reference index is needed.
+            assert ask(f"explain call:rva:{second:x}", "next") == [focused, after]
+            assert ask(f"explain call:off:{0x200+second-0x1000:x}")[0] == focused
+            assert ask(f"explain call:va:{0x140000000+second:x}")[0] == focused
+            assert ask("calls direct:entry", "explain call:@2", "next")[1:] == [focused, after]
+            assert ask(f"explain call:{first:x}")[0] == home
+            # An explicit row count uses ordinary unabridged row numbers.
+            custom, following = ask(f"explain call:rva:{second:x} 7", "next")
+            assert custom["next_skip"] > 7 and custom["next_skip"] % 7 == 0, custom
+            assert ask(f"explain 1000 7 {custom['next_skip']-7}", "next") == [custom, following]
+            if mode=="--session" and n==22:
+                command=[exe,path,f"--explain=call:0x{second:x}","--gpu=off"]
+                single=json.loads(subprocess.check_output([*command,"--json"],timeout=10))
+                assert single==focused,(single,focused)
+                text=subprocess.check_output(command,timeout=10).decode()
+                assert f"continue --native-skip={focused['next_skip']}" in text,text
+                page=json.loads(subprocess.check_output(
+                    [*command,"--json",f"--native-skip={focused['next_skip']}"],timeout=10))
+                assert page==after,(page,after)
             refs = ask(f"xref call:{target:x}", "explain @2", "next")
             assert refs[1:] == [focused, after], (n, refs)
             if n == 22:
@@ -341,12 +360,52 @@ def check_pe_call_pages(exe, tmp):
                           "calls direct:1000", "explain @3", "calls 1000", "explain @2",
                           "xref 1210", "explain @1", "calls direct:1000", "explain @4")
         assert rows[1] == rows[5] and rows[3] == rows[7], rows
+        exact=call_pages(exe,path,tmp,"--session-compact",
+                         *(f"explain call:rva:{r['rva']:x}" for r in rows[0]["lines"]))
+        assert exact[1:]==[rows[1],rows[3],rows[9]],exact
         assert "1200(" in rows[1]["lines"][0]["text"] and "1210(" in rows[3]["lines"][0]["text"], rows
         assert "call +0x1000" in rows[9]["lines"][0]["text"] and not rows[9]["limited"], rows[9]
         if exit_op == "c3":
             assert rows[1] == rows[3] and "&&" in rows[1]["lines"][0]["text"], rows
         else:
             assert "partial" in rows[1]["scope"], rows
+
+
+def check_direct_call_selector(exe, tmp):
+    # E8 in a MOV immediate, an unreachable E8, an indirect call, a RET,
+    # and the direct call we want are all in the same unwind interval.
+    body=bytes.fromhex("b8 e8 0a 00 00 00 c0 eb 05 e8 12 00 00 00 ff d0 e8 0b 00 00 00 c3")
+    data,entries=program([body,b"\xc3"])
+    assert entries==[0x1000,0x1020]
+    path=Path(tmp)/"direct-call-selector.exe"
+    path.write_bytes(data)
+    for mode in ("--session","--session-compact"):
+        def ask(*rows):
+            return call_pages(exe,path,tmp,mode,*rows)
+        normal,expected=ask("explain 1000","explain call:1010")
+        assert normal==expected and any("1020" in line["text"] for line in normal["lines"]),normal
+        rejected=ask(*(f"explain call:{s}" for s in
+                       ("1000","1001","1009","100e","1011","1015","1020","call:1010",
+                        "1010[0]","1010[*]","1010 12 0 1000","1001 1 1","1009 1 1","off:0","ffffffff")))
+        assert all(r.get("error") and not r.get("lines") for r in rejected),rejected
+        copied=ask("asm 1010 1","explain call:4112","asm 1010 1","explain call:dec:4112")
+        assert "ambiguous" in copied[1]["error"] and copied[3]==expected,copied
+        assert ask("explain call:1010 1")[0]["lines"][0]["rva"]==0x1010
+
+    # One guarded statement is rendered as part of its branch. The
+    # branch row starts before the CALL, and neither the CMP nor the
+    # branch itself is a call site.
+    guarded=bytes.fromhex("48 83 ec 28 b8 36 00 00 00 83 b9 14 09 00 00 10 74 05"
+                          " e8 09 00 00 00 48 83 c4 28 c3")
+    data,entries=program([guarded,b"\xc3"])
+    assert entries==[0x1000,0x1020]
+    path.write_bytes(data)
+    for mode in ("--session","--session-compact"):
+        selected,following,cmp,jump=call_pages(exe,path,tmp,mode,"explain call:1012 1","next",
+                                               "explain call:1009","explain call:1010")
+        line=selected["lines"][0]
+        assert "if " in line["text"] and "1020" in line["text"] and line["rva"]<0x1012,selected
+        assert following["lines"][0]["rva"]>0x1012 and cmp.get("error") and jump.get("error")
 
 
 def check_explain_direct_call_page(exe, tmp):
@@ -390,6 +449,7 @@ def check_explain_direct_call_page(exe, tmp):
                "calls direct:1000","explain 1000 12 0 @2","explain 1058")
         assert [(r["rva"],r["text"]) for r in qa[0]["lines"]]==[(0x1009,"+0x10d0"),(0x1058,"+0x10d0")],qa
         assert qa[1]==qa[7]==second and qa[2]==continuation,qa
+        assert ask(mode,"explain call:1058","next")==[second,continuation]
         assert qa[4]==qa[10]==qa[13]==qa[15]==qa[18]==baseline,qa
         assert qa[9]["lines"][0]["rva"]==0x1058 and qa[9]["lines"][0]["text"].startswith("call "),qa
         assert "outside" in qa[12]["error"] and qa[17]==fragment,qa
@@ -518,6 +578,7 @@ def check_explain_projected_e8_page(exe, tmp):
         assert [(r["rva"],r["text"]) for r in listed["lines"]]==[(0x1009,"+0x10f0"),(0x1083,"+0x10f0")],listed
         assert listed==latest and head==home
         assert focused==third and then==next_page,(mode,focused,third,then,next_page)
+        assert ask(mode,"explain call:1083","next")==[third,next_page]
         stale=ask(mode,"calls direct:1000","asm @2 1","explain @1")
         assert stale[1]["lines"][0]["rva"]==0x1083 and stale[2]==home,stale
         assert ask(mode,"calls direct:1000","explain @2 12")[1]==home
@@ -544,6 +605,7 @@ def check_explain_projected_e8_page(exe, tmp):
         assert listed==relisted and head==home
         assert [r["rva"] for r in listed["lines"]]==[0x1009,0x1083],listed
         assert focused==pages[page_idx] and after==pages[page_idx+1],(mode,focused,after)
+        assert ask(mode,"explain call:1083","next")==[focused,after]
         assert ask(mode,"calls direct:1000","asm @2 1")[1]["lines"][0]["rva"]==0x1083
 
 
@@ -558,6 +620,7 @@ def main():
         check_transfer_flags(exe, tmp, program)
         check_inline_assembly_scope(exe, tmp)
         check_distinct_direct_calls(exe, tmp)
+        check_direct_call_selector(exe, tmp)
         check_explain_direct_call_page(exe, tmp)
         check_pe_call_pages(exe, tmp)
         check_explain_projected_e8_page(exe, tmp)

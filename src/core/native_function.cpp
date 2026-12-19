@@ -46,12 +46,32 @@ void local_call_entries(FunctionCode &code,std::span<const std::uint32_t> entrie
     }
 }
 
+// GNU call-site records are sorted and non-overlapping. A protected
+// call can itself live in a landing pad. Enqueue the nested pad only
+// when that physical call is reached, without adding a normal CFG edge.
+struct CleanupWalk {
+    const FunctionCode &normal;
+    const std::vector<ExceptionPaths::Path> &paths;
+    std::vector<std::uint32_t> roots;
+    void protect(std::uint32_t pc,std::uint32_t after,std::vector<std::uint32_t> &pending) {
+        const auto it=std::lower_bound(paths.begin(),paths.end(),pc,
+            [](const auto &p,auto ip){return p.end<=ip;});
+        if (it==paths.end() || pc<it->begin || after>it->end ||
+            std::find(roots.begin(),roots.end(),it->entry)!=roots.end()) return;
+        roots.push_back(it->entry);
+        pending.push_back(it->entry);
+    }
+    bool rejoined(std::uint32_t pc) const {
+        return normal.partial.empty() && normal.ops.contains(pc);
+    }
+};
+
 // A boundary or interrupt ends a path. An unknown jump can also
 // introduce local predecessors. A budget stop can be retried.
 enum class WalkEnd { Complete, Stopped, Incomplete, Budget };
 WalkEnd discover(const Image &image, std::uint32_t start, std::optional<std::uint32_t> end, bool operands,
               FunctionCode &code, bool recover_switches = true, unsigned budget=4096,unsigned split_budget=0,
-              TransferView view=TransferView::Full,std::span<const std::uint32_t> roots={}) {
+              TransferView view=TransferView::Full,CleanupWalk *pads=nullptr) {
     code.bound = end;
     code.inferred = !end.has_value();
     const auto region = image.at(start, true);
@@ -65,8 +85,8 @@ WalkEnd discover(const Image &image, std::uint32_t start, std::optional<std::uin
     const auto &decoder = intel_decoder();
     NoReturnCalls exit_calls(image);
     std::vector<std::uint32_t> pending;
-    if (roots.empty()) pending.push_back(start);
-    else pending.assign(roots.begin(),roots.end());
+    if (pads) pending=pads->roots;
+    else pending.push_back(start);
     code.breakpoints=FunctionCode::Breakpoints::Unknown;
     auto status=WalkEnd::Complete;
     auto issue = [&](const char *reason,WalkEnd kind=WalkEnd::Incomplete) {
@@ -98,6 +118,10 @@ WalkEnd discover(const Image &image, std::uint32_t start, std::optional<std::uin
         while (ip >= span.first && ip < span.second) {
             if (next != code.ops.end() && next->first == ip)
                 break;
+            // A catch can jump back into a large normal loop. Its verified
+            // suffix was already walked, and has no cleanup-only rows.
+            // An interior-byte collision still fails the overlap check.
+            if (pads && pads->rejoined(ip)) break;
             if (next != code.ops.begin()) {
                 const auto &prev = *std::prev(next);
                 if (std::uint64_t(prev.first) + prev.second.ins.length > ip) {
@@ -160,8 +184,10 @@ WalkEnd discover(const Image &image, std::uint32_t start, std::optional<std::uin
                 if (!op.no_return)
                     issue("interrupt transfer",terminal(op) ? WalkEnd::Stopped : WalkEnd::Incomplete);
             }
-            if (cat==ZYDIS_CATEGORY_CALL)
+            if (cat==ZYDIS_CATEGORY_CALL) {
                 op.no_return=exit_calls.stops(ip,op.direct);
+                if (pads) pads->protect(ip,static_cast<std::uint32_t>(after),pending);
+            }
             if (terminal(op))
                 break;
             if (after == span.second) {
@@ -4194,14 +4220,18 @@ const std::string &render_row(const Image &image, const FunctionCode &code, Func
     return row.text;
 }
 
+bool relative_call(const FunctionOp &op) {
+    const auto &ins=op.ins;
+    return op.direct && ins.encoding==ZYDIS_INSTRUCTION_ENCODING_LEGACY &&
+        ins.opcode_map==ZYDIS_OPCODE_MAP_DEFAULT && ins.opcode==0xe8 && ins.meta.category==ZYDIS_CATEGORY_CALL &&
+        ins.meta.branch_type==ZYDIS_BRANCH_TYPE_NEAR && ins.raw.imm[0].is_relative;
+}
+
 // A recursive CALL can link to the current PE entry. Use the same
 // machine-site check when folding its inputs and when opening its page.
 bool direct_page_call(const Image &image,const FunctionCode &code,const FunctionOp &op) {
-    const auto &ins=op.ins;
-    return op.direct && (!op.linked() || (!image.symbols && *op.direct==code.ops.begin()->first)) &&
-        ins.encoding==ZYDIS_INSTRUCTION_ENCODING_LEGACY && ins.opcode_map==ZYDIS_OPCODE_MAP_DEFAULT &&
-        ins.opcode==0xe8 && ins.length==5 && ins.meta.category==ZYDIS_CATEGORY_CALL &&
-        ins.meta.branch_type==ZYDIS_BRANCH_TYPE_NEAR && ins.raw.imm[0].is_relative;
+    return op.ins.length==5 && relative_call(op) &&
+           (!op.linked() || (!image.symbols && *op.direct==code.ops.begin()->first));
 }
 
 // A register projection reads the machine state immediately after the
@@ -5515,6 +5545,7 @@ auto direct_site(const Image &image,const FunctionCode &code,BodyFormat format) 
     const auto it=code.ops.find(format.call_site);
     if (it==code.ops.end()) return it;
     const auto &op=it->second;
+    if (format.require_call) return relative_call(op) ? it : code.ops.end();
     if (!direct_page_call(image,code,op) ||
         (format.direct_ref_target && op.direct!=format.direct_ref_target) ||
         (format.overview && image.is_elf() && !import_thunk_name(image,*op.direct).empty()))
@@ -5526,13 +5557,24 @@ std::optional<std::size_t> direct_call_row(const Image &image,const FunctionCode
                                           FunctionBody &body,BodyFormat format) {
     const auto site=direct_site(image,code,format);
     if (site==code.ops.end()) return {};
+    // A single fallthrough statement can live inside the Jcc itself,
+    // without an inline_action row. Check the same physical successor
+    // used to render that guard, including a comparison before the Jcc.
+    const FunctionOp *guard=nullptr;
+    if (site!=code.ops.begin()) {
+        const auto &[ip,op]=*std::prev(site);
+        if (op.inline_guard && ip+op.ins.length==site->first) guard=&op;
+    }
+    auto contains=[&](const BodyRow &row) {
+        return row.op==&site->second || body.projects(row,format.call_site) ||
+               (guard && row.op==guard && row.conditional() && !row.has_action());
+    };
     const bool grouped=!body.compact_rows.empty();
     const auto size=grouped ? body.compact_rows.size() : body.rows.size();
     std::optional<std::size_t> found;
     for (std::size_t i=0;i<size;++i) {
         const auto &row=grouped ? body.compact_at(body.compact_rows[i]) : body.rows[i];
-        const auto &action=row.has_action() ? body.compact_at(row.inline_action-1) : row;
-        if (action.op!=&site->second && !body.projects(action,format.call_site)) continue;
+        if (!contains(row) && !(row.has_action() && contains(body.compact_at(row.inline_action-1)))) continue;
         if (found) return {};
         found=i;
     }
@@ -5614,8 +5656,10 @@ NativeAnswer body_page(const Image &image, const FunctionCode &code, FunctionBod
     // fragment that would discard the caller's argument preparation.
     std::size_t focused_row=size;
     std::string prior_call_copies;
-    if (format.call_site!=UINT32_MAX && !first && limit && end<size) {
-        if (const auto at=direct_call_row(image,code,body,format);at && *at>=end) {
+    if (format.call_site!=UINT32_MAX && !first && limit && (end<size || format.require_call)) {
+        const auto at=direct_call_row(image,code,body,format);
+        if (!at && format.require_call) return no_call_page();
+        if (at && *at>=end) {
             focused_row=*at;
             // The outline consumes rows only on the first page.
             limit+=outline_count;
@@ -5907,15 +5951,23 @@ NativeAnswer LargeBodyPages::page(const Image &image, FlowRange range, Offsets &
     // Reuse counted windows and walk any missing prefix just once. Only
     // the target window needs a row lookup. No intervening page is printed.
     auto target_window=windows;
-    if (format.call_site!=UINT32_MAX && !skip && limit && mode==NativeMode::Explain) {
+    if (format.call_site!=UINT32_MAX && limit && mode==NativeMode::Explain) {
         const auto site=std::lower_bound(ops.begin(),ops.end(),format.call_site,
             [](const auto &op,auto ip){return op.ip<ip;});
         if (site!=ops.end() && site->ip==format.call_site && site->flow==Flow::Call &&
-            site->length==5 && site->target!=UINT32_MAX &&
+            (site->length==5 || format.require_call) && site->target!=UINT32_MAX &&
             (!format.direct_ref_target || site->target==*format.direct_ref_target)) {
-            target_window=static_cast<std::size_t>(site-ops.begin())/width;
-            n=std::min(target_window,offsets.size()-1);
-        } else format.call_site=UINT32_MAX;
+            if (!skip) {
+                target_window=static_cast<std::size_t>(site-ops.begin())/width;
+                n=std::min(target_window,offsets.size()-1);
+            } else {
+                // An explicit offset continues the same body, but the
+                // selector must still name a reachable call instruction.
+                format.call_site=UINT32_MAX;
+                format.require_call=false;
+            }
+        } else if (format.require_call) return no_call_page();
+        else format.call_site=UINT32_MAX;
     }
     // A wide switch can stop the ordinary first page before the first
     // table row. Only then do we need its actual length to align a seek.
@@ -6012,7 +6064,9 @@ NativeAnswer LargeBodyPages::page(const Image &image, FlowRange range, Offsets &
             cached->index=n;
             recent.splice(recent.begin(),recent,cached);
             const auto row=direct_call_row(image,*window.code,body,format);
+            if (!row && format.require_call) return no_call_page();
             format.call_site=UINT32_MAX;
+            format.require_call=false;
             // Continue with normal whole-body pagination, including pages
             // that straddle a window boundary. A missing row opens the entry.
             const auto stride=limit+outline_count;
@@ -6375,18 +6429,19 @@ static bool separate_cleanup(const FunctionCode &code,const ExceptionPaths &path
 // Report physical call sites only. The listing does not assert an execution
 // order or that all of the calls run when any one operation throws.
 static void collect_unwind_calls(const Image &image,const FunctionCode &normal,
-                                 const ExceptionPaths &paths,FunctionBody &body,bool terse) {
-    body.unwind_calls.clear();
-    body.unwind_terse=terse;
+                                 const ExceptionPaths &paths,std::vector<NativeLine> &lines,bool terse) {
     if (!normal.bound || normal.ops.empty() || normal.fragment || normal.overlap || normal.windowed ||
         normal.inferred || normal.resume_rva || image.project || !paths.gnu_roots ||
         paths.paths.empty() || paths.paths.size()>64) return;
     const auto begin=normal.ops.begin()->first;
     const auto end=*normal.bound;
-    std::vector<std::uint32_t> roots;
+    CleanupWalk pads{normal,paths.paths,{}};
+    auto &roots=pads.roots;
+    auto prior_end=begin;
     for (const auto &path:paths.paths) {
-        if (path.entry<begin || path.entry>=end || path.begin<begin ||
+        if (path.entry<begin || path.entry>=end || path.begin<prior_end ||
             path.begin>=path.end || path.end>end) return;
+        prior_end=path.end;
         auto it=normal.ops.lower_bound(path.begin);
         for (;it!=normal.ops.end() && it->first<path.end;++it)
             if (it->second.ins.meta.category==ZYDIS_CATEGORY_CALL &&
@@ -6399,11 +6454,12 @@ static void collect_unwind_calls(const Image &image,const FunctionCode &normal,
     std::pmr::monotonic_buffer_resource storage;
     FunctionCode cleanup(&storage);
     cleanup.fragment=true;
-    const auto status=discover(image,begin,end,true,cleanup,false,512,0,TransferView::Edges,roots);
+    const auto status=discover(image,begin,end,true,cleanup,false,512,0,TransferView::Edges,&pads);
     if (status!=WalkEnd::Complete || cleanup.overlap || !cleanup.partial.empty()) return;
     // Landing pads are independent roots, not calls into the middle of
     // an instruction stream. They have no pre-existing outgoing setup.
-    for (auto root:roots) if (!cleanup.ops.contains(root)) return;
+    std::sort(roots.begin(),roots.end());
+    for (auto root:roots) if (!cleanup.ops.contains(root) && !pads.rejoined(root)) return;
     link_targets(cleanup);
     FunctionBody calls;
     auto next=normal.ops.begin();
@@ -6468,7 +6524,7 @@ static void collect_unwind_calls(const Image &image,const FunctionCode &normal,
         }
         auto text=receiver.empty() ? render_row(image,cleanup,calls,call,true) :
             render_call_site(image,cleanup,call,true,statement,update_expression,false,std::span(&receiver,1));
-        body.unwind_calls.push_back({call.rva,"EH "+text});
+        lines.push_back({call.rva,"EH "+text});
     }
 }
 
@@ -6573,6 +6629,37 @@ NativeAnswer explain_function(const Image &image, std::uint32_t start, std::opti
         return error;
     }
     const auto &fmt = intel_decoder().formatter;
+    RecentFunction::CleanupCalls local_calls;
+    auto unwind=[&](bool terse) -> const std::vector<NativeLine> & {
+        auto &calls=(recent ? recent->unwind : local_calls)[terse];
+        if (!calls) collect_unwind_calls(image,code,*exception_paths,calls.emplace(),terse);
+        return *calls;
+    };
+    if (format.require_call) {
+        if (code.overlap) return no_call_page();
+        const auto site=code.ops.find(format.call_site);
+        if (site!=code.ops.end()) {
+            if (!relative_call(site->second)) return no_call_page();
+        } else {
+            // A call shared by independently entered landing pads has no
+            // single ordinary predecessor or meaningful adjacent rows.
+            // Reuse the same checked, address-ordered cleanup facts that
+            // supplement the normal view. Even a bare transfer is useful
+            // when its exact PC was requested.
+            if (!exception_paths || !exception_paths->gnu_roots) return no_call_page();
+            const auto &calls=unwind(false);
+            const auto it=std::lower_bound(calls.begin(),calls.end(),format.call_site,
+                [](const auto &line,auto ip){return line.rva<ip;});
+            if (it==calls.end() || it->rva!=format.call_site) return no_call_page();
+            NativeAnswer result;
+            result.cleanup_call=true;
+            result.scope="pseudo-C";
+            if (exception_paths->format.find("unverified")!=std::string::npos)
+                result.scope+="; personality unverified";
+            if (!skip && limit) result.lines.push_back(*it);
+            return result;
+        }
+    }
     std::string scope;
     if (fragment)
         scope += "; fragment from +0x" + hex_rva(start);
@@ -6580,6 +6667,23 @@ NativeAnswer explain_function(const Image &image, std::uint32_t start, std::opti
         scope += "; partial: " + code.partial;
     if (mode == NativeMode::FunctionAssembly)
         return assembly_page(fmt, image, code, std::move(scope), limit, skip, recent != nullptr, recent);
+    auto assembly_view=[&](std::string detail,BodyFormat page,unsigned outline=0,bool compact=true) {
+        // Assembly is paged by instruction, including when multiple
+        // consecutive instructions share a single JSON record.
+        std::size_t first=skip;
+        if (page.call_site!=UINT32_MAX && !skip && limit>outline) {
+            const auto site=direct_site(image,code,page);
+            if (site!=code.ops.end()) {
+                const auto index=static_cast<std::size_t>(std::distance(code.ops.cbegin(),site));
+                const auto head=limit-outline;
+                if (index>=head) first=head+((index-head)/limit)*limit;
+            }
+        }
+        auto result=assembly_page(fmt,image,code,std::move(detail),first!=skip ? limit : limit-outline,
+                                  first,compact || recent,recent,compact);
+        if (first!=skip) result.selected_page_skip=static_cast<std::uint32_t>(first);
+        return result;
+    };
     // Go can return several registers and can use ABI0 wrappers. A
     // function extent does not by itself identify either calling sequence.
     const bool go=image.go_code(start);
@@ -6594,8 +6698,7 @@ NativeAnswer explain_function(const Image &image, std::uint32_t start, std::opti
     // arguments, despite direct evidence against that order.
     if ((mode==NativeMode::Explain || mode==NativeMode::Decompile) && code.automatic_types &&
         code.automatic_types->local_variables().input_conflict)
-        return assembly_page(fmt,image,code,scope+"; DWARF input locations conflict with SysV",
-                             limit,skip,recent!=nullptr,recent);
+        return assembly_view(scope+"; DWARF input locations conflict with SysV",format,0,false);
     if (code.automatic_types) {
         types=code.automatic_types.get();
         scope.append("; ").append(types->description());
@@ -6657,7 +6760,7 @@ NativeAnswer explain_function(const Image &image, std::uint32_t start, std::opti
         const auto &head = code.ops.begin()->second;
         if (std::none_of(head.ops, head.ops + head.ins.operand_count_visible,
                          [](const auto &op) {return op.type == ZYDIS_OPERAND_TYPE_MEMORY;}))
-            return assembly_page(fmt, image, code, std::move(scope), limit, skip, true, recent, true);
+            return assembly_view(std::move(scope),format);
     }
 
     std::optional<std::string> local_leaf;
@@ -6723,7 +6826,13 @@ NativeAnswer explain_function(const Image &image, std::uint32_t start, std::opti
         if (std::any_of(fields.begin(), fields.end(), [](const auto &row){return row.text.find("arg")!=row.text.npos;}))
             answer.scope.append(leaf ? ", " : "; ").append(abi);
         if (float_result.file_constants) answer.scope += ", file constants";
-        const auto first = std::min<std::size_t>(skip, fields.size());
+        auto first = std::min<std::size_t>(skip, fields.size());
+        if (format.require_call && !skip) {
+            const auto at=std::find_if(fields.begin(),fields.end(),[&](const auto &r){return r.rva==format.call_site;});
+            if (at==fields.end() || !limit) return no_call_page();
+            first=static_cast<std::size_t>(at-fields.begin())/limit*limit;
+            if (first!=skip) answer.selected_page_skip=static_cast<std::uint32_t>(first);
+        }
         const auto last = first + std::min<std::size_t>(limit, fields.size() - first);
         answer.limited = last < fields.size();
         if (first < last) {
@@ -6861,7 +6970,7 @@ NativeAnswer explain_function(const Image &image, std::uint32_t start, std::opti
                             (ins.operand_count_visible == 2 && branch_for_select(ins.mnemonic) != ZYDIS_MNEMONIC_INVALID);
                     });
                 if (cost > assembly && !choice)
-                    return assembly_page(fmt, image, code, std::move(scope), limit, skip, true, recent, true);
+                    return assembly_view(std::move(scope),format);
             }
         }
         NativeAnswer answer;
@@ -6906,39 +7015,29 @@ NativeAnswer explain_function(const Image &image, std::uint32_t start, std::opti
         }
     }
     const auto count=static_cast<unsigned>(outline.size());
-    const bool focus=format.call_site!=UINT32_MAX && !fragment && !code.inferred &&
+    const bool hint=format.call_site!=UINT32_MAX && !fragment && !code.inferred &&
         !code.windowed && !code.overlap && !code.resume_rva && !body->split_entry &&
         (!image.symbols || (code.partial.empty() && code.switches.empty() &&
                             code.jumps.empty() && code.transfers.empty()));
-    const BodyFormat page_format{count!=0,format.terse,focus ? format.call_site : UINT32_MAX,format.direct_ref_target};
+    const BodyFormat page_format{count!=0,format.terse,hint || format.require_call ? format.call_site : UINT32_MAX,
+                                 format.direct_ref_target,format.require_call};
     NativeAnswer answer;
     if (assembly) {
-        // A compact assembly page is indexed by instructions, even when
-        // multiple consecutive instructions share one JSON line.
-        std::size_t first=skip;
-        if (focus && !skip && limit>count) {
-            const auto site=direct_site(image,code,page_format);
-            if (site!=code.ops.end()) {
-                const auto index=static_cast<std::size_t>(std::distance(code.ops.cbegin(),site));
-                const auto head=limit-count;
-                if (index>=head) first=head+((index-head)/limit)*limit;
-            }
-        }
-        answer=assembly_page(fmt,image,code,std::move(scope),first!=skip ? limit : limit-count,first,true,recent,true);
-        if (first!=skip) answer.selected_page_skip=static_cast<std::uint32_t>(first);
+        answer=assembly_view(std::move(scope),page_format,count);
     } else {
         answer=body_page(image,code,*body,std::move(scope),mode,limit-count,skip,page_format,
                          overview && limit==default_native_limit && (!count || code.switches.empty()),count);
+        if (!answer.error.empty()) return answer;
         if (!answer.limited && mode==NativeMode::Explain && exception_paths && exception_paths->gnu_roots) {
-            if (body->unwind_terse!=format.terse) collect_unwind_calls(image,code,*exception_paths,*body,format.terse);
+            const auto &calls=unwind(format.terse);
             const auto size=body->compact_rows.empty() ? body->rows.size() : body->compact_rows.size();
             const auto first=answer.selected_page_skip.value_or(skip);
             const auto rows=limit-(answer.selected_page_skip ? 0u : count);
             const auto after=std::uint64_t(first)+rows;
             auto i=first>size ? first-size : 0;
-            for (;i<body->unwind_calls.size() && size+i<after;++i)
-                answer.lines.push_back(body->unwind_calls[i]);
-            answer.limited=i<body->unwind_calls.size();
+            for (;i<calls.size() && size+i<after;++i)
+                answer.lines.push_back(calls[i]);
+            answer.limited=i<calls.size();
         }
     }
     if (count && !answer.selected_page_skip) {

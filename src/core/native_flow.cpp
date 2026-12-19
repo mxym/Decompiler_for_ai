@@ -2583,14 +2583,16 @@ NativeAnswer FlowSession::body(FlowRange range, NativeMode mode, unsigned limit,
     const bool show=format.overview && mode==NativeMode::Explain && !skip && limit>=default_native_limit;
     if (show && !fn.outline) fn.outline=function_outline(state->image,code,range);
     const unsigned count=show ? static_cast<unsigned>(fn.outline->size()) : 0;
-    const bool focus=show && format.call_site!=UINT32_MAX && !code.overlapping && !code.resume &&
-        (!state->image.symbols || (code.partial.empty() && code.switches.empty())) &&
-        range.end && !code.ops.empty() &&
-        code.ops.front().ip>=range.start && code.ops.back().ip<*range.end;
+    const bool focus=format.call_site!=UINT32_MAX && !code.overlapping && !code.resume &&
+        (format.require_call || (show &&
+         (!state->image.symbols || (code.partial.empty() && code.switches.empty())) &&
+         range.end && !code.ops.empty() &&
+         code.ops.front().ip>=range.start && code.ops.back().ip<*range.end));
+    if (format.require_call && !focus) return no_call_page();
     auto result=state->body_pages.page(state->image,range,fn.offsets,code.ops,code.switches,code.transfers,
                                        code.labels,code.incoming,code.partial,mode,limit-count,skip,
                                        {count!=0,format.terse,focus ? format.call_site : UINT32_MAX,
-                                        format.direct_ref_target},count);
+                                        format.direct_ref_target,format.require_call},count);
     if (count && result.error.empty() && !result.selected_page_skip) {
         result.lines.insert(result.lines.begin(),fn.outline->begin(),fn.outline->end());
         result.outline_rows=count;

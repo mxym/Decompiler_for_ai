@@ -540,14 +540,15 @@ inline dfa::NativeAnswer read_native_addresses(const dfa::SessionLookup &lookup,
                         request.mode != dfa::NativeMode::SearchNext) {
                         // Apply the same address grammar and JSON-decimal
                         // ambiguity checks inside the direct-call selector.
-                        const bool direct_refs=request.mode==dfa::NativeMode::References &&
+                        const bool call_selector=(request.mode==dfa::NativeMode::References ||
+                                                  request.mode==dfa::NativeMode::Explain) &&
                                                request.location.starts_with("call:");
-                        if (direct_refs) request.location.remove_prefix(5);
+                        if (call_selector) request.location.remove_prefix(5);
                         if (request.location.find('@')!=request.location.npos) {
                             std::optional<std::uint64_t> fragment;
                             result.error=previous.expand(request.location,request.mode,location,request.location,&fragment,&request.selected_reader,
                                                          !request.skip && request.from.empty());
-                            if (fragment && request.from.empty()) {
+                            if (fragment && !call_selector && request.from.empty()) {
                                 request.from=request.location;
                                 if (!request.skip) fragment_anchor=fragment;
                             }
@@ -557,7 +558,7 @@ inline dfa::NativeAnswer read_native_addresses(const dfa::SessionLookup &lookup,
                             result.error=previous.expand(request.from,dfa::NativeMode::Assembly,origin,request.from);
                         else if (compact && result.error.empty() && !request.from.empty())
                             result.error=previous.ambiguity(request.from,true);
-                        if (direct_refs && result.error.empty()) {
+                        if (call_selector && result.error.empty()) {
                             filtered_reference="call:";
                             filtered_reference.append(request.location);
                             request.location=filtered_reference;
