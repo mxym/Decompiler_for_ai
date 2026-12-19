@@ -698,6 +698,29 @@ def check_register_bit_updates(exe, root):
             assert next(row["text"] for row in raw["lines"] if row["rva"]==edit_ip).startswith(op), raw
 
 
+def check_secondary_xmm_write(exe, root):
+    from test_native_elf import framed
+
+    path = root/"secondary_xmm.elf"
+    for instructions, lost in (
+            ("f2 48 0f 2a c7 66 0f ef c9", True),
+            ("f2 48 0f 2a c7 66 0f 28 c9", False),
+            ("66 0f ef c9 f3 0f 10 ca f3 0f 10 c1", True)):
+        code = bytes.fromhex("f3 0f 1e fa "+instructions+" c3")
+        data = framed()
+        struct.pack_into("<i", data, 0x334, len(code))
+        data[0x230:0x230+len(code)] = code
+        path.write_bytes(data)
+        ordinary, full, raw = run(exe, path, ["explain 1030", "decompile 1030", "function-asm 1030"])
+        assert not ordinary["limited"] and not full["limited"], (ordinary, full)
+        if lost:
+            for row in (ordinary, full):
+                assert "XMM0.f" not in row["scope"] and "xmm1" in text(row).lower(), row
+            assert any(x["text"].startswith("pxor xmm1") for x in raw["lines"]), raw
+        else:
+            assert "XMM0.f64" in full["scope"], full
+
+
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as tmp:
         check(Path(sys.argv[1]).resolve(), Path(tmp))
@@ -715,4 +738,5 @@ if __name__ == "__main__":
         check_literal_returns(Path(sys.argv[1]).resolve(), Path(tmp))
         check_vector_temporaries(Path(sys.argv[1]).resolve(), Path(tmp))
         check_register_bit_updates(Path(sys.argv[1]).resolve(), Path(tmp))
+        check_secondary_xmm_write(Path(sys.argv[1]).resolve(), Path(tmp))
     print("[PASS] typed terminal results and preserved return addresses")
