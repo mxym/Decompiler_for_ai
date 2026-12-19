@@ -82,6 +82,34 @@ def check_private_spill(exe, path):
         result = inspect(save=save)
         assert "sub_1000(7)" not in result, result
 
+    # The same normal continuation can be shared with other callers.
+    # A direct jump still runs the reload. A branch may skip it.
+    for edge, valid in (("eb 01 90", True), ("eb 02 31 c0", True), ("75 04", False),
+                        ("eb fe", False), ("eb 01 90 89 0424", False)):
+        view = inspect(reload=edge + " 8b 5424 20")
+        assert ("sub_1000(7)" in view) == valid, (edge, view)
+
+    # A packed save can overlap two outgoing slots. Check all of its
+    # bytes, the move class and the volatile register bank.
+    packed = "0f 29 5c24 20"
+    load = "66 0f 28 5424 20"
+    for save, restore, between, valid in (
+        (packed, load, "", True),
+        ("66 0f d6 0424", "f3 0f 7e 0424", "", True),  # home area
+        ("66 0f d6 4424 20", "f3 0f 7e 5424 20", "", True),
+        ("f3 0f 11 4424 20", "f3 0f 10 5424 20", "", True),
+        (packed, load, "c6 4424 2f 00", False),
+        (packed, load, "c6 4424 27 00", False),
+        (packed, "f3 0f 7e 5424 20", "", False),
+        (packed, "0f 58 5424 20", "", False),
+        ("0f 29 7424 20", load, "", False),
+        ("66 0f d6 4424 20", "48 8b 5424 20", "", False),
+        (packed, "0f 10 5424 28", "", False),
+    ):
+        view = inspect(save, restore, between=between)
+        assert ("sub_1000(7)" in view) == valid, (save, restore, between, view)
+    assert "sub_1000(7)" not in inspect(packed, load, leaf="8b 4424 30 01c8 c3")
+
 
 def check_pe(exe, path):
     # Several balanced tail transfers carry original arguments through different
@@ -254,6 +282,28 @@ def check_fresh_setup(exe, path):
         assert ("sub_1000(" in view) == valid, (setup, view)
         if valid:
             assert "sub_1000(2)" in view, view
+
+    # The callee has an opaque child and a private frame. Only accept
+    # a matched spill *above* the first stack slot after a real reset.
+    save = "4c 89 5424 28"
+    load = "4c 8b 5424 28"
+    for before, after, valid in (
+        (save, load, True), (save, "48 8b 5424 28", True),
+        (save, "", False), (save, "4c 8b 5424 30", False),
+        (save, "4c 89 5424 28 " + load, False),
+        (save + " 48 89 03", load, False),
+        (save + " c6 4424 2f 01", load, False),
+        (save + " ba 04000000", load, False),
+        ("4c 89 5424 20", "4c 8b 5424 20", False),
+        ("48 89 5c24 28", load, False),
+    ):
+        view = pe_call(exe, path, [leaf], call.hex() + before + copy.hex(), after=after, frame=0x38)
+        assert ("sub_1000(7)" in view) == valid, (before, after, view)
+    frame_alias = bytes.fromhex("48 83 ec 28 85 c9 48 8d 0c 24 ff 15 20000000 48 83 c4 28 c3")
+    hidden = bytes.fromhex("48 83 ec 28 85 c9 8b 44 24 58 ff 15 20000000 48 83 c4 28 c3")
+    for callee in (frame_alias, hidden):
+        view = pe_call(exe, path, [callee], call.hex() + save + copy.hex(), after=load, frame=0x38)
+        assert "sub_1000(" not in view, view
 
     # An unrelated indirect transfer leaves the caller open. Explicit
     # writes establish only the register at this call, never a literal

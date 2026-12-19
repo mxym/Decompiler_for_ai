@@ -22,6 +22,7 @@ unsigned xmm_use_lanes(const ZydisDecodedInstruction &ins,const ZydisDecodedOper
 // Width of the scalar result before upper-lane clearing or merging.
 unsigned xmm_scalar_result_bits(const ZydisDecodedInstruction &ins);
 bool xmm_store_copy(const ZydisDecodedInstruction &ins,const ZydisDecodedOperand *ops);
+bool xmm_load_copy(const ZydisDecodedInstruction &ins,const ZydisDecodedOperand *ops);
 bool xmm_full_copy(const ZydisDecodedInstruction &ins);
 // Propagate one operand of a lane-wise copy, mask, or shuffle. Each
 // byte names a source set. A moved lane gets the high bit so it cannot

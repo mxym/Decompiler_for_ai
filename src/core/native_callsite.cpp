@@ -1157,34 +1157,62 @@ class CallDefinitions {
         return std::uint64_t(ip)+prior.ins.length==pos->first && !prior.as_flow(ip,image.pe.subsystem).stops();
     }
 
-    // Look only on the ordinary continuation of this call. The allocator
-    // can restore to a different register. Neither a join nor an intervening
-    // store can establish which bytes that register would receive.
-    unsigned stack_reload(Iter call) const {
+    struct Reload {
+        unsigned bits=0;
+        bool vector=false;
+
+        bool matches(const FunctionOp &op) const {
+            if (!bits || op.ins.operand_count_visible!=2 || op.ops[0].size!=bits ||
+                op.ops[0].actions!=ZYDIS_OPERAND_ACTION_WRITE ||
+                op.ops[1].type!=ZYDIS_OPERAND_TYPE_REGISTER) return false;
+            const auto reg=op.ops[1].reg.value;
+            if (vector) return reg>=ZYDIS_REGISTER_XMM0 && reg<=ZYDIS_REGISTER_XMM5 &&
+                xmm_store_copy(op.ins,op.ops);
+            return op.ins.mnemonic==ZYDIS_MNEMONIC_MOV && bit(reg) &&
+                full(reg)!=ZYDIS_REGISTER_RSP && !win64_nonvolatile_gpr(full(reg));
+        }
+    };
+
+    // Follow only the ordinary continuation of this call. A shared
+    // successor still executes the same load on this path. Don't infer
+    // its value for any other predecessor or cross a conditional edge.
+    Reload stack_reload(Iter call,std::int64_t offset) const {
         auto it=std::next(call);
-        for (unsigned n=0;n<6 && it!=code.ops.end();++n,++it) {
+        bool jumped=false;
+        for (unsigned n=0;n<6 && it!=code.ops.end();++n) {
             const auto &[ip,op]=*it;
-            if (!fallthrough(it) || op.incoming || op.remote_label || op.non_branch_entry ||
-                op.as_flow(ip,image.pe.subsystem).flow!=Flow::Next) break;
+            if ((!jumped && !fallthrough(it)) || op.remote_label || op.non_branch_entry) break;
+            jumped=false;
+            if (op.ins.mnemonic==ZYDIS_MNEMONIC_JMP && op.direct && op.destination &&
+                op.ins.raw.imm[0].is_relative && code.partial.empty()) {
+                it=code.ops.find(*op.direct);
+                jumped=true;
+                continue;
+            }
+            if (op.as_flow(ip,image.pe.subsystem).flow!=Flow::Next) break;
+            ++it;
             if (op.ins.mnemonic==ZYDIS_MNEMONIC_NOP) continue;
             if (!visible_data(op.ins)) break;
             for (unsigned j=0;j<op.ins.operand_count_visible;++j) {
                 const auto &v=op.ops[j];
                 if (v.type==ZYDIS_OPERAND_TYPE_REGISTER) {
                     if (full(v.reg.value)==ZYDIS_REGISTER_RSP && (v.actions&ZYDIS_OPERAND_ACTION_MASK_WRITE))
-                        return 0;
+                        return {};
                     continue;
                 }
                 if (v.type!=ZYDIS_OPERAND_TYPE_MEMORY) continue;
-                if (v.actions&ZYDIS_OPERAND_ACTION_MASK_WRITE) return 0;
+                if (v.actions&ZYDIS_OPERAND_ACTION_MASK_WRITE) return {};
                 if (!frame_slot(v,op.ins.address_width) || v.mem.base!=ZYDIS_REGISTER_RSP ||
-                    v.mem.disp.value>=40 || v.mem.disp.value+v.size/8<=32) continue;
-                if (op.ins.mnemonic==ZYDIS_MNEMONIC_MOV && j==1 && v.mem.disp.value==32 &&
-                    op.ops[0].type==ZYDIS_OPERAND_TYPE_REGISTER && bit(op.ops[0].reg.value)) return v.size;
-                return 0;
+                    v.mem.disp.value>=offset+8 || v.mem.disp.value+v.size/8<=offset) continue;
+                if (j!=1 || v.mem.disp.value!=offset || op.ops[0].type!=ZYDIS_OPERAND_TYPE_REGISTER ||
+                    (v.size!=32 && v.size!=64 && v.size!=128)) return {};
+                if (op.ins.mnemonic==ZYDIS_MNEMONIC_MOV && bit(op.ops[0].reg.value) &&
+                    full(op.ops[0].reg.value)!=ZYDIS_REGISTER_RSP) return {v.size,false};
+                if (xmm_load_copy(op.ins,op.ops)) return {v.size,true};
+                return {};
             }
         }
-        return 0;
+        return {};
     }
 
     // Follow bytes through physical copies. A same-register copy is
@@ -1296,6 +1324,8 @@ public:
     struct Setup {
         unsigned supplied=0,full_writes=0,modified=0;
         std::int64_t low=INT64_MAX,high=0,base=INT64_MAX;
+        const FunctionOp *spill=nullptr;
+        bool later_store=false;
         bool complete(unsigned count) const {
             return supplied==(1u<<count)-1 && (!high || (base<=low && high-base<=8));
         }
@@ -1303,7 +1333,7 @@ public:
     // Only writes to a local buffer passed by address may extend beyond
     // the home space. Keep this information separate for each predecessor.
     bool setup_step(const FunctionOp &op,const CallInputs &layout,bool trial,Setup &writes) const {
-        auto &[supplied,full_writes,modified,low,high,base]=writes;
+        auto &[supplied,full_writes,modified,low,high,base,spill,later_store]=writes;
         const auto args=slots(image);
         const auto &ins=op.ins;
         if (address_hint(ins)) return true;
@@ -1316,7 +1346,10 @@ public:
             (m==ZYDIS_MNEMONIC_AND || m==ZYDIS_MNEMONIC_OR || m==ZYDIS_MNEMONIC_XOR) &&
             op.ops[0].type==ZYDIS_OPERAND_TYPE_MEMORY && op.ops[1].type==ZYDIS_OPERAND_TYPE_IMMEDIATE &&
             op.ops[0].mem.index==ZYDIS_REGISTER_NONE && op.ops[0].mem.base!=ZYDIS_REGISTER_RBP &&
-            win64_nonvolatile_gpr(op.ops[0].mem.base)) return true;
+            win64_nonvolatile_gpr(op.ops[0].mem.base)) {
+            later_store=true;
+            return true;
+        }
         // Jcc only reads flags on this fallthrough. LOOP also writes
         // the count register, which may be the first argument.
         if (ins.meta.category==ZYDIS_CATEGORY_COND_BR && ins.raw.imm[0].is_relative &&
@@ -1363,11 +1396,13 @@ public:
                     return false;
                 if (off+dst.size/8>32) {
                     if (off<40) return false;
+                    spill=high || later_store ? nullptr : &op;
                     low=std::min(low,off);
                     high=std::max(high,off+dst.size/8);
                 }
             } else if (!win64_nonvolatile_gpr(dst.mem.base) || dst.mem.base==ZYDIS_REGISTER_RBP ||
                        dst.mem.index!=ZYDIS_REGISTER_NONE) return false;
+            later_store=true;
             return true;
         }
         if (dst.type!=ZYDIS_OPERAND_TYPE_REGISTER || !bit(dst.reg.value) ||
@@ -1460,9 +1495,18 @@ public:
                 if (!falls) return false;
                 const auto &[ip,op]=*--at;
                 const auto &ins=op.ins;
-                if (ins.meta.category==ZYDIS_CATEGORY_CALL)
-                    return ip!=call->first && writes.complete(layout.count) && ins.meta.branch_type==ZYDIS_BRANCH_TYPE_NEAR &&
-                        !op.linked() && !op.no_return && (!op.direct || *op.direct!=ip+ins.length);
+                if (ins.meta.category==ZYDIS_CATEGORY_CALL) {
+                    if (ip==call->first || ins.meta.branch_type!=ZYDIS_BRANCH_TYPE_NEAR ||
+                        op.linked() || op.no_return || (op.direct && *op.direct==ip+ins.length)) return false;
+                    if (writes.complete(layout.count)) return true;
+                    // Only a full register setup after a real reset can
+                    // use a paired spill above the fifth slot. The callee
+                    // must exclude stack reads even with an opaque call.
+                    return trial && layout.closed_stack && roots.empty() && !code.windowed &&
+                        !code.fragment && !code.overlap && writes.spill &&
+                        writes.supplied==(1u<<layout.count)-1 &&
+                        stack_reload(call,writes.low).matches(*writes.spill);
+                }
                 // A first call has no local reset. A separately verified
                 // reset can corroborate an explicit, straight-line setup
                 // beginning at a private, aligned Win64 allocation.
@@ -1626,13 +1670,13 @@ bool CallDefinitions::other_preparation(Iter at,const CallInputs &layout,std::sp
         unsigned used=0,covered=0,changed_pointers=0;
         unsigned stack_needed=0,vectors_needed=0;
         bool stack_read=false,stack_write=false,stack_address=false;
-        bool spill_blocked=false;
+        bool spill_blocked=false,upper_written=false;
         bool conflict() const { return stack_needed || vectors_needed || (stack_write && !stack_address); }
     };
     unsigned stack_count=0;
     while (stack_count<layout.stack.size() && layout.stack[stack_count]) ++stack_count;
     const auto first=sysv ? 0 : 32+8*int(stack_count);
-    std::optional<unsigned> reload;
+    std::optional<Reload> reload;
     const bool spills=stack && layout.closed_stack && !layout.bounded_body && !layout.caller_trial &&
         !padded_extent && !code.overlap && !code.windowed && !code.fragment;
     unsigned work=follow_branches ? branch_preparation_budget : preparation_budget;
@@ -1740,19 +1784,17 @@ bool CallDefinitions::other_preparation(Iter at,const CallInputs &layout,std::sp
                             flow.stack_needed&=~(1u<<slot);
                         }
                     }
+                    if (write && spills && offset>=40 && offset<48) flow.upper_written=true;
                     if (write && spills && offset<40 && offset+v.size/8>32) {
-                        const bool save=!flow.spill_blocked && offset==32 && (v.size==32 || v.size==64) &&
-                            n==0 && op.ins.mnemonic==ZYDIS_MNEMONIC_MOV &&
-                            op.ops[1].type==ZYDIS_OPERAND_TYPE_REGISTER && bit(op.ops[1].reg.value) &&
-                            full(op.ops[1].reg.value)!=ZYDIS_REGISTER_RSP &&
-                            !win64_nonvolatile_gpr(full(op.ops[1].reg.value));
+                        const bool save=!flow.spill_blocked && offset==32 && n==0 &&
+                            (v.size==32 || v.size==64 || (v.size==128 && !flow.upper_written));
                         flow.spill_blocked=true;
                         // A reload alone does not exclude a fifth argument.
                         // Keep both physical moves and relax only this store
                         // when the callee also ruled out stack inputs.
                         if (save) {
-                            if (!reload) reload=stack_reload(at);
-                            if (*reload==v.size) continue;
+                            if (!reload) reload=stack_reload(at,32);
+                            if (reload->matches(op)) continue;
                         }
                     }
                     if (padded_extent) {

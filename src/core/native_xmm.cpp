@@ -241,11 +241,17 @@ unsigned xmm_scalar_result_bits(const ZydisDecodedInstruction &ins) {
     default:return 0;
     }
 }
-bool xmm_store_copy(const ZydisDecodedInstruction &ins,const ZydisDecodedOperand *ops) {
-    if (ins.operand_count_visible!=2 || ops[0].type!=ZYDIS_OPERAND_TYPE_MEMORY ||
-        ops[1].type!=ZYDIS_OPERAND_TYPE_REGISTER || xmm_id(ops[1].reg.value)<0 || masked(ins)) return false;
+static bool memory_copy(const ZydisDecodedInstruction &ins,const ZydisDecodedOperand *ops,unsigned memory) {
+    if (ins.operand_count_visible!=2 || ops[memory].type!=ZYDIS_OPERAND_TYPE_MEMORY ||
+        ops[1-memory].type!=ZYDIS_OPERAND_TYPE_REGISTER || xmm_id(ops[1-memory].reg.value)<0 || masked(ins)) return false;
     const auto form=shape(ins.mnemonic,ins.meta.category).form;
     return form==ScalarMove || form==Low || form==Copy || form==LowHalf;
+}
+bool xmm_store_copy(const ZydisDecodedInstruction &ins,const ZydisDecodedOperand *ops) {
+    return memory_copy(ins,ops,0);
+}
+bool xmm_load_copy(const ZydisDecodedInstruction &ins,const ZydisDecodedOperand *ops) {
+    return memory_copy(ins,ops,1);
 }
 bool xmm_full_copy(const ZydisDecodedInstruction &ins) {
     return shape(ins.mnemonic,ins.meta.category).form==Copy && !masked(ins);

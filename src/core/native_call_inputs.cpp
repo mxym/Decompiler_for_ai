@@ -908,6 +908,7 @@ struct Probe {
     bool open_tail=false;
     bool bounded_callee=false;
     bool stack_argument_address=false;
+    bool shared_stack=false;
     unsigned stored_inputs=0;
     unsigned direct_stores=0;
     unsigned returned_inputs=0;
@@ -2175,6 +2176,7 @@ struct Probe {
                 s.frame_escaped=true;
                 expose_home(s);
             }
+            shared_stack|=tail || s.frame_escaped;
         }
         frame_only&=child.frame_only;
         const auto child_stores=mapped_origins(s,child.stored);
@@ -2737,8 +2739,12 @@ struct Probe {
             // later overwrite can still exclude their result on every
             // return. Unknown control flow cannot establish that fact.
             const bool complete=!uncertain_flow && !input_conflict && exit_seen;
-            inputs.closed_stack=!depth && !unix_abi && inputs.resolved && complete && normal_exit &&
-                !incomplete && !direct_tail && !open_tail && !unknown_jump && !bounded_callee &&
+            // An ordinary nested call in a private frame can leave a
+            // register suffix open without sharing our incoming slots.
+            // Never use that distinction across an escaped frame or tail.
+            const bool private_frame=inputs.caller_trial && !shared_stack && !shared_lifetime && !self_call;
+            inputs.closed_stack=!depth && !unix_abi && ((inputs.resolved && !incomplete) || private_frame) &&
+                complete && normal_exit && !direct_tail && !open_tail && !unknown_jump && !bounded_callee &&
                 !stack_argument_address && !stack_bytes;
             // On a bounded path, retain every directly observed store.
             // Two nested summaries alone do not establish that a write
