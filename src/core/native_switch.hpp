@@ -63,7 +63,7 @@ std::optional<std::uint32_t> switch_base(const Image &image,std::uint32_t start,
     std::uint32_t load,unsigned base,const std::map<std::uint32_t,SwitchTable> *known=nullptr);
 std::optional<SwitchBound> switch_bound(const Image &image,std::uint32_t start,std::uint32_t end,
     std::uint32_t load,std::uint32_t jump,unsigned index,unsigned base,std::span<const std::uint32_t> targets,
-    const std::map<std::uint32_t,SwitchTable> *known=nullptr,bool probe=false);
+    const std::map<std::uint32_t,SwitchTable> *known=nullptr,bool probe=false,int checked=-1);
 using SwitchSequence = std::array<std::uint32_t,32>;
 constexpr std::uint32_t switch_entry_window = 1024;
 inline void note_switch_entry(std::map<std::uint32_t,SwitchTable> &tables, std::uint32_t target,

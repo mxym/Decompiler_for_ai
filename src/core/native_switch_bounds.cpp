@@ -1104,6 +1104,7 @@ struct Query {
     unsigned index,base;
     std::span<const std::uint32_t> targets;
     bool ordered=true;
+    int checked=-1;
 };
 
 // A taken edge can land on MOVZX esi,ax immediately before JMP [rsi*8+...].
@@ -1131,7 +1132,8 @@ bool copied_bound(const Image &image,std::uint32_t dest,std::uint32_t load,unsig
 template<class S>
 std::optional<SwitchBound> walk_once(const Image &image,std::uint32_t start,std::uint32_t end,
                                     const Tables *known,const Query &query,bool &retry) {
-    const auto [goal,load,jump,index,base,targets,ordered]=query;
+    const auto [goal,load,jump,index,base,targets,ordered,checked]=query;
+    const bool copied=checked>=0;
     const bool closing=goal==Goal::Closure;
     const bool probing=goal==Goal::Base || goal==Goal::Probe;
     if (end<=start || end-start>192*1024 || index>=16 || base>fixed_switch_base) return {};
@@ -1147,8 +1149,12 @@ std::optional<SwitchBound> walk_once(const Image &image,std::uint32_t start,std:
         owner=image.export_window(start);
     }
     if (!owner || owner->first!=start || owner->second!=end) return {};
-    struct Point { S state; bool queued; unsigned revisits=0; };
+    struct Point { S state; std::uint32_t ip; bool queued; unsigned revisits=0; };
     std::vector<int> positions(end-start,-1);
+    // During a copied-selector probe keep paths lacking the base in a
+    // separate partition. A later LEA can move them back into the main
+    // set. The final bound and closure always merge every path as usual.
+    std::vector<int> uninitialized(copied ? end-start : 0,-1);
     std::vector<Point> points;
     // Even a probe can traverse thousands of predecessors in a large
     // function. Reserve a fraction of the likely graph to avoid moving
@@ -1163,7 +1169,7 @@ std::optional<SwitchBound> walk_once(const Image &image,std::uint32_t start,std:
     FunctionRegions regions{image,*owner,!leaf};
     auto include=[&](std::int64_t dest) {
         if (dest>=start && dest<end) return true;
-        if (!image.is_elf() || dest<0 || dest>=image.pe.image_size) return false;
+        if (copied || !image.is_elf() || dest<0 || dest>=image.pe.image_size) return false;
         const auto old=regions.pieces.size();
         const auto span=regions.locate(static_cast<std::uint32_t>(dest),true);
         if (!span.second) return false;
@@ -1195,12 +1201,12 @@ std::optional<SwitchBound> walk_once(const Image &image,std::uint32_t start,std:
     auto enqueue=[&](std::uint32_t ip,const S &state,bool backward=false) {
         const auto at=offset(ip);
         if (at>=positions.size()) { partial=true; return; }
-        auto &id=positions[at];
+        auto &id=copied && base_rva(state.regs)==unknown_rva ? uninitialized[at] : positions[at];
         if (id<0) {
             if (rejoined || points.size()>=65536) { partial=true; return; }
             id=static_cast<int>(points.size());
-            points.push_back({state,true});
-            work.push_back(ip);
+            points.push_back({state,ip,true});
+            work.push_back(id);
         } else {
             auto &p=points[id];
             const unsigned rows=ordered ? static_cast<unsigned>(targets.size()) : 0;
@@ -1208,7 +1214,7 @@ std::optional<SwitchBound> walk_once(const Image &image,std::uint32_t start,std:
             p.revisits+=backward;
             if (!p.queued) {
                 p.queued=true;
-                work.push_back(ip);
+                work.push_back(id);
             }
         }
     };
@@ -1258,14 +1264,21 @@ std::optional<SwitchBound> walk_once(const Image &image,std::uint32_t start,std:
         }
         if (!fuel--) return {};
         if (closing && partial) { retry=conditional; return {}; }
-        const auto ip=work[cursor];
+        auto &point=points[work[cursor]];
+        const auto ip=point.ip;
         const auto at=offset(ip);
-        auto &point=points[positions[at]];
         point.queued=false;
         auto s=point.state;
         if (!closing && ip==load) {
             // Merging may lose the base or weaken a bound, never recover it.
             const auto address=base_rva(s.regs);
+            if constexpr (std::is_same_v<S,ExtendedState>) {
+                if (copied) {
+                    if (address==unknown_rva) continue;
+                    if (s.compare.reg!=checked || s.compare.width!=32 || !(s.aliases(index)&(1u<<checked)))
+                        return {};
+                }
+            }
             if (address==unknown_rva) { retry=candidate; return {}; }
             if (goal==Goal::Base) return SwitchBound{address,0,true};
             if (s.regs[index].maximum>=65536) { retry=candidate; return {}; }
@@ -1484,6 +1497,7 @@ std::optional<SwitchBound> walk_once(const Image &image,std::uint32_t start,std:
         }
         return SwitchBound{};
     }
+    if (copied) return {};
     const auto id=positions[offset(load)];
     if (id<0 || positions[offset(jump)]<0) return {};
     const auto &regs=points[id].state.regs;
@@ -1552,7 +1566,15 @@ std::optional<std::uint32_t> switch_base(const Image &image,std::uint32_t start,
 
 std::optional<SwitchBound> switch_bound(const Image &image,std::uint32_t start,std::uint32_t end,
     std::uint32_t load,std::uint32_t jump,unsigned index,unsigned base,std::span<const std::uint32_t> targets,
-    const Tables *known,bool probe) {
+    const Tables *known,bool probe,int checked) {
+    if (checked>=0) {
+        if (!probe || checked>=16 || base>=16 || !targets.empty() || end-start>16*1024) return {};
+        // Use only direct predecessors here, independent of other proposed
+        // tables. The caller must keep the result provisional.
+        bool retry=false;
+        return walk_once<ExtendedState>(image,start,end,nullptr,
+            {Goal::Probe,load,jump,index,base,{},true,checked},retry);
+    }
     return walk(image,start,end,known,{probe ? Goal::Probe : Goal::Bound,load,jump,index,base,targets});
 }
 

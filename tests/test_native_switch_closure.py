@@ -24,7 +24,61 @@ def emit(data, at, code):
     data[0x200 + at:0x200 + at + len(raw)] = raw
 
 
+def copied_selector(exe, root):
+    # The compare and the actual table index are different registers.
+    # Neither the copy nor the base definition is in the dispatch block.
+    def sample(copy="41 89 ca", alternate="eb 0e"):
+        data = fixture()
+        emit(data, 0, "85 d2 74 0c 4c 8d 05 f5 0f 00 00 " + copy + " eb 10")
+        emit(data, 0x10, alternate)
+        emit(data, 0x20, "83 f9 02 77 3b 4b 63 04 90 4c 01 c0 ff e0")
+        for n, at in enumerate((0x40, 0x48, 0x50, 0x60), 1):
+            emit(data, at, f"b8 {n:02x} 00 00 00 c3")
+        struct.pack_into("<iii", data, 0x400, 0x1040-0x2000, 0x1048-0x2000, 0x1050-0x2000)
+        return data
+
+    def inspect(data, state):
+        path = root / "copies.exe"
+        path.write_bytes(data)
+        cmd = b"explain entry 64\nfunction-asm entry 64\nxref 1050\nexplain 102c[*] 8\n"
+        raw = subprocess.check_output([exe, path, "--session", "--gpu=off"], input=cmd,
+            env=dict(os.environ, DFA_CACHE=str(root / "cache")), timeout=20)
+        brief, listing, refs, cases = map(json.loads, raw.splitlines())
+        text = str(brief["lines"])
+        assert ("switch (r10 at +0x1025)" in text) == (state == "full"), brief
+        assert ("possible targets (r10 at +0x1025)" in text) == (state == "path"), brief
+        assert "default:" not in text, brief
+        assert ("partial" in listing["scope"]) == (state != "full"), listing
+        arms = {0x1040, 0x1048, 0x1050}
+        reached = arms & {row["rva"] for row in listing["lines"]}
+        assert reached == (set() if state == "none" else arms), listing
+        assert [row["rva"] for row in refs["lines"]] == ([0x102c] if state == "full" else []), refs
+        if state != "none":
+            assert [line["rva"] for line in cases["lines"]] == sorted(arms), cases
+            assert ("possible" in cases["scope"]) == (state == "path"), cases
+
+    both = sample(alternate="4c 8d 05 e9 0f 00 00 41 89 ca eb 04")
+    inspect(both, "full")
+    # No base on one path. Swapping branch order cannot turn the
+    # surviving evidence into a definitive xref or a default case.
+    inspect(sample(), "path")
+    swapped = both.copy()
+    emit(swapped, 4, "eb 1a")
+    inspect(swapped, "path")
+    for copy in ("49 89 ca", "41 89 d2"):  # uncleared high half, unrelated register
+        inspect(sample(copy), "none")
+    for at, change in ((0x48, "41 89 d2 eb d3"), (0x48, "45 31 c0 eb d3"),  # back edges
+                       (0x13, "09 10 00 00"), (0x17, "41 89 d2")):  # different base or selector
+        damaged = both.copy()
+        emit(damaged, at, change)
+        inspect(damaged, "none")
+    invalid = sample()
+    struct.pack_into("<i", invalid, 0x404, 0)  # destination in the slot array
+    inspect(invalid, "none")
+
+
 def run(exe, root):
+    copied_selector(exe, root)
     path = root / "loops.exe"
 
     def check(data, valid=True, interrupt=False):

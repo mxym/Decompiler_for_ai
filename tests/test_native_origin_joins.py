@@ -223,6 +223,25 @@ def check_partial_paths(exe, path):
     explicit, = session(exe, path, "origin 1009,rcx 12 0 1009")
     assert not explicit["lines"], explicit
 
+    # Two direct writes survive an unrelated open exit. Check both a
+    # diamond and a loop whose exit follows the join by one more block.
+    for tail, writers in (("85d2 7407 b901000000 eb05 b902000000 c3", [0x100a, 0x1011]),
+                          ("b901000000 ffca 7407 b902000000 ebf5 c3", [0x1006, 0x100f])):
+        data, _ = program([bytes.fromhex("85f6 7502 ffe0 " + tail)])
+        path.write_bytes(data)
+        command = "origin 1016,ecx"
+        first, second, all_rows = after_body(exe, path, "explain entry", command + " 1", command + " 1 1", command)
+        assert first["limited"] and not second["limited"] and first["lines"] + second["lines"] == all_rows["lines"]
+        assert [line["rva"] for line in all_rows["lines"]] == writers, all_rows
+        assert all(line["text"].startswith("via +") for line in all_rows["lines"]), all_rows
+        assert "known incoming edges" in all_rows["scope"] and "partial: unresolved indirect jump" in all_rows["scope"]
+        # The second arm writes EDX instead. Do not claim that ECX has
+        # just the remaining definition or infer an incoming argument.
+        data[0x200 + writers[1] - 0x1000] = 0xba
+        path.write_bytes(data)
+        unresolved, = session(exe, path, command)
+        assert not unresolved["lines"], unresolved
+
 
 def check_leaf_loops(exe, path):
     caller = bytes.fromhex("b9 2a000000 ba 15000000 e8 01000000 c3")

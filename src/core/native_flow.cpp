@@ -1143,11 +1143,14 @@ std::optional<NativeAnswer> loop_origin(const Graph &g,const Image &image,unsign
     return {};
 }
 
-// Replay short, complete predecessor paths. Keep each register operand and
-// stack slot paired with the writes on its own incoming edge.
+// Replay short predecessor paths. Keep each operand paired with the writes
+// on its own incoming edge. For an incomplete graph, use only direct
+// predecessors, without assuming their entry state or crossing a jump table.
+enum class JoinKind { Operands, Stack, Direct };
 std::optional<NativeAnswer> joined_paths(const Graph &g,const Image &image,unsigned join,std::uint32_t entry,
                                         std::uint32_t use,std::string_view reg,std::span<const std::uint32_t> tail,
-                                        bool known_entry,unsigned limit,bool stack) {
+                                        bool known_entry,unsigned limit,JoinKind kind) {
+    const bool direct=kind==JoinKind::Direct;
     const auto pred=g.predecessors(join);
     const auto entry_block=g.block_at(entry);
     if (entry_block==missing || join==entry_block || g.external(join) || pred.size()<2 || pred.size()>4) return {};
@@ -1157,15 +1160,21 @@ std::optional<NativeAnswer> joined_paths(const Graph &g,const Image &image,unsig
     std::string vector_part;
     std::vector<std::uint32_t> code;
     for (auto id : pred) {
-        if (!single_path(g,id,entry_block,true,code) || code.size()+tail.size()>128) return {};
+        if (direct) {
+            const auto &edge=g.blocks[id];
+            if ((edge.taken!=join && edge.fall!=join) || edge.last-edge.first+1+tail.size()>128) return {};
+            code.clear();
+            for (auto i=edge.first;i<=edge.last;++i) code.push_back(g.code.ops[i].ip);
+        } else if (!single_path(g,id,entry_block,true,code) || code.size()+tail.size()>128) return {};
         code.insert(code.end(),tail.begin(),tail.end());
         OriginScan scan(g.origin);
         // Compare the original roles on every path. Combining two operands
         // beforehand can hide the only row identifying a predecessor.
         scan.context.separate_inputs=true;
-        auto source=local_query(image,NativeMode::Origin,entry,use,reg,UINT32_MAX,code,known_entry,&scan);
-        if (!source.error.empty()) return {};
+        auto source=local_query(image,NativeMode::Origin,entry,use,reg,UINT32_MAX,code,known_entry && !direct,&scan);
+        if (!source.error.empty() || (direct && source.lines.empty())) return {};
         unresolved|=scan.uncertain || !scan.pending.empty() || !scan.xmm_pending.empty();
+        if (direct) unresolved|=scan.stack_read.has_value() || scan.needs_stack_path || scan.needs_operand_paths;
         if (reg.starts_with("xmm")) vector_part=source.scope.substr(0,source.scope.find(';'));
         assumptions.merge(scan.assumptions);
         paths.push_back(std::move(source.lines));
@@ -1185,8 +1194,9 @@ std::optional<NativeAnswer> joined_paths(const Graph &g,const Image &image,unsig
     for (const auto &rows : paths) shortest=std::min(shortest,rows.size());
     while (suffix<shortest-prefix && common(suffix,true)) ++suffix;
     NativeAnswer out;
-    out.scope=vector_part.empty() ? (stack ? "stack definitions at control-flow join" : "operand definitions at control-flow join")
-                                  : vector_part+"; definitions at control-flow join";
+    if (!vector_part.empty()) out.scope=vector_part+"; ";
+    else if (!direct) out.scope=kind==JoinKind::Stack ? "stack " : "operand ";
+    out.scope+=direct ? "known incoming edges" : "definitions at control-flow join";
     if (unresolved) out.scope+="; additional sources unresolved";
     assumptions.note(out,image);
     auto append=[&](NativeLine row) {
@@ -2688,11 +2698,17 @@ static std::optional<NativeAnswer> incoming_path(const Image &image,const Graph 
         for (auto i=p.last+1;i>p.first && begin;) history[--begin]=ops[--i].ip;
         block=pred;
     }
-    if (edge==missing) return {};
+    // The last definition can be different on the first visit and on a
+    // loop back edge. Require a real writer on each direct predecessor.
+    const auto joined=[&] {
+        return joined_paths(g,image,block,range.start,target,reg,history.subspan(begin),false,limit,JoinKind::Direct);
+    };
+    if (edge==missing) return joined();
     OriginScan scan(g.origin);
     scan.expand_returns=true;
     auto out=local_query(image,NativeMode::Origin,range.start,target,reg,limit,history.subspan(begin),entry,&scan);
-    if (!out.error.empty() || out.lines.empty()) return {};
+    if (!out.error.empty()) return {};
+    if (out.lines.empty()) return joined();
     constexpr std::string_view common="known predecessor path";
     const auto via="via +0x"+hex_rva(edge);
     if (out.scope.starts_with(common)) out.scope.replace(0,common.size(),via);
@@ -2794,7 +2810,7 @@ static NativeAnswer local_evidence(const Image &image,Graph &g,FlowRange range,s
         g.code.partial.empty() && !g.code.overlapping && !g.code.resume;
     auto result=local_query(image,mode,range.start,target,reg,limit,
                             std::span(history).subspan(begin),function_entry && reached,&source);
-    if (!walk && function_entry && result.error.empty() && result.lines.empty() && !reached && !join && begin) {
+    if (!walk && function_entry && result.error.empty() && result.lines.empty() && !reached && begin) {
         if (auto path=incoming_path(image,g,range,block,target,reg,limit,history,begin)) {
             annotate(*path);
             return std::move(*path);
@@ -2802,7 +2818,7 @@ static NativeAnswer local_evidence(const Image &image,Graph &g,FlowRange range,s
     }
     if (join && walk && (source.needs_stack_path || source.needs_operand_paths || !source.xmm_pending.empty())) {
         if (auto paths=joined_paths(g,image,block,range.start,target,reg,std::span(history).subspan(begin),
-                                    function_entry,limit,source.needs_stack_path)) {
+                                    function_entry,limit,source.needs_stack_path ? JoinKind::Stack : JoinKind::Operands)) {
             result=std::move(*paths);
             source.pending={};
             source.xmm_pending.clear();

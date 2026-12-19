@@ -529,6 +529,7 @@ struct BoundQuery {
     std::uint32_t load,jump;
     unsigned index,base;
     bool probe;
+    int checked;
     std::vector<std::uint32_t> rows;
     std::optional<SwitchBound> result;
 };
@@ -952,16 +953,16 @@ std::optional<SwitchTable> resolve(const Image &image, Window w, std::uint32_t s
     // Query at the first indexed read, before MOVZX can replace the
     // selector or the following LEA reuses its base for a second table.
     const auto bound_ip=w[selector_load].ip;
-    auto bounds=[&](std::span<const std::uint32_t> targets,bool probe=false) {
+    auto bounds=[&](std::span<const std::uint32_t> targets,bool probe=false,int checked=-1) {
         const unsigned subscript=ZydisRegisterGetId(selector_reg);
         const unsigned origin=fixed && !remap ? fixed_switch_base : ZydisRegisterGetId(selector_base);
         for (const auto &q:queries) {
             if (q.load==bound_ip && q.jump==w[jump].ip && q.index==subscript && q.base==origin && q.probe==probe &&
-                std::equal(q.rows.begin(),q.rows.end(),targets.begin(),targets.end())) return q.result;
+                q.checked==checked && std::equal(q.rows.begin(),q.rows.end(),targets.begin(),targets.end())) return q.result;
         }
-        auto result=switch_bound(image,start,end,bound_ip,w[jump].ip,subscript,origin,targets,known,probe);
+        auto result=switch_bound(image,start,end,bound_ip,w[jump].ip,subscript,origin,targets,known,probe,checked);
         if (targets.size()<=256)
-            queries.push_back({bound_ip,w[jump].ip,subscript,origin,probe,{targets.begin(),targets.end()},result});
+            queries.push_back({bound_ip,w[jump].ip,subscript,origin,probe,checked,{targets.begin(),targets.end()},result});
         return result;
     };
     // A taken JB/JBE may enter an isolated table block. Its fall-through
@@ -1135,12 +1136,20 @@ std::optional<SwitchTable> resolve(const Image &image, Window w, std::uint32_t s
                 const auto check=value_before(w,compare,cmp.a.reg.value,low(cmp.a.size),first);
                 const auto subscript=value_before(w,selector_load,selector_reg,low(cmp.a.size),first);
                 separate=check!=subscript;
-                if (separate && (!fixed || check.definition>=0 || subscript.definition>=0)) return {};
+                const bool copied=separate && relative32 && same_base && !remap && cmp.a.size==32;
+                if (separate && ((!fixed && !copied) || check.definition>=0 || subscript.definition>=0)) return {};
                 // In a large function with several tables the local CMP
                 // already gives the exact extent. Probe one incoming path
                 // here, then close all pending bounds together at the end.
                 needs_bound_proof=!shifted && repeated && !separate;
                 computed=bounds({},needs_bound_proof);
+                // A path which bypasses the base definition must not hide
+                // an independently checked copy on another path. Only the
+                // case graph can recheck all entries and promote this probe.
+                if (!computed && copied && count<=256 && view==SwitchView::Cases) {
+                    computed=bounds({},true,ZydisRegisterGetId(cmp.a.reg.value));
+                    needs_bound_proof=true;
+                }
                 if (!computed || computed->maximum>=count || (separate && computed->maximum+1!=count)) return {};
                 if (remap && computed->base!=*shared_origin) return {};
             }
@@ -1394,6 +1403,9 @@ std::optional<SwitchTable> resolve(const Image &image, Window w, std::uint32_t s
         out.pointer_base=static_cast<std::uint32_t>(table);
         out.pointer_slots=slots;
     }
+    // An xref row cannot express a condition on which copy reached
+    // the load. Leave unclosed relative tables in the local case view.
+    if (view==SwitchView::Destinations && separate && !fixed && out.possible()) return {};
     if (view==SwitchView::Destinations) out.targets=std::move(starts);
     else group_aliases(out,starts);
     return out;
