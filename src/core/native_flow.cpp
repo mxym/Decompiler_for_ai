@@ -2030,13 +2030,15 @@ NativeAnswer FlowSession::calls(FlowRange range,unsigned limit,unsigned skip,con
         return static_cast<std::uint32_t>(std::lower_bound(ops.begin(),ops.end(),range.start,
             [](const auto &op,auto ip){return op.ip<ip;})-ops.begin());
     };
+    // A missing path in a PE function does not invalidate a decoded CALL.
+    // The next query rechecks the physical site and its primary extent.
+    if (range.end && *range.end>range.start && !fn.code.overlapping && !fn.code.resume &&
+        (fn.code.partial.empty() || !state->image.symbols))
+        out.direct_call_owner=(std::uint64_t(range.start)<<32)|*range.end;
     if (direct_only) {
         // The decoded relative target says where this CALL goes in the
         // file, including to a thunk. Do not resolve that thunk or expand callbacks.
         out.scope="reachable direct calls";
-        if (state->image.is_elf() && range.end && *range.end>range.start &&
-            !fn.code.overlapping && fn.code.partial.empty())
-            out.direct_call_owner=(std::uint64_t(range.start)<<32)|*range.end;
         if (!fn.code.partial.empty()) out.scope+="; partial: "+fn.code.partial;
         const auto context=!range.end && !fn.code.overlapping ? range.start : UINT32_MAX;
         for (std::uint32_t n=0,i=primary_call_order();n<ops.size();++n,++i) {
@@ -2581,9 +2583,15 @@ NativeAnswer FlowSession::body(FlowRange range, NativeMode mode, unsigned limit,
     const bool show=format.overview && mode==NativeMode::Explain && !skip && limit>=default_native_limit;
     if (show && !fn.outline) fn.outline=function_outline(state->image,code,range);
     const unsigned count=show ? static_cast<unsigned>(fn.outline->size()) : 0;
+    const bool focus=show && format.call_site!=UINT32_MAX && !code.overlapping && !code.resume &&
+        (!state->image.symbols || (code.partial.empty() && code.switches.empty())) &&
+        range.end && !code.ops.empty() &&
+        code.ops.front().ip>=range.start && code.ops.back().ip<*range.end;
     auto result=state->body_pages.page(state->image,range,fn.offsets,code.ops,code.switches,code.transfers,
-                                       code.labels,code.incoming,code.partial,mode,limit-count,skip,{count!=0,format.terse});
-    if (count && result.error.empty()) {
+                                       code.labels,code.incoming,code.partial,mode,limit-count,skip,
+                                       {count!=0,format.terse,focus ? format.call_site : UINT32_MAX,
+                                        format.direct_ref_target},count);
+    if (count && result.error.empty() && !result.selected_page_skip) {
         result.lines.insert(result.lines.begin(),fn.outline->begin(),fn.outline->end());
         result.outline_rows=count;
     }

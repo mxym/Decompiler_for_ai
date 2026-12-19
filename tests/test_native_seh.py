@@ -300,6 +300,54 @@ def check(exe, root):
         wrong[0x445] = 0x62
         assert "push" in text(query(wrong, "explain entry")[0])
 
+    # Two distinct protected calls can reach the same out-of-line cleanup.
+    # The last explanation page lists its single physical call exactly
+    # once. Neither the normal assembly nor a fragment acquires this edge.
+    data = isolated_cleanup()
+    data[0x211:0x220] = bytes.fromhex("e8 8a000000 8b 44 24 20 48 83 c4 30 5b c3")
+    data[0x220:0x22b] = bytes.fromhex("e8 8b000000 ff 15 95120000")
+    data[0x44c:0x458] = bytes.fromhex("ff ff 01 08 0c 05 20 00 11 05 20 00")
+    whole, asm, fragment, again = query(data, "explain entry 100", "function-asm entry 100",
+                                        "explain entry 100 0 1005", "explain entry 100")
+    assert whole == again and text(whole).count("EH call +0x10b0") == 1, whole
+    assert targets(whole)[-1] == 0x1020 and 0x1020 not in targets(asm), (whole, asm)
+    assert "fragment" in fragment["scope"] and "EH " not in text(fragment), fragment
+    offset = len(text(whole).splitlines()) - 1
+    lead, tail, direct = query(data, f"explain entry {offset}", "next", f"explain entry 1 {offset}")
+    assert lead["next_skip"] == offset and tail == direct and not tail["limited"], (lead, tail, direct)
+    assert tail["lines"] == whole["lines"][-1:]
+    compact, = run(exe, path, ["explain entry 100"], mode="--session-compact")
+    assert "EH " not in text(compact)
+    # A named, physically confirmed input carries useful evidence into
+    # the compact view. A second entry at the call bypasses the LEA.
+    known = data.copy()
+    known[0x220:0x230] = bytes.fromhex("48 8d 4c 24 20 e8 86000000 ff 15 90120000")
+    name = b"_Z6finishPi"
+    struct.pack_into("<II", known, 0x8c, len(known), 1)
+    known += struct.pack("<IIIhHBBI", 0, 4, 0xb0, 1, 0x20, 2, 0, 5+len(name)) + name + b"\0"
+    for pad, argument in ((0x20, "rsp+32"), (0x25, "rcx")):
+        known[0x456] = pad
+        path.write_bytes(known)
+        compact, = run(exe, path, ["explain entry 100"], mode="--session-compact")
+        assert targets(compact)[-1] == 0x1025 and f"EH finish({argument})" in text(compact), compact
+    # An echoed pointer that was written through can be hidden result
+    # storage. A proved input remains useful, without a guessed signature.
+    known[0x2b0:0x2b7] = bytes.fromhex("ff 41 10 48 89 c8 c3")
+    for move, value in (("90 90 48 89 d9", "rbx"), ("48 8b 4c 24 20", "[rsp+32]")):
+        known[0x220:0x225] = bytes.fromhex(move)
+        for pad in (0x20, 0x25):
+            known[0x456] = pad
+            path.write_bytes(known)
+            compact, = run(exe, path, ["explain entry 100"], mode="--session-compact")
+            assert "EH finish(" not in text(compact), compact
+            if pad == 0x20:
+                assert f"[in rcx={value}]" in text(compact), compact
+            else:
+                assert "EH " not in text(compact), compact
+    # A table entry entering the middle of another pad's CALL is invalid.
+    data[0x456] = 0x21
+    assert "EH " not in text(query(data, "explain entry 100")[0])
+
     # The same stack layout is insufficient if the landing pad overlaps
     # a normal instruction, inside or at its first byte, or a catch exists.
     for pos in (0x01, 0x05, 0x07, 0x0c, 0x0d, 0x11, 0x1a):

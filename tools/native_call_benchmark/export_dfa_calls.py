@@ -178,8 +178,9 @@ class CallAnchors:
 
 
 class Session:
-    def __init__(self, executable, binary, error_log):
-        self.process = subprocess.Popen([str(executable), str(binary), "--session", "--gpu=off"],
+    def __init__(self, executable, binary, error_log, compact=False):
+        mode = "--session-compact" if compact else "--session"
+        self.process = subprocess.Popen([str(executable), str(binary), mode, "--gpu=off"],
                                         stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=error_log)
 
     def query(self, entry, limit, skip):
@@ -300,12 +301,12 @@ def get_function(session, anchors, entry, diagnostics):
     return [entry, state, raw, "\n".join(text), rendered]
 
 
-def export(executable, binary, entries, output, unique_export_names=False):
+def export(executable, binary, entries, output, unique_export_names=False, compact=False):
     anchors = CallAnchors(binary, unique_names=unique_export_names)
     diagnostics = Counter()
     temporary = output.with_suffix(output.suffix + ".tmp")
     with output.with_suffix(".stderr.log").open("wb") as error_log:
-        session = Session(executable, binary, error_log)
+        session = Session(executable, binary, error_log, compact)
         try:
             with temporary.open("w", encoding="utf-8") as result:
                 for entry in entries:
@@ -326,9 +327,11 @@ def main():
     cli.add_argument("output", type=Path)
     cli.add_argument("--unique-export-names", action="store_true",
                      help="Attribute exact public PE export names to their independently decoded E8 targets")
+    cli.add_argument("--session-compact", action="store_true", help="Score the AI session body")
     args = cli.parse_args()
     export(args.executable.resolve(strict=True), args.binary.resolve(strict=True),
-           json.loads(args.entries.read_text(encoding="utf-8")), args.output, args.unique_export_names)
+           json.loads(args.entries.read_text(encoding="utf-8")), args.output, args.unique_export_names,
+           args.session_compact)
 
 
 if __name__ == "__main__":

@@ -69,7 +69,11 @@ struct Graph {
         if (text.empty()) text=branch_expression(image,code,row(i),take,input);
         return text;
     }
-    struct Compound { std::string expr[2]; bool saved=false; };
+    struct Compound {
+        std::string expr[2];
+        bool saved=false;
+        std::vector<std::uint32_t> calls;
+    };
     std::vector<Compound> predicates;
     struct Dispatch {
         unsigned tail;
@@ -570,6 +574,16 @@ struct Graph {
                 }
                 if (pair.expr[1].empty()) continue;
                 if (project && !without_loads) without_loads.emplace(*this);
+                // Preserve the identities of all projected tests across
+                // merges and polarity changes. Only the chosen layout will
+                // publish them as anchors on a final row.
+                if (a.compound!=none) pair.calls=std::move(predicates[a.compound].calls);
+                if (b.compound!=none) {
+                    const auto &right=predicates[b.compound].calls;
+                    pair.calls.insert(pair.calls.end(),right.begin(),right.end());
+                }
+                if (const auto call=row(j).predicate_call(code,input);call!=UINT32_MAX)
+                    pair.calls.push_back(call);
                 if (a.compound==none) {
                     a.compound=static_cast<unsigned>(predicates.size());
                     predicates.push_back(std::move(pair));
@@ -2155,6 +2169,8 @@ struct Layout {
             case Item::Test: break;
             }
             const auto pair=g.steps[l.pos].compound;
+            if (pair!=none && g.steps[l.pos].kind==StepKind::Test && (l.chained || l.form!=Form::None))
+                for (auto site:g.predicates[pair].calls) body.project_call(r,site);
             if (l.item==Item::Test && !l.chained && (l.form==Form::If || l.form==Form::Taken) &&
                 i+4<lines.size() && lines[i+1].item==Item::Copy && lines[i+2].item==Item::Else &&
                 lines[i+3].item==Item::Copy && lines[i+4].item==Item::Close &&

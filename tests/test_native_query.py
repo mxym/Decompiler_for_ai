@@ -255,6 +255,100 @@ def check_distinct_direct_calls(exe, directory):
     assert [(r["rva"], r["text"]) for r in single["lines"]] == [(0x1004, "+0x1020"), (0x1009, "+0x1020")]
 
 
+def call_pages(exe, path, tmp, mode, *commands):
+    # Keep these fixtures separate from the single-index cache tests below.
+    env = dict(os.environ, DFA_CACHE=str(Path(tmp) / "direct-call-page-cache"))
+    result = subprocess.run([exe, path, mode, "--json", "--gpu=off"], env=env,
+                            input=("\n".join(commands)+"\n").encode(),
+                            capture_output=True, check=True, timeout=20)
+    assert not result.stderr, result.stderr
+    rows = [json.loads(line) for line in result.stdout.splitlines()]
+    assert len(rows) == len(commands), rows
+    prior = None
+    for row in rows:
+        if row.pop("scope_ref", None) == "prev":
+            assert prior is not None, row
+            row["scope"] = prior
+        prior = row.get("scope")
+    return rows
+
+
+def check_pe_call_pages(exe, tmp):
+    def updates(n):
+        return b"".join(bytes((0x83, 0xc0, i % 120+1, 0x89, 0x44, 0x24, 8)) for i in range(n))
+
+    # Exercise a cached small function, a page crossing the first 4096-op
+    # boundary, and a call in a later window, each with the same target twice.
+    for n in (22, 2044, 2055):
+        prefix = bytes.fromhex("48 83 ec 28 b9 0b000000")
+        middle = updates(n) + bytes.fromhex("b9 29000000")
+        tail = updates(25) + bytes.fromhex("48 83 c4 28 c3")
+        first = 0x1000 + len(prefix)
+        second = first + 5 + len(middle)
+        target = (second + 5 + len(tail) + 15) & ~15
+        def call(site):
+            return b"\xe8" + struct.pack("<i", target - site - 5)
+        code = prefix + call(first) + middle + call(second) + tail
+        data, entries = program([code, bytes.fromhex("8d 41 05 c3")])
+        assert entries == [0x1000, target]
+        path = Path(tmp) / f"direct-{n}.exe"
+        path.write_bytes(data)
+        for mode in ("--session", "--session-compact"):
+            def ask(*commands):
+                return call_pages(exe, path, tmp, mode, *commands)
+            listing, focused, after, home, head, plain = ask(
+                "calls direct:1000", "explain @2", "next", "explain 1000", "calls direct:1000", "explain @1")
+            assert listing == head and [x["rva"] for x in listing["lines"]] == [first, second]
+            assert home == plain and home != focused, (mode, n, home, focused)
+            assert any(f"{target:x}" in row["text"] and "41" in row["text"]
+                       for row in focused["lines"]), (n, focused)
+            start = focused["next_skip"] - 12
+            assert (start - home["next_skip"]) % 12 == 0 and start >= home["next_skip"]
+            assert ask(f"explain 1000 12 {start}", "next") == [focused, after], (n, focused, after)
+            refs = ask(f"xref call:{target:x}", "explain @2", "next")
+            assert refs[1:] == [focused, after], (n, refs)
+            if n == 22:
+                rows = ask("calls direct:1000", "explain @2 12", "calls direct:1000", "asm @2 1",
+                           "explain @1", "calls direct:1000", "explain @3", "explain @2")
+                assert rows[1] == rows[4] == rows[7] == home and "error" in rows[6], rows
+                assert rows[3]["lines"][0]["rva"] == second
+                assert ask("calls 1000", "explain @1")[1] == home
+
+    # The two calls collapse into a single short-circuit expression.
+    # Each origin must survive the merge. An unrelated indirect exit
+    # instead keeps both calls separate and the partial scope intact.
+    for exit_op in ("c3", "ff e0"):
+        code = bytearray.fromhex("48 83 ec 28")
+        def to(dst):
+            code.extend(b"\xe8" + struct.pack("<i", dst - 0x1000 - len(code) - 5))
+        to(0x1000)
+        code.extend(updates(16))
+        code.extend(bytes.fromhex("85 db 74 1d b9 29000000"))
+        to(0x1200)
+        code.extend(bytes.fromhex("84 c0 74 0f b9 2a000000"))
+        to(0x1210)
+        code.extend(bytes.fromhex("84 c0 74 01 90"))
+        code.extend(updates(19))
+        # A self-call late in the body has a linked destination.
+        to(0x1000)
+        code.extend(bytes.fromhex("48 83 c4 28 " + exit_op))
+        padding = 0x200 - ((len(code)+15) & ~15)
+        data, entries = program([code, b"\xcc"*padding, bytes.fromhex("8d 41 05 c3"), bytes.fromhex("8d 41 06 c3")])
+        assert entries[2:] == [0x1200, 0x1210]
+        path = Path(tmp) / f"predicate-{exit_op}.exe"
+        path.write_bytes(data)
+        rows = call_pages(exe, path, tmp, "--session-compact", "calls direct:1000", "explain @2",
+                          "calls direct:1000", "explain @3", "calls 1000", "explain @2",
+                          "xref 1210", "explain @1", "calls direct:1000", "explain @4")
+        assert rows[1] == rows[5] and rows[3] == rows[7], rows
+        assert "1200(" in rows[1]["lines"][0]["text"] and "1210(" in rows[3]["lines"][0]["text"], rows
+        assert "call +0x1000" in rows[9]["lines"][0]["text"] and not rows[9]["limited"], rows[9]
+        if exit_op == "c3":
+            assert rows[1] == rows[3] and "&&" in rows[1]["lines"][0]["text"], rows
+        else:
+            assert "partial" in rows[1]["scope"], rows
+
+
 def check_explain_direct_call_page(exe, tmp):
     from test_native_elf_split import framed, jump
 
@@ -281,22 +375,7 @@ def check_explain_direct_call_page(exe, tmp):
     path.write_bytes(data)
 
     def ask(mode,*commands):
-        # This fixture uses a separate disk index. Some generic cache
-        # assertions below intentionally expect one index for their image.
-        env = dict(os.environ, DFA_CACHE=str(Path(tmp) / "direct-call-page-cache"))
-        result=subprocess.run([exe,path,mode,"--json","--gpu=off"], env=env,
-                              input=("\n".join(commands)+"\n").encode(),
-                              capture_output=True,check=True,timeout=20)
-        assert not result.stderr,result.stderr
-        rows=[json.loads(line) for line in result.stdout.splitlines()]
-        assert len(rows)==len(commands),rows
-        prior=None
-        for row in rows:
-            if row.pop("scope_ref",None)=="prev":
-                assert prior is not None,row
-                row["scope"]=prior
-            prior=row.get("scope")
-        return rows
+        return call_pages(exe, path, tmp, mode, *commands)
 
     for mode in ("--session","--session-compact"):
         baseline,second,continuation,fragment=ask(mode,"explain 1000","next","next","explain 1000 12 0 1058")
@@ -480,6 +559,7 @@ def main():
         check_inline_assembly_scope(exe, tmp)
         check_distinct_direct_calls(exe, tmp)
         check_explain_direct_call_page(exe, tmp)
+        check_pe_call_pages(exe, tmp)
         check_explain_projected_e8_page(exe, tmp)
         check_focused_prior_copies(exe, tmp)
         check_explain_cases(exe, Path(tmp), program)

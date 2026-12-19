@@ -14,8 +14,8 @@ from test_native_query import image as pe_image
 from test_native_query import program
 
 
-def run(exe, path, commands, project=""):
-    args = [exe, path, "--session"]
+def run(exe, path, commands, project="", *, mode="--session"):
+    args = [exe, path, mode]
     if project:
         file = path.with_suffix(".dfa")
         file.write_text(project, encoding="utf8")
@@ -484,6 +484,11 @@ def check_scheduled_labels(exe, root):
         return text(a), text(b)
 
     address = 'image+0x2000 /* "subtotal" */'
+    inspect()
+    brief, full, again = run(exe, path, ["explain 1000", "decompile 1000", "explain 1000"],
+                             mode="--session-compact")
+    assert text(brief).count(address) == 1, brief
+    assert '/* "subtotal" */' in text(full) and text(brief) == text(again), (brief, full, again)
     for gap in ("ff c3", "48 89 5c 24 08", "48 89 cb 48 8d 49 10"):
         brief, full = inspect(gap)
         assert address in brief and full.count('"subtotal"') == 1, (gap, brief, full)
@@ -933,7 +938,10 @@ def check_observed_inputs(exe, root):
         data, _ = program([b"\xc3", bytes.fromhex(inner), caller])
         if name:
             struct.pack_into("<II", data, 0x8c, len(data), 1)
-            data += struct.pack("<8sIhHBBI", b"_Z3feeii", 16, 1, 0x20, 2, 0, 4)
+            if name is True:
+                data += struct.pack("<8sIhHBBI", b"_Z3feeii", 16, 1, 0x20, 2, 0, 4)
+            else:
+                data += struct.pack("<IIIhHBBI", 0, 4, 16, 1, 0x20, 2, 0, 5+len(name)) + name + b"\0"
         path.write_bytes(data)
         return run(exe, path, ["explain 1020 40", "decompile 1020 40", "function-asm 1020 40"])
 
@@ -949,6 +957,15 @@ def check_observed_inputs(exe, root):
     anonymous, full, raw = unfinished(False)
     assert "sub_1010(ecx,edx)" in text(anonymous) and "partial" in anonymous["scope"], anonymous
     assert "call(sub_1010);" in text(full) and any(row["rva"]==0x1028 for row in raw["lines"]), (full, raw)
+    # Both declared slots are read. A possible receiver would shift a
+    # parameter to R8, which is killed at entry. Never invent a value for
+    # the caller's registers across its unknown branch.
+    nested = b"_ZN4Bill3feeEii"
+    killed = "45 31 c0 8d 04 11 c3"
+    partial, _, _ = unfinished(nested, inner=killed)
+    assert "Bill::fee(ecx,edx)" in text(partial) and "partial" in partial["scope"], partial
+    for first, _, _ in (unfinished(nested), unfinished(nested, inner=killed, before_test="41 b8 07000000")):
+        assert "Bill::fee(" not in text(first), first
     for first, _, _ in (unfinished(False, distance=1), unfinished(distance=1),
                          unfinished(inner="89 c8 c3"), unfinished(False, inner="8d 04 11 ff e0"),
                          unfinished(False, before_test="41 b8 07000000")):

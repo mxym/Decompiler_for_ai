@@ -37,6 +37,23 @@ python -m unittest discover -s "$bench"
 
 Pass `--unique-export-names` to `export_dfa_calls.py` and save a separate JSONL to attribute calls whose ordinary display identifies a target by export name alone. This option takes exact names from the analyzed PE, requires both the name and its address to be unique, and verifies attribution using the paged body and the machine E8. Apply the same extraction rule to both versions of a comparison. Keep the original extraction rules and results when publishing a revised score.
 
+## 调用点分页 / Call navigation
+
+`export_dfa_calls.py` 默认用普通会话，追加 `--session-compact` 可单独导出精简正文。两种会话共用评分器。以下命令另测从调用列表到目标正文页的开销，可重复传入 `--pair`。
+
+`export_dfa_calls.py` defaults to ordinary sessions. Use `--session-compact` to export the compact body separately for the same scorer. To measure navigation from the call list to a matching page, repeat `--pair` for each input.
+
+```powershell
+python -m pip install tiktoken
+python "$bench/export_dfa_calls.py" path/to/dfa.exe "$out/tinyxml2.dll" "$out/tinyxml2.entries" "$out/tinyxml2.compact.jsonl" --session-compact --unique-export-names
+python "$bench/score.py" "$out/tinyxml2.truth.json" "$out/tinyxml2.compact.jsonl" dfa
+python "$bench/measure_call_pages.py" path/to/dfa.exe --pair "$out/tinyxml2.dll" "$out/tinyxml2.truth.json"
+```
+
+只选 DWARF 可核对位置、目标在直接调用列表中只出现一次的严格整数调用。脚本预读列表选样，再计入一条完整的 `calls direct`、`explain @N` 和到达目标所需的 `next`。用 `o200k_base` 统计命令和返回的 JSON，时间为已启动会话的管道往返。另用显式调用点地址从头翻页，比对目标页和下一页，包括坐标与范围。预读和对照查询不计费。重复目标由 `native_query` 的构造测试覆盖。
+
+The script selects strict integer calls by DWARF site and a target unique in the direct-call list. After a discovery read it charges one complete `calls direct`, `explain @N` and any required `next` requests. It counts commands and JSON responses with `o200k_base` and times pipe round trips in a running session. A separate sequential read at the explicit call-site address verifies the page and its successor, including coordinates and scope. Discovery and control reads are excluded. The `native_query` fixtures cover repeated targets.
+
 ## 评分口径 / Scoring
 
 - `historical_strict` 限于 1–4 个整数或指针参数，调用点 DWARF 给出所有预期寄存器位置。`historical_integer` 允许位置证据缺失，但要求已有证据一致。脚本另报告所有类型分组、冲突、无法确认的签名和未覆盖的候选。

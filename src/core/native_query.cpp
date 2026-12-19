@@ -393,6 +393,10 @@ NativeAnswer reference_query(const native::Image &image, native::ReferenceIndex 
         if (result.error.empty() && !result.lines.empty()) result.direct_ref_target=*rva;
         return result;
     }
+    // In a compact PE session a regular xref page can mix reads, jumps
+    // and direct calls. Only a physical E8 to this exact RVA can focus.
+    if (compact && !image.symbols && result.error.empty() && !result.lines.empty())
+        result.direct_ref_target=*rva;
     if (!result.limited && result.error.empty() && !address.starts_with("off:"))
         index.slot_uses(image,cache,*rva,limit,skip,result);
     if (std::any_of(result.lines.begin(),result.lines.end(),[](const auto &l){ return l.text == "memory" || l.text == "via-iat"; }) &&
@@ -1048,8 +1052,11 @@ NativeAnswer query_image(const native::Image &image, const std::filesystem::path
         if (mode==NativeMode::Calls || (mode==NativeMode::FunctionAssembly && selected->large_assembly())) {
             if (!flow) flow.emplace(image,gpu);
             const auto *saved=history && start==entry ? history->decoded(*selected) : nullptr;
-            return mode==NativeMode::Calls ? flow->calls({start,end},limit,skip,saved,request.direct_calls || direct_prefix)
-                                           : flow->assembly({start,end},limit,skip,saved);
+            if (mode!=NativeMode::Calls) return flow->assembly({start,end},limit,skip,saved);
+            const bool direct=request.direct_calls || direct_prefix;
+            auto calls=flow->calls({start,end},limit,skip,saved,direct);
+            if (!direct && !request.terse_blocks) calls.direct_call_owner=0;
+            return calls;
         }
         if (body && (case_index || !from.empty())) {
             std::optional<std::uint32_t> at;
@@ -1103,6 +1110,17 @@ NativeAnswer query_image(const native::Image &image, const std::filesystem::path
             // borrow the graph when the field cache cannot hold the body.
             if (listing && !image.is_elf() && listing->ops.size()<=4096) listing=nullptr;
         }
+        // For PE use only the primary runtime-function extent. A chained
+        // piece or a handler selected as a separate root has its own body.
+        const bool primary_pe=!image.symbols && owner && owner->begin==entry && owner->entry==entry &&
+            owner->end==end && owner->entry_end==end;
+        const auto focus=mode==NativeMode::Explain && end &&
+            (request.direct_ref_target || (request.direct_call_owner &&
+             request.direct_call_owner==((std::uint64_t(entry)<<32)|*end))) &&
+            start==entry && from.empty() && !skip && !case_index && whole && verified &&
+            *rva>=entry && *rva<*end && (primary_pe || (!handler && image.is_elf())) ? *rva : UINT32_MAX;
+        const native::BodyFormat format{request.overview && from.empty() && !case_index,
+                                        request.terse_blocks,focus,request.direct_ref_target};
         if (whole && mode!=NativeMode::FunctionAssembly && mode!=NativeMode::Fields) {
             // A full rich probe would throw away the first 4096 operand
             // records on overflow. For likely multi-window bodies, build
@@ -1111,7 +1129,7 @@ NativeAnswer query_image(const native::Image &image, const std::filesystem::path
             if (prepare && !flow) flow.emplace(image,gpu);
             if (flow) listing=flow->body_listing(range,prepare);
             if (listing && listing->ops.size()>4096)
-                return flow->body(range,mode,limit,skip,{request.overview,request.terse_blocks});
+                return flow->body(range,mode,limit,skip,format);
         }
         std::list<native::RecentFunction>::iterator slot;
         if (recent) {
@@ -1124,15 +1142,10 @@ NativeAnswer query_image(const native::Image &image, const std::filesystem::path
                 if (whole && body && !listing) history->prepare_other_view(range,*slot);
             }
         }
-        const auto focus=mode==NativeMode::Explain && end &&
-            (request.direct_ref_target || (request.direct_call_owner &&
-             request.direct_call_owner==((std::uint64_t(entry)<<32)|*end))) &&
-            start==entry && from.empty() && !skip && !handler && !case_index && whole && verified &&
-            *rva>=entry && *rva<*end && image.is_elf() ? *rva : UINT32_MAX;
         bool large=false;
         auto result=native::explain_function(image,start,end,mode,limit,skip,recent ? &*slot : nullptr,start!=entry,
                                               whole && mode!=NativeMode::Fields ? &large : nullptr,
-                                              {request.overview && from.empty() && !case_index,request.terse_blocks,focus,request.direct_ref_target},listing,
+                                              format,listing,
                                               history ? &history->helpers : nullptr,
                                               handler && owner && owner->entry==start && owner->begin==start &&
                                               owner->end==end && owner->entry_end==end && mode!=NativeMode::Fields
@@ -1146,7 +1159,7 @@ NativeAnswer query_image(const native::Image &image, const std::filesystem::path
                 recent->splice(recent->end(),*recent,slot);
             }
             if (!flow) flow.emplace(image,gpu);
-            return mode==NativeMode::FunctionAssembly ? flow->assembly(range,limit,skip) : flow->body(range,mode,limit,skip,{request.overview,request.terse_blocks});
+            return mode==NativeMode::FunctionAssembly ? flow->assembly(range,limit,skip) : flow->body(range,mode,limit,skip,format);
         }
         locations.qualify(result,verified);
         if (conditional && result.error.empty())

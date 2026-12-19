@@ -317,6 +317,9 @@ struct BodyRow {
         // CallSetup only. One-based entry register per move (three bits).
         std::uint32_t entry_inputs;
     };
+    // One-based link into FunctionBody::projected_e8_sites. A compound
+    // predicate can contain multiple calls and can move between layouts.
+    std::uint32_t projected_calls = 0;
     const FunctionOp *op;
     std::string text;
     bool conditional() const {
@@ -332,6 +335,15 @@ struct BodyRow {
     bool has_action() const {
         return (kind==BodyRowKind::Condition || kind==BodyRowKind::LoadedCondition ||
                 kind==BodyRowKind::FlagCondition) && inline_action;
+    }
+    // After a successful predicate projection, the comparison immediately
+    // follows the CALL, even when the input row starts at argument setup.
+    std::uint32_t predicate_call(const FunctionCode &code,const BodyRow *input) const {
+        if (!input || !input->op || input->op->ins.mnemonic!=ZYDIS_MNEMONIC_CALL) return UINT32_MAX;
+        auto it=code.ops.find(rva);
+        if (it==code.ops.end() || it==code.ops.begin()) return UINT32_MAX;
+        --it;
+        return &it->second==input->op ? it->first : UINT32_MAX;
     }
     bool short_assembly() const { return kind==BodyRowKind::ShortAssembly && !compact_exit() && !op->names; }
     // ShortAssembly admits only direct Jcc with a known flag predicate.
@@ -355,14 +367,27 @@ struct FunctionBody {
         std::vector<std::size_t> sites;
     };
     std::vector<Cleanup> cleanups;
+    // Lazily collected on reaching the end of the normal explanation.
+    // The ordinary row plan and assembly listing remain independent.
+    std::vector<NativeLine> unwind_calls;
+    std::optional<bool> unwind_terse;
     // Indirection for compact groups and elided frame bookkeeping.
     std::vector<std::size_t> compact_rows;
     // Rows moved into a conditional keep their physical RVA and a
     // different indentation. The address-ordered view stays untouched.
     std::vector<BodyRow> alternatives;
-    // Sparse association for Text alternatives produced from a single
-    // normally selected call projection; key is the compact row index.
-    std::vector<std::pair<std::uint32_t,std::uint32_t>> projected_e8_sites;
+    struct ProjectedCall { std::uint32_t site,previous; };
+    std::vector<ProjectedCall> projected_e8_sites;
+    void project_call(BodyRow &row,std::uint32_t site) {
+        if (site==UINT32_MAX || projected_e8_sites.size()>=4096) return;
+        projected_e8_sites.push_back({site,row.projected_calls});
+        row.projected_calls=static_cast<std::uint32_t>(projected_e8_sites.size());
+    }
+    bool projects(const BodyRow &row,std::uint32_t site) const {
+        for (auto i=row.projected_calls;i;i=projected_e8_sites[i-1].previous)
+            if (projected_e8_sites[i-1].site==site) return true;
+        return false;
+    }
     BodyRow &compact_at(std::size_t index) {
         return index<rows.size() ? rows[index] : alternatives[index-rows.size()];
     }
@@ -510,6 +535,7 @@ struct LargeBodyPages {
                       const std::map<std::uint32_t,SwitchTable> &switches, const TransferNotes &transfers,
                       std::span<const std::uint32_t> labels,
                       std::span<const std::uint32_t> incoming, const std::string &partial,
-                      NativeMode mode, std::uint32_t limit, std::uint32_t skip,BodyFormat format={});
+                      NativeMode mode, std::uint32_t limit, std::uint32_t skip,BodyFormat format={},
+                      unsigned outline_count=0);
 };
 } // namespace dfa::native

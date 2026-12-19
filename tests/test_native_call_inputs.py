@@ -186,6 +186,51 @@ def check_pe(exe, path):
         assert "sub_1000(" not in call, (hex_code, call)
 
 
+def check_forwarding(exe, path):
+    # The caller copies an indirect call's RAX to the declared second
+    # slot, which the callee ignores. Another volatile register is unknown.
+    for move, valid in (("48 89 c2", True), ("48 89 ca", False)):
+        view = pe_call(exe, path, [bytes.fromhex("8b 01 c3")],
+                       "ff d3 " + move + " 48 8d 4c 24 20", ("_Z5totalPKiPv",), (0x1040, 0x1000))
+        assert ("total(" in view) == valid and "call rbx" in view, view
+
+    # Preserve a pointer across an opaque call, then forward it in RDX.
+    # Neither a truncated copy nor a stale register proves that width.
+    for move, valid in (("48 89 f2", True), ("89 f2", False), ("90", False)):
+        body = bytes.fromhex("56 48 89 ce 48 83 ec 20 31 c9 ff 15 00020000 " + move +
+                             " 48 89 c1 ff 15 00020000 0f 0b")
+        view = pe_call(exe, path, [body], "48 8d 4c 24 20", ("_ZN4Bill5quoteEPKc",), (0x1040, 0x1000))
+        assert ("Bill::quote(rsp+32)" in view) == valid, view
+
+
+def check_dispatch_inputs(exe, path):
+    from test_native_switch_forms import fixture
+
+    # Load a selector and update the object before dispatch. A local
+    # switch does not pass this object to an unknown tail callee.
+    code = bytearray.fromhex("8b 01 89 41 04 83 f8 03 77 36 89 c0 48 8d 15")
+    code += struct.pack("<i", 0x2000 - 0x1000 - len(code) - 4)
+    code += bytes.fromhex("48 63 04 82 48 01 d0 ff e0")
+    data = fixture(code)
+    struct.pack_into("<4i", data, 0x400, *(x-0x2000 for x in (0x1048, 0x1050, 0x1058, 0x1060)))
+    dest = 0x1080
+    prefix = bytes.fromhex("48 83 ec 28 48 8d 4c 24 20")
+    caller = prefix + direct(0xe8, dest+len(prefix), 0x1000) + bytes.fromhex("48 83 c4 28 c3")
+    data[0x280:0x280+len(caller)] = caller
+    struct.pack_into("<II", data, 0x98+136, 0x20e0, 24)
+    struct.pack_into("<III", data, 0x4ec, dest, dest+len(caller), 0)
+    struct.pack_into("<I", data, 0x98+16, dest)
+    # An extra argument in one arm, an invalid table entry, or echoing
+    # the written pointer as a result all prevent closing the layout.
+    for pos, patch in ((0, b""), (0x258, bytes.fromhex("44 89 c8 c3")),
+                       (0x40c, struct.pack("<i", 0x1051-0x2000)), (0x248, bytes.fromhex("48 89 c8 c3"))):
+        variant = data.copy()
+        variant[pos:pos+len(patch)] = patch
+        path.write_bytes(variant)
+        brief, _, again = run(exe, path, ["explain entry", "explain 1000", "explain entry"])
+        assert brief == again and ("sub_1000(rsp+32)" in text(brief)) == (not patch), (pos, brief)
+
+
 def check_elf(exe, path):
     data = elf(0)
     strings = b"_Z8subtotaljh\0"
@@ -538,11 +583,12 @@ def check_crt_transfer(exe, path):
         assert "sub_1000(" not in view, (module, kwargs, view, linked)
 
     for thunk in (False, True):
-        for name in ("_Znwy", "_Znay", "_ZdlPvy", "_ZdaPv", "_ZnwyPv", "_ZnwyRKSt9nothrow_t"):
+        for name in ("_Znwy", "_Znay", "_ZdlPvy", "_ZdaPv", "_ZnwyPv", "_ZnwyRKSt9nothrow_t",
+                     "__cxa_allocate_exception", "__cxa_free_exception", "__cxa_begin_catch"):
             view, linked = fixture("LIBSTDC++-6.DLL", name, thunk=thunk)
             assert "sub_1000(" in view, (name, thunk, view, linked)
     for name in ("_Znwyz", "_Znwyd", "_Znwy4Blob", "_Znwyiiii", "_ZdlPcy", "_ZN5OwnernwEy",
-                 "_ZnwySt11align_val_t", "_ZnwyPv!bad", "_Znwm"):
+                 "_ZnwySt11align_val_t", "_ZnwyPv!bad", "_Znwm", "__cxa_release_unknown"):
         view, linked = fixture("libstdc++-6.dll", name, thunk=True)
         assert "sub_1000(" not in view, (name, view, linked)
     for module, options in (("private.dll", {}), ("libstdc++-6.dll", {"writable": True}),
@@ -738,6 +784,8 @@ if __name__ == "__main__":
         exe = Path(sys.argv[1]).resolve()
         root = Path(tmp)
         check_pe(exe, root / "invoice.dll")
+        check_forwarding(exe, root / "forwarding.dll")
+        check_dispatch_inputs(exe, root / "dispatch.dll")
         check_elf(exe, root / "invoice.so")
         check_elf_entry_prefix(exe, root / "entry-prefix.so")
         check_elf_cutoff_prefix(exe, root / "cutoff-prefix.so")

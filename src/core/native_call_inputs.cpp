@@ -1,6 +1,7 @@
 #include "native_call_inputs.hpp"
 #include "native_image.hpp"
 #include "native_noreturn.hpp"
+#include "native_switch.hpp"
 #include "native_value_bits.hpp"
 #include "native_decode.hpp"
 #include "native_xref_decode.hpp"
@@ -17,9 +18,10 @@ using Operand=ZydisDecodedOperand;
 using View=std::string_view;
 using Ins=ZydisDecodedInstruction;
 
-CallInputs gnu_inputs(View name,bool &throws);
+enum class CallEnd : std::uint8_t { Returns, Unwinds, Exits };
+CallInputs gnu_inputs(View name,CallEnd &end);
 
-CallInputs runtime_inputs(View linkage,bool &throws) {
+CallInputs runtime_inputs(View linkage,CallEnd &end) {
     const auto split=linkage.find('!');
     if (split==linkage.npos) return {};
     const auto module=linkage.substr(0,split);
@@ -28,7 +30,19 @@ CallInputs runtime_inputs(View linkage,bool &throws) {
             [](char c,char d){return (c>='A' && c<='Z' ? char(c+'a'-'A') : c)==d;});
     };
     const auto symbol=linkage.substr(split+1);
-    if (same_module("libstdc++-6.dll")) return gnu_inputs(symbol,throws);
+    if (same_module("libstdc++-6.dll")) return gnu_inputs(symbol,end);
+    const bool crt=same_module("msvcrt.dll") || same_module("ucrtbase.dll") || same_module("ucrtbased.dll");
+    if ((crt || same_module("api-ms-win-crt-runtime-l1-1-0.dll")) &&
+        (symbol=="abort" || symbol=="exit" || symbol=="_exit" || symbol=="_Exit" || symbol=="quick_exit")) {
+        end=CallEnd::Exits;
+        CallInputs result;
+        result.resolved=result.encoded=true;
+        if (symbol!="abort") {
+            result.count=1;
+            result.bits[0]=32;
+        }
+        return result;
+    }
     if (!same_module("msvcrt.dll") && !same_module("ucrtbase.dll") &&
         !same_module("api-ms-win-crt-heap-l1-1-0.dll") && !same_module("api-ms-win-crt-string-l1-1-0.dll") &&
         !same_module("api-ms-win-crt-private-l1-1-0.dll")) return {};
@@ -491,11 +505,27 @@ InputEncoding itanium_inputs(View raw,bool sysv,unsigned capacity) {
     return {layout};
 }
 
-CallInputs gnu_inputs(View name,bool &throws) {
+CallInputs gnu_inputs(View name,CallEnd &end) {
+    // The exception runtime takes only pointers and a Win64 size_t.
+    // These contracts apply to verified libstdc++ imports, never local
+    // routines that happen to use the same spelling.
+    if (name.starts_with("__cxa_")) {
+        CallInputs result;
+        if (name=="__cxa_throw") {
+            end=CallEnd::Unwinds;
+            result.count=3;
+        } else if (name=="__cxa_rethrow") end=CallEnd::Unwinds;
+        else if (name=="__cxa_allocate_exception" || name=="__cxa_free_exception" ||
+                 name=="__cxa_begin_catch" || name=="__cxa_get_exception_ptr") result.count=1;
+        else if (name!="__cxa_end_catch") return {};
+        std::fill_n(result.bits.begin(),result.count,64u);
+        result.resolved=result.encoded=true;
+        return result;
+    }
     // This is the same fixed ABI declaration used by ordinary CFG recovery.
     // A known throw has no normal return even when its input layout is open.
-    throws=!libstdcpp_throw_abi(name).empty();
-    if (throws) {
+    if (!libstdcpp_throw_abi(name).empty()) {
+        end=CallEnd::Unwinds;
         const auto layout=itanium_inputs(name,false,4).layout;
         if (!layout || layout->optional_object ||
             std::any_of(layout->bits.begin(),layout->bits.begin()+layout->count,[](unsigned bits){return !bits;}))
@@ -544,7 +574,7 @@ struct InputProbe {
     CallInputs inputs;
     unsigned stored=0;
     unsigned returned=0;
-    bool throws=false;
+    CallEnd end=CallEnd::Returns;
     bool frame_only=false;
 };
 
@@ -643,8 +673,14 @@ struct Probe {
     // Separate initial-path evidence; the legacy aggregate remains unchanged.
     unsigned cutoff_read32=0;
     bool local_cutoff=false;
+    bool refine=false,can_refine=false;
+    unsigned forwarded32=0,forwarded64=0;
 
     std::array<State,40> paths{};
+    // Only the outer Win64 probe can need the larger worklist. Keep its
+    // storage off the recursive stack and share the instruction budget.
+    std::vector<State> extra_paths;
+    std::map<U32,SwitchTable> dispatches;
     unsigned queued=0;
     std::array<std::uint64_t,limit/64> starts{},covered{};
     std::array<int,limit> stack_at;
@@ -710,14 +746,58 @@ struct Probe {
         uncertain_flow=true;
         rejected_flow|=!bounded;
     }
+    const State &path(unsigned i) const {
+        return i<paths.size() ? paths[i] : extra_paths[i-paths.size()];
+    }
     bool schedule(const State &s) {
         for (unsigned i=0;i<queued;++i) {
-            if (paths[i].off!=s.off) continue;
-            if (paths[i].stack[4]!=s.stack[4]) return false;
-            if (paths[i]==s) return true;
+            const auto &old=path(i);
+            if (old.off!=s.off) continue;
+            if (old.stack[4]!=s.stack[4]) return false;
+            if (old==s) return true;
         }
-        if (queued==paths.size()) undecoded(s,true);
-        else paths[queued++]=s;
+        if (queued<paths.size()) paths[queued++]=s;
+        else if (refine && queued<96) {
+            if (extra_paths.empty()) extra_paths.reserve(96-paths.size());
+            extra_paths.push_back(s);
+            ++queued;
+        } else {
+            can_refine|=layout!=nullptr;
+            undecoded(s,true);
+        }
+        return true;
+    }
+    // A verified local switch is neither a tail call nor an escape of
+    // argument pointers to an opaque callee. Carry the same entry-byte
+    // origins to every distinct arm, including the ordinary default path.
+    bool local_dispatch(const State &s,U32 ip) {
+        if (depth || unix_abi || leaf_only || extent!=bytes.size() || extent>UINT32_MAX-base) return false;
+        can_refine=true;
+        if (!refine) return false;
+        auto found=dispatches.find(ip);
+        if (found==dispatches.end()) {
+            if (dispatches.size()>=4) return false;
+            auto table=switch_at(image,ip,base,base+extent,[&](U32 at) {
+                for (unsigned n=1;n<=std::min(at-base,15u);++n) {
+                    const auto off=at-base-n;
+                    const auto mask=std::uint64_t{1}<<(off%64);
+                    if (!(covered[off/64]&mask)) break;
+                    if (starts[off/64]&mask) return n;
+                }
+                return 0u;
+            },SwitchView::Destinations,&dispatches);
+            if (!table || table->possible() || table->prefix || !table->other_local.empty() ||
+                table->targets.empty() || table->targets.size()>256) return false;
+            bool local=true;
+            table->each_transfer([&](auto target,unsigned){local&=target>=base && target-base<extent;});
+            if (!local) return false;
+            found=dispatches.emplace(ip,std::move(*table)).first;
+        }
+        State branch=s;
+        found->second.each_transfer([&](auto target,unsigned) {
+            branch.off=target-base;
+            if (!schedule(branch)) inconsistent_decode=true;
+        });
         return true;
     }
     bool mark(unsigned off,unsigned size,int stack) {
@@ -1209,7 +1289,7 @@ struct Probe {
         if (dest.type==ZYDIS_OPERAND_TYPE_MEMORY && !memory(s,dest,64,false)) return false;
         InputProbe child;
         if (!unix_abi && dest.type==ZYDIS_OPERAND_TYPE_MEMORY)
-            child.inputs=runtime_inputs(ordinary_import_target_name(image,base+s.off-ins.length,ins,dest),child.throws);
+            child.inputs=runtime_inputs(ordinary_import_target_name(image,base+s.off-ins.length,ins,dest),child.end);
         if (dest.type==ZYDIS_OPERAND_TYPE_IMMEDIATE && dest.imm.is_relative) {
             const auto destination=std::int64_t(base)+s.off+dest.imm.value.s;
             if (destination>=base && destination<std::int64_t(base)+extent && !tail) return false;
@@ -1255,6 +1335,17 @@ struct Probe {
         if (!child_inputs.resolved || child_inputs.bounded_body) {
             if (child_inputs.bounded_body) uncertain_flow=rejected_flow=true;
             defer(s);
+            // A value copied into a different outgoing argument register
+            // remains useful evidence even when the next callee is opaque.
+            // A pass-through in the original register proves nothing.
+            if (!depth && !unix_abi && layout && !shared_lifetime) {
+                for (auto reg:slots) {
+                    const auto v=s.values[reg];
+                    if (!v.origin || v.origin==reg+1 || !(initial_args&(1u<<(v.origin-1)))) continue;
+                    if (v.bytes==255) forwarded64|=1u<<(v.origin-1);
+                    if (v.bytes==15) forwarded32|=1u<<(v.origin-1);
+                }
+            }
         }
         else if (child_inputs.corroborate) retain_alternatives(s);
         for (unsigned i=0;i<slots.size();++i) {
@@ -1271,10 +1362,10 @@ struct Probe {
             } else if (child_inputs.bits[i] && !observe(v,register_bytes(ZYDIS_REGISTER_NONE,child_inputs.bits[i])))
                 return false;
         }
-        if (child.throws) {
+        if (child.end!=CallEnd::Returns) {
             // An exception can still enter local handlers with saved values.
             // Leave that path open; only the machine fall-through is absent.
-            if (possible_handler) {
+            if (child.end==CallEnd::Unwinds && possible_handler) {
                 frontier|=initial_args;
                 incomplete=uncertain_flow=rejected_flow=deferred_vectors=true;
             }
@@ -1314,6 +1405,7 @@ struct Probe {
         if (s.off) entry_prefix=false;
         while (s.off<bytes.size()) {
             if (!remaining || !budget.instructions) {
+                can_refine|=layout && !remaining;
                 local_cutoff|=!remaining && budget.instructions!=0;
                 undecoded(s,true);
                 return true;
@@ -1391,6 +1483,8 @@ struct Probe {
                     continue;
                 }
                 const bool tail=category==ZYDIS_CATEGORY_UNCOND_BR;
+                if (tail && dest.type!=ZYDIS_OPERAND_TYPE_IMMEDIATE && local_dispatch(s,base+s.off-ins.length))
+                    return !inconsistent_decode;
                 if (leaf_only && (!tail || dest.type!=ZYDIS_OPERAND_TYPE_IMMEDIATE)) return false;
                 bool normal_stop=false;
                 if (!transfer(s,ins,ops,tail,&normal_stop)) return false;
@@ -1522,12 +1616,19 @@ struct Probe {
 
     InputProbe run() {
         const auto summary=[&](CallInputs inputs={}) {
-            return InputProbe{inputs,stored_inputs,returned_inputs,false,frame_only && !incomplete && exit_seen};
+            return InputProbe{inputs,stored_inputs,returned_inputs,CallEnd::Returns,frame_only && !incomplete && exit_seen};
         };
-        for (unsigned i=0;i<queued;++i) if (!walk(paths[i])) {
+        for (unsigned i=0;i<queued;++i) if (!walk(path(i))) {
             if (inconsistent_decode) return {};
             incomplete=uncertain_flow=rejected_flow=true;
             frontier|=initial_args;
+        }
+        if (!dispatches.empty()) {
+            // A later branch can bypass a table guard. Do not certify
+            // inputs until the entire graph has been visited and checked.
+            if (incomplete || inconsistent_decode || !normal_exit) return {};
+            for (unsigned i=0;i<queued;++i) note_switch_entry(dispatches,base+path(i).off);
+            for (const auto &[ip,table]:dispatches) if (table.possible()) return {};
         }
         CallInputs result;
         unsigned observed=0;
@@ -1561,6 +1662,29 @@ struct Probe {
                 result.corroborate=true;
             }
             return summary(result);
+        }
+        // Check a forwarded slot against the encoded width and require
+        // independent preparation by the original caller. Do not let the
+        // trial fill gaps in anonymous bodies or create a stack argument.
+        if (layout && !depth && !unix_abi && !input_conflict && !indirect_return_storage &&
+            (forwarded32 || forwarded64) && result.count<=layout->count && layout->count<=slots.size()) {
+            auto trial=result;
+            auto supplied=observed;
+            for (unsigned i=0;i<layout->count;++i) {
+                if (result.bits[i]) continue;
+                const auto width=layout->bits[i];
+                const auto mask=1u<<slots[i];
+                if (!(width==32 && (forwarded32&mask)) && !(width==64 && (forwarded64&mask))) continue;
+                trial.bits[i]=width;
+                trial.count=std::max(trial.count,i+1);
+                trial.required|=1u<<i;
+                supplied|=1u<<i;
+            }
+            if (supplied!=observed && supplied==(1u<<layout->count)-1 &&
+                reconcile(trial) && trial.encoded && trial.count==layout->count) {
+                trial.corroborate=trial.resolved=true;
+                return summary(trial);
+            }
         }
         if (!reconcile(result)) return summary();
         const bool storage_risk=indirect_return_storage && (!layout || layout->unknown_return);
@@ -1637,8 +1761,8 @@ InputProbe inspect(const Image &image,U32 target,Budget &budget,unsigned depth) 
     if (!budget.targets || !budget.instructions) return {};
     if (!image.sysv_abi()) {
         InputProbe imported;
-        imported.inputs=runtime_inputs(ordinary_import_thunk_name(image,target),imported.throws);
-        if (imported.inputs.resolved || imported.throws) return imported;
+        imported.inputs=runtime_inputs(ordinary_import_thunk_name(image,target),imported.end);
+        if (imported.inputs.resolved || imported.end!=CallEnd::Returns) return imported;
     }
     const auto raw=linkage_name(image,target);
     if (!raw) return {};
@@ -1676,8 +1800,23 @@ InputProbe inspect(const Image &image,U32 target,Budget &budget,unsigned depth) 
     const auto previous_cycles=budget.cycles;
     const bool possible_handler=!piece || !piece->win64_unwind || piece->entry_end!=piece->end ||
         piece->handler_flags || piece->handler || piece->handler_data;
-    const auto result=Probe(image,bytes.first(n),target,extent,budget,depth,layout ? &*layout : nullptr,
-                            inferred_leaf,shared,possible_handler).run();
+    Probe probe(image,bytes.first(n),target,extent,budget,depth,layout ? &*layout : nullptr,
+                inferred_leaf,shared,possible_handler);
+    const auto result=probe.run();
+    // Additional dispatch and worklist analysis belongs only to a missed
+    // top-level input proof. A failed retry must preserve the existing
+    // physical evidence. Recursive probes retain the normal hard limits.
+    if (!depth && !image.sysv_abi() && !result.inputs.resolved && probe.can_refine &&
+        !probe.input_conflict && !probe.inconsistent_decode && !probe.return_storage) {
+        Budget extra;
+        extra.active[0]=target;
+        auto extended=std::make_unique<Probe>(image,bytes.first(n),target,extent,extra,0,
+                                              layout ? &*layout : nullptr,inferred_leaf,shared,possible_handler);
+        extended->refine=true;
+        extended->remaining=960;
+        const auto more=extended->run();
+        if (more.inputs.resolved) return more;
+    }
     if (depth && result.inputs.resolved && budget.cycles==previous_cycles && budget.count<budget.closed.size())
         budget.closed[budget.count++]={target,result};
     return result;

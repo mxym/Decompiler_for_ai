@@ -1384,7 +1384,8 @@ struct Guards {
                 continue;
             }
             std::string text;
-            bool saved=at(i).saved_input;
+            Row r{.rva=at(i).rva,.kind=Kind::Text,.saved_input=at(i).saved_input,
+                  .indented=at(i).indented,.op=nullptr,.text={}};
             auto j=end;
             for (unsigned n=1;n<4 && j<size && at(j).indented==at(i).indented;++n) {
                 const auto *input=at(j).conditional() ? nullptr : &at(j);
@@ -1399,13 +1400,13 @@ struct Guards {
                 if (text.empty()) text=expr(i);
                 if (text.empty() || text.size()+4+term.size()>104) break;
                 text+=" || "+term;
-                saved|=at(test).saved_input || (input && input->saved_input);
+                r.saved_input|=at(test).saved_input || (input && input->saved_input);
+                body.project_call(r,at(test).predicate_call(code,input));
                 j=next;
             }
             if (j>end) {
                 ensure_order();
-                Row r{.rva=at(i).rva,.kind=Kind::Text,.saved_input=saved,
-                      .indented=at(i).indented,.op=nullptr,.text="if ("+text+") ret"};
+                r.text="if ("+text+") ret";
                 order[kept]=body.rows.size()+body.alternatives.size();
                 body.alternatives.push_back(std::move(r));
             } else {

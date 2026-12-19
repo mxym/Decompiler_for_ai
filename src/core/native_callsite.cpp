@@ -1218,11 +1218,16 @@ class CallDefinitions {
         const auto &ins=op.ins;
         const auto kind=ins.meta.category;
         if (kind==ZYDIS_CATEGORY_CALL) {
-            if (!moved || op.destination || !op.direct || op.no_return ||
+            if (!moved || op.destination || op.no_return ||
                 ins.meta.branch_type!=ZYDIS_BRANCH_TYPE_NEAR) return 0;
-            // A copy of the architectural result is evidence of movement
-            // into the call slot. Its type and value remain unknown.
-            if (reg==ZYDIS_REGISTER_RAX) return 1;
+            // A physical copy from RAX after a Win64 indirect call is
+            // evidence of slot preparation too. Do not infer a type,
+            // resolve that target, or carry any register across it.
+            if (reg==ZYDIS_REGISTER_RAX && (op.direct || (!image.symbols &&
+                ins.operand_width==64 && ins.operand_count_visible==1 &&
+                (op.ops[0].type==ZYDIS_OPERAND_TYPE_MEMORY || op.ops[0].type==ZYDIS_OPERAND_TYPE_REGISTER))))
+                return 1;
+            if (!op.direct) return 0;
             if (!nonvolatile_gpr(reg,image.sysv_abi()) || !call_checks) return 0;
             --call_checks;
             return direct_call_preserves(image,ip,ins,reg,true) ? -1 : 0;
@@ -1513,7 +1518,7 @@ Signature open_call_signature(const Image &image,U32 target,bool dwarf,bool pdb)
 // Layout and presentation have separate gates. A known callee may read
 // registers even when the caller's surrounding paths are incomplete.
 void observed_calls(const Image &image,FunctionCode &code,FunctionBody &body,U32 entry,
-                    std::span<const KnownCalls *const> checked={}) {
+                    std::span<const KnownCalls *const> checked={},bool unwind=false) {
     if (image.project || code.overlap || code.ops.empty()) return;
     const auto args=slots(image);
     const bool dwarf=image.debug && image.debug->available();
@@ -1595,13 +1600,20 @@ void observed_calls(const Image &image,FunctionCode &code,FunctionBody &body,U32
         // predecessors known, so the usual extra-position check applies.
         const bool local_call=!setup && code.bound && !code.windowed && !code.fragment &&
             !input.required && !op.incoming && !op.non_branch_entry;
-        bool local_inputs=local_call && ((!input.corroborate && (input.encoded || code.partial!="interrupt transfer")) ||
-                                        code.local_branches_known());
+        const bool local_inputs=local_call && ((!input.corroborate && (input.encoded || code.partial!="interrupt transfer")) ||
+                                               code.local_branches_known());
         const bool tail=local_call && !local_inputs && input.resolved && input.encoded &&
                         !input.alternatives && verified_tail();
-        local_inputs|=tail;
+        // A named Win64 target can independently establish every physical
+        // register even when an unrelated exit leaves the caller open.
+        // Keep the spare GPR check below. Once the bank is full an optional
+        // receiver can shift a parameter onto an unverified stack path.
+        // This proves locations only, never values from an unseen edge.
+        const bool register_layout=open_caller && (local_call || unwind) && !image.symbols && !code.inferred &&
+            input.encoded && input.count && input.count<args.size() && !input.alternatives &&
+            !input.required && !input.bounded_body && !op.remote_label && code.ops.begin()->first==entry;
         site.incomplete=!input.resolved || input.unresolved || site.inputs!=(1u<<input.count)-1 ||
-                        (open_caller && !local_inputs) ||
+                        (open_caller && !(local_inputs || tail || register_layout)) ||
                         (input.bounded_body && !bounded_call_preparation(image,code,entry,call));
         if (open_caller) site.forwarded={};
         if (!site.incomplete && (!input.encoded || input.corroborate)) {
@@ -1678,7 +1690,7 @@ void observed_calls(const Image &image,FunctionCode &code,FunctionBody &body,U32
         if (!site.incomplete && !site.sequence_setup) candidates|=site.inputs&replaceable;
         // An independently checked bare call may use local definitions.
         // An incomplete caller still cannot supply values across edges.
-        const bool straight_line=open_caller && local_inputs && !site.incomplete &&
+        const bool straight_line=open_caller && (local_inputs || tail) && !site.incomplete &&
             (code.local_branches_known() || verified_tail());
         if (open_caller && !straight_line) candidates=0;
         // Sequenced writes retain their physical destination and order.
@@ -1908,6 +1920,13 @@ bool accepts_call_projection(const Image &image,const FunctionCode &code,U32 ent
     physical.count=count;
     unsigned budget=preparation_budget;
     return !CallDefinitions(image,code,entry).other_preparation(at,physical,args,budget);
+}
+
+void observe_unwind_calls(const Image &image,FunctionCode &code,FunctionBody &body) {
+    // Only physical input locations can be shared with an exceptional
+    // entry. A fragment cannot borrow normal definitions or call results.
+    if (!code.fragment || code.ops.empty()) return;
+    observed_calls(image,code,body,code.ops.begin()->first,{},true);
 }
 
 void fold_call_sites(const Image &image,FunctionCode &code,FunctionBody &body,U32 entry) {

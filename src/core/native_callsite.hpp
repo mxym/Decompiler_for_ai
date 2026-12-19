@@ -12,6 +12,7 @@ bool accepts_call_projection(const Image &image,const FunctionCode &code,std::ui
                              std::uint32_t call,std::uint32_t target,const std::array<unsigned,6> &widths);
 // A grouped call retains the first contributing instruction as its anchor.
 void fold_call_sites(const Image &image,FunctionCode &code,FunctionBody &body,std::uint32_t entry);
+void observe_unwind_calls(const Image &,FunctionCode &,FunctionBody &);
 // A multi-access setup needs its own anchor for an assembly lookup.
 bool ordered_call_setup(const BodyRow &row);
 // Return the first copy only if its producer is independent of all the
