@@ -549,35 +549,50 @@ struct FunctionLocations {
     static bool unlisted(native::InstructionPosition position) {
         return position==native::InstructionPosition::Unreached || position==native::InstructionPosition::Unknown;
     }
-    std::optional<NativeAnswer> handler_evidence(const native::Image::RuntimePiece &owner,
-            const native::ExceptionPaths &paths,std::uint32_t at,NativeMode mode,std::string_view reg,
-            unsigned limit,unsigned skip=0) const {
-        if (!trusted_entries(paths) || owner.begin!=owner.entry ||
-            owner.end!=owner.entry_end || at==owner.entry) return {};
-        // A shared cleanup may have no unique landing pad. Consider
-        // higher roots too: cold blocks can branch back to the use.
-        std::vector<std::uint32_t> roots;
-        const auto add=[&](auto ip) {
-            if (ip>owner.entry && ip<owner.end && (roots.empty() || roots.back()!=ip)) roots.push_back(ip);
-        };
-        for (const auto &path:paths.paths) {
-            add(path.entry);
-            for (auto resume:path.continuations) add(resume);
-            if (roots.size()>4096) return {};
-        }
-        std::sort(roots.begin(),roots.end());
-        roots.erase(std::unique(roots.begin(),roots.end()),roots.end());
-        if (roots.empty() || roots.size()>64) return {};
-        const native::FlowRange primary{owner.entry,owner.entry_end};
-        // A partial primary cannot by itself exclude a pad. The joint
-        // graph checks instruction boundaries and reverse reachability.
+    // A shared cleanup or a split cold range may have several independent
+    // entries. Consider higher roots too, since they can branch back to
+    // the use. Build one graph for all the evidence already available.
+    std::optional<NativeAnswer> secondary_evidence(const native::Image::RuntimePiece &owner,
+            const native::ExceptionPaths *paths,std::uint32_t at,NativeMode mode,std::string_view reg,
+            unsigned limit,unsigned skip=0,bool terse=false) const {
+        if (owner.begin!=owner.entry || owner.end!=owner.entry_end ||
+            at<=owner.begin || at>=owner.end) return {};
+        const native::FlowRange primary{owner.begin,owner.end};
         if (!unlisted(position(primary,at))) return {};
-        std::uint32_t sole_entry=0;
-        auto result=session->handler_local(primary,roots,at,mode,reg,limit,skip,sole_entry);
-        if (result && result->error.empty()) {
-            result->scope+="; ";
-            result->scope+=sole_entry ? exception_label(paths,sole_entry,owner.entry) : "EH";
-            if (!sole_entry && paths.format.find("unverified")!=std::string::npos)
+        std::vector<std::uint32_t> direct;
+        if (index && !image.symbols && owner.win64_unwind)
+            direct=index->external_entries(image,owner.begin,owner.end);
+        if (mode==NativeMode::Explain && direct.empty()) return {};
+        auto roots=direct;
+        if (paths && trusted_entries(*paths)) {
+            const auto add=[&](auto ip) {
+                if (ip>owner.begin && ip<owner.end && (roots.empty() || roots.back()!=ip)) roots.push_back(ip);
+            };
+            for (const auto &path:paths->paths) {
+                add(path.entry);
+                for (auto resume:path.continuations) add(resume);
+                if (roots.size()>4096) return {};
+            }
+            std::sort(roots.begin(),roots.end());
+            roots.erase(std::unique(roots.begin(),roots.end()),roots.end());
+        }
+        if (roots.empty()) return {};
+        std::uint32_t sole=0;
+        auto result=session->secondary_local(primary,roots,at,mode,reg,limit,skip,sole,direct);
+        if (!result || !result->error.empty()) return result;
+        if (mode==NativeMode::Explain && sole && sole<=at) {
+            auto page=native::explain_function(image,sole,owner.end,mode,limit,skip,nullptr,true,nullptr,
+                                               {false,terse,at,{},true});
+            if (page.error.empty()) return page;
+        }
+        if (!result->scope.empty()) result->scope+="; ";
+        if (sole && paths && trusted_entries(*paths) &&
+            std::ranges::any_of(paths->paths,[&](const auto &p){return p.entry==sole || resumes_at(p,sole);}))
+            result->scope+=exception_label(*paths,sole,owner.entry);
+        else if (sole) result->scope+="via +0x"+native::hex_rva(sole);
+        else {
+            result->scope+=direct.empty() ? "EH" : "secondary entries";
+            if (paths && paths->format.find("unverified")!=std::string::npos)
                 result->scope+="; personality unverified";
         }
         return result;
@@ -825,7 +840,7 @@ NativeAnswer query_image(const native::Image &image, const std::filesystem::path
             eh.checked=true;
             const auto owner=*image.runtime_piece(*rva);
             const auto &paths=exceptions.get(owner);
-            if (auto result=locations.handler_evidence(owner,paths,*rva,mode,reg,limit)) {
+            if (auto result=locations.secondary_evidence(owner,&paths,*rva,mode,reg,limit)) {
                 eh.handler=0;
                 return std::move(*result);
             }
@@ -863,6 +878,11 @@ NativeAnswer query_image(const native::Image &image, const std::filesystem::path
             if (!flow) flow.emplace(image,gpu);
             const auto *saved=history && entry && verified ? history->decoded(range) : nullptr;
             auto result=flow->local(range,*rva,mode,reg,limit,entry,saved);
+            if (from.empty() && containing && !handler && result.lines.empty() && result.error.empty()) {
+                if (const auto owner=image.runtime_piece(*rva))
+                    if (auto side=locations.secondary_evidence(*owner,nullptr,*rva,mode,reg,limit))
+                        return std::move(*side);
+            }
             if (mode==NativeMode::Branch && result.lines.empty() && result.error.empty()) {
                 auto instruction=native::local_query(image,mode,*rva,*rva,reg,limit);
                 instruction.scope=std::move(result.scope);
@@ -1298,7 +1318,7 @@ NativeAnswer visit_native_session(const std::filesystem::path &path, std::option
         FunctionHistory history;
         auto &recent=history.functions;
         std::optional<std::filesystem::path> cache;
-        std::mutex reference_mutex;
+        auto &reference_mutex=index.access;
         // Stored members are views of the archive. An inflated member has its
         // own materialized file and a CRC-qualified archive cache key.
         const auto *cache_source = selected == path ? mapping : nullptr;
@@ -1465,7 +1485,7 @@ NativeAnswer visit_native_session(const std::filesystem::path &path, std::option
                     const auto owner=image.runtime_piece(*target);
                     if (owner && owner->handler && !image.at(owner->handler,true).empty()) {
                         FunctionLocations locations{image,flow,gpu,&recent,&index};
-                        if (auto result=locations.handler_evidence(*owner,exceptions.get(*owner),*target,
+                        if (auto result=locations.secondary_evidence(*owner,&exceptions.get(*owner),*target,
                                 request.mode,{},request.limit,request.skip)) {
                             annotate(*result);
                             return std::move(*result);
@@ -1515,6 +1535,15 @@ NativeAnswer visit_native_session(const std::filesystem::path &path, std::option
                     flow.emplace(image, gpu);
                 const auto *saved=verified ? history.decoded(*range) : nullptr;
                 auto result = flow->guards(*range,*target,request.limit,request.skip,saved);
+                if (request.from.empty() && !handler && result.lines.empty() && result.error.empty()) {
+                    FunctionLocations locations{image,flow,gpu,&recent,&index};
+                    if (const auto owner=image.runtime_piece(*target))
+                        if (auto side=locations.secondary_evidence(*owner,nullptr,*target,request.mode,{},
+                                                                  request.limit,request.skip)) {
+                            annotate(*side);
+                            return std::move(*side);
+                        }
+                }
                 FunctionLocations::qualify(result,verified);
                 annotate(result,{handler},request.location);
                 return result;
@@ -1531,6 +1560,17 @@ NativeAnswer visit_native_session(const std::filesystem::path &path, std::option
             if (call_selector) request.location.remove_prefix(5);
             auto result = query_image(image,selected,request,evidence ? UINT32_MAX : request.limit,mode==NativeMode::Session ? &history : nullptr,
                                       flow,gpu,eh,exceptions,index,lookup,call_selector);
+            if (call_selector && request.from.empty() && result.error==native::no_call_row) {
+                FunctionLocations locations{image,flow,gpu,&recent,&index};
+                if (const auto at=image.resolve(request.location)) {
+                    if (const auto owner=image.runtime_piece(*at))
+                        if (auto side=locations.secondary_evidence(*owner,owner->handler ? &exceptions.get(*owner) : nullptr,
+                                   *at,request.mode,{},request.limit,request.skip,request.terse_blocks)) {
+                            annotate(*side,{},request.location);
+                            return std::move(*side);
+                        }
+                }
+            }
             if (evidence) {
                 const auto total=result.lines.size();
                 const auto first=std::min<std::size_t>(request.skip,total);

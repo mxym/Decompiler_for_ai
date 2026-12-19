@@ -646,7 +646,7 @@ struct Graph {
     const Code &code;
     OriginCache &origin;
     // These labels can be reached without taking any ordinary predecessor.
-    // They participate only in the separate graph for handler queries.
+    // They participate only in the separate graph for secondary entries.
     std::vector<std::uint32_t> entries;
     std::optional<bool> padded_exit;
     bool external(unsigned block) const {
@@ -2860,10 +2860,10 @@ NativeAnswer FlowSession::local(FlowRange range, std::uint32_t target, NativeMod
 static NativeAnswer guard_evidence(const Image &image,Graph &g,GpuMode gpu,FlowRange range,
                                    std::uint32_t target,unsigned limit,unsigned skip);
 
-std::optional<NativeAnswer> FlowSession::handler_local(FlowRange range,std::span<const std::uint32_t> entries,
+std::optional<NativeAnswer> FlowSession::secondary_local(FlowRange range,std::span<const std::uint32_t> entries,
                       std::uint32_t target,NativeMode mode,std::string_view reg,unsigned limit,unsigned skip,
-                      std::uint32_t &sole_entry) {
-    if (!range.end || entries.empty() || entries.size()>64 || !std::is_sorted(entries.begin(),entries.end()) ||
+                      std::uint32_t &sole_entry,std::span<const std::uint32_t> direct_entries) {
+    if (!range.end || entries.empty() || entries.size()>512 || !std::is_sorted(entries.begin(),entries.end()) ||
         entries.front()<=range.start || entries.back()>=*range.end) return {};
     const auto &image=state->image;
     auto &saved=state->handlers;
@@ -2894,11 +2894,16 @@ std::optional<NativeAnswer> FlowSession::handler_local(FlowRange range,std::span
     std::vector<bool> seen(graph.blocks.size());
     seen[dest]=true;
     unsigned count=0;
+    bool from_jump=false;
     for (std::size_t i=0;i<pending.size();++i) {
         const auto block=pending[i];
         const auto ip=graph.code.ops[graph.blocks[block].first].ip;
         if (ip==range.start) return {};
-        if (graph.external(block)) { ++count; sole_entry=ip; }
+        if (graph.external(block)) {
+            ++count;
+            sole_entry=ip;
+            if (std::ranges::binary_search(direct_entries,ip)) from_jump=true;
+        }
         for (auto pred:graph.predecessors(block)) {
             if (seen[pred]) continue;
             seen[pred]=true;
@@ -2907,6 +2912,22 @@ std::optional<NativeAnswer> FlowSession::handler_local(FlowRange range,std::span
     }
     if (!count) return {};
     if (count!=1 || graph.code.partial=="unresolved indirect jump") sole_entry=0;
+    if (mode==NativeMode::Explain) {
+        // Only an actual incoming branch can extend normal CALL coverage.
+        // A landing pad alone requires the separate protected-call proof.
+        if (!from_jump) return {};
+        // With several independent roots there may be no unique setup
+        // or next body row. Keep only the jointly verified direct CALL.
+        const auto &ops=graph.code.ops;
+        const auto it=std::lower_bound(ops.begin(),ops.end(),target,
+            [](const auto &op,auto ip){return op.ip<ip;});
+        const auto raw=image.at(target,true);
+        if (raw.size()<5 || raw[0]!=0xe8 || it==ops.end() || it->ip!=target || it->flow!=Flow::Call || it->length!=5 ||
+            it->target==missing || image.at(it->target,true).empty()) return {};
+        NativeAnswer out;
+        if (!skip && limit) out.lines.push_back({target,"call +0x"+hex_rva(it->target)});
+        return out;
+    }
     if (mode==NativeMode::Guards) return guard_evidence(image,graph,state->mode,range,target,limit,skip);
     return local_evidence(image,graph,range,target,mode,reg,limit,false);
 }

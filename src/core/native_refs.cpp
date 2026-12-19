@@ -1,4 +1,5 @@
 #include "native_refs.hpp"
+#include "native_decode.hpp"
 #include "native_exception.hpp"
 #include "native_cache.hpp"
 #include "native_xref_decode.hpp"
@@ -974,6 +975,64 @@ private:
 
 ReferenceIndex::ReferenceIndex() = default;
 ReferenceIndex::~ReferenceIndex() = default;
+
+std::vector<std::uint32_t> ReferenceIndex::external_entries(const Image &image,std::uint32_t begin,
+                                                             std::uint32_t end) const {
+    if (end<=begin || end-begin>65536) return {};
+    {
+        std::lock_guard guard(reader_page_mutex_);
+        for (const auto &page:entry_pages_)
+            if (page.begin==begin && page.end==end) return page.roots;
+    }
+    std::unique_lock lock(access,std::try_to_lock);
+    if (!lock) return {};
+    const auto *ready=built_.get();
+    std::span<const std::uint8_t> bytes;
+    bool region=false;
+    if (!ready) {
+        if (stored_ && stored_->valid() && directory_.empty()) bytes=stored_->bytes();
+        else if ((begin>>xref::bucket_shift)==mapped_region_ && ((end-1)>>xref::bucket_shift)==mapped_region_) {
+            ready=recovered_.get();
+            bytes=region_bytes_;
+            region=true;
+        }
+        if (!ready && bytes.empty()) return {};
+    }
+    // A split Win64 range can contain several entries that are reached
+    // only by jumps from another runtime function. Seek past gaps in
+    // the existing target index, without building or replaying a region.
+    std::vector<std::uint32_t> entries;
+    unsigned budget=512;
+    for (auto ip=begin+1;ip<end;) {
+        if (!budget--) return {};
+        constexpr unsigned limit=64;
+        auto refs=ready ? std::optional{ready->find(ip,limit,0,xref::Detail::Compact)} :
+            xref::EncodedIndex::from_disk(bytes,ip,limit,0,region,&image,xref::Detail::Compact);
+        if (!refs || refs->limited || !refs->error.empty()) return {};
+        bool entry=false;
+        for (const auto &row:refs->lines) {
+            const auto src=row.rva;
+            if (src>=begin && src<end) continue;
+            if (row.text=="call" || row.text=="indirect-call" || row.text=="indirect-jump") return {};
+            if (row.text!="jump" && row.text!="branch") continue;
+            const auto from=image.runtime_piece(src);
+            if (!from || (from->begin<end && begin<from->end)) return {};
+            ZydisDecodedInstruction branch;
+            if (!intel_decoder().read(image.at(src,true),branch,nullptr) || branch.length>from->end-src ||
+                !branch.raw.imm[0].is_relative || (branch.meta.category!=ZYDIS_CATEGORY_UNCOND_BR &&
+                branch.meta.category!=ZYDIS_CATEGORY_COND_BR) || branch.mnemonic==ZYDIS_MNEMONIC_XBEGIN ||
+                std::int64_t(src)+branch.length+branch.raw.imm[0].value.s!=ip) return {};
+            entry=true;
+        }
+        if (entry) entries.push_back(ip);
+        ip=std::max(ip+1,refs->xref_gap_end);
+    }
+    if (!entries.empty()) {
+        std::lock_guard guard(reader_page_mutex_);
+        entry_pages_[next_entry_page_++%entry_pages_.size()]={begin,end,entries};
+    }
+    return entries;
+}
 
 void ReferenceIndex::publish(const std::filesystem::path &file, std::uint32_t id,
                              const std::shared_ptr<const xref::EncodedIndex> &index) {

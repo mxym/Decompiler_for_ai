@@ -35,9 +35,10 @@ struct BodyFormat {
     // must find the actual instruction and its unique row.
     bool require_call=false;
 };
+inline constexpr std::string_view no_call_row="no verified direct call row at this address";
 inline NativeAnswer no_call_page() {
     NativeAnswer answer;
-    answer.error="no verified direct call row at this address";
+    answer.error=no_call_row;
     return answer;
 }
 struct FlowListing;
@@ -111,11 +112,11 @@ public:
                         const FunctionCode *recent=nullptr);
     NativeAnswer local(FlowRange range, std::uint32_t target, NativeMode mode, std::string_view reg, unsigned limit,
                        bool function_entry,const FunctionCode *recent=nullptr);
-    // The supplied handlers are independent entries in the same runtime
-    // function. Never seed them with registers from the ordinary entry.
-    std::optional<NativeAnswer> handler_local(FlowRange range,std::span<const std::uint32_t> entries,
+    // The supplied handlers or external branch targets are independent
+    // entries in one runtime range. They inherit no normal-entry state.
+    std::optional<NativeAnswer> secondary_local(FlowRange range,std::span<const std::uint32_t> entries,
                        std::uint32_t target,NativeMode mode,std::string_view reg,unsigned limit,unsigned skip,
-                       std::uint32_t &sole_entry);
+                       std::uint32_t &sole_entry,std::span<const std::uint32_t> direct_entries);
 
 private:
     struct State;

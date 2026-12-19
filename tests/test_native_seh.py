@@ -412,6 +412,13 @@ def check(exe, root):
     nested[0x455]=4  # Ends before the protected CALL completes.
     path.write_bytes(nested)
     assert "error" in call_pages(exe,path,root,"--session","explain call:1030")[0]
+    # A verified jump into another part of the same cold extent must
+    # not make the unprotected nested pad a valid CALL path.
+    nested[0x240]=0xc3
+    nested[0x250:0x255]=bytes.fromhex("e9 ebffffff")
+    path.write_bytes(nested)
+    refs,invalid=call_pages(exe,path,root,"--session-compact","xref rva:1040","explain call:1030")
+    assert 0x1050 in targets(refs) and "error" in invalid,(refs,invalid)
     # A small pad jumps back to a long, already verified normal suffix.
     # The normal instructions must not consume the pad's walk budget.
     shared=isolated_cleanup()

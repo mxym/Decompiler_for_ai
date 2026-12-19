@@ -408,6 +408,62 @@ def check_direct_call_selector(exe, tmp):
         assert following["lines"][0]["rva"]>0x1012 and cmp.get("error") and jump.get("error")
 
 
+def check_cold_call_pages(exe, tmp):
+    # Split Win64 range. The ordinary entry returns immediately. Only
+    # branches from the hot range can establish the remaining boundaries.
+    path=Path(tmp)/"split-calls.exe"
+    simple="c3 cc cc cc b9 29000000 85 d2 74 05 e8 0e000000 83 c0 01 c3"
+    joined="c3 cc cc cc b9 29000000 eb05 b9 2b000000 e8 0b000000 83 c0 01 c3"
+
+    def prepare(hot,cold=simple):
+        data,entries=program([bytes.fromhex(s) for s in (hot,cold,"8b c1 c3")])
+        raw=len(data)-12*len(entries)
+        rva,size=struct.unpack_from("<II",data,0x98+136)
+        for i in range(len(entries)):
+            struct.pack_into("<I",data,raw+12*i+8,rva+size)
+        struct.pack_into("<III",data,0x98+240+48,size+4,rva,size+4)
+        data+=bytes.fromhex("01 00 00 00")
+        path.write_bytes(data)
+
+    def sessions(*commands):
+        for mode in ("--session","--session-compact"):
+            yield call_pages(exe,path,tmp,mode,*commands)
+
+    # Two sources to one root still give one body and a repeatable next
+    # page. A direct query by itself must not initiate a global scan.
+    prepare("74 12 eb 10")
+    for before,refs,call,after,src,guards,again in sessions(
+            "explain call:101d 1","xref call:rva:1030 1","explain call:@1 1","next",
+            "origin 101d,rcx","guards 101d","explain call:101d 1"):
+        assert before.get("error") and refs["lines"][0]["rva"]==0x101d
+        assert call==again and call["limited"] and "1030" in call["lines"][0]["text"],call
+        assert after["lines"][0]["rva"]==0x1022,after
+        assert src["lines"]==[{"rva":0x1014,"text":"mov ecx, 0x29"}],src
+        assert [r["rva"] for r in guards["lines"]]==[0x101b],guards
+
+    # Two independent inputs to one call must not select an arbitrary value.
+    prepare("74 19 eb 10",joined)
+    for refs,call,src in sessions("xref call:rva:1030 1","explain call:@1 1","origin 1020,rcx"):
+        assert call["lines"]==[{"rva":0x1020,"text":"call +0x1030"}] and not call["limited"],call
+        assert {r["rva"] for r in src["lines"]}=={0x1014,0x101b},src
+
+    # An edge that bypasses the definition is not an implicit assignment.
+    prepare("74 1b eb 10")
+    for refs,call,src in sessions("xref call:rva:1030 1","explain call:@1 1","origin 101d,rcx"):
+        assert call["lines"]==[{"rva":0x101d,"text":"call +0x1030"}],call
+        assert src["lines"] and "additional sources unresolved" in src["scope"],src
+
+    # LEA, an external CALL, conflicting roots, and a jump into a MOV
+    # immediate containing a plausible E8 may not promote a cold body.
+    for hot,cold,at in (("48 8d 0d 0d000000 c3",simple,"101d"),
+                        ("e8 0f000000 c3",simple,"101d"),
+                        ("74 14 eb 10",simple,"101d"),
+                        ("eb 10","48 b8 e8 09000000 00 00 00 c3","1012")):
+        prepare(hot,cold)
+        for refs,call in sessions("xref rva:1014","explain call:"+at):
+            assert call.get("error") and not call.get("lines"),call
+
+
 def check_explain_direct_call_page(exe, tmp):
     from test_native_elf_split import framed, jump
 
@@ -622,6 +678,7 @@ def main():
         check_inline_assembly_scope(exe, tmp)
         check_distinct_direct_calls(exe, tmp)
         check_direct_call_selector(exe, tmp)
+        check_cold_call_pages(exe, tmp)
         check_explain_direct_call_page(exe, tmp)
         check_pe_call_pages(exe, tmp)
         check_explain_projected_e8_page(exe, tmp)

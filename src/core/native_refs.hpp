@@ -7,6 +7,7 @@
 #include <array>
 #include <atomic>
 #include <memory>
+#include <mutex>
 #include <unordered_set>
 
 namespace dfa::native {
@@ -15,6 +16,11 @@ class ReferenceIndex {
   public:
     ReferenceIndex();
     ~ReferenceIndex();
+    // Full lookups serialize their mutable mappings. A local query can
+    // inspect a ready run but must never wait for a background build.
+    mutable std::mutex access;
+    std::vector<std::uint32_t> external_entries(const Image &image,std::uint32_t begin,
+                                                std::uint32_t end) const;
     NativeAnswer find(const Image &image, const std::filesystem::path &cache, std::uint32_t target, std::uint32_t limit,
                       std::uint32_t skip, xref::Detail detail=xref::Detail::Full,
                       xref::Selection selection=xref::Selection::All);
@@ -62,6 +68,14 @@ class ReferenceIndex {
     mutable std::mutex reader_page_mutex_;
     std::array<std::vector<std::uint64_t>,8> reader_pages_;
     std::size_t next_reader_page_=0;
+    // Pin small, verified entry sets for repeated evidence queries and
+    // continuation pages, even if another request changes the mapped run.
+    struct EntryPage {
+        std::uint32_t begin=0,end=0;
+        std::vector<std::uint32_t> roots;
+    };
+    mutable std::array<EntryPage,8> entry_pages_;
+    mutable std::size_t next_entry_page_=0;
     std::uint32_t remaining_skip(const Image &image,const std::filesystem::path &cache,std::uint32_t target,std::uint32_t skip);
     struct RelocatedPointers;
     struct DeletePointers { void operator()(RelocatedPointers *) const; };
