@@ -259,6 +259,27 @@ def check_eax_return_paths(exe, path):
     assert answers == session(exe, path, *reversed(commands))[::-1]
 
 
+def check_immediate_store_lanes(exe, path):
+    # The whole m128 read falls back to lane-sized sources. Cover both
+    # distinct addresses with equal literal bits, and different dword values.
+    cases=(
+        ("c7 04 24 01 00 00 00 c7 44 24 04 02 00 00 00 48 c7 44 24 08 03 00 00 00",
+         [(0x1014, "[rsp], 0x01"), (0x101b, "[rsp+0x04], 0x02"), (0x1023, "[rsp+0x08], 0x03")]),
+        ("48 c7 04 24 03 00 00 00 48 c7 44 24 08 03 00 00 00",
+         [(0x1014, "[rsp], 0x03"), (0x101c, "[rsp+0x08], 0x03")]),
+    )
+    for stores, expected in cases:
+        body=bytes.fromhex("48 83 ec 18 "+stores+" 66 0f 6f 04 24 48 83 c4 18 c3")
+        path.write_bytes(program([b"\xc3",body])[0])
+        for compact in (False,True):
+            (origin,)=session(exe,path,f"origin {0x1010+len(body)-1:x},xmm0",compact=compact)
+            assert not origin["limited"] and len(origin["lines"])==1+len(expected), origin
+            assert origin["lines"][0]["text"]=="movdqa xmm0, [rsp]", origin
+            for row,(ip,tail) in zip(origin["lines"][1:],expected):
+                assert row["rva"]==ip and row["text"].startswith("stack store: "), origin
+                assert row["text"].endswith(tail), origin
+
+
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as tmp:
         exe = Path(sys.argv[1]).resolve()
@@ -267,4 +288,5 @@ if __name__ == "__main__":
         check_reuse(exe, Path(tmp)/"reuse.dll")
         check_operand_rows(exe, Path(tmp)/"operands.dll")
         check_eax_return_paths(exe, Path(tmp)/"eax-return.dll")
+        check_immediate_store_lanes(exe, Path(tmp)/"immediate-lanes.dll")
     print("[PASS] cross-block stack origins, loop stores and helper frame effects")
