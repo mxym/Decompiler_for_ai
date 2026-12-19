@@ -519,7 +519,7 @@ struct FixedStackTrace {
         const auto &ins=op.ins;
         const auto after=std::uint64_t(ip)+ins.length;
         if (awaited!=none || ip!=next || after>end || op.incoming || op.non_branch_entry ||
-            op.no_return || op.remote_label || ins.address_width!=64 ||
+            op.no_return || op.remote_label ||
             ins.encoding!=ZYDIS_INSTRUCTION_ENCODING_LEGACY) return false;
         next=static_cast<std::uint32_t>(after);
         full_write=none;
@@ -531,6 +531,7 @@ struct FixedStackTrace {
             ins.meta.exception_class==ZYDIS_EXCEPTION_CLASS_NONE &&
             !(ins.attributes&(ZYDIS_ATTRIB_HAS_LOCK|ZYDIS_ATTRIB_IS_PRIVILEGED)))
             return true;
+        if (ins.address_width!=64) return false;
         if (ins.raw.prefix_count && (ins.raw.prefix_count!=1 ||
                                     (ins.raw.prefixes[0].value&0xf0)!=0x40)) return false;
         if (ins.mnemonic==ZYDIS_MNEMONIC_RET)

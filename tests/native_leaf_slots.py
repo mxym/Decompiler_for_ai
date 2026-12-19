@@ -129,7 +129,7 @@ def check_fixed_stack_events(exe, root):
     expected = None
     import json
     import subprocess
-    for padding in ("", "90", "9090", "6690", "0f1f00"):
+    for padding in ("", "90", "9090", "6690", "0f1f00", "6790", "670f1f00", "670f1f440000"):
         fixture, _ = program([b"\xc3", initial+bytes.fromhex(padding)+tail])
         path.write_bytes(fixture)
         ordinary, raw = run(exe, path, ("explain 1010", "function-asm 1010 16"))
@@ -186,6 +186,24 @@ def check_fixed_stack_events(exe, root):
     for answer in (ordinary, compact):
         shown = text(answer).replace(" ", "").replace("0x28", "40").replace("0x30", "48")
         assert not answer["limited"] and shown.count("[rsp+40]") == 2 and "[rsp+48]" in shown, answer
+
+    # An addr32 operand really does access memory; the same prefix
+    # on a decoded NOP does not. Also retain the conditional m32 store.
+    for effect, raw_prefix, displayed in (
+            ("67 8b 4c 24 28", "mov ecx, [esp+0x28]", ("ecx=[u32(esp+40)]", "movecx,[esp+40]")),
+            ("67 89 44 24 28", "mov [esp+0x28], eax", ("[u32(esp+40)]=eax", "mov[esp+40],eax")),
+            ("85 d2 74 04 89 44 24 28", "test edx, edx", ("[rsp+40]=eax", "mov[rsp+40],eax"))):
+        fixture, _ = program([b"\xc3", initial + bytes.fromhex("6790 "+effect) + tail])
+        path.write_bytes(fixture)
+        for mode in ("--session", "--session-compact"):
+            answer, raw = map(json.loads, subprocess.check_output(
+                [exe, path, mode, "--gpu=off"],
+                input=b"explain 1010 40\nfunction-asm 1010 24\n").splitlines())
+            assert raw["lines"][2]["rva"] == 0x1016 and raw["lines"][2]["text"] == raw_prefix, raw
+            assert raw["lines"][0]["text"] == "mov eax, [rsp+0x28]", raw
+            assert raw["lines"][-2]["text"] == "add eax, [rsp+0x28]", raw
+            shown = text(answer).replace(" ", "").replace("0x28", "40")
+            assert not answer["limited"] and any(effect in shown for effect in displayed), answer
 
     # ADD reads the old EAX, unlike the NOP's memory-shaped operand.
     fixture, _ = program([b"\xc3", initial+bytes.fromhex("01c1")+tail])
