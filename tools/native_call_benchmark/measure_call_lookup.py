@@ -1,4 +1,4 @@
-"""Measure discovery, call text, RCX origin and physical CALL from a target RVA."""
+"""Measure discovery, call text, register origin and physical CALL from a target RVA."""
 
 from argparse import ArgumentParser
 from collections import Counter
@@ -9,10 +9,37 @@ import re
 import subprocess
 from time import perf_counter_ns
 
-import tiktoken
 from export_dfa_calls import CallAnchors, body, named_export_forms
 from ground_truth import call_target
 from score import arguments, call_status, constant_results, visible_forms
+
+
+SLOTS = (("rcx", "ecx"), ("rdx", "edx"), ("r8", "r8d"), ("r9", "r9d"))
+
+
+def origin_literal(site, slot, sources, scope, truncated):
+    """Compare only an unambiguous direct write to the requested register."""
+    if slot > len(site["expected_registers"]) or slot > len(site["params"]):
+        return None
+    reg = site["expected_registers"][slot - 1]
+    expected = site["registers"].get(str(reg), {}).get("constant")
+    width = site["params"][slot - 1][1]
+    if expected is None or width not in (1, 2, 4, 8):
+        return None
+    if truncated or len(sources) != 1 or scope != "known predecessor path":
+        return "unresolved"
+    line = sources[0]["text"].strip()
+    dst, low = SLOTS[slot - 1]
+    mov = re.fullmatch(rf"(?:mov|movabs) ({dst}|{low}), (0x[0-9A-Fa-f]+|-?[0-9]+)", line)
+    if mov:
+        value = int(mov[2], 16 if mov[2].startswith("0x") else 10)
+        if mov[1] == low:
+            value &= 0xffffffff
+    elif re.fullmatch(rf"(?:xor|sub) ({dst}|{low}), \1", line):
+        value = 0
+    else:
+        return "unresolved"
+    return "correct" if (value - expected) % (1 << (8 * width)) == 0 else "wrong"
 
 
 def strict(site):
@@ -34,7 +61,7 @@ def matches(answer, target, names):
     return hits
 
 
-def measure(executable, binary, truth, encoder, route):
+def measure(executable, binary, truth, encoder, route, rank=1, slot=1):
     data = json.loads(truth.read_bytes())
     if sha256(binary.read_bytes()).hexdigest() != data["binary_sha256"]:
         raise ValueError(f"Wrong binary for {truth}")
@@ -46,7 +73,8 @@ def measure(executable, binary, truth, encoder, route):
     with subprocess.Popen([executable, binary, "--session-compact", "--gpu=off"],
                           stdin=subprocess.PIPE, stdout=subprocess.PIPE) as proc:
         for target in targets:
-            row = dict(file=binary.name, target=target, tokens=[], ns=[], errors=[], status="no_xref")
+            row = dict(file=binary.name, target=target, rank=rank, slot=slot, tokens=[], ns=[], errors=[],
+                       status="no_xref")
             results.append(row)
 
             def ask(command):
@@ -62,12 +90,16 @@ def measure(executable, binary, truth, encoder, route):
                     row["errors"].append([command, answer["error"]])
                 return answer
 
-            refs = ask(f"xref call:rva:{target:x} 1")
+            refs = ask(f"xref call:rva:{target:x} {rank}")
             if not refs.get("lines"):
                 continue
-            pc = row["pc"] = refs["lines"][0]["rva"]
-            text = ask("explain call:@1 1" if route == "row" else "explain @1")
-            source = ask(f"origin rva:{pc:x},rcx")
+            if len(refs["lines"]) < rank:
+                row["status"] = "no_such_rank"
+                continue
+            pc = row["pc"] = refs["lines"][rank - 1]["rva"]
+            text = ask(f"explain call:@{rank} 1" if route == "row" else f"explain @{rank}")
+            source = ask(f"origin rva:{pc:x},{SLOTS[slot - 1][0]}")
+            scope = source.get("scope")
             sources = list(source.get("lines", []))
             while source.get("limited") and len(row["ns"]) < 258:
                 source = ask("next")
@@ -95,6 +127,8 @@ def measure(executable, binary, truth, encoder, route):
                     record = ("ok", {}, {pc: visible}, {}, {})
                     row["status"], _ = call_status(record, pc, site, "dfa")
                 row["constants"] = list(constant_results(visible, site))
+                row["has_slot"] = slot <= len(site["expected_registers"]) and slot <= len(site["params"])
+                row["origin_literal"] = origin_literal(site, slot, sources, scope, row["truncated"])
         proc.stdin.close()
         if proc.wait(timeout=60):
             raise RuntimeError(f"Session failed on {binary}")
@@ -108,6 +142,7 @@ def summary(rows):
     return dict(tasks=len(rows), requests=sum(len(r["ns"]) for r in rows),
                 verified=sum(bool(r.get("verified")) for r in rows),
                 source_nonempty=sum(bool(r.get("source_rows")) for r in rows),
+                origin_constants=Counter(r["origin_literal"] for r in rows if r.get("origin_literal")),
                 truncated=sum(bool(r.get("truncated")) for r in rows),
                 errors=sum(len(r["errors"]) for r in rows), status=Counter(r["status"] for r in rows),
                 constants=Counter(s for r in rows for _, s in r.get("constants", [])),
@@ -119,20 +154,27 @@ def main():
     cli = ArgumentParser(description=__doc__)
     cli.add_argument("executable", type=Path)
     cli.add_argument("--route", choices=("page", "row"), default="row")
+    cli.add_argument("--rank", type=int, default=1, help="One-based index in the xref reply")
+    cli.add_argument("--slot", type=int, choices=range(1, 5), default=1, help="Win64 integer register position")
     cli.add_argument("--pair", nargs=2, action="append", type=Path, required=True, metavar=("DLL", "TRUTH"))
     cli.add_argument("--out", type=Path, help="Write per-target metrics as JSONL")
     args = cli.parse_args()
+    if args.rank < 1:
+        cli.error("--rank must be positive")
+    import tiktoken
     encoder = tiktoken.get_encoding("o200k_base")
     rows = []
     for binary, truth in args.pair:
-        rows.extend(measure(args.executable.resolve(), binary, truth, encoder, args.route))
+        rows.extend(measure(args.executable.resolve(), binary, truth, encoder, args.route, args.rank, args.slot))
     if not rows:
         raise ValueError("No strict integer targets")
     if args.out:
         with args.out.open("w", encoding="utf-8") as out:
             for row in rows:
                 print(json.dumps(row), file=out)
-    print(json.dumps(dict(route=args.route, all=summary(rows), strict=summary([r for r in rows if r.get("strict")]))))
+    print(json.dumps(dict(route=args.route, rank=args.rank, slot=args.slot, all=summary(rows),
+                          strict=summary([r for r in rows if r.get("strict")]),
+                          strict_slot=summary([r for r in rows if r.get("has_slot")]))))
 
 
 if __name__ == "__main__":

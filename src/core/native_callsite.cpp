@@ -1294,7 +1294,7 @@ class CallDefinitions {
 public:
     CallDefinitions(const Image &image,const FunctionCode &code,U32 entry) : image(image),code(code),entry(entry) {}
     struct Setup {
-        unsigned supplied=0,full_writes=0;
+        unsigned supplied=0,full_writes=0,modified=0;
         std::int64_t low=INT64_MAX,high=0,base=INT64_MAX;
         bool complete(unsigned count) const {
             return supplied==(1u<<count)-1 && (!high || (base<=low && high-base<=8));
@@ -1303,7 +1303,7 @@ public:
     // Only writes to a local buffer passed by address may extend beyond
     // the home space. Keep this information separate for each predecessor.
     bool setup_step(const FunctionOp &op,const CallInputs &layout,bool trial,Setup &writes) const {
-        auto &[supplied,full_writes,low,high,base]=writes;
+        auto &[supplied,full_writes,modified,low,high,base]=writes;
         const auto args=slots(image);
         const auto &ins=op.ins;
         if (address_hint(ins)) return true;
@@ -1323,21 +1323,38 @@ public:
             ins.mnemonic!=ZYDIS_MNEMONIC_XBEGIN &&
             ins.mnemonic!=ZYDIS_MNEMONIC_LOOP && ins.mnemonic!=ZYDIS_MNEMONIC_LOOPE &&
             ins.mnemonic!=ZYDIS_MNEMONIC_LOOPNE) return true;
-        // Address arithmetic in a scratch register cannot populate an
-        // extra slot. One-operand IMUL writes the implicit RDX:RAX pair.
+        // For a two-address update, keep searching for a full definition
+        // on this path. The update itself does not supply a missing input.
+        // The immediate three-operand IMUL has an independent source.
+        // The one-operand form also writes the implicit RDX:RAX pair.
+        const bool product=trial && m==ZYDIS_MNEMONIC_IMUL && ins.operand_count_visible==3 &&
+            op.ops[2].type==ZYDIS_OPERAND_TYPE_IMMEDIATE;
         if (trial && (m==ZYDIS_MNEMONIC_ADD || m==ZYDIS_MNEMONIC_SUB || m==ZYDIS_MNEMONIC_INC ||
                       m==ZYDIS_MNEMONIC_DEC || m==ZYDIS_MNEMONIC_AND || m==ZYDIS_MNEMONIC_OR ||
                       m==ZYDIS_MNEMONIC_SHL || m==ZYDIS_MNEMONIC_SHR || m==ZYDIS_MNEMONIC_SAR ||
-                      (m==ZYDIS_MNEMONIC_IMUL && ins.operand_count_visible>=2) ||
+                      (m==ZYDIS_MNEMONIC_IMUL && ins.operand_count_visible==2) ||
                       ins.meta.category==ZYDIS_CATEGORY_CMOV || ins.meta.category==ZYDIS_CATEGORY_SETCC) &&
             ins.operand_count_visible && op.ops[0].type==ZYDIS_OPERAND_TYPE_REGISTER) {
             const auto reg=full(op.ops[0].reg.value);
-            return bit(reg) && reg!=ZYDIS_REGISTER_RSP &&
-                ((full_writes&bit(reg)) || std::ranges::find(args,reg)==args.end());
+            if (!bit(reg) || reg==ZYDIS_REGISTER_RSP) return false;
+            if (full_writes&bit(reg)) return true;
+            const auto it=std::ranges::find(args,reg);
+            if (it==args.end()) return true;
+            const auto index=static_cast<unsigned>(it-args.begin());
+            if (index>=layout.count || !layout.bits[index] || op.ops[0].size<32 ||
+                (supplied&(1u<<index))) return false;
+            if (ins.operand_count_visible==2 && op.ops[1].type==ZYDIS_OPERAND_TYPE_REGISTER) {
+                const auto src=full(op.ops[1].reg.value);
+                const auto source=std::ranges::find(args,src);
+                if (src!=ZYDIS_REGISTER_RAX && !win64_nonvolatile_gpr(src) &&
+                    (source==args.end() || static_cast<unsigned>(source-args.begin())>=layout.count)) return false;
+            }
+            modified|=bit(reg);
+            return true;
         }
-        if (ins.operand_count_visible!=2 || (m!=ZYDIS_MNEMONIC_MOV && m!=ZYDIS_MNEMONIC_LEA &&
+        if (!product && (ins.operand_count_visible!=2 || (m!=ZYDIS_MNEMONIC_MOV && m!=ZYDIS_MNEMONIC_LEA &&
             m!=ZYDIS_MNEMONIC_MOVZX && m!=ZYDIS_MNEMONIC_MOVSX && m!=ZYDIS_MNEMONIC_MOVSXD &&
-            !zero(op))) return false;
+            !zero(op)))) return false;
         const auto &dst=op.ops[0],&src=op.ops[1];
         if (trial && dst.type==ZYDIS_OPERAND_TYPE_MEMORY && m==ZYDIS_MNEMONIC_MOV) {
             if (dst.mem.base==ZYDIS_REGISTER_RSP) {
@@ -1365,12 +1382,12 @@ public:
         // an earlier temporary. Keep scanning for *other* slots and for
         // writes to outgoing stack arguments, including on other arms.
         if (supplied&(1u<<i)) return trial && (full_writes&bit(reg));
-        if (dst.size<layout.bits[i] && dst.size!=32) return false;
+        if ((dst.size<layout.bits[i] && dst.size!=32) || ((modified&bit(reg)) && dst.size<32)) return false;
         if (dst.size>=32) full_writes|=bit(reg);
         if (!zero(op) && src.type==ZYDIS_OPERAND_TYPE_REGISTER &&
             !win64_nonvolatile_gpr(full(src.reg.value)) && full(src.reg.value)!=ZYDIS_REGISTER_RAX)
             return false;
-        if (trial && m==ZYDIS_MNEMONIC_LEA && dst.size==64 && ins.address_width==64 &&
+        if (trial && !(modified&bit(reg)) && m==ZYDIS_MNEMONIC_LEA && dst.size==64 && ins.address_width==64 &&
             src.type==ZYDIS_OPERAND_TYPE_MEMORY && src.mem.type==ZYDIS_MEMOP_TYPE_AGEN &&
             src.mem.base==ZYDIS_REGISTER_RSP && src.mem.index==ZYDIS_REGISTER_NONE &&
             src.mem.disp.value>=40 && src.mem.disp.value<=4096) base=src.mem.disp.value;
@@ -1426,7 +1443,10 @@ public:
                         if (!left || !join_work) return false;
                         --join_work;
                         const auto from=code.ops.find(edge->from);
-                        if (from==code.ops.end() || from->first>=at->first ||
+                        // A compiler can place an arm after the shared
+                        // call. Require every path, including that arm,
+                        // to reach its own assignment and returning call.
+                        if (from==code.ops.end() || from==at ||
                             from->second.direct!=at->first || !from->second.ins.raw.imm[0].is_relative ||
                             (from->second.ins.mnemonic!=ZYDIS_MNEMONIC_JMP &&
                              !setup_step(from->second,layout,true,writes)) ||
@@ -1441,7 +1461,7 @@ public:
                 const auto &[ip,op]=*--at;
                 const auto &ins=op.ins;
                 if (ins.meta.category==ZYDIS_CATEGORY_CALL)
-                    return writes.complete(layout.count) && ins.meta.branch_type==ZYDIS_BRANCH_TYPE_NEAR &&
+                    return ip!=call->first && writes.complete(layout.count) && ins.meta.branch_type==ZYDIS_BRANCH_TYPE_NEAR &&
                         !op.linked() && !op.no_return && (!op.direct || *op.direct!=ip+ins.length);
                 // A first call has no local reset. A separately verified
                 // reset can corroborate an explicit, straight-line setup
@@ -1467,6 +1487,7 @@ public:
                     // other input and a separate reset at another site.
                     if (!writes.complete(layout.count) &&
                         (layout.count<2 || layout.bits[0]!=64 || writes.high || !(pushed&saved_first) ||
+                         (writes.modified&bit(ZYDIS_REGISTER_RCX)) ||
                          writes.supplied!=(1u<<layout.count)-2)) return false;
                     return next==ip && (depth+op.ops[1].imm.value.u)%16==8 && confirmed();
                 }

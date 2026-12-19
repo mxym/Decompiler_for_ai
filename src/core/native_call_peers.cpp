@@ -103,7 +103,7 @@ bool flags_only(const ZydisDecodedInstruction &ins) {
 // the assignment group, a cycle or an unaccounted entry invalidates it.
 // Never use this proof on exceptional roots or through computed jumps.
 using Position=std::vector<FlowInstruction>::const_iterator;
-bool prior_reset(const Image &image,const PeerBody &code,Position start) {
+bool prior_reset(const Image &image,const PeerBody &code,Position start,U32 call) {
     if (code.dispatch || code.ops.size()>1024) return false;
     unsigned remaining=28,branches=4;
     const auto scan=[&](auto &self,Position pos)->bool {
@@ -117,7 +117,10 @@ bool prior_reset(const Image &image,const PeerBody &code,Position start) {
                 bool found=false;
                 for (auto src=code.ops.begin();src!=code.ops.end();++src) {
                     if (src->target!=pos->ip) continue;
-                    if (src>=pos || (src->flow!=Flow::Jump && src->flow!=Flow::Conditional) ||
+                    // Block order is arbitrary. Follow a later predecessor
+                    // too. A cycle without a reset exhausts the branch
+                    // budget, and this very call cannot reset its own group.
+                    if (src==pos || (src->flow!=Flow::Jump && src->flow!=Flow::Conditional) ||
                         code.transfer(src->ip)) return false;
                     if (src->flow==Flow::Conditional) {
                         ZydisDecodedInstruction branch;
@@ -133,7 +136,8 @@ bool prior_reset(const Image &image,const PeerBody &code,Position start) {
             } else if (!falls) return false;
             pos=prev;
             if (pos->flow==Flow::Call)
-                return pos->target!=pos->ip+pos->length && !code.transfer(pos->ip);
+                return pos->ip!=call && !pos->no_return &&
+                    pos->target!=pos->ip+pos->length && !code.transfer(pos->ip);
             ZydisDecodedInstruction ins;
             ZydisDecodedOperand ops[ZYDIS_MAX_OPERAND_COUNT_VISIBLE];
             if (!intel_decoder().read(image.at(pos->ip,true),ins,ops) || ins.length!=pos->length ||
@@ -240,7 +244,7 @@ void observe(const Image &image,const PeerBody &code,U32 pc,U32 target,CallPeers
     const auto count=std::bit_width(written);
     out.counts|=1u<<count;
     if (reset) (conditional ? guarded : out.fresh)|=1u<<count;
-    else if (ordinary && !(guarded&(1u<<count)) && prior_reset(image,code,group)) guarded|=1u<<count;
+    else if (ordinary && !(guarded&(1u<<count)) && prior_reset(image,code,group,pc)) guarded|=1u<<count;
     if (wide&(1u<<(count-1))) out.wide|=1u<<count;
 }
 

@@ -632,6 +632,36 @@ def check_peer_setups(exe, path):
         view = text(run(exe, path, queries[:1])[0])
         assert ("sub_1010(" in view) == valid, (arm, skip, other, view)
 
+    # The same two definitions may appear before and after the common
+    # CALL. A missing write, an extra slot or a cycle still blocks it.
+    bump = bytes.fromhex("48 83 c1 10")
+    front = frame + bytes.fromhex("85 ff 74 13") + reset + arg
+    for arm, valid in ((reset+arg, True), (reset+arg+bump, True), (reset, False),
+                       (reset+bump, False), (reset+arg+fourth, False),
+                       (bytes.fromhex("85 c0 74 fc")+arg, False)):
+        back = bytes((0xeb, (-len(end)-len(arm)-7) & 255))
+        q = image(leaf, [(front, end+arm+back, 1)])
+        view = text(run(exe, path, q)[0])
+        assert ("sub_1010(" in view) == valid, (arm, view)
+
+    # A full definition must precede a read-modify-write on its path.
+    for group, valid in ((arg+bump, True), (bump, False), (bytes.fromhex("b1 05")+bump, False),
+                         (arg+bytes.fromhex("48 0f af cf"), True), (bytes.fromhex("48 6b cb 07"), True),
+                         (arg+bytes.fromhex("48 f7 eb"), False), (arg+bytes.fromhex("48 83 c2 10"), False),
+                         (arg+bytes.fromhex("48 01 d1"), False)):
+        q = image(leaf, [(frame+reset+group, end, 1)])
+        view = text(run(exe, path, q)[0])
+        assert ("sub_1010(" in view) == valid, (group, view)
+
+    # A separate caller can have the same reordered predecessor.
+    for gap, valid in ((reset, True), (reset + bytes.fromhex("89 da"), False),
+                       (bytes.fromhex("85 c0 74 fc"), False)):
+        front = frame + bytes.fromhex("eb 0d") + arg
+        back = bytes((0xeb, (-15-len(gap)) & 255))
+        q = image(leaf, [first, (front, end+gap+back, 1), (frame+arg, end, 1)])
+        view = text(run(exe, path, q[:1])[0])
+        assert ("sub_1010(" in view) == valid, (gap, view)
+
     # A long owner with a small reachable region can still provide a
     # peer. Do not count the same bytes after an unconditional return.
     for prefix, valid in ((b"", True), (end, False)):

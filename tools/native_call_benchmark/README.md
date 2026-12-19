@@ -67,7 +67,11 @@ The script selects strict integer calls by DWARF site and a target unique in the
 
 按严格整数样本中的目标去重，只给目标地址。用 `xref call:rva:T 1` 取首个结果，接 `explain call:@1 1`（`--route page` 使用 `explain @1`），对 xref 返回的物理位置做 `origin rva:PC,rcx` 及续页，最后 `asm rva:PC 1`。计入每次请求和原始 JSON 的 o200k_base token，耗时是会话请求到读完响应的时间。每个文件启动一个 CPU 精简会话。计时包含首条请求的等待，排除 Python 评分和进程退出。
 
-The query never uses the compiler's call-site address to select or retry a result. `verified` checks the E8 destination from the binary and a CALL at that PC in the assembly reply. `source_nonempty` counts origin replies with at least one line. It does not prove the final value. Only first hits with independent strict site records are scored for arity, slot order and known constants. A repeated target on a page is ambiguous. This measures a reader's ability to attribute one answer from that reply, separately from the full-function benchmark.
+Use `--rank 2 --slot 2` to ask about RDX at the second xref. Rank and slot are independent. Each run pays for its full xref request. If the requested row is missing, the benchmark records that outcome without choosing another site. The first four Win64 integer positions use RCX, RDX, R8 and R9.
+
+The query never uses the compiler's call-site address to select or retry a result. `verified` checks the E8 destination from the binary and a CALL at that PC in the assembly reply. `source_nonempty` counts origin replies with at least one line. It does not prove the final value. Only selected hits with independent strict site records are scored for arity, slot order and known constants. A repeated target on a page is ambiguous. This measures a reader's ability to attribute one answer from that reply, separately from the full-function benchmark.
+
+`strict_slot` further requires the requested integer position to exist. `origin_constants` separately compares a single literal move or self-zeroing instruction on a known predecessor path to a compiler-recorded constant at that position. Compare at parameter width, applying zero extension on 32-bit writes. Exclude unknown constants and report partial paths, multiple source rows and unsupported expressions as unresolved.
 
 ## 评分口径 / Scoring
 

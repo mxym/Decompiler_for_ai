@@ -4,11 +4,31 @@ from collections import Counter
 from capstone import Cs, CS_ARCH_X86, CS_MODE_64
 
 from export_dfa_calls import CallAnchors, get_function, named_export_forms, unique_export_targets
+from measure_call_lookup import origin_literal
 
 from score import arguments, call_status, display_integer, display_key, score, visible_forms
 
 
 class VisibleCallTests(unittest.TestCase):
+    def test_origin_slot(self):
+        site = dict(params=[["integer", 8]] * 2, expected_registers=[2, 1],
+                    registers={"1": {"constant": 0xffffffff}})
+
+        def check(text, n=2, scope="known predecessor path", truncated=False):
+            return origin_literal(site, n, [{"text": text}], scope, truncated)
+
+        self.assertEqual(check("mov edx, -1"), "correct")
+        self.assertEqual(check("mov rdx, -1"), "wrong")
+        self.assertEqual(check("mov ecx, -1"), "unresolved")
+        self.assertEqual(check("mov edx, -1", truncated=True), "unresolved")
+        self.assertEqual(check("mov edx, -1", scope="partial"), "unresolved")
+        self.assertIsNone(check("xor r8d, r8d", n=3))
+        self.assertIsNone(check("xor ecx, ecx", n=1))
+        site["registers"]["1"]["constant"] = 0
+        self.assertEqual(check("xor edx, edx"), "correct")
+        self.assertEqual(check("sub rdx, rdx"), "correct")
+        self.assertEqual(check("xor edx, ecx"), "unresolved")
+
     def test_negated_anonymous_call(self):
         self.assertEqual(
             visible_forms("if (!sub_1540(image+0x32049,rdx,r8).al) {"),
