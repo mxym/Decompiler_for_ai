@@ -2540,6 +2540,43 @@ NativeAnswer local_query(const Image &image, NativeMode mode, std::uint32_t begi
                 text += " (partial register write)";
             const bool supplies_base=next_is_base;
             evidence(previous,std::move(text));
+            // Trace the exact physical scalar input of the selected integer writer.
+            // This is a bit-width handoff, not evaluation of the FP conversion.
+            if (origin && origin->expand_operands && !origin->first_write_only &&
+                !origin->callee_entry && !supplies_base && n==0 &&
+                (width==32 || width==64) && (op.size==32 || op.size==64) &&
+                op.actions==ZYDIS_OPERAND_ACTION_WRITE && image.is_elf() && image.sysv_abi() &&
+                item.ins.operand_count_visible==2 &&
+                !(item.ins.attributes&ZYDIS_ATTRIB_HAS_SEGMENT) &&
+                (item.ins.encoding==ZYDIS_INSTRUCTION_ENCODING_LEGACY ||
+                 item.ins.encoding==ZYDIS_INSTRUCTION_ENCODING_VEX)) {
+                const unsigned bits=m==ZYDIS_MNEMONIC_CVTTSS2SI || m==ZYDIS_MNEMONIC_VCVTTSS2SI ? 32u :
+                    m==ZYDIS_MNEMONIC_CVTTSD2SI || m==ZYDIS_MNEMONIC_VCVTTSD2SI ? 64u : 0u;
+                const auto &src=item.op[1];
+                if (bits && src.type==ZYDIS_OPERAND_TYPE_REGISTER &&
+                    src.reg.value>=ZYDIS_REGISTER_XMM0 && src.reg.value<=ZYDIS_REGISTER_XMM15 &&
+                    src.actions==ZYDIS_OPERAND_ACTION_READ &&
+                    xmm_use_lanes(item.ins,item.op,src.reg.value-ZYDIS_REGISTER_XMM0)==(bits==32 ? 1u : 3u) &&
+                    out.lines.size()<limit) {
+                    auto name=std::string(ZydisRegisterGetString(src.reg.value))+(bits==32 ? ".f32" : ".f64");
+                    OriginScan child(origin);
+                    auto source=local_query(image,NativeMode::Origin,begin,previous,name,
+                        limit-out.lines.size(),history.first(pos),reaches_entry,&child);
+                    // A vector predecessor request belongs to the conversion point,
+                    // not the outer integer query. Keep the original writer if
+                    // this local slice cannot finish its evidence on its own.
+                    if (source.error.empty() && !source.lines.empty() &&
+                        child.xmm_pending.empty() && child.pending.empty() &&
+                        !child.needs_operand_paths && !child.needs_stack_path && !child.stack_read) {
+                        origin->assumptions.merge(child.assumptions);
+                        if (child.uncertain) origin->uncertain=true;
+                        out.scope=std::move(source.scope);
+                        out.limited=source.limited;
+                        for (auto &line:source.lines) out.lines.push_back(std::move(line));
+                    }
+                    return out;
+                }
+            }
             if (op.actions & ZYDIS_OPERAND_ACTION_CONDWRITE || (op.size<width && op.size!=32)) {
                 if ((!origin || (!origin->first_write_only && origin->expand_select)) && n==0 &&
                     item.ins.meta.category==ZYDIS_CATEGORY_CMOV && item.ins.operand_count_visible==2 &&
