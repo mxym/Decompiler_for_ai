@@ -1,6 +1,6 @@
 # Win64 混合标量调用与独立项目对照
 
-[路线 C](../ROADMAP.md) 沿用[栈传值](2026-12-20-native-stack-arguments.md)的调用点口径。使用同一编译器的新项目能检查迁移效果，仍不能代表其他工具链和平台。
+[路线 C](../ROADMAP.md) 沿用[栈传值](2026-12-20-native-stack-arguments.md)的调用点口径。补充同一编译器下不同项目的构建，仍不能代表其他工具链和平台。
 
 ## 变化
 
@@ -24,7 +24,9 @@
 
 按调用方、调用地址顺序在 `--session-compact --gpu=off` 中发 `explain call:rva:<hex>`，o200k_base 包括请求与回包。浮点组 58,232 → 59,894 token，栈组 179,931 → 181,927。两组共多 3,658 token，增加 218 处匹配。交替顺序各两遍，单次会话查询 P95 浮点组 1.66–1.81 → 1.68–1.71 ms，栈组 0.99–1.05 → 1.05–1.06 ms。这里已知调用地址，没有计算发现调用的成本。
 
-## 六个新项目
+## 六个新增构建
+
+这里按构建计数。meshoptimizer v0.22 是新增版本，同一项目的 v0.23 已用于[此前的栈传值测试](2026-12-20-native-win64-stack-forwarding.md)。六个构建都已进入回归集，后续评估迁移能力时排除这些项目的其他版本。
 
 先固定实现再评分。以下均为 GCC 15.2 MinGW x86-64，`-O2 -g -gdwarf-5 -shared -Wl,--export-all-symbols`，C 使用 gnu11，C++ 使用 c++17。以 `objcopy --strip-all` 的文件作分析输入，原始文件转 elf64-x86-64 后用 [ground_truth.py](../../tools/native_call_benchmark/ground_truth.py) 取同一构建的编译记录。分析前核对二进制摘要。仅静态读取，未运行被分析库。
 

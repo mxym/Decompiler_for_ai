@@ -2,6 +2,7 @@
 #include "dfa/native_query.hpp"
 #include "native_image.hpp"
 #include <memory>
+#include <span>
 
 namespace dfa::native {
 enum class Flow : std::uint8_t { Next, Stop, Jump, Conditional, Call, IndirectJump };
@@ -110,6 +111,11 @@ public:
                         const FunctionCode *recent=nullptr);
     NativeAnswer local(FlowRange range, std::uint32_t target, NativeMode mode, std::string_view reg, unsigned limit,
                        bool function_entry,const FunctionCode *recent=nullptr);
+    // The supplied handlers are independent entries in the same runtime
+    // function. Never seed them with registers from the ordinary entry.
+    std::optional<NativeAnswer> handler_local(FlowRange range,std::span<const std::uint32_t> entries,
+                       std::uint32_t target,NativeMode mode,std::string_view reg,unsigned limit,unsigned skip,
+                       std::uint32_t &sole_entry);
 
 private:
     struct State;

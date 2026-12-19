@@ -546,6 +546,37 @@ struct FunctionLocations {
     static bool known(native::InstructionPosition position) {
         return position==native::InstructionPosition::Start || position==native::InstructionPosition::Fallthrough;
     }
+    std::optional<NativeAnswer> handler_evidence(const native::Image::RuntimePiece &owner,
+            const native::ExceptionPaths &paths,std::uint32_t at,NativeMode mode,std::string_view reg,
+            unsigned limit,unsigned skip=0) const {
+        if (!trusted_entries(paths) || owner.begin!=owner.entry ||
+            owner.end!=owner.entry_end || at==owner.entry) return {};
+        // A shared cleanup may have no unique landing pad. Consider
+        // higher roots too: cold blocks can branch back to the use.
+        std::vector<std::uint32_t> roots;
+        const auto add=[&](auto ip) {
+            if (ip>owner.entry && ip<owner.end && (roots.empty() || roots.back()!=ip)) roots.push_back(ip);
+        };
+        for (const auto &path:paths.paths) {
+            add(path.entry);
+            for (auto resume:path.continuations) add(resume);
+            if (roots.size()>4096) return {};
+        }
+        std::sort(roots.begin(),roots.end());
+        roots.erase(std::unique(roots.begin(),roots.end()),roots.end());
+        if (roots.empty() || roots.size()>64) return {};
+        const native::FlowRange primary{owner.entry,owner.entry_end};
+        if (position(primary,at)!=native::InstructionPosition::Unreached) return {};
+        std::uint32_t sole_entry=0;
+        auto result=session->handler_local(primary,roots,at,mode,reg,limit,skip,sole_entry);
+        if (result && result->error.empty()) {
+            result->scope+="; ";
+            result->scope+=sole_entry ? exception_label(paths,sole_entry,owner.entry) : "EH";
+            if (!sole_entry && paths.format.find("unverified")!=std::string::npos)
+                result->scope+="; personality unverified";
+        }
+        return result;
+    }
     // An exception transfer starts a different data-flow context. Never
     // merge its incoming registers or flags into the ordinary function.
     std::optional<std::uint32_t> exception_root(const native::Image::RuntimePiece &owner,
@@ -788,7 +819,12 @@ NativeAnswer query_image(const native::Image &image, const std::filesystem::path
         if (handler && from.empty()) {
             eh.checked=true;
             const auto owner=*image.runtime_piece(*rva);
-            if (auto ip=locations.exception_root(owner,exceptions.get(owner),*rva)) {
+            const auto &paths=exceptions.get(owner);
+            if (auto result=locations.handler_evidence(owner,paths,*rva,mode,reg,limit)) {
+                eh.handler=0;
+                return std::move(*result);
+            }
+            if (auto ip=locations.exception_root(owner,paths,*rva)) {
                 containing=std::pair{*ip,owner.end};
                 eh.at=*ip;
                 abnormal=true;
@@ -1051,9 +1087,28 @@ NativeAnswer query_image(const native::Image &image, const std::filesystem::path
             // An exact GNU cleanup call can be shared by several pads.
             // Keep the primary range so the multi-root walk can check
             // ownership and exclude calls reached from the normal entry.
-            const bool cleanup=call_selector && !image.project && owner->entry==entry && owner->begin==entry &&
-                owner->entry_end==end && owner->end==end && exceptions.get(*owner).gnu_roots;
-            if (*rva!=entry && !cleanup) {
+            const bool referenced=!call_selector && request.direct_ref_target && mode==NativeMode::Explain &&
+                !image.symbols && !skip && *rva!=entry;
+            const bool cleanup=(call_selector || referenced) && !image.project && owner->entry==entry &&
+                owner->begin==entry && owner->entry_end==end && owner->end==end && exceptions.get(*owner).gnu_roots;
+            if (referenced && cleanup) {
+                // A regular xref page can also contain data references.
+                // Only try the exact route for a matching E8 outside
+                // normal reachability. Its checked multi-root walk must
+                // verify this very PC. Fall back to the original fragment
+                // when the walk cannot establish a unique cleanup row.
+                const auto bytes=image.at(*rva,true);
+                const auto &paths=exceptions.get(*owner).paths;
+                if (bytes.size()>=5 && bytes[0]==0xe8 &&
+                    std::int64_t(*rva)+5+native::xref::detail::signed32(bytes.data()+1)==*request.direct_ref_target &&
+                    std::any_of(paths.begin(),paths.end(),[&](const auto &p){return p.entry<=*rva;}) &&
+                    locations.position(*selected,*rva)==native::InstructionPosition::Unreached) {
+                    HandlerSite nested;
+                    auto exact=query_image(image,path,request,limit,history,flow,gpu,nested,exceptions,index,lookup,true);
+                    if (exact.cleanup_call) return exact;
+                }
+            }
+            if (*rva!=entry && !(cleanup && call_selector)) {
                 if (auto ip=locations.exception_root(*owner,exceptions.get(*owner),*rva)) {
                     eh.at=*ip;
                     start=*ip;
@@ -1402,6 +1457,17 @@ NativeAnswer visit_native_session(const std::filesystem::path &path, std::option
             }
             if (request.mode == NativeMode::Guards) {
                 const auto target = image.resolve(request.location);
+                if (target && request.from.empty() && !image.at(*target,true).empty()) {
+                    const auto owner=image.runtime_piece(*target);
+                    if (owner && owner->handler && !image.at(owner->handler,true).empty()) {
+                        FunctionLocations locations{image,flow,gpu,&recent,&index};
+                        if (auto result=locations.handler_evidence(*owner,exceptions.get(*owner),*target,
+                                request.mode,{},request.limit,request.skip)) {
+                            annotate(*result);
+                            return std::move(*result);
+                        }
+                    }
+                }
                 std::uint32_t handler=0;
                 bool verified=true;
                 auto range = resolve_range(request.from.empty() ? request.location : request.from,handler);

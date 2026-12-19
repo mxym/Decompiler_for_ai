@@ -61,6 +61,14 @@ The script selects strict integer calls by DWARF site and a target unique in the
 | `address` | `explain call:rva:PC` |
 | `read` | `explain rva:PC` → `next` … |
 
+### 从目标函数起查 / Start with a target
+
+`python tools/native_call_benchmark/measure_call_lookup.py DFA --pair DLL TRUTH --route row --out results.jsonl`
+
+按严格整数样本中的目标去重，只给目标地址。用 `xref call:rva:T 1` 取首个结果，接 `explain call:@1 1`（`--route page` 使用 `explain @1`），对 xref 返回的物理位置做 `origin rva:PC,rcx` 及续页，最后 `asm rva:PC 1`。计入每次请求和原始 JSON 的 o200k_base token，耗时是会话请求到读完响应的时间。每个文件启动一个 CPU 精简会话。计时包含首条请求的等待，排除 Python 评分和进程退出。
+
+The query never uses the compiler's call-site address to select or retry a result. `verified` checks the E8 destination from the binary and a CALL at that PC in the assembly reply. `source_nonempty` counts origin replies with at least one line. It does not prove the final value. Only first hits with independent strict site records are scored for arity, slot order and known constants. A repeated target on a page is ambiguous. This measures a reader's ability to attribute one answer from that reply, separately from the full-function benchmark.
+
 ## 评分口径 / Scoring
 
 - `historical_strict` 限于 1–4 个整数或指针参数，调用点 DWARF 给出所有预期寄存器位置。`historical_integer` 允许位置证据缺失，但要求已有证据一致。脚本另报告所有类型分组、冲突、无法确认的签名和未覆盖的候选。

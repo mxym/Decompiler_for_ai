@@ -300,6 +300,54 @@ def check(exe, root):
         wrong[0x445] = 0x62
         assert "push" in text(query(wrong, "explain entry")[0])
 
+    # Two landing pads share a tail between their entry addresses. The
+    # higher pad jumps backwards. A PC-ordered search loses its definitions.
+    def joined_cleanup(left="b9 01000000 85c0", right="b9 02000000 85d2",
+                       tail="7401 c3 c3", second=0x30):
+        data = gnu_invoice()
+        data[0x200:0x241] = bytes.fromhex("4883ec28 e897000000 e892000000 4883c428 c3").ljust(65, b"\xcc")
+        data[0x440:0x448] = bytes.fromhex("19 04 01 00 04 42 00 00")
+        data[0x44c:0x458] = bytes.fromhex("ff ff 01 08 04 05 20 00 09 05 30 00")
+        data[0x456] = second
+        for at, ins in [(0x20, left), (0x30, right)]:
+            raw = bytes.fromhex(ins)
+            raw += bytes((0xeb, (0x2a - (at + len(raw) + 2)) % 256))
+            data[0x200+at:0x200+at+len(raw)] = raw
+        raw = bytes.fromhex(tail)
+        data[0x22a:0x22a+len(raw)] = raw
+        return data
+
+    path.write_bytes(joined_cleanup())
+    for mode in ("--session", "--session-compact"):
+        normal, regs, flags, guards, first, rest, explicit, after, again = call_pages(exe, path, root, mode,
+            "function-asm entry 100", "origin 102a,ecx", "branch 102a", "guards 102d",
+            "origin 102a,ecx 1", "next", "origin 102a,ecx 12 0 1020", "function-asm entry 100", "origin 102a,ecx")
+        assert regs == again and targets(regs) == [0x1020, 0x1030] and "EH" in regs["scope"], regs
+        assert "unresolved" not in regs["scope"] and targets(flags) == [0x102a, 0x1025, 0x1035], flags
+        assert targets(guards) == [0x102a] and all(t in text(guards) for t in ("+0x1025", "+0x1035")), guards
+        assert first["limited"] and not rest["limited"] and first["lines"] + rest["lines"] == regs["lines"]
+        assert targets(explicit) == [0x1020] and normal == after and max(targets(after)) < 0x1020, after
+    regs, flags = query(joined_cleanup(second=0x2a), "origin 102a,ecx", "branch 102a")
+    assert targets(regs) == [0x1020] and "additional sources unresolved" in regs["scope"], regs
+    assert targets(flags) == [0x102a, 0x1025] and "additional flag sources unresolved" in flags["scope"], flags
+    regs, = query(joined_cleanup(right="85d2"), "origin 102a,ecx")
+    assert targets(regs) == [0x1020] and "additional sources unresolved" in regs["scope"], regs
+    regs, = query(joined_cleanup(right="4885d2 7502 ffe2 b902000000"), "origin 102a,ecx")
+    assert targets(regs) == [0x1020, 0x1037] and "unresolved indirect jump" in regs["scope"], regs
+    overlap, = query(joined_cleanup(second=0x21), "origin 102a,ecx")
+    assert not targets(overlap), overlap
+    # Both ranges use one pad, which jumps back before returning to a
+    # later tail. Starting a bounded walk at the pad would drop the tail.
+    back = joined_cleanup(tail="eb 0e")
+    back[0x452] = 0x30
+    back[0x23a] = 0xc3
+    before, after = query(back, "origin 102a,ecx", "origin 103a,ecx")
+    assert targets(before) == targets(after) == [0x1030] and "exception entry" in after["scope"], after
+    stack, = query(joined_cleanup("c7442420 01000000", "c7442420 02000000", "8b4c2420 c3"), "origin 102e,ecx")
+    assert targets(stack) == [0x102a, 0x1020, 0x1030] and text(stack).count("stack store") == 2, stack
+    fp, = query(joined_cleanup("f30f104b04", "f30f104a08"), "origin 102a,xmm1.f32")
+    assert set(targets(fp)) == {0x1020, 0x1030} and text(fp).count("movss") == 2, fp
+
     # Two distinct protected calls can reach the same out-of-line cleanup.
     # The last explanation page lists its single physical call exactly
     # once. Neither the normal assembly nor a fragment acquires this edge.
@@ -326,6 +374,11 @@ def check(exe, root):
         assert exact==again and exact["lines"]==whole["lines"][-1:] and not exact["limited"],exact
         assert "normal flow" not in exact["scope"] and "fragment" not in exact["scope"],exact
         assert normal==expected and "error" in interior,(normal,interior)
+        refs,selected,raw,constrained,refs2,limited=call_pages(exe,path,root,mode,
+            "xref call:10b0 1","explain @1","asm @1 1","explain 1020 12","xref call:10b0 1","explain @1 12")
+        assert targets(refs)==[0x1020] and refs==refs2 and selected==exact,(refs,selected)
+        assert targets(raw)==[0x1020] and "call " in text(raw),raw
+        assert limited==constrained,(limited,constrained)
     # GCC C emits cleanup-only LSDA records with its own personality.
     # Its landing pads are independent xref roots, never ordinary calls.
     def c_handler(blob):
@@ -382,6 +435,9 @@ def check(exe, root):
         exact,ordinary,exact_again=call_pages(exe,path,root,"--session-compact",
             "explain call:1025","explain entry 100","explain call:1025")
         assert exact==exact_again and exact["lines"]==compact["lines"][-1:] and ordinary==compact
+        refs,selected,cached,selected_again=call_pages(exe,path,root,"--session-compact",
+            "xref 10b0","explain @1","xref call:10b0","explain @1")
+        assert targets(refs)==targets(cached)==[0x1025] and selected==selected_again==exact,(refs,selected)
     # An echoed pointer that was written through can be hidden result
     # storage. A proved input remains useful, without a guessed signature.
     known[0x2b0:0x2b7] = bytes.fromhex("ff 41 10 48 89 c8 c3")
