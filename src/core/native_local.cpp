@@ -1569,7 +1569,8 @@ class XmmTrace {
             if (!reaches_entry) scan.needs_stack_path=true;
         }
     }
-    bool stack_source(unsigned pos,std::int64_t coordinate,unsigned slice,std::string &text) {
+    bool stack_source(unsigned pos,std::int64_t coordinate,unsigned slice,std::string &text,
+                      std::span<int> immediate_writers={}) {
         const unsigned begin=std::countr_zero(slice);
         const unsigned length=(std::bit_width(slice)-begin)*4;
         const auto at=coordinate+begin*4;
@@ -1581,6 +1582,12 @@ class XmmTrace {
             const auto &src=store.op[w.source];
             const auto delta=static_cast<unsigned>(at-w.address);
             if (src.type==ZYDIS_OPERAND_TYPE_IMMEDIATE) {
+                // Within one lane fallback a single store may satisfy two
+                // demands. Keep other reads and predecessor contexts separate.
+                if (std::find(immediate_writers.begin(),immediate_writers.end(),def.index)
+                    !=immediate_writers.end()) return true;
+                if (auto slot=std::find(immediate_writers.begin(),immediate_writers.end(),-1);
+                    slot!=immediate_writers.end()) *slot=def.index;
                 emit(path[def.index],"stack store: "+decoder.format(store,image.pe.image_base+path[def.index]));
                 return true;
             }
@@ -1633,8 +1640,9 @@ class XmmTrace {
                 if (stack_source(pos,coordinate,lanes,text)) return;
                 if (lanes&(lanes-1)) {
                     bool complete=true;
+                    std::array<int,4> immediate_writers{-1,-1,-1,-1};
                     for (unsigned i=first;i<last;++i)
-                        if ((lanes&(1u<<i)) && !stack_source(pos,coordinate,1u<<i,text)) complete=false;
+                        if ((lanes&(1u<<i)) && !stack_source(pos,coordinate,1u<<i,text,immediate_writers)) complete=false;
                     if (complete) return;
                 }
                 if (reaches_entry && frame.entry_coordinates)
