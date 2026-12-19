@@ -103,10 +103,11 @@ MappedFile::MappedFile(const std::filesystem::path& path) {
 MappedFile::~MappedFile(){reset();}
 #ifdef _WIN32
 bool MappedFile::read_disk_windows(std::size_t &offset, std::size_t end, std::size_t lookahead,
-                                   const WindowVisitor &visit) const {
+                                   const WindowVisitor &visit,std::span<const Ranges::value_type> ranges,
+                                   std::size_t origin) const {
     return valid() && end <= size_ &&
            search_detail::scan_large_disk_file<256u << 10, 4u << 20>(metadata_.path, size_, lookahead, 0, offset,
-                                                                     visit, end, file_);
+                                                                     visit, end, file_,ranges,origin);
 }
 #endif
 std::optional<MappedFile::Ranges> MappedFile::allocated_ranges(std::size_t begin, std::size_t end) const {

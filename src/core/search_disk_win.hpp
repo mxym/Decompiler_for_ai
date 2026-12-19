@@ -62,17 +62,19 @@ class DiskReadQueue {
         return true;
     }
     auto data(std::size_t sequence) const { return memory_ + (sequence % slots_.size()) * stride_ + prefix_; }
-    bool submit(std::size_t sequence, std::size_t step) {
+    bool submit_range(std::size_t sequence,std::uint64_t offset,std::size_t bytes) {
         auto &s = slots_[sequence % slots_.size()];
         const auto event = s.operation.hEvent;
         s.operation = {};
         s.operation.hEvent = event;
-        const auto offset = std::uint64_t(sequence) * step;
         s.operation.Offset = static_cast<DWORD>(offset);
         s.operation.OffsetHigh = static_cast<DWORD>(offset >> 32);
-        s.pending = ReadFile(file, data(sequence), static_cast<DWORD>(step), nullptr, &s.operation) ||
+        s.pending = ReadFile(file, data(sequence), static_cast<DWORD>(bytes), nullptr, &s.operation) ||
                     GetLastError() == ERROR_IO_PENDING;
         return s.pending;
+    }
+    bool submit(std::size_t sequence,std::size_t step) {
+        return submit_range(sequence,std::uint64_t(sequence)*step,step);
     }
     bool receive(std::size_t sequence, std::size_t bytes) {
         auto &s = slots_[sequence % slots_.size()];
@@ -150,12 +152,57 @@ inline bool exceeds_physical_memory(std::size_t length) {
     return GlobalMemoryStatusEx(&ram) && length >= ram.ullTotalPhys;
 }
 
+// Small, widely separated survivors should not fault whole mapped regions
+// into the working set. Align physical requests, but expose only the owned
+// starts and their exact lookahead. Retire in file order even if a later
+// request finishes first. On failure, resume still names the first gap.
+template<std::size_t step,class Window>
+bool scan_disk_extents(DiskReadQueue &io,std::size_t length,std::size_t ahead,std::size_t &resume,
+                       Window &visit,std::size_t finish,std::span<const Extent> ranges,std::size_t origin) {
+    constexpr std::size_t alignment=4096;
+    if (step<alignment || ahead>step-alignment || origin>finish || !io.allocate(0,step)) return false;
+    struct Chunk {std::size_t base,first,last,visible,expected;};
+    std::array<Chunk,3> chunks;
+    std::size_t sent=0,taken=0;
+    auto retire=[&]() -> std::optional<bool> {
+        const auto &c=chunks[taken%chunks.size()];
+        if (!io.receive(taken,c.expected)) return false;
+        if (visit(std::span<const std::uint8_t>(io.data(taken),c.visible),c.base,c.first-c.base,c.last-c.base))
+            return true;
+        resume=c.last;
+        ++taken;
+        return {};
+    };
+    for (auto [lo,hi]:ranges) {
+        if (lo>hi || hi>finish-origin) return false;
+        auto first=std::max(resume,origin+lo);
+        while (first<origin+hi) {
+            if (sent-taken==chunks.size()) {
+                if (auto done=retire()) return *done;
+            }
+            const auto base=first-first%alignment;
+            const auto last=first+std::min(origin+hi-first,step-(first-base)-ahead);
+            const auto visible=last-base+std::min(ahead,finish-last);
+            const auto request=(visible+alignment-1)/alignment*alignment;
+            chunks[sent%chunks.size()]={base,first,last,visible,std::min(request,length-base)};
+            if (!io.submit_range(sent,base,request)) return false;
+            ++sent;
+            first=last;
+        }
+    }
+    while (taken!=sent) {
+        if (auto done=retire()) return *done;
+    }
+    return true;
+}
+
 // Each interval ends on the ordinary search block boundary. On a rejected or
 // short read the caller can resume there with a buffered handle.
 template <std::size_t search_block, std::size_t step, class Window>
 bool scan_large_disk_file(const std::filesystem::path &path, std::size_t length, std::size_t ahead, std::size_t context,
                           std::size_t &resume, Window window, std::size_t finish = SIZE_MAX,
-                          HANDLE original = INVALID_HANDLE_VALUE) {
+                          HANDLE original = INVALID_HANDLE_VALUE,std::span<const Extent> ranges={},
+                          std::size_t origin=0) {
     finish = std::min(finish, length);
     if (resume >= finish)
         return resume == finish;
@@ -173,6 +220,8 @@ bool scan_large_disk_file(const std::filesystem::path &path, std::size_t length,
                                   FILE_ATTRIBUTE_OFFLINE | FILE_ATTRIBUTE_REPARSE_POINT)) ||
         ((std::uint64_t(info.nFileSizeHigh) << 32) | info.nFileSizeLow) != length)
         return false;
+    if (!ranges.empty())
+        return scan_disk_extents<step>(io,length,ahead,resume,window,finish,ranges,origin);
     // Buffer addresses, offsets and transfer lengths share the same chunk
     // alignment, including the read containing a partial final sector.
     const auto prefix = ((search_block + ahead + context + step - 1) / step) * step;

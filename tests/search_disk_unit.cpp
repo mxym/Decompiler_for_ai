@@ -39,6 +39,33 @@ void check(const std::filesystem::path &path, const std::vector<std::uint8_t> &d
         require(ok && (early ? checked > start && checked < finish : checked == finish), "incomplete traversal");
     }
 }
+void check_extents(const std::filesystem::path &path,const std::vector<std::uint8_t> &data,
+                   bool early,bool locked,std::size_t finish) {
+    constexpr std::size_t origin=117, ahead=191;
+    const dfa::MappedFile::Ranges ranges{
+        {13,2*fixture_chunk-211},{3*fixture_chunk+15,3*fixture_chunk+817},
+        {5*fixture_chunk+91,5*fixture_chunk+210},{7*fixture_chunk,16*fixture_chunk-1},
+        {finish-origin-300,finish-origin}};
+    std::size_t index=0,visits=0,resume=origin+103,checked=resume;
+    auto visit=[&](std::span<const std::uint8_t> bytes,std::size_t base,std::size_t first,std::size_t last) {
+        require(index<ranges.size(),"unexpected extent");
+        const auto interval=ranges[index];
+        require(base+first==std::max(checked,origin+interval.first) && first<last &&
+                base+last<=origin+interval.second,"misordered extent");
+        require(bytes.size()-last==std::min(ahead,finish-base-last) &&
+                std::equal(bytes.begin(),bytes.end(),data.data()+base),"bad aligned range or lookahead");
+        checked=base+last;
+        if (checked==origin+interval.second) ++index;
+        ++visits;
+        return early;
+    };
+    const auto ok=dfa::search_detail::scan_large_disk_file<block,fixture_chunk>(
+        path,data.size(),ahead,0,resume,visit,finish,INVALID_HANDLE_VALUE,ranges,origin);
+    if (locked) require(!ok && resume==checked && visits>0 && checked<5*fixture_chunk,
+                        "lost restart after a failed filtered read");
+    else require(ok && (early ? visits==1 : index==ranges.size() && resume==finish),
+                 "incorrect extent delivery or cancellation");
+}
 } // namespace
 
 int main(int argc, char **argv) {
@@ -79,15 +106,24 @@ int main(int argc, char **argv) {
         check(path, data, 23, 12, true, false);
         check<4 * fixture_chunk>(path, data, 127, 19, false, false);
         check<4 * fixture_chunk>(path, data, fixture_chunk, 0, true, false);
+        check_extents(path,data,false,false,data.size());
+        check_extents(path,data,false,false,data.size()-9853);
+        check_extents(path,data,true,false,data.size());
 
         // Exercise the same direct-I/O consumer used above physical RAM.
         // The first GPU prefix ends before the first match in its disk buffer.
         {
             dfa::MappedFile source(path);
             require(source.valid(), "could not map session fixture");
-            for (auto gpu : {dfa::GpuMode::Off, dfa::GpuMode::Auto}) {
+            for (auto gpu : {dfa::GpuMode::Off, dfa::GpuMode::Auto}) for (bool indexed:{false,true}) {
+                dfa::search_detail::BlockIndex index({},source.size(),{},0);
                 dfa::SessionSearch search(gpu, false);
-                search.select_range(source.bytes(), 0, &source, nullptr, dfa::SessionSearch::ReadMode::Disk);
+                search.select_range(source.bytes(),0,&source,indexed ? &index : nullptr,dfa::SessionSearch::ReadMode::Disk);
+                if (indexed) {
+                    const auto empty=search.query("an absent label to populate the disk masks",1,false);
+                    require(empty.error.empty() && empty.hits.empty() && !empty.limited,"unexpected literal match");
+                    search.select_range(source.bytes().subspan(111),111,&source,&index,dfa::SessionSearch::ReadMode::Disk);
+                }
                 bool resume = false;
                 for (auto at : positions) {
                     const auto page = search.query(word, 1, resume);
@@ -115,6 +151,7 @@ int main(int argc, char **argv) {
         require(LockFileEx(handle, LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY, 0, fixture_chunk, 0, &range) != FALSE,
                 "lock failed");
         check(path, data, 51, 48, false, true);
+        check_extents(path,data,false,true,data.size());
         check(path, data, 51, 0, false, true, 2 * fixture_chunk + 3, data.size(), handle);
         check<4 * fixture_chunk>(path, data, 51, 0, false, true, 2 * fixture_chunk + 3, data.size(), handle);
         CloseHandle(handle);

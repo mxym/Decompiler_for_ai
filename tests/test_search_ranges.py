@@ -191,6 +191,51 @@ def check_session_filter(binary,tmp,cache):
         assert session_hits(binary,path,[word],"--gpu=off")==[[{"offset":at,"encoding":encoding}]]
 
 
+def check_hot_literals(binary, tmp):
+    # Saturate the byte masks. Alternating false candidates collide with
+    # the literal at every position under the extra punctuation folding.
+    step = 256 << 10
+    data = bytearray(random.Random(937).randbytes(96*step+171))
+    marker = "Report@Line_0123456789-abcdefghijklmnopqrstuvwxyz"
+    alias = marker.replace("@", chr(96))
+    for i in range(0, 96, 2):
+        at = i*step+137
+        data[at:at+len(alias)] = alias.encode()
+    points = [(17*step-1, "utf16le"), (17*step+911, "ascii"),
+              (63*step-8, "ascii"), (64*step-2, "utf16le"),
+              (len(data)-len(marker)*2, "utf16le")]
+    for at, encoding in points:
+        raw = marker.swapcase().encode("utf-16le" if encoding=="utf16le" else "ascii")
+        data[at:at+len(raw)] = raw
+    path = tmp/"literals.bin"
+    path.write_bytes(data)
+    # Build on repeated visits, change both endpoints and drain all pages
+    # after a late hit. Exact matching must also reject the aliases.
+    for gpu in ("off", "auto"):
+        with subprocess.Popen([binary, path, "--session-compact", "--native-limit=1", "--search-ignore-case",
+                               "--gpu="+gpu], stdin=subprocess.PIPE, stdout=subprocess.PIPE) as proc:
+            def query_pages(command):
+                hits=[]
+                for _ in range(110):
+                    proc.stdin.write((command+"\n").encode())
+                    proc.stdin.flush()
+                    page=json.loads(proc.stdout.readline())
+                    hits.extend((hit["offset"],hit["encoding"]) for hit in page["hits"])
+                    if not page.get("limited"):
+                        return hits
+                    command="search-next"
+                raise AssertionError(hits)
+            for i in range(5):
+                assert not query_pages(f"search unavailable-record-{i}")
+            lo, hi = points[0][0]+1, points[-1][0]+10
+            assert query_pages(f"search-in {lo:x}..{hi:x} {marker}")==points[1:-1]
+            assert query_pages("search "+marker)==points
+            assert not query_pages("search "+marker[:-1]+"!")
+            assert len(query_pages("search "+alias))==48
+            proc.stdin.close()
+            assert proc.wait(timeout=20)==0
+
+
 def check_member_search(binary, tmp):
     archive = tmp / "资源.zip"
     words = ["配置", "end-tag"]
@@ -457,6 +502,7 @@ def main():
         check_localized_quick_queries(binary, Path(tmp))
         check_partial_directory(binary, Path(tmp))
         check_session_filter(binary,Path(tmp),cache)
+        check_hot_literals(binary,Path(tmp))
         # A long batch with a single change in the repeated prefix. Include a
         # hit starting inside a periodic window but changing only in its halo.
         record = "ab"*256

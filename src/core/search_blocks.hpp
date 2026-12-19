@@ -2,6 +2,7 @@
 #include "native_cache.hpp"
 #include "search_pattern.hpp"
 #include "search_parallel.hpp"
+#include "search_literals.hpp"
 #include "dfa/mapped_file.hpp"
 #include "miniz.h"
 #include <algorithm>
@@ -176,6 +177,20 @@ class BlockIndex {
     bool loaded() const { return !runs.empty(); }
     bool has_blocks() const { return loaded() || captured_count!=0; }
 
+    bool prepare_literals(std::size_t first,std::size_t last,std::size_t budget) {
+        literals.collect();
+        return last<=size_ && !literals.complete(size_) && literals.admit(first,last,budget);
+    }
+    enum class Capture { Local, Mapped, DiskWindow };
+    void observe_again(std::span<const std::uint8_t> bytes,std::size_t origin,std::size_t first,
+                       std::size_t end,ParallelSearch *workers,Capture access) {
+        // Direct I/O will discard these bytes in the next window. Use
+        // the bits immediately, before matching or uploading the window.
+        literals.observe(bytes,origin,first,end,size_,[&](auto pos) {
+            return access==Capture::DiskWindow || loaded() || known(pos/step);
+        },workers,access==Capture::Mapped);
+    }
+
     static BlockMask query_mask(const Pattern &pattern) {
         const auto keys = pattern.keys();
         return word_mask(keys.first(std::min(keys.size(), prefix)));
@@ -183,19 +198,21 @@ class BlockIndex {
 
     // The saved mask includes the following prefix - 1 bytes. It filters
     // candidate starts, so an exact match may extend beyond a selected run.
-    std::optional<BlockSelection> select(std::span<const BlockMask> words, std::size_t begin, std::size_t end) const {
+    std::optional<BlockSelection> select(std::span<const BlockMask> words, std::size_t begin, std::size_t end,
+                                         const LiteralQuery &literal={}) const {
         if (!has_blocks() || end > size_ || begin > end)
             return {};
         BlockSelection selection;
         const auto length = end - begin;
+        auto include=[&](std::size_t first,std::size_t last) {
+            selection.bytes += last - first;
+            if (!selection.ranges.empty() && selection.ranges.back().second == first - begin)
+                selection.ranges.back().second = last - begin;
+            else
+                selection.ranges.emplace_back(first - begin, last - begin);
+        };
         auto visit=[&](std::size_t first,std::size_t last,const BlockMask *mask) {
-            if (!mask || mask->includes_any(words)) {
-                selection.bytes += last - first;
-                if (!selection.ranges.empty() && selection.ranges.back().second == first - begin)
-                    selection.ranges.back().second = last - begin;
-                else
-                    selection.ranges.emplace_back(first - begin, last - begin);
-            }
+            if (!mask || mask->includes_any(words)) literals.select(literal,first,last,include);
         };
         if (loaded()) {
             auto run=std::upper_bound(runs.begin(),runs.end(),begin/step,
@@ -414,6 +431,7 @@ class BlockIndex {
     std::size_t size_;
     std::filesystem::path key_;
     std::vector<MaskRun> runs;
+    LiteralIndex literals;
     static constexpr std::size_t page_blocks=256;
     struct CapturePage {
         std::bitset<page_blocks> known;

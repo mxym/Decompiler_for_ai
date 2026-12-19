@@ -35,14 +35,15 @@ public:
     // Read from the same open file without faulting an entire mapped range
     // into this process's working set.
     bool read_at(std::size_t offset,std::span<std::uint8_t> out) const;
+    using Ranges = std::vector<std::pair<std::size_t,std::size_t>>;
 #ifdef _WIN32
     // Visit ordered windows from the same open file. A true visitor result stops
     // early. On an I/O failure, offset identifies the first unfinished interval.
     using WindowVisitor = std::function<bool(std::span<const std::uint8_t>, std::size_t base, std::size_t first,
                                              std::size_t last)>;
-    bool read_disk_windows(std::size_t &offset, std::size_t end, std::size_t lookahead, const WindowVisitor &visit) const;
+    bool read_disk_windows(std::size_t &offset,std::size_t end,std::size_t lookahead,const WindowVisitor &visit,
+                           std::span<const Ranges::value_type> ranges={},std::size_t origin=0) const;
 #endif
-    using Ranges = std::vector<std::pair<std::size_t,std::size_t>>;
     // Conservative file offsets in [begin,end). Gaps are known zeroes.
     std::optional<Ranges> allocated_ranges(std::size_t begin = 0, std::size_t end = std::size_t(-1)) const;
 private:

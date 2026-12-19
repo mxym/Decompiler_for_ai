@@ -1,9 +1,90 @@
 #include "search_blocks.hpp"
 #include "search_extents.hpp"
+#include <chrono>
 #include <cstdio>
+#include <random>
+
+namespace {
+bool check_literals() {
+    using namespace dfa::search_detail;
+    std::mt19937 random(314);
+    std::array<std::uint8_t,320> buf{};
+    for (unsigned shift=0;shift<32;++shift) {
+        for (auto &b:buf) b=static_cast<std::uint8_t>(random());
+        for (unsigned i=0;i<64;++i) {
+            buf[shift+i]=static_cast<std::uint8_t>(32+(random()%95));
+            buf[shift+96+2*i]=buf[shift+i];
+            buf[shift+97+2*i]=0;
+        }
+        for (unsigned n=0;n<=buf.size();n+=3) {
+            auto data=std::span(buf).first(n);
+            LiteralBits reference,fast;
+            reference.scalar(data);
+            std::size_t pos=0;
+#if defined(DFA_SEARCH_TARGET_AVX2)
+            if (has_search_avx2()) pos=avx2_literal_bits(data.data(),data.size(),fast);
+#endif
+            fast.scalar(data.subspan(pos));
+            if (fast.bits!=reference.bits) return false;
+        }
+    }
+    if (LiteralQuery("Abcd").count!=1 || LiteralQuery("abc").count ||
+        LiteralQuery("abcd\x01").count || LiteralQuery("abc\xc3\xa9").count)
+        return false;
+    constexpr auto step=LiteralIndex::step;
+    std::vector<std::uint8_t> data(5*step+159);
+    const std::string word="Cross-Block-0123456789-abcdefghijklmnop";
+    const auto a=step-1, b=3*step-2;
+    for (std::size_t i=0;i<word.size();++i) {
+        data[a+2*i]=static_cast<std::uint8_t>(word[i]);
+        data[b+i]=static_cast<std::uint8_t>(word[i]);
+    }
+    LiteralIndex index;
+    if (!index.admit(0,data.size(),2u<<20)) return false;
+    auto known=[](std::size_t){return true;};
+    auto selects=[&](std::size_t at) {
+        bool present=false;
+        index.select(LiteralQuery(word),13,data.size()-1,[&](auto first,auto last){present|=first<=at && at<last;});
+        return present;
+    };
+    // An apparently empty block has only 62 bytes of lookahead. It must
+    // stay unknown until the last byte of the 32nd wide character is visible.
+    index.observe(std::span(data).first(step+62),0,0,step,data.size(),known,nullptr);
+    if (index.bytes() || !selects(a)) return false;
+    index.observe(data,0,0,step*4,data.size(),[](auto pos){return pos!=step;},nullptr);
+    if (!selects(a) || !selects(b) || !selects(step+101) || selects(3*step+201) ||
+        !selects(4*step+2) || index.complete(data.size())) return false;
+    ParallelSearch pool;
+    index.observe(data,0,0,data.size(),data.size(),known,&pool);
+    const auto before=index.bytes();
+    index.observe(data,0,0,data.size(),data.size(),known,&pool);
+    if (!before || before!=index.bytes() || !index.complete(data.size()) || !selects(a) || !selects(b) ||
+        selects(step+101) || selects(5*step+5)) return false;
+    // Eviction restores unknown blocks. Requeue partly overlapping
+    // mapped views before publishing anything to the next query.
+    if (index.admit(LiteralIndex::span,2*LiteralIndex::span,0) || index.bytes() || !selects(step+101))
+        return false;
+    if (!index.admit(0,data.size(),2u<<20)) return false;
+    index.observe(data,0,0,step*3,data.size(),known,nullptr,true);
+    index.observe(data,0,step,data.size(),data.size(),known,nullptr,true);
+    const auto timeout=std::chrono::steady_clock::now()+std::chrono::seconds(5);
+    do {
+        if (!selects(a) || !selects(b)) return false;
+        index.collect();
+        if (index.complete(data.size()))
+            return index.bytes()==before && !selects(step+101) && !selects(5*step+5);
+        std::this_thread::yield();
+    } while (std::chrono::steady_clock::now()<timeout);
+    return false;
+}
+}
 
 int main() {
     using namespace dfa::search_detail;
+    if (!check_literals()) {
+        std::fputs("literal mask mismatch or incomplete block exclusion\n",stderr);
+        return 1;
+    }
     // Force directory compaction. Thousands of small holes on both sides
     // must not invalidate or absorb the large gap between the two runs.
     SearchExtents<32> extents(1u << 24);

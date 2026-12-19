@@ -82,9 +82,9 @@ class ParallelSearch {
                 auto bound = best.load(std::memory_order_relaxed);
                 if (lo >= bound) return;
                 const auto hi = ranges.empty() ? lo + std::min(stride, bound - lo) : std::min(bound,ranges[id].second);
-                const auto offset=ranges.empty() ? 0 : lo;
+                const auto offset=ranges.empty() || sparse.allocated.empty() ? 0 : lo;
                 auto view=bytes;
-                if (!ranges.empty()) {
+                if (!ranges.empty() && !sparse.allocated.empty()) {
                     const auto ahead=std::max(patterns[0]->size(),patterns[1]->size())-1;
                     view=sparse.read(bytes,lo,hi+std::min(ahead,bytes.size()-hi));
                 }
@@ -147,6 +147,23 @@ public:
         std::size_t n=0;
         while (n<tail.size() && n<256 && tail[n].second-tail[n].first<=max_extent) ++n;
         return n<search_workers() ? std::span<const Range>{} : tail.first(n);
+    }
+    // The first surviving run belongs to the foreground. Batch short
+    // mapped runs behind it, without touching holes between candidates.
+    static std::span<const Range> following_mapped(std::span<const Range> ranges,std::size_t current,
+                                                   std::span<Range> batch) {
+        constexpr std::size_t stride=512u<<10;
+        std::size_t n=0;
+        for (auto [lo,hi]:ranges.subspan(current+1)) {
+            if (hi-lo>=4u<<20) break;
+            while (lo<hi) {
+                const auto end=lo+std::min(hi-lo,stride);
+                batch[n++]={lo,end};
+                if (n==batch.size()) return batch;
+                lo=end;
+            }
+        }
+        return batch.first(n);
     }
     ParallelSearch() {
         threads.reserve(search_workers() - 1);
