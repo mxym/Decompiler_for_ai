@@ -640,6 +640,9 @@ struct Probe {
     bool inconsistent_decode=false;
     bool entry_prefix=true,take_entry_reads=false;
     unsigned entry_read32=0,step_read32=0;
+    // Separate initial-path evidence; the legacy aggregate remains unchanged.
+    unsigned cutoff_read32=0;
+    bool local_cutoff=false;
 
     std::array<State,40> paths{};
     unsigned queued=0;
@@ -1306,9 +1309,12 @@ struct Probe {
 
     bool walk(State s) {
         ZeroBits zeros;
+        bool cutoff_prefix=!s.off && !depth && unix_abi && !layout;
+        unsigned prefix_steps=0;
         if (s.off) entry_prefix=false;
         while (s.off<bytes.size()) {
             if (!remaining || !budget.instructions) {
+                local_cutoff|=!remaining && budget.instructions!=0;
                 undecoded(s,true);
                 return true;
             }
@@ -1327,7 +1333,7 @@ struct Probe {
             const auto category=ins.meta.category;
             if (category==ZYDIS_CATEGORY_RET || category==ZYDIS_CATEGORY_COND_BR ||
                 category==ZYDIS_CATEGORY_UNCOND_BR || category==ZYDIS_CATEGORY_CALL)
-                entry_prefix=false;
+                entry_prefix=cutoff_prefix=false;
             if (category==ZYDIS_CATEGORY_RET) {
                 if (ins.mnemonic!=ZYDIS_MNEMONIC_RET || ins.operand_count_visible ||
                     ins.operand_width!=64 || s.stack[4]) return false;
@@ -1395,7 +1401,43 @@ struct Probe {
             if (category==ZYDIS_CATEGORY_INTERRUPT || category==ZYDIS_CATEGORY_SYSCALL ||
                 category==ZYDIS_CATEGORY_SYSRET || category==ZYDIS_CATEGORY_SYSTEM || category==ZYDIS_CATEGORY_SGX ||
                 category==ZYDIS_CATEGORY_VTX || terminal_instruction(ins,image.pe.subsystem)) return false;
-            if (address_hint(ins)) entry_prefix&=ins.mnemonic==ZYDIS_MNEMONIC_NOP; else {
+            if (address_hint(ins)) {
+                entry_prefix&=ins.mnemonic==ZYDIS_MNEMONIC_NOP;
+                cutoff_prefix&=ins.mnemonic==ZYDIS_MNEMONIC_NOP;
+                if (cutoff_prefix && ++prefix_steps>16) cutoff_prefix=false;
+            } else {
+                unsigned cutoff_step=0;
+                if (cutoff_prefix && ++prefix_steps<=16) {
+                    const auto push=ins.mnemonic==ZYDIS_MNEMONIC_PUSH;
+                    const auto src=push && ins.operand_count_visible==1 &&
+                        ops[0].type==ZYDIS_OPERAND_TYPE_REGISTER ?
+                        gpr_number(ops[0].reg.value) : -1;
+                    bool save=push && ins.operand_width==64 && ins.operand_count_visible==1 &&
+                        src>=0 && src!=4 && (nonvolatile&(1u<<src)) && s.stack[4]!=no_stack &&
+                        s.values[src].origin==src+1 && s.values[src].bytes==255;
+                    unsigned implicit_stack=0;
+                    for (unsigned i=0;i<ins.operand_count;++i) {
+                        const auto &op=ops[i];
+                        if (op.type==ZYDIS_OPERAND_TYPE_MEMORY && save &&
+                            i>=ins.operand_count_visible && op.size==64 &&
+                            op.mem.base==ZYDIS_REGISTER_RSP && op.mem.index==ZYDIS_REGISTER_NONE &&
+                            op.actions==ZYDIS_OPERAND_ACTION_WRITE) ++implicit_stack;
+                        else if (op.type!=ZYDIS_OPERAND_TYPE_REGISTER &&
+                                 op.type!=ZYDIS_OPERAND_TYPE_IMMEDIATE) cutoff_prefix=false;
+                    }
+                    cutoff_prefix&=!push || (save && implicit_stack==1);
+                    if (cutoff_prefix && category!=ZYDIS_CATEGORY_CMOV && !zero(ins,ops))
+                        for (unsigned i=0;i<ins.operand_count_visible;++i) {
+                            const auto &op=ops[i];
+                            if (op.type!=ZYDIS_OPERAND_TYPE_REGISTER || op.size!=32 ||
+                                !(op.actions&ZYDIS_OPERAND_ACTION_READ) ||
+                                (op.actions&ZYDIS_OPERAND_ACTION_CONDREAD)) continue;
+                            const auto reg=gpr_number(op.reg.value);
+                            if (reg>=0 && (initial_args&(1u<<reg)) &&
+                                s.values[reg].origin==reg+1 && (s.values[reg].bytes&15)==15)
+                                cutoff_step|=1u<<reg;
+                        }
+                } else cutoff_prefix=false;
                 if (entry_prefix && !depth && unix_abi && !layout) {
                     for (unsigned i=0;i<ins.operand_count;++i)
                         if (ops[i].type!=ZYDIS_OPERAND_TYPE_REGISTER &&
@@ -1407,6 +1449,7 @@ struct Probe {
                 take_entry_reads=false;
                 if (!accepted) return false;
                 entry_read32|=step_read32;
+                cutoff_read32|=cutoff_step;
             }
         }
         if (bytes.size()==extent) return false;
@@ -1549,7 +1592,7 @@ struct Probe {
         if (!depth && unix_abi && !layout && !shared_lifetime && !result.resolved &&
             !result.required && normal_exit && !storage_risk && !input_conflict)
             for (unsigned i=0;i<result.count;++i)
-                if (result.bits[i]==32 && (entry_read32&(1u<<slots[i])))
+                if (result.bits[i]==32 && ((entry_read32|(local_cutoff ? cutoff_read32 : 0))&(1u<<slots[i])))
                     result.entry_read32|=1u<<i;
         return summary(result);
     }
