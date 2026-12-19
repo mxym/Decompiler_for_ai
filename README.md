@@ -70,7 +70,7 @@ python tests/test_native_xref_oversize.py build/dfa
 
 给 `bench_native_context.py` 加 `--session` 或 `--session-compact`，可在一个会话中按固定随机顺序逐个查询函数。每次先查 `explain` 首屏，再查 `calls` 首屏，分别统计两次查询及合计的耗时中位数、P95 和 P99。`first_limited` 记录首屏需翻页的函数数，便于区分内容变短和一页容纳更多内容。
 
-开发中的问题、解决方法、复现命令和实测结果见[开发测试日志](docs/devlog/README.md)。并行开发时，每个主题单独写一篇。
+后续改进的重点和验收方法见[优化路线](docs/ROADMAP.md)。开发中的问题、解决方法、复现命令和实测结果见[开发测试日志](docs/devlog/README.md)。并行开发时，每个主题单独写一篇。
 
 ## 覆盖范围
 
