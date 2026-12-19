@@ -5529,7 +5529,8 @@ NativeAnswer body_page(const Image &image, const FunctionCode &code, FunctionBod
                 ins.encoding==ZYDIS_INSTRUCTION_ENCODING_LEGACY &&
                 ins.opcode_map==ZYDIS_OPCODE_MAP_DEFAULT && ins.opcode==0xe8 && ins.length==5 &&
                 ins.meta.category==ZYDIS_CATEGORY_CALL && ins.meta.branch_type==ZYDIS_BRANCH_TYPE_NEAR &&
-                ins.raw.imm[0].is_relative) {
+                ins.raw.imm[0].is_relative &&
+                (!format.overview || import_thunk_name(image,*op.direct).empty())) {
                 auto found=size;
                 for (std::size_t i=0;i<size;++i) {
                     const auto &row=row_at(i);
@@ -5548,8 +5549,11 @@ NativeAnswer body_page(const Image &image, const FunctionCode &code, FunctionBod
                     found=i;
                 }
                 if (found>=end && found<size) {
-                    first=end+((found-end)/limit)*limit;
-                    end=first+std::min(limit,size-first);
+                    // The outline consumes rows on the entry preview only.
+                    // A selected continuation uses the normal next-page limit.
+                    const auto page_limit=limit+std::size_t(format.overview);
+                    first=end+((found-end)/page_limit)*page_limit;
+                    end=first+std::min(page_limit,size-first);
                     answer.preview_body_rows.reset();
                     answer.selected_page_skip=static_cast<std::uint32_t>(first);
                     if (!row_at(found).has_action() && row_at(found).region==RegionForm::None) {
@@ -6679,11 +6683,11 @@ NativeAnswer explain_function(const Image &image, std::uint32_t start, std::opti
     const auto count=static_cast<unsigned>(outline.size());
     auto answer = assembly ? assembly_page(fmt, image, code, std::move(scope), limit-count, skip, true, recent, true)
         : body_page(image,code,*body,std::move(scope),mode,limit-count,skip,{count!=0,format.terse,
-                    !count && !fragment && !code.inferred && !code.windowed && !code.overlap &&
+                    !fragment && !code.inferred && !code.windowed && !code.overlap &&
                     code.partial.empty() && !code.resume_rva && code.switches.empty() && code.jumps.empty() &&
                     code.transfers.empty() && !body->split_entry ? format.call_site : UINT32_MAX,format.direct_ref_target},
                     overview && limit==default_native_limit && (!count || code.switches.empty()));
-    if (count) {
+    if (count && !answer.selected_page_skip) {
         answer.lines.insert(answer.lines.begin(),std::make_move_iterator(outline.begin()),std::make_move_iterator(outline.end()));
         answer.outline_rows=count;
     }

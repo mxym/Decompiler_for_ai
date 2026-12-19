@@ -447,6 +447,26 @@ def check_explain_projected_e8_page(exe, tmp):
         assert ask(mode,"calls direct:1000","explain 1000 12 0 @2")[1]==fragment
         assert ask(mode,"explain 1000","next")[1]==middle
 
+    # With a later loop, a cycle outline reduces only the entry preview.
+    # The selected CALL must still land on an ordinary continuation page.
+    loop=bytes.fromhex("85 c9 74 06 01 d0 ff c9 75 fa")
+    raw=framed([(entry,second+updates(15,26,12)+loop+bytes.fromhex("4883c448 c3"),""),
+                (leaf,bytes.fromhex("8d4705 c3"),"")])
+    struct.pack_into("<QQ",raw,64+56+32,0x100,0x100)
+    path=Path(tmp)/"projected-direct-call-cycle-pages.elf"
+    path.write_bytes(raw)
+    for mode in ("--session","--session-compact"):
+        home,*pages=ask(mode,"explain 1000",*["next"]*5)
+        assert home["outline_rows"]==1 and home["next_skip"]==11,home
+        page_idx=next(i for i,p in enumerate(pages) if any(
+            "ecx=sub_10f0(41).eax" in row["text"] for row in p["lines"]))
+        listed,focused,after,relisted,head=ask(mode,"calls direct:1000","explain @2","next",
+                                               "calls direct:1000","explain @1")
+        assert listed==relisted and head==home
+        assert [r["rva"] for r in listed["lines"]]==[0x1009,0x1083],listed
+        assert focused==pages[page_idx] and after==pages[page_idx+1],(mode,focused,after)
+        assert ask(mode,"calls direct:1000","asm @2 1")[1]["lines"][0]["rva"]==0x1083
+
 
 def main():
     exe = Path(sys.argv[1]).resolve()
