@@ -2,7 +2,7 @@
 
 优先缩短 AI 拿到**正确且可核对的答案**所需的时间和上下文。一次任务包含最初请求、所有中间列表和正文页、追问及最后一条证据。保持纯静态、按需分析、离线独立运行。已知地址的局部查询不应等待完整哈希、全文件字符串扫描或全局 xref。
 
-[基线与样本口径](devlog/2026-12-20-research-baseline.md) · [开发与验收记录](devlog/README.md) · [现有命令](CLI.md)
+[本轮实测与缺口](devlog/2026-12-20-roadmap-results.md) · [基线与样本口径](devlog/2026-12-20-research-baseline.md) · [开发与验收记录](devlog/README.md) · [现有命令](CLI.md)
 
 ## 交付顺序
 
