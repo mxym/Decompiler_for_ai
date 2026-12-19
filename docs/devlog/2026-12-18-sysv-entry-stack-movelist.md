@@ -1,0 +1,9 @@
+# Show the entry stack coordinate of proved SysV MoveLists
+
+A narrow portion of #26 (bounded physical entry tracking from d7539d7, grouped reads from 6a9264c). After page selection, rebase an ordinary group of fixed-width reads to its proven entry RSP coordinate, preserving the original reads and anchors. This is an address calculation, not an entry value or a function argument claim. Keep compact, raw and continuation behavior. Unknown RSP writes stop the proof.
+
+On exact 6e636e4 and GCC 14.2 Linux Release, `ctest --test-dir BUILD -R '^native_elf$' --output-on-failure` exercises fixed frame, 8/16-bit overlapping writes, unknown RSP changes, both modes and raw anchors. Baseline fails the new fixed-frame assertion, candidate passes. A partial write to a block must be retained; it does not invalidate its address geometry or establish that the next read reused the entry value.
+
+CFITSIO SHA256 ddadb7c4de64a5e21dcc2f34b9cce16371cfc506f9b55db9f4e3c8a9399bd99a: `explain 110be0 1 8` in ordinary mode rebases the three m64 loads at +110c0b/+110c13/+110c1b from [rsp+192..208] to [entry_rsp+8..24]. `asm @1 3`, the independent local write at +110c23, cursor and compact stream are unchanged. A second history sample in LAPACK +7ccc0 similarly keeps five original m64 reads and rebases their group to entry_rsp+8..40; no new project coverage claim.
+
+No execution of sample binaries, no performance claim, Windows not run. The joined Linux source and tests with four submitted narrow fixes and the #14 scalar cut formed tree d785d1e4a69be52c6eee11545021289024bd210b before this log. Its full suite had 53 passes and two GPU-only skips before the new test, and the updated native_elf test and independent four-case replay passed against the same combined CLI. Revert this slice alone to roll back; do not also merge the same part of #26.

@@ -678,8 +678,60 @@ def check(exe, root):
         assert "unmapped" in query("--asm=off:220", error=True)
 
 
+def check_entry_move_list_geometry(exe, root):
+    from test_native_elf_split import framed
+
+    reads="4c 8b 44 24 20 4c 8b 4c 24 28 4c 8b 54 24 30"
+    stores="4c 89 07 4c 89 4f 08 4c 89 57 10"
+    cases={
+     "fixed":("48 83 ec 18","48 83 c4 18","8..24",""),
+     "overlap8":("48 83 ec 18 c6 44 24 23 7f","48 83 c4 18","8..24","mov byte ptr [rsp+0x23], 0x7F"),
+     "overlap16":("48 83 ec 18 66 c7 44 24 26 34 12","48 83 c4 18","8..24","mov word ptr [rsp+0x26], 0x1234"),
+     "variable":("48 29 cc","48 01 cc",None,"sub rsp, rcx"),
+    }
+    def run(exe,path,mode,cmds):
+     out=subprocess.check_output([exe,path,mode,"--gpu=off"],input=("\n".join(cmds)+"\n").encode())
+     ans=list(map(json.loads,out.splitlines())); scope=None
+     for r in ans:
+        if r.pop("scope_ref",None)=="prev": r["scope"]=scope
+        scope=r.get("scope")
+     return ans
+    def rows(a):return "\n".join(v["text"] for v in a["lines"])
+
+    writes={"fixed":"", "overlap8":"mem8[rsp+35]=127", "overlap16":"mem16[rsp+38]=0x1234", "variable":""}
+    path=root/"entry-move-list-geometry.elf"
+    for case,(pre,post,coords,writer) in cases.items():
+        code=bytes.fromhex(" ".join((pre,reads,stores,post,"c3")))
+        path.write_bytes(framed([(0x1000,b"\xc3",""),(0x1020,code,"")]))
+        ip=0x1020+len(bytes.fromhex(pre))
+        for mode in ("--session","--session-compact"):
+            queries=["explain 1020 40","function-asm 1020 40","explain 1020 2","next","next","explain 1020 40"]
+            ans=run(exe,path,mode,queries)
+            assert all("error" not in r for r in ans),ans
+            full,raw,p1,p2,p3,again=ans
+            assert full==again and not full["limited"],ans
+            offsets=f"entry_rsp+{coords}" if coords and mode=="--session" else "rsp+32..48"
+            amount="rcx" if case=="variable" else "24"
+            expected=[f"rsp-={amount}"]
+            if writes[case]:
+                expected.append(writes[case])
+            expected += [f"r8,r9,r10=[{offsets}]","[rdi+0..16]=r8,r9,r10",f"rsp+={amount}","ret"]
+            assert rows(full).splitlines()==expected,(case,mode,full)
+            assert p1["limited"] and p1["next_skip"]==2,p1
+            assert p2["limited"] and p2["next_skip"]==4,p2
+            assert not p3["limited"],p3
+            assert "\n".join(map(rows,(p1,p2,p3)))==rows(full),ans
+            raw_map={r["rva"]:r["text"] for r in raw["lines"]}
+            for i,(reg,offset) in enumerate(zip(("r8","r9","r10"),("20","28","30"))):
+                assert raw_map[ip+5*i]==f"mov {reg}, [rsp+0x{offset}]",raw
+            if writer:
+                at=0x1020 if case=="variable" else 0x1024
+                assert raw_map[at].lower()==writer.lower(),raw
+
+
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as tmp:
+        check_entry_move_list_geometry(Path(sys.argv[1]).resolve(), Path(tmp))
         check(Path(sys.argv[1]).resolve(), Path(tmp))
         check_origin(Path(sys.argv[1]).resolve(), Path(tmp))
     print("[PASS] native ELF mapping, symbols, calls, xrefs, SysV and sparse offsets")
