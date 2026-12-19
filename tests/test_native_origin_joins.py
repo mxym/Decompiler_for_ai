@@ -245,9 +245,27 @@ def check_partial_paths(exe, path):
 
 def check_leaf_loops(exe, path):
     caller = bytes.fromhex("b9 2a000000 ba 15000000 e8 01000000 c3")
+    frame, done = "48 83 ec 28 ", " 48 83 c4 28 c3"
+    loop = "85 d2 74 04 ff ca 75 fc "
+    vector = "0f 29 34 24 0f 29 7c 24 10 " + loop + "0f 28 34 24 0f 28 7c 24 10"
+    long_body = "f3 0f 58 c1 " * 72 + loop
     for code, preserved in (
             ("85d2 7404 ffca 75fc c3", True),
             ("85d2 7406 8801 ffca 75fa c3", True),   # writes through an argument
+            (frame + vector + done, True),
+            (frame + long_body + done, True),        # beyond the short linear scan
+            (frame + long_body + "b1 01" + done, False),
+            ("53 " + loop + "5b c3", True),
+            ("53 " + loop + "59 c3", False),        # POP writes the tracked register
+            (frame + loop + "48 8d 64 24 28 c3", True),
+            (frame + loop + "89 54 24 24" + done, True),
+            (frame + loop + "89 54 24 26" + done, False),  # straddles return address
+            (frame + loop + "74 02 b5 01" + done, False),  # CH changed on one path
+            (frame + loop + "74 04" + done, False),       # different depths at RET
+            (frame + loop + "53 75 fd 5b" + done, False), # loop changes stack depth
+            (frame + loop + "48 83 c4 30 53 c3", False),  # temporarily above entry RSP
+            (frame + loop + "48 89 c4" + done, False),
+            (frame + loop + "ff d0" + done, False),
             ("85d2 7406 fec1 ffca 75fa c3", False),  # CL is part of RCX
             ("85d2 7404 ffca 75fc 0f45ca c3", False),  # conditional write
             ("85d2 7404 ffca 75fd c3", False),       # overlapping stream
