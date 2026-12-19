@@ -451,12 +451,15 @@ std::uint32_t trace(const Image &image, EncodedIndex &index, std::vector<Bucket>
     struct LocalTables {
         std::uint64_t owner=0;
         std::map<std::uint32_t,SwitchTable> tables;
-        std::size_t bytes=0;
+        std::uint32_t bytes=0,version=0;
     };
     constexpr std::size_t table_budget=4u<<20;
     std::list<LocalTables> recent_tables;
     std::unordered_map<std::uint64_t,typename decltype(recent_tables)::iterator> owners;
     std::size_t table_bytes=0;
+    SwitchFacts facts;
+    std::uint64_t fact_owner=0;
+    std::uint32_t table_version=0;
     auto follow_switch = [&](std::uint32_t jump, std::uint32_t path_start,bool retry=false) {
         auto fn=image.function_range(jump);
         if (!fn) fn=image.export_window(jump);
@@ -465,9 +468,19 @@ std::uint32_t trace(const Image &image, EncodedIndex &index, std::vector<Bucket>
         const auto owner=(std::uint64_t(start)<<32)|end;
         const auto cached=fn ? owners.find(owner) : owners.end();
         const auto *known=cached==owners.end() ? nullptr : &cached->second->tables;
+        if (owner!=fact_owner || !known) {
+            facts.clear_walk();
+            fact_owner=owner;
+        }
+        facts.version=known ? cached->second->version : 0;
         auto table=switch_at(image,jump,start,end,[&](auto ip){return previous_start(ip,path_start);},
-                             SwitchView::Destinations,known);
+                             SwitchView::Destinations,known,&facts);
         if (!table) return false;
+        // A new successor normally changes the graph. Previously reached
+        // terminal instructions have no outgoing state, and this jump
+        // still contributes the same partial-coverage condition.
+        if (!table->partial_paths || !table->other_local.empty() || !facts.exits_only(table->targets))
+            facts.clear_walk();
         switch_proofs.push_back({table->proof_start,jump,table->partial_paths});
         table_sites.insert(jump);
         for (const auto dest : table->targets) {
@@ -489,7 +502,10 @@ std::uint32_t trace(const Image &image, EncodedIndex &index, std::vector<Bucket>
                             (table->targets.capacity()+table->other_local.capacity()+table->case_pages.capacity())*
                             sizeof(std::uint32_t)+table->aliases.capacity()*sizeof(SwitchTable::Destination);
             if (item.bytes+cost<=table_budget && item.tables.emplace(jump,std::move(*table)).second) {
-                item.bytes+=cost;
+                // Eviction and later re-creation must never reuse a prior
+                // generation, even for the same owner and table count.
+                item.version=++table_version;
+                item.bytes+=static_cast<std::uint32_t>(cost);
                 table_bytes+=cost;
             }
             while (table_bytes>table_budget) {

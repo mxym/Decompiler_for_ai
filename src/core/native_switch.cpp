@@ -817,7 +817,7 @@ std::optional<SwitchTable> adjacent_table(const Image &image,Window w,std::span<
 
 std::optional<SwitchTable> resolve(const Image &image, Window w, std::uint32_t start, std::uint32_t end,
                                    SwitchView view,const std::map<std::uint32_t,SwitchTable> *known,
-                                   std::vector<BoundQuery> &queries,bool *proposed,bool scheduled_update) {
+                                   std::vector<BoundQuery> &queries,bool *proposed,bool scheduled_update,SwitchFacts *facts) {
     if (w.empty() || (w.size()<=2 && !pointer_load(w.back().address_width,w.back().a))) return {};
     const int jump=static_cast<int>(w.size())-1;
     const auto form=dispatch(w,jump);
@@ -960,7 +960,8 @@ std::optional<SwitchTable> resolve(const Image &image, Window w, std::uint32_t s
             if (q.load==bound_ip && q.jump==w[jump].ip && q.index==subscript && q.base==origin && q.probe==probe &&
                 q.checked==checked && std::equal(q.rows.begin(),q.rows.end(),targets.begin(),targets.end())) return q.result;
         }
-        auto result=switch_bound(image,start,end,bound_ip,w[jump].ip,subscript,origin,targets,known,probe,checked);
+        auto result=switch_bound(image,start,end,bound_ip,w[jump].ip,subscript,origin,targets,known,probe,checked,
+                                 relative32 && same_base && !remap ? facts : nullptr);
         if (targets.size()<=256)
             queries.push_back({bound_ip,w[jump].ip,subscript,origin,probe,checked,{targets.begin(),targets.end()},result});
         return result;
@@ -1434,7 +1435,7 @@ void SwitchTable::append_pointer_targets(std::string &out) const {
 
 std::optional<SwitchTable> read_switch(const Image &image, std::span<const std::uint32_t> ips,
                                        std::uint32_t start, std::uint32_t end, SwitchView view,
-                                       const std::map<std::uint32_t,SwitchTable> *known) {
+                                       const std::map<std::uint32_t,SwitchTable> *known,SwitchFacts *facts) {
     std::array<Instruction,std::tuple_size_v<SwitchSequence>> decoded;
     if (ips.empty() || ips.size()>decoded.size()) return {};
     unsigned first=static_cast<unsigned>(ips.size());
@@ -1444,8 +1445,8 @@ std::optional<SwitchTable> read_switch(const Image &image, std::span<const std::
     std::vector<BoundQuery> queries;
     auto prove=[&](Window window) {
         bool proposed=false;
-        auto result=resolve(image,window,start,end,view,known,queries,&proposed,scheduled_update);
-        if (!result && proposed) result=resolve(image,window,start,end,view,known,queries,nullptr,scheduled_update);
+        auto result=resolve(image,window,start,end,view,known,queries,&proposed,scheduled_update,facts);
+        if (!result && proposed) result=resolve(image,window,start,end,view,known,queries,nullptr,scheduled_update,facts);
         return result;
     };
     while (first) {

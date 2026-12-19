@@ -1096,6 +1096,45 @@ bool cold_path(const Image &image,NoReturnCalls &exits,std::int64_t target,bool 
     return false;
 }
 
+} // namespace
+
+// Reuse point storage across walks only for the duration of an xref
+// traversal. Clearing a vector drops every old state. Only the explicit
+// snapshots and exact negative keys below are used as evidence.
+struct SwitchFacts::Workspace {
+    template<class S> struct Point { S state; std::uint32_t ip; bool queued; unsigned revisits=0; };
+    std::vector<Point<State>> small;
+    std::vector<Point<ExtendedState>> large;
+    std::vector<std::uint32_t> pending;
+    template<class S> auto &points() {
+        if constexpr (std::is_same_v<S,State>) return small;
+        else return large;
+    }
+    struct Read {
+        std::uint32_t load;
+        unsigned index,base;
+        std::uint32_t address=UINT32_MAX,maximum=UINT32_MAX;
+    };
+    struct Snapshot {
+        std::vector<Read> reads;
+        std::vector<std::uint32_t> exits,unknown;
+        bool complete=false;
+        void clear() { reads.clear(); exits.clear(); unknown.clear(); complete=false; }
+    };
+    Snapshot basic,extended;
+    // The deferred xref pass may have discovered new instruction starts,
+    // but a bound walk depends only on the image, query and table graph.
+    struct Miss {
+        std::uint32_t version;
+        std::uint32_t start,end,load,jump;
+        unsigned index,base;
+        bool operator==(const Miss &) const = default;
+    };
+    std::vector<Miss> misses;
+    std::optional<SwitchBound> lookup(std::uint32_t load,std::uint32_t jump,unsigned index,unsigned base) const;
+};
+
+namespace {
 using Tables = std::map<std::uint32_t,SwitchTable>;
 enum class Goal { Base, Probe, Bound, Closure };
 struct Query {
@@ -1105,6 +1144,7 @@ struct Query {
     std::span<const std::uint32_t> targets;
     bool ordered=true;
     int checked=-1;
+    SwitchFacts::Workspace *facts=nullptr;
 };
 
 // A taken edge can land on MOVZX esi,ax immediately before JMP [rsi*8+...].
@@ -1132,7 +1172,9 @@ bool copied_bound(const Image &image,std::uint32_t dest,std::uint32_t load,unsig
 template<class S>
 std::optional<SwitchBound> walk_once(const Image &image,std::uint32_t start,std::uint32_t end,
                                     const Tables *known,const Query &query,bool &retry) {
-    const auto [goal,load,jump,index,base,targets,ordered,checked]=query;
+    const auto [goal,load,jump,index,base,targets,ordered,checked,facts]=query;
+    auto *snapshot=!facts || !targets.empty() ? nullptr :
+                   std::is_same_v<S,State> ? &facts->basic : &facts->extended;
     const bool copied=checked>=0;
     const bool closing=goal==Goal::Closure;
     const bool probing=goal==Goal::Base || goal==Goal::Probe;
@@ -1149,19 +1191,23 @@ std::optional<SwitchBound> walk_once(const Image &image,std::uint32_t start,std:
         owner=image.export_window(start);
     }
     if (!owner || owner->first!=start || owner->second!=end) return {};
-    struct Point { S state; std::uint32_t ip; bool queued; unsigned revisits=0; };
+    using Point=SwitchFacts::Workspace::Point<S>;
     std::vector<int> positions(end-start,-1);
     // During a copied-selector probe keep paths lacking the base in a
     // separate partition. A later LEA can move them back into the main
     // set. The final bound and closure always merge every path as usual.
     std::vector<int> uninitialized(copied ? end-start : 0,-1);
-    std::vector<Point> points;
+    std::vector<Point> local_points;
+    auto &points=facts ? facts->points<S>() : local_points;
+    points.clear();
     // Even a probe can traverse thousands of predecessors in a large
     // function. Reserve a fraction of the likely graph to avoid moving
     // all accumulated register states on each growth of the worklist.
     points.reserve((end-start)/(probing ? 12 : 4)+1);
     const auto code=image.contiguous_code(start,end-start) ? image.at(start,true) : std::span<const std::uint8_t>{};
-    std::vector<std::uint32_t> work;
+    std::vector<std::uint32_t> local_work;
+    auto &work=facts ? facts->pending : local_work;
+    work.clear();
     work.reserve(points.capacity());
     std::vector<std::uint8_t> boundaries(end-start);
     // Pack corroborated secondary FDEs after the primary one. The address
@@ -1314,6 +1360,23 @@ std::optional<SwitchBound> walk_once(const Image &image,std::uint32_t start,std:
             if (std::any_of(marks+1,marks+ins.length,[](auto m){return m!=0;})) return {};
             *marks=ins.length;
             std::fill(marks+1,marks+ins.length,255);
+            if (snapshot) {
+                // Record instruction identities only once. Read their
+                // merged register facts after the worklist has drained.
+                constexpr unsigned limit=1024;
+                if (ins.mnemonic==ZYDIS_MNEMONIC_MOVSXD && ins.address_width==64 &&
+                    ops[1].type==ZYDIS_OPERAND_TYPE_MEMORY && ops[1].mem.scale==4 &&
+                    snapshot->reads.size()<limit) {
+                    const auto sub=number(ops[1].mem.index),origin=number(ops[1].mem.base);
+                    if (sub>=0 && sub<16 && origin>=0 && origin<16)
+                        snapshot->reads.push_back({ip,static_cast<unsigned>(sub),static_cast<unsigned>(origin)});
+                } else if (ins.meta.category==ZYDIS_CATEGORY_UNCOND_BR && !ins.raw.imm[0].is_relative &&
+                           snapshot->unknown.size()<limit && (!known || !known->contains(ip)))
+                    snapshot->unknown.push_back(ip);
+                else if (snapshot->exits.size()<limit && (ins.meta.category==ZYDIS_CATEGORY_RET ||
+                         ins.mnemonic==ZYDIS_MNEMONIC_HLT || undefined_opcode(ins.mnemonic)))
+                    snapshot->exits.push_back(ip);
+            }
         }
         const auto after=ip+ins.length;
         const auto cat=ins.meta.category;
@@ -1505,6 +1568,19 @@ std::optional<SwitchBound> walk_once(const Image &image,std::uint32_t start,std:
     if (regs[index].maximum>=65536 || address==unknown_rva) { retry=candidate; return {}; }
     retry=candidate && (regs[index].maximum>=UINT8_MAX || (conditional && (partial ||
         (end-start<=4096 && regs[index].maximum))));
+    if (snapshot && partial && snapshot->unknown.size()>1 && points.size()<65536) {
+        // Whichever pending jump becomes the subject, another unknown
+        // transfer keeps the scope partial. Never turn a partial walk
+        // into a proof of closure by changing which jump is queried.
+        for (auto &read:snapshot->reads) {
+            const auto &state=points[positions[read.load-start]].state;
+            const auto maximum=state.regs[read.index].maximum;
+            if (maximum>=65536) continue;
+            read.address=state.regs[read.base].rva;
+            read.maximum=static_cast<std::uint32_t>(maximum);
+        }
+        snapshot->complete=true;
+    }
     return SwitchBound{address,static_cast<std::uint32_t>(regs[index].maximum),partial,taken_entry};
 }
 
@@ -1557,6 +1633,38 @@ bool closed_tables(const Image &image,const Tables &tables,std::uint32_t first,s
 }
 } // namespace
 
+SwitchFacts::SwitchFacts()=default;
+SwitchFacts::~SwitchFacts()=default;
+
+void SwitchFacts::clear_walk() {
+    if (work) {
+        work->basic.clear();
+        work->extended.clear();
+    }
+}
+
+bool SwitchFacts::exits_only(std::span<const std::uint32_t> targets) const {
+    if (!work || !work->basic.complete || !work->extended.complete || targets.size()>256) return false;
+    const auto &basic=work->basic,&extended=work->extended;
+    return std::all_of(targets.begin(),targets.end(),[&](auto ip) {
+        return std::find(basic.exits.begin(),basic.exits.end(),ip)!=basic.exits.end() &&
+               std::find(extended.exits.begin(),extended.exits.end(),ip)!=extended.exits.end();
+    });
+}
+
+std::optional<SwitchBound> SwitchFacts::Workspace::lookup(std::uint32_t load,std::uint32_t jump,
+                                                         unsigned index,unsigned base) const {
+    const auto find=[&](const Snapshot &s) -> const Read * {
+        if (std::find(s.unknown.begin(),s.unknown.end(),jump)==s.unknown.end()) return nullptr;
+        for (const auto &r:s.reads)
+            if (r.load==load && r.index==index && r.base==base && r.address!=unknown_rva) return &r;
+        return nullptr;
+    };
+    const auto *a=find(basic),*b=find(extended);
+    if (!a || !b || a->address!=b->address || a->maximum!=b->maximum) return {};
+    return SwitchBound{a->address,a->maximum,true};
+}
+
 std::optional<std::uint32_t> switch_base(const Image &image,std::uint32_t start,std::uint32_t end,
                                         std::uint32_t load,unsigned base,const Tables *known) {
     if (const auto probe=walk(image,start,end,known,{Goal::Base,load,load,0,base,{}}))
@@ -1566,7 +1674,7 @@ std::optional<std::uint32_t> switch_base(const Image &image,std::uint32_t start,
 
 std::optional<SwitchBound> switch_bound(const Image &image,std::uint32_t start,std::uint32_t end,
     std::uint32_t load,std::uint32_t jump,unsigned index,unsigned base,std::span<const std::uint32_t> targets,
-    const Tables *known,bool probe,int checked) {
+    const Tables *known,bool probe,int checked,SwitchFacts *facts) {
     if (checked>=0) {
         if (!probe || checked>=16 || base>=16 || !targets.empty() || end-start>16*1024) return {};
         // Use only direct predecessors here, independent of other proposed
@@ -1575,7 +1683,32 @@ std::optional<SwitchBound> switch_bound(const Image &image,std::uint32_t start,s
         return walk_once<ExtendedState>(image,start,end,nullptr,
             {Goal::Probe,load,jump,index,base,{},true,checked},retry);
     }
-    return walk(image,start,end,known,{probe ? Goal::Probe : Goal::Bound,load,jump,index,base,targets});
+    Query query{probe ? Goal::Probe : Goal::Bound,load,jump,index,base,targets};
+    // In ELF an adjacent cold call or a secondary FDE may depend on the
+    // queried load itself. Share only single-range, register-based walks.
+    if (facts && !probe && !image.is_elf() && base<16) {
+        if (!facts->work) facts->work=std::make_unique<SwitchFacts::Workspace>();
+        query.facts=facts->work.get();
+        if (facts->exits_only(targets))
+            if (auto hit=query.facts->lookup(load,jump,index,base)) return hit;
+        if (targets.empty()) {
+            // Collisions evict only. Compare the entire request before
+            // skipping work. A new set of slots always needs a fresh proof.
+            constexpr unsigned bits=14;
+            const auto id=(jump*0x9e3779b9u) >> (32-bits);
+            auto &misses=query.facts->misses;
+            const SwitchFacts::Workspace::Miss key{facts->version,start,end,load,jump,index,base};
+            if (!misses.empty() && misses[id]==key) return {};
+            facts->clear_walk();
+            auto result=walk(image,start,end,known,query);
+            if (!result) {
+                if (misses.empty()) misses.resize(1u<<bits);
+                misses[id]=key;
+            }
+            return result;
+        }
+    }
+    return walk(image,start,end,known,query);
 }
 
 bool switch_coverage(const Image &image,Tables &tables,std::string &partial,

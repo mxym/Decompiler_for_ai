@@ -2,6 +2,7 @@
 #include "native_image.hpp"
 #include <array>
 #include <map>
+#include <memory>
 
 namespace dfa::native {
 enum class SwitchView { Cases, Destinations };
@@ -58,12 +59,24 @@ struct SwitchBound {
     bool partial;
     std::uint32_t taken_entry=0;
 };
+// A whole-function walk can also establish bounds at sibling loads.
+// Keep only converged facts, scoped to the current function and table set.
+struct SwitchFacts {
+    struct Workspace;
+    std::unique_ptr<Workspace> work;
+    std::uint32_t version=0;
+    SwitchFacts();
+    ~SwitchFacts();
+    void clear_walk();
+    bool exits_only(std::span<const std::uint32_t> targets) const;
+};
 // Only a candidate until switch_coverage checks the entire recovered graph.
 std::optional<std::uint32_t> switch_base(const Image &image,std::uint32_t start,std::uint32_t end,
     std::uint32_t load,unsigned base,const std::map<std::uint32_t,SwitchTable> *known=nullptr);
 std::optional<SwitchBound> switch_bound(const Image &image,std::uint32_t start,std::uint32_t end,
     std::uint32_t load,std::uint32_t jump,unsigned index,unsigned base,std::span<const std::uint32_t> targets,
-    const std::map<std::uint32_t,SwitchTable> *known=nullptr,bool probe=false,int checked=-1);
+    const std::map<std::uint32_t,SwitchTable> *known=nullptr,bool probe=false,int checked=-1,
+    SwitchFacts *facts=nullptr);
 using SwitchSequence = std::array<std::uint32_t,32>;
 constexpr std::uint32_t switch_entry_window = 1024;
 inline void note_switch_entry(std::map<std::uint32_t,SwitchTable> &tables, std::uint32_t target,
@@ -79,12 +92,14 @@ inline void note_switch_entry(std::map<std::uint32_t,SwitchTable> &tables, std::
 }
 std::optional<SwitchTable> read_switch(const Image &image, std::span<const std::uint32_t> sequence,
                                        std::uint32_t start, std::uint32_t end, SwitchView view,
-                                       const std::map<std::uint32_t,SwitchTable> *known=nullptr);
+                                       const std::map<std::uint32_t,SwitchTable> *known=nullptr,
+                                       SwitchFacts *facts=nullptr);
 
 template<class Previous>
 std::optional<SwitchTable> switch_at(const Image &image, std::uint32_t jump, std::uint32_t start,
                                      std::uint32_t end, Previous previous, SwitchView view=SwitchView::Cases,
-                                     const std::map<std::uint32_t,SwitchTable> *known=nullptr) {
+                                     const std::map<std::uint32_t,SwitchTable> *known=nullptr,
+                                     SwitchFacts *facts=nullptr) {
     SwitchSequence seq;
     auto i=seq.size()-1;
     seq[i]=jump;
@@ -94,6 +109,6 @@ std::optional<SwitchTable> switch_at(const Image &image, std::uint32_t jump, std
         const auto prior=seq[i]-length;
         seq[--i]=prior;
     }
-    return read_switch(image,std::span(seq).subspan(i),start,end,view,known);
+    return read_switch(image,std::span(seq).subspan(i),start,end,view,known,facts);
 }
 }

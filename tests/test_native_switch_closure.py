@@ -77,7 +77,38 @@ def copied_selector(exe, root):
     inspect(invalid, "none")
 
 
+def sibling_tables(exe, root):
+    # Separate incoming bounds, separate table bases. All five dispatches
+    # normally end at the same two terminal instructions. The third table
+    # can open a new path into the second, bypassing its check.
+    path = root / "sibling.exe"
+    for bypass in (False, True):
+        data = fixture()
+        struct.pack_into("<I", data, 0x4e4, 0x1100)
+        emit(data, 0x50, "85 ff 74 02 0f 0b c3")
+        emit(data, 0x60, "b9 7f 00 00 00 eb 29")  # unchecked ecx -> +0x90
+        for i in range(5):
+            guard, dispatch = i * 16, 0x80 + i * 16
+            table = 0x2000 + i * 16
+            emit(data, guard, f"8d 4a {256-8*(i+1):02x} 83 f9 03 0f 86 74 00 00 00 90 90 90 90")
+            emit(data, dispatch, "48 8d 05 " + struct.pack("<i", table-0x1000-dispatch-7).hex()
+                 + " 48 63 0c 88 48 01 c1 ff e1")
+            extra = 0x1060 if bypass and i == 2 else 0x1054
+            struct.pack_into("<4i", data, 0x400+i*16, *(r-table for r in (0x1054, 0x1056, extra, 0x1056)))
+        path.write_bytes(data)
+        result = subprocess.check_output([exe, path, "--session", "--gpu=off"],
+            input=b"xref 1054 32\nxref 1056 32\nxref 1060 32\n",
+            env=dict(os.environ, DFA_CACHE=str(root / "cache")), timeout=20)
+        trap, ret, other = map(json.loads, result.splitlines())
+        expected = [0x108e + i*16 for i in range(5) if i != 1 or not bypass]
+        for answer in (trap, ret):
+            assert answer["coverage"] == "partial", answer
+            assert [r["rva"] for r in answer["lines"] if r["text"] == "indirect-jump"] == expected, answer
+        assert [r["rva"] for r in other["lines"]] == ([0x10ae] if bypass else []), other
+
+
 def run(exe, root):
+    sibling_tables(exe, root)
     copied_selector(exe, root)
     path = root / "loops.exe"
 
