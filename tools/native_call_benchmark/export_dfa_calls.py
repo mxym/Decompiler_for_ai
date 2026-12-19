@@ -13,10 +13,10 @@ from capstone.x86 import X86_INS_JMP, X86_OP_IMM
 import pefile
 
 from ground_truth import call_target
-from score import C_COMMENTS, DFA_PHYSICAL_INPUTS, LABEL, expression_args, visible_forms
+from score import C_COMMENTS, DFA_NAME, DFA_PHYSICAL_INPUTS, expression_args, visible_forms
 
 
-PAGE_TARGET_NAME = re.compile(rf"(\+0x[0-9a-fA-F]+)\s*->\s*{LABEL}")
+PAGE_TARGET_NAME = re.compile(rf"(\+0x[0-9a-fA-F]+)\s*->\s*{DFA_NAME}")
 EXPORT_IDENTIFIER = r"[A-Za-z_][A-Za-z0-9_]*"
 NAMED_RAW = re.compile(rf"\bcall(?P<separator>\s*\(\s*|\s+)(?P<name>{EXPORT_IDENTIFIER})"
                        r"(?![\w:$~!.<>@-])")

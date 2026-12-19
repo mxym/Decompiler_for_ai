@@ -8,6 +8,11 @@ import re
 
 
 LABEL = r"[\w:$~][\w:$~!.<>]*"
+# Keep symbolic overloads inside the callee token. Accept punctuation
+# only after the C++ operator keyword, never after an ordinary variable.
+OPERATOR = (r"(?:\[\]|\(\)|<=>|->\*?|\+\+|--|&&|\|\||<<=?|>>=?|"
+            r"[+\-*/%&|^!<>=]=?|[~,]| (?:new|delete)(?:\[\])?)")
+DFA_NAME = rf"(?:(?:{LABEL}::)?\boperator{OPERATOR}|{LABEL})"
 WRITTEN_SLOT = re.compile(r"^(?P<reg>(?:r|e)?[cd]x|[cd]l|[cd]h|r[89][dwb]?)\s*=(?!=)")
 REGISTER_SLOT = dict.fromkeys(("rcx", "ecx", "cx", "cl"), 0)
 REGISTER_SLOT.update(dict.fromkeys(("rdx", "edx", "dx", "dl"), 1))
@@ -69,8 +74,8 @@ def arguments(invocation):
 
 DFA_START = re.compile(
     rf"(?P<bare>\bsub_(?P<sub>[0-9a-fA-F]+))\s*\("
-    rf"|(?P<address>\+0x(?P<rva>[0-9a-fA-F]+)\s*->\s*{LABEL}(?:\(\))?)\s*\("
-    rf"|(?P<literal>{LABEL}(?:\(\))?)\s*\("
+    rf"|(?P<address>\+0x(?P<rva>[0-9a-fA-F]+)\s*->\s*{DFA_NAME}(?:\(\))?)\s*\("
+    rf"|(?P<literal>{DFA_NAME}(?:\(\))?)\s*\("
 )
 DFA_MACHINE_CALL = re.compile(r"\bcall\s*(?:\(\s*)?\+0x([0-9a-fA-F]+)\b")
 DFA_ADDRESS_COMMENT = re.compile(r"(?:\.[a-z][a-z0-9_]*)?\s*/\*\s*\+0x([0-9a-fA-F]+)\s*\*/")
