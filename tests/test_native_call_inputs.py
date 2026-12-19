@@ -264,6 +264,53 @@ def check_elf_entry_prefix(exe, path):
     assert "entry.edi" not in text(overwrite) and "call +0x1040" in text(overwrite), overwrite
 
 
+def check_elf_cutoff_prefix(exe, path):
+    # Two callers to one owned entry; only the first keeps incoming R9D.
+    # The fallthrough RET is visited before the oversized queued branch.
+    positive = "41 54 45 89 cc 45 85 e4 41 5c"
+    cases = (
+        (positive, True),
+        ("41 54 4d 89 cc 45 85 e4 41 5c", False),  # 64-bit physical source
+        ("41 54 66 45 89 cc 66 45 85 e4 41 5c", False),
+        ("45 31 c9 " + positive, False),  # overwrite before read
+        ("85 ff 74 0a " + positive, False),  # bypass read
+        ("ff 37 " + positive + " 48 83 c4 08", False),  # memory PUSH, not save
+    )
+    for head, expected in cases:
+        data = elf(0)
+        struct.pack_into("<Q", data, 24, 0)  # stripped: no entry or sections
+        struct.pack_into("<Q", data, 40, 0)
+        struct.pack_into("<HHHH", data, 56, 4, 0, 0, 0)
+        struct.pack_into("<QQ", data, 64 + 56 + 32, 0x300, 0x300)
+        struct.pack_into("<QQ", data, 64 + 2*56 + 8, 0x500, 0x2000)
+        struct.pack_into("<QQ", data, 64 + 2*56 + 32, 0x80, 0x80)
+        struct.pack_into("<IIQQQQQQ", data, 64 + 3*56, 0x6474e550, 4,
+                         0x500, 0x2000, 0x2000, 36, 36, 4)
+        entries = (0x1000, 0x1018, 0x1040)
+        def caller(entry, update=b""):
+            setup = bytes.fromhex("48 83 ec 08") + update
+            return setup + direct(0xe8, entry+len(setup), entries[-1]) + bytes.fromhex("48 83 c4 08 c3")
+        target = bytes.fromhex(head + " 85 f6 75 03 31 c0 c3") + b"\x90"*520 + bytes.fromhex("31 c0 c3")
+        bodies = (caller(entries[0]), caller(entries[1], bytes.fromhex("41 b9 01000000")), target)
+        struct.pack_into("<IiI", data, 0x500, 0x3b031b01, 32, len(entries))
+        cie, first_fde = 36, 56
+        struct.pack_into("<II12s", data, 0x500+cie, 16, 0, bytes.fromhex("01 7a 52 00 01 78 10 01 1b"))
+        for i, (ip, body) in enumerate(zip(entries, bodies)):
+            offset = 0x200 + ip-0x1000
+            data[offset:offset+len(body)] = body
+            fde = first_fde+20*i
+            struct.pack_into("<ii", data, 0x50c+8*i, ip-0x2000, fde)
+            struct.pack_into("<IIiiI", data, 0x500+fde, 16, fde+4-cie,
+                             ip-(0x2000+fde+8), len(body), 0)
+        path.write_bytes(data)
+        first, changed, again = run(exe, path, ["explain 1000", "explain 1018", "explain 1000"])
+        reversed_first, warmed = run(exe, path, ["explain 1018", "explain 1000"])
+        assert first == again == warmed and changed == reversed_first
+        assert "call +0x1040" in text(first) and "call +0x1040" in text(changed)
+        assert ("r9d=entry.r9d" in text(first)) == expected, (head, first)
+        assert "r9d=entry.r9d" not in text(changed), changed
+
+
 def check_itanium_templates(exe, path):
     # These spellings follow GCC's ordinary Itanium lowering, including
     # substitutions that refer to the dependent type rather than its value.
@@ -693,6 +740,7 @@ if __name__ == "__main__":
         check_pe(exe, root / "invoice.dll")
         check_elf(exe, root / "invoice.so")
         check_elf_entry_prefix(exe, root / "entry-prefix.so")
+        check_elf_cutoff_prefix(exe, root / "cutoff-prefix.so")
         check_itanium_templates(exe, root / "arithmetic.dll")
         check_bounded_target(exe, root / "bounded.dll")
         check_lifetime_aliases(exe, root / "lifetime.dll")
