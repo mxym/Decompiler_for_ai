@@ -1279,33 +1279,74 @@ class CallDefinitions {
 
 public:
     CallDefinitions(const Image &image,const FunctionCode &code,U32 entry) : image(image),code(code),entry(entry) {}
-    // Check a fresh Win64 argument list immediately after another call.
-    // The ABI makes untouched volatile registers unavailable as forwarded
-    // arguments. Reject joins, stack writes, vector inputs and *any* write
-    // to a spare position, even if the value also served as a temporary.
-    bool fresh_setup(Iter at,const CallInputs &layout) const {
-        if (image.sysv_abi() || code.fragment || code.windowed || code.inferred || !code.bound ||
-            code.resume_rva || code.ops.begin()->first!=entry || !layout.count || layout.count>std::size(win))
+    // An intervening call kills spare volatile slots. At a separate block
+    // entered only by a branch, also require this reset at a verified call
+    // to the same target. Never cross a join to collect missing arguments.
+    bool fresh_setup(Iter at,const CallInputs &layout,U32 target,unsigned &lookups,
+                     std::optional<bool> &peer_support) const {
+        if (image.sysv_abi() || code.fragment || code.inferred || !layout.count ||
+            layout.count>std::size(win)) return false;
+        const bool trial=layout.caller_trial && layout.count<std::size(win) && code.partial.empty();
+        if (code.windowed ? !trial : !code.bound || code.resume_rva || code.ops.begin()->first!=entry)
             return false;
         const auto args=slots(image);
+        const auto need=(1u<<layout.count)-1;
         unsigned supplied=0;
+        std::int64_t low=INT64_MAX,high=0,base=INT64_MAX;
+        unsigned full_writes=0,buffer_sources=0;
+        // A store beyond home space may be an outgoing stack argument.
+        // Only admit a small local buffer whose address is passed here.
+        const auto complete=[&] {
+            return supplied==need && (!high || (base<=low && high-base<=8));
+        };
         for (unsigned n=0;n<12;++n) {
-            if (at->second.incoming || at->second.non_branch_entry || at->second.remote_label ||
-                !fallthrough(at)) return false;
+            const auto &current=at->second;
+            if (current.non_branch_entry || current.remote_label) return false;
+            if (current.incoming) {
+                if (!trial || !complete() || fallthrough(at)) return false;
+                if (!peer_support) {
+                    if (!lookups) return false;
+                    --lookups;
+                    const auto peers=win64_call_peers(image,target);
+                    peer_support=peers.supports(layout.count) && (peers.fresh&(1u<<layout.count));
+                }
+                return *peer_support;
+            }
+            if (!fallthrough(at)) return false;
             const auto &[ip,op]=*--at;
             const auto &ins=op.ins;
             if (ins.meta.category==ZYDIS_CATEGORY_CALL)
-                return supplied==(1u<<layout.count)-1 && ins.meta.branch_type==ZYDIS_BRANCH_TYPE_NEAR &&
+                return complete() && ins.meta.branch_type==ZYDIS_BRANCH_TYPE_NEAR &&
                        !op.linked() && !op.no_return && (!op.direct || *op.direct!=ip+ins.length);
             if (address_hint(ins)) continue;
-            if (!visible_data(ins) || ins.meta.category==ZYDIS_CATEGORY_COND_BR ||
-                (ins.attributes&(ZYDIS_ATTRIB_HAS_LOCK|ZYDIS_ATTRIB_HAS_SEGMENT))) return false;
+            if (!visible_data(ins) || (ins.attributes&(ZYDIS_ATTRIB_HAS_LOCK|ZYDIS_ATTRIB_HAS_SEGMENT))) return false;
             const auto m=ins.mnemonic;
             if (m==ZYDIS_MNEMONIC_TEST || m==ZYDIS_MNEMONIC_CMP) continue;
+            // Jcc only reads flags on this fallthrough. LOOP also writes
+            // the count register, which may be the first argument.
+            if (ins.meta.category==ZYDIS_CATEGORY_COND_BR && ins.raw.imm[0].is_relative &&
+                ins.mnemonic!=ZYDIS_MNEMONIC_XBEGIN &&
+                ins.mnemonic!=ZYDIS_MNEMONIC_LOOP && ins.mnemonic!=ZYDIS_MNEMONIC_LOOPE &&
+                ins.mnemonic!=ZYDIS_MNEMONIC_LOOPNE) continue;
             if (ins.operand_count_visible!=2 || (m!=ZYDIS_MNEMONIC_MOV && m!=ZYDIS_MNEMONIC_LEA &&
                 m!=ZYDIS_MNEMONIC_MOVZX && m!=ZYDIS_MNEMONIC_MOVSX && m!=ZYDIS_MNEMONIC_MOVSXD &&
                 !zero(op))) return false;
             const auto &dst=op.ops[0],&src=op.ops[1];
+            if (trial && dst.type==ZYDIS_OPERAND_TYPE_MEMORY && m==ZYDIS_MNEMONIC_MOV) {
+                if (dst.mem.base==ZYDIS_REGISTER_RSP) {
+                    const auto off=dst.mem.disp.value;
+                    if (!frame_slot(dst,ins.address_width) || off<0 || off>4096 || !dst.size || dst.size>64)
+                        return false;
+                    if (off+dst.size/8>32) {
+                        if (off<40) return false;
+                        low=std::min(low,off);
+                        high=std::max(high,off+dst.size/8);
+                        if (src.type==ZYDIS_OPERAND_TYPE_REGISTER) buffer_sources|=bit(src.reg.value);
+                    }
+                } else if (!win64_nonvolatile_gpr(dst.mem.base) || dst.mem.base==ZYDIS_REGISTER_RBP ||
+                           dst.mem.index!=ZYDIS_REGISTER_NONE) return false;
+                continue;
+            }
             if (dst.type!=ZYDIS_OPERAND_TYPE_REGISTER || !bit(dst.reg.value) ||
                 full(dst.reg.value)==ZYDIS_REGISTER_RSP ||
                 (dst.reg.value>=ZYDIS_REGISTER_AH && dst.reg.value<=ZYDIS_REGISTER_BH)) return false;
@@ -1313,14 +1354,82 @@ public:
             const auto found=std::ranges::find(args,reg);
             if (found==args.end()) continue;
             const unsigned i=static_cast<unsigned>(found-args.begin());
-            if (i>=layout.count || !layout.bits[i] || (supplied&(1u<<i)) ||
-                (dst.size<layout.bits[i] && dst.size!=32)) return false;
+            if (i>=layout.count || !layout.bits[i]) return false;
+            if (supplied&(1u<<i)) {
+                // A constant staged through a register into a local buffer
+                // is not the argument when a later full write replaces it.
+                if (!(buffer_sources&full_writes&bit(reg)) || m!=ZYDIS_MNEMONIC_MOV ||
+                    src.type!=ZYDIS_OPERAND_TYPE_IMMEDIATE) return false;
+                buffer_sources&=~bit(reg);
+                continue;
+            }
+            if (dst.size<layout.bits[i] && dst.size!=32) return false;
+            if (dst.size>=32) full_writes|=bit(reg);
+            buffer_sources&=~bit(reg);
             if (!zero(op) && src.type==ZYDIS_OPERAND_TYPE_REGISTER &&
-                !nonvolatile_gpr(full(src.reg.value),false) && full(src.reg.value)!=ZYDIS_REGISTER_RAX)
+                !win64_nonvolatile_gpr(full(src.reg.value)) && full(src.reg.value)!=ZYDIS_REGISTER_RAX)
                 return false;
+            if (trial && m==ZYDIS_MNEMONIC_LEA && dst.size==64 && ins.address_width==64 &&
+                src.type==ZYDIS_OPERAND_TYPE_MEMORY && src.mem.type==ZYDIS_MEMOP_TYPE_AGEN &&
+                src.mem.base==ZYDIS_REGISTER_RSP && src.mem.index==ZYDIS_REGISTER_NONE &&
+                src.mem.disp.value>=40 && src.mem.disp.value<=4096) base=src.mem.disp.value;
             supplied|=1u<<i;
         }
         return false;
+    }
+
+    // For a first call with no register assignments, a trailing unused
+    // argument is indistinguishable from an arbitrary incoming value.
+    // Require independent setups on BOTH sides of the forwarding entry.
+    bool forwards_extra(Iter call,const CallInputs &layout,U32 target) const {
+        if (image.sysv_abi() || layout.encoded || !layout.resolved || layout.required || layout.unresolved ||
+            layout.bounded_body || !layout.count || layout.count>=std::size(win) || !code.bound ||
+            code.inferred || code.fragment || code.windowed || !code.partial.empty() || code.resume_rva ||
+            code.ops.begin()->first!=entry || call->first-entry>64 || call->second.incoming ||
+            call->second.non_branch_entry || call->second.linked()) return false;
+        unsigned saved=0,used=0,pushed=0,depth=0;
+        bool frame=false;
+        auto next=entry;
+        for (auto it=code.ops.begin();it!=call;++it) {
+            const auto &[ip,op]=*it;
+            if (ip!=next || op.incoming || op.non_branch_entry || op.linked()) return false;
+            const auto &ins=op.ins;
+            next+=ins.length;
+            if (address_hint(ins)) continue;
+            const auto &dst=op.ops[0],&src=op.ops[1];
+            if (!frame && ins.mnemonic==ZYDIS_MNEMONIC_PUSH && dst.type==ZYDIS_OPERAND_TYPE_REGISTER &&
+                dst.size==64 && win64_nonvolatile_gpr(dst.reg.value)) {
+                if (pushed&bit(dst.reg.value)) return false;
+                pushed|=bit(dst.reg.value);
+                depth+=8;
+                continue;
+            }
+            if (!frame && ins.mnemonic==ZYDIS_MNEMONIC_SUB && dst.type==ZYDIS_OPERAND_TYPE_REGISTER &&
+                dst.reg.value==ZYDIS_REGISTER_RSP && src.type==ZYDIS_OPERAND_TYPE_IMMEDIATE &&
+                src.imm.value.s>=32 && src.imm.value.s<=4096 && (depth+src.imm.value.u)%16==8) {
+                frame=true;
+                continue;
+            }
+            if (ins.mnemonic!=ZYDIS_MNEMONIC_MOV || dst.type!=ZYDIS_OPERAND_TYPE_REGISTER ||
+                src.type!=ZYDIS_OPERAND_TYPE_REGISTER || dst.size!=64 || !(pushed&bit(dst.reg.value)) ||
+                (used&bit(dst.reg.value)) || (saved&bit(src.reg.value))) return false;
+            saved|=bit(src.reg.value);
+            used|=bit(dst.reg.value);
+        }
+        unsigned required=0;
+        for (unsigned i=0;i<layout.count;++i) {
+            if (!layout.bits[i]) return false;
+            required|=bit(win[i]);
+        }
+        if (!frame || next!=call->first || saved!=required) return false;
+        for (auto addr:{entry,target}) {
+            const auto encoding=call_input_encoding(image,addr);
+            if (encoding.layout || encoding.incompatible) return false;
+        }
+        const auto extra=layout.count+1;
+        const auto callee=win64_call_peers(image,target);
+        if (!callee.supports(extra) || !(callee.wide&(1u<<extra))) return false;
+        return win64_call_peers(image,entry).supports(extra);
     }
     unsigned prepared(Iter call,const CallInputs &inputs,std::span<const Reg> args) {
         if (!inputs.required || !code.partial.empty() || code.windowed || code.fragment || code.overlap) return 0;
@@ -1566,10 +1675,16 @@ void observed_calls(const Image &image,FunctionCode &code,FunctionBody &body,U32
     const auto args=slots(image);
     const bool dwarf=image.debug && image.debug->available();
     const bool pdb=image.pdb && image.pdb->available();
-    std::map<U32,CallInputs> layouts;
+    struct Layout {
+        CallInputs input;
+        std::optional<bool> peer_support;
+        std::optional<bool> fixed_bank;
+    };
+    std::map<U32,Layout> layouts;
     CallDefinitions definitions(image,code,entry);
     unsigned checks=96,other_budget=1024,literal_checks=96,metadata_checks=4,sites=256;
     unsigned physical_literal_work=96;
+    unsigned peer_checks=24;
     std::optional<bool> padded_extent;
     const auto verified_tail=[&] {
         if (!padded_extent) padded_extent=padded_call_extent(image,code,entry);
@@ -1599,7 +1714,7 @@ void observed_calls(const Image &image,FunctionCode &code,FunctionBody &body,U32
     };
     RemainingCallRows later{body.rows.cbegin(),body.rows.cend(),body.rows.cend(),{}};
     for (auto row_at=body.rows.begin();row_at!=body.rows.end();++row_at) {
-        if (!sites) break;
+        if (!sites && !code.windowed) break;
         auto &row=*row_at;
         const bool setup=row.kind==BodyRowKind::CallSetup;
         if (row.region!=RegionForm::None ||
@@ -1620,15 +1735,21 @@ void observed_calls(const Image &image,FunctionCode &code,FunctionBody &body,U32
         const auto prior=code.known_calls.find(call->first);
         if (prior!=code.known_calls.end() && prior->second.count) continue;
         auto saved=layouts.find(*op.direct);
+        // Large switch bodies can have thousands of calls to one target.
+        // Beyond the normal budget only reuse a layout already checked
+        // here. No more target probes or per-site value propagation.
+        if (!sites && (setup || saved==layouts.end() || !saved->second.input.caller_trial)) continue;
         if (saved==layouts.end()) {
             if (layouts.size()>=48) continue;
             auto input=call_inputs(image,*op.direct);
             if ((input.count || input.resolved) && !allows(*op.direct,input)) input={};
-            saved=layouts.emplace(*op.direct,input).first;
+            saved=layouts.emplace(*op.direct,Layout{input,{},{}}).first;
         }
-        const auto &input=saved->second;
+        auto input=saved->second.input;
         if (recursive && (!input.encoded || !input.resolved || input.unresolved || !input.count)) continue;
         if (input.count>args.size() || (!input.count && !(input.encoded && input.resolved))) continue;
+        if (!setup && !dwarf && !pdb && definitions.forwards_extra(call,input,*op.direct))
+            input.bits[input.count++]=64;
         auto site=prior==code.known_calls.end() ? FunctionCode::KnownCall{} : prior->second;
         site.count=input.count;
         site.entry_read32=0;
@@ -1637,7 +1758,8 @@ void observed_calls(const Image &image,FunctionCode &code,FunctionBody &body,U32
         const bool open_caller=!code.partial.empty() || code.windowed || code.fragment;
         const bool fresh=(input.caller_trial || (input.encoded && input.resolved && input.count &&
             ((open_caller && input.count<args.size()) || (input.required&~site.prepared)))) &&
-            definitions.fresh_setup(call,input);
+            definitions.fresh_setup(call,input,*op.direct,peer_checks,saved->second.peer_support);
+        if (!sites && !fresh) continue;
         if (fresh) site.prepared|=input.required;
         const auto missing=input.required&~site.prepared;
         const auto used=args.first(input.count);
@@ -1657,15 +1779,26 @@ void observed_calls(const Image &image,FunctionCode &code,FunctionBody &body,U32
                         !input.alternatives && verified_tail();
         // A named Win64 target can independently establish every physical
         // register even when an unrelated exit leaves the caller open.
-        // Keep the spare GPR check below. Once the bank is full an optional
-        // receiver can shift a parameter onto an unverified stack path.
+        // A full bank requires an unambiguous fixed declaration, since an
+        // optional receiver can shift a parameter onto the stack. Retain
+        // the check for an outgoing stack argument in other_preparation.
         // This proves locations only, never values from an unseen edge.
+        const auto fixed_bank=[&] {
+            if (image.sysv_abi() || !input.corroborate || !input.resolved) return false;
+            auto &fixed=saved->second.fixed_bank;
+            if (!fixed) {
+                const auto encoding=call_input_encoding(image,*op.direct);
+                fixed=!encoding.incompatible && encoding.layout && !encoding.layout->optional_object &&
+                    encoding.layout->count==args.size() && encoding.layout->bits==input.bits;
+            }
+            return *fixed;
+        };
         const bool register_layout=open_caller && (local_call || unwind) && !image.symbols && !code.inferred &&
-            input.encoded && input.count && input.count<args.size() && !input.alternatives &&
-            !input.required && !input.bounded_body && !op.remote_label && code.ops.begin()->first==entry;
+            input.encoded && input.count && !input.alternatives && !input.required && !input.bounded_body &&
+            !op.remote_label && code.ops.begin()->first==entry && (input.count<args.size() || fixed_bank());
         site.incomplete=(!(fresh && input.caller_trial) && (!input.resolved || input.unresolved)) ||
                         site.inputs!=(1u<<input.count)-1 ||
-                        (open_caller && !(local_inputs || tail || register_layout || (fresh && input.encoded))) ||
+                        (open_caller && !(local_inputs || tail || register_layout || fresh)) ||
                         (input.bounded_body && !bounded_call_preparation(image,code,entry,call));
         if (open_caller) site.forwarded={};
         if (!site.incomplete && !fresh && (!input.encoded || input.corroborate)) {
@@ -1802,7 +1935,7 @@ void observed_calls(const Image &image,FunctionCode &code,FunctionBody &body,U32
         }
         if (literals.mask) site.literals=std::make_shared<FunctionCode::KnownCall::Literals>(literals);
         code.known_calls.insert_or_assign(call->first,std::move(site));
-        --sites;
+        if (sites) --sites;
         if (!setup) row.kind=BodyRowKind::ForwardCall;
     }
 }
@@ -2227,10 +2360,11 @@ std::string focused_call_copies(const Image &image,const FunctionCode &code,U32 
 
 CallArgumentValues nearby_call_values(const Image &image,const FunctionCode &code,const BodyRow &call,
                                       std::span<const BodyRow *const> preceding,RenderStatement statement,
-                                      unsigned &remaining) {
+                                      unsigned &remaining,unsigned window_unused) {
     CallArgumentValues result;
     if (call.kind!=BodyRowKind::ForwardCall || call.compact_label || call.region!=RegionForm::None ||
-        call.op->incoming || call.op->non_branch_entry || call.op->no_return || code.windowed || !code.partial.empty())
+        call.op->incoming || call.op->non_branch_entry || call.op->no_return ||
+        (code.windowed && !window_unused) || !code.partial.empty())
         return result;
     const auto known=code.known_calls.find(call.rva);
     if (known==code.known_calls.end() || !known->second.observed || known->second.incomplete || !known->second.count)
@@ -2283,7 +2417,8 @@ CallArgumentValues nearby_call_values(const Image &image,const FunctionCode &cod
                 const auto literal=call_literal(site,index);
                 if (!literal.empty() || width==dst.size || (width==64 && dst.size==32)) {
                     --remaining;
-                    if (dead_from(image,code,call.rva+call.op->ins.length,r)) {
+                    if (code.windowed ? (window_unused&(1u<<index))!=0 :
+                        dead_from(image,code,call.rva+call.op->ins.length,r)) {
                         auto expression=literal;
                         if (expression.empty()) {
                             expression=statement(image,row.rva,op,false,false);

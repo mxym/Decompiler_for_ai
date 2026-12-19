@@ -215,6 +215,109 @@ def check_fresh_setup(exe, path):
         assert "7" in text(answers[0]), answers[0]
 
 
+def check_peer_setups(exe, path):
+    def image(leaf, callers):
+        data, entries = program([b"\xc3", leaf] + [front + bytes(5) + end for front, end, _ in callers])
+        for entry, (front, _, dest) in zip(entries[2:], callers):
+            site = entry + len(front)
+            at = 0x200 + site - 0x1000
+            data[at:at+5] = direct(0xe8, site, entries[dest])
+        path.write_bytes(data)
+        return [f"explain {entry:x} 64" for entry in entries[2:]]
+
+    # A first call saves the consumed parameters and leaves another one
+    # untouched. Require a second, reachable call on each side. Neither
+    # dead code nor bypassable writes provide evidence of a fourth slot.
+    frame = bytes.fromhex("48 83 ec 38")
+    end = bytes.fromhex("48 83 c4 38 c3")
+    reset = bytes.fromhex("ff 15 10000000")
+    copy = bytes.fromhex("4c 89 ea 48 89 d9")
+    third = bytes.fromhex("4d 89 f8")
+    fourth = bytes.fromhex("4c 8b 4c 24 40")
+    for n in (2, 3):
+        leaf = bytes.fromhex("48 8b 01 48 03 02") + (bytes.fromhex("4c 01 c0") if n == 3 else b"") + b"\xc3"
+        before = bytes.fromhex("57 56 53 48 83 ec 20 48 89 ce 48 89 d7")
+        if n == 3:
+            before += bytes.fromhex("4c 89 c3")
+        after = bytes.fromhex("0f 57 c0 48 03 06 48 83 c4 20 5b 5e 5f c3")
+        extra = fourth if n == 3 else third
+        prefix = (third if n == 3 else b"") + copy
+        peer = (frame + extra + prefix, end, 1)
+        outer = (frame + (bytes.fromhex("45 31 c9") if n == 3 else third) + prefix, end, 2)
+        skip = bytes.fromhex("85 c0 74") + bytes([len(extra)])
+        expected = "sub_1010(rcx,rdx,r8" + (",r9)" if n == 3 else ")")
+        for i, others in enumerate((
+                [peer, outer], [peer], [outer],
+                [(frame + b"\xc3" + extra + prefix, end, 1), outer],
+                [(frame + skip + extra + prefix, end, 1), outer],
+                [(frame + skip + extra + prefix, end, 2), peer],
+                [peer, outer, (frame + reset + prefix, end, 1)])):
+            queries = image(leaf, [(before, after, 1), *others])
+            first, *_, repeat = run(exe, path, queries+queries[:1])
+            assert first == repeat, (first, repeat)
+            assert (expected in text(first)) == (i == 0), (n, i, first)
+
+    # A branch-only block can assemble a buffer and pass its address.
+    # It needs an independent, complete reset. Keep stack parameters,
+    # disjoint addresses, unseen definitions and extra slots distinct.
+    leaf = bytes.fromhex("48 83 ec 28 8b 01 85 c0 74 06 ff 15 20000000 48 83 c4 28 c3")
+    branch = bytes.fromhex("85 ff 75 05") + end
+    local = bytes.fromhex("48 8d 4c 24 30")
+    store = bytes.fromhex("c6 44 24 32 01")
+    variants = [local + store, local + bytes.fromhex("89 44 24 20"),
+                local + bytes.fromhex("89 44 24 38"), local + bytes.fromhex("ba 09000000") + store,
+                bytes.fromhex("48 8d 4c 84 30") + store]
+    for fresh in (True, False):
+        peer = (frame + (reset if fresh else b"") + bytes.fromhex("48 89 d9"), end, 1)
+        queries = image(leaf, [(frame + branch + v, end, 1) for v in variants] + [peer])
+        for mode in ("--session", "--session-compact"):
+            results = run(exe, path, queries+queries[::-1], mode=mode)
+            for i, item in enumerate(results[:len(variants)]):
+                assert text(item) == text(results[-1-i]), item
+                assert ("sub_1010(" in text(item)) == (fresh and i == 0), (fresh, i, item)
+
+
+def check_repeated_call_window(exe, path):
+    # Each arm passes a three-byte local buffer. A shared continuation
+    # outside the last rendering window either kills R8 or reads it on
+    # just one path. Both decisions must hold beyond 256 calls.
+    leaf = bytes.fromhex("48 83 ec 28 0f b6 02 03 01 44 01 c0 74 06 ff 15 20000000 48 83 c4 28 c3")
+    frame = bytes.fromhex("48 83 ec 48")
+    end = bytes.fromhex("48 83 c4 48 c3")
+    peer = frame + bytes.fromhex("ff 15 10000000 41 b8 03000000 48 89 f2 48 89 d9")
+    peer += direct(0xe8, 0x1020+len(peer), 0x1000) + end
+    entry = 0x1040
+    for reads in (False, True):
+        use = bytes.fromhex("85 ff 74 03 44 89 c0") if reads else b""
+        join = entry + len(frame) + 2
+        prefix = frame + bytes([0xeb, len(use)+len(end)]) + use + end
+        caller = bytearray(prefix)
+        for i in range(540):
+            setup = bytes.fromhex("48 8d 54 24 38 41 b8 03000000 48 89 d9 c6 44 24 3a 04")
+            if i % 2:
+                # The earlier ECX write only stages bytes in the buffer.
+                setup = bytes.fromhex("b9 34120000 66 89 4c 24 38") + setup
+            caller += b"\x81\xff" + struct.pack("<I", i) + bytes([0x74, 2, 0xeb, len(setup)+10])
+            caller += setup
+            site = entry + len(caller)
+            caller += direct(0xe8, site, 0x1000) + direct(0xe9, site+5, join)
+        caller += direct(0xe9, entry + len(caller), join)
+        data, locations = program([leaf, peer, caller])
+        assert locations == [0x1000, 0x1020, entry], locations
+        struct.pack_into("<I", data, 0x98 + 16, entry)
+        path.write_bytes(data)
+        line = "sub_1000(rbx,rdx," + ("r8d" if reads else "3") + ")"
+        first, second = run(exe, path, ["explain 1040 1800", "explain 1040 4096 1800"], mode="--session-compact")
+        lines = text(first).splitlines() + text(second).splitlines()
+        assert first["limited"] and not second["limited"], len(lines)
+        assert lines.count(line) == 540 and lines[-3] == line, (lines.count(line), lines[-10:])
+        assert ("r8d=3" in lines[-8:]) == reads, lines[-10:]
+        query = f"explain 1040 1 {len(lines)-3}"
+        focused, raw, again = run(exe, path, [query, "asm @1 1", query], mode="--session-compact")
+        assert text(focused) == text(again) == line, (focused, again)
+        assert focused["lines"][0]["rva"] == raw["lines"][0]["rva"] == site, (focused, raw)
+
+
 def check_recursive_and_atomic(exe, path):
     # The same entry called recursively is independently read as a
     # two-slot function. A call to its interior cannot use that proof.
@@ -929,6 +1032,8 @@ if __name__ == "__main__":
         root = Path(tmp)
         check_pe(exe, root / "invoice.dll")
         check_fresh_setup(exe, root / "prepared.dll")
+        check_peer_setups(exe, root / "peers.dll")
+        check_repeated_call_window(exe, root / "repeated.dll")
         check_recursive_and_atomic(exe, root / "recursive.dll")
         check_vector_parts(exe, root / "vector.dll")
         check_cleanup_inputs(exe, root / "cleanup.dll")

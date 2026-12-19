@@ -5087,17 +5087,70 @@ void trim_index_setup(const FunctionCode &code,FunctionBody &body,const BodyRow 
     }
 }
 
-void compact_first_uses(const Image &image,const FunctionCode &code,FunctionBody &body,CallFlags &proof) {
+// In large switch bodies many arms end in CALL followed by a direct
+// jump to the same continuation. A rendering window may not include
+// that continuation. Decode a small subgraph from the verified listing
+// and reuse the normal all-path liveness check once per landing.
+unsigned unused_win64_inputs(const Image &image,std::span<const FlowInstruction> listing,std::uint32_t first) {
+    std::pmr::monotonic_buffer_resource storage;
+    FunctionCode landing(&storage);
+    landing.has_targets=true;
+    std::array<std::uint32_t,8> work{first};
+    unsigned pending=1;
+    for (unsigned i=0;i<pending && landing.ops.size()<32;++i) {
+        auto ip=work[i];
+        auto it=std::lower_bound(listing.begin(),listing.end(),ip,[](const auto &op,auto at){return op.ip<at;});
+        for (;it!=listing.end() && it->ip==ip && landing.ops.size()<32;++it) {
+            if (it->flow==Flow::Call || it->flow==Flow::IndirectJump || it->no_return) break;
+            const auto [pos,fresh]=landing.ops.try_emplace(ip);
+            if (!fresh) break;
+            auto &op=pos->second;
+            if (!intel_decoder().read(image.at(ip,true),op.ins,op.ops) || op.ins.length!=it->length) return 0;
+            if (it->flow==Flow::Conditional || it->flow==Flow::Jump) {
+                if (!op.ins.raw.imm[0].is_relative ||
+                    std::int64_t(ip)+it->length+op.ins.raw.imm[0].value.s!=it->target) return 0;
+                op.direct=it->target;
+                if (pending<work.size()) work[pending++]=it->target;
+            }
+            if (it->stops()) break;
+            ip+=it->length;
+        }
+    }
+    link_targets(landing);
+    constexpr ZydisRegister inputs[]={ZYDIS_REGISTER_RCX,ZYDIS_REGISTER_RDX,ZYDIS_REGISTER_R8,ZYDIS_REGISTER_R9};
+    unsigned unused=0;
+    for (unsigned i=0;i<std::size(inputs);++i)
+        if (dead_from(image,landing,first,inputs[i])) unused|=1u<<i;
+    return unused;
+}
+
+void compact_first_uses(const Image &image,const FunctionCode &code,FunctionBody &body,CallFlags &proof,
+                        std::span<const FlowInstruction> listing={}) {
     const bool dispatch_only=!code.local_branches_known();
+    const bool calls_only=code.windowed && (!code.transfers.empty() || !code.jumps.empty() || !code.switches.empty());
+    const bool window_inputs=code.windowed && !image.sysv_abi() && !listing.empty() &&
+        code.partial.empty() && !code.known_calls.empty();
     if (image.project || code.fragment || code.overlap ||
         (dispatch_only && (code.partial!="interrupt transfer" || code.switches.empty() ||
                            code.breakpoints==FunctionCode::Breakpoints::Unknown)) ||
-        (code.windowed && (!code.transfers.empty() || !code.jumps.empty() || !code.switches.empty()))) return;
+        (calls_only && !window_inputs)) return;
     auto &index=body.compact_rows;
     const auto size=index.empty() ? body.rows.size() : index.size();
     auto id_at=[&](std::size_t i) {return index.empty() ? i : index[i];};
     std::size_t kept=0;
-    unsigned budget=32,switch_budget=512,input_budget=96;
+    unsigned budget=calls_only ? 0 : 32,switch_budget=512,input_budget=window_inputs ? 8192 : 96;
+    std::map<std::uint32_t,unsigned> landings;
+    const auto unused_after_jump=[&](const BodyRow &call) -> unsigned {
+        if (!window_inputs || !call.op || call.op->no_return) return 0;
+        const auto it=code.ops.find(call.rva+call.op->ins.length);
+        if (it==code.ops.end() || code.transfers.contains(it->first)) return 0;
+        const auto &jump=it->second;
+        if (jump.ins.mnemonic!=ZYDIS_MNEMONIC_JMP || !jump.ins.raw.imm[0].is_relative ||
+            !jump.direct || !jump.linked()) return 0;
+        if (const auto cached=landings.find(*jump.direct);cached!=landings.end()) return cached->second;
+        if (landings.size()>=16) return 0;
+        return landings.emplace(*jump.direct,unused_win64_inputs(image,listing,*jump.direct)).first->second;
+    };
     bool replaced=false;
     std::size_t raw=0;
     const auto trim_switch=[&](const BodyRow &row) {
@@ -5122,7 +5175,9 @@ void compact_first_uses(const Image &image,const FunctionCode &code,FunctionBody
     for (std::size_t i=0;i<size;++i) {
         auto id=id_at(i);
         const auto &first=body.compact_at(id);
-        if (first.kind==BodyRowKind::SwitchPage || dispatch_only) {
+        if (calls_only && first.kind!=BodyRowKind::ForwardCall) {
+            // Keep unrelated rows unchanged in a window with remote edges.
+        } else if (first.kind==BodyRowKind::SwitchPage || dispatch_only) {
             // A local switch can discard scratch registers even when an
             // unrelated path stops at a trap. Keep other rows unchanged.
             if (first.kind==BodyRowKind::SwitchPage && !first.first_case && !first.compact_label && kept && switch_budget)
@@ -5193,7 +5248,8 @@ void compact_first_uses(const Image &image,const FunctionCode &code,FunctionBody
             CallArgumentValues prepared;
             if (n && input_budget && call.kind==BodyRowKind::ForwardCall) {
                 for (std::size_t j=0;j<n;++j) preceding[j]=&body.compact_at(id_at(kept-1-j));
-                prepared=nearby_call_values(image,code,call,std::span(preceding).first(n),statement,input_budget);
+                prepared=nearby_call_values(image,code,call,std::span(preceding).first(n),statement,input_budget,
+                                            unused_after_jump(call));
             }
             std::string text;
             std::uint32_t projected_at=UINT32_MAX;
@@ -5235,7 +5291,7 @@ void compact_first_uses(const Image &image,const FunctionCode &code,FunctionBody
             }
         }
         const auto &row=body.compact_at(id);
-        if (!dispatch_only && kept && row.op && row.op->fixed_index)
+        if (!dispatch_only && !calls_only && kept && row.op && row.op->fixed_index)
             trim_index_setup(code,body,row,size,kept);
         raw+=row.kind==BodyRowKind::Assembly || row.short_assembly();
         if (row.has_action()) {
@@ -5942,7 +5998,7 @@ NativeAnswer LargeBodyPages::page(const Image &image, FlowRange range, Offsets &
             window.body.emplace(plan_body(image,code,range.start,false,next<ops.size() ? std::optional{ops[next].ip} : std::nullopt));
             CallFlags proof{image,{}};
             compact_labels(image,code,*window.body,proof);
-            if (!image.go_code(range.start)) compact_first_uses(image,code,*window.body,proof);
+            if (!image.go_code(range.start)) compact_first_uses(image,code,*window.body,proof,ops);
         }
         auto &window=cached->function;
         auto &body=*window.body;

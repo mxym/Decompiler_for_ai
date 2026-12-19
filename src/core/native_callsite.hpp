@@ -30,7 +30,7 @@ struct CallArgumentValues {
 };
 CallArgumentValues nearby_call_values(const Image &image,const FunctionCode &code,const BodyRow &call,
                                       std::span<const BodyRow *const> preceding,RenderStatement statement,
-                                      unsigned &remaining);
+                                      unsigned &remaining,unsigned window_unused);
 std::string render_call_site(const Image &image,const FunctionCode &code,const BodyRow &row,
                              bool compact,RenderStatement statement,RenderUpdate update,bool expression=false,
                              std::span<const std::string> inputs={},bool show_inferred_inputs=true);

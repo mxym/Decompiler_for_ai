@@ -154,6 +154,9 @@ struct Image {
     struct InputSummaries;
     mutable std::once_flag inputs_once;
     mutable std::shared_ptr<InputSummaries> input_summaries;
+    struct CallPeerCache;
+    mutable std::once_flag peers_once;
+    mutable std::shared_ptr<CallPeerCache> call_peers;
     struct DispatchCatalog;
     mutable std::once_flag dispatch_once;
     mutable std::shared_ptr<const DispatchCatalog> dispatch_catalog;

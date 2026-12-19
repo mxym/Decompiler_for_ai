@@ -54,4 +54,15 @@ std::string_view complete_lifetime_alias(std::string_view first,std::string_view
 InputEncoding msvc_integer_inputs(std::string_view raw);
 InputEncoding call_input_encoding(const Image &image,std::uint32_t target);
 CallInputs call_inputs(const Image &image,std::uint32_t target);
+
+// Contiguous integer setups at verified direct calls. A fresh group
+// starts immediately after a returning call. Other groups are supporting
+// evidence only, never a replacement for the target's own reads.
+struct CallPeers {
+    unsigned counts=0,fresh=0,wide=0;
+    bool supports(unsigned n) const {
+        return (counts>>n)==1 && !(fresh&~(1u<<n));
+    }
+};
+CallPeers win64_call_peers(const Image &image,std::uint32_t target);
 } // namespace dfa::native

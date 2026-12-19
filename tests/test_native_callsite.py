@@ -994,6 +994,16 @@ def check_observed_inputs(exe, root):
     assert "Bill::fee(ecx,edx)" in text(partial) and "partial" in partial["scope"], partial
     for first, _, _ in (unfinished(nested), unfinished(nested, inner=killed, before_test="41 b8 07000000")):
         assert "Bill::fee(" not in text(first), first
+    # Four consumed slots with a fixed receiver can still be displayed
+    # across an unrelated open exit. A fifth stack input or an optional
+    # receiver would make that interpretation ambiguous.
+    fixed = b"_ZNK4Bill3feeEiii"
+    four = "8b 01 01 d0 44 01 c0 44 01 c8 ff e0"
+    complete, _, _ = unfinished(fixed, inner=four)
+    assert "Bill::fee(rcx,edx,r8d,r9d)" in text(complete), complete
+    for first, _, _ in (unfinished(fixed, inner=four, before_test="89 44 24 20"),
+                         unfinished(b"_ZN4Bill3feeEPiiii", inner=four)):
+        assert "Bill::fee(" not in text(first), first
     for first, _, _ in (unfinished(False, distance=1), unfinished(distance=1),
                          unfinished(inner="89 c8 c3"), unfinished(False, inner="8d 04 11 ff e0"),
                          unfinished(False, before_test="41 b8 07000000")):
