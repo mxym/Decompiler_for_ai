@@ -31,38 +31,52 @@ void observe(const Image &image,const FlowListing &code,U32 pc,U32 target,CallPe
         it->target!=target || code.transfers.contains(pc)) return;
     unsigned written=0,wide=0,read=0;
     bool reset=false;
-    auto start=pc;
-    while (it!=code.ops.begin()) {
+    auto start=pc,first_write=pc;
+    // A scratch move or comparison may separate a call from the next
+    // setup. Look past it for a reset, but don't extend a contiguous
+    // group with older writes (e.g. mov rdx,[...]; mov r14,rdx).
+    for (unsigned steps=0;it!=code.ops.begin() && steps<12;++steps) {
         const auto &op=*--it;
         if (op.ip+op.length!=start) break;
         if (op.flow==Flow::Call) {
             reset=!op.no_return && op.target!=start && !code.transfers.contains(op.ip);
             break;
         }
-        if (op.flow!=Flow::Next || written==15) break;
+        if (op.flow!=Flow::Next) break;
         ZydisDecodedInstruction ins;
         ZydisDecodedOperand ops[ZYDIS_MAX_OPERAND_COUNT_VISIBLE];
         if (!intel_decoder().read(image.at(op.ip,true),ins,ops) || ins.length!=op.length ||
             ins.operand_count_visible!=2 || ins.address_width!=64 ||
             (ins.attributes&(ZYDIS_ATTRIB_HAS_LOCK|ZYDIS_ATTRIB_HAS_SEGMENT))) break;
         const auto &dst=ops[0],&src=ops[1];
-        if (dst.type!=ZYDIS_OPERAND_TYPE_REGISTER || dst.size<32) break;
+        if (ins.mnemonic==ZYDIS_MNEMONIC_TEST || ins.mnemonic==ZYDIS_MNEMONIC_CMP) {
+            start=op.ip;
+            continue;
+        }
+        if (dst.type!=ZYDIS_OPERAND_TYPE_REGISTER || dst.size<32 ||
+            gpr_number(dst.reg.value)<0 || enclosing64(dst.reg.value)==ZYDIS_REGISTER_RSP) break;
         const auto bit=slot(dst.reg.value);
-        if (!bit) break;
         const bool clear=ins.mnemonic==ZYDIS_MNEMONIC_XOR && src.type==ZYDIS_OPERAND_TYPE_REGISTER &&
             dst.reg.value==src.reg.value;
-        if (!clear && ins.mnemonic!=ZYDIS_MNEMONIC_MOV && ins.mnemonic!=ZYDIS_MNEMONIC_LEA) break;
+        if (!clear && ins.mnemonic!=ZYDIS_MNEMONIC_MOV && ins.mnemonic!=ZYDIS_MNEMONIC_LEA &&
+            ins.mnemonic!=ZYDIS_MNEMONIC_MOVZX && ins.mnemonic!=ZYDIS_MNEMONIC_MOVSX &&
+            ins.mnemonic!=ZYDIS_MNEMONIC_MOVSXD) break;
+        if (!bit) {
+            start=op.ip;
+            continue;
+        }
+        if (written && first_write!=start) break;
         if ((read|written)&bit) return;
         if (src.type==ZYDIS_OPERAND_TYPE_MEMORY) read|=slot(src.mem.base)|slot(src.mem.index);
         else if (!clear && src.type==ZYDIS_OPERAND_TYPE_REGISTER) read|=slot(src.reg.value);
         written|=bit;
         if (dst.size==64) wide|=bit;
-        start=op.ip;
+        first_write=start=op.ip;
     }
     if (!written || (written&(written+1))) return;
     for (const auto label:code.labels) {
-        if (start<label && label<=pc) return;
-        if (label==start) reset=false;
+        if (first_write<label && label<=pc) return;
+        if (start<=label && label<=first_write) reset=false;
     }
     const auto count=std::bit_width(written);
     out.counts|=1u<<count;

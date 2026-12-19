@@ -214,6 +214,66 @@ def check_fresh_setup(exe, path):
             assert ("sub_1000(" in text(result)) == (i == 0), (i, result)
         assert "7" in text(answers[0]), answers[0]
 
+    # A later full replacement covers a temporary in the same slot.
+    # An extra argument or a partial final definition is different.
+    for setup, valid in (("b9 01000000 b9 02000000", True),
+                         ("b9 01000000 ba 02000000 b9 03000000", False),
+                         ("b9 01000000 b1 02", False)):
+        view = pe_call(exe, path, [leaf], call.hex() + setup)
+        assert ("sub_1000(" in view) == valid, (setup, view)
+        if valid:
+            assert "sub_1000(2)" in view, view
+
+    # An unrelated indirect transfer leaves the caller open. Explicit
+    # writes establish only the register at this call, never a literal
+    # from another path. The declaration requires the full dword.
+    for setup, valid in (("b9 08000000", True), ("b9 08000000 ba 05000000", False),
+                         ("85 f6 74 05 b9 08000000", False), ("66 b9 0800", False)):
+        view = pe_call(exe, path, [bytes.fromhex("0f bf c1 c3")], "85 ff 75 02 ff e0 " + setup,
+                       ("?subtotal@@YAHH@Z",), (0x1040, 0x1000))
+        assert ("subtotal(" in view) == valid and "subtotal(8)" not in view, (setup, view)
+
+
+def check_nested_inputs(exe, path):
+    front = bytes.fromhex("48 83 ec 28")
+    end = bytes.fromhex("48 83 c4 28 c3")
+    # A direct tail jump can inherit the prefix of a returning child.
+    # A read before a truncated instruction or unresolved jump cannot
+    # prove that the child's full input prefix has been seen.
+    leaf = front + bytes.fromhex("85 c9 74 06 ff 15 20000000") + end
+    for child, valid in ((leaf, True), (bytes.fromhex("85 c9 0f"), False),
+                         (bytes.fromhex("85 c9 ff e0"), False),
+                         (bytes.fromhex("85 c9 74 03 89 c8 c3 ff e0"), False)):
+        target = 0x1000 + (len(child) + 15) // 16 * 16
+        jump = direct(0xe9, target, 0x1000)
+        view = pe_call(exe, path, [child, jump], "ff 15 10000000 b9 07000000",
+                       slots=(target, target+16))
+        assert (f"sub_{target:x}(7)" in view) == valid, (child, view)
+
+    kill = bytes.fromhex("31 d2 45 31 c0 45 31 c9")
+    # The child leaves RCX open at the callback. RDX/R8/R9 cannot
+    # reach it if all three have been replaced on every path.
+    for prefix, valid in ((kill, True), (kill[:-3], False),
+                          (bytes.fromhex("85 c9 74 08") + kill, False)):
+        child = front + prefix + bytes.fromhex("ff 15 20000000") + end
+        def parent(ip):
+            return front + bytes.fromhex("85 c9") + direct(0xe8, ip + 6, 0x1000) + end
+        def caller(ip, target):
+            return front + bytes.fromhex("b9 07000000") + direct(0xe8, ip + 9, target) + end
+        data, entries = program([child, parent(0x1020), parent(0x1030),
+                                 caller(0x1040, 0x1020), caller(0x1060, 0x1030)])
+        assert entries[1:] == [0x1020, 0x1030, 0x1040, 0x1060], entries
+        struct.pack_into("<I", data, 0x98 + 16, entries[3])
+        path.write_bytes(data)
+        queries = ["explain 1040", "explain 1060"]
+        for mode in ("--session", "--session-compact"):
+            first = run(exe, path, queries, mode=mode)
+            reverse = run(exe, path, queries[::-1], mode=mode)
+            for dest, answer, other in zip(entries[1:3], first, reversed(reverse)):
+                # Compact sessions share the preceding scope header.
+                assert answer["lines"] == other["lines"], (answer, other)
+                assert (f"sub_{dest:x}(7)" in text(answer)) == valid, (prefix, answer)
+
 
 def check_peer_setups(exe, path):
     def image(leaf, callers):
@@ -275,6 +335,19 @@ def check_peer_setups(exe, path):
             for i, item in enumerate(results[:len(variants)]):
                 assert text(item) == text(results[-1-i]), item
                 assert ("sub_1010(" in text(item)) == (fresh and i == 0), (fresh, i, item)
+
+    # Scratch work between a returning call and the peer's first
+    # argument is fine. An older saved RDX must not enlarge the group.
+    scratch = bytes.fromhex("85 c0 48 89 c6")
+    arg = bytes.fromhex("48 89 d9")
+    save = bytes.fromhex("48 8b 54 24 50 49 89 d6")
+    for gap, valid in ((scratch, True), (save, False),
+                       (bytes.fromhex("85 c0 74 03 48 89 c6"), False)):
+        queries = image(leaf, [(frame + branch + local + store, end, 1),
+                               (frame + reset + gap + arg, end, 1),
+                               (frame + save + arg, end, 1)])
+        view = text(run(exe, path, queries[:1])[0])
+        assert ("sub_1010(" in view) == valid, (gap, view)
 
 
 def check_repeated_call_window(exe, path):
@@ -389,6 +462,27 @@ def check_leaf_copies(exe, path):
                       slots=(0x1010, 0x1030), frame=0x48)
         assert ("sub_1010(rsp+48,rdx=rsp+56)" in out) == (i == 0), (i, out)
 
+    # A second helper must also preserve the saved pointer on every path.
+    for code, valid in (("8b 01", True), ("8b 01 45 31 c0", True), ("8b 01 45 31 c9", False),
+                        ("8b 01 85 c9 74 03 45 31 c9", False)):
+        child = bytes.fromhex(code + " c3")
+        middle = bytes.fromhex("48 83 ec 28") + direct(0xe8, 0x1014, 0x1000) + bytes.fromhex("48 83 c4 28 c3")
+        head = bytes.fromhex("48 83 ec 28 49 89 d1")
+        parent = head + direct(0xe8, 0x1020+len(head), 0x1010) + finish
+        out = pe_call(exe, path, [child, middle, parent], "48 8d 4c 24 30 48 8d 54 24 38",
+                      slots=(0x1020, 0x1040), frame=0x48)
+        assert ("sub_1020(rsp+48,rdx=rsp+56)" in out) == valid, (code, out)
+
+    # A direct store after the helper uses the original third pointer
+    # only when no possible path in the helper writes R8.
+    for code, valid in (("8b 01", True), ("8b 01 45 31 c0", False)):
+        child = bytes.fromhex(code + " c3")
+        parent = bytes.fromhex("48 83 ec 28 85 d2") + direct(0xe8, 0x1016, 0x1000)
+        parent += bytes.fromhex("41 89 00 48 83 c4 28 c3")
+        out = pe_call(exe, path, [child, parent], "48 8d 4c 24 30 ba 03000000 4c 8d 44 24 38",
+                      slots=(0x1010, 0x1030), frame=0x48)
+        assert ("sub_1010(rsp+48,edx=3,rsp+56)" in out) == valid, (code, out)
+
 
 def check_partial_sources(exe, path):
     # A return with stale high bytes is ambiguous. With OR the flags
@@ -401,6 +495,38 @@ def check_partial_sources(exe, path):
         out = pe_call(exe, path, [leaf, b"\xc3"] if len(leaf)<=16 else [leaf])
         call = next((s for s in out.splitlines() if s.startswith("sub_1000(")), "")
         assert (call.count(",")+1 if call else 0) == count, (tail, out)
+
+    # CMOV can select stale upper bytes from either operand. A byte
+    # store ignores them. A wider store, flag dependency or address
+    # calculation still makes R8 observable.
+    prefix = "44 8a 02 44 89 c0 83 e0 e0 45 89 c2 41 83 ca 07 "
+    setup = "ff 15 10000000 48 89 f2 48 89 f9"
+    for suffix, extra in (("84 d2 41 0f 44 c2 88 01", False),
+                          ("84 d2 41 0f 44 c2 89 01", True),
+                          ("41 0f 44 c2 88 01", True),
+                          ("84 d2 41 0f 44 c2 88 04 01", True)):
+        child = bytes.fromhex(prefix + suffix + " c3")
+        view = pe_call(exe, path, [child], setup)
+        assert "sub_1000(" in view and (",r8d)" in view) == extra, (suffix, view)
+    unconfirmed = pe_call(exe, path, [bytes.fromhex(prefix + "84 d2 41 0f 44 c2 88 01 c3")],
+                          "48 89 f2 48 89 f9")
+    assert "sub_1000(" not in unconfirmed, unconfirmed
+
+    # Carry and borrow propagate up, not down. A wide comparison or
+    # branch on the original arithmetic flags still consumes old EAX.
+    for ops, valid in (("83 e8 05 3c 04 0f b6 c0", True), ("83 c0 05 84 c0 0f b6 c0", True),
+                       ("83 c0 05 85 c0 74 03 0f b6 c0", False), ("83 e8 05 72 03 0f b6 c0", False)):
+        child = bytes.fromhex("8a 01 " + ops + " c3")
+        view = pe_call(exe, path, [child, b"\xc3"], "48 89 d9")
+        assert ("sub_1000(" in view) == valid, (ops, view)
+
+    # A loop overwrites only the low byte. The mask retains high bytes
+    # but only a wide compare consumes them on the back edge.
+    for comparison, extra in (("41 80 f8 40", False), ("41 81 f8 40000000", True)):
+        child = bytes.fromhex("8b 02 44 8a 01 41 83 e0 c0 " + comparison)
+        child += bytes((0x75, 256-len(child), 0xc3))
+        view = pe_call(exe, path, [child, b"\xc3"] if len(child)<=16 else [child])
+        assert ("sub_1000(rcx,rdx,r8d)" if extra else "sub_1000(rcx,rdx)") in view, view
 
 
 def check_spilled_results(exe, path):
@@ -559,6 +685,27 @@ def check_vector_parts(exe, path):
 
 
 def check_cleanup_inputs(exe, path):
+    # A cleanup pad has its own entry. Prove every argument after
+    # that entry, even if the protected call had matching assignments.
+    # An unassigned RDX can still carry the exception selector.
+    for setup, reads, offset, valid in (("89 d9 31 d2", "85 c9 85 d2", 0, True),
+                                        ("89 d9", "85 c9 85 d2", 0, False),
+                                        ("89 d9", "85 c9", 0, False),
+                                        ("89 d9 31 d2", "85 c9 85 d2", 2, False),
+                                        ("89 d9 31 d2 45 31 c0", "85 c9 85 d2", 0, False)):
+        data = gnu_invoice()
+        leaf = bytes.fromhex("48 83 ec 28 " + reads + " 74 06 ff 15 20000000 48 83 c4 28 c3")
+        data[0x250:0x250+len(leaf)] = leaf
+        struct.pack_into("<I", data, 0x410, 0x1050+len(leaf))
+        data[0x44c:0x454] = bytes((255, 255, 1, 4, 13, 5, 24+offset, 0))
+        pad = bytes.fromhex(setup)
+        pad += direct(0xe8, 0x1018+len(pad), 0x1050)
+        pad += b"\xff\x15" + struct.pack("<i", 0x22c0-0x1018-len(pad)-6)
+        data[0x218:0x218+len(pad)] = pad
+        path.write_bytes(data)
+        shown = text(run(exe, path, ["explain 1000"], mode="--session-compact")[0])
+        assert ("EH sub_1050(ecx,edx)" in shown) == valid, (setup, reads, offset, shown)
+
     def view(*, saved_input=False, short_range=False, wrong_module=False, returns=False):
         data = gnu_invoice()
         struct.pack_into("<I", data, 0x98 + 16, 0x1050)
@@ -641,6 +788,24 @@ def check_dispatch_inputs(exe, path):
         path.write_bytes(variant)
         brief, _, again = run(exe, path, ["explain entry", "explain 1000", "explain entry"])
         assert brief == again and ("sub_1000(rsp+32)" in text(brief)) == (not patch), (pos, brief)
+
+    # The same local dispatch is reachable through a direct helper.
+    # Validate all its arms under the parent's usual probe allowance.
+    target = 0x10a0
+    wrapper = bytes.fromhex("48 83 ec 28") + direct(0xe8, dest+4, 0x1000) + bytes.fromhex("48 83 c4 28 c3")
+    outer = prefix + direct(0xe8, target+len(prefix), dest) + bytes.fromhex("48 83 c4 28 c3")
+    data[0x280:0x280+len(wrapper)] = wrapper
+    data[0x2a0:0x2a0+len(outer)] = outer
+    struct.pack_into("<II", data, 0x98+136, 0x20e0, 36)
+    struct.pack_into("<III", data, 0x4ec, dest, dest+len(wrapper), 0)
+    struct.pack_into("<III", data, 0x4f8, target, target+len(outer), 0)
+    struct.pack_into("<I", data, 0x98+16, target)
+    for valid in (True, False):
+        if not valid:
+            data[0x258:0x25c] = bytes.fromhex("44 89 c8 c3")
+        path.write_bytes(data)
+        answer = text(run(exe, path, ["explain entry"])[0])
+        assert ("sub_1080(rsp+32)" in answer) == valid, (valid, answer)
 
 
 def check_elf(exe, path):
@@ -846,6 +1011,18 @@ def check_bounded_target(exe, path):
                           slots=(0x1000, entry), frame=0x38)
     assert "sub_1000(" not in transferred, transferred
 
+    # The same cutoff in a child with its own outgoing area should not
+    # invalidate a complete parent. Still require fresh preparation and
+    # reject an incoming stack argument at the outer call.
+    child = bytes.fromhex("85 c9 75 03") + narrow_exit + kill + b"\x90" * 500 + late_exit
+    target = 0x1000 + (len(child) + 15) // 16 * 16
+    parent = bytes.fromhex("48 83 ec 28 85 c9") + direct(0xe8, target+6, 0x1000)
+    parent += bytes.fromhex("48 83 c4 28 c3")
+    reset = "ff 15 10000000 b9 07000000"
+    for setup, valid in ((reset, True), (reset + " " + sixth_setup, False), ("b9 07000000", False)):
+        view = pe_call(exe, path, [child, parent], setup, slots=(target, target+16), frame=0x38)
+        assert (f"sub_{target:x}(7)" in view) == valid, (setup, view)
+
 
 def check_lifetime_aliases(exe, path):
     ctor = ("_ZN7grammar7CounterC1Ej", "_ZN7grammar7CounterC2Ej")
@@ -991,6 +1168,15 @@ def check_crt_transfer(exe, path):
         return tuple(map(text, rows))
 
     for thunk in (False, True):
+        for module, symbol in (("KERNEL32.dll", "EnterCriticalSection"),
+                               ("kernelbase.dll", "ReleaseSRWLockExclusive"),
+                               ("libgcc_s_seh-1.dll", "__emutls_get_address"),
+                               ("libstdc++-6.dll", "__cxa_guard_acquire"),
+                               ("ucrtbase.dll", "_time64"), ("msvcrt.dll", "getenv")):
+            view, _ = fixture(module, symbol, thunk=thunk)
+            assert "sub_1000(" in view, (module, symbol, view)
+            other, _ = fixture("other.dll", symbol, thunk=thunk)
+            assert "sub_1000(" not in other, (module, symbol, other)
         for symbol in ("fclose", "fflush", "ftell"):
             view, _ = fixture("api-ms-win-crt-stdio-l1-1-0.dll", symbol, thunk=thunk)
             assert "sub_1000(" in view, (symbol, view)
@@ -1215,6 +1401,7 @@ if __name__ == "__main__":
         root = Path(tmp)
         check_pe(exe, root / "invoice.dll")
         check_fresh_setup(exe, root / "prepared.dll")
+        check_nested_inputs(exe, root / "nested.dll")
         check_peer_setups(exe, root / "peers.dll")
         check_repeated_call_window(exe, root / "repeated.dll")
         check_stack_probe(exe, root / "stack-probe.dll")

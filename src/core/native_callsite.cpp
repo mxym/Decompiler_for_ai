@@ -1138,6 +1138,7 @@ class CallDefinitions {
     bool indexed=false;
     unsigned total=1024,remaining=0,call_checks=16;
     unsigned join_work=128;
+    unsigned peer_work=256;
 
     void index_edges() {
         if (indexed) return;
@@ -1281,7 +1282,7 @@ class CallDefinitions {
 public:
     CallDefinitions(const Image &image,const FunctionCode &code,U32 entry) : image(image),code(code),entry(entry) {}
     struct Setup {
-        unsigned supplied=0,full_writes=0,buffer_sources=0;
+        unsigned supplied=0,full_writes=0;
         std::int64_t low=INT64_MAX,high=0,base=INT64_MAX;
         bool complete(unsigned count) const {
             return supplied==(1u<<count)-1 && (!high || (base<=low && high-base<=8));
@@ -1290,13 +1291,20 @@ public:
     // Only writes to a local buffer passed by address may extend beyond
     // the home space. Keep this information separate for each predecessor.
     bool setup_step(const FunctionOp &op,const CallInputs &layout,bool trial,Setup &writes) const {
-        auto &[supplied,full_writes,buffer_sources,low,high,base]=writes;
+        auto &[supplied,full_writes,low,high,base]=writes;
         const auto args=slots(image);
         const auto &ins=op.ins;
         if (address_hint(ins)) return true;
         if (!visible_data(ins) || (ins.attributes&(ZYDIS_ATTRIB_HAS_LOCK|ZYDIS_ATTRIB_HAS_SEGMENT))) return false;
         const auto m=ins.mnemonic;
         if (m==ZYDIS_MNEMONIC_TEST || m==ZYDIS_MNEMONIC_CMP) return true;
+        // A flag update in an object field does not assign an ABI
+        // register. As with stores below, exclude frame-relative writes.
+        if (trial && ins.operand_count_visible==2 && ins.address_width==64 &&
+            (m==ZYDIS_MNEMONIC_AND || m==ZYDIS_MNEMONIC_OR || m==ZYDIS_MNEMONIC_XOR) &&
+            op.ops[0].type==ZYDIS_OPERAND_TYPE_MEMORY && op.ops[1].type==ZYDIS_OPERAND_TYPE_IMMEDIATE &&
+            op.ops[0].mem.index==ZYDIS_REGISTER_NONE && op.ops[0].mem.base!=ZYDIS_REGISTER_RBP &&
+            win64_nonvolatile_gpr(op.ops[0].mem.base)) return true;
         // Jcc only reads flags on this fallthrough. LOOP also writes
         // the count register, which may be the first argument.
         if (ins.meta.category==ZYDIS_CATEGORY_COND_BR && ins.raw.imm[0].is_relative &&
@@ -1327,7 +1335,6 @@ public:
                     if (off<40) return false;
                     low=std::min(low,off);
                     high=std::max(high,off+dst.size/8);
-                    if (src.type==ZYDIS_OPERAND_TYPE_REGISTER) buffer_sources|=bit(src.reg.value);
                 }
             } else if (!win64_nonvolatile_gpr(dst.mem.base) || dst.mem.base==ZYDIS_REGISTER_RBP ||
                        dst.mem.index!=ZYDIS_REGISTER_NONE) return false;
@@ -1341,17 +1348,12 @@ public:
         if (found==args.end()) return true;
         const unsigned i=static_cast<unsigned>(found-args.begin());
         if (i>=layout.count || !layout.bits[i]) return false;
-        if (supplied&(1u<<i)) {
-            // A constant staged through a register into a local buffer
-            // is not the argument when a later full write replaces it.
-            if (!(buffer_sources&full_writes&bit(reg)) || m!=ZYDIS_MNEMONIC_MOV ||
-                src.type!=ZYDIS_OPERAND_TYPE_IMMEDIATE) return false;
-            buffer_sources&=~bit(reg);
-            return true;
-        }
+        // A later complete assignment to this same argument replaces
+        // an earlier temporary. Keep scanning for *other* slots and for
+        // writes to outgoing stack arguments, including on other arms.
+        if (supplied&(1u<<i)) return trial && (full_writes&bit(reg));
         if (dst.size<layout.bits[i] && dst.size!=32) return false;
         if (dst.size>=32) full_writes|=bit(reg);
-        buffer_sources&=~bit(reg);
         if (!zero(op) && src.type==ZYDIS_OPERAND_TYPE_REGISTER &&
             !win64_nonvolatile_gpr(full(src.reg.value)) && full(src.reg.value)!=ZYDIS_REGISTER_RAX)
             return false;
@@ -1367,10 +1369,13 @@ public:
     // splits the setup, require a complete setup on *each* incoming path.
     // Never union positions from two different paths.
     bool fresh_setup(Iter call,const CallInputs &layout,U32 target,unsigned &lookups,
-                     std::optional<bool> &peer_support) {
-        if (image.sysv_abi() || code.fragment || code.inferred || !layout.count ||
+                     std::optional<bool> &peer_support,std::span<const U32> roots) {
+        if (image.sysv_abi() || code.inferred || !layout.count ||
             layout.count>std::size(win)) return false;
         const bool trial=layout.caller_trial && layout.count<std::size(win) && code.partial.empty();
+        if (code.fragment && (roots.empty() || !code.local_branches_known() ||
+            (!trial && (!layout.resolved || !layout.encoded || layout.alternatives || layout.bounded_body))))
+            return false;
         if (code.windowed ? !trial : !code.bound || code.resume_rva || code.ops.begin()->first!=entry)
             return false;
         const auto confirmed=[&] {
@@ -1389,9 +1394,18 @@ public:
                 const auto &current=at->second;
                 if (current.non_branch_entry || current.remote_label) return false;
                 const bool falls=fallthrough(at);
+                // A landing pad has no preparation inherited from the
+                // protected call. Check its own instructions up to the
+                // actual root. RDX may hold an exception selector, so
+                // never take an unassigned RDX as proof of a dead slot.
+                if (!roots.empty() && std::binary_search(roots.begin(),roots.end(),at->first)) {
+                    if (!writes.complete(layout.count) || (layout.count==1 && (layout.unresolved&2u)))
+                        return false;
+                    if (!current.incoming && !falls) return true;
+                }
                 if (current.incoming) {
                     if (!trial) return false;
-                    if (!joined && !falls && writes.complete(layout.count) && confirmed()) return true;
+                    if (roots.empty() && !joined && !falls && writes.complete(layout.count) && confirmed()) return true;
                     if (code.windowed || at==code.ops.begin() || !join_work) return false;
                     unsigned count=0;
                     for (auto edge=edges_into(at->first);edge!=edges.end() && edge->to==at->first;++edge) {
@@ -1418,7 +1432,7 @@ public:
                 // A first call has no local reset. A separately verified
                 // reset can corroborate an explicit, straight-line setup
                 // beginning at a private, aligned Win64 allocation.
-                if (trial && !joined && !code.windowed && ins.mnemonic==ZYDIS_MNEMONIC_SUB &&
+                if (trial && roots.empty() && !joined && !code.windowed && ins.mnemonic==ZYDIS_MNEMONIC_SUB &&
                     ins.operand_count_visible==2 && op.ops[0].type==ZYDIS_OPERAND_TYPE_REGISTER &&
                     op.ops[0].reg.value==ZYDIS_REGISTER_RSP && op.ops[1].type==ZYDIS_OPERAND_TYPE_IMMEDIATE &&
                     op.ops[1].imm.value.s>=32 && op.ops[1].imm.value.s<=4096 && writes.complete(layout.count) &&
@@ -1439,7 +1453,34 @@ public:
             }
             return false;
         };
-        return scan(scan,call,{},trial ? 20u : 12u,false);
+        if (scan(scan,call,{},trial ? 20u : 12u,false)) return true;
+        // An unrelated unfinished branch doesn't invalidate a known
+        // physical register layout. Keep all assignments visible in
+        // these callers. Don't carry values across the open graph.
+        const bool declared=!trial && !code.partial.empty() && layout.encoded && layout.resolved &&
+            !layout.unresolved && !layout.bounded_body && !image.symbols;
+        if ((!trial && !declared) || !roots.empty() || code.windowed || code.overlap || !peer_work ||
+            call->second.incoming || call->second.non_branch_entry || call->second.remote_label) return false;
+
+        // A verified reset at a different call can also corroborate a
+        // complete local assignment group after earlier unrelated work.
+        // Check the current caller separately for extra positions. Keep
+        // the stack-buffer and branch proofs above as the only paths
+        // allowed to combine a group spanning stores or multiple blocks.
+        Setup local;
+        auto pos=call;
+        for (unsigned n=0;n<8 && peer_work && fallthrough(pos);++n) {
+            --peer_work;
+            const auto &op=(--pos)->second;
+            if (op.non_branch_entry || op.remote_label || !setup_step(op,layout,trial,local) || local.high)
+                return false;
+            if (local.complete(layout.count)) {
+                if ((trial || layout.alternatives) && !confirmed()) return false;
+                return !other_preparation(call,layout,slots(image),peer_work);
+            }
+            if (op.incoming) return false;
+        }
+        return false;
     }
 
     // For a first call with no register assignments, a trailing unused
@@ -1617,6 +1658,12 @@ bool CallDefinitions::other_preparation(Iter at,const CallInputs &layout,std::sp
                     const auto offset=v.mem.disp.value;
                     if (padded_extent) {
                         if (!v.size || offset>=first+8 || offset+v.size/8<=first) continue;
+                    } else if (layout.caller_trial) {
+                        // Evidence from another caller cannot classify
+                        // a stack store here as a private temporary.
+                        if (offset+v.size/8<=first) continue;
+                        if (v.actions&ZYDIS_OPERAND_ACTION_MASK_WRITE) return true;
+                        continue;
                     } else if (v.size<32 || offset!=first) continue;
                     if (v.actions&ZYDIS_OPERAND_ACTION_MASK_WRITE) {
                         if (padded_extent) return true;
@@ -1628,7 +1675,7 @@ bool CallDefinitions::other_preparation(Iter at,const CallInputs &layout,std::sp
             // An encoded prefix may still have an alternative ABI
             // position. Reading that register for local work does not
             // stop the same value from reaching the call in that slot.
-            const auto excluded=flow.covered|(layout.alternatives ? 0u : flow.used);
+            const auto excluded=flow.covered|((layout.alternatives || layout.caller_trial) ? 0u : flow.used);
             if (candidates&~excluded) return true;
             flow.used=(flow.used&~written)|read;
             flow.covered|=written;
@@ -1734,8 +1781,9 @@ Signature open_call_signature(const Image &image,U32 target,bool dwarf,bool pdb)
 // Layout and presentation have separate gates. A known callee may read
 // registers even when the caller's surrounding paths are incomplete.
 void observed_calls(const Image &image,FunctionCode &code,FunctionBody &body,U32 entry,
-                    std::span<const KnownCalls *const> checked={},bool unwind=false) {
+                    std::span<const KnownCalls *const> checked={},std::span<const U32> roots={}) {
     if (image.project || code.overlap || code.ops.empty()) return;
+    const bool unwind=!roots.empty();
     const auto args=slots(image);
     const bool dwarf=image.debug && image.debug->available();
     const bool pdb=image.pdb && image.pdb->available();
@@ -1824,7 +1872,7 @@ void observed_calls(const Image &image,FunctionCode &code,FunctionBody &body,U32
             ((open_caller && input.count<args.size() && (input.encoded ||
                 (input.corroborate && !input.bounded_body && !input.required))) ||
              (input.encoded && (input.required&~site.prepared))))) &&
-            definitions.fresh_setup(call,input,*op.direct,peer_checks,saved->second.peer_support);
+            definitions.fresh_setup(call,input,*op.direct,peer_checks,saved->second.peer_support,roots);
         if (!sites && !fresh) continue;
         if (fresh) site.prepared|=input.required;
         const auto missing=input.required&~site.prepared;
@@ -2189,11 +2237,11 @@ bool accepts_call_projection(const Image &image,const FunctionCode &code,U32 ent
     return !CallDefinitions(image,code,entry).other_preparation(at,physical,args,budget);
 }
 
-void observe_unwind_calls(const Image &image,FunctionCode &code,FunctionBody &body) {
+void observe_unwind_calls(const Image &image,FunctionCode &code,FunctionBody &body,std::span<const U32> roots) {
     // Only physical input locations can be shared with an exceptional
     // entry. A fragment cannot borrow normal definitions or call results.
     if (!code.fragment || code.ops.empty()) return;
-    observed_calls(image,code,body,code.ops.begin()->first,{},true);
+    observed_calls(image,code,body,code.ops.begin()->first,{},roots);
 }
 
 void fold_call_sites(const Image &image,FunctionCode &code,FunctionBody &body,U32 entry) {

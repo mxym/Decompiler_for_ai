@@ -6426,7 +6426,7 @@ static void collect_unwind_calls(const Image &image,const FunctionCode &normal,
         calls.rows.push_back({.rva=ip,.kind=BodyRowKind::Statement,.op=&insn,.text={}});
     }
     if (calls.rows.empty()) return;
-    observe_unwind_calls(image,cleanup,calls);
+    observe_unwind_calls(image,cleanup,calls,roots);
     for (auto &call:calls.rows) {
         // A row is anchored at the CALL, never at the first protected
         // instruction or at another path's shared landing pad.
