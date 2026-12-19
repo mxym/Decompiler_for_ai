@@ -1333,7 +1333,48 @@ def check_literal_indices(exe, root):
         assert views[cmds[0]] == raw, views
 
 
+def check_guarded_entry_slot(exe, root):
+    path=root/"guarded-entry-slot.so"
+    env=dict(os.environ,DFA_CACHE=str(root/"cache"))
+    for code,success in (
+        ("48 8b 4c 24 08 48 85 c9 74 04 8b 07 89 01 c3", (8,0x1038,0x103c)),
+        ("4c 8b 54 24 18 49 83 fa 00 74 05 8b 07 41 89 02 c3", (24,0x1039,0x103d)),
+        ("48 8b 4c 24 08 48 85 c9 74 05 8b 07 89 01 c3", "remote"),  # bypass at exclusive owner end
+        ("8b 4c 24 08 48 85 c9 74 04 8b 07 89 01 c3", None),  # narrow seed
+        ("48 8b 54 24 08 48 85 c9 74 07 48 89 d1 8b 07 89 01 c3", None),  # overwrites tested GPR
+        ("48 89 4c 24 08 48 8b 4c 24 08 48 85 c9 74 04 8b 07 89 01 c3", None),
+        ("48 8b 4c 24 08 85 f6 75 05 48 85 c9 74 04 8b 07 89 01 c3", None),  # alternate entry
+        ("48 8b 4c 24 08 85 d2 48 0f 44 cf 8b 01 c3", "cmov"),
+    ):
+        raw=bytes.fromhex(code)
+        data=framed()
+        data[0x230:0x230+len(raw)]=raw
+        struct.pack_into("<I",data,0x334,len(raw))
+        path.write_bytes(data)
+        for mode in ("--session","--session-compact"):
+            output=subprocess.check_output([exe,path,mode,"--gpu=off"],
+                input=b"fields 1030 20\nfields 1030 1\nnext\n",env=env,timeout=30)
+            full,first,tail=map(json.loads,output.splitlines())
+            assert not full["limited"],full
+            if isinstance(success,tuple):
+                disp,branch,site=success
+                assert len(full["lines"])==2 and full["lines"][0]["text"]=="arg1+0x0 read32",full
+                expected=f"*[entry_rsp+0x{disp:x}]+0x0 write32 if non-null; load@+1030; guard@+{branch:x}"
+                assert full["lines"][1]["rva"]==site and full["lines"][1]["text"]==expected,full
+                assert first["next_skip"]==1 and first["lines"]==full["lines"][:1],first
+                assert tail["lines"]==full["lines"][1:] and not tail["limited"],tail
+            elif success=="remote":
+                assert [(r["rva"],r["text"]) for r in full["lines"]]==[
+                    (0x103a,"arg1+0x0 read32")],full
+            elif success=="cmov":
+                assert [r["text"] for r in full["lines"]]==[
+                    "(cmovz@+0x1037 ? arg1+0x0 : unknown) read32"],full
+            else:
+                assert all("entry_rsp" not in r["text"] for r in full["lines"]),full
+
+
 def check(exe, root):
+    check_guarded_entry_slot(exe, root)
     check_literal_indices(exe, root)
     check_index_choices(exe, root)
     check_indexed_objects(exe, root)

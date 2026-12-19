@@ -2552,12 +2552,19 @@ void Project::bind_fields(const Image &image,U32 entry,FunctionCode &code,const 
     bool project_bases=complete && !go && image.project.get()==this;
     const auto returned=[&](const Path &path) {return !via && path.layout && path.layout!=this;};
     unsigned input_fields=0;
+    unsigned entry_slot_reg=16;
+    U32 entry_slot_load=0;
+    std::uint64_t entry_slot_disp=0;
+    std::vector<NativeLine> slot_writes;
     std::vector<Field> fields;
     MaskedMoves masked;
     Stores stores;
     const bool untyped_body=!via && !go && !image.project && !fn && source.empty() && code.bound &&
         !code.inferred && !code.windowed && !code.resume_rva && code.partial.empty() &&
         code.jumps.empty() && code.switches.empty() && code.ops.begin()->first==entry;
+    const auto owner=untyped_body && sysv && image.is_elf() && !replay && !listing &&
+        !code.back_edge && code.ops.size()<=128 ? image.function_home(entry) : std::nullopt;
+    bool slot_prefix=owner && owner->first==entry && owner->second==*code.bound;
     std::map<std::tuple<std::uint64_t,unsigned,unsigned,unsigned>,std::string> alternatives;
     bool show_stores=untyped_body && !replay;
     std::optional<RetryWrite> cas;
@@ -2884,6 +2891,24 @@ void Project::bind_fields(const Image &image,U32 entry,FunctionCode &code,const 
             if (follow && !loaded.path && !sysv && (direct || input_slots.candidate(op.ops[1])))
                 loaded=input_slots.reload(image,entry,code,ip,op.ops[1],initial ? &loops : nullptr);
         }
+        if (entry_slot_reg<16 && (op.non_branch_entry || op.remote_label ||
+            ins.meta.category==ZYDIS_CATEGORY_CALL || unknown_effect(ins))) entry_slot_reg=16;
+        if (slot_prefix && order.empty() && !loops.active()) {
+            slot_prefix=ip==entry || (!op.incoming && !op.non_branch_entry && !op.remote_label);
+            const bool move=slot_prefix && m==ZYDIS_MNEMONIC_MOV && ins.address_width==64 &&
+                ins.operand_count_visible==2 && op.ops[0].type==ZYDIS_OPERAND_TYPE_REGISTER &&
+                op.ops[0].size==64 && slot(op.ops[0].reg.value)<16 &&
+                op.ops[0].reg.value!=ZYDIS_REGISTER_RSP;
+            if (move && frame_slot(op.ops[1],64) && op.ops[1].size==64 &&
+                op.ops[1].mem.base==ZYDIS_REGISTER_RSP && op.ops[1].mem.disp.value>=8 &&
+                op.ops[1].mem.disp.value%8==0 && !loaded.path) {
+                entry_slot_disp=op.ops[1].mem.disp.value;
+                entry_slot_reg=slot(op.ops[0].reg.value);
+                entry_slot_load=ip;
+                slot_prefix=false;
+            } else slot_prefix=slot_prefix && (m==ZYDIS_MNEMONIC_ENDBR64 || m==ZYDIS_MNEMONIC_NOP ||
+                (move && op.ops[1].type==ZYDIS_OPERAND_TYPE_REGISTER));
+        }
         if (ins.address_width==64 && !address_hint(ins) && !bit_string_index(ins,op.ops))
         for (unsigned i=0;i<ins.operand_count_visible;++i) {
             const auto &v=op.ops[i];
@@ -2892,6 +2917,42 @@ void Project::bind_fields(const Image &image,U32 entry,FunctionCode &code,const 
             const auto base=slot(v.mem.base);
             if (base>=16) continue;
             auto ptr=state[base];
+            if (base==entry_slot_reg && !ptr.tracked()) {
+                // Only a write on an exclusively entered, non-null arm.
+                if (!i && v.size==32 &&
+                    v.mem.type==ZYDIS_MEMOP_TYPE_MEM && v.mem.index==ZYDIS_REGISTER_NONE &&
+                    !v.mem.disp.value && m==ZYDIS_MNEMONIC_MOV && v.actions==ZYDIS_OPERAND_ACTION_WRITE &&
+                    slot_writes.size()<4 && !loops.active()) {
+                    auto step=current;
+                    for (unsigned fuel=0;fuel<4 && step!=code.ops.begin();++fuel) {
+                        if (step->second.incoming || step->second.non_branch_entry || step->second.remote_label) break;
+                        const auto prior=std::prev(step);
+                        const auto &branch=prior->second;
+                        if (prior->first+branch.ins.length!=step->first) break;
+                        if (branch.ins.mnemonic==ZYDIS_MNEMONIC_JZ && branch.direct &&
+                            std::uint64_t(*branch.direct)>=std::uint64_t(ip)+ins.length &&
+                            *branch.direct<*code.bound && prior!=code.ops.begin()) {
+                            const auto test=std::prev(prior);
+                            const auto &t=test->second;
+                            if (!branch.incoming && !branch.non_branch_entry && !branch.remote_label &&
+                                test->first+t.ins.length==prior->first &&
+                                t.ins.operand_count_visible==2 && t.ops[0].type==ZYDIS_OPERAND_TYPE_REGISTER &&
+                                t.ops[0].size==64 && t.ops[0].reg.value==v.mem.base &&
+                                ((t.ins.mnemonic==ZYDIS_MNEMONIC_TEST &&
+                                  t.ops[1].type==ZYDIS_OPERAND_TYPE_REGISTER && t.ops[1].reg.value==v.mem.base) ||
+                                 (t.ins.mnemonic==ZYDIS_MNEMONIC_CMP &&
+                                  t.ops[1].type==ZYDIS_OPERAND_TYPE_IMMEDIATE && !t.ops[1].imm.value.u)))
+                                slot_writes.push_back({ip,"*[entry_rsp+0x"+hex_rva(entry_slot_disp)+"]+0x0 write32 if non-null; load@+"+
+                                    hex_rva(entry_slot_load)+"; guard@+"+hex_rva(prior->first)});
+                            break;
+                        }
+                        if (branch.ins.mnemonic!=ZYDIS_MNEMONIC_MOV || branch.ins.operand_count_visible!=2 ||
+                            branch.ops[0].type!=ZYDIS_OPERAND_TYPE_REGISTER ||
+                            slot(branch.ops[0].reg.value)==base) break;
+                        step=prior;
+                    }
+                }
+            }
             if (ptr.path && !paths[ptr.path].addressable()) ptr={};
             // Only revisit functions with an unbound memory base.
             // A proven array already accounts for every iteration.
@@ -3305,10 +3366,20 @@ void Project::bind_fields(const Image &image,U32 entry,FunctionCode &code,const 
         }
         // Inspect implicit writes as well. For example CDQ overwrites RDX
         // without mentioning it among the visible operands.
-        if (!saved.empty() || std::ranges::any_of(state,&Pointer::tracked)) {
+        const bool ordinary_writes=!saved.empty() || std::ranges::any_of(state,&Pointer::tracked);
+        if (!ordinary_writes && entry_slot_reg<16 && ip!=entry_slot_load) {
+            ZydisDecodedOperand args[ZYDIS_MAX_OPERAND_COUNT];
+            const auto operands=data_operands(image,ip,op,args);
+            if (!operands.data() || std::ranges::any_of(operands,[&](const auto &v) {
+                return v.type==ZYDIS_OPERAND_TYPE_REGISTER && (v.actions&ZYDIS_OPERAND_ACTION_MASK_WRITE) &&
+                       slot(v.reg.value)==entry_slot_reg;
+            })) entry_slot_reg=16;
+        }
+        if (ordinary_writes) {
             ZydisDecodedOperand args[ZYDIS_MAX_OPERAND_COUNT];
             const auto operands=data_operands(image,ip,op,args);
             if (!operands.data()) {
+                entry_slot_reg=16;
                 wrapper=false;
                 state={};
                 moved={};
@@ -3319,6 +3390,7 @@ void Project::bind_fields(const Image &image,U32 entry,FunctionCode &code,const 
                 if (!(v.actions&ZYDIS_OPERAND_ACTION_MASK_WRITE)) continue;
                 if (v.type==ZYDIS_OPERAND_TYPE_REGISTER && slot(v.reg.value)<16) {
                     const auto r=slot(v.reg.value);
+                    if (ip!=entry_slot_load && r==entry_slot_reg) entry_slot_reg=16;
                     state[r]={};
                     if (r==slot(ZYDIS_REGISTER_RBP) || r==slot(ZYDIS_REGISTER_RSP)) {
                         saved.clear();
@@ -3437,6 +3509,7 @@ void Project::bind_fields(const Image &image,U32 entry,FunctionCode &code,const 
         std::stable_sort(output.begin(),output.end(),[primary=image.is_elf() ? entry : 0](const auto &a,const auto &b) {
             return std::pair{a.rva<primary,a.rva}<std::pair{b.rva<primary,b.rva};
         });
+    output.insert(output.end(),std::make_move_iterator(slot_writes.begin()),std::make_move_iterator(slot_writes.end()));
     if (replay) return;
     if (!output.empty()) {
         if (!via && !alternatives.empty()) compact_unions(output);

@@ -87,6 +87,32 @@ def check_xmm(path, query, session):
     assert "3072 consecutive, first +0x1003" in str(answer) and "10 consecutive" in str(answer),answer
     assert "subsd" in str(answer) and "xorps" in str(answer) and "unresolved" not in answer["scope"],answer
     assert len(answer["lines"])==5 and sites(answer)[0]==end-4,answer
+    # Imm 0xfd selects dword 1. The original low dword comes from
+    # the pre-write XMM version, even though it aliases the destination.
+    from test_native_elf import image as elf_image
+    for encoding, accepted in (
+        ("66 0f 6e cf c4 e3 71 22 ca fd c3", True),
+        ("66 0f 6e cf c4 e3 71 22 0f 01 c3", False),
+        ("66 0f 6e cf 66 0f 3a 22 ca 01 c3", False),
+    ):
+        code = bytes.fromhex(encoding)
+        data = elf_image(0)
+        struct.pack_into("<Q", data, 24, 0)
+        for off in (0x400, 0x500):
+            struct.pack_into("<Q", data, off+40, len(code))
+        data[0x200:0x200+len(code)] = code
+        path.write_bytes(data)
+        ip = 0x1000+len(code)-1
+        low, pair, full = session("".join(
+            f"origin {ip:x},xmm1.{lanes}\n" for lanes in ("f32", "f64", "u128")))
+        if accepted:
+            assert "entry edi" in str(low) and "entry edx" not in str(low), low
+            assert "entry edi" in str(pair) and "entry edx" in str(pair), pair
+            assert "xmm1[64..127] = 0" in str(full), full
+        else:
+            for value in (low, pair, full):
+                assert sites(value) == [0x1004] and "vector inputs unresolved" in value["scope"], value
+
 
 
 def check_float_returns(path,query,session):

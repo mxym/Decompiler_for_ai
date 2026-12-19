@@ -1777,6 +1777,24 @@ class XmmTrace {
         auto write=operand==0 ? xmm_write(op.ins,op.op,wanted) : XmmWrite{};
         if (!write.known) write.affected=wanted;
         if (!write.affected) return;
+        // VEX.128 register insert: only the selected dword comes
+        // from the integer register; all other dwords use old input 1.
+        if (!write.known && operand==0 && image.is_elf() && image.sysv_abi() &&
+            op.ins.mnemonic==ZYDIS_MNEMONIC_VPINSRD &&
+            op.ins.encoding==ZYDIS_INSTRUCTION_ENCODING_VEX &&
+            op.ins.avx.vector_length==128 && op.ins.operand_count_visible==4 &&
+            op.op[0].type==ZYDIS_OPERAND_TYPE_REGISTER && op.op[0].size==128 &&
+            op.op[1].type==ZYDIS_OPERAND_TYPE_REGISTER && op.op[1].size==128 &&
+            op.op[0].reg.value>=ZYDIS_REGISTER_XMM0 && op.op[0].reg.value<=ZYDIS_REGISTER_XMM15 &&
+            op.op[1].reg.value>=ZYDIS_REGISTER_XMM0 && op.op[1].reg.value<=ZYDIS_REGISTER_XMM15 &&
+            op.op[2].type==ZYDIS_OPERAND_TYPE_REGISTER && op.op[2].size==32 &&
+            op.op[2].reg.value>=ZYDIS_REGISTER_EAX && op.op[2].reg.value<=ZYDIS_REGISTER_R15D &&
+            op.op[3].type==ZYDIS_OPERAND_TYPE_IMMEDIATE) {
+            const auto slot=1u<<(op.op[3].imm.value.u&3);
+            write.known=true;
+            write.inputs[1]=wanted&~slot;
+            if (wanted&slot) write.inputs[2]=1;
+        }
         consume(id,write.affected);
         auto text=decoder.format(op,image.pe.image_base+path[pos]);
         if (write.affected!=15 && (wanted==15 || (write.affected!=1 && write.affected!=3)))
