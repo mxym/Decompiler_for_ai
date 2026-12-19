@@ -13,6 +13,7 @@
 #include "dfa/mapped_file.hpp"
 #include "dfa/sha256.hpp"
 #include <array>
+#include <atomic>
 #include <bit>
 #include <bitset>
 #include <condition_variable>
@@ -282,6 +283,40 @@ private:
     std::future<bool> pending_;
 };
 
+struct TransferSite {
+    std::uint32_t ip,primary,producer;
+    xref::PointerSource source;
+    bool call, unresolved;
+    std::uint32_t first_page=0,last_page=0,version=0;
+};
+
+// Every worker reads the same frozen graph. The one-entry pointer cache
+// belongs to its worker. Results stay in discovery order for the publisher.
+void resolve_batch(const Image &image,TransferFlow &flow,const TransferPaths::Previous &previous,
+                   std::span<TransferSite *const> jobs,std::span<TransferTargets> results,unsigned workers) {
+    std::atomic_size_t cursor{};
+    auto work=[&] {
+        FilePointers local(image);
+        for (;;) {
+            const auto first=cursor.fetch_add(16,std::memory_order_relaxed);
+            if (first>=jobs.size()) break;
+            const auto end=std::min(first+16,jobs.size());
+            for (auto i=first;i<end;++i) {
+                const auto &s=*jobs[i];
+                results[i]=flow.resolve(image,local,s.ip,s.source,previous);
+            }
+        }
+    };
+    std::vector<std::future<void>> running;
+    running.reserve(workers-1);
+    for (unsigned i=1;i<workers;++i) {
+        try { running.push_back(std::async(std::launch::async,work)); }
+        catch (const std::system_error &) { break; }
+    }
+    work();
+    for (auto &job:running) job.get();
+}
+
 template<bool one_region>
 std::uint32_t trace(const Image &image, EncodedIndex &index, std::vector<Bucket> &buckets,
                     std::vector<std::uint8_t> &literal, std::uint32_t region) {
@@ -297,13 +332,7 @@ std::uint32_t trace(const Image &image, EncodedIndex &index, std::vector<Bucket>
     xref::InstructionStarts visited(ranges);
     xref::InstructionStarts entries(ranges);
     xref::TransferFlow flow(ranges,entries);
-    struct Site {
-        std::uint32_t ip,primary,producer;
-        xref::PointerSource source;
-        bool call, unresolved;
-        std::uint32_t first_page=0,last_page=0,version=0;
-    };
-    std::vector<Site> sites;
+    std::vector<TransferSite> sites;
     std::unordered_set<std::uint64_t> extra_edges;
     std::unordered_set<std::uint32_t> table_sites;
     struct SwitchProof { std::uint32_t begin,jump; bool partial; };
@@ -666,6 +695,10 @@ std::uint32_t trace(const Image &image, EncodedIndex &index, std::vector<Bucket>
         };
         struct NewEdge { std::uint32_t source,target; bool call; };
         std::vector<NewEdge> found;
+        constexpr std::size_t batch_size=8192;
+        std::vector<TransferSite *> jobs;
+        std::vector<TransferTargets> results;
+        const TransferPaths::Previous previous=[&](auto at){return previous_start(at,0);};
         for (;;) {
             // Each proof reads a fixed graph. Apply all discoveries together
             // to avoid re-sorting a predecessor page per recovered jump.
@@ -679,14 +712,7 @@ std::uint32_t trace(const Image &image, EncodedIndex &index, std::vector<Bucket>
                 if (d.site==SIZE_MAX || sites[d.site].unresolved) --stats.unresolved_jumps;
                 switched=true;
             }
-            for (auto &s:sites) {
-                if (table_sites.contains(s.ip) || !flow.changed(s.first_page,s.last_page,s.version)) continue;
-                s.version=flow.version;
-                if (s.primary!=UINT32_MAX && !last_entry(s.producer,s.ip)) {
-                    s.first_page=s.producer>>16; s.last_page=s.ip>>16;
-                    continue;
-                }
-                const auto proof=flow.resolve(image,slots,s.ip,s.source,[&](auto at){return previous_start(at,0);});
+            auto apply=[&](TransferSite &s,const TransferTargets &proof) {
                 s.first_page=proof.first_page; s.last_page=proof.last_page;
                 for (auto dest:proof.values) {
                     const auto key=(std::uint64_t(s.ip)<<32)|dest;
@@ -700,7 +726,38 @@ std::uint32_t trace(const Image &image, EncodedIndex &index, std::vector<Bucket>
                 if (s.unresolved && proof.complete) --unresolved;
                 if (!s.unresolved && !proof.complete) ++unresolved;
                 s.unresolved=!proof.complete;
+            };
+            // Resolve against a fixed predecessor graph. Commit in discovery
+            // order so thread scheduling cannot change the next worklist,
+            // run boundaries, or the order of records on disk.
+            bool prepared=false;
+            auto resolve=[&] {
+                if (jobs.empty()) return;
+                const auto threads=std::thread::hardware_concurrency();
+                const auto workers=std::min({8u,threads>1 ? threads-1 : 1u,
+                    static_cast<unsigned>((jobs.size()+127)/128)});
+                if (workers>1 && !prepared) prepared=flow.prepare_readers();
+                if (workers==1 || !prepared) {
+                    for (auto *s:jobs) apply(*s,flow.resolve(image,slots,s->ip,s->source,previous));
+                } else {
+                    results.resize(jobs.size());
+                    resolve_batch(image,flow,previous,jobs,results,workers);
+                    for (std::size_t i=0;i<jobs.size();++i) apply(*jobs[i],results[i]);
+                    results.clear();
+                }
+                jobs.clear();
+            };
+            for (auto &s:sites) {
+                if (table_sites.contains(s.ip) || !flow.changed(s.first_page,s.last_page,s.version)) continue;
+                s.version=flow.version;
+                if (s.primary!=UINT32_MAX && !last_entry(s.producer,s.ip)) {
+                    s.first_page=s.producer>>16; s.last_page=s.ip>>16;
+                    continue;
+                }
+                jobs.push_back(&s);
+                if (jobs.size()==batch_size) resolve();
             }
+            resolve();
             if (!switched && found.empty()) break;
             ++flow.version;
             for (auto e:found) follow(e.target,e.source,e.call);

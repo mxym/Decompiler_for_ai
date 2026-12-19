@@ -4,6 +4,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <unordered_map>
 #include <vector>
@@ -29,23 +30,31 @@ public:
     }
     std::uint32_t spilled_pages() const { return disk_pages_; }
 
-    // Speculative lookups can skip a disk-only page. A definite query uses word().
+    // During a frozen graph pass several readers can consult the same
+    // bitmap. Resident pages are immutable. Only a disk-backed lookup
+    // shares a mutable file position and a one-page buffer.
     std::optional<std::uint64_t> resident_word(std::uint32_t ip) const {
+        if (const auto bits=memory_word(ip)) return bits;
+        std::lock_guard guard(read_mutex_);
+        if (slots_[ip >> 16].disk==read_id_) return (*read_buffer_)[(ip & 65535) / 64];
+        return {};
+    }
+
+    std::uint64_t word(std::uint32_t ip) {
+        if (const auto bits = memory_word(ip)) return *bits;
+        std::lock_guard guard(read_mutex_);
+        return from_disk(slots_[ip >> 16].disk)[(ip & 65535) / 64];
+    }
+
+private:
+    std::optional<std::uint64_t> memory_word(std::uint32_t ip) const {
         const auto &slot = slots_[ip >> 16];
         const auto at = (ip & 65535) / 64;
         if (slot.page) return (*slot.page)[at];
         if (slot.count != no_offsets) return sparse_word(slot, ip & 65535);
         if (slot.disk == none) return 0;
-        if (slot.disk == read_id_) return (*read_buffer_)[at];
         return {};
     }
-
-    std::uint64_t word(std::uint32_t ip) {
-        if (const auto bits = resident_word(ip)) return *bits;
-        return from_disk(slots_[ip >> 16].disk)[(ip & 65535) / 64];
-    }
-
-private:
     static constexpr std::uint32_t none = UINT32_MAX;
     static constexpr std::uint16_t no_offsets = UINT16_MAX;
     static constexpr std::size_t short_list = 4, max_offsets = 256;
@@ -68,6 +77,7 @@ private:
     std::unordered_map<std::uint32_t, std::unique_ptr<Page>> patterns_;
 
     std::unique_ptr<std::FILE, decltype(&std::fclose)> file_{nullptr, &std::fclose};
+    mutable std::mutex read_mutex_;
     std::uint32_t disk_pages_ = 0, read_id_ = none;
     std::unique_ptr<Page> read_buffer_;
 

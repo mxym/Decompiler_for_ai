@@ -1,4 +1,5 @@
 #include "native_xref_visited.hpp"
+#include <future>
 #include <random>
 
 bool check_visited_pages() {
@@ -40,6 +41,22 @@ bool check_visited_pages() {
         else if (*cached!=expected[id][2]) return false;
     }
     if (!disk_only || !equal()) return false;
+    // Workers share the frozen start map, including a bounded spill
+    // buffer. Exercise interleaved reads before resuming graph updates.
+    std::array<std::future<bool>,4> readers;
+    for (unsigned i=0;i<readers.size();++i) {
+        readers[i]=std::async(std::launch::async,[&,i] {
+            for (unsigned n=0;n<512;++n) {
+                const auto id=(n*17+i*5)%pages;
+                const auto ip=(id<<16)+128;
+                const auto cached=visited.resident_word(ip);
+                if (cached && *cached!=expected[id][2]) return false;
+                if (visited.word(ip)!=expected[id][2]) return false;
+            }
+            return true;
+        });
+    }
+    for (auto &r:readers) if (!r.get()) return false;
     for (unsigned i = 0; i < 2500; ++i) {
         const unsigned id = random() % pages, w = random() % 1024;
         const auto mask = UINT64_C(1) << (random() % 64);

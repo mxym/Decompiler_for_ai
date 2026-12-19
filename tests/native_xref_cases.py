@@ -91,6 +91,41 @@ def check_transfer_flags(exe, tmp, program):
             assert {"rva":first+7,"text":"indirect-jump" if jump else "indirect-call"} in refs["lines"], refs
 
 
+def check_transfer_batches(exe, tmp, program):
+    # Each helper selects the same two targets in different orders. The
+    # indirect call must see both the branch and fall-through predecessor.
+    count = 8451
+    bodies = [b"\xc3", b"\xc3"]
+    for i in range(count):
+        pc = 0x1020 + 32*i
+        a, b = (0x1000, 0x1010) if i % 3 else (0x1010, 0x1000)
+        body = b"\x48\x8d\x05" + struct.pack("<i", a-pc-7)
+        body += bytes.fromhex("85 c9 74 07 48 8d 05") + struct.pack("<i", b-pc-18)
+        bodies.append(body + bytes.fromhex("ff d0 c3"))
+    path = Path(tmp) / "batch.exe"
+    path.write_bytes(program(bodies)[0])
+    pages = [(target, skip) for target in (0x1000, 0x1010)
+             for skip in (0, 29, 253, 4093, 16381, 2*count-3, 2*count)]
+    commands = "".join(f"xref {target:x} 8 {skip}\n" for target, skip in pages).encode()
+    expected = None
+    for cache in ("batch-a", "batch-b", "batch-a"):
+        raw = subprocess.check_output([exe, path, "--session-compact", "--gpu=off"], input=commands,
+            env=dict(os.environ, DFA_CACHE=str(Path(tmp) / cache)), timeout=30)
+        if expected is not None:
+            assert raw == expected
+            continue
+        expected = raw
+        for answer, (target, skip) in zip(map(json.loads, raw.splitlines()), pages, strict=True):
+            rows = []
+            for pos in range(skip, min(skip+8, 2*count)):
+                i = pos // 2
+                first = (target == 0x1000) == bool(i % 3)
+                offset = 18 if pos % 2 else 0 if first else 11
+                rows.append((0x1020 + 32*i + offset, "indirect-call" if pos % 2 else "address"))
+            assert [(v["rva"], v["text"]) for v in answer["lines"]] == rows, answer
+            assert answer["limited"] == (skip+8 < 2*count), answer
+
+
 def check_xref_cases(exe, tmp, image):
     root = Path(tmp) / "xref-cases"
     root.mkdir()

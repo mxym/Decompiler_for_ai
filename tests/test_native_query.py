@@ -12,7 +12,7 @@ import tempfile
 import zipfile
 
 from native_explain_cases import check_explain_cases
-from native_xref_cases import check_xref_cases, check_transfer_flags
+from native_xref_cases import check_xref_cases, check_transfer_flags, check_transfer_batches
 
 
 def image():
@@ -618,6 +618,7 @@ def main():
         os.environ["DFA_CACHE"] = str(cache)
         check_xref_cases(exe, tmp, image)
         check_transfer_flags(exe, tmp, program)
+        check_transfer_batches(exe, tmp, program)
         check_inline_assembly_scope(exe, tmp)
         check_distinct_direct_calls(exe, tmp)
         check_direct_call_selector(exe, tmp)

@@ -31,6 +31,17 @@ bool TransferFlow::available() {
     }
     return !storage_failed;
 }
+bool TransferFlow::prepare_readers() {
+    // Complete a pending packed run and the lazy sorts before sharing
+    // predecessor data. No branch or root may be added during this pass.
+    if (!available()) return false;
+    for (auto &page:pages) {
+        if (page.sorted) continue;
+        std::sort(page.edges.begin(),page.edges.end());
+        page.sorted=true;
+    }
+    return true;
+}
 bool TransferFlow::spill() {
     if (!available()) return false;
     // Only one immutable run may be in flight. Keep the dependency versions
