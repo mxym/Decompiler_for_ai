@@ -352,6 +352,65 @@ def check_helper_budget(exe, path):
         assert (f"sub_{dest:x}(rdi,rdx=rsi,rbx)" in view) == valid, (last, view)
 
 
+def check_local_buffers(exe, path):
+    def check(code, valid):
+        body = bytes.fromhex(code)
+        entry = 0x1000 + (len(body) + 15) // 16 * 16
+        view = pe_call(exe, path, [body], "b9 03000000", slots=(0x1000, entry))
+        assert ("sub_1000(3)" in view) == valid, (code, view)
+
+    # The first local byte is 24 bytes below the return address.
+    for access, valid in (
+        ("83 e1 0f 0f b6 44 0c 20", True),    # a[ecx & 15]
+        ("83 e1 07 8b 44 4c 20", True),
+        ("83 e1 1f 0f b6 44 0c 20", False),   # range leaves frame
+        ("83 e1 0f 8b 44 0c 27", False),      # last starting byte fits, end doesn't
+        ("83 e1 07 8b 44 8c 20", False),      # four-byte scale
+        ("83 e1 0f ff c1 8b 44 0c 20", False),
+        ("0f b6 44 0c 20", False),            # no upper bound
+    ):
+        check("48 83 ec 38 " + access + " 48 83 c4 38 c3", valid)
+    for init, valid in (
+        ("b9 04000000 31 c0 f3 48 ab", True),
+        ("b9 08000000 31 c0 f3 ab", True),
+        ("b9 20000000 31 c0 f3 aa", True),
+        ("b9 06000000 31 c0 f3 48 ab", False),
+        ("b9 04000000 31 c0 fd f3 48 ab", False),
+        ("b9 04000000 31 c0 fd fc f3 48 ab", True),
+        ("b1 04 31 c0 f3 48 ab", False),
+        ("b9 04000000 31 c0 ff c1 f3 48 ab", False),
+        ("b9 04000000 b8 01000000 f3 48 ab", False),
+    ):
+        check("57 48 83 ec 40 85 c9 48 8d 7c 24 20 " + init + " 48 83 c4 40 5f c3", valid)
+
+
+def check_anonymous_recursion(exe, path):
+    # Only the direct re-entry can use the same argument slots. Require
+    # an independently reachable normal return and a single unwind extent.
+    for escape, target, unwind, valid in (
+        ("74 0a", 0x1000, True, True),
+        ("90 90", 0x1000, True, False),
+        ("74 0a", 0x1004, True, False),
+        ("74 0a", 0x1000, False, False),
+    ):
+        code = bytes.fromhex("48 83 ec 28 85 c9 " + escape + " 01 ca 83 e9 01")
+        code += direct(0xe8, 0x1000 + len(code), target) + bytes.fromhex("31 c0 48 83 c4 28 c3")
+        call = bytes.fromhex("48 83 ec 28 b9 03000000 ba 07000000")
+        call += direct(0xe8, 0x1020 + len(call), 0x1000) + bytes.fromhex("48 83 c4 28 c3")
+        data, entries = program([code, call])
+        assert entries == [0x1000, 0x1020]
+        struct.pack_into("<I", data, 0x98 + 16, entries[1])
+        if unwind:
+            struct.pack_into("<I", data, 0x408, 0x2018)
+            struct.pack_into("<III", data, 0x98 + 240 + 40 + 8, 32, 0x2000, 32)
+            data.extend(bytes.fromhex("01 04 01 00 04 42 00 00"))
+        path.write_bytes(data)
+        outer, inner = map(text, run(exe, path, ["explain entry", "explain 1000"]))
+        assert ("sub_1000(3,edx=7)" in outer) == valid, (escape, target, unwind, outer)
+        if valid:
+            assert "sub_1000(ecx,edx)" in inner, inner
+
+
 def check_peer_setups(exe, path):
     def image(leaf, callers):
         data, entries = program([b"\xc3", leaf] + [front + bytes(5) + end for front, end, _ in callers])
@@ -822,7 +881,8 @@ def check_cleanup_inputs(exe, path):
         shown = text(run(exe, path, ["explain 1000"], mode="--session-compact")[0])
         assert ("EH sub_1050(ecx,edx)" in shown) == valid, (setup, reads, offset, shown)
 
-    def view(*, saved_input=False, short_range=False, wrong_module=False, returns=False):
+    def view(*, saved_input=False, short_range=False, wrong_module=False, returns=False, branch=False,
+             second=False, cut_start=False):
         data = gnu_invoice()
         struct.pack_into("<I", data, 0x98 + 16, 0x1050)
         data[0x702:0x722] = b"__cxa_free_exception".ljust(32, b"\0")
@@ -833,8 +893,13 @@ def check_cleanup_inputs(exe, path):
         code = bytearray.fromhex("53 48 83 ec 20 4c 89 c3 85 d2")
         def indirect(slot):
             code.extend(b"\xff\x15" + struct.pack("<i", slot-0x1000-len(code)-6))
+        if branch:
+            code += bytes.fromhex("74 02 89 d2")
         start = len(code)
         indirect(0x2150)
+        if second:
+            code += bytes.fromhex("48 89 c1")
+            indirect(0x2150)
         indirect(0x2148)
         pad = len(code)
         code += bytes.fromhex("48 89 d9" if saved_input else "48 89 c1")
@@ -845,7 +910,11 @@ def check_cleanup_inputs(exe, path):
         data[0x200:0x200+len(code)] = code
         struct.pack_into("<I", data, 0x404, 0x1000+len(code))
         data[0x444:0x448] = bytes.fromhex("05 32 01 30")
-        data[0x44c:0x454] = bytes((255, 255, 1, 4, start, 5 if short_range else 6, pad, 0))
+        ranges = bytes((start+cut_start, 5 if short_range else 6, pad, 0))
+        if second:
+            ranges += bytes((start+9, 6, pad, 0))
+        data[0x44c:0x450] = bytes((255, 255, 1, len(ranges)))
+        data[0x450:0x450+len(ranges)] = ranges
         head = bytes.fromhex("48 83 ec 28 48 8d 4c 24 10 ba 07000000")
         caller = head + direct(0xe8, 0x1050+len(head), 0x1000) + bytes.fromhex("48 83 c4 28 c3")
         data[0x250:0x250+len(caller)] = caller
@@ -854,11 +923,13 @@ def check_cleanup_inputs(exe, path):
         return text(run(exe, path, ["explain 1050"])[0])
     shown = view()
     assert "sub_1000(" in shown, shown
-    for invalid in (dict(short_range=True), dict(wrong_module=True), dict(returns=True)):
+    for invalid in (dict(short_range=True), dict(wrong_module=True), dict(returns=True),
+                    dict(branch=True, second=True, short_range=True), dict(cut_start=True)):
         shown = view(**invalid)
         assert "sub_1000(" not in shown, (invalid, shown)
-    shown = view(saved_input=True)
-    assert "sub_1000(" in shown and ",r8)" in shown, shown
+    for options in ({}, dict(branch=True), dict(second=True), dict(branch=True, second=True)):
+        shown = view(saved_input=True, **options)
+        assert "sub_1000(" in shown and ",r8)" in shown, (options, shown)
 
 
 def check_forwarding(exe, path):
@@ -1227,6 +1298,52 @@ def check_lifetime_aliases(exe, path):
     assert original["lines"][0]["rva"] == 0x1050 + len(setup), original
 
 
+def add_crt_import(data, module, symbol, *, writable=False, delayed=False):
+    runtime = 0x2000
+    slot = runtime + 0x160
+    section = 0x98 + 240 + 40
+    _, rva, _, file = struct.unpack_from("<IIII", data, section + 8)
+    assert rva == runtime
+    data.extend(bytes(file + 512 - len(data)))
+    struct.pack_into("<IIII", data, section + 8, 512, rva, 512, file)
+    if writable:
+        struct.pack_into("<I", data, section + 36, 0xc0000040)
+    if delayed:
+        struct.pack_into("<II", data, 0x98 + 216, runtime + 0x100, 64)
+        struct.pack_into("<8I", data, file + 0x100, 1, runtime + 0x180, 0, slot, runtime + 0x140, 0, 0, 0)
+    else:
+        struct.pack_into("<II", data, 0x98 + 120, runtime + 0x100, 40)
+        struct.pack_into("<5I", data, file + 0x100, runtime + 0x140, 0, 0, runtime + 0x180, slot)
+    for off in (0x140, 0x160):
+        struct.pack_into("<Q", data, file + off, runtime + 0x1a0)
+    struct.pack_into("<32s", data, file + 0x180, module.encode())
+    struct.pack_into("<64s", data, file + 0x1a2, symbol.encode())
+
+
+def check_import_budget(exe, path):
+    # One normal exit, one path with several helpers followed by an
+    # import thunk. A returning or unverified import cannot close the path.
+    for count in (1, 6, 9):
+        helpers = [bytes.fromhex("31 c0 c3")] * count
+        head = bytes.fromhex("48 83 ec 28 85 c9 75 07 31 c0 48 83 c4 28 c3")
+        _, addrs = program([head + bytes(5 * (count + 1) + 1), *helpers, bytes(6), bytes(16)])
+        thunk, entry = addrs[-2:]
+        for dest in addrs[1:-1]:
+            head += direct(0xe8, 0x1000 + len(head), dest)
+        jump = bytes.fromhex("ff 25") + struct.pack("<i", 0x2160 - thunk - 6)
+        caller = bytes.fromhex("48 83 ec 28 b9 03000000")
+        caller += direct(0xe8, entry + len(caller), 0x1000) + bytes.fromhex("48 83 c4 28 c3")
+        for module, symbol, valid in (("ucrtbase.dll", "abort", True), ("ucrtbase.dll", "strlen", False),
+                                      ("other.dll", "abort", False)):
+            data, entries = program([head + b"\x90", *helpers, jump, caller])
+            assert entries == addrs
+            struct.pack_into("<I", data, 0x98 + 16, entry)
+            add_crt_import(data, module, symbol)
+            path.write_bytes(data)
+            view = text(run(exe, path, ["explain entry"])[0])
+            assert ("sub_1000(3)" in view) == valid, (count, module, symbol, view)
+
+
 def check_crt_transfer(exe, path):
     def fixture(module, symbol="strlen", *, writable=False, delayed=False, sysv=False, local=False,
                 thunk=False, writable_code=False):
@@ -1262,23 +1379,7 @@ def check_crt_transfer(exe, path):
             struct.pack_into("<II", data, 0x8c, len(data), 1)
             data += struct.pack("<8sIhHBBI", b"strlen", 0x20, 1, 0x20, 2, 0, 4)
         else:
-            section = 0x98 + 240 + 40
-            _, rva, _, file = struct.unpack_from("<IIII", data, section + 8)
-            assert rva == runtime
-            data.extend(bytes(file + 512 - len(data)))
-            struct.pack_into("<IIII", data, section + 8, 512, rva, 512, file)
-            if writable:
-                struct.pack_into("<I", data, section + 36, 0xc0000040)
-            if delayed:
-                struct.pack_into("<II", data, 0x98 + 216, runtime + 0x100, 64)
-                struct.pack_into("<8I", data, file + 0x100, 1, runtime + 0x180, 0, slot, runtime + 0x140, 0, 0, 0)
-            else:
-                struct.pack_into("<II", data, 0x98 + 120, runtime + 0x100, 40)
-                struct.pack_into("<5I", data, file + 0x100, runtime + 0x140, 0, 0, runtime + 0x180, slot)
-            for off in (0x140, 0x160):
-                struct.pack_into("<Q", data, file + off, runtime + 0x1a0)
-            struct.pack_into("<32s", data, file + 0x180, module.encode())
-            struct.pack_into("<64s", data, file + 0x1a2, symbol.encode())
+            add_crt_import(data, module, symbol, writable=writable, delayed=delayed)
         path.write_bytes(data)
         rows = run(exe, path, [f"explain {entry:x}", "calls 1000"])
         return tuple(map(text, rows))
@@ -1538,6 +1639,8 @@ if __name__ == "__main__":
         check_nested_inputs(exe, root / "nested.dll")
         check_stack_forwarding(exe, root / "stack-forward.dll")
         check_helper_budget(exe, root / "helper-budget.dll")
+        check_local_buffers(exe, root / "buffers.dll")
+        check_anonymous_recursion(exe, root / "anonymous.dll")
         check_peer_setups(exe, root / "peers.dll")
         check_repeated_call_window(exe, root / "repeated.dll")
         check_stack_probe(exe, root / "stack-probe.dll")
@@ -1561,6 +1664,7 @@ if __name__ == "__main__":
         check_itanium_templates(exe, root / "arithmetic.dll")
         check_bounded_target(exe, root / "bounded.dll")
         check_lifetime_aliases(exe, root / "lifetime.dll")
+        check_import_budget(exe, root / "import-budget.dll")
         check_crt_transfer(exe, root / "receipt.dll")
         check_alternate_returns(exe, root / "alternate-exits.dll")
         check_return_storage(exe, root / "result.dll")

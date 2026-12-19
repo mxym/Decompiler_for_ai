@@ -1871,7 +1871,8 @@ void observed_calls(const Image &image,FunctionCode &code,FunctionBody &body,U32
             saved=layouts.emplace(*op.direct,Layout{input,{},{}}).first;
         }
         auto input=saved->second.input;
-        if (recursive && (!input.encoded || !input.resolved || input.unresolved || !input.count)) continue;
+        if (recursive && (!input.resolved || input.unresolved || !input.count ||
+            (!input.encoded && (input.bounded_body || input.required || !code.partial.empty())))) continue;
         if (input.count>args.size() || (!input.count && !(input.encoded && input.resolved))) continue;
         if (!setup && !dwarf && !pdb && definitions.forwards_extra(call,input,*op.direct))
             input.bits[input.count++]=64;
