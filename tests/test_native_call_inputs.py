@@ -1008,6 +1008,100 @@ def check_thread_loads(exe, path):
         assert ("sub_1000(" in out) == (i < 2), (op, out)
 
 
+def check_mixed_scalars(exe, path):
+    single = "f3 0f 10 0b "
+    double = "f2 0f 10 0b "
+    first = "b9 06000000 "
+    leaf = "f3 0f 2c c1 01 c8 c3"
+
+    def view(code=leaf, setup=single + first, name=None):
+        raw = bytes.fromhex(code)
+        if name:
+            return pe_call(exe, path, [raw], setup, (name,), (0x1060, 0x1000))
+        return pe_call(exe, path, [raw], setup, slots=(0x1000, 0x1000 + (len(raw)+15)//16*16))
+
+    for name in (None, "_Z5blendjf", "?blend@@YAIIM@Z"):
+        result = view(name=name)
+        assert ("blend(" if name else "sub_1000(") + "6,xmm1.f32)" in result, result
+    for name in ("_Z5blendjfd", "?blend@@YAIIMN@Z"):
+        result = view("f30f2cc1 f20f2cd2 01d0 01c8 c3", single + "f20f1013 " + first, name)
+        assert "blend(6,xmm1.f32,xmm2.f64)" in result, result
+    for name in ("_ZN4Tree5blendEf", "?blend@Tree@@QEAAHM@Z"):
+        result = view("f30f2cc1 0301 c3", single + "4889d9 ", name)
+        assert "Tree::blend(rbx,xmm1.f32)" in result, result
+    result = view("f30f2cc1 4401c0 01c8 c3", single + first + "41b803000000")
+    assert "sub_1000(6,xmm1.f32,3)" in result, result
+    result = view("f30f58c1 c3", "f30f1003 " + single)
+    assert "sub_1000(xmm0.f32,xmm1.f32)" in result, result
+    result = view("f20f2cc1 01c8 c3", double + first)
+    assert "sub_1000(6,xmm1.f64)" in result, result
+    # Follow an entire register assignment until the used lane is known.
+    # An unrelated packed operation must not be interpreted as a scalar.
+    for code in ("0f28d1 f30f2cc2 01c8 c3", "440f28d1 f3410f2cc2 01c8 c3",
+                 "0fc6c9 00 f30f2cc1 01c8 c3", "0f57d2 0f14ca f30f2cc1 01c8 c3",
+                 "660f70d1 1b 0f57d2 f30f2cc2 f30f2cc1 01c8 c3",
+                 "660f70d1 1b f30f10d1 f30f2cc2 01c8 c3",
+                 "0f28d1 0f54d2 f30f2cc2 01c8 c3", "0f28d1 f30fc2d1 06 89c8 c3"):
+        result = view(code)
+        assert "sub_1000(6,xmm1.f32)" in result, result
+    for prep in ("0f57c9 ", "85c0 7406 " + single + "eb04 " + single):
+        result = view(setup=prep + first)
+        assert "sub_1000(6,xmm1.f32)" in result, result
+    for prep in ("", double, single + double, "f30f1013 ", "85c0 7404 " + single,
+                 single + "ba 03000000 ", single + "ffd0 "):
+        result = view(setup=prep + first)
+        assert "sub_1000(" not in result, result
+    for code in ("f20f2cc1 01c8 c3", "f30f2cc1 01d0 01c8 c3",
+                 "0fc6c9 01 f30f2cc1 01c8 c3", "0f57d2 0f15ca f30f2cc1 01c8 c3",
+                 "0fc6c9 00 f20f2cc1 01c8 c3",
+                 "660f70d1 1b f30f10d1 f20f2cc2 01c8 c3",
+                 "0f28d1 0f58d1 f30f2cc2 01c8 c3", "0f28d1 0f57d2 f30f2cc2 01c8 c3",
+                 "0f28d1 f30f10d1 f20f2cc2 01c8 c3", "0f28d1 0f1101 89c8 c3"):
+        result = view(code)
+        assert "sub_1000(" not in result, result
+    for name in ("_Z5blendjd", "_Z5blendjfz", "?blend@@YAIIN@Z", "?blend@@YAIIMZZ"):
+        result = view(name=name)
+        assert "blend(" not in result, result
+
+    # Across a call, XMM6 is nonvolatile on Win64 while XMM2 is not.
+    for prefix, suffix in (("f3", "32"), ("f2", "64")):
+        for copy, reg in (("0f28d1", "2"), ("0f28f1", "6")):
+            start = bytes.fromhex("53 4883ec30 0f29742420 " + copy + " 89cb")
+            start += direct(0xe8, 0x1000+len(start), 0x1030)
+            start += bytes.fromhex(prefix + "0f2cc" + reg + " 01d8 0f28742420 4883c430 5b c3")
+            result = pe_call(exe, path, [start, bytes.fromhex("b8 07000000 c3")],
+                             (single if suffix == "32" else double) + first, slots=(0x1000, 0x1040))
+            if reg == "6":
+                assert f"sub_1000(6,xmm1.f{suffix})" in result, result
+            else:
+                assert "sub_1000(" not in result, result
+
+    stack = "f30f10442428 31c0 0301 03c2 4401c0 4401c8 c3"
+    prep = "f30f11442420 4889d9 ba03000000 41b802000000 41b901000000"
+    for name in ("_Z5blendPijjjf", "?blend@@YAIPEAHIIIM@Z"):
+        result = view(stack, prep, name)
+        assert "blend(rbx,edx=3,2,1,mem32[rsp+32])" in result, result
+    for name in ("_Z5blendPijjjd", "_Z5blendPijjjjj"):
+        result = view(stack, prep, name)
+        assert "blend(" not in result, result
+
+    # A cached mixed layout must retain its private-spill proof. Force a
+    # different caller on the second request so no rendered body is reused.
+    parts = [bytes.fromhex(leaf)]
+    for ip, value in ((0x1010, 5), (0x1030, 6)):
+        start = bytes.fromhex("4883ec38 f30f100b 89542420 b9") + struct.pack("<I", value)
+        parts.append(start + direct(0xe8, ip + len(start), 0x1000) + bytes.fromhex("8b542420 4883c438 c3"))
+    data, entries = program(parts)
+    assert entries == [0x1000, 0x1010, 0x1030]
+    struct.pack_into("<I", data, 0x98 + 16, entries[1])
+    path.write_bytes(data)
+    commands = ["explain 1010", "explain 1030"]
+    answers = run(exe, path, commands)
+    assert answers == run(exe, path, commands[::-1])[::-1]
+    for value, answer in enumerate(answers, 5):
+        assert f"sub_1000({value},xmm1.f32)" in text(answer), answer
+
+
 def check_vector_parts(exe, path):
     # A merged XMM register has both new and untouched lanes. Only a
     # later read of the untouched lanes establishes a vector input.
@@ -1343,16 +1437,23 @@ def check_bounded_target(exe, path):
     stack_exit = bytes.fromhex("8b 44 24 30 c3")
     sixth_setup = "c7 44 24 28 2a000000"
 
-    def view(early, late, killed=kill, extra=""):
+    def view(early, late, killed=kill, extra="", padding=500):
         body = bytes.fromhex("85 c9 75") + bytes([len(early)]) + early
-        body += killed + b"\x90" * 500 + late
+        body += killed + b"\x90" * padding + late
         entry = 0x1000 + (len(body) + 15) // 16 * 16
         return pe_call(exe, path, [body], "b9 09000000 " + extra, slots=(0x1000, entry), frame=0x38)
 
     positive = view(narrow_exit, late_exit)
     assert "sub_1000(9)" in positive, positive
+    # A second, larger probe reaches the conversion on the other path.
+    # It still has to see the complete path and prove one scalar width.
+    mixed = dict(killed=kill_integer+kill_other_xmm, extra="66 0f ef c9")
+    complete = view(narrow_exit, vector_exit, **mixed)
+    assert "sub_1000(9,xmm1.f64)" in complete, complete
     for negative in (view(narrow_exit, stack_exit, extra=sixth_setup),
-                     view(narrow_exit, vector_exit, killed=kill_integer+kill_other_xmm, extra="66 0f ef c9"),
+                     view(narrow_exit, vector_exit, padding=1200, **mixed),
+                     view(narrow_exit, vector_exit[:-1]+bytes.fromhex("f3 0f 2c c1 c3"), **mixed),
+                     view(narrow_exit, vector_exit[:-1]+stack_exit, **mixed),
                      view(stack_exit, late_exit, extra=sixth_setup),
                      view(narrow_exit, bytes.fromhex("44 89 c8 c3"), killed=kill_integer[:-3]+kill_xmm,
                           extra="41 b9 07000000")):
@@ -1827,6 +1928,7 @@ if __name__ == "__main__":
         check_recursive_and_atomic(exe, root / "recursive.dll")
         check_thread_loads(exe, root / "thread-loads.dll")
         check_vector_parts(exe, root / "vector.dll")
+        check_mixed_scalars(exe, root / "scalars.dll")
         check_cleanup_inputs(exe, root / "cleanup.dll")
         check_forwarding(exe, root / "forwarding.dll")
         check_dispatch_inputs(exe, root / "dispatch.dll")

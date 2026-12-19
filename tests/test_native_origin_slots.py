@@ -280,6 +280,30 @@ def check_immediate_store_lanes(exe, path):
                 assert row["text"].endswith(tail), origin
 
 
+def check_lane_selection(exe, path):
+    # A whole-vector request needs both loads. The low scalar or pair
+    # can depend on just one input, including one of the upper lanes.
+    for opcode, second, pair, high in (
+        ("0f c6 c1 00", False, False, False),   # shufps
+        ("c5 f8 c6 c1 e4", False, False, False),
+        ("0f 14 c1", False, True, False),       # unpcklps
+        ("0f 15 c1", False, True, True),        # unpckhps
+        ("66 0f c6 c1 02", False, False, False),
+        ("f3 0f c2 c1 06", True, True, False),  # scalar mask comparison
+    ):
+        body = bytes.fromhex("0f 10 01 0f 10 0a " + opcode + " c3")
+        path.write_bytes(program([b"\xc3", body])[0])
+        end = 0x1010 + len(body) - 1
+        replies = session(exe, path, *(f"origin {end:x},xmm0{suffix}"
+                                      for suffix in (".f32", ".f64", "")), compact=True)
+        for answer, want_second in zip(replies, (second, pair, True)):
+            loads = {row["rva"] for row in answer["lines"] if row["text"].startswith("movups ")}
+            assert answer["lines"][0]["rva"] == 0x1016 and not answer["limited"], answer
+            assert loads == ({0x1010, 0x1013} if want_second else {0x1010}), answer
+        if high:
+            assert "xmm0[64..95]" in str(replies[0]), replies[0]
+
+
 def check_vector_spill_gpr_slices(exe, path):
     # Whole fixed MOVAPS, then one scalar reload. The source is a physical
     # bit slice at the store, not the current XMM value or its type.
@@ -317,4 +341,5 @@ if __name__ == "__main__":
         check_eax_return_paths(exe, Path(tmp)/"eax-return.dll")
         check_immediate_store_lanes(exe, Path(tmp)/"immediate-lanes.dll")
         check_vector_spill_gpr_slices(exe, Path(tmp)/"vector-spill.dll")
+        check_lane_selection(exe, Path(tmp)/"lanes.dll")
     print("[PASS] cross-block stack origins, loop stores and helper frame effects")

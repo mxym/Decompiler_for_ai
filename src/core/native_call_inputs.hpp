@@ -7,7 +7,7 @@
 namespace dfa::native {
 struct Image;
 
-// Integer input locations at a particular target. Unencoded widths are
+// Scalar input locations at a particular target. Unencoded widths are
 // physical observations. A corroborated declaration can require more
 // bits at the call. A zero width denotes a gap in the observations.
 struct CallInputs {
@@ -15,6 +15,9 @@ struct CallInputs {
     // Contiguous incoming Win64 scalars after the register bank. These
     // are widths, not values. Check the matching stores at every caller.
     std::array<std::uint8_t,4> stack{};
+    // Win64 uses a single ordinal for the GPR and XMM banks. A set
+    // bit selects the low scalar in XMM<i> instead of the GPR at i.
+    std::uint8_t vectors=0;
     unsigned count=0;
     // The selected width needs a reaching definition when the callee's
     // machine read and the declared width differ or a slot was unread.
@@ -43,8 +46,10 @@ struct CallInputs {
 };
 
 struct EncodedInputs {
-    std::array<unsigned,6> bits{};
+    std::array<unsigned,8> bits{};
     unsigned count=0;
+    unsigned floating=0;
+    bool extended_win64() const { return count>4 || floating; }
     bool optional_object=false;
     // An ordinary Itanium name omits the return type.
     bool unknown_return=false;
@@ -57,7 +62,7 @@ struct InputEncoding {
 };
 // Return the complete-object spelling of a verified lifetime alias pair.
 std::string_view complete_lifetime_alias(std::string_view first,std::string_view second,bool macho);
-InputEncoding msvc_integer_inputs(std::string_view raw);
+InputEncoding msvc_scalar_inputs(std::string_view raw);
 InputEncoding call_input_encoding(const Image &image,std::uint32_t target);
 CallInputs call_inputs(const Image &image,std::uint32_t target);
 

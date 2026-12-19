@@ -332,7 +332,7 @@ std::string_view complete_lifetime_alias(View a,View b,bool macho) {
     return first;
 }
 
-InputEncoding msvc_integer_inputs(View raw) {
+InputEncoding msvc_scalar_inputs(View raw) {
     const auto fn=ms_function(raw,true,true);
     if (!fn) return {};
     if (fn->signature.ends_with("ZZ") || View("CDEFGHIJMNOPQSW").find(fn->convention)!=View::npos)
@@ -350,28 +350,30 @@ InputEncoding msvc_integer_inputs(View raw) {
     EncodedInputs layout;
     if (fn->method) layout.bits[layout.count++]=64;
     if (types.tail=="XZ") return {layout};
-    std::array<unsigned,4> backrefs{};
+    std::array<Hint,8> backrefs{};
     unsigned remembered=0;
-    while (layout.count<4 && !types.tail.empty()) {
+    while (layout.count<layout.bits.size() && !types.tail.empty()) {
         const char c=types.tail.front();
-        unsigned width=0;
+        Hint hint;
         if (c>='0' && c<='9') {
             const unsigned index=c-'0';
-            if (index>=remembered) return {};
-            width=backrefs[index];
+            if (index>=remembered) return {{},true};
+            hint=backrefs[index];
             types.tail.remove_prefix(1);
         } else {
             const auto size=types.tail.size();
-            Hint hint;
-            if (!types.type(&hint,true) || !hint.bits) return {};
-            if (hint.kind==Hint::Kind::Float) return {{},true};
-            width=hint.bits;
-            if (size-types.tail.size()>1) backrefs[remembered++]=width;
+            if (!types.type(&hint,true) || !hint.bits)
+                return layout.floating || layout.count>=4 ? InputEncoding{{},true} : InputEncoding{};
+            if (size-types.tail.size()>1) backrefs[remembered++]=hint;
         }
-        layout.bits[layout.count++]=width;
+        if (hint.kind==Hint::Kind::Float) {
+            if (hint.bits!=32 && hint.bits!=64) return {{},true};
+            layout.floating|=1u<<layout.count;
+        }
+        layout.bits[layout.count++]=hint.bits;
         if (types.tail=="@Z") return {layout};
     }
-    return {{},true}; // Additional parameters occupy incoming stack slots.
+    return {{},true};
 }
 
 std::string msvc_class_name(std::string_view raw) {

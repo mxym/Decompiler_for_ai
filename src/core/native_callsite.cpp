@@ -4,6 +4,7 @@
 #include "native_stride.hpp"
 #include "native_use.hpp"
 #include "native_xref_decode.hpp"
+#include "native_xmm.hpp"
 #include <algorithm>
 #include <array>
 
@@ -1606,7 +1607,10 @@ bool CallDefinitions::other_preparation(Iter at,const CallInputs &layout,std::sp
     // receiver or result-storage pointer consumes the next integer
     // slot, or the first stack slot after the integer bank fills.
     const bool stack=!layout.encoded || layout.count==args.size();
-    for (unsigned i=0;i<layout.count;++i) if (layout.bits[i]==64) pointers|=bit(args[i]);
+    for (unsigned i=0;i<layout.count;++i) {
+        if (layout.vectors&(1u<<i)) extra|=bit(args[i]);
+        else if (layout.bits[i]==64) pointers|=bit(args[i]);
+    }
     const auto lane=[&](Reg r) {
         if (r==ZYDIS_REGISTER_AH) return 0u;
         const auto integer=bit(r)&extra;
@@ -1614,14 +1618,14 @@ bool CallDefinitions::other_preparation(Iter at,const CallInputs &layout,std::sp
         const auto kind=ZydisRegisterGetClass(r);
         if (kind!=ZYDIS_REGCLASS_XMM && kind!=ZYDIS_REGCLASS_YMM && kind!=ZYDIS_REGCLASS_ZMM) return integer;
         const auto slot=ZydisRegisterGetId(r);
-        return slot>=0 && slot<(sysv ? 8 : 4) ? 1u<<(16+slot) : 0u;
+        return slot>=0 && slot<(sysv ? 8 : 4) && !(layout.vectors&(1u<<slot)) ? 1u<<(16+slot) : 0u;
     };
     struct Preparation {
         unsigned used=0,covered=0,changed_pointers=0;
-        unsigned stack_needed=0;
+        unsigned stack_needed=0,vectors_needed=0;
         bool stack_read=false,stack_write=false,stack_address=false;
         bool spill_blocked=false;
-        bool conflict() const { return stack_needed || (stack_write && !stack_address); }
+        bool conflict() const { return stack_needed || vectors_needed || (stack_write && !stack_address); }
     };
     unsigned stack_count=0;
     while (stack_count<layout.stack.size() && layout.stack[stack_count]) ++stack_count;
@@ -1675,14 +1679,14 @@ bool CallDefinitions::other_preparation(Iter at,const CallInputs &layout,std::sp
             if (!visible_data(op.ins)) {
                 flow.changed_pointers=pointers;
                 flow.spill_blocked=true;
-                if ((padded_extent && stack) || flow.stack_needed) {
+                if ((padded_extent && stack) || flow.stack_needed || flow.vectors_needed) {
                     ZydisDecodedOperand scratch[ZYDIS_MAX_OPERAND_COUNT];
                     const auto operands=data_operands(image,ip,op,scratch);
-                    if (!operands.data() || std::ranges::any_of(operands,[](const auto &v) {
+                    if (!operands.data() || std::ranges::any_of(operands,[&](const auto &v) {
                         return v.visibility==ZYDIS_OPERAND_VISIBILITY_HIDDEN &&
                                (v.actions&ZYDIS_OPERAND_ACTION_MASK_WRITE) &&
                                (v.type==ZYDIS_OPERAND_TYPE_MEMORY || (v.type==ZYDIS_OPERAND_TYPE_REGISTER &&
-                                full(v.reg.value)==ZYDIS_REGISTER_RSP));
+                                (full(v.reg.value)==ZYDIS_REGISTER_RSP || (flow.vectors_needed && xmm_id(v.reg.value)>=0))));
                     })) return true;
                 }
             }
@@ -1694,6 +1698,21 @@ bool CallDefinitions::other_preparation(Iter at,const CallInputs &layout,std::sp
                     const auto position=lane(v.reg.value);
                     if (!zero(op) && (v.actions&ZYDIS_OPERAND_ACTION_MASK_READ)) read|=position;
                     if (v.actions&ZYDIS_OPERAND_ACTION_MASK_WRITE) {
+                        if (flow.vectors_needed) {
+                            const auto id=xmm_id(v.reg.value);
+                            if (id>=0 && id<4 && (flow.vectors_needed&(1u<<id))) {
+                                // A memory MOVSS also clears the upper lanes.
+                                // That does not prepare a double argument.
+                                const auto width=xmm_scalar_result_bits(op.ins);
+                                const auto need=layout.bits[id]==32 ? 1u : 3u;
+                                const auto effect=xmm_write(op.ins,op.ops,need);
+                                if (width ? width!=layout.bits[id] : !xmm_full_copy(op.ins) && effect.zero!=need)
+                                    return true;
+                                if (n || !effect.known || effect.masked || (effect.affected&need)!=need ||
+                                    (v.actions&ZYDIS_OPERAND_ACTION_CONDWRITE)) return true;
+                                flow.vectors_needed&=~(1u<<id);
+                            }
+                        }
                         written|=position;
                         flow.changed_pointers|=bit(v.reg.value);
                         // SysV AL can carry the variadic vector count. Other
@@ -1720,7 +1739,8 @@ bool CallDefinitions::other_preparation(Iter at,const CallInputs &layout,std::sp
                         if (offset<32 || offset%8 || v.size>64) return true;
                         const auto slot=static_cast<unsigned>((offset-32)/8);
                         if (flow.stack_needed&(1u<<slot)) {
-                            if (n || op.ins.mnemonic!=ZYDIS_MNEMONIC_MOV ||
+                            if (n || (op.ins.mnemonic!=ZYDIS_MNEMONIC_MOV &&
+                                (v.size!=layout.stack[slot] || !xmm_store_copy(op.ins,op.ops))) ||
                                 v.actions!=ZYDIS_OPERAND_ACTION_WRITE || v.size<layout.stack[slot]) return true;
                             flow.stack_needed&=~(1u<<slot);
                         }
@@ -1778,7 +1798,8 @@ bool CallDefinitions::other_preparation(Iter at,const CallInputs &layout,std::sp
     };
     Preparation initial;
     initial.stack_needed=(1u<<stack_count)-1;
-    return scan(scan,at,stack_count ? 16 : 10,initial);
+    initial.vectors_needed=layout.vectors;
+    return scan(scan,at,stack_count || layout.vectors ? 16 : 10,initial);
 }
 
 // The bounded target proof cannot see every callee stack access. Require
@@ -1906,7 +1927,7 @@ void observed_calls(const Image &image,FunctionCode &code,FunctionBody &body,U32
             declaration=&local;
         }
         if (declaration->evidence==DebugTypes::EntryEvidence::Absent) return true;
-        if (input.stack[0]) return false;
+        if (input.stack[0] || input.vectors) return false;
         // A compatible, independently checked declaration can support
         // physical input display even if its result is unused or unknown.
         return !declaration->name.empty() && declaration->count==input.count && declaration->widths==input.bits;
@@ -1948,10 +1969,11 @@ void observed_calls(const Image &image,FunctionCode &code,FunctionBody &body,U32
         if (recursive && (!input.resolved || input.unresolved || !input.count ||
             (!input.encoded && (input.bounded_body || input.required || !code.partial.empty())))) continue;
         if (input.count>args.size() || (!input.count && !(input.encoded && input.resolved))) continue;
-        if (!setup && !dwarf && !pdb && definitions.forwards_extra(call,input,*op.direct))
+        if (!setup && !dwarf && !pdb && !input.vectors && definitions.forwards_extra(call,input,*op.direct))
             input.bits[input.count++]=64;
         auto site=prior==code.known_calls.end() ? FunctionCode::KnownCall{} : prior->second;
         site.count=input.count;
+        site.vectors=input.vectors;
         site.entry_read32=0;
         site.observed=true;
         site.prepared=definitions.prepared(call,input,args);
@@ -1991,7 +2013,8 @@ void observed_calls(const Image &image,FunctionCode &code,FunctionBody &body,U32
             if (!fixed) {
                 const auto encoding=call_input_encoding(image,*op.direct);
                 fixed=!encoding.incompatible && encoding.layout && !encoding.layout->optional_object &&
-                    encoding.layout->count==args.size() && encoding.layout->bits==input.bits;
+                    encoding.layout->count==args.size() &&
+                    std::equal(input.bits.begin(),input.bits.end(),encoding.layout->bits.begin());
             }
             return *fixed;
         };
@@ -2000,7 +2023,7 @@ void observed_calls(const Image &image,FunctionCode &code,FunctionBody &body,U32
             !op.remote_label && code.ops.begin()->first==entry && (input.count<args.size() || fixed_bank());
         site.incomplete=(!(fresh && input.caller_trial) && (!input.resolved || input.unresolved)) ||
                         site.inputs!=(1u<<input.count)-1 ||
-                        (input.stack[0] && (!code.bound || open_caller || code.inferred || unwind || recursive)) ||
+                        ((input.stack[0] || input.vectors) && (!code.bound || open_caller || code.inferred || unwind || recursive)) ||
                         (open_caller && !(local_inputs || tail || register_layout || fresh)) ||
                         (input.bounded_body && !bounded_call_preparation(image,code,entry,call));
         if (open_caller) site.forwarded={};
@@ -2014,6 +2037,7 @@ void observed_calls(const Image &image,FunctionCode &code,FunctionBody &body,U32
                 site.incomplete=true;
             else site.stack=input.stack;
         }
+        if (input.vectors && site.incomplete) continue;
         if (!site.inputs && (site.incomplete || setup)) continue;
         const auto leading=setup ? (row.entry_inputs>>update_shift)&3u : 0u;
         site.sequence_setup=setup && (row.entry_inputs>>prefix_shift);
@@ -2046,7 +2070,7 @@ void observed_calls(const Image &image,FunctionCode &code,FunctionBody &body,U32
             }
             const auto reg=full(dst.reg.value);
             const auto pos=std::find(used.begin(),used.end(),reg);
-            if (pos==used.end()) {
+            if (pos==used.end() || (input.vectors&(1u<<(pos-used.begin())))) {
                 site.sequence_setup=true;
                 if (image.sysv_abi() && reg==ZYDIS_REGISTER_RAX) site.incomplete=true;
                 it=std::next(it,group);
@@ -2105,6 +2129,7 @@ void observed_calls(const Image &image,FunctionCode &code,FunctionBody &body,U32
         // An address or observable load keeps its physical expression.
         auto candidates=site.inputs&~assigned;
         if (!site.incomplete && !site.sequence_setup) candidates|=site.inputs&replaceable;
+        candidates&=~input.vectors;
         // An independently checked bare call may use local definitions.
         // An incomplete caller still cannot supply values across edges.
         const bool straight_line=open_caller && (local_inputs || tail) && !site.incomplete &&
@@ -2817,6 +2842,10 @@ std::string render_call_site(const Image &image,const FunctionCode &code,const B
             continue;
         }
         if (!joined.empty()) joined+=compact ? "," : ", ";
+        if (observed && (observed->vectors&(1u<<i))) {
+            joined+=xmm_part({i,physical_width(*observed,i)==32 ? 1u : 3u});
+            continue;
+        }
         if (i<inputs.size() && !inputs[i].empty()) {
             joined+=inputs[i];
             continue;

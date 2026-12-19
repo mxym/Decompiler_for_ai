@@ -235,6 +235,7 @@ struct FunctionCode {
         std::uint8_t bytes=0,words=0;
         std::uint8_t entry_read32=0;
         std::array<std::uint8_t,4> stack{};
+        std::uint8_t vectors=0;
         std::shared_ptr<const Literals> literals;
     };
     std::map<std::uint32_t,KnownCall> known_calls;

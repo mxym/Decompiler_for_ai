@@ -1,4 +1,5 @@
 #include "native_xmm.hpp"
+#include <bit>
 #include <charconv>
 
 namespace dfa::native {
@@ -41,14 +42,15 @@ std::string xmm_part(XmmPart part) {
     return name+"]";
 }
 namespace {
-enum Form { Unknown, Copy, Low, ScalarMove, Binary, Unary, Fma, Packed, Xor, LowHalf, HighHalf, HighToLow, LowToHigh,
-            ShuffleDword, WidenFloat, NarrowFloat };
+enum Form { Unknown, Copy, Low, ScalarMove, Binary, Unary, Fma, CompareMask, Packed, Xor, LowHalf, HighHalf, HighToLow, LowToHigh,
+            ShuffleDword, ShufflePair, UnpackLow, UnpackHigh, WidenFloat, NarrowFloat };
 struct Shape { Form form=Unknown; unsigned low=0,source=0; };
 Shape shape(ZydisMnemonic m,ZydisInstructionCategory cat) {
     switch (m) {
 #define SCALAR(stem, form) case ZYDIS_MNEMONIC_##stem##SS: case ZYDIS_MNEMONIC_V##stem##SS: return {form,1,1}; \
     case ZYDIS_MNEMONIC_##stem##SD: case ZYDIS_MNEMONIC_V##stem##SD: return {form,3,3};
     SCALAR(MOV,ScalarMove)
+    SCALAR(CMP,CompareMask)
     SCALAR(ADD,Binary) SCALAR(SUB,Binary) SCALAR(MUL,Binary) SCALAR(DIV,Binary)
     SCALAR(MAX,Binary) SCALAR(MIN,Binary) SCALAR(SQRT,Unary)
     SCALAR(CVTSI2,Unary)
@@ -75,6 +77,12 @@ Shape shape(ZydisMnemonic m,ZydisInstructionCategory cat) {
     BOTH(MOVHLPS) return {HighToLow,3,12};
     BOTH(MOVLHPS) return {LowToHigh,12,3};
     BOTH(PSHUFD) return {ShuffleDword};
+    BOTH(SHUFPS) return {ShufflePair,1};
+    BOTH(SHUFPD) return {ShufflePair,3};
+    BOTH(UNPCKLPS) BOTH(PUNPCKLDQ) return {UnpackLow,1};
+    BOTH(UNPCKHPS) BOTH(PUNPCKHDQ) return {UnpackHigh,1};
+    BOTH(UNPCKLPD) BOTH(PUNPCKLQDQ) return {UnpackLow,3};
+    BOTH(UNPCKHPD) BOTH(PUNPCKHQDQ) return {UnpackHigh,3};
     BOTH(CVTPS2PD) return {WidenFloat};
     BOTH(CVTPD2PS) return {NarrowFloat};
 #undef BOTH
@@ -117,6 +125,20 @@ XmmWrite xmm_write(const ZydisDecodedInstruction &ins,const ZydisDecodedOperand 
     switch (spec.form) {
     case Copy: copy(last,wanted,wanted); break;
     case Low: copy(last,low,low); w.zero=upper; break;
+    case CompareMask: {
+        // The final operand is a predicate, not the source lane. Legacy
+        // CMPSS/CMPSD preserve the other lanes of their destination.
+        if ((n!=3 && n!=4) || v[last].type!=ZYDIS_OPERAND_TYPE_IMMEDIATE) {
+            w.known=false;
+            break;
+        }
+        copy(arg[n-3],upper,upper);
+        if (low) {
+            w.inputs[arg[n-3]]|=spec.low;
+            w.inputs[arg[n-2]]|=spec.low;
+        }
+        break;
+    }
     case ScalarMove: case Binary: case Unary: case Fma:
         if (spec.form==ScalarMove && n==2 && v[last].type==ZYDIS_OPERAND_TYPE_MEMORY) w.zero=upper;
         else copy(spec.form==Fma ? 0 : first,upper,upper);
@@ -143,6 +165,24 @@ XmmWrite xmm_write(const ZydisDecodedInstruction &ins,const ZydisDecodedOperand 
         for (unsigned i=0;i<4;++i) if (wanted&(1u<<i))
             w.inputs[arg[1]]|=1u<<((v[last].imm.value.u>>(2*i))&3);
         break;
+    case ShufflePair: case UnpackLow: case UnpackHigh: {
+        const bool shuffle=spec.form==ShufflePair;
+        if (v[0].size!=128 || (shuffle && v[last].type!=ZYDIS_OPERAND_TYPE_IMMEDIATE) ||
+            (n!=2+unsigned(shuffle) && n!=3+unsigned(shuffle))) { w.known=false; break; }
+        const auto size=spec.low==3 ? 2u : 1u;
+        const auto a=arg[n-2-unsigned(shuffle)],b=arg[n-1-unsigned(shuffle)];
+        for (unsigned i=0;i<4;++i) if (wanted&(1u<<i)) {
+            const auto element=i/size;
+            if (shuffle) {
+                const auto src=(v[last].imm.value.u>>((2/size)*element))&(4/size-1);
+                w.inputs[i<2 ? a : b]|=1u<<(src*size+i%size);
+            } else {
+                const auto src=(spec.form==UnpackHigh ? 2u : 0u)+element/2*size+i%size;
+                w.inputs[element%2 ? b : a]|=1u<<src;
+            }
+        }
+        break;
+    }
     case WidenFloat:
         w.inputs[last]=(wanted&3 ? 1u : 0u)|(wanted&12 ? 2u : 0u);
         break;
@@ -185,13 +225,21 @@ unsigned xmm_use_lanes(const ZydisDecodedInstruction &ins,const ZydisDecodedOper
         for (unsigned i=0;i<ins.operand_count_visible;++i)
             if (v[i].type==ZYDIS_OPERAND_TYPE_REGISTER && xmm_id(v[i].reg.value)==int(id) &&
                 (v[i].actions&ZYDIS_OPERAND_ACTION_MASK_READ)) return bits ? (bits==32 ? 1 : 3) : spec.low;
-    } else if (spec.form==Binary || spec.form==Unary || spec.form==Fma) {
+    } else if (spec.form==Binary || spec.form==Unary || spec.form==Fma || spec.form==CompareMask) {
         const auto read=xmm_write(ins,v,spec.low);
         for (unsigned i=0;i<ins.operand_count_visible;++i)
             if (read.inputs[i] && v[i].type==ZYDIS_OPERAND_TYPE_REGISTER && xmm_id(v[i].reg.value)==int(id))
                 return read.inputs[i];
     }
     return 15;
+}
+unsigned xmm_scalar_result_bits(const ZydisDecodedInstruction &ins) {
+    const auto spec=shape(ins.mnemonic,ins.meta.category);
+    switch (spec.form) {
+    case ScalarMove: case Binary: case Unary: case Fma: case Low:
+        return spec.low==1 ? 32 : 64;
+    default:return 0;
+    }
 }
 bool xmm_store_copy(const ZydisDecodedInstruction &ins,const ZydisDecodedOperand *ops) {
     if (ins.operand_count_visible!=2 || ops[0].type!=ZYDIS_OPERAND_TYPE_MEMORY ||
@@ -201,6 +249,26 @@ bool xmm_store_copy(const ZydisDecodedInstruction &ins,const ZydisDecodedOperand
 }
 bool xmm_full_copy(const ZydisDecodedInstruction &ins) {
     return shape(ins.mnemonic,ins.meta.category).form==Copy && !masked(ins);
+}
+std::optional<unsigned> xmm_lane_transfer(const ZydisDecodedInstruction &ins,const ZydisDecodedOperand *ops,
+                                          unsigned operand,unsigned sources) {
+    if (masked(ins) || operand>=ins.operand_count_visible || ins.encoding==ZYDIS_INSTRUCTION_ENCODING_EVEX ||
+        ops[0].type!=ZYDIS_OPERAND_TYPE_REGISTER || ops[0].size!=128 || xmm_id(ops[0].reg.value)<0) return {};
+    const auto spec=shape(ins.mnemonic,ins.meta.category);
+    if (spec.form==Copy || spec.form==Xor || (spec.form==Packed && !spec.low)) return sources;
+    if (spec.form!=UnpackLow && spec.form!=UnpackHigh && spec.form!=ShufflePair &&
+        spec.form!=ShuffleDword) return {};
+    unsigned result=0;
+    for (unsigned dest=0;dest<4;++dest) {
+        const auto w=xmm_write(ins,ops,1u<<dest);
+        if (!w.known) return {};
+        const auto use=w.inputs[operand];
+        if (!use) continue;
+        const auto src=unsigned(std::countr_zero(use));
+        const auto origin=(sources>>(src*8))&255;
+        if (origin) result|=(src==dest ? origin : 128u)<<(dest*8);
+    }
+    return result;
 }
 bool xmm_accumulates(const ZydisDecodedInstruction &ins,const ZydisDecodedOperand *ops) {
     const auto form=shape(ins.mnemonic,ins.meta.category).form;

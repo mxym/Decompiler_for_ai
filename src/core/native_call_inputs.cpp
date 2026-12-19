@@ -5,6 +5,7 @@
 #include "native_switch.hpp"
 #include "native_value_bits.hpp"
 #include "native_decode.hpp"
+#include "native_xmm.hpp"
 #include "native_xref_decode.hpp"
 #include "demangle.hpp"
 #include <bit>
@@ -505,12 +506,15 @@ InputEncoding itanium_inputs(View raw,bool sysv,unsigned capacity) {
     // Resolve an outer expansion only when the actual argument pack and the
     // repeated type are both known. Other forms still have machine evidence.
     const auto append=[&](ItaniumSlot slot) {
-        if (slot.type==ItaniumType::Floating || slot.type==ItaniumType::Variadic) incompatible=true;
+        if (slot.type==ItaniumType::Variadic) incompatible=true;
         if (layout.count>=capacity) {
             incompatible=true;
             return;
         }
-        if (slot.type!=ItaniumType::Integer && (slot.type!=ItaniumType::Record || sysv)) missing=true;
+        if (slot.type==ItaniumType::Floating) {
+            if (sysv || !slot.bits) incompatible=true;
+            else layout.floating|=1u<<layout.count;
+        } else if (slot.type!=ItaniumType::Integer && (slot.type!=ItaniumType::Record || sysv)) missing=true;
         layout.bits[layout.count++]=slot.bits;
     };
     for (auto i=first;i<count;++i) {
@@ -544,7 +548,7 @@ InputEncoding itanium_inputs(View raw,bool sysv,unsigned capacity) {
         }
     }
     if (incompatible) return {{},true};
-    if (missing) return {};
+    if (missing) return !sysv && layout.extended_win64() ? InputEncoding{{},true} : InputEncoding{};
     return {layout};
 }
 
@@ -572,12 +576,12 @@ CallInputs gnu_inputs(View name,CallEnd &end) {
     if (!libstdcpp_throw_abi(name).empty()) {
         end=CallEnd::Unwinds;
         const auto layout=itanium_inputs(name,false,4).layout;
-        if (!layout || layout->optional_object ||
+        if (!layout || layout->optional_object || layout->floating ||
             std::any_of(layout->bits.begin(),layout->bits.begin()+layout->count,[](unsigned bits){return !bits;}))
             return {};
         CallInputs result;
         result.count=layout->count;
-        result.bits=layout->bits;
+        std::copy_n(layout->bits.begin(),result.count,result.bits.begin());
         result.resolved=result.encoded=true;
         return result;
     }
@@ -608,12 +612,12 @@ CallInputs gnu_inputs(View name,CallEnd &end) {
     } else return {};
 
     const auto layout=itanium_inputs(name,false,4).layout;
-    if (!layout || !layout->count || layout->optional_object || layout->bits[0]!=64 ||
+    if (!layout || !layout->count || layout->optional_object || layout->floating || layout->bits[0]!=64 ||
         std::any_of(layout->bits.begin(),layout->bits.begin()+layout->count,[](unsigned bits){return !bits;}))
         return {};
     CallInputs result;
     result.count=layout->count;
-    result.bits=layout->bits;
+    std::copy_n(layout->bits.begin(),result.count,result.bits.begin());
     result.resolved=result.encoded=true;
     return result;
 }
@@ -622,8 +626,8 @@ InputEncoding input_encoding(const Image &image,U32 target,View name) {
     if (!image.sysv_abi() && image.vectorcall_entry(target)) return {{},true};
     if (image.is_macho() && name.starts_with("__Z")) name.remove_prefix(1);
     if (name.starts_with("_Z"))
-        return itanium_inputs(name,image.sysv_abi(),image.sysv_abi() ? 6u : 4u);
-    if (name.starts_with('?') && !image.sysv_abi()) return msvc_integer_inputs(name);
+        return itanium_inputs(name,image.sysv_abi(),image.sysv_abi() ? 6u : 8u);
+    if (name.starts_with('?') && !image.sysv_abi()) return msvc_scalar_inputs(name);
     return {};
 }
 
@@ -812,6 +816,7 @@ struct Probe {
     const unsigned extent;
     Budget &budget;
     const unsigned depth;
+    const EncodedInputs *extended;
     const EncodedInputs *layout;
     const bool leaf_only;
     const bool shared_lifetime;
@@ -847,6 +852,16 @@ struct Probe {
         bool unknown_direction=false;
         bool exceptional=false;
         unsigned vector=0;
+        // Per 32-bit lane, a four-bit set of original XMM arguments.
+        // Whole-register copies and lane-wise masks need a later use to
+        // distinguish one scalar from packed data.
+        std::array<U32,16> xmm_origins{};
+        void clobber_volatile_xmm() {
+            // Win64 callees preserve the low 128 bits of XMM6..XMM15,
+            // including when a local handler resumes the caller.
+            std::fill_n(xmm_origins.begin(),6,0u);
+            vector=0;
+        }
         unsigned stored=0;
         // These writes count only when a return alias can be traced.
         unsigned forwarded_stores=0;
@@ -879,6 +894,9 @@ struct Probe {
     unsigned frontier=0;
     unsigned surviving_inputs=0;
     U32 stack_bytes=0;
+    std::array<std::uint8_t,4> scalar_reads{};
+    unsigned scalar_vectors=0,pending_vectors=0;
+    bool has_lane_copies=false;
     unsigned remaining=480;
     bool incomplete=false;
     bool uncertain_flow=false;
@@ -929,7 +947,9 @@ struct Probe {
     Probe(const Image &im,std::span<const std::uint8_t> data,U32 target,unsigned length,Budget &work,
           unsigned level,const EncodedInputs *prototype,bool inferred_leaf,bool lifetime_alias,bool has_handler) :
         image(im),unix_abi(im.sysv_abi()),slots(unix_abi ? std::span<const unsigned>(sysv) : std::span<const unsigned>(win)),
-        bytes(data),base(target),extent(length),budget(work),depth(level),layout(prototype),leaf_only(inferred_leaf),shared_lifetime(lifetime_alias),possible_handler(has_handler) {
+        bytes(data),base(target),extent(length),budget(work),depth(level),
+        extended(!unix_abi && prototype && prototype->extended_win64() ? prototype : nullptr),
+        layout(extended ? nullptr : prototype),leaf_only(inferred_leaf),shared_lifetime(lifetime_alias),possible_handler(has_handler) {
         auto &entry=paths[queued++];
         for (auto reg:slots) initial_args|=1u<<reg;
         if (depth && !unix_abi) untouched=initial_args|(3u<<10);
@@ -1184,6 +1204,10 @@ struct Probe {
         if (unix_abi) return lane;
         if (!(lane&15)) return 0;
         const auto all=lane*0x01010101u;
+        if (ins.encoding==ZYDIS_INSTRUCTION_ENCODING_LEGACY && ins.operand_count_visible==3) {
+            if (ins.mnemonic==ZYDIS_MNEMONIC_CMPSS) return lane;
+            if (ins.mnemonic==ZYDIS_MNEMONIC_CMPSD) return lane*0x101u;
+        }
         if (ins.encoding!=ZYDIS_INSTRUCTION_ENCODING_LEGACY || ins.operand_count_visible!=2) return all;
         // A merge preserves the untouched part without consuming it.
         // A later full-width read must still see any live entry bytes.
@@ -1199,8 +1223,52 @@ struct Probe {
             if (!i && ops[1].type==ZYDIS_OPERAND_TYPE_MEMORY) return all;
             if (!i && !write) return 0;
             return ins.mnemonic==ZYDIS_MNEMONIC_MOVSS ? lane : low;
-        default:return all;
+        default:
+            if (!depth && !layout && write && !i) {
+                const auto changed=xmm_write(ins,ops,15);
+                if (changed.known && changed.affected==1) return lane;
+                if (changed.known && changed.affected==3) return low;
+            }
+            return all;
         }
+    }
+    bool scalar_input(unsigned sources,const Ins &ins,const Operand *ops,unsigned i) {
+        if (unix_abi || depth || layout || ins.encoding==ZYDIS_INSTRUCTION_ENCODING_EVEX ||
+            i>=ins.operand_count_visible) return false;
+        const auto reg=ops[i].reg.value;
+        if (reg<ZYDIS_REGISTER_XMM0 || reg>ZYDIS_REGISTER_XMM15) return false;
+        const auto m=ins.mnemonic;
+        // Legacy scalar register moves read their destination solely to
+        // preserve the high lanes. The write pass retains those origins.
+        if (!i && (m==ZYDIS_MNEMONIC_MOVSS || m==ZYDIS_MNEMONIC_MOVSD)) return true;
+        if ((m==ZYDIS_MNEMONIC_MOVLPS || m==ZYDIS_MNEMONIC_MOVLPD ||
+             m==ZYDIS_MNEMONIC_VMOVLPS || m==ZYDIS_MNEMONIC_VMOVLPD) &&
+            i==1 && ops[0].type==ZYDIS_OPERAND_TYPE_MEMORY) {
+            // Only the low pair reaches this store. An independent low
+            // float may share the pair with locally produced data.
+            if (!(sources&65535)) return true;
+            if (sources&0xfff0) return false;
+            for (auto mask=sources&15;mask;mask&=mask-1)
+                if (scalar_reads[std::countr_zero(mask)]!=32) return false;
+            return true;
+        }
+        // A plain bit transfer does not determine the scalar class. A
+        // compatible declaration can identify a register copy or bitcast.
+        if (!extended && (m==ZYDIS_MNEMONIC_MOVD || m==ZYDIS_MNEMONIC_MOVQ ||
+            m==ZYDIS_MNEMONIC_VMOVD || m==ZYDIS_MNEMONIC_VMOVQ)) return false;
+        const auto parts=xmm_use_lanes(ins,ops,reg-ZYDIS_REGISTER_XMM0);
+        if (parts!=1 && parts!=3) return false;
+        if (sources&(parts==1 ? 0x80u : 0x8080u)) return false;
+        const auto low=sources&15;
+        if (parts==3 && ((sources>>8)&15)!=low) return false;
+        const auto width=parts==1 ? 32u : 64u;
+        for (auto mask=low;mask;mask&=mask-1) {
+            const auto slot=std::countr_zero(mask);
+            if (scalar_reads[slot] && scalar_reads[slot]!=width) return false;
+            scalar_reads[slot]=static_cast<std::uint8_t>(width);
+        }
+        scalar_vectors|=low;
+        return true;
     }
     static bool zero(const Ins &ins,const Operand *ops) {
         if (ins.encoding==ZYDIS_INSTRUCTION_ENCODING_EVEX) return false; // May merge masked lanes.
@@ -1660,6 +1728,7 @@ struct Probe {
         if (m==ZYDIS_MNEMONIC_VZEROUPPER) return true;
         if (m==ZYDIS_MNEMONIC_VZEROALL) {
             s.vector=0;
+            s.xmm_origins={};
             return true;
         }
         if (m==ZYDIS_MNEMONIC_LEAVE) {
@@ -1751,7 +1820,7 @@ struct Probe {
         Value residual;
         const bool load_from_memory=!unix_abi && ins.operand_count_visible==2 && dst>=0 &&
             (m==ZYDIS_MNEMONIC_MOV || m==ZYDIS_MNEMONIC_MOVZX) && ops[1].type==ZYDIS_OPERAND_TYPE_MEMORY;
-        unsigned vector_kill=0;
+        unsigned vector_kill=0,carried_lanes=0;
         for (unsigned i=0;i<ins.operand_count;++i) {
             const auto &op=ops[i];
             if ((copy || home_move.homed) && i==1) continue;
@@ -1774,8 +1843,13 @@ struct Probe {
                     (ops[1-i].type==ZYDIS_OPERAND_TYPE_IMMEDIATE ||
                      (ops[1-i].type==ZYDIS_OPERAND_TYPE_REGISTER && gpr_number(ops[1-i].reg.value)>=0));
                 const auto index=indexed && scalar ? gpr_number(op.mem.index) : -1;
+                const bool scalar_stack_read=!unix_abi && !depth && !layout && !indexed &&
+                    op.mem.base==ZYDIS_REGISTER_RSP && width==64 && (op.size==32 || op.size==64) &&
+                    op.actions==ZYDIS_OPERAND_ACTION_READ && ins.encoding!=ZYDIS_INSTRUCTION_ENCODING_EVEX &&
+                    i && i+1==ins.operand_count_visible && ops[0].type==ZYDIS_OPERAND_TYPE_REGISTER &&
+                    xmm_id(ops[0].reg.value)>=0 && (xmm_scalar_result_bits(ins) || scalar_compare_width(m));
                 if (!memory(s,op,width,m==ZYDIS_MNEMONIC_LEA,!i ? &saved : nullptr,home,
-                            (ins.attributes&ZYDIS_ATTRIB_HAS_LOCK)!=0,scalar,
+                            (ins.attributes&ZYDIS_ATTRIB_HAS_LOCK)!=0,scalar || scalar_stack_read,
                             index<0 ? UINT64_MAX : ~zeros.registers[index])) return false;
             } else if (!clear && !borrow && op.type==ZYDIS_OPERAND_TYPE_REGISTER &&
                        (op.actions&ZYDIS_OPERAND_ACTION_MASK_READ)) {
@@ -1793,9 +1867,24 @@ struct Probe {
                     ((!i && m==ZYDIS_MNEMONIC_PUSH) || (i==1 && m==ZYDIS_MNEMONIC_MOV &&
                         ops[0].type==ZYDIS_OPERAND_TYPE_MEMORY && stack_base(s,ops[0].mem.base)!=no_stack)))
                     continue;
-                if (reg<0 && s.vector && (s.vector&vector_parts(ins,ops,i,false))) {
-                    input_conflict=true;
-                    return false;
+                if (reg<0 && (s.vector || has_lane_copies)) {
+                    auto sources=s.vector&vector_parts(ins,ops,i,false);
+                    const auto x=xmm_id(op.reg.value);
+                    if (has_lane_copies && x>=0 && x<16) sources|=s.xmm_origins[x];
+                    const auto transfer=sources && !unix_abi && !depth && !layout ?
+                        xmm_lane_transfer(ins,ops,i,sources) : std::nullopt;
+                    if (transfer) {
+                        carried_lanes|=*transfer;
+                        // A prior scalar write can leave only the high
+                        // lanes from entry. Keep tracking those lanes, but
+                        // do not open a new low scalar input for them.
+                        has_lane_copies=true;
+                        pending_vectors|=*transfer&15;
+                        if (extended && xmm_full_copy(ins)) scalar_vectors|=*transfer&15;
+                    } else if (sources && !scalar_input(sources,ins,ops,i)) {
+                        input_conflict=true;
+                        return false;
+                    }
                 }
                 if (mask_reads && i<2 && zeros.masks_origins(s,op,zeros.operand(ops[1-i]))) continue;
                 // Logical immediates preserve byte positions. Carry and
@@ -1901,6 +1990,18 @@ struct Probe {
             }
             if (id<0) {
                 if (s.vector) vector_kill|=vector_parts(ins,ops,i,true);
+                if (has_lane_copies) {
+                    const auto x=xmm_id(op.reg.value);
+                    if (x>=0 && x<16) {
+                        auto &origin=s.xmm_origins[x];
+                        if (origin && !i && !carried_lanes) {
+                            const auto effect=xmm_write(ins,ops,15);
+                            if (!effect.known || effect.masked) return false;
+                            for (unsigned j=0;j<4;++j)
+                                if (effect.affected&(1u<<j)) origin&=~(255u<<(j*8));
+                        } else origin=i ? 0 : carried_lanes;
+                    }
+                }
                 continue;
             }
             if (id==4) {
@@ -1997,7 +2098,8 @@ struct Probe {
         pad.flags=ZYDIS_CPUFLAG_DF;
         pad.unknown_direction=false;
         pad.copies=pad.separate=0;
-        pad.vector=pad.preserved=pad.field_result=0;
+        pad.preserved=pad.field_result=0;
+        pad.clobber_volatile_xmm();
         return schedule(pad);
     }
     bool transfer(State &s,const Ins &ins,Operand *ops,bool tail,bool *normal_stop=nullptr) {
@@ -2208,7 +2310,7 @@ struct Probe {
             s.call_results[reg]=0;
             s.narrow_values&=~(1u<<reg);
         }
-        s.vector=0;
+        s.clobber_volatile_xmm();
         s.flags=ZYDIS_CPUFLAG_DF;
         // The "came from a call" bit only guards checks on an encoded
         // return or on the outer query. In an anonymous helper, keep all
@@ -2576,6 +2678,49 @@ struct Probe {
         return true;
     }
 
+    CallInputs scalar_layout(const CallInputs &integer,unsigned observed) const {
+        if (pending_vectors&~scalar_vectors) return {};
+        // Keep an unencoded integer prefix available as partial evidence.
+        // A mixed declaration cannot be shortened into a GPR-only call.
+        const auto fallback=extended || scalar_vectors ? CallInputs{} : integer;
+        const auto positions=observed|scalar_vectors;
+        if (layout || !positions || (observed&scalar_vectors) || (positions&(positions+1)) ||
+            (stack_bytes && positions!=15) || uncertain_flow || !normal_exit || unknown_jump ||
+            open_tail || direct_tail || bounded_callee || self_call || stack_argument_address ||
+            return_storage || indirect_return_storage || (high_reads&~low_reads)) return fallback;
+        if (scalar_vectors && (input_conflict || (!extended && (integer.unresolved&scalar_vectors)))) return {};
+        auto result=integer;
+        result.count=std::bit_width(positions);
+        result.unresolved=0;
+        result.vectors=static_cast<std::uint8_t>(scalar_vectors);
+        unsigned total=result.count;
+        for (unsigned i=0,used=stack_bytes;used;++i,used>>=8) {
+            if (!(used&255)) return fallback;
+            result.stack[i]=static_cast<std::uint8_t>(8*std::bit_width(used&255));
+            ++total;
+        }
+        // Ordinary nested names need not distinguish a static method from
+        // a nonstatic one. Select the shift by the actual positions, then
+        // require agreement on the class and width of every scalar.
+        const unsigned object=extended && extended->optional_object && total==extended->count+1;
+        if (extended && (extended->count+object!=total ||
+            (((extended->floating<<object)&15)!=scalar_vectors))) return {};
+        for (unsigned i=0;i<total;++i) {
+            const auto declared=!extended ? 0u : (object && !i ? 64u : extended->bits[i-object]);
+            if (scalar_vectors&(1u<<i)) {
+                const auto bits=scalar_reads[i] ? scalar_reads[i] : declared;
+                if (!bits || (declared && declared!=bits)) return {};
+                result.bits[i]=bits;
+            } else {
+                const auto bits=i<4 ? result.bits[i] : result.stack[i-4];
+                if (declared && ((bits>declared && !(declared<32 && bits==32)) ||
+                                 (i>=4 && bits<declared))) return {};
+            }
+        }
+        result.resolved=!input_conflict;
+        return result;
+    }
+
     InputProbe run() {
         const auto summary=[&](CallInputs inputs={}) {
             // Opaque callees make the input frontier incomplete, but a
@@ -2631,23 +2776,8 @@ struct Probe {
                 observed|=1u<<i;
             } else if (frontier&(1u<<reg)) result.unresolved|=1u<<i;
         }
-        if (!depth && stack_bytes) {
-            // Never collapse a partially established stack layout to the
-            // register prefix. A missing slot can also be a different class.
-            if (unix_abi || layout || observed!=15 || uncertain_flow ||
-                !normal_exit || unknown_jump || open_tail || direct_tail || bounded_callee || self_call ||
-                stack_argument_address || return_storage || indirect_return_storage || (high_reads&~low_reads))
-                return summary(result);
-            auto extended=result;
-            for (unsigned i=0,used=stack_bytes;used;++i,used>>=8) {
-                if (!(used&255)) return summary(result);
-                extended.stack[i]=static_cast<std::uint8_t>(8*std::bit_width(used&255));
-            }
-            // Passing a home address to another routine can leave the
-            // full layout open even though individual reads are certain.
-            extended.resolved=!input_conflict;
-            return summary(extended);
-        }
+        if (!depth && !unix_abi && (stack_bytes || extended || scalar_vectors || pending_vectors))
+            return summary(scalar_layout(result,observed));
         // Keep these reads for the current call's physical display.
         // Recursive transfers keep only the storage and return-alias facts.
         if (self_call && (!independent_return || uncertain_flow || input_conflict || unknown_jump ||
@@ -2831,6 +2961,7 @@ InputProbe inspect(const Image &image,U32 target,Budget &budget,unsigned depth) 
     if (encoding.incompatible) return {};
     const auto &layout=encoding.layout;
     const bool shared=!raw->alternate.empty();
+    if (!image.sysv_abi() && layout && layout->extended_win64() && (depth || shared)) return {};
     if (shared && !layout) return {};
 
     const auto bytes=image.at(target,true);
@@ -2992,7 +3123,10 @@ InputProbe inspect(const Image &image,U32 target,Budget &budget,unsigned depth) 
 
 InputEncoding call_input_encoding(const Image &image,U32 target) {
     const auto name=linkage_name(image,target);
-    return name ? input_encoding(image,target,name->primary) : InputEncoding{{},true};
+    auto result=name ? input_encoding(image,target,name->primary) : InputEncoding{{},true};
+    // Callers of this interface only project register-only integers.
+    if (!image.sysv_abi() && result.layout && result.layout->extended_win64()) return {{},true};
+    return result;
 }
 
 struct Image::InputSummaries {
@@ -3011,18 +3145,23 @@ CallInputs call_inputs(const Image &image,U32 target) {
     constexpr unsigned bounded_marker=63,win_trial=16;
     // Four Win64 base-five digits fit in ten bits. The full fourteen
     // bits are needed by System V and remain unchanged there.
-    constexpr unsigned win_closed_stack=1u<<13,win_stack_layout=5;
+    constexpr unsigned win_closed_stack=1u<<13,win_scalar_layout=5;
     if ((memo>>32)==target) {
         CallInputs result;
         result.count=memo&7;
-        if (!image.sysv_abi() && result.count==win_stack_layout) {
-            // A proven stack suffix has no unresolved or declared slots.
-            // Reuse those twelve bits for another four base-five digits.
-            result.count=4;
+        if (result.count==win_scalar_layout && !image.sysv_abi()) {
+            // Scalar layouts have no unresolved or required slots. The
+            // register classes and stack suffix fit in the same cache cell.
+            result.count=0;
+            result.vectors=(memo>>13)&15;
+            result.closed_stack=(memo>>28)&1;
             result.resolved=(memo>>29)&1;
             auto widths=(memo>>3)&1023,stack=(memo>>17)&1023;
             for (unsigned i=0;i<4;++i,widths/=5,stack/=5) {
-                result.bits[i]=4u<<(widths%5);
+                if (widths%5) {
+                    result.count=i+1;
+                    result.bits[i]=4u<<(widths%5);
+                }
                 result.stack[i]=stack%5 ? static_cast<std::uint8_t>(4u<<(stack%5)) : 0;
             }
             return result;
@@ -3066,14 +3205,14 @@ CallInputs call_inputs(const Image &image,U32 target) {
     unsigned widths=0;
     for (unsigned i=result.count;i;--i)
         widths=5*widths+(result.bits[i-1] ? std::countr_zero(result.bits[i-1])-2 : 0);
-    if (result.stack[0]) {
+    if (result.stack[0] || result.vectors) {
         unsigned stack=0;
         for (unsigned i=4;i;--i) {
             const auto bits=result.stack[i-1];
             stack=5*stack+(bits ? std::countr_zero(bits)-2 : 0);
         }
-        word.store((std::uint64_t(target)<<32)|win_stack_layout|(widths<<3)|(stack<<17)|
-                   (unsigned(result.resolved)<<29),
+        word.store((std::uint64_t(target)<<32)|win_scalar_layout|(widths<<3)|(unsigned(result.vectors)<<13)|(stack<<17)|
+                   (unsigned(result.closed_stack)<<28)|(unsigned(result.resolved)<<29),
                    std::memory_order_relaxed);
         return result;
     }

@@ -75,6 +75,10 @@ def check_xmm(path, query, session):
     volatile,saved=session(f"origin {end:x},xmm0.f64\norigin {end:x},xmm6.f64\n")
     assert "callee result unresolved" in volatile["scope"] and "assumes Win64 callee-save" in saved["scope"]
     end=install("0f c6 c1 1b")
+    shuffled=source(end,"xmm0")
+    assert "xmm0[64..127], xmm1.f64" in str(shuffled) and "unresolved" not in shuffled["scope"],shuffled
+    # PSHUFB uses a runtime permutation, unlike SHUFPS with an immediate.
+    end=install("66 0f 38 00 c1")
     assert "vector inputs unresolved" in source(end,"xmm0")["scope"]
     # A long unrolled sum retains both original endpoints and the initial
     # definition. A different instruction in the middle starts a new run.
