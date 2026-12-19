@@ -77,6 +77,45 @@ def copied_selector(exe, root):
     inspect(invalid, "none")
 
 
+def retry_default(exe, root):
+    # Hoist the table, test an outer exit, then retry that exit on JA.
+    # The selector load can use memory or a zero-extended register.
+    path = root / "retry.exe"
+    for guard, index in (("83 3b 01", "8b 03"), ("83 f9 01", "89 c8")):
+        for branch, case, valid in (
+                ("f6", "31 c0 c3", True),
+                ("f6", "eb d8", True),              # retry from a case too
+                ("f6", "45 31 c0 eb d5", False),    # case clobbers the hoisted base
+                ("f6", "eb e2", False),             # bypass the check on a back edge
+                ("f7", "31 c0 c3", False),          # middle of TEST
+                ("01", "31 c0 c3", False)):         # middle of the selector load
+            data = fixture()
+            emit(data, 0, "4c 8d 05 f9 0f 00 00 48 89 d3 45 85 c9 74 70 "
+                 f"{guard} 77 {branch} {index} 49 63 04 80 4c 01 c0 ff e0")
+            emit(data, 0x30, case)
+            emit(data, 0x40, "b8 07 00 00 00 c3")
+            struct.pack_into("<ii", data, 0x400, 0x1030-0x2000, 0x1040-0x2000)
+            path.write_bytes(data)
+            raw = subprocess.check_output([exe, path, "--session", "--gpu=off"],
+                input=b"xref 1040 32\nfunction-asm entry 64\nexplain entry 64\nxref 1040 32\n",
+                env=dict(os.environ, DFA_CACHE=str(root / "cache")), timeout=20)
+            refs, listing, view, again = map(json.loads, raw.splitlines())
+            assert refs == again, refs
+            hits = [r["rva"] for r in refs["lines"] if r["text"] == "indirect-jump"]
+            # A separate register-value walk can already prove both
+            # targets on the initial ECX path. It cannot prove a memory
+            # reload, or rescue a branch into an instruction interior.
+            known = valid or (index == "89 c8" and branch == "f6")
+            assert hits == ([0x101d] if known else []), (guard, branch, case, refs)
+            if not valid:
+                assert "partial" in listing["scope"], listing
+            assert ("switch (" in str(view["lines"])) == valid, view
+            if valid:
+                assert "default:+0x100a" in str(view["lines"]), view
+                assert "partial" not in listing["scope"], listing
+                assert {0x100a, 0x1030, 0x1040} <= {r["rva"] for r in listing["lines"]}
+
+
 def sibling_tables(exe, root):
     # Separate incoming bounds, separate table bases. All five dispatches
     # normally end at the same two terminal instructions. The third table
@@ -110,6 +149,7 @@ def sibling_tables(exe, root):
 def run(exe, root):
     sibling_tables(exe, root)
     copied_selector(exe, root)
+    retry_default(exe, root)
     path = root / "loops.exe"
 
     def check(data, valid=True, interrupt=False):

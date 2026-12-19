@@ -465,12 +465,13 @@ std::string checked_memory_index(Window w,int compare,const Bits &index,unsigned
 // GCC can hoist the table address into a callee-saved register before the
 // dispatch loop. Establish one entry path; alternate entrances stay partial.
 std::optional<Instruction> entry_base(const Image &image, std::uint32_t start, std::uint32_t load,
-                                      ZydisRegister base) {
+                                      ZydisRegister base,std::uint32_t required_start=0) {
     const auto fn=image.function_range(load);
     if (!fn || fn->first!=start) return {};
     std::optional<Instruction> definition;
     NoReturnCalls exits(image);
     for (auto ip=start; ip<load;) {
+        if (ip==required_start) required_start=0;
         const auto bytes=image.at(ip,true);
         ZydisDecodedInstruction ins;
         ZydisDecodedOperand ops[ZYDIS_MAX_OPERAND_COUNT];
@@ -495,7 +496,7 @@ std::optional<Instruction> entry_base(const Image &image, std::uint32_t start, s
         }
         ip=after;
     }
-    return definition;
+    return required_start ? std::nullopt : definition;
 }
 
 // A worklist pops from the back. Keeping the last case that names each
@@ -1242,7 +1243,17 @@ std::optional<SwitchTable> resolve(const Image &image, Window w, std::uint32_t s
         if (!count) return {};
     }
     const auto after=std::int64_t(w[jump].ip)+w[jump].length;
-    if (origin<0 || origin>=image.pe.image_size || (otherwise && *otherwise>first && *otherwise<after)) return {};
+    if (origin<0 || origin>=image.pe.image_size) return {};
+    const bool retry_default=otherwise && *otherwise>first && *otherwise<after;
+    if (retry_default) {
+        // The default may retry an outer loop between the hoisted LEA
+        // and the selector check. It must enter on a real instruction,
+        // before every selector dependency, and preserve the same base.
+        if (!relative32 || !same_base || remap || computed || *otherwise>=selector_begin ||
+            selector_begin-start>switch_entry_window) return {};
+        const auto lea=entry_base(image,start,selector_begin,base,*otherwise);
+        if (!lea || lea->ip!=first) return {};
+    }
     auto readable=[&](std::int64_t at,unsigned size) {
         return at>=0 && at+size<=image.pe.image_size && (at>=after || at+size<=first) &&
             (!otherwise || *otherwise<at || *otherwise>=at+size) &&
@@ -1277,14 +1288,14 @@ std::optional<SwitchTable> resolve(const Image &image, Window w, std::uint32_t s
     out.prefix=prefix;
     out.table_load=v.ip;
     out.remap_load=remap ? bound_ip : 0;
-    out.partial_paths=prefix || needs_base_proof || needs_bound_proof || shared_origin.has_value();
+    out.partial_paths=prefix || needs_base_proof || needs_bound_proof || shared_origin.has_value() || retry_default;
     // For a nonlocal selector, check both the base and the whole
     // index again after adding back edges from the newly found arms.
     if (shared_origin && view==SwitchView::Cases)
         out.loop=SwitchTable::Loop{computed ? bound_ip : selector_begin,bound_ip,*shared_origin,
             static_cast<unsigned>(ZydisRegisterGetId(selector_reg)),static_cast<unsigned>(ZydisRegisterGetId(base))};
     const bool hoisted=needs_base_proof || (first<selector_begin && selector_begin<v.ip);
-    if (view==SwitchView::Cases && width==4 && !remap && same_base && (computed || same_selector || hoisted))
+    if ((view==SwitchView::Cases || retry_default) && width==4 && !remap && same_base && (computed || same_selector || hoisted))
         out.loop=SwitchTable::Loop{hoisted && !computed && !same_selector ? selector_begin : v.ip,v.ip,
             static_cast<std::uint32_t>(*anchor),
             static_cast<unsigned>(ZydisRegisterGetId(mem.mem.index)),static_cast<unsigned>(ZydisRegisterGetId(base))};
@@ -1294,7 +1305,8 @@ std::optional<SwitchTable> resolve(const Image &image, Window w, std::uint32_t s
     // Sorting the destinations first would lose the selector associated
     // with each arm, especially when several slots share one destination.
     const bool verify_slots=computed && !needs_bound_proof;
-    if (view==SwitchView::Cases || verify_slots) out.targets.reserve(count);
+    const bool ordered=view==SwitchView::Cases || verify_slots || retry_default;
+    if (ordered) out.targets.reserve(count);
     std::vector<std::uint32_t> starts;
     starts.reserve(std::min(count,256u));
     std::array<std::uint32_t,64> recent;
@@ -1323,7 +1335,7 @@ std::optional<SwitchTable> resolve(const Image &image, Window w, std::uint32_t s
                     ++groups;
                 }
             }
-            if (view==SwitchView::Cases || verify_slots) out.targets.push_back(ip);
+            if (ordered) out.targets.push_back(ip);
             auto &cached=recent[(ip^(ip>>7))%recent.size()];
             if (cached!=ip) { cached=ip; starts.push_back(ip); }
         }
@@ -1407,6 +1419,16 @@ std::optional<SwitchTable> resolve(const Image &image, Window w, std::uint32_t s
     // An xref row cannot express a condition on which copy reached
     // the load. Leave unclosed relative tables in the local case view.
     if (view==SwitchView::Destinations && separate && !fixed && out.possible()) return {};
+    if (view==SwitchView::Destinations && retry_default) {
+        // Check every case back edge before publishing a reverse edge.
+        // The index keeps distinct targets, so do this before deduplication.
+        std::map<std::uint32_t,SwitchTable> tables;
+        auto &pending=tables.emplace(w[jump].ip,std::move(out)).first->second;
+        std::string partial;
+        switch_coverage(image,tables,partial,start,w[jump].ip);
+        if (pending.possible() || !partial.empty()) return {};
+        out=std::move(pending);
+    }
     if (view==SwitchView::Destinations) out.targets=std::move(starts);
     else group_aliases(out,starts);
     return out;

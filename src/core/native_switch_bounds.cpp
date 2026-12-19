@@ -1466,6 +1466,17 @@ std::optional<SwitchBound> walk_once(const Image &image,std::uint32_t start,std:
                 update(taken,image,ip,ins,ops,calls);
                 if (refine(taken,ins.mnemonic,true)) {
                     if (!closing) checked_entry(dest,s,taken);
+                    else {
+                        // A standalone xref proof can run before the caller
+                        // has seen all back edges. No direct edge may skip
+                        // the local selector proof or jump past the load.
+                        const auto target=static_cast<std::uint32_t>(dest);
+                        for (auto it=known->lower_bound(target);it!=known->end() &&
+                             it->first-target<=switch_entry_window;++it) {
+                            const auto &t=it->second;
+                            if (t.possible() && t.loop && target>t.loop->header) return {};
+                        }
+                    }
                     enqueue(static_cast<std::uint32_t>(dest),taken,dest<=ip);
                 }
             } else {
