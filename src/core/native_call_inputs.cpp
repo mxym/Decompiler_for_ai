@@ -2998,11 +2998,12 @@ InputProbe inspect(const Image &image,U32 target,Budget &budget,unsigned depth) 
                 inferred_leaf,shared,possible_handler);
     auto result=probe.run();
     bool reusable=true;
-    // If a helper runs out of local states, its bounded prefix can
-    // block the parent even after every ordinary exit in the parent
-    // was checked. Finish the helper with the same known children.
-    // Do not open a second tree or consume a sibling's allowance.
-    if (depth==1 && !image.sysv_abi() && result.inputs.bounded_body && probe.exhausted &&
+    // A nested helper can spend the shared allowance before a short
+    // outer function reaches its last return. Finish a bounded helper
+    // or the interrupted root using only children already checked in
+    // this tree. Do not open another tree or spend a sibling's budget.
+    if ((depth==1 || (!depth && !budget.instructions)) && !image.sysv_abi() &&
+        result.inputs.bounded_body && probe.exhausted &&
         !probe.input_conflict && !probe.rejected_flow && !probe.inconsistent_decode &&
         previous_dependencies!=budget.dependencies && !layout && n==extent && !inferred_leaf) {
         Budget local{nullptr};

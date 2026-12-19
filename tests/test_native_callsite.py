@@ -1135,19 +1135,23 @@ def check_predecessor_preparation_budget(exe, root):
         brief, = run(exe,path,["explain 1020 40"])
         assert "call +0x1010 -> Bill::subtotal" in text(brief) and "subtotal(" not in text(brief), brief
 
-    # Forty-two later candidates consume the remainder of the original
-    # allowance in the worst case. Their ordinary proof stays available.
-    fixture(following=42)
-    brief, = run(exe,path,["explain 1020 256"])
-    assert "call +0x1010 -> Bill::subtotal" in text(brief) and line not in text(brief), brief
-    assert text(brief).count("subtotal(rbx) /* +0x1010 */")==42, brief
+    # Formerly 42 later candidates reserved the entire remaining budget.
+    # The first call keeps its proof or its conflict independently of them.
+    for extra in ("", "ba 37000000"):
+        call = fixture(extra, following=42)
+        brief, focus = run(exe,path,["explain 1020 256", f"explain call:rva:{call:x}"])
+        for answer in (brief, focus):
+            assert (line in text(answer)) == (not extra), answer
+            assert ("call +0x1010 -> Bill::subtotal" in text(answer)) == bool(extra), answer
+        assert text(brief).count("subtotal(rbx) /* +0x1010 */")==42, brief
 
-    # An unencoded callee can use surplus work too, but all incoming
+    # An unencoded callee can use the same work, but all incoming
     # paths must exclude both a spare GPR and an outgoing stack slot.
     for extra in ("", "48 89 fa", "c7 44 24 20 37000000"):
-        fixture(extra, encoded=False)
-        brief, = run(exe, path, ["explain 1020 40"])
-        assert ("subtotal(rcx)" in text(brief)) == (not extra), brief
+        for following in (0, 50):
+            fixture(extra, following=following, encoded=False)
+            brief, = run(exe, path, ["explain 1020 80"])
+            assert ("subtotal(rcx)" in text(brief)) == (not extra), brief
 
 
 def check_indexed_call_evidence(exe, root):

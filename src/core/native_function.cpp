@@ -1844,7 +1844,19 @@ NativeAnswer assembly_page(const ZydisFormatter &fmt, const Image &image, const 
         const auto &[ip, op] = *it;
         std::string text;
         if (operands) {
-            text = instruction_text(fmt, image, ip, op, compact);
+            // Explain can choose an instruction listing for a vector-heavy
+            // body. Keep a proven call signature there too. Do not fold
+            // setup instructions into it or change the assembly command.
+            if (compact && op.ins.mnemonic==ZYDIS_MNEMONIC_CALL && op.direct && op.ins.length==5) {
+                const auto site=code.known_calls.find(ip);
+                if (site!=code.known_calls.end() && site->second.observed && site->second.count &&
+                    !site->second.incomplete && !site->second.sequence_setup) {
+                    BodyRow call{ip,BodyRowKind::ForwardCall};
+                    call.op=&op;
+                    text=render_call_site(image,code,call,true,statement,update_expression);
+                }
+            }
+            if (text.empty()) text=instruction_text(fmt,image,ip,op,compact);
         } else {
             FunctionOp visible;
             visible.direct = op.direct;

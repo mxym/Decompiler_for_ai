@@ -403,6 +403,18 @@ def check_helper_budget(exe, path):
         view = pe_call(exe, path, helpers + [body], "48 89 d9", slots=(dest, entry))
         assert (f"sub_{dest:x}(rbx)" in view) == valid, (tail, view)
 
+    # A short return on one edge used to suppress the retry on the long
+    # edge, where the helper work interrupts the parent. A prior indirect
+    # call makes the caller unsuitable for the bounded-prefix shortcut.
+    guard = bytes.fromhex("48 83 ec 28 8b 01 31 d2 45 31 c0 45 31 c9 85 c0 75 05") + end
+    for helper in targets[:-1]:
+        guard += direct(0xe8, dest+len(guard), helper)
+    for tail, valid in ((end, True), (bytes.fromhex("8b 44 24 50") + end, False), (b"\x0f", False)):
+        body = guard + tail
+        entry = dest + (len(body)+15)//16*16
+        view = pe_call(exe, path, helpers + [body], "ff d0 48 89 d9", slots=(dest, entry))
+        assert (f"sub_{dest:x}(rbx)" in view) == valid, (tail, view)
+
     # The second input is copied aside, then forwarded in RCX only
     # after several distinct callees. Its final consumer must read it.
     read = bytes.fromhex("8b 01 c3")
@@ -419,6 +431,26 @@ def check_helper_budget(exe, path):
         entry = dest + (len(wrapper) + 15) // 16 * 16
         view = pe_call(exe, path, helpers + [wrapper], "48 89 f9 48 89 f2 49 89 d8", slots=(dest, entry))
         assert (f"sub_{dest:x}(rdi,rdx=rsi,rbx)" in view) == valid, (last, view)
+
+
+def check_explained_assembly(exe, path):
+    frame = bytes.fromhex("48 83 ec 28")
+    # An instruction-oriented explanation keeps one row per instruction.
+    # The manual instruction view remains available before and afterwards.
+    moves = bytes.fromhex("f2 0f 10 f7") * 5
+    site = 0x1010 + len(frame) + len(moves)
+    code = frame + moves + direct(0xe8, site, 0x1000) + moves + bytes.fromhex("48 83 c4 28 c3")
+    binary, entries = program([bytes.fromhex("8b 01 c3"), code])
+    assert entries == [0x1000, 0x1010]
+    struct.pack_into("<I", binary, 0x98+16, entries[1])
+    path.write_bytes(binary)
+    raw, focused, whole, again = run(exe, path, ["function-asm 1010 20", f"explain call:rva:{site:x}",
+                                                "explain 1010 20", "function-asm 1010 20"])
+    assert raw == again and "sub_1000(" not in text(raw)
+    assert any(row["rva"] == site and "call +0x1000" in row["text"] for row in raw["lines"]), raw
+    assert "sub_1000(rcx)" in text(focused) and "sub_1000(rcx)" in text(whole), (focused, whole)
+    if whole["scope"].startswith("assembly"):
+        assert len(text(whole).splitlines()) == len(raw["lines"]), whole
 
 
 def check_local_buffers(exe, path):
@@ -1910,6 +1942,7 @@ if __name__ == "__main__":
         check_stack_arguments(exe, root / "physical-stack.dll")
         check_stack_forwarding(exe, root / "stack-forward.dll")
         check_helper_budget(exe, root / "helper-budget.dll")
+        check_explained_assembly(exe, root / "explained-assembly.dll")
         check_local_buffers(exe, root / "buffers.dll")
         check_reconverging_values(exe, root / "diamonds.dll")
         check_anonymous_recursion(exe, root / "anonymous.dll")
