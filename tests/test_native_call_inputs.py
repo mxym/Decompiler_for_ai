@@ -2164,6 +2164,73 @@ def check_stack_probe(exe, path):
         assert ("entry rcx" in text(first)) == (off == 0), (off, first)
         assert (size["lines"][0]["rva"] == 0x1040) == (off == 0), (off, size)
 
+    # A thread-limit probe has no pushes. The two scratch registers,
+    # the loop edges and the caller's unwind allocation all have to agree.
+    # Address the final slot through a biased RBP defined before the SUB.
+    guard = bytes.fromhex(
+        "4883ec10 4c891424 4c895c2408 4d31db 4c8d542418 4929c2 4d0f42d3 "
+        "654c8b1c2510000000 4d39da 7316 664181e200f0 "
+        "4d8d9b00f0ffff 41c60300 4d39da 75f0 4c8b1424 4c8b5c2408 4883c410 c3")
+    target = 0x1000 + (len(guard) + 15) // 16 * 16
+    head = bytes.fromhex("55 488dac24e0f0ffff b820100000")
+    probe_site = target + len(head)
+    head += direct(0xe8, probe_site, 0x1000) + bytes.fromhex("4829c4")
+    cookie = bytes.fromhex("488b0570000000 4833c4 488985100f0000")
+    body = head + cookie + bytes.fromhex(
+        "8b85500f0000 0301 03c2 4401c0 4401c8 4881c420100000 5d c3")
+    entry = target + (len(body) + 15) // 16 * 16
+    setup = bytes.fromhex("4883ec38 c7442420 09000000 4889d9 ba04000000 41b803000000 41b902000000")
+    caller = setup + direct(0xe8, entry + len(setup), target) + bytes.fromhex("4883c438 c3")
+    data, offsets = program([guard, body, caller])
+    assert offsets == [0x1000, target, entry]
+    struct.pack_into("<I", data, 0x98 + 16, entry)
+    size, rva, raw, table = struct.unpack_from("<IIII", data, section + 8)
+    info = bytes([1, len(head + cookie), 3, 0, len(head), 1, 4, 2, 1, 0x50, 0, 0])
+    struct.pack_into("<III", data, section + 8, size + len(info), rva, raw + len(info))
+    struct.pack_into("<I", data, table + 12 + 8, rva + size)
+    for ref, pos, value in (
+            ("", 0, 0), ("654c8b1c25", 0, 0x64), ("654c8b1c25", 5, 0x18),
+            ("7316", 1, 0x17), ("75f0", 1, 0xf1), ("41c60300", 2, 0x02),
+            ("4c8b5c2408", 4, 0), ("4883c410", 3, 8), ("4929c2", 2, 0xc1),
+            ("488dac24", 2, 0xa4), ("b820100000", 1, 0x28), ("4833c4", 1, 0x31)):
+        sample = data + info
+        if ref:
+            sample[sample.index(bytes.fromhex(ref), 0x200) + pos] = value
+        path.write_bytes(sample)
+        reply, source = run(exe, path, [f"explain {entry:x}", f"origin {probe_site+5:x},rcx"])
+        assert (f"sub_{target:x}(" in text(reply)) == (not ref), (ref, pos, reply)
+        assert ("entry rcx" in text(source)) == (not ref), (ref, pos, source)
+
+    # The last byte belongs to a chained region. A pre-allocation
+    # register save and SUB share the same unwind offset in the root.
+    early = bytes.fromhex("48895c2408 55 488dac24e0f0ffff b820100000")
+    probe_site = target + len(early)
+    early += direct(0xe8, probe_site, 0x1000) + bytes.fromhex("4829c4")
+    alternate = early + body[len(head):]
+    entry = target + (len(alternate) + 15) // 16 * 16
+    caller = setup + direct(0xe8, entry + len(setup), target) + bytes.fromhex("4883c438 c3")
+    data, _ = program([guard, alternate, caller])
+    struct.pack_into("<I", data, 0x98 + 16, entry)
+    size, rva, _, table = struct.unpack_from("<IIII", data, section + 8)
+    info = bytes([1, len(early + cookie), 5, 0, len(early), 0x34, 6, 2,
+                  len(early), 1, 4, 2, 6, 0x50, 0, 0])
+    split = target + len(early + cookie) + 6
+    primary = struct.pack("<III", target, split, rva + size + 12)
+    child = struct.pack("<III", split, target + len(alternate), rva + size + 12 + len(info))
+    data[table+12:table+24] = primary + child
+    data += info + bytes.fromhex("21000000") + primary
+    struct.pack_into("<I", data, 0x98 + 140, size + 12)
+    struct.pack_into("<I", data, section + 8, len(data) - table)
+    struct.pack_into("<I", data, section + 16, len(data) - table)
+    for valid in (True, False):
+        sample = bytearray(data)
+        if not valid:
+            sample[table + size + 12 + 10] ^= 1
+        path.write_bytes(sample)
+        reply, source = run(exe, path, [f"explain {entry:x}", f"origin {probe_site+5:x},rcx"])
+        assert (f"sub_{target:x}(" in text(reply)) == valid, (valid, reply)
+        assert ("entry rcx" in text(source)) == valid, (valid, source)
+
 
 def check_joined_kills(exe, path):
     # The branch after the join chooses two different ways to kill EDX.

@@ -100,7 +100,8 @@ struct Image {
     std::optional<std::uint32_t> preceding_runtime_end(std::uint32_t rva) const;
     bool runtime_start(std::uint32_t rva,std::pair<std::uint32_t,std::uint32_t> &interior) const;
     struct StackAllocation { std::uint32_t begin, body, end, bytes, probe_call=0; };
-    std::optional<StackAllocation> fixed_stack_allocation(std::uint32_t call) const;
+    // An in-prologue request must identify the verified probe call itself.
+    std::optional<StackAllocation> fixed_stack_allocation(std::uint32_t call,bool at_probe=false) const;
     struct FrameOp {
         enum Kind { Push, Allocate, Save, SaveXmm, SetFrame } kind;
         unsigned end, reg, value; // Instruction end, register id, byte count or slot relative to the final RSP.

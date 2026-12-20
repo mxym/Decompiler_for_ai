@@ -124,7 +124,7 @@ struct FixedLayout {
     RuntimeRow row;
     unsigned prologue,alloc_end,bytes;
 };
-enum class FrameCheck { Ordinary, Standalone, Cleanup, Cold, Primary };
+enum class FrameCheck { Ordinary, Standalone, Cleanup, Cold, Primary, Probe };
 std::optional<FixedLayout> fixed_layout(const Image &image,std::uint32_t site,std::span<const Image::FrameOp> proof,
                                         FrameCheck check=FrameCheck::Ordinary) {
     const bool standalone=check==FrameCheck::Standalone;
@@ -150,7 +150,7 @@ std::optional<FixedLayout> fixed_layout(const Image &image,std::uint32_t site,st
         (empty && (site!=row.begin || info[0]!=1 || info[2])) ||
         !unwind_info(image,row).valid) return {};
     if (proof.empty()) {
-        if (cold || site-row.begin<info[1] || (standalone && info[0]!=1)) return {};
+        if (cold || (check!=FrameCheck::Probe && site-row.begin<info[1]) || (standalone && info[0]!=1)) return {};
     } else {
         if (row.begin!=site || info[1]>row.end-row.begin || proof.size()>19) return {};
         const bool handler=(info[0]>>3)!=0;
@@ -179,10 +179,10 @@ std::optional<FixedLayout> fixed_layout(const Image &image,std::uint32_t site,st
         const auto *entry=info.data()+4+2*i++;
         const unsigned end=entry[0], op=entry[1]&15, arg=entry[1]>>4;
         // Save records can share the end of SUB in an MSVC prologue.
-        // For an exception exit we need only the handler and allocation,
-        // never stack coordinates derived from such a coalesced record.
+        // Exception exits and allocation probes only need the size,
+        // never stack coordinates derived from a coalesced record.
         const bool save=op==4 || op==5 || op==8 || op==9;
-        const bool coalesced=standalone && previous_save && (save || op==1 || op==2);
+        const bool coalesced=(standalone || check==FrameCheck::Probe) && previous_save && (save || op==1 || op==2);
         if ((!end)!=cold || end>previous || (end==previous && proof.empty() && !coalesced)) return {};
         previous=end;
         previous_save=save;
@@ -302,14 +302,14 @@ bool Image::matches_cold_frame(std::uint32_t site,const RuntimePiece &cold) cons
 // A bounded lookup for a fixed Win64 frame when the caller's entry lies
 // outside the local history. Corroborate its allocation against the actual
 // prologue. Saved registers above the allocation are excluded from the span.
-std::optional<Image::StackAllocation> Image::fixed_stack_allocation(std::uint32_t call) const {
-    const auto layout=fixed_layout(*this,call,{});
+std::optional<Image::StackAllocation> Image::fixed_stack_allocation(std::uint32_t call,bool at_probe) const {
+    const auto layout=fixed_layout(*this,call,{},at_probe ? FrameCheck::Probe : FrameCheck::Ordinary);
     if (!layout) return {};
     const auto &[row,prologue,alloc_end,bytes]=*layout;
     const auto raw=at(row.begin,true);
     if (raw.size()<prologue || !contiguous_code(row.begin,prologue)) return {};
     const auto code=raw.first(prologue);
-    bool matched=false,loaded_size=false,probed=false;
+    bool matched=false,loaded_size=false,probed=false,saved_rbp=false;
     std::uint32_t probe_call=0;
     for (unsigned off=0;off<code.size();) {
         ZydisDecodedInstruction ins;
@@ -329,6 +329,19 @@ std::optional<Image::StackAllocation> Image::fixed_stack_allocation(std::uint32_
                 ZydisRegisterGetLargestEnclosing(ZYDIS_MACHINE_MODE_LONG_64,ops[0].reg.value)==ZYDIS_REGISTER_RSP) return {};
         } else if (ins.mnemonic==ZYDIS_MNEMONIC_PUSH) {
             if (ins.operand_width!=64 || ops[0].type!=ZYDIS_OPERAND_TYPE_REGISTER || !win64_nonvolatile_gpr(ops[0].reg.value)) return {};
+            saved_rbp|=ops[0].reg.value==ZYDIS_REGISTER_RBP;
+        } else if (ins.mnemonic==ZYDIS_MNEMONIC_LEA) {
+            // The compiler can establish a biased base before the
+            // allocation. Only the verified SUB establishes the size.
+            if (!saved_rbp || ins.address_width!=64 || (ins.attributes&ZYDIS_ATTRIB_HAS_SEGMENT) ||
+                ops[0].type!=ZYDIS_OPERAND_TYPE_REGISTER || ops[0].reg.value!=ZYDIS_REGISTER_RBP ||
+                ops[1].mem.base!=ZYDIS_REGISTER_RSP || ops[1].mem.index!=ZYDIS_REGISTER_NONE) return {};
+            const auto base=ops[1].mem.disp.value+(matched ? 0 : std::int64_t(bytes));
+            if (base<0 || base>bytes) return {};
+        } else if (ins.mnemonic==ZYDIS_MNEMONIC_XOR) {
+            // A register-only cookie calculation may be in the prologue.
+            if (!matched || ops[0].type!=ZYDIS_OPERAND_TYPE_REGISTER || ops[0].reg.value!=ZYDIS_REGISTER_RAX ||
+                ops[1].type!=ZYDIS_OPERAND_TYPE_REGISTER || ops[1].reg.value!=ZYDIS_REGISTER_RSP) return {};
         } else if (xmm_store_copy(ins,ops)) {
             const auto &dst=ops[0];
             if (!matched || dst.size!=128 || !frame_slot(dst,ins.address_width) || dst.mem.base!=ZYDIS_REGISTER_RSP ||
@@ -345,7 +358,7 @@ std::optional<Image::StackAllocation> Image::fixed_stack_allocation(std::uint32_
         if (probe) probe_call=row.begin+off-ins.length;
         probed=probe;
     }
-    if (!matched || probed) return {};
+    if (!matched || probed || (at_probe && (!probe_call || probe_call!=call))) return {};
     return StackAllocation{row.begin,row.begin+prologue,row.end,bytes,probe_call};
 }
 

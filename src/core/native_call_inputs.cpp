@@ -794,6 +794,69 @@ InputProbe inspect(const Image &image,U32 target,Budget &budget,unsigned depth,b
 // Recognize stack helpers by their register effects, independently of
 // symbol names. Both scratch registers are saved, all branches stay
 // inside the page walk, and only a read or an identity OR touches memory.
+// A second Win64 probe family leaves RAX and the argument bank
+// untouched. It saves two temporaries, compares the requested end to
+// the current thread's stack limit, and steps down one page at a time.
+// Verify the complete loop and both exits, including the exact saves,
+// rather than treating a segment load or a short byte prefix as a probe.
+bool limit_stack_helper(std::span<const std::uint8_t> code,unsigned &length) {
+    constexpr auto rsp=ZYDIS_REGISTER_RSP,rax=ZYDIS_REGISTER_RAX;
+    constexpr auto end=ZYDIS_REGISTER_R10,page=ZYDIS_REGISTER_R11;
+    Ins ins;
+    Operand ops[ZYDIS_MAX_OPERAND_COUNT_VISIBLE];
+    unsigned pos=0;
+    const auto next=[&](ZydisMnemonic expected,bool segment=false) {
+        while (pos<code.size()) {
+            if (!intel_decoder().read(code.subspan(pos),ins,ops) || ins.address_width!=64 ||
+                (ins.attributes&ZYDIS_ATTRIB_HAS_LOCK) ||
+                (!segment && (ins.attributes&ZYDIS_ATTRIB_HAS_SEGMENT))) return false;
+            pos+=ins.length;
+            if (ins.mnemonic==ZYDIS_MNEMONIC_NOP || ins.mnemonic==ZYDIS_MNEMONIC_ENDBR64) continue;
+            return ins.mnemonic==expected;
+        }
+        return false;
+    };
+    const auto reg=[&](unsigned i,Reg r) {
+        return i<ins.operand_count_visible && ops[i].type==ZYDIS_OPERAND_TYPE_REGISTER && ops[i].reg.value==r;
+    };
+    const auto mem=[&](unsigned i,Reg base,std::int64_t disp,unsigned bits=64) {
+        return i<ins.operand_count_visible && ops[i].type==ZYDIS_OPERAND_TYPE_MEMORY && ops[i].size==bits &&
+            ops[i].mem.base==base && ops[i].mem.index==ZYDIS_REGISTER_NONE && ops[i].mem.disp.value==disp;
+    };
+    const auto imm=[&](unsigned v) {
+        return ins.operand_count_visible==2 && ops[1].type==ZYDIS_OPERAND_TYPE_IMMEDIATE && ops[1].imm.value.u==v;
+    };
+    const auto pair=[&](ZydisMnemonic m,Reg dst,Reg src) {
+        return next(m) && reg(0,dst) && reg(1,src);
+    };
+    if (!next(ZYDIS_MNEMONIC_SUB) || !reg(0,rsp) || !imm(16) ||
+        !next(ZYDIS_MNEMONIC_MOV) || !mem(0,rsp,0) || !reg(1,end) ||
+        !next(ZYDIS_MNEMONIC_MOV) || !mem(0,rsp,8) || !reg(1,page) ||
+        !next(ZYDIS_MNEMONIC_XOR) || !((reg(0,page) && reg(1,page)) ||
+            (reg(0,ZYDIS_REGISTER_R11D) && reg(1,ZYDIS_REGISTER_R11D))) ||
+        !next(ZYDIS_MNEMONIC_LEA) || !reg(0,end) || !mem(1,rsp,24) ||
+        !pair(ZYDIS_MNEMONIC_SUB,end,rax) || !pair(ZYDIS_MNEMONIC_CMOVB,end,page) ||
+        !next(ZYDIS_MNEMONIC_MOV,true) || !reg(0,page) || !mem(1,ZYDIS_REGISTER_NONE,16) ||
+        ops[1].mem.segment!=ZYDIS_REGISTER_GS || !pair(ZYDIS_MNEMONIC_CMP,end,page) ||
+        !next(ZYDIS_MNEMONIC_JNB) || !ins.raw.imm[0].is_relative) return false;
+    const auto restore=std::int64_t(pos)+ins.raw.imm[0].value.s;
+    if (!next(ZYDIS_MNEMONIC_AND) || !((reg(0,ZYDIS_REGISTER_R10W) && ops[1].type==ZYDIS_OPERAND_TYPE_IMMEDIATE &&
+        (ops[1].imm.value.u&0xffff)==0xf000) ||
+        (reg(0,end) && ops[1].type==ZYDIS_OPERAND_TYPE_IMMEDIATE && ops[1].imm.value.s==-4096))) return false;
+    const auto loop=pos;
+    if (!next(ZYDIS_MNEMONIC_LEA) || !reg(0,page) || !mem(1,page,-4096) ||
+        !next(ZYDIS_MNEMONIC_MOV) || !mem(0,page,0,8) || !imm(0) ||
+        !pair(ZYDIS_MNEMONIC_CMP,end,page) || !next(ZYDIS_MNEMONIC_JNZ) ||
+        !ins.raw.imm[0].is_relative || std::int64_t(pos)+ins.raw.imm[0].value.s!=loop || pos!=restore ||
+        !next(ZYDIS_MNEMONIC_MOV) || !reg(0,end) || !mem(1,rsp,0) ||
+        !next(ZYDIS_MNEMONIC_MOV) || !reg(0,page) || !mem(1,rsp,8) ||
+        !next(ZYDIS_MNEMONIC_ADD) || !reg(0,rsp) || !imm(16) ||
+        !next(ZYDIS_MNEMONIC_RET) || ins.operand_count_visible ||
+        ins.operand_width!=64 || ins.meta.branch_type!=ZYDIS_BRANCH_TYPE_NEAR) return false;
+    length=pos;
+    return true;
+}
+
 bool preserving_stack_helper(const Image &image,U32 target,std::size_t bound=96) {
     auto code=image.at(target,true);
     code=code.first(std::min({code.size(),bound,std::size_t(96)}));
@@ -823,6 +886,11 @@ bool preserving_stack_helper(const Image &image,U32 target,std::size_t bound=96)
             if (!saved || m!=ZYDIS_MNEMONIC_POP || !reg(0,saves[saved-1])) return false;
             --saved;
             continue;
+        }
+        if (!saved && m==ZYDIS_MNEMONIC_SUB) {
+            unsigned length=0;
+            return limit_stack_helper(code,length) && image.contiguous_code(target,length) &&
+                image.readonly_section(target,length,true);
         }
         if (saved<std::size(saves)) {
             if (m!=ZYDIS_MNEMONIC_PUSH || !reg(0,saves[saved])) return false;
@@ -2962,8 +3030,11 @@ struct Probe {
             ops[1].type!=ZYDIS_OPERAND_TYPE_REGISTER || ops[1].reg.value!=ZYDIS_REGISTER_RAX) return false;
         const auto dest=std::int64_t(base)+s.off+call.raw.imm[0].value.s;
         if (dest<=0 || dest>UINT32_MAX || (dest>=base && dest<base+extent)) return false;
-        const auto frame=image.fixed_stack_allocation(base+extent-1);
-        if (!frame || frame->begin!=base || frame->end!=base+extent || base+s.off+sub.length>frame->body ||
+        // The function's last byte can belong to a chained unwind
+        // region. Only the primary record describes this allocation.
+        const auto frame=image.fixed_stack_allocation(base+s.off-call.length,true);
+        if (!frame || frame->begin!=base || frame->end>base+extent ||
+            base+s.off+sub.length>frame->body ||
             frame->bytes>stack_limit || s.stack[4]<static_cast<int>(frame->bytes)-int(stack_limit) ||
             !preserving_stack_helper(image,static_cast<U32>(dest))) return false;
         if (!mark(s.off,sub.length,s.stack[4])) {
@@ -4101,8 +4172,8 @@ bool preserved_probe_call(const Image &image,U32 ip,U32 target,unsigned length) 
     const auto own=image.runtime_piece(ip);
     if (!own || own->begin!=own->entry || ip-own->begin>=255 ||
         (target>=own->begin && target<own->end)) return false;
-    const auto frame=image.fixed_stack_allocation(own->end-1);
-    return frame && frame->probe_call==ip && preserving_stack_helper(image,target,length);
+    const auto frame=image.fixed_stack_allocation(ip,true);
+    return frame && frame->begin==own->begin && preserving_stack_helper(image,target,length);
 }
 
 InputEncoding call_input_encoding(const Image &image,U32 target) {
