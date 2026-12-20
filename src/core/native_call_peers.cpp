@@ -330,10 +330,14 @@ void stack_group(const Image &image,const PeerBody &code,Position it,const WinCa
         }
         written|=1u<<ordinal;
     }
-    if (trial.typed_setup && !trial.stack[0] && widths && !written && vectors==trial.vectors) {
+    if (trial.vectors && (trial.peers || trial.typed_setup) && !trial.stack[0] && !written) {
         unsigned expected=0;
         for (unsigned i=0;i<trial.bits.size();++i) if (trial.bits[i]) expected|=1u<<i;
-        if ((integer|vectors)==expected) out.scalar_repeated=true;
+        if (widths && vectors==trial.vectors && (integer|vectors)==expected) out.scalar_repeated=true;
+        // Another complete group which continues at the next
+        // ordinal keeps an open candidate from closing too early.
+        if (trial.peers && (vectors&expected)==trial.vectors && (integer&expected)==(expected^trial.vectors) &&
+            ((integer|vectors)&(expected+1))) out.scalar_longer=true;
     }
     if (written&addressed) {
         // Retain independent lower slots as possible conflicts.
@@ -508,6 +512,7 @@ CallPeers nearby(const Image &image,U32 target,PeerBodies &bodies,const WinCallT
             result.stack_repeated|=prior_stack&group.stack_repeated;
             if (group.stack_repeated&expected) result.stack_owner=last;
             result.scalar_repeated|=prior_scalar && group.scalar_repeated;
+            result.scalar_longer|=group.scalar_longer;
             repeated|=prior&group.counts;
             result.counts|=group.counts;
             result.fresh|=group.fresh;

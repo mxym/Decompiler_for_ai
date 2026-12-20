@@ -29,8 +29,9 @@ bool xmm_store_copy(const ZydisDecodedInstruction &ins,const ZydisDecodedOperand
 bool xmm_load_copy(const ZydisDecodedInstruction &ins,const ZydisDecodedOperand *ops);
 bool xmm_full_copy(const ZydisDecodedInstruction &ins);
 // Propagate one operand of a lane-wise copy, mask, or shuffle. Each
-// byte names a source set. A moved lane gets the high bit so it cannot
-// be mistaken for the original scalar at its destination position.
+// byte names a source set in bits 0..3. Bits 4 and 5 retain a low
+// float or double from UNPCKLPS/PD until a matching wide store.
+// Bit 7 blocks a moved lane from proving an ordinary scalar input.
 std::optional<unsigned> xmm_lane_transfer(const ZydisDecodedInstruction &ins,const ZydisDecodedOperand *ops,
                                           unsigned operand,unsigned sources);
 bool xmm_accumulates(const ZydisDecodedInstruction &ins,const ZydisDecodedOperand *ops);

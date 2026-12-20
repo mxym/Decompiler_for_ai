@@ -1607,6 +1607,27 @@ struct Probe {
             return all;
         }
     }
+    bool packed_store(unsigned sources,unsigned bits) {
+        // Accept only complete scalar pairs from a floating unpack.
+        // A high input lane, an ordinary vector or a displaced word
+        // without its matching low half cannot prove two arguments.
+        const auto word=sources&255u;
+        const auto second=(sources>>(bits==128 ? 16 : 8))&255u;
+        const auto tag=bits==128 ? 32u : 16u;
+        if ((word&~15u)!=tag || (second&~15u)!=(tag|128u) ||
+            !std::has_single_bit(word&15) || !std::has_single_bit(second&15)) return false;
+        if (bits==128 && (((sources>>8)&255)!=word || (sources>>24)!=second)) return false;
+        const auto inputs=(word|second)&15;
+        if (std::popcount(inputs)!=2) return false;
+        const auto width=bits/2;
+        auto &first_width=scalar_reads[std::countr_zero(word&15)];
+        auto &second_width=scalar_reads[std::countr_zero(second&15)];
+        if ((first_width && first_width!=width) || (second_width && second_width!=width)) return false;
+        first_width=second_width=static_cast<std::uint8_t>(width);
+        typed_vectors|=inputs;
+        scalar_vectors|=inputs;
+        return true;
+    }
     bool scalar_input(unsigned sources,const Ins &ins,const Operand *ops,unsigned i) {
         if (unix_abi || depth || layout || ins.encoding==ZYDIS_INSTRUCTION_ENCODING_EVEX ||
             i>=ins.operand_count_visible) return false;
@@ -1620,13 +1641,16 @@ struct Probe {
             const auto effect=xmm_write(ins,ops,15);
             if (effect.known && !effect.inputs[0]) return true;
         }
+        if (i==1 && (sources&0x80808080u) && ops[0].type==ZYDIS_OPERAND_TYPE_MEMORY &&
+            (ops[0].size==64 || ops[0].size==128) && xmm_store_copy(ins,ops) &&
+            packed_store(sources,ops[0].size)) return true;
         if ((m==ZYDIS_MNEMONIC_MOVLPS || m==ZYDIS_MNEMONIC_MOVLPD ||
              m==ZYDIS_MNEMONIC_VMOVLPS || m==ZYDIS_MNEMONIC_VMOVLPD) &&
             i==1 && ops[0].type==ZYDIS_OPERAND_TYPE_MEMORY) {
             // Only the low pair reaches this store. An independent low
             // float may share the pair with locally produced data.
             if (!(sources&65535)) return true;
-            if (sources&0xfff0) return false;
+            if (sources&0xffc0) return false;
             for (auto mask=sources&15;mask;mask&=mask-1)
                 if (scalar_reads[std::countr_zero(mask)]!=32) return false;
             return true;
@@ -3547,8 +3571,14 @@ struct Probe {
             !normal_exit || direct_tail)) return {};
         const bool partial=uncertain_flow || !normal_exit || direct_tail || open_tail ||
                            unknown_jump || self_call || bounded_callee;
-        if (partial && (leaf_only || (!stack_bytes &&
-            (uncertain_flow || !normal_exit || unknown_jump || self_call || bounded_callee)))) return {};
+        // An incomplete edge can leave the register bank open.
+        // Retain only a candidate backed by a normal return and
+        // typed scalar consumers. Separate callers must agree, and
+        // the selected site still needs its own precision checks.
+        const bool open_float=partial && !stack_bytes && (uncertain_flow || bounded_callee);
+        if (partial && (leaf_only || (!stack_bytes && (!normal_exit || unknown_jump || self_call)))) return {};
+        if (open_float && (!scalar_vectors || (scalar_vectors&~typed_vectors) || indirect_return_storage ||
+            extended || layout || !observed || written_slots)) return {};
         auto occupied=observed|scalar_vectors;
         // A named scalar can be unused (for example, only its type
         // distinguishes overloads). Allow a trailing scalar only if the
@@ -3567,7 +3597,7 @@ struct Probe {
         const bool named_gap=missing && extended && stack_bytes && !partial && std::popcount(occupied)>=2;
         if (missing && !named_gap && (layout || extended || (missing&~integer.unresolved))) return {};
         WinCallTrial candidate;
-        candidate.peers=partial && stack_bytes;
+        candidate.peers=(partial && stack_bytes) || open_float;
         candidate.vectors=static_cast<std::uint8_t>(scalar_vectors|trailing);
         if (!extended) candidate.typed_setup=static_cast<std::uint8_t>(scalar_vectors&~typed_vectors);
         if (!stack_bytes.layout(candidate.stack)) return {};
@@ -3591,7 +3621,8 @@ struct Probe {
                 const auto reg=1u<<win[i];
                 if ((forwarded64|forwarded32)&reg) width=(forwarded64&reg) ? 64u : 32u;
                 else {
-                    if (!stack_bytes || !(frontier&reg) || leaf_only) return {};
+                    if ((!stack_bytes && !(open_float && std::has_single_bit(missing))) ||
+                        !(frontier&reg) || leaf_only) return {};
                     candidate.peers=true;
                     width=64;
                 }

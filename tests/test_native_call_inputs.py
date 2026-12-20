@@ -623,6 +623,25 @@ def check_scalar_trials(exe, path):
             assert results == [text(r) for r in reversed(cold)]
         return results
 
+    # A partial path with a real return and independent callers. The
+    # low double in XMM1 is consumed directly on the known path.
+    callee = "f20f2cc1 0301 4401c0 85c0 7401 c3 cc"
+    group = "4889d9 41b803000000 "
+    double = group + "f20f100f "
+    copy = group + "660f28ce "
+    single = group + "f30f100f "
+    for focus in (False, True):
+        rows = views(callee, [double, copy, single], focus=focus)
+        assert all("sub_1000(" in row for row in rows[:2]) and "sub_1000(" not in rows[2], rows
+        for configs in ([double], [copy], [double, single], [double, copy, fifth + double],
+                        [double, copy, double + " 41b904000000"],
+                        [double, copy, double + " f30f101b"]):
+            rows = views(callee, configs, focus=focus)
+            assert not any("sub_1000(" in row for row in rows), rows
+        for stop in ("cc", "ffe0"):
+            rows = views(callee.replace("c3 cc", stop + " cc"), [double, copy], focus=focus)
+            assert not any("sub_1000(" in row for row in rows), rows
+
     # A known stack position at a partially analysed target still needs
     # a reaching store on every path and evidence from independent bodies.
     assert "sub_1000(" not in views(leaf + tail, [fifth + regs])[0]
@@ -2841,6 +2860,45 @@ def check_scalar_constants(exe, path):
         for number in (float("inf"), float("nan")):
             assert selected(kind, number) == f"sub_1000(6,xmm1.f{width})"
         assert selected(kind, 1.25, setup="0f57c9") == f"sub_1000(6,f{width}(0))"
+        name = f"xmm1.f{width}"
+        for copies in ("0f28f1 0f57c9 0f28ce 0f57f6", "c5f828f1 c5f057c9 c5f828ce",
+                       ("f3" if width == 32 else "f2") + "0f10f1 0f57c9 " +
+                       ("c5f2" if width == 32 else "c5f3") + "10ce"):
+            assert selected(kind, -0.0, setup=copies) == f"sub_1000(6,f{width}(-0.0))"
+            assert selected(kind, 1.25, setup=copies, writable=True) == f"sub_1000(6,{name})"
+        assert selected(kind, 1.25, setup="0f57f6 0f28ce") == f"sub_1000(6,f{width}(0))"
+        for changed in ("0f28f1 0f58f0 0f28ce", "85db 7403 0f57c9 0f28f1 0f28ce",
+                        "0f28f1 0f57f6 85db 7403 0f28f1 0f28ce"):
+            assert selected(kind, 1.25, setup=changed) == f"sub_1000(6,{name})"
+        if width == 64:
+            assert selected(kind, 1.25, setup="0f28f1 f30f10f7 0f28ce") == "sub_1000(6,xmm1.f64)"
+
+
+def check_packed_scalars(exe, path):
+    def view(code, setup):
+        raw = bytes.fromhex(code + " c3")
+        return pe_call(exe, path, [raw], setup + " 4889d9", slots=(0x1000,0x1000 + (len(raw)+15)//16*16))
+
+    for single in (False, True):
+        unpack = ("0f14ca", "c5f014ca") if single else ("660f14ca", "c5f114ca")
+        store = " 0f1309" if single else " 0f1109"
+        setup = "f30f100b f30f1013" if single else "f20f100b f20f1013"
+        wrong = "f20f100b f20f1013" if single else "f30f100b f30f1013"
+        for pair in unpack:
+            kind = "f32" if single else "f64"
+            row = view(pair + store, setup)
+            assert f"sub_1000(rbx,xmm1.{kind},xmm2.{kind})" in row, row
+            row = view(pair + store, "660fefd2 0f28ca")
+            assert f"sub_1000(rbx,{kind}(0),{kind}(0))" in row, row
+            for code, args in ((pair + store, wrong), (pair + store, setup.split(" ")[0]),
+                               (pair + " 0f28cb " + store, setup), (pair + " 0f15ca " + store, setup)):
+                row = view(code, args)
+                assert "sub_1000(" not in row, row
+    # An untyped integer shuffle, an upper half, a single source or
+    # a raw vector store cannot establish a second scalar position.
+    for code in ("660f6cca", "660f15ca", "660f14c9", "0f14ca", "0f28ca"):
+        row = view(code + " 0f1109", "f20f100b f20f1013")
+        assert "sub_1000(" not in row, (code, row)
 
 
 def check_mixed_scalars(exe, path):
@@ -4245,6 +4303,7 @@ if __name__ == "__main__":
         check_thread_loads(exe, root / "thread-loads.dll")
         check_vector_parts(exe, root / "vector.dll")
         check_mixed_scalars(exe, root / "scalars.dll")
+        check_packed_scalars(exe, root / "packed-scalars.dll")
         check_scalar_constants(exe, root / "scalar-constants.dll")
         check_cleanup_inputs(exe, root / "cleanup.dll")
         check_forwarding(exe, root / "forwarding.dll")

@@ -96,7 +96,7 @@ struct CallPeers {
     unsigned repeated=0,stack_seen=0,stack_repeated=0;
     // Two distinct owners establish the same scalar classes. A bit
     // copy of matching width can then supply a value at another site.
-    bool scalar_repeated=false;
+    bool scalar_repeated=false,scalar_longer=false;
     // One closed caller with all stack positions in this trial. This
     // cannot count as another owner for a second CALL in the same body.
     std::uint32_t stack_owner=0;

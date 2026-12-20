@@ -292,7 +292,17 @@ std::optional<unsigned> xmm_lane_transfer(const ZydisDecodedInstruction &ins,con
         if (!use) continue;
         const auto src=unsigned(std::countr_zero(use));
         const auto origin=(sources>>(src*8))&255;
-        if (origin) result|=(src==dest ? origin : 128u)<<(dest*8);
+        if (!origin) continue;
+        unsigned lane=origin;
+        if ((origin&128) || !(origin&15)) lane=128;
+        else if (src<2 && (ins.mnemonic==ZYDIS_MNEMONIC_UNPCKLPD ||
+                          ins.mnemonic==ZYDIS_MNEMONIC_VUNPCKLPD))
+            lane=(origin&15)|32|(src!=dest ? 128u : 0u);
+        else if (!src && (ins.mnemonic==ZYDIS_MNEMONIC_UNPCKLPS ||
+                          ins.mnemonic==ZYDIS_MNEMONIC_VUNPCKLPS))
+            lane=(origin&15)|16|(src!=dest ? 128u : 0u);
+        else if (src!=dest) lane=128;
+        result|=lane<<(dest*8);
     }
     return result;
 }

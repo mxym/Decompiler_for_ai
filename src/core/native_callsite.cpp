@@ -1306,7 +1306,35 @@ struct PreparedArguments {
         unsigned changed_xmm=0;
         unsigned pending=0,stable=0,vectors=0;
         std::array<std::uint16_t,WinStackWidths{}.size()> source{};
-        WinStackWidths writes{};
+        std::array<std::uint8_t,std::tuple_size_v<Values>> writes{},lanes{};
+
+        // A copy can still name a register which is overwritten before
+        // the call. Keep the current producer separate from the source
+        // of the outgoing store, the only safe name for a fallback.
+        void follow(unsigned slot,unsigned lane,unsigned bits) {
+            lanes[slot]=static_cast<std::uint8_t>(lane);
+            writes[slot]=static_cast<std::uint8_t>(bits);
+            vectors|=1u<<slot;
+            pending|=1u<<slot;
+        }
+        void floating(PreparedArguments &out,unsigned slot,const Image &image,U32 ip,
+                      const FunctionOp &op,unsigned bits,const XmmWrite &effect) {
+            const auto m=op.ins.mnemonic;
+            if (!op.names && op.ins.operand_count_visible>=2 &&
+                !(op.ops[0].actions&ZYDIS_OPERAND_ACTION_CONDWRITE) &&
+                (xmm_full_copy(op.ins) || m==ZYDIS_MNEMONIC_MOVSS || m==ZYDIS_MNEMONIC_VMOVSS ||
+                 m==ZYDIS_MNEMONIC_MOVSD || m==ZYDIS_MNEMONIC_VMOVSD ||
+                 m==ZYDIS_MNEMONIC_MOVQ || m==ZYDIS_MNEMONIC_VMOVQ) &&
+                xmm_argument_write(op.ins,effect,bits,false)) {
+                const unsigned last=op.ins.operand_count_visible-1;
+                const auto &src=op.ops[last];
+                if (src.type==ZYDIS_OPERAND_TYPE_REGISTER && effect.inputs[last]==(bits==32 ? 1u : 3u)) {
+                    const auto id=xmm_id(src.reg.value);
+                    if (id>=0) return follow(slot,id,bits);
+                }
+            }
+            commit(out,slot,scalar(image,ip,op,bits,effect));
+        }
 
         void store(PreparedArguments &out,const FunctionOp &op,unsigned slot,unsigned width,
                    unsigned changed,bool hidden) {
@@ -1333,8 +1361,7 @@ struct PreparedArguments {
                 (width==64 && (m==ZYDIS_MNEMONIC_MOVSD || m==ZYDIS_MNEMONIC_VMOVSD));
             if (scalar && lane>=0) {
                 source[slot]=static_cast<std::uint16_t>(lane);
-                vectors|=1u<<slot;
-                pending|=1u<<slot;
+                follow(slot,lane,width);
                 if (!hidden && !(changed_xmm&(1u<<lane))) stable|=1u<<slot;
                 return;
             }
@@ -1359,10 +1386,9 @@ struct PreparedArguments {
             if (!pending) return;
             for (auto mask=pending&vectors;lane>=0 && mask;mask&=mask-1) {
                 const unsigned i=std::countr_zero(mask);
-                if (source[i]!=lane) continue;
-                const auto need=widths[i]==32 ? 1u : 3u;
-                const auto effect=xmm_write(op.ins,op.ops,need);
-                commit(out,i,j ? Value{} : scalar(image,ip,op,widths[i],effect));
+                if (lanes[i]!=lane) continue;
+                if (j) commit(out,i);
+                else floating(out,i,image,ip,op,writes[i],xmm_write(op.ins,op.ops,writes[i]==32 ? 1u : 3u));
             }
             const auto reg=bit(dst.reg.value);
             // A scratch register can hold a different value at the call.
@@ -2258,7 +2284,7 @@ public:
                     if (!owner || owner->entry!=entry || owner->begin!=entry ||
                         owner->entry_end!=owner->end || owner->handler_flags) return false;
                 }
-            } else if (!peers->scalar_repeated || peers->stack_seen) return false;
+            } else if (!peers->scalar_repeated || peers->scalar_longer || peers->stack_seen) return false;
         }
         site.prepared=candidate.required;
         site.prepared_values=std::move(evidence.prepared_values);
@@ -2566,8 +2592,8 @@ bool CallDefinitions::other_preparation(Iter at,const CallInputs &layout,std::sp
                                 // The path check has already found this
                                 // lane's reaching write. Merge exact bits
                                 // across all paths, including signed zero.
-                                if (facts) facts->record(FunctionCode::KnownCall::xmm_base+id,
-                                    PreparedArguments::scalar(image,ip,op,layout.bits[id],effect));
+                                if (facts) flow.sources.floating(*facts,FunctionCode::KnownCall::xmm_base+id,
+                                    image,ip,op,layout.bits[id],effect);
                                 flow.vectors_needed&=~(1u<<id);
                             }
                         }
