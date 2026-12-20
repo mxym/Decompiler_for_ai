@@ -42,6 +42,7 @@ inline NativeAnswer no_call_page() {
     return answer;
 }
 struct FlowListing;
+struct ExceptionPaths;
 struct FunctionCode;
 struct DispatchMappings {
     // Most rows live in the image catalog. Once its cache is full,
@@ -94,7 +95,8 @@ public:
     InstructionPosition position(FlowRange range,std::uint32_t address,std::uint32_t *interior_start=nullptr);
     NativeAnswer calls(FlowRange range,unsigned limit,unsigned skip,const FunctionCode *recent=nullptr,
                        bool direct_only=false);
-    NativeAnswer body(FlowRange range, NativeMode mode, unsigned limit, unsigned skip, BodyFormat format);
+    NativeAnswer body(FlowRange range, NativeMode mode, unsigned limit, unsigned skip, BodyFormat format,
+                      const ExceptionPaths *paths=nullptr);
     struct CaseTarget {
         std::uint32_t ip;
         bool alternate_entry,conditional=false,separate=false;

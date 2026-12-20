@@ -306,7 +306,8 @@ Code discover(const Image &image, FlowRange r, std::span<const std::uint8_t> byt
             }
             if (code.ops.size() == budget) {
                 if (!code.partial.empty()) code.partial+=", ";
-                code.partial+=budget == 4096 ? "4096-instruction budget" : "control-flow instruction budget (1048576)";
+                code.partial+=budget==4096 ? "4096-instruction budget" :
+                    "control-flow instruction budget ("+std::to_string(budget)+")";
                 code.resume=ip;
                 todo.clear();
                 break;
@@ -949,7 +950,7 @@ struct FunctionView {
     TransferNotes callbacks;
     CallPredecessors predecessors;
     std::size_t pending_calls=0;
-    std::optional<std::vector<NativeLine>> outline;
+    std::optional<std::vector<NativeLine>> outline,cleanup_calls;
 
     std::size_t storage_bytes() const {
         return bytes+predecessors.storage_bytes()+(graph ? graph->storage_bytes() : 0);
@@ -2666,9 +2667,21 @@ bool FlowSession::switch_default(FlowRange range,std::uint32_t target) {
     return false;
 }
 
-NativeAnswer FlowSession::body(FlowRange range, NativeMode mode, unsigned limit, unsigned skip,BodyFormat format) {
+NativeAnswer FlowSession::body(FlowRange range, NativeMode mode, unsigned limit, unsigned skip,BodyFormat format,
+                               const ExceptionPaths *paths) {
     auto &fn=state->function_for(range);
     const auto &code=fn.code;
+    if (format.require_call && mode==NativeMode::Explain && paths && paths->gnu_roots &&
+        !std::ranges::binary_search(code.ops,format.call_site,{},&FlowInstruction::ip)) {
+        const bool fresh=!fn.cleanup_calls;
+        auto result=large_cleanup_call(state->image,code,range,*paths,fn.cleanup_calls,format.call_site,limit,skip);
+        if (fresh && fn.cleanup_calls && !fn.cleanup_calls->empty()) {
+            fn.bytes+=fn.cleanup_calls->capacity()*sizeof(NativeLine);
+            for (const auto &line:*fn.cleanup_calls) fn.bytes+=line.text.capacity();
+            state->trim();
+        }
+        return result;
+    }
     const bool show=format.overview && mode==NativeMode::Explain && !skip && limit>=default_native_limit;
     if (show && !fn.outline) fn.outline=function_outline(state->image,code,range);
     const unsigned count=show ? static_cast<unsigned>(fn.outline->size()) : 0;
@@ -2919,7 +2932,7 @@ static NativeAnswer guard_evidence(const Image &image,Graph &g,GpuMode gpu,FlowR
 std::optional<NativeAnswer> FlowSession::secondary_local(FlowRange range,std::span<const std::uint32_t> entries,
                       std::uint32_t target,NativeMode mode,std::string_view reg,unsigned limit,unsigned skip,
                       std::uint32_t &sole_entry,std::span<const std::uint32_t> direct_entries) {
-    if (!range.end || entries.empty() || entries.size()>512 || !std::is_sorted(entries.begin(),entries.end()) ||
+    if (!range.end || entries.empty() || entries.size()>4096 || !std::is_sorted(entries.begin(),entries.end()) ||
         entries.front()<=range.start || entries.back()>=*range.end) return {};
     const auto &image=state->image;
     auto &saved=state->handlers;
@@ -2927,12 +2940,17 @@ std::optional<NativeAnswer> FlowSession::secondary_local(FlowRange range,std::sp
         // Decode all roots in a common address space to catch overlapping
         // instructions, including edges from a higher-address handler.
         const auto bytes=extent(image,range,0);
-        auto listing=discover(image,range,bytes,{},4096,image.contiguous_code(range.start,bytes.size()),
+        // The normal entry also runs in this graph. It can exhaust a
+        // small operand walk before a single handler is even visited.
+        // Bound the compact listing by the existing per-view byte cap.
+        constexpr std::size_t max_bytes=2u*1024*1024;
+        auto listing=discover(image,range,bytes,{},max_bytes/sizeof(Op),image.contiguous_code(range.start,bytes.size()),
                               true,false,TransferView::Edges,nullptr,entries);
         if (listing.ops.empty() || listing.overlapping || listing.resume ||
             (!listing.partial.empty() && listing.partial!="unresolved indirect jump" &&
+             listing.partial!="table bounds proven on known paths only" &&
              !padded_flow_exit(image,range,listing)) ||
-            !listing.call_entries.empty() || listing_bytes(listing)>2u*1024*1024) return {};
+            !listing.call_entries.empty() || listing_bytes(listing)>max_bytes) return {};
         auto view=std::make_unique<FunctionView>();
         view->range=range;
         view->code=std::move(listing);
@@ -2942,6 +2960,8 @@ std::optional<NativeAnswer> FlowSession::secondary_local(FlowRange range,std::sp
         saved=std::move(view);
     }
     auto &graph=*saved->graph;
+    const bool conditional=graph.code.partial=="table bounds proven on known paths only";
+    if (conditional && mode==NativeMode::Explain) return {};
     const auto dest=graph.block_at(target);
     if (dest==missing) return {};
     // Preserve the protected range/filter for a unique root. The first
@@ -2967,7 +2987,7 @@ std::optional<NativeAnswer> FlowSession::secondary_local(FlowRange range,std::sp
         }
     }
     if (!count) return {};
-    if (count!=1 || graph.code.partial=="unresolved indirect jump") sole_entry=0;
+    if (count!=1 || graph.code.partial=="unresolved indirect jump" || conditional) sole_entry=0;
     if (mode==NativeMode::Explain) {
         // Only an actual incoming branch can extend normal CALL coverage.
         // A landing pad alone requires the separate protected-call proof.

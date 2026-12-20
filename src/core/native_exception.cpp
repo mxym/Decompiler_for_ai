@@ -1,6 +1,7 @@
 #include "native_exception.hpp"
 #include "native_decode.hpp"
 #include "native_function.hpp"
+#include "native_pe_runtime.hpp"
 #include <bit>
 #include <cstring>
 #include <memory>
@@ -483,8 +484,9 @@ struct HandlerExits {
                         const bool vc=symbol=="msvcrt.dll!_CxxThrowException" ||
                                       symbol=="vcruntime140.dll!_CxxThrowException" ||
                                       symbol=="vcruntime140d.dll!_CxxThrowException";
-                        const bool gnu=symbol=="libstdc++-6.dll!__cxa_rethrow";
-                        const bool unwind=symbol=="libgcc_s_seh-1.dll!_Unwind_Resume";
+                        const auto abi=pe_exception_symbol(symbol);
+                        const bool gnu=abi=="__cxa_rethrow";
+                        const bool unwind=abi=="_Unwind_Resume";
                         if ((msvc ? vc && zero==3 : gnu) &&
                             std::find(rethrows.begin(),rethrows.begin()+sites,ip)==rethrows.begin()+sites) {
                             if (sites==rethrows.size()) return finish(true);
@@ -500,12 +502,12 @@ struct HandlerExits {
                         // An inner and an outer catch can unwind in one
                         // straight-line cleanup tail. Do not join sites
                         // reached through different successors.
-                        if (cleanup && symbol=="libstdc++-6.dll!__cxa_end_catch") {
+                        if (cleanup && abi=="__cxa_end_catch") {
                             if (!ended || (linear && ended<4))
                                 p.detail+=(ended ? "; next end_catch at " : "; end_catch at ")+at(ip);
                             ++ended;
                         } else if (ended) linear=false;
-                        if (cleanup && !freed && symbol=="libstdc++-6.dll!__cxa_free_exception") {
+                        if (cleanup && !freed && abi=="__cxa_free_exception") {
                             p.detail+="; free_exception at "+at(ip);
                             freed=true;
                         }
@@ -513,7 +515,8 @@ struct HandlerExits {
                             p.detail+="; resumes unwind at "+at(ip);
                             resume=true;
                         }
-                        if (jump || vc || gnu || unwind || symbol=="libstdc++-6.dll!__cxa_throw") break;
+                        if (jump || vc || gnu || unwind || abi=="__cxa_throw" || abi=="_ZSt9terminatev" ||
+                            (abi=="__cxa_call_terminate" && symbol.starts_with("libstdc++-6.dll!"))) break;
                     }
                 }
                 const auto arg=msvc ? null_argument(ins,ops) : 0u;
@@ -1471,7 +1474,7 @@ struct GnuRoutes {
                     if (dst<=0 || dst>=im.pe.image_size) return;
                     target=static_cast<std::uint32_t>(dst);
                 }
-                if (exception_import(im,pc,call,op[0],target)!="libstdc++-6.dll!__cxa_end_catch" ||
+                if (pe_exception_symbol(exception_import(im,pc,call,op[0],target))!="__cxa_end_catch" ||
                     !intel_decoder().read(im.at(reload,true),load,op) || load.length>hi-reload ||
                     load.mnemonic!=ZYDIS_MNEMONIC_MOV || op[0].type!=ZYDIS_OPERAND_TYPE_REGISTER ||
                     (op[0].reg.value!=ZYDIS_REGISTER_RAX && op[0].reg.value!=ZYDIS_REGISTER_RCX) ||
@@ -1506,18 +1509,19 @@ struct GnuRoutes {
             }
             if (m==ZYDIS_MNEMONIC_CALL && ins.meta.branch_type==ZYDIS_BRANCH_TYPE_NEAR) {
                 const auto symbol=exception_import(im,ip,ins,a,direct);
+                const auto abi=pe_exception_symbol(symbol);
                 if (!arm) {
                     if (!argument) return;
                     if (selector) {
-                        if (symbol!="libstdc++-6.dll!__cxa_begin_catch") return;
-                    } else if ((!saved && prefix.empty()) || symbol!="libgcc_s_seh-1.dll!_Unwind_Resume") return;
+                        if (abi!="__cxa_begin_catch") return;
+                    } else if ((!saved && prefix.empty()) || abi!="_Unwind_Resume") return;
                     routes.push_back({&pad,selector,ip,{},std::move(prefix),
                                       saved ? saved->condition() : std::string{},std::move(guards)});
                     checks.push_back({lo,hi,ip});
                     if (!selector) return;
                     arm=&routes.back().body;
                 } else if (arm->end) return;
-                else if (symbol=="libstdc++-6.dll!__cxa_end_catch") {
+                else if (abi=="__cxa_end_catch") {
                     arm->end=ip;
                     checks.push_back({lo,hi,ip});
                 } else {
@@ -1528,13 +1532,12 @@ struct GnuRoutes {
                     if (!next) return;
                     checks.push_back({lo,hi,ip});
                     checks.push_back({lo,hi,next->entry});
-                    if (start && symbol=="libstdc++-6.dll!__cxa_rethrow") {
+                    if (start && abi=="__cxa_rethrow") {
                         arm->rethrow=ip;
                         arm->cleanup=next->entry;
                         return;
                     }
-                    if (arm->count==arm->calls.size() || symbol.starts_with("libstdc++-6.dll!__cxa_") ||
-                        symbol=="libgcc_s_seh-1.dll!_Unwind_Resume") return;
+                    if (arm->count==arm->calls.size() || !abi.empty()) return;
                     arm->calls[arm->count++]={ip,next->entry};
                 }
                 continue;

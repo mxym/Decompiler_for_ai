@@ -3,6 +3,7 @@
 #include "native_image.hpp"
 #include "native_function.hpp"
 #include "native_noreturn.hpp"
+#include "native_pe_runtime.hpp"
 #include "native_xmm.hpp"
 #include <array>
 #include <cstring>
@@ -754,12 +755,11 @@ const NoReturnImports &Image::nonreturning_imports() const {
                 (dll.starts_with("api-ms-win-crt-runtime-l1-") && dll.ends_with(".dll"));
             const bool win=dll=="kernel32.dll" || dll=="kernelbase.dll";
             const bool rtl=dll=="ntdll.dll";
-            const bool cxx=dll=="libstdc++-6.dll";
-            const bool gcc=dll=="libgcc_s_seh-1.dll";
+            const auto runtime=pe_runtime(dll);
             const bool ssp=dll=="libssp-0.dll";
             const bool vc=dll=="vcruntime140.dll" || dll=="vcruntime140d.dll";
             const bool stl=dll=="msvcp140.dll" || dll=="msvcp140d.dll";
-            if (!crt && !win && !rtl && !cxx && !gcc && !ssp && !vc && !stl) continue;
+            if (!crt && !win && !rtl && runtime==PeRuntime::Other && !ssp && !vc && !stl) continue;
             const auto lookup=at(range.lookup);
             for (std::uint32_t i=0;i<range.count;++i) {
                 const auto item=integer<std::uint64_t>(lookup.data()+8ull*i);
@@ -770,12 +770,13 @@ const NoReturnImports &Image::nonreturning_imports() const {
                 if ((crt && (name=="exit" || name=="_exit" || name=="_Exit" || name=="abort" || name=="quick_exit" ||
                              name=="_invoke_watson" || name=="_invalid_parameter_noinfo_noreturn")) ||
                     (ssp && name=="__stack_chk_fail") ||
+                    pe_cxx_terminates(runtime,name) ||
                     (win && (name=="ExitProcess" || name=="ExitThread")) ||
                     (rtl && (name=="RtlExitUserProcess" || name=="RtlExitUserThread")))
                     exit_slots.exits.push_back(range.first+8*i);
-                else if ((cxx && (name=="__cxa_throw" || name=="__cxa_rethrow" ||
-                                  !libstdcpp_throw_abi(name).empty())) ||
-                         (gcc && name=="_Unwind_Resume") || (vc && name=="_CxxThrowException") ||
+                else if ((pe_cxx_abi(runtime) && (name=="__cxa_throw" || name=="__cxa_rethrow")) ||
+                         (runtime==PeRuntime::Libstdcpp && !libstdcpp_throw_abi(name).empty()) ||
+                         (pe_unwinder(runtime) && name=="_Unwind_Resume") || (vc && name=="_CxxThrowException") ||
                          (stl && (name=="?_Xbad_alloc@std@@YAXXZ" || name=="?_Xbad_function_call@std@@YAXXZ" ||
                                   name=="?_Xinvalid_argument@std@@YAXPEBD@Z" || name=="?_Xlength_error@std@@YAXPEBD@Z" ||
                                   name=="?_Xout_of_range@std@@YAXPEBD@Z" || name=="?_Xoverflow_error@std@@YAXPEBD@Z" ||

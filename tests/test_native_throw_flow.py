@@ -259,6 +259,16 @@ def check(exe, root):
         ("ucrtbase.dll", "_invalid_parameter_noinfo", False),
         ("api-ms-win-crt-runtime-l1-1-0.dll", "_invoke_watson", True),
         ("pricing.dll", "_invoke_watson", False),
+        ("libc++.dll", "__cxa_throw", True),
+        ("LIBC++ABI.DLL", "__cxa_rethrow", True),
+        ("libunwind.dll", "_Unwind_Resume", True),
+        ("libc++.dll", "_ZSt9terminatev", True),
+        ("libstdc++-6.dll", "__cxa_call_terminate", True),
+        ("libc++.dll", "_Unwind_Resume", False),
+        ("libunwind.dll", "__cxa_throw", False),
+        ("libc++.dll", "_ZSt20__throw_length_errorPKc", False),
+        ("libunwind.dll", "_Unwind_resume", False),
+        ("my-libc++.dll", "__cxa_throw", False),
     )):
         verify(f"qualified-{i}", fixture(leaf, dll=dll, name=name), stop)
 

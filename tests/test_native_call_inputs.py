@@ -2260,6 +2260,8 @@ def check_crt_transfer(exe, path):
                                ("kernelbase.dll", "ReleaseSRWLockExclusive"),
                                ("libgcc_s_seh-1.dll", "__emutls_get_address"),
                                ("libstdc++-6.dll", "__cxa_guard_acquire"),
+                               ("LIBC++.dll", "__cxa_guard_acquire"),
+                               ("libc++abi.dll", "__cxa_free_exception"),
                                ("ucrtbase.dll", "_time64"), ("msvcrt.dll", "getenv")):
             view, _ = fixture(module, symbol, thunk=thunk)
             assert "sub_1000(" in view, (module, symbol, view)

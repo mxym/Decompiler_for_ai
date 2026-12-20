@@ -1126,7 +1126,7 @@ NativeAnswer query_image(const native::Image &image, const std::filesystem::path
                 const auto &paths=exceptions.get(*owner).paths;
                 if (bytes.size()>=5 && bytes[0]==0xe8 &&
                     std::int64_t(*rva)+5+native::xref::detail::signed32(bytes.data()+1)==*request.direct_ref_target &&
-                    !paths.empty() && paths.size()<=64 && locations.unlisted(locations.position(*selected,*rva))) {
+                    !paths.empty() && locations.unlisted(locations.position(*selected,*rva))) {
                     HandlerSite nested;
                     auto exact=query_image(image,path,request,limit,history,flow,gpu,nested,exceptions,index,lookup,true);
                     if (exact.cleanup_call) return exact;
@@ -1213,6 +1213,10 @@ NativeAnswer query_image(const native::Image &image, const std::filesystem::path
         const native::BodyFormat format{request.overview && from.empty() && !case_index,
                                         request.terse_blocks,call_selector || hint ? *rva : UINT32_MAX,
                                         request.direct_ref_target,call_selector};
+        const auto wide_body=[&] {
+            const auto *paths=call_selector && handler && primary_pe ? &exceptions.get(*owner) : nullptr;
+            return flow->body(range,mode,limit,skip,format,paths);
+        };
         if (whole && mode!=NativeMode::FunctionAssembly && mode!=NativeMode::Fields) {
             // A full rich probe would throw away the first 4096 operand
             // records on overflow. For likely multi-window bodies, build
@@ -1221,7 +1225,7 @@ NativeAnswer query_image(const native::Image &image, const std::filesystem::path
             if (prepare && !flow) flow.emplace(image,gpu);
             if (flow) listing=flow->body_listing(range,prepare);
             if (listing && listing->ops.size()>4096)
-                return flow->body(range,mode,limit,skip,format);
+                return wide_body();
         }
         std::list<native::RecentFunction>::iterator slot;
         if (recent) {
@@ -1251,7 +1255,7 @@ NativeAnswer query_image(const native::Image &image, const std::filesystem::path
                 recent->splice(recent->end(),*recent,slot);
             }
             if (!flow) flow.emplace(image,gpu);
-            return mode==NativeMode::FunctionAssembly ? flow->assembly(range,limit,skip) : flow->body(range,mode,limit,skip,format);
+            return mode==NativeMode::FunctionAssembly ? flow->assembly(range,limit,skip) : wide_body();
         }
         locations.qualify(result,verified);
         if (conditional && result.error.empty())

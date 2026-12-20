@@ -3,6 +3,7 @@
 #include "native_function.hpp"
 #include "native_image.hpp"
 #include "native_noreturn.hpp"
+#include "native_pe_runtime.hpp"
 #include "native_switch.hpp"
 #include "native_value_bits.hpp"
 #include "native_decode.hpp"
@@ -33,12 +34,9 @@ CallInputs runtime_inputs(View linkage,CallEnd &end) {
     const auto split=linkage.find('!');
     if (split==linkage.npos) return {};
     const auto module=linkage.substr(0,split);
-    const auto same_module=[module](View expected) {
-        return module.size()==expected.size() && std::equal(module.begin(),module.end(),expected.begin(),
-            [](char c,char d){return (c>='A' && c<='Z' ? char(c+'a'-'A') : c)==d;});
-    };
+    const auto same_module=[module](View expected) {return pe_module_is(module,expected);};
+    const auto runtime=pe_runtime(module);
     const auto symbol=linkage.substr(split+1);
-    if (same_module("libstdc++-6.dll")) return gnu_inputs(symbol,end);
     const auto fixed=[](std::initializer_list<unsigned> widths) {
         CallInputs result;
         std::copy(widths.begin(),widths.end(),result.bits.begin());
@@ -46,12 +44,21 @@ CallInputs runtime_inputs(View linkage,CallEnd &end) {
         result.resolved=result.encoded=true;
         return result;
     };
+    if (pe_cxx_abi(runtime)) {
+        if (pe_cxx_terminates(runtime,symbol)) {
+            end=CallEnd::Exits;
+            return symbol=="__cxa_call_terminate" ? fixed({64}) : fixed({});
+        }
+        if (runtime==PeRuntime::Libstdcpp || symbol.starts_with("__cxa_"))
+            return gnu_inputs(symbol,end);
+        return {};
+    }
     if (symbol=="__stack_chk_fail" && same_module("libssp-0.dll")) {
         end=CallEnd::Exits;
         return fixed({});
     }
-    if (same_module("libgcc_s_seh-1.dll")) {
-        if (symbol=="__emutls_get_address") return fixed({64});
+    if (pe_unwinder(runtime)) {
+        if (runtime==PeRuntime::Libgcc && symbol=="__emutls_get_address") return fixed({64});
         if (symbol!="_Unwind_Resume") return {};
         end=CallEnd::Resumes;
         return fixed({64});
@@ -558,7 +565,7 @@ InputEncoding itanium_inputs(View raw,bool sysv,unsigned capacity) {
 
 CallInputs gnu_inputs(View name,CallEnd &end) {
     // The exception runtime takes only pointers and a Win64 size_t.
-    // These contracts apply to verified libstdc++ imports, never local
+    // These contracts apply to verified C++ ABI imports, never local
     // routines that happen to use the same spelling.
     if (name.starts_with("__cxa_")) {
         CallInputs result;

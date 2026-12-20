@@ -50,19 +50,21 @@ void local_call_entries(FunctionCode &code,std::span<const std::uint32_t> entrie
 // call can itself live in a landing pad. Enqueue the nested pad only
 // when that physical call is reached, without adding a normal CFG edge.
 struct CleanupWalk {
-    const FunctionCode &normal;
+    std::span<const FlowInstruction> normal;
+    bool complete;
     const std::vector<ExceptionPaths::Path> &paths;
     std::vector<std::uint32_t> roots;
     void protect(std::uint32_t pc,std::uint32_t after,std::vector<std::uint32_t> &pending) {
         const auto it=std::lower_bound(paths.begin(),paths.end(),pc,
             [](const auto &p,auto ip){return p.end<=ip;});
-        if (it==paths.end() || pc<it->begin || after>it->end ||
-            std::find(roots.begin(),roots.end(),it->entry)!=roots.end()) return;
-        roots.push_back(it->entry);
+        if (it==paths.end() || pc<it->begin || after>it->end) return;
+        const auto pos=std::lower_bound(roots.begin(),roots.end(),it->entry);
+        if (pos!=roots.end() && *pos==it->entry) return;
+        roots.insert(pos,it->entry);
         pending.push_back(it->entry);
     }
     bool rejoined(std::uint32_t pc) const {
-        return normal.partial.empty() && normal.ops.contains(pc);
+        return complete && std::ranges::binary_search(normal,pc,{},&FlowInstruction::ip);
     }
 };
 
@@ -6534,25 +6536,25 @@ static bool separate_cleanup(const FunctionCode &code,const ExceptionPaths &path
 // destructor loop. Decode their union once, in a fresh data-flow context.
 // Report physical call sites only. The listing does not assert an execution
 // order or that all of the calls run when any one operation throws.
-static void collect_unwind_calls(const Image &image,const FunctionCode &normal,
-                                 const ExceptionPaths &paths,std::vector<NativeLine> &lines,bool terse) {
-    if (!normal.bound || normal.ops.empty() || normal.fragment || normal.overlap || normal.windowed ||
-        normal.inferred || normal.resume_rva || image.project || !paths.gnu_roots ||
-        paths.paths.empty() || paths.paths.size()>64) return;
-    const auto begin=normal.ops.begin()->first;
-    const auto end=*normal.bound;
-    CleanupWalk pads{normal,paths.paths,{}};
+static void collect_unwind_calls(const Image &image,std::span<const FlowInstruction> normal,
+                                 std::uint32_t end,bool complete,const ExceptionPaths &paths,
+                                 std::vector<NativeLine> &lines,bool terse) {
+    if (normal.empty() || image.project || !paths.gnu_roots || paths.paths.empty()) return;
+    const auto begin=normal.front().ip;
+    if (normal.back().ip>=end || normal.back().length>end-normal.back().ip) return;
+    CleanupWalk pads{normal,complete,paths.paths,{}};
     auto &roots=pads.roots;
     auto prior_end=begin;
     for (const auto &path:paths.paths) {
         if (path.entry<begin || path.entry>=end || path.begin<prior_end ||
             path.begin>=path.end || path.end>end) return;
         prior_end=path.end;
-        auto it=normal.ops.lower_bound(path.begin);
-        for (;it!=normal.ops.end() && it->first<path.end;++it)
-            if (it->second.ins.meta.category==ZYDIS_CATEGORY_CALL &&
-                it->first+it->second.ins.length<=path.end) break;
-        if (it!=normal.ops.end() && it->first<path.end) roots.push_back(path.entry);
+        auto it=std::ranges::lower_bound(normal,path.begin,{},&FlowInstruction::ip);
+        for (;it!=normal.end() && it->ip<path.end;++it)
+            if (it->flow==Flow::Call && it->length<=path.end-it->ip) {
+                roots.push_back(path.entry);
+                break;
+            }
     }
     if (roots.empty()) return;
     std::sort(roots.begin(),roots.end());
@@ -6560,22 +6562,24 @@ static void collect_unwind_calls(const Image &image,const FunctionCode &normal,
     std::pmr::monotonic_buffer_resource storage;
     FunctionCode cleanup(&storage);
     cleanup.fragment=true;
-    const auto status=discover(image,begin,end,true,cleanup,false,512,0,TransferView::Edges,&pads);
+    // The parser already bounds the number of LSDA records. A hundred
+    // records can share just one pad. Charge unique decoded instructions,
+    // keeping the original short budget for the automatic supplement.
+    const auto status=discover(image,begin,end,true,cleanup,false,terse ? 512 : 4096,0,TransferView::Edges,&pads);
     if (status!=WalkEnd::Complete || cleanup.overlap || !cleanup.partial.empty()) return;
     // Landing pads are independent roots, not calls into the middle of
     // an instruction stream. They have no pre-existing outgoing setup.
-    std::sort(roots.begin(),roots.end());
     for (auto root:roots) if (!cleanup.ops.contains(root) && !pads.rejoined(root)) return;
     link_targets(cleanup);
     FunctionBody calls;
-    auto next=normal.ops.begin();
+    auto next=normal.begin();
     for (const auto &[ip,insn]:cleanup.ops) {
         // Cold normal blocks and pads can be interleaved. A catch may
         // rejoin a normal block. Do not report shared calls twice, and
         // reject any disagreement about instruction boundaries.
-        while (next!=normal.ops.end() && next->first+next->second.ins.length<=ip) ++next;
-        if (next!=normal.ops.end() && next->first<ip+insn.ins.length) {
-            if (next->first!=ip || next->second.ins.length!=insn.ins.length) return;
+        while (next!=normal.end() && next->ip+next->length<=ip) ++next;
+        if (next!=normal.end() && next->ip<ip+insn.ins.length) {
+            if (next->ip!=ip || next->length!=insn.ins.length) return;
             continue;
         }
         if (insn.ins.meta.category!=ZYDIS_CATEGORY_CALL || !insn.direct || insn.linked() ||
@@ -6632,6 +6636,31 @@ static void collect_unwind_calls(const Image &image,const FunctionCode &normal,
             render_call_site(image,cleanup,call,true,statement,update_expression,false,std::span(&receiver,1));
         lines.push_back({call.rva,"EH "+text});
     }
+}
+
+static NativeAnswer cleanup_call_page(const std::vector<NativeLine> &calls,const ExceptionPaths &paths,
+                                      std::uint32_t pc,unsigned limit,unsigned skip) {
+    const auto it=std::lower_bound(calls.begin(),calls.end(),pc,
+        [](const auto &line,auto ip){return line.rva<ip;});
+    if (it==calls.end() || it->rva!=pc) return no_call_page();
+    NativeAnswer result;
+    result.cleanup_call=true;
+    result.scope="pseudo-C";
+    if (paths.format.find("unverified")!=std::string::npos)
+        result.scope+="; personality unverified";
+    if (!skip && limit) result.lines.push_back(*it);
+    return result;
+}
+
+// Wide functions already have a sorted graph. Reuse its call boundaries
+// directly without expanding the normal path into full operand records.
+NativeAnswer large_cleanup_call(const Image &image,const FlowListing &code,FlowRange range,
+                                const ExceptionPaths &paths,std::optional<std::vector<NativeLine>> &cache,
+                                std::uint32_t pc,unsigned limit,unsigned skip) {
+    if (!range.end || code.ops.empty() || code.ops.front().ip!=range.start || code.overlapping || code.resume)
+        return no_call_page();
+    if (!cache) collect_unwind_calls(image,code.ops,*range.end,code.partial.empty(),paths,cache.emplace(),false);
+    return cleanup_call_page(*cache,paths,pc,limit,skip);
 }
 
 // A successful call_result is still in the integer evaluator's grammar:
@@ -6738,7 +6767,15 @@ NativeAnswer explain_function(const Image &image, std::uint32_t start, std::opti
     RecentFunction::CleanupCalls local_calls;
     auto unwind=[&](bool terse) -> const std::vector<NativeLine> & {
         auto &calls=(recent ? recent->unwind : local_calls)[terse];
-        if (!calls) collect_unwind_calls(image,code,*exception_paths,calls.emplace(),terse);
+        if (!calls) {
+            auto &lines=calls.emplace();
+            if (!code.bound || code.fragment || code.overlap || code.windowed ||
+                code.inferred || code.resume_rva || image.project || exception_paths->paths.empty()) return lines;
+            std::vector<FlowInstruction> normal;
+            normal.reserve(code.ops.size());
+            for (const auto &[ip,op]:code.ops) normal.push_back(op.as_flow(ip,image.pe.subsystem));
+            collect_unwind_calls(image,normal,*code.bound,code.partial.empty(),*exception_paths,lines,terse);
+        }
         return *calls;
     };
     if (format.require_call) {
@@ -6754,16 +6791,7 @@ NativeAnswer explain_function(const Image &image, std::uint32_t start, std::opti
             // when its exact PC was requested.
             if (!exception_paths || !exception_paths->gnu_roots) return no_call_page();
             const auto &calls=unwind(false);
-            const auto it=std::lower_bound(calls.begin(),calls.end(),format.call_site,
-                [](const auto &line,auto ip){return line.rva<ip;});
-            if (it==calls.end() || it->rva!=format.call_site) return no_call_page();
-            NativeAnswer result;
-            result.cleanup_call=true;
-            result.scope="pseudo-C";
-            if (exception_paths->format.find("unverified")!=std::string::npos)
-                result.scope+="; personality unverified";
-            if (!skip && limit) result.lines.push_back(*it);
-            return result;
+            return cleanup_call_page(calls,*exception_paths,format.call_site,limit,skip);
         }
     }
     std::string scope;

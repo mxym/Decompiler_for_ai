@@ -208,6 +208,43 @@ def gnu_invoice():
     return data
 
 
+def wide_cleanup(padding, count=80, distinct=False):
+    """Most protected ranges share a single pad in the third section."""
+    data=gnu_invoice()
+    data.extend(bytes(0x6c00))
+    struct.pack_into("<H",data,0x86,3)
+    struct.pack_into("<I",data,0x98+16,0x3000)
+    struct.pack_into("<I",data,0x98+56,0x9000)
+    struct.pack_into("<III",data,0x98+240+40+8,0x1000,0x2000,0x1000)
+    struct.pack_into("<8s4I12xI",data,0x98+240+80,b".wide",0x6000,0x3000,0x6000,0x1400,0x60000020)
+    struct.pack_into("16s20s",data,0x690,b"LIBC++.DLL",b"LibUnwind.dll")
+    def leb(value):
+        return bytes([(value & 127) | 128])+leb(value>>7) if value>=128 else bytes([value])
+    def call(ip, target):
+        return b"\xe8"+struct.pack("<i",target-ip-5)
+    normal=bytearray.fromhex("53 48 83 ec 30")
+    normal+=b"\x90"*padding
+    start=len(normal)
+    for _ in range(count):
+        normal+=call(0x3000+len(normal),0x10a0)
+    normal+=bytes.fromhex("48 83 c4 30 5b c3")
+    pad=len(normal)
+    if distinct:
+        normal+=b"\x90"*count
+    normal+=bytes.fromhex("48 89 d9")
+    pc=0x3000+len(normal)
+    body=normal+call(pc,0x10b0)+b"\xff\x15"+struct.pack("<i",0x22c0-pc-11)+b"\xcc"
+    data[0x1400:0x1400+len(body)]=body
+    struct.pack_into("<II",data,0x98+136,0x2000,12)
+    struct.pack_into("<III",data,0x400,0x3000,0x3000+len(body),0x2360)
+    data[0x760:0x76c]=bytes.fromhex("19 05 02 00 05 52 01 30 d0 10 00 00")
+    rows=b"".join(leb(start+i*5)+b"\x05"+leb(pad+(i if distinct else 0))+b"\0" for i in range(count))
+    lsda=b"\xff\xff\x01"+leb(len(rows))+rows
+    assert len(lsda)<=0xc94
+    data[0x76c:0x76c+len(lsda)]=lsda
+    return data,pc
+
+
 def gnu_dispatch():
     """Two MinGW selectors with shared normal and exceptional exits."""
     data = gnu_invoice()
@@ -386,6 +423,32 @@ def check(exe, root):
         assert targets(refs)==[0x1020] and refs==refs2 and selected==exact,(refs,selected)
         assert targets(raw)==[0x1020] and "call " in text(raw),raw
         assert limited==constrained,(limited,constrained)
+    # A shared root must survive a long range list, both transitions
+    # to the wide body path and either population order of the caches.
+    for padding in (0, 4200, 22000):
+        wide,pc=wide_cleanup(padding)
+        path.write_bytes(wide)
+        before,refs,selected,same,interior=call_pages(exe,path,root,"--session-compact",
+            f"explain call:{pc:x} 1","xref call:10b0 32","explain call:@1 1",
+            f"explain call:{pc:x} 1",f"explain call:{pc+1:x} 1")
+        assert targets(before)==targets(refs)==[pc] and "EH call +0x10b0" in text(before),(before,refs)
+        assert selected==same==before and "error" in interior,(selected,same,interior)
+        refs,selected,asm=call_pages(exe,path,root,"--session","xref call:10b0 32","explain @1",f"asm {pc:x} 1")
+        assert targets(refs)==targets(selected)==targets(asm)==[pc] and "EH call " in text(selected),(refs,selected)
+        # A matching name in an unrelated DLL does not close the
+        # cleanup at the call. INT3 on its own is resumable.
+        wide[0x6a0]=ord("x")
+        path.write_bytes(wide)
+        rejected,=call_pages(exe,path,root,"--session",f"explain call:{pc:x} 1")
+        assert "error" in rejected,rejected
+    # The broad entry graph is shared by origin and guards. A reached
+    # local setter is still valid after more than 512 incoming pads.
+    wide,pc=wide_cleanup(4200,520,True)
+    path.write_bytes(wide)
+    source,exact,again=call_pages(exe,path,root,"--session-compact",
+        f"origin {pc:x},rcx",f"explain call:{pc:x}",f"origin {pc:x},rcx")
+    assert source==again and targets(source)==[pc-3] and "mov rcx, rbx" in text(source),source
+    assert targets(exact)==[pc] and "EH call " in text(exact),exact
     # GCC C emits cleanup-only LSDA records with its own personality.
     # Its landing pads are independent xref roots, never ordinary calls.
     def c_handler(blob):
@@ -937,6 +1000,11 @@ def check(exe, root):
     assert "rethrow at +0x1018 -> landing pad +0x1020" in text(inner), inner
     assert targets(outer) == [0x1020] and "resumes unwind at +0x1020" in text(outer), outer
     assert "rethrow" not in text(outer), outer
+    llvm = bytearray(gnu)
+    struct.pack_into("16s20s",llvm,0x690,b"LIBC++ABI.DLL",b"Libunwind.dll")
+    inside, outside = query(llvm, "handlers 100d", "handlers 1018")
+    assert "rethrow at +0x1018 -> landing pad +0x1020" in text(inside), inside
+    assert "resumes unwind at +0x1020" in text(outside), outside
     cold = bytearray(gnu)
     cold[0x218:0x21d] = bytes.fromhex("e9 33 00 00 00")
     cold[0x250:0x25e] = bytes.fromhex("ff 15 f2 10 00 00 cc cc ff 15 62 12 00 00")
