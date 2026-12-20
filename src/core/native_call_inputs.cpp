@@ -860,7 +860,7 @@ struct Probe {
         // Keep pointer candidates recovered from a helper or a local spill
         // separate from proven entry bytes used for the input widths.
         std::array<std::uint16_t,16> aliases{};
-        std::array<Spill,8> saved{};
+        std::array<Spill,16> saved{};
         unsigned saved_count=0;
         // Incoming stack bytes that this path has replaced. Stack
         // arguments can become temporary storage after their last use.
@@ -923,7 +923,7 @@ struct Probe {
     std::array<std::uint8_t,4> scalar_reads{};
     unsigned scalar_vectors=0,pending_vectors=0;
     bool has_lane_copies=false;
-    unsigned remaining=480;
+    unsigned remaining=480,revisited=0;
     bool incomplete=false;
     bool uncertain_flow=false;
     bool rejected_flow=false;
@@ -967,7 +967,7 @@ struct Probe {
     // Only a refinement needs the larger worklist. Keep its storage
     // off the recursive stack and retain a local instruction limit.
     static constexpr unsigned refined_paths=128,refined_steps=960;
-    static constexpr unsigned max_paths=255;
+    static constexpr unsigned max_paths=512;
     unsigned path_limit=refined_paths;
     std::vector<State> extra_paths;
     std::map<U32,SwitchTable> dispatches;
@@ -976,20 +976,20 @@ struct Probe {
     // Each join sees only states at its instruction, in queue order.
     // scheduled guards the sparse heads, so small probes need not clear
     // a table spanning the whole decode window.
-    static constexpr unsigned char no_path=0xff;
+    static constexpr std::uint16_t no_path=0xffff;
     static_assert(max_paths<=no_path);
     std::array<std::uint64_t,retry_limit/64> scheduled{};
-    std::array<unsigned char,max_paths> following;
+    std::array<std::uint16_t,max_paths> following;
     // Only the outermost retry can cross the ordinary byte window.
     // Keep the additional, sparsely initialized positions off the
     // recursive stack. The bitmaps above guard both halves together.
     struct Positions {
-        std::array<unsigned char,limit> first;
+        std::array<std::uint16_t,limit> first;
         std::array<int,limit> stack;
     };
     Positions positions;
     std::unique_ptr<Positions> more_positions;
-    unsigned char &first_path(unsigned off) {
+    std::uint16_t &first_path(unsigned off) {
         return off<limit ? positions.first[off] : more_positions->first[off-limit];
     }
 
@@ -1200,6 +1200,10 @@ struct Probe {
         }
         return dead;
     }
+    bool needs_narrow(const State &a,const State &b) const {
+        return !stack_bytes && !narrow_exit &&
+            (self_call || indirect_return_storage || a.stored || b.stored);
+    }
     bool covered_state(const State &old,State incoming) {
         // Use one real incoming state. Combining the stores from two
         // different arms could manufacture a return alias. A path with
@@ -1212,10 +1216,10 @@ struct Probe {
         incoming.passed_addresses=old.passed_addresses;
         incoming.vector=old.vector;
         const auto dead=killed_before_read(old.off);
-        // A recursive return needs an independent exit. Keep a possible
-        // narrow witness until we see one, and retain pre-store fields
-        // that could rule out an implicit return buffer.
-        if ((self_call && !narrow_exit && (incoming.narrow_values&~old.narrow_values&~dead)) ||
+        // A narrow exit or an existing field can rule out a hidden
+        // result pointer. Keep the path providing that evidence until
+        // observed. Stack layouts always reject possible result storage.
+        if ((needs_narrow(old,incoming) && (incoming.narrow_values&~old.narrow_values&~dead)) ||
             (!(dead&1u) && (incoming.field_result&~old.field_result))) return false;
         incoming.copies=(incoming.copies&~dead)|(old.copies&dead);
         incoming.preserved=(incoming.preserved&~dead)|(old.preserved&dead);
@@ -1225,6 +1229,24 @@ struct Probe {
             incoming.aliases[reg]=old.aliases[reg];
             incoming.call_results[reg]=old.call_results[reg];
             incoming.values[reg]=old.values[reg];
+        }
+        // Alias masks describe possible returns, not observed argument
+        // reads. One path must cover every alias at its actual location.
+        // Never union two paths or equate a call result to a direct copy.
+        for (unsigned j=0;j<old.values.size();++j) {
+            if ((incoming.call_results[j]&~old.call_results[j]) ||
+                (incoming.aliases[j]&~old.aliases[j])) return false;
+        }
+        incoming.call_results=old.call_results;
+        incoming.aliases=old.aliases;
+        if ((incoming.saved_count || old.saved_count) && incoming.saved!=old.saved) {
+            if (incoming.saved_count>old.saved_count) return false;
+            for (const auto &slot:std::span(incoming.saved).first(incoming.saved_count)) {
+                const auto other=saved_at(old,slot.at);
+                if ((slot.inputs&~other.inputs) || (slot.result&~other.result)) return false;
+            }
+            incoming.saved=old.saved;
+            incoming.saved_count=old.saved_count;
         }
         if (static_cast<const AbiState &>(old)!=incoming) return false;
         for (unsigned j=0;j<old.values.size();++j) {
@@ -1237,13 +1259,25 @@ struct Probe {
     }
     bool merge(unsigned i,const State &s) {
         auto &old=path(i);
-        // An exact retry state can keep a single path's width witness.
-        // A path with *more* live nonvolatile bytes also checks every
-        // possible conflicting use of a subset of those same bytes.
-        // Never combine different argument sources or different aliases.
+        // Keep register identity exact on the first pass. Retry joins
+        // can retain one real state covering the other's pending uses.
         if (!refine && (old.narrow_values!=s.narrow_values || old.flags!=s.flags)) return false;
-        if (static_cast<const AbiState &>(old)!=s || old.values!=s.values) {
-            if (!refine || layout || unix_abi || !covered_state(old,s)) return false;
+        const bool can_cover=refine && !layout && !unix_abi;
+        const bool witness=(needs_narrow(old,s) && (s.narrow_values&~old.narrow_values)) ||
+                           (s.field_result&~old.field_result);
+        if (static_cast<const AbiState &>(old)!=s || old.values!=s.values || (can_cover && witness)) {
+            if (!can_cover) return false;
+            if (!covered_state(old,s)) {
+                // Replacement is valid only before visiting this state.
+                // Outgoing writes and valid flags must hold on both arms.
+                if (i<next_path || !covered_state(s,old)) return false;
+                const auto outgoing=old.outgoing&s.outgoing;
+                const auto flags=old.flags&s.flags;
+                old=s;
+                old.outgoing=outgoing;
+                old.flags=flags;
+                return true;
+            }
         }
         // Intersect writes before visiting a join. On a back edge, a
         // difference in private spills need not replay the whole loop.
@@ -1281,7 +1315,7 @@ struct Probe {
             undecoded(s,true);
             return true;
         }
-        *link=static_cast<unsigned char>(queued-1);
+        *link=static_cast<std::uint16_t>(queued-1);
         following[queued-1]=no_path;
         word|=bit;
         return true;
@@ -1494,25 +1528,25 @@ struct Probe {
         return (origin|s.aliases[id])&initial_args;
     }
     static Spill saved_at(const State &s,int at) {
-        if (!s.saved_count) return {};
-        for (const auto &slot:s.saved) if (slot && slot.at==at) return slot;
+        for (const auto &slot:std::span(s.saved).first(s.saved_count)) if (slot.at==at) return slot;
         return {};
     }
-    static void write_saved(State &s,int at,int end,Spill value) {
-        if (!value && !s.saved_count) return;
-        Spill *available=nullptr;
-        for (auto &slot:s.saved) {
-            if (slot && slot.at<end && at<slot.at+8) {
-                slot={};
-                --s.saved_count;
-            }
-            if (!slot && !available) available=&slot;
+    // Keep a dense set of live aliases. Losing an entry on overflow
+    // could hide a write through the returned pointer.
+    static bool write_saved(State &s,int at,int end,Spill value) {
+        if (!value && !s.saved_count) return true;
+        for (unsigned i=0;i<s.saved_count;) {
+            auto &slot=s.saved[i];
+            if (slot.at<end && at<slot.at+8) {
+                slot=s.saved[--s.saved_count];
+                s.saved[s.saved_count]={};
+            } else ++i;
         }
-        if (value && available) {
-            value.at=at;
-            *available=value;
-            ++s.saved_count;
-        }
+        if (!value) return true;
+        if (s.saved_count==s.saved.size()) return false;
+        value.at=at;
+        s.saved[s.saved_count++]=value;
+        return true;
     }
     unsigned mapped_origins(const State &s,unsigned inputs) const {
         if (!inputs) return 0;
@@ -1613,8 +1647,7 @@ struct Probe {
                 op.mem.base==ZYDIS_REGISTER_RSP && op.mem.disp.value>=32 &&
                 op.mem.disp.value+op.size/8<=32+stack_span && op.size && op.size<=64 && op.size%8==0)
                 s.outgoing|=((StackMask{1}<<(op.size/8))-1u)<<(op.mem.disp.value-32);
-            if (op.actions&ZYDIS_OPERAND_ACTION_WRITE) write_saved(s,at,end,stored ? *stored : Spill{});
-            return true;
+            return !(op.actions&ZYDIS_OPERAND_ACTION_WRITE) || write_saved(s,at,end,stored ? *stored : Spill{});
         }
         // In a nested helper a scalar stack parameter can be supplied
         // locally by the wrapper. Keep a union over all paths in this
@@ -1639,8 +1672,7 @@ struct Probe {
             if (op.actions&ZYDIS_OPERAND_ACTION_WRITE) {
                 if (op.size<64 && s.saved_count && saved_at(s,at-at%8)) return false;
                 if (stored && *stored && at%8) return false;
-                write_saved(s,at,end,stored ? *stored : Spill{});
-                if (stored && *stored && !saved_at(s,at)) return false;
+                if (!write_saved(s,at,end,stored ? *stored : Spill{})) return false;
                 s.replaced|=mask;
                 written_slots|=1u<<((at-40)/8);
             }
@@ -1810,7 +1842,7 @@ struct Probe {
         if (start==no_stack || start<s.stack[4] || start>=0 || width<8 || width>64 ||
             (fixed_width::low(width)&~zeros.registers[0]) || zeros.repeat>-start/(width/8)) return false;
         const auto end=start+zeros.repeat*(width/8);
-        write_saved(s,start,end,{});
+        if (!write_saved(s,start,end,{})) return false;
         if (end>s.stack[4]+32 && start<s.stack[4]+32+stack_span) s.outgoing=0;
         s.stack[7]=end;
         s.stack[1]=no_stack;
@@ -2003,7 +2035,7 @@ struct Probe {
                 spill(ops[0].reg.value) : Spill{};
             if (!unix_abi && ops[0].type==ZYDIS_OPERAND_TYPE_REGISTER && stack_base(s,ops[0].reg.value)!=no_stack)
                 s.frame_escaped=true;
-            write_saved(s,s.stack[4]-8,s.stack[4],origins);
+            if (!write_saved(s,s.stack[4]-8,s.stack[4],origins)) return false;
         }
         const bool move_to_home=!unix_abi && m==ZYDIS_MNEMONIC_MOV && ins.operand_count_visible==2 &&
             ops[0].type==ZYDIS_OPERAND_TYPE_MEMORY && ops[1].type==ZYDIS_OPERAND_TYPE_REGISTER;
@@ -2700,7 +2732,11 @@ struct Probe {
                 undecoded(s,true);
                 return true;
             }
-            --remaining;
+            // A full replay pays once for each new instruction and
+            // once per pair of repeat visits. All visits still spend
+            // shared helper work and check decoding and stack height.
+            const bool repeat=path_limit==max_paths && (starts[s.off/64]&(std::uint64_t{1}<<(s.off%64)));
+            if (!repeat || !(revisited++&1)) --remaining;
             if (budget.instructions) --budget.instructions;
             Ins ins;
             Operand ops[ZYDIS_MAX_OPERAND_COUNT];

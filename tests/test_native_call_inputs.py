@@ -2380,6 +2380,50 @@ def check_stack_replay(exe, path):
     assert "sub_1000(" not in view(padding=3900, branch=True)
 
 
+def check_stack_joins(exe, path):
+    setup = "c7442420 07000000 4889d9 ba 04000000 41b8 03000000 41b9 02000000"
+
+    def view(count, finish="", conditional=True):
+        body = bytes.fromhex("8b442428 0301 03c2 4401c0 4401c8 4881ecc8000000")
+        for j in range(count):
+            offset = 32 + 8*j
+            store = bytes.fromhex("48898c24") + offset.to_bytes(4, "little")
+            if conditional:
+                body += bytes.fromhex("85d2 74") + bytes([len(store)])
+            body += store
+        body += bytes.fromhex(finish + " 4881c4c8000000 c3")
+        entry = 0x1000 + (len(body)+15)//16*16
+        return pe_call(exe, path, [body], setup, slots=(0x1000, entry), frame=0x48)
+
+    # Every join has a real incoming path carrying all earlier copies.
+    # An actual readback from a possible result buffer is still decisive.
+    assert "sub_1000(" in view(12)
+    assert "sub_1000(" in view(16, conditional=False)
+    assert "sub_1000(" not in view(17, conditional=False)
+    for count, conditional in ((9, False), (12, True)):
+        assert "sub_1000(" not in view(count, "8901 488b442460", conditional)
+
+    # Store through one pointer and return the other. Combining arms
+    # would invent an alias. Changing one write makes it real.
+    split = "85d2 7409 8901 4889542478 eb07 "
+    assert "sub_1000(" in view(5, split + "8902 48894c2478 488b442478")
+    assert "sub_1000(" not in view(5, split + "8901 48894c2478 488b442478")
+    joins = "85d2 740190 "
+    assert "sub_1000(" in view(0, joins * 290)
+    assert "sub_1000(" not in view(0, joins * 550)
+
+    # An opaque call may return a written pointer. A distinct arm with a
+    # 32-bit exit rules out a hidden result. Keep that witness at the join.
+    wide = bytes.fromhex("48c7c0 ffffffff")
+    for result, valid in ((bytes.fromhex("31c0"), True), (wide, False)):
+        body = bytes.fromhex("4883ec28 8911 4531c0 4531c9") + b"\x90" * 590
+        body += bytes.fromhex("f6c201 740b ff15 00010000 4883c428 c3 85d2 7409")
+        body += wide + bytes((0xeb, len(result))) + result + bytes.fromhex("4883c428 c3")
+        entry = 0x1000 + (len(body)+15)//16*16
+        reply = pe_call(exe, path, [body], "4889d9 ba 07000000", slots=(0x1000, entry), frame=0x38)
+        assert ("sub_1000(rbx,edx=7)" in reply) == valid, reply
+
+
 def check_bounded_target(exe, path):
     narrow_exit = bytes.fromhex("89 c8 c3")
     late_exit = bytes.fromhex("31 c0 c3")
@@ -3255,6 +3299,7 @@ if __name__ == "__main__":
         check_itanium_templates(exe, root / "arithmetic.dll")
         check_bounded_target(exe, root / "bounded.dll")
         check_stack_replay(exe, root / "stack-replay.dll")
+        check_stack_joins(exe, root / "stack-joins.dll")
         check_lifetime_aliases(exe, root / "lifetime.dll")
         check_byte_import(exe, root / "byte-import.dll")
         check_import_budget(exe, root / "import-budget.dll")
