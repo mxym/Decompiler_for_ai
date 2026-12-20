@@ -380,6 +380,18 @@ std::vector<Image::RuntimePiece> Image::nearby_typed_records(const RuntimePiece 
     return candidates;
 }
 
+// Bound a forward check of the gap after a verified unwind row.
+std::optional<std::uint32_t> Image::preceding_runtime_end(std::uint32_t rva) const {
+    const auto table=runtime_table(*this);
+    const auto next=next_runtime(table,rva);
+    if (!next) return {};
+    const auto row=integer<RuntimeRow>(table.data()+(next-1)*12);
+    if (row.begin>=row.end || row.end>rva) return {};
+    const auto piece=runtime_piece(row.end-1);
+    if (!piece || piece->end!=row.end || piece->begin!=row.begin) return {};
+    return row.end;
+}
+
 // A backward walk asks whether each instruction starts a new function.
 // Cache only the interior of a simple PE row. Intersect every comparison
 // along the lookup so even a non-monotone table takes exactly the same

@@ -178,8 +178,14 @@ bool prior_reset(const Image &image,const PeerBody &code,Position start,U32 call
 // through a possibly aliasing address cannot fill a gap in this group.
 void stack_group(const Image &image,const PeerBody &code,Position it,const WinCallTrial &trial,CallPeers &out) {
     unsigned written=0,integer=0,vectors=0,consumed=0,seen=0;
+    constexpr auto stack_end=32+8*static_cast<int>(WinStackWidths{}.size());
+    // Only the first adjacent extra slot is needed to establish a
+    // longer group. Keep scanning past disjoint local writes so an
+    // earlier setup of that extra slot can still veto the trial.
+    const auto slots=std::find(trial.stack.begin(),trial.stack.end(),0)-trial.stack.begin();
+    const auto group_end=slots ? 40+8*static_cast<int>(slots) : stack_end;
     unsigned stack_gpr=0,stack_xmm=0,needs_integer=0,addressed=0,stored_gpr=0;
-    bool widths=true;
+    bool widths=true,older=false;
     const auto label=std::upper_bound(code.labels.begin(),code.labels.end(),it->ip);
     const auto start=label==code.labels.begin() ? 0u : *std::prev(label);
     for (unsigned steps=0;steps<32 && it!=code.ops.begin() && it->ip>start;++steps) {
@@ -214,10 +220,11 @@ void stack_group(const Image &image,const PeerBody &code,Position it,const WinCa
                     dst.size==64 && ops[1].mem.base==ZYDIS_REGISTER_RSP &&
                     ops[1].mem.index==ZYDIS_REGISTER_NONE) {
                     const auto offset=ops[1].mem.disp.value;
-                    if (offset>=32 && offset<96) addressed|=1u<<((offset-32)/8);
+                    if (offset>=32 && offset<stack_end) addressed|=1u<<((offset-32)/8);
                 }
                 stored_gpr&=~source;
             }
+            if (older) continue;
             // A temporary that supplied a proved stack slot is not
             // another argument of the same ordinal. It cannot stand
             // in for the matching register in the other bank. A later
@@ -278,7 +285,17 @@ void stack_group(const Image &image,const PeerBody &code,Position it,const WinCa
             dst.type!=ZYDIS_OPERAND_TYPE_MEMORY || dst.mem.base!=ZYDIS_REGISTER_RSP ||
             dst.mem.index!=ZYDIS_REGISTER_NONE || ins.operand_count_visible!=2) break;
         const auto off=dst.mem.disp.value;
-        if (off<32 || off>=96) break;
+        if (off<32 || off>=stack_end) break;
+        if (off>=group_end) {
+            if (ins.mnemonic!=ZYDIS_MNEMONIC_MOV && !xmm_store_copy(ins,ops)) break;
+            // Older scratch registers cannot corroborate the group.
+            // Keep scanning for a conflicting store in its next slot.
+            if (written) {
+                if (std::popcount(integer|vectors)<2) break;
+                older=true;
+            }
+            continue;
+        }
         if (off%8 || !frame_slot(dst,ins.address_width) || !dst.size ||
             (ins.mnemonic!=ZYDIS_MNEMONIC_MOV && !xmm_store_copy(ins,ops))) return;
         const auto ordinal=static_cast<unsigned>((off-32)/8);
@@ -290,7 +307,7 @@ void stack_group(const Image &image,const PeerBody &code,Position it,const WinCa
             // the arguments. Require independent callee evidence for
             // every position before counting it, even for a veto.
             if (dst.size%64 || ops[1].size!=dst.size || !xmm_store_copy(ins,ops)) return;
-            if (off+dst.size/8>96 || !trial.stack[ordinal+dst.size/64-1]) {
+            if (off+dst.size/8>stack_end || !trial.stack[ordinal+dst.size/64-1]) {
                 widths=false;
                 continue;
             }

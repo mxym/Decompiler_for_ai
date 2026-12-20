@@ -11,6 +11,7 @@
 #include "native_xref_decode.hpp"
 #include "demangle.hpp"
 #include <bit>
+#include <bitset>
 #include <charconv>
 #include <cstring>
 #include <initializer_list>
@@ -19,8 +20,39 @@
 namespace dfa::native {
 namespace {
 using U32=std::uint32_t;
-using StackMask=std::uint64_t;
 constexpr int stack_span=8*static_cast<int>(WinStackWidths{}.size());
+// One bit per byte. Keep the common first eight slots in the low
+// word and split a store crossing the boundary without a wide shift.
+struct StackMask {
+    std::uint64_t low=0, high=0;
+    constexpr StackMask(std::uint64_t low=0,std::uint64_t high=0):low(low),high(high) {}
+    static StackMask bytes(std::int64_t first,unsigned count) {
+        const auto bits=fixed_width::low(count);
+        if (first>=64) return {0,bits<<(first-64)};
+        return {bits<<first,first+count>64 ? bits>>(64-first) : 0};
+    }
+    explicit operator bool() const {return low || high;}
+    bool operator==(const StackMask &) const=default;
+    StackMask operator~() const {return {~low,~high};}
+    StackMask operator&(StackMask v) const {return {low&v.low,high&v.high};}
+    StackMask operator|(StackMask v) const {return {low|v.low,high|v.high};}
+    StackMask &operator&=(StackMask v) {return *this=*this&v;}
+    StackMask &operator|=(StackMask v) {return *this=*this|v;}
+    unsigned slots() const {
+        return high ? 8+(std::bit_width(high)+7)/8 : (std::bit_width(low)+7)/8;
+    }
+    // Holes, including between the two words, cannot establish a
+    // contiguous prefix. Preserve the highest consumed byte per slot.
+    bool layout(WinStackWidths &out) const {
+        const unsigned count=slots();
+        for (unsigned i=0;i<count;++i) {
+            const auto used=unsigned((i<8 ? low : high)>>(8*(i%8)))&255u;
+            if (!used) return false;
+            out[i]=static_cast<std::uint8_t>(8*std::bit_ceil(static_cast<unsigned>(std::bit_width(used))));
+        }
+        return true;
+    }
+};
 static_assert(stack_span==sizeof(StackMask)*8);
 using Reg=ZydisRegister;
 using Operand=ZydisDecodedOperand;
@@ -756,7 +788,8 @@ struct Budget {
             closed[count++]={target,independent_level,result};
     }
 };
-InputProbe inspect(const Image &image,U32 target,Budget &budget,unsigned depth,bool *skipped=nullptr);
+InputProbe inspect(const Image &image,U32 target,Budget &budget,unsigned depth,bool *skipped=nullptr,
+                   U32 *forward=nullptr);
 
 // Recognize stack helpers by their register effects, independently of
 // symbol names. Both scratch registers are saved, all branches stay
@@ -1713,13 +1746,13 @@ struct Probe {
                 (op.actions&ZYDIS_OPERAND_ACTION_WRITE) && op.mem.base==ZYDIS_REGISTER_RSP &&
                 op.mem.disp.value>=32 && op.mem.disp.value+op.size/8<=32+stack_span &&
                 op.size && !(op.size%8) && (op.size<=64 || !(op.mem.disp.value%8)))
-                s.outgoing|=fixed_width::low(op.size/8)<<(op.mem.disp.value-32);
+                s.outgoing|=StackMask::bytes(op.mem.disp.value-32,op.size/8);
             return !(op.actions&ZYDIS_OPERAND_ACTION_WRITE) || write_saved(s,at,end,stored ? *stored : Spill{});
         }
         if (block!=ZYDIS_REGISTER_NONE && !depth && !layout && !extended && !shared_lifetime &&
             !s.frame_escaped && at>=40 && !(at%8) && end<=40+stack_span &&
             op.actions==ZYDIS_OPERAND_ACTION_READ) {
-            const auto mask=fixed_width::low(op.size/8)<<(at-40);
+            const auto mask=StackMask::bytes(at-40,op.size/8);
             if (!(s.replaced&mask) && forwards_slots(s,block,op.size)) {
                 stack_bytes|=mask;
                 return true;
@@ -1731,7 +1764,7 @@ struct Probe {
         // A pointer-sized reload would need stack alias propagation.
         if (!unix_abi && depth && !layout && scalar_access && op.mem.base==ZYDIS_REGISTER_RSP &&
             at>=40 && end<=40+stack_span && op.size && op.size<=32 && op.size%8==0) {
-            stack_bytes|=((StackMask{1}<<(op.size/8))-1u)<<(at-40);
+            stack_bytes|=StackMask::bytes(at-40,op.size/8);
             stack_overwrite|=op.actions!=ZYDIS_OPERAND_ACTION_READ || atomic ||
                 at%8+op.size/8>8;
             return true;
@@ -1745,7 +1778,7 @@ struct Probe {
             op.size>=8 && op.size<=64 && std::has_single_bit(unsigned(op.size)) &&
             at%8+op.size/8<=8 && (update || op.actions==ZYDIS_OPERAND_ACTION_READ ||
                 op.actions==ZYDIS_OPERAND_ACTION_WRITE)) {
-            const auto mask=((StackMask{1}<<(op.size/8))-1u)<<(at-40);
+            const auto mask=StackMask::bytes(at-40,op.size/8);
             if (op.actions&ZYDIS_OPERAND_ACTION_READ) stack_bytes|=mask&~s.replaced;
             if (op.actions&ZYDIS_OPERAND_ACTION_WRITE) {
                 if (op.size<64 && s.saved_count && saved_at(s,at-at%8)) return false;
@@ -3292,13 +3325,8 @@ struct Probe {
         result.count=std::bit_width(positions);
         result.unresolved=0;
         result.vectors=static_cast<std::uint8_t>(scalar_vectors);
-        unsigned total=result.count;
-        auto used=stack_bytes;
-        for (unsigned i=0;used;++i,used>>=8) {
-            if (!(used&255)) return fallback;
-            result.stack[i]=static_cast<std::uint8_t>(8*std::bit_ceil(static_cast<unsigned>(std::bit_width(used&255))));
-            ++total;
-        }
+        if (!stack_bytes.layout(result.stack)) return fallback;
+        const unsigned total=result.count+stack_bytes.slots();
         // Ordinary nested names need not distinguish a static method from
         // a nonstatic one. Select the shift by the actual positions, then
         // require agreement on the class and width of every scalar.
@@ -3368,12 +3396,8 @@ struct Probe {
         candidate.peers=partial && stack_bytes;
         candidate.vectors=static_cast<std::uint8_t>(scalar_vectors|trailing);
         if (!extended) candidate.typed_setup=static_cast<std::uint8_t>(scalar_vectors&~typed_vectors);
-        unsigned total=count;
-        for (auto used=stack_bytes;used;used>>=8) {
-            if (!(used&255)) return {};
-            candidate.stack[total++-4]=static_cast<std::uint8_t>(
-                8*std::bit_ceil(static_cast<unsigned>(std::bit_width(used&255))));
-        }
+        if (!stack_bytes.layout(candidate.stack)) return {};
+        const unsigned total=count+stack_bytes.slots();
         const auto *decl=extended ? extended : layout;
         const unsigned receiver=decl && decl->optional_object && total==decl->count+1;
         if (named_gap) candidate.vectors|=static_cast<std::uint8_t>((decl->floating<<receiver)&missing);
@@ -3410,10 +3434,10 @@ struct Probe {
             !uncertain_flow && !unknown_jump && !direct_tail && !open_tail && !bounded_callee &&
             !indirect_return_storage && !written_slots && !layout && !extended &&
             !(uncertain_return && !narrow_exit) &&
-            std::bit_width(self_union)<=8*(total-4)) {
+            self_union.slots()<=total-4) {
             StackMask needed=0;
             for (unsigned i=0;i<total-4;++i)
-                needed|=((StackMask{1}<<(candidate.stack[i]/8))-1)<<(8*i);
+                needed|=StackMask::bytes(8*i,candidate.stack[i]/8);
             if (!(needed&(~self_supplied|merged_outgoing))) candidate.peers=false;
         }
         return candidate;
@@ -3493,7 +3517,7 @@ struct Probe {
         }
         // A write alone cannot establish an incoming parameter.
         // Do not infer a shorter signature by ignoring a final spill.
-        if (written_slots && std::bit_width(written_slots)>(std::bit_width(stack_bytes)+7)/8)
+        if (written_slots && std::bit_width(written_slots)>stack_bytes.slots())
             input_conflict=incomplete=true;
         // Preserve only the locally observed inputs. Padding supplies
         // neither a return nor a no-return contract. Require a real RET
@@ -3691,34 +3715,89 @@ struct Probe {
 
 bool leaf_entry(const Image &image,U32 target,const PeSection &section) {
     if (target==section.rva) return true;
-    if (target%8 || target-section.rva<3 || !image.contiguous_code(target-3,4)) return false;
-    const auto preceding=image.at(target-3,true);
-    if (preceding.size()>=3 && std::all_of(preceding.begin(),preceding.begin()+3,[](auto b){return b==0xcc;}))
-        return true;
-
-    // Architectural NOPs may pad the gap after a known function. Requiring
-    // its verified end avoids treating an aligned internal label as an entry.
-    for (unsigned n=0;n<=15 && target-section.rva>n;++n) {
-        const auto start=target-n;
-        const auto earlier=image.runtime_piece(start-1);
-        if (!earlier || earlier->end!=start) continue;
-        if (!n) return true;
-        if (!image.contiguous_code(start,n+1)) return false;
-        auto padding=image.at(start,true);
-        if (padding.size()<n) return false;
-        padding=padding.first(n);
-        while (!padding.empty()) {
-            Ins ins;
-            Operand ops[ZYDIS_MAX_OPERAND_COUNT_VISIBLE];
-            if (!intel_decoder().read(padding,ins,ops) || ins.mnemonic!=ZYDIS_MNEMONIC_NOP) return false;
-            padding=padding.subspan(ins.length);
-        }
-        return true;
+    if (!(target%8) && target-section.rva>=3 && image.contiguous_code(target-3,4)) {
+        const auto preceding=image.at(target-3,true);
+        if (preceding.size()>=3 && std::all_of(preceding.begin(),preceding.begin()+3,[](auto b){return b==0xcc;}))
+            return true;
     }
-    return false;
+    const auto earlier=image.preceding_runtime_end(target);
+    if (earlier && *earlier==target) return true;
+    // Several adjacent leaves can share the gap between unwind rows.
+    // Decode forward from an independent boundary. A RET byte inside
+    // another instruction, or a branch into the candidate, is insufficient.
+    constexpr unsigned limit=512;
+    const U32 start=std::max(section.rva,earlier.value_or(section.rva));
+    if (target%4 || start>=target || target-start>limit ||
+        !image.contiguous_code(start,target-start+1)) return false;
+    auto bytes=image.at(start,true);
+    if (bytes.size()<target-start) return false;
+    bytes=bytes.first(target-start);
+    std::bitset<limit> starts,branches;
+    bool closed=true;
+    while (!bytes.empty()) {
+        const auto pc=target-static_cast<U32>(bytes.size());
+        if (closed && bytes.front()==0xcc) {
+            bytes=bytes.subspan(1);
+            continue;
+        }
+        Ins ins;
+        Operand ops[ZYDIS_MAX_OPERAND_COUNT];
+        if (!intel_decoder().read_data_selected(bytes,ins,ops)) return false;
+        starts.set(pc-start);
+        bytes=bytes.subspan(ins.length);
+        if (ins.mnemonic==ZYDIS_MNEMONIC_NOP) continue;
+        if (ins.meta.category==ZYDIS_CATEGORY_RET) {
+            if (ins.mnemonic!=ZYDIS_MNEMONIC_RET || ins.operand_count_visible) return false;
+            closed=true;
+            continue;
+        }
+        const auto category=ins.meta.category;
+        if (category==ZYDIS_CATEGORY_CALL || category==ZYDIS_CATEGORY_INTERRUPT ||
+            category==ZYDIS_CATEGORY_SYSRET || category==ZYDIS_CATEGORY_SYSCALL ||
+            category==ZYDIS_CATEGORY_SYSTEM || terminal_instruction(ins,image.pe.subsystem)) return false;
+        closed=category==ZYDIS_CATEGORY_UNCOND_BR;
+        if (closed || category==ZYDIS_CATEGORY_COND_BR) {
+            if (ops[0].type!=ZYDIS_OPERAND_TYPE_IMMEDIATE || !ops[0].imm.is_relative) return false;
+            const auto dest=std::int64_t(pc)+ins.length+ops[0].imm.value.s;
+            if (dest>=start && dest<target) branches.set(static_cast<unsigned>(dest-start));
+            else {
+                if (!closed || dest<=0 || dest>=UINT32_MAX) return false;
+                const auto piece=image.runtime_piece(static_cast<U32>(dest));
+                if (!piece || piece->entry!=dest || piece->begin!=dest) return false;
+            }
+        }
+        for (unsigned i=0;i<ins.operand_count;++i)
+            if (ops[i].type==ZYDIS_OPERAND_TYPE_REGISTER &&
+                (ops[i].actions&ZYDIS_OPERAND_ACTION_MASK_WRITE) && gpr_number(ops[i].reg.value)==4) return false;
+    }
+    return closed && (branches&~starts).none();
 }
 
-InputProbe inspect(const Image &image,U32 target,Budget &budget,unsigned depth,bool *skipped) {
+// A tail transfer with no argument or stack changes can be checked
+// against the destination's full input analysis. Nested summaries have
+// no way to validate the outer caller's stack stores or scalar setup.
+U32 forwarding_entry(U32 target,std::span<const std::uint8_t> code,bool bounded) {
+    if (code.empty() || (bounded && code.size()>32)) return 0;
+    unsigned off=0;
+    if (code.size()>=4 && code[0]==0xf3 && code[1]==0x0f && code[2]==0x1e && code[3]==0xfa) off=4;
+    // A frame-pointer-only prologue immediately undone before the jump.
+    if (bounded && code.size()>=off+5 && code[off]==0x55 && code[off+1]==0x48 &&
+        ((code[off+2]==0x89 && code[off+3]==0xe5) || (code[off+2]==0x8b && code[off+3]==0xec)) &&
+        code[off+4]==0x5d) off+=5;
+    if (code.size()<off+2 || (code[off]!=0xe9 && code[off]!=0xeb)) return 0;
+    Ins ins;
+    Operand ops[ZYDIS_MAX_OPERAND_COUNT_VISIBLE];
+    if (!intel_decoder().read(code.subspan(off),ins,ops) || ins.mnemonic!=ZYDIS_MNEMONIC_JMP ||
+        ops[0].type!=ZYDIS_OPERAND_TYPE_IMMEDIATE || !ops[0].imm.is_relative) return 0;
+    off+=ins.length;
+    const auto dest=std::int64_t(target)+off+ops[0].imm.value.s;
+    if (dest<=0 || dest>=UINT32_MAX || (dest>=target && dest<std::int64_t(target)+off)) return 0;
+    if (bounded && !std::ranges::all_of(code.subspan(off),[](auto byte){return byte==0xcc || byte==0x90;}))
+        return 0;
+    return static_cast<U32>(dest);
+}
+
+InputProbe inspect(const Image &image,U32 target,Budget &budget,unsigned depth,bool *skipped,U32 *forward) {
     if (depth>=budget.active.size() ||
         std::find(budget.active.begin(),budget.active.begin()+depth,target)!=budget.active.begin()+depth ||
         (image.has_entry() && target==image.pe.entry_rva) || image.go_code(target) ||
@@ -3766,7 +3845,10 @@ InputProbe inspect(const Image &image,U32 target,Budget &budget,unsigned depth,b
         // search with mapped text and the next known entry. Every path must
         // close before the search boundary; it is not a function extent.
         inferred_leaf=raw->primary.empty();
-        const auto limit=inferred_leaf ? std::size_t{96} : std::size_t(Probe::limit);
+        // Nested calls share the caller's path and instruction allowance.
+        // Keep the short anonymous window there. A root request can use
+        // its own budget to prove a longer leaf.
+        const auto limit=inferred_leaf ? (depth ? std::size_t{96} : std::size_t{512}) : std::size_t(Probe::limit);
         auto window=image.inferred_length(target,std::min(bytes.size(),limit));
         if (image.coff) if (auto next=image.coff->load(image).next_named_address(target))
             window=std::min(window,std::size_t(*next-target));
@@ -3777,6 +3859,9 @@ InputProbe inspect(const Image &image,U32 target,Budget &budget,unsigned depth,b
     }
     const auto n=std::min(extent,Probe::limit);
     if (!n || bytes.size()<n || !image.contiguous_code(target,n)) return {};
+    if (forward && !depth && !image.sysv_abi() && raw->primary.empty() && !shared && !layout &&
+        (!piece || (!piece->handler_flags && piece->end==piece->entry_end)))
+        *forward=forwarding_entry(target,bytes.first(n),bool(piece));
     --budget.targets;
     budget.active[depth]=target;
     const auto previous_cycles=budget.cycles;
@@ -4127,7 +4212,8 @@ CallInputs call_inputs(const Image &image,U32 target) {
         return result;
     }
     Budget budget{image.sysv_abi() ? nullptr : &image.input_summaries->nested};
-    const auto initial=inspect(image,target,budget,0);
+    U32 forward=0;
+    const auto initial=inspect(image,target,budget,0,nullptr,&forward);
     auto result=initial.inputs;
     // Never change an already supported layout to make room for another
     // path. Require the retry to keep every observed slot and width.
@@ -4149,7 +4235,23 @@ CallInputs call_inputs(const Image &image,U32 target) {
         else if (retry.cycles || more.trial!=result.trial || (initial.stack_bytes&~candidate.stack_bytes))
             result.trial={};
     }
-    if (result.trial) {
+    if (forward && !result.stack[0] && !result.trial.stack[0] && !result.encoded) {
+        // One additional root proof only. Do not follow a chain here
+        // or turn a caller-specific trial into a complete summary.
+        Budget check{&cache.nested};
+        const auto dest=inspect(image,forward,check,0);
+        const auto &inputs=dest.inputs;
+        if (dest.stack_bytes && !check.cycles) {
+            if (inputs.stack[0] && inputs.resolved && !inputs.encoded && !inputs.required &&
+                !inputs.unresolved && !inputs.bounded_body && !inputs.trial && !inputs.alternatives)
+                result=inputs;
+            else
+                result={}; // An observed suffix contradicts a register-only call.
+        }
+    }
+    // Keep the single-word encoding and hot cache unchanged for
+    // the common case. Longer layouts use the existing full record.
+    if (result.trial || result.stack[8]) {
         std::lock_guard lock(cache.mutex);
         if (!cache.trials) cache.trials=std::make_unique<Image::InputSummaries::Trials>();
         (*cache.trials)[index%cache.trials->size()]={target,result};

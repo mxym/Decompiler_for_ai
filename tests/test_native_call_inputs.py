@@ -313,6 +313,20 @@ def check_pe(exe, path):
                        slots=(0x1010, 0x1030), leaf_without_unwind=True, alignment=align[:9]+b"\xf4"+align[10:])
     assert "sub_1010(" not in adjacent, adjacent
 
+    # A second anonymous leaf needs a closed instruction stream
+    # before it. A return byte inside an immediate is insufficient,
+    # as is a path entering this candidate or another instruction.
+    for prefix, valid in (("89c8 c3", True), ("89c8", False), ("b8 000000c3", False),
+                          ("750e 89c8 c3", False), ("7501 b8 01000000 c3", False)):
+        gap = bytes.fromhex(prefix).ljust(16, b"\x90")
+        row = pe_call(exe, path, [b"\xc3", gap + named], setup, slots=(0x1010, 0x1030),
+                      leaf_without_unwind=True, target_offset=16)
+        assert ("sub_1020(" in row) == valid, (prefix, row)
+    long_leaf = b"\x90" * 100 + named
+    row = pe_call(exe, path, [b"\xc3", long_leaf], setup, slots=(0x1010, 0x1080),
+                  leaf_without_unwind=True)
+    assert "sub_1010(" in row, row
+
     first = bytes.fromhex("85 c9 31 d2 45 31 c0 45 31 c9")
     first += direct(0xe9, 0x1000 + len(first), 0x1010)
     second = direct(0xe9, 0x1010, 0x1000)
@@ -713,6 +727,15 @@ def check_scalar_trials(exe, path):
     prefix = "4889d9 ba04000000 41b803000000 "
     complete = views(gap, [fifth + regs] * 2)
     assert all("sub_1000(" in x for x in complete), complete
+    # Disjoint writes do not disturb an independently established
+    # setup. An adjacent extra slot still vetoes the shorter layout,
+    # even when written before that spill.
+    for local in ("8944243c ", "c644243201 ", "0f11442430 "):
+        pair = views(gap, [fifth + regs, local + fifth + regs])
+        assert "sub_1000(" in pair[0], (local, pair)
+        longer = views(gap, [fifth + regs] * 2 + [sixth + local + fifth + regs])
+        assert "sub_1000(" not in longer[0], (local, longer)
+
     # A local buffer passed via RCX cannot corroborate or veto a stack
     # group. A separate sixth scalar is a conflict. A whole block copy
     # beyond any consumed positions is not evidence of extra arguments.
@@ -1046,8 +1069,12 @@ def check_wide_stack(exe, path):
     # all stack widths and both ends of the packed register class range.
     def pair(widths, missing=None, vectors=False):
         read = {8: "0fb64424", 16: "0fb74424", 32: "8b4424", 64: "488b4424"}
-        loads = "".join(f"{read[w]}{40+8*i:02x}" for i, w in enumerate(widths))
-        stores = "".join(f"48895c24{32+8*i:02x}" for i in range(len(widths)) if i != missing)
+        def at(prefix, offset):
+            if offset < 128:
+                return prefix + f"{offset:02x}"
+            return prefix[:-4] + f"{int(prefix[-4:-2], 16) + 64:02x}24" + struct.pack("<I", offset).hex()
+        loads = "".join(at(read[w], 40 + 8*i) for i, w in enumerate(widths) if w)
+        stores = "".join(at("48895c24", 32 + 8*i) for i in range(len(widths)) if i != missing)
         if vectors:
             inputs = "f20f58c1 f20f58c2 f20f58c3"
             setup = "f20f1003 f20f100b f20f1013 f20f101b"
@@ -1055,10 +1082,12 @@ def check_wide_stack(exe, path):
             inputs = "0301 f30f2cc1 4401c0 f20f2cc3"
             setup = "4889d9 f30f100b 41b803000000 f20f101b"
         bodies = [bytes.fromhex(loads + inputs + " c3")]
-        before = bytes.fromhex("4883ec78 " + stores + setup)
+        prolog, epilog = (("4883ec78 ", "4883c478 c3") if len(widths) <= 8 else
+                          ("4881ecb8000000 ", "4881c4b8000000 c3"))
+        before = bytes.fromhex(prolog + stores + setup)
         for _ in range(2):
             entry = program(bodies + [b"\xc3"])[1][-1]
-            bodies.append(before + direct(0xe8, entry + len(before), 0x1000) + bytes.fromhex("4883c478 c3"))
+            bodies.append(before + direct(0xe8, entry + len(before), 0x1000) + bytes.fromhex(epilog))
         data, entries = program(bodies)
         struct.pack_into("<I", data, 0x98 + 16, entries[1])
         path.write_bytes(data)
@@ -1068,13 +1097,34 @@ def check_wide_stack(exe, path):
 
     mixed = [8, 16, 32, 64] * 2
     for widths, vectors, args in ((mixed, False, "rcx,xmm1.f32,3,xmm3.f64"),
-                                  ([64] * 8, True, "xmm0.f64,xmm1.f64,xmm2.f64,xmm3.f64")):
+                                  ([64] * 8, True, "xmm0.f64,xmm1.f64,xmm2.f64,xmm3.f64"),
+                                  (mixed + [32], False, "rcx,xmm1.f32,3,xmm3.f64"),
+                                  (mixed * 2, False, "rcx,xmm1.f32,3,xmm3.f64"),
+                                  ([64] * 16, True, "xmm0.f64,xmm1.f64,xmm2.f64,xmm3.f64")):
         result = pair(widths, vectors=vectors)
         registers = {8: "bl", 16: "bx", 32: "ebx", 64: "rbx"}
         suffix = "".join("," + registers[w] for w in widths)
         assert f"sub_1000({args}{suffix})" in result, result
-    for result in (pair(mixed, 4), pair(mixed, 7), pair(mixed + [32])):
+    for result in (pair(mixed, 4), pair(mixed, 7), pair(mixed * 2, 7), pair(mixed * 2, 8),
+                   pair(mixed * 2, 15), pair(mixed + [0, 64]), pair(mixed * 2 + [32])):
         assert "sub_1000(" not in result, result
+
+    # Copy a pair straddling the two 64-byte halves. Either missing
+    # caller write invalidates the pair, independently of its neighbor.
+    suffix = "".join(f"488b4424{40+8*i:02x}" for i in range(7))
+    copy = "4883ec38 0f10842498000000 0f11442420 4883c438 "
+    regs = "4889d9 ba04000000 41b803000000 41b902000000"
+    target = bytes.fromhex(suffix + copy + "8b01 03c2 4401c0 4401c8 c3")
+    for missing in (None, 7, 8):
+        stores = "".join(f"48895c24{32+8*i:02x}" for i in range(9) if i != missing)
+        before = bytes.fromhex("4883ec68 " + stores + regs)
+        entry = program([target, b"\xc3"])[1][1]
+        caller = before + direct(0xe8, entry + len(before), 0x1000) + bytes.fromhex("4883c468 c3")
+        data, entries = program([target, caller])
+        struct.pack_into("<I", data, 0x98 + 16, entry)
+        path.write_bytes(data)
+        body = text(run(exe, path, [f"explain {entry:x} 128"])[0])
+        assert ("sub_1000(" in body) == (missing is None), body
 
     # More parameter types than there are single-digit MSVC references.
     loads = "".join(f"48034424{40+8*i:02x}" for i in range(8))
@@ -1150,6 +1200,14 @@ def check_stack_forwarding(exe, path):
         return f"sub_{previous:x}(" in body
 
     assert siblings(leaf, [""], fifth)
+    # A pure jump can relay the complete wide layout. No stack
+    # change, private store or narrow setter may satisfy that proof.
+    qword = bytes.fromhex("48895c2420")
+    for before in ("", "55 4889e5 5d", "f30f1efa"):
+        assert siblings(b"\x48" + leaf, [before], qword)
+        assert not siblings(b"\x48" + leaf, [before], fifth)
+    assert not siblings(b"\x48" + leaf, ["4889442428"], qword)
+    assert not siblings(b"\x48" + leaf, ["55 4889e5"], qword)
     assert siblings(folded, ["", "4883ec28 4883c428"])
     assert siblings(framed, ["85d2 7401 90"], fifth)
     assert not siblings(folded, [""], fifth)

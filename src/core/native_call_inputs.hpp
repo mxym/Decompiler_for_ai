@@ -6,7 +6,7 @@
 
 namespace dfa::native {
 struct Image;
-using WinStackWidths=std::array<std::uint8_t,8>;
+using WinStackWidths=std::array<std::uint8_t,16>;
 
 // Verify both the caller's fixed allocation and the helper's register
 // effects. This does not establish a general memory or flags contract.
@@ -98,7 +98,7 @@ struct CallPeers {
     // copy of matching width can then supply a value at another site.
     bool scalar_repeated=false;
     bool supports_stack(unsigned n) const {
-        return n && n<=8 && (stack_repeated&(1u<<(n-1))) && !(stack_seen>>n);
+        return n && n<=WinStackWidths{}.size() && (stack_repeated&(1u<<(n-1))) && !(stack_seen>>n);
     }
     bool supports(unsigned n) const {
         return (counts>>n)==1 && !(fresh&~(1u<<n));
