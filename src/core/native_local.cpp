@@ -2094,8 +2094,6 @@ std::string stack_bits(std::uint64_t value,unsigned bits) {
 std::optional<std::pair<std::uint32_t,std::uint64_t>> stored_literal(
         const Decoder &decoder,const Image &image,std::span<const std::uint32_t> path,
         ZydisRegister reg,unsigned bits) {
-    const auto vector=xmm_id(reg);
-    const auto root=parent(reg);
     // The caller already bounded the known predecessor history to 128.
     while (!path.empty()) {
         const auto ip=path.back();
@@ -2103,31 +2101,9 @@ std::optional<std::pair<std::uint32_t,std::uint64_t>> stored_literal(
         Instruction op;
         if (!decoder.read(image,ip,op) || opaque(op.ins) || op.ins.meta.category==ZYDIS_CATEGORY_CALL ||
             op.ins.mnemonic==ZYDIS_MNEMONIC_VZEROALL || restores_vector_state(op.ins.mnemonic)) break;
-        for (unsigned j=0;j<op.ins.operand_count;++j) {
-            const auto &dst=op.op[j];
-            if (dst.type!=ZYDIS_OPERAND_TYPE_REGISTER || !(dst.actions&ZYDIS_OPERAND_ACTION_MASK_WRITE)) continue;
-            if (vector>=0 ? xmm_id(dst.reg.value)!=vector : parent(dst.reg.value)!=root) continue;
-            if (j || op.ins.operand_count_visible<2 || (dst.actions&ZYDIS_OPERAND_ACTION_CONDWRITE)) return {};
-            const auto &src=op.op[1];
-            std::optional<std::uint64_t> value;
-            if (vector>=0) {
-                const auto need=bits==32 ? 1u : 3u;
-                const auto effect=xmm_write(op.ins,op.op,need);
-                if (!effect.known || effect.masked || effect.affected!=need) return {};
-                if (effect.zero==need) value=0;
-                else if (xmm_load_copy(op.ins,op.op) && src.size==bits && xmm_scalar_result_bits(op.ins)==bits)
-                    if (const auto addr=xref::static_address(image,ip,op.ins,src))
-                        value=image.fixed_word(*addr,bits);
-            } else {
-                value=direct_gpr_literal(op.ins,op.op);
-                if (!value && op.ins.mnemonic==ZYDIS_MNEMONIC_MOV && src.size==dst.size)
-                    if (const auto addr=xref::static_address(image,ip,op.ins,src))
-                        value=image.fixed_word(*addr,src.size);
-                if (value && reg>=ZYDIS_REGISTER_AH && reg<=ZYDIS_REGISTER_BH) *value>>=8;
-            }
-            if (value) return std::pair{ip,*value};
-            return {};
-        }
+        const auto def=stored_definition(image,ip,op.ins,{op.op,op.ins.operand_count},reg,bits);
+        if (def.value) return std::pair{ip,*def.value};
+        if (def.written) break;
     }
     return {};
 }

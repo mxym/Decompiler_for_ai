@@ -2886,7 +2886,7 @@ static std::string call_literal(const FunctionCode::KnownCall &site,unsigned ind
 // A one-line request can omit a separate XOR whose flags must survive,
 // or a setter before a stack spill. Keep those instructions in the body.
 // Label the physical write separately from proven arguments.
-std::string focused_call_literals(const Image &image,const FunctionCode &code,U32 call,
+std::string focused_call_literals(const Image &image,const FunctionCode &code,U32 call,U32 row_start,
                                  std::span<const BodyRow *const> earlier) {
     if (earlier.empty() || image.sysv_abi() || image.is_elf() || image.project || code.inferred ||
         code.automatic_types || code.windowed || !code.bound || !code.partial.empty()) return {};
@@ -2907,17 +2907,15 @@ std::string focused_call_literals(const Image &image,const FunctionCode &code,U3
              r.kind==BodyRowKind::Assembly || r.kind==BodyRowKind::Vector);
     };
     CallWrites writes;
+    // Stacked stores can have been compacted into text, or a group of
+    // writes. Their instruction addresses survive in the decoded code.
+    if (stack) writes.slots=(1u<<writes.stack.size())-1;
     for (auto r:earlier) {
         if (!separate(*r) || !r->op->ins.operand_count_visible) continue;
         const auto &dst=r->op->ops[0];
         if (dst.type==ZYDIS_OPERAND_TYPE_REGISTER) {
             const auto id=xmm_id(dst.reg.value);
             if (id>=0 && id<4) writes.vectors|=wanted&(1u<<id);
-        } else if (stack && dst.type==ZYDIS_OPERAND_TYPE_MEMORY && dst.size>=32 && dst.mem.base==ZYDIS_REGISTER_RSP &&
-                   r->op->ins.mnemonic==ZYDIS_MNEMONIC_MOV && r->op->ops[1].type==ZYDIS_OPERAND_TYPE_IMMEDIATE) {
-            const auto off=dst.mem.disp.value;
-            if (off>=32 && !(off%8) && off/8-4<static_cast<int>(writes.stack.size()))
-                writes.slots|=1u<<(off/8-4);
         }
     }
     const auto literals=nearby_call_literals(image,code,at,slots(image),wanted,&writes);
@@ -2956,11 +2954,15 @@ std::string focused_call_literals(const Image &image,const FunctionCode &code,U3
         if (v.kind==PreparedArguments::Value::Scalar)
             add(pc,xmm_part({i,lanes}),Image::float_text(v.value,bits));
     }
-    for (unsigned i=0;i<writes.stack.size();++i) if (const auto *op=prior(writes.stack[i])) {
-        const auto bits=op->ops[0].size;
-        if (bits!=32 && bits!=64) continue;
-        const auto stored=PreparedArguments::number(op->ops[1].imm.value.u,bits);
-        add(writes.stack[i],"mem"+std::to_string(bits)+"[rsp+"+std::to_string(32+8*i)+"]",number(stored.value));
+    for (unsigned i=0;i<writes.stack.size();++i) {
+        if (!writes.stack[i] || writes.stack[i]>=row_start) continue;
+        const auto store=code.ops.find(writes.stack[i]);
+        if (store==code.ops.end() || store->second.names) continue;
+        const auto *v=store->second.ops;
+        const auto bits=v[0].size;
+        const auto value=v[1].type==ZYDIS_OPERAND_TYPE_IMMEDIATE ?
+            std::optional{PreparedArguments::number(v[1].imm.value.u,bits).value} : stored_register(image,code,store);
+        if (value) add(writes.stack[i],"mem"+std::to_string(bits)+"[rsp+"+std::to_string(32+8*i)+"]",number(*value));
     }
     if (!out.empty()) out+="]";
     return out;
@@ -3235,8 +3237,20 @@ std::string render_call_site(const Image &image,const FunctionCode &code,const B
             input=statement(image,at,op,brief,false);
             if (!brief) input.pop_back();
         }
-        if (stack && compact)
-            if (const auto eq=input.find(" = ");eq!=input.npos) input.replace(eq,3,"=");
+        if (stack && compact) {
+            if (const auto eq=input.find(" = ");eq!=input.npos) {
+                input.replace(eq,3,"=");
+                if (!expression && !image.project && !code.automatic_types && !image.sysv_abi() &&
+                    op.ops[1].type==ZYDIS_OPERAND_TYPE_REGISTER &&
+                    (input.starts_with("mem") || input.starts_with("[rsp+")) &&
+                    std::string_view(input).substr(eq+1)==ZydisRegisterGetString(op.ops[1].reg.value)) {
+                    if (const auto value=stored_register(image,code,begin)) {
+                        input.replace(eq+1,std::string::npos,*value<1000 ? std::to_string(*value) : "0x"+hex_rva(*value));
+                        if (input.front()=='[') input.insert(0,"mem"+std::to_string(dst.size));
+                    }
+                }
+            }
+        }
         // Do not split projected results or tip an otherwise unnamed
         // compact view back to assembly just to add a debug preview.
         if (!expression && row.preview_input==i+1 &&

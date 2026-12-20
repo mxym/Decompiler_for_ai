@@ -1001,7 +1001,23 @@ def check_focused_literals(exe, path):
         assert "[prior " not in selected(op, fifth), op
     assert "[prior " not in selected(fifth, "488d442420")
     assert "[prior " not in selected(sixth, fifth, after="85c0 7404 8b442420")
+    # The taken arm skips an overwrite and takes the old slot's address.
+    assert "[prior " not in selected(sixth, fifth, after="85c0 7404 89442420 488d542420")
     assert "[prior " not in selected(prefix="c644242007")
+    # A prior plain write can survive simplification of the assignment
+    # into a text row, or a later change to its source register.
+    assert "[prior mem32[rsp+32]=0@+0x1016]" in selected("89442420", "31c0")
+    assert "[prior mem32[rsp+32]=85@+0x1019]" in selected("89442420 31c0", "b855000000")
+    assert "[prior mem32[rsp+32]=0@+0x1017]" in selected("f30f11642420", "0f57e4")
+    for change in ("0f44c3", "b407", "ff d3", "f7e3"):
+        assert "mem32[rsp+32]=0@" not in selected(change + " 89442420", "31c0")
+    assert "mem32[rsp+32]=0@" not in selected("89442420", "31c0", skip=True)
+    assert "mem32[rsp+32]=0@" not in selected("0f28e5 f30f11642420", "0f57e4")
+    assert "mem32[rsp+32]=0@" in selected("90 " * 10, fifth)
+    assert "mem32[rsp+32]=0@" not in selected("90 " * 18, fifth)
+    for store, width in (("89442420", 32), ("4889442420", 64)):
+        row, _ = view(store, "31c0")
+        assert f"[mem{width}[rsp+32]=0,ecx=4]" in row and "[prior " not in row, row
     for zero in ("0f57c9", "660fefc9", "c5f057c9"):
         assert "[prior xmm1=0@+0x1014]" in selected(prefix=zero)
         for later in ("f30f100b", "f30f110b", "0f58c1", "c5fc77 0f28c1", "ff d3"):

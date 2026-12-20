@@ -1,5 +1,6 @@
 #include "native_field_index.hpp"
 #include "native_value_bits.hpp"
+#include "native_xref_decode.hpp"
 #include "native_xmm.hpp"
 #include <bit>
 
@@ -347,6 +348,63 @@ std::optional<std::uint64_t> register_literal(const Image &image,const FunctionC
     return {};
 }
 
+// Shared by physical stack queries and call rows. The nearest write
+// must stop both searches, even when only one byte or lane changed.
+StoredDefinition stored_definition(const Image &image,std::uint32_t ip,const Ins &ins,
+                                   std::span<const ZydisDecodedOperand> operands,Reg reg,unsigned bits) {
+    const auto vector=xmm_id(reg);
+    const auto root=gpr_number(reg);
+    for (const auto &dst:operands) {
+        if (dst.type!=ZYDIS_OPERAND_TYPE_REGISTER || !(dst.actions&ZYDIS_OPERAND_ACTION_MASK_WRITE)) continue;
+        if (vector>=0 ? xmm_id(dst.reg.value)!=vector : gpr_number(dst.reg.value)!=root) continue;
+        StoredDefinition result{true,{}};
+        if (&dst!=operands.data() || ins.operand_count_visible<2 ||
+            (dst.actions&ZYDIS_OPERAND_ACTION_CONDWRITE)) return result;
+        const auto &src=operands[1];
+        if (vector>=0) {
+            const auto need=bits==32 ? 1u : 3u;
+            const auto effect=xmm_write(ins,operands.data(),need);
+            if (!effect.known || effect.masked || effect.affected!=need) return result;
+            if (effect.zero==need) result.value=0;
+            else if (xmm_load_copy(ins,operands.data()) && src.size==bits && xmm_scalar_result_bits(ins)==bits)
+                if (const auto addr=xref::static_address(image,ip,ins,src)) result.value=image.fixed_word(*addr,bits);
+        } else {
+            result.value=direct_gpr_literal(ins,operands.data());
+            if (!result.value && ins.mnemonic==ZYDIS_MNEMONIC_MOV && src.size==dst.size)
+                if (const auto addr=xref::static_address(image,ip,ins,src)) result.value=image.fixed_word(*addr,src.size);
+            if (result.value) *result.value>>=byte_shift(reg);
+        }
+        if (result.value) *result.value&=fixed_width::low(bits);
+        return result;
+    }
+    return {};
+}
+
+std::optional<U64> stored_register(const Image &image,const FunctionCode &code,Iter store) {
+    const auto &copy=store->second;
+    const auto *v=copy.ops;
+    if (code.overlap || code.fragment || code.windowed || code.resume_rva || !code.partial.empty() ||
+        copy.names || copy.ins.operand_count_visible!=2 || v[0].type!=ZYDIS_OPERAND_TYPE_MEMORY ||
+        v[0].actions!=ZYDIS_OPERAND_ACTION_WRITE || (v[0].size!=32 && v[0].size!=64) ||
+        v[1].type!=ZYDIS_OPERAND_TYPE_REGISTER ||
+        (copy.ins.mnemonic!=ZYDIS_MNEMONIC_MOV && !xmm_store_copy(copy.ins,v))) return {};
+    const auto reg=v[1].reg.value;
+    if (gpr_number(reg)<0 && xmm_id(reg)<0) return {};
+    ZydisDecodedOperand scratch[ZYDIS_MAX_OPERAND_COUNT];
+    for (unsigned n=0;n<16 && store!=code.ops.begin();++n) {
+        const auto &[next,use]=*store;
+        if (use.incoming || use.non_branch_entry || use.remote_label) break;
+        const auto &[ip,op]=*--store;
+        if (std::uint64_t(ip)+op.ins.length!=next || op.names || literal_barrier(op.ins,image.pe.subsystem) ||
+            op.ins.mnemonic==ZYDIS_MNEMONIC_VZEROALL || restores_vector_state(op.ins.mnemonic)) break;
+        const auto operands=data_operands(image,ip,op,scratch);
+        if (!operands.data()) break;
+        const auto def=stored_definition(image,ip,op.ins,operands,reg,v[0].size);
+        if (def.written) return def.value;
+    }
+    return {};
+}
+
 namespace {
 // A local array or structure can occupy the same offsets as the outgoing
 // arguments. Only show optional stores in the contiguous setup beginning
@@ -368,28 +426,36 @@ struct StackSetup {
 
 // A read on the continuation can disqualify optional evidence. Never
 // propagate a value across the call or infer anything on another path.
-void exclude_live_slots(CallWrites &writes,const FunctionCode &code,Iter call,unsigned subsystem) {
-    auto expected=std::uint64_t(call->first)+call->second.ins.length;
-    auto it=std::next(call);
-    for (unsigned n=0;n<10 && writes.slots && it!=code.ops.end();++it,++n) {
-        const auto &[ip,op]=*it;
-        const auto &ins=op.ins;
-        if (ip!=expected || op.remote_label || op.non_branch_entry) break;
-        expected+=ins.length;
-        if (ins.meta.category==ZYDIS_CATEGORY_COND_BR || ins.mnemonic==ZYDIS_MNEMONIC_NOP) continue;
-        if (literal_barrier(ins,subsystem) || !visible_data(ins)) break;
-        for (unsigned j=0;j<ins.operand_count_visible;++j) {
-            const auto &v=op.ops[j];
-            if (v.type==ZYDIS_OPERAND_TYPE_REGISTER && gpr_number(v.reg.value)==4 &&
-                (v.actions&ZYDIS_OPERAND_ACTION_MASK_WRITE)) return;
-            if (v.type!=ZYDIS_OPERAND_TYPE_MEMORY) continue;
-            if (v.actions&ZYDIS_OPERAND_ACTION_MASK_WRITE) return;
-            const auto start=v.mem.disp.value;
-            if (v.mem.base==ZYDIS_REGISTER_RSP && v.mem.index==ZYDIS_REGISTER_NONE &&
-                start>=32 && start<32+8*std::int64_t(writes.stack.size()))
-                writes.slots&=(1u<<((start-32)/8))-1;
+void exclude_live_slots(StackSetup &setup,const FunctionCode &code,Iter call,unsigned subsystem) {
+    auto taken=code.ops.end();
+    const auto inspect=[&](Iter it,std::uint64_t expected,bool branch) {
+        for (unsigned n=0;n<10 && setup.permitted && it!=code.ops.end();++it,++n) {
+            const auto &[ip,op]=*it;
+            const auto &ins=op.ins;
+            if (ip!=expected || op.remote_label || op.non_branch_entry) break;
+            expected+=ins.length;
+            if (ins.meta.category==ZYDIS_CATEGORY_COND_BR) {
+                // The taken arm can reuse a local which the fallthrough
+                // overwrites. Check one such continuation without chaining.
+                if (branch && taken==code.ops.end() && op.destination && op.direct && *op.direct>expected)
+                    taken=code.ops.find(*op.direct);
+                continue;
+            }
+            if (ins.mnemonic==ZYDIS_MNEMONIC_NOP) continue;
+            if (literal_barrier(ins,subsystem) || !visible_data(ins)) break;
+            for (unsigned j=0;j<ins.operand_count_visible;++j) {
+                const auto &v=op.ops[j];
+                if (v.type==ZYDIS_OPERAND_TYPE_REGISTER && gpr_number(v.reg.value)==4 &&
+                    (v.actions&ZYDIS_OPERAND_ACTION_MASK_WRITE)) return;
+                if (v.type!=ZYDIS_OPERAND_TYPE_MEMORY) continue;
+                if (v.actions&ZYDIS_OPERAND_ACTION_MASK_WRITE) return;
+                if (v.mem.base==ZYDIS_REGISTER_RSP && v.mem.index==ZYDIS_REGISTER_NONE)
+                    setup.exclude_from(v.mem.disp.value);
+            }
         }
-    }
+    };
+    inspect(std::next(call),std::uint64_t(call->first)+call->second.ins.length,true);
+    if (taken!=code.ops.end() && setup.permitted) inspect(taken,taken->first,false);
 }
 
 void prior_writes(CallWrites &writes,StackSetup &setup,const FunctionOp &op,std::uint32_t pc,
@@ -436,9 +502,8 @@ void prior_writes(CallWrites &writes,StackSetup &setup,const FunctionOp &op,std:
             const auto i=std::countr_zero(mask);
             const auto at=32+8*i;
             if (start>=at+8 || start<=at-int((v.size+7)/8)) continue;
-            if (write && start==at && v.size>=32 && &v==operands.data() && ins.mnemonic==ZYDIS_MNEMONIC_MOV &&
-                ins.operand_count_visible==2 && op.ops[1].type==ZYDIS_OPERAND_TYPE_IMMEDIATE &&
-                (v.actions&ZYDIS_OPERAND_ACTION_WRITE)) writes.stack[i]=pc;
+            if (start==at && (v.size==32 || v.size==64) && &v==operands.data() &&
+                ins.operand_count_visible==2 && v.actions==ZYDIS_OPERAND_ACTION_WRITE) writes.stack[i]=pc;
             writes.slots&=~(1u<<i);
         }
     }
@@ -453,7 +518,7 @@ FunctionCode::KnownCall::Literals nearby_call_literals(const Image &image,const 
         code.resume_rva || !code.partial.empty()) return result;
     const auto begin=code.ops.begin();
     if (at==code.ops.end()) return result;
-    if (writes && writes->slots) exclude_live_slots(*writes,code,at,image.pe.subsystem);
+    const auto call=at;
     StackSetup setup{0,writes && writes->slots};
     ZydisDecodedOperand scratch[ZYDIS_MAX_OPERAND_COUNT];
     // The preceding call is a barrier. Across a window each instruction
@@ -507,7 +572,10 @@ FunctionCode::KnownCall::Literals nearby_call_literals(const Image &image,const 
             }
         }
     }
-    if (writes) setup.finish(*writes);
+    if (writes) {
+        if ((setup.initialized&setup.permitted)&1u) exclude_live_slots(setup,code,call,image.pe.subsystem);
+        setup.finish(*writes);
+    }
     return result;
 }
 

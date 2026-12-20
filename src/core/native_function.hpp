@@ -283,6 +283,14 @@ struct FunctionCode {
 std::optional<std::uint64_t> register_literal(const Image &image,const FunctionCode &code,std::uint32_t ip,
                                                const ZydisDecodedOperand &src,bool straight_line=false,
                                                bool *unchanged_entry=nullptr);
+struct StoredDefinition {
+    bool written=false;
+    std::optional<std::uint64_t> value;
+};
+StoredDefinition stored_definition(const Image &image,std::uint32_t ip,const ZydisDecodedInstruction &ins,
+    std::span<const ZydisDecodedOperand> operands,ZydisRegister reg,unsigned bits);
+std::optional<std::uint64_t> stored_register(const Image &image,const FunctionCode &code,
+    decltype(FunctionCode::ops)::const_iterator store);
 struct CallWrites {
     std::array<std::uint32_t,4> gpr{},xmm{};
     std::array<std::uint32_t,WinStackWidths{}.size()> stack{};
