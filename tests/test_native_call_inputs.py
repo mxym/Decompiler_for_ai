@@ -1860,6 +1860,19 @@ def check_peer_setups(exe, path):
         view = text(run(exe, path, queries[:1])[0])
         assert ("sub_1010(rcx,edx=7)" in view) == valid, (save, view)
 
+    # No private copy of RCX. Require a fresh incoming RCX at
+    # the wrapper as well as a separate shape for its outgoing call.
+    fp = bytes.fromhex("55 4889e5 4883ec20")
+    ep = bytes.fromhex("4883c420 5d c3")
+    for front, extra, valid in ((reset + arg, b"", True), (arg, b"", False),
+                                (reset + arg + second + third, b"", False),
+                                (reset + arg, bytes.fromhex("4883c101"), False),
+                                (reset + arg, bytes.fromhex("c644242001"), False)):
+        queries = image(two, [(fp + extra + second, ep, 1), (frame + arg + second, end, 1),
+                              (frame + front, end, 2)])
+        first, *_, repeat = run(exe, path, queries + queries[:1])
+        assert first == repeat and ("sub_1010(rcx,edx=7)" in text(first)) == valid, (front, extra, first)
+
     # Two entry values may be saved independently. Neither a low-half
     # save nor a reused destination proves both values were saved.
     pair = bytes.fromhex("48 83 ec 28 8b 01 03 02 85 c0 74 06 ff 15 20000000 48 83 c4 28 c3")
@@ -2333,6 +2346,34 @@ def check_stack_probe(exe, path):
         assert ("sub_1040(7,edx=9)" in text(result)) == (off == 0), (off, result)
         assert ("entry rcx" in text(first)) == (off == 0), (off, first)
         assert (size["lines"][0]["rva"] == 0x1040) == (off == 0), (off, size)
+
+    # The caller can have its own stack probe before saving a
+    # forwarded argument. It preserves RCX and does not supply the
+    # independent prior call. Mutate the helper, unwind size or peer.
+    leaf = bytes.fromhex("4883ec28 8b01 85d2 7406 ff1520000000 4883c428 c3")
+    head = bytes.fromhex("53 b8 20100000") + direct(0xe8, 0x1066, 0x1000)
+    head += bytes.fromhex("4829c4 4889cb ba07000000")
+    tail = bytes.fromhex("4881c420100000 5b c3")
+    end = bytes.fromhex("4883c428 c3")
+    for corrupt, wrong, fresh in ((False, False, True), (True, False, True),
+                                  (False, True, True), (False, False, False)):
+        body = head + direct(0xe8, 0x1060+len(head), 0x1040) + tail
+        peer = bytes.fromhex("4883ec28" + (" ff1510000000" if fresh else "") + " 4889d9 ba08000000")
+        peer += direct(0xe8, 0x1090+len(peer), 0x1040)+end
+        case, where = program([probe, leaf, body, peer])
+        assert where == [0x1000, 0x1040, 0x1060, 0x1090]
+        struct.pack_into("<I", case, 0x98+16, where[2])
+        size, rva, raw, table = struct.unpack_from("<IIII", case, section+8)
+        unwind = bytes.fromhex("010e0300 0e01 0402 0130 0000")
+        struct.pack_into("<III", case, section+8, size+len(unwind), rva, raw+len(unwind))
+        struct.pack_into("<I", case, table+2*12+8, rva+size)
+        if corrupt:
+            case[0x200+len(probe)-2] = 0x5a
+        if wrong:
+            case[0x262] = 0x28
+        path.write_bytes(case+unwind)
+        row = text(run(exe, path, ["explain 1060 64"])[0])
+        assert ("sub_1040(rcx,edx=7)" in row) == (fresh and not wrong and not corrupt), row
 
     # A thread-limit probe has no pushes. The two scratch registers,
     # the loop edges and the caller's unwind allocation all have to agree.
@@ -3194,7 +3235,10 @@ def check_remote_trials(exe, path):
         assert rows == rows[::-1], rows
         assert all(("sub_1000(" in row) == expect for row in rows), rows
 
-    for code, group, longer in ((mixed, near, bad), (stack, wide, wide+" c7442428 03000000")):
+    integer = "8b01 03c2 85c0 7401 c3 cc"
+    pair = "4889d9 ba04000000"
+    for code, group, longer in ((mixed, near, bad), (stack, wide, wide+" c7442428 03000000"),
+                                (integer, pair, pair+" 41b803000000")):
         check(code, [(0x62100, group), (0x64100, group)], True)
         check(code, [(0x62100, group)], False, True)
         check(code, [(0x40100, group), (0x42100, group)], True)
@@ -3202,6 +3246,7 @@ def check_remote_trials(exe, path):
         check(code, [(0x40100, group), (0x42100, longer)], False)
         check(code, [(0x30100, longer), (0x62100, group), (0x64100, group)], False)
         check(code, [(0x62100, group), (0x64100, group), (0x66100, longer)], False)
+    check(integer, [(0x30100, pair+" c7442420 03000000"), (0x62100, pair), (0x64100, pair)], False)
     check(mixed, [(0x61100, near+" 48898424e8000000"), (0x65100, near)], True)
 
 

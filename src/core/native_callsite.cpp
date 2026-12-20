@@ -1940,9 +1940,13 @@ public:
         const auto &[ip,op]=*at;
         if (ip-entry>32 || op.incoming || op.non_branch_entry || op.remote_label ||
             op.ins.mnemonic!=ZYDIS_MNEMONIC_SUB || op.ins.operand_count_visible!=2 ||
-            op.ops[0].type!=ZYDIS_OPERAND_TYPE_REGISTER || op.ops[0].reg.value!=ZYDIS_REGISTER_RSP ||
-            op.ops[1].type!=ZYDIS_OPERAND_TYPE_IMMEDIATE || op.ops[1].imm.value.s<32 ||
-            op.ops[1].imm.value.s>4096) return {};
+            op.ops[0].type!=ZYDIS_OPERAND_TYPE_REGISTER || op.ops[0].reg.value!=ZYDIS_REGISTER_RSP) return {};
+        const auto &size=op.ops[1];
+        const bool probe=size.type==ZYDIS_OPERAND_TYPE_REGISTER && size.reg.value==ZYDIS_REGISTER_RAX;
+        if (!probe && (size.type!=ZYDIS_OPERAND_TYPE_IMMEDIATE || size.imm.value.s<32 ||
+                       size.imm.value.s>4096)) return {};
+        bool based=false,verified=false;
+        auto bytes=probe ? std::uint64_t{} : size.imm.value.u;
         auto next=entry;
         unsigned depth=0,pushed=0;
         for (auto it=code.ops.begin();it!=at;++it) {
@@ -1950,6 +1954,28 @@ public:
             if (addr!=next || step.incoming || step.non_branch_entry || step.remote_label) return {};
             next+=step.ins.length;
             if (addr==entry && step.ins.mnemonic==ZYDIS_MNEMONIC_ENDBR64) continue;
+            const auto &dst=step.ops[0],&src=step.ops[1];
+            if (step.ins.mnemonic==ZYDIS_MNEMONIC_MOV && dst.type==ZYDIS_OPERAND_TYPE_REGISTER) {
+                if (!based && (pushed&bit(ZYDIS_REGISTER_RBP)) && dst.reg.value==ZYDIS_REGISTER_RBP &&
+                    src.type==ZYDIS_OPERAND_TYPE_REGISTER && src.reg.value==ZYDIS_REGISTER_RSP) {
+                    based=true;
+                    continue;
+                }
+                if (!probe || bytes || (dst.reg.value!=ZYDIS_REGISTER_EAX && dst.reg.value!=ZYDIS_REGISTER_RAX) ||
+                    src.type!=ZYDIS_OPERAND_TYPE_IMMEDIATE || src.imm.value.u<32 ||
+                    src.imm.value.u>INT32_MAX) return {};
+                bytes=src.imm.value.u;
+                continue;
+            }
+            // A verified page probe preserves the incoming arguments.
+            // It cannot act as the ordinary reset for the first call.
+            if (probe && bytes && next==ip && step.ins.mnemonic==ZYDIS_MNEMONIC_CALL &&
+                step.direct && !step.linked() && !step.no_return && !code.transfers.contains(addr)) {
+                const auto owner=image.runtime_piece(addr);
+                if (!owner || owner->begin!=entry || !preserved_probe_call(image,addr,*step.direct,96)) return {};
+                verified=true;
+                continue;
+            }
             if (step.ins.mnemonic!=ZYDIS_MNEMONIC_PUSH || step.ops[0].type!=ZYDIS_OPERAND_TYPE_REGISTER ||
                 step.ops[0].size!=64 || !win64_nonvolatile_gpr(step.ops[0].reg.value)) return {};
             const auto saved=bit(step.ops[0].reg.value);
@@ -1957,7 +1983,7 @@ public:
             pushed|=saved;
             depth+=8;
         }
-        if (next!=ip || (depth+op.ops[1].imm.value.u)%16!=8) return {};
+        if (next!=ip || probe!=verified || (depth+bytes)%16!=8) return {};
         return pushed;
     }
 
@@ -2083,10 +2109,17 @@ public:
                     if (writes.high && (inherited || !writes.complete(layout.count)) &&
                         (!layout.closed_stack || !restored(call,writes.spills))) return false;
                     if (joined) return !inherited && !writes.high && caller_reset(0);
+                    bool unsaved=false;
                     for (unsigned i=0;i<layout.count;++i) {
                         if (!(inherited&(1u<<i))) continue;
-                        if ((writes.modified&bit(win[i])) || !(saved[i]&*pushed)) return false;
+                        if (writes.modified&bit(win[i])) return false;
+                        unsaved|=!(saved[i]&*pushed);
                     }
+                    // A wrapper may forward a register without spilling
+                    // it. Require a concrete assignment for another slot
+                    // here and an independent reset at the wrapper's own
+                    // caller which covers every unchanged input.
+                    if (unsaved) return writes.supplied && !writes.high && caller_reset(inherited);
                     if (confirmed()) return true;
                     return !writes.high && caller_reset(inherited);
                 }

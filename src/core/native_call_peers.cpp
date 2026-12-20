@@ -451,6 +451,11 @@ void observe(const Image &image,const PeerBody &code,U32 pc,U32 target,CallPeers
 // matches select small runtime functions for the existing flow decoder.
 // Neither a byte match nor a previous interactive query is evidence.
 constexpr U32 peer_radius=256*1024,peer_tile=64*1024;
+// One bit per length, in the same numbering as CallPeers::counts.
+unsigned integer_group(const WinCallTrial &trial) {
+    if (trial.stack[0] || trial.vectors || !trial.bits[0]) return 0;
+    return 1u<<(std::find(trial.bits.begin(),trial.bits.end(),0)-trial.bits.begin());
+}
 CallPeers nearby(const Image &image,U32 target,PeerBodies &bodies,const WinCallTrial *trial,U32 tile=0) {
     CallPeers result;
     const auto anchor=tile ? tile : target;
@@ -466,6 +471,7 @@ CallPeers nearby(const Image &image,U32 target,PeerBodies &bodies,const WinCallT
     // each owner once while retaining a separate limit on site checks.
     const auto expected=trial && trial->stack[0] ? 1u<<(std::find(trial->stack.begin(),
         trial->stack.end(),0)-trial->stack.begin()-1) : 0u;
+    const unsigned registers=trial ? integer_group(*trial) : 0u;
     unsigned owners=12,remaining=48,candidates=256;
     // Expensive owners do not displace the existing set of small peers.
     // Each is visited once in this scan. Cache hits cost the same
@@ -519,7 +525,8 @@ CallPeers nearby(const Image &image,U32 target,PeerBodies &bodies,const WinCallT
             observe(image,*listing,pc,target,group,guarded,ordinary,trial);
             result.stack_seen|=group.stack_seen;
             result.stack_repeated|=prior_stack&group.stack_repeated;
-            if ((group.stack_repeated&expected) || (!expected && group.scalar_repeated))
+            if ((group.stack_repeated&expected) || (group.counts&registers) ||
+                (!expected && group.scalar_repeated))
                 result.matching_owner=last;
             result.scalar_repeated|=prior_scalar && group.scalar_repeated;
             result.scalar_longer|=group.scalar_longer;
@@ -586,8 +593,14 @@ CallPeers win64_trial_peers(const Image &image,U32 target,const WinCallTrial &tr
     auto result=win64_call_peers(image,target,&trial);
     if (!target || !entry || image.sysv_abi()) return result;
     const unsigned count=static_cast<unsigned>(std::find(trial.stack.begin(),trial.stack.end(),0)-trial.stack.begin());
+    const auto registers=integer_group(trial);
     if (count) {
         if (result.supports_stack(count) || (result.stack_seen>>count)) return result;
+    } else if (registers) {
+        // A longer or incompatible preparation in the original interval
+        // is already a veto. Do not search past it for a better fit.
+        if ((result.repeated&registers) || result.stack_seen || std::bit_floor(result.counts)>registers ||
+            (result.fresh&~registers)) return result;
     } else if (!trial.vectors || result.scalar_repeated || result.scalar_longer || result.stack_seen) return result;
     // Most calls and their immediate neighbors were covered by the
     // target query already. Avoid even the section lookup there.
@@ -613,6 +626,14 @@ CallPeers win64_trial_peers(const Image &image,U32 target,const WinCallTrial &tr
         if (count) {
             result.stack_repeated|=next.stack_repeated;
             if (distinct) result.stack_repeated|=1u<<(count-1);
+        } else if (registers) {
+            result.counts|=next.counts;
+            result.wide|=next.wide;
+            result.fresh|=next.fresh;
+            result.repeated|=next.repeated;
+            // The same runtime entry may occur in both intervals. Only
+            // the requested count has an owner in each summary.
+            if (distinct) result.repeated|=registers;
         } else result.scalar_repeated|=next.scalar_repeated || distinct;
         if (!result.matching_owner) result.matching_owner=next.matching_owner;
         return result;

@@ -102,7 +102,7 @@ struct CallPeers {
     // Two distinct owners establish the same scalar classes. A bit
     // copy of matching width can then supply a value at another site.
     bool scalar_repeated=false,scalar_longer=false;
-    // A closed caller matching the requested stack or scalar group.
+    // A closed caller matching the requested register or stack group.
     // It may appear in both windows and can count only once.
     std::uint32_t matching_owner=0;
     bool supports_stack(unsigned n) const {
