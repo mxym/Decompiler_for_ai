@@ -2245,7 +2245,19 @@ public:
                 if (!peers->supports(candidate.count) || !(peers->repeated&(1u<<candidate.count)) ||
                     peers->stack_seen) return false;
             } else if (count) {
-                if (!peers->supports_stack(count)) return false;
+                if (!peers->supports_stack(count)) {
+                    // The current site can be outside the bounded peer scan.
+                    // Count it once, using the verified outgoing writes above
+                    // plus four local register assignments in a closed body.
+                    if (!peers->stack_owner || peers->stack_owner==entry || peers->stack_seen>>count ||
+                        candidate.required || candidate.vectors || bit_copy || !code.bound || code.inferred ||
+                        code.windowed || code.overlap || code.fragment || !code.partial.empty() ||
+                        !code.jumps.empty() || (!code.switches.empty() && !code.switch_edges_closed) ||
+                        !local_definitions(call,candidate,15)) return false;
+                    const auto owner=image.runtime_piece(call->first);
+                    if (!owner || owner->entry!=entry || owner->begin!=entry ||
+                        owner->entry_end!=owner->end || owner->handler_flags) return false;
+                }
             } else if (!peers->scalar_repeated || peers->stack_seen) return false;
         }
         site.prepared=candidate.required;

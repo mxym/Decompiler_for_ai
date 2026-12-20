@@ -636,6 +636,26 @@ def check_scalar_trials(exe, path):
     # repeatedly spend the entire scan. Two arms that differ in a
     # competing stack store or a pending source are still distinct.
     diamond = "85db 7401 90 "
+    # A conditional between a stack store and the four local register
+    # definitions splits the group seen by a linear peer scan. Its two
+    # predecessors may corroborate one separate closed caller.
+    straight = fifth + regs
+    split_site = fifth + diamond + regs
+    for selected in (True, False):
+        x, y = views(leaf + tail, [straight, split_site], focus=selected)
+        assert "sub_1000(" in y, (x, y)
+        for bad in (sixth + split_site, "85d2 7408 " + split_site,
+                    fifth + diamond + "c6442420 01 " + regs,
+                    fifth + diamond + regs[:7],
+                    fifth + diamond + "f30f101b " + regs):
+            negative = views(leaf + tail, [straight, bad], focus=selected)
+            assert not any("sub_1000(" in row for row in negative), (bad, negative)
+        start = 0x1000 + (len(bytes.fromhex(leaf + tail)) + 15) // 16 * 16
+        first = direct(0xe8, start + 4 + len(bytes.fromhex(straight)), 0x1000)
+        same = straight + first.hex() + split_site
+        one = views(leaf + tail, [same], focus=selected)
+        assert "sub_1000(" not in one[0], one
+
     joined = views(leaf + "c3", [diamond * 5 + fifth + regs])[0]
     assert "sub_1000(" in joined and "mem32[rsp+32]=7" in joined, joined
     extra = "85db 7408 " + sixth
@@ -1222,6 +1242,45 @@ def check_stack_forwarding(exe, path):
     assert not siblings(indirect, ["85d2 4889e2"], fifth)
     assert not siblings(indirect, ["", "85d2 4889e2"], fifth)
     assert siblings(leaf, ["85d2 4889e2"], fifth)
+
+
+def check_shared_suffix(exe, path):
+    # One arm returns directly after using the middle slot. The other
+    # arm hands the same stack to a function which reads all three.
+    child = "488b442428 4803442430 03442438 480301 4801d0 4c01c0 4c01c8 c3"
+    front = "488b442430 480301 4801d0 4c01c0 4c01c8 85d2 7401 c3 "
+    values = "48895c2420 48897c2428 89742430 "
+    setup = "4889d9 ba04000000 41b803000000 41b902000000"
+
+    def views(edge="", stores=(values, values), reads=child, before=front):
+        parts = [bytes.fromhex(reads)]
+        entry = 0x1000 + (len(parts[0]) + 15) // 16 * 16
+        code = bytes.fromhex(before + edge)
+        parts.append(code + direct(0xe9, entry + len(code), 0x1000))
+        pcs = []
+        for store in stores:
+            ip = 0x1000 + sum((len(body) + 15) // 16 * 16 for body in parts)
+            code = bytes.fromhex("4883ec48 " + store + setup)
+            pcs.append(ip + len(code))
+            parts.append(code + direct(0xe8, pcs[-1], entry) + bytes.fromhex("4883c448 c3"))
+        data, entries = program(parts)
+        struct.pack_into("<I", data, 0x98 + 16, entries[2])
+        offset = 12 * len(parts)
+        struct.pack_into("<I", data, 0x414, 0x2000 + offset)
+        struct.pack_into("<III", data, 0x98+240+40+8, offset+4, 0x2000, offset+4)
+        data.extend(bytes.fromhex("01000000"))
+        path.write_bytes(data)
+        result = run(exe, path, [f"explain call:rva:{ip:x} 1" for ip in pcs], mode="--session-compact")
+        return [text(row) for row in result]
+
+    pair = views()
+    assert all("sub_1020(" in line for line in pair), pair
+    for bad in ("48895c2428", "4883ec28", "4889e2", "c644243001"):
+        lines = views(bad)
+        assert not any("sub_1020(" in line for line in lines), (bad, lines)
+    for stores in ((values,), (values, values[10:]), (values, values, values + "89742438 ")):
+        lines = views(stores=stores)
+        assert not any("sub_1020(" in line for line in lines), (stores, lines)
 
 
 def check_late_helpers(exe, path):
@@ -4059,6 +4118,7 @@ if __name__ == "__main__":
         check_stack_arguments(exe, root / "physical-stack.dll")
         check_wide_stack(exe, root / "wide-stack.dll")
         check_stack_forwarding(exe, root / "stack-forward.dll")
+        check_shared_suffix(exe, root / "shared-suffix.dll")
         check_helper_budget(exe, root / "helper-budget.dll")
         check_late_helpers(exe, root / "late-helpers.dll")
         check_late_calls(exe, root / "late-calls.dll")

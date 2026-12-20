@@ -451,6 +451,8 @@ CallPeers nearby(const Image &image,U32 target,PeerBodies &bodies,const WinCallT
     const auto *p=bytes.data(),*limit=p+bytes.size()-4;
     // A single function can have dozens of repeated calls. Decode
     // each owner once while retaining a separate limit on site checks.
+    const auto expected=trial && trial->stack[0] ? 1u<<(std::find(trial->stack.begin(),
+        trial->stack.end(),0)-trial->stack.begin()-1) : 0u;
     unsigned owners=12,remaining=48,candidates=256;
     // Expensive owners do not displace the existing set of small peers.
     // Each is visited once in this scan. Cache hits cost the same
@@ -504,6 +506,7 @@ CallPeers nearby(const Image &image,U32 target,PeerBodies &bodies,const WinCallT
             observe(image,*listing,pc,target,group,guarded,ordinary,trial);
             result.stack_seen|=group.stack_seen;
             result.stack_repeated|=prior_stack&group.stack_repeated;
+            if (group.stack_repeated&expected) result.stack_owner=last;
             result.scalar_repeated|=prior_scalar && group.scalar_repeated;
             repeated|=prior&group.counts;
             result.counts|=group.counts;

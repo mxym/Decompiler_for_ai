@@ -772,6 +772,7 @@ struct Budget {
     // open results only on a retry of a still unresolved root.
     bool coalesce=false,repeated=false;
     bool constant_test=false,use_constants=false;
+    U32 stack_tail=0;
     unsigned probes=0;
     std::array<std::uint64_t,target_limit> unresolved{};
     void remember(U32 target,const InputProbe &result,unsigned independent_level=0) {
@@ -1115,6 +1116,7 @@ struct Probe {
     bool stack_overwrite=false;
     bool inherited_stack=false;
     bool unverified_tail=false;
+    U32 stack_tail=0;
     bool bounded_callee=false;
     bool stack_argument_address=false;
     bool shared_stack=false;
@@ -2841,6 +2843,15 @@ struct Probe {
                 passes_home|=address>=8;
             }
         }
+        if (!depth && tail && !unix_abi && !layout && !extended) {
+            // Multiple destinations and escaping frame addresses prevent
+            // a later, independent check of the same incoming area.
+            const auto to=dest.type==ZYDIS_OPERAND_TYPE_IMMEDIATE && dest.imm.is_relative ?
+                std::int64_t(base)+s.off+dest.imm.value.s : 0;
+            if (passes_frame || s.frame_escaped || s.replaced || to<=0 || to>=UINT32_MAX ||
+                (stack_tail && stack_tail!=to)) stack_tail=UINT32_MAX;
+            else stack_tail=static_cast<U32>(to);
+        }
         if (child.stack_bytes) {
             // Only an exact direct jump with the entry RSP restored
             // forwards incoming slots. An ordinary call has a distinct
@@ -4023,6 +4034,15 @@ InputProbe inspect(const Image &image,U32 target,Budget &budget,unsigned depth,b
     Probe probe(image,bytes.first(n),target,extent,budget,depth,layout ? &*layout : nullptr,
                 inferred_leaf,shared,possible_handler);
     auto result=probe.run();
+    if (forward && !*forward && !depth && probe.stack_tail && probe.stack_tail!=UINT32_MAX &&
+        !layout && !shared && !possible_handler && !probe.self_call && !probe.unknown_jump &&
+        !probe.input_conflict && !probe.inconsistent_decode && !probe.uncertain_flow &&
+        !probe.return_storage && !probe.indirect_return_storage && !probe.stack_argument_address &&
+        !probe.written_slots && !probe.stack_overwrite && !probe.scalar_vectors && !probe.pending_vectors &&
+        !(probe.high_reads&~probe.low_reads) && probe.normal_exit && probe.open_tail &&
+        probe.stack_bytes && result.inputs.count==4 && !result.inputs.unresolved &&
+        std::all_of(result.inputs.bits.begin(),result.inputs.bits.begin()+4,[](auto n){return n!=0;}))
+        budget.stack_tail=probe.stack_tail;
     bool reusable=true;
     // A nested helper can spend the shared allowance before a short
     // outer function reaches its last return. Finish a bounded helper
@@ -4429,6 +4449,25 @@ CallInputs call_inputs(const Image &image,U32 target) {
             result.trial={};
     }
     if (budget.constant_test) result=check_constant_paths(image,target,budget,initial,result);
+    if (budget.stack_tail && !budget.cycles && !result.resolved && !result.encoded &&
+        !result.trial && !result.vectors && !result.required && result.count==4 && !result.caller_trial) {
+        // The wrapper consumed all four integer registers itself. A nested
+        // probe may stop at a pointer-width stack load in the destination.
+        // Only take the stack suffix of an independent root proof. Never
+        // transfer its register widths or treat the candidate as closed.
+        Budget check{&cache.nested};
+        const auto dest=inspect(image,budget.stack_tail,check,0);
+        const auto &child=dest.inputs;
+        const auto &trial=child.trial;
+        const auto &stack=trial ? trial.stack : child.stack;
+        if (!check.cycles && !child.encoded && !child.bounded_body && !child.required && !child.vectors &&
+            (trial ? !trial.required && !trial.vectors : child.resolved && !child.unresolved) &&
+            stack[0] && !(initial.stack_bytes&~dest.stack_bytes)) {
+            std::copy_n(result.bits.begin(),4,result.trial.bits.begin());
+            result.trial.stack=stack;
+            result.trial.peers=true;
+        }
+    }
     if (forward && !result.stack[0] && !result.trial.stack[0] && !result.encoded) {
         // One additional root proof only. Do not follow a chain here
         // or turn a caller-specific trial into a complete summary.
