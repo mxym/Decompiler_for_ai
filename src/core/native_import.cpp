@@ -142,17 +142,22 @@ std::optional<FixedLayout> fixed_layout(const Image &image,std::uint32_t site,st
     const auto info=image.at(row.unwind);
     // Dynamic, chained and machine frames require a different coordinate system.
     const bool empty=pushes_only && proof.empty();
-    // Accept a frame register only as an explicit final proof of
-    // MOV RBP,RSP. No other caller can opt into dynamic coordinates.
-    const bool rbp=check==FrameCheck::Ordinary && !proof.empty() && proof.back().kind==Op::SetFrame;
-    if (info.size()<4 || (info[0]&7)!=1 || (info[0]>>3)>3 || info[3]!=(rbp ? 5 : 0) ||
+    // An explicit MOV/LEA establishes the frame register. The bias
+    // and any subsequent XMM spills must also agree with the record.
+    if (info.size()<4) return {};
+    const auto frame=std::ranges::find(proof,Op::SetFrame,&Op::kind);
+    const bool rbp=frame!=proof.end();
+    const auto bias=rbp ? frame->value : 0u;
+    if (rbp && ((check!=FrameCheck::Ordinary && check!=FrameCheck::Cleanup) ||
+                bias>240 || (bias&15) || (bias && info[1]!=proof.back().end))) return {};
+    if ((info[0]&7)!=1 || (info[0]>>3)>3 || info[3]!=(rbp ? 5+bias : 0) ||
         (!info[1])!=(cold || empty) ||
         (empty && (site!=row.begin || info[0]!=1 || info[2])) ||
         !unwind_info(image,row).valid) return {};
     if (proof.empty()) {
         if (cold || (check!=FrameCheck::Probe && site-row.begin<info[1]) || (standalone && info[0]!=1)) return {};
     } else {
-        if (row.begin!=site || info[1]>row.end-row.begin || proof.size()>19) return {};
+        if (row.begin!=site || info[1]>row.end-row.begin || proof.size()>19u+rbp) return {};
         const bool handler=(info[0]>>3)!=0;
         if (handler!=(check==FrameCheck::Cleanup || cold)) return {};
     }
@@ -187,7 +192,7 @@ std::optional<FixedLayout> fixed_layout(const Image &image,std::uint32_t site,st
         previous=end;
         previous_save=save;
         if (op==3) { // SET_FPREG
-            if (!rbp || arg || !match(Op::SetFrame,end,5,0)) return {};
+            if (!rbp || arg || !match(Op::SetFrame,end,5,bias)) return {};
             continue;
         }
         if (op==0) { // PUSH_NONVOL

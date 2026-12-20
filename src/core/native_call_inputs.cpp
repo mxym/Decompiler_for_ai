@@ -1100,6 +1100,7 @@ struct Probe {
     StackMask consumed_outgoing=0,merged_outgoing=0;
     StackMask self_supplied=~StackMask{},self_union=0;
     std::array<std::uint8_t,4> exposed_reads{};
+    unsigned require_home=0;
     std::array<std::uint8_t,4> scalar_reads{};
     unsigned scalar_vectors=0,pending_vectors=0,typed_vectors=0;
     int scratch_at=no_stack;
@@ -2880,7 +2881,18 @@ struct Probe {
         if (!unix_abi) {
             if (passes_home) {
                 defer(s);
-                input_conflict=true;
+                if (depth || layout || extended || tail || leaf_only || shared_lifetime) input_conflict=true;
+                // Only the base of a complete, naturally aligned GPR
+                // home may require an additional caller-side check.
+                for (auto reg:slots) {
+                    const auto address=s.stack[reg];
+                    if (address==no_stack || address<8) continue;
+                    if (address>=40 || address%8) {input_conflict=true; break;}
+                    const unsigned index=(address-8)/8;
+                    const auto held=((s.home_origins|s.home_exposed)>>(8*index))&255u;
+                    if (held!=255 && held!=15) {input_conflict=true; break;}
+                    require_home|=1u<<index;
+                }
             }
             // The child's shadow area lies below our incoming home. If a
             // frame address crosses the call, the call can reach our home
@@ -3729,7 +3741,30 @@ struct Probe {
             // missing read here. scalar_trial still requires peers.
             const bool tentative=partial && !layout && !extended && !depth && !unix_abi &&
                 stack_bytes && observed==15 && !scalar_vectors && !pending_vectors;
-            if ((partial && !tentative) || reads[win[i]]<exposed_reads[i]) input_conflict=true;
+            if ((partial && !tentative) || reads[win[i]]<exposed_reads[i]) require_home|=1u<<i;
+        }
+        if (require_home) {
+            // An escaped home can be overwritten by the helper. Its
+            // reload cannot create a callee read. A separate stack
+            // argument establishes the ordinal, while the caller and
+            // matching peers have to prove each missing GPR setter.
+            if (!stack_bytes || depth || unix_abi || layout || extended || !normal_exit ||
+                (scalar_vectors&require_home) || (pending_vectors&require_home) ||
+                self_call || unknown_jump || return_storage || indirect_return_storage ||
+                stack_argument_address || leaf_only || shared_lifetime) input_conflict=true;
+            else if (!input_conflict) {
+                auto trial=scalar_trial(result,observed);
+                if (trial) {
+                    trial.peers=true;
+                    trial.required|=static_cast<std::uint8_t>(require_home);
+                }
+                // Keep the independent read positions if the callers
+                // cannot corroborate the exposed register at this site.
+                auto physical=scalar_vectors ? CallInputs{} : scalar_layout(result,observed);
+                physical.resolved=false;
+                physical.trial=trial;
+                return summary(physical);
+            }
         }
         if (!depth && !unix_abi && (stack_bytes || extended || scalar_vectors || pending_vectors)) {
             auto scalar=scalar_layout(result,observed);
@@ -4038,7 +4073,8 @@ InputProbe inspect(const Image &image,U32 target,Budget &budget,unsigned depth,b
         !layout && !shared && !possible_handler && !probe.self_call && !probe.unknown_jump &&
         !probe.input_conflict && !probe.inconsistent_decode && !probe.uncertain_flow &&
         !probe.return_storage && !probe.indirect_return_storage && !probe.stack_argument_address &&
-        !probe.written_slots && !probe.stack_overwrite && !probe.scalar_vectors && !probe.pending_vectors &&
+        !probe.written_slots && !probe.stack_overwrite && !probe.require_home &&
+        !probe.scalar_vectors && !probe.pending_vectors &&
         !(probe.high_reads&~probe.low_reads) && probe.normal_exit && probe.open_tail &&
         probe.stack_bytes && result.inputs.count==4 && !result.inputs.unresolved &&
         std::all_of(result.inputs.bits.begin(),result.inputs.bits.begin()+4,[](auto n){return n!=0;}))

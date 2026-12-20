@@ -745,6 +745,31 @@ def check_scalar_trials(exe, path):
     # Different register classes or short writes cannot fill the gap.
     gap = "8b442428 0301 03c2 4401c0 " + tail
     prefix = "4889d9 ba04000000 41b803000000 "
+    # The R9 home is exposed to an opaque helper. Its contents after
+    # the call cannot establish the input. A tentative fourth slot
+    # still needs fresh local definitions, an independent caller, and
+    # a real read of the fifth slot in the callee.
+    def escaped_home(save="44894c2420", local="488d4c2448", load="8b442448", use="8b442428"):
+        return save + " " + use + " 0301 03c2 4401c0 4883ec28 " + local + " ff1500010000 " + load + " 4883c428 c3"
+
+    full = fifth + regs
+    exposed = escaped_home(use="8b442428 4401c8")
+    limited, = views(exposed, [fifth + " 90 "], focus=True)
+    assert "call +0x1000 [in rcx,edx,r8d,r9d,mem32[rsp+32]=7]" in limited, limited
+    for callee in (escaped_home(), escaped_home(local="488d4c2420")):
+        pair = views(callee, [full, full])
+        assert all("sub_1000(" in x for x in pair), pair
+        for configs in ([full], [full, fifth + prefix], [full, fifth + prefix + "41b102"],
+                        [full, fifth + prefix + "f30f101b"], [full, full, sixth + full]):
+            bad = views(callee, configs)
+            assert all("sub_1000(" not in x for x in bad), bad
+    for bad in (escaped_home(save="4889542420"), escaped_home(save="44884c2420"),
+                escaped_home(local="488d4c2449"), escaped_home(local="488d4c2450"),
+                escaped_home(save="44894c2420 c644242101"),
+                escaped_home(use="31c0")):
+        rows = views(bad, [full, full])
+        assert not any("sub_1000(" in r for r in rows), (bad, rows)
+
     complete = views(gap, [fifth + regs] * 2)
     assert all("sub_1000(" in x for x in complete), complete
     # Disjoint writes do not disturb an independently established
@@ -871,6 +896,38 @@ def check_stack_arguments(exe, path):
         leaf = bytes.fromhex(f"{load} {tail} c3")
         entry = 0x1000 + (len(leaf) + 15) // 16 * 16
         return pe_call(exe, path, [leaf], stores + setup, slots=(0x1000, entry), frame=0x48)
+
+    # The fifth value can point to the next local instead of being
+    # followed by a sixth argument. Check the reaching LEA with width,
+    # address and intervening writes intact.
+    address = "488d442428 "
+    pointer = "4889442420 "
+    wide = "488b442428"
+    for group in (sixth + address + pointer, address + pointer + sixth,
+                  sixth + address + pointer + "31c0 "):
+        row = inspect(wide, group)
+        assert "sub_1000(" in row, row
+    for group in (address + "4889d8 " + pointer, "488d442429 " + pointer, address + "480f38f1442420 ",
+                  address + "85db 7403 4889d8 " + pointer):
+        row = inspect(wide, sixth + group)
+        assert "sub_1000(" not in row, row
+    assert "sub_1000(" not in inspect(stores=sixth + address + "89442420 ")
+
+    def choices(n, conflict=False):
+        # Each branch reaches the same complete local setup. A sixth
+        # argument in a late predecessor must still veto that group.
+        blocks = []
+        for i in range(n):
+            block = ("c744242809000000 " if conflict and i==n-2 else "") + "85c0 7400 "
+            blocks.append(bytearray.fromhex(block))
+        for i, block in enumerate(blocks):
+            block[-1] = sum(len(rest) for rest in blocks[i+1:]) + 1
+        return b"".join(blocks).hex() + " 90 89742420 "
+    row = inspect(stores=choices(12))
+    assert "sub_1000(" in row, row
+    for stores in (choices(12, True), choices(12).replace("89742420", "85f6 7404 89742420")):
+        row = inspect(stores=stores)
+        assert "sub_1000(" not in row, row
 
     simple = inspect()
     assert "sub_1000(rbx,edx=4,3,2,mem32[rsp+32]=7)" in simple and simple.count("rsp+32")==1, simple
@@ -1242,6 +1299,41 @@ def check_stack_forwarding(exe, path):
     assert not siblings(indirect, ["85d2 4889e2"], fifth)
     assert not siblings(indirect, ["", "85d2 4889e2"], fifth)
     assert siblings(leaf, ["85d2 4889e2"], fifth)
+
+
+def check_biased_frame(exe, path):
+    target = bytes.fromhex("8b442428 0301 03c2 4401c0 4401c8 c3")
+    regs = bytes.fromhex("4889d9 ba04000000 41b803000000 41b902000000")
+    # A preserved, biased frame pointer can disprove overlap with a
+    # private spill. Do not use it to infer the outgoing argument itself.
+    def site(spill="48895df8", unwind="010a0365 0a03 05b2 0150 0000", transfer="", vector=""):
+        front = bytes.fromhex("55 4883ec60 488d6c2460 " + vector)
+        create = front + direct(0xe8, 0x1020 + len(front), 0x1010)
+        store = bytes.fromhex("c7442420 07000000 " + transfer + " " + spill)
+        ip = 0x1020 + len(create) + len(store) + len(regs)
+        code = create + store + regs + direct(0xe8, ip, 0x1000) + bytes.fromhex("4883c460 5d c3")
+        data, entries = program([target, bytes.fromhex("31c0 c3"), code])
+        struct.pack_into("<I", data, 0x98+16, entries[2])
+        if unwind:
+            data.extend(bytes.fromhex(unwind))
+            struct.pack_into("<I", data, 0x420, 0x2024)
+            size = 36 + len(bytes.fromhex(unwind))
+            struct.pack_into("<III", data, 0x98+240+40+8, size, 0x2000, size)
+        path.write_bytes(data)
+        selected, full = run(exe, path, [f"explain call:rva:{ip:x} 1", "explain entry 64"],
+                             mode="--session-compact")
+        return text(selected), text(full)
+
+    rows = site()
+    assert all("sub_1000(" in r for r in rows), rows
+    vector = "0f2975e0"
+    with_xmm = "010e0565 0e68 0400 0a03 05b2 0150 0000"
+    rows = site(vector=vector, unwind=with_xmm)
+    assert all("sub_1000(" in r for r in rows), rows
+    for rows in (site(vector=vector, unwind=with_xmm.replace("0400", "0500")), site(unwind=""), site(unwind="010a0355 0a03 05b2 0150 0000"),
+                 site(unwind="010a0365 0a03 0592 0150 0000"), site(transfer="4889dd"),
+                 site("48895dc0"), site("48895dc8"), site("48895dfd"), site("48895c4df8")):
+        assert all("sub_1000(" not in r for r in rows), rows
 
 
 def check_shared_suffix(exe, path):
@@ -4119,6 +4211,7 @@ if __name__ == "__main__":
         check_wide_stack(exe, root / "wide-stack.dll")
         check_stack_forwarding(exe, root / "stack-forward.dll")
         check_shared_suffix(exe, root / "shared-suffix.dll")
+        check_biased_frame(exe, root / "biased-frame.dll")
         check_helper_budget(exe, root / "helper-budget.dll")
         check_late_helpers(exe, root / "late-helpers.dll")
         check_late_calls(exe, root / "late-calls.dll")
