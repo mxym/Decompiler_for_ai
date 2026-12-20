@@ -582,7 +582,8 @@ FunctionCode::KnownCall::Literals nearby_call_literals(const Image &image,const 
     decltype(FunctionCode::ops)::const_iterator at,std::span<const ZydisRegister> slots,unsigned requested,
     CallWrites *writes) {
     FunctionCode::KnownCall::Literals result;
-    if (code.overlap || code.fragment || (code.windowed && !code.window_incoming) ||
+    const auto landing=writes ? writes->landing : 0u;
+    if (code.overlap || (code.fragment && !landing) || (code.windowed && !code.window_incoming) ||
         code.resume_rva || (!code.partial.empty() && (!writes || !writes->verified_local))) return result;
     const auto begin=code.ops.begin();
     if (at==code.ops.end()) return result;
@@ -604,7 +605,7 @@ FunctionCode::KnownCall::Literals nearby_call_literals(const Image &image,const 
         }
         if (!requested && !setup.active && !frame.pending && (!writes || !writes->vectors)) break;
         const auto &[next,use]=*at;
-        if (use.incoming || use.non_branch_entry || use.remote_label) break;
+        if (next<=landing || use.incoming || use.non_branch_entry || use.remote_label) break;
         const auto &[pc,op]=*--at;
         if (std::uint64_t(pc)+op.ins.length!=next || literal_barrier(op.ins,image.pe.subsystem)) break;
         const auto operands=data_operands(image,pc,op,scratch);

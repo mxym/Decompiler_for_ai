@@ -310,6 +310,8 @@ struct CallWrites {
     bool uses_base=false;
     unsigned base=0;
     unsigned vectors=0,slots=0;
+    // Only a separately decoded cleanup may set a nonzero floor.
+    std::uint32_t landing=0;
 };
 FunctionCode::KnownCall::Literals nearby_call_literals(const Image &image,const FunctionCode &code,
     decltype(FunctionCode::ops)::const_iterator at,std::span<const ZydisRegister> slots,unsigned requested,

@@ -6707,6 +6707,16 @@ static void collect_unwind_calls(const Image &image,std::span<const FlowInstruct
     }
     if (calls.rows.empty()) return;
     observe_unwind_calls(image,cleanup,calls,roots);
+    // A selected cleanup call is a single row. Include direct constants
+    // written in this pad, even if the target has no complete signature.
+    // Keep every declared landing pad as a barrier, including ranges
+    // without an ordinary returning CALL in the main walk.
+    std::vector<std::uint32_t> entries;
+    if (!terse && complete && !image.sysv_abi()) {
+        entries.reserve(paths.paths.size());
+        for (const auto &path:paths.paths) entries.push_back(path.entry);
+        std::sort(entries.begin(),entries.end());
+    }
     for (auto &call:calls.rows) {
         // A row is anchored at the CALL, never at the first protected
         // instruction or at another path's shared landing pad.
@@ -6746,9 +6756,17 @@ static void collect_unwind_calls(const Image &image,std::span<const FlowInstruct
                 receiver.insert(0,"rcx=");
             }
         }
-        auto text=receiver.empty() ? render_row(image,cleanup,calls,call,true) :
-            render_call_site(image,cleanup,call,true,statement,update_expression,false,std::span(&receiver,1));
-        lines.push_back({call.rva,"EH "+text});
+        FocusedCall focus;
+        std::string prior;
+        if (!entries.empty() && !call.op->no_return) {
+            const auto bound=std::upper_bound(entries.begin(),entries.end(),call.rva);
+            if (bound!=entries.begin() && *std::prev(bound)<call.rva)
+                prior=focused_call_literals(image,cleanup,calls,call.rva,call.rva,{},focus,true,*std::prev(bound));
+        }
+        const auto input=std::span(&receiver,receiver.empty() ? 0 : 1);
+        auto text=receiver.empty() && !focus.present ? render_row(image,cleanup,calls,call,true) :
+            render_call_site(image,cleanup,call,true,statement,update_expression,false,input,true,&focus);
+        lines.push_back({call.rva,"EH "+text+prior});
     }
 }
 

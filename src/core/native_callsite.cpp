@@ -1431,7 +1431,7 @@ class CallDefinitions {
     bool indexed=false;
     unsigned total=1024,remaining=0,call_checks=16;
     unsigned join_work=128;
-    unsigned peer_work=256;
+    unsigned peer_work=256,literal_work=256,literal_leaves=16;
     std::optional<CallPeers> entry_peers;
     std::vector<std::pair<U32,unsigned>> leaf_masks,entry_uses;
     std::optional<std::vector<const FunctionOp *>> vector_saves;
@@ -2231,6 +2231,64 @@ public:
         for (unsigned i=0;i<inputs.count && remaining && total;++i)
             if ((inputs.required&(1u<<i)) && before(call,args[i],bytes(inputs.bits[i]),false,10)) present|=1u<<i;
         return present;
+    }
+
+    // A constant may be prepared before a private leaf, or a byte
+    // argument assigned independently of its enclosing GPR. Share one
+    // short walk among unresolved integer slots. Only inspect a leaf
+    // after finding an actual literal beyond it.
+    void earlier_literals(Iter at,unsigned pending,const CallInputs &layout,
+                          std::array<unsigned,6> &widths,FunctionCode::KnownCall::Literals &known) {
+        if (!pending || !literal_work || code.automatic_types) return;
+        std::array<Iter,2> calls;
+        unsigned crossed=0,checked=0,kept=~0u;
+        for (unsigned left=32;pending && left && literal_work && at!=code.ops.begin();--left) {
+            --literal_work;
+            const auto &[next,use]=*at;
+            if (use.incoming || use.remote_label || use.non_branch_entry) return;
+            const auto &[pc,op]=*--at;
+            const auto &ins=op.ins;
+            if (pc+ins.length!=next || op.remote_label) return;
+            if (ins.meta.category==ZYDIS_CATEGORY_CALL) {
+                if (crossed==calls.size() || !op.direct || op.linked() || op.no_return ||
+                    *op.direct==next || code.ops.contains(*op.direct) || code.transfers.contains(pc)) return;
+                calls[crossed++]=at;
+                continue;
+            }
+            if (address_hint(ins)) continue;
+            if (!visible_data(ins) || op.as_flow(pc,image.pe.subsystem).flow!=Flow::Next) return;
+            for (unsigned n=0;n<ins.operand_count_visible;++n) {
+                const auto &dst=op.ops[n];
+                if (dst.type!=ZYDIS_OPERAND_TYPE_REGISTER || !(dst.actions&ZYDIS_OPERAND_ACTION_MASK_WRITE)) continue;
+                const auto base=full(dst.reg.value);
+                const auto pos=std::ranges::find(win,base);
+                if (pos==std::end(win)) continue;
+                const unsigned i=static_cast<unsigned>(pos-std::begin(win)),mask=1u<<i;
+                if (!(pending&mask)) continue;
+                pending&=~mask;
+                if (n || op.names || (dst.actions&ZYDIS_OPERAND_ACTION_CONDWRITE)) continue;
+                auto value=direct_gpr_literal(ins,op.ops);
+                if (!value && low_register(dst) && widths[i]==dst.size && ins.operand_count_visible==2) {
+                    if (ins.mnemonic==ZYDIS_MNEMONIC_MOV && op.ops[1].type==ZYDIS_OPERAND_TYPE_IMMEDIATE)
+                        value=op.ops[1].imm.value.u&((1u<<dst.size)-1);
+                    else if (zero(op)) value=0;
+                }
+                if (!value) continue;
+                while (checked<crossed) {
+                    if (!literal_leaves) return;
+                    --literal_leaves;
+                    kept&=leaf_mask(calls[checked++]);
+                    if (!kept) return;
+                }
+                if (!(kept&bit(base))) continue;
+                if (widths[i]<64 && (*value>>widths[i])) {
+                    if (layout.encoded) *value&=(std::uint64_t{1}<<widths[i])-1;
+                    else widths[i]=dst.size;
+                }
+                known.mask|=mask;
+                known.values[i]=*value;
+            }
+        }
     }
 
     static bool direct_definition(const FunctionOp &op) {
@@ -3240,6 +3298,9 @@ void observed_calls(const Image &image,FunctionCode &code,FunctionBody &body,U32
                 literals.stack_addresses|=mask;
             }
         }
+        if (reuse_layout && op.direct && !recursive)
+            definitions.earlier_literals(call,site.inputs&~(input.vectors|assigned|literals.mask),
+                                         input,widths,literals);
         for (unsigned i=0;i<input.count;++i) {
             if (widths[i]==64) site.wide|=1u<<i;
             if (widths[i]==16) site.words|=1u<<i;
@@ -3735,7 +3796,7 @@ const FunctionBody::CallOrigins *focused_origins(const Image &image,const Functi
 // or a setter before a stack spill. Keep those instructions in the body.
 // Label the physical write separately from proven arguments.
 std::string focused_call_literals(const Image &image,const FunctionCode &code,FunctionBody &body,U32 call,U32 row_start,
-                                 std::span<const BodyRow *const> earlier,FocusedCall &focus,bool listing) {
+                                 std::span<const BodyRow *const> earlier,FocusedCall &focus,bool listing,U32 landing) {
     if (image.sysv_abi() || image.is_elf() || image.project || code.inferred ||
         code.automatic_types || code.windowed || !code.bound || code.ops.empty()) return {};
     const auto at=code.ops.find(call);
@@ -3754,7 +3815,7 @@ std::string focused_call_literals(const Image &image,const FunctionCode &code,Fu
     // near-call preparations from the unknown destinations. Keep
     // the partial scope, and never use this to infer a signature.
     const bool restored=!recursive && restored_caller_writes(image,code);
-    if (!restored && !code.local_branches_known() &&
+    if (!restored && !code.guard_entries_known() &&
         !padded_call_extent(image,code,code.ops.begin()->first)) return {};
     unsigned wanted=15,wide=0,observed=0;
     bool stack=true;
@@ -3762,7 +3823,7 @@ std::string focused_call_literals(const Image &image,const FunctionCode &code,Fu
         const auto &site=found->second;
         if (!site.observed) return {};
         wide=site.inputs&site.wide&~site.vectors;
-        if (!recursive && (site.incomplete || ((restored || listing) && !site.sequence_setup)))
+        if (!recursive && (site.incomplete || ((!code.partial.empty() || listing) && !site.sequence_setup)))
             observed=site.inputs&~site.vectors&15u;
         if (site.literals) {
             wide&=~site.literals->mask;
@@ -3778,12 +3839,15 @@ std::string focused_call_literals(const Image &image,const FunctionCode &code,Fu
              r.kind==BodyRowKind::Assembly || r.kind==BodyRowKind::Vector);
     };
     CallWrites writes;
-    writes.addresses=wide|wanted;
+    // Cleanup calls have their own incoming state. Check only physical
+    // GPR writes since the last possible entry, with no inherited frame.
+    writes.landing=landing;
+    writes.addresses=landing ? 0 : wide|wanted;
     writes.verified_local=!code.partial.empty();
     // Stacked stores can have been compacted into text, or a group of
     // writes. Their instruction addresses survive in the decoded code.
-    if (stack && !recursive) writes.slots=(1u<<writes.stack.size())-1;
-    if (listing && !recursive) writes.vectors=wanted;
+    if (stack && !recursive && !landing) writes.slots=(1u<<writes.stack.size())-1;
+    if (listing && !recursive && !landing) writes.vectors=wanted;
     for (auto r:earlier) {
         if (recursive || !wanted) break;
         if (!separate(*r) || !r->op->ins.operand_count_visible) continue;
@@ -3821,7 +3885,7 @@ std::string focused_call_literals(const Image &image,const FunctionCode &code,Fu
         focus.assigned[i]=writes.assigned[i];
         focus.addresses|=1u<<i;
     }
-    if ((wide&~focus.addresses) && !recursive && code.partial.empty()) {
+    if ((wide&~focus.addresses) && !recursive && !landing && code.partial.empty()) {
         if (const auto *frames=focused_frames(image,code,body,call)) {
             for (unsigned i=0;i<frames->offsets.size();++i) {
                 const auto value=frames->offsets[i];

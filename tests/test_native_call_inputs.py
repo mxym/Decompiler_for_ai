@@ -3112,6 +3112,36 @@ def check_vector_parts(exe, path):
         assert ("sub_1000(" in view) == known, (merge, use, view)
 
 
+def check_early_literals(exe, path):
+    # The final call reads a constant prepared before one or two
+    # other calls. Neither a conditional clobber nor an implicit
+    # multiply result can be treated as preservation.
+    for helper, count, extra, ok in (("8b01 c3", 1, "", True),
+                                     ("8b01 c3", 2, "", True),
+                                     ("488901 c3", 2, "", True),
+                                     ("8b01 c3", 2, "b6ff", False),
+                                     ("8b01 c3", 1, "f7e6", False),
+                                     ("85c9 7402 ffc2 c3", 1, "", False),
+                                     ("0f45d0 c3", 1, "", False),
+                                     ("8b01 c3", 1, "48870a", True),
+                                     ("8b01 c3", 1, "488713", False),
+                                     ("8b01 c3", 1, "85ff 7405 ba05000000", False),
+                                     ("8b01 c3", 1, "ff1510000000", False)):
+        # The fixed padding keeps the two targets at separate addresses.
+        cases = [bytes.fromhex("8b01 01d0 c3"), bytes.fromhex(helper)]
+        code = bytes.fromhex("ba 25000000")
+        for _ in range(count):
+            code += direct(0xe8, 0x1024+len(code), 0x1010)
+        code += bytes.fromhex(extra+" 4889d9")
+        view = pe_call(exe, path, cases, code.hex())
+        assert ("sub_1000(rbx,37)" in view) == ok, (helper, count, extra, view)
+    for consume, write, ok in (("0fb6c2", "b27b", True), ("0fb7c2", "66bafa01", True),
+                               ("0fb6c2", "b67b", False), ("0fb7c2", "b27b", False),
+                               ("89d0", "66bafa01", False), ("0fb6c2", "b27b 0f95c2", False)):
+        view = pe_call(exe, path, [bytes.fromhex(consume+" 0301 c3"), b"\xc3"], write+" 4889d9 4889c7")
+        assert any(f"sub_1000(rbx,{v})" in view for v in (123, 506)) == ok, (consume, write, view)
+
+
 def check_cleanup_inputs(exe, path):
     # A cleanup pad has its own entry. Prove every argument after
     # that entry, even if the protected call had matching assignments.
@@ -3133,6 +3163,31 @@ def check_cleanup_inputs(exe, path):
         path.write_bytes(data)
         shown = text(run(exe, path, ["explain 1000"], mode="--session-compact")[0])
         assert ("EH sub_1050(ecx,edx)" in shown) == valid, (setup, reads, offset, shown)
+
+    # A point request can show a landing pad's own writes. A later
+    # entry, a path skipping one write or an overlapping byte clobber
+    # must not inherit the earlier value from a neighboring block.
+    for setup, offset, expected in (("31c9 31d2", 0, ("ecx=0", "edx=0")),
+                                    ("31c9 31d2", 2, ("edx=0",)),
+                                    ("31c9 31d2", 4, ()),
+                                    ("7402 31c9 31d2", 0, ("edx=0",)),
+                                    ("31c9 31d2 b632", 0, ("ecx=0",))):
+        data = gnu_invoice()
+        leaf = bytes.fromhex("4883ec28 85c9 85d2 7406 ff1520000000 4883c428 c3")
+        data[0x250:0x250+len(leaf)] = leaf
+        struct.pack_into("<I", data, 0x410, 0x1050+len(leaf))
+        data[0x44c:0x454] = bytes((255, 255, 1, 4, 13, 5, 24+offset, 0))
+        pad = bytes.fromhex(setup)
+        pc = 0x1018+len(pad)
+        pad += direct(0xe8, pc, 0x1050)
+        pad += b"\xff\x15" + struct.pack("<i", 0x22c0-0x1018-len(pad)-6)
+        data[0x218:0x218+len(pad)] = pad
+        path.write_bytes(data)
+        query = f"explain call:rva:{pc:x} 1"
+        first, _, repeat = run(exe, path, [query, "explain 1000", query], mode="--session-compact")
+        assert first == repeat and text(first).startswith("EH "), first
+        seen = tuple(v for v in ("ecx=0", "edx=0") if v in text(first))
+        assert seen == expected, (setup, offset, first)
 
     def view(*, saved_input=False, short_range=False, wrong_module=False, returns=False, branch=False,
              second=False, cut_start=False):
@@ -4789,6 +4844,7 @@ if __name__ == "__main__":
         check_mixed_scalars(exe, root / "scalars.dll")
         check_packed_scalars(exe, root / "packed-scalars.dll")
         check_scalar_constants(exe, root / "scalar-constants.dll")
+        check_early_literals(exe, root / "early-literals.dll")
         check_cleanup_inputs(exe, root / "cleanup.dll")
         check_forwarding(exe, root / "forwarding.dll")
         check_focused_origins(exe, root / "origins.dll")
