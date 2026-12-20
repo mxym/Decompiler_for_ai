@@ -30,7 +30,7 @@ using Ins=ZydisDecodedInstruction;
 enum class CallEnd : std::uint8_t { Returns, Unwinds, Resumes, Exits };
 CallInputs gnu_inputs(View name,CallEnd &end);
 
-CallInputs runtime_inputs(View linkage,CallEnd &end) {
+CallInputs runtime_inputs(View linkage,CallEnd &end,bool &byte_character) {
     const auto split=linkage.find('!');
     if (split==linkage.npos) return {};
     const auto module=linkage.substr(0,split);
@@ -96,7 +96,7 @@ CallInputs runtime_inputs(View linkage,CallEnd &end) {
     }
     // Fixed Win64 CRT inputs. All are pointers or size_t except for the
     // second position of a few string and memory operations.
-    struct Contract {View name; unsigned count,second=64;};
+    struct Contract {View name; unsigned count,second=64; bool byte_character=false;};
     static constexpr Contract stream[]={
         {"fclose",1},{"fflush",1},{"feof",1},{"ferror",1},{"fread",4},{"fwrite",4},
         {"fopen",2},{"_wfopen",2},{"fputs",2},{"fputws",2},{"fgetc",1},{"fgetwc",1},
@@ -104,7 +104,7 @@ CallInputs runtime_inputs(View linkage,CallEnd &end) {
     };
     static constexpr Contract contracts[]={
         {"malloc",1},{"calloc",2},{"realloc",2},{"free",1},
-        {"memcpy",3},{"memmove",3},{"memcmp",3},{"memchr",3,32},{"memset",3,32},
+        {"memcpy",3},{"memmove",3},{"memcmp",3},{"memchr",3,32,true},{"memset",3,32,true},
         {"wmemcpy",3},{"wmemmove",3},{"wmemcmp",3},{"wmemchr",3,16},{"wmemset",3,16},
         {"strlen",1},{"wcslen",1},{"strnlen",2},{"wcsnlen",2},
         {"strcpy",2},{"wcscpy",2},{"strncpy",3},{"wcsncpy",3},
@@ -122,6 +122,7 @@ CallInputs runtime_inputs(View linkage,CallEnd &end) {
     if (!match && (crt || same_module("api-ms-win-crt-stdio-l1-1-0.dll"))) lookup(stream);
     if (!match) return {};
     CallInputs result;
+    byte_character=match->byte_character;
     result.count=match->count;
     std::fill_n(result.bits.begin(),result.count,64u);
     if (match->count>=2) result.bits[1]=match->second;
@@ -667,6 +668,9 @@ struct InputProbe {
     // Bytes read or overwritten beyond the four Win64 home slots.
     // Only a caller that supplied these bytes can reuse this summary.
     StackMask stack_bytes=0;
+    // The import still has an int second argument. A locally defined
+    // low byte supplies the entire value used by the byte operation.
+    bool byte_character=false;
 };
 
 // A verified import is a fact about this image, independent of which
@@ -677,7 +681,7 @@ InputProbe import_probe(const Image &image,U32 target) {
     InputProbe result;
     const auto name=ordinary_import_thunk_name(image,target);
     if (name.empty() || (image.has_entry() && target==image.pe.entry_rva) || image.go_code(target)) return {};
-    result.inputs=runtime_inputs(name,result.end);
+    result.inputs=runtime_inputs(name,result.end,result.byte_character);
     return result;
 }
 
@@ -1057,12 +1061,12 @@ struct Probe {
         entry.mask=static_cast<unsigned short>(dead_inputs(off,left,2));
         return entry.mask;
     }
-    unsigned dead_inputs(unsigned off,unsigned &left,unsigned forks) const {
+    unsigned dead_inputs(unsigned off,unsigned &left,unsigned forks,unsigned watch=0,unsigned lanes=0) const {
         const auto bit=[](Reg reg) {
             const int i=gpr_number(reg);
             return i<0 ? 0u : 1u<<i;
         };
-        unsigned read=1u<<4,dead=0;
+        unsigned read=watch ? ~watch : 1u<<4,dead=0;
         while (left && off<bytes.size()) {
             --left;
             Ins ins;
@@ -1070,6 +1074,9 @@ struct Probe {
             if (!intel_decoder().read_data_selected(bytes.subspan(off),ins,ops)) break;
             off+=ins.length;
             if (ins.mnemonic==ZYDIS_MNEMONIC_RET) {
+                // A selected value in a nonvolatile register still
+                // needs a proven overwrite (e.g. the saved value).
+                if (watch && (watch&nonvolatile)) break;
                 // Only RAX and RSP can affect this anonymous Win64 return.
                 dead|=~(read|1u);
                 break;
@@ -1086,8 +1093,8 @@ struct Probe {
                     continue;
                 }
                 if (!forks || counter_branch(ins)) break;
-                const auto taken=dead_inputs(static_cast<unsigned>(dest),left,forks-1);
-                if (taken&~read) dead|=taken&~read&dead_inputs(off,left,forks-1);
+                const auto taken=dead_inputs(static_cast<unsigned>(dest),left,forks-1,watch,lanes);
+                if (taken&~read) dead|=taken&~read&dead_inputs(off,left,forks-1,watch,lanes);
                 break;
             }
             if (category==ZYDIS_CATEGORY_CALL || category==ZYDIS_CATEGORY_RET ||
@@ -1102,12 +1109,24 @@ struct Probe {
                 if (v.type==ZYDIS_OPERAND_TYPE_MEMORY) read|=bit(v.mem.index)|bit(v.mem.base);
                 if (v.type!=ZYDIS_OPERAND_TYPE_REGISTER) continue;
                 const unsigned reg=bit(v.reg.value);
+                // CMOV propagates lanes without mixing them. A use of
+                // AL, for example, cannot observe a residual AH. Any
+                // memory address or unknown-width use is still a read.
+                if (watch && reg==watch) {
+                    const auto used=register_bytes(v.reg.value,v.size);
+                    if (!clear && (v.actions&ZYDIS_OPERAND_ACTION_MASK_READ) &&
+                        (!used || (used&lanes))) return 0;
+                    if ((v.actions&ZYDIS_OPERAND_ACTION_WRITE) && v.size>=32 &&
+                        !(v.actions&ZYDIS_OPERAND_ACTION_CONDWRITE)) written|=reg;
+                    continue;
+                }
                 if (!clear && (v.actions&ZYDIS_OPERAND_ACTION_MASK_READ)) read|=reg;
                 if (!(v.actions&ZYDIS_OPERAND_ACTION_MASK_WRITE)) continue;
                 if (v.size<32 || (v.actions&ZYDIS_OPERAND_ACTION_CONDWRITE)) read|=reg;
                 else written|=reg;
             }
             dead|=written&~read;
+            if (watch && ((read|dead)&watch)) break;
         }
         return dead;
     }
@@ -1949,6 +1968,19 @@ struct Probe {
                     }
                 }
                 if (mask_reads && i<2 && zeros.masks_origins(s,op,zeros.operand(ops[1-i]))) continue;
+                // SETcc often defines only the low byte before a
+                // full-width CMOV. Ignore stale source bytes only when
+                // every continuation discards those destination lanes.
+                if (!unix_abi && i==1 && reg>=0 && dst>=0 && dst!=4 &&
+                    ins.meta.category==ZYDIS_CATEGORY_CMOV && op.size>=16 &&
+                    s.values[reg].origin && !(s.preserved&(1u<<reg))) {
+                    const auto live=s.values[reg].bytes&register_bytes(op.reg.value,op.size);
+                    if (live && !(live&1)) {
+                        unsigned left=48;
+                        const unsigned watch=1u<<dst;
+                        if (dead_inputs(s.off,left,3,watch,live)&watch) continue;
+                    }
+                }
                 // Logical immediates preserve byte positions. Carry and
                 // borrow can affect higher bytes but never lower ones.
                 // Retain the dependency through narrow comparisons, even
@@ -2184,7 +2216,8 @@ struct Probe {
         InputProbe child;
         unsigned unchanged_self=0;
         if (!unix_abi && dest.type==ZYDIS_OPERAND_TYPE_MEMORY) {
-            child.inputs=runtime_inputs(ordinary_import_target_name(image,base+s.off-ins.length,ins,dest),child.end);
+            const auto name=ordinary_import_target_name(image,base+s.off-ins.length,ins,dest);
+            child.inputs=runtime_inputs(name,child.end,child.byte_character);
             if (next) next->fixed_import=child.inputs.resolved && child.inputs.encoded;
         }
         if (dest.type==ZYDIS_OPERAND_TYPE_IMMEDIATE && dest.imm.is_relative) {
@@ -2331,6 +2364,7 @@ struct Probe {
         for (unsigned i=0;i<child_inputs.count;++i) {
             const auto v=s.values[slots[i]];
             if (!v.origin || !v.bytes) continue;
+            if (i==1 && child.byte_character && !(v.bytes&1)) continue;
             if ((child_inputs.required|child_inputs.unresolved)&(1u<<i)) {
                 frontier|=1u<<(v.origin-1);
                 incomplete=true;

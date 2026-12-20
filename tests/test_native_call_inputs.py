@@ -1277,6 +1277,18 @@ def check_partial_sources(exe, path):
                           "48 89 f2 48 89 f9")
     assert "sub_1000(" not in unconfirmed, unconfirmed
 
+    # R8B is local, R8D still carries the other three incoming bytes.
+    # After the conditional copy to R9D every successor must discard them.
+    for suffix, extra in (("41 0f b6 c1", False), ("41 0f b7 c1", True),
+                          ("45 84 c9 74 03 44 88 09 31 c0", False),
+                          ("45 84 c9 74 03 44 89 09 31 c0", True),
+                          ("45 84 c9 74 03 41 8b 01 31 c0", True),
+                          ("45 84 c9 74 03 44 89 c8", True),
+                          ("45 84 c9 75 fb 31 c0", True)):
+        child = bytes.fromhex("8b 01 41 b0 00 45 31 c9 85 d2 45 0f 45 c8 " + suffix + " c3")
+        view = pe_call(exe, path, [child], "48 89 d9 ba 02000000")
+        assert "sub_1000(rbx,edx=2" in view and (",r8d)" in view) == extra, (suffix, view)
+
     # Carry and borrow propagate up, not down. A wide comparison or
     # branch on the original arithmetic flags still consumes old EAX.
     for ops, valid in (("83 e8 05 3c 04 0f b6 c0", True), ("83 c0 05 84 c0 0f b6 c0", True),
@@ -2074,6 +2086,33 @@ def add_crt_import(data, module, symbol, *, writable=False, delayed=False):
     struct.pack_into("<64s", data, file + 0x1a2, symbol.encode())
 
 
+def check_byte_import(exe, path):
+    def wrapper(symbol, write="b2 ff", module="ucrtbase.dll", thunk=False):
+        head = bytes.fromhex("48 83 ec 28 41 b8 20000000 " + write)
+        slot, stub, entry = 0x2160, 0x1020, 0x1030
+        pc = 0x1000 + len(head)
+        call = direct(0xe8, pc, stub) if thunk else b"\xff\x15" + struct.pack("<i", slot - pc - 6)
+        code = head + call + bytes.fromhex("48 83 c4 28 c3")
+        jump = b"\xff\x25" + struct.pack("<i", slot - stub - 6)
+        caller = bytes.fromhex("48 83 ec 28 48 89 d9")
+        caller += direct(0xe8, entry + len(caller), 0x1000) + bytes.fromhex("48 83 c4 28 c3")
+        data, entries = program([code, jump, caller])
+        assert entries[-1] == entry
+        struct.pack_into("<I", data, 0x98 + 16, entry)
+        add_crt_import(data, module, symbol)
+        path.write_bytes(data)
+        return text(run(exe, path, ["explain entry"])[0])
+
+    for thunk in (False, True):
+        for name in ("memset", "memchr"):
+            assert "sub_1000(rbx)" in wrapper(name, thunk=thunk)
+            assert "sub_1000(rbx,edx)" in wrapper(name, write="", thunk=thunk)
+            assert "sub_1000(rbx,edx)" in wrapper(name, write="b6 ff", thunk=thunk)
+            assert "sub_1000(" not in wrapper(name, module="other.dll", thunk=thunk)
+            assert "sub_1000(rbx,dx)" in wrapper("w" + name, thunk=thunk)
+        assert "sub_1000(rbx,rdx)" in wrapper("memcpy", thunk=thunk)
+
+
 def check_import_budget(exe, path):
     # One normal exit, one path with several helpers followed by an
     # import thunk. A returning or unverified import cannot close the path.
@@ -2564,6 +2603,7 @@ if __name__ == "__main__":
         check_itanium_templates(exe, root / "arithmetic.dll")
         check_bounded_target(exe, root / "bounded.dll")
         check_lifetime_aliases(exe, root / "lifetime.dll")
+        check_byte_import(exe, root / "byte-import.dll")
         check_import_budget(exe, root / "import-budget.dll")
         check_import_extent(exe, root / "import-extent.dll")
         check_local_setup_before_gap(exe, root / "local-setup.dll")
