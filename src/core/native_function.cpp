@@ -4323,7 +4323,11 @@ std::string projected_call(const Image &image,const FunctionCode &code,const Bod
     if ((!inferred && call.count>3) || (inferred && !site->second.incomplete && !code.partial.empty())) return {};
     if (bound && ((!inferred && site->second.result_bits!=source.size) ||
         (call.kind!=Kind::CallSetup && call.kind!=Kind::ForwardCall))) return {};
-    auto value=render_call_site(image,code,call,true,statement,update_expression,true,inputs,true,focus);
+    // A plain copy can keep the ordered setup to the left of the
+    // result assignment. Never inject statements into a predicate.
+    std::string setup;
+    auto value=render_call_site(image,code,call,true,statement,update_expression,true,inputs,true,focus,
+                                copy && !expression ? &setup : nullptr);
     std::string evidence;
     if (inferred && value.ends_with(" */")) {
         const auto comment=value.rfind(site->second.incomplete ? " /* in " : " /* +0x");
@@ -4336,7 +4340,7 @@ std::string projected_call(const Image &image,const FunctionCode &code,const Bod
     // A one-row replay keeps the projection already chosen for the
     // whole body. A longer frame address must not split off its use.
     const bool replay=focus && kind==Projection::Statement;
-    if (open==value.npos || (!replay && value.size()+evidence.size()>(expression ? 88u : 56u)) ||
+    if (open==value.npos || (!replay && setup.size()+value.size()+evidence.size()>(expression ? 88u : 56u)) ||
         !value.ends_with(')') || (!bound && !value.starts_with("call(")) ||
         (!inferred && value.find_first_of("();{}",open+1)!=value.size()-1)) return {};
     if (inferred) {
@@ -4390,7 +4394,7 @@ std::string projected_call(const Image &image,const FunctionCode &code,const Bod
     if (projected_at && op.ins.encoding==ZYDIS_INSTRUCTION_ENCODING_LEGACY &&
         op.ins.opcode_map==ZYDIS_OPCODE_MAP_DEFAULT && op.ins.opcode==0xe8)
         *projected_at=std::prev(it)->first;
-    if (copy) return reg(a.reg.value)+"="+value;
+    if (copy) return setup+reg(a.reg.value)+"="+value;
     if (kind==Projection::Operand) return value;
     return render_condition(image,code,use,true,{source.reg.value,std::move(value)},expression);
 }

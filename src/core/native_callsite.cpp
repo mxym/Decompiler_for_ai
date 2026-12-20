@@ -783,7 +783,7 @@ struct Signature {
 // A same-name clone may have specialized its ABI. Match the declared
 // inputs against actual reads before their first writes in the callee.
 struct ArgumentReads {
-    unsigned seen=0,defined=0,byte_slots=0,word_slots=0;
+    unsigned seen=0,defined=0,byte_slots=0,word_slots=0,consumed=0;
     bool certain=true,strict=false,returned=false;
 
     // Stop at a transfer. A positive result is the displacement of a
@@ -853,6 +853,7 @@ struct ArgumentReads {
                 }
             }
             seen|=reads&possible&~defined;
+            consumed|=reads&possible&~(defined|writes);
             defined|=writes;
         }
         if (more) *more=!bytes.empty();
@@ -1367,7 +1368,7 @@ class CallDefinitions {
     unsigned join_work=128;
     unsigned peer_work=256;
     std::optional<CallPeers> entry_peers;
-    std::vector<std::pair<U32,unsigned>> leaf_masks;
+    std::vector<std::pair<U32,unsigned>> leaf_masks,entry_uses;
     std::optional<std::vector<const FunctionOp *>> vector_saves;
 
     bool prologue_save(const FunctionOp &op) {
@@ -1424,6 +1425,32 @@ class CallDefinitions {
         return mask;
     }
 
+    // Optimizers can set up a later call before an intervening leaf.
+    // Only a physical use before a write in the later target counts.
+    // Never use its declaration, follow a branch or assume preservation.
+    unsigned entry_reads(Iter call) {
+        const auto &[ip,op]=*call;
+        if (!op.direct || op.linked() || op.no_return || op.ins.mnemonic!=ZYDIS_MNEMONIC_CALL ||
+            op.ins.meta.branch_type!=ZYDIS_BRANCH_TYPE_NEAR || !op.ins.raw.imm[0].is_relative ||
+            *op.direct==ip+op.ins.length || code.ops.contains(*op.direct)) return 0;
+        const auto target=*op.direct;
+        for (const auto &[addr,mask]:entry_uses) if (addr==target) return mask;
+        if (entry_uses.size()>=16) return 0;
+        auto &mask=entry_uses.emplace_back(target,0u).second;
+        const auto range=image.function_range(target);
+        if (!range || range->first!=target || range->second<=target) return 0;
+        auto bytes=image.at(target,true);
+        const auto n=std::min<std::size_t>({bytes.size(),range->second-target,16u*15u});
+        if (!n || !image.readonly_section(target,n,true)) return 0;
+        bytes=bytes.first(n);
+        unsigned possible=0;
+        for (auto reg:win) possible|=bit(reg);
+        ArgumentReads prefix;
+        prefix.inspect(image,bytes,possible,16);
+        if (prefix.certain) mask=prefix.consumed;
+        return mask;
+    }
+
     // A private helper may leave a volatile temporary in a spare ABI
     // slot. Only use the continuation of this call. At a shared block
     // the other incoming edges say nothing about that continuation.
@@ -1445,6 +1472,14 @@ class CallDefinitions {
             // Require a no-write proof for every intervening call too.
             if (ins.meta.category==ZYDIS_CATEGORY_CALL) {
                 if (crossed==later.size() || !op.direct || op.no_return || op.linked()) break;
+                if (live&extra) {
+                    const auto consumed=entry_reads(current)&live;
+                    if (consumed) {
+                        while (checked<crossed && live) live&=leaf_mask(later[checked++]);
+                        used|=consumed&live;
+                        live&=~used;
+                    }
+                }
                 later[crossed++]=current;
                 continue;
             }
@@ -1477,7 +1512,21 @@ class CallDefinitions {
                     }
                 }
             }
-            // A replacement includes zero idioms and conditional writes.
+            // An address or an arithmetic input may occupy the same
+            // register as the result. A zero idiom, conditional write
+            // or partial update does not establish such a use.
+            if (const auto same=read&written&live&extra; same && ins.operand_count_visible==2) {
+                const auto &dst=op.ops[0],&src=op.ops[1];
+                const auto m=ins.mnemonic;
+                if (dst.type==ZYDIS_OPERAND_TYPE_REGISTER && dst.size>=32 && bit(dst.reg.value)==same &&
+                    !(dst.actions&ZYDIS_OPERAND_ACTION_CONDWRITE) &&
+                    ((src.type==ZYDIS_OPERAND_TYPE_MEMORY &&
+                      (m==ZYDIS_MNEMONIC_MOV || m==ZYDIS_MNEMONIC_LEA)) ||
+                     (src.type==ZYDIS_OPERAND_TYPE_REGISTER && full(src.reg.value)!=full(dst.reg.value) &&
+                      (m==ZYDIS_MNEMONIC_ADD || m==ZYDIS_MNEMONIC_SUB || m==ZYDIS_MNEMONIC_XOR ||
+                       m==ZYDIS_MNEMONIC_OR || m==ZYDIS_MNEMONIC_AND))))
+                    written&=~same;
+            }
             live&=~written;
             // Only decode a helper if a live value is actually used.
             if (read&live) while (checked<crossed && live) live&=leaf_mask(later[checked++]);
@@ -3594,7 +3643,8 @@ static std::string stack_argument(const FunctionCode::KnownCall &site,unsigned s
 
 std::string render_call_site(const Image &image,const FunctionCode &code,const BodyRow &row,
                              bool compact,RenderStatement statement,RenderUpdate update,bool expression,
-                             std::span<const std::string> inputs,bool show_inferred_inputs,FocusedCall *focus) {
+                             std::span<const std::string> inputs,bool show_inferred_inputs,FocusedCall *focus,
+                             std::string *before_call) {
     const bool show_frame_addresses=focus!=nullptr;
     const auto leading=row.kind==BodyRowKind::CallSetup ? (row.entry_inputs>>update_shift)&3u : 0u;
     const auto prefix=row.kind==BodyRowKind::CallSetup ? row.entry_inputs>>prefix_shift : 0u;
@@ -3623,7 +3673,7 @@ std::string render_call_site(const Image &image,const FunctionCode &code,const B
         return "rsp+"+std::to_string(focus->frame[index]);
     };
     const bool physical=observed && (observed->incomplete || observed->sequence_setup);
-    if (physical && expression && !observed->incomplete) return {};
+    if (physical && expression && !observed->incomplete && !before_call) return {};
     unsigned visible_inputs=observed ? observed->inputs : 0;
     unsigned shown_stack=0;
     unsigned evidenced_inputs=0;
@@ -3643,18 +3693,25 @@ std::string render_call_site(const Image &image,const FunctionCode &code,const B
         const auto &[at,op]=*begin;
         const auto &dst=op.ops[0];
         const bool stack=dst.type==ZYDIS_OPERAND_TYPE_MEMORY;
-        // A sequenced setup retains all real loads and stores. Fold
-        // just the pure address already shown at its argument position
-        // when nothing in the remaining setup or continuation needs
-        // its register. A use as a memory base counts as a read.
-        if (frame && physical && !observed->incomplete && !chain && !prefix && !leading &&
-            dst.type==ZYDIS_OPERAND_TYPE_REGISTER && dst.size==64 &&
-            (op.ins.mnemonic==ZYDIS_MNEMONIC_LEA || register_copy(op))) {
-            const auto reg=dst.reg.value;
+        // Only drop a pure definition whose value the same call will
+        // print. Keep memory accesses, live flags and registers used by
+        // any intervening operand, including an address or another write.
+        if (physical && !observed->incomplete && !chain && !prefix && !leading &&
+            dst.type==ZYDIS_OPERAND_TYPE_REGISTER && dst.size>=32 && !op.names &&
+            (frame || observed->literals)) {
+            const auto reg=full(dst.reg.value);
             const auto args=slots(image);
             const auto slot=static_cast<unsigned>(std::ranges::find(args,reg)-args.begin());
-            if (slot<focus->assigned.size() && (frame&(1u<<slot)) && at==focus->assigned[slot] &&
-                (visible_inputs&(1u<<slot)) && (slot>=inputs.size() || inputs[slot].empty())) {
+            const auto mask=1u<<slot;
+            const bool address=focus && (frame&mask) && slot<focus->assigned.size() && at==focus->assigned[slot] &&
+                dst.size==64 && (op.ins.mnemonic==ZYDIS_MNEMONIC_LEA || register_copy(op));
+            const bool literal=observed->literals && (observed->literals->mask&mask) &&
+                !((observed->literals->stack_addresses|frame|observed->vectors)&mask) &&
+                ((op.ins.mnemonic==ZYDIS_MNEMONIC_MOV && op.ops[1].type==ZYDIS_OPERAND_TYPE_IMMEDIATE) ||
+                 (zero(op) && !op.live_flags_after)) &&
+                (dst.size==physical_width(*observed,slot) ||
+                 (dst.size==32 && physical_width(*observed,slot)==64));
+            if ((address || literal) && (visible_inputs&mask) && (slot>=inputs.size() || inputs[slot].empty())) {
                 bool used=false;
                 auto next=begin;
                 for (unsigned n=i+1;n<setup_count && !used;++n) {
@@ -3922,7 +3979,10 @@ std::string render_call_site(const Image &image,const FunctionCode &code,const B
         }
         text+="("+joined+(compact ? ")" : ");");
         text+=location;
-        if (physical) text.insert(0,sequence);
+        if (physical) {
+            if (before_call) *before_call=std::move(sequence);
+            else text.insert(0,sequence);
+        }
         if (site.show_target && !compact) text+=" /* +0x"+hex_rva(*row.op->direct)+" */";
     } else if (expression && compact && row.op->direct) {
         text="call("+image.compact_callee(*row.op->direct,row.repeated_call);

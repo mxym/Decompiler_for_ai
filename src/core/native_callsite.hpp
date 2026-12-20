@@ -46,5 +46,5 @@ CallArgumentValues nearby_call_values(const Image &image,const FunctionCode &cod
 std::string render_call_site(const Image &image,const FunctionCode &code,const BodyRow &row,
                              bool compact,RenderStatement statement,RenderUpdate update,bool expression=false,
                              std::span<const std::string> inputs={},bool show_inferred_inputs=true,
-                             FocusedCall *focus=nullptr);
+                             FocusedCall *focus=nullptr,std::string *before_call=nullptr);
 } // namespace dfa::native

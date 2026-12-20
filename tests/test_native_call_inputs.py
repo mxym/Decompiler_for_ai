@@ -88,6 +88,38 @@ def check_carried_temporary(exe, path):
     for after in ("eb 03 44 29 c8 90", "eb 01 90 41 b1 02 44 29 c8"):
         assert "sub_1000(" not in inspect(after=after)
 
+    # A spare register may be consumed by the same instruction that
+    # replaces it. A zero idiom or a partial write cannot prove a use.
+    for after in ("41 01 c1", "41 29 c1", "41 21 c1", "45 8b 09", "4d 8d 49 08"):
+        assert "sub_1000(7)" in inspect(after=after), after
+    for after in ("45 29 c9", "45 19 c9", "41 83 e1 00", "41 00 c1", "45 0f 45 c8"):
+        assert "sub_1000(" not in inspect(after=after), after
+    # No need to repeat a literal outside the invocation unless some
+    # other operation can observe the original register write.
+    assert "ecx=7" not in inspect()
+    for later in ("01 c8", "48 8b 01", "74 02 01 c8"):
+        view = inspect(after="44 29 c8 " + later)
+        assert "ecx=7" in view and "sub_1000(7)" in view, view
+
+    # The first callee must preserve R9 on all paths. The next one has
+    # to read it before a write in its actual entry block.
+    def second(body, gap="89 c3 31 c9", helper="89 c8 c3"):
+        address = 0x1031 + len(bytes.fromhex(gap))
+        tail = gap + " " + direct(0xe8, address, 0x1010).hex()
+        return pe_call(exe, path, [bytes.fromhex(helper), bytes.fromhex(body)],
+                       "41 89 c1 b907000000", slots=(0x1000, 0x1020), after=tail)
+
+    use = "44 89 c8 c3"
+    assert "r9d=eax; ebx=sub_1000(7).eax" in second(use)
+    assert "r9d=eax; rbx=sub_1000(7).rax" in second(use, "48 89 c3 31 c9")
+    assert "ecx=7; ebx=sub_1000(7).eax" in second("41 8b 01 c3", "89 c3 89 cf")
+    for body in ("c3", "45 31 c9 " + use, "41 b1 00 " + use, "41 89 c1 " + use,
+                 "45 19 c9 c3", "45 0f 45 ca c3", "85 ff 74 03 " + use):
+        assert "sub_1000(" not in second(body), body
+    for gap in ("41 b1 00", "45 31 c9", "ff d3"):
+        assert "sub_1000(" not in second(use, gap), gap
+    assert "sub_1000(" not in second(use, helper="85 c9 74 03 45 89 d1 89 c8 c3")
+
     # A second leaf may intervene. A partial write on just one edge
     # prevents carrying the temporary across that helper.
     later = direct(0xe8, 0x1031, 0x1010).hex() + " 44 29 c8"
