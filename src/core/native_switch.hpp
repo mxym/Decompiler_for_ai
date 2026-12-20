@@ -57,6 +57,9 @@ struct SwitchTable {
 bool switch_coverage(const Image &image,std::map<std::uint32_t,SwitchTable> &tables,std::string &partial,
                      std::uint32_t first,std::uint32_t last);
 
+unsigned relative_preview_slots(const Image &,std::uint32_t after,std::uint32_t end,
+                                std::uint32_t table,unsigned count);
+
 struct SwitchBound {
     std::uint32_t base, maximum;
     bool partial;

@@ -2576,7 +2576,7 @@ std::optional<NativeAnswer> FlowSession::table_cases(FlowRange range,std::uint32
         out.scope="byte dispatch";
     } else if (slots && !slots->selected.empty()) {
         count=slots->selected.size();
-        out.scope="known indices, other paths unresolved";
+        out.scope=code.partial.empty() ? "known indices" : "known indices, other paths unresolved";
     } else return {};
     out.scope+="; "+std::to_string(count)+" slots";
     const auto first=std::min<std::size_t>(count,skip);

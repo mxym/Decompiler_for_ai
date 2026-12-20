@@ -456,12 +456,29 @@ def guarded_tables(exe, root):
     for tail in ("85 c0", "8b 09 84 c0", "8a 02 84 c0", "22 02 85 d2", "88 cd 84 c0"):
         check(sample(below+tail, 0x74), False)  # high bits, replaced index, byte, flags or CH
 
-    # A one-based tag from three predecessors. Exclude an underflow,
-    # a singleton, and a known gap at zero or in the interior.
-    for x, y, z in ((1, 2, 3), (1, 3, 2), (1, 1, 3), (2, 3, 3), (3, 3, 3), (1, 2, 0)):
+    # A one-based tag from three predecessors. A singleton or sparse
+    # set can reach the call at slot 2 without implying a dense table.
+    # Underflow leaves an open path, never an extra edge.
+    for x, y, z in ((1, 2, 3), (1, 3, 2), (1, 1, 3), (2, 3, 3), (3, 3, 3),
+                    (1, 2, 0), (0, 3, 3), (1, 2, 2), (0, 0, 0)):
         data = sample("", setup="48 ff c9")
         emit(data, 0, f"b9 {x:02x}000000 85 d2 74 17 b9 {y:02x}000000 85 ff 74 0e b9 {z:02x}000000 eb 07")
-        check(data, sorted((x, y, z)) == [1, 2, 3])
+        tags = set((x, y, z))
+        check(data, 3 in tags)
+        result = subprocess.check_output([exe, path, "--session-compact", "--gpu=off"],
+            input=b"xref 1040\nxref 1048\nxref 1050\nexplain 1031[*] 8\n",
+            env=dict(os.environ, DFA_CACHE=str(root / "cache")), timeout=20)
+        *edges, cases = map(json.loads, result.splitlines())
+        for tag, reply in enumerate(edges, 1):
+            sites = [r["rva"] for r in reply["lines"] if r["text"] == "indirect-jump"]
+            assert sites == ([0x1031] if tag in tags else []), (tags, tag, reply)
+        if 0 in tags:
+            assert "selector range unproven" in cases["scope"], cases
+        else:
+            dense = tags == set(range(1, max(tags)+1)) and len(tags) > 1
+            assert cases["scope"].startswith("switch;") == dense, cases
+            assert "other paths unresolved" not in cases["scope"], cases
+            assert [row["text"] for row in cases["lines"]] == [f"[{i-1}]" for i in sorted(tags)], cases
 
     # The exit is equality, not an unsigned range check. Reprocess
     # every back edge. Incrementing by two skips the odd sentinel.
@@ -538,8 +555,81 @@ def byte_roots(exe, root):
         check(index=index)
 
 
+def relative_inputs(exe, root):
+    # Local labels in a read-only table are independently decodable.
+    # A partial selector must not produce unconditional jump xrefs.
+    path = root / "selector.exe"
+
+    def check(index="89 c8", end="ff e0", *, arm=None, split=False, hoisted=False, fixed=False, valid=True):
+        data = fixture()
+        if hoisted:
+            # A nonvolatile register holds the base across a direct call.
+            head = bytes.fromhex("4c 8d 35 f9 0f 00 00 31 c0 e8 a2 00 00 00 " + index)
+            head += bytes.fromhex("49 63 04 86 4c 01 f0")
+            emit(data, 0xb0, "0f b6 01 c3")
+        else:
+            head = bytes.fromhex(index)
+            head += bytes.fromhex("48 8d 15") + struct.pack("<i", 0x1000-len(head)-7)
+            head += bytes.fromhex("48 63 04 82 48 01 d0")
+        code = head + bytes.fromhex(end)
+        data[0x200:0x200+len(code)] = code
+        first = 0x1000+len(code)
+        jump = first-(4 if end.endswith("ff 64 24 20") else 2)
+        slots = [first, 0x1030, arm if arm is not None else 0x1040]
+        struct.pack_into("<3i", data, 0x400, *(ip-0x2000 for ip in slots))
+        emit(data, len(code), "31 c0 c3")
+        emit(data, 0x30, "e8 5b 00 00 00 c3")
+        emit(data, 0x40, "c3")
+        emit(data, 0x90, "c3")
+        if split:
+            # An adjacent table uses a different RIP base. Its entries
+            # would also point inside this function with the wrong base.
+            emit(data, 0x40, "48 8d 1d c5 0f 00 00 48 63 0c 83 48 01 d9 ff e1")
+            struct.pack_into("<3i", data, 0x40c, *(ip-0x200c for ip in (0x1050, 0x1060, 0x1070)))
+            for pos in (0x50, 0x60, 0x70):
+                emit(data, pos, "c3")
+        path.write_bytes(data)
+        queries = (f"xref call:1090 4\nexplain call:1030 1\nfunction-asm entry 128\n"
+                   f"xref 1030 4\nexplain {jump:x}[*] 10\n")
+        raw = subprocess.check_output([exe, path, "--session", "--gpu=off"], input=queries.encode(),
+            env=dict(os.environ, DFA_CACHE=str(root / "cache")), timeout=20)
+        refs, answer, listing, edges, cases = map(json.loads, raw.splitlines())
+        assert [r["rva"] for r in refs["lines"]] == ([0x1030] if valid else []), (index, end, refs)
+        assert bool(answer.get("lines")) == valid, (index, end, answer)
+        assert not any(r["text"] == "indirect-jump" for r in edges["lines"]), edges
+        if valid:
+            assert refs["coverage"] == "partial" and "partial" in listing["scope"], listing
+            assert 0x1030 in (r["rva"] for r in listing["lines"])
+        if fixed:
+            assert any(r["rva"] == jump and "-> +0x1040" in r["text"] for r in listing["lines"]), listing
+        if split:
+            assert [r["rva"] for r in cases["lines"]] == slots, cases
+            assert "selector range unproven" in cases["scope"], cases
+
+    check()
+    check(split=True)
+    check("89 c9 89 c8")
+
+    check("8b 44 24 30 83 e8 05 48 89 44 24 20")
+    check(end="48 89 44 24 20 89 54 24 1c ff 64 24 20")
+    check(end="48 89 44 24 20 89 54 24 1d ff 64 24 20", valid=False)
+    check(end="48 89 44 24 20 89 11 ff 64 24 20", valid=False)
+    check("89 c0", hoisted=True)
+    check("49 89 ce 89 c0", hoisted=True, valid=False)
+    for updates in ("31 c9 ff c1 ff c1", "b9 03000000 ff c9", "31 c9 ff c9 83 c1 03"):
+        check(updates+" 89 c8", fixed=True, valid=False)
+    check("31 c9 ff c1 ff c9 89 c8", valid=False)
+    check("b9 00000000 89 c8", valid=False)
+    check(arm=0x1031, valid=False)
+    check(arm=0x1030, valid=False)
+    check("83 7c 24 28 02 41 88 09 77 75 8b 44 24 28")
+    check("83 7c 24 28 03 41 88 09 77 75 8b 44 24 28", valid=False)
+    check("83 7c 24 28 02 88 4c 24 29 77 74 8b 44 24 28", valid=False)
+
+
 def run(exe, root):
     byte_roots(exe, root)
+    relative_inputs(exe, root)
     separated_cases(exe, root)
     guarded_tables(exe, root)
     sibling_tables(exe, root)

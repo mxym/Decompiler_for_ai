@@ -183,7 +183,8 @@ WalkEnd discover(const Image &image, std::uint32_t start, std::optional<std::uin
                 }
             } else if (cat == ZYDIS_CATEGORY_UNCOND_BR) {
                 if (recover_switches && (op.ins.raw.modrm.mod==3 ||
-                    (op.ins.raw.modrm.rm==4 && op.ins.raw.sib.scale==3))) {
+                    (op.ins.raw.modrm.rm==4 && op.ins.raw.sib.scale==3) ||
+                    (op.ins.operand_count_visible && frame_slot(op.ops[0],op.ins.address_width)))) {
                     if (!resolve_switch(inserted)) deferred.push_back(inserted);
                 } else if (!recover_switches) issue("unresolved indirect jump");
             }

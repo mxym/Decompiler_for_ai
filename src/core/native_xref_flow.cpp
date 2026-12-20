@@ -440,6 +440,20 @@ std::optional<std::uint64_t> TransferPaths::constant(const Image &image,std::uin
     if (operand.type!=ZYDIS_OPERAND_TYPE_REGISTER || high_byte(operand.reg.value) || gpr(operand.reg.value)<0) return {};
     int reg=gpr(operand.reg.value);
     unsigned width=operand.size;
+    // Walk through fixed additions in reverse, then replay each at its
+    // original width. A 32-bit result must zero-extend before a later
+    // 64-bit operation. Do not move a mask across a carry.
+    struct Step { std::uint64_t delta,mask; };
+    std::array<Step,4> changes;
+    unsigned changed=0;
+    auto finish=[&](std::uint64_t value) {
+        value&=value_mask(width)&keep;
+        while (changed) {
+            const auto &op=changes[--changed];
+            value=(value+op.delta)&op.mask;
+        }
+        return value;
+    };
     for (unsigned n=0;n<16;++n) {
         bool taken;
         ZydisDecodedInstruction ins;
@@ -452,23 +466,34 @@ std::optional<std::uint64_t> TransferPaths::constant(const Image &image,std::uin
               (ins.opcode_map==ZYDIS_OPCODE_MAP_DEFAULT && (ins.opcode&0xf0)==0x70)))) continue;
         if (m!=ZYDIS_MNEMONIC_MOV && m!=ZYDIS_MNEMONIC_MOVZX && m!=ZYDIS_MNEMONIC_LEA &&
             m!=ZYDIS_MNEMONIC_XOR && m!=ZYDIS_MNEMONIC_SUB && m!=ZYDIS_MNEMONIC_AND &&
-            m!=ZYDIS_MNEMONIC_ADD && m!=ZYDIS_MNEMONIC_OR) return {};
+            m!=ZYDIS_MNEMONIC_ADD && m!=ZYDIS_MNEMONIC_OR &&
+            m!=ZYDIS_MNEMONIC_INC && m!=ZYDIS_MNEMONIC_DEC) return {};
         if (v[0].type!=ZYDIS_OPERAND_TYPE_REGISTER || gpr(v[0].reg.value)!=reg) continue;
         if (high_byte(v[0].reg.value) || (v[0].size<width && v[0].size!=32)) return {};
         width=std::min<unsigned>(width,v[0].size);
         if ((m==ZYDIS_MNEMONIC_XOR || m==ZYDIS_MNEMONIC_SUB) && v[1].type==ZYDIS_OPERAND_TYPE_REGISTER &&
-            v[0].reg.value==v[1].reg.value) return 0;
+            v[0].reg.value==v[1].reg.value) return finish(0);
+        const bool unary=m==ZYDIS_MNEMONIC_INC || m==ZYDIS_MNEMONIC_DEC;
+        if (unary || ((m==ZYDIS_MNEMONIC_ADD || m==ZYDIS_MNEMONIC_SUB) &&
+                     v[1].type==ZYDIS_OPERAND_TYPE_IMMEDIATE)) {
+            if (possible_bits || changed==changes.size()) return {};
+            const auto amount=unary ? UINT64_C(1) : v[1].imm.value.u;
+            const auto delta=(m==ZYDIS_MNEMONIC_INC || m==ZYDIS_MNEMONIC_ADD) ? amount : 0-amount;
+            changes[changed++]={delta,value_mask(width)&keep};
+            keep=UINT64_MAX;
+            continue;
+        }
         if (m==ZYDIS_MNEMONIC_AND && v[1].type==ZYDIS_OPERAND_TYPE_IMMEDIATE) {
             keep&=v[1].imm.value.u&value_mask(width);
-            if (!keep) return 0;
+            if (!keep) return finish(0);
             if (possible_bits) *possible_bits=keep;
             continue;
         }
         if (m==ZYDIS_MNEMONIC_LEA && ins.address_width==64) {
-            if (auto rva=static_address(image,ip,ins,v[1])) return (image.pe.image_base+*rva)&value_mask(width)&keep;
+            if (auto rva=static_address(image,ip,ins,v[1])) return finish(image.pe.image_base+*rva);
         }
         if (m!=ZYDIS_MNEMONIC_MOV && m!=ZYDIS_MNEMONIC_MOVZX) return {};
-        if (v[1].type==ZYDIS_OPERAND_TYPE_IMMEDIATE) return v[1].imm.value.u & value_mask(width)&keep;
+        if (v[1].type==ZYDIS_OPERAND_TYPE_IMMEDIATE) return finish(v[1].imm.value.u);
         if (v[1].type!=ZYDIS_OPERAND_TYPE_REGISTER || high_byte(v[1].reg.value) || gpr(v[1].reg.value)<0) return {};
         reg=gpr(v[1].reg.value);
         width=std::min<unsigned>(width,v[1].size);
@@ -779,6 +804,11 @@ TransferPaths::RelativeInputs TransferPaths::relative_inputs(const Image &image,
                     if (choice && cat==ZYDIS_CATEGORY_SETCC && v.size==8 && !high_byte(v.reg.value)) {
                         if (term.width<=8) term.literal(take);
                         else term.transform(0,take);
+                        return;
+                    }
+                    if ((m==ZYDIS_MNEMONIC_INC || m==ZYDIS_MNEMONIC_DEC) && v.size>=32) {
+                        term.width=std::min<unsigned>(term.width,v.size);
+                        term.transform(1,m==ZYDIS_MNEMONIC_INC ? UINT64_C(1) : UINT64_MAX);
                         return;
                     }
                     if ((!choice && !(v.actions&ZYDIS_OPERAND_ACTION_WRITE)) || v.size<32 ||

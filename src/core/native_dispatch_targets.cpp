@@ -2324,6 +2324,11 @@ std::string relative_targets(const Image &image,FilePointers &slots,FunctionRegi
         if (!ip) break;
         buffer[count]=*ip;
     }
+    if (count>=4 && info.site) {
+        ZydisDecodedInstruction transfer;
+        if (intel_decoder().read(image.at(info.site,true),transfer,nullptr))
+            count=relative_preview_slots(image,info.site+transfer.length,function.second,info.relative,count);
+    }
     if (!count || !slots.fixed_word(info.relative,4*count)) return {};
     const std::span targets(buffer.data(),count);
     const auto reg=ZydisRegisterEncode(ZYDIS_REGCLASS_GPR64,static_cast<ZyanU8>(info.index));
