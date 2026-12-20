@@ -248,6 +248,56 @@ class VisibleCallTests(unittest.TestCase):
                 self.assertEqual(result["calls"]["historical_strict"], {kind: 1})
 
 
+class OrderedCallTests(unittest.TestCase):
+    condition = "if (!eax || !sub_1100(ecx=3).eax || !sub_1100(ecx=5).eax) goto L1016"
+    # Each conditional exit goes to the same return. The calls are at +4 and +13.
+    code = "85c0 7412 e8f7000000 85c0 7409 e8ee000000 85c0 7400 c3"
+
+    def extract(self, line=None, code=None, boundary=None):
+        data = bytes.fromhex(code or self.code)
+        rows = [{"rva": 0x1000, "text": line or self.condition}]
+        if boundary is not None:
+            rows.append({"rva": boundary, "text": "eax=0"})
+        rows.append({"rva": 0x1000 + len(data) - 1, "text": "ret"})
+        pages = SimpleNamespace(query=lambda entry, limit, skip: {"lines": rows[skip:skip + limit]})
+        anchors = CallAnchors.__new__(CallAnchors)
+        anchors.start, anchors.end = 0x1000, 0x2000
+        anchors.ranges = {0x1000: 0x1000 + len(data)}
+        anchors.export_names = {}
+        anchors.disassembler = Cs(CS_ARCH_X86, CS_MODE_64)
+        anchors.disassembler.detail = True
+        anchors.pe = SimpleNamespace(get_data=lambda rva, size: data[rva - 0x1000:rva - 0x1000 + size])
+        report = Counter()
+        record = get_function(pages, anchors, 0x1000, report)
+        return record[2], record[4], report
+
+    def test_two_invocations_are_separate(self):
+        for line in (self.condition, "if eax && sub_1100(ecx=3).eax && sub_1100(ecx=5).eax {"):
+            raw, visible, report = self.extract(line)
+            self.assertEqual(raw, [])
+            self.assertEqual(visible, [(0x1004, 0x1100, 1, "sub_1100(ecx=3)"),
+                                       (0x100d, 0x1100, 1, "sub_1100(ecx=5)")])
+            self.assertEqual(report["ordered_conditional_calls"], 2)
+        raw, visible, _ = self.extract(self.condition.replace("sub_1100(ecx=3)", "call(+0x1100,ecx=3)"))
+        self.assertEqual(raw, [(0x1004, 0x1100, "snapshot")])
+        self.assertEqual(visible, [(0x100d, 0x1100, 1, "sub_1100(ecx=5)")])
+
+    def test_ambiguous_chains_receive_no_credit(self):
+        for options in (dict(line="if (sub_1100(sub_1100(ecx))) ret"),
+                        dict(line="if (eax ? sub_1100(ecx) : sub_1100(ebx)) ret"),
+                        dict(line="if (sub_1100(ecx)) sub_1100(edx)"),
+                        dict(boundary=0x100d),
+                        dict(code=self.code.replace("7412", "7409")),  # can skip first call
+                        dict(code=self.code.replace("7409", "74f7")),  # back edge
+                        dict(code=self.code.replace("e8ee000000", "e8ed000000")),
+                        dict(code=self.code.replace("e8ee000000", "ffd0909090")),
+                        dict(code=self.code.replace("7400 c3", "7405 e8e5000000 c3"))):
+            with self.subTest(options=options):
+                raw, visible, report = self.extract(**options)
+                self.assertEqual((raw, visible), ([], []))
+                self.assertEqual(report["unverified_multiple_calls"], 1)
+
+
 class NamedExportTests(unittest.TestCase):
     def test_exact_complete_and_machine_forms(self):
         names = {"measure": 0x1100}

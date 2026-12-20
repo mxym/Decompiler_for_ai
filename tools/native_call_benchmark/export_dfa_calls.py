@@ -78,6 +78,36 @@ def same_row(before, after):
     return PAGE_TARGET_NAME.sub(r"\1", before).strip() == PAGE_TARGET_NAME.sub(r"\1", after).strip()
 
 
+def ordered_terms(line, machine, complete):
+    """Accept only separate, left-to-right short-circuit operands."""
+    head = re.match(r"\s*(?:L[0-9a-f]+:\s*)?if\b\s*", line)
+    if not head or len(machine) + len(complete) > 16:
+        return None
+    tail = line[head.end():].strip()
+    if tail.endswith("{"):
+        condition = tail[:-1]
+    elif tail.startswith("("):
+        parsed = expression_args(tail, 0)
+        if not parsed or len(parsed[0]) != 1:
+            return None
+        condition = parsed[0][0]
+    else:
+        return None
+    if re.search(r"""[?"']|operator\s*(?:&&|\|\|)""", condition):
+        return None
+    terms = []
+    for piece in re.split(r"&&|\|\|", condition):
+        raw, rendered = visible_forms(piece)
+        if len(raw) + len(rendered) > 1:
+            return None
+        if raw or rendered:
+            terms.append((raw or rendered)[0])
+    if ([item for item in terms if len(item) == 2] != machine or
+            [item for item in terms if len(item) == 3] != complete):
+        return None
+    return terms
+
+
 class CallAnchors:
     def __init__(self, binary, unique_names=False):
         self.pe = pefile.PE(str(binary), fast_load=True)
@@ -135,46 +165,55 @@ class CallAnchors:
                 break
         return first
 
-    def folded_call(self, anchor, entry, other_rows, follow_call=False):
-        """Follow the folded row's edges until another displayed row or transfer."""
+    def folded_calls(self, anchor, entry, other_rows, count=1, follow_call=False):
+        """Each path must see a prefix of the same ordered physical calls."""
         end = self.ranges.get(entry)
         if end is None:
             return None
         seen = set()
-        calls = set()
-        pending = [anchor]
+        owners = {}
+        calls = [None] * count
+        pending = [(anchor, 0, frozenset())]
         while pending:
-            address = pending.pop()
-            if address in seen or (address != anchor and address in other_rows):
+            address, ordinal, path = pending.pop()
+            if address in path:
+                return None
+            if (address, ordinal) in seen or (address != anchor and address in other_rows):
                 continue
             if not entry <= address < end or len(seen) == 64:
                 return None
-            seen.add(address)
+            seen.add((address, ordinal))
             code = self.pe.get_data(address, min(15, end - address))
             insn = next(self.disassembler.disasm(code, address, count=1), None)
             if insn is None:
                 return None
+            if count > 1:
+                path = path | {address}
+                if any(owners.setdefault(i, address) != address for i in range(address, address + insn.size)):
+                    return None
             if insn.group(capstone.CS_GRP_CALL):
                 call = self.direct_call(insn)
-                if call is None:
+                if call is None or ordinal >= count or calls[ordinal] not in (None, call):
                     return None
-                calls.add(call)
-                if len(calls) > 1:
-                    return None
-                if follow_call:
-                    pending.append(address + insn.size)
+                calls[ordinal] = call
+                if count > 1:
+                    pending.append((address + insn.size, ordinal + 1, path))
+                elif follow_call:
+                    pending.append((address + insn.size, 0, path))
                 continue
             if insn.group(capstone.CS_GRP_JUMP):
                 if not insn.operands or insn.operands[0].type != X86_OP_IMM:
                     return None
-                pending.append(insn.operands[0].imm)
+                pending.append((insn.operands[0].imm, ordinal, path))
                 if insn.id == X86_INS_JMP:
                     continue
             elif (insn.group(capstone.CS_GRP_RET) or insn.group(capstone.CS_GRP_INT)
                     or insn.group(capstone.CS_GRP_IRET) or insn.mnemonic in ("ud2", "hlt", "syscall")):
                 continue
-            pending.append(address + insn.size)
-        return next(iter(calls)) if len(calls) == 1 else None
+            elif count > 1 and insn.group(capstone.CS_GRP_BRANCH_RELATIVE):
+                return None
+            pending.append((address + insn.size, ordinal, path))
+        return calls if None not in calls and len(set(calls)) == count else None
 
 
 class Session:
@@ -258,7 +297,38 @@ def get_function(session, anchors, entry, diagnostics):
     legacy_displayed = sorted({a for anchor, next_rva, _, _, _, named in all_claims if not named
                                for a in (anchor, next_rva) if isinstance(a, int)})
     fully_paged = None
+    reliable = not error_seen
+
+    def display_boundaries():
+        nonlocal fully_paged, reliable
+        if fully_paged is None:
+            fully_paged = set()
+            for start, lines, row_addresses in source_pages:
+                for i, source in enumerate(lines):
+                    if i not in row_addresses:
+                        items = session.query(entry, 1, start + i).get("lines", [])
+                        if len(items) == 1 and same_row(items[0]["text"], source):
+                            row_addresses[i] = items[0]["rva"]
+                    if isinstance(row_addresses.get(i), int):
+                        fully_paged.add(row_addresses[i])
+                    else:
+                        reliable = False
+        return fully_paged
+
     for anchor, next_row, machine, complete, line, named in all_claims:
+        if len(machine) + len(complete) > 1:
+            terms = ordered_terms(line, machine, complete)
+            calls = anchors.folded_calls(anchor, entry, display_boundaries(), len(terms)) if terms else None
+            if not reliable or not calls or any(call_target(anchors.pe, pc) != term[0]
+                                                for pc, term in zip(calls, terms)):
+                diagnostics["unverified_multiple_calls"] += 1
+                diagnostics["unmapped_machine_call"] += len(machine)
+                diagnostics["unmapped_complete_call"] += len(complete)
+                continue
+            diagnostics["ordered_conditional_calls"] += len(calls)
+            for pc, term in zip(calls, terms):
+                (raw if len(term) == 2 else rendered).append((pc, *term))
+            continue
         boundaries = displayed if named else legacy_displayed
         index = bisect_right(boundaries, anchor)
         next_source = boundaries[index] if index < len(boundaries) else anchors.end
@@ -268,19 +338,9 @@ def get_function(session, anchors, entry, diagnostics):
             call = anchors.call(anchor, next_source)
         targets = {item[0] for item in complete} if complete else {item[0] for item in machine}
         if call is None and len(targets) == 1 and re.match(r"\s*(?:L[0-9a-f]+:\s*)?if\b", line):
-            if fully_paged is None:
-                fully_paged = set()
-                for start, lines, row_addresses in source_pages:
-                    for i, source in enumerate(lines):
-                        if i not in row_addresses:
-                            items = session.query(entry, 1, start + i).get("lines", [])
-                            if len(items) == 1 and same_row(items[0]["text"], source):
-                                row_addresses[i] = items[0]["rva"]
-                        if isinstance(row_addresses.get(i), int):
-                            fully_paged.add(row_addresses[i])
-            candidate = anchors.folded_call(anchor, entry, fully_paged, follow_call=named)
-            if candidate is not None and call_target(anchors.pe, candidate) in targets:
-                call = candidate
+            candidates = anchors.folded_calls(anchor, entry, display_boundaries(), follow_call=named)
+            if candidates and call_target(anchors.pe, candidates[0]) in targets:
+                call = candidates[0]
                 key = "folded_conditional_call" if complete else "folded_conditional_raw"
                 diagnostics[key] += 1
         if named and (call is None or call_target(anchors.pe, call) not in targets):
